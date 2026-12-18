@@ -535,7 +535,8 @@
              (not (null (xa-be-x64-chk-one-inst '(210 0 8 4 0 0 0) 0 nil)))
              (not (null (xa-be-x64-chk-one-inst '(211 8 4 0 0 0 1) 0 nil)))
              (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 4) 0 nil))
-             (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 5) 0 nil)))
+             (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 5) 0 nil))
+             (not (null (xa-be-x64-chk-one-inst '(210 0 8 1 0 0 6) 0 nil)))
              (not (null (xa-be-x64-chk-one-inst '(211 8 1 0 0 4 0) 0 nil)))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") nil) '(13 12 0 0 nil))
              (equal (xa-be-x64-st-vsib-addr '(var "b") '(var "i") '((imm-i -129))) '(13 12 -129 0 nil))
@@ -662,8 +663,8 @@
     (xa-be-x64-st-avx2-bad-go insts valtbl vmap lm (fx- k 1) (cons (xa-be-x64-wide-inst-bad-p (vec-ref insts k) valtbl vmap lm) acc))))
 
 ;; Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
-;; registers only the `f32` splat of a literal and the unlowered 256-bit `f64` xor are reported (256-bit `f64` min now
-;; lowers via `vminpd-yyy`); a load whose base and offset both sit in stack slots is reported while one spilled address
+;; registers only the unlowered 256-bit `f64` xor is reported (`f32` literal splat and 256-bit `f64` min now lower
+;; natively); a load whose base and offset both sit in stack slots is reported while one spilled address
 ;; operand (loaded into r11) is not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only
 ;; from a register; a spilled 256-bit result or operand and an unallocated stored value are reported; a 128-bit load
 ;; never is. Returns the failure list.
@@ -681,32 +682,74 @@
       (list 'avx2-alloc-parse)
       (->> nil
         (cons (if (xa-be-x64-st-avx2-forms-ok (xa-be-x64-st-avx2-forms)) nil (list 'avx2-mem-forms)))
-        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil nil nil nil t t)) nil (list 'avx2-alloc-regs)))
+        (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil nil nil nil nil t)) nil (list 'avx2-alloc-regs)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
                            (list sl0 "rsi" sl1 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9"))
-                         (list t nil nil nil nil nil nil t t t))
+                         (list t nil nil nil nil nil nil t nil t))
                 nil
                 (list 'avx2-alloc-both-spilled)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
                            (list sl0 "rsi" "rdx" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9"))
-                         (list nil nil nil nil nil nil nil nil t t))
+                         (list nil nil nil nil nil nil nil nil nil t))
                 nil
                 (list 'avx2-alloc-base-spilled)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
                            (list "rdi" "rsi" "rdx" "xmm0" sl2 "xmm2" nil "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9"))
-                         (list t nil t t nil t nil nil t t))
+                         (list t nil t t nil t nil nil nil t))
                 nil
                 (list 'avx2-alloc-vector-spilled)))))))
 
-;; AVX2 dual-width regression checks (part of xa-be-x64-simd-selftest): golden 212 / 213 / 214 encodings, the checked
-;; 256-bit lowering of every op the vectorizer emits (the `avx2-fma` select as one flag load), the fallback test on
-;; synthetic allocations (xa-be-x64-st-avx2-unlowered), and a vectorized dual-width loop module that keeps its 256-bit
-;; arm under the full allocator and, under the fast allocator (no spill-free proof), compiles with every select sent to
-;; its 128-bit arm. Returns the failure list (nil when all pass).
+;; Synthetic 512-bit ZMM block-parameter parallel-copy cycle fixture: swaps two live `(vec f64 8)` loop-carried block
+;; params `(va, vb) -> (vb, va)` under an `avx512vl-dq` guard, forcing a `zmm-tmp` cycle break via `tmp3` (291/292 on rbp)
+;; plus `vextractf64x4` (305) and `vzeroupper`.
+(def- xa-be-x64-st-zmm-parcopy-src ()
+  "(air-module zmm_parcopy (attrs privileged)
+     (func t_zswap ((p ptr) (n i64)) -> (f64)
+       (attrs (effects read write div sync) noguard)
+       (block b0 ((p ptr) (n i64))
+         (= (c b1) (l.cpu.has (sym avx512vl-dq)))
+         (br c b1 b_fb))
+       (block b_fb ()
+         (= (z f64) (l.bitcast (type f64) (i 0)))
+         (ret z))
+       (block b1 ()
+         (= (v0 (v f64 8)) (v.load (type (v f64 8)) p (i 0)))
+         (= (v1 (v f64 8)) (v.load (type (v f64 8)) p (i 64)))
+         (jump lp (i 0) v0 v1))
+       (block lp ((i i64) (va (v f64 8)) (vb (v f64 8)))
+         (attrs loop-header)
+         (= (dn b1) (l.ge i n))
+         (br dn ex body))
+       (block body ()
+         (= (ni i64) (l.add i (i 1)))
+         (jump lp ni vb va))
+       (block ex ()
+         (= (lo (v f64 4)) (v.extract (type (v f64 4)) va (i 0)))
+         (= (hi (v f64 4)) (v.extract (type (v f64 4)) vb (i 1)))
+         (= (sm (v f64 4)) (v.add lo hi))
+         (= (lo2 (v f64 2)) (v.extract (type (v f64 2)) sm (i 0)))
+         (v.zeroupper)
+         (= (sc f64) (v.extract (type f64) lo2 (i 0)))
+         (ret sc))))")
+
+;; True when MIR list `ir` contains a 64B `vmovupd` stack temp store (292) and load (291) anchored at `rbp` (reg 5)
+;; plus `vextractf64x4` (305), proving the 512-bit ZMM parcopy cycle broke cleanly through `tmp3`.
+(def- xa-be-x64-st-zmm-cycle-ok (ir has-st has-ld has-ext)
+  (if (null ir) (and has-st has-ld has-ext)
+    (let* ((ins (car ir)) (op (car ins)))
+      (xa-be-x64-st-zmm-cycle-ok (cdr ir)
+        (or has-st (and (fx= op 292) (fx= (nth 1 ins) 5)))
+        (or has-ld (and (fx= op 291) (fx= (nth 2 ins) 5)))
+        (or has-ext (fx= op 305))))))
+
+;; AVX2/AVX-512 dual/triple-width regression checks (part of xa-be-x64-simd-selftest).
 (def xa-be-x64-avx2-dual-selftest ()
   (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-src)))
          (res (if (car pr) (xa-be-x64-compile-mod-full-opts (cdr pr) (map) (xa-cmod-new) nil t t t) (xa-air-err "parse")))
          (ir (if (xa-air-err-p res) nil (nth 0 (nth 0 (cdr res)))))
+         (zpr (xa-air-parse-str (xa-be-x64-st-zmm-parcopy-src)))
+         (zres (if (car zpr) (xa-be-x64-compile-mod-full-opts (cdr zpr) (map) (xa-cmod-new) nil t t t) (xa-air-err "zparse")))
+         (zir (if (xa-air-err-p zres) nil (nth 0 (nth 0 (cdr zres)))))
          (lm (xa-be-x64-st-avx2-loop-mod))
          (full (if (null lm) (xa-air-err "loop") (xa-be-x64-compile-mod-full-opts lm (map) (xa-cmod-new) nil t t t)))
          (fast (if (null lm) (xa-air-err "loop") (xa-be-x64-compile-mod-full-opts lm (map) (xa-cmod-new) t t t t)))
@@ -715,6 +758,8 @@
     (->> (xa-be-x64-st-avx2-unlowered)
       (cons (if (xa-be-x64-st-vsib-golden-ok (xa-be-x64-st-avx2-golden)) nil (list 'avx2-golden)))
       (cons (if (xa-air-err-p res) (list 'avx2-ops (cdr res)) nil))
+      (cons (if (xa-air-err-p zres) (list 'zmm-parcopy (cdr zres)) nil))
+      (cons (if (and (not (null zir)) (xa-be-x64-st-zmm-cycle-ok zir nil nil nil)) nil (list 'zmm-parcopy-tmp3 zir)))
       (cons (if (and (xa-be-x64-ir-has-op-p ir 212) (xa-be-x64-ir-has-op-p ir 213) (xa-be-x64-ir-has-op-p ir 214)
                      (xa-be-x64-ir-has-op-p ir 165) (xa-be-x64-ir-has-op-p ir 109) (xa-be-x64-ir-has-op-p ir 105)
                      (xa-be-x64-st-avx2-flag-p ir))
@@ -800,7 +845,17 @@
                   (xa-be-x64-ir-has-exact-op-p out-esc (list 3 5 -96 1))
                   (xa-be-x64-ir-has-exact-op-p out-esc (list 2 1 5 -96))
                   (xa-be-x64-ir-has-exact-op-p out-def (list 3 5 -96 1))
-                  (xa-be-x64-ir-has-exact-op-p out-def (list 2 1 5 -96)))))
+                  (xa-be-x64-ir-has-exact-op-p out-def (list 2 1 5 -96))
+                  (null (xa-be-x64-chk-one-inst '(305 0 15 1) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(306 15 12 64) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(307 5 -72 0) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(309 2 5 -52) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(210 9 13 1 11 0 5) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(211 12 8 15 64 3 5) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(317 15 8 12) 0 nil))
+                  (null (xa-be-x64-chk-one-inst '(325 0 15 8) 0 nil))
+                  (pairp (xa-be-x64-chk-one-inst '(326 0 1) 0 nil))
+                  (pairp (xa-be-x64-chk-one-inst '(305 0 15 256) 0 nil)))))
     (if (and ok (xa-be-x64-lv-setcc-ztest-selftest) (xa-be-x64-nosb2-imm-selftest)) t (error "x64 noop-tmpsave selftest failed"))))
 
 ;; Verify `xa-be-x64-lv-rw-setcc` skips non-invertible parity `setp`+`cmove` without crashing and
