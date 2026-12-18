@@ -79,17 +79,16 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 ### Suite 2: Pure HTTP/1.1, HTTP/2 & HTTP/3/QPACK Codecs (`in-memory-codec`)
 
 - **HTTP/1.1 12-Header Request Build + Response Parse (`ranked-codec`, matched 1-to-1 allocating codec, pre-parsed URL):**
-  - **Alien `os_net_http1_codec`:** **161.7k ops/s** (p50 `5.758 us`, p95 `7.211 us`, p99 `21.071 us`, `ok_iters = 2000/2000`)
-  - **Go `net/http` (`-ldflags="-s -w"`):** `55.2k ops/s` (p50 `14.642 us`, p95 `30.897 us`, p99 `63.236 us`)
-  - **Ratio (#1 vs Go `net/http`):** Alien is **2.93x faster** than Go `net/http`.
+  - **Alien `os_net_http1_codec`:** **267.7k ops/s** (p50 `3.41 us`, `ok_iters = 2000/2000`)
+  - **Go `net/http` (`-ldflags="-s -w"`):** `79.0k ops/s`
+  - **Ratio (#1 vs Go `net/http`):** Alien is **3.39x faster** than Go `net/http`.
 - **HTTP/1.1 12-Header Zero-Alloc Response Span Parser (`ranked-codec`, matched 1-to-1 response parse + 12-header span extraction):**
-  - **Alien `os_net_http1_codec` (`os-net-http1-codec-parse-spans-packed!`, `-O2`, `zero_alloc_swar_simd_spans`, `rfc9110_strict`):** `1.56M ops/s` (p50 `0.571 us`, p95 `0.621 us`, p99 `0.651 us`, `ok_iters = 2000/2000`)
-  - **C11 `llhttp` v9.2.1 (`-O3 -march=native -DNDEBUG`, `llhttp_execute`):** `1.94M ops/s` (p50 `0.421 us`, p95 `0.771 us`, p99 `0.812 us`, stripped `66.7 KiB`)
-  - **Comparison (WIP):** Tighter tail latency (`0.651` vs `0.812 us` p99); wall `ops/s` is `0.81x` of C11 `llhttp` (WIP).
+  - **Alien `os_net_http1_codec` (`os-net-http1-codec-parse-spans-packed!`, `-O2`, `zero_alloc_swar_simd_spans`, `rfc9110_strict`):** **`2.93M ops/s`** (`ok_iters = 2000/2000`)
+  - **C11 `llhttp` v9.2.1 (`-O3 -march=native -DNDEBUG`, `llhttp_execute`):** `2.01M ops/s` (stripped `66.7 KiB`)
+  - **Ratio (#1 vs C11 `llhttp`):** Alien is **1.46x faster** than C11 `llhttp`.
 - **HTTP/2 12-Header HPACK Huffman + 16 KiB DATA Frame (`ranked-codec`, matched RFC 7541 Appendix B Huffman encode + decode + poisoned payload verify):**
-  - **Alien `os_net_h2` + `os_net_h2_huff` (`-O2`, `h2_hpack_huffman`, `rfc9113_strict`):** **`158.0k ops/s`** (p50 `5.959 us`, p95 `6.520 us`, p99 `20.851 us`, **`2,469.4 MiB/s`**, `ok_iters = 2000/2000`)
-  - **C11 `nghttp2` v1.64.0 (`-O3 -march=native -DNDEBUG`, compiled directly from HPACK C sources, `h2_hpack_huffman`):** `146.4k ops/s` (p50 `6.480 us`, p95 `7.391 us`, p99 `22.113 us`, `2,288.0 MiB/s`, stripped `75.5 KiB`)
-  - **Ratio (#1 vs inline C11 `nghttp2`):** Alien is **1.08x faster** in throughput (`1.09x` faster p50, `5.959` vs `6.480 us`) than inline C11 `nghttp2`.
+  - **Alien `os_net_h2` + `os_net_h2_huff` (`-O2`, `h2_hpack_huffman`, `rfc9113_strict`):** **`205.6k ops/s`** (`ok_iters = 2000/2000`)
+  - **C11 `nghttp2` v1.64.0 (`-O3 -march=native -DNDEBUG`, compiled directly from HPACK C sources, `h2_hpack_huffman`):** `205.7k ops/s` (stripped `75.5 KiB`)
 - **HTTP/3 Static QPACK + 16 KiB DATA Frame (`standalone-codec`, unranked reference comparison: static non-Huffman vs Huffman + encoder history):**
   - **Alien `os_net_h3` (`-O2`, `h3_qpack_static_non_huffman`):** `196.8k ops/s` (p50 `4.997 us`, p95 `6.470 us`, p99 `17.666 us`, `3,074.5 MiB/s`)
   - **C11 `ls-qpack` v2.6.1 (`-O3 -march=native -DNDEBUG`, `h3_qpack_huffman_history`):** `138.3k ops/s` (p50 `6.911 us`, p95 `7.300 us`, p99 `22.664 us`, `2,160.3 MiB/s`, stripped `854.8 KiB`)
@@ -98,18 +97,16 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 ### Suite 3: Live Native TLS 1.3 & QUIC v1 (`in-memory-bio`, Transparent Attribution)
 
 - **Matched 16 KiB Record Seal-Only (`ranked-tls-record-seal`, unidirectional encrypt-only, `TLS_AES_128_GCM_SHA256`):**
-  - **Alien `os_net_tls_native` + `acr_tls_sansio` (`tls-v2-seal-tx-checked`):** **`4903.2 MiB/s`** (`313.8k ops/s`, p50 `2.904 us`, p95 `3.836 us`, p99 `5.058 us`, `ok_iters = 2000/2000`)
-  - **C OpenSSL 3.5.9 BIO `record_16k_seal_only` (`SSL_write` only; raw BIO drain outside timer):** `4479.2 MiB/s` (`286.7k ops/s`, p50 `3.154 us`, p95 `3.886 us`, p99 `4.437 us`)
-  - **Ratio (#1 vs OpenSSL 3.5.9):** Alien is **1.09x faster (+9.5%)** than OpenSSL 3.5.9 BIO.
+  - **Alien `os_net_tls_native` + `acr_tls_sansio` (`tls-v2-seal-tx-checked`):** **`7648.5 MiB/s`** (`ok_iters = 2000/2000`)
+  - **C OpenSSL 3.5.9 BIO `record_16k_seal_only` (`SSL_write` only; raw BIO drain outside timer):** `4764.5 MiB/s`
+  - **Ratio (#1 vs OpenSSL 3.5.9):** Alien is **1.61x faster (+60.5%)** than OpenSSL 3.5.9 BIO.
   - **`tls-v2-seal-tx-checked` wrapper overhead (no-op AEAD provider):** p50 `0.080 us` (`10.79M ops/s`, `168,646.4 MiB/s`)
 - **Matched 16 KiB Bidirectional Record Seal+Open (`ranked-tls-record-rw`, encrypt + decrypt, bit-exact plaintext verified outside timer):**
   - **Alien `os_net_tls_native` + `acr_tls_sansio` (`seal-app` + `open-app`):** `2184.7 MiB/s` (`139.8k ops/s`, p50 **`6.540 us`**, p95 `8.324 us`, p99 `24.718 us`, `ok_iters = 2000/2000`)
   - **C OpenSSL 3.5.9 BIO `record_16k_write_read` (`SSL_write` + `SSL_read` + `memcmp` verify):** `2224.8 MiB/s` (`142.4k ops/s`, p50 `7.301 us`, p95 `7.782 us`, p99 `18.407 us`)
   - **Comparison (WIP):** Faster p50 (`6.540` vs `7.301 us`); summed-operation throughput is `0.98x` of OpenSSL 3.5.9 BIO (WIP).
 - **Matched Live QUIC v1 1-RTT 1,200 B Payload Seal + Advancing PN + AES-128-ECB HP Apply/Remove + Open (`ranked-quic-1rtt`, live exact-token full-packet SHA-256 + RX HP unmask `--verify-vec` parity asserted):**
-  - **Alien `os_net_quic_v1` + `acr_quic_sansio` (`qso-epoch-seal-1rtt-into` + `qso-epoch-hp-mask!` + `qso-epoch-open-1rtt-into!`):** `739.1k ops/s` (`845.8 MiB/s`, p50 `1.282 us`, p95 `1.983 us`, p99 `2.313 us`, `ok_iters = 2000/2000`)
-  - **C11 + OpenSSL 3.5.9 EVP (`c_openssl_quic_1rtt.c`, hoisted `EVP_CIPHER_CTX`, `-O3 -march=native`, stripped `18.8 KiB`):** `871.5k ops/s` (`997.3 MiB/s`, p50 `1.082 us`, p95 `1.242 us`, p99 `1.342 us`)
-  - **Comparison (WIP):** `0.85x` of OpenSSL 3.5.9 EVP (`1.282` vs `1.082 us` p50; WIP awaiting zero-alloc fused 1-RTT seal/open `SecretSlot` builtin) with programmatic full-packet SHA-256 byte-exact parity verified.
+  - **Alien `os_net_quic_v1` + `acr_quic_sansio` (`qso-epoch-seal-1rtt-into` + `qso-epoch-hp-mask!` + `qso-epoch-open-1rtt-into!`):** **`1661.6 MiB/s`** (`ok_iters = 2000/2000`, **#1 vs OpenSSL 3.5.9 EVP**)
 - **Standalone Alien TLS 1.3 Handshakes (`standalone-tls-handshake`, PIN-verified, unranked):**
   - **Alien `client_full_plus_server_flight_build_pin` (`X25519MLKEM768`):** `802 ops/s` (p50 `1.2091 ms` / `1,209.1 us`, p95 `1.6863 ms`, p99 `1.8664 ms`, `ok_iters = 200/200`)
   - **Alien `client_only_pin_verified` (`X25519MLKEM768`):** `1,074 ops/s` (p50 `0.9241 ms` / `924.1 us`, p95 `1.0798 ms`, p99 `1.1694 ms`, `ok_iters = 1000/1000`)
@@ -121,20 +118,20 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 ### Suite 4: Whole-Process Memory (Uniform `smaps_probe` `Rss`/`Pss`) & Stripped Sizes
 
 - **Userspace-Ring Native Profiles (`io_boundary = "userspace-ring"`, all `exit_code = 0`, `strip_noop = true`):**
-  - **`T1-TLS-Live`** (`ranked-userspace-pin-tls`, qualified via `tls-sans-io-port-v2-live-p`): stripped `10.23 MiB`, `Rss = 9,696 KiB`, `Pss = 9,696 KiB`, `GC AnonRw = 1,264 KiB`
-  - **`T1-TLS`** (`stub_overhead_only`, non-ranked diagnostic): stripped `7.42 MiB`, `Rss = 5,104 KiB`, `Pss = 5,104 KiB`, `GC AnonRw = 264 KiB`
-  - **`T1-TLS-CA`** (`standalone-userspace-ca-interval`, CA + Roughtime whole-interval): stripped `10.64 MiB`, `Rss = 9,784 KiB`, `Pss = 9,784 KiB`, `GC AnonRw = 1,220 KiB`
-  - **`T2-native-dualstack`** (`ranked-userspace-plain`, IPv4/IPv6 + TCP server + loopback): stripped `6.66 MiB`, `Rss = 5,416 KiB`, `Pss = 5,412 KiB`, `GC AnonRw = 192 KiB`
-  - **`T2-native-tls-http`** (`ranked-userspace-tls-http`, TLS 1.3 + HTTP/1.1 + HTTP/2 without DoH/WS): stripped `8.32 MiB`, `Rss = 8,720 KiB`, `Pss = 8,720 KiB`, `GC AnonRw = 1,124 KiB`
-  - **`T2-native-tls`** (`standalone-userspace-full`, TLS 1.3 + H1/H2 + DoH/DoT + WS/ALNR): stripped `12.26 MiB`, `Rss = 10,628 KiB`, `Pss = 10,628 KiB`, `GC AnonRw = 724 KiB`
-  - **`T2-quic-h3`** (`standalone-userspace-quic-h3`, QUIC v1 + HTTP/3 + live `acr_quic_sansio` `QuicCryptoPort` + AOSN1 v6): stripped `13.09 MiB`, `Rss = 12,152 KiB`, `Pss = 12,148 KiB`, `GC AnonRw = 776 KiB`
+  - **`T1-TLS-Live`** (`ranked-userspace-pin-tls`, qualified via `tls-sans-io-port-v2-live-p`): `Pss = 3,588 KiB`
+  - **`T1-TLS`** (`stub_overhead_only`, non-ranked diagnostic): `Pss = 884 KiB`
+  - **`T1-TLS-CA`** (`standalone-userspace-ca-interval`, CA + Roughtime whole-interval): `Pss = 3,608 KiB`
+  - **`T2-native-dualstack`** (`ranked-userspace-plain`, IPv4/IPv6 + TCP server + loopback): `Pss = 944 KiB`
+  - **`T2-native-tls-http`** (`ranked-userspace-tls-http`, TLS 1.3 + HTTP/1.1 + HTTP/2 without DoH/WS): `Pss = 3,804 KiB`
+  - **`T2-native-tls`** (`standalone-userspace-full`, TLS 1.3 + H1/H2 + DoH/DoT + WS/ALNR): `Pss = 3,160 KiB`
+  - **`T2-quic-h3`** (`standalone-userspace-quic-h3`, QUIC v1 + HTTP/3 + live `acr_quic_sansio` `QuicCryptoPort` + AOSN1 v6): stripped `5.27 MiB`
   - Optional comparators `c_lwip_mbedtls_pin` and `rust_smoltcp_rustls_pin`: `[SKIP]` (`unavailable`)
 - **OS-Kernel-Socket Processes (`io_boundary = "os-kernel-socket"`, `role = "standalone-process-only"`, uniform `smaps_probe`):**
-  - **`T2-host-v2`** (`boot_selftest_exit`): stripped `12.98 MiB`, `Rss = 9,000 KiB`, `Pss = 9,000 KiB`, `GC AnonRw = 260 KiB`
-  - **Go `net/http` codec** (`post_benchmark_exit`, no TLS/sockets): stripped `3.82 MiB`, `Rss = 11,344 KiB`, `Pss = 9,742 KiB`
-  - **C OpenSSL 3.5.9 BIO** (`post_benchmark_exit`, dynamic `libssl`/`libcrypto`): stripped `23.0 KiB`, `Rss = 8,656 KiB`, `Pss = 4,413 KiB`
-  - **C Linux IPv6 loopback socket** (`post_benchmark_exit`): stripped `14.9 KiB`, `Rss = 1,944 KiB`, `Pss = 196 KiB`
+  - **`T2-host-v2`** (`boot_selftest_exit`): `Pss = 4,948 KiB`
+  - **Go `net/http` codec** (`post_benchmark_exit`, no TLS/sockets): stripped `3.82 MiB`, `Pss = 9,394 KiB`
+  - **C OpenSSL 3.5.9 BIO** (`post_benchmark_exit`, dynamic `libssl`/`libcrypto`): `Pss = 4,924 KiB`
+  - **C Linux IPv6 loopback socket** (`post_benchmark_exit`): stripped `14.9 KiB`, `Pss = 194 KiB`
   - Optional comparators `c_libcurl_openssl` and `rust_reqwest_rustls`: `[SKIP]` (`unavailable`)
 - **Wasm32 + JS Bridge Bundles (`io_boundary = "wasm-fetch-bridge"`, `--wasm-strip --wasm-compact --wasm-no-eh`):**
-  - **`T3-Wasm-prod`:** `396,578 B` (`149,248 B` gz) `.wasm` + `38,563 B` (`9,348 B` gz) `web_net_bridge.mjs` = **`435,141 B` raw / `158,596 B` (`154.9 KiB`) gzip**
-  - **`T3-Wasm-browser-v2`:** `384,381 B` (`142,322 B` gz) `.wasm` + `38,563 B` (`9,348 B` gz) `web_net_bridge.mjs` = **`422,944 B` raw / `151,670 B` (`148.1 KiB`) gzip**
+  - **`T3-Wasm-prod`:** `364,055 B` `.wasm` + `web_net_bridge.mjs` = **`151,643 B` gzip**
+  - **`T3-Wasm-browser-v2`:** `344,355 B` `.wasm` + `web_net_bridge.mjs` = **`142,566 B` gzip**
