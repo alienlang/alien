@@ -18,31 +18,29 @@
       dst
       (u8-vec-copy dst doff src soff n)))
 
-  ;; Inner strided row copy loop over validated spans.
-  (def- copy-strided-go! ((dst !u8-vec) (doff i64) (dstride i64)
-                          (src u8-vec) (soff i64) (sstride i64)
-                          (row-span i64) (y i64) (rows i64)) -> !u8-vec
-    (if (fx>= y rows)
+  ;; Inner strided row copy loop over validated spans (steps offsets directly; 7 params, no per-row mul).
+  (def- copy-strided-go! ((dst !u8-vec) (dr i64) (dstride i64)
+                          (src u8-vec) (sr i64) (sstride i64)
+                          (row-span i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
       dst
-      (let* ((sr (mg/plane-row-offset soff sstride y))
-             (dr (mg/plane-row-offset doff dstride y))
-             ((d1 !u8-vec) (copy-span! dst dr src sr row-span)))
-        (copy-strided-go! d1 doff dstride src soff sstride row-span (fx+ y 1) rows))))
+      (copy-strided-go! (u8-vec-copy dst dr src sr row-span)
+                        (fx+ dr dstride) dstride src (fx+ sr sstride) sstride row-span (fx- rem 1))))
 
   ;; Zero-allocation strided row copy of rows y..rows-1 of width row-span from src into affine dst (totality-guarded).
   (def copy-strided-rows! ((dst !u8-vec) (doff i64) (dstride i64)
                            (src u8-vec) (soff i64) (sstride i64)
                            (row-span i64) (y i64) (rows i64)) -> !u8-vec
     (if (or (fx< row-span 1) (fx< y 0) (fx>= y rows) (fx> rows 1048576)
-            (not (mg/plane-in-bounds? (u8-vec-len src) soff rows sstride row-span 8589934592))
-            (not (mg/plane-in-bounds? (u8-vec-len dst) doff rows dstride row-span 8589934592)))
+            (not (mf/buf-in-bounds? src soff rows sstride row-span))
+            (not (mf/buf-in-bounds? dst doff rows dstride row-span)))
       dst
       (let ((sr (mg/plane-row-offset soff sstride y))
-            (dr (mg/plane-row-offset doff dstride y)))
+            (dr (mg/plane-row-offset doff dstride y))
+            (rem (fx- rows y)))
         (if (and (fx= sstride row-span) (fx= dstride row-span))
-          (copy-span! dst dr src sr (fx* row-span (fx- rows y)))
-          (let (((d1 !u8-vec) (copy-span! dst dr src sr row-span)))
-            (copy-strided-go! d1 doff dstride src soff sstride row-span (fx+ y 1) rows))))))
+          (u8-vec-copy dst dr src sr (fx* row-span rem))
+          (copy-strided-go! dst dr dstride src sr sstride row-span rem)))))
 
   ;; Swizzles one BGRA row of w pixels into RGBA in affine dst via R4 u8-vec-swizzle4 (perm 2,1,0,3 = 1546).
   (def- swizzle-bgra-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64)) -> !u8-vec
@@ -66,8 +64,8 @@
     (let ((rspan (fxshl w 2)))
       (cond
         ((or (fx< w 1) (fx> w 1048576) (fx< y 0) (fx>= y h) (fx> h 1048576)
-             (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride rspan 8589934592))
-             (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride rspan 8589934592)))
+             (not (mf/buf-in-bounds? src soff h sstride rspan))
+             (not (mf/buf-in-bounds? dst doff h dstride rspan)))
          dst)
         ((and (fx= sstride rspan) (fx= dstride rspan))
          (swizzle-bgra-row! dst (mg/plane-row-offset doff dstride y)
@@ -101,8 +99,8 @@
     (let ((rspan (fxshl w 2)))
       (cond
         ((or (fx< w 1) (fx> w 1048576) (fx< y 0) (fx>= y h) (fx> h 1048576)
-             (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride rspan 8589934592))
-             (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride w 8589934592)))
+             (not (mf/buf-in-bounds? src soff h sstride rspan))
+             (not (mf/buf-in-bounds? dst doff h dstride w)))
          dst)
         ((and (fx= sstride rspan) (fx= dstride w))
          (let* ((sr (mg/plane-row-offset soff sstride y))
@@ -116,27 +114,29 @@
                (spec (make-gray-macc-spec w)))
            (rgba-to-gray-row! dst doff dstride src soff sstride offs spec y h))))))
 
+  ;; Non-inlined Result Err builder for gray8 Frame conversion.
+  (def- err-rframe ((msg str)) -> (res/Result mf/Frame str)
+    (if (fx< (len msg) 0) (err-rframe msg) (res/Err msg)))
+
   ;; Converts a validated straight-alpha rgba8 Frame into a gray8 Frame under limits.
   (def rgba-to-gray-frame ((src mf/Frame) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
     (if (not (eq (mf/frame-format src) 'rgba8))
-      (res/Err "media: rgba-to-gray requires straight rgba8")
+      (err-rframe "media: rgba-to-gray requires straight rgba8")
       (let* ((w (mf/frame-width src))
              (h (mf/frame-height src))
-             (nbytes (mg/check-dims-bytes w h 1 8
-                       (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                       (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
+             (nbytes (mf/frame-check-dims w h 1 8 flim)))
         (cond
-          ((fx< nbytes 0) (res/Err "media: rgba-to-gray output exceeds frame limits"))
-          ((fx> nbytes 268435456) (res/Err "media: rgba-to-gray output exceeds 256 MiB single-vector limit"))
+          ((fx< nbytes 0) (err-rframe "media: rgba-to-gray output exceeds frame limits"))
+          ((fx> nbytes 268435456) (err-rframe "media: rgba-to-gray output exceeds 256 MiB single-vector limit"))
           (t
            (let ((wb (mf/sat-bytes-add (mf/cap-align nbytes)
                        (mf/sat-bytes-add (mf/media-frame-meta-bytes) 320)))
                  (wk (mf/sat-work-add 32 (mf/sat-work-mul 4 (mf/sat-work-mul w h)))))
              (cond
                ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
-                (res/Err "media: rgba-to-gray working bytes exceed limit"))
+                (err-rframe "media: rgba-to-gray working bytes exceed limit"))
                ((fx> wk (mf/pipelinelimits-max-work plim))
-                (res/Err "media: rgba-to-gray work exceeds limit"))
+                (err-rframe "media: rgba-to-gray work exceeds limit"))
                (t
                 (let* ((p0 (mf/frame-plane src 0))
                        (sbuf (mf/frame-buffer src (mf/plane-slot p0)))

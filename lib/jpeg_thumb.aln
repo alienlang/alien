@@ -12,12 +12,20 @@
   (import image :as img)
   (import media_geom :as mg)
   (import jpeg :as jpg)
+  (import jpeg_scan :as jscan)
   (import jpeg_thumb_geom :as jtg)
   (import jpeg_idct :as idct)
   (import jpeg_color :as jcol)
 
   ;; Output of a scaled baseline scan: next stream offset, pending marker byte, and 4 packed planes.
   (struct ScaledScanOut (pos i64) (mk i64) (planes (vec i32-vec)))
+
+  ;; Cold non-acyclic Result error builder blocking ret-sroa and inlining to cut repeated rt_b_vec2 sites.
+  (def- (jt-err a) ((msg str)) -> (res/Result a str)
+    (cond
+      ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+      ((fx< (len msg) -1) (jt-err msg))
+      (t (res/Err msg))))
 
   ;; Clamps level-shifted sample x to [0, 255].
   (def- clamp255 ((x i64)) -> i64
@@ -308,7 +316,7 @@
             (fx> bw (fx/ (fxshr (len coef) 5) bh)))
       (i32-vec-make 0 0)
       (let ((s4 (scaled-stride4 bw cscale)))
-        (prog-scaled-loop coef (make-qzz-cscale qt 0 0 (i64-vec-make 64 0)) bw bh s4 cscale 0 0 (i64-vec-make 208 0) (alloc-scaled-plane bw bh cscale)))))
+        (prog-scaled-loop coef (make-qzz-loop qt 0 (i64-vec-make 64 0)) bw bh s4 cscale 0 0 (i64-vec-make 208 0) (alloc-scaled-plane bw bh cscale)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Baseline scaled single-scan entropy decoder (ns=1 gray, ns=3 4:4:4 & 4:2:0)
@@ -505,7 +513,7 @@
     (if (not (fx= (i64-vec-ref st 5) 0))
       st
       (let* ((nw0 (i64-vec-ref st 13))
-             ((s0 !i64-vec) (if (fx> nw0 0) (zero-written! st 0 nw0) st))
+             ((s0 !i64-vec) (if (fx> nw0 0) (i64-vec-set (zero-written! st 0 nw0) 13 0) st))
              (pos (i64-vec-ref s0 0)) (bb (i64-vec-ref s0 1)) (bc (i64-vec-ref s0 2)))
         (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64)) (ensure-bits data pos bb bc s0 10)
           (let (((sm !i64-vec) (if (fx= m1 0) s0 (i64-vec-set s0 3 m1))))
@@ -535,19 +543,13 @@
                             (finish-ac-st sm2 (fxshl p2 22) b2 c2 1)
                             (dc-cat-scaled! data ac-tab qzz cik (fxshr e2 5) p2 b2 (fx- c2 l2) sm2))))))))))))))
 
-  ;; Zeroes st[i..hi) in place (used by consume-rst! to reset bit buffer and DC predictors compactly).
-  (def- zero-st-range! ((st !i64-vec) (i i64) (hi i64)) -> !i64-vec
-    (if (fx>= i hi) st (zero-st-range! (i64-vec-set st i 0) (fx+ i 1) hi)))
-
-  ;; Consumes expected DRI restart marker RST(st[6]) within st[7]=scan-end, mapping budget-clamped EOF to err=5.
+  ;; Consumes expected DRI restart marker RST(st[6]) within st[7]=scan-end via jpeg_scan/consume-rst-blk!.
   (def- consume-rst! ((data str) (st !i64-vec)) -> !i64-vec
-    (let* ((pos (i64-vec-ref st 0)) (mk (i64-vec-ref st 3)) (end (i64-vec-ref st 7))
-           (ridx (i64-vec-ref st 6)) (want (fx+ 208 (fxand ridx 7))))
-      (bind ((p1 i64) (m1 i64)) (scan-to-rst-loop data end pos (if (not (fx= mk 0)) (fx- -2 mk) 0))
-        (if (fx= m1 want)
-          (let* (((s1 !i64-vec) (zero-st-range! (zero-st-range! st 1 4) 8 12)))
-            (i64-vec-set (i64-vec-set s1 0 p1) 6 (fxand (fx+ ridx 1) 7)))
-          (i64-vec-set st 5 (if (and (fx= m1 -1) (fx= p1 end) (fx< end (len data))) 5 3))))))
+    (let* ((ridx (i64-vec-ref st 6))
+           ((s1 !i64-vec) (jscan/consume-rst-blk! data (i64-vec-ref st 7) ridx st)))
+      (if (fx= (i64-vec-ref s1 5) 0)
+        (i64-vec-set s1 6 (fxand (fx+ ridx 1) 7))
+        s1)))
 
   ;; Advances byte cursor past padding and stuffed 0xFF 0x00 pairs to the next marker (st<0 returns pending mk=(-2-st)).
   (def- scan-to-rst-loop ((data str) (end i64) (pos i64) (st i64)) -> (values i64 i64)
@@ -576,11 +578,7 @@
                          (fx= (i64-vec-ref st 0) (i64-vec-ref st 7))
                          (fx< (i64-vec-ref st 7) (len data)))
                   5 e0)))
-      (cond
-        ((fx= err 1) "jpeg: truncated entropy-coded scan")
-        ((fx= err 3) "jpeg: missing or mismatched restart marker")
-        ((fx= err 5) "jpeg: work budget exceeded")
-        (t "jpeg: invalid Huffman code in scan"))))
+      (jscan/scan-err-msg err)))
 
   ;; Unified 1-comp (mode=0) or 3-comp 4:4:4 (mode=1) / 4:2:0 (mode=2) baseline scaled MCU loop.
   ;; g = mode | (y_sc<<2) | (c_sc<<6) | (mcols<<10) | (mrows<<27) | (dri<<44); s4p = s4_0 | (s4_1<<20) | (s4_2<<40).
@@ -608,53 +606,49 @@
                   ((c1 !i32-vec) (if (fx= mode 0) p2 (scaled-pass2! s6 p2 mx my s4-2 c-sc)))
                   (err (i64-vec-ref s6 5)))
              (if (not (fx= err 0))
-               (res/Err (scan-err-str data s6))
+               (jt-err (scan-err-str data s6))
                (let ((nmx (fx+ mx 1)) (more (or (fx< (fx+ mx 1) mcols) (fx< (fx+ my 1) mrows))))
                  (if (and (fx> dri 0) more (fx= rst-left 1))
                    (let* (((sr !i64-vec) (consume-rst! data s6))
                           (re (i64-vec-ref sr 5)))
                      (if (not (fx= re 0))
-                       (res/Err (scan-err-str data sr))
+                       (jt-err (scan-err-str data sr))
                        (base-3comp-loop data g s4p tabs nmx my 0 dri sr p0 b1 c1)))
                    (base-3comp-loop data g s4p tabs nmx my 0 (if (fx> dri 0) (fx- rst-left 1) 0) s6 p0 b1 c1)))))))))
 
   ;; Verifies trailing markers after a single baseline scan reach EOI (or lenient EOF/trailing marker when lenient=t).
   (def- verify-eoi ((data str) (n i64) (pos i64) (pmk i64) (rw i64) (lenient bool)) -> (res/Result (pair bool i64) str)
     (cond
-      ((fx< rw 0) (res/Err "jpeg: work budget exceeded"))
+      ((fx< rw 0) (jt-err "jpeg: work budget exceeded"))
       ((fx= pmk 217) (res/Ok (cons t rw)))
       ((fx= pmk 218) (res/Ok (cons nil rw)))
-      ((fx= pmk 216) (res/Err "jpeg: unexpected duplicate SOI marker"))
+      ((fx= pmk 216) (jt-err "jpeg: unexpected duplicate SOI marker"))
       ((or (and (fx>= pmk 192) (fx<= pmk 207) (not (fx= pmk 196))) (fx= pmk 222))
-       (res/Err "jpeg: unexpected SOF or unsupported marker after scan"))
+       (jt-err "jpeg: unexpected SOF or unsupported marker after scan"))
       ((fx= pmk -1)
        (cond
-         ((fx< pos n) (res/Err "jpeg: work budget exceeded"))
+         ((fx< pos n) (jt-err "jpeg: work budget exceeded"))
          (lenient (res/Ok (cons t rw)))
-         (t (res/Err "jpeg: truncated stream (missing EOI marker)"))))
+         (t (jt-err "jpeg: truncated stream (missing EOI marker)"))))
       ((and lenient (fx>= pmk 2) (fx<= pmk 191)) (res/Ok (cons t rw)))
       ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
        (verify-eoi data n pos 0 rw lenient))
       ((not (fx= pmk 0))
-       (let ((ok-len-seg (and lenient (not (fx= pmk 196)) (not (fx= pmk 219)) (not (fx= pmk 221))))
-             (rem (fx- n pos)))
+       (let* ((ok-len-seg (and lenient (not (fx= pmk 196)) (not (fx= pmk 219)) (not (fx= pmk 221))))
+              (rem (fx- n pos))
+              (trunc-len (fx> (fx+ pos 2) n))
+              (slen (if trunc-len 0 (fxor (fxshl (byte data pos) 8) (byte data (fx+ pos 1))))))
          (cond
-           ((fx> (fx+ pos 2) n)
+           ((or trunc-len (fx< slen 2) (fx> (fx+ pos slen) n))
             (if ok-len-seg
-              (if (fx< rw rem) (res/Err "jpeg: work budget exceeded") (res/Ok (cons t (fx- rw rem))))
-              (res/Err "jpeg: truncated marker segment length")))
-           (t (let ((slen (fxor (fxshl (byte data pos) 8) (byte data (fx+ pos 1)))))
-                (cond
-                  ((or (fx< slen 2) (fx> (fx+ pos slen) n))
-                   (if ok-len-seg
-                     (if (fx< rw rem) (res/Err "jpeg: work budget exceeded") (res/Ok (cons t (fx- rw rem))))
-                     (res/Err "jpeg: invalid or truncated marker segment")))
-                  ((fx< rw slen) (res/Err "jpeg: work budget exceeded"))
-                  (t (match (jpg/jpeg-check-table-seg pmk data (fx+ pos 2) (fx+ pos slen) (fx- rw slen))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok rw2) (verify-eoi data n (fx+ pos slen) 0 rw2 lenient))))))))))
-      ((fx>= pos n) (if lenient (res/Ok (cons t rw)) (res/Err "jpeg: truncated stream (missing EOI marker)")))
-      ((fx<= rw 0) (res/Err "jpeg: work budget exceeded"))
+              (if (fx< rw rem) (jt-err "jpeg: work budget exceeded") (res/Ok (cons t (fx- rw rem))))
+              (jt-err (if trunc-len "jpeg: truncated marker segment length" "jpeg: invalid or truncated marker segment"))))
+           ((fx< rw slen) (jt-err "jpeg: work budget exceeded"))
+           (t (match (jpg/jpeg-check-table-seg pmk data (fx+ pos 2) (fx+ pos slen) (fx- rw slen))
+                ((res/Err e) (jt-err e))
+                ((res/Ok rw2) (verify-eoi data n (fx+ pos slen) 0 rw2 lenient)))))))
+      ((fx>= pos n) (if lenient (res/Ok (cons t rw)) (jt-err "jpeg: truncated stream (missing EOI marker)")))
+      ((fx<= rw 0) (jt-err "jpeg: work budget exceeded"))
       (t (bind ((p1 i64) (m1 i64)) (scan-to-rst-loop data (jcol/prog-budget-end n pos rw) pos 0)
            (verify-eoi data n p1 m1 (fx- rw (fx- p1 pos)) lenient)))))
 
@@ -674,10 +668,8 @@
            (nf (jpg/jpegsoflayout-ncomp lay)) (out-cost (fx* (fx* w h) nf))
            (opts (if lenient (jpg/jpeg-opts-lenient lim nil) (jpg/jpeg-opts lim nil))))
       (if (fx< rem-work out-cost)
-        (res/Err "jpeg: work budget exceeded")
-        (match (jpg/jpeg-decode-image-opts-work data opts (fx- rem-work out-cost))
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr) (res/Ok pr))))))
+        (jt-err "jpeg: work budget exceeded")
+        (jpg/jpeg-decode-image-opts-work data opts (fx- rem-work out-cost)))))
 
   ;; Builds one scaled progressive IDCT plane for component i (or empty i32-vec when i >= nf; zero vec-set).
   (def- prog-comp-plane ((pp jpg/JpegProgParsed) (eff-s i64) (nf i64) (i i64)) -> i32-vec
@@ -694,24 +686,24 @@
       ((res/Ok pr) (res/Ok pr))
       ((res/Err e)
        (if (equal e "jpeg: work budget exceeded")
-         (res/Err e)
+         (jt-err e)
          (match (jpg/jpeg-parse-prog-for-region-lenient data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim)
                                                         (img/imagelimits-max-bytes lim) rem-work lenient)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (jt-err e))
            ((res/Ok pp)
             (let* ((w (jpg/jpegprogparsed-w pp)) (h (jpg/jpegprogparsed-h pp)) (nf (jpg/jpegprogparsed-ncomp pp))
                    (sw (jtg/jpeg-scaled-dim w eff-s)) (sh (jtg/jpeg-scaled-dim h eff-s))
                    (rw1 (jpg/jpegprogparsed-rem-work pp))
                    (idct-cost (fx+ (fx* (jpg/jpegsoflayout-total-blocks lay) 64) (fx* (fx* sw sh) nf))))
               (if (fx< rw1 idct-cost)
-                (res/Err "jpeg: work budget exceeded")
+                (jt-err "jpeg: work budget exceeded")
                 (let* ((pls (vec (prog-comp-plane pp eff-s nf 0) (prog-comp-plane pp eff-s nf 1)
                                  (prog-comp-plane pp eff-s nf 2) (i32-vec-make 0 0)))
                        (geom (build-scaled-geom w h nf (jpg/jpegprogparsed-comp-h pp) (jpg/jpegprogparsed-comp-v pp)
                                                 (jpg/jpegprogparsed-comp-bw pp)
                                                 (jpg/jpegprogparsed-max-h pp) (jpg/jpegprogparsed-max-v pp) eff-s)))
                   (match (assemble-scaled-img sw sh nf (jpg/jpegprogparsed-cs pp) pls geom)
-                    ((res/Err e) (res/Err e))
+                    ((res/Err e) (jt-err e))
                     ((res/Ok im) (res/Ok (cons im (fx- rw1 idct-cost))))))))))))))
 
   ;; Checks >= need unstuffed entropy bytes in bounded data[pos..end): returns 0=ok, 1=early marker, 2=hit end.
@@ -761,7 +753,7 @@
            (mc (if (fx= nf 1) bw0 (jpg/jpegheader-mcu-cols hdr)))
            (mr (if (fx= nf 1) bh0 (jpg/jpegheader-mcu-rows hdr)))
            (e (i64-vec-make 0 0))
-           (tabs (build-comp-tabs hdr 0 nf 0 (vec e e e e e e e e e)))
+           (tabs (build-comp-tabs hdr eff-s c-sc nf 0 (vec e e e e e e e e e)))
            (g (fxor mode (fxor (fxshl eff-s 2) (fxor (fxshl c-sc 6) (fxor (fxshl mc 10) (fxor (fxshl mr 27) (fxshl dri 44)))))))
            (s4p (fxor (scaled-stride4 bw0 eff-s)
                       (fxor (fxshl (if (fx= nf 1) 0 (scaled-stride4 bw1 c-sc)) 20)
@@ -771,13 +763,13 @@
                        (if (fx= nf 1) (i32-vec-make 0 0) (alloc-scaled-plane bw1 (i64-vec-ref bh 1) c-sc))
                        (if (fx= nf 1) (i32-vec-make 0 0) (alloc-scaled-plane bw2 (i64-vec-ref bh 2) c-sc)))))
 
-  ;; Builds 64-entry scale-filtered qzz table (sc=0 keeps all 64 slots; sc=2/4/8 zeroes inactive AC slots).
+  ;; Builds 64-entry scale-filtered qzz table (sc<=1 keeps all 64 slots; sc=2/4/8 zeroes inactive AC slots).
   (def- make-qzz-cscale ((qt i64-vec) (sc i64) (k i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= k 64)
       dst
       (let* ((nat (idct/zz-to-nat k)) (row (fxshr nat 3)) (col (fxand nat 7))
              (ok (cond
-                   ((or (fx= k 0) (fx= sc 0)) t)
+                   ((or (fx= k 0) (fx<= sc 1)) t)
                    ((fx= sc 8) nil)
                    ((fx= sc 2) (and (not (fx= row 4)) (not (fx= col 4))))
                    (t (and (or (fx= row 0) (fx= (fxand row 1) 1))
@@ -821,7 +813,7 @@
          (let* ((rw0 (i64-vec-ref st 4)) (pos (i64-vec-ref st 0))
                 (rw1 (fx- rw0 (fx- pos (i64-vec-ref st 15)))))
            (match (verify-eoi data (len data) pos (i64-vec-ref st 3) rw1 (not (fx= (i64-vec-ref st 14) 0)))
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (jt-err e))
              ((res/Ok eoi-pr)
               (res/Ok (cons dst (if (car eoi-pr) (fx- rw0 (cdr eoi-pr)) (fx- -1 (cdr eoi-pr)))))))))
         ((fx>= mx mc)
@@ -848,7 +840,7 @@
                                              (vec-ref tabs (fx+ ci 6)) ci eff-s st))
                 (err (i64-vec-ref s1 5)))
            (if (not (fx= err 0))
-             (res/Err (scan-err-str data s1))
+             (jt-err (scan-err-str data s1))
              (let* (((cs1 !u8-vec) (idct-scaled-u8! s1 cur-s off strd eff-s))
                     (dri (fxand g1 131071))
                     (do-rst (and (fx= ci 2) (fx> dri 0) (fx= rst-left 1)
@@ -856,7 +848,7 @@
                (if do-rst
                  (let* (((sr !i64-vec) (consume-rst! data s1)) (re (i64-vec-ref sr 5)))
                    (if (not (fx= re 0))
-                     (res/Err (scan-err-str data sr))
+                     (jt-err (scan-err-str data sr))
                      (base-444-stream! data g0 g1 tabs my (fx+ mx 1) 0 dri sr cs1 cpack dst)))
                  (let ((nmx (if (fx< ci 2) mx (fx+ mx 1)))
                        (nci (if (fx< ci 2) (fx+ ci 1) 0))
@@ -864,24 +856,25 @@
                    (base-444-stream! data g0 g1 tabs my nmx nci nrst s1 cs1 cpack dst))))))))))
 
   ;; Populates component i..nf-1 entries of the 9-entry component table vector [dc0..nf-1, ac0..nf-1, qz0..nf-1].
-  (def- build-comp-tabs ((hdr jpg/JpegHeader) (sc i64) (nf i64) (i i64) (dst (vec i64-vec))) -> (vec i64-vec)
+  (def- build-comp-tabs ((hdr jpg/JpegHeader) (y-sc i64) (c-sc i64) (nf i64) (i i64) (dst (vec i64-vec))) -> (vec i64-vec)
     (if (fx>= i nf)
       dst
       (let* ((dc (vec-ref (jpg/jpegheader-dc-tabs hdr) (i64-vec-ref (jpg/jpegheader-sc-td hdr) i)))
              (ac (vec-ref (jpg/jpegheader-ac-tabs hdr) (i64-vec-ref (jpg/jpegheader-sc-ta hdr) i)))
+             (sc (if (fx= i 0) y-sc c-sc))
              (qz (make-qzz-cscale (vec-ref (jpg/jpegheader-qts hdr) (i64-vec-ref (jpg/jpegheader-comp-qt hdr) i))
                                   sc 0 (i64-vec-make 64 0))))
-        (build-comp-tabs hdr sc nf (fx+ i 1) (vec-set (vec-set (vec-set dst i dc) (fx+ i 3) ac) (fx+ i 6) qz)))))
+        (build-comp-tabs hdr y-sc c-sc nf (fx+ i 1) (vec-set (vec-set (vec-set dst i dc) (fx+ i 3) ac) (fx+ i 6) qz)))))
 
   ;; Attempts fused R5 flt=16+9 scaled decode (4:2:0 or 4:4:4) when dri==0, EOI-terminated, and chroma tables match.
   (def- try-base-r5-scaled ((data str) (hdr jpg/JpegHeader) (eff-s i64) (h0 i64) (dri i64)
                             (max-bytes i64) (rw0 i64) (full-n i64) (sos i64)) -> (res/Result (pair u8-vec i64) str)
     (if (not (and (fx= dri 0) (fx>= rw0 full-n) (fx>= full-n 2) (fx= (bytes-u16be-at data (fx- full-n 2)) 65497)))
-      (res/Err "")
+      (jt-err "")
       (let* ((td (jpg/jpegheader-sc-td hdr)) (ta (jpg/jpegheader-sc-ta hdr)) (cqt (jpg/jpegheader-comp-qt hdr))
              (td1 (i64-vec-ref td 1)) (ta1 (i64-vec-ref ta 1)) (q1 (i64-vec-ref cqt 1)))
         (if (or (not (fx= td1 (i64-vec-ref td 2))) (not (fx= ta1 (i64-vec-ref ta 2))) (not (fx= q1 (i64-vec-ref cqt 2))))
-          (res/Err "")
+          (jt-err "")
           (let* ((dc-t (jpg/jpegheader-dc-tabs hdr)) (ac-t (jpg/jpegheader-ac-tabs hdr)) (qts (jpg/jpegheader-qts hdr))
                  (dc0 (vec-ref dc-t (i64-vec-ref td 0))) (ac0 (vec-ref ac-t (i64-vec-ref ta 0)))
                  (dc1 (vec-ref dc-t td1)) (ac1 (vec-ref ac-t ta1))
@@ -898,7 +891,7 @@
           (full-n (len data)) (sos (jpg/jpegheader-sos-pos hdr)))
       (if (or (not (fx= (jpg/jpegheader-ncomp hdr) 3)) (not (eq (jpg/resolve-colorspace hdr) 'ycbcr))
               (not (fast-scaled-layout? 3 ch cv)))
-        (res/Err "")
+        (jt-err "")
         (let ((h0 (i64-vec-ref ch 0)) (dri (jpg/jpegheader-dri hdr)))
           (cond
             ((fx= h0 2) (try-base-r5-scaled data hdr eff-s 2 dri max-bytes rw0 full-n sos))
@@ -910,10 +903,10 @@
                        (lim-b (if (fx< max-bytes 268435456) max-bytes 268435456))
                        (mc (jpg/jpegheader-mcu-cols hdr)) (mrows (jpg/jpegheader-mcu-rows hdr)))
                   (if (or (fx> out-b lim-b) (fx> mc 262143) (fx> mrows 262143) (fx> dri 131071))
-                    (res/Err "")
+                    (jt-err "")
                     (let* ((ms (fx/ 8 eff-s)) (pw (fx* mc ms))
                            (e (i64-vec-make 0 0))
-                           (tabs (build-comp-tabs hdr eff-s 3 0 (vec e e e e e e e e e)))
+                           (tabs (build-comp-tabs hdr eff-s eff-s 3 0 (vec e e e e e e e e e)))
                            (g0 (fxor (fxshl sw 40) (fxor (fxshl sh 20) pw)))
                            (g1 (fxor (fxshl mc 42) (fxor (fxshl mrows 24) (fxor (fxshl ms 21) (fxor (fxshl eff-s 17) dri)))))
                            ;; Allocate dst BEFORE small scratch so st and cur-s stay in the nursery.
@@ -922,14 +915,14 @@
                            ((cur-s !u8-vec) (u8-vec-make (fx* (fx* ms pw) 3) 0))
                            ((cpack !u8-vec) (u8-vec-make (if (fx= pw sw) 0 (fxshl sw 1)) 0)))
                       (base-444-stream! data g0 g1 tabs 0 0 0 dri st0 cur-s cpack dst0)))))))
-            (t (res/Err "")))))))
+            (t (jt-err "")))))))
 
   ;; Decodes baseline/extended JPEG at allowlisted eff-s in {2, 4, 8}, falling back to eff-s=1 on multi-scan partitioning.
   (def- decode-base-scaled ((data str) (lay jpg/JpegSofLayout) (eff-s i64) (lim img/ImageLimits)
                             (rem-work i64) (lenient bool)) -> (res/Result (pair img/Image i64) str)
     (match (jpg/jpeg-parse-header data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim)
                                   (img/imagelimits-max-bytes lim) rem-work)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (jt-err e))
       ((res/Ok pr)
        (let* ((hdr (car pr)) (rw1 (cdr pr)) (nf (jpg/jpegheader-ncomp hdr)) (ns (jpg/jpegheader-ns hdr))
               (sc-idx (jpg/jpegheader-sc-idx hdr))
@@ -942,29 +935,29 @@
                   (sw (jtg/jpeg-scaled-dim w eff-s)) (sh (jtg/jpeg-scaled-dim h eff-s))
                   (scan-cost (fx+ (fx* (jpg/jpegsoflayout-total-blocks lay) 64) (fx* (fx* sw sh) nf))))
              (if (fx< rw1 scan-cost)
-               (res/Err "jpeg: work budget exceeded")
+               (jt-err "jpeg: work budget exceeded")
                (let* ((full-n (len data)) (sos (jpg/jpegheader-sos-pos hdr))
                       (rw0 (fx- rw1 scan-cost))
                       (scan-end (jcol/prog-budget-end full-n sos rw0))
                       (min-err (base-scaled-min-bytes-err data full-n scan-end hdr)))
                  (if (not (fx= min-err 0))
-                   (res/Err (if (fx= min-err 5) "jpeg: work budget exceeded" "jpeg: truncated entropy-coded scan"))
+                   (jt-err (if (fx= min-err 5) "jpeg: work budget exceeded" "jpeg: truncated entropy-coded scan"))
                    (match (try-base-fast data hdr eff-s sw sh (img/imagelimits-max-bytes lim) rw0 scan-end lenient)
                      ((res/Ok rpr)
                       (if (fx< (cdr rpr) 0)
                         (fallback-full-decode data lay lim (fx- -1 (cdr rpr)) lenient)
                         (match (img/image-make-cs sw sh 3 8 'rgb (car rpr))
-                          ((res/Err e) (res/Err e))
+                          ((res/Err e) (jt-err e))
                           ((res/Ok im) (res/Ok (cons im (fx- rw0 (cdr rpr))))))))
                      ((res/Err b4e)
                       (if (not (equal b4e ""))
-                        (res/Err b4e)
+                        (jt-err b4e)
                         (match (run-base-scaled-scan data hdr eff-s (init-scan-st sos rw0 scan-end))
-                          ((res/Err e) (res/Err e))
+                          ((res/Err e) (jt-err e))
                           ((res/Ok out)
                            (let ((pos (scaledscanout-pos out)))
                              (match (verify-eoi data full-n pos (scaledscanout-mk out) (fx- rw0 (fx- pos sos)) lenient)
-                               ((res/Err e) (res/Err e))
+                               ((res/Err e) (jt-err e))
                                ((res/Ok eoi-pr)
                                 (if (not (car eoi-pr))
                                   (fallback-full-decode data lay lim (cdr eoi-pr) lenient)
@@ -972,7 +965,7 @@
                                                                   (if (fx= nf 1) (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-bw hdr))
                                                                   (jpg/jpegheader-max-h hdr) (jpg/jpegheader-max-v hdr) eff-s)))
                                     (match (assemble-scaled-img sw sh nf (jpg/resolve-colorspace hdr) (scaledscanout-planes out) geom)
-                                      ((res/Err e) (res/Err e))
+                                      ((res/Err e) (jt-err e))
                                       ((res/Ok im) (res/Ok (cons im (cdr eoi-pr))))))))))))))))))))))))
 
   ;; Dispatches validated scaled decode to full fallback, progressive scaled, or baseline scaled under lenient flag.
@@ -988,42 +981,44 @@
   (def jpeg-decode-scaled-work ((data str) (scale i64) (lim img/ImageLimits)
                                 (max-work i64)) -> (res/Result (pair img/Image i64) str)
     (cond
-      ((not (jtg/jpeg-scale-ok? scale)) (res/Err "jpeg: invalid IDCT scale factor (must be 1, 2, 4, or 8)"))
+      ((not (jtg/jpeg-scale-ok? scale)) (jt-err "jpeg: invalid IDCT scale factor (must be 1, 2, 4, or 8)"))
       (t (match (jpg/jpeg-probe-sof-layout-work data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim) max-work)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (jt-err e))
            ((res/Ok lp)
             (let* ((lay (car lp)) (rw0 (cdr lp))
                    (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
                    (eff-s (if (and (fx> scale 1) (jpg/jpegsoflayout-fast-layout lay)) scale 1))
                    (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s)))
               (match (img/image-check-dims ew eh nf 8 lim)
-                ((res/Err e) (res/Err (cat "jpeg: " e)))
+                ((res/Err e) (jt-err (cat "jpeg: " e)))
                 ((res/Ok _) (dispatch-scaled data lay eff-s lim rw0 nil)))))))))
 
   ;; Reduced decoding with explicit work budget and opt-in lenient missing-EOI / trailing-marker tolerance.
   (def jpeg-decode-scaled-work-lenient ((data str) (scale i64) (lim img/ImageLimits)
                                         (max-work i64) (allow-missing-eoi bool)) -> (res/Result (pair img/Image i64) str)
     (cond
-      ((not (jtg/jpeg-scale-ok? scale)) (res/Err "jpeg: invalid IDCT scale factor (must be 1, 2, 4, or 8)"))
+      ((not allow-missing-eoi)
+       (jpeg-decode-scaled-work data scale lim max-work))
+      ((not (jtg/jpeg-scale-ok? scale)) (jt-err "jpeg: invalid IDCT scale factor (must be 1, 2, 4, or 8)"))
       (t (match (jpg/jpeg-probe-sof-layout-work data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim) max-work)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (jt-err e))
            ((res/Ok lp)
             (let* ((lay (car lp)) (rw0 (cdr lp))
                    (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
                    (eff-s (if (and (fx> scale 1) (jpg/jpegsoflayout-fast-layout lay)) scale 1))
                    (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s)))
               (match (img/image-check-dims ew eh nf 8 lim)
-                ((res/Err e) (res/Err (cat "jpeg: " e)))
-                ((res/Ok _) (dispatch-scaled data lay eff-s lim rw0 allow-missing-eoi)))))))))
+                ((res/Err e) (jt-err (cat "jpeg: " e)))
+                ((res/Ok _) (dispatch-scaled data lay eff-s lim rw0 t)))))))))
 
   ;; Reduced decoding under the default 512M work budget (strict EOI), preserving the framing-only discarded-AC contract.
   (def jpeg-decode-scaled ((data str) (scale i64) (lim img/ImageLimits)) -> (res/Result img/Image str)
     (match (jpeg-decode-scaled-work data scale lim 536870912)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (jt-err e))
       ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Reduced decoding under the default 512M work budget with opt-in lenient missing-EOI / trailing-marker tolerance.
   (def jpeg-decode-scaled-lenient ((data str) (scale i64) (lim img/ImageLimits)) -> (res/Result img/Image str)
     (match (jpeg-decode-scaled-work-lenient data scale lim 536870912 t)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (jt-err e))
       ((res/Ok pr) (res/Ok (car pr))))))

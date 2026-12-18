@@ -25,28 +25,40 @@
   ;; Camera preset schema version constant (Addendum Section 2).
   (def media-preset-version () -> i64 1)
 
+  ;; Non-inlined Result Err builder for preset-stages (keeps cold error paths compact under -Os).
+  (def- err-stages ((msg str)) -> (res/Result (list mfilt/FilterStage) str)
+    (if (fx< (len msg) 0) (err-stages msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for PipePlan admission (prevents -Os inlining & ret-sroa bloat).
+  (def- err-pplan ((msg str)) -> (res/Result PipePlan str)
+    (if (fx< (len msg) 0) (err-pplan msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for Frame pipeline entrypoints (keeps cold error paths compact).
+  (def- err-pframe ((msg str)) -> (res/Result mf/Frame str)
+    (if (fx< (len msg) 0) (err-pframe msg) (res/Err msg)))
+
+  ;; Shared camera preset stage-list builder (each FilterStage constructor emitted once across all presets).
+  (def- build-preset ((use-mat? bool) (sat i64) (con i64) (bri i64)
+                      (vig-s i64) (vig-r0 i64) (gr-amt i64) (seed i64)) -> (res/Result (list mfilt/FilterStage) str)
+    (let* ((s0 (if (fx> gr-amt 0) (cons (mfilt/FilterGrain gr-amt seed) nil) nil))
+           (s1 (if (fx> vig-s 0) (cons (mfilt/FilterVignette vig-s vig-r0 256) s0) s0))
+           (s2 (if (fx> bri 0) (cons (mfilt/FilterBrightness bri) s1) s1))
+           (s3 (if (fx> con 0) (cons (mfilt/FilterContrast con) s2) s2))
+           (s4 (if (fx>= sat 0) (cons (mfilt/FilterSaturation sat) s3) s3))
+           (s5 (if use-mat? (cons (mfilt/color-matrix-stage 274 10 0 0 0 260 6 0 0 0 236 0) s4) s4)))
+      (res/Ok s5)))
+
   ;; Returns the versioned FilterStage list for preset name and frame-seed (0..2^31-1).
   (def preset-stages ((name str) (frame-seed i64)) -> (res/Result (list mfilt/FilterStage) str)
     (cond
       ((or (fx< frame-seed 0) (fx> frame-seed 2147483647))
-       (res/Err "media: preset frame-seed out of [0, 2147483647]"))
+       (err-stages "media: preset frame-seed out of [0, 2147483647]"))
       ((equal name "none") (res/Ok nil))
-      ((equal name "warm-film")
-       (res/Ok (list (mfilt/color-matrix-stage 274 10 0 0 0 260 6 0 0 0 236 0)
-                     (mfilt/FilterContrast 276)
-                     (mfilt/FilterVignette 90 96 256)
-                     (mfilt/FilterGrain 8 frame-seed))))
-      ((equal name "mono")
-       (res/Ok (list (mfilt/FilterSaturation 0)
-                     (mfilt/FilterContrast 294)
-                     (mfilt/FilterVignette 64 112 256))))
-      ((equal name "vivid")
-       (res/Ok (list (mfilt/FilterSaturation 346)
-                     (mfilt/FilterContrast 282)
-                     (mfilt/FilterBrightness 6))))
-      ((equal name "vignette")
-       (res/Ok (list (mfilt/FilterVignette 154 64 256))))
-      (t (res/Err "media: unknown camera preset"))))
+      ((equal name "warm-film") (build-preset t -1 276 0 90 96 8 frame-seed))
+      ((equal name "mono") (build-preset nil 0 294 0 64 112 0 0))
+      ((equal name "vivid") (build-preset nil 346 282 6 0 0 0 0))
+      ((equal name "vignette") (build-preset nil -1 0 0 154 64 0 0))
+      (t (err-stages "media: unknown camera preset"))))
 
   ;; Stage order selector: GradeThenResize (G5 primary) or ResizeThenGrade (W6 preview fallback).
   (data PipeOrder
@@ -142,12 +154,6 @@
       ((OrderGradeThenResize) t)
       ((OrderResizeThenGrade) nil)))
 
-  ;; Unpacks PipeResize into (has-resize?, dst-w, dst-h, rmode-opt) in one small match.
-  (def- unpack-resize ((rz PipeResize) (src-w i64) (src-h i64)) -> (values bool i64 i64 (res/Option mres/ResizeMode))
-    (match rz
-      ((NoResize) (values nil src-w src-h (res/None)))
-      ((DoResize dw dh rmode) (values t dw dh (res/Some rmode)))))
-
   ;; Returns the ResizeMode from a PipeResize (defaulting to ResizeArea for NoResize).
   (def- resize-mode-of ((rz PipeResize)) -> mres/ResizeMode
     (match rz
@@ -165,17 +171,17 @@
   ;; Computes LUT working bytes and 1D-fusion setup work in one small match on pipespec-lut.
   (def- lut-admit-costs ((lut-opt (res/Option mlut/Lut3D))
                          (stages (list mfilt/FilterStage))) -> (values i64 i64)
-    (if (res/none-p lut-opt)
-      (values 0 0)
-      (let* ((lut (res/some-val lut-opt))
-             (n-fuse (if (mlut/lut-can-compose-1d? lut) (count-leading-1d-stages stages 0) 0))
-             (base (mlut/lut-working-bytes lut)))
-        (if (fx> n-fuse 0)
-          (values (mf/sat-bytes-add base
-                    (mf/sat-bytes-add (mlut/lut-fusion-extra-bytes lut) (if (fx> n-fuse 1) 320 0)))
-                  (mf/sat-work-add (mlut/lut-fusion-work lut)
-                                   (mf/sat-work-mul 256 (fx- n-fuse 1))))
-          (values base 0)))))
+    (match lut-opt
+      ((res/None) (values 0 0))
+      ((res/Some lut)
+       (let* ((n-fuse (if (mlut/lut-can-compose-1d? lut) (count-leading-1d-stages stages 0) 0))
+              (base (mlut/lut-working-bytes lut)))
+         (if (fx> n-fuse 0)
+           (values (mf/sat-bytes-add base
+                     (mf/sat-bytes-add (mlut/lut-fusion-extra-bytes lut) (if (fx> n-fuse 1) 320 0)))
+                   (mf/sat-work-add (mlut/lut-fusion-work lut)
+                                    (mf/sat-work-mul 256 (fx- n-fuse 1))))
+           (values base 0))))))
 
   ;; Builds the libyuv YUV fractional LUT when yuv-in? and YuvLibyuvBt601 are active, else empty u8-vec.
   (def- yuv-libyuv-lut ((yuv-in? bool) (ym myuv/YuvMode)) -> u8-vec
@@ -186,36 +192,49 @@
   ;; Fuses optional Lut3D with leading 1D stages (and leading FilterVignette on rgba8 RG/GB/B LUTs) and builds LutPlan.
   (def- build-lut-plan ((lut-opt (res/Option mlut/Lut3D)) (pipe-ch i64)
                         (fp0 mfilt/FilterPlan)) -> (values mfilt/FilterPlan (res/Option mlut/LutPlan) (res/Option i32-vec))
-    (if (res/none-p lut-opt)
-      (values fp0 (res/None) (res/None))
-      (bind ((lut1 mlut/Lut3D) (fp1 mfilt/FilterPlan)) (fuse-lut-with-1d (res/some-val lut-opt) fp0)
-        (let ((lp (mlut/lut-plan lut1)))
-          (if (and (fx= pipe-ch 4) (mlut/lut-plan-can-fuse-vig? lp))
-            (bind ((vt (res/Option i32-vec)) (fp2 mfilt/FilterPlan)) (mfilt/filter-pop-leading-vignette fp1)
-              (values fp2 (res/Some lp) vt))
-            (values fp1 (res/Some lp) (res/None)))))))
+    (match lut-opt
+      ((res/None) (values fp0 (res/None) (res/None)))
+      ((res/Some lut0)
+       (bind ((lut1 mlut/Lut3D) (fp1 mfilt/FilterPlan)) (fuse-lut-with-1d lut0 fp0)
+         (let ((lp (mlut/lut-plan lut1)))
+           (if (and (fx= pipe-ch 4) (mlut/lut-plan-can-fuse-vig? lp))
+             (bind ((vt (res/Option i32-vec)) (fp2 mfilt/FilterPlan)) (mfilt/filter-pop-leading-vignette fp1)
+               (values fp2 (res/Some lp) vt))
+             (values fp1 (res/Some lp) (res/None))))))))
 
-  ;; Combines shared, per-band, band-output, metadata, and final working bytes for serial/banded/parallel modes.
-  (def- combine-band-wb ((par? bool) (bands i64) (b-shared i64) (b-band-work i64)
+  ;; Combines shared, per-band, band-output, metadata, and final working bytes (bands-par = (bands<<1)|par).
+  (def- combine-band-wb ((bands-par i64) (b-shared i64) (b-band-work i64)
                          (b-band-out i64) (b-band-meta i64) (b-final i64)) -> i64
-    (cond
-      (par?
-       (bsum4 b-shared
-              (mf/sat-bytes-mul bands (bsum4 b-band-work (mf/sat-bytes-mul 2 b-band-out) 4194304 0))
-              b-band-meta b-final))
-      ((fx> bands 1)
-       (bsum4 b-shared b-band-work (mf/sat-bytes-mul bands b-band-out) (mf/sat-bytes-add b-band-meta b-final)))
-      (t (bsum4 b-shared b-band-work b-final 0))))
+    (let ((par? (fx= (fxand bands-par 1) 1))
+          (bands (fxshr bands-par 1)))
+      (cond
+        (par?
+         (bsum4 b-shared
+                (mf/sat-bytes-mul bands (bsum4 b-band-work (mf/sat-bytes-mul 2 b-band-out) 4194304 0))
+                b-band-meta b-final))
+        ((fx> bands 1)
+         (bsum4 b-shared b-band-work (mf/sat-bytes-mul bands b-band-out) (mf/sat-bytes-add b-band-meta b-final)))
+        (t (bsum4 b-shared b-band-work b-final 0)))))
 
   ;; Computes exact W_pipe work total per Addendum Section 6.4.
-  (def- compute-pipe-work ((bands i64) (par? bool) (yuv-in? bool) (has-resize? bool)
-                           (has-lut? bool) (need-strip? bool) (pipe-ch i64)
-                           (src-w i64) (tot-sh i64) (grade-w i64) (grade-rows i64) (out-bytes i64)
-                           (fpf mfilt/FilterPreflight) (w-fuse i64) (w-resize i64)) -> i64
-    (let* ((ns (mfilt/filterpreflight-n-stages fpf))
+  ;; p-cfg = (bands << 6) | (par?<<5) | (yuv?<<4) | (has-rsz?<<3) | (has-lut?<<2) | (need-strip?<<1) | (ch==3? 1 : 0).
+  ;; p-wh  = (src-w - 1) | ((grade-w - 1) << 20).
+  (def- compute-pipe-work ((p-cfg i64) (p-wh i64) (tot-sh i64) (grade-rows i64)
+                           (out-bytes i64) (fpf mfilt/FilterPreflight)
+                           (w-fuse i64) (w-resize i64)) -> i64
+    (let* ((bands (fxshr p-cfg 6))
+           (par? (fx= (fxand (fxshr p-cfg 5) 1) 1))
+           (yuv-in? (fx= (fxand (fxshr p-cfg 4) 1) 1))
+           (has-resize? (fx= (fxand (fxshr p-cfg 3) 1) 1))
+           (has-lut? (fx= (fxand (fxshr p-cfg 2) 1) 1))
+           (need-strip? (fx= (fxand (fxshr p-cfg 1) 1) 1))
+           (pipe-ch (if (fx= (fxand p-cfg 1) 1) 3 4))
+           (src-w (fx+ (fxand p-wh 1048575) 1))
+           (grade-w (fx+ (fxshr p-wh 20) 1))
+           (ns (mfilt/filterpreflight-n-stages fpf))
            (nv (mfilt/filterpreflight-n-vig fpf))
            (wpx (mfilt/filterpreflight-w-px fpf))
-           (w-band-walk (if has-resize? 0 (fx* 8 bands)))
+           (w-band-walk (if has-resize? 0 (fxshl bands 3)))
            (w-stage-pf (mf/sat-work-mul 16 ns))
            (w-setup (wsum4 (if yuv-in? 256 0) (if has-lut? 256 0) w-fuse
                            (mf/sat-work-mul 256
@@ -229,31 +248,137 @@
            (w-vig (mf/sat-work-mul 257 nv))
            (w-flt (mf/sat-work-mul wpx (mf/sat-work-mul grade-w grade-rows)))
            (w-asm (if (and (fx> bands 1) (not has-resize?))
-                    (mf/sat-work-add (fx* 64 bands) out-bytes) 0))
+                    (mf/sat-work-add (fxshl bands 6) out-bytes) 0))
            (w-pxf (if (and par? (not has-resize?))
-                    (mf/sat-work-add (fx* 64 bands) (mf/sat-work-mul 2 out-bytes)) 0)))
+                    (mf/sat-work-add (fxshl bands 6) (mf/sat-work-mul 2 out-bytes)) 0)))
       (wsum4 (wsum4 16 w-band-walk w-stage-pf w-setup)
              (wsum4 w-yuv w-strip w-direct w-resize)
              (wsum4 w-lut w-vig w-flt w-asm)
              w-pxf)))
 
+  ;; Computes exact B_pipe and W_pipe per Addendum Section 6.4 and builds shared tables if admitted (10 packed params).
+  ;; p-dims = (dst-w-1) | ((dst-h-1)<<20) | (rmode-code<<40) where rmode-code: 0=none, 1=bilinear, 2=area.
+  ;; p-sh   = (max-sh-1) | ((tot-sh-1)<<20).
+  (def- admit-finalize ((src mf/Frame) (spec PipeSpec) (bands-par i64) (p-dims i64)
+                        (fpf mfilt/FilterPreflight) (plim mf/PipelineLimits)
+                        (b-taps i64) (b-band-h i64) (w-resize i64) (p-sh i64)) -> (res/Result PipePlan str)
+    (let* ((sfmt (mf/frame-format src))
+           (yuv-in? (mf/format-is-yuv? sfmt))
+           (pipe-ch (if (eq sfmt 'rgb8) 3 4))
+           (out-fmt (if (eq sfmt 'rgb8) 'rgb8 'rgba8))
+           (src-w (mf/frame-width src))
+           (src-h (mf/frame-height src))
+           (dst-w (fx+ (fxand p-dims 1048575) 1))
+           (dst-h (fx+ (fxand (fxshr p-dims 20) 1048575) 1))
+           (rc (fxshr p-dims 40))
+           (has-resize? (fx> rc 0))
+           (max-sh (fx+ (fxand p-sh 1048575) 1))
+           (tot-sh (fx+ (fxshr p-sh 20) 1))
+           (out-bytes (fx* (fx* dst-w dst-h) pipe-ch))
+           (par? (fx= (fxand bands-par 1) 1))
+           (bands (fxshr bands-par 1))
+           (max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
+           (b-band-out (mf/cap-align (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh dst-w) pipe-ch)))
+           (b-band-meta (mf/sat-bytes-add (mf/cap-align (fxshl bands 3)) (mf/sat-bytes-mul 224 bands)))
+           (b-final (mf/sat-bytes-add (mf/cap-align out-bytes) (mf/media-frame-meta-bytes)))
+           (gtr? (grade-then-resize? (pipespec-order spec)))
+           (has-lut? (res/some-p (pipespec-lut spec)))
+           (has-grade? (or has-lut? (fx> (mfilt/filterpreflight-n-stages fpf) 0)))
+           (need-strip? (or (and yuv-in? has-resize?)
+                            (and (not yuv-in?) gtr? has-resize? has-grade?)))
+           (strip-raw (if need-strip? (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh src-w) pipe-ch) 0)))
+      (if (fx> strip-raw 268435456)
+        (err-pplan "media: pipeline band strip exceeds 256 MiB single-vector limit")
+        (bind ((b-lut i64) (w-fuse i64)) (lut-admit-costs (pipespec-lut spec) (pipespec-stages spec))
+          (let* ((grade-w (if gtr? src-w dst-w))
+                 (grade-rows (if gtr? tot-sh dst-h))
+                 (b-filt-tabs (mf/sat-bytes-add (mfilt/filterpreflight-b-vig-tabs fpf)
+                                (mfilt/filterpreflight-b-lut-tabs fpf)))
+                 (b-shared (bsum4 b-taps b-lut (if yuv-in? 320 0) b-filt-tabs))
+                 (b-yuv-row (if yuv-in? (myuv/yuv-row-scratch-bytes src-w) 0))
+                 (b-filt-row (mfilt/filter-row-scratch-bytes fpf grade-w pipe-ch))
+                 (b-band-work (bsum4 (if need-strip? (mf/cap-align strip-raw) 0)
+                                     (if has-resize? b-band-h 0) b-yuv-row b-filt-row))
+                 (wb (combine-band-wb bands-par b-shared b-band-work b-band-out b-band-meta b-final))
+                 (p-cfg (fxor (fxshl bands 6)
+                              (fxor (if par? 32 0)
+                                    (fxor (if yuv-in? 16 0)
+                                          (fxor (if has-resize? 8 0)
+                                                (fxor (if has-lut? 4 0)
+                                                      (fxor (if need-strip? 2 0)
+                                                            (if (fx= pipe-ch 3) 1 0))))))))
+                 (p-wh (fxor (fx- src-w 1) (fxshl (fx- grade-w 1) 20)))
+                 (wk (compute-pipe-work p-cfg p-wh tot-sh grade-rows out-bytes fpf w-fuse w-resize))
+                 (err
+                  (cond
+                    ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
+                     "media: pipeline working bytes exceed limit")
+                    ((fx> wk (mf/pipelinelimits-max-work plim))
+                     "media: pipeline work exceeds limit")
+                    (t ""))))
+            (if (fx> (len err) 0)
+              (err-pplan err)
+              (let* ((fp0 (mfilt/filter-plan-from-preflight fpf))
+                     (rp (if has-resize?
+                           (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch
+                                                             (if (fx= rc 2) (mres/ResizeArea) (mres/ResizeBilinear))))
+                           (res/None)))
+                     (ylut (if (or (eq sfmt 'nv12) (eq sfmt 'nv21))
+                             (u8-vec-make 0 0)
+                             (yuv-libyuv-lut yuv-in? (pipespec-yuv-mode spec)))))
+                (bind ((fp1 mfilt/FilterPlan) (lplan (res/Option mlut/LutPlan)) (fvig (res/Option i32-vec)))
+                      (build-lut-plan (pipespec-lut spec) pipe-ch fp0)
+                  (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp1 ylut lplan fvig))))))))))
+
+  ;; Completes pipeline admission after filter stage-list preflight (6 register params).
+  (def- admit-after-filter ((src mf/Frame) (spec PipeSpec) (bands-par i64)
+                            (fpf mfilt/FilterPreflight) (flim mf/FrameLimits)
+                            (plim mf/PipelineLimits)) -> (res/Result PipePlan str)
+    (let* ((par? (fx= (fxand bands-par 1) 1))
+           (bands (fxshr bands-par 1))
+           (src-w (mf/frame-width src))
+           (src-h (mf/frame-height src))
+           (pipe-ch (if (eq (mf/frame-format src) 'rgb8) 3 4))
+           (rem1 (mfilt/filterpreflight-rem-work fpf)))
+      (match (pipespec-resize spec)
+        ((DoResize dst-w dst-h rmode)
+         (let* ((rc (match rmode ((mres/ResizeArea) 2) (_ 1)))
+                (p-dims (fxor (fx- dst-w 1) (fxor (fxshl (fx- dst-h 1) 20) (fxshl rc 40)))))
+           (match (mres/resize-admit src-w src-h dst-w dst-h pipe-ch rmode bands par? flim plim rem1)
+             ((res/Err e) (err-pplan e))
+             ((res/Ok rb)
+              (admit-finalize src spec bands-par p-dims fpf plim
+                              (mres/resizebudget-b-taps rb) (mres/resizebudget-b-band-h rb)
+                              (mres/resizebudget-work rb)
+                              (fxor (fx- (mres/resizebudget-max-band-src-h rb) 1)
+                                    (fxshl (fx- (mres/resizebudget-tot-band-src-h rb) 1) 20)))))))
+        ((NoResize)
+         (if (not (walk-noresize-bands? 0 bands rem1))
+           (err-pplan "media: work limit exceeded during admission")
+           (let* ((max-dh (fx/ (fx+ src-h (fx- bands 1)) bands))
+                  (b-band-out (mf/cap-align (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh src-w) pipe-ch))))
+             (if (and par? (fx>= b-band-out 1048576))
+               (err-pplan "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
+               (admit-finalize src spec bands-par
+                               (fxor (fx- src-w 1) (fxshl (fx- src-h 1) 20))
+                               fpf plim 0 0 0
+                               (fxor (fx- max-dh 1) (fxshl (fx- src-h 1) 20))))))))))
+
   ;; Validates and admits a camera pipeline call for serial or stock-parallel execution.
   (def pipeline-admit ((src mf/Frame) (spec PipeSpec) (bands i64) (par? bool)
                        (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result PipePlan str)
     (let* ((sfmt (mf/frame-format src))
-           (yuv-in? (mf/format-is-yuv? sfmt))
-           (ok-fmt? (or yuv-in? (eq sfmt 'rgba8) (eq sfmt 'rgb8))))
+           (ok-fmt? (or (mf/format-is-yuv? sfmt) (eq sfmt 'rgba8) (eq sfmt 'rgb8))))
       (if (not ok-fmt?)
-        (res/Err "media: pipeline accepts only 4:2:0 YUV, straight rgba8, or rgb8")
+        (err-pplan "media: pipeline accepts only 4:2:0 YUV, straight rgba8, or rgb8")
         (let* ((src-w (mf/frame-width src))
                (src-h (mf/frame-height src))
-               (pipe-ch (if (eq sfmt 'rgb8) 3 4))
-               (out-fmt (if (eq sfmt 'rgb8) 'rgb8 'rgba8)))
-          (bind ((has-resize? bool) (dst-w i64) (dst-h i64) (rmode-opt (res/Option mres/ResizeMode)))
-                (unpack-resize (pipespec-resize spec) src-w src-h)
-            (let* ((out-bytes (mg/check-dims-bytes dst-w dst-h pipe-ch 8
-                                (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                                (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim)))
+               (pipe-ch (if (eq sfmt 'rgb8) 3 4)))
+          (bind ((dst-w i64) (dst-h i64))
+                (match (pipespec-resize spec)
+                  ((NoResize) (values src-w src-h))
+                  ((DoResize dw dh _) (values dw dh)))
+            (let* ((out-bytes (mf/frame-check-dims dst-w dst-h pipe-ch 8 flim))
                    (err
                     (cond
                       ((fx< out-bytes 0) "media: pipeline output exceeds frame limits")
@@ -266,117 +391,41 @@
                        "media: pipeline working bytes exceed limit")
                       (t ""))))
               (if (fx> (len err) 0)
-                (res/Err err)
-                (let ((fres (mfilt/filter-preflight (pipespec-stages spec) (mf/pipelinelimits-max-work plim))))
-                  (if (res/err-p fres)
-                    (res/Err (res/err-err fres))
-                    (admit-after-filter src spec bands par? yuv-in? pipe-ch out-fmt has-resize? rmode-opt
-                                        src-w src-h dst-w dst-h out-bytes (res/ok-val fres) flim plim))))))))))
+                (err-pplan err)
+                (match (mfilt/filter-preflight (pipespec-stages spec) (mf/pipelinelimits-max-work plim))
+                  ((res/Err e) (err-pplan e))
+                  ((res/Ok fpf)
+                   (admit-after-filter src spec (fxor (fxshl bands 1) (if par? 1 0)) fpf flim plim))))))))))
 
-  ;; Completes pipeline admission after filter stage-list preflight.
-  (def- admit-after-filter ((src mf/Frame) (spec PipeSpec) (bands i64) (par? bool)
-                            (yuv-in? bool) (pipe-ch i64) (out-fmt sym)
-                            (has-resize? bool) (rmode-opt (res/Option mres/ResizeMode))
-                            (src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (out-bytes i64)
-                            (fpf mfilt/FilterPreflight)
-                            (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result PipePlan str)
-    (let ((rem1 (mfilt/filterpreflight-rem-work fpf)))
-      (cond
-        (has-resize?
-         (let ((rres (mres/resize-admit src-w src-h dst-w dst-h pipe-ch (res/some-val rmode-opt)
-                                        bands par? flim plim rem1)))
-           (if (res/err-p rres)
-             (res/Err (res/err-err rres))
-             (let ((rbud (res/ok-val rres)))
-               (admit-finalize src spec bands par? yuv-in? pipe-ch out-fmt t rmode-opt
-                               src-w src-h dst-w dst-h out-bytes fpf
-                               (mres/resizebudget-b-taps rbud) (mres/resizebudget-b-band-h rbud)
-                               (mres/resizebudget-b-band-out rbud) (mres/resizebudget-b-band-meta rbud)
-                               (mres/resizebudget-b-final rbud) (mres/resizebudget-work rbud)
-                               (mres/resizebudget-max-band-src-h rbud) (mres/resizebudget-tot-band-src-h rbud)
-                               plim)))))
-        ((not (walk-noresize-bands? 0 bands rem1))
-         (res/Err "media: work limit exceeded during admission"))
-        (t
-         (let* ((max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
-                (b-band-out (mf/cap-align (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh dst-w) pipe-ch)))
-                (b-band-meta (mf/sat-bytes-add (mf/cap-align (fx* 8 bands)) (mf/sat-bytes-mul 224 bands)))
-                (b-final (mf/sat-bytes-add (mf/cap-align out-bytes) (mf/media-frame-meta-bytes))))
-           (if (and par? (fx>= b-band-out 1048576))
-             (res/Err "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
-             (admit-finalize src spec bands par? yuv-in? pipe-ch out-fmt nil rmode-opt
-                             src-w src-h dst-w dst-h out-bytes fpf
-                             0 0 b-band-out b-band-meta b-final 0 max-dh dst-h plim)))))))
+  ;; Applies optional LUT plan (fused with leading vignette when eligible) and remaining filter stages in place (5 params).
+  (def- grade-buf! ((plan PipePlan) (use-src? bool) (gy0-rows i64) (buf !u8-vec) (off i64)) -> !u8-vec
+    (let* ((src (pipeplan-src plan))
+           (ch (pipeplan-pipe-ch plan))
+           (w (if use-src? (mf/frame-width src) (pipeplan-dst-w plan)))
+           (full-h (if use-src? (mf/frame-height src) (pipeplan-dst-h plan)))
+           (stride (fx* w ch))
+           (gy0 (fxand gy0-rows 1048575))
+           (rows (fx+ (fxshr gy0-rows 20) 1))
+           (lplan (pipeplan-lut-plan plan))
+           (fvig (pipeplan-fused-vig plan))
+           ((b1 !u8-vec)
+            (match lplan
+              ((res/None) buf)
+              ((res/Some lp)
+               (if (and (res/some-p fvig) (fx= ch 4))
+                 (mlut/lut-apply-plan-vig! lp (res/some-val fvig) buf off stride w full-h gy0 rows)
+                 (mlut/lut-apply-plan! lp buf off stride w rows ch))))))
+      (mfilt/filter-apply-band! (pipeplan-fplan plan) b1 off stride w full-h gy0 rows ch)))
 
-  ;; Computes exact B_pipe and W_pipe per Addendum Section 6.4 and builds shared tables if admitted.
-  (def- admit-finalize ((src mf/Frame) (spec PipeSpec) (bands i64) (par? bool)
-                        (yuv-in? bool) (pipe-ch i64) (out-fmt sym)
-                        (has-resize? bool) (rmode-opt (res/Option mres/ResizeMode))
-                        (src-w i64) (src-h i64) (dst-w i64) (dst-h i64) (out-bytes i64)
-                        (fpf mfilt/FilterPreflight)
-                        (b-taps i64) (b-band-h i64) (b-band-out i64) (b-band-meta i64)
-                        (b-final i64) (w-resize i64) (max-sh i64) (tot-sh i64)
-                        (plim mf/PipelineLimits)) -> (res/Result PipePlan str)
-    (let* ((gtr? (grade-then-resize? (pipespec-order spec)))
-           (has-lut? (res/some-p (pipespec-lut spec)))
-           (has-grade? (or has-lut? (fx> (mfilt/filterpreflight-n-stages fpf) 0)))
-           (need-strip? (or (and yuv-in? has-resize?)
-                            (and (not yuv-in?) gtr? has-resize? has-grade?)))
-           (strip-raw (if need-strip? (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh src-w) pipe-ch) 0)))
-      (if (fx> strip-raw 268435456)
-        (res/Err "media: pipeline band strip exceeds 256 MiB single-vector limit")
-        (let ((grade-w (if gtr? src-w dst-w))
-              (grade-rows (if gtr? tot-sh dst-h)))
-          (bind ((b-lut i64) (w-fuse i64)) (lut-admit-costs (pipespec-lut spec) (pipespec-stages spec))
-            (let* ((b-filt-tabs (mf/sat-bytes-add (mfilt/filterpreflight-b-vig-tabs fpf)
-                                  (mfilt/filterpreflight-b-lut-tabs fpf)))
-                   (b-shared (bsum4 b-taps b-lut (if yuv-in? 320 0) b-filt-tabs))
-                   (b-yuv-row (if yuv-in? (myuv/yuv-row-scratch-bytes src-w) 0))
-                   (b-filt-row (mfilt/filter-row-scratch-bytes fpf grade-w pipe-ch))
-                   (b-band-work (bsum4 (if need-strip? (mf/cap-align strip-raw) 0)
-                                       (if has-resize? b-band-h 0) b-yuv-row b-filt-row))
-                   (wb (combine-band-wb par? bands b-shared b-band-work b-band-out b-band-meta b-final))
-                   (wk (compute-pipe-work bands par? yuv-in? has-resize? has-lut? need-strip? pipe-ch
-                                          src-w tot-sh grade-w grade-rows out-bytes fpf w-fuse w-resize))
-                   (err
-                    (cond
-                      ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
-                       "media: pipeline working bytes exceed limit")
-                      ((fx> wk (mf/pipelinelimits-max-work plim))
-                       "media: pipeline work exceeds limit")
-                      (t ""))))
-              (if (fx> (len err) 0)
-                (res/Err err)
-                (let* ((fp0 (mfilt/filter-plan-from-preflight fpf))
-                       (rp (if has-resize?
-                             (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch (res/some-val rmode-opt)))
-                             (res/None)))
-                       (ylut (let ((sfmt (mf/frame-format src)))
-                               (if (or (eq sfmt 'nv12) (eq sfmt 'nv21))
-                                 (u8-vec-make 0 0)
-                                 (yuv-libyuv-lut yuv-in? (pipespec-yuv-mode spec))))))
-                  (bind ((fp1 mfilt/FilterPlan) (lplan (res/Option mlut/LutPlan)) (fvig (res/Option i32-vec)))
-                        (build-lut-plan (pipespec-lut spec) pipe-ch fp0)
-                    (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp1 ylut lplan fvig)))))))))))
-
-  ;; Applies optional LUT plan (fused with leading vignette when eligible) and remaining filter stages in place.
-  (def- grade-buf! ((lplan (res/Option mlut/LutPlan)) (fvig (res/Option i32-vec)) (fplan mfilt/FilterPlan)
-                     (buf !u8-vec) (off i64) (stride i64)
-                     (w i64) (full-h i64) (gy0 i64) (rows i64) (ch i64)) -> !u8-vec
-    (let (((b1 !u8-vec)
-           (cond
-             ((res/none-p lplan) buf)
-             ((and (res/some-p fvig) (fx= ch 4))
-              (mlut/lut-apply-plan-vig! (res/some-val lplan) (res/some-val fvig) buf off stride w full-h gy0 rows))
-             (t (mlut/lut-apply-plan! (res/some-val lplan) buf off stride w rows ch)))))
-      (mfilt/filter-apply-band! fplan b1 off stride w full-h gy0 rows ch)))
-
-  ;; Fills band strip rows [sy0, sy1) from src (YUV or packed rgb8/rgba8) into affine dst[dst-off..).
-  (def- fill-src-strip-into! ((src mf/Frame) (ymode myuv/YuvMode) (ylut u8-vec)
-                               (sy0 i64) (sy1 i64) (ch i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
-    (let* ((w (mf/frame-width src))
+  ;; Fills band strip rows [sy0, sy1) from plan's src (YUV or packed rgb8/rgba8) into affine dst[dst-off..) (5 params).
+  (def- fill-src-strip-into! ((plan PipePlan) (sy0 i64) (sy1 i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let* ((src (pipeplan-src plan))
+           (w (mf/frame-width src))
+           (ch (pipeplan-pipe-ch plan))
            (rows (fx- sy1 sy0))
-           (rb (fx* w ch)))
+           (rb (fx* w ch))
+           (ylut (pipeplan-y-frac-lut plan))
+           (ymode (pipespec-yuv-mode (pipeplan-spec plan))))
       (if (mf/format-is-yuv? (mf/frame-format src))
         (if (fx= (u8-vec-len ylut) 0)
           (myuv/yuv-convert-rows-into! src ymode sy0 sy1 dst dst-off rb)
@@ -386,37 +435,41 @@
                (soff (mg/plane-row-offset (mf/plane-offset p0) (mf/plane-row-stride p0) sy0)))
           (mrow/copy-strided-rows! dst dst-off rb sbuf soff (mf/plane-row-stride p0) rb 0 rows)))))
 
-  ;; Processes [ys, y1) in L2-hot step-row sub-strips (zero 8 MiB DRAM strip thrashing).
-  (def- exec-tiled-strips! ((plan PipePlan) (rplan mres/ResizePlan) (rmode mres/ResizeMode)
-                            (yuv-in? bool) (gtr? bool) (has-grade? bool) (src-w i64) (src-h i64) (src-rb i64)
-                            (dst-w i64) (dst-h i64) (out-rb i64) (ch i64)
-                            (y0 i64) (ys i64) (y1 i64) (step i64)
+  ;; Processes [ys, y1) in step-row sub-strips using 6 register params (handles both 1-shot and 24-row L2-tiled bands).
+  (def- exec-tiled-strips! ((plan PipePlan) (y-cfg i64) (ys i64)
                             (strip !u8-vec) (dst !u8-vec) (dst-off i64)) -> !u8-vec
-    (if (fx>= ys y1)
-      dst
-      (let* ((spec (pipeplan-spec plan))
-             (ye (let ((n (fx+ ys step))) (if (fx> n y1) y1 n)))
-             (ssy0 (mres/resize-band-sy0 rmode src-h dst-h ys))
-             (ssy1 (mres/resize-band-sy1 rmode src-h dst-h ye))
-             (srows (fx- ssy1 ssy0))
-             (orows (fx- ye ys))
-             (doff (fx+ dst-off (fx* (fx- ys y0) out-rb)))
-             (lplan (pipeplan-lut-plan plan))
-             (fvig (pipeplan-fused-vig plan))
-             (fplan (pipeplan-fplan plan))
-             ((st0 !u8-vec) (fill-src-strip-into! (pipeplan-src plan) (pipespec-yuv-mode spec)
-                                                  (pipeplan-y-frac-lut plan) ssy0 ssy1 ch strip 0))
-             ((st1 !u8-vec) (if (and gtr? has-grade?)
-                             (grade-buf! lplan fvig fplan st0 0 src-rb src-w src-h ssy0 srows ch)
-                             st0))
-             ((d1 !u8-vec) (if yuv-in?
-                             (mres/resize-band-opaque-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb)
-                             (mres/resize-band-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb)))
-             ((d2 !u8-vec) (if (and (not gtr?) has-grade?)
-                             (grade-buf! lplan fvig fplan d1 doff out-rb dst-w dst-h ys orows ch)
-                             d1)))
-        (exec-tiled-strips! plan rplan rmode yuv-in? gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
-                            y0 ye y1 step st1 d2 dst-off))))
+    (let ((y0 (fxand y-cfg 1048575))
+          (y1 (fx+ (fxand (fxshr y-cfg 20) 1048575) 1))
+          (step (fx+ (fxshr y-cfg 40) 1)))
+      (if (fx>= ys y1)
+        dst
+        (let* ((src (pipeplan-src plan))
+               (spec (pipeplan-spec plan))
+               (rplan (res/some-val (pipeplan-rplan plan)))
+               (rmode (resize-mode-of (pipespec-resize spec)))
+               (src-h (mf/frame-height src))
+               (dst-h (pipeplan-dst-h plan))
+               (ch (pipeplan-pipe-ch plan))
+               (src-rb (fx* (mf/frame-width src) ch))
+               (out-rb (fx* (pipeplan-dst-w plan) ch))
+               (yuv-in? (mf/format-is-yuv? (mf/frame-format src)))
+               (gtr? (grade-then-resize? (pipespec-order spec)))
+               (has-grade? (or (res/some-p (pipeplan-lut-plan plan)) (not (null (pipespec-stages spec)))))
+               (ye (let ((n (fx+ ys step))) (if (fx> n y1) y1 n)))
+               (ssy0 (mres/resize-band-sy0 rmode src-h dst-h ys))
+               (ssy1 (mres/resize-band-sy1 rmode src-h dst-h ye))
+               (doff (fx+ dst-off (fx* (fx- ys y0) out-rb)))
+               ((st0 !u8-vec) (fill-src-strip-into! plan ssy0 ssy1 strip 0))
+               ((st1 !u8-vec) (if (and gtr? has-grade?)
+                                (grade-buf! plan t (fxor ssy0 (fxshl (fx- (fx- ssy1 ssy0) 1) 20)) st0 0)
+                                st0))
+               ((d1 !u8-vec) (if yuv-in?
+                               (mres/resize-band-opaque-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb)
+                               (mres/resize-band-into! rplan st1 0 src-rb ssy0 ssy1 ys ye dst doff out-rb)))
+               ((d2 !u8-vec) (if (and (not gtr?) has-grade?)
+                               (grade-buf! plan nil (fxor ys (fxshl (fx- (fx- ye ys) 1) 20)) d1 doff)
+                               d1)))
+          (exec-tiled-strips! plan y-cfg ye st1 d2 dst-off)))))
 
   ;; Executes band b into affine dst[dst-off..] (zero shared mutable state across bands).
   (def- exec-band-into! ((plan PipePlan) (b i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
@@ -424,55 +477,44 @@
            (spec (pipeplan-spec plan))
            (src-w (mf/frame-width src))
            (src-h (mf/frame-height src))
-           (dst-w (pipeplan-dst-w plan))
            (dst-h (pipeplan-dst-h plan))
            (ch (pipeplan-pipe-ch plan))
            (bands (pipeplan-bands plan))
            (y0 (band-y0 b dst-h bands))
            (y1 (band-y0 (fx+ b 1) dst-h bands))
-           (out-rows (fx- y1 y0))
-           (out-rb (fx* dst-w ch))
-           (lplan (pipeplan-lut-plan plan))
-           (fvig (pipeplan-fused-vig plan))
-           (ylut (pipeplan-y-frac-lut plan))
-           (fplan (pipeplan-fplan plan))
-           (rp-opt (pipeplan-rplan plan)))
-      (if (res/none-p rp-opt)
-        (let (((b1 !u8-vec) (fill-src-strip-into! src (pipespec-yuv-mode spec) ylut y0 y1 ch dst dst-off)))
-          (grade-buf! lplan fvig fplan b1 dst-off out-rb dst-w dst-h y0 out-rows ch))
-        (let* ((rplan (res/some-val rp-opt))
-               (rmode (resize-mode-of (pipespec-resize spec)))
-               (sy0 (mres/resize-band-sy0 rmode src-h dst-h y0))
-               (sy1 (mres/resize-band-sy1 rmode src-h dst-h y1))
-               (src-rows (fx- sy1 sy0))
-               (src-rb (fx* src-w ch))
-               (yuv-in? (mf/format-is-yuv? (mf/frame-format src)))
-               (gtr? (grade-then-resize? (pipespec-order spec)))
-               (has-grade? (or (res/some-p lplan) (not (null (pipespec-stages spec)))))
-               (need-strip? (or yuv-in? (and gtr? has-grade?))))
-          (if (and need-strip? (fx> out-rows 24) (fx> (fx* src-rows src-rb) 1048576))
-            (let* ((bound (fx+ (fx/ (fx+ (fx* 24 src-h) (fx- dst-h 1)) dst-h) 2))
-                   (capacity (if (fx< bound src-rows) bound src-rows)))
-              (exec-tiled-strips! plan rplan rmode yuv-in? gtr? has-grade? src-w src-h src-rb dst-w dst-h out-rb ch
-                                  y0 y0 y1 24 (u8-vec-make (fx* capacity src-rb) 0) dst dst-off))
-            (let (((d1 !u8-vec)
-                   (if need-strip?
-                     (let* (((st0 !u8-vec) (fill-src-strip-into! src (pipespec-yuv-mode spec) ylut sy0 sy1 ch
-                                                                 (u8-vec-make (fx* src-rows src-rb) 0) 0))
-                            ((st1 !u8-vec) (if (and gtr? has-grade?)
-                                             (grade-buf! lplan fvig fplan st0 0 src-rb src-w src-h sy0 src-rows ch)
-                                             st0)))
-                       (if yuv-in?
-                         (mres/resize-band-opaque-into! rplan st1 0 src-rb sy0 sy1 y0 y1 dst dst-off out-rb)
-                         (mres/resize-band-into! rplan st1 0 src-rb sy0 sy1 y0 y1 dst dst-off out-rb)))
-                     (let* ((p0 (mf/frame-plane src 0))
-                            (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
-                            (soff (mg/plane-row-offset (mf/plane-offset p0) (mf/plane-row-stride p0) sy0)))
-                       (mres/resize-band-into! rplan sbuf soff (mf/plane-row-stride p0)
-                                               sy0 sy1 y0 y1 dst dst-off out-rb)))))
-              (if (and (not gtr?) has-grade?)
-                (grade-buf! lplan fvig fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
-                d1)))))))
+           (out-rows (fx- y1 y0)))
+      (match (pipeplan-rplan plan)
+        ((res/None)
+         (let (((b1 !u8-vec) (fill-src-strip-into! plan y0 y1 dst dst-off)))
+           (grade-buf! plan nil (fxor y0 (fxshl (fx- out-rows 1) 20)) b1 dst-off)))
+        ((res/Some rplan)
+         (let* ((rmode (resize-mode-of (pipespec-resize spec)))
+                (sy0 (mres/resize-band-sy0 rmode src-h dst-h y0))
+                (sy1 (mres/resize-band-sy1 rmode src-h dst-h y1))
+                (src-rows (fx- sy1 sy0))
+                (src-rb (fx* src-w ch))
+                (yuv-in? (mf/format-is-yuv? (mf/frame-format src)))
+                (gtr? (grade-then-resize? (pipespec-order spec)))
+                (has-grade? (or (res/some-p (pipeplan-lut-plan plan)) (not (null (pipespec-stages spec)))))
+                (need-strip? (or yuv-in? (and gtr? has-grade?))))
+           (if need-strip?
+             (let* ((tile? (and (fx> out-rows 24) (fx> (fx* src-rows src-rb) 1048576)))
+                    (step (if tile? 24 out-rows))
+                    (cap-rows (if tile?
+                                (let ((bd (fx+ (fx/ (fx+ (fx* 24 src-h) (fx- dst-h 1)) dst-h) 2)))
+                                  (if (fx< bd src-rows) bd src-rows))
+                                src-rows))
+                    (y-cfg (fxor y0 (fxor (fxshl (fx- y1 1) 20) (fxshl (fx- step 1) 40)))))
+               (exec-tiled-strips! plan y-cfg y0 (u8-vec-make (fx* cap-rows src-rb) 0) dst dst-off))
+             (let* ((p0 (mf/frame-plane src 0))
+                    (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
+                    (soff (mg/plane-row-offset (mf/plane-offset p0) (mf/plane-row-stride p0) sy0))
+                    (out-rb (fx* (pipeplan-dst-w plan) ch))
+                    ((d1 !u8-vec) (mres/resize-band-into! rplan sbuf soff (mf/plane-row-stride p0)
+                                                          sy0 sy1 y0 y1 dst dst-off out-rb)))
+               (if (and (not gtr?) has-grade?)
+                 (grade-buf! plan nil (fxor y0 (fxshl (fx- out-rows 1) 20)) d1 dst-off)
+                 d1))))))))
 
   ;; Executes band b into its own fresh u8-vec (totality-guarded; shared by serial banded and parallel media_par).
   (def pipeline-exec-band ((plan PipePlan) (b i64)) -> u8-vec
@@ -488,16 +530,18 @@
           (exec-band-into! plan b (u8-vec-make nbytes 0) 0)))))
 
   ;; Sums byte lengths of band outputs 0..bands-1 (returns -1 if any band size mismatches its expected span).
-  (def- check-band-lens ((bouts (vec u8-vec)) (b i64) (bands i64) (dst-w i64) (dst-h i64) (ch i64) (acc i64)) -> i64
-    (if (fx>= b bands)
-      acc
-      (let* ((y0 (band-y0 b dst-h bands))
-             (y1 (band-y0 (fx+ b 1) dst-h bands))
-             (want (fx* (fx- y1 y0) (fx* dst-w ch)))
-             (got (u8-vec-len (at bouts b))))
-        (if (not (fx= got want))
-          -1
-          (check-band-lens bouts (fx+ b 1) bands dst-w dst-h ch (fx+ acc got))))))
+  (def- check-band-lens ((plan PipePlan) (bouts (vec u8-vec)) (b i64) (acc i64)) -> i64
+    (let ((bands (pipeplan-bands plan)))
+      (if (fx>= b bands)
+        acc
+        (let* ((dst-h (pipeplan-dst-h plan))
+               (y0 (band-y0 b dst-h bands))
+               (y1 (band-y0 (fx+ b 1) dst-h bands))
+               (want (fx* (fx- y1 y0) (fx* (pipeplan-dst-w plan) (pipeplan-pipe-ch plan))))
+               (got (u8-vec-len (at bouts b))))
+          (if (not (fx= got want))
+            -1
+            (check-band-lens plan bouts (fx+ b 1) (fx+ acc got)))))))
 
   ;; Copies band u8-vec outputs into one contiguous final u8-vec.
   (def- assemble-go! ((bouts (vec u8-vec)) (b i64) (bands i64) (off i64) (dst !u8-vec)) -> !u8-vec
@@ -513,19 +557,18 @@
                                 (flim mf/FrameLimits)) -> (res/Result mf/Frame str)
     (let* ((dst-w (pipeplan-dst-w plan))
            (dst-h (pipeplan-dst-h plan))
-           (ch (pipeplan-pipe-ch plan))
            (bands (pipeplan-bands plan))
-           (tot (fx* dst-h (fx* dst-w ch))))
+           (tot (fx* dst-h (fx* dst-w (pipeplan-pipe-ch plan)))))
       (cond
-        ((not (fx= (len bouts) bands)) (res/Err "media: band output count mismatch"))
-        ((not (fx= (check-band-lens bouts 0 bands dst-w dst-h ch 0) tot))
-         (res/Err "media: band output length mismatch"))
+        ((not (fx= (len bouts) bands)) (err-pframe "media: band output count mismatch"))
+        ((not (fx= (check-band-lens plan bouts 0 0) tot))
+         (err-pframe "media: band output length mismatch"))
         ((fx= bands 1) (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) (at bouts 0) flim))
         (t
          (let (((out !u8-vec) (assemble-go! bouts 0 bands 0 (u8-vec-make tot 0))))
            (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim))))))
 
-  ;; Runs serial banded execution for b = 0..bands-1 into a vector of band u8-vecs.
+  ;; Runs serial banded execution for b = 0..bands-1 into a list of band u8-vecs.
   (def- run-serial-bands-go ((plan PipePlan) (b i64) (bands i64) (acc (list u8-vec))) -> (list u8-vec)
     (if (fx>= b bands)
       (reverse acc)
@@ -543,19 +586,18 @@
   ;; Runs camera pipeline serially with explicit band count B in [1, dst_h].
   (def pipeline-run-bands ((src mf/Frame) (spec PipeSpec) (bands i64)
                            (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
-    (let ((ares (pipeline-admit src spec bands nil flim plim)))
-      (if (res/err-p ares)
-        (res/Err (res/err-err ares))
-        (let* ((plan (res/ok-val ares))
-               (dst-w (pipeplan-dst-w plan))
-               (dst-h (pipeplan-dst-h plan))
-               (tot (fx* dst-h (fx* dst-w (pipeplan-pipe-ch plan)))))
-          (if (fx= bands 1)
-            (let (((out !u8-vec) (exec-band-into! plan 0 (u8-vec-make tot 0) 0)))
-              (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim))
-            (let* ((blist (run-serial-bands-go plan 0 bands nil))
-                   ((out !u8-vec) (assemble-list! blist 0 (u8-vec-make tot 0))))
-              (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim)))))))
+    (match (pipeline-admit src spec bands nil flim plim)
+      ((res/Err e) (err-pframe e))
+      ((res/Ok plan)
+       (let* ((dst-w (pipeplan-dst-w plan))
+              (dst-h (pipeplan-dst-h plan))
+              (tot (fx* dst-h (fx* dst-w (pipeplan-pipe-ch plan)))))
+         (if (fx= bands 1)
+           (let (((out !u8-vec) (exec-band-into! plan 0 (u8-vec-make tot 0) 0)))
+             (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim))
+           (let* ((blist (run-serial-bands-go plan 0 bands nil))
+                  ((out !u8-vec) (assemble-list! blist 0 (u8-vec-make tot 0))))
+             (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim)))))))
 
   ;; Runs camera pipeline serially with B = 1.
   (def pipeline-run ((src mf/Frame) (spec PipeSpec)

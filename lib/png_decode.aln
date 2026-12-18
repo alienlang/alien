@@ -12,6 +12,23 @@
   (import png_zlib :as pz)
   (import png_filter :as pf)
 
+  ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
+  (def- (err-r a) ((msg str)) -> (res/Result a str)
+    (let ((r (res/Err msg)))
+      (if (fx< (len msg) 0) (err-r msg) r)))
+
+  ;; Non-acyclic Err propagator for already-checked Err Results (zero err-err .rodata string; ret-sroa-opaque).
+  (def- (re-err a b) ((r (res/Result a str))) -> (res/Result b str)
+    (match r ((res/Err e) (err-r e)) ((res/Ok _) (re-err r))))
+
+  ;; Non-acyclic png-prefixed Err propagator (prevents callee ret-sroa cloning across image/* and png_zlib/* calls).
+  (def- (re-png-err a b) ((r (res/Result a str))) -> (res/Result b str)
+    (match r ((res/Err e) (err-r (png-err e))) ((res/Ok _) (re-png-err r))))
+
+  ;; Non-acyclic Ok unwrapper for already-checked Results (zero ok-val .rodata string; prevents -Os inlining).
+  (def- (ok-get a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (ok-get r))))
+
   ;; Decoded PNG image plus reported metadata (gamma = raw gAMA u32 or -1; srgb-intent = 0..3 or -1).
   (struct PngDecoded
     (image img/Image)
@@ -28,12 +45,11 @@
 
   ;; Big-endian unsigned 32-bit integer at s[p .. p+4).
   (def- be32 ((s str) (p i64)) -> i64
-    (fxor (fxor (fxshl (byte s p) 24) (fxshl (byte s (fx+ p 1)) 16))
-          (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
+    (bytes-u32be-at s p))
 
   ;; Big-endian unsigned 16-bit integer at s[p .. p+2).
   (def- be16 ((s str) (p i64)) -> i64
-    (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
+    (bytes-u16be-at s p))
 
   ;; True iff byte b is an ASCII letter (A-Z or a-z), required for PNG chunk type codes.
   (def- ascii-alpha? ((b i64)) -> bool
@@ -41,9 +57,7 @@
 
   ;; Verifies the 8-byte PNG signature at offset 0 of data.
   (def- valid-png-sig? ((s str)) -> bool
-    (and (fx>= (len s) 8)
-         (fx= (byte s 0) 137) (fx= (byte s 1) 80) (fx= (byte s 2) 78) (fx= (byte s 3) 71)
-         (fx= (byte s 4) 13) (fx= (byte s 5) 10) (fx= (byte s 6) 26) (fx= (byte s 7) 10)))
+    (and (fx>= (len s) 8) (fx= (be32 s 0) 2303741511) (fx= (be32 s 4) 218765834)))
 
   ;; True iff (color-type, bit-depth) is a valid PNG combination per ISO/IEC 15948 (delegates to png_geom).
   (def- valid-ct-bd? ((ct i64) (bd i64)) -> bool (pg/valid-ct-bd? ct bd))
@@ -75,34 +89,18 @@
        (str-slice-u8 s off n (u8-vec-set dst i (byte s (fx+ off i))) (fx+ i 1)))
       (t dst)))
 
-  ;; Mutable parser state accumulated while scanning PNG chunks.
-  ;; idat-state: 0 = none seen, 1 = inside IDAT run, 2 = non-IDAT seen after IDAT.
-  (struct PngSt
-    (w i64)
-    (h i64)
-    (bd i64)
-    (ct i64)
-    (interlace i64)
-    (has-ihdr bool)
-    (has-plte bool)
-    (plte u8-vec)
-    (plte-n i64)
-    (saw-trns bool)
-    (has-trns bool)
-    (trns-alpha u8-vec)
-    (trns-r i64)
-    (trns-g i64)
-    (trns-b i64)
-    (gamma i64)
-    (srgb i64)
-    (idat-state i64)
-    (idats (list (pair i64 i64)))
-    (idat-total i64))
+  ;; Compact 4-field chunk parser state (s[0..13]: [flags,w,h,bd,ct,im,plte-n,tr,tg,tb,gamma,srgb,idat-tot,idat-st]).
+  ;; flags: bit0=has-ihdr, bit1=has-plte, bit2=saw-trns, bit3=has-trns.
+  (struct PngSt (s i64-vec) (plte u8-vec) (trns u8-vec) (idats (list (pair i64 i64))))
+
+  ;; Returns bit b of PngSt flags (0=has-ihdr, 1=has-plte, 2=saw-trns, 3=has-trns).
+  (def- st-flag? ((st PngSt) (bit i64)) -> bool (not (fx= (fxand (i64-vec-ref (pngst-s st) 0) bit) 0)))
 
   ;; Initial empty chunk parser state (shares one empty u8-vec sentinel).
   (def- init-st () -> PngSt
-    (let ((emp (u8-vec-make 0 0)))
-      (make-pngst 0 0 0 0 0 nil nil emp 0 nil nil emp 0 0 0 -1 -1 0 nil 0)))
+    (let ((emp (u8-vec-make 0 0))
+          (s (i64-vec-set (i64-vec-set (i64-vec-make 14 0) 10 -1) 11 -1)))
+      (make-pngst s emp emp nil)))
 
   ;; Ensures an error string carries a single "png: " prefix without doubling.
   (def- png-err ((e str)) -> str
@@ -111,327 +109,244 @@
   ;; Parses and validates an IHDR chunk payload at data[off .. off+clen).
   (def- handle-ihdr ((st PngSt) (data str) (off i64) (clen i64) (lim img/ImageLimits)) -> (res/Result PngSt str)
     (cond
-      ((pngst-has-ihdr st) (res/Err "png: duplicate IHDR chunk"))
-      ((not (fx= clen 13)) (res/Err "png: invalid IHDR length"))
-      (t (let ((w (be32 data off))
-               (h (be32 data (fx+ off 4)))
-               (bd (byte data (fx+ off 8)))
-               (ct (byte data (fx+ off 9)))
-               (cm (byte data (fx+ off 10)))
-               (fm (byte data (fx+ off 11)))
-               (im (byte data (fx+ off 12))))
-           (cond
-             ((or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647))
-              (res/Err "png: invalid image dimensions"))
-             ((not (valid-ct-bd? ct bd)) (res/Err "png: invalid color type or bit depth"))
-             ((not (fx= cm 0)) (res/Err "png: unsupported compression method"))
-             ((not (fx= fm 0)) (res/Err "png: unsupported filter method"))
-             ((not (or (fx= im 0) (fx= im 1))) (res/Err "png: unsupported interlace method"))
-             (t (let ((od (if (fx= bd 16) 16 8))
-                      (oc (out-channels ct nil)))
-                  (match (img/image-check-dims w h oc od lim)
-                    ((res/Err e) (res/Err (png-err e)))
-                    ((res/Ok _)
-                     (if (fx< (pf/png-expected-bytes w h ct bd im) 0)
-                       (res/Err "png: filtered scanline size exceeds limit")
-                       (let ((emp (pngst-plte st)))
-                         (res/Ok (make-pngst w h bd ct im t nil emp 0 nil nil emp 0 0 0 -1 -1 0 nil 0)))))))))))))
-
-  ;; Replaces PLTE, tRNS, gamma, sRGB, or IDAT-state fields of PngSt via one shared constructor (avoids 12 struct-with copies).
-  (def- upd-pngst ((st PngSt) (has-plte bool) (plte u8-vec) (plte-n i64)
-                   (saw-trns bool) (has-trns bool) (trns-alpha u8-vec)
-                   (trns-r i64) (trns-g i64) (trns-b i64)
-                   (gamma i64) (srgb i64) (idat-state i64)) -> PngSt
-    (make-pngst (pngst-w st) (pngst-h st) (pngst-bd st) (pngst-ct st) (pngst-interlace st)
-                (pngst-has-ihdr st) has-plte plte plte-n saw-trns has-trns trns-alpha
-                trns-r trns-g trns-b gamma srgb idat-state (pngst-idats st) (pngst-idat-total st)))
-
-  ;; Updates only gamma, sRGB, and idat-state on PngSt while preserving PLTE and tRNS fields.
-  (def- upd-pngst-meta ((st PngSt) (gamma i64) (srgb i64) (idat-state i64)) -> PngSt
-    (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
-               (pngst-saw-trns st) (pngst-has-trns st) (pngst-trns-alpha st)
-               (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
-               gamma srgb idat-state))
+      ((st-flag? st 1) (err-r "png: duplicate IHDR chunk"))
+      ((not (fx= clen 13)) (err-r "png: invalid IHDR length"))
+      (t
+       (let ((w (be32 data off))
+             (h (be32 data (fx+ off 4)))
+             (bd (byte data (fx+ off 8)))
+             (ct (byte data (fx+ off 9)))
+             (cm (byte data (fx+ off 10)))
+             (fm (byte data (fx+ off 11)))
+             (im (byte data (fx+ off 12))))
+         (cond
+           ((or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647)) (err-r "png: invalid image dimensions"))
+           ((not (valid-ct-bd? ct bd)) (err-r "png: invalid color type or bit depth"))
+           ((not (fx= cm 0)) (err-r "png: unsupported compression method"))
+           ((not (fx= fm 0)) (err-r "png: unsupported filter method"))
+           ((not (or (fx= im 0) (fx= im 1))) (err-r "png: unsupported interlace method"))
+           (t
+            (let ((dr (img/image-check-dims w h (out-channels ct nil) (if (fx= bd 16) 16 8) lim)))
+              (cond
+                ((res/err-p dr) (re-png-err dr))
+                ((fx< (pf/png-expected-bytes w h ct bd im) 0)
+                 (err-r "png: filtered scanline size exceeds limit"))
+                (t
+                 (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 14 0) 0 1) 1 w) 2 h))
+                        ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v0 3 bd) 4 ct) 5 im))
+                        ((v2 !i64-vec) (i64-vec-set (i64-vec-set v1 10 -1) 11 -1)))
+                   (res/Ok (make-pngst v2 (pngst-plte st) (pngst-trns st) nil))))))))))))
 
   ;; Parses and validates a PLTE chunk payload.
   (def- handle-plte ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
-    (let ((ct (pngst-ct st)))
+    (let* ((s (pngst-s st)) (ct (i64-vec-ref s 4)))
       (cond
-        ((pngst-has-plte st) (res/Err "png: duplicate PLTE chunk"))
-        ((pngst-saw-trns st) (res/Err "png: PLTE chunk after tRNS"))
-        ((fx> (pngst-idat-state st) 0) (res/Err "png: PLTE chunk after IDAT"))
-        ((or (fx= ct 0) (fx= ct 4)) (res/Err "png: PLTE forbidden for grayscale color type"))
-        ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
-         (res/Err "png: invalid PLTE chunk length"))
-        (t (let ((pv (str-slice-u8 data off clen (u8-vec-make clen 0) 0)))
-             (res/Ok (upd-pngst st t pv (fx/ clen 3)
-                                (pngst-saw-trns st) (pngst-has-trns st) (pngst-trns-alpha st)
-                                (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
-                                (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st))))))))
+        ((st-flag? st 2) (err-r "png: duplicate PLTE chunk"))
+        ((st-flag? st 4) (err-r "png: PLTE chunk after tRNS"))
+        ((fx> (i64-vec-ref s 13) 0) (err-r "png: PLTE chunk after IDAT"))
+        ((or (fx= ct 0) (fx= ct 4)) (err-r "png: PLTE forbidden for grayscale color type"))
+        ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0))) (err-r "png: invalid PLTE chunk length"))
+        (t (let ((pv (str-slice-u8 data off clen (u8-vec-make clen 0) 0))
+                 (s1 (i64-vec-set (i64-vec-set s 0 (fxor (i64-vec-ref s 0) 2)) 6 (fx/ clen 3))))
+             (res/Ok (make-pngst s1 pv (pngst-trns st) (pngst-idats st))))))))
 
   ;; Parses and validates a tRNS chunk payload, re-checking ImageLimits for the added alpha channel.
   (def- handle-trns ((st PngSt) (data str) (off i64) (clen i64) (lim img/ImageLimits)) -> (res/Result PngSt str)
-    (let ((ct (pngst-ct st))
-          (od (if (fx= (pngst-bd st) 16) 16 8)))
+    (let* ((s (pngst-s st)) (fl (i64-vec-ref s 0)) (ct (i64-vec-ref s 4))
+           (od (if (fx= (i64-vec-ref s 3) 16) 16 8)) (pn (i64-vec-ref s 6)))
       (cond
-        ((pngst-saw-trns st) (res/Err "png: duplicate tRNS chunk"))
-        ((fx> (pngst-idat-state st) 0) (res/Err "png: tRNS chunk after IDAT"))
-        ((or (fx= ct 4) (fx= ct 6)) (res/Err "png: tRNS forbidden for color types with alpha"))
-        ((and (fx= ct 3) (not (pngst-has-plte st))) (res/Err "png: tRNS before PLTE for indexed image"))
-        ((and (fx= ct 3) (fx> clen (pngst-plte-n st))) (res/Err "png: tRNS exceeds palette entry count"))
+        ((st-flag? st 4) (err-r "png: duplicate tRNS chunk"))
+        ((fx> (i64-vec-ref s 13) 0) (err-r "png: tRNS chunk after IDAT"))
+        ((or (fx= ct 4) (fx= ct 6)) (err-r "png: tRNS forbidden for color types with alpha"))
+        ((and (fx= ct 3) (not (st-flag? st 2))) (err-r "png: tRNS before PLTE for indexed image"))
+        ((and (fx= ct 3) (fx> clen pn)) (err-r "png: tRNS exceeds palette entry count"))
         ((and (fx= ct 3) (fx= clen 0))
-         (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
-                            t (pngst-has-trns st) (pngst-trns-alpha st)
-                            (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
-                            (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st))))
-        (t (match (img/image-check-dims (pngst-w st) (pngst-h st) (out-channels ct t) od lim)
-             ((res/Err e) (res/Err (png-err e)))
-             ((res/Ok _)
-              (cond
-                ((fx= ct 3)
-                 (let ((av (str-slice-u8 data off clen (u8-vec-make (pngst-plte-n st) 255) 0)))
-                   (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
-                                      t t av (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
-                                      (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st)))))
-                ((fx= ct 0)
-                 (if (not (fx= clen 2))
-                   (res/Err "png: invalid tRNS length for grayscale")
-                   (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
-                                      t t (pngst-trns-alpha st) (be16 data off) (pngst-trns-g st) (pngst-trns-b st)
-                                      (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st)))))
-                (t (if (not (fx= clen 6))
-                     (res/Err "png: invalid tRNS length for RGB")
-                     (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
-                                        t t (pngst-trns-alpha st)
-                                        (be16 data off) (be16 data (fx+ off 2)) (be16 data (fx+ off 4))
-                                        (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st))))))))))))
+         (res/Ok (make-pngst (i64-vec-set s 0 (fxor fl 4)) (pngst-plte st) (pngst-trns st) (pngst-idats st))))
+        ((and (fx= ct 0) (not (fx= clen 2))) (err-r "png: invalid tRNS length for grayscale"))
+        ((and (fx= ct 2) (not (fx= clen 6))) (err-r "png: invalid tRNS length for RGB"))
+        (t (let ((dr (img/image-check-dims (i64-vec-ref s 1) (i64-vec-ref s 2) (out-channels ct t) od lim)))
+             (if (res/err-p dr) (re-png-err dr)
+               (let* ((s1 (i64-vec-set s 0 (fxor fl 12)))
+                      (s2 (cond ((fx= ct 0) (i64-vec-set s1 7 (be16 data off)))
+                                ((fx= ct 2) (i64-vec-set (i64-vec-set (i64-vec-set s1 7 (be16 data off))
+                                                                      8 (be16 data (fx+ off 2))) 9 (be16 data (fx+ off 4))))
+                                (t s1)))
+                      (tv (if (fx= ct 3) (str-slice-u8 data off clen (u8-vec-make pn 255) 0) (pngst-trns st))))
+                 (res/Ok (make-pngst s2 (pngst-plte st) tv (pngst-idats st))))))))))
 
   ;; Parses a gAMA chunk (must appear before PLTE and IDAT, length 4).
   (def- handle-gama ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
-    (cond
-      ((fx>= (pngst-gamma st) 0) (res/Err "png: duplicate gAMA chunk"))
-      ((or (pngst-has-plte st) (fx> (pngst-idat-state st) 0)) (res/Err "png: gAMA chunk after PLTE or IDAT"))
-      ((not (fx= clen 4)) (res/Err "png: invalid gAMA chunk length"))
-      (t (res/Ok (upd-pngst-meta st (be32 data off) (pngst-srgb st) (pngst-idat-state st))))))
+    (let ((s (pngst-s st)))
+      (cond
+        ((fx>= (i64-vec-ref s 10) 0) (err-r "png: duplicate gAMA chunk"))
+        ((or (st-flag? st 2) (fx> (i64-vec-ref s 13) 0)) (err-r "png: gAMA chunk after PLTE or IDAT"))
+        ((not (fx= clen 4)) (err-r "png: invalid gAMA chunk length"))
+        (t (res/Ok (make-pngst (i64-vec-set s 10 (be32 data off)) (pngst-plte st) (pngst-trns st) (pngst-idats st)))))))
 
   ;; Parses an sRGB chunk (must appear before PLTE and IDAT, length 1, intent in 0..3).
   (def- handle-srgb ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
-    (cond
-      ((fx>= (pngst-srgb st) 0) (res/Err "png: duplicate sRGB chunk"))
-      ((or (pngst-has-plte st) (fx> (pngst-idat-state st) 0)) (res/Err "png: sRGB chunk after PLTE or IDAT"))
-      ((not (fx= clen 1)) (res/Err "png: invalid sRGB chunk length"))
-      (t (let ((intent (byte data off)))
-           (if (fx> intent 3)
-             (res/Err "png: invalid sRGB rendering intent")
-             (res/Ok (upd-pngst-meta st (pngst-gamma st) intent (pngst-idat-state st))))))))
+    (let ((s (pngst-s st)))
+      (cond
+        ((fx>= (i64-vec-ref s 11) 0) (err-r "png: duplicate sRGB chunk"))
+        ((or (st-flag? st 2) (fx> (i64-vec-ref s 13) 0)) (err-r "png: sRGB chunk after PLTE or IDAT"))
+        ((not (fx= clen 1)) (err-r "png: invalid sRGB chunk length"))
+        (t (let ((intent (byte data off)))
+             (if (fx> intent 3) (err-r "png: invalid sRGB rendering intent")
+               (res/Ok (make-pngst (i64-vec-set s 11 intent) (pngst-plte st) (pngst-trns st) (pngst-idats st)))))))))
 
-  ;; Records one IDAT chunk payload slice in a single struct allocation, enforcing consecutive IDAT and PLTE ordering.
+  ;; Records one IDAT chunk payload slice, enforcing consecutive IDAT and PLTE ordering.
   (def- handle-idat ((st PngSt) (off i64) (clen i64)) -> (res/Result PngSt str)
-    (cond
-      ((fx= (pngst-idat-state st) 2) (res/Err "png: non-consecutive IDAT chunks"))
-      ((and (fx= (pngst-ct st) 3) (not (pngst-has-plte st))) (res/Err "png: missing PLTE chunk before IDAT"))
-      (t (let ((next-idats (if (fx> clen 0) (cons (cons off (fx+ off clen)) (pngst-idats st)) (pngst-idats st))))
-           (res/Ok (make-pngst (pngst-w st) (pngst-h st) (pngst-bd st) (pngst-ct st) (pngst-interlace st)
-                               (pngst-has-ihdr st) (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
-                               (pngst-saw-trns st) (pngst-has-trns st) (pngst-trns-alpha st)
-                               (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
-                               (pngst-gamma st) (pngst-srgb st) 1 next-idats
-                               (fx+ (pngst-idat-total st) clen)))))))
+    (let ((s (pngst-s st)))
+      (cond
+        ((fx= (i64-vec-ref s 13) 2) (err-r "png: non-consecutive IDAT chunks"))
+        ((and (fx= (i64-vec-ref s 4) 3) (not (st-flag? st 2))) (err-r "png: missing PLTE chunk before IDAT"))
+        (t (let ((next-idats (if (fx> clen 0) (cons (cons off (fx+ off clen)) (pngst-idats st)) (pngst-idats st)))
+                 (s1 (i64-vec-set (i64-vec-set s 12 (fx+ (i64-vec-ref s 12) clen)) 13 1)))
+             (res/Ok (make-pngst s1 (pngst-plte st) (pngst-trns st) next-idats)))))))
 
-  ;; Closes an open IDAT run when a non-IDAT chunk is encountered.
-  (def- close-idat-run ((st PngSt)) -> PngSt
-    (if (fx= (pngst-idat-state st) 1) (upd-pngst-meta st (pngst-gamma st) (pngst-srgb st) 2) st))
+  ;; Dispatches one post-IHDR non-IDAT/non-IEND PNG chunk by 32-bit tag.
+  (def- dispatch-chunk ((tag i64) (t0 i64) (st PngSt) (data str) (off i64) (clen i64)
+                        (lim img/ImageLimits)) -> (res/Result PngSt str)
+    (let* ((s (pngst-s st))
+           (st0 (if (fx= (i64-vec-ref s 13) 1) (make-pngst (i64-vec-set s 13 2) (pngst-plte st) (pngst-trns st) (pngst-idats st)) st)))
+      (cond
+        ((fx= tag 1229472850) (err-r "png: duplicate IHDR chunk"))
+        ((fx= tag 1347179589) (handle-plte st0 data off clen))
+        ((fx= tag 1951551059) (handle-trns st0 data off clen lim))
+        ((fx= tag 1732332865) (handle-gama st0 data off clen))
+        ((fx= tag 1934772034) (handle-srgb st0 data off clen))
+        ((fx= (fxand t0 32) 0) (err-r "png: unknown critical chunk"))
+        (t (res/Ok st0)))))
 
   ;; Scans all PNG chunks sequentially from pos, verifying every length, type code, CRC-32, and chunk ordering rule.
   (def- scan-chunks ((data str) (n i64) (pos i64) (st PngSt) (lim img/ImageLimits)) -> (res/Result PngSt str)
     (if (fx> (fx+ pos 12) n)
-      (res/Err "png: truncated chunk header or missing IEND")
-      (let ((clen (be32 data pos))
-            (t0 (byte data (fx+ pos 4)))
-            (t1 (byte data (fx+ pos 5)))
-            (t2 (byte data (fx+ pos 6)))
-            (t3 (byte data (fx+ pos 7))))
+      (err-r "png: truncated chunk header or missing IEND")
+      (let ((clen (be32 data pos)) (t0 (byte data (fx+ pos 4))) (t1 (byte data (fx+ pos 5)))
+            (t2 (byte data (fx+ pos 6))) (t3 (byte data (fx+ pos 7))))
         (cond
-          ((fx> clen 2147483647) (res/Err "png: chunk length exceeds 2^31 - 1"))
-          ((fx> clen (fx- (fx- n pos) 12)) (res/Err "png: truncated chunk payload"))
+          ((fx> clen 2147483647) (err-r "png: chunk length exceeds 2^31 - 1"))
+          ((fx> clen (fx- (fx- n pos) 12)) (err-r "png: truncated chunk payload"))
           ((not (and (ascii-alpha? t0) (ascii-alpha? t1) (ascii-alpha? t2) (ascii-alpha? t3)))
-           (res/Err "png: invalid chunk type bytes"))
-          (t (let* ((off (fx+ pos 8))
-                    (cend (fx+ off clen))
-                    (want-crc (be32 data cend))
-                    (got-crc (pz/crc32-range 0 data (fx+ pos 4) cend))
-                    (next-pos (fx+ cend 4))
-                    (tag (fxor (fxor (fxshl t0 24) (fxshl t1 16)) (fxor (fxshl t2 8) t3))))
+           (err-r "png: invalid chunk type bytes"))
+          (t (let* ((off (fx+ pos 8)) (cend (fx+ off clen)) (next-pos (fx+ cend 4))
+                    (want-crc (be32 data cend)) (got-crc (pz/crc32-range 0 data (fx+ pos 4) cend))
+                    (tag (fxor (fxor (fxshl t0 24) (fxshl t1 16)) (fxor (fxshl t2 8) t3)))
+                    (has-ihdr (st-flag? st 1)))
                (cond
-                 ((not (fx= want-crc got-crc)) (res/Err "png: chunk CRC mismatch"))
-                 ((not (pngst-has-ihdr st))
-                  (if (fx= tag 1229472850)
-                    (match (handle-ihdr st data off clen lim)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok st1) (scan-chunks data n next-pos st1 lim)))
-                    (res/Err "png: first chunk must be IHDR")))
-                 ((fx= tag 1229278788)
+                 ((not (fx= want-crc got-crc)) (err-r "png: chunk CRC mismatch"))
+                 ((and has-ihdr (fx= tag 1229278788))
                   (cond
-                    ((not (fx= clen 0)) (res/Err "png: IEND chunk must be empty"))
-                    ((fx= (pngst-idat-state st) 0) (res/Err "png: missing IDAT chunk"))
-                    ((not (fx= next-pos n)) (res/Err "png: trailing data after IEND"))
+                    ((not (fx= clen 0)) (err-r "png: IEND chunk must be empty"))
+                    ((fx= (i64-vec-ref (pngst-s st) 13) 0) (err-r "png: missing IDAT chunk"))
+                    ((not (fx= next-pos n)) (err-r "png: trailing data after IEND"))
                     (t (res/Ok st))))
-                 ((fx= tag 1229209940)
-                  (match (handle-idat st off clen)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok st1) (scan-chunks data n next-pos st1 lim))))
-                 (t (let ((st0 (close-idat-run st)))
-                      (cond
-                        ((fx= tag 1229472850) (res/Err "png: duplicate IHDR chunk"))
-                        ((fx= tag 1347179589)
-                         (match (handle-plte st0 data off clen)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok st1) (scan-chunks data n next-pos st1 lim))))
-                        ((fx= tag 1951551059)
-                         (match (handle-trns st0 data off clen lim)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok st1) (scan-chunks data n next-pos st1 lim))))
-                        ((fx= tag 1732332865)
-                         (match (handle-gama st0 data off clen)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok st1) (scan-chunks data n next-pos st1 lim))))
-                        ((fx= tag 1934772034)
-                         (match (handle-srgb st0 data off clen)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok st1) (scan-chunks data n next-pos st1 lim))))
-                        ((fx= (fxand t0 32) 0) (res/Err "png: unknown critical chunk"))
-                        (t (scan-chunks data n next-pos st0 lim))))))))))))
+                 (t (let ((hr (cond
+                                ((not has-ihdr)
+                                 (if (fx= tag 1229472850) (handle-ihdr st data off clen lim)
+                                   (err-r "png: first chunk must be IHDR")))
+                                ((fx= tag 1229209940) (handle-idat st off clen))
+                                (t (dispatch-chunk tag t0 st data off clen lim)))))
+                      (if (res/err-p hr) (re-err hr) (scan-chunks data n next-pos (ok-get hr) lim)))))))))))
 
   ;; Builds a PngSpec descriptor from parsed header and chunk state for pixel decoding.
   (def- build-spec ((st PngSt) (och i64) (od i64) (ocs sym)) -> pf/PngSpec
-    (pf/make-pngspec (pngst-w st) (pngst-h st) (pngst-bd st) (pngst-ct st) (pngst-interlace st)
-                     och od ocs (pngst-plte st) (pngst-plte-n st) (pngst-has-trns st)
-                     (pngst-trns-alpha st) (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)))
-
-  ;; Inflates single or multi-IDAT zlib stream bounded by exact expected scanline byte count (supports > 64 MiB IDAT).
-  (def- inflate-idats ((data str) (st PngSt) (expected i64)) -> (res/Result pz/PngInflated str)
-    (pz/zlib-inflate-png-slices data (reverse (pngst-idats st)) (pngst-idat-total st) expected))
+    (let ((s (pngst-s st)))
+      (pf/make-pngspec (i64-vec-ref s 1) (i64-vec-ref s 2) (i64-vec-ref s 3) (i64-vec-ref s 4) (i64-vec-ref s 5)
+                       och od ocs (pngst-plte st) (i64-vec-ref s 6) (st-flag? st 8)
+                       (pngst-trns st) (i64-vec-ref s 7) (i64-vec-ref s 8) (i64-vec-ref s 9))))
 
   ;; Wraps flat decoded pixel u8-vec into PngDecoded with exact Image validation.
   (def- wrap-flat-decoded ((w i64) (h i64) (och i64) (od i64) (ocs sym) (pix u8-vec)
                            (gamma i64) (srgb i64) (ct i64) (bd i64)) -> (res/Result PngDecoded str)
-    (match (img/image-make-cs w h och od ocs pix)
-      ((res/Err e) (res/Err (png-err e)))
-      ((res/Ok im-val) (res/Ok (make-pngdecoded im-val gamma srgb nil ct bd)))))
+    (let ((im (img/image-make-cs w h och od ocs pix)))
+      (if (res/err-p im) (re-png-err im) (res/Ok (make-pngdecoded (ok-get im) gamma srgb nil ct bd)))))
 
   ;; Zero-overhead fast path for compact 3-chunk tiny icons/thumbnails (IHDR + single IDAT + IEND, direct 8-bit, <= 128x128 RGBA8).
   ;; Returns (Err "") when layout or headers require the general chunk scanner so all error messages remain exact.
   (def- try-decode-3chunk ((data str) (n i64) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
     (if (or (fx< n 57) (fx> n 65536))
-      (res/Err "")
-      (let ((clen (be32 data 33))
-            (idat-end (fx- n 16)))
-        (if (or (not (fx= (be32 data 8) 13))
-                (not (fx= (be32 data 12) 1229472850))
-                (not (fx= (be32 data 37) 1229209940))
-                (fx<= clen 0)
-                (not (fx= (fx+ 41 clen) idat-end))
-                (not (fx= (be32 data (fx- n 12)) 0))
-                (not (fx= (be32 data (fx- n 8)) 1229278788))
-                (not (fx= (be32 data (fx- n 4)) 2923585666)))
-          (res/Err "")
-          (let ((w (be32 data 16))
-                (h (be32 data 20))
-                (bd (byte data 24))
-                (ct (byte data 25))
-                (cm (byte data 26))
-                (fm (byte data 27))
-                (im (byte data 28)))
+      (err-r "")
+      (let ((clen (be32 data 33)) (idat-end (fx- n 16)))
+        (if (or (not (fx= (be32 data 8) 13)) (not (fx= (be32 data 12) 1229472850))
+                (not (fx= (be32 data 37) 1229209940)) (fx<= clen 0)
+                (not (fx= (fx+ 41 clen) idat-end)) (not (fx= (be32 data (fx- n 12)) 0))
+                (not (fx= (be32 data (fx- n 8)) 1229278788)) (not (fx= (be32 data (fx- n 4)) 2923585666)))
+          (err-r "")
+          (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24)) (ct (byte data 25))
+                (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
             (if (or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647)
-                    (not (fx= cm 0)) (not (fx= fm 0)) (not (fx= im 0))
-                    (not (fx= bd 8))
+                    (not (fx= cm 0)) (not (fx= fm 0)) (not (fx= im 0)) (not (fx= bd 8))
                     (not (or (fx= ct 0) (fx= ct 2) (fx= ct 4) (fx= ct 6)))
                     (not (fx= (be32 data 29) (pz/crc32-range 0 data 12 29)))
                     (not (fx= (be32 data idat-end) (pz/crc32-range 0 data 37 idat-end))))
-              (res/Err "")
-              (let* ((och (out-channels ct nil))
-                     (ocs (out-colorspace ct nil)))
-                (match (img/image-check-dims w h och 8 lim)
-                  ((res/Err _) (res/Err ""))
-                  ((res/Ok _)
-                   (let ((expected (pf/png-expected-bytes w h ct 8 0)))
-                     (if (or (fx<= expected 0) (fx> expected 65792))
-                       (res/Err "")
-                       (match (pz/zlib-inflate-png data 41 idat-end expected)
-                         ((res/Err e) (res/Err (png-err e)))
-                         ((res/Ok inf)
-                          (let ((pr (match inf
+              (err-r "")
+              (let* ((och (out-channels ct nil)) (ocs (out-colorspace ct nil)))
+                (if (res/err-p (img/image-check-dims w h och 8 lim))
+                  (err-r "")
+                  (let ((expected (pf/png-expected-bytes w h ct 8 0)))
+                    (if (or (fx<= expected 0) (fx> expected 65792))
+                      (err-r "")
+                      (let ((ir (pz/zlib-inflate-png data 41 idat-end expected)))
+                        (if (res/err-p ir) (re-png-err ir)
+                          (let ((pr (match (ok-get ir)
                                       ((pz/PngInfU8 raw raw-len) (pf/png-decode-direct-u8 raw raw-len w h och))
                                       ((pz/PngInfStr raw) (pf/png-decode-direct-str raw w h och))
-                                      ((pz/PngInfChunks _ _) (res/Err "png: unexpected chunked inflate")))))
-                            (match pr
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok pix) (wrap-flat-decoded w h och 8 ocs pix -1 -1 ct 8)))))))))))))))))
+                                      ((pz/PngInfChunks _ _) (err-r "")))))
+                            (if (res/err-p pr) (re-err pr)
+                              (wrap-flat-decoded w h och 8 ocs (ok-get pr) -1 -1 ct 8)))))))))))))))
 
   ;; Decodes non-3-chunk PNGs after scan-chunks succeeds, routing streaming and general pixel reconstruction paths.
   (def- decode-scanned ((data str) (st PngSt)) -> (res/Result PngDecoded str)
-    (let* ((w (pngst-w st))
-           (h (pngst-h st))
-           (ct (pngst-ct st))
-           (bd (pngst-bd st))
-           (im (pngst-interlace st))
-           (has-t (pngst-has-trns st))
-           (och (out-channels ct has-t))
-           (od (if (fx= bd 16) 16 8))
-           (ocs (out-colorspace ct has-t))
+    (let* ((s (pngst-s st))
+           (w (i64-vec-ref s 1)) (h (i64-vec-ref s 2)) (bd (i64-vec-ref s 3))
+           (ct (i64-vec-ref s 4)) (im (i64-vec-ref s 5)) (pn (i64-vec-ref s 6))
+           (gam (i64-vec-ref s 10)) (srgb (i64-vec-ref s 11)) (itot (i64-vec-ref s 12))
+           (has-t (st-flag? st 8))
+           (och (out-channels ct has-t)) (od (if (fx= bd 16) 16 8)) (ocs (out-colorspace ct has-t))
            (expected (pf/png-expected-bytes w h ct bd im))
-           (obpp (fx* och (fxshr od 3)))
-           (tot (fx* (fx* w h) obpp))
+           (obpp (fx* och (fxshr od 3))) (tot (fx* (fx* w h) obpp))
            (direct-stream-ok (and (fx= im 0) (or (fx= bd 8) (fx= bd 16)) (not has-t) (not (fx= ct 3))
                                   (fx<= obpp 4) (fx> expected 524288) (fx<= tot 67108864)))
            (pal8-stream-ok (and (fx= im 0) (fx= bd 8) (fx= ct 3)
-                                (fx> expected 65536) (fx<= tot 67108864))))
-      (match (cond
-               (direct-stream-ok
-                (pz/zlib-inflate-direct-stream data (reverse (pngst-idats st)) (pngst-idat-total st) w h obpp))
-               (pal8-stream-ok
-                (let ((ptab (pf/build-pal8-tab (pngst-plte st) (pngst-trns-alpha st) has-t (pngst-plte-n st))))
-                  (if has-t
-                    (pz/zlib-inflate-direct-pal8-rgba data (reverse (pngst-idats st)) (pngst-idat-total st)
-                                                      w h ptab (pngst-plte-n st))
-                    (pz/zlib-inflate-direct-pal8 data (reverse (pngst-idats st)) (pngst-idat-total st)
-                                                 w h ptab))))
-               (t (res/Err "")))
-        ((res/Ok pix) (wrap-flat-decoded w h och od ocs pix (pngst-gamma st) (pngst-srgb st) ct bd))
-        ((res/Err _)
-         (match (inflate-idats data st expected)
-           ((res/Err e) (res/Err (png-err e)))
-           ((res/Ok inf)
+                                (fx> expected 65536) (fx<= tot 67108864)))
+           (idats (reverse (pngst-idats st)))
+           (sr (cond
+                 (direct-stream-ok (pz/zlib-inflate-direct-stream data idats itot w h obpp))
+                 (pal8-stream-ok
+                  (let ((ptab (pf/build-pal8-tab (pngst-plte st) (pngst-trns st) has-t pn)))
+                    (if has-t
+                      (pz/zlib-inflate-direct-pal8-rgba data idats itot w h ptab pn)
+                      (pz/zlib-inflate-direct-pal8 data idats itot w h ptab))))
+                 (t (err-r "")))))
+      (if (res/ok-p sr)
+        (wrap-flat-decoded w h och od ocs (ok-get sr) gam srgb ct bd)
+        (let ((ir (pz/zlib-inflate-png-slices data idats itot expected)))
+          (if (res/err-p ir) (re-png-err ir)
             (let* ((sp (build-spec st och od ocs))
-                   (pix-r (match inf
+                   (pix-r (match (ok-get ir)
                             ((pz/PngInfStr raw) (pf/png-decode-pixels-str sp raw))
                             ((pz/PngInfU8 raw raw-len) (pf/png-decode-pixels-u8 sp raw raw-len))
                             ((pz/PngInfChunks _ chunks) (pf/png-decode-pixels sp chunks)))))
-              (match pix-r
-                ((res/Err e) (res/Err e))
-                ((res/Ok sto)
-                 (let ((image (if (fx= (vec-ref sto 2) 0)
+              (if (res/err-p pix-r) (re-err pix-r)
+                (let* ((sto (ok-get pix-r))
+                       (image (if (fx= (vec-ref sto 2) 0)
                                 (img/image-make-cs w h och od ocs (vec-ref sto 0))
                                 (img/image-make-chunked w h och od ocs (vec-ref sto 1) (vec-ref sto 2)))))
-                   (match image
-                     ((res/Err e) (res/Err (png-err e)))
-                     ((res/Ok im-val)
-                      (res/Ok (make-pngdecoded im-val (pngst-gamma st) (pngst-srgb st)
-                                               (fx= im 1) ct bd))))))))))))))
+                  (if (res/err-p image) (re-png-err image)
+                    (res/Ok (make-pngdecoded (ok-get image) gam srgb (fx= im 1) ct bd)))))))))))
 
   ;; Decodes PNG bytes under explicit resource limits, returning PngDecoded (Image + gAMA/sRGB metadata).
   (def png-decode-opts ((data str) (lim img/ImageLimits)) -> (res/Result PngDecoded str)
     (if (not (valid-png-sig? data))
-      (res/Err "png: invalid PNG signature")
+      (err-r "png: invalid PNG signature")
       (let ((n (len data)))
         (match (try-decode-3chunk data n lim)
           ((res/Ok d) (res/Ok d))
           ((res/Err e)
-           (if (fx> (len e) 0)
-             (res/Err e)
-             (match (scan-chunks data n 8 (init-st) lim)
-               ((res/Err e2) (res/Err e2))
-               ((res/Ok st) (decode-scanned data st)))))))))
+           (if (fx> (len e) 0) (err-r e)
+             (let ((sr (scan-chunks data n 8 (init-st) lim)))
+               (if (res/err-p sr) (re-err sr) (decode-scanned data (ok-get sr))))))))))
 
   ;; Decodes PNG bytes under default limits (16384x16384, 256 MP, 1 GiB).
   (def png-decode ((data str)) -> (res/Result PngDecoded str)
@@ -439,9 +354,8 @@
 
   ;; Decodes PNG bytes under explicit limits and returns the Image directly.
   (def png-decode-image-opts ((data str) (lim img/ImageLimits)) -> (res/Result img/Image str)
-    (match (png-decode-opts data lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok d) (res/Ok (pngdecoded-image d)))))
+    (let ((r (png-decode-opts data lim)))
+      (if (res/err-p r) (re-err r) (res/Ok (pngdecoded-image (ok-get r))))))
 
   ;; Decodes PNG bytes under default limits and returns the Image directly.
   (def png-decode-image ((data str)) -> (res/Result img/Image str)

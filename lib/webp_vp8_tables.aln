@@ -10,42 +10,50 @@
   (def- hex-nib ((b i64)) -> i64
     (if (fx<= b 57) (fx- b 48) (fx- b 87)))
 
-  ;; Decodes a lowercase hex string of even length into an affine !u8-vec (4-byte unrolled).
-  (def- hex-fill! ((s str) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((p (fxshl i 1))
-              (v0 (fxor (fxshl (hex-nib (byte s p)) 4) (hex-nib (byte s (fx+ p 1)))))
-              (v1 (fxor (fxshl (hex-nib (byte s (fx+ p 2))) 4) (hex-nib (byte s (fx+ p 3)))))
-              (v2 (fxor (fxshl (hex-nib (byte s (fx+ p 4))) 4) (hex-nib (byte s (fx+ p 5)))))
-              (v3 (fxor (fxshl (hex-nib (byte s (fx+ p 6))) 4) (hex-nib (byte s (fx+ p 7)))))
-              ((o1 !u8-vec) (u8-vec-set out i v0))
-              ((o2 !u8-vec) (u8-vec-set o1 (fx+ i 1) v1))
-              ((o3 !u8-vec) (u8-vec-set o2 (fx+ i 2) v2)))
-         (hex-fill! s (fx+ i 4) n (u8-vec-set o3 (fx+ i 3) v3))))
-      ((fx< i n)
-       (let* ((p (fxshl i 1))
-              (v (fxor (fxshl (hex-nib (byte s p)) 4) (hex-nib (byte s (fx+ p 1))))))
-         (hex-fill! s (fx+ i 1) n (u8-vec-set out i v))))
-      (t out)))
+  ;; Reads one 2-hex-digit byte from s at offset p.
+  (def- hex-b2 ((s str) (p i64)) -> i64
+    (fxor (fxshl (hex-nib (byte s p)) 4) (hex-nib (byte s (fx+ p 1)))))
 
-  ;; Materializes an immutable u8-vec from a lowercase hex string.
+  ;; Decodes lowercase hex + optional RLE ('z'NN -> 0xff * NN, 'y'NN -> 0x80 * NN) into !u8-vec.
+  (def- rle-hex-fill! ((s str) (p i64) (slen i64) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= p slen)
+      out
+      (let ((c (byte s p)))
+        (if (or (fx= c 122) (fx= c 121))
+          (let ((cnt (hex-b2 s (fx+ p 1)))
+                (v (if (fx= c 122) 255 128)))
+            (rle-hex-fill! s (fx+ p 3) slen (fx+ i cnt) (u8-vec-fill out i cnt v)))
+          (rle-hex-fill! s (fx+ p 2) slen (fx+ i 1) (u8-vec-set out i (hex-b2 s p)))))))
+
+  ;; Materializes an immutable u8-vec of exact length n from a lowercase hex (or RLE-hex) string.
+  (def- hex->u8-n ((s str) (n i64)) -> u8-vec
+    (rle-hex-fill! s 0 (len s) 0 (u8-vec-make n 0)))
+
+  ;; Materializes an immutable u8-vec from a plain lowercase hex string.
   (def- hex->u8 ((s str)) -> u8-vec
-    (let ((n (fxshr (len s) 1)))
-      (hex-fill! s 0 n (u8-vec-make n 0))))
+    (hex->u8-n s (fxshr (len s) 1)))
 
-  ;; Unpacks u8, u16be, or s8 hex-encoded integer table into an affine !i64-vec (mode: 0=u8, 1=u16be, 2=s8).
+  ;; Unpacks u8 (mode 0), ac-q u8+256@122 (mode 1), or s8 (mode 2) hex string into !i64-vec.
   (def- hex-i64-fill! ((s str) (i i64) (n i64) (mode i64) (out !i64-vec)) -> i64-vec
     (if (fx>= i n)
       out
-      (let* ((p (if (fx= mode 1) (fxshl i 2) (fxshl i 1)))
-             (b0 (fxor (fxshl (hex-nib (byte s p)) 4) (hex-nib (byte s (fx+ p 1)))))
+      (let* ((b0 (hex-b2 s (fxshl i 1)))
              (v (cond
-                  ((fx= mode 1)
-                   (fxor (fxshl b0 8) (fxor (fxshl (hex-nib (byte s (fx+ p 2))) 4) (hex-nib (byte s (fx+ p 3))))))
+                  ((and (fx= mode 1) (fx>= i 122)) (fx+ b0 256))
                   ((and (fx= mode 2) (fx>= b0 128)) (fx- b0 256))
                   (t b0))))
         (hex-i64-fill! s (fx+ i 1) n mode (i64-vec-set out i v)))))
+
+  ;; Fills renormalization shift table [0..n): 0 for i==0 or i>=128, else 7 - high_bit(i).
+  (def- norm-shift-fill! ((i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let ((v (if (and (fx> i 0) (fx< i 128)) (fx- (i64-clz i) 56) 0)))
+        (norm-shift-fill! (fx+ i 1) n (u8-vec-set out i v)))))
+
+  ;; Scales every entry in u8-vec src[0..n) by k into a new u8-vec.
+  (def- scale-u8! ((src u8-vec) (i i64) (n i64) (k i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (scale-u8! src (fx+ i 1) n k (u8-vec-set out i (fx* (u8-vec-ref src i) k)))))
 
   ;; RFC 6386 Section 14.1 DC dequantization lookup table (128 entries).
   (def vp8-dc-q-lookup () -> i64-vec
@@ -56,16 +64,20 @@
   ;; RFC 6386 Section 14.1 AC dequantization lookup table (128 entries).
   (def vp8-ac-q-lookup () -> i64-vec
     (hex-i64-fill!
-      "000400050006000700080009000a000b000c000d000e000f0010001100120013001400150016001700180019001a001b001c001d001e001f0020002100220023002400250026002700280029002a002b002c002d002e002f0030003100320033003400350036003700380039003a003c003e00400042004400460048004a004c004e00500052005400560058005a005c005e00600062006400660068006a006c006e0070007200740077007a007d0080008300860089008c008f009200950098009b009e00a100a400a700aa00ad00b100b500b900bd00c100c500c900cd00d100d500d900dd00e100e500ea00ef00f500f900fe01030108010d01120117011c"
+      "0405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3c3e40424446484a4c4e50525456585a5c5e60626466686a6c6e707274777a7d808386898c8f9295989b9ea1a4a7aaadb1b5b9bdc1c5c9cdd1d5d9dde1e5eaeff5f9fe03080d12171c"
       0 128 1 (i64-vec-make 128 0)))
 
   ;; RFC 6386 Section 13.4 default coefficient token probabilities (4 x 8 x 3 x 11 = 1,056 bytes).
   (def vp8-default-coeffs-proba () -> u8-vec
-    (hex->u8 "808080808080808080808080808080808080808080808080808080808080808080fd88feffe4db8080808080bd81f2ffe3d5ffdb8080806a7ee3fcd6d1ffff8080800162f8ffece2ffff808080b585eefeddeaff9a8080804e86caf7c6b4ffdb80808001b9f9fff3ff8080808080b896f7ffece080808080804d6ed8ffece680808080800165fbfff1ff8080808080aa8bf1fcecd1ffff8080802574c4f3e4ffffff80808001ccfefff5ff8080808080cfa0faffee8080808080806667e7ffd3ab80808080800198fcfff0ff8080808080b187f3ffeae180808080805081d3ffc2e080808080800101ff8080808080808080f601ff8080808080808080ff80808080808080808080c623eddfc1bba2a0919b3e832dc6ddacb0dc9dfcdd01442f92d095a7dda2ffdf800195f1ffdde0ffff808080b88deafddedcffc78080805163b5f2b0bef9caffff800181e8fdd6c5f2c4ffff806379d2fac9c6ffca808080175ba3f2aabbf7d2ffff8001c8f6ffeaff80808080806db2f1ffe7f5ffff8080802c82c9fdcdc0ffff8080800184effbdbd1ffa58080805e88e1fbdabeffff8080801664aef5baa1ffc780808001b6f9ffe8eb80808080807c8ff1ffe3ea8080808080234db5fbc1d3ffcd808080019df7ffece7ffff808080798debffe1e3ffff8080802d63bcfbc3d9ffe08080800101fbffd5ff8080808080cb01f8ffff8080808080808901b1ffe0ff8080808080fd09f8fbcfd0ffc0808080af0de0f3c1b9f9c6ffff804911abdda1b3eca7ffea80015ff7fdd4b7ffff808080ef5af4fad3d1ffff8080809b4dc3f8bcc3ffff8080800118effbdadbffcd808080c933dbffc4ba8080808080452ebeefc9daffe480808001bffbffff808080808080dfa5f9ffd5ff80808080808d7cf8ffff8080808080800110f8ffff808080808080be24e6ffecff80808080809501ff808080808080808001e2ff8080808080808080f7c0ff8080808080808080f080ff80808080808080800186fcffff808080808080d53efaffff808080808080375dff8080808080808080808080808080808080808080808080808080808080808080808080808080808080ca18d5ebbabfdca0f0afff7e26b6e8a9b8e4aeffbb803d2e8adb97b2f0aaffd8800170e6fac7bff79fffff80a66de4fcd3d7ffae808080274da2e8acb4f5b2ffff800134dcf6c6c7f9dcffff807c4abff3b7c1faddffff80184782db9aaaf3b6ffff8001b6e1f9dbf0ffe08080809596e2fcd8cdffab8080801c6caaf2b7c2fedfffff800151e6fccccbffc08080807b66d1f7bcc4ffe9808080145f99f3a4adffcb80808001def8ffd8d58080808080a8aff6fcebcdffff8080802f74d7ffd3d4ffff8080800179ecfdd4d6ffff8080808d54d5fcc9caffdb8080802a50a0f0a2b9ffcd8080800101ff8080808080808080f401ff8080808080808080ee01ff8080808080808080"))
+    (hex->u8-n
+      "y21fd88feffe4dby05bd81f2ffe3d5ffdby036a7ee3fcd6d1z02y030162f8ffece2z02y03b585eefeddeaff9ay034e86caf7c6b4ffdby0301b9f9fff3ffy05b896f7ffece0y054d6ed8ffece6y050165fbfff1ffy05aa8bf1fcecd1z02y032574c4f3e4z03y0301ccfefff5ffy05cfa0faffeey066667e7ffd3aby050198fcfff0ffy05b187f3ffeae1y055081d3ffc2e0y050101ffy08f601ffy08ffy0ac623eddfc1bba2a0919b3e832dc6ddacb0dc9dfcdd01442f92d095a7dda2ffdf800195f1ffdde0z02y03b88deafddedcffc7y035163b5f2b0bef9caz02800181e8fdd6c5f2c4z02806379d2fac9c6ffcay03175ba3f2aabbf7d2z028001c8f6ffeaffy056db2f1ffe7f5z02y032c82c9fdcdc0z02y030184effbdbd1ffa5y035e88e1fbdabez02y031664aef5baa1ffc7y0301b6f9ffe8eby057c8ff1ffe3eay05234db5fbc1d3ffcdy03019df7ffece7z02y03798debffe1e3z02y032d63bcfbc3d9ffe0y030101fbffd5ffy05cb01f8z02y068901b1ffe0ffy05fd09f8fbcfd0ffc0y03af0de0f3c1b9f9c6z02804911abdda1b3eca7ffea80015ff7fdd4b7z02y03ef5af4fad3d1z02y039b4dc3f8bcc3z02y030118effbdadbffcdy03c933dbffc4bay05452ebeefc9daffe4y0301bffbz02y06dfa5f9ffd5ffy058d7cf8z02y060110f8z02y06be24e6ffecffy059501ffy0801e2ffy08f7c0ffy08f080ffy080186fcz02y06d53efaz02y06375dffy29ca18d5ebbabfdca0f0afff7e26b6e8a9b8e4aeffbb803d2e8adb97b2f0aaffd8800170e6fac7bff79fz0280a66de4fcd3d7ffaey03274da2e8acb4f5b2z02800134dcf6c6c7f9dcz02807c4abff3b7c1faddz0280184782db9aaaf3b6z028001b6e1f9dbf0ffe0y039596e2fcd8cdffaby031c6caaf2b7c2fedfz02800151e6fccccbffc0y037b66d1f7bcc4ffe9y03145f99f3a4adffcby0301def8ffd8d5y05a8aff6fcebcdz02y032f74d7ffd3d4z02y030179ecfdd4d6z02y038d54d5fcc9caffdby032a50a0f0a2b9ffcdy030101ffy08f401ffy08ee01ffy08"
+      1056))
 
   ;; RFC 6386 Section 13.4 coefficient probability update probabilities (4 x 8 x 3 x 11 = 1,056 bytes).
   (def vp8-coeff-update-proba () -> u8-vec
-    (hex->u8 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb0f6ffffffffffffffffffdff1fcfffffffffffffffff9fdfdfffffffffffffffffff4fcffffffffffffffffeafefefffffffffffffffffdfffffffffffffffffffffff6feffffffffffffffffeffdfefffffffffffffffffefffefffffffffffffffffff8fefffffffffffffffffbfffefffffffffffffffffffffffffffffffffffffffffdfefffffffffffffffffbfefefffffffffffffffffefffefffffffffffffffffffefdfffefffffffffffffafffefffefffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd9ffffffffffffffffffffe1fcf1fdfffffeffffffffeafaf1fafdfffdfefffffffffeffffffffffffffffffdffefeffffffffffffffffeefdfefefffffffffffffffff8fefffffffffffffffff9fefffffffffffffffffffffffffffffffffffffffffffdfffffffffffffffffff7fefffffffffffffffffffffffffffffffffffffffffffdfefffffffffffffffffcfffffffffffffffffffffffffffffffffffffffffffffefefffffffffffffffffdfffffffffffffffffffffffffffffffffffffffffffffefdfffffffffffffffffafffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffbafbfaffffffffffffffffeafbf4fefffffffffffffffbfbf3fdfefffefffffffffffdfeffffffffffffffffecfdfefffffffffffffffffbfdfdfefefffffffffffffffefefffffffffffffffffefefefffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffefefffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8fffffffffffffffffffffafefcfefffffffffffffff8fef9fdfffffffffffffffffdfdfffffffffffffffff6fdfdfffffffffffffffffcfefbfefefffffffffffffffefcfffffffffffffffff8fefdfffffffffffffffffdfffefefffffffffffffffffbfefffffffffffffffff5fbfefffffffffffffffffdfdfefffffffffffffffffffbfdfffffffffffffffffcfdfefffffffffffffffffffefffffffffffffffffffffcfffffffffffffffffff9fffefffffffffffffffffffffefffffffffffffffffffffdfffffffffffffffffafffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffff"))
+    (hex->u8-n
+      "z21b0f6z09dff1fcz08f9fdfdz09f4fcz08eafefez08fdz0bf6fez08effdfez08fefffez09f8fez08fbfffez14fdfez08fbfefez08fefffez09fefdfffez06fafffefffez06fez2bd9z0ae1fcf1fdz02fez04eafaf1fafdfffdfez04fez09dffefez08eefdfefez08f8fez08f9fez15fdz09f7fez15fdfez08fcz16fefez08fdz16fefdz08faz0afez2bbafbfaz08eafbf4fez07fbfbf3fdfefffez05fdfez08ecfdfez08fbfdfdfefez07fefez08fefefez14fez09fefez09fez15fez78f8z0afafefcfez07f8fef9fdz08fdfdz08f6fdfdz08fcfefbfefez07fefcz08f8fefdz08fdfffefez08fbfez08f5fbfez08fdfdfez09fbfdz08fcfdfez09fez0afcz09f9fffez0afez0afdz08faz20fez15"
+      1056))
 
   ;; RFC 6386 Section 11.3 4x4 subblock intra mode probabilities (10 x 10 x 9 = 900 bytes).
   (def vp8-b-mode-probs () -> u8-vec
@@ -81,15 +93,15 @@
 
   ;; RFC 6386 coefficient index to band*33 mapping (16 entries plus sentinel) for multiply-free prob indexing.
   (def vp8-bands-33 () -> u8-vec
-    (hex->u8 "00214263c684a5c6c6c6c6c6c6c6c6e700"))
+    (scale-u8! (vp8-bands) 0 17 33 (u8-vec-make 17 0)))
 
   ;; 128-entry single-step Boolean decoder renormalization shift table (index 0..127).
   (def vp8-norm-shift () -> u8-vec
-    (hex->u8 "0007060605050505040404040404040403030303030303030303030303030303020202020202020202020202020202020202020202020202020202020202020201010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"))
+    (norm-shift-fill! 0 128 (u8-vec-make 128 0)))
 
   ;; 256-entry branch-free Boolean decoder renormalization shift table (index 0..127 = shift, 128..255 = 0).
   (def vp8-norm-shift-256 () -> u8-vec
-    (hex->u8 "00070606050505050404040404040404030303030303030303030303030303030202020202020202020202020202020202020202020202020202020202020202010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+    (norm-shift-fill! 0 256 (u8-vec-make 256 0)))
 
   ;; RFC 6386 Section 13.2 DCT_CAT3 extra-bit probabilities (3 entries).
   (def vp8-cat3-probs () -> u8-vec

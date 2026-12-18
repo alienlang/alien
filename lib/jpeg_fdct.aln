@@ -78,39 +78,20 @@
   (def copy-row-padded! ((buf !u8-vec) (dst-off i64) (src u8-vec) (soff i64) (w i64) (pad-w i64)) -> !u8-vec
     (replicate-edge! (u8-vec-copy buf dst-off src soff w) dst-off w pad-w))
 
-  ;; Converts one RGB8 scanline of width w into planar Y, Cb, Cr rows (2px/step via u8-vec-u56-at + u8-vec-set-u16).
-  (def- rgb-row-loop! ((src u8-vec) (slen i64) (sp i64) (x i64) (w i64) (buf !u8-vec)
+  ;; Converts one RGB8 pixel at src[p..p+2] into exact IJG (Y, Cb, Cr) values.
+  (def- px-ycc ((src u8-vec) (p i64)) -> (values i64 i64 i64)
+    (let ((r (u8-vec-ref src p)) (g (u8-vec-ref src (fx+ p 1))) (b (u8-vec-ref src (fx+ p 2))))
+      (values (rgb-to-y r g b) (rgb-to-cb r g b) (rgb-to-cr r g b))))
+
+  ;; Converts one narrow RGB8 scanline (w < 32) into planar Y, Cb, Cr rows.
+  (def- rgb-row-loop! ((src u8-vec) (sp i64) (x i64) (w i64) (buf !u8-vec)
                        (y-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
-    (cond
-      ((and (fx<= (fx+ x 2) w) (fx<= (fx+ sp 7) slen))
-       (let* ((w56 (u8-vec-u56-at src sp))
-              (r0 (fxand w56 255))
-              (g0 (fxand (fxshr w56 8) 255))
-              (b0 (fxand (fxshr w56 16) 255))
-              (r1 (fxand (fxshr w56 24) 255))
-              (g1 (fxand (fxshr w56 32) 255))
-              (b1 (fxand (fxshr w56 40) 255))
-              (y0 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r0) (fx* 38470 g0)) (fx* 7471 b0)) 32768) 16))
-              (cb0 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r0) (fx* -21709 g0)) (fxshl b0 15)) 8421375) 16))
-              (cr0 (fxshr (fx+ (fx+ (fx+ (fxshl r0 15) (fx* -27439 g0)) (fx* -5329 b0)) 8421375) 16))
-              (y1 (fxshr (fx+ (fx+ (fx+ (fx* 19595 r1) (fx* 38470 g1)) (fx* 7471 b1)) 32768) 16))
-              (cb1 (fxshr (fx+ (fx+ (fx+ (fx* -11059 r1) (fx* -21709 g1)) (fxshl b1 15)) 8421375) 16))
-              (cr1 (fxshr (fx+ (fx+ (fx+ (fxshl r1 15) (fx* -27439 g1)) (fx* -5329 b1)) 8421375) 16))
-              ((b1v !u8-vec) (u8-vec-set-u16 buf (fx+ y-off x) (fxor y0 (fxshl y1 8))))
-              ((b2v !u8-vec) (u8-vec-set-u16 b1v (fx+ cb-off x) (fxor cb0 (fxshl cb1 8)))))
-         (rgb-row-loop! src slen (fx+ sp 6) (fx+ x 2) w
-                        (u8-vec-set-u16 b2v (fx+ cr-off x) (fxor cr0 (fxshl cr1 8))) y-off cb-off cr-off)))
-      ((fx< x w)
-       (let* ((r (u8-vec-ref src sp))
-              (g (u8-vec-ref src (fx+ sp 1)))
-              (b (u8-vec-ref src (fx+ sp 2)))
-              (y (fxshr (fx+ (fx+ (fx+ (fx* 19595 r) (fx* 38470 g)) (fx* 7471 b)) 32768) 16))
-              (cb (fxshr (fx+ (fx+ (fx+ (fx* -11059 r) (fx* -21709 g)) (fxshl b 15)) 8421375) 16))
-              (cr (fxshr (fx+ (fx+ (fx+ (fxshl r 15) (fx* -27439 g)) (fx* -5329 b)) 8421375) 16))
-              ((b1 !u8-vec) (u8-vec-set buf (fx+ y-off x) y))
-              ((b2 !u8-vec) (u8-vec-set b1 (fx+ cb-off x) cb)))
-         (rgb-row-loop! src slen (fx+ sp 3) (fx+ x 1) w (u8-vec-set b2 (fx+ cr-off x) cr) y-off cb-off cr-off)))
-      (t buf)))
+    (if (fx>= x w)
+      buf
+      (bind ((y i64) (cb i64) (cr i64)) (px-ycc src sp)
+        (let* (((b1 !u8-vec) (u8-vec-set buf (fx+ y-off x) y))
+               ((b2 !u8-vec) (u8-vec-set b1 (fx+ cb-off x) cb)))
+          (rgb-row-loop! src (fx+ sp 3) (fx+ x 1) w (u8-vec-set b2 (fx+ cr-off x) cr) y-off cb-off cr-off)))))
 
   ;; Builds a 12-entry i64-vec spec for u8-vec-macc-u8: (nl, cnt, c0..c3, st0..st3, bias, shift).
   (def- make-macc-spec ((nl i64) (cnt i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)
@@ -154,7 +135,7 @@
                         (y-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
     (let* (((b1 !u8-vec) (if (fx>= w 32)
                            (rgb-row-to-ycc-r4! src soff w buf y-off cb-off cr-off)
-                           (rgb-row-loop! src (u8-vec-len src) soff 0 w buf y-off cb-off cr-off)))
+                           (rgb-row-loop! src soff 0 w buf y-off cb-off cr-off)))
            ((b2 !u8-vec) (replicate-edge! b1 y-off w pad-w))
            ((b3 !u8-vec) (replicate-edge! b2 cb-off w pad-w)))
       (replicate-edge! b3 cr-off w pad-w)))
@@ -167,106 +148,55 @@
              ((b1 !u8-vec) (u8-vec-set buf (fx+ cb-off cx) (fxshr (fx+ cbs bias) 2))))
         (fill-ds-edge! (u8-vec-set b1 (fx+ cr-off cx) (fxshr (fx+ crs bias) 2)) cb-off cr-off (fx+ cx 1) cw cbs crs))))
 
-  ;; Compact scalar 2x2 RGB->YCbCr + h2v2 downsample loop for narrow images (w < 32; R4 SIMD handles w >= 32).
+  ;; Compact scalar 2x2 RGB->YCbCr + h2v2 downsample loop for narrow images (w < 32; R5 handles w >= 32).
   (def- rgb-pair-y420-loop! ((s0 u8-vec) (p0 i64) (s1 u8-vec) (p1 i64)
                              (cx i64) (w2 i64) (buf !u8-vec)
                              (y0-off i64) (y1-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
     (if (fx>= cx w2)
       buf
-      (let* ((r00 (u8-vec-ref s0 p0)) (g00 (u8-vec-ref s0 (fx+ p0 1))) (b00 (u8-vec-ref s0 (fx+ p0 2)))
-             (r01 (u8-vec-ref s0 (fx+ p0 3))) (g01 (u8-vec-ref s0 (fx+ p0 4))) (b01 (u8-vec-ref s0 (fx+ p0 5)))
-             (r10 (u8-vec-ref s1 p1)) (g10 (u8-vec-ref s1 (fx+ p1 1))) (b10 (u8-vec-ref s1 (fx+ p1 2)))
-             (r11 (u8-vec-ref s1 (fx+ p1 3))) (g11 (u8-vec-ref s1 (fx+ p1 4))) (b11 (u8-vec-ref s1 (fx+ p1 5)))
-             (y00 (rgb-to-y r00 g00 b00)) (y01 (rgb-to-y r01 g01 b01))
-             (y10 (rgb-to-y r10 g10 b10)) (y11 (rgb-to-y r11 g11 b11))
-             (cb00 (rgb-to-cb r00 g00 b00)) (cb01 (rgb-to-cb r01 g01 b01))
-             (cb10 (rgb-to-cb r10 g10 b10)) (cb11 (rgb-to-cb r11 g11 b11))
-             (cr00 (rgb-to-cr r00 g00 b00)) (cr01 (rgb-to-cr r01 g01 b01))
-             (cr10 (rgb-to-cr r10 g10 b10)) (cr11 (rgb-to-cr r11 g11 b11))
-             (bias (fx+ 1 (fxand cx 1)))
-             (x (fxshl cx 1))
-             ((b1 !u8-vec) (u8-vec-set-u16 buf (fx+ y0-off x) (fxor y00 (fxshl y01 8))))
-             ((b2 !u8-vec) (u8-vec-set-u16 b1 (fx+ y1-off x) (fxor y10 (fxshl y11 8))))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ cb-off cx) (fxshr (fx+ (fx+ (fx+ cb00 cb01) (fx+ cb10 cb11)) bias) 2))))
-        (rgb-pair-y420-loop! s0 (fx+ p0 6) s1 (fx+ p1 6) (fx+ cx 1) w2
-                             (u8-vec-set b3 (fx+ cr-off cx) (fxshr (fx+ (fx+ (fx+ cr00 cr01) (fx+ cr10 cr11)) bias) 2))
-                             y0-off y1-off cb-off cr-off))))
+      (bind ((y00 i64) (cb00 i64) (cr00 i64)) (px-ycc s0 p0)
+        (bind ((y01 i64) (cb01 i64) (cr01 i64)) (px-ycc s0 (fx+ p0 3))
+          (bind ((y10 i64) (cb10 i64) (cr10 i64)) (px-ycc s1 p1)
+            (bind ((y11 i64) (cb11 i64) (cr11 i64)) (px-ycc s1 (fx+ p1 3))
+              (let* ((bias (fx+ 1 (fxand cx 1))) (x (fxshl cx 1))
+                     ((b1 !u8-vec) (u8-vec-set-u16 buf (fx+ y0-off x) (fxor y00 (fxshl y01 8))))
+                     ((b2 !u8-vec) (u8-vec-set-u16 b1 (fx+ y1-off x) (fxor y10 (fxshl y11 8))))
+                     ((b3 !u8-vec) (u8-vec-set b2 (fx+ cb-off cx) (fxshr (fx+ (fx+ (fx+ cb00 cb01) (fx+ cb10 cb11)) bias) 2))))
+                (rgb-pair-y420-loop! s0 (fx+ p0 6) s1 (fx+ p1 6) (fx+ cx 1) w2
+                                     (u8-vec-set b3 (fx+ cr-off cx) (fxshr (fx+ (fx+ (fx+ cr00 cr01) (fx+ cr10 cr11)) bias) 2))
+                                     y0-off y1-off cb-off cr-off))))))))
 
-  ;; Updates 4-entry lane-offset table in-place for u8-vec-macc-u8.
-  (def- set-offs4! ((v !i64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> !i64-vec
-    (let* (((v1 !i64-vec) (i64-vec-set v 0 o0))
-           ((v2 !i64-vec) (i64-vec-set v1 1 o1))
-           ((v3 !i64-vec) (i64-vec-set v2 2 o2)))
-      (i64-vec-set v3 3 o3)))
-
-  ;; Computes even and odd 2x2 chroma averages with IJG +1/+2 bias into scr[0..2*n-even).
-  (def- ds-chroma-prep-r4! ((scr !u8-vec) (r0 i64) (r1 i64) (n-even i64)
-                            (offs !i64-vec) (sp-ev i64-vec) (sp-od i64-vec)) -> !u8-vec
-    (let* (((o1 !i64-vec) (set-offs4! offs r0 (fx+ r0 1) r1 (fx+ r1 1)))
-           ((s1 !u8-vec) (u8-vec-macc-u8 scr 0 scr scr scr scr o1 sp-ev))
-           ((o2 !i64-vec) (set-offs4! o1 (fx+ r0 2) (fx+ r0 3) (fx+ r1 2) (fx+ r1 3))))
-      (u8-vec-macc-u8 s1 n-even s1 s1 s1 s1 o2 sp-od)))
-
-  ;; Interleaves prepared even/odd chroma halves from scr into buf[dst-off .. dst-off + n-even + n-odd).
-  (def- ds-chroma-emit-r4! ((scr &u8-vec) (n-even i64) (n-odd i64) (buf !u8-vec) (dst-off i64)) -> !u8-vec
-    (let (((b1 !u8-vec) (u8-vec-interleave buf dst-off scr 0 n-even 2 n-odd)))
-      (if (fx> n-even n-odd)
-        (u8-vec-set b1 (fx+ dst-off (fxshl n-odd 1)) (u8-vec-ref scr (fx- n-even 1)))
-        b1)))
-
-  ;; Fused R5 AVX2 two-row RGB8 -> padded Y0/Y1 + h2v2-downsampled Cb/Cr (1 pass replaces 14 R4 passes; bit-exact IJG).
-  (def- rgb-pair-to-y420-r4! ((s0 u8-vec) (off0 i64) (s1 u8-vec) (off1 i64) (w i64) (pad-w i64)
-                              (buf !u8-vec) (y0-off i64) (y1-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
-    (let* ((w2 (fxshr w 1))
-           (cw (fxshr pad-w 1))
-           (tmp (u8-vec-png-unfilter-row 11 3 (u8-vec-make (fx+ (fxshl w 1) (fxshl w2 1)) 0) 0 s0 off0 s1 off1 w))
-           ((b1 !u8-vec) (u8-vec-copy buf y0-off tmp 0 w))
-           ((b2 !u8-vec) (u8-vec-copy b1 y1-off tmp w w))
-           ((b3 !u8-vec) (u8-vec-copy b2 cb-off tmp (fxshl w 1) w2))
-           ((b4 !u8-vec) (u8-vec-copy b3 cr-off tmp (fx+ (fxshl w 1) w2) w2))
-           ((b5 !u8-vec) (replicate-edge! b4 y0-off w pad-w))
-           ((b6 !u8-vec) (replicate-edge! b5 y1-off w pad-w)))
+  ;; Replicates right-edge luma and downsampled chroma columns out to pad-w / pad-w/2 for a Y420 row pair.
+  (def- finish-y420-pair! ((s0 u8-vec) (off0 i64) (s1 u8-vec) (off1 i64) (w i64) (pad-w i64)
+                           (buf !u8-vec) (y0-off i64) (y1-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
+    (let* ((w2 (fxshr w 1)) (cw (fxshr pad-w 1))
+           ((b1 !u8-vec) (replicate-edge! (replicate-edge! buf y0-off w pad-w) y1-off w pad-w)))
       (if (fx>= w2 cw)
-        b6
-        (let* ((lx (fx- w 1))
-               (p0 (fx+ off0 (fx* lx 3)))
-               (p1 (fx+ off1 (fx* lx 3)))
-               (r0 (u8-vec-ref s0 p0)) (g0 (u8-vec-ref s0 (fx+ p0 1))) (bv0 (u8-vec-ref s0 (fx+ p0 2)))
-               (r1 (u8-vec-ref s1 p1)) (g1 (u8-vec-ref s1 (fx+ p1 1))) (bv1 (u8-vec-ref s1 (fx+ p1 2))))
-          (fill-ds-edge! b6 cb-off cr-off w2 cw
-                         (fxshl (fx+ (rgb-to-cb r0 g0 bv0) (rgb-to-cb r1 g1 bv1)) 1)
-                         (fxshl (fx+ (rgb-to-cr r0 g0 bv0) (rgb-to-cr r1 g1 bv1)) 1))))))
+        b1
+        (let ((lx3 (fx* (fx- w 1) 3)))
+          (bind ((_y0 i64) (cb0 i64) (cr0 i64)) (px-ycc s0 (fx+ off0 lx3))
+            (bind ((_y1 i64) (cb1 i64) (cr1 i64)) (px-ycc s1 (fx+ off1 lx3))
+              (fill-ds-edge! b1 cb-off cr-off w2 cw (fxshl (fx+ cb0 cb1) 1) (fxshl (fx+ cr0 cr1) 1))))))))
 
   ;; Converts two RGB8 scanlines directly into padded Y0/Y1 and h2v2-downsampled Cb/Cr rows (bit-exact with IJG).
   (def rgb-pair-to-y420! ((s0 u8-vec) (off0 i64) (s1 u8-vec) (off1 i64) (w i64) (pad-w i64)
                           (buf !u8-vec) (y0-off i64) (y1-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
-    (if (fx>= w 32)
-      (rgb-pair-to-y420-r4! s0 off0 s1 off1 w pad-w buf y0-off y1-off cb-off cr-off)
-      (let* ((w2 (fxshr w 1))
-             (cw (fxshr pad-w 1))
-             ((b1 !u8-vec) (rgb-pair-y420-loop! s0 off0 s1 off1 0 w2 buf y0-off y1-off cb-off cr-off))
-             ((b2 !u8-vec)
-              (if (fx= (fxand w 1) 1)
-                (let* ((x (fx- w 1))
-                       (p0 (fx+ off0 (fx* x 3)))
-                       (p1 (fx+ off1 (fx* x 3)))
-                       (r0 (u8-vec-ref s0 p0)) (g0 (u8-vec-ref s0 (fx+ p0 1))) (b0 (u8-vec-ref s0 (fx+ p0 2)))
-                       (r1 (u8-vec-ref s1 p1)) (g1 (u8-vec-ref s1 (fx+ p1 1))) (b1v (u8-vec-ref s1 (fx+ p1 2)))
-                       ((ba !u8-vec) (u8-vec-set b1 (fx+ y0-off x) (rgb-to-y r0 g0 b0))))
-                  (u8-vec-set ba (fx+ y1-off x) (rgb-to-y r1 g1 b1v)))
-                b1))
-             ((b3 !u8-vec) (replicate-edge! b2 y0-off w pad-w))
-             ((b4 !u8-vec) (replicate-edge! b3 y1-off w pad-w)))
-        (if (fx>= w2 cw)
-          b4
-          (let* ((lx (fx- w 1))
-                 (p0 (fx+ off0 (fx* lx 3)))
-                 (p1 (fx+ off1 (fx* lx 3)))
-                 (r0 (u8-vec-ref s0 p0)) (g0 (u8-vec-ref s0 (fx+ p0 1))) (b0 (u8-vec-ref s0 (fx+ p0 2)))
-                 (r1 (u8-vec-ref s1 p1)) (g1 (u8-vec-ref s1 (fx+ p1 1))) (b1v (u8-vec-ref s1 (fx+ p1 2)))
-                 (cbs (fxshl (fx+ (rgb-to-cb r0 g0 b0) (rgb-to-cb r1 g1 b1v)) 1))
-                 (crs (fxshl (fx+ (rgb-to-cr r0 g0 b0) (rgb-to-cr r1 g1 b1v)) 1)))
-            (fill-ds-edge! b4 cb-off cr-off w2 cw cbs crs))))))
+    (let* ((w2 (fxshr w 1))
+           ((b2 !u8-vec)
+            (if (fx>= w 32)
+              (let* ((tmp (u8-vec-png-unfilter-row 11 3 (u8-vec-make (fx+ (fxshl w 1) (fxshl w2 1)) 0) 0 s0 off0 s1 off1 w))
+                     ((c1 !u8-vec) (u8-vec-copy buf y0-off tmp 0 w))
+                     ((c2 !u8-vec) (u8-vec-copy c1 y1-off tmp w w))
+                     ((c3 !u8-vec) (u8-vec-copy c2 cb-off tmp (fxshl w 1) w2)))
+                (u8-vec-copy c3 cr-off tmp (fx+ (fxshl w 1) w2) w2))
+              (let (((b1 !u8-vec) (rgb-pair-y420-loop! s0 off0 s1 off1 0 w2 buf y0-off y1-off cb-off cr-off)))
+                (if (fx= (fxand w 1) 1)
+                  (let* ((x (fx- w 1)) (x3 (fx* x 3)))
+                    (bind ((y0 i64) (_b0 i64) (_r0 i64)) (px-ycc s0 (fx+ off0 x3))
+                      (bind ((y1 i64) (_b1 i64) (_r1 i64)) (px-ycc s1 (fx+ off1 x3))
+                        (u8-vec-set (u8-vec-set b1 (fx+ y0-off x) y0) (fx+ y1-off x) y1))))
+                  b1)))))
+      (finish-y420-pair! s0 off0 s1 off1 w pad-w b2 y0-off y1-off cb-off cr-off)))
 
   ;; Exact IJG h2v2_downsample loop: 2x2 box average with alternating bias = 1 + (cx & 1).
   (def- h2v2-ds-loop! ((buf !u8-vec) (r0 i64) (r1 i64) (dst i64) (cx i64) (out-cols i64)) -> !u8-vec
@@ -510,26 +440,15 @@
   (def- mag-cat ((v i64) (c i64)) -> i64
     (if (fx= v 0) c (mag-cat (fxshr v 1) (fx+ c 1))))
 
-  ;; Populates cat-lut[2048..4095] with packed (cat<<16)|(cat<<12)|amp for signed v = i - 1024 in [-1023, 1023].
-  (def- build-ac-tok-lut-loop ((dst !i32-vec) (i i64)) -> i32-vec
-    (if (fx>= i 2048)
-      dst
-      (let* ((v (fx- i 1024))
-             (av (if (fx< v 0) (fx- 0 v) v))
-             (cat (mag-cat av 0))
-             (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
-             (pk (fxor (fxshl cat 16) (fxor (fxshl cat 12) amp))))
-        (build-ac-tok-lut-loop (i32-vec-set dst (fx+ 2048 i) pk) (fx+ i 1)))))
-
-  ;; Builds a 4096-entry i32-vec LUT (16 KiB L1-hot): [0..2047]=mag-cat, [2048..4095]=AC tokens.
+  ;; Builds a 2048-entry i32-vec magnitude-category LUT mapping |v| in [0..2047] -> bit-length category (0..11).
   (def- build-cat-lut-loop ((dst !i32-vec) (i i64)) -> i32-vec
     (if (fx>= i 2048)
-      (build-ac-tok-lut-loop dst 0)
+      dst
       (build-cat-lut-loop (i32-vec-set dst i (mag-cat i 0)) (fx+ i 1))))
 
-  ;; Builds the 4096-entry JPEG magnitude/category/AC-token lookup table.
+  ;; Builds the 2048-entry JPEG magnitude-category lookup table.
   (def build-cat-lut () -> i32-vec
-    (build-cat-lut-loop (i32-vec-make 4096 0) 0))
+    (build-cat-lut-loop (i32-vec-make 2048 0) 0))
 
   ;; Allocates the single-MCU-row strip scratch buffer for subsampling mode sub.
   (def make-strip-buf ((sub sym) (pw i64)) -> !u8-vec
