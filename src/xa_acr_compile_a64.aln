@@ -835,7 +835,7 @@
                             (xa-append-fast u-chunks (cons init-chunk top-chunks)))))))
                   ;; Convert ACR static .data and user .data to AArch64 data forms and link ELF64.
                   ;; Patch acr_max_frame unconditionally (fails closed if runtime .data is missing or malformed).
-                  (rt-data (xa-be-a64-rt-data-for-opts bclo-refs-f nil))
+                  (rt-data (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod0b)) nil))
                   (data-split (xa-acr-uring-split-data data-norm))
                   (acr-data (cons (list 'align8)
                               (xa-be-a64-x86data-to-a64-loop
