@@ -21,6 +21,13 @@
   (import result :as res)
   (import dw.schema :as s)
   (import dw.column :as c)
+  (import dw.exec_agg :as ea)
+
+  ;; Non-acyclic, ret-sroa-opaque InvalidArg error Result builder for query_dsl.
+  (def- (qd-err a) ((msg str)) -> (res/Result a s/DwErr)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err (s/DwErrInvalidArg msg))) 0))
+          ((fx< (len msg) -1) (qd-err msg))
+          (t (res/Err (s/DwErrInvalidArg msg)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Runtime Entry Guards & Packed-Vector Extraction Helpers (Module-Qualified)
@@ -144,135 +151,19 @@
       ((c/FltZone _ _ _ nl nan-c _) (and (fx= nl 0) (fx= nan-c 0)))
       (_ nil)))
 
-  ;; SafeNeumaier fallback chunk loop for staged global aggregation (handles NULLs, Inf, NaN).
-  (def- qga-chunk-safe ((tsv i64-vec) (ts-bm (? i64-vec)) (regv i32-vec) (reg-bm (? i64-vec))
-                        (amtv f64-vec) (amt-bm (? i64-vec)) (qtyv i32-vec) (qty-bm (? i64-vec))
-                        (i i64) (n i64) (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
-                        (cnt i64) (sn s/SafeNeumaier) (sum-q i64)) -> (tuple i64 s/SafeNeumaier i64)
-    (cond
-      ((fx>= i n) (vec cnt sn sum-q))
-      ((and (c/dw-valid-get ts-bm i) (c/dw-valid-get reg-bm i)
-            (c/dw-valid-get amt-bm i) (fx= (i32-vec-ref regv i) reg-target)
-            (let ((tv (i64-vec-ref tsv i))) (and (fx>= tv t0) (fx<= tv t1))))
-       (let ((av (f64-vec-ref amtv i)))
-         (if (fx> (s/dw-f64-cmp-total av min-amt) 0)
-           (qga-chunk-safe tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-target min-amt
-                           (fx+ cnt 1) (s/dw-sn-add sn av)
-                           (fx+ sum-q (if (c/dw-valid-get qty-bm i) (i32-vec-ref qtyv i) 0)))
-           (qga-chunk-safe tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-target min-amt cnt sn sum-q))))
-      (t
-       (qga-chunk-safe tsv ts-bm regv reg-bm amtv amt-bm qtyv qty-bm (fx+ i 1) n t0 t1 reg-target min-amt cnt sn sum-q))))
-
-  ;; Fast interior-stripe chunk loop (ts full-included, 0 NULLs/NaNs) using unboxed Knuth TwoSum.
-  (def- qga-chunk-in ((regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
-                      (i i64) (n i64) (reg-target i64) (min-amt f64)
-                      (cnt i64) (sum-a f64) (comp-a f64) (sum-q i64)) -> (tuple i64 f64 f64 i64)
-    (cond
-      ((fx>= i n) (vec cnt sum-a comp-a sum-q))
-      ((fx= (i32-vec-ref regv i) reg-target)
-       (let ((av (f64-vec-ref amtv i)))
-         (if (f64> av min-amt)
-           (let* ((nt (f64+ sum-a av))
-                  (bb (f64- nt sum-a))
-                  (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
-             (qga-chunk-in regv amtv qtyv (fx+ i 1) n reg-target min-amt
-                           (fx+ cnt 1) nt nc (fx+ sum-q (i32-vec-ref qtyv i))))
-           (qga-chunk-in regv amtv qtyv (fx+ i 1) n reg-target min-amt cnt sum-a comp-a sum-q))))
-      (t
-       (qga-chunk-in regv amtv qtyv (fx+ i 1) n reg-target min-amt cnt sum-a comp-a sum-q))))
-
-  ;; Fast boundary-stripe chunk loop (explicit ts bounds, 0 NULLs/NaNs) using unboxed Knuth TwoSum.
-  (def- qga-chunk-bnd ((tsv i64-vec) (regv i32-vec) (amtv f64-vec) (qtyv i32-vec)
-                       (i i64) (n i64) (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
-                       (cnt i64) (sum-a f64) (comp-a f64) (sum-q i64)) -> (tuple i64 f64 f64 i64)
-    (cond
-      ((fx>= i n) (vec cnt sum-a comp-a sum-q))
-      ((and (fx= (i32-vec-ref regv i) reg-target)
-            (let ((tv (i64-vec-ref tsv i))) (and (fx>= tv t0) (fx<= tv t1))))
-       (let ((av (f64-vec-ref amtv i)))
-         (if (f64> av min-amt)
-           (let* ((nt (f64+ sum-a av))
-                  (bb (f64- nt sum-a))
-                  (nc (f64+ comp-a (f64+ (f64- sum-a (f64- nt bb)) (f64- av bb)))))
-             (qga-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-target min-amt
-                            (fx+ cnt 1) nt nc (fx+ sum-q (i32-vec-ref qtyv i))))
-           (qga-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-target min-amt cnt sum-a comp-a sum-q))))
-      (t
-       (qga-chunk-bnd tsv regv amtv qtyv (fx+ i 1) n t0 t1 reg-target min-amt cnt sum-a comp-a sum-q))))
-
-  ;; Evaluate all chunks of one stripe for staged global aggregation with exact SafeNeumaier fallback.
-  (def- qga-stripe ((chunks (pvec c/DwChunk)) (ci i64) (nc i64) (interior bool) (no-nan bool)
-                    (ts-col i64) (reg-col i64) (amt-col i64) (qty-col i64)
-                    (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
-                    (cnt i64) (sn s/SafeNeumaier) (sum-q i64)) -> (tuple i64 s/SafeNeumaier i64)
-    (if (fx>= ci nc)
-      (vec cnt sn sum-q)
-      (let* ((ch (pvec-ref chunks ci))
-             (cols (c/dwchunk-cols ch)) (nr (c/dwchunk-rows ch))
-             (tc (pvec-ref cols ts-col)) (rc (pvec-ref cols reg-col))
-             (ac (pvec-ref cols amt-col)) (qc (pvec-ref cols qty-col))
-             (regv (dw-col-get-i32-vec rc))
-             (amtv (dw-col-get-f64-vec ac))
-             (qtyv (dw-col-get-i32-vec qc))
-             (fast-ok (and no-nan (null (c/dw-col-valid tc)) (null (c/dw-col-valid rc))
-                           (null (c/dw-col-valid ac)) (null (c/dw-col-valid qc))
-                           (f64= (f64- min-amt min-amt) 0.0) (not (f64= min-amt 0.0)))))
-        (if fast-ok
-          (let* ((fast (if interior
-                         (qga-chunk-in regv amtv qtyv 0 nr reg-target min-amt 0 0.0 0.0 0)
-                         (qga-chunk-bnd (dw-col-get-i64-vec tc) regv amtv qtyv 0 nr t0 t1 reg-target min-amt 0 0.0 0.0 0)))
-                 (fc (vec-ref fast 0)) (fs (vec-ref fast 1)) (fk (vec-ref fast 2)))
-            (if (and (f64= (f64- fs fs) 0.0) (f64= (f64- fk fk) 0.0))
-              (qga-stripe chunks (fx+ ci 1) nc interior no-nan ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt
-                          (fx+ cnt fc)
-                          (if (fx> fc 0) (s/dw-sn-merge sn (s/make-safeneumaier fs fk 0 0 nil fc)) sn)
-                          (fx+ sum-q (vec-ref fast 3)))
-              (let ((res (qga-chunk-safe (dw-col-get-i64-vec tc) (c/dw-col-valid tc)
-                                         regv (c/dw-col-valid rc) amtv (c/dw-col-valid ac)
-                                         qtyv (c/dw-col-valid qc) 0 nr t0 t1 reg-target min-amt 0 (s/dw-sn-zero) 0)))
-                (qga-stripe chunks (fx+ ci 1) nc interior no-nan ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt
-                            (fx+ cnt (vec-ref res 0))
-                            (if (fx> (vec-ref res 0) 0) (s/dw-sn-merge sn (vec-ref res 1)) sn)
-                            (fx+ sum-q (vec-ref res 2))))))
-          (let ((res (qga-chunk-safe (dw-col-get-i64-vec tc) (c/dw-col-valid tc)
-                                     regv (c/dw-col-valid rc) amtv (c/dw-col-valid ac)
-                                     qtyv (c/dw-col-valid qc) 0 nr t0 t1 reg-target min-amt 0 (s/dw-sn-zero) 0)))
-            (qga-stripe chunks (fx+ ci 1) nc interior no-nan ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt
-                        (fx+ cnt (vec-ref res 0))
-                        (if (fx> (vec-ref res 0) 0) (s/dw-sn-merge sn (vec-ref res 1)) sn)
-                        (fx+ sum-q (vec-ref res 2))))))))
-
-  ;; Scan table stripes with zone-map pruning for staged filtered global aggregation.
-  (def- qga-scan ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                  (ts-col i64) (reg-col i64) (amt-col i64) (qty-col i64)
-                  (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)
-                  (cnt i64) (sn s/SafeNeumaier) (sum-q i64)) -> (tuple i64 f64 i64)
-    (if (fx>= si ns)
-      (let ((fv (s/dw-sn-finalize sn))) (vec cnt (if (null fv) 0.0 fv) sum-q))
-      (let* ((st (pvec-ref stripes si))
-             (zms (c/dwstripe-zones st))
-             (zt (pvec-ref zms ts-col))
-             (za (pvec-ref zms amt-col))
-             (keep (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 t0) (s/DwValI64 t1))
-                        (c/dw-zone-may-match (pvec-ref zms reg-col) (c/ZmEq) (s/DwValI32 reg-target) (s/DwValNull))
-                        (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
-        (if keep
-          (let ((r (qga-stripe (c/dwstripe-chunks st) 0 (pvec-len (c/dwstripe-chunks st))
-                               (dw-zone-all-in-range zt t0 t1) (dw-zone-flt-no-nan za)
-                               ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt cnt sn sum-q)))
-            (qga-scan stripes (fx+ si 1) ns ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt
-                      (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))
-          (qga-scan stripes (fx+ si 1) ns ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt cnt sn sum-q)))))
+  ;; Execute a schema-checked staged filtered global aggregation over packed table columns (shares exec_agg kernel).
+  (def- dw-qga-run-impl ((expected s/DwSchema) (tbl c/DwTable)
+                         (ts-col i64) (reg-col i64) (amt-col i64) (qty-col i64)
+                         (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)) -> (res/Result (tuple i64 f64 i64) s/DwErr)
+    (match (dw-staged-check-schema expected tbl)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok (ea/dw-exec-q1-vectorized tbl ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt)))))
 
   ;; Execute a schema-checked staged filtered global aggregation over packed table columns.
   (def dw-qga-run ((expected s/DwSchema) (tbl c/DwTable)
                    (ts-col i64) (reg-col i64) (amt-col i64) (qty-col i64)
                    (t0 i64) (t1 i64) (reg-target i64) (min-amt f64)) -> (res/Result (tuple i64 f64 i64) s/DwErr)
-    (match (dw-staged-check-schema expected tbl)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _)
-       (res/Ok (qga-scan (c/dwtable-stripes tbl) 0 (pvec-len (c/dwtable-stripes tbl))
-                         ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt 0 (s/dw-sn-zero) 0)))))
+    (dw-qga-run-impl expected tbl ts-col reg-col amt-col qty-col t0 t1 reg-target min-amt))
 
   ;; Staged single-table filtered global aggregation binding schema_hash guard and column indices at compile time.
   (defmacro defquery-global-agg (qname schema-fn ts-col reg-col amt-col qty-col)
@@ -293,10 +184,29 @@
               (nr (dw-zone-all-in-range (pvec-ref (c/dwstripe-zones st) key-col) 0 (fx- cap 1))))
          (qdg-find-next stripes (fx+ si 1) ns nchs 0 (pvec-len nchs) nr cap key-col)))))
 
+  ;; Cold non-acyclic chunk-advance helper for staged DirectArray group-by (keeps hot row loops compact).
+  (def- qdg-advance-chunk ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                           (chunks (pvec c/DwChunk)) (ci i64) (nc i64) (in-rng bool)
+                           (cap i64) (key-col i64) (amt-col i64) (tnm str))
+                           -> (? (tuple (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str)
+                                        i32-vec (? i64-vec) f64-vec (? i64-vec) i64 bool))
+    (if (fx< (len tnm) 0)
+      (qdg-advance-chunk stripes si ns chunks ci nc in-rng cap key-col amt-col tnm)
+      (let ((nx (qdg-find-next stripes si ns chunks ci nc in-rng cap key-col)))
+        (if (null nx)
+          nil
+          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
+                 (nc1 (vec-ref nx 3)) (ir1 (vec-ref nx 4))
+                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                 (kc (pvec-ref cols key-col)) (ac (pvec-ref cols amt-col))
+                 (k-bm (c/dw-col-valid kc)) (a-bm (c/dw-col-valid ac))
+                 (ctx1 (vec stripes si1 ns chs1 ci1 nc1 cap key-col amt-col tnm)))
+            (vec ctx1 (dw-col-get-i32-vec kc) k-bm (dw-col-get-f64-vec ac) a-bm (c/dwchunk-rows ch)
+                 (and ir1 (null k-bm) (null a-bm))))))))
+
   ;; Zone-map proven in-range DirectArray inner loop: 7 GPR params, 2x unrolled, affine FBIP in-place, O(1) Wasm32 stack.
-  (def- qdg-chunk-in ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64))
-                      (kv i32-vec) (av f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec))
-                      -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+  (def- qdg-chunk-in ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
+                      (kv i32-vec) (av f64-vec) (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
     (cond
       ((fx<= (fx+ i 2) n)
        (let* ((g0 (i32-vec-ref kv i))
@@ -312,77 +222,67 @@
               ((s1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) (f64-vec-ref av i)))))
          (qdg-chunk-in ctx kv av (fx+ i 1) n c1 s1)))
       (t
-       (let* ((stripes (vec-ref ctx 0)) (ns (vec-ref ctx 2))
-              (cap (vec-ref ctx 6)) (key-col (vec-ref ctx 7)) (amt-col (vec-ref ctx 8))
-              (nx (qdg-find-next stripes (vec-ref ctx 1) ns (vec-ref ctx 3) (fx+ (vec-ref ctx 4) 1)
-                                 (vec-ref ctx 5) t cap key-col)))
-         (if (null nx)
-           (res/Ok (vec cnts sums))
-           (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
-                  (nc1 (vec-ref nx 3)) (ir1 (vec-ref nx 4))
-                  (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
-                  (kc (pvec-ref cols key-col)) (ac (pvec-ref cols amt-col))
-                  (kv1 (dw-col-get-i32-vec kc)) (av1 (dw-col-get-f64-vec ac))
-                  (k-bm (c/dw-col-valid kc)) (a-bm (c/dw-col-valid ac))
-                  (ctx1 (vec stripes si1 ns chs1 ci1 nc1 cap key-col amt-col)))
-             (if (and ir1 (null k-bm) (null a-bm))
-               (qdg-chunk-in ctx1 kv1 av1 0 (c/dwchunk-rows ch) cnts sums)
-               (qdg-chunk ctx1 kv1 k-bm av1 a-bm 0 (c/dwchunk-rows ch) cap cnts sums))))))))
+       (let* ((cap (fx+ (vec-ref ctx 6) 0))
+              (nx (qdg-advance-chunk (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) (vec-ref ctx 3)
+                                     (fx+ (vec-ref ctx 4) 1) (vec-ref ctx 5) t cap
+                                     (vec-ref ctx 7) (vec-ref ctx 8) (vec-ref ctx 9))))
+         (cond
+           ((null nx) (res/Ok (vec cnts sums)))
+           ((vec-ref nx 6)
+            (qdg-chunk-in (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 3) 0 (vec-ref nx 5) cnts sums))
+           (t
+            (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
+                       0 (vec-ref nx 5) cap cnts sums)))))))
 
   ;; Checked DirectArray inner loop honoring key/amount validity bitmaps and runtime key bounds (O(1) Wasm32 stack).
-  (def- qdg-chunk ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64))
+  (def- qdg-chunk ((ctx (tuple (pvec c/DwStripe) i64 i64 (pvec c/DwChunk) i64 i64 i64 i64 i64 str))
                    (kv i32-vec) (k-bm (? i64-vec)) (av f64-vec) (a-bm (? i64-vec))
                    (i i64) (n i64) (cap i64) (cnts !i64-vec) (sums !f64-vec))
                    -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
     (cond
       ((fx>= i n)
-       (let* ((stripes (vec-ref ctx 0)) (ns (vec-ref ctx 2))
-              (key-col (vec-ref ctx 7)) (amt-col (vec-ref ctx 8))
-              (nx (qdg-find-next stripes (vec-ref ctx 1) ns (vec-ref ctx 3) (fx+ (vec-ref ctx 4) 1)
-                                 (vec-ref ctx 5) nil cap key-col)))
+       (let ((nx (qdg-advance-chunk (vec-ref ctx 0) (vec-ref ctx 1) (vec-ref ctx 2) (vec-ref ctx 3)
+                                    (fx+ (vec-ref ctx 4) 1) (vec-ref ctx 5) nil cap
+                                    (vec-ref ctx 7) (vec-ref ctx 8) (vec-ref ctx 9))))
          (if (null nx)
            (res/Ok (vec cnts sums))
-           (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
-                  (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
-                  (kc (pvec-ref cols key-col)) (ac (pvec-ref cols amt-col))
-                  (ctx1 (vec stripes si1 ns chs1 ci1 nc1 cap key-col amt-col)))
-             (qdg-chunk ctx1 (dw-col-get-i32-vec kc) (c/dw-col-valid kc)
-                        (dw-col-get-f64-vec ac) (c/dw-col-valid ac)
-                        0 (c/dwchunk-rows ch) cap cnts sums)))))
+           (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
+                      0 (vec-ref nx 5) cap cnts sums))))
       ((c/dw-valid-get k-bm i)
        (let ((g (i32-vec-ref kv i)))
          (if (or (fx< g 0) (fx>= g cap))
-           (res/Err (s/DwErrInvalidArg "direct group key out of range"))
+           (qd-err "direct group key out of range")
            (let* (((cnts1 !i64-vec) (i64-vec-set cnts g (fx+ (i64-vec-ref cnts g) 1)))
                   (a-add (if (c/dw-valid-get a-bm i) (f64-vec-ref av i) 0.0))
                   ((sums1 !f64-vec) (f64-vec-set sums g (f64+ (f64-vec-ref sums g) a-add))))
              (qdg-chunk ctx kv k-bm av a-bm (fx+ i 1) n cap cnts1 sums1)))))
       (t (qdg-chunk ctx kv k-bm av a-bm (fx+ i 1) n cap cnts sums))))
 
-  ;; Execute a schema-checked staged low-card DirectArray GROUP BY COUNT/SUM query.
-  (def dw-qdg-run ((expected s/DwSchema) (tbl c/DwTable) (key-col i64) (amt-col i64) (max-cap i64))
-                  -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+  ;; Private worker for staged DirectArray group-by (avoids __fx cloning of public multi-i64 API).
+  (def- dw-qdg-run-impl ((expected s/DwSchema) (tbl c/DwTable) (key-col i64) (amt-col i64) (max-cap i64)) -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
     (if (fx<= max-cap 0)
-      (res/Err (s/DwErrInvalidArg "direct group max-cap must be positive"))
+      (qd-err "direct group max-cap must be positive")
       (match (dw-staged-check-schema expected tbl)
         ((res/Err e) (res/Err e))
         ((res/Ok _)
-         (let* ((stripes (c/dwtable-stripes tbl)) (ns (pvec-len stripes))
-                ((cnts !i64-vec) (i64-vec-make max-cap 0))
-                ((sums !f64-vec) (s/dw-make-f64-vec-mut max-cap 0.0))
-                (nx (qdg-find-next stripes 0 ns (pvec-empty) 0 0 nil max-cap key-col)))
-           (if (null nx)
-             (res/Ok (vec cnts sums))
-             (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2))
-                    (nc1 (vec-ref nx 3)) (ir1 (vec-ref nx 4))
-                    (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
-                    (kc (pvec-ref cols key-col)) (ac (pvec-ref cols amt-col))
-                    (kv (dw-col-get-i32-vec kc)) (av (dw-col-get-f64-vec ac))
-                    (k-bm (c/dw-col-valid kc)) (a-bm (c/dw-col-valid ac))
-                    (ctx (vec stripes si1 ns chs1 ci1 nc1 max-cap key-col amt-col)))
-               (if (and ir1 (null k-bm) (null a-bm))
-                 (qdg-chunk-in ctx kv av 0 (c/dwchunk-rows ch) cnts sums)
-                 (qdg-chunk ctx kv k-bm av a-bm 0 (c/dwchunk-rows ch) max-cap cnts sums)))))))))
+          (let* ((stripes (c/dwtable-stripes tbl))
+                 (ns (pvec-len stripes))
+                 (tnm (s/dwschema-name expected))
+                 ((cnts !i64-vec) (i64-vec-make max-cap 0))
+                 ((sums !f64-vec) (s/dw-make-f64-vec-mut max-cap 0.0))
+                 (nx (qdg-advance-chunk stripes 0 ns (pvec-empty) 0 0 nil max-cap key-col amt-col tnm)))
+            (cond
+              ((null nx) (res/Ok (vec cnts sums)))
+              ((vec-ref nx 6)
+               (qdg-chunk-in (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 3) 0 (vec-ref nx 5) cnts sums))
+              (t
+               (qdg-chunk (vec-ref nx 0) (vec-ref nx 1) (vec-ref nx 2) (vec-ref nx 3) (vec-ref nx 4)
+                          0 (vec-ref nx 5) max-cap cnts sums))))))))
+
+  ;; Execute a schema-checked staged low-card DirectArray GROUP BY COUNT/SUM query.
+  (def dw-qdg-run ((expected s/DwSchema) (tbl c/DwTable) (key-col i64) (amt-col i64) (max-cap i64))
+                  -> (res/Result (tuple i64-vec f64-vec) s/DwErr)
+    (dw-qdg-run-impl expected tbl key-col amt-col max-cap))
 
   ;; Staged single-table low-card DirectArray group-by binding schema_hash guard, columns, and capacity at compile time.
   (defmacro defquery-direct-group (qname schema-fn key-col amt-col max-cap)
