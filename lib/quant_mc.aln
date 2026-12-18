@@ -17,6 +17,14 @@
   (export McResult mcresult-price mcresult-stderr mcresult-paths AverageKind qmc-max-paths qmc-slices qmc-european qmc-asian
     qmc-basket Bridge bridge-n bridge-ints bridge-reals bridge-plan)
 
+  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
+  (defmacro pack-words (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
+                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
+      (go go ws nil)))
+
   ;; Discounted mean payoff, its sample standard error (a conservative QMC indicator) and the Sobol points used.
   (struct McResult (price f64) (stderr f64) (paths i64))
 
@@ -35,12 +43,6 @@
   ;; Inline call/put exercise payoff without cross-module boxing, preserving NaN instead of erasing it to 0.0.
   (defmacro pay-m (call x k)
     `(let ((mp-d (if ,call (f64- ,x ,k) (f64- ,k ,x)))) (if (f64< mp-d 0.0) 0.0 (f64+ mp-d 0.0))))
-  ;; Packs f64 literals into a read-only little-endian byte table at expansion time so constants load via 1-insn movsd.
-  (defmacro pack-f64 (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
-      (go go ws nil)))
 
   ;; In-place Horner evaluation: acc = c_n; acc = acc*x + c_{n-1}; ... (commutative bit-exact, 0 movdqa swaps).
   (defmacro horner-ip (x seed &rest cs)
@@ -51,7 +53,7 @@
 
   ;; Read-only constant table for fdlibm exp/log/erf/erfc and Acklam quantile rational polynomials (indices 0..85).
   (defmacro mc-tab ()
-    `(pack-f64
+    `(pack-words
        1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
        -1.65339022054652515390e-06 4.13813679705723846039e-08
        6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01

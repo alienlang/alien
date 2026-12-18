@@ -19,6 +19,7 @@
     emit-stmts emit-step-body emit-wire-to-xmm)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.layout :as lay)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.sched :as sc)
@@ -91,6 +92,10 @@
     (cse (pair (map str (pair i64 i64)) (pair (map str i64) (map str i64)))))
 
   (type StepCtx StepCtxRec)
+
+  ;; Resolve byte offset of slab region `rn` in `ctx` (applying `reg-remap` for crossfade instance B).
+  (def- slab-off ((ctx StepCtx) (rn str)) -> i64
+    (es/slab-off "emit_x64_expr" (StepCtxRec-prog ctx) (or (map-get (StepCtxRec-reg-remap ctx) rn) rn)))
 
   ;; Construct a `StepCtx` with empty pinned-constant map and default `pin-safe32 = t`, `slot-stride = 16`.
   (def make-stepctx ((prog sc/Program) (eval-base i64) (loc-base i64) (out-base i64)
@@ -207,13 +212,6 @@
       (if-some (r (ir/kernel-find-region (sc/program-kernel (StepCtxRec-prog ctx)) rnm))
         r
         (error (cat "emit_x64_expr: unknown region " rnm)))))
-
-  ;; Lookup slab byte offset for remapped region `rn`.
-  (def- slab-off ((ctx StepCtx) (rn str)) -> i64
-    (let ((rnm (map-reg ctx rn)))
-      (if-some (pl (lay/layout-find (sc/program-layout (StepCtxRec-prog ctx)) rnm))
-        (lay/placed-offset pl)
-        (error (cat "emit_x64_expr: missing slab region " rnm)))))
 
   ;; Pin up to `spare = free_vregs - peak_v` hottest `TF32x4` splat constants of `ss` into free XMM regs.
   (def emit-pin-vconsts-for ((b enc/X64Buf) (lp ra/LocPool) (vc (map i64 i64)) (ss (list ir/Stmt))

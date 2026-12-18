@@ -9,6 +9,14 @@
     fast-log-unit fast-cos2pi fast-normal-u
     normal-fill-into! normal-axpy-at! nuts-init-ws!)
 
+  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
+  (defmacro pack-words (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
+                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
+      (go go ws nil)))
+
   ;; Includes equality without treating NaN as being ordered.
   (def le? ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
 
@@ -98,15 +106,6 @@
 
   ;; Narrow an already-bounded u64 result (< 2^60) to i64 without boxing or helper calls.
   (defmacro u64-fix (x) `(let ((u# ,x)) (if (fixnump u#) (fx+ u# 0) 0)))
-
-  ;; Packs raw u64/f64 words into one compact little-endian byte literal at macro-expansion time.
-  (defmacro pack-words (&rest ws)
-    (let ((pack (lambda (self ws acc)
-                  (if (null ws)
-                    (bytes-concat (reverse acc))
-                    (self self (cdr ws)
-                      (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
-      (pack pack ws nil)))
 
   ;; 616-byte 16-entry log table (c, 1/c, ln(c)_hi, ln(c)_lo) plus degree-12 minimax constants.
   (defmacro log16-tab ()

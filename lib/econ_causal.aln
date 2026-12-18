@@ -12,6 +12,14 @@
           EconATE econate-estimate econate-se econate-scores econate-clipped econate-n
           econ-logit econ-logit-predict econ-ipw-ate econ-aipw-ate econ-aipw-crossfit econ-did econ-synthetic-control)
 
+  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
+  (defmacro pack-words (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
+                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
+      (go go ws nil)))
+
   ;; The loss includes the ridge penalty; probabilities are not clipped at training time.
   (struct EconLogit (coefficients f64-vec) (probabilities f64-vec) (loss f64) (iterations int))
 
@@ -36,16 +44,9 @@
       (let ((v (f64-vec-ref y i)))
         (if (f64= (f64* v (f64- v 1.0)) 0.0) (treated-count y (fx+ i 1) (f64+ ones v)) -1))))
 
-  ;; Packs f64 literals into a read-only little-endian byte table at expansion time.
-  (defmacro pack-f64 (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
-      (go go ws nil)))
-
   ;; fdlibm log1p minimax coefficients for inline log(1 + a) on a in [0, 1].
   (defmacro log1p-tab ()
-    `(pack-f64 6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
+    `(pack-words 6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
                3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01))
 
   ;; Inline call-free 1-division log(1 + a) for a in [0, 1] (zero math/log calls, zero bitcasts, <= 1.8 ULP).

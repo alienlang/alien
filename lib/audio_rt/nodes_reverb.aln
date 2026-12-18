@@ -9,6 +9,7 @@
     w10a-music-chain-program)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
@@ -70,17 +71,11 @@
   ;; (`cl03`, `cl47`, `cr03`, `cr47`, each `2048 * 4 = 8192` floats), and 4 stereo-paired `TF32x4` allpass buffers
   ;; (`ap0`: `1024 * 4 = 4096` floats; `ap1..3`: `512 * 4 = 2048` floats, lane 0 = L, lane 1 = R).
   (def freeverb-regions ((pfx str) (owner str)) -> (list ir/Region)
-    (list
-      (ir/make-region (cat pfx "_st") (ir/EF32) 16 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_wp") (ir/EI32) 4 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_cl03") (ir/EF32) 8192 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_cl47") (ir/EF32) 8192 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_cr03") (ir/EF32) 8192 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_cr47") (ir/EF32) 8192 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ap0") (ir/EF32) 4096 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ap1") (ir/EF32) 2048 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ap2") (ir/EF32) 2048 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ap3") (ir/EF32) 2048 16 (ir/KState) owner)))
+    (append (list (ir/make-region (cat pfx "_st") (ir/EF32) 16 16 (ir/KState) owner))
+      (append (list (ir/make-region (cat pfx "_wp") (ir/EI32) 4 16 (ir/KState) owner))
+      (fc/make-regions (ir/EF32) 16 (ir/KState) owner (list
+          (cons (cat pfx "_cl03") 8192) (cons (cat pfx "_cl47") 8192) (cons (cat pfx "_cr03") 8192) (cons (cat pfx "_cr47") 8192)
+          (cons (cat pfx "_ap0") 4096) (cons (cat pfx "_ap1") 2048) (cons (cat pfx "_ap2") 2048) (cons (cat pfx "_ap3") 2048))))))
 
   ;; `DelaySpec` list for Freeverb (empty: all 24 circular buffers share the single `wp` cursor).
   (def freeverb-delay-specs ((pfx str) (owner str)) -> (list sc/DelaySpec)

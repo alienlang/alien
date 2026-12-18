@@ -787,44 +787,52 @@
       ((equal op "from-int") (lower-strop-from-int args env st))
       (t (lower-strop-generic op args env st))))
 
+  ;; Allocate a fresh AmVal temporary, emit `AmVal tn = rhs;` followed by an error check, and return LowOk.
+  (def- emit-amval-err ((st ce/EmitSt) (rhs str)) -> ce/LowRes
+    (let* ((fr (ce/fresh-tmp st))
+           (tn (cdr fr))
+           (st1 (ce/emit-err-check (ce/emit-line (car fr) (cat "AmVal " tn " = " rhs ";")))))
+      (ce/LowOk st1 tn)))
+
+  ;; Lower an argument list into a static const or stack AmVal buffer and invoke `call-pfx(buf, n, &err)`.
+  (def- lower-amval-buf-call ((args (list fe/MirExpr)) (env (list (pair str str)))
+                              (st ce/EmitSt) (call-pfx str)) -> ce/LowRes
+    (let ((n (len args)))
+      (if (= n 0)
+        (emit-amval-err st (cat call-pfx "NULL, 0U, &err)"))
+        (match (const-amval-list args nil)
+          ((res/Some cxs)
+           (let* ((fr (ce/fresh-tmp st))
+                  (tn (cdr fr))
+                  (fr2 (ce/fresh-tmp (car fr)))
+                  (an (cdr fr2))
+                  (st1 (ce/emit-line (car fr2) (cat "static const AmVal " an "[" (ce/d n) "] = { " (ce/join cxs ", " nil) " };")))
+                  (st2 (ce/emit-err-check (ce/emit-line st1 (cat "AmVal " tn " = " call-pfx an ", " (ce/cu32 n) ", &err);")))))
+             (ce/LowOk st2 tn)))
+          ((res/None)
+           (match (lower-args args env st nil)
+             ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
+             ((res/Ok pr)
+              (let* ((fr (ce/fresh-tmp (car pr)))
+                     (tn (cdr fr))
+                     (fr2 (ce/fresh-tmp (car fr)))
+                     (an (cdr fr2))
+                     (st1 (ce/emit-line (car fr2) (cat "AmVal " an "[" (ce/d n) "] = { " (ce/join (cdr pr) ", " nil) " };")))
+                     (st2 (ce/emit-err-check (ce/emit-line st1 (cat "AmVal " tn " = " call-pfx an ", " (ce/cu32 n) ", &err);")))))
+                (ce/LowOk st2 tn)))))))))
+
   ;; Lower string operations whose operands are all AmVal.
   (def- lower-strop-generic ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (match (lower-args args env st nil)
       ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
       ((res/Ok pr)
-       (let* ((st1 (car pr))
-              (ans (cdr pr))
-              (fr (ce/fresh-tmp st1))
-              (st2 (car fr))
-              (tn (cdr fr)))
+       (let ((st1 (car pr)) (ans (cdr pr)))
          (cond
-           ((equal op "byte-len")
-            (let* ((st3 (ce/emit-line st2 (cat "AmVal " tn
-                                            " = am_val_from_i59(am_rt_str_byte_len(ctx, "
-                                            (nth 0 ans) ", &err));")))
-                   (st4 (ce/emit-err-check st3)))
-              (ce/LowOk st4 tn)))
-           ((equal op "codepoints")
-            (let* ((st3 (ce/emit-line st2 (cat "AmVal " tn
-                                            " = am_val_from_i59(am_rt_str_codepoints(ctx, "
-                                            (nth 0 ans) ", &err));")))
-                   (st4 (ce/emit-err-check st3)))
-              (ce/LowOk st4 tn)))
-           ((equal op "eq")
-            (let* ((st3 (ce/emit-line st2 (cat "AmVal " tn
-                                            " = am_val_from_bool(am_rt_str_eq(ctx, "
-                                            (nth 0 ans) ", " (nth 1 ans) ", &err));")))
-                   (st4 (ce/emit-err-check st3)))
-              (ce/LowOk st4 tn)))
-           ((equal op "cat")
-            (let* ((st3 (ce/emit-line st2 (cat "AmVal " tn " = am_rt_str_cat(ctx, "
-                                            (nth 0 ans) ", " (nth 1 ans) ", &err);")))
-                   (st4 (ce/emit-err-check st3)))
-              (ce/LowOk st4 tn)))
-           (t
-            (let* ((st3 (ce/emit-line st2 (cat "AmVal " tn " = AM_NIL; err = -1;")))
-                   (st4 (ce/emit-err-check st3)))
-              (ce/LowOk st4 tn))))))))
+           ((equal op "byte-len") (emit-amval-err st1 (cat "am_val_from_i59(am_rt_str_byte_len(ctx, " (nth 0 ans) ", &err))")))
+           ((equal op "codepoints") (emit-amval-err st1 (cat "am_val_from_i59(am_rt_str_codepoints(ctx, " (nth 0 ans) ", &err))")))
+           ((equal op "eq") (emit-amval-err st1 (cat "am_val_from_bool(am_rt_str_eq(ctx, " (nth 0 ans) ", " (nth 1 ans) ", &err))")))
+           ((equal op "cat") (emit-amval-err st1 (cat "am_rt_str_cat(ctx, " (nth 0 ans) ", " (nth 1 ans) ", &err)")))
+           (t (emit-amval-err st1 "AM_NIL; err = -1")))))))
 
   ;; Lower (str-slice-bytes s start end), evaluating all three operands
   ;; left-to-right before unpacking start/end to match VM trap ordering.
@@ -1031,48 +1039,7 @@
   ;; Lower (vec a0 a1 ...) into a static const (when all constant) or stack
   ;; AmVal buffer + am_rt_mk_vec.
   (def- lower-prim-vec ((args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
-    (let ((n (len args)))
-      (cond
-        ((= n 0)
-         (let* ((fr (ce/fresh-tmp st))
-                (st1 (car fr))
-                (tn (cdr fr))
-                (st2 (ce/emit-line st1 (cat "AmVal " tn " = am_rt_mk_vec(ctx, NULL, 0U, &err);")))
-                (st3 (ce/emit-err-check st2)))
-           (ce/LowOk st3 tn)))
-        (t
-         (match (const-amval-list args nil)
-           ((res/Some cxs)
-            (let* ((fr (ce/fresh-tmp st))
-                   (st1 (car fr))
-                   (tn (cdr fr))
-                   (fr2 (ce/fresh-tmp st1))
-                   (st2 (car fr2))
-                   (an (cdr fr2))
-                   (st3 (ce/emit-line st2 (cat "static const AmVal " an "[" (ce/d n) "] = { "
-                                            (ce/join cxs ", " nil) " };")))
-                   (st4 (ce/emit-line st3 (cat "AmVal " tn " = am_rt_mk_vec(ctx, " an ", "
-                                            (ce/cu32 n) ", &err);")))
-                   (st5 (ce/emit-err-check st4)))
-              (ce/LowOk st5 tn)))
-           ((res/None)
-            (match (lower-args args env st nil)
-              ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
-              ((res/Ok pr)
-               (let* ((st1 (car pr))
-                      (ans (cdr pr))
-                      (fr (ce/fresh-tmp st1))
-                      (st2 (car fr))
-                      (tn (cdr fr))
-                      (fr2 (ce/fresh-tmp st2))
-                      (st3 (car fr2))
-                      (an (cdr fr2))
-                      (st4 (ce/emit-line st3 (cat "AmVal " an "[" (ce/d n) "] = { "
-                                               (ce/join ans ", " nil) " };")))
-                      (st5 (ce/emit-line st4 (cat "AmVal " tn " = am_rt_mk_vec(ctx, " an ", "
-                                               (ce/cu32 n) ", &err);")))
-                      (st6 (ce/emit-err-check st5)))
-                 (ce/LowOk st6 tn))))))))))
+    (lower-amval-buf-call args env st "am_rt_mk_vec(ctx, "))
 
   ;; Lower MEMkStruct via am_rt_mk_struct with the computed runtime type_tag.
   ;; Event structs are host-created only: the AMBC VM traps MAKE_STRUCT on
@@ -1088,50 +1055,7 @@
   ;; placing all-constant field arrays in static const .rodata.
   (def- lower-mk-struct-ok ((tidx i64) (cid i64) (args (list fe/MirExpr))
                             (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
-    (let ((n (len args))
-          (tag (ce/runtime-struct-tag tidx cid)))
-      (cond
-        ((= n 0)
-         (let* ((fr (ce/fresh-tmp st))
-                (st1 (car fr))
-                (tn (cdr fr))
-                (st2 (ce/emit-line st1 (cat "AmVal " tn " = am_rt_mk_struct(ctx, "
-                                         (ce/cu32 tag) ", NULL, 0U, &err);")))
-                (st3 (ce/emit-err-check st2)))
-           (ce/LowOk st3 tn)))
-        (t
-         (match (const-amval-list args nil)
-           ((res/Some cxs)
-            (let* ((fr (ce/fresh-tmp st))
-                   (st1 (car fr))
-                   (tn (cdr fr))
-                   (fr2 (ce/fresh-tmp st1))
-                   (st2 (car fr2))
-                   (an (cdr fr2))
-                   (st3 (ce/emit-line st2 (cat "static const AmVal " an "[" (ce/d n) "] = { "
-                                            (ce/join cxs ", " nil) " };")))
-                   (st4 (ce/emit-line st3 (cat "AmVal " tn " = am_rt_mk_struct(ctx, " (ce/cu32 tag)
-                                            ", " an ", " (ce/cu32 n) ", &err);")))
-                   (st5 (ce/emit-err-check st4)))
-              (ce/LowOk st5 tn)))
-           ((res/None)
-            (match (lower-args args env st nil)
-              ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
-              ((res/Ok pr)
-               (let* ((st1 (car pr))
-                      (ans (cdr pr))
-                      (fr (ce/fresh-tmp st1))
-                      (st2 (car fr))
-                      (tn (cdr fr))
-                      (fr2 (ce/fresh-tmp st2))
-                      (st3 (car fr2))
-                      (an (cdr fr2))
-                      (st4 (ce/emit-line st3 (cat "AmVal " an "[" (ce/d n) "] = { "
-                                               (ce/join ans ", " nil) " };")))
-                      (st5 (ce/emit-line st4 (cat "AmVal " tn " = am_rt_mk_struct(ctx, " (ce/cu32 tag)
-                                               ", " an ", " (ce/cu32 n) ", &err);")))
-                      (st6 (ce/emit-err-check st5)))
-                 (ce/LowOk st6 tn))))))))))
+    (lower-amval-buf-call args env st (cat "am_rt_mk_struct(ctx, " (ce/cu32 (ce/runtime-struct-tag tidx cid)) ", ")))
 
   ;; Lower MEStructGet; fidx == 255 extracts the raw type_tag as fixnum.
   (def- lower-struct-get ((obj fe/MirExpr) (fidx i64) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
@@ -1197,40 +1121,8 @@
   (def- lower-mk-vnode ((kind i64) (key fe/MirExpr) (props fe/MirExpr)
                         (binds fe/MirExpr) (children fe/MirExpr) (style fe/MirExpr)
                         (extra fe/MirExpr) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
-    (let* ((exs (trim-vnode-args kind key props binds children style extra))
-           (n (len exs)))
-      (match (const-amval-list exs nil)
-        ((res/Some cxs)
-         (let* ((fr (ce/fresh-tmp st))
-                (st1 (car fr))
-                (tn (cdr fr))
-                (fr2 (ce/fresh-tmp st1))
-                (st2 (car fr2))
-                (an (cdr fr2))
-                (st3 (ce/emit-line st2 (cat "static const AmVal " an "[" (ce/d n) "] = { "
-                                         (ce/join cxs ", " nil) " };")))
-                (st4 (ce/emit-line st3 (cat "AmVal " tn " = am_rt_mk_vnode(ctx, " an ", "
-                                         (ce/cu32 n) ", &err);")))
-                (st5 (ce/emit-err-check st4)))
-           (ce/LowOk st5 tn)))
-        ((res/None)
-         (match (lower-args exs env st nil)
-           ((res/Err ep) (ce/LowErr (car ep) (cdr ep)))
-           ((res/Ok pr)
-            (let* ((st1 (car pr))
-                   (ans (cdr pr))
-                   (fr (ce/fresh-tmp st1))
-                   (st2 (car fr))
-                   (tn (cdr fr))
-                   (fr2 (ce/fresh-tmp st2))
-                   (st3 (car fr2))
-                   (an (cdr fr2))
-                   (st4 (ce/emit-line st3 (cat "AmVal " an "[" (ce/d n) "] = { "
-                                            (ce/join ans ", " nil) " };")))
-                   (st5 (ce/emit-line st4 (cat "AmVal " tn " = am_rt_mk_vnode(ctx, " an ", "
-                                            (ce/cu32 n) ", &err);")))
-                   (st6 (ce/emit-err-check st5)))
-              (ce/LowOk st6 tn))))))))
+    (lower-amval-buf-call (trim-vnode-args kind key props binds children style extra)
+                          env st "am_rt_mk_vnode(ctx, "))
 
   ;; Lower MECall: self-tail calls compile to metered parameter rebinding +
   ;; `continue`, staging any argument that reads a different parameter slot

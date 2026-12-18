@@ -1,0 +1,191 @@
+;;; audio_rt.celt_common -- Shared internal RFC 6716 CELT bit-allocation and PVQ helpers
+;;; for `audio_rt.opus_celt_dec` and `audio_rt.opus_celt_enc`. Pure (`--caps none --strict-types`).
+(module audio_rt.celt_common
+  (export
+    copy-f64-slice build-thresh-trim alloc-bsearch-row build-bits12
+    interp-bisect interp-fill distrib-left split-fine-pvq
+    compute-qn fit-pulses-budget)
+
+  (import audio_rt.opus_celt_tables :as ct)
+
+  ;; Minimum of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Maximum of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Copy slice `src[s-off .. s-off + n)` into `dst[d-off .. d-off + n)`.
+  (def copy-f64-slice ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (copy-f64-slice (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src (fx+ s-off i)))
+                      d-off src s-off (fx+ i 1) n)))
+
+  ;; Build `thresh` and `trim_offset` vectors for `clt_compute_allocation`.
+  (def build-thresh-trim ((j i64) (end i64) (eb i64-vec) (ch i64) (lm i64) (trim i64)
+                          (th !i64-vec) (tr !i64-vec)) -> (values i64-vec i64-vec)
+    (if (fx>= j end)
+      (values th tr)
+      (let* ((w0 (fx- (i64-vec-ref eb (fx+ j 1)) (i64-vec-ref eb j)))
+             (thj (imax (fxshl ch 3) (fxshr (fxshl (fx* 3 w0) (fx+ lm 3)) 4)))
+             (tr0 (fxshr (fxshl (fx* (fx* (fx* ch w0) (fx- (fx- trim 5) lm)) (fx- (fx- end j) 1)) (fx+ lm 3)) 6))
+             (trj (if (fx= (fxshl w0 lm) 1) (fx- tr0 (fxshl ch 3)) tr0)))
+        (build-thresh-trim (fx+ j 1) end eb ch lm trim (i64-vec-set th j thj) (i64-vec-set tr j trj)))))
+
+  ;; Evaluate total allocated bits for template row `mid` in `clt_compute_allocation`.
+  (def- alloc-row-sum ((j i64) (start i64) (eb i64-vec) (av i64-vec) (tr i64-vec) (offs i64-vec)
+                       (th i64-vec) (cap i64-vec) (ch i64) (lm i64) (mid i64) (done bool) (psum i64)) -> i64
+    (if (fx< j start)
+      psum
+      (let* ((w0 (fx- (i64-vec-ref eb (fx+ j 1)) (i64-vec-ref eb j)))
+             (b0 (fxshr (fxshl (fx* (fx* ch w0) (i64-vec-ref av (fx+ (fx* mid 21) j))) lm) 2))
+             (b1 (if (fx> b0 0) (imax 0 (fx+ b0 (i64-vec-ref tr j))) b0))
+             (bj (fx+ b1 (i64-vec-ref offs j)))
+             (fl (fxshl ch 3)))
+        (if (or (fx>= bj (i64-vec-ref th j)) done)
+          (alloc-row-sum (fx- j 1) start eb av tr offs th cap ch lm mid t (fx+ psum (imin bj (i64-vec-ref cap j))))
+          (alloc-row-sum (fx- j 1) start eb av tr offs th cap ch lm mid nil
+                         (if (fx>= bj fl) (fx+ psum fl) psum))))))
+
+  ;; Binary search template index `lo` in `1..10` for `clt_compute_allocation`.
+  (def alloc-bsearch-row ((lo i64) (hi i64) (start i64) (end i64) (eb i64-vec) (av i64-vec)
+                          (tr i64-vec) (offs i64-vec) (th i64-vec) (cap i64-vec)
+                          (ch i64) (lm i64) (total i64)) -> i64
+    (if (fx> lo hi)
+      (fx- lo 1)
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (ps (alloc-row-sum (fx- end 1) start eb av tr offs th cap ch lm mid nil 0)))
+        (if (fx> ps total)
+          (alloc-bsearch-row lo (fx- mid 1) start end eb av tr offs th cap ch lm total)
+          (alloc-bsearch-row (fx+ mid 1) hi start end eb av tr offs th cap ch lm total)))))
+
+  ;; Build `bits1`, `bits2`, and `skip_start` from `(lo, hi = lo + 1)`.
+  (def build-bits12 ((j i64) (end i64) (lo i64) (hi i64) (eb i64-vec) (av i64-vec)
+                     (tr i64-vec) (offs i64-vec) (cap i64-vec) (ch i64) (lm i64)
+                     (b1 !i64-vec) (b2 !i64-vec) (skip-st i64)) -> (values i64-vec i64-vec i64)
+    (if (fx>= j end)
+      (values b1 b2 skip-st)
+      (let* ((w0 (fx- (i64-vec-ref eb (fx+ j 1)) (i64-vec-ref eb j)))
+             (a1 (fxshr (fxshl (fx* (fx* ch w0) (i64-vec-ref av (fx+ (fx* lo 21) j))) lm) 2))
+             (a2 (if (fx>= hi 11) (i64-vec-ref cap j)
+                   (fxshr (fxshl (fx* (fx* ch w0) (i64-vec-ref av (fx+ (fx* hi 21) j))) lm) 2)))
+             (a1t (if (fx> a1 0) (imax 0 (fx+ a1 (i64-vec-ref tr j))) a1))
+             (a2t (if (fx> a2 0) (imax 0 (fx+ a2 (i64-vec-ref tr j))) a2))
+             (oj (i64-vec-ref offs j))
+             (v1 (if (fx> lo 0) (fx+ a1t oj) a1t))
+             (v2 (imax 0 (fx- (fx+ a2t oj) v1)))
+             (ns (if (fx> oj 0) j skip-st)))
+        (build-bits12 (fx+ j 1) end lo hi eb av tr offs cap ch lm
+                      (i64-vec-set b1 j v1) (i64-vec-set b2 j v2) ns))))
+
+  ;; Evaluate interpolated sum at bisection midpoint `mid` (`0..64`).
+  (def- interp-sum ((j i64) (start i64) (b1 i64-vec) (b2 i64-vec) (th i64-vec) (cap i64-vec)
+                    (fl i64) (mid i64) (done bool) (psum i64)) -> i64
+    (if (fx< j start)
+      psum
+      (let ((tmp (fx+ (i64-vec-ref b1 j) (fxshr (fx* mid (i64-vec-ref b2 j)) 6))))
+        (if (or (fx>= tmp (i64-vec-ref th j)) done)
+          (interp-sum (fx- j 1) start b1 b2 th cap fl mid t (fx+ psum (imin tmp (i64-vec-ref cap j))))
+          (interp-sum (fx- j 1) start b1 b2 th cap fl mid nil (if (fx>= tmp fl) (fx+ psum fl) psum))))))
+
+  ;; Run 6-step bisection for `interp_bits2pulses`.
+  (def interp-bisect ((it i64) (lo i64) (hi i64) (start i64) (end i64) (b1 i64-vec) (b2 i64-vec)
+                      (th i64-vec) (cap i64-vec) (fl i64) (total i64)) -> i64
+    (if (fx>= it 6)
+      lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (ps (interp-sum (fx- end 1) start b1 b2 th cap fl mid nil 0)))
+        (if (fx> ps total)
+          (interp-bisect (fx+ it 1) lo mid start end b1 b2 th cap fl total)
+          (interp-bisect (fx+ it 1) mid hi start end b1 b2 th cap fl total)))))
+
+  ;; Materialize initial `bits[start..end)` and `psum` from bisection result `lo`.
+  (def interp-fill ((j i64) (start i64) (lo i64) (b1 i64-vec) (b2 i64-vec) (th i64-vec) (cap i64-vec)
+                    (fl i64) (done bool) (bits !i64-vec) (psum i64)) -> (values i64-vec i64)
+    (if (fx< j start)
+      (values bits psum)
+      (let* ((tmp0 (fx+ (i64-vec-ref b1 j) (fxshr (fx* lo (i64-vec-ref b2 j)) 6)))
+             (below (and (fx< tmp0 (i64-vec-ref th j)) (not done)))
+             (tmp1 (if below (if (fx>= tmp0 fl) fl 0) tmp0))
+             (ndone (if below nil t))
+             (tmp2 (imin tmp1 (i64-vec-ref cap j))))
+        (interp-fill (fx- j 1) start lo b1 b2 th cap fl ndone (i64-vec-set bits j tmp2) (fx+ psum tmp2)))))
+
+  ;; Distribute remaining `left` bits across `[start, coded-bands)`.
+  (def distrib-left ((j i64) (cb i64) (eb i64-vec) (per i64) (left i64) (bits !i64-vec)) -> i64-vec
+    (if (fx>= j cb)
+      bits
+      (let* ((bw (fx- (i64-vec-ref eb (fx+ j 1)) (i64-vec-ref eb j)))
+             (add2 (imin left bw))
+             (cur (i64-vec-ref bits j)))
+        (distrib-left (fx+ j 1) cb eb per (fx- left add2)
+                      (i64-vec-set bits j (fx+ cur (fx+ (fx* per bw) add2)))))))
+
+  ;; Split `bits[start..end)` into `pulses`, `ebits`, `fine_priority`, and final `balance`.
+  (def split-fine-pvq ((j i64) (cb i64) (end i64) (eb i64-vec) (logn i64-vec) (cap i64-vec)
+                       (ch i64) (stereo i64) (lm i64) (dual-st i64) (intens i64) (bal i64)
+                       (bits !i64-vec) (ebits !i64-vec) (fprio !i64-vec))
+    -> (values i64 i64-vec i64-vec i64-vec)
+    (cond
+      ((fx>= j end) (values bal bits ebits fprio))
+      ((fx>= j cb)
+       (let* ((bj (i64-vec-ref bits j))
+              (ebj (fxshr (fxshr bj stereo) 3)))
+         (split-fine-pvq (fx+ j 1) cb end eb logn cap ch stereo lm dual-st intens bal
+                         (i64-vec-set bits j 0)
+                         (i64-vec-set ebits j ebj)
+                         (i64-vec-set fprio j (if (fx< ebj 1) 1 0)))))
+      (t
+       (let* ((n0 (fx- (i64-vec-ref eb (fx+ j 1)) (i64-vec-ref eb j)))
+              (n (fxshl n0 lm))
+              (bit (fx+ (i64-vec-ref bits j) bal)))
+         (if (fx> n 1)
+           (let* ((exc0 (imax (fx- bit (i64-vec-ref cap j)) 0))
+                  (bj0 (fx- bit exc0))
+                  (extra-dof (if (and (fx= ch 2) (fx> n 2) (fx= dual-st 0) (fx< j intens)) 1 0))
+                  (den (fx+ (fx* ch n) extra-dof))
+                  (nclogn (fx* den (fx+ (i64-vec-ref logn j) (fxshl lm 3))))
+                  (off0 (fx- (fxshr nclogn 1) (fx* den (ct/CELT-FINE-OFFSET))))
+                  (off1 (if (fx= n 2) (fx+ off0 (fxshl den 1)) off0))
+                  (off2 (cond
+                          ((fx< (fx+ bj0 off1) (fxshl (fx* den 2) 3)) (fx+ off1 (fxshr nclogn 2)))
+                          ((fx< (fx+ bj0 off1) (fxshl (fx* den 3) 3)) (fx+ off1 (fxshr nclogn 3)))
+                          (t off1)))
+                  (eb0 (fxshr (fx/ (imax 0 (fx+ (fx+ bj0 off2) (fxshl den 2))) den) 3))
+                  (eb1 (if (fx> (fx* ch eb0) (fxshr bj0 3)) (fxshr (fxshr bj0 stereo) 3) eb0))
+                  (eb2 (imin eb1 (ct/CELT-MAX-FINE-BITS)))
+                  (fp0 (if (fx>= (fx* eb2 (fxshl den 3)) (fx+ bj0 off2)) 1 0))
+                  (bj1 (fx- bj0 (fxshl (fx* ch eb2) 3)))
+                  (ef (if (fx> exc0 0) (imin (fxshr exc0 (fx+ stereo 3)) (fx- (ct/CELT-MAX-FINE-BITS) eb2)) 0))
+                  (eb3 (fx+ eb2 ef))
+                  (exb (fxshl (fx* ef ch) 3))
+                  (fp1 (if (fx> exc0 0) (if (fx>= exb (fx- exc0 bal)) 1 0) fp0))
+                  (nbal (fx- exc0 exb)))
+             (split-fine-pvq (fx+ j 1) cb end eb logn cap ch stereo lm dual-st intens nbal
+                             (i64-vec-set bits j bj1) (i64-vec-set ebits j eb3) (i64-vec-set fprio j fp1)))
+           (let* ((exc0 (imax 0 (fx- bit (fxshl ch 3))))
+                  (bj1 (fx- bit exc0))
+                  (ef (if (fx> exc0 0) (imin (fxshr exc0 (fx+ stereo 3)) (ct/CELT-MAX-FINE-BITS)) 0))
+                  (exb (fxshl (fx* ef ch) 3))
+                  (fp1 (if (fx> exc0 0) (if (fx>= exb (fx- exc0 bal)) 1 0) 1))
+                  (nbal (fx- exc0 exb)))
+             (split-fine-pvq (fx+ j 1) cb end eb logn cap ch stereo lm dual-st intens nbal
+                             (i64-vec-set bits j bj1) (i64-vec-set ebits j ef) (i64-vec-set fprio j fp1))))))))
+
+  ;; Compute split resolution `qn` (`compute_qn` in `celt/bands.c`).
+  (def compute-qn ((n i64) (b i64) (offset i64) (pulse-cap i64) (stereo bool)) -> i64
+    (let* ((n2 (fx- (fx- (fxshl n 1) 1) (if (and stereo (fx= n 2)) 1 0)))
+           (qb0 (ct/celt-sudiv (fx+ b (fx* n2 offset)) n2))
+           (qb1 (imin (fx- (fx- b pulse-cap) 32) qb0))
+           (qb (imin 64 qb1)))
+      (if (fx< qb 4)
+        1
+        (let ((qn0 (fxshr (ct/celt-exp2-table8 (fxand qb 7)) (fx- 14 (fxshr qb 3)))))
+          (fxshl (fxshr (fx+ qn0 1) 1) 1)))))
+
+  ;; Reduce `q` until `rem-bits - pulses2bits(q) >= 0`.
+  (def fit-pulses-budget ((cidx i64-vec) (cb i64-vec) (band i64) (lm i64) (q i64) (rem i64)) -> (values i64 i64)
+    (let ((cost (ct/celt-pulses2bits cidx cb band lm q)))
+      (if (or (fx<= q 0) (fx>= (fx- rem cost) 0))
+        (values q (fx- rem cost))
+        (fit-pulses-budget cidx cb band lm (fx- q 1) rem)))))
