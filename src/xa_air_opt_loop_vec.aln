@@ -1549,7 +1549,7 @@
                 (t nil)))))))))
 
 ;; Emits the 4-wide `v4i32` dot-product loop (or delegates `'sum` to widening `i32 -> i64` dual-width sum reduction).
-(def xa-air-opt-lv-emit-i32-sumdot (fn fx lp iv spec)
+(def- xa-air-opt-lv-emit-i32-sumdot (fn fx lp iv spec)
   (if (eq (vec-ref spec 0) 'sum)
     (xa-air-opt-lv-emit-i32-sum-wide fn fx lp iv spec)
     (let* ((dk (xa-air-opt-loop-disp lp fx (map))) (am (vec-ref dk 2))

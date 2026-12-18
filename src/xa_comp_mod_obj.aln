@@ -14,7 +14,6 @@
       (if (fx= c 46)
         (xa-obj-parse-ver-parts s (fx+ i 1) n 0 (cons cur parts))
         (xa-obj-parse-ver-parts s (fx+ i 1) n (fx+ (fx* cur 10) (fx- c 48)) parts)))))
-
 ;; Convert an optional version string ("14.0" / "17.2.1") or integer into Mach-O packed u32 version.
 (def xa-obj-parse-ver (v)
   (cond
@@ -27,38 +26,32 @@
             (min (if (and (pairp ps) (pairp (cdr ps))) (car (cdr ps)) 0))
             (pat (if (and (pairp ps) (pairp (cdr ps)) (pairp (cdr (cdr ps)))) (car (cdr (cdr ps))) 0)))
        (xa-macho-pack-ver maj min pat)))))
-
 ;; Extract lowercased alien-fn names from export-c declarations so tree-shaking retains all C-exported roots.
 (def xa-obj-export-fn-names (exps acc)
   (if (null exps)
     (reverse acc)
     (let ((afn (string-downcase (str (xa-ffi-exp-alien-fn (car exps))))))
       (xa-obj-export-fn-names (cdr exps) (cons afn acc)))))
-
 ;; Extract C symbol names from export-c declarations for object-file global symbol table export.
 (def xa-obj-export-c-syms (exps acc)
   (if (null exps)
     (reverse acc)
     (xa-obj-export-c-syms (cdr exps) (cons (xa-ffi-exp-c-sym (car exps)) acc))))
-
 ;; Extract lowercased Alien function names from static ffi-callback descriptors for tree-shaker rooting.
 (def xa-obj-cb-fn-names (cbs acc)
   (if (null cbs)
     (reverse acc)
     (let ((afn (string-downcase (str (nth 1 (car cbs))))))
       (xa-obj-cb-fn-names (cdr cbs) (cons afn acc)))))
-
 ;; Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
 ;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
 ;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 (def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
   (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts nil))
-
 ;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
 ;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
 (def xa-air-prep-cmod-mt-stash (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash) (!jit !try)
   (xa-air-prep-cmod-mt-otel forms caps-str shk o2 contracts tc-mode mt-opts allow-stash nil))
-
 ;; `xa-air-prep-cmod-mt-stash` threading explicit `otel-p` (`cflags` slot 12) into the Layer A OTel stage before `mres0`.
 (def xa-air-prep-cmod-mt-otel (forms caps-str shk o2 contracts tc-mode mt-opts allow-stash otel-p) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
@@ -102,14 +95,12 @@
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
          (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
     (xa-trace-cache-retcounts (car (xa-nte-stage mod1c mres0 o2 (not (null prety)) nil)))))
-
 ;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
 ;; BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num / rt_w2p_alloc_vec_nil)
 ;; add their roots in xa-obj-rt-roots-for. When `exact-ffi-p` is true (compact `--lib`), FFI marshalers are scanned
 ;; directly from `exp-ir`/`cb-ir`/`u-irs` instead of rooting all 18 marshalers unconditionally.
 (def- xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
   (xa-obj-rt-extra-roots-opts lib-p has-ffi-p nil bclo-flbls))
-
 ;; Option-taking core of `xa-obj-rt-extra-roots`: when `exact-ffi-p` is true, omits dead GC/intern/arena/error roots
 ;; and the bulk 18-entry FFI marshaler list (the caller supplies exact `rt_*` symbols scanned from emitted IR).
 (def- xa-obj-rt-extra-roots-opts (lib-p has-ffi-p exact-ffi-p bclo-flbls)
@@ -145,27 +136,22 @@
                              "rt_ffi_cleanup_unwind" "rt_ffi_set_last_err_val")
                        (list "rt_init_main_tc"))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base0)))))
-
 ;; Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots.
 (def xa-obj-rt-roots-for (cmod lib-p has-ffi-p bclo-flbls)
   (xa-append-fast (xa-obj-init-rt-roots cmod) (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls)))
-
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
 ;; and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
 (def- xa-obj-rt-roots-for-opts-qs (cmod lib-p has-ffi-p exact-ffi-p f64-p qs-p ir-refs bclo-flbls)
   (xa-append-fast (xa-obj-init-rt-roots-qs cmod f64-p qs-p)
     (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))
-
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 (def xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
   (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
-
 ;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
 ;; imports (PAL call-ext targets) plus the user's extern-c C symbols.
 (def- xa-obj-allowed-exts (exts)
   (let ((m0 (xa-obj-x64-str-set (xa-air-rt-pal-import-names) (map))))
     (xa-obj-x64-str-set (xa-obj-extern-c-syms exts nil) m0)))
-
 ;; Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
 ;; GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.
 (def xa-obj-allowed-exts-td (exts td)
@@ -176,13 +162,11 @@
           (xa-air-rt-pal-win-import-names))
         m)
       m)))
-
 ;; Collect the C symbols of extern-c declarations.
 (def- xa-obj-extern-c-syms (exts acc)
   (if (null exts)
     (reverse acc)
     (xa-obj-extern-c-syms (cdr exts) (cons (xa-ffi-ext-c-sym (car exts)) acc))))
-
 ;; Fail closed at compile time when an undefined reference is not a runtime import or user extern-c symbol: a
 ;; missing internal rt_*/xa_* routine or label must never become an undefined import resolved by the host link.
 (def xa-obj-check-exts (ext-syms allowed)
@@ -191,7 +175,6 @@
     ((has allowed (car ext-syms)) (xa-obj-check-exts (cdr ext-syms) allowed))
     (t (error (cat "xa-compile-air-obj: unresolved internal symbol " (cat (str (car ext-syms))
                 " (not a runtime libc import or extern-c symbol)"))))))
-
 ;; Reject extern-c C symbols that name a label defined inside the object: the call would bind to the internal
 ;; routine with the C ABI instead of the foreign function.
 (def xa-obj-check-extern-collisions (exts def-m)
@@ -201,7 +184,6 @@
      (error (cat "FFI error: extern-c symbol " (cat (xa-ffi-ext-c-sym (car exts))
               " collides with an internal symbol of the compiled object"))))
     (t (xa-obj-check-extern-collisions (cdr exts) def-m))))
-
 ;; Fail closed when an exported global name (export-c or lifecycle/main symbol, the keys of watch) is defined twice
 ;; in a normalized x86-64 IR stream: an export colliding with an internal label would otherwise silently resolve to
 ;; whichever definition the assembler saw last. Returns the updated seen map.
@@ -215,7 +197,6 @@
             (error (cat "FFI error: exported symbol " (cat (str lbl) " collides with an internal symbol")))
             (xa-obj-x64-check-dup-labels (cdr insts) watch (put seen lbl t))))
         (xa-obj-x64-check-dup-labels (cdr insts) watch seen)))))
-
 ;; AArch64 twin of xa-obj-x64-check-dup-labels over `(lbl NAME)` code/data forms.
 (def xa-obj-a64-check-dup-labels (forms watch seen)
   (if (null forms)
@@ -227,7 +208,6 @@
             (error (cat "FFI error: exported symbol " (cat (str lbl) " collides with an internal symbol")))
             (xa-obj-a64-check-dup-labels (cdr forms) watch (put seen lbl t))))
         (xa-obj-a64-check-dup-labels (cdr forms) watch seen)))))
-
 ;; Index every `(lbl NAME)` of an AArch64 code/data form list into map m.
 (def xa-obj-a64-label-set (forms m)
   (if (null forms)
@@ -235,14 +215,12 @@
     (let ((f (car forms)))
       (xa-obj-a64-label-set (cdr forms)
         (if (and (pairp f) (eq (car f) 'lbl)) (put m (nth 1 f) t) m)))))
-
 ;; Drop `"rt_b_cons"` from a quote root list: static-quote DAGs unpack cons cells in `.bss` via `xa_qs_fix` instead.
 (def- xa-obj-drop-cons-root (rs acc)
   (cond
     ((null rs) (reverse acc))
     ((equal (car rs) "rt_b_cons") (xa-obj-drop-cons-root (cdr rs) acc))
     (t (xa-obj-drop-cons-root (cdr rs) (cons (car rs) acc)))))
-
 ;; Partition `(qid . datum)` quotes into `(eager . static)` for lazy static-quote DAG root scanning.
 (def- xa-obj-split-qs-quos (quos eager static)
   (if (null quos)
@@ -251,7 +229,6 @@
       (if (xa-qs-static-p (cdr ent))
         (xa-obj-split-qs-quos (cdr quos) eager (cons ent static))
         (xa-obj-split-qs-quos (cdr quos) (cons ent eager) static)))))
-
 ;; Runtime roots `xa_init_program` needs beyond the user module when `qs-p` offloads static pair quotes to the `.bss`
 ;; DAG: eager quotes keep all roots while static quotes keep only atom initializers (f64, BigInt, symbol).
 (def- xa-obj-init-rt-roots-qs (cmod f64-p qs-p)
@@ -262,17 +239,14 @@
            (r1 (xa-air-rt-scan-quos-roots (car sp) f64-p r0))
            (sr (xa-obj-drop-cons-root (xa-air-rt-scan-quos-roots (cdr sp) f64-p nil) nil)))
       (xa-append-fast sr r1))))
-
 ;; Runtime roots `xa_init_program` needs beyond the user module: `rt_cstr_to_num` for BigInt literals plus only the
 ;; exact initializer helpers required by quoted constants (`xa-air-rt-scan-quos-roots`).
 (def- xa-obj-init-rt-roots-for (cmod f64-p)
   (let ((r0 (if (null (xa-cmod-xcmbigord cmod)) nil (list "rt_cstr_to_num"))))
     (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod) f64-p r0)))
-
 ;; Default x86-64 wrapper for `xa-obj-init-rt-roots-for`.
 (def- xa-obj-init-rt-roots (cmod)
   (xa-obj-init-rt-roots-for cmod t))
-
 ;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 (def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
   (let* ((k (string-downcase (str fname)))
@@ -280,7 +254,6 @@
     (if (null hit)
       (error (cat "xa-compile-air-obj: export-c function label not found: " k))
       (car (cdr hit)))))
-
 ;; Pick standalone C main entry label ("xa-cli-main" or "main") from fn-lbl-map, or nil if none defined.
 (def xa-obj-pick-entry-lbl (fn-lbl-map)
   (let ((h1 (xa-sb-get "xa-cli-main" fn-lbl-map)))
@@ -288,7 +261,6 @@
       (car (cdr h1))
       (let ((h2 (xa-sb-get "main" fn-lbl-map)))
         (if (not (null h2)) (car (cdr h2)) nil)))))
-
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 ;; builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 (def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p sv-m nogc nhr-ctx fpre qs-p acc)
@@ -312,7 +284,6 @@
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
   (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
-
 ;; Compile x86-64 user functions with optional backend IR checks.
 (def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
   (let* ((flm (xa-be-x64-fpx-label-map fn-lbl-map))
@@ -321,26 +292,22 @@
     (xa-obj-x64-compile-fns-td-loop tfuncs flm data-map cmod ra-tgt td check-p
       (xa-be-x64-compute-sv-lbls tfuncs flm)
       (xa-be-x64-compute-nogc-fns tfuncs) (xa-be-x64-mk-nhr-ctx tfuncs ra-tgt) nil qs-p acc)))
-
 ;; Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 (def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
   (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td nil
     (xa-be-x64-compute-sv-lbls funcs fn-lbl-map)
     (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt)
     (xa-be-x64-fpx-user-table) nil nil))
-
 ;; Flatten a list of IR instruction lists into one forward IR list tail-recursively.
 (def xa-obj-flatten-irs-rev (irs acc)
   (if (null irs)
     (reverse acc)
     (xa-obj-flatten-irs-rev (cdr irs) (xa-rev-prepend (car irs) acc))))
-
 ;; True when MIR instruction `ins` is a zero-byte DWARF debug label (`xdbg_*`), excluded from `-g`-invariant sizing.
 (def- xa-obj-ir-dbg-lbl-p (ins a64-p)
   (and (pairp ins) (if a64-p (eq (car ins) 'lbl) (equal (car ins) 0))
        (pairp (cdr ins)) (stringp (nth 1 ins)) (fx>= (len (nth 1 ins)) 5)
        (equal (sub (nth 1 ins) 0 5) "xdbg_")))
-
 ;; True when `ir` has at most `rem` non-debug instructions (invariant under `-g`).
 (def- xa-obj-ir-compact-p (ir a64-p (rem i64)) -> bool
   (cond
@@ -348,7 +315,6 @@
     ((xa-obj-ir-dbg-lbl-p (car ir) a64-p) (xa-obj-ir-compact-p (cdr ir) a64-p rem))
     ((fx<= rem 0) nil)
     (t (xa-obj-ir-compact-p (cdr ir) a64-p (fx- rem 1)))))
-
 ;; Prepend 16B alignment (`(51)` on x86-64, `(align16-pad)` on AArch64 emitting `nop`s with explicit Mach-O pad provenance)
 ;; to compact (<=48 non-debug insns) or entry-loop user functions right before final `.text` flattening (strict `--lib -O2`).
 (def- xa-obj-align-uirs-lib-o2 (funcs u-irs a64-p acc)
@@ -362,11 +328,9 @@
            (aop (if a64-p '(align16-pad) '(51)))
            (ir1 (if (and need (pairp ir) (not (equal (car ir) aop))) (cons aop ir) ir)))
       (xa-obj-align-uirs-lib-o2 (cdr funcs) (cdr u-irs) a64-p (cons ir1 acc)))))
-
 ;; Apply `xa-obj-align-uirs-lib-o2` iff `lib-p` and strict `-O2` are active on `cmod0`.
 (def xa-obj-align-uirs-if (lib-p cmod0 lmod1 u-irs a64-p)
   (if (and lib-p (xa-cmod-o2-strict-p cmod0)) (xa-obj-align-uirs-lib-o2 (xa-air-mod-funcs lmod1) u-irs a64-p nil) u-irs))
-
 ;; Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
 ;; A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 (def- xa-obj-x64-pro-r15 (nslots acc)
@@ -378,7 +342,6 @@
          (buf (xa-asm buf (push 14)))
          (buf (xa-asm buf (push-i 7))))
     (xa-rt-pro-slots (- nslots 3) buf)))
-
 ;; Emit a 2-root epilogue for tc-r15 mode restoring r14/rbx/rsp/rbp without touching r15.
 (def- xa-obj-x64-epi-r15 (acc)
   (xa-asm acc
@@ -387,7 +350,6 @@
     (mov-rr 4 5)
     (pop 5)
     (ret)))
-
 ;; Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds.
 (def xa-obj-x64-init-program-ir-for (qmod0 rquos top-fn tc-r15-p)
   (let* ((initregs (if tc-r15-p (list 3 14) (list 3 14 15)))
@@ -412,12 +374,10 @@
          (buf (if tc-r15-p (xa-obj-x64-epi-r15 (car tpr)) (xa-rt-epi-onto (car tpr))))
          (opt (xa-peephole-for-mod (reverse buf) smod2b)))
     (cons (xa-cmod-upd smod2b :code nil) opt)))
-
 ;; Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
 (def xa-obj-x64-init-program-ir-opts (cmod top-fn tc-r15-p)
   (let ((qmod0 (xa-cmod-upd cmod :code nil :cold nil)))
     (xa-obj-x64-init-program-ir-for qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn tc-r15-p)))
-
 ;; Index all defined labels in normalized x86-64 IR into a map.
 (def xa-obj-x64-collect-defs (insts m)
   (if (null insts)
@@ -426,7 +386,6 @@
       (if (and (pairp ins) (fx= (car ins) 0))
         (xa-obj-x64-collect-defs (cdr insts) (put m (nth 1 ins) t))
         (xa-obj-x64-collect-defs (cdr insts) m)))))
-
 ;; Scan normalized x86-64 code IR for external undefined symbol references not in def-m.
 (def xa-obj-x64-collect-exts (insts def-m seen acc)
   (if (null insts)
@@ -441,11 +400,9 @@
       (if (and (stringp lbl) (null (get def-m lbl)) (null (get seen lbl)))
         (xa-obj-x64-collect-exts (cdr insts) def-m (put seen lbl t) (cons lbl acc))
         (xa-obj-x64-collect-exts (cdr insts) def-m seen acc)))))
-
 ;; Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod.
 (def xa-obj-a64-compile-fns (funcs fn-lbl-map data-map cmod ra-tgt acc)
   (xa-obj-a64-compile-fns-nhr funcs fn-lbl-map data-map cmod ra-tgt nil nil acc))
-
 ;; Compile AArch64 functions with precomputed single-value map `sv-m` and no-heap-regs facts `nhr`.
 (def- xa-obj-a64-compile-fns-sv-loop (funcs fn-lbl-map data-map cmod ra-tgt sv-m nhr check-p acc)
   (if (null funcs)
@@ -457,19 +414,16 @@
                (ir (nth 0 pl))
                (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
           (xa-obj-a64-compile-fns-sv-loop (cdr funcs) fn-lbl-map data-map ncmod ra-tgt sv-m nhr check-p (cons ir acc)))))))
-
 ;; `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
 (def- xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr check-p acc)
   (xa-obj-a64-compile-fns-sv-loop funcs fn-lbl-map data-map cmod ra-tgt
     (xa-be-a64-compute-sv-lbls funcs fn-lbl-map) nhr check-p acc))
-
 ;; True when flattened AArch64 MIR list `ir` contains a direct `(bl sym)` call.
 (def xa-obj-a64-ir-uses-bl-p (ir sym)
   (cond
     ((null ir) nil)
     ((and (pairp (car ir)) (eq (car (car ir)) 'bl) (equal (nth 1 (car ir)) sym)) t)
     (t (xa-obj-a64-ir-uses-bl-p (cdr ir) sym))))
-
 ;; Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
 ;; When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry.
 (def- xa-obj-a64-emit-tramps-indexed-loop (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p acc)
@@ -488,19 +442,16 @@
            (lir1 (if (and align-p (pairp lir) (not (equal (car lir) '(align16-pad)))) (cons '(align16-pad) lir) lir)))
       (xa-obj-a64-emit-tramps-indexed-loop (cdr exps) lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p
         (cons lir1 acc)))))
-
 ;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
 ;; Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 (def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
   (let ((out-p (and (pairp exps) (not (xa-obj-leaf-short-catch-p tgt-desc)))))
     (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p nil acc)))
-
 ;; Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os` and
 ;; 16B-aligns export entries under strict `--lib -O2` (`align-p`).
 (def- xa-obj-a64-emit-tramps-indexed-size (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p size-p align-p acc)
   (let ((out-p (cond ((or (not (pairp exps)) (xa-obj-leaf-short-catch-p tgt-desc)) nil) (size-p 'size) (t t))))
     (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p align-p acc)))
-
 ;; Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
 ;; placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
 (def xa-obj-a64-has-fn-p (fns nm)
@@ -508,7 +459,6 @@
     ((null fns) nil)
     ((equal (xa-air-fn-name (car fns)) nm) t)
     (t (xa-obj-a64-has-fn-p (cdr fns) nm))))
-
 ;; Apple and Android objects (pthread-p): replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
 ;; machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
 ;; Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
@@ -516,7 +466,6 @@
   (if (and pthread-p (xa-obj-a64-has-fn-p fns "rt_pal_pthread_trampoline"))
     (cons (xa-air-rt-pal-drop-fallback-tramp fns nil) (xa-air-rt-pal-a64-pthread-tramp-ir))
     (cons fns nil)))
-
 ;; x86-64 Android (tc-r15) objects: replace the fail-closed AIR rt_pal_pthread_trampoline placeholder with the
 ;; machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
 ;; Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
@@ -524,12 +473,10 @@
   (if (and android-p (xa-obj-a64-has-fn-p fns "rt_pal_pthread_trampoline"))
     (cons (xa-air-rt-pal-drop-fallback-tramp fns nil) (xa-air-rt-pal-x64-pthread-tramp-ir))
     (cons fns nil)))
-
 ;; Add the runtime routines the Darwin C main (xa-be-a64-emit-darwin-main) calls beyond the stock --out-obj roots
 ;; (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
 (def xa-obj-a64-darwin-main-roots (apple-p lib-p roots)
   (if (and apple-p (not lib-p)) (cons "rt_sigaction_ign_pipe" roots) roots))
-
 ;; Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
 (def- xa-obj-a64-strip-clone-loop (ir acc)
   (cond
@@ -537,7 +484,6 @@
     ((equal (car ir) (list 'lbl "rt_clone_thread"))
      (reverse (cons (list 'ret) (cons (list 'movn 0 0 0) (cons (list 'lbl "rt_clone_thread") acc)))))
     (t (xa-obj-a64-strip-clone-loop (cdr ir) (cons (car ir) acc)))))
-
 ;; Return shaken AArch64 object trampolines omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, and sandbox paths.
 (def xa-obj-a64-rt-tramps-shaken (strip-clone-p ffi-p uses-jit-p gc-rt-p ref-m shani-p crc32c-p cpu-det-p)
   (let* ((gc-p (or uses-jit-p gc-rt-p (xa-sb-has-p "rt_gc_entry" ref-m)))
@@ -555,7 +501,6 @@
         (if uses-jit-p
           (xa-be-a64-tramp-sb-ir-opts-cpu shani-p crc32c-p cpu-det-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p cpu-det-p))))))
-
 ;; Return AArch64 runtime trampolines without Linux `_start`, omitting unused SHA-256, CRC32C, and CPU-detect leaves.
 (def- xa-obj-a64-rt-tramps-opts (strip-clone-p ffi-p shani-p crc32c-p cpu-det-p)
   (let ((core (if strip-clone-p
@@ -564,13 +509,11 @@
     (xa-append-fast core
       (xa-append-fast (xa-be-a64-tramp-try-ir-opts ffi-p)
         (xa-be-a64-tramp-sb-ir-opts-cpu shani-p crc32c-p cpu-det-p)))))
-
 ;; Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
 ;; a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
 ;; c-str FFI buffers when a try catches a trap.
 (def xa-obj-a64-rt-tramps (strip-clone-p ffi-p)
   (xa-obj-a64-rt-tramps-opts strip-clone-p ffi-p t t t))
-
 ;; Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
 (def- xa-obj-norm-cb-params-loop (ps acc)
   (if (null ps)
@@ -581,7 +524,6 @@
                    ((and (pairp (cdr p)) (null (cddr p))) (cons (car p) (car (cdr p))))
                    (t p))))
       (xa-obj-norm-cb-params-loop (cdr ps) (cons pair acc)))))
-
 ;; Normalize frozen `xa-ffi-collect-callbacks` descriptors so `xa-be-x64-emit-callback-tramps` receives `(name . ty)` params.
 (def xa-obj-norm-cbs-for-x64-loop (cbs acc)
   (if (null cbs)
@@ -589,41 +531,33 @@
     (let ((cb (car cbs)))
       (xa-obj-norm-cbs-for-x64-loop (cdr cbs)
         (cons (list (nth 0 cb) (nth 1 cb) (xa-obj-norm-cb-params-loop (nth 2 cb) nil) (nth 3 cb)) acc)))))
-
 ;; Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor.
 (def xa-obj-sa-anchor-p (lib-p exps cbs)
   (and (not lib-p) (or (pairp exps) (pairp cbs))))
-
 ;; Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent).
 (def- xa-obj-ir-insert-after (ir pat ins acc)
   (cond
     ((null ir) (error "xa-obj-ir-insert-after: anchor instruction not found"))
     ((equal (car ir) pat) (xa-rev-prepend (cons (car ir) acc) (xa-append-fast ins (cdr ir))))
     (t (xa-obj-ir-insert-after (cdr ir) pat ins (cons (car ir) acc)))))
-
 ;; Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
 ;; Delegates tc-r15/Win64 and SysV stubs to `xa_be_x64.aln` helpers.
 (def xa-obj-x64-standalone-cb-enter-ir (tc-r15-p)
   (if tc-r15-p (xa-be-x64-standalone-cb-enter-tcr15-ir) (xa-be-x64-standalone-cb-enter-sysv-ir)))
-
 ;; Zero-initialized 8-byte-aligned standalone main-TC anchor and live-thread list slots (x86-64 IR data forms).
 (def xa-obj-x64-sa-anchor-data ()
   '((50) (0 "rt_sa_main_tc") (46 0) (0 "rt_sa_main_sp_hi") (46 0)
     (0 "rt_sa_thr_lock") (46 0) (0 "rt_sa_thr_head") (46 0)))
-
 ;; Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
 (def xa-obj-a64-sa-anchor-data ()
   '((align8) (lbl "rt_sa_main_tc") (u64 0) (lbl "rt_sa_main_sp_hi") (u64 0)))
-
 ;; Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc.
 (def xa-obj-x64-sa-anchor-main (main-ir tc-r15-p)
   (xa-obj-ir-insert-after main-ir '(9 "rt_init_main_tc") (xa-be-x64-sa-anchor-ins tc-r15-p) nil))
-
 ;; Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
 (def xa-obj-a64-sa-anchor-main (main-ir)
   (xa-obj-ir-insert-after main-ir '(bl "rt_init_main_tc")
     '((adr-str-x 28 16 "rt_sa_main_tc") (add-i 17 31 0) (adr-str-x 17 16 "rt_sa_main_sp_hi")) nil))
-
 ;; Collect distinct `rt_*` symbol references from an x86-64 IR list (call/jmp/jcc/rip-rel operands).
 (def- xa-obj-x64-ir-rt-refs (insts seen acc)
   (if (null insts)
@@ -637,14 +571,12 @@
       (if (and (stringp lbl) (string-eq-at lbl 0 "rt_") (null (get seen lbl)))
         (xa-obj-x64-ir-rt-refs (cdr insts) (put seen lbl t) (cons lbl acc))
         (xa-obj-x64-ir-rt-refs (cdr insts) seen acc)))))
-
 ;; Collect distinct `rt_*` symbol references across a list of x86-64 IR lists.
 (def- xa-obj-x64-irs-rt-refs (irs seen acc)
   (if (null irs)
     acc
     (let ((r (xa-obj-x64-ir-rt-refs (car irs) seen acc)))
       (xa-obj-x64-irs-rt-refs (cdr irs) (car r) (cdr r)))))
-
 ;; Collect distinct `rt_*` symbol references from an AArch64 IR instruction list (inspecting every string operand).
 (def- xa-obj-a64-form-rt-refs (xs seen acc)
   (if (null xs)
@@ -653,7 +585,6 @@
       (if (and (stringp a) (string-eq-at a 0 "rt_") (null (get seen a)))
         (xa-obj-a64-form-rt-refs (cdr xs) (put seen a t) (cons a acc))
         (xa-obj-a64-form-rt-refs (cdr xs) seen acc)))))
-
 ;; Scan one AArch64 IR list for `rt_*` symbol references, skipping `(lbl ...)` definitions.
 (def- xa-obj-a64-ir-rt-refs (forms seen acc)
   (if (null forms)
@@ -663,14 +594,12 @@
         (let ((r (xa-obj-a64-form-rt-refs (cdr f) seen acc)))
           (xa-obj-a64-ir-rt-refs (cdr forms) (car r) (cdr r)))
         (xa-obj-a64-ir-rt-refs (cdr forms) seen acc)))))
-
 ;; Collect distinct `rt_*` symbol references across a list of AArch64 IR lists.
 (def xa-obj-a64-irs-rt-refs (irs seen acc)
   (if (null irs)
     acc
     (let ((r (xa-obj-a64-ir-rt-refs (car irs) seen acc)))
       (xa-obj-a64-irs-rt-refs (cdr irs) (car r) (cdr r)))))
-
 ;; Accumulate `(all-val-p . ffi-flt-p)` flags from one FFI type descriptor `ty`.
 (def- xa-obj-ffi-ty-step (ty st)
   (let ((s (if (stringp ty) ty (str ty))))
@@ -678,7 +607,6 @@
       ((or (equal s "val") (equal s "any")) (cons t t))
       ((or (equal s "f64") (equal s "f32")) (cons (car st) t))
       (t st))))
-
 ;; Scan an FFI param list `((name . ty) ...)` or `((name ty) ...)` for raw `val` or float types.
 (def- xa-obj-ffi-params-flags (ps st)
   (if (null ps)
@@ -689,30 +617,24 @@
                  ((and (pairp (cdr p)) (null (cddr p))) (car (cdr p)))
                  (t (cdr p)))))
       (xa-obj-ffi-params-flags (cdr ps) (xa-obj-ffi-ty-step ty st)))))
-
 ;; Scan `export-c`, `extern-c`, and `ffi-callback` boundaries for raw `val` or float inputs entering Alien code.
 (def- xa-obj-ffi-exps-flags (exps st)
   (if (null exps) st (xa-obj-ffi-exps-flags (cdr exps) (xa-obj-ffi-params-flags (xa-ffi-exp-params (car exps)) st))))
-
 ;; Scan `extern-c` return types for raw `val` or float values produced by foreign C functions.
 (def- xa-obj-ffi-exts-flags (exts st)
   (if (null exts) st (xa-obj-ffi-exts-flags (cdr exts) (xa-obj-ffi-ty-step (xa-ffi-ext-ret (car exts)) st))))
-
 ;; Scan `ffi-callback` parameter lists for raw `val` or float values passed in by foreign C callers.
 (def- xa-obj-ffi-cbs-flags (cbs st)
   (if (null cbs) st (xa-obj-ffi-cbs-flags (cdr cbs) (xa-obj-ffi-params-flags (nth 2 (car cbs)) st))))
-
 ;; Return `(all-val-p . ffi-flt-p)` across all FFI entry boundaries (`exps`, `exts`, `cbs`).
 (def- xa-obj-ffi-ty-flags (exps exts cbs)
   (xa-obj-ffi-cbs-flags cbs (xa-obj-ffi-exts-flags exts (xa-obj-ffi-exps-flags exps (cons nil nil)))))
-
 ;; Insert every string operand of list `xs` into reference map `m`.
 (def- xa-obj-add-str-ops (xs m)
   (if (null xs)
     m
     (let ((a (car xs)))
       (xa-obj-add-str-ops (cdr xs) (if (stringp a) (xa-sb-put a t m) m)))))
-
 ;; Collect all string label references from normalized x86-64 IR `insts` (skipping label definitions and raw byte/data payloads).
 (def xa-obj-x64-collect-ref-lbls (insts m)
   (if (null insts)
@@ -724,11 +646,9 @@
          (xa-obj-x64-collect-ref-lbls (cdr insts) m))
         ((pairp ins) (xa-obj-x64-collect-ref-lbls (cdr insts) (xa-obj-add-str-ops (cdr ins) m)))
         (t (xa-obj-x64-collect-ref-lbls (cdr insts) m))))))
-
 ;; Collect all string label references across a list of x86-64 IR lists.
 (def xa-obj-x64-irs-collect-ref-lbls (irs m)
   (if (null irs) m (xa-obj-x64-irs-collect-ref-lbls (cdr irs) (xa-obj-x64-collect-ref-lbls (car irs) m))))
-
 ;; Collect all string label references from AArch64 IR or data forms (skipping `lbl`/`bytes`/`u64`/`zeros`/`align*`).
 (def xa-obj-a64-collect-ref-lbls (forms m)
   (if (null forms)
@@ -740,11 +660,9 @@
          (xa-obj-a64-collect-ref-lbls (cdr forms) m))
         ((pairp f) (xa-obj-a64-collect-ref-lbls (cdr forms) (xa-obj-add-str-ops (cdr f) m)))
         (t (xa-obj-a64-collect-ref-lbls (cdr forms) m))))))
-
 ;; Collect all string label references across a list of AArch64 IR lists.
 (def xa-obj-a64-irs-collect-ref-lbls (irs m)
   (if (null irs) m (xa-obj-a64-irs-collect-ref-lbls (cdr irs) (xa-obj-a64-collect-ref-lbls (car irs) m))))
-
 ;; Shake normalized x86-64 PAL `.data` directives down to blocks whose label is referenced in `live-lbls`.
 (def xa-obj-x64-shake-pal-data (xs live-lbls keep pend-align acc)
   (if (null xs)
@@ -761,7 +679,6 @@
            (xa-obj-x64-shake-pal-data (cdr xs) live-lbls nil nil acc)))
         (keep (xa-obj-x64-shake-pal-data (cdr xs) live-lbls t pend-align (cons it acc)))
         (t (xa-obj-x64-shake-pal-data (cdr xs) live-lbls nil pend-align acc))))))
-
 ;; True when an AArch64 runtime `.data` label is pinned or referenced in `live-lbls`.
 (def- xa-obj-a64-rt-data-keep-p (nm live-lbls)
   (or (xa-sb-has-p nm live-lbls)
@@ -769,7 +686,6 @@
       (string-eq-at nm 0 "rt_jsym_")
       (equal nm "rt_jit_symtab")
       (equal nm "rt_jit_symtab_end")))
-
 ;; Shake AArch64 runtime `.data` + PAL `.data` forms by `live-lbls`, preserving GC root and core scalar spans.
 (def xa-obj-a64-shake-rt-data-loop (xs live-lbls pin keep pend-align acc)
   (if (null xs)
@@ -801,7 +717,6 @@
               (xa-obj-a64-shake-rt-data-loop (cdr xs) live-lbls nil nil nil acc)))))
         (keep (xa-obj-a64-shake-rt-data-loop (cdr xs) live-lbls pin t pend-align (cons it acc)))
         (t (xa-obj-a64-shake-rt-data-loop (cdr xs) live-lbls pin nil pend-align acc))))))
-
 ;; Emit 1-instruction x86-64 jump stubs only for referenced, deduplicated compact alternatives present in `rt-fns`.
 (def xa-obj-x64-compact-stubs-live (alts rt-fns ref-m seen acc)
   (if (null alts)
@@ -816,7 +731,6 @@
            (next (if emit-p (xa-asm acc (label orig) (jmp alt)) acc))
            (seen1 (if emit-p (xa-sb-put orig t seen) seen)))
       (xa-obj-x64-compact-stubs-live (cdr alts) rt-fns ref-m seen1 next))))
-
 ;; True when any `(impl ...)` arm in `arms` names `"static"` (differs between static ELF and Linux .o).
 (def- xa-obj-x64-impl-static-arm-p (arms)
   (cond
@@ -824,7 +738,6 @@
     ((and (pairp (car arms)) (eq (car (car arms)) 'static))
      t)
     (t (xa-obj-x64-impl-static-arm-p (cdr arms)))))
-
 ;; True when raw routine S-expression stack `stk` contains any `(impl ... (static ...))` arm.
 (def- xa-obj-x64-has-static-impl-p (stk)
   (if (null stk)
@@ -835,7 +748,6 @@
         ((and (eq (car x) 'impl) (xa-obj-x64-impl-static-arm-p (cdr x)))
          t)
         (t (xa-obj-x64-has-static-impl-p (cons (car x) (cons (cdr x) rem))))))))
-
 ;; Partition shaken raw routines into template-linkable start offsets (no `(static ...)` impl arm) and live forms.
 (def- xa-obj-x64-split-tmpl-rforms (rforms tmpl cmod kept-m tmpl-rev live-rev)
   (if (null rforms)
@@ -847,14 +759,12 @@
       (if (not (null st))
         (xa-obj-x64-split-tmpl-rforms (cdr rforms) tmpl cmod km1 (cons st tmpl-rev) live-rev)
         (xa-obj-x64-split-tmpl-rforms (cdr rforms) tmpl cmod km1 tmpl-rev (cons f live-rev))))))
-
 ;; Collect all label strings referenced by deferred rel32 entries in a template code accumulator `cacc`.
 (def- xa-obj-x64-cacc-ref-lbls (cacc m)
   (if (null cacc)
     m
     (let ((el (car cacc)))
       (xa-obj-x64-cacc-ref-lbls (cdr cacc) (if (pairp el) (put m (car el) t) m)))))
-
 ;; Scan forward template code accumulator `cacc` for undefined external symbol references not in `def-m`.
 (def- xa-obj-x64-cacc-collect-exts (cacc def-m seen acc)
   (if (null cacc)
@@ -863,7 +773,6 @@
       (if (and (pairp el) (stringp (car el)) (null (get def-m (car el))) (null (get seen (car el))))
         (xa-obj-x64-cacc-collect-exts (cdr cacc) def-m (put seen (car el) t) (cons (car el) acc))
         (xa-obj-x64-cacc-collect-exts (cdr cacc) def-m seen acc)))))
-
 ;; Check template-defined labels `sdefs` (`(lbl . off)`) against exported symbol watch set `watch`.
 (def- xa-obj-x64-sdefs-check-dup (sdefs watch seen)
   (if (null sdefs)
@@ -874,7 +783,6 @@
           (error (cat "FFI error: exported symbol " (cat (str lbl) " collides with an internal symbol")))
           (xa-obj-x64-sdefs-check-dup (cdr sdefs) watch (put seen lbl t)))
         (xa-obj-x64-sdefs-check-dup (cdr sdefs) watch seen)))))
-
 ;; Emit compact forwarding stubs using O(1) kept-name membership map `kept-m`.
 (def- xa-obj-x64-compact-stubs-live-m (alts kept-m ref-m seen acc)
   (if (null alts)
@@ -889,7 +797,6 @@
            (next (if emit-p (cons (list 7 alt) (cons (list 0 orig) acc)) acc))
            (seen1 (if emit-p (xa-sb-put orig t seen) seen)))
       (xa-obj-x64-compact-stubs-live-m (cdr alts) kept-m ref-m seen1 next))))
-
 ;; Shift forward-ordered template definitions `sdefs` by `base`, checking duplicates in `text-m`.
 (def- xa-obj-x64-shift-sdefs (sdefs base text-m ord-rev)
   (if (null sdefs)
@@ -900,7 +807,6 @@
       (if (has text-m lbl)
         (error (cat "xa-emit-x64-obj-bundle: duplicate label definition: " (str lbl)))
         (xa-obj-x64-shift-sdefs (cdr sdefs) base (put text-m lbl off) (cons (cons lbl off) ord-rev))))))
-
 ;; Append forward-ordered template chunks `cacc` at `base`, patching intra-.text rel32s and recording cross-section relocs.
 (def- xa-obj-x64-emit-tmpl-cacc (cacc base text-m data-m bss-m ext-m bytes-acc rels-rev)
   (if (null cacc)
@@ -919,7 +825,6 @@
                 (cons (xa-pk-u32 0) bytes-acc)
                 (cons (list patch-off rk skind lbl 0 abs-next) rels-rev)))))
         (xa-obj-x64-emit-tmpl-cacc (cdr cacc) base text-m data-m bss-m ext-m (cons el bytes-acc) rels-rev)))))
-
 ;; Assemble a Linux x86-64 ELF64 ObjBundle splicing preassembled runtime template chunks at the end of `.text`.
 (def- xa-obj-x64-emit-bundle-with-tmpl (code-insts data-insts bss-size global-defs ext-syms opts rt-pos rt-sdefs rt-cacc)
   (let* ((ncode (nth 2 (xa-relax-code-chunk (xa-norm-insts code-insts) 0 0 nil)))
@@ -971,7 +876,6 @@
     (list "x86-64" "linux" "elf64" lib-p lib-pfx 0 0
           text-bytes data-bytes bss-size
           (nth 0 tmap) (nth 0 dmap) local-defs-all gdefs-resolved ext-syms)))
-
 ;; Hybrid template + live runtime compiler for Linux x86-64 `.o` builds: links all non-`(static ...)` routines
 ;; directly from preassembled templates and lowers/compiles only the few target-divergent routines live.
 (def- xa-obj-x64-compile-rt-hybrid (tgt-desc u-refs0 extra-roots link-mode bclo-refs0 bclo-tbl cmod0 cmod2 ra-tgt)
@@ -1000,7 +904,6 @@
          (tmpl-bclos (xa-air-rt-bclo-refs-from-fn-lists rt-bclo-lists rt-mod-data cmod0 bclo-tbl))
          (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-m4b-merge-bclos tmpl-bclos live-bclos))))
     (list (car rr) (cdr rr) bclo-refs1 kept-m rt-pos rt-sdefs rt-cacc live-fns)))
-
 ;; Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 (def xa-obj-x64-tramps-shaken (tc-r15-p android-p win64-p ffi-p uses-jit-p gc-rt-p bmi2-p ref-m pswap-ir)
   (let* ((gc-p (or uses-jit-p gc-rt-p (xa-sb-has-p "rt_gc_entry" ref-m)))
@@ -1056,7 +959,6 @@
     (if (and (not win64-p) bmi2-p)
       (xa-append-fast tb3 (xa-rt-ffi-bmi2-x64-ir))
       tb3)))
-
 ;; Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
 ;; inlined subroutines) when `td` carries a `-g` source description in slot 8.
 (def xa-obj-emit-elf-with-dbg (bundle cmod td) (!fs-ro !try)
@@ -1069,7 +971,6 @@
              (tt (xa-cmod-typtbl cmod))
              (extra (vec (cdr sp) (xa-cmod-xcmdbg cmod) (xa-cmod-xcmfuns cmod) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp)))))
         (xa-dwarf-obj-add-ext obj dbg extra)))))
-
 ;; True when any runtime symbol name in `refs` belongs to the `ext-bytes` subsystem.
 (def xa-obj-refs-use-eb-p (refs)
   (if (null refs)
@@ -1080,14 +981,12 @@
                    (and (fx>= (len s) 17) (equal (sub s 0 17) "rt_ffi_ext_bytes_"))))
         t
         (xa-obj-refs-use-eb-p (cdr refs))))))
-
 ;; True when `refs` or `bclo-flbls` references `rt_ffi_handle_take` (the sole setter of TC+73704 busy-handle bits)
 ;; or JIT (`rt_b_xa_jit_call`, which may dynamically invoke `ffi-handle-take`).
 (def xa-obj-refs-use-htake-p (refs bclo-flbls)
   (or (xa-tgt-impl-has-p refs "rt_ffi_handle_take")
       (xa-tgt-impl-has-p bclo-flbls "rt_ffi_handle_take")
       (xa-tgt-impl-has-p refs "rt_b_xa_jit_call")))
-
 ;; Rewrite `(9 "rt_ffi_set_last_err_val")` calls to `"rt_ffi_set_last_err_val_h"` in x86-64 IR when `htake-p` holds.
 (def- xa-obj-x64-use-err-h-loop (insts acc)
   (if (null insts)
@@ -1098,7 +997,6 @@
 
 (def xa-obj-x64-use-err-h (htake-p insts)
   (if (and htake-p (pairp insts)) (xa-obj-x64-use-err-h-loop insts nil) insts))
-
 ;; Rewrite `(bl "rt_ffi_set_last_err_val")` calls to `"rt_ffi_set_last_err_val_h"` in AArch64 IR when `htake-p` holds.
 (def- xa-obj-a64-use-err-h-loop (forms acc)
   (if (null forms)
@@ -1109,20 +1007,16 @@
 
 (def xa-obj-a64-use-err-h (htake-p forms)
   (if (and htake-p (pairp forms)) (xa-obj-a64-use-err-h-loop forms nil) forms))
-
 ;; True when `lmod` was compiled with `-Os` (`"opt-size"` stamped in module attrs; O(1)).
 (def- xa-obj-lmod-opt-size-p (lmod)
   (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-size"))
-
 ;; True when `BTBL2` backtrace metadata should be emitted (omitted only for stripped `--lib -Os` without `-g`).
 (def xa-obj-keep-btbl-p (lib-p lmod cmod td)
   (not (and lib-p (xa-obj-lmod-opt-size-p lmod) (null (xa-cmod-xcmdbg cmod))
             (null (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil)))))
-
 ;; Return `--lib` lifecycle export names: all 19 (core + ext-bytes) when `eb-p`, else the 6 core lifecycle names.
 (def xa-obj-life-names-opt (lib-pfx eb-p)
   (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
-
 ;; Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
 (def xa-obj-x64-prewarm-init-ir (entry-ir aead-p sha-p r15-p in-init acc)
   (if (or (null entry-ir) (and (not aead-p) (not sha-p)))
@@ -1137,7 +1031,6 @@
         ((and in1 (not r15-p) (equal ins '(3 4 8 7))) (xa-rev-prepend (cons ins acc) (xa-append-fast calls (cons '(2 7 4 8) rest))))
         ((and in1 r15-p (equal ins '(1 5 4))) (xa-rev-prepend (cons ins acc) (cons '(1 3 7) (xa-append-fast calls (cons '(1 7 3) rest)))))
         (t (xa-obj-x64-prewarm-init-ir rest aead-p sha-p r15-p in1 (cons ins acc)))))))
-
 ;; Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn).
 (def- xa-obj-a64-prewarm-init-ir (entry-ir aead-p sha-p in-init acc)
   (if (or (null entry-ir) (and (not aead-p) (not sha-p)))
@@ -1151,7 +1044,6 @@
          (xa-rev-prepend acc entry-ir))
         ((and in1 (equal ins '(mov-rr 28 0))) (xa-rev-prepend acc (cons '(mov-rr 19 0) (xa-append-fast calls (cons '(mov-rr 28 19) rest)))))
         (t (xa-obj-a64-prewarm-init-ir rest aead-p sha-p in1 (cons ins acc)))))))
-
 ;; Collect all string label refs across x86-64 bundle IRs (`entry-ir`..`u-irs`, `init-ir`, `bclo-refs`) onto `seed-m`.
 (def xa-obj-x64-add-bundle-refs (entry-ir cb-enter-ir exp-ir cb-ir init-ir rt-irs u-irs bclo-refs bclo-tbl seed-m)
   (->> seed-m
@@ -1159,7 +1051,6 @@
     (xa-obj-x64-collect-ref-lbls exp-ir) (xa-obj-x64-collect-ref-lbls cb-ir)
     (xa-obj-x64-collect-ref-lbls init-ir) (xa-obj-x64-irs-collect-ref-lbls rt-irs)
     (xa-obj-x64-irs-collect-ref-lbls u-irs) (xa-be-a64-add-bclo-flbls bclo-refs bclo-tbl)))
-
 ;; Shake dead `xq_*`/`xsym_*`/`xstr_*`/`xbig_*` literals out of x86-64 `cmod` using all refs from `entry-ir`..`rt-irs` and live `xcmdata`.
 (def xa-obj-x64-shake-lits (cmod kept-flbls entry-ir cb-enter-ir exp-ir cb-ir u-irs rt-irs seed-m)
   (xa-obj-shake-cmod-lits-from-refs cmod
@@ -1167,7 +1058,6 @@
       (xa-obj-x64-collect-ref-lbls entry-ir) (xa-obj-x64-collect-ref-lbls cb-enter-ir)
       (xa-obj-x64-collect-ref-lbls exp-ir) (xa-obj-x64-collect-ref-lbls cb-ir)
       (xa-obj-x64-irs-collect-ref-lbls rt-irs) (xa-obj-x64-irs-collect-ref-lbls u-irs))))
-
 ;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
                               has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip) (!fs-ro !try)
@@ -1243,7 +1133,6 @@
                       (cons 'target tgt-desc)))
          (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-obj-x64-emit-bundle-with-tmpl ncode ndata (cadr rt-split) gdefs ext-syms bopts rt-pos rt-sdefs rt-cacc) ncode "x86-64" (if lib-p exp-csyms nil)))))
     (xa-obj-emit-elf-with-dbg bundle modf tgt-desc)))
-
 ;; Emit x86-64 `rt_thr_pthread_start` trampoline when needed (tc-r15 clean on Linux `--lib-tc=r15`, else gs:).
 (def xa-obj-x64-pthr-ir (win64-p tc-r15-p uses-jit-p pre-refs sa-p)
   (cond
@@ -1251,7 +1140,6 @@
      nil)
     (tc-r15-p (xa-be-x64-emit-pthread-start-tramp-r15 sa-p))
     (t (xa-be-x64-emit-pthread-start-tramp sa-p))))
-
 ;; Emit x86-64 export-c trampolines with packed leaf read-only LUT data and append referenced read-only tables to `cmod`.
 (def- xa-obj-x64-exp-tramps-ro (exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs skip-leaf cmod)
   (let* ((exp-md (if (and lib-p (not skip-leaf) (pairp exps)) (xa-be-leaf-mod-data-pack (xa-air-mod-data lmod1)) nil))
@@ -1259,13 +1147,11 @@
          (exp-ir (xa-be-x64-emit-export-c-tramps-td-data-opt exps lib-pfx tgt-desc fn-lbl-map lib-p
                    (if skip-leaf nil (xa-air-mod-funcs lmod1)) (if skip-leaf nil u-irs) exp-md align-p)))
     (cons exp-ir (if exp-md (xa-be-leaf-cmod-add-ro exp-ir exp-md cmod "x86-64") cmod))))
-
 ;; Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled.
 (def- xa-obj-x64-mv-skip (lib-p lmod1 cmod0 fn-lbl-map)
   (if (and lib-p (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
     (xa-be-x64-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))
     'off))
-
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
@@ -1333,7 +1219,6 @@
         has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip)
       (xa-obj-finish-x64-live cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
         has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip))))))))
-
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
 ;; name, find the full runtime, matching the `--out-elf` JIT build.
@@ -1345,11 +1230,9 @@
           (cons "rt_w2s_jit_cli_cleanup"
             (xa-be-a64-collect-bclo-flbls (map-keys bclo-tbl) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
     roots))
-
 ;; Add the labels of every IR list in `irs` to a membership map.
 (def- xa-obj-a64-irs-label-set (irs m)
   (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))
-
 ;; `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
 ;; code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
 (def xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
@@ -1360,20 +1243,17 @@
                       (xa-obj-a64-label-set rt-data0))))
       (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-lbl-map) def-lbls nil))
     nil))
-
 ;; Drop the fallback `rt_pal_pthread_trampoline` raw routine form when Apple/Android substitutes the machine trampoline.
 (def- xa-obj-a64-drop-rform (rforms nm acc)
   (if (null rforms)
     (reverse acc)
     (let ((f (car rforms)))
       (xa-obj-a64-drop-rform (cdr rforms) nm (if (equal (xa-air-rt-routine-name f) nm) acc (cons f acc))))))
-
 ;; Raw-form twin of `xa-obj-a64-apple-pthread-swap`, returning `(rforms . extra-tramp-ir)`.
 (def xa-obj-a64-apple-pthread-swap-rforms (pthread-p rforms names-m)
   (if (and pthread-p (xa-sb-has-p "rt_pal_pthread_trampoline" names-m))
     (cons (xa-obj-a64-drop-rform rforms "rt_pal_pthread_trampoline" nil) (xa-air-rt-pal-a64-pthread-tramp-ir))
     (cons rforms nil)))
-
 ;; Fused parallel worker: lower one raw runtime slice for `tgt-desc` and compile it to AArch64 IR lists.
 (def- xa-obj-a64-par-rt-chunk (task)
   (let* ((base-id (nth 0 task))
@@ -1386,7 +1266,6 @@
          (fns (xa-air-rt-lower-routines rforms tgt-desc sigs))
          (rr (xa-obj-a64-compile-fns fns rt-lbl-map rt-dm cmodw (xa-air-ra-target-a64) nil)))
     (list (cdr rr) (car rr))))
-
 ;; Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away.
 (def- xa-obj-a64-par-rt-chunk-nosb2 (task)
   (let* ((base-id (nth 0 task))
@@ -1399,7 +1278,6 @@
          (fns (xa-air-opt-no-sb2-fns (xa-air-rt-lower-routines rforms tgt-desc sigs) nil))
          (rr (xa-obj-a64-compile-fns fns rt-lbl-map rt-dm cmodw (xa-air-ra-target-a64) nil)))
     (list (cdr rr) (car rr))))
-
 ;; Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
 (def- xa-obj-a64-merge-rt-res (res-vec idx n cmod new-id irs-acc syms symord strs strord bigs bigord quos data)
   (if (fx>= idx n)
@@ -1416,7 +1294,6 @@
         (xa-be-a64-par-merge-intern cbigord bigs) (xa-append-fast cbigord bigord)
         (xa-append-fast (xa-cmod-xcmquos cm) quos)
         (xa-append-fast (xa-cmod-xcmdata cm) data)))))
-
 ;; Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
 (def xa-obj-a64-compile-rt-rforms (rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p)
   (let ((n (xa-list-len rforms)))
@@ -1436,7 +1313,6 @@
       (let* ((fns0 (xa-air-rt-lower-routines rforms tgt-desc sigs))
              (fns (if no-sb2-p (xa-air-opt-no-sb2-fns fns0 nil) fns0)))
         (xa-obj-a64-compile-fns fns rt-lbl-map rt-dm cmod ra-tgt nil)))))
-
 ;; Emit AArch64 compact forwarding stubs using O(1) kept-routine map `names-m`.
 (def xa-obj-a64-compact-stubs-live-m (alts names-m ref-m seen acc)
   (if (null alts)
@@ -1451,7 +1327,6 @@
            (next (if emit-p (cons (list 'lbl orig) (cons (list 'b alt) acc)) acc))
            (seen1 (if emit-p (xa-sb-put orig t seen) seen)))
       (xa-obj-a64-compact-stubs-live-m (cdr alts) names-m ref-m seen1 next))))
-
 ;; Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 ;; so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
 (def- xa-obj-a64-build-ir (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p)
@@ -1604,7 +1479,6 @@
          (_xcol (xa-obj-check-extern-collisions exts
                   (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-air-opt-sb-add-ps (cddr rt-split) (map)))))))
     (list code-all data-all (cadr rt-split) gdefs (cddr rt-split) (xa-cmod-xcmdbg modf))))))))
-
 ;; Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
 (def xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
   (let* ((ir-exts (if (fx> (xa-list-len ir) 6) (nth 6 ir) nil))
@@ -1621,7 +1495,6 @@
                     (t (xa-obj-allowed-exts-td exts tgt-desc))))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) allowed)))
     bundle))
-
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let* ((ir (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
@@ -1647,25 +1520,21 @@
               (tt (xa-cmod-typtbl cmod0))
               (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp)))))
          (xa-dwarf-obj-add-ext obj dbg extra))))))
-
 ;; Find the last '/' index in path string s, or -1 if none.
 (def xa-obj-last-slash-loop (s i last)
   (if (fx>= i (len s))
     last
     (xa-obj-last-slash-loop s (fx+ i 1) (if (fx= (char-code-at s i) 47) i last))))
-
 ;; Return the filename basename component of a POSIX path.
 (def- xa-obj-path-basename (p)
   (let ((idx (xa-obj-last-slash-loop p 0 -1)))
     (if (fx< idx 0) p (sub p (fx+ idx 1) (len p)))))
-
 ;; Strip trailing underscores from an identifier string for Clang module naming.
 (def- xa-obj-strip-trail-us (s)
   (let ((n (len s)))
     (if (and (fx> n 0) (fx= (char-code-at s (fx- n 1)) 95))
       (xa-obj-strip-trail-us (sub s 0 (fx- n 1)))
       s)))
-
 ;; Sanitize a filename stem into a valid Clang/Swift module identifier.
 (def- xa-obj-sanitize-modname-loop (s i n acc)
   (if (fx>= i n)
@@ -1679,7 +1548,6 @@
              (fx= c 95))
          (xa-obj-sanitize-modname-loop s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))
         (t (xa-obj-sanitize-modname-loop s (fx+ i 1) n (cat acc "_")))))))
-
 ;; Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
 (def- xa-obj-path-comps-loop (p i seg acc)
   (cond
@@ -1690,35 +1558,29 @@
      (let ((c (sub p seg i)))
        (xa-obj-path-comps-loop p (fx+ i 1) (fx+ i 1) (if (or (fx= (len c) 0) (equal c ".")) acc (cons c acc)))))
     (t (xa-obj-path-comps-loop p (fx+ i 1) seg acc))))
-
 ;; Drop the common leading components of two component lists, returning (rest-a . rest-b).
 (def- xa-obj-drop-common (a b)
   (if (and (pairp a) (pairp b) (equal (car a) (car b)))
     (xa-obj-drop-common (cdr a) (cdr b))
     (cons a b)))
-
 ;; Prepend one "../" per remaining modulemap-directory component onto the header suffix.
 (def- xa-obj-dotdot-loop (n acc)
   (if (fx<= n 0) acc (xa-obj-dotdot-loop (fx- n 1) (cat "../" acc))))
-
 ;; Join path components with "/".
 (def- xa-obj-join-comps (cs acc)
   (cond
     ((null cs) acc)
     ((fx= (len acc) 0) (xa-obj-join-comps (cdr cs) (car cs)))
     (t (xa-obj-join-comps (cdr cs) (cat acc (cat "/" (car cs)))))))
-
 ;; Return t when string s starts with "/".
 (def- xa-obj-abs-path-p (s)
   (and (fx> (len s) 0) (fx= (char-code-at s 0) 47)))
-
 ;; Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list.
 (def- xa-obj-norm-dots-loop (cs acc)
   (cond
     ((null cs) (reverse acc))
     ((equal (car cs) "..") (xa-obj-norm-dots-loop (cdr cs) (if (pairp acc) (cdr acc) acc)))
     (t (xa-obj-norm-dots-loop (cdr cs) (cons (car cs) acc)))))
-
 ;; Absolute normalized component list of path p, joining a relative p onto the absolute cwd first.
 (def- xa-obj-abs-comps (p cwd)
   (xa-obj-norm-dots-loop
@@ -1726,7 +1588,6 @@
       (xa-obj-path-comps-loop p 0 0 nil)
       (xa-append-fast (xa-obj-path-comps-loop cwd 0 0 nil) (xa-obj-path-comps-loop p 0 0 nil)))
     nil))
-
 ;; Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
 ;; both paths are made absolute against cwd and normalized, then the header is referenced relative to the
 ;; modulemap directory, or by its absolute path when cwd is unknown for a relative input.
@@ -1741,16 +1602,13 @@
         (if (pairp (cdr pr))
           (xa-obj-dotdot-loop (xa-list-len (car pr)) (xa-obj-join-comps (cdr pr) ""))
           (cat "/" (xa-obj-join-comps hc "")))))))
-
 ;; Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
 (def xa-obj-safe-cwd () (!fs-ro !try)
   (let ((r (xa-try (lambda () (sys-getcwd)))))
     (if (and (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1))) (vec-ref r 1) nil)))
-
 ;; Return t when s is a valid Clang/Swift modulemap module identifier (C identifier, non-keyword).
 (def- xa-obj-modname-ok-p (s)
   (xa-ffi-modulemap-name-valid-p s))
-
 ;; Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
 (def xa-obj-modmap-name (lib-pfx hdr-path)
   (let* ((b (xa-obj-path-basename hdr-path))
@@ -1760,12 +1618,10 @@
       ((xa-obj-modname-ok-p s0) s0)
       ((xa-obj-modname-ok-p p0) p0)
       (t "AlienModule"))))
-
 ;; End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
 (def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts-stash forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2
     contracts tc-mode nursery-bytes nil))
-
 ;; Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
 (def- xa-obj-collect-lower-res (res-vec (i i64) (n i64) facc-rev dacc-rev)
   (if (fx>= i n)
@@ -1777,7 +1633,6 @@
           (xa-obj-collect-lower-res res-vec (fx+ i 1) n
             (xa-rev-prepend (car pl) facc-rev)
             (xa-rev-prepend (cdr pl) dacc-rev)))))))
-
 ;; Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
 (def- xa-obj-lower-cmod-par (cmod top-fn)
   (if (fx< (xa-list-len (xa-cmod-xcmfunord cmod)) 64)
@@ -1809,7 +1664,6 @@
                        (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 nil) cmod tfn cb-map))
                        (mattrs (list "target-independent")))
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
-
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override and optional pre-built `cmod0-pre` (avoids double prep on fallback).
 (def- xa-obj-prep-lmod-fpc-pre (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre) (!io !fs-ro !try !jit)
   (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
@@ -1867,22 +1721,18 @@
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
          (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
-
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 (def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
   (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract nil))
-
 ;; Build an O(1) lookup set of lowercase user function names in `fns`.
 (def- xa-obj-wc-fn-set (fns m)
   (if (null fns) m
     (xa-obj-wc-fn-set (cdr fns) (put m (str (xa-air-fn-name (car fns))) t))))
-
 ;; Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
 (def- xa-obj-wc-add-callee (cn fnm fn-set cmap cs)
   (if (and (stringp cn) (not (equal cn fnm)) (has fn-set cn) (not (has cmap cn)))
     (cons (put cmap cn t) (cons cn cs))
     (cons cmap cs)))
-
 ;; True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
 (def- xa-obj-wc-rt-hof-p (cn)
   (and (stringp cn)
@@ -1890,7 +1740,6 @@
            (equal cn "rt_b_sort") (equal cn "rt_b_map_fold") (equal cn "rt_b_pvec_fold")
            (equal cn "rt_b_xa_try") (equal cn "rt_b_pmap") (equal cn "rt_b_pmap_vec")
            (equal cn "rt_b_pfold") (equal cn "rt_b_par_run") (equal cn "rt_b_force"))))
-
 ;; Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 (def- xa-obj-wc-scan-insts (insts i n fnm fn-set lr-p cc-p cmap cs clo-m)
   (if (fx>= i n)
@@ -1914,14 +1763,12 @@
              (and (equal op "call.rt") (xa-obj-wc-rt-hof-p (xa-air-v-callee-name args))))
          (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p t cmap cs clo-m))
         (t (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p cmap cs clo-m))))))
-
 ;; True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
 (def- xa-obj-wc-back-edge-p (edges bi)
   (cond
     ((null edges) nil)
     ((let ((ti (car (car edges)))) (and (numberp ti) (fx<= ti bi))) t)
     (t (xa-obj-wc-back-edge-p (cdr edges) bi))))
-
 ;; Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
 (def- xa-obj-wc-scan-blks (blks bi nb fnm blkidx fn-set ninst maxb lr-p cc-p cmap cs clo-m)
   (if (fx>= bi nb)
@@ -1943,13 +1790,11 @@
            (e (xa-obj-wc-add-callee tcn fnm fn-set (nth 2 ir) (nth 3 ir))))
       (xa-obj-wc-scan-blks blks (fx+ bi 1) nb fnm blkidx fn-set
         (fx+ ninst ni) mb1 lr1 cc1 (car e) (cdr e) (nth 4 ir)))))
-
 ;; Increment call-graph indegree for each target in `cs`.
 (def- xa-obj-wc-inc-indeg (cs indeg)
   (if (null cs) indeg
     (let* ((w (car cs)) (d (get indeg w)))
       (xa-obj-wc-inc-indeg (cdr cs) (put indeg w (if (null d) 1 (fx+ d 1)))))))
-
 ;; Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
 (def- xa-obj-wc-build-cg (fns fn-set ninst-m maxb-m adj-m indeg-m lr-m cc-m clo-m)
   (if (null fns)
@@ -1970,14 +1815,12 @@
         (if (nth 2 st) (put lr-m fnm t) lr-m)
         (if (nth 3 st) (put cc-m fnm t) cc-m)
         (nth 5 st)))))
-
 ;; Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
 (def- xa-obj-wc-zero-indeg (fns indeg acc)
   (if (null fns) acc
     (let* ((fnm (str (xa-air-fn-name (car fns))))
            (d (get indeg fnm)))
       (xa-obj-wc-zero-indeg (cdr fns) indeg (if (or (null d) (fx= d 0)) (cons fnm acc) acc)))))
-
 ;; Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
 (def- xa-obj-wc-kahn-step (cs indeg q)
   (if (null cs) (cons indeg q)
@@ -1985,14 +1828,12 @@
            (d0 (get indeg w))
            (d (if (numberp d0) (fx- d0 1) 0)))
       (xa-obj-wc-kahn-step (cdr cs) (put indeg w d) (if (fx= d 0) (cons w q) q)))))
-
 ;; O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
 (def- xa-obj-wc-kahn (q adj-m indeg peeled)
   (if (null q) peeled
     (let* ((u (car q))
            (st (xa-obj-wc-kahn-step (get adj-m u) indeg (cdr q))))
       (xa-obj-wc-kahn (cdr st) adj-m (car st) (put peeled u t)))))
-
 ;; Enqueue all unvisited names in `ns` into `(cons hot wl)`.
 (def- xa-obj-wc-enq (ns hot wl)
   (if (null ns) (cons hot wl)
@@ -2000,7 +1841,6 @@
       (if (has hot w)
         (xa-obj-wc-enq (cdr ns) hot wl)
         (xa-obj-wc-enq (cdr ns) (put hot w t) (cons w wl))))))
-
 ;; Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
 (def- xa-obj-wc-seed-hot (fns lr-m peeled hot wl)
   (if (null fns) (cons hot wl)
@@ -2008,7 +1848,6 @@
       (if (or (has lr-m fnm) (not (has peeled fnm)))
         (xa-obj-wc-seed-hot (cdr fns) lr-m peeled (put hot fnm t) (cons fnm wl))
         (xa-obj-wc-seed-hot (cdr fns) lr-m peeled hot wl)))))
-
 ;; O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
 (def- xa-obj-wc-hot-bfs (wl adj-m cc-m clo-m clo-done hot)
   (if (null wl) hot
@@ -2017,19 +1856,16 @@
            (need-clo (and (not clo-done) (has cc-m u)))
            (r2 (if need-clo (xa-obj-wc-enq (map-keys clo-m) (car r1) (cdr r1)) r1)))
       (xa-obj-wc-hot-bfs (cdr r2) adj-m cc-m clo-m (or clo-done need-clo) (car r2)))))
-
 ;; Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
 (def- xa-obj-wc-count-blks (blks bi nb acc)
   (if (fx>= bi nb) acc
     (xa-obj-wc-count-blks blks (fx+ bi 1) nb (fx+ acc (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))))))
-
 ;; Count total AIR-H instructions across `fns`, stopping early once `acc > lim`.
 (def- xa-obj-wc-mod-insts (fns lim acc)
   (cond
     ((or (null fns) (fx> acc lim)) acc)
     (t (let ((blks (xa-air-fn-blocks (car fns))))
          (xa-obj-wc-mod-insts (cdr fns) lim (xa-obj-wc-count-blks blks 0 (xa-air-v-nblks blks) acc))))))
-
 ;; Sum AIR-H instruction count of hot non-straight-init functions, stopping early once `acc > lim`.
 (def- xa-obj-wc-hot-insts (fns ninst-m maxb-m lr-m peeled hot lim acc)
   (cond
@@ -2040,7 +1876,6 @@
               (straight-init (and (numberp mb) (fx>= mb 80) (not (has lr-m fnm)) (has peeled fnm)))
               (add (if (and (numberp ni) (has hot fnm) (not straight-init)) ni 0)))
          (xa-obj-wc-hot-insts (cdr fns) ninst-m maxb-m lr-m peeled hot lim (fx+ acc add))))))
-
 ;; Apply `"opt-size"` to cold acyclic setup functions (or every cold/straight-init function when `all-cold-p` is set).
 (def- xa-obj-wc-stamp-cold (fns ninst-m maxb-m lr-m peeled hot all-cold-p acc)
   (if (null fns)
@@ -2063,7 +1898,6 @@
                     (cons "opt-size" at))
                   fn)))
       (xa-obj-wc-stamp-cold (cdr fns) ninst-m maxb-m lr-m peeled hot all-cold-p (cons nfn acc)))))
-
 ;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate with explicit module-inst cap `max-tot`:
 ;; compact modules (`<= 2500` AIR-H insts) and medium `--wasm-embedded` modules (`<= max-tot` total with
 ;; `0 < hot-insts <= 2500`) keep hot call-graph kernels on full `-O2` while stamping `"opt-size"` on cold/setup
@@ -2084,10 +1918,8 @@
             (xa-obj-wc-stamp-cold fns (nth 0 cg) (nth 1 cg) (nth 4 cg) peeled hot (fx> tot 2500) nil)
             (xa-air-mod-attrs mod))
           (xa-obj-add-fn-attr-mod mod "wasm-compact"))))))
-
 ;; Default `--wasm-embedded` entry point for `xa-obj-wasm-compact-o2-mod-cap` (medium-module cap 12000 insts).
 (def xa-obj-wasm-compact-o2-mod (mod) (xa-obj-wasm-compact-o2-mod-cap mod 12000))
-
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 ;; so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.
 (def- xa-obj-wasm-unspec-name (nm)
@@ -2095,7 +1927,6 @@
     ((equal nm "rt_b_print_str") "rt_b_print")
     ((equal nm "rt_b_print_err_str") "rt_b_print_err")
     (t nil)))
-
 ;; Rewrite `call.rt` instructions `i..n-1` in block instruction vector `insts` for `xa-obj-wasm-unspec-print-mod`.
 (def- xa-obj-wasm-unspec-insts (insts i n acc)
   (if (fx>= i n)
@@ -2112,7 +1943,6 @@
                 (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym rep) (cdr args))
                   (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
               acc)))))
-
 ;; Rewrite `tailcall.rt` terminators and block instructions `bi..nb-1` in `blks` for `xa-obj-wasm-unspec-print-mod`.
 (def- xa-obj-wasm-unspec-blks (blks bi nb acc)
   (if (fx>= bi nb)
@@ -2133,7 +1963,6 @@
         (cons (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
                 (xa-obj-wasm-unspec-insts insts 0 (xa-air-v-ninsts insts) nil) t1 (xa-air-blk-attrs b))
               acc)))))
-
 ;; Apply `xa-obj-wasm-unspec-blks` across all functions in `fns`.
 (def- xa-obj-wasm-unspec-fns (fns acc)
   (if (null fns)
@@ -2145,20 +1974,16 @@
                 (xa-air-fn-caps f) (xa-obj-wasm-unspec-blks blks 0 (xa-air-v-nblks blks) nil)
                 (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (xa-air-fn-attrs f))
               acc)))))
-
 ;; Restore `rt_b_print`/`rt_b_print_err` names in lowered `lmod` for wasm32 so Wasm diet specializes them inline.
 (def- xa-obj-wasm-unspec-print-mod (lmod)
   (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
     (xa-obj-wasm-unspec-fns (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
-
 ;; True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
 (def- xa-obj-wasm-no-simd-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "no-simd"))))))
-
 ;; True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
 (def- xa-obj-wasm-compact-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
-
 ;; True when wasm option map `wo` sets `--wasm-embedded` or its exact unstripped 5-flag preset
 ;; (`--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-min-pages 1`).
 (def xa-obj-wasm-embedded-wo-p (wo)
@@ -2167,15 +1992,12 @@
            (and (not (null (get wo "no-eh"))) (not (null (get wo "no-simd")))
                 (not (null (get wo "no-tail-call"))) (not (null (get wo "compact")))
                 (equal (get wo "min-pages") 1)))))
-
 ;; True when a wasm32 descriptor carries the --wasm-embedded preset (stripped or unstripped) in slot 8.
 (def- xa-obj-wasm-embedded-p (td) (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))))
-
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
     (xa-obj-add-fn-attr-fns (xa-air-mod-funcs hmod) attr nil) (xa-air-mod-attrs hmod)))
-
 ;; `xa-obj-add-fn-attr-mod` over a function list, preserving order.
 (def- xa-obj-add-fn-attr-fns (fns attr acc)
   (if (null fns)
@@ -2186,7 +2008,6 @@
                 (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
                 (cons attr (xa-air-fn-attrs f)))
               acc)))))
-
 ;; Stamp `attr` onto module functions whose lowercased name is in `name-set`.
 (def- xa-obj-add-fn-attr-set-fns (fns name-set attr acc)
   (if (null fns) (reverse acc)
@@ -2197,13 +2018,11 @@
       (xa-obj-add-fn-attr-set-fns (cdr fns) name-set attr (cons nf acc)))))
 (def- xa-obj-add-fn-attr-set (hmod name-set attr)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-obj-add-fn-attr-set-fns (xa-air-mod-funcs hmod) name-set attr nil) (xa-air-mod-attrs hmod)))
-
 ;; Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
 ;; keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
 (def- xa-obj-no-loop-vec-mod (hmod)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
     (xa-obj-no-loop-vec-fns (xa-air-mod-funcs hmod) nil) (xa-air-mod-attrs hmod)))
-
 ;; xa-obj-no-loop-vec-mod over a function list, preserving order.
 (def- xa-obj-no-loop-vec-fns (fns acc)
   (if (null fns)
@@ -2214,7 +2033,6 @@
                 (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
                 (cons "no-loop-vec" (xa-air-fn-attrs f)))
               acc)))))
-
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 (def- xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!fs-ro !exec !try)
   (let ((isa (xa-tgt-isa td)))
@@ -2229,18 +2047,15 @@
        (xa-be-wasm-compile-mod-opts-v (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
          lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes shk check-p))
       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
-
 ;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 ;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
 (def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts-ir forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
     caps-str shk o2 contracts tc-mode nursery-bytes allow-stash nil))
-
 ;; Materialize and verify user AIR before dispatching to the checked native object backend.
 (def xa-compile-air-obj-opts-ir (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts-ir-fpc forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
     caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p nil))
-
 ;; Fail closed when an object, header, or modulemap output path already exists as a symlink, FIFO, directory, or device.
 (def xa-obj-check-out-path-safe (path label) (!fs-ro !try)
   (let ((r (xa-try (lambda () (sys-lstat path)))))
@@ -2248,7 +2063,6 @@
              (not (fx= (fxand (nth 2 (at r 1)) 61440) 32768)))
       (error (cat "Security error: refusing symlink or non-regular " (cat label (cat " path: " path))))
       t)))
-
 ;; `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
 (def xa-compile-air-obj-opts-ir-fpc (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs !exec !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
@@ -2284,11 +2098,9 @@
     (if has-mm (write-file modmap-path mm-text) nil)
     (xa-obj-write-file out-obj-path obj-bytes)
     out-obj-path))
-
 ;; End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
 (def xa-compile-air-obj (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode 4194304))
-
 ;; Skip outer argv tokens (excluding `argv[0]`) up to and including the real `--` delimiter,
 ;; skipping arguments consumed by outer value-taking flags (`xa-cli-val-flag-p`).
 (def xa-obj-cli-after-dd (av)
@@ -2299,26 +2111,22 @@
         ((equal a "--") rest)
         ((xa-cli-val-flag-p a) (if (pairp rest) (xa-obj-cli-after-dd (cdr rest)) nil))
         (t (xa-obj-cli-after-dd rest))))))
-
 ;; Return argv tokens after the real outer `--` delimiter from `(sys-argv)` (skipping `argv[0]` and outer
 ;; value-flag arguments).
 (def xa-cli-sys-argv-after-dd () !io
   (let ((av (sys-argv)))
     (if (pairp av) (xa-obj-cli-after-dd (cdr av)) nil)))
-
 ;; Return argv tokens after the real outer `--` delimiter, or nil in Stage-0 where `sys-argv` is unavailable.
 (def xa-cli-argv-after-dd () (!io !try)
   (let ((r (xa-try (lambda () (sys-argv)))))
     (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
       (xa-obj-cli-after-dd (cdr (at r 1)))
       nil)))
-
 ;; Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
 ;; Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
 (def xa-cli-verify-ir-p () (!io !try)
   (let ((av (xa-cli-argv-after-dd)))
     (and (pairp av) (equal (car av) "--verify-ir"))))
-
 ;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
 (def- xa-obj-split-lines-loop (s i n cur acc)
   (if (fx>= i n)
@@ -2329,7 +2137,6 @@
          (xa-obj-split-lines-loop s (fx+ i 1) n "" (if (fx> (len cur) 0) (cons cur acc) acc)))
         (t
          (xa-obj-split-lines-loop s (fx+ i 1) n (cat cur (sub s i (fx+ i 1))) acc))))))
-
 ;; Parse all .aln source files listed in paths and concatenate their S-expression forms in order.
 (def xa-obj-read-forms-loop (paths acc) !fs-ro
   (if (null paths)
@@ -2337,7 +2144,6 @@
     (let* ((src (read-file (car paths)))
            (fs (xa-std-parse-lisp src)))
       (xa-obj-read-forms-loop (cdr paths) (xa-rev-prepend fs acc)))))
-
 ;; Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map).
 (def xa-obj-cli-parse (av opts)
   (let ((opts (if (null opts) (map) opts)))
@@ -2407,7 +2213,6 @@
           ((equal a "--mod-cache-comp-fp") (xa-obj-cli-parse (cdr rest) (put opts "mod-cache-comp-fp" (car rest))))
           ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
           (t (xa-dwarf-obj-cli-opt a rest opts)))))))
-
 ;; Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value.
 (def- xa-obj-cli-wasm-pages (raw flag)
   (let ((n (if (or (fx= (len raw) 0) (fx> (len raw) 5) (not (equal (string-find raw ":" 0) -1))) nil
@@ -2415,7 +2220,6 @@
     (if (or (null n) (fx< n 1) (fx> n 65536))
       (error (cat flag " expects a page count from 1 to 65536, got: " raw))
       n)))
-
 ;; Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
 (def- xa-obj-cli-wasm-stack-kib (raw flag)
   (let ((n (if (or (fx= (len raw) 0) (fx> (len raw) 10) (not (equal (string-find raw ":" 0) -1)))
@@ -2424,7 +2228,6 @@
     (if (or (null n) (fx< n 128) (fx> n 16384))
       (error (cat flag " expects a KiB stack size from 128 to 16384, got: " raw))
       n)))
-
 ;; Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 ;; --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
 ;; --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
@@ -2449,7 +2252,6 @@
            (equal k "import-memory"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
       (t (error (cat "xa-compile-air-obj-cli: unknown option: " a))))))
-
 ;; Validate the decimal size and apply the native startup minimum and page rounding.
 (def- xa-obj-main-nursery-bytes (raw)
   (if (null raw)
@@ -2462,7 +2264,6 @@
         (error "--gc-size expects a decimal integer from 0 to 4294967296")
         (let ((bounded (cond ((fx< v 65536) 65536) ((fx> v 1073741824) 1073741824) (t v))))
           (fxand (fx+ bounded 4095) -4096))))))
-
 ;; Target-aware --gc-size nursery for an object's process entry point: xa-obj-main-nursery-bytes, rounded up to the
 ;; 16 KiB page of Apple Silicon (Darwin / iOS arm64) so the nursery ends on a page boundary there (the 1 GiB cap and
 ;; the 4 MiB default are already 16 KiB multiples).
@@ -2471,7 +2272,6 @@
     (if (and (pairp td) (xa-tgt-apple-p td))
       (fxand (fx+ nb 16383) -16384)
       nb)))
-
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 ;; Routes freestanding `*-none` targets directly to `xa-fs-compile-cli` before hosted `--out-obj` checks.
 (def xa-compile-air-obj-cli () (!io !fs !exec !try !jit)
@@ -2479,7 +2279,6 @@
     (if (xa-fs-argv-freestanding-p av)
       (xa-fs-compile-cli av)
       (xa-compile-air-obj-cli-hosted av))))
-
 ;; Return target descriptor td with decoupled tc-r15 enabled (denies !jit via bitwise OR `fxor`; preserves OS name and trailing slots).
 (def xa-tgt-with-tc-r15 (td)
   (if (or (null td) (xa-tgt-tc-r15-p td))
@@ -2487,7 +2286,6 @@
     (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td)
                           (fxor (nth 6 td) (xa-air-cap-bit "jit")) (cons "tc-r15" (nth 7 td)))
       (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
-
 ;; Return target descriptor td with the Win64 Tier-2 leaf opt-in tag on its implementation chain (slot 7), keeping
 ;; every other slot (Section 7.7 of docs/ALIEN-LEAF-CABI-DESIGN.md).
 (def xa-tgt-with-win64-leaf-tier2 (td)
@@ -2496,7 +2294,6 @@
     (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
                           (cons "win64-leaf-tier2" (nth 7 td)))
       (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
-
 ;; Return td with the test-only `"leaf-force-loopraw"` tag on its implementation chain: the leaf drivers then keep any
 ;; loop-raw clone that survives the AIR-level gate (Section 7.9), so live tests execute clones the machine-level choice
 ;; would drop. Set only by the object CLI's harness flag `--leaf-force-loopraw`.
@@ -2506,12 +2303,10 @@
     (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
                           (cons "leaf-force-loopraw" (nth 7 td)))
       (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
-
 ;; Hosted `xa-compile-air-obj-cli` driver body for non-freestanding targets.
 (def- xa-compile-air-obj-cli-hosted (av) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-cli-opts (xa-obj-cli-parse av (xa-obj-cli-hosted-defaults))))
 (def xa-obj-cli-hosted-defaults () (put (put (put (put (map) "target" "x86-64-linux") "caps" "all") "shake" t) "lib-prefix" ""))
-
 ;; Hosted object CLI over a parsed options map (also run by the harness-only Test #12 Apple negative control).
 (def xa-compile-air-obj-cli-opts (opts) (!io !fs !exec !try !jit)
   (let* ((out-obj (get opts "out-obj"))
@@ -2630,14 +2425,12 @@
                  (xa-def-hdr-name (nth 1 f))
                  nil)))
       (xa-umac-std-def-names (cdr forms) (if (and (not (null nm)) (symbolp nm)) (xa-sb-put (str nm) t acc) acc)))))
-
 ;; Reachability roots of a macro scratch module: every function not defined by the embedded stdlib, in order.
 (def- xa-umac-scratch-roots (names stdset acc)
   (if (null names)
     (reverse acc)
     (xa-umac-scratch-roots (cdr names) stdset
       (if (xa-sb-has-p (car names) stdset) acc (cons (car names) acc)))))
-
 ;; The defmacro expander's one-shot scratch sandbox (`xa-macro-scratch-caps`) compiles only what the walker and the
 ;; user macros reach: every non-stdlib function stays a root, plus the variadic `apply` guard and the AIR hook-mask
 ;; roots. The host runtime serves the runtime-to-stdlib hooks (`format-sexp`, `parse-lisp`, ...) from its own copies,
@@ -2657,7 +2450,6 @@
 ;; "fall back to whole-bundle expansion", so every unsupported or unprovable shape raises this one prefixed error.
 (def- xa-mpm-reject (why)
   (error (cat "NOT_PRIVATE_MODULE: " why)))
-
 ;; Split a module body into `(headers . rest)`: `(import ...)` / `(export ...)` clauses and every other form, both in
 ;; source order; a nested `(module ...)` is rejected.
 (def xa-mpm-split-body (body hdrs rest)
@@ -2672,7 +2464,6 @@
          ((or (equal hn "import") (equal hn "export"))
           (xa-mpm-split-body (cdr body) (cons f hdrs) rest))
          (t (xa-mpm-split-body (cdr body) hdrs (cons f rest))))))))
-
 ;; AVL set of the lowercase names of the top-level `(defmacro name ...)` forms of a module body.
 (def xa-mpm-macro-names (forms acc)
   (if (null forms)
@@ -2681,7 +2472,6 @@
       (if (and (equal (xa-mpat-hn f) "defmacro") (pairp (cdr f)) (symbolp (nth 1 f)) (not (null (nth 1 f))))
         (xa-mpm-macro-names (cdr forms) (xa-avl-put (string-downcase (str (nth 1 f))) t acc))
         (xa-mpm-macro-names (cdr forms) acc)))))
-
 ;; Check the symbols of one `(export ...)` clause: `*` or a defined macro name would export a macro (rejected).
 (def- xa-mpm-chk-export-syms (syms mset)
   (cond
@@ -2694,7 +2484,6 @@
          ((and (symbolp s) (not (null s)) (not (null (xa-avl-get (string-downcase (str s)) mset))))
           (xa-mpm-reject (cat "exported defmacro " (string-downcase (str s)))))
          (t (xa-mpm-chk-export-syms (cdr syms) mset)))))))
-
 ;; Validate the header clauses: no export may name a macro and every clause is a proper list naming its target;
 ;; imports are resolved (non-partially) against the supplied macro-free dependency modules.
 (def- xa-mpm-chk-headers (hdrs mset)
@@ -2709,7 +2498,6 @@
            (xa-mpm-chk-headers (cdr hdrs) mset)))
         ((null (pairp (cdr f))) (xa-mpm-reject "malformed (import ...) clause"))
         (t (xa-mpm-chk-headers (cdr hdrs) mset))))))
-
 ;; Exported names of the header `(export ...)` clauses, as an AVL set of lowercase strings.
 (def- xa-mpm-export-set (hdrs acc)
   (if (null hdrs)
@@ -2718,7 +2506,6 @@
       (if (equal (xa-mpat-hn f) "export")
         (xa-mpm-export-set (cdr hdrs) (xa-mpm-put-syms (cdr f) acc))
         (xa-mpm-export-set (cdr hdrs) acc)))))
-
 ;; Add every non-nil symbol of a proper list to an AVL set of lowercase names.
 (def xa-mpm-put-syms (syms acc)
   (if (null (pairp syms))
@@ -2727,14 +2514,12 @@
       (if (and (symbolp (car syms)) (not (null (car syms))))
         (xa-avl-put (string-downcase (str (car syms))) t acc)
         acc))))
-
 ;; AVL set of the lowercase names every top-level def form of `forms` defines.
 (def xa-mpm-def-names (forms acc)
   (if (null forms)
     acc
     (let ((nm (xa-umac-any-def-name (car forms))))
       (xa-mpm-def-names (cdr forms) (if (null nm) acc (xa-avl-put nm t acc))))))
-
 ;; Exported names defined before expansion that are missing afterwards (an exported helper must never be pruned).
 (def- xa-mpm-chk-exports-kept (names before after)
   (cond
@@ -2742,7 +2527,6 @@
     ((and (not (null (xa-avl-get (car names) before))) (null (xa-avl-get (car names) after)))
      (xa-mpm-reject (cat "expansion dropped exported definition " (car names))))
     (t (xa-mpm-chk-exports-kept (cdr names) before after))))
-
 ;; Reject any `(module ...)`, `(import ...)` or `(export ...)` form a macro expansion spliced into the module body.
 (def- xa-mpm-chk-no-decls (forms)
   (if (null forms)
@@ -2751,7 +2535,6 @@
       (if (or (equal hn "module") (equal hn "import") (equal hn "export"))
         (xa-mpm-reject (cat "macro expansion emitted (" (cat hn " ...)")))
         (xa-mpm-chk-no-decls (cdr forms))))))
-
 ;; Pre-expansion checks of an unflattened module body (the `xa-umac-prep-opts` checks minus flattening); returns
 ;; the first free gensym id.
 (def xa-mpm-body-prep (body)
@@ -2760,14 +2543,12 @@
          (_clash (xa-umac-chk-fn-macro-clash body (xa-umac-top-macro-names body nil)))
          (_tmc (xa-tr-chk-macro-collide body nil)))
     (+ (xa-umac-max-mg-loop (list body) 0) 1)))
-
 ;; Post-expansion checks of the expanded module body (no spliced declarations, no internal ops), then dead private
 ;; macro-helper pruning.
 (def xa-mpm-body-post (out0 hset)
   (let* ((_dchk (xa-mpm-chk-no-decls out0))
          (_ichk (xa-check-no-internal-ops-opts out0 nil)))
     (xa-umac-prune-dead-helpers out0 hset)))
-
 ;; Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
 ;; resolve to a supplied module; returns `(start-id . flattened-forms)`.
 (def- xa-mpm-flat-prep (forms)
@@ -2779,13 +2560,11 @@
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (_tmc (xa-tr-chk-macro-collide mforms nil)))
     (cons (+ (xa-umac-max-mg-loop (list mforms) 0) 1) mforms)))
-
 ;; Reference post: strip macro-time helper copies, enforce module privacy, check internal ops, prune dead helpers.
 (def- xa-mpm-flat-post (out0 hset)
   (let* ((out1 (xa-mod-enforce-privs (xa-mh-strip out0)))
          (_ichk (xa-check-no-internal-ops-opts out1 nil)))
     (xa-umac-prune-dead-helpers out1 hset)))
-
 ;; Collect every lowercased symbol name appearing anywhere in `stk` into an AVL set.
 (def xa-mpm-sym-set-loop (stk acc)
   (if (null stk)
@@ -2798,7 +2577,6 @@
         ((pairp x) (xa-mpm-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
         ((vecp x) (xa-mpm-sym-set-loop (xa-umac-push-vec x 0 (len x) rem) acc))
         (t (xa-mpm-sym-set-loop rem acc))))))
-
 ;; Verify every symbol in a Wave >= 1 form list already appeared in `allowed`, is a gensym, is module-qualified, or
 ;; names an unshadowable syntax keyword; reject dynamically synthesized unqualified symbols before Wave >= 1 runs.
 (def xa-mpm-chk-wave-syms-loop (stk allowed)
@@ -2824,7 +2602,6 @@
         ((pairp x) (xa-mpm-chk-wave-syms-loop (cons (car x) (cons (cdr x) rem)) allowed))
         ((vecp x) (xa-mpm-chk-wave-syms-loop (xa-umac-push-vec x 0 (len x) rem) allowed))
         (t (xa-mpm-chk-wave-syms-loop rem allowed))))))
-
 ;; Run the sandboxed macro waves over `forms` (sandbox batches cannot nest in `xa-try`, so the daemon-safe
 ;; `xa-umac-run-pass-try-mpm` guards only the host-side steps and rejects multi-wave dynamic symbol synthesis);
 ;; returns `(forms . hset)` or rejects.
@@ -2834,13 +2611,11 @@
     (if (car res)
       (cdr res)
       (xa-mpm-reject (cat what (cat ": " (if (stringp (cdr res)) (cdr res) (format-sexp (cdr res)))))))))
-
 ;; Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening).
 (def xa-mpm-flatten (forms)
   (let* ((_chk (xa-check-no-internal-ops forms))
          (_nchk (xa-mod-chk-nested-modimp forms)))
     (xa-mod-enforce-privs (xa-expand-modules-if-opt forms nil nil))))
-
 ;; Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),
 ;; or nil when the name carries no gensym.
 (def xa-mpm-mg-span (s)
@@ -2851,13 +2626,11 @@
         (if (and (> j (+ i 5)) (< j (len s)) (equal (char-code-at s j) 95))
           (cons i j)
           nil)))))
-
 ;; Index of the first non-digit byte of `s` at or after `i`.
 (def- xa-mpm-digits-end (s i n)
   (if (and (< i n) (>= (char-code-at s i) 48) (<= (char-code-at s i) 57))
     (xa-mpm-digits-end s (+ i 1) n)
     i))
-
 ;; Flatten an S-expression into canonical tokens (reversed), renumbering gensym ids by first occurrence so two
 ;; expansions that differ only in gensym numbering compare equal; `nid` counts the ids seen so far. Plain symbols
 ;; keep their exact case (tag "s") and renumbered gensyms use their own tag "g" so they never alias a literal name.
@@ -2882,7 +2655,6 @@
         ((pairp x) (xa-mpm-canon-loop (cons (car x) (cons (cdr x) rem)) (cons (cons "p" nil) acc) idmap nid))
         ((vecp x) (xa-mpm-canon-loop (xa-umac-push-vec x 0 (len x) rem) (cons (cons "v" (len x)) acc) idmap nid))
         (t (xa-mpm-canon-loop rem (cons (cons "a" x) acc) idmap nid))))))
-
 ;; Compare two canonical token lists element by element (tag and payload `equal`).
 (def xa-mpm-tokens-eq (as bs)
   (cond
@@ -2891,17 +2663,14 @@
     ((and (equal (car (car as)) (car (car bs))) (equal (cdr (car as)) (cdr (car bs))))
      (xa-mpm-tokens-eq (cdr as) (cdr bs)))
     (t nil)))
-
 ;; True when two form lists are identical up to a consistent renumbering of gensym ids.
 (def xa-mpm-alpha-eq (a b)
   (xa-mpm-tokens-eq (xa-mpm-canon-loop (list a) nil nil 0) (xa-mpm-canon-loop (list b) nil nil 0)))
-
 ;; Unwrap an `xa-try` result vector, turning any failure into a fail-closed `NOT_PRIVATE_MODULE:` rejection.
 (def- xa-mpm-unwrap (what r)
   (if (equal (at r 0) 'ok)
     (at r 1)
     (xa-mpm-reject (cat what (cat ": " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))))))
-
 ;; Validate one module form's shape (proper list, valid module name); `what` names it in the rejection.
 (def- xa-mpm-chk-mod-shape (f what)
   (cond
@@ -2911,7 +2680,6 @@
          (null (xa-mod-valid-name-p (string-downcase (str (nth 1 f))))))
      (xa-mpm-reject (cat "invalid module name in " what)))
     (t t)))
-
 ;; Validate the dependency modules preceding the target: each is a well-formed `(module ...)` with no `defmacro`
 ;; and no nested module, so it expands identically in the reference and the module-preserving pipelines.
 (def- xa-mpm-chk-deps (deps)
@@ -2924,13 +2692,11 @@
                  t))
            (_n (xa-mpm-split-body (cdr (cdr d)) nil nil)))
       (xa-mpm-chk-deps (cdr deps)))))
-
 ;; All but the last element of a non-empty proper list, in order.
 (def- xa-mpm-butlast (xs acc)
   (if (null (cdr xs))
     (reverse acc)
     (xa-mpm-butlast (cdr xs) (cons (car xs) acc))))
-
 ;; Expand only the private `defmacro`s of the last module of `(dep_1 ... dep_k target)` while keeping its
 ;; `(module M (import ...) (export ...) ...)` wrapper, so a library module can be pre-expanded and cached
 ;; independently of its importers. The `dep_i` are macro-free modules the target may import; every import must
