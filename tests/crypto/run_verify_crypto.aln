@@ -19,10 +19,10 @@
 ;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
 ;;;      plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_openssl_fuzz.py`,
-;;;      `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
-;;;      AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.py`, and the RFC 9180 HPKE / X-Wing reference oracle
-;;;      `diff_hpke_xwing.py`) under python3; fails
+;;;   5. All 9 OpenSSL 3.5+ differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_openssl_fuzz.py`,
+;;;      `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_noise_pq_openssl.py`,
+;;;      `diff_webauth_jwks_openssl.py`, the RFC 8452 AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.py`, and
+;;;      the RFC 9180 HPKE / X-Wing reference oracle `diff_hpke_xwing.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
 ;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`)
 ;;;      and the machine-code audit of every hand-emitted leaf (`alien-ir-verify --ct-leaf` via
@@ -82,14 +82,15 @@
         "bench/verify/crypto/TlsSansIoExtracted.lean"
         "bench/verify/crypto/TlsSansIoExtractedProof.lean"))
 
-;; All 8 required OpenSSL differential drivers under tests/crypto/.
+;; All 9 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
   (list "diff_aes_gcm_any_iv_openssl.py" "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py"
-        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
+        "diff_noise_pq_openssl.py" "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py"
+        "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
-  (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
+  (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "noise_pq_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
         "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "crypto_builtin_guard_test.aln" "secret_slot_residue_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
         "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln" "crypto_stack_guard_test.aln"))
@@ -404,6 +405,7 @@
     ((equal name "diff_aes_gcm_any_iv_openssl.py") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
     ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
     ((equal name "diff_slhdsa_openssl.py") "ALL_SLHDSA_OPENSSL_DIFF_OK")
+    ((equal name "diff_noise_pq_openssl.py") "NOISE_PQ_DIFF_OK")
     (t "")))
 
 ;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
