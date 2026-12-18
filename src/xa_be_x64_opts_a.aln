@@ -1801,7 +1801,6 @@
             (t (xa-be-x64-fcmp-br-opt r1 (cons i0 acc)))))
         (xa-be-x64-fcmp-br-opt r1 (cons i0 acc))))))
 
-;; Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
 ;; Single-pass zero-alloc prescan fusing `xs-scalar-ir-p` (bits 4=scalar-xmm, 8=wide-simd) and `xs-post-mask` (bits 1=fcmp-br, 2=dep-break).
 (def- xa-be-x64-xs-prescan (xs (m i64) check-scalar-p) -> i64
   (if (null xs) m
@@ -1818,6 +1817,7 @@
                    (else m2)))))
       (xa-be-x64-xs-prescan r1 m3 check-scalar-p))))
 
+;; Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
 ;; store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
 ;; liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
 ;; low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).

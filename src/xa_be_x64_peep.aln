@@ -2440,25 +2440,27 @@
         (xa-be-x64-hb-ends-term-p (cdr xs) op (if (pairp (cdr ins)) (nth 1 ins) nil))))))
 
 (def- xa-be-x64-pp-r2-hdr-bounce-loop (ir no-mv-ret-p unref-ok-p done-m (rem i64) sc)
-  (if (or (fx<= rem 0) (null ir)) ir
-    (if (and (not (null sc)) (not (fx= (fxand (nth 4 sc) 17) 17))) ir
-      (let* ((lt-m (if (null sc) (xa-be-x64-pp-lbl-tails ir (map)) (nth 0 sc)))
-             (ref-m (if (and (not (null sc)) (not (null (nth 1 sc)))) (nth 1 sc) (xa-be-x64-pp-ref-lbls ir (map))))
-             (ind-m (if (and (not (null sc)) (not (nth 5 sc))) (map) (xa-be-x64-hb-ind-lbls ir (map))))
-             (hit (xa-be-x64-hb-find ir ir 0 lt-m ref-m ind-m done-m no-mv-ret-p unref-ok-p)))
-        (if (null hit) ir
-          (let* ((lbl (nth 0 hit)) (d (nth 1 hit)) (s (nth 2 hit)) (rev-p (nth 3 hit))
-                 (lbl-in (cat ".L" (str lbl) "_r15hb")))
-            (if (has lt-m lbl-in)
-              (xa-be-x64-pp-r2-hdr-bounce-loop ir no-mv-ret-p unref-ok-p (put done-m lbl t) (fx- rem 1) sc)
-              (let ((pr (xa-be-x64-hb-rw-p (reverse rev-p) d s lbl 0 lt-m no-mv-ret-p nil nil)))
-                (if (or (null pr) (and (pairp (cdr pr)) (not (xa-be-x64-hb-ends-term-p ir -1 nil))))
-                  (xa-be-x64-pp-r2-hdr-bounce-loop ir no-mv-ret-p unref-ok-p (put done-m lbl t) (fx- rem 1) sc)
-                  (let* ((ir1 (xa-be-x64-hb-rw-hdr ir lbl lbl-in d s (xa-list-len rev-p) (car pr) nil))
-                         (ir1b (if (null (cdr pr)) ir1 (xa-append-fast ir1 (cdr pr))))
-                         (lt1 (xa-be-x64-pp-lbl-tails ir1b (map)))
-                         (ir2 (xa-be-x64-hb-rw-bounces ir1b d s lbl lbl-in lt1 no-mv-ret-p nil)))
-                    (xa-be-x64-pp-r2-hdr-bounce-loop ir2 no-mv-ret-p unref-ok-p (put (put done-m lbl t) lbl-in t) (fx- rem 1) nil)))))))))))
+  (cond
+    ((or (fx<= rem 0) (null ir)) ir)
+    ((and (not (null sc)) (not (fx= (fxand (nth 4 sc) 17) 17))) ir)
+    (t
+     (let* ((lt-m (if (null sc) (xa-be-x64-pp-lbl-tails ir (map)) (nth 0 sc)))
+            (ref-m (if (and (not (null sc)) (not (null (nth 1 sc)))) (nth 1 sc) (xa-be-x64-pp-ref-lbls ir (map))))
+            (ind-m (if (and (not (null sc)) (not (nth 5 sc))) (map) (xa-be-x64-hb-ind-lbls ir (map))))
+            (hit (xa-be-x64-hb-find ir ir 0 lt-m ref-m ind-m done-m no-mv-ret-p unref-ok-p)))
+       (if (null hit) ir
+         (let* ((lbl (nth 0 hit)) (d (nth 1 hit)) (s (nth 2 hit)) (rev-p (nth 3 hit))
+                (lbl-in (cat ".L" (str lbl) "_r15hb")))
+           (if (has lt-m lbl-in)
+             (xa-be-x64-pp-r2-hdr-bounce-loop ir no-mv-ret-p unref-ok-p (put done-m lbl t) (fx- rem 1) sc)
+             (let ((pr (xa-be-x64-hb-rw-p (reverse rev-p) d s lbl 0 lt-m no-mv-ret-p nil nil)))
+               (if (or (null pr) (and (pairp (cdr pr)) (not (xa-be-x64-hb-ends-term-p ir -1 nil))))
+                 (xa-be-x64-pp-r2-hdr-bounce-loop ir no-mv-ret-p unref-ok-p (put done-m lbl t) (fx- rem 1) sc)
+                 (let* ((ir1 (xa-be-x64-hb-rw-hdr ir lbl lbl-in d s (xa-list-len rev-p) (car pr) nil))
+                        (ir1b (if (null (cdr pr)) ir1 (xa-append-fast ir1 (cdr pr))))
+                        (lt1 (xa-be-x64-pp-lbl-tails ir1b (map)))
+                        (ir2 (xa-be-x64-hb-rw-bounces ir1b d s lbl lbl-in lt1 no-mv-ret-p nil)))
+                   (xa-be-x64-pp-r2-hdr-bounce-loop ir2 no-mv-ret-p unref-ok-p (put (put done-m lbl t) lbl-in t) (fx- rem 1) nil)))))))))))
 
 ;; Fold `(1 tmp x) (34 tmp k) (23 x tmp)` (`k in 4..16`) into 1-insn `(77 x x (2^k+1))` when `tmp` and post-add flags are dead.
 (def- xa-be-x64-pp-try-mul2k1 (ins r1 lt-m no-mv-ret-p)
