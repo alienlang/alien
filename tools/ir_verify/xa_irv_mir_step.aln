@@ -748,7 +748,7 @@
                                  (not (fx= (fxand r12b (xav-bitm (xav-i1 ins))) 0))))
                         (fxor b0 (xav-bitm (xav-i1 ins))))
                        (t b0)))))
-             (aux0 (if (fx= wmask 0) aux (xav-amir-step-aux ins prev-ins prev-aux st wmask)))
+             (aux0 (if (fx= wmask 0) aux (xav-amir-step-aux ins prev-ins prev-aux st wmask (xav-rt-raw-s-p rt-tbls))))
              (aux1 (if (and (fx= op 2) framed (not (eq rslots 0))) (xav-amir-fx-slot-load aux0 ins rsp framed rslots fpm) aux0))
              (fpm1 (xav-amir-link-taint-fpm
                      (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm fpm-bare l2b rmask wmask code-lbls nhr-cs3)
@@ -2342,7 +2342,7 @@
 ;; with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
 ;; Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) and `25` (`rmv-ex`)
-;; on a 27-slot vec `rt-tbls` (slot 22 = `fn-fxret`, slot 23 = `rmv-vm`, slot 24 = `rmv-ex-map`, slot 26 = `fn-fxpar`).
+;; on a 28-slot vec `rt-tbls` (slot 22 = `fn-fxret`, 23 = `rmv-vm`, 24 = `rmv-ex-map`, 26 = `fn-fxpar`, 27 = `raw-s-p`).
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil))
          (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
@@ -2361,13 +2361,13 @@
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4)
            mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
            (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14)
-           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp)
+           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp (xav-rt-tbl rt-tbls 26 nil))
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map))
            (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr (xav-rt-tbl rt-tbls 6 nil)
            (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil)
            (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil) (xav-rt-tbl rt-tbls 12 nil)
            mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil)
-           in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp))))
+           in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp (xav-rt-tbl rt-tbls 26 nil)))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2637,7 +2637,8 @@
                                          (xav-t2-in-bytes-map (nth 4 form) lmod (map))
                                          (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret
                                          (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod)
-                                         (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) fn-fxpar)))
+                                         (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) fn-fxpar
+                                         (and (not (null mir-fns)) (null dup-err) (null b-err) (xav-amir-raw-alien-s-dump-p mode hmod lmod mir-fns llmaps fn-entries code-lbls rt-tbls)))))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))

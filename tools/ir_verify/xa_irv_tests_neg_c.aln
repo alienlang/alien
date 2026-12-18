@@ -1806,9 +1806,80 @@
       (list 22 12 11) (list 5 "b" 20) (list 7 10) (list 0 20) (list 22 13 11) (list 5 "ae" 30) (list 7 10) (list 0 30)
       (list 1 12 11) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
 
+;; Expected rejection reasons for `xav-air-neg-raw-s-cases` (R2-03 in raw `[x64-alien-s MIR]`, tagged MIR, and spoofed dumps).
+(def- xav-air-neg-expected-raw-s () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-x64-raw-s-ret-r12"
+      "xfn_s_r12@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-ret-r13"
+      "xfn_s_r13@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-ret-masked-retaddr"
+      "xfn_s_ra@8: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-ret-frame-ptr"
+      "xfn_s_fp@7: frame pointer passed in rax to <return>")
+    (cons "air-mir-neg-x64-raw-s-ret-code-ptr"
+      "xfn_s_cp@2: rip-relative label address passed in rax to <return>")
+    (cons "air-mir-neg-x64-raw-s-call-r12"
+      "xfn_s_drv@6: address-derived or raw allocation pointer in rdi passed to xfn_s_sink")
+    (cons "air-mir-neg-x64-tagged-sub1-ret"
+      "xfn_t_sub1@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-tagged-addm2-ret"
+      "xfn_t_addm2@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-hmod"
+      "xfn_sp_h@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-lmod"
+      "xfn_sp_l@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-ngc"
+      "xfn_sp_ngc@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-pushi"
+      "xfn_sp_pi@8: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op47"
+      "xfn_sp_47@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op59"
+      "xfn_sp_59@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op70"
+      "xfn_sp_70@3: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op71"
+      "xfn_sp_71@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op150"
+      "xfn_sp_150@3: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-op180"
+      "xfn_sp_180@3: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-jcc-rt"
+      "xfn_sp_j5@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-jccfar-rt"
+      "xfn_sp_j6@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-call-rt"
+      "xfn_sp_rt@9: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-lea-ext"
+      "xfn_sp_ex@3: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-lea-xstr"
+      "xfn_sp_15@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-rrip-val"
+      "xfn_sp_16@3: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-fn2"
+      "xfn_sp_f1@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-rrip-then-gs"
+      "xfn_sp_b39@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-jcc-then-gs"
+      "xfn_sp_b41@6: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-call-oob-val"
+      "xfn_sp_b27@12: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-jmp-rt"
+      "xfn_sp_b43@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-spoof-jmps-rt"
+      "xfn_sp_b44@4: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-mode-x64"
+      "xfn_sp_d8@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-mode-alien-sx"
+      "xfn_sp_d9@2: address-derived or raw allocation pointer in rax passed to <return>")
+    (cons "air-mir-neg-x64-raw-s-bad-pushi"
+      "xfn_sp_e3@1: invalid push-i imm32")))
+
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
 (def xav-air-neg-expected-soundness () -> xai-str-pair-list
-  (list
+  (append
+    (list
     (cons "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-rep-movsq-rdi-root" "xfn_snd_02@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-syscall-rcx-root" "xfn_snd_03@8: local code label escapes register file outside h.catch.enter handler slot")
@@ -1926,7 +1997,8 @@
     (cons "air-mir-neg-x64-fxret-u-sibling-direct-call"
       "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-x64-raw-mv-ret-rdx-raw-val"
-      "xfn_f_rmv_vr@3: R1 violation: raw/uninit value in raw-mv val return reg rdx at ret")))
+      "xfn_f_rmv_vr@3: R1 violation: raw/uninit value in raw-mv val return reg rdx at ret"))
+    (xav-air-neg-expected-raw-s)))
 
 ;; Negative x86-64 MIR cases sealing FP-only raw-mv GC slots and non-direct raw-mv entry/address-taking bypasses.
 (def- xav-air-neg-rmv-cases () -> list
@@ -2393,9 +2465,172 @@
              (tier2-v1 (sig (params val) (rets val) legacy)
                (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
 
+;; Direct unit check that linked `--image` mode (`xav-make-rt-tables-image`) never enables raw `[x64-alien-s MIR]` untag suppression.
+(def- xav-x64-raw-s-image-unit-ok-p () -> bool
+  (bind (ok msg _af _mf _mi)
+    (xav-verify-air-form-rt
+      '(xa-air-mir-dump "x64-alien-s" nil nil (("xfn_s_img" 0 0 t ((0 "xfn_s_img") (14 0 7 -5) (21)))))
+      (xav-make-rt-tables-image))
+    (and (not ok) (xav-str-contains-p msg "xfn_s_img@2: address-derived or raw allocation pointer in rax passed to <return>"))))
+
+;; Positive fixtures for heap-free raw `[x64-alien-s MIR]` integer arithmetic (`sub`/`add`/`lea -1|-2|-5` without false `aux.untag`).
+(def- xav-pol-pos-raw-s-cases () -> list
+  (append
+    (if (xav-x64-raw-s-image-unit-ok-p)
+      nil
+      (list (list "raw-s-image-unit-guard" nil
+              '(xa-air-mir-dump "v1pol" nil nil (("xfn_s_img_fail" 0 0 t ((0 "xfn_s_img_fail") (14 0 7 -5) (21))))))))
+    (list
+      ;; Exact AlienFS S2 `os_acc_fs_allowed_s2` pattern: load u64, `sub rax, 1`, `or rax, rsi`, branch on `ne`, zero-reuse `ret`.
+      (list "raw-s-pos-os-acc-sub1-or-zero-ret" t
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_acc" 0 0 t
+             ((0 "xfn_s_acc") (2 0 7 0) (12 0 1) (25 0 6) (5 "ne" 1) (21) (0 1) (163 0 0) (21))))))
+      ;; Direct raw integer returns across ops 11/12/14 (`-1/-2/-5`), `push-i 0`, `rt_prim_oob`, `rt_div_zero`, local string label,
+      ;; intra-dump callee, raw CPU flag `mov-rrip`, and verified jump-table `lea-rip`.
+      (list "raw-s-pos-ops-11-12-14-and-guards" t
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_hlp" 0 0 t ((0 "xfn_s_hlp") (11 0 -2) (21)))
+            ("xfn_s_a1" 0 0 t ((0 "xfn_s_a1") (18 5) (1 5 4) (20 0) (12 4 8) (28 6 6) (5 "e" ".L_ok")
+                               (9 "rt_prim_oob") (0 ".L_ok") (16 11 "rt_has_avx2_fma") (9 "xfn_s_hlp")
+                               (12 0 5) (1 4 5) (19 5) (21)))
+            ("xfn_s_a2" 0 0 t ((0 "xfn_s_a2") (28 6 6) (5 "e" 1) (9 "rt_div_zero") (0 1) (14 0 7 -5) (21)))
+            ("xfn_s_jt" 0 0 t
+             ((0 "xfn_s_jt") (10 7 2) (5 "ae" ".L_def") (15 11 "xjtbl_s1") (44 11 11 7) (60 11)
+              (0 ".L_def") (15 11 "xfn_s_hlp") (15 11 9) (15 11 ".L_c") (0 ".L_arm") (12 0 2) (21)
+              (0 9) (0 ".L_c") (9 "rt_prim_oob"))
+             (("xjtbl_s1" ".L_arm" ".L_def"))))))
+      ;; Framed `0x5A5A5A__` no-heap-regs header (`push-i 1515870806`) stays admitted in raw `[x64-alien-s MIR]`.
+      (list "raw-s-pos-nhr-pushi-hdr" t
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_nhr" 0 64 t
+             ((0 "xfn_s_nhr") (18 5) (1 5 4) (20 1515870806) (12 4 56)
+              (3 5 -16 3) (3 5 -24 14) (3 5 -32 15) (3 5 -40 12) (3 5 -48 13)
+              (12 0 1)
+              (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (2 12 5 -40) (2 13 5 -48) (1 4 5) (19 5) (21))))))
+      ;; Two-function dump where function 1 takes a local-label `lea-rip` absent from function 2 (pins `llmaps` pairing).
+      (list "raw-s-pos-llmap-fn1-local-lea" t
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_ll1" 0 0 t
+             ((0 "xfn_s_ll1") (15 11 ".L_f1") (14 0 7 -5) (21) (0 ".L_f1") (9 "rt_prim_oob")))
+            ("xfn_s_ll2" 0 0 t
+             ((0 "xfn_s_ll2") (4 0 0) (21)))))))))
+
+;; Negative R2-03 security fixtures inside raw `[x64-alien-s MIR]`, tagged MIR, and spoofed `"x64-alien-s"` dumps.
+(def- xav-air-neg-raw-s-cases () -> list
+  (let ((ok-air '(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (ret x))))))
+    (list
+      ;; Real R2-03 violations inside genuine heap-free `[x64-alien-s MIR]` MUST still fail closed!
+      (cons "air-mir-neg-x64-raw-s-ret-r12"
+        '(xa-air-mir-dump "x64-alien-s" nil nil (("xfn_s_r12" 0 0 t ((0 "xfn_s_r12") (1 0 12) (21))))))
+      (cons "air-mir-neg-x64-raw-s-ret-r13"
+        '(xa-air-mir-dump "x64-alien-s" nil nil (("xfn_s_r13" 0 0 t ((0 "xfn_s_r13") (1 0 13) (21))))))
+      (cons "air-mir-neg-x64-raw-s-ret-masked-retaddr"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_ra" 0 0 t ((0 "xfn_s_ra") (18 5) (1 5 4) (20 0) (2 0 5 8) (31 0 -8) (1 4 5) (19 5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-ret-frame-ptr"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_fp" 0 0 t ((0 "xfn_s_fp") (18 5) (1 5 4) (20 0) (14 0 5 -16) (1 4 5) (19 5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-ret-code-ptr"
+        '(xa-air-mir-dump "x64-alien-s" nil nil (("xfn_s_cp" 0 0 t ((0 "xfn_s_cp") (15 0 "xfn_s_cp") (21))))))
+      (cons "air-mir-neg-x64-raw-s-call-r12"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_s_sink" 0 0 t ((0 "xfn_s_sink") (1 0 7) (21)))
+            ("xfn_s_drv" 0 32 t ((0 "xfn_s_drv") (18 5) (1 5 4) (20 0) (12 4 8) (1 7 12) (9 "xfn_s_sink")
+                                 (1 4 5) (19 5) (21))))))
+      ;; Tagged MIR MUST still reject untagging `sub rax, 1` and `add rax, -2` at `<return>`.
+      (cons "air-mir-neg-x64-tagged-sub1-ret"
+        '(xa-air-mir-dump "neg" nil nil (("xfn_t_sub1" 0 0 t ((0 "xfn_t_sub1") (12 0 1) (21))))))
+      (cons "air-mir-neg-x64-tagged-addm2-ret"
+        '(xa-air-mir-dump "neg" nil nil (("xfn_t_addm2" 0 0 t ((0 "xfn_t_addm2") (11 0 -2) (21))))))
+      ;; Spoofed `"x64-alien-s"` dumps with any tagged/AIR/GC/TC/static-obj/non-trap/external feature MUST keep `aux.untag` active!
+      (cons "air-mir-neg-x64-raw-s-spoof-hmod"
+        (list 'xa-air-mir-dump "x64-alien-s" ok-air nil '(("xfn_sp_h" 0 0 t ((0 "xfn_sp_h") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-lmod"
+        (list 'xa-air-mir-dump "x64-alien-s" nil ok-air '(("xfn_sp_l" 0 0 t ((0 "xfn_sp_l") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-ngc"
+        '(xa-air-mir-dump "x64-alien-s" nil nil (("xfn_sp_ngc" 1 0 t ((0 "xfn_sp_ngc") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-pushi"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_pi" 0 32 t ((0 "xfn_sp_pi") (18 5) (1 5 4) (20 1) (20 7) (14 0 7 -5) (1 4 5) (19 5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-op47"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_47" 0 0 t ((0 "xfn_sp_47") (14 0 7 -5) (21) (47 "xfn_sp_47"))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-op59"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_59" 0 0 t ((0 "xfn_sp_59") (14 0 7 -5) (21)))
+            ("xfn_sp_59_h" 0 32 t
+             ((0 "xfn_sp_59_h") (18 5) (1 5 4) (20 0) (12 4 8) (15 11 "xfn_sp_59") (4 7 0) (59 11)
+              (1 4 5) (19 5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-op70"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_70" 0 0 t ((0 "xfn_sp_70") (70 11 504) (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-op71"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_71" 0 0 t ((0 "xfn_sp_71") (4 11 0) (71 216 11) (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-op150"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_150" 0 0 t ((0 "xfn_sp_150") (150 224 0) (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-op180"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_180" 0 0 t ((0 "xfn_sp_180") (180 0 "xstr_1") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-jcc-rt"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_j5" 0 0 t ((0 "xfn_sp_j5") (28 6 6) (5 "e" "rt_sb_stack_err") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-jccfar-rt"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_j6" 0 0 t ((0 "xfn_sp_j6") (28 6 6) (6 "e" "rt_sb_stack_err") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-call-rt"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_rt" 0 32 t ((0 "xfn_sp_rt") (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_b_not")
+                                 (14 0 0 -5) (1 4 5) (19 5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-lea-ext"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_ex" 0 0 t ((0 "xfn_sp_ex") (15 11 "xfn:ext_s") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-lea-xstr"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_15" 0 0 t ((0 "xfn_sp_15") (15 11 "xstr_1") (11 11 2) (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-rrip-val"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_16" 0 0 t ((0 "xfn_sp_16") (16 11 "rt_val_t") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-fn2"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_f1" 0 0 t ((0 "xfn_sp_f1") (14 0 7 -5) (21)))
+            ("xfn_sp_f2" 0 0 t ((0 "xfn_sp_f2") (70 11 504) (4 0 0) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-rrip-then-gs"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_b39" 0 0 t
+             ((0 "xfn_sp_b39") (16 11 "rt_has_avx2_fma") (70 11 504) (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-jcc-then-gs"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_b41" 0 0 t
+             ((0 "xfn_sp_b41") (28 6 6) (5 "e" ".L_t") (0 ".L_t") (70 11 504) (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-call-oob-val"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_b27" 0 32 t
+             ((0 "xfn_sp_b27") (18 5) (1 5 4) (20 0) (12 4 8) (28 6 6) (5 "e" ".L_ok")
+              (9 "rt_prim_oob_val") (0 ".L_ok") (14 0 7 -5) (1 4 5) (19 5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-jmp-rt"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_b43" 0 0 t
+             ((0 "xfn_sp_b43") (28 6 6) (5 "e" ".L_j") (14 0 7 -5) (21) (0 ".L_j") (7 "rt_b_not"))))))
+      (cons "air-mir-neg-x64-raw-s-spoof-jmps-rt"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_b44" 0 0 t
+             ((0 "xfn_sp_b44") (28 6 6) (5 "e" ".L_j") (14 0 7 -5) (21) (0 ".L_j") (8 "rt_b_not"))))))
+      (cons "air-mir-neg-x64-mode-x64"
+        '(xa-air-mir-dump "x64" nil nil
+           (("xfn_sp_d8" 0 0 t ((0 "xfn_sp_d8") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-mode-alien-sx"
+        '(xa-air-mir-dump "x64-alien-sx" nil nil
+           (("xfn_sp_d9" 0 0 t ((0 "xfn_sp_d9") (14 0 7 -5) (21))))))
+      (cons "air-mir-neg-x64-raw-s-bad-pushi"
+        '(xa-air-mir-dump "x64-alien-s" nil nil
+           (("xfn_sp_e3" 0 0 t ((0 "xfn_sp_e3") (20 (1)) (21)))))))))
+
 ;; Positive x86-64 controls pairing exact-key `$u` sibling calls, legacy `xclo_lam_t_0`, and exact `fn-fxret`/`rmv-vm` lookups.
 (def xav-pol-pos-t2-rmv-ctrl-cases () -> list
-  (append
+  (append (xav-pol-pos-raw-s-cases) (append
     (list
       ;; Exact-key control: calling `xfn_f_rmv_u` preserves `rdx` (`mv-min=2`), while calling legacy `xfn_f_rmv_u$u` and keeping `rax` verifies.
       (list "t2-pos-x64-raw-mv-legacy-u-sibling-ctrl" nil
@@ -2445,7 +2680,7 @@
              (ev 1 (air-fn "caller")
                (tier2-v1 (sig (params val) (rets val) legacy)
                  (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))))
-    (xav-pol-pos-fxret-u-ctrl-cases)))
+    (xav-pol-pos-fxret-u-ctrl-cases))))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
@@ -2471,4 +2706,4 @@
       (xav-air-neg-group-51) (xav-air-neg-u64-cases) (xav-air-neg-soundness-cases)
       (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases) (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
-      (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases)) nil))
+      (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-raw-s-cases)) nil))
