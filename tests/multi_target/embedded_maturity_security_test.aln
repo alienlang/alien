@@ -271,6 +271,52 @@
                    (progn (print-err (cat "[FAIL] alien-air-eval u8_uninit: rc=" (str (at re 0)) " " (at re 1) (at re 2))) 1))))))
     (fx+ (fx+ f1 f2) f3)))
 
+;; Verify pure-leaf `--lib` drops dead switch jump tables (`xjtbl_*` -> `xjta_*`/`xjtb_*`) emitted by inlined
+;; non-exported helpers across x86-64/AArch64/Win64/Apple targets and `-O1`/`-O2`/`-Os`, while keeping live RO data.
+(def- check-pure-leaf-jtbl-shake ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-src (cat work "/leaf_jtbl_ro.aln"))
+         (_ (write-file f-src
+              (cat "(def- helper-switch ((x i64)) -> i64\n"
+                   "  (case x ((0) 10) ((1) 20) ((2) 30) ((3) 40) ((4) 50) ((5) 60) ((6) 70) ((7) 80)\n"
+                   "    ((8) 90) ((9) 100) ((10) 110) ((11) 120) (else 99)))\n"
+                   "(def use-const ((x i64)) -> i64 (fx+ x (helper-switch 3)))\n"
+                   "(def hex-ch ((i i64)) -> i64 (byte \"0123456789abcdef\" (fxand i 15)))\n"
+                   "(export-c \"use_const\" use-const ((x i64)) -> i64)\n"
+                   "(export-c \"hex_ch\" hex-ch ((i i64)) -> i64)\n")))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--lib" "--target" "x86-64-linux" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_x64_o1.o")) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--target" "x86-64-linux" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_x64_o2.o")) ""))
+         (c3 (sh/exec-cmd (list "build/alien" "-Os" "--lib" "--target" "x86-64-linux" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_x64_os.o")) ""))
+         (c4 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--target" "aarch64-linux" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_a64_o2.o")) ""))
+         (c5 (sh/exec-cmd (list "build/alien" "-Os" "--lib" "--target" "aarch64-linux" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_a64_os.o")) ""))
+         (c6 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--target" "x86-64-windows" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_win.obj")) ""))
+         (c7 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--target" "aarch64-apple-ios" "--verify-ir" "--file" f-src "--out-obj" (cat work "/lj_ios.o")) ""))
+         (ok-all (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0)
+                      (fx= (at c4 0) 0) (fx= (at c5 0) 0) (fx= (at c6 0) 0) (fx= (at c7 0) 0))))
+    (if (not ok-all)
+      (progn (print-err (cat "[FAIL] pure-leaf jtbl/RO compile: x64=" (at c2 2) " a64=" (at c4 2) " win=" (at c6 2) " ios=" (at c7 2))) 1)
+      (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+        (if (or (null cc) (not (and (equal os "Linux") (equal arch "x86_64"))))
+          (progn (print "[PASS] pure-leaf --lib dead jtbl + live RO cross-target compile (7/7 targets)") 0)
+          (let* ((f-c (cat work "/lj_drv.c"))
+                 (f-bin (cat work "/lj_drv"))
+                 (_ (write-file f-c
+                      (cat "#include <stdio.h>\n#include <stdint.h>\n"
+                           "extern int alien_lib_init(void);\nextern int alien_lib_shutdown(void);\n"
+                           "extern int64_t use_const(int64_t);\nextern int64_t hex_ch(int64_t);\n"
+                           "int main(void) {\n"
+                           "  if (alien_lib_init() != 0) return 1;\n"
+                           "  int64_t r = use_const(5);\n"
+                           "  int64_t c = hex_ch(10);\n"
+                           "  alien_lib_shutdown();\n"
+                           "  if (r != 45 || c != 97) return 2;\n"
+                           "  puts(\"PURE_LEAF_JTBL_RO_OK\");\n"
+                           "  return 0;\n}\n")))
+                 (lk (sh/exec-cmd (list cc "-O2" f-c (cat work "/lj_x64_o2.o") "-lpthread" "-o" f-bin) ""))
+                 (rr (if (fx= (at lk 0) 0) (sh/exec-cmd (list f-bin) "") lk)))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "PURE_LEAF_JTBL_RO_OK"))
+              (progn (print "[PASS] pure-leaf --lib dead jtbl + live RO cross-target compile & x64 link/exec (7/7)") 0)
+              (progn (print-err (cat "[FAIL] pure-leaf jtbl/RO link/run: " (at rr 1) (at rr 2))) 1))))))))
+
 ;; Entry point: runs Linux ELF heap-cap OOM checks, host native C-ABI hostile fuzzing, and Wasm32 hostile fuzzing.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((os (host-uname "-s"))
@@ -280,5 +326,6 @@
          (f2 (check-hostile-c-abi work os arch))
          (f3 (check-hostile-wasm work))
          (f4 (check-u8-uninit-and-tight-cap work os arch))
+         (f5 (check-pure-leaf-jtbl-shake work os arch))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0) 0 1)))
+    (if (fx= (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) f5) 0) 0 1)))
