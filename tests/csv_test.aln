@@ -241,6 +241,17 @@
             (let (((sb !strbuf) (strbuf-push-str! (strbuf-new 67108864) big)))
               (err-has (csv/csv-flat-format-finish ft o sb) "max-bytes")))))))
 
+;; Setting max-cells to 4999999 (one below default ceiling 5000000) must reject a 5,000,000-cell flat table.
+(def- hard-flat-cell-cap ((o csv/CsvOpts)) -> bool
+  (match (csv/csv-parse-flat-opts (repeat-csv-fixture (cat (repeat-csv-fixture "," 3999) "\n") 1250) o)
+    ((res/Err _) nil)
+    ((res/Ok ft)
+     (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cells o 4999999) (strbuf-new 64))
+                 (res/Err "csv: output exceeds max-cells"))
+          (match (csv/csv-flat-format-finish ft o (strbuf-new 64))
+            ((res/Err _) nil)
+            ((res/Ok out) (fx= (len out) 5000000)))))))
+
 ;; Exercise real allocation ceilings separately from the small cross-target fixtures.
 (def main-caps () -> str
   (let* ((o (csv/csvopts-with-crlf (csv/default-csv-opts) nil))
@@ -253,6 +264,7 @@
       ((not (hard-count-limits o)) "FAIL: hard row/cell caps")
       ((not (err-has (csv/csv-parse-opts (repeat-csv-fixture "x" 1048577) o) "max-field-bytes")) "FAIL: hard field cap")
       ((not (hard-finish-caps o)) "FAIL: hard finish strbuf 64 MiB cap")
+      ((not (hard-flat-cell-cap o)) "FAIL: hard flat max-cells ceiling-1")
       (t "CSV_CAPS_OK"))))
 
 ;; Covers direct strbuf table serialization preserving any caller prefix.
@@ -510,6 +522,172 @@
                    ((res/Ok st) (and (fx= (csv/csvstats-count st) 80)
                                      (match (csv/csvstats-min st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) -79)) (_ nil)))))))))))
 
+;; Verifies csv-flat-format-finish enforces max-cols, max-cells, max-field-bytes, strict-cols, and max-bytes in exact row order.
+(def- flat-format-limit-tests ((o csv/CsvOpts)) -> bool
+  (let ((lf (csv/csvopts-with-crlf o nil))
+        (bom (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 239) 187) 191))))
+    (and
+      (match (csv/csv-parse-flat-opts "a,b,c\n1,hello,3\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and
+           (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cols lf 3) (strbuf-new 32)))
+           (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cols lf 2) (strbuf-new 32))
+                  (res/Err "csv: row exceeds max-cols"))
+           (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cells lf 6) (strbuf-new 32)))
+           (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cells lf 5) (strbuf-new 32))
+                  (res/Err "csv: output exceeds max-cells"))
+           (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 5) (strbuf-new 32)))
+           (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 4) (strbuf-new 32))
+                  (res/Err "csv: field exceeds max-field-bytes"))
+           (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-strict-cols lf t) (strbuf-new 32)))
+           ;; Precedence: max-cols before max-cells before max-field-bytes
+           (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes (csv/csvopts-with-max-cells (csv/csvopts-with-max-cols lf 2) 2) 1) (strbuf-new 32))
+                  (res/Err "csv: row exceeds max-cols"))
+           (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes (csv/csvopts-with-max-cells lf 5) 1) (strbuf-new 32))
+                  (res/Err "csv: output exceeds max-cells")))))
+      (match (csv/csv-parse-flat-opts ",\n,\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft) (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 0) (strbuf-new 16)))))
+      ;; Non-strict ragged rows remain Ok under custom limits; strict-cols catches nonrectangular rows.
+      (match (csv/csv-parse-flat-opts "a,b\n1\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (res/ok-p (csv/csv-flat-format-finish ft lf (strbuf-new 16)))
+              (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cols lf 3) (strbuf-new 16)))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-strict-cols lf t) (strbuf-new 16))
+                     (res/Err "csv: nonrectangular rows"))
+              ;; Row 0 max-bytes overflow beats row 1 strict-cols; row 1 strict-cols beats row 1 max-bytes.
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-strict-cols lf t) 3) (strbuf-new 16))
+                     (res/Err "csv: output exceeds max-bytes"))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-strict-cols lf t) 4) (strbuf-new 16))
+                     (res/Err "csv: nonrectangular rows")))))
+      ;; Precedence in same row: nonrectangular before max-field-bytes; max-cells before nonrectangular.
+      (match (csv/csv-parse-flat-opts "a,b\nccccc\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes (csv/csvopts-with-strict-cols lf t) 4) (strbuf-new 16))
+                (res/Err "csv: nonrectangular rows"))))
+      (match (csv/csv-parse-flat-opts "a,b\n1,2,3\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cells (csv/csvopts-with-strict-cols lf t) 4) (strbuf-new 16))
+                (res/Err "csv: output exceeds max-cells"))))
+      ;; Row-interleaved max-bytes parity: earlier row/cell max-bytes beats later row/cell limits, same-cell field-bytes beats max-bytes.
+      (match (csv/csv-parse-flat-opts "abcd\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         ;; Exact max-bytes boundary (rem1 == 0) with custom field limit active must return Ok.
+         (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 5) (strbuf-new 16))
+                (res/Ok "abcd\n"))))
+      (match (csv/csv-parse-flat-opts "abcd\n1,2,3\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 2) 4) (strbuf-new 16))
+                (res/Err "csv: output exceeds max-bytes"))))
+      (match (csv/csv-parse-flat-opts "abcd,12345\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 5) (strbuf-new 16))
+                     (res/Err "csv: output exceeds max-bytes"))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 3) 5) (strbuf-new 16))
+                     (res/Err "csv: field exceeds max-field-bytes")))))
+      ;; Structural comma+LF budget (rem0 < 0) and quoted-cell byte expansion in row 0 before row 1 field-bytes.
+      (match (csv/csv-parse-flat-opts ",,\n12345\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 2) (strbuf-new 16))
+                (res/Err "csv: output exceeds max-bytes"))))
+      (match (csv/csv-parse-flat-opts "\"a\"\"b\",c\n12345\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 9) (strbuf-new 16))
+                     (res/Err "csv: output exceeds max-bytes"))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 10) (strbuf-new 16))
+                     (res/Err "csv: field exceeds max-field-bytes")))))
+      ;; Leading UTF-8 BOM at offset 0 adds 2 quote bytes on row 0 col 0, but not when out already has a prefix.
+      (match (csv/csv-parse-flat-opts (cat "\"" bom "a\"\n12345\n") (csv/csvopts-with-strip-bom o nil))
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 6) (strbuf-new 16))
+                     (res/Err "csv: output exceeds max-bytes"))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 4) 6)
+                       (strbuf-push-byte! (strbuf-new 16) 120))
+                     (res/Err "csv: field exceeds max-field-bytes"))))))))
+
+;; Verifies single-cell field limits, ceiling-1 guard boundaries (max-cols/max-field-bytes), and row-0 BOM scope.
+(def- flat-format-ceiling-tests ((o csv/CsvOpts)) -> bool
+  (let ((lf (csv/csvopts-with-crlf o nil))
+        (bom (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 239) 187) 191))))
+    (and
+      ;; Single-cell row exceeding max-field-bytes with default max-bytes must still be scanned and rejected.
+      (match (csv/csv-parse-flat-opts "abcde\n" o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 4) (strbuf-new 16))
+                     (res/Err "csv: field exceeds max-field-bytes"))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 5) (strbuf-new 16))
+                     (res/Ok "abcde\n")))))
+      ;; Setting max-cols to 4095 (one below default ceiling 4096) must reject a 4096-column row.
+      (match (csv/csv-parse-flat-opts (cat (repeat-csv-fixture "," 4095) "\n") o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cols lf 4095) (strbuf-new 4096))
+                     (res/Err "csv: row exceeds max-cols"))
+              (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-cols lf 4096) (strbuf-new 4096))))))
+      ;; Setting max-field-bytes to 1048575 (one below default ceiling 1048576) must reject a 1 MiB field.
+      (match (csv/csv-parse-flat-opts (cat (repeat-csv-fixture "a" 1048576) "\n") o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 1048575) (strbuf-new 64))
+                     (res/Err "csv: field exceeds max-field-bytes"))
+              (res/ok-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-field-bytes lf 1048576) (strbuf-new 1048580))))))
+      ;; Leading UTF-8 BOM quotes only row 0 col 0, not later cells on row 0 (exact 11-byte output fits max-bytes 11).
+      (match (csv/csv-parse-flat-opts (cat bom "a,b,c\n") (csv/csvopts-with-strip-bom o nil))
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (and (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 100) 11) (strbuf-new 32))
+                     (res/Ok (cat "\"" bom "a\",b,c\n")))
+              (equal (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes (csv/csvopts-with-max-field-bytes lf 100) 10) (strbuf-new 32))
+                     (res/Err "csv: output exceeds max-bytes"))))))))
+
+;; Verifies csv-flat-format-finish matches csv-format-opts and the expected Result for a given input and option set.
+(def- flat-parity-is ((o csv/CsvOpts) (src str) (opts csv/CsvOpts) (pfx str) (want (res/Result str str))) -> bool
+  (match (csv/csv-parse-flat-opts src o)
+    ((res/Err _) nil)
+    ((res/Ok ft)
+     (match (csv/csv-parse-opts src o)
+       ((res/Err _) nil)
+       ((res/Ok rows)
+        (let ((got-flat (csv/csv-flat-format-finish ft opts (strbuf-push-str! (strbuf-new 64) pfx)))
+              (got-opts (csv/csv-format-opts rows opts)))
+          (and (equal got-opts want)
+               (match want
+                 ((res/Err _) (equal got-flat want))
+                 ((res/Ok s) (equal got-flat (res/Ok (cat pfx s))))))))))))
+
+;; Verifies empty first cells, strict/non-strict row widths, quote-heavy max-bytes, and error-ordering parity.
+(def- flat-format-edge-parity-tests ((o csv/CsvOpts)) -> bool
+  (let* ((lf (csv/csvopts-with-crlf o nil))
+         (q10 (cat (repeat-csv-fixture "\"\"\"\"," 9) "\"\"\"\"\n")))
+    (and
+      ;; Empty first cell on row 0 must not abort field-bytes or later row max-cols checks.
+      (flat-parity-is o ",abcde\n" (csv/csvopts-with-max-field-bytes lf 4) "" (res/Err "csv: field exceeds max-field-bytes"))
+      (flat-parity-is o ",abcde\n" (csv/csvopts-with-max-field-bytes lf 5) "" (res/Ok ",abcde\n"))
+      (flat-parity-is o ",a\nb,c,d\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 2) 20) "" (res/Err "csv: row exceeds max-cols"))
+      (flat-parity-is o ",a\nb,c,d\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 3) 20) "" (res/Ok ",a\nb,c,d\n"))
+      ;; Strict-cols rejects wider rows and persists across row 3+, while non-strict accepts ragged rows with limits.
+      (flat-parity-is o "a\nb,c\n" (csv/csvopts-with-strict-cols lf t) "" (res/Err "csv: nonrectangular rows"))
+      (flat-parity-is o "a,b\nc,d\ne\n" (csv/csvopts-with-strict-cols lf t) "" (res/Err "csv: nonrectangular rows"))
+      (flat-parity-is o "a\nb,c\nd\n" (csv/csvopts-with-max-cols lf 3) "" (res/Ok "a\nb,c\nd\n"))
+      ;; Quote-heavy rows expanding beyond 2x data bytes still enforce exact max-bytes (50 bytes total).
+      (flat-parity-is o q10 (csv/csvopts-with-max-bytes lf 49) "" (res/Err "csv: output exceeds max-bytes"))
+      (flat-parity-is o q10 (csv/csvopts-with-max-bytes lf 50) "" (res/Ok q10))
+      ;; Dirty byte at offset 0, max-bytes 0, and prefixed strbuf preserve exact row-ordered error precedence.
+      (flat-parity-is o "\"\"\"x\",b\nc\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-strict-cols lf t) 6) "" (res/Err "csv: output exceeds max-bytes"))
+      (flat-parity-is o "a\nb,c\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 1) 0) "" (res/Err "csv: output exceeds max-bytes"))
+      (flat-parity-is o "0123456789abc\na,b,c\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 2) 12) "PFX" (res/Err "csv: output exceeds max-bytes")))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -526,5 +704,8 @@
       ((not (flat-table-tests o)) "FAIL: csv-parse-flat differential parity")
       ((not (flat-analytics-tests o)) "FAIL: csv-flat analytics and formatter")
       ((not (flat-stream-regress o)) "FAIL: csv-flat stream/cap/hash regressions")
+      ((not (flat-format-limit-tests o)) "FAIL: csv-flat-format-finish limits")
+      ((not (flat-format-ceiling-tests o)) "FAIL: csv-flat-format-finish ceilings")
+      ((not (flat-format-edge-parity-tests o)) "FAIL: csv-flat-format-finish edge parity")
       ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
       (t "ALL_TESTS_PASSED"))))
