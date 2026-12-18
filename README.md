@@ -39,7 +39,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#2-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="2. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="docs/RECSYS.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="docs/ALIEN-SERVE.md">AlienServe</a> · <a href="docs/ALIEN-EMBED.md">AlienEmbed</a> · <a href="docs/ALIEN-FSM.md">AlienFSM</a> · <a href="docs/RECSYS.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
       • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>600</strong> Lean proofs.
     </td>
@@ -141,8 +141,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - **AWFY `Storage`:** Alien's **2.90x-3.00x** speedup is against upstream `smarr/are-we-fast-yet` C using `malloc`/`calloc`/`free` (`83.25` vs `27.75 ms` fresh Genoa); against a custom C bump-arena allocator (`14.90-18.46 ms`), arena C is currently **1.50x-1.86x** faster than Alien (`Active WIP`).
     - **Tight unchecked loops & scalar auto-vec:** Idiomatic tight integer loops using Alien's default arbitrary-precision checked `+`/`*` run **1.35x-1.50x** slower than unchecked C (**1.04x-1.16x** with explicit `fx+`/`fx*`), and simple auto-vectorizable `i32` array loops where Clang emits SSE2/AVX2 and Alien emits scalar loops run **4.8x-14.5x** slower than vectorized C (see [Honest Ceilings](docs/WHY-ALIEN-IS-FAST.md#6-honest-ceilings-and-where-rivals-still-lead)).
 - **Zero Syntax Overhead & Lowest Token Cost:**
-  - **1.5x–1.8x fewer LLM tokens** (**12.2k** vs 18.3k–22.5k) than Go, Rust, and C
-  - **2.0x–2.5x fewer LOC** than Go, Rust, and C
+  - **1.5x-1.8x fewer LLM tokens** (**12.2k** vs 18.3k-22.5k) than Go, Rust, and C
+  - **2.0x-2.5x fewer LOC** than Go, Rust, and C
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Concurrency](bench/acr/conc_bench/README.md) · [Protocols](bench/acr/proto_bench/README.md)):**
   - **494.6k req/s** HTTP/1.1 keep-alive in a shared 16-CPU benchmark (**1.18x** C `epoll`, **1.36x** Rust `std`)
   - **0.69 KiB/actor** at 50k concurrent actors (**4.08x** less peak RAM than Go)
@@ -316,11 +316,16 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **1.69x** faster `Gemma-4-31B` NVFP4 ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json))
     - **1.95x** less model-resident VRAM on `Gemma-4-31B` NVFP4
     - **2.06x** faster `GPT-OSS-120B` MXFP4 ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
-  - **4xB300 Blackwell (`sm_103`, vs PyTorch `2.9` · [results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, and **1.28x-2.81x** single-GPU NVFP4 (6 microkernel cells Active WIP)
+  - **4xB300 Blackwell (`sm_103`, vs PyTorch `2.9` · [results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, and **1.28x-2.81x** single-GPU NVFP4 (6 microkernel cells `Active WIP (optimization in progress)`)
   - **2xH100 & 4x/8xA100:** **1.15x-1.29x** 2xH100 70B TP2 (`1,682 tok/s` FP8, [results](bench/ml/results_msl_2xh100_sm90a_oss.json)) and **1.54x** 8xA100 TP8 & 4xA100 speculative 70B ([results](bench/ml/results_8gpu_70b_oss.json))
   - **Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**
     - **3.95x-6.03x** faster cold start (`20.6 s` 70B, `41.2 s` 235B MoE) at up to **1.87x** less VRAM
-    - **1.14x-1.52x** higher throughput, **1.44x-2.97x** lower TTFT p50, and **11.0x-25.5x** lower tail stall (SGLang leads raw `C=32` ITL p99 at `75.4/77.8` vs `109.9/107.7 ms`)
+    - **1.14x-1.52x** higher throughput, **1.44x-2.97x** lower TTFT p50, and **11.0x-25.5x** lower tail stall (SGLang leads raw `C=32` ITL p99 at `75.4/77.8` vs `109.9/107.7 ms`, `Active WIP (optimization in progress)`)
+- **Dedicated Pure-OSS Serving, Embedding, Constrained Decoding & On-Device ML:**
+  - **[`AlienServe`](docs/ALIEN-SERVE.md) (`ext/ml/serve/`, `2.0 MB` stripped zero-Python single binary, `54/54` zero-spill PTX kernels on A100):** **7.8x-13.6x** faster cold start (`6.48-9.59 s` vs `vLLM 0.35.0` `85.6-96.7 s` / `SGLang 1.0.0` `70.0-80.4 s`), **#1** single-stream `c=1` BF16 (`91.7 / 89.3 tok/s`), and **#1** 12 QPS Poisson W4 TPOT p99 (`27.25 / 28.19 ms`) at `674-3,328 MB` host RSS; high-concurrency BF16 `W2`/`W3` rows and AutoAWQ W4A16 vs vLLM `awq_marlin` are `Active WIP (optimization in progress)`.
+  - **[`AlienEmbed`](docs/ALIEN-EMBED.md) (`ext/ml/embed/`, [`results.json`](bench/ml/embed/results.json), `0 B` KV cache, `32/32` zero-spill PTX kernels on A100):** **1.19x-2.35x** offline throughput vs tuned `vLLM 0.35.0` (**1.42x-7.23x** vs `PyTorch 2.14` `torch.compile`/HF) at **3.9x-43.4x** less HBM (`1,594` vs `69,086 MB`), `45M+ tok/s` pure-`.aln` BPE (`1,009/1,009` exact), and **1.25x-4.89x** online HTTP QPS (**5.15x** lower `c=1` p50 `3.99` vs `20.54 ms`) across `Qwen3-Embedding-0.6B`, `SigLIP2`, and `Qwen3-VL-8B`.
+  - **[`AlienFSM`](docs/ALIEN-FSM.md) (`ext/ml/fsm/`, [`results.json`](bench/ml/fsm/results.json), `100%` pure-`.aln` DPDA + thin CUDA logit-mask kernel, `15` core / `35` public [`bench/verify/fsm/`](bench/verify/fsm/) Lean 4.36.0 abstract-model proofs with `0 sorry`):** **`0.221-0.521 us`** native mask fill (`V = 151,936`), beating `xgrammar 0.2.9` (**3.5x-9.4x**), `llguidance 1.11.0` (**4.3x-187x**), and `outlines-core`, plus **`1.74-1.80 us`** A100 CUDA Graph (`0` measurable decode overhead in 8B fp16; trails hand-tuned C++20 reference `0.160-0.211 us`, `Active WIP (optimization in progress)`).
+  - **On-Device Mobile ML (`ml_mobile` AMPK, [`real_model_m4pro_vm_measurements.json`](bench/ml_mobile/real_model_m4pro_vm_measurements.json), re-certified `mature_verified` on physical Apple M4 Pro):** **< 200 KB** stripped full runtime (**196.9 KB** macOS / **197.9 KB** iOS / **194.4 KB** Linux AArch64 / **149.4 KB** Wasm32 SIMD128; **55.98 KB** stripped `w7_lib.wasm`), sweeping `llama.cpp` across all Qwen2.5-0.5B Q8_0 decode threads (`+2.4%` to `+30.7%`), all Llama-3.2-1B Q4_K_M prefill threads + `t=4/8` decode, and Metal across all models, plus portable NEON `whisper.cpp` (`-16.3%` to `-37.0%`) and Apple AMX at `t=8` (`-30.0%`), with live `-ffp-contract=off` vs `fast` ceiling proofs and `62` pinned Lean 4 proofs.
 - **Multi-GPU Training & RL (vs PyTorch + NCCL):**
   - **4xB300 Blackwell:** **1.09x-1.81x** faster 8B DP4/CP4 training (`54,210 tok/s` DP4, `122,161 tok/s` CP4 `128K`) with lower peak VRAM than PyTorch (`-0.61` to `-59.3 GiB`)
   - **2xH100 & 8xA100:** **1.04x-1.22x** 2xH100 FSDP2, **1.42x** 8xA100 FSDP8 ([results](bench/ml/results_8gpu_train_oss.json)), **2.40x** `16K-128K` Ring Attention, and **1.65x-1.67x** EP=8 Sparse MoE
@@ -355,7 +360,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **155/155** 5-arch `ptxas` (`0` spills/`0` stack/`0` warnings)
     - **3/3** `compute-sanitizer` (`0/0/0`)
     - **29/29** live GPU 0 edge repros
-  - **625** Lean 4 GPU/ML proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written abstract models under `bench/verify/ml/`; [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
+  - **660** public Lean 4 GPU/ML/FSM proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written ML models under `bench/verify/ml/` + **35** public / **15** core `AlienFSM` abstract-model proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-GUIDE.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -364,7 +369,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
 </p>
 
-**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** · **[Alien-ML RecSys Guide](docs/RECSYS.md)**
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** · **[AlienServe](docs/ALIEN-SERVE.md)** · **[AlienEmbed](docs/ALIEN-EMBED.md)** · **[AlienFSM](docs/ALIEN-FSM.md)** · **[Alien-ML RecSys Guide](docs/RECSYS.md)**
 
 **Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
 
@@ -1225,7 +1230,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), actors, and `--acr` green actors ([ACR Reference](docs/ACR.md)).
 
 **Stack Pillars**
-- **[Alien-ML](docs/ML-GUIDE.md)** & **[RecSys](docs/RECSYS.md):** Autodiff, direct PTX 7.x GPU kernels, distributed training, and LLM serving.
+- **[Alien-ML](docs/ML-GUIDE.md)**, **[AlienServe](docs/ALIEN-SERVE.md)**, **[AlienEmbed](docs/ALIEN-EMBED.md)**, **[AlienFSM](docs/ALIEN-FSM.md)** & **[RecSys](docs/RECSYS.md):** Autodiff, direct PTX 7.x GPU kernels, distributed training, zero-KV embeddings, constrained decoding, and LLM serving.
 - **[AlienTouch](docs/TOUCH.md)**, **[Mobile FAQ](docs/TOUCH-FAQ.md)** & **[Native Codegen](docs/TOUCH-NATIVE-CODEGEN.md):** iOS UIKit, Android Views, Web/PWA, `AMBC v1` hot reload, and SwiftUI/Compose codegen.
 - **[Mobile Media](docs/MEDIA-GUIDE.md)** & **[AlienAudio DSP](docs/AUDIO-DSP.md):** Zero-dependency PNG/WebP/JPEG/GIF codecs and AVX2/NEON/Wasm32 real-time audio DSP.
 - **[AlienGames](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D/3D Wasm32 & mobile game SDK with sub-frame live coding.
