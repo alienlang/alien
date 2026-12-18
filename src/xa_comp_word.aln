@@ -2740,8 +2740,9 @@
 (def- xa-word-l-has-addc-insts-p ((insts vec) (i i64) (n i64))
   (if (fx>= i n)
     nil
-    (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
-      (if (or (equal op "l.add.c") (equal op "l.sub.c"))
+    (let ((op (xa-air-inst-op (vec-ref insts i))))
+      (if (or (eq op 'l.add.c) (eq op 'l.sub.c)
+              (and (stringp op) (fx= (len op) 7) (fx= (at op 5) 46) (or (equal op "l.add.c") (equal op "l.sub.c"))))
         t
         (xa-word-l-has-addc-insts-p insts (fx+ i 1) n)))))
 

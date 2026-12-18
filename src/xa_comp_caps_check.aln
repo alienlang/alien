@@ -340,15 +340,18 @@
          (mod1 (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 2 globs2)))
          (has-real-u (not (equal (fxand hasu 1) 0)))
          (has-let-ann (not (equal (fxand hasu 2) 0)))
+         (has-otel (not (fx= (fxand hasu 32) 0)))
          (ut0 (xa-cmod-utbl mod1))
          (ut1 (if (xa-sb-has-p " ?saw_uq_scan" ut0) ut0 (xa-sb-put " ?saw_uq_scan" t ut0)))
          (ut2 (if (and has-real-u (null (xa-sb-has-p " ?has_uniq_use" ut1))) (xa-sb-put " ?has_uniq_use" t ut1) ut1))
          (ut3 (if (and (null globs0) (null (xa-sb-has-p " ?no_xu" ut2))) (xa-sb-put " ?no_xu" t ut2) ut2))
-         (ut4 (xa-sb-put " ?saw_uq_mentions" t
-                (xa-sb-put " ?uq_hasu_funs" (if (fx= (map-len uqfns) 0) nil uqfns)
-                  (xa-sb-put " ?saw_uq_hasu" t
-                    (xa-sb-put " ?setq_fns" sqfns
-                      (xa-sb-put " ?saw_setq_scan" t ut3))))))
+         (ut4 (xa-sb-put " ?has_otel" has-otel
+                (xa-sb-put " ?saw_otel_scan" t
+                  (xa-sb-put " ?saw_uq_mentions" t
+                    (xa-sb-put " ?uq_hasu_funs" (if (fx= (map-len uqfns) 0) nil uqfns)
+                      (xa-sb-put " ?saw_uq_hasu" t
+                        (xa-sb-put " ?setq_fns" sqfns
+                          (xa-sb-put " ?saw_setq_scan" t ut3))))))))
          (mod2 (xa-cmod-set-utbl mod1 ut4)))
     (if has-let-ann
       (let* ((tt (xa-cmod-typtbl mod2))
@@ -766,12 +769,6 @@
          (t
           (xa-uq-eval rhs nil env dead uid (cons (list 'uniq-cast ubase env) kstk) state)))))
     ((equal hn "progn") (xa-uq-eval-seq args env dead uid kstk state))
-    ((and (equal hn "otel-with-sync-op") (pairp args) (pairp (car args)) (pairp (cdr (car args))))
-     (let* ((bs (car args))
-            (tnm (if (symbolp (car bs)) (list (car bs)) nil))
-            (pr (xa-uq-bind-shared-list tnm (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
-            (benv (list (car pr) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) (xa-uq-env-lamfloor env))))
-       (xa-uq-eval (nth 1 bs) nil env dead (cdr pr) (cons (list 'seq (cdr args) benv) kstk) state)))
     ((equal hn "with-arena")
      (let ((aenv (list (xa-uq-env-vars env) (xa-uq-env-ldepth env) (+ (xa-uq-env-adepth env) 1) (xa-uq-env-lamfloor env))))
        (xa-uq-eval-seq args aenv dead uid kstk state)))
@@ -826,6 +823,12 @@
      (if (equal hn "return-val")
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-err) kstk) state)
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'drop-shared env) kstk) state)))
+    ((and (fx= (len hn) 17) (equal hn "otel-with-sync-op") (pairp args) (pairp (car args)) (pairp (cdr (car args))))
+     (let* ((bs (car args))
+            (tnm (if (symbolp (car bs)) (list (car bs)) nil))
+            (pr (xa-uq-bind-shared-list tnm (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
+            (benv (list (car pr) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) (xa-uq-env-lamfloor env))))
+       (xa-uq-eval (nth 1 bs) nil env dead (cdr pr) (cons (list 'seq (cdr args) benv) kstk) state)))
     (t (xa-uq-eval-call hn args borrow-p env dead uid kstk state))))
 
 ;; Initiates parallel `let` uniqueness checking by evaluating initializers sequentially under outer `env`

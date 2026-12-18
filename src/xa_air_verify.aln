@@ -1815,26 +1815,31 @@
             (xa-cat4 "Illegal unique fact on non-allocating op " opstr " value " (str nm))))
         (xa-air-v-check-unique-nonalloc-dsts (cdr dsts) opstr valtbl fn-name blk-name src errs)))))
 
+;; Fast O(1) prefix predicate for `rt_otel_*` runtime callee names (rejects non-OTel `rt_*` on byte 3).
+(def- xa-air-v-rt-otel-pfx-p (cn)
+  (and (stringp cn) (fx>= (len cn) 8) (fx= (at cn 3) 111) (string-eq-at cn 0 "rt_otel_")))
+
 ;; True when runtime callee `cname` is one of the 10 OTel LIFO scope-transition routines (forbidden in `tailcall.rt`).
 (def xa-air-v-otel-scope-rt-p (cname)
-  (and (stringp cname) (fx>= (len cname) 8) (string-eq-at cname 0 "rt_otel_")
+  (and (xa-air-v-rt-otel-pfx-p cname)
        (xa-air-v-tok-in-p cname
          "|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|")))
 
 ;; True when runtime callee `cname` is one of the 3 OTel op-token-bound provider routines requiring a live top `SYNC_OP` slot.
 (def xa-air-v-otel-op-rt-p (cname)
-  (and (stringp cname) (fx>= (len cname) 8) (string-eq-at cname 0 "rt_otel_")
+  (and (xa-air-v-rt-otel-pfx-p cname)
        (xa-air-v-tok-in-p cname "|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|")))
 
 ;; True when runtime callee `cname` participates in the CFG OTel LIFO scope-token verifier (`feat-otel-scope` bit 7 = 128).
 (def xa-air-v-otel-cfg-rt-p (cname)
-  (and (stringp cname) (fx>= (len cname) 8) (string-eq-at cname 0 "rt_otel_")
-       (or (xa-air-v-otel-scope-rt-p cname) (xa-air-v-otel-op-rt-p cname))))
+  (and (xa-air-v-rt-otel-pfx-p cname)
+       (xa-air-v-tok-in-p cname
+         "|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|")))
 
 ;; Trusted compiler-owned capability requirement for `call.rt`/`tailcall.rt` targets (`0` for non-OTel, bitmask for
 ;; user-callable OTel leaves, or `'priv-only` for internal/unknown `rt_otel_*` leaves forbidden in unprivileged user AIR).
 (def xa-air-rt-required-cap (cname)
-  (if (or (not (stringp cname)) (fx< (len cname) 8) (not (string-eq-at cname 0 "rt_otel_")))
+  (if (not (xa-air-v-rt-otel-pfx-p cname))
     0
     (cond
       ((xa-air-v-tok-in-p cname
@@ -2179,7 +2184,7 @@
            (ns2 (nth 0 ires))
            (term (xa-air-blk-term blk))
            (tb128 (if (and (not (null term))
-                           (equal (str (xa-air-term-op term)) "tailcall.rt")
+                           (let ((top (xa-air-term-op term))) (or (eq top 'tailcall.rt) (and (stringp top) (equal top "tailcall.rt"))))
                            (xa-air-v-otel-cfg-rt-p (xa-air-v-callee-name (xa-air-term-args term))))
                     128 0))
            (fm2 (fxor (nth 2 ires) tb128)))
@@ -2321,7 +2326,7 @@
       (if (and (null dep) (xa-air-v-call-op-p opstr) (stringp cn))
         'unk
         (let* ((rt-rc (if (or (equal opstr "call.rt") (equal opstr "tailcall.rt")) (xa-air-rt-required-cap cn) 0))
-               (rt-m (if (eq rt-rc 'priv-only) (xa-cap-all-mask) (if (numberp rt-rc) rt-rc 0))))
+               (rt-m (if (eq rt-rc 'priv-only) 2047 (if (numberp rt-rc) rt-rc 0))))
           (cons (fxor (fxor (car acc) (fxor rt-m (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0)))
                       (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
                             (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))
