@@ -10,34 +10,33 @@ Each arm must match the same signed integer checksum for every timed run. The ch
 
 ## Latest Results (`results.json`)
 
-Pinned logical CPU `20` on an x86-64 Linux host (five interleaved rounds; Clang 21.1.0 C ASan+UBSan+LSan PASS [`c_sanitizers: true`]; all six arms have `med/min <= 1.142`, with all compiled and NumPy arms `<= 1.027`). C used GCC 15.2.1 `-O3 -march=native -ffp-contract=off`; Rust used `rustc 1.99.1 -O -C target-cpu=native`; the remaining arms used Go 1.27.3, Node v24.19.0, and Python 3.12.16 / NumPy 2.5.5.
+Pinned logical CPU `130` on an x86-64 Linux host (five interleaved rounds; Clang 21.1.0 C ASan+UBSan+LSan PASS [`c_sanitizers: true`]; all compiled and NumPy arms `med/min <= 1.013`, max Alien `1.012`; Node V8 `hessian` `med/min = 1.257` without affecting rank). C used GCC 15.2.1 `-O3 -march=native -ffp-contract=off`; Rust used `rustc 1.99.1 -O -C target-cpu=native`; the remaining arms used Go 1.27.3, Node v24.19.0, and Python 3.12.15 / NumPy 2.5.5.
 
 - **Reverse gradient:**
-  - **Alien `-O2` (ms):** 26.41 (reusable flat SoA Wengert tape `ad-tbuf-*` recording all 10,989 Rosenbrock-plus-sine DAG nodes per pass with strict DAG/bounds validation, 0 GC collections; Active WIP vs Rust, Go, C, Node, and NumPy)
-  - **C (ms):** 8.39
-  - **Rust (ms):** 7.51
-  - **Go (ms):** 7.91
-  - **Node (ms):** 22.95
-  - **NumPy (ms):** 23.76
+  - **Alien `-O2` (ms):** 26.28 (reusable flat SoA Wengert tape `ad-tbuf-*` recording all 10,989 Rosenbrock-plus-sine DAG nodes per pass with strict DAG/bounds validation, 0 GC collections; Active WIP vs Rust, Go, C, and NumPy; beats Node `26.57 ms`)
+  - **C (ms):** 8.38
+  - **Rust (ms):** 7.49
+  - **Go (ms):** 7.96
+  - **Node (ms):** 26.57
+  - **NumPy (ms):** 23.43
   - **Checksum:** `-650304968720`
-- **Hyper-dual Hessian:**
-  - **Alien `-O2` (ms):** **0.87** (`#1` overall: **1.37x** C, **1.69x** Rust, **1.91x** Go; unboxed 4-f64 `ad-hessian-u`, 0 GC collections)
-  - **C (ms):** 1.20
-  - **Rust (ms):** 1.48
-  - **Go (ms):** 1.67
-  - **Node (ms):** 45.70
-  - **NumPy (ms):** 58.51
+- **Hyper-dual Hessian (`#1` overall):**
+  - **Alien `-O2` (ms):** **0.91** (`#1` overall: **1.31x** C, **1.60x** Rust, **1.81x** Go; unboxed 4-f64 `ad-hessian-u`, 0 GC collections)
+  - **C (ms):** 1.19
+  - **Rust (ms):** 1.46
+  - **Go (ms):** 1.65
+  - **Node (ms):** 44.80
+  - **NumPy (ms):** 56.71
   - **Checksum:** `1158122900`
-- **LM fits:**
-  - **Alien `-O2` (ms):** 12.44 (workspace-reusing 4-col LM + vector-mode forward AD `ad-jet4-*`, beats Go by **2.35x**, NumPy by **7.56x**, Node by **8.29x**; Active WIP vs C/Rust)
-  - **C (ms):** 9.47
-  - **Rust (ms):** 7.82
-  - **Go (ms):** 29.26
-  - **Node (ms):** 103.07
-  - **NumPy (ms):** 94.01
+- **LM fits (`#1` overall):**
+  - **Alien `-O2` (ms):** **5.79** (`#1` overall: **1.33x** Rust, **1.63x** C, **5.06x** Go, **15.94x** NumPy, **17.73x** Node; workspace-reusing 4-col LM + vector-mode forward AD `ad-jet4-*` with guarded Gauss-Newton relaxation in `lib/nlsq.aln`)
+  - **C (ms):** 9.46
+  - **Rust (ms):** 7.72
+  - **Go (ms):** 29.30
+  - **Node (ms):** 102.64
+  - **NumPy (ms):** 92.28
   - **Checksum:** `40455000`
 
 ## Open Compiler Optimization Opportunities (Active WIP)
 
-- **Reverse gradient (`26.41 ms` vs Rust `7.51 ms` / Go `7.91 ms` / C `8.39 ms` / Node `22.95 ms` / NumPy `23.76 ms`):** Alien genuinely records all 10,989 arithmetic and transcendental DAG nodes per pass into a reusable flat SoA Wengert tape (`lib/autodiff_rev.aln`) with full bounds/DAG operand validation and sweeps from the final output node (zero GC collections), while C/Rust/Go hand-specialize the Rosenbrock recurrence without a tape. Disassembly shows per-node bounds/length checks across recording and `tbuf-sweep-loop` plus `!f64-vec` writability checks (`test %r10`); loop-invariant bounds-check hoisting and reverse-sweep BCE are Active WIP.
-- **LM fits (`12.44 ms` vs Rust `7.82 ms` / C `9.47 ms`):** Workspace-reusing 4-col `lib/nlsq*.aln` (`grad4-loop!`/`gram4-loop!` + register-resident 4x4 Cholesky) and vector-mode forward AD (`ad-jet4-*`) beat Go by **2.35x**; closing the remaining gap to C/Rust is Active WIP.
+- **Reverse gradient (`26.28 ms` vs Rust `7.49 ms` / Go `7.96 ms` / C `8.38 ms` / NumPy `23.43 ms`):** Alien genuinely records all 10,989 arithmetic and transcendental DAG nodes per pass into a reusable flat SoA Wengert tape (`lib/autodiff_rev.aln`) with full bounds/DAG operand validation and sweeps from the final output node (zero GC collections), while C/Rust/Go hand-specialize the Rosenbrock recurrence without a tape. Disassembly shows per-node bounds/length checks across recording and `tbuf-sweep-loop` plus `!f64-vec` writability checks (`test %r10`); loop-invariant bounds-check hoisting and reverse-sweep BCE are Active WIP.
