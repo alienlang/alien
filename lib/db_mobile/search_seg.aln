@@ -153,16 +153,6 @@
   (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
 
-  ;; Count 1-bits in an 8-bit integer b (0..255).
-  (def- popcount8 ((b i64)) -> i64
-    (fx+ (fxand b 1)
-         (fx+ (fxand (fxshr b 1) 1)
-              (fx+ (fxand (fxshr b 2) 1)
-                   (fx+ (fxand (fxshr b 3) 1)
-                        (fx+ (fxand (fxshr b 4) 1)
-                             (fx+ (fxand (fxshr b 5) 1)
-                                  (fx+ (fxand (fxshr b 6) 1) (fxand (fxshr b 7) 1)))))))))
-
   ;; Sum decoded norm lengths across norm-bytes[i..nf) (100% tail-recursive).
   (def- sum-decoded-norms ((norms (vec i64)) (i i64) (nf i64) (acc i64)) -> i64
     (if (fx>= i nf)

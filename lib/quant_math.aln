@@ -10,18 +10,12 @@
 (module quant_math
   (export finite? abs-f min-f max-f clamp-f inf nan scale2 exp log log1p veltkamp-hi trunc-int)
 
-  ;; Packs f64 literals into a read-only little-endian byte table at expansion time so constants load via 1-insn movsd.
-  (defmacro pack-f64 (&rest ws)
+  ;; Packs f64 or u64 words into a little-endian .rodata byte literal at macro-expansion time.
+  (defmacro pack-words (&rest ws)
     (let ((go (lambda (self xs acc)
                 (if (null xs) (bytes-concat (reverse acc))
-                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
-      (go go ws nil)))
-
-  ;; Packs u64 integer words into a read-only little-endian byte table at expansion time (0 B .data, 1-insn load).
-  (defmacro pack-u64 (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (self self (cdr xs) (cons (bytes-u64 (car xs)) acc))))))
+                  (let* ((r (car xs)) (w (if (and (pairp r) (eq (car r) 'quote)) (car (cdr r)) r)))
+                    (self self (cdr xs) (cons (bytes-u64 (if (f64p w) (f64->bits w) w)) acc)))))))
       (go go ws nil)))
 
   ;; In-place Horner evaluation: acc = c_n; acc = acc*x + c_{n-1}; ... (commutative bit-exact, 0 movdqa swaps).
@@ -34,7 +28,7 @@
   ;; Read-only constant table for fdlibm exp/log kernels: [0..4] exp P1..P5, [5..8] log L1,L3,L5,L7, [9..11] L2,L4,L6,
   ;; [12..13] the +-0.5 rounding bounds of the exp reduction (loaded once, so each clamp is a single min or max).
   (defmacro qm-tab ()
-    `(pack-f64 1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
+    `(pack-words 1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
                -1.65339022054652515390e-06 4.13813679705723846039e-08
                6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
                3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01 0.5 -0.5))
@@ -199,7 +193,7 @@
 
   ;; 8192-byte 256-entry 32B-stride .rodata table for log1p: (invc_packed_u64, lhi32_f64, llo_f64, 0) (lhi[0]=llo[0]=-0.0 for -0.0 sign).
   (defmacro log1p-tab ()
-    `(pack-u64
+    `(pack-words
        4607182418800017408 9223372036854775808 9223372036854775808 0 4607147371332100128 4571136072544681984 4473295031633527053 0
        4607112595549980656 4575622217424961536 4475104795195018714 0 4607078088306719250 4577869743746187264 4478794931161745733 0
        4607043846503790624 4580091173846122496 4482805115798549467 0 4607009867090156469 4581232449735884800 4481312154577521961 0

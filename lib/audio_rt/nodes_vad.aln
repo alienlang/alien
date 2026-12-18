@@ -15,6 +15,7 @@
     w7-vad-program)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
@@ -57,16 +58,9 @@
   ;; Constant table regions for WebRTC VAD (`vad_c_nw`, `vad_c_sw`, `vad_c_spec`, `vad_c_mdiff`,
   ;; `vad_c_maxs`, `vad_c_maxn`, `vad_c_minm`, `vad_c_thr`).
   (def vad-const-regions () -> (list ir/Region)
-    (list
-      (ir/make-region "vad_c_nw" (ir/EI32) 12 16 (ir/KConst) "")
-      (ir/make-region "vad_c_sw" (ir/EI32) 12 16 (ir/KConst) "")
-      (ir/make-region "vad_c_spec" (ir/EI32) 8 16 (ir/KConst) "")
-      (ir/make-region "vad_c_mdiff" (ir/EI32) 8 16 (ir/KConst) "")
-      (ir/make-region "vad_c_maxs" (ir/EI32) 8 16 (ir/KConst) "")
-      (ir/make-region "vad_c_maxn" (ir/EI32) 8 16 (ir/KConst) "")
-      (ir/make-region "vad_c_minm" (ir/EI32) 4 16 (ir/KConst) "")
-      ;; 4 modes x 4 thresholds for 10 ms frames: `[oh1, oh2, indiv, total]`
-      (ir/make-region "vad_c_thr" (ir/EI32) 16 16 (ir/KConst) "")))
+    (fc/make-regions (ir/EI32) 16 (ir/KConst) "" (list
+          (cons "vad_c_nw" 12) (cons "vad_c_sw" 12) (cons "vad_c_spec" 8) (cons "vad_c_mdiff" 8)
+          (cons "vad_c_maxs" 8) (cons "vad_c_maxn" 8) (cons "vad_c_minm" 4) (cons "vad_c_thr" 16))))
 
   ;; `ConstInit` payloads matching `vad-const-regions`.
   (def vad-const-inits () -> (list sc/ConstInit)
@@ -83,31 +77,13 @@
 
   ;; `KState` + `KScratch` regions for one WebRTC VAD node owned by `owner`.
   (def vad-state-regions ((owner str)) -> (list ir/Region)
-    (list
-      (ir/make-region "vad_nm" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_sm" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_ns" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_ss" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_idx" (ir/EI32) 96 16 (ir/KState) owner)
-      (ir/make-region "vad_low" (ir/EI32) 96 16 (ir/KState) owner)
-      (ir/make-region "vad_mv" (ir/EI32) 8 16 (ir/KState) owner)
-      (ir/make-region "vad_up" (ir/EI32) 8 16 (ir/KState) owner)
-      (ir/make-region "vad_lo" (ir/EI32) 8 16 (ir/KState) owner)
-      (ir/make-region "vad_hp" (ir/EI32) 4 16 (ir/KState) owner)
-      ;; `[0]=frame_counter, [1]=over_hang, [2]=num_of_speech, [3]=vad_out`
-      (ir/make-region "vad_meta" (ir/EI32) 4 16 (ir/KState) owner)
-      (ir/make-region "vad_ds" (ir/EI32) 4 16 (ir/KState) owner)
-      (ir/make-region "vad_r48" (ir/EI32) 40 16 (ir/KState) owner)
-      ;; Working buffers (KState zero-overhead, no scratch dominance complexity across split sub-sizes)
-      (ir/make-region "vad_hp120" (ir/EI32) 120 16 (ir/KState) owner)
-      (ir/make-region "vad_lp120" (ir/EI32) 120 16 (ir/KState) owner)
-      (ir/make-region "vad_hp60" (ir/EI32) 60 16 (ir/KState) owner)
-      (ir/make-region "vad_lp60" (ir/EI32) 60 16 (ir/KState) owner)
-      (ir/make-region "vad_feat" (ir/EI32) 8 16 (ir/KState) owner)
-      (ir/make-region "vad_dn" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_ds_g" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_ngpr" (ir/EI32) 12 16 (ir/KState) owner)
-      (ir/make-region "vad_sgpr" (ir/EI32) 12 16 (ir/KState) owner)))
+    (fc/make-regions (ir/EI32) 16 (ir/KState) owner (list
+          (cons "vad_nm" 12) (cons "vad_sm" 12) (cons "vad_ns" 12) (cons "vad_ss" 12)
+          (cons "vad_idx" 96) (cons "vad_low" 96) (cons "vad_mv" 8) (cons "vad_up" 8)
+          (cons "vad_lo" 8) (cons "vad_hp" 4) (cons "vad_meta" 4) (cons "vad_ds" 4)
+          (cons "vad_r48" 40) (cons "vad_hp120" 120) (cons "vad_lp120" 120) (cons "vad_hp60" 60)
+          (cons "vad_lp60" 60) (cons "vad_feat" 8) (cons "vad_dn" 12) (cons "vad_ds_g" 12)
+          (cons "vad_ngpr" 12) (cons "vad_sgpr" 12))))
 
   ;; `ResetInit` non-zero initial state images matching `WebRtcVad_InitCore`.
   (def vad-resets () -> (list sc/ResetInit)

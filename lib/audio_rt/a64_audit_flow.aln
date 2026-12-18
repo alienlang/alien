@@ -999,31 +999,7 @@
 
   ;; Refine upper bound of `lreg` under `<= hi` (`sf=0` on `AVDirty32`/`AVTop` yields `AVRange32`).
   (def- refine-le ((sf i64) (regs (vec av/AVal)) (lreg i64) (lval av/AVal) (hi i64)) -> (? (vec av/AVal))
-    (if (fx< hi 0)
-      nil
-      (match lval
-        ((av/AVU32) (av/reg-set regs lreg (av/AVRange 0 hi 1 3)))
-        ((av/AVDirty32)
-         (if (fx= sf 0) (av/reg-set regs lreg (av/AVRange32 0 hi)) (av/reg-set regs lreg (av/AVRange 0 hi 1 3))))
-        ((av/AVRange32 lo old-hi)
-          (cond
-            ((fx= sf 0)
-             (let ((nhi (if (fx< old-hi hi) old-hi hi)))
-               (if (fx> lo nhi) nil (av/reg-set regs lreg (av/AVRange32 lo nhi)))))
-            ((fx<= hi 4294967295)
-             (let ((nhi (if (fx< old-hi hi) old-hi hi)))
-               (if (fx> lo nhi) nil (av/reg-set regs lreg (av/AVRange lo nhi 1 3)))))
-            (t regs)))
-        ((av/AVConst c) (if (and (fx>= c 0) (fx<= c hi)) regs nil))
-        ((av/AVRange lo old-hi st _)
-         (let* ((st1 (if (fx> st 0) st 1))
-                (lo1 (if (fx>= lo 0) lo 0)))
-           (if (fx> lo1 hi)
-             nil
-             (let* ((lim (fx+ lo1 (fx* (fx/ (fx- hi lo1) st1) st1)))
-                    (nhi (if (fx< old-hi lim) old-hi lim)))
-               (av/reg-set regs lreg (av/AVRange lo1 nhi st1 3))))))
-        (_ (av/reg-set regs lreg (if (fx= sf 0) (av/AVRange32 0 hi) (av/AVRange 0 hi 1 3)))))))
+    (refine-lt sf regs lreg lval (fx+ hi 1) nil))
 
   ;; Extract upper bound from `AVal` (`AVConst(h)` or `AVRange(_, h, _, _)` with `0 <= h < 2^30`), or `-1` if unbounded.
   (def- upper-bound-of ((v av/AVal)) -> i64

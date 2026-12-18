@@ -155,9 +155,6 @@
   ;; Fixed ADMC v1 header size in bytes (local constant avoiding sync_codec.aln import on Wasm32).
   (def- ADMC-HEADER-BYTES () -> i64 64)
 
-  ;; Hard ADMC outer transport cap (3.5 MiB = 3,670,016 B, per G-CRYPTO Q1.4).
-  (def- ADMC-MAX-MSG-BYTES () -> i64 3670016)
-
   ;; Maximum ciphertext+tag length inside a 64 KiB sealed ADMN manifest slot.
   (def- ADMN-MAX-CT-LEN () -> i64 65444)
 

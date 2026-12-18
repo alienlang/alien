@@ -141,18 +141,37 @@
     (LowErr (code i64) (msg str)))
 
   ;; ---------------------------------------------------------------------------
-
   ;; FnEmit low-level helpers, register allocator & cold-stub marking
   ;; ---------------------------------------------------------------------------
 
+  ;; Single-allocation FnEmit updater macro validating keys at macro-expansion time and evaluating st once.
+  (defmacro upd-fe (st &rest kvs)
+    (let* ((fields '(words-rev wlen base-widx next-lbl labels lfix fcalls trelocs
+                     cur-slot max-slot reg-mask used-regs cold-flags nparams pool))
+           (parse (lambda (self xs acc)
+                    (cond
+                      ((null xs) acc)
+                      ((not (pairp (cdr xs))) (error "upd-fe: odd key-value arguments"))
+                      (t
+                       (let ((k (car xs)))
+                         (cond
+                           ((not (symbolp k)) (error (cat "upd-fe: non-symbol field key " (format-sexp k))))
+                           ((null (member k fields)) (error (cat "upd-fe: unknown field " (str k))))
+                           ((has acc k) (error (cat "upd-fe: duplicate field " (str k))))
+                           (t (funcall self self (cddr xs) (put acc k (cadr xs))))))))))
+           (m (funcall parse parse kvs (map)))
+           (direct (and (symbolp st) (not (eq st t))))
+           (sv (if direct st `st#))
+           (mk (lambda (self fs)
+                 (if (null fs) nil
+                   (let ((f (car fs)))
+                     (cons (if (has m f) (get m f) (list (sym (cat "fnemit-" (str f))) sv))
+                           (funcall self self (cdr fs)))))))
+           (body (cons 'make-fnemit (funcall mk mk fields))))
+      (if direct body `(let ((,sv ,st)) ,body))))
+
   (def emit-w ((st FnEmit) (w i64)) -> FnEmit
-    (make-fnemit (cons w (fnemit-words-rev st))
-                 (+ (fnemit-wlen st) 1)
-                 (fnemit-base-widx st) (fnemit-next-lbl st) (fnemit-labels st)
-                 (fnemit-lfix st) (fnemit-fcalls st) (fnemit-trelocs st)
-                 (fnemit-cur-slot st) (fnemit-max-slot st)
-                 (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
-                 (fnemit-nparams st) (fnemit-pool st)))
+    (upd-fe st words-rev (cons w (fnemit-words-rev st)) wlen (+ (fnemit-wlen st) 1)))
 
   (def emit-ws ((st FnEmit) (ws (list i64))) -> FnEmit
     (if (null ws) st (emit-ws (emit-w st (car ws)) (cdr ws))))
@@ -164,40 +183,18 @@
     (emit-ws st (enc/encode-fixnum-words rd v)))
 
   (def mark-cold ((st FnEmit) (bit i64)) -> FnEmit
-    (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                 (fnemit-next-lbl st) (fnemit-labels st) (fnemit-lfix st)
-                 (fnemit-fcalls st) (fnemit-trelocs st)
-                 (fnemit-cur-slot st) (fnemit-max-slot st)
-                 (fnemit-reg-mask st) (fnemit-used-regs st)
-                 (fxor (fnemit-cold-flags st) bit)
-                 (fnemit-nparams st) (fnemit-pool st)))
+    (fnemit-with-cold-flags st (fxor (fnemit-cold-flags st) bit)))
 
   (def alloc-lbl ((st FnEmit)) -> (pair FnEmit i64)
     (let ((id (fnemit-next-lbl st)))
-      (cons (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                         (+ id 1) (fnemit-labels st) (fnemit-lfix st) (fnemit-fcalls st)
-                         (fnemit-trelocs st) (fnemit-cur-slot st) (fnemit-max-slot st)
-                         (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
-                         (fnemit-nparams st) (fnemit-pool st))
-            id)))
+      (cons (fnemit-with-next-lbl st (+ id 1)) id)))
 
   (def bind-lbl ((st FnEmit) (lbl i64)) -> FnEmit
-    (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                 (fnemit-next-lbl st) (put (fnemit-labels st) lbl (fnemit-wlen st))
-                 (fnemit-lfix st) (fnemit-fcalls st) (fnemit-trelocs st)
-                 (fnemit-cur-slot st) (fnemit-max-slot st)
-                 (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
-                 (fnemit-nparams st) (fnemit-pool st)))
+    (fnemit-with-labels st (put (fnemit-labels st) lbl (fnemit-wlen st))))
 
   (def emit-lfix ((st FnEmit) (fx LocalFixup)) -> FnEmit
     (let ((st1 (emit-w st (enc/ins-nop))))
-      (make-fnemit (fnemit-words-rev st1) (fnemit-wlen st1) (fnemit-base-widx st1)
-                   (fnemit-next-lbl st1) (fnemit-labels st1)
-                   (cons fx (fnemit-lfix st1))
-                   (fnemit-fcalls st1) (fnemit-trelocs st1)
-                   (fnemit-cur-slot st1) (fnemit-max-slot st1)
-                   (fnemit-reg-mask st1) (fnemit-used-regs st1) (fnemit-cold-flags st1)
-                   (fnemit-nparams st1) (fnemit-pool st1))))
+      (fnemit-with-lfix st1 (cons fx (fnemit-lfix st1)))))
 
   (def emit-b ((st FnEmit) (lbl i64)) -> FnEmit
     (emit-lfix st (FixB (fnemit-wlen st) lbl)))
@@ -216,19 +213,10 @@
 
   (def set-slot ((st FnEmit) (s i64)) -> FnEmit
     (let ((ms (if (> s (fnemit-max-slot st)) s (fnemit-max-slot st))))
-      (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                   (fnemit-next-lbl st) (fnemit-labels st) (fnemit-lfix st)
-                   (fnemit-fcalls st) (fnemit-trelocs st) s ms
-                   (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
-                   (fnemit-nparams st) (fnemit-pool st))))
+      (upd-fe st cur-slot s max-slot ms)))
 
   (def restore-scope ((st FnEmit) (saved-slot i64) (saved-mask i64)) -> FnEmit
-    (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                 (fnemit-next-lbl st) (fnemit-labels st) (fnemit-lfix st)
-                 (fnemit-fcalls st) (fnemit-trelocs st)
-                 saved-slot (fnemit-max-slot st)
-                 saved-mask (fnemit-used-regs st) (fnemit-cold-flags st)
-                 (fnemit-nparams st) (fnemit-pool st)))
+    (upd-fe st cur-slot saved-slot reg-mask saved-mask))
 
   (def alloc-slots ((st FnEmit) (n i64)) -> (pair FnEmit i64)
     (let ((base (fnemit-cur-slot st)))
@@ -245,15 +233,9 @@
   (def alloc-var ((st FnEmit)) -> (pair FnEmit VarLoc)
     (let ((bit (first-free-reg (fnemit-reg-mask st) 0)))
       (if (>= bit 0)
-        (let* ((m (fxshl 1 bit))
-               (st1 (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                                 (fnemit-next-lbl st) (fnemit-labels st) (fnemit-lfix st)
-                                 (fnemit-fcalls st) (fnemit-trelocs st)
-                                 (fnemit-cur-slot st) (fnemit-max-slot st)
-                                 (fxor (fnemit-reg-mask st) m)
-                                 (fxor (fnemit-used-regs st) m)
-                                 (fnemit-cold-flags st) (fnemit-nparams st) (fnemit-pool st))))
-          (cons st1 (LocReg (+ 23 bit))))
+        (let ((m (fxshl 1 bit)))
+          (cons (upd-fe st reg-mask (fxor (fnemit-reg-mask st) m) used-regs (fxor (fnemit-used-regs st) m))
+                (LocReg (+ 23 bit))))
         (let ((ar (alloc-slots st 1)))
           (cons (car ar) (LocStack (cdr ar)))))))
 
@@ -330,21 +312,11 @@
                               (+ idx 1) (modpool-inline-leaves mp))
                 idx)))))
 
-  (def with-pool ((st FnEmit) (mp ModPool)) -> FnEmit
-    (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                 (fnemit-next-lbl st) (fnemit-labels st) (fnemit-lfix st)
-                 (fnemit-fcalls st) (fnemit-trelocs st)
-                 (fnemit-cur-slot st) (fnemit-max-slot st)
-                 (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
-                 (fnemit-nparams st) mp))
+  ;; Replace the module constant pool inside FnEmit st.
+  (def with-pool ((st FnEmit) (mp ModPool)) -> FnEmit (fnemit-with-pool st mp))
 
   (def push-treloc ((st FnEmit) (tr TextReloc)) -> FnEmit
-    (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
-                 (fnemit-next-lbl st) (fnemit-labels st) (fnemit-lfix st)
-                 (fnemit-fcalls st) (cons tr (fnemit-trelocs st))
-                 (fnemit-cur-slot st) (fnemit-max-slot st)
-                 (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
-                 (fnemit-nparams st) (fnemit-pool st)))
+    (fnemit-with-trelocs st (cons tr (fnemit-trelocs st))))
 
   (def emit-call-ext ((st FnEmit) (name str)) -> FnEmit
     (let* ((ir (pool-intern-ext (fnemit-pool st) name))
@@ -356,12 +328,7 @@
   (def emit-call-fn ((st FnEmit) (fn-idx i64)) -> FnEmit
     (let* ((fx (make-fncallfixup (fnemit-wlen st) fn-idx))
            (s1 (emit-w st (enc/ins-bl 0))))
-      (make-fnemit (fnemit-words-rev s1) (fnemit-wlen s1) (fnemit-base-widx s1)
-                   (fnemit-next-lbl s1) (fnemit-labels s1) (fnemit-lfix s1)
-                   (cons fx (fnemit-fcalls s1)) (fnemit-trelocs s1)
-                   (fnemit-cur-slot s1) (fnemit-max-slot s1)
-                   (fnemit-reg-mask s1) (fnemit-used-regs s1) (fnemit-cold-flags s1)
-                   (fnemit-nparams s1) (fnemit-pool s1))))
+      (fnemit-with-fcalls s1 (cons fx (fnemit-fcalls s1)))))
 
   ;; Error checks: 1-insn TBZ for allocating C calls (returns AM_NIL=1 on err),
   ;; 1-insn CBNZ w1 for internal calls & stubs, 2-insn *err load fallback.

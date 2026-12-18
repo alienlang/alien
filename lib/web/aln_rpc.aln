@@ -72,8 +72,6 @@
   (def- max-item-credits () -> i64 4096)
   (def- max-byte-window () -> i64 16777216)
   (def- u60-max () -> i64 1152921504606846975)
-  (def- i61-max () -> i64 1152921504606846975)
-  (def- i61-min () -> i64 -1152921504606846976)
 
   ;; Decoded raw ALNR v1 frame.
   (struct AlnrFrame

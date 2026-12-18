@@ -14,6 +14,7 @@
     emit-x64-elf64-reloc emit-x64-elf64-disp)
 
   (import result :as res)
+  (import audio_rt.obj_common :as oc)
 
   ;; ELF `e_machine` for AMD x86-64 (`62`).
   (def EM-X86-64 () -> i64 62)
@@ -51,77 +52,49 @@
     (rtype i64)
     (addend i64))
 
-  ;; ---- Little-endian & alignment helpers ----
+  ;; ---- Little-endian & alignment helpers (delegated to `obj_common`) ----
 
   ;; Push unsigned 16-bit LE integer.
-  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf (oc/push-u16! sb v))
 
   ;; Push unsigned 32-bit LE integer.
-  (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
+  (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf (oc/push-u32! sb v))
 
   ;; Push signed/unsigned 64-bit LE integer (exact two's-complement for negative addends).
-  (def- push-s64! ((sb !strbuf) (v i64)) -> !strbuf
-    (let ((lo (fxand v 4294967295))
-          (hi (fxand (fxshr v 32) 4294967295)))
-      (push-u32! (push-u32! sb lo) hi)))
+  (def- push-s64! ((sb !strbuf) (v i64)) -> !strbuf (oc/push-s64! sb v))
 
   ;; Push `n` zero bytes.
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf (oc/push-zeros! sb n))
 
   ;; Pad `sb` with zero bytes until its length reaches `target`.
-  (def- pad-to! ((sb !strbuf) (target i64)) -> !strbuf
-    (let ((n (fx- target (strbuf-len sb)))) (push-zeros! sb n)))
+  (def- pad-to! ((sb !strbuf) (target i64)) -> !strbuf (oc/pad-to! sb target))
 
   ;; Round `v` up to a multiple of power-of-two `al`.
-  (def- align-up ((v i64) (al i64)) -> i64
-    (fxand (fx+ v (fx- al 1)) (fx- 0 al)))
+  (def- align-up ((v i64) (al i64)) -> i64 (oc/align-up v al))
 
   ;; True when `n` is a power of two >= 1.
-  (def- pow2-p ((n i64)) -> bool (and (fx>= n 1) (fx= (fxand n (fx- n 1)) 0)))
+  (def- pow2-p ((n i64)) -> bool (oc/pow2-p n))
 
-  ;; ---- Symbol & relocation validation ----
-
-  ;; True when `s` contains only printable ASCII non-whitespace characters (`0x21..0x7E`).
-  (def- ascii-ident-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((c (byte s i)))
-        (and (fx>= c 33) (fx<= c 126) (ascii-ident-loop s (fx+ i 1) n)))))
+  ;; ---- Symbol & relocation validation (O(n log n) / O(n) with exact diagnostic parity) ----
 
   ;; True when `nm` is a valid non-empty symbol name.
-  (def- valid-sym-name-p ((nm str)) -> bool
-    (let ((n (len nm)))
-      (and (fx>= n 1) (fx<= n 256) (ascii-ident-loop nm 0 n))))
+  (def- valid-sym-name-p ((nm str)) -> bool (oc/valid-sym-name-p nm))
 
-  ;; Check symbol names for validity and duplicates.
-  (def- dup-sym-p ((syms (list ObjSym)) (seen (list str))) -> (? str)
+  ;; Check symbol names for validity and duplicates in O(n).
+  (def- dup-sym-p ((syms (list ObjSym)) (seen (map str bool))) -> (? str)
     (if (null syms) nil
       (let ((nm (objsym-name (car syms))))
         (cond
           ((not (valid-sym-name-p nm)) (cat "invalid symbol name: " nm))
-          ((not (null (member nm seen))) (cat "duplicate symbol name: " nm))
-          (t (dup-sym-p (cdr syms) (cons nm seen)))))))
+          ((map-has seen nm) (cat "duplicate symbol name: " nm))
+          (t (dup-sym-p (cdr syms) (map-put seen nm t)))))))
 
-  ;; True when `[o1, o1+s1)` and `[o2, o2+s2)` overlap.
-  (def- spans-overlap-p ((o1 i64) (s1 i64) (o2 i64) (s2 i64)) -> bool
-    (and (fx< o1 (fx+ o2 s2)) (fx< o2 (fx+ o1 s1))))
-
-  ;; Check whether `s` overlaps any symbol in `rest` sharing the same section.
-  (def- sym-overlaps-any ((s ObjSym) (rest (list ObjSym))) -> (? str)
-    (if (null rest) nil
-      (let ((o (car rest)))
-        (if (and (fx= (objsym-sec s) (objsym-sec o))
-                 (spans-overlap-p (objsym-offset s) (objsym-size s) (objsym-offset o) (objsym-size o)))
-          (cat "overlapping symbols in same section: " (objsym-name s) " and " (objsym-name o))
-          (sym-overlaps-any s (cdr rest))))))
+  ;; Build indexed `SymSpan` list in declaration order for strictly O(n log n) overlap detection.
+  (def- syms-to-spans ((syms (list ObjSym)) (idx i64) (acc (list oc/SymSpan))) -> (list oc/SymSpan)
+    (if (null syms) (reverse acc)
+      (let ((s (car syms)))
+        (syms-to-spans (cdr syms) (fx+ idx 1)
+                       (cons (oc/make-symspan idx (objsym-name s) (objsym-sec s) (objsym-offset s) (objsym-size s)) acc)))))
 
   ;; Validate every symbol's section, bounds, positive size, and visibility tier.
   (def- check-syms-bounds ((syms (list ObjSym)) (tlen i64) (rlen i64) (blen i64)) -> (? str)
@@ -145,14 +118,15 @@
            (cat ".bss symbol must be local: " (objsym-name s)))
           (t (check-syms-bounds (cdr syms) tlen rlen blen))))))
 
-  ;; Check pairwise non-overlap across already-bounds-checked symbols.
+  ;; Check pairwise non-overlap across already-bounds-checked symbols in strictly O(n log n).
   (def- check-syms-overlap ((syms (list ObjSym))) -> (? str)
-    (if (null syms) nil
-      (or (sym-overlaps-any (car syms) (cdr syms)) (check-syms-overlap (cdr syms)))))
+    (if-some (pr (oc/first-overlap-names (syms-to-spans syms 0 nil)))
+      (cat "overlapping symbols in same section: " (car pr) " and " (cdr pr))
+      nil))
 
-  ;; Check relocation bounds, uniqueness, type, and symbol presence.
+  ;; Check relocation bounds, uniqueness, type, and symbol presence in O(R).
   (def- check-relocs ((rels (list ObjReloc)) (tlen i64) (sym-idx (map str i64))
-                      (allow-plt bool) (seen (list i64))) -> (? str)
+                      (allow-plt bool) (seen (map i64 bool))) -> (? str)
     (if (null rels) nil
       (let* ((r (car rels))
              (off (objreloc-offset r))
@@ -161,13 +135,13 @@
         (cond
           ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)))
            (cat "relocation out of .text bounds at " (str off)))
-          ((not (null (member off seen)))
+          ((map-has seen off)
            (cat "duplicate relocation at offset " (str off)))
           ((not (or (fx= rt (R-X86-64-PC32)) (and allow-plt (fx= rt (R-X86-64-PLT32)))))
            (cat "unsupported x86-64 relocation type: " (str rt)))
           ((null (map-get sym-idx nm))
            (cat "relocation targets unknown symbol: " nm))
-          (t (check-relocs (cdr rels) tlen sym-idx allow-plt (cons off seen)))))))
+          (t (check-relocs (cdr rels) tlen sym-idx allow-plt (map-put seen off t)))))))
 
   ;; ---- String-table and symbol-table construction ----
 
@@ -301,15 +275,15 @@
            ((sb8 !strbuf) (if has-rela (strbuf-push-byte! (strbuf-push-str! sb7 ".rela.text") 0) sb7)))
       (cons (strbuf-to-str sb8) (list o-text o-ro o-bss o-gnu o-sym o-str o-shs o-rel))))
 
-  ;; Validate external symbol names for uniqueness and ASCII validity.
-  (def- check-exts ((exts (list str)) (def-idx (map str i64)) (seen (list str))) -> (? str)
+  ;; Validate external symbol names for uniqueness and ASCII validity in O(n).
+  (def- check-exts ((exts (list str)) (def-idx (map str i64)) (seen (map str bool))) -> (? str)
     (if (null exts) nil
       (let ((nm (car exts)))
         (cond
           ((not (valid-sym-name-p nm)) (cat "invalid external symbol name: " nm))
           ((not (null (map-get def-idx nm))) (cat "external symbol also defined: " nm))
-          ((not (null (member nm seen))) (cat "duplicate external symbol: " nm))
-          (t (check-exts (cdr exts) def-idx (cons nm seen)))))))
+          ((map-has seen nm) (cat "duplicate external symbol: " nm))
+          (t (check-exts (cdr exts) def-idx (map-put seen nm t)))))))
 
   ;; Core ELF64 `ET_REL` assembler supporting both direct kernel objects and dispatcher/wrapper objects.
   (def- emit-elf-core ((text str) (rodata str) (ro-align i64) (bss-size i64)
@@ -333,11 +307,11 @@
                   "rodata alignment must be a power of two in [16, 4096]")
                  ((fx< bss-size 0) "negative .bss size")
                  (t nil)))
-           (e1 (or e0 (dup-sym-p syms nil)))
+           (e1 (or e0 (dup-sym-p syms (map))))
            (e2 (or e1 (check-syms-bounds syms tlen rlen bss-size)))
            (e3 (or e2 (check-syms-overlap syms)))
-           (e4 (or e3 (check-exts exts sym-idx1 nil)))
-           (e5 (or e4 (check-relocs rels tlen sym-idx allow-plt nil))))
+           (e4 (or e3 (check-exts exts sym-idx1 (map))))
+           (e5 (or e4 (check-relocs rels tlen sym-idx allow-plt (map)))))
       (if (not (null e5))
         (res/Err (cat "x64_obj_elf: " e5))
         (let* ((sh-text 1)
