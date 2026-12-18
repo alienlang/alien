@@ -86,11 +86,10 @@
       (macho-scan-syms b so sto ste (fx+ i 1) n uc1 gc1))))
 
 (def- macho-find-text ((b str) (pos i64) (rem i64)) -> i64
-  (if (fx<= rem 0)
-    -1
-    (if (equal (cstr b pos (fx+ pos 16)) "__text")
-      (u64 b (fx+ pos 40))
-      (macho-find-text b (fx+ pos 80) (fx- rem 1)))))
+  (cond
+    ((fx<= rem 0) -1)
+    ((equal (cstr b pos (fx+ pos 16)) "__text") (u64 b (fx+ pos 40)))
+    (t (macho-find-text b (fx+ pos 80) (fx- rem 1)))))
 
 (def- macho-walk-cmds ((b str) (pos i64) (rem i64) (ts i64) (lc i64)) -> (vec i64)
   (if (fx<= rem 0)
@@ -112,11 +111,10 @@
 
 ;; Inspect Win64 COFF `.obj`: returns `(vec text-sz undef-cnt gc-cnt)`.
 (def- coff-find-text ((b str) (pos i64) (rem i64)) -> i64
-  (if (fx<= rem 0)
-    -1
-    (if (equal (cstr b pos (fx+ pos 8)) ".text")
-      (u32 b (fx+ pos 16))
-      (coff-find-text b (fx+ pos 40) (fx- rem 1)))))
+  (cond
+    ((fx<= rem 0) -1)
+    ((equal (cstr b pos (fx+ pos 8)) ".text") (u32 b (fx+ pos 16)))
+    (t (coff-find-text b (fx+ pos 40) (fx- rem 1)))))
 
 (def- coff-scan-syms ((b str) (so i64) (sto i64) (blen i64) (i i64) (n i64) (uc i64) (gc i64)) -> (vec i64)
   (if (fx>= i n)
@@ -406,6 +404,552 @@
       "x86-64 32-thread concurrent overflow/last_error polling + shutdown completes without drain livelock"
       (cat (at cs 2) (at rs 1) (at rs 2)) f0)))
 
+;; Pure-leaf soundness source (<= 4 params, shakes on SysV, Win64 COFF, Android, iOS, AArch64 Linux).
+(def- leaf-sound4-src () -> str
+  (cat
+    "(def f-p0 ((a f64) (b i64) (c int) (d i64)) -> int\n"
+    "  (u64+ (u64+ (u64-shr c 40) (u64-and c 1023))\n"
+    "        (fx+ (fx+ (fxand (fxshr b 40) 1048575) (fxand b 1023)) (fx+ (fxand d 255) (if (f64> a 0.0) 17 3)))))\n"
+    "(def f-p1 ((a i64) (b f64) (c i64) (d int)) -> int (f-p0 b c d a))\n"
+    "(def f-p2 ((a int) (b i64) (c f64) (d i64)) -> int (f-p0 c d a b))\n"
+    "(def f-p3 ((a i64) (b int) (c i64) (d f64)) -> int (f-p0 d a b c))\n"
+    "(def f-rr ((a i64) (b i64) (c int) (d i64)) -> int\n"
+    "  (u64+ (u64+ (u64-shr c 40) (u64-and c 1023))\n"
+    "        (fx+ (fx+ (fxand (fxshr d 40) 1048575) (fxand d 1023)) (fx+ (fxand a 255) (fxshl (fxand b 255) 8)))))\n"
+    "(def f-tr ((a i64) (b i64) (c i64) (d int)) -> int (f-rr a b d c))\n"
+    "(def f-ri ((a int) (b i64)) -> int\n"
+    "  (u64+ (u64+ (u64-shr a 40) (u64-and a 1023)) (fx+ (fxand (fxshr b 40) 1048575) (fxand b 1023))))\n"
+    "(def f-2t ((a i64) (b int) (c i64)) -> int\n"
+    "  (u64+ (u64+ (u64-shr b 40) (u64-and b 1023))\n"
+    "        (fx+ (fx+ (fxand (fxshr a 40) 1048575) (fxand a 1023)) (fx+ (fxand (fxshr c 40) 1048575) (fxand c 1023)))))\n"
+    "(export-c \"s_win4_p0\" f-p0 ((a f64) (b i64) (c u64) (d i32)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_win4_p1\" f-p1 ((a i32) (b f64) (c i64) (d u64)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_win4_p2\" f-p2 ((a u64) (b i32) (c f64) (d i64)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_win4_p3\" f-p3 ((a i64) (b u64) (c i32) (d f64)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_rdx_raw_rcx_tag\" f-rr ((a i32) (b i32) (c u64) (d i64)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_rdx_tag_rcx_raw\" f-tr ((a i32) (b i32) (c i64) (d u64)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_raw_i64_tag\" f-ri ((a i64) (b i64)) -> u64 :on-error 999999)\n"
+    "(export-c \"s_two_tag_raw\" f-2t ((a i64) (b u64) (c i64)) -> u64 :on-error 999999)\n"))
+
+;; Pure-leaf 6-GPR source (SysV r8/r9 and AArch64 x4/x5).
+(def- leaf-sound6-src () -> str
+  (cat
+    "(def f-6g ((a i64) (b int) (c i64) (d i64) (e int) (f i64)) -> int\n"
+    "  (u64+ (u64+ (u64-shr b 40) (u64-shr e 40))\n"
+    "        (fx+ (fx+ (fxand (fxshr f 40) 1048575) (fxand f 1023))\n"
+    "             (fx+ (fxand a 255) (fx+ (fxand c 255) (fxand d 255))))))\n"
+    "(export-c \"s_sysv_6gpr\" f-6g ((a i32) (b u64) (c i32) (d i32) (e u64) (f i64)) -> u64 :on-error 999999)\n"))
+
+;; SysV C host verifying cold (fork-isolated) and warm per-register range checks across all 9 mixed exports.
+(def- host-sound-sysv-c () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+    "extern int32_t s4_alien_lib_shutdown(void); extern const char *s4_alien_last_error(void);\n"
+    "extern int32_t s6_alien_lib_shutdown(void); extern const char *s6_alien_last_error(void);\n"
+    "extern uint64_t s_win4_p0(double, int64_t, uint64_t, int32_t);\n"
+    "extern uint64_t s_win4_p1(int32_t, double, int64_t, uint64_t);\n"
+    "extern uint64_t s_win4_p2(uint64_t, int32_t, double, int64_t);\n"
+    "extern uint64_t s_win4_p3(int64_t, uint64_t, int32_t, double);\n"
+    "extern uint64_t s_rdx_raw_rcx_tag(int32_t, int32_t, uint64_t, int64_t);\n"
+    "extern uint64_t s_rdx_tag_rcx_raw(int32_t, int32_t, int64_t, uint64_t);\n"
+    "extern uint64_t s_raw_i64_tag(int64_t, int64_t);\n"
+    "extern uint64_t s_two_tag_raw(int64_t, uint64_t, int64_t);\n"
+    "extern uint64_t s_sysv_6gpr(int32_t, uint64_t, int32_t, int32_t, uint64_t, int64_t);\n"
+    "static uint64_t ex_f(double a, int64_t b, uint64_t c, int32_t d) {\n"
+    "  return (c >> 40) + (c & 1023ULL) + (uint64_t)(((b >> 40) & 1048575LL) + (b & 1023LL) + (d & 255) + (a > 0.0 ? 17 : 3));\n}\n"
+    "static uint64_t ex_r(int32_t a, int32_t b, uint64_t c, int64_t d) {\n"
+    "  return (c >> 40) + (c & 1023ULL) + (uint64_t)(((d >> 40) & 1048575LL) + (d & 1023LL) + (a & 255) + ((b & 255) << 8));\n}\n"
+    "static uint64_t ex_ri(int64_t a, int64_t b) {\n"
+    "  uint64_t u = (uint64_t)a; return (u >> 40) + (u & 1023ULL) + (uint64_t)(((b >> 40) & 1048575LL) + (b & 1023LL));\n}\n"
+    "static uint64_t ex_2t(int64_t a, uint64_t b, int64_t c) {\n"
+    "  return (b >> 40) + (b & 1023ULL) + (uint64_t)(((a >> 40) & 1048575LL) + (a & 1023LL) + ((c >> 40) & 1048575LL) + (c & 1023LL));\n}\n"
+    "static uint64_t ex_6g(int32_t a, uint64_t b, int32_t c, int32_t d, uint64_t e, int64_t f) {\n"
+    "  return (b >> 40) + (e >> 40) + (uint64_t)(((f >> 40) & 1048575LL) + (f & 1023LL) + (a & 255) + (c & 255) + (d & 255));\n}\n"
+    "static int run_case(int kind, int64_t tv, uint64_t rv, int expect_err) {\n"
+    "  pid_t p = fork(); if (p < 0) return 1;\n"
+    "  if (p == 0) {\n"
+    "    uint64_t got = 0, want = 0; const char *err = NULL;\n"
+    "    int32_t (*shut)(void) = s4_alien_lib_shutdown; const char *(*lerr)(void) = s4_alien_last_error;\n"
+    "    switch (kind) {\n"
+    "      case 0: got = s_win4_p0(2.5, tv, rv, 41); want = ex_f(2.5, tv, rv, 41); break;\n"
+    "      case 1: got = s_win4_p1(41, -1.5, tv, rv); want = ex_f(-1.5, tv, rv, 41); break;\n"
+    "      case 2: got = s_win4_p2(rv, 41, 2.5, tv); want = ex_f(2.5, tv, rv, 41); break;\n"
+    "      case 3: got = s_win4_p3(tv, rv, 41, -1.5); want = ex_f(-1.5, tv, rv, 41); break;\n"
+    "      case 4: got = s_rdx_raw_rcx_tag(7, 19, rv, tv); want = ex_r(7, 19, rv, tv); break;\n"
+    "      case 5: got = s_rdx_tag_rcx_raw(7, 19, tv, rv); want = ex_r(7, 19, rv, tv); break;\n"
+    "      case 6: got = s_raw_i64_tag((int64_t)rv, tv); want = ex_ri((int64_t)rv, tv); break;\n"
+    "      case 7: got = s_two_tag_raw(12345LL, rv, tv); want = ex_2t(12345LL, rv, tv); break;\n"
+    "      case 8: got = s_sysv_6gpr(3, rv, 5, 9, rv ^ 0x55AA000000000000ULL, tv); want = ex_6g(3, rv, 5, 9, rv ^ 0x55AA000000000000ULL, tv); shut = s6_alien_lib_shutdown; lerr = s6_alien_last_error; break;\n"
+    "    }\n"
+    "    err = lerr();\n"
+    "    if (expect_err) { if (got != 999999ULL || err == NULL) _exit(10 + kind); }\n"
+    "    else { if (got != want || err != NULL) _exit(30 + kind); }\n"
+    "    uint64_t wgot = 0;\n"
+    "    switch (kind) {\n"
+    "      case 0: wgot = s_win4_p0(2.5, tv, rv, 41); break; case 1: wgot = s_win4_p1(41, -1.5, tv, rv); break;\n"
+    "      case 2: wgot = s_win4_p2(rv, 41, 2.5, tv); break; case 3: wgot = s_win4_p3(tv, rv, 41, -1.5); break;\n"
+    "      case 4: wgot = s_rdx_raw_rcx_tag(7, 19, rv, tv); break; case 5: wgot = s_rdx_tag_rcx_raw(7, 19, tv, rv); break;\n"
+    "      case 6: wgot = s_raw_i64_tag((int64_t)rv, tv); break; case 7: wgot = s_two_tag_raw(12345LL, rv, tv); break;\n"
+    "      case 8: wgot = s_sysv_6gpr(3, rv, 5, 9, rv ^ 0x55AA000000000000ULL, tv); break;\n"
+    "    }\n"
+    "    err = lerr();\n"
+    "    if (expect_err) { if (wgot != 999999ULL || err == NULL) _exit(50 + kind); }\n"
+    "    else { if (wgot != want || err != NULL) _exit(70 + kind); }\n"
+    "    if (expect_err && kind < 8) { if (s_raw_i64_tag(INT64_MIN, 7) != ex_ri(INT64_MIN, 7) || lerr() != NULL) _exit(90); }\n"
+    "    if (expect_err && kind == 8) { if (s_sysv_6gpr(3, UINT64_MAX, 5, 9, 0xF000000000000000ULL, 7) != ex_6g(3, UINT64_MAX, 5, 9, 0xF000000000000000ULL, 7) || lerr() != NULL) _exit(91); }\n"
+    "    if (shut() != 0) _exit(92);\n"
+    "    _exit(0);\n"
+    "  }\n"
+    "  int st = 0;\n"
+    "  waitpid(p, &st, 0);\n"
+    "  return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;\n}\n"
+    "int main(void) {\n"
+    "  const int64_t ok_t[] = {0, 1234567890123LL, (1LL << 60) - 1, -(1LL << 60)};\n"
+    "  const int64_t bad_t[] = {1LL << 60, -(1LL << 60) - 1, INT64_MAX, INT64_MIN};\n"
+    "  const uint64_t raw_v[] = {UINT64_MAX, 1ULL << 60, (uint64_t)INT64_MIN, (uint64_t)INT64_MAX};\n"
+    "  for (int k = 0; k < 9; k++) {\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "      if (run_case(k, ok_t[i], raw_v[i], 0) != 0) { fprintf(stderr, \"OK_FAIL k=%d i=%d\\n\", k, i); return 1; }\n"
+    "      if (run_case(k, bad_t[i], 7ULL, 1) != 0) { fprintf(stderr, \"BAD_FAIL k=%d i=%d\\n\", k, i); return 2; }\n"
+    "    }\n"
+    "  }\n"
+    "  printf(\"SYSV_SOUND_OK\\n\"); return 0;\n}\n"))
+
+;; Self-contained Win64 COFF ms_abi loader testing cold and warm per-register range checks across all 8 Win64 exports.
+(def- host-sound-win64-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n"
+    "#define MS __attribute__((ms_abi, force_align_arg_pointer))\n"
+    "#pragma pack(push, 1)\n"
+    "typedef struct { uint16_t m, ns; uint32_t ts, sp, nsy; uint16_t os, ch; } CH;\n"
+    "typedef struct { char nm[8]; uint32_t vs, va, rs, rp, rlp, lp; uint16_t nr, nl; uint32_t ch; } CS;\n"
+    "typedef struct { union { char s[8]; struct { uint32_t z, o; } l; } n; uint32_t v; int16_t sc; uint16_t ty; uint8_t cl, ax; } CY;\n"
+    "typedef struct { uint32_t va, sy; uint16_t ty; } CR;\n"
+    "#pragma pack(pop)\n"
+    "typedef struct { uint8_t *f, *base, *th; CH *h; CS *sc; CY *sy; char *st; size_t msz; uint64_t sb[64]; int nt; } CI;\n"
+    "static MS uint32_t sh_fls_alloc(void *cb) { (void)cb; pthread_key_t k; return pthread_key_create(&k, NULL) == 0 ? (uint32_t)k : 0xffffffffu; }\n"
+    "static MS int sh_fls_free(uint32_t k) { return pthread_key_delete((pthread_key_t)k) == 0; }\n"
+    "static MS void *sh_fls_get(uint32_t k) { return pthread_getspecific((pthread_key_t)k); }\n"
+    "static MS int sh_fls_set(uint32_t k, void *v) { return pthread_setspecific((pthread_key_t)k, v) == 0; }\n"
+    "static const char *snm(const CI *c, const CY *s, char b[9]) { if (!s->n.l.z) return c->st + s->n.l.o; memcpy(b, s->n.s, 8); b[8] = 0; return b; }\n"
+    "static int skp(const CS *s) { return !strncmp(s->nm, \".pdata\", 8) || !strncmp(s->nm, \".xdata\", 8) || !strncmp(s->nm, \".alienlf\", 8) || !strncmp(s->nm, \".debug\", 6); }\n"
+    "static uint64_t thk(CI *c, void *fn) { uint8_t *t = c->th + (size_t)c->nt++ * 16; uint64_t a = (uint64_t)(uintptr_t)fn; t[0] = 0x49; t[1] = 0xbb; memcpy(t + 2, &a, 8); t[10] = 0x41; t[11] = 0xff; t[12] = 0xe3; return (uint64_t)(uintptr_t)t; }\n"
+    "static int cload(CI *c, const uint8_t *buf, size_t sz) {\n"
+    "  memset(c, 0, sizeof(*c)); c->f = (uint8_t *)buf; c->h = (CH *)c->f;\n"
+    "  if (c->h->m != 0x8664 || c->h->ns >= 64) return 1;\n"
+    "  c->sc = (CS *)(c->f + sizeof(CH) + c->h->os); c->sy = (CY *)(c->f + c->h->sp); c->st = (char *)(c->sy + c->h->nsy);\n"
+    "  size_t off = 0;\n"
+    "  for (uint16_t i = 0; i < c->h->ns; i++) {\n"
+    "    if (skp(&c->sc[i])) continue;\n"
+    "    off = (off + 4095) & ~4095UL; size_t s = c->sc[i].rs ? c->sc[i].rs : c->sc[i].vs; off += s ? s : 64;\n"
+    "  }\n"
+    "  off = (off + 4095) & ~4095UL; size_t toff = off; off += 4096; c->msz = off;\n"
+    "  c->base = mmap(NULL, off, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "  if (c->base == MAP_FAILED) return 2;\n"
+    "  c->th = c->base + toff; off = 0;\n"
+    "  for (uint16_t i = 0; i < c->h->ns; i++) {\n"
+    "    if (skp(&c->sc[i])) continue;\n"
+    "    off = (off + 4095) & ~4095UL; c->sb[i] = (uint64_t)(uintptr_t)(c->base + off);\n"
+    "    if (c->sc[i].rp && c->sc[i].rs) memcpy(c->base + off, c->f + c->sc[i].rp, c->sc[i].rs);\n"
+    "    size_t s = c->sc[i].rs ? c->sc[i].rs : c->sc[i].vs; off += s ? s : 64;\n"
+    "  }\n"
+    "  uint64_t *sa = calloc(c->h->nsy, sizeof(uint64_t));\n"
+    "  for (uint32_t i = 0; i < c->h->nsy; i++) {\n"
+    "    CY *s = &c->sy[i]; char nb[9]; const char *nm = snm(c, s, nb);\n"
+    "    if (s->sc > 0 && s->sc <= c->h->ns) sa[i] = c->sb[s->sc - 1] + s->v;\n"
+    "    else if (s->sc == 0 && s->cl == 2) {\n"
+    "      const char *im = strncmp(nm, \"__imp_\", 6) == 0 ? nm + 6 : nm; void *fn = NULL;\n"
+    "      if (!strcmp(im, \"FlsAlloc\")) fn = (void *)sh_fls_alloc; else if (!strcmp(im, \"FlsFree\")) fn = (void *)sh_fls_free;\n"
+    "      else if (!strcmp(im, \"FlsGetValue\")) fn = (void *)sh_fls_get; else if (!strcmp(im, \"FlsSetValue\")) fn = (void *)sh_fls_set;\n"
+    "      if (!fn) { fprintf(stderr, \"unres %s\\n\", nm); free(sa); return 3; }\n"
+    "      if (strncmp(nm, \"__imp_\", 6) == 0) { uint64_t *sl = (uint64_t *)(c->th + (size_t)c->nt++ * 16); *sl = (uint64_t)(uintptr_t)fn; sa[i] = (uint64_t)(uintptr_t)sl; }\n"
+    "      else sa[i] = thk(c, fn);\n"
+    "    }\n"
+    "    i += s->ax;\n"
+    "  }\n"
+    "  for (uint16_t i = 0; i < c->h->ns; i++) {\n"
+    "    if (skp(&c->sc[i]) || !c->sc[i].nr) continue;\n"
+    "    CR *rs = (CR *)(c->f + c->sc[i].rlp);\n"
+    "    for (uint16_t k = 0; k < c->sc[i].nr; k++) {\n"
+    "      uint8_t *p = (uint8_t *)(uintptr_t)(c->sb[i] + rs[k].va); uint64_t tg = sa[rs[k].sy];\n"
+    "      if (rs[k].ty == 1) { int64_t a; memcpy(&a, p, 8); uint64_t v = tg + (uint64_t)a; memcpy(p, &v, 8); }\n"
+    "      else if (rs[k].ty == 4) { int32_t a; memcpy(&a, p, 4); int32_t d = (int32_t)((int64_t)tg + a - (int64_t)(uintptr_t)(p + 4)); memcpy(p, &d, 4); }\n"
+    "      else { free(sa); return 4; }\n"
+    "    }\n"
+    "  }\n"
+    "  free(sa); (void)sz; return 0;\n}\n"
+    "static void *cfind(const CI *c, const char *nm) {\n"
+    "  for (uint32_t i = 0; i < c->h->nsy; i++) {\n"
+    "    CY *s = &c->sy[i]; char nb[9];\n"
+    "    if (s->sc > 0 && s->cl == 2 && !strcmp(snm(c, s, nb), nm)) return (void *)(uintptr_t)(c->sb[s->sc - 1] + s->v);\n"
+    "    i += s->ax;\n"
+    "  }\n"
+    "  return NULL;\n}\n"
+    "static uint64_t ex_f(double a, int64_t b, uint64_t c, int32_t d) { return (c >> 40) + (c & 1023ULL) + (uint64_t)(((b >> 40) & 1048575LL) + (b & 1023LL) + (d & 255) + (a > 0.0 ? 17 : 3)); }\n"
+    "static uint64_t ex_r(int32_t a, int32_t b, uint64_t c, int64_t d) { return (c >> 40) + (c & 1023ULL) + (uint64_t)(((d >> 40) & 1048575LL) + (d & 1023LL) + (a & 255) + ((b & 255) << 8)); }\n"
+    "static uint64_t ex_ri(int64_t a, int64_t b) { uint64_t u = (uint64_t)a; return (u >> 40) + (u & 1023ULL) + (uint64_t)(((b >> 40) & 1048575LL) + (b & 1023LL)); }\n"
+    "static uint64_t ex_2t(int64_t a, uint64_t b, int64_t c) { return (b >> 40) + (b & 1023ULL) + (uint64_t)(((a >> 40) & 1048575LL) + (a & 1023LL) + ((c >> 40) & 1048575LL) + (c & 1023LL)); }\n"
+    "typedef MS int32_t (*f_sh)(void); typedef MS const char *(*f_le)(void);\n"
+    "typedef MS uint64_t (*f_p0)(double, int64_t, uint64_t, int32_t); typedef MS uint64_t (*f_p1)(int32_t, double, int64_t, uint64_t);\n"
+    "typedef MS uint64_t (*f_p2)(uint64_t, int32_t, double, int64_t); typedef MS uint64_t (*f_p3)(int64_t, uint64_t, int32_t, double);\n"
+    "typedef MS uint64_t (*f_rr)(int32_t, int32_t, uint64_t, int64_t); typedef MS uint64_t (*f_tr)(int32_t, int32_t, int64_t, uint64_t);\n"
+    "typedef MS uint64_t (*f_ri)(int64_t, int64_t); typedef MS uint64_t (*f_2t)(int64_t, uint64_t, int64_t);\n"
+    "int main(int argc, char **argv) {\n"
+    "  if (argc != 2) return 1;\n"
+    "  FILE *fp = fopen(argv[1], \"rb\");\n"
+    "  if (!fp) return 2;\n"
+    "  fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET); uint8_t *buf = malloc((size_t)sz);\n"
+    "  if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) return 3;\n"
+    "  fclose(fp);\n"
+    "  const int64_t ok_t[] = {0, 1234567890123LL, (1LL << 60) - 1, -(1LL << 60)};\n"
+    "  const int64_t bad_t[] = {1LL << 60, -(1LL << 60) - 1, INT64_MAX, INT64_MIN};\n"
+    "  const uint64_t raw_v[] = {UINT64_MAX, 1ULL << 60, (uint64_t)INT64_MIN, (uint64_t)INT64_MAX};\n"
+    "  for (int k = 0; k < 8; k++) for (int m = 0; m < 2; m++) for (int i = 0; i < 4; i++) {\n"
+    "    CI img;\n"
+    "    if (cload(&img, buf, (size_t)sz) != 0) return 10;\n"
+    "    f_sh shut = (f_sh)cfind(&img, \"s4_alien_lib_shutdown\"); f_le lerr = (f_le)cfind(&img, \"s4_alien_last_error\");\n"
+    "    int64_t tv = m ? bad_t[i] : ok_t[i]; uint64_t rv = m ? 7ULL : raw_v[i]; uint64_t g = 0, w = 0;\n"
+    "    if (k == 0) { f_p0 f = (f_p0)cfind(&img, \"s_win4_p0\"); g = f(2.5, tv, rv, 41); w = ex_f(2.5, tv, rv, 41); }\n"
+    "    else if (k == 1) { f_p1 f = (f_p1)cfind(&img, \"s_win4_p1\"); g = f(41, -1.5, tv, rv); w = ex_f(-1.5, tv, rv, 41); }\n"
+    "    else if (k == 2) { f_p2 f = (f_p2)cfind(&img, \"s_win4_p2\"); g = f(rv, 41, 2.5, tv); w = ex_f(2.5, tv, rv, 41); }\n"
+    "    else if (k == 3) { f_p3 f = (f_p3)cfind(&img, \"s_win4_p3\"); g = f(tv, rv, 41, -1.5); w = ex_f(-1.5, tv, rv, 41); }\n"
+    "    else if (k == 4) { f_rr f = (f_rr)cfind(&img, \"s_rdx_raw_rcx_tag\"); g = f(7, 19, rv, tv); w = ex_r(7, 19, rv, tv); }\n"
+    "    else if (k == 5) { f_tr f = (f_tr)cfind(&img, \"s_rdx_tag_rcx_raw\"); g = f(7, 19, tv, rv); w = ex_r(7, 19, rv, tv); }\n"
+    "    else if (k == 6) { f_ri f = (f_ri)cfind(&img, \"s_raw_i64_tag\"); g = f((int64_t)rv, tv); w = ex_ri((int64_t)rv, tv); }\n"
+    "    else { f_2t f = (f_2t)cfind(&img, \"s_two_tag_raw\"); g = f(12345LL, rv, tv); w = ex_2t(12345LL, rv, tv); }\n"
+    "    if (m ? (g != 999999ULL || lerr() == NULL) : (g != w || lerr() != NULL)) { fprintf(stderr, \"W64_FAIL k=%d m=%d i=%d g=%llu w=%llu\\n\", k, m, i, (unsigned long long)g, (unsigned long long)w); return 20 + k; }\n"
+    "    if (m) { f_ri f = (f_ri)cfind(&img, \"s_raw_i64_tag\"); if (f(INT64_MIN, 7) != ex_ri(INT64_MIN, 7) || lerr() != NULL) return 40; }\n"
+    "    if (shut() != 0) return 50;\n"
+    "    munmap(img.base, img.msz);\n"
+    "  }\n"
+    "  free(buf); printf(\"WIN64_SOUND_OK\\n\"); return 0;\n}\n"))
+
+;; Scan 32-bit LE AArch64 words from `pos` up to the first `ret` (`0xd65f03c0` = 3596551104) for instruction word `want`.
+;; True when 32-bit LE AArch64 word at `pos` is `bl <tgt-off>`.
+(def- a64-bl-tgt-p ((b str) (pos i64) (lim i64) (tgt-off i64)) -> bool
+  (if (or (fx< pos 0) (fx> (fx+ pos 4) lim))
+    nil
+    (let ((bw (u32 b pos)))
+      (if (not (fx= (fxand bw 4227858432) 2483027968))
+        nil
+        (let* ((i26 (fxand bw 67108863))
+               (s26 (if (fx>= i26 33554432) (fx- i26 67108864) i26)))
+          (fx= (fx+ pos (fx* s26 4)) tgt-off))))))
+
+;; Decode signed imm19 target offset for AArch64 B.cond / CBZ / CBNZ at `pos`, or -1 if out of bounds.
+(def- a64-imm19-tgt ((b str) (pos i64) (lim i64)) -> i64
+  (let* ((w (u32 b pos))
+         (i19 (fxand (fxshr w 5) 524287))
+         (s19 (if (fx>= i19 262144) (fx- i19 524288) i19))
+         (tgt (fx+ pos (fx* s19 4))))
+    (if (or (fx< tgt 0) (fx> (fx+ tgt 4) lim)) -1 tgt)))
+
+;; True when AArch64 instruction at `bne-pos` is `b.ne` targeting `bl <ovf-off>`.
+(def- a64-bne-bl-ovf-p ((b str) (bne-pos i64) (lim i64) (ovf-off i64)) -> bool
+  (if (not (fx= (fxand (u32 b bne-pos) 4278190111) 1409286145))
+    nil
+    (a64-bl-tgt-p b (a64-imm19-tgt b bne-pos lim) lim ovf-off)))
+
+;; Scan up to `ret` for 32-bit LE AArch64 word `want`; return offset right after it, or -1.
+(def- a64-slow-find-word ((b str) (pos i64) (lim i64) (want i64)) -> i64
+  (if (fx> (fx+ pos 4) lim)
+    -1
+    (let ((w (u32 b pos)))
+      (cond
+        ((fx= w want) (fx+ pos 4))
+        ((fx= w 3596551104) -1)
+        (t (a64-slow-find-word b (fx+ pos 4) lim want))))))
+
+;; Scan up to `ret` for `bl <enter-off>` followed by `cbnz x9, <err>` whose target follows `bl <ovf-off>`.
+(def- a64-slow-find-enter ((b str) (pos i64) (lim i64) (enter-off i64) (ovf-off i64)) -> i64
+  (if (fx> (fx+ pos 8) lim)
+    -1
+    (let ((w (u32 b pos)))
+      (cond
+        ((a64-bl-tgt-p b pos lim enter-off)
+         (let ((cw (u32 b (fx+ pos 4))))
+           (if (and (fx= (fxand cw 4278190111) 3036676105)
+                    (a64-bl-tgt-p b (fx- (a64-imm19-tgt b (fx+ pos 4) lim) 4) lim ovf-off))
+             (fx+ pos 8)
+             -1)))
+        ((fx= w 3596551104) -1)
+        (t (a64-slow-find-enter b (fx+ pos 4) lim enter-off ovf-off))))))
+
+;; Scan up to `ret` for `cmp x9, x<r>` (`want`) + `b.ne -> bl <ovf-off>`; return offset right after `b.ne`, or -1.
+(def- a64-slow-find-cmp-bne ((b str) (pos i64) (lim i64) (want i64) (ovf-off i64)) -> i64
+  (if (fx> (fx+ pos 8) lim)
+    -1
+    (let ((w (u32 b pos)))
+      (cond
+        ((and (fx= w want) (a64-bne-bl-ovf-p b (fx+ pos 4) lim ovf-off)) (fx+ pos 8))
+        ((fx= w 3596551104) -1)
+        (t (a64-slow-find-cmp-bne b (fx+ pos 4) lim want ovf-off))))))
+
+;; Scan up to `ret` for `bl <fast-off>` followed by `ldp x29, x30, [sp], #16` and `ret`.
+(def- a64-slow-has-fast-ret ((b str) (pos i64) (lim i64) (fast-off i64)) -> bool
+  (if (fx> (fx+ pos 12) lim)
+    nil
+    (let ((w (u32 b pos)))
+      (cond
+        ((and (a64-bl-tgt-p b pos lim fast-off)
+              (fx= (u32 b (fx+ pos 4)) 2831252477)
+              (fx= (u32 b (fx+ pos 8)) 3596551104))
+         t)
+        ((fx= w 3596551104) nil)
+        (t (a64-slow-has-fast-ret b (fx+ pos 4) lim fast-off))))))
+
+;; Locate `qemu-aarch64` or `qemu-aarch64-static` via `PATH` (`sh/find-qemu-aarch64`), with `$HOME/bin` fallback.
+(def- find-qemu-a64 () -> (? str) (!fs-ro !exec)
+  (let ((q (sh/find-qemu-aarch64)))
+    (if (stringp q)
+      q
+      (let ((h (sh/getenv "HOME")))
+        (if (and (stringp h) (fx> (len h) 0))
+          (let ((p1 (cat h "/bin/qemu-aarch64")) (p2 (cat h "/bin/qemu-aarch64-static")))
+            (cond
+              ((and (sh/file-p p1) (sh/exec-p p1)) p1)
+              ((and (sh/file-p p2) (sh/exec-p p2)) p2)
+              (t nil)))
+          nil)))))
+
+;; Check one AArch64 `xa_lf_slow_<sym>` handler: `bl rt_leaf_slow_enter` + `cbnz x9 -> err` (right after `bl rt_pl_set_ovf_err`),
+;; then per-reg `sbfm 9 r 0 60` -> `cmp-r 9 r` + `b.ne -> bl rt_pl_set_ovf_err` -> `lsl x<r>, x<r>, #3` -> `bl xa_lf_fast_<sym>`
+;; + `ldp x29, x30, [sp], #16` + `ret`, and every reg in `forbid-u` has NEITHER `sbfm` NOR `ubfm`.
+(def- a64-check-slow-regs ((b str) (toff i64) (sym str) (req-i64 (list i64)) (forbid-u (list i64))) -> bool
+  (let* ((sv (elf-sym-val b (cat "xa_lf_slow_" sym)))
+         (ev (elf-sym-val b "rt_leaf_slow_enter"))
+         (ov (elf-sym-val b "rt_pl_set_ovf_err"))
+         (fv (elf-sym-val b (cat "xa_lf_fast_" sym)))
+         (p (if (fx>= sv 0) (fx+ toff sv) -1))
+         (ent-off (if (fx>= ev 0) (fx+ toff ev) -1))
+         (ovf-off (if (fx>= ov 0) (fx+ toff ov) -1))
+         (fast-off (if (fx>= fv 0) (fx+ toff fv) -1))
+         (lim (len b)))
+    (if (or (fx< p 0) (fx< ent-off 0) (fx< ovf-off 0) (fx< fast-off 0))
+      nil
+      (let ((after-ent (a64-slow-find-enter b p lim ent-off ovf-off)))
+        (and (fx>= after-ent 0)
+             (a64-req-i64-loop b after-ent lim req-i64 ovf-off fast-off)
+             (a64-forbid-loop b p lim forbid-u))))))
+
+(def- a64-req-i64-loop ((b str) (p i64) (lim i64) (rs (list i64)) (ovf-off i64) (fast-off i64)) -> bool
+  (if (null rs) t
+    (let* ((r (car rs))
+           (p1 (a64-slow-find-word b p lim (fxor 2470506505 (fxshl r 5))))
+           (p2 (if (fx>= p1 0) (a64-slow-find-cmp-bne b p1 lim (fxor 3942646079 (fxshl r 16)) ovf-off) -1))
+           (p3 (if (fx>= p2 0) (a64-slow-find-word b p2 lim (fxor 3548246016 (fxor (fxshl r 5) r))) -1)))
+      (if (and (fx>= p3 0) (a64-slow-has-fast-ret b p3 lim fast-off))
+        (a64-req-i64-loop b p lim (cdr rs) ovf-off fast-off)
+        nil))))
+
+(def- a64-forbid-loop ((b str) (p i64) (lim i64) (rs (list i64))) -> bool
+  (if (null rs) t
+    (let ((r (car rs)))
+      (if (or (fx>= (a64-slow-find-word b p lim (fxor 2470506505 (fxshl r 5))) 0)
+              (fx>= (a64-slow-find-word b p lim (fxor 3548183561 (fxshl r 5))) 0))
+        nil
+        (a64-forbid-loop b p lim (cdr rs))))))
+
+;; Verify AArch64 pure-leaf slow-path range checks via ELF64 machine-code scan (always) and qemu-aarch64 (when present).
+(def- test-a64-leaf-soundness ((alien str) (wd str) (s4 str) (s6 str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((o4 (cat wd "/sound4_a64.o"))
+         (o6 (cat wd "/sound6_a64.o"))
+         (c4 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "s4_" "--file" s4 "--out-obj" o4) ""))
+         (c6 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "s6_" "--file" s6 "--out-obj" o6) ""))
+         (b4 (if (fx= (at c4 0) 0) (read-file o4) ""))
+         (b6 (if (fx= (at c6 0) 0) (read-file o6) ""))
+         (t4 (if (fx> (len b4) 64) (elf-text-off b4 (u64 b4 40) (u16 b4 60) 0) -1))
+         (t6 (if (fx> (len b6) 64) (elf-text-off b6 (u64 b6 40) (u16 b6 60) 0) -1))
+         (i4 (if (fx> (len b4) 64) (inspect-obj b4) (vec -1 -1 -1)))
+         (i6 (if (fx> (len b6) 64) (inspect-obj b6) (vec -1 -1 -1)))
+         (mc-ok (and (fx= (at c4 0) 0) (fx= (at c6 0) 0) (fx= (at i4 2) 0) (fx= (at i6 2) 0)
+                     (fx<= (at i4 1) 4) (fx<= (at i6 1) 4)
+                     (a64-check-slow-regs b4 t4 "s_win4_p0" '(0) '(1))
+                     (a64-check-slow-regs b4 t4 "s_win4_p1" '(1) '(2))
+                     (a64-check-slow-regs b4 t4 "s_win4_p2" '(2) '(0))
+                     (a64-check-slow-regs b4 t4 "s_win4_p3" '(0) '(1))
+                     (a64-check-slow-regs b4 t4 "s_rdx_raw_rcx_tag" '(3) '(2))
+                     (a64-check-slow-regs b4 t4 "s_rdx_tag_rcx_raw" '(2) '(3))
+                     (a64-check-slow-regs b4 t4 "s_raw_i64_tag" '(1) '(0))
+                     (a64-check-slow-regs b4 t4 "s_two_tag_raw" '(0 2) '(1))
+                     (a64-check-slow-regs b6 t6 "s_sysv_6gpr" '(5) '(1 4))))
+         (f1 (chk mc-ok
+               "aarch64-linux pure-leaf slow handlers emit exact per-register sbfm/cmp/b.ne->rt_pl_set_ovf_err/lsl#3 checks for tagged i64 and skip raw u64/i64 (0 GC)"
+               (cat (at c4 2) (at c6 2)) f0))
+         (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
+         (a64-q (find-qemu-a64)))
+    (cond
+      ((not mc-ok) f1)
+      ((and (stringp a64-cc) (stringp a64-q))
+       (let* ((aexe (cat wd "/host_sound_a64_exe"))
+              (al (sh/exec-cmd (list a64-cc "-O2" "-static" (cat wd "/host_sound_sysv.c") o4 o6 "-lpthread" "-o" aexe) ""))
+              (ar (if (fx= (at al 0) 0) (sh/exec-cmd (list "timeout" "60" a64-q aexe) "") (vec 1 "" (at al 2)))))
+         (chk (and (fx= (at al 0) 0) (fx= (at ar 0) 0) (s/contains (at ar 1) "SYSV_SOUND_OK"))
+           "aarch64-linux live qemu-aarch64 executes all 9 mixed pure-leaf cold/warm range-check exports"
+           (cat (at al 2) (at ar 1) (at ar 2)) f1)))
+      (t
+       (print
+         (cat "  [SKIP] aarch64-linux live pure-leaf soundness exec: "
+           (cond
+             ((stringp a64-cc) "qemu-aarch64")
+             ((stringp a64-q) "aarch64-linux-gnu-gcc")
+             (t "aarch64-linux-gnu-gcc and qemu-aarch64"))
+           " not found"))
+       f1))))
+
+;; Compile one single-export source for `tgt` and verify it does NOT pure-leaf shake (gc > 0).
+(def- check-noshake-obj ((alien str) (wd str) (tag str) (tgt str) (pfx str) (src-str str) (msg str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sf (cat wd "/ns_" tag ".aln")) (of (cat wd "/ns_" tag ".o"))
+         (_w (write-file sf src-str))
+         (cr (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--lib-prefix" pfx "--file" sf "--out-obj" of) ""))
+         (ins (if (fx= (at cr 0) 0) (inspect-obj (read-file of)) (vec -1 -1 -1))))
+    (chk (and (fx= (at cr 0) 0) (fx> (at ins 2) 0)) msg (cat (at cr 2) " gc=" (str (at ins 2))) f0)))
+
+;; Negative non-shaking discriminators: C u64/i64 + Alien int + generic compare, mixed tagged-i64 + generic-u64,
+;; and stack-arg boundary exports (7-GPR SysV, 9-FP SysV, 5-slot Win64, 9-GPR AArch64) must NOT shake.
+(def- test-noshake-discriminators ((alien str) (cc (? str)) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((su (cat wd "/ns_u64.aln")) (si (cat wd "/ns_i64.aln")) (s7 (cat wd "/ns_7gp.aln"))
+         (_wu (write-file su "(def u64-cmp ((p int)) -> i64 (if (< p 1000) 1 2))\n(export-c \"ns_u64_cmp\" u64-cmp ((p u64)) -> i64 :on-error -77)\n"))
+         (_wi (write-file si "(def i64-cmp ((p int)) -> i64 (if (< p 1000) 1 2))\n(export-c \"ns_i64_cmp\" i64-cmp ((p i64)) -> i64 :on-error -77)\n"))
+         (_w7 (write-file s7 "(def sum7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64 (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx* g 100))))\n(export-c \"ns_sum7\" sum7 ((a i32) (b i32) (c i32) (d i32) (e i32) (f i32) (g i32)) -> i64 :on-error -77)\n"))
+         (ou (cat wd "/ns_u64.o")) (oi (cat wd "/ns_i64.o")) (o7 (cat wd "/ns_7gp.o"))
+         (cu (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "nu_" "--file" su "--out-obj" ou) ""))
+         (ci (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "ni_" "--file" si "--out-obj" oi) ""))
+         (c7 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "n7_" "--file" s7 "--out-obj" o7) ""))
+         (iu (if (fx= (at cu 0) 0) (inspect-obj (read-file ou)) (vec -1 -1 -1)))
+         (ii (if (fx= (at ci 0) 0) (inspect-obj (read-file oi)) (vec -1 -1 -1)))
+         (i7 (if (fx= (at c7 0) 0) (inspect-obj (read-file o7)) (vec -1 -1 -1)))
+         (f1 (->> f0
+               (chk (and (fx= (at cu 0) 0) (fx> (at iu 2) 0))
+                 "C u64 + Alien int + generic compare export does NOT pure-leaf shake (preserves BigInt >= 2^60)" (cat (at cu 2) " gc=" (str (at iu 2))))
+               (chk (and (fx= (at ci 0) 0) (fx> (at ii 2) 0))
+                 "C i64 + Alien int + generic compare export does NOT pure-leaf shake (preserves BigInt >= 2^60)" (cat (at ci 2) " gc=" (str (at ii 2))))
+               (chk (and (fx= (at c7 0) 0) (fx> (at i7 2) 0))
+                 "7-GPR SysV stack-arg export does NOT pure-leaf shake" (cat (at c7 2) " gc=" (str (at i7 2))))
+               (check-noshake-obj alien wd "mix_u64" "x86-64-linux" "nmu_"
+                 "(def mix-u64-cmp ((a i64) (p int)) -> i64 (if (< p 1000) a (fx+ a 1)))\n(export-c \"ns_mix_u64\" mix-u64-cmp ((a i64) (p u64)) -> i64 :on-error -77)\n"
+                 "mixed tagged-i64 + C u64/Alien int generic compare export does NOT pure-leaf shake")
+               (check-noshake-obj alien wd "fp9" "x86-64-linux" "nfp_"
+                 "(def fsum9 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64)) -> f64 (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ (f64+ e f) (f64+ g h)) (f64* k 100.0))))\n(export-c \"ns_fp9\" fsum9 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64)) -> f64)\n"
+                 "9-FP SysV stack-arg export does NOT pure-leaf shake")
+               (check-noshake-obj alien wd "win5" "x86-64-pc-windows-msvc" "nw5_"
+                 "(def sum5 ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 (fx+ (fx+ a b) (fx+ (fx+ c d) (fx* e 100))))\n(export-c \"ns_win5\" sum5 ((a i32) (b i32) (c i32) (d i32) (e i32)) -> i64 :on-error -77)\n"
+                 "5-slot Win64 stack-arg export does NOT pure-leaf shake")
+               (check-noshake-obj alien wd "a64_9" "aarch64-linux" "na9_"
+                 "(def sum9 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64)) -> i64 (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ (fx+ e f) (fx+ g h)) (fx* k 100))))\n(export-c \"ns_a64_9\" sum9 ((a i32) (b i32) (c i32) (d i32) (e i32) (f i32) (g i32) (h i32) (k i32)) -> i64 :on-error -77)\n"
+                 "9-GPR AArch64 stack-arg export does NOT pure-leaf shake"))))
+    (if (and (stringp cc) (fx= (at cu 0) 0) (fx= (at ci 0) 0) (fx= (at c7 0) 0))
+      (let* ((h1 (cat wd "/h_ns_u.c")) (h2 (cat wd "/h_ns_i.c")) (h3 (cat wd "/h_ns_7.c"))
+             (e1 (cat wd "/e_ns_u")) (e2 (cat wd "/e_ns_i")) (e3 (cat wd "/e_ns_7"))
+             (_w1 (write-file h1
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int64_t ns_u64_cmp(uint64_t); extern const char *nu_alien_last_error(void);\n"
+                         "extern int32_t nu_alien_lib_thread_detach(void); extern int32_t nu_alien_lib_shutdown(void);\n"
+                         "int main(void) {\n"
+                         "  if (ns_u64_cmp(500) != 1 || ns_u64_cmp(1ULL << 60) != 2 || ns_u64_cmp(1ULL << 63) != 2 || ns_u64_cmp(UINT64_MAX) != 2 || nu_alien_last_error() != NULL) return 1;\n"
+                         "  if (nu_alien_lib_thread_detach() != 0 || nu_alien_lib_shutdown() != 0) return 2;\n"
+                         "  printf(\"NS_U64_OK\\n\"); return 0;\n}\n")))
+             (_w2 (write-file h2
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int64_t ns_i64_cmp(int64_t); extern const char *ni_alien_last_error(void);\n"
+                         "extern int32_t ni_alien_lib_thread_detach(void); extern int32_t ni_alien_lib_shutdown(void);\n"
+                         "int main(void) {\n"
+                         "  if (ns_i64_cmp(500) != 1 || ns_i64_cmp(1LL << 60) != 2 || ns_i64_cmp(INT64_MAX) != 2 || ns_i64_cmp(INT64_MIN) != 1 || ni_alien_last_error() != NULL) return 1;\n"
+                         "  if (ni_alien_lib_thread_detach() != 0 || ni_alien_lib_shutdown() != 0) return 2;\n"
+                         "  printf(\"NS_I64_OK\\n\"); return 0;\n}\n")))
+             (_w3 (write-file h3
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int64_t ns_sum7(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t); extern const char *n7_alien_last_error(void);\n"
+                         "extern int32_t n7_alien_lib_thread_detach(void); extern int32_t n7_alien_lib_shutdown(void);\n"
+                         "int main(void) {\n"
+                         "  if (ns_sum7(1, 2, 3, 4, 5, 6, 7) != 721 || ns_sum7(10, 20, 30, 40, 50, 60, 9) != 1110 || n7_alien_last_error() != NULL) return 1;\n"
+                         "  if (n7_alien_lib_thread_detach() != 0 || n7_alien_lib_shutdown() != 0) return 2;\n"
+                         "  printf(\"NS_7GP_OK\\n\"); return 0;\n}\n")))
+             (m1 (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" h1 ou "-o" e1) ""))
+             (r1 (if (fx= (at m1 0) 0) (sh/exec-cmd (list e1) "") (vec 1 "" (at m1 2))))
+             (m2 (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" h2 oi "-o" e2) ""))
+             (r2 (if (fx= (at m2 0) 0) (sh/exec-cmd (list e2) "") (vec 1 "" (at m2 2))))
+             (m3 (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" h3 o7 "-o" e3) ""))
+             (r3 (if (fx= (at m3 0) 0) (sh/exec-cmd (list e3) "") (vec 1 "" (at m3 2)))))
+        (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "NS_U64_OK")
+                  (fx= (at r2 0) 0) (s/contains (at r2 1) "NS_I64_OK")
+                  (fx= (at r3 0) 0) (s/contains (at r3 1) "NS_7GP_OK"))
+          "x86-64 live C hosts verify non-shaken u64/i64 BigInt compare (2^60, 2^63, UINT64_MAX, INT64_MIN) and 7-GPR stack args"
+          (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0)) " r3=" (str (at r3 0)) " " (at r1 2) (at r2 2) (at r3 2)) f1))
+      f1)))
+
+;; Full per-register pure-leaf soundness suite across x86-64 SysV, Win64 COFF, AArch64, and negative discriminators.
+(def- test-leaf-range-soundness ((alien str) (cc (? str)) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((s4 (cat wd "/leaf_sound4.aln")) (s6 (cat wd "/leaf_sound6.aln"))
+         (sc (cat wd "/host_sound_sysv.c"))
+         (_w4 (write-file s4 (leaf-sound4-src))) (_w6 (write-file s6 (leaf-sound6-src)))
+         (_ws (write-file sc (host-sound-sysv-c)))
+         (o4x (cat wd "/sound4_x64.o")) (o6x (cat wd "/sound6_x64.o")) (o4w (cat wd "/sound4_win64.o"))
+         (c4x (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "s4_" "--file" s4 "--out-obj" o4x) ""))
+         (c6x (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "s6_" "--file" s6 "--out-obj" o6x) ""))
+         (c4w (sh/exec-cmd (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--lib-prefix" "s4_" "--file" s4 "--out-obj" o4w) ""))
+         (i4x (if (fx= (at c4x 0) 0) (inspect-obj (read-file o4x)) (vec -1 -1 -1)))
+         (i6x (if (fx= (at c6x 0) 0) (inspect-obj (read-file o6x)) (vec -1 -1 -1)))
+         (i4w (if (fx= (at c4w 0) 0) (inspect-obj (read-file o4w)) (vec -1 -1 -1)))
+         (f1 (->> f0
+               (chk (and (fx= (at c4x 0) 0) (fx= (at i4x 2) 0) (fx<= (at i4x 1) 4)
+                         (fx= (at c6x 0) 0) (fx= (at i6x 2) 0) (fx<= (at i6x 1) 4)
+                         (fx= (at c4w 0) 0) (fx= (at i4w 2) 0) (fx<= (at i4w 1) 4))
+                 "x86-64 SysV (4-param & 6-GPR) and Win64 COFF mixed f64/i32/tagged-i64/raw-u64 leaves shake to 0 GC / <= 4 undefs"
+                 (cat (at c4x 2) (at c6x 2) (at c4w 2)))
+               (test-a64-leaf-soundness alien wd s4 s6)
+               (test-noshake-discriminators alien cc wd))))
+    (if (and (stringp cc) (fx= (at c4x 0) 0) (fx= (at c6x 0) 0) (fx= (at c4w 0) 0))
+      (let* ((se (cat wd "/host_sound_sysv_exe"))
+             (wc (cat wd "/host_sound_win64.c")) (we (cat wd "/host_sound_win64_exe"))
+             (_ww (write-file wc (host-sound-win64-c)))
+             (cs (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" sc o4x o6x "-o" se) ""))
+             (rs (if (fx= (at cs 0) 0) (sh/exec-cmd (list se) "") (vec 1 "" (at cs 2))))
+             (cw (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" wc "-o" we) ""))
+             (rw (if (fx= (at cw 0) 0) (sh/exec-cmd (list we o4w) "") (vec 1 "" (at cw 2)))))
+        (->> f1
+          (chk (and (fx= (at cs 0) 0) (fx= (at rs 0) 0) (s/contains (at rs 1) "SYSV_SOUND_OK"))
+            "x86-64 SysV live host verifies cold+warm per-register range checks (rdx/rcx, r8/r9, f64, raw u64/i64, +-2^60, INT64_MIN/MAX)"
+            (cat (at cs 2) (at rs 1) (at rs 2)))
+          (chk (and (fx= (at cw 0) 0) (fx= (at rw 0) 0) (s/contains (at rw 1) "WIN64_SOUND_OK"))
+            "Win64 COFF ms_abi loader verifies cold+warm positional vs packed range checks across all 4 f64 slots and boundary values"
+            (cat (at cw 2) (at rw 1) (at rw 2)))))
+      f1)))
+
+;; Regression test for mixed `(i32, raw-u64-mod u64)` pure-leaf dead-GC shaking (0 undefs, 0 GC, cold == warm parity).
+(def- test-mixed-raw-u64-leaf ((alien str) (cc (? str)) (wd str) (f0 i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((msrc (cat wd "/leaf_mix_u64.aln"))
+         (_wm (write-file msrc
+                (cat "(def u64-mix ((a i64) (b int)) -> int (u64+ (u64-and b 255) (fxand a 255)))\n"
+                     "(export-c \"u64_mix\" u64-mix ((a i32) (b u64)) -> u64 :on-error 999)\n")))
+         (f1 (->> f0
+               (check-target alien msrc wd "x86-64-linux" "-O2" 6144 0 "mixu64")
+               (check-target alien msrc wd "aarch64-linux-android" "-O2" 6144 0 "mixu64")
+               (check-target alien msrc wd "aarch64-apple-ios" "-O2" 6144 0 "mixu64")
+               (check-target alien msrc wd "x86-64-pc-windows-msvc" "-O2" 6144 0 "mixu64"))))
+    (if (stringp cc)
+      (let* ((mc (cat wd "/host_mix_u64.c"))
+             (me (cat wd "/host_mix_u64_exe"))
+             (_wc (write-file mc
+                    (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                         "extern int32_t pl_alien_lib_shutdown(void);\n"
+                         "extern const char *pl_alien_last_error(void);\n"
+                         "extern uint64_t u64_mix(int32_t a, uint64_t b);\n"
+                         "int main(void) {\n"
+                         "  uint64_t cold = u64_mix(10, UINT64_MAX);\n"
+                         "  uint64_t warm = u64_mix(10, UINT64_MAX);\n"
+                         "  if (cold != 265 || warm != 265 || pl_alien_last_error() != NULL) return 1;\n"
+                         "  if (pl_alien_lib_shutdown() != 0) return 2;\n"
+                         "  printf(\"LEAF_MIX_U64_OK\\n\"); return 0;\n}\n")))
+             (cm (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" mc (cat wd "/leaf_mixu64_x86-64-linux.o") "-o" me) ""))
+             (rm (if (fx= (at cm 0) 0) (sh/exec-cmd (list me) "") (vec 1 "" (at cm 2)))))
+        (chk (and (fx= (at cm 0) 0) (fx= (at rm 0) 0) (s/contains (at rm 1) "LEAF_MIX_U64_OK"))
+          "x86-64 mixed (i32, raw-u64-mod u64) pure-leaf shakes to 0 undefs/0 GC and preserves UINT64_MAX cold == warm parity"
+          (cat (at cm 2) (at rm 1) (at rm 2)) f1))
+      f1)))
+
 ;; Run all Pillar A dead-GC shaking checks across x86-64, Android AArch64, iOS AArch64, and Win64 COFF.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
@@ -485,26 +1029,35 @@
                    (test-shutdown-drain-no-livelock cc wd (cat wd "/leaf_rng_x86-64-linux.o"))))
                (progn (print "  [SKIP] x86-64 live C hosts: no cc/gcc/clang found") f1b)))
          (a64-cc (sh/which "aarch64-linux-gnu-gcc"))
-         (a64-q (sh/which "qemu-aarch64"))
-         (f2b (if (and (stringp a64-cc) (stringp a64-q))
-                (let* ((aobj (cat wd "/leaf_rng_aarch64-linux.o"))
-                       (aexe (cat wd "/host_a64_exe"))
-                       (aexemt (cat wd "/host_a64_mt_exe"))
-                       (ac (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "pl_" "--file" src "--out-obj" aobj) ""))
-                       (al1 (if (fx= (at ac 0) 0)
-                              (sh/exec-cmd (list a64-cc "-O2" "-static" (cat "-I" wd) hc aobj "-lpthread" "-o" aexe) "")
-                              (vec 1 "" (at ac 2))))
-                       (ar1 (if (fx= (at al1 0) 0) (sh/exec-cmd (list a64-q aexe) "") (vec 1 "" (at al1 2))))
-                       (al2 (if (fx= (at ac 0) 0)
-                              (sh/exec-cmd (list a64-cc "-O2" "-static" "-pthread" hmt aobj "-o" aexemt) "")
-                              (vec 1 "" (at ac 2))))
-                       (ar2 (if (fx= (at al2 0) 0) (sh/exec-cmd (list a64-q aexemt) "") (vec 1 "" (at al2 2)))))
-                  (->> f2
-                    (chk (and (fx= (at al1 0) 0) (fx= (at ar1 0) 0) (s/contains (at ar1 1) "LEAF_GC_SHAKE_LIVE_OK"))
-                      "aarch64-linux live qemu-aarch64 pure-leaf host passes" (cat (at al1 2) (at ar1 1) (at ar1 2)))
-                    (chk (and (fx= (at al2 0) 0) (fx= (at ar2 0) 0) (s/contains (at ar2 1) "LEAF_MT_ERR_ISOLATION_OK"))
-                      "aarch64-linux live qemu-aarch64 40-thread pure-leaf barrier test passes" (cat (at al2 2) (at ar2 1) (at ar2 2)))))
-                (progn (print "  [SKIP] aarch64-linux live pure-leaf link/exec: aarch64-linux-gnu-gcc or qemu-aarch64 not found") f2)))
+         (a64-q (find-qemu-a64))
+         (f2b
+           (if (and (stringp a64-cc) (stringp a64-q))
+             (let* ((aobj (cat wd "/leaf_rng_aarch64-linux.o"))
+                    (aexe (cat wd "/host_a64_exe"))
+                    (aexemt (cat wd "/host_a64_mt_exe"))
+                    (ac (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-prefix" "pl_" "--file" src "--out-obj" aobj) ""))
+                    (al1 (if (fx= (at ac 0) 0)
+                           (sh/exec-cmd (list a64-cc "-O2" "-static" (cat "-I" wd) hc aobj "-lpthread" "-o" aexe) "")
+                           (vec 1 "" (at ac 2))))
+                    (ar1 (if (fx= (at al1 0) 0) (sh/exec-cmd (list "timeout" "60" a64-q aexe) "") (vec 1 "" (at al1 2))))
+                    (al2 (if (fx= (at ac 0) 0)
+                           (sh/exec-cmd (list a64-cc "-O2" "-static" "-pthread" hmt aobj "-o" aexemt) "")
+                           (vec 1 "" (at ac 2))))
+                    (ar2 (if (fx= (at al2 0) 0) (sh/exec-cmd (list "timeout" "60" a64-q aexemt) "") (vec 1 "" (at al2 2)))))
+               (->> f2
+                 (chk (and (fx= (at al1 0) 0) (fx= (at ar1 0) 0) (s/contains (at ar1 1) "LEAF_GC_SHAKE_LIVE_OK"))
+                   "aarch64-linux live qemu-aarch64 pure-leaf host passes" (cat (at al1 2) (at ar1 1) (at ar1 2)))
+                 (chk (and (fx= (at al2 0) 0) (fx= (at ar2 0) 0) (s/contains (at ar2 1) "LEAF_MT_ERR_ISOLATION_OK"))
+                   "aarch64-linux live qemu-aarch64 40-thread pure-leaf barrier test passes" (cat (at al2 2) (at ar2 1) (at ar2 2)))))
+             (progn
+               (print
+                 (cat "  [SKIP] aarch64-linux live pure-leaf link/exec: "
+                   (cond
+                     ((stringp a64-cc) "qemu-aarch64")
+                     ((stringp a64-q) "aarch64-linux-gnu-gcc")
+                     (t "aarch64-linux-gnu-gcc and qemu-aarch64"))
+                   " not found"))
+               f2)))
          (qr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln" "--obj"
                                 (cat wd "/leaf_rng_x86-64-linux.o") "leaf_add=1,leaf_i32=1,leaf_f64=1") ""))
          (f3a (chk (and (fx= (at qr 0) 0) (s/contains (at qr 1) "FAIL=0"))
@@ -517,7 +1070,9 @@
                (chk (and (not (fx= (at dx 0) 0)) (s/contains (cat (at dx 1) (at dx 2)) "collides with"))
                  "pure-leaf x86-64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at dx 1) (at dx 2)))
                (chk (and (not (fx= (at da 0) 0)) (s/contains (cat (at da 1) (at da 2)) "collides with"))
-                 "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))))
+                 "pure-leaf aarch64 rejects export-c colliding with prefixed lifecycle symbol pl_alien_lib_init" (cat (at da 1) (at da 2)))
+               (test-mixed-raw-u64-leaf alien cc wd)
+               (test-leaf-range-soundness alien cc wd)))
          (_rm (sh/rm-rf wd)))
     (if (fx= f3 0)
       (progn (print "=== lib_leaf_gc_shake_test: ALL PASSED ===") 0)

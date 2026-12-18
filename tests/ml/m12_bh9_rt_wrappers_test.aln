@@ -330,6 +330,123 @@
 ;; 5. cuda_paged_attn.aln tests (wire injection + pure block-table boundary bugs)
 ;; ---------------------------------------------------------------------------
 
+;; Strip C string literal escapes/quotes/backslashes from a PTX macro snippet in a C header.
+(def- pa-strip-c-ptx ((src str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((c (byte src i)))
+      (cond
+        ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 110))
+         (pa-strip-c-ptx src (fx+ i 2) n (cons " " acc)))
+        ((or (fx= c 34) (fx= c 92) (fx= c 10) (fx= c 13))
+         (pa-strip-c-ptx src (fx+ i 1) n (cons " " acc)))
+        (t (pa-strip-c-ptx src (fx+ i 1) n (cons (sub src i (fx+ i 1)) acc)))))))
+
+;; Clean token punctuation (commas, brackets) from one PTX operand token.
+(def- pa-clean-tok ((tok str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all tok "," "") "[" "") "]" ""))
+
+;; Evaluate a PTX operand token against register map `regs` (either register name or decimal literal).
+(def- pa-ptx-val ((tok str) (regs (map str i64))) -> i64
+  (let ((t1 (pa-clean-tok tok)))
+    (if (has regs t1) (get regs t1) (s/parse-int-strict t1))))
+
+;; Mask integer `x` to unsigned 32 bits (modeling PTX `.u32` wraparound).
+(def- pa-u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+;; Split a PTX statement on whitespace, dropping a leading `@%pN` predicate guard.
+(def- pa-ptx-toks ((stmt str)) -> (list str)
+  (let ((ts (s/split-ws stmt)))
+    (if (and (pairp ts) (s/starts-with (car ts) "@")) (cdr ts) ts)))
+
+;; Execute one PTX address-calculation statement against `regs`, updating registers and `ST:%val` store records.
+(def- pa-ptx-step ((stmt str) (regs (map str i64))) -> (map str i64)
+  (let ((ts (pa-ptx-toks stmt)))
+    (if (null ts)
+      regs
+      (let ((op (car ts)))
+        (cond
+          ((or (equal op "not.pred") (equal op "and.pred") (equal op "setp.eq.u32")) regs)
+          ((equal op "mad.lo.u32")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (pa-u32 (fx+ (fx* (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs)))
+                          (pa-u32 (pa-ptx-val (nth 4 ts) regs))))))
+          ((equal op "mul.lo.u32")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (pa-u32 (fx* (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs))))))
+          ((equal op "add.u32")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (pa-u32 (fx+ (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs))))))
+          ((equal op "shl.b32")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (pa-u32 (fxshl (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-ptx-val (nth 3 ts) regs)))))
+          ((equal op "mul.wide.u32")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (fx* (pa-u32 (pa-ptx-val (nth 2 ts) regs)) (pa-u32 (pa-ptx-val (nth 3 ts) regs)))))
+          ((equal op "cvt.u64.u32")
+           (put regs (pa-clean-tok (nth 1 ts)) (pa-u32 (pa-ptx-val (nth 2 ts) regs))))
+          ((equal op "add.u64")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (fx+ (pa-ptx-val (nth 2 ts) regs) (pa-ptx-val (nth 3 ts) regs))))
+          ((equal op "mul.lo.u64")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (fx* (pa-ptx-val (nth 2 ts) regs) (pa-ptx-val (nth 3 ts) regs))))
+          ((equal op "shl.b64")
+           (put regs (pa-clean-tok (nth 1 ts))
+             (fxshl (pa-ptx-val (nth 2 ts) regs) (pa-ptx-val (nth 3 ts) regs))))
+          ((equal op "st.global.f32")
+           (put regs (cat "ST:" (pa-clean-tok (nth 2 ts))) (pa-ptx-val (nth 1 ts) regs)))
+          (t (error (cat "unexpected PTX op in PA address check: " op))))))))
+
+;; Execute a semicolon-separated PTX address snippet against `regs`.
+(def- pa-ptx-exec ((stmts (list str)) (regs (map str i64))) -> (map str i64)
+  (if (null stmts) regs (pa-ptx-exec (cdr stmts) (pa-ptx-step (car stmts) regs))))
+
+;; Extract substring of `s` strictly between `start-m` (inclusive if `inc-s`) and `end-m` (exclusive).
+(def- pa-slice ((s str) (start-m str) (end-m str) (inc-s bool)) -> str
+  (let* ((p0 (string-find s start-m 0))
+         (p1
+           (cond
+             ((fx< p0 0) -1)
+             (inc-s p0)
+             (t (fx+ p0 (len start-m)))))
+         (p2 (if (fx< p1 0) -1 (string-find s end-m p1))))
+    (if (or (fx< p1 0) (fx< p2 0)) (error (cat "PA PTX slice missing: " start-m " .. " end-m)) (sub s p1 p2))))
+
+;; Semantically evaluate the extracted PTX address formulas from RT_PA_REDUCE_PTX and rt_pa_emit_merge
+;; at 64-bit-overflowing coordinates (`row * np > 2^32`) to pin every shift, term, and store target.
+(def- verify-pa-ptx-64bit-addrs ((pa-hdr str)) -> bool
+  (let* ((r-blk1 (pa-strip-c-ptx (pa-slice pa-hdr "mad.lo.u32 %row, %bi, %hqn, %hqi;" "setp.le.u32 %p3" t) 0
+                   (len (pa-slice pa-hdr "mad.lo.u32 %row, %bi, %hqn, %hqi;" "setp.le.u32 %p3" t)) nil))
+         (r-blk2-raw (pa-slice pa-hdr "shl.b32 %d, %dq, 2;" "mul.lo.u32 %t0, %S, %D;" nil))
+         (r-blk2 (pa-strip-c-ptx r-blk2-raw 0 (len r-blk2-raw) nil))
+         (bi 1048576) (hqn 32) (hqi 17) (np 129) (sv 19) (dv 128) (d 84)
+         (rdm0 1000000000000) (rdl0 2000000000000) (rdt0 3000000000000)
+         (row (fx+ (fx* bi hqn) hqi))
+         (base (fx* row np))
+         (r0 (map "%bi" bi "%hqn" hqn "%hqi" hqi "%np" np "%s" sv "%D" dv "%d" d
+                  "%rdm" rdm0 "%rdl" rdl0 "%rdt" rdt0))
+         (r1 (pa-ptx-exec (s/split-str r-blk1 ";") r0))
+         (r2 (pa-ptx-exec (s/split-str r-blk2 ";") r1))
+         (m-raw (pa-slice pa-hdr "not.pred %%p5, %%p3;" "\", D);" t))
+         (m-esc (s/replace-all (pa-strip-c-ptx m-raw 0 (len m-raw) nil) "%%" "__PCT__"))
+         (m-d128 (s/replace-all (s/replace-all m-esc "%d" "128") "__PCT__" "%"))
+         (m-d64 (s/replace-all (s/replace-all m-esc "%d" "64") "__PCT__" "%"))
+         (t0v 33554449) (pidx 73)
+         (slot (fx+ (fx* t0v np) pidx))
+         (m0 (map "%t0" t0v "%np" np "%pidx" pidx "%d" d
+                  "%rdmp" rdm0 "%rdlp" rdl0 "%rdtmp" rdt0))
+         (m128 (pa-ptx-exec (s/split-str m-d128 ";") m0))
+         (m64 (pa-ptx-exec (s/split-str m-d64 ";") m0)))
+    (and
+      (assert-eq "RT_PA_REDUCE_PTX 64-bit %rdm" (fx+ rdm0 (fx* base 4)) (get r1 "%rdm"))
+      (assert-eq "RT_PA_REDUCE_PTX 64-bit %rdl" (fx+ rdl0 (fx* base 4)) (get r1 "%rdl"))
+      (assert-eq "RT_PA_REDUCE_PTX 64-bit tmp %rb" (fx+ rdt0 (fx* (fx+ (fx* (fx+ base sv) dv) d) 4)) (get r2 "%rb"))
+      (assert-eq "rt_pa_emit_merge D=128 %M -> %rdmp" (fx+ rdm0 (fx* slot 4)) (get m128 "ST:%M"))
+      (assert-eq "rt_pa_emit_merge D=128 %L -> %rdlp" (fx+ rdl0 (fx* slot 4)) (get m128 "ST:%L"))
+      (assert-eq "rt_pa_emit_merge D=128 %A -> %rdtmp" (fx+ rdt0 (fx* (fx+ (fx* slot 128) d) 4)) (get m128 "ST:%A"))
+      (assert-eq "rt_pa_emit_merge D=64 %A -> %rdtmp" (fx+ rdt0 (fx* (fx+ (fx* slot 64) d) 4)) (get m64 "ST:%A")))))
+
 ;; Tests cuda_paged_attn.aln wire injection rejection and block-table manager boundary guards.
 (def- test-cuda-paged-attn! ((sess-sock rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let ((h-guard (assert-ok "pa guard" (rt/rt-fill sess-sock 'f32 4 1.0)))
@@ -350,6 +467,17 @@
     (assert-err "pa-block-table-flat negative max-blocks" (cpa/pa-block-table-flat nil -1))
     (let ((rsm (xa-try (lambda () (cpa/pa-slot-mapping (list (list 0) (list 1)) (list 0) 16)))))
       (assert-true "pa-slot-mapping mismatched lengths errors" (not (eq (at rsm 0) 'ok))))
+    ;; ext/ml/rt_cuda_paged_attn.h: RT_PA_REDUCE_PTX and rt_pa_emit_merge must compute exact 64-bit tmp/mp/lp addresses.
+    (let ((pa-hdr (read-file "ext/ml/rt_cuda_paged_attn.h")))
+      (assert-true "RT_PA_REDUCE_PTX uses 64-bit %rdbase"
+                   (fx>= (string-find pa-hdr "mul.wide.u32 %rdbase, %row, %np;" 0) 0))
+      (assert-true "RT_PA_REDUCE_PTX has no 32-bit %base wrap"
+                   (fx< (string-find pa-hdr "mul.lo.u32 %base, %row, %np;" 0) 0))
+      (assert-true "rt_pa_emit_merge uses 64-bit mul.wide.u32 for tmp/mp/lp"
+                   (fx>= (string-find pa-hdr "mul.wide.u32 %%rdt, %%t0, %%np;" 0) 0))
+      (assert-true "rt_pa_emit_merge has no 32-bit mad.lo.u32 wrap"
+                   (fx< (string-find pa-hdr "mad.lo.u32 %%t0, %%t0, %%np, %%pidx;" 0) 0))
+      (verify-pa-ptx-64bit-addrs pa-hdr))
     (assert-handles! "after test-cuda-paged-attn!" sess-sock 0)
     (print "  [PASS] cuda_paged_attn.aln")))
 
