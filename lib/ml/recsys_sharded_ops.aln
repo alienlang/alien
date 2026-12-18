@@ -68,33 +68,18 @@
                    (_fl (sharded-cg-free-list! sess prev)))
               (error (str (at tr 1)))))))))
 
-  ;; Loads one raw PTX kernel into sess, reusing cached kernels and sending BLOB_ACK on write-file error.
+  ;; Loads one raw PTX kernel into sess via rt-kernel-load-ptx, reusing cached kernels and
+  ;; ensuring BLOB_ACK runs on both write-file and KERNEL_LOAD failures.
   (def sharded-load-ptx-kernel! ((sess rt/RtSession) (name str) (ptx str) (threads i64))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((kl (rt/rt-kernel-list sess))
            (hit (if (eq (car kl) 'ok) (map-get-or (cdr kl) name 0) 0)))
       (if (fx> hit 0)
         (cons 'ok hit)
-        (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-          (if (eq (car ra) 'err)
-            ra
-            (let* ((r (cdr ra))
-                   (sp (s/index-of r " ")))
-              (if (fx<= sp 0)
-                (cons 'err (cat "BLOB_ALLOC: malformed response: " r))
-                (let* ((bid (sub r 0 sp))
-                       (path (sub r (fx+ sp 1) (len r)))
-                       (wr (xa-try (lambda () (write-file path ptx)))))
-                  (if (not (eq (at wr 0) 'ok))
-                    (let ((_ack (rt/rt-rpc sess (cat "BLOB_ACK " bid))))
-                      (cons 'err (cat "blob write-file failed: " (str (at wr 1)))))
-                    (let ((kr (rt/rt-rpc sess (cat "KERNEL_LOAD ptx " name " " (str threads) " 1 1 0 0 " bid))))
-                      (if (eq (car kr) 'err)
-                        kr
-                        (let ((kid (s/parse-int-strict (s/trim (cdr kr)))))
-                          (if (or (null kid) (fx<= kid 0))
-                            (cons 'err (cat "bad KERNEL_LOAD reply: " (str (cdr kr))))
-                            (cons 'ok kid))))))))))))))
+        (let ((kr (rt/rt-kernel-load-ptx sess name ptx threads)))
+          (if (and (eq (car kr) 'ok) (fx<= (cdr kr) 0))
+            (cons 'err (cat "bad KERNEL_LOAD reply: " (str (cdr kr))))
+            kr)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. CR15-W3 Native DT_I32 TBE CSR Bulk Uploader
@@ -144,9 +129,21 @@
                   (make-shardedcsrbuf t ul specs (car hs) (car (cdr hs)) nb1 nnz b-global local-ts))
                 (let ((_f (bulk/rt-ul-buf-free ul)))
                   (error (str (at tr 1))))))
-            (let ((oh (must (rt/rt-upload-i32 sess offsets) "upload legacy offsets"))
-                  (ih (must (rt/rt-upload-i32 sess indices) "upload legacy indices")))
-              (make-shardedcsrbuf nil nil nil oh ih nb1 nnz b-global local-ts)))))))
+            (let* ((oh (must (rt/rt-upload-i32 sess offsets) "upload legacy offsets"))
+                   (ir (rt/rt-upload-i32 sess indices)))
+              (if (eq (car ir) 'ok)
+                (make-shardedcsrbuf nil nil nil oh (cdr ir) nb1 nnz b-global local-ts)
+                (let ((_fo (rt/rt-free sess oh)))
+                  (must ir "upload legacy indices")))))))))
+
+  ;; Uploads a temporary i32-vec, copies it into dst-h, and always frees the temporary handle.
+  (def- copy-tmp-i32! ((sess rt/RtSession) (v i32-vec) (dst-h i64) (lbl str)) -> bool (!io !fs !net !try)
+    (let* ((h (must (rt/rt-upload-i32 sess v) (cat "up tmp " lbl)))
+           (cp (cg/cg-copy-into! sess h dst-h))
+           (fr (rt/rt-free sess h)))
+      (must cp (cat "copy " lbl))
+      (must fr (cat "free tmp " lbl))
+      t))
 
   ;; Validates and updates resident CSR buffers in-place from i32-vecs (1-RPC UlBuf when enabled).
   (def sharded-csr-update-i32! ((sess rt/RtSession) (cb ShardedCsrBuf)
@@ -174,13 +171,8 @@
                (must-r (bulk/rt-upload-multi-into-from! sess ul tgts specs) "update i32 csr bulk")
                t))))
         (t
-         (let* ((oh (must (rt/rt-upload-i32 sess offsets) "up tmp offsets"))
-                (_c1 (must (cg/cg-copy-into! sess oh (shardedcsrbuf-offsets-h cb)) "copy offsets"))
-                (_f1 (must (rt/rt-free sess oh) "free tmp offsets"))
-                (ih (must (rt/rt-upload-i32 sess indices) "up tmp indices"))
-                (_c2 (must (cg/cg-copy-into! sess ih (shardedcsrbuf-indices-h cb)) "copy indices"))
-                (_f2 (must (rt/rt-free sess ih) "free tmp indices")))
-           t)))))
+         (copy-tmp-i32! sess offsets (shardedcsrbuf-offsets-h cb) "offsets")
+         (copy-tmp-i32! sess indices (shardedcsrbuf-indices-h cb) "indices")))))
 
   ;; Updates resident CSR buffers in-place from legacy i64-vecs (fail-closed narrowing + CSR check).
   (def sharded-csr-update-i64! ((sess rt/RtSession) (cb ShardedCsrBuf)
