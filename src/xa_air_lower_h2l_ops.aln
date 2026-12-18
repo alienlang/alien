@@ -2432,7 +2432,7 @@
     (xa-air-h2l-emit-strbuf-push-byte args kf (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "strbuf") dst st0)))
 
 ;; Resolve string and fixnum kind facts before entering the inline whitespace scan.
-(def- xa-air-h2l-lower-rt-skip-ws (orig-args args valtbl blocks st0 kmap dst ak1 ak2)
+(def- xa-air-h2l-lower-rt-skip-ws (orig-args args valtbl blocks st0 kmap dst ak1 ak2 scan-p)
   (let* ((a0 (nth 1 args))
          (a1 (nth 2 args))
          (oa0 (if (and (pairp orig-args) (pairp (cdr orig-args))) (nth 1 orig-args) a0))
@@ -2448,7 +2448,7 @@
                  (xa-air-h2l-op-is-kind-p oa1 kmap "fix")
                  (xa-air-h2l-op-is-kind-p a1 kmap "fix")
                  (xa-air-h2l-op-known-fix-p a1 valtbl blocks))))
-    (xa-air-h2l-emit-skip-ws a0 a1 ks kf dst st0)))
+    (if scan-p (xa-air-h2l-emit-scan-atom a0 a1 ks kf dst st0) (xa-air-h2l-emit-skip-ws a0 a1 ks kf dst st0))))
 
 ;; Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values.
 (def- xa-air-h2l-fpx-arg (op single orig kmap st)
@@ -2724,12 +2724,15 @@
      (xa-air-h2l-word-emit cname args orig-args ak1 ak2 kmap valtbl blocks dst st0))
     ((xa-word-u64-call-p cname args dst valtbl)
      (xa-word-u64-emit cname args orig-args kmap valtbl blocks dst st0))
-    ((and (not (xa-air-h2l-st-sz-p st0)) (equal cname "rt_b_bytes_skip_ws") (fx= (xa-list-len args) 3)
-          (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
-          (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
-          (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+    ((and (not (xa-air-h2l-st-sz-p st0))
+          (or (equal cname "rt_b_bytes_skip_ws")
+              (and (xa-air-h2l-st-o2-p st0) (not (xa-air-h2l-st-wasm-p st0)) (equal cname "rt_b_bytes_scan_atom")))
+          (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
+          (equal (xa-air-v-op-type (nth 1 args) valtbl) "val") (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
           (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks "string"))
-     (xa-air-h2l-lower-rt-skip-ws orig-args args valtbl blocks st0 kmap dst ak1 ak2))
+     (xa-air-h2l-lower-rt-skip-ws orig-args args valtbl blocks st0 kmap dst ak1 ak2 (equal cname "rt_b_bytes_scan_atom")))
+    ((and (xa-air-h2l-st-o2-p st0) (not (xa-air-h2l-st-wasm-p st0)) (equal cname "rt_str_range_to_sym") (fx= (xa-list-len args) 4))
+     (xa-air-h2l-try-srsym-raw ins dsts orig-args args facts src attrs valtbl blocks st0 kmap ak1 ak2))
     (t (xa-air-h2l-lower-rt-number ins dsts orig-args args facts src attrs valtbl blocks st0 kmap dst ak1 cname blop cpred))))
 
 ;; Resolve the eligible runtime callee and carry its kind and unboxed-f64 hints into specialization.

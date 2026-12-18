@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k
+;; Verify map-lookup cache invalidation across GC/arena/FBIP, unchecked string-range->symbol bounds & OOB errors,
+;; inline bytes-scan-atom delimiter/UTF-8/near-end parity, small->large pmap pool growth, and x64 range/tag peepholes.
+
+;; Populate a multi-level symbol map mapping msk_0..msk_(n-1) to (base + i).
+(def- fill-smap ((i i64) (n i64) (base i64) m)
+  (if (fx>= i n) m (fill-smap (fx+ i 1) n base (put m (sym (cat "msk_" (str i))) (fx+ base i)))))
+
+;; Populate a unique !map mapping msk_0..msk_(n-1) to (base + i) in place via FBIP.
+(def- fill-smap-u ((i i64) (n i64) (base i64) (m !map)) -> !map
+  (if (fx>= i n) m (fill-smap-u (fx+ i 1) n base (put m (sym (cat "msk_" (str i))) (fx+ base i)))))
+
+;; Mutate a unique !map in place via FBIP and verify immediate reads never observe stale cached values.
+(def- check-fbip-cache ()
+  (let* (((m0 !map) (fill-smap-u 0 72 100 (make-map)))
+         (a (get m0 'msk_19))
+         ((m1 !map) (put m0 'msk_19 999))
+         (b (get m1 'msk_19))
+         ((m2 !map) (put m1 'msk_19 777))
+         (c (get m2 'msk_19)))
+    (list a b c (get m2 'msk_71))))
+
+;; Verify map-cache invalidation across nested with-arena unwind and exit.
+(def- check-arena-cache ((r i64) (acc i64)) -> i64
+  (if (fx>= r 6)
+    acc
+    (let ((v (with-arena
+               (let* ((m (fill-smap 0 64 (fx* r 100) (make-map)))
+                      (v1 (get m 'msk_11))
+                      (v2 (with-arena
+                            (let ((m2 (fill-smap 0 64 (fx+ (fx* r 100) 50) (make-map))))
+                              (get m2 'msk_11)))))
+                 (fx+ v1 v2)))))
+      (check-arena-cache (fx+ r 1) (fx+ acc v)))))
+
+;; Verify bytes-scan-atom on every delimiter, backtick, UTF-8 high bytes, and near-end strings.
+(def- check-scan-atom ()
+  (list (bytes-scan-atom "alpha beta" 0)
+        (bytes-scan-atom "abc(def" 0)
+        (bytes-scan-atom "abc)def" 0)
+        (bytes-scan-atom "abc;def" 0)
+        (bytes-scan-atom "abc\"def" 0)
+        (bytes-scan-atom "abc`def" 0)
+        (bytes-scan-atom "abc'def" 0)
+        (bytes-scan-atom "abc,def" 0)
+        (bytes-scan-atom "a-b_c!9 " 0)
+        (bytes-scan-atom "short" 0)
+        (bytes-scan-atom "ab" 2)
+        (bytes-scan-atom "caf\xc3\xa9 ok" 0)))
+
+;; Verify string-range->symbol fast path (1..7B, 8..16B, 17..32B, near-end, empty) and OOB catch parity.
+(def- check-srsym () !try
+  (let* ((s "a bcdefg hijklmnop qrstuvwxyz0123456789 end")
+         (k1 (sym (slice s 0 1)))
+         (k7 (sym (slice s 2 8)))
+         (k9 (sym (slice s 9 18)))
+         (k20 (sym (slice s 19 39)))
+         (kend (sym (slice s 40 43)))
+         (kemp (sym (slice s 5 5)))
+         (oob1 (xa-try (lambda () (sym (slice s 10 5)))))
+         (oob2 (xa-try (lambda () (sym (slice s 0 99)))))
+         (oob3 (xa-try (lambda () (sym (slice s -1 2))))))
+    (list k1 k7 k9 k20 kend kemp (at oob1 0) (at oob2 0) (at oob3 0))))
+
+;; Exercise signed range-check fusion across boundary inputs including negative and out-of-range integers.
+(def- classify-byte ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 97) (fx<= c 122)) 1)
+    ((and (fx>= c 48) (fx<= c 57)) 2)
+    ((and (fx>= c 0) (fx<= c 31)) 3)
+    (t 0)))
+
+;; Build a list (0 1 ... n-1) via tail recursion.
+(def- mk-iota ((i i64) acc)
+  (if (fx< i 0) acc (mk-iota (fx- i 1) (cons i acc))))
+
+;; Exercise small pmap followed by large pmap (verifies non-THP growth ceiling is not permanently capped).
+(def- check-pmap-grow () !actors
+  (let* ((r1 (pmap (lambda (x) (fx* x x)) '(1 2 3)))
+         (r2 (pmap (lambda (x) (fx+ x 1)) (mk-iota 23 nil))))
+    (list r1 (length r2) (car r2) (nth 23 r2))))
+
+(def main () (!try !actors)
+  (list (check-fbip-cache)
+        (check-arena-cache 0 0)
+        (check-scan-atom)
+        (check-srsym)
+        (list (classify-byte -1) (classify-byte 0) (classify-byte 31) (classify-byte 32)
+              (classify-byte 47) (classify-byte 48) (classify-byte 57) (classify-byte 58)
+              (classify-byte 96) (classify-byte 97) (classify-byte 122) (classify-byte 123))
+        (check-pmap-grow)))
