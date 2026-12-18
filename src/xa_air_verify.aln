@@ -1,4 +1,3 @@
-
 ;;; xa_air_verify.aln: AIR structure, instruction typing, effects/caps, and verifier entry points (Stage-0)
 
 ;;; ============================================================================
@@ -1141,7 +1140,7 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 (def- xa-air-v-typing-vec-a-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|"))
+  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.umin|v.umax|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|"))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def- xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1184,6 +1183,10 @@
       ((xa-air-v-tok-in-p opstr "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")
        (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty))
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
+         (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
+      ((or (equal opstr "v.umin") (equal opstr "v.umax"))
+       (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "i8"))
+                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec i8 N) dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((or (equal opstr "v.div") (equal opstr "v.sqrt"))
        ;; Lane-wise IEEE-754 quotient and square root: `(vec f64 2|4|8)` or `(vec f32 4|8|16)`.
@@ -1839,17 +1842,16 @@
 ;; Trusted compiler-owned capability requirement for `call.rt`/`tailcall.rt` targets (`0` for non-OTel, bitmask for
 ;; user-callable OTel leaves, or `'priv-only` for internal/unknown `rt_otel_*` leaves forbidden in unprivileged user AIR).
 (def xa-air-rt-required-cap (cname)
-  (if (not (xa-air-v-rt-otel-pfx-p cname))
-    0
-    (cond
-      ((xa-air-v-tok-in-p cname
-         "|rt_otel_trace_event|rt_otel_trace_attr|rt_otel_trace_link|rt_otel_set_status|rt_otel_ctx_get|rt_otel_ctx_ts|rt_otel_ctx_bag|rt_otel_ctx_install_root|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|")
-       1024)
-      ((xa-air-v-tok-in-p cname
-         "|rt_otel_claim_drain_cap|rt_otel_release_drain_cap|rt_otel_set_sampler_cfg|rt_otel_ring_drain|rt_otel_provider_activate|rt_otel_provider_begin_shutdown|rt_otel_provider_finish_shutdown|rt_otel_flush_fence_begin|rt_otel_flush_fence_check|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|rt_otel_stats_snapshot|rt_otel_refresh_clock_offset|rt_otel_seed_prng|rt_otel_allow_degraded_prng|rt_otel_incarnation_status|")
-       1025)
-      ((equal cname "rt_otel_after_fork") 1041)
-      (t 'priv-only))))
+  (cond
+    ((not (xa-air-v-rt-otel-pfx-p cname)) 0)
+    ((xa-air-v-tok-in-p cname
+       "|rt_otel_trace_event|rt_otel_trace_attr|rt_otel_trace_link|rt_otel_set_status|rt_otel_ctx_get|rt_otel_ctx_ts|rt_otel_ctx_bag|rt_otel_ctx_install_root|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|")
+     1024)
+    ((xa-air-v-tok-in-p cname
+       "|rt_otel_claim_drain_cap|rt_otel_release_drain_cap|rt_otel_set_sampler_cfg|rt_otel_ring_drain|rt_otel_provider_activate|rt_otel_provider_begin_shutdown|rt_otel_provider_finish_shutdown|rt_otel_flush_fence_begin|rt_otel_flush_fence_check|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|rt_otel_stats_snapshot|rt_otel_refresh_clock_offset|rt_otel_seed_prng|rt_otel_allow_degraded_prng|rt_otel_incarnation_status|")
+     1025)
+    ((equal cname "rt_otel_after_fork") 1041)
+    (t 'priv-only)))
 
 ;; Walks a block's instructions checking op validity, arity, prefix pinning, unique, TC, offsets, atomics, and typing.
 (def- xa-air-v-check-insts-struct (insts i n b seen-non-refine blocks blkidx valtbl data-map fn-map seen-defs fmask fn-name blk-name priv-p errs)
@@ -2326,7 +2328,11 @@
       (if (and (null dep) (xa-air-v-call-op-p opstr) (stringp cn))
         'unk
         (let* ((rt-rc (if (or (equal opstr "call.rt") (equal opstr "tailcall.rt")) (xa-air-rt-required-cap cn) 0))
-               (rt-m (if (eq rt-rc 'priv-only) 2047 (if (numberp rt-rc) rt-rc 0))))
+               (rt-m
+                 (cond
+                   ((eq rt-rc 'priv-only) 2047)
+                   ((numberp rt-rc) rt-rc)
+                   (t 0))))
           (cons (fxor (fxor (car acc) (fxor rt-m (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0)))
                       (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
                             (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))

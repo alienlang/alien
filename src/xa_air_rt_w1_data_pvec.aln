@@ -1570,11 +1570,42 @@
 ;; Part 11b of Group D packed vector routines: `rt_w1d_u8_sum_lanes` .. `rt_w1d_u8_vec_find_full` (5 routines).
 (def- xa-air-rt-w1d-pvec-p11b ()
   '(
-    ;; Exact sum of n bytes at p returning a tagged fixnum val: 4x-unrolled (32B/iter) 64-bit SWAR into two 16-bit-lane
-    ;; accumulators with hoisted mask (flushed every 64 blocks = 2048B, max lane 65280 <= 65535), then word/byte tail.
+    ;; Exact sum of n bytes at p returning a tagged fixnum val: on x86-64, 64B AVX-512BW vpsadbw (256B/iter) or 32B
+    ;; AVX2 vpsadbw (64B/iter), falling through to 32B/iter 64-bit SWAR + word/byte tail (and pure SWAR on other targets).
     (parse-s "rt_w1d_u8_sum_lanes" ((p i64) (n i64)) (val) (attrs noguard)
       "(routine \"rt_w1d_u8_sum_lanes\" ((p i64) (n i64)) -> (val) (attrs noguard) (let
-      ((c ptr (i64->ptr p)) (m0f i64 (or 71777214294589695 (and n 0))) (nq i64 (shr n 5)) (tot i64 0)) (while (> nq 0)
+      ((c ptr (i64->ptr p)) (tot i64 0))
+      (impl (x86-64
+        (if (and (>= n 64) (!= (load i64 (i64->ptr (sym-addr \"rt_has_avx512vl_dq\")) 0) 0))
+          (let* ((vz (vec i8 64) (vzero (vec i8 64))) (a0 (vec i64 8) (vzero (vec i64 8))) (a1 (vec i64 8) (vzero (vec i64 8))))
+            (while (>= n 256)
+              (set! a0 (vadd a0 (vsad (vload (vec i8 64) c 0) vz))) (set! a1 (vadd a1 (vsad (vload (vec i8 64) c 64) vz)))
+              (set! a0 (vadd a0 (vsad (vload (vec i8 64) c 128) vz))) (set! a1 (vadd a1 (vsad (vload (vec i8 64) c 192) vz)))
+              (set! c (ptr+ c 256)) (set! n (- n 256)))
+            (while (>= n 64) (set! a0 (vadd a0 (vsad (vload (vec i8 64) c 0) vz))) (set! c (ptr+ c 64)) (set! n (- n 64)))
+            (let* ((s8 (vec i64 8) (vadd a0 a1))
+                   (s4 (vec i64 4) (vadd (vget (vec i64 4) s8 0) (vget (vec i64 4) s8 1)))
+                   (s2 (vec i64 2) (vadd (vget (vec i64 2) s4 0) (vget (vec i64 2) s4 1))))
+              (vzeroupper) (set! tot (+ (vget i64 s2 0) (vget i64 s2 1)))))
+          (if (and (>= n 32) (!= (load i64 (i64->ptr (sym-addr \"rt_has_avx2_fma\")) 0) 0))
+            (let* ((vz (vec i8 32) (vzero (vec i8 32))) (a0 (vec i64 4) (vzero (vec i64 4))) (a1 (vec i64 4) (vzero (vec i64 4))))
+              (while (>= n 64)
+                (set! a0 (vadd a0 (vsad (vload (vec i8 32) c 0) vz))) (set! a1 (vadd a1 (vsad (vload (vec i8 32) c 32) vz)))
+                (set! c (ptr+ c 64)) (set! n (- n 64)))
+              (if (>= n 32) (progn (set! a0 (vadd a0 (vsad (vload (vec i8 32) c 0) vz))) (set! c (ptr+ c 32)) (set! n (- n 32))))
+              (let* ((s4 (vec i64 4) (vadd a0 a1)) (s2 (vec i64 2) (vadd (vget (vec i64 2) s4 0) (vget (vec i64 2) s4 1))))
+                (vzeroupper) (set! tot (+ (vget i64 s2 0) (vget i64 s2 1))))))))
+        (windows
+          (if (and (>= n 32) (!= (load i64 (i64->ptr (sym-addr \"rt_has_avx2_fma\")) 0) 0))
+            (let* ((vz (vec i8 32) (vzero (vec i8 32))) (a0 (vec i64 4) (vzero (vec i64 4))) (a1 (vec i64 4) (vzero (vec i64 4))))
+              (while (>= n 64)
+                (set! a0 (vadd a0 (vsad (vload (vec i8 32) c 0) vz))) (set! a1 (vadd a1 (vsad (vload (vec i8 32) c 32) vz)))
+                (set! c (ptr+ c 64)) (set! n (- n 64)))
+              (if (>= n 32) (progn (set! a0 (vadd a0 (vsad (vload (vec i8 32) c 0) vz))) (set! c (ptr+ c 32)) (set! n (- n 32))))
+              (let* ((s4 (vec i64 4) (vadd a0 a1)) (s2 (vec i64 2) (vadd (vget (vec i64 2) s4 0) (vget (vec i64 2) s4 1))))
+                (vzeroupper) (set! tot (+ (vget i64 s2 0) (vget i64 s2 1)))))))
+        (portable (progn)))
+      (let ((m0f i64 (or 71777214294589695 (and n 0))) (nq i64 (shr n 5))) (while (> nq 0)
       (let ((blk i64 (if (u< nq 64) nq 64)) (ln0 i64 0) (ln1 i64 0)) (set! nq (- nq blk)) (while (> blk 0)
       (let ((w i64 (load i64 c 0))) (set! ln0 (+ ln0 (+ (and w m0f) (and (shr w 8) m0f)))))
       (let ((w i64 (load i64 c 8))) (set! ln0 (+ ln0 (+ (and w m0f) (and (shr w 8) m0f)))))
@@ -1588,7 +1619,7 @@
       ((l2 i64 (+ (and ln 281470681808895) (and (shr ln 16) 281470681808895))))
       (set! tot (+ tot (+ (and l2 4294967295) (shr l2 32)))))) (let ((r i64 (and n 7)))
       (while (> r 0) (set! tot (+ tot (zext i64 (load i8 c 0)))) (set! c (ptr+ c 1)) (set! r (- r 1))))
-      (ret (fix-word (shl tot 3)))))")
+      (ret (fix-word (shl tot 3))))))")
 
     (routine "rt_w1d_u8_vec_sum_sb" sum-sb (+ (shr n 3) 1) "rt_w1d_u8_sum_lanes")
 

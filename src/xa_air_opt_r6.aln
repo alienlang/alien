@@ -2877,12 +2877,13 @@
       ((eq (car (car wl)) 'idg)
        (if (has seen (nth 1 (car wl))) (xa-air-opt-lv-w8-ops-p (cdr wl) ety seen)
          (xa-air-opt-lv-w8-ops-p (cons (nth 2 (car wl)) (cdr wl)) ety (put seen (nth 1 (car wl)) t))))
-      ((eq (car (car wl)) 'ish) (and (not flt) (xa-air-opt-lv-w8-ops-p (cons (nth 2 (car wl)) (cdr wl)) ety seen)))
+      ((eq (car (car wl)) 'ish) (and (not flt) (not (equal ety "i8")) (xa-air-opt-lv-w8-ops-p (cons (nth 2 (car wl)) (cdr wl)) ety seen)))
       ((or (eq (car (car wl)) 'idv) (eq (car (car wl)) 'isl)) nil)
       ((eq (car (car wl)) 'o)
        (let ((op (nth 1 (car wl))))
-         (and (if flt (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.min") (equal op "v.max"))
-                (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.min") (equal op "v.max")))
+         (and (cond (flt (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.min") (equal op "v.max")))
+                    ((equal ety "i8") (or (equal op "v.add") (equal op "v.sub") (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.umin") (equal op "v.umax")))
+                    (t (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.and") (equal op "v.or") (equal op "v.xor") (equal op "v.min") (equal op "v.max"))))
               (xa-air-opt-lv-w8-ops-p (cons (nth 2 (car wl)) (cons (nth 3 (car wl)) (cdr wl))) ety seen))))
       ((eq (car (car wl)) 'u) (and flt (equal (nth 1 (car wl)) "v.sqrt") (xa-air-opt-lv-w8-ops-p (cons (nth 2 (car wl)) (cdr wl)) ety seen)))
       ((eq (car (car wl)) 'f)
@@ -2924,9 +2925,9 @@
          (vz8 (xa-air-opt-lv-avx2-vz (vec-ref nm 4) (vec-ref lp 5) (nth 5 arm8))))
     (list (vec-ref nm 0) (list (car sel5) chk (nth 1 arm8) (nth 0 arm8) (nth 2 arm8) vz8) (nth 3 arm8) (cdr sel5))))
 
-;; Build 512-bit AVX-512 8-wide (`f64`/`i64`) or 16-wide (`f32`/`i32`) tier `(list sel512-nm blks vh8-nm taken)` for SLP, or nil.
+;; Build 512-bit AVX-512 8-wide (`f64`/`i64`), 16-wide (`f32`/`i32`), or 64-wide (`i8`) SLP tier, or nil.
 (def xa-air-opt-lv-u-avx512 (fx lp iv cx plan8 d1 rsel sp ms2 wf sel256-nm taken)
-  (let* ((w512 (if (or (equal (vec-ref plan8 0) "f32") (equal (vec-ref plan8 0) "i32")) 16 8))
+  (let* ((w512 (cond ((equal (vec-ref plan8 0) "i8") 64) ((or (equal (vec-ref plan8 0) "f32") (equal (vec-ref plan8 0) "i32")) 16) (t 8)))
          (nm (xa-air-opt-lv-avx512-names lp fx taken))
          (need-chk (or (eq (vec-ref plan8 5) 's) (eq (vec-ref plan8 5) 's2)))
          (chkr (if (not need-chk) (list (nth 1 d1) nil (vec-ref nm 5))

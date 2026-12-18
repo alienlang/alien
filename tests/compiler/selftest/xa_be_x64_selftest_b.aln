@@ -669,8 +669,8 @@
 ;; Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
 ;; registers only the unlowered 256-bit `f64` xor is reported (`f32` literal splat and 256-bit `f64` min now lower
 ;; natively); a load whose base and offset both sit in stack slots is reported while one spilled address
-;; operand (loaded into r11) is not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only
-;; from a register; a spilled 256-bit result or operand and an unallocated stored value are reported; a 128-bit load
+;; operand (loaded into r11) is not; an `i64` or `u8` splat lowers from a register or a slot (through r11);
+;; a spilled 256-bit result or operand and an unallocated stored value are reported; a 128-bit load
 ;; never is. Returns the failure list.
 (def- xa-be-x64-st-avx2-unlowered ()
   (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-alloc-src)))
@@ -689,7 +689,7 @@
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm rs) (list nil nil nil nil nil nil nil nil nil t)) nil (list 'avx2-alloc-regs)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm
                            (list sl0 "rsi" sl1 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7" "xmm8" "xmm9"))
-                         (list t nil nil nil nil nil nil t nil t))
+                         (list t nil nil nil nil nil nil nil nil t))
                 nil
                 (list 'avx2-alloc-both-spilled)))
         (cons (if (equal (xa-be-x64-st-avx2-bad insts vt vm

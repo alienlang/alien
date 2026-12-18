@@ -994,6 +994,10 @@
                ((equal op "v.mul") (xaire-simd-lane-mul ety a b))
                ((equal op "v.min") (xaire-simd-lane-minmax ety a b t))
                ((equal op "v.max") (xaire-simd-lane-minmax ety a b nil))
+               ((equal op "v.umin")
+                (let ((ua (xaire-uwrap a 8)) (ub (xaire-uwrap b 8))) (xaire-int-wrap (if (< ua ub) ua ub) 8)))
+               ((equal op "v.umax")
+                (let ((ua (xaire-uwrap a 8)) (ub (xaire-uwrap b 8))) (xaire-int-wrap (if (> ua ub) ua ub) 8)))
                ((equal op "v.cmpgt") (xaire-simd-lane-cmpgt ety a b))
                (t (xaire-simd-lane-cmpeq ety a b)))))
       (xaire-simd-map2 op ety (cdr xs) (cdr ys) (cons r acc)))))
@@ -1006,6 +1010,30 @@
     (let* ((a (xaire-simd-lane-to-f64 "f64" (car xs)))
            (r (if (equal op "v.div") (f64/ a (xaire-simd-lane-to-f64 "f64" (car ys))) (f64sqrt a))))
       (xaire-simd-fdiv-sqrt-loop op (cdr xs) (cdr ys) (cons (xaire-simd-f64-to-lane "f64" r) acc)))))
+
+;; Sums 8 unsigned byte absolute differences `|a[j] - b[j]|` per `i64` lane for `v.sad`.
+(def- xaire-vsad-grp ((xs xaae-any-list) (ys xaae-any-list) (k i64) (s i64)) -> (pair i64 (pair xaae-any-list xaae-any-list))
+  (if (or (<= k 0) (null xs) (null ys))
+    (cons s (cons xs ys))
+    (let* ((ua (xaire-uwrap (car xs) 8)) (ub (xaire-uwrap (car ys) 8))
+           (d (if (>= ua ub) (- ua ub) (- ub ua))))
+      (xaire-vsad-grp (cdr xs) (cdr ys) (- k 1) (+ s d)))))
+
+;; Tail-recursively computes `v.sad` across all 8-byte groups of `(vec i8 16|32|64)`.
+(def- xaire-vsad-loop ((xs xaae-any-list) (ys xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
+  (if (or (null xs) (null ys))
+    (reverse acc)
+    (let ((g (xaire-vsad-grp xs ys 8 0)))
+      (xaire-vsad-loop (car (cdr g)) (cdr (cdr g)) (cons (car g) acc)))))
+
+;; Evaluates `(v.sad v0 v1)` returning `(xaire-vec "i64" lanes)` or a type trap.
+(def- xaire-vsad (v0 v1)
+  (let ((n0 (if (xaire-tag-head-p v0 'xaire-vec) (xaire-list-len (nth 2 v0)) 0)))
+    (if (and (xaire-tag-head-p v0 'xaire-vec) (xaire-tag-head-p v1 'xaire-vec)
+             (equal (nth 1 v0) "i8") (equal (nth 1 v1) "i8")
+             (= n0 (xaire-list-len (nth 2 v1))) (or (= n0 16) (= n0 32) (= n0 64)))
+      (values t (xaire-mk-vec "i64" (xaire-vsad-loop (nth 2 v0) (nth 2 v1) nil)))
+      (xaire-trap "type" "v.sad expects two matching (vec i8 16|32|64) operands"))))
 
 ;; Applies bitwise `v.or`/`v.and`/`v.xor` lane-wise on integer or raw float bit patterns.
 (def xaire-simd-bit-loop (op ety xs ys acc)
@@ -1614,7 +1642,7 @@
                                  (values t (xaire-int-wrap iv (xaire-type-bits ety)))))))
                (xaire-finish1 st dsts (xaire-mk-vec ety (xaire-simd-bcast-loop lanes sv nil)) facts))))))
 
-      (("v.add" "v.sub" "v.mul" "v.min" "v.max" "v.cmpeq" "v.cmpgt" "v.or" "v.and" "v.xor")
+      (("v.add" "v.sub" "v.mul" "v.min" "v.max" "v.umin" "v.umax" "v.cmpeq" "v.cmpgt" "v.or" "v.and" "v.xor")
        (if (< (xaire-list-len args) 2)
          (xaire-trap "arity" (cat op " expects 2 vectors"))
          (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))
@@ -1634,6 +1662,11 @@
       ("v.sdot"
        (xaire-ok* ((vs (xaire-eval-ops args env mdata vt))
                    (v (xaire-sdot (nth 0 vs) (nth 1 vs) (nth 2 vs))))
+         (xaire-finish1 st dsts v facts)))
+
+      ("v.sad"
+       (xaire-ok* ((vs (xaire-eval-ops args env mdata vt))
+                   (v (xaire-vsad (nth 0 vs) (nth 1 vs))))
          (xaire-finish1 st dsts v facts)))
 
       (("v.umulhs" "v.shr" "v.shl" "v.sar")
