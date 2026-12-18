@@ -4841,9 +4841,16 @@ static bool rt_gemm_run(RtState *st, RtDtype dt, const void *A, const void *B, v
         if (gctx.n_unit == 0 && M >= 2)
             max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
     }
+    bool ws_owned = false;
 #if RT_CPU_HAS_AVX512_BF16
     if (dt == DT_BF16) {
-        gctx.scratch = rt_bf16_alloc_gemm_scratch(&st->pool, max_t);
+        /* Pack A and B once into shared panels (bit-identical to the per-worker tile path); an ineligible
+         * shape or a failed panel allocation keeps the tile path below. */
+        int pp = work < RT_BF16_PREPACK_MIN_MACS ? 0
+                 : rt_cpu_bf16_gemm_prepacked(st, (const uint16_t *)A, (const uint16_t *)B, (uint16_t *)C,
+                                              M, N, K, trans_a, trans_b, gctx.n_unit > 0, max_t);
+        if (pp != 0) return true;
+        gctx.scratch = rt_bf16_acquire_gemm_scratch(st, max_t, &ws_owned);
         if (!gctx.scratch) return false;
     }
 #endif
@@ -4851,7 +4858,7 @@ static bool rt_gemm_run(RtState *st, RtDtype dt, const void *A, const void *B, v
         rt_pool_run(&st->pool, max_t, rt_gemm_pool_task, &gctx);
     else
         rt_gemm_block(dt, A, B, C, M, N, K, trans_a, trans_b, 0, M, 0, N, gctx.scratch);
-    free(gctx.scratch);
+    if (gctx.scratch) rt_bf16_ws_release(st, gctx.scratch, ws_owned);
     return true;
 }
 /* CR1-W1 end */
@@ -5551,13 +5558,16 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
         };
         int max_t = !parallel ? 1 : B < RT_POOL_MAX_THREADS ? (int)B : RT_POOL_MAX_THREADS;
 #if RT_CPU_HAS_AVX512_BF16
+        bool ws_owned = false;
         if (a->dtype == DT_BF16 && M > 1) {
-            bctx.scratch = rt_bf16_alloc_gemm_scratch(&st->pool, max_t);
+            bctx.scratch = rt_bf16_acquire_gemm_scratch(st, max_t, &ws_owned);
             if (!bctx.scratch) return rt_bf16_gemm_oom(st, slot, out_h, errcode, errbuf, errsz);
         }
 #endif
         rt_pool_run(&st->pool, max_t, rt_bmm_pool_task, &bctx);
-        free(bctx.scratch);
+#if RT_CPU_HAS_AVX512_BF16
+        if (bctx.scratch) rt_bf16_ws_release(st, bctx.scratch, ws_owned);
+#endif
 /* CR1-W1 end */
     } else if (a->dtype == DT_F32) {
         const float *ap = (const float *)a->host_ptr;

@@ -3,7 +3,10 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_cpu_bf16_test.aln --run main
 ;;; Optional env vars:
-;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan or portable build)
+;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan or portable build); unset, the suite
+;;;     builds (and caches by source hash) a native daemon as ext/ml/build/alien-ml-rt-m11-native, or in its
+;;;     temp dir when ext/ml/build is not writable; the staged make ml-runtime binaries are never used or
+;;;     overwritten
 ;;;   ALIEN_M11_EXPECT_NATIVE : 1 requires native BF16, 0 requires the portable GEMM path
 ;;;   ALIEN_M11_DLRM_REF_PY : optional absolute Python with PyTorch (set ALIEN_ML_THREADS too)
 
@@ -259,6 +262,9 @@
     (assert-ok "free subnormal" (rt/rt-free sess a))
     (assert-eq "same DAZ result on both rows" x (at out 1))
     (assert-true "DAZ or exact widened result" (or native (f64= x 2.350988701644575e-38)))
+    (assert-true "INFO cpu_avx512_bf16 agrees with the observed GEMM path"
+                 (equal (map-get-or (assert-ok "INFO" (rt/rt-info sess)) "cpu_avx512_bf16" "missing")
+                        (if native "1" "0")))
     (cond
       ((equal mode "1") (assert-true "expected native AVX-512_BF16" native))
       ((equal mode "0") (assert-true "expected portable BF16" (not native)))
@@ -285,6 +291,11 @@
   (check-gemm-general! sess 29 67 513 t nil 173)
   (check-gemm-general! sess 29 67 513 t t 174)
   (check-gemm-exact! sess 16 32 520 nil nil 181)
+  ;; Prepacked whole-matrix path (>= 2^28 MACs): row shards (NN, NT) and column shards (TT, TN)
+  (check-gemm-exact! sess 264 1040 1000 nil nil 191)
+  (check-gemm-general! sess 264 1040 1000 nil t 192)
+  (check-gemm-exact! sess 128 2112 1000 t t 193)
+  (check-gemm-general! sess 128 2112 1000 t nil 194)
   ;; Zero-dim / empty edges & error validation
   (let* ((h0 (assert-ok "fill 0" (rt/rt-fill sess "bf16" 0 0.0)))
          (h6 (assert-ok "fill 6" (rt/rt-fill sess "bf16" 6 1.0)))
@@ -986,17 +997,28 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Uses the requested daemon or builds a local one for a standalone run.
-(def resolve-rt-bin () -> str (!io !fs !fs-ro !exec)
+;; True when a probe file can be created (and is then removed) in directory d.
+(def- writable-dir-p ((d str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((probe (sh/path-join d (cat ".m11_probe." (str (sys-time-ns)))))
+         (r (xa-try (lambda () (write-file probe "") t)))
+         (ok (and (vecp r) (eq (at r 0) 'ok) (sh/file-p probe))))
+    (if ok (progn (sys-unlink probe) t) nil)))
+
+;; Uses the requested daemon or builds a native one (-O3 -march=native first) under its own name, so a
+;; staged portable or packed ext/ml/build daemon is never used or overwritten; a read-only tree builds in tmpdir.
+(def resolve-rt-bin ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((env-b (sh/getenv "ALIEN_ML_RT_BIN")))
     (if (and (stringp env-b) (fx> (len env-b) 0))
       env-b
-      (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))))
+      (let ((out (if (and (sh/dir-p "ext/ml/build") (writable-dir-p "ext/ml/build"))
+                   "ext/ml/build/alien-ml-rt-m11-native"
+                   (sh/path-join tmpdir "alien-ml-rt"))))
+        (assert-ok "build daemon" (rt/rt-build-daemon out nil))))))
 
 ;; Runs all M11 native AVX-512_BF16 CPU GEMM, BMM, Flash-HSTU, determinism, and DLRM AMP gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m11-cpu-bf16"))
-         (rt-bin (resolve-rt-bin))
+         (rt-bin (resolve-rt-bin tmpdir))
          (res (xa-try
                 (lambda ()
                   (print (cat "=== M11 CPU BF16 Suite (daemon=" rt-bin ") ==="))
