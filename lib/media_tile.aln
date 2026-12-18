@@ -189,11 +189,19 @@
       ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
       (t nil)))
 
+  ;; True iff byte b is an ASCII letter (A-Z or a-z) per ISO/IEC 15948 section 5.3.
+  (def- png-ascii-alpha? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True iff the 4-byte PNG chunk type at data[off..off+4) consists strictly of ASCII letters.
+  (def- png-chunk-type-ok? ((data str) (off i64)) -> bool
+    (and (png-ascii-alpha? (byte data off)) (png-ascii-alpha? (byte data (fx+ off 1)))
+         (png-ascii-alpha? (byte data (fx+ off 2))) (png-ascii-alpha? (byte data (fx+ off 3)))))
+
   ;; ---------------------------------------------------------------------------
   ;; Header-only media-probe across PNG, JPEG, WebP, GIF, and BMP
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans PNG pre-IDAT chunks for tRNS and eXIf orientation, bounded by chunk count and rem-work.
+  ;; Scans PNG pre-IDAT chunks (header-only probe; full post-IDAT validation runs in png-scan-chunks).
   (def- probe-png-chunks ((data str) (n i64) (pos i64) (ct i64) (has-trns bool) (ori i64)
                           (chunks i64) (rw i64)) -> (res/Result (pair bool i64) str)
     (cond
@@ -207,6 +215,8 @@
                 (nxt (fx+ end 4)))
            (cond
              ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (err-r "tile: truncated PNG chunk"))
+             ((not (png-chunk-type-ok? data (fx+ pos 4))) (err-r "tile: invalid PNG chunk type"))
+             ((string-eq-at data (fx+ pos 4) "IHDR") (err-r "tile: duplicate PNG IHDR chunk"))
              ((or (string-eq-at data (fx+ pos 4) "IDAT") (string-eq-at data (fx+ pos 4) "IEND"))
               (res/Ok (cons has-trns ori)))
              ((string-eq-at data (fx+ pos 4) "tRNS")
@@ -216,6 +226,8 @@
               (let* ((r (mex/exif-parse-tiff-orientation-opt data off clen))
                      (o1 (if (res/ok-p r) (let ((o (ok-get r))) (if (fx> o 0) o -1)) -1)))
                 (probe-png-chunks data n nxt ct has-trns o1 (fx+ chunks 1) (fx- rw 12))))
+             ((and (fx= (fxand (byte data (fx+ pos 4)) 32) 0) (not (string-eq-at data (fx+ pos 4) "PLTE")))
+              (err-r "tile: unknown critical PNG chunk"))
              (t (probe-png-chunks data n nxt ct has-trns ori (fx+ chunks 1) (fx- rw 12))))))))
 
   ;; Probes PNG header (IHDR + pre-IDAT tRNS/eXIf) returning pinned (channels, bit-depth) descriptor.
@@ -310,32 +322,35 @@
                            (t (probe-jpeg-loop data n end lim has-sof w h nf prog ori (fx+ segs 1) rw2)))))))))))))
 
   ;; Walks WebP VP8X RIFF chunks (<= 65,536) to locate image chunk kind (VP8 /VP8L) and EXIF orientation.
-  (def- probe-webp-vp8x-chunks ((data str) (riff-end i64) (pos i64) (img-fmt sym) (ori i64)
-                                (chunks i64) (rw i64)) -> (res/Result (pair sym i64) str)
+  (def- probe-webp-vp8x-chunks ((data str) (riff-end i64) (pos i64) (cw i64) (ch i64) (anim bool)
+                                (img-fmt sym) (ori i64) (chunks i64) (rw i64)) -> (res/Result (pair sym i64) str)
     (cond
       ((fx>= pos riff-end) (res/Ok (cons img-fmt ori)))
       ((fx>= chunks 65536) (err-r "tile: too many WebP chunks"))
       ((fx< rw 8) (err-r "tile: work budget exceeded"))
       ((fx> (fx+ pos 8) riff-end) (err-r "tile: truncated WebP chunk"))
-      (t (let* ((clen (le32 data (fx+ pos 4)))
-                (off (fx+ pos 8))
-                (nxt (fx+ off (fx+ clen (fxand clen 1)))))
+      (t (let* ((clen (le32 data (fx+ pos 4))) (off (fx+ pos 8)) (end (fx+ off clen))
+                (nxt (fx+ end (fxand clen 1))))
            (cond
              ((or (fx< clen 0) (fx> nxt riff-end)) (err-r "tile: truncated WebP chunk"))
              ((string-eq-at data pos "VP8X") (err-r "tile: duplicate WebP VP8X chunk"))
-             ((and (string-eq-at data pos "VP8L")
-                   (or (fx< clen 5) (not (fx= (byte data off) 47)) (not (fx= (fxshr (le32 data (fx+ off 1)) 29) 0))))
-              (err-r "tile: invalid WebP VP8L header"))
-             (t (let ((f1 (cond
-                            ((not (eq img-fmt 'none)) img-fmt)
-                            ((string-eq-at data pos "VP8L") 'webp-ll)
-                            ((string-eq-at data pos "VP8 ") 'webp-vp8)
-                            (t 'none)))
-                      (o1 (if (and (fx= ori 0) (string-eq-at data pos "EXIF"))
+             ((string-eq-at data pos "VP8L")
+              (bind ((iw i64) (ih i64) (_al bool)) (vp8l-parse-dims data off end)
+                (if (or (fx<= iw 0) (and (not anim) (or (not (fx= iw cw)) (not (fx= ih ch)))))
+                  (err-r "tile: invalid WebP VP8L header")
+                  (let ((f1 (if (eq img-fmt 'none) 'webp-ll img-fmt)))
+                    (probe-webp-vp8x-chunks data riff-end nxt cw ch anim f1 ori (fx+ chunks 1) (fx- rw 8))))))
+             ((string-eq-at data pos "VP8 ")
+              (bind ((iw i64) (ih i64)) (vp8-parse-dims data off end)
+                (if (or (fx< iw 0) (and (not anim) (or (not (fx= iw cw)) (not (fx= ih ch)))))
+                  (err-r "tile: invalid WebP VP8 keyframe header")
+                  (let ((f1 (if (eq img-fmt 'none) 'webp-vp8 img-fmt)))
+                    (probe-webp-vp8x-chunks data riff-end nxt cw ch anim f1 ori (fx+ chunks 1) (fx- rw 8))))))
+             (t (let ((o1 (if (and (fx= ori 0) (string-eq-at data pos "EXIF"))
                             (parse-webp-exif-ori data off clen) ori)))
-                  (probe-webp-vp8x-chunks data riff-end nxt f1 o1 (fx+ chunks 1) (fx- rw 8)))))))))
+                  (probe-webp-vp8x-chunks data riff-end nxt cw ch anim img-fmt o1 (fx+ chunks 1) (fx- rw 8)))))))))
 
-  ;; Probes WebP RIFF container (VP8 , VP8L, VP8X still, and VP8X animation).
+  ;; Probes WebP RIFF container (VP8 /VP8L/VP8X); VP8X reserved-field checks match lib/webp.aln (stricter than RFC 9649).
   (def- probe-webp ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
     (if (fx< n 20)
       (err-r "tile: truncated WebP header")
@@ -362,7 +377,8 @@
                      ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
                      (t (res/Ok (make-mediaprobe 'webp-ll w h (if alpha 4 3) 8 nil nil 1)))))))
               ((string-eq-at data 12 "VP8X")
-               (if (or (not (fx= clen 10)) (fx> cend riff-end))
+               (if (or (not (fx= clen 10)) (fx> cend riff-end)
+                       (not (fx= (fxand (byte data 20) 193) 0)) (not (fx= (le24 data 21) 0)))
                  (err-r "tile: invalid WebP VP8X header")
                  (let* ((flags (byte data 20))
                         (anim (not (fx= (fxand flags 2) 0)))
@@ -372,7 +388,7 @@
                         (nxt (fx+ 20 (fx+ clen (fxand clen 1)))))
                    (if (not (dims-in-lim? w h lim))
                      (err-r "tile: WebP dimensions out of bounds")
-                     (let ((cr (probe-webp-vp8x-chunks data riff-end nxt 'none 0 1 (tilelimits-max-work lim))))
+                     (let ((cr (probe-webp-vp8x-chunks data riff-end nxt w h anim 'none 0 1 (tilelimits-max-work lim))))
                        (if (res/err-p cr)
                          (re-err cr)
                          (let* ((pr (ok-get cr))
@@ -392,7 +408,7 @@
           (err-r "tile: GIF dimensions out of bounds")
           (res/Ok (make-mediaprobe 'gif w h 4 8 nil nil 1))))))
 
-  ;; Probes BMP header (CORE/INFO/V4/V5 DIB -> channels = 4 if bpp==32 else 3, bit-depth=8).
+  ;; Probes BMP header (CORE/INFO/V2/V3/V4/V5 DIB -> channels = 4 if bpp==32 else 3, bit-depth=8).
   (def- probe-bmp ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
     (if (fx< n 26)
       (err-r "tile: truncated BMP header")
@@ -400,16 +416,17 @@
         (cond
           ((fx= dib 12)
            (let ((w (le16 data 18)) (h (le16 data 20)) (bpp (le16 data 24)))
-             (if (or (not (dims-in-lim? w h lim))
+             (if (or (not (dims-in-lim? w h lim)) (not (fx= (le16 data 22) 1))
                      (not (or (fx= bpp 1) (fx= bpp 4) (fx= bpp 8) (fx= bpp 24))))
                (err-r "tile: invalid BMP header")
                (res/Ok (make-mediaprobe 'bmp w h 3 8 nil nil 1)))))
-          ((and (fx>= dib 40) (fx<= dib (fx- n 14)))
+          ((and (or (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124))
+                (fx<= dib (fx- n 14)))
            (let* ((w (le32s data 18))
                   (hr (le32s data 22))
                   (h (if (fx< hr 0) (fx- 0 hr) hr))
                   (bpp (le16 data 28)))
-             (if (or (not (dims-in-lim? w h lim))
+             (if (or (not (dims-in-lim? w h lim)) (not (fx= (le16 data 26) 1))
                      (not (or (fx= bpp 1) (fx= bpp 4) (fx= bpp 8) (fx= bpp 16) (fx= bpp 24) (fx= bpp 32))))
                (err-r "tile: invalid BMP header")
                (res/Ok (make-mediaprobe 'bmp w h (if (fx= bpp 32) 4 3) 8 nil nil 1)))))
@@ -486,6 +503,7 @@
                 (rw1 (fx- rw 12)))
            (cond
              ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (err-r "tile: truncated PNG chunk"))
+             ((not (png-chunk-type-ok? data (fx+ pos 4))) (err-r "tile: invalid PNG chunk type"))
              ((string-eq-at data (fx+ pos 4) "IHDR") (err-r "tile: duplicate PNG IHDR chunk"))
              ((string-eq-at data (fx+ pos 4) "IEND")
               (cond
@@ -544,6 +562,7 @@
                                             (pngtilehdr-idats hdr) (pngtilehdr-idat-cnt hdr) (pngtilehdr-rem-work hdr))))
                        (png-scan-chunks data n nxt h1 val-tail mwb idat-st rev-idats cnt
                                         (if nz (fx- rw1 clen) rw1)))))))
+             ((fx= (fxand (byte data (fx+ pos 4)) 32) 0) (err-r "tile: unknown critical PNG chunk"))
              (t (let ((nst (if (fx= idat-st 1) 2 idat-st)))
                   (png-scan-chunks data n nxt hdr val-tail mwb nst rev-idats cnt rw1))))))))
 
@@ -1418,6 +1437,7 @@
                 (nxt (fx+ end (fxand clen 1))))
            (cond
              ((or (fx< clen 0) (fx> nxt riff-end)) (res/Err "tile: truncated WebP chunk"))
+             ((string-eq-at data pos "VP8X") (res/Err "tile: duplicate WebP VP8X chunk"))
              ((or (string-eq-at data pos "ALPH") (string-eq-at data pos "ANIM") (string-eq-at data pos "ANMF"))
               (res/Err "tile: VP8X+ALPH and animated WebP are unsupported in region mode"))
              ((string-eq-at data pos "VP8 ")
@@ -1476,7 +1496,7 @@
               ((string-eq-at data 12 "VP8 ") (res/Ok (make-webpchunk 'vp8 20 end 1)))
               ((string-eq-at data 12 "VP8L") (res/Ok (make-webpchunk 'vp8l 20 end 1)))
               ((string-eq-at data 12 "VP8X")
-               (if (not (fx= clen 10))
+               (if (or (not (fx= clen 10)) (not (fx= (fxand (byte data 20) 193) 0)) (not (fx= (le24 data 21) 0)))
                  (res/Err "tile: invalid WebP VP8X header")
                  (let ((flags (byte data 20))
                        (cw (fx+ 1 (le24 data 24)))

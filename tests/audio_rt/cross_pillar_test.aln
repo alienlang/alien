@@ -661,6 +661,7 @@
          (big-fb (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
                        0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.01))
          (_7 (need (res/err-p (wad/iir-factor-sos (list 1.0) big-fb (wad/WEB-AUDIO-POLE-MARGIN))) "order 21 must reject"))
+         (_7b (verify-ord20-odd-delay-iir))
          ;; 3. Oversized IR (> 48000), oversized DAG (> 32), oversized callback (> 4096), oversized asset (> 3840000)
          (g-ir (wad/make-webaudiograph "bigir" 48000 128 nil
                  (list (wad/make-webaudionode 0 "c0" (wad/WAConvolver 48001 0.5 t) (list -1))) 0))
@@ -753,6 +754,78 @@
     (progn
       (print (cat "[PASS] Test 4: AlienBrowser web_audio_dsp (rejections, 3-stage DAG lat=272, Wasm32 audit & Node parity)"))
       0)))
+
+;; Convolve polynomial `p` with quadratic `(q0, q1, q2)` (used to verify SOS numerator factorization).
+(def- poly-conv3-at ((pv f64-vec) (np i64) (n2 i64) (q0 f64) (q1 f64) (q2 f64) (k i64) (acc (list f64))) -> (list f64)
+  (if (fx>= k n2) (reverse acc)
+    (let* ((t0 (if (fx< k np) (f64* (f64-vec-ref pv k) q0) 0.0))
+           (t1 (if (and (fx>= k 1) (fx< (fx- k 1) np)) (f64* (f64-vec-ref pv (fx- k 1)) q1) 0.0))
+           (t2 (if (and (fx>= k 2) (fx< (fx- k 2) np)) (f64* (f64-vec-ref pv (fx- k 2)) q2) 0.0)))
+      (poly-conv3-at pv np n2 q0 q1 q2 (fx+ k 1) (cons (f64+ t0 (f64+ t1 t2)) acc)))))
+
+;; Reconstruct numerator polynomial from flat 5-coeff SOS bank `(b0 b1 b2 a1 a2 ...)`.
+(def- sos-recon-num ((sos (list f64)) (acc (list f64))) -> (list f64)
+  (if (null sos) acc
+    (let ((b0 (nth 0 sos)) (b1 (nth 1 sos)) (b2 (nth 2 sos)))
+      (sos-recon-num (cdr (cdr (cdr (cdr (cdr sos)))))
+                     (poly-conv3-at (f64-vec-from-list acc) (len acc) (fx+ (len acc) 2) b0 b1 b2 0 nil)))))
+
+;; Max absolute coefficient difference between two polynomials (zero-padded).
+(def- poly-diff-max ((a (list f64)) (b (list f64)) (m f64)) -> f64
+  (if (and (null a) (null b)) m
+    (let* ((va (if (null a) 0.0 (car a))) (vb (if (null b) 0.0 (car b)))
+           (d (let ((x (f64- va vb))) (if (f64< x 0.0) (f64- 0.0 x) x))))
+      (poly-diff-max (if (null a) nil (cdr a)) (if (null b) nil (cdr b)) (if (f64> d m) d m)))))
+
+;; Regression: order-20 odd-delay IIR numerators fold into <= 10 SOS only when needed, preserving k-del=0/1/2 layout.
+(def- verify-ord20-odd-delay-iir () -> i64 (!io)
+  (let* ((m (wad/WEB-AUDIO-POLE-MARGIN))
+         (fb3 (list 1.0 -0.5 0.25 -0.125))
+         (ff1 (list 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                    0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.5))
+         (ff3 (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                    0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.25))
+         (ff19 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                     0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 2.0 -1.0))
+         (ff-k0-odd (list 1.0 0.5))
+         (ff-k1-even (list 0.0 1.0 0.0 0.25))
+         (ff-k2-g8 (list 0.0 0.0 8.0 -72.0))
+         (ff-k1-g8 (list 0.0 8.0 -72.0))
+         (ff-ord18 (list 0.0 8.0 -72.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                         0.0 0.0 0.0 0.0 0.0 0.0 0.0 -0.8 7.2))
+         (s1 (match (wad/iir-factor-sos ff1 (list 1.0 -0.5) m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (s3 (match (wad/iir-factor-sos ff3 (list 1.0) m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (s19 (match (wad/iir-factor-sos ff19 (list 1.0) m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (sk0 (match (wad/iir-factor-sos ff-k0-odd fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (sk1e (match (wad/iir-factor-sos ff-k1-even fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (sk2 (match (wad/iir-factor-sos ff-k2-g8 fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (sk1g (match (wad/iir-factor-sos ff-k1-g8 fb3 m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (s18 (match (wad/iir-factor-sos ff-ord18 (list 1.0 -0.5) m) ((res/Ok v) v) ((res/Err e) (error e))))
+         (_a (need (and (fx= (fx/ (len s1) 5) 10) (f64< (poly-diff-max ff1 (sos-recon-num s1 (list 1.0)) 0.0) 1.0e-4))
+                   "ord20 k-del=1 SOS count or polynomial mismatch"))
+         (_b (need (and (fx= (fx/ (len s3) 5) 10) (f64< (poly-diff-max ff3 (sos-recon-num s3 (list 1.0)) 0.0) 1.0e-4))
+                   "ord20 k-del=3 SOS count or polynomial mismatch"))
+         (_c (need (and (fx= (fx/ (len s19) 5) 10) (f64< (poly-diff-max ff19 (sos-recon-num s19 (list 1.0)) 0.0) 1.0e-6))
+                   "ord20 k-del=19 SOS count or polynomial mismatch"))
+         (_k0 (need (f64< (poly-diff-max ff-k0-odd (sos-recon-num sk0 (list 1.0)) 0.0) 1.0e-6)
+                    "k-del=0 odd-root numerator must not fold"))
+         (_k1e (need (f64< (poly-diff-max ff-k1-even (sos-recon-num sk1e (list 1.0)) 0.0) 1.0e-6)
+                     "k-del=1 even-root numerator must preserve delay"))
+         (_k2 (need (f64< (poly-diff-max ff-k2-g8 (sos-recon-num sk2 (list 1.0)) 0.0) 1.0e-6)
+                    "k-del=2 gain=8 must keep gain on delay section"))
+         (_k1g (need (and (f64< (poly-diff-max ff-k1-g8 (sos-recon-num sk1g (list 1.0)) 0.0) 1.0e-6)
+                          (f64= (nth 0 sk1g) 0.0) (f64= (nth 1 sk1g) 8.0) (f64= (nth 2 sk1g) 0.0))
+                     "k-del=1 gain=8 zero=9 must stay unfolded on delay section"))
+         (_18 (need (and (fx= (fx/ (len s18) 5) 10) (f64= (nth 0 s18) 0.0) (f64= (nth 1 s18) 8.0)
+                         (f64< (poly-diff-max ff-ord18 (sos-recon-num s18 (list 1.0)) 0.0) 1.0e-2))
+                    "ord18 k-del=1 (10 SOS) must not fold at exact section limit"))
+         (g20 (wad/make-webaudiograph "iir20_lz1" 48000 128 nil
+                (list (wad/make-webaudionode 0 "iir20" (wad/WAIir ff1 (list 1.0 -0.5)) (list -1))) 0))
+         (gk1 (wad/make-webaudiograph "iir_k1_g8" 48000 128 nil
+                (list (wad/make-webaudionode 0 "iirk1" (wad/WAIir ff-k1-g8 fb3) (list -1))) 0))
+         (_d (need (res/ok-p (wad/web-audio-lower-graph g20)) "ord20 k-del=1 graph lowering must succeed"))
+         (_e (need (res/ok-p (wad/web-audio-lower-graph gk1)) "k-del=1 gain=8 graph lowering must succeed")))
+    0))
 
 ;; Measure peak sample magnitude and peak L-R interaural difference across interleaved stereo i16 PCM.
 (def- stereo-stats ((samples i64-vec) (i i64) (n i64) (pk i64) (diff i64)) -> (pair i64 i64)
