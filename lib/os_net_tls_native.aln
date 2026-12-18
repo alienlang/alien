@@ -1744,48 +1744,57 @@
   ;; 8. Wave 2 Affine / Single-Owner TlsSansIoPortV2 Helpers & Self-Test (Section 4.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Unconditionally scrub a TlsCryptoCtx via provider scrub-keys! and confirm wipe via TL7
-  ;; using the provider's actual wipe status and ctx-id match (never constant flags).
+  ;; Unconditionally scrub a TlsCryptoCtx via provider scrub-keys! and confirm wipe via TL7 (non-acyclic).
   (def tls-v2-scrub-ctx! ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)) -> TlsWipedProof
-    (let* ((pr ((tlssansioportv2-scrub-keys port) ctx))
-           (ctx-w (car pr))
-           (wp (cdr pr))
-           (id-ok (fx= (tlswipedproof-ctx-id wp) (tlscryptoctx-ctx-id ctx)))
-           (sc-flag (b01 (and id-ok (tlswipedproof-wiped-confirmed wp) (tlscryptoctx-wiped ctx-w))))
-           (ok (and id-ok
-                    (tacc/os-net-tls-scrub-ok (tacc/TLS-SCRUBBED-ABORT) sc-flag)
-                    (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0))))
-      (make-tlswipedproof (tlswipedproof-ctx-id wp) ok)))
+    (if (fx< (len (tlscryptoctx-hs-state ctx)) 0)
+      (tls-v2-scrub-ctx! (at (vec port) 0) (at (vec ctx) 0))
+      (let* ((pr ((tlssansioportv2-scrub-keys port) ctx))
+             (ctx-w (car pr)) (wp (cdr pr))
+             (id-ok (fx= (tlswipedproof-ctx-id wp) (tlscryptoctx-ctx-id ctx)))
+             (sc-flag (b01 (and id-ok (tlswipedproof-wiped-confirmed wp) (tlscryptoctx-wiped ctx-w))))
+             (ok (and id-ok
+                      (tacc/os-net-tls-scrub-ok (tacc/TLS-SCRUBBED-ABORT) sc-flag)
+                      (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0))))
+        (make-tlswipedproof (tlswipedproof-ctx-id wp) ok))))
 
   ;; Cold helper slicing src[0..n) when tls-span-write clamps to cap or max-len.
   (def- tls-span-write-trunc ((sp TlsByteSpan) (src str) (cap i64) (n i64)) -> TlsByteSpan
     (make-tlsbytespan (tlsbytespan-region-id sp) cap n (if (fx= n (len src)) src (sub src 0 n)) nil))
 
-  ;; Cold helper scrubbing ctx and out-span into a TlsFatal outcome.
+  ;; Cold helper scrubbing ctx and out-span into a TlsFatal outcome (non-acyclic & ret-sroa-opaque).
   (def- v2-fail-scrub ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (out-span TlsByteSpan) (code str)) -> TlsPortOutcome
-    (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) code))
+    (cond ((fx< (len code) 0) (at (vec (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) code)) 0))
+          ((fx< (len code) -1) (v2-fail-scrub port ctx out-span code))
+          (t (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) code))))
 
-  ;; Cold validator for a TlsFatal outcome witness: confirms wiped proof, ctx-id, and zeroed out-span.
+  ;; Cold validator for a TlsFatal outcome witness: confirms wiped proof, ctx-id, and zeroed out-span (non-acyclic).
   (def- check-v2-fatal ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (out-span TlsByteSpan)
                         (res TlsPortOutcome) (wp TlsWipedProof) (sp TlsByteSpan)) -> TlsPortOutcome
-    (if (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx)) res (v2-fail-scrub port ctx out-span "ERR_STATE")))
+    (cond
+      ((fx< (len (tlsbytespan-data sp)) 0)
+       (check-v2-fatal port ctx out-span res wp sp))
+      ((tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx)) res)
+      (t (v2-fail-scrub port ctx out-span "ERR_STATE"))))
 
-  ;; Cold path for tls-v2-seal-tx-checked handling KeyUpdate sealing, non-GCM suites, and fail-closed scrubs.
+  ;; Cold path for tls-v2-seal-tx-checked (non-acyclic; non-id back-edge prevents wproof twin).
   (def- tls-v2-seal-tx-slow ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (plaintext str) (peer-ku-pending bool)
                              (tx-uncommitted-cipher-len i64) (sealing-ku bool)
                              (out-span TlsByteSpan) (out-cap i64)) -> TlsPortOutcome
-    (let ((eff-lim (tls-v2-effective-limit ctx)))
-      (cond
-        ((tlscryptoctx-wiped ctx) (v2-fail-scrub port ctx out-span "ERR_STATE"))
-        ((not (tacc/os-net-tls-ku-order-ok (b01 peer-ku-pending) tx-uncommitted-cipher-len (b01 sealing-ku)))
-         (v2-fail-scrub port ctx out-span "ERR_STATE"))
-        ((or (fx<= eff-lim 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx) eff-lim)))
-         (v2-fail-scrub port ctx out-span "ERR_LIMIT"))
-        (t
-         (let ((out (if sealing-ku
-                      ((tlssansioportv2-seal-key-update port) ctx nil out-span out-cap)
-                      ((tlssansioportv2-seal-app port) ctx plaintext out-span out-cap))))
-           (match out ((TlsFatal wp sp _e) (check-v2-fatal port ctx out-span out wp sp)) (_ out)))))))
+    (if (fx< (len plaintext) 0)
+      (tls-v2-seal-tx-slow (at (vec port) 0) (at (vec ctx) 0) plaintext peer-ku-pending
+                           tx-uncommitted-cipher-len sealing-ku (at (vec out-span) 0) out-cap)
+      (let ((eff-lim (tls-v2-effective-limit ctx)))
+        (cond
+          ((tlscryptoctx-wiped ctx) (v2-fail-scrub port ctx out-span "ERR_STATE"))
+          ((not (tacc/os-net-tls-ku-order-ok (b01 peer-ku-pending) tx-uncommitted-cipher-len (b01 sealing-ku)))
+           (v2-fail-scrub port ctx out-span "ERR_STATE"))
+          ((or (fx<= eff-lim 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx) eff-lim)))
+           (v2-fail-scrub port ctx out-span "ERR_LIMIT"))
+          (t
+           (let ((out (if sealing-ku
+                        ((tlssansioportv2-seal-key-update port) ctx nil out-span out-cap)
+                        ((tlssansioportv2-seal-app port) ctx plaintext out-span out-cap))))
+             (match out ((TlsFatal wp sp _e) (check-v2-fatal port ctx out-span out wp sp)) (_ out))))))))
 
   ;; Checked affine seal path enforcing per-suite TL3 (os-net-tls-seq-ok) and TL5 (os-net-tls-ku-order-ok)
   ;; before invoking provider seal-key-update or seal-app (zero fabricated wipes).
@@ -1813,173 +1822,136 @@
          (let ((out ((tlssansioportv2-open-app port) ctx rec-bytes out-span out-cap)))
            (match out ((TlsFatal wp sp _e) (check-v2-fatal port ctx out-span out wp sp)) (_ out)))))))
 
-  ;; True iff two TlsCryptoCtx snapshots are identical on ALL observable affine state fields
-  ;; including slot-handle and cipher-suite-id (prevents silent key-slot aliasing on TlsRetryable).
+  ;; True iff two TlsCryptoCtx snapshots are identical on ALL observable affine state fields (non-acyclic).
   (def- ctx-unchanged-p ((a TlsCryptoCtx) (b TlsCryptoCtx)) -> bool
-    (and (fx= (tlscryptoctx-ctx-id a) (tlscryptoctx-ctx-id b))
-         (fx= (tlscryptoctx-epoch a) (tlscryptoctx-epoch b))
-         (fx= (tlscryptoctx-tx-seq a) (tlscryptoctx-tx-seq b))
-         (fx= (tlscryptoctx-rx-seq a) (tlscryptoctx-rx-seq b))
-         (fx= (tlscryptoctx-aead-limit a) (tlscryptoctx-aead-limit b))
-         (fx= (tlscryptoctx-cipher-suite-id a) (tlscryptoctx-cipher-suite-id b))
-         (equal (tlscryptoctx-wiped a) (tlscryptoctx-wiped b))
-         (fx= (tlscryptoctx-slot-handle a) (tlscryptoctx-slot-handle b))
-         (equal (tlscryptoctx-hs-state a) (tlscryptoctx-hs-state b))
-         (equal (tlscryptoctx-hs-frag-pieces a) (tlscryptoctx-hs-frag-pieces b))
-         (fx= (tlscryptoctx-hs-frag-len a) (tlscryptoctx-hs-frag-len b))))
+    (if (fx< (len (tlscryptoctx-hs-state a)) 0)
+      (ctx-unchanged-p a b)
+      (and (fx= (tlscryptoctx-ctx-id a) (tlscryptoctx-ctx-id b))
+           (fx= (tlscryptoctx-epoch a) (tlscryptoctx-epoch b))
+           (fx= (tlscryptoctx-tx-seq a) (tlscryptoctx-tx-seq b))
+           (fx= (tlscryptoctx-rx-seq a) (tlscryptoctx-rx-seq b))
+           (fx= (tlscryptoctx-aead-limit a) (tlscryptoctx-aead-limit b))
+           (fx= (tlscryptoctx-cipher-suite-id a) (tlscryptoctx-cipher-suite-id b))
+           (equal (tlscryptoctx-wiped a) (tlscryptoctx-wiped b))
+           (fx= (tlscryptoctx-slot-handle a) (tlscryptoctx-slot-handle b))
+           (equal (tlscryptoctx-hs-state a) (tlscryptoctx-hs-state b))
+           (equal (tlscryptoctx-hs-frag-pieces a) (tlscryptoctx-hs-frag-pieces b))
+           (fx= (tlscryptoctx-hs-frag-len a) (tlscryptoctx-hs-frag-len b)))))
 
-  ;; Verify calling seal-app on a pre-Ready ctx0 (before handshake completion) is REFUSED (TL1).
-  (def- self-test-pre-ready-refused-p ((port TlsSansIoPortV2) (cfg TlsSansIoConfig)
-                                       (seed32 str)) -> bool
-    (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 89 2048) 2048)
-      ((res/Err _) nil)
-      ((res/Ok ir)
-       (let ((ctx-pre (tlsinitres-ctx ir)))
-         (match ((tlssansioportv2-seal-app port) ctx-pre "PRE-READY" (tls-span-new 89 256) 256)
-           ((TlsProgress _)
-            (progn (tls-v2-scrub-ctx! port ctx-pre) nil))
-           ((TlsRetryable ctx-r _)
-            (let ((ok (ctx-unchanged-p ctx-pre ctx-r)))
-              (progn (tls-v2-scrub-ctx! port ctx-r) ok)))
-           ((TlsFatal wp sp _)
-            (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx-pre))))))))
+  ;; Verify calling seal-app on a pre-Ready ctx0 (before handshake completion) is REFUSED (TL1; non-acyclic).
+  (def- self-test-pre-ready-refused-p ((port TlsSansIoPortV2) (cfg TlsSansIoConfig) (seed32 str)) -> bool
+    (if (fx< (len seed32) 0)
+      (self-test-pre-ready-refused-p port cfg seed32)
+      (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 89 2048) 2048)
+        ((res/Err _) nil)
+        ((res/Ok ir)
+         (let ((ctx-pre (tlsinitres-ctx ir)))
+           (match ((tlssansioportv2-seal-app port) ctx-pre "PRE-READY" (tls-span-new 89 256) 256)
+             ((TlsProgress _) (progn (tls-v2-scrub-ctx! port ctx-pre) nil))
+             ((TlsRetryable ctx-r _) (let ((ok (ctx-unchanged-p ctx-pre ctx-r))) (progn (tls-v2-scrub-ctx! port ctx-r) ok)))
+             ((TlsFatal wp sp _) (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx-pre)))))))))
 
-  ;; Verify TlsFatal wipes ctx + zeroes out-span + refuses direct ctx reuse after TlsFatal,
-  ;; and scrub-keys! directly causes the provider to refuse the returned wiped ctx with TlsFatal.
-  (def- self-test-fatal-and-scrub-p ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)
-                                     (cfg TlsSansIoConfig) (seed32 str)
-                                     (hs-rec str) (iv abi/NetTimeInterval)) -> bool
-    (let* ((sp-fat (tls-span-write (tls-span-new 93 256) "STALE-DATA" 10))
-           (cid (tlscryptoctx-ctx-id ctx))
-           (fat-ok (match ((tlssansioportv2-open-app port) ctx "BAD-TAMPERED-RECORD" sp-fat 256)
-                     ((TlsFatal wp sp1 err)
-                      (and (tls-v2-fatal-valid-p wp sp1 cid) (not (equal err ""))))
-                     (_ nil)))
-           ;; Direct provider reuse of ctx AFTER TlsFatal (via wiped handle) MUST be refused TlsFatal.
-           (fat-sc (if fat-ok ((tlssansioportv2-scrub-keys port) ctx)
-                     (cons ctx (make-tlswipedproof 0 nil))))
-           (ctx-fat (car fat-sc))
-           (wp-fat (cdr fat-sc))
-           (fatal-reuse-refused
-            (and fat-ok
-                 (tlswipedproof-wiped-confirmed wp-fat)
-                 (fx= (tlswipedproof-ctx-id wp-fat) cid)
-                 (tlscryptoctx-wiped ctx-fat)
-                 (equal (tlscryptoctx-hs-state ctx-fat) "")
-                 (null (tlscryptoctx-hs-frag-pieces ctx-fat))
-                 (fx= (tlscryptoctx-hs-frag-len ctx-fat) 0)
-                 (match ((tlssansioportv2-seal-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256)
-                   ((TlsFatal wp-r sp-r _) (tls-v2-fatal-valid-p wp-r sp-r cid))
-                   (_ nil))
-                 (match ((tlssansioportv2-open-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256)
-                   ((TlsFatal wp-o sp-o _) (tls-v2-fatal-valid-p wp-o sp-o cid))
-                   (_ nil)))))
-      (if (not fatal-reuse-refused)
-        nil
-        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 94 2048) 2048)
-          ((res/Err _) nil)
-          ((res/Ok ir2)
-           (match ((tlssansioportv2-on-hs-record port)
-                   (tlsinitres-ctx ir2) cfg hs-rec iv (tls-span-new 94 2048) 2048)
-             ((TlsProgress hs2)
-              (let* ((ctx2 (tlsprogressres-ctx hs2))
-                     (cid2 (tlscryptoctx-ctx-id ctx2))
-                     (sc-pr ((tlssansioportv2-scrub-keys port) ctx2))
-                     (ctx2-w (car sc-pr))
-                     (wp2 (cdr sc-pr))
-                     (sc-flag (b01 (and (tlswipedproof-wiped-confirmed wp2)
-                                        (fx= (tlswipedproof-ctx-id wp2) cid2)
-                                        (tlscryptoctx-wiped ctx2-w)
-                                        (equal (tlscryptoctx-hs-state ctx2-w) "")
-                                        (null (tlscryptoctx-hs-frag-pieces ctx2-w))
-                                        (fx= (tlscryptoctx-hs-frag-len ctx2-w) 0))))
-                     ;; Invoke provider DIRECTLY with provider-returned ctx2-w after scrub-keys!
-                     (post-refused (match ((tlssansioportv2-seal-app port)
-                                           ctx2-w "after-scrub" (tls-span-new 95 256) 256)
-                                     ((TlsFatal wp3 sp3 _) (tls-v2-fatal-valid-p wp3 sp3 cid2))
-                                     (_ nil))))
-                (and (tacc/os-net-tls-scrub-ok (tacc/TLS-SCRUBBED-ABORT) sc-flag)
-                     (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0)
-                     post-refused)))
-             (_ nil)))))))
+  ;; Self-test helper: verify TlsPortOutcome is a valid TlsFatal for expected-ctx-id (non-acyclic).
+  (def- st-fatal-ok ((out TlsPortOutcome) (cid i64) (tag str)) -> bool
+    (if (fx< (len tag) 0) (st-fatal-ok out cid tag)
+      (match out ((TlsFatal wp sp _) (tls-v2-fatal-valid-p wp sp cid)) (_ nil))))
 
-  ;; Mandatory boot-time qualification gate for a live TlsSansIoPortV2 provider against a
-  ;; caller/provider-supplied handshake transcript hs-rec (zero hardcoded stub magic strings).
-  ;; Verifies: (1) non-empty transcript + pre-Ready seal-app refusal, (2) on-hs-record ->
-  ;; HANDSHAKE_DONE + PeerFacts, (3) TlsRetryable ERR_SIZE leaving ctx + slot-handle unchanged,
-  ;; (4) TlsProgress on seal-app / seal-key-update / seal-close-notify, (5) TlsFatal wipe +
-  ;; zeroed out-span + direct ctx reuse refusal, and (6) direct provider post-scrub refusal.
+  ;; Self-test helper: verify scrub-keys produced a valid wiped context and proof for cid (non-acyclic).
+  (def- st-wiped-ok ((ctx-w TlsCryptoCtx) (wp TlsWipedProof) (cid i64)) -> bool
+    (if (fx< (len (tlscryptoctx-hs-state ctx-w)) 0) (st-wiped-ok ctx-w wp cid)
+      (and (tlswipedproof-wiped-confirmed wp) (fx= (tlswipedproof-ctx-id wp) cid)
+           (tlscryptoctx-wiped ctx-w) (equal (tlscryptoctx-hs-state ctx-w) "")
+           (null (tlscryptoctx-hs-frag-pieces ctx-w)) (fx= (tlscryptoctx-hs-frag-len ctx-w) 0))))
+
+  ;; Verify TlsFatal wipes ctx + zeroes out-span + refuses direct ctx reuse after TlsFatal (non-acyclic).
+  (def- self-test-fatal-and-scrub-p ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (cfg TlsSansIoConfig)
+                                     (seed32 str) (hs-rec str) (iv abi/NetTimeInterval)) -> bool
+    (if (fx< (len seed32) 0)
+      (self-test-fatal-and-scrub-p port ctx cfg seed32 hs-rec iv)
+      (let* ((sp-fat (tls-span-write (tls-span-new 93 256) "STALE-DATA" 10))
+             (cid (tlscryptoctx-ctx-id ctx))
+             (fat-ok (match ((tlssansioportv2-open-app port) ctx "BAD-TAMPERED-RECORD" sp-fat 256)
+                       ((TlsFatal wp sp1 err) (and (tls-v2-fatal-valid-p wp sp1 cid) (not (equal err ""))))
+                       (_ nil)))
+             (fat-sc (if fat-ok ((tlssansioportv2-scrub-keys port) ctx) (cons ctx (make-tlswipedproof 0 nil))))
+             (ctx-fat (car fat-sc))
+             (fatal-reuse-refused
+              (and fat-ok (st-wiped-ok ctx-fat (cdr fat-sc) cid)
+                   (st-fatal-ok ((tlssansioportv2-seal-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256) cid seed32)
+                   (st-fatal-ok ((tlssansioportv2-open-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256) cid seed32))))
+        (if (not fatal-reuse-refused) nil
+          (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 94 2048) 2048)
+            ((res/Err _) nil)
+            ((res/Ok ir2)
+             (match ((tlssansioportv2-on-hs-record port) (tlsinitres-ctx ir2) cfg hs-rec iv (tls-span-new 94 2048) 2048)
+               ((TlsProgress hs2)
+                (let* ((ctx2 (tlsprogressres-ctx hs2)) (cid2 (tlscryptoctx-ctx-id ctx2))
+                       (sc-pr ((tlssansioportv2-scrub-keys port) ctx2)) (ctx2-w (car sc-pr))
+                       (sc-flag (b01 (st-wiped-ok ctx2-w (cdr sc-pr) cid2)))
+                       (post-refused (st-fatal-ok ((tlssansioportv2-seal-app port) ctx2-w "after-scrub" (tls-span-new 95 256) 256) cid2 seed32)))
+                  (and (tacc/os-net-tls-scrub-ok (tacc/TLS-SCRUBBED-ABORT) sc-flag)
+                       (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0)
+                       post-refused)))
+               (_ nil))))))))
+
+  ;; Private non-acyclic worker for tls-sans-io-port-self-test-with-transcript-p (1 uncloned copy at -O2).
+  (def- self-test-transcript-impl ((port TlsSansIoPortV2) (hs-rec str)) -> bool
+    (if (fx< (len hs-rec) 0)
+      (self-test-transcript-impl port hs-rec)
+      (let* ((p-pin (tlssansioportv2-self-test-pin port))
+             (pin (if (fx> (len p-pin) 0) p-pin (cat "0123456789abcdef" "0123456789abcdef")))
+             (seed32 (cat "0123456789abcdef" "fedcba9876543210"))
+             (cfg (make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin) nil nil 100))
+             (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000)))
+        (if (or (fx<= (len hs-rec) 0) (not (self-test-pre-ready-refused-p port cfg seed32))) nil
+          (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 90 2048) 2048)
+            ((res/Err _) nil)
+            ((res/Ok ir)
+             (let* ((ctx0 (tlsinitres-ctx ir)) (eff0 (tls-v2-effective-limit ctx0)))
+               (if (or (tlscryptoctx-wiped ctx0) (fx<= (tlsinitres-written ir) 0)
+                       (fx<= eff0 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx0) eff0)))
+                 (progn (tls-v2-scrub-ctx! port ctx0) nil)
+                 (match ((tlssansioportv2-on-hs-record port) ctx0 cfg hs-rec iv (tls-span-new 90 2048) 2048)
+                   ((TlsProgress hs-pr)
+                    (let ((ctx-rdy (tlsprogressres-ctx hs-pr)))
+                      (if (or (not (fx= (tlsprogressres-status hs-pr) (TLS-FEED-HANDSHAKE-DONE)))
+                              (not (equal (tlscryptoctx-hs-state ctx-rdy) ""))
+                              (not (null (tlscryptoctx-hs-frag-pieces ctx-rdy)))
+                              (not (fx= (tlscryptoctx-hs-frag-len ctx-rdy) 0))
+                              (match (tlsprogressres-peer-facts hs-pr) ((res/None) t) ((res/Some _) nil)))
+                        (progn (tls-v2-scrub-ctx! port ctx-rdy) nil)
+                        (match ((tlssansioportv2-seal-app port) ctx-rdy "PING" (tls-span-new 91 2) 2)
+                          ((TlsRetryable ctx-ret err-r)
+                           (if (or (not (equal err-r "ERR_SIZE")) (not (ctx-unchanged-p ctx-rdy ctx-ret)))
+                             (progn (tls-v2-scrub-ctx! port ctx-ret) nil)
+                             (match ((tlssansioportv2-seal-app port) ctx-ret "PING" (tls-span-new 92 256) 256)
+                               ((TlsProgress pr1)
+                                (let ((ctx1 (tlsprogressres-ctx pr1)))
+                                  (if (or (fx<= (tlsprogressres-written pr1) 0)
+                                          (not (fx= (tlscryptoctx-tx-seq ctx1) (fx+ (tlscryptoctx-tx-seq ctx-rdy) 1))))
+                                    (progn (tls-v2-scrub-ctx! port ctx1) nil)
+                                    (match ((tlssansioportv2-seal-key-update port) ctx1 nil (tls-span-new 92 256) 256)
+                                      ((TlsProgress pr2)
+                                       (let ((ctx2 (tlsprogressres-ctx pr2)))
+                                         (if (or (fx<= (tlsprogressres-written pr2) 0)
+                                                 (fx<= (tlscryptoctx-epoch ctx2) (tlscryptoctx-epoch ctx1)))
+                                           (progn (tls-v2-scrub-ctx! port ctx2) nil)
+                                           (match ((tlssansioportv2-seal-close-notify port) ctx2 (tls-span-new 92 256) 256)
+                                             ((TlsProgress pr3)
+                                              (if (fx<= (tlsprogressres-written pr3) 0)
+                                                (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr3)) nil)
+                                                (self-test-fatal-and-scrub-p port (tlsprogressres-ctx pr3) cfg seed32 hs-rec iv)))
+                                             ((TlsRetryable ctx-r3 _) (progn (tls-v2-scrub-ctx! port ctx-r3) nil)) (_ nil)))))
+                                      ((TlsRetryable ctx-r2 _) (progn (tls-v2-scrub-ctx! port ctx-r2) nil)) (_ nil)))))
+                               ((TlsRetryable ctx-r1 _) (progn (tls-v2-scrub-ctx! port ctx-r1) nil)) (_ nil))))
+                          ((TlsProgress pr0) (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr0)) nil)) (_ nil)))))
+                   ((TlsRetryable ctx-rh _) (progn (tls-v2-scrub-ctx! port ctx-rh) nil)) (_ nil))))))))))
+
+  ;; Mandatory boot-time qualification gate for a live TlsSansIoPortV2 provider against a transcript hs-rec:
+  ;; verifies pre-Ready seal refusal, handshake done + hs_state wipe, ERR_SIZE retryable unchanged ctx,
+  ;; seal-app + KeyUpdate + close_notify progress, TlsFatal wipe + post-fatal refusal, and scrub-keys refusal.
   (def tls-sans-io-port-self-test-with-transcript-p ((port TlsSansIoPortV2) (hs-rec str)) -> bool
-    (let* ((p-pin (tlssansioportv2-self-test-pin port))
-           (pin (if (fx> (len p-pin) 0) p-pin (cat "0123456789abcdef" "0123456789abcdef")))
-           (seed32 (cat "0123456789abcdef" "fedcba9876543210"))
-           (cfg (make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin) nil nil 100))
-           (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000)))
-      (if (or (fx<= (len hs-rec) 0) (not (self-test-pre-ready-refused-p port cfg seed32)))
-        nil
-        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 90 2048) 2048)
-          ((res/Err _) nil)
-          ((res/Ok ir)
-           (let* ((ctx0 (tlsinitres-ctx ir))
-                  (eff0 (tls-v2-effective-limit ctx0)))
-             (if (or (tlscryptoctx-wiped ctx0) (fx<= (tlsinitres-written ir) 0)
-                     (fx<= eff0 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx0) eff0)))
-               (progn (tls-v2-scrub-ctx! port ctx0) nil)
-               ;; Drive on-hs-record with caller/provider-supplied transcript to HANDSHAKE_DONE
-               (match ((tlssansioportv2-on-hs-record port)
-                       ctx0 cfg hs-rec iv (tls-span-new 90 2048) 2048)
-                 ((TlsProgress hs-pr)
-                  (let ((ctx-rdy (tlsprogressres-ctx hs-pr)))
-                    (if (or (not (fx= (tlsprogressres-status hs-pr) (TLS-FEED-HANDSHAKE-DONE)))
-                            (not (equal (tlscryptoctx-hs-state ctx-rdy) ""))
-                            (not (null (tlscryptoctx-hs-frag-pieces ctx-rdy)))
-                            (not (fx= (tlscryptoctx-hs-frag-len ctx-rdy) 0))
-                            (match (tlsprogressres-peer-facts hs-pr)
-                              ((res/None) t)
-                              ((res/Some _) nil)))
-                      (progn (tls-v2-scrub-ctx! port ctx-rdy) nil)
-                      ;; TlsRetryable ERR_SIZE must leave ctx + slot-handle 100% unchanged
-                      (match ((tlssansioportv2-seal-app port) ctx-rdy "PING" (tls-span-new 91 2) 2)
-                        ((TlsRetryable ctx-ret err-r)
-                         (if (or (not (equal err-r "ERR_SIZE"))
-                                 (not (ctx-unchanged-p ctx-rdy ctx-ret)))
-                           (progn (tls-v2-scrub-ctx! port ctx-ret) nil)
-                           ;; TlsProgress on seal-app advances tx-seq
-                           (match ((tlssansioportv2-seal-app port)
-                                   ctx-ret "PING" (tls-span-new 92 256) 256)
-                             ((TlsProgress pr1)
-                              (let ((ctx1 (tlsprogressres-ctx pr1)))
-                                (if (or (fx<= (tlsprogressres-written pr1) 0)
-                                        (not (fx= (tlscryptoctx-tx-seq ctx1)
-                                                  (fx+ (tlscryptoctx-tx-seq ctx-rdy) 1))))
-                                  (progn (tls-v2-scrub-ctx! port ctx1) nil)
-                                  ;; TlsProgress on seal-key-update advances epoch
-                                  (match ((tlssansioportv2-seal-key-update port)
-                                          ctx1 nil (tls-span-new 92 256) 256)
-                                    ((TlsProgress pr2)
-                                     (let ((ctx2 (tlsprogressres-ctx pr2)))
-                                       (if (or (fx<= (tlsprogressres-written pr2) 0)
-                                               (fx<= (tlscryptoctx-epoch ctx2)
-                                                     (tlscryptoctx-epoch ctx1)))
-                                         (progn (tls-v2-scrub-ctx! port ctx2) nil)
-                                         ;; TlsProgress on seal-close-notify + TlsFatal + scrub-keys!
-                                         (match ((tlssansioportv2-seal-close-notify port)
-                                                 ctx2 (tls-span-new 92 256) 256)
-                                           ((TlsProgress pr3)
-                                            (if (fx<= (tlsprogressres-written pr3) 0)
-                                              (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr3)) nil)
-                                              (self-test-fatal-and-scrub-p
-                                                port (tlsprogressres-ctx pr3) cfg seed32 hs-rec iv)))
-                                           ((TlsRetryable ctx-r3 _) (progn (tls-v2-scrub-ctx! port ctx-r3) nil))
-                                           (_ nil)))))
-                                    ((TlsRetryable ctx-r2 _) (progn (tls-v2-scrub-ctx! port ctx-r2) nil))
-                                    (_ nil)))))
-                             ((TlsRetryable ctx-r1 _) (progn (tls-v2-scrub-ctx! port ctx-r1) nil))
-                             (_ nil))))
-                        ((TlsProgress pr0) (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr0)) nil))
-                        (_ nil)))))
-                 ((TlsRetryable ctx-rh _) (progn (tls-v2-scrub-ctx! port ctx-rh) nil))
-                 (_ nil)))))))))
+    (self-test-transcript-impl port hs-rec))
 
   ;; Run the mandatory boot-time qualification gate using the provider's own self-test transcript.
   (def tls-sans-io-port-self-test-p ((port TlsSansIoPortV2)) -> bool

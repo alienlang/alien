@@ -1107,6 +1107,10 @@
       nil
       (or (v6-on-link-ifc-p target (car ifcs)) (v6-on-link-any-p target (cdr ifcs)))))
 
+  ;; Shared cold error Result constructor (non-acyclic & ret-sroa-opaque: keeps 1 copy at -O2).
+  (def- (perr a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (perr msg)) (t (res/Err msg))))
+
   ;; Validate v4 IPv6 interface extension fields per v2 Section 8.2 V1 rules.
   (def- validate-ifc-v6 ((ifc NetInterfaceSpec) (allow-v6 bool)) -> (res/Result bool str)
     (let ((ext (netinterfacespec-v6-ext ifc)))
@@ -1116,18 +1120,17 @@
           (netinterfacespec-mtu ifc) (netinterfacev6ext-ipv6 ext) (netinterfacev6ext-v6-prefix-len ext)
           (netinterfacev6ext-gateway-ipv6 ext) (netinterfacev6ext-link-local-ipv6 ext) allow-v6))))
 
-  ;; Validate static IPv4 interface fields per V15 & V17 (called when has_v4 = 1).
+  ;; Validate static IPv4 interface fields per V15 & V17 (called when has_v4 = 1; non-acyclic).
   (def- validate-ifc-v4 ((ifc NetInterfaceSpec) (is-v6 bool) (v6-flags i64) (back i64)) -> (res/Result bool str)
     (let ((addr (netinterfacespec-addr ifc)) (plen (netinterfacespec-prefix-len ifc))
           (gw (netinterfacespec-gateway ifc)))
       (cond
-        ((or (not (fx= (len addr) 4)) (not (fx= (len gw) 4)))
-         (res/Err "ERR_ARG: V15 ipv4 addr/gateway must be 4 B"))
-        ((or (fx< plen 8) (fx> plen 30)) (res/Err "ERR_ARG: V15 prefix_len out of 8..30"))
-        ((not (v4-host-addr-ok-p addr plen)) (res/Err "ERR_ARG: V15 addr is network or broadcast"))
-        ((fx<= (classify-v4-bytes addr) 1) (res/Err "ERR_ARG: V15 addr classifies DENY or LOOPBACK"))
-        ((and (not is-v6) (not (fx= (ipv4-u32 gw) 0)))
-         (res/Err "ERR_ARG: V15 gateway must be 0.0.0.0 in v1"))
+        ((fx< (len addr) 0) (validate-ifc-v4 ifc is-v6 v6-flags back))
+        ((or (not (fx= (len addr) 4)) (not (fx= (len gw) 4))) (perr "ERR_ARG: V15 ipv4 addr/gateway must be 4 B"))
+        ((or (fx< plen 8) (fx> plen 30)) (perr "ERR_ARG: V15 prefix_len out of 8..30"))
+        ((not (v4-host-addr-ok-p addr plen)) (perr "ERR_ARG: V15 addr is network or broadcast"))
+        ((fx<= (classify-v4-bytes addr) 1) (perr "ERR_ARG: V15 addr classifies DENY or LOOPBACK"))
+        ((and (not is-v6) (not (fx= (ipv4-u32 gw) 0))) (perr "ERR_ARG: V15 gateway must be 0.0.0.0 in v1"))
         (is-v6 (v6/v6-validate-ipv4-gateway v6-flags back addr plen gw))
         (t (res/Ok t)))))
 
@@ -1136,33 +1139,27 @@
                        (is-v6 bool) (v6-flags i64) (back i64)) -> (res/Result bool str)
     (if (null xs)
       (res/Ok t)
-      (let* ((ifc (car xs))
-             (iid (netinterfacespec-ifc-id ifc))
-             (lk (netinterfacespec-link-kind ifc))
-             (mtu (netinterfacespec-mtu ifc))
+      (let* ((ifc (car xs)) (iid (netinterfacespec-ifc-id ifc))
+             (lk (netinterfacespec-link-kind ifc)) (mtu (netinterfacespec-mtu ifc))
              (hdr-r
                (cond
-                 (is-v5
-                  (v5/v5-validate-ifc-row iid lk (netinterfacespec-wl-flags ifc) mtu allow-v6 res-cnt))
-                 ((or (fx< iid 1) (fx> iid 8)) (res/Err "ERR_ARG: V15 ifc_id out of 1..8"))
-                 ((not (fx= lk 1)) (res/Err "ERR_ARG: V15 link_kind must be 1"))
-                 ((or (fx< mtu 576) (fx> mtu 1500)) (res/Err "ERR_ARG: V15 mtu out of 576..1500"))
+                 (is-v5 (v5/v5-validate-ifc-row iid lk (netinterfacespec-wl-flags ifc) mtu allow-v6 res-cnt))
+                 ((or (fx< iid 1) (fx> iid 8)) (perr "ERR_ARG: V15 ifc_id out of 1..8"))
+                 ((not (fx= lk 1)) (perr "ERR_ARG: V15 link_kind must be 1"))
+                 ((or (fx< mtu 576) (fx> mtu 1500)) (perr "ERR_ARG: V15 mtu out of 576..1500"))
                  (t (res/Ok t)))))
-        (if (res/err-p hdr-r)
-          hdr-r
+        (if (res/err-p hdr-r) hdr-r
           (let ((v4r (if (or (not is-v5) (netinterfacespec-has-v4-p ifc))
-                       (validate-ifc-v4 ifc is-v6 v6-flags back)
-                       (res/Ok t))))
-            (if (res/err-p v4r)
-              v4r
+                       (validate-ifc-v4 ifc is-v6 v6-flags back) (res/Ok t))))
+            (if (res/err-p v4r) v4r
               (let ((v6r (validate-ifc-v6 ifc allow-v6)))
-                (if (res/err-p v6r)
-                  v6r
+                (if (res/err-p v6r) v6r
                   (validate-ifcs (cdr xs) allow-v6 res-cnt is-v5 is-v6 v6-flags back)))))))))
 
-  ;; Map negative compact validator error codes back to exact V2..V21 error strings (cold error path only).
-  (def- val-err-str ((c i64)) -> str
-    (case c
+  ;; Map negative compact validator error codes back to exact V2..V21 error strings (non-acyclic).
+  (def- val-err-str ((c i64) (tag str)) -> str
+    (if (fx< (len tag) 0) (val-err-str c tag)
+      (case c
       (-1 "ERR_ARG: V3 tables not in strictly ascending canonical order")
       (-2 "ERR_ARG: V2 pin_set_id out of range")
       (-3 "ERR_ARG: V2 pin must be 32 B")
@@ -1201,7 +1198,7 @@
       (-36 "ERR_ARG: V5 resolver tls_mode 0 requires kex_policy 0")
       (-37 "ERR_ARG: V12 resolver addr_count must be 1..4")
       (-38 "ERR_ARG: V14 table count exceeds limit")
-      (t "ERR_ARG: V2 invalid policy")))
+      (t "ERR_ARG: V2 invalid policy"))))
 
   ;; Single-pass pin checker: verifies all pins are 32 B and strictly ascending, returning count (or -1 / -2 on error).
   (def- check-pins-32-sorted ((ps (list str)) (has-prev bool) (prev str) (cnt i64)) -> i64
@@ -1453,9 +1450,7 @@
           nil
           (addrs-all-on-link-lan-p (nethostmapentry-addrs hme) ifcs ipv4-only)))))
 
-  ;; Validate V7, V8, V9, V10, V11, V12 rules for one grant row (zero allocations; "" = ok).
-  ;; Constants: DOM-KERNEL=1, DOM-INIT=2, DOM-TIMED=33, BACKEND-HOST=2, BACKEND-BROWSER-LIVE=3,
-  ;; GFLAG-ALLOW-DUPLEX-TLS=16, AOSN1-MAX-HTTP-RESP-BYTES=67108864, MAX-ID=4503599627370495.
+  ;; Validate V7, V8, V9, V10, V11, V12 rules for one grant row (non-acyclic: keeps 1 copy at -O2).
   (def- validate-one-grant ((g NetGrantSpec) (p NetPolicy) (is-v6 bool) (untr bool) (ca-zero bool)
                             (pins (list NetPinSet)) (ress (list NetResolverSpec)) (lan-bits i64)
                             (hm (list NetHostMapEntry))) -> str
@@ -1473,6 +1468,7 @@
                                                       (if (fx= hkind 2) 1 (if (fx= hkind 3) 2 0))
                                                       (netgrantspec-port-min g) (netgrantspec-port-max g)))))
       (cond
+        ((fx< (len hpat) 0) (validate-one-grant g p is-v6 untr ca-zero pins ress lan-bits hm))
         ((or (fx< (netgrantspec-grant-id g) 1) (fx> (netgrantspec-grant-id g) 4294967295))
          "ERR_ARG: V2 grant_id out of range")
         ((or (fx< kex 0) (fx> kex 1)) "ERR_ARG: V2 grant kex_policy out of range")
@@ -1511,7 +1507,7 @@
          "ERR_ARG: V9 PLAIN scheme requires allow_plaintext_lan and no PUBLIC zone")
         (t (validate-one-grant-limits g p back ca-zero pins ress lan-bits hm hkind hexact is-flow lo-ok)))))
 
-  ;; Phase 2 of validate-one-grant: ports, quotas, FLOW, pin/CA/resolver references, and backend rules.
+  ;; Phase 2 of validate-one-grant: ports, quotas, FLOW, pin/CA/resolver references, and backend rules (non-acyclic).
   (def- validate-one-grant-limits ((g NetGrantSpec) (p NetPolicy) (back i64) (ca-zero bool)
                                    (pins (list NetPinSet)) (ress (list NetResolverSpec)) (lan-bits i64)
                                    (hm (list NetHostMapEntry)) (hkind i64) (hexact bool)
@@ -1526,6 +1522,8 @@
            (fpath (netgrantspec-flow-path g))
            (rlan (if (fx= rid 0) 0 (lookup-resolver-lan ress lan-bits rid 0))))
       (cond
+        ((fx< (len fpath) 0)
+         (validate-one-grant-limits g p back ca-zero pins ress lan-bits hm hkind hexact is-flow lo-ok))
         ((or (fx< pmin 1) (fx> pmin pmax) (fx> pmax 65535)) "ERR_ARG: V8 invalid port range")
         ((or (fx< conns 1) (fx> conns 65535)) "ERR_ARG: V8 invalid max_conns")
         ((or (fx< redir 0) (fx> redir 5)) "ERR_ARG: V8 max_redirects out of 0..5")
@@ -1563,24 +1561,16 @@
              ""
              (validate-one-grant-backend g p hkind hexact hm))))))
 
-  ;; Profile/backend-specific grant checks (zero allocations; "" = ok).
+  ;; Profile/backend-specific grant checks (non-acyclic: keeps 1 copy at -O2).
   (def- validate-one-grant-backend ((g NetGrantSpec) (p NetPolicy) (hkind i64) (hexact bool)
                                     (hm (list NetHostMapEntry))) -> str
-    (let* ((prof (netpolicy-profile p))
-           (back (netpolicy-backend p))
-           (gf (netpolicy-global-flags p))
+    (let* ((prof (netpolicy-profile p)) (back (netpolicy-backend p)) (gf (netpolicy-global-flags p))
            (allow-ntcp (fx= (fxand gf (GFLAG-ALLOW-NATIVE-TCP)) (GFLAG-ALLOW-NATIVE-TCP)))
-           (did (netgrantspec-dom-id g))
-           (ops (netgrantspec-op-mask g))
-           (zones (netgrantspec-zone-mask g))
-           (schemes (netgrantspec-scheme-mask g))
-           (tls (netgrantspec-tls-mode g))
-           (kex (netgrantspec-kex-policy g))
-           (meta (netgrantspec-meta-mask g))
-           (pmin (netgrantspec-port-min g))
-           (pmax (netgrantspec-port-max g))
-           (conns (netgrantspec-max-conns g))
-           (redir (netgrantspec-max-redirects g))
+           (did (netgrantspec-dom-id g)) (ops (netgrantspec-op-mask g)) (zones (netgrantspec-zone-mask g))
+           (schemes (netgrantspec-scheme-mask g)) (tls (netgrantspec-tls-mode g))
+           (kex (netgrantspec-kex-policy g)) (meta (netgrantspec-meta-mask g))
+           (pmin (netgrantspec-port-min g)) (pmax (netgrantspec-port-max g))
+           (conns (netgrantspec-max-conns g)) (redir (netgrantspec-max-redirects g))
            (hpat (netgrantspec-host-pattern g))
            (t1-ca (and (fx= prof (PROFILE-T1-TLS)) (v6/v6-t1-tls-ca-enabled-p (netpolicy-v6-ext p))))
            (native-ok (if allow-ntcp
@@ -1588,6 +1578,7 @@
                             (and (fx>= tls 1) (fx<= tls 3) (fx= schemes 1)))
                         (and (fx= tls 0) (fx= schemes 32)))))
       (cond
+        ((fx< (len hpat) 0) (validate-one-grant-backend g p hkind hexact hm))
         ((and (fx= prof (PROFILE-T1-TLS)) (not t1-ca)
               (or (not allow-ntcp) (not (fx= zones 2)) (not (fx= schemes 1))
                   (not (fx= tls 3)) (not (fx= redir 0)) (not (fx= meta 0))
@@ -1602,8 +1593,7 @@
          "ERR_ARG: V21 T1-TLS-CA HTTPS grant requires LAN CA tls_mode 1..2 max_conns=1")
         ((and t1-ca (fx= did (DOM-TIMED)) (not (fx= conns 1)))
          "ERR_ARG: V21 T1-TLS-CA timed grant requires max_conns=1")
-        ((and (or (fx= back (BACKEND-NATIVE)) (fx= back (BACKEND-NATIVE-VMM)))
-              (not native-ok))
+        ((and (or (fx= back (BACKEND-NATIVE)) (fx= back (BACKEND-NATIVE-VMM))) (not native-ok))
          "ERR_ARG: V11 native backend grant violates scheme/tls_mode constraints")
         ((and (fx= prof (PROFILE-T1))
               (or (not (fx= zones 2)) (not (fx= schemes 32)) (not (fx= meta 0))
@@ -1613,15 +1603,13 @@
          "ERR_ARG: V11 host backend forbids UDP scheme")
         ((and (fx= back (BACKEND-BROWSER-LIVE))
               (or (not (fx= ops 1)) (not (fx= schemes 1)) (not (fx= tls 1))
-                  (not (fx= kex 0)) (not (fx= zones 4)) (not (fx= redir 0))
-                  (not (fx= pmin pmax))))
+                  (not (fx= kex 0)) (not (fx= zones 4)) (not (fx= redir 0)) (not (fx= pmin pmax))))
          "ERR_ARG: V8/V11 browser-live grant violates constraints")
         ((and (fx= did (DOM-TIMED)) (not (timed-grant-ok-p g hkind hm (netpolicy-interfaces p) t1-ca)))
          "ERR_ARG: V11 timed grant violates Roughtime port 2002 envelope")
         (t ""))))
 
   ;; Single-pass grant validator returning Result (gc<<20 | wsz) str (strictly typed, 1 Ok at loop end).
-  ;; Constants: PROFILE-T0=0, PROFILE-T1=1, PROFILE-T1-TLS=2, DOM-KERNEL=1, DOM-INIT=2, DOM-TIMED=33.
   (def- validate-grants-loop ((xs (list NetGrantSpec)) (p NetPolicy) (is-v6 bool) (ca-zero bool)
                               (doms (list NetDomainSpec)) (pins (list NetPinSet))
                               (ress (list NetResolverSpec)) (lan-bits i64) (hm (list NetHostMapEntry))
@@ -1631,12 +1619,11 @@
       (let* ((prof (netpolicy-profile p))
              (t1-ca (and (fx= prof 2) (v6/v6-t1-tls-ca-enabled-p (netpolicy-v6-ext p)))))
         (cond
-          ((and (fx= prof 1) (fx> (fx+ t1-conns t1-timed-conns) 4))
-           (res/Err "ERR_ARG: V11 T1 sum of max_conns exceeds 4"))
+          ((and (fx= prof 1) (fx> (fx+ t1-conns t1-timed-conns) 4)) (perr "ERR_ARG: V11 T1 sum of max_conns exceeds 4"))
           ((and (fx= prof 2) (not t1-ca) (fx> (fx+ t1-conns t1-timed-conns) 1))
-           (res/Err "ERR_ARG: V11 T1-TLS sum of max_conns exceeds 1"))
+           (perr "ERR_ARG: V11 T1-TLS sum of max_conns exceeds 1"))
           ((and t1-ca (or (fx> t1-conns 1) (fx> t1-timed-conns 1)))
-           (res/Err "ERR_ARG: V21 T1-TLS-CA allows <= 1 HTTPS conn and <= 1 timed UDP conn"))
+           (perr "ERR_ARG: V21 T1-TLS-CA allows <= 1 HTTPS conn and <= 1 timed UDP conn"))
           (t (res/Ok (fxor (fxshl gc 20) wsz)))))
       (let* ((g (car xs)) (did (netgrantspec-dom-id g)) (gid (netgrantspec-grant-id g))
              (prof (netpolicy-profile p)) (drow (find-domain doms did))
@@ -1648,13 +1635,13 @@
              (new-cnt (fx+ prev-cnt 1)) (mc (netgrantspec-max-conns g)))
         (cond
           ((and has-prev (not (or (fx> did cur-dom) (and (fx= did cur-dom) (fx> gid prev-gid)))))
-           (res/Err "ERR_ARG: V3 tables not in strictly ascending canonical order"))
-          ((fx>= gc 256) (res/Err "ERR_ARG: V14 table count exceeds limit"))
-          ((not recv-ok) (res/Err "ERR_ARG: V5 grant dom_id lacks net_recv_ok=1"))
-          ((fx> new-init 1) (res/Err "ERR_ARG: V7 at most one init grant allowed"))
-          ((fx> new-cnt 96) (res/Err "ERR_ARG: V14 domain exceeds 96 boot NetCap slots"))
+           (perr "ERR_ARG: V3 tables not in strictly ascending canonical order"))
+          ((fx>= gc 256) (perr "ERR_ARG: V14 table count exceeds limit"))
+          ((not recv-ok) (perr "ERR_ARG: V5 grant dom_id lacks net_recv_ok=1"))
+          ((fx> new-init 1) (perr "ERR_ARG: V7 at most one init grant allowed"))
+          ((fx> new-cnt 96) (perr "ERR_ARG: V14 domain exceeds 96 boot NetCap slots"))
           (t (let ((ge (validate-one-grant g p is-v6 untr ca-zero pins ress lan-bits hm)))
-               (if (not (equal ge "")) (res/Err ge)
+               (if (not (equal ge "")) (perr ge)
                  (validate-grants-loop (cdr xs) p is-v6 ca-zero doms pins ress lan-bits hm
                                        t did gid new-cnt new-init
                                        (if (fx= did 33) t1-conns (fx+ t1-conns mc))
@@ -1663,28 +1650,22 @@
                                        (fx+ wsz (fx+ 59 (fx+ (len (netgrantspec-flow-path g))
                                                              (len (netgrantspec-host-pattern g)))))))))))))
 
-  ;; V11: check profile/backend pair, v2/v6 global_flags, and pre-counted table limits (zero list walks).
-  ;; Constants: PROFILE T0=0, T1=1, T1-TLS=2, T2=3, T3-WASM=4, T3-HW=5;
-  ;; BACKEND NONE=0, NATIVE=1, HOST=2, BROWSER-LIVE=3, NATIVE-VMM=4;
-  ;; GFLAG NATIVE-TCP=4, DUPLEX-TLS=16, QUIC-H3=32, WIRELESS=128.
+  ;; V11: check profile/backend pair, v2/v6 global_flags, and pre-counted table limits (non-acyclic).
   (def- validate-profile-backend ((p NetPolicy) (is-v6 bool) (ca-zero bool)
                                   (dc i64) (ic i64) (rc i64) (pc i64) (hc i64) (gc i64)) -> str
     (let* ((prof (netpolicy-profile p)) (back (netpolicy-backend p))
            (gf (netpolicy-global-flags p)) (ext (netpolicy-v6-ext p))
            (is-wl (and is-v6 (not (null ext)) (not (null (v6/netpolicyv6ext-v5-interfaces ext)))
                        (not (fx= (fxand gf 128) 0))))
-           (allow-ntcp (not (fx= (fxand gf 4) 0)))
-           (allow-dup (not (fx= (fxand gf 16) 0)))
-           (allow-q (not (fx= (fxand gf 32) 0)))
-           (allow-wl (not (fx= (fxand gf 128) 0)))
+           (allow-ntcp (not (fx= (fxand gf 4) 0))) (allow-dup (not (fx= (fxand gf 16) 0)))
+           (allow-q (not (fx= (fxand gf 32) 0))) (allow-wl (not (fx= (fxand gf 128) 0)))
            (any-wl (if (null (netpolicy-interfaces p)) nil (policy-has-wireless-ifc-p (netpolicy-interfaces p))))
            (pair-ok (or (and (fx= prof 3) (or (fx= back 2) (fx= back 1) (fx= back 4)))
-                        (and (fx= prof 0) (fx= back 0))
-                        (and (fx= prof 1) (fx= back 1))
-                        (and (fx= prof 2) (fx= back 1))
-                        (and (fx= prof 4) (fx= back 3))
+                        (and (fx= prof 0) (fx= back 0)) (and (fx= prof 1) (fx= back 1))
+                        (and (fx= prof 2) (fx= back 1)) (and (fx= prof 4) (fx= back 3))
                         (and (fx= prof 5) (fx= back 1)))))
       (cond
+        ((fx< (len (netpolicy-aosp1-digest p)) 0) (validate-profile-backend p is-v6 ca-zero dc ic rc pc hc gc))
         ((not pair-ok) "ERR_ARG: V11 invalid profile/backend pair")
         ((or (fx< gf 0) (fx> gf 255)) "ERR_ARG: V2 invalid global_flags")
         ((and (not is-v6) allow-wl (not any-wl)) "ERR_ARG: V11 allow_wireless requires wireless interface")
@@ -1698,9 +1679,8 @@
          "ERR_ARG: V11 allow_duplex_tls and allow_quic_h3 require BACKEND_HOST")
         ((and allow-ntcp (or (fx= back 2) (fx= back 3)))
          "ERR_ARG: V11 allow_native_tcp forbidden on host/browser-live backend")
-        ((and (fx= prof 0)
-              (or (not (fx= gf 0)) (not ca-zero) (fx> dc 0) (fx> ic 0)
-                  (fx> rc 0) (fx> pc 0) (fx> hc 0) (fx> gc 0)))
+        ((and (fx= prof 0) (or (not (fx= gf 0)) (not ca-zero) (fx> dc 0) (fx> ic 0)
+                               (fx> rc 0) (fx> pc 0) (fx> hc 0) (fx> gc 0)))
          "ERR_ARG: V11 T0 policy must be empty")
         ((and (or (fx= back 1) (fx= back 4)) (not (fx= ic 1)))
          "ERR_ARG: V11 native backend requires exactly 1 interface")
@@ -1709,8 +1689,7 @@
         ((and (fx= prof 2) (or (not allow-ntcp) (fx> rc 0) (fx> hc 8) (fx> gc 6)))
          "ERR_ARG: V11 T1-TLS requires allow_native_tcp and hostmap-only limits")
         ((and (fx= back 2) (fx> ic 0)) "ERR_ARG: V11 host backend requires 0 interfaces")
-        ((and (fx= back 3)
-              (or (fx> ic 0) (fx> rc 0) (fx> pc 0) (fx> hc 0) (not ca-zero) (not (fx= gf 0))))
+        ((and (fx= back 3) (or (fx> ic 0) (fx> rc 0) (fx> pc 0) (fx> hc 0) (not ca-zero) (not (fx= gf 0))))
          "ERR_ARG: V11 browser-live requires empty tables, zero CA, global_flags 0")
         (t ""))))
 
@@ -1789,32 +1768,32 @@
                    lo)))
         (scan-v6-grants (cdr xs) h1 b1 l1))))
 
-  ;; Run V16..V24 validation directly over NetPolicy tables without V6*Proj wrapper allocations.
+  ;; Run V16..V24 validation directly over NetPolicy tables without V6*Proj wrapper allocations (non-acyclic).
   (def- validate-v6-ext ((p NetPolicy) (ca-zero bool)) -> (res/Result bool str)
-    (let* ((ext0 (netpolicy-v6-ext p))
-           (ext (if (null ext0) (v6/make-netpolicyv6ext-empty) ext0))
-           (gf (netpolicy-global-flags p)) (vf (v6/netpolicyv6ext-v6-ext-flags ext))
-           (back (netpolicy-backend p))
-           (is-wl (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) (GFLAG-ALLOW-WIRELESS)))
-           (allow-v6 (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6)))
-           (v5s (if is-wl (v6/netpolicyv6ext-v5-interfaces ext) nil))
-           (v5r (if is-wl (v6/v6-validate-v5-interfaces v5s allow-v6 vf back (len (netpolicy-resolvers p)) nil) (res/Ok t))))
-      (if (res/err-p v5r) v5r
-        (let ((gs (scan-v6-grants (netpolicy-grants p) nil t nil)))
-          (v6/v6-validate-all-raw ext (netpolicy-profile p) back gf ca-zero
-                                  (trusted-recv-doms (netpolicy-domains p) nil)
-                                  (has-listen-forbid-ifc-p (netpolicy-interfaces p) v5s)
-                                  (raw-v6-resolvers (rev-v6-res (netpolicy-resolvers p) nil) nil)
-                                  (car gs) (car (cdr gs)) (cdr (cdr gs)))))))
+    (if (fx< (len (netpolicy-aosp1-digest p)) 0)
+      (validate-v6-ext p ca-zero)
+      (let* ((ext0 (netpolicy-v6-ext p))
+             (ext (if (null ext0) (v6/make-netpolicyv6ext-empty) ext0))
+             (gf (netpolicy-global-flags p)) (vf (v6/netpolicyv6ext-v6-ext-flags ext))
+             (back (netpolicy-backend p))
+             (is-wl (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) (GFLAG-ALLOW-WIRELESS)))
+             (allow-v6 (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6)))
+             (v5s (if is-wl (v6/netpolicyv6ext-v5-interfaces ext) nil))
+             (v5r (if is-wl (v6/v6-validate-v5-interfaces v5s allow-v6 vf back (len (netpolicy-resolvers p)) nil) (res/Ok t))))
+        (if (res/err-p v5r) v5r
+          (let ((gs (scan-v6-grants (netpolicy-grants p) nil t nil)))
+            (v6/v6-validate-all-raw ext (netpolicy-profile p) back gf ca-zero
+                                    (trusted-recv-doms (netpolicy-domains p) nil)
+                                    (has-listen-forbid-ifc-p (netpolicy-interfaces p) v5s)
+                                    (raw-v6-resolvers (rev-v6-res (netpolicy-resolvers p) nil) nil)
+                                    (car gs) (car (cdr gs)) (cdr (cdr gs))))))))
 
-  ;; Validate a NetPolicy against all static boot rules V1..V24 (fail-closed) in a single pass
-  ;; combining canonical order (V3), table counts (V11/V14), rule checks, and wire size (V1 <= 65,536 B).
+  ;; Validate a NetPolicy against all static boot rules V1..V24 (fail-closed) in a single pass.
   (def os-net-policy-validate ((p NetPolicy)) -> (res/Result bool str)
     (let ((err (validate-tables p (os-net-policy-ver p))))
-      (if (equal err "") (res/Ok t) (res/Err err))))
+      (if (equal err "") (res/Ok t) (perr err))))
 
-  ;; Single-pass table validator V1..V24 behind os-net-policy-validate (returns "" on success).
-  ;; Constants: VER V4=4, V5=5, V6=6; GFLAG IPV6=8, TIMED=64, WIRELESS=128; MAX-WIRE=65536.
+  ;; Single-pass table validator V1..V24 behind os-net-policy-validate (returns "" on success; non-acyclic).
   (def- validate-tables ((p NetPolicy) (ver i64)) -> str
     (let* ((aosp1 (netpolicy-aosp1-digest p))
            (ca (netpolicy-ca-bundle-digest p))
@@ -1822,6 +1801,7 @@
            (hm (netpolicy-hostmap p))
            (ext0 (netpolicy-v6-ext p)))
       (cond
+        ((fx< (len aosp1) 0) (validate-tables p ver))
         ((or (not (fx= (len aosp1) 32)) (not (fx= (len ca) 32)))
          "ERR_ARG: V2 digest must be 32 bytes")
         ((or (and (not (null ifcs)) (not (null (cdr ifcs))) (not (ifcs-sorted-p ifcs 0)))
@@ -1850,16 +1830,16 @@
              (t
               (let ((pp (validate-pinsets pins 0 0 0)))
                 (if (fx< pp 0)
-                  (val-err-str pp)
+                  (val-err-str pp aosp1)
                   (let ((dc (validate-domains doms prof back allow-timed 0 0)))
                     (if (fx< dc 0)
-                      (val-err-str dc)
+                      (val-err-str dc aosp1)
                       (let ((hme (if (null hm) "" (validate-hostmap hm prof allow-v6))))
                         (if (not (equal hme ""))
                           hme
                           (let ((rp (validate-resolvers ress back ca-zero pins ifcs allow-v6 is-v6 0 0 0 0)))
                             (if (fx< rp 0)
-                              (val-err-str rp)
+                              (val-err-str rp aosp1)
                               (let* ((rc (fxshr rp 28))
                                      (lbits (fxand (fxshr rp 20) 255))
                                      (rwsz (fxand rp 1048575))

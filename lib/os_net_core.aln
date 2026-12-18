@@ -1191,58 +1191,58 @@
         (cons (if (and (cs/netcaprecord-active slot) (fx= (net-slot-anc-alive st slot) 1)) 1 0)
               (cs/netcaprecord-slot-epoch slot)))))
 
+  ;; Private non-acyclic worker for net-listen (1 uncloned copy at -O2).
+  (def- net-listen-impl ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str)) -> cs/NetCallResult
+    (cond
+      ((fx< (len raw-url) 0) (net-listen-impl st caller slot-id raw-url))
+      ((not (cs/net-principal-live-p st caller)) (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st))))
+      (t (let* ((ext (cs/net-broker-v3-ext-or-empty st)) (q (net-quarantined-p st)))
+           (if (null (v3/v3-lookup-listen-cap ext slot-id)) (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" q))
+             (let* ((dom (cs/netcaller-dom-id caller)) (sa (listen-slot-auth st slot-id))
+                    (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
+                    (hid (cs/netbrokerstate-next-handle-id st)) (hgen (cs/netbrokerstate-next-gen st)))
+               (match (url/os-net-url-parse raw-url)
+                 ((res/Err _) (cs/net-call-res st (cs/net-outcome-clean "ERR_ARG" q)))
+                 ((res/Ok pu)
+                  (match (v3/v3-exec-listen ext slot-id (car sa) (cdr sa) (cs/netbrokerstate-boot-id st) dom
+                           (cs/netcaller-domain-gen caller) (cs/netbrokerstate-net-epoch st) (cs/netbrokerstate-now-ms st)
+                           (b01 q) untr (url/parsedurl-scheme-bit pu) (url/parsedurl-port pu) (url/parsedurl-host pu)
+                           (url/parsedurl-host-kind pu) (url/parsedurl-host-ip pu)
+                           (classify-bind-zone (url/parsedurl-host pu) (url/parsedurl-host-kind pu))
+                           (cs/netbrokerstate-allow-loopback st) hid hgen)
+                    ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec q)))
+                    ((res/Ok ext2)
+                     (cs/net-call-res (cs/net-broker-with-v3-ext
+                                        (cs/net-broker-with-ops-handles st (cs/netbrokerstate-ops st)
+                                          (cs/netbrokerstate-handles st) (cs/netbrokerstate-staged st)
+                                          (cs/netbrokerstate-next-rec-id st) (fx+ hid 1) (fx+ hgen 1)
+                                          (cs/netbrokerstate-total-ops st)) ext2)
+                                      (cs/net-outcome-ok "" 0 0 0 0 "" hid hgen q))))))))))))
   ;; Bind a live listener using certified ListenCap, real slot/ancestor liveness, and classified bind zone.
-  (def net-listen ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64)
-                   (raw-url str)) -> cs/NetCallResult
-    (if (not (cs/net-principal-live-p st caller))
-      (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st)))
-      (let* ((ext (cs/net-broker-v3-ext-or-empty st)) (q (net-quarantined-p st)))
-        (if (null (v3/v3-lookup-listen-cap ext slot-id))
-          (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" q))
-          (let* ((dom (cs/netcaller-dom-id caller)) (sa (listen-slot-auth st slot-id))
-                 (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
-                 (hid (cs/netbrokerstate-next-handle-id st)) (hgen (cs/netbrokerstate-next-gen st)))
-            (match (url/os-net-url-parse raw-url)
-              ((res/Err _) (cs/net-call-res st (cs/net-outcome-clean "ERR_ARG" q)))
-              ((res/Ok pu)
-               (let ((bz (classify-bind-zone (url/parsedurl-host pu) (url/parsedurl-host-kind pu))))
-                 (match (v3/v3-exec-listen ext slot-id (car sa) (cdr sa) (cs/netbrokerstate-boot-id st) dom
-                          (cs/netcaller-domain-gen caller) (cs/netbrokerstate-net-epoch st)
-                          (cs/netbrokerstate-now-ms st) (b01 q) untr (url/parsedurl-scheme-bit pu)
-                          (url/parsedurl-port pu) (url/parsedurl-host pu) (url/parsedurl-host-kind pu)
-                          (url/parsedurl-host-ip pu) bz (cs/netbrokerstate-allow-loopback st) hid hgen)
-                   ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec q)))
-                   ((res/Ok ext2)
-                    (let ((st2 (cs/net-broker-with-v3-ext
-                                 (cs/net-broker-with-ops-handles st (cs/netbrokerstate-ops st)
-                                   (cs/netbrokerstate-handles st) (cs/netbrokerstate-staged st)
-                                   (cs/netbrokerstate-next-rec-id st) (fx+ hid 1) (fx+ hgen 1)
-                                   (cs/netbrokerstate-total-ops st)) ext2)))
-                      (cs/net-call-res st2 (cs/net-outcome-ok "" 0 0 0 0 "" hid hgen q)))))))))))))
-
+  (def net-listen ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str)) -> cs/NetCallResult
+    (net-listen-impl st caller slot-id raw-url))
+  ;; Private non-acyclic worker for net-accept (1 uncloned copy at -O2).
+  (def- net-accept-impl ((st cs/NetBrokerState) (caller cs/NetCaller) (handle i64) (handle-gen i64)) -> cs/NetCallResult
+    (cond
+      ((fx< (len (cs/netbrokerstate-quar-reason st)) 0) (net-accept-impl st caller handle handle-gen))
+      ((not (cs/net-principal-live-p st caller)) (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st))))
+      (t (let* ((ext (cs/net-broker-v3-ext-or-empty st)) (q (net-quarantined-p st))
+                (lsn (v3/v3-lookup-live-listener ext handle handle-gen)))
+           (if (null lsn) (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" q))
+             (let* ((dom (cs/netcaller-dom-id caller)) (sa (listen-slot-auth st (v3/livelistenerentry-slot-id lsn)))
+                    (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
+                    (croom (b01 (fx< (cs/netbrokerstate-total-conns st) (cs/NET-MAX-CONNS-TOTAL)))))
+               (match (v3/v3-exec-accept ext handle handle-gen (car sa) (cdr sa) (cs/netbrokerstate-boot-id st) dom
+                        (cs/netcaller-domain-gen caller) (cs/netbrokerstate-net-epoch st) (cs/netbrokerstate-now-ms st)
+                        (b01 q) untr (cs/netbrokerstate-allow-loopback st) croom)
+                 ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec q)))
+                 ((res/Ok dq)
+                  (if (fx<= (cdr dq) 0) (cs/net-call-res st (cs/net-outcome-pending "pending" handle handle-gen nil))
+                    (cs/net-call-res (cs/net-broker-with-v3-ext st (car dq))
+                                     (cs/net-outcome-ok "" 0 0 0 0 "" (cdr dq) 1 q)))))))))))
   ;; Accept a queued child handle from a live listener with real slot/ancestor liveness and conn-room check.
-  (def net-accept ((st cs/NetBrokerState) (caller cs/NetCaller)
-                   (handle i64) (handle-gen i64)) -> cs/NetCallResult
-    (if (not (cs/net-principal-live-p st caller))
-      (cs/net-call-res st (cs/net-outcome-clean "ERR_PRINCIPAL" (net-quarantined-p st)))
-      (let* ((ext (cs/net-broker-v3-ext-or-empty st)) (q (net-quarantined-p st))
-             (lsn (v3/v3-lookup-live-listener ext handle handle-gen)))
-        (if (null lsn)
-          (cs/net-call-res st (cs/net-outcome-clean "ERR_NOSYS" q))
-          (let* ((dom (cs/netcaller-dom-id caller))
-                 (sa (listen-slot-auth st (v3/livelistenerentry-slot-id lsn)))
-                 (untr (b01 (cs/netprincipal-untrusted (get (cs/netbrokerstate-principals st) dom))))
-                 (croom (b01 (fx< (cs/netbrokerstate-total-conns st) (cs/NET-MAX-CONNS-TOTAL)))))
-            (match (v3/v3-exec-accept ext handle handle-gen (car sa) (cdr sa)
-                     (cs/netbrokerstate-boot-id st) dom (cs/netcaller-domain-gen caller)
-                     (cs/netbrokerstate-net-epoch st) (cs/netbrokerstate-now-ms st) (b01 q) untr
-                     (cs/netbrokerstate-allow-loopback st) croom)
-              ((res/Err ec) (cs/net-call-res st (cs/net-outcome-clean ec q)))
-              ((res/Ok dq)
-               (if (fx<= (cdr dq) 0)
-                 (cs/net-call-res st (cs/net-outcome-pending "pending" handle handle-gen nil))
-                 (cs/net-call-res (cs/net-broker-with-v3-ext st (car dq))
-                                  (cs/net-outcome-ok "" 0 0 0 0 "" (cdr dq) 1 q))))))))))
+  (def net-accept ((st cs/NetBrokerState) (caller cs/NetCaller) (handle i64) (handle-gen i64)) -> cs/NetCallResult
+    (net-accept-impl st caller handle handle-gen))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Accumulated Dependency Merge & Publication Transactions (Sections 4.1, 4.5, K17)
