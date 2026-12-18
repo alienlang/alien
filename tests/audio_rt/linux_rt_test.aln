@@ -361,11 +361,11 @@
           (if (s/contains row-arg "objdump=unavailable")
             (print "[SKIP] linux_rt_test: objdump not found; probe trampoline disassembly check skipped")
             (progn
-              (assert-true (and (s/contains row-arg "trampoline_rt_ffi_box_f64=yes")
-                                (s/contains row-arg "trampoline_syscall=yes"))
+              (assert-true (and (s/contains row-arg "trampoline_rt_ffi_box_f64=no")
+                                (s/contains row-arg "trampoline_syscall=no"))
                            (cat "arg_f64 row trampoline mismatch: " row-arg))
               (assert-true (and (s/contains row-const "trampoline_rt_ffi_box_f64=no")
-                                (s/contains row-const "trampoline_syscall=yes"))
+                                (s/contains row-const "trampoline_syscall=no"))
                            (cat "const_gain row trampoline mismatch: " row-const))))
           (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
 

@@ -1084,13 +1084,13 @@
                       (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n")))))
           (_ (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1) acc))))))
 
-  ;; Emit canonicalized output writes to `_adsp_io_out` for `out-wires` (skipping redundant `adsp_canon32`).
-  (def- emit-out-writes ((p sc/Program) (ows (list sc/Wire)) (ch i64) (acc str)) -> str
+  ;; Emit canonicalized output writes to `_adsp_io_out` for `out-wires` (skipping redundant `adsp_canon32` via `nn-outs`).
+  (def- emit-out-writes ((p sc/Program) (ows (list sc/Wire)) (ch i64) (nn-outs (map i64 (map i64 bool))) (acc str)) -> str
     (if (null ows) acc
       (let* ((w (car ows))
              (val (emit-wire-val w))
-             (out-e (if (es/wire-nonnan-p p w) val (cat "adsp_canon32(" val ")"))))
-        (emit-out-writes p (cdr ows) (fx+ ch 1)
+             (out-e (if (es/wire-nonnan-from-map-p nn-outs w) val (cat "adsp_canon32(" val ")"))))
+        (emit-out-writes p (cdr ows) (fx+ ch 1) nn-outs
           (cat acc "      adsp_wr_f32(slab, (size_t)ADSP_OFF_IO_OUT + ((size_t)" (str ch)
                "u * (size_t)ADSP_MAX_FRAMES + (size_t)fr) * 4u, " out-e ");\n")))))
 
@@ -1606,7 +1606,7 @@
         "    for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
         "      uint32_t fr = seg_start + f_off; (void)fr;\n"
         (emit-frame-calls p sts (sc/program-step-wires p) 0 "")
-        (emit-out-writes p (sc/program-out-wires p) 0 "")
+        (emit-out-writes p (sc/program-out-wires p) 0 (es/program-nonnan-outs p) "")
         (emit-delay-adv p (sc/program-delays p) 0 promo-d "")
         (emit-per-frame-periodic p sts (sc/program-step-wires p) 0 0 0 "")
         "    }\n"

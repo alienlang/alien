@@ -469,7 +469,10 @@
       ((ir/XICmp _ _ a b) (expr-const-refs k b (expr-const-refs k a acc)))
       ((ir/XSelect ty m a b)
        (let ((is-dn (and (ir/ty-float-p ty)
-                         (match m ((ir/XFCmp (ir/FEq) mty x1 x2) (and (equal mty ty) (equal x1 x2) (equal x1 a))) (_ nil)))))
+                         (match m
+                           ((ir/XFCmp (ir/FEq) mty x1 x2)
+                            (and (equal mty ty) (opt/expr-bit-eq-p x1 x2) (opt/expr-bit-eq-p x1 a)))
+                           (_ nil)))))
          (if is-dn (expr-const-refs k b (expr-const-refs k a acc))
            (expr-const-refs k b (expr-const-refs k a (expr-const-refs k m acc))))))
       ((ir/XGuard _ a r) (expr-const-refs k r (expr-const-refs k a acc)))
