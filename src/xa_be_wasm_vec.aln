@@ -553,7 +553,8 @@
                (get mc3 "qs-bss") (get mc3 "qs-data")))
          (raw-blks (xa-be-wasm-split-data-blocks (xa-norm-insts (xa-air-pool-raw-data (xa-cmod-xcmdata mod)))
                      nil nil nil nil nil))
-         (base-ref (->> (put (put (put (map) "rt_static_roots_start" t) "rt_str_empty" t) "rt_semi_size" t)
+         (base-ref (->> (if (get (get mc3 "caps") "uses-heap")
+                          (put (put (put (map) "rt_static_roots_start" t) "rt_str_empty" t) "rt_semi_size" t) (map))
                      (xa-be-wasm-collect-data-refs owndata)
                      (xa-be-wasm-collect-data-refs (xa-norm-insts (reverse d7)))))
          (jf (xa-be-wasm-joint-loop export-fidxs (map) (map) nil base-ref (nth 0 sr) (nth 1 sr) (nth 2 sr)
@@ -1781,7 +1782,7 @@
            (if 126) (lget i) (i64 3) (op 134)
            (else) (xa-be-wasm-acc-append slow) (end))))
       ((equal s "i32") (xa-be-wasm-asm acc (lget i) (op 172) (i64 3) (op 134)))
-      ((equal s "u32") (xa-be-wasm-asm acc (lget i) (op 173) (i64 3) (op 134)))
+      ((or (equal s "u32") (equal s "c-ptr")) (xa-be-wasm-asm acc (lget i) (op 173) (i64 3) (op 134)))
       (t (xa-be-wasm-ffi-in ty mc (xa-obj-wasm-local-get i acc))))))
 
 ;; Directly marshal scalar export-c params `i..` onto the Wasm operand stack (no shadow-stack frame, for nogc MCU exports).
@@ -1804,7 +1805,7 @@
 
 ;; Refresh bounds-check globals during `__wasm_rt_init` in 1-page MCU mode so hot exports skip `memory.size`.
 (def xa-be-wasm-init-sync-memlim (mc acc)
-  (if (get mc "mcu-nogc") (xa-be-wasm-asm acc (call-fn "rt_wasm_sync_memlim" mc)) acc))
+  (if (and (get mc "mcu-nogc") (not (eq (get mc "memlim-used") 'no))) (xa-be-wasm-asm acc (call-fn "rt_wasm_sync_memlim" mc)) acc))
 
 ;; Emit a compact zero-frame export-c wrapper for `mcu-nogc` + `--wasm-no-eh` when `afn` is `nogc`.
 ;; Uses a single cold-path branch to `rt_wasm_leaf_cold(0)` and inline 61-bit fixnum marshaling (zero runtime calls on hot path).
@@ -2076,12 +2077,12 @@
 ;; 0=clean, -1=i64/u64 ovf, -3=lasterr-buf, -4=init-bad (2-byte SLEB128 constants; all satisfy `(v >>> 60) != 0`).
 (def xa-be-wasm-g-leaf-err () 27)
 
-;; True when the module tracks errors through `$g_leaf_err` (leaf exports or heap-free/BigInt-free `--wasm-no-eh` MCU exports).
+;; True when the module tracks errors through `$g_leaf_err` (heap-free, BigInt-free, import-free `--wasm-no-eh` modules).
 (def xa-be-wasm-uses-leaf-err-p (mc)
-  (or (fx> (map-len (get mc "wleaf-map")) 0)
-      (and (xa-be-wasm-o mc "no-eh")
-           (let ((caps (get mc "caps")))
-             (and (not (null caps)) (null (get caps "uses-heap")) (null (get caps "has-big")))))))
+  (let ((caps (get mc "caps")) (imps (get mc "imports")))
+    (and (xa-be-wasm-o mc "no-eh") (not (null caps)) (null (get caps "has-big"))
+         (or (null imps) (fx= (map-len imps) 0))
+         (null (get caps "uses-heap")))))
 
 ;; Raw 61-bit overflow string matching `rt_d_msg_i64ovf` (reused at `xstr_<sid>+16` when already interned).
 (def- xa-be-wasm-msg-i64ovf-raw ()
@@ -2378,7 +2379,7 @@
         (xa-be-wasm-leaf-nn-g64 (cdr ps) (fx+ i 1) acc)))))
 
 ;; Emit the shared cold guard body (exact 61-bit range check, error clear, optional `nnz` return 0).
-;; Safe without a `g_leaf_err == -4` check because callers have `has-init=nil` (init cannot trap).
+;; Safe without a `g_leaf_err == -4` check because callers have `has-init=nil` and `uses-heap=nil` (init cannot trap).
 (def- xa-be-wasm-leaf-zero-cold (ps has-64 kloc nnz-p acc)
   (let* ((c1 (if has-64
                (let ((ov (xa-be-wasm-leaf-ovf-i32-k ps kloc acc)))
@@ -2399,7 +2400,7 @@
      (let ((call0 (xa-obj-wasm-call (nth 0 cinfo) (xa-be-wasm-leaf-push-args ps 0 untag-p pre))))
        (if untag-p call0 (xa-be-wasm-asm call0 (i64 3) (op 135)))))))
 
-;; Zero-call-guard, zero-memory Wasm32 export-c wrapper for pure-scalar leaves (`has-init=nil`).
+;; Zero-call-guard, zero-memory Wasm32 export-c wrapper for pure-scalar leaves (`has-init=nil`, `uses-heap=nil`).
 ;; Emits ZERO guard `call`s and ZERO memory ops so V8 TurboFan drops `sub rsp`, stack-limit checks, hot spills, and `memory_base` loads.
 (def- xa-be-wasm-gen-export-leaf-zero (csym pvts rvt ps c-locs body-rev nnz-p inl-p untag-p cinfo)
   (let* ((ni64 (xa-be-wasm-leaf-cnt-i64 ps 0))
@@ -2414,7 +2415,7 @@
     (list csym pvts (if (null rvt) nil (list rvt)) locs-out code-rev)))
 
 ;; Ultra-fast zero-frame Wasm32 export-c wrapper for proven pure-scalar leaves (`--wasm-no-eh`, `uses-heap=nil`, `has-big=nil`).
-;; Uses the zero-call-guard path when `has-init=nil`, else outlines cold init/reset/ovf into `rt_wasm_leaf_cold`.
+;; Uses the zero-call-guard path when `has-init=nil` and `uses-heap=nil`, else outlines cold init/reset/ovf into `rt_wasm_leaf_cold`.
 (def- xa-be-wasm-gen-export-leaf (csym pvts rvt ps wle ret mc)
   (let* ((untag-p (eq (car wle) 'untagged))
          (cnm (nth 1 wle))
@@ -2430,7 +2431,7 @@
                      (t (xa-be-wasm-body-untag-rets (reverse (nth 4 crec)) 0 -1 nil))))
          (inl-p (and sig-ok (or untag-p (not (null inl-body)))))
          (c-locs (if inl-p (nth 3 crec) nil)))
-    (if (and rtf-p (not (get mc "has-init")))
+    (if (and rtf-p (not (get mc "has-init")) (null (get (get mc "caps") "uses-heap")))
       (xa-be-wasm-gen-export-leaf-zero csym pvts rvt ps c-locs inl-body nnz-p inl-p untag-p cinfo)
       (let* ((ovloc (fx+ (xa-list-len pvts) (xa-list-len c-locs)))
              (st0 (xa-be-wasm-asm nil
@@ -2456,20 +2457,18 @@
 
 ;; Drop unreferenced static buffers (`rt_wasm_crc32c_tab` & `rt_wasm_tail_argv` under compact/MCU; `rt_wasm_msg_*`/`rt_wasm_try_*` always).
 (def- xa-be-wasm-shake-own-data (xs ref-final has-thunks compact-p acc)
-  (if (null xs)
-    (reverse acc)
-    (let* ((x (car xs))
-           (nm (if (and (pairp x) (fx= (car x) 0)) (nth 1 x) nil))
+  (if (null xs) (reverse acc)
+    (let* ((x (car xs)) (nm (if (and (pairp x) (fx= (car x) 0)) (nth 1 x) nil))
            (unr (and (stringp nm) (not (has ref-final nm))))
            (drop2 (and unr (pairp (cdr xs))
-                       (or (equal nm "rt_wasm_msg_oob") (equal nm "rt_wasm_msg_stk")
-                           (equal nm "rt_wasm_ok") (equal nm "rt_wasm_err") (equal nm "rt_wasm_msg_bad_try")
-                           (and compact-p (or (equal nm "rt_wasm_crc32c_tab")
-                                              (and (not has-thunks) (equal nm "rt_wasm_tail_argv"))))))))
+                       (or (xa-set-has nm " rt_wasm_msg_oob rt_wasm_msg_stk rt_wasm_ok rt_wasm_err rt_wasm_msg_bad_try rt_wasm_byte_tab_buf rt_wasm_sp_nl ")
+                           (and compact-p (or (equal nm "rt_wasm_crc32c_tab") (and (not has-thunks) (equal nm "rt_wasm_tail_argv"))))))))
       (cond
         (drop2 (xa-be-wasm-shake-own-data (cdr (cdr xs)) ref-final has-thunks compact-p acc))
         ((and unr (or (equal nm "rt_wasm_msg_i64ovf") (equal nm "rt_wasm_try_syms")) (pairp (cdr xs)) (pairp (cdr (cdr xs))))
          (xa-be-wasm-shake-own-data (cdr (cdr (cdr xs))) ref-final has-thunks compact-p acc))
+        ((and unr (or (equal nm "rt_wasm_static_str_t") (equal nm "rt_wasm_static_sym_t")))
+         (xa-be-wasm-shake-own-data (xa-be-wasm-drop-n xs 5) ref-final has-thunks compact-p acc))
         (t (xa-be-wasm-shake-own-data (cdr xs) ref-final has-thunks compact-p (cons x acc)))))))
 
 ;; Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`).
@@ -2668,10 +2667,7 @@
 
 ;; True for synthetic/external Wasm runtime helpers guaranteed neither to grow linear memory nor to resync `$memlim*`.
 (def- xa-be-wasm-rt-nogrow-p (nm)
-  (or (equal nm "rt_wasm_host_write") (equal nm "rt_wasm_host_read") (equal nm "rt_wasm_host_exit")
-      (equal nm "rt_wasm_clock_ns") (equal nm "rt_wasm_wall_ns") (equal nm "rt_wasm_oob_trap")
-      (equal nm "rt_wasm_stack_trap") (equal nm "rt_wasm_bad_try_trap") (equal nm "rt_w1d_vec_writable")
-      (equal nm "rt_w1d_in_nursery") (equal nm "rt_w1d_hash_seed")))
+  (xa-set-has nm " rt_wasm_host_write rt_wasm_host_read rt_wasm_host_exit rt_wasm_clock_ns rt_wasm_wall_ns rt_wasm_oob_trap rt_wasm_stack_trap rt_wasm_bad_try_trap rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_hash_seed rt_wasm_byte_tab rt_wasm_gc_wsz "))
 
 ;; Classify one direct call/tailcall for `xa-be-wasm-nogrow-set`, scanning known runtime bodies instead of trusting `nogc`.
 (def- xa-be-wasm-grow-call (nm known gr cs)
@@ -2992,9 +2988,11 @@
 
 ;; Plan `$tprev` hoisting of `$lim4`/`$lim1`: returns `(cons whole-fn-w (cons loop-init-map loop-blk-map))`.
 (def xa-be-wasm-tlim-alt-plan (blks nb lend gpfx skip spans valtbl)
-  (if (fx= (get gpfx nb) 0)
-    (let ((r (xa-be-wasm-talt-range blks 0 (fx- nb 1) skip spans valtbl 0 0)))
-      (if (or (fx>= (car r) 2) (fx>= (cdr r) 2)) (cons (if (fx>= (car r) (cdr r)) 4 1) nil) nil))
-    (if (fx= (map-len lend) 0) nil
-      (let ((lp (xa-be-wasm-talt-loops blks 0 nb lend gpfx skip spans valtbl (map) (map))))
-        (if (fx= (map-len (car lp)) 0) nil (cons nil lp))))))
+  (cond
+    ((fx= (get gpfx nb) 0)
+     (let ((r (xa-be-wasm-talt-range blks 0 (fx- nb 1) skip spans valtbl 0 0)))
+       (if (or (fx>= (car r) 2) (fx>= (cdr r) 2)) (cons (if (fx>= (car r) (cdr r)) 4 1) nil) nil)))
+    ((fx= (map-len lend) 0) nil)
+    (t
+     (let ((lp (xa-be-wasm-talt-loops blks 0 nb lend gpfx skip spans valtbl (map) (map))))
+       (if (fx= (map-len (car lp)) 0) nil (cons nil lp))))))
