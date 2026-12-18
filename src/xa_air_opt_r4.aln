@@ -2389,6 +2389,10 @@
 ;; Public R4 post-pass driver
 ;; ============================================================================
 
+(def- xa-air-opt-r4-rec-tree-peel-fn (fn)
+  (let ((f1 (xa-air-opt-l-rec-tree-peel-fn fn)))
+    (if (eq f1 fn) fn (xa-air-opt-l-fn-core f1))))
+
 (def xa-air-opt-r4-post-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn))
     fn
@@ -2396,6 +2400,7 @@
       xa-air-opt-r4-sink-b0-cmp-fn
       xa-air-opt-r4-push-jparam-fn
       xa-air-opt-r4-rec-mv-leaf-fn
+      xa-air-opt-r4-rec-tree-peel-fn
       xa-air-opt-r4-simp-select-store-fn
       xa-air-opt-r4-promote-loop-slot-fn
       xa-air-opt-r4-i32-sar3-fn

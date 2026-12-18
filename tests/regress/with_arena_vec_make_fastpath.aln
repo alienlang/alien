@@ -52,7 +52,104 @@
 (def- dyn-vec-make ((n any) (v any)) -> any
   (vec-make n v))
 
-;; Entrypoint: verify immediate-init arena fast path, heap-init remset soundness, and error traps.
+;; Exhaustively verify inline vec-make fills for n=0..26 inside with-arena with both immediate & pointer init.
+(def- test-all-n-arena ((n i64) (ok bool)) -> bool
+  (if (fx> n 26)
+    ok
+    (let* ((esc (with-arena
+                  (let* ((p (cons n (fx+ n 100)))
+                         (v0 (vec-make n nil))
+                         (v1 (vec-make n 0))
+                         (v2 (vec-make n (fx+ n 7)))
+                         (vp (vec-make n p)))
+                    (if (and (fx= (len v0) n) (check-all-eq v0 0 n nil)
+                             (fx= (len v1) n) (check-all-eq v1 0 n 0)
+                             (fx= (len v2) n) (check-all-eq v2 0 n (fx+ n 7))
+                             (fx= (len vp) n) (check-all-eq vp 0 n p))
+                      vp
+                      nil)))))
+      (test-all-n-arena (fx+ n 1)
+        (and ok (not (null esc)) (fx= (len esc) n) (check-all-eq esc 0 n (cons n (fx+ n 100))))))))
+
+;; Nested with-arena pointer-init escape + outer-heap vector store dirty-arena check (outer is sole root after GC).
+(def- test-nested-arena-ptr () -> bool
+  (let* ((outer0 (vec-make 4 nil))
+         (outer1 (with-arena
+                   (let* ((a (cons 11 22))
+                          (inner (with-arena
+                                   (let* ((b (cons 33 44))
+                                          (vi (vec-make 9 b)))
+                                     (vec vi a)))))
+                     (vec-set (vec-set outer0 1 (at inner 0)) 2 (at inner 1)))))
+         (ch (churn-loop 600 0))
+         (v (at outer1 1)))
+    (and (fx= ch 9600)
+         (fx= (len v) 9)
+         (equal (at v 8) (cons 33 44))
+         (equal (at outer1 2) (cons 11 22)))))
+
+;; Verify 32-bit magic bounded unsigned division/modulo across boundary dividends 0..65535.
+(def- test-u16-divmod-one ((x0 i64)) -> bool
+  (let ((x (fxand x0 65535)))
+    (and (fx= (fx+ (fx* (fx/ x 3) 3) (fxmod x 3)) x) (fx< (fxmod x 3) 3)
+         (fx= (fx+ (fx* (fx/ x 7) 7) (fxmod x 7)) x) (fx< (fxmod x 7) 7)
+         (fx= (fx+ (fx* (fx/ x 10) 10) (fxmod x 10)) x) (fx< (fxmod x 10) 10)
+         (fx= (fx+ (fx* (fx/ x 13) 13) (fxmod x 13)) x) (fx< (fxmod x 13) 13)
+         (fx= (fx+ (fx* (fx/ x 100) 100) (fxmod x 100)) x) (fx< (fxmod x 100) 100)
+         (fx= (fx+ (fx* (fx/ x 1000) 1000) (fxmod x 1000)) x) (fx< (fxmod x 1000) 1000))))
+
+;; Run bounded division/modulo checks over key boundaries (0, 1, d-1, d, 65534, 65535).
+(def- test-u16-divmod ((xs any) (i i64) (m i64) (ok bool)) -> bool
+  (if (fx>= i m) ok (test-u16-divmod xs (fx+ i 1) m (and ok (test-u16-divmod-one (at xs i))))))
+
+;; Multi-value quadtree builder exercising 1-level & 2-level tree peeling across depths 1..5.
+(def- peel-tree ((d i64) (s i64) (c i64)) -> (values any i64 i64)
+  (let ((c1 (fx+ c 1)))
+    (if (fx= d 1)
+      (let* ((s1 (fxand (fx+ (fx* s 1309) 13849) 65535))
+             (n (fx+ (fxmod s1 10) 1)))
+        (values (vec-make n nil) s1 c1))
+      (bind (a0 s1 c2) (peel-tree (fx- d 1) s c1)
+        (bind (a1 s2 c3) (peel-tree (fx- d 1) s1 c2)
+          (bind (a2 s3 c4) (peel-tree (fx- d 1) s2 c3)
+            (bind (a3 s4 c5) (peel-tree (fx- d 1) s3 c4)
+              (values (vec a0 a1 a2 a3) s4 c5))))))))
+
+;; Regression for 2nd-step tree peel: must never drop trapping ops in `ivr[0..c0)`.
+(def- peel-tree-trap ((d i64) (s i64) (c i64)) -> (values any i64 i64)
+  (let ((c1 (fx+ c 1)))
+    (if (fx= d 1)
+      (let* ((s1 (fxand (fx+ (fx* s 1309) 13849) 65535))
+             (n (fx+ (fxmod s1 10) 1)))
+        (values (vec-make n nil) s1 c1))
+      (let ((_chk (vec-make (fx- d 3) nil)))
+        (bind (a0 s1 c2) (peel-tree-trap (fx- d 1) s c1)
+          (bind (a1 s2 c3) (peel-tree-trap (fx- d 1) s1 c2)
+            (values (vec a0 a1) s2 c3)))))))
+
+;; Regression for tree-peel simultaneous formal->actual substitution (`s` passed `c`, `c` passed `c1`).
+(def- peel-tree-swap ((d i64) (s i64) (c i64)) -> (values any i64 i64)
+  (let ((c1 (fx+ c 1)))
+    (if (fx= d 1)
+      (values (vec-make 2 s) (fx+ s 3) c1)
+      (bind (a0 s1 c2) (peel-tree-swap (fx- d 1) c c1)
+        (bind (a1 s2 c3) (peel-tree-swap (fx- d 1) s1 c2)
+          (values (vec a0 a1) s2 c3))))))
+
+;; Verify peel-tree node counts, trapping rec-prefix preservation, and swapped formal-actual binding.
+(def- test-peel-depths () -> bool !try
+  (let ((tr (xa-try (lambda () (bind (_t _s c) (peel-tree-trap 3 74755 0) c)))))
+    (and (eq (at tr 0) 'err)
+         (bind (sw _ss swc) (peel-tree-swap 2 74755 0)
+           (and (fx= swc 3) (fx= (at (at sw 0) 0) 0) (fx= (at (at sw 1) 0) 3)))
+         (with-arena
+           (and (bind (_t1 _s1 c1) (peel-tree 1 74755 0) (fx= c1 1))
+                (bind (_t2 _s2 c2) (peel-tree 2 74755 0) (fx= c2 5))
+                (bind (_t3 _s3 c3) (peel-tree 3 74755 0) (fx= c3 21))
+                (bind (_t4 _s4 c4) (peel-tree 4 74755 0) (fx= c4 85))
+                (bind (_t5 _s5 c5) (peel-tree 5 74755 0) (fx= c5 341)))))))
+
+;; Entrypoint: verify immediate-init arena fast path, heap-init remset soundness, bounded divmod, tree peel, and traps.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((ns (vec 0 1 2 4 7 8 10 23 24 25 64 100))
          (ok1 (test-arena-imm-loop ns 0 (len ns) t))
@@ -62,7 +159,13 @@
          (ok3 (and (fx= ch 8000) (fx= (len kept) 12) (check-all-eq kept 0 12 "keep-alive")))
          (e1 (xa-try (lambda () (dyn-vec-make -1 nil))))
          (e2 (xa-try (lambda () (dyn-vec-make "bad" nil))))
-         (ok4 (and (eq (at e1 0) 'err) (eq (at e2 0) 'err))))
-    (if (and ok1 ok2 ok3 ok4)
+         (ok4 (and (eq (at e1 0) 'err) (eq (at e2 0) 'err)))
+         (ok5 (test-all-n-arena 0 t))
+         (ok6 (test-nested-arena-ptr))
+         (bs (vec 0 1 2 3 6 7 9 10 11 12 13 99 100 999 1000 32767 32768 65534 65535))
+         (ok7 (test-u16-divmod bs 0 (len bs) t))
+         (ok8 (test-peel-depths)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)
       (progn (print "PASS: with_arena_vec_make_fastpath") 0)
-      (progn (print (cat "FAIL: ok1=" (str ok1) " ok2=" (str ok2) " ok3=" (str ok3) " ok4=" (str ok4))) 1))))
+      (progn (print (cat "FAIL: ok1=" (str ok1) " ok2=" (str ok2) " ok3=" (str ok3) " ok4=" (str ok4)
+                         " ok5=" (str ok5) " ok6=" (str ok6) " ok7=" (str ok7) " ok8=" (str ok8))) 1))))
