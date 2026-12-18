@@ -1728,12 +1728,36 @@
                  (t 0)))
           (105 (if (and one-use-p (fx>= n 10) (equal op "l.i64.to.ptr")) 4 0))
           (112 (if (and one-use-p (fx>= n 10) (equal op "l.ptr.to.i64")) 4 0))
-          (97 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (or (equal op "l.add") (equal op "l.and")) 2 0)))
-          (111 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.or") 2 0)))
-          (120 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.xor") 2 0)))
-          (109 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.mul") 3 0)))
-          (110 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (or (equal op "l.not") (equal op "l.neg")) 1 0)))
-          (98 (if (not x64-p) (xa-air-ra-a64-hint-kind op c) (if (equal op "l.bswap") 1 0)))
+          (97
+            (cond
+              ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+              ((or (equal op "l.add") (equal op "l.and")) 2)
+              (t 0)))
+          (111
+            (cond
+              ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+              ((equal op "l.or") 2)
+              (t 0)))
+          (120
+            (cond
+              ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+              ((equal op "l.xor") 2)
+              (t 0)))
+          (109
+            (cond
+              ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+              ((equal op "l.mul") 3)
+              (t 0)))
+          (110
+            (cond
+              ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+              ((or (equal op "l.not") (equal op "l.neg")) 1)
+              (t 0)))
+          (98
+            (cond
+              ((not x64-p) (xa-air-ra-a64-hint-kind op c))
+              ((equal op "l.bswap") 1)
+              (t 0)))
           (else (if (not x64-p) (xa-air-ra-a64-hint-kind op c) 0)))))))
 
 ;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
@@ -2920,15 +2944,6 @@
       (xa-air-ra-lx-find-evict (cdr cands) active rs s cm hot-end iv-len iv-d iv-w weight-m i (car sc) (cdr sc))
       (xa-air-ra-lx-find-evict (cdr cands) active rs s cm hot-end iv-len iv-d iv-w weight-m best best-w best-end))))
 
-;; Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`.
-(def xa-air-ra-lx-evict-drop (confs loc-map occ spills)
-  (if (null confs)
-    (vec loc-map occ spills)
-    (let* ((ent (car confs))
-           (other (cdr (cdr ent))))
-      (xa-air-ra-lx-evict-drop (cdr confs) (del loc-map (vec-ref other 0))
-        (xa-air-ra-occ-drop occ ent nil) (cons other spills)))))
-
 ;; Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
 ;; register (zero new callee saves); returns `(list fi ent r)` or nil.
 (def xa-air-ra-lx-reloc-fixed ((fi i64) rs (s i64) cx active pm (used i64))
@@ -2950,28 +2965,6 @@
                             (xa-air-ra-lx-clob-mask v cx)))
                      (r (xa-air-ra-lx-reloc-pick vc fi (vec-ref v 2) vrs vcm active pm (fxor used (vec-ref cx 10)) t -1)))
                 (if (fx>= r 0) (list fi ent r) nil)))))))))
-
-;; Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
-;; Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
-(def- xa-air-ra-recoal-has-cand-p (ivs loc-map) -> bool
-  (if (null ivs)
-    nil
-    (let ((iv (car ivs)))
-      (if (and (or (not (null (xa-air-ra-iv-ein iv))) (not (null (xa-air-ra-iv-eout iv))))
-               (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv))
-               (stringp (get loc-map (vec-ref iv 0))))
-        t
-        (xa-air-ra-recoal-has-cand-p (cdr ivs) loc-map)))))
-
-(def xa-air-ra-lx-recoal-only (sorted-ivs cx st)
-  (let ((ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
-        (lm0 (vec-ref st 0)))
-    (if (or (null ecw) (fx= (map-len ecw) 0) (not (xa-air-ra-recoal-has-cand-p sorted-ivs lm0)))
-      st
-      (let* ((n (vec-len (vec-ref cx 4)))
-             (occ (xa-air-ra-lx-refill-occ sorted-ivs lm0 (vec-ref cx 5) (xa-air-list-to-vec (xa-air-w13b-n-nils n nil))))
-             (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx lm0 occ (vec-ref st 4))))
-        (vec lm1 (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5))))))
 
 ;; Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
 (def xa-air-ra-lx-refill-rest (pairs rem)

@@ -5,10 +5,6 @@
   (cond ((null flist) nil) ((xa-air-opt-h-fact-disjoint-p (car flist) kind) t)
     (t (xa-air-opt-h-facts-disjoint-p (cdr flist) kind))))
 
-;; Checks whether a fact list proves tag 7 (nil), allowing h.null? to fold to true.
-(def- xa-air-opt-h-facts-is-nil-p (flist)
-  (fx= (xa-air-opt-h-facts-known-tag flist) 7))
-
 ;; Checks whether a fact list proves a concrete non-7 tag or internal non-nil fact, allowing h.null? to fold to false.
 (def xa-air-opt-h-facts-non-nil-p (flist)
   (or (xa-air-opt-list-has-eq-p flist "non-nil") (let ((tg (xa-air-opt-h-facts-known-tag flist)))
@@ -51,7 +47,7 @@
        ((xa-air-opt-h-facts-disjoint-p xf kind) nil) (t 'unknown))) ((eq class 'lowtag)
      (let ((tg (xa-air-opt-h-facts-known-tag xf))) (cond ((fx< tg 0) 'unknown)
          ((cdr kind) (equal tg (car kind))) (t (not (equal tg (car kind)))))))
-    ((xa-air-opt-h-facts-is-nil-p xf) t) ((xa-air-opt-h-facts-non-nil-p xf) nil) (t 'unknown)))
+    ((fx= (xa-air-opt-h-facts-known-tag xf) 7) t) ((xa-air-opt-h-facts-non-nil-p xf) nil) (t 'unknown)))
 ;; Records the variable tested by an unfolded `h.is` or `h.null?` so its outgoing edges can learn different facts; an
 ;; unfolded raw low-tag test records nothing.
 (def xa-air-opt-h-facts-test-source (class cond-m d0 x-op kind)
@@ -90,32 +86,38 @@
 (def- xa-air-opt-dce-live-ops (wl (live !map)) -> !map
   (if (null wl) live (let* ((op (car wl)) (rem (cdr wl))) (if (not (pairp op))
         (xa-air-opt-dce-live-ops rem live) (let ((tag (car op))) (cond
-            ((eq tag 'var) (xa-air-opt-dce-live-ops rem (put live (cadr op) 1))) ((eq tag 'blk-ref)
-             (let ((args (nth 2 op)))
+            ((eq tag 'var) (xa-air-opt-dce-live-ops rem (put live (cadr op) 1)))
+            ((eq tag 'blk-ref)
+             (let ((args (car (cdr (cdr op)))))
                (xa-air-opt-dce-live-ops (if (null rem) args (xa-rev-prepend args rem)) live)))
-            ((eq tag 'sw-arm) (let ((bref (nth 2 op))) (if (and (pairp bref) (eq (car bref) 'blk-ref))
-                 (let ((args (nth 2 bref)))
+            ((eq tag 'sw-arm) (let ((bref (car (cdr (cdr op))))) (if (and (pairp bref) (eq (car bref) 'blk-ref))
+                 (let ((args (car (cdr (cdr bref)))))
                    (xa-air-opt-dce-live-ops (if (null rem) args (xa-rev-prepend args rem)) live))
                  (xa-air-opt-dce-live-ops rem live)))) (t (xa-air-opt-dce-live-ops rem live))))))))
 ;; Sweep one block backwards, retaining a unique mark set across both instructions and block boundaries.
 ;; In reverse RPO of reachable SSA, all uses of a result have already been seen at its def, including edge arguments.
 (def- xa-air-opt-dce-live-sweep ((blocks vec) todo (live !map) edits (b i64) insts (i i64) acc changed dst-tail)
-  (if (fx>= i 0) (let* ((ins (vec-ref insts i)) (first (eq dst-tail 'start))
+  (if (fx>= i 0) (let* (((iv vec) insts) ((ins vec) (vec-ref iv i)) (first (eq dst-tail 'start))
            (dsts (if first (vec-ref ins 1) dst-tail))
            (unused (and (pairp dsts) (not (has live (car (car dsts))))))) (cond
         ((and unused (pairp (cdr dsts)))
          (xa-air-opt-dce-live-sweep blocks todo live edits b insts i acc changed (cdr dsts)))
         ((and unused (xa-air-opt-dce-dead-effects-p ins first))
          (xa-air-opt-dce-live-sweep blocks todo live edits b insts (fx- i 1)
-           (if changed acc (xa-air-opt-dce-copy-suffix insts (fx+ i 1) (fx- (vec-len insts) 1) nil)) t 'start))
-        (t (xa-air-opt-dce-live-sweep blocks todo (xa-air-opt-dce-live-ops (vec-ref ins 3) live)
-           edits b insts (fx- i 1) (if changed (cons ins acc) nil) changed 'start))))
-    (let ((next-edits (if changed (let ((blk (vec-ref blocks b)))
+           (if changed acc (xa-air-opt-dce-copy-suffix iv (fx+ i 1) (fx- (vec-len iv) 1) nil)) t 'start))
+        (t (let ((iargs (vec-ref ins 3)))
+             (xa-air-opt-dce-live-sweep blocks todo
+               (cond ((null iargs) live)
+                     ((and (null (cdr iargs)) (pairp (car iargs)) (eq (car (car iargs)) 'var))
+                      (put live (cadr (car iargs)) 1))
+                     (t (xa-air-opt-dce-live-ops iargs live)))
+               edits b insts (fx- i 1) (if changed (cons ins acc) nil) changed 'start)))))
+    (let ((next-edits (if changed (let (((blk vec) (vec-ref blocks b)))
                           (put edits b (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3)
                             (xa-air-list-to-vec acc) (vec-ref blk 5) (vec-ref blk 6)))) edits)))
       (if (null todo) (if (fx= (map-len next-edits) 0) (cons blocks nil)
           (cons (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) next-edits nil) t))
-        (let* ((next-b (car todo)) (blk (vec-ref blocks next-b)) (next-insts (vec-ref blk 4))
+        (let* ((next-b (car todo)) ((blk vec) (vec-ref blocks next-b)) ((next-insts vec) (vec-ref blk 4))
                (term (vec-ref blk 5))) (xa-air-opt-dce-live-sweep blocks (cdr todo)
             (if (null term) live (xa-air-opt-dce-live-ops (vec-ref term 2) live)) next-edits
             next-b next-insts (fx- (vec-len next-insts) 1) nil nil 'start))))))
@@ -128,12 +130,9 @@
       ((and (not exceptional) (fx= nb 1)) (xa-air-opt-dce-live-blks (list 0) blocks))
       ((and (not exceptional) (pairp rpo) (fx= (xa-list-len rpo) nb))
        (xa-air-opt-dce-live-blks (reverse rpo) blocks)) (t (xa-air-opt-dce-with-rpo blocks (nth 1 pr) rpo)))))
-;; Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
-(def- xa-air-opt-dce-core (blocks blkidx)
-  (xa-air-opt-dce-with-rpo blocks blkidx nil))
 ;; Standalone reverse-RPO effect-safe DCE pass on an AIR function, rebuilding metadata if modified.
 (def xa-air-opt-dce-fn (fn)
-  (let ((dr (xa-air-opt-dce-core (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn))))
+  (let ((dr (xa-air-opt-dce-with-rpo (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) nil)))
     (if (null (cdr dr)) fn (xa-air-opt-rebuild-fn fn (car dr)))))
 ;;; ============================================================================
 ;;; 0b. Branchless f64 Min/Max Fusion (AIR-L, xa-air-opt-l-fminmax-fn)
@@ -2935,8 +2934,8 @@
 
 ;; Describes a branch on a block-local non-CSE'd AIR-L comparison whose key is still live in `av`.
 (def- xa-air-opt-gvn-branch-lb1 (term av tests lb1)
-  (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")
-           (fx> (map-len lb1) 0) (fx> (map-len (vec-ref av 0)) 0))
+  (if (and (not (null term)) (not (null tests)) (equal (str (xa-air-term-op term)) "br")
+           (not (null lb1)) (fx> (map-len lb1) 0) (fx> (vec-ref av 2) 0))
     (let* ((args (xa-air-term-args term))
            (c (car args))
            (name (if (eq (xa-air-v-op-tag c) 'var) (xa-air-v-op-arg1 c) nil))

@@ -8,7 +8,7 @@
 
 ;; Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 (def xa-be-a64-trampoline-ir ()
-  (xa-be-a64-trampoline-ir-opts nil))
+  (xa-be-a64-trampoline-ir-shaken-otel nil t t t nil t t t t t t t nil))
 
 ;; Slice `xa-be-a64-tramp-core-ir` down to only the live trampoline sections (`rt_call_clo` always kept for `.La_cclo_regs`).
 (def- xa-be-a64-slice-core-loop (ir gc-p tguard-p cvec-p clone-p strip-clone-p keep acc)
@@ -66,18 +66,6 @@
         (if full-sb-p
           (xa-be-a64-tramp-sb-ir-opts shani-p crc32c-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p t))))))
-
-;; Assemble shaken AArch64 static-ELF trampolines omitting dead GC, try/unwind, clone, tail-guard, dashdash, and sandbox paths.
-(def- xa-be-a64-trampoline-ir-shaken-ext (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p)
-  (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p nil))
-
-;; Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
-(def- xa-be-a64-trampoline-ir-shaken (cli-main-p shani-p crc32c-p)
-  (xa-be-a64-trampoline-ir-shaken-ext cli-main-p t t t nil t t t t t shani-p crc32c-p))
-
-;; Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
-(def- xa-be-a64-trampoline-ir-opts (cli-main-p)
-  (xa-be-a64-trampoline-ir-shaken cli-main-p t t))
 
 ;; Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
 ;; (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
@@ -577,10 +565,6 @@
       (equal nm "rt_jit_symtab")
       (and (fx>= (len nm) 7) (equal (sub nm 0 7) "rt_clo_"))))
 
-;; Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.
-(def- xa-be-a64-merge-align (pend-align it)
-  (if (and (not (null pend-align)) (eq (car pend-align) 'align16)) pend-align it))
-
 ;; Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
 ;; the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
 ;; anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
@@ -593,7 +577,8 @@
         ((or (eq op 'align8) (eq op 'align16))
          (if (not (null pin))
            (xa-be-a64-shake-rt-data-loop (cdr xs) live-lbls pin keep nil (cons it acc))
-           (xa-be-a64-shake-rt-data-loop (cdr xs) live-lbls nil keep (xa-be-a64-merge-align pend-align it) acc)))
+           (xa-be-a64-shake-rt-data-loop (cdr xs) live-lbls nil keep
+             (if (and (not (null pend-align)) (eq (car pend-align) 'align16)) pend-align it) acc)))
         ((eq op 'lbl)
          (let* ((nm (nth 1 it))
                 (acc-a (if (null pend-align) acc (cons pend-align acc))))
@@ -1141,7 +1126,7 @@
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
          (mod1f (xa-infer-fixparams mod1s))
-         (mod1ty (xa-infer-types-mod mod1f)))
+         (mod1ty (xa-infer-types-mod-opts-try mod1f t t)))
     (xa-be-a64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
 ;; Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
@@ -1176,7 +1161,8 @@
          (mod1s (if mscratch (xa-umac-scratch-shake mod1u uforms stdforms) (xa-shake-mod mod1u nil)))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))
          (mod1f (xa-infer-fixparams mod1c))
-         (mod1ty (xa-infer-types-mod mod1f)))
+         (mod1ty (xa-infer-types-mod
+                   (if mscratch (xa-cmod-set-utbl mod1f (xa-sb-put " ?gtyp_no_fast" t (xa-cmod-utbl mod1f))) mod1f))))
     (xa-be-a64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
 ;; Pre-widen conditional branches targeting external symbols to `*-far` and expand fused `adr-*` ops
@@ -2456,7 +2442,7 @@
 ;; individual NZCV bits by intersection. Flags and scratch cannot come from C,
 ;; a removed check, or only one predecessor. Back edges must satisfy the same
 ;; proof; a branch outside the clone or a reachable falloff fails closed.
-(def xa-be-a64-leaf-mir-ok-p (code labels wl seen ret-ty)
+(def- xa-be-a64-leaf-mir-ok-p (code labels wl seen ret-ty)
   (if (null wl)
     seen
     (let* ((pc (car (car wl))) (incoming (cdr (car wl))) (old (get seen pc))
@@ -2584,14 +2570,15 @@
   (if (null ps)
     (if seen (cons (list 'cbnz 9 slow) (cons '(ubfm 9 9 61 63) acc)) acc)
     (let ((fty (xa-be-x64-param-fty (car ps))))
-      (if (equal fty "f64")
-        (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc)
-        (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
-          (let ((a1 (if seen
-                      (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
-                      (cons (list 'add-r 9 i 10) acc))))
-            (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) t slow a1))
-          (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) seen slow acc))))))
+      (cond
+        ((equal fty "f64")
+         (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc))
+        ((or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
+         (let ((a1 (if seen
+                     (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
+                     (cons (list 'add-r 9 i 10) acc))))
+           (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) t slow a1)))
+        (t (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) seen slow acc))))))
 (def- xa-be-a64-leaf-check-i64 (ps i slow acc)
   (if (null ps)
     acc
