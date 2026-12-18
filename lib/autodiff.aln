@@ -1418,7 +1418,7 @@
                                                     (f64* (bytes-f64-at tab# 2072) _r)) _r2))
                                   (f64* (f64* _r2 _r2) (f64+ (bytes-f64-at tab# 2080) (f64* c5# _r))))))
                  (f64+ _s (f64* _tmp _s)))))
-           (cold-cond `(u64>= (u64-and (u64-shr (f64->bits ex0#) 32) 2147483647) 1082454016)))
+           (cold-cond `(not (and (f64> ex0# -670.0) (f64< ex0# 670.0)))))
       (cond
         ((and same-da (pairp ws))
          `(autodiff/ad-jet4-with-slot ,ws ,a j4ws# ex0# ex1# ex2# ex3# ex4#
