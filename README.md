@@ -196,11 +196,11 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 - **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **147** checked-in non-pillar `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed), plus exact geometric means of dedicated production C/C++ library suites.
 - **Language baselines (suite geomean · median · workload IQR · faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.35x` med, IQR `1.07x-1.70x`, faster on `427` of `498` workloads across `143` suites; `128` of `143` suite geomeans)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.35x` med, IQR `1.07x-1.69x`, faster on `427` of `498` workloads across `143` suites; `128` of `143` suite geomeans)
   - **C (`-O3`):** **1.51x** (`1.42x` med, IQR `1.09x-1.81x`, `143` suites / `485` workloads)
-  - **Rust (`-O`):** **1.58x** (`1.53x` med, IQR `1.15x-1.93x`, `125` suites / `411` workloads)
-  - **Go (`1.27`):** **2.49x** (`2.38x` med, IQR `1.64x-3.36x`, `141` suites / `477` workloads)
-  - **Node.js (`V8`):** **5.09x** (`4.84x` med, IQR `2.71x-9.65x`, `139` suites / `460` workloads)
+  - **Rust (`-O`):** **1.58x** (`1.53x` med, IQR `1.14x-1.92x`, `125` suites / `411` workloads)
+  - **Go (`1.27`):** **2.49x** (`2.38x` med, IQR `1.65x-3.38x`, `141` suites / `477` workloads)
+  - **Node.js (`V8`):** **5.09x** (`4.84x` med, IQR `2.71x-9.60x`, `139` suites / `460` workloads)
   - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **24.2x** (`26.0x` med, `144` suites / `493` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
@@ -1251,6 +1251,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Language Guide](docs/language-guide.md):** Syntax, static typing, ADTs, traits, records, affine `!T`, arenas, and macros.
 - **[Why Alien Is Fast](docs/WHY-ALIEN-IS-FAST.md):** Architecture survey covering the AIR/MIR compiler, ACR concurrency, stdlib, all 9 pillars, and honest ceilings.
 - **[API & Builtins Reference](docs/api-reference.md):** Builtins, collections, SIMD vectors, actors, and `lib/` index.
+- **[Agent Skills Playbook (`skills/alien/SKILL.md`)](skills/alien/SKILL.md):** Ready-to-load open-standard playbook for external AI coding agents covering `.aln` idioms, low-GC FBIP, Big-O discipline, formal verification, and benchmarking.
 - **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, and flamegraph.
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), actors, and `--acr` green actors ([ACR Reference](docs/ACR.md)).
 
@@ -1292,4 +1293,5 @@ make check        # Full gate: test + examples + formal proof verification
   - Stack suites: [`bench/db/`](bench/db/), [`bench/db_mobile/`](bench/db_mobile/), `bench/web/`, `bench/touch/`, [`bench/media/`](bench/media/README.md), [`bench/ml/`](bench/ml/), [`bench/ml_mobile/`](bench/ml_mobile/), [`bench/dw/`](bench/dw/), `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), [`bench/games/`](bench/games/).
 - [`tests/`](tests/): 24-phase compiler/runtime suite ([`tests/regress/`](tests/regress/)) and per-pillar test, fuzz, and chaos suites.
   - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,game,media,ml,ml_mobile,multi_target,mvc,touch,web}/`.
+- [`skills/`](skills/): Standard Agent Skills playbook ([`skills/alien/SKILL.md`](skills/alien/SKILL.md)) for external coding agents authoring `.aln` code.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.
