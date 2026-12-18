@@ -81,24 +81,15 @@
   ;; Hard ceiling on anchor definitions per stream.
   (def yaml-max-anchors-ceiling () -> i64 4096)
 
-  ;; Erases a polymorphic value via a non-constant index read without runtime checks so generic numeric comparisons
-  ;; can clamp BigInts safely.
+  ;; Erases a polymorphic value via a non-constant index read without runtime checks for JSON bridge values.
   (def- (erase-val a b) ((v a)) -> b
     (let ((k 1)) (vec-ref (vec 0 v) k)))
 
-  ;; Clamps any integer (including arbitrary BigInts) into [0, ceiling]; non-integers clamp to 0 without raising.
-  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
-    (if (and (numberp n) (not (f64p n)))
-      (let ((v (erase-val n)))
-        (cond ((> v ceiling) ceiling) ((< v 0) 0) (t v)))
-      0))
+  ;; Clamps any integer (including BigInts) into [0, ceiling] via yaml_scalar.
+  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64 (codec/clamp-limit n ceiling))
 
-  ;; Clamps any integer into [lo, hi], returning fallback when the argument is not an exact integer.
-  (def- (clamp-range a) ((n a) (lo i64) (hi i64) (fallback i64)) -> i64
-    (if (and (numberp n) (not (f64p n)))
-      (let ((v (erase-val n)))
-        (cond ((> v hi) hi) ((< v lo) lo) (t v)))
-      fallback))
+  ;; Clamps any integer into [lo, hi] via yaml_scalar.
+  (def- (clamp-range a) ((n a) (lo i64) (hi i64) (fallback i64)) -> i64 (codec/clamp-range n lo hi fallback))
 
   ;; Returns default parser limits: 16 MiB bytes, depth 64, 100k nodes, 100k expanded nodes, 1024 anchors, unique keys.
   (def yaml-default-opts () -> YamlOpts
@@ -237,12 +228,6 @@
   (type Anc (lex/PAnc AnchorEntry))
   (type YSt (lex/YState AnchorEntry))
 
-  ;; Fill fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
-  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
-    (if (fx< idx 0)
-      (let ((done dst)) done)
-      (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
-
   ;; Updates cursor position and line-start of st in one small allocation.
   (def- st-move ((st YSt) (p i64) (ls i64)) -> YSt
     (lex/make-ystate p ls (lex/ystate-rn st) (lex/ystate-en st) (lex/ystate-eb st) (lex/ystate-anc st)))
@@ -349,24 +334,8 @@
       ((YSeq _) (values nil "yaml: sequence key not supported in string-keyed YMap"))
       ((YMap _) (values nil "yaml: mapping key not supported in string-keyed YMap"))))
 
-  ;; Prepends elements of xs in reverse order onto acc in O(|xs|).
-  (def- (rev-prepend a) ((xs (list a)) (acc (list a))) -> (list a) (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
-
   ;; Checks whether key k already exists in small reversed mapping pair list rev-kvs.
   (def- kvs-has? ((kvs (list (pair str YVal))) (k str)) -> bool (cond ((null kvs) nil) ((equal (car (car kvs)) k) t) (t (kvs-has? (cdr kvs) k))))
-
-  ;; Updates existing key k's value in small pair list rev-kvs preserving first-seen key order.
-  (def- kvs-replace ((kvs (list (pair str YVal))) (k str) (v YVal)) -> (list (pair str YVal))
-    (if (null kvs) nil (let ((kv (car kvs))) (if (equal (car kv) k) (cons (cons k v) (cdr kvs)) (cons kv (kvs-replace (cdr kvs) k v))))))
-
-  ;; Populates a HAMT map from small pair list rev-kvs.
-  (def- kvs->map ((kvs (list (pair str YVal))) (acc (map str YVal))) -> (map str YVal)
-    (if (null kvs) acc (let ((kv (car kvs))) (kvs->map (cdr kvs) (put acc (car kv) (cdr kv))))))
-
-  ;; Materializes mapping entries in first-seen key order from rev-kvs and HAMT vals when duplicates occurred.
-  (def- materialize-from-map ((kvs-rev (list (pair str YVal))) (vals (map str YVal)) (acc (list (pair str YVal)))) -> (list (pair str YVal))
-    (if (null kvs-rev) acc (let ((k (car (car kvs-rev)))) (materialize-from-map (cdr kvs-rev) vals (cons (cons k (get vals k)) acc)))))
-
   ;; Extracts a list of YMap entry lists from a merge-key (<<) value, rejecting non-mapping merge targets.
   (def- extract-merge-maps ((v YVal)) -> (res/Result (list (list (pair str YVal))) str)
     (match v ((YMap kvs) (res/Ok (list kvs))) ((YSeq items) (extract-merge-seq items nil))
@@ -377,18 +346,6 @@
     (if (null items) (res/Ok (reverse acc))
       (match (car items) ((YMap kvs) (extract-merge-seq (cdr items) (cons kvs acc)))
         (_ (res/Err "yaml: merge key '<<' sequence items must all be mappings")))))
-
-  ;; Appends non-overridden entries from one merged map onto acc, updating seen in O(1) per entry.
-  (def- fold-merge-entries ((kvs (list (pair str YVal))) (seen (map str YVal)) (acc (list (pair str YVal))))
-    -> (values (map str YVal) (list (pair str YVal)))
-    (if (null kvs) (values seen acc)
-      (let* ((kv (car kvs)) (k (car kv)))
-        (if (has seen k) (fold-merge-entries (cdr kvs) seen acc)
-          (fold-merge-entries (cdr kvs) (put seen k (cdr kv)) (cons kv acc))))))
-
-  ;; Collects all non-overridden merged entries in precedence order as a forward list.
-  (def- fold-all-merges ((maps (list (list (pair str YVal)))) (seen (map str YVal)) (acc (list (pair str YVal)))) -> (list (pair str YVal))
-    (if (null maps) (reverse acc) (bind (seen1 acc1) (fold-merge-entries (car maps) seen acc) (fold-all-merges (cdr maps) seen1 acc1))))
 
   ;; Worklist item for O(1)-stack YVal metrics computation under Wasm32 --wasm-no-tail-call.
   (data MWork (MSeq (xs (list YVal)) (d i64)) (MMap (kvs (list (pair str YVal))) (d i64)))
@@ -429,27 +386,43 @@
   (def- map-metrics ((kvs (list (pair str YVal))) (sz i64) (mh i64) (nb i64)) -> (values i64 i64 i64)
     (metrics-loop (list (MMap kvs 1)) sz (fx+ mh 1) nb))
 
-  ;; Finalizes a mapping node in O(N), skipping yval-metrics unless an enclosing anchor needs exact subtree stats.
+  ;; Converts reversed AnchorEntry pairs into forward (pair str YVal) pairs in O(|xs|).
+  (def- km-rev->fwd ((xs (list (pair str AnchorEntry))) (acc (list (pair str YVal)))) -> (list (pair str YVal))
+    (if (null xs) acc (let ((kv (car xs))) (km-rev->fwd (cdr xs) (cons (cons (car kv) (anchorentry-val (cdr kv))) acc)))))
+  ;; Computes exact max child height over small tracked list km-rev (len <= 16).
+  (def- km-rev-max-h ((xs (list (pair str AnchorEntry))) (acc i64)) -> i64
+    (if (null xs) acc (let ((h (anchorentry-height (cdr (car xs))))) (km-rev-max-h (cdr xs) (if (fx> h acc) h acc)))))
+  ;; Computes exact max child height over HAMT-tracked mapping keys (rev-kvs, kmeta) in O(K) direct keys.
+  (def- kmeta-max-h ((kvs-rev (list (pair str YVal))) (km (map str AnchorEntry)) (acc i64)) -> i64
+    (if (null kvs-rev) acc (let ((h (anchorentry-height (get km (car (car kvs-rev)))))) (kmeta-max-h (cdr kvs-rev) km (if (fx> h acc) h acc)))))
+  ;; Materializes forward (pair str YVal) entries in first-seen key order from rev-kvs and kmeta.
+  (def- materialize-from-kmeta ((kvs-rev (list (pair str YVal))) (km (map str AnchorEntry)) (acc (list (pair str YVal)))) -> (list (pair str YVal))
+    (if (null kvs-rev) acc (let ((k (car (car kvs-rev)))) (materialize-from-kmeta (cdr kvs-rev) km (cons (cons k (anchorentry-val (get km k))) acc)))))
+
+  ;; Finalizes a mapping node in O(K) direct keys; anchored duplicate-key metrics stay exact with zero DAG re-walks.
   (def- finish-map-node ((st YSt) (vals (? (map str YVal))) (rev-kvs (list (pair str YVal)))
                          (merges-rev (list (list (pair str YVal)))) (had-dup? bool)
-                         (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((explicit-fwd (if (and had-dup? (not (null vals))) (materialize-from-map rev-kvs vals nil) (reverse rev-kvs)))
-          (anchored? (fx> (len (lex/panc-active (lex/ystate-anc st))) 0)))
+                         (sz i64) (mh i64) (nb i64) (mh-dirty? bool)
+                         (km-rev (list (pair str AnchorEntry))) (kmeta (? (map str AnchorEntry)))) -> (values (? YVal) str i64 i64 i64 YSt)
+    (let* ((explicit-fwd
+             (cond ((not (null kmeta)) (if had-dup? (materialize-from-kmeta rev-kvs kmeta nil) (reverse rev-kvs)))
+                   ((not (null km-rev)) (km-rev->fwd km-rev nil))
+                   ((and had-dup? (not (null vals))) (codec/materialize-from-map rev-kvs vals nil))
+                   (t (reverse rev-kvs))))
+           (mh-eff (cond ((not mh-dirty?) mh) ((not (null kmeta)) (kmeta-max-h rev-kvs kmeta 0)) (t (km-rev-max-h km-rev 0))))
+           (anchored? (fx> (len (lex/panc-active (lex/ystate-anc st))) 0)))
       (if (null merges-rev)
-        (let ((mval (YMap explicit-fwd)))
-          (if (and had-dup? anchored?)
-            (bind (msz mh1 mnb) (yval-metrics mval) (values mval "" msz mh1 mnb st))
-            (values mval "" sz (fx+ mh 1) nb st)))
-        (let* ((vmap (if (null vals) (kvs->map rev-kvs (map)) vals))
-               (merged-fwd (fold-all-merges (reverse merges-rev) vmap nil))
+        (values (YMap explicit-fwd) "" sz (fx+ mh-eff 1) nb st)
+        (let* ((merged-fwd
+                 (cond ((not (null kmeta)) (codec/fold-all-merges (reverse merges-rev) kmeta (make-anchorentry (YNull) 0 0 0) nil))
+                       ((not (null vals)) (codec/fold-all-merges (reverse merges-rev) vals (YNull) nil))
+                       (t (codec/fold-all-merges (reverse merges-rev) (codec/kvs->map explicit-fwd (map)) (YNull) nil))))
                (mval (YMap (append explicit-fwd merged-fwd))))
-          (cond
-            ((not anchored?) (values mval "" sz (fx+ mh 1) nb st))
-            (had-dup? (bind (msz mh1 mnb) (yval-metrics mval) (values mval "" msz mh1 mnb st)))
-            ((null merged-fwd) (values mval "" sz (fx+ mh 1) nb st))
-            (t (bind (msz mh1 mnb) (map-metrics merged-fwd 0 0 0)
-                 (let ((h0 (fx+ mh 1)))
-                   (values mval "" (fx+ sz msz) (if (fx> mh1 h0) mh1 h0) (fx+ nb mnb) st)))))))))
+          (if (or (not anchored?) (null merged-fwd))
+            (values mval "" sz (fx+ mh-eff 1) nb st)
+            (bind (msz mh1 mnb) (map-metrics merged-fwd 0 0 0)
+              (let ((h0 (fx+ mh-eff 1)))
+                (values mval "" (fx+ sz msz) (if (fx> mh1 h0) mh1 h0) (fx+ nb mnb) st))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Alias resolution with O(1) cycle detection and Billion-Laughs budget check
@@ -499,10 +472,11 @@
   ;; Mapping entry accumulator bundled into one struct for O(1)-stack continuation frames.
   (struct MAcc (cnt i64) (vals (? (map str YVal))) (rev-kvs (list (pair str YVal)))
                (merges-rev (list (list (pair str YVal)))) (saw-merge? bool) (had-dup? bool)
-               (sz i64) (mh i64) (nb i64))
+               (sz i64) (mh i64) (nb i64) (mh-dirty? bool)
+               (km-rev (list (pair str AnchorEntry))) (kmeta (? (map str AnchorEntry))))
 
   ;; Fresh empty mapping accumulator (counting the mapping node itself as sz=1).
-  (def- macc-empty () -> MAcc (make-macc 0 nil nil nil nil nil 1 0 0))
+  (def- macc-empty () -> MAcc (make-macc 0 nil nil nil nil nil 1 0 0 nil nil nil))
 
   ;; Explicit heap continuation frames eliminating mutual recursion across all YAML nesting depths.
   (data PFrame
@@ -550,7 +524,7 @@
     (if is-merge?
       (match (extract-merge-maps val)
         ((res/Err msg) (values nil msg 0 0 0 st))
-        ((res/Ok mlist) (finish-map-node st nil nil (rev-prepend mlist nil) nil 1 0 0)))
+        ((res/Ok mlist) (finish-map-node st nil nil (codec/rev-prepend mlist nil) nil 1 0 0 nil nil nil)))
       (values (YMap (list (cons k val))) "" (fx+ 1 vsz) (fx+ 1 vh) (fx+ (len k) vb) st)))
 
   ;; Inserts one key-value pair into small-list / HAMT mapping state, returning (values err cnt vals rev-kvs had-dup?).
@@ -558,42 +532,72 @@
                           (had-dup? bool) (kstr str) (val YVal))
     -> (values str i64 (? (map str YVal)) (list (pair str YVal)) bool)
     (if (null vals)
-      (let ((dup? (kvs-has? rev-kvs kstr)))
+      (let ((dup? (not (null (codec/kvs-find rev-kvs kstr)))))
         (cond
           ((and dup? rej-dup) (values (cat "yaml: duplicate mapping key: " (lex/err-snippet kstr)) cnt vals rev-kvs had-dup?))
-          (dup? (values "" cnt nil (kvs-replace rev-kvs kstr val) t))
+          (dup? (values "" cnt nil (codec/kvs-replace rev-kvs kstr val) t))
           ((fx< cnt 16) (values "" (fx+ cnt 1) nil (cons (cons kstr val) rev-kvs) had-dup?))
           (t (let ((rev1 (cons (cons kstr val) rev-kvs)))
-               (values "" (fx+ cnt 1) (put (kvs->map rev-kvs (map)) kstr val) rev1 had-dup?)))))
+               (values "" (fx+ cnt 1) (put (codec/kvs->map rev-kvs (map)) kstr val) rev1 had-dup?)))))
       (let ((dup? (has vals kstr)))
         (cond
           ((and dup? rej-dup) (values (cat "yaml: duplicate mapping key: " (lex/err-snippet kstr)) cnt vals rev-kvs had-dup?))
           (dup? (values "" cnt (put vals kstr val) rev-kvs t))
           (t (values "" (fx+ cnt 1) (put vals kstr val) (cons (cons kstr val) rev-kvs) had-dup?))))))
 
-  ;; Commits one mapping entry into MAcc (handling merge keys and duplicate checks), returning (values err next-ma).
-  (def- commit-macc ((rej-dup bool) (ma MAcc) (kstr str) (is-merge? bool) (val YVal)
+  ;; Updates tracked (sz, mh, nb, mh-dirty?) on key insert or overwrite in O(1) without copying a height table.
+  (def- dup-metric-step ((old (? AnchorEntry)) (kstr str) (vsz i64) (vh i64) (vb i64)
+                         (sz i64) (mh i64) (nb i64) (mh-dirty? bool)) -> (values i64 i64 i64 bool)
+    (let ((mh1 (if (fx> vh mh) vh mh)))
+      (if (null old)
+        (values (fx+ sz vsz) mh1 (fx+ nb (fx+ (len kstr) vb)) (if (fx>= vh mh) nil mh-dirty?))
+        (values (fx+ (fx- sz (anchorentry-size old)) vsz) mh1 (fx+ (fx- nb (anchorentry-bytes old)) vb)
+                (if (fx>= vh mh) nil (or mh-dirty? (fx= (anchorentry-height old) mh)))))))
+
+  ;; Commits one entry into an anchored duplicate-allowing mapping via one small-list/HAMT structure and lazy dirty height.
+  (def- commit-tracked-entry ((cnt i64) (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
+                              (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64) (mh-dirty? bool)
+                              (km-rev (list (pair str AnchorEntry))) (kmeta (? (map str AnchorEntry)))
+                              (kstr str) (val YVal) (vsz i64) (vh i64) (vb i64)) -> MAcc
+    (let* ((ent (make-anchorentry val vsz vh vb))
+           (old (cond ((null kmeta) (codec/kvs-find km-rev kstr)) ((has kmeta kstr) (get kmeta kstr)) (t nil))))
+      (bind (sz1 mh1 nb1 d1) (dup-metric-step old kstr vsz vh vb sz mh nb mh-dirty?)
+        (cond
+          ((and (null kmeta) (not (null old))) (make-macc cnt nil nil merges-rev saw-merge? t sz1 mh1 nb1 d1 (codec/kvs-replace km-rev kstr ent) nil))
+          ((and (null kmeta) (fx< cnt 16)) (make-macc (fx+ cnt 1) nil nil merges-rev saw-merge? had-dup? sz1 mh1 nb1 d1 (cons (cons kstr ent) km-rev) nil))
+          ((null kmeta) (make-macc (fx+ cnt 1) nil (cons (cons kstr val) (reverse (km-rev->fwd km-rev nil))) merges-rev saw-merge? had-dup?
+                                   sz1 mh1 nb1 d1 nil (put (codec/kvs->map km-rev (map)) kstr ent)))
+          ((not (null old)) (make-macc cnt nil rev-kvs merges-rev saw-merge? t sz1 mh1 nb1 d1 nil (put kmeta kstr ent)))
+          (t (make-macc (fx+ cnt 1) nil (cons (cons kstr val) rev-kvs) merges-rev saw-merge? had-dup? sz1 mh1 nb1 d1 nil (put kmeta kstr ent)))))))
+
+  ;; Commits one mapping entry into MAcc (handling merge keys, duplicate checks, and O(1) anchored metrics).
+  (def- commit-macc ((ctx Ctx) (st YSt) (ma MAcc) (kstr str) (is-merge? bool) (val YVal)
                      (vsz i64) (vh i64) (vb i64)) -> (values str MAcc)
-    (let ((cnt (macc-cnt ma)) (vals (macc-vals ma)) (rev-kvs (macc-rev-kvs ma))
+    (let ((rej-dup (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)))
+          (cnt (macc-cnt ma)) (vals (macc-vals ma)) (rev-kvs (macc-rev-kvs ma))
           (merges-rev (macc-merges-rev ma)) (saw-merge? (macc-saw-merge? ma)) (had-dup? (macc-had-dup? ma))
-          (sz (macc-sz ma)) (mh (macc-mh ma)) (nb (macc-nb ma)))
+          (sz (macc-sz ma)) (mh (macc-mh ma)) (nb (macc-nb ma)) (mh-dirty? (macc-mh-dirty? ma))
+          (km-rev (macc-km-rev ma)) (kmeta (macc-kmeta ma)))
       (cond
         ((and is-merge? saw-merge? rej-dup) (values "yaml: duplicate mapping key: <<" ma))
         (is-merge?
          (match (extract-merge-maps val)
            ((res/Err msg) (values msg ma))
-           ((res/Ok mlist) (values "" (make-macc cnt vals rev-kvs (rev-prepend mlist merges-rev) t had-dup? sz mh nb)))))
+           ((res/Ok mlist)
+            (values "" (make-macc cnt vals rev-kvs (codec/rev-prepend mlist merges-rev) t had-dup? sz mh nb mh-dirty? km-rev kmeta)))))
+        ((and (not rej-dup) (fx> (len (lex/panc-active (lex/ystate-anc st))) 0))
+         (values "" (commit-tracked-entry cnt rev-kvs merges-rev saw-merge? had-dup? sz mh nb mh-dirty? km-rev kmeta kstr val vsz vh vb)))
         (t
          (bind (derr cnt1 vals1 rev1 hd1) (map-insert-entry rej-dup cnt vals rev-kvs had-dup? kstr val)
            (if (fx> (len derr) 0) (values derr ma)
              (values "" (make-macc cnt1 vals1 rev1 merges-rev saw-merge? hd1
-                                   (fx+ sz vsz) (if (fx> vh mh) vh mh) (fx+ nb (fx+ (len kstr) vb))))))))))
+                                   (fx+ sz vsz) (if (fx> vh mh) vh mh) (fx+ nb (fx+ (len kstr) vb)) nil nil nil))))))))
 
   ;; Finalizes a mapping accumulator through finish-map-node into a trampoline task.
   (def- finish-macc-task ((st YSt) (ma MAcc) (frames (list PFrame))) -> (values PTask YSt (list PFrame))
     (bind (v err sz h nb st1)
-          (finish-map-node st (macc-vals ma) (macc-rev-kvs ma) (macc-merges-rev ma)
-                           (macc-had-dup? ma) (macc-sz ma) (macc-mh ma) (macc-nb ma))
+          (finish-map-node st (macc-vals ma) (macc-rev-kvs ma) (macc-merges-rev ma) (macc-had-dup? ma)
+                           (macc-sz ma) (macc-mh ma) (macc-nb ma) (macc-mh-dirty? ma) (macc-km-rev ma) (macc-kmeta ma))
       (leaf-task v err sz h nb st1 frames)))
 
   ;; Starts a flow sequence or flow mapping at (p, ls) with depth and node-count checks.
@@ -687,7 +691,7 @@
           ((and (fx< p2 n) (or (fx= (byte s p2) 44) (fx= (byte s p2) 125)))
            (bind (st3 cerr) (charge-node ctx st p2 ls2)
              (if (null st3) (values (TFail cerr) st frames)
-               (bind (merr ma1) (commit-macc (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)) ma kstr is-merge? (YNull) 1 0 0)
+               (bind (merr ma1) (commit-macc ctx st3 ma kstr is-merge? (YNull) 1 0 0)
                  (cond
                    ((fx> (len merr) 0) (values (TFail merr) st3 frames))
                    ((fx= (byte s p2) 125) (finish-macc-task (st-move st3 (fx+ p2 1) ls2) ma1 frames))
@@ -800,7 +804,7 @@
                  (t
                   (bind (st2 cerr) (charge-node ctx st np nls)
                     (if (null st2) (values (TFail cerr) st frames)
-                      (bind (merr ma1) (commit-macc (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)) ma kstr is-merge? (YNull) 1 0 0)
+                      (bind (merr ma1) (commit-macc ctx st2 ma kstr is-merge? (YNull) 1 0 0)
                         (if (fx> (len merr) 0) (values (TFail merr) st2 frames) (values (TBlockMapNext map-indent depth ma1) st2 frames)))))))))))
         ((and explicit? had-tab? (tab-coll-at? s p1 n))
          (values (TFail "yaml: tab character not allowed in block collection indentation") st frames))
@@ -1012,7 +1016,7 @@
                         (values nil -1 rn en eb0 anc ch)
                         (bind (mv mls rn1 en1 eb1 anc1 ch1)
                               (fast-block-map-loop cfg nc (fx+ depth 1) nls (fx+ rn 1) (fx+ en 1) eb0 anc-in ch nil 0 nil 0 0)
-                          (if (null mv) (values nil -1 rn1 en1 eb1 anc1 ch1)
+                          (if (or (null mv) (and (fx> (len (lex/panc-active anc)) 2) (fx> (fx- en1 en) 256))) (values nil -1 rn1 en1 eb1 anc1 ch1)
                             (bind (msz mh mnb) (yval-metrics mv)
                               (let ((anc2 (lex/make-panc (lex/panc-count anc1)
                                                          (put (lex/panc-anchors anc1) aname (make-anchorentry mv msz mh mnb))
@@ -1369,7 +1373,7 @@
         ((PFFlowMapVal depth kstr is-merge? ma)
          (bind (w4err p4 ls4) (lex/skip-flow-ws s (lex/ystate-pos st) (lex/ystate-ls st) n no-cr)
            (if (fx> (len w4err) 0) (values (TFail w4err) st rest)
-             (bind (merr ma1) (commit-macc (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)) ma kstr is-merge? v sz h nb)
+             (bind (merr ma1) (commit-macc ctx st ma kstr is-merge? v sz h nb)
                (cond
                  ((fx> (len merr) 0) (values (TFail merr) st rest))
                  ((fx>= p4 n) (values (TFail "yaml: unterminated flow mapping") st rest))
@@ -1389,11 +1393,11 @@
                     (start-block-map-value ctx st (fx+ p2 1) ls2 map-indent t depth kstr is-merge? ma rest))
                    (t (bind (st3 cerr) (charge-node ctx st p2 ls2)
                         (if (null st3) (values (TFail cerr) st rest)
-                          (bind (merr ma1) (commit-macc (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)) ma kstr is-merge? (YNull) 1 0 0)
+                          (bind (merr ma1) (commit-macc ctx st3 ma kstr is-merge? (YNull) 1 0 0)
                             (if (fx> (len merr) 0) (values (TFail merr) st3 rest)
                               (values (TBlockMapNext map-indent depth ma1) st3 rest))))))))))))
         ((PFBlockMapVal map-indent depth kstr is-merge? ma)
-         (bind (merr ma1) (commit-macc (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)) ma kstr is-merge? v sz h nb)
+         (bind (merr ma1) (commit-macc ctx st ma kstr is-merge? v sz h nb)
            (if (fx> (len merr) 0) (values (TFail merr) st rest)
              (values (TBlockMapNext map-indent depth ma1) st rest)))))))
 
@@ -1591,10 +1595,10 @@
                      (st1 (if (null tail) rest (cons (EFSeq tail col depth) rest)))
                      ((s1 !strbuf) (codec/push-spaces-loop sb col)))
                 (cond
+                  ((and (fx>= depth 128) (or (yseq-p item) (ymap-p item))) (sb-sem-err s1))
                   ((inline-val? item)
                    (let (((s2 !strbuf) (emit-inline-nl! item (strbuf-push-str! s1 "- ") max-b)))
                      (if (fx<= (strbuf-len s2) 1) s2 (emit-block-loop st1 step s2 max-b))))
-                  ((fx>= depth 128) (sb-sem-err s1))
                   (t (emit-block-loop (push-emit-child item (fx+ col step) depth st1) step
                                       (strbuf-push-str! s1 "-\n") max-b)))))))
           ((EFMap head kvs cnt seen col depth)
@@ -1612,10 +1616,10 @@
                             (st1 (if (null tail) rest (cons (EFMap head tail (fx+ cnt 1) seen1 col depth) rest))))
                        (cond
                          ((fx>= (strbuf-len s1) max-b) (sb-cap-err s1))
+                         ((and (fx>= depth 128) (or (yseq-p v) (ymap-p v))) (sb-sem-err s1))
                          ((inline-val? v)
                           (let (((s2 !strbuf) (emit-inline-nl! v (strbuf-push-byte! s1 32) max-b)))
                             (if (fx<= (strbuf-len s2) 1) s2 (emit-block-loop st1 step s2 max-b))))
-                         ((fx>= depth 128) (sb-sem-err s1))
                          (t (emit-block-loop (push-emit-child v (fx+ col step) depth st1) step
                                              (strbuf-push-byte! s1 10) max-b))))))))))))))
 
@@ -1667,13 +1671,11 @@
                     (json? "yaml: invalid UTF-8 string for JSON")
                     (t "yaml: cannot emit invalid UTF-8 string")))
              ((YSeq items)
-              (cond ((and (not json?) (null items)) (diagnose-loop rest json?))
-                    ((fx>= depth 128) (if json? "yaml: nesting depth exceeds 128 for JSON" "yaml: maximum nesting depth exceeded on emit"))
+              (cond ((fx>= depth 128) (if json? "yaml: nesting depth exceeds 128 for JSON" "yaml: maximum nesting depth exceeded on emit"))
                     ((null items) (diagnose-loop rest json?))
                     (t (diagnose-loop (cons (DFSeq items (fx+ depth 1)) rest) json?))))
              ((YMap kvs)
-              (cond ((and (not json?) (null kvs)) (diagnose-loop rest json?))
-                    ((fx>= depth 128) (if json? "yaml: nesting depth exceeds 128 for JSON" "yaml: maximum nesting depth exceeded on emit"))
+              (cond ((fx>= depth 128) (if json? "yaml: nesting depth exceeds 128 for JSON" "yaml: maximum nesting depth exceeded on emit"))
                     ((null kvs) (diagnose-loop rest json?))
                     (t (diagnose-loop (cons (DFMap kvs (map) (fx+ depth 1)) rest) json?))))
              (_ (diagnose-loop rest json?))))))))
@@ -1826,7 +1828,7 @@
            ((TJSeq items cnt acc)
             (let ((cnt1 (fx+ cnt 1)) (acc1 (cons jv acc)))
               (if (null items)
-                (to-json-loop 1 val (erase-val (fill-rev-vec (cdr acc1) (vec-make cnt1 (car acc1)) (fx- cnt1 2))) (fx- depth 1) nodes rest)
+                (to-json-loop 1 val (erase-val (codec/fill-rev-vec (cdr acc1) (vec-make cnt1 (car acc1)) (fx- cnt1 2))) (fx- depth 1) nodes rest)
                 (to-json-loop 0 (car items) jv depth nodes (cons (TJSeq (cdr items) cnt1 acc1) rest)))))
            ((TJMap kvs cur-k m)
             (let ((m1 (put m cur-k jv)))
