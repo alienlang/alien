@@ -7,6 +7,7 @@
   (export
     otel-u64-to-udec otel-u64-to-sdec
     otel-json-encode-trace-request otel-json-encode-trace-request-ex
+    otel-json-encode-span otel-json-trace-env-parts
     otel-json-encode-metrics-request otel-json-encode-metrics-request-ex
     otel-json-encode-logs-request otel-json-encode-logs-request-ex)
 
@@ -217,6 +218,23 @@
   (def otel-json-encode-trace-request ((res pw/OtelResource) (sc pw/OtelScope)
                                        (spans (vec pw/OtelRawSpan)) (schema-url str)) -> str
     (otel-json-encode-trace-request-ex res sc spans schema-url schema-url))
+
+  ;; Encode one OtelRawSpan as a standalone RFC 8259 JSON Span object for O(N) greedy sub-batch packing.
+  (def otel-json-encode-span ((sp pw/OtelRawSpan)) -> str
+    (strbuf-to-str (push-span (strbuf-new 128) sp)))
+
+  ;; Pre-encode JSON ExportTraceServiceRequest (prefix . suffix) around the spans array in O(1) per batch.
+  (def otel-json-trace-env-parts ((res pw/OtelResource) (sc pw/OtelScope) (schema-url str)) -> (pair str str)
+    (let* (((p0 !strbuf) (strbuf-new 128))
+           ((p1 !strbuf) (push-resource (strbuf-push-str! p0 "{\"resourceSpans\":[{\"resource\":") res))
+           ((p2 !strbuf) (push-scope (strbuf-push-str! p1 ",\"scopeSpans\":[{\"scope\":") sc))
+           (pref (strbuf-to-str (strbuf-push-str! p2 ",\"spans\":[")))
+           ((q0 !strbuf) (strbuf-push-byte! (strbuf-new 64) 93))
+           ((q1 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! q0 ",\"schemaUrl\":") schema-url) q0))
+           ((q2 !strbuf) (strbuf-push-str! q1 "}]"))
+           ((q3 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! q2 ",\"schemaUrl\":") schema-url) q2))
+           (suff (strbuf-to-str (strbuf-push-str! q3 "}]}"))))
+      (cons pref suff)))
 
   ;; Push a JSON array of unsigned 64-bit decimal strings into sb.
   (def- push-u64-str-arr ((sb !strbuf) (xs (vec pw/OtelU64)) (i i64) (n i64)) -> !strbuf
