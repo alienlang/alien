@@ -1976,7 +1976,7 @@
       ((285 286)
         (let* ((d (xa-chk-reg16 (nth 1 ins) "sh32-ri"))
                (c0 (nth 2 ins))
-               (c (if (and (numberp c0) (not (f64p c0)) (fx>= c0 1) (fx<= c0 31)) c0 (error "sh32-ri: shift count out of 1..31")))
+               (c (if (and (fixnump c0) (fx>= c0 1) (fx<= c0 31)) c0 (error "sh32-ri: shift count out of 1..31")))
                (hi (xa-reg-hi d))
                (mrm (xa-modrm 3 (if (fx= op 285) 4 5) (xa-reg-lo d))))
           (cond
@@ -2407,15 +2407,15 @@
            (let ((nx (car r1)))
              (and (pairp nx) (fx= (car nx) 11) (fx= (nth 1 ins) (nth 1 nx))
                   (let ((tag (nth 2 nx)))
-                    (and (numberp tag) (not (f64p tag)) (fx>= tag 1) (fx<= tag 6)))
+                    (and (fixnump tag) (fx>= tag 1) (fx<= tag 6)))
                   (xa-stream-static-tag-lbl-p (nth 2 ins))
                   (xa-stream-flags-dead-p (cdr r1) 16 rk)))))))
 ;; True when `(31 dst imm)` (`and r64, imm`) encodes identically as shorter 32-bit zero-extending `and r32, imm32`
 ;; (`128 <= imm <= 2147483647` keeps all 64 result bits and CF/OF/SF/ZF/PF bit-identical while dropping REX.W).
 (def xa-stream-and32-ri-p (ins)
   (let ((d (nth 1 ins)) (imm (nth 2 ins)))
-    (and (numberp d) (fx>= d 0) (fx< d 8) (not (fx= d 4)) (not (fx= d 5))
-         (numberp imm) (not (f64p imm)) (fx>= imm 128) (fx<= imm 2147483647))))
+    (and (fixnump d) (fx>= d 0) (fx< d 8) (not (fx= d 4)) (not (fx= d 5))
+         (fixnump imm) (fx>= imm 128) (fx<= imm 2147483647))))
 ;; Zero-alloc O(I) presence check: true when `xs` has a `(16 11 ...)` (`mov r11, [rip + lbl]`) and all ops are numeric.
 (def- xa-stream-has-16-11-p (xs hit)
   (if (null xs)

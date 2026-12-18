@@ -308,7 +308,7 @@
 ;; Mark the `r12`/`r13` save slots a `push-i` no-heap-regs header `0x5A5A5A00 | (q12 << 4) | q13` declares: on an error
 ;; trap rt_restore_heap_regs reloads `r12`/`r13` from them, so their saves stay live after the epilogue reload is folded.
 (def- xa-be-x64-dss-nhr-mark (h used-m)
-  (if (and (numberp h) (fx= (fxand h -256) 1515870720))
+  (if (and (fixnump h) (fx= (fxand h -256) 1515870720))
     (xa-be-x64-dss-nhr-q (fxand h 15) (xa-be-x64-dss-nhr-q (fxand (fxshr h 4) 15) used-m))
     used-m))
 
@@ -2341,7 +2341,7 @@
         (cond
           ((and (fx= (car o0) 34) (fx= (nth 1 o0) r) (equal (nth 2 o0) 3)
                 (or (fx= (car o1) 11) (fx= (car o1) 12)) (fx= (nth 1 o1) r)
-                (numberp (nth 2 o1)) (fx= (fxand (nth 2 o1) 7) 0)
+                (fixnump (nth 2 o1)) (fx= (fxand (nth 2 o1) 7) 0)
                 (fx= (car o2) 36) (fx= (nth 1 o2) r) (equal (nth 2 o2) 3)
                 (fx= (fxand l2 65536) 0))
            (let* ((k (fxshr (nth 2 o1) 3))
@@ -2351,7 +2351,7 @@
              (list rem (nth 0 res) (nth 1 res) (nth 2 res))))
           ((and (fx= (car o0) 34) (fx= (nth 1 o0) r) (equal (nth 2 o0) 3)
                 (fx= (car o1) 14) (fx= (nth 2 o1) r) (not (fx= (nth 1 o1) 4)) (not (fx= (nth 1 o1) 5))
-                (numberp (nth 3 o1)) (fx= (fxand (nth 3 o1) 7) 0)
+                (fixnump (nth 3 o1)) (fx= (fxand (nth 3 o1) 7) 0)
                 (or (fx= (nth 1 o1) r) (fx= (fxand l1 (fxshl 1 r)) 0))
                 (fx= (car o2) 36) (fx= (nth 1 o2) (nth 1 o1)) (equal (nth 2 o2) 3)
                 (fx= (fxand l2 65536) 0))
@@ -2367,7 +2367,7 @@
                   (and (fx= (car o1) 34) (fx= (nth 1 o1) s) (equal (nth 2 o1) 3)
                        (fx= (car o2) 14) (fx= (nth 2 o2) s) (not (fx= (nth 1 o2) s)) (not (fx= (nth 1 o2) r))
                        (not (fx= (nth 1 o2) 4)) (not (fx= (nth 1 o2) 5))
-                       (numberp (nth 3 o2)) (fx= (fxand (nth 3 o2) 7) 0)
+                       (fixnump (nth 3 o2)) (fx= (fxand (nth 3 o2) 7) 0)
                        (fx= (car o3) 36) (fx= (nth 1 o3) (nth 1 o2)) (equal (nth 2 o3) 3)
                        (fx= (fxand l3 65536) 0))))
            (let* ((d (nth 1 o2)) (k (fxshr (nth 3 o2) 3)) (l3 (nth 3 out-lives))
@@ -2408,7 +2408,7 @@
 ;; cascading once on the newly produced `(shl d k)` so 4-way bit-packed trees collapse to a single trailing shift.
 (def- xa-be-x64-lv-fold-shl-dist (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((r1 (nth 1 ins)) (k (nth 2 ins)))
-    (if (or (not (numberp k)) (fx< k 1) (fx> k 63) (fx= r1 4) (fx= r1 5))
+    (if (or (not (fixnump k)) (fx< k 1) (fx> k 63) (fx= r1 4) (fx= r1 5))
       nil
       (let ((hit (xa-be-x64-lv-shl-dist-scan r1 k (fxshl 1 r1) out out-lives 12 nil)))
         (if (null hit)
@@ -2803,7 +2803,7 @@
        (let ((d (nth 1 ins))) (if (xa-be-x64-lr-gpr-p d) (list (fxshl 1 d) (fxshl 1 d) (not (fx= op 62)) nil nil t) nil)))
       ((34 35 36 183)
        (let ((d (nth 1 ins)) (k (nth 2 ins)))
-         (if (and (xa-be-x64-lr-gpr-p d) (numberp k))
+         (if (and (xa-be-x64-lr-gpr-p d) (fixnump k))
            (list (fxshl 1 d) (fxshl 1 d) (not (fx= (fxand k 63) 0)) nil nil t) nil)))
       ((23 24 25 26 27 37)
        (let ((d (nth 1 ins)) (s (nth 2 ins)))

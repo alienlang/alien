@@ -693,7 +693,7 @@
     (xa-be-wasm-mput "has-ext-bytes" t) (xa-be-wasm-mput "has-mut-bytes" t)))
 ;; Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
 (def- xa-be-wasm-caps-alloc-hdr (op-h m)
-  (if (not (eq (xa-air-v-op-tag op-h) 'imm-i))
+  (if (not (and (eq (xa-air-v-op-tag op-h) 'imm-i) (fixnump (xa-air-v-op-arg1 op-h))))
     (xa-be-wasm-caps-all-subtypes m)
     (let ((sub (fxand (xa-air-v-op-arg1 op-h) 248)))
       (cond
@@ -2021,7 +2021,7 @@
       (cond
         ((and (not (null dn)) (equal op "l.shl") (fx= (xa-list-len as) 2)
               (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
-              (numberp (xa-air-v-op-arg1 (nth 1 as)))
+              (fixnump (xa-air-v-op-arg1 (nth 1 as)))
               (fx>= (xa-air-v-op-arg1 (nth 1 as)) 4) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 16)
               (equal (get uc dn) 1))
          (xa-be-wasm-fold-mul2k1-insts insts (fx+ i 1) n
@@ -2415,8 +2415,12 @@
          (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
                 (v0 (if (eq (xa-air-v-op-tag a0) 'var) (get tcv (xa-air-v-op-arg1 a0)) nil))
                 (v1 (if (eq (xa-air-v-op-tag a1) 'var) (get tcv (xa-air-v-op-arg1 a1)) nil))
-                (k (cond ((and (not (null v0)) (eq (xa-air-v-op-tag a1) 'imm-i)) (fx+ v0 (xa-air-v-op-arg1 a1)))
-                         ((and (not (null v1)) (eq (xa-air-v-op-tag a0) 'imm-i)) (fx+ v1 (xa-air-v-op-arg1 a0)))
+                (k (cond ((and (not (null v0)) (eq (xa-air-v-op-tag a1) 'imm-i)
+                               (fixnump (xa-air-v-op-arg1 a1)) (fx>= (xa-air-v-op-arg1 a1) -4096) (fx<= (xa-air-v-op-arg1 a1) 4096))
+                          (fx+ v0 (xa-air-v-op-arg1 a1)))
+                         ((and (not (null v1)) (eq (xa-air-v-op-tag a0) 'imm-i)
+                               (fixnump (xa-air-v-op-arg1 a0)) (fx>= (xa-air-v-op-arg1 a0) -4096) (fx<= (xa-air-v-op-arg1 a0) 4096))
+                          (fx+ v1 (xa-air-v-op-arg1 a0)))
                          (t -1))))
            (if (and (fx>= k 0) (fx<= k 4096))
              (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n (put tcv dn k))
@@ -2426,8 +2430,8 @@
                 (bop (if (pairp rem) (nth 0 rem) nil))
                 (oop (if (and (pairp rem) (pairp (cdr rem))) (nth 1 rem) nil))
                 (bv (if (and (not (null bop)) (eq (xa-air-v-op-tag bop) 'var)) (get tcv (xa-air-v-op-arg1 bop)) nil))
-                (ov (if (and (not (null oop)) (eq (xa-air-v-op-tag oop) 'imm-i)) (xa-air-v-op-arg1 oop) -1)))
-           (if (and (not (null bv)) (fx>= ov 0) (fx<= (fx+ (fx+ bv ov) 8) 4096))
+                (ov (if (and (not (null oop)) (eq (xa-air-v-op-tag oop) 'imm-i) (fixnump (xa-air-v-op-arg1 oop))) (xa-air-v-op-arg1 oop) -1)))
+           (if (and (not (null bv)) (fx>= ov 0) (fx<= ov 4096) (fx<= (fx+ (fx+ bv ov) 8) 4096))
              (xa-be-wasm-ctc-insts-ok insts (fx+ i 1) n tcv)
              nil)))
         ((and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))

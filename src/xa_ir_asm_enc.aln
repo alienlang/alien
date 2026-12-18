@@ -429,7 +429,7 @@
           (t (xa-enc-inst-raw-high ins vaddr lbls acc)))))
 ;; Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
 (def- xa-chk-u1 (n what)
-  (if (and (numberp n) (not (f64p n)) (or (fx= n 0) (fx= n 1)))
+  (if (and (fixnump n) (or (fx= n 0) (fx= n 1)))
     n
     (error (cat "Invalid 0..1 lane immediate in " what ": " (str n)))))
 ;; Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278.
@@ -461,7 +461,7 @@
       (265 (let ((ib (xa-chk-u8 (nth 3 ins) "vprolq")) (b1 (fxor 209 (fxshl (fx- 1 (xa-reg-hi s)) 5))))
              (cons (xa-pk1 ib) (cons (xa-pk6 98 b1 (fxor 133 (fxshl (fx- 15 d) 3)) 40 114 (xa-modrm 3 1 (xa-reg-lo s))) acc))))
       (270 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vcmppd")) (ib (nth 4 ins)))
-             (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+             (if (and (fixnump ib) (fx>= ib 0) (fx<= ib 31))
                (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 1) 194 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)
                (error (cat "vcmppd: predicate imm8 out of range 0..31: " (str ib))))))
       ((271 272) (xa-enc-vex-yy-pp-raw 1 (if (fx= op 271) 0 1) 80 d s acc))
@@ -490,7 +490,7 @@
       (259 (xa-cat5 "  vmovq " (xa-xmm-name d) ", " (xa-reg-name s) "\n"))
       (260 (xa-cat5 "  vmovq " (xa-reg-name d) ", " (xa-xmm-name s) "\n"))
       (270 (let ((ib (nth 4 ins)))
-             (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+             (if (and (fixnump ib) (fx>= ib 0) (fx<= ib 31))
                (xa-cat5 "  vcmppd " (xa-ymm-name d) ", " (xa-ymm-name s) (xa-cat5 ", " (xa-ymm-name (xa-chk-reg16 (nth 3 ins) "vcmppd")) ", " (str ib) "\n"))
                (error (cat "vcmppd: predicate imm8 out of range 0..31: " (str ib))))))
       ((271 272) (xa-cat5 (if (fx= op 271) "  vmovmskps " "  vmovmskpd ") (xa-reg32-name d) ", " (xa-ymm-name s) "\n"))

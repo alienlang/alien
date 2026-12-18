@@ -832,7 +832,7 @@
   (let ((op (car ins)))
     (cond
       ((and (fx= op 28) (fx= (nth 1 ins) (nth 2 ins))) (nth 1 ins))
-      ((and (fx= op 10) (numberp (nth 2 ins)) (fx= (nth 2 ins) 0)) (nth 1 ins))
+      ((and (fx= op 10) (equal (nth 2 ins) 0)) (nth 1 ins))
       (t -1))))
 
 ;; True when `(xs, ls)` begins with `mov $imm, r11; bsf/bsr dst, src; cmove dst, r11` with `src/dst != r11` and `r11` dead after `cmove`.
@@ -891,7 +891,7 @@
        (case (car p)
          ((23 24 25 26 27 61) (fx= (nth 1 p) r))
          ((11 12 31 32 33) (and (fx= (nth 1 p) r) (numberp (nth 2 p)) (not (equal (nth 2 p) 0))))
-         ((34 35 36) (and (fx= (nth 1 p) r) (numberp (nth 2 p)) (not (fx= (fxand (nth 2 p) 63) 0))))
+         ((34 35 36) (and (fx= (nth 1 p) r) (fixnump (nth 2 p)) (not (fx= (fxand (nth 2 p) 63) 0))))
          (else nil))))
 
 ;; `shr t, 63` (after an optional `mov t, r`) right before `test t, t` whose jcc `o0` reads ZF only: when `t` is dead
@@ -985,7 +985,7 @@
                     (list rem (xa-be-x64-lv-step nins l0 lbl-to-bid live-in-m call-arity-m ret-mask)
                       (cons nins (cdr out)) (cons l0 (cdr out-lives)))))
                  ((and (fx= o0-op 34) (fx= (nth 1 o0) r) (not (fx= r 4)) (not (fx= r 5))
-                       (numberp (nth 2 o0)) (fx>= (nth 2 o0) 1) (fx<= (nth 2 o0) 3))
+                       (fixnump (nth 2 o0)) (fx>= (nth 2 o0) 1) (fx<= (nth 2 o0) 3))
                   (let* ((k (nth 2 o0))
                          (ch (xa-be-x64-lv-shl-cmp-chain r k (fx- (fxshl 1 k) 1) (cdr out) (cdr out-lives) lbl-to-bid live-in-m 8 nil)))
                     (if (null ch) nil
@@ -1681,11 +1681,11 @@
               (tin (xa-be-x64-lv-tgt-in (nth 2 o1) lbl-to-bid live-in-m))
               (tf (if (fx< tin 0) -1
                     (xa-be-x64-lv-pick-free-sc -1 (fxor l2 (fxor tin (fxor (fxshl 1 r) (fxshl 1 dst))))
-                      (if (and (numberp (nth 2 o0)) (fx>= (nth 2 o0) 0) (fx<= (nth 2 o0) 127))
+                      (if (and (fixnump (nth 2 o0)) (fx>= (nth 2 o0) 0) (fx<= (nth 2 o0) 127))
                         '(0 1 2 6 7 10 8 9) '(1 2 6 7 10 8 9))))))
          (if (fx< tf 0) nil
            (let* ((lop (if (and (fx< tf 8) (fx< r 8) (not (fx= tf 4)) (not (fx= tf 5)) (not (fx= disp 0))
-                                (numberp (nth 2 o0)) (fx>= (nth 2 o0) 0) (fx<= (nth 2 o0) 255))
+                                (fixnump (nth 2 o0)) (fx>= (nth 2 o0) 0) (fx<= (nth 2 o0) 255))
                          288 14))
                   (bseq (list o1 (list 13 tf (nth 2 o0)) (list lop tf r disp)))
                   (rev (if (fx= dst r) bseq (cons (list 1 dst r) bseq)))

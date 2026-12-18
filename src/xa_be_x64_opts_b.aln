@@ -2860,7 +2860,7 @@
 ;; preceding stack reload `(2 d 5 off)` in `acc` with `(2 tmp 5 off)`. Returns `(list rev-out new-acc rest)`.
 (def- xa-be-x64-pp-try-shl-lea (ins r1 acc lt-m)
   (let ((d (cadr ins)) (k (nth 2 ins)))
-    (if (or (null r1) (null (cdr r1)) (not (numberp k)) (fx< k 1) (fx> k 3) (fx= d 4) (fx= d 5))
+    (if (or (null r1) (null (cdr r1)) (not (fixnump k)) (fx< k 1) (fx> k 3) (fx= d 4) (fx= d 5))
       nil
       (let* ((ins1 (car r1)) (op1 (car ins1)))
         (if (not (or (and (fx= op1 11) (fx= (cadr ins1) d))

@@ -355,7 +355,7 @@
   (cond
     ((eq cur log0) t)
     ((null cur) nil)
-    ((and (numberp (car cur)) (not (f64p (car cur))) (fx>= (car cur) gid0))
+    ((and (fixnump (car cur)) (fx>= (car cur) gid0))
      (xa-gtyp-fold-rigid-ok-p (cdr cur) log0 gid0))
     (t nil)))
 

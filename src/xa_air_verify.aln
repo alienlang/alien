@@ -1671,7 +1671,7 @@
                errs
                (xa-air-v-push-err errs fn-name blk-name src (cat opstr " arg0 must be (sym C_NAME)"))))
          (nf-ok (and (not (null a1)) (eq (xa-air-v-op-tag a1) 'imm-i)
-                     (numberp (xa-air-v-op-arg1 a1)) (fx>= (xa-air-v-op-arg1 a1) 0)))
+                     (fixnump (xa-air-v-op-arg1 a1)) (fx>= (xa-air-v-op-arg1 a1) 0)))
          (nfixed (if nf-ok (xa-air-v-op-arg1 a1) 0))
          (e1 (if nf-ok
                e0

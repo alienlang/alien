@@ -2476,7 +2476,7 @@
 (def- xa-be-a64-w256-off16 (off valtbl insts-rev offm taken)
   (cond
     ((and (pairp off) (eq (xa-air-v-op-tag off) 'imm-i))
-     (list (list 'imm-i (fx+ (xa-air-v-op-arg1 off) 16)) insts-rev offm taken))
+     (list (list 'imm-i (+ (xa-air-v-op-arg1 off) 16)) insts-rev offm taken))
     ((has offm (str off)) (list (get offm (str off)) insts-rev offm taken))
     (t
      (let* ((nm (xa-air-opt-licm-fresh "a64w_o" "_" 0 valtbl taken))

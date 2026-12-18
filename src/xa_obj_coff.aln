@@ -2151,7 +2151,7 @@
       nil
       (let* ((s (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ei))))
              (di (get bdef (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args ei))))))
-        (if (and (fx>= s 0) (fx<= s 30) (not (null di)) (equal (str (xa-air-inst-op di)) "l.sub")
+        (if (and (fixnump s) (fx>= s 0) (fx<= s 30) (not (null di)) (equal (str (xa-air-inst-op di)) "l.sub")
                  (fx= (xa-list-len (xa-air-inst-args di)) 2)
                  (eq (xa-air-v-op-tag (nth 0 (xa-air-inst-args di))) 'imm-i)
                  (equal (nth 1 (xa-air-inst-args di)) (list 'var y)))

@@ -1770,7 +1770,7 @@
          ((lbl align8 align16) acc)
          ((u64 u64-lbl addr) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc 8)))
          (bytes (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc (len (nth 1 f)))))
-         (zeros (let ((n (nth 1 f))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc n)) 0)))
+         (zeros (let ((n (nth 1 f))) (if (and (fixnump n) (fx>= n 0)) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc n)) 0)))
          (else 0))))))
 
 ;; Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.

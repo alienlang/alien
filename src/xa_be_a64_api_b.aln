@@ -1537,7 +1537,7 @@
 
 ;; Bit `(1 << r)` for allocatable caller-saved AArch64 GPRs `x0..x15`, or 0 for callee-saved/reserved registers.
 (def- xa-be-a64-ipra-rbit (r)
-  (if (and (numberp r) (not (f64p r)) (fx>= r 0) (fx< r 16)) (fxshl 1 r) 0))
+  (if (and (fixnump r) (fx>= r 0) (fx< r 16)) (fxshl 1 r) 0))
 
 ;; String labels defined in one AArch64 function IR list (its entry label and aliases).
 (def- xa-be-a64-ipra-own-lbls (ir m)

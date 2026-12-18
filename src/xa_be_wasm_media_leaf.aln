@@ -942,7 +942,7 @@
           (cond
             ((fx= k 8)
              (xa-be-wasm-dm-sbpush-raw-p sis si vop xv xc uc vbitsm usarm fixm))
-            ((and (fx= si 0) (eq (xa-air-v-op-tag vop) 'imm-i) (not (null xc)))
+            ((and (fx= si 0) (eq (xa-air-v-op-tag vop) 'imm-i) (fixnump (xa-air-v-op-arg1 vop)) (not (null xc)))
              (let ((mask (cond ((fx= k 1) 255) ((fx= k 2) 65535) (t 4294967295))))
                (equal (fxand (xa-air-v-op-arg1 vop) mask) (fxand xc mask))))
             ((fx>= si 1)

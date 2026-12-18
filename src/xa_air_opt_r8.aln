@@ -635,7 +635,7 @@
     (let ((a0 (xa-air-opt-lv-u-res (nth 0 as) (vec-ref cx 3) 0)) (a1 (xa-air-opt-lv-u-res (nth 1 as) (vec-ref cx 3) 0))
           (c0 (xa-air-opt-lv-i64-const (nth 0 as) cx)) (c1 (xa-air-opt-lv-i64-const (nth 1 as) cx)))
       (cond ((equal iop "l.mul") (cond ((and (equal a0 qv) (numberp c1)) c1) ((and (equal a1 qv) (numberp c0)) c0) (t nil)))
-            ((equal iop "l.shl") (if (and (equal a0 qv) (numberp c1) (fx>= c1 0) (fx<= c1 30)) (fxshl 1 c1) nil))
+            ((equal iop "l.shl") (if (and (equal a0 qv) (fixnump c1) (fx>= c1 0) (fx<= c1 30)) (fxshl 1 c1) nil))
             ((or (equal iop "l.add") (equal iop "l.sub"))
              (let ((k0 (xa-air-opt-lv-lin-mul (nth 0 as) qv cx (fx+ d 1))) (k1 (xa-air-opt-lv-lin-mul (nth 1 as) qv cx (fx+ d 1))))
                (if (and (numberp k0) (numberp k1)) (if (equal iop "l.add") (+ k0 k1) (- k0 k1)) nil)))

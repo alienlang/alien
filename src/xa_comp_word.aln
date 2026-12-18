@@ -2872,7 +2872,7 @@
                  (d (if (fx= n 5)
                       (if (eq (xa-air-v-op-tag (nth 4 args)) 'imm-i) (xa-air-v-op-arg1 (nth 4 args)) nil)
                       0)))
-            (if (or (null d) (not (numberp k)) (f64p k) (not (numberp sc)) (fx< sc 1) (fx> sc 8)
+            (if (or (null d) (not (numberp k)) (f64p k) (not (fixnump sc)) (fx< sc 1) (fx> sc 8)
                     (< k -268435456) (> k 268435456))
               nil
               (let ((comb (+ (* k sc) d)))

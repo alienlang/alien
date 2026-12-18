@@ -1369,7 +1369,7 @@
 
 ;; Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op.
 (def xa-be-x64-lv-fold-shl-add (a k o0 l0)
-  (if (or (not (numberp k)) (fx< k 1) (fx> k 3) (fx= a 4) (fx= a 5) (not (fx= (fxand l0 65536) 0)))
+  (if (or (not (fixnump k)) (fx< k 1) (fx> k 3) (fx= a 4) (fx= a 5) (not (fx= (fxand l0 65536) 0)))
     nil
     (let ((op0 (car o0))
           (ad (fx= (fxand l0 (fxshl 1 a)) 0)))
@@ -1457,7 +1457,7 @@
   (if (or (fx<= n 0) (null xs)) nil
     (let ((x (car xs)) (lx (car ls)))
       (if (and (fx= (car x) 10) (fx= (nth 1 x) r)
-               (let ((imm (nth 2 x))) (and (numberp imm) (fx>= imm 0) (fx= (fxand imm mask) 0))))
+               (let ((imm (nth 2 x))) (and (fixnump imm) (fx>= imm 0) (fx= (fxand imm mask) 0))))
         (let ((ncmp (list 10 r (fxshr (nth 2 x) k))))
           (if (fx= (fxand lx (fxshl 1 r)) 0)
             (if (or (null (cdr xs)) (not (or (fx= (car (cadr xs)) 5) (fx= (car (cadr xs)) 6)))
@@ -1929,7 +1929,7 @@
                    (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))))
             ((34 35 183)
              (let ((k (nth 2 ins)))
-               (if (or (not (numberp k)) (fx< k 0) (fx> k 63)) nil
+               (if (or (not (fixnump k)) (fx< k 0) (fx> k 63)) nil
                  (let* ((u1 (xa-be-x64-avx-read-bit d def-m use-m))
                         (sop (case op (34 'shl) (35 'shr) (else 'ror))))
                    (if (fx= k 0)
@@ -1954,7 +1954,7 @@
                      (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1))))))
             (14
              (let ((b (nth 2 ins)) (dp (nth 3 ins)))
-               (if (or (fx= b 4) (fx= b 5) (fx= b cnt) (not (numberp dp)) (f64p dp)) nil
+               (if (or (fx= b 4) (fx= b 5) (fx= b cnt) (not (fixnump dp))) nil
                  (let ((u1 (xa-be-x64-avx-read-bit b def-m use-m)))
                    (if (fx= dp 0)
                      (list (vec-set env d (vec-ref env b)) st (fxor def-m (fxshl 1 d)) u1)
@@ -1963,7 +1963,7 @@
                        (list (vec-set env d (car n)) (cdr n) (fxor def-m (fxshl 1 d)) u1)))))))
             (77
              (let ((s (nth 2 ins)) (k (nth 3 ins)))
-               (if (or (fx= s 4) (fx= s 5) (fx= s cnt) (not (numberp k)) (f64p k)) nil
+               (if (or (fx= s 4) (fx= s 5) (fx= s cnt) (not (fixnump k))) nil
                  (let* ((u1 (xa-be-x64-avx-read-bit s def-m use-m))
                         (ck (xa-be-x64-avx-intern (list 'const k) st))
                         (n (xa-be-x64-avx-intern (list 'mul (vec-ref env s) (car ck)) (cdr ck))))
@@ -2660,8 +2660,8 @@
        (case op
          ((249 250 251 252 264 268 269 273 277) (xa-be-x64-chk-reg-p (nth 3 ins)))
          ((253 254 255 265 274 275) (and (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255)))
-         (257 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (or (fx= (nth 4 ins) 0) (fx= (nth 4 ins) 1))))
-         (258 (and (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (or (fx= (nth 3 ins) 0) (fx= (nth 3 ins) 1))))
+         (257 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (fixnump (nth 4 ins)) (or (fx= (nth 4 ins) 0) (fx= (nth 4 ins) 1))))
+         (258 (and (fixnump (nth 3 ins)) (or (fx= (nth 3 ins) 0) (fx= (nth 3 ins) 1))))
          (270 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (>= (nth 4 ins) 0) (<= (nth 4 ins) 31)))
          (276 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (>= (nth 4 ins) 0) (<= (nth 4 ins) 255)))
          (278 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (xa-be-x64-chk-reg-p (nth 4 ins))))

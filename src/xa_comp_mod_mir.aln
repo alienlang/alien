@@ -2069,7 +2069,7 @@
              ((or (fx= op 191) (fx= op 267))
               (if (or (null (cdr ins))
                       (and (pairp (cdr ins)) (null (cdr (cdr ins)))
-                           (numberp (nth 1 ins)) (not (f64p (nth 1 ins)))
+                           (fixnump (nth 1 ins))
                            (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) (if (fx= op 267) 63 31))))
                 (xa-m4b-user-ir-safe-p (cdr insts))
                 nil))

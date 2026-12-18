@@ -241,7 +241,8 @@
               (eq (xa-air-v-op-tag (nth 1 as)) 'var)
               (equal (xa-air-v-op-arg1 (nth 1 as)) p-nm)
               (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
-              (xa-be-x64-i32-fits (fx+ eff-off (xa-air-v-op-arg1 (nth 2 as)))))
+              (fixnump (xa-air-v-op-arg1 (nth 2 as)))
+              (xa-be-x64-i32-fits (+ eff-off (xa-air-v-op-arg1 (nth 2 as)))))
          (xa-be-x64-fpx-scan-vstores insts (fx+ k 1) n p-nm eff-off
            (cons (list (xa-air-v-op-arg1 (nth 0 as)) (xa-air-v-op-arg1 (nth 2 as)) (nth 3 as)) acc)))
         ((pairp acc) (cons k (reverse acc)))

@@ -1865,7 +1865,7 @@
                ((null ea) nil)
                ((eq (xa-air-v-op-tag b) 'imm-i)
                 (let ((m (xa-air-v-op-arg1 b)))
-                  (if (and (numberp m) (= (fxmod m (car ea)) 0) (xa-air-lin-ok-p (fx/ m (car ea)))) (cons (car ea) (cons (fx/ m (car ea)) nil)) nil)))
+                  (if (and (fixnump m) (= (fxmod m (car ea)) 0) (xa-air-lin-ok-p (fx/ m (car ea)))) (cons (car ea) (cons (fx/ m (car ea)) nil)) nil)))
                (t (xa-air-wproof-l-ieval fi b (fx- fuel 1)))))
          (s (if (equal o "l.sub.ovf") -1 1))
          (sum (if (or (null eb) (not (= (car ea) (car eb)))) nil (xa-air-wproof-nf-add (cdr ea) (cdr eb) s))))
@@ -2466,7 +2466,8 @@
          (a (if (null ap) nil (vec-ref insts (cdr ap))))
          (aa (if (null a) nil (xa-air-inst-args a))))
     (if (or (null a) (null tp) (not (fx= (car ap) (car tp))) (not (equal (str (xa-air-inst-op a)) "l.alloc"))
-            (not (fx= (xa-list-len aa) 2)) (not (eq (xa-air-v-op-tag (nth 1 aa)) 'imm-i)))
+            (not (fx= (xa-list-len aa) 2)) (not (eq (xa-air-v-op-tag (nth 1 aa)) 'imm-i))
+            (not (fixnump (xa-air-v-op-arg1 (nth 1 aa)))))
       nil
       (let ((h (xa-air-v-op-arg1 (nth 1 aa))))
         (xa-air-wproof-store-atoms fi insts (fx+ (cdr ap) 1) (cdr tp) x
@@ -2481,7 +2482,7 @@
            (st (and (equal (str (xa-air-inst-op ins)) "l.store") (fx= (xa-list-len args) 4) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
                     (equal (xa-air-v-op-arg1 (nth 1 args)) x))))
       (cond
-        ((and st (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
+        ((and st (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i) (fixnump (xa-air-v-op-arg1 (nth 2 args))))
          (let* ((o (fx- (xa-air-v-op-arg1 (nth 2 args)) 5))
                 (kept (xa-air-wproof-drop-pfx acc (cat "w:" (cat (str o) ":")) nil))
                 (iv (xa-air-wproof-int-of fi (nth 3 args)))

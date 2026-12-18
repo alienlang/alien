@@ -6,6 +6,7 @@
 ;;;      2-caller unguarded OOB, l.sub underflow (i = -2^60), mask overflow (2^60-1 + 1), modular signed-wrap,
 ;;;      ub3 K=0 OOB, R4 dead-param drop stripping stale ipa-ub, diamond merge, and valid uiv2 parity.
 ;;;   3. Scalar l.select branchless codegen under spill pressure, aliased operands, and frameless leaf functions.
+;;;   4. 64-bit BigInt AIR imm-i safety across IPA-UB, DSB, SROA, FBIP, x64/AArch64/Wasm32 backends, and freestanding leaves.
 (import sh :as sh)
 (import str :as s)
 
@@ -17,7 +18,7 @@
 (def- guest-bmi2-select-src () -> str
   (cat
     "(module w10_sound\n"
-    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write)\n"
+    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write bigint-immi-run)\n"
     "  (def bmi2-run ((v u8-vec) (a i64) (b i64) (c i64) (n i64) (acc i64)) -> i64\n"
     "    (if (fx>= n (u8-vec-len v)) acc\n"
     "      (let* ((k1 (fxand (fx+ n (u8-vec-ref v n)) 15)) (k2 (fxand (fx+ n 3) 15)) (k3 (fxand (fx+ n 7) 15))\n"
@@ -116,6 +117,7 @@
     "           (s1 (sel-spill 1 32 1 2 3 4 5 6 7 8 9 10 11 12 0))\n"
     "           (sf (fx+ (sel-frameless 3 10 20) (sel-frameless 6 30 40)))\n"
     "           (u1 (run-uiv2 10))\n"
+    "           (bi (bigint-immi-run (u8-vec-make 32 11) 0))\n"
     "           (t-gd (fx= (call-priv-guarded (u8-vec-make 16 7) 4) 7))\n"
     "           (t-er (trapped-p (xa-try (lambda () (unguarded-read (u8-vec-make 16 7) 9999)))))\n"
     "           (t-ew (trapped-p (xa-try (lambda () (unguarded-write (u8-vec-make 16 7) 9999)))))\n"
@@ -134,8 +136,76 @@
     "                 (fx+ (if t-su 0 16) (fx+ (if t-mo 0 32) (fx+ (if t-sw 0 64) (fx+ (if t-r4 0 128)\n"
     "                 (fx+ (if t-dm 0 256) (fx+ (if t-wr 0 512) (fx+ (if t-u3 0 1024)\n"
     "                 (fx+ (if t-c1 0 4096) (fx+ (if t-c2 0 8192)\n"
-    "                 (if (and (fx= u1 33818367) (not (fx= b1 0)) (not (fx= s1 0))) 0 2048))))))))))))))))\n"
-    "      (if (fx= err 0) (fxxor (fxand (fx+ b1 b2) 65535) (fxand (fx+ s1 sf) 65535)) (fx- 0 err)))))\n"))
+    "                 (if (and (fx= u1 33818367) (not (fx= b1 0)) (not (fx= s1 0)) (fx>= bi 0)) 0 2048))))))))))))))))\n"
+    "      (if (fx= err 0) (fxxor (fxand (fx+ b1 b2) 65535) (fxxor (fxand (fx+ s1 sf) 65535) (fxand bi 65535))) (fx- 0 err)))))\n"))
+
+;; Builds 64-bit BigInt imm-i regression cases exercising IPA-UB, DSB, SROA, FBIP, x64/AArch64/Wasm32 isel/peep.
+(def- guest-bigint-immi-src () -> str
+  (cat
+    "  (def- bi-lo10 ((w int)) -> i64\n"
+    "    (let ((x (u64-and w (u64 1023)))) (if (fixnump x) x 0)))\n"
+    "  (def- bi-ipa-callee ((v u8-vec) (i i64) (a i64)) -> i64\n"
+    "    (if (and (fx>= i 0) (fx< i (u8-vec-len v))) (fx+ (u8-vec-ref v i) (fxand a 255)) 0))\n"
+    "  (def- bi-ipa-bnd-sub ((v u8-vec) (i i64)) -> i64\n"
+    "    (let* ((n (u8-vec-len v))\n"
+    "           (t1 (fx- n 1152921504606846975))\n"
+    "           (r1 (u64- (u64 n) (u64 9223372036854775808))))\n"
+    "      (fx+ (bi-ipa-callee v i t1) (bi-lo10 r1))))\n"
+    "  (def- bi-simd-shl-loop ((fv f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "    (if (fx>= i n)\n"
+    "      (f64+ acc (f64 (bi-lo10 (u64-shl (u64 n) (u64 1152921504606846981)))))\n"
+    "      (bi-simd-shl-loop fv (fx+ i 1) n (f64+ acc (f64-vec-ref fv i)))))\n"
+    "  (def- bi-simd-shl ((fv f64-vec) (k i64)) -> i64\n"
+    "    (let ((s (bi-simd-shl-loop fv 0 (f64-vec-len fv) 0.0))\n"
+    "          (u (bi-lo10 (u64-shl (u64 k) (u64 1152921504606846981)))))\n"
+    "      (fx+ u (if (f64> s 0.0) 1 0))))\n"
+    "  (def- bi-ipa-ub-loop ((v u8-vec) (i i64) (acc i64)) -> i64\n"
+    "    (if (fx>= i (u8-vec-len v)) acc\n"
+    "      (let* ((n (u8-vec-len v))\n"
+    "             (t1 (fx- n 1152921504606846975))\n"
+    "             (t2 (fx- i 1152921504606846975))\n"
+    "             (t3 (fx+ i 1152921504606846975))\n"
+    "             (t4 (fx- i -1152921504606846976))\n"
+    "             (t5 (fx+ i 144115188075855872))\n"
+    "             (t6 (fx- i -144115188075855873))\n"
+    "             (t7 (fxand i 1152921504606846975))\n"
+    "             (r1 (u64- (u64 n) (u64 9223372036854775808)))\n"
+    "             (r2 (u64- (u64 n) (u64 18446744073709551615)))\n"
+    "             (r3 (u64-and (u64 i) (u64 9223372036854775807)))\n"
+    "             (r4 (u64-and (u64 i) (u64 9223372036854775808)))\n"
+    "             (r5 (u64+ (u64 i) (u64 1152921504606846976)))\n"
+    "             (r6 (u64-shl (u64 i) (u64 1152921504606846981)))\n"
+    "             (r7 (u64-shr (u64 i) (u64 9223372036854775807)))\n"
+    "             (r8 (u64-sar (u64 i) (u64 1152921504606846981)))\n"
+    "             (r9 (u64-shl (u64 (fx+ i 1)) (u64 9223372036854775813)))\n"
+    "             (ra (u64-shr (u64 (fx+ i 1)) (u64 18446744073709551615)))\n"
+    "             (rb (u64-sar (u64 (fx+ i 1)) (u64 9223372036854775807)))\n"
+    "             (mix (fx+ (fxand t1 7) (fx+ (fxand t2 7) (fx+ (fxand t3 7)\n"
+    "                   (fx+ (fxand t4 7) (fx+ (fxand t5 7) (fx+ (fxand t6 7) (fxand t7 7))))))))\n"
+    "             (u (bi-lo10 (u64-xor (u64-xor (u64-xor r1 r2) (u64-xor r3 r4))\n"
+    "                         (u64-xor (u64-xor (u64-xor r5 r6) (u64-xor r7 r8)) (u64-xor r9 (u64-xor ra rb))))))\n"
+    "             (idx (fxand (fx+ mix u) 15))\n"
+    "             (c (bi-ipa-callee v idx mix)))\n"
+    "        (bi-ipa-ub-loop v (fx+ i 1) (fxand (fxxor acc (fx+ c u)) 1048575)))))\n"
+    "  (def- bi-dsb-sroa-loop ((v !u8-vec) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "    (if (or (fx>= i lim) (fx> (fx+ i 4) (u8-vec-len v))) acc\n"
+    "      (let* ((j1 (fxand (fx- i 1152921504606846975) 7))\n"
+    "             (j2 (fxand (fx+ i 1152921504606846975) 7))\n"
+    "             (sh (bi-lo10 (u64-xor (u64-sar (u64 (fxshl i 3)) (u64 1152921504606846981))\n"
+    "                          (u64-xor (u64-shl (u64 i) (u64 9223372036854775807))\n"
+    "                                   (u64-shr (u64 i) (u64 9223372036854775813))))))\n"
+    "             (w0 (u8-vec-u32-at v i))\n"
+    "             ((v1 !u8-vec) (u8-vec-set-u32 v i (fxxor w0 (fx+ j1 (fx+ j2 sh)))))\n"
+    "             (b1 (if (fx< j1 (u8-vec-len v1)) (u8-vec-ref v1 j1) 0))\n"
+    "             (b2 (if (fx< j2 (u8-vec-len v1)) (u8-vec-ref v1 j2) 0)))\n"
+    "        (bi-dsb-sroa-loop v1 (fx+ i 4) lim (fxand (fx+ acc (fx+ b1 (fx+ b2 sh))) 1048575)))))\n"
+    "  (def bigint-immi-run ((v u8-vec) (i i64)) -> i64\n"
+    "    (let* ((a (bi-ipa-ub-loop v i 0))\n"
+    "           ((buf !u8-vec) (u8-vec-make 32 3))\n"
+    "           (b (bi-dsb-sroa-loop buf 0 28 0))\n"
+    "           (c (bi-ipa-bnd-sub v i))\n"
+    "           (d (bi-simd-shl (f64-vec-make 16 1.25) i)))\n"
+    "      (fxand (fx+ (fx+ a b) (fx+ c d)) 1048575)))\n"))
 
 ;; Minimal freestanding scalar shift-loop export verifying --lib --freestanding -O2 never emits rt_has_bmi2.
 (def- freestanding-src () -> str
@@ -147,7 +217,15 @@
     "           (x3 (fxshl (fxand x2 65535) k2)) (x4 (fxshr x3 k1)))\n"
     "      (shift-loop (fx+ i 1) n (fxand (fxxor x4 i) 1073741823)))))\n"
     "(def shift-sum ((seed i64) (n i64)) -> i64 (shift-loop 0 n seed))\n"
-    "(export-c \"shift_sum\" shift-sum ((seed i64) (n i64)) -> i64)\n"))
+    "(def bigint-leaf ((x i64)) -> i64\n"
+    "  (let* ((a (fx- x 1152921504606846975))\n"
+    "         (b (fx+ a -1152921504606846976))\n"
+    "         (c (fxand b 1152921504606846975)))\n"
+    "    (if (fx= c 0) 1152921504606846975 c)))\n"
+    "(def ret-max-fix () -> i64 1152921504606846975)\n"
+    "(export-c \"shift_sum\" shift-sum ((seed i64) (n i64)) -> i64)\n"
+    "(export-c \"bigint_leaf\" bigint-leaf ((x i64)) -> i64)\n"
+    "(export-c \"ret_max_fix\" ret-max-fix () -> i64)\n"))
 
 ;; Runs a binary command (with optional leading env assignment) and returns trimmed stdout or an error.
 (def- run-out ((argv (list str)) (env-kv str) (label str)) -> (pair bool str) !exec
@@ -194,11 +272,14 @@
                 (run-out (list comp "--call" "xa-air-parse-str" "--arg" bad-ipau) "" "parse forged ipa-ub") pb1))
          (pb3 (if (and (car pb2) (sh/file-p comp))
                 (run-out (list comp "--call" "xa-air-parse-str" "--arg" good-air) "" "parse valid air") pb2))
-         (pb-ok (and (car pb3)
+         (pb4 (if (and (car pb3) (sh/file-p comp))
+                (run-out (list comp "--call" "xa-be-x64-leaf-i32-p" "--args" "(9223372036854775800)") "" "leaf-i32-p bigint") pb3))
+         (pb-ok (and (car pb4)
                      (or (not (sh/file-p comp))
                          (and (fx>= (string-find (cdr pb1) "air-parse: reserved" 0) 0)
                               (fx>= (string-find (cdr pb2) "air-parse: reserved" 0) 0)
-                              (fx>= (string-find (cdr pb3) "(t air-mod" 0) 0)))))
+                              (fx>= (string-find (cdr pb3) "(t air-mod" 0) 0)
+                              (equal (cdr pb4) "nil")))))
          (cimg
            (cond
              ((and pb-ok (sh/file-p comp) (sh/file-p irv))
@@ -217,11 +298,13 @@
          (irv (if (sh/file-p "build/alien-ir-verify") "build/alien-ir-verify" "alien-ir-verify"))
          (src-path (cat dir "/w10_sound.aln"))
          (b-o1 (cat dir "/g_o1")) (b-o2 (cat dir "/g_o2")) (b-os (cat dir "/g_os")) (b-a64 (cat dir "/g_a64"))
-         (_ (write-file src-path (cat (guest-bmi2-select-src) (guest-soundness-src))))
+         (b-wasm (cat dir "/g_wasm.wasm"))
+         (_ (write-file src-path (cat (guest-bmi2-select-src) (guest-bigint-immi-src) (guest-soundness-src))))
          (c1 (run-out (list alien "-O1" "--file" src-path "--bin" b-o1) "" "compile -O1"))
          (c2 (if (car c1) (run-out (list alien "-O2" "-g" "--verify-ir" "--file" src-path "--bin" b-o2) "" "compile -O2") c1))
-         (cs (if (car c2) (run-out (list alien "-Os" "-g" "--verify-ir" "--file" src-path "--bin" b-os) "" "compile -Os") c2)))
-    (if (not (car cs)) (fail (cdr cs))
+         (cs (if (car c2) (run-out (list alien "-Os" "-g" "--verify-ir" "--file" src-path "--bin" b-os) "" "compile -Os") c2))
+         (cw (if (car cs) (run-out (list alien "-O2" "--target" "wasm32" "--file" src-path "--out-obj" b-wasm) "" "compile wasm32") cs)))
+    (if (not (car cw)) (fail (cdr cw))
       (let* ((r-o1 (run-out (list b-o1 "--call" "w10_sound/main") "" "run -O1"))
              (r-o2 (if (car r-o1) (run-out (list b-o2 "--call" "w10_sound/main") "" "run -O2") r-o1))
              (r-os (if (car r-o2) (run-out (list b-os "--call" "w10_sound/main") "" "run -Os") r-o2))

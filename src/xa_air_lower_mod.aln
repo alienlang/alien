@@ -2866,7 +2866,7 @@
        (or (xa-air-opt-h-u8f-mask-p ins mask ci-m) (xa-air-opt-h-u8f-rng-p (xa-air-inst-facts ins) mask)
            (let ((as (xa-air-inst-args ins)))
              (and (equal (xa-air-opt-h-u8f-s (xa-air-inst-op ins)) "h.const") (pairp as)
-                  (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                  (eq (xa-air-v-op-tag (car as)) 'imm-i) (fixnump (xa-air-v-op-arg1 (car as)))
                   (fx>= (xa-air-v-op-arg1 (car as)) 0) (fx<= (xa-air-v-op-arg1 (car as)) mask))))))
 
 ;; Scans `iv[i..n)` collecting either `h.const` ints into `m` (`gci == nil`) or `[0, 7]` proved vars into `m` (`gci != nil`).
@@ -2915,17 +2915,18 @@
                              (sc (xa-air-opt-h-u8f-ci (nth 1 sa) ci-m)) (hc (xa-air-opt-h-u8f-ci (nth 1 ha) ci-m))
                              (h0v (if (eq (xa-air-v-op-tag (car ha)) 'var) (xa-air-v-op-arg1 (car ha)) nil))
                              (s0v (if (eq (xa-air-v-op-tag (car sa)) 'var) (xa-air-v-op-arg1 (car sa)) nil)))
-                        (if (not (and (numberp sc) (fx= sc 16) (numberp hc) (fx= hc 19) (stringp h0v) (stringp s0v)
-                                      (xa-air-opt-h-u8f-mask-p w0i 65535 ci-m) (xa-air-opt-h-u8f-mask-p (get dm h0v) 16383 ci-m)
-                                      (or (and (equal (nth 0 ma) (nth 0 wa)) (equal (nth 1 ma) (car ha)))
-                                          (and (equal (nth 1 ma) (nth 0 wa)) (equal (nth 0 ma) (car ha))))))
-                          (cons nil m7)
-                          (if (xa-air-opt-h-u8f-in-mask-p (get dm s0v) 7 ci-m) (cons t m7)
-                            (let ((m7a (if (null m7)
-                                         (let ((nb (vec-len blocks)))
-                                           (xa-air-opt-h-u8f-m7-blks blocks 0 nb
-                                             (xa-air-opt-h-u8f-m7-blks blocks 0 nb nil (map)) (map))) m7)))
-                              (cons (has m7a s0v) m7a))))))))))))))))
+                        (cond
+                          ((not (and (numberp sc) (fx= sc 16) (numberp hc) (fx= hc 19) (stringp h0v) (stringp s0v)
+                                     (xa-air-opt-h-u8f-mask-p w0i 65535 ci-m) (xa-air-opt-h-u8f-mask-p (get dm h0v) 16383 ci-m)
+                                     (or (and (equal (nth 0 ma) (nth 0 wa)) (equal (nth 1 ma) (car ha)))
+                                         (and (equal (nth 1 ma) (nth 0 wa)) (equal (nth 0 ma) (car ha))))))
+                           (cons nil m7))
+                          ((xa-air-opt-h-u8f-in-mask-p (get dm s0v) 7 ci-m) (cons t m7))
+                          (t (let ((m7a (if (null m7)
+                                          (let ((nb (vec-len blocks)))
+                                            (xa-air-opt-h-u8f-m7-blks blocks 0 nb
+                                              (xa-air-opt-h-u8f-m7-blks blocks 0 nb nil (map)) (map))) m7)))
+                               (cons (has m7a s0v) m7a))))))))))))))))
 
 ;; Resolves operand `op` to a constant integer via `imm-i` or `ci-m`, else nil.
 (def xa-air-opt-h-u8f-ci (op ci-m)

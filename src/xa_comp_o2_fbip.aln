@@ -2193,7 +2193,7 @@
           ((and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (eq (xa-air-v-op-tag (nth 0 as)) 'var))
            (xa-air-opt-tags-has-p (xa-air-v-val-facts (xa-air-v-op-arg1 (nth 0 as)) vt) "fix"))
           ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
-           (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (numberp k) (fx>= k 3) (fx<= k 60))))
+           (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (fixnump k) (fx>= k 3) (fx<= k 60))))
           (t nil))))))
 
 ;; Compute exact `2^e` (`0 <= e <= 63`) via arbitrary-precision doubling (Stage-0 safe, never wraps at 61 bits).
@@ -2484,7 +2484,7 @@
             ((eq (xa-air-v-op-tag bop) 'imm-i)
              (let ((c (xa-air-v-op-arg1 bop)))
                (xa-air-dsb-put-ub-wl
-                 (if (and (numberp c) (not (f64p c)) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-idx-ge0-p a def-m len-m fit-m s1))
+                 (if (and (fixnump c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-idx-ge0-p a def-m len-m fit-m s1))
                    (cons (list a lv (fx+ k c)) rest) rest)
                  def-m len-m fit-m s1 (fx- fuel 1))))
             ((eq (xa-air-v-op-tag bop) 'var)

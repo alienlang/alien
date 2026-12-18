@@ -2099,7 +2099,7 @@
   (if (and (pairp o) (eq (xa-air-v-op-tag o) 'var)) (xa-air-v-op-arg1 o) nil))
 ;; Integer immediate value of operand `o` (non-f64), or nil.
 (def xa-air-vsum-imm (o)
-  (if (and (pairp o) (eq (xa-air-v-op-tag o) 'imm-i) (numberp (xa-air-v-op-arg1 o)) (not (f64p (xa-air-v-op-arg1 o))))
+  (if (and (pairp o) (eq (xa-air-v-op-tag o) 'imm-i) (fixnump (xa-air-v-op-arg1 o)))
     (xa-air-v-op-arg1 o)
     nil))
 ;; `(var . imm)` for commutative `(l.and v k)` / `(l.and k v)` instruction `ins`, else nil.
