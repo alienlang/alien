@@ -1437,7 +1437,7 @@ Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 185`, 100.0%
   - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **677 ops/s** keygen (**1.38x** OpenSSL), **25.6 ops/s** sign (**1.22x** OpenSSL), **433 ops/s** verify (**1.26x** OpenSSL)
 - **Audit scope & internal verification:**
   - Not externally audited or FIPS 140-3 validated ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
-  - Internally verified with **32** Lean 4.36.0 proof files (**1,446** public theorems with `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited), `803` `--ct-leaf` suite checks (`548` ELF/object/negative + `1` JIT fuel + `254` synthetic `--ct-leaf-hex`, plus `96` unit tests in `alien-ir-verify --selftest`), `3,761` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`, `101/101` strict PASS).
+  - Internally verified with **32** Lean 4.36.0 proof files (**1,446** public theorems with `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited), `803` `--ct-leaf` suite checks (`548` ELF/object/negative + `1` JIT fuel + `254` synthetic `--ct-leaf-hex`, plus `96` unit tests in `alien-ir-verify --selftest`), `3,781` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`, `101/101` strict PASS).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
 
