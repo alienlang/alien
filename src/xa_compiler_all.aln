@@ -460444,9 +460444,12 @@ BJ U2 ^ !BJ0 xA8w
          (r2 (xa-lrt-a64-collect-exts-loop data-all def-m (car r1) (cdr r1)))) (reverse (cdr r2))))
 
 ;; Build AArch64 `--lib-shared-rt` module IR tuple `(code data bss-sz gdefs bss-lbls dbg ext-syms allowed)`.
+;; Use eager quote init (`xa-be-a64-init-program-ir-as`, matching x86-64 `--lib-shared-rt`) instead of lazy `xa_qs_*`:
+;; shared-rt shutdown resets const globals to nil and unmaps perm slabs (leaving `xa_qs_state = 1` stale across re-init),
+;; and top-level init runs before `rt_lib_freeze_mod_range` (so lazy `xa_qs_cells` could retain un-frozen init-TC BigInts).
 (def- xa-lrt-build-a64-shared-mod-ir (cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p)
   (if (pairp cbs) (error "Target error: --lib-shared-rt does not yet support ffi-callback")
-    (let* ((ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map)) (modf (car ipr))
+    (let* ((ipr (xa-be-a64-init-program-ir-as "xa_init_program" t cmod2 top-fn fn-lbl-map)) (modf (car ipr))
          (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) t nil)) (entry-ir (xa-lrt-a64-shared-mod-entry lib-pfx eb-p tgt-desc))
          (exp-mk (xa-lrt-mark-tramp-ir exp-ir t)) (code-all0 (xa-obj-flatten-irs-rev
                       (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
