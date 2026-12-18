@@ -660,6 +660,15 @@
       (list (skip "K1 host policy unit tests and aos.S link test" "gcc not found"))
       (append (check-policy-unit work gcc) (list (check-aos-link work gcc))))))
 
+;; Run the post-opt soundness guard selftest inside the already-built kvm_emit binary.
+(def- check-post-opt-guards ((work str)) -> sym (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 30 nil (list (cat work "/kvm_emit") "--call" "xa-os-il-post-opt-selftest") nil))
+         (out (s/trim (at r 1)))
+         (ok (and (fx= (at r 0) 0) (equal out "\"ok\""))))
+    (report ok "K1 AIR-L post-opt type/displacement/peel soundness guards (8 cases)"
+            (if ok "8/8 narrow-i32/ptr/storex-disp/blk0-peel checks ok"
+              (cat "rc=" (str (at r 0)) " out=" out " err=" (s/trim (at r 2)))))))
+
 ;; Execute the full K1 hardening and functional suite inside work, returning #(all-statuses kvm-statuses).
 (def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io)
   (let* ((bld (run-k1-build work))
@@ -667,7 +676,8 @@
     (if (not (at bld 0))
       (vec (list (report nil "K1 KVM build (kvm_build.aln)" (s/trim (cat (at bld 1) (at bld 2))))) nil)
       (let* ((base (append
-                     (list (report t "K1 KVM build (kvm_build.aln)" "gated aos.elf + map + wrapper + offsets + kvm_os_bench"))
+                     (list (report t "K1 KVM build (kvm_build.aln)" "gated aos.elf + map + wrapper + offsets + kvm_os_bench")
+                           (check-post-opt-guards work))
                      (append (check-direct-mir work)
                              (append (list (check-mir-gate work (at bld 1)) (check-stale-cleanup work))
                                      (append (gcc-checks work)
