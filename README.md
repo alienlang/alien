@@ -196,11 +196,11 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 - **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **147** checked-in non-pillar `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed), plus exact geometric means of dedicated production C/C++ library suites.
 - **Language baselines (suite geomean · median · workload IQR · faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.35x` med, IQR `1.07x-1.69x`, faster on `427` of `498` workloads across `143` suites; `128` of `143` suite geomeans)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.42x** (`1.35x` med, IQR `1.07x-1.70x`, faster on `427` of `498` workloads across `143` suites; `128` of `143` suite geomeans)
   - **C (`-O3`):** **1.51x** (`1.42x` med, IQR `1.09x-1.81x`, `143` suites / `485` workloads)
-  - **Rust (`-O`):** **1.58x** (`1.53x` med, IQR `1.14x-1.92x`, `125` suites / `411` workloads)
-  - **Go (`1.27`):** **2.49x** (`2.38x` med, IQR `1.65x-3.38x`, `141` suites / `477` workloads)
-  - **Node.js (`V8`):** **5.09x** (`4.84x` med, IQR `2.71x-9.60x`, `139` suites / `460` workloads)
+  - **Rust (`-O`):** **1.58x** (`1.53x` med, IQR `1.15x-1.93x`, `125` suites / `411` workloads)
+  - **Go (`1.27`):** **2.49x** (`2.38x` med, IQR `1.64x-3.36x`, `141` suites / `477` workloads)
+  - **Node.js (`V8`):** **5.09x** (`4.84x` med, IQR `2.71x-9.65x`, `139` suites / `460` workloads)
   - **Python / NumPy / SciPy (`105` suites using NumPy/SciPy):** **24.2x** (`26.0x` med, `144` suites / `493` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
