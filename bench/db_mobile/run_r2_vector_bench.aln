@@ -4,7 +4,7 @@
 ;;; frozen 10,000 x 384-dim cosine ADMH v1 fixture across 3 matched arms:
 ;;;   1. alien_admh_v1_mmap       : adm_db_vec_reopen_file(INPLACE_IMMUTABLE) over POSIX mmap
 ;;;   2. alien_admh_v1_heap_view  : identical binary with mmap_override=2 (heap ext-bytes VectorSegView)
-;;;   3. alien_admh_v1_admv_heap  : isolated-process file read + admv-decode (AdmvIndex full heap materialization)
+;;;   3. alien_admh_v1_admv_heap  : isolated-process file read + admv-decode-eager (AdmvIndex full heap control)
 ;;; Also times ADM_VEC_IMPORT_CERTIFY_LANES and ADM_VEC_IMPORT_COPY_ON_MUTABLE separately and writes
 ;;; bench/db_mobile/results_r2_vector.json.
 
@@ -252,7 +252,7 @@
                "         (osc (read-osc qraw (fx+ ora-off (fx* (fx* nq k) 8)) 0 (fx* nq k) (vec-make (fx* nq k) 0.0)))\n"
                "         (t0 (sys-time-ns))\n"
                "         (raw (read-file admh-p))\n"
-               "         (ix (match (vseg/admv-decode raw) ((res/Ok x) x) ((res/Err _) (error \"admv-decode\"))))\n"
+               "         (ix (match (vseg/admv-decode-eager raw) ((res/Ok x) x) ((res/Err _) (error \"admv-decode-eager\"))))\n"
                "         (open-ns (fx- (sys-time-ns) t0)))\n"
                "    (bind (oa of oh) (sample-mem)\n"
                "      (bind (lats hits spok) (run-qs ix qs ora osc 0 nq k ef nil 0 t)\n"
