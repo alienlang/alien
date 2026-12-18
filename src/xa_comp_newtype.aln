@@ -200,7 +200,7 @@
           (xa-nt-valid-sym-p s))))))
 
 ;; Validates header parameters: type identifiers or `!e` effect parameters, unique case-insensitively.
-(def xa-nt-chk-tparams (ps seen)
+(def- xa-nt-chk-tparams (ps seen)
   (if (null ps)
     t
     (let* ((tp (car ps))
@@ -214,7 +214,7 @@
         (xa-nt-chk-tparams (cdr ps) (cons low seen))))))
 
 ;; Validates a header as a type identifier or `(Name tp ...)` with at least one unique parameter.
-(def xa-nt-chk-hdr (hdr)
+(def- xa-nt-chk-hdr (hdr)
   (cond
     ((symbolp hdr)
      (if (xa-nt-valid-type-ident-p hdr) t (xa-nt-err (cat "invalid type name " (format-sexp hdr)))))
@@ -225,14 +225,14 @@
     (t (xa-nt-err (cat "invalid type header " (format-sexp hdr))))))
 
 ;; Validates a base type with the old macro's rule: a valid type symbol or a proper application of one.
-(def xa-nt-chk-base (base)
+(def- xa-nt-chk-base (base)
   (if (or (xa-nt-valid-type-sym-p base)
         (and (pairp base) (xa-asm-proper-list-p base) (xa-nt-valid-type-sym-p (car base)) (pairp (cdr base))))
     t
     (xa-nt-err (cat "invalid base type " (format-sexp base)))))
 
 ;; The field name: `val` by default, else one binder other than `p` and `_`.
-(def xa-nt-chk-field (rest)
+(def- xa-nt-chk-field (rest)
   (cond
     ((null rest) 'val)
     ((and (pairp rest) (null (cdr rest)))
@@ -264,7 +264,7 @@
         (t (xa-nt-chk-len-expr (cdr stk) tps))))))
 
 ;; Explicit-stack walk rejecting a header parameter used as a vector length anywhere in the base (message 17).
-(def xa-nt-chk-no-len-param (stk tps)
+(def- xa-nt-chk-no-len-param (stk tps)
   (if (null stk)
     t
     (let* ((t0 (car stk))
@@ -283,7 +283,7 @@
     (t (xa-nt-hdr-tparams (cdr hdr) acc))))
 
 ;; Validates one declaration and returns its carrier `(struct Hdr (field (__xa_ntbase Base)))`.
-(def xa-nt-desugar-form (f)
+(def- xa-nt-desugar-form (f)
   (cond
     ((null (and (xa-asm-proper-list-p f) (pairp (cdr f)) (pairp (cdr (cdr f)))))
      (xa-nt-err "expected (newtype Name BaseType [field-name])"))
@@ -346,7 +346,7 @@
     f))
 
 ;; The canonical seven-element record `(__xa_newtype_meta name ntparams tparams base field preds)` of a carrier.
-(def xa-nt-meta (f)
+(def- xa-nt-meta (f)
   (let* ((hdr (nth 1 f))
          (sp (xa-nt-carrier-spec f))
          (nstr (string-downcase (str (if (pairp hdr) (car hdr) hdr))))
@@ -405,7 +405,7 @@
   (if (null path) acc (xa-nt-fmt-path (cdr path) (if (equal acc "") (car path) (xa-cat3 (car path) " -> " acc)))))
 
 ;; Follows a newtype chain from `n` to its erased raw base, rejecting cycles; a base naming a parameter is `any`.
-(def xa-nt-resolve-chain (n tbl seen)
+(def- xa-nt-resolve-chain (n tbl seen)
   (if (member n seen)
     (xa-nt-err (cat "cyclic newtype definition " (xa-nt-fmt-path (cons n seen) "")))
     (let* ((m (xa-sb-get-val (cat " ?ntmeta:" n) tbl))
@@ -425,7 +425,7 @@
     (if (or (xa-nt-affine-raw-p r) (null tps) (null (xa-nt-mentions-p (list base) (xa-nt-plain-tps tps nil)))) r 'any)))
 
 ;; Representation class of an erased raw base: `"f"` for `f64`, `"i"` for `i64`, else `"o"`.
-(def xa-nt-code-rk (raw)
+(def- xa-nt-code-rk (raw)
   (let ((s (if (and (symbolp raw) (not (null raw))) (string-downcase (str raw)) "")))
     (cond
       ((xa-str-in s "f64" "float") "f")
@@ -642,7 +642,7 @@
   (if (pairp hdr) (cdr hdr) nil))
 
 ;; Constructor `make-<n>`: wraps its (possibly refined) parameter into the nominal type with a cast.
-(def xa-nt-mk-fn (nstr hdr sp)
+(def- xa-nt-mk-fn (nstr hdr sp)
   (let* ((mp (xa-split-mod-prefix nstr))
          (mksym (sym (xa-cat3 (car mp) "make-" (cdr mp))))
          (par (xa-ref-mk-param (list (car sp) (nth 1 (nth 1 sp)) (xa-nth-safe 2 sp)))))
@@ -654,7 +654,7 @@
   (if (and (pairp par) (equal (xa-list-len par) 3) (null (nth 2 par))) (list (car par) (nth 1 par)) par))
 
 ;; Accessor `<n>-<field>`: unwraps to the base, ensuring a refinement on `result`.
-(def xa-nt-acc-fn (nstr hdr sp)
+(def- xa-nt-acc-fn (nstr hdr sp)
   (let* ((fstr (string-downcase (str (car sp))))
          (accsym (sym (xa-cat3 nstr "-" fstr)))
          (base (nth 1 (nth 1 sp)))
@@ -663,7 +663,7 @@
       (list '__xa_ntunwrap (list 'quote base) '__xa_sv))))
 
 ;; Updater `<n>-with-<field>`: rewraps the replacement value, checking its refinement like the constructor.
-(def xa-nt-with-fn (nstr hdr sp)
+(def- xa-nt-with-fn (nstr hdr sp)
   (let* ((fstr (string-downcase (str (car sp))))
          (updsym (sym (xa-cat3 nstr "-with-" fstr)))
          (base (nth 1 (nth 1 sp)))
@@ -672,7 +672,7 @@
       (list '__xa_ntwrap (list 'quote hdr) '__xa_snv))))
 
 ;; Predicate `<n>-p`: the representation test of the erased base only, never the refinement.
-(def xa-nt-pred-fn (nstr raw tbl)
+(def- xa-nt-pred-fn (nstr raw tbl)
   (list 'defun (sym (cat nstr "-p")) (list 'v) '-> 'bool (xa-nt-rep-test 'v raw tbl)))
 
 ;; Expands one carrier into its record and helpers, consed onto `acc` in expansion order (affine: no `-p`).
@@ -692,7 +692,7 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; Nominal code `"nt:<n>:<rk>"` of a declared newtype name, or nil when `s` names none in `tbl`.
-(def xa-nt-code (s tbl)
+(def- xa-nt-code (s tbl)
   (let ((rep (xa-nt-rep s tbl)))
     (if (null rep) nil (xa-cat4 "nt:" s ":" (nth 1 rep)))))
 
@@ -787,14 +787,14 @@
          (if (xa-nt-cls-overlap-p mc cls) (car ms) (xa-nt-overlap (cdr ms) self cls st))))))
 
 ;; True when disjointness classes `a` and `b` overlap: equal, either `"*"`, or `sym` beside a singleton symbol.
-(def xa-nt-cls-overlap-p (a b)
+(def- xa-nt-cls-overlap-p (a b)
   (or (equal a "*") (equal b "*") (equal a b)
       (and (equal a "sym") (xa-sym-lit-p b)) (and (equal b "sym") (xa-sym-lit-p a))))
 
 ;; Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible. A predicate that is
 ;; `t` (`xa-mty-nt-test-all-p`: a record, tuple, length-indexed vector, `bool`, nullable, union or parametric base)
 ;; tells nothing apart, so it overlaps every class and is admitted only against the newtype itself, like `(: x N)`.
-(def xa-nt-chk-pred-call (n targ st)
+(def- xa-nt-chk-pred-call (n targ st)
   (let* ((self (xa-nt-code n st))
          (cls (if (xa-mty-nt-test-all-p (xa-nte-name-code n st)) "*" (xa-nt-member-cls self st)))
          (bad (if (equal targ 0) 0 (xa-nt-overlap (xa-nt-members targ) self cls st))))
@@ -884,7 +884,7 @@
 
 ;; Message 13 for an equality builtin between two fully known static types with a newtype among them and no
 ;; member in common (two different identities, `(or UserId str)` against `OrderId`, a newtype against its base).
-(def xa-nt-chk-eq-call (op t1 t2)
+(def- xa-nt-chk-eq-call (op t1 t2)
   (let ((m1 (xa-nt-members t1))
         (m2 (xa-nt-members t2)))
     (if (and (or (xa-nt-list-has-nt-p m1) (xa-nt-list-has-nt-p m2))
@@ -1396,7 +1396,7 @@
 
 ;; The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
 ;; well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
-(def xa-nt-amp-base (raw)
+(def- xa-nt-amp-base (raw)
   (if (xa-nt-affine-raw-p raw)
     (xa-nt-amp-of raw)
     (let ((bang (xa-nt-bang-of raw)))
@@ -1414,7 +1414,7 @@
 
 ;; Rewrites one raw type: affine and prefixed newtype references become internal wrappers; other applications
 ;; are rewritten argument by argument.
-(def xa-nt-rw-type (t0 stbl)
+(def- xa-nt-rw-type (t0 stbl)
   (cond
     ((xa-nt-marker-p t0) t0)
     ((or (xa-nt-ntu-p t0) (xa-nt-ntb-p t0)) t0)

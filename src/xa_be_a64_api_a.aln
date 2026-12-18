@@ -704,7 +704,7 @@
     (t xs)))
 
 ;; Check whether an uncounted leaf IR list uses `x29`/`x30`/`sp` ONLY in canonical prologue/epilogue and entry stack guard.
-(def xa-be-a64-rcs-can-strip-frame-p (xs seen-pro)
+(def- xa-be-a64-rcs-can-strip-frame-p (xs seen-pro)
   (if (null xs)
     seen-pro
     (let ((ins (car xs)))

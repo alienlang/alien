@@ -121,7 +121,7 @@
       (xa-obj-elf-push-u32 ch))))
 
 ;; Return true if ops-asc has any push-nonvol or alloc after a set-fpreg (making FrameRegister unsafe).
-(def xa-obj-coff-has-post-fp-rsp-p (ops seen-fp)
+(def- xa-obj-coff-has-post-fp-rsp-p (ops seen-fp)
   (if (null ops)
     nil
     (let ((kind (nth 0 (car ops))))
@@ -140,7 +140,7 @@
         (xa-obj-coff-pick-fpreg-loop (cdr ops))))))
 
 ;; Determine (frame-reg . frame-off) for a function's UNWIND_INFO header.
-(def xa-obj-coff-pick-fpreg (ops-asc)
+(def- xa-obj-coff-pick-fpreg (ops-asc)
   (if (xa-obj-coff-has-post-fp-rsp-p ops-asc nil)
     (cons 0 0)
     (xa-obj-coff-pick-fpreg-loop ops-asc)))
@@ -232,7 +232,7 @@
 
 ;; Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
 ;; Section symbol indices: .text = 0, .xdata = 8.
-(def xa-obj-coff-build-unwind-loop (entries xrev xoff prev poff prel-rev)
+(def- xa-obj-coff-build-unwind-loop (entries xrev xoff prev poff prel-rev)
   (if (null entries)
     (list (reverse xrev) xoff (reverse prev) poff (reverse prel-rev))
     (let* ((ent (car entries))
@@ -367,7 +367,7 @@
     (error (cat "xa-obj-coff-emit: 32-bit relocation addend out of range for " (cat (str sname) (cat ": " (str val)))))))
 
 ;; Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
-(def xa-obj-coff-proc-trelocs (trelocs text-sz local-m ext-m patch-m acc)
+(def- xa-obj-coff-proc-trelocs (trelocs text-sz local-m ext-m patch-m acc)
   (if (null trelocs)
     (cons (reverse acc) patch-m)
     (let* ((r (car trelocs))
@@ -949,7 +949,7 @@
 
 ;; On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
 ;; Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
-(def xa-be-x64-leaf-chk-loop-td (params pos gi win64-p use-bias acc)
+(def- xa-be-x64-leaf-chk-loop-td (params pos gi win64-p use-bias acc)
   (if (null params)
     acc
     (let ((fty (xa-be-x64-param-fty (car params))))
@@ -1232,7 +1232,7 @@
             ret-ty win64-p))))))
 
 ;; Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-(def xa-be-x64-leaf-compile-clone (lfn flbl c-sym params ret-ty win64-p td)
+(def- xa-be-x64-leaf-compile-clone (lfn flbl c-sym params ret-ty win64-p td)
   (xa-be-x64-leaf-compile-clone-opts lfn flbl c-sym params ret-ty win64-p td nil))
 
 ;; AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).

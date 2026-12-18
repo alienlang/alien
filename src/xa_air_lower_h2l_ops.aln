@@ -1373,7 +1373,7 @@
 ;; Inline 1-level HAMT root lookup for `h.map.get` when map kind is known: symbol-only when `known-sym`, else
 ;; dispatches both tag-3 symbol and tag-0 fixnum keys into the shared 1-level probe; sub-nodes continue non-cold
 ;; via `rt_b_map_get_id_sub` reusing the computed hash.
-(def xa-air-h2l-emit-map-get (m-op k-op known-sym dst st)
+(def- xa-air-h2l-emit-map-get (m-op k-op known-sym dst st)
   (let* ((src (xa-air-h2l-st-src st))
          (bre (xa-air-h2l-fresh-blk st)) (brh (xa-air-h2l-fresh-blk (cdr bre)))
          (brsub (xa-air-h2l-fresh-blk (cdr brh)))
@@ -1886,7 +1886,7 @@
 
 ;; Lower `rt_b_f64_{add,sub,mul,div}` into inline unbox + `l.fadd/fsub/fmul/fdiv` + box (eliding
 ;; guards/boxing when proven safe), with cold runtime fallback.
-(def xa-air-h2l-emit-f64-bin (lop rtn a-op b-op ka kb dst facts attrs st)
+(def- xa-air-h2l-emit-f64-bin (lop rtn a-op b-op ka kb dst facts attrs st)
   (let ((ka1 (or ka (not (null (xa-air-h2l-lookup-unboxed-f64 a-op st)))))
         (kb1 (or kb (not (null (xa-air-h2l-lookup-unboxed-f64 b-op st))))))
     (if (and ka1 kb1)

@@ -66,7 +66,7 @@
 
 ;; Emit host gs: restoration sequence (restoring previous TC[70032] via tc in r11 and host old_gs) using
 ;; r10 = outer_c_rsp; skips TC[70032] store and wrgsbase / arch_prctl when old_gs == tc (already installed).
-(def xa-be-x64-tramp-emit-gs-restore (lprctl ldone acc)
+(def- xa-be-x64-tramp-emit-gs-restore (lprctl ldone acc)
   (->> acc
     (cons '(2 6 10 112))
     ;; rsi = old_gs; skip restore when old_gs == tc
@@ -1064,7 +1064,7 @@
 ;; Emit SysV FFI v2 TC entry setup with optional outlined shared helper (`out-p`). Both `gs:` and `tc-r15`
 ;; admit the 4-slot fast path strictly when `TC[70040]==TC[70072]==TC[70064]==0` and clear ffi-last-err through
 ;; `xa-be-x64-tramp-clear-err-onto`, keeping `rt_lib_err_active` balanced on every export and callback.
-(def xa-be-x64-tramp-sysv-entry-onto-opt (c-sym tc-offs base-off tc-r15-p out-p acc)
+(def- xa-be-x64-tramp-sysv-entry-onto-opt (c-sym tc-offs base-off tc-r15-p out-p acc)
   (let ((l-catch-f (cat ".Ltramp_catf_" c-sym))
         (l-catch-r (cat ".Ltramp_catr_" c-sym)))
     (if out-p
@@ -1114,7 +1114,7 @@
           (cons '(71 73904 11)))))))
 
 ;; Emit SysV FFI v2 normal-return TC restoration with optional outlined shared helper (`out-p`).
-(def xa-be-x64-tramp-sysv-exit-onto-opt (c-sym tc-offs base-off outer-off nparams tc-r15-p out-p acc)
+(def- xa-be-x64-tramp-sysv-exit-onto-opt (c-sym tc-offs base-off outer-off nparams tc-r15-p out-p acc)
   (if out-p
     (->> acc (cons (list 14 7 5 base-off)) (cons '(9 "__xa_x64_tramp_sysv_exit")))
     (let* ((l-cln-r (cat ".Ltramp_clnr_" c-sym))
@@ -1157,7 +1157,7 @@
         (xa-be-x64-tramp-emit-const "2 11 10 144;71 73904 11")))))
 
 ;; Emit SysV FFI v2 nogc fast and reentrant catch handlers with optional outlined shared helpers (`out-p`).
-(def xa-be-x64-tramp-sysv-catch-onto-opt (c-sym tc-offs base-off outer-off tc-r15-p out-p acc)
+(def- xa-be-x64-tramp-sysv-catch-onto-opt (c-sym tc-offs base-off outer-off tc-r15-p out-p acc)
   (let* ((l-catch-f (cat ".Ltramp_catf_" c-sym))
          (l-catch-r (cat ".Ltramp_catr_" c-sym))
          (l-epi-er (cat ".Ltramp_eper_" c-sym)))

@@ -484,7 +484,7 @@
 (def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
 
 ;; Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
-(def xa-tgt-cap-deny-freestanding () -> int 1023)
+(def- xa-tgt-cap-deny-freestanding () -> int 1023)
 
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
@@ -601,7 +601,7 @@
 ;;; ============================================================================
 
 ;; Returns (list kind-num tag min-off max-off var-size-p) or nil
-(def xa-air-kind-info-lo (name)
+(def- xa-air-kind-info-lo (name)
   (cond
     ((equal name "bigint")         '(48  6 -6 -1 t))
     ((equal name "cell")           '(40  5 -5 3  nil))
@@ -644,7 +644,7 @@
 (def- xa-air-tc-slot-decode ((code i64))
   (if (fx< code 0) nil (list (fxand code -2) (if (fx= (fxand code 1) 1) t nil))))
 
-(def xa-air-tc-slot-info-lo (name)
+(def- xa-air-tc-slot-info-lo (name)
   (xa-air-tc-slot-decode (xa-kv-uint name " arena-base:65488 arena-depth:65496 arena-epoch:70112 arena-epoch-gen:70120 arena-epochs:72192 arena-stack:63424 base:0 caps-mask:496 catch-records:8704 catch-top:208 efw:66560 equal-depth:440 errbuf:65536 extra-argc:200 extra-args:513 ext-bytes-live-cnt:73752 ext-bytes-owner-id:73728 ext-bytes-tab-cap:73744 ext-bytes-tab-ptr:73736 ffi-cleanup-top:70064 ffi-depth:70040 ffi-host-gs:70032 ffi-last-err:70048 ffi-saved-fp:70056 ffi-saved-hl:70024 ffi-saved-hp:70016 ffi-tramp-prev:70072 fmt-depth:448 gc-bytes-alloc:160 gc-bytes-live:168 gc-major-cnt:152 gc-minor-cnt:144 ")))
 
 ;; Middle lookup partition (is-major..old-start) mapping TC slot names to (offset scanned-p).
@@ -875,7 +875,7 @@
     (t nil)))
 
 ;; Operation metadata table for AIR-L l.f*..l.l* ops (floats, fences, heap/frame pointers, loads).
-(def xa-air-op-info-l-fl (op)
+(def- xa-air-op-info-l-fl (op)
   (cond
     ((equal op "l.fadd")         '("l" "op" 2 2 0   0))
     ((equal op "l.fsub")         '("l" "op" 2 2 0   0))
@@ -992,7 +992,7 @@
 ;; `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 ;; lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
 ;; `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
-(def xa-air-op-info-v (op)
+(def- xa-air-op-info-v (op)
   (cond
     ((equal op "v.load")      '("l" "op" 3 3 1 16))
     ((equal op "v.store")     '("l" "op" 4 4 2 16))

@@ -140,7 +140,7 @@
 
 ;; Methods of a trait and its supertraits in depth-first pre-order with first-visit de-duplication, as
 ;; `((tlow . method-record) ...)`: the canonical vtable slot order every unit agrees on.
-(def xa-trdyn-slot-order (tlow ctx)
+(def- xa-trdyn-slot-order (tlow ctx)
   (xa-trdyn-order-loop (list tlow) ctx nil nil 0))
 
 ;; Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
@@ -179,7 +179,7 @@
 
 ;; Rules O1 to O4 for one trait (supertraits included): one type parameter, every method dispatching on Self in
 ;; its first parameter, Self nowhere else once bound associated types are substituted, object-safe supertraits.
-(def xa-trdyn-chk-safe (tlow binds ctx d)
+(def- xa-trdyn-chk-safe (tlow binds ctx d)
   (let* ((trec (xa-trmp-trec tlow ctx))
          (tdisp (xa-tr-trait-disp tlow ctx))
          (_k (if (null trec) (error (cat "Type error: unknown trait " (cat tlow " in a dyn type"))) t))
@@ -1068,7 +1068,7 @@
   (or (null c) (equal (xa-tr-ty-key c) "any") (not (null (xa-trdyn-ty-name c))) (xa-tr-ty-open-p c tps)))
 
 ;; Variance check of a pack's effect arguments against the receiver's instance effects (Section 4.4).
-(def xa-trdyn-chk-pack-effs (teps vars eff req tdisp cshow spec)
+(def- xa-trdyn-chk-pack-effs (teps vars eff req tdisp cshow spec)
   (cond
     ((or (null teps) (null eff) (and (null (pairp eff)) (null (pairp req)))) t)
     (t
@@ -1157,7 +1157,7 @@
                       (nth 1 (nth 1 r)) (nth 2 (nth 1 r)))))))))
 
 ;; Thunks of every slot-order method, returning `(names . state)`.
-(def xa-trdyn-thunks (order c dt nm binds ctx st acc)
+(def- xa-trdyn-thunks (order c dt nm binds ctx st acc)
   (if (null order)
     (cons (reverse acc) st)
     (let ((r (xa-trdyn-thunk (car order) c dt nm binds ctx st)))
@@ -1401,7 +1401,7 @@
 ;; packed nominal through the metadata struct's effect variance (re-checking Pass B's variance check whenever the
 ;; checker can express it: it has no contravariance, so a trait with a contravariant parameter records no impl
 ;; type); the result is the packed nominal.
-(def xa-trdyn-eval-pack (spec rhs env kstk state dyn)
+(def- xa-trdyn-eval-pack (spec rhs env kstk state dyn)
   (let* ((nt (xa-trdyn-raw (nth 1 spec) state))
          (d1 (xa-gtyp-chk-loop (list (list (nth 2 rhs) env (xa-trdyn-raw (nth 2 spec) state))) state dyn))
          (dt (if (null (xa-nth-safe 3 spec)) nt (xa-trdyn-raw (nth 3 spec) state)))

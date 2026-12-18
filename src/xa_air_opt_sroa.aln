@@ -1963,7 +1963,7 @@
 
 ;; Per-function `-O2` entry with the module data kinds `dk` (or nil): SROA rounds, then f64 box forwarding, on
 ;; `loop-opt` functions; other functions (the runtime, `-O1` code) are returned unchanged.
-(def xa-air-opt-sroa-fn-dk (fn dk)
+(def- xa-air-opt-sroa-fn-dk (fn dk)
   (if (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")
     (xa-air-sroa-bx-fn (xa-air-sroa-fn-loop fn 6 nil) dk)
     fn))

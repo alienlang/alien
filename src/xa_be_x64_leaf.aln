@@ -104,7 +104,7 @@
 ;; block parameters as SSA definitions, jump/br edges as (target . args), ret operands, each non-entry block's
 ;; parameter names, and all of them. Returns 'fail on any other terminator, a multi-value ret, an edge into entry or a
 ;; block name defined twice (which would bind edges to the wrong parameters).
-(def xa-be-x64-leaf-air-blks (blks b nb entry st)
+(def- xa-be-x64-leaf-air-blks (blks b nb entry st)
   (if (fx>= b nb)
     st
     (let* ((blk (xa-air-v-blk-at blks b))
@@ -290,7 +290,7 @@
 ;; Check one clone instruction: register-only integer or scalar SSE2 ops over ABI-volatile GPRs/XMMs, the RIP-relative
 ;; load of rt_val_t, align16 padding, ret, and branches to clone labels (keys of lm). Any store, memory load, push/pop,
 ;; rsp/rbp/callee-saved use, call, gs:/TC access, syscall, division, AVX or external branch fails.
-(def xa-be-x64-leaf-mins-ok-p-opts (ins lm win64-p)
+(def- xa-be-x64-leaf-mins-ok-p-opts (ins lm win64-p)
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
       ((not (numberp op)) nil)
@@ -368,7 +368,7 @@
 ;; (fall through labels, follow jmp via tails, never revisit a label in seen), clearing each flag an instruction is
 ;; guaranteed to define; succeed once none is left or at ret. A flags reader first (every jcc is one, so the path
 ;; never forks), a jump outside the body or revisit, an unmodelled op or the end of the body fails.
-(def xa-be-x64-leaf-flags-dead-p (xs live tails seen)
+(def- xa-be-x64-leaf-flags-dead-p (xs live tails seen)
   (cond
     ((null live) t)
     ((or (null xs) (not (pairp (car xs)))) nil)
@@ -422,7 +422,7 @@
 
 ;; Report whether xs starts with a fixnum tag check test r, 7; jne L of a register in fixr: its low 3 bits are known
 ;; zero, so the branch is never taken.
-(def xa-be-x64-leaf-tag-chk-p (xs fixr)
+(def- xa-be-x64-leaf-tag-chk-p (xs fixr)
   (and (pairp xs) (pairp (cdr xs)) (pairp (car xs)) (pairp (nth 1 xs))
        (equal (car (car xs)) 13) (equal (nth 2 (car xs)) 7) (xa-be-x64-leaf-in-p (nth 1 (car xs)) fixr)
        (xa-be-x64-leaf-in-p (car (nth 1 xs)) '(5 6)) (equal (nth 1 (nth 1 xs)) "ne")))
@@ -556,7 +556,7 @@
 ;; Copy one reachable block's instructions onto the reversed clone acc up to its first ret or jmp (later ones are dead;
 ;; align16 padding is kept), renaming branch targets through lm with short branches widened to rel32 and conv placed
 ;; before each ret. Returns 'fail when an instruction fails xa-be-x64-leaf-mins-ok-p-opts.
-(def xa-be-x64-leaf-emit-insts (xs lm conv dead win64-p acc)
+(def- xa-be-x64-leaf-emit-insts (xs lm conv dead win64-p acc)
   (if (null xs)
     acc
     (let* ((ins (car xs))
@@ -824,7 +824,7 @@
         (cons (if (pairp p) (cons (car p) (sym (xa-be-x64-param-fty p))) p) acc)))))
 
 ;; Emit x86-64 static C-ABI callback trampolines for ffi-callback descriptors ((cb-label alien-fn params ret-ty) ...).
-(def xa-be-x64-emit-callback-tramps-loop (cbs tgt-desc fn-lbl-map acc)
+(def- xa-be-x64-emit-callback-tramps-loop (cbs tgt-desc fn-lbl-map acc)
   (if (null cbs)
     (reverse acc)
     (let* ((cb (car cbs))
@@ -2338,7 +2338,7 @@
          (base (car bl))
          (cmod2 (cdr bl))
          (cmod3 (if (equal fname "rt_r5_vp8_lpf_hw") (xa-r5x-vp8-p4-shuf-data cmod2) cmod2))
-         (ir (xa-md-rebase-lbls (xa-x64-media-leaf-ir fname) base lim fname (map) nil)))
+         (ir (xa-md-rebase-lbls (xa-md-intern-local-lbls (xa-x64-media-leaf-ir fname) fname) base lim fname (map) nil)))
     (xa-air-ok (list ir cmod3 (list 0 0 0 'fast (list nil 0 t 0))))))
 
 ;;; ============================================================================

@@ -673,7 +673,7 @@
            (t (xa-be-x64-lv-div-tag-uses-p (cdr xs) r (fx- steps 1))))))))
 
 ;; returning `(list next-rem nlive new-out new-lives)` or nil.
-(def xa-be-x64-lv-try-mov-next (ins op rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+(def- xa-be-x64-lv-try-mov-next (ins op rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((dst (nth 1 o0))
         (r (nth 2 o0)))
     (if (or (fx= dst r) (fx= dst 4) (fx= dst 5) (fx= r 4) (fx= r 5) (not (fx= (fxand l0 (fxshl 1 r)) 0))

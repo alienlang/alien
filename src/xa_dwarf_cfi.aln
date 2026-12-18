@@ -963,7 +963,7 @@
         (t (if (null acc) nil (cons (xa-dwc-cs-phase-tag phase) acc)))))))
 
 ;; Scan the leading events of a function for its callee-saved prologue; returns `(saves . mark-spec)` or nil.
-(def xa-dwc-cs-scan (evs phase sp end acc tgts)
+(def- xa-dwc-cs-scan (evs phase sp end acc tgts)
   (let ((r (xa-dwc-cs-scan-acc evs phase sp end acc tgts)))
     (cond
       ((null r) nil)
@@ -1199,7 +1199,7 @@
     (t (xa-dwc-cs-mark-rsp (cdr evs) ps (cons (car evs) acc)))))
 
 ;; Events with the push (or raw-frame store) at offset `p` re-kinded 21 (or 25), or each offset in list `p` re-kinded 26.
-(def xa-dwc-cs-mark (evs p acc)
+(def- xa-dwc-cs-mark (evs p acc)
   (cond
     ((pairp p) (xa-dwc-cs-mark-rsp evs p acc))
     ((null evs) (reverse acc))

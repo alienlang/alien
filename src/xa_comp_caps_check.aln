@@ -240,7 +240,7 @@
                 (xa-fncap-pass2-loop (cdr names) fncaps info stypes has-ee (or pi0 (and (null hasdyn) (null trkd))) safe-info)))))))))
 
 ;; Collects verified non-escaping `'fn` target names from `targs` (recursing into `'lamrec`) into `globs` as `" ?xcok <name>" -> mask`.
-(def xa-fncap-mark-targs-clo-ok (stk info globs acc)
+(def- xa-fncap-mark-targs-clo-ok (stk info globs acc)
   (if (null stk)
     acc
     (let* ((ta (car stk))
@@ -471,7 +471,7 @@
 
 ;; Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
 ;; reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
-(def xa-uq-join-vals (v1 v2)
+(def- xa-uq-join-vals (v1 v2)
   (cond
     ((xa-bor-val-p v1) v1)
     ((xa-bor-val-p v2) v2)
@@ -487,12 +487,12 @@
     (t 'shared)))
 
 ;; Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership.
-(def xa-uq-ro-1arg-p (hn)
+(def- xa-uq-ro-1arg-p (hn)
   (xa-set-has hn " null not pairp symbolp stringp numberp functionp futurep vecp pvecp __xa_plain_vec_p mapp pidp slicep f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp len length vec-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len map-len map-keys strbuf-len strbuf-to-str strbufp i64-vec-sum f64-vec-sum f32-vec-sum i32-vec-sum u8-vec-sum "))
 
 ;; Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
 ;; without consuming ownership.
-(def xa-uq-ro-2arg-p (hn)
+(def- xa-uq-ro-2arg-p (hn)
   (xa-str-in hn
     "vec-ref" "__xa_par_ref" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref"
     "i32-vec-ref" "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
@@ -531,7 +531,7 @@
     (t nil)))
 
 ;; Recognizes fresh-allocating vector/SIMD builtins that only borrow all their input arguments read-only.
-(def xa-uq-fresh-ro-p (hn argc)
+(def- xa-uq-fresh-ro-p (hn argc)
   (or (and (equal argc 2)
         (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
           "f32-vec-add" "f32-vec-scale" "i32-vec-add"
@@ -584,7 +584,7 @@
 ;; Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
 ;; `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
 ;; reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
-(def xa-uq-ro-upd-borrows (hn ro targ env)
+(def- xa-uq-ro-upd-borrows (hn ro targ env)
   (let ((bs (xa-uq-collect-ro-borrows ro env nil)))
     (if (and (xa-str-in hn "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-byte-op" "u8-vec-lut256"
                         "u8-vec-swizzle4" "u8-vec-deinterleave" "u8-vec-interleave" "u8-vec-macc-u8"
@@ -599,7 +599,7 @@
 
 ;; Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 ;; (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
-(def xa-uq-eval-ro-upd (hn args tidx env dead uid kstk state)
+(def- xa-uq-eval-ro-upd (hn args tidx env dead uid kstk state)
   (let* ((ro (xa-uq-drop-nth args tidx 0 nil))
          (targ (nth tidx args))
          (bs (xa-uq-ro-upd-borrows hn ro targ env))
@@ -639,7 +639,7 @@
 
 ;; Looks up a variable in the uniqueness env, rejecting use-after-consume and closure capture, returning
 ;; `'shared` on borrow or `'uvar` on move.
-(def xa-uq-sym-readable-ent (nm borrow-p env dead)
+(def- xa-uq-sym-readable-ent (nm borrow-p env dead)
   (let ((hit (xa-avl-get nm (xa-uq-env-vars env))))
     (if (null hit)
       'shared
@@ -685,7 +685,7 @@
 
 ;; Rejects first-class value references to functions with `!unique` parameters (which cannot be checked
 ;; across `funcall`/`apply`).
-(def xa-uq-chk-fn-val (sym env state)
+(def- xa-uq-chk-fn-val (sym env state)
   (let ((nm (str sym)))
     (if (and (null (xa-sb-has-p nm (xa-uq-env-vars env)))
              (xa-uq-has-uniq-param-p nm state))
@@ -747,7 +747,7 @@
 
 ;; Special-form dispatcher for the uniqueness checker handling `__xa_uniq`, `with-arena`, `let*`, `mv-let`,
 ;; `lambda`, loops, branches, and calls.
-(def xa-uq-eval-form (hn args borrow-p env dead uid kstk state)
+(def- xa-uq-eval-form (hn args borrow-p env dead uid kstk state)
   (cond
     ((equal hn "__xa_uniq")
      (let* ((ubase (if (pairp args) (car args) nil))
@@ -911,7 +911,7 @@
          state)))))
 
 ;; Enforces `with-arena` outer-mutation bans and rejects assigning to `!unique` variables in `__xa_setq`.
-(def xa-uq-eval-setq (args env dead uid kstk state)
+(def- xa-uq-eval-setq (args env dead uid kstk state)
   (if (null (pairp args))
     (xa-uq-cont 'shared dead uid kstk state)
     (let ((v (car args)))
@@ -950,7 +950,7 @@
         state))))
 
 ;; Collects `(vuid . var-name)` pairs for every bare-symbol `!T` argument borrowed by a call so sibling args cannot consume them.
-(def xa-uq-collect-ro-borrows (args env acc)
+(def- xa-uq-collect-ro-borrows (args env acc)
   (if (null args)
     acc
     (let ((a0 (car args)))
@@ -963,7 +963,7 @@
         (xa-uq-collect-ro-borrows (cdr args) env acc)))))
 
 ;; Verifies that no `!T` variable borrowed by an earlier argument of a call was consumed by a later sibling argument.
-(def xa-uq-check-borrows (borrows dead)
+(def- xa-uq-check-borrows (borrows dead)
   (if (null borrows)
     t
     (let ((b (car borrows)))
@@ -972,14 +972,14 @@
         (xa-uq-check-borrows (cdr borrows) dead)))))
 
 ;; Evaluates read-only builtin arguments, borrowing bare-symbol `!T` variables while rejecting consumption in sibling args.
-(def xa-uq-eval-ro-args-loop (args env dead uid kstk state)
+(def- xa-uq-eval-ro-args-loop (args env dead uid kstk state)
   (if (null args)
     (xa-uq-cont 'shared dead uid kstk state)
     (let ((a0 (car args)))
       (xa-uq-eval a0 (symbolp a0) env dead uid (cons (list 'ro-arg (cdr args) env) kstk) state))))
 
 ;; Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
-(def xa-uq-eval-ro-args (args0 env dead uid kstk state)
+(def- xa-uq-eval-ro-args (args0 env dead uid kstk state)
   (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows args env nil)))
     (xa-uq-eval-ro-args-loop args env dead uid
@@ -1001,7 +1001,7 @@
 
 ;; Call dispatcher for the uniqueness checker handling parallel ops, user fns with `!T` params/returns,
 ;; read-only borrows, updaters, and fresh constructors.
-(def xa-uq-eval-call (hn args borrow-p env dead uid kstk state)
+(def- xa-uq-eval-call (hn args borrow-p env dead uid kstk state)
   (cond
     ((and (xa-nt-cast-head-p hn) (pairp (cdr args))) (xa-uq-eval (nth 1 args) borrow-p env dead uid kstk state))
     ((equal hn "__xa_par_vec")
@@ -1482,7 +1482,7 @@
 
 ;; Runs affine/linear uniqueness and `with-arena` purity checking on a slice of function names, skipping functions
 ;; proven free of `!unique` signatures, `with-arena`/`__xa_uniq`/unique lambdas, and `!unique`-param references.
-(def xa-uq-check-funs-fast (names funs utbl globs stypes saw-hasu hasu-map upset)
+(def- xa-uq-check-funs-fast (names funs utbl globs stypes saw-hasu hasu-map upset)
   (if (null names)
     t
     (let* ((fn (car names))
@@ -1526,7 +1526,7 @@
 
 ;; Runs uniqueness checking across `names`, parallelizing via `pmap-vec` only for large modules (>=1024 non-sandbox
 ;; functions) so smaller compiles never pay an early multicore promotion barrier.
-(def xa-uq-check-funs-par (names funs utbl globs stypes sb)
+(def- xa-uq-check-funs-par (names funs utbl globs stypes sb)
   (let* ((saw-hasu (xa-sb-has-p " ?saw_uq_hasu" utbl))
          (saw-ment (xa-sb-has-p " ?saw_uq_mentions" utbl))
          (hasu-map (if saw-hasu (xa-sb-get-val " ?uq_hasu_funs" utbl) nil))
@@ -1558,7 +1558,7 @@
 
 ;; Populates `utbl` with external `.xao2` ` ?xu <fn>` uniqueness parameter masks so cross-module calls
 ;; enforce `!T` ownership.
-(def xa-uq-build-tbl-loop (ks globs funs utbl)
+(def- xa-uq-build-tbl-loop (ks globs funs utbl)
   (if (null ks)
     utbl
     (let ((k (car ks)))
@@ -1615,7 +1615,7 @@
         (xa-uq-ps-has-uniq-p (cdr ps))))))
 
 ;; Fast-path scan detecting whether an expression tree uses `__xa_uniq`, `with-arena`, or `!T` lambda params.
-(def xa-uq-scan-exprs-p (stk)
+(def- xa-uq-scan-exprs-p (stk)
   (if (null stk)
     nil
     (let ((e (car stk))
@@ -1646,7 +1646,7 @@
               (xa-uq-scan-exprs-p s2))))))))
 
 ;; Fast-path scan checking whether any function body in the module requires running the uniqueness/arena checker.
-(def xa-uq-scan-funs-uses-p (names funs)
+(def- xa-uq-scan-funs-uses-p (names funs)
   (if (null names)
     nil
     (let ((frec (xa-sb-get-val (car names) funs)))

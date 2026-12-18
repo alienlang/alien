@@ -35,7 +35,7 @@
   (reverse (xa-air-rt-pal-concat-rev groups nil)))
 
 ;; Extract k little-endian bytes from an unsigned 64-bit integer for static table emission.
-(def xa-air-rt-pal-u64-bytes (v k acc)
+(def- xa-air-rt-pal-u64-bytes (v k acc)
   (if (<= k 0)
     (reverse acc)
     (let ((q (/ v 256)))
@@ -1146,7 +1146,7 @@
     (xa-append-fast (xa-air-rt-pal-sync-net-trampoline))
     (xa-append-fast (xa-air-rt-pal-sync-net-threads))))
 
-(def xa-air-rt-pal-sync-net-routines ()
+(def- xa-air-rt-pal-sync-net-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-pal-sync-net-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Emit the cold stock Linux ELF64 vDSO resolver. Other targets never call these helpers.
@@ -1603,7 +1603,7 @@
     (xa-append-fast (xa-air-rt-pal-compat-fd-and-paths))
     (xa-append-fast (xa-air-rt-pal-compat-memory-and-time))))
 
-(def xa-air-rt-pal-compat-routines ()
+(def- xa-air-rt-pal-compat-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-pal-compat-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start

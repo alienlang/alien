@@ -2321,7 +2321,7 @@
     (let ((r (xa-air-opt-loop-sr-init (car cands) b0 lp iv fx am ms))) (xa-air-opt-loop-sr-inits (cdr cands) b0 lp iv fx am (cdr r) (cons (car r) acc)))))
 
 ;; New header params (q i64), latch increments `(= (qn i64) (l.add q s))`, latch extra args, subst, and taken.
-(def xa-air-opt-loop-sr-names (cands qs fx taken ps incs las subst)
+(def- xa-air-opt-loop-sr-names (cands qs fx taken ps incs las subst)
   (if (null cands) (list (reverse ps) (reverse incs) (reverse las) subst taken)
     (let* ((q (xa-air-opt-licm-fresh "lv_q" "_" 0 (vec-ref fx 2) taken)) (qn (xa-air-opt-licm-fresh "lv_qn" "_" 0 (vec-ref fx 2) (put taken q t))))
       (xa-air-opt-loop-sr-names (cdr cands) (cdr qs) fx (put (put taken q t) qn t) (cons (list q "i64") ps)
@@ -2335,7 +2335,7 @@
 
 ;; Strength reduction of one plain-add loop: admits `l.mul` up to `room`, then `l.shl` within x86-64 caller-saved GPR
 ;; headroom `7 - clob_union - gp_live` (using backend clobber union and CFG live-through liveness).
-(def xa-air-opt-loop-lsr (fn fx lp iv)
+(def- xa-air-opt-loop-lsr (fn fx lp iv)
   (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2))
          (gp-hps (xa-air-opt-loop-lsr-hdr-gp (xa-air-blk-params (vec-ref blocks (vec-ref lp 0))) 0))
          (room (if (eq (vec-ref iv 8) 'add) (if (fx< gp-hps 8) 2 (fx- 10 gp-hps)) 0))
@@ -2920,7 +2920,7 @@
     (and (vecp blocks) (xa-air-opt-loop-attr-any-p blocks 0 (vec-len blocks) "lv-avx512"))))
 
 ;; Blocks `b..nb-1` with every `attr` select `br c T F` rewritten to unmarked `jump F`.
-(def xa-air-opt-lv-attr-unsel (blocks (b i64) (nb i64) (attr str) acc)
+(def- xa-air-opt-lv-attr-unsel (blocks (b i64) (nb i64) (attr str) acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term))))
       (xa-air-opt-lv-attr-unsel blocks (fx+ b 1) nb attr

@@ -713,7 +713,7 @@
 
 ;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
 ;; `pfold`, `map-fold`); returns `nil` if unhandled.
-(def xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
+(def- xa-gtyp-eval-ho-bi-core (hn argc args_orig arg_vals env state dyn)
   (cond
     ((and (equal hn "map-fold") (fx= argc 3)) (xa-gtyp-apply-map-fold hn args_orig arg_vals env state dyn))
     ((and (equal hn "pfold") (fx= argc 4)) (xa-gtyp-apply-pfold hn args_orig arg_vals env state dyn))

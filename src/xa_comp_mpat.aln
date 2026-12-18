@@ -31,7 +31,7 @@
   (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (string-downcase (str (car p))) ""))
 
 ;; True for a `(record ...)` pattern.
-(def xa-mpat-rec-p (p)
+(def- xa-mpat-rec-p (p)
   (equal (xa-mpat-hn p) "record"))
 
 ;; True for a `(: p T)` type pattern.
@@ -114,7 +114,7 @@
         (xa-mpat-parse-fields (cdr items) (xa-avl-put k t seen) (cons f acc))))))
 
 ;; Parses a record pattern into `(fields open-p)`; fields keep their written order.
-(def xa-mpat-parse-rec (p)
+(def- xa-mpat-parse-rec (p)
   (let ((ir (xa-mpat-rec-items (cdr p) nil)))
     (list (xa-mpat-parse-fields (car ir) nil nil) (cdr ir))))
 

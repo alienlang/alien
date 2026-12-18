@@ -893,7 +893,7 @@
           (nth 2 res) (nth 3 res) (nth 4 res) (nth 5 res) (nth 6 res))))))
 
 ;; Collapse single-predecessor straight-line jump chains to a fixpoint (only runs when block count > 96).
-(def xa-be-leaf-ub-merge (s rnd fuel)
+(def- xa-be-leaf-ub-merge (s rnd fuel)
   (let* ((cs (if (fx<= (nth 3 s) 0) nil (xa-be-leaf-ub-merge-cands (nth 0 s))))
          (s1 (if (null cs) (list (nth 0 s) (nth 1 s) nil (nth 3 s)) (xa-be-leaf-ub-try-r10m-batch (list (nth 0 s) (nth 1 s) nil (nth 3 s)) rnd cs))))
     (if (or (not (nth 2 s1)) (fx<= fuel 1) (fx<= (nth 3 s1) 0))
@@ -983,7 +983,7 @@
 ;; select fusion (R15, on its own attempt counter), the untagging passes (R11p, R16, R12, R13, and the loop-raw R14 / R12g
 ;; variant), guarded W2 injection (`R9g`) for un-witnessed divisions at `touched == false`, `u32` stripping /
 ;; witnessed `nz`, dead-code removal, and monotone `R18cse` pure-op CSE.
-(def xa-be-leaf-ub-finish (s f used-nc)
+(def- xa-be-leaf-ub-finish (s f used-nc)
   (let* ((sm (if (and (fx> (nth 3 s) 0) (xa-be-leaf-ub-over-cap-p (nth 0 s))) (xa-be-leaf-ub-merge s f 16)
                s))
          (s0 (xa-be-leaf-ub-warm (list (xa-be-leaf-rw-bump-round (nth 0 sm) f) (nth 1 sm) nil (nth 3 sm))))
@@ -1018,7 +1018,7 @@
 ;; instruction cost (`xa-be-leaf-ub-cost`) lower by at least 8 (half a loop instruction); otherwise the base result
 ;; stands, so code the new rules cannot clearly improve is unchanged. A kept loop-raw state carries the base state rb as
 ;; a fifth element, the base-variant result the drivers compare it against at machine level.
-(def xa-be-leaf-ub-finish-loopraw (s2 f used-nc)
+(def- xa-be-leaf-ub-finish-loopraw (s2 f used-nc)
   (let* ((s1p (xa-be-leaf-ub-untag-r11p s2 f)) (r0 (nth 0 s1p)) (had-u (mapp (get r0 "usm")))
          (s1w (if (and (not had-u) (xa-be-leaf-rw-big-p r0))
                 (list (xa-be-leaf-rw-ensure-sites r0) (nth 1 s1p) (nth 2 s1p) (nth 3 s1p)) s1p)))
@@ -1028,7 +1028,7 @@
         (if had-u out (xa-be-leaf-ub-clr-usm-st out))))))
 ;; R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
 ;; budget; the result carries s2's remaining budget unchanged.
-(def xa-be-leaf-ub-r15-pass (s2 f)
+(def- xa-be-leaf-ub-r15-pass (s2 f)
   (let* ((cs (xa-be-leaf-ub-insts-where (nth 0 s2) (get (nth 0 s2) "order") '("l.select") nil nil))
          (r (if (null cs) s2 (xa-be-leaf-ub-try-each (list (nth 0 s2) (nth 1 s2) (nth 2 s2) (xa-list-len cs)) f 'R15 cs))))
     (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 s2))))
@@ -1066,7 +1066,7 @@
           (list (nth 0 ra) (nth 1 ra) (nth 2 ra) (nth 3 ra) rb) rb)))))
 
 ;; Loop-weighted static instruction cost of ref (cyclic blocks weighted 16x; `cost-go` with `live-p` t skips dead pure defs).
-(def xa-be-leaf-ub-cost (ref) (xa-be-leaf-ub-cost-go (xa-be-leaf-ub-ensure-cycm ref) (get ref "order") nil 0))
+(def- xa-be-leaf-ub-cost (ref) (xa-be-leaf-ub-cost-go (xa-be-leaf-ub-ensure-cycm ref) (get ref "order") nil 0))
 ;; Accumulate instruction/runtime/bail cost across blocks `ns` (`live-p` skips dead pure defs in `cnt-insts`).
 (def- xa-be-leaf-ub-cost-go (ref ns live-p acc)
   (if (null ns) acc (let ((k (xa-be-leaf-ub-cnt-insts ref (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))) live-p 0)))
@@ -1172,7 +1172,7 @@
 ;; never turn a qualifying clone into a decline.
 (def xa-be-leaf-ub-untag (s f g) (xa-be-leaf-ub-untag-rest (xa-be-leaf-ub-untag-r11p s f) s f g))
 ;; The R11p transactions of the untagging passes (shared by both variants of `xa-be-leaf-ub-finish-loopraw`).
-(def xa-be-leaf-ub-untag-r11p (s f) (xa-be-leaf-ub-try-each s f 'R11p (xa-be-leaf-ub-ptr-params (nth 0 s) (get (nth 0 s) "params") nil)))
+(def- xa-be-leaf-ub-untag-r11p (s f) (xa-be-leaf-ub-try-each s f 'R11p (xa-be-leaf-ub-ptr-params (nth 0 s) (get (nth 0 s) "params") nil)))
 ;; The untagging passes after R11p (state s1p) on the pre-untag state s. The loop-raw variant (g) stops right after
 ;; R14 when R14 applied nothing: its caller then discards it.
 ;; R16 candidates: `i64` words of a structurally `Z` fix.word, in block order.
@@ -1293,7 +1293,7 @@
 
 ;; Audited AIR-L allowlist of unified leaf clones (Section 3.3): pure scalar ops, scalar FP, `ffi`-capable foreign
 ;; memory ops, carry/overflow, and division (destination `i64`). Every other opcode fails closed.
-(def xa-be-leaf-ub-op-ok-p (op)
+(def- xa-be-leaf-ub-op-ok-p (op)
   (or (xa-be-x64-leaf-air-op-ok-p op) (xa-set-has op
         " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fmin l.fmax l.fcmp l.cvt.f64.i64 l.cvt.i64.f64 l.bitcast l.i64.to.ptr l.alloca l.load l.loadx l.store l.storex l.memcpy l.cvt.f64.f32 l.cvt.f32.f64 l.umulh l.mulh l.add.c l.sub.c l.add.ovf l.sub.ovf l.mul.ovf l.sdiv l.srem l.udiv l.urem ")))
 
@@ -1324,7 +1324,7 @@
 ;; True when every site in `ss` is a proven in-bounds read-only load on immutable `.rodata` entry `re` via `(var nm)`.
 ;; Byte-buffer LUTs (`'str`, `'u8v`) admit `i8`/`i16`/`i32`/`i64` loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-i64-at`,
 ;; `bytes-u64-at`), and all LUT kinds admit constant base offsets `disp >= base` (`C + idx`) proven strictly in `[0, n*eb)`.
-(def xa-be-leaf-ub-ro-sites-ok-p (an nm re ss)
+(def- xa-be-leaf-ub-ro-sites-ok-p (an nm re ss)
   (if (null ss) t (let* ((s (car ss)) (inst-p (eq (nth 1 s) 'inst)) (bn (nth 0 s)) (i (nth 2 s))
            (op (if inst-p (xa-be-leaf-rw-op i) "")) (as (if inst-p (xa-air-inst-args i) nil))
            (k (car re)) (n (nth 1 re)) (na (xa-list-len as))
@@ -1408,7 +1408,7 @@
 ;; Terminator obligation: `jump`, `br`, `switch`, `ret`, or `(trap "leaf_bail")` with zero extra operands;
 ;; strict bailouts require strict `touched-effect == false` (`tch`), and only per-site verified `R8e` blocks
 ;; in `r8eb` may use read-only `wr-touched == false` (`wtch`).
-(def xa-be-leaf-ub-terms-ok-p (ref ns tch wtch r8eb)
+(def- xa-be-leaf-ub-terms-ok-p (ref ns tch wtch r8eb)
   (cond ((null ns) t)
     ((let* ((bn (car ns)) (b (xa-be-leaf-rw-blk ref bn)) (op (xa-be-leaf-rw-top b)))
        (or (equal op "jump") (equal op "br") (equal op "switch") (equal op "ret")
@@ -1419,7 +1419,7 @@
 
 ;; Closed-sort obligation for every `val` value (instruction destinations and block/function parameters): it must be
 ;; `val-fx` (re-derived `Z` at its definition); any `val` with no sort (nil, BigInt, heap, boxes) declines.
-(def xa-be-leaf-ub-vals-fx-p (ref an ns)
+(def- xa-be-leaf-ub-vals-fx-p (ref an ns)
   (cond ((null ns) t)
     ((xa-be-leaf-ub-blk-vals-fx-p ref an (car ns)) (xa-be-leaf-ub-vals-fx-p ref an (cdr ns))) (t nil)))
 (def- xa-be-leaf-ub-blk-vals-fx-p (ref an bn)
@@ -1679,7 +1679,7 @@
         (t (xa-be-leaf-ub-exit-maps (cdr es) mm rm r0s r8m))))))
 
 ;; Follow R10m owner chain with path-compression memoization (`(owner . memo1)`), bounded at 1024 hops.
-(def xa-be-leaf-ub-owner-memo (mm memo bn)
+(def- xa-be-leaf-ub-owner-memo (mm memo bn)
   (if (has memo bn) (cons (get memo bn) memo) (xa-be-leaf-ub-owner-walk mm memo bn nil 1024)))
 (def- xa-be-leaf-ub-owner-walk (mm memo cur trail fuel)
   (cond ((has memo cur) (cons (get memo cur) (xa-be-leaf-ub-memo-fill memo trail (get memo cur))))
@@ -2225,7 +2225,7 @@
 ;; (4) `R8edge` (redirecting `touched == false` cold edges into a fresh bail block),
 ;; (5) strict `touched == false` `R8nc` dominator/deferred fallback, (6) direct deferred `wr-touched == false` `R8ncro`
 ;; (never runs `dom-scan`, so hot dominating load blocks are not selected solely for dominating an irreducible block).
-(def xa-be-leaf-ub-r8nc-phase (s r cap fuel used-p)
+(def- xa-be-leaf-ub-r8nc-phase (s r cap fuel used-p)
   (let* ((ref (nth 0 s)) (ord0 (get ref "order")))
     (if (or (fx<= fuel 0) (fx<= (nth 3 s) 0) (fx> (map-len (get ref "blk")) (xa-be-leaf-ub-pre-max-blks))
             (and (xa-be-leaf-ub-insts-ok-p ref ord0) (not (xa-be-leaf-ub-has-r8e-trap-p ref ord0)))) (list s r used-p)
@@ -2279,7 +2279,7 @@
     (xa-be-leaf-ub-r8nc-phase (car rr) (cdr rr) cap (fx- fuel 1) t)))
 ;; Same as `xa-be-leaf-ub-r8nc-step` for `R8ncro`, verifying across resumed rounds AND subsequent late steps that no
 ;; excluded `div0`/`rt_div_zero`/scalar-FFI block recorded in `"r8ncro-excl"` was transitively pruned.
-(def xa-be-leaf-ub-r8nc-step-ro (s1 r1 cap fuel)
+(def- xa-be-leaf-ub-r8nc-step-ro (s1 r1 cap fuel)
   (let* ((rr (xa-be-leaf-ub-rounds s1 (fx+ r1 1) (fx+ r1 16) (xa-be-leaf-ub-irred-count (nth 0 s1)))) (s2 (car rr)))
     (if (xa-be-leaf-rw-excl-missing-p (nth 0 s2) (get (nth 0 s2) "r8ncro-excl")) nil
       (let ((res (xa-be-leaf-ub-r8nc-phase s2 (cdr rr) cap (fx- fuel 1) t)))
@@ -2287,7 +2287,7 @@
 
 ;; Search-only profitability gate for `R8nc`-assisted clones: rejects degenerate error-only stubs that ONLY return
 ;; negative error constants/phis with zero return-reaching foreign memory ops and zero non-negative fast-path returns.
-(def xa-be-leaf-ub-r8nc-profitable-p (ref)
+(def- xa-be-leaf-ub-r8nc-profitable-p (ref)
   (or (xa-be-leaf-ub-has-ret-mem-op-p ref (get ref "order")) (let* ((ra (xa-be-leaf-rw-an ref)) (an (cdr ra)))
         (and (not (eq an 'fail)) (xa-be-leaf-ub-has-good-ret-p (car ra) an (get ref "order") nil)))))
 ;; True when at least one `ret` block is reachable in the CFG from block `bn` (rejects dead-load-then-always-bail stubs).
@@ -2379,7 +2379,7 @@
             (t nil)))))
 ;; Shared prefix replay `(k . ref-k)` of scripts a and b: k their common prefix length and ref-k the replay of those
 ;; steps from fn ('fail when the prefix fails), so the loop-raw and base results each replay only their own suffix.
-(def xa-be-leaf-ub-shared-pre (fn cps cret mdata a b)
+(def- xa-be-leaf-ub-shared-pre (fn cps cret mdata a b)
   (let ((k (xa-be-leaf-ub-common-len a b 0)))
     (cons k (xa-be-leaf-ub-replay-n (xa-be-leaf-rw-of-fn-ex fn cps cret (xa-be-leaf-md-bigs-ro mdata)) a k))))
 ;; Length of the common prefix of step lists a and b.

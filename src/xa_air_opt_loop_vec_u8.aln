@@ -16,7 +16,7 @@
 ;;; ============================================================================
 
 ;; Matches an `i8` load index as unit-stride `(cons 'zero nil)` or offset `(cons 'tag off)` / `(cons 'raw off)`.
-(def xa-air-opt-lv-u8-idx-off (idx lp iv fx)
+(def- xa-air-opt-lv-u8-idx-off (idx lp iv fx)
   (let* ((pn (vec-ref iv 1)) (pval (vec-ref iv 2))
          (op (xa-air-opt-loop-def-op idx fx)) (args (xa-air-opt-loop-def-args idx fx)))
     (cond
@@ -40,7 +40,7 @@
       (t nil))))
 
 ;; Matches `(l.loadx (type i8) base idx 1 11)` from invariant `u8-vec` with unit-stride or offset index.
-(def xa-air-opt-lv-u8-loadx-off (a lp iv fx)
+(def- xa-air-opt-lv-u8-loadx-off (a lp iv fx)
   (let* ((ins (if (xa-air-opt-licm-var-p a) (xa-air-opt-loop-def (nth 1 a) fx) nil))
          (args (if (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.loadx"))
                  (xa-air-inst-args ins)
@@ -69,7 +69,7 @@
     (if (and (pairp za) (fx= (xa-list-len za) 2)) (xa-air-opt-lv-u8-loadx-off (nth 1 za) lp iv fx) nil)))
 
 ;; Matches a signed byte `s8` or masked u7 (`b & m`, `0 <= m <= 127`) `u8-vec` operand: `(list kind base off mask)`.
-(def xa-air-opt-lv-s8-term (a tag-p lp iv fx)
+(def- xa-air-opt-lv-s8-term (a tag-p lp iv fx)
   (let* ((op (xa-air-opt-loop-def-op a fx)) (args (xa-air-opt-loop-def-args a fx))
          (bias (if tag-p 1024 128)) (a0 (if (pairp args) (nth 0 args) nil))
          (a1 (if (fx>= (xa-list-len args) 2) (nth 1 args) nil)) (k1 (if (null a1) nil (xa-air-opt-loop-imm a1))))
@@ -115,7 +115,7 @@
 ;;; ============================================================================
 
 ;; Emits overflow-free sum `(mo + hi)` and `(mo + lo)` bounds checks for an offset-indexed `u8-vec` term.
-(def xa-air-opt-lv-u8-chk-off (mb os pr b0 lm1 iv lp fx am ms)
+(def- xa-air-opt-lv-u8-chk-off (mb os pr b0 lm1 iv lp fx am ms)
   (let ((mo (xa-air-opt-loop-mat (cdr os) lp fx am ms 0)))
     (if (null mo) nil
       (let* ((tag-p (eq (car os) 'tag))
@@ -199,7 +199,7 @@
               (nth 1 vh))))))
 
 ;; Builds the 16-wide `v.sdot` loop body block: returns `(blk . taken)`.
-(def xa-air-opt-lv-u8-sdot-body (vb-nm vh-nm hvars evars xv ta tb iv fx taken)
+(def- xa-air-opt-lv-u8-sdot-body (vb-nm vh-nm hvars evars xv ta tb iv fx taken)
   (let* ((vbty (list 'vec "i8" 16)) (vty (list 'vec "i32" 4)) (ms0 (xa-air-opt-loop-ms taken))
          (u (if (vec-ref iv 2) (xa-air-opt-loop-emit ms0 "lv_vu" "i64" "l.sar" (list xv '(imm-i 3)) fx)
               (cons xv ms0)))
@@ -224,7 +224,7 @@
     (cons blk (vec-ref (cdr in) 1))))
 
 ;; Builds the `v.sdot` horizontal reduction exit block jumping to the scalar remainder loop.
-(def xa-air-opt-lv-u8-sdot-exit (ve-nm lp spec fx taken)
+(def- xa-air-opt-lv-u8-sdot-exit (ve-nm lp spec fx taken)
   (let* ((vty (list 'vec "i32" 4)) (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (r (xa-air-opt-loop-name-vals hps fx (map) taken)) (eps0 (xa-air-opt-loop-ren-params hps (car r) nil))
          (hvs (xa-air-sroa-param-vars eps0 nil))
@@ -240,7 +240,7 @@
 ;;; ============================================================================
 
 ;; True when `op` with `attrs` is a plain non-safepoint memory store that cannot allocate, move objects, or run GC.
-(def xa-air-opt-gvn-store-only-p (op attrs)
+(def- xa-air-opt-gvn-store-only-p (op attrs)
   (and (not (xa-air-opt-gvn-special-attrs-p attrs))
        (or (equal op "l.store") (equal op "l.storex") (equal op "v.store"))))
 
@@ -996,7 +996,7 @@
         (if (null tm) pm (xa-air-opt-l-dp-count-ops (xa-air-term-args tm) blkidx pm))))))
 
 ;; `-O2` branchless `f64-abs` lowering.
-(def xa-air-opt-l-fabs-fn (fn)
+(def- xa-air-opt-l-fabs-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)
             (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks)
@@ -1408,7 +1408,7 @@
           (xa-air-opt-h-mv-prefact-loop (cdr funcs) orig init (cons nfn acc) (or chg fchg)))))))
 
 ;; Module-level `-O2` multi-value return-slot fact propagation for native pipelines.
-(def xa-air-opt-h-mv-stamp-fns (funcs)
+(def- xa-air-opt-h-mv-stamp-fns (funcs)
   (if (not (xa-air-opt-par-any-loop-opt-p funcs)) funcs
     (let ((init (xa-air-opt-h-mv-init funcs (map))))
       (if (fx= (map-len init) 0) funcs
@@ -1422,7 +1422,7 @@
     nil))
 
 ;; Seeds `fm` with verified per-slot facts for `val` destinations of a direct multi-value `call`.
-(def xa-air-opt-h-mv-seed-loop (dsts fs fm)
+(def- xa-air-opt-h-mv-seed-loop (dsts fs fm)
   (if (or (null dsts) (null fs)) fm
     (let* ((d (car dsts)) (f (car fs))
            (nfm (if (and (not (null f)) (equal (xa-air-v-param-type d) "val"))
@@ -2794,7 +2794,7 @@
         (if (null nfn) fn (xa-air-opt-lv-unbox-f64-fn nfn (fx- rem 1)))))))
 
 ;; Sum invariant offset list `invs` via `l.add.ovf`: returns `(list mo ovfs ms)` or nil.
-(def xa-air-opt-lv-fr-sum-invs (invs lp fx am ms cur ovfs)
+(def- xa-air-opt-lv-fr-sum-invs (invs lp fx am ms cur ovfs)
   (if (null invs) (list cur ovfs ms)
     (let ((m (xa-air-opt-loop-mat (car invs) lp fx am ms 0)))
       (cond
@@ -2959,7 +2959,7 @@
               (t nil))))))))
 
 ;; Materialize and broadcast a list of byte constants `ks` at `(vec i8 16)` in the preheader: `(list vscs conds ms)`.
-(def xa-air-opt-lv-u8-bcast-ks (ks vty conds ms fx acc)
+(def- xa-air-opt-lv-u8-bcast-ks (ks vty conds ms fx acc)
   (if (null ks) (list (reverse acc) conds ms)
     (let* ((kv (xa-air-opt-loop-emit ms "lv_uk" "i64" "l.add" (list (list 'imm-i (car ks)) '(imm-i 0)) fx))
            (vb (xa-air-opt-loop-emit (cdr kv) "lv_uv" vty "v.broadcast" (list (list 'imm-type vty) (car kv)) fx)))
