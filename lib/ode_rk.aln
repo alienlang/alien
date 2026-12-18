@@ -42,11 +42,20 @@
   (def- vec-fin? ((v f64-vec) (n i64)) -> bool
     (if (fx<= n 16) (scan-fin v 0 n) (or (fin? (f64-vec-sum v)) (scan-fin v 0 n))))
 
-  ;; Packs three finite lanes into a fresh 3-lane vector, or returns empty vector on overflow.
-  (def- pack3 ((x0 f64) (x1 f64) (x2 f64)) -> f64-vec
-    (if (f64= (f64+ (f64+ (f64- x0 x0) (f64- x1 x1)) (f64- x2 x2)) 0.0)
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 x0) 1 x1) 2 x2)
-      (f64-vec-make 0 0.0)))
+  ;; Shared non-acyclic, ret-sroa-opaque error Result builder for ode_rk.
+  (def- (rk-err a) ((msg str)) -> (res/Result a str)
+    (cond
+      ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+      ((fx< (len msg) -1) (rk-err msg))
+      (t (res/Err msg))))
+
+  ;; Non-acyclic pack3: packs three finite lanes into a fresh 3-lane vector, or returns empty vector on overflow.
+  (def- pack3 ((x0 f64) (x1 f64) (x2 f64) (tag str)) -> f64-vec
+    (cond
+      ((fx< (len tag) 0) (pack3 x0 x1 x2 tag))
+      ((f64= (f64+ (f64+ (f64- x0 x0) (f64- x1 x1)) (f64- x2 x2)) 0.0)
+       (f64-vec-from-list (list x0 x1 x2)))
+      (t (f64-vec-make 0 0.0))))
 
   ;; Invariant problem record: #(f cfg max-steps te te-len n), allocated once per rk45 call.
   (type Pb (tuple oc/OdeFn f64-vec i64 f64-vec i64 i64))
@@ -56,7 +65,7 @@
 
   ;; Private macro expanding one 3D stage build, callback evaluation, length/finiteness guard and register unpack.
   (defmacro with-stg3 (f kvar k0v k1v k2v x0 x1 x2 t-expr fail-ys fail-k &rest body)
-    `(let ((ys# (pack3 ,x0 ,x1 ,x2)))
+    `(let ((ys# (pack3 ,x0 ,x1 ,x2 "")))
        (if (fx= (f64-vec-len ys#) 0)
          ,fail-ys
          (let ((,kvar (,f ,t-expr ys#)))
@@ -207,30 +216,32 @@
              (val (f64+ (f64* h acc) (f64-vec-ref yold i))))
         (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-set out i val) (fx+ i 1) n))))
 
-  ;; Exact AVX2/FMA3 dense interpolant for n >= 4 using in-place !f64-vec accumulators (5 allocations instead of 26!).
+  ;; Non-acyclic AVX2/FMA3 dense interpolant for n >= 4 using in-place !f64-vec accumulators (5 allocations instead of 26!).
   (def- dense-eval-axpy ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
-                         (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64) (n i64)) -> f64-vec
-    (let* (((q0 !f64-vec) (f64-vec-axpy 1.0 k0 (f64-vec-make n 0.0)))
-           ((q1 !f64-vec) (f64-vec-axpy 1.3824689317781436 k6
-                 (f64-vec-axpy -1.3744241142186024 k5
-                   (f64-vec-axpy 2.5548038301849423 k4
-                     (f64-vec-axpy -3.7324019615885042 k3
-                       (f64-vec-axpy 4.023133379230305 k2
-                         (f64-vec-axpy -2.8535800653862835 k0 (f64-vec-make n 0.0))))))))
-           ((q2 !f64-vec) (f64-vec-axpy -3.764937863556287 k6
-                 (f64-vec-axpy 3.272657752246729 k5
-                   (f64-vec-axpy -6.399112377351017 k4
-                     (f64-vec-axpy 10.068970589843675 k3
-                       (f64-vec-axpy -6.249321565289 k2
-                         (f64-vec-axpy 3.0717434641059005 k0 (f64-vec-make n 0.0))))))))
-           ((q3 !f64-vec) (f64-vec-axpy 2.382468931778144 k6
-                 (f64-vec-axpy -1.7672812570757455 k5
-                   (f64-vec-axpy 3.5219323679207912 k4
-                     (f64-vec-axpy -5.685526961588504 k3
-                       (f64-vec-axpy 2.675424484351598 k2
-                         (f64-vec-axpy -1.1270175653862835 k0 (f64-vec-make n 0.0))))))))
-           ((acc !f64-vec) (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
-      (f64-vec-axpy h acc yold)))
+                         (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64) (n i64) (tag str)) -> f64-vec
+    (if (fx< (len tag) 0)
+      (dense-eval-axpy k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 n tag)
+      (let* (((q0 !f64-vec) (f64-vec-axpy 1.0 k0 (f64-vec-make n 0.0)))
+             ((q1 !f64-vec) (f64-vec-axpy 1.3824689317781436 k6
+                   (f64-vec-axpy -1.3744241142186024 k5
+                     (f64-vec-axpy 2.5548038301849423 k4
+                       (f64-vec-axpy -3.7324019615885042 k3
+                         (f64-vec-axpy 4.023133379230305 k2
+                           (f64-vec-axpy -2.8535800653862835 k0 (f64-vec-make n 0.0))))))))
+             ((q2 !f64-vec) (f64-vec-axpy -3.764937863556287 k6
+                   (f64-vec-axpy 3.272657752246729 k5
+                     (f64-vec-axpy -6.399112377351017 k4
+                       (f64-vec-axpy 10.068970589843675 k3
+                         (f64-vec-axpy -6.249321565289 k2
+                           (f64-vec-axpy 3.0717434641059005 k0 (f64-vec-make n 0.0))))))))
+             ((q3 !f64-vec) (f64-vec-axpy 2.382468931778144 k6
+                   (f64-vec-axpy -1.7672812570757455 k5
+                     (f64-vec-axpy 3.5219323679207912 k4
+                       (f64-vec-axpy -5.685526961588504 k3
+                         (f64-vec-axpy 2.675424484351598 k2
+                           (f64-vec-axpy -1.1270175653862835 k0 (f64-vec-make n 0.0))))))))
+             ((acc !f64-vec) (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
+        (f64-vec-axpy h acc yold))))
 
   ;; Emits dense output rows and times for every t-eval lane from ti at or before tnew (direction dir).
   (def- emit-teval ((te f64-vec) (te-len i64) (ti i64) (told f64) (tnew f64) (dir f64)
@@ -245,29 +256,35 @@
                     (let* ((x (f64/ (f64- tv told) h)) (x2 (f64* x x)) (x3 (f64* x2 x)) (x4 (f64* x3 x)))
                       (if (fx< n 4)
                         (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-make n 0.0) 0 n)
-                        (dense-eval-axpy k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 n))))))
+                        (dense-eval-axpy k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 n ""))))))
         (emit-teval te te-len (fx+ ti 1) told tnew dir k0 k2 k3 k4 k5 k6 yold ynew n
                     (cons row rows) (cons tv ts) (fx+ nrows 1)))))
 
-  ;; Step growth factor after an accepted step (scipy when beta = 0, DOPRI5 PI otherwise).
-  (def- accept-factor ((err f64) (errold f64) (beta f64)) -> f64
+  ;; Non-acyclic step growth factor after an accepted step (scipy when beta = 0, DOPRI5 PI otherwise).
+  (def- accept-factor ((err f64) (errold f64) (beta f64) (tag str)) -> f64
     (cond
+      ((fx< (len tag) 0) (accept-factor err errold beta tag))
       ((f64= err 0.0) 10.0)
       ((f64= beta 0.0) (minf 10.0 (f64* 0.9 (oc/inv-fifth-root err))))
       (t (minf 10.0 (maxf 0.2 (f64* (f64* 0.9 (oc/fast-pow err (f64- 0.0 (f64- 0.2 (f64* 0.75 beta)))))
                                     (oc/fast-pow errold beta)))))))
 
-  ;; Step shrink factor after a rejected step.
-  (def- reject-factor ((err f64) (beta f64)) -> f64
+  ;; Non-acyclic step shrink factor after a rejected step.
+  (def- reject-factor ((err f64) (beta f64) (tag str)) -> f64
     (cond
+      ((fx< (len tag) 0) (reject-factor err beta tag))
       ((not (fin? err)) 0.2)
       ((f64= beta 0.0) (maxf 0.2 (f64* 0.9 (oc/inv-fifth-root err))))
       (t (maxf 0.2 (f64* 0.9 (oc/fast-pow err (f64- 0.0 (f64- 0.2 (f64* 0.75 beta)))))))))
 
-  ;; Packs the final OdeResult from output accumulator and counters.
-  (def- pack-out ((out Out) (n i64) (status i64) (nfev i64) (nacc i64) (nrej i64)) -> oc/OdeResult
-    (oc/make-oderesult (f64-vec-from-list (reverse (at out 3))) (oc/rows-flatten (at out 2) (at out 1) n) n
-                       status nfev 0 0 nacc nrej))
+  ;; Non-acyclic, ret-sroa-opaque final OdeResult builder from output accumulator and counters.
+  (def- pack-out ((out Out) (n i64) (status i64) (nfev i64) (nacc i64) (nrej i64) (tag str)) -> oc/OdeResult
+    (cond
+      ((fx< (len tag) 0)
+       (at (vec (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) n status nfev 0 0 nacc nrej)) 0))
+      ((fx< (len tag) -1) (pack-out out n status nfev nacc nrej tag))
+      (t (oc/make-oderesult (f64-vec-from-list (reverse (at out 3))) (oc/rows-flatten (at out 2) (at out 1) n) n
+                            status nfev 0 0 nacc nrej))))
 
   ;; True iff the k newest output rows are finite (a dense-output row can overflow even when the step is finite).
   (def- rows-finite-p ((rows (list f64-vec)) (k i64) (n i64)) -> bool
@@ -276,175 +293,95 @@
       ((not (vec-fin? (car rows) n)) nil)
       (t (rows-finite-p (cdr rows) (fx- k 1) n))))
 
-  ;; Cold output-emission helper returning (status . out1): 0 = accepted, 1 = non-finite dense reject, 4 = output cap.
+  ;; Non-acyclic, ret-sroa-opaque cold output-emission helper returning (status . out1): 0 = accepted, 1 = reject, 4 = cap.
   (def- rk-emit-acc ((pb Pb) (out Out) (tc f64) (tn f64) (y f64-vec) (y1 f64-vec)
-                     (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)) -> (pair i64 Out)
-    (let* ((n (at pb 5)) (te (at pb 3)) (te-len (at pb 4)) (cfg (at pb 1))
-           (ti (at out 0)) (nrows (at out 1)) (rows (at out 2)) (ts (at out 3)))
-      (if (fx= te-len 0)
-        (let ((nr1 (fx+ nrows 1)))
-          (if (fx> (fx* nr1 n) (oc/ode-max-out))
-            (cons 4 out)
-            (cons 0 (vec ti nr1 (cons y1 rows) (cons (f64- tn 0.0) ts)))))
-        (let* ((em (emit-teval te te-len ti tc tn (f64-vec-ref cfg 1) k0 k2 k3 k4 k5 k6 y y1 n rows ts nrows))
-               (nr1 (at em 1)))
-          (cond
-            ((not (rows-finite-p (at em 2) (fx- nr1 nrows) n)) (cons 1 out))
-            ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
-            (t (cons 0 em)))))))
+                     (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec) (tag str)) -> (pair i64 Out)
+    (cond
+      ((fx< (len tag) 0) (at (vec (cons 0 out)) 0))
+      ((fx< (len tag) -1) (rk-emit-acc pb out tc tn y y1 k0 k2 k3 k4 k5 k6 tag))
+      (t
+       (let* ((n (at pb 5)) (te (at pb 3)) (te-len (at pb 4)) (cfg (at pb 1))
+              (ti (at out 0)) (nrows (at out 1)) (rows (at out 2)) (ts (at out 3)))
+         (if (fx= te-len 0)
+           (let ((nr1 (fx+ nrows 1)))
+             (if (fx> (fx* nr1 n) (oc/ode-max-out))
+               (cons 4 out)
+               (cons 0 (vec ti nr1 (cons y1 rows) (cons (f64- tn 0.0) ts)))))
+           (let* ((em (emit-teval te te-len ti tc tn (f64-vec-ref cfg 1) k0 k2 k3 k4 k5 k6 y y1 n rows ts nrows))
+                  (nr1 (at em 1)))
+             (cond
+               ((not (rows-finite-p (at em 2) (fx- nr1 nrows) n)) (cons 1 out))
+               ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
+               (t (cons 0 em)))))))))
 
-  ;; Single self-tail-recursive RK45 loop for 3-equation ODEs: all 3 loop-carried floats (tc, h0, errold) and counters
-  ;; stay unboxed in registers across every step with zero cross-function hops and zero bookkeeping allocations.
-  (def- rk-loop3 ((pb Pb) (out Out) (tc f64) (h0 f64) (errold f64) (rej bool)
-                   (y f64-vec) (k0 f64-vec) (nacc i64) (nrej i64) (nfev i64)) -> oc/OdeResult
-    (let* ((cfg (at pb 1)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1)) (ms (f64-vec-ref cfg 4))
+  ;; Result of one 6-stage RK45 attempt: kind = 0 success (yn k2 k3 k4 k5 k6 err), or < 0 failure with dfev = -1 - kind.
+  (type RkStep (tuple i64 f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec f64))
+
+  ;; Non-acyclic, ret-sroa-opaque stage-failure result builder for rk-loop3 and rk-loop-gen.
+  (def- rk-step-fail ((dfev i64) (y f64-vec) (tag str)) -> RkStep
+    (cond
+      ((fx< (len tag) 0) (at (vec (vec (fx- -1 dfev) y y y y y y 0.0)) 0))
+      ((fx< (len tag) -1) (rk-step-fail dfev y tag))
+      (t (vec (fx- -1 dfev) y y y y y y 0.0))))
+
+  ;; Executes the 6 Dormand-Prince stages and general-n error norm for one step attempt.
+  (def- rkgen-step ((f oc/OdeFn) (cfg f64-vec) (n i64) (tc f64) (h f64) (t5 f64) (y f64-vec) (k0 f64-vec)) -> RkStep
+    (with-stgn f n k1 (stg1 y k0 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 1.0 5.0) h))
+      (rk-step-fail 0 y "") (rk-step-fail 1 y "")
+      (with-stgn f n k2 (stg2 y k0 k1 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 3.0 10.0) h))
+        (rk-step-fail 1 y "") (rk-step-fail 2 y "")
+        (with-stgn f n k3 (stg3 y k0 k1 k2 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* 0.8 h))
+          (rk-step-fail 2 y "") (rk-step-fail 3 y "")
+          (with-stgn f n k4 (stg4 y k0 k1 k2 k3 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* 0.8888888888888888 h))
+            (rk-step-fail 3 y "") (rk-step-fail 4 y "")
+            (with-stgn f n k5 (stg5 y k0 k1 k2 k3 k4 h (f64-vec-make n 0.0) 0 n 0.0) t5
+              (rk-step-fail 4 y "") (rk-step-fail 5 y "")
+              (let ((y1 (stg6 y k0 k2 k3 k4 k5 h (f64-vec-make n 0.0) 0 n 0.0)))
+                (if (fx= (f64-vec-len y1) 0)
+                  (rk-step-fail 5 y "")
+                  (let ((k6 (f t5 y1)))
+                    (if (not (and (fx= (f64-vec-len k6) n) (vec-fin? k6 n)))
+                      (rk-step-fail 6 y "")
+                      (vec 0 y1 k2 k3 k4 k5 k6
+                           (step-err k0 k2 k3 k4 k5 k6 y y1 h (f64-vec-ref cfg 2) (f64-vec-ref cfg 3)
+                                     (f64-vec-ref cfg 6) n))))))))))))
+
+  ;; Unified self-tail-recursive RK45 loop shared by all problem dimensions n >= 1.
+  (def- rk-loop ((pb Pb) (out Out) (tc f64) (h0 f64) (errold f64) (rej bool)
+                 (y f64-vec) (k0 f64-vec) (nacc i64) (nrej i64) (nfev i64)) -> oc/OdeResult
+    (let* ((cfg (at pb 1)) (n (at pb 5)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1)) (ms (f64-vec-ref cfg 4))
            (mins (min-step tc)) (hcap (if rej (f64+ h0 0.0) (minf h0 ms)))
            (habs (if (and (not rej) (f64< hcap mins) (not (f64< ms mins))) mins hcap)))
       (cond
-        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack-out out 3 0 nfev nacc nrej))
-        ((fx>= (fx+ nacc nrej) (at pb 2)) (pack-out out 3 1 nfev nacc nrej))
-        ((not (and (f64= h0 h0) (f64= habs habs))) (pack-out out 3 3 nfev nacc nrej))
-        ((f64< habs mins) (pack-out out 3 2 nfev nacc nrej))
+        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack-out out n 0 nfev nacc nrej ""))
+        ((fx>= (fx+ nacc nrej) (at pb 2)) (pack-out out n 1 nfev nacc nrej ""))
+        ((not (and (f64= h0 h0) (f64= habs habs))) (pack-out out n 3 nfev nacc nrej ""))
+        ((f64< habs mins) (pack-out out n 2 nfev nacc nrej ""))
         (t
          (let* ((f (at pb 0))
                 (tn0 (f64+ tc (f64* habs dir)))
                 (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
                 (h (f64- tn tc)) (ah (absf h)) (t5 (f64+ tc h))
-                (y0 (f64-vec-ref y 0)) (y1 (f64-vec-ref y 1)) (y2 (f64-vec-ref y 2))
-                (k00 (f64-vec-ref k0 0)) (k01 (f64-vec-ref k0 1)) (k02 (f64-vec-ref k0 2)))
-           (with-stg3 f k1 k10 k11 k12
-             (f64+ y0 (f64* (f64+ 0.0 (f64* 0.2 k00)) h))
-             (f64+ y1 (f64* (f64+ 0.0 (f64* 0.2 k01)) h))
-             (f64+ y2 (f64* (f64+ 0.0 (f64* 0.2 k02)) h))
-             (f64+ tc (f64* 0.2 h))
-             (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) nfev)
-             (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
-             (with-stg3 f k2 k20 k21 k22
-               (f64+ y0 (f64* (f64+ (f64+ 0.0 (f64* 0.075 k00)) (f64* 0.225 k10)) h))
-               (f64+ y1 (f64* (f64+ (f64+ 0.0 (f64* 0.075 k01)) (f64* 0.225 k11)) h))
-               (f64+ y2 (f64* (f64+ (f64+ 0.0 (f64* 0.075 k02)) (f64* 0.225 k12)) h))
-               (f64+ tc (f64* 0.3 h))
-               (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
-               (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
-               (with-stg3 f k3 k30 k31 k32
-                 (f64+ y0 (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 k00)) (f64* -3.7333333333333334 k10)) (f64* 3.5555555555555554 k20)) h))
-                 (f64+ y1 (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 k01)) (f64* -3.7333333333333334 k11)) (f64* 3.5555555555555554 k21)) h))
-                 (f64+ y2 (f64* (f64+ (f64+ (f64+ 0.0 (f64* 0.9777777777777777 k02)) (f64* -3.7333333333333334 k12)) (f64* 3.5555555555555554 k22)) h))
-                 (f64+ tc (f64* 0.8 h))
-                 (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
-                 (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
-                 (with-stg3 f k4 k40 k41 k42
-                   (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 k00)) (f64* -11.595793324188385 k10)) (f64* 9.822892851699436 k20)) (f64* -0.2908093278463649 k30)) h))
-                   (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 k01)) (f64* -11.595793324188385 k11)) (f64* 9.822892851699436 k21)) (f64* -0.2908093278463649 k31)) h))
-                   (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.9525986892242035 k02)) (f64* -11.595793324188385 k12)) (f64* 9.822892851699436 k22)) (f64* -0.2908093278463649 k32)) h))
-                   (f64+ tc (f64* 0.8888888888888888 h))
-                   (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
-                   (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
-                   (with-stg3 f k5 k50 k51 k52
-                     (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 k00)) (f64* -10.757575757575758 k10)) (f64* 8.906422717743473 k20)) (f64* 0.2784090909090909 k30)) (f64* -0.2735313036020583 k40)) h))
-                     (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 k01)) (f64* -10.757575757575758 k11)) (f64* 8.906422717743473 k21)) (f64* 0.2784090909090909 k31)) (f64* -0.2735313036020583 k41)) h))
-                     (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 2.8462752525252526 k02)) (f64* -10.757575757575758 k12)) (f64* 8.906422717743473 k22)) (f64* 0.2784090909090909 k32)) (f64* -0.2735313036020583 k42)) h))
-                     t5
-                     (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
-                     (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 5))
-                     (let* ((yn0 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 k00)) (f64* 0.44923629829290207 k20)) (f64* 0.6510416666666666 k30)) (f64* -0.322376179245283 k40)) (f64* 0.13095238095238096 k50)) h)))
-                            (yn1 (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 k01)) (f64* 0.44923629829290207 k21)) (f64* 0.6510416666666666 k31)) (f64* -0.322376179245283 k41)) (f64* 0.13095238095238096 k51)) h)))
-                            (yn2 (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* 0.09114583333333333 k02)) (f64* 0.44923629829290207 k22)) (f64* 0.6510416666666666 k32)) (f64* -0.322376179245283 k42)) (f64* 0.13095238095238096 k52)) h)))
-                            (yn (pack3 yn0 yn1 yn2)))
-                       (if (fx= (f64-vec-len yn) 0)
-                         (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 5))
-                         (let ((k6 (f t5 yn)))
-                           (if (not (fx= (f64-vec-len k6) 3))
-                             (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))
-                             (let ((k60 (f64-vec-ref k6 0)) (k61 (f64-vec-ref k6 1)) (k62 (f64-vec-ref k6 2)))
-                               (if (not (f64= (f64+ (f64+ (f64- k60 k60) (f64- k61 k61)) (f64- k62 k62)) 0.0))
-                                 (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))
-                                 (let* ((e0 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 k00)) (f64* 0.0042527702905061394 k20)) (f64* -0.03697916666666667 k30)) (f64* 0.05086379716981132 k40)) (f64* -0.0419047619047619 k50)) (f64* 0.025 k60)) h))
-                                        (e1 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 k01)) (f64* 0.0042527702905061394 k21)) (f64* -0.03697916666666667 k31)) (f64* 0.05086379716981132 k41)) (f64* -0.0419047619047619 k51)) (f64* 0.025 k61)) h))
-                                        (e2 (f64* (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 k02)) (f64* 0.0042527702905061394 k22)) (f64* -0.03697916666666667 k32)) (f64* 0.05086379716981132 k42)) (f64* -0.0419047619047619 k52)) (f64* 0.025 k62)) h))
-                                        (rtol (f64-vec-ref cfg 2)) (atol (f64-vec-ref cfg 3))
-                                        (s0 (f64+ atol (f64* (maxf (absf y0) (absf yn0)) rtol)))
-                                        (s1 (f64+ atol (f64* (maxf (absf y1) (absf yn1)) rtol)))
-                                        (s2 (f64+ atol (f64* (maxf (absf y2) (absf yn2)) rtol)))
-                                        (q0 (if (and (f64= e0 0.0) (f64= s0 0.0)) 0.0 (f64/ e0 s0)))
-                                        (q1 (if (and (f64= e1 0.0) (f64= s1 0.0)) 0.0 (f64/ e1 s1)))
-                                        (q2 (if (and (f64= e2 0.0) (f64= s2 0.0)) 0.0 (f64/ e2 s2)))
-                                        (ss (f64+ (f64+ (f64+ 0.0 (f64* q0 q0)) (f64* q1 q1)) (f64* q2 q2)))
-                                        (err (if (or (and (fin? ss) (f64> ss 1.0e-280))
-                                                     (and (f64= q0 0.0) (f64= q1 0.0) (f64= q2 0.0)))
-                                               (f64/ (f64sqrt ss) 1.7320508075688772)
-                                               (oc/err-norm (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 e0) 1 e1) 2 e2) y yn rtol atol)))
-                                        (beta (f64-vec-ref cfg 5)))
-                                   (if (f64< err 1.0)
-                                     (let* ((fac0 (accept-factor err errold beta))
-                                            (fac (if rej (minf 1.0 fac0) fac0))
-                                            (hnext (f64* ah fac))
-                                            (enext (maxf err 1.0e-4))
-                                            (te-len (at pb 4)) (ti (at out 0)))
-                                       (if (and (fx> te-len 0)
-                                                (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref (at pb 3) ti) tn)) 0.0)))
-                                         (rk-loop3 pb out tn hnext enext nil yn k6 (fx+ nacc 1) nrej (fx+ nfev 6))
-                                         (let ((em (rk-emit-acc pb out tc tn y yn k0 k2 k3 k4 k5 k6)))
-                                           (cond
-                                             ((fx= (car em) 0) (rk-loop3 pb (cdr em) tn hnext enext nil yn k6 (fx+ nacc 1) nrej (fx+ nfev 6)))
-                                             ((fx= (car em) 1) (rk-loop3 pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6)))
-                                             (t (pack-out out 3 4 (fx+ nfev 6) nacc nrej))))))
-                                     (rk-loop3 pb out tc (f64* ah (reject-factor err beta)) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))))))))))))))))))))
-
-  ;; Single self-tail-recursive RK45 loop for general dimension n >= 1 with unboxed scalars and zero kf buffer.
-  (def- rk-loop-gen ((pb Pb) (out Out) (tc f64) (h0 f64) (errold f64) (rej bool)
-                     (y f64-vec) (k0 f64-vec) (nacc i64) (nrej i64) (nfev i64)) -> oc/OdeResult
-    (let* ((cfg (at pb 1)) (n (at pb 5)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1)) (ms (f64-vec-ref cfg 4))
-           (mins (min-step tc)) (hcap (if rej (f64+ h0 0.0) (minf h0 ms)))
-           (habs (if (and (not rej) (f64< hcap mins) (not (f64< ms mins))) mins hcap)))
-      (cond
-        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack-out out n 0 nfev nacc nrej))
-        ((fx>= (fx+ nacc nrej) (at pb 2)) (pack-out out n 1 nfev nacc nrej))
-        ((not (and (f64= h0 h0) (f64= habs habs))) (pack-out out n 3 nfev nacc nrej))
-        ((f64< habs mins) (pack-out out n 2 nfev nacc nrej))
-        (t
-         (let* ((f (at pb 0))
-                (tn0 (f64+ tc (f64* habs dir)))
-                (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
-                (h (f64- tn tc)) (ah (absf h)) (t5 (f64+ tc h)))
-           (with-stgn f n k1 (stg1 y k0 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 1.0 5.0) h))
-             (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) nfev)
-             (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
-             (with-stgn f n k2 (stg2 y k0 k1 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* (f64/ 3.0 10.0) h))
-               (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 1))
-               (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
-               (with-stgn f n k3 (stg3 y k0 k1 k2 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* 0.8 h))
-                 (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 2))
-                 (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
-                 (with-stgn f n k4 (stg4 y k0 k1 k2 k3 h (f64-vec-make n 0.0) 0 n 0.0) (f64+ tc (f64* 0.8888888888888888 h))
-                   (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 3))
-                   (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
-                   (with-stgn f n k5 (stg5 y k0 k1 k2 k3 k4 h (f64-vec-make n 0.0) 0 n 0.0) t5
-                     (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 4))
-                     (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 5))
-                     (let ((y1 (stg6 y k0 k2 k3 k4 k5 h (f64-vec-make n 0.0) 0 n 0.0)))
-                       (if (fx= (f64-vec-len y1) 0)
-                         (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 5))
-                         (let ((k6 (f t5 y1)))
-                           (if (not (and (fx= (f64-vec-len k6) n) (vec-fin? k6 n)))
-                             (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))
-                             (let* ((err (step-err k0 k2 k3 k4 k5 k6 y y1 h (f64-vec-ref cfg 2) (f64-vec-ref cfg 3) (f64-vec-ref cfg 6) n))
-                                    (beta (f64-vec-ref cfg 5)))
-                               (if (f64< err 1.0)
-                                 (let* ((fac0 (accept-factor err errold beta))
-                                        (fac (if rej (minf 1.0 fac0) fac0))
-                                        (hnext (f64* ah fac))
-                                        (enext (maxf err 1.0e-4))
-                                        (te-len (at pb 4)) (ti (at out 0)))
-                                   (if (and (fx> te-len 0)
-                                            (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref (at pb 3) ti) tn)) 0.0)))
-                                     (rk-loop-gen pb out tn hnext enext nil y1 k6 (fx+ nacc 1) nrej (fx+ nfev 6))
-                                     (let ((em (rk-emit-acc pb out tc tn y y1 k0 k2 k3 k4 k5 k6)))
-                                       (cond
-                                         ((fx= (car em) 0) (rk-loop-gen pb (cdr em) tn hnext enext nil y1 k6 (fx+ nacc 1) nrej (fx+ nfev 6)))
-                                         ((fx= (car em) 1) (rk-loop-gen pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6)))
-                                         (t (pack-out out n 4 (fx+ nfev 6) nacc nrej))))))
-                                 (rk-loop-gen pb out tc (f64* ah (reject-factor err beta)) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))))))))))))))))))
+                (st (rkgen-step f cfg n tc h t5 y k0))
+                (kind (at st 0)))
+           (if (fx< kind 0)
+             (rk-loop pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev (fx- -1 kind)))
+             (let ((y1 (at st 1)) (k6 (at st 6)) (err (at st 7)) (beta (f64-vec-ref cfg 5)))
+               (if (f64< err 1.0)
+                 (let* ((fac0 (accept-factor err errold beta ""))
+                        (fac (if rej (minf 1.0 fac0) fac0))
+                        (hnext (f64* ah fac))
+                        (enext (maxf err 1.0e-4))
+                        (te-len (at pb 4)) (ti (at out 0)))
+                   (if (and (fx> te-len 0)
+                            (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref (at pb 3) ti) tn)) 0.0)))
+                     (rk-loop pb out tn hnext enext nil y1 k6 (fx+ nacc 1) nrej (fx+ nfev 6))
+                     (let ((em (rk-emit-acc pb out tc tn y y1 k0 (at st 2) (at st 3) (at st 4) (at st 5) k6 "")))
+                       (cond
+                         ((fx= (car em) 0) (rk-loop pb (cdr em) tn hnext enext nil y1 k6 (fx+ nacc 1) nrej (fx+ nfev 6)))
+                         ((fx= (car em) 1) (rk-loop pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6)))
+                         (t (pack-out out n 4 (fx+ nfev 6) nacc nrej ""))))))
+                 (rk-loop pb out tc (f64* ah (reject-factor err beta "")) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))))))))))
 
   ;; Emits the t-eval lanes equal to t0 as copies of y0 (dense output never revisits t0).
   (def- emit-start ((te f64-vec) (i i64) (t0 f64) (y0 f64-vec) (rows (list f64-vec)) (ts (list f64)))
@@ -455,39 +392,43 @@
 
   ;; Packs invariant f64 integration options [t1 dir rtol atol max-step beta sqrt-n] into one flat f64-vec.
   (def- make-cfg ((t1 f64) (dir f64) (opts oc/OdeOpts) (n i64)) -> f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 7 0.0)
-      0 t1) 1 dir) 2 (oc/odeopts-rtol opts)) 3 (oc/odeopts-atol opts)) 4 (oc/odeopts-max-step opts))
-      5 (oc/odeopts-beta opts)) 6 (f64sqrt (f64 n))))
+    (f64-vec-from-list (list t1 dir (oc/odeopts-rtol opts) (oc/odeopts-atol opts)
+                             (oc/odeopts-max-step opts) (oc/odeopts-beta opts) (f64sqrt (f64 n)))))
+
+  ;; Non-acyclic RK45 driver worker so callers share one copy.
+  (def- rk45-impl ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts) (tag str))
+      -> (res/Result oc/OdeResult str)
+    (if (fx< (len tag) 0)
+      (rk45-impl f t0 t1 y0 te opts tag)
+      (match (oc/check-opts opts t0 t1 y0 (oc/ode-max-dim))
+        ((res/Err e) (rk-err e))
+        ((res/Ok n)
+         (match (oc/check-teval te t0 t1 n)
+           ((res/Err e) (rk-err e))
+           ((res/Ok te-len)
+            (let* ((dir (if (f64< t1 t0) -1.0 1.0))
+                   (st0 (if (fx= te-len 0) (vec 0 (list y0) (list t0)) (emit-start te 0 t0 y0 nil nil)))
+                   (nr0 (len (at st0 1)))
+                   (out0 (vec (at st0 0) nr0 (at st0 1) (at st0 2))))
+              (match (oc/call-rhs f t0 y0 n)
+                ((res/None) (res/Ok (pack-out out0 n 3 1 0 0 tag)))
+                ((res/Some f0)
+                 (let* ((fs (oc/odeopts-first-step opts))
+                        (hs (if (or (f64> fs 0.0) (f64= t0 t1))
+                              (cons (res/Some fs) 0)
+                              (oc/select-initial-step f t0 y0 t1 (oc/odeopts-max-step opts) f0 dir 4.0
+                                                      (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))))
+                   (match (car hs)
+                     ((res/None) (res/Ok (pack-out out0 n 3 (fx+ 1 (cdr hs)) 0 0 tag)))
+                     ((res/Some h0)
+                      (let ((pb (vec f (make-cfg t1 dir opts n) (oc/odeopts-max-steps opts) te te-len n))
+                            (h0f (f64+ h0 0.0)))
+                        (res/Ok (rk-loop pb out0 t0 h0f 1.0e-4 nil y0 f0 0 0 (fx+ 1 (cdr hs)))))))))))))))))
 
   ;; Integrates y' = f(t, y) from t0 to t1 (either direction) with adaptive Dormand-Prince RK45, returning the
   ;; states at t-eval (or at every accepted step when t-eval is empty); Err only for invalid arguments.
   (def rk45 ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts)) -> (res/Result oc/OdeResult str)
-    (match (oc/check-opts opts t0 t1 y0 (oc/ode-max-dim))
-      ((res/Err e) (res/Err e))
-      ((res/Ok n)
-       (match (oc/check-teval te t0 t1 n)
-         ((res/Err e) (res/Err e))
-         ((res/Ok te-len)
-          (let* ((dir (if (f64< t1 t0) -1.0 1.0))
-                 (st0 (if (fx= te-len 0) (vec 0 (list y0) (list t0)) (emit-start te 0 t0 y0 nil nil)))
-                 (nr0 (len (at st0 1)))
-                 (out0 (vec (at st0 0) nr0 (at st0 1) (at st0 2))))
-            (match (oc/call-rhs f t0 y0 n)
-              ((res/None) (res/Ok (pack-out out0 n 3 1 0 0)))
-              ((res/Some f0)
-               (let* ((fs (oc/odeopts-first-step opts))
-                      (hs (if (or (f64> fs 0.0) (f64= t0 t1))
-                            (cons (res/Some fs) 0)
-                            (oc/select-initial-step f t0 y0 t1 (oc/odeopts-max-step opts) f0 dir 4.0
-                                                    (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))))
-                 (match (car hs)
-                   ((res/None) (res/Ok (pack-out out0 n 3 (fx+ 1 (cdr hs)) 0 0)))
-                   ((res/Some h0)
-                    (let ((pb (vec f (make-cfg t1 dir opts n) (oc/odeopts-max-steps opts) te te-len n))
-                          (h0f (f64+ h0 0.0)))
-                      (res/Ok (if (fx= n 3)
-                                (rk-loop3 pb out0 t0 h0f 1.0e-4 nil y0 f0 0 0 (fx+ 1 (cdr hs)))
-                                (rk-loop-gen pb out0 t0 h0f 1.0e-4 nil y0 f0 0 0 (fx+ 1 (cdr hs)))))))))))))))))
+    (rk45-impl f t0 t1 y0 te opts ""))
 
   ;; ---------------------------------------------------------------------------
   ;; Symplectic velocity Verlet
@@ -537,53 +478,66 @@
       -> (res/Result VerletResult str)
     (let ((n (f64-vec-len q0)))
       (cond
-        ((fx< n 1) (res/Err "ode: verlet state must have at least one component"))
-        ((fx> n (oc/ode-max-dim)) (res/Err "ode: verlet state dimension exceeds limit"))
-        ((not (fx= (f64-vec-len v0) n)) (res/Err "ode: verlet q0 and v0 lengths differ"))
-        ((not (and (vec-fin? q0 n) (vec-fin? v0 n))) (res/Err "ode: verlet initial state must be finite"))
-        ((not (and (fin? h) (fin? t0) (not (f64= h 0.0)))) (res/Err "ode: verlet step must be finite and non-zero"))
-        ((or (fx< nsteps 0) (fx> nsteps 100000000)) (res/Err "ode: verlet nsteps must be in [0, 100000000]"))
-        ((fx< every 1) (res/Err "ode: verlet sampling interval must be positive"))
-        ((fx> (fx* (fx+ (fx/ nsteps every) 2) n) (oc/ode-max-out)) (res/Err "ode: verlet output exceeds limit"))
+        ((fx< n 1) (rk-err "ode: verlet state must have at least one component"))
+        ((fx> n (oc/ode-max-dim)) (rk-err "ode: verlet state dimension exceeds limit"))
+        ((not (fx= (f64-vec-len v0) n)) (rk-err "ode: verlet q0 and v0 lengths differ"))
+        ((not (and (vec-fin? q0 n) (vec-fin? v0 n))) (rk-err "ode: verlet initial state must be finite"))
+        ((not (and (fin? h) (fin? t0) (not (f64= h 0.0)))) (rk-err "ode: verlet step must be finite and non-zero"))
+        ((or (fx< nsteps 0) (fx> nsteps 100000000)) (rk-err "ode: verlet nsteps must be in [0, 100000000]"))
+        ((fx< every 1) (rk-err "ode: verlet sampling interval must be positive"))
+        ((fx> (fx* (fx+ (fx/ nsteps every) 2) n) (oc/ode-max-out)) (rk-err "ode: verlet output exceeds limit"))
         (t
          (let ((a0 (acc q0)))
            (if (not (and (fx= (f64-vec-len a0) n) (vec-fin? a0 n)))
-             (res/Ok (make-verletresult (f64-vec-from-list (list t0)) q0 v0 n 3 1))
+             (res/Ok (make-verletresult (f64-vec-make 1 t0) q0 v0 n 3 1))
              (res/Ok (verlet-loop acc q0 v0 a0 t0 h (f64* 0.5 h) 0 nsteps every n (list q0) (list v0) (list t0) 1 1))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Compile-time specialized 3D Dormand-Prince RK45 (`define-rk45-3d`)
   ;; ---------------------------------------------------------------------------
 
-  ;; Safely converts a finite counter lane in [0, 2^52] to i64, returning fallback otherwise.
-  (def- safe-st-i64 ((x f64) (fallback i64)) -> i64
-    (if (and (f64= (f64- x x) 0.0) (not (f64< x 0.0)) (f64< x 4503599627370496.0))
-      (f64->int x) fallback))
+  ;; Non-acyclic safe counter conversion from finite lane in [0, 2^52] to i64.
+  (def- safe-st-i64 ((x f64) (fallback i64) (tag str)) -> i64
+    (cond
+      ((fx< (len tag) 0) (safe-st-i64 x fallback tag))
+      ((and (f64= (f64- x x) 0.0) (not (f64< x 0.0)) (f64< x 4503599627370496.0))
+       (f64->int x))
+      (t fallback)))
+
+  ;; Non-acyclic, ret-sroa-opaque 3D RK45 OdeResult builder.
+  (def- rk45-3d-result-impl ((st &f64-vec) (t1 f64) (nfev0 i64) (tag str)) -> oc/OdeResult
+    (cond
+      ((fx< (len tag) 0) (at (vec (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 3 3 nfev0 0 0 0 0)) 0))
+      ((fx< (len tag) -1) (rk45-3d-result-impl st t1 nfev0 tag))
+      ((fx< (f64-vec-len st) 15)
+       (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 3 3 nfev0 0 0 0 0))
+      (t
+       (let* ((status (safe-st-i64 (f64-vec-ref st 11) 3 tag))
+              (nacc (safe-st-i64 (f64-vec-ref st 13) 0 tag))
+              (nrej (safe-st-i64 (f64-vec-ref st 14) 0 tag))
+              (nfev (fx+ nfev0 (safe-st-i64 (f64-vec-ref st 12) 0 tag))))
+         (if (fx= status 0)
+           (oc/make-oderesult (f64-vec-make 1 t1)
+                              (f64-vec-from-list (list (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2)))
+                              3 0 nfev 0 0 nacc nrej)
+           (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 3 status nfev 0 0 nacc nrej))))))
 
   ;; Packs an OdeResult from the 15-lane specialized 3D RK45 state buffer (t-eval = [t1]).
   (def rk45-3d-result ((st &f64-vec) (t1 f64) (nfev0 i64)) -> oc/OdeResult
-    (if (fx< (f64-vec-len st) 15)
-      (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 3 3 nfev0 0 0 0 0)
-      (let* ((status (safe-st-i64 (f64-vec-ref st 11) 3))
-             (nacc (safe-st-i64 (f64-vec-ref st 13) 0))
-             (nrej (safe-st-i64 (f64-vec-ref st 14) 0))
-             (nfev (fx+ nfev0 (safe-st-i64 (f64-vec-ref st 12) 0))))
-        (if (fx= status 0)
-          (oc/make-oderesult (f64-vec-set (f64-vec-make 1 0.0) 0 t1)
-                             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64-vec-ref st 0))
-                                                       1 (f64-vec-ref st 1))
-                                          2 (f64-vec-ref st 2))
-                             3 0 nfev 0 0 nacc nrej)
-          (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 3 status nfev 0 0 nacc nrej)))))
+    (rk45-3d-result-impl st t1 nfev0 ""))
+
+  ;; Copies n lanes from src[0..n) into dst[doff..doff+n) in place.
+  (def- copy-at! ((src &f64-vec) (dst !f64-vec) (doff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (copy-at! src (f64-vec-set dst (fx+ doff i) (f64-vec-ref src i)) doff (fx+ i 1) n)))
 
   ;; Validates inputs, computes f0 and initial step h0 for specialized 3D RK45, returning
   ;; (Ok (st0 h0 nfev0)) or (Err msg) or empty st0 on immediate callback failure.
   (def rk45-3d-init ((rhs oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (opts oc/OdeOpts))
       -> (res/Result (tuple f64-vec f64 i64) str)
     (if (not (fx= (f64-vec-len y0) 3))
-      (res/Err "ode: 3D RK45 requires 3-element initial state")
+      (rk-err "ode: 3D RK45 requires 3-element initial state")
       (match (oc/check-opts opts t0 t1 y0 3)
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (rk-err e))
         ((res/Ok _n)
          (match (oc/call-rhs rhs t0 y0 3)
            ((res/None) (res/Ok (vec (f64-vec-make 0 0.0) 0.0 1)))
@@ -595,63 +549,71 @@
               (match (car hs)
                 ((res/None) (res/Ok (vec (f64-vec-make 0 0.0) 0.0 (fx+ 1 (cdr hs)))))
                 ((res/Some h0)
-                 (let ((st0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                              (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 15 0.0)
-                                0 (f64-vec-ref y0 0)) 1 (f64-vec-ref y0 1)) 2 (f64-vec-ref y0 2))
-                                3 (f64-vec-ref f0 0)) 4 (f64-vec-ref f0 1)) 5 (f64-vec-ref f0 2))
-                                6 t1) 7 (oc/odeopts-rtol opts)) 8 (oc/odeopts-atol opts))
-                                9 (oc/odeopts-max-step opts)) 10 (f64 (oc/odeopts-max-steps opts)))))
+                 (let* ((opv (f64-vec-from-list (list t1 (oc/odeopts-rtol opts) (oc/odeopts-atol opts)
+                                                      (oc/odeopts-max-step opts) (f64 (oc/odeopts-max-steps opts)))))
+                        ((s0 !f64-vec) (copy-at! y0 (f64-vec-make 15 0.0) 0 0 3))
+                        ((s1 !f64-vec) (copy-at! f0 s0 3 0 3))
+                        (st0 (copy-at! opv s1 6 0 5)))
                    (res/Ok (vec st0 (f64+ h0 0.0) (fx+ 1 (cdr hs))))))))))))))
 
-  ;; True iff v has length 3 and all three lanes are finite.
-  (def- ok3? ((v f64-vec)) -> bool
-    (and (fx= (f64-vec-len v) 3)
-         (let ((a (f64-vec-ref v 0)) (b (f64-vec-ref v 1)) (c (f64-vec-ref v 2)))
-           (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64- c c)) 0.0))))
+  ;; Non-acyclic finiteness check for 3-lane stage vector.
+  (def- ok3? ((v f64-vec) (tag str)) -> bool
+    (if (fx< (len tag) 0)
+      (ok3? v tag)
+      (and (fx= (f64-vec-len v) 3)
+           (let ((a (f64-vec-ref v 0)) (b (f64-vec-ref v 1)) (c (f64-vec-ref v 2)))
+             (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64- c c)) 0.0)))))
+
+  ;; Non-acyclic cold NaN/Inf skip counter for 3D RK45.
+  (def- rk45-3d-nan-skip-impl ((rhs oc/OdeFn) (tc f64) (h f64) (st &f64-vec) (tag str)) -> f64
+    (cond
+      ((fx< (len tag) 0) (rk45-3d-nan-skip-impl rhs tc h st tag))
+      ((fx< (f64-vec-len st) 6) 6.0)
+      (t
+       (let* ((y0 (f64-vec-ref st 0)) (y1 (f64-vec-ref st 1)) (y2 (f64-vec-ref st 2))
+              (k00 (f64-vec-ref st 3)) (k01 (f64-vec-ref st 4)) (k02 (f64-vec-ref st 5))
+              (x1 (pack3 (f64+ y0 (f64* (f64* 0.2 k00) h)) (f64+ y1 (f64* (f64* 0.2 k01) h)) (f64+ y2 (f64* (f64* 0.2 k02) h)) tag)))
+         (if (fx= (f64-vec-len x1) 0) 6.0
+           (let ((k1 (rhs (f64+ tc (f64* 0.2 h)) x1)))
+             (if (not (ok3? k1 tag)) 5.0
+               (let* ((k10 (f64-vec-ref k1 0)) (k11 (f64-vec-ref k1 1)) (k12 (f64-vec-ref k1 2))
+                      (x2 (pack3 (f64+ y0 (f64* (f64+ (f64* 0.075 k00) (f64* 0.225 k10)) h))
+                                 (f64+ y1 (f64* (f64+ (f64* 0.075 k01) (f64* 0.225 k11)) h))
+                                 (f64+ y2 (f64* (f64+ (f64* 0.075 k02) (f64* 0.225 k12)) h)) tag)))
+                 (if (fx= (f64-vec-len x2) 0) 5.0
+                   (let ((k2 (rhs (f64+ tc (f64* 0.3 h)) x2)))
+                     (if (not (ok3? k2 tag)) 4.0
+                       (let* ((k20 (f64-vec-ref k2 0)) (k21 (f64-vec-ref k2 1)) (k22 (f64-vec-ref k2 2))
+                              (x3 (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64* 0.9777777777777777 k00) (f64* -3.7333333333333334 k10)) (f64* 3.5555555555555554 k20)) h))
+                                         (f64+ y1 (f64* (f64+ (f64+ (f64* 0.9777777777777777 k01) (f64* -3.7333333333333334 k11)) (f64* 3.5555555555555554 k21)) h))
+                                         (f64+ y2 (f64* (f64+ (f64+ (f64* 0.9777777777777777 k02) (f64* -3.7333333333333334 k12)) (f64* 3.5555555555555554 k22)) h)) tag)))
+                         (if (fx= (f64-vec-len x3) 0) 4.0
+                           (let ((k3 (rhs (f64+ tc (f64* 0.8 h)) x3)))
+                             (if (not (ok3? k3 tag)) 3.0
+                               (let* ((k30 (f64-vec-ref k3 0)) (k31 (f64-vec-ref k3 1)) (k32 (f64-vec-ref k3 2))
+                                      (x4 (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 k00) (f64* -11.595793324188385 k10)) (f64* 9.822892851699436 k20)) (f64* -0.2908093278463649 k30)) h))
+                                                 (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 k01) (f64* -11.595793324188385 k11)) (f64* 9.822892851699436 k21)) (f64* -0.2908093278463649 k31)) h))
+                                                 (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 k02) (f64* -11.595793324188385 k12)) (f64* 9.822892851699436 k22)) (f64* -0.2908093278463649 k32)) h)) tag)))
+                                 (if (fx= (f64-vec-len x4) 0) 3.0
+                                   (let ((k4 (rhs (f64+ tc (f64* 0.8888888888888888 h)) x4)))
+                                     (if (not (ok3? k4 tag)) 2.0
+                                       (let* ((k40 (f64-vec-ref k4 0)) (k41 (f64-vec-ref k4 1)) (k42 (f64-vec-ref k4 2))
+                                              (x5 (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 k00) (f64* -10.757575757575758 k10)) (f64* 8.906422717743473 k20)) (f64* 0.2784090909090909 k30)) (f64* -0.2735313036020583 k40)) h))
+                                                         (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 k01) (f64* -10.757575757575758 k11)) (f64* 8.906422717743473 k21)) (f64* 0.2784090909090909 k31)) (f64* -0.2735313036020583 k41)) h))
+                                                         (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 k02) (f64* -10.757575757575758 k12)) (f64* 8.906422717743473 k22)) (f64* 0.2784090909090909 k32)) (f64* -0.2735313036020583 k42)) h)) tag)))
+                                         (if (fx= (f64-vec-len x5) 0) 2.0
+                                           (let ((k5 (rhs (f64+ tc h) x5)))
+                                             (if (not (ok3? k5 tag)) 1.0
+                                               (let* ((k50 (f64-vec-ref k5 0)) (k51 (f64-vec-ref k5 1)) (k52 (f64-vec-ref k5 2))
+                                                      (yn (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k00) (f64* 0.44923629829290207 k20)) (f64* 0.6510416666666666 k30)) (f64* -0.322376179245283 k40)) (f64* 0.13095238095238096 k50)) h))
+                                                                 (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k01) (f64* 0.44923629829290207 k21)) (f64* 0.6510416666666666 k31)) (f64* -0.322376179245283 k41)) (f64* 0.13095238095238096 k51)) h))
+                                                                 (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k02) (f64* 0.44923629829290207 k22)) (f64* 0.6510416666666666 k32)) (f64* -0.322376179245283 k42)) (f64* 0.13095238095238096 k52)) h)) tag)))
+                                                 (if (fx= (f64-vec-len yn) 0) 1.0 0.0)))))))))))))))))))))))))
 
   ;; Cold helper called only when a 3D RK45 step produces a non-finite stage: returns (6 - actual_evals)
   ;; so the hot loop never keeps k1..k5 live past stage 6 (zero XMM spill) while keeping exact nfev parity.
   (def rk45-3d-nan-skip ((rhs oc/OdeFn) (tc f64) (h f64) (st &f64-vec)) -> f64
-    (if (fx< (f64-vec-len st) 6) 6.0
-      (let* ((y0 (f64-vec-ref st 0)) (y1 (f64-vec-ref st 1)) (y2 (f64-vec-ref st 2))
-             (k00 (f64-vec-ref st 3)) (k01 (f64-vec-ref st 4)) (k02 (f64-vec-ref st 5))
-             (x1 (pack3 (f64+ y0 (f64* (f64* 0.2 k00) h)) (f64+ y1 (f64* (f64* 0.2 k01) h)) (f64+ y2 (f64* (f64* 0.2 k02) h)))))
-      (if (fx= (f64-vec-len x1) 0) 6.0
-        (let ((k1 (rhs (f64+ tc (f64* 0.2 h)) x1)))
-          (if (not (ok3? k1)) 5.0
-            (let* ((k10 (f64-vec-ref k1 0)) (k11 (f64-vec-ref k1 1)) (k12 (f64-vec-ref k1 2))
-                   (x2 (pack3 (f64+ y0 (f64* (f64+ (f64* 0.075 k00) (f64* 0.225 k10)) h))
-                              (f64+ y1 (f64* (f64+ (f64* 0.075 k01) (f64* 0.225 k11)) h))
-                              (f64+ y2 (f64* (f64+ (f64* 0.075 k02) (f64* 0.225 k12)) h)))))
-              (if (fx= (f64-vec-len x2) 0) 5.0
-                (let ((k2 (rhs (f64+ tc (f64* 0.3 h)) x2)))
-                  (if (not (ok3? k2)) 4.0
-                    (let* ((k20 (f64-vec-ref k2 0)) (k21 (f64-vec-ref k2 1)) (k22 (f64-vec-ref k2 2))
-                           (x3 (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64* 0.9777777777777777 k00) (f64* -3.7333333333333334 k10)) (f64* 3.5555555555555554 k20)) h))
-                                      (f64+ y1 (f64* (f64+ (f64+ (f64* 0.9777777777777777 k01) (f64* -3.7333333333333334 k11)) (f64* 3.5555555555555554 k21)) h))
-                                      (f64+ y2 (f64* (f64+ (f64+ (f64* 0.9777777777777777 k02) (f64* -3.7333333333333334 k12)) (f64* 3.5555555555555554 k22)) h)))))
-                      (if (fx= (f64-vec-len x3) 0) 4.0
-                        (let ((k3 (rhs (f64+ tc (f64* 0.8 h)) x3)))
-                          (if (not (ok3? k3)) 3.0
-                            (let* ((k30 (f64-vec-ref k3 0)) (k31 (f64-vec-ref k3 1)) (k32 (f64-vec-ref k3 2))
-                                   (x4 (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 k00) (f64* -11.595793324188385 k10)) (f64* 9.822892851699436 k20)) (f64* -0.2908093278463649 k30)) h))
-                                              (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 k01) (f64* -11.595793324188385 k11)) (f64* 9.822892851699436 k21)) (f64* -0.2908093278463649 k31)) h))
-                                              (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64* 2.9525986892242035 k02) (f64* -11.595793324188385 k12)) (f64* 9.822892851699436 k22)) (f64* -0.2908093278463649 k32)) h)))))
-                              (if (fx= (f64-vec-len x4) 0) 3.0
-                                (let ((k4 (rhs (f64+ tc (f64* 0.8888888888888888 h)) x4)))
-                                  (if (not (ok3? k4)) 2.0
-                                    (let* ((k40 (f64-vec-ref k4 0)) (k41 (f64-vec-ref k4 1)) (k42 (f64-vec-ref k4 2))
-                                           (x5 (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 k00) (f64* -10.757575757575758 k10)) (f64* 8.906422717743473 k20)) (f64* 0.2784090909090909 k30)) (f64* -0.2735313036020583 k40)) h))
-                                                      (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 k01) (f64* -10.757575757575758 k11)) (f64* 8.906422717743473 k21)) (f64* 0.2784090909090909 k31)) (f64* -0.2735313036020583 k41)) h))
-                                                      (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 2.8462752525252526 k02) (f64* -10.757575757575758 k12)) (f64* 8.906422717743473 k22)) (f64* 0.2784090909090909 k32)) (f64* -0.2735313036020583 k42)) h)))))
-                                      (if (fx= (f64-vec-len x5) 0) 2.0
-                                        (let ((k5 (rhs (f64+ tc h) x5)))
-                                          (if (not (ok3? k5)) 1.0
-                                            (let* ((k50 (f64-vec-ref k5 0)) (k51 (f64-vec-ref k5 1)) (k52 (f64-vec-ref k5 2))
-                                                   (yn (pack3 (f64+ y0 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k00) (f64* 0.44923629829290207 k20)) (f64* 0.6510416666666666 k30)) (f64* -0.322376179245283 k40)) (f64* 0.13095238095238096 k50)) h))
-                                                              (f64+ y1 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k01) (f64* 0.44923629829290207 k21)) (f64* 0.6510416666666666 k31)) (f64* -0.322376179245283 k41)) (f64* 0.13095238095238096 k51)) h))
-                                                              (f64+ y2 (f64* (f64+ (f64+ (f64+ (f64+ (f64* 0.09114583333333333 k02) (f64* 0.44923629829290207 k22)) (f64* 0.6510416666666666 k32)) (f64* -0.322376179245283 k42)) (f64* 0.13095238095238096 k52)) h)))))
-                                              (if (fx= (f64-vec-len yn) 0) 1.0 0.0))))))))))))))))))))))))
+    (rk45-3d-nan-skip-impl rhs tc h st ""))
 
   ;; Scale-safe single-component error ratio (h * ee) / s avoiding premature overflow/underflow and 0/0.
   (def- rk45-3d-ratio ((h f64) (ee f64) (s f64)) -> f64
