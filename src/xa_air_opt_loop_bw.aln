@@ -1310,7 +1310,7 @@
          (wasm-p (xa-air-opt-wasm-div-p fn))
          (sr (xa-air-opt-l-sr-with-rpo-opt-tgt blocks0 valtbl0 blkidx0 nil wasm-p))
          (hc (nth 3 sr))
-         (jt-opt (if (or wasm-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")) (if hc 'hcase-no-eq 'no-eq) hc))
+         (jt-opt (if (xa-air-opt-no-eq-p fn) (if hc 'hcase-no-eq 'no-eq) hc))
          (tr (xa-air-opt-l-jump-thread-core-opt (nth 0 sr) jt-opt))
          (sc (xa-air-opt-l-simp-cfg-core (car tr) blocks0 blkidx0 valtbl0 (if (or (cdr tr) hc) nil (nth 2 sr)) hc hc))
          (gv (xa-air-opt-gvn-jt (nth 0 sc) (nth 1 sc) (nth 3 sc) nil valtbl0 nil hc))

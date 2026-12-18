@@ -2654,7 +2654,7 @@
          (sr-chg (nth 1 sr))
          (sr-rr (nth 2 sr))
          (has-hcase (nth 3 sr))
-         (jt-opt (if (or wasm-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))
+         (jt-opt (if (xa-air-opt-no-eq-p fn) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core-opt sr-blks jt-opt)))
          (rr0 (if (or (cdr tr) has-hcase) nil sr-rr))
          (sp (if (fx<= nb 1) (cons (car tr) nil) (xa-air-opt-l-sb-pos-core (car tr) blkidx0 rr0 has-hnd has-hcase)))
