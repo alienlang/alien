@@ -7,25 +7,24 @@
 
 (module browser.js_regex
   (export
-    RX-MAX-PAT-BYTES RX-MAX-STATES RX-MAX-DEPTH RX-MAX-QUANT RX-MAX-INPUT-BYTES
-    RX-MAX-GLOBAL-STEPS RX-MAX-REPLACE-BYTES RX-MAX-GROUPS
+    RX-MAX-GLOBAL-STEPS
     RxInst make-rxinst rxinst-op rxinst-a rxinst-b rxinst-cs rxinst-neg
     RxProg make-rxprog rxprog-insts rxprog-ngroups rxprog-icase rxprog-global rxprog-multiline
     RxMatch make-rxmatch rxmatch-ok rxmatch-start rxmatch-end rxmatch-groups rxmatch-steps
-    rx-valid-utf8? rx-utf8-cp-len rx-compile rx-test rx-exec-from rx-match-all rx-match-all-cap rx-replace rx-replace-cap)
+      rx-compile rx-test rx-exec-from rx-match-all rx-match-all-cap rx-replace rx-replace-cap)
 
   (import result :as res)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
 
-  (def RX-MAX-PAT-BYTES () -> i64 256)
-  (def RX-MAX-STATES () -> i64 128)
-  (def RX-MAX-DEPTH () -> i64 8)
-  (def RX-MAX-QUANT () -> i64 64)
-  (def RX-MAX-INPUT-BYTES () -> i64 65536)
+  (def- RX-MAX-PAT-BYTES () -> i64 256)
+  (def- RX-MAX-STATES () -> i64 128)
+  (def- RX-MAX-DEPTH () -> i64 8)
+  (def- RX-MAX-QUANT () -> i64 64)
+  (def- RX-MAX-INPUT-BYTES () -> i64 65536)
   (def RX-MAX-GLOBAL-STEPS () -> i64 1048576)
-  (def RX-MAX-REPLACE-BYTES () -> i64 65536)
-  (def RX-MAX-GROUPS () -> i64 8)
+  (def- RX-MAX-REPLACE-BYTES () -> i64 65536)
+  (def- RX-MAX-GROUPS () -> i64 8)
 
   ;; NFA opcodes:
   ;; 0=Match, 1=Char(cp), 2=AnyNonNl, 3=AnyCp(internal search prefix), 4=Class(cs-spec, neg),
@@ -38,7 +37,7 @@
     (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
   ;; UTF-8 sequence byte width at s[i] (1..4), or -1 if ill-formed UTF-8.
-  (def rx-utf8-cp-len ((s str) (i i64) (n i64)) -> i64
+  (def- rx-utf8-cp-len ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
       (let ((b0 (byte s i)))
         (cond
@@ -77,7 +76,7 @@
       (let ((w (rx-utf8-cp-len s i n)))
         (if (fx< w 1) nil (valid-utf8-go s (fx+ i w) n)))))
 
-  (def rx-valid-utf8? ((s str)) -> bool (valid-utf8-go s 0 (len s)))
+  (def- rx-valid-utf8? ((s str)) -> bool (valid-utf8-go s 0 (len s)))
 
   ;; Parse flags string ("i", "g", "m" only; duplicates or unknown flags fail closed).
   (def- parse-flags-go ((f str) (i i64) (n i64) (ic bool) (gl bool) (ml bool)) -> (res/Result (vec bool) str)
@@ -190,20 +189,27 @@
             (if (and (fx>= a 0) (fx>= b 0) (fx> a b)) nil (class-ranges-ok? cs i2 n)))
           (class-ranges-ok? cs i1 n)))))
 
+  ;; Emit one RxInst onto `st` and wrap `(st1 . (a0 . ni))`, deduplicating 17 atom/escape sites.
+  (def- emit-atom ((st CSt) (op i64) (a i64) (cls str) (neg bool) (a0 i64) (ni i64))
+      -> (res/Result (pair CSt (pair i64 i64)) str)
+    (match (cst-emit st (make-rxinst op a 0 cls neg))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st1) (res/Ok (cons st1 (cons a0 ni))))))
+
+  ;; Cold non-acyclic SyntaxError Result builder for `parse-atom` / `parse-atom-escape`.
+  (def- atom-syn ((msg str)) -> (res/Result (pair CSt (pair i64 i64)) str)
+    (if (fx< (len msg) 0) (atom-syn msg) (res/Err (cat "SyntaxError: " msg))))
+
   ;; Parse a single regex atom at pat[i, n) with group nesting depth `d`. Returns Ok (st, atom-start, next-i).
   (def- parse-atom ((s str) (i i64) (n i64) (d i64) (st CSt)) -> (res/Result (pair CSt (pair i64 i64)) str)
-    (if (fx>= i n) (res/Err "SyntaxError: unexpected end of RegExp")
-      (let ((b (byte s i)) (a0 (cst-pc st)))
+    (if (fx>= i n)
+      (atom-syn "unexpected end of RegExp")
+      (let ((b (byte s i))
+            (a0 (cst-pc st)))
         (cond
-          ((fx= b 46)
-           (match (cst-emit st (make-rxinst 2 0 0 "" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1)))))))
-          ((fx= b 94)
-           (match (cst-emit st (make-rxinst 8 0 0 "" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1)))))))
-          ((fx= b 36)
-           (match (cst-emit st (make-rxinst 9 0 0 "" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1)))))))
+          ((fx= b 46) (emit-atom st 2 0 "" nil a0 (fx+ i 1)))
+          ((fx= b 94) (emit-atom st 8 0 "" nil a0 (fx+ i 1)))
+          ((fx= b 36) (emit-atom st 9 0 "" nil a0 (fx+ i 1)))
           ((fx= b 91)
            (let* ((neg (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 94)))
                   (i0 (if neg (fx+ i 2) (fx+ i 1))))
@@ -211,12 +217,11 @@
                ((res/Err e) (res/Err e))
                ((res/Ok pr)
                 (if (not (class-ranges-ok? (car pr) 0 (len (car pr))))
-                  (res/Err "SyntaxError: character class range out of order")
-                  (match (cst-emit st (make-rxinst 4 0 0 (car pr) neg))
-                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (cdr pr)))))))))))
+                  (atom-syn "character class range out of order")
+                  (emit-atom st 4 0 (car pr) neg a0 (cdr pr)))))))
           ((fx= b 40)
            (if (fx>= d (RX-MAX-DEPTH))
-             (res/Err "SyntaxError: RegExp group nesting limit (8) exceeded")
+             (atom-syn "RegExp group nesting limit (8) exceeded")
              (let ((is-q (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 63))))
                (cond
                  ((and is-q (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 58))
@@ -226,9 +231,9 @@
                     ((res/Ok pr)
                      (let ((st1 (car pr)) (ni (cdr pr)))
                        (if (or (fx>= ni n) (not (fx= (byte s ni) 41)))
-                         (res/Err "SyntaxError: unclosed RegExp group")
+                         (atom-syn "unclosed RegExp group")
                          (res/Ok (cons st1 (cons a0 (fx+ ni 1)))))))))
-                 (is-q (res/Err "SyntaxError: lookaround assertions not supported in linear RegExp"))
+                 (is-q (atom-syn "lookaround assertions not supported in linear RegExp"))
                  (t
                   (let* ((gid (fx+ (cst-ng st) 1))
                          (cap? (fx<= gid (RX-MAX-GROUPS)))
@@ -236,23 +241,24 @@
                     (match (if cap? (cst-emit st0 (make-rxinst 7 (fx* gid 2) 0 "" nil)) (res/Ok st0))
                       ((res/Err e) (res/Err e))
                       ((res/Ok st1)
-                       (match (parse-alt s (fx+ i 1) n (fx+ d 1) st1)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok pr)
-                          (let ((st2 (car pr)) (ni (cdr pr)))
-                            (if (or (fx>= ni n) (not (fx= (byte s ni) 41)))
-                              (res/Err "SyntaxError: unclosed RegExp group")
-                              (match (if cap? (cst-emit st2 (make-rxinst 7 (fx+ (fx* gid 2) 1) 0 "" nil)) (res/Ok st2))
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok st3) (res/Ok (cons st3 (cons a0 (fx+ ni 1))))))))))))))))))
+                        (match (parse-alt s (fx+ i 1) n (fx+ d 1) st1)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pr)
+                            (let ((st2 (car pr))
+                                  (ni (cdr pr)))
+                              (cond
+                                ((or (fx>= ni n) (not (fx= (byte s ni) 41)))
+                                 (atom-syn "unclosed RegExp group"))
+                                (cap?
+                                 (emit-atom st2 7 (fx+ (fx* gid 2) 1) "" nil a0 (fx+ ni 1)))
+                                (t (res/Ok (cons st2 (cons a0 (fx+ ni 1)))))))))))))))))
           ((fx= b 92) (parse-atom-escape s i n a0 st))
           ((or (fx= b 42) (fx= b 43) (fx= b 63) (fx= b 41) (fx= b 124))
-           (res/Err "SyntaxError: unexpected RegExp quantifier or delimiter"))
+           (atom-syn "unexpected RegExp quantifier or delimiter"))
           (t
            (let ((w (rx-utf8-cp-len s i n)))
-             (if (fx< w 1) (res/Err "SyntaxError: invalid UTF-8 in RegExp")
-               (match (cst-emit st (make-rxinst 1 (decode-cp s i w) 0 "" nil))
-                 ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i w)))))))))))))
+             (if (fx< w 1) (atom-syn "invalid UTF-8 in RegExp")
+               (emit-atom st 1 (decode-cp s i w) "" nil a0 (fx+ i w)))))))))
 
   ;; Decode `\uHHHH` at `\` offset `i`, combining a UTF-16 high+low surrogate pair (`\uD800..\uDBFF` + `\uDC00..\uDFFF`)
   ;; into one astral Unicode code point (`U+10000..U+10FFFF`); unpaired surrogates stay BMP values, malformed `\u` yields `u`.
@@ -271,61 +277,34 @@
   ;; Parse an atom escape starting at `\` offset `i`: supports shorthand classes, control escapes, `\xHH`, `\uHHHH`,
   ;; UTF-16 surrogate pairs `\uD800..\uDBFF\uDC00..\uDFFF`, `\cA..\cZ` (with Annex B fallback), and identity UTF-8 escapes.
   (def- parse-atom-escape ((s str) (i i64) (n i64) (a0 i64) (st CSt)) -> (res/Result (pair CSt (pair i64 i64)) str)
-    (if (fx>= (fx+ i 1) n) (res/Err "SyntaxError: trailing backslash in RegExp")
+    (if (fx>= (fx+ i 1) n) (atom-syn "trailing backslash in RegExp")
       (let ((b1 (byte s (fx+ i 1))))
         (cond
-          ((and (fx>= b1 49) (fx<= b1 57))
-           (res/Err "SyntaxError: backreferences not supported in linear RegExp"))
+          ((and (fx>= b1 49) (fx<= b1 57)) (atom-syn "backreferences not supported in linear RegExp"))
           ((and (fx= b1 48) (fx< (fx+ i 2) n)
                 (let ((b2 (byte s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55))))
-           (res/Err "SyntaxError: octal escapes not supported in linear RegExp"))
-          ((or (fx= b1 98) (fx= b1 66))
-           (res/Err "SyntaxError: word boundary assertions not supported"))
-          ((fx= b1 100)
-           (match (cst-emit st (make-rxinst 4 0 0 "0-9" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-          ((fx= b1 68)
-           (match (cst-emit st (make-rxinst 4 0 0 "0-9" t))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-          ((fx= b1 119)
-           (match (cst-emit st (make-rxinst 4 0 0 "a-zA-Z0-9_" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-          ((fx= b1 87)
-           (match (cst-emit st (make-rxinst 4 0 0 "a-zA-Z0-9_" t))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-          ((fx= b1 115)
-           (match (cst-emit st (make-rxinst 4 0 0 "\\s" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-          ((fx= b1 83)
-           (match (cst-emit st (make-rxinst 4 0 0 "\\s" t))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+           (atom-syn "octal escapes not supported in linear RegExp"))
+          ((or (fx= b1 98) (fx= b1 66)) (atom-syn "word boundary assertions not supported"))
+          ((or (fx= b1 100) (fx= b1 68)) (emit-atom st 4 0 "0-9" (fx= b1 68) a0 (fx+ i 2)))
+          ((or (fx= b1 119) (fx= b1 87)) (emit-atom st 4 0 "a-zA-Z0-9_" (fx= b1 87) a0 (fx+ i 2)))
+          ((or (fx= b1 115) (fx= b1 83)) (emit-atom st 4 0 "\\s" (fx= b1 83) a0 (fx+ i 2)))
           ((fx= b1 120)
-           (let* ((hx (hex-n s (fx+ i 2) n 2 0))
-                  (cp (if (fx>= hx 0) hx 120))
-                  (ni (if (fx>= hx 0) (fx+ i 4) (fx+ i 2))))
-             (match (cst-emit st (make-rxinst 1 cp 0 "" nil))
-               ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 ni)))))))
+           (let ((hx (hex-n s (fx+ i 2) n 2 0)))
+             (emit-atom st 1 (if (fx>= hx 0) hx 120) "" nil a0 (if (fx>= hx 0) (fx+ i 4) (fx+ i 2)))))
           ((fx= b1 117)
-           (bind ((cp i64) (ni i64)) (decode-u-escape s i n)
-             (match (cst-emit st (make-rxinst 1 cp 0 "" nil))
-               ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 ni)))))))
+           (bind ((cp i64) (ni i64)) (decode-u-escape s i n) (emit-atom st 1 cp "" nil a0 ni)))
           ((fx= b1 99)
            (if (and (fx< (fx+ i 2) n)
                     (let ((b2 (byte s (fx+ i 2))))
                       (or (and (fx>= b2 65) (fx<= b2 90)) (and (fx>= b2 97) (fx<= b2 122)))))
-             (match (cst-emit st (make-rxinst 1 (fxand (byte s (fx+ i 2)) 31) 0 "" nil))
-               ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 3))))))
-             (match (cst-emit st (make-rxinst 1 92 0 "" nil))
-               ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 1))))))))
-          ((fx>= (ctl-esc b1) 0)
-           (match (cst-emit st (make-rxinst 1 (ctl-esc b1) 0 "" nil))
-             ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
+             (emit-atom st 1 (fxand (byte s (fx+ i 2)) 31) "" nil a0 (fx+ i 3))
+             (emit-atom st 1 92 "" nil a0 (fx+ i 1))))
+          ((fx>= (ctl-esc b1) 0) (emit-atom st 1 (ctl-esc b1) "" nil a0 (fx+ i 2)))
           (t
            (let* ((w (rx-utf8-cp-len s (fx+ i 1) n))
                   (cp (if (fx>= w 1) (decode-cp s (fx+ i 1) w) -1)))
-             (if (fx< cp 0) (res/Err "SyntaxError: invalid UTF-8 in RegExp")
-               (match (cst-emit st (make-rxinst 1 cp 0 "" nil))
-                 ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ (fx+ i 1) w)))))))))))))
+             (if (fx< cp 0) (atom-syn "invalid UTF-8 in RegExp")
+               (emit-atom st 1 cp "" nil a0 (fx+ (fx+ i 1) w)))))))))
 
   ;; Wrap atom [a0..a1) emitted on st with optional quantifier (*, +, ?, {m,n}, plus lazy ?).
   ;; Opcode 10 = ClearSlots(lo-slot, hi-slot) clears capture slots on repetition entry!
@@ -842,7 +821,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok m) (res/Ok (rxmatch-ok m)))))
 
-  (def RX-MAX-MATCHES () -> i64 1024)
+  (def- RX-MAX-MATCHES () -> i64 1024)
 
   ;; Global match loop: validates UTF-8 and builds search insts ONCE, enforces shared step cap AND 1024-match cap
   ;; (allows up to exactly 1024 matches and fails only if a 1025th match occurs!).

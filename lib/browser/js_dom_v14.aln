@@ -5,32 +5,31 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v14
-  (export V14-MAX-CREATED-NODES V14-MAX-TREE-DEPTH V14-MAX-STYLE-PROPS V14-MAX-TEXT-BYTES
-          V14-MAX-PROMISES V14-MAX-COLL-ENTRIES
-          v14-dom-mut-guard? v14-promise-coll-guard? v14-style-prop-allowed?
+  (export
+           v14-promise-coll-guard? v14-style-prop-allowed?
           v14-dom-build-parents v14-dom-build-parents-p
           core-dom-insert-before core-dom-insert-before-pm-p core-dom-remove-attr
-          v14-obj-values-p v14-obj-entries-p v14-obj-assign-p
-          v14-map-op-p v14-set-op-p v14-promise-make-p v14-coll-key-ok?
+          v14-map-op-p v14-set-op-p  v14-coll-key-ok?
           v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p)
 
   (import result :as res)
   (import common_util :as _cu)
+  (import browser.limits :as lim)
   (import browser.limits :as lim)
   (import browser.js_builtins :as bi)
   (import browser.js_dom_v11 :as d11)
   (import browser.verify_sec :as vs)
 
   ;; --- V14 Verified Hard Security & Resource Caps ---
-  (def V14-MAX-CREATED-NODES () -> i64 256)
-  (def V14-MAX-TREE-DEPTH () -> i64 32)
-  (def V14-MAX-STYLE-PROPS () -> i64 64)
-  (def V14-MAX-TEXT-BYTES () -> i64 8192)
-  (def V14-MAX-PROMISES () -> i64 64)
-  (def V14-MAX-COLL-ENTRIES () -> i64 256)
+  (def- V14-MAX-CREATED-NODES () -> i64 256)
+  (def- V14-MAX-TREE-DEPTH () -> i64 32)
+  (def- V14-MAX-STYLE-PROPS () -> i64 64)
+  (def- V14-MAX-TEXT-BYTES () -> i64 8192)
+  (def- V14-MAX-PROMISES () -> i64 64)
+  (def- V14-MAX-COLL-ENTRIES () -> i64 256)
 
   ;; Pre-guarded wrapper over Lean-verified `sec-js-dom-mut-v14-ok` (fails closed without trapping).
-  (def v14-dom-mut-guard? ((created-nodes i64) (tree-depth i64) (style-props i64) (text-bytes i64)) -> bool
+  (def- v14-dom-mut-guard? ((created-nodes i64) (tree-depth i64) (style-props i64) (text-bytes i64)) -> bool
     (if (or (fx< created-nodes -1000000) (fx> created-nodes 1000000)
             (fx< tree-depth -1000000) (fx> tree-depth 1000000)
             (fx< style-props -1000000) (fx> style-props 1000000)
@@ -49,12 +48,9 @@
 
   ;; Closed allowlist of safe `el.style.<prop>` CSS properties mutable from untrusted JS.
   (def v14-style-prop-allowed? ((prop str)) -> bool
-    (or (equal prop "color") (equal prop "background") (equal prop "backgroundColor")
-        (equal prop "display") (equal prop "opacity") (equal prop "visibility")
-        (equal prop "width") (equal prop "height") (equal prop "padding") (equal prop "margin")
-        (equal prop "borderRadius") (equal prop "transform") (equal prop "fontWeight")
-        (equal prop "fontSize") (equal prop "textDecoration") (equal prop "zIndex")
-        (equal prop "textOverflow") (equal prop "wordBreak") (equal prop "borderColor")))
+    (lim/tbl-has?
+      ";color;background;backgroundColor;display;opacity;visibility;width;height;padding;margin;borderRadius;transform;fontWeight;fontSize;textDecoration;zIndex;textOverflow;wordBreak;borderColor;"
+      prop))
 
   ;; True when a Map/Set key string is safe (non-prototype-polluting, non-internal VM sentinel `" __*"`, and <= 256 B).
   (def v14-coll-key-ok? ((k str)) -> bool
@@ -322,7 +318,7 @@
         (obj-vals-go m (cdr ks) (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (get m k) acc))))))
 
   ;; Extract own enumerable non-internal values of `m` as `(vec v)` (capped at 4096).
-  (def (v14-obj-values-p v) ((m (map str v))) -> (res/Result (vec v) str)
+  (def- (v14-obj-values-p v) ((m (map str v))) -> (res/Result (vec v) str)
     (if (fx> (len m) 4096)
       (res/Err "ERR_LIMIT: Object.values exceeds 4096 entries")
       (res/Ok (apply vec (obj-vals-go m (map-keys m) nil)))))
@@ -335,7 +331,7 @@
           (if (or (bi/js-prop-forbidden? k) (and (fx> (len k) 0) (fx= (byte k 0) 32))) acc (cons (funcall mk-pair k (get m k)) acc))))))
 
   ;; Extract own `[key, val]` entries of `m` as `(vec v)` (capped at 4096).
-  (def (v14-obj-entries-p v) ((m (map str v)) (mk-pair (fn (str v) v))) -> (res/Result (vec v) str)
+  (def- (v14-obj-entries-p v) ((m (map str v)) (mk-pair (fn (str v) v))) -> (res/Result (vec v) str)
     (if (fx> (len m) 4096)
       (res/Err "ERR_LIMIT: Object.entries exceeds 4096 entries")
       (res/Ok (apply vec (obj-ents-go m (map-keys m) mk-pair nil)))))
@@ -351,7 +347,7 @@
           (t (obj-assign-go (put dst k (get src k)) src (cdr ks)))))))
 
   ;; Copy safe own enumerable properties from `src` into `dst` (forbids prototype keys, caps at 4096).
-  (def (v14-obj-assign-p v) ((dst (map str v)) (src (map str v))) -> (res/Result (map str v) str)
+  (def- (v14-obj-assign-p v) ((dst (map str v)) (src (map str v))) -> (res/Result (map str v) str)
     (obj-assign-go dst src (map-keys src)))
 
   ;; --- Bounded `Map` & `Set` Operations (<= 256 entries via `v14-promise-coll-guard?`) ---
@@ -394,7 +390,7 @@
       (t (res/Err (cat "TypeError: unsupported Set method " meth)))))
 
   ;; Construct a settled Promise internal map (`status`: `"fulfilled"` or `"rejected"`), gated by `v14-promise-coll-guard?`.
-  (def (v14-promise-make-p v) ((count i64) (status str) (val v) (mk-str (fn (str) v)) (mk-bool (fn (bool) v)))
+  (def- (v14-promise-make-p v) ((count i64) (status str) (val v) (mk-str (fn (str) v)) (mk-bool (fn (bool) v)))
       -> (res/Result (map str v) str)
     (if (not (v14-promise-coll-guard? count 0 0 0))
       (res/Err "ERR_LIMIT: Promise allocation cap (64) exceeded")

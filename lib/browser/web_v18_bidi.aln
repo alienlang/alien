@@ -6,18 +6,16 @@
 ;;; (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`).
 
 (module browser.web_v18_bidi
-  (export BIDI-MAX-DEPTH BIDI-MAX-CODEPOINTS
+  (export
           BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN
-          BIDI-CLS-ES BIDI-CLS-ET BIDI-CLS-CS BIDI-CLS-NSM BIDI-CLS-BN
-          BIDI-CLS-WS BIDI-CLS-ON
-          BIDI-CLS-LRE BIDI-CLS-RLE BIDI-CLS-LRO BIDI-CLS-RLO BIDI-CLS-PDF
+
+              BIDI-CLS-PDF
           BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI
           BidiEntry make-bidientry bidientry-p bidientry-level bidientry-kind bidientry-ovr
           BidiStack make-bidistack bidistack-p bidistack-entries bidistack-scope-floor
           bidistack-eov bidistack-iov
           BidiRun make-bidirun bidirun-p bidirun-start bidirun-end bidirun-level
           v18-bidi-class
-          v18-bidi-control-cp?
           v18-strip-chrome-bidi
           v18-bidi-stack-new
           v18-bidi-enter-scope
@@ -34,8 +32,8 @@
 
   (import browser.verify_sec_v18 :as vs18)
 
-  (def BIDI-MAX-DEPTH () -> i64 125)
-  (def BIDI-MAX-CODEPOINTS () -> i64 16384)
+  (def- BIDI-MAX-DEPTH () -> i64 125)
+  (def- BIDI-MAX-CODEPOINTS () -> i64 16384)
 
   ;; Compact UAX #9 class constants.
   (def BIDI-CLS-L () -> i64 0)
@@ -43,17 +41,17 @@
   (def BIDI-CLS-AL () -> i64 2)
   (def BIDI-CLS-EN () -> i64 3)
   (def BIDI-CLS-AN () -> i64 4)
-  (def BIDI-CLS-ES () -> i64 5)
-  (def BIDI-CLS-ET () -> i64 6)
-  (def BIDI-CLS-CS () -> i64 7)
-  (def BIDI-CLS-NSM () -> i64 8)
-  (def BIDI-CLS-BN () -> i64 9)
-  (def BIDI-CLS-WS () -> i64 10)
-  (def BIDI-CLS-ON () -> i64 11)
-  (def BIDI-CLS-LRE () -> i64 12)
-  (def BIDI-CLS-RLE () -> i64 13)
-  (def BIDI-CLS-LRO () -> i64 14)
-  (def BIDI-CLS-RLO () -> i64 15)
+  (def- BIDI-CLS-ES () -> i64 5)
+  (def- BIDI-CLS-ET () -> i64 6)
+  (def- BIDI-CLS-CS () -> i64 7)
+  (def- BIDI-CLS-NSM () -> i64 8)
+  (def- BIDI-CLS-BN () -> i64 9)
+  (def- BIDI-CLS-WS () -> i64 10)
+  (def- BIDI-CLS-ON () -> i64 11)
+  (def- BIDI-CLS-LRE () -> i64 12)
+  (def- BIDI-CLS-RLE () -> i64 13)
+  (def- BIDI-CLS-LRO () -> i64 14)
+  (def- BIDI-CLS-RLO () -> i64 15)
   (def BIDI-CLS-PDF () -> i64 16)
   (def BIDI-CLS-LRI () -> i64 17)
   (def BIDI-CLS-RLI () -> i64 18)
@@ -107,7 +105,7 @@
 
   ;; Complete Unicode `Bidi_Control` predicate (Trojan Source defense for trusted chrome surfaces):
   ;; U+061C (1564), U+200E (8206), U+200F (8207), U+202A..U+202E (8234..8238), U+2066..U+2069 (8294..8297).
-  (def v18-bidi-control-cp? ((cp i64)) -> bool
+  (def- v18-bidi-control-cp? ((cp i64)) -> bool
     (or (fx= cp 1564) (fx= cp 8206) (fx= cp 8207)
         (and (fx>= cp 8234) (fx<= cp 8238))
         (and (fx>= cp 8294) (fx<= cp 8297))))

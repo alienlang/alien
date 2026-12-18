@@ -53,18 +53,8 @@
 
   ;; True when attribute name k (already lowercase) carries an external URL for security mediation.
   (def- url-attr? ((k str)) -> bool
-    (if (fx= (len k) 0)
-      nil
-      (let ((b0 (byte k 0)))
-        (cond
-          ((fx= b0 115) (or (equal k "src") (equal k "srcset")))
-          ((fx= b0 104) (equal k "href"))
-          ((fx= b0 97) (equal k "action"))
-          ((fx= b0 102) (equal k "formaction"))
-          ((fx= b0 120) (equal k "xlink:href"))
-          ((fx= b0 112) (equal k "poster"))
-          ((fx= b0 100) (equal k "data"))
-          (t nil)))))
+    (if (or (fx= (len k) 0) (equal k "class") (equal k "id") (equal k "style")) nil
+      (lim/tbl-has? ";src;srcset;href;action;formaction;xlink:href;poster;data;" k)))
 
   ;; Filter HTML attributes: strip on* inline handlers and <a ping>, record blocked sinks & external URLs (M10 fix).
   (def- filter-attrs-loop ((pairs (list (pair str str))) (tname str) (acc (map str str))
@@ -89,32 +79,16 @@
   ;; True when a <script type="..."> attribute denotes executable JavaScript (empty/absent or standard JS MIME).
   (def- script-is-js-type? ((ty0 str)) -> bool
     (let ((ty (bytes-ascii-downcase (trim-ascii ty0))))
-      (or (fx= (len ty) 0) (equal ty "text/javascript") (equal ty "application/javascript")
-          (equal ty "module") (equal ty "text/ecmascript") (equal ty "application/ecmascript"))))
+      (or (fx= (len ty) 0) (lim/tbl-has? ";text/javascript;application/javascript;module;text/ecmascript;application/ecmascript;" ty))))
 
   ;; Non-visual container tags whose subtrees are skipped in forgiving mode to avoid walking huge SVG/MathML/template trees.
   (def- forgiving-skip-subtree? ((tname str)) -> bool
-    (or (equal tname "svg") (equal tname "math") (equal tname "noscript") (equal tname "template") (equal tname "iframe")))
+    (lim/tbl-has? ";svg;math;noscript;template;iframe;" tname))
 
   ;; HTML5 void elements that never have child nodes (avoids allocating a child WalkAcc on every img/br/meta/link/input).
   (def- void-tag? ((tg str)) -> bool
-    (if (fx= (len tg) 0)
-      nil
-      (let ((b0 (byte tg 0)))
-        (cond
-          ((fx= b0 105) (or (equal tg "img") (equal tg "input")))
-          ((fx= b0 98) (or (equal tg "br") (equal tg "base")))
-          ((fx= b0 109) (equal tg "meta"))
-          ((fx= b0 108) (equal tg "link"))
-          ((fx= b0 104) (equal tg "hr"))
-          ((fx= b0 115) (equal tg "source"))
-          ((fx= b0 119) (equal tg "wbr"))
-          ((fx= b0 99) (equal tg "col"))
-          ((fx= b0 97) (equal tg "area"))
-          ((fx= b0 101) (equal tg "embed"))
-          ((fx= b0 112) (equal tg "param"))
-          ((fx= b0 116) (equal tg "track"))
-          (t nil)))))
+    (if (or (equal tg "div") (equal tg "p") (equal tg "span") (equal tg "h3") (equal tg "a") (equal tg "li")) nil
+      (lim/tbl-has? ";img;input;br;base;meta;link;hr;source;wbr;col;area;embed;param;track;" tg)))
 
   (def- wa-add-nd ((acc WalkAcc) (nd LegacyNode) (dc i64) (b (list str)) (eu (list str)) (tt str)) -> WalkAcc
     (make-walkacc (cons nd (walkacc-nodes acc)) (fx+ (walkacc-cnt acc) dc) (walkacc-styles acc)

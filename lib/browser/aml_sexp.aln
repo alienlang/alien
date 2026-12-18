@@ -9,7 +9,7 @@
 
   (import result :as res)
   (import common_util :as _cu)
-  (import unicode :as uc)
+  (import unicode_utf8 :as uc)
   (import browser.limits :as lim)
 
   ;; Zero-interning S-expression node ADT: atoms/keywords/colors/units are plain strings (never symbols).
@@ -63,11 +63,11 @@
   ;; Push a UTF-8 encoded Unicode scalar value into !strbuf.
   (def- push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
     (cond
-      ((<= cp 127) (strbuf-push-byte! sb cp))
-      ((<= cp 2047)
+      ((fx<= cp 127) (strbuf-push-byte! sb cp))
+      ((fx<= cp 2047)
        (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
          (strbuf-push-byte! sb1 (fxor 128 (fxand cp 63)))))
-      ((<= cp 65535)
+      ((fx<= cp 65535)
        (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
               ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 6) 63)))))
          (strbuf-push-byte! sb2 (fxor 128 (fxand cp 63)))))
@@ -83,19 +83,19 @@
       (res/Err "ERR_SYNTAX: unterminated \\u{...} escape")
       (let ((b (byte s i)))
         (if (fx= b 125)
-          (if (or (= cnt 0) (> acc 1114111) (= acc 0) (and (>= acc 55296) (<= acc 57343)))
+          (if (or (fx= cnt 0) (fx> acc 1114111) (fx= acc 0) (and (fx>= acc 55296) (fx<= acc 57343)))
             (res/Err "ERR_SYNTAX: invalid Unicode scalar in \\u{...}")
             (res/Ok (cons acc (fx+ i 1))))
           (let ((hv (_cu/hex-val-2 b)))
-            (if (or (< hv 0) (>= cnt 6))
+            (if (or (fx< hv 0) (fx>= cnt 6))
               (res/Err "ERR_SYNTAX: invalid hex digit in \\u{...}")
-              (parse-u-escape s (fx+ i 1) n (+ (* acc 16) hv) (+ cnt 1))))))))
+              (parse-u-escape s (fx+ i 1) n (fx+ (fx* acc 16) hv) (fx+ cnt 1))))))))
 
   ;; Scan a double-quoted UTF-8 string literal with bounded max length.
   (def- read-str-loop ((s str) (i i64) (n i64) (sb !strbuf) (out-len i64) (max-len i64)) -> (res/Result StrStep str)
     (cond
       ((fx>= i n) (res/Err "ERR_SYNTAX: unterminated string literal"))
-      ((> out-len max-len) (res/Err "ERR_LIMIT: string literal exceeds limit"))
+      ((fx> out-len max-len) (res/Err "ERR_LIMIT: string literal exceeds limit"))
       (t
        (let ((b (byte s i)))
          (cond
@@ -105,12 +105,12 @@
               (res/Err "ERR_SYNTAX: dangling escape in string")
               (let ((e (byte s (fx+ i 1))))
                 (cond
-                  ((fx= e 34) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34) (+ out-len 1) max-len))
-                  ((fx= e 92) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92) (+ out-len 1) max-len))
-                  ((fx= e 110) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10) (+ out-len 1) max-len))
-                  ((fx= e 114) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13) (+ out-len 1) max-len))
-                  ((fx= e 116) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9) (+ out-len 1) max-len))
-                  ((and (fx= e 117) (< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 123))
+                  ((fx= e 34) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34) (fx+ out-len 1) max-len))
+                  ((fx= e 92) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92) (fx+ out-len 1) max-len))
+                  ((fx= e 110) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10) (fx+ out-len 1) max-len))
+                  ((fx= e 114) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13) (fx+ out-len 1) max-len))
+                  ((fx= e 116) (read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9) (fx+ out-len 1) max-len))
+                  ((and (fx= e 117) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 123))
                    (match (parse-u-escape s (fx+ i 3) n 0 0)
                      ((res/Err err) (res/Err err))
                      ((res/Ok pr)
@@ -118,7 +118,7 @@
                              (cw (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4))))
                         (read-str-loop s (cdr pr) n (push-utf8-cp! sb cp) (fx+ out-len cw) max-len)))))
                   (t (res/Err "ERR_SYNTAX: unsupported string escape"))))))
-           (t (read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b) (+ out-len 1) max-len)))))))
+           (t (read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b) (fx+ out-len 1) max-len)))))))
 
   ;; Fast zero-strbuf string literal reader: O(n) worst-case even with a trailing backslash in a comment!
   (def- read-str-fast ((s str) (i i64) (n i64) (max-len i64) (no-bs? bool)) -> (res/Result StrStep str)
@@ -242,7 +242,7 @@
         ((fx= n 0) (res/Err "ERR_SYNTAX: empty document"))
         ((fx> n max-bytes) (res/Err "ERR_LIMIT: document exceeds max_doc_bytes"))
         ((has-nul? src 0 n) (res/Err "ERR_SYNTAX: NUL byte rejected"))
-        ((not (uc/utf8-valid? src)) (res/Err "ERR_UTF8: invalid UTF-8 in .aml document"))
+        ((fx< (uc/valid-to src 0 n) n) (res/Err "ERR_UTF8: invalid UTF-8 in .aml document"))
         (t
          (let ((no-bs? (fx< (bytes-find-byte src 0 92) 0)))
            (match (parse-form src 0 n 1 max-depth 0 max-toks max-str no-bs?)
