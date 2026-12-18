@@ -2357,7 +2357,9 @@
             (args (if isv (vec-ref ins 3) (xa-air-inst-args ins)))
             ((next-refs !map) (xa-air-h2l-mark-refs-u args irefs))
             (next-region (or region (equal op "h.arena.enter") (equal op "h.arena.exit")
-                             (equal op "h.catch.enter") (equal op "h.catch.exit")))
+                             (equal op "h.catch.enter") (equal op "h.catch.exit")
+                             (and (equal op "call.rt") (pairp args)
+                                  (xa-air-v-otel-scope-rt-p (xa-air-v-callee-name args)))))
             (next-cls (cond
                         ((or next-region (fx> (map-len next-refs) 0)) 'none)
                         ((eq cls 'fbip) cls)

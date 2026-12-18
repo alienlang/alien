@@ -141,7 +141,7 @@
                (cond
                  ((and active (equal hn active)) nil)
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-o2-lin-loop rem fname arity k has-reuse))
-                 ((equal hn "with-arena")
+                 ((or (equal hn "with-arena") (equal hn "__xa_otel_end"))
                   (if (and active (xa-exprs-use-var-p args active))
                     nil
                     (xa-o2-lin-loop (xa-o2-lin-push-all-nontail args nil shad rem) fname arity k has-reuse)))
@@ -599,7 +599,7 @@
                  ((and active (equal hn active)) nil)
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-o2-vlin-loop rem fname arity k funs has-reuse))
-                 ((equal hn "with-arena")
+                 ((or (equal hn "with-arena") (equal hn "__xa_otel_end"))
                   (if (and active (xa-exprs-use-var-p args active))
                     nil
                     (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail args nil shad rem) fname arity k funs has-reuse)))
@@ -1054,7 +1054,7 @@
                  ((and active (equal hn active)) nil)
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
                   (xa-o2-mlin-loop rem fname arity k funs has-reuse))
-                 ((equal hn "with-arena")
+                 ((or (equal hn "with-arena") (equal hn "__xa_otel_end"))
                   (if (and active (xa-exprs-use-var-p args active))
                     nil
                     (xa-o2-mlin-loop (xa-o2-mlin-push-nontail args nil shad canread rem) fname arity k funs has-reuse)))
@@ -1325,7 +1325,7 @@
                (cond
                  ((equal hn active) nil)
                  ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-o2-rlin-loop rem fname arity k has-rev))
-                 ((equal hn "with-arena")
+                 ((or (equal hn "with-arena") (equal hn "__xa_otel_end"))
                   (if (xa-exprs-use-var-p args active) nil (xa-o2-rlin-loop rem fname arity k has-rev)))
                  ((equal hn "__xa_uniq")
                   (xa-o2-rlin-loop (if (pairp (cdr args)) (cons (list (nth 1 args) tail active shad) rem) rem) fname arity k has-rev))

@@ -1651,6 +1651,7 @@
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))))
       (if (or (equal op "h.case") (equal op "h.catch.enter")
               (equal op "l.load.vol") (equal op "l.store.vol") (equal op "l.fence")
+              (and (equal op "call.rt") (xa-air-v-otel-scope-rt-p (xa-air-v-callee-name (xa-air-inst-args ins))))
               (not (null (xa-air-inst-facts ins))))
         t
         (xa-air-opt-us-has-abn-p insts (fx+ i 1) n)))))

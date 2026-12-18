@@ -388,7 +388,7 @@
          (tramp-code (xa-append-fast (xa-air-m4b-trampoline-ir) (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs rt-irs cmod2 (xa-rev-prepend tramp-code nil)))
          (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
-         (bclo-refs (map-keys (xa-air-rt-bclo-table)))
+         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) nil))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord cmod2)) cmod2 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos cmod2)) cmod2 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord cmod2)) cmod2 g3))
@@ -513,7 +513,7 @@
                      (xa-air-xao-x64-flatten-irs rt-irs cmod2
                        (xa-rev-prepend asm-norm (xa-rev-prepend tramp-code nil)))))
          (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
-         (bclo-refs (map-keys (xa-air-rt-bclo-table)))
+         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) nil))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord cmod2)) cmod2 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos cmod2)) cmod2 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord cmod2)) cmod2 g3))

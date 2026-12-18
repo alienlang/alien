@@ -1020,7 +1020,7 @@
     ((equal hn "recv-match")
      (let ((w1 (xa-umac-fmr-clr (reverse (cdr x)) sc 3 (cons (list 2 (xa-ffi-list-len-loop x 0) nil) wk))))
        (if (null w1) nil (cons (list 1 (car x)) w1))))
-    ((xa-str-in hn "if" "and" "or" "progn" "values" "with-arena" "catch-return" "return-val" "future" "->>" "__xa_while" "__xa_setq")
+    ((xa-str-in hn "if" "and" "or" "progn" "values" "with-arena" "__xa_otel_end" "catch-return" "return-val" "future" "->>" "__xa_while" "__xa_setq")
      (cons (list 6 x sc) wk))
     (t (cons (list 5 x sc) wk))))
 

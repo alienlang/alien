@@ -46,6 +46,7 @@
       (call-void "rt_acr_scrub_qwords" (+ tc 69632) 21)
       (call-void "rt_acr_scrub_qwords" (+ tc 69968) 4)
       (call-void "rt_acr_scrub_qwords" (+ tc 72704) 126)
+      (impl (otel (call-void "rt_otel_scrub_tc" tc)) (portable (progn)))
       (call-void "rt_acr_scrub_qwords" (+ tc 122880) 16))
     (routine "rt_acr_tc_ffi_release" ((tc i64)) -> () (attrs noguard)
       ($x9 (cur (@l (+ tc 70064) 0))
@@ -430,6 +431,7 @@
         (ret (if (or (and (!= ns 0) (u>= obj ns) (u< obj hp)) (and (!= os 0) (u>= obj os) (u< obj ob))) 1 0))))
     (routine "rt_acr_tc_clean" ((tc i64)) i64
       (let ((tp ptr (i64->ptr tc)))
+        (impl (otel (if (or (!= (load i64 tp 77352) 0) (!= (load i64 tp 77368) 0)) (ret 0))) (portable (progn)))
         (ret
           (if
             (or (!= (load i64 tp 208) 0) (!= (load i64 tp 200) 0) (!= (load i64 tp 320) 0)
@@ -879,6 +881,7 @@
               ($x45 (+ ntc 122992) 0 (if (< pol 0) (- 0 pol) pol)))
             ($x45 (+ ntc 123000) 0 0)
             ($x3 (i64->ptr act) 24 srsp 40 stk)
+            (impl (otel (call-void "rt_otel_sidecar_restore" act ntc)) (portable (progn)))
             ($x48 act 32 ntc)
             (ret 1)))))))
 
