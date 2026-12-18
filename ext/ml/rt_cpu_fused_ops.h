@@ -1840,6 +1840,13 @@ static bool rt_wpack_build_q80(RtState *st, const uint8_t *qw, uint8_t *dst, int
 }
 
 #if defined(__AVX512F__)
+/* Software prefetch distance (bytes) along the packed weight stream: one 64-byte line covers two
+ * k steps, so the kernel issues one prefetch per two steps. Each weight byte feeds only the M rows
+ * of one product, so prefill streams the pack from DRAM; prefetching 1 KiB ahead hides that
+ * latency (about 10% on 8 and 16 threads for 1B/3B Llama prefill shapes, measured) and changes
+ * no arithmetic. The address is formed as an integer because it can run past the end of the pack;
+ * prefetch never faults. */
+#define RT_WPQ0_PFD 1024u
 #define RT_WPQ0_UKR(MR)                                                                          \
     static void rt_wpq0_ukr_##MR(const float *a, int64_t lda, const int8_t *w, float *c,       \
                                  int64_t ldc, int64_t kc, bool first) {                        \
@@ -1849,6 +1856,9 @@ static bool rt_wpack_build_q80(RtState *st, const uint8_t *qw, uint8_t *dst, int
             acc1[r] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(c + r * ldc + 16);         \
         }                                                                                      \
         for (int64_t kk = 0; kk < kc; ++kk) {                                                  \
+            if ((kk & 1) == 0)                                                                 \
+                _mm_prefetch((const char *)(uintptr_t)((uintptr_t)(w + kk * 32) + RT_WPQ0_PFD), \
+                             _MM_HINT_T0);                                                     \
             __m256i wb = _mm256_loadu_si256((const __m256i *)(const void *)(w + kk * 32));     \
             __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(wb)));  \
             __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(wb, 1))); \
