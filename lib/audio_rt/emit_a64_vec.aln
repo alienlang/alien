@@ -11,16 +11,21 @@
     match-pack4-load
     ;; Mutation hygiene and loop-local CSE / constant-vector hoisting planners
     CseState make-csestate csestate-ib csestate-kregs csestate-ixc csestate-kvecs csestate-kranges
-    cse-new cse-drop-muts cse-after-slet cse-for-enter
+    cse-new cse-drop-muts cse-drop-var-map cse-after-slet cse-for-enter cse-for-enter-map
     emit-hoist-kconsts emit-hoist-kvecs emit-cache-iexprs
-    stmts-mutated-vars drop-vars-from-cse prune-ixc
+    prune-ixc prune-ixc-tag
     build-reg-info collect-for-cse collect-for-kvecs
     ;; Bulk NEON readout fast path
     ReadoutChan RCRing RCConst BulkReadoutPlan
-    try-bulk-readout bulk-readout-extra-loops emit-a64-bulk-readout emit-a64-bulk-periodic)
+    try-bulk-readout bulk-readout-extra-loops emit-a64-bulk-readout emit-a64-bulk-periodic
+    a64-safe-in-p a64-finite-bits-p match-clamp-hi-inner
+    fold-mul2-body copy-prop-xvar-stmts fold-slet-store-stmts)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.emit_shared :as es)
+  (import audio_rt.emit_common :as ec)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.f32_exact :as fe)
   (import common_util :as _cu)
   (import audio_rt.layout :as lay)
   (import audio_rt.eval :as ev)
@@ -282,26 +287,6 @@
 
   ;; ---- Mutation Hygiene & Loop-Local CSE / Constant-Vector Hoisting Planners ----
 
-  ;; Collect all variable names written by `SSet` anywhere in `ss` (respecting inner shadowing).
-  (def- stmts-mut-rec ((ss (list ir/Stmt)) (shadow (list str)) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _) (stmts-mut-rec (cdr ss) (cons nm shadow) acc))
-        ((ir/SSet nm _)
-         (let ((a1 (if (and (null (member nm shadow)) (null (member nm acc))) (cons nm acc) acc)))
-           (stmts-mut-rec (cdr ss) shadow a1)))
-        ((ir/SIf _ th el)
-         (stmts-mut-rec (cdr ss) shadow (stmts-mut-rec el shadow (stmts-mut-rec th shadow acc))))
-        ((ir/SFor vn _ body)
-         (stmts-mut-rec (cdr ss) shadow (stmts-mut-rec body (cons vn shadow) acc)))
-        ((ir/SLoopExit vn _ _ body)
-         (stmts-mut-rec (cdr ss) shadow (stmts-mut-rec body (cons vn shadow) acc)))
-        (_ (stmts-mut-rec (cdr ss) shadow acc)))))
-
-  ;; Collect all outer variable names mutated by `SSet` inside `ss`.
-  (def stmts-mutated-vars ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (stmts-mut-rec ss nil acc))
-
   ;; True when string `hay` contains substring `sub` starting at `i`.
   (def- str-has-sub-at ((hay str) (needle str) (i i64) (hl i64) (nl i64)) -> bool
     (cond
@@ -317,15 +302,6 @@
         (if hit
           (prune-ixc (cdr ks) ixc tag acc)
           (prune-ixc (cdr ks) ixc tag (if-some (r (map-get ixc k)) (map-put acc k r) acc))))))
-
-  ;; Drop all variable names in `muts` from `ib` and `ixc`.
-  (def drop-vars-from-cse ((muts (list str)) (ib (map str (pair i64 i64))) (ixc (map str i64)))
-      -> (pair (map str (pair i64 i64)) (map str i64))
-    (if (null muts) (cons ib ixc)
-      (let* ((nm (car muts))
-             (ib1 (map-del ib nm))
-             (ixc1 (prune-ixc (map-keys ixc) ixc (iexpr-var-tok nm) (map))))
-        (drop-vars-from-cse (cdr muts) ib1 ixc1))))
 
   ;; Record one nontrivial non-negative `avail`-only `IExpr` candidate `x` into `(ic . ie)`.
   (def- record-one-ix ((x0 ir/IExpr) (ib (map str (pair i64 i64))) (avail (map str bool))
@@ -537,18 +513,39 @@
   (def cse-new ((p sc/Program)) -> CseState
     (make-CseState (map) (map) (map) (map) (build-const-ranges p)))
 
-  ;; Drop all `SSet`-mutated variables in `ss` from `ib` and `ixc`.
+  ;; Drop all `ixc` entries mentioning `tag` via unordered `map-fold` (O(|ixc|), zero sort).
+  (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64)
+    (if (fx= (len ixc) 0) ixc
+      (map-fold (lambda ((acc (map str i64)) (k str) (r i64)) -> (map str i64)
+                  (if (fx>= (string-find k tag 0) 0) acc (map-put acc k r)))
+                (map) ixc)))
+
+  ;; Drop variables in mutation map `wm` from `ib` and `ixc` via unordered `map-fold` (O(min(|ib|,|wm|)+|ixc|), zero sorts).
+  (def cse-drop-var-map ((cs CseState) (wm (map str bool))) -> CseState
+    (if (fx= (len wm) 0) cs
+      (let* ((ib0 (CseState-ib cs))
+             (ixc0 (CseState-ixc cs))
+             (ib1 (cond
+                    ((fx= (len ib0) 0) ib0)
+                    ((fx<= (len ib0) (len wm))
+                     (map-fold (lambda ((acc (map str (pair i64 i64))) (k str) (v (pair i64 i64))) -> (map str (pair i64 i64))
+                                 (if (or (map-get wm k) nil) acc (map-put acc k v)))
+                               (map) ib0))
+                    (t (map-fold (lambda ((acc (map str (pair i64 i64))) (k str) (_ bool)) -> (map str (pair i64 i64))
+                                   (map-del acc k))
+                                 ib0 wm))))
+             (ixc1 (ec/prune-ixc-map ixc0 wm)))
+        (make-CseState ib1 (CseState-kregs cs) ixc1 (CseState-kvecs cs) (CseState-kranges cs)))))
+
+  ;; Drop all `SSet`-mutated variables in `ss` from `ib` and `ixc` in a single batch pass (zero sort).
   (def cse-drop-muts ((cs CseState) (ss (list ir/Stmt))) -> CseState
-    (let ((muts (stmts-mutated-vars ss nil)))
-      (if (null muts) cs
-        (let ((d (drop-vars-from-cse muts (CseState-ib cs) (CseState-ixc cs))))
-          (make-CseState (car d) (CseState-kregs cs) (cdr d) (CseState-kvecs cs) (CseState-kranges cs))))))
+    (cse-drop-var-map cs (opt/mutated-vars-map ss (map))))
 
   ;; Update `CseState` after `(SLet nm ty e)`, recording static `[lo, hi]` bounds and pruning shadowed `ixc` keys.
   (def cse-after-slet ((cs CseState) (nm str) (ty ir/Ty) (e ir/Expr)) -> CseState
     (let* ((ib (CseState-ib cs))
            (kr (CseState-kranges cs))
-           (ixc1 (prune-ixc (map-keys (CseState-ixc cs)) (CseState-ixc cs) (iexpr-var-tok nm) (map)))
+           (ixc1 (prune-ixc-tag (CseState-ixc cs) (iexpr-var-tok nm)))
            (bd (if (not (equal ty (ir/TI32))) nil
                  (match e
                    ((ir/XInt _ c) (if (and (fixnump c) (es/fits-i32-p c)) (cons c c) nil))
@@ -561,6 +558,14 @@
                    (_ nil))))
            (ib1 (if-some (b0 bd) (map-put ib nm b0) (map-del ib nm))))
       (make-CseState ib1 (CseState-kregs cs) ixc1 (CseState-kvecs cs) kr)))
+
+  ;; Build `CseState` for entering `SFor`/`SLoopExit` `vn n` using mutation map `wm` (O(1) lookup).
+  (def cse-for-enter-map ((cs CseState) (vn str) (n i64) (wm (map str bool)) (kregs (map str i64))
+                          (ixc (map str i64)) (kvecs (map str i64))) -> CseState
+    (let ((ib1 (if (and (fx>= n 1) (not (or (map-get wm vn) nil)))
+                 (map-put (CseState-ib cs) vn (cons 0 (fx- n 1)))
+                 (map-del (CseState-ib cs) vn))))
+      (make-CseState ib1 kregs ixc kvecs (CseState-kranges cs))))
 
   ;; Build `CseState` for entering `SFor`/`SLoopExit` `vn n` with new `kregs`, `ixc`, `kvecs`.
   ;; Only records `vn -> [0, n-1]` when `n >= 1` and `vn` is not mutated by `SSet` in the loop body.
@@ -875,4 +880,283 @@
                                     (enc/enc-csel 0 9 8 9 (enc/CC-GT))))
                   (b4 (buf/b-str-mem (buf/buf-emit b3 (enc/enc-add-reg 0 9 9 24)) 0 9 19 coff 16)))
              (emit-a64-bulk-periodic b4 p (cdr sts) (cdr sws) (fx+ si 1) bi (fx+ ci 1) nb)))
-          (_ (emit-a64-bulk-periodic b p (cdr sts) (cdr sws) (fx+ si 1) bi ci nb)))))))
+          (_ (emit-a64-bulk-periodic b p (cdr sts) (cdr sws) (fx+ si 1) bi ci nb))))))
+
+  ;; True when `e` is `(XIn pt)` fed by an upstream statically `safe32` step output (`pt` in typed `safe-ins`).
+  (def a64-safe-in-p ((safe-ins (map i64 bool)) (e ir/Expr)) -> bool
+    (match e ((ir/XIn pt) (or (map-get safe-ins pt) nil)) (_ nil)))
+
+  ;; True when `e` is a `TF32` expr proven strictly finite (`BitsIF` of finite-exponent mask/var or `safe32` `XIn`).
+  (def a64-finite-bits-p ((safe-ins (map i64 bool)) (bfin (map str bool)) (e ir/Expr)) -> bool
+    (or (a64-safe-in-p safe-ins e)
+        (match e
+          ((ir/XCvt (ir/BitsIF) (ir/TI32) (ir/TF32) a)
+           (or (opt/bits-if-finite-p a)
+               (match a ((ir/XVar nm) (or (map-get bfin nm) nil)) (_ nil))))
+          (_ nil))))
+
+  ;; Finite non-NaN literal value of `e` for type `ty`, or `nil`.
+  (def- a64-fin-lit ((ty ir/Ty) (e ir/Expr)) -> (? f64)
+    (match ty
+      ((ir/TF32) (match e ((ir/XF32 b) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil)) (_ nil)))
+      ((ir/TF32x4)
+       (match e
+         ((ir/XSplat (ir/TF32x4) (ir/XF32 b)) (if (not (fx= (fxand b 2139095040) 2139095040)) (fe/f32-of-bits b) nil))
+         (_ nil)))
+      ((ir/TF64) (match e ((ir/XF64 v) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
+      ((ir/TF64x2)
+       (match e ((ir/XSplat (ir/TF64x2) (ir/XF64 v)) (if (and (f64= v v) (f64= (f64- v v) 0.0)) v nil)) (_ nil)))
+      (_ nil)))
+
+  ;; Match `FPmax ty (denan x hi) lo` when `lo <= hi` are finite non-NaN literals and `eq-ok` is pre-verified via O(1) `DTree-id`.
+  (def match-clamp-hi-inner ((ty ir/Ty) (a ir/Expr) (hi ir/Expr) (eq-ok bool)) -> (? ir/Expr)
+    (if (not eq-ok) nil
+      (if-some (hv (a64-fin-lit ty hi))
+        (match a
+          ((ir/XFBin (ir/FPmax) pty (ir/XSelect sty (ir/XFCmp (ir/FEq) cty ca _) _ _) plo)
+           (if-some (lv (if (and (equal pty ty) (equal sty ty) (equal cty ty)) (a64-fin-lit ty plo) nil))
+             (if (not (f64> lv hv)) (ir/XFBin (ir/FPmax) ty ca plo) nil)
+             nil))
+          (_ nil))
+        nil)))
+
+  ;; ---- AArch64 Pre-Emission AST Rewrites (`2.0*x -> x+x`, O(|ss|) Copy-Prop, SLet->SStore Folding) ----
+
+  ;; True when `ty` lives in an FP/NEON register.
+  (def- ty-vreg-p ((ty ir/Ty)) -> bool (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+
+  ;; Collect hoisted immutable `SLet` names whose RHS is exact IEEE `+2.0` into a `(map str bool)` set (O(|hs|)).
+  (def- collect-two-vars ((hs (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null hs) acc
+      (match (car hs)
+        ((ir/SLet nm ty e)
+         (collect-two-vars (cdr hs) (if (ec/const-two-p ty e) (map-put acc nm t) (map-del acc nm))))
+        ((ir/SSet nm _) (collect-two-vars (cdr hs) (map-del acc nm)))
+        (_ (collect-two-vars (cdr hs) acc)))))
+
+  ;; Rewrite `FMul(two-var, XVar x)` / `FMul(XVar x, two-var)` -> `FAdd(XVar x, XVar x)` in `e` (O(1) map lookups).
+  (def- fold-mul2-expr ((tvs (map str bool)) (e ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XFBin op ty a b)
+       (let ((a1 (fold-mul2-expr tvs a)) (b1 (fold-mul2-expr tvs b)))
+         (if (equal op (ir/FMul))
+           (cond
+             ((and (match a1 ((ir/XVar nm) (or (map-get tvs nm) nil)) (_ nil))
+                   (match b1 ((ir/XVar _) t) (_ nil)))
+              (ir/XFBin (ir/FAdd) ty b1 b1))
+             ((and (match b1 ((ir/XVar nm) (or (map-get tvs nm) nil)) (_ nil))
+                   (match a1 ((ir/XVar _) t) (_ nil)))
+              (ir/XFBin (ir/FAdd) ty a1 a1))
+             (t (ir/XFBin op ty a1 b1)))
+           (ir/XFBin op ty a1 b1))))
+      ((ir/XFUn op ty a) (ir/XFUn op ty (fold-mul2-expr tvs a)))
+      ((ir/XFma ty a b c) (ir/XFma ty (fold-mul2-expr tvs a) (fold-mul2-expr tvs b) (fold-mul2-expr tvs c)))
+      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (fold-mul2-expr tvs a) (fold-mul2-expr tvs b)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (fold-mul2-expr tvs m) (fold-mul2-expr tvs a) (fold-mul2-expr tvs b)))
+      ((ir/XGuard ty a r) (ir/XGuard ty (fold-mul2-expr tvs a) (fold-mul2-expr tvs r)))
+      ((ir/XCvt op fr to a) (ir/XCvt op fr to (fold-mul2-expr tvs a)))
+      ((ir/XSplat ty a) (ir/XSplat ty (fold-mul2-expr tvs a)))
+      ((ir/XExtract ty l a) (ir/XExtract ty l (fold-mul2-expr tvs a)))
+      ((ir/XInsert ty l a v) (ir/XInsert ty l (fold-mul2-expr tvs a) (fold-mul2-expr tvs v)))
+      ((ir/XHadd ty a) (ir/XHadd ty (fold-mul2-expr tvs a)))
+      (_ e)))
+
+  ;; Rewrite `FMul(two-var, x) -> FAdd(x, x)` across `ss` in one O(|ss|) pass (map-backed `tvs`).
+  (def- fold-mul2-stmts ((tvs (map str bool)) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (or (null ss) (fx= (len tvs) 0)) (append (reverse acc) ss)
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (fold-mul2-stmts (map-del tvs nm) (cdr ss) (cons (ir/SLet nm ty (fold-mul2-expr tvs e)) acc)))
+        ((ir/SSet nm e)
+         (fold-mul2-stmts (map-del tvs nm) (cdr ss) (cons (ir/SSet nm (fold-mul2-expr tvs e)) acc)))
+        ((ir/SStore ty rn ix v)
+         (fold-mul2-stmts tvs (cdr ss) (cons (ir/SStore ty rn ix (fold-mul2-expr tvs v)) acc)))
+        ((ir/SIf c th el)
+         (fold-mul2-stmts tvs (cdr ss)
+           (cons (ir/SIf (fold-mul2-expr tvs c) (fold-mul2-stmts tvs th nil) (fold-mul2-stmts tvs el nil)) acc)))
+        ((ir/SFor vn n body)
+         (let ((tvs1 (map-del tvs vn)))
+           (fold-mul2-stmts tvs (cdr ss) (cons (ir/SFor vn n (fold-mul2-stmts tvs1 body nil)) acc))))
+        ((ir/SLoopExit vn n test body)
+         (let ((tvs1 (map-del tvs vn)))
+           (fold-mul2-stmts tvs (cdr ss)
+             (cons (ir/SLoopExit vn n (fold-mul2-expr tvs1 test) (fold-mul2-stmts tvs1 body nil)) acc))))
+        ((ir/SOut pt e) (fold-mul2-stmts tvs (cdr ss) (cons (ir/SOut pt (fold-mul2-expr tvs e)) acc)))
+        ((ir/SDelayWrite ln v) (fold-mul2-stmts tvs (cdr ss) (cons (ir/SDelayWrite ln (fold-mul2-expr tvs v)) acc))))))
+
+  ;; Rewrite `FMul` by hoisted `2.0` locals in `body` into exact 0-ULP `FAdd x x` (strictly O(|hs| + |body|), zero sort).
+  (def fold-mul2-body ((hs (list ir/Stmt)) (body (list ir/Stmt))) -> (list ir/Stmt)
+    (let ((tvs (collect-two-vars hs (map))))
+      (if (fx= (len tvs) 0) body
+        (let* ((wm (opt/mutated-vars-map body (map)))
+               (tvs1 (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) -> (map str bool)
+                                 (if (or (map-get wm k) nil) acc (map-put acc k t)))
+                               (map) tvs)))
+          (if (fx= (len tvs1) 0) body (fold-mul2-stmts tvs1 body nil))))))
+
+  ;; True when `ix` references `nm`.
+  (def- iexpr-mentions-p ((ix ir/IExpr) (nm str)) -> bool
+    (match ix
+      ((ir/IVar v) (equal v nm))
+      ((ir/IAdd a b) (or (iexpr-mentions-p a nm) (iexpr-mentions-p b nm)))
+      ((ir/IMulc _ a) (iexpr-mentions-p a nm))
+      ((ir/IMask _ a) (iexpr-mentions-p a nm))
+      ((ir/IClamp _ _ a) (iexpr-mentions-p a nm))
+      (_ nil)))
+
+  ;; True when `e` references `nm`.
+  (def- expr-mentions-p ((e ir/Expr) (nm str)) -> bool
+    (match e
+      ((ir/XVar v) (equal v nm))
+      ((ir/XIdx ix) (iexpr-mentions-p ix nm))
+      ((ir/XLoad _ _ ix) (iexpr-mentions-p ix nm))
+      ((ir/XBlockIn _ ix) (iexpr-mentions-p ix nm))
+      ((ir/XDelayRead _ d) (expr-mentions-p d nm))
+      ((ir/XFBin _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
+      ((ir/XFUn _ _ a) (expr-mentions-p a nm))
+      ((ir/XFma _ a b c) (or (expr-mentions-p a nm) (expr-mentions-p b nm) (expr-mentions-p c nm)))
+      ((ir/XFCmp _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
+      ((ir/XIBin _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
+      ((ir/XIUn _ _ a) (expr-mentions-p a nm))
+      ((ir/XICmp _ _ a b) (or (expr-mentions-p a nm) (expr-mentions-p b nm)))
+      ((ir/XSelect _ m a b) (or (expr-mentions-p m nm) (expr-mentions-p a nm) (expr-mentions-p b nm)))
+      ((ir/XGuard _ a r) (or (expr-mentions-p a nm) (expr-mentions-p r nm)))
+      ((ir/XCvt _ _ _ a) (expr-mentions-p a nm))
+      ((ir/XSplat _ a) (expr-mentions-p a nm))
+      ((ir/XExtract _ _ a) (expr-mentions-p a nm))
+      ((ir/XInsert _ _ a v) (or (expr-mentions-p a nm) (expr-mentions-p v nm)))
+      ((ir/XHadd _ a) (expr-mentions-p a nm))
+      (_ nil)))
+
+  ;; True when statement list `ss` references `nm` (respecting shadowing).
+  (def- stmts-mention-p ((ss (list ir/Stmt)) (nm str)) -> bool
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SLet v _ e) (or (expr-mentions-p e nm) (and (not (equal v nm)) (stmts-mention-p (cdr ss) nm))))
+        ((ir/SSet v e) (or (equal v nm) (expr-mentions-p e nm) (stmts-mention-p (cdr ss) nm)))
+        ((ir/SStore _ _ ix v) (or (iexpr-mentions-p ix nm) (expr-mentions-p v nm) (stmts-mention-p (cdr ss) nm)))
+        ((ir/SIf c th el)
+         (or (expr-mentions-p c nm) (stmts-mention-p th nm) (stmts-mention-p el nm) (stmts-mention-p (cdr ss) nm)))
+        ((ir/SFor vn _ body) (or (and (not (equal vn nm)) (stmts-mention-p body nm)) (stmts-mention-p (cdr ss) nm)))
+        ((ir/SLoopExit vn _ test body)
+         (or (and (not (equal vn nm)) (or (expr-mentions-p test nm) (stmts-mention-p body nm)))
+             (stmts-mention-p (cdr ss) nm)))
+        ((ir/SOut _ e) (or (expr-mentions-p e nm) (stmts-mention-p (cdr ss) nm)))
+        ((ir/SDelayWrite _ v) (or (expr-mentions-p v nm) (stmts-mention-p (cdr ss) nm))))))
+
+  ;; Count bindings/mutations per variable across `ss` in one O(|ss|) pass (`SLet` +1, `SSet`/`SFor`/`SLoopExit` +2).
+  (def- count-writes-map ((ss (list ir/Stmt)) (acc (map str i64))) -> (map str i64)
+    (if (null ss) acc
+      (count-writes-map (cdr ss)
+        (match (car ss)
+          ((ir/SLet nm _ _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 1)))
+          ((ir/SSet nm _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 2)))
+          ((ir/SIf _ th el) (count-writes-map el (count-writes-map th acc)))
+          ((ir/SFor vn _ b) (count-writes-map b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
+          ((ir/SLoopExit vn _ _ b) (count-writes-map b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
+          (_ acc)))))
+
+  ;; Single-pass O(|ss|) copy propagation applying active rename map `ren` during traversal.
+  (def- copy-prop-walk ((ss (list ir/Stmt)) (wc (map str i64)) (seen (map str bool)) (ren (map str str))
+                        (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty (ir/XVar src))
+         (let* ((src1 (or (map-get ren src) src))
+                (sw (or (map-get wc src1) 0))
+                (ok (and (ty-vreg-p ty) (not (equal nm src1))
+                         (fx= (or (map-get wc nm) 0) 1)
+                         (or (fx= sw 0) (and (fx= sw 1) (or (map-get seen src1) nil))))))
+           (if ok
+             (copy-prop-walk (cdr ss) wc seen (map-put ren nm src1) acc)
+             (copy-prop-walk (cdr ss) wc (map-put seen nm t) (map-del ren nm)
+               (cons (ir/SLet nm ty (ir/XVar src1)) acc)))))
+        ((ir/SLet nm ty e)
+         (copy-prop-walk (cdr ss) wc (map-put seen nm t) (map-del ren nm)
+           (cons (ir/SLet nm ty (opt/subst-ren-expr e ren)) acc)))
+        ((ir/SSet nm e)
+         (copy-prop-walk (cdr ss) wc seen ren (cons (ir/SSet nm (opt/subst-ren-expr e ren)) acc)))
+        ((ir/SStore ty rn ix v)
+         (copy-prop-walk (cdr ss) wc seen ren
+           (cons (ir/SStore ty rn (opt/subst-ren-ix ix ren) (opt/subst-ren-expr v ren)) acc)))
+        ((ir/SIf c th el)
+         (copy-prop-walk (cdr ss) wc seen ren
+           (cons (ir/SIf (opt/subst-ren-expr c ren) (copy-prop-walk th wc seen ren nil)
+                         (copy-prop-walk el wc seen ren nil)) acc)))
+        ((ir/SFor vn n body)
+         (copy-prop-walk (cdr ss) wc seen ren
+           (cons (ir/SFor vn n (copy-prop-walk body wc seen (map-del ren vn) nil)) acc)))
+        ((ir/SLoopExit vn n test body)
+         (let ((ren1 (map-del ren vn)))
+           (copy-prop-walk (cdr ss) wc seen ren
+             (cons (ir/SLoopExit vn n (opt/subst-ren-expr test ren1) (copy-prop-walk body wc seen ren1 nil)) acc))))
+        ((ir/SOut pt e)
+         (copy-prop-walk (cdr ss) wc seen ren (cons (ir/SOut pt (opt/subst-ren-expr e ren)) acc)))
+        ((ir/SDelayWrite ln v)
+         (copy-prop-walk (cdr ss) wc seen ren (cons (ir/SDelayWrite ln (opt/subst-ren-expr v ren)) acc))))))
+
+  ;; Copy-propagate promoted/aliased float & vector `SLet nm (XVar src)` bindings across `ss` in O(|ss|).
+  (def copy-prop-xvar-stmts ((ss (list ir/Stmt))) -> (list ir/Stmt)
+    (copy-prop-walk ss (count-writes-map ss (map)) (map) (map) nil))
+
+  ;; True when `e` performs no memory/input/delay reads (pure ALU/select on locals and literals).
+  (def- expr-memfree-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XLoad _ _ _) nil)
+      ((ir/XIn _) nil)
+      ((ir/XBlockIn _ _) nil)
+      ((ir/XDelayRead _ _) nil)
+      ((ir/XFBin _ _ a b) (and (expr-memfree-p a) (expr-memfree-p b)))
+      ((ir/XFUn _ _ a) (expr-memfree-p a))
+      ((ir/XFma _ a b c) (and (expr-memfree-p a) (expr-memfree-p b) (expr-memfree-p c)))
+      ((ir/XFCmp _ _ a b) (and (expr-memfree-p a) (expr-memfree-p b)))
+      ((ir/XIBin _ _ a b) (and (expr-memfree-p a) (expr-memfree-p b)))
+      ((ir/XIUn _ _ a) (expr-memfree-p a))
+      ((ir/XICmp _ _ a b) (and (expr-memfree-p a) (expr-memfree-p b)))
+      ((ir/XSelect _ m a b) (and (expr-memfree-p m) (expr-memfree-p a) (expr-memfree-p b)))
+      ((ir/XGuard _ a r) (and (expr-memfree-p a) (expr-memfree-p r)))
+      ((ir/XCvt _ _ _ a) (expr-memfree-p a))
+      ((ir/XSplat _ a) (expr-memfree-p a))
+      ((ir/XExtract _ _ a) (expr-memfree-p a))
+      ((ir/XInsert _ _ a v) (and (expr-memfree-p a) (expr-memfree-p v)))
+      ((ir/XHadd _ a) (expr-memfree-p a))
+      (_ t)))
+
+  ;; Try folding a single-use pure `SLet nm ty e` into a nearby `SStore ty rn ix (XVar nm)` across pure `SStore`s.
+  (def- try-fold-slet-store ((nm str) (e ir/Expr) (ss (list ir/Stmt)) (pre (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SStore sty rn ix (ir/XVar v))
+         (cond
+           ((equal v nm)
+            (if (or (iexpr-mentions-p ix nm) (stmts-mention-p (cdr ss) nm)) nil
+              (append (reverse (cons (ir/SStore sty rn ix e) pre)) (cdr ss))))
+           ((iexpr-mentions-p ix nm) nil)
+           (t (try-fold-slet-store nm e (cdr ss) (cons (car ss) pre)))))
+        ((ir/SStore _ _ ix v)
+         (if (or (iexpr-mentions-p ix nm) (expr-mentions-p v nm)) nil
+           (try-fold-slet-store nm e (cdr ss) (cons (car ss) pre))))
+        (_ nil))))
+
+  ;; Fold single-use memory-free `SLet`s directly into `SStore` (eliminates dead local reg at peak pressure).
+  (def- fold-slet-store-loop ((ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) (reverse acc)
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if (and (ty-vreg-p ty) (expr-memfree-p e))
+           (if-some (folded (try-fold-slet-store nm e (cdr ss) nil))
+             (fold-slet-store-loop folded acc)
+             (fold-slet-store-loop (cdr ss) (cons (car ss) acc)))
+           (fold-slet-store-loop (cdr ss) (cons (car ss) acc))))
+        ((ir/SFor vn n body)
+         (fold-slet-store-loop (cdr ss) (cons (ir/SFor vn n (fold-slet-store-loop body nil)) acc)))
+        ((ir/SIf c th el)
+         (fold-slet-store-loop (cdr ss)
+           (cons (ir/SIf c (fold-slet-store-loop th nil) (fold-slet-store-loop el nil)) acc)))
+        ((ir/SLoopExit vn n test body)
+         (fold-slet-store-loop (cdr ss) (cons (ir/SLoopExit vn n test (fold-slet-store-loop body nil)) acc)))
+        (_ (fold-slet-store-loop (cdr ss) (cons (car ss) acc))))))
+
+  ;; Fold single-use memory-free float/vector `SLet` bindings directly into their sole `SStore` consumer.
+  (def fold-slet-store-stmts ((ss (list ir/Stmt))) -> (list ir/Stmt)
+    (fold-slet-store-loop ss nil)))
