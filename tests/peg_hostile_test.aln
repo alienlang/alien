@@ -444,10 +444,48 @@
             (not (peg/peg-match-at? fg "a" 0))
             (r/err-p (peg/peg-find-all fg "a")))))))
 
+;; Verifies negative-lookahead (!e) diagnostics: offset, col, expected labels, and full-match non-mispairing.
+(def- neg-lookahead-diag-ok? () -> bool
+  (let* ((co-opt (peg/pegcompileopts-with-optimize (peg/default-compile-opts) t))
+         (co-no (peg/pegcompileopts-with-optimize (peg/default-compile-opts) nil))
+         (chk-diag (lambda ((gsrc str) (inp str) (want-off i64) (want-col i64)
+                            (want-exps (list str)) (co peg/PegCompileOpts)) -> bool
+                     (match (peg/peg-compile-opts gsrc co)
+                       ((r/Err _) nil)
+                       ((r/Ok g)
+                        (match (peg/peg-parse g inp)
+                          ((r/Ok _) nil)
+                          ((r/Err e)
+                           (and (fx= (peg/pegerror-offset e) want-off)
+                                (fx= (peg/pegerror-col e) want-col)
+                                (equal (peg/pegerror-expected e) want-exps))))))))
+         (g-num "Prog <- Item*\nItem <- Num / Word\nNum <- [0-9]+ ![a-z] ' '?\nWord <- [a-z]+ ' '?")
+         (g-opt "S <- B?\nB <- 'b' !([a-c]*) 'x'")
+         (vi (list "valid input"))
+         (eoi (list "end of input")))
+    (and
+      (chk-diag "S <- 'a' 'a' 'a' !'b'" "aaab" 3 4 vi co-opt)
+      (chk-diag "S <- 'a' 'a' 'a' !'b'" "aaab" 3 4 vi co-no)
+      (chk-diag "S <- 'a'* !'b'" "aaaaaaab" 7 8 vi co-opt)
+      (chk-diag "S <- 'a'* !'b'" "aaaaaaab" 7 8 (list "'a'") co-no)
+      (chk-diag "S <- 'a'* !'b'" "aaab" 3 4 vi co-opt)
+      (chk-diag "S <- ('x' / 'a') 'a' 'a' !'b'" "aaab" 3 4 vi co-opt)
+      (chk-diag "S <- ('x' / 'a') 'a' 'a' !'b'" "aaab" 3 4 vi co-no)
+      (chk-diag "S <- 'a' ('b' / !'c' 'd' / 'e')" "ac" 1 2 (list "'b'" "'e'") co-no)
+      (chk-diag g-opt "bcaba" 1 2 vi co-opt)
+      (chk-diag g-opt "bcaba" 1 2 vi co-no)
+      (chk-diag g-num "abc 12x" 6 7 vi co-opt)
+      (chk-diag "S <- S" "a" 0 1 vi co-opt)
+      (chk-diag "S <- S" "a" 0 1 vi co-no)
+      (chk-diag "S <- 'a'" "ab" 1 2 eoi co-opt)
+      (chk-diag "S <- 'a'" "ab" 1 2 eoi co-no)
+      (chk-diag "S <- ('x' / 'a') 'b'" "abz" 2 3 eoi co-opt)
+      (chk-diag "S <- ('x' / 'a') 'b'" "abz" 2 3 eoi co-no))))
+
 ;; Main hostile & mutation-fuzzing gate entrypoint.
 (def main () -> str (!io !fs-ro !try)
   (let* ((nmut (parse-mutant-count))
-         (ok-crafted (and (test-crafted-hostile) (forged-grammar-ok?)))
+         (ok-crafted (and (test-crafted-hostile) (forged-grammar-ok?) (neg-lookahead-diag-ok?)))
          (ok-500r (timed-safe-ok?
                     (lambda () -> bool
                       (match (peg/peg-compile (build-rule-chain 0 500 (strbuf-new 16384)))
