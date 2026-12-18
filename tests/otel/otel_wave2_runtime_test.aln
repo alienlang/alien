@@ -83,6 +83,7 @@
     "(def try-loop ((i i64)) -> i64 (!trace !try)\n"
     "  (if (fx>= i 20) 0\n"
     "    (progn (xa-try (lambda () (with-span \"tl\" nil (error \"e\")))) (try-loop (fx+ i 1)))))\n"
+    "(def id-any ((x any)) -> any x)\n"
     "(def test-raw-v1-and-kv ((cap any)) -> bool (!trace !io)\n"
     "  (let* ((_s (otel-set-sampler-cfg cap 1 0))\n"
     "         (fake-ctx (cat \"0123456789abcdef\" \"12345678\" (bytes-byte 5) (bytes-byte 1)))\n"
@@ -111,6 +112,8 @@
     "                      (otel-kv-array \"h\" (list 1 2 \"z\"))\n"
     "                      (otel-kv-kvlist \"i\" (list (otel-kv-i64 \"nk\" 7))))\n"
     "                (trace-attr (otel-kv-str \"extra\" \"ok\"))\n"
+    "                (trace-attr (otel-kv-str (mk-rep \"k\" 100 \"\") (mk-rep \"v\" 4091 \"\")))\n"
+    "                (trace-attr (list 'otel-kv-i64 \"bigovf\" (id-any 100000000000000000000)))\n"
     "                (trace-attr (mk-nest-arr 9))\n"
     "                (trace-attr (list 'otel-kv-array \"badv\" 3.5))\n"
     "                (trace-attr (list 'fake-kv-str \"badp\" \"x\"))\n"
@@ -132,8 +135,8 @@
     "                         (fx= (pw/otelrawspan-span-kind sp) 2) (fx= (pw/otelrawspan-status-code sp) 2)\n"
     "                         (equal (pw/otelrawspan-status-msg sp) \"err-msg\")\n"
     "                         (equal (pw/otelrawspan-tracestate sp) \"123@sys=v1,k=v2\")\n"
-    "                         (fx= (len (pw/otelrawspan-attrs sp)) 10)\n"
-    "                         (fx= (pw/otelrawspan-dropped-attrs sp) 3)\n"
+    "                         (fx= (len (pw/otelrawspan-attrs sp)) 11)\n"
+    "                         (fx= (pw/otelrawspan-dropped-attrs sp) 4)\n"
     "                         (fx= (len (pw/otelrawspan-events sp)) 1)\n"
     "                         (fx= (len (pw/otelrawspan-links sp)) 1)))))\n"
     "         (ok-clr (match dec2\n"
@@ -159,7 +162,6 @@
 ;; Core E2E suite source part 2: unwind, sync-op, S15-2 SHUTDOWN_INCOMPLETE, drain fault/arena, fork latch.
 (def- core-e2e-src-b ((include-fork bool)) -> str
   (cat
-    "(def id-any ((x any)) -> any x)\n"
     "(def test-unwind-and-mv ((cap any)) -> bool (!trace !io !try)\n"
     "  (let* ((_s (otel-set-sampler-cfg cap 1 0))\n"
     "         (d66 (deep-rec 66)) (dr66 (cdr (otel-ring-drain cap 128)))\n"
@@ -178,15 +180,15 @@
     "         ;; Zero-span sync-op + inner catch-return: return-val must unwind sync_op_active!\n"
     "         (zsync (catch-return (otel-with-sync-op (tok cap) (return-val 88))))\n"
     "         (post-zsync (otel-ring-drain cap 8))\n"
-    "         ;; Drain fault recovery: trap on bad otel-seed-prng arg must NOT wedge drain lease\n"
-    "         (bad-sd (xa-try (lambda () (otel-seed-prng cap (id-any \"bad\")))))\n"
+    "         ;; Bad otel-seed-prng arg returns invalid-config without trapping or wedging drain lease\n"
+    "         (bad-sd (otel-seed-prng cap (id-any \"bad\")))\n"
     "         ;; Drain inside (with-arena ...) (tests rt_fbip_vec_set return capture under GC64K)\n"
     "         (_as (with-span \"ar.dr\" nil nil))\n"
     "         (ar-cnt (with-arena (len (cdr (otel-ring-drain cap 16))))))\n"
     "    (and (fx= d66 26) (fx= (len dr66) 64) (equal (at t66 0) 'err) (fx= (len drt66) 64)\n"
     "         (fx= r66 660) (fx= (len drr66) 64) (fx= dn20 119) (fx= lex-r 123) (fx= dyn-r 777)\n"
     "         (fx= mv6-r 21) (equal (at ar-try 0) 'err) (equal (at try-r 0) 'err) mv-ok\n"
-    "         (fx= zsync 88) (car post-zsync) (equal (at bad-sd 0) 'err) (fx= ar-cnt 1))))\n"
+    "         (fx= zsync 88) (car post-zsync) (not (car bad-sd)) (equal (cdr bad-sd) \"invalid-config\") (fx= ar-cnt 1))))\n"
     "(def emit-loop ((i i64) (n i64)) -> i64 !trace\n"
     "  (if (fx>= i n) 0 (progn (with-span \"s\" nil nil) (emit-loop (fx+ i 1) n))))\n"
     "(def cycle-inc ((cap any) (i i64) (cur i64)) -> i64 (!trace !io)\n"
@@ -232,8 +234,8 @@
     "         (_bs3 (otel-provider-begin-shutdown cap)) (_fs3 (otel-provider-finish-shutdown cap nil inc2))\n"
     "         (bud-rej (otel-provider-activate cap 256 81920))\n"
     "         (dr-kept (cdr (otel-ring-drain cap 16)))\n"
-    "         ;; Exact retained budget (256 slots, 131072 B = 1 shard of 256 slots + 64K ring) succeeds!\n"
-    "         (act-ex (otel-provider-activate cap 256 262144))\n"
+    "         ;; Exact retained budget (1 shard = 256 slots, 102400 B aligned) succeeds and admits new spans!\n"
+    "         (act-ex (otel-provider-activate cap 256 102400))\n"
     "         (_ex-s (with-span \"exact-ok\" nil nil))\n"
     "         (dr-ex (cdr (otel-ring-drain cap 16)))\n"
     "         (_bse (otel-provider-begin-shutdown cap)) (_fse (otel-provider-finish-shutdown cap t (cdr act-ex)))\n"
@@ -252,6 +254,7 @@
         "         (inc (cdr (otel-provider-activate cap 1024 4194304)))\n"
         "         (f-bad (with-span \"open-at-fork\" nil (otel-after-fork)))\n"
         "         (blk-c (otel-claim-drain-cap))\n"
+        "         (blk-sd (otel-seed-prng cap (id-any \"bad\")))\n"
         "         (blk-ctx (otel-with-ctx (cat \"0123456789abcdef\" \"12345678\" (bytes-byte 1) (bytes-byte 0)) \"\" \"\" (otel-ctx-get)))\n"
         "         (f-ok (otel-after-fork))\n"
         "         (c2 (otel-claim-drain-cap)) (a2 (otel-provider-activate (cdr c2) 1024 4194304))\n"
@@ -260,6 +263,7 @@
         "         (_r (otel-release-drain-cap (cdr c2))))\n"
         "    (and (not (car f-bad)) (equal (cdr f-bad) \"fork-not-quiescent\")\n"
         "         (not (car blk-c)) (equal (cdr blk-c) \"fork-disabled\")\n"
+        "         (not (car blk-sd)) (equal (cdr blk-sd) \"fork-disabled\")\n"
         "         (equal blk-ctx \"\") (car f-ok) (car c2) (car a2) (fx= (len dr) 1))))\n")
       "(def test-fork-latch () -> bool t)\n")
     "(def main () -> i64 (" (if include-fork "!trace !io !try !exec" "!trace !io !try") ")\n"
@@ -305,8 +309,10 @@
              "    0))\n"
              "(def worker-plain ((parent any)) -> i64 (!trace !actors) (send parent (equal (otel-ctx-get) \"\")) 0)\n"
              "(def worker-crash ((parent any)) -> i64 (!trace !actors) (with-span \"acr.crash\" nil (error \"actor-boom\")))\n"
-             "(def worker-sync-park ((parent any) (cap any)) -> i64 (!trace !io !actors)\n"
-             "  (let ((ok (otel-with-sync-op (tok cap) (let ((m (recv))) (car (otel-ring-drain-op tok 0))))))\n"
+             "(def worker-sync-park ((parent any)) -> i64 (!trace !io !actors)\n"
+             "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+             "         (ok (otel-with-sync-op (tok cap) (let ((_m (recv))) (car (otel-ring-drain-op tok 0)))))\n"
+             "         (_r (otel-release-drain-cap cap)))\n"
              "    (send parent ok) 0))\n"
              "(def spawn-n ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
              "  (if (fx>= i n) acc (spawn-n (fx+ i 1) n me (cons (otel-spawn-child worker-child (list me i)) acc))))\n"
@@ -328,8 +334,10 @@
              "         (_wake (wake-all pids))\n"
              "         (all-ok (recv-all 0 64 t))\n"
              "         (cp (spawn worker-crash (list me))) (mon (monitor cp)) (_dn (recv))\n"
-             "         ;; Sync-only actor (TC+77352=0, TC+77368=1) parks while holding sync-op\n"
+             "         ;; Sync-only actor (TC+77352=0, TC+77368=1) parks while holding sync-op, wakes, and releases cleanly\n"
              "         (_rel1 (otel-release-drain-cap cap))\n"
+             "         (sp (spawn worker-sync-park (list me)))\n"
+             "         (_sw (send sp 1)) (sync-park-ok (recv))\n"
              "         (c2 (cdr (otel-claim-drain-cap)))\n"
              "         ;; Verify otel-after-fork rejects with fork-not-quiescent while ACR workers are active\n"
              "         ;; (skipped until end so latch doesn't block shutdown!)\n"
@@ -339,15 +347,23 @@
              "         (fs (otel-provider-finish-shutdown c2 t inc))\n"
              "         (_r (otel-release-drain-cap c2))\n"
              "         (fk-rej (otel-after-fork)))\n"
-             "    (if (and plain-ok all-ok (fx= tot 65) (fx= (at st 1) 0) (car fs)\n"
+             "    (if (and plain-ok all-ok sync-park-ok (fx= tot 65) (fx= (at st 1) 0) (car fs)\n"
              "             (not (car fk-rej)) (equal (cdr fk-rej) \"fork-not-quiescent\")) 0 1)))\n"))
          (c1 (compile-bin dir "acr_otel" src '("--acr" "-O1")))
          (r1 (if (fx= (nth 1 c1) 0)
                (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=2" (car c1) "--call" "main" "--args" "()"))
-               '(-1 "" "" ""))))
-    (check "wave2-acr-4worker-sidecar-backshift-and-quiescence"
-      (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
-      (cat (nth 4 c1) (nth 3 r1)) fails)))
+               '(-1 "" "" "")))
+         (f1 (check "wave2-acr-4worker-sidecar-backshift-and-quiescence"
+               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
+               (cat (nth 4 c1) (nth 3 r1)) fails))
+         (osrc "(export-c \"demo_acr_o_fn\" demo_acr_o_fn ((x i64)) -> i64)\n(def demo_acr_o_fn ((x i64)) -> i64 !trace (with-span \"acr.obj\" nil (fx+ x 1)))\n")
+         (osp (cat dir "/acr_o.aln"))
+         (_wo (write-file osp osrc))
+         (co-x64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "x86-64-linux-android" "--out-obj" (cat dir "/acr_o_x64.o"))))
+         (co-a64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "aarch64-linux" "--out-obj" (cat dir "/acr_o_a64.o")))))
+    (check "wave2-acr-otel-out-obj-x64-and-a64"
+      (and (fx= (nth 0 co-x64) 0) (fx= (nth 0 co-a64) 0))
+      (cat "x64=" (nth 3 co-x64) " a64=" (nth 3 co-a64)) f1)))
 
 ;; Verify x86-64 locked-xchg Dekker fence disassembly specifically inside rt_otel_ring_push and rt_otel_drain_core.
 (def- test-locked-xchg-disasm ((dir str) (fails i64)) -> i64 (!io !fs !exec)
@@ -434,9 +450,9 @@
            (_ww (write-file wsp wasi-src))
            (cw (run-cmd (list "build/alien" "--file" wsp "--otel" "--target" "wasm32-wasi" "--out-obj" wwp)))
            (wjs (cat "const fs=require('fs'),{WASI}=require('wasi');(async()=>{"
-                     "const w=new WASI({version:'preview1',args:['m']});"
+                     "const w=new WASI({version:'preview1',args:['m'],returnOnExit:true});"
                      "const {instance}=await WebAssembly.instantiate(fs.readFileSync('" wwp "'),{wasi_snapshot_preview1:w.wasiImport});"
-                     "w.start(instance); console.log('WASI_RNG_OK');})();"))
+                     "const rc=w.start(instance); if(rc!==0) process.exit(rc); console.log('WASI_RNG_OK');})();"))
            (rw (if (fx= (nth 0 cw) 0) (run-cmd (list "node" "-e" wjs)) '(-1 "" "" ""))))
       (check "wave2-wasi-random-get-auto-seed"
         (and (fx= (nth 0 cw) 0) (fx= (nth 0 rw) 0) (exact-out-p (nth 1 rw) "WASI_RNG_OK"))

@@ -1409,9 +1409,10 @@
          (tramp-ir (xa-append-fast tramp-base cstubs))
          (rt-code (xa-obj-flatten-irs-rev (list entry-ir tramp-ir pthr-ir (xa-obj-flatten-irs-rev rt-irs nil) init-ir) nil))
          (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
+         (td-o (xa-air-rt-target-with-otel td (xa-cmod-otel-p modf)))
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
-                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td minos) rt-data-pal)))
-         (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms td minos) rt-data-pal))
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil td-o minos) rt-data-pal)))
+         (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms td-o minos) rt-data-pal))
          (rt-raw (if uses-jit-p rt-raw0 (xa-obj-a64-shake-rt-data-loop rt-raw0 stub-refs nil nil nil nil)))
          (rt-split (xa-rt-bss-split rt-raw 'lbl 'zeros))
          (data-all (xa-append-fast (car rt-split) udata))

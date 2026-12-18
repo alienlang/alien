@@ -27,11 +27,16 @@
     (progn (print "[SKIP] lib-lifecycle-c-host: gcc not found") fails)
     (let* ((aln-src
              (cat
-               "(extern-c c_reenter_trap \"c_reenter_trap\" () -> i64)\n"
+               "(extern-c c_reenter_trap \"c_reenter_trap\" ((mode i64)) -> i64)\n"
+               "(extern-c c_invoke_cb \"c_invoke_cb\" ((cb c-ptr)) -> i64)\n"
                "(export-c \"otel_setup\" otel_setup () -> i64)\n"
                "(export-c \"otel_work\" otel_work ((x i64)) -> i64)\n"
+               "(export-c \"otel_work_tag\" otel_work_tag ((tag i64)) -> i64)\n"
                "(export-c \"otel_trap\" otel_trap () -> i64)\n"
-               "(export-c \"otel_reent_outer\" otel_reent_outer () -> i64)\n"
+               "(export-c \"otel_ret_trap\" otel_ret_trap () -> i64)\n"
+               "(export-c \"otel_reent_outer\" otel_reent_outer ((mode i64)) -> i64)\n"
+               "(export-c \"otel_run_cb_trap\" otel_run_cb_trap () -> i64)\n"
+               "(export-c \"otel_rr_check\" otel_rr_check ((h i64)) -> i64)\n"
                "(export-c \"otel_drain_cnt\" otel_drain_cnt ((h i64)) -> i64)\n"
                "(export-c \"otel_finish\" otel_finish ((h i64)) -> i64)\n"
                "(def otel_setup () -> i64 (!trace !io !ffi)\n"
@@ -40,12 +45,29 @@
                "    (if (and (car c) (car a)) (ffi-handle-new (cons cap (cdr a))) -1)))\n"
                "(def otel_work ((x i64)) -> i64 (!trace !io)\n"
                "  (with-span \"lib.work\" (list (otel-kv-i64 \"x\" x)) (trace-event \"lib.ev\" nil) (fx+ x 1)))\n"
+               "(def otel_work_tag ((tag i64)) -> i64 (!trace !io)\n"
+               "  (let ((nm (if (fx= tag 1) \"rrA\" \"rrB\")))\n"
+               "    (with-span nm nil (with-span nm nil (with-span nm nil tag)))))\n"
                "(def otel_trap () -> i64 (!trace !io)\n"
                "  (with-span \"lib.trap.span\" nil (error \"boom-from-lib\")))\n"
-               "(def otel_reent_outer () -> i64 (!trace !io !ffi)\n"
+               "(def otel_ret_trap () -> i64 (!trace !io)\n"
+               "  (with-span \"lib.ret.trap\" nil (return-val 99)))\n"
+               "(def otel_reent_outer ((mode i64)) -> i64 (!trace !io !ffi)\n"
                "  (with-span \"lib.reent.outer\" nil\n"
-               "    (let ((_r (c_reenter_trap)))\n"
-               "      (if (fx= (len (otel-ctx-get)) 26) 77 -1))))\n"
+               "    (let* ((c0 (otel-ctx-get)) (_r (c_reenter_trap mode)) (c1 (otel-ctx-get)))\n"
+               "      (if (and (fx= (len c0) 26) (equal c0 c1)) 77 -1))))\n"
+               "(def cb_trap_fn () -> i64 !trace (with-span \"cb.trap\" nil (error \"cb-boom\")))\n"
+               "(def otel_run_cb_trap () -> i64 (!trace !ffi)\n"
+               "  (with-span \"cb.outer\" nil\n"
+               "    (let* ((c0 (otel-ctx-get)) (_r (c_invoke_cb (ffi-callback cb_trap_fn () -> i64))) (c1 (otel-ctx-get)))\n"
+               "      (if (and (fx= (len c0) 26) (equal c0 c1)) 88 -1))))\n"
+               "(def otel_rr_check ((h i64)) -> i64 (!trace !io !ffi)\n"
+               "  (let* ((st (ffi-handle-get h)) (cap (car st))\n"
+               "         (d1 (cdr (otel-ring-drain cap 1))) (d2 (cdr (otel-ring-drain cap 1)))\n"
+               "         (n1 (if (fx= (len d1) 1) (sub (at d1 0) 80 83) \"\"))\n"
+               "         (n2 (if (fx= (len d2) 1) (sub (at d2 0) 80 83) \"\"))\n"
+               "         (_rest (otel-ring-drain cap 128)))\n"
+               "    (if (and (fx= (len n1) 3) (fx= (len n2) 3) (not (equal n1 n2))) 1 -1)))\n"
                "(def otel_drain_cnt ((h i64)) -> i64 (!trace !io !ffi)\n"
                "  (let* ((st (ffi-handle-get h)) (cap (car st)) (dr (otel-ring-drain cap 128)))\n"
                "    (if (car dr) (len (cdr dr)) -1)))\n"
@@ -60,11 +82,14 @@
                "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <pthread.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
                "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\nextern int alien_lib_shutdown(void);\n"
                "extern int64_t alien_otel_after_fork(void);\nextern int64_t otel_setup(void);\nextern int64_t otel_work(int64_t x);\n"
-               "extern int64_t otel_trap(void);\nextern int64_t otel_reent_outer(void);\n"
-               "extern int64_t otel_drain_cnt(int64_t h);\nextern int64_t otel_finish(int64_t h);\n"
-               "int64_t c_reenter_trap(void) { (void)otel_trap(); return 1; }\n"
+               "extern int64_t otel_work_tag(int64_t tag);\nextern int64_t otel_trap(void);\nextern int64_t otel_ret_trap(void);\n"
+               "extern int64_t otel_reent_outer(int64_t mode);\nextern int64_t otel_run_cb_trap(void);\n"
+               "extern int64_t otel_rr_check(int64_t h);\nextern int64_t otel_drain_cnt(int64_t h);\nextern int64_t otel_finish(int64_t h);\n"
+               "int64_t c_reenter_trap(int64_t mode) { if (mode == 1) (void)otel_ret_trap(); else (void)otel_trap(); return 1; }\n"
+               "int64_t c_invoke_cb(void *cb) { typedef int64_t (*fn_t)(void); return ((fn_t)cb)(); }\n"
                "static void *thr_detach(void *arg) { (void)arg; if (otel_work(10) != 11) { exit(2); } if (alien_lib_thread_detach() != 0) { exit(3); } return NULL; }\n"
                "static void *thr_tls_dtor(void *arg) { (void)arg; if (otel_work(20) != 21) { exit(4); } return NULL; }\n"
+               "static void *thr_rr(void *arg) { int64_t tg = (int64_t)(intptr_t)arg; if (otel_work_tag(tg) != tg) { exit(7); } if (alien_lib_thread_detach() != 0) { exit(8); } return NULL; }\n"
                "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;\n"
                "static int hold_ready = 0, hold_done = 0;\n"
                "static void *thr_hold(void *arg) {\n"
@@ -78,18 +103,26 @@
                "  if (alien_lib_init() != 0) return 10;\n"
                "  int64_t h = otel_setup(); if (h <= 0) return 11;\n"
                "  /* First span producer is a transient worker pthread that detaches -> its shard MUST retire! */\n"
-               "  pthread_t t0, t1, t2;\n"
+               "  pthread_t t0, t1, t2, ta, tb;\n"
                "  if (pthread_create(&t0, NULL, thr_detach, NULL) != 0) return 12;\n"
                "  pthread_join(t0, NULL);\n"
-               "  /* Reentrant export-c trap: outer span MUST stay intact across inner trap! */\n"
-               "  if (otel_reent_outer() != 77) return 13;\n"
+               "  /* Reentrant export-c error trap AND return-val barrier-pop trap: outer span MUST stay intact (equal ctx)! */\n"
+               "  if (otel_reent_outer(0) != 77) return 13;\n"
+               "  if (otel_reent_outer(1) != 77) return 24;\n"
+               "  /* Trapping ffi-callback: inner span unwinds and outer span stays intact! */\n"
+               "  if (otel_run_cb_trap() != 88) return 25;\n"
                "  if (otel_work(1) != 2) return 14;\n"
                "  (void)otel_trap();\n"
                "  if (pthread_create(&t1, NULL, thr_detach, NULL) != 0) return 15;\n"
                "  if (pthread_create(&t2, NULL, thr_tls_dtor, NULL) != 0) return 16;\n"
                "  pthread_join(t1, NULL); pthread_join(t2, NULL);\n"
                "  int64_t cnt = otel_drain_cnt(h);\n"
-               "  if (cnt != 7) { fprintf(stderr, \"cnt=%ld\\n\", (long)cnt); return 17; }\n"
+               "  if (cnt != 11) { fprintf(stderr, \"cnt=%ld\\n\", (long)cnt); return 17; }\n"
+               "  /* Multi-shard round-robin fairness: two threads emit 3 spans each into distinct shards; draining max_n=1 twice hits BOTH shards! */\n"
+               "  if (pthread_create(&ta, NULL, thr_rr, (void *)(intptr_t)1) != 0) return 26;\n"
+               "  if (pthread_create(&tb, NULL, thr_rr, (void *)(intptr_t)2) != 0) return 27;\n"
+               "  pthread_join(ta, NULL); pthread_join(tb, NULL);\n"
+               "  if (otel_rr_check(h) != 1) return 28;\n"
                "  /* Fork quiescence rejection: child forked while t_hold holds a second TC -> alien_otel_after_fork() returns -1 */\n"
                "  pthread_t th;\n"
                "  if (pthread_create(&th, NULL, thr_hold, NULL) != 0) return 18;\n"
@@ -127,7 +160,7 @@
                  '(-1 "" "" "")))
            (rp (if (fx= (nth 0 gp) 0) (run-cmd (list b-plain)) '(-1 "" "" "")))
            (f2 (check "lib-otel-c-host-plain"
-                 (and (fx= (nth 0 gp) 0) (fx= (nth 0 rp) 0) (has-sub-p (nth 1 rp) "LIB_OTEL_OK cnt=7"))
+                 (and (fx= (nth 0 gp) 0) (fx= (nth 0 rp) 0) (has-sub-p (nth 1 rp) "LIB_OTEL_OK cnt=11"))
                  (cat "g=" (nth 3 gp) " rc=" (str (nth 0 rp)) " r=" (nth 3 rp)) f1))
            (asan-probe (run-cmd (list "sh" "-c" "echo 'int main(void){return 0;}' | gcc -x c -fsanitize=address,undefined - -o /dev/null 2>/dev/null")))
            (f3 (if (fx= (nth 0 asan-probe) 0)
@@ -136,7 +169,7 @@
                               '(-1 "" "" "")))
                         (ra (if (fx= (nth 0 ga) 0) (run-cmd (list "env" "ASAN_OPTIONS=detect_leaks=0" b-asan)) '(-1 "" "" ""))))
                    (check "lib-otel-c-host-asan-ubsan"
-                     (and (fx= (nth 0 ga) 0) (fx= (nth 0 ra) 0) (has-sub-p (nth 1 ra) "LIB_OTEL_OK cnt=7"))
+                     (and (fx= (nth 0 ga) 0) (fx= (nth 0 ra) 0) (has-sub-p (nth 1 ra) "LIB_OTEL_OK cnt=11"))
                      (cat "g=" (nth 3 ga) " rc=" (str (nth 0 ra)) " r=" (nth 3 ra)) f2))
                  (progn (print "[SKIP] lib-otel-c-host-asan-ubsan: libasan/libubsan not found") f2))))
       (if (which-p "valgrind")
@@ -144,7 +177,7 @@
                     (run-cmd (list "valgrind" "--error-exitcode=99" "--errors-for-leak-kinds=none" b-plain))
                     '(-1 "" "" ""))))
           (check "lib-otel-c-host-valgrind"
-            (and (fx= (nth 0 rv) 0) (has-sub-p (nth 1 rv) "LIB_OTEL_OK cnt=7"))
+            (and (fx= (nth 0 rv) 0) (has-sub-p (nth 1 rv) "LIB_OTEL_OK cnt=11"))
             (nth 3 rv) f3))
         (progn (print "[SKIP] lib-otel-c-host-valgrind: valgrind not found") f3)))))
 

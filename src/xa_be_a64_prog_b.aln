@@ -822,7 +822,7 @@
     (xa-air-rt-full-raw-and-lbl-map-for "aarch64")
     (let* ((extra-roots0 (if cli-main-p roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t)))
            (extra-roots (if (xa-cmod-otel-p cmod)
-                          (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind" "rt_otel_export_catch_r") extra-roots0)
+                          (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") extra-roots0)
                           extra-roots0))
            (all-zero-p (and (not cli-main-p) (xa-air-m4b-exports-all-zero-p cmod)))
            (has-repl-p (and (not cli-main-p) (xa-air-m4b-exports-has-repl-step-p cmod)))
@@ -1745,6 +1745,7 @@
                (cons '(add-i 16 31 0))
                (xa-be-a64-emit-store-off-onto 'x 16 28 352 17)
                (xa-be-a64-emit-store-off-onto 'x 11 28 360 17)
+               (xa-rev-prepend (if otel-p '((add-i12 17 28 18) (ldr-x 16 17 3624) (str-x 16 9 152) (ldr-x 16 17 3640) (str-x 16 9 160)) nil))
                (xa-rev-prepend
                  (if otel-p
                    '((ldr-x 9 28 208) (cmp-i 9 0) (bcond "eq" ".Ltramp_os_cbz") (add-i 10 9 64) (add-i12 11 28 15) (add-i 11 11 1952) (cmp-r 10 11) (bcond "cc" ".Ltramp_os_cbp") (cmp-r 9 11) (bcond "cs" ".Ltramp_os_cbn") (add-i12 10 28 16) (add-i 10 10 1120) (b ".Ltramp_os_cbp") (lbl ".Ltramp_os_cbn") (add-i12 11 28 17) (cmp-r 10 11))
@@ -1785,7 +1786,7 @@
                (xa-be-a64-emit-load-off-onto 'x 0 9 80 17) (xa-rev-prepend '((movz 1 1 0) (bl "rt_arena_unwind_to_depth") (ldr-x 9 31 16)))
                (xa-be-a64-emit-load-off-onto 'x 0 9 112 17)
                (xa-rev-prepend '((bl "rt_ffi_cleanup_unwind") (ldr-x 9 31 16)))
-               (xa-rev-prepend (if otel-p '((ldr-x 0 9 0) (bl "rt_otel_export_catch_r") (ldr-x 9 31 16)) nil))
+               (xa-rev-prepend (if otel-p '((mov-rr 0 28) (mov-rr 1 28) (ldr-x 2 9 152) (ldr-x 3 9 160) (movz 4 1 0) (bl "rt_otel_unwind_to_depth") (ldr-x 9 31 16)) nil))
                (xa-rev-prepend '((bl "__xa_a64_tramp_tc_rest") (ldr-x 16 9 144)))
                (xa-be-a64-emit-store-off-onto 'x 16 28 73904 17) (cons '(movz 16 1 0))
                (xa-be-a64-emit-store-off-onto 'x 16 28 70048 17)
@@ -1823,6 +1824,7 @@
     (xa-be-a64-emit-store-off-onto 'x 29 28 344 17) (cons '(add-i 16 31 0))
     (xa-be-a64-emit-store-off-onto 'x 16 28 352 17)
     (xa-be-a64-emit-store-off-onto 'x 12 28 360 17)
+    (xa-rev-prepend (if (xa-air-rt-target-otel-p tgt-desc) '((add-i12 17 28 18) (ldr-x 16 17 3624) (str-x 16 9 152) (ldr-x 16 17 3640) (str-x 16 9 160)) nil))
     (xa-rev-prepend
       (if (xa-air-rt-target-otel-p tgt-desc)
         '((ldr-x 9 28 208) (cmp-i 9 0) (bcond "eq" ".Ltramp_sh_cbz") (add-i 10 9 64) (add-i12 11 28 15) (add-i 11 11 1952) (cmp-r 10 11) (bcond "cc" ".Ltramp_sh_cbp") (cmp-r 9 11) (bcond "cs" ".Ltramp_sh_cbn") (add-i12 10 28 16) (add-i 10 10 1120) (b ".Ltramp_sh_cbp") (lbl ".Ltramp_sh_cbn") (add-i12 11 28 17) (cmp-r 10 11))
@@ -1890,7 +1892,7 @@
     (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17)
     (xa-be-a64-emit-store-off-onto 'x 31 28 70040 17)
     (xa-rev-prepend '((ldp-post 29 30 31 4) (ret) (lbl "__xa_a64_tramp_catch_r") (stp-pre 29 30 31 -4) (str-x 9 31 16) (movz 19 7 0) (movz 20 7 0) (movz 21 7 0) (movz 22 7 0) (bl "rt_ffi_set_last_err_val") (ldr-x 9 31 16) (ldr-x 0 9 80) (movz 1 1 0) (bl "rt_arena_unwind_to_depth") (ldr-x 9 31 16) (ldr-x 0 9 112) (bl "rt_ffi_cleanup_unwind") (ldr-x 9 31 16)))
-    (xa-rev-prepend (if otel-p '((ldr-x 0 9 0) (bl "rt_otel_export_catch_r") (ldr-x 9 31 16)) nil))
+    (xa-rev-prepend (if otel-p '((mov-rr 0 28) (mov-rr 1 28) (ldr-x 2 9 152) (ldr-x 3 9 160) (movz 4 1 0) (bl "rt_otel_unwind_to_depth") (ldr-x 9 31 16)) nil))
     (xa-rev-prepend '((bl "__xa_a64_tramp_tc_rest") (ldr-x 16 9 144)))
     (xa-be-a64-emit-store-off-onto 'x 16 28 73904 17) (cons '(movz 16 1 0))
     (xa-be-a64-emit-store-off-onto 'x 16 28 70048 17)
@@ -1964,6 +1966,7 @@
                 (cons '(movz 16 1 0))
                 (xa-be-a64-emit-store-off-onto 'x 16 31 reent-off 17)
                 (xa-be-a64-tramp-save-tc-opt tc-specs base out-p)
+                (xa-be-a64-tramp-save-otel-onto (xa-air-rt-target-otel-p tgt-desc) base)
                 (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
                 (cons '(add-i 16 16 1))
                 (xa-be-a64-emit-store-off-onto 'x 16 28 70040 17))))
@@ -2056,6 +2059,25 @@
          (xa-be-a64-emit-store-off-onto 'x 27 28 70016 17)
          (xa-be-a64-emit-store-off-onto 'x 26 28 70024 17))))))
 
+;; Save inline AArch64 export-c entry OTel depths `(TC+77352, TC+77368)` into `[sp+base+440..448]`.
+(def- xa-be-a64-tramp-save-otel-onto (otel-p base acc)
+  (if otel-p
+    (->> acc
+      (xa-rev-prepend '((add-i12 17 28 18) (ldr-x 16 17 3624)))
+      (xa-be-a64-emit-store-off-onto 'x 16 31 (fx+ base 440) 17)
+      (xa-rev-prepend '((add-i12 17 28 18) (ldr-x 16 17 3640)))
+      (xa-be-a64-emit-store-off-onto 'x 16 31 (fx+ base 448) 17))
+    acc))
+
+;; Unwind inline AArch64 reentrant export-c catch to saved `(TC+77352, TC+77368)` from `[sp+base+440..448]`.
+(def- xa-be-a64-tramp-unwind-otel-onto (otel-p base acc)
+  (if otel-p
+    (->> acc
+      (xa-be-a64-emit-load-off-onto 'x 2 31 (fx+ base 440) 17)
+      (xa-be-a64-emit-load-off-onto 'x 3 31 (fx+ base 448) 17)
+      (xa-rev-prepend '((mov-rr 0 28) (mov-rr 1 28) (movz 4 1 0) (bl "rt_otel_unwind_to_depth"))))
+    acc))
+
 ;; Emit AArch64 nogc fast and reentrant catch handlers (never restores staged incoming volatile lanes).
 ;; When `out-p == 'size`, calls `__xa_a64_tramp_catch_os`; when `out-p` is truthy, calls `__xa_a64_tramp_catch_{f,r}`.
 (def- xa-be-a64-tramp-catch-onto (c-sym tc-specs base ret-ty on-err out-p otel-p epi-lbl acc)
@@ -2128,8 +2150,7 @@
          (xa-rev-prepend '((movz 1 1 0) (bl "rt_arena_unwind_to_depth")))
          (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 400) 17)
          (cons '(bl "rt_ffi_cleanup_unwind"))
-         (xa-be-a64-emit-load-off-onto 'x 0 31 (fx+ base 288) 17)
-         (xa-rev-prepend (if otel-p '((bl "rt_otel_export_catch_r")) nil))
+         (xa-be-a64-tramp-unwind-otel-onto otel-p base)
          (xa-be-a64-tramp-rest-tc-opt tc-specs base out-p)
          (xa-be-a64-emit-load-off-onto 'x 16 31 (fx+ base 432) 17)
          (xa-be-a64-emit-store-off-onto 'x 16 28 73904 17)
@@ -2152,7 +2173,7 @@
          (gc-bytes (xa-be-a64-align-up (fx* (fx+ m 3) 8) 16))
          (tramp-fp-off (fx- gc-bytes 16))
          (base gc-bytes)
-         (frame-sz (fx+ base 448))
+         (frame-sz (fx+ base (if (xa-air-rt-target-otel-p tgt-desc) 464 448)))
          (ret-off (fx+ base 408))
          (reent-off (fx+ base 424))
          (fail-lbl (cat ".Ltramp_fail_" c-sym))

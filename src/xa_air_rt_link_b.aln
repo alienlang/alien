@@ -615,7 +615,7 @@
 
 ;; Split the target's complete runtime without lowering it, including its platform-specific stubs.
 (def xa-air-rt-full-raw-and-lbl-map-for (target)
-  (let* ((forms (xa-air-rt-full-merged-forms-for target))
+  (let* ((forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for target) (xa-air-rt-target-otel-p target)))
          (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
          (dr (xa-air-rt-split-mod-items forms nil nil)))
     (list (car dr) (cdr dr) sigs (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop forms (map))))))

@@ -1824,9 +1824,10 @@
          (l-slow (xa-be-leaf-slow-lbl c-sym))
          (raw-p (xa-be-leaf-desc-raw-p (vec-ref cl 2)))
          (stk-cls (if (fx> (vec-len cl) 5) (vec-ref cl 5) nil))
+         (otel-p (xa-air-rt-target-otel-p td))
          (slow0 (if win64-p
-                  (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err)
-                  (xa-be-x64-emit-export-c-tramp-sysv-v2-opt c-sym alien-fn params ret-ty tc-r15-p on-err t)))
+                  (xa-be-x64-emit-export-c-tramp-win64-err-otel c-sym alien-fn params ret-ty on-err otel-p)
+                  (xa-be-x64-emit-export-c-tramp-sysv-v2-opt-otel c-sym alien-fn params ret-ty tc-r15-p on-err t otel-p)))
          (r11-i64-p (and (null stk-cls) (fx>= (xa-be-x64-leaf-cnt-i64 eps 0) 2)
                          (or win64-p (fx>= (xa-be-x64-leaf-cnt-gpr eps 0) 6))))
          (g0 (if r11-i64-p
@@ -2082,8 +2083,8 @@
          (m (if (xa-tgt-win64-abi-p td0) nil (xa-be-leaf-zc-crypto-match d flbl idx))))
     (if (null m) nil
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (l-slow (xa-be-leaf-slow-lbl c-sym))
-             (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym flbl (xa-ffi-exp-params d)
-                      (str (xa-ffi-exp-ret d)) (xa-tgt-tc-r15-p td0) (xa-ffi-exp-on-error d)))
+             (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-opt-otel c-sym flbl (xa-ffi-exp-params d)
+                      (str (xa-ffi-exp-ret d)) (xa-tgt-tc-r15-p td0) (xa-ffi-exp-on-error d) nil (xa-air-rt-target-otel-p td0)))
              (g1 (list (list 5 "ne" l-slow) '(10 11 1) '(16 11 "rt_lib_leaf_gate") '(51) (list 0 c-sym)))
              (fast (xa-be-x64-leaf-zc-fast-body c-sym (car m) (cdr m))))
         (if (equal (car slow0) (list 0 c-sym))
