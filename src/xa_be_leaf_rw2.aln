@@ -150,13 +150,13 @@
   (if (null ns) nil (let ((m (xa-be-leaf-rw-int-guard-at ref (car ns) w)))
       (if m m (xa-be-leaf-rw-int-guard-ns ref (cdr ns) w)))))
 ;; Match `n1` of an `int` type guard: either `(= g1 (l.eq tn 6))` alone, OR recomputed `w2 = (l.val.bits r); t2 = (l.and w2 7); g1 = (l.eq t2 6)`
-;; congruent to `w`, all local to `n1`; returns `(g1 . extra-sweep-names)` or nil.
+;; congruent to `w`, all local to `n1` (strict O(1) bounded length check); returns `(g1 . extra-sweep-names)` or nil.
 (def- xa-be-leaf-rw-int-guard-n1 (ref nb nta tn w)
   (let* ((g1 (if nta (xa-be-leaf-rw-vname (car nta)) nil)) (g1i (xa-be-leaf-rw-dop ref g1 "l.eq"))
          (is (xa-be-leaf-rb-insts nb))) (cond
       ((or (null g1i) (not (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg g1i 1) 6)) (not (fx= (xa-be-leaf-rw-nuses ref g1) 1))) nil)
-      ((and (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg g1i 0) tn) (equal is (list g1i))) (cons g1 nil))
-      ((and (fx= (xa-list-len is) 3) (equal (nth 2 is) g1i))
+      ((and (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg g1i 0) tn) (pairp is) (null (cdr is)) (equal (car is) g1i)) (cons g1 nil))
+      ((and (pairp is) (pairp (cdr is)) (pairp (cdr (cdr is))) (null (cdr (cdr (cdr is)))) (equal (nth 2 is) g1i))
        (let* ((i0 (nth 0 is)) (i1 (nth 1 is)) (w2 (xa-be-leaf-rw-d0 i0)) (t2 (xa-be-leaf-rw-d0 i1)))
          (if (and (equal (xa-be-leaf-rw-op i0) "l.val.bits") (xa-be-leaf-rw-word-eq-p ref w2 w)
                   (equal (xa-be-leaf-rw-op i1) "l.and") (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg i1 0) w2)
@@ -171,14 +171,17 @@
          (tn (if (and gi (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg gi 1) 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg gi 0)) nil))
          (ti (xa-be-leaf-rw-dop ref tn "l.and"))
          (ok (if (and ti (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg ti 1) 7) (xa-be-leaf-rw-word-eq-p ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ti 0)) w))
-               (nth 1 (nth 1 ta)) nil)) (n1 (if ok (nth 1 (nth 2 ta)) nil)) (nb (if n1 (xa-be-leaf-rw-blk ref n1) nil))
+               (nth 1 (nth 1 ta)) nil)) (n1 (if ok (nth 1 (nth 2 ta)) nil))
+         (nb (if (and n1 (null (nth 2 (nth 1 ta))) (xa-be-leaf-rw-single-entry-p ref n1 hn 2)) (xa-be-leaf-rw-blk ref n1) nil))
          (nta (if (and nb (equal (xa-be-leaf-rw-top nb) "br")) (xa-air-term-args (xa-be-leaf-rb-term nb)) nil))
-         (m1 (if nta (xa-be-leaf-rw-int-guard-n1 ref nb nta tn w) nil)) (tr (if nta (nth 1 (nth 2 nta)) nil))
-         (trb (if tr (xa-be-leaf-rw-blk ref tr) nil)))
-    (if (and m1 (equal (nth 1 (nth 1 nta)) ok) (null (nth 2 (nth 1 ta))) (null (nth 2 (nth 1 nta)))
-             (xa-be-leaf-rw-single-entry-p ref n1 hn 2) (xa-be-leaf-rw-single-entry-p ref tr n1 2)
-             trb (xa-be-leaf-rw-cold-p trb) (null (xa-be-leaf-rb-insts trb)) (xa-be-leaf-rw-type-trap-p (xa-be-leaf-rb-term trb)))
-      (list hn n1 tr tn g0 (car m1)) nil)))
+         (tr (if (and nta (equal (nth 1 (nth 1 nta)) ok) (null (nth 2 (nth 1 nta)))
+                      (xa-be-leaf-rw-single-entry-p ref (nth 1 (nth 2 nta)) n1 2))
+               (nth 1 (nth 2 nta)) nil))
+         (trb (if tr (xa-be-leaf-rw-blk ref tr) nil))
+         (m1 (if (and trb (xa-be-leaf-rw-cold-p trb) (null (xa-be-leaf-rb-insts trb))
+                      (xa-be-leaf-rw-type-trap-p (xa-be-leaf-rb-term trb)))
+               (xa-be-leaf-rw-int-guard-n1 ref nb nta tn w) nil)))
+    (if m1 (list hn n1 tr tn g0 (car m1)) nil)))
 
 ;; True when word names a and b are congruent (`l.val.bits` of the same val, or equal).
 (def xa-be-leaf-rw-word-eq-p (ref a b)
@@ -303,6 +306,47 @@
          nil nil seen acc)))
     ((null ws) (xa-be-leaf-rw-r5u64-sort-hs acc))
     (t (xa-be-leaf-rw-r5u64-eq0-hs ref an (cdr ws) (xa-be-leaf-rw-sites-u ref (car ws)) nil nil nil seen acc))))
+;; Extract `l.val.bits` destination words from use-site list `ss`.
+(def xa-be-leaf-rw-r5u64-words (ss acc)
+  (cond ((null ss) acc)
+        ((and (eq (nth 1 (car ss)) 'inst) (equal (xa-be-leaf-rw-op (nth 2 (car ss))) "l.val.bits"))
+         (xa-be-leaf-rw-r5u64-words (cdr ss) (cons (xa-be-leaf-rw-d0 (nth 2 (car ss))) acc)))
+        (t (xa-be-leaf-rw-r5u64-words (cdr ss) acc))))
+;; Canonical congruence key for word `w`: equal iff `xa-be-leaf-rw-word-eq-p` holds.
+(def- xa-be-leaf-rw-word-key (ref w)
+  (if (null w) nil
+    (let ((iw (xa-be-leaf-rw-dop ref w "l.val.bits")))
+      (if iw (let* ((a0 (xa-be-leaf-rw-arg iw 0)) (vn (xa-be-leaf-rw-vname a0)))
+               (if vn (cat "v:" vn) (cat "b:" (str a0))))
+        (cat "w:" w)))))
+;; Single-pass O(B) index mapping each word congruence key to its first matching `int` guard in `ns` order.
+(def- xa-be-leaf-rw-int-guard-idx (ref ns idx)
+  (if (null ns) idx
+    (let* ((hn (car ns)) (h (xa-be-leaf-rw-blk ref hn))
+           (ta (if (and h (equal (xa-be-leaf-rw-top h) "br")) (xa-air-term-args (xa-be-leaf-rb-term h)) nil))
+           (g0 (if ta (xa-be-leaf-rw-vname (car ta)) nil)) (gi (xa-be-leaf-rw-dop ref g0 "l.eq"))
+           (tn (if (and gi (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg gi 1) 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg gi 0)) nil))
+           (ti (xa-be-leaf-rw-dop ref tn "l.and"))
+           (w0 (if (and ti (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg ti 1) 7)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ti 0)) nil))
+           (k (if w0 (xa-be-leaf-rw-word-key ref w0) nil))
+           (g (if (and k (not (has idx k))) (xa-be-leaf-rw-int-guard-at ref hn w0) nil)))
+      (xa-be-leaf-rw-int-guard-idx ref (cdr ns) (if g (put idx k g) idx)))))
+;; Seed a head-name membership map from existing guard list `acc`.
+(def- xa-be-leaf-rw-r5u64-gseen (acc m)
+  (if (null acc) m (xa-be-leaf-rw-r5u64-gseen (cdr acc) (put m (nth 0 (car acc)) t))))
+;; Collect deduplicated exempt `int` guards across `ws` from prebuilt index `idx` with O(1) `seen` dedup; returns `(seen . acc)`.
+(def- xa-be-leaf-rw-r5u64-guards-go (ref ws idx seen acc)
+  (if (null ws) (cons seen acc)
+    (let* ((k (xa-be-leaf-rw-word-key ref (car ws)))
+           (g (if (and k (has idx k)) (get idx k) nil)) (hn (if g (nth 0 g) nil)))
+      (xa-be-leaf-rw-r5u64-guards-go ref (cdr ws) idx
+        (if (and hn (not (has seen hn))) (put seen hn t) seen)
+        (if (and hn (not (has seen hn))) (cons g acc) acc)))))
+;; Collect deduplicated exempt `int` guards across words `ws` in O(B + W) with exact `"order"` first-match parity.
+(def xa-be-leaf-rw-r5u64-guards (ref ws acc)
+  (if (null ws) acc
+    (cdr (xa-be-leaf-rw-r5u64-guards-go ref ws (xa-be-leaf-rw-int-guard-idx ref (get ref "order") (map))
+           (xa-be-leaf-rw-r5u64-gseen acc (map)) acc))))
 ;; Collect `int` guards on words `ws` from candidate headers `hs` in exact `"order"` order (O(deg(ws))).
 (def xa-be-leaf-rw-r5u64-vguards (ref w hs acc)
   (if (null hs) (reverse acc)
@@ -344,18 +388,69 @@
         (let* ((ss (xa-be-leaf-rw-ref-names (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term b)) (cdr wl)))
                (r1 (xa-be-leaf-rw-log (xa-be-leaf-rw-del-blk ref bn) (list 'prune bn))))
           (xa-be-leaf-rw-r5u64-del-q r1 e0 ss (put dead bn t)))))))
-;; Fold exempt `int` guards `gs` without per-guard `"order"` scans; returns `(ref . dead)`.
-(def xa-be-leaf-rw-r5u64-fold-gs (ref gs dead)
-  (if (null gs) (cons ref dead)
-    (let* ((g (car gs)) (hn (nth 0 g)) (n1 (nth 1 g)) (tr (nth 2 g)) (h (xa-be-leaf-rw-blk ref hn)))
+;; Collect dead pure defs from `names` grouped by defining block (`bn -> map(dn -> t)`) + `dn -> 'R10 log` map.
+(def- xa-be-leaf-rw-dead-by-blk (ref names byb lm)
+  (if (null names) (cons byb lm)
+    (let* ((nm (car names)) (d (xa-be-leaf-rw-def ref nm))
+           (i (if (and d (not (eq (cdr d) 'param))) (cdr d) nil)))
+      (if (and i (not (has lm nm)) (xa-be-leaf-rw-pure-p i)
+               (xa-be-leaf-rw-all-dead-p ref (xa-be-x64-leaf-names (xa-air-inst-dsts i) nil)))
+        (let* ((bn (car d)) (bm (if (has byb bn) (get byb bn) (map))))
+          (xa-be-leaf-rw-dead-by-blk ref (cdr names) (put byb bn (put bm nm t))
+            (put lm nm (list 'R10 bn nm (xa-be-leaf-rw-op i)))))
+        (xa-be-leaf-rw-dead-by-blk ref (cdr names) byb lm)))))
+;; Filter out every instruction in `is` whose primary destination is in `bm` (single O(|is|) pass).
+(def- xa-be-leaf-rw-drop-dsts (is bm acc)
+  (if (null is) (reverse acc)
+    (let ((d0 (xa-be-leaf-rw-d0 (car is))))
+      (xa-be-leaf-rw-drop-dsts (cdr is) bm (if (and d0 (has bm d0)) acc (cons (car is) acc))))))
+;; Batch-delete all currently dead pure defs in `names` via one pass per defining block; returns `(ref . log-map)`.
+(def- xa-be-leaf-rw-del-dead-batch (ref names)
+  (if (null names) (cons ref (map))
+    (let* ((gr (xa-be-leaf-rw-dead-by-blk ref names (map) (map))) (byb (car gr)) (lm (cdr gr)))
+      (if (fx= (map-len byb) 0) (cons ref lm)
+        (cons
+          (map-fold (lambda (racc bn bm)
+                      (let ((b (xa-be-leaf-rw-blk racc bn)))
+                        (if (null b) racc
+                          (xa-be-leaf-rw-put-blk racc
+                            (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b)
+                              (xa-be-leaf-rw-drop-dsts (xa-be-leaf-rb-insts b) bm nil)
+                              (xa-be-leaf-rb-term b) (xa-be-leaf-rb-attrs b))))))
+            ref byb)
+          lm)))))
+;; Apply CFG guard folds for `gs` without per-guard `"order"` or sweep scans; returns `(ref dead evts g0s tns lg0 ltn)`.
+(def- xa-be-leaf-rw-fold-gs-cfg (ref gs dead pos evts g0s tns lg0 ltn)
+  (if (null gs) (list ref dead (reverse evts) (reverse g0s) (reverse tns) lg0 ltn)
+    (let* ((g (car gs)) (hn (nth 0 g)) (n1 (nth 1 g)) (tr (nth 2 g)) (tn (nth 3 g)) (g0 (nth 4 g))
+           (h (xa-be-leaf-rw-blk ref hn)))
       (if (not (and h (equal (xa-be-leaf-rw-top h) "br") (xa-be-leaf-rw-blk ref n1)))
-        (xa-be-leaf-rw-r5u64-fold-gs ref (cdr gs) dead)
+        (xa-be-leaf-rw-fold-gs-cfg ref (cdr gs) dead pos evts g0s tns lg0 ltn)
         (let* ((ok (nth 1 (xa-air-term-args (xa-be-leaf-rb-term h))))
-               (dblks (if (xa-be-leaf-rw-blk ref tr) (list n1 tr) (list n1)))
-               (r1 (xa-be-leaf-rw-set-term ref hn (xa-air-mk-jmp ok)))
-               (r2 (xa-be-leaf-rw-rm-blks-log (xa-be-leaf-rw-del-blks r1 dblks) dblks))
-               (r3 (xa-be-leaf-rw-log (xa-be-leaf-rw-sweep r2 (list (nth 4 g) (nth 3 g))) (list 'guard hn))))
-          (xa-be-leaf-rw-r5u64-fold-gs r3 (cdr gs) (xa-be-leaf-rw-set-add dead dblks)))))))
+               (dblks (if (xa-be-leaf-rw-blk ref tr)
+                        (if (and pos (has pos tr) (has pos n1) (fx< (get pos tr) (get pos n1))) (list tr n1) (list n1 tr))
+                        (list n1)))
+               (r1 (xa-be-leaf-rw-del-blks (xa-be-leaf-rw-set-term ref hn (xa-air-mk-jmp ok)) dblks)))
+          (xa-be-leaf-rw-fold-gs-cfg r1 (cdr gs) (xa-be-leaf-rw-set-add dead dblks) pos
+            (cons (list hn dblks g0 tn) evts) (cons g0 g0s) (cons tn tns) (put lg0 g0 hn) (put ltn tn hn)))))))
+;; Emit exact sequential-parity prune/`'R10`/`'guard` log entries for batched guard folds `evts`.
+(def- xa-be-leaf-rw-fold-gs-log (ref evts d0 d1 lg0 ltn)
+  (if (null evts) ref
+    (let* ((e (car evts)) (hn (nth 0 e)) (dblks (nth 1 e)) (g0 (nth 2 e)) (tn (nth 3 e))
+           (r1 (xa-be-leaf-rw-rm-blks-log ref dblks))
+           (r2 (if (and (has d0 g0) (equal (get lg0 g0) hn)) (xa-be-leaf-rw-log r1 (get d0 g0)) r1))
+           (r3 (if (and (has d1 tn) (equal (get ltn tn) hn)) (xa-be-leaf-rw-log r2 (get d1 tn)) r2)))
+      (xa-be-leaf-rw-fold-gs-log (xa-be-leaf-rw-log r3 (list 'guard hn)) (cdr evts) d0 d1 lg0 ltn))))
+;; Fold exempt `int` guards `gs` in O(B + I) with optional block-position map `pos` for exact prune-log order; returns `(ref . dead)`.
+(def- xa-be-leaf-rw-r5u64-fold-gs-ord (ref gs dead pos)
+  (if (null gs) (cons ref dead)
+    (let* ((st (xa-be-leaf-rw-fold-gs-cfg ref gs dead pos nil nil nil (map) (map)))
+           (b0 (xa-be-leaf-rw-del-dead-batch (nth 0 st) (nth 3 st)))
+           (b1 (xa-be-leaf-rw-del-dead-batch (car b0) (nth 4 st)))
+           (rf (xa-be-leaf-rw-fold-gs-log (car b1) (nth 2 st) (cdr b0) (cdr b1) (nth 5 st) (nth 6 st))))
+      (cons rf (nth 1 st)))))
+;; Fold exempt `int` guards `gs` without per-guard `"order"` or sweep scans; returns `(ref . dead)`.
+(def xa-be-leaf-rw-r5u64-fold-gs (ref gs dead) (xa-be-leaf-rw-r5u64-fold-gs-ord ref gs dead nil))
 ;; Collapse R4 diamonds on `q` across `heads` without per-diamond `"order"` scans; returns `(ref-or-fail . dead)`.
 (def xa-be-leaf-rw-r5u64-r4s (ref q heads dead)
   (if (null heads) (cons ref dead)
@@ -401,7 +496,7 @@
 ;; Destinations of the `(l.eq t k)` tests of tags ts (the transaction's own head/guard compares).
 (def xa-be-leaf-rw-tag-eqs (ref ts acc)
   (if (null ts) acc
-    (xa-be-leaf-rw-tag-eqs ref (cdr ts) (xa-append-fast (xa-be-leaf-rw-site-dsts-acc (xa-be-leaf-rw-sites ref (car ts)) nil) acc))))
+    (xa-be-leaf-rw-tag-eqs ref (cdr ts) (xa-append-fast (xa-be-leaf-rw-site-dsts-acc (xa-be-leaf-rw-sites-u ref (car ts)) nil) acc))))
 (def- xa-be-leaf-rw-site-dsts-acc (ss acc)
   (cond ((null ss) (reverse acc))
         ((eq (nth 1 (car ss)) 'inst) (xa-be-leaf-rw-site-dsts-acc (cdr ss) (cons (xa-be-leaf-rw-d0 (nth 2 (car ss))) acc)))
@@ -1708,11 +1803,36 @@
   (if (null ks) ref (let ((d (xa-be-leaf-rw-def ref (car ks))))
       (xa-be-leaf-rw-r5u64a-retype (if (and d (eq (cdr d) 'param)) (xa-be-leaf-rw-retype-param ref (car ks) "i64") ref) (cdr ks)))))
 
-;; Fold exempt `int` guards on every `v` in `ks`.
-(def- xa-be-leaf-rw-r5u64a-guards (ref ks)
-  (if (null ks) ref (let* ((ws (xa-be-leaf-rw-r5u64-words (xa-be-leaf-rw-sites ref (car ks)) nil))
-           (gs (xa-be-leaf-rw-r5u64-guards ref ws nil)))
-      (xa-be-leaf-rw-r5u64a-guards (xa-be-leaf-rw-fold-guards ref gs) (cdr ks)))))
+;; Single-pass guard collection over `ks` with one lazy O(B) index; returns `(gs first-gs rem-ks)`.
+(def- xa-be-leaf-rw-r5u64a-guards-lp (ref ks idx seen acc f1 rem)
+  (if (null ks) (list (reverse acc) f1 rem)
+    (let* ((ws (xa-be-leaf-rw-r5u64-words (xa-be-leaf-rw-sites-u ref (car ks)) nil))
+           (idx1 (if (or (null ws) idx) idx (xa-be-leaf-rw-int-guard-idx ref (get ref "order") (map))))
+           (gr (if (null ws) (cons seen acc) (xa-be-leaf-rw-r5u64-guards-go ref ws idx1 seen acc)))
+           (nacc (cdr gr)) (got (and (null f1) (not (eq nacc acc)))))
+      (xa-be-leaf-rw-r5u64a-guards-lp ref (cdr ks) idx1 (car gr) nacc
+        (if got (list (car nacc)) f1) (if got (cdr ks) rem)))))
+;; Batch-fold pre-collected guards `gs` on a 100%-reachable `ref` in O(B + I) with exact `"order"` prune-log parity.
+(def- xa-be-leaf-rw-r5u64a-fold-clean (ref gs)
+  (if (null gs) ref
+    (let* ((pos (xa-be-leaf-ub-pos-map (get ref "order") 0 (map)))
+           (fd (xa-be-leaf-rw-r5u64-fold-gs-ord ref gs (map) pos)))
+      (put (car fd) "order" (xa-be-leaf-rw-unseen (get (car fd) "order") (cdr fd) nil)))))
+;; Fold exempt `int` guards on every `v` in `ks` in O(B + E + I) with exact sequential-fold AIR & log parity.
+(def xa-be-leaf-rw-r5u64a-guards (ref ks)
+  (if (null ks) ref
+    (let* ((had-u (mapp (get ref "usm")))
+           (r0 (if (and (not had-u) (xa-be-leaf-rw-big-p ref)) (xa-be-leaf-rw-ensure-sites ref) ref))
+           (col (xa-be-leaf-rw-r5u64a-guards-lp r0 ks nil (map) nil nil nil)) (gs (nth 0 col)))
+      (if (null gs) ref
+        (let* ((unreach (xa-be-leaf-rw-unseen (get r0 "order")
+                          (xa-be-leaf-rw-reach r0 (list (car (get r0 "order"))) (map)) nil))
+               (r1 (if (null unreach)
+                     (xa-be-leaf-rw-r5u64a-fold-clean r0 gs)
+                     (let* ((ra (xa-be-leaf-rw-fold-guards r0 (nth 1 col)))
+                            (c2 (xa-be-leaf-rw-r5u64a-guards-lp ra (nth 2 col) nil (map) nil nil nil)))
+                       (xa-be-leaf-rw-r5u64a-fold-clean ra (nth 0 c2))))))
+          (if had-u r1 (put (put (put r1 "usm" nil) "zseq" nil) "shl-bad" nil)))))))
 
 ;; Sweep dead `l.val.bits` -> `l.or` -> `l.and` -> `l.eq` tag tests left behind by rewritten diamonds for `ks`.
 (def- xa-be-leaf-rw-r5u64a-sweep (ref ks)
@@ -1973,7 +2093,8 @@
 ;; R12 (g nil) or R12g (g t: the distribution also covers `l.and`/`l.or`/`l.xor`, the mask arm, and results read by
 ;; further distribution candidates).
 (def xa-be-leaf-rw-r12-opt (ref nm g)
-  (let* ((r0 (if g (xa-be-leaf-rw-ensure-shl-bad ref) (xa-be-leaf-rw-ensure-sites ref)))
+  (let* ((big-p (or (mapp (get ref "usm")) (xa-be-leaf-rw-big-p ref)))
+         (r0 (cond ((not big-p) ref) (g (xa-be-leaf-rw-ensure-shl-bad ref)) (t (xa-be-leaf-rw-ensure-sites ref))))
          (ra (xa-be-leaf-rw-an r0)) (ref1 (car ra)) (an (cdr ra))
          (d (if (eq an 'fail) nil (xa-be-leaf-rw-def ref1 nm)))
          (ins (if (and (pairp d) (not (eq (cdr d) 'param))) (cdr d) nil)) (bn (if ins (car d) nil))
