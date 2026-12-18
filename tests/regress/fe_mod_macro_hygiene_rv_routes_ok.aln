@@ -1,0 +1,683 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Module macro hygiene return-val route, precision, reserved-key, and flow-scanner pins:
+;; module macros, imported callees, ->> pipelines, record :opt defaults, quasiquoted vectors,
+;; catch-return and quasiquote data preservation, pipe-quoted symbol keys, and single-site scanner pins.
+
+;; Shared external module exporting a return-val helper and a return-val macro.
+(module r_ext_q
+  (export qbail qmac)
+  (def qbail (v) (if (pairp v) (return-val v) 0))
+  (defmacro qmac (x) `(return-val ,x)))
+
+;; 1. Module-local macro expanding directly to return-val (no rv helper).
+(module r_mac_direct
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m2 (x) `(return-val ,x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (m2 (list 'helper)))) (+ chk 1)))))
+
+;; 2. Module-local macro expanding to a return-val helper call.
+(module r_mac_bail
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m2 (x) `(bail ,x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (m2 (list 'helper)))) (+ chk 1)))))
+
+;; 3. Module-local macro expanding to an indirect HOF call with a return-val helper.
+(module r_mac_hof
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m2 (xs) `(my-map bail ,xs))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (m2 (list (list 'helper))))) (if (pairp chk) 0 1)))))
+
+;; 4. Helper wrapping a module-local macro that expands to return-val.
+(module r_mac_helper
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m2 (x) `(return-val ,x))
+  (def wrap (x) (m2 x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (wrap (list 'helper)))) (+ chk 1)))))
+
+;; 5. Module-local macro expanding to an rv lambda bound by let and called locally.
+(module r_mac_lam
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m2 () `(lambda (y) (if (pairp y) (return-val y) 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((f (m2)))
+        (let ((chk (f (list 'helper)))) (+ chk 1))))))
+
+;; 6. Qualified call to an imported return-val function.
+(module r_imp_qual
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((chk (q/qbail (list 'helper)))) (+ chk 1)))))
+
+;; 7. Qualified imported return-val function passed as a function value to a local HOF.
+(module r_imp_fnval
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (my-map q/qbail (list (list 'helper))))) (if (pairp chk) 0 1)))))
+
+;; 8. Unqualified :only imported return-val function called directly.
+(module r_imp_only
+  (import r_ext_q :only (qbail))
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((chk (qbail (list 'helper)))) (+ chk 1)))))
+
+;; 9. Local helper wrapping a qualified imported return-val function.
+(module r_imp_wrap
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def wrap (x) (q/qbail x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (wrap (list 'helper)))) (+ chk 1)))))
+
+;; 10. Qualified imported macro expanding to return-val.
+(module r_imp_mac
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((chk (q/qmac (list 'helper)))) (+ chk 1)))))
+
+;; 11. ->> threading into a return-val helper symbol step.
+(module r_thr_sym
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (->> (list 'helper) bail))) (+ chk 1)))))
+
+;; 12. ->> threading into a HOF list step with a return-val helper.
+(module r_thr_hof
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (->> (list (list 'helper)) (my-map bail)))) (if (pairp chk) 0 1)))))
+
+;; 13. HOF helper executing an indirect call via a ->> symbol step.
+(module r_thr_helper
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-th (x f) (->> x f))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-th (list 'helper) bail))) (+ chk 1)))))
+
+;; 14. ->> threading into a local rv lambda symbol step and list step.
+(module r_thr_lam
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (defmacro m1 ()
+    (catch-return
+      (let ((b (lambda (y) (if (pairp y) (return-val y) 0))))
+        (let ((chk (->> (list 'helper) b))) (+ chk 1)))))
+  (defmacro m2 ()
+    (catch-return
+      (let ((b (lambda (y) (if (pairp y) (return-val y) 0))))
+        (let ((chk (->> (list 'helper) (b)))) (+ chk 1))))))
+
+;; 15. Data-only ->> into a consumer keeps quoted symbol as data.
+(module r_thr_data
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (if (equal (->> 'helper str) "helper") 1 0)))
+
+;; 16. Indirect call inside an if-match record :opt pattern default.
+(module r_opt_ifm
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-dflt (f x mp)
+    (if-match (record (:k :opt v (f x))) mp v 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-dflt bail (list 'helper) (map)))) (+ chk 1)))))
+
+;; 17. Indirect call inside a match record :opt pattern default.
+(module r_opt_match
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-dflt (f x mp)
+    (match mp ((record (:k :opt v (f x))) v) (_ 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-dflt bail (list 'helper) (map)))) (+ chk 1)))))
+
+;; 18. Helper calling a return-val callee inside a quasiquoted vector unquote hole.
+(module r_qq_vec
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def call-qv (x) (at `#(,(bail x)) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (call-qv (list 'helper)))) (+ chk 1)))))
+
+;; 19. Helper catching its callee's return-val stays data (no false over-qualification).
+(module r_data_catch
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def safe (x) (catch-return (bail x)))
+  (defmacro m ()
+    (if (equal (safe (list 'helper)) (list 'helper)) 1 0)))
+
+;; 20. Helper mentioning a return-val helper only inside quasiquote data stays data.
+(module r_data_qq
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def qdata (x) (if (equal `(helper bail) x) x x))
+  (defmacro m ()
+    (if (equal (qdata (list 'helper)) (list 'helper)) 1 0)))
+
+;; 21. Escaping lambda inside a helper's catch-return calling bail still qualifies.
+(module r_catch_lam_esc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def make-f () (catch-return (lambda (y) (bail y))))
+  (defmacro m ()
+    (catch-return
+      (let ((f (make-f)))
+        (let ((chk (f (list 'helper)))) (+ chk 1))))))
+
+;; 22. Flowing local variable and helper named | rvh| do not collide with reserved seed keys (with or without return-val).
+(module r_sym_rvh
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def | rvh| (x) x)
+  (defmacro m1 ()
+    (let ((| rvh| 1))
+      (if (equal (list 'helper) (list 'helper)) | rvh| 0)))
+  (defmacro m2 ()
+    (| rvh| `(helper))))
+
+;; 23. Helper named | lam| does not collide with reserved macro-lambda sentinel.
+(module r_sym_lam
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def | lam| (x) x)
+  (defmacro m1 ()
+    (catch-return
+      (let ((f (lambda (y) (if (pairp y) (return-val y) 0))))
+        (let ((chk (f (list 'helper)))) (+ chk 1)))))
+  (defmacro m2 ()
+    (if (equal (| lam| (list 'helper)) (list 'helper)) 1 0)))
+
+;; 24. Depth-1 nested quasiquote (return-val ...) template stays data (pins push-qq-rv depth/inc).
+(module p_qq_depth_data
+  (export helper m)
+  (def helper () -> i64 99)
+  (def mk-tpl (x) (if (pairp x) ``(return-val ,x) x))
+  (defmacro m ()
+    (if (equal (mk-tpl 'helper) 'helper) 1 0)))
+
+;; 25. Double-unquote ,,(return-val ...) inside nested quasiquote qualifies (pins push-qq-rv dec).
+(module p_qq_double_unq
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-du (x) ``(,,(if (pairp x) (return-val x) 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h-du (list 'helper)))) (if (pairp chk) 0 1)))))
+
+;; 26. Unquote-splicing ,@(list (return-val ...)) qualifies (pins push-qq-rv splice).
+(module p_qq_splice_rv
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-sp (x) `(,@(list (if (pairp x) (return-val x) 0))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h-sp (list 'helper)))) (if (pairp chk) 0 1)))))
+
+;; 27. Lambda inside quasiquote unquote hole keeps caught/st flag (pins push-qq-rv flag).
+(module p_qq_lam_flag
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def mk-vec () (at `#(,(lambda (y) (bail y))) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((f (mk-vec)))
+        (let ((chk (f (list 'helper)))) (+ chk 1))))))
+
+;; 28. Indirect call inside unquote-splicing qualifies (pins push-qq-ind splice).
+(module p_qq_splice_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def call-sp (f x) `(,@(list (f x))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (call-sp bail (list 'helper)))) (if (pairp chk) 0 1)))))
+
+;; 29. Escaping lambda inside catch-return with indirect call qualifies (pins has-ind-p lambda caught reset).
+(module p_ind_lam_caught
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def make-cb (f) (catch-return (lambda (y) (f y))))
+  (defmacro m ()
+    (catch-return
+      (let ((cb (make-cb bail)))
+        (let ((chk (cb (list 'helper)))) (+ chk 1))))))
+
+;; 30. Indirect call only in match scrutinee qualifies (pins has-ind-p match scrutinee).
+(module p_ind_match_scrut
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-ms (f x) (match (f x) (_ 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-ms bail (list 'helper)))) (+ chk 1)))))
+
+;; 31. Quoted (f x) datum in a helper is not an indirect call (pins has-ind-p quote skip).
+(module p_ind_quote_data
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (def q-only (f x) (if (equal '(f x) x) x x))
+  (defmacro m ()
+    (if (equal (q-only 1 (list 'helper)) (list 'helper)) 1 0)))
+
+;; 32. Return-val function value only in a case scrutinee triggers indirect tracking (pins fnval case scrutinee).
+(module p_fnval_case_scrut
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return
+      (case (my-map bail (list (list 'helper)))
+        ((1) 0)
+        (else 1)))))
+
+;; 32b. Caught return-val inside a quasiquote unquote hole keeps caught flag (pins push-qq-ind/push-qq-rv flag).
+(module p_qq_caught_flag
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def safe-qrv (x) (catch-return (car `(,(if (pairp x) (return-val x) x)))))
+  (def safe-qref (x) (catch-return (car `(,(bail x)))))
+  (defmacro m1 () (if (equal (safe-qrv (list 'helper)) (list 'helper)) 1 0))
+  (defmacro m2 () (if (equal (safe-qref (list 'helper)) (list 'helper)) 1 0)))
+
+;; 32c. Lambda calling bail inside a quasiquote unquote hole preserves st=1 (pins push-qq-ind st flag).
+(module p_qq_inlam_st
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+  (def mk-cb () (lambda (y) `(,(bail y))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (my-map (mk-cb) (list (list 'helper))))) (if (pairp chk) 0 1)))))
+
+;; 33. Direct call to bail inside quasiquote unquote at st=0 does not trigger fnval (pins fnval qq st).
+(module p_fnval_qq_st
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def direct-q (x) `(,(bail x)))
+  (def hof-data (f x) (if (null f) x (funcall f x)))
+  (defmacro m ()
+    (if (equal (hof-data nil (list 'helper)) (list 'helper)) 1 0)))
+
+;; 34. Wrapper calling an indirect HOF helper is reached by second BFS (pins rv-seed second BFS).
+(module p_seed_bfs2
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))
+  (def wrap-map (f xs) (my-map f xs))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (wrap-map bail (list (list 'helper))))) (if (pairp chk) 0 1)))))
+
+;; 35. map-fold higher-order builtin invoking a return-val helper qualifies.
+(module p_ho_map_fold
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail-kv (acc k v) (if (pairp v) (return-val v) acc))
+  (def fold-h (mp f) (map-fold f 0 mp))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (fold-h (put (map) ':a (list 'helper)) bail-kv))) (+ chk 1)))))
+
+;; 36. Local struct constructor and typed lambda return sig preserve data precision.
+(module p_local_ctor_data
+  (export helper m)
+  (struct Box (v i64))
+  (def helper () -> i64 99)
+  (def use-box (x)
+    (let ((b (make-Box 1))
+          (fn1 (lambda ((n i64)) -> i64 (+ n 1))))
+      (if (equal (fn1 (Box-v b)) 2) x x)))
+  (defmacro m ()
+    (if (equal (use-box (list 'helper)) (list 'helper)) 1 0)))
+
+;; 37. collect-refs nested quasiquote data, double-unquote, and splice pins.
+(module p_cref_qq_depth
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def h (x) (if (pairp x) ``(,(bail x)) x))
+  (defmacro m () (if (equal (h 'helper) 'helper) 1 0)))
+
+(module p_cref_qq_du
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def h (x) ``(,,(bail x)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h (list 'helper)))) (if (pairp chk) 0 1)))))
+
+(module p_cref_qq_sp
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def h (x) `(,@(list (bail x))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h (list 'helper)))) (if (pairp chk) 0 1)))))
+
+;; 38. Nested record :opt pattern default and quoted pattern datum pins.
+(module p_opt_nested
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-nest (f x mp)
+    (match mp ((record (:a :opt (record (:b :opt v (f x))))) v) (_ 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-nest bail (list 'helper) (put (map) ':a (map))))) (+ chk 1)))))
+
+(module p_opt_quote
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (def q-pat (f x) (match x ('(:k :opt v (f x)) x) (_ x)))
+  (defmacro m ()
+    (if (equal (q-pat 1 (list 'helper)) (list 'helper)) 1 0)))
+
+;; 39. Match pattern binder lexical scope in a non-return-val module.
+(module p_match_pat_lex
+  (export helper m)
+  (def helper () -> i64 99)
+  (def d (f x) (match (list f) ((cons g _) (if (null g) x (g x))) (_ x)))
+  (defmacro m ()
+    (if (equal (d nil (list 'helper)) (list 'helper)) 1 0)))
+
+;; 40. Helpers using ->> with opaque symbol/pair steps and indirect pair step.
+(module p_thr_rv_sym_hlp
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (x) (->> x q/qbail))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+(module p_thr_rv_pair_hlp
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (x) (->> x (q/qbail)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+(module p_thr_ind_pair
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def h (x f) (->> x (f)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (h (list 'helper) bail))) (+ chk 1)))))
+
+(module p_thr_fnval_opq
+  (import r_ext_q :as q)
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((chk (->> (list 'helper) q/qbail))) (+ chk 1)))))
+
+;; 41. Escaping lambdas inside catch-return invoked via computed head (promoting helper copy).
+(module p_rv_lam_esc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def make-b () (catch-return (lambda () (return-val (list 'helper)))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk ((make-b)))) (+ chk 1)))))
+
+(module p_ind_lam_esc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def make-cb (f) (catch-return (lambda () (f (list 'helper)))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk ((make-cb bail)))) (+ chk 1)))))
+
+(module p_cref_lam_esc
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def make-f () (catch-return (lambda () (bail (list 'helper)))))
+  (defmacro m ()
+    (catch-return
+      (let ((chk ((make-f)))) (+ chk 1)))))
+
+;; 42. Caught symbol reference to bail in collect-refs stays data.
+(module p_cref_caught_sym
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def safe-val (x) (catch-return (let ((_ (list bail))) x)))
+  (defmacro m ()
+    (if (equal (safe-val (list 'helper)) (list 'helper)) 1 0)))
+
+;; 43. Local struct constructor inside a return-val module stays data via CTOR metadata.
+(module p_ctor_in_rv
+  (export helper m)
+  (struct Box (v sym))
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (if (equal (Box-v (make-Box 'helper)) 'helper) 1 0)))
+
+;; 44. Direct map-fold call inside a macro body qualifies return-val payload.
+(module p_ho_map_fold_dir
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail-kv (acc k v) (if (pairp v) (return-val v) acc))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (map-fold bail-kv 0 (put (map) ':a (list 'helper))))) (+ chk 1)))))
+
+;; 45. Flowing ->> into a consumer symbol step still stops flow into its threaded input.
+(module p_thr_consume_fl
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (let ((s (->> 'helper str)))
+      `(if (equal ,s "helper") 1 0))))
+
+;; 46. Safe ->> in helper and macro does not falsely trigger opaque rv or fnval seeding.
+(module p_thr_safe_data
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def d (x) (if (equal (->> x str) "helper") x x))
+  (def hof-data (f x) (if (null f) x (funcall f x)))
+  (defmacro m1 () (if (equal (d 'helper) 'helper) 1 0))
+  (defmacro m2 ()
+    (let ((_ (->> 1 (+ 2))))
+      (if (equal (hof-data nil (list 'helper)) (list 'helper)) 1 0))))
+
+(import r_mac_direct :as r_mac_direct)
+(import r_mac_bail :as r_mac_bail)
+(import r_mac_hof :as r_mac_hof)
+(import r_mac_helper :as r_mac_helper)
+(import r_mac_lam :as r_mac_lam)
+(import r_imp_qual :as r_imp_qual)
+(import r_imp_fnval :as r_imp_fnval)
+(import r_imp_only :as r_imp_only)
+(import r_imp_wrap :as r_imp_wrap)
+(import r_imp_mac :as r_imp_mac)
+(import r_thr_sym :as r_thr_sym)
+(import r_thr_hof :as r_thr_hof)
+(import r_thr_helper :as r_thr_helper)
+(import r_thr_lam :as r_thr_lam)
+(import r_thr_data :as r_thr_data)
+(import r_opt_ifm :as r_opt_ifm)
+(import r_opt_match :as r_opt_match)
+(import r_qq_vec :as r_qq_vec)
+(import r_data_catch :as r_data_catch)
+(import r_data_qq :as r_data_qq)
+(import r_catch_lam_esc :as r_catch_lam_esc)
+(import r_sym_rvh :as r_sym_rvh)
+(import r_sym_lam :as r_sym_lam)
+(import p_qq_depth_data :as p_qq_depth_data)
+(import p_qq_double_unq :as p_qq_double_unq)
+(import p_qq_splice_rv :as p_qq_splice_rv)
+(import p_qq_lam_flag :as p_qq_lam_flag)
+(import p_qq_splice_ind :as p_qq_splice_ind)
+(import p_ind_lam_caught :as p_ind_lam_caught)
+(import p_ind_match_scrut :as p_ind_match_scrut)
+(import p_ind_quote_data :as p_ind_quote_data)
+(import p_fnval_case_scrut :as p_fnval_case_scrut)
+(import p_qq_caught_flag :as p_qq_caught_flag)
+(import p_qq_inlam_st :as p_qq_inlam_st)
+(import p_fnval_qq_st :as p_fnval_qq_st)
+(import p_seed_bfs2 :as p_seed_bfs2)
+(import p_ho_map_fold :as p_ho_map_fold)
+(import p_local_ctor_data :as p_local_ctor_data)
+(import p_cref_qq_depth :as p_cref_qq_depth)
+(import p_cref_qq_du :as p_cref_qq_du)
+(import p_cref_qq_sp :as p_cref_qq_sp)
+(import p_opt_nested :as p_opt_nested)
+(import p_opt_quote :as p_opt_quote)
+(import p_match_pat_lex :as p_match_pat_lex)
+(import p_thr_rv_sym_hlp :as p_thr_rv_sym_hlp)
+(import p_thr_rv_pair_hlp :as p_thr_rv_pair_hlp)
+(import p_thr_ind_pair :as p_thr_ind_pair)
+(import p_thr_fnval_opq :as p_thr_fnval_opq)
+(import p_rv_lam_esc :as p_rv_lam_esc)
+(import p_ind_lam_esc :as p_ind_lam_esc)
+(import p_cref_lam_esc :as p_cref_lam_esc)
+(import p_cref_caught_sym :as p_cref_caught_sym)
+(import p_ctor_in_rv :as p_ctor_in_rv)
+(import p_ho_map_fold_dir :as p_ho_map_fold_dir)
+(import p_thr_consume_fl :as p_thr_consume_fl)
+(import p_thr_safe_data :as p_thr_safe_data)
+
+;; Use-site colliding helper: 7 means silent capture, 99 means hygienic qualification.
+(def helper () -> i64 7)
+
+;; Entry point returning all 39 check results as a single list.
+(def main ()
+  (list
+    (r_mac_direct/m)
+    (r_mac_bail/m)
+    (r_mac_hof/m)
+    (r_mac_helper/m)
+    (r_mac_lam/m)
+    (r_imp_qual/m)
+    (r_imp_fnval/m)
+    (r_imp_only/m)
+    (r_imp_wrap/m)
+    (r_imp_mac/m)
+    (r_thr_sym/m)
+    (r_thr_hof/m)
+    (r_thr_helper/m)
+    (r_thr_lam/m1)
+    (r_thr_lam/m2)
+    (r_thr_data/m)
+    (r_opt_ifm/m)
+    (r_opt_match/m)
+    (r_qq_vec/m)
+    (r_data_catch/m)
+    (r_data_qq/m)
+    (r_catch_lam_esc/m)
+    (r_sym_rvh/m1)
+    (r_sym_rvh/m2)
+    (r_sym_lam/m1)
+    (r_sym_lam/m2)
+    (p_qq_depth_data/m)
+    (p_qq_double_unq/m)
+    (p_qq_splice_rv/m)
+    (p_qq_lam_flag/m)
+    (p_qq_splice_ind/m)
+    (p_ind_lam_caught/m)
+    (p_ind_match_scrut/m)
+    (p_ind_quote_data/m)
+    (p_fnval_case_scrut/m)
+    (p_qq_caught_flag/m1)
+    (p_qq_caught_flag/m2)
+    (p_qq_inlam_st/m)
+    (p_fnval_qq_st/m)
+    (p_seed_bfs2/m)
+    (p_ho_map_fold/m)
+    (p_local_ctor_data/m)
+    (p_cref_qq_depth/m)
+    (p_cref_qq_du/m)
+    (p_cref_qq_sp/m)
+    (p_opt_nested/m)
+    (p_opt_quote/m)
+    (p_match_pat_lex/m)
+    (p_thr_rv_sym_hlp/m)
+    (p_thr_rv_pair_hlp/m)
+    (p_thr_ind_pair/m)
+    (p_thr_fnval_opq/m)
+    (p_rv_lam_esc/m)
+    (p_ind_lam_esc/m)
+    (p_cref_lam_esc/m)
+    (p_cref_caught_sym/m)
+    (p_ctor_in_rv/m)
+    (p_ho_map_fold_dir/m)
+    (p_thr_consume_fl/m)
+    (p_thr_safe_data/m1)
+    (p_thr_safe_data/m2)))

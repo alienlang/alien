@@ -1,0 +1,175 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression pins for parallel-let, bind, if-match, IIFE, and thread-step binder
+;; scoping (preventing initializers, scrutinees, defaults, and call args from seeing
+;; newly introduced binders) plus get-or/map-get-or default and table flow.
+
+(module sp_ext_q
+  (export qbail)
+  (def qbail (v) (if (pairp v) (return-val v) 0)))
+
+;; 1a. Scanner: plain let is parallel (second RHS does not see first binder, direct call).
+(module sp_scan_let_par_call
+  (import sp_ext_q :only (qbail))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (v) (let ((qbail 0) (r (qbail v))) (+ r qbail)))
+  (defmacro m () (catch-return (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+;; 1b. Scanner: plain let is parallel (second RHS does not see first binder, fn value).
+(module sp_scan_let_par_fnval
+  (import sp_ext_q :only (qbail))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f v) (f v))
+  (def h (v) (let ((qbail 0) (g qbail)) (+ (run g v) qbail)))
+  (defmacro m () (catch-return (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+;; 2. Scanner: bind RHS does not see bind targets.
+(module sp_scan_bind_rhs
+  (import sp_ext_q :only (qbail))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (v) (bind (qbail k) (values (qbail v) 0) (+ qbail k)))
+  (defmacro m () (catch-return (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+;; 3. Scanner: if-match scrutinee does not see pattern binders.
+(module sp_scan_ifmatch_scrut
+  (import sp_ext_q :only (qbail))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (v) (if-match (cons qbail _) (cons (qbail v) 0) qbail 0))
+  (defmacro m () (catch-return (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+;; 4. Scanner: if-match record :opt default does not see pattern binders.
+(module sp_scan_ifmatch_opt
+  (import sp_ext_q :only (qbail))
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (v) (if-match (record (:k :opt qbail (qbail v))) (map) qbail 0))
+  (defmacro m () (catch-return (let ((chk (h (list 'helper)))) (+ chk 1)))))
+
+;; 5a. Walker: plain let RHS does not see its own binder (capture witness).
+(module sp_walk_let_rhs_cap
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m () (catch-return (let ((bail2 bail2)) (progn (bail2) 0)))))
+
+;; 5b. Walker: plain let RHS does not see prior binder (precision witness).
+(module sp_walk_let_rhs_prec
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((equal 0) (r (equal 'helper (sym "helper"))))
+        (if r (+ 1 equal) 0)))))
+
+;; 6. Walker: let* RHS does not see its own binder.
+(module sp_walk_letstar_rhs
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m () (catch-return (let* ((bail2 bail2)) (progn (bail2) 0)))))
+
+;; 7. Walker: bind RHS does not see bind targets.
+(module sp_walk_bind_rhs
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m () (catch-return (bind (bail2 k) (values bail2 0) (progn (bail2) k)))))
+
+;; 8. Walker: if-match scrutinee does not see pattern binders.
+(module sp_walk_ifmatch_scrut
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m () (catch-return (if-match (cons bail2 _) (cons bail2 0) (progn (bail2) 0) 0))))
+
+;; 9. Walker: if-match record :opt default does not see pattern binders.
+(module sp_walk_ifmatch_opt
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m ()
+    (catch-return
+      (if-match (record (:k :opt bail2 bail2)) (map) (progn (bail2) 0) 0))))
+
+;; 10. Walker: ->> lambda-step arguments do not see lambda parameters.
+(module sp_walk_thr_lam_arg
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m () (catch-return (->> 0 ((lambda (bail2 x) (progn (bail2) x)) bail2)))))
+
+;; 11. Walker: immediately-invoked lambda arguments do not see its parameters.
+(module sp_walk_iife_arg
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail2 () (return-val (list 'helper)))
+  (defmacro m () (catch-return ((lambda (bail2) (progn (bail2) 0)) bail2))))
+
+;; 12a. get-or default flows returned helper form.
+(module sp_get_or_def
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (get-or (map) 'k (list 'helper))))
+
+;; 12b. map-get-or default flows returned helper form.
+(module sp_map_get_or_def
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (map-get-or (map) 'k (list 'helper))))
+
+;; 13a. get-or variable table flows returned helper form.
+(module sp_get_or_tbl
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (let ((tb (put (map) 'k (list 'helper)))) (get-or tb 'k (list 'zz)))))
+
+;; 13b. map-get-or variable table flows returned helper form.
+(module sp_map_get_or_tbl
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m () (let ((tb (put (map) 'k (list 'helper)))) (map-get-or tb 'k (list 'zz)))))
+
+(import sp_scan_let_par_call :as sp_scan_let_par_call)
+(import sp_scan_let_par_fnval :as sp_scan_let_par_fnval)
+(import sp_scan_bind_rhs :as sp_scan_bind_rhs)
+(import sp_scan_ifmatch_scrut :as sp_scan_ifmatch_scrut)
+(import sp_scan_ifmatch_opt :as sp_scan_ifmatch_opt)
+(import sp_walk_let_rhs_cap :as sp_walk_let_rhs_cap)
+(import sp_walk_let_rhs_prec :as sp_walk_let_rhs_prec)
+(import sp_walk_letstar_rhs :as sp_walk_letstar_rhs)
+(import sp_walk_bind_rhs :as sp_walk_bind_rhs)
+(import sp_walk_ifmatch_scrut :as sp_walk_ifmatch_scrut)
+(import sp_walk_ifmatch_opt :as sp_walk_ifmatch_opt)
+(import sp_walk_thr_lam_arg :as sp_walk_thr_lam_arg)
+(import sp_walk_iife_arg :as sp_walk_iife_arg)
+(import sp_get_or_def :as sp_get_or_def)
+(import sp_map_get_or_def :as sp_map_get_or_def)
+(import sp_get_or_tbl :as sp_get_or_tbl)
+(import sp_map_get_or_tbl :as sp_map_get_or_tbl)
+
+;; Use-site shadow returning 7; every hygienic macro expansion must return 99 (or 1).
+(def helper () -> i64 7)
+
+;; Evaluates all binder-scoping and get-or/map-get-or flow pin checks.
+(def main ()
+  (list
+    (sp_scan_let_par_call/m)
+    (sp_scan_let_par_fnval/m)
+    (sp_scan_bind_rhs/m)
+    (sp_scan_ifmatch_scrut/m)
+    (sp_scan_ifmatch_opt/m)
+    (sp_walk_let_rhs_cap/m)
+    (sp_walk_let_rhs_prec/m)
+    (sp_walk_letstar_rhs/m)
+    (sp_walk_bind_rhs/m)
+    (sp_walk_ifmatch_scrut/m)
+    (sp_walk_ifmatch_opt/m)
+    (sp_walk_thr_lam_arg/m)
+    (sp_walk_iife_arg/m)
+    (sp_get_or_def/m)
+    (sp_map_get_or_def/m)
+    (sp_get_or_tbl/m)
+    (sp_map_get_or_tbl/m)))
