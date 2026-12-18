@@ -244,7 +244,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **Zero OpenSSL/EVP indirection:** Eliminates OpenSSL's `EVP_*` provider dispatch, heap-allocated context structs, `OSSL_PARAM` lookups, and PLT calls by invoking CPUID-gated, tree-shaken machine-code SIMD leaves directly ([`xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`xa_comp_aead_simd_x64.aln`](../src/xa_comp_aead_simd_x64.aln), [`xa_comp_aead_a64.aln`](../src/xa_comp_aead_a64.aln)).
 - **Non-moving `SecretSlot` slabs + zero-alloc FBIP AEAD ([`xa_air_rt_w1_data_siv.aln`](../src/xa_air_rt_w1_data_siv.aln)):** Lock-free 16-shard pre-expanded AES-GCM, TLS 1.3, and zero-frame AES-128-ECB HP key caches live in `MADV_DONTDUMP`/`MADV_WIPEONFORK` slabs with zero GC tracing, zero per-call key expansion, linear multi-core scaling, and Linux x86-64 `--lib` HW parity, feeding affine `AeadStream` into TLS 1.3, gRPC, QUIC, and Noise.
-- **Hand-emitted SIMD leaves and C-ABI shims audited by `--ct-leaf` (803 suite checks: 548 ELF/object/negative + 1 JIT fuel + 254 synthetic `--ct-leaf-hex`, plus 96 unit tests in `alien-ir-verify --selftest`), alongside `--ct-check` (3,789 IR/MIR checks):**
+- **Hand-emitted SIMD leaves and C-ABI shims audited by `--ct-leaf` (805 suite checks: 550 ELF/object/negative + 1 JIT fuel + 254 synthetic `--ct-leaf-hex`, plus 96 unit tests in `alien-ir-verify --selftest`), alongside `--ct-check` (3,833 IR/MIR checks):**
   - 16-block ZMM VAES + Karatsuba GHASH (with fused 11/8/4-block AVX-512 tails and stitched seal flush) and Montgomery POLYVAL: **7,743 MB/s** `AES-256-GCM-SIV` (**22.6x** OpenSSL `342 MB/s`, separate pinned measurement).
   - Stitched 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Poly1305: **2,167 MB/s** (**1.31x** OpenSSL).
   - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **72.2k ops/s** ML-KEM-768 encap (**2.43x** OpenSSL, **4.91x** Go).
@@ -256,7 +256,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - **TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM (`11/11` wins):** **1.03x-2.11x** faster (`2,683 MB/s` QUIC 1-RTT 1200B `1.20x`, `7,858 MB/s` QUIC 1-RTT 16KiB `1.21x`, `6,611 MB/s` Noise AESGCM `1.03x`, `1,924 ops/s` PQ mTLS `1.86x`; steady-state setup outside timing on both arms, handshake rows pair Alien's production SansIO client against a minimal bench responder vs OpenSSL full `libssl`).
   - **Protocol suite (`bench/crypto_proto`, `6/6` wins):** **1.10x-10.70x** faster than C across 4 distinct quiet cores.
   - Faster than Go 1.27.3 on **14/15** Go-supported workloads (**1.17x-4.91x**) and at SHA-NI hardware-floor parity on SHA-256 (**1,456** vs `1,452 MB/s`, `1.00x`).
-  - Verified against 87,801+ OpenSSL / reference-oracle differential checks, **32** Lean 4.36.0 proof files (**1,446** public theorems with `0 sorry` (zero skipped proof steps inside Lean)), and **7/7** live OpenSSL 3.5.9 `libssl` interop cases; built-in cryptography is not externally audited or FIPS 140-3 validated.
+  - Verified against 88,521+ OpenSSL / reference-oracle differential checks, **32** Lean 4.36.0 proof files (**1,446** public theorems with `0 sorry` (zero skipped proof steps inside Lean)), and **7/7** live OpenSSL 3.5.9 `libssl` interop cases; built-in cryptography is not externally audited or FIPS 140-3 validated.
 
 ---
 
