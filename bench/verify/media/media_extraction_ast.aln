@@ -45,7 +45,8 @@
           (t (strip-aln-go src (fx+ i 1) n 0 (strbuf-push-byte! sb b)))))))
 
   (def strip-aln ((src str) (i i64) (n i64) (in-str bool) (in-cmt bool) (sb !strbuf)) -> str
-    (strip-aln-go src i n (cond (in-cmt 2) (in-str 1) (t 0)) sb))
+    (let ((sheb (and (fx= i 0) (not in-str) (fx>= n 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))))
+      (strip-aln-go src i n (cond ((or in-cmt sheb) 2) (in-str 1) (t 0)) sb)))
 
   ;; Returns true iff byte b is ASCII whitespace.
   (def- ws? ((b i64)) -> bool
@@ -77,11 +78,7 @@
 
   ;; Decodes one backslash escape byte inside |...| identically to src/xa_stdlib.aln xa-std-unesc.
   (def- unesc-bar-byte ((b i64)) -> i64
-    (cond
-      ((fx= b 110) 10)
-      ((fx= b 116) 9)
-      ((fx= b 114) 13)
-      (t b)))
+    (cond ((fx= b 110) 10) ((fx= b 116) 9) ((fx= b 114) 13) (t b)))
 
   ;; Parses a |...| delimited symbol literal (unescaping per xa-std-unesc and ASCII-lowercasing), matching Alien's reader.
   ;; Tags |nil|/|NIL| as "#barsym:nil" (bare |nil| is falsy, whereas (quote |nil|) is a truthy non-nil symbol in Alien)
@@ -100,10 +97,7 @@
 
   ;; Scans closing quote of a stripped string literal.
   (def- scan-str ((src str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte src i) 34) (fx+ i 1))
-      (t (scan-str src (fx+ i 1) n))))
+    (cond ((fx>= i n) n) ((fx= (byte src i) 34) (fx+ i 1)) (t (scan-str src (fx+ i 1) n))))
 
   ;; Parses one S-expression starting at pos, returning (expr . next-pos); parses reader macros ', `, ,, ,@ and lowercases symbols.
   ;; Fails closed with "#parse-err" on unclosed parens, dotted pairs, or #(...) vector literals.
@@ -223,7 +217,7 @@
                                "i32-vec-set" "i32-vec-ref" "i32-vec-make" "i32-vec-len"
                                "u8-vec-set" "u8-vec-set-u32" "u8-vec-ref" "u8-vec-make" "u8-vec-len"
                                "u8-vec-fill-u32" "u8-vec-copy" "i64-vec-set" "i64-vec-ref" "i64-vec-make" "i64-vec-len"
-                               "vec-ref" "vec-set" "vec-make" "vec-len"
+                               "vec" "vec-ref" "vec-set" "vec-make" "vec-len"
                                "steperr" "err-trailer-core" "err-pix-meta" "err-u8-sentinel"))))
 
   ;; True iff any binder lhs in let/let* binding list binds a reserved name.
@@ -261,6 +255,7 @@
         (cond
           ((and (stringp hd) (equal hd "quote")) nil)
           ((and (stringp hd) (disallowed-binder-head? hd)) t)
+          ((and (stringp hd) (equal hd "with-lit-sec-ca") (pairp tl) (stringp (car tl)) (reserved-binder-name? (car tl))) t)
           ((and (stringp hd) (or (equal hd "let") (equal hd "let*")) (pairp tl))
            (or (binds-have-reserved? (car tl)) (has-disallowed-binder-list? tl)))
           ((and (stringp hd) (or (equal hd "bind") (equal hd "lambda")) (pairp tl))
@@ -272,25 +267,23 @@
           (t (has-disallowed-binder-list? e))))))
 
   (def- has-disallowed-binder-list? ((xs (list any))) -> bool
-    (cond
-      ((null xs) nil)
-      ((has-disallowed-binder? (car xs)) t)
-      (t (has-disallowed-binder-list? (cdr xs)))))
+    (cond ((null xs) nil) ((has-disallowed-binder? (car xs)) t) (t (has-disallowed-binder-list? (cdr xs)))))
 
   ;; True iff all bindings in a let/let* inside an allowed backquoted defmacro use hygienic '#'-suffixed gensyms
-  ;; or direct bare parameter unquotes (e.g. (,s0 ...) in with-lit-sec-ca).
-  (def- macro-binds-hygienic? ((binds any) (params (list str))) -> bool
+  ;; or (for with-lit-sec-ca only) direct bare parameter unquotes.
+  (def- macro-binds-hygienic? (binds (params (list str)) (mname str)) -> bool
     (cond
       ((null binds) t)
       ((not (pairp binds)) nil)
       (t
        (let* ((b (car binds))
               (lhs (if (pairp b) (car b) nil))
-              (uq-param? (and (pairp lhs) (stringp (car lhs)) (equal (car lhs) "unquote")
+              (uq-param? (and (equal mname "with-lit-sec-ca")
+                              (pairp lhs) (stringp (car lhs)) (equal (car lhs) "unquote")
                               (pairp (cdr lhs)) (null (cdr (cdr lhs))) (stringp (car (cdr lhs)))
                               (str-in-list? (car (cdr lhs)) params)))
               (nm (if (pairp b) (bind-name lhs) "_")))
-         (and (or (ends-with? nm "#") uq-param?) (macro-binds-hygienic? (cdr binds) params))))))
+         (and (or (ends-with? nm "#") uq-param?) (macro-binds-hygienic? (cdr binds) params mname))))))
 
   ;; True iff symbol s is a dynamic binder/macro/nonlocal/reader/eval form forbidden inside defmacro output.
   (def- macro-forbidden-sym? ((st str)) -> bool
@@ -299,13 +292,6 @@
                                "parse-lisp" "try-parse-lisp" "xa-std-parse-lisp" "read" "read-from-string"
                                "eval" "apply" "funcall" "unquote-splicing"))
         (disallowed-binder-head? st)))
-
-  ;; True iff AST e contains any macro-forbidden symbol atom anywhere (used inside (quote ...) of defmacro bodies).
-  (def- has-macro-forbidden-atom? ((e any)) -> bool
-    (cond
-      ((stringp e) (macro-forbidden-sym? e))
-      ((pairp e) (or (has-macro-forbidden-atom? (car e)) (has-macro-forbidden-atom? (cdr e))))
-      (t nil)))
 
   ;; True iff any local/param binder in def AST e shadows a reserved builtin/qualified name, struct accessor/ctor, or top-level def.
   (def- binder-shadows? ((nm str) (defs (map str any))) -> bool
@@ -356,29 +342,27 @@
 
   ;; True iff a defmacro body is a pure single (quasiquote <template>) using hygienic '#'-suffixed let/let*
   ;; and unquoting ONLY bare macro parameter symbols (no computed unquotes, no quote/unquote-splicing).
-  (def- macro-body-hygienic? ((e any) (params (list str))) -> bool
+  (def- macro-body-hygienic? (e (params (list str)) (mname str)) -> bool
     (if (not (pairp e))
       (not (and (stringp e) (macro-forbidden-sym? e)))
       (let ((hd (car e)) (tl (cdr e)))
         (cond
           ((and (stringp hd) (equal hd "quote")) nil)
           ((and (stringp hd) (equal hd "quasiquote"))
-           (and (pairp tl) (null (cdr tl)) (pairp (car tl)) (macro-body-hygienic? (car tl) params)))
+           (and (pairp tl) (null (cdr tl)) (pairp (car tl)) (macro-body-hygienic? (car tl) params mname)))
           ((and (stringp hd) (equal hd "unquote"))
            (and (pairp tl) (null (cdr tl)) (stringp (car tl)) (str-in-list? (car tl) params)))
           ((and (stringp hd) (or (equal hd "let") (equal hd "let*")) (pairp tl))
-           (and (macro-binds-hygienic? (car tl) params) (macro-body-list-hygienic? tl params)))
+           (and (macro-binds-hygienic? (car tl) params mname) (macro-body-list-hygienic? tl params mname)))
           ((and (stringp hd) (macro-forbidden-sym? hd)) nil)
-          (t (macro-body-list-hygienic? e params))))))
+          (t (macro-body-list-hygienic? e params mname))))))
 
-  (def- macro-body-list-hygienic? ((xs (list any)) (params (list str))) -> bool
-    (cond
-      ((null xs) t)
-      ((not (macro-body-hygienic? (car xs) params)) nil)
-      (t (macro-body-list-hygienic? (cdr xs) params))))
+  (def- macro-body-list-hygienic? (xs (params (list str)) (mname str)) -> bool
+    (cond ((null xs) t) ((not (macro-body-hygienic? (car xs) params mname)) nil)
+          (t (macro-body-list-hygienic? (cdr xs) params mname))))
 
   ;; True iff parsed AST e contains any forbidden module form: unapproved/unhygienic defmacro,
-  ;; (import macros ...), catch-return, or return-val.
+  ;; (import macros ...), catch-return, or return-val. Entries prefixed with "@" permit opaque-sanitized legacy macros.
   (def- ast-has-forbidden-mod-form? ((e any) (allowed-macros (list str))) -> bool
     (if (not (pairp e))
       nil
@@ -388,21 +372,38 @@
                 (or (equal (strip-mod-prefix hd (fx- (len hd) 1)) "catch-return")
                     (equal (strip-mod-prefix hd (fx- (len hd) 1)) "return-val"))) t)
           ((and (stringp hd) (equal (strip-mod-prefix hd (fx- (len hd) 1)) "defmacro"))
-           (not (and (pairp tl) (stringp (car tl)) (str-in-list? (car tl) allowed-macros)
-                     (pairp (cdr tl)) (pairp (cdr (cdr tl))) (null (cdr (cdr (cdr tl))))
-                     (let ((ps (macro-param-names (car (cdr tl)) nil))
-                           (mb (car (cdr (cdr tl)))))
-                       (and (car ps) (pairp mb) (stringp (car mb)) (equal (car mb) "quasiquote")
-                            (macro-body-hygienic? mb (cdr ps)))))))
+           (not (and (pairp tl) (stringp (car tl))
+                     (or (str-in-list? (cat "@" (car tl)) allowed-macros)
+                         (and (str-in-list? (car tl) allowed-macros)
+                              (pairp (cdr tl)) (pairp (cdr (cdr tl))) (null (cdr (cdr (cdr tl))))
+                              (let ((ps (macro-param-names (car (cdr tl)) nil)) (mb (car (cdr (cdr tl)))))
+                                (and (car ps) (pairp mb) (stringp (car mb)) (equal (car mb) "quasiquote")
+                                     (macro-body-hygienic? mb (cdr ps) (car tl)))))))))
           ((and (stringp hd) (equal hd "import") (pairp tl) (stringp (car tl))
                 (or (equal (car tl) "macros") (ends-with? (car tl) "/macros"))) t)
           (t (ast-list-has-forbidden-mod-form? e allowed-macros))))))
 
   (def- ast-list-has-forbidden-mod-form? ((xs (list any)) (allowed-macros (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((ast-has-forbidden-mod-form? (car xs) allowed-macros) t)
-      (t (ast-list-has-forbidden-mod-form? (cdr xs) allowed-macros))))
+    (cond ((null xs) nil) ((ast-has-forbidden-mod-form? (car xs) allowed-macros) t)
+          (t (ast-list-has-forbidden-mod-form? (cdr xs) allowed-macros))))
+
+  ;; Registers generated <v>, <v>-p, and <v>-<field> names for (data T v...) into defs,
+  ;; failing closed on reserved/duplicate names (exempting gif_decode's StepErr constructor).
+  (def- register-data-variants (vs (mod-name str) (defs (map str any))) -> (pair bool (map str any))
+    (if (not (pairp vs))
+      (cons t defs)
+      (let* ((v (car vs)) (nm (if (pairp v) (car v) v)) (vp (if (stringp nm) (cat nm "-p") ""))
+             (steperr? (and (equal mod-name "gif_decode") (equal nm "steperr"))))
+        (if (or (not (stringp nm)) (map-has defs nm) (map-has defs vp)
+                (and (reserved-binder-name? nm) (not steperr?)))
+          (cons nil (map))
+          (let ((rd (register-struct-fields nm (if (pairp v) (cdr v) nil) (map-put defs nm "#data-gen"))))
+            (if (car rd) (register-data-variants (cdr vs) mod-name (map-put (cdr rd) vp "#data-gen")) (cons nil (map))))))))
+
+  ;; True iff (import ...) uses strict qualified form (import <mod> :as <alias>).
+  (def- import-as-form? (tl) -> bool
+    (and (pairp tl) (stringp (car tl)) (pairp (cdr tl)) (equal (car (cdr tl)) ":as")
+         (pairp (cdr (cdr tl))) (stringp (car (cdr (cdr tl)))) (null (cdr (cdr (cdr tl))))))
 
   ;; Registers generated constructor/predicate/accessor names for (struct Name (field type) ...) into defs map.
   (def- register-struct-fields ((sname str) (fields (list any)) (defs (map str any))) -> (pair bool (map str any))
@@ -411,42 +412,52 @@
       (let* ((fl (car fields))
              (fn (cond ((and (pairp fl) (stringp (car fl))) (car fl)) ((stringp fl) fl) (t "")))
              (acc (cat sname (cat "-" fn))))
-        (if (or (fx= (len fn) 0) (map-has defs acc))
+        (if (or (fx= (len fn) 0) (map-has defs acc) (reserved-binder-name? acc))
           (cons nil (map))
           (register-struct-fields sname (cdr fields) (map-put defs acc "#struct-gen"))))))
 
-  ;; Indexes direct top-level (def|def-|defun|defun-local <name> ...) and (struct Name ...) generated names
-  ;; inside (module <mod-name> ...), failing closed on duplicate/reserved names or forbidden module forms.
+  ;; Indexes direct top-level (def|def-|defun|defun-local <name> ...), (struct Name ...), and (import <mod> :as <alias>)
+  ;; inside (module <mod-name> ...), failing closed on duplicate/reserved names, reserved data variants,
+  ;; unqualified/duplicate imports, unrecognized top-level forms, or forbidden module forms.
   (def- collect-mod-defs ((forms (list any)) (mod-name str) (allowed-macros (list str)) (defs (map str any)))
                          -> (pair bool (map str any))
     (if (null forms)
       (cons t defs)
       (let ((f (car forms)))
         (cond
-          ((ast-has-forbidden-mod-form? f allowed-macros) (cons nil (map)))
-          ((and (pairp f) (stringp (car f)) (equal (car f) "struct") (pairp (cdr f)) (stringp (car (cdr f))))
-           (let* ((sn (car (cdr f)))
-                  (mk (cat "make-" sn))
-                  (pr (cat sn "?")))
+          ((or (not (pairp f)) (not (stringp (car f))) (ast-has-forbidden-mod-form? f allowed-macros)) (cons nil (map)))
+          ((equal (car f) "import")
+           (if (import-as-form? (cdr f))
+             (let ((k (cat "#imp:" (nth 3 f))))
+               (if (map-has defs k)
+                 (cons nil (map))
+                 (collect-mod-defs (cdr forms) mod-name allowed-macros (map-put defs k (nth 1 f)))))
+             (cons nil (map))))
+          ((equal (car f) "data")
+           (let* ((hd (if (pairp (cdr f)) (car (cdr f)) nil))
+                  (tn (if (pairp hd) (car hd) hd)))
+             (if (or (not (stringp tn)) (map-has defs (cat tn "-p")))
+               (cons nil (map))
+               (let ((rd (register-data-variants (cdr (cdr f)) mod-name (map-put defs (cat tn "-p") "#data-gen"))))
+                 (if (car rd) (collect-mod-defs (cdr forms) mod-name allowed-macros (cdr rd)) (cons nil (map)))))))
+          ((or (equal (car f) "export") (equal (car f) "type") (equal (car f) "defmacro"))
+           (collect-mod-defs (cdr forms) mod-name allowed-macros defs))
+          ((and (equal (car f) "struct") (pairp (cdr f)) (stringp (car (cdr f))))
+           (let* ((sn (car (cdr f))) (mk (cat "make-" sn)) (pr (cat sn "-p")))
              (if (or (map-has defs mk) (map-has defs pr))
                (cons nil (map))
                (let ((rd (register-struct-fields sn (cdr (cdr f)) (map-put (map-put defs mk "#struct-gen") pr "#struct-gen"))))
                  (if (car rd) (collect-mod-defs (cdr forms) mod-name allowed-macros (cdr rd)) (cons nil (map)))))))
-          ((and (pairp f) (stringp (car f))
-                (str-in-list? (car f) (list "def" "def-" "defun" "defun-local"))
-                (pairp (cdr f)))
+          ((and (str-in-list? (car f) (list "def" "def-" "defun" "defun-local")) (pairp (cdr f)))
            (let* ((n0 (car (cdr f)))
-                  (nm (cond ((stringp n0) n0)
-                            ((and (pairp n0) (stringp (car n0))) (car n0))
-                            (t "")))
+                  (nm (cond ((stringp n0) n0) ((and (pairp n0) (stringp (car n0))) (car n0)) (t "")))
                   (wp-err? (and (equal mod-name "webp_pixels")
                                 (or (equal nm "err-trailer-core") (equal nm "err-pix-meta")
                                     (equal nm "err-u8-sentinel")))))
-             (if (or (fx= (len nm) 0) (map-has defs nm)
-                     (and (reserved-binder-name? nm) (not wp-err?)))
+             (if (or (fx= (len nm) 0) (map-has defs nm) (and (reserved-binder-name? nm) (not wp-err?)))
                (cons nil (map))
                (collect-mod-defs (cdr forms) mod-name allowed-macros (map-put defs nm f)))))
-          (t (collect-mod-defs (cdr forms) mod-name allowed-macros defs))))))
+          (t (cons nil (map)))))))
 
   ;; Single-pass O(|src|) module parser & hygiene checker: parses the single top-level (module <name> ...)
   ;; form, verifies balanced parens with no trailing garbage, checks module hygiene, and returns (ok . def-map).
@@ -547,10 +558,12 @@
            (and (fx= (len tl) 2) (equal (nth 0 tl) "0")))
           (t nil)))))
 
-  ;; Collects variable names bound by a match pattern into acc (skipping constructor heads and "_").
+  ;; Collects variable names bound by a match pattern into acc (skipping constructor heads and "_", catching :kw puns).
   (def collect-pat-vars ((pat any) (acc (list str))) -> (list str)
     (cond
       ((and (stringp pat) (not (equal pat "_"))) (cons pat acc))
+      ((and (pairp pat) (stringp (car pat)) (fx> (len (car pat)) 1) (fx= (byte (car pat) 0) 58))
+       (collect-pat-list (cdr pat) (cons (sub (car pat) 1 (len (car pat))) acc)))
       ((pairp pat) (collect-pat-list (cdr pat) acc))
       (t acc)))
 
@@ -762,29 +775,6 @@
   (def live-var-in-expr? ((e any) (vname str)) -> bool
     (has (collect-live-vars-expr (fold-const-ast e) (map)) vname))
 
-  ;; Checks whether any operand before a constant short-circuiting operand contains a live call to callee (folded AST).
-  (def- live-call-short-circuit? ((xs (list any)) (dead-sym sym) (callee str)) -> bool
-    (cond
-      ((null xs) nil)
-      ((eq (folded-truth (car xs)) dead-sym) nil)
-      ((live-call-in-expr-go? (car xs) callee) t)
-      (t (live-call-short-circuit? (cdr xs) dead-sym callee))))
-
-  ;; Checks cond clauses in order, skipping constant-false clauses and stopping after constant-true (folded AST).
-  (def- live-call-in-cond? ((clauses (list any)) (callee str)) -> bool
-    (if (null clauses)
-      nil
-      (let* ((cl (car clauses))
-             (test (if (pairp cl) (car cl) nil))
-             (body (if (pairp cl) (cdr cl) nil))
-             (ct (folded-truth test)))
-        (cond
-          ((eq ct 'false) (or (live-call-in-expr-go? test callee) (live-call-in-cond? (cdr clauses) callee)))
-          ((eq ct 'true) (or (live-call-in-expr-go? test callee) (live-call-in-seq? body callee)))
-          (t (or (live-call-in-expr-go? test callee)
-                 (live-call-in-seq? body callee)
-                 (live-call-in-cond? (cdr clauses) callee)))))))
-
   ;; Single-pass bottom-up O(|AST|) check for Rule 2 (live non-discarded value): returns (found? . live-vars-map).
   (def- lc-walk-list ((xs (list any)) (callee str) (acc (map str bool))) -> (pair bool (map str bool))
     (if (null xs)
@@ -887,34 +877,6 @@
   ;; Checks Rule 2 (live non-discarded value): callee is called in a live reachable expression position in O(|AST|).
   (def live-call-in-expr? ((e any) (callee str)) -> bool
     (car (lc-walk (fold-const-ast e) callee (map))))
-
-  ;; Compatibility wrappers for folded-AST callers.
-  (def- live-call-in-expr-go? ((e any) (callee str)) -> bool
-    (car (lc-walk e callee (map))))
-
-  ;; Checks whether the final expression of a sequence contains a live call to callee.
-  (def- live-call-in-seq? ((xs (list any)) (callee str)) -> bool
-    (cond
-      ((null xs) nil)
-      ((null (cdr xs)) (live-call-in-expr-go? (car xs) callee))
-      (t (live-call-in-seq? (cdr xs) callee))))
-
-  ;; Checks whether any element in an argument list contains a live call to callee.
-  (def- live-call-in-list? ((xs (list any)) (callee str)) -> bool
-    (cond
-      ((null xs) nil)
-      ((live-call-in-expr-go? (car xs) callee) t)
-      (t (live-call-in-list? (cdr xs) callee))))
-
-  ;; Checks whether any non-discarded binding in binds calls callee using precomputed O(V+E) flags.
-  (def- live-call-in-binds-flags? ((binds (list any)) (flags (list bool)) (callee str)) -> bool
-    (if (or (null binds) (null flags))
-      nil
-      (let* ((b (car binds))
-             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
-        (if (and (car flags) (live-call-in-expr? rhs callee))
-          t
-          (live-call-in-binds-flags? (cdr binds) (cdr flags) callee)))))
 
   ;; Sums live calls across reachable cond clauses (skips constant-false clauses, stops after constant-true).
   (def- count-live-calls-in-cond ((clauses (list any)) (callee str) (acc i64)) -> i64
@@ -1271,16 +1233,13 @@
           t
           (binds-shadow-prot? (cdr binds) prot)))))
 
-  ;; True iff match pattern pat introduces any variable in prot.
-  (def pat-shadows-prot? ((pat any) (prot (list str))) -> bool
-    (cond
-      ((and (stringp pat) (not (equal pat "_"))) (str-in-list? pat prot))
-      ((pairp pat) (pat-list-shadows-prot? (cdr pat) prot))
-      (t nil)))
+  ;; True iff any variable in xs belongs to prot.
+  (def- any-in-prot? ((xs (list str)) (prot (list str))) -> bool
+    (cond ((null xs) nil) ((str-in-list? (car xs) prot) t) (t (any-in-prot? (cdr xs) prot))))
 
-  ;; List helper for pat-shadows-prot?.
-  (def- pat-list-shadows-prot? ((ps (list any)) (prot (list str))) -> bool
-    (cond ((null ps) nil) ((pat-shadows-prot? (car ps) prot) t) (t (pat-list-shadows-prot? (cdr ps) prot))))
+  ;; True iff match pattern pat introduces any variable in prot (including :kw record puns).
+  (def pat-shadows-prot? ((pat any) (prot (list str))) -> bool
+    (any-in-prot? (collect-pat-vars pat nil) prot))
 
   ;; True iff AST e contains exact S-expression pat in a live non-discarded position with none of prot shadowed.
   (def live-exact-unshadowed? ((e any) (pat any) (prot (list str))) -> bool
@@ -1569,45 +1528,48 @@
 
   ;; Universal post-provenance guard dominance: every reachable branch must return Err or pass the exact pat -> Err guard.
   (def- exact-guard-dom? ((e any) (pat any) (prot (list str)) (req-err sym)) -> bool
-    (cond
-      ((err-expr? e) t)
-      ((not (pairp e)) nil)
-      (t (let ((hd (car e)) (tl (cdr e)))
-           (cond
-             ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
-              (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
-                (cond
-                  ((and (eq req-err 'neg-then)
-                        (or (and (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br)))
-                            (and (equal test pat) (not (err-expr? t-br)) (err-expr? e-br)))) t)
-                  ((and (eq req-err 'then)
-                        (or (and (equal test pat) (err-expr? t-br) (not (err-expr? e-br)))
-                            (and (equal test (list "not" pat)) (not (err-expr? t-br)) (err-expr? e-br)))) t)
-                  (t (let* ((ct (const-truth test))
-                            (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
-                            (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
-                            (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
-                            (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
-                       (and ok1 ok2 (or w1 w2)))))))
-             ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
-             ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
-              (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
-             ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
-             (t nil))))))
+    (if (not (pairp e))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+           (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
+             (cond
+               ((and (eq req-err 'neg-then)
+                     (or (and (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br)))
+                         (and (equal test pat) (not (err-expr? t-br)) (err-expr? e-br)))) t)
+               ((and (eq req-err 'then)
+                     (or (and (equal test pat) (err-expr? t-br) (not (err-expr? e-br)))
+                         (and (equal test (list "not" pat)) (not (err-expr? t-br)) (err-expr? e-br)))) t)
+               (t (let* ((ct (const-truth test))
+                         (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
+                         (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
+                         (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
+                         (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
+                    (and ok1 ok2 (or w1 w2)))))))
+          ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
+          ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+           (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
+          ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
+          (t nil)))))
 
   ;; Universal cond helper for exact-guard-dom?.
   (def- exact-guard-dom-cond? ((clauses (list any)) (pat any) (prot (list str)) (req-err sym) (seen bool)) -> bool
     (if (null clauses)
       seen
-      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+      (let* ((cl (car clauses)) (rest (cdr clauses)) (test (if (pairp cl) (car cl) nil))
              (body (if (pairp cl) (cdr cl) nil)) (last-b (last-elem body)) (ct (const-truth test)))
         (cond
-          ((eq ct 'false) (exact-guard-dom-cond? (cdr clauses) pat prot req-err seen))
-          ((and (eq req-err 'neg-then) (equal test (list "not" pat)) (err-expr? last-b)) t)
-          ((and (eq req-err 'then) (equal test pat) (err-expr? last-b)) t)
+          ((eq ct 'false) (exact-guard-dom-cond? rest pat prot req-err seen))
+          ((and (eq req-err 'neg-then)
+                (or (and (equal test (list "not" pat)) (err-expr? last-b) (not (null rest)))
+                    (and (equal test pat) (not (err-expr? last-b)) (cond-all-reject? rest)))) t)
+          ((and (eq req-err 'then)
+                (or (and (equal test pat) (err-expr? last-b) (not (null rest)))
+                    (and (equal test (list "not" pat)) (not (err-expr? last-b)) (cond-all-reject? rest)))) t)
           ((eq ct 'true) (let ((w (exact-guard-dom? last-b pat prot req-err))) (and (or (err-expr? last-b) w) (or seen w))))
           (t (let ((w (exact-guard-dom? last-b pat prot req-err)))
-               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? (cdr clauses) pat prot req-err (or seen w)))))))))
+               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? rest pat prot req-err (or seen w)))))))))
 
   ;; True iff exact predicate guard pat holds (with req-err polarity) after every (var rhs) in prov is bound verbatim
   ;; in enclosing let* without shadowing any variable in prot (verified prov vars are added to prot).
