@@ -1151,6 +1151,8 @@
                       (fx= (car prev-ins) 35) (fx= (xav-i1 prev-ins) (xav-i2 ins)) (fx= (xav-i2 prev-ins) 8)
                       (xav-amir-hdr-has-p prev-aux (xav-i2 ins)))
                  (fxor fx0 (xav-bitm (xav-i1 ins))))
+                ((and (fx= op 70) (xav-amir-efx-hit-p fpm cd (xav-i2 ins)))
+                 (fxor fx0 (xav-bitm (xav-i1 ins))))
                 (t fx0))))
     (fxor (xav-amir-pack-aux h1 fx1 u1) (fxshl (xav-amir-step-dec ins aux vk nfx notw) 48))))
 
@@ -2142,6 +2144,11 @@
          (if (or (xav-amir-adr-reg-p 0 amask aux fpm cd) (xav-amir-adr-reg-p r amask aux fpm cd))
            (values (xav-vk-set (xav-vk-set vk 0 2) 2 2) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm))))
+      ;; mov-rgs (70 dst off): MIR-verified incoming fixnum TC extra-arg `gs:[512+8*k]` loads as tagged fixnum (1) + nfx=0.
+      ((70)
+       (if (xav-amir-efx-hit-p fpm cd (xav-i2 ins))
+         (values (xav-vk-set vk (xav-i1 ins) 1) rslots (xav-nfx-clr nfx (xav-i1 ins)))
+         (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))
       (else
        (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls fpm)))))
 
