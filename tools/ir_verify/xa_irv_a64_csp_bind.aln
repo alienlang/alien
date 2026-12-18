@@ -1975,7 +1975,7 @@
                     (if (and (fx= fp0 0) (fx= fp1 0) (fx= fph 0))
                       (let ((gn18 (if (fx= (fxand tco 1024) 0) gn8 (fxor gn8 1099511627776)))
                             (meta1 (if (fx= (fxand tco 1023) 0) meta0 (fxor meta0 (fxshl (fxand tco 1023) 10)))))
-                        (vec gn18 g08 g18 f00 f10 meta1 ek1 tcr0 (at acc 8) (at acc 9)))
+                        (xav-a64-sa-acc-keep-rno (vec gn18 g08 g18 f00 f10 meta1 ek1 tcr0 (at acc 8) (at acc 9)) acc))
                       (bind (gn9 f01 f11) (xav-a64-sa-acc-fp 0 (fxand fp0 4095) gn8 f00 f10)
                         (bind (gn10 f02 f12) (xav-a64-sa-acc-fp 1 (fxand (fxshr fp0 12) 4095) gn9 f01 f11)
                           (bind (gn11 f03 f13) (xav-a64-sa-acc-fp 2 (fxand (fxshr fp0 24) 4095) gn10 f02 f12)
@@ -1995,7 +1995,7 @@
                                              (meta1 (fxor meta0
                                                       (fxor (fxshl (fxand tco 1023) 10)
                                                         (fxor (fxshl fhi-pt 20) (fxshl fhi-m 30))))))
-                                        (vec gn18 g08 g18 f08 f18 meta1 ek1 tcr0 (at acc 8) (at acc 9))))))))))))))))))))))
+                                        (xav-a64-sa-acc-keep-rno (vec gn18 g08 g18 f08 f18 meta1 ek1 tcr0 (at acc 8) (at acc 9)) acc)))))))))))))))))))))
 
 ;; Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
 ;; `clo-gen`/`clo-stin`/`clo-cs`).
@@ -2026,7 +2026,10 @@
                (values nil ind-sv 0)
                (values nil nil (xav-a64-rt-sa-pass-mask tg)))
              (values t (get-or sums tg nil) 0))
-           (values nil ind-sv 0))))
+           (let* ((am (if (and (vecp imap) (fx> idx 0)) (xav-env-a-clo-use imap (fx- idx 1) 32 10 t) 255))
+                  (cs1 (fxand cs (fxor am 768))))
+             (values nil (vec clo-gen 0 0 0 0 cs1 -281474976710657
+                              (if (fx= (fxand cs1 512) 0) 0 8589934591) 561850441793536 clo-cs) 0)))))
       ((xav-str-starts-with-p tgt "rt_") (values nil nil (xav-a64-rt-sa-pass-mask tgt)))
       (t (values t (get-or sums tgt nil) 0)))))
 
@@ -2311,7 +2314,7 @@
         (let ((cl (xav-a64-blk-reg-src (at ctx 3) (fx- idx 1) 0 256 t)))
           (if (and (stringp cl) (has (at ctx 2) cl))
             (let* ((sv (get-or (at (at ctx 9) 0) cl nil))
-                   (sm (if (null sv) 0 (fxand (at sv 5) 1023))))
+                   (sm (if (null sv) 0 (fxor (fxand (at sv 5) 1023) (xav-a64-sa-oc-ataken-stin sv)))))
               (put nconsts1 0 (fx- -281474976711000 sm)))
             nconsts1)))
        ((and (stringp (xav-i1 ins)) (not (fx= (fxand csa 2199023255552) 0)))
@@ -2375,7 +2378,8 @@
               (ok (and (pairp ls) (xav-list-fold (lambda ((a bool) (f str)) -> bool (or a (has fe f))) nil ls))))
          (if (not ok) nconsts1
            (let ((sm (xav-list-fold (lambda ((m i64) (f str)) -> i64
-                                      (let ((sv (get-or sums f nil))) (if (null sv) m (fxor m (fxand (at sv 5) 1023)))))
+                                      (let ((sv (get-or sums f nil)))
+                                        (if (null sv) m (fxor m (fxor (fxand (at sv 5) 1023) (xav-a64-sa-oc-ataken-stin sv))))))
                        0 ls)))
              (put nconsts1 (xav-i1 ins) (fx- -281474976711000 sm)))))
        nconsts1))
@@ -2621,11 +2625,12 @@
            (s5 (if (has s4 395)
                  (let ((sh (fxand (get s4 395) (fxxor (xav-bit r) 8589934591))))
                    (if (fx= sh 0) (del s4 395) (put s4 395 sh)))
-                 s4)))
-      (if (fx= (map-len s5) 0) nil s5))))
+                 s4))
+           (s6 (xav-a64-sa-ic-del s5 r)))
+      (if (fx= (map-len s6) 0) nil s6))))
 
 ;; Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
-;; and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
+;; and fully overwritten shifted/ic-slot keys (`7000..8999`, never cleared on `drop-all` or partial overlap).
 (def xav-a64-spoff-inval-slot (so (lo i64) (hi i64) (drop-all bool))
   (if (null so)
     nil
@@ -2639,6 +2644,9 @@
                              (del m k))
                             ((and (not drop-all) (fx>= k 7000) (fx< k 8000)
                                   (fx<= lo (fx- k 8000)) (fx>= hi (fx- k 7992)))
+                             (del m k))
+                            ((and (not drop-all) (fx>= k 8000) (fx< k 9000)
+                                  (fx<= lo (fx- k 9000)) (fx>= hi (fx- k 8992)))
                              (del m k))
                             ((and (fx>= k 100) (fx< k 210) (fx< v 0)
                                   (or drop-all (and (fx< v hi) (fx> (fx+ v 8) lo))))
@@ -2655,7 +2663,7 @@
       (xav-a64-spoff-del-mask (xav-a64-spoff-del so r) (fxand wm (fx- wm 1))))))
 
 ;; Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
-;; bit-OR on `395`, and union on `7000..7999` shifted frame slots.
+;; bit-OR on `395`/`396`, and union on `7000..8999` shifted/ic frame slots.
 (def xav-a64-spoff-join (a b)
   (if (eq a b)
     a
@@ -2663,7 +2671,7 @@
            (m0 (if (or (null a) (null b))
                  (map)
                  (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
-                             (if (or (fx= k 395) (and (fx>= k 7000) (fx< k 8000)) (not (has b k)))
+                             (if (or (fx= k 395) (fx= k 396) (and (fx>= k 7000) (fx< k 9000)) (not (has b k)))
                                acc
                                (let ((vb (get b k)))
                                  (cond
@@ -2680,7 +2688,8 @@
            (m2 (if (or (null b) (fx= (fxand sh 4294967296) 0)) m1
                  (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
                              (if (and (fx>= k 7000) (fx< k 8000)) (put acc k v) acc)) m1 b)))
-           (m (if (fx= sh 0) m2 (put m2 395 sh))))
+           (m3 (if (fx= sh 0) m2 (put m2 395 sh)))
+           (m (xav-a64-sa-ic-join a b m3)))
       (if (fx= (map-len m) 0) nil m))))
 
 ;; Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
@@ -2867,7 +2876,7 @@
 
 ;; Evaluate a precomputed 6-element summary `sv` at a call site with caller's 10-bit `sa` input mask `in10` in O(1),
 ;; returning packed 41-bit `(g-ret-8 | (f-ret-32 << 8) | (tc-out << 40))`.
-(def- xav-a64-sa-eval-sum ((sv vec) (in10 i64)) -> i64
+(def xav-a64-sa-eval-sum ((sv vec) (in10 i64)) -> i64
   (let ((gen (at sv 0)))
     (if (fx= in10 0)
       gen

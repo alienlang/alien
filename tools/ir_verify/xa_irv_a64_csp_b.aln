@@ -267,37 +267,29 @@
              ((and (fx= e (fx+ s 1)) (eq (car (at v s)) 'lbl) (has bstart e)) (get bstart e))
              ((vecp tw) (at tw 0))
              (t -1))))
-    (xav-list-fold
-      (lambda (acc p) -> any
-        (let ((o (get-or outs p nil)))
-          (if (null o)
-            acc
-            (let* ((o1 (xav-a64-csp-edge-refine o v cfg p b ax bid))
-                   (ps (at (at cfg 0) p)) (pe (at (at cfg 1) p))
-                   (dup-lbl (and (has bstart s) (not (has bstart ps)) (fx= pe s) (fx= pe (fx+ ps 1)) (eq (car (at v ps)) 'lbl)))
-                   (ch (if (and (fx>= bid 0) (not dup-lbl)) (xav-a64-csp-edge-ren ax (xav-a64-csp-edge-owner cfg ov p 4) bid tw) nil))
-                   (r0 (if (pairp ch) (xav-a64-csp-bad-sel-clob o1 (xav-a64-csp-rename-chain o1 ch (at ax 8)) v cfg p ch (at ax 8)) o1))
-                   (r (if (fx>= bid 0) (xav-a64-csp-edge-mov-sync r0 v cfg p (at ax 8)) r0)))
-              (if (null acc) r (xav-a64-csp-st-join acc r (at ax 8)))))))
-      (if (fx= b 0)
-        (let ((s0 (xav-a64-csp-rename (xav-a64-csp-st-entry) (at ax 1) (at ax 8))))
-          (put s0 64 (xav-list-fold (lambda ((m map) kt) -> map (put m (car kt) (cdr kt))) (at s0 64) (at ax 7))))
-        nil)
-      (at (at cfg 4) b))))
-
-;; AIR owner of the edge leaving machine block `p`: the owner of its last instruction with one, else (a block of prologue
-;; code only, such as a shrink-wrap bridge pushing the frame) the edge owner of its single predecessor (`k` such steps at
-;; most), else nil (the prologue).
-(def- xav-a64-csp-edge-owner ((cfg vec) (ov vec) (p i64) (k i64)) -> any
-  (let ((o (xav-a64-csp-last-owner ov (fx- (at (at cfg 1) p) 1) (at (at cfg 0) p)))
-        (ps (at (at cfg 4) p)))
-    (cond
-      ((vecp o) o)
-      ((and (fx> k 0) (pairp ps) (null (cdr ps))) (xav-a64-csp-edge-owner cfg ov (car ps) (fx- k 1)))
-      (t nil))))
+    (car
+      (xav-list-fold
+        (lambda (am p)
+          (let ((acc (car am)) (memo (cdr am)) (o (get-or outs p nil)))
+            (if (null o)
+              am
+              (let* ((o1 (xav-a64-csp-edge-refine o v cfg p b ax bid))
+                     (ps (at (at cfg 0) p)) (pe (at (at cfg 1) p))
+                     (dup-lbl (and (has bstart s) (not (has bstart ps)) (fx= pe s) (fx= pe (fx+ ps 1)) (eq (car (at v ps)) 'lbl))))
+                (bind (ch m1) (if (and (fx>= bid 0) (not dup-lbl)) (xav-a64-csp-edge-ch-m cfg ov ax p bid tw 4 memo) (values nil memo))
+                  (let* ((r0 (if (pairp ch) (xav-a64-csp-bad-sel-clob o1 (xav-a64-csp-rename-chain o1 ch (at ax 8)) v cfg p ch (at ax 8)) o1))
+                         (r (if (fx>= bid 0) (xav-a64-csp-edge-mov-sync r0 v cfg p (at ax 8)) r0)))
+                    (cons (if (null acc) r (xav-a64-csp-st-join acc r (at ax 8))) m1)))))))
+        (cons
+          (if (fx= b 0)
+            (let ((s0 (xav-a64-csp-rename (xav-a64-csp-st-entry) (at ax 1) (at ax 8))))
+              (put s0 64 (xav-list-fold (lambda ((m map) kt) -> map (put m (car kt) (cdr kt))) (at s0 64) (at ax 7))))
+            nil)
+          (map))
+        (at (at cfg 4) b)))))
 
 ;; The owner of the last instruction of ov[s, j] with an AIR owner, or nil.
-(def- xav-a64-csp-last-owner ((ov vec) (j i64) (s i64)) -> any
+(def xav-a64-csp-last-owner ((ov vec) (j i64) (s i64)) -> (? vec)
   (cond ((fx< j s) nil) ((vecp (at ov j)) (at ov j)) (t (xav-a64-csp-last-owner ov (fx- j 1) s))))
 
 ;; Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
