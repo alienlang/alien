@@ -639,7 +639,7 @@
         (xa-be-x64-fn-uses-tmp-p blks (fx+ i 1) n valtbl nojt)))))
 
 ;; Single-pass scan for (cons max-stage flags) over a block's instructions;
-;; flags bits: 1=has-call, 2=has-alloca, 4=has-fp-get, 8=has-switch.
+;; flags bits: 1=call, 2=alloca, 4=fp.get, 8=switch, 16=direct-tailcall, 32=ctz, 64=store, 128=dt-unsafe, 256=eh, 512=lh.
 (def- xa-be-x64-scan-blk-frame (insts i n mx fl)
   (if (fx>= i n)
     (cons mx fl)
@@ -648,7 +648,7 @@
            (op (cond ((stringp op0) op0) ((symbolp op0) (symbol-to-string op0)) (t (str op0))))
            (c0 (if (fx> (len op) 0) (at op 0) 0)))
       (cond
-        ((fx= c0 108) ;; 'l': hottest (85%+ of AIR-L ops): l.alloc, l.alloc.fill, l.alloca, l.store.wb, l.memset, l.fp.get
+        ((fx= c0 108) ;; 'l': hottest (85%+ of AIR-L ops): l.alloc*, l.alloca, l.store*, l.ctz, l.memset, l.fp.get
          (let ((c2 (if (fx> (len op) 2) (at op 2) 0)))
            (cond
              ((fx= c2 97) ;; l.a*
@@ -658,7 +658,12 @@
                 ((equal op "l.alloc") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
                 ((equal op "l.alloca") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 2)))
                 (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
-             ((and (fx= c2 115) (equal op "l.store.wb")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
+             ((fx= c2 115) ;; l.s*
+              (cond
+                ((equal op "l.store") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 64)))
+                ((equal op "l.store.wb") (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
+                (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
+             ((and (fx= c2 99) (equal op "l.ctz")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 32)))
              ((and (fx= c2 109) (equal op "l.memset")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
              ((and (fx= c2 102) (equal op "l.fp.get")) (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 4)))
              (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl)))))
@@ -675,31 +680,37 @@
                             0)))
                        (t 0))))
            (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx need) (fxor fl 1))))
-        ((fx= c0 104) ;; 'h': h.mv.call, h.arena.*, h.catch.enter, h.clo.new
+        ((fx= c0 104) ;; 'h': h.mv.call, h.arena.*, h.catch.*, h.case, h.clo.new
          (cond
            ((equal op "h.mv.call")
             (let ((need (xa-be-x64-max2 0 (fx- (xa-list-len (xa-air-inst-args ins)) 1))))
               (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx need) (fxor fl 1))))
            ((equal op "h.arena.exit")
             (let ((need (if (fx> (xa-list-len (xa-air-inst-dsts ins)) 1) (xa-list-len (xa-air-inst-args ins)) 0)))
-              (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx need) (fxor fl 1))))
+              (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx need) (fxor fl 129))))
            ((equal op "h.clo.new")
             (let ((na (xa-list-len (xa-air-inst-args ins))))
               (if (fx> na 1)
                 (xa-be-x64-scan-blk-frame insts (fx+ i 1) n (xa-be-x64-max2 mx na) (fxor fl 1))
                 (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
            ((or (equal op "h.arena.enter") (equal op "h.catch.enter"))
-            (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 1)))
+            (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 129)))
+           ((or (equal op "h.catch.exit") (equal op "h.case"))
+            (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx (fxor fl 128)))
            (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))
         (t (xa-be-x64-scan-blk-frame insts (fx+ i 1) n mx fl))))))
 
-;; Single-pass function scan returning (cons max-stage flags) with bits 1=call, 2=alloca, 4=fp.get, 8=switch.
+;; Single-pass function scan returning (cons max-stage flags) with bits 1..512.
 (def xa-be-x64-scan-fn-frame (blks i n mx fl)
   (if (fx>= i n)
     (cons mx fl)
     (let* ((blk (xa-air-v-blk-at blks i))
+           (battrs (xa-air-blk-attrs blk))
+           (fl0 (if (null battrs) fl
+                  (let ((fa (if (xa-air-v-has-attr-p battrs "handler") (fxor fl 384) fl)))
+                    (if (and (fx> i 0) (xa-air-v-has-attr-p battrs "loop-header")) (fxor fa 512) fa))))
            (insts (xa-air-blk-insts blk))
-           (r1 (xa-be-x64-scan-blk-frame insts 0 (xa-air-v-ninsts insts) mx fl))
+           (r1 (xa-be-x64-scan-blk-frame insts 0 (xa-air-v-ninsts insts) mx fl0))
            (mx1 (car r1))
            (fl1 (cdr r1))
            (term (xa-air-blk-term blk)))

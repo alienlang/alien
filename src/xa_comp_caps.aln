@@ -113,15 +113,17 @@
 ;; Allocates an empty 13-slot capability scan state seeded with initial capability mask `caps0`.
 (def- xa-fncap-st-new (caps0) (list caps0 nil nil nil nil nil nil nil nil nil 0 nil nil))
 
-;; Sets a required capability's bit in slot 0 of the capability scan state.
+;; Sets a required capability's bit in slot 0 of the capability scan state (and `hasu` bit 32 on `!trace`).
 (def- xa-fncap-st-cap (st rc)
   (if (null rc)
     st
-    (let ((cm (xa-cap-one-mask rc))
-          (oldm (nth 0 st)))
-      (if (equal (fxand oldm cm) cm)
+    (let* ((cm (xa-cap-one-mask rc))
+           (oldm (nth 0 st))
+           (oldu (nth 10 st))
+           (nu (if (fx= (fxand cm 1024) 0) oldu (fxor oldu 32))))
+      (if (and (equal (fxand oldm cm) cm) (fx= oldu nu))
         st
-        (list (fxor oldm cm) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) (nth 9 st) (nth 10 st) (nth 11 st) (nth 12 st))))))
+        (list (fxor oldm cm) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) (nth 9 st) nu (nth 11 st) (nth 12 st))))))
 
 ;; Bitwise-ORs a capability bitmask directly into slot 0 of the capability scan state.
 (def- xa-fncap-st-mask (st mask)
@@ -170,11 +172,13 @@
     ((and (or (null a) (eq a 'tracked)) (or (null b) (eq b 'tracked))) 'tracked)
     (t t)))
 
-;; Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, and `escbis`).
+;; Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, `escbis`, and `hasu` bit 32 on `!trace`).
 (def- xa-fncap-st-escbi (st nm rc)
-  (let* ((nc (fxor (nth 0 st) (xa-cap-one-mask rc)))
-         (nb (xa-fncap-add-cap nm (nth 9 st))))
-    (list nc (nth 1 st) (nth 2 st) (nth 3 st) t (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) nb (nth 10 st) (nth 11 st) (nth 12 st))))
+  (let* ((cm (xa-cap-one-mask rc))
+         (nc (fxor (nth 0 st) cm))
+         (nb (xa-fncap-add-cap nm (nth 9 st)))
+         (nu (if (fx= (fxand cm 1024) 0) (nth 10 st) (fxor (nth 10 st) 32))))
+    (list nc (nth 1 st) (nth 2 st) (nth 3 st) t (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) nb nu (nth 11 st) (nth 12 st))))
 
 ;; Records an effect-carrying parameter or binding escaping as a first-class value: same bookkeeping as
 ;; `xa-fncap-st-escbi`, but tagged so the `!dyn` diagnostic does not call it an effectful builtin.
@@ -634,7 +638,7 @@
               (error (cat "Capability error: " (cat tn " cannot be used as first-class value (worker purity requires direct call)"))))
              ((equal thk 2) (error "Capability error: indirect pmap call cannot verify worker purity"))
              ((or (not (null thk)) (null (xa-builtin-info tn)))
-              (cons (xa-fncap-st-pmaplam st bnd (list (list 'funcall nil))) sr))
+              (cons (xa-fncap-st-pmaplam (xa-fncap-mark-otel-name st tn) bnd (list (list 'funcall nil))) sr))
              (t (cons st sr)))))))
     ((and (symbolp targ) (not (null (xa-fncap-bnd-peff (str targ) bnd))))
      (let ((pe (xa-fncap-bnd-peff (str targ) bnd)))
@@ -718,7 +722,7 @@
                     ((or (equal thk 4) (equal thk 5) (equal thk 6) (equal thk 7))
                      (error (cat "Capability error: " (cat tn " cannot be used as first-class value (worker purity requires direct call)"))))
                     ((or (not (null thk)) (null (xa-builtin-info tn)))
-                     (xa-fncap-scan-loop sr funs (xa-fncap-st-ind st0) effctx))
+                     (xa-fncap-scan-loop sr funs (xa-fncap-st-ind (xa-fncap-mark-otel-name st0 tn)) effctx))
                     (t (xa-fncap-scan-loop sr funs st0 effctx)))))))
            ((xa-fncap-is-inline-lam-p targ)
             (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
@@ -938,6 +942,13 @@
     (let ((x (car xs)))
       (xa-fncap-push-exprs bnd (if (or (pairp x) (symbolp x)) (cons (cons x bnd) acc) acc) (cdr xs)))))
 
+;; Sets `hasu` bit 32 when `nm` begins with `"otel-"` (covers pure `otel-enabled-p` and `otel-kv-*` in O(1);
+;; capability-bearing OTel forms already set bit 32 via `xa-fncap-st-cap` / `xa-fncap-st-escbi`).
+(def- xa-fncap-mark-otel-name (st nm)
+  (if (and (fx>= (len nm) 11) (fx= (at nm 0) 111) (fx= (at nm 4) 45) (string-eq-at nm 0 "otel-"))
+    (xa-fncap-st-uniq-bit st 32)
+    st))
+
 ;; Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`.
 (def- xa-fncap-mark-uq-name (st nm effctx)
   (let ((idx (xa-nth-safe 6 effctx)))
@@ -1065,8 +1076,10 @@
                                          (null (cdr args)) (symbolp (car args)) (xa-sb-has-p " ?has_eff_bnd" bnd)
                                          (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
                                   rem
-                                  s1)))
-                       (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st (xa-op-call-required-cap hn args)) effctx))))))))))))))
+                                  s1))
+                            (rc (xa-op-call-required-cap hn args))
+                            (st1 (if (null rc) (xa-fncap-mark-otel-name st bn) (xa-fncap-st-cap st rc))))
+                       (xa-fncap-scan-loop s2 funs st1 effctx))))))))))))))
 
 ;; Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 (def- xa-fncap-sym-in-list-p (nm syms)
@@ -1355,7 +1368,7 @@
                   (cond
                     ((not (null rc)) (xa-fncap-scan-loop rem funs (xa-fncap-st-escbi st0 nm rc) effctx))
                     ((xa-sb-has-p nm funs) (xa-fncap-scan-loop rem funs (xa-fncap-st-escfn st0 nm) effctx))
-                    (t (xa-fncap-scan-loop rem funs st0 effctx))))))
+                    (t (xa-fncap-scan-loop rem funs (xa-fncap-mark-otel-name st0 nm) effctx))))))
              ((null (xa-sb-has-p " ?has_eff_bnd" bnd)) (xa-fncap-scan-loop rem funs st effctx))
              (t
               (let ((bv (cdr bh)))
@@ -1427,6 +1440,12 @@
                     (xa-fncap-scan-loop (xa-fncap-push-case-ret (cdr args) bnd s1 effctx) funs st effctx))))
                (if (xa-fncap-scan-loop (xa-fncap-push-if-ret args bnd rem effctx) funs st effctx))
                ((and progn catch-return) (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs st effctx))
+               (or (xa-fncap-scan-loop (xa-fncap-push-exprs bnd rem args) funs st effctx))
+               (return-val
+                (xa-fncap-scan-loop (xa-fncap-push-exprs (xa-fncap-noret bnd effctx) rem args) funs st effctx))
+               (values (xa-fncap-scan-loop (xa-fncap-push-values args bnd rem effctx) funs st effctx))
+               (with-arena
+                (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs (xa-fncap-st-uniq st) effctx))
                (otel-with-sync-op
                 (if (and (null (xa-sb-has-p "otel-with-sync-op" bnd)) (pairp args) (pairp (car args)))
                   (let* ((bs (car args))
@@ -1436,12 +1455,6 @@
                                    (xa-fncap-push-seq nbnd rem (cdr args) effctx))))
                     (xa-fncap-scan-loop s1 funs (xa-fncap-st-cap st "trace+io") effctx))
                   (xa-fncap-scan-call "otel-with-sync-op" args bnd rem funs st effctx)))
-               (or (xa-fncap-scan-loop (xa-fncap-push-exprs bnd rem args) funs st effctx))
-               (return-val
-                (xa-fncap-scan-loop (xa-fncap-push-exprs (xa-fncap-noret bnd effctx) rem args) funs st effctx))
-               (values (xa-fncap-scan-loop (xa-fncap-push-values args bnd rem effctx) funs st effctx))
-               (with-arena
-                (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs (xa-fncap-st-uniq st) effctx))
                (else
                 (let ((hn (str hd)))
                   (if (and (fx> (len hn) 0) (fx= (at hn 0) 95))
