@@ -2299,7 +2299,7 @@
         ((and (equal op "l.sar") (fx= k 3) (pairp args) (pairp (cdr args))
               (eq (xa-air-v-op-tag (nth 0 args)) 'var) (equal (xa-air-v-op-arg1 (nth 0 args)) d0)
               (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-              (let ((r (xa-air-v-op-arg1 (nth 1 args)))) (and (numberp r) (not (f64p r)) (fx>= r 3) (fx<= r 63)))) t)
+              (let ((r (xa-air-v-op-arg1 (nth 1 args)))) (and (xa-air-s3-fixnum-p r) (fx>= r 3) (fx<= r 63)))) t)
         ((and (or (equal op "l.eq") (equal op "l.ne")) (fx= k 3) (pairp args) (pairp (cdr args))
               (or (and (eq (xa-air-v-op-tag (nth 0 args)) 'var) (equal (xa-air-v-op-arg1 (nth 0 args)) d0) (equal (nth 1 args) '(imm-i 0)))
                   (and (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (xa-air-v-op-arg1 (nth 1 args)) d0) (equal (nth 0 args) '(imm-i 0))))) t)
@@ -2558,7 +2558,7 @@
   (let* ((st (xa-air-opt-licm-site vn valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil)) (as (if (null ins) nil (xa-air-inst-args ins))))
     (if (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (null (xa-air-inst-attrs ins))
              (null (xa-air-inst-facts ins)) (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
-             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (let ((s (xa-air-v-op-arg1 (nth 1 as)))) (and (numberp s) (not (f64p s)) (>= s 0) (<= s 60))))
+             (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (let ((s (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-s3-fixnum-p s) (>= s 0) (<= s 60))))
       (cons (nth 0 as) (fx+ (xa-air-v-op-arg1 (nth 1 as)) 3)) nil)))
 ;; Factors `(l.shl _ k)` through `l.or`/`l.and`/`l.xor`/`l.add`/`l.sub`/`l.shl`, cancels `(l.sar (l.shl fit61 3) r)`, and untags `shl3` cmps.
 (def- xa-air-opt-sf-insts ((insts vec) (i i64) (n i64) (blocks vec) valtbl uses-m sar3-m c64-m fp0-u shl-m fit61-m fit60-m lt-m ge0-m cm-m len-m ak-m subst (tid i64) acc chg)
