@@ -187,7 +187,8 @@
         (and (fx>= off 512) (fx<= end 8704))
         (and (fx>= off 65480) (fx<= end 65504))
         (and (fx>= off 69744) (fx<= end 69800))
-        (and (fx>= off 70016) (fx<= end 70032)))))
+        (and (fx>= off 70016) (fx<= end 70032))
+        (and (fx>= off 77352) (fx<= end 77360)))))
 
 ;; Taint mask of loading `[disp, disp + w)` through TC provenance `p`: bit 1 when the bytes may hold a TC pointer, bit
 ;; 2 when they may hold a stack address. Through the TC base both bits are set unless the bytes are plain data

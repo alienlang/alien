@@ -103,7 +103,7 @@
 (def- xav-amir-rrip-raw-lbl-p (lbl (code-lbls xai-str-set)) -> bool
   (and (stringp lbl) (not (and (not (null code-lbls)) (has code-lbls lbl)))
        (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_f16c") (equal lbl "rt_has_sse41") (equal lbl "rt_has_avx512vl_dq") (equal lbl "rt_has_bmi2") (equal lbl "rt_has_fsgsbase")
-           (equal lbl "rt_hash_seed") (xav-str-starts-with-p lbl "xpc_"))))
+           (equal lbl "rt_hash_seed") (equal lbl "rt_otel_bss") (xav-str-starts-with-p lbl "xpc_"))))
 
 ;; True when label `lbl` names code of the M4b trampolines entered only by the runtime itself (`_start`, the `m4b_*`
 ;; helpers, `xa_init_program` and the static-quote fixups `xa_qs_*`) or a C-ABI entry the backend wraps around the
@@ -321,7 +321,7 @@
                      (not (equal lbl "rt_clo_name_in_table"))))
             (100 (string-eq-at lbl 0 "rt_d_"))
             (104 (string-eq-at lbl 0 "rt_has_"))
-            (111 (string-eq-at lbl 0 "rt_opt_"))
+            (111 (or (string-eq-at lbl 0 "rt_opt_") (equal lbl "rt_otel_bss")))
             (115 (string-eq-at lbl 0 "rt_sa_"))
             (118 (or (equal lbl "rt_val_t") (equal lbl "rt_val_empty_str")))
             (else nil))

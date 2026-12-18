@@ -1613,6 +1613,47 @@
                 (xa-be-x64-emit (list 0 lret)))))
     (if dir-d st2 (xa-be-x64-emit-recv-results dsts loc-map vmap fr st2))))
 
+;; Inline x86-64 disabled fast path for `call.rt rt_otel_span_enter() -> val`: returns clean fixnum 0 with
+;; zero call/ret when `(rt_otel_bss[0] | gs:[320] | gs:[77352]) == 0`, otherwise falls straight into `call rt_otel_span_enter`.
+(def- xa-be-x64-emit-otel-span-enter (dsts loc-map vmap fr st)
+  (let* ((dloc (xa-be-x64-vreg-loc (xa-air-v-dst-name (car dsts)) loc-map vmap fr))
+         (dg0 (xa-be-x64-op-gpr-id dloc))
+         (dir-d (and (fx>= dg0 0) (not (fx= dg0 10)) (not (fx= dg0 11))))
+         (dg (if dir-d dg0 0))
+         (ldn-r (xa-be-x64-new-lbl ".Lotent_dn_" st))
+         (ldn (car ldn-r))
+         (st1 (->> (cdr ldn-r)
+                (xa-be-x64-emit (list 4 dg 0))
+                (xa-be-x64-emit (list 16 10 "rt_otel_bss"))
+                (xa-be-x64-emit (list 70 11 320))
+                (xa-be-x64-emit (list 25 10 11))
+                (xa-be-x64-emit (list 70 11 77352))
+                (xa-be-x64-emit (list 25 10 11))
+                (xa-be-x64-emit (list 5 "e" ldn))
+                (xa-be-x64-emit (list 9 "rt_otel_span_enter"))))
+         (st2 (if (and dir-d (not (fx= dg 0))) (xa-be-x64-emit (list 1 dg 0) st1) st1))
+         (st3 (xa-be-x64-emit (list 0 ldn) st2)))
+    (if dir-d st3 (xa-be-x64-emit-recv-results dsts loc-map vmap fr st3))))
+
+;; Inline x86-64 mode-0 fast path for `call.rt rt_otel_span_end(tok)`: skips call completely when `(tok & 24) == 0`.
+(def- xa-be-x64-emit-otel-span-end (cargs loc-map vmap fr valtbl data-map st)
+  (let* ((op0 (car cargs))
+         (tg0 (if (eq (xa-air-v-op-tag op0) 'var)
+                (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op0) loc-map vmap fr)) -1))
+         (dir-t (fx>= tg0 0))
+         (tg (if dir-t tg0 7))
+         (st0 (if dir-t st
+                (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
+         (ldn-r (xa-be-x64-new-lbl ".Lotend_dn_" st0))
+         (ldn (car ldn-r))
+         (st1 (->> (cdr ldn-r)
+                (xa-be-x64-emit (list 13 tg 24))
+                (xa-be-x64-emit (list 5 "e" ldn))))
+         (st2 (if (and dir-t (not (fx= tg 7))) (xa-be-x64-emit (list 1 7 tg) st1) st1)))
+    (->> st2
+      (xa-be-x64-emit (list 9 "rt_otel_span_end"))
+      (xa-be-x64-emit (list 0 ldn)))))
+
 ;; Lower call.rt with inline fast paths for hot runtime queries/vec-make (when `fast-p` is true), variadic staging, or fixed-arity call.
 (def xa-be-x64-emit-call-rt-opts (dsts args loc-map vmap fr valtbl data-map fast-p st)
   (let* ((rt-name (xa-air-v-callee-name args))
@@ -1634,6 +1675,12 @@
               (dg (xa-be-x64-op-gpr-id dloc)))
          (if (fx>= dg 0) (xa-be-x64-emit (list 16 dg "rt_hash_seed") st0)
            (->> st0 (xa-be-x64-emit (list 16 11 "rt_hash_seed")) (xa-be-x64-store-gpr dloc 11)))))
+      ((and (xa-cmod-otel-p (nth 2 st))
+            (or (and (equal rt-name "rt_otel_span_enter") (null cargs) (fx= (xa-list-len dsts) 1))
+                (and (equal rt-name "rt_otel_span_end") (fx= (xa-list-len cargs) 1) (null dsts))))
+       (if (null cargs)
+         (xa-be-x64-emit-otel-span-enter dsts loc-map vmap fr st0)
+         (xa-be-x64-emit-otel-span-end cargs loc-map vmap fr valtbl data-map st0)))
       (var-p
        (let* ((argc (xa-list-len cargs))
               (st1 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))

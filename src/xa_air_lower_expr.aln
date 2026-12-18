@@ -261,7 +261,7 @@
 ;; Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
 (def- xa-air-l-eval-call-region (hd argc args env fn-sigs in-tail want-mv kstk st)
   (cond
-    ((equal (str hd) "__xa_otel_end") (xa-air-l-eval-otel-end args env in-tail want-mv kstk st))
+    ((or (eq hd '__xa_otel_end) (and (eq hd '__xa_otel_span_enter) (fx= argc 0))) (xa-air-l-eval-otel-special hd args env in-tail want-mv kstk st))
     ((eq hd 'with-arena)
      (if (null args)
        (let ((nr (xa-air-l-emit-nil st)))
