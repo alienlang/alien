@@ -6,6 +6,7 @@
 (import acr_net :as net)
 (import crypto :as crypto)
 (import web.types :as wt)
+(import web.server :as srv)
 (import web.ws :as ws)
 (import web.sse :as sse)
 (import web.dev_host :as dhost)
@@ -381,12 +382,179 @@
                                                  (fx>= (string-find r-ws-bad-ver "Sec-WebSocket-Version: 13\r\n" 0) 0)))
               (chk "default-ws-loopback-101" ws-loopback-ok)))))))
 
+;; Return the first case-insensitive header value matching key in header list hs, or nil.
+(def- resp-hdr-get ((hs (list (pair str str))) (key str)) -> (? str)
+  (cond
+    ((null hs) nil)
+    ((equal (wt/ascii-lower (car (car hs))) key) (cdr (car hs)))
+    (t (resp-hdr-get (cdr hs) key))))
+
+;; Extract the HTTP/1.1 body bytes after "\r\n\r\n" from a serialized wire response.
+(def- h1-wire-body ((wire str)) -> str
+  (let ((sep (string-find wire "\r\n\r\n" 0)))
+    (if (fx>= sep 0) (sub wire (fx+ sep 4) (len wire)) "missing-crlf")))
+
+;; Build a synthetic loopback request to path with method meth and extra headers hs.
+(def- mk-cond-req ((meth str) (path str) (hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "localhost:8080"
+    (cons (cons "host" "localhost:8080") hs) #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+
+;; 6. Verify RFC 9110 If-None-Match / If-Match evaluation, multi-line headers, weak assets, and ETag validation.
+(def- test-dev-host-conditional-etags () -> bool
+  (let* ((cfg0 (dhost/make-devhostcfg (map) (map) t t nil "/__alien_dev/ws"))
+         (cfg1 (match (dhost/dev-host-add-asset cfg0 "/dist" "/app.js" "console.log(1);" "\"v1\"" nil)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e))))
+         (cfg2 (match (dhost/dev-host-add-asset cfg1 "/dist" "/comma.js" "console.log(2);" "\"a,b\"" nil)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e))))
+         (cfg3 (match (dhost/dev-host-add-asset cfg2 "/dist" "/weak.js" "console.log(3);" "W/\"w1\"" nil)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e))))
+         (env (wt/make-reqenv 1700000000 1700000000000 "1234567890123456" nil "" ""))
+         (go (lambda ((meth str) (path str) (hs (list (pair str str)))) -> wt/WebResp
+               (dhost/dev-host-handle-req cfg3 (mk-cond-req meth path hs) env)))
+         (r-qstar (go "GET" "/app.js" (list (cons "if-none-match" "\"a,*,b\""))))
+         (r-comma (go "GET" "/comma.js" (list (cons "if-none-match" "\"a,b\""))))
+         (r-wstar (go "GET" "/app.js" (list (cons "if-none-match" "W/*"))))
+         (r-mstar (go "GET" "/app.js" (list (cons "if-none-match" "*, \"v1\""))))
+         (r-inm-last (go "GET" "/app.js" (list (cons "if-none-match" "\"old\"")
+                                               (cons "if-none-match" "\"v1\""))))
+         (r-inm-first (go "GET" "/app.js" (list (cons "if-none-match" "\"v1\"")
+                                                (cons "if-none-match" "\"old\""))))
+         (r-inm-mid (go "GET" "/app.js" (list (cons "if-none-match" "\"a\"")
+                                              (cons "if-none-match" "\"v1\"")
+                                              (cons "if-none-match" "\"b\""))))
+         (r-weak (go "GET" "/app.js" (list (cons "if-none-match" "W/\"v1\""))))
+         (r-star (go "GET" "/app.js" (list (cons "if-none-match" "*"))))
+         (r-im-no (go "GET" "/app.js" (list (cons "if-match" "\"other\""))))
+         (r-im-wk (go "GET" "/app.js" (list (cons "if-match" "W/\"v1\""))))
+         (r-im-ok (go "GET" "/app.js" (list (cons "if-match" "\"v1\""))))
+         (r-im-last (go "GET" "/app.js" (list (cons "if-match" "\"other\"")
+                                              (cons "if-match" "\"v1\""))))
+         (r-im-first (go "GET" "/app.js" (list (cons "if-match" "\"v1\"")
+                                               (cons "if-match" "\"other\""))))
+         (r-im-mid (go "GET" "/app.js" (list (cons "if-match" "\"a\"")
+                                             (cons "if-match" "\"v1\"")
+                                             (cons "if-match" "\"b\""))))
+         (r-wk-im (go "GET" "/weak.js" (list (cons "if-match" "\"w1\""))))
+         (r-wk-im-w (go "GET" "/weak.js" (list (cons "if-match" "W/\"w1\""))))
+         (r-wk-im-star (go "GET" "/weak.js" (list (cons "if-match" "*"))))
+         (r-wk-inm (go "GET" "/weak.js" (list (cons "if-none-match" "\"w1\""))))
+         (r-wk-inm-w (go "GET" "/weak.js" (list (cons "if-none-match" "W/\"w1\""))))
+         (r-prec-412 (go "GET" "/app.js" (list (cons "if-match" "\"other\"")
+                                               (cons "if-none-match" "\"v1\""))))
+         (r-prec-304 (go "GET" "/app.js" (list (cons "if-match" "\"v1\"")
+                                               (cons "if-none-match" "\"v1\"")))))
+    (and (chk "cond-quoted-star-no-false-304" (fx= (wt/webresp-status r-qstar) 200))
+         (chk "cond-comma-etag-304" (fx= (wt/webresp-status r-comma) 304))
+         (chk "cond-wstar-malformed-200" (fx= (wt/webresp-status r-wstar) 200))
+         (chk "cond-mixed-star-malformed-200" (fx= (wt/webresp-status r-mstar) 200))
+         (chk "cond-multi-inm-last-304" (fx= (wt/webresp-status r-inm-last) 304))
+         (chk "cond-multi-inm-first-304" (fx= (wt/webresp-status r-inm-first) 304))
+         (chk "cond-multi-inm-mid-304" (fx= (wt/webresp-status r-inm-mid) 304))
+         (chk "cond-weak-inm-304" (fx= (wt/webresp-status r-weak) 304))
+         (chk "cond-wildcard-inm-304" (fx= (wt/webresp-status r-star) 304))
+         (chk "cond-if-match-miss-412" (fx= (wt/webresp-status r-im-no) 412))
+         (chk "cond-if-match-weak-412" (fx= (wt/webresp-status r-im-wk) 412))
+         (chk "cond-if-match-hit-200" (fx= (wt/webresp-status r-im-ok) 200))
+         (chk "cond-multi-im-last-200" (fx= (wt/webresp-status r-im-last) 200))
+         (chk "cond-multi-im-first-200" (fx= (wt/webresp-status r-im-first) 200))
+         (chk "cond-multi-im-mid-200" (fx= (wt/webresp-status r-im-mid) 200))
+         (chk "cond-weak-asset-im-strong-412" (fx= (wt/webresp-status r-wk-im) 412))
+         (chk "cond-weak-asset-im-weak-412" (fx= (wt/webresp-status r-wk-im-w) 412))
+         (chk "cond-weak-asset-im-star-200" (fx= (wt/webresp-status r-wk-im-star) 200))
+         (chk "cond-weak-asset-inm-strong-304" (fx= (wt/webresp-status r-wk-inm) 304))
+         (chk "cond-weak-asset-inm-weak-304" (fx= (wt/webresp-status r-wk-inm-w) 304))
+         (chk "cond-im-precedes-inm-412" (fx= (wt/webresp-status r-prec-412) 412))
+         (chk "cond-im-hit-then-inm-304" (fx= (wt/webresp-status r-prec-304) 304))
+         (chk "cond-add-asset-reject-unquoted"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "v1" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-reject-weak-unquoted"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "W/v1" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-reject-lower-weak"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "w/\"v1\"" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-reject-space-in-etag"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "\"v 1\"" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-reject-unbalanced-quote"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "\"v1" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-reject-star"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "*" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-reject-empty"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/u.js" "x" "" nil) ((res/Err _) t) (_ nil)))
+         (chk "cond-add-asset-accept-empty-opaque"
+           (match (dhost/dev-host-add-asset cfg3 "/dist" "/e.js" "x" "\"\"" nil) ((res/Ok _) t) (_ nil))))))
+
+;; 7. Verify exact 304/412 wire and header shapes (GET and HEAD) plus 405/404 precedence before preconditions.
+(def- test-dev-host-cond-shapes-and-precedence () -> bool
+  (let* ((cfg0 (dhost/make-devhostcfg (map) (map) t t nil "/__alien_dev/ws"))
+         (cfg (match (dhost/dev-host-add-asset cfg0 "/dist" "/app.js" "console.log(1);" "\"v1\"" nil)
+                ((res/Ok c) c)
+                ((res/Err e) (error e))))
+         (env (wt/make-reqenv 1700000000 1700000000000 "1234567890123456" nil "" ""))
+         (r304 (dhost/dev-host-handle-req cfg (mk-cond-req "GET" "/app.js" (list (cons "if-none-match" "\"v1\""))) env))
+         (h304 (wt/webresp-headers r304))
+         (w304 (ok-str "ser-304" (srv/web-serialize-h1-response r304 nil nil)))
+         (w304-low (wt/ascii-lower w304))
+         (r412 (dhost/dev-host-handle-req cfg (mk-cond-req "GET" "/app.js" (list (cons "if-match" "\"other\""))) env))
+         (h412 (wt/webresp-headers r412))
+         (w412 (ok-str "ser-412-get" (srv/web-serialize-h1-response r412 nil nil)))
+         (w412-low (wt/ascii-lower w412))
+         (r412-hd (dhost/dev-host-handle-req cfg (mk-cond-req "HEAD" "/app.js" (list (cons "if-match" "\"other\""))) env))
+         (w412-hd (ok-str "ser-412-head" (srv/web-serialize-h1-response r412-hd t nil)))
+         (w412-hd-low (wt/ascii-lower w412-hd))
+         (r405-post (dhost/dev-host-handle-req cfg (mk-cond-req "POST" "/app.js" (list (cons "if-match" "\"other\""))) env))
+         (r405-put (dhost/dev-host-handle-req cfg (mk-cond-req "PUT" "/app.js" (list (cons "if-none-match" "*"))) env))
+         (r404-im (dhost/dev-host-handle-req cfg (mk-cond-req "GET" "/missing.js" (list (cons "if-match" "\"v1\""))) env))
+         (csp304 (resp-hdr-get h304 "content-security-policy"))
+         (csp412 (resp-hdr-get h412 "content-security-policy")))
+    (and (chk "shape-304-status-empty"
+           (and (fx= (wt/webresp-status r304) 304)
+                (match (wt/webresp-body r304) ((wt/RespEmpty) t) (_ nil))))
+         (chk "shape-304-etag" (equal (resp-hdr-get h304 "etag") "\"v1\""))
+         (chk "shape-304-cache-control" (equal (resp-hdr-get h304 "cache-control") "no-cache"))
+         (chk "shape-304-nosniff" (equal (resp-hdr-get h304 "x-content-type-options") "nosniff"))
+         (chk "shape-304-csp-nonce"
+           (and (not (null csp304)) (fx>= (string-find csp304 "'nonce-1234567890123456'" 0) 0)))
+         (chk "shape-304-coop-coep"
+           (and (equal (resp-hdr-get h304 "cross-origin-opener-policy") "same-origin")
+                (equal (resp-hdr-get h304 "cross-origin-embedder-policy") "require-corp")))
+         (chk "shape-304-wire-no-body-no-cl"
+           (and (fx= (len (h1-wire-body w304)) 0)
+                (fx< (string-find w304-low "content-length:" 0) 0)))
+         (chk "shape-412-status-body"
+           (and (fx= (wt/webresp-status r412) 412)
+                (match (wt/webresp-body r412) ((wt/RespBytes b) (equal b "Precondition Failed")) (_ nil))))
+         (chk "shape-412-drops-etag" (null (resp-hdr-get h412 "etag")))
+         (chk "shape-412-headers"
+           (and (equal (resp-hdr-get h412 "content-type") "text/plain; charset=utf-8")
+                (equal (resp-hdr-get h412 "cache-control") "no-cache")
+                (equal (resp-hdr-get h412 "x-content-type-options") "nosniff")
+                (not (null csp412)) (fx>= (string-find csp412 "'nonce-1234567890123456'" 0) 0)))
+         (chk "shape-412-get-wire-19b"
+           (and (fx>= (string-find w412-low "content-length: 19\r\n" 0) 0)
+                (equal (h1-wire-body w412) "Precondition Failed")))
+         (chk "shape-412-head-wire-cl19-empty"
+           (and (fx= (wt/webresp-status r412-hd) 412)
+                (null (resp-hdr-get (wt/webresp-headers r412-hd) "etag"))
+                (fx>= (string-find w412-hd-low "content-length: 19\r\n" 0) 0)
+                (fx= (len (h1-wire-body w412-hd)) 0)))
+         (chk "prec-405-post-before-precond"
+           (and (fx= (wt/webresp-status r405-post) 405)
+                (equal (resp-hdr-get (wt/webresp-headers r405-post) "allow") "GET, HEAD")))
+         (chk "prec-405-put-before-precond"
+           (and (fx= (wt/webresp-status r405-put) 405)
+                (equal (resp-hdr-get (wt/webresp-headers r405-put) "allow") "GET, HEAD")))
+         (chk "prec-404-before-precond" (fx= (wt/webresp-status r404-im) 404)))))
+
 ;; Run all RFC 6455 WebSocket, SSE, and Wasm dev-host tests.
 (def main () -> i64 (!io !actors)
   (if (and (test-ws-sha1-handshake)
            (test-ws-frames)
            (test-sse)
            (test-dev-host-live)
-           (test-dev-host-defaults-and-security))
+           (test-dev-host-defaults-and-security)
+           (test-dev-host-conditional-etags)
+           (test-dev-host-cond-shapes-and-precedence))
     (progn (print "[PASS] ALL WS + SSE + DEV_HOST TESTS PASSED!") 0)
     1))
