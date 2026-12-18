@@ -46,6 +46,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [11. Standard Pure Macro Library (`lib/macros.aln`, `15` Macros)](#11-standard-pure-macro-library-libmacrosaln-15-macros)
 - [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
 - [13. Opt-in Package Tier (`lib/`)](#13-opt-in-package-tier-lib)
+- [14. Layer A OpenTelemetry Tracing Surface (`!trace`, `30` Forms + `9` Pure `otel-kv-*`)](#14-layer-a-opentelemetry-tracing-surface-trace-30-forms--9-pure-otel-kv-)
 
 ---
 
@@ -63,6 +64,7 @@ Functions in Alien are **pure by default**. Any builtin tagged with a capability
 - **`!jit`:** Live W^X JIT and sandboxes (`xa-jit-*`; requires embedded compiler / `--jit-aln`; never grantable inside a sandbox)
 - **`!try`:** Nestable runtime error trapping (`xa-try`; independent of `!jit`; disallowed inside sandboxes with `"xa-try is not available inside a sandbox"`)
 - **`!ffi`:** Foreign C-ABI calls (`extern-c`) and foreign memory builtins (`ffi-*`, `sys-fd-*-ptr`; `--caps ffi`; never grantable inside a sandbox)
+- **`!trace`:** First-party OpenTelemetry Layer A tracing forms (`with-span`, `trace-event`, `otel-ctx-*`, `otel-with-sync-op`, provider/lifecycle forms; `--caps trace`; bit 10 = `1024`; denied inside Tier-1/Tier-2 sandboxes and forbidden from escaping via unannotated `!dyn` closures)
 
 ---
 
@@ -3302,5 +3304,29 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
   - **File:** [`lib/prof.aln`](../lib/prof.aln)
   - **Capabilities (max):** `pure` (`--caps none --strict-types`)
   - **Key Exports & Role:** Profile parser (`parse-profile-json`, `parse-profile-text`, `parse-trace`, `parse-gc-stats`, `parse-folded`, `parse-perf`), static ELF64 `BTBL` symbolizer (`elf-symtab`), hotspot/diff reports, and self-contained SVG flamegraphs (`render-svg`, `render-diff-svg`) backing `tools/scripts/alien-flamegraph.aln`.
+
+---
+
+## 14. Layer A OpenTelemetry Tracing Surface (`!trace`, `30` Forms + `9` Pure `otel-kv-*`)
+
+First-party zero-cost OpenTelemetry tracing surface validated unconditionally by the compiler frontend (arity/shape, `OtelSyncOpTok` non-escape whitelist, transitive metadata purity, `--caps`, and pre-erasure static types) and erased to zero runtime cost under the default `--no-otel` flag (see [Alien OpenTelemetry Design](ALIEN-OTEL-DESIGN.md)).
+
+- **Compile-time enablement query (`pure`, `1`):**
+  - **`otel-enabled-p`:** `(otel-enabled-p) -> bool` (returns `nil` under `--no-otel`, `alien-eval`, and `alien-verify`; forbidden at `defmacro` expansion time).
+- **Scoped spans, events, attributes & context propagation (`!trace`, `10`):**
+  - **`with-span`:** `(with-span name attrs body...)` (metadata operands `name` and `attrs` must be transitively pure).
+  - **`with-span-kind`:** `(with-span-kind kind name attrs body...)`.
+  - **`trace-event` / `trace-attr` / `trace-link` / `otel-span-set-status`:** `(trace-event name attrs)`, `(trace-attr kv)`, `(trace-link tp ts attrs)`, `(otel-span-set-status code msg)`.
+  - **`otel-ctx-get` / `otel-ctx-tracestate` / `otel-ctx-baggage` / `otel-with-ctx`:** Read active W3C traceparent/tracestate/baggage strings or execute `body...` under an explicit `(otel-with-ctx tp ts bag body...)` context scope.
+- **Scoped sync-op token & token-bound operations (`!trace !io`, `4`):**
+  - **`otel-with-sync-op`:** `(otel-with-sync-op (op-tok cap-expr) body...)` binds a non-escaping lexical `OtelSyncOpTok` valid only as the first operand of `otel-ring-drain-op`, `otel-ack-export-op`, or `otel-finish-shutdown-op` (cannot be returned, called, assigned, or captured in a closure).
+  - **`otel-ring-drain-op` / `otel-ack-export-op` / `otel-finish-shutdown-op`:** `(otel-ring-drain-op tok max-n)`, `(otel-ack-export-op tok seq)`, `(otel-finish-shutdown-op tok prov timeout-ms)`.
+- **Provider, drain capability & lifecycle operations (`!trace !io`, `14`, plus `!trace !io !exec`, `1`):**
+  - **`otel-claim-drain-cap` / `otel-release-drain-cap` / `otel-set-sampler-cfg` / `otel-ring-drain`:** Provider drain-token lifecycle, sampler configuration, and ring draining (under `--no-otel`, operand expressions evaluate strictly left-to-right and return deterministic Result pairs).
+  - **`otel-provider-activate` / `otel-provider-begin-shutdown` / `otel-provider-finish-shutdown` / `otel-flush-fence-begin` / `otel-flush-fence-check` / `otel-stats-snapshot` / `otel-refresh-clock-offset` / `otel-seed-prng` / `otel-allow-degraded-prng` / `otel-incarnation-status`:** Provider activation, shutdown, flush fences, stats snapshots, clock offset, PRNG seeding, and incarnation status (`!trace !io`).
+  - **`otel-after-fork`:** `(otel-after-fork)` (`!trace !io !exec`; denied inside sandboxes).
+- **Pure attribute constructors (`pure`, `9`, never erased under `--no-otel`):**
+  - **`otel-kv-i64` / `otel-kv-int` / `otel-kv-i64-hl` / `otel-kv-bool` / `otel-kv-f64` / `otel-kv-str` / `otel-kv-bytes` / `otel-kv-array` / `otel-kv-kvlist`:** Callable from `--caps none` pure code; `otel-kv-int` enforces signed 64-bit bounds at runtime.
+
 
 

@@ -91,13 +91,14 @@
          (ent-roots (if (and (pairp mt-opts) (null (nth 2 mt-opts))) (list "xa-cli-main" "main") nil))
          (std-roots (xa-append-fast ent-roots (xa-append-fast cb-roots (xa-append-fast exp-roots std-roots0))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
-         (mod1s (xa-air-shake-mod-u mod1u shk std-roots has-user-std mod-info))
-         (_dead (xa-air-check-dropped-user-fns-u mod1u mod1s (xa-air-shake-info-exp mod-info)))
+         (mod1o (xa-otel-frontend-stage mod1u nil nil))
+         (mod1s (xa-air-shake-mod-u mod1o shk std-roots has-user-std mod-info))
+         (_dead (xa-air-check-dropped-user-fns-u mod1o mod1s (xa-air-shake-info-exp mod-info)))
          (mod1c0 (xa-check-caps-mod
                    (if (or (null shk) (null (xa-cmod-caps mod1s)))
                      mod1s
                      (xa-check-fn-caps-mod mod1s t))))
-         (mod1c (xa-otel-frontend-stage mod1c0 nil std-roots))
+         (mod1c (xa-otel-check-post-shake-caps mod1c0))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
          (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
     (xa-trace-cache-retcounts (car (xa-nte-stage mod1c mres0 o2 (not (null prety)) nil)))))

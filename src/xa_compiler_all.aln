@@ -15439,7 +15439,7 @@
 (def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
 
 ;; Return the freestanding denied capability bitmask covering bits 0..9 (io=1..ffi=512), permitting erased !trace under --no-otel.
-(def xa-tgt-cap-deny-freestanding () -> int (fx- (xa-cap-all-mask) 1024))
+(def xa-tgt-cap-deny-freestanding () -> int (fxxor (xa-cap-all-mask) 1024))
 
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
@@ -22430,9 +22430,9 @@
          (cname (xa-air-v-callee-name args))
          (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
     (cond
-      ((and (equal opstr "tailcall.rt") (xa-air-v-otel-scope-rt-p cname))
+      ((and (equal opstr "tailcall.rt") (xa-air-v-otel-cfg-rt-p cname))
        (xa-air-v-push-err ea fn-name blk-name src
-         (cat "tailcall.rt is forbidden for OTel scope-transition routine: " cname)))
+         (cat "tailcall.rt is forbidden for OTel scope/op routine: " cname)))
       ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
        (if (null callee)
          ea
@@ -22553,10 +22553,15 @@
            (fm1 (nth 2 pres))
            (ires (xa-air-v-check-insts-struct insts 0 (xa-air-v-ninsts insts) b nil blocks blkidx valtbl data-map fn-map ns1 fm1 fn-name bname priv-p e2))
            (ns2 (nth 0 ires))
-           (fm2 (nth 2 ires)))
+           (term (xa-air-blk-term blk))
+           (tb128 (if (and (not (null term))
+                           (equal (str (xa-air-term-op term)) "tailcall.rt")
+                           (xa-air-v-otel-cfg-rt-p (xa-air-v-callee-name (xa-air-term-args term))))
+                    128 0))
+           (fm2 (fxor (nth 2 ires) tb128)))
       (->> ires
         (nth 1)
-        (xa-air-v-check-term-struct (xa-air-blk-term blk)
+        (xa-air-v-check-term-struct term
           blocks
           blkidx
           valtbl
@@ -23652,35 +23657,42 @@
                       (t e1))))))
        (xa-air-v-check-unreach-regions blocks (fx+ b 1) nb rstack-m blkidx succs-m valtbl fn-name e2)))))
 
-;; Return index of block parameter named `nm` in `params`, or -1 when absent.
-(def- xa-air-v-otel-param-idx (params nm i)
-  (cond
-    ((null params) -1)
-    ((equal (str (xa-air-v-param-name (car params))) (str nm)) i)
-    (t (xa-air-v-otel-param-idx (cdr params) nm (fx+ i 1)))))
+;; Build O(1) lookup map from edge argument variable name to target block parameter name in a single O(|params|) pass.
+(def- xa-air-v-otel-build-arg-pmap (arg-ops params acc)
+  (if (or (null arg-ops) (null params))
+    acc
+    (let* ((aop (car arg-ops))
+           (pnm (xa-air-v-param-name (car params)))
+           (nacc (if (eq (xa-air-v-op-tag aop) 'var)
+                   (let ((vn (str (xa-air-v-op-arg1 aop))))
+                     (if (xa-sb-has-p vn acc) acc (xa-sb-put vn pnm acc)))
+                   acc)))
+      (xa-air-v-otel-build-arg-pmap (cdr arg-ops) (cdr params) nacc))))
 
-;; Return the block parameter name receiving `(var reg)` in `arg-ops` at the matching position, or nil.
-(def- xa-air-v-otel-find-arg-param (arg-ops params reg)
-  (cond
-    ((or (null arg-ops) (null params)) nil)
-    ((and (eq (xa-air-v-op-tag (car arg-ops)) 'var)
-          (equal (str (xa-air-v-op-arg1 (car arg-ops))) (str reg)))
-     (xa-air-v-param-name (car params)))
-    (t (xa-air-v-otel-find-arg-param (cdr arg-ops) (cdr params) reg))))
+;; Build O(1) lookup map from target block parameter name to edge argument variable string (or 'non-var) in O(|params|).
+(def- xa-air-v-otel-build-param-amap (arg-ops params acc)
+  (if (null params)
+    acc
+    (let* ((pnm (str (xa-air-v-param-name (car params))))
+           (av (if (and (pairp arg-ops) (eq (xa-air-v-op-tag (car arg-ops)) 'var))
+                 (str (xa-air-v-op-arg1 (car arg-ops)))
+                 'non-var)))
+      (xa-air-v-otel-build-param-amap (if (pairp arg-ops) (cdr arg-ops) nil) (cdr params)
+        (xa-sb-put pnm av acc)))))
 
-;; Rename OTel scope-token stack slots through block parameters along an edge on first visit to a successor block.
-(def- xa-air-v-otel-rename-stack (ostk arg-ops params acc)
+;; Rename OTel scope-token stack slots through block parameters along an edge in O(|ostk|) via prebuilt `arg-pmap`.
+(def- xa-air-v-otel-rename-stack (ostk arg-pmap acc)
   (if (null ostk)
     (reverse acc)
     (let* ((sl (car ostk))
            (r (nth 1 sl))
-           (pn (if (null arg-ops) nil (xa-air-v-otel-find-arg-param arg-ops params r))))
-      (xa-air-v-otel-rename-stack (cdr ostk) arg-ops params
+           (pn (if (null arg-pmap) nil (xa-sb-get-val (str r) arg-pmap))))
+      (xa-air-v-otel-rename-stack (cdr ostk) arg-pmap
         (cons (list (nth 0 sl) (if (null pn) r pn) (nth 2 sl)) acc)))))
 
-;; Merge an incoming OTel scope-token stack `inc` with existing block entry stack `cur`, enforcing exact depth, kind,
-;; and per-edge SSA/block-param identity while OR-merging `committed_p` (re-queueing on 0 -> 1).
-(def- xa-air-v-otel-merge-stacks (inc cur arg-ops params chg acc)
+;; Merge an incoming OTel scope-token stack `inc` with existing block entry stack `cur` in O(|ostk|) via `param-amap`,
+;; enforcing exact depth, kind, and per-edge SSA/block-param identity while OR-merging `committed_p` (re-queueing on 0 -> 1).
+(def- xa-air-v-otel-merge-stacks (inc cur param-amap chg acc)
   (cond
     ((and (null inc) (null cur)) (list t (reverse acc) chg nil))
     ((or (null inc) (null cur)) (list nil cur nil "OTel scope-token stack depth mismatch at merge block"))
@@ -23689,11 +23701,9 @@
             (s2 (car cur))
             (k1 (nth 0 s1)) (r1 (nth 1 s1)) (c1 (nth 2 s1))
             (k2 (nth 0 s2)) (r2 (nth 1 s2)) (c2 (nth 2 s2))
-            (pidx (xa-air-v-otel-param-idx params r2 0))
-            (id-ok (if (fx>= pidx 0)
-                     (let ((ea (xa-nth-safe pidx arg-ops)))
-                       (and (not (null ea)) (eq (xa-air-v-op-tag ea) 'var)
-                            (equal (str (xa-air-v-op-arg1 ea)) (str r1))))
+            (phit (if (null param-amap) nil (xa-sb-get (str r2) param-amap)))
+            (id-ok (if (not (null phit))
+                     (and (stringp (cdr phit)) (equal (cdr phit) (str r1)))
                      (equal (str r1) (str r2)))))
        (cond
          ((not (eq k1 k2)) (list nil cur nil "OTel scope-token kind mismatch at merge block"))
@@ -23701,7 +23711,7 @@
          (t
           (let* ((cm (if (or (fx= c1 1) (fx= c2 1)) 1 0))
                  (nchg (or chg (and (fx= c2 0) (fx= cm 1)))))
-            (xa-air-v-otel-merge-stacks (cdr inc) (cdr cur) arg-ops params nchg
+            (xa-air-v-otel-merge-stacks (cdr inc) (cdr cur) param-amap nchg
               (cons (list k2 r2 cm) acc)))))))))
 
 ;; Extract SSA variable name from argument index `idx` of a `call.rt` arg list, or nil.
@@ -23727,50 +23737,49 @@
     ((equal cn "rt_otel_sync_op_enter") 'SYNC_OP)
     (t nil)))
 
-;; Step one OTel `call.rt` instruction on abstract scope-token stack `ostk` under catch-checkpoint stack `cchk`.
-;; Returns `(ostk' . errs')`.
-(def- xa-air-v-otel-step-rt (cn args dsts ostk cchk fn-name blk-name src errs)
+;; Step one OTel `call.rt` instruction on abstract scope-token stack `(ostk, depth)` under catch-checkpoint stack `cchk`.
+;; Returns `(list ostk' depth' errs')` in O(1) time.
+(def- xa-air-v-otel-step-rt (cn args dsts ostk depth cchk fn-name blk-name src errs)
   (let* ((min-d (if (null cchk) 0 (car (car cchk))))
-         (depth (xa-list-len ostk))
          (push-k (xa-air-v-otel-push-kind cn))
          (pop-k (xa-air-v-otel-pop-kind cn)))
     (cond
       ((not (null push-k))
        (if (and (pairp dsts) (null (cdr dsts)))
-         (cons (cons (list push-k (xa-air-v-dst-name (car dsts)) 0) ostk) errs)
-         (cons ostk (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires exactly 1 SSA token destination")))))
+         (list (cons (list push-k (xa-air-v-dst-name (car dsts)) 0) ostk) (fx+ depth 1) errs)
+         (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires exactly 1 SSA token destination")))))
       ((equal cn "rt_otel_span_commit")
        (let ((tok (xa-air-v-otel-var-arg args 1)))
          (cond
-           ((null tok) (cons ostk (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit requires SSA var token")))
-           ((null ostk) (cons ostk (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit with empty OTel scope stack")))
-           ((fx<= depth min-d) (cons ostk (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit cannot mutate outer h.catch.enter checkpoint slot")))
+           ((null tok) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit requires SSA var token")))
+           ((null ostk) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit with empty OTel scope stack")))
+           ((fx<= depth min-d) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit cannot mutate outer h.catch.enter checkpoint slot")))
            ((or (not (eq (nth 0 (car ostk)) 'SPAN)) (not (equal (str (nth 1 (car ostk))) (str tok))))
-            (cons ostk (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit token does not match live top SPAN slot")))
+            (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit token does not match live top SPAN slot")))
            ((not (fx= (nth 2 (car ostk)) 0))
-            (cons ostk (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit double-commit on already-committed SPAN token")))
-           (t (cons (cons (list 'SPAN (nth 1 (car ostk)) 1) (cdr ostk)) errs)))))
+            (list ostk depth (xa-air-v-push-err errs fn-name blk-name src "rt_otel_span_commit double-commit on already-committed SPAN token")))
+           (t (list (cons (list 'SPAN (nth 1 (car ostk)) 1) (cdr ostk)) depth errs)))))
       ((not (null pop-k))
        (let ((tok (xa-air-v-otel-var-arg args 1)))
          (cond
-           ((null tok) (cons ostk (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires SSA var token"))))
-           ((null ostk) (cons ostk (xa-air-v-push-err errs fn-name blk-name src (cat cn " with empty OTel scope stack"))))
-           ((fx<= depth min-d) (cons ostk (xa-air-v-push-err errs fn-name blk-name src (cat cn " cannot pop outer h.catch.enter checkpoint slot"))))
+           ((null tok) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires SSA var token"))))
+           ((null ostk) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " with empty OTel scope stack"))))
+           ((fx<= depth min-d) (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " cannot pop outer h.catch.enter checkpoint slot"))))
            ((or (not (eq (nth 0 (car ostk)) pop-k)) (not (equal (str (nth 1 (car ostk))) (str tok))))
-            (cons ostk (xa-air-v-push-err errs fn-name blk-name src (cat cn " token or kind does not match live top OTel scope slot"))))
-           (t (cons (cdr ostk) errs)))))
+            (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " token or kind does not match live top OTel scope slot"))))
+           (t (list (cdr ostk) (fx- depth 1) errs)))))
       ((xa-air-v-otel-op-rt-p cn)
        (let ((tok (xa-air-v-otel-var-arg args 1)))
          (if (and (not (null tok)) (pairp ostk) (eq (nth 0 (car ostk)) 'SYNC_OP)
                   (equal (str (nth 1 (car ostk))) (str tok)))
-           (cons ostk errs)
-           (cons ostk (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires live top SYNC_OP token register"))))))
-      (t (cons ostk errs)))))
+           (list ostk depth errs)
+           (list ostk depth (xa-air-v-push-err errs fn-name blk-name src (cat cn " requires live top SYNC_OP token register"))))))
+      (t (list ostk depth errs)))))
 
-;; Step OTel LIFO scope-token stack and `h.catch.enter` checkpoints across all instructions of a block.
-(def- xa-air-v-otel-step-insts (insts i n ostk cchk blkidx fn-name blk-name errs htargets)
+;; Step OTel LIFO scope-token stack `(ostk, odepth)` and `h.catch.enter` checkpoints `(cchk, cdepth)` across a block.
+(def- xa-air-v-otel-step-insts (insts i n ostk odepth cchk cdepth blkidx fn-name blk-name errs htargets)
   (if (fx>= i n)
-    (list ostk cchk errs (reverse htargets))
+    (list ostk odepth cchk cdepth errs (reverse htargets))
     (let* ((inst (xa-air-v-inst-at insts i))
            (op (xa-air-inst-op inst))
            (opstr (str op))
@@ -23780,20 +23789,41 @@
         ((or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
          (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
                 (hid (if (pairp hes) (car (car hes)) nil))
-                (nht (if (null hid) htargets (cons (list hid ostk cchk) htargets)))
-                (ncchk (cons (cons (xa-list-len ostk) ostk) cchk)))
-           (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk ncchk blkidx fn-name blk-name errs nht)))
+                (nht (if (null hid) htargets (cons (list hid ostk odepth cchk cdepth) htargets)))
+                (ncchk (cons (cons odepth ostk) cchk)))
+           (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth ncchk (fx+ cdepth 1) blkidx fn-name blk-name errs nht)))
         ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
-         (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk (if (pairp cchk) (cdr cchk) nil) blkidx fn-name blk-name errs htargets))
+         (let ((nc (if (pairp cchk) (cdr cchk) nil))
+               (nd (if (fx> cdepth 0) (fx- cdepth 1) 0)))
+           (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth nc nd blkidx fn-name blk-name errs htargets)))
         ((equal opstr "call.rt")
          (let* ((args (xa-air-inst-args inst))
                 (cn (xa-air-v-callee-name args))
-                (sr (xa-air-v-otel-step-rt cn args (xa-air-inst-dsts inst) ostk cchk fn-name blk-name src errs)))
-           (xa-air-v-otel-step-insts insts (fx+ i 1) n (car sr) cchk blkidx fn-name blk-name (cdr sr) htargets)))
-        (t (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk cchk blkidx fn-name blk-name errs htargets))))))
+                (sr (xa-air-v-otel-step-rt cn args (xa-air-inst-dsts inst) ostk odepth cchk fn-name blk-name src errs)))
+           (xa-air-v-otel-step-insts insts (fx+ i 1) n (nth 0 sr) (nth 1 sr) cchk cdepth blkidx fn-name blk-name (nth 2 sr) htargets)))
+        (t (xa-air-v-otel-step-insts insts (fx+ i 1) n ostk odepth cchk cdepth blkidx fn-name blk-name errs htargets))))))
 
-;; Propagate one `(ostk, cchk)` state across outgoing CFG edges `(tb arg-ops ...)` with block-param renaming and OR-merge.
-(def- xa-air-v-otel-prop-edges (edges ostk cchk blocks ostk-m wl in-wl fn-name src errs)
+;; Check exit terminator OTel scope invariants: empty stack on `ret`/tailcall and no extra scopes above `S_catch` on `h.catch-ret`.
+(def- xa-air-v-otel-check-exit-term (term oostk odepth occhk fn-name bname errs)
+  (if (null term)
+    errs
+    (let ((top (str (xa-air-term-op term)))
+          (tsrc (xa-air-term-src term)))
+      (cond
+        ((and (equal top "ret") (not (null oostk)))
+         (xa-air-v-push-err errs fn-name bname tsrc "ret with non-empty OTel scope-token stack"))
+        ((and (xa-air-v-tailcall-op-p top) (not (null oostk)))
+         (xa-air-v-push-err errs fn-name bname tsrc (cat top " illegal with non-empty OTel scope-token stack")))
+        ((equal top "h.catch-ret")
+         (let ((min-d (if (null occhk) 0 (car (car occhk)))))
+           (if (fx> odepth min-d)
+             (xa-air-v-push-err errs fn-name bname tsrc
+               "h.catch-ret with unclosed OTel scope-token(s) above h.catch.enter checkpoint")
+             errs)))
+        (t errs)))))
+
+;; Propagate one `(ostk odepth cchk cdepth)` state across outgoing CFG edges with O(|params| + |ostk|) param maps and OR-merge.
+(def- xa-air-v-otel-prop-edges (edges ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src errs)
   (if (null edges)
     (list ostk-m wl in-wl errs)
     (let* ((ed (car edges))
@@ -23803,31 +23833,42 @@
            (tparams (xa-air-blk-params tblk))
            (hit (xa-sb-get tb ostk-m)))
       (if (null hit)
-        (let* ((ren (xa-air-v-otel-rename-stack ostk arg-ops tparams nil))
+        (let* ((apmap (if (or (null arg-ops) (null tparams)) nil (xa-air-v-otel-build-arg-pmap arg-ops tparams (map))))
+               (ren (if (null apmap) ostk (xa-air-v-otel-rename-stack ostk apmap nil)))
                (wp (xa-air-v-wl-push tb wl in-wl)))
-          (xa-air-v-otel-prop-edges (cdr edges) ostk cchk blocks
-            (xa-sb-put tb (cons ren cchk) ostk-m) (car wp) (cdr wp) fn-name src errs))
+          (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks
+            (xa-sb-put tb (list ren odepth cchk cdepth) ostk-m) (car wp) (cdr wp) fn-name src errs))
         (let* ((prev (cdr hit))
-               (mr (xa-air-v-otel-merge-stacks ostk (car prev) arg-ops tparams nil nil)))
+               (p-ostk (nth 0 prev))
+               (p-odep (nth 1 prev))
+               (p-cchk (nth 2 prev))
+               (p-cdep (nth 3 prev)))
           (cond
-            ((not (nth 0 mr))
-             (xa-air-v-otel-prop-edges (cdr edges) ostk cchk blocks ostk-m wl in-wl fn-name src
-               (xa-air-v-push-err errs fn-name (xa-air-blk-name tblk) src (nth 3 mr))))
-            ((not (fx= (xa-list-len cchk) (xa-list-len (cdr prev))))
-             (xa-air-v-otel-prop-edges (cdr edges) ostk cchk blocks ostk-m wl in-wl fn-name src
+            ((not (fx= odepth p-odep))
+             (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src
+               (xa-air-v-push-err errs fn-name (xa-air-blk-name tblk) src "OTel scope-token stack depth mismatch at merge block")))
+            ((not (fx= cdepth p-cdep))
+             (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src
                (xa-air-v-push-err errs fn-name (xa-air-blk-name tblk) src "OTel catch-checkpoint depth mismatch at merge block")))
-            ((nth 2 mr)
-             (let ((wp (xa-air-v-wl-push tb wl in-wl)))
-               (xa-air-v-otel-prop-edges (cdr edges) ostk cchk blocks
-                 (xa-sb-put tb (cons (nth 1 mr) (cdr prev)) ostk-m) (car wp) (cdr wp) fn-name src errs)))
-            (t (xa-air-v-otel-prop-edges (cdr edges) ostk cchk blocks ostk-m wl in-wl fn-name src errs))))))))
+            (t
+             (let* ((pamap (if (null tparams) nil (xa-air-v-otel-build-param-amap arg-ops tparams (map))))
+                    (mr (xa-air-v-otel-merge-stacks ostk p-ostk pamap nil nil)))
+               (cond
+                 ((not (nth 0 mr))
+                  (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src
+                    (xa-air-v-push-err errs fn-name (xa-air-blk-name tblk) src (nth 3 mr))))
+                 ((nth 2 mr)
+                  (let ((wp (xa-air-v-wl-push tb wl in-wl)))
+                    (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks
+                      (xa-sb-put tb (list (nth 1 mr) p-odep p-cchk p-cdep) ostk-m) (car wp) (cdr wp) fn-name src errs)))
+                 (t (xa-air-v-otel-prop-edges (cdr edges) ostk odepth cchk cdepth blocks ostk-m wl in-wl fn-name src errs)))))))))))
 
 ;; Propagate pre-`h.catch.enter` checkpoint stacks `S_catch` to each catch handler block.
 (def- xa-air-v-otel-prop-handlers (hlist blocks ostk-m wl in-wl fn-name errs)
   (if (null hlist)
     (list ostk-m wl in-wl errs)
     (let* ((h (car hlist))
-           (res (xa-air-v-otel-prop-edges (list (list (nth 0 h) nil nil)) (nth 1 h) (nth 2 h)
+           (res (xa-air-v-otel-prop-edges (list (list (nth 0 h) nil nil)) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h)
                   blocks ostk-m wl in-wl fn-name nil errs)))
       (xa-air-v-otel-prop-handlers (cdr hlist) blocks (nth 0 res) (nth 1 res) (nth 2 res) fn-name (nth 3 res)))))
 
@@ -23842,24 +23883,18 @@
            (blk (xa-air-v-blk-at blocks b))
            (bname (xa-air-blk-name blk))
            (insts (xa-air-blk-insts blk))
-           (sres (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts) (car st) (cdr st) blkidx fn-name bname errs nil))
+           (sres (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts)
+                   (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) blkidx fn-name bname errs nil))
            (oostk (nth 0 sres))
-           (occhk (nth 1 sres))
-           (e1 (nth 2 sres))
-           (hts (nth 3 sres))
+           (oodep (nth 1 sres))
+           (occhk (nth 2 sres))
+           (ocdep (nth 3 sres))
+           (e1 (nth 4 sres))
+           (hts (nth 5 sres))
            (term (xa-air-blk-term blk))
-           (e2 (if (null term)
-                 e1
-                 (let ((top (str (xa-air-term-op term)))
-                       (tsrc (xa-air-term-src term)))
-                   (cond
-                     ((and (equal top "ret") (not (null oostk)))
-                      (xa-air-v-push-err e1 fn-name bname tsrc "ret with non-empty OTel scope-token stack"))
-                     ((and (xa-air-v-tailcall-op-p top) (not (null oostk)))
-                      (xa-air-v-push-err e1 fn-name bname tsrc (cat top " illegal with non-empty OTel scope-token stack")))
-                     (t e1)))))
+           (e2 (xa-air-v-otel-check-exit-term term oostk oodep occhk fn-name bname e1))
            (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
-           (p1 (xa-air-v-otel-prop-edges tedges oostk occhk blocks ostk-m rem-wl rem-iwl fn-name
+           (p1 (xa-air-v-otel-prop-edges tedges oostk oodep occhk ocdep blocks ostk-m rem-wl rem-iwl fn-name
                  (if (null term) nil (xa-air-term-src term)) e2))
            (p2 (xa-air-v-otel-prop-handlers hts blocks (nth 0 p1) (nth 1 p1) (nth 2 p1) fn-name (nth 3 p1))))
       (xa-air-v-otel-scope-loop (nth 1 p2) (nth 2 p2) blocks blkidx (nth 0 p2) fn-name (nth 3 p2)))))
@@ -23874,20 +23909,12 @@
      (let* ((blk (xa-air-v-blk-at blocks b))
             (bname (xa-air-blk-name blk))
             (insts (xa-air-blk-insts blk))
-            (sres (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts) nil nil blkidx fn-name bname errs nil))
+            (sres (xa-air-v-otel-step-insts insts 0 (xa-air-v-ninsts insts) nil 0 nil 0 blkidx fn-name bname errs nil))
             (oostk (nth 0 sres))
-            (e1 (nth 2 sres))
-            (term (xa-air-blk-term blk))
-            (e2 (if (null term)
-                  e1
-                  (let ((top (str (xa-air-term-op term)))
-                        (tsrc (xa-air-term-src term)))
-                    (cond
-                      ((and (equal top "ret") (not (null oostk)))
-                       (xa-air-v-push-err e1 fn-name bname tsrc "ret with non-empty OTel scope-token stack"))
-                      ((and (xa-air-v-tailcall-op-p top) (not (null oostk)))
-                       (xa-air-v-push-err e1 fn-name bname tsrc (cat top " illegal with non-empty OTel scope-token stack")))
-                      (t e1))))))
+            (oodep (nth 1 sres))
+            (occhk (nth 2 sres))
+            (e1 (nth 4 sres))
+            (e2 (xa-air-v-otel-check-exit-term (xa-air-blk-term blk) oostk oodep occhk fn-name bname e1)))
        (xa-air-v-check-unreach-otel-scopes blocks (fx+ b 1) nb ostk-m blkidx fn-name e2)))))
 
 ;; Orchestrates LIFO catch/arena stack verification, OTel scope-token CFG verification, and arena lifetime kill checking.
@@ -23902,7 +23929,7 @@
              (blkidx (xa-air-fn-blkidx fn))
              (fn-name (xa-air-fn-name fn))
              (ores (xa-air-v-otel-scope-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx
-                     (xa-sb-put 0 (cons nil nil) (map)) fn-name e1))
+                     (xa-sb-put 0 (list nil 0 nil 0) (map)) fn-name e1))
              (e2 (xa-air-v-check-unreach-otel-scopes blocks 0 nb (car ores) blkidx fn-name (cdr ores))))
         (cons rstack-m e2)))))
 
@@ -331685,6 +331712,11 @@ BJ U2 ^ !BJ0 xA8w
                    (xa-pure-syntax-loop (cons (list (car args) bnd nil) (xa-pure-push-match (cdr args) bnd nil rem)))))
                 ((equal hn "recv-match")
                  (xa-pure-syntax-loop (xa-pure-push-match args bnd t rem)))
+                ((and (equal hn "otel-with-sync-op") (pairp args) (pairp (car args)) (pairp (cdr (car args)))
+                      (symbolp (car (car args))) (not (xa-str-in (string-downcase (str (car (car args)))) "defvar" "setq" "while")))
+                 (let* ((bs (car args))
+                        (nbnd (xa-avl-put (str (car bs)) t bnd)))
+                   (xa-pure-syntax-loop (cons (list (nth 1 bs) bnd nil) (xa-pure-push-items (cdr args) nbnd nil rem)))))
                 (t
                  (xa-pure-syntax-loop (xa-pure-push-items args bnd nil rem)))))))))))
 
@@ -348469,7 +348501,7 @@ BJ U2 ^ !BJ0 xA8w
     (cond
       ((equal h "__xa_trait_meta2") (xa-trmp-valid-trait2-p m))
       ((equal h "__xa_impl_meta2") (xa-trmp-valid-impl2-p m))
-      ((equal h "__xa_xif_feat") (and (xa-asm-proper-list-p m) (equal (xa-list-len m) 2) (xa-str-in (nth 1 m) "t15" "t18" "t21")))
+      ((equal h "__xa_xif_feat") (and (xa-asm-proper-list-p m) (equal (xa-list-len m) 2) (xa-str-in (nth 1 m) "t15" "t18" "t21" "otel")))
       (t nil))))
 
 ;; Orders interface records so every trait record (and every other declaration) is seeded before any impl
@@ -412016,6 +412048,12 @@ BJ U2 ^ !BJ0 xA8w
          (and (or (fx= c0 111) (fx= c0 116) (fx= c0 119))
               (or (not (null (xa-otel-form-spec hn))) (fx>= (xa-otel-kv-arity hn) 0))))))
 
+;; True when symbol name `nm` is shadowed by a lexical binding, module-level function (`xcmfuns`), or `extern-c`.
+(def- xa-otel-shadowed-p (nm bnd funs exts)
+  (or (and (not (null bnd)) (xa-sb-has-p nm bnd))
+      (and (not (null funs)) (xa-sb-has-p nm funs))
+      (xa-extern-c-p nm exts)))
+
 ;; Push `case` clause bodies onto the OTel presence scan stack, skipping datum keys.
 (def- xa-otel-has-push-case (cls stk)
   (if (null (pairp cls))
@@ -412023,36 +412061,43 @@ BJ U2 ^ !BJ0 xA8w
     (let ((cl (car cls)))
       (xa-otel-has-push-case (cdr cls) (if (pairp cl) (xa-rev-prepend (cdr cl) stk) stk)))))
 
-;; Fast explicit-stack AST check returning true iff any OTel form or `otel-kv-*` symbol appears in `stk`.
-(def- xa-otel-has-forms-stk-p (stk)
+;; Fast explicit-stack AST check returning true iff any unshadowed OTel form or `otel-kv-*` symbol appears in `stk`.
+(def- xa-otel-has-forms-stk-p (stk funs exts)
   (if (null stk)
     nil
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
-        ((symbolp x) (if (xa-otel-any-name-p (str x)) t (xa-otel-has-forms-stk-p rem)))
+        ((symbolp x)
+         (let ((sn (str x)))
+           (if (and (xa-otel-any-name-p sn) (not (xa-otel-shadowed-p sn nil funs exts)))
+             t
+             (xa-otel-has-forms-stk-p rem funs exts))))
         ((pairp x)
          (let ((hd (car x)))
            (cond
              ((and (symbolp hd) (or (eq hd 'quote) (eq hd '__xa_vec_lit)))
-              (xa-otel-has-forms-stk-p rem))
+              (xa-otel-has-forms-stk-p rem funs exts))
              ((and (symbolp hd) (eq hd 'case) (pairp (cdr x)))
-              (xa-otel-has-forms-stk-p (cons (nth 1 x) (xa-otel-has-push-case (cdr (cdr x)) rem))))
-             (t (xa-otel-has-forms-stk-p (cons hd (cons (cdr x) rem)))))))
-        (t (xa-otel-has-forms-stk-p rem))))))
+              (xa-otel-has-forms-stk-p (cons (nth 1 x) (xa-otel-has-push-case (cdr (cdr x)) rem)) funs exts))
+             (t (xa-otel-has-forms-stk-p (cons hd (cons (cdr x) rem)) funs exts)))))
+        (t (xa-otel-has-forms-stk-p rem funs exts))))))
 
 ;; Fast module-level OTel presence scan across `xcmfuns` and `xcmtops` for O(1) skip when absent.
-(def- xa-otel-has-forms-funs-p (names funs)
+(def- xa-otel-has-forms-funs-p (names funs exts)
   (if (null names)
     nil
     (let ((hit (xa-sb-get (car names) funs)))
-      (if (and (not (null hit)) (xa-otel-has-forms-stk-p (nth 3 (cdr hit))))
+      (if (and (not (null hit)) (xa-otel-has-forms-stk-p (nth 3 (cdr hit)) funs exts))
         t
-        (xa-otel-has-forms-funs-p (cdr names) funs)))))
+        (xa-otel-has-forms-funs-p (cdr names) funs exts)))))
 
-;; True iff module `mod` contains any Layer A OTel form or `otel-kv-*` constructor.
+;; True iff module `mod` contains any unshadowed Layer A OTel form or `otel-kv-*` constructor.
 (def xa-otel-has-forms-mod-p (mod)
-  (or (xa-otel-has-forms-funs-p (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod))
-      (xa-otel-has-forms-stk-p (xa-cmod-xcmtops mod))))
+  (let* ((funs (xa-cmod-xcmfuns mod))
+         (tt0 (xa-cmod-typtbl mod))
+         (exts (if (null tt0) nil (car (cdr tt0)))))
+    (or (xa-otel-has-forms-funs-p (xa-cmod-xcmfunord mod) funs exts)
+        (xa-otel-has-forms-stk-p (xa-cmod-xcmtops mod) funs exts))))
 
 ;; Remove list of variable names `ns` from AVL map `mp` (used when lexical bindings shadow an outer token).
 (def- xa-otel-avl-drop-list (ns mp)
@@ -412121,7 +412166,7 @@ BJ U2 ^ !BJ0 xA8w
       (xa-otel-tok-push-clauses (cdr cls) iscase bnd act out (xa-otel-tok-push es bnd act out stk)))))
 
 ;; Validate one unshadowed OTel special/builtin call `(hn . args)` for arity, shape, and `OtelSyncOpTok` whitelist.
-(def- xa-otel-tok-check-call (hn spec args bnd act out rem fnname)
+(def- xa-otel-tok-check-call (hn spec args bnd act out rem funs exts fnname)
   (let* ((kind (nth 0 spec))
          (mina (nth 1 spec))
          (maxa (nth 2 spec))
@@ -412140,21 +412185,27 @@ BJ U2 ^ !BJ0 xA8w
                   (nact (xa-avl-put tnm t act))
                   (nout (xa-avl-put tnm nil out))
                   (s1 (xa-otel-tok-push body nbnd nact nout rem)))
-             (xa-otel-tok-loop (cons (list (nth 1 bspec) bnd act out) s1) fnname)))))
+             (xa-otel-tok-loop (cons (list (nth 1 bspec) bnd act out) s1) funs exts fnname)))))
       ((eq kind 'op-tok)
        (let ((a0 (car args)))
          (cond
            ((and (symbolp a0) (not (null a0)) (xa-otel-tok-has-p (str a0) act))
-            (xa-otel-tok-loop (xa-otel-tok-push (cdr args) bnd act out rem) fnname))
+            (xa-otel-tok-loop (xa-otel-tok-push (cdr args) bnd act out rem) funs exts fnname))
            ((and (symbolp a0) (not (null a0)) (xa-otel-tok-has-p (str a0) out))
             (error (cat "OtelSyncOpTok error in " (cat fnname (cat ": non-escaping token " (cat (str a0) " cannot be captured in closure"))))))
            (t
             (error (cat "OtelSyncOpTok error in "
                      (cat fnname (cat ": " (cat hn " requires an unshadowed lexical OtelSyncOpTok bound by enclosing otel-with-sync-op (forged or non-token operand rejected)")))))))))
-      (t (xa-otel-tok-loop (xa-otel-tok-push args bnd act out rem) fnname)))))
+      (t (xa-otel-tok-loop (xa-otel-tok-push args bnd act out rem) funs exts fnname)))))
+
+;; Raise the canonical `OtelSyncOpTok` non-escape diagnostic for illegal reference/call/assignment to `nm`.
+(def- xa-otel-tok-escape-err (fnname nm)
+  (error (cat "OtelSyncOpTok error in "
+           (cat fnname (cat ": non-escaping token "
+                         (cat nm " may only appear as first operand of otel-ring-drain-op, otel-ack-export-op, or otel-finish-shutdown-op (cannot escape, call, assign, return, or capture in closure)"))))))
 
 ;; Explicit-stack Step A validator enforcing OTel arity/shapes and unconditional `OtelSyncOpTok` non-escape whitelist.
-(def- xa-otel-tok-loop (stk fnname)
+(def- xa-otel-tok-loop (stk funs exts fnname)
   (if (null stk)
     t
     (let* ((it (car stk)) (rem (cdr stk))
@@ -412164,37 +412215,37 @@ BJ U2 ^ !BJ0 xA8w
          (let ((nm (str expr)))
            (cond
              ((or (xa-otel-tok-has-p nm act) (xa-otel-tok-has-p nm out))
-              (error (cat "OtelSyncOpTok error in "
-                       (cat fnname (cat ": non-escaping token "
-                                     (cat nm " may only appear as first operand of otel-ring-drain-op, otel-ack-export-op, or otel-finish-shutdown-op (cannot escape, return, or capture in closure)"))))))
-             ((and (null (xa-sb-has-p nm bnd))
+              (xa-otel-tok-escape-err fnname nm))
+             ((and (null (xa-otel-shadowed-p nm bnd funs exts))
                    (or (equal nm "otel-ring-drain-op") (equal nm "otel-ack-export-op") (equal nm "otel-finish-shutdown-op")))
               (error (cat "OtelSyncOpTok error in " (cat fnname (cat ": " (cat nm " cannot be used as a first-class value"))))))
-             (t (xa-otel-tok-loop rem fnname)))))
-        ((not (pairp expr)) (xa-otel-tok-loop rem fnname))
+             (t (xa-otel-tok-loop rem funs exts fnname)))))
+        ((not (pairp expr)) (xa-otel-tok-loop rem funs exts fnname))
         (t
          (let ((hd (car expr)) (args (cdr expr)))
            (if (not (symbolp hd))
-             (xa-otel-tok-loop (xa-otel-tok-push expr bnd act out rem) fnname)
+             (xa-otel-tok-loop (xa-otel-tok-push expr bnd act out rem) funs exts fnname)
              (let ((hn (str hd)))
                (cond
-                 ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-otel-tok-loop rem fnname))
+                 ((or (xa-otel-tok-has-p hn act) (xa-otel-tok-has-p hn out))
+                  (xa-otel-tok-escape-err fnname hn))
+                 ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-otel-tok-loop rem funs exts fnname))
                  ((equal hn "let")
                   (if (pairp args)
-                    (xa-otel-tok-loop (xa-otel-tok-push-let (car args) (cdr args) nil bnd act out rem) fnname)
-                    (xa-otel-tok-loop rem fnname)))
+                    (xa-otel-tok-loop (xa-otel-tok-push-let (car args) (cdr args) nil bnd act out rem) funs exts fnname)
+                    (xa-otel-tok-loop rem funs exts fnname)))
                  ((equal hn "let*")
                   (if (pairp args)
-                    (xa-otel-tok-loop (xa-otel-tok-push-let (car args) (cdr args) t bnd act out rem) fnname)
-                    (xa-otel-tok-loop rem fnname)))
+                    (xa-otel-tok-loop (xa-otel-tok-push-let (car args) (cdr args) t bnd act out rem) funs exts fnname)
+                    (xa-otel-tok-loop rem funs exts fnname)))
                  ((or (equal hn "mv-let") (equal hn "bind"))
                   (if (and (pairp args) (pairp (cdr args)))
                     (let* ((pns (xa-pure-param-names (car args) nil))
                            (nb (xa-sym-set-add-list pns bnd))
                            (na (xa-otel-avl-drop-list pns act))
                            (no (xa-otel-avl-drop-list pns out)))
-                      (xa-otel-tok-loop (cons (list (nth 1 args) bnd act out) (xa-otel-tok-push (cdr (cdr args)) nb na no rem)) fnname))
-                    (xa-otel-tok-loop rem fnname)))
+                      (xa-otel-tok-loop (cons (list (nth 1 args) bnd act out) (xa-otel-tok-push (cdr (cdr args)) nb na no rem)) funs exts fnname))
+                    (xa-otel-tok-loop rem funs exts fnname)))
                  ((equal hn "lambda")
                   (if (pairp args)
                     (let* ((lh (xa-parse-lambda-hdr args))
@@ -412202,45 +412253,55 @@ BJ U2 ^ !BJ0 xA8w
                            (out1 (if (null act) out (xa-otel-merge-tok-set (xa-avl-keys-stk (list act) nil) act out)))
                            (nb (xa-sym-set-add-list pns bnd))
                            (no (xa-otel-avl-drop-list pns out1)))
-                      (xa-otel-tok-loop (xa-otel-tok-push (nth 4 lh) nb nil no rem) fnname))
-                    (xa-otel-tok-loop rem fnname)))
+                      (xa-otel-tok-loop (xa-otel-tok-push (nth 4 lh) nb nil no rem) funs exts fnname))
+                    (xa-otel-tok-loop rem funs exts fnname)))
                  ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
                   (let ((out1 (if (null act) out (xa-otel-merge-tok-set (xa-avl-keys-stk (list act) nil) act out))))
-                    (xa-otel-tok-loop (xa-otel-tok-push args bnd nil out1 rem) fnname)))
+                    (xa-otel-tok-loop (xa-otel-tok-push args bnd nil out1 rem) funs exts fnname)))
                  ((equal hn "cond")
-                  (xa-otel-tok-loop (xa-otel-tok-push-clauses args nil bnd act out rem) fnname))
+                  (xa-otel-tok-loop (xa-otel-tok-push-clauses args nil bnd act out rem) funs exts fnname))
                  ((equal hn "case")
                   (if (pairp args)
-                    (xa-otel-tok-loop (cons (list (car args) bnd act out) (xa-otel-tok-push-clauses (cdr args) t bnd act out rem)) fnname)
-                    (xa-otel-tok-loop rem fnname)))
-                 ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
-                  (xa-otel-tok-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd act out) rem) rem) fnname))
-                 ((and (null (xa-sb-has-p hn bnd)) (not (null (xa-otel-form-spec hn))))
-                  (xa-otel-tok-check-call hn (xa-otel-form-spec hn) args bnd act out rem fnname))
-                 ((and (null (xa-sb-has-p hn bnd)) (fx>= (xa-otel-kv-arity hn) 0))
+                    (xa-otel-tok-loop (cons (list (car args) bnd act out) (xa-otel-tok-push-clauses (cdr args) t bnd act out rem)) funs exts fnname)
+                    (xa-otel-tok-loop rem funs exts fnname)))
+                 ((or (equal hn "setq") (equal hn "__xa_setq"))
+                  (let* ((dst (if (pairp args) (car args) nil))
+                         (_chk (if (and (symbolp dst) (not (null dst))
+                                        (or (xa-otel-tok-has-p (str dst) act) (xa-otel-tok-has-p (str dst) out)))
+                                 (xa-otel-tok-escape-err fnname (str dst))
+                                 t)))
+                    (xa-otel-tok-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd act out) rem) rem) funs exts fnname)))
+                 ((equal hn "__xa_uniq")
+                  (xa-otel-tok-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd act out) rem) rem) funs exts fnname))
+                 ((and (null (xa-otel-shadowed-p hn bnd funs exts)) (not (null (xa-otel-form-spec hn))))
+                  (xa-otel-tok-check-call hn (xa-otel-form-spec hn) args bnd act out rem funs exts fnname))
+                 ((and (null (xa-otel-shadowed-p hn bnd funs exts)) (fx>= (xa-otel-kv-arity hn) 0))
                   (let ((want (xa-otel-kv-arity hn))
                         (got (if (xa-asm-proper-list-p args) (xa-list-len args) -1)))
                     (if (not (fx= got want))
                       (error (cat "OTel syntax error in " (cat fnname (cat ": wrong arity for " (cat hn (cat " (got " (cat (str got) ")")))))))
-                      (xa-otel-tok-loop (xa-otel-tok-push args bnd act out rem) fnname))))
-                 (t (xa-otel-tok-loop (xa-otel-tok-push args bnd act out rem) fnname)))))))))))
+                      (xa-otel-tok-loop (xa-otel-tok-push args bnd act out rem) funs exts fnname))))
+                 (t (xa-otel-tok-loop (xa-otel-tok-push args bnd act out rem) funs exts fnname)))))))))))
 
 ;; Run Step A arity/shape and `OtelSyncOpTok` validation across every function in `xcmfuns` and `xcmtops`.
-(def- xa-otel-validate-tokens-funs (names funs)
+(def- xa-otel-validate-tokens-funs (names funs exts)
   (if (null names)
     t
     (let* ((fn (car names)) (hit (xa-sb-get fn funs)))
       (if (null hit)
-        (xa-otel-validate-tokens-funs (cdr names) funs)
+        (xa-otel-validate-tokens-funs (cdr names) funs exts)
         (let* ((frec (cdr hit))
                (bnd0 (xa-sym-set-add-list (nth 2 frec) nil))
-               (_ok (xa-otel-tok-loop (xa-otel-tok-push (nth 3 frec) bnd0 nil nil nil) fn)))
-          (xa-otel-validate-tokens-funs (cdr names) funs))))))
+               (_ok (xa-otel-tok-loop (xa-otel-tok-push (nth 3 frec) bnd0 nil nil nil) funs exts fn)))
+          (xa-otel-validate-tokens-funs (cdr names) funs exts))))))
 
 ;; Entry point for unconditional Step A arity/shape and `OtelSyncOpTok` non-escape whitelist validation.
 (def xa-otel-validate-tokens-mod (mod)
-  (let* ((_f (xa-otel-validate-tokens-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod)))
-         (_t (xa-otel-tok-loop (xa-otel-tok-push (xa-cmod-xcmtops mod) nil nil nil nil) "<top-level>")))
+  (let* ((funs (xa-cmod-xcmfuns mod))
+         (tt0 (xa-cmod-typtbl mod))
+         (exts (if (null tt0) nil (car (cdr tt0))))
+         (_f (xa-otel-validate-tokens-funs (xa-cmod-xcmfunord mod) funs exts))
+         (_t (xa-otel-tok-loop (xa-otel-tok-push (xa-cmod-xcmtops mod) nil nil nil nil) funs exts "<top-level>")))
     t))
 
 ;; True when builtin/op name `hn` performs observable local or heap state mutation (disallowed in tracing metadata).
@@ -412283,85 +412344,152 @@ BJ U2 ^ !BJ0 xA8w
            (or (not (null (xa-sb-get (cat " ?xc " nm) globs)))
                (not (null (xa-sb-get (cat " ?xf " nm) globs)))))))
 
-;; Single-pass explicit-stack scanner computing `(list flags loc-edges-map ext-edges-map)` for an expression list.
-;; `flags` bits: 2=mutates, 4=escapes-return-val, 8=indirect-or-cap-impure.
-(def- xa-otel-scan-purity-loop (stk funs exts globs extm flg lm em)
+;; True when `hn` (or its `__xa_b_` unwrapped target) is a pure builtin, compiler-internal pure op, or pure `otel-kv-*`.
+(def- xa-otel-pure-builtin-p (hn)
+  (let ((bhn (xa-bi-name hn)))
+    (and (not (xa-otel-mutating-op-p bhn))
+         (null (xa-op-required-cap bhn))
+         (or (not (null (xa-builtin-info bhn)))
+             (fx>= (xa-otel-kv-arity bhn) 0)
+             (xa-str-in hn "__xa_raw_f64_struct" "__xa_raw_f64_ref" "__xa_raw_i64_struct" "__xa_raw_i64_ref"
+                           "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "__xa_plain_vec_p" "__xa_fixp" "__xa_lam_ret"
+                           "__xa_str_range_to_sym" "__xa_map_get_str_range" "__xa_str_range_eq" "__xa_str_range_to_str"
+                           "__xa_slice_chk" "__xa_map_lit" "__xa_vec_lit")
+             (xa-str-in bhn "make-map" "list" "cons" "car" "cdr" "caar" "cadr" "cdar" "cddr" "caddr" "cadddr"
+                            "+" "-" "*" "/" "mod" "fx+" "fx-" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor" "fxnot"
+                            "fxshl" "fxshr" "fx=" "fx<" "fx>" "fx<=" "fx>=" "=" "<" ">" "<=" ">="
+                            "f64+" "f64-" "f64*" "f64/" "f64=" "f64<" "f64>" "f64<=" "f64>="
+                            "eq" "equal" "not" "null" "cat" "sub" "str" "sym" "int" "len" "at" "put" "get" "has" "del"
+                            "byte" "vec" "map" "error" "values" "tuple" "pair" "pvec" "slice" "reverse" "append"
+                            "string-append" "string-length" "number-to-string" "symbol-to-string" "string-to-symbol"
+                            "string-downcase" "string-upcase" "string-find" "string-eq-at" "char-code-at"
+                            "vec-ref" "vec-len" "vec-set" "vec-make" "vec-push" "vec-append" "vec-sub" "vec-take"
+                            "vec-drop" "vec-tail" "map-get" "map-put" "map-has" "map-del" "map-keys" "map-len"
+                            "map-get-or" "get-or" "vec-get-or" "pvec-get-or" "list-head-or"
+                            "bytes-concat" "bytes-u32" "bytes-u64" "bytes-byte" "f64" "i64")))))
+
+;; True when `bhn` is a higher-order builtin whose first/callback argument can invoke a passed-in function value.
+(def- xa-otel-hof-bi-p (bhn)
+  (xa-str-in bhn "map-fold" "pmap" "pmap-vec" "pfold" "vec-map" "vec-fold" "list-map" "list-fold"
+                 "foldl" "foldr" "filter" "map-filter"))
+
+;; True when HOF callback argument `e` is safe to analyze structurally (literal lambda or non-lexical function symbol).
+(def- xa-otel-hof-cb-safe-p (e bnd)
+  (cond
+    ((symbolp e) (null (xa-sb-has-p (str e) bnd)))
+    ((and (pairp e) (symbolp (car e)) (equal (str (car e)) "lambda")) t)
+    (t nil)))
+
+;; Classify one non-call symbol operand `sn` for HOF function values, effectful refs, and undefined symbols.
+;; Returns `(list flg' lm' em' udef')`.
+(def- xa-otel-scan-sym-op (sn bnd funs exts globs extm flg lm em udef)
+  (cond
+    ((or (equal sn "nil") (equal sn "t") (and (fx> (len sn) 0) (fx= (at sn 0) 58)))
+     (list flg lm em udef))
+    ((xa-sb-has-p sn bnd) (list flg lm em udef))
+    ((not (null (xa-sb-get-val sn funs)))
+     (let ((fr (xa-sb-get-val sn funs)))
+       (if (null (nth 3 fr))
+         (list flg lm (put em (string-downcase sn) t) udef)
+         (list flg (put lm sn t) em udef))))
+    ((xa-extern-c-p sn exts) (list (fxor flg 8) lm em udef))
+    ((xa-otel-mutating-op-p (xa-bi-name sn)) (list (fxor flg 2) lm em udef))
+    ((not (null (xa-op-required-cap (xa-bi-name sn)))) (list (fxor flg 8) lm em udef))
+    ((xa-otel-ext-fn-p (string-downcase sn) globs extm)
+     (list flg lm (put em (string-downcase sn) t) udef))
+    ((xa-otel-pure-builtin-p sn) (list flg lm em udef))
+    ((and (not (null globs)) (not (null (xa-sb-get sn globs)))) (list flg lm em udef))
+    (t (list (fxor flg 16) lm em (if (null udef) sn udef)))))
+
+;; Single-pass explicit-stack scanner computing `(list flags loc-edges-map ext-edges-map first-undef)` for an expr list.
+;; `flags` bits: 2=mutates, 4=escapes-return-val, 8=indirect-or-cap-impure, 16=undefined-symbol.
+(def- xa-otel-scan-purity-loop (stk funs exts globs extm flg lm em udef)
   (if (null stk)
-    (list flg lm em)
+    (list flg lm em udef)
     (let* ((it (car stk)) (rem (cdr stk))
            (expr (nth 0 it)) (bnd (nth 1 it)) (cd (nth 2 it)))
-      (if (not (pairp expr))
-        (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em)
-        (let ((hd (car expr)) (args (cdr expr)))
-          (if (not (symbolp hd))
-            (xa-otel-scan-purity-loop (xa-otel-pg-push expr bnd cd rem) funs exts globs extm (fxor flg 8) lm em)
-            (let ((hn (str hd)))
-              (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em))
-                ((equal hn "let")
-                 (xa-otel-scan-purity-loop (if (pairp args) (xa-otel-pg-push-let (car args) (cdr args) nil bnd bnd cd rem) rem)
-                   funs exts globs extm flg lm em))
-                ((equal hn "let*")
-                 (xa-otel-scan-purity-loop (if (pairp args) (xa-otel-pg-push-let (car args) (cdr args) t bnd bnd cd rem) rem)
-                   funs exts globs extm flg lm em))
-                ((or (equal hn "mv-let") (equal hn "bind"))
-                 (if (and (pairp args) (pairp (cdr args)))
-                   (let ((nb (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd)))
-                     (xa-otel-scan-purity-loop (cons (list (nth 1 args) bnd cd) (xa-otel-pg-push (cdr (cdr args)) nb cd rem))
-                       funs exts globs extm flg lm em))
-                   (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em)))
-                ((equal hn "lambda")
-                 (if (pairp args)
-                   (let* ((lh (xa-parse-lambda-hdr args))
-                          (nb (xa-sym-set-add-list (nth 1 lh) bnd)))
-                     (xa-otel-scan-purity-loop (xa-otel-pg-push (nth 4 lh) nb 0 rem) funs exts globs extm flg lm em))
-                   (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em)))
-                ((equal hn "catch-return")
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd (fx+ cd 1) rem) funs exts globs extm flg lm em))
-                ((equal hn "return-val")
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm
-                   (if (fx<= cd 0) (fxor flg 4) flg) lm em))
-                ((equal hn "cond")
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push-cls args nil bnd cd rem) funs exts globs extm flg lm em))
-                ((equal hn "case")
-                 (xa-otel-scan-purity-loop (if (pairp args) (cons (list (car args) bnd cd) (xa-otel-pg-push-cls (cdr args) t bnd cd rem)) rem)
-                   funs exts globs extm flg lm em))
-                ((equal hn "__xa_uniq")
-                 (xa-otel-scan-purity-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd cd) rem) rem)
-                   funs exts globs extm flg lm em))
-                ((equal hn "__xa_setq")
-                 (xa-otel-scan-purity-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd cd) rem) rem)
-                   funs exts globs extm (fxor flg 2) lm em))
-                ((and (equal hn "otel-with-sync-op") (null (xa-sb-has-p hn bnd)) (pairp args) (pairp (car args)))
-                 (let* ((nb (xa-avl-put (str (car (car args))) t bnd))
-                        (s1 (xa-otel-pg-push (cdr args) nb cd rem)))
-                   (xa-otel-scan-purity-loop (cons (list (nth 1 (car args)) bnd cd) s1)
-                     funs exts globs extm (fxor flg 8) lm em)))
-                ((xa-str-in hn "if" "and" "or" "progn" "values" "with-arena")
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm em))
-                ((xa-sb-has-p hn bnd)
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em))
-                ((xa-otel-mutating-op-p hn)
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 2) lm em))
-                ((or (equal hn "funcall") (equal hn "apply") (equal hn "__xa_par_run") (equal hn "__xa_future"))
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em))
-                ((xa-extern-c-p hn exts)
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em))
-                ((not (null (xa-sb-get-val hn funs)))
-                 (let ((fr (xa-sb-get-val hn funs)))
-                   (if (null (nth 3 fr))
-                     (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm (put em (string-downcase hn) t))
-                     (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg (put lm hn t) em))))
-                ((not (null (xa-op-required-cap hn)))
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em))
-                ((and (null (xa-builtin-info hn)) (fx< (xa-otel-kv-arity hn) 0) (null (xa-otel-form-spec hn))
-                      (not (xa-str-in hn "list" "cons" "car" "cdr" "caar" "cadr" "cdar" "cddr" "caddr" "cadddr"
-                                      "+" "-" "*" "/" "fx+" "fx-" "fx*" "fx/" "fxmod" "fx=" "fx<" "fx>" "fx<=" "fx>="
-                                      "=" "<" ">" "<=" ">=" "f64+" "f64-" "f64*" "f64/" "f64=" "f64<" "f64>" "f64<=" "f64>="
-                                      "eq" "equal" "cat" "sub" "str" "sym" "int" "len" "at" "put" "get" "has" "del" "byte" "vec" "map" "error")))
-                 (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm (put em (string-downcase hn) t)))
-                (t (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm em))))))))))
+      (cond
+        ((symbolp expr)
+         (let ((sr (xa-otel-scan-sym-op (str expr) bnd funs exts globs extm flg lm em udef)))
+           (xa-otel-scan-purity-loop rem funs exts globs extm (nth 0 sr) (nth 1 sr) (nth 2 sr) (nth 3 sr))))
+        ((not (pairp expr))
+         (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em udef))
+        (t
+         (let ((hd (car expr)) (args (cdr expr)))
+           (if (not (symbolp hd))
+             (xa-otel-scan-purity-loop (xa-otel-pg-push expr bnd cd rem) funs exts globs extm (fxor flg 8) lm em udef)
+             (let* ((hn (str hd)) (bhn (xa-bi-name hn)))
+               (cond
+                 ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+                  (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em udef))
+                 ((equal hn "let")
+                  (xa-otel-scan-purity-loop (if (pairp args) (xa-otel-pg-push-let (car args) (cdr args) nil bnd bnd cd rem) rem)
+                    funs exts globs extm flg lm em udef))
+                 ((equal hn "let*")
+                  (xa-otel-scan-purity-loop (if (pairp args) (xa-otel-pg-push-let (car args) (cdr args) t bnd bnd cd rem) rem)
+                    funs exts globs extm flg lm em udef))
+                 ((or (equal hn "mv-let") (equal hn "bind"))
+                  (if (and (pairp args) (pairp (cdr args)))
+                    (let ((nb (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd)))
+                      (xa-otel-scan-purity-loop (cons (list (nth 1 args) bnd cd) (xa-otel-pg-push (cdr (cdr args)) nb cd rem))
+                        funs exts globs extm flg lm em udef))
+                    (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em udef)))
+                 ((equal hn "lambda")
+                  (if (pairp args)
+                    (let* ((lh (xa-parse-lambda-hdr args))
+                           (nb (xa-sym-set-add-list (nth 1 lh) bnd)))
+                      (xa-otel-scan-purity-loop (xa-otel-pg-push (nth 4 lh) nb 0 rem) funs exts globs extm flg lm em udef))
+                    (xa-otel-scan-purity-loop rem funs exts globs extm flg lm em udef)))
+                 ((equal hn "catch-return")
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd (fx+ cd 1) rem) funs exts globs extm flg lm em udef))
+                 ((equal hn "return-val")
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm
+                    (if (fx<= cd 0) (fxor flg 4) flg) lm em udef))
+                 ((equal hn "cond")
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push-cls args nil bnd cd rem) funs exts globs extm flg lm em udef))
+                 ((equal hn "case")
+                  (xa-otel-scan-purity-loop (if (pairp args) (cons (list (car args) bnd cd) (xa-otel-pg-push-cls (cdr args) t bnd cd rem)) rem)
+                    funs exts globs extm flg lm em udef))
+                 ((equal hn "__xa_uniq")
+                  (xa-otel-scan-purity-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd cd) rem) rem)
+                    funs exts globs extm flg lm em udef))
+                 ((equal hn "__xa_setq")
+                  (xa-otel-scan-purity-loop (if (pairp (cdr args)) (cons (list (nth 1 args) bnd cd) rem) rem)
+                    funs exts globs extm (fxor flg 2) lm em udef))
+                 ((and (equal hn "otel-with-sync-op") (null (xa-otel-shadowed-p hn bnd funs exts)) (pairp args) (pairp (car args)))
+                  (let* ((nb (xa-avl-put (str (car (car args))) t bnd))
+                         (s1 (xa-otel-pg-push (cdr args) nb cd rem)))
+                    (xa-otel-scan-purity-loop (cons (list (nth 1 (car args)) bnd cd) s1)
+                      funs exts globs extm (fxor flg 8) lm em udef)))
+                 ((xa-str-in hn "if" "and" "or" "progn" "values" "with-arena")
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm em udef))
+                 ((xa-sb-has-p hn bnd)
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em udef))
+                 ((not (null (xa-sb-get-val hn funs)))
+                  (let ((fr (xa-sb-get-val hn funs)))
+                    (if (null (nth 3 fr))
+                      (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm (put em (string-downcase hn) t) udef)
+                      (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg (put lm hn t) em udef))))
+                 ((xa-extern-c-p hn exts)
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em udef))
+                 ((xa-otel-mutating-op-p bhn)
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 2) lm em udef))
+                 ((or (equal bhn "funcall") (equal bhn "apply") (equal hn "__xa_par_run") (equal hn "__xa_future"))
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em udef))
+                 ((not (null (xa-op-required-cap bhn)))
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 8) lm em udef))
+                 ((xa-otel-pure-builtin-p hn)
+                  (let ((hof-ind (and (xa-otel-hof-bi-p bhn) (pairp args)
+                                      (or (not (xa-otel-hof-cb-safe-p (car args) bnd))
+                                          (and (equal bhn "pfold") (pairp (cdr args))
+                                               (not (xa-otel-hof-cb-safe-p (nth 1 args) bnd)))))))
+                    (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm
+                      (if hof-ind (fxor flg 8) flg) lm em udef)))
+                 ((xa-otel-ext-fn-p (string-downcase hn) globs extm)
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm flg lm (put em (string-downcase hn) t) udef))
+                 (t
+                  (xa-otel-scan-purity-loop (xa-otel-pg-push args bnd cd rem) funs exts globs extm (fxor flg 16) lm em
+                    (if (null udef) hn udef))))))))))))
 
 ;; Build per-function purity/call-graph map `fn -> (list flags loc-edges ext-edges)` for all defs in `mod`.
 (def- xa-otel-build-pgraph-loop (names funs fncaps exts globs extm pubs acc)
@@ -412372,14 +412500,16 @@ BJ U2 ^ !BJ0 xA8w
         (xa-otel-build-pgraph-loop (cdr names) funs fncaps exts globs extm pubs acc)
         (let* ((frec (cdr hit))
                (bnd0 (xa-sym-set-add-list (nth 2 frec) nil))
-               (sr (xa-otel-scan-purity-loop (xa-otel-pg-push (nth 3 frec) bnd0 0 nil) funs exts globs extm 0 (map) (map)))
+               (sr (xa-otel-scan-purity-loop (xa-otel-pg-push (nth 3 frec) bnd0 0 nil) funs exts globs extm 0 (map) (map) nil))
                (fchit (xa-sb-get fn fncaps))
                (dcaps (if (or (null fchit) (null (cdr fchit))) nil (car (cdr fchit))))
                (cm (xa-caps-to-mask dcaps))
                (low (string-downcase fn))
                (xhit (if (null globs) nil (xa-sb-get (cat " ?xf " low) globs)))
                (xm (if (and (not (null xhit)) (numberp (cdr xhit))) (cdr xhit) 0))
-               (f0 (fxor (nth 0 sr) (if (or (fx> cm 0) (fx> xm 0)) 8 0)))
+               (rawf (nth 0 sr))
+               (sflg (fxor (fxand rawf 14) (if (not (fx= (fxand rawf 16) 0)) 8 0)))
+               (f0 (fxor sflg (if (or (fx> cm 0) (fx> xm 0)) 8 0)))
                (f1 (fxor f0 (if (has pubs fn) 1 0))))
           (xa-otel-build-pgraph-loop (cdr names) funs fncaps exts globs extm pubs
             (put acc fn (list f1 (map-keys (nth 1 sr)) (map-keys (nth 2 sr))))))))))
@@ -412394,60 +412524,60 @@ BJ U2 ^ !BJ0 xA8w
          (pubs (xa-air-opt-lca-to-set pubs-l (map))))
     (xa-otel-build-pgraph-loop (xa-cmod-xcmfunord mod) funs (xa-cmod-fncaps mod) exts globs nil pubs (map))))
 
-;; Collect all metadata operand expressions of OTel forms 2-11 from `stk` into `acc` (tagged `(fnname . expr)`).
-(def- xa-otel-collect-meta-loop (stk fnname acc)
+;; Collect all metadata operand expressions of unshadowed OTel forms 2-11 from `stk` into `acc` (`(list fn expr bnd)`).
+(def- xa-otel-collect-meta-loop (stk funs exts fnname acc)
   (if (null stk)
     acc
     (let* ((it (car stk)) (rem (cdr stk)) (expr (car it)) (bnd (cdr it)))
       (if (not (pairp expr))
-        (xa-otel-collect-meta-loop rem fnname acc)
+        (xa-otel-collect-meta-loop rem funs exts fnname acc)
         (let ((hd (car expr)) (args (cdr expr)))
           (if (not (symbolp hd))
-            (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem expr) fnname acc)
+            (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem expr) funs exts fnname acc)
             (let ((hn (str hd)))
               (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-otel-collect-meta-loop rem fnname acc))
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-otel-collect-meta-loop rem funs exts fnname acc))
                 ((equal hn "let")
                  (if (pairp args)
                    (let* ((bnds (car args)) (nb (xa-sym-set-add-list (xa-cap-let-names bnds nil) bnd))
                           (s1 (xa-push-let-rhss bnds bnd (xa-push-exprs-with nb rem (cdr args)))))
-                     (xa-otel-collect-meta-loop s1 fnname acc))
-                   (xa-otel-collect-meta-loop rem fnname acc)))
+                     (xa-otel-collect-meta-loop s1 funs exts fnname acc))
+                   (xa-otel-collect-meta-loop rem funs exts fnname acc)))
                 ((equal hn "let*")
                  (if (pairp args)
                    (let ((pr (xa-cap-push-letstar (car args) bnd rem)))
-                     (xa-otel-collect-meta-loop (xa-push-exprs-with (car pr) (cdr pr) (cdr args)) fnname acc))
-                   (xa-otel-collect-meta-loop rem fnname acc)))
+                     (xa-otel-collect-meta-loop (xa-push-exprs-with (car pr) (cdr pr) (cdr args)) funs exts fnname acc))
+                   (xa-otel-collect-meta-loop rem funs exts fnname acc)))
                 ((or (equal hn "mv-let") (equal hn "bind"))
                  (if (and (pairp args) (pairp (cdr args)))
                    (let ((nb (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd)))
-                     (xa-otel-collect-meta-loop (cons (cons (nth 1 args) bnd) (xa-push-exprs-with nb rem (cdr (cdr args)))) fnname acc))
-                   (xa-otel-collect-meta-loop rem fnname acc)))
+                     (xa-otel-collect-meta-loop (cons (cons (nth 1 args) bnd) (xa-push-exprs-with nb rem (cdr (cdr args)))) funs exts fnname acc))
+                   (xa-otel-collect-meta-loop rem funs exts fnname acc)))
                 ((equal hn "lambda")
                  (if (pairp args)
                    (let* ((lh (xa-parse-lambda-hdr args)) (nb (xa-sym-set-add-list (nth 1 lh) bnd)))
-                     (xa-otel-collect-meta-loop (xa-push-exprs-with nb rem (nth 4 lh)) fnname acc))
-                   (xa-otel-collect-meta-loop rem fnname acc)))
-                ((equal hn "cond") (xa-otel-collect-meta-loop (xa-push-cond-clauses args bnd rem) fnname acc))
+                     (xa-otel-collect-meta-loop (xa-push-exprs-with nb rem (nth 4 lh)) funs exts fnname acc))
+                   (xa-otel-collect-meta-loop rem funs exts fnname acc)))
+                ((equal hn "cond") (xa-otel-collect-meta-loop (xa-push-cond-clauses args bnd rem) funs exts fnname acc))
                 ((equal hn "case")
                  (if (pairp args)
-                   (xa-otel-collect-meta-loop (cons (cons (car args) bnd) (xa-push-case-clauses (cdr args) bnd rem)) fnname acc)
-                   (xa-otel-collect-meta-loop rem fnname acc)))
-                ((and (equal hn "otel-with-sync-op") (null (xa-sb-has-p hn bnd)) (pairp args) (pairp (car args)))
+                   (xa-otel-collect-meta-loop (cons (cons (car args) bnd) (xa-push-case-clauses (cdr args) bnd rem)) funs exts fnname acc)
+                   (xa-otel-collect-meta-loop rem funs exts fnname acc)))
+                ((and (equal hn "otel-with-sync-op") (null (xa-otel-shadowed-p hn bnd funs exts)) (pairp args) (pairp (car args)))
                  (let ((nb (xa-avl-put (str (car (car args))) t bnd)))
-                   (xa-otel-collect-meta-loop (cons (cons (nth 1 (car args)) bnd) (xa-push-exprs-with nb rem (cdr args))) fnname acc)))
-                ((and (equal hn "with-span") (null (xa-sb-has-p hn bnd)) (pairp args) (pairp (cdr args)))
-                 (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem (cdr (cdr args))) fnname
+                   (xa-otel-collect-meta-loop (cons (cons (nth 1 (car args)) bnd) (xa-push-exprs-with nb rem (cdr args))) funs exts fnname acc)))
+                ((and (equal hn "with-span") (null (xa-otel-shadowed-p hn bnd funs exts)) (pairp args) (pairp (cdr args)))
+                 (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem (cdr (cdr args))) funs exts fnname
                    (cons (list fnname (nth 1 args) bnd) (cons (list fnname (car args) bnd) acc))))
                 ((and (or (equal hn "with-span-kind") (equal hn "otel-with-ctx"))
-                      (null (xa-sb-has-p hn bnd)) (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
-                 (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem (cdr (cdr (cdr args)))) fnname
+                      (null (xa-otel-shadowed-p hn bnd funs exts)) (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                 (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem (cdr (cdr (cdr args)))) funs exts fnname
                    (cons (list fnname (nth 2 args) bnd)
                      (cons (list fnname (nth 1 args) bnd) (cons (list fnname (car args) bnd) acc)))))
                 ((and (xa-str-in hn "trace-event" "trace-attr" "trace-link" "otel-span-set-status")
-                      (null (xa-sb-has-p hn bnd)))
-                 (xa-otel-collect-meta-loop rem fnname (xa-otel-collect-meta-args args fnname bnd acc)))
-                (t (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem args) fnname acc))))))))))
+                      (null (xa-otel-shadowed-p hn bnd funs exts)))
+                 (xa-otel-collect-meta-loop rem funs exts fnname (xa-otel-collect-meta-args args fnname bnd acc)))
+                (t (xa-otel-collect-meta-loop (xa-push-exprs-with bnd rem args) funs exts fnname acc))))))))))
 
 ;; Append each metadata argument in `args` as `(list fnname arg bnd)` onto `acc`.
 (def- xa-otel-collect-meta-args (args fnname bnd acc)
@@ -412486,14 +412616,16 @@ BJ U2 ^ !BJ0 xA8w
         (error (cat "OTel metadata purity error in " (cat fnname (cat ": metadata calls effectful import " ex))))
         (xa-otel-meta-record-exts (cdr eeds) globs fnname (put ext-acc ex (cons 0 1)))))))
 
-;; Validate every collected metadata expression against `xa-otel-meta-pure-p` and return updated `CAP_SOURCE_DEP` map.
+;; Validate every collected metadata expression against `xa-otel-meta-pure-p` (and undefined symbols) and return `CAP_SOURCE_DEP`.
 (def- xa-otel-check-meta-list (items funs exts globs pgraph memo csrcdep)
   (if (null items)
     csrcdep
     (let* ((it (car items)) (fnname (nth 0 it)) (expr (nth 1 it)) (bnd (nth 2 it))
-           (sr (xa-otel-scan-purity-loop (list (list expr bnd 0)) funs exts globs nil 0 (map) (map)))
+           (sr (xa-otel-scan-purity-loop (list (list expr bnd 0)) funs exts globs nil 0 (map) (map) nil))
            (flg (nth 0 sr)))
       (cond
+        ((not (fx= (fxand flg 16) 0))
+         (error (cat "OTel metadata error in " (cat fnname (cat ": undefined symbol " (str (nth 3 sr)))))))
         ((not (fx= (fxand flg 2) 0))
          (error (cat "OTel metadata purity error in " (cat fnname ": metadata expression mutates state"))))
         ((not (fx= (fxand flg 4) 0))
@@ -412506,16 +412638,37 @@ BJ U2 ^ !BJ0 xA8w
            (xa-otel-check-meta-list (cdr items) funs exts globs pgraph (car dr) (cdr dr))))))))
 
 ;; Collect metadata items across all functions in `names`.
-(def- xa-otel-collect-meta-funs (names funs acc)
+(def- xa-otel-collect-meta-funs (names funs exts acc)
   (if (null names)
     acc
     (let* ((fn (car names)) (hit (xa-sb-get fn funs)))
       (if (null hit)
-        (xa-otel-collect-meta-funs (cdr names) funs acc)
+        (xa-otel-collect-meta-funs (cdr names) funs exts acc)
         (let* ((frec (cdr hit))
                (bnd0 (xa-sym-set-add-list (nth 2 frec) nil))
-               (a1 (xa-otel-collect-meta-loop (xa-push-exprs-with bnd0 nil (nth 3 frec)) fn acc)))
-          (xa-otel-collect-meta-funs (cdr names) funs a1))))))
+               (a1 (xa-otel-collect-meta-loop (xa-push-exprs-with bnd0 nil (nth 3 frec)) funs exts fn acc)))
+          (xa-otel-collect-meta-funs (cdr names) funs exts a1))))))
+
+;; Compute the capability mask required by unshadowed OTel forms inside top-level expression list `tops`.
+(def- xa-otel-top-cap-mask-loop (stk funs exts acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-otel-top-cap-mask-loop rem funs exts acc))
+        ((and (symbolp (car x)) (or (eq (car x) 'quote) (eq (car x) '__xa_vec_lit)))
+         (xa-otel-top-cap-mask-loop rem funs exts acc))
+        ((symbolp (car x))
+         (let* ((hn (str (car x)))
+                (req (if (xa-otel-shadowed-p hn nil funs exts) nil (xa-op-required-cap hn)))
+                (m (cond
+                     ((null req) 0)
+                     ((equal req "trace") 1024)
+                     ((equal req "trace+io") 1025)
+                     ((equal req "trace+io+exec") 1041)
+                     (t 0))))
+           (xa-otel-top-cap-mask-loop (xa-rev-prepend (cdr x) rem) funs exts (fxor acc m))))
+        (t (xa-otel-top-cap-mask-loop (cons (car x) (cons (cdr x) rem)) funs exts acc))))))
 
 ;; Snapshot pre-erasure capability masks (`pre_otel_cap_map`) for all functions in `mod` into a lowercase name -> mask map.
 (def- xa-otel-snapshot-precap (names fncaps globs acc)
@@ -412552,13 +412705,53 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-otel-strip-trace-globs (ks globs)
   (if (null ks)
     globs
-    (let ((k (car ks)))
+    (let ((k (car ks))
+          (not-trace (fxxor (xa-cap-all-mask) 1024)))
       (if (and (fx>= (len k) 6) (equal (sub k 0 5) " ?xf "))
         (let* ((h (xa-sb-get k globs)) (v (if (null h) 0 (cdr h))))
           (if (and (numberp v) (not (fx= (fxand v 1024) 0)))
-            (xa-otel-strip-trace-globs (cdr ks) (xa-sb-put k (fxand v 1023) globs))
+            (xa-otel-strip-trace-globs (cdr ks) (xa-sb-put k (fxand v not-trace) globs))
             (xa-otel-strip-trace-globs (cdr ks) globs)))
         (xa-otel-strip-trace-globs (cdr ks) globs)))))
+
+;; Enforce pre-erasure `!trace` capability requirements on surviving reachable functions and top-level forms after shaking.
+(def- xa-otel-check-precap-mask (fn cm has-cspec allowed deny-mask)
+  (cond
+    ((fx= cm 0) t)
+    ((and (not (fx= deny-mask 0)) (not (fx= (fxand cm deny-mask) 0)))
+     (error (cat "Capability error in " (cat fn ": target forbids required OTel capability"))))
+    ((and has-cspec (not (fx= (fxand cm 1024) 0)) (null (xa-cap-allowed-p "trace" allowed)))
+     (error (cat "Capability error in " (cat fn ": OTel form requires capability trace"))))
+    ((and has-cspec (not (fx= (fxand cm 1) 0)) (null (xa-cap-allowed-p "io" allowed)))
+     (error (cat "Capability error in " (cat fn ": OTel provider form requires capability io"))))
+    ((and has-cspec (not (fx= (fxand cm 16) 0)) (null (xa-cap-allowed-p "exec" allowed)))
+     (error (cat "Capability error in " (cat fn ": otel-after-fork requires capability exec"))))
+    (t t)))
+
+;; Walk surviving functions in `names` checking their snapshotted pre-erasure OTel cap masks against `allowed` and `deny-mask`.
+(def- xa-otel-check-precap-funs (names precap has-cspec allowed deny-mask)
+  (if (null names)
+    t
+    (let* ((fn (car names))
+           (cm (get precap (string-downcase fn)))
+           (_ok (if (numberp cm) (xa-otel-check-precap-mask fn cm has-cspec allowed deny-mask) t)))
+      (xa-otel-check-precap-funs (cdr names) precap has-cspec allowed deny-mask))))
+
+;; Post-shake static capability enforcement over ` ?xotel_precap ` so reachable erased OTel forms still honor `--caps` and target denies.
+(def xa-otel-check-post-shake-caps (mod)
+  (let* ((globs (xa-cmod-xcmglobs mod))
+         (h (if (null globs) nil (xa-sb-get " ?xotel_precap " globs))))
+    (if (or (null h) (null (cdr h)))
+      mod
+      (let* ((precap (cdr h))
+             (cspec (xa-cmod-caps mod))
+             (has-cspec (not (null cspec)))
+             (allowed (if has-cspec (cdr cspec) nil))
+             (deny (xa-caps-eff-deny-mask mod))
+             (_f (xa-otel-check-precap-funs (xa-cmod-xcmfunord mod) precap has-cspec allowed deny))
+             (tcm (get precap "<top-level>"))
+             (_t (if (numberp tcm) (xa-otel-check-precap-mask "<top-level>" tcm has-cspec allowed deny) t)))
+        mod))))
 
 ;; Build `(progn a0 a1 ... res)` preserving left-to-right operand evaluation (or `res` alone when `args` is empty).
 (def- xa-otel-mk-progn-ret (args res)
@@ -412586,36 +412779,45 @@ BJ U2 ^ !BJ0 xA8w
     (cond
       ((equal hn "otel-enabled-p") nil)
       ((equal hn "with-span")
-       (cons 'progn (cons (list 'string-length (nth 0 rargs)) (cons (nth 1 rargs) (cdr (cdr rargs))))))
+       (cons 'progn (cons (list '__xa_b_string-length (nth 0 rargs))
+                      (cons (list '__xa_uniq '__xa_oattrs (nth 1 rargs) (list 'quote 'list)) (cdr (cdr rargs))))))
       ((equal hn "with-span-kind")
-       (cons 'progn (cons (list 'fx+ (nth 0 rargs) 0) (cons (list 'string-length (nth 1 rargs)) (cons (nth 2 rargs) (cdr (cdr (cdr rargs))))))))
-      ((equal hn "trace-event") (list 'progn (list 'string-length (nth 0 rargs)) (nth 1 rargs) nil))
-      ((equal hn "trace-attr") (list 'progn (nth 0 rargs) nil))
+       (cons 'progn (cons (list '__xa_b_fx+ (nth 0 rargs) 0)
+                      (cons (list '__xa_b_string-length (nth 1 rargs))
+                        (cons (list '__xa_uniq '__xa_oattrs (nth 2 rargs) (list 'quote 'list)) (cdr (cdr (cdr rargs))))))))
+      ((equal hn "trace-event")
+       (list 'progn (list '__xa_b_string-length (nth 0 rargs))
+             (list '__xa_uniq '__xa_oattrs (nth 1 rargs) (list 'quote 'list)) nil))
+      ((equal hn "trace-attr")
+       (list 'progn (list '__xa_uniq '__xa_okv (nth 0 rargs) (list 'quote 'pair)) nil))
       ((equal hn "trace-link")
-       (list 'progn (list 'string-length (nth 0 rargs)) (list 'string-length (nth 1 rargs)) (nth 2 rargs) nil))
+       (list 'progn (list '__xa_b_string-length (nth 0 rargs)) (list '__xa_b_string-length (nth 1 rargs))
+             (list '__xa_uniq '__xa_oattrs (nth 2 rargs) (list 'quote 'list)) nil))
       ((equal hn "otel-span-set-status")
-       (list 'progn (list 'fx+ (nth 0 rargs) 0) (list 'string-length (nth 1 rargs)) nil))
+       (list 'progn (list '__xa_b_fx+ (nth 0 rargs) 0) (list '__xa_b_string-length (nth 1 rargs)) nil))
       ((or (equal hn "otel-ctx-get") (equal hn "otel-ctx-tracestate") (equal hn "otel-ctx-baggage")) "")
       ((equal hn "otel-with-ctx")
-       (cons 'progn (cons (list 'string-length (nth 0 rargs)) (cons (list 'string-length (nth 1 rargs)) (cons (list 'string-length (nth 2 rargs)) (cdr (cdr (cdr rargs))))))))
+       (cons 'progn (cons (list '__xa_b_string-length (nth 0 rargs))
+                      (cons (list '__xa_b_string-length (nth 1 rargs))
+                        (cons (list '__xa_b_string-length (nth 2 rargs)) (cdr (cdr (cdr rargs))))))))
       ((equal hn "otel-claim-drain-cap") '(cons t nil))
       ((equal hn "otel-release-drain-cap") (list 'progn (nth 0 rargs) '(cons t nil)))
       ((equal hn "otel-set-sampler-cfg")
-       (list 'progn (nth 0 rargs) (list 'fx+ (nth 1 rargs) 0) (list 'fx+ (nth 2 rargs) 0) '(cons t nil)))
+       (list 'progn (nth 0 rargs) (list '__xa_b_fx+ (nth 1 rargs) 0) (list '__xa_b_fx+ (nth 2 rargs) 0) '(cons t nil)))
       ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op"))
-       (list 'progn (nth 0 rargs) (list 'fx+ (nth 1 rargs) 0) '(cons t (vec))))
+       (list 'progn (nth 0 rargs) (list '__xa_b_fx+ (nth 1 rargs) 0) '(cons t (vec))))
       ((equal hn "otel-provider-activate")
-       (list 'progn (nth 0 rargs) (list 'fx+ (nth 1 rargs) 0) (list 'fx+ (nth 2 rargs) 0) '(cons t 0)))
+       (list 'progn (nth 0 rargs) (list '__xa_b_fx+ (nth 1 rargs) 0) (list '__xa_b_fx+ (nth 2 rargs) 0) '(cons t 0)))
       ((or (equal hn "otel-provider-begin-shutdown") (equal hn "otel-flush-fence-begin") (equal hn "otel-refresh-clock-offset"))
        (list 'progn (nth 0 rargs) '(cons t 0)))
       ((or (equal hn "otel-provider-finish-shutdown") (equal hn "otel-finish-shutdown-op"))
-       (list 'progn (nth 0 rargs) (nth 1 rargs) (list 'fx+ (nth 2 rargs) 0) '(cons t nil)))
-      ((equal hn "otel-flush-fence-check") (list 'progn (nth 0 rargs) (list 'fx+ (nth 1 rargs) 0) '(cons t t)))
+       (list 'progn (nth 0 rargs) (nth 1 rargs) (list '__xa_b_fx+ (nth 2 rargs) 0) '(cons t nil)))
+      ((equal hn "otel-flush-fence-check") (list 'progn (nth 0 rargs) (list '__xa_b_fx+ (nth 1 rargs) 0) '(cons t t)))
       ((or (equal hn "otel-ack-export-op") (equal hn "otel-seed-prng"))
-       (list 'progn (nth 0 rargs) (list 'fx+ (nth 1 rargs) 0) '(cons t nil)))
+       (list 'progn (nth 0 rargs) (list '__xa_b_fx+ (nth 1 rargs) 0) '(cons t nil)))
       ((equal hn "otel-stats-snapshot") (list 'progn (nth 0 rargs) '(cons t (vec 0 0 0 0 0 0 0))))
       ((equal hn "otel-allow-degraded-prng") (list 'progn (nth 0 rargs) '(cons t nil)))
-      ((equal hn "otel-incarnation-status") (list 'progn (list 'fx+ (nth 0 rargs) 0) '(cons t 0)))
+      ((equal hn "otel-incarnation-status") (list 'progn (list '__xa_b_fx+ (nth 0 rargs) 0) '(cons t 0)))
       ((equal hn "otel-after-fork") '(cons t nil))
       (t nil))
     (cond
@@ -412640,15 +412842,15 @@ BJ U2 ^ !BJ0 xA8w
   (let ((k (nth 0 rargs)) (v (nth 1 rargs)))
     (if (eq mode 'vchk)
       (cond
-        ((equal hn "otel-kv-i64") (list 'progn (list 'string-length k) (list 'fx+ v 0) (list 'list (list 'quote 'otel-kv-i64) k v)))
-        ((equal hn "otel-kv-int") (list 'progn (list 'string-length k) (list '+ v 0) (list 'list (list 'quote 'otel-kv-int) k v)))
+        ((equal hn "otel-kv-i64") (list 'progn (list '__xa_b_string-length k) (list '__xa_b_fx+ v 0) (list 'list (list 'quote 'otel-kv-i64) k v)))
+        ((equal hn "otel-kv-int") (list 'progn (list '__xa_b_string-length k) (list '__xa_b_+ v 0) (list 'list (list 'quote 'otel-kv-int) k v)))
         ((equal hn "otel-kv-i64-hl")
-         (list 'progn (list 'string-length k) (list 'fx+ v 0) (list 'fx+ (nth 2 rargs) 0)
+         (list 'progn (list '__xa_b_string-length k) (list '__xa_b_fx+ v 0) (list '__xa_b_fx+ (nth 2 rargs) 0)
                (list 'list (list 'quote 'otel-kv-i64-hl) k v (nth 2 rargs))))
-        ((equal hn "otel-kv-f64") (list 'progn (list 'string-length k) (list 'f64+ v 0.0) (list 'list (list 'quote 'otel-kv-f64) k v)))
+        ((equal hn "otel-kv-f64") (list 'progn (list '__xa_b_string-length k) (list '__xa_b_f64+ v 0.0) (list 'list (list 'quote 'otel-kv-f64) k v)))
         ((or (equal hn "otel-kv-str") (equal hn "otel-kv-bytes"))
-         (list 'progn (list 'string-length k) (list 'string-length v) (list 'list (list 'quote (sym hn)) k v)))
-        (t (list 'progn (list 'string-length k) (list 'list (list 'quote (sym hn)) k v))))
+         (list 'progn (list '__xa_b_string-length k) (list '__xa_b_string-length v) (list 'list (list 'quote (sym hn)) k v)))
+        (t (list 'progn (list '__xa_b_string-length k) (list 'list (list 'quote (sym hn)) k v))))
       (cond
         ((equal hn "otel-kv-int")
          (list 'let (list (list '__xa_okk k) (list '__xa_okv v))
@@ -412659,24 +412861,24 @@ BJ U2 ^ !BJ0 xA8w
         (t (list 'list (list 'quote (sym hn)) k v))))))
 
 ;; Tail-recursive CPS AST rewriter supporting `'vchk` (validation-only typecheck) and `'erase` (`--no-otel` + pure `otel-kv-*`).
-(def- xa-otel-rw-eval (expr bnd mode kstk)
+(def- xa-otel-rw-eval (expr bnd ctx mode kstk)
   (if (not (pairp expr))
-    (xa-otel-rw-cont expr mode kstk)
+    (xa-otel-rw-cont expr ctx mode kstk)
     (let ((hd (car expr)) (args (cdr expr)))
       (if (not (symbolp hd))
-        (xa-otel-rw-eval hd bnd mode (cons (list 0 bnd nil args nil nil) kstk))
-        (let ((hn (str hd)))
+        (xa-otel-rw-eval hd bnd ctx mode (cons (list 0 bnd nil args nil nil) kstk))
+        (let ((hn (str hd)) (funs (car ctx)) (exts (cdr ctx)))
           (cond
-            ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-otel-rw-cont expr mode kstk))
+            ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-otel-rw-cont expr ctx mode kstk))
             ((or (equal hn "let") (equal hn "let*"))
-             (if (and (pairp args) (pairp (car args)) (pairp (cdr args)))
-               (xa-otel-rw-let-start hd (car args) (cdr args) (equal hn "let*") bnd bnd nil mode kstk)
-               (xa-otel-rw-cont expr mode kstk)))
+             (if (and (pairp args) (or (null (car args)) (pairp (car args))) (pairp (cdr args)))
+               (xa-otel-rw-let-start hd (car args) (cdr args) (equal hn "let*") bnd bnd nil ctx mode kstk)
+               (xa-otel-rw-cont expr ctx mode kstk)))
             ((or (equal hn "mv-let") (equal hn "bind"))
              (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
                (let ((nb (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd)))
-                 (xa-otel-rw-eval (nth 1 args) bnd mode (cons (list 3 hd (car args) nb (cdr (cdr args))) kstk)))
-               (xa-otel-rw-cont expr mode kstk)))
+                 (xa-otel-rw-eval (nth 1 args) bnd ctx mode (cons (list 3 hd (car args) nb (cdr (cdr args))) kstk)))
+               (xa-otel-rw-cont expr ctx mode kstk)))
             ((equal hn "lambda")
              (if (pairp args)
                (let* ((lh (xa-parse-lambda-hdr args))
@@ -412684,71 +412886,71 @@ BJ U2 ^ !BJ0 xA8w
                       (body (nth 4 lh))
                       (pre (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh)))))
                  (if (pairp body)
-                   (xa-otel-rw-eval (car body) nb mode (cons (list 0 nb (reverse pre) (cdr body) nil nil) kstk))
-                   (xa-otel-rw-cont expr mode kstk)))
-               (xa-otel-rw-cont expr mode kstk)))
+                   (xa-otel-rw-eval (car body) nb ctx mode (cons (list 0 nb (reverse pre) (cdr body) nil nil) kstk))
+                   (xa-otel-rw-cont expr ctx mode kstk)))
+               (xa-otel-rw-cont expr ctx mode kstk)))
             ((equal hn "cond")
-             (if (pairp args) (xa-otel-rw-cond-start args bnd nil mode kstk) (xa-otel-rw-cont expr mode kstk)))
+             (if (pairp args) (xa-otel-rw-cond-start args bnd nil ctx mode kstk) (xa-otel-rw-cont expr ctx mode kstk)))
             ((equal hn "case")
              (if (pairp args)
-               (xa-otel-rw-eval (car args) bnd mode (cons (list 6 hd bnd (cdr args)) kstk))
-               (xa-otel-rw-cont expr mode kstk)))
+               (xa-otel-rw-eval (car args) bnd ctx mode (cons (list 6 hd bnd (cdr args)) kstk))
+               (xa-otel-rw-cont expr ctx mode kstk)))
             ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
              (if (pairp (cdr args))
-               (xa-otel-rw-eval (nth 1 args) bnd mode (cons (list 8 hd (car args) (cdr (cdr args))) kstk))
-               (xa-otel-rw-cont expr mode kstk)))
-            ((and (equal hn "otel-with-sync-op") (null (xa-sb-has-p hn bnd)) (pairp args) (pairp (car args)))
+               (xa-otel-rw-eval (nth 1 args) bnd ctx mode (cons (list 8 hd (car args) (cdr (cdr args))) kstk))
+               (xa-otel-rw-cont expr ctx mode kstk)))
+            ((and (equal hn "otel-with-sync-op") (null (xa-otel-shadowed-p hn bnd funs exts)) (pairp args) (pairp (car args)))
              (let* ((bs (car args)) (tok (car bs)) (nb (xa-avl-put (str tok) t bnd)))
-               (xa-otel-rw-eval (nth 1 bs) bnd mode (cons (list 9 tok nb (cdr args)) kstk))))
-            ((and (null (xa-sb-has-p hn bnd)) (not (null (xa-otel-form-spec hn))))
+               (xa-otel-rw-eval (nth 1 bs) bnd ctx mode (cons (list 9 tok nb (cdr args)) kstk))))
+            ((and (null (xa-otel-shadowed-p hn bnd funs exts)) (not (null (xa-otel-form-spec hn))))
              (cond
                ((and (eq mode 'erase) (xa-str-in hn "trace-event" "trace-attr" "trace-link" "otel-span-set-status"))
-                (xa-otel-rw-cont nil mode kstk))
+                (xa-otel-rw-cont nil ctx mode kstk))
                ((and (eq mode 'erase) (equal hn "with-span"))
                 (let ((body (cdr (cdr args))))
-                  (xa-otel-rw-eval (car body) bnd mode (cons (list 0 bnd nil (cdr body) 'body-seq nil) kstk))))
+                  (xa-otel-rw-eval (car body) bnd ctx mode (cons (list 0 bnd nil (cdr body) 'body-seq nil) kstk))))
                ((and (eq mode 'erase) (or (equal hn "with-span-kind") (equal hn "otel-with-ctx")))
                 (let ((body (cdr (cdr (cdr args)))))
-                  (xa-otel-rw-eval (car body) bnd mode (cons (list 0 bnd nil (cdr body) 'body-seq nil) kstk))))
-               ((null args) (xa-otel-rw-cont (xa-otel-rw-build-otel hn nil mode) mode kstk))
-               (t (xa-otel-rw-eval (car args) bnd mode (cons (list 0 bnd nil (cdr args) 'otel hn) kstk)))))
-            ((and (null (xa-sb-has-p hn bnd)) (fx>= (xa-otel-kv-arity hn) 0))
-             (xa-otel-rw-eval (car args) bnd mode (cons (list 0 bnd nil (cdr args) 'kv hn) kstk)))
-            ((null args) (xa-otel-rw-cont expr mode kstk))
-            (t (xa-otel-rw-eval (car args) bnd mode (cons (list 0 bnd (list hd) (cdr args) nil nil) kstk)))))))))
+                  (xa-otel-rw-eval (car body) bnd ctx mode (cons (list 0 bnd nil (cdr body) 'body-seq nil) kstk))))
+               ((null args) (xa-otel-rw-cont (xa-otel-rw-build-otel hn nil mode) ctx mode kstk))
+               (t (xa-otel-rw-eval (car args) bnd ctx mode (cons (list 0 bnd nil (cdr args) 'otel hn) kstk)))))
+            ((and (null (xa-otel-shadowed-p hn bnd funs exts)) (fx>= (xa-otel-kv-arity hn) 0))
+             (xa-otel-rw-eval (car args) bnd ctx mode (cons (list 0 bnd nil (cdr args) 'kv hn) kstk)))
+            ((null args) (xa-otel-rw-cont expr ctx mode kstk))
+            (t (xa-otel-rw-eval (car args) bnd ctx mode (cons (list 0 bnd (list hd) (cdr args) nil nil) kstk)))))))))
 
 ;; Start rewriting `let`/`let*` bindings sequentially with explicit continuation frame 1.
-(def- xa-otel-rw-let-start (hd bnds body isstar obnd cbnd done mode kstk)
+(def- xa-otel-rw-let-start (hd bnds body isstar obnd cbnd done ctx mode kstk)
   (if (null (pairp bnds))
-    (xa-otel-rw-eval (car body) cbnd mode (cons (list 2 hd (reverse done) cbnd nil (cdr body)) kstk))
+    (xa-otel-rw-eval (car body) cbnd ctx mode (cons (list 2 hd (reverse done) cbnd nil (cdr body)) kstk))
     (let ((b (car bnds)))
       (if (and (pairp b) (pairp (cdr b)))
         (let* ((v (xa-mac-bnd-var b))
                (nb (if (symbolp v) (xa-avl-put (str v) t cbnd) cbnd)))
-          (xa-otel-rw-eval (nth 1 b) (if isstar cbnd obnd) mode
+          (xa-otel-rw-eval (nth 1 b) (if isstar cbnd obnd) ctx mode
             (cons (list 1 hd (car b) (cdr bnds) body isstar obnd nb done) kstk)))
-        (xa-otel-rw-let-start hd (cdr bnds) body isstar obnd cbnd (cons b done) mode kstk)))))
+        (xa-otel-rw-let-start hd (cdr bnds) body isstar obnd cbnd (cons b done) ctx mode kstk)))))
 
 ;; Start rewriting `cond` clauses with explicit continuation frame 5.
-(def- xa-otel-rw-cond-start (cls bnd done mode kstk)
+(def- xa-otel-rw-cond-start (cls bnd done ctx mode kstk)
   (if (null (pairp cls))
-    (xa-otel-rw-cont (cons 'cond (reverse done)) mode kstk)
+    (xa-otel-rw-cont (cons 'cond (reverse done)) ctx mode kstk)
     (let ((cl (car cls)))
       (if (pairp cl)
-        (xa-otel-rw-eval (car cl) bnd mode (cons (list 5 bnd done (cdr cls) nil (cdr cl)) kstk))
-        (xa-otel-rw-cond-start (cdr cls) bnd (cons cl done) mode kstk)))))
+        (xa-otel-rw-eval (car cl) bnd ctx mode (cons (list 5 bnd done (cdr cls) nil (cdr cl)) kstk))
+        (xa-otel-rw-cond-start (cdr cls) bnd (cons cl done) ctx mode kstk)))))
 
 ;; Start rewriting `case` clauses (leaving datum keys intact) with explicit continuation frame 7.
-(def- xa-otel-rw-case-start (hd scrut cls bnd done mode kstk)
+(def- xa-otel-rw-case-start (hd scrut cls bnd done ctx mode kstk)
   (if (null (pairp cls))
-    (xa-otel-rw-cont (cons hd (cons scrut (reverse done))) mode kstk)
+    (xa-otel-rw-cont (cons hd (cons scrut (reverse done))) ctx mode kstk)
     (let ((cl (car cls)))
       (if (and (pairp cl) (pairp (cdr cl)))
-        (xa-otel-rw-eval (nth 1 cl) bnd mode (cons (list 7 hd scrut bnd done (cdr cls) (car cl) nil (cdr (cdr cl))) kstk))
-        (xa-otel-rw-case-start hd scrut (cdr cls) bnd (cons cl done) mode kstk)))))
+        (xa-otel-rw-eval (nth 1 cl) bnd ctx mode (cons (list 7 hd scrut bnd done (cdr cls) (car cl) nil (cdr (cdr cl))) kstk))
+        (xa-otel-rw-case-start hd scrut (cdr cls) bnd (cons cl done) ctx mode kstk)))))
 
 ;; Continuation driver for `xa-otel-rw-eval` rebuilding rewritten forms bottom-up in O(1) call stack.
-(def- xa-otel-rw-cont (val mode kstk)
+(def- xa-otel-rw-cont (val ctx mode kstk)
   (if (null kstk)
     val
     (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
@@ -412756,77 +412958,85 @@ BJ U2 ^ !BJ0 xA8w
         ((fx= k 0)
          (let ((nd (cons val (nth 2 fr))) (td (nth 3 fr)) (tag (nth 4 fr)) (hn (nth 5 fr)))
            (if (pairp td)
-             (xa-otel-rw-eval (car td) (nth 1 fr) mode (cons (list 0 (nth 1 fr) nd (cdr td) tag hn) rem))
+             (xa-otel-rw-eval (car td) (nth 1 fr) ctx mode (cons (list 0 (nth 1 fr) nd (cdr td) tag hn) rem))
              (let ((items (reverse nd)))
                (cond
-                 ((eq tag 'otel) (xa-otel-rw-cont (xa-otel-rw-build-otel hn items mode) mode rem))
-                 ((eq tag 'kv) (xa-otel-rw-cont (xa-otel-rw-build-kv hn items mode) mode rem))
-                 ((eq tag 'body-seq) (xa-otel-rw-cont (xa-otel-mk-body-seq items) mode rem))
+                 ((eq tag 'otel) (xa-otel-rw-cont (xa-otel-rw-build-otel hn items mode) ctx mode rem))
+                 ((eq tag 'kv) (xa-otel-rw-cont (xa-otel-rw-build-kv hn items mode) ctx mode rem))
+                 ((eq tag 'body-seq) (xa-otel-rw-cont (xa-otel-mk-body-seq items) ctx mode rem))
                  ((and (eq mode 'erase) (pairp items) (eq (car items) 'progn))
-                  (xa-otel-rw-cont (xa-otel-mk-body-seq (cdr items)) mode rem))
-                 (t (xa-otel-rw-cont items mode rem)))))))
+                  (xa-otel-rw-cont (xa-otel-mk-body-seq (cdr items)) ctx mode rem))
+                 (t (xa-otel-rw-cont items ctx mode rem)))))))
         ((fx= k 1)
          (xa-otel-rw-let-start (nth 1 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) (nth 7 fr)
-           (cons (list (nth 2 fr) val) (nth 8 fr)) mode rem))
+           (cons (list (nth 2 fr) val) (nth 8 fr)) ctx mode rem))
         ((fx= k 2)
          (let ((nd (cons val (nth 4 fr))) (td (nth 5 fr)))
            (if (pairp td)
-             (xa-otel-rw-eval (car td) (nth 3 fr) mode (cons (list 2 (nth 1 fr) (nth 2 fr) (nth 3 fr) nd (cdr td)) rem))
+             (xa-otel-rw-eval (car td) (nth 3 fr) ctx mode (cons (list 2 (nth 1 fr) (nth 2 fr) (nth 3 fr) nd (cdr td)) rem))
              (let ((bs (reverse nd)))
-               (xa-otel-rw-cont (cons (nth 1 fr) (cons (nth 2 fr) (if (eq mode 'erase) (xa-otel-clean-seq bs nil) bs))) mode rem)))))
+               (xa-otel-rw-cont (cons (nth 1 fr) (cons (nth 2 fr) (if (eq mode 'erase) (xa-otel-clean-seq bs nil) bs))) ctx mode rem)))))
         ((fx= k 3)
          (let ((body (nth 4 fr)))
-           (xa-otel-rw-eval (car body) (nth 3 fr) mode (cons (list 4 (nth 1 fr) (nth 2 fr) val (nth 3 fr) nil (cdr body)) rem))))
+           (xa-otel-rw-eval (car body) (nth 3 fr) ctx mode (cons (list 4 (nth 1 fr) (nth 2 fr) val (nth 3 fr) nil (cdr body)) rem))))
         ((fx= k 4)
          (let ((nd (cons val (nth 5 fr))) (td (nth 6 fr)))
            (if (pairp td)
-             (xa-otel-rw-eval (car td) (nth 4 fr) mode (cons (list 4 (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) nd (cdr td)) rem))
-             (xa-otel-rw-cont (cons (nth 1 fr) (cons (nth 2 fr) (cons (nth 3 fr) (reverse nd)))) mode rem))))
+             (xa-otel-rw-eval (car td) (nth 4 fr) ctx mode (cons (list 4 (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) nd (cdr td)) rem))
+             (xa-otel-rw-cont (cons (nth 1 fr) (cons (nth 2 fr) (cons (nth 3 fr) (reverse nd)))) ctx mode rem))))
         ((fx= k 5)
          (let ((nd (cons val (nth 4 fr))) (td (nth 5 fr)))
            (if (pairp td)
-             (xa-otel-rw-eval (car td) (nth 1 fr) mode (cons (list 5 (nth 1 fr) (nth 2 fr) (nth 3 fr) nd (cdr td)) rem))
-             (xa-otel-rw-cond-start (nth 3 fr) (nth 1 fr) (cons (reverse nd) (nth 2 fr)) mode rem))))
-        ((fx= k 6) (xa-otel-rw-case-start (nth 1 fr) val (nth 3 fr) (nth 2 fr) nil mode rem))
+             (xa-otel-rw-eval (car td) (nth 1 fr) ctx mode (cons (list 5 (nth 1 fr) (nth 2 fr) (nth 3 fr) nd (cdr td)) rem))
+             (xa-otel-rw-cond-start (nth 3 fr) (nth 1 fr) (cons (reverse nd) (nth 2 fr)) ctx mode rem))))
+        ((fx= k 6) (xa-otel-rw-case-start (nth 1 fr) val (nth 3 fr) (nth 2 fr) nil ctx mode rem))
         ((fx= k 7)
          (let ((nd (cons val (nth 7 fr))) (td (nth 8 fr)))
            (if (pairp td)
-             (xa-otel-rw-eval (car td) (nth 3 fr) mode (cons (list 7 (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) nd (cdr td)) rem))
-             (xa-otel-rw-case-start (nth 1 fr) (nth 2 fr) (nth 5 fr) (nth 3 fr) (cons (cons (nth 6 fr) (reverse nd)) (nth 4 fr)) mode rem))))
-        ((fx= k 8) (xa-otel-rw-cont (cons (nth 1 fr) (cons (nth 2 fr) (cons val (nth 3 fr)))) mode rem))
+             (xa-otel-rw-eval (car td) (nth 3 fr) ctx mode (cons (list 7 (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) nd (cdr td)) rem))
+             (xa-otel-rw-case-start (nth 1 fr) (nth 2 fr) (nth 5 fr) (nth 3 fr) (cons (cons (nth 6 fr) (reverse nd)) (nth 4 fr)) ctx mode rem))))
+        ((fx= k 8) (xa-otel-rw-cont (cons (nth 1 fr) (cons (nth 2 fr) (cons val (nth 3 fr)))) ctx mode rem))
         ((fx= k 9)
          (let ((body (nth 3 fr)))
-           (xa-otel-rw-eval (car body) (nth 2 fr) mode (cons (list 10 (nth 1 fr) val (nth 2 fr) nil (cdr body)) rem))))
+           (xa-otel-rw-eval (car body) (nth 2 fr) ctx mode (cons (list 10 (nth 1 fr) val (nth 2 fr) nil (cdr body)) rem))))
         (t
          (let ((nd (cons val (nth 4 fr))) (td (nth 5 fr)))
            (if (pairp td)
-             (xa-otel-rw-eval (car td) (nth 3 fr) mode (cons (list 10 (nth 1 fr) (nth 2 fr) (nth 3 fr) nd (cdr td)) rem))
-             (xa-otel-rw-cont (list 'progn (nth 2 fr) (cons 'let (cons (list (list (nth 1 fr) 0)) (reverse nd)))) mode rem))))))))
+             (xa-otel-rw-eval (car td) (nth 3 fr) ctx mode (cons (list 10 (nth 1 fr) (nth 2 fr) (nth 3 fr) nd (cdr td)) rem))
+             (xa-otel-rw-cont (list 'progn (nth 2 fr) (cons 'let (cons (list (list (nth 1 fr) 0)) (reverse nd)))) ctx mode rem))))))))
 
 ;; Rewrite a list of expressions under lexical scope `bnd` in `'vchk` or `'erase` mode.
-(def- xa-otel-rw-exprs (xs bnd mode acc)
-  (if (null xs) (reverse acc) (xa-otel-rw-exprs (cdr xs) bnd mode (cons (xa-otel-rw-eval (car xs) bnd mode nil) acc))))
+(def- xa-otel-rw-exprs (xs bnd ctx mode acc)
+  (if (null xs) (reverse acc) (xa-otel-rw-exprs (cdr xs) bnd ctx mode (cons (xa-otel-rw-eval (car xs) bnd ctx mode nil) acc))))
 
 ;; Rewrite every function body in `funs` in `'vchk` or `'erase` mode.
-(def- xa-otel-rw-funs (names funs mode)
+(def- xa-otel-rw-funs (names funs ctx mode)
   (if (null names)
     funs
     (let* ((fn (car names)) (hit (xa-sb-get fn funs)))
       (if (null hit)
-        (xa-otel-rw-funs (cdr names) funs mode)
+        (xa-otel-rw-funs (cdr names) funs ctx mode)
         (let* ((frec (cdr hit))
                (ps (nth 2 frec))
                (bnd0 (xa-sym-set-add-list ps nil))
-               (nb0 (xa-otel-rw-exprs (nth 3 frec) bnd0 mode nil))
+               (nb0 (xa-otel-rw-exprs (nth 3 frec) bnd0 ctx mode nil))
                (nb (if (eq mode 'erase) (xa-otel-clean-seq nb0 nil) nb0))
                (nfrec (cons (nth 0 frec) (cons (nth 1 frec) (cons ps (cons nb (cdr (cdr (cdr (cdr frec))))))))))
-          (xa-otel-rw-funs (cdr names) (xa-sb-put fn nfrec funs) mode))))))
+          (xa-otel-rw-funs (cdr names) (xa-sb-put fn nfrec funs) ctx mode))))))
 
 ;; Rewrite all function bodies and top-level forms of `mod` in `'vchk` or `'erase` mode.
 (def- xa-otel-rw-mod (mod mode)
-  (let* ((nfuns (xa-otel-rw-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) mode))
-         (ntops (xa-otel-rw-exprs (xa-cmod-xcmtops mod) nil mode nil)))
-    (xa-cmod-upd mod :funs nfuns :tops ntops)))
+  (let* ((funs (xa-cmod-xcmfuns mod))
+         (tt0 (xa-cmod-typtbl mod))
+         (ft0 (if (null tt0) nil (car tt0)))
+         (exts (if (null tt0) nil (car (cdr tt0))))
+         (ctx (cons funs exts))
+         (nfuns (xa-otel-rw-funs (xa-cmod-xcmfunord mod) funs ctx mode))
+         (ntops (xa-otel-rw-exprs (xa-cmod-xcmtops mod) nil ctx mode nil))
+         (m1 (xa-cmod-upd mod :funs nfuns :tops ntops)))
+    (if (eq mode 'vchk)
+      (xa-cmod-set-typtbl m1 (list ft0 (xa-sb-put " ?has_gen" t exts)))
+      m1)))
 
 ;; Attach sparse `O(V + E)` purity graph onto `mod` globals for XAO emission (even when `has-otel-forms-p` is false).
 (def xa-otel-attach-xao-pgraph (mod)
@@ -412855,7 +413065,7 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Unified Layer A OTel frontend stage across all pipelines: target gate, fast skip, unconditional Step A validation
 ;; (arity/shape, `OtelSyncOpTok` non-escape whitelist, transitive `xa-otel-meta-pure-p`), `pre_otel_cap_map` +
-;; `CAP_SOURCE_DEP` snapshot, validation-only pre-erasure typecheck, Wave 1 `--otel` gate, and `--no-otel` erasure + prune.
+;; `CAP_SOURCE_DEP` snapshot, validation-only pre-erasure typecheck, Wave 1 `--otel` gate, and `--no-otel` erasure.
 (def xa-otel-frontend-stage (mod is-xao-p shk-roots) (!jit !try)
   (let* ((_tg (xa-otel-check-target-gate mod))
          (has-otel (xa-otel-has-forms-mod-p mod)))
@@ -412863,13 +413073,16 @@ BJ U2 ^ !BJ0 xA8w
       (if is-xao-p (xa-otel-attach-xao-pgraph mod) mod)
       (let* ((_tok (xa-otel-validate-tokens-mod mod))
              (pgraph (xa-otel-build-pgraph-mod mod))
+             (funs (xa-cmod-xcmfuns mod))
              (tt0 (xa-cmod-typtbl mod))
              (exts (if (null tt0) nil (car (cdr tt0))))
              (globs0 (xa-cmod-xcmglobs mod))
-             (mitems (xa-otel-collect-meta-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod)
-                       (xa-otel-collect-meta-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) "<top-level>" nil)))
-             (csrcdep (xa-otel-check-meta-list mitems (xa-cmod-xcmfuns mod) exts globs0 pgraph (map) (map)))
-             (precap (xa-otel-snapshot-precap (xa-cmod-xcmfunord mod) (xa-cmod-fncaps mod) globs0 (map)))
+             (mitems (xa-otel-collect-meta-funs (xa-cmod-xcmfunord mod) funs exts
+                       (xa-otel-collect-meta-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) funs exts "<top-level>" nil)))
+             (csrcdep (xa-otel-check-meta-list mitems funs exts globs0 pgraph (map) (map)))
+             (precap0 (xa-otel-snapshot-precap (xa-cmod-xcmfunord mod) (xa-cmod-fncaps mod) globs0 (map)))
+             (topcm (xa-otel-top-cap-mask-loop (xa-cmod-xcmtops mod) funs exts 0))
+             (precap (if (fx> topcm 0) (put precap0 "<top-level>" topcm) precap0))
              (g1 (xa-sb-put " ?xotel_precap " precap
                    (xa-sb-put " ?xotel_srcdep " csrcdep
                      (if is-xao-p (xa-sb-put " ?xotel_pgraph " pgraph globs0) globs0))))
@@ -412884,7 +413097,9 @@ BJ U2 ^ !BJ0 xA8w
              (nfncaps (xa-otel-strip-trace-fncaps (xa-cmod-xcmfunord mod2) (xa-cmod-fncaps mod2)))
              (g2 (xa-otel-strip-trace-globs (map-keys (xa-cmod-xcmglobs mod2)) (xa-cmod-xcmglobs mod2)))
              (mod3 (xa-cmod-set-fncaps (xa-cmod-upd mod2 :globs g2) nfncaps)))
-        (xa-otel-prune-dead mod3 is-xao-p shk-roots)))))
+        (if (or is-xao-p (not (null shk-roots)))
+          (xa-otel-prune-dead mod3 is-xao-p shk-roots)
+          mod3)))))
 
 ;; Build a lowercase membership map from public function name list `pubs`.
 (def- xa-otel-low-set (pubs acc)
@@ -413022,33 +413237,89 @@ BJ U2 ^ !BJ0 xA8w
 (def xa-otel-chk-no-enabled-in-macro (body)
   (xa-otel-chk-macro-loop body))
 
-;; Validate OTel arity/shape and `OtelSyncOpTok` whitelist on raw interface forms in `xa-xao-iface-core` (O(1) fast skip).
-(def xa-otel-validate-iface-forms (forms)
-  (if (not (xa-otel-has-forms-stk-p forms))
-    t
-    (xa-otel-validate-iface-loop forms)))
+;; Normalize a raw capability annotation (`!io` or `(!trace !io)`) into a list of capability name strings (`("trace" "io")`).
+(def- xa-otel-raw-cap-names (raw acc)
+  (cond
+    ((null raw) (reverse acc))
+    ((symbolp raw)
+     (let ((s (string-downcase (str raw))))
+       (if (and (fx> (len s) 1) (fx= (at s 0) 33)) (reverse (cons (sub s 1 (len s)) acc)) (reverse acc))))
+    ((pairp raw)
+     (let ((x (car raw)))
+       (if (symbolp x)
+         (let ((s (string-downcase (str x))))
+           (xa-otel-raw-cap-names (cdr raw)
+             (if (and (fx> (len s) 1) (fx= (at s 0) 33)) (cons (sub s 1 (len s)) acc) acc)))
+         (xa-otel-raw-cap-names (cdr raw) acc))))
+    (t (reverse acc))))
 
-;; Walk top-level forms in `xa-xao-iface-core` validating `def`/`defun`/`def-`/`defun-local` bodies for OTel Step A rules.
-(def- xa-otel-validate-iface-loop (fs)
+;; Collect local def records `(funs-avl . fncaps-avl)` and top-level exprs from raw XIF interface forms (including `(module ...)` and `(impl ...)`).
+(def- xa-otel-iface-collect (fs funs fncaps tops)
   (if (null (pairp fs))
-    t
+    (list funs fncaps (reverse tops))
     (let ((f (car fs)))
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
             ((and (xa-str-in hn "def" "defun" "def-" "defun-local")
                   (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f)))))
-             (let* ((ps (nth 2 f))
+             (let* ((fn (str (xa-def-hdr-name (nth 1 f))))
+                    (ps (xa-pure-param-names (nth 2 f) nil))
                     (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-                    (bnd0 (xa-sym-set-add-list (xa-pure-param-names ps nil) nil))
-                    (_ok (xa-otel-tok-loop (xa-otel-tok-push (nth 4 sig) bnd0 nil nil nil) (str (xa-def-hdr-name (nth 1 f))))))
-               (xa-otel-validate-iface-loop (cdr fs))))
+                    (caps (if (nth 2 sig) (xa-otel-raw-cap-names (nth 3 sig) nil) nil))
+                    (body (nth 4 sig))
+                    (frec (list 0 (xa-list-len ps) ps body))
+                    (nfuns (xa-sb-put fn frec funs))
+                    (nfnc (if (null caps) fncaps (xa-sb-put fn (cons caps nil) fncaps))))
+               (xa-otel-iface-collect (cdr fs) nfuns nfnc tops)))
             ((and (equal hn "module") (pairp (cdr f)) (pairp (cdr (cdr f))))
-             (xa-otel-validate-iface-loop (xa-append-fast (cdr (cdr f)) (cdr fs))))
+             (xa-otel-iface-collect (xa-append-fast (cdr (cdr f)) (cdr fs)) funs fncaps tops))
+            ((and (equal hn "impl") (pairp (cdr f)) (pairp (cdr (cdr f))))
+             (let ((body (if (and (pairp (nth 2 f)) (not (and (symbolp (car (nth 2 f))) (xa-str-in (string-downcase (str (car (nth 2 f)))) "def" "defun" "def-" "defun-local"))))
+                           (cdr (cdr (cdr f)))
+                           (cdr (cdr f)))))
+               (xa-otel-iface-collect (xa-append-fast body (cdr fs)) funs fncaps tops)))
             ((and (equal hn "__xa_mod_top") (pairp (cdr f)) (pairp (cdr (cdr f))))
-             (xa-otel-validate-iface-loop (cons (nth 2 f) (cdr fs))))
-            (t (xa-otel-validate-iface-loop (cdr fs)))))
-        (xa-otel-validate-iface-loop (cdr fs))))))
+             (xa-otel-iface-collect (cons (nth 2 f) (cdr fs)) funs fncaps tops))
+            ((xa-str-in hn "export" "import" "struct" "defstruct" "data" "type" "newtype" "trait" "extern-c" "export-c" "defmacro")
+             (xa-otel-iface-collect (cdr fs) funs fncaps tops))
+            (t (xa-otel-iface-collect (cdr fs) funs fncaps (cons f tops)))))
+        (xa-otel-iface-collect (cdr fs) funs fncaps tops)))))
+
+;; Validate Step A OTel arity/shape, `OtelSyncOpTok`, and metadata purity across all raw forms in `xa-xao-iface-core` (including top-level and `impl` bodies).
+(def xa-otel-validate-iface-forms (forms)
+  (if (not (xa-otel-has-forms-stk-p forms nil nil))
+    t
+    (let* ((col (xa-otel-iface-collect forms nil nil nil))
+           (funs (nth 0 col))
+           (fncaps (nth 1 col))
+           (tops (nth 2 col))
+           (names (if (null funs) nil (xa-avl-keys-stk (list funs) nil)))
+           (_tokf (xa-otel-validate-tokens-funs names funs nil))
+           (_tokt (xa-otel-tok-loop (xa-otel-tok-push tops nil nil nil nil) funs nil "<top-level>"))
+           (pgraph (xa-otel-build-pgraph-loop names funs fncaps nil nil nil (map) (map)))
+           (mitems (xa-otel-collect-meta-funs names funs nil
+                     (xa-otel-collect-meta-loop (xa-push-exprs-with nil nil tops) funs nil "<top-level>" nil)))
+           (_mchk (xa-otel-check-iface-meta-list mitems funs pgraph (map))))
+      t)))
+
+;; Check metadata purity in `xa-xao-iface-core` (where external sibling imports are not yet seeded, so unknown syms stay deferred to object compile).
+(def- xa-otel-check-iface-meta-list (items funs pgraph memo)
+  (if (null items)
+    t
+    (let* ((it (car items)) (fnname (nth 0 it)) (expr (nth 1 it)) (bnd (nth 2 it))
+           (sr (xa-otel-scan-purity-loop (list (list expr bnd 0)) funs nil nil nil 0 (map) (map) nil))
+           (flg (nth 0 sr)))
+      (cond
+        ((not (fx= (fxand flg 2) 0))
+         (error (cat "OTel metadata purity error in " (cat fnname ": metadata expression mutates state"))))
+        ((not (fx= (fxand flg 4) 0))
+         (error (cat "OTel metadata purity error in " (cat fnname ": metadata expression escapes via return-val"))))
+        ((not (fx= (fxand flg 8) 0))
+         (error (cat "OTel metadata purity error in " (cat fnname ": metadata expression requires capabilities or indirect call"))))
+        (t
+         (let ((dr (xa-otel-meta-dfs (map-keys (nth 1 sr)) pgraph nil fnname memo (map))))
+           (xa-otel-check-iface-meta-list (cdr items) funs pgraph (car dr))))))))
 
 ;; Assemble binary `XAO7` / `XAO8` / `XAO9` container bytes from the 20 base sections, optional borrow masks,
 ;; and optional OTel `csrcdep` / sparse `pgraph` sections (keeping `flags` bit 5 = 32 for `--otel`).
@@ -413076,8 +413347,18 @@ BJ U2 ^ !BJ0 xA8w
          (globs (xa-cmod-xcmglobs mod))
          (sdh (if (null globs) nil (xa-sb-get " ?xotel_srcdep " globs)))
          (a2 (if (or (null sdh) (null (cdr sdh))) a1
-               (xa-otel-fmt-xao1-srcdep (xa-xao6-sort-str-list (map-keys (cdr sdh))) (cdr sdh) a1))))
-    a2))
+               (xa-otel-fmt-xao1-srcdep (xa-xao6-sort-str-list (map-keys (cdr sdh))) (cdr sdh) a1)))
+         (pgh (if (null globs) nil (xa-sb-get " ?xotel_pgraph " globs)))
+         (pg (if (null pgh) nil (cdr pgh))))
+    (if (or (null pg) (fx= (map-len pg) 0))
+      a2
+      (let* ((roots (xa-otel-pgraph-roots (map-keys pg) pg nil))
+             (reach (xa-otel-pgraph-reach roots pg (map) nil)))
+        (if (null reach)
+          a2
+          (let* ((sorted (xa-xao6-sort-str-list reach))
+                 (idmap (xa-otel-pgraph-index sorted 0 (map))))
+            (xa-otel-fmt-xao1-pgraph sorted pg idmap a2)))))))
 
 ;; Format sorted `CAP_SOURCE_DEP` lines in `XAO1` text format.
 (def- xa-otel-fmt-xao1-srcdep (ks mp acc)
@@ -413086,6 +413367,28 @@ BJ U2 ^ !BJ0 xA8w
     (let* ((k (car ks)) (pr (get mp k))
            (ln (cat "CAP_SOURCE_DEP " (cat (xa-xao-esc k) (cat " " (cat (str (car pr)) (cat " " (cat (str (cdr pr)) "\n"))))))))
       (xa-otel-fmt-xao1-srcdep (cdr ks) mp (cons ln acc)))))
+
+;; Join a list of integers with spaces onto `acc` for `XAO1` `PGRAPH_NODE` formatting.
+(def- xa-otel-fmt-ints-sp (xs acc)
+  (if (null xs) acc (xa-otel-fmt-ints-sp (cdr xs) (cat acc (cat " " (str (car xs)))))))
+
+;; Join a list of escaped strings with spaces onto `acc` for `XAO1` `PGRAPH_NODE` formatting.
+(def- xa-otel-fmt-escs-sp (xs acc)
+  (if (null xs) acc (xa-otel-fmt-escs-sp (cdr xs) (cat acc (cat " " (xa-xao-esc (car xs)))))))
+
+;; Format sorted sparse `PGRAPH_NODE` lines in `XAO1` text format (`PGRAPH_NODE <sym> <flags> <nloc> <lids...> <next> <esym...>`).
+(def- xa-otel-fmt-xao1-pgraph (ks pg idmap acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (low (string-downcase k)) (nd (get pg k))
+           (flg (nth 0 nd))
+           (lids (xa-otel-pgraph-map-ids (xa-xao6-sort-str-list (nth 1 nd)) idmap nil))
+           (eeds (xa-xao6-sort-str-list (nth 2 nd)))
+           (p1 (cat "PGRAPH_NODE " (cat (xa-xao-esc low) (cat " " (cat (str flg) (cat " " (str (xa-list-len lids))))))))
+           (p2 (xa-otel-fmt-ints-sp lids p1))
+           (p3 (cat p2 (cat " " (str (xa-list-len eeds)))))
+           (ln (cat (xa-otel-fmt-escs-sp eeds p3) "\n")))
+      (xa-otel-fmt-xao1-pgraph (cdr ks) pg idmap (cons ln acc)))))
 
 
 ;;; xa_comp_sym.aln -- Wave-T12 literal (singleton) symbol types, closed symbol unions & exhaustive `case`
@@ -435681,7 +435984,8 @@ BJ U2 ^ !BJ0 xA8w
                          (and (equal mh "__xa_xif_feat")
                               (or (equal (cdr m) (list "t15"))
                                   (equal (cdr m) (list "t18"))
-                                  (equal (cdr m) (list "t21")))))))))))
+                                  (equal (cdr m) (list "t21"))
+                                  (equal (cdr m) (list "otel")))))))))))
 
 ;; Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
 (def xa-xao-chk-ifitems-grp (xs in-grp grp-id grp-t21 seen-pre)
@@ -444670,14 +444974,15 @@ BJ U2 ^ !BJ0 xA8w
          (mod1r (xa-scan-top-loop-pre pforms mod0))
          (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
-         (mod1s (xa-air-shake-mod-u mod1u shk (xa-air-mt-std-roots mt-opts mod1 std-roots) has-user-std
+         (mod1o (xa-otel-frontend-stage mod1u nil nil))
+         (mod1s (xa-air-shake-mod-u mod1o shk (xa-air-mt-std-roots mt-opts mod1o std-roots) has-user-std
                   (if (eq shk 'keep-mod) (list nil nil (xa-air-shake-info-exp mod-info)) mod-info)))
-         (_dead (xa-air-check-dropped-user-fns-u mod1u mod1s (xa-air-shake-info-exp mod-info)))
+         (_dead (xa-air-check-dropped-user-fns-u mod1o mod1s (xa-air-shake-info-exp mod-info)))
          (mod1c0 (xa-check-caps-mod
                    (if (or (null shk) (null (xa-cmod-caps mod1s)))
                      mod1s
                      (xa-check-fn-caps-mod mod1s t))))
-         (mod1c (xa-otel-frontend-stage mod1c0 nil (xa-air-mt-std-roots mt-opts mod1c0 std-roots)))
+         (mod1c (xa-otel-check-post-shake-caps mod1c0))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
     (vec mod1c mres0)))
 
@@ -455880,13 +456185,14 @@ BJ U2 ^ !BJ0 xA8w
          (ent-roots (if (and (pairp mt-opts) (null (nth 2 mt-opts))) (list "xa-cli-main" "main") nil))
          (std-roots (xa-append-fast ent-roots (xa-append-fast cb-roots (xa-append-fast exp-roots std-roots0))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
-         (mod1s (xa-air-shake-mod-u mod1u shk std-roots has-user-std mod-info))
-         (_dead (xa-air-check-dropped-user-fns-u mod1u mod1s (xa-air-shake-info-exp mod-info)))
+         (mod1o (xa-otel-frontend-stage mod1u nil nil))
+         (mod1s (xa-air-shake-mod-u mod1o shk std-roots has-user-std mod-info))
+         (_dead (xa-air-check-dropped-user-fns-u mod1o mod1s (xa-air-shake-info-exp mod-info)))
          (mod1c0 (xa-check-caps-mod
                    (if (or (null shk) (null (xa-cmod-caps mod1s)))
                      mod1s
                      (xa-check-fn-caps-mod mod1s t))))
-         (mod1c (xa-otel-frontend-stage mod1c0 nil std-roots))
+         (mod1c (xa-otel-check-post-shake-caps mod1c0))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil))
          (prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
     (xa-trace-cache-retcounts (car (xa-nte-stage mod1c mres0 o2 (not (null prety)) nil)))))
@@ -459759,10 +460065,13 @@ BJ U2 ^ !BJ0 xA8w
   (and (pairp f) (if a64-p (eq (car f) 'lbl) (fx= (car f) 0)) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0) (let ((nm (nth 1 f)))
          (or (not (fx= (char-code-at nm 0) 46)) (and (fx>= (len nm) 13) (equal (sub nm 0 13) ".Ltramp_slow_"))))))
 
-;; Return t when trampoline slice label `f` is a top-level non-dot export entry (including fast leaf exports).
+;; Return t when trampoline slice label `f` is a real C-export entry point (excluding dot labels and `xa_lf_fast_`/`xa_lf_slow_` leaf helpers).
 (def- xa-lrt-tramp-export-entry-p (f a64-p)
   (and (pairp f) (if a64-p (eq (car f) 'lbl) (fx= (car f) 0)) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
-       (not (fx= (char-code-at (nth 1 f) 0) 46))))
+       (let ((nm (nth 1 f)))
+         (and (not (fx= (char-code-at nm 0) 46))
+              (not (string-eq-at nm 0 "xa_lf_fast_"))
+              (not (string-eq-at nm 0 "xa_lf_slow_"))))))
 
 ;; Flush one structured trampoline slice `cur-rev` into `acc`, prepending a live OTel ABI relocation on every export entry
 ;; and a zero-byte local `__xa_exp_eh_<idx>` marker when it enters the shared runtime.
