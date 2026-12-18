@@ -28,7 +28,7 @@
 ;;; max-frames frames above the cut (the caller's admitted budget; `LogOverBudget` beyond it), never payload
 ;;; copies, and refuses input above the 16 MiB hard log size.
 (module db_mobile.log
-  (export ADML-VERSION ADML-HEADER-BYTES ADML-FRAME-OVERHEAD ADML-MAX-FRAME-BYTES ADML-MAX-LOG-BYTES
+  (export ADML-HEADER-BYTES ADML-FRAME-OVERHEAD ADML-MAX-FRAME-BYTES ADML-MAX-LOG-BYTES
     ADML-OP-WRITE ADML-OP-MIGRATE ADML-OP-SYNC-MERGE ADML-OP-GROUP ADML-OP-CHECKPOINT-MARKER
     LogHeader logheader-seq logheader-salt logheader-first-lsn
     Frame frame-opcode frame-lsn frame-start frame-end
@@ -36,14 +36,14 @@
     LogErr LogBadHeader LogSaltMismatch LogSeqMismatch LogFirstMismatch LogBadBounds LogOversized LogOverBudget
     LogTruncated LogCorrupt log-err-msg
     Scan scan-header scan-frames scan-last-lsn scan-end-offset scan-tail-ended
-    adml-op-valid-p adml-lsn-valid-p adml-header-encode adml-header-decode adml-frame-encode adml-frame-payload
+    adml-op-valid-p adml-header-encode adml-header-decode adml-frame-encode adml-frame-payload
     adml-next adml-scan)
 
   (import result :as res)
-  (import db.types :as dbt)
+  (import db_mobile.scalar :as sl)
 
   ;; Format version written by this codec and the only one it reads.
-  (def ADML-VERSION () -> i64 1)
+  (def- ADML-VERSION () -> i64 1)
 
   ;; Size of the log header in bytes.
   (def ADML-HEADER-BYTES () -> i64 36)
@@ -77,8 +77,8 @@
     (and (fx>= op (ADML-OP-WRITE)) (fx<= op (ADML-OP-CHECKPOINT-MARKER))))
 
   ;; True iff n is a valid LSN or sequence number: a positive value in the unsigned 60-bit range.
-  (def adml-lsn-valid-p ((n i64)) -> bool
-    (and (fx> n 0) (dbt/db-u60-valid-p n)))
+  (def- adml-lsn-valid-p ((n i64)) -> bool
+    (and (fx> n 0) (sl/dbm-u60-valid-p n)))
 
   ;; Decoded log header: its sequence number, the 8 salt bytes and the LSN of its first frame.
   (struct LogHeader (seq i64) (salt str) (first-lsn i64))
@@ -125,18 +125,22 @@
 
   ;; Encode a log header; seq and first-lsn must be valid u60 values and salt exactly 8 bytes.
   (def adml-header-encode ((seq i64) (salt str) (first-lsn i64)) -> (res/Result str str)
-    (cond
-      ((not (adml-lsn-valid-p seq)) (res/Err "adml: invalid sequence number"))
-      ((not (fx= (len salt) 8)) (res/Err "adml: salt must be 8 bytes"))
-      ((not (adml-lsn-valid-p first-lsn)) (res/Err "adml: invalid first LSN"))
-      (t (let ((body (cat "ADML" (bytes-u32 (ADML-VERSION)) (bytes-u64 seq) salt (bytes-u64 first-lsn))))
-           (res/Ok (cat body (bytes-u32 (bytes-crc32c body 0 32))))))))
+    (if (or (not (adml-lsn-valid-p seq)) (not (fx= (len salt) 8)) (not (adml-lsn-valid-p first-lsn)))
+      (res/Err "adml")
+      (let* (((sb !strbuf) (strbuf-push-u64!
+                             (strbuf-push-str!
+                               (strbuf-push-u64!
+                                 (strbuf-push-u32! (strbuf-push-str! (strbuf-new 36) "ADML") (ADML-VERSION))
+                                 seq)
+                               salt)
+                             first-lsn))
+             (body (strbuf-to-str sb)))
+        (res/Ok (sl/dbm-append-u32 body (crc32c-str 0 body 0 32))))))
 
-  ;; Decode a u60 field at off that must be a valid LSN or sequence number, or nil.
-  (def- u60-at ((raw str) (off i64)) -> (? i64)
-    (match (dbt/dec-u60 raw off)
-      ((res/Err _) nil)
-      ((res/Ok v) (if (adml-lsn-valid-p v) v nil))))
+  ;; The u60 LSN in the 8-byte lane at off, or -1 if its high bits are set; integer reads only, no allocation.
+  (def- lane-lsn ((raw str) (off i64)) -> i64
+    (let ((hi (bytes-u32-at raw (fx+ off 4))))
+      (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw off) (fx* hi 4294967296)))))
 
   ;; Decode and validate a log header at the start of raw: magic, then version, then CRC, then field ranges.
   (def adml-header-decode ((raw str)) -> (res/Result LogHeader str)
@@ -144,87 +148,71 @@
       ((fx< (len raw) (ADML-HEADER-BYTES)) (res/Err "truncated header"))
       ((not (string-eq-at raw 0 "ADML")) (res/Err "bad magic"))
       ((not (fx= (bytes-u32-at raw 4) (ADML-VERSION))) (res/Err "unsupported version"))
-      ((not (fx= (bytes-u32-at raw 32) (bytes-crc32c raw 0 32))) (res/Err "header CRC mismatch"))
-      (t (let ((seq (u60-at raw 8)) (first (u60-at raw 24)))
-           (cond
-             ((null seq) (res/Err "invalid sequence number"))
-             ((null first) (res/Err "invalid first LSN"))
-             (t (res/Ok (make-logheader seq (sub raw 16 24) first))))))))
+      ((not (fx= (bytes-u32-at raw 32) (crc32c-str 0 raw 0 32))) (res/Err "header CRC mismatch"))
+      (t (let ((seq (lane-lsn raw 8)) (first (lane-lsn raw 24)))
+           (if (or (fx<= seq 0) (fx<= first 0))
+             (res/Err "invalid LSN")
+             (res/Ok (make-logheader seq (sub raw 16 24) first)))))))
 
   ;; Encode one frame of the log with this salt; the caller assigns the next consecutive LSN.
   (def adml-frame-encode ((salt str) (opcode i64) (lsn i64) (payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
-      (cond
-        ((not (fx= (len salt) 8)) (res/Err "adml: salt must be 8 bytes"))
-        ((not (adml-op-valid-p opcode)) (res/Err "adml: invalid opcode"))
-        ((not (adml-lsn-valid-p lsn)) (res/Err "adml: invalid LSN"))
-        ((fx> (fx+ plen (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)) (res/Err "adml: frame too large"))
-        (t (let* ((tot (fx+ plen 24))
-                  ((hb !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) opcode)
-                                                  lsn))
-                  (head (strbuf-to-str hb))
-                  (hcrc (salted-crc salt head 0 16))
-                  (fcrc (crc32c-str hcrc payload 0 plen))
-                  ((sb !strbuf) (strbuf-push-u32!
-                                  (strbuf-push-str!
-                                    (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) head) hcrc)
-                                    payload)
-                                  fcrc)))
-             (res/Ok (strbuf-to-str sb)))))))
+      (if (or (not (fx= (len salt) 8)) (not (adml-op-valid-p opcode)) (not (adml-lsn-valid-p lsn))
+              (fx> (fx+ plen (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)))
+        (res/Err "adml")
+        (let* (((hb !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) opcode) lsn))
+               (head (strbuf-to-str hb))
+               (hcrc (salted-crc salt head 0 16))
+               (fcrc (crc32c-str hcrc payload 0 plen))
+               ((sb !strbuf) (strbuf-push-u32!
+                               (strbuf-push-str!
+                                 (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ plen 24)) head) hcrc)
+                                 payload)
+                               fcrc)))
+          (res/Ok (strbuf-to-str sb))))))
 
   ;; The payload bytes of a frame decoded from raw (returns "" if fr lies outside raw).
   (def adml-frame-payload ((raw str) (fr Frame)) -> str
     (let ((s (fx+ (frame-start fr) 20)) (e (fx- (frame-end fr) 4)))
       (if (or (fx< s 0) (fx< e s) (fx> e (len raw))) "" (sub raw s e))))
 
-  ;; Check the 20-byte frame header at off: its CRC, opcode, length and the expected LSN.
+  ;; Check the 20-byte frame header at off without heap allocation: nil on ok, constant reason string on error.
   (def- check-head ((raw str) (off i64) (salt str) (expected i64)) -> (? str)
     (let ((n (bytes-u32-at raw off)) (op (bytes-u32-at raw (fx+ off 4))))
       (cond
         ((not (fx= (bytes-u32-at raw (fx+ off 16)) (salted-crc salt raw off 16))) "frame header CRC mismatch")
-        ((not (adml-op-valid-p op)) "invalid opcode")
-        ((fx> (fx+ n (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)) "frame too large")
-        (t (match (dbt/dec-u60 raw (fx+ off 8))
-             ((res/Err _) "invalid frame LSN")
-             ((res/Ok lsn) (if (fx= lsn expected) nil "nonconsecutive LSN")))))))
+        ((or (not (adml-op-valid-p op)) (fx> (fx+ n (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES))) "frame header invalid")
+        (t (let ((lsn (lane-lsn raw (fx+ off 8))))
+             (cond ((fx< lsn 0) "frame header invalid") ((fx= lsn expected) nil) (t "nonconsecutive LSN")))))))
 
-  ;; Decode and fully validate the frame at off, which must carry LSN expected. Invalid arguments give
-  ;; NextInvalid.
+  ;; Decode and fully validate the frame at off, which must carry LSN expected. Invalid arguments give NextInvalid.
   (def- next-at ((raw str) (off i64) (salt str) (expected i64)) -> Next
-    (cond
-      ((or (fx< off 0) (fx> off (len raw))) (NextInvalid "offset out of range"))
-      ((not (fx= (len salt) 8)) (NextInvalid "salt must be 8 bytes"))
-      ((not (adml-lsn-valid-p expected)) (NextInvalid "invalid expected LSN"))
-      ((fx= off (len raw)) (NextEnd))
-      ((fx< (fx- (len raw) off) 20) (NextShort))
-      (t (let ((bad (check-head raw off salt expected)))
-           (if (not (null bad))
-             (NextInvalid bad)
-             (let* ((n (bytes-u32-at raw off)) (end (fx+ off (fx+ n 20))))
-               (cond
-                 ((fx> (fx+ end 4) (len raw)) (NextShort))
-                 ((not (fx= (bytes-u32-at raw end) (frame-crc salt raw off raw (fx+ off 20) n)))
-                  (NextInvalid "frame CRC mismatch"))
-                 (t (NextFrame (make-frame (bytes-u32-at raw (fx+ off 4)) expected off (fx+ end 4)))))))))))
-
-  ;; The u60 LSN in the 8-byte lane at off, or -1 if its high bits are set; integer reads only, no allocation.
-  (def- lane-lsn ((raw str) (off i64)) -> i64
-    (let ((hi (bytes-u32-at raw (fx+ off 4))))
-      (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw off) (fx* hi 4294967296)))))
+    (let ((rlen (len raw)))
+      (cond
+        ((or (fx< off 0) (fx> off rlen) (not (fx= (len salt) 8)) (not (adml-lsn-valid-p expected)))
+         (NextInvalid "frame header invalid"))
+        ((fx= off rlen) (NextEnd))
+        ((fx< (fx- rlen off) 20) (NextShort))
+        (t (let ((bad (check-head raw off salt expected)))
+             (if (not (null bad))
+               (NextInvalid bad)
+               (let* ((n (bytes-u32-at raw off)) (end (fx+ off (fx+ n 20))))
+                 (cond
+                   ((fx> (fx+ end 4) rlen) (NextShort))
+                   ((not (fx= (bytes-u32-at raw end) (frame-crc salt raw off raw (fx+ off 20) n)))
+                    (NextInvalid "frame CRC mismatch"))
+                   (t (NextFrame (make-frame (bytes-u32-at raw (fx+ off 4)) expected off (fx+ end 4))))))))))))
 
   ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut: the offset after it,
-  ;; or -1 (too few bytes), -2 (invalid header or LSN) or -3 (clean end). Allocates nothing, so skipping a dense
-  ;; log costs no heap; off, salt and expected were validated by the caller.
+  ;; or -1 (too few bytes), -2 (invalid header or LSN) or -3 (clean end).
   (def- skip-at ((raw str) (off i64) (salt str) (expected i64)) -> i64
-    (cond
-      ((fx= off (len raw)) -3)
-      ((fx< (fx- (len raw) off) 20) -1)
-      ((not (fx= (bytes-u32-at raw (fx+ off 16)) (salted-crc salt raw off 16))) -2)
-      ((not (adml-op-valid-p (bytes-u32-at raw (fx+ off 4)))) -2)
-      ((fx> (fx+ (bytes-u32-at raw off) (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)) -2)
-      ((not (fx= (lane-lsn raw (fx+ off 8)) expected)) -2)
-      (t (let ((end (fx+ off (fx+ (bytes-u32-at raw off) 24))))
-           (if (fx> end (len raw)) -1 end)))))
+    (let ((rlen (len raw)))
+      (cond
+        ((fx= off rlen) -3)
+        ((fx< (fx- rlen off) 20) -1)
+        ((not (null (check-head raw off salt expected))) -2)
+        (t (let ((end (fx+ off (fx+ (bytes-u32-at raw off) 24))))
+             (if (fx> end rlen) -1 end))))))
 
   ;; Decode and fully validate the frame at off, which must carry LSN expected.
   (def adml-next ((raw str) (off i64) (salt str) (expected i64)) -> Next
@@ -234,50 +222,36 @@
   (def- scan-done ((hdr LogHeader) (acc (list Frame)) (last i64) (off i64) (cut? bool)) -> (res/Result Scan LogErr)
     (res/Ok (make-scan hdr (reverse acc) last off cut?)))
 
-  ;; Scan loop from off, expecting LSN expected: frames at or below cut are skipped by header without allocating;
-  ;; frames up to required must be present and valid; the scan ends after stop (or after the largest valid LSN).
-  ;; open? is true for a log with no end bound, whose unread bytes after its last valid frame mark a cut tail;
-  ;; budget is the number of frames above the cut that may still be retained.
+  ;; Scan loop from off, expecting LSN expected.
   (def- scan-loop ((raw str) (hdr LogHeader) (off i64) (expected i64) (cut i64) (required i64) (stop i64)
                    (open? bool) (overlap? bool) (budget i64) (acc (list Frame))) -> (res/Result Scan LogErr)
-    (cond
-      ((fx> expected stop)
-       (if (and overlap? (match (next-at raw off (logheader-salt hdr) expected) ((NextFrame _) t) (_ nil)))
-         (res/Err (LogCorrupt "frame beyond the bound overlaps the next log"))
-         (scan-done hdr acc (fx- expected 1) off nil)))
-      ((fx<= expected cut) (skip-step raw hdr off expected cut required stop open? overlap? budget acc))
-      (t (match (next-at raw off (logheader-salt hdr) expected)
-           ((NextFrame fr)
-            (cond
-              ((fx<= budget 0) (res/Err (LogOverBudget)))
-              ((fx= expected (dbt/DB-U60-MAX))
-               (scan-done hdr (cons fr acc) expected (frame-end fr) (and open? (fx< (frame-end fr) (len raw)))))
-              (t (scan-loop raw hdr (frame-end fr) (fx+ expected 1) cut required stop open? overlap? (fx- budget 1) (cons fr acc)))))
-           ((NextEnd) (stop-at hdr acc expected required off nil nil))
-           ((NextShort) (stop-at hdr acc expected required off t nil))
-           ((NextInvalid r) (stop-at hdr acc expected required off t r))))))
+    (let ((salt (logheader-salt hdr)))
+      (cond
+        ((fx> expected stop)
+         (if (and overlap? (match (next-at raw off salt expected) ((NextFrame _) t) (_ nil)))
+           (res/Err (LogCorrupt "frame beyond the bound overlaps the next log"))
+           (scan-done hdr acc (fx- expected 1) off nil)))
+        ((fx<= expected cut)
+         (let ((nxt (skip-at raw off salt expected)))
+           (if (fx>= nxt 0)
+             (if (fx= expected (sl/DBM-U60-MAX))
+               (scan-done hdr acc expected nxt (and open? (fx< nxt (len raw))))
+               (scan-loop raw hdr nxt (fx+ expected 1) cut required stop open? overlap? budget acc))
+             (stop-at hdr acc expected required off (not (fx= nxt -3)) (if (fx= nxt -2) "frame header invalid" nil)))))
+        (t (match (next-at raw off salt expected)
+             ((NextFrame fr)
+              (let ((fend (frame-end fr)))
+                (cond
+                  ((fx<= budget 0) (res/Err (LogOverBudget)))
+                  ((fx= expected (sl/DBM-U60-MAX))
+                   (scan-done hdr (cons fr acc) expected fend (and open? (fx< fend (len raw)))))
+                  (t (scan-loop raw hdr fend (fx+ expected 1) cut required stop open? overlap? (fx- budget 1)
+                                (cons fr acc))))))
+             ((NextEnd) (stop-at hdr acc expected required off nil nil))
+             ((NextShort) (stop-at hdr acc expected required off t nil))
+             ((NextInvalid r) (stop-at hdr acc expected required off t r)))))))
 
-  ;; Skip frames at or below the cut by header alone (self-tail-recursive so Wasm32 --wasm-no-tail-call stays O(1) stack).
-  (def- skip-step ((raw str) (hdr LogHeader) (off i64) (expected i64) (cut i64) (required i64) (stop i64)
-                   (open? bool) (overlap? bool) (budget i64) (acc (list Frame))) -> (res/Result Scan LogErr)
-    (cond
-      ((fx> expected stop)
-       (if (and overlap? (match (next-at raw off (logheader-salt hdr) expected) ((NextFrame _) t) (_ nil)))
-         (res/Err (LogCorrupt "frame beyond the bound overlaps the next log"))
-         (scan-done hdr acc (fx- expected 1) off nil)))
-      ((fx> expected cut) (scan-loop raw hdr off expected cut required stop open? overlap? budget acc))
-      (t (let ((next (skip-at raw off (logheader-salt hdr) expected)))
-           (cond
-             ((fx>= next 0)
-              (if (fx= expected (dbt/DB-U60-MAX))
-                (scan-done hdr acc expected next (and open? (fx< next (len raw))))
-                (skip-step raw hdr next (fx+ expected 1) cut required stop open? overlap? budget acc)))
-             ((fx= next -3) (stop-at hdr acc expected required off nil nil))
-             ((fx= next -1) (stop-at hdr acc expected required off t nil))
-             (t (stop-at hdr acc expected required off t "frame header invalid")))))))
-
-  ;; The scan cannot read frame expected at off: an error if that frame is required (truncated when the bytes
-  ;; ran out, corrupt when reason is given), else the end of the optional tail (cut? when bytes remain).
+  ;; The scan cannot read frame expected at off.
   (def- stop-at ((hdr LogHeader) (acc (list Frame)) (expected i64) (required i64) (off i64) (cut? bool)
                  (reason (? str))) -> (res/Result Scan LogErr)
     (cond
@@ -285,20 +259,14 @@
       ((null reason) (res/Err (LogTruncated)))
       (t (res/Err (LogCorrupt reason)))))
 
-  ;; The last LSN that must be present: a recorded end, always (frames at or below the cut are still read through
-  ;; their headers to reach it); otherwise required, or nothing (first - 1) when required is at or below the cut,
-  ;; since checkpointed frames are never required.
+  ;; The last LSN that must be present.
   (def- effective-required ((first i64) (cut i64) (required i64) (end i64) (end-recorded? bool)) -> i64
     (cond
       ((and end-recorded? (fx>= end 0)) end)
       ((fx> required cut) required)
       (t (fx- first 1))))
 
-  ;; Scan one log whose manifest entry gives its sequence number, salt and first LSN. cut is the checkpoint cut
-  ;; (frames at or below it are skipped), required the last LSN this log must hold above the cut, end the last LSN
-  ;; to read (-1 for none) and end-recorded? whether end is a recorded end (then mandatory). end must lie between
-  ;; the log's first LSN minus one and the largest LSN, and be at least required. max-frames bounds the frames
-  ;; retained above the cut (LogOverBudget beyond it). See the module docblock for how recovery derives these.
+  ;; Scan one log whose manifest entry gives its sequence number, salt and first LSN.
   (def adml-scan ((raw str) (seq i64) (salt str) (first-lsn i64) (cut i64) (required i64) (end i64)
                   (end-recorded? bool) (max-frames i64)) -> (res/Result Scan LogErr)
     (if (fx> (len raw) (ADML-MAX-LOG-BYTES))
@@ -306,16 +274,19 @@
       (match (adml-header-decode raw)
         ((res/Err e) (res/Err (LogBadHeader e)))
         ((res/Ok hdr)
-         (let ((first (logheader-first-lsn hdr)))
+         (let* ((first (logheader-first-lsn hdr))
+                (bb (cond
+                      ((fx< end -1) "end below -1")
+                      ((fx< max-frames 0) "negative frame budget")
+                      ((and end-recorded? (fx< end 0)) "recorded end missing")
+                      ((and (fx>= end 0) (fx< end (fx- first 1))) "end before the first LSN")
+                      ((and (fx>= end 0) (fx< end required)) "end below the required LSN")
+                      (t nil))))
            (cond
              ((not (fx= (logheader-seq hdr) seq)) (res/Err (LogSeqMismatch)))
              ((not (equal (logheader-salt hdr) salt)) (res/Err (LogSaltMismatch)))
              ((not (fx= first first-lsn)) (res/Err (LogFirstMismatch)))
-             ((fx< end -1) (res/Err (LogBadBounds "end below -1")))
-             ((fx< max-frames 0) (res/Err (LogBadBounds "negative frame budget")))
-             ((and end-recorded? (fx< end 0)) (res/Err (LogBadBounds "recorded end missing")))
-             ((and (fx>= end 0) (fx< end (fx- first 1))) (res/Err (LogBadBounds "end before the first LSN")))
-             ((and (fx>= end 0) (fx< end required)) (res/Err (LogBadBounds "end below the required LSN")))
+             ((not (null bb)) (res/Err (LogBadBounds bb)))
              (t (scan-loop raw hdr (ADML-HEADER-BYTES) first cut (effective-required first cut required end end-recorded?)
-                           (if (fx< end 0) (dbt/DB-U60-MAX) end) (fx< end 0) (and (fx>= end 0) (not end-recorded?))
+                           (if (fx< end 0) (sl/DBM-U60-MAX) end) (fx< end 0) (and (fx>= end 0) (not end-recorded?))
                            max-frames nil)))))))))
