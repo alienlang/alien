@@ -1406,7 +1406,7 @@
   (and (fixnump op)
        (case op
          ((0 3 5 6 7 8 9 10 13 17 18 20 21 22 28 39 41 43 45 46 47 48 49 50 51 59 60 71 75 91
-           96 98 105 107 115 122 128 136 142 144 150 151 178 186 188 190 191 211 248 267 292 307) t)
+           96 98 105 107 115 122 128 136 142 144 150 151 178 186 188 190 191 211 248 267 292 307 327) t)
          (else nil))))
 
 ;; Fallback x86-64 token invalidation using exact `xav-amir-rw-masks` (fails closed on unknown opcodes by invalidating
@@ -1583,8 +1583,8 @@
         ;; pxor xmm, xmm (168 dst dst) -> imm:0
         ((and (equal op 168) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)) (equal (nth 1 ins) (nth 2 ins)))
          (put tmap (cat "f:" (str (nth 1 ins))) "imm:0"))
-        ;; vpxor ymm, ymm, ymm (113 dst s s) -> imm:0
-        ((and (equal op 113) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (equal (nth 2 ins) (nth 3 ins)))
+        ;; vpxor/vpxord ymm/zmm (113/334 dst s s) -> imm:0
+        ((and (or (equal op 113) (equal op 334)) (fx>= (xav-list-len ins) 4) (fixnump (nth 1 ins)) (equal (nth 2 ins) (nth 3 ins)))
          (put tmap (cat "f:" (str (nth 1 ins))) "imm:0"))
         ;; movdqu xmm, [rip+lbl] (180 dst lbl): resolve via exact `rmap`, else fail-closed `rodata:lbl`
         ((and (equal op 180) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins)))

@@ -896,6 +896,91 @@
                 (xa-be-x64-emit (list 23 addr-reg t0))
                 (xa-be-x64-emit (list 2 t0 5 tmp2)))))))))))
 
+;; Compute scaled byte address `(base + (off << sc))` into `addr-reg` (`sc` in 0..3; delegates to `emit-addr-add` when `sc = 0`).
+(def xa-be-x64-emit-addr-add-sc (addr-reg op-base op-off (sc i64) loc-map vmap fr data-map st)
+  (if (fx= sc 0)
+    (xa-be-x64-emit-addr-add addr-reg op-base op-off loc-map vmap fr data-map st)
+    (let* ((b-var-p (eq (xa-air-v-op-tag op-base) 'var))
+           (b-xloc (if b-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-base) loc-map vmap fr) nil))
+           (bg (if b-var-p (xa-be-x64-op-gpr-id b-xloc) -1))
+           (o-var-p (eq (xa-air-v-op-tag op-off) 'var))
+           (o-xloc (if o-var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-off) loc-map vmap fr) nil))
+           (og (if o-var-p (xa-be-x64-op-gpr-id o-xloc) -1)))
+      (cond
+        ((and (fx>= bg 0) (fx>= og 0) (not (fx= og 4)))
+         (xa-be-x64-emit (list 148 addr-reg bg og sc 0) st))
+        ((and b-var-p (fx>= bg 0) (not (fx= bg addr-reg)))
+         (->> st
+           (xa-be-x64-load-op-gpr op-off addr-reg loc-map vmap fr nil data-map)
+           (xa-be-x64-emit (list 34 addr-reg sc))
+           (xa-be-x64-emit (list 23 addr-reg bg))))
+        (t
+         (let ((t0 (xa-be-x64-pick-gpr-temp (if (fx>= bg 0) (list addr-reg bg) (list addr-reg))))
+               (tmp2 (xa-be-x64-fr-tmp2 fr)))
+           (->> st
+             (xa-be-x64-emit (list 3 5 tmp2 t0))
+             (xa-be-x64-load-op-gpr op-off t0 loc-map vmap fr nil data-map)
+             (xa-be-x64-emit (list 34 t0 sc))
+             (xa-be-x64-load-op-gpr op-base addr-reg loc-map vmap fr nil data-map)
+             (xa-be-x64-emit (list 23 addr-reg t0))
+             (xa-be-x64-emit (list 2 t0 5 tmp2)))))))))
+
+;; Fold candidate for `s = l.shl idx (i sc)` (`sc` in 1..3, `s` and `idx` i64) as `(s idx . sc)`, else nil.
+(def xa-be-x64-vsf-shl-cand (ins valtbl)
+  (let ((op (str (xa-air-inst-op ins))) (dsts (xa-air-inst-dsts ins)) (a (xa-air-inst-args ins)))
+    (if (and (equal op "l.shl") (pairp dsts) (null (cdr dsts)) (equal (str (xa-air-v-param-type (car dsts))) "i64")
+             (pairp a) (pairp (cdr a)) (null (cdr (cdr a))) (eq (xa-air-v-op-tag (car a)) 'var)
+             (eq (xa-air-v-op-tag (nth 1 a)) 'imm-i)
+             (equal (str (xa-air-v-val-type (xa-air-v-op-arg1 (car a)) valtbl)) "i64"))
+      (let ((sc (xa-air-v-op-arg1 (nth 1 a))))
+        (if (and (numberp sc) (fx>= sc 1) (fx<= sc 3))
+          (cons (xa-air-v-dst-name (car dsts)) (cons (xa-air-v-op-arg1 (car a)) sc))
+          nil))
+      nil)))
+
+;; Count how many kept offset entries in `fm` reference each `l.shl` candidate in `sm`.
+(def- xa-be-x64-vsf-shl-cnt (ks fm sm acc)
+  (if (null ks) acc
+    (let* ((e (get fm (car ks))) (x (car e)))
+      (xa-be-x64-vsf-shl-cnt (cdr ks) fm sm
+        (if (and (fx= (cdr (cdr e)) 0) (has sm x)) (put acc x (fx+ 1 (if (has acc x) (get acc x) 0))) acc)))))
+
+;; Upgrade kept `l.add`/`l.sub` entries `(s c 0)` to `(idx c sc)` when every use of `s` is folded (in `fm` or direct).
+(def xa-be-x64-vsf-chain (fm sm km ucm)
+  (if (fx= (map-len sm) 0)
+    (cons fm (map))
+    (let* ((scnt (xa-be-x64-vsf-shl-cnt (map-keys fm) fm sm (map)))
+           (ok-s (xa-be-x64-vsf-shl-ok (map-keys sm) scnt km ucm (map))))
+      (if (fx= (map-len ok-s) 0)
+        (cons fm (map))
+        (cons (xa-be-x64-vsf-shl-apply (map-keys fm) fm sm ok-s fm) ok-s)))))
+
+;; Keep `l.shl` defs in `ks` whose total uses in `ucm` are all consumed by kept offsets `scnt` + direct vector offsets `km`.
+(def- xa-be-x64-vsf-shl-ok (ks scnt km ucm acc)
+  (if (null ks) acc
+    (let* ((s (car ks))
+           (cu (if (has scnt s) (get scnt s) 0))
+           (du (if (has km s) (get km s) 0))
+           (tot (fx+ cu du)))
+      (xa-be-x64-vsf-shl-ok (cdr ks) scnt km ucm
+        (if (and (fx> tot 0) (equal tot (xa-be-x64-use-cnt ucm s))) (put acc s t) acc)))))
+
+;; Rewrite kept entries in `fm` whose base var is in `ok-s` to use `(idx c . sc)`, and register direct `ok-s` uses.
+(def- xa-be-x64-vsf-shl-apply (ks fm sm ok-s out)
+  (if (null ks)
+    (xa-be-x64-vsf-shl-direct (map-keys ok-s) sm out)
+    (let* ((k (car ks)) (e (get fm k)) (x (car e)))
+      (xa-be-x64-vsf-shl-apply (cdr ks) fm sm ok-s
+        (if (and (fx= (cdr (cdr e)) 0) (has ok-s x))
+          (let ((se (get sm x))) (put out k (cons (car se) (cons (car (cdr e)) (cdr se)))))
+          out)))))
+
+;; Add direct `s -> (idx 0 . sc)` mappings for `ok-s` shifts used straight as vector offsets.
+(def- xa-be-x64-vsf-shl-direct (ks sm out)
+  (if (null ks) out
+    (let* ((s (car ks)) (se (get sm s)))
+      (xa-be-x64-vsf-shl-direct (cdr ks) sm (if (has out s) out (put out s (cons (car se) (cons 0 (cdr se)))))))))
+
 ;; Load width `ty` from `[base_reg + disp]` into `dst-xloc` (using `r11` or `t0` if needed)
 (def xa-be-x64-load-from-mem (dst-xloc ty base-reg disp fr st)
   (cond
@@ -1611,9 +1696,9 @@
        (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
       ((41 43 45 188 190 248)
        (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
-      ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309) (if (fx= (nth 2 ins) 11) 'read 'none))
-      ((96 98 107 115 122 128 151 292 307) (if (fx= (nth 1 ins) 11) 'read 'none))
-      ((86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 152 168 184 185 192 193 195 199 200 201 202 203 204 205 206 212 213 214 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325) 'none)
+      ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326) (if (fx= (nth 2 ins) 11) 'read 'none))
+      ((96 98 107 115 122 128 151 292 307 327) (if (fx= (nth 1 ins) 11) 'read 'none))
+      ((86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 152 168 184 185 192 193 195 199 200 201 202 203 204 205 206 212 213 214 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338) 'none)
       (else 'read))))
 
 ;; True when ANY label `(0 L)` in `xs` can reach a `'read` of `r11` before a `'kill` of `r11` (single O(N) pass).
