@@ -53,33 +53,23 @@
         (flt (fxand (fxshr st 3) 1)))
     (if (or (fx= sens 0) (and (fx= ind 1) (fx= therm 0) (fx= flt 0))) 1 0)))
 
-;; Innermost loop over second action `a2` in `0..8`, counting any violation of `interlock-is-safe`.
-(def- sweep-a2 ((s1 i64) (s1-safe i64) (a2 i64) (bad i64)) -> i64
-  (if (fx>= a2 9)
-    bad
-    (let* ((s2 (interlock-step s1 a2))
-           (ok (and (fx= s1-safe 1) (fx= (interlock-is-safe s2) 1))))
-      (sweep-a2 s1 s1-safe (fx+ a2 1) (if ok bad (fx+ bad 1))))))
-
-;; Middle loop over first action `a1` in `0..8`, hoisting `s1` and `s1-safe` out of `sweep-a2`.
-(def- sweep-a1 ((st i64) (a1 i64) (bad i64)) -> i64
-  (if (fx>= a1 9)
-    bad
-    (let* ((s1 (interlock-step st a1))
-           (s1-safe (interlock-is-safe s1))
-           (nbad (sweep-a2 s1 s1-safe 0 bad)))
-      (sweep-a1 st (fx+ a1 1) nbad))))
-
-;; Outer loop over all 32 packed 5-bit states `st` in `0..31`.
-(def- sweep-st ((st i64) (bad i64)) -> i64
-  (if (fx>= st 32)
-    bad
-    (let ((nbad (if (fx= (interlock-is-safe st) 0) bad (sweep-a1 st 0 bad))))
-      (sweep-st (fx+ st 1) nbad))))
+;; Single-loop exhaustive 2-step transition sweep over all safe states `st` in `0..31` and actions `a1`, `a2` in `0..8`.
+;; Recomputes `s1` per `a2` over the fixed 32x9x9 domain to keep one tail-recursive frame without extra helper prologues.
+(def- sweep-loop ((st i64) (a1 i64) (a2 i64) (bad i64)) -> i64
+  (cond
+    ((fx>= st 32) bad)
+    ((fx= (interlock-is-safe st) 0) (sweep-loop (fx+ st 1) 0 0 bad))
+    ((fx>= a1 9) (sweep-loop (fx+ st 1) 0 0 bad))
+    ((fx>= a2 9) (sweep-loop st (fx+ a1 1) 0 bad))
+    (t
+     (let* ((s1 (interlock-step st a1))
+            (s2 (interlock-step s1 a2))
+            (ok (and (fx= (interlock-is-safe s1) 1) (fx= (interlock-is-safe s2) 1))))
+       (sweep-loop st a1 (fx+ a2 1) (if ok bad (fx+ bad 1)))))))
 
 ;; Exhaustively sweep all 2-step transitions from every safe state (returns 0 iff all 2-step paths stay safe).
 (def interlock-sweep-two () -> i64
-  (sweep-st 0 0))
+  (sweep-loop 0 0 0 0))
 
 (export-c "interlock_pack" interlock-pack ((ind i64) (sens i64) (therm i64) (flt i64) (tok i64)) -> i64)
 (export-c "interlock_step" interlock-step ((st i64) (act i64)) -> i64)

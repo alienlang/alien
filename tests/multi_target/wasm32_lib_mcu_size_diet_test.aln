@@ -317,7 +317,7 @@
        "}\n"
        "// 6. Embedded 1-page MCU kernels (dsp_signal, interlock_fsm, crc8_frame, power_budget) + live checksum parity\n"
        "const embExports = {};\n"
-       "for (const [nm, maxRaw, maxGz] of [['emb_dsp', 1450, 900], ['emb_fsm', 2900, 1700], ['emb_crc', 2600, 980], ['emb_pwr', 1300, 820]]) {\n"
+       "for (const [nm, maxRaw, maxGz] of [['emb_dsp', 1450, 900], ['emb_fsm', 2400, 1400], ['emb_crc', 2600, 980], ['emb_pwr', 1300, 820]]) {\n"
        "  const buf = fs.readFileSync(`${dir}/${nm}.wasm`);\n"
        "  const info = parseSections(buf);\n"
        "  assert.ok(!info.secs.has(4), `${nm} must omit table section`);\n"
