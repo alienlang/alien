@@ -21,7 +21,7 @@
           webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset
           web-page-with-view web-page-visible-view webpage-bg-dark-flag hit-viewport
           web-has-scripts? web-layout-parsed web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs
-          web-hover-url web-paint-page! web-paint-page-clip! web-paint-page-scroll!
+          web-hover-url web-paint-page!  web-paint-page-scroll!
           web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json
           web-focus-next-control-json web-page-img-count web-page-control-count)
 
@@ -1409,7 +1409,7 @@
   (def- sticky-scroll-go ((ss (vec WebSticky)) (k i64) (ns i64) (scroll i64) (ch i64) (i i64)) -> i64
     (if (fx>= k ns) scroll (let* ((s (at ss k)) (oy (websticky-orig-y s)) (tp (websticky-top-px s)))
       (if (and (fx>= i (websticky-b0 s)) (fx< i (websticky-b1 s)) (fx> (fx+ scroll tp) oy)) (fx- scroll (fx- (w14/v14-sticky-clamp-y oy tp (websticky-h s) scroll 0 ch 0) oy)) (sticky-scroll-go ss (fx+ k 1) ns scroll ch i)))))
-  (def web-paint-page-clip! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage)
+  (def- web-paint-page-clip! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage)
                              (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                              (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (clip r/ClipRect)) -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx< (len buf) (fx* (fx* w h) 4))) buf

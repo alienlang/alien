@@ -39,6 +39,7 @@
 
   (import result :as res)
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
   (import browser.sec_url :as u)
 
   ;; Resource fetch destination kinds for CSP evaluation.
@@ -195,6 +196,27 @@
           ((CspScheme _) (strip-scheme-sources (cdr xs) acc))
           (_ (strip-scheme-sources (cdr xs) (cons s acc)))))))
 
+  ;; Single shared CspPolicy directive-slot updater (slot 0..6 = default/script/img/style/connect/frame-src/frame-anc).
+  (def- csp-set-src ((pol CspPolicy) (slot i64) (srcs (list CspSource))) -> CspPolicy
+    (make-csppolicy
+      (if (fx= slot 0) srcs (csppolicy-default-src pol))
+      (if (fx= slot 1) srcs (csppolicy-script-src pol))
+      (if (fx= slot 2) srcs (csppolicy-img-src pol))
+      (if (fx= slot 3) srcs (csppolicy-style-src pol))
+      (if (fx= slot 4) srcs (csppolicy-connect-src pol))
+      (if (fx= slot 5) srcs (csppolicy-frame-src pol))
+      (if (fx= slot 6) srcs (csppolicy-frame-ancestors pol))
+      (or (fx= slot 0) (csppolicy-has-default pol))
+      (or (fx= slot 1) (csppolicy-has-script pol))
+      (or (fx= slot 2) (csppolicy-has-img pol))
+      (or (fx= slot 3) (csppolicy-has-style pol))
+      (or (fx= slot 4) (csppolicy-has-connect pol))
+      (or (fx= slot 5) (csppolicy-has-frame-src pol))
+      (or (fx= slot 6) (csppolicy-has-frame-anc pol))
+      (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
+      (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
+      (csppolicy-perm-clipboard pol)))
+
   (def- apply-directive ((pol CspPolicy) (seg str)) -> (? CspPolicy)
     (let* ((tr (trim seg))
            (tn (len tr)))
@@ -203,79 +225,20 @@
         (let ((toks (split-ws-strict tr 0 tn 64 nil)))
           (if (null toks)
             nil
-            (let ((name (lower (car toks))) (vals (cdr toks)))
-              (cond
-                ((equal name "default-src")
-                 (if (csppolicy-has-default pol) pol
-                   (make-csppolicy (parse-sources-loop vals t t nil) (csppolicy-script-src pol)
-                     (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
-                     (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
-                     t (csppolicy-has-script pol) (csppolicy-has-img pol) (csppolicy-has-style pol)
-                     (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                ((equal name "script-src")
-                 (if (csppolicy-has-script pol) pol
-                   (make-csppolicy (csppolicy-default-src pol) (parse-sources-loop vals nil nil nil)
-                     (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
-                     (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
-                     (csppolicy-has-default pol) t (csppolicy-has-img pol) (csppolicy-has-style pol)
-                     (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                ((equal name "img-src")
-                 (if (csppolicy-has-img pol) pol
-                   (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
-                     (parse-sources-loop vals t t nil) (csppolicy-style-src pol) (csppolicy-connect-src pol)
-                     (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
-                     (csppolicy-has-default pol) (csppolicy-has-script pol) t (csppolicy-has-style pol)
-                     (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                ((equal name "style-src")
-                 (if (csppolicy-has-style pol) pol
-                   (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
-                     (csppolicy-img-src pol) (parse-sources-loop vals nil t nil) (csppolicy-connect-src pol)
-                     (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
-                     (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol) t
-                     (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                ((equal name "connect-src")
-                 (if (csppolicy-has-connect pol) pol
-                   (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
-                     (csppolicy-img-src pol) (csppolicy-style-src pol) (parse-sources-loop vals nil t nil)
-                     (csppolicy-frame-src pol) (csppolicy-frame-ancestors pol)
-                     (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol)
-                     (csppolicy-has-style pol) t (csppolicy-has-frame-src pol) (csppolicy-has-frame-anc pol)
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                ((equal name "frame-src")
-                 (if (csppolicy-has-frame-src pol) pol
-                   (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
-                     (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
-                     (parse-sources-loop vals nil nil nil) (csppolicy-frame-ancestors pol)
-                     (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol)
-                     (csppolicy-has-style pol) (csppolicy-has-connect pol) t (csppolicy-has-frame-anc pol)
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                ((equal name "frame-ancestors")
-                 (if (csppolicy-has-frame-anc pol) pol
-                   (make-csppolicy (csppolicy-default-src pol) (csppolicy-script-src pol)
-                     (csppolicy-img-src pol) (csppolicy-style-src pol) (csppolicy-connect-src pol)
-                     (csppolicy-frame-src pol) (parse-sources-loop vals nil nil nil)
-                     (csppolicy-has-default pol) (csppolicy-has-script pol) (csppolicy-has-img pol)
-                     (csppolicy-has-style pol) (csppolicy-has-connect pol) (csppolicy-has-frame-src pol) t
-                     (csppolicy-nosniff pol) (csppolicy-referrer-policy pol)
-                     (csppolicy-perm-camera pol) (csppolicy-perm-mic pol) (csppolicy-perm-geo pol)
-                     (csppolicy-perm-clipboard pol))))
-                (t pol))))))))
+            (let* ((name (lower (car toks)))
+                   (vals (cdr toks))
+                   (slot (lim/tbl-u8
+                           ";default-src=00;script-src=01;img-src=02;style-src=03;connect-src=04;frame-src=05;frame-ancestors=06;"
+                           name))
+                   (seen (cond ((fx= slot 0) (csppolicy-has-default pol)) ((fx= slot 1) (csppolicy-has-script pol))
+                               ((fx= slot 2) (csppolicy-has-img pol)) ((fx= slot 3) (csppolicy-has-style pol))
+                               ((fx= slot 4) (csppolicy-has-connect pol)) ((fx= slot 5) (csppolicy-has-frame-src pol))
+                               ((fx= slot 6) (csppolicy-has-frame-anc pol)) (t t))))
+              (if (or (fx< slot 0) seen)
+                pol
+                (csp-set-src pol slot
+                  (parse-sources-loop vals (or (fx= slot 0) (fx= slot 2))
+                    (or (fx= slot 0) (fx= slot 2) (fx= slot 3) (fx= slot 4)) nil)))))))))
 
   ;; Apply every directive segment in order; returns nil on token-cap overflow so caller fails closed.
   (def- apply-dirs-loop ((pol CspPolicy) (segs (list str))) -> (? CspPolicy)

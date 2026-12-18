@@ -6,15 +6,14 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v12
-  (export WEBSTORAGE-MAX-KEYS WEBSTORAGE-MAX-BYTES WEBSTORAGE-MAX-KEY-BYTES WEBSTORAGE-MAX-VAL-BYTES
-          webstorage-origin-key webstorage-opaque? webstorage-total-bytes
-          webstorage-get webstorage-set webstorage-remove webstorage-clear webstorage-length webstorage-key
+  (export
+          webstorage-origin-key webstorage-opaque?
+           webstorage-set   webstorage-length
           core-webstorage-v12
-          URL-MAX-INPUT-BYTES URLSP-MAX-PARAMS URLSP-MAX-BYTES
           JsUrl make-jsurl jsurl-p jsurl-href jsurl-protocol jsurl-hostname jsurl-port
           jsurl-pathname jsurl-search jsurl-hash jsurl-origin
           js-url-parse js-url-to-smap url-rebuild-href
-          urlsp-parse urlsp-get urlsp-has urlsp-set urlsp-delete urlsp-to-string urlsp-exec-method
+          urlsp-parse   urlsp-set  urlsp-to-string urlsp-exec-method
           dom-event-type-v12? handler-call-source-v12 ev12-handler? ev12-handler-src
           map-values-p fetch-needs-plan? penalize-fuel)
 
@@ -29,13 +28,13 @@
   ;; --- Origin-Partitioned WebStorage V12 (`localStorage` & `sessionStorage`) ---
 
   ;; Maximum keys per origin in WebStorage.
-  (def WEBSTORAGE-MAX-KEYS () -> i64 128)
+  (def- WEBSTORAGE-MAX-KEYS () -> i64 128)
   ;; Maximum total key+value bytes per origin in WebStorage (256 KiB).
-  (def WEBSTORAGE-MAX-BYTES () -> i64 262144)
+  (def- WEBSTORAGE-MAX-BYTES () -> i64 262144)
   ;; Maximum key length in bytes in WebStorage.
-  (def WEBSTORAGE-MAX-KEY-BYTES () -> i64 256)
+  (def- WEBSTORAGE-MAX-KEY-BYTES () -> i64 256)
   ;; Maximum value length in bytes in WebStorage (16 KiB).
-  (def WEBSTORAGE-MAX-VAL-BYTES () -> i64 16384)
+  (def- WEBSTORAGE-MAX-VAL-BYTES () -> i64 16384)
 
   ;; Canonical origin key from `page-url` via `browser.sec_url` (`"null"` for opaque/invalid/empty URLs).
   (def webstorage-origin-key ((page-url str)) -> str
@@ -50,7 +49,7 @@
     (or (fx= (len origin-key) 0) (equal origin-key "null")))
 
   ;; Total key + value bytes stored in WebStorage map `m` (zero-alloc unordered fold).
-  (def webstorage-total-bytes ((m (map str str))) -> i64
+  (def- webstorage-total-bytes ((m (map str str))) -> i64
     (map-fold (lambda ((acc i64) (k str) (v str)) -> i64 (fx+ acc (fx+ (len k) (len v)))) 0 m))
 
   ;; Number of keys stored in WebStorage map `m`.
@@ -58,7 +57,7 @@
     (len m))
 
   ;; Retrieve value for key `k` from WebStorage map `m`, or `nil` if absent.
-  (def webstorage-get ((m (map str str)) (k str)) -> (? str)
+  (def- webstorage-get ((m (map str str)) (k str)) -> (? str)
     (if (has m k) (get m k) nil))
 
   ;; Return the `idx`-th element of `xs`, or `nil` if out of range.
@@ -68,7 +67,7 @@
           (t (nth-str (cdr xs) (fx- idx 1)))))
 
   ;; Deterministic `Storage.key(idx)` lookup using canonical bytewise-sorted `map-keys` (nil when out of bounds).
-  (def webstorage-key ((m (map str str)) (idx i64)) -> (? str)
+  (def- webstorage-key ((m (map str str)) (idx i64)) -> (? str)
     (if (or (fx< idx 0) (fx>= idx (len m))) nil (nth-str (map-keys m) idx)))
 
   ;; Strict fail-closed `Storage.setItem(k, v)` enforcing 128-key, 256 B key, 16 KiB val, and 256 KiB origin quotas
@@ -96,10 +95,10 @@
         (t (res/Ok (put m k v))))))
 
   ;; Remove key `k` from WebStorage map `m`.
-  (def webstorage-remove ((m (map str str)) (k str)) -> (map str str) (del m k))
+  (def- webstorage-remove ((m (map str str)) (k str)) -> (map str str) (del m k))
 
   ;; Return an empty WebStorage map.
-  (def webstorage-clear () -> (map str str) (map))
+  (def- webstorage-clear () -> (map str str) (map))
 
   ;; Append a persistent storage effect to `RealmCore` only for non-session, non-opaque origins.
   (def- ws-maybe-eff ((c d11/RealmCore) (persist? bool) (kind str) (k str) (v str)) -> d11/RealmCore
@@ -141,11 +140,11 @@
   ;; --- Bounded `URL` & `URLSearchParams` (reusing `browser.sec_url` -- zero duplicate URL parser!) ---
 
   ;; Maximum input URL length accepted by `new URL(...)` / `URL.parse(...)`.
-  (def URL-MAX-INPUT-BYTES () -> i64 4096)
+  (def- URL-MAX-INPUT-BYTES () -> i64 4096)
   ;; Maximum parameter entries in `URLSearchParams`.
-  (def URLSP-MAX-PARAMS () -> i64 64)
+  (def- URLSP-MAX-PARAMS () -> i64 64)
   ;; Maximum total byte length of `URLSearchParams` serialized state (8 KiB).
-  (def URLSP-MAX-BYTES () -> i64 8192)
+  (def- URLSP-MAX-BYTES () -> i64 8192)
 
   ;; Parsed JS `URL` value derived strictly from `browser.sec_url/SafeUrl`.
   (struct JsUrl
@@ -261,17 +260,17 @@
              (urlsp-parse-go raw i0 n 0 nil))))))
 
   ;; First value for key `k` in `URLSearchParams`, or `nil` if absent.
-  (def urlsp-get ((ps (list (pair str str))) (k str)) -> (? str)
+  (def- urlsp-get ((ps (list (pair str str))) (k str)) -> (? str)
     (cond ((null ps) nil)
           ((equal (car (car ps)) k) (cdr (car ps)))
           (t (urlsp-get (cdr ps) k))))
 
   ;; True when key `k` exists in `URLSearchParams`.
-  (def urlsp-has ((ps (list (pair str str))) (k str)) -> bool
+  (def- urlsp-has ((ps (list (pair str str))) (k str)) -> bool
     (not (null (urlsp-get ps k))))
 
   ;; Delete all occurrences of key `k` from `URLSearchParams`.
-  (def urlsp-delete ((ps (list (pair str str))) (k str)) -> (list (pair str str))
+  (def- urlsp-delete ((ps (list (pair str str))) (k str)) -> (list (pair str str))
     (_cu/info-del ps k nil))
 
   ;; Replace first occurrence of `k` with `v` (removing duplicates), or append `(k . v)` if absent.

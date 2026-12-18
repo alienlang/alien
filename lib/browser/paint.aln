@@ -507,11 +507,18 @@
   (def- blit-bitmap-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (rc lay/RectQ4) (bm BitmapAsset)) -> !u8-vec
     (fx/blit-bitmap-raw! buf w h clip rc (bitmapasset-rgba bm) (bitmapasset-w bm) (bitmapasset-h bm)))
 
+  ;; Check whether Q4 rect `rc` is visible inside `[cx0, cx1) x [cy0, cy1)`; returns unboxed `(values vis? x0 y0 x1 y1)` (zero heap allocation).
+  (def- rect-vis-bounds ((rc lay/RectQ4) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> (values bool i64 i64 i64 i64)
+    (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
+      (if (or (fx>= y0 cy1) (fx<= y1 cy0)) (values nil 0 0 0 0)
+        (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
+          (if (or (fx>= x0 cx1) (fx<= x1 cx0)) (values nil 0 0 0 0) (values t x0 y0 x1 y1))))))
+
   ;; In-place zero-copy DisplayList rasterizer over affine !u8-vec RGBA buffer (strict ancestor clip intersection!).
   ;; Uses register-resident PaintReg cache (zero prewarm pass, zero hash-map lookups!) + PAT8 solid-bg sc=2 text!
   (def- paint-cmds-buf! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64)
                          (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas)) (lut i64-vec)
-                         (rlim r/RasterLimits) (bitmaps (map i64 BitmapAsset))
+                         (bitmaps (map i64 BitmapAsset))
                          (clip-stk (list r/ClipRect)) (pr fx/PaintReg)) -> !u8-vec
     (if (null cmds)
       buf
@@ -520,94 +527,82 @@
              (cx1 (r/cliprect-x1 cur-clip)) (cy1 (r/cliprect-y1 cur-clip)))
         (match (car cmds)
           ((DFillRect rc rgba)
-           (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
-             (if (or (fx>= y0 cy1) (fx<= y1 cy0))
-               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
-               (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
-                 (if (or (fx>= x0 cx1) (fx<= x1 cx0))
-                   (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
-                   (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1))
-                          (ay0 (if (fx> y0 cy0) y0 cy0)) (ay1 (if (fx< y1 cy1) y1 cy1))
-                          (aw (fx- ax1 ax0)) (aa (fxand rgba 255))
-                          (sp-pair (if (and (fx= aa 255) (fx>= aw 8)
-                                            (not (and (fx= ax0 0) (fx= aw w) (fx> (fx- ay1 ay0) 16))))
-                                     (fx/lookup-span-reg pr rgba aw) (cons "" pr)))
-                          (pr1 (if (fx= aa 255) (fx/paintreg-set-bg (cdr sp-pair) ax0 ay0 ax1 ay1 rgba)
-                                 (fx/paintreg-clear-bg (cdr sp-pair))))
-                          ((b1 !u8-vec) (fx/fill-rect-buf-span! buf w h cur-clip (car sp-pair) x0 y0 x1 y1 rgba)))
-                     (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk pr1)))))))
+           (bind ((vis? bool) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) (rect-vis-bounds rc cx0 cy0 cx1 cy1)
+             (if (not vis?)
+               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr)
+               (let* ((ax0 (if (fx> x0 cx0) x0 cx0)) (ax1 (if (fx< x1 cx1) x1 cx1))
+                      (ay0 (if (fx> y0 cy0) y0 cy0)) (ay1 (if (fx< y1 cy1) y1 cy1))
+                      (aw (fx- ax1 ax0)) (aa (fxand rgba 255))
+                      (sp-pair (if (and (fx= aa 255) (fx>= aw 8)
+                                        (not (and (fx= ax0 0) (fx= aw w) (fx> (fx- ay1 ay0) 16))))
+                                 (fx/lookup-span-reg pr rgba aw) (cons "" pr)))
+                      (pr1 (if (fx= aa 255) (fx/paintreg-set-bg (cdr sp-pair) ax0 ay0 ax1 ay1 rgba)
+                             (fx/paintreg-clear-bg (cdr sp-pair))))
+                      ((b1 !u8-vec) (fx/fill-rect-buf-span! buf w h cur-clip (car sp-pair) x0 y0 x1 y1 rgba)))
+                 (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk pr1)))))
           ((DFillRoundedRect rc rad0 rgba)
-           (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
-             (if (or (fx>= y0 cy1) (fx<= y1 cy0))
-               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
-               (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
-                 (if (or (fx>= x0 cx1) (fx<= x1 cx0))
-                   (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
-                   (let* ((rw (fx- x1 x0)) (rh (fx- y1 y0))
-                          (rp (fxshr (fx+ (q4c rad0) 8) 4))
-                          (rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
-                          (rad (cond ((fx> rp rcap) rcap) ((fx< rp 0) 0) (t rp)))
-                          (rr-pair (fx/prep-rrect-reg pr x0 y0 x1 y1 cx0 cy0 cx1 cy1 rad rgba))
-                          ((b1 !u8-vec) (fx/fill-rrect-buf! buf w h cur-clip (car rr-pair) x0 y0 x1 y1 rad rgba)))
-                     (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (cdr rr-pair))))))))
+           (bind ((vis? bool) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) (rect-vis-bounds rc cx0 cy0 cx1 cy1)
+             (if (not vis?)
+               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr)
+               (let* ((rp (fxshr (fx+ (q4c rad0) 8) 4))
+                      (rcap (let ((hw (fxshr (fx- x1 x0) 1)) (hh (fxshr (fx- y1 y0) 1))) (if (fx< hw hh) hw hh)))
+                      (rad (cond ((fx> rp rcap) rcap) ((fx< rp 0) 0) (t rp)))
+                      (rr-pair (fx/prep-rrect-reg pr x0 y0 x1 y1 cx0 cy0 cx1 cy1 rad rgba))
+                      ((b1 !u8-vec) (fx/fill-rrect-buf! buf w h cur-clip (car rr-pair) x0 y0 x1 y1 rad rgba)))
+                 (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk (cdr rr-pair))))))
           ((DStrokeRect rc bw rgba)
-           (let* ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
-             (if (or (fx>= y0 cy1) (fx<= y1 cy0))
-               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
-               (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4)))
-                 (if (or (fx>= x0 cx1) (fx<= x1 cx0))
-                   (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)
-                   (let* ((bwp (let ((v (fxshr (fx+ (q4c bw) 15) 4))) (if (fx< v 1) 1 v)))
-                          (st-pair (fx/prep-stroke-reg pr x0 y0 x1 y1 cx0 cx1 bwp rgba))
-                          ((b1 !u8-vec) (fx/stroke-rect-buf! buf w h cur-clip (car st-pair) x0 y0 x1 y1 bwp rgba)))
-                     (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (cdr st-pair))))))))
+           (bind ((vis? bool) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) (rect-vis-bounds rc cx0 cy0 cx1 cy1)
+             (if (not vis?)
+               (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr)
+               (let* ((bwp (let ((v (fxshr (fx+ (q4c bw) 15) 4))) (if (fx< v 1) 1 v)))
+                      (st-pair (fx/prep-stroke-reg pr x0 y0 x1 y1 cx0 cx1 bwp rgba))
+                      ((b1 !u8-vec) (fx/stroke-rect-buf! buf w h cur-clip (car st-pair) x0 y0 x1 y1 bwp rgba)))
+                 (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk (cdr st-pair))))))
           ((DDrawText x y fs rgba txt)
            (let* ((yp (fxshr y 4)) (fsp (fxshr (fx+ (q4c fs) 15) 4)) (xp (fxshr x 4)) (tlen (len txt))
                   (s0 (fx/ fsp 6)) (s1 (cond ((fx< s0 1) 1) ((fx> s0 6) 6) (t s0)))
                   (gh (let ((g5 (fx* s1 5))) (if (fx> fsp g5) fsp g5))))
              (cond
                ((or (fx= tlen 0) (fx< yp (fx- cy0 gh)) (fx> (fx- yp gh) cy1) (fx>= (fx- xp 4) cx1))
-                (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr))
+                (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr))
                ((null font)
                 (let* ((y0 (fx- yp (fx* s1 5))) (tw (fx* tlen (fx* s1 4))) (bg (fx/paintreg-brgba pr)))
                   (cond
                     ((fx<= (fx+ xp tw) cx0)
-                     (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr))
+                     (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr))
                     ((and (fx= s1 2) (fx= (fxand rgba 255) 255) (not (fx= bg 0))
                           (fx>= xp (fx/paintreg-bx0 pr)) (fx<= (fx+ xp tw) (fx/paintreg-bx1 pr))
                           (fx>= y0 (fx/paintreg-by0 pr)) (fx<= (fx+ y0 10) (fx/paintreg-by1 pr))
                           (fx>= xp cx0) (fx<= (fx+ xp tw) cx1) (fx>= y0 cy0) (fx<= (fx+ y0 10) cy1))
                      (let* ((pr1 (fx/prep-pat8-reg pr rgba bg (fx+ y0 10)))
                             ((b1 !u8-vec) (ga/draw-text-pat8-sc2! buf w lut (fx/paintreg-pat8 pr1) txt xp y0)))
-                       (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk pr1)))
+                       (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk pr1)))
                     (t
                      (let* ((pr1 (fx/prep-text-spans-reg pr s1 rgba (fx+ y0 (fx* s1 5))))
                             ((b1 !u8-vec) (ga/draw-text-fast-spans-buf! buf w h cur-clip lut txt xp y0 s1 rgba
                                             (fx/paintreg-tsp1 pr1) (fx/paintreg-tsp2 pr1) (fx/paintreg-tsp3 pr1))))
-                       (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk pr1))))))
-               ((not (null atlas))
-                (let (((b1 !u8-vec) (ga/glyph-atlas-draw-text! buf w h cur-clip atlas font fsp txt x y rgba)))
-                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (fx/paintreg-clear-bg pr))))
+                       (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk pr1))))))
                (t
-                (let (((b1 !u8-vec) (ttf/ttf-draw-text-buf buf w h cur-clip rlim font txt
-                                      (f64/ (f64 x) 16.0) (f64/ (f64 y) 16.0) (f64/ (f64 fs) 16.0)
-                                      (r/paint-solid (fx/unpack-color rgba)))))
-                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (fx/paintreg-clear-bg pr)))))))
+                (let* ((at (if (null atlas) (ga/glyph-atlas-new) atlas))
+                       ((b1 !u8-vec) (if (and (not (null atlas)) (fx>= fsp 6) (fx<= fsp 96) (fx<= tlen 64))
+                                       (ga/glyph-atlas-draw-text! buf w h cur-clip at font fsp txt x y rgba)
+                                       (ga/glyph-atlas-draw-text-fallback! buf w h cur-clip at font fsp txt x y rgba))))
+                  (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk (fx/paintreg-clear-bg pr)))))))
           ((DDrawBitmap rc aid)
            (if (has bitmaps aid)
              (let (((b1 !u8-vec) (blit-bitmap-buf! buf w h cur-clip rc (get bitmaps aid))))
-               (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut rlim bitmaps clip-stk (fx/paintreg-clear-bg pr)))
-             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr)))
+               (paint-cmds-buf! (cdr cmds) b1 w h font atlas lut bitmaps clip-stk (fx/paintreg-clear-bg pr)))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr)))
           ((DPushClip rc)
            (let* ((cr-raw (r/clip-rect (fxshr (q4c (lay/rectq4-x rc)) 4) (fxshr (q4c (lay/rectq4-y rc)) 4)
                                        (fxshr (fx+ (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 15) 4)
                                        (fxshr (fx+ (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 15) 4)))
                   (cr (cliprect-intersect cur-clip cr-raw)))
-             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps (cons cr clip-stk) (fx/paintreg-clear-bg pr))))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps (cons cr clip-stk) (fx/paintreg-clear-bg pr))))
           ((DPopClip)
            (let ((rst (if (null (cdr clip-stk)) clip-stk (cdr clip-stk))))
-             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps rst (fx/paintreg-clear-bg pr))))
-          (_ (paint-cmds-buf! (cdr cmds) buf w h font atlas lut rlim bitmaps clip-stk pr))))))
+             (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps rst (fx/paintreg-clear-bg pr))))
+          (_ (paint-cmds-buf! (cdr cmds) buf w h font atlas lut bitmaps clip-stk pr))))))
 
   ;; True when the first DisplayCmd is an opaque DFillRect covering the entire (w-px x h-px) viewport.
   (def- first-cmd-covers-vp? ((cmds (list DisplayCmd)) (w-px i64) (h-px i64)) -> bool
@@ -881,10 +876,6 @@
              (draw-band-texts! (cdr ts) b1 w h clip cx0 cy0 cx1 cy1 lut fill p8fg p8bg pat64
                (if opaque? key tk) (if opaque? s1a tsp1) (if opaque? s2a tsp2) (if opaque? s3a tsp3) bx0 nby0 runs)))))))
 
-  ;; Lazy RasterLimits builder (allocated only if a fallback path requires ttf/raster).
-  (def- make-rlim ((w i64) (h i64) (max-px i64)) -> r/RasterLimits
-    (r/raster-limits w h max-px 65536 262144))
-
   ;; True when a Q4 rect lies fully above or below the band clip rows `[cy0..cy1)` (banded-loop skip test).
   (def- rect-off-rows? ((rc lay/RectQ4) (cy0 i64) (cy1 i64)) -> bool
     (let* ((ry (lay/rectq4-y rc))
@@ -923,7 +914,7 @@
                                  (clip r/ClipRect) (cx0 i64) (cx1 i64) (cleared-y i64) (cy1 i64)
                                  (bg4 str) (bg1 str) (lut i64-vec) (bitmaps (map i64 BitmapAsset))) -> !u8-vec
     (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
-      (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps (list clip) (fx/paintreg-empty))))
+      (paint-cmds-buf! cmds b1 w h nil nil lut bitmaps (list clip) (fx/paintreg-empty))))
 
   ;; Zero-overdraw horizontal scanline-band fast path for full-viewport opaque-bg frames & dirty tiles.
   (def- paint-banded-loop! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
@@ -1041,6 +1032,22 @@
            0))
         (_ 0))))
 
+  ;; Return the first valid TrueType font pixel size in `cmds` (in 6..96) for frame-scoped atlas warming, or 0 if none.
+  (def- first-text-px ((cmds (list DisplayCmd))) -> i64
+    (if (null cmds) 0
+      (match (car cmds)
+        ((DDrawText _ _ fs _ _)
+         (let ((p (fxshr (fx+ (q4c fs) 15) 4))) (if (and (fx>= p 6) (fx<= p 96)) p (first-text-px (cdr cmds)))))
+        (_ (first-text-px (cdr cmds))))))
+
+  ;; Build one reusable frame-scoped ASCII GlyphAtlas when a font is provided without a caller atlas.
+  (def- frame-atlas-for ((font (? ttf/TtfFont)) (cmds (list DisplayCmd))) -> (? ga/GlyphAtlas)
+    (if (null font) nil
+      (let ((px (first-text-px cmds)))
+        (if (fx> px 0)
+          (ga/glyph-atlas-warm-ascii (ga/glyph-atlas-new) font px (lim/browser-default-limits))
+          (ga/glyph-atlas-new)))))
+
   ;; Reference DisplayList rasterizer (bypasses zero-overdraw band coalescing, used for bit-exact differential oracle).
   (def compositor-paint-into-buf-ref! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                        (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
@@ -1050,17 +1057,17 @@
               (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l)))
               (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
         buf
-        (let* ((rlim (r/raster-limits w-px h-px (lim/browserlimits-max-viewport-pixels l) 65536 262144))
-               (vp (validatedframe-viewport frame))
+        (let* ((vp (validatedframe-viewport frame))
                (cmds (validatedframe-cmds frame))
                (root-clip (vp-root-clip vp w-px h-px))
                (root-is-full? (and (fx= (r/cliprect-x0 root-clip) 0) (fx= (r/cliprect-y0 root-clip) 0)
                                    (fx= (r/cliprect-x1 root-clip) w-px) (fx= (r/cliprect-y1 root-clip) h-px)))
                (lut (ga/make-glyph3x5-lut))
+               (at (frame-atlas-for font cmds))
                ((b1 !u8-vec) (if (and root-is-full? (first-cmd-covers-vp? cmds w-px h-px))
                                buf
                                (fx/clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
-          (paint-cmds-buf! cmds b1 w-px h-px font nil lut rlim bitmaps (list root-clip) (fx/paintreg-empty))))))
+          (paint-cmds-buf! cmds b1 w-px h-px font at lut bitmaps (list root-clip) (fx/paintreg-empty))))))
 
   ;; Clamp max-viewport-pixels directly to [1, 8294400] without allocating a 33-field BrowserLimits struct.
   (def- clamp-max-vp-px ((limits lim/BrowserLimits)) -> i64
@@ -1087,10 +1094,10 @@
           (if (and (null font) (null atlas) (not (fx= vp-bg 0)))
             (paint-banded-fast! (cdr cmds) buf w-px h-px max-px 0 0 w-px h-px vp-bg (i64-vec-make 0 0) bitmaps)
             (let* ((root-clip (if (or (fx>= rcx0 rcx1) (fx>= rcy0 rcy1)) (r/clip-rect 0 0 0 0) (r/clip-rect rcx0 rcy0 rcx1 rcy1)))
-                   (lut (ga/make-glyph3x5-lut)) (rlim (r/raster-limits w-px h-px max-px 65536 262144))
+                   (lut (ga/make-glyph3x5-lut))
                    ((b1 !u8-vec) (if (not (fx= vp-bg 0)) buf
                                    (fx/clear-rect-buf! buf w-px h-px (r/clip-full w-px h-px) 0 0 w-px h-px bg-rgba))))
-              (paint-cmds-buf! cmds b1 w-px h-px font atlas lut rlim bitmaps (list root-clip) (fx/paintreg-empty))))))))
+              (paint-cmds-buf! cmds b1 w-px h-px font atlas lut bitmaps (list root-clip) (fx/paintreg-empty))))))))
 
   ;; Paint overlay DisplayCmds directly on top of an existing rendered `!u8-vec` WITHOUT clearing prior pixels.
   (def compositor-paint-overlay-buf! ((buf !u8-vec) (frame ValidatedFrame) (w-px i64) (h-px i64)
@@ -1100,10 +1107,11 @@
       (if (or (fx<= w-px 0) (fx<= h-px 0) (not (lim/budget-pixel-ok? w-px h-px max-px))
               (fx< (u8-vec-len buf) (fxshl (fx* w-px h-px) 2)))
         buf
-        (let* ((rlim (r/raster-limits w-px h-px max-px 65536 262144))
-               (root-clip (vp-root-clip (validatedframe-viewport frame) w-px h-px)))
-          (paint-cmds-buf! (validatedframe-cmds frame) buf w-px h-px font nil (ga/make-glyph3x5-lut)
-            rlim bitmaps (list root-clip) (fx/paintreg-empty))))))
+        (let* ((cmds (validatedframe-cmds frame))
+               (root-clip (vp-root-clip (validatedframe-viewport frame) w-px h-px))
+               (at (frame-atlas-for font cmds)))
+          (paint-cmds-buf! cmds buf w-px h-px font at (ga/make-glyph3x5-lut)
+            bitmaps (list root-clip) (fx/paintreg-empty))))))
 
   ;; Zero-allocation swapchain paint directly into an existing affine !u8-vec framebuffer.
   ;; Enforces viewport pixel budget and buffer byte-length bounds before any write (H2 fix).
@@ -1347,10 +1355,11 @@
                                  (paint-banded-fast-warm! (cdr tile-cmds) buf w h max-px tcx0 tcy0 tcx1 tcy1
                                    tile-bg lut bitmaps c-bg1 c-tpl bp8fg bp8 init-pr (if (not (null tgrid)) (tilegrid-runs tgrid) nil)))
                                (let* ((tclip (r/clip-rect tcx0 tcy0 tcx1 tcy1))
+                                      (at (frame-atlas-for font tile-cmds))
                                       ((b1 !u8-vec) (if (not (fx= vp-bg 0))
                                                       buf
                                                       (fx/clear-rect-buf! buf w h tclip x0 y0 x1 y1 bg-rgba))))
-                                 (paint-cmds-buf! tile-cmds b1 w h font nil lut (make-rlim w h max-px) bitmaps
+                                 (paint-cmds-buf! tile-cmds b1 w h font at lut bitmaps
                                    (list tclip) (fx/paintreg-empty))))))
           (dirty-tile-loop! b2 cmds tgrid w h max-px bg-rgba vp-bg font lut bitmaps rcx0 rcy0 rcx1 rcy1 prev next
             nx tot (fx+ idx 1))))))

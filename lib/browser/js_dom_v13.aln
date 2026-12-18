@@ -7,9 +7,8 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v13
-  (export V13-MAX-CLASSES V13-MAX-DATASET-KEY V13-MAX-QUERY-MATCHES
-          V13-JSON-MAX-BYTES V13-JSON-MAX-DEPTH
-          V13-MAX-TIMERS V13-MAX-MICROTASKS V13-MAX-TICKS V13-MAX-FETCHES
+  (export V13-MAX-CLASSES  V13-MAX-QUERY-MATCHES
+           V13-MAX-MICROTASKS V13-MAX-TICKS V13-MAX-FETCHES
           v13-classlist-tokens v13-classlist-contains? v13-classlist-add
           v13-classlist-remove v13-classlist-toggle
           v13-camel-to-data-attr v13-data-attr-to-camel
@@ -26,7 +25,7 @@
           v13-async-state-new v13-async-enqueue-timer v13-async-clear-timer
           v13-async-enqueue-microtask v13-async-pop-microtasks v13-async-pop-ready-timers
           v13-fetch-url-allowed? v13-async-queue-fetch v13-async-inject-fetch-resp v13-async-lookup-fetch-resp
-          v13-ws-key-index v13-fetch-check v13-filter-vec v13-vec-set-or-push v13-json-stringify-p)
+          v13-ws-key-index v13-fetch-check  v13-vec-set-or-push v13-json-stringify-p)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -50,15 +49,15 @@
   ;; Maximum class tokens per element in `classList`.
   (def V13-MAX-CLASSES () -> i64 64)
   ;; Maximum property name length in `dataset` camelCase conversion.
-  (def V13-MAX-DATASET-KEY () -> i64 64)
+  (def- V13-MAX-DATASET-KEY () -> i64 64)
   ;; Maximum elements returned by `document.querySelectorAll`.
   (def V13-MAX-QUERY-MATCHES () -> i64 256)
   ;; Maximum byte length for bounded `JSON.parse` / `JSON.stringify`.
-  (def V13-JSON-MAX-BYTES () -> i64 65536)
+  (def- V13-JSON-MAX-BYTES () -> i64 65536)
   ;; Maximum container nesting depth for bounded `JSON.parse` / `JSON.stringify`.
-  (def V13-JSON-MAX-DEPTH () -> i64 16)
+  (def- V13-JSON-MAX-DEPTH () -> i64 16)
   ;; Maximum queued `setTimeout` timers per realm.
-  (def V13-MAX-TIMERS () -> i64 32)
+  (def- V13-MAX-TIMERS () -> i64 32)
   ;; Maximum queued `queueMicrotask` entries per realm.
   (def V13-MAX-MICROTASKS () -> i64 64)
   ;; Maximum async drain ticks per turn.
@@ -625,7 +624,7 @@
     (if (fx>= i n) (apply vec (reverse acc))
       (let ((x (at xs i)))
         (filter-vec-go xs (fx+ i 1) n keep? (if (funcall keep? x) (cons x acc) acc)))))
-  (def (v13-filter-vec Val) ((xs (vec Val)) (keep? (fn (Val) bool))) -> (vec Val)
+  (def- (v13-filter-vec Val) ((xs (vec Val)) (keep? (fn (Val) bool))) -> (vec Val)
     (filter-vec-go xs 0 (len xs) keep? nil))
 
   ;; Return a new vector with element `nv` set at index `i` (or appended when `i == len(xs)`).
