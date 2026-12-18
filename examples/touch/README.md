@@ -10,7 +10,7 @@
 
 AlienTouch is an opt-in `touch` stack. It includes the checked mobile frontend, AMBC v1 bytecode emitter and verifier, C11 AOT emitter, direct native ARM64 AOT object emitter (`lib/touch/aot_arm64.aln`), deterministic VM/AOT runtime, transactional iOS and Android host adapters (including Wave 3 core AMEV/insets/deep-links and Android View Host), authenticated development reload, and reproducible test and benchmark drivers. It does not alter the default Alien compiler or embedded standard library.
 
-The design and protocol contracts live in [`docs/TOUCH.md`](../../docs/TOUCH.md). This page describes what can be reproduced from the current checkout.
+The dual-platform widget gallery (real iOS 26.2 + Android 15 screenshots from [`widget_gallery.aln`](widget_gallery.aln)), developer API reference, and protocol contracts live in [`docs/TOUCH.md`](../../docs/TOUCH.md). This page describes what can be reproduced from the current checkout.
 
 ## Unified mobile CLI
 
