@@ -113,8 +113,8 @@
             ((id0? c)
              (let* ((e (scan-id s (fx+ i 1) n))
                     (nm (sub s i e)))
-               ;; Bail on forbidden/dynamic identifiers so js_vm produces exact SecurityError or dynamic semantics.
-               (if (or (equal nm "eval") (equal nm "Function") (equal nm "innerHTML")
+               ;; Bail on overlong/forbidden/dynamic identifiers so js_vm produces exact SyntaxError/SecurityError or dynamic semantics.
+               (if (or (fx> (fx- e i) 4096) (equal nm "eval") (equal nm "Function") (equal nm "innerHTML")
                        (equal nm "outerHTML") (equal nm "insertAdjacentHTML") (equal nm "write")
                        (equal nm "__proto__") (equal nm "constructor") (equal nm "prototype")
                        (equal nm "function") (equal nm "try") (equal nm "catch") (equal nm "fetch")

@@ -252,7 +252,7 @@
                  (exec-jbc-loop! code strs vnames vregs regs nxt (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)))))
           ((or (fx= op (je/OP-DOM-VAR)) (fx= op (je/OP-DOM-PREFIX-INT)) (fx= op (je/OP-DOM-STR)) (fx= op (je/OP-DOM-INT)))
            (let* ((direct? (fx= op (je/OP-DOM-VAR))) (prefix? (or direct? (fx= op (je/OP-DOM-PREFIX-INT))))
-                  (cost (if direct? 2 1))
+                  (cost (fx+ (if direct? 2 1) (fxshr (len (at strs d)) 4)))
                   (rv (cond (prefix? (i64-vec-ref regs b)) ((fx= op (je/OP-DOM-INT)) (i64-vec-ref regs a)) (t 0))))
              (cond
                ((fx= rv (je/UNDEF-SENTINEL)) (res/Err "BAIL"))
@@ -327,7 +327,7 @@
             ;; Public JbcProg lanes can hold boxed integers; reject them before reordered fixnum guards.
             (if (not (and (or (and (fx= a 0) (fx= i 1)) (and (fx= a 1) (fx= i 0)))
                           (fixnump x) (fixnump y) (fixnump stop) (fixnump id) (fixnump prefix) (fixnump src)
-                          (fx>= id 0) (fx< id n) (fx>= prefix -1) (fx< prefix n) (or (fx= src 0) (fx= src 1)))) nil
+                          (fx>= id 0) (fx< id n) (fx< (len (at ss id)) 16) (fx>= prefix -1) (fx< prefix n) (or (fx= src 0) (fx= src 1)))) nil
               (let ((iv (if (fx= i 0) x y)) (acc (if (fx= a 0) x y)))
                 ;; Bound stop before subtracting. The accumulator only grows, so checking sum's upper bound
                 ;; proves every update stays exact without separate signed-integer checks on x, y and stop.
@@ -462,10 +462,10 @@
   (def- global-budget-call ((key str) (xs (list js/JsVal)) (fuel i64) (heap i64))
       -> (tuple (res/Result js/JsVal str) i64 i64)
     (let* ((a0 (if (null xs) (js/JUndef) (car xs)))
-           (s0-len (match a0 ((js/JStr s) (len s)) (_ 0))))
+           (n0-work (js/js-to-num-work a0)))
       (cond
         ((equal key "Number")
-         (let ((df (+ 1 (/ s0-len 16))))
+         (let ((df (+ 1 n0-work)))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
              (vec (res/Ok (js/JNum (nat-num a0))) df 8))))
         ((equal key "String")
@@ -483,20 +483,20 @@
         ((equal key "parseInt")
          (let* ((s (arg-s xs 0))
                 (a1 (if (fx>= (len xs) 2) (at xs 1) (js/JUndef)))
-                (s1-len (match a1 ((js/JStr t1) (len t1)) (_ 0)))
-                (df (+ 1 (/ (+ (len s) s1-len) 16))))
+                (df (+ 1 (/ (len s) 16) (js/js-to-num-work a1))))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
              (let ((rad (match a1 ((js/JUndef) 0) (_ (nat-to-int32 (nat-num a1))))))
                (vec (res/Ok (js/JNum (car (bi/int-prefix-radix s 0 (len s) rad)))) df 8)))))
         ((equal key "isNaN")
-         (let ((df (+ 1 (/ s0-len 16))))
+         (let ((df (+ 1 n0-work)))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
              (vec (res/Ok (js/JBool (let ((x (nat-num a0))) (not (f64= x x))))) df 8))))
         ((equal key "Array.isArray")
          (budget-result (js/JBool (match a0 ((js/JArr _) t) (_ nil))) 1 8 fuel heap))
         ((equal key "Object.values")
          (let* ((n (match a0 ((js/JObj m) (len m)) (_ 0)))
-                (df (+ 1 n)) (db (+ 16 (* 16 n))))
+                (kw (match a0 ((js/JObj m) (fxshr (map-fold (lambda ((w i64) (k str) (_v js/JsVal)) -> i64 (fx+ w (len k))) 0 m) 4)) (_ 0)))
+                (df (+ 1 n kw)) (db (+ 16 (* 16 n))))
            (if (or (> df fuel) (> db heap))
              (budget-result (js/JUndef) df db fuel heap)
              (let ((vs (match a0 ((js/JObj m) (obj-vals m (map-keys m) nil)) (_ nil))))
@@ -588,8 +588,8 @@
          ((js/JUndef) (strbuf-push-str! sb (if src? "undefined" "null")))
          ((js/JArr xs) (strbuf-push-byte! (ser-arr xs 0 (len xs) d src? cap (strbuf-push-byte! sb 91)) 93))
          ((js/JObj m) (strbuf-push-byte! (ser-obj m (map-keys m) d src? cap t (strbuf-push-byte! sb 123)) 125))
-         ((js/JFn ps body) (strbuf-push-str! sb (if src? (cat "function(" (join-names ps "") "){" body "\n}") "null")))
-         ((js/JEl id) (if src? (strbuf-push-byte! (bi/quote-go id 0 (len id) nil (strbuf-push-str! sb "document.getElementById(\"")) 41)
+         ((js/JFn ps body) (strbuf-push-str! sb (if src? (cat "function(" (string-join ps ",") "){" body "\n}") "null")))
+         ((js/JEl id) (if src? (strbuf-push-byte! (bi/quote-go id 0 (if (> (len id) (+ cap 1)) (+ cap 1) (len id)) nil (strbuf-push-str! sb "document.getElementById(\"")) 41)
                         (strbuf-push-str! sb "{}")))
          (_ (strbuf-push-str! sb "null"))))))
 
@@ -606,12 +606,8 @@
       ((or (bi/js-prop-forbidden? (car ks)) (and (not src?) (skip-ser? (get m (car ks)))))
        (ser-obj m (cdr ks) d src? cap first sb))
       (t (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-                ((s2 !strbuf) (strbuf-push-byte! (bi/quote-go (car ks) 0 (len (car ks)) (not src?) (strbuf-push-byte! s1 34)) 58)))
+                ((s2 !strbuf) (strbuf-push-byte! (bi/quote-go (car ks) 0 (if (> (len (car ks)) (+ cap 1)) (+ cap 1) (len (car ks))) (not src?) (strbuf-push-byte! s1 34)) 58)))
            (ser-obj m (cdr ks) d src? cap nil (ser-go (get m (car ks)) (+ d 1) src? cap s2))))))
-
-  ;; Comma-joined names.
-  (def- join-names ((ps (list str)) (acc str)) -> str
-    (if (null ps) acc (join-names (cdr ps) (if (equal acc "") (car ps) (cat acc "," (car ps))))))
 
   ;; True for values JSON omits from objects.
   (def- skip-ser? ((v js/JsVal)) -> bool
@@ -728,6 +724,10 @@
   (def js-val-to-source ((v js/JsVal)) -> str
     (let ((out (strbuf-to-str (ser-go v 0 t 1048576 (strbuf-new 64))))) (if (> (len out) 1048576) "undefined" out)))
 
+  ;; Sum ECMA-262 ToNumber fuel work across a list of arguments (covers strings and nested single-element arrays).
+  (def- list-num-work ((xs (list js/JsVal)) (acc i64)) -> i64
+    (if (null xs) acc (list-num-work (cdr xs) (fx+ acc (js/js-to-num-work (car xs))))))
+
   ;; Dispatch budgeted Math and global natives; JSON uses its own preflighted budgeted native path.
   (def- native-budget-call ((key str) (xs (list js/JsVal)) (fuel i64) (heap i64))
       -> (tuple (res/Result js/JsVal str) i64 i64)
@@ -735,7 +735,7 @@
            (ns (if (< dot 0) key (sub key 0 dot)))
            (m (if (< dot 0) "" (sub key (+ dot 1) (len key)))))
       (if (equal ns "Math")
-        (let ((df (+ 1 (len xs))))
+        (let ((df (+ 1 (len xs) (list-num-work xs 0))))
           (if (or (> df fuel) (> 8 heap))
             (budget-result (js/JUndef) df 8 fuel heap)
             (let ((v (math-call m xs)))
@@ -1073,24 +1073,37 @@
   (def- builtin-ns? ((k str)) -> bool
     (or (equal k "Math") (equal k "JSON") (equal k "Array") (equal k "Object") (equal k "Date")))
 
-  ;; True when v is, or holds within nesting depth 8, a native function (such values cannot round-trip as source).
-  (def- val-has-native? ((v js/JsVal) (d i64)) -> bool
+  ;; True (paired with remaining budget) when v holds a native function within nesting depth 8,
+  ;; or when the shared 4 MiB snapshot work budget runs out (8 units per value/member plus key bytes / 16).
+  (def- val-has-native? ((v js/JsVal) (d i64) (rem i64)) -> (pair bool i64)
     (cond
-      ((> d 8) nil)
-      (t (match v
-           ((js/JNative _) t)
-           ((js/JBudgetNative _) t)
-           ((js/JObj m) (members-native? m (map-keys m) d))
-           ((js/JArr xs) (elems-native? xs 0 (len xs) d))
-           (_ nil)))))
+      ((fx<= rem 0) (cons t 0))
+      ((> d 8) (cons nil (fx- rem 8)))
+      (t (let ((r1 (fx- rem 8)))
+           (match v
+             ((js/JNative _) (cons t r1))
+             ((js/JBudgetNative _) (cons t r1))
+             ((js/JObj m)
+              (let ((r2 (fx- r1 (fx+ (fxshl (len m) 3) (fxshr (map-fold (lambda ((w i64) (k str) (_v js/JsVal)) -> i64 (fx+ w (len k))) 0 m) 4)))))
+                (if (fx<= r2 0) (cons t 0) (members-native? m (map-keys m) d r2))))
+             ((js/JArr xs) (elems-native? xs 0 (len xs) d r1))
+             (_ (cons nil r1)))))))
 
-  ;; True when any member of m holds a native function.
-  (def- members-native? ((m (map str js/JsVal)) (ks (list str)) (d i64)) -> bool
-    (cond ((null ks) nil) ((val-has-native? (get m (car ks)) (+ d 1)) t) (t (members-native? m (cdr ks) d))))
+  ;; Scan object members for native functions while threading the snapshot work budget.
+  (def- members-native? ((m (map str js/JsVal)) (ks (list str)) (d i64) (rem i64)) -> (pair bool i64)
+    (cond
+      ((null ks) (cons nil rem))
+      ((fx<= rem 0) (cons t 0))
+      (t (let ((pr (val-has-native? (get m (car ks)) (+ d 1) rem)))
+           (if (car pr) pr (members-native? m (cdr ks) d (cdr pr)))))))
 
-  ;; True when any element of xs[i, n) holds a native function.
-  (def- elems-native? ((xs (vec js/JsVal)) (i i64) (n i64) (d i64)) -> bool
-    (cond ((>= i n) nil) ((val-has-native? (at xs i) (+ d 1)) t) (t (elems-native? xs (+ i 1) n d))))
+  ;; Scan array elements xs[i, n) for native functions while threading the snapshot work budget.
+  (def- elems-native? ((xs (vec js/JsVal)) (i i64) (n i64) (d i64) (rem i64)) -> (pair bool i64)
+    (cond
+      ((>= i n) (cons nil rem))
+      ((fx<= rem 0) (cons t 0))
+      (t (let ((pr (val-has-native? (at xs i) (+ d 1) rem)))
+           (if (car pr) pr (elems-native? xs (+ i 1) n d (cdr pr)))))))
 
   ;; True when k is a non-opaque WebStorage bucket key (" ls:<orig>" or " ss:<orig>" with <orig> != "null").
   (def- storage-bucket-key? ((k str)) -> bool
@@ -1114,25 +1127,32 @@
             ((js/JStr sv) (put acc (cat "ws:" bk (bytes-byte 1) ek) sv))
             (_ acc))))))
 
-  ;; Snapshot entries of script variables (hidden entries except same-origin non-opaque WebStorage buckets,
-  ;; builtin namespaces, and native-holding values are skipped).
-  (def- snap-vars ((vars (map str js/JsVal)) (ks (list str)) (orig str) (acc (map str str))) -> (map str str)
+  ;; Snapshot entries of script variables within a shared 4 MiB work/output budget (hidden entries except
+  ;; same-origin non-opaque WebStorage buckets, builtin namespaces, and native-holding values are skipped).
+  (def- snap-vars ((vars (map str js/JsVal)) (ks (list str)) (orig str) (rem i64) (acc (map str str))) -> (map str str)
     (if (null ks)
       acc
       (let* ((k (car ks)) (v (get vars k))
              (keep-ws? (same-origin-storage-key? k orig)))
-        (snap-vars vars (cdr ks) orig
-                   (cond
-                     (keep-ws?
-                      (match v
-                        ((js/JObj om) (snap-ws-bucket k om (map-keys om) acc))
-                        (_ acc)))
-                     ((or (= (len k) 0)
-                          (= (byte k 0) 32)
-                          (builtin-ns? k)
-                          (val-has-native? v 0))
-                      acc)
-                     (t (put acc (cat "v:" k) (js-val-to-source v))))))))
+        (cond
+          (keep-ws?
+           (snap-vars vars (cdr ks) orig rem
+             (match v
+               ((js/JObj om) (snap-ws-bucket k om (map-keys om) acc))
+               (_ acc))))
+          ((or (fx<= rem 0) (= (len k) 0) (= (byte k 0) 32) (builtin-ns? k))
+           (snap-vars vars (cdr ks) orig rem acc))
+          (t
+           (let ((pr (val-has-native? v 0 rem)))
+             (if (or (car pr) (fx<= (cdr pr) 0))
+               (snap-vars vars (cdr ks) orig (cdr pr) acc)
+               (let* ((r1 (cdr pr)) (cap (if (fx< r1 1048576) r1 1048576))
+                      (out (strbuf-to-str (ser-go v 0 t cap (strbuf-new 64))))
+                      (n (len out)) (r2 (fx- r1 (fx+ (len k) n)))
+                      (acc2 (cond ((fx<= n cap) (put acc (cat "v:" k) out))
+                                  ((and (fx= cap 1048576) (fx> r2 0)) (put acc (cat "v:" k) "undefined"))
+                                  (t acc))))
+                 (snap-vars vars (cdr ks) orig r2 acc2)))))))))
 
   ;; Snapshot entries of every listener list.
   (def- snap-ls ((ls (map str (list str))) (ks (list str)) (acc (map str str))) -> (map str str)
@@ -1142,11 +1162,12 @@
   (def- snap-l ((lk str) (hs (list str)) (i i64) (acc (map str str))) -> (map str str)
     (if (null hs) acc (snap-l lk (cdr hs) (+ i 1) (put acc (cat "l:" (str (+ 10000 i)) ":" lk) (car hs)))))
 
-  ;; Persistable snapshot of a page realm: "v:<name>" -> JS source of each script variable (builtins excluded,
-  ;; same-origin non-opaque WebStorage buckets preserved) and "l:<10000 + index>:<listener-key>" -> handler source.
+  ;; Persistable snapshot of a page realm: "v:<name>" -> JS source of each script variable within a shared
+  ;; 4 MiB work/output budget (builtins excluded, same-origin non-opaque WebStorage buckets preserved) and
+  ;; "l:<10000 + index>:<listener-key>" -> handler source.
   (def js-realm-snapshot ((realm js/JsRealm)) -> (map str str)
     (let ((vars (js/jsrealm-vars realm)) (ls (js/jsrealm-listeners realm)) (orig (js/js-realm-origin realm)))
-      (snap-ls ls (map-keys ls) (snap-vars vars (map-keys vars) orig (map)))))
+      (snap-ls ls (map-keys ls) (snap-vars vars (map-keys vars) orig 4194304 (map)))))
 
   ;; Parse a non-empty unsigned decimal integer in s[i, n) (capped at 1000000), or -1 on invalid bytes.
   (def- parse-uint-strict ((s str) (i i64) (n i64) (acc i64)) -> i64
