@@ -418,7 +418,7 @@
 ;; WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 (def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
 ;; Return the freestanding denied capability bitmask covering bits 0..9 (io=1..ffi=512), permitting erased !trace under --no-otel.
-(def xa-tgt-cap-deny-freestanding () -> int 1023)
+(def- xa-tgt-cap-deny-freestanding () -> int 1023)
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
   (if (not (stringp raw-name))

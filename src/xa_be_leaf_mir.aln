@@ -794,7 +794,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 
 ;; True when x86-64 MIR ins may write GPR r (unknown opcodes write every register).
-(def xa-be-x64-leaf-writes-p (ins r)
+(def- xa-be-x64-leaf-writes-p (ins r)
   (let ((op (if (pairp ins) (car ins) nil)))
     (if (not (numberp op)) t
       (case op

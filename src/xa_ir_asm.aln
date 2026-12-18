@@ -262,7 +262,7 @@
 ;; Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK,
 ;; xmm3..xmm6 preloaded & byte-swapped with W[0..15], and xmm11..xmm14 preloaded with K[0..3].
 ;; Places `pshufd xmm0, xmm0, 14` immediately after the first `sha256rnds2` to hide its latency behind msg2.
-(def xa-rt-act-emit-shani-group-onto (g acc)
+(def- xa-rt-act-emit-shani-group-onto (g acc)
   (let* ((m0 (+ 3 (fxand g 3))) (m1 (+ 3 (fxand (+ g 1) 3))) (m3 (+ 3 (fxand (+ g 3) 3))) (koff (* g 16))
          (a2 (if (< g 4) (xa-asm acc (movdqa-xx 0 (+ 11 g)) (paddd-xx 0 m0) (sha256rnds2-xx 2 1) (pshufd-xxi 0 0 14))
                (xa-asm acc (movdqu-xm 0 8 koff) (paddd-xx 0 m0) (sha256rnds2-xx 2 1) (pshufd-xxi 0 0 14))))
@@ -271,7 +271,7 @@
          (a4 (if (and (>= g 1) (<= g 12)) (xa-asm a3 (sha256msg1-xx m3 m0)) a3)))
     (xa-asm a4 (sha256rnds2-xx 1 2))))
 ;; Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
-(def xa-rt-act-emit-shani-groups-loop (g acc)
+(def- xa-rt-act-emit-shani-groups-loop (g acc)
   (if (>= g 16) acc (xa-rt-act-emit-shani-groups-loop (+ g 1) (xa-rt-act-emit-shani-group-onto g acc))))
 ;; Emit the shared 64-round SHA-NI block compression core: preloads all 4 message words W[0..15] up front,
 ;; saves initial STATE0/STATE1 in xmm9/xmm10, runs 16 4-round groups using preloaded K[0..3] in xmm11..xmm14,
@@ -2411,20 +2411,41 @@
                     (and (numberp tag) (not (f64p tag)) (fx>= tag 1) (fx<= tag 6)))
                   (xa-stream-static-tag-lbl-p (nth 2 ins))
                   (xa-stream-flags-dead-p (cdr r1) 16 rk)))))))
-;; True when `(31 dst imm)` (`and r64, imm`) encodes identically as shorter 32-bit zero-extending `and r32, imm32`
-;; (`128 <= imm <= 2147483647` keeps all 64 result bits and CF/OF/SF/ZF/PF bit-identical while dropping REX.W).
-(def xa-stream-and32-ri-p (ins)
+;; True when `(31 dst imm)` (`and r64, imm`) encodes identically as shorter 32-bit zero-extending `and r32, imm`
+;; (`128 <= imm <= 2147483647` always; `0 <= imm <= 127` in `'user` mode so FPRE CPUID detector templates stay pinned).
+(def xa-stream-and32-ri-mode-p (mode ins)
   (let ((d (nth 1 ins)) (imm (nth 2 ins)))
     (and (numberp d) (fx>= d 0) (fx< d 8) (not (fx= d 4)) (not (fx= d 5))
-         (numberp imm) (not (f64p imm)) (fx>= imm 128) (fx<= imm 2147483647))))
-;; Zero-alloc O(I) presence check: true when `xs` has a `(16 11 ...)` (`mov r11, [rip + lbl]`) and all ops are numeric.
-(def- xa-stream-has-16-11-p (xs hit)
-  (if (null xs)
-    hit
-    (let ((op (car (car xs))))
-      (if (not (numberp op))
-        nil
-        (xa-stream-has-16-11-p (cdr xs) (or hit (and (fx= op 16) (equal (nth 1 (car xs)) 11))))))))
+         (numberp imm) (not (f64p imm)) (fx<= imm 2147483647)
+         (or (fx>= imm 128) (and (eq mode 'user) (fx>= imm 0))))))
+
+;; Return bit position `k` in `31..63` when `n == 2^k`, else `-1`.
+(def- xa-stream-pow2-bit-loop (n k)
+  (cond
+    ((fx> k 63) -1)
+    ((= n 1) k)
+    ((not (= (mod n 2) 0)) -1)
+    (t (xa-stream-pow2-bit-loop (/ n 2) (fx+ k 1)))))
+;; Fast bit-position check for single-bit masks `2^k` (`31 <= k <= 63`); returns `k` or `-1`.
+(def- xa-stream-pow2-bit (n)
+  (cond
+    ((equal n 4294967296) 32)
+    ((not (and (numberp n) (not (f64p n)) (> n 2147483647))) -1)
+    ((and (< n 1152921504606846976) (not (fx= (fxand n (fx- n 1)) 0))) -1)
+    (t (xa-stream-pow2-bit-loop n 0))))
+;; Return `(cons reg k)` when `(4 11 2^k) + (28 a b) + (5|6 "e"|"ne" tgt)` (skipping `xdbg_*`) has the `bt $k, %reg`
+;; fusion shape (`reg != 11`, `31 <= k <= 63`), else `nil`.
+(def- xa-stream-bt-shape (ins rest)
+  (let ((k (if (and (fx= (car ins) 4) (equal (nth 1 ins) 11)) (xa-stream-pow2-bit (nth 2 ins)) -1)))
+    (if (fx< k 31) nil
+      (let* ((r1 (xa-stream-skip-xdbg rest)) (tins (if (and (pairp r1) (pairp (car r1)) (fx= (car (car r1)) 28)) (car r1) nil))
+             (a (if tins (nth 1 tins) -1)) (b (if tins (nth 2 tins) -1))
+             (reg (cond ((and (equal a 11) (numberp b) (not (fx= b 11))) b)
+                        ((and (equal b 11) (numberp a) (not (fx= a 11))) a) (t -1)))
+             (r2 (if (and (fx>= reg 0) (fx<= reg 15)) (xa-stream-skip-xdbg (cdr r1)) nil)))
+        (if (and (pairp r2) (pairp (car r2)) (or (fx= (car (car r2)) 5) (fx= (car (car r2)) 6))
+                 (or (equal (nth 1 (car r2)) "e") (equal (nth 1 (car r2)) "ne")))
+          (cons reg k) nil)))))
 ;; Collect all non-`xdbg_*` branch-target labels `(0 lbl)` defined in `xs` into hash map `m`.
 (def- xa-stream-def-lbls (xs m)
   (if (null xs) m
@@ -2481,64 +2502,97 @@
         0))
     0))
 ;; Single O(I) pass: true when NO non-`xdbg_*` label `(0 L)` in `xs` can reach a read of `r11` before a kill
-;; (compositional: fused stack-guard and `(16 11 lbl) (22 ...)` pairs are treated as `'none`, never as kills of `r11`).
+;; (compositional: fused stack-guard, `rip-cmp`, and `bt` pairs are treated as `'none`, never as kills of `r11`).
 (def- xa-stream-no-lbl-r11-p (xs lbl-m killed rk)
   (if (null xs)
     killed
-    (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
-      (cond
-        ((xa-stream-xdbg-ins-p ins) (xa-stream-no-lbl-r11-p rest lbl-m killed rk))
-        ((fx= op 0) (xa-stream-no-lbl-r11-p rest lbl-m nil rk))
-        ((xa-stream-stk-guard-p ins rest) (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk))
-        ((fx> (xa-stream-rip-cmp-shape ins rest) 0)
-         (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk))
-        ((and (fx= op 140) (fx= (nth 2 ins) 11)
-              (let ((r1 (xa-stream-skip-xdbg rest))) (and (pairp r1) (equal (car r1) '(141 11)))))
-         (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m t rk))
-        ((and (fx= op 21) rk) (xa-stream-no-lbl-r11-p rest lbl-m t rk))
-        ((and (or (fx= op 7) (fx= op 8)) (has lbl-m (nth 1 ins)))
-         (xa-stream-no-lbl-r11-p rest lbl-m t rk))
-        (t
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (op (car ins)))
+      (case op
+        (0 (if (xa-stream-xdbg-ins-p ins)
+             (xa-stream-no-lbl-r11-p rest lbl-m killed rk)
+             (xa-stream-no-lbl-r11-p rest lbl-m nil rk)))
+        (70 (if (xa-stream-stk-guard-p ins rest)
+              (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk)
+              (xa-stream-no-lbl-r11-p rest lbl-m (or killed (fx= (nth 1 ins) 11)) rk)))
+        (16 (if (and (fx= (nth 1 ins) 11) (fx> (xa-stream-rip-cmp-shape ins rest) 0))
+              (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk)
+              (xa-stream-no-lbl-r11-p rest lbl-m (or killed (fx= (nth 1 ins) 11)) rk)))
+        (4 (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647) (xa-stream-bt-shape ins rest))
+             (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk)
+             (xa-stream-no-lbl-r11-p rest lbl-m (or killed (fx= (nth 1 ins) 11)) rk)))
+        (140
+          (cond
+            ((and (fx= (nth 2 ins) 11)
+                  (let ((r1 (xa-stream-skip-xdbg rest))) (and (pairp r1) (equal (car r1) '(141 11)))))
+             (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m t rk))
+            ((and (fx= (nth 2 ins) 11) (not killed)) nil)
+            (t (xa-stream-no-lbl-r11-p rest lbl-m killed rk))))
+        (21
+          (cond
+            (rk (xa-stream-no-lbl-r11-p rest lbl-m t rk))
+            (killed (xa-stream-no-lbl-r11-p rest lbl-m t rk))
+            (t nil)))
+        ((7 8) (cond ((has lbl-m (nth 1 ins)) (xa-stream-no-lbl-r11-p rest lbl-m t rk))
+                     ((xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) (xa-stream-no-lbl-r11-p rest lbl-m t rk))
+                     (killed (xa-stream-no-lbl-r11-p rest lbl-m t rk))
+                     (t nil)))
+        (else
          (let ((ef (xa-stream-r11-eff ins lbl-m rk)))
            (cond
              ((eq ef 'kill) (xa-stream-no-lbl-r11-p rest lbl-m t rk))
              ((eq ef 'none) (xa-stream-no-lbl-r11-p rest lbl-m killed rk))
              (killed (xa-stream-no-lbl-r11-p rest lbl-m t rk))
              (t nil))))))))
-;; Build `#(lbl-m no-lbl-r11 rk)` once per numeric function with `(16 11 ...)` (one O(I) presence check; zero alloc when absent).
-(def xa-stream-r11-dead-env (insts rk)
-  (if (not (xa-stream-has-16-11-p insts nil))
-    nil
-    (let ((lbl-m (xa-stream-def-lbls insts (map))))
-      (vec lbl-m (xa-stream-no-lbl-r11-p insts lbl-m t rk) rk))))
 ;; Bounded compositional proof that `r11` is dead at the start of `xs` (treating fused pairs as `'none` and skipping
 ;; zero-size `xdbg_*` debug labels without spending fuel so `-O2` and `-O2 -g` agree byte-for-byte).
 (def- xa-stream-r11-dead-after-p (xs lbl-m no-lbl rk fuel)
-  (cond
-    ((or (null xs) (fx<= fuel 0)) nil)
-    (t
-     (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
-       (cond
-         ((xa-stream-xdbg-ins-p ins) (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk fuel))
-         ((fx= op 0) no-lbl)
-         ((xa-stream-stk-guard-p ins rest)
-          (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
-         ((fx> (xa-stream-rip-cmp-shape ins rest) 0)
-          (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
-         ((and (fx= op 140) (fx= (nth 2 ins) 11)
-               (let ((r1 (xa-stream-skip-xdbg rest))) (and (pairp r1) (equal (car r1) '(141 11))))) t)
-         ((or (fx= op 7) (fx= op 8))
-          (if (has lbl-m (nth 1 ins)) no-lbl (xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m)))
-         ((or (fx= op 5) (fx= op 6))
-          (if (if (has lbl-m (nth 2 ins)) no-lbl (xa-stream-ext-kills-r11-p (nth 2 ins) lbl-m))
-            (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1))
-            nil))
-         (t
-          (let ((ef (xa-stream-r11-eff ins lbl-m rk)))
-            (cond
-              ((eq ef 'kill) t)
-              ((eq ef 'none) (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))
-              (t nil)))))))))
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (op (car ins)))
+      (case op
+        (0 (if (xa-stream-xdbg-ins-p ins)
+             (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk fuel)
+             no-lbl))
+        (70
+          (cond
+            ((xa-stream-stk-guard-p ins rest)
+             (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
+            ((fx= (nth 1 ins) 11) t)
+            (t (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))))
+        (16
+          (cond
+            ((and (fx= (nth 1 ins) 11) (fx> (xa-stream-rip-cmp-shape ins rest) 0))
+             (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
+            ((fx= (nth 1 ins) 11) t)
+            (t (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))))
+        (4
+          (cond
+            ((and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647) (xa-stream-bt-shape ins rest))
+             (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
+            ((fx= (nth 1 ins) 11) t)
+            (t (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))))
+        (140
+          (cond
+            ((and (fx= (nth 2 ins) 11)
+                  (let ((r1 (xa-stream-skip-xdbg rest))) (and (pairp r1) (equal (car r1) '(141 11)))))
+             t)
+            ((fx= (nth 2 ins) 11) nil)
+            (t (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))))
+        ((7 8) (if (has lbl-m (nth 1 ins)) no-lbl (xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m)))
+        ((5 6)
+         (if (if (has lbl-m (nth 2 ins)) no-lbl (xa-stream-ext-kills-r11-p (nth 2 ins) lbl-m))
+           (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1))
+           nil))
+        (else
+         (let ((ef (xa-stream-r11-eff ins lbl-m rk)))
+           (cond
+             ((eq ef 'kill) t)
+             ((eq ef 'none) (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))
+             (t nil))))))))
 ;; Return x86-64 RIP-relative `cmp` opcode (`59` for `cmp r,[rip+lbl]`, `57` for `cmp [rip+lbl],r`, or `0`)
 ;; when `(16 11 lbl) (22 a b)` fuses safely with `r11` proven dead on every outgoing path.
 (def xa-stream-rip-cmp-opc (ins rest r11-env)
@@ -2548,3 +2602,385 @@
       (if (and (fx> opc 0)
                (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) (at r11-env 0) (at r11-env 1) (at r11-env 2) 64))
         opc 0))))
+
+;; True when branch condition `cc` depends solely on ZF/CF (unsigned or equality; never SF/OF).
+(def- xa-stream-cmpmi-u-cc-p (cc)
+  (and (stringp cc)
+       (or (equal cc "e") (equal cc "ne") (equal cc "b") (equal cc "ae") (equal cc "be") (equal cc "a"))))
+
+;; Straight-line fail-closed check that RFLAGS are overwritten before any reader (accepts `(0 L)` and local `(7/8 L)` when `no-lf` holds).
+(def- xa-stream-cmpmi-flags-dead-p (xs fuel rk no-lf lbl-m)
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (case op
+        (0 (if (xa-stream-xdbg-ins-p ins) (xa-stream-cmpmi-flags-dead-p (cdr xs) fuel rk no-lf lbl-m) no-lf))
+        ((7 8)
+         (if (has lbl-m (nth 1 ins)) no-lf
+           (and (not (null rk)) (xa-stream-abi-callee-p (nth 1 ins)) (not (equal (nth 1 ins) rk)))))
+        ((21 59) (not (null rk)))
+        (else
+         (let ((fe (fxshr (xa-stream-reg-rw-pk ins lbl-m rk) 32)))
+           (cond
+             ((fx= fe 1) t)
+             ((fx= fe 0) (xa-stream-cmpmi-flags-dead-p (cdr xs) (fx- fuel 1) rk no-lf lbl-m))
+             (t nil))))))))
+
+;; True when `xs` reaches an unsigned/equality flag consumer (`jcc`/`cmovcc`/`setcc`) across <= `fuel` flag-preserving
+;; ops and RFLAGS are dead immediately after that consumer.
+(def- xa-stream-cmpmi-u-consumer-p (xs fuel rk no-lf lbl-m)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((xa-stream-xdbg-ins-p ins) (xa-stream-cmpmi-u-consumer-p (cdr xs) fuel rk no-lf lbl-m))
+        ((or (fx= op 5) (fx= op 6))
+         (and (xa-stream-cmpmi-u-cc-p (nth 1 ins))
+              (or (null lbl-m)
+                  (let ((tgt (nth 2 ins)))
+                    (and no-lf
+                         (or (has lbl-m tgt) (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk))))
+                         (xa-stream-cmpmi-flags-dead-p (cdr xs) 16 rk no-lf lbl-m))))))
+        ((or (fx= op 76) (fx= op 140))
+         (and (xa-stream-cmpmi-u-cc-p (nth 1 ins))
+              (or (null lbl-m) (xa-stream-cmpmi-flags-dead-p (cdr xs) 16 rk no-lf lbl-m))))
+        ((and (fx> fuel 0)
+              (case op
+                ((1 2 3 4 14 15 16 17 38 39 56 70 71 135 136 142 143 144 145 150 245 261 288) t)
+                (else nil)))
+         (xa-stream-cmpmi-u-consumer-p (cdr xs) (fx- fuel 1) rk no-lf lbl-m))
+        (t nil)))))
+
+;; True when `(ld-op r base disp)` + `(10 r imm)` (skipping `xdbg_*`) has a valid `cmp [base+disp], imm` fusion shape
+;; (`r != 11` keeps it strictly orthogonal to `r11` fusions; narrow loads require unsigned/eq consumer + dead flags).
+(def- xa-stream-cmpmi-shape-p (ins rest rk no-lf lbl-m)
+  (let ((op (car ins)) (r (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
+    (if (not (and (or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 245))
+                  (numberp r) (fx>= r 0) (fx<= r 15) (not (fx= r 11)) (numberp b) (fx>= b 0) (fx<= b 15)
+                  (numberp disp) (not (f64p disp)) (>= disp -2147483648) (<= disp 2147483647)))
+      nil
+      (let* ((r1 (xa-stream-skip-xdbg rest)) (nx (if (pairp r1) (car r1) nil))
+             (imm (if (and (pairp nx) (fx= (car nx) 10) (equal (nth 1 nx) r)) (nth 2 nx) nil)))
+        (cond
+          ((not (and (numberp imm) (not (f64p imm)) (>= imm -2147483648) (<= imm 2147483647))) nil)
+          ((fx= op 2) t)
+          (t (and (fx>= imm 0)
+                  (case op (38 (fx<= imm 255)) (245 (fx<= imm 127)) (else (fx<= imm 2147483647)))
+                  (xa-stream-cmpmi-u-consumer-p (cdr r1) 4 rk no-lf lbl-m))))))))
+
+;; Single zero-alloc O(I) precheck over `xs` computing `#(rk-ok r11-cand cmp-cand entry-jumped)` (or `nil` on
+;; non-numeric ops), fusing return-kill safety and streaming fusion candidate discovery in one pass.
+(def- xa-stream-fenv-scan (xs elbl user-p rk-ok has59 hasll r11-c cmp-c ej)
+  (if (null xs)
+    (vec rk-ok r11-c cmp-c ej)
+    (let* ((ins (car xs)) (rest (cdr xs)) (op (if (pairp ins) (car ins) nil)))
+      (if (not (numberp op))
+        nil
+        (case op
+          (0 (let ((rk1 (if (and rk-ok (not (xa-stream-local-lbl-p (nth 1 ins))) (not (xa-stream-xdbg-ins-p ins))) nil rk-ok)))
+               (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c ej)))
+          (9 (let* ((tgt (nth 1 ins))
+                    (rk1 (if (and rk-ok (or (not (xa-stream-abi-callee-p tgt)) (equal tgt elbl))) nil rk-ok)))
+               (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c ej)))
+          (59 (xa-stream-fenv-scan rest elbl user-p (if hasll nil rk-ok) t hasll r11-c cmp-c ej))
+          (15 (let* ((lbl (nth 2 ins)) (ll (or (xa-stream-local-lbl-p lbl) (equal lbl elbl))))
+                (xa-stream-fenv-scan rest elbl user-p (if (and ll has59) nil rk-ok) has59 (or hasll ll) r11-c cmp-c ej)))
+          (16 (let* ((lbl (nth 2 ins)) (ll (or (xa-stream-local-lbl-p lbl) (equal lbl elbl))))
+                (xa-stream-fenv-scan rest elbl user-p (if (and ll has59) nil rk-ok) has59 (or hasll ll)
+                  (or r11-c (fx= (nth 1 ins) 11)) cmp-c ej)))
+          (47 (let* ((lbl (nth 1 ins)) (ll (or (xa-stream-local-lbl-p lbl) (equal lbl elbl))))
+                (xa-stream-fenv-scan rest elbl user-p (if (and ll has59) nil rk-ok) has59 (or hasll ll) r11-c cmp-c ej)))
+          ((2 38 135 245)
+           (let ((c1 (if (or cmp-c (not user-p) (fx= (nth 1 ins) 11) (null rest))
+                       cmp-c
+                       (let ((o1 (car (car rest))))
+                         (cond
+                           ((fx= o1 10) (equal (nth 1 (car rest)) (nth 1 ins)))
+                           ((fx= o1 0)
+                            (let ((r1 (xa-stream-skip-xdbg rest)))
+                              (and (pairp r1) (equal (car (car r1)) 10) (equal (nth 1 (car r1)) (nth 1 ins)))))
+                           (t nil))))))
+             (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll r11-c c1 ej)))
+          (4 (let ((bt (and user-p (or (not r11-c) (not cmp-c)) (fx= (nth 1 ins) 11)
+                            (> (nth 2 ins) 2147483647) (fx>= (xa-stream-pow2-bit (nth 2 ins)) 31))))
+               (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll (or r11-c bt) (or cmp-c bt) ej)))
+          ((5 6)
+           (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll r11-c cmp-c
+             (or ej (and (not (null elbl)) (equal (nth 2 ins) elbl)))))
+          ((7 8)
+           (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll r11-c cmp-c
+             (or ej (and (not (null elbl)) (equal (nth 1 ins) elbl)))))
+          (else (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll r11-c cmp-c ej)))))))
+
+;; True when external target `tgt` is a zero-argument noreturn runtime trap that reads no GPRs.
+(def- xa-stream-zero-arg-trap-p (tgt)
+  (and (stringp tgt) (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_")
+       (xa-set-has tgt " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom ")))
+
+;; True when external direct call `tgt` follows standard Alien/SysV ABI (`rax` & `r11` unread on entry, clobbered).
+(def- xa-stream-call-kills-rax-r11-p (tgt lbl-m)
+  (and (stringp tgt) (not (has lbl-m tgt))
+       (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+           (equal tgt "rt_alloc") (equal tgt "rt_b_cons")
+           (equal tgt "rt_b_equal") (equal tgt "rt_b_str_eq"))))
+
+;; Zero-alloc packed fixnum `(rd | (wr << 16) | (fe << 32))` for one MIR op (`fe`: `0=none`, `1=kill`, `2=read`).
+;; Fail-closed `8590000127` (`rd=65535, wr=0, fe=2`) on any unknown op.
+(def- xa-stream-reg-rw-pk (ins lbl-m rk)
+  (let ((op (car ins)))
+    (case op
+      ((0 50 51 75 105 150 191 267 86 87 88 89 90 91 94 99 100 101 102 108 109 110 112 113 116 117 118 119 152 168 184
+          185 192 193 195 199 200 201 202 203 204 205 206 212 213 214 289 290 293 295 296 297 298 299 300 301 302 303
+          304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335
+          336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 387)
+       0)
+      (20 1048592)
+      (18 (fxor 1048592 (fxshl 1 (nth 1 ins))))
+      (19 (fxor 1048592 (fxshl 1 (fx+ 16 (nth 1 ins)))))
+      ((4 15 16 70 80 84 93 132 260 271 272) (fxshl 1 (fx+ 16 (nth 1 ins))))
+      ((1 2 14 38 56 69 77 135 143 245 261 284 288) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
+      (145 (fxor (fxshl 1 (nth 3 ins)) (fxshl 1 (fx+ 16 (nth 2 ins)))))
+      ((27 163) (let ((a (fxshl 1 (nth 1 ins))) (b (fxshl 1 (nth 2 ins))))
+                  (fxor 4294967296 (fxor (fxshl a 16) (if (fx= a b) 0 (fxor a b))))))
+      ((3 39 136 144) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 3 ins))))
+      ((10 11 12 13 31 32 33 61 266) (fxor 4294967296 (fxshl 1 (nth 1 ins))))
+      ((34 35 36 62 137 138 141 142 183 207 285 286 96 98 107 115 122 128 151 292 307 327 340) (fxshl 1 (nth 1 ins)))
+      ((17 71 79 92 259 343 81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344) (fxshl 1 (nth 2 ins)))
+      (140 (fxor 8589934592 (fxshl 1 (nth 2 ins))))
+      ((22 23 24 25 26 28 279 280 281 282) (fxor 4294967296 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins)))))
+      ((29 30) (fxor 8589934592 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins)))))
+      ((37 78 139 263 283) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
+      (76 (fxor 8589934592 (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+      ((40 42 44 120 148 187 246 247 287 384 385 386)
+       (fxor (fxshl 1 (fx+ 16 (nth 1 ins))) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+      ((41 43 45 188 248) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+      (190 (let ((sub (nth 5 ins)) (rd (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
+             (if (and (numberp sub) (fx>= sub 23) (fx<= sub 27)) rd (fxor 8589934592 rd))))
+      (9 (let* ((tgt (nth 1 ins))
+                (fb (if (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk))) 4294967296 8589934592))
+                (rw (cond ((xa-stream-call-kills-rax-r11-p tgt lbl-m) 134346750)
+                          ((xa-stream-ext-kills-r11-p tgt lbl-m) 134281215)
+                          (t 65535))))
+           (fxor fb rw)))
+      (59 (if rk 4295032831 8590000127))
+      (else 8590000127))))
+
+;; Record straight-line per-label `kl-mask` into `km` for every label in `lbls`.
+(def- xa-stream-cmpmi-put-lbls (lbls kl km)
+  (if (or (null lbls) (fx= kl 0))
+    km
+    (xa-stream-cmpmi-put-lbls (cdr lbls) kl (put km (car lbls) kl))))
+
+;; Advance `xa-stream-cmpmi-scan` by one packed `(rd|wr<<16|fe<<32)` non-fused instruction.
+(def- xa-stream-cmpmi-step-pk (rest pk lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
+  (let* ((rd (fxand pk 65535))
+         (wr (fxand (fxshr pk 16) 65535))
+         (fe (fxshr pk 32))
+         (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
+         (kl1 (fxor killed (fxand wr (fxxor rd 65535))))
+         (br1 (fxor blk-rd (fxand rd (fxxor blk-kl 65535))))
+         (bk1 (fxor blk-kl (fxand wr (fxxor br1 65535)))))
+    (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 kl1 cur-lbls br1 bk1 km
+      (cond ((fx= fe 1) t) ((fx= fe 0) f-kl) (t nil))
+      (and no-lf (or (not (fx= fe 2)) f-kl)))))
+
+;; Single O(I) compositional scan returning `#(dead-all-mask lbl-kill-m no-lbl-flags)`:
+;; uses `(case op ...)` jump-table dispatch and zero-alloc packed `rd|wr|fe` words.
+(def- xa-stream-cmpmi-scan (xs lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
+  (if (null xs)
+    (vec (fxand (fxxor live-any 65535) 65535) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km) (and no-lf f-kl))
+    (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
+      (case op
+        (0 (if (xa-stream-xdbg-ins-p ins)
+             (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
+             (let ((km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
+               (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any 0 (list (nth 1 ins)) 0 0 km1 nil no-lf))))
+        (70 (if (xa-stream-stk-guard-p ins rest)
+              (let ((la1 (fxor live-any (fxand 16 (fxxor killed 65535))))
+                    (br1 (fxor blk-rd (fxand 16 (fxxor blk-kl 65535)))))
+                (xa-stream-cmpmi-scan (cdr (xa-stream-skip-xdbg rest)) lbl-m rk ret-rd la1 killed cur-lbls br1 blk-kl km t no-lf))
+              (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
+        (16 (if (and (fx= (nth 1 ins) 11) (fx> (xa-stream-rip-cmp-shape ins rest) 0))
+              (let* ((r1 (xa-stream-skip-xdbg rest)) (c (car r1))
+                     (rd (fxand (fxor (fxshl 1 (nth 1 c)) (fxshl 1 (nth 2 c))) 63487))
+                     (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
+                     (br1 (fxor blk-rd (fxand rd (fxxor blk-kl 65535)))))
+                (xa-stream-cmpmi-scan (cdr r1) lbl-m rk ret-rd la1 killed cur-lbls br1 blk-kl km t no-lf))
+              (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
+        (4 (let ((bs (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647)) (xa-stream-bt-shape ins rest) nil)))
+             (if bs
+               (let* ((rd (fxshl 1 (car bs)))
+                      (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
+                      (br1 (fxor blk-rd (fxand rd (fxxor blk-kl 65535)))))
+                 (xa-stream-cmpmi-scan (cdr (xa-stream-skip-xdbg rest)) lbl-m rk ret-rd la1 killed cur-lbls br1 blk-kl km t no-lf))
+               (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))))
+        ((2 38 135 245)
+         (if (and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                  (xa-stream-cmpmi-shape-p ins rest rk t nil))
+           (let* ((rd (fxshl 1 (nth 2 ins)))
+                  (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
+                  (br1 (fxor blk-rd (fxand rd (fxxor blk-kl 65535)))))
+             (xa-stream-cmpmi-scan (cdr (xa-stream-skip-xdbg rest)) lbl-m rk ret-rd la1 killed cur-lbls br1 blk-kl km t no-lf))
+           (xa-stream-cmpmi-step-pk rest (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins))))
+             lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
+        (15 (if (and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 11) (fx= o1 0)))
+                     (xa-stream-lea-tag-p 'user rk ins rest))
+              (let* ((wr (fxshl 1 (nth 1 ins))) (bk1 (fxor blk-kl (fxand wr (fxxor blk-rd 65535)))))
+                (xa-stream-cmpmi-scan (cdr (xa-stream-skip-xdbg rest)) lbl-m rk ret-rd live-any (fxor killed wr) cur-lbls blk-rd bk1 km f-kl no-lf))
+              (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
+        (21 (let* ((la1 (fxor live-any (fxand ret-rd (fxxor killed 65535))))
+                   (bk1 (fxor blk-kl (fxand (fxxor ret-rd 65535) (fxxor blk-rd 65535))))
+                   (km1 (xa-stream-cmpmi-put-lbls cur-lbls bk1 km)))
+              (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t (and no-lf (or f-kl (not (null rk)))))))
+        ((7 8)
+         (let* ((loc-p (has lbl-m (nth 1 ins)))
+                (rd (cond (loc-p 0) ((xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) 63487) (t 65535)))
+                (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
+                (km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
+                (nlf1 (and no-lf (or f-kl loc-p (and rk (xa-stream-abi-callee-p (nth 1 ins)) (not (equal (nth 1 ins) rk)))))))
+           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t nlf1)))
+        (60
+         (let ((la1 (fxor live-any (fxxor killed 65535)))
+               (km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
+           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t (and no-lf f-kl))))
+        ((5 6)
+         (let* ((tgt (nth 2 ins)) (loc-p (has lbl-m tgt))
+                (rd (cond ((or loc-p (xa-stream-zero-arg-trap-p tgt)) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
+                (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
+                (km1 (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
+                (tfok (or loc-p (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk))))))
+           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 killed nil 0 0 km1 f-kl (and no-lf f-kl tfok))))
+        (else
+         (xa-stream-cmpmi-step-pk rest (xa-stream-reg-rw-pk ins lbl-m rk)
+           lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))))))
+
+;; Build complete streaming fusion env `#(mode r11-env rk cmpmi-env)` in one fused precheck pass + one shared `lbl-m`.
+;; Conservatively treats all multi-value GPR return lanes (`rax`, `rcx`, `rdx`, `r8`) and callee-saved regs (`61759`) as live at `ret`.
+(def xa-stream-build-fenv (mode insts)
+  (if (null mode)
+    nil
+    (let* ((elbl (if (and (pairp insts) (pairp (car insts)) (equal (car (car insts)) 0)) (nth 1 (car insts)) nil))
+           (sxs (if (not (null elbl)) (cdr insts) insts))
+           (pre (xa-stream-fenv-scan sxs elbl (eq mode 'user) t nil nil nil nil nil)))
+      (if (null pre)
+        (vec mode nil (xa-stream-ret-kills-p insts) nil)
+        (let* ((rk (if (at pre 0) (if (null elbl) t elbl) nil))
+               (r11-c (at pre 1))
+               (cmp-c (at pre 2))
+               (lbl-m (if (or r11-c cmp-c) (xa-stream-def-lbls insts (map)) nil))
+               (r11-env (if r11-c (vec lbl-m (xa-stream-no-lbl-r11-p insts lbl-m t rk) rk) nil))
+               (cmpmi-env
+                 (if (not cmp-c)
+                   nil
+                   (let* ((ret-rd (if (null rk) 65535 61759))
+                          (scan-xs (if (and (not (null elbl)) (not (at pre 3))) (cdr insts) insts))
+                          (sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t)))
+                     (vec lbl-m (at sc 0) (at sc 1) (at sc 2) rk ret-rd)))))
+          (vec mode r11-env rk cmpmi-env))))))
+
+;; True when reg bit `rbit` is proven dead on entry to local label `lbl` (via global `dead-all` or per-label `lbl-kill-m`).
+(def- xa-stream-cmpmi-lbl-dead-p (lbl rbit dead-all lbl-kill-m)
+  (or (not (fx= (fxand dead-all rbit) 0))
+      (let ((m (get lbl-kill-m lbl))) (and (numberp m) (not (fx= (fxand m rbit) 0))))))
+
+;; Bounded compositional proof that reg bit `rbit` (`r != 11`) is dead at the start of `xs` (skipping `xdbg_*`).
+(def- xa-stream-reg-dead-after-p (xs rbit lbl-m dead-all lbl-kill-m rk ret-rd fuel)
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (op (car ins)))
+      (case op
+        (0 (if (xa-stream-xdbg-ins-p ins)
+             (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd fuel)
+             (xa-stream-cmpmi-lbl-dead-p (nth 1 ins) rbit dead-all lbl-kill-m)))
+        (70
+          (cond
+            ((xa-stream-stk-guard-p ins rest)
+             (if (not (fx= (fxand 16 rbit) 0)) nil
+               (xa-stream-reg-dead-after-p (cdr (xa-stream-skip-xdbg rest)) rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))
+            ((not (fx= (fxand (fxshl 1 (nth 1 ins)) rbit) 0)) t)
+            (t
+             (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1)))))
+        (16
+          (cond
+            ((and (fx= (nth 1 ins) 11) (fx> (xa-stream-rip-cmp-shape ins rest) 0))
+             (let* ((r1 (xa-stream-skip-xdbg rest)) (c (car r1))
+                    (rd (fxand (fxor (fxshl 1 (nth 1 c)) (fxshl 1 (nth 2 c))) 63487)))
+               (if (not (fx= (fxand rd rbit) 0)) nil
+                 (xa-stream-reg-dead-after-p (cdr r1) rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1)))))
+            ((not (fx= (fxand (fxshl 1 (nth 1 ins)) rbit) 0)) t)
+            (t
+             (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1)))))
+        (4
+          (let ((bs (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647)) (xa-stream-bt-shape ins rest) nil)))
+            (cond
+              (bs
+               (if (not (fx= (fxand (fxshl 1 (car bs)) rbit) 0)) nil
+                 (xa-stream-reg-dead-after-p (cdr (xa-stream-skip-xdbg rest)) rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))
+              ((not (fx= (fxand (fxshl 1 (nth 1 ins)) rbit) 0)) t)
+              (t
+               (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))))
+        ((2 38 135 245)
+          (cond
+            ((and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                  (xa-stream-cmpmi-shape-p ins rest rk t nil))
+             (if (not (fx= (fxand (fxshl 1 (nth 2 ins)) rbit) 0)) nil
+               (xa-stream-reg-dead-after-p (cdr (xa-stream-skip-xdbg rest)) rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))
+            ((not (fx= (fxand (fxshl 1 (nth 2 ins)) rbit) 0)) nil)
+            ((not (fx= (fxand (fxshl 1 (nth 1 ins)) rbit) 0)) t)
+            (t (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1)))))
+        (21 (and (not (null rk)) (fx= (fxand ret-rd rbit) 0)))
+        (60 nil)
+        ((7 8) (and (has lbl-m (nth 1 ins)) (xa-stream-cmpmi-lbl-dead-p (nth 1 ins) rbit dead-all lbl-kill-m)))
+        ((5 6)
+         (let ((tgt (nth 2 ins)))
+           (if (if (has lbl-m tgt)
+                 (xa-stream-cmpmi-lbl-dead-p tgt rbit dead-all lbl-kill-m)
+                 (xa-stream-zero-arg-trap-p tgt))
+             (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))
+             nil)))
+        (else
+         (let ((pk (xa-stream-reg-rw-pk ins lbl-m rk)))
+           (cond
+             ((not (fx= (fxand pk rbit) 0)) nil)
+             ((not (fx= (fxand (fxshr pk 16) rbit) 0)) t)
+             (t (xa-stream-reg-dead-after-p rest rbit lbl-m dead-all lbl-kill-m rk ret-rd (fx- fuel 1))))))))))
+
+;; Return `(cons reg k)` when `(4 11 2^k) + (28 reg 11) + (5|6 "e"|"ne" tgt)` in `'user` mode fuses safely into
+;; 5-byte `bt $k, %reg` + `jae`/`jb` (both `r11` dead after `test` and RFLAGS dead on both branch paths).
+(def xa-stream-bt-info (mode rk r11-env cmpmi-env ins rest)
+  (if (or (not (eq mode 'user)) (null r11-env) (null cmpmi-env) (not (at cmpmi-env 3)))
+    nil
+    (let ((bs (xa-stream-bt-shape ins rest)))
+      (if (null bs)
+        nil
+        (let* ((r1 (xa-stream-skip-xdbg rest)) (r2 (xa-stream-skip-xdbg (cdr r1)))
+               (lbl-m (at cmpmi-env 0)) (no-lf (at cmpmi-env 3)) (tgt (nth 2 (car r2))))
+          (if (and no-lf
+                   (or (has lbl-m tgt) (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk))))
+                   (xa-stream-r11-dead-after-p (cdr r1) (at r11-env 0) (at r11-env 1) (at r11-env 2) 64)
+                   (xa-stream-cmpmi-flags-dead-p (cdr r2) 16 rk no-lf lbl-m))
+            bs nil))))))
+
+;; True when `(4 dst 0)` (`mov r, 0`) in `'user` mode can safely shorten to 2/3-byte `xor r32, r32` (flags proven dead).
+(def xa-stream-xor0-p (mode rk cmpmi-env ins rest)
+  (and (eq mode 'user) (equal (nth 2 ins) 0)
+       (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 15)
+       (if (not (null cmpmi-env))
+         (xa-stream-cmpmi-flags-dead-p rest 16 rk (at cmpmi-env 3) (at cmpmi-env 0))
+         (xa-stream-flags-dead-p rest 16 rk))))
+
+;; True when `(ld-op r base disp)` + `(10 r imm)` fuses safely into `cmp [base+disp], imm` under `cmpmi-env`.
+(def xa-stream-cmp-mi-ok-p (ins rest cmpmi-env)
+  (if (null cmpmi-env)
+    nil
+    (let ((lbl-m (at cmpmi-env 0))
+          (no-lf (at cmpmi-env 3))
+          (rk (at cmpmi-env 4)))
+      (cond
+        ((not (xa-stream-cmpmi-shape-p ins rest rk no-lf lbl-m)) nil)
+        ((and (not (fx= (car ins) 2)) (not no-lf)) nil)
+        (t
+         (xa-stream-reg-dead-after-p (cdr (xa-stream-skip-xdbg rest)) (fxshl 1 (nth 1 ins))
+           lbl-m (at cmpmi-env 1) (at cmpmi-env 2) rk (at cmpmi-env 5) 32))))))

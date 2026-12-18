@@ -2831,7 +2831,7 @@
 
 ;; Test TC `sandbox` == 2, the Tier-1 mode in which AOT code runs for a host closure handed to `xa-jit-sandbox`;
 ;; no sandbox holds `ffi`, so foreign code must not run there. Returns `(b1-var . st)`.
-(def xa-air-l-emit-sb2-test (st)
+(def- xa-air-l-emit-sb2-test (st)
   (let ((sr (xa-air-l-emit1 "sbm" "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) st)))
     (xa-air-l-emit1 "sbc" "b1" "l.eq" (list (list 'var (car sr)) (list 'imm-i 2)) (cdr sr))))
 

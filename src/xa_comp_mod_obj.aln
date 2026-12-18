@@ -526,11 +526,6 @@
     (xa-append-fast core
       (xa-append-fast (xa-be-a64-tramp-try-ir-opts ffi-p)
         (xa-be-a64-tramp-sb-ir-opts-cpu shani-p crc32c-p cpu-det-p)))))
-;; Return AArch64 runtime trampolines without Linux _start; strip-clone-p (Apple, Android) replaces rt_clone_thread with
-;; a -1 stub (zero svc on Apple, no TPIDR_EL0 write on Android). ffi-p selects the try trampoline that also unwinds
-;; c-str FFI buffers when a try catches a trap.
-(def xa-obj-a64-rt-tramps (strip-clone-p ffi-p)
-  (xa-obj-a64-rt-tramps-opts strip-clone-p ffi-p t t t))
 ;; Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
 (def- xa-obj-norm-cb-params-loop (ps acc)
   (if (null ps)
@@ -2092,7 +2087,7 @@
       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
 ;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 ;; evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-(def xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !exec !try !jit)
+(def- xa-compile-air-obj-opts-stash (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts-ir forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk
     caps-str shk o2 contracts tc-mode nursery-bytes allow-stash nil))
 ;; Materialize and verify user AIR before dispatching to the checked native object backend.

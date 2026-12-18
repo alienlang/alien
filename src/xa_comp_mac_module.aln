@@ -189,7 +189,7 @@
           acc)))))
 
 ;; Qualifies every type of a list in the module's scope.
-(def xa-mod-rw-type-all (ts tpset env acc)
+(def- xa-mod-rw-type-all (ts tpset env acc)
   (if (null (pairp ts)) (reverse acc) (xa-mod-rw-type-all (cdr ts) tpset env (cons (xa-mod-rw-type (car ts) tpset env) acc))))
 
 ;; Resolves the trait constraints of a definition header before it is qualified.

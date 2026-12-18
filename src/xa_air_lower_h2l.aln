@@ -2762,6 +2762,62 @@
                 (xa-air-opt-rebuild-fn fn
                   (xa-air-r2-ch-apply blocks 0 nb (nth 0 r) (nth 1 r) nil))))))))))
 
+;; Little-endian unsigned word of `s[off .. end)` (`end - off <= 8`, ASCII keeps result < 2^63).
+(def- xa-air-h2l-str-word-range (s off k end mul acc)
+  (if (fx>= (fx+ off k) end)
+    acc
+    (xa-air-h2l-str-word-range s off (fx+ k 1) end (* mul 256) (+ acc (* (char-code-at s (fx+ off k)) mul)))))
+
+;; Emit one width-specialized word load + `l.eq` compare for `xa-air-h2l-equal-str-words`:
+;; uses overlapping unaligned `i64`/`i32` loads (`n >= 8` / `n >= 4`) and narrow `l.load`+`l.zext` (`i32`/`i16`/`i8`)
+;; instead of masked 64-bit loads. Returns `(cons (cons eq-var next-off) st2)`.
+(def xa-air-h2l-equal-str-chunk (x-op s off n st)
+  (let ((rem (fx- n off)))
+    (cond
+      ((fx>= rem 8)
+       (let* ((wr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i (fx+ 14 off))) st))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car wr)) (list 'imm-i (xa-air-h2l-str-word-range s off 0 (fx+ off 8) 1 0))) (cdr wr))))
+         (cons (cons (car er) (fx+ off 8)) (cdr er))))
+      ((and (fx>= rem 5) (fx>= n 8))
+       (let* ((o2 (fx- n 8))
+              (wr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i (fx+ 14 o2))) st))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car wr)) (list 'imm-i (xa-air-h2l-str-word-range s o2 0 n 1 0))) (cdr wr))))
+         (cons (cons (car er) n) (cdr er))))
+      ((fx>= rem 4)
+       (let* ((w0 (xa-air-h2l-emit-fresh "i32" "l.load" (list (list 'imm-type "i32") x-op (list 'imm-i (fx+ 14 off))) st))
+              (zr (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car w0))) (cdr w0)))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car zr)) (list 'imm-i (xa-air-h2l-str-word-range s off 0 (fx+ off 4) 1 0))) (cdr zr))))
+         (cons (cons (car er) (fx+ off 4)) (cdr er))))
+      ((and (fx= rem 3) (fx>= n 4))
+       (let* ((o2 (fx- n 4))
+              (w0 (xa-air-h2l-emit-fresh "i32" "l.load" (list (list 'imm-type "i32") x-op (list 'imm-i (fx+ 14 o2))) st))
+              (zr (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car w0))) (cdr w0)))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car zr)) (list 'imm-i (xa-air-h2l-str-word-range s o2 0 n 1 0))) (cdr zr))))
+         (cons (cons (car er) n) (cdr er))))
+      ((fx= rem 3)
+       (let* ((w0 (xa-air-h2l-emit-fresh "i32" "l.load" (list (list 'imm-type "i32") x-op (list 'imm-i (fx+ 14 off))) st))
+              (zr (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car w0))) (cdr w0)))
+              (mr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car zr)) (list 'imm-i 16777215)) (cdr zr)))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car mr)) (list 'imm-i (xa-air-h2l-str-word-range s off 0 n 1 0))) (cdr mr))))
+         (cons (cons (car er) n) (cdr er))))
+      ((fx= rem 2)
+       (let* ((w0 (xa-air-h2l-emit-fresh "i16" "l.load" (list (list 'imm-type "i16") x-op (list 'imm-i (fx+ 14 off))) st))
+              (zr (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car w0))) (cdr w0)))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car zr)) (list 'imm-i (xa-air-h2l-str-word-range s off 0 n 1 0))) (cdr zr))))
+         (cons (cons (car er) n) (cdr er))))
+      (t
+       (let* ((w0 (xa-air-h2l-emit-fresh "i8" "l.load" (list (list 'imm-type "i8") x-op (list 'imm-i (fx+ 14 off))) st))
+              (zr (xa-air-h2l-emit-fresh "i64" "l.zext" (list (list 'imm-type "i64") (list 'var (car w0))) (cdr w0)))
+              (er (xa-air-h2l-emit-fresh "b1" "l.eq"
+                    (list (list 'var (car zr)) (list 'imm-i (char-code-at s off))) (cdr zr))))
+         (cons (cons (car er) n) (cdr er)))))))
+
 (def- xa-air-r2-ch-apply ((blocks vec) (b i64) (nb i64) edits app-m acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (let* ((b0 (if (has edits b) (get edits b) (vec-ref blocks b)))

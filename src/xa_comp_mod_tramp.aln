@@ -669,7 +669,7 @@
 
 ;; Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets);
 ;; ffi-p selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
-(def xa-air-m4b-tramp-try-unwind-ir-td (acc tc-r15-p ffi-p)
+(def- xa-air-m4b-tramp-try-unwind-ir-td (acc tc-r15-p ffi-p)
   (xa-air-m4b-tramp-try-unwind-ir-td-ext acc tc-r15-p ffi-p nil))
 
 ;; Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode

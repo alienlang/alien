@@ -209,7 +209,7 @@
       nil)))
 
 ;; Dead-block list of a matched R4 diamond (classic 5-tuple `(F C ...)` or fused 7-tuple `(F C ... n1 tr)`).
-(def xa-be-leaf-rw-r4-dead (m)
+(def- xa-be-leaf-rw-r4-dead (m)
   (if (pairp (cdr (cdr (cdr (cdr (cdr m))))))
     (list (nth 0 m) (nth 1 m) (nth 5 m) (nth 6 m))
     (list (nth 0 m) (nth 1 m))))
@@ -249,7 +249,7 @@
       nil)))
 
 ;; Classic R4 diamond matcher (never deletes a fused type trap; int-proven callers opt in via `xa-be-leaf-rw-r4-match-ex`).
-(def xa-be-leaf-rw-r4-match (ref hn q) (xa-be-leaf-rw-r4-match-ex ref hn q nil))
+(def- xa-be-leaf-rw-r4-match (ref hn q) (xa-be-leaf-rw-r4-match-ex ref hn q nil))
 
 ;; True when `n1` is the tag-6 branch of either an exempt `int` guard or an `eq-imm`-fused R4 diamond on proven-int `v`.
 (def xa-be-leaf-rw-r5u64-eq6-hit-p (ref v w n1)
@@ -298,7 +298,7 @@
 ;; Match the exact `int` type guard on word w (`t = (l.and w 7)`, `(br (l.eq t 0) ok n1)`, `n1: (br (l.eq t 6) ok tr)`,
 ;; tr a cold block holding only `(trap (sym type))` reachable only from n1's false edge, n1 reachable only from the
 ;; head's false edge): `(head n1 tr t g0 g1)` or nil. The exemption's tag t may also feed R4 diamond heads.
-(def xa-be-leaf-rw-int-guard (ref w) (xa-be-leaf-rw-int-guard-ns ref (get ref "order") w))
+(def- xa-be-leaf-rw-int-guard (ref w) (xa-be-leaf-rw-int-guard-ns ref (get ref "order") w))
 (def- xa-be-leaf-rw-int-guard-ns (ref ns w)
   (if (null ns) nil (let ((m (xa-be-leaf-rw-int-guard-at ref (car ns) w)))
       (if m m (xa-be-leaf-rw-int-guard-ns ref (cdr ns) w)))))
@@ -368,7 +368,7 @@
 (def- xa-be-leaf-rw-entry-pass-p (ref pn)
   (let* ((en (car (get ref "order"))) (j (xa-be-leaf-rw-pidx (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref en)) pn 0)))
     (and j (xa-be-leaf-rw-all-args-in-p (xa-be-leaf-rw-refs-to ref en) j (list pn)))))
-(def xa-be-leaf-rw-pidx (ps pn i) (cond ((null ps) nil) ((equal (car (car ps)) pn) i) (t (xa-be-leaf-rw-pidx (cdr ps) pn (fx+ i 1)))))
+(def- xa-be-leaf-rw-pidx (ps pn i) (cond ((null ps) nil) ((equal (car (car ps)) pn) i) (t (xa-be-leaf-rw-pidx (cdr ps) pn (fx+ i 1)))))
 
 ;; Classify the use closure of a `raw-u64-mod` carrier set P (Section 3.4 admission rule): each q in P is read only by
 ;; `l.val.bits` words, the cold `rt_w1d_val_to_low_u64` arm of an R4 diamond, and edge arguments into P; each word
@@ -786,7 +786,7 @@
 ;; Validate every site of `val-bool` word `w` (`pset` list or map) and return `(t . dep-vars)` of referenced `pset` siblings, or nil.
 (def xa-be-leaf-rw-bool-word-deps (ref pset ss w) (xa-be-leaf-rw-bool-word-ok-wl ref pset (list (list ss w 4)) nil))
 ;; True when every site of `val-bool` word `w` is an admitted truthiness/bool-eq/`l.select` consumer.
-(def xa-be-leaf-rw-bool-word-ok-p (ref pset ss w) (not (null (xa-be-leaf-rw-bool-word-deps ref pset ss w))))
+(def- xa-be-leaf-rw-bool-word-ok-p (ref pset ss w) (not (null (xa-be-leaf-rw-bool-word-deps ref pset ss w))))
 (def- xa-be-leaf-rw-bool-word-ok-wl (ref pset wl deps)
   (if (null wl) (cons t deps) (let* ((item (car wl)) (ss (nth 0 item)) (w (nth 1 item)) (depth (nth 2 item)) (rest (cdr wl))) (cond
         ((null ss) (xa-be-leaf-rw-bool-word-ok-wl ref pset rest deps)) ((fx< depth 0) nil)
@@ -2336,7 +2336,7 @@
        (xa-air-iop (/ (xa-be-leaf-rw-imm-s o) (xa-be-leaf-iv-pow2 a)))) (t nil))))
 ;; True when every read of nm is an instruction `(l.sar nm (i a))` or `(l.shr nm (i a))`, or (g) an `i64` `l.add`,
 ;; `l.sub`, `l.and`, `l.or` or `l.xor` (a distribution candidate itself, so a scaled chain unwinds bottom-up).
-(def xa-be-leaf-rw-sar-a-uses-p (ss nm a g)
+(def- xa-be-leaf-rw-sar-a-uses-p (ss nm a g)
   (cond ((null ss) t) ((let ((i (nth 2 (car ss)))) (and (eq (nth 1 (car ss)) 'inst)
             (or (and (or (equal (xa-be-leaf-rw-op i) "l.sar") (equal (xa-be-leaf-rw-op i) "l.shr"))
                      (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg i 0) nm) (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg i 1) a))
@@ -2686,7 +2686,7 @@
 ;; Replace argument j of the block reference into bn at slot (the `xa-be-leaf-iv-term-refs` numbering: 0 jump, 1/2 br,
 ;; 3.. switch targets over arms and default) of block pbn's terminator by operand o; 'fail unless exactly one reference
 ;; sits at that slot, targets bn and has an argument j.
-(def xa-be-leaf-rw-r14-set-arg (ref pbn bn slot j o)
+(def- xa-be-leaf-rw-r14-set-arg (ref pbn bn slot j o)
   (let* ((tm (xa-be-leaf-rb-term (xa-be-leaf-rw-blk ref pbn))) (op (str (xa-air-term-op tm))) (ta (xa-air-term-args tm))
          (r (cond ((equal op "jump") (xa-be-leaf-rw-r14-args ta 0 bn slot j o nil 0))
                   ((and (or (equal op "br") (equal op "switch")) (pairp ta))
@@ -2790,7 +2790,7 @@
 ;; Caches `(trefs pseen pmaps)` on `ref["r16-e"]` (invalidated whenever block params/terminators change), so multi-pred
 ;; diamonds reject in O(1), each switch predecessor is indexed at most once, and each single-pred block's param->arg
 ;; bindings are mapped once in O(|params|) across candidate discovery, apply, and consecutive replay steps.
-(def xa-be-leaf-rw-r16-x-ext-cs (ref w subs)
+(def- xa-be-leaf-rw-r16-x-ext-cs (ref w subs)
   (if (not (fx= (xa-be-leaf-rw-nuses ref w) 1))
     (cons nil ref)
     (let* ((i (xa-be-leaf-rw-dop ref w "l.val.bits"))

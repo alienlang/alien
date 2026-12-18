@@ -998,28 +998,20 @@
                     nil)))
           (if (and (stringp s) (xa-air-l-symcase-ascii-p s 0 (len s))) s nil))))))
 
-;; Little-endian word of the bytes of `s` from `off` (at most 8, fewer at the end; `mul` = 256^k); ASCII keeps it
-;; below 2^63.
-(def- xa-air-h2l-str-word (s off k n mul acc)
-  (if (or (fx>= k 8) (fx>= (fx+ off k) n))
-    acc
-    (xa-air-h2l-str-word s off (fx+ k 1) n (* mul 256) (+ acc (* (char-code-at s (fx+ off k)) mul)))))
-
-;; Lower `(equal x "lit")` (short ASCII literal) inline as rt_equal_bool's string case: tag 2, equal length, equal data
-;; words (last one masked); each failing check passes its false condition to the join. No allocation or call.
-(def- xa-air-h2l-emit-equal-str (x-op s dst st)
-  (let* ((src (xa-air-h2l-st-src st))
-         (brj (xa-air-h2l-fresh-blk st))
-         (jblk (car brj))
-         (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) (cdr brj)))
-         (tr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
-         (cr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tr)) (list 'imm-i 2)) (cdr tr)))
-         (brl (xa-air-h2l-fresh-blk (cdr cr)))
-         (st1 (->> (cdr brl)
-                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car cr) (car brl) nil jblk (list (car cr)) src))
-                (xa-air-h2l-open-blk (car brl) nil nil)))
+;; Lower `(equal x "lit")` (short ASCII literal) inline: optional tag-2 check (elided when `kstr` proves tag 2),
+;; equal length, and width-specialized overlapping word compares; each failure passes its false condition to the join.
+(def- xa-air-h2l-emit-equal-str (x-op s kstr dst st)
+  (let* ((src (xa-air-h2l-st-src st)) (n (len s))
+         (brj (xa-air-h2l-fresh-blk st)) (jblk (car brj))
+         (st1 (if kstr (cdr brj)
+                (let* ((wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) (cdr brj)))
+                       (tr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
+                       (cr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tr)) (list 'imm-i 2)) (cdr tr)))
+                       (brl (xa-air-h2l-fresh-blk (cdr cr))))
+                  (->> (cdr brl)
+                    (xa-air-h2l-close-blk (xa-air-h2l-br-term (car cr) (car brl) nil jblk (list (car cr)) src))
+                    (xa-air-h2l-open-blk (car brl) nil nil)))))
          (lr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i 6)) st1))
-         (n (len s))
          (er (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car lr)) (list 'imm-i n)) (cdr lr)))
          (st2 (xa-air-h2l-equal-str-words x-op s 0 n (car er) jblk src (cdr er))))
     (xa-air-h2l-open-blk jblk (list (list dst "b1" nil)) nil st2)))
@@ -1032,15 +1024,8 @@
            (st1 (->> (cdr brw)
                   (xa-air-h2l-close-blk (xa-air-h2l-br-term cv (car brw) nil jblk (list cv) src))
                   (xa-air-h2l-open-blk (car brw) nil nil)))
-           (rem (fx- n off))
-           (wr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") x-op (list 'imm-i (fx+ 14 off))) st1))
-           (mr (if (fx>= rem 8)
-                 wr
-                 (xa-air-h2l-emit-fresh "i64" "l.and"
-                   (list (list 'var (car wr)) (list 'imm-i (fx- (fxshl 1 (fx* 8 rem)) 1))) (cdr wr))))
-           (er (xa-air-h2l-emit-fresh "b1" "l.eq"
-                 (list (list 'var (car mr)) (list 'imm-i (xa-air-h2l-str-word s off 0 n 1 0))) (cdr mr))))
-      (xa-air-h2l-equal-str-words x-op s (fx+ off 8) n (car er) jblk src (cdr er)))))
+           (ch (xa-air-h2l-equal-str-chunk x-op s off n st1)))
+      (xa-air-h2l-equal-str-words x-op s (cdr (car ch)) n (car (car ch)) jblk src (cdr ch)))))
 
 ;; Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1).
 ;; In sandbox mode 2 use the cold runtime call even at a token boundary; it accounts for fuel as well as scanning.
@@ -2210,10 +2195,18 @@
               (xa-air-h2l-emit-dst dst "b1" "l.eq" (list (list 'var (car wr)) (list 'imm-i kb0)) attrs (cdr wr))))
            ((and (not (null s1)) has-a0 (eq (xa-air-v-op-tag (nth 0 args)) 'var)
                  (xa-air-h2l-op-may-be-kind-p (nth 0 args) (xa-air-h2l-st-kmap st0) valtbl blocks "string"))
-            (xa-air-h2l-emit-equal-str (nth 0 args) s1 dst st0))
+            (let ((km (xa-air-h2l-st-kmap st0)) (a0 (nth 0 args)))
+              (xa-air-h2l-emit-equal-str a0 s1
+                (or (xa-air-h2l-op-is-kind-p a0 km "string") (xa-air-h2l-op-is-kind-p a0 km "str")
+                    (and (pairp orig-args) (or (xa-air-h2l-op-is-kind-p (nth 0 orig-args) km "string") (xa-air-h2l-op-is-kind-p (nth 0 orig-args) km "str"))))
+                dst st0)))
            ((and (not (null s0)) has-a1 (eq (xa-air-v-op-tag (nth 1 args)) 'var)
                  (xa-air-h2l-op-may-be-kind-p (nth 1 args) (xa-air-h2l-st-kmap st0) valtbl blocks "string"))
-            (xa-air-h2l-emit-equal-str (nth 1 args) s0 dst st0))
+            (let ((km (xa-air-h2l-st-kmap st0)) (a1 (nth 1 args)))
+              (xa-air-h2l-emit-equal-str a1 s0
+                (or (xa-air-h2l-op-is-kind-p a1 km "string") (xa-air-h2l-op-is-kind-p a1 km "str")
+                    (and (pairp orig-args) (pairp (cdr orig-args)) (or (xa-air-h2l-op-is-kind-p (nth 1 orig-args) km "string") (xa-air-h2l-op-is-kind-p (nth 1 orig-args) km "str"))))
+                dst st0)))
            (t
             (let* ((srr (xa-air-h2l-emit-fresh "val" "call.rt" (cons (list 'imm-sym "rt_b_equal") args) st0))
                    (swr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list (list 'var (car srr))) (cdr srr))))

@@ -55,7 +55,7 @@
     (t ":o")))
 
 ;; Injective shape name of a record: open flag, then each sorted key length-prefixed with its requiredness.
-(def xa-gtrec-shape (fields open-p)
+(def- xa-gtrec-shape (fields open-p)
   (xa-gtrec-shape-loop fields (cat " rec:" (if open-p "o" "c"))))
 
 ;; Field types of a field list, in order.
@@ -865,7 +865,7 @@
 
 ;; `has` narrowing (Section 4.4.1): in the true branch of `(has r ':k)` on a local record `r`, an optional `:k`
 ;; becomes required (tagged `'has`, so `del` may still drop it). Returns the narrowed type, or nil when nothing narrows.
-(def xa-gtrec-narrow-has (cur k subst)
+(def- xa-gtrec-narrow-has (cur k subst)
   (let ((d (xa-gtyp-deref cur subst)))
     (if (null (xa-gtrec-term-p d))
       nil
