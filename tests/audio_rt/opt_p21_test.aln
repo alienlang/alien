@@ -776,6 +776,83 @@
          (_4 (match (ex/emit-x64-elf p-x64) ((res/Ok bs) (need (fx> (len bs) 0) "x64 linear pass emit")) ((res/Err m) (error m)))))
     0))
 
+;; Verify `gowners` GPR ownership tracking across fresh alloc, copy-alias (`src-alias`), dest-coalesce (`coal-dnm`),
+;; `XVar` dest-coalesce into a distinct GPR, eviction unbinding (`gowners-unbind-evs`), and `gowners-from-env` aliasing.
+(def- test-x64-gowners-soundness () -> i64
+  (let* ((i32 (ir/TI32)) (f32 (ir/TF32))
+         (lp0 (xra/lp-new))
+         ;; Allocate 4 GPRs `g0..g3` -> r8..r11 (bits 0..3) and 1 XMM `f0` -> xmm4
+         (p0 (xra/lp-alloc lp0 i32)) (sl0 (car p0)) (lp1 (cdr p0))
+         (p1 (xra/lp-alloc lp1 i32)) (sl1 (car p1)) (lp2 (cdr p1))
+         (p2 (xra/lp-alloc lp2 i32)) (sl2 (car p2)) (lp3 (cdr p2))
+         (p3 (xra/lp-alloc lp3 i32)) (sl3 (car p3)) (lp4 (cdr p3))
+         (pf (xra/lp-alloc lp4 f32)) (slf (car pf)) (lp5 (cdr pf))
+         (slv8 (xra/make-locslot t 8 (ir/TI32x4)))
+         (slf8 (xra/make-locslot t 8 f32))
+         (sls8 (xra/make-locslot nil 8 i32))
+         (sls12 (xra/make-locslot nil 12 i32))
+         (ps (xra/lp-alloc-spill lp5 i32)) (sls (car ps)) (lp6 (cdr ps))
+         (env0 (map-put (map-put (map-put (map-put (map) "g0" sl0) "g1" sl1) "g2" sl2) "g3" sl3))
+         ;; 1. Fresh GPR alloc binds owner; float, int-vector & spill slots (even with idx=8!) do not pollute `gowners`.
+         (go0 (xra/gowners-after-slet (map) lp0 (map) (map-put (map) "g0" sl0) "g0" (ir/XInt i32 1)))
+         (go1 (xra/gowners-after-slet go0 lp1 (map-put (map) "g0" sl0) (map-put (map-put (map) "g0" sl0) "g1" sl1)
+                                      "g1" (ir/XInt i32 2)))
+         (go2 (xra/gowners-after-slet go1 lp2 env0 (map-put env0 "f0" slf) "f0" (ir/XF32 0)))
+         (go2v (xra/gowners-after-slet go2 lp5 env0 (map-put env0 "v0" slv8) "v0" (ir/XSplat (ir/TI32x4) (ir/XInt i32 0))))
+         (go3 (xra/gowners-after-slet go2v lp5 env0 (map-put env0 "sp" sls) "sp" (ir/XInt i32 9)))
+         (_1 (need (and (equal (car (or (map-get go3 0) (cons "" sl0))) "g0")
+                        (equal (car (or (map-get go3 1) (cons "" sl1))) "g1")
+                        (fx= (len go3) 2))
+                   "fresh GPR alloc must bind bit owner and ignore float/int-vector/spill slots"))
+         ;; 2. Copy-alias (`a0 = XVar g0` sharing `sl0` while bit 0 is already live in `lp4`) marks bit 0 non-evictable `""`.
+         (go-all (xra/gowners-bind (xra/gowners-bind go3 "g2" sl2) "g3" sl3))
+         (env-al (map-put env0 "a0" sl0))
+         (go-al (xra/gowners-after-slet go-all lp4 env0 env-al "a0" (ir/XVar "g0")))
+         (_2 (need (equal (car (or (map-get go-al 0) (cons "x" sl0))) "")
+                   "copy-alias on live GPR must mark bit non-evictable ''"))
+         ;; `find-evictable-gregs` must NEVER evict multi-owner bit 0 even when neither `g0` nor `a0` is in `used`.
+         (ev-al (xra/find-evictable-gregs lp4 go-al (map-put (map-put (map) "g1" t) "g2" t) "vn" 5))
+         (_3 (need (and (fx= (len ev-al) 1) (equal (car (car ev-al)) "g3"))
+                   "find-evictable-gregs must skip aliased '' bit and evict only unused single-owner g3"))
+         ;; 3. Dest-coalesce (`tmp = g1 + 5` coalesced into live `g0` slot `sl0`) preserves owner `"g0"`!
+         (env-co (map-put env0 "tmp" sl0))
+         (go-co (xra/gowners-after-slet go-all lp4 env0 env-co "tmp"
+                                        (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 5))))
+         (_4 (need (equal (car (or (map-get go-co 0) (cons "" sl0))) "g0")
+                   "dest-coalesce into live GPR must preserve target owner g0"))
+         ;; 3b. Dest-coalesce with `(XVar "g1")` coalescing into distinct GPR `sl0 != sl1` also preserves `"g0"`!
+         (go-co2 (xra/gowners-after-slet go-all lp4 env0 env-co "tmp" (ir/XVar "g1")))
+         (_5 (need (equal (car (or (map-get go-co2 0) (cons "" sl0))) "g0")
+                   "XVar dest-coalesce into distinct GPR slot must preserve target owner g0"))
+         ;; 4. `gowners-unbind-evs` removes evicted GPR bits and ignores spill/float/vector slots (even with idx=8).
+         (go-un (xra/gowners-unbind-evs go-all (list (cons "g2" sl2) (cons "g3" sl3) (cons "f8" slf8) (cons "v8" slv8) (cons "sp8" sls8))))
+         (_6 (need (and (fx= (len go-un) 2) (map-has go-un 0) (map-has go-un 1)
+                        (not (map-has go-un 2)) (not (map-has go-un 3)))
+                   "gowners-unbind-evs must delete only evicted GPR bits"))
+         ;; 5. `gowners-from-env` marks aliased GPR bits `""` and keeps single-owner bits evictable.
+         (go-fe (xra/gowners-from-env (map-put (map-put env-al "f0" slf) "sp" sls)))
+         (_7 (need (and (equal (car (or (map-get go-fe 0) (cons "x" sl0))) "")
+                        (equal (car (or (map-get go-fe 1) (cons "" sl1))) "g1")
+                        (equal (car (or (map-get go-fe 2) (cons "" sl2))) "g2")
+                        (equal (car (or (map-get go-fe 3) (cons "" sl3))) "g3")
+                        (fx= (len go-fe) 4))
+                   "gowners-from-env must mark aliased bit 0 as '' and preserve g1..g3"))
+         ;; 6. Reallocating a freed aliased bit restores single-owner tracking.
+         (lp-fr0 (xra/lp-free lp4 sl0))
+         (go-re (xra/gowners-after-slet go-al lp-fr0 env-al (map-put env-al "gnew" sl0) "gnew" (ir/XInt i32 42)))
+         (_8 (need (equal (car (or (map-get go-re 0) (cons "" sl0))) "gnew")
+                   "fresh alloc on freed aliased bit must bind new single owner"))
+         ;; 7. `gowners-bind` ignores spill slots even when their spill indices fall in 8..12.
+         (_9 (need (fx= (len (xra/gowners-bind (xra/gowners-bind (map) "c" sls8) "d" sls12)) 0)
+                   "gowners-bind must ignore spill slots even with indices 8..12"))
+         ;; 8. Eviction fast path preserves production x86-64 code size (catches suppressed evictions).
+         (vad-bs (match (ex/emit-x64-elf (nvad/w7-rnn-vad-program 16000 t))
+                   ((res/Ok bs) bs)
+                   ((res/Err m) (error m))))
+         (_10 (need (fx<= (len vad-bs) 86888)
+                    "w7-rnn-vad x86-64 ELF size must not regress from suppressed GPR evictions")))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -793,5 +870,6 @@
          (_14 (test-hoist-cse-and-safe-opts))
          (_15 (test-xf-safe-out-exclusion))
          (_16 (test-a64-linear-passes))
-         (_17 (test-x64-linear-passes)))
+         (_17 (test-x64-linear-passes))
+         (_18 (test-x64-gowners-soundness)))
     0))
