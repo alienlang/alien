@@ -75,7 +75,7 @@
   (xa-op-id-str op "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|"))
 ;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 (def- xa-op-id-p ((op str)) -> i64
-  (xa-op-id-str op "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|"))
+  (xa-op-id-str op "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|psubb-xx:362|pminub-xx:363|pmaxub-xx:364|psadbw-xx:365|"))
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 (def- xa-op-id-s ((op str)) -> i64
   (xa-op-id-str op "|sub-ri:12|sub-rr:24|sub32-rr:280|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|shl32-ri:285|shr32-ri:286|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|sqrtps-xx:320|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|"))
@@ -92,7 +92,8 @@
     ((equal op "vminpd-yyy") 289)
     ((equal op "vmaxpd-yyy") 290)
     ((equal op "vpmovsxdq-zy") 361)
-    (t (xa-op-id-str op "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|vmovupd-zm:291|vmovupd-mz:292|vbroadcastsd-zx:293|vbroadcastsd-zm:294|vmovapd-zz:295|vaddpd-zzz:296|vsubpd-zzz:297|vmulpd-zzz:298|vdivpd-zzz:299|vsqrtpd-zz:300|vminpd-zzz:301|vmaxpd-zzz:302|vfmadd231pd-zzz:303|vfmadd213pd-zzz:304|vextractf64x4-yzi:305|vmovups-zm:306|vmovups-mz:307|vbroadcastss-zx:308|vbroadcastss-zm:309|vaddps-zzz:310|vsubps-zzz:311|vmulps-zzz:312|vdivps-zzz:313|vsqrtps-zz:314|vminps-zzz:315|vmaxps-zzz:316|vfmadd231ps-zzz:317|vfmadd213ps-zzz:318|vsubps-yyy:321|vdivps-yyy:322|vsqrtps-yy:323|vminps-yyy:324|vmaxps-yyy:325|vmovdqu32-zm:326|vmovdqu32-mz:327|vpbroadcastd-zx:328|vpaddd-zzz:329|vpsubd-zzz:330|vpmulld-zzz:331|vpandd-zzz:332|vpord-zzz:333|vpxord-zzz:334|vpminsd-zzz:335|vpmaxsd-zzz:336|vpsrld-zzi:337|vpslld-zzi:338|vmovdqu64-zm:339|vmovdqu64-mz:340|vpbroadcastq-zx:341|vpbroadcastq-zm:342|vpbroadcastq-zr:343|vpbroadcastd-zm:344|vextracti64x4-yzi:345|vpaddq-zzz:346|vpsubq-zzz:347|vpmullq-zzz:348|vpandq-zzz:349|vporq-zzz:350|vpxorq-zzz:351|vpminsq-zzz:352|vpmaxsq-zzz:353|vpsrlq-zzi:354|vpsllq-zzi:355|vpsraq-zzi:356|vpsrad-zzi:357|vpminsd-yyy:358|vpmaxsd-yyy:359|vpsrad-yyi:360|"))))
+    ((equal op "vpmovm2b-zk") 382)
+    (t (xa-op-id-str op "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|vmovupd-zm:291|vmovupd-mz:292|vbroadcastsd-zx:293|vbroadcastsd-zm:294|vmovapd-zz:295|vaddpd-zzz:296|vsubpd-zzz:297|vmulpd-zzz:298|vdivpd-zzz:299|vsqrtpd-zz:300|vminpd-zzz:301|vmaxpd-zzz:302|vfmadd231pd-zzz:303|vfmadd213pd-zzz:304|vextractf64x4-yzi:305|vmovups-zm:306|vmovups-mz:307|vbroadcastss-zx:308|vbroadcastss-zm:309|vaddps-zzz:310|vsubps-zzz:311|vmulps-zzz:312|vdivps-zzz:313|vsqrtps-zz:314|vminps-zzz:315|vmaxps-zzz:316|vfmadd231ps-zzz:317|vfmadd213ps-zzz:318|vsubps-yyy:321|vdivps-yyy:322|vsqrtps-yy:323|vminps-yyy:324|vmaxps-yyy:325|vmovdqu32-zm:326|vmovdqu32-mz:327|vpbroadcastd-zx:328|vpaddd-zzz:329|vpsubd-zzz:330|vpmulld-zzz:331|vpandd-zzz:332|vpord-zzz:333|vpxord-zzz:334|vpminsd-zzz:335|vpmaxsd-zzz:336|vpsrld-zzi:337|vpslld-zzi:338|vmovdqu64-zm:339|vmovdqu64-mz:340|vpbroadcastq-zx:341|vpbroadcastq-zm:342|vpbroadcastq-zr:343|vpbroadcastd-zm:344|vextracti64x4-yzi:345|vpaddq-zzz:346|vpsubq-zzz:347|vpmullq-zzz:348|vpandq-zzz:349|vporq-zzz:350|vpxorq-zzz:351|vpminsq-zzz:352|vpmaxsq-zzz:353|vpsrlq-zzi:354|vpsllq-zzi:355|vpsraq-zzi:356|vpsrad-zzi:357|vpminsd-yyy:358|vpmaxsd-yyy:359|vpsrad-yyi:360|vpaddb-yyy:366|vpsubb-yyy:367|vpminub-yyy:368|vpmaxub-yyy:369|vpsadbw-yyy:370|vpbroadcastb-zx:371|vpbroadcastb-zr:372|vpbroadcastb-zm:373|vpaddb-zzz:374|vpsubb-zzz:375|vpminub-zzz:376|vpmaxub-zzz:377|vpsadbw-zzz:378|vpcmpeqb-kzz:379|vpcmpgtb-kzz:380|vpmovb2m-kz:381|"))))
 ;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 (def xa-op-id (op) -> i64
   (cond
@@ -105,6 +106,7 @@
        (105 (xa-op-id-str op "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|imul32-rr:283|imul32-rri:284|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|"))
        (106 (xa-op-id-str op "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|"))
        ;; Keep the highest opcode ID as an explicit `((equal op "...") N)` clause for `sde-extract-x64-max-opcode`.
+       (107 (cond ((equal op "kmovq-rk") 383) (t (xa-op-id-bad op))))
        (108 (cond ((equal op "lea32-rm") 288) (t (xa-op-id-str op "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lea32-sib:287|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|"))))
        (109 (xa-op-id-m op)) (110 (cond ((equal op "neg-r") 61) ((equal op "not-r") 62) (t (xa-op-id-bad op))))
        (111 (xa-op-id-str op "|or-rr:25|or32-rr:281|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|")) (112 (xa-op-id-p op))
@@ -325,8 +327,8 @@
     (label ".Lrt_sse42_cap3_sticky") (mov-ri 0 11) (label ".Lrt_sse42_store") (mov-ripr "rt_has_sse42" 0) (ret)
     (label ".Lrt_sse42_env_key") (ascii "ALIEN_NO_SSE42=") (label ".Lrt_sse42_noavx_key") (ascii "ALIEN_NO_AVX2=")))
 ;; Emit `rt_x64_detect_avx2_fma()` and `rt_x64_detect_avx512vl_dq()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2
-;; and AVX-512F+DQ+VL for C-hosted `--out-obj`/`--lib`/ACR/Win64 binaries. Non-faulting startup leaf: saves rbx in
-;; volatile r11 (no stack frame or Win64 .pdata/.xdata); preserves rbx, rsi, rdi, rbp, rsp, r12..r15 (SysV & Win64).
+;; and AVX-512F+DQ+BW+VL (`0xC003` after `>> 16`) for C-hosted `--out-obj`/`--lib`/ACR/Win64 binaries. Non-faulting
+;; startup leaf: saves rbx in volatile r11 (no stack frame or Win64 .pdata/.xdata); preserves rbx, rsi, rdi, rbp, rsp, r12..r15.
 (def xa-rt-x64-detect-avx2-onto (acc)
   (xa-asm acc (label "rt_x64_detect_avx2_fma") (mov-rr 11 3) (xor-rr 0 0) (mov-ripr "rt_has_avx512vl_dq" 0)
     (cpuid) (mov-rr 8 0) (cmp-ri 8 1) (jcc "b" ".Lrt_det_avx2_done") (mov-ri 0 1) (cpuid) (mov-rr 9 1) (mov-rr 10 9)
@@ -339,7 +341,7 @@
     (mov-ri 0 1) (mov-ripr "rt_has_avx2_fma" 0) (label ".Lrt_det_avx2_done") (mov-rr 3 11) (ret)
     (label "rt_x64_detect_avx512vl_dq")
     (mov-rr 11 3) (mov-rrip 0 "rt_has_avx2_fma") (cmp-ri 0 0) (jcc "e" ".Lrt_det_a512_done")
-    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (shr-ri 3 16) (and-ri 3 32771) (cmp-ri 3 32771) (jcc "ne" ".Lrt_det_a512_done")
+    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (shr-ri 3 16) (and-ri 3 49155) (cmp-ri 3 49155) (jcc "ne" ".Lrt_det_a512_done")
     (xor-rr 1 1) (xgetbv) (and-ri 0 230) (cmp-ri 0 230) (jcc "ne" ".Lrt_det_a512_done")
     (mov-ri 0 1) (mov-ripr "rt_has_avx512vl_dq" 0) (label ".Lrt_det_a512_done") (mov-rr 3 11) (ret)))
 ;; Emit EVEX `vmovdqu64` load (opc=111) or store (opc=127) for `zmm16..24` at `[base + disp]` (`disp` in 0/64/128/192).
@@ -1198,8 +1200,8 @@
   (let ((op (car ins)))
     (case op
       ((2 135 143 245 38 261) (list (nth 2 ins) (nth 3 ins) (case op (2 8) ((135 261) 4) ((143 245) 2) (else 1)) 0))
-      ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344)
-       (list (nth 2 ins) (nth 3 ins) (case op ((291 306 326 339) 64) ((106 121 127) 32) ((81 97 134 171) 16) ((114 126 309 344) 4) (else 8)) 0))
+      ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344 373)
+       (list (nth 2 ins) (nth 3 ins) (case op ((291 306 326 339) 64) ((106 121 127) 32) ((81 97 134 171) 16) ((114 126 309 344) 4) (373 1) (else 8)) 0))
       (3 (list (nth 1 ins) (nth 2 ins) 8 1))
       (142 (list (nth 1 ins) (nth 2 ins) 8 (if (or (equal (nth 3 ins) 7) (fx= (fxand (nth 3 ins) 7) 0)) 1 2)))
       ((39 136 144 96 98 107 115 122 128 151 292 307 327 340)
@@ -1213,9 +1215,9 @@
     ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 267 52 53 54 55 68 75 103 104 105 142 150 186
       227 228 229 230 231 232 233 234 237 243 244) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 189 139 163 263 279 280 281 282 283 284) '(1 2))
-    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 238 67 70 80 84 93 132 137 183 138 207 141 177 178 235 236 260 266 271 272 285 286)
+    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 238 67 70 80 84 93 132 137 183 138 207 141 177 178 235 236 260 266 271 272 285 286 383)
      '(1))
-    ((2 14 38 135 143 245 261 288) '(1)) ((3 39 136 144 72 73 74) '(3)) ((17 71 79 92 140 259 343) '(2))
+    ((2 14 38 135 143 245 261 288) '(1)) ((3 39 136 144 72 73 74) '(3)) ((17 71 79 92 140 259 343 372) '(2))
     ((40 42 44 187 120 148 246 247 287) '(1 3)) ((196 197 210) '(3)) (211 '(2)) ((41 43 45 188 190 248) '(2 3))
     ((76 145) '(2 3))
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
@@ -1224,7 +1226,8 @@
       198 199 200 201 202 203 204 205 206 208 209 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
       239 240 241 242 249 250 251 252 253 254 255 256 257 258 262 264 265 268 269 270 273 274 275 276 277 278 289 290
       291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325
-      326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361)
+      326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361
+      362 363 364 365 366 367 368 369 370 371 373 374 375 376 377 378 379 380 381 382)
      nil)
     (else 'unk)))
 ;; True when register r occupies one of the given operand positions of ins.
@@ -1827,7 +1830,7 @@
   (let ((op (car ins)))
     (cond ((fx< op 70) (xa-gas-inst-low op ins)) ((fx< op 120) (xa-gas-inst-mid op ins))
           ((and (fx>= op 279) (fx<= op 288)) (xa-gas-alu32 op ins))
-          ((or (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 361))) (xa-gas-evex-zmm op ins))
+          ((or (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 383))) (xa-gas-evex-zmm op ins))
           ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278))) (xa-gas-avx2-int op ins)) (t (xa-gas-inst-high op ins)))))
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
 (def- xa-gas-movsx-rr (wty rd rs)
@@ -2020,23 +2023,23 @@
       ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) acc))
       ((xa-evex-disp8-p disp sh) (cons (xa-pk3 (xa-modrm 1 rl 4) sib (fxand (fxshr disp sh) 255)) acc))
       (t (cons (xa-pk-u32 (xa-chk-i32 disp "evex-sib-disp32")) (cons (xa-pk2 (xa-modrm 2 rl 4) sib) acc))))))
-;; Exact byte length of 512-bit AVX-512F/DQ EVEX opcodes `291..318`, `326..357`, `361` and 256-bit AVX2 opcodes `321..325`, `358..360`.
+;; Exact byte length of 512-bit AVX-512F/DQ/BW EVEX opcodes `291..318`, `326..357`, `361`, `371..383` and AVX2 `321..325`, `358..360`, `366..370`.
 (def xa-evex-zmm-size (ins) -> i64
   (case (car ins)
-    ((291 294 306 309 326 339 342 344) (fx+ 5 (xa-evex-mem-tail-len (nth 2 ins) (nth 3 ins) (case (car ins) ((294 342) 3) ((309 344) 2) (else 6)))))
+    ((291 294 306 309 326 339 342 344 373) (fx+ 5 (xa-evex-mem-tail-len (nth 2 ins) (nth 3 ins) (case (car ins) ((294 342) 3) ((309 344) 2) (373 0) (else 6)))))
     ((292 307 327 340) (fx+ 5 (xa-evex-mem-tail-len (nth 1 ins) (nth 2 ins) 6)))
     ((305 337 338 345 354 355 356 357) 7)
-    ((321 322 323 324 325 358 359) 5)
+    ((321 322 323 324 325 358 359 366 367 368 369 370 383) 5)
     (else 6)))
-;; Encode 512-bit AVX-512F/DQ EVEX `f64`/`f32` (`291..318`) and `i32`/`i64` (`326..357`, `361`) opcodes (`zmm0..zmm15`, `LL=10`) plus AVX2 `321..325`, `358..360`.
+;; Encode 512-bit AVX-512F/DQ/BW EVEX (`291..318`, `326..357`, `361`, `371..383`) plus AVX2 `321..325`, `358..360`, `366..370`.
 (def xa-enc-evex-zmm-raw (op ins acc)
   (case op
-    ((291 294 306 309 326 339 342 344)
+    ((291 294 306 309 326 339 342 344 373)
      (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (b (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
-            (mm (if (or (fx= op 294) (fx= op 309) (fx= op 342) (fx= op 344)) 2 1))
+            (mm (if (or (fx= op 294) (fx= op 309) (fx= op 342) (fx= op 344) (fx= op 373)) 2 1))
             (p1 (case op ((291 294 342) 253) (306 124) (326 126) (339 254) (else 125)))
-            (opc (case op (294 25) (309 24) ((326 339) 111) (342 89) (344 88) (else 16)))
-            (sh (case op ((294 342) 3) ((309 344) 2) (else 6)))
+            (opc (case op (294 25) (309 24) ((326 339) 111) (342 89) (344 88) (373 120) (else 16)))
+            (sh (case op ((294 342) 3) ((309 344) 2) (373 0) (else 6)))
             (hdr (xa-pk5 98 (xa-evex-p0 mm d 0 b) p1 72 opc)))
        (xa-enc-evex-mem-tail-raw (xa-reg-lo d) (xa-reg-lo b) (nth 3 ins) sh (cons hdr acc))))
     ((292 307 327 340)
@@ -2044,11 +2047,11 @@
             (p1 (case op (292 253) (307 124) (327 126) (else 254)))
             (hdr (xa-pk5 98 (xa-evex-p0 1 s 0 b) p1 72 (if (or (fx= op 327) (fx= op 340)) 127 17))))
        (xa-enc-evex-mem-tail-raw (xa-reg-lo s) (xa-reg-lo b) (nth 2 ins) 6 (cons hdr acc))))
-    ((293 295 300 308 314 328 341 343 361)
+    ((293 295 300 308 314 328 341 343 361 371 372)
      (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
-            (mm (if (or (fx= op 293) (fx= op 308) (fx= op 328) (fx= op 341) (fx= op 343) (fx= op 361)) 2 1))
-            (p1 (case op ((293 295 300 341 343) 253) ((308 328 361) 125) (else 124)))
-            (opc (case op (293 25) (308 24) (295 40) (328 88) (341 89) (343 124) (361 37) (else 81))))
+            (mm (if (or (fx= op 293) (fx= op 308) (fx= op 328) (fx= op 341) (fx= op 343) (fx= op 361) (fx= op 371) (fx= op 372)) 2 1))
+            (p1 (case op ((293 295 300 341 343) 253) ((308 328 361 371 372) 125) (else 124)))
+            (opc (case op (293 25) (308 24) (295 40) (328 88) (341 89) (343 124) (361 37) (371 120) (372 122) (else 81))))
        (cons (xa-pk6 98 (xa-evex-p0 mm d 0 s) p1 72 opc (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))) acc)))
     ((305 345)
      (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
@@ -2065,13 +2068,13 @@
     ((321 322 324 325)
      (xa-enc-vex-yyy-pp-raw 1 0 0 (case op (321 92) (322 94) (324 93) (else 95)) (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
     (323 (xa-enc-vex-yy-pp-raw 1 0 81 (nth 1 ins) (nth 2 ins) acc))
-    ((329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353)
+    ((329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 374 375 376 377 378)
      (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s1 (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
             (s2 (xa-chk-reg16 (nth 3 ins) "evex-zmm"))
             (mm (case op ((331 335 336 348 352 353) 2) (else 1)))
-            (p1b (if (fx>= op 346) 133 5))
+            (p1b (if (and (fx>= op 346) (fx<= op 353)) 133 5))
             (opc (case op (329 254) (330 250) ((331 348) 64) ((332 349) 219) ((333 350) 235) ((334 351) 239)
-                   ((335 352) 57) ((336 353) 61) (346 212) (else 251))))
+                   ((335 352) 57) ((336 353) 61) (346 212) (374 252) (375 248) (376 218) (377 222) (378 246) (else 251))))
        (cons (xa-pk6 98 (xa-evex-p0 mm d 0 s2) (fxor p1b (fxshl (fx- 15 s1) 3)) 72 opc (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc)))
     ((337 338 354 355 356 357)
      (let* ((d (xa-chk-reg16 (nth 1 ins) "evex-zmm")) (s (xa-chk-reg16 (nth 2 ins) "evex-zmm"))
@@ -2086,20 +2089,36 @@
      (let ((d (xa-chk-reg16 (nth 1 ins) "vpsrad")) (s (xa-chk-reg16 (nth 2 ins) "vpsrad")))
        (cons (xa-pk6 196 (xa-vex-b1 0 (xa-reg-hi s) 1) (xa-vex-b2-pp 0 d 1 1) 114 (xa-modrm 3 4 (xa-reg-lo s))
                (xa-chk-u8 (nth 3 ins) "vpsrad")) acc)))
+    ((366 367 368 369 370)
+     (xa-enc-vex-yyy-pp-raw 1 1 0 (case op (366 252) (367 248) (368 218) (369 222) (else 246)) (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    ((379 380)
+     (let ((s1 (xa-chk-reg16 (nth 1 ins) "evex-kcmp")) (s2 (xa-chk-reg16 (nth 2 ins) "evex-kcmp")))
+       (cons (xa-pk6 98 (xa-evex-p0 1 1 0 s2) (fxor 5 (fxshl (fx- 15 s1) 3)) 72
+               (if (fx= op 379) 116 100) (xa-modrm 3 1 (xa-reg-lo s2))) acc)))
+    (381
+     (let ((s (xa-chk-reg16 (nth 1 ins) "vpmovb2m")))
+       (cons (xa-pk6 98 (xa-evex-p0 2 1 0 s) 126 72 41 (xa-modrm 3 1 (xa-reg-lo s))) acc)))
+    (382
+     (let ((d (xa-chk-reg16 (nth 1 ins) "vpmovm2b")))
+       (cons (xa-pk6 98 (xa-evex-p0 2 d 0 1) 126 72 40 (xa-modrm 3 (xa-reg-lo d) 1)) acc)))
+    (383
+     (let ((d (xa-chk-reg16 (nth 1 ins) "kmovq")))
+       (cons (xa-pk5 196 (xa-vex-b1 (xa-reg-hi d) 0 1) 251 147 (xa-modrm 3 (xa-reg-lo d) 1)) acc)))
     (else (xa-x64-mir-unknown-err op))))
-;; Render Intel-syntax GAS lines for 512-bit EVEX opcodes `291..318`, `326..357`, `361` and AVX2 `321..325`, `358..360`.
+;; Render Intel-syntax GAS lines for 512-bit EVEX opcodes `291..318`, `326..357`, `361`, `371..383`, AVX2 `321..325`, `358..360`, `366..370`, and SSE2 `362..365`.
 (def- xa-gas-evex-zmm (op ins) -> str
   (case op
     ((291 306 326 339) (xa-cat5 (case op (291 "  vmovupd ") (306 "  vmovups ") (326 "  vmovdqu32 ") (else "  vmovdqu64 ")) (xa-zmm-name (nth 1 ins)) ", zmmword ptr " (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
     ((292 307 327 340) (xa-gas-mr (case op (292 "  vmovupd zmmword ptr ") (307 "  vmovups zmmword ptr ") (327 "  vmovdqu32 zmmword ptr ") (else "  vmovdqu64 zmmword ptr ")) (nth 1 ins) (nth 2 ins) (xa-zmm-name (nth 3 ins))))
-    ((293 308 328 341) (xa-cat5 (case op (293 "  vbroadcastsd ") (308 "  vbroadcastss ") (328 "  vpbroadcastd ") (else "  vpbroadcastq ")) (xa-zmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
+    ((293 308 328 341 371) (xa-cat5 (case op (293 "  vbroadcastsd ") (308 "  vbroadcastss ") (328 "  vpbroadcastd ") (341 "  vpbroadcastq ") (else "  vpbroadcastb ")) (xa-zmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) "\n"))
     (343 (xa-cat5 "  vpbroadcastq " (xa-zmm-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
+    (372 (xa-cat5 "  vpbroadcastb " (xa-zmm-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
     (361 (xa-cat5 "  vpmovsxdq " (xa-zmm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
-    ((294 309 342 344) (xa-cat5 (case op (294 "  vbroadcastsd ") (309 "  vbroadcastss ") (342 "  vpbroadcastq ") (else "  vpbroadcastd ")) (xa-zmm-name (nth 1 ins))
-                         (if (or (fx= op 294) (fx= op 342)) ", qword ptr " ", dword ptr ") (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
+    ((294 309 342 344 373) (xa-cat5 (case op (294 "  vbroadcastsd ") (309 "  vbroadcastss ") (342 "  vpbroadcastq ") (344 "  vpbroadcastd ") (else "  vpbroadcastb ")) (xa-zmm-name (nth 1 ins))
+                             (case op ((294 342) ", qword ptr ") (373 ", byte ptr ") (else ", dword ptr ")) (xa-gas-mem (nth 2 ins) (nth 3 ins)) "\n"))
     ((295 300 314) (xa-cat5 (case op (295 "  vmovapd ") (300 "  vsqrtpd ") (else "  vsqrtps ")) (xa-zmm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) "\n"))
     ((305 345) (xa-cat5 (if (fx= op 305) "  vextractf64x4 " "  vextracti64x4 ") (xa-ymm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
-    ((296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353)
+    ((296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 374 375 376 377 378)
      (xa-cat5 (case op (296 "  vaddpd ") (297 "  vsubpd ") (298 "  vmulpd ") (299 "  vdivpd ")
                 (301 "  vminpd ") (302 "  vmaxpd ") (303 "  vfmadd231pd ") (304 "  vfmadd213pd ")
                 (310 "  vaddps ") (311 "  vsubps ") (312 "  vmulps ") (313 "  vdivps ")
@@ -2107,15 +2126,23 @@
                 (329 "  vpaddd ") (330 "  vpsubd ") (331 "  vpmulld ") (332 "  vpandd ")
                 (333 "  vpord ") (334 "  vpxord ") (335 "  vpminsd ") (336 "  vpmaxsd ")
                 (346 "  vpaddq ") (347 "  vpsubq ") (348 "  vpmullq ") (349 "  vpandq ")
-                (350 "  vporq ") (351 "  vpxorq ") (352 "  vpminsq ") (else "  vpmaxsq "))
+                (350 "  vporq ") (351 "  vpxorq ") (352 "  vpminsq ") (353 "  vpmaxsq ")
+                (374 "  vpaddb ") (375 "  vpsubb ") (376 "  vpminub ") (377 "  vpmaxub ") (else "  vpsadbw "))
        (xa-zmm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) (xa-cat3 ", " (xa-zmm-name (nth 3 ins)) "\n")))
-    ((321 322 324 325 358 359)
-     (xa-gas-yyy (case op (321 "  vsubps ") (322 "  vdivps ") (324 "  vminps ") (325 "  vmaxps ") (358 "  vpminsd ") (else "  vpmaxsd ")) (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    ((321 322 324 325 358 359 366 367 368 369 370)
+     (xa-gas-yyy (case op (321 "  vsubps ") (322 "  vdivps ") (324 "  vminps ") (325 "  vmaxps ")
+                   (358 "  vpminsd ") (359 "  vpmaxsd ") (366 "  vpaddb ") (367 "  vpsubb ")
+                   (368 "  vpminub ") (369 "  vpmaxub ") (else "  vpsadbw ")) (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (323 (xa-cat5 "  vsqrtps " (xa-ymm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
     ((337 338 354 355 356 357)
      (xa-cat5 (case op (337 "  vpsrld ") (338 "  vpslld ") (354 "  vpsrlq ") (355 "  vpsllq ") (356 "  vpsraq ") (else "  vpsrad "))
        (xa-zmm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
     (360 (xa-cat5 "  vpsrad " (xa-ymm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+    ((362 363 364 365) (xa-gas-xx (case op (362 "  psubb ") (363 "  pminub ") (364 "  pmaxub ") (else "  psadbw ")) (nth 1 ins) (nth 2 ins)))
+    ((379 380) (xa-cat5 (if (fx= op 379) "  vpcmpeqb k1, " "  vpcmpgtb k1, ") (xa-zmm-name (nth 1 ins)) ", " (xa-zmm-name (nth 2 ins)) "\n"))
+    (381 (xa-cat3 "  vpmovb2m k1, " (xa-zmm-name (nth 1 ins)) "\n"))
+    (382 (xa-cat3 "  vpmovm2b " (xa-zmm-name (nth 1 ins)) ", k1\n"))
+    (383 (xa-cat3 "  kmovq " (xa-reg-name (nth 1 ins)) ", k1\n"))
     (else (xa-x64-mir-unknown-err op))))
 ;; Walks compact pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
 ;; align padding and label addresses, and record per-branch short flags.

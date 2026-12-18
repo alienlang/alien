@@ -1,0 +1,327 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Exhaustive 8-mode regression test for 512-bit EVEX AVX-512BW `%zmm` 64-wide `u8` byte SIMD:
+;;; runtime byte scanners (`bytes-find-byte`, `bytes-find-non-ascii`, `bytes-find-json-special`,
+;;; `bytes-skip-ws`, `bytes-skip-json-ws`, `u8-vec-eq-range`, `u8-vec-sum`) and 64-wide `(vec i8 64)`
+;;; user loop vectorization (maps `add`/`sub`/`and`/`or`/`xor`/`min`/`max`/`clamp`/`sat`/`rng`,
+;;; multi-store SLP with `-64..+65` aliasing sweep, and `sum`/`xor`/`and`/`or`/`min`/`max` reductions).
+
+;; Deterministic byte pattern covering `0x00`, `0x7F`, `0x80`, `0xFE`, `0xFF`, and full `0..255` spread.
+(def- pat-byte ((i i64) (salt i64)) -> i64
+  (let ((k (mod (fx+ i salt) 11)))
+    (cond
+      ((fx= k 0) 0)
+      ((fx= k 1) 1)
+      ((fx= k 2) 127)
+      ((fx= k 3) 128)
+      ((fx= k 4) 129)
+      ((fx= k 5) 254)
+      ((fx= k 6) 255)
+      (t (fxand (fx+ (fx* i 37) (fx* salt 19)) 255)))))
+
+;; Fill `u8-vec` with deterministic unsigned edge bytes (`0..255`).
+(def- fill-u8 ((v !u8-vec) (i i64) (n i64) (salt i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (pat-byte i salt)) (fx+ i 1) n salt)))
+
+;; Build deterministic `u8-vec` of length `n`.
+(def- mk-u8 ((n i64) (salt i64)) -> !u8-vec (fill-u8 (u8-vec-make n 0) 0 n salt))
+
+;; Build a clean ASCII printable `u8-vec` (`'a'..'z'`, safe for JSON/ASCII/non-ws negative tests).
+(def- fill-ascii ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-ascii (u8-vec-set v i (fx+ 97 (mod i 26))) (fx+ i 1) n)))
+
+;; Build a whitespace `u8-vec` cycling through `' '`, `'\t'`, `'\n'`, `'\r'`.
+(def- fill-ws ((v !u8-vec) (i i64) (n i64) (mix i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((k (mod i 4))
+           (b
+             (cond
+               ((fx= mix 0) 32)
+               ((fx= k 0) 32)
+               ((fx= k 1) 9)
+               ((fx= k 2) 10)
+               (t 13))))
+      (fill-ws (u8-vec-set v i b) (fx+ i 1) n mix))))
+
+;; --- 64-wide user `u8-vec` elementwise maps ---
+
+;; Wrapping byte addition: `dst[i] = (a[i] + b[i]) & 255`.
+(def- u8-map-add ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (u8-map-add (u8-vec-set dst i (fxand (fx+ (u8-vec-ref a i) (u8-vec-ref b i)) 255)) a b (fx+ i 1) n)))
+
+;; Wrapping byte subtraction: `dst[i] = (a[i] - b[i]) & 255`.
+(def- u8-map-sub ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (u8-map-sub (u8-vec-set dst i (fxand (fx- (u8-vec-ref a i) (u8-vec-ref b i)) 255)) a b (fx+ i 1) n)))
+
+;; Wrapping byte subtraction with negative scalar: `dst[i] = (a[i] - k) & 255`.
+(def- u8-map-sub-sc ((dst !u8-vec) (a u8-vec) (k i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (u8-map-sub-sc (u8-vec-set dst i (fxand (fx- (u8-vec-ref a i) k) 255)) a k (fx+ i 1) n)))
+
+;; Bitwise byte AND: `dst[i] = a[i] & b[i]`.
+(def- u8-map-and ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-map-and (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Bitwise byte OR: `dst[i] = a[i] | b[i]`.
+(def- u8-map-or ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-map-or (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Bitwise byte XOR: `dst[i] = a[i] ^ b[i]`.
+(def- u8-map-xor ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (u8-map-xor (u8-vec-set dst i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Unsigned byte elementwise minimum: `dst[i] = min_u8(a[i], b[i])`.
+(def- u8-map-umin ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b i)))
+      (u8-map-umin (u8-vec-set dst i (if (fx< x y) x y)) a b (fx+ i 1) n))))
+
+;; Unsigned byte elementwise maximum: `dst[i] = max_u8(a[i], b[i])`.
+(def- u8-map-umax ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b i)))
+      (u8-map-umax (u8-vec-set dst i (if (fx> x y) x y)) a b (fx+ i 1) n))))
+
+;; Unsigned byte clamp tree: `dst[i] = min(max(a[i], lo), hi)` with `lo`/`hi` spanning `0..255`.
+(def- u8-map-clamp ((dst !u8-vec) (a u8-vec) (lo i64) (hi i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let* ((x (u8-vec-ref a i)) (t0 (if (fx> x lo) x lo)) (t1 (if (fx< t0 hi) t0 hi)))
+      (u8-map-clamp (u8-vec-set dst i t1) a lo hi (fx+ i 1) n))))
+
+;; Saturating byte increment (`+5` clamped at `255`): exercises `'u8-sat` at 64-wide.
+(def- u8-map-sat5 ((dst !u8-vec) (a u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (u8-vec-ref a i)))
+      (u8-map-sat5 (u8-vec-set dst i (if (fx< x 251) (fx+ x 5) 255)) a (fx+ i 1) n))))
+
+;; ASCII uppercase conversion (`'a'..'z' -> 'A'..'Z'`): exercises `'u8-rng` at 64-wide.
+(def- u8-map-upper ((dst !u8-vec) (a u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (u8-vec-ref a i)))
+      (u8-map-upper (u8-vec-set dst i (if (and (fx>= x 97) (fx<= x 122)) (fx- x 32) x)) a (fx+ i 1) n))))
+
+;; Two-store `u8-vec` SLP loop (`add` + `xor` and `sub` + `or` across two destinations).
+(def- u8-slp2 ((d0 !u8-vec) (d1 !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> (values u8-vec u8-vec)
+  (if (fx>= i n)
+    (values d0 d1)
+    (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b i)))
+      (u8-slp2 (u8-vec-set d0 i (fxand (fx+ x y) 255)) (u8-vec-set d1 i (fxxor x y)) a b (fx+ i 1) n))))
+
+;; Same-vector offset shift copy `v[i + doff] = (v[i + soff] - 7) & 255` for 64-byte aliasing tests.
+(def- u8-alias-sub ((v !u8-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (u8-alias-sub (u8-vec-set v (fx+ i doff) (fxand (fx- (u8-vec-ref v (fx+ i soff)) 7) 255)) doff soff (fx+ i 1) n)))
+
+;; --- 64-wide user `u8-vec` reductions ---
+
+;; Sum of unsigned bytes (`v.sad` 64/32/16-wide 3-tier).
+(def- u8-red-sum ((a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-red-sum a (fx+ i 1) n (fx+ acc (u8-vec-ref a i)))))
+
+;; Bitwise XOR of unsigned bytes.
+(def- u8-red-xor ((a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-red-xor a (fx+ i 1) n (fxxor acc (u8-vec-ref a i)))))
+
+;; Bitwise AND of unsigned bytes.
+(def- u8-red-and ((a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-red-and a (fx+ i 1) n (fxand acc (u8-vec-ref a i)))))
+
+;; Bitwise OR of unsigned bytes.
+(def- u8-red-or ((a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (u8-red-or a (fx+ i 1) n (fxor acc (u8-vec-ref a i)))))
+
+;; Unsigned byte minimum reduction.
+(def- u8-red-umin ((a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((x (u8-vec-ref a i))) (u8-red-umin a (fx+ i 1) n (if (fx< x acc) x acc)))))
+
+;; Unsigned byte maximum reduction.
+(def- u8-red-umax ((a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((x (u8-vec-ref a i))) (u8-red-umax a (fx+ i 1) n (if (fx> x acc) x acc)))))
+
+;; --- Verification helpers ---
+
+;; Check exact byte-by-byte match of `got` against scalar oracle `f(a[i], b[i])`.
+(def- check-u8-op ((got u8-vec) (a u8-vec) (b u8-vec) (op i64) (k i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((x (u8-vec-ref a i)) (y (u8-vec-ref b i))
+           (exp (cond
+                  ((fx= op 0) (fxand (fx+ x y) 255))
+                  ((fx= op 1) (fxand (fx- x y) 255))
+                  ((fx= op 2) (fxand (fx- x k) 255))
+                  ((fx= op 3) (fxand x y))
+                  ((fx= op 4) (fxor x y))
+                  ((fx= op 5) (fxxor x y))
+                  ((fx= op 6) (if (fx< x y) x y))
+                  ((fx= op 7) (if (fx> x y) x y))
+                  ((fx= op 8) (let ((t0 (if (fx> x 64) x 64))) (if (fx< t0 200) t0 200)))
+                  ((fx= op 9) (if (fx< x 251) (fx+ x 5) 255))
+                  (t (if (and (fx>= x 97) (fx<= x 122)) (fx- x 32) x)))))
+      (if (fx= (u8-vec-ref got i) exp) (check-u8-op got a b op k (fx+ i 1) n) 1))))
+
+;; Scalar reference reductions over `a[0..n)`.
+(def- oracle-reds ((a u8-vec) (i i64) (n i64) (sm i64) (xr i64) (an i64) (orr i64) (mn i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    (fx+ (if (fx= sm (u8-red-sum a 0 n 0)) 0 1)
+         (fx+ (if (fx= sm (u8-vec-sum a)) 0 1)
+              (fx+ (if (fx= xr (u8-red-xor a 0 n 0)) 0 1)
+                   (fx+ (if (fx= an (u8-red-and a 0 n 255)) 0 1)
+                        (fx+ (if (fx= orr (u8-red-or a 0 n 0)) 0 1)
+                             (fx+ (if (fx= mn (u8-red-umin a 0 n 255)) 0 1)
+                                  (if (fx= mx (u8-red-umax a 0 n 0)) 0 1)))))))
+    (let ((x (u8-vec-ref a i)))
+      (oracle-reds a (fx+ i 1) n (fx+ sm x) (fxxor xr x) (fxand an x) (fxor orr x)
+        (if (fx< x mn) x mn) (if (fx> x mx) x mx)))))
+
+;; Verify all user 64-wide maps, SLP, and reductions at length `n`.
+(def- test-user-len ((n i64)) -> i64
+  (let* ((a (mk-u8 n 3)) (b (mk-u8 n 7))
+         (e0 (check-u8-op (u8-map-add (u8-vec-make n 0) a b 0 n) a b 0 0 0 n))
+         (e1 (check-u8-op (u8-map-sub (u8-vec-make n 0) a b 0 n) a b 1 0 0 n))
+         (e2 (check-u8-op (u8-map-sub-sc (u8-vec-make n 0) a -37 0 n) a b 2 -37 0 n))
+         (e3 (check-u8-op (u8-map-and (u8-vec-make n 0) a b 0 n) a b 3 0 0 n))
+         (e4 (check-u8-op (u8-map-or (u8-vec-make n 0) a b 0 n) a b 4 0 0 n))
+         (e5 (check-u8-op (u8-map-xor (u8-vec-make n 0) a b 0 n) a b 5 0 0 n))
+         (e6 (check-u8-op (u8-map-umin (u8-vec-make n 0) a b 0 n) a b 6 0 0 n))
+         (e7 (check-u8-op (u8-map-umax (u8-vec-make n 0) a b 0 n) a b 7 0 0 n))
+         (e8 (check-u8-op (u8-map-clamp (u8-vec-make n 0) a 64 200 0 n) a b 8 0 0 n))
+         (e9 (check-u8-op (u8-map-sat5 (u8-vec-make n 0) a 0 n) a b 9 0 0 n))
+         (e10 (check-u8-op (u8-map-upper (u8-vec-make n 0) a 0 n) a b 10 0 0 n))
+         (er (oracle-reds a 0 n 0 0 255 0 255 0)))
+    (bind (s0 s1) (u8-slp2 (u8-vec-make n 0) (u8-vec-make n 0) a b 0 n)
+      (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))
+           (fx+ (fx+ (fx+ e8 e9) (fx+ e10 er))
+                (fx+ (check-u8-op s0 a b 0 0 0 n) (check-u8-op s1 a b 5 0 0 n)))))))
+
+;; Verify high-bit-only (`0x80..0xFF`) min/max/sum/eq semantics (proves unsigned byte ops).
+(def- fill-hibits ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-hibits (u8-vec-set v i (fx+ 128 (mod (fx* i 13) 128))) (fx+ i 1) n)))
+
+;; Verify same-vector aliasing for offset difference `d` on a 300-byte vector.
+(def- ref-alias-sub ((v !u8-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let ((b (u8-vec-ref v (fx+ i soff))))
+      (ref-alias-sub (u8-vec-set v (fx+ i doff) (fxand (fx- b 7) 255)) doff soff (fx+ i 1) n))))
+
+;; Compare two `u8-vec` values byte by byte.
+(def- u8-eq-all ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) 0)
+    ((fx= (u8-vec-ref a i) (u8-vec-ref b i)) (u8-eq-all a b (fx+ i 1) n))
+    (t 1)))
+
+;; Sweep aliasing offsets across 64-byte boundaries (`-65..-1, 0, +1..+65`).
+(def- test-alias-list ((ds (list i64))) -> i64
+  (if (null ds)
+    0
+    (let* ((d (car ds))
+           (base 80) (doff (if (fx>= d 0) (fx+ base d) base)) (soff (if (fx>= d 0) base (fx- base d)))
+           (n 140)
+           (v1 (u8-alias-sub (mk-u8 300 5) doff soff 0 n))
+           (v2 (ref-alias-sub (mk-u8 300 5) doff soff 0 n)))
+      (fx+ (u8-eq-all v1 v2 0 300) (test-alias-list (cdr ds))))))
+
+;; Convert `u8-vec` `v[0..n)` into a `str` via `strbuf` for byte-scanner tests.
+(def- u8->str-loop ((sb strbuf) (v u8-vec) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+;; Convert `u8-vec` `v` into a `str`.
+(def- u8->str ((v u8-vec)) -> str (u8->str-loop (strbuf-new (len v)) v 0 (len v)))
+
+;; Verify runtime byte scanners at length `n` across needle/special/non-ws/mismatch positions.
+(def- test-scanners-pos ((n i64) (pos i64)) -> i64
+  (let* ((base (fill-ascii (u8-vec-make n 0) 0 n))
+         (s-clean (u8->str base))
+         ;; 1. bytes-find-byte & u8-vec-find (not found + hit at pos + start offset)
+         (e0 (fx+ (if (fx= (bytes-find-byte s-clean 0 90) -1) 0 1)
+                  (if (fx= (u8-vec-find base 90 0) -1) 0 1)))
+         (b-fb (if (fx< pos n) (u8-vec-set (fill-ascii (u8-vec-make n 0) 0 n) pos 90) base))
+         (s-fb (u8->str b-fb))
+         (exp-fb (if (fx< pos n) pos -1))
+         (e1 (fx+ (if (fx= (bytes-find-byte s-fb 0 90) exp-fb) 0 1)
+                  (if (fx= (u8-vec-find b-fb 90 0) exp-fb) 0 1)))
+         (st (if (fx> pos 3) (fx- pos 3) 0))
+         (e2 (if (fx= (bytes-find-byte s-fb st 90) exp-fb) 0 1))
+         ;; 2. bytes-find-non-ascii (clean + 0x80 at pos)
+         (e3 (if (fx= (bytes-find-non-ascii s-clean 0) n) 0 1))
+         (s-na (u8->str (if (fx< pos n) (u8-vec-set (fill-ascii (u8-vec-make n 0) 0 n) pos 128) base)))
+         (exp-na (if (fx< pos n) pos n))
+         (e4 (if (fx= (bytes-find-non-ascii s-na 0) exp-na) 0 1))
+         ;; 3. bytes-find-json-special (clean + '"' + '\\' + 0x01 + 0x80 at pos)
+         (e5 (if (fx= (bytes-find-json-special s-clean 0 n) n) 0 1))
+         (s-jq (u8->str (if (fx< pos n) (u8-vec-set (fill-ascii (u8-vec-make n 0) 0 n) pos 34) base)))
+         (s-jb (u8->str (if (fx< pos n) (u8-vec-set (fill-ascii (u8-vec-make n 0) 0 n) pos 92) base)))
+         (s-jc (u8->str (if (fx< pos n) (u8-vec-set (fill-ascii (u8-vec-make n 0) 0 n) pos 1) base)))
+         (s-jh (u8->str (if (fx< pos n) (u8-vec-set (fill-ascii (u8-vec-make n 0) 0 n) pos 195) base)))
+         (e6 (fx+ (if (fx= (bytes-find-json-special s-jq 0 n) exp-na) 0 1)
+                  (fx+ (if (fx= (bytes-find-json-special s-jb 0 n) exp-na) 0 1)
+                       (fx+ (if (fx= (bytes-find-json-special s-jc 0 n) exp-na) 0 1)
+                            (if (fx= (bytes-find-json-special s-jh 0 n) exp-na) 0 1)))))
+         ;; 4. bytes-skip-ws & bytes-skip-json-ws (pure spaces + mixed ws, stop at pos)
+         (s-ws0 (u8->str (fill-ws (u8-vec-make n 0) 0 n 0)))
+         (s-ws1 (u8->str (if (fx< pos n) (u8-vec-set (fill-ws (u8-vec-make n 0) 0 n 1) pos 123) (fill-ws (u8-vec-make n 0) 0 n 1))))
+         (e7 (fx+ (if (fx= (bytes-skip-ws s-ws0 0) n) 0 1)
+                  (fx+ (if (fx= (bytes-skip-json-ws s-ws0 0 n) n) 0 1)
+                       (fx+ (if (fx= (bytes-skip-ws s-ws1 0) exp-na) 0 1)
+                            (if (fx= (bytes-skip-json-ws s-ws1 0 n) exp-na) 0 1)))))
+         ;; 5. u8-vec-eq-range (equal + mismatch at pos + misaligned offsets)
+         (eqa (mk-u8 n 11))
+         (eqb (mk-u8 n 11))
+         (eqc (if (fx< pos n) (u8-vec-set (mk-u8 n 11) pos (fxxor (u8-vec-ref eqa pos) 1)) eqb))
+         (e8
+           (fx+ (if (u8-vec-eq-range eqa 0 eqb 0 n) 0 1)
+             (if (and (fx< pos n) (u8-vec-eq-range eqa 0 eqc 0 n))
+               1
+               0))))
+    (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 (fx+ e7 e8))))))
+
+;; Run scanner tests over all critical boundary positions for length `n`.
+(def- test-scanners-len ((n i64) (ps (list i64))) -> i64
+  (if (null ps) 0 (fx+ (test-scanners-pos n (car ps)) (test-scanners-len n (cdr ps)))))
+
+;; Test `u8-vec-eq-range` across misaligned start offsets `0..63`.
+(def- test-eq-misalign ((a u8-vec) (b u8-vec) (off i64) (lim i64)) -> i64
+  (if (fx>= off lim)
+    0
+    (let* ((ln (fx- 400 off))
+           (ok1 (if (u8-vec-eq-range a off b off ln) 0 1))
+           (ok2 (if (u8-vec-eq-range a off b (fx+ off 1) (fx- ln 1)) 1 0)))
+      (fx+ (fx+ ok1 ok2) (test-eq-misalign a b (fx+ off 1) lim)))))
+
+;; Sweep lengths for both user vectorization and runtime byte scanners.
+(def- sweep-lens ((ns (list i64))) -> i64
+  (if (null ns)
+    0
+    (let ((n (car ns)))
+      (fx+ (fx+ (test-user-len n)
+                (test-scanners-len n (list 0 1 15 16 17 31 32 63 64 65 127 128 192 255 256 (if (fx> n 0) (fx- n 1) 0) n)))
+           (sweep-lens (cdr ns))))))
+
+;; Main entry: prints `0` iff all 64-wide AVX-512BW byte SIMD tests pass identically.
+(def main () -> i64 (!io)
+  (let* ((lens (list 0 1 15 16 17 31 32 33 63 64 65 127 128 129 191 192 193 255 256 257 319 320 321 511 512 513 1025))
+         (e-sweep (sweep-lens lens))
+         (e-alias (test-alias-list (list -65 -64 -63 -33 -32 -16 -1 0 1 16 32 33 63 64 65)))
+         (hi (fill-hibits (u8-vec-make 321 0) 0 321))
+         (e-hi (oracle-reds hi 0 321 0 0 255 0 255 0))
+         (ea (mk-u8 464 17)) (eb (mk-u8 464 17))
+         (e-eqm (test-eq-misalign ea eb 0 64))
+         (tot (fx+ (fx+ e-sweep e-alias) (fx+ e-hi e-eqm))))
+    (print (if (fx= tot 0) "PASS x64_avx512bw_zmm_u8" (cat "FAIL errs=" (str tot))))
+    tot))

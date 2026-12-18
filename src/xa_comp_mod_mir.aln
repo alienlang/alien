@@ -1319,10 +1319,11 @@
        (xa-rt-data-q "rt_vdso_clock_fn" 0) (xa-rt-data-q "rt_bss_str_cache" 0)))
 
 ;; Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
-;; enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+VL, and `ALIEN_NO_AVX512=1` is absent.
+;; enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+BW+VL (`0xC003` after `>> 16`), and
+;; `ALIEN_NO_AVX512=1` is absent.
 (def- xa-rt-detect-avx512-onto (acc)
   (xa-append-fast
-    '((21) (0 ".Lm4b_a512_dn") (17 "rt_has_avx512vl_dq" 0) (4 0 1) (0 ".Lm4b_a512_ok") (21) (19 3) (0 ".Lm4b_a512_pop") (21) (6 "e" ".Lm4b_a512_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_avx512") (11 8 8) (6 "e" ".Lm4b_a512_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_a512_lp") (6 "e" ".Lm4b_a512_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "ne" ".Lm4b_a512_pop") (10 3 32771) (31 3 32771) (35 3 16) (103) (27 1 1) (4 0 7) (6 "ne" ".Lm4b_a512_pop") (10 0 230) (31 0 230) (104) (27 1 1) (18 3) (6 "e" ".Lm4b_a512_dn") (10 0 0) (16 0 "rt_has_avx2_fma") (0 "m4b_detect_avx512vl_dq"))
+    '((21) (0 ".Lm4b_a512_dn") (17 "rt_has_avx512vl_dq" 0) (4 0 1) (0 ".Lm4b_a512_ok") (21) (19 3) (0 ".Lm4b_a512_pop") (21) (6 "e" ".Lm4b_a512_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_avx512") (11 8 8) (6 "e" ".Lm4b_a512_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_a512_lp") (6 "e" ".Lm4b_a512_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "ne" ".Lm4b_a512_pop") (10 3 49155) (31 3 49155) (35 3 16) (103) (27 1 1) (4 0 7) (6 "ne" ".Lm4b_a512_pop") (10 0 230) (31 0 230) (104) (27 1 1) (18 3) (6 "e" ".Lm4b_a512_dn") (10 0 0) (16 0 "rt_has_avx2_fma") (0 "m4b_detect_avx512vl_dq"))
     acc))
 
 ;; Emit optional startup feature-detector calls encoded in `det-m` (bit 0 = SSE4.1, bit 1 = AVX-512VL+DQ; `t` -> 3).
