@@ -9,11 +9,11 @@
           jws? skip-jws str-to-num dom-class-has? class-tok-valid? class-update dom-node-matches-sel? listener-key total-listeners-go
           jarr-slice-go jarr-to-list jarr-join-go jarr-index-of-go array-mutator? array-mutate
           toks-src skip-expr parse-params arrow-paren? incdec-at? skip-semi match-close strip-markup elem-attr-key vm-global? body-end skip-block try-shape-err for-header-scan for-clause-ok?
-          skip-optional-tail handler-call-source query-dom-keys restore-bindings bind-args join-displays list-wrap
+          skip-optional-tail handler-call-source query-dom-keys restore-bindings bind-args params-work join-displays list-wrap
           member-dot? member-args function-end
           fg-dig? fg-ws? fg-skip-ws fg-trim js-skip-ws num-prefix radix-literal int-prefix int-prefix-radix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
           template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid?
-          StringResult Text Texts Count Flag ScanFlag Oversize string-method number-method relative-index bounded-index)
+          StringResult Text Texts Count Flag ScanFlag Oversize string-method relative-index bounded-index)
 
   ;; True when x is finite with magnitude below 2^53, so `(int x)` (truncating toward zero) is exact and cannot raise:
   ;; f64->int refuses NaN, infinities and values past the 64-bit range, which a 20-digit literal or 1e300 * 10 reach.
@@ -202,9 +202,16 @@
       (scan-u-brace s (fx+ i 1) n 0 nil)
       (let ((u (hex4 s i n 0 0))) (if (fx< u 0) (cons -1 -1) (cons u (fx+ i 4))))))
 
-  ;; Decode `\u...` combining an immediately following `\u...` low surrogate into an astral code point.
+  ;; Skip zero or more `\<LineTerminatorSequence>` continuations starting at i.
+  (def- skip-line-conts ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 92))
+      (let ((lt (line-term-len s (fx+ i 1) n)))
+        (if (fx> lt 0) (skip-line-conts s (fx+ i (fx+ 1 lt)) n) i))
+      i))
+
+  ;; Decode `\u...` combining an immediately following `\u...` low surrogate (across any LineContinuations) into an astral code point.
   (def- decode-u-pair ((s str) (i i64) (n i64)) -> (pair i64 i64)
-    (let* ((p1 (decode-u-esc s i n)) (hi (car p1)) (j (cdr p1)))
+    (let* ((p1 (decode-u-esc s i n)) (hi (car p1)) (j (skip-line-conts s (cdr p1) n)))
       (if (and (fx>= hi 55296) (fx<= hi 56319) (fx< (fx+ j 1) n)
                (fx= (byte s j) 92) (fx= (byte s (fx+ j 1)) 117))
         (let* ((p2 (decode-u-esc s (fx+ j 2) n)) (lo (car p2)))
@@ -233,24 +240,28 @@
           (if (or (fx= e (fx+ i 2)) (and (fx< e n) (or (jalpha? (byte s e)) (jdigit? (byte s e))))) -1 e))
         (let* ((ie (digits-end s i n))
                (lead0? (and (fx= b0 48) (fx> ie (fx+ i 1))))
-               (loct? (and lead0? (all-octal? s i ie)))
-               (dot? (and (fx< ie n) (fx= (byte s ie) 46)))
-               (fe (if dot? (digits-end s (fx+ ie 1) n) ie))
-               (exp? (and (fx< fe n) (or (fx= (byte s fe) 101) (fx= (byte s fe) 69))))
-               (es
-                 (cond
-                   ((and exp? (fx< (fx+ fe 1) n) (or (fx= (byte s (fx+ fe 1)) 43) (fx= (byte s (fx+ fe 1)) 45)))
-                    (fx+ fe 2))
-                   (exp? (fx+ fe 1))
-                   (t fe)))
-               (ee (if exp? (digits-end s es n) fe))
-               (end (if exp? ee fe)))
-          (cond
-            ((and loct? (or dot? exp?)) -1)
-            ((and exp? (fx= ee es)) -1)
-            ((and (fx< end n) (or (jalpha? (byte s end)) (jdigit? (byte s end)))) -1)
-            ((and dot? (fx< end n) (fx= (byte s end) 46) (fx< (fx+ end 1) n) (jdigit? (byte s (fx+ end 1)))) -1)
-            (t end))))))
+               (loct? (and lead0? (all-octal? s i ie))))
+          (if loct?
+            (cond
+              ((and (fx< ie n) (or (jalpha? (byte s ie)) (jdigit? (byte s ie)))) -1)
+              ((and (fx< ie n) (fx= (byte s ie) 46) (fx< (fx+ ie 1) n) (jdigit? (byte s (fx+ ie 1)))) -1)
+              (t ie))
+            (let* ((dot? (and (fx< ie n) (fx= (byte s ie) 46)))
+                   (fe (if dot? (digits-end s (fx+ ie 1) n) ie))
+                   (exp? (and (fx< fe n) (or (fx= (byte s fe) 101) (fx= (byte s fe) 69))))
+                   (es
+                     (cond
+                       ((and exp? (fx< (fx+ fe 1) n) (or (fx= (byte s (fx+ fe 1)) 43) (fx= (byte s (fx+ fe 1)) 45)))
+                        (fx+ fe 2))
+                       (exp? (fx+ fe 1))
+                       (t fe)))
+                   (ee (if exp? (digits-end s es n) fe))
+                   (end (if exp? ee fe)))
+              (cond
+                ((and exp? (fx= ee es)) -1)
+                ((and (fx< end n) (or (jalpha? (byte s end)) (jdigit? (byte s end)))) -1)
+                ((and dot? (fx< end n) (fx= (byte s end) 46) (fx< (fx+ end 1) n) (jdigit? (byte s (fx+ end 1)))) -1)
+                (t end))))))))
 
   ;; Find the closing quote, skipping escaped bytes (including CRLF/LS/PS continuations) and rejecting raw LF/CR.
   (def- scan-str-end ((s str) (i i64) (n i64) (q i64)) -> i64
@@ -439,7 +450,9 @@
                (lex-loop s (+ end 1) n (+ cnt 1) max-toks (cons (make-jtok "str" sv nl) acc) nil))))))
       ((jalpha? (byte s i))
        (let ((end (scan-ident s i n)))
-         (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "id" (sub s i end) nl) acc) nil)))
+         (if (fx> (fx- end i) 4096)
+           (res/Err "SyntaxError: JS identifier exceeds 4096 bytes")
+           (lex-loop s end n (+ cnt 1) max-toks (cons (make-jtok "id" (sub s i end) nl) acc) nil))))
       ((or (jdigit? (byte s i)) (and (= (byte s i) 46) (< (+ i 1) n) (jdigit? (byte s (+ i 1)))))
        (let ((end (scan-num-strict s i n)))
          (if (< end 0)
@@ -805,6 +818,10 @@
     (if (null keys) cur
       (let ((k (car keys)))
         (restore-bindings (cdr keys) old (if (has old k) (put cur k (get old k)) (del cur k))))))
+
+  ;; Fuel work to bind and restore a function's declared parameter names (1 + key-bytes/16 per parameter).
+  (def params-work ((ps (list str)) (acc i64)) -> i64
+    (if (null ps) acc (params-work (cdr ps) (fx+ acc (fx+ 1 (fxshr (len (car ps)) 4))))))
 
   ;; Format console arguments in order without repeatedly copying the accumulated prefix.
   (def (join-displays Elem) ((display (fn (Elem) str)) (xs (vec Elem)) (i i64) (sb !strbuf)) -> str
@@ -1245,27 +1262,8 @@
            (cond ((or (= (len p) 0) (null x0) (not (f64= x0 x0)) (f64< x0 (f64 (+ n 1)))) (Text s))
                  ((not (f64< x0 65537.0)) (Oversize))
                  (t (Text (js-pad s (int x0) p (equal m "padStart")))))))
-        ((equal m "concat")
-         (let ((b (if missing0 "" a0)))
-           (cond ((= (len b) 0) (Text s))
-                 ((> (+ n (len b)) 65536) (Oversize))
-                 (t (Text (cat s b))))))
         ((equal m "toString") (Text s))
         (t nil))))
-
-  ;; Format a Number receiver using the same decimal formatting as display conversion.
-  (def number-method ((x f64) (m str) (arg (? f64))) -> (? str)
-    (cond
-      ((equal m "toString") (js-num-to-str x))
-      ((equal m "toFixed")
-       (let* ((d (bounded-index arg 0 0 20)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (sc (f64* ax (pow-go 10.0 d 1.0))))
-         (if (not (f64< sc 9.0e15)) (js-num-to-str x)
-           (let* ((k (int (nat-floor (f64+ sc 0.5)))) (ds (str k))
-                  (ds2 (if (<= (len ds) d) (cat (rep-str "0" (- (+ d 1) (len ds))) ds) ds))
-                  (end (- (len ds2) d)) (ip (sub ds2 0 end))
-                  (body (if (= d 0) ip (cat ip "." (sub ds2 end (len ds2))))))
-             (if (and (f64< x 0.0) (> k 0)) (cat "-" body) body)))))
-      (t nil)))
 
   ;; Recognize the array methods whose returned copy must also replace a named receiver.
   (def array-mutator? ((m str)) -> bool (or (equal m "push") (equal m "pop") (equal m "reverse")))
