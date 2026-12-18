@@ -2517,10 +2517,14 @@
          (xa-gtyp-size-n (cons (nth 2 t0) rem) subst (+ n 1) lim))
         (t (xa-gtyp-size-n rem subst (+ n 1) lim))))))
 
-;; Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim, raw-signature index,
-;; `" ?strict_tc"`, precomputed monomorphic signature index, pre-normalized `ft2` index, `" ?has-user-std"`, and `" ?has-struct-data"`.
+;; Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf (downgraded to `'slow` when `" ?gtyp_no_fast"` is set
+;; on `st0`, with minimal happy-path cost of one flag lookup per return-inference state), skolem map, wlim,
+;; raw-signature index, `" ?strict_tc"`, precomputed monomorphic signature index, pre-normalized `ft2` index,
+;; `" ?has-user-std"`, and `" ?has-struct-data"`.
 (def xa-gtyp-make-state (fn funs ft2 st0 mset grtbl isinf sktmap wlim)
-  (vec fn funs ft2 st0 mset grtbl isinf sktmap wlim (xa-sb-get-val " ?gfn-index" st0)
+  (vec fn funs ft2 st0 mset grtbl
+    (if (and isinf (not (null st0)) (xa-sb-has-p " ?gtyp_no_fast" st0)) 'slow isinf)
+    sktmap wlim (xa-sb-get-val " ?gfn-index" st0)
     (and (not (null st0)) (not (null (xa-sb-get-val " ?strict_tc" st0))))
     (xa-sb-get-val " ?gfn-mono" st0)
     (xa-sb-get-val " ?ft2-norm" st0)

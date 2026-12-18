@@ -206,14 +206,19 @@
 (def xa-o2-precheck-applies-p (mod)
   (not (or (xa-cmod-no-typecheck-p mod) (xa-typ-table-empty-p (xa-cmod-typtbl mod)))))
 
-;; Run a deferred frontend type check: `(o2pre mod mres)` (the `-O2` declared-type precheck) or `(gtyp names funs tops
-;; ft2 st0 msets wlim)` (the generic checker over the pre-strip bodies). Both only validate, raising on a type error, so
-;; this returns `t`.
+;; Run a deferred frontend type check: `(o2pre mod mres)` (the `-O2` declared-type precheck), `(gtyp-pair names
+;; d-clos dead d-ext funs tops ft2 st0 msets wlim)` (shared-index generic check over independent kept and dead
+;; closures), or `(gtyp names funs tops ft2 st0 msets wlim)` (generic check over all `names`). All forms only validate,
+;; raising on a type error, so this returns `t`.
 (def xa-air-run-deferred-chk (chk)
   (cond
     ((null chk) t)
     ((eq (car chk) 'o2pre)
      (let ((_m (xa-o2-precheck-types-with (nth 1 chk) (nth 2 chk))))
+       t))
+    ((eq (car chk) 'gtyp-pair)
+     (let ((_g (xa-gtyp-check-mod-lim-pair (nth 1 chk) (nth 1 chk) (nth 2 chk) (nth 3 chk) (nth 4 chk) (nth 5 chk)
+                 (nth 6 chk) (nth 7 chk) (nth 8 chk) (nth 9 chk) (nth 10 chk))))
        t))
     (t
      (let ((_g (xa-gtyp-check-mod-lim (nth 1 chk) (nth 2 chk) (nth 3 chk) (nth 4 chk) (nth 5 chk) (nth 6 chk) (nth 7 chk))))
@@ -281,7 +286,7 @@
 
 ;; Scan instructions `i..n-1` of one AIR block: nil on a `call.ext`/`call.ext.raw` (an FFI call the JIT cannot link),
 ;; else `need` extended with the name of every `call.rt` runtime target.
-(def xa-jit-aln-scan-insts (insts i n need)
+(def- xa-jit-aln-scan-insts (insts i n need)
   (if (fx>= i n)
     need
     (let* ((ins (xa-air-v-inst-at insts i))
@@ -344,7 +349,7 @@
 ;; True when every quoted datum on `stk` (normalized as `xa-cmod-add-quote` receives it) builds at JIT init without
 ;; error: the atoms `xa-init-build-qval` accepts, proper `__xa_vec_lit` element lists, list spines and map literals
 ;; whose entries are conses. Anything else is reported unsafe.
-(def xa-jit-aln-qv-ok-p (stk)
+(def- xa-jit-aln-qv-ok-p (stk)
   (if (null stk)
     t
     (let ((qv (car stk))
@@ -387,7 +392,7 @@
 ;; True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
 ;; an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
 ;; reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
-(def xa-jit-aln-whole-p (hmod symalist)
+(def- xa-jit-aln-whole-p (hmod symalist)
   (let ((need (xa-jit-aln-scan-fns (xa-air-mod-funcs hmod) (map))))
     (cond
       ((null need) t)
@@ -401,7 +406,7 @@
 ;; backend's whole-program JIT front end and the canonical demand compile run instead, outside the trap, so every
 ;; error (and which error wins) is exactly the canonical one. User macros are pure (sandboxed expanders), so the
 ;; fallback may expand them again.
-(def xa-jit-aln-compile-x64 (forms symalist jitvbase entry) (!jit !io !try)
+(def- xa-jit-aln-compile-x64 (forms symalist jitvbase entry) (!jit !io !try)
   (let* ((upm (xa-expand-user-macros-pm forms nil nil))
          (uforms (car upm))
          (pm (cdr upm))
@@ -416,7 +421,7 @@
 ;; (`xa-air-opt-hl-fns`, `xa-be-x64-jit-compile-irs`). A parallel map nested in a pool task runs inline, so a module
 ;; this large compiles on the calling thread after the overlapped checks rather than inside one of their tasks (the
 ;; checks themselves, and the diagnostics lowering, are single-threaded).
-(def xa-jit-aln-par-min () 24)
+(def- xa-jit-aln-par-min () 24)
 
 ;; W^X JIT entry the runtime looks up by name: compile user forms into a relocatable code/data payload at `jitvbase`
 ;; with the AIR backend matching the host runtime's architecture marker; raises when the host carries no marker.
@@ -569,7 +574,7 @@
         (xa-jit-ext-bind (cdr c) need lmask (if (has need nm) (put tbl nm (cdr ent)) tbl))))))
 
 ;; The external table of a unit needing the host symbols in `need` (empty when it needs none).
-(def xa-jit-ext-table (symalist need)
+(def- xa-jit-ext-table (symalist need)
   (if (fx= (map-len need) 0)
     (map)
     (xa-jit-ext-bind symalist need (xa-jit-sym-len-mask (map-keys need) 0) (map))))
@@ -579,7 +584,7 @@
 ;; code and far veneers follow it). The table holds only the externals the unit references (per call, nothing shared
 ;; or stale across threads or units) and doubles as the assembler seed, so the package is byte-identical to the
 ;; backend entry's (`xa-compile-air-x64-to-jit`).
-(def xa-jit-x64-emit (u-irs init-ir top-irs udata symalist jitvbase)
+(def- xa-jit-x64-emit (u-irs init-ir top-irs udata symalist jitvbase)
   (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
          (init-n (xa-norm-insts init-ir))
          (top-n (xa-be-x64-jit-norm-irs top-irs nil))
@@ -607,7 +612,7 @@
 ;; `xa-be-x64-compile-jit-from-cmod` (keep the two in step) linked by `xa-jit-x64-emit`: lowers a prepared cmod through
 ;; AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for sandboxes) to x86-64 and links a W^X
 ;; JIT package; the top-level function and its lifted lambdas are split past `xa_init_program` like the AOT layout.
-(def xa-jit-x64-from-cmod (cmod0 symalist jitvbase)
+(def- xa-jit-x64-from-cmod (cmod0 symalist jitvbase)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
@@ -644,7 +649,7 @@
 ;; the stdlib embedded it runs unchanged (`rchk` nil). Otherwise the passes of `xa-prep-forms-opts` run (keep the two
 ;; in step) without its final reserved-name check, which parses the embedded stdlib; `rchk` (`(uforms . forms)`)
 ;; hands that check to the overlapped wave, where `xa-jit-aln-chk-prep` reruns the canonical prelude.
-(def xa-jit-aln-prep-fast (uforms embed pm)
+(def- xa-jit-aln-prep-fast (uforms embed pm)
   (if embed
     (cons (xa-mod-localize-gen-privs (xa-prep-forms-with uforms t) pm) nil)
     (let* ((flags (xa-fe-scan-forms-opts uforms nil))
@@ -666,7 +671,7 @@
 ;; Deferred half of `xa-jit-aln-prep-fast` (nil: nothing pending): the canonical `xa-prep-forms-with`, reserved-name
 ;; check included, must reproduce the fast prelude's forms. A reserved name, or any drift between the two preludes,
 ;; raises and sends the compile down the canonical order; returns t.
-(def xa-jit-aln-chk-prep (rchk)
+(def- xa-jit-aln-chk-prep (rchk)
   (cond
     ((null rchk) t)
     ((equal (xa-mod-localize-gen-privs (xa-prep-forms-with (nth 0 rchk) nil) (nth 2 rchk)) (nth 1 rchk)) t)
@@ -677,7 +682,7 @@
 ;; runs. A unit with FFI declarations, or whose lowered module `xa-jit-aln-whole-p` flags (codegen, link or init
 ;; failures the shaken compile would skip), takes the whole-program compile; otherwise only the functions that `entry`
 ;; and the top-level forms reach are lowered for codegen, optimized, register-allocated and JIT-compiled.
-(def xa-jit-aln-canon (full uforms symalist jitvbase entry)
+(def- xa-jit-aln-canon (full uforms symalist jitvbase entry)
   (let ((kept (xa-jit-aln-demand-shake full uforms entry)))
     (cond
       ((fx= (xa-list-len (xa-cmod-xcmfunord kept)) (xa-list-len (xa-cmod-xcmfunord full)))
@@ -689,7 +694,7 @@
 ;; Diagnostics half of a demand compile: lower the whole checked module with the whole-program compile's AIR lowering
 ;; call (raising the same lowering diagnostics) and report `whole` when `xa-jit-aln-whole-p` finds a codegen, link or
 ;; init failure the shaken compile would skip, else `kept`.
-(def xa-jit-aln-diag (full symalist)
+(def- xa-jit-aln-diag (full symalist)
   (let* ((lr (xa-air-l-lower-mod-cmod-opts full (xa-air-pick-top-fn (xa-cmod-xcmfuns full) 0) (list "jit" t nil)))
          (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
     (if (xa-jit-aln-whole-p hmod symalist) 'whole 'kept)))
@@ -698,7 +703,7 @@
 ;; `xa-air-l-lower-mod-cmod-opts` lowers them (the module's resolved signatures `fn-sigs`, FFI callback table `cbt`
 ;; and options, fresh lowering state) and raising its first lowering error: the slice's `call.rt` target set (nil on
 ;; an FFI call) consed with whether every data item it produced builds at JIT init.
-(def xa-jit-aln-diag-chunk (defs fn-sigs cbt pure-clo top-fn)
+(def- xa-jit-aln-diag-chunk (defs fn-sigs cbt pure-clo top-fn)
   (if (null defs)
     (cons (map) t)
     (let* ((st0 (xa-air-l-mk-st fn-sigs cbt nil 0))

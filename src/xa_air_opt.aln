@@ -161,11 +161,11 @@
     (xa-air-opt-fmap-empty) m1))
 
 ;; Walk two persistent update logs down to their lowest common ancestor (bounded step cap), collecting `l2` keys in a
-;; plain list to avoid HAMT allocations on ancestor or tiny-delta joins.
-(def xa-air-opt-lca-walk (l1 (d1 i64) l2 (d2 i64) (k1s xa-air-opt-str-list) (k2s xa-air-opt-str-list) (steps i64)) -> list
+;; plain list to avoid HAMT allocations on ancestor or tiny-delta joins; returns `#(ok blog bd k1s k2s)`.
+(def xa-air-opt-lca-walk (l1 (d1 i64) l2 (d2 i64) (k1s xa-air-opt-str-list) (k2s xa-air-opt-str-list) (steps i64)) -> vec
   (cond
-    ((eq l1 l2) (list t l1 d1 k1s k2s))
-    ((fx>= steps 512) (list nil nil 0 nil nil))
+    ((eq l1 l2) (vec t l1 d1 k1s k2s))
+    ((fx>= steps 512) (vec nil nil 0 nil nil))
     ((fx> d1 d2)
      (xa-air-opt-lca-walk (vec-ref l1 2) (fx- d1 1) l2 d2
        (cons (vec-ref l1 0) k1s) k2s (fx+ steps 1)))
@@ -233,11 +233,8 @@
           (if (eq m1 m2)
             fm1
             (let ((lca (xa-air-opt-lca-walk (vec-ref fm1 1) d1 (vec-ref fm2 1) d2 nil nil 0)))
-              (if (nth 0 lca)
-                (let* ((blog (nth 1 lca))
-                       (bd (nth 2 lca))
-                       (k1s (nth 3 lca))
-                       (k2s (nth 4 lca)))
+              (if (vec-ref lca 0)
+                (let* ((blog (vec-ref lca 1)) (bd (vec-ref lca 2)) (k1s (vec-ref lca 3)) (k2s (vec-ref lca 4)))
                   (cond
                     ((and (null k1s) (eq blog (vec-ref fm1 1))) fm1)
                     ((and (null k2s) (eq blog (vec-ref fm2 1))) fm2)
@@ -325,11 +322,8 @@
           (if (eq m1 m2)
             pm1
             (let ((lca (xa-air-opt-lca-walk (vec-ref pm1 1) d1 (vec-ref pm2 1) d2 nil nil 0)))
-              (if (nth 0 lca)
-                (let* ((blog (nth 1 lca))
-                       (bd (nth 2 lca))
-                       (k1s (nth 3 lca))
-                       (k2s (nth 4 lca)))
+              (if (vec-ref lca 0)
+                (let* ((blog (vec-ref lca 1)) (bd (vec-ref lca 2)) (k1s (vec-ref lca 3)) (k2s (vec-ref lca 4)))
                   (cond
                     ((and (null k1s) (eq blog (vec-ref pm1 1))) pm1)
                     ((and (null k2s) (eq blog (vec-ref pm2 1))) pm2)
@@ -391,16 +385,21 @@
            (if (eq r0 (nth 2 opnd)) opnd (list 'sw-arm (nth 1 opnd) r0))))
         (t opnd)))))
 
-;; Reuses unchanged operands, copying the prefix only at the first replacement.
+;; Reuses unchanged operands, copying the prefix only at the first replacement (inlines common `'var` miss fast-path).
 (def- xa-air-opt-subst-ops-if-changed (ops orig subst)
-  (if (null ops)
-    orig
-    (let* ((op (car ops))
-           (next (xa-air-opt-subst-op op subst)))
-      (if (eq op next)
-        (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
-        (xa-air-opt-subst-ops (cdr ops) subst
-          (cons next (xa-x64-compact-tc-prefix orig ops nil)))))))
+  (if (null ops) orig
+    (let ((op (car ops)))
+      (cond
+        ((not (pairp op)) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))
+        ((eq (car op) 'var)
+         (let ((rep (get subst (cadr op))))
+           (if (null rep) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+             (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
+        ((or (eq (car op) 'blk-ref) (eq (car op) 'sw-arm))
+         (let ((next (xa-air-opt-subst-op op subst)))
+           (if (eq op next) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+             (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
+        (t (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))))))
 
 ;; Applies operand substitution across an instruction or terminator operand list in order.
 (def xa-air-opt-subst-ops (ops subst acc)
@@ -807,7 +806,7 @@
            (tag (if (pairp a) (car a) nil)))
       (cond
         ((eq tag 'blk-ref)
-         (let ((bid (get blkidx (nth 1 a))))
+         (let ((bid (get blkidx (cadr a))))
            (cond
              ((null bid) (xa-air-opt-blk-succs-2 (cdr args) blkidx s1 s2))
              ((null s1) (xa-air-opt-blk-succs-2 (cdr args) blkidx bid nil))
@@ -820,7 +819,11 @@
 
 ;; Collects a block's deduplicated successor IDs from its terminator and (only when scan-insts-p) h.catch.enter ops.
 (def xa-air-opt-blk-succs-opt (blk blkidx scan-insts-p)
-  (let* ((term (if scan-insts-p nil (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk))))
+  (let* ((term
+           (cond
+             (scan-insts-p nil)
+             ((vecp blk) (vec-ref blk 5))
+             (t (xa-air-blk-term blk))))
          (fast (if (or scan-insts-p (null blkidx) (null term))
                  'slow
                  (xa-air-opt-blk-succs-2 (if (vecp term) (vec-ref term 2) (xa-air-term-args term)) blkidx nil nil))))

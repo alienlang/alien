@@ -262,7 +262,8 @@
     (let* ((m (vec-ref av 0)) (ks (map-keys m)))
       (if (xa-air-opt-gvn-store-all-p ks valtbl) av
         (let ((pm (xa-air-opt-gvn-store-rebuild ks m valtbl (xa-air-opt-pmap-empty))))
-          (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) (xa-air-opt-gvn-av-safe av)))))
+          (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) (xa-air-opt-gvn-av-safe av)
+            (or (fx<= (vec-len av) 4) (vec-ref av 4))))))
     (xa-air-opt-gvn-filter-pure av)))
 
 ;;; ============================================================================

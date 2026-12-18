@@ -653,12 +653,12 @@
      t)
     (t (xa-be-x64-dss-any-dead-p (cdr xs) gc-floor safe-slot-min used-m))))
 
-;; Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
-(def- xa-be-x64-nts-kill-ov (ks d w sm)
-  (if (null ks) sm
-    (let ((off (car ks)))
-      (xa-be-x64-nts-kill-ov (cdr ks) d w
-        (if (and (fx< d (fx+ off 8)) (fx< off (fx+ d w))) (del sm off) sm)))))
+;; Drop every 8-byte-aligned key `off` of `sm` whose `[off, off+8)` overlaps `[d, d+w)`
+;; (O(1) fast-path for aligned 8B, zero `map-keys`).
+(def- xa-be-x64-nts-kill-ov (d w sm)
+  (if (and (fx= w 8) (fx= (fxand d 7) 0))
+    (if (has sm d) (del sm d) sm)
+    (map-fold (lambda (acc off _v) (if (and (fx< d (fx+ off 8)) (fx< off (fx+ d w))) (del acc off) acc)) sm sm)))
 
 ;; Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
 ;; escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
@@ -674,43 +674,45 @@
         ((3 142)
          (if (fx= (nth 1 ins) 5)
            (let ((d (nth 2 ins)))
-             (if (and (fx= (fxand d 7) 0) (has safe-m d))
-               (xa-be-x64-nts-scan r1 gc-floor safe-m (put wr-m d t))
-               (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) d 8 safe-m) wr-m)))
+             (if (fx= (fxand d 7) 0)
+               (xa-be-x64-nts-scan r1 gc-floor safe-m (if (has safe-m d) (put wr-m d t) wr-m))
+               (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov d 8 safe-m) wr-m)))
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((2 388)
          (if (fx= (nth 2 ins) 5)
            (let ((d (nth 3 ins)))
              (cond
                ((not (fx= (fxand d 7) 0))
-                (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) d 8 safe-m) wr-m))
+                (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov d 8 safe-m) wr-m))
                ((and (has safe-m d) (not (has wr-m d)))
                 (xa-be-x64-nts-scan r1 gc-floor (del safe-m d) wr-m))
                (t (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m))))
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((38 95 114 135 143 245 261)
          (if (fx= (nth 2 ins) 5)
-           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 3 ins) 8 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (nth 3 ins) 8 safe-m) wr-m)
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((39 96 115 136 144)
          (if (fx= (nth 1 ins) 5)
-           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 2 ins) 8 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (nth 2 ins) 8 safe-m) wr-m)
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((81 97 111 126 134 171 294 309 342 344 373)
          (if (fx= (nth 2 ins) 5)
-           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 3 ins) 16 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (nth 3 ins) 16 safe-m) wr-m)
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((98 151)
          (if (fx= (nth 1 ins) 5)
-           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 2 ins) 16 safe-m) wr-m)
+           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (nth 2 ins) 16 safe-m) wr-m)
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((106 121 127 291 306 326 339)
          (if (fx= (nth 2 ins) 5)
-           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 3 ins) (if (or (fx= op 291) (fx= op 306) (fx= op 326) (fx= op 339)) 64 32) safe-m) wr-m)
+           (let ((w (if (or (fx= op 291) (fx= op 306) (fx= op 326) (fx= op 339)) 64 32)))
+             (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (nth 3 ins) w safe-m) wr-m))
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         ((107 122 128 292 307 327 340)
          (if (fx= (nth 1 ins) 5)
-           (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (map-keys safe-m) (nth 2 ins) (if (or (fx= op 292) (fx= op 307) (fx= op 327) (fx= op 340)) 64 32) safe-m) wr-m)
+           (let ((w (if (or (fx= op 292) (fx= op 307) (fx= op 327) (fx= op 340)) 64 32)))
+             (xa-be-x64-nts-scan r1 gc-floor (xa-be-x64-nts-kill-ov (nth 2 ins) w safe-m) wr-m))
            (xa-be-x64-nts-scan r1 gc-floor safe-m wr-m)))
         (14 (if (or (fx= (nth 2 ins) 4)
                     (and (fx= (nth 2 ins) 5) (or (not (numberp (nth 3 ins))) (fx< (nth 3 ins) gc-floor))))
@@ -876,13 +878,17 @@
          (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 1 ins) nil)) (cons ins acc)))
         ((or (fx= op 76) (fx= op 140) (fx= op 145))
          (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 2 ins) nil)) (cons ins acc)))
-        ((case op
-           ((79 81 82 83 85 86 87 88 89 90 92 94 95 97 99 100 101 102 105 106 108 109 110 111 112 113 114 116 117 118 119
-             121 123 124 125 126 127 129 130 131 133 134 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168
-             169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195 196 197
-             198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214
-             215 216 217 218 219 220 221 222 223 224 225 226 262 264 265 268 269 270 273 274 275 276 277 278 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 387) t)
-           (else nil))
+        ((or (and (fx>= op 289) (fx<= op 382) (not (fx= op 292)) (not (fx= op 307))
+                  (not (fx= op 327)) (not (fx= op 340)))
+             (fx= op 387)
+             (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
+             (and (fx>= op 152) (fx<= op 185) (not (fx= op 163)) (not (fx= op 177))
+                  (not (fx= op 178)) (not (fx= op 182)) (not (fx= op 183)))
+             (case op
+               ((79 81 82 83 85 86 87 88 89 90 92 94 95 97 99 100 101 102 105 106 108 109 110 111
+                 112 113 114 116 117 118 119 121 123 124 125 126 127 129 130 131 133 134 262 264
+                 265 268 269 270 273 274 275 276 277 278) t)
+               (else nil)))
          (xa-be-x64-lea-cse r1 ref lm (cons ins acc)))
         (t (xa-be-x64-lea-cse r1 ref nil (cons ins acc)))))))
 
@@ -1156,25 +1162,28 @@
 ;; Returning direct calls (op 9) preserve `saved-cs` in uncounted frames (`r12`/`r13` only enter `saved-cs` in NHR).
 (def- xa-be-x64-fcs-write-cs-mask (ins)
   (let ((op (car ins)))
-    (case op
-      ((0 3 5 6 7 8 9 10 13 17 18 20 21 22 28 263 39 41 43 45 50 51 52 63 64 65 66 238 71 75 79 81 82 83 85 86 87 88 89
-        90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121
-        122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160
-        161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 186 188 190 191 267 192 248 389
-        193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214
-        215 216 217 218 219 220 221 222 223 224 225 226 262 264 265 268 269 270 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 387)
-       0)
-      ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70
-        77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189 245 246 247 261 266 271 272 383)
-       (let ((r (nth 1 ins)))
-         (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
-      ((76 140 145)
-       (let ((r (nth 2 ins)))
-         (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
-      ((72 73 74)
-       (let ((r (nth 3 ins)))
-         (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
-      (else 61448))))
+    (if (or (and (fx>= op 289) (fx<= op 382)) (fx= op 387) (fx= op 389)
+            (and (fx>= op 192) (fx<= op 226) (not (fx= op 207)))
+            (and (fx>= op 150) (fx<= op 186) (not (fx= op 163))
+                 (not (fx= op 177)) (not (fx= op 182)) (not (fx= op 183))))
+      0
+      (case op
+        ((0 3 5 6 7 8 9 10 13 17 18 20 21 22 28 263 39 41 43 45 50 51 52 63 64 65 66 238 71 75 79 81 82 83 85 86 87
+          88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
+          121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 188 190 191 267 248
+          262 264 265 268 269 270 273 274 275 276 277 278)
+         0)
+        ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70
+          77 78 80 84 93 120 132 135 137 138 207 139 141 143 148 163 177 183 187 189 245 246 247 261 266 271 272 383)
+         (let ((r (nth 1 ins)))
+           (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
+        ((76 140 145)
+         (let ((r (nth 2 ins)))
+           (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
+        ((72 73 74)
+         (let ((r (nth 3 ins)))
+           (if (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (fxshl 1 r) 0)))
+        (else 61448)))))
 
 ;; Skip leading entry labels and match canonical uncounted prologue; returns `(list rev-prefix saves tail)` or nil.
 (def xa-be-x64-fcs-split-pro (xs acc)
@@ -2733,48 +2742,15 @@
 ;;; ============================================================================
 ;;; 8d2. Top-Tested Single-Block Loop Exit-Sinking & Inversion
 ;;; ============================================================================
-
-;; Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-;; proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp`/`rsp` escapes.
-(def xa-be-x64-lr-fn-ok (xs gc-lo safe-min slot-ok)
-  (if (null xs) (cons t slot-ok)
-    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
-      (cond
-        ((fx= op 60) nil)
-        ((not slot-ok) (xa-be-x64-lr-fn-ok r1 gc-lo safe-min nil))
-        ((and (or (fx= op 2) (fx= op 3) (fx= op 142) (fx= op 388)) (fx= (if (or (fx= op 2) (fx= op 388)) (nth 2 ins) (nth 1 ins)) 5)
-              (or (fx= op 142) (xa-be-x64-lr-gpr-p (if (or (fx= op 2) (fx= op 388)) (nth 1 ins) (nth 3 ins)))))
-         (let ((off (if (or (fx= op 2) (fx= op 388)) (nth 3 ins) (nth 2 ins))))
-           (xa-be-x64-lr-fn-ok r1 gc-lo safe-min (and (fx= (fxand off 7) 0) (or (fx>= off gc-lo) (fx>= off safe-min))))))
-        ((case op
-           ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 52 53 68 75 82 83 85 86 87 88 89 90 91 94 99 100 101 102 103 104 105 108 109 110 112 113 116 117 118 119 123 124 125 129 130 131 133 150 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 172 173 174 175 176 179 180 181 184 185 186 191 192 193 194 195 198 199 200 201 202 203 204 205 206 208 209 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 237 239 240 241 242 249 250 251 252 253 254 255 256 257 258 262 264 265 267 268 269 270 273 274 275 276 277 278 289 290 293 295 296 297 298 299 300 301 302 303 304 305 308 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 328 329 330 331 332 333 334 335 336 337 338 341 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 374 375 376 377 378 379 380 381 382 387) nil)
-           ((54 55 243 244) t)
-           (1 (and (not (equal ins '(1 5 4))) (not (equal ins '(1 4 5))) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins))))))
-           (14 (not (or (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins)))
-                        (and (or (equal ins '(14 11 4 8)) (equal ins '(14 11 5 16))) (pairp r1) (equal (car r1) '(71 224 11)))
-                        (and (equal ins '(14 9 5 16)) (pairp r1) (equal (car r1) '(71 224 9)))
-                        (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) gc-lo) (pairp r1)
-                             (or (fx= (car (car r1)) 9) (and (equal (car r1) '(163 11 11)) (pairp (cdr r1)) (equal (cadr r1) '(71 224 11)) (pairp (cddr r1)) (fx= (car (nth 2 r1)) 9)))))))
-           (18 (or (fx= (nth 1 ins) 4) (and (fx= (nth 1 ins) 5) (not (and (pairp r1) (equal (car r1) '(1 5 4)))))))
-           ((11 12) (fx= (nth 1 ins) 5))
-           (19 (fx= (nth 1 ins) 4))
-           (22 (and (not (equal ins '(22 4 11))) (not (equal ins '(22 9 4))) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins))))))
-           ((4 10 13 15 16 31 32 33 34 35 36 57 58 59 61 62 63 64 65 66 67 70 80 84 93 96 98 107 115 122 128 132 137 138 141 142 151 177 178 183 207 235 236 238 260 266 271 272 292 307 327 340 383) (not (xa-be-x64-lr-gpr-p (nth 1 ins))))
-           ((17 71 79 81 92 95 97 106 111 114 121 126 127 134 140 171 259 291 294 306 309 326 339 342 343 344 372 373) (not (xa-be-x64-lr-gpr-p (nth 2 ins))))
-           ((2 23 24 25 26 27 28 29 30 37 38 56 69 77 78 135 139 143 163 189 211 245 261 388) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins)))))
-           ((3 39 72 73 74 136 144) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 3 ins)))))
-           ((76 145 196 197 210) (not (and (xa-be-x64-lr-gpr-p (nth 2 ins)) (xa-be-x64-lr-gpr-p (nth 3 ins)))))
-           ((40 41 42 43 44 45 120 148 187 188 190 246 247 248 389) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins)) (xa-be-x64-lr-gpr-p (nth 3 ins)))))
-           (else t))
-         (xa-be-x64-lr-fn-ok r1 gc-lo safe-min nil))
-        (t (xa-be-x64-lr-fn-ok r1 gc-lo safe-min slot-ok))))))
+;; Note: `xa-be-x64-lr-fn-ok` lives in `src/xa_be_x64_opts_a.aln`.
 
 ;; True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
 (def xa-be-x64-st-slot-out-ok (xs lh off (st i64))
   (if (null xs) (fx= st 2)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
-        ((and (fx= op 0) (equal (nth 1 ins) lh)) (if (fx= st 0) (xa-be-x64-st-slot-out-ok (cdr xs) lh off 1) nil))
+        ((and (fx= op 0) (equal (nth 1 ins) lh))
+         (if (fx= st 0) (xa-be-x64-st-slot-out-ok (cdr xs) lh off 1) nil))
         ((and (fx= st 1) (or (fx= op 5) (fx= op 6)) (equal (nth 1 ins) "l") (equal (nth 2 ins) lh))
          (xa-be-x64-st-slot-out-ok (cdr xs) lh off 2))
         ((and (not (fx= st 1)) (or (fx= op 2) (fx= op 388)) (fx= (nth 2 ins) 5)
@@ -2782,7 +2758,7 @@
         (t (xa-be-x64-st-slot-out-ok (cdr xs) lh off st))))))
 
 ;; True when GPR `r` is neither `rsp` (4) nor `rbp` (5).
-(def- xa-be-x64-lr-gpr-p (r) (and (not (fx= r 4)) (not (fx= r 5))))
+(def xa-be-x64-lr-gpr-p (r) (and (not (fx= r 4)) (not (fx= r 5))))
 
 ;; Classify one straight-line loop-header prefix instruction into `(list rmask wmask wflags rslot wslot sink-ok)`, or nil.
 (def- xa-be-x64-lr-ins-info (ins gc-lo safe-min init-bad slot-ok)
