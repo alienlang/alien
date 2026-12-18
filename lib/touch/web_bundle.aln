@@ -9,64 +9,36 @@
   (export strip-js-comments minify-glue-js minify-css
           bundle-core-js-checked bundle-core-js-checked-opts
           bundle-core-js-sources bundle-core-js-slim rewrite-core-imports)
-
   ;; Advance index past leading ASCII whitespace (native bytes-skip-ws plus VT/FF bytes, as str/trim does).
   (def- trim-left-i ((s str) (i i64) (n i64)) -> i64
     (let ((j (bytes-skip-ws s i)))
-      (if (and (fx< j n) (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
-        (trim-left-i s (fx+ j 1) n)
-        j)))
-
+      (if (and (fx< j n) (let ((b (byte s j))) (or (fx= b 11) (fx= b 12)))) (trim-left-i s (fx+ j 1) n) j)))
   ;; Retreat index past trailing ASCII whitespace.
   (def- trim-right-i ((s str) (lo i64) (hi i64)) -> i64
-    (if (fx<= hi lo)
-      hi
+    (if (fx<= hi lo) hi
       (let ((b (byte s (fx- hi 1))))
-        (if (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
-          (trim-right-i s lo (fx- hi 1))
-          hi))))
-
+        (if (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (trim-right-i s lo (fx- hi 1)) hi))))
   ;; Strip leading and trailing ASCII whitespace without importing gradual str aliases.
   (def- str-trim ((s str)) -> str
-    (let* ((n (len s))
-           (lo (trim-left-i s 0 n))
-           (hi (trim-right-i s lo n)))
+    (let* ((n (len s)) (lo (trim-left-i s 0 n)) (hi (trim-right-i s lo n)))
       (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
-
   ;; True when string s begins with prefix pfx.
-  (def- str-starts-with ((s str) (pfx str)) -> bool
-    (let ((ns (len s))
-          (np (len pfx)))
-      (and (fx<= np ns) (string-eq-at s 0 pfx))))
-
+  (def- str-starts-with ((s str) (pfx str)) -> bool (and (fx<= (len pfx) (len s)) (string-eq-at s 0 pfx)))
   ;; True when string s ends with suffix sfx.
-  (def- str-ends-with ((s str) (sfx str)) -> bool
-    (let ((ns (len s))
-          (np (len sfx)))
-      (and (fx<= np ns) (string-eq-at s (fx- ns np) sfx))))
-
+  (def- str-ends-with ((s str) (sfx str)) -> bool (and (fx<= (len sfx) (len s)) (string-eq-at s (fx- (len s) (len sfx)) sfx)))
   ;; Return byte offset of first occurrence of needle in s, or -1 if absent.
-  (def- str-index-of ((s str) (needle str)) -> i64
-    (string-find s needle 0))
-
+  (def- str-index-of ((s str) (needle str)) -> i64 (string-find s needle 0))
   ;; True when needle appears anywhere inside s.
-  (def- str-contains ((s str) (needle str)) -> bool
-    (fx>= (string-find s needle 0) 0))
-
+  (def- str-contains ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
   ;; Collect lines delimited by LF or CRLF into a reversed accumulator.
   (def- split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= pos n)
-      (reverse acc)
+    (if (fx>= pos n) (reverse acc)
       (let ((nl (bytes-find-byte s pos 10)))
-        (if (fx< nl 0)
-          (reverse (cons (if (fx= pos 0) s (sub s pos n)) acc))
+        (if (fx< nl 0) (reverse (cons (if (fx= pos 0) s (sub s pos n)) acc))
           (let ((end (if (and (fx> nl pos) (fx= (byte s (fx- nl 1)) 13)) (fx- nl 1) nl)))
             (split-lines-loop s (fx+ nl 1) n (cons (if (fx= end pos) "" (sub s pos end)) acc)))))))
-
   ;; Split s into lines on LF or CRLF, omitting a final trailing newline.
-  (def- str-split-lines ((s str)) -> (list str)
-    (split-lines-loop s 0 (len s) nil))
-
+  (def- str-split-lines ((s str)) -> (list str) (split-lines-loop s 0 (len s) nil))
   ;; Split s on single-byte delimiter ch, preserving empty fields.
   (def- split-byte-loop ((s str) (pos i64) (n i64) (ch i64) (acc (list str))) -> (list str)
     (let ((hit (bytes-find-byte s pos ch)))
@@ -74,155 +46,72 @@
         (let ((tail (cond ((fx= pos n) "") ((fx= pos 0) s) (t (sub s pos n)))))
           (if (null acc) (list tail) (reverse (cons tail acc))))
         (split-byte-loop s (fx+ hit 1) n ch (cons (if (fx= hit pos) "" (sub s pos hit)) acc)))))
-
   ;; Split s on ASCII comma delimiters, preserving empty fields.
-  (def- str-split-comma ((s str)) -> (list str)
-    (split-byte-loop s 0 (len s) 44 nil))
-
+  (def- str-split-comma ((s str)) -> (list str) (split-byte-loop s 0 (len s) 44 nil))
   ;; Join non-empty strings in xs with separator sep using a linear !strbuf.
   (def- join-nonempty-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
+    (if (null xs) (strbuf-to-str sb)
       (let ((x (car xs)))
-        (if (fx= (len x) 0)
-          (join-nonempty-loop (cdr xs) sep first sb)
+        (if (fx= (len x) 0) (join-nonempty-loop (cdr xs) sep first sb)
           (let* (((s1 !strbuf) (if (or first (fx= (len sep) 0)) sb (strbuf-push-str! sb sep)))
                  ((s2 !strbuf) (strbuf-push-str! s1 x)))
             (join-nonempty-loop (cdr xs) sep nil s2))))))
-
   ;; Join non-empty elements of xs separated by sep.
   (def- str-join-nonempty ((xs (list str)) (sep str)) -> str
     (if (null xs) "" (join-nonempty-loop xs sep t (strbuf-new 256))))
-
-  ;; Toggle template-literal parity across unescaped backtick characters on one line,
-  ;; stopping at // comments when outside a template literal or quoted string.
-  (def- scan-backticks ((ln str) (i i64) (in-tmpl bool) (q i64)) -> bool
-    (if (>= i (len ln))
-      in-tmpl
-      (let ((c (byte ln i)))
-        (cond
-          (in-tmpl
-           (cond
-             ((= c 92) (scan-backticks ln (fx+ i 2) t 0))
-             ((= c 96) (scan-backticks ln (fx+ i 1) nil 0))
-             (t (scan-backticks ln (fx+ i 1) t 0))))
-          ((> q 0)
-           (cond
-             ((= c 92) (scan-backticks ln (fx+ i 2) nil q))
-             ((= c q) (scan-backticks ln (fx+ i 1) nil 0))
-             (t (scan-backticks ln (fx+ i 1) nil q))))
-          ((and (= c 47) (< (fx+ i 1) (len ln)) (= (byte ln (fx+ i 1)) 47))
-           nil)
-          ((or (= c 34) (= c 39))
-           (scan-backticks ln (fx+ i 1) nil c))
-          ((= c 96)
-           (scan-backticks ln (fx+ i 1) t 0))
-          (t (scan-backticks ln (fx+ i 1) nil 0))))))
-
   ;; Strip line-level // comments and blank lines outside multi-line template literals.
   (def- strip-lines-loop ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
-    (if (null lines)
-      (reverse acc)
+    (if (null lines) (reverse acc)
       (let ((raw (car lines)))
-        (if in-tmpl
-          (strip-lines-loop (cdr lines) (scan-backticks raw 0 t 0) (cons raw acc))
+        (if in-tmpl (strip-lines-loop (cdr lines) (wlex/scan-backticks raw 0 t 0) (cons raw acc))
           (let ((tln (str-trim raw)))
             (if (or (equal tln "") (str-starts-with tln "//"))
               (strip-lines-loop (cdr lines) nil acc)
-              (strip-lines-loop (cdr lines) (scan-backticks raw 0 nil 0) (cons tln acc))))))))
-
+              (strip-lines-loop (cdr lines) (wlex/scan-backticks raw 0 nil 0) (cons tln acc))))))))
   ;; Join a list of lines with "\n" while preserving empty lines verbatim (linear !strbuf).
   (def- join-lines-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
+    (if (null xs) (strbuf-to-str sb)
       (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
              ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
         (join-lines-loop (cdr xs) nil s2))))
-
   ;; Strip blank lines and leading // comment lines while preserving multi-line template literals.
   (def strip-js-comments ((src str)) -> str
     (cat (join-lines-loop (strip-lines-loop (str-split-lines src) nil nil) t (strbuf-new 256)) "\n"))
-
-  ;; Split comma-separated declarators at bracket/quote depth 0 for "export const a=..., b=...;".
-  (def- collect-decl-idents ((s0 str) (i i64) (depth i64) (q i64) (expect-id bool)
-                             (acc (list str))) -> (list str)
-    (if (>= i (len s0))
-      (reverse acc)
-      (let ((c (byte s0 i)))
-        (cond
-          ((> q 0)
-           (cond
-             ((= c 92) (collect-decl-idents s0 (fx+ i 2) depth q nil acc))
-             ((= c q) (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))
-             (t (collect-decl-idents s0 (fx+ i 1) depth q nil acc))))
-          (expect-id
-           (if (or (= c 32) (= c 9))
-             (collect-decl-idents s0 (fx+ i 1) depth 0 t acc)
-             (let ((j (wlex/scan-ident-end s0 i (len s0))))
-               (if (> j i)
-                 (collect-decl-idents s0 j depth 0 nil (cons (sub s0 i j) acc))
-                 (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc)))))
-          ((and (= c 47) (< (fx+ i 1) (len s0)) (= (byte s0 (fx+ i 1)) 47))
-           (reverse acc))
-          ((or (= c 34) (= c 39) (= c 96))
-           (collect-decl-idents s0 (fx+ i 1) depth c nil acc))
-          ((or (= c 40) (= c 91) (= c 123))
-           (collect-decl-idents s0 (fx+ i 1) (fx+ depth 1) 0 nil acc))
-          ((or (= c 41) (= c 93) (= c 125))
-           (collect-decl-idents s0 (fx+ i 1) (if (> depth 0) (fx- depth 1) 0) 0 nil acc))
-          ((and (= depth 0) (= c 44))
-           (collect-decl-idents s0 (fx+ i 1) 0 0 t acc))
-          ((and (= depth 0) (= c 59))
-           (reverse acc))
-          (t (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))))))
-
   ;; True when trimmed line is the canonical AM namespace re-export (`export { AM };` or compact `export {AM};`).
   (def- export-am-line? ((ln str)) -> bool
     (or (equal ln "export { AM };") (equal ln "export {AM};")))
-
   ;; Collect top-level exported identifiers (const/let including multi-decl, function, async function, class, export { AM };).
   (def- collect-exports ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (res/Result (list str) str)
     (if (null lines)
       (res/Ok (reverse acc))
       (let ((raw (car lines)))
         (if in-tmpl
-          (collect-exports (cdr lines) (scan-backticks raw 0 t 0) acc)
+          (collect-exports (cdr lines) (wlex/scan-backticks raw 0 t 0) acc)
           (let ((ln (str-trim raw)))
             (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-exports (cdr lines) nil acc)
-              (let ((nxt (scan-backticks raw 0 nil 0)))
+              (let ((nxt (wlex/scan-backticks raw 0 nil 0)))
                 (cond
                   ((export-am-line? ln)
                    (collect-exports (cdr lines) nxt (cons "AM" acc)))
-                  ((str-starts-with ln "export const ")
-                   (let ((ids (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
+                  ((or (str-starts-with ln "export const ") (str-starts-with ln "export let "))
+                   (let ((ids (wlex/collect-decl-idents (sub ln (if (str-starts-with ln "export const ") 13 11) (len ln)))))
                      (if (null ids)
-                       (res/Err (cat "web_bundle: empty export const declaration: " ln))
+                       (res/Err (cat "web_bundle: empty export declaration: " ln))
                        (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
-                  ((str-starts-with ln "export let ")
-                   (let ((ids (collect-decl-idents (sub ln 11 (len ln)) 0 0 0 t nil)))
-                     (if (null ids)
-                       (res/Err (cat "web_bundle: empty export let declaration: " ln))
-                       (collect-exports (cdr lines) nxt (append (reverse ids) acc)))))
-                  ((str-starts-with ln "export function ")
-                   (let ((id (wlex/first-ident (sub ln 16 (len ln)) 0)))
+                  ((or (str-starts-with ln "export function ")
+                       (str-starts-with ln "export async function ")
+                       (str-starts-with ln "export class "))
+                   (let* ((off (cond ((str-starts-with ln "export function ") 16)
+                                     ((str-starts-with ln "export async function ") 22)
+                                     (t 13)))
+                          (id (wlex/first-ident (sub ln off (len ln)) 0)))
                      (if (= (len id) 0)
-                       (res/Err (cat "web_bundle: missing export function name: " ln))
-                       (collect-exports (cdr lines) nxt (cons id acc)))))
-                  ((str-starts-with ln "export async function ")
-                   (let ((id (wlex/first-ident (sub ln 22 (len ln)) 0)))
-                     (if (= (len id) 0)
-                       (res/Err (cat "web_bundle: missing export async function name: " ln))
-                       (collect-exports (cdr lines) nxt (cons id acc)))))
-                  ((str-starts-with ln "export class ")
-                   (let ((id (wlex/first-ident (sub ln 13 (len ln)) 0)))
-                     (if (= (len id) 0)
-                       (res/Err (cat "web_bundle: missing export class name: " ln))
+                       (res/Err (cat "web_bundle: missing export name: " ln))
                        (collect-exports (cdr lines) nxt (cons id acc)))))
                   ((str-starts-with ln "export ")
                    (res/Err (cat "web_bundle: unsupported export form: " ln)))
                   (t (collect-exports (cdr lines) nxt acc))))))))))
-
   ;; Check whether every named identifier in "{ a, b }" exists in the provider's export map.
   (def- check-named-bindings ((names (list str)) (avail (map str bool)) (mname str)) -> (res/Result bool str)
     (if (null names)
@@ -235,7 +124,6 @@
           ((not (has avail nm))
            (res/Err (cat "web_bundle: missing export " nm " from am_web_" mname)))
           (t (check-named-bindings (cdr names) avail mname))))))
-
   ;; Map internal module name to compact single-token IIFE identifier.
   (def- mod-var ((mname str)) -> str
     (cond
@@ -247,7 +135,6 @@
       ((equal mname "reconciler") "_r")
       ((equal mname "host") "_h")
       (t (cat "__m_" mname))))
-
   ;; Drop unused "AM" from named imports of ./am_web_codec.mjs when AM.<X> was fully folded away.
   (def- prune-unused-am-names ((names (list str)) (keep-am bool) (acc (list str))) -> (list str)
     (if (null names)
@@ -256,7 +143,6 @@
         (if (or (equal nm "") (and (not keep-am) (equal nm "AM")))
           (prune-unused-am-names (cdr names) keep-am acc)
           (prune-unused-am-names (cdr names) keep-am (cons nm acc))))))
-
   ;; Rewrite local "./am_web_<mod>.mjs" imports into IIFE destructuring and verify named exports exist.
   (def- rewrite-import-line ((ln str) (exports-by-mod (map str (map str bool))) (keep-am bool)) -> (res/Result str str)
     (let ((from-pos (str-index-of ln " from \"./am_web_")))
@@ -294,7 +180,6 @@
         ((str-starts-with ln "export ")
          (res/Err (cat "web_bundle: unsupported export form: " ln)))
         (t (res/Ok ln)))))
-
   ;; Rewrite every source line outside multi-line template literals, dropping blank and // lines.
   (def- rewrite-lines ((lines (list str)) (in-tmpl bool) (exports-by-mod (map str (map str bool)))
                        (keep-am bool) (acc (list str))) -> (res/Result (list str) str)
@@ -302,22 +187,20 @@
       (res/Ok (reverse acc))
       (let ((raw (car lines)))
         (if in-tmpl
-          (rewrite-lines (cdr lines) (scan-backticks raw 0 t 0) exports-by-mod keep-am (cons raw acc))
+          (rewrite-lines (cdr lines) (wlex/scan-backticks raw 0 t 0) exports-by-mod keep-am (cons raw acc))
           (let ((tln (str-trim raw)))
             (if (or (equal tln "") (str-starts-with tln "//"))
               (rewrite-lines (cdr lines) nil exports-by-mod keep-am acc)
-              (let ((nxt (scan-backticks raw 0 nil 0)))
+              (let ((nxt (wlex/scan-backticks raw 0 nil 0)))
                 (match (rewrite-import-line tln exports-by-mod keep-am)
                   ((res/Err e) (res/Err e))
                   ((res/Ok rw)
                    (if (equal rw "")
                      (rewrite-lines (cdr lines) nxt exports-by-mod keep-am acc)
                      (rewrite-lines (cdr lines) nxt exports-by-mod keep-am (cons rw acc))))))))))))
-
   ;; Convert a list of exported identifier names into a lookup set.
   (def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))
-
   ;; Verify that each top-level bundle re-export exists in its provider module's export map.
   (def- check-top-reexports ((specs (list (pair str (list str)))) (exports-by-mod (map str (map str bool))))
       -> (res/Result bool str)
@@ -330,22 +213,19 @@
           (match (check-named-bindings names (get exports-by-mod mname) mname)
             ((res/Err e) (res/Err e))
             ((res/Ok _) (check-top-reexports (cdr specs) exports-by-mod)))))))
-
   ;; True when an identifier is part of the public slim bundle API (never mangled).
   (def- public-slim-export? ((nm str)) -> bool
     (or (equal nm "AlienWebHost") (equal nm "boot") (equal nm "AlienWebNativeRegistry")
         (equal nm "installStandardServices") (equal nm "scanFlatJson") (equal nm "TextMeasurer")))
-
-  ;; Add a list of >= 4-char non-public candidate decl identifiers into (seen . acc).
+  ;; Add a list of >= 3-char non-public candidate decl identifiers into (seen . acc).
   (def- add-top-cands ((names (list str)) (seen (map str bool)) (acc (list str)))
       -> (pair (map str bool) (list str))
     (if (null names) (cons seen acc)
       (let ((nm (car names)))
-        (if (or (< (len nm) 4) (equal nm "AM") (public-slim-export? nm) (has seen nm))
+        (if (or (< (len nm) 3) (equal nm "AM") (public-slim-export? nm) (has seen nm))
           (add-top-cands (cdr names) seen acc)
           (add-top-cands (cdr names) (put seen nm t) (cons nm acc))))))
-
-  ;; Collect non-public top-level module decls (>= 4 chars, single or comma-separated const/function/class at depth 0)
+  ;; Collect non-public top-level module decls (>= 3 chars, single or comma-separated const/function/class at depth 0)
   ;; to include alongside internal IIFE exports in slim mangling.
   (def- collect-top-decls-loop ((lines (list str)) (in-tmpl bool) (depth i64)
                                 (seen (map str bool)) (acc (list str)))
@@ -353,8 +233,8 @@
     (if (null lines) (cons seen acc)
       (let* ((raw (car lines))
              (tln (str-trim raw))
-             (nxt-t (scan-backticks raw 0 in-tmpl 0))
-             (nd (fx+ depth (if in-tmpl 0 (line-brace-delta raw 0 0 0))))
+             (nxt-t (wlex/scan-backticks raw 0 in-tmpl 0))
+             (nd (fx+ depth (if in-tmpl 0 (wlex/line-brace-delta raw))))
              (cands
                (if (and (not in-tmpl) (= depth 0))
                  (cond
@@ -363,12 +243,11 @@
                    ((str-starts-with tln "class ") (list (wlex/first-ident (sub tln 6 (len tln)) 0)))
                    ((and (str-starts-with tln "const ") (not (str-starts-with tln "const {"))
                          (not (str-starts-with tln "const [")) (not (str-starts-with tln "const AM=")))
-                    (collect-decl-idents (sub tln 6 (len tln)) 0 0 0 t nil))
+                    (wlex/collect-decl-idents (sub tln 6 (len tln))))
                    (t nil))
                  nil))
              (next-p (add-top-cands cands seen acc)))
         (collect-top-decls-loop (cdr lines) nxt-t nd (car next-p) (cdr next-p)))))
-
   ;; Collect non-public internal IIFE export names (> 2 chars) without duplicates.
   (def- add-mangle-cands ((names (list str)) (seen (map str bool)) (acc (list str)))
       -> (pair (map str bool) (list str))
@@ -377,7 +256,6 @@
         (if (or (<= (len nm) 2) (public-slim-export? nm) (has seen nm))
           (add-mangle-cands (cdr names) seen acc)
           (add-mangle-cands (cdr names) (put seen nm t) (cons nm acc))))))
-
   ;; True when '(' at lp closes onto '{' (ignoring whitespace/newlines), identifying a method/getter/setter def.
   (def- skip-ws-nl ((src str) (i i64)) -> i64
     (let ((n (len src)))
@@ -386,13 +264,11 @@
           (if (or (= c 32) (= c 9) (= c 10) (= c 13))
             (skip-ws-nl src (fx+ i 1))
             i)))))
-
   (def- method-def-after? ((src str) (lp i64)) -> bool
     (let ((rp (find-param-close src (fx+ lp 1) 1)))
       (if (< rp 0) t
         (let ((k (skip-ws-nl src (fx+ rp 1))))
           (and (< k (len src)) (= (byte src k) 123))))))
-
   ;; Mark any candidate name appearing as a non-AM property (.nm), object key (nm:),
   ;; method/getter/setter definition, user shorthand property ({nm}), or inside a template literal as unsafe.
   ;; Scans raw user module bodies (excluding generated IIFE const{...}=_x / return{...} wrappers) so
@@ -461,36 +337,22 @@
                    (rds (if (null dstack) nil (cdr dstack))))
                (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" ctrl-depth nil nt rds)))
             (t (scan-unsafe-mangle src (fx+ i 1) cands ckeys bad c "" ctrl-depth nil tern dstack)))))))
-
   (def- mark-words-in-str ((s0 str) (names (list str)) (bad (map str bool))) -> (map str bool)
     (if (null names) bad
-      (let ((nm (car names)))
-        (mark-words-in-str s0 (cdr names) (if (contains-word? s0 nm 0) (put bad nm t) bad)))))
-
+      (let ((nm (car names))) (mark-words-in-str s0 (cdr names) (if (contains-word? s0 nm 0) (put bad nm t) bad)))))
   (def- MANGLE-ALPHA () -> str "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-
   (def- next-fresh-alias ((src str) (idx i64)) -> (pair str i64)
-    (let* ((alpha (MANGLE-ALPHA))
-           (na (len alpha)))
-      (if (>= idx (fx* 2 na))
-        (cons "" idx)
-        (let ((cand (if (< idx na)
-                      (cat "$" (sub alpha idx (fx+ idx 1)))
+    (let* ((alpha (MANGLE-ALPHA)) (na (len alpha)))
+      (if (>= idx (fx* 2 na)) (cons "" idx)
+        (let ((cand (if (< idx na) (cat "$" (sub alpha idx (fx+ idx 1)))
                       (let ((j (fx- idx na))) (cat "_" (sub alpha j (fx+ j 1)))))))
-          (if (contains-word? src cand 0)
-            (next-fresh-alias src (fx+ idx 1))
-            (cons cand (fx+ idx 1)))))))
-
-  (def- build-mangle-map ((cands (list str)) (bad (map str bool)) (src str) (idx i64)
-                          (acc (map str str))) -> (map str str)
+          (if (contains-word? src cand 0) (next-fresh-alias src (fx+ idx 1)) (cons cand (fx+ idx 1)))))))
+  (def- build-mangle-map ((cands (list str)) (bad (map str bool)) (src str) (idx i64) (acc (map str str))) -> (map str str)
     (if (null cands) acc
       (let ((nm (car cands)))
-        (if (has bad nm)
-          (build-mangle-map (cdr cands) bad src idx acc)
+        (if (has bad nm) (build-mangle-map (cdr cands) bad src idx acc)
           (let ((fr (next-fresh-alias src idx)))
-            (if (= (len (car fr)) 0) acc
-              (build-mangle-map (cdr cands) bad src (cdr fr) (put acc nm (car fr)))))))))
-
+            (if (= (len (car fr)) 0) acc (build-mangle-map (cdr cands) bad src (cdr fr) (put acc nm (car fr)))))))))
   ;; Single-pass lexical identifier renamer for verified safe internal IIFE exports.
   (def- rename-idents-lex ((src str) (i i64) (rmap (map str str)) (prev-c i64) (prev-kw str)
                            (ctrl-depth i64) (after-ctrl bool) (sb !strbuf)) -> str
@@ -518,8 +380,11 @@
                     (id (sub src i j))
                     (out (if (has rmap id) (get rmap id) id)))
                (rename-idents-lex src j rmap (byte out (fx- (len out) 1)) out ctrl-depth nil (strbuf-push-str! sb out))))
-            ((or (= c 32) (= c 9) (= c 10) (= c 13))
+            ((or (= c 32) (= c 9) (= c 10) (= c 13) (= c 11) (= c 12))
              (rename-idents-lex src (fx+ i 1) rmap prev-c prev-kw ctrl-depth after-ctrl (strbuf-push-byte! sb c)))
+            ((and (>= c 128) (> (wlex/unicode-ws-len src i) 0))
+             (let ((j (fx+ i (wlex/unicode-ws-len src i))))
+               (rename-idents-lex src j rmap prev-c prev-kw ctrl-depth after-ctrl (strbuf-push-slice! sb src i j))))
             ((= c 40)
              (let ((nd (cond ((> ctrl-depth 0) (fx+ ctrl-depth 1)) ((wlex/ctrl-paren-kw? prev-kw) 1) (t 0))))
                (rename-idents-lex src (fx+ i 1) rmap c "" nd nil (strbuf-push-byte! sb c))))
@@ -527,51 +392,152 @@
              (let ((nd (if (> ctrl-depth 0) (fx- ctrl-depth 1) 0)))
                (rename-idents-lex src (fx+ i 1) rmap c "" nd (= ctrl-depth 1) (strbuf-push-byte! sb c))))
             (t (rename-idents-lex src (fx+ i 1) rmap c "" ctrl-depth nil (strbuf-push-byte! sb c))))))))
-
   ;; Strip only original ES `import ...` statements (provenance-exact, never matching user `const {...}=_p;` code).
   (def- strip-es-import-lines ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
     (if (null lines) (reverse acc)
-      (let* ((raw (car lines))
-             (nxt-t (scan-backticks raw 0 in-tmpl 0)))
-        (if (and (not in-tmpl) (str-starts-with (str-trim raw) "import "))
-          (strip-es-import-lines (cdr lines) nxt-t acc)
-          (strip-es-import-lines (cdr lines) nxt-t (cons raw acc))))))
-
+      (let* ((raw (car lines)) (nxt-t (wlex/scan-backticks raw 0 in-tmpl 0)))
+        (strip-es-import-lines (cdr lines) nxt-t
+          (if (and (not in-tmpl) (str-starts-with (str-trim raw) "import ")) acc (cons raw acc))))))
   ;; Mangle safe internal slim-bundle exports to short 2-char aliases while preserving public and unsafe names.
-  (def- mangle-slim-internal ((js str) (user-bodies str) (cands (list str))) -> str
+  (def- mangle-slim-internal ((js str) (user-bodies str) (cands (list str)) (bad0 (map str bool))) -> str
     (if (null cands) js
       (let* ((cset (list-to-set cands (map)))
-             (ckeys (map-keys cset))
-             (bad (scan-unsafe-mangle user-bodies 0 cset ckeys (map) 0 "" 0 nil 0 nil))
+             (bad (scan-unsafe-mangle user-bodies 0 cset (map-keys cset) bad0 0 "" 0 nil 0 nil))
              (rmap (build-mangle-map (reverse cands) bad js 0 (map))))
         (if (= (len rmap) 0) js (rename-idents-lex js 0 rmap 0 "" 0 nil (strbuf-new (len js)))))))
-
+  ;; Add trimmed non-empty identifier names from comma-separated list into set m.
+  (def- add-trimmed-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m
+      (let ((s (str-trim (car xs)))) (add-trimmed-set (cdr xs) (if (= (len s) 0) m (put m s t))))))
+  ;; Parse one import line for scope hoisting -> (ok . imps-set). Allows only codec AM * import or plain named local imports.
+  (def- hoist-parse-import ((mname str) (tln str) (imps (map str bool))) -> (pair bool (map str bool))
+    (cond
+      ((and (equal mname "codec") (equal tln "import * as AM from \"./am_web_protocol.mjs\";")) (cons t imps))
+      ((and (str-starts-with tln "import ") (>= (str-index-of tln " from \"./am_web_") 0))
+       (let* ((fp (str-index-of tln " from \"./am_web_")) (lhs (str-trim (sub tln 7 fp))))
+         (if (and (str-starts-with lhs "{") (str-ends-with lhs "}")
+                  (plain-named-imports? lhs 1 (fx- (len lhs) 1)))
+           (cons t (add-trimmed-set (str-split-comma (sub lhs 1 (fx- (len lhs) 1))) imps))
+           (cons nil imps))))
+      (t (cons nil imps))))
+  ;; Strip ES imports/export keywords for flat scope hoisting -> (ok . (imps-set . lines)).
+  ;; Fails closed on any non-ASCII/control byte, multi-line template, or backtick parity desync.
+  (def- hoist-strip-lines ((mname str) (lines (list str)) (imps (map str bool)) (acc (list str)))
+      -> (pair bool (pair (map str bool) (list str)))
+    (if (null lines) (cons t (cons imps (reverse acc)))
+      (let* ((raw (car lines)) (tln (str-trim raw)))
+        (cond
+          ((not (ascii-clean-loop? raw 0)) (cons nil (cons imps nil)))
+          ((or (equal tln "") (str-starts-with tln "//") (export-am-line? tln))
+           (hoist-strip-lines mname (cdr lines) imps acc))
+          ((wlex/scan-backticks raw 0 nil 0) (cons nil (cons imps nil)))
+          ((and (str-starts-with tln "import")
+                (or (= (len tln) 6) (not (wlex/ident-byte? (byte tln 6)))))
+           (let ((pr (hoist-parse-import mname tln imps)))
+             (if (car pr) (hoist-strip-lines mname (cdr lines) (cdr pr) acc)
+               (cons nil (cons imps nil)))))
+          ((or (str-starts-with tln "export const ") (str-starts-with tln "export let ")
+               (str-starts-with tln "export function ") (str-starts-with tln "export async function ")
+               (str-starts-with tln "export class "))
+           (hoist-strip-lines mname (cdr lines) imps (cons (sub tln 7 (len tln)) acc)))
+          (t (hoist-strip-lines mname (cdr lines) imps (cons tln acc)))))))
+  ;; Collect all depth-0 declarations for one hoisted module -> (ok . (mdecls . seen)); fails closed on non-standard top-level forms.
+  (def- hoist-check-decls ((lines (list str)) (depth i64) (mdecls (list str)) (seen (map str bool)))
+      -> (pair bool (pair (list str) (map str bool)))
+    (if (null lines) (cons (= depth 0) (cons mdecls seen))
+      (let* ((raw (car lines)) (tln (str-trim raw)) (st (wlex/line-brace-step raw depth)) (nd (car st)))
+        (cond
+          ((cdr st) (cons nil (cons mdecls seen)))
+          ((> depth 0) (hoist-check-decls (cdr lines) nd mdecls seen))
+          (t
+           (let ((blk-off (cond ((str-starts-with tln "function ") 9)
+                                ((str-starts-with tln "async function ") 15)
+                                ((str-starts-with tln "class ") 6) (t 0))))
+             (cond
+               ((> blk-off 0)
+                (let* ((k (wlex/skip-hws tln blk-off))
+                       (nm (if (and (< k (len tln)) (wlex/ident-byte? (byte tln k)))
+                             (wlex/first-ident (sub tln k (len tln)) 0) "")))
+                  (if (or (= (len nm) 0) (not (wlex/single-top-item? tln 0 (len tln) t)))
+                    (cons nil (cons mdecls seen))
+                    (let ((r (wlex/hoist-add-names (list nm) seen)))
+                      (if (car r) (hoist-check-decls (cdr lines) nd (cons nm mdecls) (cdr r))
+                        (cons nil (cons mdecls seen)))))))
+               ((or (str-starts-with tln "const ") (str-starts-with tln "let "))
+                (let ((off (if (str-starts-with tln "const ") 6 4)))
+                  (if (not (and (= nd 0) (str-ends-with tln ";") (wlex/single-top-item? tln off (len tln) nil)))
+                    (cons nil (cons mdecls seen))
+                    (let* ((ids (wlex/collect-decl-idents (sub tln off (len tln))))
+                           (r (if (null ids) (cons nil seen) (wlex/hoist-add-names ids seen))))
+                      (if (car r) (hoist-check-decls (cdr lines) nd (append ids mdecls) (cdr r))
+                        (cons nil (cons mdecls seen)))))))
+               (t (cons nil (cons mdecls seen))))))))))
+  ;; Flatten re-spec export names in canonical order for hoisted return{...}.
+  (def- re-spec-names ((specs (list (pair str (list str)))) (acc (list str))) -> (list str)
+    (if (null specs) (reverse acc) (re-spec-names (cdr specs) (append (reverse (cdr (car specs))) acc))))
+  ;; True when any decl of owner appears bare in another module that did not import it (prevents codec fold & global capture).
+  (def- mod-bare-conflict? ((owner str) (decls (list str))
+                            (other (pair str (pair (list str) (pair (map str bool) (map str bool)))))) -> bool
+    (if (or (null decls) (equal owner (car other))) nil
+      (let ((nm (car decls)) (imps (car (cdr (cdr other)))) (bare (cdr (cdr (cdr other)))))
+        (if (and (not (has imps nm)) (has bare nm)) t (mod-bare-conflict? owner (cdr decls) other)))))
+  ;; True when any declaration of owner conflicts with bare references in any other module in all.
+  (def- any-other-conflict? ((owner str) (decls (list str))
+                             (all (list (pair str (pair (list str) (pair (map str bool) (map str bool))))))) -> bool
+    (cond ((null all) nil) ((mod-bare-conflict? owner decls (car all)) t) (t (any-other-conflict? owner decls (cdr all)))))
+  ;; True when any module has fail-closed bare sentinel "*" or a cross-module bare-identifier capture conflict.
+  (def- hoist-cross-capture? ((rem (list (pair str (pair (list str) (pair (map str bool) (map str bool))))))
+                              (all (list (pair str (pair (list str) (pair (map str bool) (map str bool))))))) -> bool
+    (cond ((null rem) nil)
+          ((or (has (cdr (cdr (cdr (car rem)))) "*") (any-other-conflict? (car (car rem)) (car (cdr (car rem))) all)) t)
+          (t (hoist-cross-capture? (cdr rem) all))))
+  ;; Mark any mangle candidate that is a JS global or appears bare in a non-declaring, non-importing module.
+  (def- add-cross-bad-mod ((cands (list str)) (dset (map str bool)) (imps (map str bool))
+                           (bare (map str bool)) (bad (map str bool))) -> (map str bool)
+    (if (null cands) bad
+      (let ((nm (car cands)))
+        (add-cross-bad-mod (cdr cands) dset imps bare
+          (if (or (wlex/js-global-name? nm) (and (not (has dset nm)) (not (has imps nm)) (has bare nm)))
+            (put bad nm t) bad)))))
+  ;; Collect initial unmangleable candidate set across all modules' declaration, import, and bare-ident info.
+  (def- collect-mangle-bad0 ((cands (list str))
+                             (all (list (pair str (pair (list str) (pair (map str bool) (map str bool))))))
+                             (bad (map str bool))) -> (map str bool)
+    (if (null all) bad
+      (let* ((e (car all)) (dset (list-to-set (car (cdr e)) (map)))
+             (imps (car (cdr (cdr e)))) (bare (cdr (cdr (cdr e)))))
+        (collect-mangle-bad0 cands (cdr all) (add-cross-bad-mod cands dset imps bare bad)))))
   ;; Wrap one module in an isolated IIFE and register its derived exports for downstream modules.
+  ;; In slim+folded mode with pairwise-disjoint non-capturing top-level decls, hoists into one shared IIFE for smaller gzip.
   (def- bundle-mods-loop ((mods (list (pair str str))) (exports-by-mod (map str (map str bool)))
                           (used-by-mod (map str (map str bool))) (folded-am bool) (slim bool)
                           (mangle-seen (map str bool)) (mangle-cands (list str))
-                          (user-bodies (list str)) (acc (list str))) -> (res/Result str str)
+                          (user-bodies (list str)) (acc (list str))
+                          (hoist-ok bool) (hoist-seen (map str bool)) (proto-ids (map str str))
+                          (hoist-acc (list str))
+                          (mod-info (list (pair str (pair (list str) (pair (map str bool) (map str bool))))))) -> (res/Result str str)
     (if (null mods)
-      (let ((re-specs (if slim
-                        (list (cons "host" (list "AlienWebHost"))
-                              (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
-                              (cons "measure" (list "TextMeasurer")))
-                        (list (cons "host" (list "AlienWebHost" "boot"))
-                              (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
-                              (cons "measure" (list "TextMeasurer")))))
-            (re-tail (if slim
-                       (cat "export const {AlienWebHost}=_h;\n"
-                            "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
-                            "export const {TextMeasurer}=_m;\n")
-                       (cat "export const {AlienWebHost,boot}=_h;\n"
-                            "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
-                            "export const {TextMeasurer}=_m;\n"))))
+      (let ((re-specs (list (cons "host" (if slim (list "AlienWebHost") (list "AlienWebHost" "boot")))
+                            (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
+                            (cons "measure" (list "TextMeasurer"))))
+            (re-tail (cat "export const {" (if slim "AlienWebHost" "AlienWebHost,boot") "}=_h;\n"
+                          "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
+                          "export const {TextMeasurer}=_m;\n")))
         (match (check-top-reexports re-specs exports-by-mod)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (let ((mini (minify-glue-js (cat (str-join-nonempty (reverse acc) "") re-tail))))
+           (let* ((can-hoist (and slim folded-am hoist-ok (not (hoist-cross-capture? mod-info mod-info))))
+                  (raw-js (if can-hoist
+                            (cat "const _h=(()=>{\n"
+                                 (str-join-nonempty (reverse hoist-acc) "\n")
+                                 "\nreturn{" (str-join-nonempty (re-spec-names re-specs nil) ",") "};\n})();\n"
+                                 "const _n=_h,_m=_h;\n"
+                                 re-tail)
+                            (cat (str-join-nonempty (reverse acc) "") re-tail)))
+                  (mini (minify-glue-js raw-js))
+                  (bad0 (if slim (collect-mangle-bad0 mangle-cands mod-info (map)) (map))))
              (res/Ok (if slim
-                       (mangle-slim-internal mini (str-join-nonempty (reverse user-bodies) "\n") mangle-cands)
+                       (mangle-slim-internal mini (str-join-nonempty (reverse user-bodies) "\n") mangle-cands bad0)
                        mini))))))
       (let* ((mname (car (car mods)))
              (src (cdr (car mods)))
@@ -580,40 +546,64 @@
         (match (collect-exports lines nil nil)
           ((res/Err e) (res/Err e))
           ((res/Ok ex-list)
-           (match (rewrite-lines lines nil exports-by-mod keep-am nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok rw-lines)
-              (let* ((used-set (if (has used-by-mod mname) (get used-by-mod mname) (map)))
-                     (ret-list (if (or (has used-set "*") (equal mname "protocol"))
-                                 ex-list
-                                 (filter-used-exports ex-list used-set nil)))
-                     (mc0 (if slim (add-mangle-cands ret-list mangle-seen mangle-cands) (cons mangle-seen mangle-cands)))
-                     (mc (if slim (collect-top-decls-loop rw-lines nil 0 (car mc0) (cdr mc0)) mc0))
-                     (ub-s (if slim (join-lines-loop (strip-es-import-lines lines nil nil) t (strbuf-new 256)) ""))
-                     (body-s (join-lines-loop rw-lines t (strbuf-new 1024)))
-                     (chunk (cat "const " (mod-var mname) "=(()=>{\n"
-                                 body-s
-                                 "\nreturn{" (str-join-nonempty ret-list ",") "};\n})();\n")))
-                (bundle-mods-loop (cdr mods)
-                                  (put exports-by-mod mname (list-to-set ex-list (map)))
-                                  used-by-mod folded-am slim (car mc) (cdr mc)
-                                  (if slim (cons ub-s user-bodies) user-bodies)
-                                  (cons chunk acc))))))))))
-
+            (match (rewrite-lines lines nil exports-by-mod keep-am nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rw-lines)
+                (let* ((used-set (if (has used-by-mod mname) (get used-by-mod mname) (map)))
+                       (ret-list (if (or (has used-set "*") (equal mname "protocol"))
+                                   ex-list
+                                   (filter-used-exports ex-list used-set nil)))
+                       (mc0 (if slim (add-mangle-cands ret-list mangle-seen mangle-cands) (cons mangle-seen mangle-cands)))
+                       (mc (if slim (collect-top-decls-loop rw-lines nil 0 (car mc0) (cdr mc0)) mc0))
+                       (ub-s (if slim (join-lines-loop (strip-es-import-lines lines nil nil) t (strbuf-new 256)) ""))
+                       (body-s (join-lines-loop rw-lines t (strbuf-new 1024)))
+                       (chunk (cat "const " (mod-var mname) "=(()=>{\n"
+                                   body-s
+                                   "\nreturn{" (str-join-nonempty ret-list ",") "};\n})();\n"))
+                       (pids2 (if (equal mname "protocol") (wlex/list-to-id-map ex-list proto-ids) proto-ids))
+                       (hs (if slim (hoist-strip-lines mname lines (map) nil) (cons nil (cons (map) nil))))
+                       (h-imps (car (cdr hs)))
+                       (hl (cdr (cdr hs)))
+                       (h-raw (if (and slim folded-am hoist-ok (car hs)) (join-lines-loop hl t (strbuf-new 1024)) ""))
+                       (h-body (if (and slim folded-am hoist-ok (car hs) (equal mname "codec") (> (len pids2) 0))
+                                 (fold-consts-loop h-raw 0 pids2 t 0 "" nil nil nil 0 0 nil (strbuf-new 1024))
+                                 h-raw))
+                       (h-chk (if (and slim folded-am hoist-ok (car hs)
+                                       (not (str-contains h-body "/*"))
+                                       (not (contains-word? h-body "AM" 0))
+                                       (not (contains-word? h-body "eval" 0))
+                                       (not (contains-word? h-body "with" 0))
+                                       (not (contains-word? h-body "var" 0))
+                                       (not (wlex/asi-next-continues-at? h-body 0 (len h-body))))
+                                (hoist-check-decls hl 0 nil hoist-seen)
+                                (cons nil (cons nil hoist-seen))))
+                       (mdecls
+                         (cond
+                           ((car h-chk) (car (cdr h-chk)))
+                           (slim
+                            (append ex-list (cdr (collect-top-decls-loop rw-lines nil 0 (map) nil))))
+                           (t nil)))
+                       (minfo2 (if slim (cons (cons mname (cons mdecls (cons h-imps (wlex/collect-bare-idents ub-s)))) mod-info) mod-info)))
+                  (bundle-mods-loop (cdr mods)
+                                    (put exports-by-mod mname (list-to-set ex-list (map)))
+                                    used-by-mod folded-am slim (car mc) (cdr mc)
+                                    (if slim (cons ub-s user-bodies) user-bodies)
+                                    (cons chunk acc)
+                                    (and hoist-ok (car h-chk)) (cdr (cdr h-chk)) pids2
+                                    (if (and slim folded-am hoist-ok (car h-chk)) (cons h-body hoist-acc) hoist-acc)
+                                    minfo2)))))))))
   ;; True if string s0 is an integer literal ("-?[0-9]+").
   (def- int-lit-loop ((s0 str) (i i64)) -> bool
     (cond
       ((>= i (len s0)) t)
       ((wlex/digit-byte? (byte s0 i)) (int-lit-loop s0 (fx+ i 1)))
       (t nil)))
-
   (def- int-lit? ((s0 str)) -> bool
     (let ((n (len s0)))
       (cond
         ((= n 0) nil)
         ((= (byte s0 0) 45) (and (> n 1) (int-lit-loop s0 1)))
         (t (int-lit-loop s0 0)))))
-
   ;; Parse one "NAME = INT" declarator -> (cons NAME INT) or (cons "" "").
   (def- parse-one-int-decl ((decl str)) -> (pair str str)
     (let* ((body (str-trim decl))
@@ -625,7 +615,6 @@
           (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs) (int-lit? rhs))
             (cons lhs rhs)
             (cons "" ""))))))
-
   ;; Parse all comma-separated integer declarators in "export const A=1,B=2,...;"; returns nil if any part is non-int.
   (def- parse-int-decls-loop ((parts (list str)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null parts)
@@ -634,51 +623,43 @@
         (if (= (len (car kv)) 0)
           nil
           (parse-int-decls-loop (cdr parts) (cons kv acc))))))
-
   ;; Parse single- or multi-declarator integer constant "export const A=1[,B=2...];".
   (def- parse-int-consts-line ((ln str)) -> (list (pair str str))
     (if (not (and (str-starts-with ln "export const ") (str-ends-with ln ";")))
       nil
       (let ((body (str-trim (sub ln 13 (fx- (len ln) 1)))))
         (if (= (len body) 0) nil (parse-int-decls-loop (str-split-comma body) nil)))))
-
   ;; Insert a list of (name . int-str) bindings into map acc.
   (def- put-consts-loop ((kvs (list (pair str str))) (acc (map str str))) -> (map str str)
     (if (null kvs) acc (put-consts-loop (cdr kvs) (put acc (car (car kvs)) (cdr (car kvs))))))
-
   ;; Collect all integer constants from proto lines outside template literals.
   (def- collect-proto-consts ((lines (list str)) (in-tmpl bool) (acc (map str str))) -> (map str str)
     (if (null lines) acc
       (let ((raw (car lines)))
         (if in-tmpl
-          (collect-proto-consts (cdr lines) (scan-backticks raw 0 t 0) acc)
+          (collect-proto-consts (cdr lines) (wlex/scan-backticks raw 0 t 0) acc)
           (let ((ln (str-trim raw)))
             (if (or (equal ln "") (str-starts-with ln "//"))
               (collect-proto-consts (cdr lines) nil acc)
-              (let* ((nxt (scan-backticks raw 0 nil 0))
+              (let* ((nxt (wlex/scan-backticks raw 0 nil 0))
                      (kvs (parse-int-consts-line ln)))
                 (collect-proto-consts (cdr lines) nxt (put-consts-loop kvs acc)))))))))
-
   ;; True when a bare negative literal after prev-c cannot merge with a unary/binary operator.
   (def- neg-unwrapped-ok? ((prev-c i64)) -> bool
     (or (= prev-c 61) (= prev-c 44) (= prev-c 40) (= prev-c 91) (= prev-c 58)
         (= prev-c 63) (= prev-c 60) (= prev-c 62)))
-
   ;; True when next non-whitespace token is exponentiation '**' (requires parenthesizing negative LHS).
   (def- nxt-is-pow? ((src str) (pos i64) (n i64)) -> bool
     (let ((k (skip-ws-nl src pos)))
       (and (< (fx+ k 1) n) (= (byte src k) 42) (= (byte src (fx+ k 1)) 42))))
-
   ;; Format a folded integer constant safely for arbitrary expression context (incl. LHS of '**').
   (def- fmt-folded-int-ctx ((val str) (prev-c i64) (is-pow-lhs bool)) -> str
     (if (and (> (len val) 0) (= (byte val 0) 45) (or is-pow-lhs (not (neg-unwrapped-ok? prev-c))))
       (cat "(" val ")")
       val))
-
   ;; True when byte c closes a JS expression or follows a binding introducer where folding is unsafe.
   (def- binding-kw? ((kw str)) -> bool
     (or (equal kw "const") (equal kw "let") (equal kw "var") (equal kw "function")))
-
   ;; True when a bare local-const identifier at src[i..j) must not be folded (member/private prop, binding, method, key, shorthand, class field).
   (def- fold-bare-ident-unsafe? ((src str) (i i64) (j i64) (n i64) (prev-c i64) (prev-kw str)
                                  (top-d i64) (tern i64)) -> bool
@@ -697,7 +678,6 @@
           (and in-brace (or (= prev-c 123) (= prev-c 44)) (or (= nxt-c 125) (= nxt-c 44)))
           (and in-brace (or (= prev-c 123) (= prev-c 59) (= prev-c 125) (= prev-c 10) (= prev-c 2) (equal prev-kw "static"))
                (or (= nxt-c 59) (= nxt-c 61) (= nxt-c 125) (= hc 10) (= hc 13) (= hc 47))))))
-
   ;; Fold "AM.<NAME>" (when am-prefix? is t) or bare "<NAME>" (when am-prefix? is nil)
   ;; to integer literals outside strings, templates, regexes, and comments.
   ;; Tracks delimiter stack ((delim . (saved-tern . (saved-pdepth . saved-efn))); delim 123 = block '{', 124 = obj-lit '{', 125 = fn/class-expr '{'),
@@ -847,7 +827,6 @@
           (t
            (let ((ncs (if (= c 61) (wlex/cstack-degrade-for cstack) cstack)))
              (fold-consts-loop src (fx+ i 1) consts am-prefix? c "" ncs nil dstack tern pdepth (wlex/efn-drop-async expr-fn) (strbuf-push-byte! sb c))))))))
-
   ;; Collect all identifiers matching "AM.<IDENT>" across a list of module sources.
   (def- collect-am-refs-str ((src str) (i i64) (acc (map str bool))) -> (map str bool)
     (let ((n (len src)))
@@ -861,14 +840,12 @@
              (collect-am-refs-str src j (put acc (sub src s3 j) t))
              (collect-am-refs-str src s3 acc))))
         (t (collect-am-refs-str src (fx+ i 1) acc)))))
-
   ;; Check whether a consumer module uses AM dynamically (AM[ / AM?. / bare AM) or shadows AM as a parameter/local.
   (def- am-unsafe-use-line? ((ln str)) -> bool
     (if (or (str-starts-with ln "import ") (export-am-line? ln) (str-starts-with ln "//"))
       nil
       (let ((n (len ln)))
         (am-unsafe-scan ln 0 n))))
-
   (def- am-unsafe-scan ((ln str) (i i64) (n i64)) -> bool
     (cond
       ((> (fx+ i 2) n) nil)
@@ -879,13 +856,11 @@
          ;; In non-import lines, ONLY contiguous static "AM.<ident>" is safe to fold (matches collect-am-refs-str).
          (if (not (= nxt 46)) t (am-unsafe-scan ln (fx+ i 2) n))))
       (t (am-unsafe-scan ln (fx+ i 1) n))))
-
   (def- am-unsafe-use-lines? ((lines (list str))) -> bool
     (cond
       ((null lines) nil)
       ((am-unsafe-use-line? (str-trim (car lines))) t)
       (t (am-unsafe-use-lines? (cdr lines)))))
-
   ;; True iff a named-import specifier list inside `{ ... }` contains only plain identifiers separated by commas/spaces
   ;; (no `as` aliasing, comments, wildcards, or non-identifier tokens).
   (def- plain-named-imports? ((s str) (i i64) (n i64)) -> bool
@@ -900,7 +875,6 @@
                nil
                (plain-named-imports? s j n))))
           (t nil)))))
-
   ;; True iff a line referencing ./am_web_codec.mjs is strictly `import {<plain idents>} from "./am_web_codec.mjs";`.
   (def- safe-codec-import-line? ((ln str)) -> bool
     (let* ((pfx "import {")
@@ -912,7 +886,6 @@
            (>= n (fx+ pl sl))
            (equal (sub ln (fx- n sl) n) sfx)
            (plain-named-imports? (sub ln pl (fx- n sl)) 0 (fx- (fx- n sl) pl)))))
-
   ;; Check whether any consumer module references ./am_web_protocol.mjs using anything
   ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or accesses ./am_web_codec.mjs
   ;; via namespace import, export-star, dynamic import, or aliased AM binding (which can expose AM[key]).
@@ -929,7 +902,6 @@
              (proto-fold-safe-lines? (cdr lines))
              nil))
           (t (proto-fold-safe-lines? (cdr lines)))))))
-
   (def- proto-fold-safe-mods? ((mods (list (pair str str)))) -> bool
     (if (null mods) t
       (let* ((src (cdr (car mods)))
@@ -939,7 +911,6 @@
                  (not (str-contains src "${AM.")))
           (proto-fold-safe-mods? (cdr mods))
           nil))))
-
   ;; Lexer-aware matching ')' finder for parameter lists, skipping strings, templates, comments,
   ;; and regex literals while allowing safe same-line division expressions (e.g. a = 1 / 2, obj.return / 2).
   ;; Fails closed (-1) on unclosed header, unterminated regex, control/non-ASCII/backslash bytes,
@@ -990,11 +961,9 @@
                                (t id))))
                (find-param-close-lex s j depth (byte s (fx- j 1)) nkw cstack nil nil nil)))
             (t (find-param-close-lex s (fx+ i 1) depth c "" cstack nil nil (= c 125))))))))
-
   ;; Find matching ')' for parameter list starting right after '('.
   (def- find-param-close ((s str) (i i64) (depth i64)) -> i64
     (find-param-close-lex s i depth 40 "" nil nil nil nil))
-
   ;; Regex-aware scan of identifier tokens inside a parameter list against consts (fails closed on '}'/'++\n' + '/').
   (def- param-str-shadows-const-lex? ((s str) (i i64) (consts (map str str)) (prev-c i64) (prev-kw str)
                                       (cstack (list bool)) (after-ctrl bool) (after-upd bool) (after-ambig bool)) -> bool
@@ -1041,7 +1010,6 @@
                (if (has consts id) t
                  (param-str-shadows-const-lex? s j consts (byte s (fx- j 1)) nkw cstack nil nil nil))))
             (t (param-str-shadows-const-lex? s (fx+ i 1) consts c "" cstack nil nil (= c 125))))))))
-
   ;; Conservative parameter-list shadow check for control-keyword headers `if|while|for|with|switch(...) {`
   ;; that might actually be object/class method definitions (e.g. `{ if(TAP) { return TAP; } }`).
   ;; Returns nil if the header contains non-parameter depth-0 syntax (like `b[PINCH]`, `s.kind`, `x === TAP`, `let i`),
@@ -1116,11 +1084,9 @@
                  (t (ctrl-param-shadows-lex? s j consts depth in-def after-id shadow lc nkw cstack nil nil nil)))))
             ((and (= depth 0) (not in-def)) nil)
             (t (ctrl-param-shadows-lex? s (fx+ i 1) consts depth in-def after-id shadow c "" cstack nil nil nil)))))))
-
   ;; Scan all identifier tokens inside a parameter list (including destructured [N] / {a: N}) against consts.
   (def- param-str-shadows-const? ((s str) (i i64) (consts (map str str))) -> bool
     (param-str-shadows-const-lex? s i consts 40 "" nil nil nil nil))
-
   ;; Check whether any kept protocol function declares a parameter (simple, nested, or destructured) matching a constant.
   ;; Fails closed (returns t) if parameter list cannot be lexically bounded.
   (def- fn-params-shadow-const? ((hdr str) (consts (map str str))) -> bool
@@ -1129,7 +1095,6 @@
         (let ((rp (find-param-close hdr (fx+ lp 1) 1)))
           (if (< rp 0) t
             (param-str-shadows-const? (sub hdr (fx+ lp 1) rp) 0 consts))))))
-
   ;; True when src[i..j) matches one of the four JS binding keywords (const/let/var/function) with zero allocation.
   (def- binding-kw-at? ((src str) (i i64) (j i64)) -> bool
     (let ((w (fx- j i)))
@@ -1138,7 +1103,6 @@
         ((fx= w 5) (string-eq-at src i "const"))
         ((fx= w 8) (string-eq-at src i "function"))
         (t nil))))
-
   ;; Check whether a function body declares any local (const/let/var/function) matching a protocol constant.
   (def- body-decl-shadows-const? ((src str) (i i64) (consts (map str str))) -> bool
     (let ((n (len src)))
@@ -1154,7 +1118,6 @@
                     (body-decl-shadows-const? src k consts)))
                 (body-decl-shadows-const? src j consts)))
             (body-decl-shadows-const? src (fx+ i 1) consts))))))
-
   (def- any-fn-shadows-const? ((names (list str)) (fns (map str (list str))) (consts (map str str))) -> bool
     (if (null names) nil
       (let* ((blk (get fns (car names)))
@@ -1164,7 +1127,6 @@
                      (body-decl-shadows-const? body 0 consts)))
           t
           (any-fn-shadows-const? (cdr names) fns consts)))))
-
   ;; Retain any individual constant (nm . val) whose identifier still survives in folded proto or consumers.
   (def- retain-surviving-kvs ((kvs (list (pair str str))) (proto-folded str)
                               (consumers (list (pair str str))) (acc (list str))) -> (list str)
@@ -1176,7 +1138,6 @@
           (retain-surviving-kvs (cdr kvs) proto-folded consumers
                                 (cons (cat "export const " nm " = " (cdr kv) ";") acc))
           (retain-surviving-kvs (cdr kvs) proto-folded consumers acc)))))
-
   ;; Retain any protocol constant declaration whose identifier still survives in folded proto or consumers.
   (def- retain-surviving-consts ((lines (list str)) (proto-folded str) (consumers (list (pair str str)))
                                  (acc (list str))) -> (list str)
@@ -1187,13 +1148,11 @@
              (kvs (parse-int-consts-line ln)))
         (retain-surviving-consts (cdr lines) proto-folded consumers
                                  (retain-surviving-kvs kvs proto-folded consumers acc)))))
-
   (def- any-mod-contains-word? ((mods (list (pair str str))) (nm str)) -> bool
     (cond
       ((null mods) nil)
       ((contains-word? (cdr (car mods)) nm 0) t)
       (t (any-mod-contains-word? (cdr mods) nm))))
-
   ;; Check whether non-import lines of a post-folded module still reference bare identifier "AM".
   (def- body-uses-am? ((lines (list str))) -> bool
     (if (null lines) nil
@@ -1203,34 +1162,16 @@
            (body-uses-am? (cdr lines)))
           ((contains-word? ln "AM" 0) t)
           (t (body-uses-am? (cdr lines)))))))
-
-  ;; Count net brace delta ("{" - "}") on one line outside strings/templates/comments.
-  (def- line-brace-delta ((ln str) (i i64) (q i64) (d i64)) -> i64
-    (if (>= i (len ln)) d
-      (let ((c (byte ln i)))
-        (cond
-          ((> q 0)
-           (cond
-             ((= c 92) (line-brace-delta ln (fx+ i 2) q d))
-             ((= c q) (line-brace-delta ln (fx+ i 1) 0 d))
-             (t (line-brace-delta ln (fx+ i 1) q d))))
-          ((and (= c 47) (< (fx+ i 1) (len ln)) (= (byte ln (fx+ i 1)) 47)) d)
-          ((or (= c 34) (= c 39) (= c 96)) (line-brace-delta ln (fx+ i 1) c d))
-          ((= c 123) (line-brace-delta ln (fx+ i 1) 0 (fx+ d 1)))
-          ((= c 125) (line-brace-delta ln (fx+ i 1) 0 (fx- d 1)))
-          (t (line-brace-delta ln (fx+ i 1) 0 d))))))
-
   ;; Extract top-level "export function <NAME>(...) { ... }" blocks from proto lines.
   (def- read-fn-block ((lines (list str)) (depth i64) (acc (list str))) -> (pair (list str) (list str))
     (if (or (<= depth 0) (null lines))
       (cons (reverse acc) lines)
       (let* ((ln (car lines))
-             (nd (fx+ depth (line-brace-delta ln 0 0 0)))
+             (nd (fx+ depth (wlex/line-brace-delta ln)))
              (acc1 (cons ln acc)))
         (if (<= nd 0)
           (cons (reverse acc1) (cdr lines))
           (read-fn-block (cdr lines) nd acc1)))))
-
   (def- split-proto-items ((lines (list str)) (fns (map str (list str))) (names (list str)) (other (list str)))
       -> (pair (map str (list str)) (pair (list str) (list str)))
     (if (null lines)
@@ -1244,10 +1185,9 @@
            (split-proto-items (cdr lines) fns names other))
           ((str-starts-with ln "export function ")
            (let* ((fn-nm (wlex/first-ident (sub ln 16 (len ln)) 0))
-                  (rb (read-fn-block (cdr lines) (line-brace-delta ln 0 0 0) (list raw))))
+                  (rb (read-fn-block (cdr lines) (wlex/line-brace-delta ln) (list raw))))
              (split-proto-items (cdr rb) (put fns fn-nm (car rb)) (cons fn-nm names) other)))
           (t (split-proto-items (cdr lines) fns names (cons raw other)))))))
-
   ;; True if non-empty identifier nm appears as a whole word in text s0 (O(N), zero slice copies).
   (def- contains-word? ((s0 str) (nm str) (from i64)) -> bool
     (let ((nml (len nm)))
@@ -1260,7 +1200,6 @@
                    (ok-l (or (= pos 0) (not (wlex/ident-byte? (byte s0 (fx- pos 1))))))
                    (ok-r (or (>= end (len s0)) (not (wlex/ident-byte? (byte s0 end))))))
               (if (and ok-l ok-r) t (contains-word? s0 nm (fx+ pos 1)))))))))
-
   ;; Compute fixpoint reachability of protocol functions referenced by consumer modules.
   (def- mark-callee-fns ((body str) (all-names (list str)) (keep (map str bool)) (changed bool))
       -> (pair (map str bool) bool)
@@ -1270,7 +1209,6 @@
         (if (and (not (has keep nm)) (contains-word? body nm 0))
           (mark-callee-fns body (cdr all-names) (put keep nm t) t)
           (mark-callee-fns body (cdr all-names) keep changed)))))
-
   (def- reach-step ((todo (list str)) (all-names (list str)) (fns (map str (list str)))
                     (keep (map str bool)) (changed bool)) -> (pair (map str bool) bool)
     (if (null todo)
@@ -1281,11 +1219,9 @@
                  (mc (mark-callee-fns body all-names keep changed)))
             (reach-step (cdr todo) all-names fns (car mc) (cdr mc)))
           (reach-step (cdr todo) all-names fns keep changed)))))
-
   (def- reach-fixpoint ((all-names (list str)) (fns (map str (list str))) (keep (map str bool))) -> (map str bool)
     (let ((rs (reach-step all-names all-names fns keep nil)))
       (if (cdr rs) (reach-fixpoint all-names fns (car rs)) (car rs))))
-
   ;; Reassemble kept protocol functions and any non-constant lines, folding bare consts inside them.
   (def- emit-kept-proto ((names (list str)) (fns (map str (list str))) (keep (map str bool))
                          (acc (list str))) -> (list str)
@@ -1295,20 +1231,17 @@
         (if (has keep nm)
           (emit-kept-proto (cdr names) fns keep (append (reverse (get fns nm)) acc))
           (emit-kept-proto (cdr names) fns keep acc)))))
-
   ;; Keep only exports that are referenced by downstream modules or the public bundle API.
   (def- filter-used-exports ((ex (list str)) (used (map str bool)) (acc (list str))) -> (list str)
     (if (null ex)
       (reverse acc)
       (let ((nm (car ex)))
         (filter-used-exports (cdr ex) used (if (has used nm) (cons nm acc) acc)))))
-
   ;; Collect all symbols imported from each module across downstream modules + public API.
   (def- add-named-to-set ((names (list str)) (s0 (map str bool))) -> (map str bool)
     (if (null names) s0
       (let ((nm (str-trim (car names))))
         (add-named-to-set (cdr names) (if (> (len nm) 0) (put s0 nm t) s0)))))
-
   (def- collect-imported-from-lines ((lines (list str)) (used-by-mod (map str (map str bool))) (keep-am bool)) -> (map str (map str bool))
     (if (null lines)
       used-by-mod
@@ -1331,20 +1264,17 @@
               (t
                (collect-imported-from-lines (cdr lines) used-by-mod keep-am))))
           (collect-imported-from-lines (cdr lines) used-by-mod keep-am)))))
-
   (def- collect-imported-all ((mods (list (pair str str))) (acc (map str (map str bool))) (folded-am bool)) -> (map str (map str bool))
     (if (null mods) acc
       (let* ((src (cdr (car mods)))
              (keep-am (or (not folded-am) (body-uses-am? (str-split-lines src)))))
         (collect-imported-all (cdr mods)
           (collect-imported-from-lines (str-split-lines src) acc keep-am) folded-am))))
-
   (def- seed-public-exports ((slim bool)) -> (map str (map str bool))
     (put (put (put (map)
       "host" (list-to-set (if slim (list "AlienWebHost") (list "AlienWebHost" "boot")) (map)))
       "native" (list-to-set (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson") (map)))
       "measure" (list-to-set (list "TextMeasurer") (map))))
-
   ;; Exact canonical lines of am_web_host.mjs's legacy <meta name="alien-wasm"> auto-boot tail
   ;; (spaced form + compact Wave 28 form).
   (def- CANON-META-LINE () -> str
@@ -1357,7 +1287,6 @@
     "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));")
   (def- CANON-BOOT-GUARD-COMPACT () -> str
     "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));")
-
   ;; JS-lexically find the exact closing '}' index matching an opening '{' at depth=1.
   ;; Skips quoted strings, nested templates, regex literals, // comments, and /* ... */ block comments.
   ;; Tracks `after-brace?` across whitespace/newlines/comments to fail closed on any ambiguous `}` followed by `/`.
@@ -1403,7 +1332,6 @@
              (let ((nd (if (> ctrl-depth 0) (fx- ctrl-depth 1) 0)))
                (find-js-block-close src (fx+ i 1) depth c "" nd (= ctrl-depth 1) nil)))
             (t (find-js-block-close src (fx+ i 1) depth c "" ctrl-depth nil nil)))))))
-
   ;; True when every byte in s0 is printable ASCII (32..126) or \t/\n/\r (rejects \v, \f, U+2028/2029, etc.).
   (def- ascii-clean-loop? ((s0 str) (i i64)) -> bool
     (if (>= i (len s0)) t
@@ -1411,7 +1339,6 @@
         (if (or (= c 9) (= c 10) (= c 13) (and (>= c 32) (< c 127)))
           (ascii-clean-loop? s0 (fx+ i 1))
           nil))))
-
   ;; Fail-closed JS-lexer removal of the exact canonical <meta name="alien-wasm"> auto-boot tail
   ;; from am_web_host.mjs. Requires: exact meta line on its own line, pure printable-ASCII tail
   ;; (rejecting \f, \v, U+2028/U+2029 even inside // comments), exact `export async function boot() {`,
@@ -1449,7 +1376,6 @@
                         ((or (contains-word? kept "boot" 0) (contains-word? kept "meta" 0))
                          (res/Err "web_bundle: slim host kept prefix still references boot/meta"))
                         (t (res/Ok kept)))))))))))))
-
   ;; True when id is an ALL_CAPS identifier (>= 2 chars, starting with A-Z).
   (def- all-caps-ident-loop? ((s0 str) (i i64)) -> bool
     (if (>= i (len s0)) t
@@ -1457,25 +1383,33 @@
         (if (or (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 95))
           (all-caps-ident-loop? s0 (fx+ i 1))
           nil))))
-
   (def- all-caps-ident? ((s0 str)) -> bool
     (and (>= (len s0) 2) (let ((c0 (byte s0 0))) (and (>= c0 65) (<= c0 90)))
          (all-caps-ident-loop? s0 1)))
-
-  ;; Parse one binding item "<id> = AM.<fn>" -> id (or "").
+  ;; Parse one binding item "<id> = AM.<fn>" or pure arrow "<id> = (<params>) => AM.<fn>(...)" -> id (or "").
   (def- parse-am-alias-item ((item str)) -> str
     (let* ((body (str-trim item))
            (eq (str-index-of body "=")))
       (if (< eq 0) ""
         (let* ((lhs (str-trim (sub body 0 eq)))
                (rhs (str-trim (sub body (fx+ eq 1) (len body)))))
-          (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs)
-                   (str-starts-with rhs "AM.")
-                   (let ((fn (sub rhs 3 (len rhs))))
-                     (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
-            lhs
-            "")))))
-
+          (cond
+            ((not (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs))) "")
+            ((and (str-starts-with rhs "AM.")
+                  (let ((fn (sub rhs 3 (len rhs))))
+                    (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
+             lhs)
+            ((and (str-starts-with rhs "(") (str-ends-with rhs ")"))
+             (let ((ar (str-index-of rhs ")=>AM.")))
+               (if (and (> ar 0) (plain-named-imports? (sub rhs 1 ar) 0 (fx- ar 1)))
+                 (let* ((after (sub rhs (fx+ ar 6) (len rhs)))
+                        (fn (wlex/first-ident after 0))
+                        (fnl (len fn)))
+                   (if (and (> fnl 0) (< fnl (len after)) (= (byte after fnl) 40)
+                            (fx= (find-param-close after (fx+ fnl 1) 1) (fx- (len after) 1)))
+                     lhs ""))
+                 "")))
+            (t ""))))))
   ;; Parse comma-separated pure "<id> = AM.<fn>" items; returns list of (id . raw-item) iff EVERY item matches.
   (def- parse-export-am-alias-items ((items (list str)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null items) (reverse acc)
@@ -1483,34 +1417,35 @@
              (id (parse-am-alias-item it)))
         (if (= (len id) 0) nil
           (parse-export-am-alias-items (cdr items) (cons (cons id it) acc))))))
-
   ;; Parse top-level "export const <id1> = AM.<fn1>[, ...];" -> list of (id . raw-item) or nil.
   (def- parse-export-am-aliases ((ln str)) -> (list (pair str str))
     (if (and (str-starts-with ln "export const ") (str-ends-with ln ";"))
       (let ((body (str-trim (sub ln 13 (fx- (len ln) 1)))))
-        (parse-export-am-alias-items (str-split-comma body) nil))
+        (parse-export-am-alias-items (split-top-comma body 0 0 0 nil) nil))
       nil))
-
-  ;; Count whole-word occurrences of nm in lines.
-  (def- count-word-in-lines ((lines (list str)) (nm str) (acc i64)) -> i64
-    (if (null lines) acc
-      (count-word-in-lines (cdr lines) nm (fx+ acc (if (contains-word? (car lines) nm 0) 1 0)))))
-
-  ;; Filter parsed AM alias pairs, keeping only bindings used externally or elsewhere in the module.
+  ;; Count whole-word occurrences of non-empty nm in s0 (stops early once acc >= 2).
+  (def- count-word-occ-str ((s0 str) (nm str) (from i64) (acc i64)) -> i64
+    (let ((nml (len nm)))
+      (if (or (= nml 0) (>= acc 2)) acc
+        (let ((pos (string-find s0 nm from)))
+          (if (< pos 0) acc
+            (let* ((end (fx+ pos nml))
+                   (ok-l (or (= pos 0) (not (wlex/ident-byte? (byte s0 (fx- pos 1))))))
+                   (ok-r (or (>= end (len s0)) (not (wlex/ident-byte? (byte s0 end))))))
+              (count-word-occ-str s0 nm (if (and ok-l ok-r) end (fx+ pos 1))
+                                  (if (and ok-l ok-r) (fx+ acc 1) acc))))))))
+  ;; Count whole-word occurrences of nm across lines (capped at 2).
+  (def- count-word-occ-lines ((lines (list str)) (nm str) (acc i64)) -> i64
+    (if (or (null lines) (>= acc 2)) acc
+      (count-word-occ-lines (cdr lines) nm (count-word-occ-str (car lines) nm 0 acc))))
+  ;; Filter parsed AM alias pairs, keeping only bindings used externally or referenced more than once in the module.
   (def- keep-live-am-alias-items ((all (list str)) (pairs (list (pair str str))) (used (map str bool))
                                   (acc (list str))) -> (list str)
     (if (null pairs) (reverse acc)
       (let* ((p (car pairs))
              (id (car p))
-             (dead (and (not (has used id)) (= (count-word-in-lines all id 0) 1))))
+             (dead (and (not (has used id)) (= (count-word-occ-lines all id 0) 1))))
         (keep-live-am-alias-items all (cdr pairs) used (if dead acc (cons (cdr p) acc))))))
-
-  ;; Join non-empty string list with "," separator.
-  (def- join-comma-items ((xs (list str)) (first bool) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb)
-      (let (((s1 !strbuf) (if first sb (strbuf-push-str! sb ","))))
-        (join-comma-items (cdr xs) nil (strbuf-push-str! s1 (car xs))))))
-
   ;; Drop dead bindings from top-level "export const <id> = AM.<fn>[, ...];" lines when unused externally & internally.
   (def- prune-dead-am-aliases-lines ((all (list str)) (lines (list str)) (used (map str bool))
                                      (acc (list str))) -> (list str)
@@ -1524,8 +1459,7 @@
               ((null kept) (prune-dead-am-aliases-lines all (cdr lines) used acc))
               ((= (len kept) (len pairs)) (prune-dead-am-aliases-lines all (cdr lines) used (cons raw acc)))
               (t (prune-dead-am-aliases-lines all (cdr lines) used
-                   (cons (cat "export const " (join-comma-items kept t (strbuf-new 64)) ";") acc)))))))))
-
+                   (cons (cat "export const " (str-join-nonempty kept ",") ";") acc)))))))))
   (def- prune-dead-am-aliases-mods ((mods (list (pair str str))) (used-by-mod (map str (map str bool)))
                                     (acc (list (pair str str)))) -> (list (pair str str))
     (if (null mods)
@@ -1537,7 +1471,6 @@
              (kept (if (has used "*") lines (prune-dead-am-aliases-lines lines lines used nil))))
         (prune-dead-am-aliases-mods (cdr mods) used-by-mod
                                     (cons (cons mname (join-lines-loop kept t (strbuf-new 256))) acc)))))
-
   ;; Parse one "NAME = INT" (or "NAME = (-INT)") binding item; returns (name . int-str) or ("" . "").
   (def- parse-local-int-item ((item str)) -> (pair str str)
     (let* ((s0 (str-trim item))
@@ -1551,7 +1484,6 @@
           (if (and (all-caps-ident? lhs) (int-lit? rhs))
             (cons lhs rhs)
             (cons "" ""))))))
-
   ;; Split comma-separated declarators into leading pure ALL_CAPS integer bindings + remaining raw items.
   ;; Respects nested parens/brackets/braces and quotes so arrows/calls with commas stay intact.
   (def- split-top-comma ((s0 str) (i i64) (start i64) (depth i64) (acc (list str))) -> (list str)
@@ -1571,7 +1503,6 @@
             ((and (= c 44) (= depth 0))
              (split-top-comma s0 (fx+ i 1) (fx+ i 1) 0 (cons (sub s0 start i) acc)))
             (t (split-top-comma s0 (fx+ i 1) start depth acc)))))))
-
   ;; Split items into leading ALL_CAPS integer (name . lit) pairs and remaining non-int items.
   (def- split-leading-int-items ((items (list str)) (acc (list (pair str str)))) -> (pair (list (pair str str)) (list str))
     (if (null items) (cons (reverse acc) nil)
@@ -1579,7 +1510,6 @@
         (if (= (len (car kv)) 0)
           (cons (reverse acc) items)
           (split-leading-int-items (cdr items) (cons kv acc))))))
-
   ;; Parse top-level "[export ]const A = 1, B = 2[, rest...];" -> (kvs . remainder-const-line-or-"") or (nil . "").
   ;; Leading unimported ALL_CAPS integer declarators may be split off a local `const` line while preserving order & TDZ.
   (def- parse-local-int-const-line ((ln str) (used (map str bool))) -> (pair (list (pair str str)) str)
@@ -1598,23 +1528,16 @@
           (cond
             ((or (null kvs) (and is-exp (or (not (null rem)) (any-kv-in-map? kvs used)))) (cons nil ""))
             ((null rem) (cons kvs ""))
-            (t (cons kvs (cat "const " (join-comma-items rem t (strbuf-new 64)) ";")))))
+            (t (cons kvs (cat "const " (str-join-nonempty rem ",") ";")))))
         (cons nil ""))))
-
   (def- any-kv-in-map? ((kvs (list (pair str str))) (m (map str bool))) -> bool
     (cond ((null kvs) nil) ((has m (car (car kvs))) t) (t (any-kv-in-map? (cdr kvs) m))))
-
-  (def- put-kvs ((kvs (list (pair str str))) (m (map str str))) -> (map str str)
-    (if (null kvs) m (put-kvs (cdr kvs) (put m (car (car kvs)) (cdr (car kvs))))))
-
   (def- any-kv-in-text? ((kvs (list (pair str str))) (txt str)) -> bool
     (cond ((null kvs) nil) ((contains-word? txt (car (car kvs)) 0) t) (t (any-kv-in-text? (cdr kvs) txt))))
-
   ;; True when a leading prelude line executes no user code (blank, // comment, static import, export { AM };).
   (def- prelude-pass-line? ((tln str)) -> bool
     (or (equal tln "") (str-starts-with tln "//") (str-starts-with tln "import ")
         (export-am-line? tln)))
-
   ;; Format integer (name . lit) pairs back into a minimal "const A=1,B=2;" declaration.
   (def- format-int-const-line ((kvs (list (pair str str))) (first bool) (sb !strbuf)) -> str
     (if (null kvs) (strbuf-to-str (strbuf-push-str! sb ";"))
@@ -1623,7 +1546,6 @@
              ((s2 !strbuf) (strbuf-push-str! s1 (car kv)))
              ((s3 !strbuf) (strbuf-push-str! s2 "=")))
         (format-int-const-line (cdr kvs) nil (strbuf-push-str! s3 (cdr kv))))))
-
   ;; Collect top-level ALL_CAPS integer const declarations strictly in the leading module prelude
   ;; (stopping at the first non-prelude line so TDZ semantics and declaration positions are preserved).
   ;; Each prelude item is (raw-line . kvs-list), with kvs=nil for pass-through lines.
@@ -1639,16 +1561,15 @@
              (rem-ln (cdr pr)))
         (cond
           ((and (not (null kvs)) (= (len rem-ln) 0))
-           (split-prelude-int-consts (cdr lines) used (put-kvs kvs consts) (cons (cons raw kvs) prelude)))
+           (split-prelude-int-consts (cdr lines) used (put-consts-loop kvs consts) (cons (cons raw kvs) prelude)))
           ((not (null kvs))
            (let ((int-ln (format-int-const-line kvs t (strbuf-push-str! (strbuf-new 64) "const "))))
-             (cons (put-kvs kvs consts)
+             (cons (put-consts-loop kvs consts)
                    (cons (reverse (cons (cons int-ln kvs) prelude)) (cons rem-ln (cdr lines))))))
           ((prelude-pass-line? tln)
            (split-prelude-int-consts (cdr lines) used consts (cons (cons raw nil) prelude)))
           (t
            (cons consts (cons (reverse prelude) lines)))))))
-
   ;; Re-emit prelude lines in exact original order, dropping an integer-const line only when zero of its names survive.
   (def- emit-prelude-lines ((prelude (list (pair str (list (pair str str))))) (folded str)
                             (acc (list str))) -> (list str)
@@ -1657,7 +1578,6 @@
         (if (or (null (cdr item)) (any-kv-in-text? (cdr item) folded))
           (emit-prelude-lines (cdr prelude) folded (cons (car item) acc))
           (emit-prelude-lines (cdr prelude) folded acc)))))
-
   ;; Multi-line, regex-aware, ASI-bounded scan of binding LHS declarators (skipping '= <expr>' initializers
   ;; at depth 0, stopping at non-continuing initializer ASI boundaries, and failing closed on /*, unterminated regex, or '}'/'++\n' + '/').
   (def- decl-lhs-shadows? ((src str) (i i64) (end i64) (consts (map str str)) (in-lhs bool) (depth i64)
@@ -1727,7 +1647,6 @@
                ((and in-lhs (has consts id)) t)
                (t (decl-lhs-shadows? src j end consts in-lhs depth lc nkw cstack nil nil nil)))))
           (t (decl-lhs-shadows? src (fx+ i 1) end consts in-lhs depth c "" cstack nil nil nil))))))
-
   ;; Advance past whitespace, newlines, // comments, and closing ')'/']'/'}' to catch parenthesized or destructured
   ;; assignment/for-of targets like ((FOO)) += 1, [FOO] = x, or for ([FOO] of []). Fails closed (-1) on /* comments.
   (def- skip-ws-rparen ((src str) (i i64) (n i64)) -> i64
@@ -1740,7 +1659,6 @@
            (skip-ws-rparen src (wlex/skip-line-cmt src (fx+ i 2)) n))
           ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 42)) -1)
           (t i)))))
-
   ;; True when src[k..] starts an assignment, update, or for-in/for-of target operator
   ;; (=, =>, ++, --, +=, **=, &&=, ||=, ??=, <<=, >>=, >>>=, or whole-word 'in'/'of').
   (def- assign-or-update-at? ((src str) (k i64) (n i64)) -> bool
@@ -1756,7 +1674,6 @@
             (and (= c0 62) (= c1 62) (= c2 62) (= c3 61))
             (and (or (and (= c0 111) (= c1 102)) (and (= c0 105) (= c1 110)))
                  (or (>= (fx+ k 2) n) (not (wlex/ident-byte? c2))))))))
-
   ;; Fail-closed, regex-aware check whether module body shadows or assigns/updates any local constant via
   ;; single/multi-line bindings, destructuring, function/method/arrow parameters, catch bindings, or updates.
   (def- mod-shadows-local-const? ((src str) (i i64) (prev-c i64) (prev-kw str) (cstack (list bool))
@@ -1835,7 +1752,6 @@
                   t)
                  (t (mod-shadows-local-const? src j lc nkw cstack nil nil nil consts)))))
             (t (mod-shadows-local-const? src (fx+ i 1) c "" cstack nil (= c 125) nil consts)))))))
-
   ;; Fold intra-module leading-prelude ALL_CAPS integer consts in one consumer module when zero shadowing exists.
   (def- fold-local-consts-mod ((src str) (used (map str bool))) -> str
     (if (str-contains src "/*") src
@@ -1852,7 +1768,6 @@
                      (kept (emit-prelude-lines prelude folded nil)))
                 (if (null kept) folded
                   (cat (join-lines-loop kept t (strbuf-new 128)) "\n" folded)))))))))
-
   (def- fold-local-consts-mods ((mods (list (pair str str))) (used-by-mod (map str (map str bool)))
                                 (acc (list (pair str str)))) -> (list (pair str str))
     (if (null mods)
@@ -1862,12 +1777,10 @@
              (used (if (has used-by-mod mname) (get used-by-mod mname) (map))))
         (fold-local-consts-mods (cdr mods) used-by-mod
                                 (cons (cons mname (if (has used "*") (cdr m) (fold-local-consts-mod (cdr m) used))) acc)))))
-
   ;; Collect AM.<IDENT> references across all consumer module sources.
   (def- collect-am-refs-mods ((mods (list (pair str str))) (acc (map str bool))) -> (map str bool)
     (if (null mods) acc
       (collect-am-refs-mods (cdr mods) (collect-am-refs-str (cdr (car mods)) 0 acc))))
-
   ;; Fold AM.<CONST> -> <INT> across all consumer module sources.
   (def- fold-consumer-mods ((mods (list (pair str str))) (consts (map str str))
                             (acc (list (pair str str)))) -> (list (pair str str))
@@ -1876,7 +1789,6 @@
       (let ((m (car mods)))
         (fold-consumer-mods (cdr mods) consts
                             (cons (cons (car m) (fold-consts-loop (cdr m) 0 consts t 0 "" nil nil nil 0 0 nil (strbuf-new 256))) acc)))))
-
   ;; Checked bundler with slim option (slim=t requires and strips the canonical legacy boot() tail).
   (def bundle-core-js-checked-opts ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
                                     (gest-src str) (rec-src str) (host-src str) (slim bool)) -> (res/Result str str)
@@ -1919,35 +1831,24 @@
                       (cat (join-lines-loop surviving t (strbuf-new 128)) "\n" proto-folded)))
                   proto-src))
               (all-mods (cons (cons "protocol" proto-eff) consumers-eff)))
-         (bundle-mods-loop all-mods (map) used-by-mod can-fold slim (map) nil nil nil)))))
-
+         (bundle-mods-loop all-mods (map) used-by-mod can-fold slim (map) nil nil nil (and slim can-fold) (map) (map) nil nil)))))
   ;; Checked bundler returning Result(bundle, err) for pure unit testing and fail-closed builds.
   (def bundle-core-js-checked ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
                                (gest-src str) (rec-src str) (host-src str)) -> (res/Result str str)
     (bundle-core-js-checked-opts proto-src codec-src meas-src nat-src gest-src rec-src host-src nil))
-
   ;; Consolidate the 7 core ES module sources into one single-file alien_touch_web.mjs module.
   (def bundle-core-js-sources ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
                                (gest-src str) (rec-src str) (host-src str)) -> str
     (match (bundle-core-js-checked proto-src codec-src meas-src nat-src gest-src rec-src host-src)
-      ((res/Ok bs) bs)
-      ((res/Err msg) (error msg))))
-
+      ((res/Ok bs) bs) ((res/Err msg) (error msg))))
   ;; Slim single-file alien_touch_web.mjs for apps with custom bootstrap (omits legacy boot() & unused TextMeasurer export).
   (def bundle-core-js-slim ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
                             (gest-src str) (rec-src str) (host-src str)) -> str
     (match (bundle-core-js-checked-opts proto-src codec-src meas-src nat-src gest-src rec-src host-src t)
-      ((res/Ok bs) bs)
-      ((res/Err msg) (error msg))))
-
+      ((res/Ok bs) bs) ((res/Err msg) (error msg))))
   ;; Pure quote/template/regex-safe JS comment and horizontal-whitespace minifier.
-  (def minify-glue-js ((src str)) -> str
-    (wlex/minify-glue-js src))
-
+  (def minify-glue-js ((src str)) -> str (wlex/minify-glue-js src))
   ;; Pure comment and whitespace CSS minifier preserving strings, url(...), and calc() spaces.
-  (def minify-css ((src str)) -> str
-    (wlex/minify-css src))
-
+  (def minify-css ((src str)) -> str (wlex/minify-css src))
   ;; Rewrite app/playground imports & re-exports of ./am_web_{host,native,measure}.mjs to ./alien_touch_web.mjs.
-  (def rewrite-core-imports ((src str)) -> str
-    (wlex/rewrite-core-imports src)))
+  (def rewrite-core-imports ((src str)) -> str (wlex/rewrite-core-imports src)))
