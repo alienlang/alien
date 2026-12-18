@@ -72,7 +72,7 @@
   (def stream-open-limited ((s str) (lim m/Limits)) -> (r/Result Stream str)
     (if (not (limits-ok? lim)) (r/Err "arrow: invalid limits")
       (ok-let ((x (schema-frame s lim)))
-        (r/Ok (make-stream s (car x) (cdr x) (map) (rd/dict-fields (m/schema-fields (car x)) 0 (map)) lim 0 0 nil)))))
+        (r/Ok (make-stream s (car x) (cdr x) (rd/empty-dicts) (rd/dict-fields (m/schema-fields (car x)) 0 (map)) lim 0 0 nil)))))
 
   ;; Opens a stream under the default limits.
   (def stream-open ((s str)) -> (r/Result Stream str) (stream-open-limited s (m/default-limits)))
@@ -265,7 +265,7 @@
             (t (let* ((fl (bytes-u32-at s (fx- n 10))) (fs (fx- (fx- n 10) fl)))
                  (if (or (fx>= fl 2147483648) (fx> fl (m/limits-metadata lim)) (fx< fs 8)) (r/Err "arrow: invalid footer length")
                    (ok-let ((ft (m/parse-footer s fs (fx- n 10) lim)) (_b (m/check-blocks ft fs))
-                            (x (load-file-dicts s ft fs lim 0 (map) 0 (rd/dict-fields (m/schema-fields (m/footer-schema ft)) 0 (map)))))
+                            (x (load-file-dicts s ft fs lim 0 (rd/empty-dicts) 0 (rd/dict-fields (m/schema-fields (m/footer-schema ft)) 0 (map)))))
                      (r/Ok (make-file s ft fs (car x) lim (cdr x))))))))))
 
   ;; Opens a file under the default limits.

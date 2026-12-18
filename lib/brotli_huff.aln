@@ -415,6 +415,11 @@
               (res/Err (HuffCorrupt "simple-dup-sym")))
              (t (read-simple-syms (cdr p) (fx+ i 1) nsym albits alpha (i32-vec-set syms i s)))))))))
 
+  ;; Overflow-safe check that finished aux entries + positive need fit within max-aux without 61-bit wraparound.
+  (def- aux-fits? ((st BrBits) (need i64)) -> bool
+    (let ((cur (brbits-aux st)) (cap (brbits-max-aux st)))
+      (and (fx>= cur 0) (fx>= cap cur) (fx<= need (fx- cap cur)))))
+
   ;; Decode an RFC 7932 section 3.4 simple prefix code (1..4 symbols) in O(1) time and space.
   (def- read-simple-code ((st BrBits) (alpha i64)) -> (res/Result (pair HuffTable BrBits) HuffErr)
     (match (br-read-bits st 2)
@@ -423,7 +428,7 @@
        (let* ((nsym (fx+ (car p0) 1))
               (rbits (cond ((fx= nsym 1) 0) ((fx= nsym 2) 1) ((fx= nsym 3) 2) (t 3)))
               (est-sz (fxshl 1 rbits)))
-         (if (fx> (fx+ (brbits-aux (cdr p0)) (fx+ est-sz 8)) (brbits-max-aux (cdr p0)))
+         (if (not (aux-fits? (cdr p0) (fx+ est-sz 8)))
            (res/Err (HuffAux))
            (let ((albits (br-bit-len (fx- alpha 1))))
              (match (read-simple-syms (cdr p0) 0 nsym albits alpha (i32-vec-make 4 0))
@@ -534,7 +539,7 @@
   ;; Decode an RFC 7932 section 3.5 complex prefix code with two-stage aux checks before allocation.
   (def- read-complex-code ((st BrBits) (hskip i64) (alpha i64)) -> (res/Result (pair HuffTable BrBits) HuffErr)
     ;; Stage (a): check header-known peak = current aux + scratch (alpha + 64) + 256-entry root table.
-    (if (fx> (fx+ (brbits-aux st) (fx+ (fx+ alpha 64) 256)) (brbits-max-aux st))
+    (if (not (aux-fits? st (fx+ (fx+ alpha 64) 256)))
       (res/Err (HuffAux))
       (match (read-cl-lens-loop st hskip 32 0 0 (i32-vec-make 18 0))
         ((res/Err e) (res/Err e))
@@ -817,8 +822,8 @@
   (def br-read-prefix-trees-flat ((st BrBits) (count i64) (alpha i64))
     -> (res/Result (pair (pair i32-vec i32-vec) BrBits) HuffErr)
     (cond
-      ((fx< count 0) (res/Err (HuffCorrupt "bad-tree-count")))
-      ((fx<= count 1)
+      ((fx<= count 0) (res/Err (HuffCorrupt "bad-tree-count")))
+      ((fx= count 1)
        (match (br-read-prefix-code st alpha)
          ((res/Err e) (res/Err e))
          ((res/Ok p)
