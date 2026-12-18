@@ -290,11 +290,13 @@
     (if (fx< i 0) out
       (hidden e keep (fx- i 1) (if (and (fx< (i32-vec-ref e i) 0) (not (g/has-node? keep i))) (cons i out) out))))
 
-  ;; Requires distinct, in-range query IDs; evidence may fix any of these variables.
+  ;; Requires distinct, in-range query IDs (zero-alloc fast path for single-variable queries).
   (def- query-vars? ((vs (list i64)) (s (list i64)) (n i64)) -> bool
-    (or (null vs)
-        (let ((v (car vs)))
-          (and (g/valid-node? v n) (not (g/has-node? s v)) (query-vars? (cdr vs) (cons v s) n)))))
+    (cond
+      ((null vs) t)
+      ((and (null s) (null (cdr vs))) (g/valid-node? (car vs) n))
+      (t (let ((v (car vs)))
+           (and (g/valid-node? v n) (not (g/has-node? s v)) (query-vars? (cdr vs) (cons v s) n))))))
 
   ;; Validates the query and sum-eliminates hidden variables before any maximization.
   (def- marginalize ((net g/BnGraph) (keep (list i64)) (e i32-vec)) -> (r/Result Elim str)
@@ -347,7 +349,7 @@
           (if (not (p/finite? z)) (r/Err "bn: impossible evidence")
             (r/Ok (make-BnDistribution z (as-probs! raw 0 count (if normalize z 0.0) (f64-vec-make count 0.0)))))))))
 
-  ;; --- Fast arena-backed bitmask linear-space VE for binary DAGs (n <= 58) ---
+  ;; --- Fast flat-slab delta-stride linear-space VE for binary DAGs (n <= 58) ---
   ;; Preserves exact storage/work/factor limits and falls back to exact log-space on zero mass or non-finite values.
 
   ;; Scatters consecutive bits of j into the set bit positions of mask (lowest set bit first).
@@ -362,144 +364,265 @@
       (let ((bit (fxand mask (fx- 0 mask))))
         (bit-pack s (fxxor mask bit) (if (fx= (fxand s bit) 0) out (fxor out b)) (fxshl b 1)))))
 
-  ;; Builds evidence bitmasks (ev-mask = observed bits, ev-val = observed-as-1 bits).
-  (def- build-ev-masks ((e i32-vec) (i i64) (n i64) (em i64) (ev i64)) -> (values i64 i64)
-    (if (fx= i n) (values em ev)
-      (let ((x (i32-vec-ref e i)) (bit (fxshl 1 i)))
-        (if (fx< x 0)
-          (build-ev-masks e (fx+ i 1) n em ev)
-          (build-ev-masks e (fx+ i 1) n (fxor em bit) (if (fx= x 1) (fxor ev bit) ev))))))
+  ;; Validates binary evidence entries in [-1, 1] and builds (ok, ev-mask, ev-val) in one pass.
+  (def- build-ev-masks ((e i32-vec) (i i64) (n i64) (em i64) (ev i64)) -> (values bool i64 i64)
+    (if (fx= i n) (values t em ev)
+      (let ((x (i32-vec-ref e i)))
+        (cond
+          ((fx= x -1) (build-ev-masks e (fx+ i 1) n em ev))
+          ((fx= x 0) (build-ev-masks e (fx+ i 1) n (fxor em (fxshl 1 i)) ev))
+          ((fx= x 1) (let ((bit (fxshl 1 i))) (build-ev-masks e (fx+ i 1) n (fxor em bit) (fxor ev bit))))
+          (t (values nil 0 0))))))
 
-  ;; Slices one ascending-bit-order binary CPT directly on observed evidence bitmask ev-val (zero parent list walk).
-  (def- bin-slice-sorted! ((out !f64-vec) (scpt f64-vec) (fam-mask i64) (free-mask i64) (ev-val i64)
-                           (j i64) (cnt i64)) -> f64-vec
-    (if (fx= j cnt) out
+  ;; Copies cnt doubles from src[soff..soff+cnt-1] into dst[doff..doff+cnt-1] (dst at param 0 -> .lambda PTW!).
+  (def- slab-copy-at! ((dst !f64-vec) (j i64) (doff i64) (src &f64-vec) (soff i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) dst
+      (slab-copy-at! (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) (fx+ j 1) doff src soff cnt)))
+
+  ;; Slices one ascending-bit-order binary CPT directly into slab[dst..dst+cnt-1] on observed evidence bitmask ev-val.
+  (def- slab-slice! ((slab !f64-vec) (j i64) (dst i64) (scpt f64-vec) (fam-mask i64) (free-mask i64)
+                     (ev-val i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt) slab
       (let* ((s (fxor (bit-spread j free-mask 0) ev-val))
              (idx (bit-pack s fam-mask 0 1)))
-        (bin-slice-sorted! (f64-vec-set out j (f64-vec-ref scpt idx)) scpt fam-mask free-mask ev-val (fx+ j 1) cnt))))
+        (slab-slice! (f64-vec-set slab (fx+ dst j) (f64-vec-ref scpt idx)) (fx+ j 1) dst scpt fam-mask free-mask ev-val cnt))))
 
-  ;; Builds initial restricted binary family masks into fb[0..n-1] directly from cached graph-fam-masks.
-  (def- bin-init-masks! ((fb !i64-vec) (fm i64-vec) (inv-em i64) (i i64) (n i64)) -> !i64-vec
-    (if (fx= i n) fb
-      (bin-init-masks! (i64-vec-set fb i (fxand (i64-vec-ref fm i) inv-em)) fm inv-em (fx+ i 1) n)))
+  ;; Scales slab[dst..dst+cnt-1] in place by inv (zero allocation when extreme-scale rescaling triggers).
+  (def- slab-scale! ((slab !f64-vec) (j i64) (dst i64) (cnt i64) (inv f64)) -> !f64-vec
+    (if (fx>= j cnt) slab
+      (let ((p (fx+ dst j)))
+        (slab-scale! (f64-vec-set slab p (f64* (f64-vec-ref slab p) inv)) (fx+ j 1) dst cnt inv))))
 
-  ;; Validates initial binary factor limits in one zero-allocation pass, returning (values ok live left).
-  (def- bin-init-check ((fb &i64-vec) (fm i64-vec) (i i64) (n i64) (cap i64) (cells i64)
-                        (live i64) (left i64)) -> (values bool i64 i64)
-    (if (fx= i n) (values t live left)
-      (let* ((kall (i64-popcnt (i64-vec-ref fm i)))
-             (cnt (fxshl 1 (i64-popcnt (i64-vec-ref fb i)))))
-        (if (or (fx> cnt cap) (fx> cnt (fx- cells live)) (not (p/fits? cnt kall left)))
-          (values nil live left)
-          (bin-init-check fb fm (fx+ i 1) n cap cells (fx+ live cnt) (fx- left (fx* cnt kall)))))))
+  ;; Scans maximum entry in slab[i..end-1] (eliminates scratch slot so slab never exceeds max-cells).
+  (def- slab-max ((slab &f64-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end) mx
+      (let ((w (f64-vec-ref slab i)))
+        (slab-max slab (fx+ i 1) end (if (f64> w mx) w mx)))))
 
-  ;; Populates initial linear-space family tables in fd[0..n-1] (O(1) zero-alloc reuse for unobserved families; fd unique).
-  (def- bin-init-fill-fd! ((fd (!vec f64-vec)) (fb &i64-vec) (fm i64-vec) (scpts (vec f64-vec)) (ev i64)
-                           (i i64) (n i64)) -> (!vec f64-vec)
-    (if (fx= i n) fd
-      (let* ((famm (i64-vec-ref fm i)) (fmask (i64-vec-ref fb i)) (scpt (at scpts i))
-             (data (if (fx= famm fmask) scpt
-                     (let ((cnt (fxshl 1 (i64-popcnt fmask))))
-                       (bin-slice-sorted! (f64-vec-make cnt 0.0) scpt famm fmask (fxand ev famm) 0 cnt)))))
-        (bin-init-fill-fd! (put fd i data) fb fm scpts ev (fx+ i 1) n))))
-
-  ;; Partitions active factor masks fb[0..nf-1] in place into outside fb[0..nleft-1] and bucket fb[n..n+nb-1],
-  ;; recording bucket indices in fb[2n..2n+nb-1], outside indices in fb[3n..3n+nleft-1],
-  ;; bucket v-bit strides in fb[4n..4n+nb-1], and (nb, nleft, scope, cost) in fb[5n..5n+3].
-  (def- bin-part-fb! ((fb !i64-vec) (vbit i64) (vmask i64) (j i64) (nf i64) (n i64)
-                      (nb i64) (nleft i64) (scope i64) (cost i64)) -> !i64-vec
-    (if (fx= j nf)
-      (let ((m0 (fx* 5 n)))
-        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set fb m0 nb) (fx+ m0 1) nleft) (fx+ m0 2) scope) (fx+ m0 3) cost))
-      (let ((m (i64-vec-ref fb j)))
-        (if (not (fx= (fxand m vbit) 0))
-          (let ((vstr (fxshl 1 (i64-popcnt (fxand m vmask)))))
-            (bin-part-fb!
-              (i64-vec-set (i64-vec-set (i64-vec-set fb (fx+ n nb) m) (fx+ (fxshl n 1) nb) j) (fx+ (fxshl n 2) nb) vstr)
-              vbit vmask (fx+ j 1) nf n (fx+ nb 1) nleft (fxor scope m) (fx+ cost (fx+ 1 (i64-popcnt m)))))
-          (bin-part-fb! (i64-vec-set (i64-vec-set fb nleft m) (fx+ (fx* 3 n) nleft) j)
-            vbit vmask (fx+ j 1) nf n nb (fx+ nleft 1) scope cost)))))
-
-  ;; Copies bucket tables into fd[n..n+nb-1] using recorded indices fb[2n..2n+nb-1].
-  (def- bin-copy-bkt-fd! ((fd (!vec f64-vec)) (fb &i64-vec) (n i64) (k i64) (nb i64)) -> (!vec f64-vec)
-    (if (fx= k nb) fd
-      (let ((d (at fd (i64-vec-ref fb (fx+ (fxshl n 1) k)))))
-        (bin-copy-bkt-fd! (put fd (fx+ n k) d) fb n (fx+ k 1) nb))))
-
-  ;; Compacts outside tables into fd[0..nleft-1] using recorded ascending indices fb[3n..3n+nleft-1] (safe in place since idx >= k).
-  (def- bin-compact-out-fd! ((fd (!vec f64-vec)) (fb &i64-vec) (n i64) (k i64) (nleft i64)) -> (!vec f64-vec)
-    (if (fx= k nleft) fd
-      (let ((src (i64-vec-ref fb (fx+ (fx* 3 n) k))))
-        (if (fx= src k)
-          (bin-compact-out-fd! fd fb n (fx+ k 1) nleft)
-          (let ((d (at fd src)))
-            (bin-compact-out-fd! (put fd k d) fb n (fx+ k 1) nleft))))))
-
-  ;; Sums lengths of bucket factor tables fd[n..n+nb-1] to update live-cell accounting.
-  (def- bin-gone-cells ((fd (&vec f64-vec)) (off i64) (k i64) (nb i64) (acc i64)) -> i64
-    (if (fx= k nb) acc
-      (bin-gone-cells fd off (fx+ k 1) nb (fx+ acc (f64-vec-len (at fd (fx+ off k)))))))
-
-  ;; Evaluates linear-space product of factors at offset off for bitmask assignment s (used in general finalize).
-  (def- bin-prod ((fb &i64-vec) (fd (&vec f64-vec)) (off i64) (nb i64) (s i64) (k i64) (acc f64)) -> f64
-    (if (fx= k nb) acc
-      (let* ((idx0 (fx+ off k)) (m (i64-vec-ref fb idx0)) (idx (bit-pack s m 0 1))
-             (x (f64-vec-ref (at fd idx0) idx)))
-        (bin-prod fb fd off nb s (fx+ k 1) (f64* acc x)))))
-
-  ;; Fused two-branch bucket product for v=0 and v=1 in ONE pass: computes bit-pack once per factor and flips v-stride bit.
-  (def- bin-prod2 ((fb &i64-vec) (fd (&vec f64-vec)) (n i64) (nb i64) (s0 i64) (k i64) (a0 f64) (a1 f64)) -> f64
-    (if (fx= k nb) (f64+ a0 a1)
-      (let* ((idx0 (fx+ n k)) (m (i64-vec-ref fb idx0)) (i0 (bit-pack s0 m 0 1))
-             (vstr (i64-vec-ref fb (fx+ (fxshl n 2) k))) (d (at fd idx0)))
-        (bin-prod2 fb fd n nb s0 (fx+ k 1) (f64* a0 (f64-vec-ref d i0)) (f64* a1 (f64-vec-ref d (fxor i0 vstr)))))))
-
-  ;; Sum-eliminates binary variable vbit across bucket fb[n..n+nb-1]/fd[n..n+nb-1] into exact-sized out[0..cnt-1],
-  ;; using single-pass fused bin-prod2 and returning (values out max-entry).
-  (def- bin-elim-cells! ((out !f64-vec) (fb &i64-vec) (fd (&vec f64-vec)) (n i64) (nb i64)
-                         (omask i64) (j i64) (cnt i64) (mx f64)) -> (values f64-vec f64)
-    (if (fx= j cnt) (values out mx)
-      (let ((w (bin-prod2 fb fd n nb (bit-spread j omask 0) 0 1.0 1.0)))
-        (bin-elim-cells! (f64-vec-set out j w) fb fd n nb omask (fx+ j 1) cnt (if (f64> w mx) w mx)))))
-
-  ;; Eliminates all unobserved hidden variables in hm following the precomputed build-time min-fill order ord[0..n-1].
-  ;; If a static-order step hits any limit, returns status 1 (fallback to exact dynamic min-fill log-space path).
-  (def- bin-elim-ord! ((fb !i64-vec) (fd (!vec f64-vec)) (ord i32-vec) (oi i64) (hm i64) (rem i64)
-                       (nf i64) (n i64) (cap i64) (cells i64) (live i64) (left i64) (lscale f64))
-      -> (tuple i64 i64 i64 i64 f64 i64-vec (vec f64-vec))
+  ;; Compacts all currently live factors (fb[j] >= 0) from src tightly into dst[0..live-1].
+  (def- compact-slab! ((dst !f64-vec) (fb &i64-vec) (src &f64-vec) (j i64) (n i64) (top i64)) -> !f64-vec
     (cond
-      ((fx= hm 0) (vec 0 nf live left lscale fb fd))
-      ((fx= oi n) (vec 0 nf live left lscale fb fd))
-      (t (let* ((v (i32-vec-ref ord oi)) (vbit (fxshl 1 v)))
-           (if (fx= (fxand hm vbit) 0)
-             (bin-elim-ord! fb fd ord (fx+ oi 1) hm rem nf n cap cells live left lscale)
-             (let* ((sq (fx* n n)) (nleft0 (fx- left (fx* sq (fx+ 1 rem)))))
-               (if (fx< nleft0 0)
-                 (vec 1 nf live nleft0 lscale fb fd)
-                 (let* (((fb1 !i64-vec) (bin-part-fb! fb vbit (fx- vbit 1) 0 nf n 0 0 0 0))
-                        (m0 (fx* 5 n)) (nb (i64-vec-ref fb1 m0)) (nleft (i64-vec-ref fb1 (fx+ m0 1)))
-                        (scope (i64-vec-ref fb1 (fx+ m0 2))) (cost (i64-vec-ref fb1 (fx+ m0 3)))
-                        (omask (fxand scope (fxxor vbit -1))) (cnt (fxshl 1 (i64-popcnt omask))))
-                   (if (or (fx> cnt cap) (not (p/fits? cnt 2 cap)) (fx> cnt (fx- cells live))
-                           (not (p/fits? (fxshl cnt 1) cost nleft0)))
-                     (vec 1 nf live nleft0 lscale fb1 fd)
-                     (let* (((fd1 (!vec f64-vec)) (bin-compact-out-fd! (bin-copy-bkt-fd! fd fb1 n 0 nb) fb1 n 0 nleft))
-                            (gone (bin-gone-cells fd1 n 0 nb 0)))
-                       (bind (raw mx) (bin-elim-cells! (f64-vec-make cnt 0.0) fb1 fd1 n nb omask 0 cnt 0.0)
-                         (if (not (and (f64> mx 1e-250) (f64< mx 1e250)))
-                           (vec 1 nf live nleft0 lscale fb1 fd1)
-                           (let* ((need-sc (or (f64< mx 1e-100) (f64> mx 1e100)))
-                                  (nlscale (if need-sc (f64+ lscale (m/log mx)) lscale))
-                                  (out (if need-sc (f64-vec-scale raw (f64/ 1.0 mx)) raw)))
-                             (bin-elim-ord! (i64-vec-set fb1 nleft omask) (put fd1 nleft out) ord (fx+ oi 1)
-                               (fxxor hm vbit) (fx- rem 1) (fx+ nleft 1) n cap cells
-                               (fx+ (fx- live gone) cnt) (fx- nleft0 (fx* (fxshl cnt 1) cost)) nlscale))))))))))))))
+      ((fx= j n) dst)
+      ((fx< (i64-vec-ref fb j) 0) (compact-slab! dst fb src (fx+ j 1) n top))
+      (t (let ((old (i64-vec-ref fb (fx+ n j))) (flen (i64-vec-ref fb (fx+ (fxshl n 1) j))))
+           (compact-slab! (slab-copy-at! dst 0 top src old flen) fb src (fx+ j 1) n (fx+ top flen))))))
 
-  ;; Fast 1-unobserved-variable finalize: multiplies remaining scalar/1-bit factors for x=0 and x=1 in one pass.
-  (def- bin-final1 ((fms &i64-vec) (fds (vec f64-vec)) (j i64) (nf i64) (a f64) (b f64)) -> (values f64 f64)
-    (if (fx= j nf) (values a b)
-      (let ((d (at fds j)) (m (i64-vec-ref fms j)))
-        (bin-final1 fms fds (fx+ j 1) nf (f64* a (f64-vec-ref d 0)) (f64* b (f64-vec-ref d (if (fx= m 0) 0 1)))))))
+  ;; Recomputes compacted offsets fb[n+j] in-place for all live factors (fb[j] >= 0), storing new top at fb[6n+6].
+  (def- compact-fb! ((fbx !i64-vec) (j i64) (n i64) (top i64)) -> !i64-vec
+    (cond
+      ((fx= j n) (i64-vec-set fbx (fx+ (fx* 6 n) 6) top))
+      ((fx< (i64-vec-ref fbx j) 0) (compact-fb! fbx (fx+ j 1) n top))
+      (t (let ((flen (i64-vec-ref fbx (fx+ (fxshl n 1) j))))
+           (compact-fb! (i64-vec-set fbx (fx+ n j) top) (fx+ j 1) n (fx+ top flen))))))
+
+  ;; Marks every bucket slot bit set in dmask as dead (-1) in fb[0..n-1].
+  (def- clear-dead! ((fb !i64-vec) (dmask i64)) -> !i64-vec
+    (if (fx= dmask 0) fb
+      (clear-dead! (i64-vec-set fb (i64-ctz dmask) -1) (fxand dmask (fx- dmask 1)))))
+
+  ;; Initializes factor masks fb[0..n-1], offsets fb[n..2n-1], lengths fb[2n..3n-1], and checks ProbLimits in one pass.
+  ;; Metadata stored at fb[6n..6n+3] = (ok, live, left, top); top starts at 0 (strictly <= cells!).
+  (def- bin-init-meta! ((fb !i64-vec) (i i64) (fm i64-vec) (inv-em i64) (n i64) (cap i64) (cells i64)
+                        (live i64) (left i64) (top i64)) -> !i64-vec
+    (if (fx= i n)
+      (let ((m0 (fx* 6 n)))
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set fb m0 1) (fx+ m0 1) live) (fx+ m0 2) left) (fx+ m0 3) top))
+      (let* ((famm (i64-vec-ref fm i)) (fmask (fxand famm inv-em))
+             (kall (i64-popcnt famm)) (cnt (fxshl 1 (i64-popcnt fmask))))
+        (if (or (fx> cnt cap) (fx> cnt (fx- cells live)) (not (p/fits? cnt kall left)))
+          (i64-vec-set fb (fx* 6 n) 0)
+          (bin-init-meta!
+            (i64-vec-set (i64-vec-set (i64-vec-set fb i fmask) (fx+ n i) top) (fx+ (fxshl n 1) i) cnt)
+            (fx+ i 1) fm inv-em n cap cells (fx+ live cnt) (fx- left (fx* cnt kall)) (fx+ top cnt))))))
+
+  ;; Populates initial linear-space family tables directly into flat slab (zero per-factor f64-vec allocations).
+  (def- bin-init-slab! ((slab !f64-vec) (i i64) (fb &i64-vec) (fm i64-vec) (scpts (vec f64-vec)) (ev i64) (n i64)) -> !f64-vec
+    (if (fx= i n) slab
+      (let* ((famm (i64-vec-ref fm i)) (fmask (i64-vec-ref fb i))
+             (dst (i64-vec-ref fb (fx+ n i))) (cnt (i64-vec-ref fb (fx+ (fxshl n 1) i)))
+             (scpt (at scpts i))
+             ((s1 !f64-vec) (if (fx= famm fmask)
+                              (slab-copy-at! slab 0 dst scpt 0 cnt)
+                              (slab-slice! slab 0 dst scpt famm fmask (fxand ev famm) cnt))))
+        (bin-init-slab! s1 (fx+ i 1) fb fm scpts ev n))))
+
+  ;; 6-GPR-param bitmask-guided bucket collector (0 TLS spills, .lambda PTW!): visits ONLY live slots in rem via i64-ctz.
+  ;; pk = (gone << 32) | (cost << 16) | ((slot0 + 1) << 8) | nb (fits 58 bits for n <= 58, max-cells <= 2^25).
+  ;; Stores (nb, slot0, scope, cost, gone, dead-mask) at fb[6n..6n+5].
+  (def- bin-part-fb! ((fb !i64-vec) (rem i64) (vbit i64) (n i64) (scope i64) (pk i64)) -> !i64-vec
+    (if (fx= rem 0)
+      (let ((m0 (fx* 6 n)))
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set fb m0 (fxand pk 255))
+                       (fx+ m0 1) (fx- (fxand (fxshr pk 8) 255) 1))
+                       (fx+ m0 2) scope) (fx+ m0 3) (fxand (fxshr pk 16) 65535)) (fx+ m0 4) (fxshr pk 32)))
+      (let* ((j (i64-ctz rem)) (nrem (fxand rem (fx- rem 1))) (m (i64-vec-ref fb j)))
+        (if (fx= (fxand m vbit) 0)
+          (bin-part-fb! fb nrem vbit n scope pk)
+          (let* ((nb (fxand pk 255))
+                 (foff (i64-vec-ref fb (fx+ n j)))
+                 (flen (i64-vec-ref fb (fx+ (fxshl n 1) j)))
+                 (vstr (fxshl 1 (i64-popcnt (fxand m (fx- vbit 1)))))
+                 (m0 (fx* 6 n))
+                 (dmask (fxor (i64-vec-ref fb (fx+ m0 5)) (fxshl 1 j)))
+                 (sadd (if (fx= nb 0) (fxshl (fx+ j 1) 8) 0))
+                 (npk (fx+ (fx+ (fx+ pk 1) sadd) (fx+ (fxshl (fx+ 1 (i64-popcnt m)) 16) (fxshl flen 32))))
+                 ((fb1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set fb
+                                    (fx+ (fx* 3 n) nb) foff) (fx+ (fxshl n 2) nb) vstr) (fx+ (fx* 5 n) nb) m)
+                                    (fx+ m0 5) dmask)))
+            (bin-part-fb! fb1 nrem vbit n (fxor scope m) npk))))))
+
+  ;; Fills exact bit-transition deltas fb[off..off+B-1] for one bucket factor mask mk over output mask omask.
+  (def- fill-delta-k! ((fb !i64-vec) (off i64) (mk i64) (rem i64) (sum-s i64)) -> !i64-vec
+    (if (fx= rem 0) fb
+      (let* ((bit (fxand rem (fx- 0 rem)))
+             (s (if (fx= (fxand mk bit) 0) 0 (fxshl 1 (i64-popcnt (fxand mk (fx- bit 1)))))))
+        (fill-delta-k! (i64-vec-set fb off (fx- s sum-s)) (fx+ off 1) mk (fxxor rem bit) (fx+ sum-s s)))))
+
+  ;; Fills delta tables for all nb bucket factors directly into tail fb[dbase..dbase+nb*B-1] (zero extra dbuf alloc!).
+  (def- fill-deltas-in! ((fb !i64-vec) (k i64) (mbase i64) (dbase i64) (omask i64) (nb i64) (b i64)) -> !i64-vec
+    (if (fx= k nb) fb
+      (let ((mk (i64-vec-ref fb (fx+ mbase k))))
+        (fill-deltas-in! (fill-delta-k! fb (fx+ dbase (fx* k b)) mk omask 0)
+          (fx+ k 1) mbase dbase omask nb b))))
+
+  ;; Specialized 1-factor delta-stride elimination directly into slab[out..out+cnt-1] (eliminates leaf bit-spread/pack!).
+  (def- bin-elim-nb1! ((slab !f64-vec) (j i64) (fb &i64-vec) (d0 i64) (out i64) (cnt i64)
+                       (i0 i64) (vs0 i64)) -> !f64-vec
+    (let* ((w (f64+ (f64-vec-ref slab i0) (f64-vec-ref slab (fx+ i0 vs0))))
+           ((s1 !f64-vec) (f64-vec-set slab (fx+ out j) w))
+           (jn (fx+ j 1)))
+      (if (fx= jn cnt) s1
+        (let ((ni0 (fx+ i0 (i64-vec-ref fb (fx+ d0 (i64-ctz jn))))))
+          (bin-elim-nb1! s1 jn fb d0 out cnt ni0 vs0)))))
+
+  ;; Specialized 2-factor register-resident delta-stride elimination directly into slab[out..out+cnt-1].
+  (def- bin-elim-nb2! ((slab !f64-vec) (j i64) (fb &i64-vec) (d0 i64) (out i64) (cnt i64) (b i64)
+                       (i0 i64) (vs0 i64) (i1 i64) (vs1 i64)) -> !f64-vec
+    (let* ((w (f64+ (f64* (f64-vec-ref slab i0) (f64-vec-ref slab i1))
+                    (f64* (f64-vec-ref slab (fx+ i0 vs0)) (f64-vec-ref slab (fx+ i1 vs1)))))
+           ((s1 !f64-vec) (f64-vec-set slab (fx+ out j) w))
+           (jn (fx+ j 1)))
+      (if (fx= jn cnt) s1
+        (let ((tz (fx+ d0 (i64-ctz jn))))
+          (bin-elim-nb2! s1 jn fb d0 out cnt b
+            (fx+ i0 (i64-vec-ref fb tz)) vs0
+            (fx+ i1 (i64-vec-ref fb (fx+ tz b))) vs1)))))
+
+  ;; Specialized 3-factor register-resident delta-stride elimination directly into slab[out..out+cnt-1].
+  (def- bin-elim-nb3! ((slab !f64-vec) (j i64) (fb &i64-vec) (d0 i64) (out i64) (cnt i64) (b i64)
+                       (i0 i64) (vs0 i64) (i1 i64) (vs1 i64) (i2 i64) (vs2 i64)) -> !f64-vec
+    (let* ((a0 (f64* (f64* (f64-vec-ref slab i0) (f64-vec-ref slab i1)) (f64-vec-ref slab i2)))
+           (a1 (f64* (f64* (f64-vec-ref slab (fx+ i0 vs0)) (f64-vec-ref slab (fx+ i1 vs1))) (f64-vec-ref slab (fx+ i2 vs2))))
+           ((s1 !f64-vec) (f64-vec-set slab (fx+ out j) (f64+ a0 a1)))
+           (jn (fx+ j 1)))
+      (if (fx= jn cnt) s1
+        (let ((tz (fx+ d0 (i64-ctz jn))))
+          (bin-elim-nb3! s1 jn fb d0 out cnt b
+            (fx+ i0 (i64-vec-ref fb tz)) vs0
+            (fx+ i1 (i64-vec-ref fb (fx+ tz b))) vs1
+            (fx+ i2 (i64-vec-ref fb (fx+ tz (fxshl b 1)))) vs2)))))
+
+  ;; Fused two-branch bucket product over slab for arbitrary nb >= 1 or wide buckets (zero log-space fallback!).
+  (def- bin-prod2-slab ((slab &f64-vec) (fb &i64-vec) (n i64) (nb i64) (s0 i64) (k i64) (a0 f64) (a1 f64)) -> f64
+    (if (fx= k nb) (f64+ a0 a1)
+      (let* ((foff (i64-vec-ref fb (fx+ (fx* 3 n) k)))
+             (vstr (i64-vec-ref fb (fx+ (fxshl n 2) k)))
+             (m (i64-vec-ref fb (fx+ (fx* 5 n) k)))
+             (i0 (fx+ foff (bit-pack s0 m 0 1))))
+        (bin-prod2-slab slab fb n nb s0 (fx+ k 1)
+          (f64* a0 (f64-vec-ref slab i0)) (f64* a1 (f64-vec-ref slab (fx+ i0 vstr)))))))
+
+  ;; General arbitrary-nb / arbitrary-width linear-space elimination directly into slab[out..out+cnt-1].
+  (def- bin-elim-gen! ((slab !f64-vec) (j i64) (fb &i64-vec) (n i64) (nb i64) (omask i64) (out i64) (cnt i64)) -> !f64-vec
+    (if (fx= j cnt) slab
+      (let ((w (bin-prod2-slab slab fb n nb (bit-spread j omask 0) 0 1.0 1.0)))
+        (bin-elim-gen! (f64-vec-set slab (fx+ out j) w) (fx+ j 1) fb n nb omask out cnt))))
+
+  ;; Evaluates linear-space product of all active factors in slab for bitmask assignment s (general multi-var finalize).
+  (def- bin-prod-slab ((fb &i64-vec) (slab &f64-vec) (j i64) (n i64) (s i64) (acc f64)) -> f64
+    (if (fx= j n) acc
+      (let ((m (i64-vec-ref fb j)))
+        (if (fx< m 0)
+          (bin-prod-slab fb slab (fx+ j 1) n s acc)
+          (let ((foff (i64-vec-ref fb (fx+ n j))))
+            (bin-prod-slab fb slab (fx+ j 1) n s
+              (f64* acc (f64-vec-ref slab (fx+ foff (bit-pack s m 0 1))))))))))
+
+  ;; Eliminates all unobserved hidden variables in hm following build-time min-fill order ord[0..n-1] inside flat slab.
+  ;; Compacts and grows slab up to ProbLimits.max-cells on demand; supports arbitrary nb >= 1 in linear space.
+  (def- bin-elim-ord! ((slab !f64-vec) (fb !i64-vec) (ord i32-vec) (oi i64) (hm i64) (rem i64) (lmask i64)
+                       (nf i64) (n i64) (cap i64) (cells i64) (live i64) (left i64) (top i64) (scap i64) (lscale f64))
+      -> (tuple i64 i64 i64 i64 f64 i64-vec f64-vec)
+    (cond
+      ((or (fx= hm 0) (fx= oi n)) (vec 0 nf live left lscale fb slab))
+      (t
+       (let* ((v (i32-vec-ref ord oi)) (vbit (fxshl 1 v)))
+         (if (fx= (fxand hm vbit) 0)
+           (bin-elim-ord! slab fb ord (fx+ oi 1) hm rem lmask nf n cap cells live left top scap lscale)
+           (let* ((sq (fx* n n)) (nleft0 (fx- left (fx* sq (fx+ 1 rem)))))
+             (if (fx< nleft0 0)
+               (vec 1 nf live nleft0 lscale fb slab)
+               (let* ((m0 (fx* 6 n))
+                      ((fb1 !i64-vec) (bin-part-fb! (i64-vec-set fb (fx+ m0 5) 0) lmask vbit n 0 0))
+                      (nb (i64-vec-ref fb1 m0)) (slot0 (i64-vec-ref fb1 (fx+ m0 1)))
+                      (scope (i64-vec-ref fb1 (fx+ m0 2))) (cost (i64-vec-ref fb1 (fx+ m0 3)))
+                      (gone (i64-vec-ref fb1 (fx+ m0 4))) (dmask (i64-vec-ref fb1 (fx+ m0 5)))
+                      (omask (fxand scope (fxxor vbit -1))) (b (i64-popcnt omask)) (cnt (fxshl 1 b)))
+                 (cond
+                   ((or (fx<= nb 0) (fx> cnt cap) (not (p/fits? cnt 2 cap))
+                        (fx> cnt (fx- cells live)) (not (p/fits? (fxshl cnt 1) cost nleft0)))
+                    (vec 1 nf live nleft0 lscale fb1 slab))
+                   ((fx> (fx+ top cnt) scap)
+                    ;; live + cnt <= cells is guaranteed above, so compacting all live factors into nscap >= live + cnt fits!
+                    (let* ((need (fx+ live cnt)) (dbl (fxshl scap 1))
+                           (nscap0 (if (fx> dbl need) dbl need))
+                           (nscap (if (fx> nscap0 cells) cells nscap0))
+                           ((nslab !f64-vec) (compact-slab! (f64-vec-make nscap 0.0) fb1 slab 0 n 0))
+                           ((nfb !i64-vec) (compact-fb! fb1 0 n 0))
+                           (ntop (i64-vec-ref nfb (fx+ m0 6))))
+                      (bin-elim-ord! nslab nfb ord oi hm rem lmask nf n cap cells live left ntop nscap lscale)))
+                   (t
+                    (let* ((fast-d (and (fx<= nb 3) (fx<= (fx* nb b) 48)))
+                           (dbase (fx+ m0 8))
+                           ((fb1d !i64-vec) (if (and fast-d (fx> b 0)) (fill-deltas-in! fb1 0 (fx* 5 n) dbase omask nb b) fb1))
+                           (f0b (fx* 3 n)) (v0b (fxshl n 2))
+                           ((s1 !f64-vec)
+                            (cond
+                              ((and fast-d (fx= nb 2))
+                               (bin-elim-nb2! slab 0 fb1d dbase top cnt b
+                                 (i64-vec-ref fb1d f0b) (i64-vec-ref fb1d v0b)
+                                 (i64-vec-ref fb1d (fx+ f0b 1)) (i64-vec-ref fb1d (fx+ v0b 1))))
+                              ((and fast-d (fx= nb 3))
+                               (bin-elim-nb3! slab 0 fb1d dbase top cnt b
+                                 (i64-vec-ref fb1d f0b) (i64-vec-ref fb1d v0b)
+                                 (i64-vec-ref fb1d (fx+ f0b 1)) (i64-vec-ref fb1d (fx+ v0b 1))
+                                 (i64-vec-ref fb1d (fx+ f0b 2)) (i64-vec-ref fb1d (fx+ v0b 2))))
+                              ((and fast-d (fx= nb 1))
+                               (bin-elim-nb1! slab 0 fb1d dbase top cnt (i64-vec-ref fb1d f0b) (i64-vec-ref fb1d v0b)))
+                              (t (bin-elim-gen! slab 0 fb1d n nb omask top cnt))))
+                           (mx (slab-max s1 top (fx+ top cnt) 0.0)))
+                      (if (not (and (f64> mx 1e-250) (f64< mx 1e250)))
+                        (vec 1 nf live nleft0 lscale fb1d s1)
+                        (let* ((need-sc (or (f64< mx 1e-100) (f64> mx 1e100)))
+                               (nlscale (if need-sc (f64+ lscale (m/log mx)) lscale))
+                               ((s2 !f64-vec) (if need-sc (slab-scale! s1 0 top cnt (f64/ 1.0 mx)) s1))
+                               ((fb2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (clear-dead! fb1d dmask)
+                                                  slot0 omask) (fx+ n slot0) top) (fx+ (fxshl n 1) slot0) cnt))
+                               (nlmask (fxor (fxand lmask (fxxor dmask -1)) (if (fx= omask 0) 0 (fxshl 1 slot0)))))
+                          (bin-elim-ord! s2 fb2 ord (fx+ oi 1) (fxxor hm vbit) (fx- rem 1) nlmask
+                            (fx+ (fx- nf nb) 1) n cap cells (fx+ (fx- live gone) cnt)
+                            (fx- nleft0 (fx* (fxshl cnt 1) cost)) (fx+ top cnt) scap nlscale))))))))))))))
+
+  ;; Fast 1-unobserved-variable finalize: multiplies remaining active scalar/1-bit factors in slab for x=0 and x=1.
+  (def- bin-final1 ((fb &i64-vec) (slab &f64-vec) (j i64) (n i64) (a f64) (b f64)) -> (values f64 f64)
+    (if (fx= j n) (values a b)
+      (let ((m (i64-vec-ref fb j)))
+        (if (fx< m 0)
+          (bin-final1 fb slab (fx+ j 1) n a b)
+          (let ((off (i64-vec-ref fb (fx+ n j))))
+            (bin-final1 fb slab (fx+ j 1) n
+              (f64* a (f64-vec-ref slab off))
+              (f64* b (f64-vec-ref slab (if (fx= m 0) off (fx+ off 1))))))))))
 
   ;; Packs keep list into a flat i32-vec for general multi-variable binary finalize.
   (def- pack-keep! ((out !i32-vec) (ks (list i64)) (i i64)) -> i32-vec
@@ -512,19 +635,20 @@
         (if (and (fx>= ev 0) (not (fx= ev bit))) -1
           (keep-row-mask kv e j (fx+ b 1) klen (if (fx= bit 1) (fxor s (fxshl 1 v)) s))))))
 
-  ;; Evaluates general binary output table across 0..cnt-1, returning (values raw tot).
-  (def- bin-final-gen! ((raw !f64-vec) (fms &i64-vec) (fds (vec f64-vec)) (nf i64) (kv i32-vec) (e i32-vec)
+  ;; Evaluates general binary output table across 0..cnt-1 over slab, returning (values raw tot).
+  (def- bin-final-gen! ((raw !f64-vec) (fb &i64-vec) (slab &f64-vec) (n i64) (kv i32-vec) (e i32-vec)
                         (klen i64) (j i64) (cnt i64) (tot f64)) -> (values f64-vec f64)
     (if (fx= j cnt) (values raw tot)
       (let ((s (keep-row-mask kv e j 0 klen 0)))
         (if (fx< s 0)
-          (bin-final-gen! raw fms fds nf kv e klen (fx+ j 1) cnt tot)
-          (let ((w (bin-prod fms fds 0 nf s 0 1.0)))
-            (bin-final-gen! (f64-vec-set raw j w) fms fds nf kv e klen (fx+ j 1) cnt (f64+ tot w)))))))
+          (bin-final-gen! raw fb slab n kv e klen (fx+ j 1) cnt tot)
+          (let ((w (bin-prod-slab fb slab 0 n s 1.0)))
+            (bin-final-gen! (f64-vec-set raw j w) fb slab n kv e klen (fx+ j 1) cnt (f64+ tot w)))))))
 
-  ;; Direct zero-adj-rebuild bitmask linear-space binary VE returning (status, log-mass, probs, err-msg).
-  ;; Never exceeds ProbLimits; falls back to exact dynamic min-fill log-space on limit hit, zero mass, or extreme scale (<1e-250 / >1e250).
-  (def- bin-dist-fast ((net g/BnGraph) (keep (list i64)) (e i32-vec) (normalize bool)) -> (tuple i64 f64 f64-vec str)
+  ;; Direct flat-slab delta-stride linear-space binary VE returning (status, log-mass, probs, err-msg).
+  ;; Never exceeds ProbLimits; falls back to exact dynamic min-fill log-space on limit hit, zero mass, or extreme scale.
+  (def- bin-dist-fast ((net g/BnGraph) (keep (list i64)) (e i32-vec) (em i64) (ev i64) (normalize bool))
+      -> (tuple i64 f64 f64-vec str)
     (let* ((n (g/graph-size net))
            (l (g/graph-limit net))
            (cap (p/problimits-max-factor-size l))
@@ -532,65 +656,62 @@
            (work (p/problimits-max-work l))
            (empty (f64-vec-make 0 0.0))
            (fm (g/graph-fam-masks net))
-           (scpts (g/graph-sorted-cpts net)))
-      (bind (em ev) (build-ev-masks e 0 n 0 0)
-        (let* ((km (scope-mask keep 0))
-               (all-bits (fx- (fxshl 1 n) 1))
-               (hm (fxand all-bits (fxxor (fxor em km) -1)))
-               ((fb0 !i64-vec) (bin-init-masks! (i64-vec-make (fx+ (fx* 5 n) 4) 0) fm (fxxor em -1) 0 n)))
-          (bind (ok live0 left0) (bin-init-check fb0 fm 0 n cap cells 0 work)
-            (if (not ok)
-              (vec 2 0.0 empty "bn: restricted factor exceeds storage or work limit")
-              (let* (((fd0 (!vec f64-vec)) (bin-init-fill-fd! (vec-make (fxshl n 1) empty) fb0 fm scpts ev 0 n))
-                     (er (bin-elim-ord! fb0 fd0 (g/graph-elim-order net) 0 hm (i64-popcnt hm) n n cap cells live0 left0 0.0))
-                     (st (at er 0)))
-                (if (not (fx= st 0))
-                  (vec 1 0.0 empty "")
-                  (let* ((nf (at er 1))
-                         (live (at er 2))
-                         (left (at er 3))
-                         (lscale (at er 4))
-                         (fms (at er 5))
-                         (fds (at er 6))
-                         (klen (len keep))
-                         (cnt (if (fx<= klen 30) (fxshl 1 klen) -1))
-                         (cost (fx* (fx+ 1 klen) (fx+ 1 nf))))
-                    (cond
-                      ((or (fx< cnt 0) (fx> cnt cap) (fx> cnt (fx- cells live)) (not (p/fits? cnt cost left)))
-                       (vec 1 0.0 empty ""))
-                      ((and (fx= klen 1) (fx< (i32-vec-ref e (car keep)) 0))
-                       (bind (a b) (bin-final1 fms fds 0 nf 1.0 1.0)
-                         (let ((tot (f64+ a b)))
-                           (if (or (not (and (f64> tot 1e-250) (f64< tot 1e250)))
-                                   (and (not normalize) (not (f64= lscale 0.0))))
-                             (vec 1 0.0 empty "")
-                             (let* ((z (f64+ lscale (m/log tot)))
-                                    (inv (if normalize (f64/ 1.0 tot) 1.0))
-                                    ((out !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64* a inv))
-                                                      1 (f64* b inv))))
-                               (vec 0 z out ""))))))
-                      (t
-                       (let ((kv (pack-keep! (i32-vec-make klen 0) keep 0)))
-                         (bind (raw tot) (bin-final-gen! (f64-vec-make cnt 0.0) fms fds nf kv e klen 0 cnt 0.0)
-                           (if (or (not (and (f64> tot 1e-250) (f64< tot 1e250)))
-                                   (and (not normalize) (not (f64= lscale 0.0))))
-                             (vec 1 0.0 empty "")
-                             (let* ((z (f64+ lscale (m/log tot)))
-                                    (out (if normalize (f64-vec-scale raw (f64/ 1.0 tot)) raw)))
-                               (vec 0 z out ""))))))))))))))))
+           (scpts (g/graph-sorted-cpts net))
+           (km (scope-mask keep 0))
+           (all-bits (fx- (fxshl 1 n) 1))
+           (hm (fxand all-bits (fxxor (fxor em km) -1)))
+           ((fb0 !i64-vec) (bin-init-meta! (i64-vec-make (fx+ (fx* 6 n) 56) 0) 0 fm (fxxor em -1) n cap cells 0 work 0))
+           (m0 (fx* 6 n)))
+      (if (fx= (i64-vec-ref fb0 m0) 0)
+        (vec 2 0.0 empty "bn: restricted factor exceeds storage or work limit")
+        (let* ((live0 (i64-vec-ref fb0 (fx+ m0 1))) (left0 (i64-vec-ref fb0 (fx+ m0 2))) (top0 (i64-vec-ref fb0 (fx+ m0 3)))
+               (want (fx+ (fx* live0 3) 32))
+               (hi (if (fx> live0 65536) live0 65536))
+               (scap0 (cond ((fx< want 256) 256) ((fx> want hi) hi) (t want)))
+               (scap (if (fx> scap0 cells) cells scap0))
+               ((slab0 !f64-vec) (bin-init-slab! (f64-vec-make scap 0.0) 0 fb0 fm scpts ev n))
+               (er (bin-elim-ord! slab0 fb0 (g/graph-elim-order net) 0 hm (i64-popcnt hm) all-bits
+                     n n cap cells live0 left0 top0 scap 0.0))
+               (st (at er 0)))
+          (if (not (fx= st 0))
+            (vec 1 0.0 empty "")
+            (let* ((nf (at er 1)) (live (at er 2)) (left (at er 3)) (lscale (at er 4))
+                   (fms (at er 5)) (slab (at er 6))
+                   (klen (len keep))
+                   (cnt (if (fx<= klen 30) (fxshl 1 klen) -1))
+                   (cost (fx* (fx+ 1 klen) (fx+ 1 nf))))
+              (cond
+                ((or (fx< cnt 0) (fx> cnt cap) (fx> cnt (fx- cells live)) (not (p/fits? cnt cost left)))
+                 (vec 1 0.0 empty ""))
+                ((and (fx= klen 1) (fx< (i32-vec-ref e (car keep)) 0))
+                 (bind (a b) (bin-final1 fms slab 0 n 1.0 1.0)
+                   (bin-pack-out (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 1 b) 0 a) (f64+ a b) lscale normalize empty)))
+                (t
+                 (let ((kv (pack-keep! (i32-vec-make klen 0) keep 0)))
+                   (bind (raw tot) (bin-final-gen! (f64-vec-make cnt 0.0) fms slab n kv e klen 0 cnt 0.0)
+                     (bin-pack-out raw tot lscale normalize empty)))))))))))
+
+  ;; Finalizes binary VE output probability vector and log-mass, falling back on zero mass or extreme scale.
+  (def- bin-pack-out ((raw f64-vec) (tot f64) (lscale f64) (normalize bool) (empty f64-vec)) -> (tuple i64 f64 f64-vec str)
+    (if (or (not (and (f64> tot 1e-250) (f64< tot 1e250))) (and (not normalize) (not (f64= lscale 0.0))))
+      (vec 1 0.0 empty "")
+      (vec 0 (f64+ lscale (m/log tot)) (if normalize (f64-vec-scale raw (f64/ 1.0 tot)) raw) "")))
 
   ;; Returns P(keep, evidence) or P(keep | evidence), with log P(evidence) in either case.
   (def distribution ((net g/BnGraph) (keep (list i64)) (e i32-vec) (normalize bool)) -> (r/Result BnDistribution str)
     (if (not (g/graph-valid? net))
       (r/Err "bn: invalid or forged graph")
       (let ((n (g/graph-size net)))
-        (if (and (g/graph-linear-safe? net) (fx<= n 58) (g/evidence? net e) (query-vars? keep nil n))
-          (let* ((res (bin-dist-fast net keep e normalize))
-                 (st (at res 0)))
-            (cond
-              ((fx= st 0) (r/Ok (make-BnDistribution (at res 1) (at res 2))))
-              ((fx= st 2) (r/Err (at res 3)))
-              (t (match (marginalize net keep e) ((r/Err s) (r/Err s)) ((r/Ok x) (finalize net keep e x normalize))))))
+        (if (and (g/graph-linear-safe? net) (fx<= n 58) (fx= (i32-vec-len e) n) (query-vars? keep nil n))
+          (bind (ev-ok em ev) (build-ev-masks e 0 n 0 0)
+            (if (not ev-ok)
+              (r/Err "bn: invalid evidence or query scope")
+              (let* ((res (bin-dist-fast net keep e em ev normalize))
+                     (st (at res 0)))
+                (cond
+                  ((fx= st 0) (r/Ok (make-BnDistribution (at res 1) (at res 2))))
+                  ((fx= st 2) (r/Err (at res 3)))
+                  (t (match (marginalize net keep e) ((r/Err s) (r/Err s)) ((r/Ok x) (finalize net keep e x normalize))))))))
           (match (marginalize net keep e) ((r/Err s) (r/Err s)) ((r/Ok x) (finalize net keep e x normalize)))))))
 
   ;; Seeds the output assignment from the fixed evidence values.
