@@ -2094,10 +2094,23 @@
         ((< (* xr e) p) (cons s m))
         (t (xa-air-opt-kd-umagic d xmax (fx+ s 1) (* p 2)))))))
 
+;; Smallest shift s in [16, 32] whose 32-bit-imm magic m = ceil(2^s/d) satisfies `xmax * m < 2^62` and exactness
+;; `x' * (m*d - 2^s) < 2^s` (`p = 2^s`), returning `(s . m)` or nil. Replaces 10B `movabs` + `mul` with `imul` + `shr`.
+(def- xa-air-opt-kd-umagic32 (d xmax (s i64) p)
+  (if (fx> s 32)
+    nil
+    (let* ((m (+ (/ p d) (if (= (mod p d) 0) 0 1)))
+           (e (- (* m d) p))
+           (xr (- (* (+ (/ xmax d) 1) d) 1)))
+      (cond
+        ((or (> m 2147483647) (> (* xmax m) 4611686018427387903)) nil)
+        ((< (* xr e) p) (cons s m))
+        (t (xa-air-opt-kd-umagic32 d xmax (fx+ s 1) (* p 2)))))))
+
 ;; Rewrite one range-proven division `ins` for `xa-air-opt-kd-rw-insts` from `drw` (`xa-air-opt-kd-drw`). A constant
-;; non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = umulh(a, m) [>> s]
-;; (rem: a - q*d), returned as a reversed instruction list (no add/shift fixup and no sign fix: the dividend is proven
-;; in [0, a_hi]). Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
+;; non-power-of-two divisor d >= 3 with a bounded magic and free temporary names becomes q = (a * m) >> s (for small
+;; bounded dividends, zero `movabs`/`mul` clobbers) or q = umulh(a, m) [>> s] (rem: a - q*d), returned as a reversed
+;; instruction list. Otherwise `l.udiv`/`l.urem` with `nz` (plus `u32` for 32-bit quotient operands), or nil if unchanged.
 (def xa-air-opt-kd-div-rw (ins opstr drw)
   (let* ((dsts (xa-air-inst-dsts ins))
          (args (xa-air-inst-args ins))
@@ -2106,29 +2119,38 @@
          (rem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
          (xmax (nth 3 drw))
          (d (nth 4 drw))
-         (mg (if (and (nth 5 drw) (numberp d) (not (f64p d)) (>= d 3) (fx< (xa-air-opt-u64-pow2-exp d) 1)
-                      (numberp xmax) (not (f64p xmax)) (>= xmax d))
-               (xa-air-opt-kd-umagic d xmax 0 18446744073709551616)
-               nil)))
+         (mg-ok (and (nth 5 drw) (numberp d) (not (f64p d)) (>= d 3) (fx< (xa-air-opt-u64-pow2-exp d) 1)
+                     (numberp xmax) (not (f64p xmax)) (>= xmax d)))
+         (mg32 (if (and mg-ok (<= xmax 268435455)) (xa-air-opt-kd-umagic32 d xmax 16 65536) nil))
+         (mg (if (and mg-ok (null mg32)) (xa-air-opt-kd-umagic d xmax 0 18446744073709551616) nil)))
     (cond
       ;; Dividend bound below the divisor: quotient 0, remainder = dividend.
       ((and (numberp d) (not (f64p d)) (>= d 1) (numberp xmax) (not (f64p xmax)) (>= xmax 0) (< xmax d))
        (xa-air-mk-inst dsts "l.add" (list (if rem-p (nth 0 args) (xa-air-iop 0)) (xa-air-iop 0)) (xa-air-inst-facts ins) src nil))
-      ((not (null mg))
+      ((or (not (null mg32)) (not (null mg)))
        (let* ((dn (str (xa-air-v-dst-name (car dsts))))
               (a0 (nth 0 args))
-              (s (car mg))
+              (use32 (not (null mg32)))
+              (pair (if use32 mg32 mg))
+              (s (car pair))
               (fa (xa-air-opt-attrs-del (xa-air-opt-attrs-del attrs0 "nz") "u32"))
               (qn (if rem-p (cat "_kdu_q_" dn) nil))
               (q-dsts (if rem-p (list (list qn "i64")) dsts))
               (hn (cat "_kdu_h_" dn))
-              (qi (if (fx= s 0)
-                    (list (xa-air-mk-inst q-dsts "l.umulh" (list a0 (xa-air-iop (xa-air-opt-i64-wrap (cdr mg))))
-                            (if rem-p nil (xa-air-inst-facts ins)) src (if rem-p nil fa)))
-                    (list (xa-air-mk-inst q-dsts "l.shr" (list (xa-air-vop hn) (xa-air-iop s))
-                            (if rem-p nil (xa-air-inst-facts ins)) src (if rem-p nil fa))
-                          (xa-air-mk-inst (list (list hn "i64")) "l.umulh"
-                            (list a0 (xa-air-iop (xa-air-opt-i64-wrap (cdr mg)))) nil src nil)))))
+              (qi (cond
+                    (use32
+                     (list (xa-air-mk-inst q-dsts "l.shr" (list (xa-air-vop hn) (xa-air-iop s))
+                             (if rem-p nil (xa-air-inst-facts ins)) src (if rem-p nil fa))
+                           (xa-air-mk-inst (list (list hn "i64")) "l.mul"
+                             (list a0 (xa-air-iop (cdr pair))) nil src nil)))
+                    ((fx= s 0)
+                     (list (xa-air-mk-inst q-dsts "l.umulh" (list a0 (xa-air-iop (xa-air-opt-i64-wrap (cdr pair))))
+                             (if rem-p nil (xa-air-inst-facts ins)) src (if rem-p nil fa))))
+                    (t
+                     (list (xa-air-mk-inst q-dsts "l.shr" (list (xa-air-vop hn) (xa-air-iop s))
+                             (if rem-p nil (xa-air-inst-facts ins)) src (if rem-p nil fa))
+                           (xa-air-mk-inst (list (list hn "i64")) "l.umulh"
+                             (list a0 (xa-air-iop (xa-air-opt-i64-wrap (cdr pair)))) nil src nil))))))
          (if (not rem-p)
            qi
            (let ((pn (cat "_kdu_p_" dn)))

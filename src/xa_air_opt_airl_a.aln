@@ -616,9 +616,13 @@
                (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins) ins sub-chg fit61-m alloc-m fstore1))
             ((and (fx= c0 99) (equal opstr "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
              (let* ((cn (str (xa-air-v-op-arg1 (car args))))
-                    (rtg (cond ((equal cn "rt_b_cons") 1) ((equal cn "rt_b_vec2") 5) (t -1))))
+                    (rtg (cond ((equal cn "rt_b_cons") 1) ((equal cn "rt_b_vec2") 5) (t -1)))
+                    (vm-nil (and (equal cn "rt_b_vec_make") (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
+                                 (let ((di (get def-m (xa-air-v-op-arg1 (nth 2 args))))) (and (pairp di) (eq (car di) 'const-nil)))))
+                    (nins (if vm-nil (xa-air-mk-inst dsts op (list (nth 0 args) (nth 1 args) (list 'imm-nil)) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins)))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
-                 (if (fx>= rtg 0) (put def-m d0 (list 'tag nil rtg)) def-m) subst ext1 tmp-id acc-keep nchg-keep)))
+                 (if (fx>= rtg 0) (put def-m d0 (list 'tag nil rtg)) def-m) subst ext1 tmp-id
+                 (if vm-nil (xa-air-opt-l-sr-acc insts i nins acc chg t) acc-keep) (or nchg-keep vm-nil))))
             ((and (fx= c0 99) (equal opstr "call"))
              (let* ((ia (xa-air-inst-attrs ins)) (nfit (if (null ia) fit61-m (xa-air-opt-l-sr-call-fix61 dsts ia fit61-m))))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst

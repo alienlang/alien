@@ -2591,7 +2591,7 @@
           (t (xa-air-opt-kd-fp rpo blocks blkidx rn valtbl pred-m back-m spec-m idom entry-seed (cdr cr) sec-m mod8-m o2-seed-p (fx+ step 1))))))))
 
 ;; Rewrite instructions of one live block from verified `xa-air-opt-kd-fp` output.
-(def- xa-air-opt-kd-rw-insts ((insts vec) (i i64) (n i64) rng-m fold-m div-rw-m acc chg)
+(def- xa-air-opt-kd-rw-insts ((insts vec) (i i64) (n i64) rng-m fold-m div-rw-m vm-m acc chg)
   (if (fx>= i n)
     (if chg (xa-air-list-to-vec (reverse acc)) nil)
     (let* ((ins (vec-ref insts i))
@@ -2607,6 +2607,13 @@
                ((not (null tv))
                 (xa-air-opt-l-b1-fold-inst dsts (xa-air-inst-src ins) (xa-air-inst-attrs ins) (eq tv 'true)))
                ((not (null drw)) (xa-air-opt-kd-div-rw ins opstr drw))
+               ((and (equal opstr "l.fix.word") (has vm-m dn) (pairp rv)
+                     (>= (car rv) 0) (<= (cdr rv) 192) (<= (car rv) (cdr rv))
+                     (= (mod (car rv) 8) 0) (= (mod (cdr rv) 8) 0)
+                     (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "range")))
+                (xa-air-mk-inst dsts opstr (xa-air-inst-args ins)
+                  (cons (list "range" (/ (car rv) 8) (/ (cdr rv) 8)) (xa-air-inst-facts ins))
+                  (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                ((and (equal (str (xa-air-v-param-type (car dsts))) "i64")
                      (pairp rv) (= (car rv) (cdr rv))
                      (xa-air-l-fixnum-fits (car rv))
@@ -2615,23 +2622,23 @@
                 (xa-air-mk-inst dsts "l.add" (list (xa-air-iop (car rv)) (xa-air-iop 0))
                   (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
                (t nil))))
-      (xa-air-opt-kd-rw-insts insts (fx+ i 1) n rng-m fold-m div-rw-m
+      (xa-air-opt-kd-rw-insts insts (fx+ i 1) n rng-m fold-m div-rw-m vm-m
         (if (pairp nins) (xa-append-fast nins acc) (cons (if (null nins) ins nins) acc)) (or chg (not (null nins)))))))
 
-(def- xa-air-opt-kd-rw-blks (rpo blocks live-m rng-m fold-m div-rw-m blks-m folded)
+(def- xa-air-opt-kd-rw-blks (rpo blocks live-m rng-m fold-m div-rw-m vm-m blks-m folded)
   (if (null rpo)
     (cons blks-m folded)
     (let ((b (car rpo)))
       (if (not (has live-m b))
-        (xa-air-opt-kd-rw-blks (cdr rpo) blocks live-m rng-m fold-m div-rw-m blks-m folded)
+        (xa-air-opt-kd-rw-blks (cdr rpo) blocks live-m rng-m fold-m div-rw-m vm-m blks-m folded)
         (let* ((blk0 (vec-ref blocks b))
                (blk (if (has blks-m b) (get blks-m b) blk0))
                (insts (xa-air-blk-insts blk))
-               (ni (xa-air-opt-kd-rw-insts insts 0 (vec-len insts) rng-m fold-m div-rw-m nil nil))
+               (ni (xa-air-opt-kd-rw-insts insts 0 (vec-len insts) rng-m fold-m div-rw-m vm-m nil nil))
                (term (xa-air-blk-term blk))
                (nterm (xa-air-opt-cfold-term term fold-m))
                (tchg (not (eq nterm term))))
-          (xa-air-opt-kd-rw-blks (cdr rpo) blocks live-m rng-m fold-m div-rw-m
+          (xa-air-opt-kd-rw-blks (cdr rpo) blocks live-m rng-m fold-m div-rw-m vm-m
             (if (and (null ni) (not tchg))
               blks-m
               (put blks-m b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
@@ -2674,6 +2681,7 @@
         (if (or (null wr) (and (null entry-seed) (fx= (map-len (nth 1 wr)) 0) (fx= (map-len (nth 2 wr)) 0)))
           fn
           (let ((rw (xa-air-opt-kd-rw-blks rpo blocks (nth 3 wr) (nth 0 wr) (nth 1 wr) (nth 2 wr)
+                      (xa-air-kd-vmk-args-blks blocks 0 nb (map))
                       (if (and stamp-hdr-p (fx>= nb 160) (fx>= (xa-air-r8-cnt-load3 blocks 0 nb 0) 2))
                         (xa-air-kd-stamp-hdr-rngs (map-keys back-m) blocks (nth 4 wr) (map)) (map)) nil)))
             (cond

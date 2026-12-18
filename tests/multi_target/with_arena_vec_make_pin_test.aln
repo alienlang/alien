@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;; Disassembly & execution pin for with-arena + rt_b_vec_make immediate-init fast path
-;; and inline x86-64 / AArch64 small-n vec-make bump allocation with static fact elision.
+;; Disassembly & execution pin for with-arena + rt_b_vec_make bump-alloc fast path (immediate & pointer init)
+;; and inline x86-64 (SSE2 16B) / AArch64 (STP 16B) small-n vec-make bump allocation with range/fact elision.
 ;; Pins:
-;;   1. x86-64 rt_b_vec_make stays frameless (no `push %rbp`) and gates `%gs:0xffd8` behind heap-tag check.
-;;   2. x86-64 & AArch64 -O2 StorageArena build-tree inline bump + static fact elision + cold rt_b_vec_make.
+;;   1. x86-64 rt_b_vec_make stays frameless (no `push %rbp`) with zero `%gs:0xffd8` arena bailout.
+;;   2. x86-64 & AArch64 -O2 StorageArena build-tree inline 16B bump fill + static range/fact elision + cold rt_b_vec_make.
 ;;   3. x86-64 & AArch64 -Os and --acr StorageArena build-tree keep call-only rt_b_vec_make lowering.
-;;   4. Standalone x86-64 alien-ir-verify passes on with_arena_vec_make_fastpath.aln and StorageArena.aln.
+;;   4. Standalone x86-64 & AArch64 alien-ir-verify pass on with_arena_vec_make_fastpath.aln and StorageArena.aln.
 ;;   5. tests/regress/with_arena_vec_make_fastpath.aln passes at -O2, --gc-size 65536, --acr, and AArch64.
 ;;   6. Inline immediate-init vec-make allocations (n=0..24) retain exact header totb across 64KB GCs.
 
@@ -79,21 +79,15 @@
               (bt-acr (extract-sym-disasm (cdr od-acr-raw) "xfn_lam_0"))
               (has-rt (fx> (len rt-d) 0))
               (frameless (fx< (string-find rt-d "push   %rbp" 0) 0))
-              (pos-tag (string-find rt-d "$0x6," 0))
-              (pos-arena (string-find rt-d "%gs:0xffd8" 0))
-              (arena-gated (and (fx>= pos-tag 0) (fx>= pos-arena 0) (fx< pos-tag pos-arena)))
+              (no-arena-bail (fx< (string-find rt-d "%gs:0xffd8" 0) 0))
               (bt-has-bump (fx>= (string-find bt-d "$0x68," 0) 0))
               (bt-has-slow (fx>= (string-find bt-d "<rt_b_vec_make>" 0) 0))
-              (bt-hdr-16 (fx>= (string-find bt-d "lea    0x10(%rdi),%rcx" 0) 0))
-              (p-n0 (string-find bt-d "test   %rdi,%rdi" 0))
-              (p-je (if (fx>= p-n0 0) (string-find bt-d "je     " p-n0) -1))
-              (bt-n0-skip (and (fx>= p-n0 0) (fx>= p-je 0) (fx< (fx- p-je p-n0) 80)))
-              (p-fcmp (string-find bt-d "cmp    %r11,%r8" 0))
-              (p-fjb (if (fx>= p-fcmp 0) (string-find bt-d "jb     " p-fcmp) -1))
-              (p-fjbe (if (fx>= p-fcmp 0) (string-find bt-d "jbe    " p-fcmp) -1))
-              (bt-fill-jb (and (fx>= p-fcmp 0) (fx>= p-fjb 0) (fx< (fx- p-fjb p-fcmp) 80)
-                               (or (fx< p-fjbe 0) (fx> p-fjbe p-fjb))))
+              (bt-hdr-16 (or (fx>= (string-find bt-d "lea    0x10(%rdi),%rcx" 0) 0)
+                             (fx>= (string-find bt-d "lea    0x10(%rax),%rcx" 0) 0)))
+              (bt-sse-fill (and (fx>= (string-find bt-d "movdqu %xmm0,0x10(%r10)" 0) 0)
+                                (fx>= (string-find bt-d "movdqu %xmm0,-0x10(%r11)" 0) 0)))
               (bt-elided (and (fx< (string-find bt-d "test   $0x7,%dil" 0) 0)
+                              (fx< (string-find bt-d "cmp    $0xc0," 0) 0)
                               (fx< (string-find bt-d "cmp    $0x6,%rcx" 0) 0)))
               (os-call-only (and (fx< (string-find bt-os "$0x68," 0) 0)
                                  (fx>= (string-find bt-os "<rt_b_vec_make>" 0) 0)))
@@ -104,14 +98,13 @@
              (fx+ (assert-ok (fx= (car od-acr-raw) 0) "x86-64 objdump --acr failed")
                (fx+ (assert-ok has-rt "rt_b_vec_make symbol missing")
                  (fx+ (assert-ok frameless "rt_b_vec_make must stay frameless (no push %rbp)")
-                   (fx+ (assert-ok arena-gated "rt_b_vec_make must gate %gs:0xffd8 behind heap-tag check")
+                   (fx+ (assert-ok no-arena-bail "rt_b_vec_make must not bail on %gs:0xffd8 arena-depth")
                      (fx+ (assert-ok (and bt-has-bump bt-has-slow) "x86-64 -O2 build-tree must inline small vec-make bump with cold rt_b_vec_make fallback")
                        (fx+ (assert-ok bt-hdr-16 "x86-64 -O2 inline vec-make must encode header totb = n_v + 16")
-                         (fx+ (assert-ok bt-n0-skip "x86-64 -O2 inline vec-make must skip fill loop when n == 0")
-                           (fx+ (assert-ok bt-fill-jb "x86-64 -O2 inline vec-make fill loop must use strict jb")
-                             (fx+ (assert-ok bt-elided "x86-64 -O2 build-tree must elide static fixnum/immediate tag checks")
-                               (fx+ (assert-ok os-call-only "x86-64 -Os build-tree must keep call-only rt_b_vec_make lowering")
-                                 (assert-ok acr-call-only "x86-64 --acr build-tree must keep call-only rt_b_vec_make lowering"))))))))))))))))))
+                         (fx+ (assert-ok bt-sse-fill "x86-64 -O2 inline vec-make must emit overlapping 16B SSE2 movdqu fills")
+                           (fx+ (assert-ok bt-elided "x86-64 -O2 build-tree must elide static fixnum/range/tag checks")
+                             (fx+ (assert-ok os-call-only "x86-64 -Os build-tree must keep call-only rt_b_vec_make lowering")
+                               (assert-ok acr-call-only "x86-64 --acr build-tree must keep call-only rt_b_vec_make lowering")))))))))))))))))
 
 ;; Pin AArch64 disassembly: -O2 inline bump + static fact elision, -Os and --acr call-only.
 (def- pin-a64-disasm ((obj-a64 str) (obj-a64-os str) (obj-a64-acr str)) -> i64 (!exec !io)
@@ -128,10 +121,11 @@
               (bt-d (extract-sym-disasm (cdr od-raw) "xfn_lam_0"))
               (bt-os (extract-sym-disasm (cdr od-os-raw) "xfn_lam_0"))
               (bt-acr (extract-sym-disasm (cdr od-acr-raw) "xfn_lam_0"))
-              (bt-has-bump (and (fx>= (string-find bt-d "#0xc0" 0) 0)
-                                (fx>= (string-find bt-d "#0x68" 0) 0)
+              (bt-has-bump (and (fx>= (string-find bt-d "#0x68" 0) 0)
+                                (fx>= (string-find bt-d "stp\tx1, x1, [x5, #16]" 0) 0)
                                 (fx>= (string-find bt-d "<rt_b_vec_make>" 0) 0)))
               (bt-elided (and (fx< (string-find bt-d "tst\tx0, #0x7" 0) 0)
+                              (fx< (string-find bt-d "#0xc0" 0) 0)
                               (fx< (string-find bt-d "cmp\tx2, #0x6" 0) 0)))
               (os-call-only (and (fx< (string-find bt-os "#0x68" 0) 0)
                                  (fx>= (string-find bt-os "<rt_b_vec_make>" 0) 0)))
@@ -197,6 +191,8 @@
          (r-ret (if (fx= (car c-ret) 0) (run-cmd (list bin-ret)) (cons 1 (cdr c-ret))))
          (r-irv1 (run-cmd (list "build/alien-ir-verify" "--arch" "x86-64" "--file" reg)))
          (r-irv2 (run-cmd (list "build/alien-ir-verify" "--arch" "x86-64" "--file" sa)))
+         (r-irv3 (run-cmd (list "build/alien-ir-verify" "--arch" "aarch64" "--file" reg)))
+         (r-irv4 (run-cmd (list "build/alien-ir-verify" "--arch" "aarch64" "--file" sa)))
          (c4 (run-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--file" reg "--out-elf" bin-a64)))
          (unm (run-cmd (list "uname" "-m")))
          (q-chk (run-cmd (list "which" "qemu-aarch64")))
@@ -217,7 +213,9 @@
                        (fx+ (assert-ok (and (fx= (car r-ret) 0) (fx>= (string-find (cdr r-ret) "PASS:" 0) 0)) (cat "gc64k retain failed: " (cdr r-ret)))
                          (fx+ (assert-ok (fx= (car r-irv1) 0) (cat "x86-64 IR-verify regress failed: " (cdr r-irv1)))
                            (fx+ (assert-ok (fx= (car r-irv2) 0) (cat "x86-64 IR-verify StorageArena failed: " (cdr r-irv2)))
-                             (assert-ok (and (fx= (car r3) 0) (fx>= (string-find (cdr r3) "PASS:" 0) 0)) (cat "aarch64 regress failed: " (cdr r3)))))))))))))
+                             (fx+ (assert-ok (fx= (car r-irv3) 0) (cat "aarch64 IR-verify regress failed: " (cdr r-irv3)))
+                               (fx+ (assert-ok (fx= (car r-irv4) 0) (cat "aarch64 IR-verify StorageArena failed: " (cdr r-irv4)))
+                                 (assert-ok (and (fx= (car r3) 0) (fx>= (string-find (cdr r3) "PASS:" 0) 0)) (cat "aarch64 regress failed: " (cdr r3)))))))))))))))
     (if (fx= rc 0)
       (progn (print "[PASS] with_arena_vec_make_pin_test: x64+a64 inline bump + fact elision + Os/ACR call-only + IRV + frameless rt_b_vec_make OK") 0)
       1)))

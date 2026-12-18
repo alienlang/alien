@@ -1158,10 +1158,23 @@
          (sh (if (and (equal qop "l.shr") (pairp qas) (pairp (cdr qas)) (pairp (car qas)) (eq (car (car qas)) 'var))
                (xa-be-leaf-iv-shcnt (nth 1 qas)) nil)) (sh-ok (or (null sh) (xa-be-leaf-iv-gm-i64-dst-p qi)))
          (src (if (not (null sh)) (nth 1 (car qas)) q)) (shn (if (not (null sh)) sh 0))
-         (m1 (xa-be-leaf-iv-gm-umulh cfg src xk)) (m2 (if m1 nil (xa-be-leaf-iv-gm-addsh cfg src xk)))) (cond
+         (m1 (xa-be-leaf-iv-gm-umulh cfg src xk)) (m2 (if m1 nil (xa-be-leaf-iv-gm-addsh cfg src xk)))
+         (m3 (if (or m1 m2 (null sh) (fx< shn 1) (fx> shn 63)) nil (xa-be-leaf-iv-gm-mul cfg src xk)))) (cond
       ((not sh-ok) nil) ((not (null m1)) (xa-be-leaf-iv-gm-ineq m1 (xa-be-leaf-iv-pow2 (fx+ 64 shn)) d xhi))
       ((not (null m2)) (xa-be-leaf-iv-gm-ineq (+ (xa-be-leaf-iv-p64) m2) (xa-be-leaf-iv-pow2 (fx+ 65 shn)) d xhi))
+      ((and (not (null m3)) (numberp xhi) (>= xhi 0) (< (* xhi m3) (xa-be-leaf-iv-p64)))
+       (xa-be-leaf-iv-gm-ineq m3 (xa-be-leaf-iv-pow2 shn) d xhi))
       (t nil))))
+
+;; Match `src = (l.mul x (imm-i m))` (either operand order) for key xk, returning unsigned m or nil.
+(def- xa-be-leaf-iv-gm-mul (cfg src xk)
+  (let* ((i (xa-be-leaf-iv-def cfg src))
+         (as (if (and i (equal (str (xa-air-inst-op i)) "l.mul") (xa-be-leaf-iv-gm-i64-dst-p i)) (xa-air-inst-args i) nil)))
+    (cond ((not (and (pairp as) (pairp (cdr as)))) nil)
+      ((and (pairp (car as)) (eq (car (car as)) 'var) (equal (xa-be-leaf-iv-ckey cfg (nth 1 (car as))) xk) (xa-be-leaf-iv-immw (nth 1 as)))
+       (cdr (xa-be-leaf-iv-immw (nth 1 as))))
+      ((and (pairp (nth 1 as)) (eq (car (nth 1 as)) 'var) (equal (xa-be-leaf-iv-ckey cfg (nth 1 (nth 1 as))) xk) (xa-be-leaf-iv-immw (car as)))
+       (cdr (xa-be-leaf-iv-immw (car as)))) (t nil))))
 
 ;; Exact GM inequality for effective multiplier M and power P: `M * d >= P` and `kmax * (M * d - P) + (d - 1) * M < P`
 ;; with kmax = floor(min(xhi, 2^64 - 1) / d) for dividends x <= xhi (x = k*d + r, k <= kmax, r <= d - 1).
