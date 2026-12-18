@@ -2108,9 +2108,9 @@
 ;; Propagate callee `sv[8]` object-cleansing contract in summary pass using exact per-lane `sv[10]` return dependencies.
 (def xav-a64-sa-call-oc (sv (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc sp-off
                          (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (nfph i64) ntc (no-oc bool) (acc vec))
-  -> (values i64 i64 i64 i64 i64 (? (pair xai-int-int-map i64)) vec)
+  -> (values i64 i64 i64 i64 i64 (? (pair xai-int-int-map i64)) vec i64)
   (if (not (and (vecp sv) (fx>= (vec-len sv) 9) (not (fx= (fxand (at sv 8) 1048575) 0))))
-    (values np0 np1 nfp0 nfp1 nfph ntc acc)
+    (values np0 np1 nfp0 nfp1 nfph ntc acc 0)
     (let* ((oc (at sv 8))
            (oc-s (fxand oc 1023))
            (oc-v (fxand (fxshr oc 10) 1023))
@@ -2118,7 +2118,7 @@
            (oc-ret (fxand (fxshr oc 30) 1023))
            (oc-eff (fxor oc-wr oc-ret)))
       (if (fx= oc-eff 0)
-        (values np0 np1 nfp0 nfp1 nfph ntc acc)
+        (values np0 np1 nfp0 nfp1 nfph ntc acc 0)
         (bind (bwr0 bp0 bp1 ns0 nv0 b2048) (xav-a64-sa-call-oc-loop 0 oc-s oc-v oc-wr oc-ret p0 p1 sp-off no-oc 0 0 0 0 0 nil)
           (let* ((fp-in (if (and (not (fx= (fxand oc-eff 256) 0)) (or (not (fx= fp0 0)) (not (fx= fp1 0)) (not (fx= fph 0))))
                           (xav-a64-fp-caller-union fp0 fp1 fph) 0))
@@ -2138,11 +2138,12 @@
                  (noc (if no-oc 0 (fxor ns (fxshl nv 10))))
                  (acc1 (if (fx= noc 0) acc0b (put acc0b 8 (fxor (at acc0b 8) noc)))))
             (if (and (fx= bp0 0) (fx= bp1 0) (fx= bfp 0) (fx= btc 0))
-              (values np0 np1 nfp0 nfp1 nfph ntc acc1)
-              (bind (t0 t1 tfp0 tfp1 tfph ttc)
+              (values np0 np1 nfp0 nfp1 nfph ntc acc1 0)
+              (bind (e0 t1 tfp0 tfp1 tfph ttc)
                 (xav-a64-sa-apply-rno (if (and (fx>= (vec-len sv) 11) (vecp (at sv 10))) (at sv 10) (xav-a64-sa-top-rno))
-                  bp0 bp1 bfp btc np0 np1 nfp0 nfp1 nfph ntc)
-                (values t0 t1 tfp0 tfp1 tfph ttc acc1)))))))))
+                  bp0 bp1 bfp btc 0 np1 nfp0 nfp1 nfph ntc)
+                (let ((oc-gn (fxor (if (fx= (fxand e0 1024) 0) 0 1) (if (fx= (fxand (fxshr e0 12) 1024) 0) 0 2))))
+                  (values (fxor np0 e0) t1 tfp0 tfp1 tfph ttc acc1 oc-gn))))))))))
 
 ;; Compute bitmask of caller inputs `0..9` violating callee `sv[8]` unshifted static-object cleansing contract in main pass.
 (def- xav-a64-sa-oc-bad-loop ((k i64) (sa8 i64) (oc-s i64) (oc-v i64) (consts xai-int-int-map) (bad i64)) -> i64

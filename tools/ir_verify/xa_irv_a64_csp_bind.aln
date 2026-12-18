@@ -2733,14 +2733,14 @@
         st))))
 
 ;; Check whether every caller GPR `0..7` carrying `gen` (bit 10) into callee `dep0` (`0..1023`) has `nt5` set in `tcm`
-;; (and neither FP nor TC `gen` enters `dep0`), so a callee with `may-t15 == 0` preserves `may-t15 == 0` on its result.
-(def xav-a64-sa-in-nt5-p ((dep0 i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc (tcm i64)) -> bool
+;; and is unshifted by the callee (`not rsh-p`), and neither FP nor TC `gen` enters `dep0`.
+(def xav-a64-sa-in-nt5-p ((dep0 i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc (tcm i64) (rsh-p bool)) -> bool
   (if (or (and (not (fx= (fxand dep0 256) 0))
                (not (fx= (fxand (xav-a64-fp-caller-union fp0 fp1 fph) 1024) 0)))
           (and (not (fx= (fxand dep0 512) 0)) (not (fx= (fxand (xav-a64-sa-tc-out tc) 1024) 0))))
     nil
     (let ((d8 (fxand dep0 255))
-          (nm (fxshr tcm 30)))
+          (nm (if rsh-p 0 (fxshr tcm 30))))
       (if (fx= d8 0)
         t
         (and (or (fx= (fxand d8 1) 0) (fx= (fxand p0 1024) 0) (not (fx= (fxand nm 1) 0)))

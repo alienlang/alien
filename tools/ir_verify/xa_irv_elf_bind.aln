@@ -616,8 +616,8 @@
          (ttc (if (fx= tcv 0) ntc (xav-a64-sa-tc-or-unk ntc tcv))))
     (values t0 t1 tfp0 tfp1 tfph ttc)))
 
-;; Apply 5-word per-lane return dependencies `dr` to caller provenance `(p0, p1, afp, atc)`, returning outputs plus 34-bit
-;; `icm` mask of lanes receiving non-zero parameter provenance (`0..7` GPR, bit 33 FP, bit 30 TC).
+;; Apply 5-word per-lane return dependencies `dr` to caller provenance `(p0, p1, afp, atc)`, returning outputs plus
+;; `icm` mask (`0..7` GPR / `30` TC / `33` FP param provenance; bits `34..35` mark `x0`/`x1` receiving `gen` bit 10).
 (def- xav-a64-sa-apply-rno-ic ((dr vec) (p0 i64) (p1 i64) (afp i64) (atc i64)
                                (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (nfph i64) ntc)
   -> (values i64 i64 i64 i64 i64 (? (pair xai-int-int-map i64)) i64)
@@ -656,8 +656,9 @@
                            (if (fx= (fxand r7 1023) 0) 0 128)))))))))
          (fm (if (fx= (fxand (fxor d0 (fxor d1 (fxor d2 (fxor d3 (fxor d4 (fxor d5 (fxor d6 (fxor d7 fhi-p)))))))) 1023) 0)
                0 8589934592))
-         (tm (if (fx= (fxand tcv 1023) 0) 0 1073741824)))
-    (values t0 t1 tfp0 tfp1 tfph ttc (fxor gm (fxor fm tm)))))
+         (tm (if (fx= (fxand tcv 1023) 0) 0 1073741824))
+         (gn (if (fx= (fxand r0 1024) 0) 0 17179869184)))
+    (values t0 t1 tfp0 tfp1 tfph ttc (fxor gm (fxor fm (fxor tm gn))))))
 
 ;; Update bit `b` (0..33) of `so[396]` (`clo-oc`-induced provenance: GPRs `0..29`, TC `30`, unk-stack `31`, slot-flag `32`, FP `33`).
 (def- xav-a64-sa-ic-set (so (b i64) (flag bool))
@@ -826,7 +827,7 @@
 ;; Apply call-returned `icm` bits onto post-call `so1[396]` (keeping callee-saved/stack/TC bits `19..33`).
 (def xav-a64-sa-ic-apply-call (so1 (icm i64))
   (let* ((cur (if (null so1) 0 (get-or so1 396 0)))
-         (nv (fxor (fxand cur 17179344896) icm)))
+         (nv (fxor (fxand cur 17179344896) (fxand icm 17179869183))))
     (cond
       ((fx= nv cur) so1)
       ((fx= nv 0) (let ((m (del so1 396))) (if (fx= (map-len m) 0) nil m)))
@@ -914,8 +915,9 @@
              (atc (if (fx= (fxand in-m 512) 0) 0 (xav-a64-sa-tc-out tc)))
              (sh0 (if (null sp-off) 0 (get-or sp-off 395 0))))
         (bind (mp0 mp1) (xav-a64-sa-mask-p01 p0 p1 am1)
-          (bind (_t0 _t1 _tf0 _tf1 _tfh _ttc icm-w) (xav-a64-sa-apply-rno-ic wdr mp0 mp1 afp atc 0 0 0 0 0 nil)
-            (let* ((sh-hit (and (not (fx= icm-w 0))
+          (bind (_t0 _t1 _tf0 _tf1 _tfh _ttc icm-w0) (xav-a64-sa-apply-rno-ic wdr mp0 mp1 afp atc 0 0 0 0 0 nil)
+            (let* ((icm-w (fxand icm-w0 17179869183))
+                   (sh-hit (and (not (fx= icm-w 0))
                                 (or (not allow-nt0)
                                     (not (fx= (fxand sh0 (fxor (fxand am1 in-m) (if (fx= (fxand in-m 512) 0) 0 1073741824))) 0)))))
                    (acc1 (if sh-hit (put acc 8 (fxor (at acc 8) 4503599627370496)) acc)))
@@ -1029,25 +1031,16 @@
       np0 np1 nfp0 nfp1 nfph ntc acc)))
 
 ;; Fold an updated address-taken function summary `nv` into module-wide per-lane indirect `clo-oc` (folding `tag0-oc`
-;; return contracts in slot 10 and `clo-oc`-induced wrapper return contracts in slot 11, while keeping `ldur-x +6`/`+3`
-;; bit 51 on `clo-gen`).
+;; return contracts in slot 10, marking load-cleansing bit 51 as `allow-str = false` via bit 46, and slot-11 wrappers).
 (def xav-a64-sa-clo-oc-step ((coc (? vec)) (nv vec) (is-at bool)) -> (? vec)
   (if (not is-at)
     coc
-    (let* ((oc-r (if (and (fx>= (vec-len nv) 11) (vecp (at nv 10))
-                          (fx= (fxand (at nv 8) 2251799813685248) 0))
-                   (at nv 10) nil))
+    (let* ((oc-r0 (if (and (fx>= (vec-len nv) 11) (vecp (at nv 10))) (at nv 10) nil))
+           (oc-r (if (and (vecp oc-r0) (not (fx= (fxand (at nv 8) 2251799813685248) 0)))
+                   (vec (at oc-r0 0) (at oc-r0 1) (at oc-r0 2) (at oc-r0 3) (fxor (at oc-r0 4) 70368744177664))
+                   oc-r0))
            (ic-r (if (and (fx>= (vec-len nv) 12) (vecp (at nv 11))) (at nv 11) nil)))
       (xav-a64-sa-rno-or coc (xav-a64-sa-rno-or oc-r ic-r)))))
-
-;; Additional indirect-call `clo-gen` bits for load-cleansing (`oc` bit 51) functions whose `oc` params reach a return.
-(def xav-a64-sa-oc-ld-ataken-gen ((nv vec)) -> i64
-  (let* ((oc (if (fx>= (vec-len nv) 9) (at nv 8) 0))
-         (oc-ret (fxand (fxshr oc 30) 1023)))
-    (if (or (fx= oc-ret 0) (fx= (fxand oc 2251799813685248) 0))
-      0
-      (fxor 255 (fxor (if (fx= (fxand oc 562949953421312) 0) 0 (fxshl 4294902015 8))
-                  (if (fx= (fxand oc 1125899906842624) 0) 0 1099511627776))))))
 
 ;; Filter out clean unshifted `xstr_* + 2` registers (`xav-a64-sa-str-base-mark-p`) from 8-bit `sa8` when `allow-str`.
 (def- xav-a64-sa-filter-str-gpr ((k i64) (sa8 i64) (consts xai-int-int-map) (acc i64)) -> i64
