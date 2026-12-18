@@ -142,17 +142,14 @@
 ;; Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
 (def- xa-acr-dio-data-forms ()
   '((data "acr_d_env_dirty_workers" "raw" "ALIEN_ACR_DIRTY_WORKERS=")
-    (data "acr_d_dio_empty" "string" "")
-    (data "acr_d_dio_stdin_path" "raw" "/proc/self/fd/0")
+    (data "acr_d_dio_empty" "string" "") (data "acr_d_dio_stdin_path" "raw" "/proc/self/fd/0")
     (data "acr_d_msg_dio_init_err" "string" "ACR dirty I/O pool initialization error\n")
-    (data "acr_d_dio_usrbin" "string" "/usr/bin/")
-    (data "acr_d_dio_bin" "string" "/bin/")
+    (data "acr_d_dio_usrbin" "string" "/usr/bin/") (data "acr_d_dio_bin" "string" "/bin/")
     (data "acr_d_dio_usrlocbin" "string" "/usr/local/bin/")
     (data "acr_d_dio_sexec_pre" "string" "sys-exec: cannot execute '")
     (data "acr_d_dio_pspawn_pre" "string" "proc-spawn: cannot execute '")
     (data "acr_d_dio_sexec_post" "string" "' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)")
-    (data "acr_d_dio_sexec_post2" "string" "'")
-    (data "acr_d_dio_nl" "string" "\n")
+    (data "acr_d_dio_sexec_post2" "string" "'") (data "acr_d_dio_nl" "string" "\n")
     (data "acr_d_dio_rl_toolarge" "string" "read-line exceeded 16 MiB limit\n")
     (data "acr_d_dio_proc_handle" "string" "proc: invalid or closed handle\n")
     (data "acr_d_dio_proc_full" "string" "proc-spawn: process table full\n")
@@ -165,8 +162,7 @@
     (routine "rt_acr_io_read_file" ((path val))
       ->
       (val)
-      (call-void "rt_w1s_chk_cap" 2)
-      (call-void "rt_w1s_str_check_no_nul" path)
+      (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
       ($x8
         (act (call "rt_acr_current_actor")
           po
@@ -185,8 +181,7 @@
           (call "rt_acr_dio_detach_cstr" (+ po 16) plen pstack)
           ($x13 pbuf (progn (call-void "rt_w1s_io_err") (ret (nil))))
           ($x3 (i64->ptr job) 16 1 24 pbuf 32 rstack 40 0 48 sb)
-          (call-void "rt_acr_dio_submit_and_wait" act job)
-          (call-void "rt_acr_dio_free_buf" pbuf pcap)
+          (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" pbuf pcap)
           (if (== (load i64 (i64->ptr job) 88) 7)
             ($x9 (sfd (load i64 (i64->ptr job) 56))
               ($x11 (!= (call "rt_acr_dio_cancelled" job) 0)
@@ -209,14 +204,12 @@
                   mlft
                   (load i64 (i64->ptr (+ tc 336)) 0))
                 ($x11
-                  (or (u> used_sb mlft) (u> totb (- mlft used_sb)))
-                  (call-void "rt_acr_dio_free_buf" rbuf rcap)
+                  (or (u> used_sb mlft) (u> totb (- mlft used_sb))) (call-void "rt_acr_dio_free_buf" rbuf rcap)
                   (call-void "rt_w1s_fatal_sb_mem")
                   (ret (nil)))))
             (let*
               ((out val (call "rt_w1s_str_alloc_large" rlen 0)) (oo i64 (- (val->i64 out) 2)))
-              (call-void "rt_acr_dio_memcpy" (+ oo 16) rbuf rlen)
-              (store i64 (i64->ptr oo) 8 rlen)
+              (call-void "rt_acr_dio_memcpy" (+ oo 16) rbuf rlen) (store i64 (i64->ptr oo) 8 rlen)
               ($x4 (i64->ptr (+ oo 16)) rlen 0)
               (call-void "rt_acr_dio_free_buf" rbuf rcap)
               (ret out))))))))
@@ -250,8 +243,7 @@
            (call-void "rt_acr_dio_submit_and_wait" act job)
            (if (== (load i64 (i64->ptr job) 88) 7)
              (call-void "rt_acr_dio_finish_write_handoff" act job pbuf dbuf clen 420))
-           (call-void "rt_acr_dio_free_buf" dbuf dcap)
-           (call-void "rt_acr_dio_free_buf" pbuf pcap)
+           (call-void "rt_acr_dio_free_buf" dbuf dcap) (call-void "rt_acr_dio_free_buf" pbuf pcap)
            (if (!= (load i64 (i64->ptr job) 88) 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
            (ret (true)))))))
 
@@ -318,24 +310,21 @@
                 (call-void "rt_acr_dio_submit_and_wait" act job)
                 (if (== (load i64 (i64->ptr job) 88) 7)
                   (call-void "rt_acr_dio_finish_write_handoff" act job pbuf dbuf dlen (or m 65536)))
-                (call-void "rt_acr_dio_free_buf" dbuf dcap)
-                (call-void "rt_acr_dio_free_buf" pbuf pcap)
+                (call-void "rt_acr_dio_free_buf" dbuf dcap) (call-void "rt_acr_dio_free_buf" pbuf pcap)
                 ($x12 (load i64 (i64->ptr job) 88) (progn (call-void "rt_err_io") (ret (nil))))
                 (ret (true))))))))))
 
 ;; Build `rt_acr_io_sys_stat` (op=5) or `rt_acr_io_sys_lstat` (op=10).
 (def- xa-acr-dio-mk-stat-routine (rname op)
   `(routine ,rname ((path val)) -> (val)
-     (call-void "rt_w1s_chk_cap" 2)
-     (call-void "rt_w1s_str_check_no_nul" path)
+     (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
      (let* ((act i64 (call "rt_acr_current_actor"))
             (po i64 (- (val->i64 path) 2)) (plen i64 (load i64 (i64->ptr po) 8))
             (pstack i64 (ptr->i64 (alloca 4096))) (job i64 (ptr->i64 (alloca 128))))
        (let-mv ((pbuf i64) (pcap i64)) (call "rt_acr_dio_detach_cstr" (+ po 16) plen pstack)
          (if (== pbuf 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
          ,@(xa-acr-dio-job-init `((16 ,op) (24 pbuf) (32 0) (40 0) (48 0)) nil)
-         (call-void "rt_acr_dio_submit_and_wait" act job)
-         (call-void "rt_acr_dio_free_buf" pbuf pcap)
+         (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" pbuf pcap)
          (let ((rc i64 (load i64 (i64->ptr job) 56)))
            (if (< rc 0)
              (if (or (== rc -2) (== rc -20) (== rc -36)) (ret (nil))
@@ -354,16 +343,14 @@
 ;; Build a 1-path bool-returning dirty-pool wrapper (`rt_acr_io_sys_mkdir`, `rt_acr_io_sys_unlink`).
 (def- xa-acr-dio-mk-path-bool-routine (rname op res-form)
   `(routine ,rname ((path val)) -> (val)
-     (call-void "rt_w1s_chk_cap" 4)
-     (call-void "rt_w1s_str_check_no_nul" path)
+     (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" path)
      (let* ((act i64 (call "rt_acr_current_actor"))
             (po i64 (- (val->i64 path) 2)) (plen i64 (load i64 (i64->ptr po) 8))
             (pstack i64 (ptr->i64 (alloca 4096))) (job i64 (ptr->i64 (alloca 128))))
        (let-mv ((pbuf i64) (pcap i64)) (call "rt_acr_dio_detach_cstr" (+ po 16) plen pstack)
          (if (== pbuf 0) (ret (nil)))
          ,@(xa-acr-dio-job-init `((16 ,op) (24 pbuf) (32 0) (40 0) (48 0)) nil)
-         (call-void "rt_acr_dio_submit_and_wait" act job)
-         (call-void "rt_acr_dio_free_buf" pbuf pcap)
+         (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" pbuf pcap)
          ,res-form))))
 
 ;; Emit the stat, mkdir, rename, and unlink wrappers.
@@ -373,8 +360,7 @@
     (xa-acr-dio-mk-path-bool-routine "rt_acr_io_sys_mkdir" 6
       '(let ((rc i64 (load i64 (i64->ptr job) 56))) (ret (if (or (== rc 0) (== rc -17)) (true) (nil)))))
     `(routine "rt_acr_io_sys_rename" ((src val) (dst val)) -> (val)
-       (call-void "rt_w1s_chk_cap" 4)
-       (call-void "rt_w1s_str_check_no_nul" src)
+       (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" src)
        (call-void "rt_w1s_str_check_no_nul" dst)
        (let* ((act i64 (call "rt_acr_current_actor"))
               (so i64 (- (val->i64 src) 2)) (slen i64 (load i64 (i64->ptr so) 8))
@@ -386,8 +372,7 @@
            (let-mv ((dbuf i64) (dcap i64)) (call "rt_acr_dio_detach_cstr" (+ do_ 16) dlen dstack)
              (if (== dbuf 0) (progn (call-void "rt_acr_dio_free_buf" sbuf scap) (ret (nil))))
              ,@(xa-acr-dio-job-init '((16 7) (24 sbuf) (32 dbuf) (40 0) (48 0)) nil)
-             (call-void "rt_acr_dio_submit_and_wait" act job)
-             (call-void "rt_acr_dio_free_buf" dbuf dcap)
+             (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" dbuf dcap)
              (call-void "rt_acr_dio_free_buf" sbuf scap)
              (ret (if (== (load i64 (i64->ptr job) 56) 0) (true) (nil)))))))
     (xa-acr-dio-mk-path-bool-routine "rt_acr_io_sys_unlink" 8
@@ -398,8 +383,7 @@
   (list
     (xa-acr-dio-mk-stat-routine "rt_acr_io_sys_lstat" 10)
     `(routine "rt_acr_io_sys_readlink" ((path val)) -> (val)
-       (call-void "rt_w1s_chk_cap" 2)
-       (call-void "rt_w1s_str_check_no_nul" path)
+       (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
        (let* ((act i64 (call "rt_acr_current_actor"))
               (po i64 (- (val->i64 path) 2)) (plen i64 (load i64 (i64->ptr po) 8))
               (pstack i64 (ptr->i64 (alloca 4096))) (ostack i64 (ptr->i64 (alloca 4096)))
@@ -407,8 +391,7 @@
          (let-mv ((pbuf i64) (pcap i64)) (call "rt_acr_dio_detach_cstr" (+ po 16) plen pstack)
            (if (== pbuf 0) (ret (nil)))
            ,@(xa-acr-dio-job-init '((16 11) (24 pbuf) (32 ostack) (40 0) (48 0)) nil)
-           (call-void "rt_acr_dio_submit_and_wait" act job)
-           (call-void "rt_acr_dio_free_buf" pbuf pcap)
+           (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" pbuf pcap)
            (let ((rc i64 (load i64 (i64->ptr job) 56)))
              (if (or (< rc 0) (>= rc 4096)) (ret (nil)))
              (ret (call "rt_w1s_str_from_buf" ostack rc))))))
@@ -429,8 +412,7 @@
     (routine "rt_acr_io_sys_readdir" ((path val))
       ->
       (val)
-      (call-void "rt_w1s_chk_cap" 2)
-      (call-void "rt_w1s_str_check_no_nul" path)
+      (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
       ($x8
         (act (call "rt_acr_current_actor")
           po
@@ -447,8 +429,7 @@
           (call "rt_acr_dio_detach_cstr" (+ po 16) plen pstack)
           ($x13 pbuf (ret (nil)))
           ($x3 (i64->ptr job) 16 13 24 pbuf 32 ostack 40 0 48 0)
-          (call-void "rt_acr_dio_submit_and_wait" act job)
-          (call-void "rt_acr_dio_free_buf" pbuf pcap)
+          (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" pbuf pcap)
           ($x9
             (err (load i64 (i64->ptr job) 88)
               rbuf
@@ -497,8 +478,7 @@
               (load i64 (i64->ptr (+ tc 336)) 0))
             ($x11
               (or (u> used_sb mlft) (u> (+ cap (and (+ n 24) -8)) (- mlft used_sb)))
-              (call-void "rt_acr_dio_free_buf" buf cap)
-              (call-void "rt_sandbox_mem_err")
+              (call-void "rt_acr_dio_free_buf" buf cap) (call-void "rt_sandbox_mem_err")
               (ret (nil)))))
         (let
           ((s val (if (== n 0) (data "acr_d_dio_empty") (call "rt_w1s_str_from_buf" buf n))))
@@ -548,8 +528,7 @@
             ($x13 in_buf
               (progn (call-void "rt_acr_dio_free_buf" av_buf av_cap) (call-void "rt_w1s_io_err") (ret (nil))))
             ($x3 (i64->ptr job) 16 15 24 av_buf 32 in_buf 40 sin_len 48 sb_rem)
-            (call-void "rt_acr_dio_submit_and_wait" act job)
-            (call-void "rt_acr_dio_free_buf" in_buf in_cap)
+            (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" in_buf in_cap)
             (call-void "rt_acr_dio_free_buf" av_buf av_cap)
             ($x9 (err (load i64 (i64->ptr job) 88))
               ($x11 (== err 2) (call-void "rt_w1s_fatal_sb_mem") (ret (nil)))
@@ -570,8 +549,7 @@
                   ($x6 job 112))
                 ($x11
                   (or (u> out_used 536870880) (u> err_used 536870880))
-                  (call-void "rt_acr_dio_free_buf" out_buf out_cap)
-                  (call-void "rt_acr_dio_free_buf" err_buf err_cap)
+                  (call-void "rt_acr_dio_free_buf" out_buf out_cap) (call-void "rt_acr_dio_free_buf" err_buf err_cap)
                   (call-void "rt_prim_oob")
                   (ret (nil)))
                 (if (== (tc-load sandbox) 2)
@@ -586,8 +564,7 @@
                     ($x11
                       (or (u> used_sb mlft) (u> need (- mlft used_sb)))
                       (call-void "rt_acr_dio_free_buf" out_buf out_cap)
-                      (call-void "rt_acr_dio_free_buf" err_buf err_cap)
-                      (call-void "rt_w1s_fatal_sb_mem")
+                      (call-void "rt_acr_dio_free_buf" err_buf err_cap) (call-void "rt_w1s_fatal_sb_mem")
                       (ret (nil)))))
                 (let
                   ((out_s val ($x13 out_used (data "acr_d_dio_empty") (call "rt_w1s_str_from_buf" out_buf out_used))))
@@ -613,8 +590,7 @@
           (call "rt_acr_dio_detach_argv" argv avstack)
           ($x13 av_buf (progn (call-void "rt_w1s_io_err") (ret (nil))))
           ($x3 (i64->ptr job) 16 16 24 av_buf 32 0 40 0 48 0)
-          (call-void "rt_acr_dio_submit_and_wait" act job)
-          (call-void "rt_acr_dio_free_buf" av_buf av_cap)
+          (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" av_buf av_cap)
           ($x9 (err (load i64 (i64->ptr job) 88))
             ($x11 (== err 4) (call-void "rt_fatal_str" (data "acr_d_dio_proc_full")) (ret (nil)))
             (if (!= err 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
@@ -643,8 +619,7 @@
                 (call "rt_acr_dio_detach_bytes" (+ so 16) slen dstack)
                 ($x13 dbuf (progn (call-void "rt_w1s_io_err") (ret (nil))))
                 ($x3 (i64->ptr job) 16 17 24 hi 32 dbuf 40 slen 48 0)
-                (call-void "rt_acr_dio_submit_and_wait" act job)
-                (call-void "rt_acr_dio_free_buf" dbuf dcap)
+                (call-void "rt_acr_dio_submit_and_wait" act job) (call-void "rt_acr_dio_free_buf" dbuf dcap)
                 ($x9 (err (load i64 (i64->ptr job) 88))
                   ($x11 (== err 5) (call-void "rt_fatal_str" (data "acr_d_dio_proc_handle")) (ret (nil)))
                   (if (!= err 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
@@ -752,8 +727,7 @@
           (let
             ((act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
             ($x16 (== act 0) "rt_b_fd_fsync_dir" path)
-            (call-void "rt_w1s_chk_cap" 4)
-            (call-void "rt_w1s_str_check_no_nul" path)
+            (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" path)
             ($x8
               (obj (- (val->i64 path) 2) scratch (ptr->i64 (alloca 4096)))
               (let-mv ((buf i64) (cap i64))
