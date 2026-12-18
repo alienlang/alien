@@ -77,7 +77,7 @@
     (xa-append-fast dlist routines)))
 
 ;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-(def xa-air-rt-full-merged-forms ()
+(def- xa-air-rt-full-merged-forms ()
   (xa-air-rt-full-merged-forms-with (xa-air-rt-core-routines) (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines) (xa-air-rt-w1s-routines) (xa-air-rt-w1f-routines) (xa-air-rt-w1u-routines) (xa-air-rt-w2s-routines) (xa-air-rt-w2p-routines) (xa-air-rt-pal-routines)))
 
 ;; Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w1_uring, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.

@@ -1651,7 +1651,7 @@
         (if (not (null (get src-m (cat key-pfx (str idx)))))
           (put lm (xa-air-v-param-name p) t) lm)))))
 ;; Prune target key-prefix entries for any arg in `args` not proven `plist` in `lm`.
-(def- xa-air-ipa-pl-check-args (args key-pfx (idx i64) (arity i64) lm m chg)
+(def xa-air-ipa-pl-check-args (args key-pfx (idx i64) (arity i64) lm m chg)
   (if (fx>= idx arity) (cons m chg)
     (let* ((k (cat key-pfx (str idx)))
            (ok (and (pairp args) (xa-air-ipa-pl-op-p (car args) lm)))
@@ -2911,7 +2911,7 @@
 
 ;; Tail-recursive postorder compiler for arbitrary `i32` elementwise map expression trees (up to 24 steps).
 ;; Returns `(list 'i32t ops bases scs has-iv-p)` or nil.
-(def- xa-air-opt-lv-i32t-walk (stk vals ops bases scs has-iv has-self (nid i64) (left i64) dstop lp iv fx)
+(def xa-air-opt-lv-i32t-walk (stk vals ops bases scs has-iv has-self (nid i64) (left i64) dstop lp iv fx)
   (cond
     ((fx< left 0) nil)
     ((null stk)

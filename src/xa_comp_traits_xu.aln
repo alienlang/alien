@@ -512,7 +512,7 @@
 ;;; ---- validation (mirrors `xal-xu-valid-p` in tools/link/xa_xao_xu.aln) ------------------------
 
 ;; Validates a published trait name: a non-empty lowercase string, a plain or `mod/name` name outside `__xat_`.
-(def xa-trxu-tname-p (s)
+(def- xa-trxu-tname-p (s)
   (and (stringp s) (> (len s) 0) (equal s (string-downcase s)) (xa-tr-qual-name-ok-p s) (null (xa-tr-reserved-name-p s))))
 
 ;; Validates a mangled component: a non-empty string of lowercase letters, digits and `_`.
@@ -706,7 +706,7 @@
 ;; the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
 ;; and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
 ;; helper the impl's unit compiles.
-(def xa-trxu-xinh-stub (mt nm env bm sg)
+(def- xa-trxu-xinh-stub (mt nm env bm sg)
   (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm sg nil))
          (cap (xa-tr-default-caps (if (null sg) (nth 3 mt) (xa-tref-norm (nth 3 mt) sg))))
          (tail (if (null cap) (list nil) (list cap nil))))
@@ -975,7 +975,7 @@
 ;; for an impl variable, the z-encoded name of a named type, the z-encoded head of a constructor pattern, joined by
 ;; `__`; nil for any other shape. It mirrors `xa-trmp-patterns-comp` (and `xa-tr-zenc` of the constructor for a
 ;; single-parameter trait), and the linker's `xal-xu-targets-comp`.
-(def xa-trxu-targets-comp (ts ivs acc)
+(def- xa-trxu-targets-comp (ts ivs acc)
   (if (null (pairp ts))
     acc
     (let* ((t0 (car ts))

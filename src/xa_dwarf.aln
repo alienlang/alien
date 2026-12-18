@@ -1333,7 +1333,7 @@
 ;; Line-program rows for the records `fs` (ascending) and statement rows `ss`: one sequence per contiguous run of
 ;; records with a known line, each record's definition row followed by its statement rows. `st` is nil outside a
 ;; sequence, else `(addr file line end)`; returns the reversed list of byte strings.
-(def xa-dw-line-rows (fs ss st acc)
+(def- xa-dw-line-rows (fs ss st acc)
   (cond
     ((and (null fs) (null st)) acc)
     ((or (null fs) (fx= (at (car fs) 5) 0) (and (pairp st) (not (fx= (nth 3 st) (at (car fs) 0)))))
@@ -1350,7 +1350,7 @@
     (xa-dw-line-files (cdr paths) (cons (xa-dw-join (list (xa-dw-cstr (car paths)) (xa-dw-uleb 0) (xa-dw-uleb 0) (xa-dw-uleb 0))) acc))))
 ;; One `.debug_line` program (version 4): header with line base -5, line range 14, opcode base 13, no include
 ;; directories and the source files `paths`, then the rows of `fs` and the statement rows `ss`.
-(def xa-dw-line (fs paths ss)
+(def- xa-dw-line (fs paths ss)
   (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
          (hrest (string-append fixed (xa-dw-line-files paths nil)))
          (prog (xa-dw-join (reverse (xa-dw-line-rows fs ss nil nil))))
@@ -1638,7 +1638,7 @@
             (xa-dw-x64-ffi-fix pts evs (map) fnlen pro (cons (xa-dwc-st-entry) 0) 8)))))))
 ;; Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers;
 ;; a precomputed op list in the seed slot (a Wave 4A-1 leaf fast body's descriptor-driven CFI) is used as is.
-(def xa-dw-fn-ops (s off fnlen seed-kind a64)
+(def- xa-dw-fn-ops (s off fnlen seed-kind a64)
   (cond
     ((pairp seed-kind) seed-kind)
     ((and (fx= seed-kind 0) (fx> fnlen 0))

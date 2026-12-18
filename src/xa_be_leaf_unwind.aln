@@ -155,7 +155,7 @@
       (fx+ (fxshr (fx+ k 1) 1) 2))))
 
 ;; Epilogues `(kind start ends)` of the code vector: one per `ret` or bailout jump to slow (framed bodies only).
-(def- xa-be-leaf-md-epis (code ends i d slow acc)
+(def- xa-be-leaf-md-epis ((code vec) ends i d slow acc)
   (if (fx>= i (vec-len code))
     (reverse acc)
     (let* ((ins (vec-ref code i)) (isa (xa-be-leaf-desc-isa d))
@@ -285,7 +285,7 @@
 (def- xa-be-leaf-md-pad4 (n acc) (if (fx= (fxand n 3) 0) acc (xa-be-leaf-md-pad4 (fx+ n 1) (cons 0 acc))))
 
 ;; Encode one record onto reversed acc.
-(def- xa-be-leaf-md-enc-rec (r acc)
+(def- xa-be-leaf-md-enc-rec ((r vec) acc)
   (let* ((d (vec-ref r 8))
          (cs (xa-be-leaf-desc-cs d))
          (sv (xa-be-leaf-desc-saves d))
@@ -402,7 +402,7 @@
 
 ;; Reversed CFI ops of a decoded record (see `xa-be-leaf-md-decode`): a frameless body keeps the CIE rule (one
 ;; `DW_CFA_nop`); a framed body gets the initial same_value rows, per-prologue rows and per-epilogue rows.
-(def- xa-be-leaf-cfi-ops (r)
+(def- xa-be-leaf-cfi-ops ((r vec))
   (cond
     ((fx= (fxand (vec-ref r 8) 1) 0) (list 0))
     ((equal (vec-ref r 5) "x86-64") (xa-be-leaf-cfi-x64 r))
@@ -510,7 +510,7 @@
 
 ;; Reversed CFI ops of the frameless `c-sym` guard of record r: the initial `DW_CFA_same_value` rows of its framed fast
 ;; body (x86-64 rbp and every `<cs_i>`, AArch64 x29, x30 and every `<cs_i>`), or the CIE rule for a frameless fast body.
-(def- xa-be-leaf-cfi-guard-ops (r)
+(def- xa-be-leaf-cfi-guard-ops ((r vec))
   (cond
     ((fx= (fxand (vec-ref r 8) 1) 0) (list 0))
     ((equal (vec-ref r 5) "x86-64") (xa-be-leaf-cfi-same (cons 6 (xa-be-leaf-cfi-x64-dws (vec-ref r 10) nil)) nil))

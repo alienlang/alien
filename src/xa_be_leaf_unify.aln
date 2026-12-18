@@ -2105,8 +2105,8 @@
 ;; emitted-clone caps (Section 6.3, enforced on `lfn-unpriv` after dead cold-block pruning, DCE, and R10m merging).
 (def xa-be-leaf-ub-pre-max-blks () 768)
 (def xa-be-leaf-ub-pre-max-insts () 4096)
-(def xa-be-leaf-ub-max-blks () 384)
-(def xa-be-leaf-ub-max-insts () 3072)
+(def- xa-be-leaf-ub-max-blks () 384)
+(def- xa-be-leaf-ub-max-insts () 3072)
 (def- xa-be-leaf-ub-ninsts (bs i n acc)
   (if (fx>= i n) acc (xa-be-leaf-ub-ninsts bs (fx+ i 1) n (fx+ acc (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at bs i)))))))
 (def xa-be-leaf-ub-pre-size-ok-p (f)

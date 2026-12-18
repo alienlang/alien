@@ -1289,7 +1289,7 @@
         (t (xa-be-leaf-ut-ops-no-tgt-p (cdr ops) bnm))))))
 
 ;; Verify reachable blocks have no non-entry block params, no `trap`/`switch` terminators, and no back-edges to `body-bid`.
-(def- xa-be-leaf-ut-cfg-ok-p (ord body-bid blks)
+(def- xa-be-leaf-ut-cfg-ok-p (ord body-bid (blks vec))
   (if (null ord)
     t
     (let* ((b (car ord)) (blk (vec-ref blks b)) (tm (xa-air-blk-term blk))

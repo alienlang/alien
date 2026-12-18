@@ -1828,7 +1828,7 @@
 
 ;; Turn the MIR of a `call`, `call.u` or `call.rt` in a cold block into a cold safepoint (flag 256, no clobbers) when its
 ;; safepoint bit `1` survived NHR demotion and its call bit `2` is set; every other instruction is returned unchanged.
-(def xa-be-a64-mir-cold-call (op mi)
+(def- xa-be-a64-mir-cold-call (op mi)
   (let ((fl (xa-air-ra-minst-flags mi)))
     (if (and (fx= (fxand fl 259) 3) (xa-be-a64-csp-call-op-p op))
       (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2) nil (fxor fl 256))

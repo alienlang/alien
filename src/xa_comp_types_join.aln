@@ -207,7 +207,7 @@
 ;; Branch join `r` of a heterogeneous type `h` with a bare or `any`-element container, kept when `h` owes a negative
 ;; effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
 ;; other container as the closed union of both sides, so the obligation survives the join.
-(def xa-gtyp-join-het-keep (h r subst)
+(def- xa-gtyp-join-het-keep (h r subst)
   (cond
     ((or (null (xa-gtyp-eff-claim-neg-p h subst)) (xa-gtyp-eff-claim-neg-p r subst)) r)
     ((equal (nth 1 h) "list") (xa-gtyp-mk-h "list" nil (xa-gtyp-het-own-obl h subst)))
@@ -880,7 +880,7 @@
 
 ;; Polarity-aware flow-sensitive type narrowing for `if`, `cond`, `and`, `or` handling nullable vars,
 ;; `(null x)`, `(not c)`, builtin type predicates, genuine `<struct>-p`/`<data>-p` predicates, and ADT tags.
-(def xa-gtyp-narrow-env-loop (stk env state dyn)
+(def- xa-gtyp-narrow-env-loop (stk env state dyn)
   (if (null stk)
     env
     (let* ((it (car stk))
@@ -1165,7 +1165,7 @@
 ;; One literal element type `te` against the expected element type `u` (`(ok . dyn)`): an element owing a negative
 ;; effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
 ;; would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
-(def xa-gtyp-lit-elem-fit (te u dyn)
+(def- xa-gtyp-lit-elem-fit (te u dyn)
   (if (and (xa-gtyp-eff-claim-neg-p te (car dyn)) (null (xa-gtyp-eff-claim-neg-p u (car dyn))))
     (cons nil dyn)
     (xa-gtyp-compat-one te u dyn)))
@@ -1262,11 +1262,11 @@
             (xa-gtyp-arg-pair-err state hn tk ta (car dyn) "")))))))
 
 ;; Tests whether a dereferenced type term is any kind of list (`"list"`, `("g" "list" _)`, `("h" "list")`).
-(def xa-gtyp-is-list-like-p (t0)
+(def- xa-gtyp-is-list-like-p (t0)
   (or (equal t0 "list") (and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "h")) (equal (nth 1 t0) "list"))))
 
 ;; Tests whether a dereferenced type term is any kind of vector (`"vec"`, `("g" "vec"|"tuple" _)`, `("h" "vec" _)`).
-(def xa-gtyp-is-vec-like-p (t0)
+(def- xa-gtyp-is-vec-like-p (t0)
   (or (equal t0 "vec") (and (xa-gtyp-tag-p t0 "h") (equal (nth 1 t0) "vec"))
     (and (xa-gtyp-tag-p t0 "g") (or (equal (nth 1 t0) "vec") (equal (nth 1 t0) "tuple")))))
 
@@ -1275,7 +1275,7 @@
 ;; closed union, and returning `"__het__"` on unrelated concrete conflicts. A kept element type has its bottom slots
 ;; filled from the other (`xa-gtyp-bot-keep`), and under `--strict-types` (`strict-p`) a typed pid joined with a bare
 ;; lifecycle-only `pid` keeps its protocol at top level and recursively across nested containers whichever comes first.
-(def xa-gtyp-join-list-loop (xs acc hasany dyn strict-p)
+(def- xa-gtyp-join-list-loop (xs acc hasany dyn strict-p)
   (if (null xs)
     (cons (cond ((eq hasany 'ea) (list "ea")) (hasany nil) (t acc)) dyn)
     (let* ((subst (car dyn))
@@ -1359,7 +1359,7 @@
 ;; Join answer `jr` of the element types `xs`, made `"__het__"` when an element owes a negative effect obligation the
 ;; joined type no longer owes (an `any` sibling, or two list-like or vec-like elements widened to a bare container),
 ;; so the literal keeps each element's type (`xa-gtyp-mk-het-list` collects the obligation, a vector its slots).
-(def xa-gtyp-join-list-keep-neg (xs jr)
+(def- xa-gtyp-join-list-keep-neg (xs jr)
   (let ((r (car jr))
         (subst (car (cdr jr))))
     (if (or (equal r "__het__") (equal r "__err__") (xa-gtyp-eff-claim-neg-p r subst)
@@ -1552,7 +1552,7 @@
 ;; Widens an inferred map-literal builder `("m" "map" (K V))` on `put`/`map-put`, promoting `nil` + `T` to `(? T)`,
 ;; preserving typed `(pid M)` protocols recursively under `--strict-types` (`strict-p`), and marking concrete
 ;; mismatches as `"__het__"` so heterogeneous option maps remain valid as `map` / `(map K any)`.
-(def xa-gtyp-put-inferred-map (margs tk0 tv0 dyn strict-p)
+(def- xa-gtyp-put-inferred-map (margs tk0 tv0 dyn strict-p)
   (let* ((tk (xa-sym-widen-deep (xa-gtyp-deref-raw tk0 (car dyn))))
          (tv (xa-sym-widen-deep (xa-gtyp-deref-raw tv0 (car dyn))))
          (rk (xa-gtyp-put-inferred-slot tk (nth 0 margs) dyn strict-p))
@@ -2295,7 +2295,7 @@
 
 ;; `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
 ;; operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
-(def xa-gtyp-append-keep-neg (r ts subst)
+(def- xa-gtyp-append-keep-neg (r ts subst)
   (if (xa-gtyp-eff-claim-neg-p r subst)
     r
     (let ((obl (xa-gtyp-append-obl ts subst nil)))
@@ -2315,7 +2315,7 @@
            (xa-air-wproof-atoms-union acc (list (xa-gtyp-resolve-eval (car (nth 2 d)) subst nil))))
           (t (xa-air-wproof-atoms-union acc (list (xa-gtyp-resolve-eval d subst nil)))))))))
 
-(def xa-gtyp-non-pair-loop (stk)
+(def- xa-gtyp-non-pair-loop (stk)
   (if (null stk)
     t
     (let ((t0 (car stk))
@@ -2435,7 +2435,7 @@
 ;; a `nil` fallback yields nullable `(? ev)` (via `xa-gtyp-join-nil-with`), while any other fallback
 ;; must unify with `ev` (preserving type-mismatch diagnostics), and the result keeps `ev` with its bottom slots
 ;; filled from the fallback (`xa-gtyp-bot-keep`), which the call returns when the element is missing.
-(def xa-gtyp-chk-getor-def (hn tdef ev own-gid state dyn)
+(def- xa-gtyp-chk-getor-def (hn tdef ev own-gid state dyn)
   (let* ((ddef (xa-gtyp-deref tdef (car dyn)))
          (dev (if (null ev) nil (xa-gtyp-deref ev (car dyn)))))
     (cond
@@ -2454,7 +2454,7 @@
 
 ;; Types an in-bounds constant-index tuple `vec-get-or` as the exact slot type `tk`: the exact-length tuple guard means
 ;; the default is never returned, but a non-`nil` default must still be compatible with `tk` (else a type error).
-(def xa-gtyp-tuple-getor-slot (hn tdef tk state dyn)
+(def- xa-gtyp-tuple-getor-slot (hn tdef tk state dyn)
   (if (equal (xa-gtyp-deref tdef (car dyn)) "nil")
     (cons (xa-gtyp-resolve-eval tk (car dyn) nil) dyn)
     (let ((dyn2 (xa-gtyp-chk-arg1 hn tdef tk state dyn)))

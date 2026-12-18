@@ -1,0 +1,270 @@
+;; regress: modes=o1,o2,gc64k
+;; -O1 == -O2 == GC64K parity regression for R23/R24 general-purpose AIR-L & x86-64 optimizations:
+;; (1) SWAR `l.shl x 3` zero-test DAG unshifting (`r23-unshift3`),
+;; (2) Dominated unsigned lower-bound & `l.ge (l.or ...)` -> `l.ult` folding (`r23-dom-bounds`),
+;; (3) Narrow `load + zext + store/storex` canonicalization (`r23-zext-store`) and `trunc+storex` fusion,
+;; (4) Saturating subtract `bytes-u32-at` on short strings of length 0..8 (`try-sat-sub`),
+;; (5) 3-state FSM loop with constant + 2-way-select backedges (`r24-fsm-split`) and adversarial boundary parity.
+
+;; SWAR 4-byte scan helper exercising `l.shl x 3` zero-test DAG, byte-extract `((w >> 8|16|24) & 255)`, and `try-sat-sub`.
+(def- swar-find-quote ((s str) (n i64) (p i64)) -> i64
+  (if (fx> (fx+ p 4) n)
+    (cond
+      ((fx>= p n) -1)
+      ((fx= (byte s p) 34) p)
+      (t (swar-find-quote s n (fx+ p 1))))
+    (let* ((w (bytes-u32-at s p))
+           (x1 (fxxor w 572662306))
+           (x2 (fxxor w 1549556828))
+           (bad (fxand (fxor (fxor w (fx- w 538976288))
+                             (fxor (fx- x1 16843009) (fx- x2 16843009)))
+                       2155905152)))
+      (if (fx= bad 0)
+        (swar-find-quote s n (fx+ p 4))
+        (let ((b0 (fxand w 255))
+              (b1 (fxand (fxshr w 8) 255))
+              (b2 (fxand (fxshr w 16) 255))
+              (b3 (fxand (fxshr w 24) 255)))
+          (cond
+            ((fx= b0 34) p)
+            ((fx= b1 34) (fx+ p 1))
+            ((fx= b2 34) (fx+ p 2))
+            ((fx= b3 34) (fx+ p 3))
+            (t (swar-find-quote s n (fx+ p 4)))))))))
+
+;; Range-test boundary probe covering signed 61-bit extremes and `[48, 57]` / `[-10, 10]` (plus a runtime loop so `_rcd_` fires).
+(def- in-digit-p ((x i64)) -> bool
+  (and (fx>= x 48) (fx<= x 57)))
+
+;; Signed range-test probe straddling zero.
+(def- in-neg-span-p ((x i64)) -> bool
+  (and (fx>= x -10) (fx<= x 10)))
+
+;; Count ASCII digits (+1) and hex A..F (+2) in `s[i..n)` with non-if-converted branches so `r23-range-cmp` (`_rcd_`) fires.
+(def- count-digits ((s str) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (count-digits s n (fx+ i 1) (fx+ acc 1)))
+        ((and (fx>= c 65) (fx<= c 70)) (count-digits s n (fx+ i 1) (fx+ acc 2)))
+        (t (count-digits s n (fx+ i 1) acc))))))
+
+;; Paired `u8-vec-set-u32` writer exercising `r23-pair-store` (`_psl_`) and `r23-dom-bounds` on a dynamic-length `!u8-vec`.
+(def- write-pair ((m !u8-vec) (a i64) (b i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    m
+    (let* ((_h (u8-vec-u32-at m 12))
+           (to (u8-vec-u32-at m 4))
+           ((m1 !u8-vec) (u8-vec-set-u32 m to a))
+           ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ to 4) b)))
+      (write-pair m2 (fx+ a _h) b (fx- n 1)))))
+
+;; Strided `u8-vec` copy loop exercising `lv-bce-fh` `val (fix)` IV unboxing (`r24-unbox-val-iv`).
+(def- strided-copy ((m !u8-vec) (dst i64) (src i64) (cnt i64)) -> !u8-vec
+  (if (fx<= cnt 0)
+    m
+    (let ((v (u8-vec-u32-at m (fx+ src 4))))
+      (strided-copy (u8-vec-set-u32 m dst v) (fx+ dst 4) (fx+ src 8) (fx- cnt 1)))))
+
+;; 3-state FSM loop with constant and 2-way-select backedges exercising `r24-fsm-split`.
+(def- fsm-count ((s str) (n i64) (pos i64) (st i64) (m !u8-vec)) -> !u8-vec
+  (if (fx>= pos n)
+    (u8-vec-set-u32 m 16 (if (fx= st 2) 1 0))
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2)
+         (if (fx= ch 44)
+           (let* ((k (u8-vec-u32-at m 4))
+                  ((m1 !u8-vec) (u8-vec-set-u32 m 0 (fx+ (u8-vec-u32-at m 0) 1))))
+             (fsm-count s n (fx+ pos 1) (if (fx= k 1) 0 1) m1))
+           (fsm-count s n (fx+ pos 1) 2 m)))
+        ((fx= st 0)
+         (let (((m1 !u8-vec) (u8-vec-set-u32 m 8 (fx+ (u8-vec-u32-at m 8) ch))))
+           (fsm-count s n (fx+ pos 1) 2 m1)))
+        (t
+         (let (((m1 !u8-vec) (u8-vec-set-u32 m 12 (fx+ (u8-vec-u32-at m 12) ch))))
+           (fsm-count s n (fx+ pos 1) 0 m1)))))))
+
+;; Probe short-string `bytes-u32-at` OOB trapping under `xa-try` for lengths 0..4.
+(def- try-u32-at ((s str) (p i64)) -> i64 !try
+  (let ((r (xa-try (lambda () (bytes-u32-at s p)))))
+    (if (eq (at r 0) 'ok) (at r 1) -1)))
+
+;; CRITICAL-1 reproducer: `lim = (if (len s >= 3) 10 0); if (0 <= x < lim) (bytes-u32-at s 0)` MUST trap on `"abc"`!
+(def- fake-select-u32 ((s str) (x i64)) -> i64
+  (let ((lim (if (fx>= (len s) 3) 10 0)))
+    (if (and (fx>= x 0) (fx< x lim))
+      (bytes-u32-at s 0)
+      -2)))
+
+;; Catch out-of-bounds traps from `fake-select-u32` and return `-1` on error.
+(def- try-fake-select-u32 ((s str) (x i64)) -> i64 !try
+  (let ((r (xa-try (lambda () (fake-select-u32 s x)))))
+    (if (eq (at r 0) 'ok) (at r 1) -1)))
+
+;; CRITICAL-2 reproducer: 3-state FSM returning `(list st acc)` at EOF must preserve unknown initial states (`7`, `-3`, `99`).
+(def- fsm-ret-st ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> list
+  (if (fx>= pos n)
+    (list st acc)
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2) (fsm-ret-st s n (fx+ pos 1) (if (fx= ch 44) 0 1) (fx+ acc 10)))
+        ((fx= st 0) (fsm-ret-st s n (fx+ pos 1) 2 (fx+ acc ch)))
+        (t (fsm-ret-st s n (fx+ pos 1) 0 (fx+ acc 1)))))))
+
+;; CRITICAL-3 reproducer: FSM using `st` inside the spine before dispatch + early spine exit must remain SSA-valid & exact.
+(def- fsm-spine-use ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> list
+  (if (fx>= pos n)
+    (list st acc)
+    (let ((acc1 (fx+ acc st)))
+      (cond
+        ((fx= (byte s pos) 33) (list st acc1))
+        ((fx= st 2) (fsm-spine-use s n (fx+ pos 1) 0 (fx+ acc1 5)))
+        ((fx= st 0) (fsm-spine-use s n (fx+ pos 1) 1 (fx+ acc1 3)))
+        (t (fsm-spine-use s n (fx+ pos 1) 2 (fx+ acc1 1)))))))
+
+;; HIGH-1 reproducer: `lv-bce-fh` loop with unrelated `val (fix)` accumulator starting at `FX_MAX` must preserve 61-bit wraparound.
+(def- bce-loop-fxmax ((m u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((_b (u8-vec-ref m i)))
+      (bce-loop-fxmax m (fx+ i 1) n (fx+ acc 1)))))
+
+;; Probe paired `u8-vec-set-u32` OOB trapping under `xa-try`.
+(def- try-pair ((len i64) (off i64)) -> i64 !try
+  (let ((r (xa-try (lambda ()
+                     (let* (((m0 !u8-vec) (u8-vec-set-u32 (u8-vec-make len 0) 4 off))
+                            ((m !u8-vec) (write-pair m0 111 222 1)))
+                       (fx+ (u8-vec-u32-at m off) (u8-vec-u32-at m (fx+ off 4))))))))
+    (if (eq (at r 0) 'ok) (at r 1) -9)))
+
+;; Non-header spine early exit using `st` must materialize `k` in a dominating cold trampoline.
+(def- fsm-spine-early-exit ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> list
+  (if (fx>= pos n)
+    (list st acc)
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= ch 33) (list st acc ch))
+        ((fx= st 2) (fsm-spine-early-exit s n (fx+ pos 1) (if (fx= ch 45) 0 1) (fx+ acc ch)))
+        ((fx= st 0) (fsm-spine-early-exit s n (fx+ pos 1) 2 acc))
+        (t (fsm-spine-early-exit s n (fx+ pos 1) 0 (fx+ acc 1)))))))
+
+;; Header EOF exit passing `st` as a block arg must not route unknown dynamic states into `oth-k`.
+(def- fsm-hdr-eof-dyn ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> list
+  (if (fx>= pos n)
+    (list st acc)
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2) (fsm-hdr-eof-dyn s n (fx+ pos 1) (if (fx= ch 44) 0 1) (fx+ acc 10)))
+        ((fx= st 0) (fsm-hdr-eof-dyn s n (fx+ pos 1) 2 (fx+ acc ch)))
+        (t (fsm-hdr-eof-dyn s n (fx+ pos 1) 0 (fx+ acc 1)))))))
+
+;; Wrapper invoking `fsm-hdr-eof-dyn` with dynamic initial state `st`.
+(def- fsm-hdr-eof-wrap ((s str) (n i64) (st i64)) -> i64
+  (let ((r (fsm-hdr-eof-dyn s n 0 st 0)))
+    (fx+ (fx* (car r) 100) (car (cdr r)))))
+
+;; Direct EOF-exit FSM using `st` arithmetically on empty-input exit.
+(def- fsm-hdr-eof-direct ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    (fx+ (fx* st 17) acc)
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2) (fsm-hdr-eof-direct s n (fx+ pos 1) (if (fx= ch 44) 0 1) (fx+ acc 10)))
+        ((fx= st 0) (fsm-hdr-eof-direct s n (fx+ pos 1) 2 (fx+ acc ch)))
+        (t (fsm-hdr-eof-direct s n (fx+ pos 1) 0 (fx+ acc 1)))))))
+
+;; Sweep dynamic unknown states `90..97` across both wrapped and direct EOF-exit FSMs.
+(def- fsm-hdr-eof-driver ((k i64) (acc i64)) -> i64
+  (if (fx>= k 20) acc
+    (let* ((st (fx+ 90 (fxand k 7)))
+           (v (if (fx= (fxand k 1) 0) (fsm-hdr-eof-wrap "" 0 st) (fsm-hdr-eof-direct "" 0 0 st k))))
+      (fsm-hdr-eof-driver (fx+ k 1) (fx+ acc v)))))
+
+;; Large fixnum `2^58 + 1` wraps modulo 61 bits under `(fxshl k 3)` and must never alias `1`.
+(def- fsm-big-fixnum ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    (cond
+      ((fx= st 1) (fx+ acc 1000))
+      ((fx= st 2) (fx+ acc 2000))
+      (t acc))
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2) (fsm-big-fixnum s n (fx+ pos 1) (if (fx= ch 44) 0 1) (fx+ acc 10)))
+        ((fx= st 0) (fsm-big-fixnum s n (fx+ pos 1) 2 (fx+ acc ch)))
+        (t (fsm-big-fixnum s n (fx+ pos 1) 0 (fx+ acc 1)))))))
+
+;; FSM transitioning directly to large 59-bit fixnum state `2^58 + 1`.
+(def- fsm-big-fixnum-trans ((s str) (n i64) (pos i64) (st i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    (fx+ acc
+      (cond
+        ((fx= st 288230376151711745) 777)
+        ((fx= st 1) 111)
+        (t 0)))
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2) (fsm-big-fixnum-trans s n (fx+ pos 1) (if (fx= ch 44) 288230376151711745 1) (fx+ acc 10)))
+        ((fx= st 0) (fsm-big-fixnum-trans s n (fx+ pos 1) 2 (fx+ acc ch)))
+        (t (fsm-big-fixnum-trans s n (fx+ pos 1) 0 (fx+ acc 1)))))))
+
+;; Legal user parameter names `_fsm0_sk`, `_fsmp_sb`, `_r24_0_` must not collide with R24 generated names.
+(def- fsm-name-collide ((s str) (n i64) (pos i64) (st i64) (_fsm0_sk i64) (_fsmp_sb i64) (_r24_0_ i64)) -> i64
+  (if (fx>= pos n)
+    (fx+ _fsm0_sk (fx+ _fsmp_sb (fx+ _r24_0_ (if (fx= st 2) 100 0))))
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 2) (fsm-name-collide s n (fx+ pos 1) (if (fx= ch 44) 0 1) (fx+ _fsm0_sk ch) _fsmp_sb _r24_0_))
+        ((fx= st 0) (fsm-name-collide s n (fx+ pos 1) 2 _fsm0_sk (fx+ _fsmp_sb 1) _r24_0_))
+        (t (fsm-name-collide s n (fx+ pos 1) 0 _fsm0_sk _fsmp_sb (fx+ _r24_0_ 3)))))))
+
+;; Entry point verifying exact `-O1 == -O2 == GC64K == AArch64` parity across all optimization groups & adversarial cases.
+(def main () -> list !try
+  (let* ((q0 (swar-find-quote "abcdefgh\"xyz" 12 0))
+         (q1 (swar-find-quote "a\"bcdefg" 8 0))
+         (q2 (swar-find-quote "ab\"cdefg" 8 0))
+         (q3 (swar-find-quote "abc\"defg" 8 0))
+         (q4 (swar-find-quote "abcdefg" 7 0))
+         (r-dig (list (in-digit-p -1152921504606846976) (in-digit-p 47) (in-digit-p 48)
+                      (in-digit-p 57) (in-digit-p 58) (in-digit-p 1152921504606846975)))
+         (r-neg (list (in-neg-span-p -1152921504606846976) (in-neg-span-p -11) (in-neg-span-p -10)
+                      (in-neg-span-p 0) (in-neg-span-p 10) (in-neg-span-p 11) (in-neg-span-p 1152921504606846975)
+                      (count-digits "a0b9/:AFG@" 10 0 0)))
+         (sats (list (try-u32-at "" 0) (try-u32-at "a" 0) (try-u32-at "ab" 0) (try-u32-at "abc" 0)
+                     (try-u32-at "abcd" 0) (try-u32-at "abcd" 1)))
+         (crit1 (list (try-fake-select-u32 "abc" 0) (try-fake-select-u32 "abcd" 0) (try-fake-select-u32 "ab" 0)))
+         (prs (list (try-pair 128 16) (try-pair 64 56) (try-pair 128 120) (try-pair 128 121) (try-pair 128 124) (try-pair 128 -1)))
+         ((m0 !u8-vec) (u8-vec-make 128 0))
+         ((m1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 m0 68 10) 76 20) 84 30))
+         ((m2 !u8-vec) (strided-copy m1 16 64 3))
+         (cp (list (u8-vec-u32-at m2 16) (u8-vec-u32-at m2 20) (u8-vec-u32-at m2 24)))
+         ((fm0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 128 0) 4 0) 20 0))
+         (st0 (u8-vec-u32-at fm0 20))
+         ((fm1 !u8-vec) (fsm-count "a,bc,de" 7 0 st0 fm0))
+         (fres (list (u8-vec-u32-at fm1 0) (u8-vec-u32-at fm1 8) (u8-vec-u32-at fm1 12) (u8-vec-u32-at fm1 16)))
+         (crit2 (list (fsm-ret-st "" 0 0 7 37) (fsm-ret-st "" 0 0 -3 4) (fsm-ret-st "" 0 0 99 0)
+                      (fsm-ret-st "a,b" 3 0 7 0) (fsm-ret-st "a,b" 3 0 0 0)))
+         (crit3 (list (fsm-spine-use "ab!cd" 5 0 0 0) (fsm-spine-use "abcd" 4 0 2 0) (fsm-spine-use "" 0 0 5 10)))
+         (fxmax 1152921504606846975)
+         (hi1 (list (bce-loop-fxmax (u8-vec-make 16 1) 0 1 fxmax)
+                    (bce-loop-fxmax (u8-vec-make 16 1) 0 2 fxmax)
+                    (bce-loop-fxmax (u8-vec-make 16 1) 0 3 fxmax)))
+         (a1 (list (fsm-spine-early-exit "a!" 2 0 2 0) (fsm-spine-early-exit "-!" 2 0 2 0) (fsm-spine-early-exit "c" 1 0 2 0)
+                   (fsm-spine-early-exit "a!b" 3 0 0 0) (fsm-spine-early-exit "ab!" 3 0 1 5) (fsm-spine-early-exit "a!" 2 0 9 0)))
+         (n1 (list (fsm-hdr-eof-driver 0 0) (fsm-hdr-eof-direct "" 0 0 91 5) (fsm-hdr-eof-direct "" 0 0 92 5) (fsm-hdr-eof-direct "" 0 0 94 5)
+                   (fsm-hdr-eof-direct "a,b" 3 0 91 5)))
+         (a2 (list (fsm-big-fixnum "" 0 0 288230376151711745 7)
+                   (fsm-big-fixnum "" 0 0 -288230376151711745 7)
+                   (fsm-big-fixnum "" 0 0 144115188075855871 7)
+                   (fsm-big-fixnum "" 0 0 -144115188075855872 7)
+                   (fsm-big-fixnum "" 0 0 1 7)
+                   (fsm-big-fixnum "" 0 0 2 7)
+                   (fsm-big-fixnum-trans "" 0 0 288230376151711745 5)
+                   (fsm-big-fixnum-trans "" 0 0 1 5)
+                   (fsm-big-fixnum-trans "," 1 0 2 5)
+                   (fsm-big-fixnum-trans "a" 1 0 2 5)))
+         (a3 (list (fsm-name-collide "a,bc,de" 7 0 2 10 20 30)
+                   (fsm-name-collide "" 0 0 2 10 20 30)
+                   (fsm-name-collide "xyz" 3 0 9 10 20 30))))
+    (list q0 q1 q2 q3 q4 r-dig r-neg sats crit1 prs cp fres crit2 crit3 hi1 a1 n1 a2 a3)))

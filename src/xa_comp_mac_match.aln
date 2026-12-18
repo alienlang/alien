@@ -279,7 +279,7 @@
 ;; Instantiated raw field type of a generic ADT's field for the legacy mono pass, which cannot instantiate generic
 ;; accessors: the ADT parameters are replaced by the matched value's declared type arguments (` ?mvty:<v>`); nil when
 ;; any parameter stays unknown or the type mentions an effect token (only the generic checker models effects).
-(def xa-mac-mfld-hint (rawt tname tps vs stbl)
+(def- xa-mac-mfld-hint (rawt tname tps vs stbl)
   (let* ((srt (xa-sb-get-val (cat " ?mvty:" (str vs)) stbl))
          (targs (if (and (pairp srt) (symbolp (car srt)) (not (null (car srt)))
                       (equal (string-downcase (str (car srt))) tname))
@@ -414,7 +414,7 @@
 
 ;; Rewrites a bare top-level `else` clause head to the non-binding wildcard `_` (in every `match` and
 ;; `recv-match`); an `else` nested inside a pattern stays an ordinary binding variable.
-(def xa-mac-norm-top-else (pat)
+(def- xa-mac-norm-top-else (pat)
   (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else")) '_ pat))
 
 ;; Splits a `match` clause `(pat [:when guard] body...)` into `(pat has-guard guard body)` and validates its shape.
@@ -512,7 +512,7 @@
               (xa-mac-collect-ors-loop (xa-rev-prepend (cdr p) rem) nacc))))))))
 
 ;; Verifies every remaining alternative of an `or`-pattern binds the exact same variable set as the first.
-(def xa-mac-check-or-alts-loop (alts ref allow-adt stbl)
+(def- xa-mac-check-or-alts-loop (alts ref allow-adt stbl)
   (if (null alts)
     t
     (let ((vi (xa-mac-pat-flat-vars-loop (list (car alts)) allow-adt stbl nil)))
@@ -521,7 +521,7 @@
         (error "Match error: or-pattern alternatives must bind identical variables")))))
 
 ;; Validates one `or`-pattern is a non-empty proper list whose alternatives all bind identical variables.
-(def xa-mac-check-one-or (args allow-adt stbl)
+(def- xa-mac-check-one-or (args allow-adt stbl)
   (if (or (null (xa-asm-proper-list-p args)) (null args))
     (error "Match error: invalid or-pattern")
     (let ((ref (xa-mac-pat-flat-vars-loop (list (car args)) allow-adt stbl nil)))
@@ -562,13 +562,13 @@
   (xa-mac-pat-has-or-vars-loop (list pat) allow-adt stbl))
 
 ;; Substitutes each alternative of a located `or`-subpattern back into its surrounding zipper context.
-(def xa-mac-pat-plug-or-alts (alts ctx acc)
+(def- xa-mac-pat-plug-or-alts (alts ctx acc)
   (if (null alts)
     (reverse acc)
     (xa-mac-pat-plug-or-alts (cdr alts) ctx (cons (xa-mac-pat-plug-ctx (car alts) ctx) acc))))
 
 ;; Rebuilds a pattern by zipping a replacement subpattern back through its enclosing list frames.
-(def xa-mac-pat-plug-ctx (val ctx)
+(def- xa-mac-pat-plug-ctx (val ctx)
   (if (null ctx)
     val
     (let* ((fr (car ctx))
@@ -589,7 +589,7 @@
     (xa-mac-pat-find-or-cont cur ctx stk)))
 
 ;; Continuation step of `xa-mac-pat-find-or` moving across sibling pattern elements and ascending zipper frames.
-(def xa-mac-pat-find-or-cont (val ctx stk)
+(def- xa-mac-pat-find-or-cont (val ctx stk)
   (if (null ctx)
     nil
     (let* ((fr (car ctx))
@@ -661,7 +661,7 @@
     (list 'if test (list 'let bnds body) fallback)))
 
 ;; Compiles a variable-bearing `or`-pattern without duplicating the arm body (`mv-let` for <= 7 vars, packed vec above).
-(def xa-mac-or-bind-once (disjs vsym allow-adt vnames hasg guard body next-acc stbl gid isadt)
+(def- xa-mac-or-bind-once (disjs vsym allow-adt vnames hasg guard body next-acc stbl gid isadt)
   (let ((vsyms (xa-mac-strs-to-syms vnames nil)))
     (cond
       ((null vsyms)
@@ -738,7 +738,7 @@
       (xa-mac-or-bind-once disjs vsym allow-adt vnames hasg guard body next-acc stbl gid nil))))
 
 ;; Right-folds reversed split `match` clauses into an `if` chain while enforcing sandbox AST size caps per arm.
-(def xa-mac-match-scls-loop (rscls vsym allow-adt stbl gid acc)
+(def- xa-mac-match-scls-loop (rscls vsym allow-adt stbl gid acc)
   (if (null rscls)
     (cons acc gid)
     (let* ((scl (car rscls))
@@ -757,7 +757,7 @@
     (xa-mac-split-all-clauses (cdr clauses) (cons (xa-mac-split-match-clause (car clauses)) acc))))
 
 ;; Explicit-stack scan finding whether a top-level pattern (including `or` branches) names an ADT variant.
-(def xa-mac-adt-detect-pat (stk stbl)
+(def- xa-mac-adt-detect-pat (stk stbl)
   (if (null stk)
     nil
     (let* ((pat (car stk))
@@ -838,7 +838,7 @@
         (xa-mac-has-any-adt-recv (cdr pcls) stbl)))))
 
 ;; Structural equality check detecting duplicate unguarded ADT variant patterns in earlier match arms.
-(def xa-mac-adt-pat-in-list-p (p ps)
+(def- xa-mac-adt-pat-in-list-p (p ps)
   (cond
     ((null ps) nil)
     ((equal p (car ps)) t)
@@ -860,7 +860,7 @@
 
 ;; Normalizes top-level `t`/`else` catch-all patterns in an ADT `match` to `_` before validation and
 ;; exhaustiveness checks.
-(def xa-mac-adt-norm-scls (scls acc)
+(def- xa-mac-adt-norm-scls (scls acc)
   (if (null scls)
     (reverse acc)
     (let* ((scl (car scls))
@@ -889,7 +889,7 @@
     nil))
 
 ;; Checks whether every cell in a pattern-matrix row is a wildcard, making that row unconditionally matching.
-(def xa-mac-mat-row-wild-p (row stbl)
+(def- xa-mac-mat-row-wild-p (row stbl)
   (cond
     ((null row) t)
     ((xa-mac-mat-is-wild-p (car row) stbl)
@@ -897,7 +897,7 @@
     (t nil)))
 
 ;; Reports whether a pattern matrix contains an all-wildcard row that satisfies exhaustiveness.
-(def xa-mac-mat-any-wild-row-p (rows stbl)
+(def- xa-mac-mat-any-wild-row-p (rows stbl)
   (cond
     ((null rows) nil)
     ((xa-mac-mat-row-wild-p (car rows) stbl) t)
@@ -928,7 +928,7 @@
         (xa-mac-mat-flat-ors rem (cons p acc))))))
 
 ;; Duplicates a pattern-matrix row once per flattened `or`-alternative at column `c`.
-(def xa-mac-mat-expand-col-alts (row c alts acc)
+(def- xa-mac-mat-expand-col-alts (row c alts acc)
   (if (null alts)
     acc
     (xa-mac-mat-expand-col-alts row c (cdr alts) (cons (xa-mac-mat-replace-col row c (list (car alts)) nil) acc))))
@@ -947,7 +947,7 @@
         (xa-mac-mat-expand-col-rows (cdr rows) c (cons row acc))))))
 
 ;; Checks whether column `c` of a pattern matrix contains at least one non-wildcard constructor.
-(def xa-mac-mat-col-has-nonwild-p (rows c stbl)
+(def- xa-mac-mat-col-has-nonwild-p (rows c stbl)
   (cond
     ((null rows) nil)
     ((xa-mac-mat-is-wild-p (nth c (car rows)) stbl)
@@ -1111,7 +1111,7 @@
 
 ;; Enforces ADT match exhaustiveness across all declared variants via direct hits or Maranget matrix solving.
 ;; `targs` are the scrutinee's declared type arguments (nil when unknown, leaving type-parameter fields open).
-(def xa-mac-adt-check-exhaust (vmeta seen tname scls targs stbl)
+(def- xa-mac-adt-check-exhaust (vmeta seen tname scls targs stbl)
   (if (null vmeta)
     t
     (let ((vn (car (car vmeta))))
@@ -1192,7 +1192,7 @@
 
 ;; Validates ADT `match` clauses (forbidding `nil`, foreign variants, duplicates, unreachable arms) and
 ;; jump-table eligibility.
-(def xa-mac-adt-validate-scls (scls tname stbl seen seenpats haswild sawgwild canjtbl)
+(def- xa-mac-adt-validate-scls (scls tname stbl seen seenpats haswild sawgwild canjtbl)
   (cond
     ((null scls) (list seen haswild canjtbl))
     (haswild (error "Match error: unreachable arm after wildcard"))
@@ -1304,7 +1304,7 @@
         (xa-mac-adt-split-wilds (cdr scls) stbl (cons scl vacc))))))
 
 ;; Flattens an `or`-pattern in an ADT arm and extracts field sub-clauses belonging to one variant.
-(def xa-mac-adt-collect-sub-or (alts vname hasg guard body acc)
+(def- xa-mac-adt-collect-sub-or (alts vname hasg guard body acc)
   (if (null alts)
     acc
     (let ((p (car alts)))

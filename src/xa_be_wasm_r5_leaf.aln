@@ -1745,7 +1745,7 @@
          (or (fx= op 0) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 18) (fx= op 19)))))
 
 ;; True when every index in `ends` has a matching `(push; local.set D)` pair at offset `-2*k` equal to `p-ref`/`s-ref`.
-(def- xa-be-wasm-hs-all-eq-p (iv ends start k p-ref s-ref touched)
+(def- xa-be-wasm-hs-all-eq-p ((iv vec) ends start k p-ref s-ref touched)
   (if (null ends)
     t
     (let* ((e (fx- (car ends) (fx* 2 k)))
@@ -1756,7 +1756,7 @@
         nil))))
 
 ;; Count maximal number of matching trailing `(push; local.set D)` copy units across `ends`, returning `(cnt . rev-units)`.
-(def- xa-be-wasm-hs-match-suf (iv ends start k touched acc)
+(def- xa-be-wasm-hs-match-suf ((iv vec) ends start k touched acc)
   (let* ((e0 (fx- (car ends) (fx* 2 k)))
          (p0 (fx- e0 1)))
     (if (not (and (fx> p0 start) (null (get touched e0)) (null (get touched p0))))
@@ -1804,7 +1804,7 @@
   (if (null bs) acc (xa-be-wasm-hs-br-prevs (cdr bs) (cons (fx- (car bs) 1) acc))))
 
 ;; Try hoisting common trailing `(push; local.set D)` units out of closed frame `fr` at `end-idx`.
-(def- xa-be-wasm-hs-try-end (iv fr end-idx del-m ins-m touched)
+(def- xa-be-wasm-hs-try-end ((iv vec) fr end-idx del-m ins-m touched)
   (let* ((kind (nth 0 fr)) (bt (nth 1 fr)) (st (nth 2 fr))
          (brs (nth 3 fr)) (bad (nth 4 fr)) (el (nth 5 fr))
          (ends

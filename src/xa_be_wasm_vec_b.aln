@@ -1776,7 +1776,7 @@
   (or (fx= rt 112) (fx= rt 111)))
 
 ;; Skip `rem` value type bytes in `bv[pos..end)`, validating each against `wo`; returns next offset or error string.
-(def- xa-be-wasm-v-valtypes (bv pos end rem wo)
+(def- xa-be-wasm-v-valtypes ((bv vec) pos end rem wo)
   (cond
     ((fx<= rem 0) pos)
     ((fx>= pos end) "truncated valtype vector")
@@ -1785,7 +1785,7 @@
     (t (xa-be-wasm-v-valtypes bv (fx+ pos 1) end (fx- rem 1) wo))))
 
 ;; Verify all `rem` function type entries in Wasm Type section (`id == 1`); returns nil or error string.
-(def- xa-be-wasm-v-types (bv pos end rem wo)
+(def- xa-be-wasm-v-types ((bv vec) pos end rem wo)
   (cond
     ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Type section"))
     ((fx>= pos end) "truncated Type section entry")
@@ -1802,7 +1802,7 @@
                      (xa-be-wasm-v-types bv p2 end (fx- rem 1) wo))))))))))))
 
 ;; Skip `rem` local-declaration `(count, valtype)` entries inside a Wasm Code body; checks valtypes and u32 total cap.
-(def- xa-be-wasm-v-skip-locals (bv pos end rem tot wo)
+(def- xa-be-wasm-v-skip-locals ((bv vec) pos end rem tot wo)
   (if (fx<= rem 0)
     pos
     (let ((cr (xa-be-wasm-v-uleb bv pos end 0 0)))
@@ -1858,7 +1858,7 @@
         (if (fx> p1 end) "name overruns section" p1)))))
 
 ;; Verify a Custom section (`id == 0`) name framing and `--wasm-strip` `"name"` omission.
-(def- xa-be-wasm-v-custom (bv p0 p1 wo)
+(def- xa-be-wasm-v-custom ((bv vec) p0 p1 wo)
   (let ((lr (xa-be-wasm-v-uleb bv p0 p1 0 0)))
     (if (stringp lr)
       (cat "Custom section name: " lr)
@@ -1872,7 +1872,7 @@
           (t nil))))))
 
 ;; Parse `rem` Import section entries (`id == 2`), validating descriptors, type indices, and single-memory uniqueness.
-(def- xa-be-wasm-v-imports (bv pos end rem st wo)
+(def- xa-be-wasm-v-imports ((bv vec) pos end rem st wo)
   (if (fx<= rem 0)
     (if (fx= pos end) st "trailing bytes in Import section")
     (let ((p1 (xa-be-wasm-v-skip-name bv pos end)))
@@ -1952,7 +1952,7 @@
            (t (xa-be-wasm-v-tags bv (cdr tr) end (fx- rem 1) ntypes wo)))))))
 
 ;; Verify one constant expression in `bv[pos..end)` ending in `0x0B`; returns next offset after `0x0B` or error string.
-(def- xa-be-wasm-v-const-expr (bv pos end st wo)
+(def- xa-be-wasm-v-const-expr ((bv vec) pos end st wo)
   (if (fx>= pos end)
     "truncated constant expression"
     (let ((op (vec-ref bv pos)) (p1 (fx+ pos 1)))
@@ -1992,7 +1992,7 @@
         (t (cat "invalid opcode " (cat (str op) " in constant expression")))))))
 
 ;; Verify `rem` Global section (`id == 6`) entries; returns nil or error string.
-(def- xa-be-wasm-v-globals (bv pos end rem st wo)
+(def- xa-be-wasm-v-globals ((bv vec) pos end rem st wo)
   (cond
     ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Global section"))
     ((fx> (fx+ pos 2) end) "truncated Global entry")
@@ -2046,7 +2046,7 @@
         (t (xa-be-wasm-v-elem-fidxs bv (cdr fr) end (fx- rem 1) nf))))))
 
 ;; Verify `rem` active Element segments (`id == 9`); returns nil or error string.
-(def- xa-be-wasm-v-elems (bv pos end rem st)
+(def- xa-be-wasm-v-elems ((bv vec) pos end rem st)
   (cond
     ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Element section"))
     ((fx<= (fx+ (xa-air-ipa-get-cnt st "nimp-tab") (xa-air-ipa-get-cnt st "ntab")) 0)
@@ -2100,7 +2100,7 @@
     (t 0)))
 
 ;; Verify immediates of a `0xFD` SIMD128 instruction starting after `0xFD`; returns next offset or error string.
-(def- xa-be-wasm-v-inst-simd (bv pos end st wo)
+(def- xa-be-wasm-v-inst-simd ((bv vec) pos end st wo)
   (if (xa-be-wasm-v-wo wo "no-simd")
     "SIMD128 opcode emitted under --wasm-no-simd"
     (let ((sr (xa-be-wasm-v-uleb bv pos end 0 0)))
@@ -2135,7 +2135,7 @@
             (t (cat "unknown SIMD128 sub-opcode " (str sub)))))))))
 
 ;; Verify immediates of a `0xFC` prefixed instruction starting after `0xFC`; returns next offset or error string.
-(def- xa-be-wasm-v-inst-fc (bv pos end st)
+(def- xa-be-wasm-v-inst-fc ((bv vec) pos end st)
   (let ((sr (xa-be-wasm-v-uleb bv pos end 0 0)))
     (if (stringp sr)
       (cat "0xFC sub-opcode: " sr)
@@ -2176,7 +2176,7 @@
                (t (cdr sr)))))))))
 
 ;; Decode and verify one non-structural Wasm instruction at `bv[pos..end)` with opcode `op`; returns next offset or error string.
-(def- xa-be-wasm-v-inst-step (op bv p1 end depth st wo)
+(def- xa-be-wasm-v-inst-step (op (bv vec) p1 end depth st wo)
   (let ((nf (fx+ (xa-air-ipa-get-cnt st "nimp-fn") (xa-air-ipa-get-cnt st "nfunc")))
         (ntab (fx+ (xa-air-ipa-get-cnt st "nimp-tab") (xa-air-ipa-get-cnt st "ntab")))
         (nglob (fx+ (xa-air-ipa-get-cnt st "nimp-glob") (xa-air-ipa-get-cnt st "nglob")))
@@ -2321,7 +2321,7 @@
                 (t (put (put st "nmem" 1) "min-pages" (car lr)))))))))))
 
 ;; Verify active Data segments (`id == 11`) stay within initial memory `min-bytes` (`min-pages * 65536`); returns nil or error string.
-(def- xa-be-wasm-v-datas (bv pos end rem min-bytes idx)
+(def- xa-be-wasm-v-datas ((bv vec) pos end rem min-bytes idx)
   (if (fx<= rem 0)
     (if (fx= pos end) nil "trailing bytes in Data section")
     (let ((fr (xa-be-wasm-v-uleb bv pos end 0 0)))

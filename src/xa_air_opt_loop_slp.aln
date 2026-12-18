@@ -46,7 +46,7 @@
     ((equal cop "l.ge") (if swapped (cons 'le t) (cons 'lt nil)))
     (t nil)))
 ;; IV side of a guard operand.
-(def- xa-air-opt-lv-u-xside (a h fx)
+(def- xa-air-opt-lv-u-xside (a h (fx vec))
   (let* ((op (xa-air-opt-loop-def-op a fx)) (aa (if (equal op "l.add") (xa-air-opt-loop-def-args a fx) nil))
          (c0 (if (fx= (xa-list-len aa) 2) (xa-air-opt-loop-imm (nth 1 aa)) nil))
          (c1 (if (fx= (xa-list-len aa) 2) (xa-air-opt-loop-imm (nth 0 aa)) nil))
@@ -91,7 +91,7 @@
     ((and (not (fx= (car bids) h)) (has other (car bids))) nil)
     (t (xa-air-opt-lv-u-disj-p (cdr bids) h other))))
 ;; Virtual canonical loop #(h body bids latch pre hname la pa) of the main arm of two-latch header `h` with guard.
-(def- xa-air-opt-lv-u-rec (h g fx)
+(def- xa-air-opt-lv-u-rec (h g (fx vec))
   (let* ((blocks (vec-ref fx 0)) (preds-m (vec-ref fx 3))
          (latches (get (vec-ref fx 6) h)) (ti (get (vec-ref fx 1) (nth 1 (vec-ref g 0))))
          (ei (get (vec-ref fx 1) (nth 1 (vec-ref g 1))))
@@ -165,7 +165,7 @@
       ((xa-air-opt-licm-sandbox-tc-p op args) 'sb)
       (t nil))))
 ;; Walk state #(env pb items lds sts chks taken n la lar) with field `i` replaced by `v`.
-(def- xa-air-opt-lv-u-ws (ws (i i64) v)
+(def- xa-air-opt-lv-u-ws ((ws vec) (i i64) v)
   (vec (if (fx= i 0) v (vec-ref ws 0)) (if (fx= i 1) v (vec-ref ws 1)) (if (fx= i 2) v (vec-ref ws 2))
        (if (fx= i 3) v (vec-ref ws 3)) (if (fx= i 4) v (vec-ref ws 4)) (if (fx= i 5) v (vec-ref ws 5))
        (if (fx= i 6) v (vec-ref ws 6)) (if (fx= i 7) v (vec-ref ws 7)) (if (fx= i 8) v (vec-ref ws 8))
@@ -195,7 +195,7 @@
            (w1 (if (null cls) nil (xa-air-opt-lv-u-inst ins cls ws fx))))
       (if (null w1) nil (xa-air-opt-lv-u-insts insts (fx+ i 1) n w1 fx)))))
 ;; Byte width of a supported SLP vector element type (`f64`/`i64` = 8, `f32`/`i32` = 4, `i8` = 1), else 0.
-(def- xa-air-opt-lv-eb (ety)
+(def xa-air-opt-lv-eb (ety)
   (cond
     ((or (equal ety "f64") (equal ety "i64")) 8)
     ((or (equal ety "f32") (equal ety "i32")) 4)
@@ -217,7 +217,7 @@
     (t (xa-air-opt-lv-u-pwf-map (cdr hps) attrs m))))
 ;; True when block `bid` is a pure check-only PWF slow-check chain (`sandbox != 2` / `rt_w1d_vec_writable`, cold fail)
 ;; joining directly into `fnm` within `steps` blocks (no loads or stores).
-(def- xa-air-opt-lv-u-pwf-ok-p ((bid i64) fnm pb fx (steps i64))
+(def- xa-air-opt-lv-u-pwf-ok-p ((bid i64) fnm pb (fx vec) (steps i64))
   (if (fx<= steps 0) nil
     (let* ((blk (vec-ref (vec-ref fx 0) bid)) (insts (xa-air-blk-insts blk))
            (term (xa-air-blk-term blk)) (args (if (null term) nil (xa-air-term-args term))))
@@ -277,7 +277,7 @@
       ((and (equal (nth 1 ca) (xa-air-iop 2)) (not (null w)) (xa-air-opt-licm-sandbox-tc-p wop wa)) (list 's))
       (t nil))))
 ;; Hot-path successor of main-arm block `blk`.
-(def- xa-air-opt-lv-u-next (blk pb pwfm fx)
+(def- xa-air-opt-lv-u-next (blk pb pwfm (fx vec))
   (let* ((term (xa-air-blk-term blk)) (op (if (null term) "" (xa-air-opt-licm-opstr (xa-air-term-op term))))
          (args (if (null term) nil (xa-air-term-args term))))
     (cond
@@ -314,13 +314,13 @@
          (xa-air-opt-lv-u-ws (xa-air-opt-lv-u-ws ws 0 (put (vec-ref ws 0) pn (xa-air-opt-subst-op ra (vec-ref ws 0))))
            1 (put (vec-ref ws 1) pn ra)))))))
 ;; Resolved (through the bindings) or renamed (through the environment) forms of the operands `as`.
-(def- xa-air-opt-lv-u-args (as ws ren acc)
+(def- xa-air-opt-lv-u-args (as (ws vec) ren acc)
   (if (null as) (reverse acc)
     (let ((ra (xa-air-opt-lv-u-res (car as) (vec-ref ws 1) 0)))
       (xa-air-opt-lv-u-args (cdr as) ws ren (cons (if ren (xa-air-opt-subst-op ra (vec-ref ws 0)) ra) acc)))))
 ;; Walks the hot path of the main arm from block `b` up to the main latch's jump to the header (at most 160 blocks and
 ;; 400 instructions): returns the final state carrying the resolved and renamed latch arguments, or nil.
-(def- xa-air-opt-lv-u-walk ((b i64) ws lp pwfm fx (steps i64))
+(def- xa-air-opt-lv-u-walk ((b i64) ws (lp vec) pwfm (fx vec) (steps i64))
   (if (or (fx> steps 160) (fx> (vec-ref ws 7) 400) (not (has (vec-ref lp 1) b)) (fx= b (vec-ref lp 0))
           (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) b)) "cold"))
     nil
@@ -342,7 +342,7 @@
            (if (null w2) nil (xa-air-opt-lv-u-walk tid w2 lp pwfm fx (fx+ steps 1)))))))))
 ;; Runs the hot-path walk of the main arm (the header's instructions, then T onwards) with initial rename environment
 ;; `env0` and name map `taken`: returns the final walk state or nil.
-(def- xa-air-opt-lv-u-run (lp iv fx env0 taken)
+(def xa-air-opt-lv-u-run (lp iv (fx vec) env0 taken)
   (let* ((hblk (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
          (pwfm (xa-air-opt-lv-u-pwf-map (xa-air-blk-params hblk) (xa-air-blk-attrs hblk) (map)))
          (w0 (vec env0 (map) nil (map) nil nil taken 0 nil nil))
@@ -366,7 +366,7 @@
      (xa-air-opt-lv-u-hinv (cdr hps) (cdr la) (fx+ k 1) pidx (put m (nth 0 (car hps)) t)))
     (t (xa-air-opt-lv-u-hinv (cdr hps) (cdr la) (fx+ k 1) pidx m))))
 ;; Materializes main-arm operand `a` in the dispatch (context #(lp fx am pb ivname tagged hinv)) with the raw IV.
-(def- xa-air-opt-lv-ev (a cx xv ms flags (d i64))
+(def xa-air-opt-lv-ev (a cx xv ms flags (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
          (dkey (if (and (xa-air-opt-licm-var-p r) (not (null xv))) (cat (nth 1 r) (cat "@" (str xv))) "")))
     (cond
@@ -377,7 +377,7 @@
       (t (xa-air-opt-lv-ev-var (nth 1 r) cx xv ms flags d)))))
 ;; Variable case of xa-air-opt-lv-ev: outside values stay, hot-invariant header parameters read the dispatch copies,
 ;; an untagged IV reads `xv`, and main-arm instructions go to xa-air-opt-lv-ev-ins.
-(def- xa-air-opt-lv-ev-var (vn cx xv ms flags (d i64))
+(def- xa-air-opt-lv-ev-var (vn (cx vec) xv ms flags (d i64))
   (let* ((lp (vec-ref cx 0)) (fx (vec-ref cx 1)) (site (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0))))
     (cond
       ((null site) nil)
@@ -388,7 +388,7 @@
       ((has (vec-ref cx 6) vn) (list (get (vec-ref cx 2) vn) ms flags nil))
       (t nil))))
 ;; Instruction case of xa-air-opt-lv-ev (one non-pointer, non-`b1` result).
-(def- xa-air-opt-lv-ev-ins (ins cx xv ms flags (d i64))
+(def- xa-air-opt-lv-ev-ins (ins (cx vec) xv ms flags (d i64))
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
          (ds (xa-air-inst-dsts ins)) (dty (if (and (pairp ds) (null (cdr ds))) (nth 1 (car ds)) nil)))
     (cond
@@ -438,7 +438,7 @@
             (if (null (nth 1 e)) flags (cons (nth 1 e) flags)) (fx> ndep 0)))))
 ;; Structural key of main-arm operand `a`: immediates as is, outside values and parameters by name, pure ops and
 ;; length words of the main arm as (op keys...), anything else by name.
-(def- xa-air-opt-lv-sk (a cx (d i64))
+(def- xa-air-opt-lv-sk (a (cx vec) (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1))
          (site (if (xa-air-opt-licm-var-p r) (xa-air-opt-licm-site (nth 1 r) (vec-ref fx 2) (vec-ref fx 0)) nil))
          (ins (if (or (null site) (not (has (vec-ref (vec-ref cx 0) 1) (nth 0 site)))) nil (nth 1 site)))
@@ -457,7 +457,7 @@
 (def- xa-air-opt-lv-small (c)
   (if (and (numberp c) (fx< c 1048576) (fx> c -1048576)) c nil))
 ;; Group record (key base s c n) of bounds check ('b I N).
-(def- xa-air-opt-lv-u-bkey (ck cx)
+(def- xa-air-opt-lv-u-bkey (ck (cx vec))
   (let* ((r (xa-air-opt-lv-u-res (nth 1 ck) (vec-ref cx 3) 0)) (fx (vec-ref cx 1))
          (s (and (equal (xa-air-opt-loop-def-op r fx) "l.sar") (equal (nth 1 (xa-air-opt-loop-def-args r fx)) (xa-air-iop 3))))
          (in (xa-air-opt-lv-u-res (if s (car (xa-air-opt-loop-def-args r fx)) r) (vec-ref cx 3) 0))
@@ -522,7 +522,7 @@
        (xa-air-opt-lv-u-ults (cdr is) n (cdr e) fx (cons (car e) conds))))))
 ;; One `rt_w1d_vec_writable` probe per stored vector of the 'w checks in `chks` (keyed in `seen`), emitted before any
 ;; raw pointer bits are taken; then one sandbox test when an 's check exists. Returns (conds . ms) or nil.
-(def- xa-air-opt-lv-u-wchks (chks cx ms conds seen)
+(def- xa-air-opt-lv-u-wchks (chks (cx vec) ms conds seen)
   (if (null chks)
     (if (has seen "s")
       (let* ((fx (vec-ref cx 1))
@@ -544,7 +544,7 @@
                 (cw (if (null wr) nil (xa-air-opt-loop-emit (cdr wr) "lv_cw" "b1" "l.ne" (list (car wr) (xa-air-iop 0)) fx))))
            (if (null cw) nil (xa-air-opt-lv-u-wchks (cdr chks) cx (cdr cw) (cons (car cw) conds) (put seen key t)))))))))
 ;; Tail-recursive worklist proof that every `(opnd tag-p depth)` item in `wl` stays inside signed `i32`.
-(def- xa-air-opt-lv-in-range-p (wl is-u8 cx lds acc)
+(def- xa-air-opt-lv-in-range-p (wl is-u8 (cx vec) lds acc)
   (if (null wl) (cons t acc)
     (let* ((it (car wl)) (r (xa-air-opt-lv-u-res (nth 0 it) (vec-ref cx 3) 0)) (tag-p (nth 1 it)) (d (nth 2 it))
            (fx (vec-ref cx 1)) (ev (if (fx< d 10) (xa-air-opt-lv-ev r cx nil (xa-air-opt-loop-ms (map)) nil 0) nil)))
@@ -627,7 +627,7 @@
       ((fx> d 12) (cons (list 'v (nth 1 r)) 0))
       (t (xa-air-opt-lv-cn-var (nth 1 r) cx d)))))
 ;; Variable case of xa-air-opt-lv-cn.
-(def- xa-air-opt-lv-cn-var (vn cx (d i64))
+(def- xa-air-opt-lv-cn-var (vn (cx vec) (d i64))
   (let* ((fx (vec-ref cx 1)) (site (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0)))
          (ins (if (null site) nil (nth 1 site))) (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
          (args (if (null ins) nil (xa-air-inst-args ins))) (two (fx= (xa-list-len args) 2)))
@@ -682,7 +682,7 @@
       ((and (eq (car (car x)) 'sar) (xa-air-opt-lv-m8-p (list (nth 1 (car x))) cx)) (cons (nth 1 (car x)) (fx* 8 (cdr x))))
       (t (cons (list 'x8 (car x)) (fx* 8 (cdr x)))))))
 ;; Fields (ety vterm root cb sc off val idx) of a raw packed-vector `l.loadx`/`l.storex`.
-(def- xa-air-opt-lv-mem (ins cx)
+(def- xa-air-opt-lv-mem (ins (cx vec))
   (let* ((args (xa-air-inst-args ins)) (st (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.storex"))
          (ok (fx= (xa-list-len args) (if st 6 5)))
          (ety (if (and ok (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type)) (str (nth 1 (nth 0 args))) ""))
@@ -712,7 +712,7 @@
     (and (pairp e) (null (nth 3 e)))))
 ;; Match one leaf of a widened `f32` op (`l.cvt.f64.f32` of a trace `f32` load, or an IV-free `f64` scalar guarded to
 ;; exact `f32` round-trip in D2): returns `'l` or `('if32 r)` or nil.
-(def- xa-air-opt-lv-vt-f32-leaf (a cx lds)
+(def- xa-air-opt-lv-vt-f32-leaf (a (cx vec) lds)
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1)))
     (cond
       ((and (xa-air-opt-licm-var-p r) (equal (xa-air-opt-loop-def-op r fx) "l.cvt.f64.f32"))
@@ -723,7 +723,7 @@
        (list 'if32 r))
       (t nil))))
 ;; Match one operand of an explicit `f32` `l.fma` (raw trace `f32` load or IV-free `f32`): returns `'l`, `('i r)`, or nil.
-(def- xa-air-opt-lv-vt-f32-raw (a cx lds)
+(def- xa-air-opt-lv-vt-f32-raw (a (cx vec) lds)
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1)))
     (cond
       ((and (xa-air-opt-licm-var-p r) (has lds (nth 1 r))) (xa-air-opt-lv-vt-ld (nth 1 r) cx "f32" lds))
@@ -733,7 +733,7 @@
       (t nil))))
 ;; Value tree of a stored `f32` operand `a`: IV-free `f32` fill, direct/widened-narrowed `f32` copy, single widened
 ;; `f64` op (`+`/`-`/`*`/`min`/`max`, zero double-rounding on `f32` leaves), or explicit `f32` `l.fma`.
-(def- xa-air-opt-lv-vt-f32 (a cx lds)
+(def- xa-air-opt-lv-vt-f32 (a (cx vec) lds)
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1))
          (ty (if (xa-air-opt-licm-var-p r) (xa-air-opt-licm-type-of (nth 1 r) (vec-ref fx 2)) nil)))
     (cond
@@ -772,7 +772,7 @@
            (t nil))))
       (t nil))))
 ;; Value tree inside a peeled `i32` (`is-u8 = nil`) or `i8` (`is-u8 = t`) expression of `i64` ops.
-(def- xa-air-opt-lv-vt-subint (a is-u8 tag-p wrap-p cx lds (d i64))
+(def- xa-air-opt-lv-vt-subint (a is-u8 tag-p wrap-p (cx vec) lds (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1)) (ety (if is-u8 "i8" "i32")))
     (cond
       ((fx> d 10) nil)
@@ -810,7 +810,7 @@
         (ly (xa-air-opt-lv-vt-subint (nth 1 args) is-u8 tag-p wrap-p cx lds (fx+ d 1))))
     (if (and vop lx ly) (list 'o vop lx ly) nil)))
 ;; Value tree of a stored `i32` or `i8` operand `a`: direct trace load, or `(l.trunc ety x)` (peeling `(l.sar y 3)`).
-(def- xa-air-opt-lv-vt-int (a cx ety lds)
+(def- xa-air-opt-lv-vt-int (a (cx vec) ety lds)
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1)) (is-u8 (equal ety "i8"))
          (ty (if (xa-air-opt-licm-var-p r) (xa-air-opt-licm-type-of (nth 1 r) (vec-ref fx 2)) nil)))
     (cond
@@ -827,7 +827,7 @@
       ((xa-air-opt-lv-vt-inv-p r cx) (list 'i r))
       (t nil))))
 ;; Value tree of lane operand `a` for SLP matching over element type `ety`.
-(def- xa-air-opt-lv-vt (a cx ety lds (d i64))
+(def- xa-air-opt-lv-vt (a (cx vec) ety lds (d i64))
   (cond
     ((equal ety "f32") (if (fx= d 0) (xa-air-opt-lv-vt-f32 a cx lds) nil))
     ((or (equal ety "i32") (equal ety "i8")) (if (fx= d 0) (xa-air-opt-lv-vt-int a cx ety lds) nil))
@@ -842,7 +842,7 @@
          ((has lds (nth 1 r)) (xa-air-opt-lv-vt-ld (nth 1 r) cx ety lds))
          (t (xa-air-opt-lv-vt-op r cx ety lds d)))))))
 ;; Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
-(def- xa-air-opt-lv-vt-op (r cx ety lds (d i64))
+(def- xa-air-opt-lv-vt-op (r (cx vec) ety lds (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1))) (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
          (args (if (null ins) nil (xa-air-inst-args ins))) (shk (if (and (equal ety "i64") (fx= (xa-list-len args) 2)) (xa-air-opt-loop-imm (nth 1 args)) nil))
          (vop (cond ((and (equal ety "f64") (equal op "l.fmsub") (fx= d 0)) "l.fmsub") ((and (equal ety "i64") (equal op "l.mul")) "v.mul") (t (xa-air-opt-lv-map-vop op ety))))
@@ -898,7 +898,7 @@
          (if (equal (nth 1 x) (nth 1 y)) (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cdr wl)) l eb) nil))
         (t nil)))))
 ;; Load leaves ('l ...) and invariant leaves of the value trees/DAGs in worklist `wl`: returns (loads . invs).
-(def- xa-air-opt-lv-vt-leaves (wl lds invs) (xa-air-opt-lv-vt-leaves-go wl lds invs (map)))
+(def xa-air-opt-lv-vt-leaves (wl lds invs) (xa-air-opt-lv-vt-leaves-go wl lds invs (map)))
 ;; Worklist helper for `xa-air-opt-lv-vt-leaves` memoizing visited `'idg` DAG keys in `seen`.
 (def- xa-air-opt-lv-vt-leaves-go (wl lds invs seen)
   (cond
@@ -1001,7 +1001,7 @@
     (t (xa-air-opt-lv-ms-x x (cdr gs) mode u eb vf
          (xa-air-opt-lv-pair+ (xa-air-vop (nth 1 (vec-ref (car gs) 2))) (xa-air-vop (nth 1 (nth 1 x))) ps)))))
 ;; Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x).
-(def- xa-air-opt-lv-ms-alias (ls gs mode cx (c i64) (u i64) (eb i64) (vf i64) chk poss ps)
+(def- xa-air-opt-lv-ms-alias (ls gs mode (cx vec) (c i64) (u i64) (eb i64) (vf i64) chk poss ps)
   (if (null ls) (cons poss ps)
     (let* ((x (car ls))
            (ok (cond ((eq mode 'u) (has chk (xa-air-opt-lv-slp-idx-key (nth 7 x) (vec-ref cx 3) (vec-ref cx 1))))
@@ -1122,7 +1122,7 @@
         (xa-air-opt-lv-slp-gbuild (cdr ps) cx ety lds
           (cons (vec g lanes (nth 3 first) (nth 4 first) ts es (nth 5 first) nil) acc))))))
 ;; SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`.
-(def- xa-air-opt-lv-slp-plan (ws cx)
+(def- xa-air-opt-lv-slp-plan (ws (cx vec))
   (let* ((es (xa-air-opt-lv-slp-ents (reverse (vec-ref ws 4)) cx nil))
          (chk (xa-air-opt-lv-slp-chk (vec-ref ws 5) (vec-ref ws 1) (vec-ref cx 1) (map)))
          (ety (if (pairp es) (nth 2 (car es)) ""))
@@ -1161,7 +1161,7 @@
                   (list (xa-air-top "f64") (car dc) (nth 2 kc)) fx)))))
     (xa-air-opt-loop-emit (cdr sc) "lv_kv" vty "v.broadcast" (list (xa-air-top vty) (car sc)) fx)))
 ;; Vector value of lane operand `a` for the sub-group that starts at its lane.
-(def- xa-air-opt-lv-sv (a cx env bm lds vty ms (d i64))
+(def- xa-air-opt-lv-sv (a (cx vec) env bm lds vty ms (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0)) (fx (vec-ref cx 1)) (key (str r)))
     (cond
       ((fx> d 20) nil)
@@ -1179,7 +1179,7 @@
                   (xa-air-opt-lv-sv-op r cx env bm lds vty ms d))))
          (if (null e) nil (cons (car e) (vec (vec-ref (cdr e) 0) (vec-ref (cdr e) 1) (put (vec-ref (cdr e) 2) (nth 1 r) (car e))))))))))
 ;; Unary-, binary-, and ternary-op case of xa-air-opt-lv-sv (evaluates `v.fma` arg 2 first so Horner chains need <= 4 YMMs).
-(def- xa-air-opt-lv-sv-op (r cx env bm lds vty ms (d i64))
+(def- xa-air-opt-lv-sv-op (r (cx vec) env bm lds vty ms (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1))) (args (if (null ins) nil (xa-air-inst-args ins)))
          (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
          (shk (if (and (equal (nth 1 vty) "i64") (fx= (xa-list-len args) 2)) (xa-air-opt-loop-imm (nth 1 args)) nil))
@@ -1216,7 +1216,7 @@
            (or (equal vop "v.add") (equal vop "v.mul") (equal vop "v.and") (equal vop "v.or") (equal vop "v.xor") (equal vop "v.min") (equal vop "v.max"))))))
 ;; Emit vector value directly from a parsed `f32`/`i32`/`i8` value tree/DAG `node`, memoizing loads and `'idg` nodes
 ;; in `ms[2]` so multi-store bodies share subexpressions across stores. Returns `(opnd . ms)` or nil.
-(def- xa-air-opt-lv-sv-tree (node cx env bm lds vty ms (d i64))
+(def- xa-air-opt-lv-sv-tree (node (cx vec) env bm lds vty ms (d i64))
   (let ((fx (vec-ref cx 1)))
     (cond
       ((or (null node) (fx> d 48)) nil)
@@ -1270,7 +1270,7 @@
               (r1 (if r0 (xa-air-opt-lv-sv-tree (if cm nx ny) cx env bm lds vty (cdr r0) (fx+ d 1)) nil)))
          (if r1 (xa-air-opt-loop-emit (cdr r1) "lv_vo" vty vop (list (car r0) (car r1)) fx) nil))))))
 ;; In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value.
-(def- xa-air-opt-lv-sv-rebc (a cx env bm vty ms)
+(def- xa-air-opt-lv-sv-rebc (a (cx vec) env bm vty ms)
   (let* ((fx (vec-ref cx 1)) (r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
          (nm (if (xa-air-opt-licm-var-p r) (nth 1 r) ""))
          (site (if (xa-air-opt-licm-var-p r) (xa-air-opt-licm-site nm (vec-ref fx 2) (vec-ref fx 0)) nil))
@@ -1280,7 +1280,7 @@
       (xa-air-opt-loop-emit ms "lv_vr" vty "v.broadcast" (list (xa-air-top vty) (xa-air-opt-subst-op r env)) fx)
       nil)))
 ;; Trace items kept by an SLP body from the item list `items` in trace order.
-(def- xa-air-opt-lv-slp-keep (items dropped acc)
+(def xa-air-opt-lv-slp-keep (items dropped acc)
   (if (null items) acc
     (let* ((it (car items)) (ins (cdr it)) (ds (xa-air-inst-dsts ins))
            (iop (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
@@ -1404,7 +1404,7 @@
                   (sn (xa-air-opt-lv-slp-nn nn invs cx (car bc) (nth 0 ip) (cdr bc))))
              (list (nth 0 sn) (nth 1 sn) (nth 2 sn) (nth 2 ip)))))))))
 ;; Sub-group vector values (sub-group index k from 0, w = the lane count of `vty`) of every lane group of the plan.
-(def- xa-air-opt-lv-slp-groups (plan (k i64) cx env bm lds vty ms acc)
+(def xa-air-opt-lv-slp-groups (plan (k i64) cx env bm lds vty ms acc)
   (let* ((m0 (if (fx= k 0) (vec-ref ms 2) (map)))
          (r (xa-air-opt-lv-slp-gk (vec-ref plan 2) k cx env bm lds vty (vec (vec-ref ms 0) (vec-ref ms 1) m0) acc nil)))
     (cond
@@ -1413,7 +1413,7 @@
       (t (xa-air-opt-lv-slp-stores (reverse (nth 1 r)) cx env vty (nth 0 r))))))
 ;; Sub-group k of each lane group of `gs`: its vector value (xa-air-opt-lv-sv for 8-byte lanes, xa-air-opt-lv-sv-tree
 ;; for sub-64-bit lanes), stored at once for an early group or queued in `acc`. Returns (list ms acc any) or nil.
-(def- xa-air-opt-lv-slp-gk (gs (k i64) cx env bm lds vty ms acc any)
+(def- xa-air-opt-lv-slp-gk (gs (k i64) (cx vec) env bm lds vty ms acc any)
   (let ((w (nth 2 vty)) (ety (nth 1 vty)))
     (cond
       ((null gs) (list ms acc any))
@@ -1434,7 +1434,7 @@
               (xa-air-opt-lv-slp-stores (list (cons e (car v))) cx env vty (cdr v)) acc t))
            (t (xa-air-opt-lv-slp-gk (cdr gs) k cx env bm lds vty (cdr v) (cons (cons e (car v)) acc) t))))))))
 ;; Emits the `v.store` of each (store-entry . vector) pair at its first lane's byte offset: returns ms.
-(def- xa-air-opt-lv-slp-stores (evs cx env vty ms)
+(def- xa-air-opt-lv-slp-stores (evs (cx vec) env vty ms)
   (if (null evs) ms
     (let* ((e (car (car evs))) (args (xa-air-inst-args (nth 1 e)))
            (bo (xa-air-opt-lv-sv-boff (nth 2 args) (nth 6 e) (nth 7 e) env (vec-ref cx 3) ms (vec-ref cx 1)))
@@ -1543,7 +1543,7 @@
     (let* ((ds (xa-air-inst-dsts (car insts))) (in-p (and (pairp ds) (has lat (nth 0 (car ds))))))
       (xa-air-opt-lv-u-sink-pick (cdr insts) lat moved (if (eq (if in-p t nil) moved) (cons (car insts) acc) acc)))))
 ;; First dispatch stage of a trace or SLP rewrite.
-(def- xa-air-opt-lv-u-d1 (iv dk cx fx (m i64))
+(def- xa-air-opt-lv-u-d1 ((iv vec) dk cx fx (m i64))
   (let* ((b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
          (rl (xa-air-opt-lv-ev (vec-ref iv 4) cx nil (cdr b0) nil 0))
          (xl (if (or (null rl) (nth 3 rl)) nil
@@ -1558,7 +1558,7 @@
              (a1 (xa-air-opt-loop-all (list (car (car nf)) (car c1)) (cdr c1) fx)))
         (list (car b0) (nth 0 xl) (car a1) (cdr a1) (nth 0 xm))))))
 ;; Adds (name . entry-operand) for the vector operand of trace access `ins` to `acc` (deduplicated) when it resolves.
-(def- xa-air-opt-lv-u-route (ins cx hps dps acc)
+(def- xa-air-opt-lv-u-route (ins (cx vec) hps dps acc)
   (let* ((fx (vec-ref cx 1)) (v (xa-air-opt-lv-u-res (nth 1 (xa-air-inst-args ins)) (vec-ref cx 3) 0))
          (nm (if (xa-air-opt-licm-var-p v) (nth 1 v) ""))
          (site (if (xa-air-opt-licm-var-p v) (xa-air-opt-licm-site nm (vec-ref fx 2) (vec-ref fx 0)) nil))
@@ -1584,7 +1584,7 @@
         (if (fx>= j 0) (xa-air-opt-l-fmm-put args j (car e) 0 nil) args)))))
 ;; Shared dispatch prefix of a trace or SLP rewrite: stage D1 (xa-air-opt-lv-u-d1 or xa-air-opt-lv-u-d1-ovl) and
 ;; the trace checks hoisted into D2 over IV bits [X0, XL + span]. Returns (list d1 hb), hb = (conds . ms), or nil.
-(def- xa-air-opt-lv-u-pfx (fx iv dk cx wa plan (m i64) ovl-p)
+(def- xa-air-opt-lv-u-pfx (fx (iv vec) dk cx wa plan (m i64) ovl-p)
   (let* ((d1 (if ovl-p (xa-air-opt-lv-u-d1-ovl iv dk cx fx) (xa-air-opt-lv-u-d1 iv dk cx fx m)))
          (ms1 (if (null d1) nil (nth 3 d1)))
          (xs (cond ((null d1) nil)
@@ -1594,7 +1594,7 @@
          (hb (if (null xs) nil (xa-air-opt-lv-u-hoist (vec-ref wa 5) cx (nth 0 d1) (car xs) (cdr xs) (vec-ref wa 3) plan))))
     (if (null hb) nil (list d1 hb))))
 ;; D2 tail shared by the single- and dual-width builds over the D2 conditions `conds` and state `ms`.
-(def- xa-air-opt-lv-u-d2 (fx lp dk cx wa conds ms c1)
+(def- xa-air-opt-lv-u-d2 (fx lp dk cx (wa vec) conds ms c1)
   (let* ((a2 (if (null conds) nil (xa-air-opt-loop-all conds ms fx))) (ms2a (if (null a2) ms (cdr a2)))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
@@ -1881,7 +1881,7 @@
              (if (has (vec-ref s 1) nm) (del (vec-ref s 1) nm) (vec-ref s 1))
              (vec-ref s 2) (vec-ref s 3) (vec-ref s 4) (vec-ref s 5))))))
 ;; Pressure scan state `s` with field j (0..5) replaced by `v`.
-(def- xa-air-opt-lv-ps-set (s (j i64) v)
+(def- xa-air-opt-lv-ps-set ((s vec) (j i64) v)
   (vec (if (fx= j 0) v (vec-ref s 0)) (if (fx= j 1) v (vec-ref s 1)) (if (fx= j 2) v (vec-ref s 2))
        (if (fx= j 3) v (vec-ref s 3)) (if (fx= j 4) v (vec-ref s 4)) (if (fx= j 5) v (vec-ref s 5))))
 ;; Type map (name -> type) of the destinations.
@@ -1904,7 +1904,7 @@
 (def- xa-air-opt-lv-press-cls (ty)
   (cond ((pairp ty) 'x) ((or (equal ty "f64") (equal ty "f32")) 'x) (t 'g)))
 ;; Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`.
-(def- xa-air-opt-lv-dv (r cx (c i64) (d i64))
+(def- xa-air-opt-lv-dv (r (cx vec) (c i64) (d i64))
   (cond
     ((null r) 0)
     ((fx> d 12) nil)
@@ -1972,7 +1972,7 @@
          (gs (if (null gs0) nil (xa-air-opt-lv-s2-gs gs0 cx c u eb nil))))
     (xa-air-opt-lv-ms-plan gs ety u 's2 cx c (map) (vec-ref ws 3))))
 ;; 256-bit `s2` plan doubling a 2-lane two-latch `plan` across 2 iterations when `iv.k == iv.step` and ops fit 256-bit.
-(def- xa-air-opt-lv-w4-s2-plan (plan ws cx iv)
+(def- xa-air-opt-lv-w4-s2-plan (plan ws cx (iv vec))
   (let* ((ety (if (null plan) "" (vec-ref plan 0))) (eb (xa-air-opt-lv-eb ety)) (c (vec-ref iv 5)))
     (if (and (not (null plan)) (fx= (xa-air-opt-lv-vf ety) 2) (fx= (vec-ref iv 12) c)
              (xa-air-opt-lv-w4-ety-p ety (vec-ref plan 2)))
@@ -1983,7 +1983,7 @@
 (def- xa-air-opt-lv-sub-p (ps qs)
   (or (null ps) (and (xa-air-dual-str-mem-p (car ps) qs) (xa-air-opt-lv-sub-p (cdr ps) qs))))
 ;; Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`, `step = 1` or 2x-unrolled `step = 2`).
-(def xa-air-opt-lv-s-try (fn fx lp iv)
+(def xa-air-opt-lv-s-try (fn fx (lp vec) (iv vec))
   (let* ((c (vec-ref iv 5)) (unit (if (vec-ref iv 2) 8 1)) (s2-p (fx= c (fx* 2 unit)))
          (wa (if (eq (vec-ref iv 8) 'add) (xa-air-opt-lv-u-run lp iv fx (map) (map)) nil))
          (vf (if (null wa) 0 (xa-air-opt-lv-vf (xa-air-opt-lv-s-ety wa)))))
@@ -2094,7 +2094,7 @@
         (if (and (not (null s0)) (not (nth 2 s0)) (fx<= (xa-list-len (nth 2 (nth 0 s0))) 1)) (cons w1 s0) nil)))))
 ;; Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 ;; wp-spec extra)` or nil.
-(def- xa-air-opt-loop-ffi-check (b lp iv sivs fx)
+(def- xa-air-opt-loop-ffi-check (b lp iv sivs (fx vec))
   (let* ((blocks (vec-ref fx 0)) (blkidx (vec-ref fx 1))
          (term (xa-air-blk-term (vec-ref blocks b))) (targs (if (null term) nil (xa-air-term-args term)))
          (c (if (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
@@ -2131,7 +2131,7 @@
            (t nil))))
       (t nil))))
 ;; Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-(def xa-air-opt-loop-ffi-checks (bids lp iv sivs fx acc)
+(def xa-air-opt-loop-ffi-checks (bids lp iv sivs (fx vec) acc)
   (cond
     ((or (null bids) (fx>= (xa-list-len acc) 64)) (reverse acc))
     ((or (fx= (car bids) (vec-ref lp 0))
@@ -2151,7 +2151,7 @@
       (xa-air-opt-loop-ffi-force (cdr fcks) (xa-air-opt-loop-force cblks (list (nth 1 fc)) blocks bmap (nth 2 fc))
         blocks bmap))))
 ;; Materialize FFI base `ws = (op . need-fix-p)` into dispatch state `st`, adding `mwp & 7 == 0` when `need-fix-p`.
-(def- xa-air-opt-loop-ffi-mat-wp (ws lp fx am st)
+(def- xa-air-opt-loop-ffi-mat-wp (ws lp fx am (st vec))
   (let ((r (xa-air-opt-loop-mat (car ws) lp fx am (vec-ref st 2) 0)))
     (if (null r) nil
       (let ((st1 (vec (vec-ref st 0) (vec-ref st 1) (cdr r))))
@@ -2431,7 +2431,7 @@
              (nblks (if need-ex (list dblk d2blk (nth 0 vh) vbody vexit) (list dblk d2blk (nth 0 vh) vbody))))
         (cons (xa-air-opt-loop-assemble fn fx lp (map) nblks (vec-ref dk 0)) (nth 1 vh))))))
 ;; Build exit block `ve-nm` for Mode A (extract paired lanes) and/or lazy-rebox caches (reset `cidxs` to `nil`).
-(def- xa-air-opt-lv-fr-mk-exit (ve-nm lp mode specs cidxs vty fx taken)
+(def- xa-air-opt-lv-fr-mk-exit (ve-nm (lp vec) mode specs cidxs vty fx taken)
   (let* ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
          (rn (xa-air-opt-loop-name-vals hps fx (map) taken))
          (eps0 (xa-air-opt-loop-ren-params hps (car rn) nil)) (hvs0 (xa-air-sroa-param-vars eps0 nil))
@@ -2457,7 +2457,7 @@
 (def- xa-air-opt-lv-fr-noffs (lds (n i64))
   (if (null lds) n (xa-air-opt-lv-fr-noffs (cdr lds) (if (pairp (cdr (car lds))) (fx+ n 1) n))))
 ;; Try bit-exact `(vec f64 2)` reduction vectorization (Mode A: 2x-unrolled paired accs; Mode B: `2..4` acc term SIMD).
-(def xa-air-opt-lv-try-f64-red (fn fx lp iv)
+(def xa-air-opt-lv-try-f64-red (fn fx lp (iv vec))
   (let* ((blocks (vec-ref fx 0)) (bids (vec-ref lp 2)) (unit (if (vec-ref iv 2) 8 1))
          (mode (cond ((fx= (vec-ref iv 5) (fx* 2 unit)) 'a) ((fx= (vec-ref iv 5) unit) 'b) (t nil)))
          (tbid (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))))
@@ -2529,7 +2529,7 @@
 
 ;; Memoized `i32` DAG builder: parses `a` (tagged by `<< 3` when `tag-p`) into an SLP value DAG, returning `(node . memo)`
 ;; or nil. Supports loads, constants, invariants, `+`/`-`/`*`/`&`/`|`/`^`, shifts, `l.select`, and constant `fx/`/`fxmod`.
-(def- xa-air-opt-lv-vt-i32 (a tag-p cx lds memo (d i64))
+(def- xa-air-opt-lv-vt-i32 (a tag-p (cx vec) lds memo (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
          (fx (vec-ref cx 1))
          (cv (xa-air-opt-lv-i64-const r cx))
@@ -2557,7 +2557,7 @@
                        (list 'idg mkey nd) nd)))
              (cons w (put (cdr res) mkey w)))))))))
 ;; Mutual helper dispatching one AIR-L instruction `r` for `xa-air-opt-lv-vt-i32`.
-(def- xa-air-opt-lv-vt-i32-op (r tag-p cx lds memo (d i64))
+(def- xa-air-opt-lv-vt-i32-op (r tag-p (cx vec) lds memo (d i64))
   (let* ((fx (vec-ref cx 1)) (pb (vec-ref cx 3)) (op (xa-air-opt-loop-def-op r fx))
          (args (xa-air-opt-loop-def-args r fx)) (fm (xa-air-opt-lv-match-fmod r tag-p cx))
          (fd (if (or tag-p (not (null fm))) nil (xa-air-opt-lv-match-fdiv r cx)))
@@ -2641,7 +2641,7 @@
                         (t (list 'o vop nx ny)))
                   (cdr ry))))))))
 ;; Mutual helper for `l.select` in `xa-air-opt-lv-vt-i32-op` (accepts `lt`/`le`/`gt`/`ge`/`eq`/`ne` on tagged or untagged).
-(def- xa-air-opt-lv-vt-i32-sel (args tag-p cx lds memo (d i64))
+(def- xa-air-opt-lv-vt-i32-sel (args tag-p (cx vec) lds memo (d i64))
   (let* ((fx (vec-ref cx 1)) (c (xa-air-opt-lv-u-res (nth 0 args) (vec-ref cx 3) 0))
          (cop (if (xa-air-opt-licm-var-p c) (xa-air-opt-loop-def-op c fx) ""))
          (cas (if (xa-air-opt-licm-var-p c) (xa-air-opt-loop-def-args c fx) nil))

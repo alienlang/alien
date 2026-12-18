@@ -229,7 +229,7 @@
             (xa-gtyp-type-has-nt-p d2 st0 subst))))))
 
 ;; True under `--strict-types` when any slot type in `ts` carries a nominal newtype.
-(def- xa-gtyp-strict-any-nt-p (ts subst)
+(def xa-gtyp-strict-any-nt-p (ts subst)
   (and (xa-gtyp-subst-strict-p subst)
     (let ((st0 (xa-sb-get-val " ?st0" subst)))
       (and (not (null st0)) (xa-gtyp-any-nt-subst-p ts st0 subst)))))
@@ -243,7 +243,7 @@
         (xa-gtyp-type-has-fn-p r subst))))
 
 ;; True under `--strict-types` when any type in `ts` carries a typed `(pid M)`, nominal newtype, or function type.
-(def- xa-gtyp-strict-any-keep-p (ts subst)
+(def xa-gtyp-strict-any-keep-p (ts subst)
   (and (xa-gtyp-subst-strict-p subst)
     (or (xa-gtyp-any-typed-pid-p ts subst)
         (xa-gtyp-strict-any-nt-p ts subst)
@@ -1075,7 +1075,7 @@
 
 ;; Validates under `--strict-types` that the final spread argument of `apply` or `spawn` can be a proper list at
 ;; runtime, rejecting non-lists (`i64`, `str`, `vec`) and improper dotted pairs (`(cons 1 2)`).
-(def- xa-gtyp-chk-apply-tail (hn rem-vals state subst)
+(def- xa-gtyp-chk-apply-tail (hn rem-vals (state vec) subst)
   (if (or (null rem-vals) (null (vec-ref state 10)))
     t
     (let ((dlval (xa-gtyp-deref (cdr (xa-air-rt-s-split-last rem-vals nil)) subst)))
@@ -1401,7 +1401,7 @@
 
 ;; Types a constant-index `(vec-ref|at adt idx)` (`idx >= 1`) on an ADT: collects slot `idx` across every variant
 ;; holding it and returns their union under `--strict-types` or when carrying typed pids/effects/negative obligations.
-(def- xa-gtyp-adt-const-slot (vars idx tmap st0 state dyn1)
+(def- xa-gtyp-adt-const-slot (vars idx tmap st0 (state vec) dyn1)
   (let ((nt (xa-gtyp-adt-held-slots vars idx tmap st0 nil)))
     (cond
       ((null nt) (cons (if (vec-ref state 10) "__unk__" nil) dyn1))

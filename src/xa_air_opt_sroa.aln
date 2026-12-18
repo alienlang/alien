@@ -900,7 +900,7 @@
            (xa-air-sroa-vg-pure-p insts (fx+ i 1) n)))))
 ;; Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 ;; guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
-(def- xa-air-sroa-vg-tail (blocks b inc)
+(def- xa-air-sroa-vg-tail ((blocks vec) b inc)
   (let* ((blk (vec-ref blocks b)) (bn (xa-air-blk-name blk)) (es (get inc bn))
          (pb (if (and (pairp es) (null (cdr es))) (vec-ref blocks (car (car es))) nil))
          (pt (if (null pb) nil (xa-air-blk-term pb))) (pa (if (null pt) nil (xa-air-term-args pt))))
@@ -1203,7 +1203,7 @@
                  (list (put (nth 0 st) (xa-air-sroa-dst1 ins) (xa-air-vop (nth k cps))) (put (nth 1 st) (xa-air-sroa-key b i) t))))
         (t nil)))))
 ;; Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
-(def- xa-air-sroa-env-blocks (blocks b nb selfs ncaps cps st)
+(def- xa-air-sroa-env-blocks ((blocks vec) b nb selfs ncaps cps st)
   (cond
     ((or (null st) (fx>= b nb)) st)
     ((fx> (map-len (xa-air-sroa-count-refs (xa-air-term-args (xa-air-blk-term (vec-ref blocks b))) selfs (map))) 0) nil)
@@ -1721,7 +1721,7 @@
         t
         (xa-air-sroa-returns-fresh-p blocks (fx+ b 1) nb)))))
 ;; True when `insts` define `v` by a fresh-record instruction.
-(def- xa-air-sroa-defined-fresh-p (insts i n v)
+(def- xa-air-sroa-defined-fresh-p ((insts vec) i n v)
   (cond
     ((fx>= i n) nil)
     ((equal (xa-air-sroa-dst1 (vec-ref insts i)) v)
@@ -2575,7 +2575,7 @@
 ;; Unboxes a single `val (fix)` loop-header parameter slot `pos`, returning `(new-fn . f60-seed)`.
 (def xa-air-opt-uiv2-one-fn-ex (fn (pos i64) f60-m) (xa-air-uiv2-rounds fn 1 pos f60-m))
 ;; Unboxes eligible non-loop `val (fix)` join parameters only (`only-pos = -2`), returning `(new-fn . f60-seed)`.
-(def- xa-air-opt-uiv2-joins-fn-ex (fn f60-m) (xa-air-uiv2-rounds fn 6 -2 f60-m))
+(def xa-air-opt-uiv2-joins-fn-ex (fn f60-m) (xa-air-uiv2-rounds fn 6 -2 f60-m))
 ;; Record `vn -> root` for every `vn` in `ks` into `rm`.
 (def- xa-air-r8-fill-rm (ks root rm) (if (null ks) rm (xa-air-r8-fill-rm (cdr ks) root (put rm (car ks) root))))
 ;; Build `var -> entry-root` across fixed-length packed-vector entry params of `blks[0]` using shared `prep`.
@@ -2687,12 +2687,12 @@
                         (or (equal top "trap") (equal top "unreachable")))))
         (xa-air-opt-lv-cold-refs-ok-p (cdr refs) in-d body blocks blkidx) nil))))
 ;; Seed optimistic proper-list return keys `nm:idx` for every `val` return slot of a candidate function.
-(def- xa-air-ipa-pl-seed-rets (rets key-pfx (idx i64) rpl)
+(def xa-air-ipa-pl-seed-rets (rets key-pfx (idx i64) rpl)
   (if (null rets) rpl
     (xa-air-ipa-pl-seed-rets (cdr rets) key-pfx (fx+ idx 1)
       (if (equal (str (car rets)) "val") (put rpl (cat key-pfx (str idx)) t) rpl))))
 ;; Mark each destination variable of a direct `call`/`call.u` in `lm` whose callee return slot `tgt:idx` is in `rpl`.
-(def- xa-air-ipa-pl-mark-dsts (dsts key-pfx (idx i64) rpl lm)
+(def xa-air-ipa-pl-mark-dsts (dsts key-pfx (idx i64) rpl lm)
   (if (null dsts) lm
     (let ((dn (xa-air-v-dst-name (car dsts))))
       (xa-air-ipa-pl-mark-dsts (cdr dsts) key-pfx (fx+ idx 1) rpl
@@ -2704,7 +2704,7 @@
            (bad (and was (or (null cfn) (null (get rpl (cat tgt-pfx (str idx))))))))
       (xa-air-ipa-pl-prune-tc-rets key-pfx tgt-pfx cfn (fx+ idx 1) n rpl (if bad (del nrpl k) nrpl) (or chg bad)))))
 ;; Prune `nrpl` return keys `nm:idx` for block terminator `top`/`targs` of function `nm` with `nrets` return slots.
-(def- xa-air-ipa-pl-prune-rets (nm (nrets i64) top targs is-tc tgt cfn lm1 rpl nrpl chg)
+(def xa-air-ipa-pl-prune-rets (nm (nrets i64) top targs is-tc tgt cfn lm1 rpl nrpl chg)
   (let ((kp (cat nm ":")))
     (cond
       ((equal top "ret") (xa-air-ipa-pl-check-args targs kp 0 nrets lm1 nrpl chg))
@@ -2713,7 +2713,7 @@
            (equal top "trap") (equal top "unreachable") (equal top "")) (cons nrpl chg))
       (t (xa-air-ipa-pl-prune-tc-rets kp "" nil 0 nrets rpl nrpl chg)))))
 ;; True when `l.alloc` attrs (`facts-p = nil`) carry only batch annotations, or `l.tag p 1` facts (`facts-p = t`) carry only pair/tag-1.
-(def- xa-air-r4sc-meta-ok-p (xs facts-p)
+(def xa-air-r4sc-meta-ok-p (xs facts-p)
   (cond
     ((null xs) t)
     ((not facts-p)
@@ -2841,7 +2841,7 @@
                ch-m (put tin u c1) tout c1)))))))
 
 ;; O(1) dominance check `a dom b` using Euler-tour `(tin . tout)` timestamps from `xa-air-r2bs-dom-dfs`.
-(def- xa-air-r2bs-dom-o1-p ((a i64) (b i64) tt) -> bool
+(def xa-air-r2bs-dom-o1-p ((a i64) (b i64) tt) -> bool
   (let ((ta (get (car tt) a)) (tb (get (car tt) b)))
     (and (numberp ta) (numberp tb) (fx>= tb ta) (fx<= (get (cdr tt) b) (get (cdr tt) a)))))
 
@@ -2857,7 +2857,7 @@
     (t nil)))
 
 ;; True when non-entry `bid` has sole predecessor `pred-id`, no block params, no `handler` attr, and is not indirect.
-(def- xa-air-r2bs-blk1-ok-p ((blocks vec) bid (pred-id i64) preds-m inst-tgts) -> bool
+(def xa-air-r2bs-blk1-ok-p ((blocks vec) bid (pred-id i64) preds-m inst-tgts) -> bool
   (and (numberp bid) (fx> bid 0)
        (let ((ps (get preds-m bid))) (and (pairp ps) (null (cdr ps)) (fx= (car ps) pred-id)))
        (let ((blk (vec-ref blocks bid)))
@@ -2867,7 +2867,7 @@
 
 ;; Scan blocks `b..nb-1` for a counted `u8` byte-match loop eligible for index-set splitting and 16-byte SIMD popcnt.
 ;; `tt` (Euler-tour dominance timestamps) is built once at the first counted-header candidate; `ctx = (ub-m frefs in-e)` is lazy.
-(def- xa-air-r2bs-find (fn (blocks vec) (b i64) (nb i64) bi vt preds-m idom inst-tgts tt ctx)
+(def xa-air-r2bs-find (fn (blocks vec) (b i64) (nb i64) bi vt preds-m idom inst-tgts tt ctx)
   (if (fx>= b nb)
     nil
     (let* ((hblk (vec-ref blocks b))
