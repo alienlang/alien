@@ -744,6 +744,77 @@
         (or has-ld (and (fx= op 291) (fx= (nth 2 ins) 5)))
         (or has-ext (fx= op 305))))))
 
+;; True when every cycle break through x64 memory temp `wtmp` (`zmm-tmp`/`ymm-tmp`/`simd-tmp`/`fp-tmp`) stores an
+;; FP/SIMD register (`xmm*`/`ymm*`/`zmm*`) into `wtmp` rather than writing an 8B slot/GPR and reloading 16B/32B/64B.
+(def- xa-be-x64-st-wide-tmp-safe-p (movs wtmp)
+  (cond
+    ((null movs) t)
+    ((equal (nth 1 (car movs)) wtmp)
+     (let ((s (nth 2 (car movs))))
+       (and (stringp s) (or (string-eq-at s 0 "xmm") (string-eq-at s 0 "ymm") (string-eq-at s 0 "zmm"))
+            (xa-be-x64-st-wide-tmp-safe-p (cdr movs) wtmp))))
+    (t (xa-be-x64-st-wide-tmp-safe-p (cdr movs) wtmp))))
+
+;; Verify mixed register + spilled-slot cycles break at the FP/SIMD register for all x64 memory temps
+;; (`zmm-tmp`, `ymm-tmp`, `simd-tmp`, `fp-tmp`, including mixed GPR+XMM, ymm v128, multi-cycle, and Win64 `fpo (nil)`
+;; m2m cycles), while leaving SysV/Android `fpo ("xmm15")` register-temp breaks and AArch64 (`x16`) breaks unchanged.
+(def- xa-be-x64-st-wide-slot-cycle-ok ()
+  (let* ((zm (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "zmm6") (cons "zmm6" (list 'raw-slot 0)) (cons "zmm0" "zmm1"))
+               "r11" nil))
+         (ym (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "ymm6") (cons "ymm6" (list 'raw-slot 0)) (cons "ymm0" "ymm1"))
+               "r11" nil))
+         (yv (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'simd-slot 1) "ymm6") (cons "ymm6" (list 'simd-slot 1)) (cons "ymm0" "ymm1"))
+               "r11" nil))
+         (sm (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "xmm6") (cons "xmm6" (list 'raw-slot 0)) (cons (list 'simd-slot 1) "xmm1"))
+               "r11" nil))
+         (fm (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "xmm6") (cons "xmm6" (list 'raw-slot 0)))
+               "r11" nil))
+         (f2 (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "xmm6") (cons "xmm6" (list 'raw-slot 0))
+                     (cons (list 'raw-slot 1) "xmm7") (cons "xmm7" (list 'raw-slot 1)))
+               "r11" nil))
+         (gm (xa-air-ra-resolve-parcopy-fp
+               (list (cons "rax" "xmm6") (cons "xmm6" "rax"))
+               "r11" nil))
+         (w64-cs (list (cons (list 'raw-slot 0) (list 'raw-slot 1))
+                       (cons (list 'raw-slot 1) "xmm6")
+                       (cons "xmm6" (list 'raw-slot 0))))
+         (w64 (xa-air-ra-resolve-parcopy-fp w64-cs "r11" (list nil)))
+         (w64-ie (xa-air-ra-sim-init-env w64-cs (map)))
+         (gpr-m2m (xa-air-ra-sim-parcopy-check-p
+                    (list (cons (list 'raw-slot 0) (list 'raw-slot 1))
+                          (cons (list 'raw-slot 1) "rax")
+                          (cons "rax" (list 'raw-slot 0)))
+                    "r11"))
+         (sc (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "xmm6") (cons "xmm6" (list 'raw-slot 0)))
+               "r11" (list "xmm15")))
+         (a6 (xa-air-ra-resolve-parcopy-fp
+               (list (cons (list 'raw-slot 0) "d0") (cons "d0" (list 'raw-slot 0)))
+               "x16" nil))
+         (a62 (xa-air-ra-resolve-parcopy-fp
+                (list (cons (list 'raw-slot 0) "d0") (cons "d0" (list 'raw-slot 0))
+                      (cons (list 'raw-slot 1) "d1") (cons "d1" (list 'raw-slot 1)))
+                "x16" nil)))
+    (and (pairp zm) (not (eq (car zm) 'err)) (xa-be-x64-st-wide-tmp-safe-p zm (list 'zmm-tmp))
+         (pairp ym) (not (eq (car ym) 'err)) (xa-be-x64-st-wide-tmp-safe-p ym (list 'ymm-tmp))
+         (pairp yv) (not (eq (car yv) 'err)) (xa-be-x64-st-wide-tmp-safe-p yv (list 'ymm-tmp))
+         (pairp sm) (not (eq (car sm) 'err)) (xa-be-x64-st-wide-tmp-safe-p sm (list 'simd-tmp))
+         (pairp fm) (not (eq (car fm) 'err)) (xa-be-x64-st-wide-tmp-safe-p fm (list 'fp-tmp))
+         (pairp f2) (not (eq (car f2) 'err)) (xa-be-x64-st-wide-tmp-safe-p f2 (list 'fp-tmp))
+         (pairp gm) (not (eq (car gm) 'err)) (xa-be-x64-st-wide-tmp-safe-p gm (list 'fp-tmp))
+         (pairp w64) (not (eq (car w64) 'err)) (xa-be-x64-st-wide-tmp-safe-p w64 (list 'fp-tmp))
+         (xa-air-ra-sim-verify-copies w64-cs w64-ie (xa-air-ra-sim-parcopy-apply w64 w64-ie))
+         gpr-m2m
+         (pairp sc) (equal (car sc) (list 'mov "xmm15" (list 'raw-slot 0)))
+         (pairp a6) (equal (car a6) (list 'mov (list 'fp-tmp) (list 'raw-slot 0)))
+         (pairp a62) (equal (nth 3 a62) (list 'mov (list 'fp-tmp) (list 'raw-slot 1))))))
+
 ;; AVX2/AVX-512 dual/triple-width regression checks (part of xa-be-x64-simd-selftest).
 (def xa-be-x64-avx2-dual-selftest ()
   (let* ((pr (xa-air-parse-str (xa-be-x64-st-avx2-src)))
@@ -762,6 +833,7 @@
       (cons (if (xa-air-err-p res) (list 'avx2-ops (cdr res)) nil))
       (cons (if (xa-air-err-p zres) (list 'zmm-parcopy (cdr zres)) nil))
       (cons (if (and (not (null zir)) (xa-be-x64-st-zmm-cycle-ok zir nil nil nil)) nil (list 'zmm-parcopy-tmp3 zir)))
+      (cons (if (xa-be-x64-st-wide-slot-cycle-ok) nil (list 'wide-slot-cycle)))
       (cons (if (and (xa-be-x64-ir-has-op-p ir 212) (xa-be-x64-ir-has-op-p ir 213) (xa-be-x64-ir-has-op-p ir 214)
                      (xa-be-x64-ir-has-op-p ir 165) (xa-be-x64-ir-has-op-p ir 109) (xa-be-x64-ir-has-op-p ir 105)
                      (xa-be-x64-st-avx2-flag-p ir))
