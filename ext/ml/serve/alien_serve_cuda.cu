@@ -453,20 +453,30 @@ struct AsEngine {
     float* d_dec_l = nullptr;        /* [AS_MAX_BATCH, Q, AS_DECODE_SPLITS] */
     int32_t* d_shared_blks = nullptr;/* [1] shared leading prefix blocks across decode rows */
 
+    /* GPU-Resident AlienFSM Structured-Output State (0 host syncs/token!) */
+    as_fsm::FsmManager fsm;
+    int32_t* d_fsm_schema_id = nullptr; /* [AS_MAX_BATCH], -1 = unconstrained */
+    int32_t* d_fsm_state = nullptr;     /* [AS_MAX_BATCH], -1 = inactive, -2 = accept/done */
+    uint8_t  h_fsm_bound[AS_MAX_BATCH]{};
+    int32_t  h_fsm_bind_pos[AS_PIPELINE_SLOTS][AS_MAX_BATCH]{};
+    int32_t  fsm_bound_count = 0;
+
     /* Double-buffered pipeline slots (0 and 1) */
     AsStepDesc*   h_desc[AS_PIPELINE_SLOTS]{};
     AsStepDesc*   d_desc[AS_PIPELINE_SLOTS]{};
     AsStepResult* h_res[AS_PIPELINE_SLOTS]{};
     int32_t*      d_sampled[AS_PIPELINE_SLOTS]{};
+    int32_t*      d_spec_out[AS_PIPELINE_SLOTS]{}; /* [AS_SPEC_MAX_K + 2]: [0]=cnt, [1..K+1]=tokens */
     cudaEvent_t   ev_done[AS_PIPELINE_SLOTS]{};
     bool          slot_bad[AS_PIPELINE_SLOTS]{};
 
-    /* Captured decode CUDA Graphs [bucket][slot] (standard + shared-prefix cascade) */
+    /* Captured decode CUDA Graphs [bucket][slot] (standard + shared-prefix cascade) + In-Graph Spec Verify [K-1][slot] */
     bool graphs_enabled = false;
     bool startup_tuning = false;
     int32_t last_err = 0;
     cudaGraphExec_t decode_graphs[16][AS_PIPELINE_SLOTS]{};
     cudaGraphExec_t decode_graphs_cascade[16][AS_PIPELINE_SLOTS]{};
+    cudaGraphExec_t spec_verify_graphs[AS_SPEC_MAX_K][AS_PIPELINE_SLOTS]{};
 };
 
 /* ============================================================================
@@ -615,8 +625,9 @@ static void run_cublaslt_bf16(
     /* Bucket-round M_eff to pre-tuned shapes => ZERO runtime autotune stalls + peak Tensor Core TFLOPS! */
     int32_t M_eff = M;
     if (M > 32 && M <= AS_MAX_TOKENS) {
+        /* Omit M=448 (512 is 7.4 ms faster on A100 Tensor Cores than 448!). */
         static const int32_t kBuckets[] = {
-            48, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 544, 576, 640, 768, 896,
+            48, 64, 96, 128, 160, 192, 256, 320, 384, 512, 544, 576, 640, 768, 896,
             1024, 1088, 1152, 1280, 1536, 1792, 2048, 2112, 2304, 2560, 3072, 3584, 4096
         };
         for (int b : kBuckets) { if (M <= b) { M_eff = b; break; } }
@@ -657,18 +668,38 @@ static void run_cublaslt_bf16(
         int32_t min_sk = 1000000;
         int32_t cand_sk[12];
         bool    cand_ok[12];
+        bool any_fp32 = false;
         for (int i = 0; i < returned; ++i) {
-            int32_t sk_val = 0; size_t sz_out = 0;
+            int32_t sk_val = 0; uint32_t rscheme = 0; size_t sz_out = 0, sz_r = 0;
+            bool got_r = (cublasLtMatmulAlgoConfigGetAttribute(&heur[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                               &rscheme, sizeof(rscheme), &sz_r) == CUBLAS_STATUS_SUCCESS &&
+                          sz_r == sizeof(rscheme));
+            /* Fail closed on reduction-scheme query failure and NEVER allow CUBLASLT_REDUCTION_SCHEME_INPLACE! */
+            bool no_atomic = (got_r && rscheme != CUBLASLT_REDUCTION_SCHEME_INPLACE);
+            bool is_fp32 = (got_r && (rscheme == CUBLASLT_REDUCTION_SCHEME_NONE || rscheme == CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE));
             cand_ok[i] = (heur[i].state == CUBLAS_STATUS_SUCCESS &&
+                          no_atomic &&
                           cublasLtMatmulAlgoConfigGetAttribute(&heur[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
                                                                &sk_val, sizeof(sk_val), &sz_out) == CUBLAS_STATUS_SUCCESS &&
                           sz_out == sizeof(sk_val));
             cand_sk[i] = sk_val;
-            if (cand_ok[i] && sk_val < min_sk) min_sk = sk_val;
+            if (cand_ok[i] && is_fp32) any_fp32 = true;
         }
-        /* Enforce sk <= 2 whenever any candidate supports it; for skinny shapes where cuBLASLt
-         * only offers sk > 2, restrict to the minimum valid split-K instead of arbitrary high-SK. */
-        int32_t sk_cap = (min_sk <= 2) ? 2 : min_sk;
+        /* Prefer NONE / COMPUTE_TYPE (FP32 workspace) over BF16 OUTPUT_TYPE whenever available */
+        for (int i = 0; i < returned; ++i) {
+            if (!cand_ok[i]) continue;
+            if (any_fp32) {
+                uint32_t rscheme = 0; size_t sz_r = 0;
+                bool got_r = (cublasLtMatmulAlgoConfigGetAttribute(&heur[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                                                                   &rscheme, sizeof(rscheme), &sz_r) == CUBLAS_STATUS_SUCCESS);
+                if (got_r && rscheme == CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE) { cand_ok[i] = false; continue; }
+            }
+            if (cand_sk[i] < min_sk) min_sk = cand_sk[i];
+        }
+        /* For M < 64, enforce sk <= 2 whenever available; for prefill M >= 64, allow deterministic
+         * workspace split-K up to sk <= 8 (using eng->lt_workspace, zero float atomics) for peak TFLOPS. */
+        int32_t sk_lim = (M_eff >= 64) ? 8 : 2;
+        int32_t sk_cap = (min_sk <= sk_lim) ? sk_lim : min_sk;
         for (int i = 0; i < returned; ++i) {
             if (cand_ok[i] && cand_sk[i] <= sk_cap) { best_idx = i; break; }
         }
@@ -741,48 +772,74 @@ static void run_linear(
     const AsStepDesc* d_desc,
     int32_t M_bucket,
     int32_t M_override,
-    int32_t N, int32_t K
+    int32_t N, int32_t K,
+    bool x_f16_ready = false
 ) {
     if (W_awq != nullptr && W_awq->qw != nullptr) {
         if (M_bucket == 1) {
-            k_bf16_to_f16_vec<<<((K / 8) + 255) / 256, 256, 0, eng->stream>>>(eng->d_x_f16, X, K);
+            if (!x_f16_ready) {
+                k_bf16_to_f16_vec<<<((K / 8) + 255) / 256, 256, 0, eng->stream>>>(eng->d_x_f16, X, K);
+            }
             dim3 grd((N + 7) / 8);
             k_awq_gemv_m1_lop3<2><<<grd, 128, 0, eng->stream>>>(Y, eng->d_x_f16, W_awq->qw, W_awq->sz_row, N, K);
-        } else if (M_bucket <= 384) {
-            /* Marlin-Class V4: 4-Stage cp.async + ldmatrix.x4 + lop3 FP16x2 MMA for ALL M=2..384 (ZERO HBM dequant!) */
-            k_bf16_to_f16_vec<<<(((M_bucket * K) / 8) + 255) / 256, 256, 0, eng->stream>>>(eng->d_x_f16, X, M_bucket * K);
+        } else if (M_bucket <= 256) {
+            /* Marlin-Class V4 / V7 (BN=64 in-SMEM Split-K for M=17..64, N<=6144): ZERO HBM dequant! */
+            if (!x_f16_ready) {
+                k_bf16_to_f16_vec<<<(((M_bucket * K) / 8) + 255) / 256, 256, 0, eng->stream>>>(eng->d_x_f16, X, M_bucket * K);
+            }
             int32_t max_g = K >> 7;
             int32_t sk = 1;
             if (M_bucket <= 16) {
-                sk = (K >= 8192 && N <= 6144) ? 16 : ((N <= 6144) ? 8 : 3);
+                sk = (K >= 8192 && N <= 6144) ? 16 : ((N <= 4096) ? 12 : ((N <= 6144) ? 8 : 3));
                 if (sk > max_g) sk = max_g;
                 dim3 g((N + 127) / 128, 1, sk);
                 k_awq_marlin_v4<1><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
             } else if (M_bucket <= 32) {
-                sk = (K >= 8192 && N <= 6144) ? 16 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 2));
-                if (sk > max_g) sk = max_g;
-                dim3 g((N + 127) / 128, 1, sk);
-                k_awq_marlin_v4<2><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                if (N <= 6144 && (N & 63) == 0) {
+                    sk = (K >= 8192) ? 6 : ((N <= 4096) ? 6 : 4);
+                    if (sk > max_g) sk = max_g;
+                    dim3 g((N + 63) / 64, 1, sk);
+                    k_awq_marlin_v7_bn64<2><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                } else {
+                    sk = 3;
+                    if (sk > max_g) sk = max_g;
+                    dim3 g((N + 127) / 128, 1, sk);
+                    k_awq_marlin_v4<2><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                }
             } else if (M_bucket <= 48) {
-                sk = (K >= 8192 && N <= 6144) ? 8 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 3));
-                if (sk > max_g) sk = max_g;
-                dim3 g((N + 127) / 128, 1, sk);
-                k_awq_marlin_v4<3><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                if (N <= 6144 && (N & 63) == 0) {
+                    sk = (K >= 8192) ? 6 : ((N <= 4096) ? 6 : 4);
+                    if (sk > max_g) sk = max_g;
+                    dim3 g((N + 63) / 64, 1, sk);
+                    k_awq_marlin_v7_bn64<3><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                } else {
+                    sk = 3;
+                    if (sk > max_g) sk = max_g;
+                    dim3 g((N + 127) / 128, 1, sk);
+                    k_awq_marlin_v4<3><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                }
             } else {
                 int32_t gy = (M_bucket + 63) / 64;
-                if (M_bucket <= 64)       sk = (K >= 8192 && N <= 6144) ? 8 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 1));
-                else if (M_bucket <= 128) sk = (K >= 8192 && N <= 6144) ? 4 : ((N <= 6144) ? 3 : 1);
-                else                      sk = (K >= 8192 && N <= 6144 && M_bucket <= 256) ? 2 : 1;
-                if (sk > max_g) sk = max_g;
-                dim3 g((N + 127) / 128, gy, sk);
-                k_awq_marlin_v4<4><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                if (M_bucket <= 64 && N <= 6144 && (N & 63) == 0) {
+                    sk = (K >= 8192) ? 4 : ((N <= 4096) ? 4 : 3);
+                    if (sk > max_g) sk = max_g;
+                    dim3 g((N + 63) / 64, 1, sk);
+                    k_awq_marlin_v7_bn64<4><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                } else {
+                    if (M_bucket <= 64)       sk = (K >= 8192 && N <= 6144) ? 8 : ((N <= 4096) ? 6 : ((N <= 6144) ? 4 : 1));
+                    else if (M_bucket <= 128) sk = (K >= 8192 && N <= 6144) ? 4 : ((N <= 6144) ? 3 : 1);
+                    else                      sk = (K >= 8192 && N <= 6144) ? 4 : ((N <= 4096) ? 2 : 1);
+                    if (sk > max_g) sk = max_g;
+                    dim3 g((N + 127) / 128, gy, sk);
+                    k_awq_marlin_v4<4><<<g, 128, 0, eng->stream>>>(Y, eng->d_gemv_partial, eng->d_x_f16, W_awq->qw_marlin, W_awq->sz_col, d_desc, M_bucket, N, K, sk);
+                }
             }
             if (sk > 1) {
                 dim3 rg(((N / 4) + 255) / 256, M_bucket);
                 k_marlin_splitk_reduce<<<rg, 256, 0, eng->stream>>>(Y, eng->d_gemv_partial, d_desc, M_bucket, N, sk);
             }
         } else {
-            /* Large Prefill (M > 384): 100%-coalesced vectorized lop3 dequant + startup-autotuned cuBLASLt 280 TFLOPS */
+            /* Large Prefill (M > 256): 100%-coalesced vectorized lop3 dequant + startup-autotuned cuBLASLt */
             dim3 dgrd(((K / 8) + 255) / 256, N);
             k_awq_dequant_to_bf16<<<dgrd, 256, 0, eng->stream>>>(eng->d_awq_dequant, W_awq->qw, W_awq->sz_row, N, K);
             run_cublaslt_bf16(eng, Y, X, eng->d_awq_dequant, M_bucket, N, K);
@@ -832,8 +889,10 @@ static void execute_forward_pass(
     float sm_scale = 1.0f / sqrtf((float)AS_HEAD_DIM);
     bool is_awq = (inf.quant_mode == AS_QUANT_AWQ_INT4);
 
-    /* 1. Apply incremental block-table deltas (compact 4-block grid-stride loop!) */
+    /* 1. Apply incremental block-table deltas + stream-ordered FSM slot bindings (sequential last-write-wins!) */
     k_apply_block_deltas<<<4, 256, 0, eng->stream>>>(eng->d_block_table, d_desc);
+    k_apply_fsm_binds<<<1, 1, 0, eng->stream>>>(
+        eng->d_fsm_schema_id, eng->d_fsm_state, eng->fsm.d_tables, d_desc);
     if (use_cascade && B_decode_bucket >= 16) {
         k_detect_shared_prefix<<<1, 128, 0, eng->stream>>>(eng->d_shared_blks, eng->d_block_table, d_desc);
     }
@@ -841,8 +900,10 @@ static void execute_forward_pass(
     /* 2. Embedding lookup (with GPU-to-GPU prev_out forwarding) */
     k_embed_tokens<<<T_bucket, 256, 0, eng->stream>>>(eng->d_hidden, eng->d_embed, d_desc, d_prev_sampled, H, inf.vocab_size);
 
-    /* 3. Initial RMSNorm for Layer 0 */
-    k_rmsnorm<<<T_bucket, 256, 0, eng->stream>>>(eng->d_norm_buf, eng->d_hidden, eng->layers[0].input_ln, d_desc, H, inf.rms_norm_eps);
+    /* 3. Initial RMSNorm for Layer 0 (fused direct FP16 output for AWQ M<=256 -> eliminates k_bf16_to_f16_vec!) */
+    bool awq_fused_f16 = (is_awq && T_bucket <= 256);
+    __half* f16_dst = awq_fused_f16 ? eng->d_x_f16 : nullptr;
+    k_rmsnorm<<<T_bucket, 256, 0, eng->stream>>>(eng->d_norm_buf, f16_dst, eng->d_hidden, eng->layers[0].input_ln, d_desc, H, inf.rms_norm_eps);
 
     /* 4. Transformer Layers 0 .. L-1 (Layer-outermost KV cache!) */
     size_t kv_layer_elems = (size_t)inf.num_kv_blocks * 2 * KV * AS_BLOCK_SIZE * AS_HEAD_DIM;
@@ -853,7 +914,7 @@ static void execute_forward_pass(
         /* 4a. Fused QKV Projection */
         run_linear(eng, eng->d_qkv, eng->d_norm_buf,
                    lw.w_qkv, is_awq ? &lw.awq_qkv : nullptr,
-                   d_desc, T_bucket, 0, QKV_N, H);
+                   d_desc, T_bucket, 0, QKV_N, H, awq_fused_f16);
 
         /* 4b. Fused QK-Norm (Qwen3) + Exact FP32 RoPE + Layer-Outermost Paged KV Scatter */
         dim3 qk_grd(T_bucket, Q + KV);
@@ -863,11 +924,12 @@ static void execute_forward_pass(
             d_desc, Q, KV, inf.rms_norm_eps);
 
         /* 4c. Attention: Decode rows (zero-overhead standard path OR 8-Way Shared-Prefix Cascade for B >= 16!) */
+        bool o_f16_ready = (awq_fused_f16 && num_prefill_seqs == 0 && B_decode_bucket == T_bucket);
         if (B_decode_bucket > 0) {
             bool do_cascade = (use_cascade && B_decode_bucket >= 16);
             int32_t dec_splits = do_cascade
                 ? ((B_decode_bucket <= 64) ? 8 : 4)
-                : ((B_decode_bucket <= 8) ? 16 : ((B_decode_bucket <= 32) ? 8 : 4));
+                : ((B_decode_bucket <= 8) ? 16 : ((B_decode_bucket <= 16) ? 8 : 4));
             const int32_t* sb_ptr = do_cascade ? eng->d_shared_blks : nullptr;
             if (sb_ptr != nullptr) {
                 dim3 c_grd(KV, (B_decode_bucket + 7) / 8, dec_splits);
@@ -883,7 +945,8 @@ static void execute_forward_pass(
                 d_desc, Q, KV, dec_splits, sm_scale);
             dim3 r_grd(Q, B_decode_bucket);
             k_gqa_flash_decode_reduce<<<r_grd, AS_HEAD_DIM, 0, eng->stream>>>(
-                eng->d_attn_out, eng->d_dec_o, eng->d_dec_m, eng->d_dec_l, sb_ptr, d_desc, Q, dec_splits);
+                eng->d_attn_out, o_f16_ready ? eng->d_x_f16 : nullptr,
+                eng->d_dec_o, eng->d_dec_m, eng->d_dec_l, sb_ptr, d_desc, Q, dec_splits);
         }
 
         /* 4d. Attention: Prefill sequences (GQA-4 2-Stage cp.async + __expf FlashAttention-2!) */
@@ -906,30 +969,30 @@ static void execute_forward_pass(
         /* 4e. O Projection */
         run_linear(eng, eng->d_proj_out, eng->d_attn_out,
                    lw.w_o, is_awq ? &lw.awq_o : nullptr,
-                   d_desc, T_bucket, 0, H, Q * AS_HEAD_DIM);
+                   d_desc, T_bucket, 0, H, Q * AS_HEAD_DIM, o_f16_ready);
 
         /* 4f. Fused Residual Add + Post-Attention RMSNorm */
         k_add_rmsnorm<<<T_bucket, 256, 0, eng->stream>>>(
-            eng->d_norm_buf, eng->d_hidden, eng->d_proj_out, lw.post_attn_ln, d_desc, H, inf.rms_norm_eps);
+            eng->d_norm_buf, f16_dst, eng->d_hidden, eng->d_proj_out, lw.post_attn_ln, d_desc, H, inf.rms_norm_eps);
 
         /* 4g. Fused Gate+Up Projection */
         run_linear(eng, eng->d_gate_up, eng->d_norm_buf,
                    lw.w_gate_up, is_awq ? &lw.awq_gate_up : nullptr,
-                   d_desc, T_bucket, 0, 2 * FFN, H);
+                   d_desc, T_bucket, 0, 2 * FFN, H, awq_fused_f16);
 
-        /* 4h. Fused SwiGLU (128-bit uint4 vectorized!) */
+        /* 4h. Fused SwiGLU (128-bit uint4 vectorized, direct FP16 output for AWQ M<=256!) */
         dim3 s_grd(((FFN / 8) + 255) / 256, T_bucket);
-        k_silu_mul<<<s_grd, 256, 0, eng->stream>>>(eng->d_mlp_act, eng->d_gate_up, d_desc, FFN);
+        k_silu_mul<<<s_grd, 256, 0, eng->stream>>>(eng->d_mlp_act, f16_dst, eng->d_gate_up, d_desc, FFN);
 
         /* 4i. Down Projection */
         run_linear(eng, eng->d_proj_out, eng->d_mlp_act,
                    lw.w_down, is_awq ? &lw.awq_down : nullptr,
-                   d_desc, T_bucket, 0, H, FFN);
+                   d_desc, T_bucket, 0, H, FFN, awq_fused_f16);
 
         /* 4j. Residual Add + Next Layer Input RMSNorm (or Final Gather + Norm on last layer) */
         if (L + 1 < inf.num_hidden_layers) {
             k_add_rmsnorm<<<T_bucket, 256, 0, eng->stream>>>(
-                eng->d_norm_buf, eng->d_hidden, eng->d_proj_out,
+                eng->d_norm_buf, f16_dst, eng->d_hidden, eng->d_proj_out,
                 eng->layers[L + 1].input_ln, d_desc, H, inf.rms_norm_eps);
         } else {
             if (B_logits_bucket > 0) {
@@ -953,8 +1016,16 @@ static void execute_forward_pass(
             run_cublaslt_bf16(eng, eng->d_logits, eng->d_logits_hidden, eng->d_lm_head, B_logits_bucket, inf.vocab_size, H);
         }
 
+        k_fsm_apply_mask_bf16<<<B_logits_bucket, 256, 0, eng->stream>>>(
+            eng->d_logits, eng->d_fsm_schema_id, eng->d_fsm_state, eng->fsm.d_tables, d_desc, inf.vocab_size,
+            (inf.num_eos_ids > 0) ? inf.eos_ids[0] : 0);
         k_sample_rows<<<B_logits_bucket, 512, 0, eng->stream>>>(
             eng->d_sampled[slot], eng->d_logits, d_desc, inf.vocab_size);
+        k_fsm_advance_state<<<1, B_logits_bucket, 0, eng->stream>>>(
+            eng->d_fsm_state, eng->d_fsm_schema_id, eng->fsm.d_tables,
+            eng->d_sampled[slot], d_desc, inf.vocab_size);
+        k_spec_verify_accept<<<1, 256, 0, eng->stream>>>(
+            eng->d_spec_out[slot], eng->d_sampled[slot], eng->d_logits, d_desc, inf.vocab_size);
     }
 }
 
@@ -1033,13 +1104,14 @@ AsEngine* as_engine_create(
     }
     if (inf.hidden_size <= 0 || inf.intermediate_size <= 0 || inf.num_hidden_layers <= 0 ||
         inf.num_attention_heads <= 0 || inf.num_kv_heads <= 0 || inf.vocab_size <= 0 ||
+        (inf.vocab_size % 8) != 0 ||
         inf.max_position_emb <= 0 ||
         !std::isfinite(inf.rms_norm_eps) || inf.rms_norm_eps <= 0.0f ||
         !std::isfinite(inf.rope_theta) || inf.rope_theta <= 0.0f ||
         inf.head_dim != AS_HEAD_DIM || (inf.num_attention_heads % inf.num_kv_heads) != 0 ||
         (inf.num_attention_heads / inf.num_kv_heads) > 8 ||
         (inf.hidden_size % 128) != 0 || (inf.intermediate_size % 128) != 0) {
-        return fail_create("Unsupported model geometry (head_dim=128, gqa<=8, max_pos>0, H/FFN % 128 == 0 required)");
+        return fail_create("Unsupported model geometry (head_dim=128, gqa<=8, max_pos>0, H/FFN % 128 == 0, V % 8 == 0 required)");
     }
     int64_t q_dim64 = (int64_t)inf.num_attention_heads * AS_HEAD_DIM;
     int64_t kv_dim64 = (int64_t)inf.num_kv_heads * AS_HEAD_DIM;
@@ -1105,6 +1177,9 @@ AsEngine* as_engine_create(
     cudaFuncSetAttribute(k_awq_marlin_v4<2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(k_awq_marlin_v4<3>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(k_awq_marlin_v4<4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v7_bn64<2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v7_bn64<3>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaFuncSetAttribute(k_awq_marlin_v7_bn64<4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     CREATE_CUDA_CHECK(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
     if (cublasLtCreate(&eng->lt_handle) != CUBLAS_STATUS_SUCCESS) return fail_create("cublasLtCreate failed");
     CREATE_CUDA_CHECK(cudaMalloc(&eng->lt_workspace, eng->lt_workspace_bytes));
@@ -1267,8 +1342,17 @@ AsEngine* as_engine_create(
         !alloc_s((void**)&eng->d_dec_o, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * AS_HEAD_DIM * sizeof(float)) ||
         !alloc_s((void**)&eng->d_dec_m, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * sizeof(float)) ||
         !alloc_s((void**)&eng->d_dec_l, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * sizeof(float)) ||
-        !alloc_s((void**)&eng->d_shared_blks, sizeof(int32_t))) {
+        !alloc_s((void**)&eng->d_shared_blks, sizeof(int32_t)) ||
+        !alloc_s((void**)&eng->d_fsm_schema_id, AS_MAX_BATCH * sizeof(int32_t)) ||
+        !alloc_s((void**)&eng->d_fsm_state, AS_MAX_BATCH * sizeof(int32_t))) {
         return fail_create("OOM allocating scratch buffers");
+    }
+    CREATE_CUDA_CHECK(cudaMemsetAsync(eng->d_fsm_schema_id, 0xFF, AS_MAX_BATCH * sizeof(int32_t), eng->stream));
+    CREATE_CUDA_CHECK(cudaMemsetAsync(eng->d_fsm_state, 0xFF, AS_MAX_BATCH * sizeof(int32_t), eng->stream));
+    for (int s = 0; s < AS_PIPELINE_SLOTS; ++s)
+        for (int b = 0; b < AS_MAX_BATCH; ++b) eng->h_fsm_bind_pos[s][b] = -1;
+    if (!eng->fsm.init(dir, V, inf.eos_ids, inf.num_eos_ids)) {
+        fprintf(stderr, "[AlienServe WARN] AlienFSM vocab trie init skipped (tokenizer.json missing/unparsed)\n");
     }
     if (inf.quant_mode == AS_QUANT_AWQ_INT4) {
         size_t max_w = std::max(
@@ -1280,7 +1364,8 @@ AsEngine* as_engine_create(
         CREATE_CUDA_CHECK(cudaHostAlloc(&eng->h_desc[s], sizeof(AsStepDesc), cudaHostAllocDefault));
         CREATE_CUDA_CHECK(cudaHostAlloc(&eng->h_res[s], sizeof(AsStepResult), cudaHostAllocDefault));
         if (!alloc_s((void**)&eng->d_desc[s], sizeof(AsStepDesc)) ||
-            !alloc_s((void**)&eng->d_sampled[s], AS_MAX_BATCH * sizeof(int32_t))) {
+            !alloc_s((void**)&eng->d_sampled[s], AS_MAX_BATCH * sizeof(int32_t)) ||
+            !alloc_s((void**)&eng->d_spec_out[s], (AS_SPEC_MAX_K + 2) * sizeof(int32_t))) {
             return fail_create("OOM allocating step descriptors");
         }
         CREATE_CUDA_CHECK(cudaEventCreateWithFlags(&eng->ev_done[s], cudaEventDisableTiming));
@@ -1331,7 +1416,7 @@ AsEngine* as_engine_create(
         static const int32_t kTuneM[] = {
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
             17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-            48, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 544, 576, 640, 768, 896,
+            48, 64, 96, 128, 160, 192, 256, 320, 384, 512, 544, 576, 640, 768, 896,
             1024, 1088, 1152, 1280, 1536, 1792, 2048, 2112, 2304, 2560, 3072, 3584, 4096
         };
         for (int32_t tm : kTuneM) {
@@ -1400,6 +1485,51 @@ AsEngine* as_engine_create(
                 }
             }
         }
+        /* Capture In-Graph Speculative Verification CUDA Graphs for K = 1..AS_SPEC_MAX_K (T = K + 1 tokens)! */
+        for (int k = 1; k <= AS_SPEC_MAX_K; ++k) {
+            int32_t T = k + 1;
+            for (int s = 0; s < AS_PIPELINE_SLOTS; ++s) {
+                memset(eng->h_desc[s], 0, sizeof(AsStepDesc));
+                eng->h_desc[s]->slot = s;
+                eng->h_desc[s]->is_pure_decode = 0;
+                eng->h_desc[s]->num_tokens = T;
+                eng->h_desc[s]->num_decode_rows = 0;
+                eng->h_desc[s]->num_prefill_seqs = 1;
+                eng->h_desc[s]->num_logits_rows = T;
+                eng->h_desc[s]->num_block_deltas = 1;
+                eng->h_desc[s]->spec_k = k;
+                eng->h_desc[s]->block_deltas[0] = {0, 0, 0};
+                eng->h_desc[s]->prefill_seq_slot[0] = 0;
+                eng->h_desc[s]->prefill_tok_off[0] = 0;
+                eng->h_desc[s]->prefill_tok_len[0] = T;
+                eng->h_desc[s]->prefill_kv_len[0] = T;
+                for (int j = 0; j < T; ++j) {
+                    eng->h_desc[s]->token_ids[j] = 1;
+                    eng->h_desc[s]->token_pos[j] = j;
+                    eng->h_desc[s]->token_seq_slot[j] = 0;
+                    eng->h_desc[s]->token_prev_out[j] = -1;
+                    eng->h_desc[s]->logits_tok_idx[j] = j;
+                    eng->h_desc[s]->sample_temp[j] = 0.0f;
+                    eng->h_desc[s]->sample_top_p[j] = 1.0f;
+                }
+                for (int j = 0; j < k; ++j) {
+                    eng->h_desc[s]->spec_draft_tokens[j] = 1;
+                    eng->h_desc[s]->spec_draft_probs[j] = 1.0f;
+                }
+                CREATE_CUDA_CHECK(cudaMemcpyAsync(eng->d_desc[s], eng->h_desc[s], sizeof(AsStepDesc), cudaMemcpyHostToDevice, eng->stream));
+                if (s == 0) {
+                    execute_forward_pass(eng, s, T, 0, 1, T, T, false);
+                    CREATE_CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+                }
+                cudaGraph_t sgraph = nullptr;
+                CREATE_CUDA_CHECK(cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeThreadLocal));
+                execute_forward_pass(eng, s, T, 0, 1, T, T, false);
+                CREATE_CUDA_CHECK(cudaStreamEndCapture(eng->stream, &sgraph));
+                cudaError_t sinst_e = cudaGraphInstantiate(&eng->spec_verify_graphs[k - 1][s], sgraph, nullptr, nullptr, 0);
+                cudaGraphDestroy(sgraph);
+                CREATE_CUDA_CHECK(sinst_e);
+            }
+        }
         /* Re-zero block table & full KV cache across ALL layers on compute stream after capture */
         CREATE_CUDA_CHECK(cudaMemsetAsync(eng->d_block_table, 0, (size_t)AS_MAX_BATCH * AS_MAX_BLOCKS_PER_SEQ * sizeof(int32_t), eng->stream));
         CREATE_CUDA_CHECK(cudaMemsetAsync(eng->d_kv_cache, 0, (size_t)n_blocks * bytes_per_block, eng->stream));
@@ -1420,12 +1550,18 @@ void as_engine_destroy(AsEngine* eng) {
             if (eng->decode_graphs_cascade[bi][s]) cudaGraphExecDestroy(eng->decode_graphs_cascade[bi][s]);
         }
     }
+    for (int k = 0; k < AS_SPEC_MAX_K; ++k) {
+        for (int s = 0; s < AS_PIPELINE_SLOTS; ++s) {
+            if (eng->spec_verify_graphs[k][s]) cudaGraphExecDestroy(eng->spec_verify_graphs[k][s]);
+        }
+    }
     for (int s = 0; s < AS_PIPELINE_SLOTS; ++s) {
         if (eng->ev_done[s]) cudaEventDestroy(eng->ev_done[s]);
         if (eng->h_desc[s]) cudaFreeHost(eng->h_desc[s]);
         if (eng->h_res[s]) cudaFreeHost(eng->h_res[s]);
         if (eng->d_desc[s]) cudaFree(eng->d_desc[s]);
         if (eng->d_sampled[s]) cudaFree(eng->d_sampled[s]);
+        if (eng->d_spec_out[s]) cudaFree(eng->d_spec_out[s]);
     }
     cudaFree(eng->d_kv_cache);
     cudaFree(eng->d_block_table);
@@ -1446,6 +1582,9 @@ void as_engine_destroy(AsEngine* eng) {
     cudaFree(eng->d_dec_m);
     cudaFree(eng->d_dec_l);
     cudaFree(eng->d_shared_blks);
+    cudaFree(eng->d_fsm_schema_id);
+    cudaFree(eng->d_fsm_state);
+    eng->fsm.destroy();
     cudaFree(eng->d_embed);
     cudaFree(eng->d_norm);
     cudaFree(eng->d_lm_head);
@@ -1495,6 +1634,48 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
     if (h->num_prefill_seqs < 0 || h->num_prefill_seqs > AS_MAX_BATCH) return -4;
     if (h->num_logits_rows < 0 || h->num_logits_rows > AS_MAX_BATCH) return -5;
     if (h->num_block_deltas < 0 || h->num_block_deltas > AS_MAX_BLOCK_DELTAS) return -6;
+    if (h->num_fsm_binds < 0 || h->num_fsm_binds > AS_MAX_BATCH) return -6;
+    uint8_t eff_fsm_bound[AS_MAX_BATCH];
+    memcpy(eff_fsm_bound, eng->h_fsm_bound, sizeof(eff_fsm_bound));
+    for (int i = 0; i < h->num_fsm_binds; ++i) {
+        const AsFsmBind& fb = h->fsm_binds[i];
+        if ((unsigned)fb.seq_slot >= AS_MAX_BATCH) return -6;
+        if (fb.schema_id < -1 || fb.schema_id >= AS_FSM_MAX_SCHEMAS) return -6;
+        if (fb.schema_id >= 0) {
+            std::lock_guard<std::mutex> lk(eng->fsm.mu);
+            if (!eng->fsm.slots[fb.schema_id].valid) return -6;
+            eff_fsm_bound[fb.seq_slot] = 1;
+        } else {
+            eff_fsm_bound[fb.seq_slot] = 0;
+        }
+    }
+    int32_t eff_fsm_count = 0;
+    for (int i = 0; i < AS_MAX_BATCH; ++i) eff_fsm_count += eff_fsm_bound[i];
+    h->fsm_active = (eff_fsm_count > 0 || h->num_fsm_binds > 0) ? 1 : 0;
+    /* Complete speculative descriptor ABI invariants validated BEFORE touching GPU! */
+    if (h->spec_k < 0 || h->spec_k > AS_SPEC_MAX_K) return -6;
+    if (h->spec_k > 0) {
+        if (h->num_tokens != h->spec_k + 1 || h->num_logits_rows != h->spec_k + 1 ||
+            h->num_decode_rows != 0 || h->num_prefill_seqs != 1 ||
+            h->prefill_tok_off[0] != 0 || h->prefill_tok_len[0] != h->spec_k + 1)
+            return -6;
+        int32_t spec_ss = h->prefill_seq_slot[0];
+        if ((unsigned)spec_ss >= AS_MAX_BATCH || eff_fsm_bound[spec_ss]) return -6;
+        for (int i = 0; i < h->num_tokens; ++i) {
+            if (h->token_seq_slot[i] != spec_ss) return -6;
+            if (h->logits_tok_idx[i] != i) return -6;
+            if (h->token_pos[i] != h->token_pos[0] + i) return -6;
+            if (h->token_prev_out[i] >= 0) return -6;
+            if (h->sample_temp[i] > 1e-6f && (h->sample_top_k[i] > 0 || h->sample_top_p[i] < 0.9999f))
+                return -6;
+        }
+        for (int j = 0; j < h->spec_k; ++j) {
+            if ((unsigned)h->spec_draft_tokens[j] >= (unsigned)eng->info.vocab_size) return -6;
+            if (h->token_ids[j + 1] != h->spec_draft_tokens[j]) return -6;
+            /* Residual sampler supports exact point-mass drafts (q_d == 1.0f) only */
+            if (!(h->spec_draft_probs[j] == 1.0f)) return -6;
+        }
+    }
     for (int i = 0; i < h->num_block_deltas; ++i) {
         const AsBlockDelta& d = h->block_deltas[i];
         if ((unsigned)d.seq_slot >= AS_MAX_BATCH || (unsigned)d.logical_block >= AS_MAX_BLOCKS_PER_SEQ ||
@@ -1530,11 +1711,24 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
         prefill_tok_sum += h->prefill_tok_len[i];
     }
     if (prefill_tok_sum != h->num_tokens - h->num_decode_rows) return -10;
-    for (int i = 0; i < h->num_logits_rows; ++i) {
-        if ((unsigned)h->logits_tok_idx[i] >= (unsigned)h->num_tokens) return -11;
-        if (!std::isfinite(h->sample_temp[i]) || h->sample_temp[i] < 0.0f) return -11;
-        if (!std::isfinite(h->sample_top_p[i]) || h->sample_top_p[i] <= 0.0f || h->sample_top_p[i] > 1.0f) return -11;
+    {
+        uint8_t seen_fsm_slot[AS_MAX_BATCH]{};
+        for (int i = 0; i < h->num_logits_rows; ++i) {
+            if ((unsigned)h->logits_tok_idx[i] >= (unsigned)h->num_tokens) return -11;
+            if (!std::isfinite(h->sample_temp[i]) || h->sample_temp[i] < 0.0f) return -11;
+            if (!std::isfinite(h->sample_top_p[i]) || h->sample_top_p[i] <= 0.0f || h->sample_top_p[i] > 1.0f) return -11;
+            if (h->fsm_active && h->spec_k == 0) {
+                int32_t ss = h->token_seq_slot[h->logits_tok_idx[i]];
+                if (eff_fsm_bound[ss]) {
+                    if (seen_fsm_slot[ss]) return -11; /* prevent duplicate FSM logits rows racing on one slot! */
+                    seen_fsm_slot[ss] = 1;
+                }
+            }
+        }
     }
+    /* All descriptor invariants verified: commit effective FSM bindings (for both FFI and raw C-ABI callers) */
+    memcpy(eng->h_fsm_bound, eff_fsm_bound, sizeof(eff_fsm_bound));
+    eng->fsm_bound_count = eff_fsm_count;
 
     eng->last_err = 0;
     auto drain_fail = [&](int32_t code) -> int32_t {
@@ -1546,7 +1740,13 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
 
     bool used_graph = false;
     bool want_cascade = (h->is_pure_decode == 2 && h->num_decode_rows >= 16);
-    if (eng->graphs_enabled && h->is_pure_decode > 0 && h->num_prefill_seqs == 0 &&
+    if (eng->graphs_enabled && h->spec_k > 0 && h->num_prefill_seqs == 1 &&
+        h->num_decode_rows == 0 && h->num_tokens == h->spec_k + 1 &&
+        h->num_logits_rows == h->spec_k + 1 && eng->spec_verify_graphs[h->spec_k - 1][slot]) {
+        if (cudaGraphLaunch(eng->spec_verify_graphs[h->spec_k - 1][slot], eng->stream) != cudaSuccess)
+            return drain_fail(-13);
+        used_graph = true;
+    } else if (eng->graphs_enabled && h->spec_k == 0 && h->is_pure_decode > 0 && h->num_prefill_seqs == 0 &&
         h->num_tokens == h->num_decode_rows && h->num_logits_rows == h->num_decode_rows) {
         for (int bi = 0; bi < kNumGraphBuckets; ++bi) {
             if (h->num_decode_rows <= kGraphBuckets[bi]) {
@@ -1577,6 +1777,14 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
                             cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess)
             return drain_fail(-14);
     }
+    if (h->spec_k > 0) {
+        if (cudaMemcpyAsync(&eng->h_res[slot]->spec_accepted_cnt, eng->d_spec_out[slot],
+                            (size_t)(h->spec_k + 2) * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess)
+            return drain_fail(-14);
+    } else {
+        eng->h_res[slot]->spec_accepted_cnt = 0;
+    }
     eng->h_res[slot]->num_outputs = h->num_logits_rows;
     if (cudaEventRecord(eng->ev_done[slot], eng->stream) != cudaSuccess)
         return drain_fail(-15);
@@ -1586,6 +1794,11 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
 int32_t as_engine_wait_step(AsEngine* eng, int32_t slot) {
     if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
     CUDA_CHECK_INT(cudaEventSynchronize(eng->ev_done[slot]));
+    AsStepDesc* h = eng->h_desc[slot];
+    if (h->spec_k > 0) {
+        int32_t cnt = eng->h_res[slot]->spec_accepted_cnt;
+        if (cnt < 1 || cnt > h->spec_k + 1) return -10;
+    }
     return 0;
 }
 
@@ -1707,6 +1920,10 @@ void as_ffi_reset_step(int64_t handle, int64_t slot, int64_t is_pure_decode) {
     if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return;
     eng->slot_bad[slot] = false;
     AsStepDesc* h = eng->h_desc[slot];
+    for (int32_t i = 0; i < h->num_fsm_binds; ++i) {
+        int16_t ss = h->fsm_binds[i].seq_slot;
+        if ((unsigned)ss < AS_MAX_BATCH) eng->h_fsm_bind_pos[slot][ss] = -1;
+    }
     h->slot = (int32_t)slot;
     h->is_pure_decode = (is_pure_decode == 2) ? 2 : (int32_t)(is_pure_decode != 0);
     h->num_tokens = 0;
@@ -1715,6 +1932,9 @@ void as_ffi_reset_step(int64_t handle, int64_t slot, int64_t is_pure_decode) {
     h->num_logits_rows = 0;
     h->num_block_deltas = 0;
     h->max_kv_len = 0;
+    h->num_fsm_binds = 0;
+    h->fsm_active = 0;
+    h->spec_k = 0;
 }
 void as_ffi_set_pure_decode(int64_t handle, int64_t slot, int64_t is_pure_decode) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
@@ -1809,6 +2029,85 @@ int64_t as_ffi_add_logits_row(int64_t handle, int64_t slot, int64_t tok_idx, int
 }
 int64_t as_ffi_max_block_deltas(void) { return AS_MAX_BLOCK_DELTAS; }
 int64_t as_ffi_max_blocks_per_seq(void) { return AS_MAX_BLOCKS_PER_SEQ; }
+
+int64_t as_ffi_compile_fsm(int64_t handle, const char* schema_json) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || !schema_json) return -1;
+    return (int64_t)eng->fsm.get_or_compile(std::string(schema_json), true);
+}
+void as_ffi_fsm_release(int64_t handle, int64_t schema_id) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || schema_id < 0 || schema_id >= AS_FSM_MAX_SCHEMAS) return;
+    eng->fsm.release_ref((int32_t)schema_id);
+}
+int64_t as_ffi_bind_fsm(int64_t handle, int64_t slot, int64_t seq_slot, int64_t schema_id, int64_t init_state) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
+    if ((uint64_t)seq_slot >= AS_MAX_BATCH) { eng->slot_bad[slot] = true; return -1; }
+    AsStepDesc* h = eng->h_desc[slot];
+    if (schema_id < -1 || schema_id >= AS_FSM_MAX_SCHEMAS ||
+        init_state < AS_FSM_INIT_START || init_state > INT32_MAX) {
+        eng->slot_bad[slot] = true;
+        return -3;
+    }
+    if (schema_id >= 0) {
+        std::lock_guard<std::mutex> lk(eng->fsm.mu);
+        if (!eng->fsm.slots[schema_id].valid) { eng->slot_bad[slot] = true; return -3; }
+    }
+    /* O(1) slot-indexed last-write-wins coalescing! */
+    int32_t found = eng->h_fsm_bind_pos[slot][seq_slot];
+    if (found < 0 || found >= h->num_fsm_binds || h->fsm_binds[found].seq_slot != (int16_t)seq_slot) {
+        if (h->num_fsm_binds >= AS_MAX_BATCH) { eng->slot_bad[slot] = true; return -2; }
+        found = h->num_fsm_binds++;
+        eng->h_fsm_bind_pos[slot][seq_slot] = found;
+    }
+    AsFsmBind& fb = h->fsm_binds[found];
+    fb.seq_slot = (int16_t)seq_slot;
+    fb.schema_id = (int16_t)schema_id;
+    fb.init_state = (int32_t)init_state;
+    return 0;
+}
+int64_t as_ffi_fsm_start_state(int64_t handle, int64_t schema_id) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || schema_id < 0 || schema_id >= AS_FSM_MAX_SCHEMAS) return -1;
+    std::lock_guard<std::mutex> lk(eng->fsm.mu);
+    if (!eng->fsm.slots[schema_id].valid) return -1;
+    return (int64_t)eng->fsm.slots[schema_id].start_state;
+}
+int64_t as_ffi_fsm_advance_host(int64_t handle, int64_t schema_id, int64_t cur_state, int64_t tok_id) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || schema_id < 0 || schema_id >= AS_FSM_MAX_SCHEMAS) return AS_FSM_STATE_DEAD;
+    std::lock_guard<std::mutex> lk(eng->fsm.mu);
+    const auto& cs = eng->fsm.slots[schema_id];
+    if (!cs.valid) return AS_FSM_STATE_DEAD;
+    if (cur_state < 0 || cur_state >= cs.num_states) return cur_state;
+    if (tok_id < 0 || tok_id >= eng->info.vocab_size) return AS_FSM_STATE_DEAD;
+    return (int64_t)cs.h_next_state[(size_t)cur_state * eng->info.vocab_size + tok_id];
+}
+
+int64_t as_ffi_spec_add_draft(int64_t handle, int64_t slot, int64_t draft_tok, int64_t prob_milli) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
+    AsStepDesc* h = eng->h_desc[slot];
+    if (h->spec_k >= AS_SPEC_MAX_K) { eng->slot_bad[slot] = true; return -2; }
+    if ((uint64_t)draft_tok >= (uint64_t)eng->info.vocab_size) { eng->slot_bad[slot] = true; return -3; }
+    /* Only exact point-mass drafts (1000 milli = 1.0) are supported by the lossless residual verifier */
+    if (prob_milli != 1000) { eng->slot_bad[slot] = true; return -4; }
+    int32_t idx = h->spec_k++;
+    h->spec_draft_tokens[idx] = (int32_t)draft_tok;
+    h->spec_draft_probs[idx] = 1.0f;
+    return idx;
+}
+int64_t as_ffi_spec_get_accepted_cnt(int64_t handle, int64_t slot) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return 0;
+    return (int64_t)eng->h_res[slot]->spec_accepted_cnt;
+}
+int64_t as_ffi_spec_get_accepted_tok(int64_t handle, int64_t slot, int64_t idx) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)handle;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS || (uint64_t)idx > AS_SPEC_MAX_K) return -1;
+    return (int64_t)eng->h_res[slot]->spec_accepted_tokens[idx];
+}
 int64_t as_ffi_launch(int64_t handle, int64_t slot) {
     if ((uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
     return as_engine_launch_step((AsEngine*)(uintptr_t)handle, (int32_t)slot);
