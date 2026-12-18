@@ -124,7 +124,7 @@
     (let* ((r (xa-acr-c-compile-one (car funcs) fn-lbl-map data-map cmod o2-p preempt-p target))
            (ir (car r)))
       (xa-acr-c-compile-user-fns-seq (cdr funcs) fn-lbl-map data-map (cdr r) o2-p preempt-p target
-        (xa-stream-add-fn-ir-fused ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
+        (xa-stream-add-fn-ir-user ir 4194304 sst) (xa-acr-c-max-frame mf ir)))))
 
 ;; Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
 (def- xa-acr-c-par-compile-user-loop (funcs fn-lbl-map data-map mod o2-p preempt-p target sst sdefs mf)

@@ -634,7 +634,8 @@
                  (cons 'compile (not (xa-air-err-p res)))
                  (cons 'ir-check (and (not (null irs)) (xa-be-x64-check-all-fns-ir irs (xa-air-mod-funcs md))))
                  (cons 'tag-test (xa-be-x64-ir-has-op-at-p tag-ir 13 2 7))
-                 (cons 'tag-lea (xa-be-x64-ir-has-op-at-p tag-ir 14 3 -1))
+                 (cons 'tag-lea (or (xa-be-x64-ir-has-op-at-p tag-ir 14 3 -1)
+                                    (xa-be-x64-ir-has-op-at-p tag-ir 288 3 -1)))
                  (cons 'tag-no-and (not (xa-be-x64-ir-has-op-p tag-ir 31)))
                  (cons 'tag-no-cmp1 (not (xa-be-x64-ir-has-cmp-imm-p tag-ir 1)))
                  (cons 'tag2-keeps-and (xa-be-x64-ir-has-op-p tag2-ir 31))
@@ -650,7 +651,65 @@
                  (cons 'inv-copy (xa-be-x64-ir-has-exact-op-p inv-ir (list 5 "l" 21)))
                  (cons 'inv-ret-dup (fx= (xa-be-x64-ir-count-op inv-ir 21 0) 2))
                  (cons 'call-no-align (not (xa-be-x64-ir-has-op-p call-ir 51)))
-                 (cons 'lea-cse (fx= (xa-be-x64-ir-count-op lea-ir 14 0) 1)))))
+                 (cons 'lea-cse (fx= (xa-be-x64-ir-count-op lea-ir 14 0) 1))
+                 (cons 'stream-xdbg-eq
+                   (let* ((a (xa-stream-add-fn-ir-user
+                               '((0 "xfn_d") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
+                                 (15 7 "xstr_1") (11 7 2) (16 11 "rt_val_t") (22 0 11) (1 4 5) (19 5) (21))
+                               4194304 (list 0 (map) nil)))
+                          (b (xa-stream-add-fn-ir-user
+                               '((0 "xfn_d") (70 11 504) (0 "xdbg_1") (22 4 11) (0 "xdbg_2")
+                                 (5 "be" "rt_sb_stack_err") (15 7 "xstr_1") (0 "xdbg_3") (11 7 2) (0 "xdbg_4")
+                                 (16 11 "rt_val_t") (0 "xdbg_5") (22 0 11) (0 "xdbg_6")
+                                 (1 4 5) (0 "xdbg_7") (19 5) (21))
+                               4194304 (list 0 (map) nil))))
+                     (and (fx= (car a) 31) (fx= (car b) 31) (equal (nth 2 a) (nth 2 b)))))
+                 (cons 'stream-lcall-r11
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "f") (9 ".Lsub") (1 0 11) (21) (0 ".Lsub") (16 11 "gvar") (22 0 11) (21))
+                               4194304 (list 0 (map) nil)))
+                        20))
+                 (cons 'stream-lcall-flg
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "f") (9 ".Lsub") (5 "e" ".Lx") (0 ".Lx") (21)
+                                 (0 ".Lsub") (15 0 "xstr_1") (11 0 2) (21))
+                               4194304 (list 0 (map) nil)))
+                        20))
+                 (cons 'stream-lcall-pre-flg
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "xfn_lc") (15 0 "xstr_1") (11 0 2) (9 ".Lsub") (21)
+                                 (0 ".Lsub") (5 "e" ".Lx") (0 ".Lx") (21))
+                               4194304 (list 0 (map) nil)))
+                        20))
+                 (cons 'stream-syscall-flg
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "xfn_sc") (15 0 "xstr_1") (11 0 2) (53) (5 "e" ".Lx") (0 ".Lx") (21))
+                               4194304 (list 0 (map) nil)))
+                        16))
+                 (cons 'stream-2xfn-jmp-flg
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "xfn_a") (15 0 "xstr_1") (11 0 2) (7 "xfn_b")
+                                 (0 "xfn_b") (5 "e" ".Lx") (0 ".Lx") (21))
+                               4194304 (list 0 (map) nil)))
+                        16))
+                 (cons 'stream-icall-r11
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "xfn_ir") (15 1 ".Lsub") (59 1) (1 0 11) (21)
+                                 (0 ".Lsub") (16 11 "gvar") (22 0 11) (21))
+                               4194304 (list 0 (map) nil)))
+                        24))
+                 (cons 'stream-icall-flg
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "xfn_if") (15 1 ".Lsub") (59 1) (5 "e" ".Lx") (0 ".Lx") (21)
+                                 (0 ".Lsub") (15 0 "xstr_1") (11 0 2) (21))
+                               4194304 (list 0 (map) nil)))
+                        24))
+                 (cons 'stream-icall-pre-flg
+                   (fx= (car (xa-stream-add-fn-ir-user
+                               '((0 "xfn_ip") (15 1 ".Lsub") (15 0 "xstr_1") (11 0 2) (59 1) (21)
+                                 (0 ".Lsub") (5 "e" ".Lx") (0 ".Lx") (21))
+                               4194304 (list 0 (map) nil)))
+                        24)))))
     (if (xa-be-x64-all-pairs-t checks) t checks)))
 
 ;; Return true if every `(name . ok)` pair in `xs` has a truthy `cdr`.
