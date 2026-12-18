@@ -1762,6 +1762,29 @@
       (list 16 10 "rt_has_avx2_fma") (list 3 5 -24 10) (list 4 9 0) (list 3 5 -17 9)
       (list 2 11 5 -24) (list 28 11 11) (list 5 "e" 9118) (list 387 0 0 1) (list 105)
       (list 0 9118) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; Unguarded VEX/AVX/AVX2 numeric MIR opcodes across every range of xav-amir-fpx-need MUST reject.
+    (xav-amir-neg "air-mir-neg-fpx-vaddpd-108" "xfn_fpx_n16" 0 t
+      (list 0 "xfn_fpx_n16") (list 108 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vaddps-123" "xfn_fpx_n17" 0 t
+      (list 0 "xfn_fpx_n17") (list 123 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vpmulld-130" "xfn_fpx_n18" 0 t
+      (list 0 "xfn_fpx_n18") (list 130 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vcvtps2pd-167" "xfn_fpx_n19" 0 t
+      (list 0 "xfn_fpx_n19") (list 167 0 1) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vpaddq-172" "xfn_fpx_n20" 0 t
+      (list 0 "xfn_fpx_n20") (list 172 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vsubpd-212" "xfn_fpx_n21" 0 t
+      (list 0 "xfn_fpx_n21") (list 212 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vpsubq-249" "xfn_fpx_n22" 0 t
+      (list 0 "xfn_fpx_n22") (list 249 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vpshufd-255" "xfn_fpx_n23" 0 t
+      (list 0 "xfn_fpx_n23") (list 255 0 1 0) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vmovq-rx-260" "xfn_fpx_n24" 0 t
+      (list 0 "xfn_fpx_n24") (list 260 0 1) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vpcmpgtd-269" "xfn_fpx_n25" 0 t
+      (list 0 "xfn_fpx_n25") (list 269 0 1 2) (list 4 0 7) (list 21))
+    (xav-amir-neg "air-mir-neg-fpx-vpblendd-276" "xfn_fpx_n26" 0 t
+      (list 0 "xfn_fpx_n26") (list 276 0 1 2 170) (list 4 0 7) (list 21))
     (cons "air-neg-vshufb-float"
       '(air-module m (func f ((a (vec f32 8)) (b (vec f32 8))) -> ((vec f32 8))
          (block entry ((a (vec f32 8)) (b (vec f32 8))) (= (r (vec f32 8)) (v.shufb a b)) (ret r)))))
@@ -2025,9 +2048,57 @@
     (cons "air-mir-neg-x64-raw-s-bad-pushi"
       "xfn_sp_e3@1: invalid push-i imm32")))
 
+;; Remaining unguarded VEX/AVX/AVX2 numeric MIR opcodes (plus range ends 105/113/176/216) for full xav-amir-fpx-need coverage.
+(def- xav-air-neg-fpx-all-shapes () -> list
+  '((105) (106 0 7 0) (107 7 0 0) (109 0 1 2) (111 0 7 0) (112 0 1 0) (113 0 1 2)
+    (121 0 7 0) (122 7 0 0) (124 0 1 2) (126 0 7 0) (131 0 1 2) (132 0 1) (133 0 1) (134 0 7 0)
+    (171 0 7 0) (173 0 1) (176 0 1 2) (213 0 1 2) (214 0 1) (216 0 1 2)
+    (251 0 1 2) (253 0 1 0) (254 0 1 0) (256 0 1) (257 0 1 2 0) (258 0 1 0)
+    (268 0 1 2) (270 0 1 2 0) (271 0 1) (272 0 1)))
+
+;; Recursively build unguarded FPX negative fixtures for every opcode shape in `xs`.
+(def- xav-air-neg-fpx-all-cases ((xs list)) -> list
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (os (str (car ins)))
+           (fn (cat "xfn_fpx_a" os)))
+      (cons (cons (cat "air-mir-neg-fpx-all-" os)
+              (list 'xa-air-mir-dump "neg" nil nil (list (list fn 0 80 t (list (list 0 fn) ins (list 4 0 7) (list 21))))))
+        (xav-air-neg-fpx-all-cases (cdr xs))))))
+
+;; Recursively build expected FPX rejection reasons for every opcode shape in `xs`.
+(def- xav-air-neg-fpx-all-expected ((xs list)) -> xai-str-pair-list
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (os (str (car ins)))
+           (fn (cat "xfn_fpx_a" os)))
+      (cons (cons (cat "air-mir-neg-fpx-all-" os)
+              (cat fn "@1: numeric SIMD opcode " os " requires proven rt_has_avx2_fma guard"))
+        (xav-air-neg-fpx-all-expected (cdr xs))))))
+
+;; Expected rejection reasons for the additional unguarded VEX/AVX/AVX2 negative fixtures covering all xav-amir-fpx-need ranges.
+(def- xav-air-neg-expected-fpx-extra () -> xai-str-pair-list
+  (append
+    (list
+      (cons "air-mir-neg-fpx-vaddpd-108" "xfn_fpx_n16@1: numeric SIMD opcode 108 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vaddps-123" "xfn_fpx_n17@1: numeric SIMD opcode 123 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vpmulld-130" "xfn_fpx_n18@1: numeric SIMD opcode 130 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vcvtps2pd-167" "xfn_fpx_n19@1: numeric SIMD opcode 167 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vpaddq-172" "xfn_fpx_n20@1: numeric SIMD opcode 172 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vsubpd-212" "xfn_fpx_n21@1: numeric SIMD opcode 212 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vpsubq-249" "xfn_fpx_n22@1: numeric SIMD opcode 249 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vpshufd-255" "xfn_fpx_n23@1: numeric SIMD opcode 255 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vmovq-rx-260" "xfn_fpx_n24@1: numeric SIMD opcode 260 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vpcmpgtd-269" "xfn_fpx_n25@1: numeric SIMD opcode 269 requires proven rt_has_avx2_fma guard")
+      (cons "air-mir-neg-fpx-vpblendd-276" "xfn_fpx_n26@1: numeric SIMD opcode 276 requires proven rt_has_avx2_fma guard"))
+    (xav-air-neg-fpx-all-expected (xav-air-neg-fpx-all-shapes))))
+
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, `xav-air-neg-clo-fpx-cases`, and `xav-air-neg-rt-preserve-cases`.
 (def xav-air-neg-expected-soundness () -> xai-str-pair-list
-  (append
+  (append (xav-air-neg-expected-fpx-extra)
+    (append
     (list
     (cons "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-rep-movsq-rdi-root" "xfn_snd_02@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
@@ -2171,7 +2242,7 @@
       "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-x64-raw-mv-ret-rdx-raw-val"
       "xfn_f_rmv_vr@3: R1 violation: raw/uninit value in raw-mv val return reg rdx at ret"))
-    (xav-air-neg-expected-raw-s)))
+    (xav-air-neg-expected-raw-s))))
 
 ;; Negative x86-64 MIR cases sealing FP-only raw-mv GC slots and non-direct raw-mv entry/address-taking bypasses.
 (def- xav-air-neg-rmv-cases () -> list
@@ -2877,6 +2948,8 @@
       (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
       (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50)
       (xav-air-neg-group-51) (xav-air-neg-u64-cases) (xav-air-neg-soundness-cases)
-      (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases) (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
+      (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases)
+      (xav-air-neg-fpx-all-cases (xav-air-neg-fpx-all-shapes))
+      (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-raw-s-cases)) nil))

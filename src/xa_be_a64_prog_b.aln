@@ -2341,7 +2341,7 @@
 ;; encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
 (def- xa-be-a64-leaf-read-p (r defs zr-p)
   (or (and zr-p (equal r 31))
-      (and (numberp r) (fx>= r 0) (fx<= r 17) (not (fx= (fxand defs (fxshl 1 r)) 0)))))
+      (and (numberp r) (>= r 0) (<= r 17) (not (fx= (fxand defs (fxshl 1 r)) 0)))))
 
 ;; Check the read operands of a whitelist entry, each identified by MIR position.
 (def- xa-be-a64-leaf-reads-p (ins positions defs zr-p)
@@ -2355,7 +2355,7 @@
   (let* ((dst (nth 1 ins))
          (cc (if cc-pos (xa-be-a64-leaf-cc-mask (nth cc-pos ins)) 0)))
     (if (and (fx= (xa-list-len ins) arity)
-             (or (not write-p) (and (numberp dst) (fx>= dst 0) (fx<= dst 17)))
+             (or (not write-p) (and (numberp dst) (>= dst 0) (<= dst 17)))
              (fx>= cc 0) (fx= (fxand cc defs) cc)
              (xa-be-a64-leaf-reads-p ins reads defs zr-p))
       (fxor defs (fx+ flags-def (if write-p (fxshl 1 dst) 0)))
@@ -2363,7 +2363,7 @@
 
 ;; True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
 (def- xa-be-a64-leaf-fpr-ok-p (r)
-  (and (numberp r) (or (and (fx>= r 0) (fx<= r 7)) (and (fx>= r 16) (fx<= r 31)))))
+  (and (numberp r) (or (and (>= r 0) (<= r 7)) (and (>= r 16) (<= r 31)))))
 
 ;; Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
 (def- xa-be-a64-leaf-fread-p (r defs)
@@ -2384,9 +2384,9 @@
          (w-ok (cond
                  ((null wkind) t)
                  ((eq wkind 'fpr) (xa-be-a64-leaf-fpr-ok-p dst))
-                 (t (and (numberp dst) (fx>= dst 0) (fx<= dst 17)))))
+                 (t (and (numberp dst) (>= dst 0) (<= dst 17)))))
          (w-bit (cond
-                  ((null wkind) 0)
+                  ((or (null wkind) (not w-ok)) 0)
                   ((eq wkind 'fpr) (fxshl 1 (fx+ 24 dst)))
                   (t (fxshl 1 dst)))))
     (if (and (fx= (xa-list-len ins) arity) w-ok (fx>= cc 0) (fx= (fxand cc defs) cc)
@@ -2439,7 +2439,8 @@
     ((fmov-dx scvtf-dx) (xa-be-a64-leaf-ftransfer ins defs 3 '(2) nil t 'fpr nil 0))
     ((fmov-xd fcvtzs-xd) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(2) nil 'gpr nil 0))
     ((v-movi0) (xa-be-a64-leaf-ftransfer ins defs 2 nil nil nil 'fpr nil 0))
-    ((fmov-di) (xa-be-a64-leaf-ftransfer ins defs 3 nil nil nil 'fpr nil 0))
+    ((fmov-di) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
+                 (xa-be-a64-leaf-ftransfer ins defs 3 nil nil nil 'fpr nil 0) 'fail))
     ((fcmp-d) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(1 2) nil nil nil 15728640))
     ((fcsel-d) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3) nil 'fpr 4 0))
     (else 'fail)))
@@ -2584,14 +2585,15 @@
   (if (null ps)
     (if seen (cons (list 'cbnz 9 slow) (cons '(ubfm 9 9 61 63) acc)) acc)
     (let ((fty (xa-be-x64-param-fty (car ps))))
-      (if (equal fty "f64")
-        (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc)
-        (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
-          (let ((a1 (if seen
-                      (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
-                      (cons (list 'add-r 9 i 10) acc))))
-            (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) t slow a1))
-          (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) seen slow acc))))))
+      (cond
+        ((equal fty "f64")
+         (xa-be-a64-leaf-check-i64-or (cdr ps) i seen slow acc))
+        ((or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
+         (let ((a1 (if seen
+                     (cons '(orr-r 9 9 11) (cons (list 'add-r 11 i 10) acc))
+                     (cons (list 'add-r 9 i 10) acc))))
+           (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) t slow a1)))
+        (t (xa-be-a64-leaf-check-i64-or (cdr ps) (fx+ i 1) seen slow acc))))))
 (def- xa-be-a64-leaf-check-i64 (ps i slow acc)
   (if (null ps)
     acc

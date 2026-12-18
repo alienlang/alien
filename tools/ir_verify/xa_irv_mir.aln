@@ -677,8 +677,12 @@
 (def- xav-amir-fpx-need ((ins list)) -> i64
   (let ((op (car ins)))
     (cond
-      ((or (case op ((105 110 113 125 127 128 129 161 162 164 165 166 174 175 176 215 216 250 252 259 273 274 275 277 278 289 290 387) t) (else nil))
-           (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360)) (and (fx>= op 366) (fx<= op 370))
+      ((or (and (fx>= op 105) (fx<= op 113)) (and (fx>= op 121) (fx<= op 134))
+           (and (fx>= op 161) (fx<= op 167) (not (fx= op 163))) (and (fx>= op 171) (fx<= op 176))
+           (and (fx>= op 212) (fx<= op 216)) (and (fx>= op 249) (fx<= op 260))
+           (and (fx>= op 268) (fx<= op 278)) (fx= op 289) (fx= op 290)
+           (and (fx>= op 321) (fx<= op 325)) (and (fx>= op 358) (fx<= op 360))
+           (and (fx>= op 366) (fx<= op 370)) (fx= op 387)
            (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (or (fx= (nth 6 ins) 2) (fx= (nth 6 ins) 3)))) 1)
       ((or (fx= op 225) (fx= op 226)) 2) ((fx= op 262) 4)
       ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 326) (fx<= op 357)) (fx= op 361) (and (fx>= op 371) (fx<= op 383))

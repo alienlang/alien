@@ -24,7 +24,7 @@
 ;; True when GPR read r is defined in g (x31 only where zr-p: the encoding field means XZR, never SP).
 (def- xa-be-a64-leaf-gread-p (r g zr-p)
   (or (and zr-p (equal r 31))
-      (and (numberp r) (fx>= r 0) (fx<= r 30) (not (fx= (fxand g (fxshl 1 r)) 0)))))
+      (and (numberp r) (>= r 0) (<= r 30) (not (fx= (fxand g (fxshl 1 r)) 0)))))
 
 ;; True when every GPR read of ins at positions ps is defined.
 (def- xa-be-a64-leaf-greads-p (ins ps g zr-p)
@@ -34,7 +34,7 @@
 (def- xa-be-a64-leaf-freads-ok-p (ins ps f)
   (or (null ps)
       (let ((r (nth (car ps) ins)))
-        (and (numberp r) (fx>= r 0) (fx<= r 31) (not (fx= (fxand f (fxshl 1 r)) 0))
+        (and (numberp r) (>= r 0) (<= r 31) (not (fx= (fxand f (fxshl 1 r)) 0))
              (not (fx= (fxand (xa-be-a64-leaf-fmask) (fxshl 1 r)) 0))
              (xa-be-a64-leaf-freads-ok-p ins (cdr ps) f)))))
 
@@ -51,7 +51,7 @@
              (cond
                ((null wk) t)
                ((eq wk 'g) gok)
-               ((eq wk 'f) (and (numberp d1) (fx>= d1 0) (fx<= d1 31) (not (fx= (fxand (xa-be-a64-leaf-fmask) (fxshl 1 d1)) 0))))
+               ((eq wk 'f) (and (numberp d1) (>= d1 0) (<= d1 31) (not (fx= (fxand (xa-be-a64-leaf-fmask) (fxshl 1 d1)) 0))))
                (t (and gok (xa-be-a64-leaf-gw-ok-p d2 amask) (not (equal d1 d2))))))
       (vec (cond ((eq wk 'g) (fxor g (fxshl 1 d1))) ((eq wk 'gg) (fxor (fxor g (fxshl 1 d1)) (fxshl 1 d2))) (t g))
            (if (eq wk 'f) (fxor f (fxshl 1 d1)) f)
@@ -60,7 +60,7 @@
 
 ;; True when r is an allowed GPR destination under amask.
 (def- xa-be-a64-leaf-gw-ok-p (r amask)
-  (and (numberp r) (fx>= r 0) (fx<= r 30) (not (fx= (fxand amask (fxshl 1 r)) 0))))
+  (and (numberp r) (>= r 0) (<= r 30) (not (fx= (fxand amask (fxshl 1 r)) 0))))
 
 ;; True when base register r of a memory form is an allowed, defined GPR (never sp / x29 / xzr).
 (def- xa-be-a64-leaf-base-ok-p (r s amask)
@@ -102,7 +102,8 @@
       ((madd msub) (xa-be-a64-leaf-xfer ins s 5 '(2 3 4) nil t 'g nil 0 amask))
       ((add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
          orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr)
-       (xa-be-a64-leaf-xfer ins s 5 '(2 3) nil t 'g nil 0 amask))
+       (if (and (numberp (nth 4 ins)) (>= (nth 4 ins) 0) (<= (nth 4 ins) 63))
+         (xa-be-a64-leaf-xfer ins s 5 '(2 3) nil t 'g nil 0 amask) 'fail))
       ((adds-r subs-r) (xa-be-a64-leaf-xfer ins s 4 '(2 3) nil t 'g nil 15 amask))
       ((adds-i subs-i adds-i12 subs-i12) (xa-be-a64-leaf-xfer ins s 4 '(2) nil nil 'g nil 15 amask))
       ((cmp-i cmn-i cmp-i12 cmn-i12) (xa-be-a64-leaf-xfer ins s 3 '(1) nil nil nil nil 15 amask))
@@ -123,7 +124,7 @@
       ((fmov-dx scvtf-dx) (xa-be-a64-leaf-xfer ins s 3 '(2) nil t 'f nil 0 amask))
       ((fmov-xd fcvtzs-xd) (xa-be-a64-leaf-xfer ins s 3 nil '(2) nil 'g nil 0 amask))
       ((v-movi0) (xa-be-a64-leaf-xfer ins s 2 nil nil nil 'f nil 0 amask))
-      ((fmov-di) (if (and (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 255))
+      ((fmov-di) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
                    (xa-be-a64-leaf-xfer ins s 3 nil nil nil 'f nil 0 amask) 'fail))
       ((fcmp-d) (xa-be-a64-leaf-xfer ins s 3 nil '(1 2) nil nil nil 15 amask))
       ((fcsel-d) (xa-be-a64-leaf-xfer ins s 5 nil '(2 3) nil 'f 4 0 amask))
@@ -140,7 +141,7 @@
 (def- xa-be-a64-leaf-fp-xfer (ins s amask mo)
   (let ((op (car ins)))
     (cond
-      ((not (and (vecp mo) (fx= (xa-list-len ins) 4) (numberp (nth 3 ins))
+      ((not (and (vecp mo) (fx= (xa-list-len ins) 4) (xa-be-x64-leaf-i32-p (nth 3 ins))
                  (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 31))))
        'none)
       ((equal (nth 2 ins) 31)
@@ -256,13 +257,13 @@
 
 ;; True when off is an aligned scaled unsigned imm12 byte offset for an access of sz bytes.
 (def xa-be-a64-leaf-scaled-ok-p (off sz)
-  (and (numberp off) (fx> sz 0) (fx>= off 0) (fx= (fxmod off sz) 0) (fx<= off (fx* 4095 sz))))
+  (and (numberp off) (fx> sz 0) (>= off 0) (<= off (fx* 4095 sz)) (fx= (fxmod off sz) 0)))
 
 ;; True when off fits the unscaled simm9 range [-256, 255].
-(def- xa-be-a64-leaf-simm9-p (off) (and (numberp off) (fx>= off -256) (fx<= off 255)))
+(def- xa-be-a64-leaf-simm9-p (off) (and (numberp off) (>= off -256) (<= off 255)))
 
 ;; True when k fits a pair simm7 (scaled by 8): [-64, 63].
-(def- xa-be-a64-leaf-imm7-p (k) (and (numberp k) (fx>= k -64) (fx<= k 63)))
+(def- xa-be-a64-leaf-imm7-p (k) (and (numberp k) (>= k -64) (<= k 63)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 3. Dataflow walk with the bailout label as an exit, emission, tier
@@ -545,8 +546,8 @@
          (xa-be-a64-leaf-bm-word (if (eq op 'orr-bm) 1 0) (nth 3 ins) (nth 4 ins)))
         (t nil)))))
 (def- xa-be-a64-leaf-hw-ok-p (ins)
-  (and (fx= (xa-list-len ins) 4) (numberp (nth 2 ins)) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 65535)
-       (numberp (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 3)))
+  (and (fx= (xa-list-len ins) 4) (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 65535)
+       (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 3)))
 (def- xa-be-a64-leaf-movk-apply (ks v)
   (if (null ks)
     v
@@ -556,7 +557,7 @@
 
 ;; Decoded 64-bit AArch64 logical immediate (DecodeBitMasks with sf = 1) of fields n, immr, imms, or nil when reserved.
 (def xa-be-a64-leaf-bm-word (n immr imms)
-  (if (not (and (numberp immr) (numberp imms) (fx>= immr 0) (fx<= immr 63) (fx>= imms 0) (fx<= imms 63)))
+  (if (not (and (numberp immr) (numberp imms) (>= immr 0) (<= immr 63) (>= imms 0) (<= imms 63)))
     nil
     (let ((len (xa-be-a64-leaf-hibit (fxor (fxshl n 6) (fxxor imms 63)) 6)))
       (if (fx< len 1)

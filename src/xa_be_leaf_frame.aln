@@ -467,7 +467,7 @@
 
 ;; Bit of GPR r when allowed by rmask, else -1.
 (def- xa-be-x64-leaf-rbit (r rmask)
-  (if (and (numberp r) (fx>= r 0) (fx<= r 15) (not (fx= (fxand rmask (fxshl 1 r)) 0))) (fxshl 1 r) -1))
+  (if (and (numberp r) (>= r 0) (<= r 15) (not (fx= (fxand rmask (fxshl 1 r)) 0))) (fxshl 1 r) -1))
 
 ;; OR of the bits of the GPR operands of ins at positions ps (all allowed), or -1.
 (def- xa-be-x64-leaf-rbits (ins ps rmask acc)
@@ -481,7 +481,7 @@
   (or (null ps) (and (xa-be-x64-leaf-xmm-ok-p (nth (car ps) ins) win64-p) (xa-be-x64-leaf-xmms-ok-p ins (cdr ps) win64-p))))
 
 ;; True when x is an int32 displacement or immediate.
-(def xa-be-x64-leaf-i32-p (x) (and (numberp x) (not (f64p x)) (fx>= x -2147483648) (fx<= x 2147483647)))
+(def xa-be-x64-leaf-i32-p (x) (and (numberp x) (>= x -2147483648) (<= x 2147483647)))
 
 ;; Displacement of an indexed SIB form (optional 5th field, default 0).
 (def- xa-be-x64-leaf-idx-disp (ins) (if (fx> (xa-list-len ins) 4) (nth 4 ins) 0))
@@ -539,7 +539,10 @@
          ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 189 139 163 263 279 280 281 282 283 284 288) (xa-be-x64-leaf-rbits ins '(1 2) rmask 0))
          ((4 10 11 12 13 31 32 33 34 35 36 61 62 137 183 138 207 141 266 285 286) (xa-be-x64-leaf-rbits ins '(1) rmask 0))
          ((57 58 67 63 64 65 66) (xa-be-x64-leaf-rbits ins '(1) rmask 7))
-         ((148 287) (xa-be-x64-leaf-rbits ins '(1 2 3) rmask 0))
+         ((148 287)
+          (let ((s (nth 4 ins)))
+            (if (and (numberp s) (>= s 0) (<= s 3) (xa-be-x64-leaf-i32-p (nth 5 ins)))
+              (xa-be-x64-leaf-rbits ins '(1 2 3) rmask 0) -1)))
          ((76) (xa-be-x64-leaf-rbits ins '(2 3) rmask 0))
          ((140) (xa-be-x64-leaf-rbits ins '(2) rmask 0))
          ((145) (if (or (equal (nth 1 ins) 8) (equal (nth 1 ins) 16) (equal (nth 1 ins) 32)) (xa-be-x64-leaf-rbits ins '(2 3) rmask 0) -1))
@@ -548,7 +551,7 @@
          ((80 93) (if (xa-be-x64-leaf-xmms-ok-p ins '(2) win64-p) (xa-be-x64-leaf-rbits ins '(1) rmask 0) -1))
          ((83 86 87 88 89 90 91 94 152 164 165 166 168 184 185 195 116 117) (if (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) 0 -1))
          ((113 129 174 250 252 273 387) (if (xa-be-x64-leaf-xmms-ok-p ins '(1 2 3) win64-p) 0 -1))
-         ((274 275) (if (and (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) (numberp (nth 3 ins))) 0 -1))
+         ((274 275) (if (and (xa-be-x64-leaf-xmms-ok-p ins '(1 2) win64-p) (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255)) 0 -1))
          (else (if mem-p (xa-be-x64-leaf-mir-mem-regs ins op rmask win64-p mem-p) -1)))))))
 
 ;; True when ins is a private RA spill or reload in the clone's own frame: `mov r, [rbp+off]` (2), `mov [rbp+off], r`
@@ -558,7 +561,7 @@
   (and (vecp mo) (pairp ins)
        (let* ((op (car ins)) (base (cond ((xa-be-x64-leaf-in-p op '(2 95)) (nth 2 ins)) ((xa-be-x64-leaf-in-p op '(3 96 142)) (nth 1 ins)) (t -1)))
               (off (cond ((xa-be-x64-leaf-in-p op '(2 95)) (nth 3 ins)) ((xa-be-x64-leaf-in-p op '(3 96 142)) (nth 2 ins)) (t nil))))
-         (and (equal base 5) (numberp off) (fx< off 0) (fx= (fxand off 7) 0) (fx>= off (vec-ref mo 1)) (fx<= (fx+ off 8) (vec-ref mo 2))))))
+         (and (equal base 5) (xa-be-x64-leaf-i32-p off) (fx< off 0) (fx= (fxand off 7) 0) (fx>= off (vec-ref mo 1)) (fx<= (fx+ off 8) (vec-ref mo 2))))))
 
 ;; True when ins is a read-only Wave 4A-3 caller-stack load `[rbp + 16 + slot]` matching an entry of `stk-desc`
 ;; carried in slot 3 of mode mo (never a store; pair adjacency and exact home/bounds are checked by
@@ -567,7 +570,7 @@
   (and (vecp mo) (fx> (vec-len mo) 3) (pairp (vec-ref mo 3)) (pairp ins)
        (let* ((op (car ins)) (base (if (xa-be-x64-leaf-in-p op '(2 38 95 135)) (nth 2 ins) -1))
               (disp (if (equal base 5) (nth 3 ins) -1))
-              (e (if (and (numberp disp) (fx>= disp 16)) (xa-be-leaf-stk-entry (vec-ref mo 3) disp) nil)))
+              (e (if (and (xa-be-x64-leaf-i32-p disp) (fx>= disp 16)) (xa-be-leaf-stk-entry (vec-ref mo 3) disp) nil)))
          (and (not (null e)) (not (eq (nth 3 e) 'dead))
               (let ((tag (nth 1 e)) (home (nth 3 e)))
                 (cond
@@ -603,18 +606,18 @@
          (xa-be-x64-leaf-rbits ins '(1) rmask 0) -1))
       ((196 197)
        (if (and (xa-be-x64-leaf-idx-ok-p (nth 3 ins)) (xa-be-x64-leaf-i32-p (nth 4 ins))
-                (numberp (nth 5 ins)) (fx>= (nth 5 ins) 0) (fx<= (nth 5 ins) 3) (xa-be-x64-leaf-xmms-ok-p ins '(1) win64-p))
+                (numberp (nth 5 ins)) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3) (xa-be-x64-leaf-xmms-ok-p ins '(1) win64-p))
          (xa-be-x64-leaf-rbits ins '(2 3) rmask 0) -1))
       ((210)
        (if (and (xa-be-x64-leaf-idx-ok-p (nth 3 ins)) (xa-be-x64-leaf-i32-p (nth 4 ins))
-                (numberp (nth 5 ins)) (fx>= (nth 5 ins) 0) (fx<= (nth 5 ins) 3)
-                (numberp (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 3)
+                (numberp (nth 5 ins)) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
+                (numberp (nth 6 ins)) (>= (nth 6 ins) 0) (<= (nth 6 ins) 3)
                 (xa-be-x64-leaf-xmms-ok-p ins '(1) win64-p))
          (xa-be-x64-leaf-rbits ins '(2 3) rmask 0) -1))
       ((211)
        (if (and (not ro-only) (xa-be-x64-leaf-idx-ok-p (nth 2 ins)) (xa-be-x64-leaf-i32-p (nth 4 ins))
-                (numberp (nth 5 ins)) (fx>= (nth 5 ins) 0) (fx<= (nth 5 ins) 3)
-                (numberp (nth 6 ins)) (fx>= (nth 6 ins) 0) (fx<= (nth 6 ins) 3)
+                (numberp (nth 5 ins)) (>= (nth 5 ins) 0) (<= (nth 5 ins) 3)
+                (numberp (nth 6 ins)) (>= (nth 6 ins) 0) (<= (nth 6 ins) 3)
                 (xa-be-x64-leaf-xmms-ok-p ins '(3) win64-p))
          (xa-be-x64-leaf-rbits ins '(1 2) rmask 0) -1))
       (else -1))))
@@ -737,13 +740,19 @@
 
 ;; Remap the private negative RA spill slot offsets of a clone body into the descriptor's private spill area.
 (def xa-be-x64-leaf-remap-spills (xs delta acc)
-  (if (null xs) (reverse acc)
-    (let* ((ins (car xs)) (off (xa-be-x64-leaf-rbp-off ins t t)))
-      (xa-be-x64-leaf-remap-spills (cdr xs) delta
-        (cons (if (null off) ins
-                (if (or (equal (car ins) 3) (equal (car ins) 96) (equal (car ins) 142))
-                  (list (car ins) 5 (fx+ off delta) (nth 3 ins))
-                  (list (car ins) (nth 1 ins) 5 (fx+ off delta)))) acc)))))
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs))
+           (off (xa-be-x64-leaf-rbp-off ins t t)))
+      (xa-be-x64-leaf-remap-spills (cdr xs)
+        delta
+        (cons
+          (cond
+            ((null off) ins)
+            ((or (equal (car ins) 3) (equal (car ins) 96) (equal (car ins) 142))
+             (list (car ins) 5 (fx+ off delta) (nth 3 ins)))
+            (t (list (car ins) (nth 1 ins) 5 (fx+ off delta))))
+          acc)))))
 
 ;; Minimum negative `[rbp + off]` spill offset used in xs (0 if none).
 (def xa-be-x64-leaf-min-neg-rbp (xs mn)
@@ -1048,11 +1057,11 @@
     ((or (eq t1 'bad-al) (eq t2 'bad-al)) 'bad-al)
     ((and (xa-be-leaf-prov-tracked-p t1) (xa-be-leaf-prov-tracked-p t2)) 'bad-al)
     ((eq t1 'ro) 'ro)
-    ((eq t2 'ro) (if (fx= sc 1) 'ro 'bad-al))
+    ((eq t2 'ro) (if (= sc 1) 'ro 'bad-al))
     ((and (pairp t1) (eq (car t1) 'al))
      (if (and (pairp t2) (eq (car t2) 'k)) (xa-be-leaf-prov-off t1 (+ disp (* (cdr t2) sc))) 'bad-al))
     ((and (pairp t2) (eq (car t2) 'al))
-     (if (and (fx= sc 1) (pairp t1) (eq (car t1) 'k)) (xa-be-leaf-prov-off t2 (+ disp (cdr t1))) 'bad-al))
+     (if (and (= sc 1) (pairp t1) (eq (car t1) 'k)) (xa-be-leaf-prov-off t2 (+ disp (cdr t1))) 'bad-al))
     (t nil)))
 
 ;; Map update helper deleting key `k` when `v` is nil.
@@ -1131,13 +1140,13 @@
     ((135 136 42 43 120 247 248 114 115 197 261) 4)
     ((2 3 142 44 45 187 188 95 96 196) 8)
     ((127 128) 32)
-    ((210 211) (let ((k (nth 6 ins))) (cond ((fx>= k 4) 64) ((fx>= k 2) 32) (t 16))))
+    ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (< k 0) (> k 7)) 0) ((fx>= k 4) 64) ((fx>= k 2) 32) (t 16))))
     (else 0)))
 (def- xa-be-leaf-x64-sib-sc (ins op)
   (case op
     ((42 43 120) 4)
     ((44 45) 8)
-    ((196 197 210 211) (fxshl 1 (nth 5 ins)))
+    ((196 197 210 211) (let ((s (nth 5 ins))) (if (and (numberp s) (>= s 0) (<= s 3)) (fxshl 1 s) 1)))
     (else 1)))
 
 ;; Shared provenance transfer for spill reloads across x86-64 & AArch64.
@@ -1152,34 +1161,40 @@
   (if (and (not vtr) (xa-be-leaf-prov-idx-ok-p pt tb ti disp sc sz t ffi-p))
     (let* ((al (cond ((and (pairp tb) (eq (car tb) 'al)) tb) ((and (pairp ti) (eq (car ti) 'al)) ti) (t nil)))
            (ot (if (eq al tb) ti tb)))
-      (if (null al) pt
-        (if (and (pairp ot) (eq (car ot) 'k))
-          (let ((lo (+ (nth 1 al) (+ disp (* (cdr ot) (if (eq al tb) sc 1)))))) (xa-be-leaf-prov-clr-spills pt lo (+ lo sz) (map-keys pt)))
-          (xa-be-leaf-prov-clr-spills pt -1048576 0 (map-keys pt))))) 'fail))
+      (cond
+        ((null al) pt)
+        ((and (pairp ot) (eq (car ot) 'k))
+         (let ((lo (+ (nth 1 al) (+ disp (* (cdr ot) (if (eq al tb) sc 1)))))) (xa-be-leaf-prov-clr-spills pt lo (+ lo sz) (map-keys pt))))
+        (t (xa-be-leaf-prov-clr-spills pt -1048576 0 (map-keys pt)))))
+    'fail))
 
 ;; Single-instruction provenance transfer for x86-64 MIR.
 (def xa-be-leaf-prov-step-x64 (ins pt ffi-p al-sz hi)
   (let ((op (if (pairp ins) (car ins) nil))) (cond
-      ((not (numberp op)) pt)
+      ((not (xa-be-x64-leaf-i32-p op)) pt)
       ((fx= op 21) (if (xa-be-leaf-prov-tracked-p (get pt 0)) 'fail pt))
-      ((and (or (fx= op 2) (fx= op 95)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
+      ((and (or (fx= op 2) (fx= op 95)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (< (nth 3 ins) 0))
        (xa-be-leaf-prov-ld-sp pt (nth 1 ins) (get pt (nth 3 ins)) (fx= op 2)))
-      ((and (or (fx= op 3) (fx= op 96) (fx= op 142)) (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0))
+      ((and (or (fx= op 3) (fx= op 96) (fx= op 142)) (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (< (nth 2 ins) 0))
        (xa-be-leaf-prov-set pt (nth 2 ins) (if (fx= op 3) (get pt (nth 3 ins)) nil)))
-      ((and (or (fx= op 2) (fx= op 38) (fx= op 95) (fx= op 135)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 16))
+      ((and (or (fx= op 2) (fx= op 38) (fx= op 95) (fx= op 135)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (>= (nth 3 ins) 16))
        (if (fx= op 95) pt (xa-be-leaf-prov-set pt (nth 1 ins) nil)))
       ((fx= op 4) (xa-be-leaf-prov-set pt (nth 1 ins) (if (and (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))) (cons 'k (nth 2 ins)) nil)))
       ((and (or (fx= op 27) (fx= op 24) (fx= op 163)) (equal (nth 1 ins) (nth 2 ins))) (xa-be-leaf-prov-set pt (nth 1 ins) (cons 'k 0)))
       ((or (fx= op 79) (fx= op 92) (fx= op 259)) (if (xa-be-leaf-prov-tracked-p (get pt (nth 2 ins))) 'fail pt))
       ((fx= op 15) (xa-be-leaf-prov-set pt (nth 1 ins) 'ro))
       ((and (fx= op 14) (equal (nth 2 ins) 5))
-       (let* ((d (nth 3 ins)) (r0 (if (and (numberp d) (fx< d 0)) (fx- hi d) 0)) (rem (if (fx< al-sz r0) al-sz r0)))
+       (let* ((d (nth 3 ins)) (r0 (if (and (xa-be-x64-leaf-i32-p d) (fx< d 0)) (fx- hi d) 0)) (rem (if (fx< al-sz r0) al-sz r0)))
          (if (fx< rem 1) 'fail (xa-be-leaf-prov-set pt (nth 1 ins) (list 'al d rem)))))
       ((fx= op 1) (xa-be-leaf-prov-set pt (nth 1 ins) (get pt (nth 2 ins))))
       ((fx= op 11) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-off (get pt (nth 1 ins)) (nth 2 ins))))
       ((fx= op 14) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-off (get pt (nth 2 ins)) (nth 3 ins))))
       ((fx= op 23) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-comb (get pt (nth 1 ins)) (get pt (nth 2 ins)) 0 1)))
-      ((fx= op 148) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-comb (get pt (nth 2 ins)) (get pt (nth 3 ins)) (nth 5 ins) (fxshl 1 (nth 4 ins)))))
+      ((fx= op 148)
+       (let ((s (nth 4 ins)))
+         (if (and (numberp s) (>= s 0) (<= s 3) (xa-be-x64-leaf-i32-p (nth 5 ins)))
+           (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-comb (get pt (nth 2 ins)) (get pt (nth 3 ins)) (nth 5 ins) (fxshl 1 s)))
+           'fail)))
       (t (case op
          ((2 38 135 143 245 261 95 114 127)
           (if (xa-be-leaf-prov-mem-ok-p pt (get pt (nth 2 ins)) (nth 3 ins) (xa-be-leaf-x64-mem-sz ins op) nil ffi-p)
@@ -1199,32 +1214,38 @@
 
 ;; Single-instruction provenance transfer for AArch64 MIR.
 (def xa-be-leaf-prov-step-a64 (ins pt ffi-p al-sz hi ra-s)
-  (let ((op (if (pairp ins) (car ins) nil))) (cond
+  (let ((op (if (pairp ins) (car ins) nil)))
+    (cond
       ((eq op 'ret) (if (xa-be-leaf-prov-tracked-p (get pt 0)) 'fail pt))
-      ((and (or (eq op 'ldur-x) (eq op 'ldur-d)) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+      ((and (or (eq op 'ldur-x) (eq op 'ldur-d)) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (< (nth 3 ins) 0))
        (xa-be-leaf-prov-ld-sp pt (nth 1 ins) (get pt (nth 3 ins)) (eq op 'ldur-x)))
-      ((and (or (eq op 'stur-x) (eq op 'stur-d)) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+      ((and (or (eq op 'stur-x) (eq op 'stur-d)) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (< (nth 3 ins) 0))
        (xa-be-leaf-prov-set pt (nth 3 ins) (if (eq op 'stur-x) (get pt (nth 1 ins)) nil)))
       ((and (or (eq op 'ldr-x) (eq op 'ldr-d)) (equal (nth 2 ins) 31))
-       (let ((off (if (and (fx> ra-s 256) (numberp (nth 3 ins))) (fx- (nth 3 ins) ra-s) 0)))
+       (let ((off (if (and (fx> ra-s 256) (xa-be-x64-leaf-i32-p (nth 3 ins))) (fx- (nth 3 ins) ra-s) 0)))
          (if (fx>= off 0) 'fail (xa-be-leaf-prov-ld-sp pt (nth 1 ins) (get pt off) (eq op 'ldr-x)))))
       ((and (or (eq op 'str-x) (eq op 'str-d)) (equal (nth 2 ins) 31))
-       (let ((off (if (and (fx> ra-s 256) (numberp (nth 3 ins))) (fx- (nth 3 ins) ra-s) 0)))
+       (let ((off (if (and (fx> ra-s 256) (xa-be-x64-leaf-i32-p (nth 3 ins))) (fx- (nth 3 ins) ra-s) 0)))
          (if (fx>= off 0) 'fail (xa-be-leaf-prov-set pt off (if (eq op 'str-x) (get pt (nth 1 ins)) nil)))))
-      ((and (or (eq op 'ldr-x) (eq op 'ldr-w) (eq op 'ldrsw-x) (eq op 'ldr-b) (eq op 'ldr-d)) (equal (nth 2 ins) 29) (fx>= (nth 3 ins) 16))
+      ((and (or (eq op 'ldr-x) (eq op 'ldr-w) (eq op 'ldrsw-x) (eq op 'ldr-b) (eq op 'ldr-d)) (equal (nth 2 ins) 29) (numberp (nth 3 ins)) (>= (nth 3 ins) 16))
        (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil))
       ((eq op 'movz) (xa-be-leaf-prov-set pt (nth 1 ins) (if (and (numberp (nth 2 ins)) (equal (nth 3 ins) 0)) (cons 'k (nth 2 ins)) nil)))
       ((or (eq op 'fmov-dx) (eq op 'scvtf-dx)) (if (xa-be-leaf-prov-tracked-p (get pt (nth 2 ins))) 'fail pt))
       ((eq op 'adr-lbl-add) (xa-be-leaf-prov-set pt (nth 1 ins) 'ro))
       ((and (eq op 'sub-i) (equal (nth 2 ins) 29))
-       (let* ((d (if (and (numberp (nth 3 ins)) (fx> (nth 3 ins) 0)) (fx- 0 (nth 3 ins)) 0))
+       (let* ((d (if (and (xa-be-x64-leaf-i32-p (nth 3 ins)) (fx> (nth 3 ins) 0)) (fx- 0 (nth 3 ins)) 0))
               (r0 (if (fx< d 0) (fx- hi d) 0)) (rem (if (fx< al-sz r0) al-sz r0)))
          (if (fx< rem 1) 'fail (xa-be-leaf-prov-set pt (nth 1 ins) (list 'al d rem)))))
       ((eq op 'mov-rr) (xa-be-leaf-prov-set pt (nth 1 ins) (get pt (nth 2 ins))))
       ((eq op 'add-i) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-off (get pt (nth 2 ins)) (nth 3 ins))))
       ((eq op 'add-r) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-comb (get pt (nth 2 ins)) (get pt (nth 3 ins)) 0 1)))
-      ((eq op 'add-r-lsl) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-comb (get pt (nth 2 ins)) (get pt (nth 3 ins)) 0 (fxshl 1 (nth 4 ins)))))
-      (t (case op
+      ((eq op 'add-r-lsl)
+       (let ((sh (nth 4 ins)))
+         (if (and (numberp sh) (>= sh 0) (<= sh 63))
+           (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-comb (get pt (nth 2 ins)) (get pt (nth 3 ins)) 0 (xa-be-leaf-iv-pow2 sh)))
+           'fail)))
+      (t
+       (case op
          ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldr-d ldr-s ldur-d ldur-s)
           (if (xa-be-leaf-prov-mem-ok-p pt (get pt (nth 2 ins)) (nth 3 ins) (xa-be-a64-leaf-ldst-size op) nil ffi-p)
             (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil) 'fail))
@@ -1240,10 +1261,14 @@
             (xa-be-leaf-prov-st-idx pt (get pt (nth 2 ins)) (get pt (nth 3 ins)) 0 (if (equal (nth 4 ins) 1) sz 1) sz
               (and (not (or (eq op 'str-rd) (eq op 'str-rs))) (xa-be-leaf-prov-tracked-p (get pt (nth 1 ins)))) ffi-p)))
          ((ldp-off stp-off)
-          (let ((tb (get pt (nth 3 ins))) (bo (fx* 8 (nth 4 ins))))
-            (if (eq op 'stp-off)
-              (xa-be-leaf-prov-st-mem pt tb bo 16 (or (xa-be-leaf-prov-tracked-p (get pt (nth 1 ins))) (xa-be-leaf-prov-tracked-p (get pt (nth 2 ins)))) ffi-p)
-              (if (xa-be-leaf-prov-mem-ok-p pt tb bo 16 nil ffi-p) (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil) 'fail))))
+           (let ((tb (get pt (nth 3 ins)))
+                 (bo (fx* 8 (nth 4 ins))))
+             (cond
+               ((eq op 'stp-off)
+                (xa-be-leaf-prov-st-mem pt tb bo 16 (or (xa-be-leaf-prov-tracked-p (get pt (nth 1 ins))) (xa-be-leaf-prov-tracked-p (get pt (nth 2 ins)))) ffi-p))
+               ((xa-be-leaf-prov-mem-ok-p pt tb bo 16 nil ffi-p)
+                (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil))
+               (t 'fail))))
          (else (xa-be-leaf-prov-kill pt ins "aarch64")))))))
 
 ;; Worklist CFG fixpoint walk returning converged provenance map `pc -> pt`, or `'fail` on any provenance violation.
@@ -1291,7 +1316,7 @@
     (and (numberp op)
          (case op
            ((105 113 127 128 129 164 165 166 174 250 252 259 273 274 275 387) t)
-           ((210 211) (and (numberp (nth 6 ins)) (fx>= (nth 6 ins) 2)))
+           ((210 211) (and (numberp (nth 6 ins)) (>= (nth 6 ins) 2) (<= (nth 6 ins) 7)))
            (else nil)))))
 ;; Fast scan: true when `xs` contains any VEX/AVX2 instruction.
 (def- xa-be-x64-leaf-has-avx2-p (xs)
@@ -2251,10 +2276,12 @@
     (xa-be-leaf-v32-ucnt-is is (fx+ i 1) n (xa-be-leaf-v32-ucnt-ops (xa-air-inst-args (vec-ref is i)) m))))
 ;; Count SSA variable uses across all instructions and terminator operands/refs of one block `blk` into `m`.
 (def- xa-be-leaf-v32-ucnt-blk (blk m)
-  (let* ((is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-         (m1 (xa-be-leaf-v32-ucnt-is is 0 (vec-len is) m))
-         (m2 (xa-be-leaf-v32-ucnt-ops (xa-air-term-args tm) m1)))
-    (xa-be-leaf-v32-ucnt-brefs (xa-be-leaf-iv-term-refs tm) m2)))
+  (let* ((is (xa-air-blk-insts blk))
+         (tm (xa-air-blk-term blk)))
+    (->> m
+      (xa-be-leaf-v32-ucnt-is is 0 (vec-len is))
+      (xa-be-leaf-v32-ucnt-ops (xa-air-term-args tm))
+      (xa-be-leaf-v32-ucnt-brefs (xa-be-leaf-iv-term-refs tm)))))
 ;; Count global SSA variable uses across blocks `bs[b..nb)` in O(I + E) into `m`.
 (def- xa-be-leaf-v32-ucnt-blks ((bs vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m (xa-be-leaf-v32-ucnt-blks bs (fx+ b 1) nb (xa-be-leaf-v32-ucnt-blk (vec-ref bs b) m))))
@@ -2316,17 +2343,22 @@
             (t (xa-be-leaf-v32-find-st bis (fx+ i 1) n hit))))))
 ;; Verify every instruction in `bis[i..n)` is either `st-idx` or accounted for in `used`.
 (def- xa-be-leaf-v32-all-used-p ((bis vec) (i i64) (n i64) (st-idx i64) used)
-  (if (fx>= i n) t
-    (if (fx= i st-idx) (xa-be-leaf-v32-all-used-p bis (fx+ i 1) n st-idx used)
-      (let* ((ins (vec-ref bis i)) (ds (xa-air-inst-dsts ins)))
-        (if (and (pairp ds) (null (cdr ds)) (has used (xa-air-v-dst-name (car ds))))
-          (xa-be-leaf-v32-all-used-p bis (fx+ i 1) n st-idx used) nil)))))
+  (cond
+    ((fx>= i n) t)
+    ((fx= i st-idx) (xa-be-leaf-v32-all-used-p bis (fx+ i 1) n st-idx used))
+    (t
+     (let* ((ins (vec-ref bis i)) (ds (xa-air-inst-dsts ins)))
+       (if (and (pairp ds) (null (cdr ds)) (has used (xa-air-v-dst-name (car ds))))
+         (xa-be-leaf-v32-all-used-p bis (fx+ i 1) n st-idx used) nil)))))
 ;; Match the `i32` elementwise foreign-pointer (`p2i`) store + 2 load streams inside `bis` (`bdefs`), checking both
 ;; `(idx = qnm, sc = 1)` and `(idx = inm, sc = 4)`. Returns `(list dst vbop s0 s1)` or nil.
 (def- xa-be-leaf-v32-match-body (bis nbi bdefs p2i inm qnm inxt qnxt extra-used)
   (let ((stp (xa-be-leaf-v32-find-st bis 0 nbi nil)))
-    (if (not (pairp stp)) nil
-      (let* ((st-idx (car stp)) (st-ins (cdr stp)) (sa (xa-air-inst-args st-ins))
+    (if (not (pairp stp))
+      nil
+      (let* ((st-idx (car stp))
+             (st-ins (cdr stp))
+             (sa (xa-air-inst-args st-ins))
              (ok-sa (and (fx= (xa-list-len sa) 6)
                          (eq (xa-air-v-op-tag (nth 0 sa)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 sa))) "i32")
                          (eq (xa-air-v-op-tag (nth 1 sa)) 'var) (not (has bdefs (xa-air-v-op-arg1 (nth 1 sa))))
@@ -2338,10 +2370,12 @@
              (idx (if ok-sa (xa-air-v-op-arg1 (nth 2 sa)) nil))
              (sc (if ok-sa (xa-air-v-op-arg1 (nth 3 sa)) 0))
              (idx-ok (if qnm (and (equal idx qnm) (= sc 1)) (and (equal idx inm) (= sc 4)))))
-        (if (not (and ok-sa idx-ok)) nil
+        (if (not (and ok-sa idx-ok))
+          nil
           (let* ((dst (xa-air-v-op-arg1 (nth 1 sa)))
                  (u0 (let ((m0 (put extra-used inxt t))) (if qnxt (put m0 qnxt t) m0)))
-                 (sv0 (xa-air-v-op-arg1 (nth 5 sa))) (si0 (get bdefs sv0))
+                 (sv0 (xa-air-v-op-arg1 (nth 5 sa)))
+                 (si0 (get bdefs sv0))
                  (tr-p (and si0 (equal (xa-air-opt-licm-opstr (xa-air-inst-op si0)) "l.trunc")
                             (fx= (xa-list-len (xa-air-inst-args si0)) 2)
                             (eq (xa-air-v-op-tag (nth 0 (xa-air-inst-args si0))) 'imm-type)
@@ -2349,11 +2383,18 @@
                             (eq (xa-air-v-op-tag (nth 1 (xa-air-inst-args si0))) 'var)))
                  (u1 (if tr-p (put u0 sv0 t) u0))
                  (cv (if tr-p (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args si0))) sv0))
-                 (ci2 (get bdefs cv)) (bop (if ci2 (xa-air-opt-licm-opstr (xa-air-inst-op ci2)) ""))
+                 (ci2 (get bdefs cv))
+                 (bop (if ci2 (xa-air-opt-licm-opstr (xa-air-inst-op ci2)) ""))
                  (cty (if ci2 (str (xa-air-v-param-type (car (xa-air-inst-dsts ci2)))) ""))
-                 (vbop (if (not (or (equal cty "i32") (equal cty "i64"))) nil
-                         (cond ((equal bop "l.add") "v.add") ((equal bop "l.sub") "v.sub")
-                               ((equal bop "l.and") "v.and") ((equal bop "l.or") "v.or") ((equal bop "l.xor") "v.xor") (t nil))))
+                 (vbop
+                   (cond
+                     ((not (or (equal cty "i32") (equal cty "i64"))) nil)
+                     ((equal bop "l.add") "v.add")
+                     ((equal bop "l.sub") "v.sub")
+                     ((equal bop "l.and") "v.and")
+                     ((equal bop "l.or") "v.or")
+                     ((equal bop "l.xor") "v.xor")
+                     (t nil)))
                  (s0 (if (and vbop (fx= (xa-list-len (xa-air-inst-args ci2)) 2))
                        (xa-be-leaf-v32-match-src (nth 0 (xa-air-inst-args ci2)) bdefs p2i idx sc (put u1 cv t)) nil))
                  (s1 (if s0 (xa-be-leaf-v32-match-src (nth 1 (xa-air-inst-args ci2)) bdefs p2i idx sc (nth 3 s0)) nil)))
@@ -2496,11 +2537,16 @@
                  (cond ((fx= ii 2) vi) ((fx= ni 2) vn) (t vq))))))
 ;; True when every non-latch incoming edge to `hn` passes `(imm-i 0)` at slot `k` (enables 0-start preheader fold).
 (def- xa-be-leaf-v32-zero-in-p ((bs vec) (b i64) (nb i64) hn bn (k i64))
-  (if (fx>= b nb) t
-    (let* ((blk (vec-ref bs b)) (nm (xa-air-blk-name blk)))
-      (if (or (equal nm bn) (equal nm hn)) (xa-be-leaf-v32-zero-in-p bs (fx+ b 1) nb hn bn k)
-        (if (xa-be-leaf-v32-trefs-z0 (xa-be-leaf-iv-term-refs (xa-air-blk-term blk)) hn k)
-          (xa-be-leaf-v32-zero-in-p bs (fx+ b 1) nb hn bn k) nil)))))
+  (if (fx>= b nb)
+    t
+    (let* ((blk (vec-ref bs b))
+           (nm (xa-air-blk-name blk)))
+      (cond
+        ((or (equal nm bn) (equal nm hn))
+         (xa-be-leaf-v32-zero-in-p bs (fx+ b 1) nb hn bn k))
+        ((xa-be-leaf-v32-trefs-z0 (xa-be-leaf-iv-term-refs (xa-air-blk-term blk)) hn k)
+         (xa-be-leaf-v32-zero-in-p bs (fx+ b 1) nb hn bn k))
+        (t nil)))))
 ;; True when every terminator reference in `rs` targeting `hn` passes `(imm-i 0)` at slot `k`.
 (def- xa-be-leaf-v32-trefs-z0 (rs hn k)
   (cond ((null rs) t)
