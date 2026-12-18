@@ -49,14 +49,17 @@
 (def- opt-map ((m any) (k any) (fb any)) -> any
   (if (and (mapp m) (has m k)) (get m k) fb))
 
-(def- is-int-val ((v any)) -> bool
-  (and (numberp v) (not (f64p v)) (>= v -1000000000000000000) (<= v 1000000000000000000)))
+;; Returns t iff x is a finite IEEE-754 f64 (neither NaN nor +/-Inf).
+(def- f64-finite-p ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0)))
 
-(def- is-num-val ((v any)) -> bool
-  (cond
-    ((f64p v) (and (f64> v -1000000000000000.0) (f64< v 1000000000000000.0)))
-    ((numberp v) (and (>= v -1000000000) (<= v 1000000000)))
-    (t nil)))
+;; Returns t iff v is an exact in-range fixnum (rejects BigInt and floats).
+(def- is-int-val (v) -> bool
+  (fixnump v))
+
+;; Returns t iff v is a fixnum or finite f64 JSON number.
+(def- is-num-val (v) -> bool
+  (or (fixnump v) (and (f64p v) (f64-finite-p v))))
 
 (def- is-json-bool ((v any)) -> bool
   (or (j/json-true-p v) (j/json-false-p v)))
@@ -480,6 +483,7 @@
 
 (def- validate-chat-msgs ((msgs any) (i i64) (n i64) (bytes-acc i64) (acc (list any))) -> (pair sym any)
   (cond
+    ((fx> n 4096) (cons 'err "chat messages exceed 4096 message limit"))
     ((fx> bytes-acc 524288) (cons 'err "chat messages exceed 512 KiB limit"))
     ((fx>= i n) (cons 'ok (reverse acc)))
     (t
@@ -491,7 +495,7 @@
            (if (or (not (stringp role)) (not (stringp content)))
              (cons 'err "each message must have string role and string content")
              (validate-chat-msgs msgs (fx+ i 1) n
-               (fx+ bytes-acc (fx+ (len role) (len content)))
+               (fx+ bytes-acc (fx+ 16 (fx+ (len role) (len content))))
                (cons m acc)))))))))
 
 (def- json-non-null-p ((v any)) -> bool
@@ -553,7 +557,7 @@
                (cons 'err "unsupported parameter: presence_penalty"))
               ((or (f64> (json-num->f64 fp-raw 0.0) 0.0001) (f64< (json-num->f64 fp-raw 0.0) -0.0001))
                (cons 'err "unsupported parameter: frequency_penalty"))
-              ((and (json-non-null-p lb-val) (mapp lb-val) (fx> (len (map-keys lb-val)) 0))
+              ((and (json-non-null-p lb-val) (or (not (mapp lb-val)) (fx> (len lb-val) 0)))
                (cons 'err "unsupported parameter: logit_bias"))
               ((not (is-num-val temp-raw))
                (cons 'err "invalid parameter: temperature must be numeric"))
@@ -580,7 +584,8 @@
                         (cons 'err "invalid parameter: top_k must be integer in [0, 2000000]"))
                        ((not (is-int-val sd-raw))
                         (cons 'err "invalid parameter: seed must be 64-bit integer"))
-                       ((or (f64< temp 0.0) (f64> temp 100.0) (f64< top-p 0.001) (f64> top-p 1.0))
+                       ((or (not (f64-finite-p temp)) (f64< temp 0.0) (f64> temp 100.0)
+                            (not (f64-finite-p top-p)) (f64< top-p 0.001) (f64> top-p 1.0))
                         (cons 'err "invalid temperature (must be in [0, 100]) or top_p (must be in [0.001, 1])"))
                        (t
                         (let ((ids-r
@@ -615,8 +620,8 @@
                                 (cons 'err (cat "prompt_tokens (" (str plen) ") + max_tokens (" (str mt-raw) ") exceeds max_model_len (" (str max-ctx) ")"))
                                 (cons 'ok (map 'is-chat is-chat 'ids ids 'plen plen 'model mname
                                                'max-tokens mt-raw
-                                               'temp-milli (f64->int (f64* temp 1000.0))
-                                               'top-p-milli (f64->int (f64* top-p 1000.0))
+                                               'temp-milli (f64->int (f64+ (f64* temp 1000.0) 0.5))
+                                               'top-p-milli (f64->int (f64+ (f64* top-p 1000.0) 0.5))
                                                'top-k tk-raw 'seed sd-raw 'stream stream
                                                'ignore-eos ignore-eos 'stops (cdr stops-r))))))))))))))))))))
 
@@ -1029,12 +1034,11 @@
                 (cons nil (cdr pr)))
               (cons nil st2))
             (let ((rc (c-as-launch eng slot)))
-              ;; Transactional error handling: CUDA drained stream before returning rc != 0.
-              ;; Use st2 (preserving any Radix evictions already applied, NEVER restoring stale cache metadata!),
-              ;; fail affected rows cleanly, and sweep freed resources.
+              ;; Transactional error handling: on validation error (-1..-11), previous slot may still
+              ;; be executing on GPU, so sweep strictly up to completed-step (never last-launched-step!).
               (if (fx!= rc 0)
                 (let* ((st-f (fail-step-rows! st2 full-snap (get st2 'last-launched-step)))
-                       (cs (get st-f 'last-launched-step))
+                       (cs (get st-f 'completed-step))
                        (st-s (sweep-retired-slots (put st-f 'radix (radix-sweep-retired (get st-f 'radix) cs)) cs)))
                   (cons nil (put st-s 'preempt-cooldown nil)))
                 (let* ((omap (build-prev-out-map full-snap (map)))
@@ -1072,20 +1076,28 @@
                            (nd (len (get req-pre 'pending-deltas)))
                            (fr (flush-req-deltas! eng slot req-pre)))
                       (if (not (car fr))
-                        (schedule-decodes! st eng slot (cdr rids) cap drem prev-snap out-cnt snap-acc)
+                        (let ((st-keep (put st1 'running (put (get st1 'running) rid req-pre))))
+                          (schedule-decodes! st-keep eng slot (cdr rids) cap drem prev-snap out-cnt snap-acc))
                         (let* ((req1 (cdr fr))
                                (ss (get req1 'seq-slot))
                                (last-tok (if (fx>= prev-idx 0) 0 (get req1 'last-tok)))
-                               (tidx (c-as-tok eng slot last-tok pos ss prev-idx)))
-                          (c-as-dec eng slot ss (fx+ pos 1))
-                          (c-as-logits eng slot tidx (get req1 'temp-milli) (get req1 'top-p-milli)
-                                       (get req1 'top-k) (get req1 'seed) pos)
-                          (let* ((req2 (put (put req1 'exec-pos (fx+ pos 1)) 'spec-in-flight (fx>= prev-idx 0)))
-                                 (st2 (put st1 'running (put (get st1 'running) rid req2)))
-                                 (srow (map 'rid rid 'gen (get req2 'gen) 'out-idx out-cnt
-                                            'is-decode t 'is-final-prefill nil 'pos pos)))
-                            (schedule-decodes! st2 eng slot (cdr rids) cap (fx- drem nd) prev-snap
-                                               (fx+ out-cnt 1) (cons srow snap-acc))))))))))))))))
+                               (tidx (c-as-tok eng slot last-tok pos ss prev-idx))
+                               (drc (if (fx>= tidx 0) (c-as-dec eng slot ss (fx+ pos 1)) -1))
+                               (lrc (if (fx= drc 0)
+                                      (c-as-logits eng slot tidx (get req1 'temp-milli) (get req1 'top-p-milli)
+                                                   (get req1 'top-k) (get req1 'seed) pos)
+                                      -1)))
+                          (if (fx!= lrc 0)
+                            (let* ((st2 (put st1 'running (put (get st1 'running) rid req1)))
+                                   (srow (map 'rid rid 'gen (get req1 'gen) 'out-idx -1
+                                              'is-decode t 'is-final-prefill nil 'pos pos)))
+                              (list st2 (fx+ out-cnt 1) 0 (reverse (cons srow snap-acc))))
+                            (let* ((req2 (put (put req1 'exec-pos (fx+ pos 1)) 'spec-in-flight (fx>= prev-idx 0)))
+                                   (st2 (put st1 'running (put (get st1 'running) rid req2)))
+                                   (srow (map 'rid rid 'gen (get req2 'gen) 'out-idx out-cnt
+                                              'is-decode t 'is-final-prefill nil 'pos pos)))
+                              (schedule-decodes! st2 eng slot (cdr rids) cap (fx- drem nd) prev-snap
+                                                 (fx+ out-cnt 1) (cons srow snap-acc)))))))))))))))))
 
 (def- schedule-prefills! ((st any) (eng i64) (slot i64) (rids (list i64)) (rem i64) (drem i64)
                           (out-cnt i64) (tok-cnt i64) (snap-acc (list any))) -> any (!io !ffi)
@@ -1115,41 +1127,52 @@
                        (nd (len (get req-pre 'pending-deltas)))
                        (fr (flush-req-deltas! eng slot req-pre)))
                   (if (not (car fr))
-                    (schedule-prefills! st eng slot (cdr rids) rem drem out-cnt tok-cnt snap-acc)
+                    (let ((st-keep (put st1 'running (put (get st1 'running) rid req-pre))))
+                      (schedule-prefills! st-keep eng slot (cdr rids) rem drem out-cnt tok-cnt snap-acc))
                     (let* ((req1 (cdr fr))
                            (ss (get req1 'seq-slot))
                            (all-toks (get req1 'all-toks))
                            (tok-off (emit-prefill-tokens! eng slot all-toks ppos end-pos ss))
-                           (is-final (fx>= end-pos plen)))
-                      (c-as-prefill eng slot ss tok-off chunk end-pos)
-                      (let* ((my-out (if is-final out-cnt -1))
-                             (_ (if is-final
-                                  (c-as-logits eng slot (fx+ tok-off (fx- chunk 1))
-                                               (get req1 'temp-milli) (get req1 'top-p-milli)
-                                               (get req1 'top-k) (get req1 'seed) (fx- end-pos 1))
-                                  0))
-                             (req2 (put (put (put req1 'prefill-pos end-pos)
-                                             'exec-pos end-pos)
-                                        'state (if is-final 'decode 'prefill)))
-                             (st2 (put st1 'running (put (get st1 'running) rid req2)))
-                             (srow (map 'rid rid 'gen (get req2 'gen) 'out-idx my-out
-                                        'is-decode nil 'is-final-prefill is-final 'pos (fx- end-pos 1))))
-                        (schedule-prefills! st2 eng slot (cdr rids) (fx- rem chunk) (fx- drem nd)
-                                            (if is-final (fx+ out-cnt 1) out-cnt)
-                                            (fx+ tok-cnt chunk)
-                                            (cons srow snap-acc))))))))))))))
+                           (is-final (fx>= end-pos plen))
+                           (prc (if (fx>= tok-off 0) (c-as-prefill eng slot ss tok-off chunk end-pos) -1))
+                           (lrc
+                             (cond
+                               ((fx!= prc 0) -1)
+                               (is-final
+                                (c-as-logits eng slot (fx+ tok-off (fx- chunk 1))
+                                             (get req1 'temp-milli) (get req1 'top-p-milli)
+                                             (get req1 'top-k) (get req1 'seed) (fx- end-pos 1)))
+                               (t 0))))
+                      (if (fx!= lrc 0)
+                        (let* ((st2 (put st1 'running (put (get st1 'running) rid req1)))
+                               (srow (map 'rid rid 'gen (get req1 'gen) 'out-idx -1
+                                          'is-decode nil 'is-final-prefill is-final 'pos (fx- end-pos 1))))
+                          (list st2 out-cnt (fx+ tok-cnt chunk) (reverse (cons srow snap-acc))))
+                        (let* ((my-out (if is-final out-cnt -1))
+                               (req2 (put (put (put req1 'prefill-pos end-pos)
+                                               'exec-pos end-pos)
+                                          'state (if is-final 'decode 'prefill)))
+                               (st2 (put st1 'running (put (get st1 'running) rid req2)))
+                               (srow (map 'rid rid 'gen (get req2 'gen) 'out-idx my-out
+                                          'is-decode nil 'is-final-prefill is-final 'pos (fx- end-pos 1))))
+                          (schedule-prefills! st2 eng slot (cdr rids) (fx- rem chunk) (fx- drem nd)
+                                              (if is-final (fx+ out-cnt 1) out-cnt)
+                                              (fx+ tok-cnt chunk)
+                                              (cons srow snap-acc)))))))))))))))
 
 (def- emit-prefill-tokens! ((eng i64) (slot i64) (toks any) (start i64) (end i64) (ss i64)) -> i64 (!io !ffi)
   (let ((first-idx (c-as-tok eng slot (pvec-ref toks start) start ss -1)))
-    (emit-prefill-toks-go! eng slot toks (fx+ start 1) end ss)
-    first-idx))
+    (cond
+      ((fx< first-idx 0) -1)
+      ((emit-prefill-toks-go! eng slot toks (fx+ start 1) end ss) first-idx)
+      (t -1))))
 
-(def- emit-prefill-toks-go! ((eng i64) (slot i64) (toks any) (i i64) (end i64) (ss i64)) -> i64 (!io !ffi)
-  (if (fx>= i end)
-    0
-    (progn
-      (c-as-tok eng slot (pvec-ref toks i) i ss -1)
-      (emit-prefill-toks-go! eng slot toks (fx+ i 1) end ss))))
+;; Tail-recursively appends remaining prefill tokens, stopping immediately on FFI rejection.
+(def- emit-prefill-toks-go! ((eng i64) (slot i64) toks (i i64) (end i64) (ss i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= i end) t)
+    ((fx< (c-as-tok eng slot (pvec-ref toks i) i ss -1) 0) nil)
+    (t (emit-prefill-toks-go! eng slot toks (fx+ i 1) end ss))))
 
 ;; ============================================================================
 ;; Harvest Completed Step via Immutable StepSnapshot (Checked Wait + Stop Trim!)
@@ -1370,7 +1393,7 @@
                    (st2 (put (put st1 'running (del (get st1 'running) rid))
                              'run-order (remove-id (get st1 'run-order) rid))))
               ;; If no GPU steps are in flight, sweep retired pages/slots immediately!
-              (if (fx= (len (map-keys (get st2 'snaps))) 0)
+              (if (fx= (len (get st2 'snaps)) 0)
                 (let ((cs (get st2 'completed-step)))
                   (sweep-retired-slots (put st2 'radix (radix-sweep-retired (get st2 'radix) cs)) cs))
                 st2)))
@@ -1379,16 +1402,18 @@
            (t (put st 'waiting (q-cancel-id (get st 'waiting) rid))))))
       ((eq tag 'health)
        (let ((reply (car (cdr msg)))
+             (rtag (car (cdr (cdr msg))))
              (wq-sz (q-size (get st 'waiting)))
              (pk-sz (get st 'parked-cnt)))
-         (send reply (list 'health-ok (get st 'model-id) (len (get st 'run-order))
+         (send reply (list 'health-ok rtag (get st 'model-id) (len (get st 'run-order))
                            (fx+ wq-sz pk-sz) wq-sz pk-sz
-                           (len (map-keys (get st 'cold-leaders)))
+                           (len (get st 'cold-leaders))
                            (get st 'cold-overflow-defers)
                            (get st 'cold-bypass-admits)))
          st))
       ((eq tag 'metrics)
        (let* ((reply (car (cdr msg)))
+              (rtag (car (cdr (cdr msg))))
               (rx (get st 'radix))
               (m (map 'total-reqs (get st 'total-reqs)
                       'total-gen (get st 'total-gen-toks)
@@ -1403,7 +1428,7 @@
                       'evictions (get rx 'evictions)
                       'preemptions (get st 'preemptions)
                       'gpu-mem (c-as-gpu-mem (get st 'eng)))))
-         (send reply (list 'metrics-ok m))
+         (send reply (list 'metrics-ok rtag m))
          st))
       ((eq tag 'stop)
        (put st 'stop-flag t))
@@ -1412,7 +1437,7 @@
 (def- engine-loop ((st any)) -> i64 (!io !ffi !actors)
   (if (get st 'stop-flag)
     0
-    (let* ((has-in-flight (fx> (len (map-keys (get st 'snaps))) 0))
+    (let* ((has-in-flight (fx> (len (get st 'snaps)) 0))
            (has-work (or (not (null (get st 'run-order))) (not (q-empty-p (get st 'waiting)))))
            (st0 (drain-mailbox! st (if (or has-in-flight has-work) 0 5)))
            ;; Skip admission right after preemption ONLY while >=1 runner remains (never strand queue!)
@@ -1420,7 +1445,7 @@
                   st0
                   (admit-waiting (put st0 'preempt-cooldown nil) (get st0 'max-seqs))))
            (snaps1 (get st1 'snaps))
-           (n-flight (len (map-keys snaps1))))
+           (n-flight (len snaps1)))
       (cond
         ((fx>= n-flight 2)
          (->> (fxand (fx- (get st1 'last-launched-step) 1) 1)
@@ -1869,10 +1894,10 @@
         (path (get req ':path)))
     (cond
       ((and (equal method "GET") (equal path "/health"))
-       (progn
-         (send eng (list 'health (self)))
+       (let ((rtag (sys-time-ns)))
+         (send eng (list 'health (self) rtag))
          (recv-match
-           ((list 'health-ok mid act wait wq pk cl ovf byp)
+           ((list 'health-ok t0 mid act wait wq pk cl ovf byp) :when (fx= t0 rtag)
             (http/acr-http-json 200 (j/encode (map "status" "ok" "ready" (j/json-true)
                                                    "model" mid "active" act "waiting" wait
                                                    "waiting_q" wq "cold_parked" pk
@@ -1885,10 +1910,10 @@
                         "data" (vec (map "id" model-id "object" "model"
                                          "created" created "owned_by" "alienserve"))))))
       ((and (equal method "GET") (equal path "/metrics"))
-       (progn
-         (send eng (list 'metrics (self)))
+       (let ((rtag (sys-time-ns)))
+         (send eng (list 'metrics (self) rtag))
          (recv-match
-           ((list 'metrics-ok m)
+           ((list 'metrics-ok t0 m) :when (fx= t0 rtag)
             (http/acr-http-response 200 (map "content-type" "text/plain; charset=utf-8")
                                     (format-prom-metrics m)))
            ((:after 5000) (oai-err 503 "server_error" "metrics timeout")))))
@@ -1909,14 +1934,35 @@
          (equal (car args) "--bind-all")
          (equal (car args) "--selftest-broker"))
      (parse-cli (cdr args) (put m (car args) "1")))
-    ((null (cdr args)) m)
+    ((null (cdr args)) (put m (car args) ""))
     (t (parse-cli (cdr (cdr args)) (put m (car args) (car (cdr args)))))))
 
-(def- cli-int ((m (map str str)) (k str) (fb i64)) -> i64
-  (if (has m k)
-    (let ((v (s/parse-int-strict (get m k))))
-      (if (null v) fb v))
-    fb))
+;; Tail-recursively parses an ASCII decimal integer with overflow guard (zero LispError).
+(def- parse-cli-i64-go ((raw str) (i i64) (n i64) (neg bool) (acc i64)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons t (if neg (fx- 0 acc) acc))
+    (let ((b (byte raw i)))
+      (if (or (fx< b 48) (fx> b 57) (fx> acc 100000000000000000))
+        (cons nil 0)
+        (parse-cli-i64-go raw (fx+ i 1) n neg (fx+ (fx* acc 10) (fx- b 48)))))))
+
+;; Parses a strict decimal integer CLI value without fixnum overflow or silent fallback.
+(def- parse-cli-i64 ((raw str)) -> (pair bool i64)
+  (let ((n (len raw)))
+    (cond
+      ((fx<= n 0) (cons nil 0))
+      ((fx= (byte raw 0) 45)
+       (if (fx<= n 1) (cons nil 0) (parse-cli-i64-go raw 1 n t 0)))
+      (t (parse-cli-i64-go raw 0 n nil 0)))))
+
+;; Validates an optional integer CLI flag against [lo, hi], returning (ok . val).
+(def- cli-int-checked ((m (map str str)) (k str) (fb i64) (lo i64) (hi i64)) -> (pair bool i64)
+  (if (not (has m k))
+    (cons t fb)
+    (let ((pr (parse-cli-i64 (get m k))))
+      (if (and (car pr) (fx>= (cdr pr) lo) (fx<= (cdr pr) hi))
+        pr
+        (cons nil 0)))))
 
 (def- build-slot-list ((i i64) (acc (list i64))) -> (list i64)
   (if (fx< i 0) acc (build-slot-list (fx- i 1) (cons i acc))))
@@ -1925,12 +1971,12 @@
   (let* ((t-boot (now-ms))
          (args (parse-cli (cdr (sys-argv)) (map)))
          (model-dir (if (has args "--model") (get args "--model") ""))
-         (port (cli-int args "--port" 8000))
-         (util-milli (cli-int args "--gpu-mem-util-milli" 900))
-         (max-kv-blks (cli-int args "--max-kv-blocks" 0))
-         (max-seqs (clamp-i64 (cli-int args "--max-num-seqs" 256) 1 256))
-         (budget (clamp-i64 (cli-int args "--max-num-batched-tokens" 4096) 64 4096))
-         (req-max-ctx (cli-int args "--max-model-len" 8192))
+         (port-r (cli-int-checked args "--port" 8000 1 65535))
+         (util-r (cli-int-checked args "--gpu-mem-util-milli" 900 1 1000))
+         (kv-r (cli-int-checked args "--max-kv-blocks" 0 0 2147483647))
+         (seqs-r (cli-int-checked args "--max-num-seqs" 256 1 256))
+         (bud-r (cli-int-checked args "--max-num-batched-tokens" 4096 64 4096))
+         (ctx-r (cli-int-checked args "--max-model-len" 8192 1 2147483647))
          (prefix-on (not (has args "--disable-prefix-cache")))
          (graphs-on (if (has args "--disable-graphs") 0 1))
          (model-id (if (has args "--served-model-name") (get args "--served-model-name") model-dir)))
@@ -1938,8 +1984,26 @@
       ((has args "--selftest-broker") (run-broker-selftest))
       ((fx= (len model-dir) 0)
        (progn (print "Usage: alien-serve --model <dir> [--port 8000] [--gpu-mem-util-milli 900] [--max-num-seqs 256] [--max-num-batched-tokens 4096] [--max-model-len 8192] [--disable-prefix-cache] [--disable-graphs]") 2))
+      ((not (car port-r))
+       (progn (print (cat "[AlienServe] Invalid --port (must be integer in 1..65535): " (get args "--port"))) 2))
+      ((not (car util-r))
+       (progn (print (cat "[AlienServe] Invalid --gpu-mem-util-milli (must be integer in 1..1000): " (get args "--gpu-mem-util-milli"))) 2))
+      ((not (car kv-r))
+       (progn (print (cat "[AlienServe] Invalid --max-kv-blocks (must be integer in 0..2147483647): " (get args "--max-kv-blocks"))) 2))
+      ((not (car seqs-r))
+       (progn (print (cat "[AlienServe] Invalid --max-num-seqs (must be integer in 1..256): " (get args "--max-num-seqs"))) 2))
+      ((not (car bud-r))
+       (progn (print (cat "[AlienServe] Invalid --max-num-batched-tokens (must be integer in 64..4096): " (get args "--max-num-batched-tokens"))) 2))
+      ((not (car ctx-r))
+       (progn (print (cat "[AlienServe] Invalid --max-model-len (must be integer in 1..2147483647): " (get args "--max-model-len"))) 2))
       (t
-       (let* ((t0 (now-ms))
+       (let* ((port (cdr port-r))
+              (util-milli (cdr util-r))
+              (max-kv-blks (cdr kv-r))
+              (max-seqs (cdr seqs-r))
+              (budget (cdr bud-r))
+              (req-max-ctx (cdr ctx-r))
+              (t0 (now-ms))
               (tok-r (l3t/l3tok-load-hf (cat model-dir "/tokenizer.json"))))
          (if (eq (car tok-r) 'err)
            (progn (print (cat "[AlienServe] Tokenizer load error: " (str (cdr tok-r)))) 1)

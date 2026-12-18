@@ -1,0 +1,1287 @@
+/* Host regression test for AlienServe C++/CUDA host validation, FFI bounds,
+ * mini_json/Safetensors hardening, slot_bad fail-closed behavior, geometry/EOS
+ * guards, and verbatim k_sample_rows CPU coroutine emulation (no GPU required). */
+#include "alien_serve_cuda.cu"
+
+#include <cassert>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+extern "C" int as_test_verbatim_k_sample_rows(void);
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+static void rm_rf(const std::string& path) {
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(path.c_str());
+        if (d) {
+            struct dirent* ent;
+            while ((ent = readdir(d)) != nullptr) {
+                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+                rm_rf(path + "/" + ent->d_name);
+            }
+            closedir(d);
+        }
+        rmdir(path.c_str());
+    } else {
+        unlink(path.c_str());
+    }
+}
+
+/* Parse a JSON string placed in an exact-size heap buffer (no trailing NUL) for ASan bounds checks. */
+static bool parse_exact_heap(const std::string& s, mini_json::Value& out) {
+    out = mini_json::Value{};
+    char* buf = new char[s.size() ? s.size() : 1];
+    if (!s.empty()) std::memcpy(buf, s.data(), s.size());
+    bool ok = mini_json::parse(buf, s.size(), out);
+    delete[] buf;
+    return ok;
+}
+
+/* Parse a JSON string placed flush against a PROT_NONE guard page so any 1-byte
+ * out-of-bounds read triggers SIGSEGV even on non-ASan -O2 builds. */
+static bool parse_guard_page(const std::string& s, mini_json::Value& out) {
+    out = mini_json::Value{};
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0 || s.size() > (size_t)pg) return parse_exact_heap(s, out);
+    void* mem = mmap(nullptr, (size_t)pg * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return parse_exact_heap(s, out);
+    if (mprotect((char*)mem + pg, (size_t)pg, PROT_NONE) != 0) {
+        munmap(mem, (size_t)pg * 2);
+        return parse_exact_heap(s, out);
+    }
+    char* start = (char*)mem + pg - s.size();
+    if (!s.empty()) std::memcpy(start, s.data(), s.size());
+    bool ok = mini_json::parse(start, s.size(), out);
+    munmap(mem, (size_t)pg * 2);
+    return ok;
+}
+
+static void write_model_ex(const std::string& dir, const std::string& cfg_json,
+                           int n_layers = 1, int n_q_heads = 1, int n_kv_heads = 1,
+                           bool qk_norm = false, int vocab_size = 16,
+                           const std::string* extra_st_entry = nullptr,
+                           const std::string& hdr_pad = "") {
+    mkdir(dir.c_str(), 0755);
+    {
+        std::ofstream f(dir + "/config.json");
+        f << cfg_json;
+    }
+    struct T { std::string name; size_t d0, d1; };
+    size_t H = (size_t)n_q_heads * 128;
+    size_t Q = (size_t)n_q_heads * 128;
+    size_t KV = (size_t)n_kv_heads * 128;
+    std::vector<T> ts = {
+        {"model.embed_tokens.weight", (size_t)vocab_size, H},
+        {"model.norm.weight", H, 0},
+        {"lm_head.weight", (size_t)vocab_size, H},
+    };
+    for (int L = 0; L < n_layers; ++L) {
+        std::string p = "model.layers." + std::to_string(L);
+        ts.push_back({p + ".input_layernorm.weight", H, 0});
+        ts.push_back({p + ".post_attention_layernorm.weight", H, 0});
+        if (qk_norm) {
+            ts.push_back({p + ".self_attn.q_norm.weight", 128, 0});
+            ts.push_back({p + ".self_attn.k_norm.weight", 128, 0});
+        }
+        ts.push_back({p + ".self_attn.q_proj.weight", Q, H});
+        ts.push_back({p + ".self_attn.k_proj.weight", KV, H});
+        ts.push_back({p + ".self_attn.v_proj.weight", KV, H});
+        ts.push_back({p + ".self_attn.o_proj.weight", H, Q});
+        ts.push_back({p + ".mlp.gate_proj.weight", H, H});
+        ts.push_back({p + ".mlp.up_proj.weight", H, H});
+        ts.push_back({p + ".mlp.down_proj.weight", H, H});
+    }
+    std::string hdr = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        size_t nb = (ts[i].d1 ? ts[i].d0 * ts[i].d1 : ts[i].d0) * 2;
+        if (i) hdr += ",";
+        hdr += "\"" + ts[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(ts[i].d0);
+        if (ts[i].d1) hdr += "," + std::to_string(ts[i].d1);
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+        off += nb;
+    }
+    if (extra_st_entry) hdr += "," + *extra_st_entry;
+    hdr += "}";
+    hdr += hdr_pad;
+    uint64_t hlen = hdr.size();
+    std::ofstream sf(dir + "/model.safetensors", std::ios::binary);
+    sf.write((const char*)&hlen, 8);
+    sf.write(hdr.data(), hdr.size());
+    std::string zeros(off, '\0');
+    sf.write(zeros.data(), zeros.size());
+}
+
+static void write_model(const std::string& dir, const std::string& cfg_json, const std::string* extra_st_entry = nullptr) {
+    write_model_ex(dir, cfg_json, 1, 1, 1, false, 16, extra_st_entry, "");
+}
+
+static void write_awq_model(const std::string& dir) {
+    mkdir(dir.c_str(), 0755);
+    {
+        std::ofstream f(dir + "/config.json");
+        f << R"({
+            "model_type":"llama","hidden_size":128,"intermediate_size":128,
+            "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
+            "head_dim":128,"vocab_size":16,"max_position_embeddings":2048,
+            "quantization_config":{"quant_method":"awq","bits":4,"group_size":128,"version":"gemm","zero_point":true}
+        })";
+    }
+    struct T { std::string name; const char* dtype; size_t d0, d1, elem_bytes; };
+    std::vector<T> ts = {
+        {"model.embed_tokens.weight", "BF16", 16, 128, 2},
+        {"model.norm.weight", "BF16", 128, 0, 2},
+        {"lm_head.weight", "BF16", 16, 128, 2},
+        {"model.layers.0.input_layernorm.weight", "BF16", 128, 0, 2},
+        {"model.layers.0.post_attention_layernorm.weight", "BF16", 128, 0, 2},
+    };
+    const char* projs[] = {
+        "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj", "model.layers.0.self_attn.o_proj",
+        "model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj", "model.layers.0.mlp.down_proj"
+    };
+    for (const char* p : projs) {
+        ts.push_back({std::string(p) + ".qweight", "I32", 128, 16, 4});
+        ts.push_back({std::string(p) + ".qzeros", "I32", 1, 16, 4});
+        ts.push_back({std::string(p) + ".scales", "F32", 1, 128, 4});
+    }
+    std::string hdr = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        size_t nb = (ts[i].d1 ? ts[i].d0 * ts[i].d1 : ts[i].d0) * ts[i].elem_bytes;
+        if (i) hdr += ",";
+        hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype + "\",\"shape\":[" + std::to_string(ts[i].d0);
+        if (ts[i].d1) hdr += "," + std::to_string(ts[i].d1);
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+        off += nb;
+    }
+    hdr += "}";
+    uint64_t hlen = hdr.size();
+    std::ofstream sf(dir + "/model.safetensors", std::ios::binary);
+    sf.write((const char*)&hlen, 8);
+    sf.write(hdr.data(), hdr.size());
+    std::string zeros(off, '\0');
+    sf.write(zeros.data(), zeros.size());
+}
+
+static int run_mini_json_tests() {
+    mini_json::Value v;
+    /* Guard-page truncation at EVERY length (0..5 hex digits) in both \u positions so any 1-byte over-read SIGSEGVs */
+    const char* trunc_cases[] = {
+        "\"", "\"\\", "\"\\u", "\"\\u1", "\"\\u12", "\"\\u123", "\"\\u1234", "\"\\u12345",
+        "\"\\uD83D", "\"\\uD83D\\", "\"\\uD83D\\u", "\"\\uD83D\\uD", "\"\\uD83D\\uDE",
+        "\"\\uD83D\\uDE0", "\"\\uD83D\\uDE00", "\"\\uD83D\\uDE001", "[1,\"ab",
+        "{\"a\":\"ab", "{\"a\":1,\"b\":\"ab"
+    };
+    for (const char* tc : trunc_cases) {
+        CHECK(!parse_guard_page(tc, v), "truncated escape/string must reject without OOB read");
+    }
+    CHECK(!parse_exact_heap("{\"a\":\"\\u0}}   ", v), "invalid \\u escape in object with trailing spaces must reject");
+    CHECK(!parse_exact_heap("{\"a\":\"\\q}", v), "unknown escape in unterminated object string must reject");
+    CHECK(!parse_exact_heap("\"\\q0041\"", v), "unknown escape \\q0041 must NOT decode as \\u0041");
+
+    /* Hex validator exact boundary rejections ('/', ':', '@', 'G', '`', 'g') and acceptances ('0','9','a','f','A','F') */
+    const char* bad_hex[] = {
+        "\"\\u00/0\"", "\"\\u00:0\"", "\"\\u00@0\"", "\"\\u00G0\"", "\"\\u00`0\"", "\"\\u00g0\"",
+        "\"\\u123g\"", "\"\\q\""
+    };
+    for (const char* bh : bad_hex) {
+        CHECK(!parse_exact_heap(bh, v), "non-hex or unknown escape must reject");
+    }
+    CHECK(parse_exact_heap("\"\\u0030\\u0039\"", v) && v.as_str() == "09", "digit hex boundaries '0'..'9' must parse");
+    CHECK(parse_exact_heap("\"\\u00ff\\u00aa\"", v), "lowercase hex boundary 'a'..'f' must parse");
+    CHECK(v.as_str() == std::string("\xC3\xBF\xC2\xAA"), "lowercase \\u00ff\\u00aa must decode accurately");
+    CHECK(parse_exact_heap("\"\\u00FF\\u00AA\"", v), "uppercase hex boundary 'A'..'F' must parse");
+    CHECK(v.as_str() == std::string("\xC3\xBF\xC2\xAA"), "uppercase \\u00FF\\u00AA must decode accurately");
+
+    CHECK(parse_exact_heap("\"\\b\\f\\\"\\\\\\/\\n\\r\\t\"", v), "standard JSON escapes must parse");
+    CHECK(v.as_str() == std::string("\b\f\"\\/\n\r\t"), "standard JSON escapes must decode accurately");
+
+    /* Exhaustive UTF-8 encoder boundaries, masks, shifts, and surrogate boundaries */
+    struct Utf8Case { const char* json; const char* bytes; size_t nbytes; const char* desc; };
+    const Utf8Case utf8_cases[] = {
+        {"\"\\u0000\"", "\x00", 1, "U+0000 1-byte"},
+        {"\"\\u007F\"", "\x7F", 1, "U+007F 1-byte max"},
+        {"\"\\u0080\"", "\xC2\x80", 2, "U+0080 2-byte min"},
+        {"\"\\u00C0\"", "\xC3\x80", 2, "U+00C0 2-byte shift"},
+        {"\"\\u07FF\"", "\xDF\xBF", 2, "U+07FF 2-byte max"},
+        {"\"\\u0800\"", "\xE0\xA0\x80", 3, "U+0800 3-byte min"},
+        {"\"\\u0801\"", "\xE0\xA0\x81", 3, "U+0801 3-byte low bits"},
+        {"\"\\u0840\"", "\xE0\xA1\x80", 3, "U+0840 3-byte mid bits"},
+        {"\"\\u1234\"", "\xE1\x88\xB4", 3, "U+1234 3-byte all shifts"},
+        {"\"\\uD7FF\"", "\xED\x9F\xBF", 3, "U+D7FF below surrogate range"},
+        {"\"\\uD7FF\\uDC00\"", "\xED\x9F\xBF\xEF\xBF\xBD", 6, "U+D7FF followed by low surrogate must NOT pair"},
+        {"\"\\uE000\"", "\xEE\x80\x80", 3, "U+E000 above surrogate range"},
+        {"\"\\uE000\\uDC00\"", "\xEE\x80\x80\xEF\xBF\xBD", 6, "U+E000 followed by low surrogate must NOT pair"},
+        {"\"\\uFFFF\"", "\xEF\xBF\xBF", 3, "U+FFFF 3-byte max"},
+        {"\"\\uD800\\uDC00\"", "\xF0\x90\x80\x80", 4, "U+10000 4-byte min surrogate"},
+        {"\"\\uD800\\uDC01\"", "\xF0\x90\x80\x81", 4, "U+10001 4-byte bit 0"},
+        {"\"\\uD800\\uDC40\"", "\xF0\x90\x81\x80", 4, "U+10040 4-byte bit 6"},
+        {"\"\\uD801\\uDC00\"", "\xF0\x90\x90\x80", 4, "U+10400 4-byte bit 10"},
+        {"\"\\uD900\\uDC00\"", "\xF1\x90\x80\x80", 4, "U+50000 4-byte bit 18"},
+        {"\"\\uD83D\\uDE00\"", "\xF0\x9F\x98\x80", 4, "U+1F600 surrogate pair"},
+        {"\"\\uDBFF\\uDC00\"", "\xF4\x8F\xB0\x80", 4, "U+10FC00 max high + min low"},
+        {"\"\\uD800\\uDFFF\"", "\xF0\x90\x8F\xBF", 4, "U+103FF min high + max low"},
+        {"\"\\uDBFF\\uDFFF\"", "\xF4\x8F\xBF\xBF", 4, "U+10FFFF 4-byte max surrogate"},
+        {"\"\\uD83D\"", "\xEF\xBF\xBD", 3, "lone high surrogate -> U+FFFD"},
+        {"\"\\uD800\"", "\xEF\xBF\xBD", 3, "lone min high surrogate -> U+FFFD"},
+        {"\"\\uDBFF\"", "\xEF\xBF\xBD", 3, "lone max high surrogate -> U+FFFD"},
+        {"\"\\uDC00\"", "\xEF\xBF\xBD", 3, "lone min low surrogate -> U+FFFD"},
+        {"\"\\uDFFF\"", "\xEF\xBF\xBD", 3, "lone max low surrogate -> U+FFFD"},
+        {"\"\\uDC00\\uDC00\"", "\xEF\xBF\xBD\xEF\xBF\xBD", 6, "two low surrogates -> two U+FFFD"},
+        {"\"\\uD800\\uDBFF\"", "\xEF\xBF\xBD\xEF\xBF\xBD", 6, "two high surrogates -> two U+FFFD"},
+        {"\"\\uD83D\\uE000\"", "\xEF\xBF\xBD\xEE\x80\x80", 6, "high surrogate + U+E000"},
+        {"\"\\uD83D\\u0041\"", "\xEF\xBF\xBD" "A", 4, "high surrogate + 'A'"},
+        {"\"\\uD83DXuDE00\"", "\xEF\xBF\xBD" "XuDE00", 9, "high surrogate + non-backslash XuDE00"},
+        {"\"\\uD83D\\nDE00\"", "\xEF\xBF\xBD" "\nDE00", 8, "high surrogate + \\n then DE00"},
+    };
+    for (const auto& uc : utf8_cases) {
+        CHECK(parse_exact_heap(uc.json, v), uc.desc);
+        CHECK(v.as_str() == std::string(uc.bytes, uc.nbytes), uc.desc);
+    }
+    CHECK(!parse_exact_heap("\"\\uD83D\\u123g\"", v), "high surrogate followed by invalid hex must reject");
+    CHECK(!parse_exact_heap("\"\\uD83D\\uDE0\"", v), "high surrogate followed by 3-hex \\u must reject");
+
+    /* Trailing whitespace (real config.json ends in \n; safetensors headers are space-padded) */
+    CHECK(parse_exact_heap("123 ", v) && v.is_int && v.as_i64(-1) == 123 && v.as_f64(-1.0) == 123.0,
+          "trailing space + integer as_f64 must work");
+    CHECK(parse_exact_heap("{\"a\":1}\n", v) && v["a"].as_i64(-1) == 1 && v["a"].as_f64(-1.0) == 1.0,
+          "trailing newline in JSON object must parse");
+    CHECK(parse_exact_heap("[1, 2]\t\r\n  ", v) && v.arr.size() == 2, "trailing mixed whitespace must parse");
+    CHECK(parse_exact_heap("-42", v) && v.is_int && v.as_i64(0) == -42 && v.as_f64(0.0) == -42.0,
+          "negative integer must populate both i64 and num");
+    CHECK(parse_exact_heap("1000000", v) && v.is_int && v.as_i64(0) == 1000000 && v.as_f64(0.0) == 1000000.0,
+          "integer rope_theta 1000000 must read via as_f64");
+
+    /* errno = 0 reset before strtoll (1e-400 underflow or ERANGE overflow before >2^53 integer) */
+    CHECK(parse_exact_heap("[1e-400, 9007199254740993]", v) && v.arr.size() == 2,
+          "underflow float followed by exact >2^53 int must parse");
+    CHECK(v.arr[1].is_int && v.arr[1].as_i64(-1) == 9007199254740993LL,
+          "errno must be cleared before strtoll so 9007199254740993 keeps exact precision");
+    CHECK(parse_exact_heap("[99999999999999999999, 9007199254740993]", v) && v.arr.size() == 2,
+          "overflow int followed by exact >2^53 int must parse");
+    CHECK(!v.arr[0].is_int && v.arr[1].is_int && v.arr[1].as_i64(-1) == 9007199254740993LL,
+          "ERANGE from prior strtoll must not poison subsequent strtoll");
+
+    CHECK(!parse_exact_heap("16-2", v), "malformed number '16-2' must be rejected");
+    CHECK(!parse_exact_heap("--5", v), "malformed number '--5' must be rejected");
+    CHECK(!parse_exact_heap("1.2.3", v), "malformed number '1.2.3' must be rejected");
+    CHECK(!parse_exact_heap("", v), "empty input must reject");
+    CHECK(!parse_exact_heap("   ", v), "whitespace-only input must reject");
+
+    CHECK(parse_exact_heap("9007199254740993", v) && v.is_int && v.as_i64(-1) == 9007199254740993LL,
+          "exact int64 > 2^53 must preserve precision via is_int");
+    CHECK(parse_exact_heap("9223372036854775807", v) && v.is_int && v.as_i64(0) == INT64_MAX,
+          "INT64_MAX exact integer");
+    CHECK(parse_exact_heap("-9223372036854775808", v) && v.is_int && v.as_i64(0) == INT64_MIN,
+          "INT64_MIN exact integer");
+    CHECK(parse_exact_heap("-9223372036854775809", v) && !v.is_int && v.as_i64(-999) == -999,
+          "INT64_MIN-1 ERANGE falls back to double");
+    CHECK(parse_exact_heap("1e2", v) && !v.is_int && v.as_i64(-1) == 100 && v.as_f64(-1.0) == 100.0,
+          "lowercase 'e' exponent sets is_float");
+    CHECK(parse_exact_heap("1E2", v) && !v.is_int && v.as_i64(-1) == 100 && v.as_f64(-1.0) == 100.0,
+          "uppercase 'E' exponent sets is_float");
+
+    CHECK(parse_exact_heap("1.5", v), "1.5 parses as J_NUM");
+    CHECK(v.as_i64(-999) == -999, "1.5 must NOT convert via as_i64");
+    CHECK(parse_exact_heap("-1.5", v) && v.as_i64(-999) == -999, "-1.5 must NOT convert via as_i64");
+
+    CHECK(parse_exact_heap("99999999999999999999", v), "ERANGE int parses as double");
+    CHECK(!v.is_int, "ERANGE int must NOT set is_int=true");
+    CHECK(v.as_i64(-999) == -999, "ERANGE int > 2^53 must return def from as_i64 without UBSan");
+
+    CHECK(parse_exact_heap("9007199254740994.0", v), "float > 2^53 parses as double");
+    CHECK(v.as_i64(-999) == -999, "float > 2^53 must return def from as_i64");
+
+    CHECK(parse_exact_heap("-9007199254740994.0", v), "float < -2^53 parses as double");
+    CHECK(v.as_i64(-999) == -999, "float < -2^53 must return def from as_i64");
+
+    CHECK(parse_exact_heap("9007199254740992.0", v), "exact 2^53 float parses");
+    CHECK(v.as_i64(-999) == 9007199254740992LL, "exact 2^53 float converts via as_i64");
+
+    CHECK(parse_exact_heap("-9007199254740992.0", v), "exact -2^53 float parses");
+    CHECK(v.as_i64(-999) == -9007199254740992LL, "exact -2^53 float converts via as_i64");
+
+    CHECK(parse_exact_heap("\"123\"", v) && v.as_i64(-777) == -777 && v.as_f64(-777.0) == -777.0,
+          "non-number Value returns def from as_i64 and as_f64");
+    {
+        mini_json::Value nf;
+        nf.type = mini_json::Value::J_NUM;
+        nf.is_int = false;
+        nf.num = NAN;
+        CHECK(nf.as_i64(-55) == -55 && nf.as_f64(-55.0) == -55.0, "NaN Value returns def");
+        nf.num = INFINITY;
+        CHECK(nf.as_i64(-55) == -55 && nf.as_f64(-55.0) == -55.0, "+Inf Value returns def");
+    }
+
+    CHECK(!parse_exact_heap("1e400", v), "1e400 (+Inf overflow) must be rejected");
+    CHECK(!parse_exact_heap("-1e400", v), "-1e400 (-Inf overflow) must be rejected");
+
+    std::string d129(129, '['); d129.append(129, ']');
+    std::string d130(130, '['); d130.append(130, ']');
+    CHECK(parse_exact_heap(d129, v), "depth 129 nested arrays accepted");
+    CHECK(!parse_exact_heap(d130, v), "depth 130 nested arrays rejected");
+    auto make_nested_obj = [](int depth) {
+        std::string s;
+        for (int i = 0; i < depth; ++i) s += "{\"a\":";
+        s += "0";
+        for (int i = 0; i < depth; ++i) s += "}";
+        return s;
+    };
+    CHECK(parse_exact_heap(make_nested_obj(128), v), "depth 128 nested objects accepted");
+    CHECK(!parse_exact_heap(make_nested_obj(129), v), "depth 129 nested objects rejected");
+    CHECK(!parse_exact_heap("123 trailing", v), "trailing garbage rejected");
+    return 0;
+}
+
+static int run_safetensors_cap_tests(const std::string& base) {
+    /* Zero-length header rejected */
+    {
+        std::string d = base + "/st_zero";
+        mkdir(d.c_str(), 0755);
+        std::ofstream sf(d + "/model.safetensors", std::ios::binary);
+        uint64_t hlen = 0;
+        sf.write((const char*)&hlen, 8);
+        sf.close();
+        SafetensorsRepo repo;
+        CHECK(!repo.open_dir(d), "hlen==0 safetensors must fail");
+    }
+    /* Exact 256 MiB header cap accepted; 256 MiB + 16 rejected (space-padded "{}" so ONLY the cap rejects). */
+    {
+        std::string d = base + "/st_cap_256m";
+        mkdir(d.c_str(), 0755);
+        std::string path = d + "/model.safetensors";
+        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0, "open 256 MiB safetensors");
+        uint64_t hlen_exact = (256ULL << 20);
+        CHECK(write(fd, &hlen_exact, 8) == 8, "write exact 256 MiB hlen");
+        std::vector<char> chunk(1 << 20, ' ');
+        chunk[0] = '{';
+        chunk[1] = '}';
+        CHECK(write(fd, chunk.data(), chunk.size()) == (ssize_t)chunk.size(), "write chunk 0");
+        chunk[0] = ' ';
+        chunk[1] = ' ';
+        for (int mb = 1; mb < 256; ++mb) {
+            CHECK(write(fd, chunk.data(), chunk.size()) == (ssize_t)chunk.size(), "write space chunk");
+        }
+        close(fd);
+        {
+            SafetensorsRepo repo_ok;
+            CHECK(repo_ok.open_dir(d), "hlen == 256 MiB exact cap with space-padded {} must succeed");
+        }
+        fd = open(path.c_str(), O_RDWR);
+        CHECK(fd >= 0, "reopen 256 MiB safetensors");
+        uint64_t hlen_over = (256ULL << 20) + 16ULL;
+        CHECK(pwrite(fd, &hlen_over, 8, 0) == 8, "rewrite hlen to 256 MiB + 16");
+        const char tail[16] = {' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' '};
+        CHECK(pwrite(fd, tail, 16, (off_t)(8ULL + hlen_exact)) == 16, "append 16 trailing spaces");
+        close(fd);
+        {
+            SafetensorsRepo repo_bad;
+            CHECK(!repo_bad.open_dir(d), "hlen > 256 MiB safetensors must fail cap check");
+        }
+        rm_rf(d);
+    }
+    /* Exact EOF boundary: hlen == st_size - 8 accepted; hlen == st_size - 7 rejected by the bounds check itself. */
+    {
+        std::string d = base + "/st_eof_ok";
+        mkdir(d.c_str(), 0755);
+        std::string hdr = "{\"__metadata__\":{}}   ";
+        uint64_t hlen = hdr.size();
+        {
+            std::ofstream sf(d + "/model.safetensors", std::ios::binary);
+            sf.write((const char*)&hlen, 8);
+            sf.write(hdr.data(), hdr.size());
+        }
+        SafetensorsRepo repo;
+        CHECK(repo.open_dir(d), "hlen == st_size - 8 with space-padded header must succeed");
+        rm_rf(d);
+    }
+    {
+        long pg = sysconf(_SC_PAGESIZE);
+        CHECK(pg >= 4096, "valid page size");
+        std::string d = base + "/st_eof_oob";
+        mkdir(d.c_str(), 0755);
+        std::string hdr((size_t)pg - 8, ' ');
+        hdr[0] = '{';
+        hdr[1] = '}';
+        uint64_t hlen = (uint64_t)pg - 7ULL; /* 1 byte past EOF of page-aligned shard */
+        {
+            std::ofstream sf(d + "/model.safetensors", std::ios::binary);
+            sf.write((const char*)&hlen, 8);
+            sf.write(hdr.data(), hdr.size());
+        }
+        /* Reserve [p0, p1, p2], fill p2 with spaces ' ', and unmap p1 to leave an exact 1-page hole
+         * directly below p2 so open_dir()'s 1-page mmap lands at p1. If hlen > st_size - 8 is relaxed
+         * (e.g. st_size - 7 or st_size + 8), mini_json::parse reads ' ' past EOF from p2 and succeeds. */
+        void* fence = mmap(nullptr, (size_t)pg * 3, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(fence != MAP_FAILED, "mmap 3-page fence for st_eof_oob");
+        std::memset((char*)fence + (size_t)pg * 2, ' ', (size_t)pg);
+        CHECK(munmap((char*)fence + (size_t)pg, (size_t)pg) == 0, "unmap middle page hole");
+        bool ok = false;
+        void* mapped_base = nullptr;
+        {
+            SafetensorsRepo repo;
+            ok = repo.open_dir(d);
+            if (!repo.shards.empty()) mapped_base = repo.shards[0]->base;
+        }
+        munmap(fence, (size_t)pg);
+        munmap((char*)fence + (size_t)pg * 2, (size_t)pg);
+        CHECK(mapped_base == (char*)fence + (size_t)pg,
+              "page-aligned safetensors shard must map directly before space-filled guard page");
+        CHECK(!ok, "hlen == st_size - 7 (1 byte past EOF) must fail bounds check");
+        rm_rf(d);
+    }
+    return 0;
+}
+
+static int run_real_model_and_kv_tests(const std::string& base) {
+    /* Positive Llama-3.1-shaped config: trailing newline, space-padded safetensors header,
+     * omitted head_dim, valid llama3 rope_scaling with integer orig_max_pos,
+     * multi-layer & multi-KV geometry (L=3, Q=4, KV=2) to pin exact KV pool & weight buffer sizing. */
+    {
+        std::string d = base + "/m_llama31_pos";
+        std::string cfg = R"({
+            "model_type":"llama","hidden_size":512,"intermediate_size":512,
+            "num_hidden_layers":3,"num_attention_heads":4,"num_key_value_heads":2,
+            "vocab_size":16,"max_position_embeddings":4096,
+            "rope_theta":500000,
+            "rope_scaling":{
+                "rope_type":"llama3","factor":8.0,"low_freq_factor":1.0,
+                "high_freq_factor":4.0,"original_max_position_embeddings":8192
+            },
+            "eos_token_id":[2,5,2,9,12]
+        })";
+        cfg.push_back('\n');
+        write_model_ex(d, cfg, 3, 4, 2, false, 16, nullptr, "    ");
+        AsModelInfo info{};
+        AsEngine* eng = as_engine_create(d.c_str(), 1.0f, 64, 1, &info);
+        CHECK(eng != nullptr, "real Llama-3.1 shaped config with util=1.0, trailing \\n, omitted head_dim, valid rope_scaling must load");
+        CHECK(info.head_dim == 128, "derived head_dim == 128");
+        CHECK(info.num_kv_heads == 2 && info.num_hidden_layers == 3, "geometry matches");
+        CHECK(info.rope_theta == 500000.0f, "integer rope_theta 500000 preserved");
+        /* Multi-ID EOS + dedupe: [2, 5, 2, 9, 12] -> 4 unique IDs {2, 5, 9, 12} */
+        CHECK(info.num_eos_ids == 4, "multi-ID EOS dedupe keeps 4 distinct IDs");
+        CHECK(info.eos_ids[0] == 2 && info.eos_ids[1] == 5 && info.eos_ids[2] == 9 && info.eos_ids[3] == 12,
+              "multi-ID EOS order and dedupe exact");
+        /* Exact KV pool sizing: L=3, KV=2, AS_BLOCK_SIZE=16, AS_HEAD_DIM=128 => bpb = 3*2*2*16*128*2 = 49152 */
+        const size_t expected_bpb = 3ULL * 2ULL * 2ULL * AS_BLOCK_SIZE * AS_HEAD_DIM * 2ULL;
+        CHECK(info.num_kv_blocks == 64, "num_kv_blocks == 64");
+        CHECK(info.kv_cache_bytes == (int64_t)(64ULL * expected_bpb), "kv_cache_bytes exact for L=3, KV=2");
+        CHECK(mock_cuda_alloc_size(eng->d_kv_cache) == 64ULL * expected_bpb, "d_kv_cache cudaMalloc exact size");
+        CHECK(mock_cuda_alloc_size(eng->d_embed) == 16ULL * 512ULL * 2ULL, "d_embed exact V*H*2 allocation");
+        CHECK(mock_cuda_alloc_size(eng->d_norm) == 512ULL * 2ULL, "d_norm exact H*2 allocation");
+        CHECK(mock_cuda_alloc_size(eng->d_lm_head) == 16ULL * 512ULL * 2ULL, "d_lm_head exact V*H*2 allocation");
+        /* Exact weight_bytes: embed + norm + lm_head + 3 layers * (2*H + (Q+2*KV)*H + H*Q + 2*FFN*H + H*FFN) * 2 */
+        const int64_t expected_wbytes =
+            (16LL * 512LL * 2LL) + (512LL * 2LL) + (16LL * 512LL * 2LL) +
+            3LL * ((2LL * 512LL + (512LL + 512LL) * 512LL + 512LL * 512LL + 2LL * 512LL * 512LL + 512LL * 512LL) * 2LL);
+        CHECK(info.weight_bytes == expected_wbytes, "info.weight_bytes exact");
+        CHECK(mock_cuda_alloc_size(eng->d_gate_up) == (size_t)AS_MAX_TOKENS * 2ULL * 512ULL * 2ULL, "d_gate_up exact 2*FFN allocation");
+        CHECK(mock_cuda_alloc_size(eng->d_logits_hidden) == (size_t)AS_MAX_BATCH * 512ULL * 2ULL, "d_logits_hidden exact H*2 allocation");
+        CHECK(eng->graphs_enabled, "enable_graphs=1 enables graphs");
+        /* Exact slot=2 OOB guard on reset_step & set_pure_decode (slot_bad[2] aliases graphs_enabled; h_desc[2] aliases d_desc[0]) */
+        eng->d_desc[0]->slot = 0;
+        eng->d_desc[0]->is_pure_decode = 0;
+        as_ffi_reset_step((int64_t)(uintptr_t)eng, 2, 1);
+        CHECK(eng->graphs_enabled, "reset_step(slot=2) must NOT clobber graphs_enabled");
+        CHECK(eng->d_desc[0]->slot == 0 && eng->d_desc[0]->is_pure_decode == 0,
+              "reset_step(slot=2) must NOT write through d_desc[0]");
+        as_ffi_set_pure_decode((int64_t)(uintptr_t)eng, 2, 1);
+        CHECK(eng->d_desc[0]->is_pure_decode == 0, "set_pure_decode(slot=2) must NOT write through d_desc[0]");
+        as_engine_destroy(eng);
+    }
+
+    /* Positive Qwen3-shaped config: integer rope_theta=1000000, omitted num_key_value_heads, 5-ID EOS cap */
+    {
+        std::string d = base + "/m_qwen3_pos";
+        std::string cfg = R"({
+            "model_type":"qwen3","hidden_size":128,"intermediate_size":128,
+            "num_hidden_layers":1,"num_attention_heads":1,
+            "vocab_size":16,"max_position_embeddings":2048,
+            "rope_theta":1000000,
+            "eos_token_id":[0,1,2,3,15]
+        })";
+        cfg.push_back('\n');
+        write_model_ex(d, cfg, 1, 1, 1, true, 16, nullptr, "  ");
+        AsModelInfo info{};
+        AsEngine* eng = as_engine_create(d.c_str(), 0.8f, 64, 0, &info);
+        CHECK(eng != nullptr, "Qwen3 config with integer rope_theta=1000000 and 5-ID eos list must load");
+        CHECK(info.arch == AS_ARCH_QWEN3 && info.has_qk_norm == 1, "Qwen3 arch and qk_norm set");
+        CHECK(info.rope_theta == 1000000.0f, "Qwen3 integer rope_theta == 1000000.0f");
+        CHECK(info.num_eos_ids == 4, "5-ID EOS list capped strictly at 4 (no eos_ids[4] overwrite of num_eos_ids)");
+        CHECK(info.eos_ids[0] == 0 && info.eos_ids[1] == 1 && info.eos_ids[2] == 2 && info.eos_ids[3] == 3,
+              "5-ID EOS keeps first 4 including boundary id 0");
+        as_engine_destroy(eng);
+    }
+
+    /* CLI default --max-kv-blocks 0 auto-size + exact util_milli=1 & 1000 + INT32_MAX max_kv_blocks + enable_graphs normalization */
+    {
+        std::string d = base + "/m_auto_kv";
+        std::string cfg = R"({
+            "model_type":"llama","hidden_size":128,"intermediate_size":128,
+            "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
+            "head_dim":128,"vocab_size":16,"max_position_embeddings":2048
+        })";
+        write_model_ex(d, cfg, 1, 1, 1, false, 16, nullptr, "");
+
+        /* 1 GiB mock GPU with max_kv_blocks=0 (CLI auto-size default) */
+        mock_cuda_set_total_bytes(1ULL << 30);
+        int64_t h0 = as_ffi_create(d.c_str(), 800, 0, 3);
+        CHECK(h0 != 0, "as_ffi_create with max_kv_blocks=0 (auto-size) must succeed");
+        AsEngine* e0 = (AsEngine*)(uintptr_t)h0;
+        CHECK(e0->graphs_enabled, "enable_graphs=3 normalizes to true");
+        CHECK(e0->info.num_kv_blocks > 64 && e0->info.num_kv_blocks < 60000, "auto-sized KV blocks reasonable for 1 GiB");
+        CHECK(e0->info.kv_cache_bytes == (int64_t)e0->info.num_kv_blocks * 8192LL, "auto-sized kv_cache_bytes exact");
+        CHECK(mock_cuda_alloc_size(e0->d_kv_cache) == (size_t)e0->info.num_kv_blocks * 8192ULL, "auto-sized d_kv_cache alloc exact");
+        as_ffi_destroy(h0);
+
+        /* Exact upper max_kv_blocks=INT32_MAX and enable_graphs=(1LL<<32)+2 / -1 / 0 */
+        int64_t hmax = as_ffi_create(d.c_str(), 1000, INT32_MAX, (1LL << 32) + 2);
+        CHECK(hmax != 0, "util_milli=1000 and max_kv_blocks=INT32_MAX must succeed");
+        CHECK(((AsEngine*)(uintptr_t)hmax)->graphs_enabled, "enable_graphs=(1<<32)+2 normalizes to true");
+        as_ffi_destroy(hmax);
+
+        int64_t hneg = as_ffi_create(d.c_str(), 800, 64, -1);
+        CHECK(hneg != 0 && ((AsEngine*)(uintptr_t)hneg)->graphs_enabled, "enable_graphs=-1 normalizes to true");
+        as_ffi_destroy(hneg);
+
+        CHECK(as_ffi_create(d.c_str(), 800, (int64_t)INT32_MAX + 1LL, 0) == 0, "max_kv_blocks=INT32_MAX+1 must fail");
+
+        /* Exact lower util_milli=1 with 1 TiB mock GPU so 0.1% > 512 MiB reserve succeeds */
+        mock_cuda_set_total_bytes(1024ULL << 30);
+        int64_t h1 = as_ffi_create(d.c_str(), 1, 64, 0);
+        CHECK(h1 != 0 && !((AsEngine*)(uintptr_t)h1)->graphs_enabled, "util_milli=1 with enable_graphs=0 must succeed");
+        as_ffi_destroy(h1);
+
+        /* Exact max_position_embeddings boundaries: 1 (min valid), INT32_MAX (max valid), and scalar non-int eos 3.5 */
+        std::string d_mp1 = base + "/m_mp_min1";
+        write_model_ex(d_mp1, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":1,"eos_token_id":3.5})");
+        AsModelInfo imp1{};
+        AsEngine* emp1 = as_engine_create(d_mp1.c_str(), 0.8f, 64, 0, &imp1);
+        CHECK(emp1 != nullptr && imp1.max_position_emb == 1, "max_position_embeddings=1 must load");
+        CHECK(imp1.num_eos_ids == 0, "scalar non-integer eos_token_id=3.5 must be dropped (not converted to 0)");
+        as_engine_destroy(emp1);
+
+        std::string d_mpmax = base + "/m_mp_max32";
+        write_model_ex(d_mpmax, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2147483647})");
+        AsModelInfo impmax{};
+        AsEngine* empmax = as_engine_create(d_mpmax.c_str(), 0.8f, 64, 0, &impmax);
+        CHECK(empmax != nullptr && impmax.max_position_emb == INT32_MAX, "max_position_embeddings=INT32_MAX must load");
+        as_engine_destroy(empmax);
+
+        /* Restore default 16 GiB */
+        mock_cuda_set_total_bytes(0);
+    }
+
+    return 0;
+}
+
+static int run_exact_ffi_boundary_tests(int64_t h) {
+    AsEngine* eng = (AsEngine*)(uintptr_t)h;
+
+    /* Normalization of is_pure_decode on BOTH reset_step and set_pure_decode */
+    const struct { int64_t in; int32_t want; } pd_cases[] = {
+        {0, 0}, {1, 1}, {2, 2}, {3, 1}, {-1, 1}, {(1LL << 32), 1}, {(1LL << 32) + 2, 1}
+    };
+    for (const auto& pc : pd_cases) {
+        as_ffi_reset_step(h, 1, pc.in);
+        CHECK(as_engine_get_desc_buf(eng, 1)->is_pure_decode == pc.want, "reset_step is_pure_decode normalization");
+        as_ffi_reset_step(h, 1, 0);
+        as_ffi_set_pure_decode(h, 1, pc.in);
+        CHECK(as_engine_get_desc_buf(eng, 1)->is_pure_decode == pc.want, "set_pure_decode normalization");
+    }
+    as_ffi_reset_step(0, 0, 1);
+    as_ffi_set_pure_decode(0, 0, 1);
+
+    /* Exact get_sampled boundaries: valid slot 0/1 & out_idx 0/255; OOB slot 2/-1 & out_idx 256/-1 & handle 0 */
+    eng->h_res[0]->sampled_tokens[0] = 42;
+    eng->h_res[1]->sampled_tokens[AS_MAX_BATCH - 1] = 77;
+    CHECK(as_ffi_get_sampled(h, 0, 0) == 42, "get_sampled(slot=0, out=0) valid");
+    CHECK(as_ffi_get_sampled(h, 1, AS_MAX_BATCH - 1) == 77, "get_sampled(slot=1, out=255) valid");
+    CHECK(as_ffi_get_sampled(h, 2, 0) == -1, "get_sampled(slot=2) OOB");
+    CHECK(as_ffi_get_sampled(h, -1, 0) == -1, "get_sampled(slot=-1) OOB");
+    CHECK(as_ffi_get_sampled(h, 0, AS_MAX_BATCH) == -1, "get_sampled(out=256) OOB");
+    CHECK(as_ffi_get_sampled(h, 0, -1) == -1, "get_sampled(out=-1) OOB");
+    CHECK(as_ffi_get_sampled(0, 0, 0) == -1, "get_sampled(handle=0) OOB");
+
+    /* Exact add_block_delta boundaries (valid max & exact +-1 OOB) */
+    as_ffi_reset_step(h, 1, 0);
+    CHECK(as_ffi_add_block_delta(h, 1, 0, 0, 0) == 0, "bdelta exact lower valid");
+    CHECK(as_ffi_add_block_delta(h, 1, AS_MAX_BATCH - 1, AS_MAX_BLOCKS_PER_SEQ - 1, eng->info.num_kv_blocks - 1) == 0,
+          "bdelta exact upper valid");
+    CHECK(as_ffi_add_block_delta(0, 1, 0, 0, 0) == -1, "bdelta null handle");
+    CHECK(as_ffi_add_block_delta(h, 2, 0, 0, 0) == -1, "bdelta slot=2");
+    CHECK(as_ffi_add_block_delta(h, -1, 0, 0, 0) == -1, "bdelta slot=-1");
+    CHECK(as_ffi_add_block_delta(h, 1, AS_MAX_BATCH, 0, 0) == -2, "bdelta seq=256");
+    CHECK(as_ffi_add_block_delta(h, 1, -1, 0, 0) == -2, "bdelta seq=-1");
+    CHECK(as_ffi_add_block_delta(h, 1, 0, AS_MAX_BLOCKS_PER_SEQ, 0) == -2, "bdelta lblk=MAX");
+    CHECK(as_ffi_add_block_delta(h, 1, 0, -1, 0) == -2, "bdelta lblk=-1");
+    CHECK(as_ffi_add_block_delta(h, 1, 0, 0, eng->info.num_kv_blocks) == -2, "bdelta pblk=num_kv_blocks");
+    CHECK(as_ffi_add_block_delta(h, 1, 0, 0, -1) == -2, "bdelta pblk=-1");
+
+    /* Exact add_token boundaries including prev_out_idx=0 with tok_id>=vocab_size (must accept and zero token_ids) */
+    as_ffi_reset_step(h, 1, 0);
+    CHECK(as_ffi_add_token(h, 1, 0, 0, 0, -1) == 0, "tok exact lower valid");
+    CHECK(as_ffi_add_token(h, 1, eng->info.vocab_size - 1, INT32_MAX, AS_MAX_BATCH - 1, -1) == 1, "tok exact upper valid");
+    CHECK(as_engine_get_desc_buf(eng, 1)->token_ids[1] == eng->info.vocab_size - 1,
+          "tok with prev_out_idx==-1 stores exact tok_id");
+    CHECK(as_ffi_add_token(h, 1, eng->info.vocab_size + 5, 1, 0, 0) == 2,
+          "tok with prev_out_idx=0 and tok_id>=vocab must succeed");
+    CHECK(as_engine_get_desc_buf(eng, 1)->token_ids[2] == 0, "tok with prev_out_idx==0 stores token_id 0");
+    CHECK(as_ffi_add_token(h, 1, 999, 2, 0, AS_MAX_BATCH - 1) == 3, "tok with prev_out_idx=255 must succeed");
+    CHECK(as_engine_get_desc_buf(eng, 1)->token_ids[3] == 0, "tok with prev_out_idx>0 stores token_id 0");
+    CHECK(as_ffi_add_token(0, 1, 0, 0, 0, -1) == -1, "tok null handle");
+    CHECK(as_ffi_add_token(h, 2, 0, 0, 0, -1) == -1, "tok slot=2");
+    CHECK(as_ffi_add_token(h, 1, -1, 0, 0, -1) == -2, "tok id=-1");
+    CHECK(as_ffi_add_token(h, 1, eng->info.vocab_size, 0, 0, -1) == -2, "tok id=vocab_size");
+    CHECK(as_ffi_add_token(h, 1, 0, -1, 0, -1) == -2, "tok pos=-1");
+    CHECK(as_ffi_add_token(h, 1, 0, (int64_t)INT32_MAX + 1LL, 0, -1) == -2, "tok pos=INT32_MAX+1");
+    CHECK(as_ffi_add_token(h, 1, 0, 0, AS_MAX_BATCH, -1) == -2, "tok seq=256");
+    CHECK(as_ffi_add_token(h, 1, 0, 0, -1, -1) == -2, "tok seq=-1");
+    CHECK(as_ffi_add_token(h, 1, 0, 0, 0, -2) == -2, "tok prev_out=-2");
+    CHECK(as_ffi_add_token(h, 1, 0, 0, 0, AS_MAX_BATCH) == -2, "tok prev_out=256");
+
+    /* Exact add_decode_row boundaries */
+    as_ffi_reset_step(h, 1, 1);
+    CHECK(as_ffi_add_decode_row(h, 1, 0, 1) == 0, "dec exact lower valid");
+    CHECK(as_ffi_add_decode_row(h, 1, AS_MAX_BATCH - 1, INT32_MAX) == 0, "dec exact upper valid");
+    CHECK(as_ffi_add_decode_row(0, 1, 0, 1) == -1, "dec null handle");
+    CHECK(as_ffi_add_decode_row(h, 2, 0, 1) == -1, "dec slot=2");
+    CHECK(as_ffi_add_decode_row(h, 1, AS_MAX_BATCH, 1) == -2, "dec seq=256");
+    CHECK(as_ffi_add_decode_row(h, 1, -1, 1) == -2, "dec seq=-1");
+    CHECK(as_ffi_add_decode_row(h, 1, 0, 0) == -2, "dec kv_len=0");
+    CHECK(as_ffi_add_decode_row(h, 1, 0, (int64_t)INT32_MAX + 1LL) == -2, "dec kv_len=INT32_MAX+1");
+
+    /* Exact add_prefill_seq boundaries */
+    as_ffi_reset_step(h, 1, 0);
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, 0, 1, 1) == 0, "pref exact lower valid");
+    CHECK(as_ffi_add_prefill_seq(h, 1, AS_MAX_BATCH - 1, AS_MAX_TOKENS, AS_MAX_TOKENS, INT32_MAX) == 0,
+          "pref exact upper valid");
+    CHECK(as_ffi_add_prefill_seq(0, 1, 0, 0, 1, 1) == -1, "pref null handle");
+    CHECK(as_ffi_add_prefill_seq(h, 2, 0, 0, 1, 1) == -1, "pref slot=2");
+    CHECK(as_ffi_add_prefill_seq(h, 1, AS_MAX_BATCH, 0, 1, 1) == -2, "pref seq=256");
+    CHECK(as_ffi_add_prefill_seq(h, 1, -1, 0, 1, 1) == -2, "pref seq=-1");
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, -1, 1, 1) == -2, "pref tok_off=-1");
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, AS_MAX_TOKENS + 1, 1, 1) == -2, "pref tok_off=MAX+1");
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, 0, 0, 1) == -2, "pref tok_len=0");
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, 0, AS_MAX_TOKENS + 1, 1) == -2, "pref tok_len=MAX+1");
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, 0, 1, 0) == -2, "pref kv_len=0");
+    CHECK(as_ffi_add_prefill_seq(h, 1, 0, 0, 1, (int64_t)INT32_MAX + 1LL) == -2, "pref kv_len=INT32_MAX+1");
+
+    /* Exact add_logits_row boundaries */
+    as_ffi_reset_step(h, 1, 0);
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 1, 0, 0, 0) == 0, "logits exact lower valid");
+    CHECK(as_ffi_add_logits_row(h, 1, AS_MAX_TOKENS - 1, 1000000, 1000, INT32_MAX, 99, INT32_MAX) == 0,
+          "logits exact upper valid");
+    CHECK(as_ffi_add_logits_row(0, 1, 0, 0, 1000, 0, 1, 0) == -1, "logits null handle");
+    CHECK(as_ffi_add_logits_row(h, 2, 0, 0, 1000, 0, 1, 0) == -1, "logits slot=2");
+    CHECK(as_ffi_add_logits_row(h, 1, -1, 0, 1000, 0, 1, 0) == -2, "logits tok_idx=-1");
+    CHECK(as_ffi_add_logits_row(h, 1, AS_MAX_TOKENS, 0, 1000, 0, 1, 0) == -2, "logits tok_idx=MAX");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, -1, 1000, 0, 1, 0) == -2, "logits temp=-1");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 1000001, 1000, 0, 1, 0) == -2, "logits temp=1000001");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 0, 0, 1, 0) == -2, "logits top_p=0");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 1001, 0, 1, 0) == -2, "logits top_p=1001");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 1000, -1, 1, 0) == -2, "logits top_k=-1");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 1000, (int64_t)INT32_MAX + 1LL, 1, 0) == -2, "logits top_k=INT32_MAX+1");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 1000, 0, 1, -1) == -2, "logits abs_pos=-1");
+    CHECK(as_ffi_add_logits_row(h, 1, 0, 0, 1000, 0, 1, (int64_t)INT32_MAX + 1LL) == -2, "logits abs_pos=INT32_MAX+1");
+
+    /* Exact launch/wait slot=1 valid & slot=2/-1/handle=0 OOB */
+    as_ffi_reset_step(h, 1, 1);
+    CHECK(as_ffi_add_token(h, 1, 1, 0, 0, -1) == 0, "slot 1 valid tok");
+    CHECK(as_ffi_add_decode_row(h, 1, 0, 1) == 0, "slot 1 valid dec");
+    CHECK(as_ffi_launch(h, 1) == 0 && as_ffi_wait(h, 1) == 0, "slot 1 valid launch+wait");
+    CHECK(as_ffi_launch(h, 2) == -1 && as_ffi_launch(h, -1) == -1 && as_ffi_launch(0, 0) == -1, "launch OOB");
+    CHECK(as_ffi_wait(h, 2) == -1 && as_ffi_wait(h, -1) == -1 && as_ffi_wait(0, 0) == -1, "wait OOB");
+
+    return 0;
+}
+
+static int run_all_tests(const std::string& base) {
+    CHECK(run_mini_json_tests() == 0, "mini_json tests failed");
+    CHECK(run_safetensors_cap_tests(base) == 0, "safetensors cap tests failed");
+    CHECK(run_real_model_and_kv_tests(base) == 0, "real model and KV pool tests failed");
+
+    std::string ok_cfg = R"({
+        "model_type":"llama","hidden_size":128,"intermediate_size":128,
+        "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
+        "head_dim":128,"vocab_size":16,"max_position_embeddings":2048
+    })";
+    std::string m_ok = base + "/m_ok";
+    write_model(m_ok, ok_cfg);
+
+    /* 1. FFI create validation & gpu_mem_util bounds (no negative double->size_t UB) */
+    CHECK(as_ffi_create(nullptr, 800, 64, 0) == 0, "null model_dir must fail");
+    CHECK(as_ffi_create(m_ok.c_str(), 0, 64, 0) == 0, "util_milli=0 must fail");
+    CHECK(as_ffi_create(m_ok.c_str(), -100, 64, 0) == 0, "util_milli<0 must fail");
+    CHECK(as_ffi_create(m_ok.c_str(), 1001, 64, 0) == 0, "util_milli>1000 must fail");
+    CHECK(as_ffi_create(m_ok.c_str(), 1500, 64, 0) == 0, "util_milli=1500 must fail");
+    CHECK(as_ffi_create(m_ok.c_str(), 800, -1, 0) == 0, "negative max_kv_blocks must fail");
+    CHECK(as_ffi_create(m_ok.c_str(), 800, (1LL << 32) + 64, 0) == 0, "overflow max_kv_blocks must fail");
+    {
+        AsModelInfo info{};
+        const float bad_utils[] = {1.5f, 1.001f, 0.0f, -0.5f, -1e30f, NAN, INFINITY, -INFINITY};
+        for (float u : bad_utils) {
+            uint64_t mc0 = mock_cuda_malloc_count();
+            CHECK(as_engine_create(m_ok.c_str(), u, 64, 0, &info) == nullptr, "invalid gpu_mem_util must fail");
+            CHECK(mock_cuda_malloc_count() == mc0, "invalid gpu_mem_util must reject before any GPU allocation");
+        }
+        CHECK(as_engine_create(m_ok.c_str(), 0.8f, -5, 0, &info) == nullptr, "direct negative max_kv_blocks must fail");
+    }
+
+    int64_t h = as_ffi_create(m_ok.c_str(), 800, 64, 0);
+    CHECK(h != 0, "valid model must create");
+    CHECK(as_ffi_unix_time_sec() >= 1700000000LL, "as_ffi_unix_time_sec returns valid Unix epoch timestamp");
+    as_ffi_reset_step(h, 0, 2);
+    CHECK(as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0)->is_pure_decode == 2, "reset_step preserves cascade mode 2");
+    as_ffi_set_pure_decode(h, 0, 1);
+    CHECK(as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0)->is_pure_decode == 1, "set_pure_decode sets mode 1");
+    as_ffi_set_pure_decode(h, 0, 2);
+    CHECK(as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0)->is_pure_decode == 2, "set_pure_decode sets cascade mode 2");
+    as_ffi_set_pure_decode(h, (1LL << 32), 0);
+    CHECK(as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0)->is_pure_decode == 2, "set_pure_decode(slot=1<<32) must not clobber slot 0");
+
+    /* 2. 64-to-32-bit truncation OOB regression across ALL as_ffi_* functions */
+    const int64_t hi_slot = (1LL << 32);
+    as_ffi_reset_step(h, hi_slot, 0);
+    as_ffi_reset_step(h, -1, 0);
+    CHECK(as_ffi_get_sampled(h, hi_slot, 0) == -1, "get_sampled(slot=1<<32) must reject");
+    CHECK(as_ffi_get_sampled(h, 0, hi_slot) == -1, "get_sampled(out_idx=1<<32) must reject");
+    CHECK(as_ffi_add_block_delta(h, hi_slot, 0, 0, 0) < 0, "add_block_delta(slot=1<<32) must reject");
+    CHECK(as_ffi_add_block_delta(h, 0, hi_slot, 0, 0) < 0, "add_block_delta(seq_slot=1<<32) must reject");
+    CHECK(as_ffi_add_block_delta(h, 0, 0, hi_slot, 0) < 0, "add_block_delta(lblk=1<<32) must reject");
+    CHECK(as_ffi_add_block_delta(h, 0, 0, 0, hi_slot) < 0, "add_block_delta(pblk=1<<32) must reject");
+    CHECK(as_ffi_add_token(h, hi_slot, 1, 0, 0, -1) < 0, "add_token(slot=1<<32) must reject");
+    CHECK(as_ffi_add_token(h, 0, hi_slot + 1, 0, 0, -1) < 0, "add_token(tok_id=1<<32+1) must reject");
+    CHECK(as_ffi_add_token(h, 0, 1, hi_slot, 0, -1) < 0, "add_token(pos=1<<32) must reject");
+    CHECK(as_ffi_add_token(h, 0, 1, -1, 0, -1) < 0, "add_token(pos=-1) must reject");
+    CHECK(as_ffi_add_token(h, 0, 1, 0, hi_slot, -1) < 0, "add_token(seq_slot=1<<32) must reject");
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, hi_slot + 5) < 0, "add_token(prev_out_idx=1<<32+5) must reject");
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -2) < 0, "add_token(prev_out_idx=-2) must reject");
+    CHECK(as_ffi_add_decode_row(h, hi_slot, 0, 1) < 0, "add_decode_row(slot=1<<32) must reject");
+    CHECK(as_ffi_add_decode_row(h, 0, hi_slot, 1) < 0, "add_decode_row(seq_slot=1<<32) must reject");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 0) < 0, "add_decode_row(kv_len=0) must reject");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, hi_slot + 1) < 0, "add_decode_row(kv_len=1<<32+1) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, hi_slot, 0, 0, 1, 1) < 0, "add_prefill_seq(slot=1<<32) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, hi_slot, 0, 1, 1) < 0, "add_prefill_seq(seq_slot=1<<32) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, hi_slot, 1, 1) < 0, "add_prefill_seq(tok_off=1<<32) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, -1, 1, 1) < 0, "add_prefill_seq(tok_off=-1) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, hi_slot + 1, 1) < 0, "add_prefill_seq(tok_len=1<<32+1) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 0, 1) < 0, "add_prefill_seq(tok_len=0) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 1, 0) < 0, "add_prefill_seq(kv_len=0) must reject");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 1, hi_slot + 1) < 0, "add_prefill_seq(kv_len=1<<32+1) must reject");
+    CHECK(as_ffi_add_logits_row(h, hi_slot, 0, 0, 1000, 0, 1, 0) < 0, "add_logits_row(slot=1<<32) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, hi_slot, 0, 1000, 0, 1, 0) < 0, "add_logits_row(tok_idx=1<<32) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 0, 0, 1, 0) < 0, "add_logits_row(top_p_milli=0) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 1001, 0, 1, 0) < 0, "add_logits_row(top_p_milli=1001) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 1000001, 1000, 0, 1, 0) < 0, "add_logits_row(temp_milli>1e6) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, -1, 1000, 0, 1, 0) < 0, "add_logits_row(temp_milli<0) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 1000, 1000, -1, 1, 0) < 0, "add_logits_row(top_k=-1) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 1000, 1000, hi_slot + 1, 1, 0) < 0, "add_logits_row(top_k=1<<32+1) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 1000, 1000, 0, 1, -1) < 0, "add_logits_row(abs_pos=-1) must reject");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 1000, 1000, 0, 1, hi_slot) < 0, "add_logits_row(abs_pos=1<<32) must reject");
+
+    /* Populate valid slot 0 FIRST so truncated launch(1<<32) would otherwise succeed! */
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "add tok 0 for launch64");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "add dec 0 for launch64");
+    CHECK(as_ffi_launch(h, hi_slot) < 0, "launch(slot=1<<32) must reject even with valid slot 0");
+    CHECK(as_ffi_wait(h, hi_slot) < 0, "wait(slot=1<<32) must reject");
+
+    /* 2b. Cross-request step-descriptor desync witness + slot_bad fail-closed (-16) on ALL 5 add_* helpers */
+    {
+        /* Cross-request witness: decode row (seq 0) + 3-tok prefill A (seq 1, mid tok >= vocab_size) + 4-tok prefill B (seq 2) */
+        as_ffi_reset_step(h, 0, 0);
+        CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "witness dec tok");
+        CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "witness dec row");
+        CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 1000, 0, 1, 0) == 0, "witness dec logits");
+        CHECK(as_ffi_add_token(h, 0, 2, 0, 1, -1) == 1, "witness A tok 0");
+        CHECK(as_ffi_add_token(h, 0, 999, 1, 1, -1) == -2, "witness A mid tok >= vocab_size rejected -2");
+        CHECK(as_ffi_add_token(h, 0, 3, 2, 1, -1) == 2, "witness A tok 2");
+        CHECK(as_ffi_add_prefill_seq(h, 0, 1, 1, 3, 3) == 0, "witness A prefill");
+        CHECK(as_ffi_add_logits_row(h, 0, 3, 0, 1000, 0, 1, 2) == 0, "witness A logits");
+        CHECK(as_ffi_add_token(h, 0, 4, 0, 2, -1) == 3, "witness B tok 0");
+        CHECK(as_ffi_add_token(h, 0, 5, 1, 2, -1) == 4, "witness B tok 1");
+        CHECK(as_ffi_add_token(h, 0, 6, 2, 2, -1) == 5, "witness B tok 2");
+        CHECK(as_ffi_add_token(h, 0, 7, 3, 2, -1) == 6, "witness B tok 3");
+        CHECK(as_ffi_add_prefill_seq(h, 0, 2, 3, 4, 4) == 0, "witness B prefill");
+        CHECK(as_ffi_add_logits_row(h, 0, 6, 0, 1000, 0, 1, 3) == 0, "witness B logits");
+        CHECK(as_ffi_launch(h, 0) == -16, "cross-request desync witness must fail closed with -16");
+
+        /* Helper to build a minimal valid step on slot 0, then trigger ONE specific rejection and verify -16 */
+        auto seed_valid = [&]() {
+            as_ffi_reset_step(h, 0, 1);
+            as_ffi_add_token(h, 0, 1, 0, 0, -1);
+            as_ffi_add_decode_row(h, 0, 0, 1);
+            as_ffi_add_logits_row(h, 0, 0, 0, 1000, 0, 1, 0);
+        };
+        /* -2 bounds rejections on each of the 5 add_* helpers */
+        seed_valid();
+        CHECK(as_ffi_add_block_delta(h, 0, 0, 0, 999999) == -2, "bdelta -2");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after bdelta -2 must return -16");
+
+        seed_valid();
+        CHECK(as_ffi_add_token(h, 0, 999, 1, 0, -1) == -2, "tok -2");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after tok -2 must return -16");
+
+        seed_valid();
+        CHECK(as_ffi_add_decode_row(h, 0, 0, 0) == -2, "dec -2");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after dec -2 must return -16");
+
+        seed_valid();
+        CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 0, 1) == -2, "prefill -2");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after prefill -2 must return -16");
+
+        seed_valid();
+        CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 0, 0, 1, 0) == -2, "logits -2");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after logits -2 must return -16");
+
+        /* -1 capacity rejections on each of the 5 add_* helpers */
+        seed_valid();
+        for (int i = 0; i < AS_MAX_BLOCK_DELTAS; ++i) CHECK(as_ffi_add_block_delta(h, 0, 0, 0, 0) == 0, "fill bdeltas");
+        CHECK(as_ffi_add_block_delta(h, 0, 0, 0, 0) == -1, "bdelta cap -1");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after bdelta cap -1 must return -16");
+
+        as_ffi_reset_step(h, 0, 1);
+        for (int i = 0; i < AS_MAX_TOKENS; ++i) CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == i, "fill tokens");
+        CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == -1, "tok cap -1");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after tok cap -1 must return -16");
+
+        as_ffi_reset_step(h, 0, 1);
+        for (int i = 0; i < AS_MAX_BATCH; ++i) {
+            CHECK(as_ffi_add_token(h, 0, 1, 0, i, -1) == i, "fill dec toks");
+            CHECK(as_ffi_add_decode_row(h, 0, i, 1) == 0, "fill dec rows");
+        }
+        CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == -1, "dec cap -1");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after dec cap -1 must return -16");
+
+        as_ffi_reset_step(h, 0, 0);
+        for (int i = 0; i < AS_MAX_BATCH; ++i) {
+            CHECK(as_ffi_add_token(h, 0, 1, 0, i, -1) == i, "fill prefill toks");
+            CHECK(as_ffi_add_prefill_seq(h, 0, i, i, 1, 1) == 0, "fill prefill seqs");
+        }
+        CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 1, 1) == -1, "prefill cap -1");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after prefill cap -1 must return -16");
+
+        as_ffi_reset_step(h, 0, 1);
+        CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "tok for logits cap");
+        CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "dec for logits cap");
+        for (int i = 0; i < AS_MAX_BATCH; ++i) CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 1000, 0, 1, 0) == 0, "fill logits");
+        CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 1000, 0, 1, 0) == -1, "logits cap -1");
+        CHECK(as_ffi_launch(h, 0) == -16, "slot_bad after logits cap -1 must return -16");
+
+        /* reset_step clears slot_bad so the next valid launch succeeds */
+        seed_valid();
+        CHECK(as_ffi_launch(h, 0) == 0, "reset_step must clear slot_bad");
+        CHECK(as_ffi_wait(h, 0) == 0, "wait after cleared slot_bad");
+    }
+
+    /* 3. Diagnostic C-ABI exact boundary checks (copy_logits_fp32 and verify_awq_dequant) */
+    CHECK(run_exact_ffi_boundary_tests(h) == 0, "exact FFI boundary tests failed");
+    float lbuf[16];
+    AsEngine* eng_h = (AsEngine*)(uintptr_t)h;
+    CHECK(as_engine_copy_logits_fp32(nullptr, 0, lbuf, 16) == -1, "copy_logits(null eng) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, 0, nullptr, 16) == -1, "copy_logits(null dst) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, -1, lbuf, 16) == -1, "copy_logits(row=-1) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, AS_MAX_BATCH, lbuf, 16) == -1, "copy_logits(row=MAX_BATCH) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, 0, lbuf, -1) == -1, "copy_logits(vocab=-1) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, 0, lbuf, 0) == -1, "copy_logits(vocab=0) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, 0, lbuf, 17) == -1, "copy_logits(vocab=V+1) -> -1");
+    CHECK(as_engine_copy_logits_fp32(eng_h, 0, lbuf, 1) == 0, "copy_logits(row=0, vocab=1) -> 0");
+    CHECK(as_engine_copy_logits_fp32(eng_h, AS_MAX_BATCH - 1, lbuf, 16) == 0, "copy_logits(row=MAX-1, vocab=V) -> 0");
+    CHECK(as_engine_verify_awq_dequant(nullptr, 0, lbuf, 1, 128) == -1.0f, "verify_awq(null eng) -> -1");
+    CHECK(as_engine_verify_awq_dequant(eng_h, 0, lbuf, 1, 128) == -1.0f, "verify_awq(non-AWQ eng) -> -1");
+    {
+        std::string m_awq = base + "/m_awq";
+        write_awq_model(m_awq);
+        int64_t ha = as_ffi_create(m_awq.c_str(), 800, 64, 0);
+        CHECK(ha != 0, "valid AWQ model must create");
+        AsEngine* ea = (AsEngine*)(uintptr_t)ha;
+        std::vector<float> ref_w(384 * 128, 0.0f);
+        CHECK(as_engine_verify_awq_dequant(ea, 0, nullptr, 128, 128) == -1.0f, "verify_awq(nullptr) -> -1");
+        CHECK(as_engine_verify_awq_dequant(ea, -1, ref_w.data(), 128, 128) == -1.0f, "verify_awq(layer=-1) -> -1");
+        CHECK(as_engine_verify_awq_dequant(ea, 1, ref_w.data(), 128, 128) == -1.0f, "verify_awq(layer=L) -> -1");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), -1, 128) == -2.0f, "verify_awq(rows=-1) -> -2");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), 0, 128) == -2.0f, "verify_awq(rows=0) -> -2");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), 385, 128) == -2.0f, "verify_awq(rows=N+1) -> -2");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), 128, 127) == -2.0f, "verify_awq(cols=K-1) -> -2");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), 128, 129) == -2.0f, "verify_awq(cols=K+1) -> -2");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), 1, 128) >= 0.0f, "verify_awq(rows=1, cols=K) valid");
+        CHECK(as_engine_verify_awq_dequant(ea, 0, ref_w.data(), 384, 128) >= 0.0f, "verify_awq(rows=N, cols=K) valid");
+        as_ffi_destroy(ha);
+    }
+
+    /* 4. as_engine_launch_step valid launches (pure prefill, mixed decode+prefill, 2-row batched decode,
+     * chunked prefill) AND invalid descriptor rejection (overlap, disjointness, ownership, orphans, pos/kv_len) */
+
+    /* 4a. Accepted pure-prefill launch at offset 0 with first chunk (kv_len == tok_len) */
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 2, -1) == 0, "valid prefill tok 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 1, 2, -1) == 1, "valid prefill tok 1");
+    CHECK(as_ffi_add_token(h, 0, 3, 2, 2, -1) == 2, "valid prefill tok 2");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 2, 0, 3, 3) == 0, "valid pure prefill seq");
+    CHECK(as_ffi_add_logits_row(h, 0, 2, 0, 1000, 0, 1, 2) == 0, "valid pure prefill logits");
+    CHECK(as_ffi_launch(h, 0) == 0, "valid pure-prefill launch at offset 0 must succeed");
+    CHECK(as_ffi_wait(h, 0) == 0, "valid pure-prefill wait must succeed");
+
+    /* 4b. Accepted mixed decode + prefill launch (prefill starts at tok_off == num_decode_rows, first chunk) */
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 4, 0, -1) == 0, "mixed dec tok");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 5) == 0, "mixed dec row");
+    CHECK(as_ffi_add_token(h, 0, 2, 0, 1, -1) == 1, "mixed pref tok 0");
+    CHECK(as_ffi_add_token(h, 0, 3, 1, 1, -1) == 2, "mixed pref tok 1");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 1, 1, 2, 2) == 0, "mixed pref seq");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 1000, 0, 1, 4) == 0, "mixed dec logits");
+    CHECK(as_ffi_add_logits_row(h, 0, 2, 0, 1000, 0, 1, 1) == 0, "mixed pref logits");
+    CHECK(as_ffi_launch(h, 0) == 0, "valid mixed decode+prefill launch must succeed");
+    CHECK(as_ffi_wait(h, 0) == 0, "valid mixed decode+prefill wait must succeed");
+
+    /* 4c. Accepted chunked prefill continuation (kv_len > tok_len, base_pos = kv_len - tok_len) */
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 4, 3, 1, -1) == 0, "chunked pref tok 0 at pos 3");
+    CHECK(as_ffi_add_token(h, 0, 5, 4, 1, -1) == 1, "chunked pref tok 1 at pos 4");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 1, 0, 2, 5) == 0, "chunked pref seq kv_len=5 tok_len=2");
+    CHECK(as_ffi_add_logits_row(h, 0, 1, 0, 1000, 0, 1, 4) == 0, "chunked pref logits");
+    CHECK(as_ffi_launch(h, 0) == 0, "valid chunked prefill continuation must succeed");
+    CHECK(as_ffi_wait(h, 0) == 0, "valid chunked prefill wait must succeed");
+
+    /* 4d. Accepted 2-row batched decode launch with distinct seq slots, plus row-1 ownership mismatch rejection */
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "batch dec tok 0 seq 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 3, 1, -1) == 1, "batch dec tok 1 seq 1");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "batch dec row 0 seq 0");
+    CHECK(as_ffi_add_decode_row(h, 0, 1, 4) == 0, "batch dec row 1 seq 1");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 0, 1000, 0, 1, 0) == 0, "batch dec logits 0");
+    CHECK(as_ffi_add_logits_row(h, 0, 1, 0, 1000, 0, 1, 3) == 0, "batch dec logits 1");
+    CHECK(as_ffi_launch(h, 0) == 0, "valid 2-row batched decode launch must succeed");
+    CHECK(as_ffi_wait(h, 0) == 0, "valid 2-row batched decode wait must succeed");
+
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "bad batch dec tok 0 seq 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 3, 0, -1) == 1, "bad batch dec tok 1 seq 0 (mismatches row 1 seq 1)");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "bad batch dec row 0 seq 0");
+    CHECK(as_ffi_add_decode_row(h, 0, 1, 4) == 0, "bad batch dec row 1 seq 1");
+    CHECK(as_ffi_launch(h, 0) == -9, "row-1 decode ownership mismatch must fail -9");
+
+    /* 4e. Orphan tokens rejected fail-closed (both with and without prefill seqs) */
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "orphan-test dec tok");
+    CHECK(as_ffi_add_token(h, 0, 2, 0, 1, -1) == 1, "orphan-test pref tok");
+    CHECK(as_ffi_add_token(h, 0, 3, 7, 3, -1) == 2, "orphan uncovered tok (seq 3, pos 7)");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "orphan-test dec row");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 1, 1, 1, 1) == 0, "orphan-test pref seq");
+    CHECK(as_ffi_launch(h, 0) == -10, "orphan token alongside prefill must fail -10");
+
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "orphan-no-pref dec tok");
+    CHECK(as_ffi_add_token(h, 0, 2, 1, 1, -1) == 1, "orphan-no-pref uncovered tok");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "orphan-no-pref dec row");
+    CHECK(as_ffi_launch(h, 0) == -10, "orphan token with zero prefills must fail -10");
+
+    /* 4f. Position-to-KV-length invariants for decode and prefill */
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "dec pos mismatch tok");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 2) == 0, "dec kv_len=2 != pos+1");
+    CHECK(as_ffi_launch(h, 0) == -9, "decode_kv_len != token_pos + 1 must fail -9");
+
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 1, -1) == 0, "pref pos mismatch tok 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 5, 1, -1) == 1, "pref pos mismatch tok 1 (expected 1)");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 1, 0, 2, 2) == 0, "pref seq kv_len=2 tok_len=2");
+    CHECK(as_ffi_launch(h, 0) == -10, "prefill non-contiguous token_pos must fail -10");
+
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "add tok 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 1, 0, -1) == 1, "add tok 1");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "add dec 0");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 1, 1) == 0, "add overlapping prefill matching prefill_tok_sum");
+    CHECK(as_ffi_launch(h, 0) == -10, "prefill_tok_off < num_decode_rows must fail -10");
+
+    /* Decode token ownership mismatch */
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 2, -1) == 0, "add tok seq 2");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "add dec seq 0");
+    CHECK(as_ffi_launch(h, 0) == -9, "decode token_seq_slot != decode_seq_slot must fail -9");
+
+    /* Overlapping prefill ranges whose lengths still sum to num_tokens */
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "ov tok 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 1, 0, -1) == 1, "ov tok 1");
+    CHECK(as_ffi_add_token(h, 0, 3, 2, 0, -1) == 2, "ov tok 2");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 2, 2) == 0, "ov prefill 0 [0..2)");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 1, 1, 2) == 0, "ov prefill 1 [1..2) overlaps tok 1, sum=3");
+    CHECK(as_ffi_launch(h, 0) == -10, "overlapping prefill ranges must fail -10");
+
+    /* Prefill token ownership mismatch */
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 1, -1) == 0, "own tok 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 1, 2, -1) == 1, "own tok 1 (seq 2)");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 1, 0, 2, 2) == 0, "own prefill seq 1");
+    CHECK(as_ffi_launch(h, 0) == -10, "prefill token_seq_slot mismatch must fail -10");
+
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "add tok 0");
+    CHECK(as_ffi_add_token(h, 0, 2, 1, 0, -1) == 1, "add tok 1");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 2, 1) == 0, "add kv_len < tok_len prefill");
+    CHECK(as_ffi_launch(h, 0) == -10, "prefill_kv_len < prefill_tok_len must fail -10");
+
+    /* Exact launch validation upper/lower boundary pins (max_pos, num_tokens, sample_temp/top_p) */
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 2047, 0, -1) == 0, "dec max_pos-1 tok");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 2048) == 0, "dec kv_len==max_pos");
+    CHECK(as_ffi_launch(h, 0) == 0 && as_ffi_wait(h, 0) == 0, "dec kv_len==max_pos must succeed");
+    AsStepDesc* dm = as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0);
+    dm->token_pos[0] = 2047; dm->decode_kv_len[0] = 2049;
+    CHECK(as_ffi_launch(h, 0) == -9, "dec kv_len==max_pos+1 must fail -9");
+    dm->decode_kv_len[0] = 0; dm->token_pos[0] = -1;
+    CHECK(as_ffi_launch(h, 0) == -8, "dec token_pos=-1 must fail -8");
+    dm->token_pos[0] = 0; dm->decode_kv_len[0] = 0;
+    CHECK(as_ffi_launch(h, 0) == -9, "dec kv_len=0 must fail -9");
+    dm->decode_kv_len[0] = 1; dm->decode_seq_slot[0] = AS_MAX_BATCH; dm->token_seq_slot[0] = 0;
+    CHECK(as_ffi_launch(h, 0) == -9, "dec seq_slot==AS_MAX_BATCH must fail -9");
+
+    as_ffi_reset_step(h, 0, 0);
+    CHECK(as_ffi_add_token(h, 0, 1, 2047, 0, -1) == 0, "pref max_pos-1 tok");
+    CHECK(as_ffi_add_prefill_seq(h, 0, 0, 0, 1, 2048) == 0, "pref kv_len==max_pos");
+    CHECK(as_ffi_launch(h, 0) == 0 && as_ffi_wait(h, 0) == 0, "pref kv_len==max_pos must succeed");
+    dm = as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0);
+    dm->prefill_kv_len[0] = 2049;
+    CHECK(as_ffi_launch(h, 0) == -10, "pref kv_len==max_pos+1 must fail -10");
+    dm->prefill_kv_len[0] = 1; dm->prefill_seq_slot[0] = AS_MAX_BATCH;
+    CHECK(as_ffi_launch(h, 0) == -10, "pref seq_slot==AS_MAX_BATCH must fail -10");
+    dm->prefill_seq_slot[0] = 0; dm->prefill_tok_len[0] = 0;
+    CHECK(as_ffi_launch(h, 0) == -10, "pref tok_len==0 must fail -10");
+    dm->prefill_tok_len[0] = 1; dm->prefill_tok_off[0] = 1;
+    CHECK(as_ffi_launch(h, 0) == -10, "pref tok_off==num_tokens must fail -10");
+    dm->prefill_tok_off[0] = 0; dm->prefill_tok_len[0] = 2;
+    CHECK(as_ffi_launch(h, 0) == -10, "pref tok_len > num_tokens-off must fail -10");
+
+    as_ffi_reset_step(h, 0, 1);
+    CHECK(as_ffi_add_token(h, 0, 1, 0, 0, -1) == 0, "add tok 0");
+    CHECK(as_ffi_add_decode_row(h, 0, 0, 1) == 0, "add dec 0");
+    CHECK(as_ffi_add_logits_row(h, 0, 0, 1000, 1000, 0, 1, 0) == 0, "add logits 0");
+    AsStepDesc* d0 = as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, 0);
+    d0->logits_tok_idx[0] = 1;
+    CHECK(as_ffi_launch(h, 0) == -11, "logits_tok_idx==num_tokens must fail -11");
+    d0->logits_tok_idx[0] = 0;
+    d0->sample_top_p[0] = 0.0f;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_top_p=0.0 must fail -11");
+    d0->sample_top_p[0] = -0.1f;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_top_p<0 must fail -11");
+    d0->sample_top_p[0] = 1.5f;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_top_p>1.0 must fail -11");
+    d0->sample_top_p[0] = INFINITY;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_top_p=+Inf must fail -11");
+    d0->sample_top_p[0] = NAN;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_top_p=NaN must fail -11");
+    d0->sample_top_p[0] = 1.0f;
+    d0->sample_temp[0] = -0.5f;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_temp<0 must fail -11");
+    d0->sample_temp[0] = INFINITY;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_temp=+Inf must fail -11");
+    d0->sample_temp[0] = NAN;
+    CHECK(as_ffi_launch(h, 0) == -11, "sample_temp=NaN must fail -11");
+    d0->sample_temp[0] = 0.0f;
+    CHECK(as_ffi_launch(h, 0) == 0, "valid step must launch 0");
+    CHECK(as_ffi_wait(h, 0) == 0, "valid step must wait 0");
+
+    as_ffi_destroy(h);
+
+    /* 5. Malformed config.json, geometry int32 overflow, 64-bit eos_token_id, rope_scaling, & safetensors regressions */
+    {
+        std::string m_mp0 = base + "/m_mp0";
+        write_model(m_mp0, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":0})");
+        CHECK(as_ffi_create(m_mp0.c_str(), 800, 64, 0) == 0, "max_position_embeddings=0 must fail");
+
+        std::string m_eps0 = base + "/m_eps0";
+        write_model(m_eps0, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rms_norm_eps":0.0})");
+        CHECK(as_ffi_create(m_eps0.c_str(), 800, 64, 0) == 0, "rms_norm_eps=0 must fail");
+
+        std::string m_eps_inf = base + "/m_eps_inf";
+        write_model(m_eps_inf, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rms_norm_eps":1e300})");
+        {
+            uint64_t mc0 = mock_cuda_malloc_count();
+            CHECK(as_ffi_create(m_eps_inf.c_str(), 800, 64, 0) == 0, "rms_norm_eps=1e300 (float inf) must fail");
+            CHECK(mock_cuda_malloc_count() == mc0, "rms_norm_eps=1e300 must fail before GPU allocation");
+        }
+
+        std::string m_th0 = base + "/m_th0";
+        write_model(m_th0, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rope_theta":0.0})");
+        CHECK(as_ffi_create(m_th0.c_str(), 800, 64, 0) == 0, "rope_theta=0 must fail");
+
+        std::string m_th_inf = base + "/m_th_inf";
+        write_model(m_th_inf, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rope_theta":1e300})");
+        {
+            uint64_t mc0 = mock_cuda_malloc_count();
+            CHECK(as_ffi_create(m_th_inf.c_str(), 800, 64, 0) == 0, "rope_theta=1e300 (float inf) must fail");
+            CHECK(mock_cuda_malloc_count() == mc0, "rope_theta=1e300 must fail before GPU allocation");
+        }
+
+        std::string m_trunc = base + "/m_trunc";
+        write_model(m_trunc, R"({"model_type":"llama","hidden_size":4294967424,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})");
+        CHECK(as_ffi_create(m_trunc.c_str(), 800, 64, 0) == 0, "int32-truncated hidden_size must fail");
+
+        /* Geometry int32 product overflow checks (Q*128+2*KV*128, gqa-8 boundary, 2*FFN, 2*H) must reject before GPU alloc */
+        auto check_geom_overflow = [&](const std::string& name, const char* json_cfg, const char* msg) -> bool {
+            std::string d = base + "/" + name;
+            write_model(d, json_cfg);
+            uint64_t mc0 = mock_cuda_malloc_count();
+            if (as_ffi_create(d.c_str(), 800, 64, 0) != 0) {
+                fprintf(stderr, "[FAIL] %s: expected create failure\n", msg);
+                return false;
+            }
+            if (mock_cuda_malloc_count() != mc0) {
+                fprintf(stderr, "[FAIL] %s: reached GPU allocation instead of early geometry guard\n", msg);
+                return false;
+            }
+            return true;
+        };
+        CHECK(check_geom_overflow("m_qov1",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":16777217,"num_key_value_heads":16777217,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            "Q*128+2*KV*128 overflow (16777217)"), "Q*128+2*KV*128 overflow (16777217) must fail early");
+        CHECK(check_geom_overflow("m_qov_gqa8",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":13600000,"num_key_value_heads":1700000,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            "Q*128+2*KV*128 gqa-8 boundary overflow"), "Q*128+2*KV*128 gqa-8 boundary must fail early");
+        CHECK(check_geom_overflow("m_qov2",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":33554433,"num_key_value_heads":33554433,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            "Q*128 overflow (33554433)"), "Q*128 overflow (33554433) must fail early");
+        CHECK(check_geom_overflow("m_ffnov",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":1073741952,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            "2*FFN overflow"), "2*FFN overflow must fail early");
+        CHECK(check_geom_overflow("m_hov",
+            R"({"model_type":"llama","hidden_size":1073741952,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            "2*H overflow"), "2*H overflow must fail early");
+
+        /* 64-bit eos_token_id validation (4294967297 and vocab_size boundary must be dropped) */
+        std::string m_eos1 = base + "/m_eos1";
+        write_model(m_eos1, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"eos_token_id":4294967297})");
+        int64_t he1 = as_ffi_create(m_eos1.c_str(), 800, 64, 0);
+        CHECK(he1 != 0, "eos=4294967297 model creates");
+        CHECK(as_ffi_get_info(he1, 6) == 0, "scalar eos_token_id=4294967297 must be dropped (0 EOS ids, not 1)");
+        as_ffi_destroy(he1);
+
+        std::string m_eos_eq = base + "/m_eos_eq";
+        write_model(m_eos_eq, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"eos_token_id":16})");
+        int64_t he_eq = as_ffi_create(m_eos_eq.c_str(), 800, 64, 0);
+        CHECK(he_eq != 0, "eos==vocab_size model creates");
+        CHECK(as_ffi_get_info(he_eq, 6) == 0, "eos_token_id == vocab_size must be dropped");
+        as_ffi_destroy(he_eq);
+
+        std::string m_eos2 = base + "/m_eos2";
+        write_model(m_eos2, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"eos_token_id":[-4294967295,2147483648,1000000000,3.5,16,15]})");
+        int64_t he2 = as_ffi_create(m_eos2.c_str(), 800, 64, 0);
+        CHECK(he2 != 0, "eos array model creates");
+        CHECK(as_ffi_get_info(he2, 6) == 1 && as_ffi_get_info(he2, 7) == 15, "array eos keeps only valid in-range id 15");
+        as_ffi_destroy(he2);
+
+        std::string m_deep = base + "/m_deep";
+        std::string deep(40000, '[');
+        deep.append(40000, ']');
+        write_model(m_deep, deep);
+        CHECK(as_ffi_create(m_deep.c_str(), 800, 64, 0) == 0, "deep nested JSON must fail safely without stack overflow");
+
+        std::string m_trail = base + "/m_trail";
+        write_model(m_trail, ok_cfg + " trailing_garbage");
+        CHECK(as_ffi_create(m_trail.c_str(), 800, 64, 0) == 0, "trailing JSON garbage must fail");
+
+        /* Individual llama3 rope_scaling guards: one violated guard per model */
+        std::string m_r1 = base + "/m_rope_f";
+        write_model(m_r1, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rope_scaling":{"rope_type":"llama3","factor":0.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192}})");
+        CHECK(as_ffi_create(m_r1.c_str(), 800, 64, 0) == 0, "rope_scaling factor<=0 must fail");
+
+        std::string m_r2 = base + "/m_rope_lo";
+        write_model(m_r2, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rope_scaling":{"rope_type":"llama3","factor":8.0,"low_freq_factor":0.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192}})");
+        CHECK(as_ffi_create(m_r2.c_str(), 800, 64, 0) == 0, "rope_scaling low_freq_factor<=0 must fail");
+
+        std::string m_r3 = base + "/m_rope_hl";
+        write_model(m_r3, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rope_scaling":{"rope_type":"llama3","factor":8.0,"low_freq_factor":4.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192}})");
+        CHECK(as_ffi_create(m_r3.c_str(), 800, 64, 0) == 0, "rope_scaling high<=low must fail");
+
+        std::string m_r4 = base + "/m_rope_orig";
+        write_model(m_r4, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048,"rope_scaling":{"rope_type":"llama3","factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":0.0}})");
+        CHECK(as_ffi_create(m_r4.c_str(), 800, 64, 0) == 0, "rope_scaling original_max_position_embeddings<=0 must fail");
+
+        /* Individual safetensors metadata type checks */
+        std::string m_st0 = base + "/m_st_nonobj";
+        std::string e_nonobj = R"("unused_extra":123)";
+        write_model(m_st0, ok_cfg, &e_nonobj);
+        CHECK(as_ffi_create(m_st0.c_str(), 800, 64, 0) == 0, "non-object safetensors entry must fail");
+
+        std::string m_st1 = base + "/m_st_dtype";
+        std::string e_dtype = R"("unused_extra":{"dtype":123,"shape":[1],"data_offsets":[0,0]})";
+        write_model(m_st1, ok_cfg, &e_dtype);
+        CHECK(as_ffi_create(m_st1.c_str(), 800, 64, 0) == 0, "non-string safetensors dtype must fail");
+
+        std::string m_st2 = base + "/m_st_shape";
+        std::string e_shape = R"("unused_extra":{"dtype":"BF16","shape":"bad","data_offsets":[0,0]})";
+        write_model(m_st2, ok_cfg, &e_shape);
+        CHECK(as_ffi_create(m_st2.c_str(), 800, 64, 0) == 0, "non-array safetensors shape must fail");
+
+        std::string m_st3 = base + "/m_st_off";
+        std::string e_off = R"("unused_extra":{"dtype":"BF16","shape":[1],"data_offsets":42})";
+        write_model(m_st3, ok_cfg, &e_off);
+        CHECK(as_ffi_create(m_st3.c_str(), 800, 64, 0) == 0, "non-array safetensors data_offsets must fail");
+
+        std::string m_u = base + "/m_u";
+        write_model(m_u, R"({"model_type":"\u006c\u006cama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})");
+        int64_t hu = as_ffi_create(m_u.c_str(), 800, 64, 0);
+        CHECK(hu != 0, "valid \\uXXXX escape in config.json must decode");
+        as_ffi_destroy(hu);
+    }
+
+    /* 6. Verbatim as_kernels.cuh::k_sample_rows CPU 512-thread coroutine verification */
+    CHECK(as_test_verbatim_k_sample_rows() == 0, "verbatim k_sample_rows emulator tests failed");
+
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    bool own_dir = false;
+    std::string base;
+    if (argc > 1 && argv[1][0] != '\0') {
+        base = argv[1];
+        mkdir(base.c_str(), 0755);
+    } else {
+        const char* tbase = std::getenv("TMPDIR");
+        if (!tbase || !tbase[0]) tbase = "/tmp";
+        std::string tmpl = std::string(tbase) + "/as_host_test_XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char* made = mkdtemp(buf.data());
+        if (!made) {
+            perror("mkdtemp");
+            return 1;
+        }
+        base = made;
+        own_dir = true;
+    }
+
+    int rc = run_all_tests(base);
+    if (own_dir) rm_rf(base);
+    if (rc == 0) {
+        printf("[PASS] alien_serve_host_test: all host validation, FFI 64-bit bounds, slot_bad (-16), JSON/safetensors, geometry/EOS, and verbatim k_sample_rows checks passed!\n");
+    }
+    return rc;
+}
