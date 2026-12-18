@@ -616,6 +616,49 @@ static void check_rg_qk(const ampk_tier *t) {
     check_rg_qk_negzero(t);
 }
 
+/* Check Q6_K m=1 multi-row-group precomputed-sum boundary (nb={16,17,33} cache cap + fallback tail)
+ * and extreme signed-int8 activations (-128/+127 -> per-16 sum -2048/+2032) against scalar. */
+static void check_q6k_pre_b16(const ampk_tier *t) {
+    const ampk_tier *ref = &ampk_tier_scalar;
+    if (!t->dot_q6_k_4r) return;
+    const size_t nbs[3] = {16u, 17u, 33u};
+    for (int ni = 0; ni < 3; ni++) {
+        size_t nb = nbs[ni], n_rg = 2u;
+        size_t hrs = nb * AMPK_Q6_K_HDR_BYTES, qrs = nb * AMPK_Q6_K_Q_BYTES;
+        uint8_t *ab = hx_guarded(nb * AMPK_A8_256_BYTES);
+        uint8_t *hb = hx_guarded(n_rg * 4u * hrs), *qb = hx_guarded(n_rg * 4u * qrs);
+        const uint8_t *ap[1] = {ab};
+        fill_bytes(ab, nb * AMPK_A8_256_BYTES, 173u + (uint32_t)ni * 11u);
+        fill_bytes(hb, n_rg * 4u * hrs, 179u + (uint32_t)ni * 13u);
+        fill_bytes(qb, n_rg * 4u * qrs, 181u + (uint32_t)ni * 17u);
+        for (size_t s = 0u; s < nb; s++) {
+            ampk_store_u32(ab + s * AMPK_A8_256_BYTES, ampk_f32_bits(0.015625f * (float)(1u + (s & 7u))));
+            if (ni == 1 && (s == 0u || s == 15u || s == 16u)) {
+                uint8_t av = (s & 1u) ? 0x80u : 0x7Fu;
+                for (size_t i = 20u; i < AMPK_A8_256_BYTES; i++) ab[s * AMPK_A8_256_BYTES + i] = av;
+            }
+        }
+        for (size_t r = 0u; r < n_rg * 4u; r++) {
+            for (size_t s = 0u; s < nb; s++) {
+                ampk_store_u16(hb + r * hrs + s * AMPK_Q6_K_HDR_BYTES + 16u,
+                               (uint16_t)(0x3400u + ((r + s) & 7u) * 0x0040u));
+            }
+        }
+        float *got = hx_guarded(n_rg * 4u * sizeof(float));
+        t->dot_q6_k_4r(hb, AMPK_Q6_K_HDR_BYTES, hrs, qb, AMPK_Q6_K_Q_BYTES, qrs, n_rg, ap, 1u, nb, got);
+        for (size_t rg = 0u; rg < n_rg; rg++) {
+            for (size_t r = 0u; r < 4u; r++) {
+                float want = 0.0f;
+                ref->dot_q6_k_mt(hb + (rg * 4u + r) * hrs, AMPK_Q6_K_HDR_BYTES,
+                                 qb + (rg * 4u + r) * qrs, AMPK_Q6_K_Q_BYTES, ap, 1u, nb, &want);
+                if (ampk_f32_bits(got[rg * 4u + r]) != ampk_f32_bits(want)) {
+                    fail("dot_q6_k_4r pre_b16", nb * 16u + rg * 4u + r);
+                }
+            }
+        }
+    }
+}
+
 int hx_main(int argc, char **argv) {
     if (argc > 1 && argv[1][0] == '-') {
         volatile float *x = hx_guarded(4);
@@ -634,6 +677,7 @@ int hx_main(int argc, char **argv) {
     check_kquants(t);
     check_rg_q8(t);
     check_rg_qk(t);
+    check_q6k_pre_b16(t);
     if (g_bad != 0) return 1;
     hx_puts(1, "[PASS] guard: every input and output at a guard page, no fault, every result equal to scalar (tier ");
     hx_puts(1, t->name);
