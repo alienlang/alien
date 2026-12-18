@@ -975,13 +975,13 @@
     "    (block done ()\n"
     "      (ret dv)))\n"))
 
-;; Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
-;; min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else
-;; failures.
+;; Carried-`dst` map (a triple-width `f64` map whose stripped forms are the 4- and 2-lane loops), cold-call map,
+;; second-value min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass,
+;; else failures.
 (def xa-air-opt-lv-st-checks (m)
   (xa-air-opt-licm-st-fails
     (list
-      (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fcarry" "v.mul") 2) (xa-air-opt-lv-st-dual-ok m "lp_fcarry" 2 1))
+      (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fcarry" "v.mul") 3) (xa-air-opt-lv-st-triple-ok m "lp_fcarry" 3 2 1))
         "loop-vec-carried-map")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fcond" "v.mul") 0) "loop-vec-cond-store-kept")
       (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fswap" "v.mul") 0) "loop-vec-swapped-dst-kept")
