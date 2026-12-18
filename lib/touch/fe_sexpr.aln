@@ -62,8 +62,9 @@
       pos
       (let ((b (byte s pos)))
         (cond
-          ((_cu/ws? b) (skip-ws s (fx+ pos 1) n))
-          ((fx= b 59) (skip-ws s (skip-comment s (fx+ pos 1) n) n))
+          ((fx> b 32)
+           (if (fx= b 59) (skip-ws s (skip-comment s (fx+ pos 1) n) n) pos))
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ pos 1) n))
           (t pos)))))
 
   ;; Fast-path scan for unescaped string literals: zero per-byte allocations until '\\'.
@@ -137,11 +138,14 @@
           (t
            (scan-pipe-sym s (fx+ pos 1) n (cons (bytes-byte b) acc)))))))
 
-  ;; Scan raw atom end offset until whitespace or delimiter.
-  (def- scan-atom-end ((s str) (pos i64) (n i64)) -> i64
-    (if (and (fx< pos n) (not (delim-byte? (byte s pos))))
-      (scan-atom-end s (fx+ pos 1) n)
-      pos))
+  ;; Scan raw atom end offset until whitespace or delimiter, tracking whether any ASCII uppercase byte appeared.
+  (def- scan-atom-end ((s str) (pos i64) (n i64) (has-up bool)) -> (values i64 bool)
+    (if (fx>= pos n)
+      (values pos has-up)
+      (let ((b (byte s pos)))
+        (if (delim-byte? b)
+          (values pos has-up)
+          (scan-atom-end s (fx+ pos 1) n (or has-up (and (fx>= b 65) (fx<= b 90))))))))
 
   ;; Scan consecutive ASCII decimal digits starting at i, returning end index.
   (def- scan-digits-end ((tok str) (i i64) (n i64)) -> i64
@@ -191,8 +195,8 @@
               ((and neg (fx> next 288230376151711744)) (SBigInt tok))
               (t (parse-int-loop tok (fx+ i 1) n neg next))))))))
 
-  ;; Classify a scanned bare atom token into SExpr matching Alien One-Reader semantics.
-  (def- classify-atom ((tok str)) -> SExpr
+  ;; Classify a scanned bare atom token into SExpr matching Alien One-Reader semantics (skips re-scan when has-up is nil).
+  (def- classify-atom ((tok str) (has-up bool)) -> SExpr
     (let ((n (len tok)))
       (if (fx= n 0)
         (SSym tok)
@@ -202,21 +206,21 @@
              (cond
                ((all-digits? tok 1 n) (parse-int-loop tok 0 n nil 0))
                ((looks-like-float? tok) (SFloat tok))
-               (t (SSym (ascii-lower tok)))))
+               (t (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok)))))
             ((fx= b0 45)
              (cond
                ((and (fx> n 1) (all-digits? tok 1 n)) (parse-int-loop tok 1 n t 0))
                ((looks-like-float? tok) (SFloat tok))
-               (t (SSym (ascii-lower tok)))))
+               (t (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok)))))
             ((fx= b0 43)
-             (if (looks-like-float? tok) (SFloat tok) (SSym (ascii-lower tok))))
+             (if (looks-like-float? tok) (SFloat tok) (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok))))
             ((and (fx= n 1) (or (fx= b0 116) (fx= b0 84))) (SBool t))
             ((and (fx= n 3) (or (fx= b0 110) (fx= b0 78))
                   (let ((b1 (byte tok 1)) (b2 (byte tok 2)))
                     (and (or (fx= b1 105) (fx= b1 73)) (or (fx= b2 108) (fx= b2 76)))))
              (SNil))
-            ((and (fx= n 5) (equal (ascii-lower tok) "false")) (SBool nil))
-            (t (SSym (ascii-lower tok))))))))
+            ((and (fx= n 5) (equal (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok) "false")) (SBool nil))
+            (t (SSym (if has-up (ascii-lower-loop tok 0 n (strbuf-new n)) tok))))))))
 
   ;; Explicit continuation frame for O(1)-stack SExpr parsing on Wasm32 --wasm-compact --wasm-no-tail-call.
   (data ParseFrame
@@ -259,10 +263,10 @@
                    ((StepErr code msg) (StepErr code msg))
                    ((StepOk po) (parse-loop 2 s (parseout-next po) n depth (parseout-expr po) stk))))
                 (t
-                 (let ((end (scan-atom-end s p0 n)))
+                 (bind ((end i64) (has-up bool)) (scan-atom-end s p0 n nil)
                    (if (fx= end p0)
                      (StepErr (p/AM-ERR-INVALID) "unexpected character in form")
-                     (parse-loop 2 s end n depth (classify-atom (sub s p0 end)) stk))))))))))
+                     (parse-loop 2 s end n depth (classify-atom (sub s p0 end) has-up) stk))))))))))
       ((fx= mode 1)
        (match (car stk)
          ((PFList acc is-vec d0)
@@ -340,28 +344,24 @@
           t
           (has-ascii-upper? s (fx+ i 1) n)))))
 
-  ;; Convert ASCII uppercase letters in s to lowercase for canonical struct aliases.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Convert ASCII uppercase letters in s to lowercase directly into an affine !strbuf (zero cons/bytes-concat).
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
+      (strbuf-to-str sb)
       (let* ((b (byte s i))
              (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (ascii-lower-loop s (fx+ i 1) n (cons (bytes-byte lb) acc)))))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
 
   ;; Return ASCII-lowercased copy of string s (zero allocation when already lowercase).
   (def ascii-lower ((s str)) -> str
     (let ((n (len s)))
       (if (has-ascii-upper? s 0 n)
-        (ascii-lower-loop s 0 n nil)
+        (ascii-lower-loop s 0 n (strbuf-new n))
         s)))
 
-  ;; Return true iff string s starts with prefix pre.
+  ;; Return true iff string s starts with prefix pre (zero allocation).
   (def str-starts-with? ((s str) (pre str)) -> bool
-    (let ((ns (len s))
-          (np (len pre)))
-      (if (fx< ns np)
-        nil
-        (equal (sub s 0 np) pre))))
+    (string-eq-at s 0 pre))
 
   ;; Return true iff string name is present in string list xs.
   (def str-in-list? ((name str) (xs (list str))) -> bool

@@ -166,10 +166,11 @@
     (EmOk (st FnEmit))
     (EmErr (code i64) (msg str)))
 
-  ;; Update max-reg watermark in FnEmit to cover register r.
+  ;; Update max-reg watermark in FnEmit to cover register r (zero allocation when watermark already covers r).
   (def- touch-reg ((st FnEmit) (r i64)) -> FnEmit
-    (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (fnemit-fixups st)
-                 (fnemit-pc st) (_cu/imax (fnemit-max-reg st) r)))
+    (if (fx<= r (fnemit-max-reg st))
+      st
+      (make-fnemit (fnemit-pools st) (fnemit-words-rev st) (fnemit-fixups st) (fnemit-pc st) r)))
 
   ;; Append one 32-bit instruction word to FnEmit.
   (def- push-word ((st FnEmit) (w i64)) -> FnEmit
@@ -671,10 +672,18 @@
                       (cons (make-varslot (fe/mirparam-name (car ps)) idx) acc))))
 
   ;; Encode resolved words once so both AMBC and AMDP can reuse the same chunk.
-  (def- enc-words ((ws (list i64)) (fixups (map i64 i64)) (pc i64) (sb !strbuf)) -> str
+  (def- enc-words-plain ((ws (list i64)) (sb !strbuf)) -> str
     (if (null ws)
       (strbuf-to-str sb)
-      (enc-words (cdr ws) fixups (fx+ pc 1) (strbuf-push-u32! sb (get-or fixups pc (car ws))))))
+      (enc-words-plain (cdr ws) (strbuf-push-u32! sb (car ws)))))
+
+  ;; Encode resolved words with branch fixups applied at matching PCs.
+  (def- enc-words ((ws (list i64)) (fixups (map i64 i64)) (pc i64) (sb !strbuf)) -> str
+    (cond
+      ((fx= (len fixups) 0) (enc-words-plain ws sb))
+      ((null ws) (strbuf-to-str sb))
+      (t
+       (enc-words (cdr ws) fixups (fx+ pc 1) (strbuf-push-u32! sb (get-or fixups pc (car ws)))))))
 
   ;; Compile one function without visiting the existing pools or any other functions.
   (def bc-compile-one-fn-fast ((f fe/MirFn) (pools BcPools)) -> (res/Result (pair CompiledFn BcPools) (pair i64 str))
@@ -753,14 +762,14 @@
           (strbuf-push-str! (strbuf-new (fx+ (len old-raw) (bcpools-new-raw-len pools))) old-raw)
           consts))))
 
-  ;; Sum cached code sizes without visiting any instruction body.
+  ;; Sum compiled word counts across all functions before allocating or packing the output image.
   (def- sum-code-words ((cfs (pvec CompiledFn)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx= i n) acc
-      (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (pvec-ref cfs i))))))
+    (if (fx= i n) acc (sum-code-words cfs (fx+ i 1) n (fx+ acc (compiledfn-words (pvec-ref cfs i))))))
 
-  ;; Compute absolute function offsets from cached lengths, partitioning the code exactly.
+  ;; Write the function table directly into `sb` without intermediate staging buffers.
   (def- enc-fn-table! ((cfs (pvec CompiledFn)) (i i64) (n i64) (pc i64) (sb !strbuf)) -> !strbuf
-    (if (fx= i n) sb
+    (if (fx= i n)
+      sb
       (let* ((cf (pvec-ref cfs i))
              (end (fx+ pc (compiledfn-words cf)))
              ((s1 !strbuf) (strbuf-push-u32! sb pc))
@@ -768,10 +777,9 @@
              ((s3 !strbuf) (strbuf-push-u16! s2 (compiledfn-arity cf))))
         (enc-fn-table! cfs (fx+ i 1) n end (strbuf-push-u16! s3 (compiledfn-locals cf))))))
 
-  ;; Copy pre-encoded code chunks into the code section in dense function order.
+  ;; Append all compiled function bytecode slices directly into `sb` without intermediate copies.
   (def- enc-code! ((cfs (pvec CompiledFn)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx= i n) sb
-      (enc-code! cfs (fx+ i 1) n (strbuf-push-str! sb (compiledfn-code (pvec-ref cfs i))))))
+    (if (fx= i n) sb (enc-code! cfs (fx+ i 1) n (strbuf-push-str! sb (compiledfn-code (pvec-ref cfs i))))))
 
   ;; Write the shared 48-byte AMBC header with counts derived from the encoded sections.
   (def- enc-header! ((m fe/MirMod) (bs BcPoolBytes) (nf i64) (nw i64) (total i64) (sb !strbuf)) -> !strbuf
@@ -794,7 +802,7 @@
   (def- pad-strs! ((n i64) (sb !strbuf)) -> !strbuf
     (if (fx= n 0) sb (pad-strs! (fx- n 1) (strbuf-push-byte! sb 0))))
 
-  ;; Assemble AMBC from pre-encoded pools and code, then seal the exact bytes with SHA-256.
+  ;; Assemble AMBC from pre-encoded pools and code, failing fast on size limits before packing bytes.
   (def bc-assemble ((m fe/MirMod) (bs BcPoolBytes) (cfs (pvec CompiledFn))) -> BcResult
     (let* ((nf (pvec-len cfs))
            (nw (sum-code-words cfs 0 nf 0))
