@@ -1048,8 +1048,8 @@
                         (fx<= (inferrequest-max-new req) 0))))
         (and skips (batch-skips-logits-p eng (cdr rids) (cdr types) (cdr w-reqs))))))
 
-  ;; Dispatches one forward step: eligible unadapted single-token decode steps execute in one compiled
-  ;; PLAN_RUN via static_plan, while multi-token/LoRA/CoW/skip-logits steps use ragged BATCH_INLINE.
+  ;; Dispatches one forward step: eligible unadapted single-token decode steps run via sf/decode-step!
+  ;; (fused or compiled DecodePlan), while multi-token/LoRA/CoW/skip-logits steps use ragged BATCH_INLINE.
   (def- run-fwd-fast! ((eng InferEngine) (ws WeightSnapshot) (copy-i32 (list i64)) (num-copies i64)
                        (slot-i32 (list i64)) (token-ids (list i64)) (pos-ids (list i64))
                        (q-lens (list i64)) (seq-lens (list i64)) (bt (list i64)) (width i64)
@@ -1060,9 +1060,9 @@
            (cfg (mdl/modelweights-cfg mw)))
       (if (sp/decode-plan-eligible-p cfg plan num-copies slices token-ids pos-ids q-lens seq-lens
                                      slot-i32 bt skip-logits)
-        (sp/exec-decode-step! (inferengine-sess eng) plan (inferengine-k-pools eng)
-                              (inferengine-v-pools eng) (car token-ids) (car pos-ids)
-                              (car slot-i32) (cadr slot-i32) bt greedy)
+        (sf/decode-step! (inferengine-sess eng) mw plan (inferengine-k-pools eng) (inferengine-v-pools eng)
+                         (inferengine-max-blocks eng) (inferengine-block-size eng) (car token-ids)
+                         (car pos-ids) (car slot-i32) (cadr slot-i32) bt greedy)
         (mdl/infer-ragged-forward-plan-opts! (inferengine-sess eng) mw plan
           (inferengine-k-pools eng) (inferengine-v-pools eng)
           copy-i32 num-copies slot-i32 token-ids pos-ids q-lens seq-lens bt width
