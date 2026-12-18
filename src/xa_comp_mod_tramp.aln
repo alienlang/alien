@@ -9,7 +9,7 @@
     (xa-air-m4b-tramp-start-prefix-ir-b-opts dd-p sse41-p)))
 
 ;; Set up the native thread/heap and find xa-cli-main in the finished export table.
-(def xa-air-m4b-tramp-start-prefix-ir (acc)
+(def- xa-air-m4b-tramp-start-prefix-ir (acc)
   (xa-air-m4b-tramp-start-prefix-ir-opts t t acc))
 
 ;; Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`.
@@ -1719,7 +1719,7 @@
 ;;; ============================================================================
 
 ;; Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf entry (`gs:` and `--lib-tc=r15`).
-(def xa-ffi-cstr-leaf-target-p (td)
+(def- xa-ffi-cstr-leaf-target-p (td)
   (or (null td)
       (and (xa-tgt-x64-p td) (not (xa-tgt-win64-abi-p td)) (not (xa-tgt-android-p td)))))
 

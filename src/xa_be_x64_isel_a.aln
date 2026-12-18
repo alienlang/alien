@@ -285,7 +285,7 @@
 
 ;; Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
 ;; overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
-(def xa-be-x64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
+(def- xa-be-x64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
   (if (null params)
     (if (fx> eidx 1024)
       (error (cat "x64 entry extra-args overflow: max 1024 qwords, got " (str eidx)))
@@ -387,7 +387,7 @@
         (if (null loc) acc (cons (cons loc "r10") acc))))))
 
 ;; Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
-(def xa-be-x64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
+(def- xa-be-x64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
   (if (xa-air-int-fn-v2-p air-fn)
     (xa-be-x64-emit-entry-params-v2 air-fn ra-res loc-map vmap fr target clo-self-vids st)
     (let* ((params (xa-air-fn-params air-fn))
@@ -1048,7 +1048,7 @@
            (xa-be-x64-store-gpr dst-xloc 11)))))))
 
 ;; Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
-(def xa-be-x64-load-i16-safe (dst-xloc base-reg disp zext-p fr st)
+(def- xa-be-x64-load-i16-safe (dst-xloc base-reg disp zext-p fr st)
   (let ((dg (xa-be-x64-op-gpr-id dst-xloc))
         (opc (if zext-p 245 143)))
     (cond
@@ -1856,6 +1856,176 @@
     (let* ((refs (xa-be-x64-dts-refs ir (map) (map)))
            (redir (xa-be-x64-dts-scan ir nil (car refs) (cdr refs) (map) (map))))
       (if (fx= (map-len redir) 0) ir (xa-be-x64-dts-apply ir redir nil)))))
+
+;; True when `ins` is a canonical callee-saved frame restore `(2 r 5 off)` with `r` in `{rbx,r12..r15}` and
+;; 8-byte aligned `off` in `[-504, -8]` (packable into 10 bits for allocation-free fixnum epilogue keys).
+(def- xa-be-x64-epi-restore-p (ins)
+  (and (pairp ins) (fx= (car ins) 2) (equal (nth 2 ins) 5)
+       (numberp (nth 3 ins)) (fx< (nth 3 ins) 0) (fx>= (nth 3 ins) -504) (fx= (fxand (nth 3 ins) 7) 0)
+       (numberp (nth 1 ins))
+       (let ((r (nth 1 ins)))
+         (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))))
+
+;; Match `[mov cs_i, [rbp + off_i]]* ; (1 4 5) ; (19 5) ; ((21) | (7 "xfn_*"))` (up to 5 restores) at head of `xs`.
+;; Packs `(r, -off/8)` into a fixnum key `sig` for `ret` (zero allocation) or `"xfn_*#<sig>"` for `k >= 1` direct
+;; user tail calls; returns `(list k key tail epi-rev)` or nil on mismatch.
+(def- xa-be-x64-se-match-epi (xs k sig epi-rev)
+  (cond
+    ((null xs) nil)
+    ((and (fx< k 5) (xa-be-x64-epi-restore-p (car xs)))
+     (let* ((ins (car xs))
+            (code (fxor (fxshl (nth 1 ins) 6) (fxshr (fx- 0 (nth 3 ins)) 3))))
+       (xa-be-x64-se-match-epi (cdr xs) (fx+ k 1) (fxor (fxshl sig 10) code) (cons ins epi-rev))))
+    ((and (equal (car xs) '(1 4 5))
+          (pairp (cdr xs)) (equal (cadr xs) '(19 5))
+          (pairp (cddr xs)))
+     (let ((tins (car (cddr xs))))
+       (cond
+         ((equal tins '(21))
+          (list k sig (cdr (cddr xs)) (cons tins (cons '(19 5) (cons '(1 4 5) epi-rev)))))
+         ((and (fx>= k 1) (pairp tins) (fx= (car tins) 7)
+               (let ((tgt (nth 1 tins)))
+                 (and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))))
+          (list k (cat (nth 1 tins) (cat "#" (str sig))) (cdr (cddr xs))
+            (cons tins (cons '(19 5) (cons '(1 4 5) epi-rev)))))
+         (t nil))))
+    (t nil)))
+
+;; Fast pre-scan of `ir`: returns `(cons exit-cnt has-jmpr)` with zero map allocation.
+(def- xa-be-x64-se-prescan (xs exits has-jr)
+  (if (null xs)
+    (cons exits has-jr)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (ex-p (or (fx= op 21)
+                     (and (fx= op 7) (stringp (nth 1 ins))
+                          (fx>= (len (nth 1 ins)) 4) (string-eq-at (nth 1 ins) 0 "xfn_")))))
+      (xa-be-x64-se-prescan (cdr xs) (if ex-p (fx+ exits 1) exits) (or has-jr (fx= op 60))))))
+
+;; Count total and bare-labeled duplicate framed epilogues per signature; returns `(list tot-m bare-m any-p)`.
+(def- xa-be-x64-se-count (xs prev-nf has-jr allow-jmp-p addr-m tot-m bare-m any-p)
+  (if (null xs)
+    (list tot-m bare-m any-p)
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (if (fx= op 0)
+        (let* ((lbl (nth 1 ins))
+               (m (xa-be-x64-se-match-epi (cdr xs) 0 1 nil)))
+          (if (null m)
+            (xa-be-x64-se-count (cdr xs) nil has-jr allow-jmp-p addr-m tot-m bare-m any-p)
+            (let* ((k (nth 0 m))
+                   (sig (nth 1 m))
+                   (bare-ok (and prev-nf (not has-jr)
+                                 (or (numberp lbl) (xa-be-x64-peep-local-lbl-p lbl))
+                                 (not (has addr-m lbl))))
+                   (t0 (get tot-m sig))
+                   (nt (if (null t0) 1 (fx+ t0 1)))
+                   (b0 (get bare-m sig))
+                   (nb
+                     (cond
+                       (bare-ok (if (null b0) 1 (fx+ b0 1)))
+                       ((null b0) 0)
+                       (t b0)))
+                   (win (or any-p (and (fx>= nt 2) (or (and allow-jmp-p (fx>= k 1)) (fx>= nb 1))))))
+              (xa-be-x64-se-count (nth 2 m) t has-jr allow-jmp-p addr-m (put tot-m sig nt) (put bare-m sig nb) win))))
+        (let ((m (xa-be-x64-se-match-epi xs 0 1 nil)))
+          (if (null m)
+            (xa-be-x64-se-count (cdr xs)
+              (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
+              has-jr allow-jmp-p addr-m tot-m bare-m any-p)
+            (let* ((k (nth 0 m)) (sig (nth 1 m))
+                   (t0 (get tot-m sig)) (nt (if (null t0) 1 (fx+ t0 1)))
+                   (b0 (get bare-m sig)) (nb (if (null b0) 0 b0))
+                   (win (or any-p (and (fx>= nt 2) (or (and allow-jmp-p (fx>= k 1)) (fx>= nb 1))))))
+              (xa-be-x64-se-count (nth 2 m) t has-jr allow-jmp-p addr-m (put tot-m sig nt) bare-m win))))))))
+
+;; Rewrite duplicate framed return/tail-call epilogues: keep the first occurrence inline (allocating a module-unique
+;; numeric label from `cmod` when needed), redirect bare non-fallthrough duplicate labels directly (0 extra runtime
+;; insns), and when `allow-jmp-p` is true jump restore duplicates (`k >= 1`) to the canonical epilogue.
+(def- xa-be-x64-se-rw (xs prev-nf has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod acc)
+  (if (null xs)
+    (list (reverse acc) redir cmod)
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (fx= op 0)
+        (let* ((lbl (nth 1 ins))
+               (m (xa-be-x64-se-match-epi (cdr xs) 0 1 nil)))
+          (if (null m)
+            (xa-be-x64-se-rw (cdr xs) nil has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod (cons ins acc))
+            (let* ((k (nth 0 m)) (sig (nth 1 m)) (tail (nth 2 m)) (erev (nth 3 m))
+                   (nt (get tot-m sig)) (nb0 (get bare-m sig)) (nb (if (null nb0) 0 nb0))
+                   (share-p (and (numberp nt) (fx>= nt 2) (or (and allow-jmp-p (fx>= k 1)) (fx>= nb 1))))
+                   (clbl (if share-p (get canon sig) nil)))
+              (cond
+                ((not share-p)
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod
+                   (xa-append-fast erev (cons ins acc))))
+                ((null clbl)
+                 (if (numberp lbl)
+                   (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m (put canon sig lbl) redir cmod
+                     (xa-append-fast erev (cons ins acc)))
+                   (let* ((np (xa-cmod-next-id cmod)) (nid (car np)) (cm1 (cdr np)))
+                     (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m (put canon sig nid) redir cm1
+                       (xa-append-fast erev (cons (list 0 nid) (cons ins acc)))))))
+                ((and prev-nf (not has-jr)
+                      (or (numberp lbl) (xa-be-x64-peep-local-lbl-p lbl))
+                      (not (has addr-m lbl)) (not (equal lbl clbl)))
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon (put redir lbl clbl) cmod acc))
+                ((and allow-jmp-p (fx>= k 1))
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod
+                   (cons (list 7 clbl) (cons ins acc))))
+                (t
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod
+                   (xa-append-fast erev (cons ins acc))))))))
+        (let ((m (xa-be-x64-se-match-epi xs 0 1 nil)))
+          (if (null m)
+            (xa-be-x64-se-rw (cdr xs)
+              (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))
+              has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod (cons ins acc))
+            (let* ((k (nth 0 m)) (sig (nth 1 m)) (tail (nth 2 m)) (erev (nth 3 m))
+                   (nt (get tot-m sig)) (nb0 (get bare-m sig)) (nb (if (null nb0) 0 nb0))
+                   (share-p (and (numberp nt) (fx>= nt 2) (or (and allow-jmp-p (fx>= k 1)) (fx>= nb 1))))
+                   (clbl (if share-p (get canon sig) nil)))
+              (cond
+                ((not share-p)
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod (xa-append-fast erev acc)))
+                ((null clbl)
+                 (let* ((np (xa-cmod-next-id cmod)) (nid (car np)) (cm1 (cdr np)))
+                   (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m (put canon sig nid) redir cm1
+                     (xa-append-fast erev (cons (list 0 nid) acc)))))
+                ((and allow-jmp-p (fx>= k 1))
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod (cons (list 7 clbl) acc)))
+                (t
+                 (xa-be-x64-se-rw tail t has-jr allow-jmp-p addr-m tot-m bare-m canon redir cmod (xa-append-fast erev acc)))))))))))
+
+;; Redirect branch/jump targets in `xs` through `redir` (widening short ops `6->5`, `8->7` for safe relaxation).
+(def- xa-be-x64-se-redir (xs redir acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (or (fx= op 5) (fx= op 6)) (has redir (nth 2 ins)))
+         (xa-be-x64-se-redir (cdr xs) redir (cons (list 5 (nth 1 ins) (get redir (nth 2 ins))) acc)))
+        ((and (or (fx= op 7) (fx= op 8)) (has redir (nth 1 ins)))
+         (xa-be-x64-se-redir (cdr xs) redir (cons (list 7 (get redir (nth 1 ins))) acc)))
+        (t (xa-be-x64-se-redir (cdr xs) redir (cons ins acc)))))))
+
+;; Share duplicate framed return epilogues within a single function, returning `(cons new-ir new-cmod)`.
+;; Bare duplicate labels always redirect directly (0 extra runtime insns); non-bare multi-restore duplicates (`k >= 2`)
+;; tail-jump to the first inline epilogue only when `allow-jmp-p` is true (`-O1`/`-Os` non-runtime functions).
+(def xa-be-x64-share-epilogues (ir cmod allow-jmp-p)
+  (if (null ir)
+    (cons ir cmod)
+    (let ((ps (xa-be-x64-se-prescan ir 0 nil)))
+      (if (fx< (car ps) 2)
+        (cons ir cmod)
+        (let* ((has-jr (cdr ps))
+               (addr-m (car (xa-be-x64-dts-refs ir (map) (map))))
+               (ct (xa-be-x64-se-count ir nil has-jr allow-jmp-p addr-m (map) (map) nil)))
+          (if (not (nth 2 ct))
+            (cons ir cmod)
+            (let ((rw (xa-be-x64-se-rw ir nil has-jr allow-jmp-p addr-m (nth 0 ct) (nth 1 ct) (map) (map) cmod nil)))
+              (cons (if (fx= (map-len (nth 1 rw)) 0) (nth 0 rw) (xa-be-x64-se-redir (nth 0 rw) (nth 1 rw) nil))
+                    (nth 2 rw)))))))))
 
 ;; ============================================================================
 ;; 32-Bit Zero-Extending Scalar ALU & LEA Fusion (`xa-be-x64-pp-u32-alu`)

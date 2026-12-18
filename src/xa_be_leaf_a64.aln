@@ -768,7 +768,7 @@
 (def xa-be-a64-leaf-slot-written-p (ins off) (xa-be-a64-leaf-slot-written-s-p ins off 0))
 
 ;; W1/W2 backward divisor walk on the swept AArch64 MIR stream, following register and private-slot copies.
-(def xa-be-a64-leaf-wwalk (code preds p cur sar-p w zin ra-s seen fuel)
+(def- xa-be-a64-leaf-wwalk (code preds p cur sar-p w zin ra-s seen fuel)
   (cond
     ((or (fx< p 0) (fx<= fuel 0)) nil)
     (t

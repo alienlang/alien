@@ -294,7 +294,7 @@
   (if (fx>= v sign-bit) (fx- v mod-val) v))
 
 ;; Return true if AArch64 instruction word w cannot fall through (zero pad, RET, B, BR, BRK).
-(def xa-macho-a64-term-p (w)
+(def- xa-macho-a64-term-p (w)
   (or (fx= w 0)
       (fx= (fxand w 4294966303) 3596550144)
       (fx= (fxand w 4227858432) 335544320)
@@ -345,7 +345,7 @@
     xs))
 
 ;; Collect offsets in [0, text-sz) for all text-section symbols in defs.
-(def xa-macho-collect-text-cands (defs text-sz acc)
+(def- xa-macho-collect-text-cands (defs text-sz acc)
   (if (null defs)
     acc
     (let* ((d (car defs))
@@ -356,7 +356,7 @@
         (xa-macho-collect-text-cands (cdr defs) text-sz acc)))))
 
 ;; Record a non-relocatable branch span [min(pos,tgt), max(pos,tgt)] when it crosses [cur-start, cur-next).
-(def xa-macho-add-span (pos tgt cur-start cur-next spans)
+(def- xa-macho-add-span (pos tgt cur-start cur-next spans)
   (let ((lo (if (fx< pos tgt) pos tgt))
         (hi (if (fx> pos tgt) pos tgt)))
     (if (and (fx< lo hi) (or (fx< lo cur-start) (fx>= hi cur-next)))
@@ -366,7 +366,7 @@
       spans)))
 
 ;; Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
-(def xa-macho-scan-word-span (w pos end cur-start cur-next cands-vec spans)
+(def- xa-macho-scan-word-span (w pos end cur-start cur-next cands-vec spans)
   (let ((op6 (fxand w 4227858432)))
     (cond
       ((or (fx= op6 335544320) (fx= op6 2483027968))
@@ -474,7 +474,7 @@
 
 ;; Stream __TEXT,__text backwards in Pass 2 (when >1 atom root), patching cross-atom B/BL words and merging
 ;; BRANCH26 relocations directly with descending trel-base into flat string chunks (zero intermediate reloc/patch lists).
-(def xa-macho-stream-b26-back (s pos end rem-tr roots-vec ridx cands-vec off-sym
+(def- xa-macho-stream-b26-back (s pos end rem-tr roots-vec ridx cands-vec off-sym
                                next-end tblk tnblk tdone n-trel rblk rnblk rdone)
   (if (fx< pos 0)
     (let* ((dr (xa-macho-drain-trels-ge rem-tr -1 nil n-trel rblk rnblk rdone))
@@ -580,7 +580,7 @@
     (fx= off 0)))
 
 ;; Synthesize offset-0 local anchor symbols for non-empty sections that have symbols only at off > 0.
-(def xa-macho-add-anchors (ord idx sec-addrs sec-szs has-sym has-zero need-b26 prim-used off-sym syms-acc)
+(def- xa-macho-add-anchors (ord idx sec-addrs sec-szs has-sym has-zero need-b26 prim-used off-sym syms-acc)
   (if (fx> ord (vec-len sec-szs))
     (list idx prim-used off-sym syms-acc)
     (let ((sz (xa-macho-sec-size ord sec-szs)))
@@ -600,7 +600,7 @@
 
 ;; Build local N_SECT symbol entries, name -> (sym-idx sec-ord off) map, and text offset -> sym-idx map,
 ;; marking non-root or shadowed local symbols with N_ALT_ENTRY (0x0200) for MH_SUBSECTIONS_VIA_SYMBOLS safety.
-(def xa-macho-build-locals (locals idx has-ro sec-addrs sec-szs roots-vec need-b26 gpos prim-used off-sym loc-map syms-acc)
+(def- xa-macho-build-locals (locals idx has-ro sec-addrs sec-szs roots-vec need-b26 gpos prim-used off-sym loc-map syms-acc)
   (if (null locals)
     (list idx loc-map prim-used off-sym (reverse syms-acc))
     (let* ((d (car locals))
@@ -661,7 +661,7 @@
              (cons (list mname nty ord ndesc val) syms-acc))))))))
 
 ;; Build undefined external N_UNDF|N_EXT symbol entries (with leading '_') and name -> sym-idx map.
-(def xa-macho-build-exts (exts idx glob-seen ext-map syms-acc)
+(def- xa-macho-build-exts (exts idx glob-seen ext-map syms-acc)
   (if (null exts)
     (list idx ext-map (reverse syms-acc))
     (let* ((nm (car exts))
@@ -690,7 +690,7 @@
                 (str addend) ") for symbol " (str sym-name)))))
 
 ;; Resolve a relocation target (sym-kind, sym-name) to (sym-idx . base-off), failing closed if missing.
-(def xa-macho-resolve-target (skind sname has-ro loc-map ext-map)
+(def- xa-macho-resolve-target (skind sname has-ro loc-map ext-map)
   (cond
     ((eq skind 'ext)
      (let ((eidx (get ext-map sname)))
@@ -708,7 +708,7 @@
     (t (error (cat "xa-obj-macho-emit: invalid relocation sym-kind: " (str skind))))))
 
 ;; Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-(def xa-macho-encode-trelocs (trelocs text-sz has-ro loc-map ext-map acc)
+(def- xa-macho-encode-trelocs (trelocs text-sz has-ro loc-map ext-map acc)
   (if (null trelocs)
     (xa-macho-sort-relocs-desc (reverse acc))
     (let* ((r (car trelocs))
@@ -845,7 +845,7 @@
 
 ;; Emit the Mach-O 64-bit header, load commands (with MH_SUBSECTIONS_VIA_SYMBOLS), and 8-byte pad:
 ;; 480 bytes base, +80 with `__TEXT,__const` (`ro = #(addr size off)`), +80 with `__ALIEN,__leaf` (`leaf`).
-(def xa-macho-build-header (plat minos sdk text-sz ro data-addr data-sz data-off bss-addr bss-sz
+(def- xa-macho-build-header (plat minos sdk text-sz ro data-addr data-sz data-off bss-addr bss-sz
                             vmsize filesize trel-off n-trel drel-off n-drel
                             sym-off nsyms str-off str-sz n-loc n-extdef after-glob n-undef leaf)
   (let* ((nsects (fx+ (fx+ 3 (if (null ro) 0 1)) (if (null leaf) 0 1)))

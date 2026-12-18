@@ -16,7 +16,7 @@
 (def xa-qs-min-cells () 4)
 
 ;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
-(def xa-qs-prefault-p (ncells) (fx>= ncells 65536))
+(def- xa-qs-prefault-p (ncells) (fx>= ncells 65536))
 
 ;; Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
 ;; cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.

@@ -536,7 +536,7 @@
       (t acc))))
 
 ;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
-(def xa-air-rt-shake-fn-refs-inst (ins acc)
+(def- xa-air-rt-shake-fn-refs-inst (ins acc)
   (xa-air-rt-shake-fn-refs-inst-opts ins t acc))
 
 ;; Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).

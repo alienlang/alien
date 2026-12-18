@@ -684,7 +684,7 @@
 ;; `bn` by the runtime kind of its erased base (`xa-gtyp-member-kind-st`), as a closed union narrows a newtype member: a
 ;; held test keeps the newtype, its identity and the obligations its base owes, unless no base value can pass the test,
 ;; which leaves the branch dead (bottom); a failed test on `(? N)` leaves `nil` only when every base value passes it.
-(def xa-gtyp-narrow-nt-pred (bn inner isopt truth st0)
+(def- xa-gtyp-narrow-nt-pred (bn inner isopt truth st0)
   (let ((k (xa-gtyp-member-kind-st inner st0)))
     (cond
       (truth (cons t (if (xa-gtyp-pred-kind-may-p bn k) inner "__err__")))

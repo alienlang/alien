@@ -1367,7 +1367,7 @@
     (t (xa-typ-chk-all-ok-p rv (fx+ i 1) n))))
 
 ;; Runs gradual typechecking over `names`, parallelizing via `pmap-vec` only for large non-sandbox modules (>=1024 defs).
-(def xa-typ-chk-defuns-par (names funs ftypes stypes msets sb)
+(def- xa-typ-chk-defuns-par (names funs ftypes stypes msets sb)
   (let ((n (xa-list-len names)))
     (if (and (null sb) (fx>= n 1024))
       (let* ((nw 8)
@@ -1378,7 +1378,7 @@
       (xa-typ-chk-defuns names funs ftypes stypes msets))))
 
 ;; Runs non-generic gradual bidirectional typechecking over all module functions against their declared signatures.
-(def xa-typ-chk-defuns (names funs ftypes stypes msets)
+(def- xa-typ-chk-defuns (names funs ftypes stypes msets)
   (if (null names)
     t
     (let* ((fn (car names))
@@ -2055,7 +2055,7 @@
 
 ;; Top-level `--strict-types` structural verifier enforcing explicit parameter/return/field types and forbidding
 ;; `any` and bare unparameterized container types across user declarations and bodies.
-(def xa-strict-check-mod (mod)
+(def- xa-strict-check-mod (mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (st0 (if (null tt) nil (car (cdr tt))))
          (_ut (xa-strict-check-user-types (if (null st0) nil (xa-sb-get-val " ?user_types" st0)) st0))
@@ -2134,7 +2134,7 @@
 ;; check: the checker only validates (it returns `t` or raises), so its verdict never changes the typed module. The
 ;; check keeps the pre-strip `funs`/`tops`, so `xa-strip-let-ann-mod` never changes what it sees. A sandbox work budget
 ;; (`wlim`) always checks inline.
-(def xa-typ-gtyp-run-or-defer (defer names funs tops ft2 st0 msets wlim)
+(def- xa-typ-gtyp-run-or-defer (defer names funs tops ft2 st0 msets wlim)
   (if (and defer (null wlim))
     (cons t (list 'gtyp names funs tops ft2 st0 msets wlim))
     (cons (xa-gtyp-check-mod-lim names funs tops ft2 st0 msets wlim) nil)))

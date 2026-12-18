@@ -252,7 +252,7 @@
 
 ;; Explicit-stack scan: true when any symbol inside a type tree is a borrow head, for positions such as trait method
 ;; signatures where a borrow may appear at no depth.
-(def xa-bor-tree-has-loop (stk)
+(def- xa-bor-tree-has-loop (stk)
   (if (null stk)
     nil
     (let ((x (car stk)))
@@ -417,14 +417,14 @@
         (xa-borp-thunks-p (cdr v))))))
 
 ;; True when `kstk` contains an enclosing `par-branch` frame (lexically nested `par-let`).
-(def xa-borp-in-branch-p (kstk)
+(def- xa-borp-in-branch-p (kstk)
   (cond
     ((null kstk) nil)
     ((and (pairp (car kstk)) (eq (car (car kstk)) 'par-branch)) t)
     (t (xa-borp-in-branch-p (cdr kstk)))))
 
 ;; Raises one of the exact Pillar B diagnostics (B1, B2, B3) for a branch index.
-(def xa-borp-err (kind ctx vnm)
+(def- xa-borp-err (kind ctx vnm)
   (error
     (cond
       ((eq kind 'b1)
@@ -444,7 +444,7 @@
         state))))
 
 ;; Rejects a `par-let` branch result that is a borrowed `ubor` or an outer `!T` owner (`vuid < floor`) with B1.
-(def xa-borp-chk-result (i val floor)
+(def- xa-borp-chk-result (i val floor)
   (cond
     ((xa-bor-val-p val) (xa-borp-err 'b1 i (nth 3 val)))
     ((and (pairp val) (eq (car val) 'uvar) (< (nth 2 val) floor))
@@ -462,7 +462,7 @@
         (xa-borp-uid-name (cdr ks) vars target-uid)))))
 
 ;; Rejects any outer unique variable (`uid < floor` live before `par-let`) consumed inside branch `i` with B2.
-(def xa-borp-outer-dead (i us stop pre-dead floor env found)
+(def- xa-borp-outer-dead (i us stop pre-dead floor env found)
   (if (or (null us) (eq us stop))
     (if (null found)
       t

@@ -285,7 +285,7 @@
 ;; Substitute READ-ONLY GPR source operands of `ins` using `copy-m` so redundant copies become dead.
 ;; Never substitutes into destination/RMW operands, never places rsp/r12 in a SIB index, never substitutes rbp
 ;; (copy-m excludes rsp/rbp), and never rewrites `mov-ripr` to source r11 (far JIT invariant).
-(def xa-be-x64-peep-subst-ins (ins copy-m)
+(def- xa-be-x64-peep-subst-ins (ins copy-m)
   (if (null copy-m)
     ins
     (let ((op (car ins)))
@@ -482,7 +482,7 @@
     acc))
 
 ;; Skip unreachable straight-line non-label instructions immediately following a statically folded unconditional jump.
-(def xa-be-x64-peep-skip-dead-to-lbl (xs)
+(def- xa-be-x64-peep-skip-dead-to-lbl (xs)
   (cond
     ((null xs) nil)
     ((fx= (car (car xs)) 0) xs)
@@ -1462,7 +1462,7 @@
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
 
 ;; `(5 cc tgt)` jcc arm.
-(def xa-be-x64-peep-arm-5 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+(def- xa-be-x64-peep-arm-5 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((cc (cadr ins))
          (tgt (nth 2 ins))
          (jtbl-fn-p (or has-jtbl-p

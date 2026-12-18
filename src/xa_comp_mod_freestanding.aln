@@ -529,7 +529,7 @@
       (xa-fs-audit-lmod-fns (cdr funcs) isa leaf-set allow-priv-p allow-fp-simd (put priv-m fn-nm hp)))))
 
 ;; Mandatory strict positive freestanding AIR-L audit (Section 2.3); returns map `fn-name -> priv-p`.
-(def xa-fs-audit-lmod (lmod isa leaf-set allow-priv-p allow-fp-simd)
+(def- xa-fs-audit-lmod (lmod isa leaf-set allow-priv-p allow-fp-simd)
   (if (not (null (xa-air-mod-data lmod)))
     (error "freestanding AIR-L audit: AIR module data entries are forbidden on freestanding targets")
     (xa-fs-audit-lmod-fns (xa-air-mod-funcs lmod) isa leaf-set allow-priv-p allow-fp-simd (map))))

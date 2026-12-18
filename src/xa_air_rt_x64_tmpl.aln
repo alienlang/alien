@@ -242,7 +242,7 @@
       (xa-air-m4b-tmpl-fpre-only (cdr texts) next))))
 
 ;; True when the shard records a computed AVX2/FMA precondition for this routine.
-(def xa-air-m4b-tmpl-fpre-p (index name)
+(def- xa-air-m4b-tmpl-fpre-p (index name)
   (xa-sb-has-p name (xa-air-m4b-tmpl-fpre-table index)))
 
 ;; Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module

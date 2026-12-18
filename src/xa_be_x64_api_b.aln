@@ -408,7 +408,7 @@
       (else (xa-be-x64-ccw-ins-gpr-mask ins)))))
 
 ;; Union of the instruction masks of `ir` restricted to caller-saved GPRs + bit 16 (XMM clobber flag), or -1 if unknown.
-(def xa-be-x64-ipra-ir-mask (ir own lbl-m acc)
+(def- xa-be-x64-ipra-ir-mask (ir own lbl-m acc)
   (if (null ir)
     (fxand acc 69575)
     (let ((m (xa-be-x64-ipra-ins-mask (car ir) own lbl-m)))

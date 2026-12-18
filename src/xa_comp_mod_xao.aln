@@ -3,46 +3,46 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
-(def xa-xao-text-rel5 (opc lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-rel5 (opc lbl pos rem tbl chs defs rels)
   (if (not (xa-sb-has-p lbl tbl))
     (xa-xao-text-loop rem (+ pos 5) tbl (cons (xa-pk1-u32 opc 0) chs) defs (cons (cons (+ pos 1) lbl) rels))
     (xa-xao-text-loop rem (+ pos 5) tbl (xa-enc-rel5-raw opc lbl pos tbl chs) defs rels)))
 
 ;; Encode a 6-byte conditional `jcc` in an XAO `.text` stream, deferring unresolved external labels to relocations.
-(def xa-xao-text-jcc (cc lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-jcc (cc lbl pos rem tbl chs defs rels)
   (if (not (xa-sb-has-p lbl tbl))
     (xa-xao-text-jcc-ext cc lbl pos rem tbl chs defs rels)
     (xa-xao-text-loop rem (+ pos 6) tbl (xa-enc-jcc-raw cc lbl pos tbl chs) defs rels)))
 
 ;; Emit a placeholder 6-byte `jcc rel32` instruction with an external `TEXT_REL32` relocation entry.
-(def xa-xao-text-jcc-ext (cc lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-jcc-ext (cc lbl pos rem tbl chs defs rels)
   (let* ((ccnum (xa-cc-code cc))
          (opc2 (+ 128 ccnum))
          (pk (xa-pk2-u32 15 opc2 0)))
     (xa-xao-text-loop rem (+ pos 6) tbl (cons pk chs) defs (cons (cons (+ pos 2) lbl) rels))))
 
 ;; Encode a 7-byte RIP-relative `lea`/`mov` in an XAO `.text` stream, emitting a relocation when `lbl` is external.
-(def xa-xao-text-ripop (opc r lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-ripop (opc r lbl pos rem tbl chs defs rels)
   (if (not (xa-sb-has-p lbl tbl))
     (xa-xao-text-ripop-ext opc r lbl pos rem tbl chs defs rels)
     (xa-xao-text-loop rem (+ pos 7) tbl (xa-enc-ripop-raw opc r lbl pos tbl chs) defs rels)))
 
 ;; Emit a placeholder 7-byte RIP-relative instruction with an external `TEXT_REL32` relocation entry.
-(def xa-xao-text-ripop-ext (opc r lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-ripop-ext (opc r lbl pos rem tbl chs defs rels)
   (let* ((rex (xa-rex 1 (xa-reg-hi r) 0 0))
          (mrm (xa-modrm 0 (xa-reg-lo r) 5))
          (pk (xa-pk3-u32 rex opc mrm 0)))
     (xa-xao-text-loop rem (+ pos 7) tbl (cons pk chs) defs (cons (cons (+ pos 3) lbl) rels))))
 
 ;; Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
-(def xa-xao-text-movdqu-xrip (xmm lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-movdqu-xrip (xmm lbl pos rem tbl chs defs rels)
   (let ((sz (if (fx= (xa-reg-hi (xa-chk-reg16 xmm "movdqu-xrip")) 1) 9 8)))
     (if (not (xa-sb-has-p lbl tbl))
       (xa-xao-text-loop rem (+ pos sz) tbl (xa-enc-movdqu-xrip-ext xmm chs) defs (cons (cons (+ pos (- sz 4)) lbl) rels))
       (xa-xao-text-loop rem (+ pos sz) tbl (xa-enc-movdqu-xrip-raw xmm lbl pos tbl chs) defs rels))))
 
 ;; Assemble relaxed code IR into an XAO `.text` chunk list, recording local symbol definitions and external 32-bit relocations.
-(def xa-xao-text-loop (insts pos tbl chs defs rels)
+(def- xa-xao-text-loop (insts pos tbl chs defs rels)
   (if (null insts)
     (list pos (reverse chs) (reverse defs) (reverse rels))
     (let* ((ins (car insts))
@@ -69,13 +69,13 @@
            (xa-xao-text-loop rem (+ pos sz) tbl nchs defs rels)))))))
 
 ;; Record a string-named label's `.text` byte offset into the XAO symbol-definition list.
-(def xa-xao-text-lbl (lbl pos rem tbl chs defs rels)
+(def- xa-xao-text-lbl (lbl pos rem tbl chs defs rels)
   (if (stringp lbl)
     (xa-xao-text-loop rem pos tbl chs (cons (cons lbl pos) defs) rels)
     (xa-xao-text-loop rem pos tbl chs defs rels)))
 
 ;; Relax code IR at offset 0 and encode it into XAO `.text` chunks, definitions, and relocations.
-(def xa-xao-enc-text-chs (codeinsts)
+(def- xa-xao-enc-text-chs (codeinsts)
   (let* ((rel (xa-relax-code-chunk codeinsts 0 0 nil))
          (tbl (nth 1 rel))
          (rcode (nth 2 rel)))
@@ -92,7 +92,7 @@
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
 
 ;; Assemble normalized data IR into XAO section chunks, recording label definitions and 64-bit pointer relocations.
-(def xa-xao-data-loop (insts pos chs defs rels)
+(def- xa-xao-data-loop (insts pos chs defs rels)
   (if (null insts)
     (list pos (reverse chs) (reverse defs) (reverse rels))
     (let* ((ins (car insts))
@@ -108,13 +108,13 @@
            (xa-xao-data-loop rem (+ pos sz) nchs defs rels)))))))
 
 ;; Record a string-named label's data-section byte offset into the XAO symbol-definition list.
-(def xa-xao-data-lbl (lbl pos rem chs defs rels)
+(def- xa-xao-data-lbl (lbl pos rem chs defs rels)
   (if (stringp lbl)
     (xa-xao-data-loop rem pos chs (cons (cons lbl pos) defs) rels)
     (xa-xao-data-loop rem pos chs defs rels)))
 
 ;; Normalize data IR and encode it into XAO data chunks, definitions, and 64-bit relocations.
-(def xa-xao-enc-data-chs (datainsts)
+(def- xa-xao-enc-data-chs (datainsts)
   (let ((dnorm (xa-norm-insts datainsts))) (xa-xao-data-loop dnorm 0 nil nil nil)))
 
 ;; Encode XAO data IR into `(length hex-string defs rels)` for text-format `XAO1` objects.
@@ -129,7 +129,7 @@
 
 ;; XAO1 names are whitespace-delimited tokens: escape backslash, space, tab, LF, CR as \\ \s \t \n \r and the empty name as \e
 ;; (tools/xa_xao_linker.aln xal-unesc-slice reverses it). Names without those characters are emitted unchanged.
-(def xa-xao-esc-rep (c)
+(def- xa-xao-esc-rep (c)
   (cond
     ((equal c 92) "\\\\")
     ((equal c 32) "\\s")
@@ -139,7 +139,7 @@
     (t nil)))
 
 ;; Iteratively escape whitespace/backslash characters in an XAO1 symbol token.
-(def xa-xao-esc-loop (s i n start acc)
+(def- xa-xao-esc-loop (s i n start acc)
   (if (>= i n)
     (xa-join-rev (cons (sub s start n) acc))
     (let ((r (xa-xao-esc-rep (at s i))))
@@ -152,7 +152,7 @@
   (if (equal (len s) 0) "\\e" (xa-xao-esc-loop s 0 (len s) 0 nil)))
 
 ;; Format `(sym . offset)` section definitions as `TEXT_DEF`/`GDATA_DEF`/`MDATA_DEF`/`CDATA_DEF` XAO1 lines.
-(def xa-xao-fmt-defs (tag defs acc)
+(def- xa-xao-fmt-defs (tag defs acc)
   (if (null defs)
     acc
     (let* ((d (car defs))
@@ -160,7 +160,7 @@
       (xa-xao-fmt-defs tag (cdr defs) (cons ln acc)))))
 
 ;; Format `(offset . sym)` relocations as `TEXT_REL32` or `CDATA_REL64` XAO1 lines.
-(def xa-xao-fmt-rels (tag rels acc)
+(def- xa-xao-fmt-rels (tag rels acc)
   (if (null rels)
     acc
     (let* ((r (car rels))
@@ -168,7 +168,7 @@
       (xa-xao-fmt-rels tag (cdr rels) (cons ln acc)))))
 
 ;; Format module exports as `EXPORT <name> <clbl> <elbl> <arity>` XAO1 lines.
-(def xa-xao-fmt-exports (names mod acc)
+(def- xa-xao-fmt-exports (names mod acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -191,7 +191,7 @@
         (xa-xao-extract-user-text-end (cdr defs) lbl (cons d acc))))))
 
 ;; Format `BTBL <clbl> <elbl>` XAO1 lines for every module function (public and private `def-`).
-(def xa-xao-fmt-btbl-funs (names mod acc)
+(def- xa-xao-fmt-btbl-funs (names mod acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -203,7 +203,7 @@
       (xa-xao-fmt-btbl-funs (cdr names) mod (cons ln acc)))))
 
 ;; Format `BTBL <clbl> <elbl>` XAO1 lines for lifted-lambda closure labels owned by module functions.
-(def xa-xao-fmt-btbl-lams (items mod acc)
+(def- xa-xao-fmt-btbl-lams (items mod acc)
   (if (null items)
     acc
     (let ((it (car items)))
@@ -218,7 +218,7 @@
         (xa-xao-fmt-btbl-lams (cdr items) mod acc)))))
 
 ;; Conditionally format a `USER_TEXT_END <off>` XAO1 directive when a non-user tail boundary is recorded.
-(def xa-xao-fmt-user-text-end (ute acc)
+(def- xa-xao-fmt-user-text-end (ute acc)
   (if (null ute)
     acc
     (cons (xa-cat3 "USER_TEXT_END " (str ute) "\n") acc)))
@@ -234,7 +234,7 @@
       (xa-xao-pu-mask (cdr pu) (+ idx 1) nacc))))
 
 ;; Emit `UNIQ_EXPORT` XAO1 lines advertising exported functions that require unique (`!`) parameters.
-(def xa-xao-fmt-uniq-exports (names utbl acc)
+(def- xa-xao-fmt-uniq-exports (names utbl acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -263,7 +263,7 @@
     (xa-xao-sort-pairs (cdr xs) (xa-xao-ins-pair-loop (car xs) acc nil))))
 
 ;; Collect `?xu <name>` cross-module checked uniqueness masks stored in the module's globals map.
-(def xa-xao-collect-checked-uniq (ks globs acc)
+(def- xa-xao-collect-checked-uniq (ks globs acc)
   (if (null ks)
     acc
     (let ((k (car ks)))
@@ -276,7 +276,7 @@
         (xa-xao-collect-checked-uniq (cdr ks) globs acc)))))
 
 ;; Format sorted `(name . umask)` entries as `UNIQ_CHECKED` XAO1 lines.
-(def xa-xao-emit-uniq-checked (pairs acc)
+(def- xa-xao-emit-uniq-checked (pairs acc)
   (if (null pairs)
     acc
     (let* ((p (car pairs))
@@ -284,7 +284,7 @@
       (xa-xao-emit-uniq-checked (cdr pairs) (cons ln acc)))))
 
 ;; Emit all `UNIQ_CHECKED` XAO1 lines recording caller-verified unique-parameter masks for externs.
-(def xa-xao-fmt-uniq-checked (mod acc)
+(def- xa-xao-fmt-uniq-checked (mod acc)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
       acc
@@ -311,7 +311,7 @@
         (xa-xao-fmt-cap-exports (cdr names) mod acc)))))
 
 ;; Collect `?xc <name>` and `?xcok <name>` (setting bit 65536 for compiler-verified effect-poly/typed closure args) into a map.
-(def xa-xao-collect-checked-caps-map (ks globs mp)
+(def- xa-xao-collect-checked-caps-map (ks globs mp)
   (if (null ks)
     mp
     (let ((k (car ks)))
@@ -337,19 +337,19 @@
         (t (xa-xao-collect-checked-caps-map (cdr ks) globs mp))))))
 
 ;; Convert a checked-cap map back into `(name . mask)` pairs for `XAO1` serialization.
-(def xa-xao-map-to-pairs (ks mp acc)
+(def- xa-xao-map-to-pairs (ks mp acc)
   (if (null ks)
     acc
     (let ((k (car ks)))
       (xa-xao-map-to-pairs (cdr ks) mp (cons (cons k (get mp k)) acc)))))
 
 ;; Collect `?xc <name>` and `?xcok <name>` cross-module capability masks into `(name . mask)` pairs.
-(def xa-xao-collect-checked-caps (ks globs acc)
+(def- xa-xao-collect-checked-caps (ks globs acc)
   (let ((mp (xa-xao-collect-checked-caps-map ks globs (map))))
     (xa-xao-map-to-pairs (map-keys mp) mp acc)))
 
 ;; Format sorted `(name . cmask)` entries as `CAP_CHECKED` XAO1 lines.
-(def xa-xao-emit-cap-checked (pairs acc)
+(def- xa-xao-emit-cap-checked (pairs acc)
   (if (null pairs)
     acc
     (let* ((p (car pairs))
@@ -357,7 +357,7 @@
       (xa-xao-emit-cap-checked (cdr pairs) (cons ln acc)))))
 
 ;; Emit all `CAP_CHECKED` XAO1 lines recording capability requirements assumed for external callees.
-(def xa-xao-fmt-cap-checked (mod acc)
+(def- xa-xao-fmt-cap-checked (mod acc)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
       acc
@@ -367,7 +367,7 @@
           (xa-xao-emit-cap-checked (xa-xao-sort-pairs pairs nil) acc))))))
 
 ;; Conditionally emit a boolean XAO1 header flag line (`EFF_ESCAPE` / `PURE_IND_CALL`) when marked in globals.
-(def xa-xao-fmt-glob-flag (mod key line acc)
+(def- xa-xao-fmt-glob-flag (mod key line acc)
   (let* ((globs (xa-cmod-xcmglobs mod))
          (hit (if (null globs) nil (xa-sb-get key globs))))
     (if (and (not (null hit)) (equal (cdr hit) 1))
@@ -465,11 +465,11 @@
           (xa-xao-seed-externs (cdr extlist) mod2))))))
 
 ;; Normalize an external symbol or string name to lowercase for XAO extern table lookup.
-(def xa-xao-ext-name (sym)
+(def- xa-xao-ext-name (sym)
   (if (symbolp sym) (string-downcase (str sym)) (string-downcase sym)))
 
 ;; Emit `n` zero bytes using 8-byte, 4-byte, and 1-byte chunks for binary `XAO7` payloads.
-(def xa-zero-bytes-loop (n acc)
+(def- xa-zero-bytes-loop (n acc)
   (cond
     ((fx<= n 0) acc)
     ((fx>= n 8) (xa-zero-bytes-loop (fx- n 8) (cons (bytes-u64 0) acc)))
@@ -477,7 +477,7 @@
     (t (xa-zero-bytes-loop (fx- n 1) (cons (bytes-byte 0) acc)))))
 
 ;; Unpack a little-endian packed machine-code integer word (`cnt` bytes) into raw byte chunks.
-(def xa-pk-bytes-loop (val cnt acc)
+(def- xa-pk-bytes-loop (val cnt acc)
   (cond
     ((fx<= cnt 0) acc)
     ((fx>= cnt 4)
@@ -498,7 +498,7 @@
       (xa-pvec-chunk-bytes-loop pvec plen rvec rlen (fx+ pi 1) nri acc1))))
 
 ;; Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
-(def xa-chunks-to-bytes-loop (xs acc)
+(def- xa-chunks-to-bytes-loop (xs acc)
   (if (null xs)
     (if (null acc) "" (bytes-concat (reverse acc)))
     (let ((ch (car xs)))
@@ -522,7 +522,7 @@
   (xa-chunks-to-bytes-loop xs nil))
 
 ;; Lexicographically compare two strings byte-by-byte up to `lim`.
-(def xa-xao6-str-cmp-loop (a b i lim)
+(def- xa-xao6-str-cmp-loop (a b i lim)
   (if (fx>= i lim)
     0
     (let ((ca (at a i))
@@ -533,7 +533,7 @@
         (t 1)))))
 
 ;; Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
-(def xa-xao6-str< (a b)
+(def- xa-xao6-str< (a b)
   (let* ((la (len a))
          (lb (len b))
          (lim (if (fx< la lb) la lb))
@@ -541,7 +541,7 @@
     (if (fx= c 0) (fx< la lb) (fx< c 0))))
 
 ;; Merge two sorted lists of strings in ascending lexicographical order.
-(def xa-xao6-merge-str ((a xa-comp-str-list) (b xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
+(def- xa-xao6-merge-str ((a xa-comp-str-list) (b xa-comp-str-list) (acc xa-comp-str-list)) -> xa-comp-str-list
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -550,7 +550,7 @@
     (t (xa-xao6-merge-str (cdr a) b (cons (car a) acc)))))
 
 ;; Perform one bottom-up natural merge-sort pass over sorted string runs.
-(def xa-xao6-merge-str-pass ((runs (list xa-comp-str-list)) (acc (list xa-comp-str-list))) -> (list xa-comp-str-list)
+(def- xa-xao6-merge-str-pass ((runs (list xa-comp-str-list)) (acc (list xa-comp-str-list))) -> (list xa-comp-str-list)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
@@ -560,7 +560,7 @@
        (cons (xa-xao6-merge-str (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Partition a string list into ascending runs for bottom-up natural merge sort.
-(def xa-xao6-runs-str ((xs xa-comp-str-list) (cur-rev xa-comp-str-list) (runs (list xa-comp-str-list))) -> (list xa-comp-str-list)
+(def- xa-xao6-runs-str ((xs xa-comp-str-list) (cur-rev xa-comp-str-list) (runs (list xa-comp-str-list))) -> (list xa-comp-str-list)
   (if (null xs)
     (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
     (let ((x (car xs)))
@@ -569,14 +569,14 @@
         (xa-xao6-runs-str (cdr xs) (list x) (cons (reverse cur-rev) runs))))))
 
 ;; Repeatedly merge string runs until a single sorted list remains.
-(def xa-xao6-msort-str-runs ((runs (list xa-comp-str-list))) -> xa-comp-str-list
+(def- xa-xao6-msort-str-runs ((runs (list xa-comp-str-list))) -> xa-comp-str-list
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xa-xao6-msort-str-runs (xa-xao6-merge-str-pass runs nil)))))
 
 ;; Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
-(def xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
+(def- xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
   (if (or (null xs) (null (cdr xs)))
     xs
     (xa-xao6-msort-str-runs (xa-xao6-runs-str xs nil nil))))
@@ -623,14 +623,14 @@
     (xa-xao6-msort-fx-runs (xa-xao6-runs-fx xs nil nil))))
 
 ;; Detect whether a `.text` symbol table defines `_start` (identifying the runtime object).
-(def xa-xao6-has-start-def (defs)
+(def- xa-xao6-has-start-def (defs)
   (cond
     ((null defs) nil)
     ((equal (car (car defs)) "_start") t)
     (t (xa-xao6-has-start-def (cdr defs)))))
 
 ;; Check whether an object ID has the `o*_` prefix used to distinguish module-private symbols in `XAO7`.
-(def xa-xao6-obj-has-local-pfx (obj-id)
+(def- xa-xao6-obj-has-local-pfx (obj-id)
   (let ((n (len obj-id)))
     (and (fx>= n 3)
          (not (equal obj-id "_runtime"))
@@ -638,12 +638,12 @@
          (fx= (at obj-id (fx- n 1)) 95))))
 
 ;; Check whether a symbol is internal to the current object (prefixed by `obj-id` or a text `xbody:` label).
-(def xa-xao6-is-private-sym (sym obj-id has-pfx is-text)
+(def- xa-xao6-is-private-sym (sym obj-id has-pfx is-text)
   (or (and has-pfx (string-eq-at sym 0 obj-id))
       (and is-text (string-eq-at sym 0 "xbody:"))))
 
 ;; Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
-(def xa-xao6-split-defs-loop (defs obj-id has-pfx sec sec-len loc-map gacc)
+(def- xa-xao6-split-defs-loop (defs obj-id has-pfx sec sec-len loc-map gacc)
   (if (null defs)
     (cons (if (null gacc) "" (bytes-concat (reverse gacc))) loc-map)
     (let* ((d (car defs))
@@ -664,7 +664,7 @@
            (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 off) gacc)))))))))
 
 ;; Split `.cdata` definitions into private locals, separate `xclo:` closure exports, and ordinary global data defs.
-(def xa-xao6-split-cdata-defs-loop (defs obj-id has-pfx clen loc-map xclo-map gacc xacc)
+(def- xa-xao6-split-cdata-defs-loop (defs obj-id has-pfx clen loc-map xclo-map gacc xacc)
   (if (null defs)
     (list (if (null gacc) "" (bytes-concat (reverse gacc)))
           (if (null xacc) "" (bytes-concat (reverse xacc)))
@@ -692,7 +692,7 @@
            xacc))))))
 
 ;; Map AArch64 relocation tag strings (`CALL26`/`JUMP26`/`ADR21`/`ABS64`) to their 2-bit `XAO7` kind codes (0..3).
-(def xa-xao6-a64-rel-kind (tag)
+(def- xa-xao6-a64-rel-kind (tag)
   (cond
     ((equal tag "TEXT_REL_A64_CALL26") 0)
     ((equal tag "TEXT_REL_A64_JUMP26") 1)
@@ -701,7 +701,7 @@
     (t (error (cat "Unknown AArch64 reloc tag: " tag)))))
 
 ;; Pack AArch64 relocation kind and 29-bit byte offset into a single 32-bit word `(kind<<29 | off)` for `XAO7`.
-(def xa-xao6-pack-a64-trels (rels acc)
+(def- xa-xao6-pack-a64-trels (rels acc)
   (if (null rels)
     (reverse acc)
     (let* ((r (car rels))
@@ -715,7 +715,7 @@
         (error (cat "Malformed AArch64 XAO7 text reloc offset: " (str off)))))))
 
 ;; Resolve relocations against local definitions or intern external symbol names into a compact index table for `XAO7`.
-(def xa-xao6-intern-rels-loop (rels loc-map smap srev cnt out)
+(def- xa-xao6-intern-rels-loop (rels loc-map smap srev cnt out)
   (if (null rels)
     (list (reverse out) smap srev cnt)
     (let* ((r (car rels))
@@ -735,7 +735,7 @@
               (cons (cons off cnt) out))))))))
 
 ;; Serialize `(offset . sym-or-local-code)` relocation pairs as packed little-endian `(u32, u32)` records.
-(def xa-xao6-pack-rel-pairs-loop (rps acc)
+(def- xa-xao6-pack-rel-pairs-loop (rps acc)
   (if (null rps)
     (bytes-concat (reverse acc))
     (let ((p (car rps)))
@@ -744,24 +744,24 @@
         (cons (bytes-u32 (cdr p)) (cons (bytes-u32 (car p)) acc))))))
 
 ;; Sort x86-64 relocations by offset and serialize them into `XAO7` binary format.
-(def xa-xao6-pack-rel-pairs (rps)
+(def- xa-xao6-pack-rel-pairs (rps)
   (if (null rps) "" (xa-xao6-pack-rel-pairs-loop (xa-xao6-sort-by-car-fx rps) nil)))
 
 ;; Extract the 29-bit byte offset from packed AArch64 relocation words as a sort key.
-(def xa-xao6-tag-off29 (rps acc)
+(def- xa-xao6-tag-off29 (rps acc)
   (if (null rps)
     (reverse acc)
     (let ((p (car rps)))
       (xa-xao6-tag-off29 (cdr rps) (cons (cons (fxand (car p) 536870911) p) acc)))))
 
 ;; Sort AArch64 relocations by their 29-bit byte offset and pack them into `XAO7` binary format.
-(def xa-xao6-pack-rel-pairs-a64 (rps)
+(def- xa-xao6-pack-rel-pairs-a64 (rps)
   (if (null rps)
     ""
     (xa-xao6-pack-rel-pairs-loop (xa-air-opt-par-strip-idx (xa-xao6-sort-by-car-fx (xa-xao6-tag-off29 rps nil)) nil) nil)))
 
 ;; Serialize the deduplicated external relocation symbol table as length-prefixed binary strings.
-(def xa-xao6-pack-syms-loop (syms acc)
+(def- xa-xao6-pack-syms-loop (syms acc)
   (if (null syms)
     (bytes-concat (reverse acc))
     (let ((s (car syms)))
@@ -770,7 +770,7 @@
         (cons s (cons (bytes-u32 (len s)) acc))))))
 
 ;; Serialize exported function records into `XAO7` binary format, replacing local closure/name refs with direct offsets when possible.
-(def xa-xao6-pack-exports-loop (names mod loc-map xclo-map acc)
+(def- xa-xao6-pack-exports-loop (names mod loc-map xclo-map acc)
   (if (null names)
     (if (null acc) "" (bytes-concat (reverse acc)))
     (let* ((fn (car names))
@@ -796,7 +796,7 @@
               (cons (bytes-u32 4294967295) a1)))))))))
 
 ;; Serialize sorted `(string-key -> u64-mask)` map entries into length-prefixed binary records.
-(def xa-xao6-pack-u64-map-loop ((keys xa-comp-str-list) (mp xa-comp-u64-map) (acc xa-comp-str-list)) -> str
+(def- xa-xao6-pack-u64-map-loop ((keys xa-comp-str-list) (mp xa-comp-u64-map) (acc xa-comp-str-list)) -> str
   (if (null keys)
     (if (null acc) "" (bytes-concat (reverse acc)))
     (let ((k (car keys)))
@@ -805,12 +805,12 @@
         (cons (bytes-u64 (get mp k)) (cons k (cons (bytes-u32 (len k)) acc)))))))
 
 ;; Sort and serialize a string-to-u64 metadata map for `XAO7` uniqueness/capability sections.
-(def xa-xao6-pack-u64-map ((mp xa-comp-u64-map)) -> str
+(def- xa-xao6-pack-u64-map ((mp xa-comp-u64-map)) -> str
   (let ((keys (map-keys mp)))
     (if (null keys) "" (xa-xao6-pack-u64-map-loop (xa-xao6-sort-str-list keys) mp nil))))
 
 ;; Collect exported functions' unique-parameter bitmasks into a map for `XAO7`.
-(def xa-xao6-collect-uexp (names utbl acc)
+(def- xa-xao6-collect-uexp (names utbl acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -832,7 +832,7 @@
       (xa-xao6-pairs-to-map (cdr pairs) (put mp (string-downcase (car p)) (cdr p))))))
 
 ;; Collect caller-checked extern uniqueness bitmasks into a map for `XAO7`.
-(def xa-xao6-collect-uchk (mod)
+(def- xa-xao6-collect-uchk (mod)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
       (map)
@@ -854,20 +854,20 @@
         (if (> cmask 0) (put acc low cmask) acc)))))
 
 ;; Collect caller-checked extern capability bitmasks into a map for `XAO7`.
-(def xa-xao6-collect-cchk (mod)
+(def- xa-xao6-collect-cchk (mod)
   (let ((globs (xa-cmod-xcmglobs mod)))
     (if (null globs)
       (map)
       (xa-xao6-pairs-to-map (xa-xao-collect-checked-caps (map-keys globs) globs nil) (map)))))
 
 ;; Query whether an integer flag key (`?xe` or `?xi`) is set to 1 in the module's globals map.
-(def xa-xao6-glob-flag-p (mod key)
+(def- xa-xao6-glob-flag-p (mod key)
   (let* ((globs (xa-cmod-xcmglobs mod))
          (hit (if (null globs) nil (xa-sb-get key globs))))
     (and (not (null hit)) (equal (cdr hit) 1))))
 
 ;; Pack one `BTBL` symbol field as a direct `.cdata` offset when local (rejecting out-of-bounds local defs), else as an external symbol name.
-(def xa-xao7-pack-btbl-field (sym cmap clen need acc)
+(def- xa-xao7-pack-btbl-field (sym cmap clen need acc)
   (let ((off (get cmap sym)))
     (if (not (null off))
       (if (and (fx>= off 0) (fx<= (fx+ off need) clen))
@@ -876,7 +876,7 @@
       (cons sym (cons (bytes-u32 (len sym)) (cons (bytes-u32 4294967295) acc))))))
 
 ;; Pack `BTBL` `(clo, cstr)` records for all module functions (public and private `def-`) into `XAO7` binary chunks.
-(def xa-xao7-pack-btbl-funs (names mod cmap clen acc)
+(def- xa-xao7-pack-btbl-funs (names mod cmap clen acc)
   (if (null names)
     acc
     (let* ((fname (car names))
@@ -890,7 +890,7 @@
         (xa-xao7-pack-btbl-funs (cdr names) mod cmap clen)))))
 
 ;; Pack `BTBL` `(clo, cstr)` records for lifted-lambda closure labels owned by module functions into `XAO7` binary chunks.
-(def xa-xao7-pack-btbl-lams (items mod cmap clen acc)
+(def- xa-xao7-pack-btbl-lams (items mod cmap clen acc)
   (if (null items)
     acc
     (let ((it (car items)))
@@ -995,7 +995,7 @@
         be-bin bc-bin))))
 
 ;; Extracts variable symbols from a `mv-let`/`bind` binder list (supporting bare `x` and typed `(x T)` binders).
-(def xa-xao-mv-bnd-names (bnds acc)
+(def- xa-xao-mv-bnd-names (bnds acc)
   (if (null bnds)
     (reverse acc)
     (let ((b (car bnds)))
@@ -1007,13 +1007,13 @@
         (t (xa-xao-mv-bnd-names (cdr bnds) acc))))))
 
 ;; Builds `(list __xa_ep0 ... __xa_ep{n-1})` parameter symbols for XAO effect-poly eta-wrapping.
-(def xa-xao-mk-eta-params (idx n acc)
+(def- xa-xao-mk-eta-params (idx n acc)
   (if (>= idx n)
     (reverse acc)
     (xa-xao-mk-eta-params (+ idx 1) n (cons (sym (cat "__xa_ep" (str idx))) acc))))
 
 ;; Returns a parallel boolean mask marking parameter slots typed as effectful or effect-polymorphic `(fn ... !cap/!e)`, or `nil` if none.
-(def xa-xao-effpoly-param-mask (rawps anyp acc)
+(def- xa-xao-effpoly-param-mask (rawps anyp acc)
   (if (null rawps)
     (if anyp (reverse acc) nil)
     (let* ((ef (xa-fncap-rawt-fn-eff (car rawps)))
@@ -1021,7 +1021,7 @@
       (xa-xao-effpoly-param-mask (cdr rawps) (or anyp isep) (cons isep acc)))))
 
 ;; Looks up a function's capability mask from XAO module `globs` (` ?xf ` local or ` ?xc ` extern).
-(def xa-xao-fn-cap-mask (nm globs)
+(def- xa-xao-fn-cap-mask (nm globs)
   (let* ((low (string-downcase nm))
          (lh (xa-sb-get (cat " ?xf " low) globs)))
     (if (not (null lh))
@@ -1030,7 +1030,7 @@
         (if (null xh) 0 (cdr xh))))))
 
 ;; Returns the arity (`>= 0`) of an unshadowed effectful user/external function symbol, or `-1` if not eligible.
-(def xa-xao-eff-fn-arity (arg shad funs globs)
+(def- xa-xao-eff-fn-arity (arg shad funs globs)
   (if (or (null (symbolp arg)) (null arg) (eq arg t))
     -1
     (let* ((nm (str arg))
@@ -1045,7 +1045,7 @@
             (t -1)))))))
 
 ;; Builds a local eta-lambda `(lambda (__xa_ep0 ...) (fn __xa_ep0 ...))` for an eligible effectful function symbol, else returns `arg`.
-(def xa-xao-eta-wrap-fn (arg shad funs globs)
+(def- xa-xao-eta-wrap-fn (arg shad funs globs)
   (let ((ar (xa-xao-eff-fn-arity arg shad funs globs)))
     (if (>= ar 0)
       (let ((ps (xa-xao-mk-eta-params 0 ar nil)))
@@ -1053,7 +1053,7 @@
       arg)))
 
 ;; Wraps any direct effectful function symbol in an effect-typed or effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
-(def xa-xao-eta-wrap-call-args (args epmask shad funs globs acc)
+(def- xa-xao-eta-wrap-call-args (args epmask shad funs globs acc)
   (if (null args)
     (reverse acc)
     (let* ((a (car args))
@@ -1062,7 +1062,7 @@
       (xa-xao-eta-wrap-call-args (cdr args) (if (pairp epmask) (cdr epmask) nil) shad funs globs (cons na acc)))))
 
 ;; Wraps only the leading `npos` positional arguments of an `apply` call (leaving the trailing list argument untouched).
-(def xa-xao-eta-wrap-apply-args (args npos epmask shad funs globs acc)
+(def- xa-xao-eta-wrap-apply-args (args npos epmask shad funs globs acc)
   (if (or (null args) (<= npos 0))
     (xa-rev-prepend acc args)
     (let* ((a (car args))
@@ -1071,7 +1071,7 @@
       (xa-xao-eta-wrap-apply-args (cdr args) (- npos 1) (if (pairp epmask) (cdr epmask) nil) shad funs globs (cons na acc)))))
 
 ;; Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`).
-(def xa-xao-callee-eff-mask (cname nargs is-apply shad stypes)
+(def- xa-xao-callee-eff-mask (cname nargs is-apply shad stypes)
   (let ((low (string-downcase cname)))
     (if (or (xa-sb-has-p cname shad) (xa-sb-has-p low shad) (null stypes))
       nil
@@ -1082,7 +1082,7 @@
           nil)))))
 
 ;; Explicit-stack AST rewriter eta-wrapping direct effectful function args passed to effect-polymorphic callees in XAO units.
-(def xa-xao-eta-eval (expr shad funs globs stypes kstk)
+(def- xa-xao-eta-eval (expr shad funs globs stypes kstk)
   (if (null (pairp expr))
     (xa-xao-eta-cont expr funs globs stypes kstk)
     (let ((hd (car expr))
@@ -1186,7 +1186,7 @@
                    (cons (list 0 shad (list hd) (cdr args1) t) kstk)))))))))))
 
 ;; Starts rewriting the next `cond` clause in `xa-xao-eta-eval`.
-(def xa-xao-eta-cond-start (cls shad done funs globs stypes kstk)
+(def- xa-xao-eta-cond-start (cls shad done funs globs stypes kstk)
   (if (null cls)
     (xa-xao-eta-cont (cons 'cond (reverse done)) funs globs stypes kstk)
     (let ((cl (car cls)))
@@ -1196,7 +1196,7 @@
         (xa-xao-eta-cond-start (cdr cls) shad (cons cl done) funs globs stypes kstk)))))
 
 ;; Starts rewriting the next `case` clause body while leaving its datum keys untouched.
-(def xa-xao-eta-case-start (hd scrut cls shad done funs globs stypes kstk)
+(def- xa-xao-eta-case-start (hd scrut cls shad done funs globs stypes kstk)
   (if (null cls)
     (xa-xao-eta-cont (cons hd (cons scrut (reverse done))) funs globs stypes kstk)
     (let ((cl (car cls)))
@@ -1206,7 +1206,7 @@
         (xa-xao-eta-case-start hd scrut (cdr cls) shad (cons cl done) funs globs stypes kstk)))))
 
 ;; Continuation step for `xa-xao-eta-eval` rebuilding transformed expressions bottom-up.
-(def xa-xao-eta-cont (val funs globs stypes kstk)
+(def- xa-xao-eta-cont (val funs globs stypes kstk)
   (if (null kstk)
     val
     (let* ((fr (car kstk))
@@ -1276,14 +1276,14 @@
                (cons (list 7 (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) ndone (cdr todo)) rem)))))))))
 
 ;; Rewrites a list of expressions under lexical shadow set `shad` via `xa-xao-eta-eval`.
-(def xa-xao-eta-expr-list (exprs shad funs globs stypes acc)
+(def- xa-xao-eta-expr-list (exprs shad funs globs stypes acc)
   (if (null exprs)
     (reverse acc)
     (xa-xao-eta-expr-list (cdr exprs) shad funs globs stypes
       (cons (xa-xao-eta-eval (car exprs) shad funs globs stypes nil) acc))))
 
 ;; Applies `xa-xao-eta-expr-list` across every local function body in `names`.
-(def xa-xao-eta-funs-loop (names funs globs stypes nfuns)
+(def- xa-xao-eta-funs-loop (names funs globs stypes nfuns)
   (if (null names)
     nfuns
     (let* ((fn (car names))
@@ -1308,7 +1308,7 @@
         (xa-cmod-upd mod :funs nfuns :tops ntops)))))
 
 ;; Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
-(def xa-xao-std-conflict (std defs)
+(def- xa-xao-std-conflict (std defs)
   (if (null std)
     nil
     (let ((f (car std)))
@@ -1334,7 +1334,7 @@
         (t t)))))
 
 ;; Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`?
-(def xa-xao-has-xa-def-p (forms)
+(def- xa-xao-has-xa-def-p (forms)
   (if (null forms)
     nil
     (let* ((f (car forms))
@@ -1347,7 +1347,7 @@
         (xa-xao-has-xa-def-p (cdr forms))))))
 
 ;; Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair.
-(def xa-xao-chk-extalist (xs)
+(def- xa-xao-chk-extalist (xs)
   (cond
     ((null xs) t)
     ((not (pairp xs)) (error "Malformed XAO externs list"))
@@ -1373,7 +1373,7 @@
 
 ;; Validate a linker `(__xa_data_base "name" base)` pin: a nonempty type name and a fixnum base on the ADT tag grid
 ;; (1000 + 64 * h, 0 <= h < 100000) that `xa-data-alloc-base-loop` could have produced.
-(def xa-xao-dbase-pin-ok-p (m)
+(def- xa-xao-dbase-pin-ok-p (m)
   (and (pairp (cdr m)) (pairp (cdr (cdr m))) (null (cdr (cdr (cdr m))))
        (stringp (nth 1 m)) (> (len (nth 1 m)) 0)
        (numberp (nth 2 m)) (xa-fixnum-fits (nth 2 m))
@@ -1403,7 +1403,7 @@
     nil))
 
 ;; Pushes record field types onto `stk`, rejecting any direct compound vector length in a record field with C9.
-(def xa-xao-t21-rec-fields-push (items stk)
+(def- xa-xao-t21-rec-fields-push (items stk)
   (cond
     ((null (pairp items)) stk)
     ((and (symbolp (car items)) (not (null (car items))) (equal (string-downcase (str (car items))) "&open")) stk)
@@ -1419,7 +1419,7 @@
          (xa-xao-t21-rec-fields-push (cdr items) (if (null fty) stk (cons fty stk))))))))
 
 ;; Pushes associated-type RHS types of a `(dyn (Trait ...))` spec onto `stk`.
-(def xa-xao-t21-dyn-push (items stk)
+(def- xa-xao-t21-dyn-push (items stk)
   (cond
     ((null (pairp items)) stk)
     ((and (pairp (car items)) (xa-asm-proper-list-p (car items)) (equal (xa-list-len (car items)) 3)
@@ -1428,7 +1428,7 @@
     (t (xa-xao-t21-dyn-push (cdr items) stk))))
 
 ;; Validates and reports whether a descriptor string carries an internal `#L:` compound linear length suffix.
-(def xa-xao-t21-desc-str-p (s)
+(def- xa-xao-t21-desc-str-p (s)
   (let ((idx (string-find s "#L:" 0)))
     (if (< idx 0)
       nil
@@ -1436,7 +1436,7 @@
         (if (null slot) (error "Malformed XAO interface meta item") t)))))
 
 ;; Walks a type worklist, re-validating every compound length via `xa-vlin-parse` and returning true if any Wave-T21 length occurs.
-(def xa-xao-t21-types-chk (stk found)
+(def- xa-xao-t21-types-chk (stk found)
   (if (null stk)
     found
     (let ((x (car stk))
@@ -1470,7 +1470,7 @@
              (t (xa-xao-t21-types-chk (xa-append-fast (cdr x) rem) found)))))))))
 
 ;; Collects `:where` constraint type arguments from a generic `def` header tail onto `acc`.
-(def xa-xao-t21-where-types (xs acc)
+(def- xa-xao-t21-where-types (xs acc)
   (cond
     ((null (pairp xs)) acc)
     ((and (symbolp (car xs)) (not (null (car xs))) (equal (string-downcase (str (car xs))) ":where"))
@@ -1478,7 +1478,7 @@
     (t (xa-xao-t21-where-types (cdr xs) acc))))
 
 ;; Collects parameter types, return type, and `:where` constraint types of one `def`/`defun` form onto `acc`.
-(def xa-xao-t21-def-types (f acc)
+(def- xa-xao-t21-def-types (f acc)
   (if (null (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))))
     acc
     (let* ((hdr (nth 1 f))
@@ -1488,7 +1488,7 @@
       (if (and (car sig) (not (stringp (nth 1 sig)))) (cons (nth 1 sig) a2) a2))))
 
 ;; Collects parameter and return types from every method tuple of a `__xa_trait_meta` or `__xa_trait_meta2` record.
-(def xa-xao-t21-tmethods-types (ms acc)
+(def- xa-xao-t21-tmethods-types (ms acc)
   (if (null (pairp ms))
     acc
     (let ((m (car ms)))
@@ -1498,14 +1498,14 @@
           acc)))))
 
 ;; Collects associated-type RHS types from `__xa_impl_meta2` bindings onto `acc`.
-(def xa-xao-t21-binds-types (bs acc)
+(def- xa-xao-t21-binds-types (bs acc)
   (if (null (pairp bs))
     acc
     (xa-xao-t21-binds-types (cdr bs)
       (if (and (pairp (car bs)) (pairp (cdr (car bs)))) (cons (nth 1 (car bs)) acc) acc))))
 
 ;; Collects descriptor codes from `__xa_data_meta` variant records and raw field types from `rawvars`.
-(def xa-xao-t21-data-types (vmeta rawvars acc)
+(def- xa-xao-t21-data-types (vmeta rawvars acc)
   (cond
     ((pairp vmeta)
      (let ((v (car vmeta)))
@@ -1518,7 +1518,7 @@
     (t acc)))
 
 ;; Collects signature types from a list of `def`/`defun` forms and a template `links` stub table onto `acc`.
-(def xa-xao-t21-defs-links-types (defs links acc)
+(def- xa-xao-t21-defs-links-types (defs links acc)
   (cond
     ((pairp defs) (xa-xao-t21-defs-links-types (cdr defs) links (xa-xao-t21-def-types (car defs) acc)))
     ((pairp links)
@@ -1528,7 +1528,7 @@
     (t acc)))
 
 ;; Extracts the type-position worklist of one XIF1 metadata record `m` (a `__xa_newtype_meta` contributes its base type) for Pillar C validation and `t21` marker checks.
-(def xa-xao-t21-meta-types (m)
+(def- xa-xao-t21-meta-types (m)
   (let ((mh (string-downcase (str (car m))))
         (ml (xa-list-len m)))
     (cond
@@ -1565,19 +1565,19 @@
   (xa-xao-t21-types-chk (xa-xao-t21-def-types st nil) nil))
 
 ;; Validates a `(xif-unit <index> <t21-p>)` producer boundary item.
-(def xa-xao-t21-unit-ok-p (it)
+(def- xa-xao-t21-unit-ok-p (it)
   (and (pairp (cdr it)) (pairp (cdr (cdr it))) (null (cdr (cdr (cdr it))))
        (numberp (nth 1 it)) (null (f64p (nth 1 it))) (>= (nth 1 it) 0)
        (or (eq (nth 2 it) t) (null (nth 2 it)))))
 
 ;; Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
-(def xa-xao-t21-chk-marker (need in-grp grp-id grp-t21)
+(def- xa-xao-t21-chk-marker (need in-grp grp-id grp-t21)
   (if (and need (or (null in-grp) (null grp-t21)))
     (error (cat "cross-unit interface of " (cat (if in-grp grp-id "unknown") " uses Wave-T21 records without the t21 marker")))
     t))
 
 ;; Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
-(def xa-xao-chk-meta-item-p (it in-grp grp-t21)
+(def- xa-xao-chk-meta-item-p (it in-grp grp-t21)
   (and (pairp (cdr it)) (null (cdr (cdr it)))
        (let ((m (nth 1 it)))
          (and (pairp m) (symbolp (car m))
@@ -1604,7 +1604,7 @@
                                   (equal (cdr m) (list "t21")))))))))))
 
 ;; Group-by-group validator for `xa-xao-chk-ifitems`: checks item shapes, grammar, and per-producer `t21` provenance.
-(def xa-xao-chk-ifitems-grp (xs in-grp grp-id grp-t21 seen-pre)
+(def- xa-xao-chk-ifitems-grp (xs in-grp grp-id grp-t21 seen-pre)
   (cond
     ((null xs) t)
     ((not (pairp xs)) (error "Malformed XAO interface items"))
@@ -1665,7 +1665,7 @@
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
 
 ;; Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines.
-(def xa-xao-fmt-rels-a64 (rels acc)
+(def- xa-xao-fmt-rels-a64 (rels acc)
   (if (null rels)
     acc
     (let* ((r (car rels))
@@ -1673,7 +1673,7 @@
       (xa-xao-fmt-rels-a64 (cdr rels) (cons ln acc)))))
 
 ;; Serialize an AArch64 compiled object (with `ARCH aarch64` header) into `XAO1` text format.
-(def xa-xao-format-a64 (objid initsym tres gres mres cres expnames mod user-text-end)
+(def- xa-xao-format-a64 (objid initsym tres gres mres cres expnames mod user-text-end)
   (let* ((a0 (cons (xa-cat3 "XAO1 " objid "\n") nil))
          (a0a (cons "ARCH aarch64\n" a0))
          (a1 (cons (xa-cat3 "INIT " initsym "\n") a0a))
@@ -1777,7 +1777,7 @@
         (if (null h) dst (xa-sb-put k (cdr h) dst))))))
 
 ;; Emit AArch64 branch trampolines for the five runtime-to-stdlib hooks when building the stdlib object.
-(def xa-xao-opt-hooks-a64 (local-set force)
+(def- xa-xao-opt-hooks-a64 (local-set force)
   (if (not (or force (not (null (xa-sb-get "xa-std-parse-lisp" local-set)))))
     nil
     (list
@@ -1896,15 +1896,15 @@
         (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
 
 ;; Compile one AArch64 module into `XAO1` text format.
-(def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
+(def- xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems nil nil))
 
 ;; Compile one AArch64 module into `XAO7` binary format.
-(def xa-compile-xao7-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
+(def- xa-compile-xao7-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
 
 ;; Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
-(def xa-compile-rt-xao-a64-fmt (xao7-p) (!io !try)
+(def- xa-compile-rt-xao-a64-fmt (xao7-p) (!io !try)
   (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "aarch64"))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
@@ -2027,7 +2027,7 @@
 ;;; ============================================================================
 
 ;; Verify that `s` is a valid 64-character lowercase hexadecimal digest.
-(def xa-mc-hex64-loop (s i)
+(def- xa-mc-hex64-loop (s i)
   (if (fx>= i 64)
     t
     (let ((c (byte s i)))
@@ -2049,14 +2049,14 @@
     (and (eq (at r 0) 'ok) (not (null (at r 1))))))
 
 ;; Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
-(def xa-mc-rand-uuid () (!fs-ro !try)
+(def- xa-mc-rand-uuid () (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file "/proc/sys/kernel/random/uuid")))))
     (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx>= (len (at r 1)) 36))
       (sub (at r 1) 0 36)
       nil)))
 
 ;; Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
-(def xa-modcache-read (path key) (!fs-ro !try)
+(def- xa-modcache-read (path key) (!fs-ro !try)
   (let ((sr (xa-try (lambda () (sys-lstat path)))))
     (if (not (and (eq (at sr 0) 'ok) (pairp (at sr 1))
                   (fx= (nth 2 (at sr 1)) 33152) (fx<= (car (at sr 1)) 33554432)))
@@ -2079,7 +2079,7 @@
                       nil)))))))))))
 
 ;; Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
-(def xa-modcache-write (mc-dir path key payload) (!fs !exec !try)
+(def- xa-modcache-write (mc-dir path key payload) (!fs !exec !try)
   (let ((id (xa-mc-rand-uuid)))
     (if (null id)
       nil
@@ -2108,7 +2108,7 @@
         (t (xa-mc-nonfinite-f64-p rem))))))
 
 ;; Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
-(def xa-modcache-read-forms-file (mc-dir comp-fp fpath) (!fs !exec !try)
+(def- xa-modcache-read-forms-file (mc-dir comp-fp fpath) (!fs !exec !try)
   (let* ((raw (read-file fpath))
          (src-h (xa-xif-sha256-hex raw))
          (key (xa-xif-sha256-hex (cat "ALNMC2-FORMS\n" (cat comp-fp (cat "\n" (cat (str (len raw)) (cat "\n" src-h)))))))

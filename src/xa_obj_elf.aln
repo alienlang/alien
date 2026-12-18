@@ -251,7 +251,7 @@
     (t (error (cat "xa-obj-elf-emit: invalid section " (str sec))))))
 
 ;; Map symbol kind (func, obj, notype) to ELF64 STT_* constant.
-(def xa-obj-elf-sym-type (kind)
+(def- xa-obj-elf-sym-type (kind)
   (cond
     ((or (eq kind 'func) (equal kind "func")) 2)
     ((or (eq kind 'obj) (equal kind "obj")) 1)
@@ -324,7 +324,7 @@
     a))
 
 ;; Resolve an internal relocation target symbol against local-defs, verifying existence and section match.
-(def xa-obj-elf-resolve-local (skind sname local-m)
+(def- xa-obj-elf-resolve-local (skind sname local-m)
   (let ((ldef (get local-m sname)))
     (if (null ldef)
       (error (cat "xa-obj-elf-emit: unresolved internal reloc symbol: " sname))
@@ -341,7 +341,7 @@
       idx)))
 
 ;; Validate and resolve one x86-64 .text relocation record into (off sym-idx r-type r-addend).
-(def xa-obj-elf-decode-x64-treloc (r text-sz local-m ext-idx-m)
+(def- xa-obj-elf-decode-x64-treloc (r text-sz local-m ext-idx-m)
   (let* ((off (xa-obj-tr-off r))
          (kind (xa-obj-tr-kind r))
          (skind (xa-obj-tr-skind r))

@@ -1709,7 +1709,7 @@
 ;; Body of rt_wasm_reset_state, run when a host entry finds `$act == 1` (an uncatchable trap killed the previous
 ;; activation): with no suspended host import return to idle baseline, else roll back to the innermost `$imp_rec`
 ;; record while clearing dead tail-guard state and `xa-try` cells for the fresh activation.
-(def xa-be-wasm-reset-state-body (mc)
+(def- xa-be-wasm-reset-state-body (mc)
   (let* ((zero (xa-obj-wasm-i64-const 0 nil))
          (try-clr (if (xa-be-wasm-uses-try-p mc)
                     (xa-be-wasm-asm nil
@@ -2118,7 +2118,7 @@
         (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)
         (i32 1) (gset (xa-be-wasm-g-act))))))
 
-(def xa-be-wasm-enter (mc acc) (xa-be-wasm-enter-dflt nil mc acc))
+(def- xa-be-wasm-enter (mc acc) (xa-be-wasm-enter-dflt nil mc acc))
 
 ;; Leave wasm for the host: pop lazy re-entry record (restoring `$act = 2`) when `$imp_rec != 0`, else set `$act = 0`.
 (def- xa-be-wasm-leave-mc (mc acc)

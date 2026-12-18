@@ -758,7 +758,7 @@
           (t (put acc k (cons (if (fx> e (car cur)) e (car cur)) t))))))))
 
 ;; Pack spill homes by strictly separated GC/raw banks with optional partner/hole reuse, expired reuse, and copy-class sharing.
-(def xa-air-ra-pack-spill-slots (ivs allow-gc-p locs gbk rbk sizes cends cslots hole-ok)
+(def- xa-air-ra-pack-spill-slots (ivs allow-gc-p locs gbk rbk sizes cends cslots hole-ok)
   (if (null ivs)
     (vec locs (vec-ref gbk 2) (vec-ref rbk 2) sizes)
     (let* ((iv (car ivs)) (vid (vec-ref iv 0)) (rk (xa-air-ra-rep-kind (vec-ref iv 1)))
@@ -1038,7 +1038,7 @@
 ;; Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
 ;; argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
 ;; entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
-(def xa-air-ra-param-prefs (params vregs target lay gidx fidx m)
+(def- xa-air-ra-param-prefs (params vregs target lay gidx fidx m)
   (if (null params)
     m
     (let* ((vid (car params))
@@ -1262,7 +1262,7 @@
 ;; `ord` with depths `dv` and spans `spans`, where the competing intervals fill the `thr` registers raws may use), or nil
 ;; when no position does, `thr` is not positive, the function is acyclic (`dv` is nil), or fewer than `thr` scratch
 ;; intervals exist.
-(def xa-air-ra-raw-pressure-maxp (ivs (thr i64) ord dv spans)
+(def- xa-air-ra-raw-pressure-maxp (ivs (thr i64) ord dv spans)
   (if (or (fx<= thr 0) (null dv))
     nil
     (let* ((mc (xa-air-ra-rp-max-and-cnt ivs -1 0 thr))

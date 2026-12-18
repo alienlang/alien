@@ -387,7 +387,7 @@
 
 ;; Prove AArch64 GPR `r` (specifically `x16` after a spilled `raw-f64` copy pair) is never read before being
 ;; defined on any reachable path from index `start` (catches `ret`, branch, ALU, move, store, and unknown-op reads).
-(def xa-be-a64-leaf-reg-dead-p (code start r lbls bail)
+(def- xa-be-a64-leaf-reg-dead-p (code start r lbls bail)
   (xa-be-a64-leaf-reg-dead-wl code (list start) r lbls bail (map)))
 (def- xa-be-a64-leaf-reg-dead-wl (code wl r lbls bail seen)
   (if (null wl)
@@ -925,7 +925,7 @@
 ;; test never satisfies W1 (Sol R2-H1). W2: only a zero or ordered nonzero test of the chain register (or a straight-line
 ;; copy alias proved equal by `same-val-p`) whose nonzero edge leads to the division, never a constant. Copy links are
 ;; `mov cur, src` and, ONLY under `('w2 . t)`, at most one `sar cur, 3` whose input carries a MIR low3-zero proof.
-(def xa-be-x64-leaf-wwalk (code lbls preds p cur sar-p w zin seen fuel)
+(def- xa-be-x64-leaf-wwalk (code lbls preds p cur sar-p w zin seen fuel)
   (cond
     ((or (fx< p 0) (fx<= fuel 0)) nil)
     (t
@@ -1213,7 +1213,7 @@
 ;; `xor eax, eax` / `xor rax, rax`. Returns the division's own rdx clobbers for the operand bindings, the `cqo` with
 ;; shadow [i - 1, i - 1] and, when the proved guard materializes INT64_MIN in rdx at d, that instruction (Sol R3-H1)
 ;; with its exact CFG shadow (Neon R4-H1: a `jne ok` falls through with rdx still INT64_MIN); nil when the proof fails.
-(def xa-be-x64-leaf-sdiv-ex (code lbls preds i rd)
+(def- xa-be-x64-leaf-sdiv-ex (code lbls preds i rd)
   (let* ((k (fx- i 2)) (lab (if (fx>= k 0) (vec-ref code k) nil)) (cq (cons (fx- i 1) (fx- i 1))))
     (if (and (pairp lab) (equal (car lab) 0))
       (let* ((js (if (has preds (nth 1 lab)) (get preds (nth 1 lab)) nil))
@@ -1318,7 +1318,7 @@
 ;; the dividend `rax` and the divisor. Those proofs yield ex, the indices of exactly this division's own rdx clobbers and
 ;; their shadows (Sol R3-H1, Neon R4-H1), the only rdx writes either operand binding exempts; then the divisor proof runs
 ;; under the division's own witness.
-(def xa-be-x64-leaf-div-scan (code lbls preds i wits zin done)
+(def- xa-be-x64-leaf-div-scan (code lbls preds i wits zin done)
   (if (fx>= i (vec-len code))
     t
     (let* ((ins (vec-ref code i))

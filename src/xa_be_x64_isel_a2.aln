@@ -859,7 +859,7 @@
           (xa-be-x64-store-gpr dst-xloc 0))))))
 
 ;; Direct fixed-arg call setup (a0..a5 -> rdi..r9, xmm0..xmm7, overflow -> gs:[512..])
-(def xa-be-x64-split-call-args (args gidx fidx eidx vmap valtbl loc-map reg-pairs imm-regs extras)
+(def- xa-be-x64-split-call-args (args gidx fidx eidx vmap valtbl loc-map reg-pairs imm-regs extras)
   (if (null args)
     (if (fx> eidx 1024)
       (error (cat "x64 call extra-args overflow: max 1024 qwords, got " (str eidx)))
@@ -1019,7 +1019,7 @@
   (fx<= n 8))
 
 ;; Receive multi-value return slots 4..7 from gs:[232..256], clamping missing values to nil via mv-count.
-(def xa-be-x64-emit-recv-mv-extra-4plus (xlocs lives idx fr st)
+(def- xa-be-x64-emit-recv-mv-extra-4plus (xlocs lives idx fr st)
   (cond
     ((or (null xlocs) (null lives)) st)
     ((not (xa-be-x64-mv-off-ok-p idx))

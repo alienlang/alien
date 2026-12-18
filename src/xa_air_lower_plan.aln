@@ -1860,7 +1860,7 @@
 ;; nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
 ;; whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
 ;; kind and a module function head its `!T` return kind, else the builtin step.
-(def xa-air-l-uniq-form-step (hn args sh env st)
+(def- xa-air-l-uniq-form-step (hn args sh env st)
   (let ((argc (xa-list-len args)))
     (cond
       ((equal hn "if") (if (fx= argc 3) (list (cons (nth 1 args) sh) (cons (nth 2 args) sh)) nil))
@@ -2657,7 +2657,7 @@
         (cons (list 'sw-arm (car it) (list 'blk-ref ab margs)) acc)))))
 
 ;; Emit a balanced binary search tree of `l.lt`/`l.eq` compares over sorted vector `arr` using an explicit worklist.
-(def xa-air-l-case-fx-emit-bst (work arr kv ab-map def-b st)
+(def- xa-air-l-case-fx-emit-bst (work arr kv ab-map def-b st)
   (if (null work)
     st
     (let* ((item (car work))
@@ -2850,7 +2850,7 @@
 
 ;; Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
 ;; raises "Capability violation"); returns the state positioned in a fresh fall-through block.
-(def xa-air-l-emit-sb2-br (b-tier1 st)
+(def- xa-air-l-emit-sb2-br (b-tier1 st)
   (let* ((cr (xa-air-l-emit-sb2-test st))
          (bo (xa-air-l-fresh-blk "sbo_" (cdr cr))))
     (->> (cdr bo)

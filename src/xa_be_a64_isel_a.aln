@@ -283,7 +283,7 @@
 (def xa-be-a64-extra-arg-slot-ok-p (eidx rk) (let ((nq (if (eq rk 'simd) 2 1))) (fx<= (fx+ eidx nq) 1024)))
 
 ;; Split incoming parameters into AAPCS64 register parcopy pairs (8 GPR, 8 FPR) and `[x28 + 512..]` overflow loads.
-(def xa-be-a64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
+(def- xa-be-a64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
   (if (null params)
     (if (fx> eidx 1024)
       (error (cat "A64 entry extra-args overflow: max 1024 qwords, got " (str eidx)))
@@ -370,7 +370,7 @@
       (xa-be-a64-clo-self-pairs (cdr vids) loc-map live-m (if (null lh) acc (cons (cons lh "x9") acc))))))
 
 ;; Resolve and emit cycle-free entry parameter and `x9` closure-self copies plus overflow parameter loads.
-(def xa-be-a64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
+(def- xa-be-a64-emit-entry-params (air-fn ra-res loc-map vmap fr target clo-self-vids st)
   (if (xa-air-int-fn-v2-p air-fn)
     (xa-be-a64-emit-entry-params-v2 air-fn ra-res loc-map vmap fr target clo-self-vids st)
     (let* ((params (xa-air-fn-params air-fn))
@@ -1460,7 +1460,7 @@
           (xa-be-a64-emit-csp-scrub-gc-cold-onto (cdr saves) fr keep-nil c1))))))
 
 ;; Emit cold-path saves for a cold safepoint onto codegen state.
-(def xa-be-a64-emit-csp-saves-cold (saves fr st)
+(def- xa-be-a64-emit-csp-saves-cold (saves fr st)
   (if (null saves) st (list (nth 0 st) (xa-be-a64-emit-csp-saves-cold-onto saves fr (nth 1 st)) (nth 2 st))))
 
 ;; Emit cold-path reloads followed by GC-save-slot nil scrubbing onto codegen state.
@@ -1473,7 +1473,7 @@
 
 ;; Emit fast bump-pointer allocation (`x27`/`x26`) for constant 8B-aligned sizes, supporting batched
 ;; nursery checks (`alloc-batch-total` / `alloc-batch-member`) and cold-safepoint `rt_alloc` fallback.
-(def xa-be-a64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr st)
+(def- xa-be-a64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr st)
   (let* ((dg (xa-be-x64-op-gpr-id dst-xloc))
          (r-dst (if (fx>= dg 0) dg 17)))
     (if batch-member-p
@@ -1780,7 +1780,7 @@
           (xa-be-a64-store-gpr dst-xloc 0))))))
 
 ;; Direct fixed-arg call setup (a0..a7 -> x0..x7, d0..d7, overflow -> [x28 + 512..])
-(def xa-be-a64-split-call-args (args gidx fidx eidx vmap valtbl loc-map reg-pairs imm-regs extras)
+(def- xa-be-a64-split-call-args (args gidx fidx eidx vmap valtbl loc-map reg-pairs imm-regs extras)
   (if (null args)
     (if (fx> eidx 1024)
       (error (cat "A64 call extra-args overflow: max 1024 qwords, got " (str eidx)))
@@ -1916,7 +1916,7 @@
   (case i (0 "x0") (1 "x1") (2 "x2") (3 "x3") (4 "x4") (5 "x5") (6 "x6") (7 "x7") (else nil)))
 
 ;; Fill live secondary multi-value destinations with tagged nil when the callee returned a single value.
-(def xa-be-a64-emit-recv-fill-nil-xlocs (xlocs lives st)
+(def- xa-be-a64-emit-recv-fill-nil-xlocs (xlocs lives st)
   (if (or (null xlocs) (null lives))
     st
     (xa-be-a64-emit-recv-fill-nil-xlocs (cdr xlocs) (cdr lives)
@@ -1939,7 +1939,7 @@
     (t (xa-be-a64-any-live-in-n-p (cdr lives) (fx- cnt 1)))))
 
 ;; Clamp live secondary return registers (`x1..x{max-reg}`) to tagged nil (`x16 = 7`) using `csel` against `mv-count`.
-(def xa-be-a64-clamp-mv-regs-loop (idx max-reg lives st)
+(def- xa-be-a64-clamp-mv-regs-loop (idx max-reg lives st)
   (if (or (fx> idx max-reg) (null lives))
     st
     (xa-be-a64-clamp-mv-regs-loop (fx+ idx 1) max-reg (cdr lives)
@@ -1954,7 +1954,7 @@
 (def xa-be-a64-fp-ret-count-ok-p (n) (fx<= n 8))
 
 ;; Receive multi-value return slots 8..11 from `[x28 + 232..256]`, clamping missing values to nil via `mv-count`.
-(def xa-be-a64-emit-recv-mv-extra-8plus (xlocs lives idx fr st)
+(def- xa-be-a64-emit-recv-mv-extra-8plus (xlocs lives idx fr st)
   (cond
     ((or (null xlocs) (null lives)) st)
     ((not (xa-be-a64-mv-off-ok-p idx))
@@ -2116,7 +2116,7 @@
 ;;; ============================================================================
 
 ;; Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes.
-(def xa-be-a64-emit-recv-results-ex (dsts loc-map vmap fr use-cnt-m st)
+(def- xa-be-a64-emit-recv-results-ex (dsts loc-map vmap fr use-cnt-m st)
   (if (null dsts)
     st
     (let* ((sp (xa-be-a64-split-recv-dsts-ex dsts loc-map vmap fr use-cnt-m 0 nil nil nil nil))
@@ -2434,7 +2434,7 @@
       (xa-be-a64-load-tier2-params (cdr t2-loads) fr st1))))
 
 ;; Emit entry parameter copies for an AArch64 `raw-f64-v2` function (Tier-1 `d16..d23` + Tier-2 `[x29 + 16 + 8*j]`).
-(def xa-be-a64-emit-entry-params-v2 (air-fn ra-res loc-map vmap fr target clo-self-vids st)
+(def- xa-be-a64-emit-entry-params-v2 (air-fn ra-res loc-map vmap fr target clo-self-vids st)
   (let* ((params (xa-air-fn-params air-fn))
          (live-m (xa-be-a64-fr-live-m fr))
          (lay (xa-air-int-fn-layout air-fn target))
