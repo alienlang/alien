@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Malformed `(dyn Display Extra)` in a macro template must be rejected rather than silently dropping `Extra`.
+
+(module m
+  (export Display def-bad-dyn)
+
+  (trait (Display a) (show ((x a)) -> i64))
+  (impl (Display i64)
+    ;; Returns the integer value.
+    (def show ((x i64)) -> i64 x))
+
+  ;; Template emitting malformed `(dyn Display Extra)`.
+  (defmacro def-bad-dyn (fname)
+    `(def ,fname ((d (dyn Display Extra))) -> i64
+       (show d))))
+
+(import m :as m)
+(m/def-bad-dyn bad-show)
+
+;; Invokes the malformed dyn function.
+(def main () -> i64 (bad-show (pack-dyn m/Display 42)))
