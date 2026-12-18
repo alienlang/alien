@@ -46,7 +46,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
   - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
   - **Capabilities:** `!actors` (plus `!io`/`!net`/`!fs` as needed)
   - **Execution Backing:** M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64)
-  - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`0.69 KiB/actor` peak RSS at 50k in the [fan-out benchmark](../bench/acr/conc_bench/README.md), `0.56 KiB/actor` at 500k in the [scale scorecard](../bench/acr/proto_bench/README.md))
+  - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`0.64 KiB/actor` peak RSS at 50k in the [fan-out benchmark](../bench/acr/conc_bench/README.md), `0.57 KiB/actor` at 500k in the [scale scorecard](../bench/acr/proto_bench/README.md))
   - **Best For:** Hundreds to 500k+ concurrent actors, high-fanout HTTP/HTTPS/TCP/UDP/Unix servers, distributed nodes, fault-tolerant supervision trees, preemptive fairness, rapid actor churn
 
 Default stock builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime code and pay **zero runtime overhead**.
@@ -741,71 +741,71 @@ See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and th
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 - **`pingpong` (`100k` rounds / `200k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **54.25** (10.85 ms)
-  - **Go (`go1.27.3`):** 168.29 (33.66 ms)
-  - **Erlang (`OTP-26`):** 234.05 (46.81 ms)
-  - **Node.js (`v24.19.0`):** 231.74 (46.35 ms)
-  - **C (`pthreads`/`epoll`):** 9,175.38 (1,835.08 ms)
-  - **Rust (`std`):** 9,043.81 (1,808.76 ms)
+  - **Alien ACR:** **50.83** (10.16 ms)
+  - **Go (`go1.27.3`):** 150.69 (30.14 ms)
+  - **Erlang (`OTP-26`):** 220.45 (44.09 ms)
+  - **Node.js (`v24.19.0`):** 193.44 (38.69 ms)
+  - **C (`pthreads`/`epoll`):** 6,926.74 (1,385.35 ms)
+  - **Rust (`std`):** 7,617.77 (1,523.55 ms)
 - **`ring` (`N=1,000`, `M=100` / `100k` hops):**
   - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **120.57** (12.05 ms)
-  - **Go (`go1.27.3`):** 210.73 (21.07 ms)
-  - **Erlang (`OTP-26`):** 400.67 (40.07 ms)
-  - **Node.js (`v24.19.0`):** 358.77 (35.88 ms)
-  - **C (`pthreads`/`epoll`):** 14,896.83 (1,489.68 ms)
-  - **Rust (`std`):** 17,090.37 (1,709.04 ms)
+  - **Alien ACR:** **107.33** (10.73 ms)
+  - **Go (`go1.27.3`):** 182.05 (18.20 ms)
+  - **Erlang (`OTP-26`):** 305.61 (30.56 ms)
+  - **Node.js (`v24.19.0`):** 333.37 (33.34 ms)
+  - **C (`pthreads`/`epoll`):** 9,180.01 (918.00 ms)
+  - **Rust (`std`):** 10,020.43 (1,002.04 ms)
 - **`fanout` (live barrier + sum `1..N`):**
   - **Metric:** wall ms / VmHWM (`KB/actor`)
-  - **Alien ACR:** **40.70 ms / 34,528 KB** (0.69 KB/act, N=50k)
-  - **Go (`go1.27.3`):** 108.05 ms / 140,904 KB (2.82 KB/act, N=50k)
-  - **Erlang (`OTP-26`):** 278.76 ms / 195,460 KB (3.91 KB/act, N=50k)
-  - **Node.js (`v24.19.0`):** 124.99 ms / 182,620 KB (3.65 KB/act, N=50k)
-  - **C (`pthreads`/`epoll`):** 42.24 ms / 7,972 KB (7.97 KB/act, N=1k OS-limit)
-  - **Rust (`std`):** 52.94 ms / 9,336 KB (9.34 KB/act, N=1k OS-limit)
+  - **Alien ACR:** **31.55 ms / 31,872 KB** (0.64 KB/act, N=50k)
+  - **Go (`go1.27.3`):** 89.69 ms / 138,256 KB (2.77 KB/act, N=50k)
+  - **Erlang (`OTP-26`):** 233.22 ms / 199,424 KB (3.99 KB/act, N=50k)
+  - **Node.js (`v24.19.0`):** 113.35 ms / 183,904 KB (3.68 KB/act, N=50k)
+  - **C (`pthreads`/`epoll`):** 33.96 ms / 7,972 KB (7.97 KB/act, N=1k OS-limit)
+  - **Rust (`std`):** 39.32 ms / 9,332 KB (9.33 KB/act, N=1k OS-limit)
 - **`churn` (`N=10,000`, `batch=64`):**
   - **Metric:** us/actor (wall ms)
-  - **Alien ACR:** **0.45** (4.50 ms)
-  - **Go (`go1.27.3`):** 1.06 (10.63 ms)
-  - **Erlang (`OTP-26`):** 3.64 (36.42 ms)
-  - **Node.js (`v24.19.0`):** 0.71 (7.07 ms)
-  - **C (`pthreads`/`epoll`):** 24.51 (245.09 ms)
-  - **Rust (`std`):** 33.05 (330.46 ms)
+  - **Alien ACR:** **0.41** (4.19 ms)
+  - **Go (`go1.27.3`):** 0.77 (7.70 ms)
+  - **Erlang (`OTP-26`):** 2.87 (28.67 ms)
+  - **Node.js (`v24.19.0`):** 0.62 (6.22 ms)
+  - **C (`pthreads`/`epoll`):** 16.74 (167.43 ms)
+  - **Rust (`std`):** 21.16 (211.65 ms)
 - **`http_ka` (`64x200` = `12,800` reqs):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** **494,551.4** (114.4 / 303.6 us, 4,936 KB)
-  - **Go (`go1.27.3`):** 164,666.5 (294.2 / 1,536.0 us, 14,544 KB)
-  - **Erlang (`OTP-26`):** 181,148.7 (294.6 / 564.5 us, 68,572 KB)
-  - **Node.js (`v24.19.0`):** 84,123.2 (450.4 / 3,077.4 us, 351,392 KB)
-  - **C (`pthreads`/`epoll`):** 418,190.1 (107.1 / 290.0 us, 2,240 KB)
-  - **Rust (`std`):** 362,490.4 (56.0 / 1,366.9 us, 3,488 KB)
+  - **Alien ACR:** 479,934.7 (101.8 / 291.9 us, 5,292 KB)
+  - **Go (`go1.27.3`):** 176,651.4 (275.1 / 1,359.8 us, 14,204 KB)
+  - **Erlang (`OTP-26`):** 186,464.1 (307.3 / 877.4 us, 69,452 KB)
+  - **Node.js (`v24.19.0`):** 77,678.7 (541.4 / 3,174.7 us, 349,332 KB)
+  - **C (`pthreads`/`epoll`):** **480,427.4** (90.5 / 248.1 us, 2,260 KB)
+  - **Rust (`std`):** 429,485.9 (46.7 / 1,392.6 us, 3,500 KB)
 - **`http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`):**
   - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
-  - **Alien ACR:** **451,124.6** (119.9 / 339.8 us, 4,824 KB)
-  - **Go (`go1.27.3`):** 166,105.7 (293.6 / 1,531.8 us, 14,596 KB)
-  - **Erlang (`OTP-26`):** 170,247.4 (288.4 / 695.3 us, 69,164 KB)
-  - **Node.js (`v24.19.0`):** 75,438.5 (497.5 / 3,657.5 us, 348,000 KB)
-  - **C (`pthreads`/`epoll`):** 386,060.2 (120.7 / 420.2 us, 2,248 KB)
-  - **Rust (`std`):** 369,325.3 (65.5 / 1,449.3 us, 3,496 KB)
+  - **Alien ACR:** 480,995.9 (90.5 / 321.9 us, 5,464 KB)
+  - **Go (`go1.27.3`):** 173,946.4 (272.9 / 1,397.7 us, 15,032 KB)
+  - **Erlang (`OTP-26`):** 175,917.8 (259.7 / 637.7 us, 68,644 KB)
+  - **Node.js (`v24.19.0`):** 69,489.1 (583.4 / 3,497.9 us, 349,608 KB)
+  - **C (`pthreads`/`epoll`):** **492,970.1** (99.3 / 264.0 us, 2,220 KB)
+  - **Rust (`std`):** 428,921.2 (52.0 / 1,599.2 us, 3,480 KB)
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `a3bc8eee5f`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 7 runs, stdlib-only with zero external packages, commit `a4e24d6433`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 Summary of the [six-language harness](../bench/acr/conc_bench/README.md) above:
 
 - **Actor workloads:** Alien leads all four at matched counts (`fanout` compares the four 50,000-actor green runtimes; C/Rust run 1,000 OS threads).
-- **Repeated-request `http_ka`:** **494,551.4 req/s** (**1.18x** C `epoll`, **1.36x** Rust `std`).
-- **Unique-request-ID `http_ka_varied`:** **451,124.6 req/s** (**1.17x** C `epoll`, **1.22x** Rust `std`).
-- **Closest latency rivals:** C has lower p99 on repeated requests (**290.0 µs** vs **303.6 µs**); Alien has lower p99 on varied requests (**339.8 µs** vs **420.2 µs** for C).
+- **Repeated-request `http_ka`:** **479,934.7 req/s** (**1.12x** Rust `std`, **2.72x** Go, near-tie `-0.1%` vs C `epoll` `480,427.4`).
+- **Unique-request-ID `http_ka_varied`:** **480,995.9 req/s** (**1.12x** Rust `std`, **2.77x** Go, within `-2.4%` of C `epoll` `492,970.1`).
+- **Closest latency rivals:** C has lower p99 on repeated requests (**248.1 µs** vs **291.9 µs**) and varied requests (**264.0 µs** vs **321.9 µs**); Alien has lower p50 on varied requests (**90.5 µs** vs **99.3 µs** for C).
 
 ### ACR vs. Stock OS Threads & Scale
 
 The [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies ten workloads, including fresh and resumed TLS 1.3, gRPC, Raft, actor scale, and an unranked Alien-only HTTP/3 showcase.
 
-- **HTTPS keep-alive:** **317,271.57 req/s** (**1.65x** Go), **13,332 KiB** peak RSS (**-17.3%** lower than Go).
-- **Raft, three in-process replicas:** **139,874.03 commits/s** (**1.49x** Go `94,048.57`, **1.57x** Erlang `88,857.46`) at **4,848 KiB** peak RSS (**3.02x** less than Go).
-- **500,000 live actors:** **382.74 ms** total (**2.16x** faster than Node.js, **2.31x** Go).
-- **500,000 live actors, peak memory:** **0.56 KiB/actor** (**2.46x** less than Node.js, **5.05x** Go).
+- **HTTPS keep-alive:** **335,306.84 req/s** (**1.73x** Go), **13,340 KiB** peak RSS (**-17.9%** lower than Go).
+- **Raft, three in-process replicas:** **139,206.96 commits/s** (**1.49x** Go `93,409.31`, **1.55x** Erlang `89,721.17`) at **5,224 KiB** peak RSS (**2.84x** less than Go).
+- **500,000 live actors:** **381.78 ms** total (**2.05x** faster than Node.js, **2.11x** Go).
+- **500,000 live actors, peak memory:** **0.57 KiB/actor** (**2.45x** less than Node.js, **5.04x** Go).
 
 See the [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for stock OS-thread and Linux `io_uring` comparisons.
 

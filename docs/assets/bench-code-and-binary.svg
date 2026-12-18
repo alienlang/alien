@@ -68,7 +68,7 @@
   <text x="370.0" y="711.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#6e7781">38.0 KB + BEAM VM</text>
   <text x="16.0" y="735.5" font-size="14.0" font-weight="600" fill="#57606a">Node.js (v24)</text>
   <text x="370.0" y="735.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#6e7781">needs V8 VM</text>
-  <text x="16.0" y="759.5" font-size="14.0" font-weight="600" fill="#57606a">Python (CPython 3.14)</text>
+  <text x="16.0" y="759.5" font-size="14.0" font-weight="600" fill="#57606a">Python (CPython 3.9)</text>
   <text x="370.0" y="759.5" text-anchor="end" font-size="13.5" font-weight="600" fill="#6e7781">needs CPython VM</text>
   <rect x="16.0" y="783.5" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="803.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien static ELF64: 94% smaller vs Go</text>
