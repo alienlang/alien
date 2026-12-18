@@ -62,10 +62,14 @@ typedef struct {
   uint32_t last_create, last_frame;
   const uint8_t *text;
   uint16_t text_len;
-  bool has_frame, owns_children, reparented, has_native_kind;
+  uint8_t native_kind[AM_NATIVE_KIND_MAX_BYTES];
+  uint8_t native_kind_len;
+  bool has_frame, owns_children, reparented;
   bool saw_text, saw_text_rev, saw_list_window, saw_scroll_to, scroll_restore;
   AmIosListWindow list;
 } ShadowNode;
+
+_Static_assert(AM_NATIVE_KIND_MAX_BYTES <= 255U, "native_kind_len fits in uint8_t");
 
 typedef struct {
   uint32_t screen_id, root_id;
@@ -667,7 +671,7 @@ static int validate_final(const AmIosHost *host, ShadowTree *t) {
   }
   for (uint32_t i = 0; i < t->count; ++i) {
     ShadowNode *n = &t->nodes[i];
-    if (n->kind == AM_VIEW_NATIVE && (n->child_count != 0U || !n->has_native_kind))
+    if (n->kind == AM_VIEW_NATIVE && (n->child_count != 0U || n->native_kind_len == 0U))
       return AM_ERR_INVALID;
     if (n->kind == AM_VIEW_TEXT_FIELD) {
       if (n->saw_text != n->saw_text_rev)
@@ -959,9 +963,19 @@ static int pass1(AmIosHost *host, const uint8_t *buf, size_t len,
           rc = AM_ERR_INVALID;
           break;
         }
-        n = node_stage(cand, op.node_id);
-        if (n)
-          n->has_native_kind = true;
+        if (view->native_kind_len != 0U &&
+            (view->native_kind_len != op.str_len ||
+             am_memcmp(view->native_kind, op.str, op.str_len) != 0)) {
+          rc = AM_ERR_INVALID;
+          break;
+        }
+        if (view->native_kind_len == 0U) {
+          n = node_stage(cand, op.node_id);
+          if (n) {
+            am_memcpy(n->native_kind, op.str, op.str_len);
+            n->native_kind_len = (uint8_t)op.str_len;
+          }
+        }
       } else if (op.prop_id == AM_PROP_NATIVE_CONFIG) {
         if (view->kind != AM_VIEW_NATIVE || op.str_len > AM_NATIVE_CONFIG_MAX_BYTES ||
             am_bytes_have_nul(op.str, op.str_len)) {
@@ -973,8 +987,7 @@ static int pass1(AmIosHost *host, const uint8_t *buf, size_t len,
     }
     case AM_BP_UNSET_PROP: {
       const ShadowNode *view = node_find_c(cand, op.node_id);
-      if (!view ||
-          (view->kind == AM_VIEW_NATIVE && op.prop_id == AM_PROP_NATIVE_KIND) ||
+      if (!view || op.prop_id == AM_PROP_NATIVE_KIND ||
           (view->kind == AM_VIEW_TEXT_FIELD &&
            (op.prop_id == AM_PROP_TEXT || op.prop_id == AM_PROP_TEXT_REV ||
             op.prop_id == AM_PROP_FIELD_ID))) {
