@@ -109,6 +109,12 @@
     "                           (uiv2-copy-loop v2 8 cap n) v2)))\n"
     "      (fx+ (u8-vec-u32-at v3 24) (u8-vec-u32-at v3 28))))\n"
     "  (def- trapped-p ((r (vec any))) -> bool (not (eq (vec-ref r 0) 'ok)))\n"
+    "  ;; Regression: BigInt (imm-i) in l.sub/l.and/l.shr inside a container-receiving callee must not crash IPA-UB/DSB.\n"
+    "  (def- bigint-imm-sub ((v u8-vec) (i i64)) -> i64\n"
+    "    (let* ((u (u64 (u8-vec-len v)))\n"
+    "           (d (u64- u 1311768467463790320))\n"
+    "           (m (u64-and (u64- d 12297829382473034410) 1152921504606846975)))\n"
+    "      (fx+ (if (fixnump m) (fxand m 255) 0) (if (and (fx>= i 0) (fx< i (u8-vec-len v))) (u8-vec-ref v i) 0))))\n"
     "  (def main () -> i64 !try\n"
     "    (let* ((v (u8-vec-make 16 7))\n"
     "           (b1 (bmi2-run v 123456789 987654321 55555555 0 0))\n"
@@ -130,11 +136,12 @@
     "           (t-u3 (trapped-p (xa-try (lambda () (call-ub3-k0 \"01234567\" 56)))))\n"
     "           (t-c1 (trapped-p (xa-try (lambda () (call-r2-c1 (u8-vec-make 16 7) -1152921504606846976 1 1)))))\n"
     "           (t-c2 (trapped-p (xa-try (lambda () (call-r2-c2 (u8-vec-make 16 7) 100000000000 1)))))\n"
+    "           (t-bi (fx= (bigint-imm-sub v 0) 125))\n"
     "           (err (fx+ (if t-gd 0 1) (fx+ (if t-er 0 2) (fx+ (if t-ew 0 4) (fx+ (if t-cl 0 8)\n"
     "                 (fx+ (if t-su 0 16) (fx+ (if t-mo 0 32) (fx+ (if t-sw 0 64) (fx+ (if t-r4 0 128)\n"
     "                 (fx+ (if t-dm 0 256) (fx+ (if t-wr 0 512) (fx+ (if t-u3 0 1024)\n"
-    "                 (fx+ (if t-c1 0 4096) (fx+ (if t-c2 0 8192)\n"
-    "                 (if (and (fx= u1 33818367) (not (fx= b1 0)) (not (fx= s1 0))) 0 2048))))))))))))))))\n"
+    "                 (fx+ (if t-c1 0 4096) (fx+ (if t-c2 0 8192) (fx+ (if t-bi 0 16384)\n"
+    "                 (if (and (fx= u1 33818367) (not (fx= b1 0)) (not (fx= s1 0))) 0 2048)))))))))))))))))\n"
     "      (if (fx= err 0) (fxxor (fxand (fx+ b1 b2) 65535) (fxand (fx+ s1 sf) 65535)) (fx- 0 err)))))\n"))
 
 ;; Minimal freestanding scalar shift-loop export verifying --lib --freestanding -O2 never emits rt_has_bmi2.
