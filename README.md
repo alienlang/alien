@@ -360,8 +360,9 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - GGUF `Q4_0` vs `llama.cpp` decode: **1.06x-1.76x** faster (`1T-16T`)
   - GGUF `Q4_0` vs `llama.cpp` prefill: **1.86x-2.05x** faster
   - GGUF `Q4_0` vs `llama.cpp` memory: `~half` RSS (`732.5` vs `1,420.5 MiB` at `16T`)
-  - Llama-3 vs PyTorch: **1.07x-2.70x** faster serving (`70.0 tok/s` `Q4_G32`)
-  - **3.01x** faster MiniGPT training and **2.79x** faster GPT-2 decode on CPU than PyTorch
+  - Llama-3 `B=1` continuous batching vs PyTorch oneDNN/`torch.compile`: **1.16x-2.57x** faster serving (single-request `Q4_G32` decode: **57.3 tok/s** `1B 8T` / **47.7 tok/s** `1B 16T`)
+  - Llama-3 `B=4` continuous batching vs PyTorch: up to **2.10x** faster (`57/64` continuous-batching clear wins; `113/120` combined matched-precision clear wins across single-request + continuous batching, with `6` `B=4` losses and `1` noise-band Active WIP)
+  - **3.06x** faster MiniGPT training and **2.34x** faster GPT-2 decode on CPU than PyTorch
 - **Direct GPU Backends & Machine-Checked Safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** built-in plus **31** pure-Alien Conv/SDPA/RoPE/Pad zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
   - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` `torch.compile max-autotune-no-cudagraphs`):**

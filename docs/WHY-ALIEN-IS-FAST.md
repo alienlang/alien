@@ -265,7 +265,9 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### Alien-ML (GPU, CPU, and Mobile; [`ML-GUIDE.md`](ML-GUIDE.md))
 
 - **Zero Python/GIL/PyTorch runtime overhead:**
-  - Static memory planning and op fusion finish in **0.031-0.117 ms** (**695x-14,590x** faster than `torch.compile`, **2,438x-2,500x** faster than `jax.jit`).
+  - Static memory planning and op fusion finish in **0.032-0.155 ms** (**632x-14,264x** faster than `torch.compile` in [`bench/ml/results.json`](../bench/ml/results.json)):
+    - Median plan: **0.032 ms** vs `50.7 ms` (**1,562x**); cold-first plan: **0.087 ms** vs `55.1 ms` (**632x**); fused block: **0.155 ms** vs `2,207 ms` (**14,264x**).
+    - vs `jax.jit`: **2,438x-2,500x** faster (`0.0292-0.0295 ms` vs `71.9-73.0 ms` in [`bench/ml/results_cpu_oss_frameworks.json`](../bench/ml/results_cpu_oss_frameworks.json)).
   - Cold-to-500-step A100 BF16 training runs **3.17x** faster than PyTorch.
 - **Direct PTX 7.x / `sm_80` / `sm_90a` / `sm_103` & `deftile` 0-spill kernels:**
   - **161** PTX modules (**1,380** kernel entries) audited at **0 B** stack and **0 B** spills across `ptxas 12.8`, `13.0`, and `nvJitLink`.
