@@ -1039,10 +1039,12 @@
          (dx (xa-be-x64-op-xmm-id d0-xloc))
          (tx (if (fx>= dx 0) dx (xa-be-x64-pick-xmm-temp fr nil)))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
-         (d (xa-be-x64-v-ext-disp (cdr (cdr rem))))
+         (ext (cdr (cdr rem)))
+         (d (xa-be-x64-v-ext-disp ext))
+         (sc (xa-be-x64-v-ext-sc ext))
          (s0 (if (fx< dx 0) (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp0 tx st) st))
          (s1 (->> s0
-               (xa-be-x64-emit-addr-add 11 (nth 0 rem) (nth 1 rem) loc-map vmap fr data-map)
+               (xa-be-x64-emit-addr-add-sc 11 (nth 0 rem) (nth 1 rem) sc loc-map vmap fr data-map)
                (xa-be-x64-emit (cond
                                  ((fx<= tb 4) (list 114 tx 11 d))
                                  ((fx<= tb 8) (list 95 tx 11 d))
@@ -1057,11 +1059,13 @@
          (tb (nth 3 vi))
          (tx (xa-be-x64-pick-xmm-temp fr nil))
          (tmp0 (xa-be-x64-fr-tmp0 fr))
-         (d (xa-be-x64-v-ext-disp (cdr (cdr (cdr rem))))))
+         (ext (cdr (cdr (cdr rem))))
+         (d (xa-be-x64-v-ext-disp ext))
+         (sc (xa-be-x64-v-ext-sc ext)))
     (->> st
       (xa-be-x64-emit-xmm-tmp-save-op fr 98 tmp0 tx)
       (xa-be-x64-load-op-xmm (nth 2 rem) tx loc-map vmap fr data-map)
-      (xa-be-x64-emit-addr-add 11 (nth 0 rem) (nth 1 rem) loc-map vmap fr data-map)
+      (xa-be-x64-emit-addr-add-sc 11 (nth 0 rem) (nth 1 rem) sc loc-map vmap fr data-map)
       (xa-be-x64-emit (cond
                         ((fx<= tb 4) (list 115 11 d tx))
                         ((fx<= tb 8) (list 96 11 d tx))
@@ -1922,6 +1926,10 @@
        ((equal ety "f32")
         (cond ((equal opstr "v.add") 310) ((equal opstr "v.sub") 311) ((equal opstr "v.mul") 312)
               ((equal opstr "v.div") 313) ((equal opstr "v.min") 315) ((equal opstr "v.max") 316) (t nil)))
+       ((equal ety "i32")
+        (cond ((equal opstr "v.add") 329) ((equal opstr "v.sub") 330) ((equal opstr "v.mul") 331)
+              ((equal opstr "v.and") 332) ((equal opstr "v.or") 333) ((equal opstr "v.xor") 334)
+              ((equal opstr "v.min") 335) ((equal opstr "v.max") 336) (t nil)))
        (t nil)))
     ((fx= tb 32)
      (cond
@@ -2132,9 +2140,10 @@
       ((and (fx= tb 32) (equal ety "i8"))
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
          (if (fx< sg 0) nil (->> st (xa-be-x64-emit (list 259 dx sg)) (xa-be-x64-emit (list 133 dx dx))))))
-      ((and (fx= tb 32) (or (equal ety "i32") (equal ety "i64")))
+      ((or (and (fx= tb 32) (or (equal ety "i32") (equal ety "i64")))
+           (and (fx= tb 64) (equal ety "i32")))
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr))
-             (bop (if (equal ety "i32") 166 165)))
+             (bop (cond ((fx= tb 64) 328) ((equal ety "i32") 166) (t 165))))
          (cond
            ((fx>= sg 0)
             (->> st (xa-be-x64-emit (list 259 dx sg)) (xa-be-x64-emit (list bop dx dx))))
@@ -2162,6 +2171,7 @@
               (tb (nth 3 vi))
               (dx (xa-be-x64-op-xmm-id d0-xloc))
               (opc (cond ((and (fx= tb 64) (equal ety "f64")) 291) ((and (fx= tb 64) (equal ety "f32")) 306)
+                         ((and (fx= tb 64) (equal ety "i32")) 326)
                          ((fx= tb 32) (if fl 106 127)) ((fx= tb 16) (if fl 97 81)) (t nil))))
          (if (or (null opc) (fx< dx 0))
            nil
@@ -2175,6 +2185,7 @@
               (tb (xa-be-x64-v-bytes vty))
               (sx (xa-be-x64-v-op-xid (nth 2 rem) loc-map vmap fr))
               (opc (cond ((and (fx= tb 64) (equal ety "f64")) 292) ((and (fx= tb 64) (equal ety "f32")) 307)
+                         ((and (fx= tb 64) (equal ety "i32")) 327)
                          ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil))))
          (if (or (null opc) (fx< sx 0))
            nil
@@ -2366,11 +2377,12 @@
          (bx (if um-p (xa-be-x64-v-op-xid (nth 1 args) loc-map vmap fr) 0))
          (k (xa-air-v-op-arg1 (nth (if um-p 2 1) args))))
     (cond
-      ((or (not (fx= tb 32)) (not (equal ety "i32")) (fx< dx 0) (fx< ax 0) (and um-p (fx< bx 0))) nil)
+      ((or (not (equal ety "i32")) (fx< dx 0) (fx< ax 0) (and um-p (or (not (fx= tb 32)) (fx< bx 0)))
+           (and (not um-p) (not (or (fx= tb 32) (fx= tb 64))))) nil)
       ((and (not um-p) (fx= k 0))
-       (if (fx= dx ax) st (xa-be-x64-emit (list 164 dx ax) st)))
+       (if (fx= dx ax) st (xa-be-x64-emit (list (if (fx= tb 64) 295 164) dx ax) st)))
       ((not um-p)
-       (xa-be-x64-emit (list (if (equal opstr "v.shr") 274 275) dx ax k) st))
+       (xa-be-x64-emit (list (if (fx= tb 64) (if (equal opstr "v.shr") 337 338) (if (equal opstr "v.shr") 274 275)) dx ax k) st))
       (t
        (let* ((same-ab (fx= ax bx))
               (reuse-dx (and (not (fx= dx ax)) (not (fx= dx bx))))
