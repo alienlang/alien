@@ -626,7 +626,84 @@
                         ((r/Err _) t) ((r/Ok _) nil)))))
     (and ok-6x2 ok-ang ok-m3 ok-ill ok-hi ok-kap ok-huge ok-rej
          (ukf-m1-chol6-regression o) (ukf-scale-and-spd2-regressions o) (ukf-6x2-consistency-regressions o)
-         (ukf-exact-chol6-regression o) (ukf-2x2-bit-pin o) (ukf-cov6-seed-order-pin o))))
+         (ukf-exact-chol6-regression o) (ukf-2x2-bit-pin o) (ukf-cov6-seed-order-pin o)
+         (ukf-6x2-overflow-fallback-pins o))))
+
+;; Linear 2D batch observation helper h(x) = [a00*x0 + a01*x1, a10*x0 + a11*x1] for overflow fallback pins.
+(def- lin2-obs-loop ((pts f64-vec) (rows i64) (a00 f64) (a01 f64) (a10 f64) (a11 f64) (k i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= k rows) out
+    (let* ((b (fx* k 6)) (ob (fx* k 2)) (x0 (at pts b)) (x1 (at pts (fx+ b 1)))
+           (y0 (f64+ (f64* a00 x0) (f64* a01 x1))) (y1 (f64+ (f64* a10 x0) (f64* a11 x1))))
+      (lin2-obs-loop pts rows a00 a01 a10 a11 (fx+ k 1) (f64-vec-set (f64-vec-set out ob y0) (fx+ ob 1) y1)))))
+
+;; Checks ukf-step-batch 6x2 parity with ukf-predict + ukf-update for a linear 2D observation matrix.
+(def- ukf-6x2-lin-ok? ((o s/SlamLimits) (st s/UkfState) (mp s/MerweParams) (q f64-vec) (r f64-vec) (z f64-vec)
+                       (a00 f64) (a01 f64) (a10 f64) (a11 f64)) -> bool
+  (let ((hb (lambda ((pts f64-vec) (rows i64) (_d i64)) -> f64-vec
+              (lin2-obs-loop pts rows a00 a01 a10 a11 0 (f64-vec-make (fx* rows 2) 0.0))))
+        (h1 (lambda ((x f64-vec)) -> f64-vec
+              (let ((x0 (at x 0)) (x1 (at x 1)))
+                (f64-vec-from-list (list (f64+ (f64* a00 x0) (f64* a01 x1)) (f64+ (f64* a10 x0) (f64* a11 x1))))))))
+    (match (s/ukf-step-batch o st mp ukf-id-batch q hb z r -1 -1)
+      ((r/Err _) nil)
+      ((r/Ok fast)
+       (match (s/ukf-predict o st mp (lambda ((v f64-vec)) -> f64-vec v) q -1)
+         ((r/Err _) nil)
+         ((r/Ok pr)
+          (match (s/ukf-update o pr mp h1 z r -1 -1)
+            ((r/Err _) nil)
+            ((r/Ok ref) (ukf-update-close? fast ref 1.0e-11)))))))))
+
+;; Pins ukf-cov6-seed and ukf-obs2-moments overflow fallbacks plus non-finite yraw/S error codes in ukf-step-batch 6x2.
+(def- ukf-6x2-overflow-fallback-pins ((o s/SlamLimits)) -> bool
+  (let* ((mp1 (s/make-merweparams 1.0 2.0 0.0))
+         (mp100 (s/make-merweparams 100.0 2.0 0.0))
+         (x-nz (f64-vec-from-list (list 1.0e150 -2.0e150 0.5e150 -0.3e150 0.4e150 -0.2e150)))
+         (z-nz (f64-vec-from-list (list 4.0e150 -6.0e150)))
+         ;; 1. ukf-cov6-seed overflow fallback: single-lane overflows at lane 0 and lane 5 (pins tr1 terms 0 & 35).
+         (q0 (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)))
+         (r0 (f64-vec-from-list (list 1.0e305 0.0 0.0 1.0e305)))
+         (p-l0 (f64-vec-set (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)) 0 1.5e307))
+         (p-l5 (f64-vec-set (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)) 35 1.5e307))
+         (ok-cov0 (ukf-6x2-lin-ok? o (s/make-ukfstate x-nz p-l0) mp1 q0 r0 z-nz 1.0 0.0 0.0 1.0))
+         (ok-cov5 (ukf-6x2-lin-ok? o (s/make-ukfstate x-nz p-l5) mp1 q0 r0 z-nz 1.0 0.0 0.0 1.0))
+         ;; 2. ukf-cov6-seed overflow fallback at alpha=100, P0=1.5e303*I.
+         (p1 (make-tridiag-6 1.5e303 0.0 0 (f64-vec-make 36 0.0)))
+         (q1 (make-tridiag-6 1.0e302 0.0 0 (f64-vec-make 36 0.0)))
+         (r1 (f64-vec-from-list (list 1.0e302 0.0 0.0 1.0e302)))
+         (ok-cov2 (ukf-6x2-lin-ok? o (s/make-ukfstate (f64-vec-make 6 0.0) p1) mp100 q1 r1 (f64-vec-make 2 0.0) 1.0 0.0 0.0 1.0))
+         ;; 3. ukf-obs2-moments overflow fallback: only c00 overflows, only c11 overflows, and c00+c10+c11 asymmetric overflow.
+         (p2 (make-tridiag-6 1.0e306 0.0 0 (f64-vec-make 36 0.0)))
+         (q2 (make-tridiag-6 1.0e305 0.0 0 (f64-vec-make 36 0.0)))
+         (r2 (f64-vec-from-list (list 1.0e305 1.0e304 1.0e304 2.0e305)))
+         (st2 (s/make-ukfstate x-nz p2))
+         (ok-obs-c00 (ukf-6x2-lin-ok? o st2 mp1 q2 r2 z-nz 3.8 0.0 0.0 1.0))
+         (ok-obs-c11 (ukf-6x2-lin-ok? o st2 mp1 q2 r2 z-nz 1.0 0.0 0.0 3.8))
+         (ok-obs-c10 (ukf-6x2-lin-ok? o st2 mp1 q2 r2 z-nz 3.8 0.0 3.8 0.5))
+         ;; 4. Non-overflow slow path (c00 > 1e140) with asymmetric c00 != c11, nonzero c10, and distinct oy0 != oy1.
+         (p3 (make-tridiag-6 1.0e150 0.0 0 (f64-vec-make 36 0.0)))
+         (q3 (make-tridiag-6 1.0e149 0.0 0 (f64-vec-make 36 0.0)))
+         (r3 (f64-vec-from-list (list 1.0e150 3.0e149 3.0e149 4.0e150)))
+         (x3 (f64-vec-from-list (list 1.0e75 -3.0e75 0.5e75 0.2e75 -0.4e75 0.1e75)))
+         (z3 (f64-vec-from-list (list 2.0e75 -5.0e75)))
+         (ok-slow-asym (ukf-6x2-lin-ok? o (s/make-ukfstate x3 p3) mp1 q3 r3 z3 1.0 0.2 0.1 1.5))
+         ;; 5. Non-finite yraw still yields exact error code 4; genuinely overflowing S with finite yraw yields code 6.
+         (nan (f64/ 0.0 0.0))
+         (p-std (make-tridiag-6 1.0 0.0 0 (f64-vec-make 36 0.0)))
+         (r-std (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (st-std (s/make-ukfstate (f64-vec-make 6 0.0) p-std))
+         (ok-err4 (match (s/ukf-step-batch o st-std mp1 ukf-id-batch p-std
+                           (lambda ((_pts f64-vec) (_rows i64) (_d i64)) -> f64-vec (f64-vec-set (f64-vec-make 26 0.0) 2 nan))
+                           (f64-vec-make 2 0.0) r-std -1 -1)
+                    ((r/Err msg) (equal msg "slam: invalid transformed sigma point"))
+                    ((r/Ok _) nil)))
+         (ok-err6 (match (s/ukf-step-batch o st-std mp1 ukf-id-batch p-std
+                           (lambda ((_pts f64-vec) (_rows i64) (_d i64)) -> f64-vec
+                             (f64-vec-set (f64-vec-set (f64-vec-make 26 0.0) 2 1.0e200) 4 -1.0e200))
+                           (f64-vec-make 2 0.0) r-std -1 -1)
+                    ((r/Err msg) (equal msg "slam: invalid UKF innovation covariance"))
+                    ((r/Ok _) nil))))
+    (and ok-cov0 ok-cov5 ok-cov2 ok-obs-c00 ok-obs-c11 ok-obs-c10 ok-slow-asym ok-err4 ok-err6)))
 
 ;; Batch observation helper for extreme-scale correlated 6x2 UKF posterior regression.
 (def- corr-obs-loop ((pts f64-vec) (rows i64) (k i64) (out !f64-vec)) -> f64-vec

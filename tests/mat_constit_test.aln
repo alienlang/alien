@@ -1195,6 +1195,44 @@
     (cat " J2_REASSOC_DISS_PINS_OK err="
          (str (maxf (maxf e-re e-tc) (maxf e-sd e-wk))))))
 
+;; Pin incompressible uniaxial kappa-independence across all four hyperelastic models (no sv = kappa*(J^2-1) cancellation).
+(def- test-uniaxial-incomp-kappa-pins ((lim hy/MatLimits)) -> str
+  (let* ((nh-hi (ok (hy/mat-neo-hookean 1.0e-16 1.0e18)))
+         (nh-lo (ok (hy/mat-neo-hookean 1.0e-16 1.0)))
+         (nh-tiny (ok (hy/mat-neo-hookean 1.0e-30 1.0)))
+         (unh-hi (ok (hy/mat-hyper-uniaxial nh-hi 3.0 'incompressible)))
+         (unh-lo (ok (hy/mat-hyper-uniaxial nh-lo 3.0 'incompressible)))
+         (unh-tiny (ok (hy/mat-hyper-uniaxial nh-tiny 3.0 'incompressible)))
+         (nh-ref (f64* 1.0e-16 (f64- 9.0 (f64/ 1.0 3.0))))
+         (nh-tiny-ref (f64* 1.0e-30 (f64- 9.0 (f64/ 1.0 3.0))))
+         (e1 (maxf (maxf (near (f64/ (hy/uniaxialresult-cauchy unh-hi) nh-ref) 1.0 1e-13 "uniax nh hi")
+                         (near (f64/ (hy/uniaxialresult-psi unh-hi) (hy/uniaxialresult-psi unh-lo)) 1.0 1e-13 "uniax nh psi"))
+                   (near (f64/ (hy/uniaxialresult-cauchy unh-tiny) nh-tiny-ref) 1.0 1e-13 "uniax nh tiny")))
+         (mr-hi (ok (hy/mat-mooney-rivlin 1.0e-16 2.0e-16 1.0e18)))
+         (mr-lo (ok (hy/mat-mooney-rivlin 1.0e-16 2.0e-16 1.0)))
+         (umr-hi (ok (hy/mat-hyper-uniaxial mr-hi 3.0 'incompressible)))
+         (umr-lo (ok (hy/mat-hyper-uniaxial mr-lo 3.0 'incompressible)))
+         (e2 (maxf (near (f64/ (hy/uniaxialresult-cauchy umr-hi) (hy/uniaxialresult-cauchy umr-lo)) 1.0 1e-13 "uniax mr hi")
+                   (near (f64/ (hy/uniaxialresult-psi umr-hi) (hy/uniaxialresult-psi umr-lo)) 1.0 1e-13 "uniax mr psi")))
+         (ye-hi (ok (hy/mat-yeoh 1.0e-16 2.0e-17 3.0e-18 1.0e18)))
+         (ye-lo (ok (hy/mat-yeoh 1.0e-16 2.0e-17 3.0e-18 1.0)))
+         (uye-hi (ok (hy/mat-hyper-uniaxial ye-hi 3.0 'incompressible)))
+         (uye-lo (ok (hy/mat-hyper-uniaxial ye-lo 3.0 'incompressible)))
+         (e3 (maxf (near (f64/ (hy/uniaxialresult-cauchy uye-hi) (hy/uniaxialresult-cauchy uye-lo)) 1.0 1e-13 "uniax ye hi")
+                   (near (f64/ (hy/uniaxialresult-psi uye-hi) (hy/uniaxialresult-psi uye-lo)) 1.0 1e-13 "uniax ye psi")))
+         (og-hi (ok (hy/mat-ogden (f64-vec-from-list (list 1.0e-15)) (f64-vec-from-list (list 2.0)) 1.0e18 lim)))
+         (og-lo (ok (hy/mat-ogden (f64-vec-from-list (list 1.0e-15)) (f64-vec-from-list (list 2.0)) 1.0 lim)))
+         (uog-hi (ok (hy/mat-hyper-uniaxial og-hi 3.0 'incompressible)))
+         (uog-lo (ok (hy/mat-hyper-uniaxial og-lo 3.0 'incompressible)))
+         (e4 (maxf (near (f64/ (hy/uniaxialresult-cauchy uog-hi) (hy/uniaxialresult-cauchy uog-lo)) 1.0 1e-13 "uniax og hi")
+                   (near (f64/ (hy/uniaxialresult-psi uog-hi) (hy/uniaxialresult-psi uog-lo)) 1.0 1e-13 "uniax og psi")))
+         ;; Compressible mode must still depend on kappa (kills zeroing kappa outside 'incompressible).
+         (nh-c1 (ok (hy/mat-hyper-uniaxial (ok (hy/mat-neo-hookean 1.0 2.0)) 1.5 'compressible)))
+         (nh-c2 (ok (hy/mat-hyper-uniaxial (ok (hy/mat-neo-hookean 1.0 200.0)) 1.5 'compressible))))
+    (if (f64< (absf (f64- (hy/uniaxialresult-lateral nh-c1) (hy/uniaxialresult-lateral nh-c2))) 0.01)
+      (error "Expected compressible uniaxial lateral stretch to depend on kappa")
+      (cat " UNIAX_INCOMP_KAPPA_OK err=" (str (maxf (maxf e1 e2) (maxf e3 e4)))))))
+
 ;; Execute all three constitutive oracle suites plus review regressions for cross-target SHA-256 parity.
 (def main () -> str
   (let ((lim (hy/mat-default-limits)))
@@ -1203,4 +1241,5 @@
          "\n" (test-prony-secular-and-dynamic lim) (test-j2-cancel-and-scale lim)
          (test-j2-sub-edge-pins lim) (test-j2-sub-convergence-pins lim)
          (test-j2-sub-scale-and-root-pins lim) (test-j2-sub-reassoc-and-diss-pins lim)
+         (test-uniaxial-incomp-kappa-pins lim)
          "\nMAT_CONSTIT_ORACLE_OK\nALL_TESTS_PASSED")))
