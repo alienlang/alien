@@ -847,13 +847,6 @@
                 (values t nstr nbytes)
                 (values nil "" 0))))))))
 
-  ;; Certify all upper-layer CSR lists of node `u` across `l..lv` (reclaimed inside caller's arena, tail-rec).
-  (def- certify-up-node ((view VectorSegView) (u i64) (l i64) (lv i64)) -> bool
-    (if (fx> l lv)
-      t
-      (bind (ok _ns _deg) (get-checked-csr-slice view u l)
-        (if ok (certify-up-node view u (fx+ l 1) lv) nil))))
-
   ;; Validate layer-0 CSR neighbors `l0-nbr[p..end)` for node `u` in O(deg) using stamp array `seen` (sentinel `seen[n]`).
   (def- certify-l0-nbrs-fast ((l0-nbr str) (p i64) (end i64) (u i64) (n i64) (seen !i32-vec)) -> !i32-vec
     (if (fx>= p end)
@@ -932,42 +925,27 @@
              ((seen !i32-vec) (i32-vec-make (fx+ n 1) -1)))
         (certify-csr-nodes-fast levels l0-off l0-nbr e0 (vectorsegview-up-base view) up-off up-nbr eu 0 n mp seen))))
 
-  ;; Certify node `u` (layer-0 CSR, upper-layer CSRs, and vector row) inside one `with-arena` frame (f64 fallback).
-  (def- certify-node-in-arena ((view VectorSegView) (u i64) (goff i64)) -> bool
-    (with-arena
-      (bind (ok0 _ns _deg) (get-checked-csr-slice view u 0)
-        (if (not ok0)
-          nil
-          (let ((lv (ext-bytes-u8-at (vectorsegview-raw view) (fx+ goff u))))
-            (if (and (fx> lv 0) (not (certify-up-node view u 1 lv)))
-              nil
-              (match (read-row-checked-unchecked view u)
-                ((res/Err _) nil)
-                ((res/Ok _) t))))))))
-
-  ;; Certify all `n_nodes` layer-0 and upper-layer CSR lists AND all `n_nodes` vector rows (tail-rec).
-  (def- certify-all-loop ((view VectorSegView) (u i64) (n i64) (goff i64)) -> bool
-    (cond
-      ((fx>= u n) t)
-      ((certify-node-in-arena view u goff)
-       (certify-all-loop view (fx+ u 1) n goff))
-      (t nil)))
+  ;; Certify all `n` f64 vector rows inside per-row arena frames with pre-demotion checks (tail-rec).
+  (def- certify-f64-rows-loop ((view VectorSegView) (u i64) (n i64)) -> bool
+    (cond ((fx>= u n) t)
+          ((with-arena (match (read-row-checked-unchecked view u) ((res/Err _) nil) ((res/Ok _) t)))
+           (certify-f64-rows-loop view (fx+ u 1) n))
+          (t nil)))
 
   ;; Certify ALL CSR adjacency lists and ALL `n_nodes` vector rows (including tombstoned rows); O(1) if already certified.
-  ;; For f32 snapshots (`flags == 0`), dispatches zero-alloc SIMD `ext-bytes-f32-certify-slab` + O(V+E) arena CSR check.
+  ;; Both f32 and f64 run O(V+E) arena CSR certification; f32 validates rows via SIMD, f64 via pre-demotion row check.
   (def vseg-certify-all ((view VectorSegView)) -> (res/Result VectorSegView i64)
     (if (vectorsegview-lanes-certified view)
       (res/Ok view)
       (let* ((raw (vectorsegview-raw view))
              (hdr (vectorsegview-hdr view))
              (n (vsegheader-n-nodes hdr))
-             (goff (vsegheader-graph-off hdr))
              (ok
                (if (fx= (vsegheader-flags hdr) (ADMH-FLAG-F32))
                  (let ((chk-cos (if (fx= (vsegheader-metric-code hdr) (VSEG-METRIC-COSINE)) 1 0)))
                    (and (ext-bytes-f32-certify-slab raw (ADMH-HDR-BYTES) n (vsegheader-dim hdr) chk-cos)
                         (certify-csr-all-arena view)))
-                 (certify-all-loop view 0 n goff))))
+                 (and (certify-csr-all-arena view) (certify-f64-rows-loop view 0 n)))))
         (if (not ok)
           (res/Err (VSEG-ERR-BAD-SEG))
           (res/Ok (make-vectorsegview raw hdr
@@ -1556,29 +1534,87 @@
                              (f64-vec-set (f64-vec-set r0 0 sd) 1 (f64 (fx+ su 0))) 1)
                   (beam-step view ov-bm mbm all-live qv ef acorn h2b 0 "" 0 0 "" 0 0 vis0 c0 1 r0 0))))))))))
 
-  ;; Exact scan over all live ordinals `u..n-1` accepted by optional `mbm`, scoring with `score-node-unboxed` (tail-rec).
-  (def- scan-exact-loop ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (all-live bool) (qv f32-vec)
-                         (u i64) (n i64) (acc (list (pair i64 f64))))
-      -> (res/Result (list (pair i64 f64)) i64)
-    (cond
-      ((fx>= u n) (res/Ok acc))
-      ((not (ord-matches-p view ov-bm mbm all-live u)) (scan-exact-loop view ov-bm mbm all-live qv (fx+ u 1) n acc))
-      (t
-       (let ((d (score-node-unboxed view qv u)))
-         (if (f64< d -1.0e300)
-           (res/Err (VSEG-ERR-BAD-SEG))
-           (scan-exact-loop view ov-bm mbm all-live qv (fx+ u 1) n (cons (cons (read-node-pk-unchecked view u) d) acc)))))))
+  ;; True iff `(d1, pk1)` is strictly worse than `(d2, pk2)` under `(dist ASC, pk ASC)`.
+  (def- topk-worse-p ((d1 f64) (pk1 i64) (d2 f64) (pk2 i64)) -> bool
+    (or (f64> d1 d2) (and (f64= d1 d2) (fx> pk1 pk2))))
 
-  ;; Build packed match bitmap from sparse `allowed` PK list via O(|allowed| log N) binary search (tail-rec).
-  (def- build-mbm-from-keys ((view VectorSegView) (ov-bm u8-vec) (ks (list i64))
-                             (bm !u8-vec) (cnt i64)) -> (pair u8-vec i64)
-    (if (null ks)
-      (cons bm cnt)
+  ;; Sift down element `i` in worst-at-root binary max-heap `hp` (`2*sz` f64 lanes: `[d, ord]`, 100% static `!` FBIP).
+  (def- topk-sift-down! ((view VectorSegView) (hp !f64-vec) (i i64) (sz i64)) -> !f64-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz) hp
+        (let* ((r (fx+ l 1)) (lo (fxshl l 1)) (ld (f64-vec-ref hp lo))
+               (lpk (read-node-pk-unchecked view (f64->int (f64-vec-ref hp (fx+ lo 1)))))
+               (bi (if (and (fx< r sz) (topk-worse-p (f64-vec-ref hp (fxshl r 1))
+                                                    (read-node-pk-unchecked view (f64->int (f64-vec-ref hp (fx+ (fxshl r 1) 1)))) ld lpk)) r l))
+               (io (fxshl i 1)) (bo (fxshl bi 1)) (di (f64-vec-ref hp io)) (ui (f64-vec-ref hp (fx+ io 1)))
+               (bd (f64-vec-ref hp bo)) (bu (f64-vec-ref hp (fx+ bo 1))))
+          (if (topk-worse-p bd (read-node-pk-unchecked view (f64->int bu)) di (read-node-pk-unchecked view (f64->int ui)))
+            (topk-sift-down! view (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hp io bd) (fx+ io 1) bu) bo di) (fx+ bo 1) ui) bi sz)
+            hp)))))
+
+  ;; Sift up element `i` in worst-at-root binary max-heap `hp` (`[d, ord]` lanes, 100% static `!` FBIP).
+  (def- topk-sift-up! ((view VectorSegView) (hp !f64-vec) (i i64)) -> !f64-vec
+    (if (fx<= i 0) hp
+      (let* ((p (fxshr (fx- i 1) 1)) (io (fxshl i 1)) (po (fxshl p 1))
+             (di (f64-vec-ref hp io)) (ui (f64-vec-ref hp (fx+ io 1))) (dp (f64-vec-ref hp po)) (up (f64-vec-ref hp (fx+ po 1))))
+        (if (topk-worse-p di (read-node-pk-unchecked view (f64->int ui)) dp (read-node-pk-unchecked view (f64->int up)))
+          (topk-sift-up! view (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set hp io dp) (fx+ io 1) up) po di) (fx+ po 1) ui) p)
+          hp))))
+
+  ;; Drain worst-at-root max-heap `hp[0..sz)` into sorted ascending `(pk . dist)` list in O(sz log sz).
+  (def- topk-drain! ((view VectorSegView) (hp !f64-vec) (sz i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx<= sz 0) acc
+      (let ((acc1 (cons (cons (read-node-pk-unchecked view (f64->int (f64-vec-ref hp 1))) (f64-vec-ref hp 0)) acc)) (nsz (fx- sz 1)))
+        (if (fx<= nsz 0) acc1
+          (let* ((no (fxshl nsz 1)) (nd (f64-vec-ref hp no)) (nu (f64-vec-ref hp (fx+ no 1))))
+            (topk-drain! view (topk-sift-down! view (f64-vec-set (f64-vec-set hp 0 nd) 1 nu) 0 nsz) nsz acc1))))))
+
+  ;; Bounded O(N log k) exact scan over live ordinals `u..n-1` accepted by optional `mbm` (O(k) memory, 100% static `!`).
+  (def- scan-exact-topk ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (all-live bool) (qv f32-vec)
+                         (u i64) (n i64) (k i64) (hp !f64-vec) (sz i64)) -> (res/Result (list (pair i64 f64)) i64)
+    (cond
+      ((fx>= u n) (res/Ok (topk-drain! view hp sz nil)))
+      ((not (ord-matches-p view ov-bm mbm all-live u)) (scan-exact-topk view ov-bm mbm all-live qv (fx+ u 1) n k hp sz))
+      (t (let ((d (score-node-unboxed view qv u)))
+           (cond
+             ((f64< d -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)))
+             ((fx< sz k)
+              (let ((so (fxshl sz 1)))
+                (scan-exact-topk view ov-bm mbm all-live qv (fx+ u 1) n k
+                                 (topk-sift-up! view (f64-vec-set (f64-vec-set hp so d) (fx+ so 1) (f64 (fx+ u 0))) sz) (fx+ sz 1))))
+             ((topk-worse-p (f64-vec-ref hp 0) (read-node-pk-unchecked view (f64->int (f64-vec-ref hp 1))) d (read-node-pk-unchecked view u))
+              (scan-exact-topk view ov-bm mbm all-live qv (fx+ u 1) n k
+                               (topk-sift-down! view (f64-vec-set (f64-vec-set hp 0 d) 1 (f64 (fx+ u 0))) 0 sz) sz))
+             (t (scan-exact-topk view ov-bm mbm all-live qv (fx+ u 1) n k hp sz)))))))
+
+  ;; Bounded O(|ords| log k) exact scan over pre-resolved sparse allowlist ordinals (zero corpus scan, 100% static `!`).
+  (def- scan-ords-topk ((view VectorSegView) (qv f32-vec) (ords (list i64)) (k i64) (hp !f64-vec) (sz i64))
+      -> (res/Result (list (pair i64 f64)) i64)
+    (if (null ords) (res/Ok (topk-drain! view hp sz nil))
+      (let* ((u (car ords)) (d (score-node-unboxed view qv u)))
+        (cond
+          ((f64< d -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)))
+          ((fx< sz k)
+           (let ((so (fxshl sz 1)))
+             (scan-ords-topk view qv (cdr ords) k
+                             (topk-sift-up! view (f64-vec-set (f64-vec-set hp so d) (fx+ so 1) (f64 (fx+ u 0))) sz) (fx+ sz 1))))
+          ((topk-worse-p (f64-vec-ref hp 0) (read-node-pk-unchecked view (f64->int (f64-vec-ref hp 1))) d (read-node-pk-unchecked view u))
+           (scan-ords-topk view qv (cdr ords) k
+                           (topk-sift-down! view (f64-vec-set (f64-vec-set hp 0 d) 1 (f64 (fx+ u 0))) 0 sz) sz))
+          (t (scan-ords-topk view qv (cdr ords) k hp sz))))))
+
+  ;; Collect unique live ordinals for sparse `allowed` keys in O(|allowed| log N) without allocating an O(N) bitmap.
+  (def- collect-allowed-ords ((view VectorSegView) (ov-bm u8-vec) (ks (list i64))
+                              (seen (map i64 bool)) (acc (list i64)) (cnt i64)) -> (pair (list i64) i64)
+    (if (null ks) (cons acc cnt)
       (bind (found ord _ta _tb) (vseg-find-pk view (car ks))
-        (if (and found (not (ord-deleted-unchecked view ov-bm ord))
-                 (fx= (fxand (u8-vec-ref bm (fxshr ord 3)) (fxshl 1 (fxand ord 7))) 0))
-          (build-mbm-from-keys view ov-bm (cdr ks) (vis-set! bm ord) (fx+ cnt 1))
-          (build-mbm-from-keys view ov-bm (cdr ks) bm cnt)))))
+        (if (and found (not (ord-deleted-unchecked view ov-bm ord)) (not (has seen ord)))
+          (collect-allowed-ords view ov-bm (cdr ks) (put seen ord t) (cons ord acc) (fx+ cnt 1))
+          (collect-allowed-ords view ov-bm (cdr ks) seen acc cnt)))))
+
+  ;; Materialize a packed match bitmap from sparse `ords` only when graph-search plans (ACORN / beam) need O(1) tests.
+  (def- ords->mbm ((ords (list i64)) (bm !u8-vec)) -> u8-vec
+    (if (null ords) bm (ords->mbm (cdr ords) (vis-set! bm (car ords)))))
 
   ;; Build packed match bitmap by scanning ordinals `u..n-1` against `allowed` (tail-rec).
   (def- build-mbm-scan ((view VectorSegView) (ov-bm u8-vec) (allowed (map i64 bool))
@@ -1586,90 +1622,79 @@
     (cond
       ((fx>= u n) (cons bm cnt))
       ((ord-deleted-unchecked view ov-bm u) (build-mbm-scan view ov-bm allowed (fx+ u 1) n bm cnt))
-      ((has allowed (read-node-pk-unchecked view u))
-       (build-mbm-scan view ov-bm allowed (fx+ u 1) n (vis-set! bm u) (fx+ cnt 1)))
+      ((has allowed (read-node-pk-unchecked view u)) (build-mbm-scan view ov-bm allowed (fx+ u 1) n (vis-set! bm u) (fx+ cnt 1)))
       (t (build-mbm-scan view ov-bm allowed (fx+ u 1) n bm cnt))))
 
   ;; Choose 3-regime filtered search plan using effective live count `n-live` (0=empty, 1=exact, 2=ACORN, 3=adaptive beam).
   (def- select-filter-plan ((n-live i64) (matched i64) (k i64) (ef i64)) -> i64
     (cond
       ((or (fx<= n-live 0) (fx<= matched 0) (fx<= k 0)) 0)
-      ((or (fx<= matched k) (fx<= matched (fx* 4 ef))
-           (fx<= (fx* matched 100) (fx* n-live 2))
-           (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n-live 6))))
-       1)
+      ((or (fx<= matched k) (fx<= matched (fx* 4 ef)) (fx<= (fx* matched 100) (fx* n-live 2))
+           (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n-live 6)))) 1)
       ((fx<= (fx* matched 100) (fx* n-live 30)) 2)
       (t 3)))
 
-  ;; Search `VectorSegView` for top-k nearest live vectors with exact scan or 3-regime filtered HNSW traversal.
+  ;; Run exact bounded top-k scan either over sparse `sords` or full corpus `0..n-1`.
+  (def- run-exact-topk ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (sords (? (list i64)))
+                        (all-live bool) (qv f32-vec) (n i64) (k i64)) -> (res/Result (list (pair i64 f64)) i64)
+    (if (not (null sords))
+      (let ((hk (imin k (len sords)))) (scan-ords-topk view qv sords hk (f64-vec-make (fxshl hk 1) 0.0) 0))
+      (let ((hk (imin k n))) (scan-exact-topk view ov-bm mbm all-live qv 0 n hk (f64-vec-make (fxshl hk 1) 0.0) 0))))
+
+  ;; Execute filtered graph search (`plan` 2 = ACORN, `plan` 3 = adaptive beam) with exact fallback.
+  (def- run-filtered-graph ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (sords (? (list i64)))
+                            (all-live bool) (qv f32-vec) (n i64) (n-live-eff i64) (matched i64)
+                            (k i64) (ef i64) (plan i64) (has-filter bool) (ov-count i64)) -> (res/Result (list (pair i64 f64)) i64)
+    (if (fx= plan 2)
+      (match (run-beam-search view ov-bm mbm all-live qv k ef t)
+        ((res/Err e) (res/Err e))
+        ((res/Ok hs2) (if (fx>= (len hs2) (imin k matched)) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs2 nil)) k nil))
+                        (run-exact-topk view ov-bm mbm sords all-live qv n k))))
+      (let* ((sel-pct (fx/ (fx* matched 100) n-live-eff))
+             (ef-sc (if (and (not has-filter) (fx= ov-count 0)) ef (imin n (imax ef (fx/ (fx* ef 130) (imax 31 sel-pct)))))))
+        (match (run-beam-search view ov-bm mbm all-live qv k ef-sc nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok hs3)
+           (if (fx>= (len hs3) (imin k matched)) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs3 nil)) k nil))
+             (run-filtered-graph view ov-bm mbm sords all-live qv n n-live-eff matched k ef 2 has-filter ov-count)))))))
+
+  ;; Search `VectorSegView` for top-k nearest live vectors with bounded exact scan or 3-regime filtered HNSW traversal.
   (def vseg-search ((view VectorSegView) (ov-bm u8-vec) (ov-count i64) (qv f32-vec) (k i64)
-                    (ef-search i64) (exact bool) (allowed (? (map i64 bool))))
-      -> (res/Result (list (pair i64 f64)) i64)
-    (let* ((hdr (vectorsegview-hdr view))
-           (n (vsegheader-n-nodes hdr))
-           (n-live-eff (fx- (vsegheader-n-live hdr) ov-count)))
+                    (ef-search i64) (exact bool) (allowed (? (map i64 bool)))) -> (res/Result (list (pair i64 f64)) i64)
+    (let* ((hdr (vectorsegview-hdr view)) (n (vsegheader-n-nodes hdr)) (n-live-eff (fx- (vsegheader-n-live hdr) ov-count)))
       (cond
-        ((or (not (fx= (f32-vec-len qv) (vsegheader-dim hdr)))
-             (fx< ov-count 0) (fx> ov-count (vsegheader-n-live hdr))
-             (and (fx> n 0) (fx< (u8-vec-len ov-bm) (vectorsegview-tomb-bytes view))))
-         (res/Err (VSEG-ERR-BAD-ARG)))
+        ((or (not (fx= (f32-vec-len qv) (vsegheader-dim hdr))) (fx< ov-count 0) (fx> ov-count (vsegheader-n-live hdr))
+             (and (fx> n 0) (fx< (u8-vec-len ov-bm) (vectorsegview-tomb-bytes view)))) (res/Err (VSEG-ERR-BAD-ARG)))
         ((or (fx<= n 0) (fx<= n-live-eff 0) (fx<= k 0)) (res/Ok nil))
         (t
-         (let* ((mbm-pr (if (null allowed)
-                          (cons nil n-live-eff)
-                          (let ((al (map-len allowed))
-                                (bbytes (fxshr (fx+ n 7) 3)))
-                            (cond
-                              ((fx<= al 0) (cons (u8-vec-make bbytes 0) 0))
-                              ((fx< (fx* al 16) n)
-                               (build-mbm-from-keys view ov-bm (map-keys allowed) (u8-vec-make bbytes 0) 0))
-                              (t (build-mbm-scan view ov-bm allowed 0 n (u8-vec-make bbytes 0) 0))))))
-                (mbm (car mbm-pr))
-                (matched (cdr mbm-pr))
-                (all-live (and (null mbm) (fx= (vsegheader-n-live hdr) n) (fx= ov-count 0)))
+         (let* ((all-live (and (null allowed) (fx= (vsegheader-n-live hdr) n) (fx= ov-count 0)))
                 (ef (imin (imax k ef-search) n)))
            (cond
-             ((fx<= matched 0) (res/Ok nil))
-             (exact
-              (match (scan-exact-loop view ov-bm mbm all-live qv 0 n nil)
+             ((and (not exact) all-live)
+              (match (run-beam-search view ov-bm nil t qv k ef nil)
                 ((res/Err e) (res/Err e))
-                ((res/Ok hs) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs nil)) k nil)))))
+                ((res/Ok hs)
+                 (if (fx>= (len hs) (imin k n))
+                   (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs nil)) k nil))
+                   (run-exact-topk view ov-bm nil nil t qv n k)))))
+             ((null allowed)
+              (let ((plan (if exact 1 (select-filter-plan n-live-eff n-live-eff k ef))))
+                (if (fx= plan 1) (run-exact-topk view ov-bm nil nil all-live qv n k)
+                  (run-filtered-graph view ov-bm nil nil all-live qv n n-live-eff n-live-eff k ef plan nil ov-count))))
+             ((fx<= (map-len allowed) 0) (res/Ok nil))
+             ((fx< (fx* (map-len allowed) 16) n)
+              (let* ((sp (collect-allowed-ords view ov-bm (map-keys allowed) (map) nil 0))
+                     (sords (car sp)) (matched (cdr sp)) (plan (if exact 1 (select-filter-plan n-live-eff matched k ef))))
+                (cond ((fx<= matched 0) (res/Ok nil))
+                      ((fx= plan 1) (run-exact-topk view ov-bm nil sords nil qv n k))
+                      (t (run-filtered-graph view ov-bm (ords->mbm sords (u8-vec-make (fxshr (fx+ n 7) 3) 0))
+                                             sords nil qv n n-live-eff matched k ef plan t ov-count)))))
              (t
-              (let ((plan (select-filter-plan n-live-eff matched k ef)))
-                (cond
-                  ((fx= plan 0) (res/Ok nil))
-                  ((fx= plan 1)
-                   (match (scan-exact-loop view ov-bm mbm all-live qv 0 n nil)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok hs) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs nil)) k nil)))))
-                  ((fx= plan 2)
-                   (match (run-beam-search view ov-bm mbm all-live qv k ef t)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok hs2)
-                      (if (fx>= (len hs2) (imin k matched))
-                        (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs2 nil)) k nil))
-                        (match (scan-exact-loop view ov-bm mbm all-live qv 0 n nil)
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok hs1) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs1 nil)) k nil))))))))
-                  (t
-                   (let* ((sel-pct (fx/ (fx* matched 100) n-live-eff))
-                          (ef-sc (if (and (null allowed) (fx= ov-count 0))
-                                   ef
-                                   (imin n (imax ef (fx/ (fx* ef 130) (imax 31 sel-pct)))))))
-                     (match (run-beam-search view ov-bm mbm all-live qv k ef-sc nil)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok hs3)
-                        (if (fx>= (len hs3) (imin k matched))
-                          (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs3 nil)) k nil))
-                          (match (run-beam-search view ov-bm mbm all-live qv k ef t)
-                            ((res/Err e) (res/Err e))
-                            ((res/Ok hs2)
-                             (if (fx>= (len hs2) (imin k matched))
-                               (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs2 nil)) k nil))
-                               (match (scan-exact-loop view ov-bm mbm all-live qv 0 n nil)
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok hs1)
-                                  (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs1 nil)) k nil)))))))))))))))))))))
+              (let* ((bp (build-mbm-scan view ov-bm allowed 0 n (u8-vec-make (fxshr (fx+ n 7) 3) 0) 0))
+                     (mbm (car bp)) (matched (cdr bp)) (plan (if exact 1 (select-filter-plan n-live-eff matched k ef))))
+                (cond ((fx<= matched 0) (res/Ok nil))
+                      ((fx= plan 1) (run-exact-topk view ov-bm mbm nil nil qv n k))
+                      (t (run-filtered-graph view ov-bm mbm nil nil qv n n-live-eff matched k ef plan t ov-count)))))))))))
 
   ;; Collect all live validated `(pk . ((tok-a . tok-b) . f32-vec))` rows from `view` skipping base+overlay tombstones.
   (def- collect-live-loop ((view VectorSegView) (ov-bm u8-vec) (u i64) (n i64)

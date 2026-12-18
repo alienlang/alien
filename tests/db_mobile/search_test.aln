@@ -1302,6 +1302,53 @@
          (fx= (len r65) 65)
          (fx= (car r65) 1))))
 
+;; Group 14: zero-HAMT ASCII streaming Pass 1 parity vs search-bulk-load across repeated cross-field tokens,
+;; mixed ASCII + Unicode docs, and DbNull/empty fields.
+(def- g-stream-ascii-mixed-parity () -> bool
+  (let* ((sd (sr/make-searchdef 1 1
+               (vec (sr/make-fieldspec 0 2.0) (sr/make-fieldspec 1 1.0))
+               (sr/make-staticrankspec t 2 t)))
+         (docs (vec (cons 1 (vec (dbt/DbText "alpha beta alpha") (dbt/DbText "beta gamma alpha alpha") (dbt/DbInt 50)))
+                    (cons 2 (vec (dbt/DbNull) (dbt/DbText "beta delta") (dbt/DbInt 90)))
+                    (cons 3 (vec (dbt/DbText "Cafe\u00e9 ALPHA") (dbt/DbText "gamma beta") (dbt/DbInt 70)))
+                    (cons 4 (vec (dbt/DbText "") (dbt/DbText "   ") (dbt/DbInt 10)))
+                    (cons 5 (vec (dbt/DbText "gamma") (dbt/DbText "alpha gamma beta") (dbt/DbInt 80)))))
+         (rows (list (vec-ref docs 0) (vec-ref docs 1) (vec-ref docs 2) (vec-ref docs 3) (vec-ref docs 4))))
+    (match (sr/search-bulk-load sd rows)
+      ((res/Err _) nil)
+      ((res/Ok b-idx)
+       (match (sr/search-bulk-load-stream sd 5 0
+                (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                  (cons (fx+ st 1) (vec-ref docs ord))))
+         ((res/Err _) nil)
+         ((res/Ok s-idx)
+          (let* ((opts (sr/make-searchopts 10 nil 1))
+                 (empty-ok
+                   (match (sr/search-bulk-load-stream sd 64 0
+                            (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                              (cons (fx+ st 1) (cons (fx+ ord 1) (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbInt ord))))))
+                     ((res/Ok eidx) (match (sr/search-matches eidx "a" 10 nil) ((res/Ok ps) (null ps)) (_ nil)))
+                     (_ nil)))
+                 (sparse-ok
+                   (match (sr/search-bulk-load-stream sd 1024 0
+                            (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                              (let ((txt (cond ((fx= ord 0) "aaz") ((fx= ord 1023) "aaa") ((fx= ord 512) "zzmid") (t ""))))
+                                (cons (fx+ st 1) (cons (fx+ ord 1) (vec (dbt/DbText txt) (dbt/DbNull) (dbt/DbInt ord)))))))
+                     ((res/Ok spx)
+                      (and (equal (sr/search-matches spx "aa" 10 nil) (res/Ok (list 1 1024)))
+                           (equal (sr/search-matches spx "zz" 10 nil) (res/Ok (list 513)))))
+                     (_ nil))))
+            (and empty-ok sparse-ok
+                 (equal (sr/search-matches b-idx "a" 10 nil) (sr/search-matches s-idx "a" 10 nil))
+                 (equal (sr/search-matches b-idx "be" 10 nil) (sr/search-matches s-idx "be" 10 nil))
+                 (equal (sr/search-matches b-idx "alpha beta" 10 nil) (sr/search-matches s-idx "alpha beta" 10 nil))
+                 (match (sr/search-query b-idx "alpha beta" opts nil)
+                   ((res/Ok rb)
+                    (match (sr/search-query s-idx "alpha beta" opts nil)
+                      ((res/Ok rs) (equal (sr/searchqueryresult-hits rb) (sr/searchqueryresult-hits rs)))
+                      (_ nil)))
+                   (_ nil))))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1318,4 +1365,5 @@
     ((not (g-compactseg-bounds-and-upper-bound)) 11)
     ((not (g-merge-budgeted-live-bound)) 12)
     ((not (g-select-topk-by-bounds)) 13)
+    ((not (g-stream-ascii-mixed-parity)) 14)
     (t 0)))
