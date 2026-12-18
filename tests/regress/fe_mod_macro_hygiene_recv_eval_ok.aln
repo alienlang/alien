@@ -1,0 +1,91 @@
+;; regress: modes=eval
+;; Eval-only macro-time recv-match, quasiquote-vector, lambda-cap, and keyword precision pins.
+
+;; 1. Indirect call inside recv-match (:after expr) timeout propagates return-val flow.
+(module r_recv_after_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-rm (f x)
+    (recv-match
+      ((:after (f x)) 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-rm bail (list 'helper)))) (+ chk 1)))))
+
+;; 2. Plain recv-match pattern (p) is not a computed-head indirect call in an rv-fnval module.
+(module r_recv_pat_data
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def use-fv () (list bail))
+  (data Msg (Tag (v i64)))
+  (def d (x) (if (equal x 0) (recv-match ((Tag p) p) ((:after 0) x)) x))
+  (defmacro m ()
+    (catch-return
+      (if (equal (d (list 'helper)) (list 'helper)) 1 0))))
+
+;; 3. Direct return-val inside recv-match (:after expr) timeout (has-rv-p recv-match arm).
+(module r_recv_after_rv
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail-rm (v)
+    (recv-match
+      ((:after (if (pairp v) (return-val v) 0)) 0)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (bail-rm (list 'helper)))) (+ chk 1)))))
+
+;; 4. Function-value rv lambda inside recv-match (:after expr) timeout (fnval recv-match arm).
+(module r_recv_after_fnval
+  (export helper m)
+  (def helper () -> i64 99)
+  (def my-app (f x) (funcall f x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (recv-match
+                   ((:after (let ((f (lambda (y) (if (pairp y) (return-val y) 0))))
+                              (my-app f (list 'helper))))
+                    0))))
+        (+ chk 1)))))
+
+;; 5. Quasiquoted vector unquote hole carrying indirect call (push-qq-ind vecp arm).
+(module r_qq_vec_ind
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def run-v (f x) `#(,(f x)))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run-v bail (list 'helper)))) (if (vecp chk) 0 1)))))
+
+;; 6. Lambda !cap marker and unquoted keyword precision in eval.
+(module r_eval_cap_kw
+  (export helper m1 m2)
+  (def helper () -> i64 99)
+  (def hof (f x) (if (null f) x (funcall f x)))
+  (def d-cap (x) (let ((f (lambda (y) !io y))) (if (null f) x x)))
+  (def d-kw (x) (if (null x) :ok x))
+  (defmacro m1 () (catch-return (if (equal (hof nil (d-cap 'helper)) 'helper) 1 0)))
+  (defmacro m2 () (catch-return (if (equal (hof nil (d-kw 'helper)) 'helper) 1 0))))
+
+(import r_recv_after_ind :as r_recv_after_ind)
+(import r_recv_pat_data :as r_recv_pat_data)
+(import r_recv_after_rv :as r_recv_after_rv)
+(import r_recv_after_fnval :as r_recv_after_fnval)
+(import r_qq_vec_ind :as r_qq_vec_ind)
+(import r_eval_cap_kw :as r_eval_cap_kw)
+
+;; Use-site colliding helper: 7 means silent capture, 99 means hygienic qualification.
+(def helper () -> i64 7)
+
+;; Entry point returning all eval-only check results.
+(def main ()
+  (list
+    (r_recv_after_ind/m)
+    (r_recv_pat_data/m)
+    (r_recv_after_rv/m)
+    (r_recv_after_fnval/m)
+    (r_qq_vec_ind/m)
+    (r_eval_cap_kw/m1)
+    (r_eval_cap_kw/m2)))

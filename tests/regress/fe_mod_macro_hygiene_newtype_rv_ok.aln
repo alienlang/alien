@@ -1,0 +1,372 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Module macro hygiene parity: pattern-flow exclusions, nested/later defaults, worklist seed isolation,
+;; alias-qualified prefixed newtypes, associated-type-name holes, active effect parameters, newtypes named
+;; after capabilities/effects/markers, cross-function return-val in catch-return, and hole-carrying
+;; template constructor patterns.
+
+(module nt_cap
+  (export Net make-net net-v Io make-io io-v Pure make-pure pure-v Open make-open open-v
+          use-net use-io use-pure peek-open def-tpl-io def-tpl-net def-tpl-open)
+
+  (newtype Net !vec v)
+  (newtype Io !vec v)
+  (newtype Pure !vec v)
+  (newtype Open !vec v)
+
+  ;; Consumes a module newtype named Net.
+  (def use-net ((b !Net)) -> i64 (len (net-v b)))
+
+  ;; Consumes a module newtype named Io.
+  (def use-io ((b !Io)) -> i64 (len (io-v b)))
+
+  ;; Consumes a module newtype named Pure.
+  (def use-pure ((b !Pure)) -> i64 (len (pure-v b)))
+
+  ;; Borrows a module newtype named Open.
+  (def peek-open ((b &Open)) -> i64 (len (open-v b)))
+
+  ;; Template qualifying !Io as the module newtype.
+  (defmacro def-tpl-io (fname)
+    `(def ,fname ((b !Io)) -> i64 (len (io-v b))))
+
+  ;; Template qualifying !Net as the module newtype.
+  (defmacro def-tpl-net (fname)
+    `(def ,fname ((b !Net)) -> i64 (len (net-v b))))
+
+  ;; Template qualifying &Open as the module newtype.
+  (defmacro def-tpl-open (fname)
+    `(def ,fname ((b &Open)) -> i64 (len (open-v b)))))
+
+(module nt_imp
+  (import nt_cap)
+  (export imp-net imp-io imp-pure imp-open)
+
+  ;; Uses unqualified imported newtype !Net.
+  (def imp-net ((b !Net)) -> i64 (len (net-v b)))
+
+  ;; Uses unqualified imported newtype !Io.
+  (def imp-io ((b !Io)) -> i64 (len (io-v b)))
+
+  ;; Uses unqualified imported newtype !Pure.
+  (def imp-pure ((b !Pure)) -> i64 (len (pure-v b)))
+
+  ;; Borrows unqualified imported newtype &Open.
+  (def imp-open ((b &Open)) -> i64 (len (open-v b))))
+
+(module base
+  (export helper Box make-box box-v Buf make-buf buf-val Iter
+          Pt make-pt pt-x pt-y Tag None Some Outer make-outer
+          pin-ifsome-nonflow pin-pat-wild pin-pat-t pin-pat-quote
+          pin-pat-type pin-pat-opt-dflt pin-pat-ctor-head
+          pin-nested-opt-dflt pin-match-later-dflt
+          pin-wl-before pin-wl-promote pin-wl-after
+          def-mk-iter-nmhole
+          match-hole-ctor ifmatch-hole-ctor match-hole-nullary
+          match-hole-typed match-hole-recdflt match-hole-head)
+
+  (struct Box (v i64))
+  (newtype Buf !vec val)
+  (struct Pt (x i64) (y i64))
+  (data Tag (None) (Some (v i64)))
+  (struct Outer (p Pt))
+
+  (trait (Iter a) (:type Item) (next ((x a)) -> (Item a)))
+  (impl (Iter i64) (:type Item Box)
+    ;; Boxes the incremented integer value.
+    (def next ((x i64)) -> Box (make-box (+ x 1))))
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper promoted by pin-wl-promote to test worklist seed isolation.
+  (def hh () -> i64 5)
+
+  ;; Macro-time helper computing an associated type name.
+  (def assoc-nm () 'Item)
+
+  ;; Non-flowing if-some initializer must not inherit flow from a sibling flowing binding.
+  (defmacro pin-ifsome-nonflow ()
+    (if (eq (if-some ((s 'helper)) s 0) 'helper) (let ((s 1)) s) 0))
+
+  ;; Wildcard _ in a match pattern must not count as a bound variable even when _ is in fv.
+  (defmacro pin-pat-wild ()
+    (let ((_ 1))
+      (match (car (list 'helper))
+        ((quote helper) _)
+        (_ 0))))
+
+  ;; Literal t in a match pattern must not count as a bound variable even when t is in fv.
+  (defmacro pin-pat-t ()
+    (match (car (list 'helper t))
+      (t 0)
+      ((quote helper) (if t 1 t))
+      (_ 0)))
+
+  ;; Quoted literal 'qvar in a match pattern must not bind qvar.
+  (defmacro pin-pat-quote ()
+    (let ((qvar 1))
+      (match (car (list 'helper 'qvar))
+        ('qvar 0)
+        ((quote helper) qvar)
+        (_ 0))))
+
+  ;; Type name in (: _ int) must not bind int.
+  (defmacro pin-pat-type ()
+    (let ((int 1))
+      (match (car (list 'helper 1))
+        ((: _ int) 0)
+        ((quote helper) int)
+        (_ 0))))
+
+  ;; Default expression in (:k :opt _ dv) must not bind dv.
+  (defmacro pin-pat-opt-dflt ()
+    (let ((dv 1))
+      (match (car (list 'helper (map)))
+        ((record (:k :opt _ dv)) 0)
+        ((quote helper) dv)
+        (_ 0))))
+
+  ;; Constructor head in (cons _ _) must not bind cons.
+  (defmacro pin-pat-ctor-head ()
+    (let ((cons 1))
+      (match (car (list 'helper (list 1)))
+        ((cons _ _) 0)
+        ((quote helper) cons)
+        (_ 0))))
+
+  ;; Default inside a nested sub-pattern of an :opt binder must flow to the macro result.
+  (defmacro pin-nested-opt-dflt ()
+    (match (car (list (map ':k (map)) (map)))
+      ((record (:k :opt (record (:j :opt s 'helper)))) (list s))
+      (_ 0)))
+
+  ;; Record default in a later match clause must flow to the macro result.
+  (defmacro pin-match-later-dflt ()
+    (match (map)
+      ((record (:k 1)) 0)
+      ((record (:j :opt s 'helper)) (list s))
+      (_ 0)))
+
+  ;; Probe macro defined before pin-wl-promote: data-only local hh must stay non-flowing.
+  (defmacro pin-wl-before ()
+    (let ((hh 'helper))
+      (if (eq hh 'helper) 1 0)))
+
+  ;; Promotes helper hh into hfv.
+  (defmacro pin-wl-promote ()
+    (hh))
+
+  ;; Probe macro defined after pin-wl-promote: data-only local hh must stay non-flowing.
+  (defmacro pin-wl-after ()
+    (let ((hh 'helper))
+      (if (eq hh 'helper) 1 0)))
+
+  ;; Associated-type-name hole computed by a macro-time helper inside dyn/pack-dyn.
+  (defmacro def-mk-iter-nmhole (fname)
+    `(def ,fname ((x i64)) -> (dyn (Iter (= (,(assoc-nm)) Box)))
+       (pack-dyn (Iter (= (,(assoc-nm)) Box)) x)))
+
+  ;; Hole-carrying constructor pattern must qualify Pt while letting binder helper shadow m/helper.
+  (defmacro match-hole-ctor (pat e)
+    `(match ,e
+       ((Pt helper ,pat) helper)))
+
+  ;; Hole-carrying constructor pattern inside if-match must qualify Pt and keep binder shadowing.
+  (defmacro ifmatch-hole-ctor (pat e)
+    `(if-match (Pt helper ,pat) ,e
+       helper
+       0))
+
+  ;; Hole-carrying pattern containing a nullary ADT variant must qualify both Pt and None.
+  (defmacro match-hole-nullary (pat e)
+    `(match ,e
+       ((list None ,pat) (helper))
+       (_ 0)))
+
+  ;; Typed pattern with a hole must qualify the type name Pt.
+  (defmacro match-hole-typed (pat e)
+    `(match ,e
+       ((: ,pat Pt) (pt-x ,pat))))
+
+  ;; Hole-carrying record pattern must qualify defaults inside :opt specs.
+  (defmacro match-hole-recdflt (pat e)
+    `(match ,e
+       ((record (:k :opt ,pat (helper))) ,pat)
+       (_ 0)))
+
+  ;; Hole constructor head with a nested module struct pattern must qualify the nested Pt.
+  (defmacro match-hole-head (ctor pat e)
+    `(match ,e
+       ((,ctor (Pt a ,pat)) a))))
+
+(module rv_mod
+  (export helper rv-let rv-if rv-add rv-qq rv-chain rv-fwd rv-funcall)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper unwinding a list-built template via return-val.
+  (def h-rv-list (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Helper unwinding a quasiquote template via return-val.
+  (def h-rv-qq (x)
+    (if (eq x 1) (return-val `(helper)) 0))
+
+  ;; Leaf helper in a cross-function return-val chain.
+  (def h-chain-2 (x) (h-rv-list x))
+
+  ;; Mid-chain helper calling h-chain-2 from a non-flowing let.
+  (def h-chain-1 (x)
+    (let ((u (h-chain-2 x))) (+ u 1)))
+
+  ;; Helper forwarding its argument through return-val.
+  (def h-fwd (v) (return-val v))
+
+  ;; Non-flowing let calling a helper that unwinds via return-val.
+  (defmacro rv-let (x)
+    (catch-return
+      (let ((chk (h-rv-list x)))
+        (+ chk 1))))
+
+  ;; Non-flowing if test calling a helper that unwinds via return-val.
+  (defmacro rv-if (x)
+    (catch-return
+      (if (h-rv-list x) 1 0)))
+
+  ;; Non-flowing + argument calling a helper that unwinds via return-val.
+  (defmacro rv-add (x)
+    (catch-return
+      (+ (h-rv-list x) 1)))
+
+  ;; Non-flowing let calling a helper that unwinds a quasiquote template via return-val.
+  (defmacro rv-qq (x)
+    (catch-return
+      (let ((chk (h-rv-qq x)))
+        (+ chk 1))))
+
+  ;; Multi-hop non-flowing helper chain unwinding via return-val.
+  (defmacro rv-chain (x)
+    (catch-return
+      (let ((chk (h-chain-1 x)))
+        (+ chk 1))))
+
+  ;; Non-flowing call passing a quoted-symbol list to a return-val forwarding helper.
+  (defmacro rv-fwd ()
+    (catch-return
+      (let ((chk (h-fwd (list 'helper))))
+        (+ chk 1))))
+
+  ;; Helper called exclusively through funcall to unwind via return-val.
+  (def h-rv-fc (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Indirect funcall to a helper unwinding via return-val.
+  (defmacro rv-funcall (x)
+    (catch-return
+      (let ((chk (funcall h-rv-fc x)))
+        (+ chk 1)))))
+
+(module cap_excl
+  (import base :as o)
+  (export Io Fs Exec Try Pure Open Net E
+          def-eff-param def-use-obuf def-cap-matrix)
+
+  (struct Io (v i64))
+  (struct Fs (v i64))
+  (struct Exec (v i64))
+  (struct Try (v i64))
+  (struct Pure (v i64))
+  (struct Open (v i64))
+  (struct Net (v i64))
+  (struct E (v i64))
+
+  ;; Template with active effect parameter !e while module declares struct E.
+  (defmacro def-eff-param (fname)
+    `(def (,fname a !e) ((x a) (k (fn (a) i64 !e))) -> i64 !e
+       (funcall k x)))
+
+  ;; Template qualifying an alias-prefixed newtype !o/Buf.
+  (defmacro def-use-obuf (fname)
+    `(def ,fname ((b !o/Buf)) -> i64
+       (len (o/buf-val b))))
+
+  ;; Template keeping !io/!fs/!exec/!try/!pure/!net/&open excluded when module declares non-newtype structs.
+  (defmacro def-cap-matrix (fname)
+    `(def ,fname ((k1 (fn (i64) i64 !io))
+                  (k2 (fn (i64) i64 !fs))
+                  (k3 (fn (i64) i64 !exec))
+                  (k4 (fn (i64) i64 !try))
+                  (k5 (fn (i64) i64 !pure))
+                  (k6 (fn (i64) i64 !net))
+                  (r (record (:a i64) &open))) -> i64
+       (+ (funcall k5 1) (get r ':a)))))
+
+(import nt_cap :only (Net make-net net-v))
+(import nt_cap :as nt)
+(import nt_imp :as nti)
+(import base :as b)
+(import rv_mod :as rv)
+(import cap_excl :as ce)
+
+;; Use-site collision so any silent capture returns 7 instead of 99.
+(def helper () -> i64 7)
+
+;; Top-level function using unqualified imported newtype !Net.
+(def- top-use-net ((x !Net)) -> i64 (len (net-v x)))
+
+(nt/def-tpl-io my-tpl-io)
+(nt/def-tpl-net my-tpl-net)
+(nt/def-tpl-open my-tpl-open)
+(b/def-mk-iter-nmhole my-mk-iter-nmhole)
+(ce/def-eff-param my-eff-param)
+(ce/def-use-obuf my-use-obuf)
+(ce/def-cap-matrix my-cap-matrix)
+
+;; Exercises all hygiene, newtype, return-val, and hole-pattern pins and returns their ordered results.
+(def main () -> (list i64)
+  (let (((op !nt/Open) (nt/make-open (vec 1 2 3 4 5)))
+        ((f (fn (i64) i64 !pure)) (lambda ((x i64)) -> i64 (+ x 1))))
+    (list
+      (b/pin-ifsome-nonflow)
+      (b/pin-pat-wild)
+      (b/pin-pat-t)
+      (b/pin-pat-quote)
+      (b/pin-pat-type)
+      (b/pin-pat-opt-dflt)
+      (b/pin-pat-ctor-head)
+      (b/pin-nested-opt-dflt)
+      (b/pin-match-later-dflt)
+      (b/pin-wl-before)
+      (b/pin-wl-promote)
+      (b/pin-wl-after)
+      (b/box-v (b/next (my-mk-iter-nmhole 41)))
+      (my-eff-param 41 f)
+      (my-use-obuf (b/make-buf (vec 1 2 3)))
+      (my-cap-matrix f f f f f f (map ':a 40 ':b 9))
+      (nt/use-net (nt/make-net (vec 1 2 3)))
+      (nt/use-io (nt/make-io (vec 1 2)))
+      (nt/use-pure (nt/make-pure (vec 1 2 3 4)))
+      (nt/peek-open op)
+      (my-tpl-io (nt/make-io (vec 1 2)))
+      (my-tpl-net (nt/make-net (vec 1 2 3)))
+      (my-tpl-open op)
+      (nti/imp-net (nt/make-net (vec 1 2 3 4 5 6)))
+      (nti/imp-io (nt/make-io (vec 1 2)))
+      (nti/imp-pure (nt/make-pure (vec 1 2 3 4)))
+      (nti/imp-open op)
+      (top-use-net (make-net (vec 1 2 3 4 5 6 7)))
+      (rv/rv-let 1)
+      (rv/rv-if 1)
+      (rv/rv-add 1)
+      (rv/rv-qq 1)
+      (rv/rv-chain 1)
+      (rv/rv-fwd)
+      (rv/rv-funcall 1)
+      (b/match-hole-ctor _ (b/make-pt 42 9))
+      (b/ifmatch-hole-ctor _ (b/make-pt 42 9))
+      (b/match-hole-nullary _ (list (b/None) 1))
+      (b/match-hole-nullary _ (list (b/Some 1) 1))
+      (b/match-hole-typed v (b/make-pt 42 9))
+      (b/match-hole-recdflt v (map))
+      (b/match-hole-head b/Outer _ (b/make-outer (b/make-pt 42 9))))))

@@ -1,0 +1,414 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Module macro hygiene regression pins: carrier slots across imports and generics, eval capability exclusions,
+;; nested-only and first-class return-val helpers, selective return-val reachability preserving data quotes,
+;; local catch-return scoping, and hole-carrying pattern sub-patterns and non-shadowing nullary variants.
+
+(module helper_base
+  (export ping Tag None Some is-none)
+
+  (data Tag (None) (Some (v i64)))
+
+  ;; Trivial helper exported for import-slot testing.
+  (def ping () -> i64 1)
+
+  ;; Distinguishes Tag/None from Tag/Some.
+  (def is-none ((t Tag)) -> i64
+    (match t (None 1) (_ 0))))
+
+(module nt_imp_gen
+  (import helper_base)
+  (export Net make-net net-v use-after-imp use-generic)
+
+  (newtype Net !vec v)
+
+  ;; Uses module newtype !Net after an import form in the same module.
+  (def use-after-imp ((b !Net)) -> i64 (len (net-v b)))
+
+  ;; Uses module newtype !Net inside a generic function signature.
+  (def (use-generic a) ((b !Net) (x a)) -> i64 (len (net-v b))))
+
+(module eval_cap_impl
+  (export Io Src run-src def-src-impl)
+
+  (struct Io (v i64))
+
+  (trait (Src a !e)
+    (run-src ((x a)) -> i64 !e))
+
+  (impl (Src i64 !io)
+    ;; Returns its argument under an !io effect when the module also declares struct Io.
+    (def run-src ((x i64)) -> i64 !io x))
+
+  ;; Emits a wrapper calling a !io trait method in a module declaring struct Io.
+  (defmacro def-src-impl (fname)
+    `(def ,fname ((x i64)) -> i64 !io
+       (run-src x))))
+
+(module rv_nested_only
+  (export helper m-nested)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Only return-val helper in this module, with return-val nested inside if.
+  (def h-nested (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Calls h-nested from a non-flowing let inside catch-return.
+  (defmacro m-nested (x)
+    (catch-return
+      (let ((chk (h-nested x)))
+        (+ chk 1)))))
+
+(module rv_apply_only
+  (export helper m-apply-rv m-apply-fwd)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper unwinding a template via return-val.
+  (def h-rv (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Helper forwarding a caller-built template via return-val.
+  (def h-fwd (v)
+    (if (pairp v) (return-val v) 0))
+
+  ;; Indirect apply to h-rv inside catch-return.
+  (defmacro m-apply-rv (x)
+    (catch-return
+      (let ((chk (apply h-rv (list x))))
+        (+ chk 1))))
+
+  ;; Indirect apply forwarding a caller-built template to h-fwd inside catch-return.
+  (defmacro m-apply-fwd ()
+    (catch-return
+      (let ((chk (apply h-fwd (list (list 'helper)))))
+        (+ chk 1)))))
+
+(module rv_fnval_let
+  (export helper m)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper unwinding via return-val.
+  (def h-rv (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Calls return-val helper through a local variable.
+  (defmacro m (x)
+    (catch-return
+      (let ((g h-rv))
+        (let ((chk (g x))) (+ chk 1))))))
+
+(module rv_fnval_fc
+  (export helper m)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper unwinding via return-val.
+  (def h-rv (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Calls return-val helper through funcall on a local variable.
+  (defmacro m (x)
+    (catch-return
+      (let ((g h-rv))
+        (let ((chk (funcall g x))) (+ chk 1))))))
+
+(module rv_fnval_lam
+  (export helper m)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper unwinding via return-val.
+  (def h-rv (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Passes return-val helper as an argument to a lambda.
+  (defmacro m (x)
+    (catch-return
+      (let ((chk ((lambda (f) (f x)) h-rv))) (+ chk 1)))))
+
+(module rv_fnval_list
+  (export helper m)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper unwinding via return-val.
+  (def h-rv (x)
+    (if (eq x 1) (return-val (list 'helper)) 0))
+
+  ;; Stores return-val helper in a list and calls it via car.
+  (defmacro m (x)
+    (catch-return
+      (let ((chk ((car (list h-rv)) x))) (+ chk 1)))))
+
+(module rv_fwd_indirect
+  (export helper m-let m-fc m-lam m-car m-hof m-inner-let m-inner-letstar m-lam-val)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Helper forwarding a caller-built template via return-val.
+  (def h-fwd (v)
+    (if (pairp v) (return-val v) 0))
+
+  ;; Higher-order helper invoking its callback via funcall.
+  (def apply-fn (f x) (funcall f x))
+
+  ;; Local function variable call forwarding caller payload.
+  (defmacro m-let ()
+    (catch-return
+      (let ((g h-fwd))
+        (let ((chk (g (list 'helper)))) (+ chk 1)))))
+
+  ;; Local funcall forwarding caller payload.
+  (defmacro m-fc ()
+    (catch-return
+      (let ((g h-fwd))
+        (let ((chk (funcall g (list 'helper)))) (+ chk 1)))))
+
+  ;; Lambda parameter call forwarding caller payload.
+  (defmacro m-lam ()
+    (catch-return
+      (let ((chk ((lambda (f) (f (list 'helper))) h-fwd))) (+ chk 1))))
+
+  ;; Computed non-lambda head call forwarding caller payload.
+  (defmacro m-car ()
+    (catch-return
+      (let ((chk ((car (list h-fwd)) (list 'helper)))) (+ chk 1))))
+
+  ;; Higher-order helper call forwarding caller payload.
+  (defmacro m-hof ()
+    (catch-return
+      (let ((chk (apply-fn h-fwd (list 'helper)))) (+ chk 1))))
+
+  ;; Nested let inside non-flowing outer binding passing local to h-fwd.
+  (defmacro m-inner-let ()
+    (catch-return
+      (let ((chk (let ((v (list 'helper))) (h-fwd v)))) (+ chk 1))))
+
+  ;; Nested let* inside non-flowing outer binding binding local fn and payload.
+  (defmacro m-inner-letstar ()
+    (catch-return
+      (let ((chk (let* ((g h-fwd) (v (list 'helper))) (g v)))) (+ chk 1))))
+
+  ;; Immediately-invoked lambda passing its parameter to h-fwd.
+  (defmacro m-lam-val ()
+    (catch-return
+      (let ((chk ((lambda (x) (h-fwd x)) (list 'helper)))) (+ chk 1)))))
+
+(module rv_data_precision
+  (export helper m-pick m-pick-let m-tagof m-cr-eq m-cr-early m-helper-cr m-nested-cr m-shadow-rv)
+
+  ;; Module helper whose name collides with use-site helper (7).
+  (def helper () -> i64 99)
+
+  ;; Unrelated return-val helper that must not force unrelated helpers to flow.
+  (def bail (x)
+    (if (eq x 99) (return-val (list 'helper)) 0))
+
+  ;; Pure data helper returning a quoted symbol matching module helper name.
+  (def pick (x) (if (> x 0) 'helper 'other))
+
+  ;; Pure data helper returning a list carrying a quoted module symbol.
+  (def tag-of (x) (list 'helper x))
+
+  ;; Helper using a local catch-return internally without unwinding to callers.
+  (def early-pick (x)
+    (catch-return
+      (if (> x 0) (return-val 'helper) 'other)))
+
+  ;; Direct call to unrelated data helper pick must remain unrewritten data (1).
+  (defmacro m-pick (x)
+    (if (eq (pick x) 'helper) 1 0))
+
+  ;; Let-bound result of unrelated data helper pick must remain data (1).
+  (defmacro m-pick-let (x)
+    (let ((p (pick x)))
+      (if (eq p 'helper) 1 0)))
+
+  ;; Car of unrelated data helper tag-of must remain data (1).
+  (defmacro m-tagof (x)
+    (if (equal (car (tag-of x)) 'helper) 1 0))
+
+  ;; Non-flowing local catch-return compared with equal must remain data (1).
+  (defmacro m-cr-eq ()
+    (if (equal (catch-return (progn (return-val (list 'helper)) 0)) (list 'helper)) 1 0))
+
+  ;; Early-exit local catch-return bound to a data-only local must remain data (1).
+  (defmacro m-cr-early (x)
+    (let ((r (catch-return (if (> x 0) (return-val 'helper) 'other))))
+      (if (eq r 'helper) 1 0)))
+
+  ;; Helper whose own catch-return catches its return-val must remain data (1).
+  (defmacro m-helper-cr (x)
+    (if (eq (early-pick x) 'helper) 1 0))
+
+  ;; Non-flowing inner catch-return inside flowing outer catch-return keeps inner data (99).
+  (defmacro m-nested-cr ()
+    (catch-return
+      (let ((r (catch-return (return-val 'helper))))
+        (if (eq r 'helper) (list 'helper) 0))))
+
+  ;; Local variable shadowing a return-val helper name must not trigger promotion (1).
+  (defmacro m-shadow-rv ()
+    (let ((bail 'helper))
+      (if (eq bail 'helper) 1 0))))
+
+(module hole_pins
+  (import helper_base :as o)
+  (export Pt make-pt pt-x pt-y Outer make-outer QTag Qn Qs Tag None Some is-none
+          m-alias-nullary m-nested-ctor m-hole-head m-rec-opt-ctor m-rec-plain-ctor
+          m-quoted-nullary m-dotted-tail m-nullary-body-match m-nullary-body-ifmatch
+          m-alias-nullary-body)
+
+  (struct Pt (x i64) (y i64))
+  (struct Outer (p Pt))
+  (data QTag (Qn) (Qs (v i64)))
+  (data Tag (None) (Some (v i64)))
+
+  ;; Distinguishes module Tag/None from Tag/Some.
+  (def is-none ((t Tag)) -> i64
+    (match t (None 1) (_ 0)))
+
+  ;; Macro-time helper computing a constructor name for a hole head.
+  (def ctor-name () 'Pt)
+
+  ;; Macro-time helper computing a dotted pattern tail.
+  (def more-pats () nil)
+
+  ;; Alias-qualified nullary variant o/None inside a hole-carrying pattern.
+  (defmacro m-alias-nullary (pat e)
+    `(match ,e
+       ((list o/None ,pat) 1)
+       (_ 0)))
+
+  ;; Constructor nested under another constructor head inside a hole-carrying pattern.
+  (defmacro m-nested-ctor (pat e)
+    `(match ,e
+       ((Outer (Pt a ,pat)) a)))
+
+  ;; Hole constructor head computed by a module helper.
+  (defmacro m-hole-head (pat e)
+    `(match ,e
+       ((,(ctor-name) a ,pat) a)))
+
+  ;; Record :opt constructor sub-pattern inside a hole-carrying pattern.
+  (defmacro m-rec-opt-ctor (pat e)
+    `(match ,e
+       ((record (:k :opt (Pt a ,pat))) a)
+       (_ 0)))
+
+  ;; Plain record field constructor sub-pattern inside a hole-carrying pattern.
+  (defmacro m-rec-plain-ctor (pat e)
+    `(match ,e
+       ((record (:k (Pt a ,pat))) a)
+       (_ 0)))
+
+  ;; Quoted symbol named like a module nullary variant stays literal inside a hole-carrying pattern.
+  (defmacro m-quoted-nullary (pat e)
+    `(match ,e
+       ((list 'Qn ,pat) 1)
+       (_ 0)))
+
+  ;; Dotted hole tail computed by a module helper inside a hole-carrying pattern.
+  (defmacro m-dotted-tail (pat e)
+    `(match ,e
+       ((list ,pat b . ,(more-pats)) b)
+       (_ 0)))
+
+  ;; Nullary variant in hole-carrying match pattern must not shadow module variant in clause body.
+  (defmacro m-nullary-body-match (pat e)
+    `(match ,e
+       ((list None ,pat) (match (None) (None (is-none (None))) (_ 0)))
+       (_ 5)))
+
+  ;; Nullary variant in hole-carrying if-match pattern must not shadow module variant in then branch.
+  (defmacro m-nullary-body-ifmatch (pat e)
+    `(if-match (list None ,pat) ,e
+       (is-none (None))
+       5))
+
+  ;; Alias-qualified nullary variant in hole-carrying pattern must not shadow o/None in body.
+  (defmacro m-alias-nullary-body (pat e)
+    `(match ,e
+       ((list o/None ,pat) (o/is-none (o/None)))
+       (_ 5))))
+
+(import helper_base :as hb)
+(import nt_imp_gen :as nig)
+(import eval_cap_impl :as eci)
+(import rv_nested_only :as rno)
+(import rv_apply_only :as rao)
+(import rv_fnval_let :as rfl)
+(import rv_fnval_fc :as rff)
+(import rv_fnval_lam :as rfa)
+(import rv_fnval_list :as rfi)
+(import rv_fwd_indirect :as rfw)
+(import rv_data_precision :as rdp)
+(import hole_pins :as hp)
+
+;; Use-site collisions so any silent capture returns 7 instead of 99 and any shadowed None hits UTag.
+(def helper () -> i64 7)
+(data UTag (None) (Other))
+
+(eci/def-src-impl my-src-impl)
+
+;; Returns a record with optional :k field so :opt sub-patterns typecheck in AOT and eval.
+(def- make-opt-rec ((with-k bool)) -> (record (:k :opt hp/Pt))
+  (if with-k (map ':k (hp/make-pt 42 9)) (map)))
+
+;; Runs all carrier, capability, return-val, and hole-pattern regression pins and returns their ordered results.
+(def main () -> (list i64) !io
+  (list
+    ;; Newtype carrier slots and eval capability exclusions:
+    (nig/use-after-imp (nig/make-net (vec 1 2 3 4)))
+    (nig/use-generic (nig/make-net (vec 1 2 3)) 7)
+    (eci/run-src 42)
+    (my-src-impl 42)
+    ;; Nested-only return-val and apply pins:
+    (rno/m-nested 1)
+    (rao/m-apply-rv 1)
+    (rao/m-apply-fwd)
+    ;; Hole-pattern sub-pattern pins:
+    (hp/m-alias-nullary _ (list (hb/None) 1))
+    (hp/m-alias-nullary _ (list (hb/Some 7) 1))
+    (hp/m-nested-ctor _ (hp/make-outer (hp/make-pt 42 9)))
+    (hp/m-hole-head _ (hp/make-pt 42 9))
+    (hp/m-rec-opt-ctor _ (make-opt-rec t))
+    (hp/m-rec-opt-ctor _ (make-opt-rec nil))
+    (hp/m-rec-plain-ctor _ (map ':k (hp/make-pt 42 9)))
+    (hp/m-quoted-nullary _ (list 'Qn 1))
+    (hp/m-dotted-tail _ (list 1 42))
+    ;; Return-val helpers via first-class function values:
+    (rfl/m 1)
+    (rff/m 1)
+    (rfa/m 1)
+    (rfi/m 1)
+    (rfw/m-let)
+    (rfw/m-fc)
+    (rfw/m-lam)
+    (rfw/m-car)
+    (rfw/m-hof)
+    (rfw/m-inner-let)
+    (rfw/m-inner-letstar)
+    (rfw/m-lam-val)
+    ;; Selective return-val reachability and local catch-return data precision:
+    (rdp/m-pick 1)
+    (rdp/m-pick-let 1)
+    (rdp/m-tagof 1)
+    (rdp/m-cr-eq)
+    (rdp/m-cr-early 1)
+    (rdp/m-helper-cr 1)
+    (rdp/m-nested-cr)
+    (rdp/m-shadow-rv)
+    ;; Nullary variant in hole-carrying pattern not shadowing clause body:
+    (hp/m-nullary-body-match _ (list (hp/None) 1))
+    (hp/m-nullary-body-ifmatch _ (list (hp/None) 1))
+    (hp/m-alias-nullary-body _ (list (hb/None) 1))))
