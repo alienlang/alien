@@ -140,15 +140,15 @@
                 (xa-air-err (cat "air-parse: unknown effect " s))
                 (xa-air-parse-effs-loop (cdr xs) (fxor mask b))))))))))
 
-;; Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
+;; Folds a list of capability names or integer masks into a validated 11-bit capability bitmask (0..2047).
 (def- xa-air-parse-caps-loop (xs mask)
   (if (null xs)
     (xa-air-ok mask)
     (let ((x (car xs)))
       (if (numberp x)
-        (if (and (>= x 0) (<= x 1023))
+        (if (and (>= x 0) (<= x (xa-cap-all-mask)))
           (xa-air-parse-caps-loop (cdr xs) (fxor mask x))
-          (xa-air-err "air-parse: cap mask out of range 0..1023"))
+          (xa-air-err "air-parse: cap mask out of range 0..2047"))
         (let ((s (xa-air-ident-str x)))
           (if (null s)
             (xa-air-err "air-parse: invalid cap entry")

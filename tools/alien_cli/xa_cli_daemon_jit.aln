@@ -1073,6 +1073,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
        (xac-err-opts opts "jit"
          "--jit-aln does not support --fp-contract=fast (including --sandbox, --safe-jit, and --target aarch64-linux); use --fp-contract=off, or compile an ELF, XAO, or object build"
          1 t0))
+      ((get opts "otel")
+       (xac-err-opts opts "jit" "--jit-aln does not support --otel" 1 t0))
       ((not (null (get opts "bench")))
        (xac-err-opts opts "jit" "--jit-aln does not support --bench" 1 t0))
       ((get opts "profile")

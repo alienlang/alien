@@ -49,7 +49,7 @@
         (values i has-up)
         (xal-scan-lisp-atom s (fx+ i 1) n (or has-up (and (fx>= c 65) (fx<= c 90))))))))
 
-;; Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn, ffi) to its bitmask.
+;; Map a capability name string (io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, dyn, ffi, trace) to its bitmask.
 (def xal-cap-name-mask ((c str)) -> i64
   (cond
     ((equal c "io") 1)
@@ -63,6 +63,7 @@
     ((equal c "try") 128)
     ((equal c "dyn") 256)
     ((equal c "ffi") 512)
+    ((equal c "trace") 1024)
     (t 0)))
 
 ;; Convert a '!cap' token into its capability bitmask, or 0 if not a capability annotation.
@@ -2314,13 +2315,15 @@
     acc
     (xal-count-rels-loop (cdr objs) slot (fx+ acc (fxshr (len (at (car objs) slot)) 3)))))
 
-;; Unpack one object's UNIQ_EXPORT or CAP_EXPORT binary table into a global fn -> (owner-idx . mask) map.
+;; Unpack one object's UNIQ_EXPORT or CAP_EXPORT binary table into a global fn -> (owner-idx . mask) map,
+;; keeping the FIRST defining object for COMDAT symbols (matching `xal-reg-defs-loop`).
 (def xal-collect-all-uexp-bin ((bin str) (pos i64) (n i64) (oi i64) (mp xal-UniqOwnerMaskMap)) -> xal-UniqOwnerMaskMap
   (if (fx>= pos n)
     mp
     (bind (nm p1) (xal-read-str-at bin pos)
       (let ((um (xal-read-u64-at bin p1)))
-        (xal-collect-all-uexp-bin bin (fx+ p1 8) n oi (put mp nm (cons oi um)))))))
+        (xal-collect-all-uexp-bin bin (fx+ p1 8) n oi
+          (if (has mp nm) mp (put mp nm (cons oi um))))))))
 
 ;; Collect all exported !unique parameter bitmasks across all linked objects.
 (def xal-collect-all-uexp ((iobjs (list xal-IdxObjPair)) (mp xal-UniqOwnerMaskMap)) -> xal-UniqOwnerMaskMap
@@ -2493,16 +2496,19 @@
                (err (xal-check-obj-cap-rels rbin 0 rlen oi obj-ee obj-cchk all-cexp (xal-unpack-u64-map (at obj 18)))))
           (if err err (xal-verify-cap-links-loop (cdr iobjs) all-cexp)))))))
 
-;; Enforce cross-unit static capability safety, rejecting pure dynamic closure calls combined with escaping effectful closures.
+;; Enforce cross-unit static capability safety, standalone `CAP_SOURCE_DEP` + COMDAT-bound `O(V + E)` purity,
+;; and reject pure dynamic closure calls combined with escaping effectful closures.
 (def xal-verify-cap-links ((iobjs (list xal-IdxObjPair)))
   (with-arena
     (let* ((info (xal-collect-cap-info iobjs (map) nil nil))
            (all-cexp (at info 0))
            (any-ee (at info 1))
-           (any-pic (at info 2)))
+           (any-pic (at info 2))
+           (sd-err (xal-verify-cap-source-deps iobjs all-cexp)))
       (cond
         ((and any-ee any-pic)
          "Link error: cannot link pure dynamic closure call with escaping effectful closure")
+        ((not (null sd-err)) sd-err)
         ((fx= (len all-cexp) 0) nil)
         (t (xal-verify-cap-links-loop iobjs all-cexp))))))
 
@@ -2521,7 +2527,7 @@
          ((bind-ok (is-a64 arch-err) (xal-detect-arch objs))
           (iobjs (xal-idx-list objs 0 nil))
           (n-objs (xal-list-len objs))
-          (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-abi-rels iobjs is-a64) (xal-verify-borrow-links iobjs)
+          (fail-if (or (xal-detect-otel objs) (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-abi-rels iobjs is-a64) (xal-verify-borrow-links iobjs)
                        (xal-verify-cap-links iobjs)))
           ;; Pass 1: Layout .text and .data, build compact global sym_va HAMT and flat index arrays
           (tlay (xal-p1-layout-text iobjs is-a64 veneer-thresh))

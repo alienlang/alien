@@ -405,6 +405,7 @@
       (xa-xao-fmt-cap-checked mod)
       (xa-xao-fmt-glob-flag mod " ?xe " "EFF_ESCAPE 1\n")
       (xa-xao-fmt-glob-flag mod " ?xi " "PURE_IND_CALL 1\n")
+      (xa-otel-fmt-xao1-extra mod)
       (cons "END\n")
       xa-join-rev)))
 
@@ -951,11 +952,10 @@
          (pubs (xa-shake-collect-pub (xa-cmod-xcmfunord mod) (xa-cmod-xcmlocals mod) nil))
          (ue-bin (xa-xao6-pack-u64-map (xa-xao6-collect-uexp pubs (xa-cmod-utbl mod) (map))))
          (uc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-uchk mod)))
-         (ce-bin (xa-xao6-pack-u64-map (xa-trmp-cexp-gid pubs mod objid)))
+         (ce-bin (xa-xao6-pack-u64-map (xa-otel-merge-precap-map mod (xa-trmp-cexp-gid pubs mod objid))))
          (cc-bin (xa-xao6-pack-u64-map (xa-xao6-collect-cchk mod)))
          (be-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-collect-bexp pubs (xa-cmod-utbl mod) nil) (map))))
          (bc-bin (xa-xao6-pack-u64-map (xa-xao6-pairs-to-map (xa-bor-mod-bchk mod) (map))))
-         ;; Wave-T18: XAO8 (two borrow-mask sections) only when one is non-empty, else byte-identical XAO7.
          (is8 (or (> (len be-bin) 0) (> (len bc-bin) 0)))
          (eff-esc (xa-xao6-glob-flag-p mod " ?xe "))
          (pure-ind (xa-xao6-glob-flag-p mod " ?xi "))
@@ -965,34 +965,9 @@
                             (fxor (if eff-esc 4 0)
                                   (fxor (if pure-ind 8 0)
                                         (if is-a64 16 0)))))))
-    (bytes-concat
-      (list
-        (if is8 "XAO8" "XAO7")
-        (bytes-u32 flags)
-        (bytes-u32 (len objid))
-        (bytes-u32 (len init-s))
-        (bytes-u32 (len tb))
-        (bytes-u32 (len gb))
-        (bytes-u32 (len mb))
-        (bytes-u32 (len cb))
-        (bytes-u32 (len td-bin))
-        (bytes-u32 (len gd-bin))
-        (bytes-u32 (len md-bin))
-        (bytes-u32 (len cd-bin))
-        (bytes-u32 (len tr-bin))
-        (bytes-u32 (len cr-bin))
-        (bytes-u32 (len rs-bin))
-        (bytes-u32 (len ex-bin))
-        (bytes-u32 (len xc-bin))
-        (bytes-u32 (len ue-bin))
-        (bytes-u32 (len uc-bin))
-        (bytes-u32 (len ce-bin))
-        (bytes-u32 (len cc-bin))
-        (bytes-u32 (len bt-bin))
-        (if is8 (bytes-concat (list (bytes-u32 (len be-bin)) (bytes-u32 (len bc-bin)))) "")
-        (bytes-u32 ute-u32)
-        objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin bt-bin
-        be-bin bc-bin))))
+    (xa-otel-xao7-finish flags is8
+      (list objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin bt-bin)
+      be-bin bc-bin ute-u32 mod)))
 
 ;; Extracts variable symbols from a `mv-let`/`bind` binder list (supporting bare `x` and typed `(x T)` binders).
 (def- xa-xao-mv-bnd-names (bnds acc)
@@ -1704,6 +1679,7 @@
       (xa-xao-fmt-cap-checked mod)
       (xa-xao-fmt-glob-flag mod " ?xe " "EFF_ESCAPE 1\n")
       (xa-xao-fmt-glob-flag mod " ?xi " "PURE_IND_CALL 1\n")
+      (xa-otel-fmt-xao1-extra mod)
       (cons "END\n")
       xa-join-rev)))
 
@@ -1820,7 +1796,8 @@
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
                   mod1s0
                   (xa-check-fn-caps-mod mod1s0 nil)))
-         (mod1f (xa-infer-fixparams mod1s))
+         (mod1o (xa-otel-frontend-stage mod1s t nil))
+         (mod1f (xa-infer-fixparams mod1o))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
          (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod mod1f)))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod mod1ty0))
@@ -1991,21 +1968,22 @@
 (def xa-xao-fp-contract-key (mode)
   (if (equal mode "fast") "fp-contract=fast" ""))
 
-;; Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
+;; Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) and `--otel` to `cmod`.
 (def xa-xao-cmod-fp-contract-mode (cmod mode) (!io !try)
   (let* ((eff (if (stringp mode) mode (xa-cli-fp-contract)))
-         (k (xa-xao-fp-contract-key eff)))
-    (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+         (k (xa-xao-fp-contract-key eff))
+         (m1 (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+    (xa-cmod-with-otel m1 (or (xa-cmod-otel-p m1) (xa-cli-otel-p)))))
 
-;; XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
-;; xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+;; XAO unit module `cmod` carrying `--fp-contract` (slot 11) and `--otel` (slot 12); defaults leave `cmod` unchanged.
 (def xa-xao-cmod-fp-contract (cmod) (!io !try)
   (xa-xao-cmod-fp-contract-mode cmod nil))
 
-;; Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+;; Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 while preserving slot 12 (`otel-p`) and later slots.
 (def xa-xao-cflags-put11 (cf i k acc)
   (if (fx= i 11)
-    (reverse (cons k acc))
+    (let ((tl (if (pairp cf) (cdr cf) nil)))
+      (if (null tl) (reverse (cons k acc)) (xa-append-fast (reverse (cons k acc)) tl)))
     (xa-xao-cflags-put11 (if (pairp cf) (cdr cf) nil) (fx+ i 1) k (cons (if (pairp cf) (car cf) nil) acc))))
 
 ;; Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).

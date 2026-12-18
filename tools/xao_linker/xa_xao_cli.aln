@@ -3,10 +3,10 @@
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;;; Options vec (16 slots):
+;;; Options vec (17 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 ;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
-;;; 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+;;; 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off") 16:otel ("", "on" or "off")
 ;; Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
 (def- xal-hex-encode-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
   (if (fx>= i n)
@@ -34,7 +34,7 @@
     (if (fx< p 0) cur (sub cur 0 p))))
 ;; Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 (def- xal-default-cli-opts () -> vec
-  (vec "" "" "" "" 0 180224 nil nil "x86_64-linux" "" nil "" nil "" "" ""))
+  (vec "" "" "" "" 0 180224 nil nil "x86_64-linux" "" nil "" nil "" "" "" ""))
 
 ;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
@@ -98,6 +98,10 @@
           (if (fx< (len opts) 16)
             (values nil "Internal error: --a64-dotprod requires a 16-slot options vector")
             (xal-parse-cli rem (put opts 15 (if (equal flag "--a64-dotprod") "on" "off")))))
+         ((or (equal flag "--otel") (equal flag "--no-otel"))
+          (if (fx< (len opts) 17)
+            (values nil "Internal error: --otel requires a 17-slot options vector")
+            (xal-parse-cli rem (put opts 16 (if (equal flag "--otel") "on" "off")))))
          ((equal flag "--strict-types")
           (if (equal (xal-tc-get-prefix (at opts 9)) "notc")
             (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
@@ -873,7 +877,7 @@
               (e2 (cat "a64 XAO7 decode failed: " e2))
               ((fx= (fxand (xal-read-u32-at enc 4) 16) 0)
                "a64 XAO7 flags bit 4 (16) not set")
-              ((not (and (fx= (len o2) 27) (at o2 22)))
+              ((not (and (fx= (len o2) 30) (at o2 22)))
                "a64 XAO7 decode did not set slot 22 = t")
               (t
                (let ((ser (xal-serialize-xao1 o2)))
@@ -1358,9 +1362,9 @@
                        ((or edx1 eda1) (cat "btbl XAO7 decode failed: " (or edx1 eda1)))
                        ((or (not (string-eq-at ex1 0 "XAO7")) (not (string-eq-at ea1 0 "XAO7")))
                         "XAO7 magic missing from encoded object")
-                       ((or (not (fx= (len dx1) 27)) (not (fx= (at dx1 24) 12)) (fx= (len (at dx1 23)) 0))
+                       ((or (not (fx= (len dx1) 30)) (not (fx= (at dx1 24) 12)) (fx= (len (at dx1 23)) 0))
                         "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch")
-                       ((or (not (fx= (len da1) 27)) (not (fx= (at da1 24) 12)) (fx= (len (at da1 23)) 0))
+                       ((or (not (fx= (len da1) 30)) (not (fx= (at da1 24) 12)) (fx= (len (at da1 23)) 0))
                         "a64 XAO7 BTBL/USER_TEXT_END decode mismatch")
                        (t
                         (let ((sx1 (xal-serialize-xao1 dx1))
@@ -1859,7 +1863,7 @@
          (e8 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nCDATA_LEN 32\nCDATA_HEX 0000000000000000000000000000000000000000000000000000000000000000\nEXPORT f @cdata+0 @cdata+16 -1\nEND\n")))
          (e9 (xal-err-of (xal-parse-xao1 "XAO1 o1_\nARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 0100009021000091\nTEXT_REL_A64_ADR21 4 foo\nEND\n")))
          (ex1 (xal-err-of (xal-decode-xao2-safe (cat "XAO7" (xal-zeros 88)))))
-         (ex2 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 32) (bytes-u32 3) (xal-zeros 80) "o1_")))))
+         (ex2 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 64) (bytes-u32 3) (xal-zeros 80) "o1_")))))
          (ex3 (xal-err-of (xal-decode-xao2-safe (bytes-concat (list "XAO7" (bytes-u32 16) (bytes-u32 3) (bytes-u32 0) (bytes-u32 5) (xal-zeros 72) "o1_12345")))))
          (ei1 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_struct_meta)\n")))
          (ei2 (xal-err-of (xal-xif-parse "XIF1\nM (__xa_data_meta)\n")))
