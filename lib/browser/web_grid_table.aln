@@ -6,25 +6,23 @@
 (module browser.web_grid_table
   (export V11Extra make-v11extra v11extra-p
           v11extra-z-index v11extra-grid-tpl v11extra-fixed-left v11extra-fixed-right v11extra-fixed-bottom
-          empty-v11extra
-          css-vars-extract css-var-resolve css-calc-eval css-resolve-len-v11
+          css-vars-extract css-var-resolve css-calc-eval
           GridTrack make-gridtrack gridtrack-p gridtrack-kind gridtrack-val
           grid-parse-template grid-resolve-tracks grid-resolve-tracks-ext img-req-wh grid-span-x grid-span-w
           table-cell-colspan table-cell-rowspan table-assign-row-slots
           table-compute-col-widths table-span-x table-span-w
           v11-apply-extra-style
-          content-w has-complex-child? non-summary-kids
+          content-w has-complex-child?
           flex-grow-go flex-shrink-go flex-fit-count
           flex-needs-rowh? flex-item-yoff flex-stretch-style
           raw-attr js-attrs scripts-need-classes? scripts-need-text?
           has-onclick-sink? has-js-state? count-ignored has-nonempty-scripts?
-          merge-ui-keys ui-toggle-key?
           override-node-raw table-cells-go table-row-spans
           take-node-sty drop-node-sty map-flex-grow
           diff-attrs-map merge-state-map walk-dom-keys-nojs keys-to-clk state-click-keys
           img-cands off-canvas?
-          ib-box? hitem? hrun-split hrun-sty explicit-w intr-full? flex-shrink-fx flex-crush? flex-rtl? flex-jc
-          grid-parse-areas grid-tpl-cols grid-plan grid-slot hstart? vis-node aspect-ratio-h
+           hitem? hrun-split hrun-sty explicit-w intr-full? flex-shrink-fx flex-crush? flex-rtl? flex-jc
+           grid-tpl-cols grid-plan grid-slot hstart? vis-node aspect-ratio-h
           margin-y margin-bot special-block?)
 
   (import result :as res)
@@ -45,7 +43,7 @@
     (fixed-bottom i64))
 
   ;; Default empty V11Extra (-9999 = unset inset).
-  (def empty-v11extra () -> V11Extra
+  (def- empty-v11extra () -> V11Extra
     (make-v11extra 0 "" -9999 -9999 -9999))
 
   ;; One parsed CSS Grid column track: kind 0 = fixed px, kind 1 = milli-fr (1fr = 1000), kind 2 = intrinsic
@@ -106,7 +104,7 @@
     (let ((x (w17/v17-eval-css-len-px expr (if (fx> pct-ref 0) pct-ref 1280) 720 pct-ref base-px root-px nil -65536 65536)))
       (if (fx= x (w17/CSS-MATH-NONE)) 0 x)))
 
-  (def css-resolve-len-v11 ((raw str) (vars (map str str)) (fs i64) (pct-ref i64)) -> i64
+  (def- css-resolve-len-v11 ((raw str) (vars (map str str)) (fs i64) (pct-ref i64)) -> i64
     (let* ((v (resolve-var-comp raw vars))
            (x (w17/v17-eval-css-len-px v (if (fx> pct-ref 0) pct-ref 1280) 720 pct-ref fs 16 nil -65536 65536)))
       (if (fx= x (w17/CSS-MATH-NONE)) -99999 x)))
@@ -503,7 +501,7 @@
           (has-complex-child? (cdr ns))))))
 
   ;; Filter out `<summary>` children of a `<details>` element.
-  (def non-summary-kids ((cs (list lh/LegacyNode)) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
+  (def- non-summary-kids ((cs (list lh/LegacyNode)) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
     (if (null cs) (reverse acc)
       (non-summary-kids (cdr cs) (if (equal (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
 
@@ -618,7 +616,7 @@
     (cond ((null ss) nil) ((fx> (len (ws/trim (car ss))) 0) t) (t (has-nonempty-scripts? (cdr ss)))))
 
   ;; Copy persisted UI toggle keys (`det:*`, `sel:*`, `chk:*`, `rad:*`) from src into dst.
-  (def merge-ui-keys ((dst (map str str)) (src (map str str)) (ks (list str))) -> (map str str)
+  (def- merge-ui-keys ((dst (map str str)) (src (map str str)) (ks (list str))) -> (map str str)
     (if (null ks)
       dst
       (let* ((k (car ks)) (p4 (if (fx> (len k) 4) (sub k 0 4) "")))
@@ -627,7 +625,7 @@
                        src (cdr ks)))))
 
   ;; True when click-key encodes a `<details>`, `<select>`, checkbox, or radio toggle (`det:`/`sel:`/`chk:`/`rad:`).
-  (def ui-toggle-key? ((k str)) -> bool
+  (def- ui-toggle-key? ((k str)) -> bool
     (and (fx> (len k) 5) (fx> (bytes-find-byte k 0 1) 4)
          (let ((p4 (sub k 0 4)))
            (or (equal p4 "det:") (equal p4 "sel:") (equal p4 "chk:") (equal p4 "rad:")))))
@@ -767,7 +765,7 @@
 
   ;; True for an `inline-block` with its own box (background, border incl. side borders, padding, width), block-level
   ;; children, or an `li` / `div` wrapping element children (nav tabs).
-  (def ib-box? ((it (pair lh/LegacyNode ws/Sty))) -> bool
+  (def- ib-box? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (let* ((st (cdr it)) (tg (lh/legacynode-tag (car it))) (kids (lh/legacynode-children (car it))))
       (and (fx= (ws/sty-disp st) 5) (not (ws/tag-in? "|img|svg|canvas|" tg))
            (or (not (fx= (ws/sg st "bg" 0) 0)) (fx> (ws/sg st "bw" 0) 0) (fx> (ws/sg st "bl" 0) 0) (fx> (ws/sg st "br" 0) 0)
@@ -959,7 +957,7 @@
       (areas-go (cdr rows) (fx+ r 1) (area-row (split-grid-toks (car rows) 0 (len (car rows)) nil) r 0 m))))
 
   ;; Parse `grid-template-areas` rows (`"a b" 'a c'`) into downcased area-name -> (col0 last-col row0), 0-indexed.
-  (def grid-parse-areas ((s str)) -> (map str (tuple i64 i64 i64))
+  (def- grid-parse-areas ((s str)) -> (map str (tuple i64 i64 i64))
     (areas-go (quoted-strs s 0 (len s) nil) 0 (map)))
 
   ;; Area template source: `grid-template-areas`, else the quoted rows of the `grid-template` shorthand.

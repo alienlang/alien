@@ -27,7 +27,7 @@
           EvClick EvWheel EvTabCrash EvStorageSet EvBookmarkActive
           shell-new shell-tab-count shell-active-tab shell-step
           shell-storage-get shell-snapshot shell-restore-snapshot
-          shell-render-chrome-cmds shell-render-png shell-status-json shell-devtools-json)
+           shell-render-png shell-status-json shell-devtools-json)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -209,58 +209,27 @@
                (if (fx= old-slot 6) ng-old (at sgs 6))
                (if (fx= old-slot 7) ng-old (at sgs 7)))))))
 
-  ;; Zero-cons fixed-arity tab replacement for <= 8 tabs.
+  ;; Tab vector update helper (`op`: 0=set at idx, 1=push at end, 2=delete at idx; <= 8 tabs).
+  (def- vec-tab-go ((ts (vec BrowserTab)) (i i64) (n i64) (idx i64) (op i64) (nt (? BrowserTab))
+                    (acc (list BrowserTab))) -> (vec BrowserTab)
+    (cond
+      ((fx>= i n)
+       (apply vec (reverse (if (and (fx= op 1) (not (null nt))) (cons nt acc) acc))))
+      ((and (fx= op 2) (fx= i idx)) (vec-tab-go ts (fx+ i 1) n idx op nt acc))
+      ((and (fx= op 0) (fx= i idx) (not (null nt))) (vec-tab-go ts (fx+ i 1) n idx op nt (cons nt acc)))
+      (t (vec-tab-go ts (fx+ i 1) n idx op nt (cons (at ts i) acc)))))
+
+  ;; Compact tab replacement for <= 8 tabs.
   (def- vec-set-tab ((ts (vec BrowserTab)) (idx i64) (nt BrowserTab)) -> (vec BrowserTab)
-    (case (len ts)
-      (1 (vec nt))
-      (2 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))))
-      (3 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1)) (if (fx= idx 2) nt (at ts 2))))
-      (4 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
-              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))))
-      (5 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
-              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
-              (if (fx= idx 4) nt (at ts 4))))
-      (6 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
-              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
-              (if (fx= idx 4) nt (at ts 4)) (if (fx= idx 5) nt (at ts 5))))
-      (7 (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
-              (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
-              (if (fx= idx 4) nt (at ts 4)) (if (fx= idx 5) nt (at ts 5))
-              (if (fx= idx 6) nt (at ts 6))))
-      (else (vec (if (fx= idx 0) nt (at ts 0)) (if (fx= idx 1) nt (at ts 1))
-                 (if (fx= idx 2) nt (at ts 2)) (if (fx= idx 3) nt (at ts 3))
-                 (if (fx= idx 4) nt (at ts 4)) (if (fx= idx 5) nt (at ts 5))
-                 (if (fx= idx 6) nt (at ts 6)) (if (fx= idx 7) nt (at ts 7))))))
+    (vec-tab-go ts 0 (len ts) idx 0 nt nil))
 
-  ;; Zero-cons fixed-arity tab append for n < 8 tabs.
+  ;; Compact tab append for n < 8 tabs.
   (def- vec-push-tab ((ts (vec BrowserTab)) (nt BrowserTab)) -> (vec BrowserTab)
-    (case (len ts)
-      (0 (vec nt))
-      (1 (vec (at ts 0) nt))
-      (2 (vec (at ts 0) (at ts 1) nt))
-      (3 (vec (at ts 0) (at ts 1) (at ts 2) nt))
-      (4 (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) nt))
-      (5 (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) (at ts 4) nt))
-      (6 (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) (at ts 4) (at ts 5) nt))
-      (else (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3) (at ts 4) (at ts 5) (at ts 6) nt))))
+    (vec-tab-go ts 0 (len ts) -1 1 nt nil))
 
-  ;; Zero-cons fixed-arity tab deletion for 2 <= n <= 8 tabs.
+  ;; Compact tab deletion for 2 <= n <= 8 tabs.
   (def- vec-del-tab ((ts (vec BrowserTab)) (idx i64)) -> (vec BrowserTab)
-    (let ((t0 (at ts (if (fx<= idx 0) 1 0))))
-      (case (len ts)
-        (2 (vec t0))
-        (3 (vec t0 (at ts (if (fx<= idx 1) 2 1))))
-        (4 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))))
-        (5 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
-                (at ts (if (fx<= idx 3) 4 3))))
-        (6 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
-                (at ts (if (fx<= idx 3) 4 3)) (at ts (if (fx<= idx 4) 5 4))))
-        (7 (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
-                (at ts (if (fx<= idx 3) 4 3)) (at ts (if (fx<= idx 4) 5 4))
-                (at ts (if (fx<= idx 5) 6 5))))
-        (else (vec t0 (at ts (if (fx<= idx 1) 2 1)) (at ts (if (fx<= idx 2) 3 2))
-                   (at ts (if (fx<= idx 3) 4 3)) (at ts (if (fx<= idx 4) 5 4))
-                   (at ts (if (fx<= idx 5) 6 5)) (at ts (if (fx<= idx 6) 7 6)))))))
+    (vec-tab-go ts 0 (len ts) idx 2 nil nil))
 
   (def- shell-with ((sh BrowserShell) (tabs (vec BrowserTab)) (aidx i64) (sgs (vec i64))
                     (st bstor/BrowserStorage) (omni str) (ntid i64) (nnt i64) (drains i64)) -> BrowserShell
@@ -781,7 +750,7 @@
         (emit-tab-buttons ts (fx+ i 1) n aidx tab-w pal a3))))
 
   ;; Emit DisplayCmds for the 48px browser chrome (24px tab strip + 24px omnibox bar).
-  (def shell-render-chrome-cmds ((sh BrowserShell)) -> (list pt/DisplayCmd)
+  (def- shell-render-chrome-cmds ((sh BrowserShell)) -> (list pt/DisplayCmd)
     (let* ((pal (if (browsershell-dark-mode sh) (ga/theme-dark) (ga/theme-light)))
            (w-px (browsershell-w-px sh))
            (ts (browsershell-tabs sh))

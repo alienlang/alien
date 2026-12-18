@@ -5,12 +5,12 @@
 ;;; and anti-aliased rounded-rect with 1px hairline stroke.
 
 (module browser.paint_fx
-  (export q4c q4-end clamp-px isqrt cliprect-intersect
-          unpack-color make-rgba-span bulk-copy-chunks! fill-full-buf-opaque! fill-rect-rows-copy!
-          span-key rrect-key rrect-inset build-rrect-spans
+  (export q4c q4-end  isqrt cliprect-intersect
+           make-rgba-span bulk-copy-chunks! fill-full-buf-opaque! fill-rect-rows-copy!
+            rrect-inset build-rrect-spans
           fill-row-px! fill-rect-rows! clear-rect-buf! fill-rect-buf-span! fill-rect-buf!
           fill-vline-opaque! stroke-rect-buf!
-          fill-rrect-caps-fast! fill-rrect-cap-rows! fill-rrect-vis-caps! fill-rrect-buf!
+          fill-rrect-caps-fast!   fill-rrect-buf!
           blit-bitmap-raw!
           fnv-byte fnv-u32 fnv-str clamp-tile hash-tile-span! hash-rect-tiles! hash-all-tiles! i64vec-to-vec
           PaintReg make-paintreg paintreg-p
@@ -22,7 +22,7 @@
           prep-rrect-reg prep-stroke-reg prep-pat8-reg prep-text-spans-reg
           paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
 
-  (import raster :as r)
+  (import raster_scan :as r)
   (import browser.layout :as lay)
   (import browser.glyph_atlas :as ga)
 
@@ -38,7 +38,7 @@
       (t (q4c (fx+ v d)))))
 
   ;; Clamp pixel coordinate v into [lo, hi].
-  (def clamp-px ((v i64) (lo i64) (hi i64)) -> i64
+  (def- clamp-px ((v i64) (lo i64) (hi i64)) -> i64
     (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
   ;; Newton-step integer floor square root loop for exact rounded-corner insets.
@@ -63,7 +63,7 @@
         (r/clip-rect x0 y0 x1 y1))))
 
   ;; Unpack u32 0xRRGGBBAA into a raster Color value.
-  (def unpack-color ((c i64)) -> r/Color
+  (def- unpack-color ((c i64)) -> r/Color
     (r/rgba (fxand (fxshr c 24) 255) (fxand (fxshr c 16) 255) (fxand (fxshr c 8) 255) (fxand c 255)))
 
   ;; Build an exact (rw * 4)-byte RGBA row string for native memcpy blits in ONE exact-size allocation
@@ -134,11 +134,11 @@
         (u8-vec-copy-str-2d buf (fxshl (fx+ (fx* y w) x0) 2) (fxshl w 2) (fx- y1 y) span))))
 
   ;; Pack span cache key (rgba << 16) | (rw & 0xFFFF) into a positive fixnum.
-  (def span-key ((rgba i64) (rw i64)) -> i64
+  (def- span-key ((rgba i64) (rw i64)) -> i64
     (fxor (fxshl rgba 16) (fxand rw 65535)))
 
   ;; Pack rounded-rect cap-vector cache key (rgba << 20) | ((rad & 15) << 16) | (rw & 0xFFFF).
-  (def rrect-key ((rgba i64) (rw i64) (rad i64)) -> i64
+  (def- rrect-key ((rgba i64) (rw i64) (rad i64)) -> i64
     (fxor (fxshl rgba 20) (fxor (fxshl (fxand rad 15) 16) (fxand rw 65535))))
 
   ;; Minimal right shift keeping `(fxshr rad sh) <= 1073741823` so `rad1 * rad1` fits in signed 61-bit fixnum.
@@ -426,7 +426,7 @@
         (t (fill-rrect-caps-go! buf w c0 c1 rrv x0 y0 y1 rad row)))))
 
   ;; Clipped fallback rounded-rectangle cap rows [row, hi) reusing one prebuilt body span.
-  (def fill-rrect-cap-rows! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (base-sp str)
+  (def- fill-rrect-cap-rows! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (base-sp str)
                              (x0 i64) (x1 i64) (y0 i64) (y1 i64) (rad i64) (row i64) (hi i64)
                              (rgba i64)) -> !u8-vec
     (if (or (buf-bad? buf w h) (fx< row 0) (fx>= row hi) (fx<= rad 0))
@@ -458,7 +458,7 @@
                 (fill-rrect-cap-rows! b2 w h clip base-sp x0 x1 y0 y1 rad (fx+ row 1) hi rgba))))))))
 
   ;; Visit only rounded-rect cap rows intersecting visible scanlines [cy0, cy1) in O(visible rows).
-  (def fill-rrect-vis-caps! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (base-sp str) (x0 i64) (x1 i64)
+  (def- fill-rrect-vis-caps! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (base-sp str) (x0 i64) (x1 i64)
                              (y0 i64) (y1 i64) (cy0 i64) (cy1 i64) (rad i64) (rgba i64)) -> !u8-vec
     (let ((t-lo (clamp-px (fx- cy0 y0) 0 rad)) (t-hi (clamp-px (fx- cy1 y0) 0 rad))
           (b-lo (clamp-px (fx- y1 cy1) 0 rad)) (b-hi (clamp-px (fx- y1 cy0) 0 rad)))
