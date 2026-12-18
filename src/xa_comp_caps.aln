@@ -26,6 +26,7 @@
     ("io+fs-rw" 5)
     ("trace+io" 1025)
     ("trace+io+exec" 1041)
+    ("trace+actors" 1056)
     (t 0)))
 
 ;; Folds a list of capability names into a combined capability bitmask.

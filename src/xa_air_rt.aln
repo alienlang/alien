@@ -427,14 +427,38 @@
     ((equal hd "f-ord") "ord")
     (t nil)))
 
+;; Append the `"otel"` impl tag to `target` when `otel-p` is true (no-op when nil).
+(def xa-air-rt-target-with-otel (target otel-p)
+  (cond
+    ((null otel-p) target)
+    ((and (pairp target) (fx>= (xa-list-len target) 8))
+     (let ((ch (xa-tgt-impl-chain target)))
+       (if (xa-air-rt-in-list-p "otel" ch)
+         target
+         (list (nth 0 target) (nth 1 target) (nth 2 target) (nth 3 target)
+               (nth 4 target) (nth 5 target) (nth 6 target) (cons "otel" ch)
+               (if (fx> (xa-list-len target) 8) (nth 8 target) nil)))))
+    ((equal target "x86-64") "x86-64+otel")
+    ((equal target "aarch64") "aarch64+otel")
+    (t target)))
+
+;; Reports whether a target string or descriptor enables `(impl (otel ...))` runtime hooks.
+(def xa-air-rt-target-otel-p (target)
+  (or (equal target "x86-64+otel") (equal target "aarch64+otel")
+      (and (pairp target) (fx>= (xa-list-len target) 8)
+           (not (null (xa-air-rt-in-list-p "otel" (xa-tgt-impl-chain target)))))))
+
 ;; Resolves an ISA string, canonical target triple, or target descriptor to its ordered (impl ...) fallback chain.
 ;; Legacy ISA strings ("x86-64", "aarch64") prepend "static" so zero-libc --out-elf builds emit zero external C calls.
 (def xa-air-rt-target-chain (target)
   (cond
     ((and (pairp target) (fx>= (xa-list-len target) 8)) (xa-tgt-impl-chain target))
     ((equal target "x86-64") (list "static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
+    ((equal target "x86-64+otel") (list "otel" "static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
     ((equal target "aarch64")
      (list "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
+    ((equal target "aarch64+otel")
+     (list "otel" "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
     ((stringp target)
      (let ((td (xa-tgt-lookup target)))
        (if (not (null td)) (xa-tgt-impl-chain td) (list target "portable"))))
