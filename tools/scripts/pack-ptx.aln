@@ -720,13 +720,24 @@
                ((let ((st (at lr 1))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))) t)
                (t (symlink-prefix-p p (fx+ i 1) n)))))))))
 
-;; True when an output directory path is non-empty, NUL-free, not "/" or ".", and has no symlinked prefix.
+;; True when path p contains no ".." segment and has at least one non-empty, non-"." segment.
+(def- safe-path-segs-p ((p str) (i i64) (s i64) (n i64) (has-real bool)) -> bool
+  (cond
+    ((fx> i n) has-real)
+    ((and (fx< i n) (not (fx= (byte p i) 47))) (safe-path-segs-p p (fx+ i 1) s n has-real))
+    (t (let ((seg (sub p s i)))
+         (cond
+           ((equal seg "..") nil)
+           ((or (fx= (len seg) 0) (equal seg "."))
+            (safe-path-segs-p p (fx+ i 1) (fx+ i 1) n has-real))
+           (t (safe-path-segs-p p (fx+ i 1) (fx+ i 1) n t)))))))
+
+;; True when an output directory path is non-empty, NUL-free, traversal-free, not "/" or ".", and has no symlinked prefix.
 (def- safe-out-dir-p ((p str)) -> bool (!fs-ro !try)
   (let ((q (if (fx> (len p) 0) (strip-slashes p (len p)) "")))
     (and (fx> (len q) 0)
          (fx< (bytes-find-byte q 0 0) 0)
-         (not (equal q "/"))
-         (not (equal q "."))
+         (safe-path-segs-p q 0 0 (len q) nil)
          (not (symlink-prefix-p q (if (fx= (byte q 0) 47) 1 0) (len q))))))
 
 ;; Runs the packer with validated options; returns the exit code.
