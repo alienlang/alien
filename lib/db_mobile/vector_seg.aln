@@ -21,7 +21,7 @@
     admv-index-n-nodes admv-index-live-count admv-index-delta-count admv-index-tombstone-count
     admv-index-hnsw admv-index-get admv-index-token
     admv-insert admv-delete admv-search admv-compact
-    admv-encode admv-encode-f64 admv-encode-base-only admv-decode admv-compact-encode
+    admv-encode admv-encode-f64 admv-encode-base-only admv-decode admv-decode-eager admv-compact-encode
     admh-encode admh-decode
     admv-encode-shard admv-encode-canon-entries admv-preflight-admh-p admv-decode-to-shard)
 
@@ -31,6 +31,7 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.search_util :as su)
   (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg_view :as vsv)
 
   ;; Persistent HNSW snapshot magic bytes (`ADMH` v1, distinct from legacy row-vector `ADMV` v1).
   (def ADMH-MAGIC () -> str "ADMH")
@@ -119,7 +120,10 @@
     (pk-to-ord (map i64 i64))
     (tombstones (map i64 bool))
     (base-live i64)
-    (delta AdmvDelta))
+    (delta AdmvDelta)
+    (view (? vsv/VectorSegView))
+    (ov-bm u8-vec)
+    (ov-count i64))
 
   ;; ---------------------------------------------------------------------------
   ;; Small Pure Utilities & Binary Primitives
@@ -158,6 +162,9 @@
   ;; Empty incremental flat-delta overlay.
   (def- empty-delta () -> AdmvDelta (make-admvdelta (map) 0 (map) (map) 0))
 
+  ;; Empty overlay tombstone bitmap for heap-backed indexes.
+  (def- empty-u8v () -> u8-vec (u8-vec-make 0 0))
+
   ;; Push signed 61-bit i64 in canonical LE 8-byte two's complement into sb.
   (def- push-i64-le! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx>= n 0)
@@ -166,15 +173,10 @@
             (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
         (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
 
-  ;; Decode signed 61-bit i64 at byte offset `off` (returns `(values val ok?)`).
+  ;; Decode signed 61-bit i64 at byte offset `off` via single `bytes-i64-at` builtin (returns `(values val ok?)`).
   (def- read-i64-le ((raw str) (off i64)) -> (values i64 bool)
-    (let* ((lo (bytes-u32-at raw off))
-           (hi (bytes-u32-at raw (fx+ off 4)))
-           (top (fxshr hi 28)))
-      (cond
-        ((fx= top 0) (values (fxor lo (fxshl hi 32)) t))
-        ((fx= top 15) (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
-        (t (values 0 nil)))))
+    (let ((v (bytes-i64-at raw off)))
+      (if (fixnump v) (values (fx+ v 0) t) (values 0 nil))))
 
   ;; Push n zero bytes into sb (tail-rec).
   (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
@@ -227,7 +229,7 @@
        (let ((h (dv/hnsw-new (metric->dv metric) dim m-param ef-con)))
          (res/Ok (make-admvindex tid col-id metric dim m-param ef-con -1 -1 (i32-vec-make 0 0) 0 0 42 h
                                  (vec-make 0 0) (vec-make 0 (vc/make-vectoken 0 0))
-                                 (map) (map) 0 (empty-delta)))))))
+                                 (map) (map) 0 (empty-delta) nil (empty-u8v) 0))))))
 
   ;; Build pk->ord map for ordinals `i..n-1` skipping tombstoned ordinals (tail-rec).
   (def- build-pk-ord-map ((pks (vec i64)) (tomb (map i64 bool)) (i i64) (n i64)
@@ -264,19 +266,10 @@
            ((not (fx= (dv/hnsw-dim h) dim)) (res/Err (vc/VecBadDim)))
            ((not (fx= (dv/hnsw-slot-count h) n)) (res/Err (vc/VecBadArg)))
            (t
-            (let* ((m (dv/hnswindex-m-param h))
-                   (ef (dv/hnswindex-ef-con h))
-                   (ml (dv/hnswindex-max-level h))
-                   (ep (dv/hnswindex-entry-point h))
-                   (lvls (dv/hnswindex-levels h))
-                   (utot (dv/hnswindex-utot h))
-                   (cap (dv/hnswindex-cap h))
-                   (prng (dv/hnswindex-prng-state h))
-                   (tomb (vc/vec-shard-deleted sh))
+            (let* ((tomb (vc/vec-shard-deleted sh))
                    (tv (fill-tok-vec pks toks 0 n (vec-make n (vc/make-vectoken 0 0))))
                    (p2o (build-pk-ord-map pks tomb 0 n (map))))
-              (res/Ok (make-admvindex tid col-id metric dim m ef ml ep lvls utot cap prng
-                                      h pks tv p2o tomb (vc/vec-shard-live-count sh) (empty-delta))))))))))
+              (res/Ok (idx-from-hnsw tid col-id metric dim h pks tv p2o tomb (vc/vec-shard-live-count sh))))))))))
 
   ;; Validate and canonicalize raw vectors `i..n-1` into affine `!vec f32-vec` (tail-rec).
   (def- canon-raw-vecs ((metric vc/VecMetric) (dim i64) (raws (vec (vec f64))) (i i64) (n i64)
@@ -306,61 +299,61 @@
         ((res/Err e) (res/Err e))
         ((res/Ok _) (check-canon-f32-vecs metric dim raw-vecs (fx+ i 1) n)))))
 
+  ;; Construct a heap-backed `AdmvIndex` directly from a built `dv/HnswIndex`, PKs, tokens, and `p2o` map.
+  (def- idx-from-hnsw ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64) (h dv/HnswIndex)
+                       (pks (vec i64)) (toks (vec vc/VecToken)) (p2o (map i64 i64))
+                       (tomb (map i64 bool)) (nlive i64)) -> AdmvIndex
+    (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
+                    (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h) (dv/hnswindex-levels h)
+                    (dv/hnswindex-utot h) (dv/hnswindex-cap h) (dv/hnswindex-prng-state h)
+                    h pks toks p2o tomb nlive (empty-delta) nil (empty-u8v) 0))
+
+  ;; Shared preflight for `admv-index-build` and `admv-index-build-f32` (returns nil iff valid).
+  (def- build-args-err ((tid i64) (col-id i64) (dim i64) (m-param i64) (ef-con i64)
+                        (n i64) (nv i64) (nt i64)) -> (? vc/VecErr)
+    (cond
+      ((or (fx< tid 0) (fx> tid (ADMV-MAX-U32)) (fx< col-id 0) (fx> col-id (ADMV-MAX-U32))
+           (fx< m-param 2) (fx> m-param 255) (fx< ef-con 1) (fx> ef-con (ADMV-MAX-EF-CON))
+           (not (fx= nv n)) (not (fx= nt n)))
+       (vc/VecBadArg))
+      ((or (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM))) (vc/VecBadDim))
+      (t nil)))
+
   ;; Bulk-build a new `AdmvIndex` directly from `(pks, raw-vecs: vec f32-vec, toks)` (zero boxed `f64` corpus).
   (def admv-index-build-f32 ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64) (m-param i64)
                              (ef-con i64) (pks (vec i64)) (raw-vecs (vec f32-vec))
                              (toks (vec vc/VecToken))) -> (res/Result AdmvIndex vc/VecErr)
-    (let ((n (vec-len pks)))
+    (let* ((n (vec-len pks)) (aerr (build-args-err tid col-id dim m-param ef-con n (vec-len raw-vecs) (vec-len toks))))
       (cond
-        ((or (fx< tid 0) (fx> tid (ADMV-MAX-U32)) (fx< col-id 0) (fx> col-id (ADMV-MAX-U32))
-             (fx< m-param 2) (fx> m-param 255)
-             (fx< ef-con 1) (fx> ef-con (ADMV-MAX-EF-CON))
-             (not (fx= (vec-len raw-vecs) n)) (not (fx= (vec-len toks) n)))
-         (res/Err (vc/VecBadArg)))
-        ((or (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM)))
-         (res/Err (vc/VecBadDim)))
+        ((not (null aerr)) (res/Err aerr))
         ((fx= n 0) (admv-index-new tid col-id metric dim m-param ef-con))
-        (t
-         (match (check-unique-pks pks 0 n (map))
-           ((res/Err e) (res/Err e))
-           ((res/Ok p2o)
-            (match (check-canon-f32-vecs metric dim raw-vecs 0 n)
-              ((res/Err e) (res/Err e))
-              ((res/Ok _)
-               (let ((h (dv/hnsw-build-batch (metric->dv metric) dim m-param ef-con raw-vecs)))
-                 (res/Ok (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
-                                         (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
-                                         (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
-                                         (dv/hnswindex-prng-state h)
-                                         h pks toks p2o (map) n (empty-delta))))))))))))
+        (t (match (check-unique-pks pks 0 n (map))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p2o)
+              (match (check-canon-f32-vecs metric dim raw-vecs 0 n)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (res/Ok (idx-from-hnsw tid col-id metric dim
+                           (dv/hnsw-build-batch (metric->dv metric) dim m-param ef-con raw-vecs)
+                           pks toks p2o (map) n))))))))))
 
   ;; Bulk-build a new `AdmvIndex` directly from `(pks, raw-vecs, toks)` via `dv/hnsw-build-batch`.
   (def admv-index-build ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64) (m-param i64)
                          (ef-con i64) (pks (vec i64)) (raw-vecs (vec (vec f64)))
                          (toks (vec vc/VecToken))) -> (res/Result AdmvIndex vc/VecErr)
-    (let ((n (vec-len pks)))
+    (let* ((n (vec-len pks)) (aerr (build-args-err tid col-id dim m-param ef-con n (vec-len raw-vecs) (vec-len toks))))
       (cond
-        ((or (fx< tid 0) (fx> tid (ADMV-MAX-U32)) (fx< col-id 0) (fx> col-id (ADMV-MAX-U32))
-             (fx< m-param 2) (fx> m-param 255)
-             (fx< ef-con 1) (fx> ef-con (ADMV-MAX-EF-CON))
-             (not (fx= (vec-len raw-vecs) n)) (not (fx= (vec-len toks) n)))
-         (res/Err (vc/VecBadArg)))
-        ((or (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM)))
-         (res/Err (vc/VecBadDim)))
+        ((not (null aerr)) (res/Err aerr))
         ((fx= n 0) (admv-index-new tid col-id metric dim m-param ef-con))
-        (t
-         (match (check-unique-pks pks 0 n (map))
-           ((res/Err e) (res/Err e))
-           ((res/Ok p2o)
-            (match (canon-raw-vecs metric dim raw-vecs 0 n (vec-make n (f32-vec-make dim 0.0)))
-              ((res/Err e) (res/Err e))
-              ((res/Ok fvs)
-               (let ((h (dv/hnsw-build-batch (metric->dv metric) dim m-param ef-con fvs)))
-                 (res/Ok (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
-                                         (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
-                                         (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
-                                         (dv/hnswindex-prng-state h)
-                                         h pks toks p2o (map) n (empty-delta))))))))))))
+        (t (match (check-unique-pks pks 0 n (map))
+             ((res/Err e) (res/Err e))
+             ((res/Ok p2o)
+              (match (canon-raw-vecs metric dim raw-vecs 0 n (vec-make n (f32-vec-make dim 0.0)))
+                ((res/Err e) (res/Err e))
+                ((res/Ok fvs)
+                 (res/Ok (idx-from-hnsw tid col-id metric dim
+                           (dv/hnsw-build-batch (metric->dv metric) dim m-param ef-con fvs)
+                           pks toks p2o (map) n))))))))))
 
   ;; Return table id of idx.
   (def admv-index-tid ((idx AdmvIndex)) -> i64 (admvindex-tid idx))
@@ -375,7 +368,9 @@
   (def admv-index-metric ((idx AdmvIndex)) -> vc/VecMetric (admvindex-metric idx))
 
   ;; Return total node count in the base HNSW shard (live + tombstoned).
-  (def admv-index-n-nodes ((idx AdmvIndex)) -> i64 (vec-len (admvindex-pks idx)))
+  (def admv-index-n-nodes ((idx AdmvIndex)) -> i64
+    (let ((vw (admvindex-view idx)))
+      (if (null vw) (vec-len (admvindex-pks idx)) (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw)))))
 
   ;; Return total live vector count across base HNSW shard and incremental delta.
   (def admv-index-live-count ((idx AdmvIndex)) -> i64
@@ -387,79 +382,125 @@
 
   ;; Return number of tombstoned ordinals in the base HNSW shard.
   (def admv-index-tombstone-count ((idx AdmvIndex)) -> i64
-    (fx- (vec-len (admvindex-pks idx)) (admvindex-base-live idx)))
+    (fx- (admv-index-n-nodes idx) (admvindex-base-live idx)))
 
-  ;; Return underlying base `dv/HnswIndex` of idx.
-  (def admv-index-hnsw ((idx AdmvIndex)) -> dv/HnswIndex (admvindex-hnsw idx))
+  ;; Pack view overlay tombstones `(map i64 bool)` into a fresh `u8-vec` bitmap only when `ov-count > 0` (tail-rec).
+  (def- pack-ov-bm-loop ((ords (list i64)) (bm !u8-vec)) -> u8-vec
+    (if (null ords) bm
+      (let* ((u (car ords)) (b (fxshr u 3)))
+        (pack-ov-bm-loop (cdr ords) (u8-vec-set bm b (fxor (u8-vec-ref bm b) (fxshl 1 (fxand u 7))))))))
+
+  ;; Return effective overlay bitmap for view `idx` (zero-alloc when `ov-count == 0`, O(N/8 + ov-count) otherwise).
+  (def- view-ov-bm ((idx AdmvIndex)) -> u8-vec
+    (if (fx= (admvindex-ov-count idx) 0)
+      (admvindex-ov-bm idx)
+      (pack-ov-bm-loop (map-keys (admvindex-tombstones idx))
+                       (u8-vec-make (u8-vec-len (admvindex-ov-bm idx)) 0))))
+
+  ;; Fold overlay tombstone ordinals onto decoded `tomb` and `p2o` maps in O(ov-count) (tail-rec).
+  (def- fold-ov-tomb ((ords (list i64)) (tomb (map i64 bool)) (pks (vec i64))
+                      (p2o (map i64 i64))) -> (pair (map i64 bool) (map i64 i64))
+    (if (null ords) (cons tomb p2o)
+      (let* ((u (car ords)) (pk (vec-ref pks u)))
+        (fold-ov-tomb (cdr ords) (put tomb u t) pks (if (has p2o pk) (del p2o pk) p2o)))))
+
+  ;; Update delta / base-live / tombstones / view overlay fields on an `AdmvIndex` without repeating header fields.
+  (def- idx-update ((idx AdmvIndex) (p2o (map i64 i64)) (tomb (map i64 bool)) (blive i64)
+                    (d AdmvDelta) (vw (? vsv/VectorSegView)) (ov-bm u8-vec) (ov-cnt i64)) -> AdmvIndex
+    (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx)
+                    (admvindex-dim idx) (admvindex-m-param idx) (admvindex-ef-con idx)
+                    (admvindex-max-level idx) (admvindex-entry-point idx) (admvindex-levels idx)
+                    (admvindex-utot idx) (admvindex-cap idx) (admvindex-prng-state idx)
+                    (admvindex-hnsw idx) (admvindex-pks idx) (admvindex-tokens idx)
+                    p2o tomb blive d vw ov-bm ov-cnt))
+
+  ;; Materialize a view-backed `AdmvIndex` into a heap-backed `AdmvIndex` on demand (for `admv-index-hnsw`/`encode`).
+  (def- materialize-view-index ((idx AdmvIndex)) -> AdmvIndex
+    (let ((vw (admvindex-view idx)))
+      (if (null vw)
+        idx
+        (let ((eb (vsv/vectorsegview-raw vw)))
+          (match (admv-decode-eager (ext-bytes-to-str eb 0 (ext-bytes-len eb)))
+            ((res/Err _) (error "admv: certified view materialization failed"))
+            ((res/Ok hi)
+             (if (fx= (admvindex-ov-count idx) 0)
+               (idx-update hi (admvindex-pk-to-ord hi) (admvindex-tombstones hi) (admvindex-base-live hi)
+                           (admvindex-delta idx) nil (empty-u8v) 0)
+               (let ((pr (fold-ov-tomb (map-keys (admvindex-tombstones idx))
+                                       (admvindex-tombstones hi) (admvindex-pks hi) (admvindex-pk-to-ord hi))))
+                 (idx-update hi (cdr pr) (car pr) (admvindex-base-live idx)
+                             (admvindex-delta idx) nil (empty-u8v) 0)))))))))
+
+  ;; Return underlying base `dv/HnswIndex` of idx (materializing on demand when view-backed).
+  (def admv-index-hnsw ((idx AdmvIndex)) -> dv/HnswIndex
+    (admvindex-hnsw (materialize-view-index idx)))
 
   ;; Lookup canonical `f32-vec` for live pk across delta and base shard (nil if absent).
   (def admv-index-get ((idx AdmvIndex) (pk i64)) -> (? f32-vec)
-    (let* ((d (admvindex-delta idx))
-           (dm (admvdelta-pk-to-slot d)))
+    (let* ((d (admvindex-delta idx)) (dm (admvdelta-pk-to-slot d)) (vw (admvindex-view idx)))
       (cond
         ((has dm pk)
-         (let* ((sl (get dm pk))
-                (ch (get (admvdelta-chunks d) (fx/ sl (ADMV-DELTA-CHUNK)))))
+         (let* ((sl (get dm pk)) (ch (get (admvdelta-chunks d) (fx/ sl (ADMV-DELTA-CHUNK)))))
            (vec-ref (admvdeltachunk-vecs ch) (fxmod sl (ADMV-DELTA-CHUNK)))))
+        ((not (null vw))
+         (bind (found ord _ta _tb) (vsv/vseg-find-pk vw pk)
+           (if (and found (not (has (admvindex-tombstones idx) ord))
+                    (not (vsv/vseg-ord-deleted-p vw (admvindex-ov-bm idx) ord)))
+             (match (vsv/vseg-read-row-checked vw ord) ((res/Ok fv) fv) ((res/Err _) nil))
+             nil)))
         ((has (admvindex-pk-to-ord idx) pk)
          (hnsw-get-vec (admvindex-hnsw idx) (get (admvindex-pk-to-ord idx) pk) (admvindex-dim idx)))
         (t nil))))
 
   ;; Lookup owning `VecToken` for live pk across delta and base shard (nil if absent).
   (def admv-index-token ((idx AdmvIndex) (pk i64)) -> (? vc/VecToken)
-    (let* ((d (admvindex-delta idx))
-           (dm (admvdelta-pk-to-slot d)))
+    (let* ((d (admvindex-delta idx)) (dm (admvdelta-pk-to-slot d)) (vw (admvindex-view idx)))
       (cond
         ((has dm pk)
-         (let* ((sl (get dm pk))
-                (ch (get (admvdelta-chunks d) (fx/ sl (ADMV-DELTA-CHUNK)))))
+         (let* ((sl (get dm pk)) (ch (get (admvdelta-chunks d) (fx/ sl (ADMV-DELTA-CHUNK)))))
            (vec-ref (admvdeltachunk-toks ch) (fxmod sl (ADMV-DELTA-CHUNK)))))
-        ((has (admvindex-pk-to-ord idx) pk)
-         (vec-ref (admvindex-tokens idx) (get (admvindex-pk-to-ord idx) pk)))
+        ((not (null vw))
+         (bind (found ord ta tb) (vsv/vseg-find-pk vw pk)
+           (if (and found (not (has (admvindex-tombstones idx) ord))
+                    (not (vsv/vseg-ord-deleted-p vw (admvindex-ov-bm idx) ord)))
+             (vc/make-vectoken ta tb) nil)))
+        ((has (admvindex-pk-to-ord idx) pk) (vec-ref (admvindex-tokens idx) (get (admvindex-pk-to-ord idx) pk)))
         (t nil))))
 
-  ;; Delete pk from idx in O(1) via base tombstone bitmap or delta deletion map (zero graph copy).
+  ;; Delete pk from idx in O(1)/O(log N) via persistent tombstone map or delta deletion map (zero graph/bitmap copy).
   (def admv-delete ((idx AdmvIndex) (pk i64)) -> AdmvIndex
-    (let* ((d (admvindex-delta idx))
-           (dm (admvdelta-pk-to-slot d))
-           (p2o (admvindex-pk-to-ord idx)))
+    (let* ((d (admvindex-delta idx)) (dm (admvdelta-pk-to-slot d))
+           (vw (admvindex-view idx)) (p2o (admvindex-pk-to-ord idx)))
       (cond
         ((has dm pk)
          (let* ((sl (get dm pk))
                 (d1 (make-admvdelta (admvdelta-chunks d) (admvdelta-next-slot d) (del dm pk)
                                     (put (admvdelta-deleted d) sl t) (fx- (admvdelta-live-count d) 1))))
-           (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx)
-                           (admvindex-dim idx) (admvindex-m-param idx) (admvindex-ef-con idx)
-                           (admvindex-max-level idx) (admvindex-entry-point idx) (admvindex-levels idx)
-                           (admvindex-utot idx) (admvindex-cap idx) (admvindex-prng-state idx)
-                           (admvindex-hnsw idx) (admvindex-pks idx) (admvindex-tokens idx)
-                           p2o (admvindex-tombstones idx) (admvindex-base-live idx) d1)))
+           (idx-update idx p2o (admvindex-tombstones idx) (admvindex-base-live idx)
+                       d1 vw (admvindex-ov-bm idx) (admvindex-ov-count idx))))
+        ((not (null vw))
+         (bind (found ord _ta _tb) (vsv/vseg-find-pk vw pk)
+           (let ((ts (admvindex-tombstones idx)))
+             (if (and found (not (has ts ord)) (not (vsv/vseg-ord-deleted-p vw (admvindex-ov-bm idx) ord)))
+               (idx-update idx p2o (put ts ord t) (fx- (admvindex-base-live idx) 1)
+                           d vw (admvindex-ov-bm idx) (fx+ (admvindex-ov-count idx) 1))
+               idx))))
         ((has p2o pk)
-         (let ((u (get p2o pk)))
-           (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx)
-                           (admvindex-dim idx) (admvindex-m-param idx) (admvindex-ef-con idx)
-                           (admvindex-max-level idx) (admvindex-entry-point idx) (admvindex-levels idx)
-                           (admvindex-utot idx) (admvindex-cap idx) (admvindex-prng-state idx)
-                           (admvindex-hnsw idx) (admvindex-pks idx) (admvindex-tokens idx)
-                           (del p2o pk) (put (admvindex-tombstones idx) u t)
-                           (fx- (admvindex-base-live idx) 1) d)))
+         (idx-update idx (del p2o pk) (put (admvindex-tombstones idx) (get p2o pk) t)
+                     (fx- (admvindex-base-live idx) 1) d nil (empty-u8v) 0))
         (t idx))))
 
   ;; Append canonical `(pk, tok, fv)` into persistent 64-entry delta chunk (O(1) insert, zero graph copy).
   (def- delta-push ((d AdmvDelta) (pk i64) (tok vc/VecToken) (fv f32-vec) (dim i64)) -> AdmvDelta
-    (let* ((sl (admvdelta-next-slot d))
-           (cid (fx/ sl (ADMV-DELTA-CHUNK)))
-           (off (fxmod sl (ADMV-DELTA-CHUNK)))
+    (let* ((sl (admvdelta-next-slot d)) (cid (fx/ sl (ADMV-DELTA-CHUNK))) (off (fxmod sl (ADMV-DELTA-CHUNK)))
            (cm (admvdelta-chunks d))
-           (ch (if (has cm cid)
-                 (get cm cid)
+           (ch (if (has cm cid) (get cm cid)
                  (make-admvdeltachunk (vec-make (ADMV-DELTA-CHUNK) 0)
                                       (vec-make (ADMV-DELTA-CHUNK) (vc/make-vectoken 0 0))
                                       (vec-make (ADMV-DELTA-CHUNK) (f32-vec-make dim 0.0)) 0)))
            (ch1 (make-admvdeltachunk (vec-set (admvdeltachunk-pks ch) off pk)
                                      (vec-set (admvdeltachunk-toks ch) off tok)
-                                     (vec-set (admvdeltachunk-vecs ch) off fv)
-                                     (fx+ off 1))))
+                                     (vec-set (admvdeltachunk-vecs ch) off fv) (fx+ off 1))))
       (make-admvdelta (put cm cid ch1) (fx+ sl 1) (put (admvdelta-pk-to-slot d) pk sl)
                       (admvdelta-deleted d) (fx+ (admvdelta-live-count d) 1))))
 
@@ -471,13 +512,9 @@
       ((res/Ok fv)
        (let* ((idx0 (admv-delete idx pk))
               (d1 (delta-push (admvindex-delta idx0) pk tok fv (admvindex-dim idx0))))
-         (res/Ok (make-admvindex (admvindex-tid idx0) (admvindex-col-id idx0) (admvindex-metric idx0)
-                                 (admvindex-dim idx0) (admvindex-m-param idx0) (admvindex-ef-con idx0)
-                                 (admvindex-max-level idx0) (admvindex-entry-point idx0) (admvindex-levels idx0)
-                                 (admvindex-utot idx0) (admvindex-cap idx0) (admvindex-prng-state idx0)
-                                 (admvindex-hnsw idx0) (admvindex-pks idx0) (admvindex-tokens idx0)
-                                 (admvindex-pk-to-ord idx0) (admvindex-tombstones idx0)
-                                 (admvindex-base-live idx0) d1))))))
+         (res/Ok (idx-update idx0 (admvindex-pk-to-ord idx0) (admvindex-tombstones idx0)
+                             (admvindex-base-live idx0) d1 (admvindex-view idx0)
+                             (admvindex-ov-bm idx0) (admvindex-ov-count idx0)))))))
 
   ;; Copy live base entries into compact destination arrays, then tail-call into live delta copy (zero COW).
   (def- compact-copy-base ((idx AdmvIndex) (i i64) (n i64) (w i64) (d AdmvDelta) (d-slots i64)
@@ -511,6 +548,17 @@
          (compact-copy-delta d (fx+ sl 1) end-sl (fx+ w 1) (vec-set pks w pk) (vec-set toks w tk)
                              (vec-set fvs w fv) (put p2o pk w))))))
 
+  ;; Copy live rows collected from a `VectorSegView` into compact destination arrays, then tail-call delta copy.
+  (def- compact-copy-view ((rows (list (pair i64 (pair (pair i64 i64) f32-vec)))) (w i64) (d AdmvDelta) (d-slots i64)
+                           (pks (!vec i64)) (toks (!vec vc/VecToken)) (fvs (!vec f32-vec)) (p2o (!map i64 i64)))
+      -> (values (vec i64) (vec vc/VecToken) (vec f32-vec) (map i64 i64))
+    (if (null rows)
+      (compact-copy-delta d 0 d-slots w pks toks fvs p2o)
+      (let* ((r (car rows)) (pk (car r)) (tp (car (cdr r))) (fv (cdr (cdr r))))
+        (compact-copy-view (cdr rows) (fx+ w 1) d d-slots (vec-set pks w pk)
+                           (vec-set toks w (vc/make-vectoken (car tp) (cdr tp)))
+                           (vec-set fvs w fv) (put p2o pk w)))))
+
   ;; Compact base live vectors + incremental delta (dropping tombstones and dead delta slots) into a clean HNSW graph.
   (def admv-compact ((idx AdmvIndex)) -> AdmvIndex
     (let* ((tot-live (admv-index-live-count idx))
@@ -518,35 +566,36 @@
            (m (admvindex-m-param idx))
            (ef (admvindex-ef-con idx))
            (d (admvindex-delta idx))
-           (d-slots (admvdelta-next-slot d)))
+           (d-slots (admvdelta-next-slot d))
+           (vw (admvindex-view idx)))
       (cond
         ((and (fx= d-slots 0) (fx= (admv-index-tombstone-count idx) 0)) idx)
         ((and (fx= (admvdelta-live-count d) 0) (fx= (admv-index-tombstone-count idx) 0))
-         (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx) dim m ef
-                         (admvindex-max-level idx) (admvindex-entry-point idx) (admvindex-levels idx)
-                         (admvindex-utot idx) (admvindex-cap idx) (admvindex-prng-state idx)
-                         (admvindex-hnsw idx) (admvindex-pks idx) (admvindex-tokens idx)
-                         (admvindex-pk-to-ord idx) (admvindex-tombstones idx) (admvindex-base-live idx)
-                         (empty-delta)))
+         (idx-update idx (admvindex-pk-to-ord idx) (admvindex-tombstones idx) (admvindex-base-live idx)
+                     (empty-delta) vw (admvindex-ov-bm idx) (admvindex-ov-count idx)))
         ((fx= tot-live 0)
          (let ((h (dv/hnsw-new (metric->dv (admvindex-metric idx)) dim m ef)))
            (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx) dim m ef
                            -1 -1 (i32-vec-make 0 0) 0 0 42 h
                            (vec-make 0 0) (vec-make 0 (vc/make-vectoken 0 0))
-                           (map) (map) 0 (empty-delta))))
+                           (map) (map) 0 (empty-delta) nil (empty-u8v) 0)))
         (t
          (bind (pks1 toks1 fvs1 p2o1)
-               (compact-copy-base idx 0 (vec-len (admvindex-pks idx)) 0 d d-slots
-                                  (vec-make tot-live 0)
-                                  (vec-make tot-live (vc/make-vectoken 0 0))
-                                  (vec-make tot-live (f32-vec-make dim 0.0)) (map))
-           (let ((h (dv/hnsw-build-batch (metric->dv (admvindex-metric idx)) dim m ef fvs1)))
-             (make-admvindex (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx)
-                             dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
-                             (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
-                             (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
-                             (dv/hnswindex-prng-state h)
-                             h pks1 toks1 p2o1 (map) tot-live (empty-delta))))))))
+               (if (null vw)
+                 (compact-copy-base idx 0 (vec-len (admvindex-pks idx)) 0 d d-slots
+                                    (vec-make tot-live 0)
+                                    (vec-make tot-live (vc/make-vectoken 0 0))
+                                    (vec-make tot-live (f32-vec-make dim 0.0)) (map))
+                 (let ((vrows (match (vsv/vseg-collect-live-rows vw (view-ov-bm idx))
+                                ((res/Ok rs) rs)
+                                ((res/Err _) (error "admv: certified view compact failed")))))
+                   (compact-copy-view vrows 0 d d-slots
+                                      (vec-make tot-live 0)
+                                      (vec-make tot-live (vc/make-vectoken 0 0))
+                                      (vec-make tot-live (f32-vec-make dim 0.0)) (map))))
+           (idx-from-hnsw (admvindex-tid idx) (admvindex-col-id idx) (admvindex-metric idx) dim
+                          (dv/hnsw-build-batch (metric->dv (admvindex-metric idx)) dim m ef fvs1)
+                          pks1 toks1 p2o1 (map) tot-live))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Search Over Base HNSW + Tombstones + Incremental Delta Overlay
@@ -560,10 +609,6 @@
       ((fx< (vc/vechit-pk a) (vc/vechit-pk b)) -1)
       ((fx> (vc/vechit-pk a) (vc/vechit-pk b)) 1)
       (t 0)))
-
-  ;; Take leading k VecHits (tail-rec).
-  (def- take-hits ((xs (list vc/VecHit)) (k i64) (acc (list vc/VecHit))) -> (list vc/VecHit)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-hits (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
   ;; Re-score HNSW candidate `(ord . approx-dist)` pairs using canonical scalar kernel (tail-rec).
   (def- rescore-cands ((cands (list (pair i64 f64))) (idx AdmvIndex) (q f32-vec)
@@ -605,30 +650,55 @@
              (scan-delta d (fx+ sl 1) end-sl metric dim q allowed (cons (vc/make-vechit pk dist) acc)))
            (scan-delta d (fx+ sl 1) end-sl metric dim q allowed acc))))))
 
-  ;; Search base HNSW shard (either exact scan or O(n/8)-byte bitmap filtered HNSW).
+  ;; Convert `(pk . dist)` pairs returned by `vseg-search` into `VecHit` list (tail-rec).
+  (def- pairs->vechits ((ps (list (pair i64 f64))) (acc (list vc/VecHit))) -> (list vc/VecHit)
+    (if (null ps) (reverse acc) (pairs->vechits (cdr ps) (cons (vc/make-vechit (car (car ps)) (cdr (car ps))) acc))))
+
+  ;; Remove overlay-tombstoned PKs from a sparse `allowed` map in O(|allowed| log N) to avoid O(N/8) bitmap packing.
+  (def- filter-allowed-ov ((vw vsv/VectorSegView) (tomb (map i64 bool)) (ks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks) acc
+      (let ((pk (car ks)))
+        (bind (ok u _ta _tb) (vsv/vseg-find-pk vw pk)
+          (filter-allowed-ov vw tomb (cdr ks) (if (and ok (not (has tomb u))) (put acc pk t) acc))))))
+
+  ;; Search base HNSW shard (either zero-copy `VectorSegView` or heap `dv/HnswIndex`).
   (def- query-base ((idx AdmvIndex) (qv f32-vec) (k i64) (ef i64) (exact bool)
                     (allowed (? (map i64 bool)))) -> (list vc/VecHit)
-    (let* ((pks (admvindex-pks idx))
-           (n (vec-len pks)))
+    (let ((vw (admvindex-view idx)))
       (cond
         ((fx<= (admvindex-base-live idx) 0) nil)
-        (exact (scan-base-exact idx 0 n qv allowed nil))
-        ((and (null allowed) (fx= (admv-index-tombstone-count idx) 0))
-         (let* ((k0 (if (fx> k n) n k))
-                (ef0 (if (fx> ef n) n ef))
-                (raw-c (dv/hnsw-search (admvindex-hnsw idx) qv k0 ef0)))
-           (rescore-cands raw-c idx qv nil)))
+        ((not (null vw))
+         (let* ((ovc (admvindex-ov-count idx))
+                (n (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw))))
+           (if (and exact (fx> ovc 0) (not (null allowed)) (fx< (fx* (map-len allowed) 16) n))
+             (match (vsv/vseg-search vw (admvindex-ov-bm idx) 0 qv k ef exact
+                                     (filter-allowed-ov vw (admvindex-tombstones idx) (map-keys allowed) (map)))
+               ((res/Ok ps) (pairs->vechits ps nil))
+               ((res/Err _) (error "admv: certified view search failed")))
+             (match (vsv/vseg-search vw (view-ov-bm idx) ovc qv k ef exact allowed)
+               ((res/Ok ps) (pairs->vechits ps nil))
+               ((res/Err _) (error "admv: certified view search failed"))))))
         (t
-         (let* ((tomb (admvindex-tombstones idx))
-                (bmp (dv/hnsw-bitmap-from-pred n
-                       (lambda (u) (and (not (has tomb u)) (or (null allowed) (has allowed (vec-ref pks u)))))))
-                (cnt (cdr bmp)))
-           (if (fx<= cnt 0)
-             nil
-             (let* ((k0 (if (fx> k cnt) cnt k))
-                    (ef0 (if (fx> ef n) n ef))
-                    (raw-c (dv/hnsw-search-filtered-bitmap (admvindex-hnsw idx) qv k0 ef0 (car bmp) cnt)))
-               (rescore-cands raw-c idx qv nil))))))))
+         (let* ((pks (admvindex-pks idx))
+                (n (vec-len pks)))
+           (cond
+             (exact (scan-base-exact idx 0 n qv allowed nil))
+             ((and (null allowed) (fx= (admv-index-tombstone-count idx) 0))
+              (let* ((k0 (if (fx> k n) n k))
+                     (ef0 (if (fx> ef n) n ef))
+                     (raw-c (dv/hnsw-search (admvindex-hnsw idx) qv k0 ef0)))
+                (rescore-cands raw-c idx qv nil)))
+             (t
+              (let* ((tomb (admvindex-tombstones idx))
+                     (bmp (dv/hnsw-bitmap-from-pred n
+                            (lambda (u) (and (not (has tomb u)) (or (null allowed) (has allowed (vec-ref pks u)))))))
+                     (cnt (cdr bmp)))
+                (if (fx<= cnt 0)
+                  nil
+                  (let* ((k0 (if (fx> k cnt) cnt k))
+                         (ef0 (if (fx> ef n) n ef))
+                         (raw-c (dv/hnsw-search-filtered-bitmap (admvindex-hnsw idx) qv k0 ef0 (car bmp) cnt)))
+                    (rescore-cands raw-c idx qv nil)))))))))))
 
   ;; Search `AdmvIndex` for top-k nearest vectors across base HNSW shard and incremental delta overlay.
   (def admv-search ((idx AdmvIndex) (query (vec f64)) (k i64) (ef-search i64) (exact bool)
@@ -639,10 +709,12 @@
         ((res/Err e) (res/Err e))
         ((res/Ok qv)
          (let* ((d (admvindex-delta idx))
-                (h1 (query-base idx qv k ef-search exact allowed))
-                (h2 (scan-delta d 0 (admvdelta-next-slot d) (admvindex-metric idx)
-                                (admvindex-dim idx) qv allowed h1)))
-           (res/Ok (take-hits (su/merge-sort-by h2 cmp-hit) k nil)))))))
+                (h1 (query-base idx qv k ef-search exact allowed)))
+           (if (and (fx= (admvdelta-next-slot d) 0) (not (null (admvindex-view idx))))
+             (res/Ok h1)
+             (let ((h2 (scan-delta d 0 (admvdelta-next-slot d) (admvindex-metric idx)
+                                   (admvindex-dim idx) qv allowed h1)))
+               (res/Ok (su/select-topk-by h2 cmp-hit k)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; `ADMV` v1 Binary Snapshot Encoder
@@ -690,38 +762,18 @@
   (def- push-levels! ((lvls i32-vec) (u i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= u n) sb (push-levels! lvls (fx+ u 1) n (strbuf-push-byte! sb (i32-vec-ref lvls u)))))
 
-  ;; Push CSR layer-0 offsets `0..n` (u32 LE, tail-rec).
-  (def- push-l0-offs! ((g i32-vec) (b0 i64) (u i64) (n i64) (off i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n)
-      sb
-      (let ((off1 (fx+ off (i32-vec-ref g (fx* u b0)))))
-        (push-l0-offs! g b0 (fx+ u 1) n off1 (strbuf-push-u32! sb off1)))))
+  ;; Push CSR offsets `0..cnt` for `cnt` blocks starting at `base` with `stride` (u32 LE, tail-rec).
+  (def- push-csr-offs! ((g i32-vec) (base i64) (stride i64) (i i64) (cnt i64) (off i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i cnt) sb
+      (let ((off1 (fx+ off (i32-vec-ref g (fx+ base (fx* i stride))))))
+        (push-csr-offs! g base stride (fx+ i 1) cnt off1 (strbuf-push-u32! sb off1)))))
 
-  ;; Push CSR layer-0 neighbor u32 arrays for nodes `u..n-1` via memcpy (tail-rec).
-  (def- push-l0-nbrs! ((g i32-vec) (b0 i64) (u i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= u n)
-      sb
-      (let* ((base (fx* u b0))
-             (cnt (i32-vec-ref g base))
-             ((sb1 !strbuf) (if (fx> cnt 0) (strbuf-push-str! sb (bytes-from-tvec g (fx+ base 1) cnt)) sb)))
-        (push-l0-nbrs! g b0 (fx+ u 1) n sb1))))
-
-  ;; Push CSR upper-layer offsets `0..utot` (u32 LE, tail-rec).
-  (def- push-up-offs! ((g i32-vec) (up-base i64) (stride i64) (j i64) (utot i64) (off i64)
-                       (sb !strbuf)) -> !strbuf
-    (if (fx>= j utot)
-      sb
-      (let ((off1 (fx+ off (i32-vec-ref g (fx+ up-base (fx* j stride))))))
-        (push-up-offs! g up-base stride (fx+ j 1) utot off1 (strbuf-push-u32! sb off1)))))
-
-  ;; Push CSR upper-layer neighbor u32 arrays for slots `j..utot-1` via memcpy (tail-rec).
-  (def- push-up-nbrs! ((g i32-vec) (up-base i64) (stride i64) (j i64) (utot i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= j utot)
-      sb
-      (let* ((base (fx+ up-base (fx* j stride)))
-             (cnt (i32-vec-ref g base))
-             ((sb1 !strbuf) (if (fx> cnt 0) (strbuf-push-str! sb (bytes-from-tvec g (fx+ base 1) cnt)) sb)))
-        (push-up-nbrs! g up-base stride (fx+ j 1) utot sb1))))
+  ;; Push CSR neighbor u32 arrays for `cnt` blocks starting at `base` with `stride` via memcpy (tail-rec).
+  (def- push-csr-nbrs! ((g i32-vec) (base i64) (stride i64) (i i64) (cnt i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i cnt) sb
+      (let* ((pos (fx+ base (fx* i stride))) (deg (i32-vec-ref g pos))
+             ((sb1 !strbuf) (if (fx> deg 0) (strbuf-push-str! sb (bytes-from-tvec g (fx+ pos 1) deg)) sb)))
+        (push-csr-nbrs! g base stride (fx+ i 1) cnt sb1))))
 
   ;; Push `node_pks` table `(pk:i64, tok_a:i64, tok_b:i64)` for ordinals `u..n-1` (tail-rec).
   (def- push-node-pks! ((pks (vec i64)) (toks (vec vc/VecToken)) (u i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -735,25 +787,20 @@
 
   ;; Push sorted `(pk:i64, ord:u32)` pairs (tail-rec).
   (def- push-sorted-po! ((ps (list (pair i64 i64))) (sb !strbuf)) -> !strbuf
-    (if (null ps)
-      sb
-      (let* ((p (car ps))
-             ((sb1 !strbuf) (push-i64-le! sb (car p)))
-             ((sb2 !strbuf) (strbuf-push-u32! sb1 (cdr p))))
-        (push-sorted-po! (cdr ps) sb2))))
+    (if (null ps) sb
+      (let ((p (car ps)))
+        (push-sorted-po! (cdr ps) (strbuf-push-u32! (push-i64-le! sb (car p)) (cdr p))))))
 
   ;; Pack one byte of tombstone bitmap at base ordinal `u0` (tail-rec).
   (def- pack-tomb-byte ((tomb (map i64 bool)) (u0 i64) (n i64) (bit i64) (acc i64)) -> i64
-    (if (fx>= bit 8)
-      acc
-      (let* ((u (fx+ u0 bit))
-             (acc1 (if (and (fx< u n) (has tomb u)) (fxor acc (fxshl 1 bit)) acc)))
-        (pack-tomb-byte tomb u0 n (fx+ bit 1) acc1))))
+    (if (fx>= bit 8) acc
+      (let ((u (fx+ u0 bit)))
+        (pack-tomb-byte tomb u0 n (fx+ bit 1)
+                        (if (and (fx< u n) (has tomb u)) (fxor acc (fxshl 1 bit)) acc)))))
 
   ;; Push tombstone bitmap bytes `bi..nbytes-1` (tail-rec).
   (def- push-tomb-bytes! ((tomb (map i64 bool)) (bi i64) (nbytes i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= bi nbytes)
-      sb
+    (if (fx>= bi nbytes) sb
       (push-tomb-bytes! tomb (fx+ bi 1) nbytes n
                         (strbuf-push-byte! sb (pack-tomb-byte tomb (fxshl bi 3) n 0 0)))))
 
@@ -773,9 +820,15 @@
       (strbuf-push-u32! (strbuf-push-u32! s9 utot) 0)))
 
   ;; Internal `ADMV` v1 snapshot serializer supporting both f32 (`flags=0`) and f64 (`flags=1`) payloads.
-  (def- admv-encode-impl ((idx AdmvIndex) (flags i64)) -> str
-    (let* ((h (admvindex-hnsw idx))
-           (n (vec-len (admvindex-pks idx)))
+  (def- admv-encode-impl ((idx0 AdmvIndex) (flags i64)) -> str
+    (let ((vw (admvindex-view idx0)))
+      (if (and (not (null vw)) (fx= (admvindex-ov-count idx0) 0)
+               (fx= (vsv/vsegheader-flags (vsv/vectorsegview-hdr vw)) flags))
+        (let ((eb (vsv/vectorsegview-raw vw)))
+          (ext-bytes-to-str eb 0 (ext-bytes-len eb)))
+        (let* ((idx (materialize-view-index idx0))
+               (h (admvindex-hnsw idx))
+               (n (vec-len (admvindex-pks idx)))
            (dim (admvindex-dim idx))
            (m (admvindex-m-param idx))
            (ef (admvindex-ef-con idx))
@@ -809,17 +862,17 @@
                             (push-vecs-f32! (dv/hnsw-flat h) 0 n dim (padded-rw dim) sb0)))
            ((sb2 !strbuf) (push-zeros! sb1 (fx- goff (fx+ voff vbytes))))
            ((sb3 !strbuf) (push-zeros! (push-levels! (admvindex-levels idx) 0 n sb2) (fx- lvl-pad n)))
-           ((sb4 !strbuf) (push-l0-offs! g b0 0 n 0 (strbuf-push-u32! sb3 0)))
-           ((sb5 !strbuf) (push-l0-nbrs! g b0 0 n sb4))
-           ((sb6 !strbuf) (push-up-offs! g up-base up-stride 0 utot 0 (strbuf-push-u32! sb5 0)))
-           ((sb7 !strbuf) (push-up-nbrs! g up-base up-stride 0 utot sb6))
+           ((sb4 !strbuf) (push-csr-offs! g 0 b0 0 n 0 (strbuf-push-u32! sb3 0)))
+           ((sb5 !strbuf) (push-csr-nbrs! g 0 b0 0 n sb4))
+           ((sb6 !strbuf) (push-csr-offs! g up-base up-stride 0 utot 0 (strbuf-push-u32! sb5 0)))
+           ((sb7 !strbuf) (push-csr-nbrs! g up-base up-stride 0 utot sb6))
            ((sb8 !strbuf) (push-zeros! sb7 (fx- poff (fx+ goff gbytes))))
            ((sb9 !strbuf) (push-sorted-po! sorted-po (push-node-pks! (admvindex-pks idx) (admvindex-tokens idx) 0 n sb8)))
            ((sb10 !strbuf) (push-zeros! sb9 (fx- toff (fx+ poff pbytes))))
            ((sb11 !strbuf) (push-tomb-bytes! (admvindex-tombstones idx) 0 tbytes n sb10))
            (body (strbuf-to-str sb11))
            (crc (bytes-crc32c body 0 body-len)))
-      (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc))))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc))))))
 
   ;; Encode base HNSW shard + tombstones ONLY (without compacting live delta) into `ADMH` v1 snapshot bytes.
   (def admv-encode-base-only ((idx AdmvIndex)) -> str (admv-encode-impl idx (ADMV-FLAG-F32)))
@@ -910,11 +963,8 @@
                                             (vc/VEC-DEFAULT-M) (vc/VEC-DEFAULT-EF-CON) fvs)))
                (if (not (fx= (dv/hnsw-slot-count h) n))
                  (res/Err (vc/VecBadArg))
-                 (let ((ix (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
-                                           (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
-                                           (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
-                                           (dv/hnswindex-prng-state h) h pks toks p2o (map) n (empty-delta))))
-                   (res/Ok (admv-encode-impl ix (ADMV-FLAG-F32))))))))))))
+                 (res/Ok (admv-encode-impl (idx-from-hnsw tid col-id metric dim h pks toks p2o (map) n)
+                                           (ADMV-FLAG-F32)))))))))))
 
   ;; Encode a single `VecShard` + token map directly as an `ADMH` v1 snapshot (rejects `tid`/`col-id` outside u32).
   (def admv-encode-shard ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64)
@@ -940,33 +990,21 @@
     (let ((nbytes (len raw)))
       (if (fx< nbytes (fx+ (ADMV-HDR-BYTES) 4))
         (res/Err (vc/VecBadSegment))
-        (let* ((body-len (fx- nbytes 4))
-               (want-crc (bytes-u32-at raw body-len))
-               (got-crc (bytes-crc32c raw 0 body-len)))
-          (if (or (not (fx= want-crc got-crc))
-                  (not (equal (sub raw 0 4) (ADMH-MAGIC)))
+        (let ((body-len (fx- nbytes 4)))
+          (if (or (not (fx= (bytes-u32-at raw body-len) (bytes-crc32c raw 0 body-len)))
+                  (not (string-eq-at raw 0 (ADMH-MAGIC)))
                   (not (fx= (bytes-u32-at raw 4) (ADMV-SNAP-VERSION))))
             (res/Err (vc/VecBadSegment))
-            (let* ((tid (bytes-u32-at raw 8))
-                   (cid (bytes-u32-at raw 12))
-                   (dim (bytes-u32-at raw 16))
-                   (m (code->metric (bytes-u32-at raw 20)))
-                   (mp (bytes-u32-at raw 24))
-                   (ef (bytes-u32-at raw 28))
-                   (ml (u32->i32 (bytes-u32-at raw 32)))
-                   (ep (u32->i32 (bytes-u32-at raw 36)))
-                   (n (bytes-u32-at raw 40))
-                   (nlive (bytes-u32-at raw 44))
-                   (voff (bytes-u32-at raw 48))
-                   (goff (bytes-u32-at raw 52))
-                   (poff (bytes-u32-at raw 56))
-                   (toff (bytes-u32-at raw 60))
-                   (flags (bytes-u32-at raw 64))
-                   (prng (bytes-u32-at raw 68))
-                   (utot (bytes-u32-at raw 72))
-                   (resv (bytes-u32-at raw 76))
-                   (slab-lanes (cd/mul-u60 n (padded-rw dim)))
-                   (graph-lanes (checked-graph-lanes n mp utot)))
+            (let* ((tid (bytes-u32-at raw 8)) (cid (bytes-u32-at raw 12))
+                   (dim (bytes-u32-at raw 16)) (m (code->metric (bytes-u32-at raw 20)))
+                   (mp (bytes-u32-at raw 24)) (ef (bytes-u32-at raw 28))
+                   (ml (u32->i32 (bytes-u32-at raw 32))) (ep (u32->i32 (bytes-u32-at raw 36)))
+                   (n (bytes-u32-at raw 40)) (nlive (bytes-u32-at raw 44))
+                   (voff (bytes-u32-at raw 48)) (goff (bytes-u32-at raw 52))
+                   (poff (bytes-u32-at raw 56)) (toff (bytes-u32-at raw 60))
+                   (flags (bytes-u32-at raw 64)) (prng (bytes-u32-at raw 68))
+                   (utot (bytes-u32-at raw 72)) (resv (bytes-u32-at raw 76))
+                   (slab-lanes (cd/mul-u60 n (padded-rw dim))) (graph-lanes (checked-graph-lanes n mp utot)))
               (cond
                 ((or (null m) (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM))
                      (fx< mp 2) (fx> mp 255) (fx< ef 1) (fx> ef (ADMV-MAX-EF-CON))
@@ -986,59 +1024,34 @@
                 (t (res/Ok (make-admvheader tid cid dim m mp ef ml ep n nlive
                                             voff goff poff toff flags prng utot))))))))))
 
-  ;; Validate all `tot` f32 lanes in `iraw` using pure integer IEEE-754 bit checks (zero float ops, tail-rec):
-  ;; rejects `-0.0` (`-2147483648`) and any NaN, +/-Inf, or `|x| > 2^30` (`(bits & 0x7FFFFFFF) > 1317011456`).
-  (def- check-f32-bits-all ((iraw i32-vec) (i i64) (tot i64)) -> bool
-    (if (fx>= i tot)
-      t
-      (let ((bits (i32-vec-ref iraw i)))
-        (if (or (fx= bits -2147483648) (fx> (fxand bits 2147483647) 1317011456))
-          nil
-          (check-f32-bits-all iraw (fx+ i 1) tot)))))
-
-  ;; Compute exact canonical f64 squared norm over canonical f32 lanes `v[base..base+dim)` (matches build/validate).
+  ;; Compute exact canonical f64 squared norm over canonical f32 lanes `v[base..base+dim)` (for L2 norm lane).
   (def- canon-f32-row-norm2 ((v f32-vec) (base i64) (j i64) (dim i64) (acc f64)) -> f64
     (if (fx>= j dim)
       acc
       (let ((x (f32-vec-ref v (fx+ base j))))
         (canon-f32-row-norm2 v base (fx+ j 1) dim (f64+ acc (f64* x x))))))
 
-  ;; Compute exact canonical f64 squared norms for f32 rows `u..n-1` and validate cosine unit norm (tail-rec).
-  (def- check-f32-norms ((vraw f32-vec) (u i64) (n i64) (dim i64) (is-l2 bool) (is-cos bool)
-                         (norms !f64-vec)) -> (res/Result f64-vec vc/VecErr)
+  ;; Compute exact canonical f64 squared norms for L2 f32 rows `u..n-1` (tail-rec).
+  (def- fill-l2-norms ((vraw f32-vec) (u i64) (n i64) (dim i64) (norms !f64-vec)) -> f64-vec
     (if (fx>= u n)
-      (res/Ok norms)
-      (let ((n2 (canon-f32-row-norm2 vraw (fx* u dim) 0 dim 0.0)))
-        (if (and is-cos (not (cosine-unit-p dim n2)))
-          (res/Err (vc/VecBadSegment))
-          (check-f32-norms vraw (fx+ u 1) n dim is-l2 is-cos
-                           (if is-l2 (f64-vec-set norms u n2) norms))))))
+      norms
+      (fill-l2-norms vraw (fx+ u 1) n dim (f64-vec-set norms u (canon-f32-row-norm2 vraw (fx* u dim) 0 dim 0.0)))))
 
-  ;; Assemble padded HNSW `flat` slab bytes from `raw` via per-row memcpy + zero-pad (O(N) memcpys, tail-rec).
+  ;; Assemble padded HNSW `flat` slab bytes from `raw` via zero-alloc `strbuf-push-slice!` + zero-pad (tail-rec).
   (def- pack-flat-f32-sb! ((raw str) (voff i64) (norms f64-vec) (u i64) (n i64) (dim-bytes i64)
                            (is-l2 bool) (pad-str str) (pad-l2-str str) (sb !strbuf)) -> str
     (if (fx>= u n)
       (strbuf-to-str sb)
       (let* ((ro (fx+ voff (fx* u dim-bytes)))
-             ((sb1 !strbuf) (strbuf-push-str! sb (sub raw ro (fx+ ro dim-bytes))))
+             ((sb1 !strbuf) (strbuf-push-slice! sb raw ro (fx+ ro dim-bytes)))
              ((sb2 !strbuf) (if is-l2
                               (strbuf-push-str! (strbuf-push-f32! sb1 (f64-vec-ref norms u)) pad-l2-str)
                               (strbuf-push-str! sb1 pad-str))))
         (pack-flat-f32-sb! raw voff norms (fx+ u 1) n dim-bytes is-l2 pad-str pad-l2-str sb2))))
 
-  ;; Validate all `tot` f64 lanes are finite, non-`-0.0`, and within `VEC-MAX-LANE-MAG` (zero-alloc, tail-rec).
-  (def- check-f64-valid-all ((vraw f64-vec) (i i64) (tot i64)) -> bool
-    (if (fx>= i tot)
-      t
-      (let ((x (f64-vec-ref vraw i)))
-        (if (or (not (dbt/db-f64-finite-p x)) (neg-zero-p x) (f64> (f64-abs x) (vc/VEC-MAX-LANE-MAG)))
-          nil
-          (check-f64-valid-all vraw (fx+ i 1) tot)))))
-
-  ;; Demote all validated f64 rows `u..n-1` into canonical f32 lanes in affine `flat`, accumulating exact f64
-  ;; squared norms over the canonical f32 lanes, validating cosine tolerance, and populating L2 norm lanes (tail-rec).
-  (def- demote-f64-to-flat ((vraw f64-vec) (u i64) (j i64) (n i64) (dim i64) (rw i64)
-                            (is-l2 bool) (is-cos bool) (n2 f64) (flat !f32-vec) (norms !f64-vec))
+  ;; Validate and demote raw f64 or f32 rows `u..n-1` directly from `raw` (`bytes-f64-at` / `bytes-f32-at`, no 64 MiB cap) into affine `flat` + `norms`.
+  (def- decode-raw-rows-to-flat ((raw str) (voff i64) (is-f64 bool) (u i64) (j i64) (n i64) (dim i64) (rw i64)
+                                 (is-l2 bool) (is-cos bool) (n2 f64) (flat !f32-vec) (norms !f64-vec))
       -> (res/Result (pair f32-vec f64-vec) vc/VecErr)
     (cond
       ((fx>= u n) (res/Ok (cons flat norms)))
@@ -1047,22 +1060,18 @@
          (res/Err (vc/VecBadSegment))
          (let* (((flat1 !f32-vec) (if is-l2 (f32-vec-set flat (fx+ (fx* u rw) dim) n2) flat))
                 ((norms1 !f64-vec) (if is-l2 (f64-vec-set norms u n2) norms)))
-           (demote-f64-to-flat vraw (fx+ u 1) 0 n dim rw is-l2 is-cos 0.0 flat1 norms1))))
+           (decode-raw-rows-to-flat raw voff is-f64 (fx+ u 1) 0 n dim rw is-l2 is-cos 0.0 flat1 norms1))))
       (t
-       (let* ((x (f64-vec-ref vraw (fx+ (fx* u dim) j)))
-              (dst (fx+ (fx* u rw) j))
-              ((flat1 !f32-vec) (f32-vec-set flat dst x))
-              (r (f32-vec-ref flat1 dst))
-              ((flat2 !f32-vec) (if (f64= r 0.0) (f32-vec-set flat1 dst 0.0) flat1))
-              (c (if (f64= r 0.0) 0.0 r)))
-         (demote-f64-to-flat vraw u (fx+ j 1) n dim rw is-l2 is-cos (f64+ n2 (f64* c c)) flat2 norms)))))
-
-  ;; Reconstruct canonical f32 lanes for all n f64 rows FIRST, then validate cosine tolerance and store L2 norms.
-  (def- decode-f64-slab ((vraw f64-vec) (n i64) (dim i64) (rw i64) (is-l2 bool) (is-cos bool)
-                         (cap i64)) -> (res/Result (pair f32-vec f64-vec) vc/VecErr)
-    (if (not (check-f64-valid-all vraw 0 (fx* n dim)))
-      (res/Err (vc/VecBadSegment))
-      (demote-f64-to-flat vraw 0 0 n dim rw is-l2 is-cos 0.0 (f32-vec-make (fx* cap rw) 0.0) (f64-vec-make cap 0.0))))
+       (let* ((idx (fx+ (fx* u dim) j))
+              (x (if is-f64 (bytes-f64-at raw (fx+ voff (fxshl idx 3))) (bytes-f32-at raw (fx+ voff (fxshl idx 2))))))
+         (if (or (not (dbt/db-f64-finite-p x)) (neg-zero-p x) (f64> (f64-abs x) (vc/VEC-MAX-LANE-MAG)))
+           (res/Err (vc/VecBadSegment))
+           (let* ((dst (fx+ (fx* u rw) j))
+                  ((flat1 !f32-vec) (f32-vec-set flat dst x))
+                  (r (f32-vec-ref flat1 dst))
+                  ((flat2 !f32-vec) (if (f64= r 0.0) (f32-vec-set flat1 dst 0.0) flat1))
+                  (c (if (f64= r 0.0) 0.0 r)))
+             (decode-raw-rows-to-flat raw voff is-f64 u (fx+ j 1) n dim rw is-l2 is-cos (f64+ n2 (f64* c c)) flat2 norms)))))))
 
   ;; Decode and validate node levels + prefix sums `up-off` (tail-rec).
   (def- decode-levels ((raw str) (off i64) (u i64) (n i64) (ml i64) (sum i64) (max-seen i64)
@@ -1075,83 +1084,66 @@
           (decode-levels raw off (fx+ u 1) n ml (fx+ sum lv) (imax max-seen lv)
                          (i32-vec-set lvls u lv) (i32-vec-set uoff u sum))))))
 
-  ;; True iff `v` appears in `nbrs[start..k)` (duplicate neighbor scan, zero-alloc, tail-rec).
-  (def- nbr-dup-in-slice ((nbrs i32-vec) (start i64) (k i64) (v i64)) -> bool
+  ;; Single-pass O(V+E0) layer-0 CSR validation + in-place fill, tail-calling `fill-up-checked` on `!i32-vec` `seen`/`g`.
+  (def- fill-l0-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (j i64) (np i64) (dst i64) (cnt i64)
+                         (n i64) (m i64) (e0 i64) (b0 i64) (up-off-pos i64) (up-nbr-pos i64) (eu i64)
+                         (up-base i64) (lvls i32-vec) (uoff i32-vec) (seen !i32-vec) (g !i32-vec))
+      -> (values bool i32-vec)
     (cond
-      ((fx>= start k) nil)
-      ((fx= (i32-vec-ref nbrs start) v) t)
-      (t (nbr-dup-in-slice nbrs (fx+ start 1) k v))))
+      ((fx>= u n)
+       (fill-up-checked raw up-off-pos up-nbr-pos 0 1 -1 0 0 0 n m eu up-base lvls uoff seen g))
+      ((fx< j 0)
+       (let* ((lo (bytes-u32-at raw (fx+ off-pos (fxshl u 2))))
+              (hi (bytes-u32-at raw (fx+ off-pos (fxshl (fx+ u 1) 2))))
+              (c (fx- hi lo)))
+         (if (or (fx< lo 0) (fx< c 0) (fx> c (fx* 2 m)) (fx> hi e0))
+           (values nil g)
+           (let ((d0 (fx* u b0)))
+             (fill-l0-checked raw off-pos nbr-pos u 0 (fx+ nbr-pos (fxshl lo 2)) (fx+ d0 1) c
+                              n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
+                              seen (i32-vec-set g d0 c))))))
+      ((fx>= j cnt)
+       (fill-l0-checked raw off-pos nbr-pos (fx+ u 1) -1 0 0 0 n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
+                        seen g))
+      (t
+       (let ((v (bytes-u32-at raw np))
+             (gen (fx+ u 1)))
+         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx= (i32-vec-ref seen v) gen))
+           (values nil g)
+           (fill-l0-checked raw off-pos nbr-pos u (fx+ j 1) (fx+ np 4) (fx+ dst 1) cnt
+                            n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
+                            (i32-vec-set seen v gen) (i32-vec-set g dst v)))))))
 
-  ;; Validate one adjacency slice `nbrs[o0..o1)` for node `u` at layer `layer` (in-range, no self-edge,
-  ;; no duplicates, and for `layer > 0` every neighbor `v` has `levels[v] >= layer`, tail-rec).
-  (def- check-adj-slice ((nbrs i32-vec) (o0 i64) (j i64) (o1 i64) (u i64) (n i64)
-                         (layer i64) (lvls i32-vec)) -> bool
-    (if (fx>= j o1)
-      t
-      (let ((v (i32-vec-ref nbrs j)))
-        (if (or (fx< v 0) (fx>= v n) (fx= v u)
-                (and (fx> layer 0) (fx< (i32-vec-ref lvls v) layer))
-                (nbr-dup-in-slice nbrs o0 j v))
-          nil
-          (check-adj-slice nbrs o0 (fx+ j 1) o1 u n layer lvls)))))
+  ;; Single-pass O(V+Eu) upper-layer CSR validation + in-place fill into `!i32-vec` `g` (zero COW, tail-rec).
+  (def- fill-up-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (l i64) (j i64) (np i64) (dst i64) (cnt i64)
+                         (n i64) (m i64) (eu i64) (up-base i64) (lvls i32-vec) (uoff i32-vec)
+                         (seen !i32-vec) (g !i32-vec)) -> (values bool i32-vec)
+    (cond
+      ((fx>= u n) (values t g))
+      ((fx> l (i32-vec-ref lvls u))
+       (fill-up-checked raw off-pos nbr-pos (fx+ u 1) 1 -1 0 0 0 n m eu up-base lvls uoff seen g))
+      ((fx< j 0)
+       (let* ((blk (fx+ (i32-vec-ref uoff u) (fx- l 1)))
+              (lo (bytes-u32-at raw (fx+ off-pos (fxshl blk 2))))
+              (hi (bytes-u32-at raw (fx+ off-pos (fxshl (fx+ blk 1) 2))))
+              (c (fx- hi lo)))
+         (if (or (fx< lo 0) (fx< c 0) (fx> c m) (fx> hi eu))
+           (values nil g)
+           (let ((d0 (fx+ up-base (fx* blk (fx+ m 1)))))
+             (fill-up-checked raw off-pos nbr-pos u l 0 (fx+ nbr-pos (fxshl lo 2)) (fx+ d0 1) c
+                              n m eu up-base lvls uoff seen (i32-vec-set g d0 c))))))
+      ((fx>= j cnt)
+       (fill-up-checked raw off-pos nbr-pos u (fx+ l 1) -1 0 0 0 n m eu up-base lvls uoff seen g))
+      (t
+       (let* ((blk (fx+ (i32-vec-ref uoff u) (fx- l 1)))
+              (v (bytes-u32-at raw np))
+              (gen (fx+ (fx+ n 1) blk)))
+         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx< (i32-vec-ref lvls v) l) (fx= (i32-vec-ref seen v) gen))
+           (values nil g)
+           (fill-up-checked raw off-pos nbr-pos u l (fx+ j 1) (fx+ np 4) (fx+ dst 1) cnt n m eu up-base lvls uoff
+                            (i32-vec-set seen v gen) (i32-vec-set g dst v)))))))
 
-  ;; Validate all layer-0 adjacency lists `u..n-1` (tail-rec).
-  (def- check-l0-lists ((offs i32-vec) (nbrs i32-vec) (u i64) (n i64) (lvls i32-vec)) -> bool
-    (if (fx>= u n)
-      t
-      (let ((o0 (i32-vec-ref offs u)) (o1 (i32-vec-ref offs (fx+ u 1))))
-        (if (not (check-adj-slice nbrs o0 o0 o1 u n 0 lvls))
-          nil
-          (check-l0-lists offs nbrs (fx+ u 1) n lvls)))))
-
-  ;; Validate all upper-layer adjacency lists of node `u` across layers `l..lv` (tail-rec).
-  (def- check-up-node-layers ((offs i32-vec) (nbrs i32-vec) (u i64) (ubase i64) (l i64) (lv i64)
-                              (n i64) (lvls i32-vec)) -> bool
-    (if (fx> l lv)
-      t
-      (let* ((blk (fx+ ubase (fx- l 1)))
-             (o0 (i32-vec-ref offs blk))
-             (o1 (i32-vec-ref offs (fx+ blk 1))))
-        (if (not (check-adj-slice nbrs o0 o0 o1 u n l lvls))
-          nil
-          (check-up-node-layers offs nbrs u ubase (fx+ l 1) lv n lvls)))))
-
-  ;; Validate all upper-layer adjacency lists across nodes `u..n-1` (tail-rec).
-  (def- check-up-lists ((offs i32-vec) (nbrs i32-vec) (u i64) (n i64)
-                        (lvls i32-vec) (uoff i32-vec)) -> bool
-    (if (fx>= u n)
-      t
-      (let ((lv (i32-vec-ref lvls u)))
-        (if (and (fx> lv 0) (not (check-up-node-layers offs nbrs u (i32-vec-ref uoff u) 1 lv n lvls)))
-          nil
-          (check-up-lists offs nbrs (fx+ u 1) n lvls uoff)))))
-
-  ;; Validate CSR offset monotonicity and degree bounds `0 <= o1 - o0 <= max-deg` (read-only, tail-rec).
-  (def- check-csr-offs ((offs i32-vec) (i i64) (blocks i64) (max-deg i64) (n-nbrs i64)) -> bool
-    (if (fx>= i blocks)
-      t
-      (let* ((o0 (i32-vec-ref offs i))
-             (o1 (i32-vec-ref offs (fx+ i 1)))
-             (cnt (fx- o1 o0)))
-        (if (or (fx< o0 0) (fx< cnt 0) (fx> cnt max-deg) (fx> o1 n-nbrs))
-          nil
-          (check-csr-offs offs (fx+ i 1) blocks max-deg n-nbrs)))))
-
-  ;; Copy validated CSR blocks `i..blocks-1` into affine `!i32-vec` HNSW graph in place (zero copies, tail-rec).
-  (def- fill-csr-blocks ((offs i32-vec) (nbrs i32-vec) (i i64) (j i64) (blocks i64)
-                         (base i64) (stride i64) (g !i32-vec)) -> !i32-vec
-    (if (fx>= i blocks)
-      g
-      (let* ((o0 (i32-vec-ref offs i))
-             (cnt (fx- (i32-vec-ref offs (fx+ i 1)) o0))
-             (dst (fx+ base (fx* i stride))))
-        (cond
-          ((fx< j 0) (fill-csr-blocks offs nbrs i 0 blocks base stride (i32-vec-set g dst cnt)))
-          ((fx>= j cnt) (fill-csr-blocks offs nbrs (fx+ i 1) -1 blocks base stride g))
-          (t (fill-csr-blocks offs nbrs i (fx+ j 1) blocks base stride
-                              (i32-vec-set g (fx+ dst (fx+ j 1)) (i32-vec-ref nbrs (fx+ o0 j)))))))))
-
-  ;; Decode and validate CSR multi-layer adjacency lists into HNSW `(levels . (up-off . graph))`.
+  ;; Decode and validate CSR multi-layer adjacency lists into HNSW `(levels . (up-off . graph))` in O(V+E).
   (def- decode-graph-section ((raw str) (hdr AdmvHeader))
       -> (res/Result (pair i32-vec (pair i32-vec i32-vec)) vc/VecErr)
     (let* ((n (admvheader-n-nodes hdr))
@@ -1180,30 +1172,23 @@
                 (res/Err (vc/VecBadSegment))
                 (bind (lok lsum lmax lvls uoff)
                       (decode-levels raw goff 0 n ml 0 -1 (i32-vec-make (fx+ n 1) 0) (i32-vec-make (fx+ n 1) 0))
-                  (let ((ep (admvheader-entry-point hdr)))
+                  (let* ((ep (admvheader-entry-point hdr))
+                         (cap (imax n 1))
+                         (b0 (fx+ (fx* 2 m) 1))
+                         (glen (checked-graph-lanes n m utot)))
                     (if (or (not lok) (not (fx= lsum utot))
-                            (and (fx> n 0) (or (not (fx= lmax ml)) (not (fx= (i32-vec-ref lvls ep) ml)))))
+                            (and (fx> n 0) (or (not (fx= lmax ml)) (not (fx= (i32-vec-ref lvls ep) ml))))
+                            (fx< glen 0) (fx> glen (ADMV-MAX-GRAPH-LANES))
+                            (not (fx= (bytes-u32-at raw l0-off-pos) 0))
+                            (not (fx= (bytes-u32-at raw up-off-pos) 0)))
                       (res/Err (vc/VecBadSegment))
-                      (let* ((l0-offs (bytes-to-i32-vec raw l0-off-pos (fx+ n 1)))
-                             (l0-nbrs (bytes-to-i32-vec raw l0-nbr-pos e0))
-                             (up-offs (bytes-to-i32-vec raw up-off-pos (fx+ utot 1)))
-                             (up-nbrs (bytes-to-i32-vec raw up-nbr-pos eu))
-                             (cap (imax n 1))
-                             (ucap (imax utot 1))
-                             (b0 (fx+ (fx* 2 m) 1))
-                             (glen (checked-graph-lanes n m utot)))
-                        (if (or (fx< glen 0) (fx> glen (ADMV-MAX-GRAPH-LANES))
-                                (not (fx= (i32-vec-ref l0-offs 0) 0)) (not (fx= (i32-vec-ref up-offs 0) 0))
-                                (not (check-csr-offs l0-offs 0 n (fx* 2 m) e0))
-                                (not (check-l0-lists l0-offs l0-nbrs 0 n lvls))
-                                (not (check-csr-offs up-offs 0 utot m eu))
-                                (not (check-up-lists up-offs up-nbrs 0 n lvls uoff)))
+                      (bind (ok g2)
+                            (fill-l0-checked raw l0-off-pos l0-nbr-pos 0 -1 0 0 0 n m e0 b0
+                                             up-off-pos up-nbr-pos eu (fx* cap b0) lvls uoff
+                                             (i32-vec-make (imax n 1) 0) (i32-vec-make (fx+ glen 520) 0))
+                        (if (not ok)
                           (res/Err (vc/VecBadSegment))
-                          (let* (((g1 !i32-vec) (fill-csr-blocks l0-offs l0-nbrs 0 -1 n 0 b0
-                                                  (i32-vec-make (fx+ glen 520) 0)))
-                                 ((g2 !i32-vec) (fill-csr-blocks up-offs up-nbrs 0 -1 utot
-                                                  (fx* cap b0) (fx+ m 1) g1)))
-                            (res/Ok (cons lvls (cons uoff g2))))))))))))))))
+                          (res/Ok (cons lvls (cons uoff g2)))))))))))))))
 
   ;; Decode `node_pks` table `(pk, tok_a, tok_b)` for ordinals `u..n-1` (tail-rec).
   (def- decode-node-pks ((raw str) (off i64) (u i64) (n i64) (pks (!vec i64))
@@ -1277,7 +1262,7 @@
                          graph (admvheader-prng-state hdr) rw b0 lm (fx* 4 lm) tb sl gi
                          (u8-vec-make 0 0) (u8-vec-make 0 0))))
 
-  ;; Decode vector payload (f32 or f64 according to `flags`) into `(flat . norms)` with O(N*dim) in-place fill.
+  ;; Decode vector payload (f32 or f64 according to `flags`) into `(flat . norms)` using SIMD f32 certification.
   (def- decode-vec-section ((raw str) (hdr AdmvHeader)) -> (res/Result (pair f32-vec f64-vec) vc/VecErr)
     (let* ((n (admvheader-n-nodes hdr))
            (dim (admvheader-dim hdr))
@@ -1287,51 +1272,40 @@
            (is-l2 (match (admvheader-metric hdr) ((vc/MetricL2) t) (_ nil)))
            (is-cos (match (admvheader-metric hdr) ((vc/MetricCosine) t) (_ nil)))
            (tot-lanes (fx* n dim)))
-      (if (fx= (admvheader-flags hdr) (ADMV-FLAG-F64))
-        (let ((vraw (bytes-to-f64-vec raw voff tot-lanes)))
-          (decode-f64-slab vraw n dim rw is-l2 is-cos cap))
-        (let ((iraw (bytes-to-i32-vec raw voff tot-lanes)))
-          (if (not (check-f32-bits-all iraw 0 tot-lanes))
-            (res/Err (vc/VecBadSegment))
-            (let* ((norms-res
-                    (if (or is-l2 is-cos)
-                      (check-f32-norms (bytes-to-f32-vec raw voff tot-lanes) 0 n dim is-l2 is-cos
-                                       (f64-vec-make cap 0.0))
-                      (res/Ok (f64-vec-make cap 0.0)))))
-              (match norms-res
-                ((res/Err e) (res/Err e))
-                ((res/Ok norms)
-                 (let* ((pad-lanes (fx- rw dim))
-                        (pad-str (strbuf-to-str (push-zeros! (strbuf-new (fx* pad-lanes 4)) (fx* pad-lanes 4))))
-                        (pad-l2-str (strbuf-to-str (push-zeros! (strbuf-new (fx* (fx- pad-lanes 1) 4))
-                                                                (fx* (fx- pad-lanes 1) 4))))
-                        (slab-bytes (pack-flat-f32-sb! raw voff norms 0 n (fx* dim 4) is-l2 pad-str pad-l2-str
-                                                       (strbuf-new (fx* (fx* cap rw) 4)))))
-                   (res/Ok (cons (bytes-to-f32-vec slab-bytes 0 (fx* cap rw)) norms)))))))))))
+      (cond
+        ((fx= (admvheader-flags hdr) (ADMV-FLAG-F64))
+         (decode-raw-rows-to-flat raw voff t 0 0 n dim rw is-l2 is-cos 0.0
+                                  (f32-vec-make (fx* cap rw) 0.0) (f64-vec-make cap 0.0)))
+        ((or (fx> (len raw) 67108864) (fx> (fx* cap rw) 16777216))
+         (decode-raw-rows-to-flat raw voff nil 0 0 n dim rw is-l2 is-cos 0.0
+                                  (f32-vec-make (fx* cap rw) 0.0) (f64-vec-make cap 0.0)))
+        ((not (ext-bytes-f32-certify-slab (ext-bytes-from-str raw) voff n dim (if is-cos 1 0)))
+         (res/Err (vc/VecBadSegment)))
+        (t
+         (let* ((norms (if is-l2
+                         (fill-l2-norms (bytes-to-f32-vec raw voff tot-lanes) 0 n dim (f64-vec-make cap 0.0))
+                         (f64-vec-make cap 0.0)))
+                (pad-lanes (fx- rw dim))
+                (pad-str (strbuf-to-str (push-zeros! (strbuf-new (fx* pad-lanes 4)) (fx* pad-lanes 4))))
+                (pad-l2-str (strbuf-to-str (push-zeros! (strbuf-new (fx* (fx- pad-lanes 1) 4))
+                                                        (fx* (fx- pad-lanes 1) 4))))
+                (slab-bytes (pack-flat-f32-sb! raw voff norms 0 n (fx* dim 4) is-l2 pad-str pad-l2-str
+                                               (strbuf-new (fx* (fx* cap rw) 4)))))
+           (res/Ok (cons (bytes-to-f32-vec slab-bytes 0 (fx* cap rw)) norms)))))))
 
   ;; Validate section alignment, zero padding, and exact file length before allocating payload buffers.
   (def- check-section-layout ((raw str) (hdr AdmvHeader)) -> bool
-    (let* ((n (admvheader-n-nodes hdr))
-           (dim (admvheader-dim hdr))
+    (let* ((n (admvheader-n-nodes hdr)) (dim (admvheader-dim hdr))
            (lane-b (if (fx= (admvheader-flags hdr) (ADMV-FLAG-F64)) 8 4))
-           (vbytes (cd/mul-u60 n (cd/mul-u60 dim lane-b)))
-           (v-end (cd/add-u60 (admvheader-vec-off hdr) vbytes))
-           (goff (admvheader-graph-off hdr))
-           (poff (admvheader-pk-off hdr))
-           (pbytes (cd/mul-u60 n 36))
-           (p-end (cd/add-u60 poff pbytes))
-           (toff (admvheader-tomb-off hdr))
-           (tbytes (fxshr (fx+ n 7) 3))
-           (need-len (cd/add-u60 (cd/add-u60 toff tbytes) 4)))
-      (and (fx= (align8 v-end) goff)
-           (fx= (align8 p-end) toff)
-           (fx= need-len (len raw))
-           (fx<= goff poff)
-           (zeros-p raw v-end goff)
-           (zeros-p raw p-end toff))))
+           (v-end (cd/add-u60 (admvheader-vec-off hdr) (cd/mul-u60 n (cd/mul-u60 dim lane-b))))
+           (goff (admvheader-graph-off hdr)) (poff (admvheader-pk-off hdr))
+           (p-end (cd/add-u60 poff (cd/mul-u60 n 36))) (toff (admvheader-tomb-off hdr))
+           (need-len (cd/add-u60 (cd/add-u60 toff (fxshr (fx+ n 7) 3)) 4)))
+      (and (fx= (align8 v-end) goff) (fx= (align8 p-end) toff) (fx= need-len (len raw))
+           (fx<= goff poff) (zeros-p raw v-end goff) (zeros-p raw p-end toff))))
 
-  ;; Reopen an `AdmvIndex` directly from CRC32C-verified `ADMV` v1 snapshot bytes (zero HNSW graph rebuild).
-  (def admv-decode ((raw str)) -> (res/Result AdmvIndex vc/VecErr)
+  ;; Eagerly materialize an `ADMH` v1 snapshot into a heap `dv/HnswIndex`-backed `AdmvIndex` (for shard/encode/control benches).
+  (def admv-decode-eager ((raw str)) -> (res/Result AdmvIndex vc/VecErr)
     (match (admv-peek-header raw)
       ((res/Err e) (res/Err e))
       ((res/Ok hdr)
@@ -1342,45 +1316,61 @@
              (match (decode-graph-section raw hdr)
                ((res/Err e) (res/Err e))
                ((res/Ok _)
-                (let ((h (dv/hnsw-new (metric->dv (admvheader-metric hdr)) (admvheader-dim hdr)
-                                      (admvheader-m-param hdr) (admvheader-ef-con hdr))))
-                  (res/Ok (make-admvindex (admvheader-tid hdr) (admvheader-col-id hdr) (admvheader-metric hdr)
-                                          (admvheader-dim hdr) (admvheader-m-param hdr) (admvheader-ef-con hdr)
-                                          -1 -1 (i32-vec-make 0 0) 0 0 (admvheader-prng-state hdr) h
-                                          (vec-make 0 0) (vec-make 0 (vc/make-vectoken 0 0))
-                                          (map) (map) 0 (empty-delta))))))
+                (res/Ok (make-admvindex (admvheader-tid hdr) (admvheader-col-id hdr) (admvheader-metric hdr)
+                          (admvheader-dim hdr) (admvheader-m-param hdr) (admvheader-ef-con hdr)
+                          -1 -1 (i32-vec-make 0 0) 0 1 (admvheader-prng-state hdr)
+                          (dv/hnsw-new (metric->dv (admvheader-metric hdr)) (admvheader-dim hdr)
+                                       (admvheader-m-param hdr) (admvheader-ef-con hdr))
+                          (vec-make 0 0) (vec-make 0 (vc/make-vectoken 0 0))
+                          (map) (map) 0 (empty-delta) nil (empty-u8v) 0))))
              (match (decode-vec-section raw hdr)
                ((res/Err e) (res/Err e))
                ((res/Ok vpr)
                 (match (decode-graph-section raw hdr)
                   ((res/Err e) (res/Err e))
                   ((res/Ok gpr)
-                   (let* ((lvls (car gpr))
-                          (uoff (car (cdr gpr)))
-                          (graph (cdr (cdr gpr)))
-                          (poff (admvheader-pk-off hdr)))
-                     (match (decode-node-pks raw poff 0 n (vec-make n 0)
-                                             (vec-make n (vc/make-vectoken 0 0)))
+                   (let ((lvls (car gpr)) (uoff (car (cdr gpr))) (graph (cdr (cdr gpr))) (poff (admvheader-pk-off hdr)))
+                     (match (decode-node-pks raw poff 0 n (vec-make n 0) (vec-make n (vc/make-vectoken 0 0)))
                        ((res/Err e) (res/Err e))
                        ((res/Ok pkpr)
                         (let ((pks (car pkpr)) (toks (cdr pkpr)))
                           (if (not (verify-sorted-po raw (fx+ poff (fx* n 24)) 0 n pks nil 0))
                             (res/Err (vc/VecBadSegment))
                             (bind (tok tcnt tomb)
-                                  (decode-tomb-bytes raw (admvheader-tomb-off hdr) 0
-                                                     (fxshr (fx+ n 7) 3) n 0 (map))
+                                  (decode-tomb-bytes raw (admvheader-tomb-off hdr) 0 (fxshr (fx+ n 7) 3) n 0 (map))
                               (if (or (not tok) (not (fx= (fx- n tcnt) (admvheader-n-live hdr))))
                                 (res/Err (vc/VecBadSegment))
-                                (let ((h (assemble-hnsw hdr (car vpr) (cdr vpr) lvls uoff graph))
-                                      (p2o (build-pk-ord-map pks tomb 0 n (map))))
-                                  (res/Ok (make-admvindex (admvheader-tid hdr) (admvheader-col-id hdr)
-                                                          (admvheader-metric hdr) (admvheader-dim hdr)
-                                                          (admvheader-m-param hdr) (admvheader-ef-con hdr)
-                                                          (admvheader-max-level hdr) (admvheader-entry-point hdr)
-                                                          lvls (admvheader-total-upper hdr) (imax n 1)
-                                                          (admvheader-prng-state hdr)
-                                                          h pks toks p2o tomb (admvheader-n-live hdr)
-                                                          (empty-delta)))))))))))))))))))))
+                                (res/Ok (idx-from-hnsw (admvheader-tid hdr) (admvheader-col-id hdr)
+                                          (admvheader-metric hdr) (admvheader-dim hdr)
+                                          (assemble-hnsw hdr (car vpr) (cdr vpr) lvls uoff graph)
+                                          pks toks (build-pk-ord-map pks tomb 0 n (map))
+                                          tomb (admvheader-n-live hdr))))))))))))))))))))
+
+  ;; Reopen an `AdmvIndex` directly from CRC32C-verified, SIMD+CSR-certified zero-copy `ADMH` v1 bytes.
+  ;; Falls back to `admv-decode-eager` for standalone snapshots exceeding the 64 MiB view cap.
+  (def admv-decode ((raw str)) -> (res/Result AdmvIndex vc/VecErr)
+    (if (fx> (len raw) 67108864)
+      (admv-decode-eager raw)
+      (match (vsv/admh-open-view-ext (ext-bytes-from-str raw) nil t "")
+        ((res/Err _) (res/Err (vc/VecBadSegment)))
+        ((res/Ok vw)
+         (let* ((hdr (vsv/vectorsegview-hdr vw))
+                (m (code->metric (vsv/vsegheader-metric-code hdr)))
+                (n (vsv/vsegheader-n-nodes hdr))
+                (dim (vsv/vsegheader-dim hdr))
+                (mp (vsv/vsegheader-m-param hdr))
+                (ef (vsv/vsegheader-ef-con hdr)))
+           (if (null m)
+             (res/Err (vc/VecBadSegment))
+             (let ((h0 (dv/hnsw-new (metric->dv m) dim mp ef))
+                   (tb (fxshr (fx+ n 7) 3)))
+               (res/Ok (make-admvindex (vsv/vsegheader-tid hdr) (vsv/vsegheader-col-id hdr) m dim mp ef
+                                       (vsv/vsegheader-max-level hdr) (vsv/vsegheader-entry-point hdr)
+                                       (i32-vec-make 0 0) (vsv/vsegheader-total-upper hdr) (imax n 1)
+                                       (vsv/vsegheader-prng-state hdr) h0
+                                       (vec-make 0 0) (vec-make 0 (vc/make-vectoken 0 0))
+                                       (map) (map) (vsv/vsegheader-n-live hdr) (empty-delta)
+                                       vw (u8-vec-make tb 0) 0)))))))))
 
   ;; Build token map from `(pks, toks)` skipping tombstoned ordinals (tail-rec).
   (def- build-tok-map ((pks (vec i64)) (toks (vec vc/VecToken)) (tomb (map i64 bool))
@@ -1396,7 +1386,7 @@
   ;; Decode an `ADMH` v1 snapshot directly into a `VecShard` + per-PK token map (for `VecSidecar` reopen).
   (def admv-decode-to-shard ((raw str) (sid i64))
       -> (res/Result (pair vc/VecShard (map i64 vc/VecToken)) vc/VecErr)
-    (match (admv-decode raw)
+    (match (admv-decode-eager raw)
       ((res/Err e) (res/Err e))
       ((res/Ok idx)
        (let* ((pks (admvindex-pks idx))

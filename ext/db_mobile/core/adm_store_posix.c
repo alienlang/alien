@@ -3183,14 +3183,17 @@ AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
         h->poisoned = true;
         return errno_to_write_status(werr);
     }
-    int tr_rc = 0;
-    do {
-        tr_rc = ftruncate(fd, (off_t)ADM_ADMN_SLOT_BYTES);
-    } while (tr_rc < 0 && errno == EINTR);
-    if (tr_rc < 0) {
-        int terr = errno;
-        h->poisoned = true;
-        return errno_to_write_status(terr);
+    struct stat mst;
+    if (fstat(fd, &mst) != 0 || (uint64_t)mst.st_size != ADM_ADMN_SLOT_BYTES) {
+        int tr_rc = 0;
+        do {
+            tr_rc = ftruncate(fd, (off_t)ADM_ADMN_SLOT_BYTES);
+        } while (tr_rc < 0 && errno == EINTR);
+        if (tr_rc < 0) {
+            int terr = errno;
+            h->poisoned = true;
+            return errno_to_write_status(terr);
+        }
     }
     if (h->dur_mode != ADM_DUR_MODE_NONE) {
         if (flush_file_fd(h->store, fd, fname, NULL) < 0) {
