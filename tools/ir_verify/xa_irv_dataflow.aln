@@ -1932,7 +1932,7 @@
 ;; scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
 (def xav-fx-slot-skip-p ((ins list) (tr i64)) -> bool
   (case (car ins)
-    ((1 2 4 14 15 16 38 40 42 44 56 120 135 143 148 163 187 245 246 247 261)
+    ((1 2 4 14 15 16 38 40 42 44 56 120 135 143 148 163 187 245 246 247 261 288)
      (let ((d (nth 1 ins)))
        (and (numberp d) (not (fx= d tr)) (not (fx= d 4)) (not (fx= d 5)))))
     (else nil)))

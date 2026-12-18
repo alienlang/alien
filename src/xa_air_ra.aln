@@ -2600,7 +2600,7 @@
         (t (xa-air-opt-lv-i32t-scan (cdr ops) msc sc-imm sc-idx uc iv-ids muls))))))
 
 ;; Strength-reduce `vx * k` (mod 2^32) for small constant `k` into `v.xor`/`v.add`/`v.sub`/`v.shl`, or nil for `v.mul`.
-(def xa-air-opt-lv-i32t-mul-k (vx (k i64) (w i64) vty ms fx)
+(def- xa-air-opt-lv-i32t-mul-k (vx (k i64) (w i64) vty ms fx)
   (let ((p2 (if (fx>= w 8) (xa-air-opt-lv-i32-p2 k 0) -1))
         (p2m (if (fx>= w 8) (xa-air-opt-lv-i32-p2 (- k 1) 0) -1))
         (p2p (if (fx>= w 8) (xa-air-opt-lv-i32-p2 (+ k 1) 0) -1)))
