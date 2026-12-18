@@ -14,6 +14,7 @@
     emit-splat emit-extract emit-insert emit-hadd const-icmp-val)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_buf :as buf)
 
@@ -42,155 +43,93 @@
            (b3 (buf/buf-emit b2 (enc/enc-vcmhi-4s v0 vc-span v0))))
       (buf/buf-emit b3 (enc/enc-vand-16b dst ra v0))))
 
+  ;; Emit hazard-free NEON vector compare+blend (`sel-a = t`: `cmp ? ra : rb`; `nil`: `cmp ? rb : ra`).
+  (def- emit-vcmp-sel ((b buf/A64Buf) (ty ir/Ty) (ge-p bool) (swap-cmp bool) (sel-a bool)
+                       (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((v0 (R-SCR-V0))
+           (c1 (if swap-cmp rb ra))
+           (c2 (if swap-cmp ra rb))
+           (vt (if sel-a ra rb))
+           (vf (if sel-a rb ra))
+           (mk-cmp
+             (lambda ((d i64)) -> i64
+               (cond
+                 ((equal ty (ir/TF32x4))
+                  (if ge-p (enc/enc-vfcmge-4s d c1 c2) (enc/enc-vfcmgt-4s d c1 c2)))
+                 (ge-p (enc/enc-vfcmge-2d d c1 c2))
+                 (t (enc/enc-vfcmgt-2d d c1 c2))))))
+      (cond
+        ((and (not (fx= dst ra)) (not (fx= dst rb)))
+         (buf/buf-emit (buf/buf-emit b (funcall mk-cmp dst)) (enc/enc-vbsl-16b dst vt vf)))
+        ((and (fx= dst vf) (not (fx= dst vt)))
+         (buf/buf-emit (buf/buf-emit b (funcall mk-cmp v0)) (enc/enc-vbit-16b dst vt v0)))
+        ((and (fx= dst vt) (not (fx= dst vf)))
+         (buf/buf-emit (buf/buf-emit b (funcall mk-cmp v0)) (enc/enc-vbif-16b dst vf v0)))
+        (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (funcall mk-cmp v0)) (enc/enc-vbsl-16b v0 vt vf))
+                         (enc/enc-vorr-16b dst v0 v0))))))
+
   ;; Emit float binary op `op` (`ra`, `rb` -> `dst`). Hazard-free even if `dst == ra` or `dst == rb`.
   (def emit-fbin ((b buf/A64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
-    (let ((v0 (R-SCR-V0)))
-      (match op
-        ((ir/FAdd)
-         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fadd-s dst ra rb)) ((ir/TF64) (enc/enc-fadd-d dst ra rb))
-                                   ((ir/TF32x4) (enc/enc-vfadd-4s dst ra rb)) (_ (enc/enc-vfadd-2d dst ra rb)))))
-        ((ir/FSub)
-         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fsub-s dst ra rb)) ((ir/TF64) (enc/enc-fsub-d dst ra rb))
-                                   ((ir/TF32x4) (enc/enc-vfsub-4s dst ra rb)) (_ (enc/enc-vfsub-2d dst ra rb)))))
-        ((ir/FMul)
-         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fmul-s dst ra rb)) ((ir/TF64) (enc/enc-fmul-d dst ra rb))
-                                   ((ir/TF32x4) (enc/enc-vfmul-4s dst ra rb)) (_ (enc/enc-vfmul-2d dst ra rb)))))
-        ((ir/FDiv)
-         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fdiv-s dst ra rb)) ((ir/TF64) (enc/enc-fdiv-d dst ra rb))
-                                   ((ir/TF32x4) (enc/enc-vfdiv-4s dst ra rb)) (_ (enc/enc-vfdiv-2d dst ra rb)))))
-        ;; `pmin(a, b) = (b < a) ? b : a` (NaN-exact, never `fmin`!)
-        ((ir/FPmin)
-         (match ty
-           ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s rb ra)) (enc/enc-fcsel-s dst rb ra (enc/CC-MI))))
-           ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d rb ra)) (enc/enc-fcsel-d dst rb ra (enc/CC-MI))))
-           ((ir/TF32x4)
-            (cond
-              ((and (not (fx= dst ra)) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s dst ra rb)) (enc/enc-vbsl-16b dst rb ra)))
-              ((and (fx= dst ra) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 ra rb)) (enc/enc-vbit-16b dst rb v0)))
-              ((and (fx= dst rb) (not (fx= dst ra)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 ra rb)) (enc/enc-vbif-16b dst ra v0)))
-              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 ra rb)) (enc/enc-vbsl-16b v0 rb ra))
-                               (enc/enc-vorr-16b dst v0 v0)))))
-           (_
-            (cond
-              ((and (not (fx= dst ra)) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d dst ra rb)) (enc/enc-vbsl-16b dst rb ra)))
-              ((and (fx= dst ra) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 ra rb)) (enc/enc-vbit-16b dst rb v0)))
-              ((and (fx= dst rb) (not (fx= dst ra)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 ra rb)) (enc/enc-vbif-16b dst ra v0)))
-              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 ra rb)) (enc/enc-vbsl-16b v0 rb ra))
-                               (enc/enc-vorr-16b dst v0 v0)))))))
-        ;; `pmax(a, b) = (a < b) ? b : a` (NaN-exact, never `fmax`!)
-        ((ir/FPmax)
-         (match ty
-           ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s ra rb)) (enc/enc-fcsel-s dst rb ra (enc/CC-MI))))
-           ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d ra rb)) (enc/enc-fcsel-d dst rb ra (enc/CC-MI))))
-           ((ir/TF32x4)
-            (cond
-              ((and (not (fx= dst ra)) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s dst rb ra)) (enc/enc-vbsl-16b dst rb ra)))
-              ((and (fx= dst ra) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 rb ra)) (enc/enc-vbit-16b dst rb v0)))
-              ((and (fx= dst rb) (not (fx= dst ra)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 rb ra)) (enc/enc-vbif-16b dst ra v0)))
-              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 rb ra)) (enc/enc-vbsl-16b v0 rb ra))
-                               (enc/enc-vorr-16b dst v0 v0)))))
-           (_
-            (cond
-              ((and (not (fx= dst ra)) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d dst rb ra)) (enc/enc-vbsl-16b dst rb ra)))
-              ((and (fx= dst ra) (not (fx= dst rb)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 rb ra)) (enc/enc-vbit-16b dst rb v0)))
-              ((and (fx= dst rb) (not (fx= dst ra)))
-               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 rb ra)) (enc/enc-vbif-16b dst ra v0)))
-              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 rb ra)) (enc/enc-vbsl-16b v0 rb ra))
-                               (enc/enc-vorr-16b dst v0 v0))))))))))
+    (match op
+      ((ir/FAdd)
+       (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fadd-s dst ra rb)) ((ir/TF64) (enc/enc-fadd-d dst ra rb))
+                                 ((ir/TF32x4) (enc/enc-vfadd-4s dst ra rb)) (_ (enc/enc-vfadd-2d dst ra rb)))))
+      ((ir/FSub)
+       (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fsub-s dst ra rb)) ((ir/TF64) (enc/enc-fsub-d dst ra rb))
+                                 ((ir/TF32x4) (enc/enc-vfsub-4s dst ra rb)) (_ (enc/enc-vfsub-2d dst ra rb)))))
+      ((ir/FMul)
+       (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fmul-s dst ra rb)) ((ir/TF64) (enc/enc-fmul-d dst ra rb))
+                                 ((ir/TF32x4) (enc/enc-vfmul-4s dst ra rb)) (_ (enc/enc-vfmul-2d dst ra rb)))))
+      ((ir/FDiv)
+       (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fdiv-s dst ra rb)) ((ir/TF64) (enc/enc-fdiv-d dst ra rb))
+                                 ((ir/TF32x4) (enc/enc-vfdiv-4s dst ra rb)) (_ (enc/enc-vfdiv-2d dst ra rb)))))
+      ;; `pmin(a, b) = (b < a) ? b : a` (NaN-exact, never `fmin`!)
+      ((ir/FPmin)
+       (match ty
+         ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s rb ra)) (enc/enc-fcsel-s dst rb ra (enc/CC-MI))))
+         ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d rb ra)) (enc/enc-fcsel-d dst rb ra (enc/CC-MI))))
+         (_ (emit-vcmp-sel b ty nil nil nil dst ra rb))))
+      ;; `pmax(a, b) = (a < b) ? b : a` (NaN-exact, never `fmax`!)
+      ((ir/FPmax)
+       (match ty
+         ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s ra rb)) (enc/enc-fcsel-s dst rb ra (enc/CC-MI))))
+         ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d ra rb)) (enc/enc-fcsel-d dst rb ra (enc/CC-MI))))
+         (_ (emit-vcmp-sel b ty nil t nil dst ra rb))))))
 
   ;; Emit exact 0-ULP fused `pmax(denan(ra, rb), rb)` = `(ra >= rb) ? ra : rb` for finite non-NaN `rb` (2 insns!).
-  ;; Bit-exact across all IEEE 754 values including `-0.0` (`-0.0 >= +0.0` is true) and `NaN` (`NaN >= rb` is false).
   (def emit-pmax-denan ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
-    (let ((v0 (R-SCR-V0)))
-      (match ty
-        ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s ra rb)) (enc/enc-fcsel-s dst ra rb (enc/CC-GE))))
-        ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d ra rb)) (enc/enc-fcsel-d dst ra rb (enc/CC-GE))))
-        ((ir/TF32x4)
-         (cond
-           ((and (not (fx= dst ra)) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s dst ra rb)) (enc/enc-vbsl-16b dst ra rb)))
-           ((and (fx= dst ra) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s v0 ra rb)) (enc/enc-vbif-16b dst rb v0)))
-           ((and (fx= dst rb) (not (fx= dst ra)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s v0 ra rb)) (enc/enc-vbit-16b dst ra v0)))
-           (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s v0 ra rb)) (enc/enc-vbsl-16b v0 ra rb))
-                            (enc/enc-vorr-16b dst v0 v0)))))
-        (_
-         (cond
-           ((and (not (fx= dst ra)) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d dst ra rb)) (enc/enc-vbsl-16b dst ra rb)))
-           ((and (fx= dst ra) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d v0 ra rb)) (enc/enc-vbif-16b dst rb v0)))
-           ((and (fx= dst rb) (not (fx= dst ra)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d v0 ra rb)) (enc/enc-vbit-16b dst ra v0)))
-           (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d v0 ra rb)) (enc/enc-vbsl-16b v0 ra rb))
-                            (enc/enc-vorr-16b dst v0 v0))))))))
+    (match ty
+      ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s ra rb)) (enc/enc-fcsel-s dst ra rb (enc/CC-GE))))
+      ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d ra rb)) (enc/enc-fcsel-d dst ra rb (enc/CC-GE))))
+      (_ (emit-vcmp-sel b ty t nil t dst ra rb))))
 
   ;; Emit exact 0-ULP fused `pmin(denan(ra, rb), rb)` = `(rb >= ra) ? ra : rb` for finite non-NaN `rb` (2 insns!).
   (def emit-pmin-denan ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
-    (let ((v0 (R-SCR-V0)))
-      (match ty
-        ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s rb ra)) (enc/enc-fcsel-s dst ra rb (enc/CC-GE))))
-        ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d rb ra)) (enc/enc-fcsel-d dst ra rb (enc/CC-GE))))
-        ((ir/TF32x4)
-         (cond
-           ((and (not (fx= dst ra)) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s dst rb ra)) (enc/enc-vbsl-16b dst ra rb)))
-           ((and (fx= dst ra) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s v0 rb ra)) (enc/enc-vbif-16b dst rb v0)))
-           ((and (fx= dst rb) (not (fx= dst ra)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s v0 rb ra)) (enc/enc-vbit-16b dst ra v0)))
-           (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-4s v0 rb ra)) (enc/enc-vbsl-16b v0 ra rb))
-                            (enc/enc-vorr-16b dst v0 v0)))))
-        (_
-         (cond
-           ((and (not (fx= dst ra)) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d dst rb ra)) (enc/enc-vbsl-16b dst ra rb)))
-           ((and (fx= dst ra) (not (fx= dst rb)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d v0 rb ra)) (enc/enc-vbif-16b dst rb v0)))
-           ((and (fx= dst rb) (not (fx= dst ra)))
-            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d v0 rb ra)) (enc/enc-vbit-16b dst ra v0)))
-           (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmge-2d v0 rb ra)) (enc/enc-vbsl-16b v0 ra rb))
-                            (enc/enc-vorr-16b dst v0 v0))))))))
+    (match ty
+      ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s rb ra)) (enc/enc-fcsel-s dst ra rb (enc/CC-GE))))
+      ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d rb ra)) (enc/enc-fcsel-d dst ra rb (enc/CC-GE))))
+      (_ (emit-vcmp-sel b ty t t t dst ra rb))))
+
+  ;; Shared hardware single-rounding FMA (`sub-p=nil`: `rc + ra*rb`) / FMSUB (`sub-p=t`: `rc - ra*rb`).
+  (def- emit-fma-core ((b buf/A64Buf) (ty ir/Ty) (sub-p bool) (dst i64) (ra i64) (rb i64) (rc i64)) -> buf/A64Buf
+    (let ((vop (lambda ((d i64)) -> i64 (if sub-p (enc/enc-vfmls-4s d ra rb) (enc/enc-vfmla-4s d ra rb)))))
+      (cond
+        ((equal ty (ir/TF32))
+         (buf/buf-emit b (if sub-p (enc/enc-fmsub-s dst ra rb rc) (enc/enc-fmadd-s dst ra rb rc))))
+        ((and (fx= rc dst) (not (fx= ra dst)) (not (fx= rb dst))) (buf/buf-emit b (funcall vop dst)))
+        ((and (not (fx= ra dst)) (not (fx= rb dst)))
+         (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b dst rc rc)) (funcall vop dst)))
+        (t (let ((v0 (R-SCR-V0)))
+             (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rc rc)) (funcall vop v0))
+                           (enc/enc-vorr-16b dst v0 v0)))))))
 
   ;; Emit hardware single-rounding FMA `ra * rb + rc -> dst` (`TF32` or `TF32x4`). Hazard-free for all register aliases!
   (def emit-fma ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> buf/A64Buf
-    (cond
-      ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmadd-s dst ra rb rc)))
-      ((and (fx= rc dst) (not (fx= ra dst)) (not (fx= rb dst)))
-       (buf/buf-emit b (enc/enc-vfmla-4s dst ra rb)))
-      ((and (not (fx= ra dst)) (not (fx= rb dst)))
-       (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b dst rc rc)) (enc/enc-vfmla-4s dst ra rb)))
-      (t
-       (let ((v0 (R-SCR-V0)))
-         (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rc rc))
-                                     (enc/enc-vfmla-4s v0 ra rb))
-                       (enc/enc-vorr-16b dst v0 v0))))))
+    (emit-fma-core b ty nil dst ra rb rc))
 
   ;; Emit hardware single-rounding negated FMA `rc - ra * rb -> dst` (`fmsub.s` / `vfmls.4s`). Hazard-free!
   (def emit-fmsub ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> buf/A64Buf
-    (cond
-      ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmsub-s dst ra rb rc)))
-      ((and (fx= rc dst) (not (fx= ra dst)) (not (fx= rb dst)))
-       (buf/buf-emit b (enc/enc-vfmls-4s dst ra rb)))
-      ((and (not (fx= ra dst)) (not (fx= rb dst)))
-       (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b dst rc rc)) (enc/enc-vfmls-4s dst ra rb)))
-      (t
-       (let ((v0 (R-SCR-V0)))
-         (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rc rc))
-                                     (enc/enc-vfmls-4s v0 ra rb))
-                       (enc/enc-vorr-16b dst v0 v0))))))
+    (emit-fma-core b ty t dst ra rb rc))
 
   ;; Emit float unary op `op` (`ra` -> `dst`). Uses only `v28..v30` and `x8` as scratch.
   (def emit-fun ((b buf/A64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
@@ -394,42 +333,7 @@
            (buf/buf-emit b4 (enc/enc-csel 0 dst g1 g0 (enc/CC-GT))))))))
 
   ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
-  (def const-icmp-val ((e ir/Expr)) -> i64
-    (match e
-      ((ir/XICmp op ty (ir/XInt _ a) (ir/XInt _ b))
-        (if (and (or (equal ty (ir/TI32)) (equal ty (ir/TI64))) (fixnump a) (fixnump b))
-          (let ((ua (if (equal ty (ir/TI32)) (fxand a 4294967295) a))
-                (ub (if (equal ty (ir/TI32)) (fxand b 4294967295) b))
-                (sa
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand a 4294967295) 2147483648))
-                     (fx- (fxand a 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand a 4294967295))
-                    (t a)))
-                (sb
-                  (cond
-                    ((and (equal ty (ir/TI32)) (fx>= (fxand b 4294967295) 2147483648))
-                     (fx- (fxand b 4294967295) 4294967296))
-                    ((equal ty (ir/TI32)) (fxand b 4294967295))
-                    (t b))))
-            (if (match op
-                  ((ir/IEqI) (fx= ua ub))
-                  ((ir/ILtS) (fx< sa sb))
-                  ((ir/ILeS) (fx<= sa sb))
-                  ((ir/ILtU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx< ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx< a b))))
-                  ((ir/ILeU)
-                    (cond
-                      ((equal ty (ir/TI32)) (fx<= ua ub))
-                      ((fx< (fxxor a b) 0) (fx>= a 0))
-                      (t (fx<= a b)))))
-              1
-              0))
-          -1))
-      (_ -1)))
+  (def const-icmp-val ((e ir/Expr)) -> i64 (es/const-icmp-val e))
 
   ;; Emit integer comparison `op` on `ra` and `rb` -> `w[dst]`.
   (def emit-icmp ((b buf/A64Buf) (op ir/ICmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf

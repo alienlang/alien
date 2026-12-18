@@ -19,6 +19,7 @@
   (import audio_rt.xfade :as xf)
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.emit_common :as ec)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.emit_c11_rt :as rt)
 
   ;; Format a signed 32-bit integer safely as a C11 int32_t literal (avoiding -2147483648 negation warnings).
@@ -63,12 +64,6 @@
       ((ir/TI32x4) "i32x4") ((ir/TI16x8) "i16x8") ((ir/TMask4) "m4")
       ((ir/TMask2) "m2") ((ir/TMask8) "m8")))
 
-  ;; Byte offset of slab region `rn` in `p`'s layout.
-  (def- slab-off ((p sc/Program) (rn str)) -> i64
-    (if-some (pl (lay/layout-find (sc/program-layout p) rn))
-      (lay/placed-offset pl)
-      0))
-
   ;; Find the 0-based index of delay line `rn` in `(program-delays p)`, or -1.
   (def- delay-idx ((ds (list sc/DelaySpec)) (rn str) (i i64)) -> i64
     (cond ((null ds) -1) ((equal (sc/delayspec-region (car ds)) rn) i) (t (delay-idx (cdr ds) rn (fx+ i 1)))))
@@ -106,7 +101,7 @@
             ((ir/TI32x4) (cat "adsp_ldc_i32x4(" cn ", " ix ")"))
             ((ir/TI16x8) (cat "adsp_ldc_i16x8(" cn ", " ix ")"))
             (_ "0")))
-        (let ((off (str (slab-off p rn))))
+        (let ((off (str (es/slab-off-or0 p rn))))
           (match ty
             ((ir/TF32) (cat "adsp_rd_f32(slab, " off "u + (size_t)(uint32_t)(" ix ") * 4u)"))
             ((ir/TF64) (cat "adsp_rd_f64(slab, " off "u + (size_t)(uint32_t)(" ix ") * 8u)"))
@@ -269,18 +264,18 @@
        (let* ((di (delay-idx (sc/program-delays p) ln 0))
               (r (ir/kernel-find-region (sc/program-kernel p) ln))
               (cap (if (null r) 1 (ir/region-count r))))
-         (cat "adsp_delay_rd(slab, " (str (slab-off p ln)) "u, " (str cap) ", dcur_" (str di) ", dwr_" (str di)
+         (cat "adsp_delay_rd(slab, " (str (es/slab-off-or0 p ln)) "u, " (str cap) ", dcur_" (str di) ", dwr_" (str di)
               ", " (emit-expr p si d) ")")))
       ((ir/XBlockIn pt j)
        (let* ((rns (blk-bufs-of (sc/program-block-bufs p) si))
               (rn (nth pt rns)))
-         (cat "adsp_rd_f32(slab, " (str (slab-off p rn)) "u + (size_t)(uint32_t)(" (emit-iexpr j) ") * 4u)")))))
+         (cat "adsp_rd_f32(slab, " (str (es/slab-off-or0 p rn)) "u + (size_t)(uint32_t)(" (emit-iexpr j) ") * 4u)")))))
 
   ;; Emit a store statement into a slab region.
   (def- emit-store ((p sc/Program) (si i64) (ty ir/Ty) (rn str) (idx ir/IExpr) (v ir/Expr) (ind str)) -> str
     (let* ((r (ir/kernel-find-region (sc/program-kernel p) rn))
            (el (if (null r) (ir/EF32) (ir/region-elem r)))
-           (off (str (slab-off p rn)))
+           (off (str (es/slab-off-or0 p rn)))
            (ix (emit-iexpr idx))
            (sv (emit-expr p si v)))
       (match ty
@@ -325,42 +320,8 @@
       ((ir/SOut pt e) (cat ind "*out_p" (str pt) " = " (emit-expr p si e) ";\n"))
       ((ir/SDelayWrite ln v)
        (let ((di (delay-idx (sc/program-delays p) ln 0)))
-         (cat ind "{ float _dw = " (emit-expr p si v) "; adsp_wr_f32(slab, " (str (slab-off p ln))
+         (cat ind "{ float _dw = " (emit-expr p si v) "; adsp_wr_f32(slab, " (str (es/slab-off-or0 p ln))
               "u + (size_t)(uint32_t)dcur_" (str di) " * 4u, _dw); dwr_" (str di) " = 1; }\n")))))
-
-  ;; Collect delay line names referenced inside `ss` (to emit cursor locals only where used).
-  (def- used-delays-stmts ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
-    (if (null ss) acc
-      (used-delays-stmts (cdr ss)
-        (match (car ss)
-          ((ir/SDelayWrite ln e) (used-delays-expr e (if (null (member ln acc)) (cons ln acc) acc)))
-          ((ir/SLet _ _ e) (used-delays-expr e acc))
-          ((ir/SSet _ e) (used-delays-expr e acc))
-          ((ir/SStore _ _ _ e) (used-delays-expr e acc))
-          ((ir/SOut _ e) (used-delays-expr e acc))
-          ((ir/SIf c th el) (used-delays-stmts el (used-delays-stmts th (used-delays-expr c acc))))
-          ((ir/SFor _ _ b) (used-delays-stmts b acc))
-          ((ir/SLoopExit _ _ ex b) (used-delays-stmts b (used-delays-expr ex acc)))))))
-
-  ;; Collect delay line names referenced inside `e`.
-  (def- used-delays-expr ((e ir/Expr) (acc (list str))) -> (list str)
-    (match e
-      ((ir/XDelayRead ln d) (used-delays-expr d (if (null (member ln acc)) (cons ln acc) acc)))
-      ((ir/XFBin _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XFUn _ _ a) (used-delays-expr a acc))
-      ((ir/XFma _ a b c) (used-delays-expr c (used-delays-expr b (used-delays-expr a acc))))
-      ((ir/XFCmp _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XIBin _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XIUn _ _ a) (used-delays-expr a acc))
-      ((ir/XICmp _ _ a b) (used-delays-expr b (used-delays-expr a acc)))
-      ((ir/XSelect _ m a b) (used-delays-expr b (used-delays-expr a (used-delays-expr m acc))))
-      ((ir/XGuard _ a r) (used-delays-expr r (used-delays-expr a acc)))
-      ((ir/XCvt _ _ _ a) (used-delays-expr a acc))
-      ((ir/XSplat _ a) (used-delays-expr a acc))
-      ((ir/XExtract _ _ a) (used-delays-expr a acc))
-      ((ir/XInsert _ _ a v) (used-delays-expr v (used-delays-expr a acc)))
-      ((ir/XHadd _ a) (used-delays-expr a acc))
-      (_ acc)))
 
   ;; Emit delay cursor & write-flag declarations at the top of a step function (cursor masked at load per §6.2).
   (def- emit-delay-locals ((p sc/Program) (lns (list str)) (promo bool) (acc str)) -> str
@@ -369,7 +330,7 @@
              (di (delay-idx (sc/program-delays p) ln 0))
              (r (ir/kernel-find-region (sc/program-kernel p) ln))
              (cap (if (null r) 1 (ir/region-count r)))
-             (soff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
+             (soff (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
         (emit-delay-locals p (cdr lns) promo
           (if promo
             (cat acc "  int dwr_" (str di) " = 0; (void)dcur_" (str di) "; (void)dwr_" (str di) ";\n")
@@ -393,7 +354,7 @@
     (cond
       ((null (sc/program-delays p)) nil)
       ((null sts) t)
-      ((and (not (null (sc/step-xf-bank p si))) (not (null (used-delays-stmts (ir/step-body (car sts)) nil)))) nil)
+      ((and (not (null (sc/step-xf-bank p si))) (not (null (es/used-delays-stmts (ir/step-body (car sts)) nil)))) nil)
       (t (c11-promo-delays-p p (cdr sts) (fx+ si 1)))))
 
   ;; Emit parameter declarations for frame step inputs `in_p0..` and outputs `out_p0..`.
@@ -454,7 +415,7 @@
            (hs (append hs0 kpre))
            (has-h (not (null hs)))
            (has-k (not (null kpost)))
-           (udls (used-delays-stmts bd nil))
+           (udls (es/used-delays-stmts bd nil))
            (promo-d (and is-f (equal suf "") (null (sc/step-xf-bank p si))
                          (not (null udls)) (c11-promo-delays-p p (ir/kernel-steps (sc/program-kernel p)) 0)))
            (hdef (if has-h
@@ -545,12 +506,12 @@
         "#define ADSP_RING_MASK " (str (fx- cap 1)) "u\n"
         "#define ADSP_BUDGET_E " (str (ir/kernel-budget-e k)) "u\n"
         "#define ADSP_GROUP_G " (str (ir/kernel-group-g k)) "u\n"
-        "#define ADSP_OFF_RING " (str (slab-off p (sc/program-ring p))) "u\n"
-        "#define ADSP_OFF_EVSTAGE " (str (slab-off p (sc/program-event-stage p))) "u\n"
-        "#define ADSP_OFF_STATS " (str (slab-off p (sc/program-stats p))) "u\n"
-        "#define ADSP_OFF_SCHED " (str (slab-off p (sc/program-sched p))) "u\n"
-        (if (fx> (ir/kernel-chans-in k) 0) (cat "#define ADSP_OFF_IO_IN " (str (slab-off p (sc/program-io-in p))) "u\n") "")
-        (if (fx> (ir/kernel-chans-out k) 0) (cat "#define ADSP_OFF_IO_OUT " (str (slab-off p (sc/program-io-out p))) "u\n") "")
+        "#define ADSP_OFF_RING " (str (es/slab-off-or0 p (sc/program-ring p))) "u\n"
+        "#define ADSP_OFF_EVSTAGE " (str (es/slab-off-or0 p (sc/program-event-stage p))) "u\n"
+        "#define ADSP_OFF_STATS " (str (es/slab-off-or0 p (sc/program-stats p))) "u\n"
+        "#define ADSP_OFF_SCHED " (str (es/slab-off-or0 p (sc/program-sched p))) "u\n"
+        (if (fx> (ir/kernel-chans-in k) 0) (cat "#define ADSP_OFF_IO_IN " (str (es/slab-off-or0 p (sc/program-io-in p))) "u\n") "")
+        (if (fx> (ir/kernel-chans-out k) 0) (cat "#define ADSP_OFF_IO_OUT " (str (es/slab-off-or0 p (sc/program-io-out p))) "u\n") "")
         "\nADSP_FN int _adsp_i_check_slab(const void *slab) {\n"
         "  if (slab == NULL) return 0;\n"
         "  if (((uintptr_t)slab & (uintptr_t)(ADSP_SLAB_ALIGN - 1u)) != 0u) return 0;\n"
@@ -590,7 +551,7 @@
              (cnt (car rr))
              (rest (cdr rr))
              (eb (ir/elem-bytes el))
-             (off (fx+ (slab-off p rn) (fx* i eb)))
+             (off (fx+ (es/slab-off-or0 p rn) (fx* i eb)))
              (chunk
                (cond
                  ((fx>= cnt 3)
@@ -626,7 +587,7 @@
     (if (null ps) acc
       (let* ((pr (car ps))
              (eb (if (sc/paramspec-f32-p pr) 4 8))
-             (off (fx+ (slab-off p (sc/paramspec-region pr)) (fx* (sc/paramspec-index pr) eb)))
+             (off (fx+ (es/slab-off-or0 p (sc/paramspec-region pr)) (fx* (sc/paramspec-index pr) eb)))
              (wr (if (sc/paramspec-f32-p pr)
                    (cat "adsp_wr_f32(slab, " (str off) "u, (float)v);")
                    (cat "adsp_wr_f64(slab, " (str off) "u, v);"))))
@@ -650,11 +611,11 @@
       (let ((tb (car ts)))
         (if (null (sc/tablespec-defaults tb)) (emit-init-tables p (cdr ts) acc)
           (emit-init-tables p (cdr ts)
-            (cat acc (emit-table-def-writes (slab-off p (sc/tablespec-region tb)) (sc/tablespec-defaults tb) 0 "")
+            (cat acc (emit-table-def-writes (es/slab-off-or0 p (sc/tablespec-region tb)) (sc/tablespec-defaults tb) 0 "")
                  (if (fx> (sc/tablespec-mirror tb) 0)
                    (cat "  for (uint32_t _m = 0; _m < " (str (sc/tablespec-mirror tb)) "u; _m++) { adsp_wr_f32(b, "
-                        (str (slab-off p (sc/tablespec-region tb))) "u + (size_t)(" (str (sc/tablespec-length tb))
-                        "u + _m) * 4u, adsp_rd_f32(b, " (str (slab-off p (sc/tablespec-region tb)))
+                        (str (es/slab-off-or0 p (sc/tablespec-region tb))) "u + (size_t)(" (str (sc/tablespec-length tb))
+                        "u + _m) * 4u, adsp_rd_f32(b, " (str (es/slab-off-or0 p (sc/tablespec-region tb)))
                         "u + (size_t)_m * 4u)); __asm__ volatile(\"\" : \"+m\"(b[0])); }\n")
                    "")))))))
 
@@ -699,11 +660,11 @@
                  (k (sc/program-kernel p))
                  (si (sc/bank-xf-step-idx k bk))
                  (chans (ir/step-ins (nth si (ir/kernel-steps k))))
-                 (toff (str (slab-off p (sc/bankspec-target bk))))
+                 (toff (str (es/slab-off-or0 p (sc/bankspec-target bk))))
                  (sb (sc/bank-xf-target-state bk))
-                 (boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4))))
+                 (boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4))))
                  (warm (if (fx<= hw 0) ""
-                         (let ((hoff (str (slab-off p (sc/bank-xf-hist-region bk)))))
+                         (let ((hoff (str (es/slab-off-or0 p (sc/bank-xf-hist-region bk)))))
                            (cat "  uint32_t _hp = (uint32_t)adsp_rd_i32(slab, " boff "u) & " (str (fx- hw 1)) "u;\n"
                                 "  for (uint32_t _h = 0u; _h < " (str hw) "u; _h++) {\n"
                                 "    uint32_t _sl = (_hp + _h) & " (str (fx- hw 1)) "u;\n"
@@ -738,7 +699,7 @@
     (if (null bs) acc
       (let* ((b (car bs)) (id (str (sc/bankspec-id b))) (sz (str (sc/bankspec-size b)))
              (mb (c-f32 (sc/bankspec-mag-bound b))) (mg (c-f32 (sc/bankspec-margin b)))
-             (st-off (str (slab-off p (sc/bankspec-stage b))))
+             (st-off (str (es/slab-off-or0 p (sc/bankspec-stage b))))
              (biq-d (if (sc/bankspec-biquad-p b)
                       (cat "  for (uint32_t s = 0; s < " sz "u; s += 5u) {\n"
                            "    float a1 = (float)coeffs[s + 3u]; float a2 = (float)coeffs[s + 4u];\n"
@@ -772,7 +733,7 @@
              (ri (ec/find-reset-init (sc/program-resets p) rn)))
         (if (null r) (emit-bank-state-resets p ptr (cdr ns) acc)
           (let ((code (if (null ri)
-                        (cat "    adsp_zero_bytes(" ptr " + " (str (slab-off p rn)) "u, " (str (ir/region-bytes r)) "u);\n")
+                        (cat "    adsp_zero_bytes(" ptr " + " (str (es/slab-off-or0 p rn)) "u, " (str (ir/region-bytes r)) "u);\n")
                         (emit-reset-writes p ptr rn (ir/region-elem r) (sc/resetinit-values ri) 0 ""))))
             (emit-bank-state-resets p ptr (cdr ns) (cat acc code)))))))
 
@@ -793,8 +754,8 @@
   (def- emit-bank-set-cases ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
     (if (null bs) acc
       (let* ((bk (car bs)) (id (str (sc/bankspec-id bk))) (sz (str (sc/bankspec-size bk)))
-             (aoff (str (slab-off p (sc/bankspec-active bk))))
-             (boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
+             (aoff (str (es/slab-off-or0 p (sc/bankspec-active bk))))
+             (boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
         (emit-bank-set-cases p (cdr bs) sbase
           (cat acc "  case " id "u: {\n"
                "    if (n != " sz "u) return -2;\n"
@@ -818,11 +779,11 @@
   (def- emit-bank-grp-cases ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
     (if (null bs) acc
       (let* ((bk (car bs)) (id (str (sc/bankspec-id bk))) (sz (str (sc/bankspec-size bk)))
-             (aoff (str (slab-off p (sc/bankspec-active bk))))
-             (toff (str (slab-off p (sc/bankspec-target bk))))
-             (poff (str (slab-off p (sc/bankspec-pending bk))))
-             (soff (str (slab-off p (sc/bankspec-stage bk))))
-             (boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
+             (aoff (str (es/slab-off-or0 p (sc/bankspec-active bk))))
+             (toff (str (es/slab-off-or0 p (sc/bankspec-target bk))))
+             (poff (str (es/slab-off-or0 p (sc/bankspec-pending bk))))
+             (soff (str (es/slab-off-or0 p (sc/bankspec-stage bk))))
+             (boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
         (emit-bank-grp-cases p (cdr bs) sbase
           (cat acc "  case " id "u: {\n"
                "    int32_t fading = adsp_rd_i32(slab, " boff "u + 4u);\n"
@@ -852,7 +813,7 @@
   (def- emit-init-banks ((p sc/Program) (bs (list sc/BankSpec)) (acc str)) -> str
     (if (null bs) acc
       (let* ((bk (car bs)) (id (str (sc/bankspec-id bk)))
-             (aoff (str (slab-off p (sc/bankspec-active bk)))))
+             (aoff (str (es/slab-off-or0 p (sc/bankspec-active bk)))))
         (emit-init-banks p (cdr bs) (cat acc (emit-bank-def-writes id aoff (sc/bankspec-defaults bk) 0 ""))))))
 
   ;; Emit default coefficients for one bank in `init`.
@@ -1085,11 +1046,11 @@
              (let* ((ch (ir/step-outs st))
                     (fl (sc/bankspec-fade-len bk))
                     (hw (sc/bankspec-warm-hist bk))
-                    (boff (str (fx+ (slab-off p (sc/program-sched p))
+                    (boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p))
                                     (fx* (fx+ (bank-sched-base p) (fx* 4 (sc/bankspec-id bk))) 4))))
                     (hist-code
                       (if (fx<= hw 0) ""
-                        (let ((hoff (str (slab-off p (sc/bank-xf-hist-region bk)))))
+                        (let ((hoff (str (es/slab-off-or0 p (sc/bank-xf-hist-region bk)))))
                           (cat "      { uint32_t _hp = (uint32_t)adsp_rd_i32(slab, " boff "u) & " (str (fx- hw 1)) "u;\n"
                                (emit-hist-wr si hoff hw 0 ch "")
                                "        adsp_wr_i32(slab, " boff "u, (int32_t)((_hp + 1u) & " (str (fx- hw 1)) "u)); }\n")))))
@@ -1114,7 +1075,7 @@
                     (has-h (or (not (null (car pl))) (not (null (car (cdr pl))))))
                     (harg (if has-h (cat ", &_h_" (str si)) ""))
                     (bd (car (cdr (cdr pl))))
-                    (udls (used-delays-stmts bd nil))
+                    (udls (es/used-delays-stmts bd nil))
                     (promo-d (and (not (null udls)) (c11-promo-delays-p p (ir/kernel-steps (sc/program-kernel p)) 0)))
                     (darg (if promo-d (emit-dcur-args p udls "") "")))
                (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1)
@@ -1123,20 +1084,12 @@
                       (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n")))))
           (_ (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1) acc))))))
 
-  ;; True when output wire `w` is statically guaranteed non-NaN (can skip redundant `adsp_canon32`).
-  (def- c11-wire-nonnan-p ((p sc/Program) (w sc/Wire)) -> bool
-    (match w
-      ((sc/WireOut si pt)
-       (and (null (sc/step-xf-bank p si))
-            (opt/step-out-nonnan-p (nth si (ir/kernel-steps (sc/program-kernel p))) pt)))
-      (_ nil)))
-
   ;; Emit canonicalized output writes to `_adsp_io_out` for `out-wires` (skipping redundant `adsp_canon32`).
   (def- emit-out-writes ((p sc/Program) (ows (list sc/Wire)) (ch i64) (acc str)) -> str
     (if (null ows) acc
       (let* ((w (car ows))
              (val (emit-wire-val w))
-             (out-e (if (c11-wire-nonnan-p p w) val (cat "adsp_canon32(" val ")"))))
+             (out-e (if (es/wire-nonnan-p p w) val (cat "adsp_canon32(" val ")"))))
         (emit-out-writes p (cdr ows) (fx+ ch 1)
           (cat acc "      adsp_wr_f32(slab, (size_t)ADSP_OFF_IO_OUT + ((size_t)" (str ch)
                "u * (size_t)ADSP_MAX_FRAMES + (size_t)fr) * 4u, " out-e ");\n")))))
@@ -1146,7 +1099,7 @@
     (if (null ds) acc
       (let* ((r (ir/kernel-find-region (sc/program-kernel p) (sc/delayspec-region (car ds))))
              (cap (if (null r) 1 (ir/region-count r)))
-             (soff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
+             (soff (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
         (emit-delay-pre p (cdr ds) (fx+ di 1)
           (cat acc "    int32_t _dcur_" (str di) " = (int32_t)((uint32_t)adsp_rd_i32(slab, " (str soff)
                "u) & " (str (fx- cap 1)) "u);\n")))))
@@ -1154,7 +1107,7 @@
   ;; Emit segment-end promoted delay cursor flushes back to `_adsp_sched`.
   (def- emit-delay-post ((p sc/Program) (ds (list sc/DelaySpec)) (di i64) (acc str)) -> str
     (if (null ds) acc
-      (let ((soff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
+      (let ((soff (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
         (emit-delay-post p (cdr ds) (fx+ di 1)
           (cat acc "    adsp_wr_i32(slab, " (str soff) "u, _dcur_" (str di) ");\n")))))
 
@@ -1163,7 +1116,7 @@
     (if (null ds) acc
       (let* ((r (ir/kernel-find-region (sc/program-kernel p) (sc/delayspec-region (car ds))))
              (cap (if (null r) 1 (ir/region-count r)))
-             (soff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
+             (soff (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ 1 di) 4))))
         (emit-delay-adv p (cdr ds) (fx+ di 1) promo
           (if promo
             (cat acc "      _dcur_" (str di) " = (int32_t)(((uint32_t)_dcur_" (str di) " + 1u) & "
@@ -1176,7 +1129,7 @@
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
              (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
-             (sbase (slab-off p (sc/program-sched p))))
+             (sbase (es/slab-off-or0 p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
            (let ((off (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
@@ -1195,7 +1148,7 @@
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
              (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
-             (sbase (slab-off p (sc/program-sched p))))
+             (sbase (es/slab-off-or0 p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
@@ -1214,7 +1167,7 @@
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
              (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
-             (sbase (slab-off p (sc/program-sched p))))
+             (sbase (es/slab-off-or0 p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock _)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
@@ -1243,7 +1196,7 @@
   (def- emit-blk-fills ((p sc/Program) (bi i64) (rns (list str)) (ws (list sc/Wire)) (acc str)) -> str
     (if (null rns) acc
       (emit-blk-fills p bi (cdr rns) (cdr ws)
-        (cat acc "      adsp_wr_f32(slab, " (str (slab-off p (car rns))) "u + (size_t)(_bc_" (str bi)
+        (cat acc "      adsp_wr_f32(slab, " (str (es/slab-off-or0 p (car rns))) "u + (size_t)(_bc_" (str bi)
              " + f_off) * 4u, " (emit-wire-val (car ws)) ");\n"))))
 
   ;; Emit Phase 2 due block & control step invocations at segment end.
@@ -1251,7 +1204,7 @@
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
              (nb (ec/cnt-step-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
-             (sbase (slab-off p (sc/program-sched p))))
+             (sbase (es/slab-off-or0 p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
@@ -1271,7 +1224,7 @@
       (let* ((bk (car bs)) (fl (sc/bankspec-fade-len bk)))
         (if (fx<= fl 0)
           (emit-seg-min-xf p (cdr bs) sbase acc)
-          (let ((boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
+          (let ((boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
             (emit-seg-min-xf p (cdr bs) sbase
               (cat acc "    if (adsp_rd_i32(slab, " boff "u + 4u)) { uint32_t _pr = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, "
                    boff "u + 8u), 0, " (str (fx- fl 1)) "); uint32_t _rem = " (str fl)
@@ -1287,20 +1240,20 @@
           (emit-phase2-xf p (cdr bs) sbase acc)
           (let* ((id (str (sc/bankspec-id bk)))
                  (sz (str (sc/bankspec-size bk)))
-                 (aoff (str (slab-off p (sc/bankspec-active bk))))
-                 (toff (str (slab-off p (sc/bankspec-target bk))))
-                 (poff (str (slab-off p (sc/bankspec-pending bk))))
+                 (aoff (str (es/slab-off-or0 p (sc/bankspec-active bk))))
+                 (toff (str (es/slab-off-or0 p (sc/bankspec-target bk))))
+                 (poff (str (es/slab-off-or0 p (sc/bankspec-pending bk))))
                  (sa (sc/bank-xf-active-state bk))
                  (sb (sc/bank-xf-target-state bk))
-                 (sa-off (str (slab-off p sa)))
-                 (sb-off (str (slab-off p sb)))
+                 (sa-off (str (es/slab-off-or0 p sa)))
+                 (sb-off (str (es/slab-off-or0 p sb)))
                  (sb-bytes
                    (str
                      (if-some
                        (r (ir/kernel-find-region (sc/program-kernel p) sb))
                        (ir/region-bytes r)
                        0)))
-                 (boff (str (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
+                 (boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 (sc/bankspec-id bk))) 4)))))
             (emit-phase2-xf p (cdr bs) sbase
               (cat acc "    if (adsp_rd_i32(slab, " boff "u + 4u) && (uint32_t)adsp_rd_i32(slab, " boff "u + 8u) >= " (str fl) "u) {\n"
                    "      for (uint32_t i = 0; i < " sz "u; i++) { adsp_wr_f32(slab, " aoff
@@ -1617,9 +1570,9 @@
            (hw-info (if-some (xb (sc/step-xf-bank p 0))
                       (let ((hw (sc/bankspec-warm-hist xb)))
                         (if (fx<= hw 0) (cons 0 (cons "" ""))
-                          (cons hw (cons (str (fx+ (slab-off p (sc/program-sched p))
+                          (cons hw (cons (str (fx+ (es/slab-off-or0 p (sc/program-sched p))
                                                    (fx* (fx+ (bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4)))
-                                         (str (slab-off p (sc/bank-xf-hist-region xb)))))))
+                                         (str (es/slab-off-or0 p (sc/bank-xf-hist-region xb)))))))
                       (cons 0 (cons "" ""))))
            (hw (car hw-info)) (boff (car (cdr hw-info))) (hoff (cdr (cdr hw-info)))
            (hp-pre (if (fx<= hw 0) ""
@@ -1672,7 +1625,7 @@
                ((not (null sfi)) (emit-c11-sfi-seg p (car sfi) (cdr sfi)))
                ((not (null cas))
                 (if-some (xb (sc/step-xf-bank p 0))
-                  (let ((boff (str (fx+ (slab-off p (sc/program-sched p))
+                  (let ((boff (str (fx+ (es/slab-off-or0 p (sc/program-sched p))
                                         (fx* (fx+ (bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4)))))
                     (cat "    if (!adsp_rd_i32(slab, " boff "u + 4u)) {\n"
                          (emit-c11-cas-seg p cas)
@@ -1739,7 +1692,7 @@
   ;; Emit table_set switch cases (with compiler barrier so Clang never synthesizes memcpy).
   (def- emit-table-cases ((p sc/Program) (ts (list sc/TableSpec)) (acc str)) -> str
     (if (null ts) acc
-      (let* ((tb (car ts)) (off (str (slab-off p (sc/tablespec-region tb))))
+      (let* ((tb (car ts)) (off (str (es/slab-off-or0 p (sc/tablespec-region tb))))
              (ln (str (sc/tablespec-length tb))) (mr (sc/tablespec-mirror tb)))
         (emit-table-cases p (cdr ts)
           (cat acc "  case " (str (sc/tablespec-id tb)) "u: {\n"

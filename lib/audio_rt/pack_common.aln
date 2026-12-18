@@ -1,0 +1,91 @@
+;;; audio_rt.pack_common -- Shared internal `.rodata` / `__TEXT,__const` little-endian packing helpers
+;;; for `audio_rt.x64_enc` and `audio_rt.a64_buf`. Pure (`--caps none --strict-types`).
+;;; Minimal leaf closure (`ir`, `layout`, `eval`, `f32_exact`, `sched` only; zero `opt_licm` dependency).
+(module audio_rt.pack_common
+  (export
+    u64-halves ro-pack-vals ro-pack-u32s ro-pack-f32s ro-pack-param-meta-bytes)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+
+  ;; Push unsigned 32-bit LE integer into `!strbuf`.
+  (def- push-u32-le! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255)))
+
+  ;; Split exact 64-bit unsigned `int` into `(lo32 . hi32)` fixnum pair.
+  (def u64-halves ((u int)) -> (pair i64 i64)
+    (let* ((lo-i (mod u 4294967296))
+           (hi-i (mod (/ (- u lo-i) 4294967296) 4294967296)))
+      (cons (if (fixnump lo-i) lo-i 0) (if (fixnump hi-i) hi-i 0))))
+
+  ;; Push a list of `ev/Val` values with element type `el` into `!strbuf`.
+  (def- push-vals! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
+    (if (null vs) sb
+      (let* ((v (car vs))
+             ((sb1 !strbuf)
+              (match el
+                ((ir/EF32) (strbuf-push-f32! sb (match v ((ev/VF x) x) (_ 0.0))))
+                ((ir/EF64)
+                 (let ((pr (u64-halves (fe/f64-bits-u (match v ((ev/VF x) x) (_ 0.0))))))
+                   (push-u32-le! (push-u32-le! sb (car pr)) (cdr pr))))
+                ((ir/EI32) (push-u32-le! sb (match v ((ev/VI n) (if (fixnump n) n 0)) (_ 0))))
+                ((ir/EI64)
+                 (let* ((n (match v ((ev/VI k) k) (_ 0)))
+                        (lo (if (fixnump (mod n 4294967296)) (mod n 4294967296) 0))
+                        (hi (if (fixnump (mod (/ (- n lo) 4294967296) 4294967296))
+                              (mod (/ (- n lo) 4294967296) 4294967296) 0)))
+                   (push-u32-le! (push-u32-le! sb lo) hi)))
+                ((ir/EI16)
+                 (let ((n (match v ((ev/VI k) (if (fixnump k) k 0)) (_ 0))))
+                   (strbuf-push-byte! (strbuf-push-byte! sb (fxand n 255)) (fxand (fxshr n 8) 255)))))))
+        (push-vals! sb1 el (cdr vs)))))
+
+  ;; Serialize a list of `ev/Val` with element type `el` into raw little-endian bytes.
+  (def ro-pack-vals ((el ir/Elem) (vs (list ev/Val))) -> str
+    (strbuf-to-str (push-vals! (strbuf-new (fx* (len vs) (ir/elem-bytes el))) el vs)))
+
+  ;; Push `u32` list into `!strbuf`.
+  (def- push-u32s! ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-u32s! (push-u32-le! sb (car xs)) (cdr xs))))
+
+  ;; Pack `u32` list into LE bytes.
+  (def ro-pack-u32s ((xs (list i64))) -> str
+    (strbuf-to-str (push-u32s! (strbuf-new (fx* (len xs) 4)) xs)))
+
+  ;; Push `f64` list rounded to LE `f32` bytes into `!strbuf`.
+  (def- push-f32s! ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb (push-f32s! (strbuf-push-f32! sb (car xs)) (cdr xs))))
+
+  ;; Pack `f64` list into LE `f32` bytes.
+  (def ro-pack-f32s ((xs (list f64))) -> str
+    (strbuf-to-str (push-f32s! (strbuf-new (fx* (len xs) 4)) xs)))
+
+  ;; Push 32-byte parameter metadata records `(lo, hi, def, slab_off, f32_p)` into `!strbuf`.
+  (def- push-param-meta! ((tag str) (p sc/Program) (ps (list sc/ParamSpec)) (sb !strbuf)) -> !strbuf
+    (if (null ps) sb
+      (let* ((pr (car ps))
+             (lo (u64-halves (fe/f64-bits-u (sc/paramspec-lo pr))))
+             (hi (u64-halves (fe/f64-bits-u (sc/paramspec-hi pr))))
+             (df (u64-halves (fe/f64-bits-u (sc/paramspec-def pr))))
+             (eb (if (sc/paramspec-f32-p pr) 4 8))
+             (r-off (if-some (pl (lay/layout-find (sc/program-layout p) (sc/paramspec-region pr)))
+                      (lay/placed-offset pl)
+                      (error (cat tag ": missing param region " (sc/paramspec-region pr)))))
+             (off (fx+ r-off (fx* (sc/paramspec-index pr) eb)))
+             (f32p (if (sc/paramspec-f32-p pr) 1 0))
+             ((s1 !strbuf) (push-u32-le! (push-u32-le! sb (car lo)) (cdr lo)))
+             ((s2 !strbuf) (push-u32-le! (push-u32-le! s1 (car hi)) (cdr hi)))
+             ((s3 !strbuf) (push-u32-le! (push-u32-le! s2 (car df)) (cdr df)))
+             ((s4 !strbuf) (push-u32-le! (push-u32-le! s3 off) f32p)))
+        (push-param-meta! tag p (cdr ps) s4))))
+
+  ;; Pack O(1) `.rodata` parameter metadata table (`Lparam_meta`, 32 bytes per param).
+  (def ro-pack-param-meta-bytes ((tag str) (p sc/Program) (ps (list sc/ParamSpec))) -> str
+    (strbuf-to-str (push-param-meta! tag p ps (strbuf-new (fx* (len ps) 32))))))

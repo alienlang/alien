@@ -72,7 +72,6 @@
   (def- MAX-FIELDS () -> i64 16)
   (def- TOP-SHORT-CAP () -> i64 200)
   (def- ADMF-MAX-TF () -> i64 4194304)
-  (def- U60-MAX () -> i64 1152921504606846975)
 
   ;; Typed errors with constant messages and stable integer codes (1..13).
   (data SearchSegErr

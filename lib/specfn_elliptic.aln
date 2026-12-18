@@ -1,5 +1,6 @@
 ;;; Real Carlson symmetric integrals, Legendre integrals and Jacobi functions.
 (module specfn_elliptic
+  (import math_tabs :as mt)
   (import result :as r)
   (import ml.math_pure :as m)
   (import geo_ellipsoid :as g)
@@ -35,74 +36,6 @@
   ;; Branchless max(a, b) via single-instruction maxsd.
   (defmacro fmax-m (a b)
     `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
-
-  ;; Packs constant f64 values into one immutable .rodata byte table at macro-expansion time (zero runtime alloc).
-  (defmacro pack-f64 (&rest ws)
-    (let ((go (lambda (self xs acc)
-                (if (null xs) (bytes-concat (reverse acc))
-                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
-      (go go ws nil)))
-
-  ;; Exact 64-entry (sin(j*pi/32), cos(j*pi/32)) table (1024 B) + 12 trailing constants (1024..1112) for call-free sincos.
-  (defmacro sc64-tab ()
-    `(pack-f64
-       0.0 1.0 0.0980171403295606 0.9951847266721969
-       0.19509032201612828 0.9807852804032304 0.2902846772544624 0.9569403357322088
-       0.3826834323650898 0.9238795325112867 0.47139673682599764 0.881921264348355
-       0.5555702330196022 0.8314696123025452 0.6343932841636455 0.773010453362737
-       0.7071067811865476 0.7071067811865476 0.773010453362737 0.6343932841636455
-       0.8314696123025452 0.5555702330196022 0.881921264348355 0.47139673682599764
-       0.9238795325112867 0.3826834323650898 0.9569403357322088 0.2902846772544624
-       0.9807852804032304 0.19509032201612828 0.9951847266721969 0.0980171403295606
-       1.0 0.0 0.9951847266721969 -0.0980171403295606
-       0.9807852804032304 -0.19509032201612828 0.9569403357322088 -0.2902846772544624
-       0.9238795325112867 -0.3826834323650898 0.881921264348355 -0.47139673682599764
-       0.8314696123025452 -0.5555702330196022 0.773010453362737 -0.6343932841636455
-       0.7071067811865476 -0.7071067811865476 0.6343932841636455 -0.773010453362737
-       0.5555702330196022 -0.8314696123025452 0.47139673682599764 -0.881921264348355
-       0.3826834323650898 -0.9238795325112867 0.2902846772544624 -0.9569403357322088
-       0.19509032201612828 -0.9807852804032304 0.0980171403295606 -0.9951847266721969
-       0.0 -1.0 -0.0980171403295606 -0.9951847266721969
-       -0.19509032201612828 -0.9807852804032304 -0.2902846772544624 -0.9569403357322088
-       -0.3826834323650898 -0.9238795325112867 -0.47139673682599764 -0.881921264348355
-       -0.5555702330196022 -0.8314696123025452 -0.6343932841636455 -0.773010453362737
-       -0.7071067811865476 -0.7071067811865476 -0.773010453362737 -0.6343932841636455
-       -0.8314696123025452 -0.5555702330196022 -0.881921264348355 -0.47139673682599764
-       -0.9238795325112867 -0.3826834323650898 -0.9569403357322088 -0.2902846772544624
-       -0.9807852804032304 -0.19509032201612828 -0.9951847266721969 -0.0980171403295606
-       -1.0 0.0 -0.9951847266721969 0.0980171403295606
-       -0.9807852804032304 0.19509032201612828 -0.9569403357322088 0.2902846772544624
-       -0.9238795325112867 0.3826834323650898 -0.881921264348355 0.47139673682599764
-       -0.8314696123025452 0.5555702330196022 -0.773010453362737 0.6343932841636455
-       -0.7071067811865476 0.7071067811865476 -0.6343932841636455 0.773010453362737
-       -0.5555702330196022 0.8314696123025452 -0.47139673682599764 0.881921264348355
-       -0.3826834323650898 0.9238795325112867 -0.2902846772544624 0.9569403357322088
-       -0.19509032201612828 0.9807852804032304 -0.0980171403295606 0.9951847266721969
-       10.185916357881302 6755399441055744.0 0.09817477036267519 6.200584869772013e-11
-       -0.16666666666666666 0.008333333333333333 -0.0001984126984126984 3.231364363621316e-20
-       -0.5 0.041666666666666664 -0.001388888888888889 2.48015873015873e-5))
-
-  ;; Straight-line branch-free, call-free simultaneous (sin x, cos x) for |x| < 1024 via 64-entry pi/32 table (3-term Cody-Waite, <= 3 ULP).
-  (defmacro with-sc64 (tab x sv cv body)
-    `(let* ((scx# ,x)
-            (ks# (f64+ (f64* scx# (bytes-f64-at ,tab 1024)) (bytes-f64-at ,tab 1032)))
-            (kd# (f64- ks# (bytes-f64-at ,tab 1032)))
-            (y# (f64- (f64- (f64- scx# (f64* kd# (bytes-f64-at ,tab 1040)))
-                            (f64* kd# (bytes-f64-at ,tab 1048)))
-                      (f64* kd# (bytes-f64-at ,tab 1080))))
-            (ki# (u64-and (f64->bits ks#) 63))
-            (off# (fxshl (fxand (if (fixnump ki#) ki# 0) 63) 4))
-            (sk# (bytes-f64-at ,tab off#))
-            (ck# (bytes-f64-at ,tab (fx+ off# 8)))
-            (z# (f64* y# y#)) (z2# (f64* z# z#))
-            (sy# (f64+ y# (f64* (f64* y# z#)
-                                (f64+ (f64+ (bytes-f64-at ,tab 1056) (f64* z# (bytes-f64-at ,tab 1064)))
-                                      (f64* z2# (bytes-f64-at ,tab 1072))))))
-            (cym1# (f64* z# (f64+ (f64+ (bytes-f64-at ,tab 1088) (f64* z# (bytes-f64-at ,tab 1096)))
-                                  (f64* z2# (f64+ (bytes-f64-at ,tab 1104) (f64* z# (bytes-f64-at ,tab 1112)))))))
-            (,sv (f64+ sk# (f64+ (f64* ck# sy#) (f64* sk# cym1#))))
-            (,cv (f64+ ck# (f64- (f64* ck# cym1#) (f64* sk# sy#)))))
-       ,body))
 
   ;; Call-free Sun/fdlibm rational asin(x) on [-1, 1] (<= 2 ULP, zero geo_ellipsoid/atan2-k cross-module calls).
   (def- fast-asin ((x f64)) -> f64
@@ -759,8 +692,8 @@
       (let ((a (abs-m phi)))
         (if (not (f64< a 1000.0))
           (legendre-inc phi p 0.0 kind)
-          (let ((tab (sc64-tab)))
-            (with-sc64 tab a s0 c0
+          (let ((tab (mt/sc64-tab)))
+            (bind (s0 c0) (mt/sc64 tab a)
               (let* ((near-axis (or (f64< (abs-m c0) 1e-6) (f64< (abs-m s0) 1e-6)))
                      (s (if near-axis (m/sin a) s0)) (c (if near-axis (m/cos a) c0))
                      (t0 (if (not (f64> a 1.5707963267948966)) 0.0 (floor-nonneg (f64+ 0.5 (f64* a 0.3183098861837907)))))
@@ -878,8 +811,8 @@
       (if (or (fx= left 0) (f64< (abs-m c) (f64* 1e-16 aa)))
         (let ((phi (f64* (f64* pow2 u) aa)))
           (if (f64< (abs-m phi) 1000.0)
-            (let ((tab (sc64-tab)))
-              (with-sc64 tab phi sv cv (f64-vec-set (f64-vec-set (f64-vec-set out 0 sv) 1 cv) 2 phi)))
+            (let ((tab (mt/sc64-tab)))
+              (bind (sv cv) (mt/sc64 tab phi) (f64-vec-set (f64-vec-set (f64-vec-set out 0 sv) 1 cv) 2 phi)))
             (f64-vec-set (f64-vec-set (f64-vec-set out 0 (m/sin phi)) 1 (m/cos phi)) 2 phi)))
         (let (((o1 !f64-vec) (jacobi-phase-into out u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1))))
           (landen-unwind-1! o1 a b aa c)))))
@@ -891,8 +824,8 @@
         ((f64= u0 0.0) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 u0) 1 1.0) 2 1.0) 3 u0))
         ((f64= p 0.0)
          (if (f64< (abs-m u0) 1000.0)
-           (let ((tab (sc64-tab)))
-             (with-sc64 tab u0 sv cv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 sv) 1 cv) 2 1.0) 3 u0)))
+           (let ((tab (mt/sc64-tab)))
+             (bind (sv cv) (mt/sc64 tab u0) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 sv) 1 cv) 2 1.0) 3 u0)))
            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 (m/sin u0)) 1 (m/cos u0)) 2 1.0) 3 u0)))
         ((f64= p 1.0)
          (let* ((e (m/exp (f64- 0.0 (abs-m u0)))) (d (f64/ (f64* 2.0 e) (f64+ 1.0 (f64* e e)))) (s (m/tanh u0)))

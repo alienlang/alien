@@ -207,92 +207,78 @@
   (def- decompress-page ((payload str) (codec i64) (ulen i64)) -> (res/Result str s/DwErr)
     (f/dw-decompress-page-bytes payload codec ulen))
 
-  ;; Read one i64 column page from mmap handle mh enforcing exact ulen == rows*8 & CODEC-NONE dlen == ulen!
+  ;; Decoded raw page payload (either zero-copy u8-vec or decompressed byte string).
+  (data PageRaw (PrU8 (u u8-vec)) (PrStr (s str)))
+
+  ;; Validate page metadata lengths and decode mmap page bytes (checking CRC32C and decompressing as needed).
+  (def- read-page-checked-mmap ((mh i64) (pm f/DwChunkPageMeta) (shift i64)
+                                (err-ulen str) (err-dlen str) (err-crc str)) -> (res/Result PageRaw s/DwErr) (!fs-ro)
+    (let* ((doff (f/dwchunkpagemeta-data-off pm))
+           (dlen (f/dwchunkpagemeta-data-len pm))
+           (ulen (f/dwchunkpagemeta-uncomp-len pm))
+           (dcrc (f/dwchunkpagemeta-data-crc pm))
+           (cod (f/dwchunkpagemeta-codec pm))
+           (need (fxshl (f/dwchunkpagemeta-rows pm) shift)))
+      (cond
+        ((not (fx= ulen need)) (res/Err (s/DwErrCorrupt err-ulen)))
+        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need))) (res/Err (s/DwErrCorrupt err-dlen)))
+        (t
+         (let ((raw-u8 (fd-mmap-read-u8 mh doff dlen)))
+           (cond
+             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc)) (res/Err (s/DwErrCorrupt err-crc)))
+             ((fx= cod (f/CODEC-NONE)) (res/Ok (PrU8 raw-u8)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (PrStr raw)))))))))))
+
+  ;; Check whether a page is uncompressed and CRC checks are disabled (zero-copy mmap fast path).
+  (def- page-mmap-fast-p ((pm f/DwChunkPageMeta) (shift i64) (chk-crc bool)) -> bool
+    (let ((need (fxshl (f/dwchunkpagemeta-rows pm) shift)))
+      (and (not chk-crc) (fx= (f/dwchunkpagemeta-codec pm) (f/CODEC-NONE))
+           (fx= (f/dwchunkpagemeta-uncomp-len pm) need) (fx= (f/dwchunkpagemeta-data-len pm) need))))
+
+  ;; Convert a checked PageRaw Result into a typed i64-vec Result.
+  (def- pr-to-i64 ((r (res/Result PageRaw s/DwErr)) (rows i64)) -> (res/Result i64-vec s/DwErr)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (match pr ((PrU8 u) (res/Ok (bytes-to-i64-vec u 0 rows))) ((PrStr s) (res/Ok (bytes-to-i64-vec s 0 rows)))))))
+
+  ;; Convert a checked PageRaw Result into a typed f64-vec Result.
+  (def- pr-to-f64 ((r (res/Result PageRaw s/DwErr)) (rows i64)) -> (res/Result f64-vec s/DwErr)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (match pr ((PrU8 u) (res/Ok (bytes-to-f64-vec u 0 rows))) ((PrStr s) (res/Ok (bytes-to-f64-vec s 0 rows)))))))
+
+  ;; Convert a checked PageRaw Result into a typed i32-vec Result.
+  (def- pr-to-i32 ((r (res/Result PageRaw s/DwErr)) (rows i64)) -> (res/Result i32-vec s/DwErr)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (match pr ((PrU8 u) (res/Ok (bytes-to-i32-vec u 0 rows))) ((PrStr s) (res/Ok (bytes-to-i32-vec s 0 rows)))))))
+
+  ;; Read one i64 column page from mmap handle mh enforcing exact ulen/dlen and optional CRC32C.
   (def- read-i64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro)
-    (let* ((doff (f/dwchunkpagemeta-data-off pm))
-           (dlen (f/dwchunkpagemeta-data-len pm))
-           (ulen (f/dwchunkpagemeta-uncomp-len pm))
-           (dcrc (f/dwchunkpagemeta-data-crc pm))
-           (rows (f/dwchunkpagemeta-rows pm))
-           (cod (f/dwchunkpagemeta-codec pm))
-           (need (fxshl rows 3)))
-      (cond
-        ((not (fx= ulen need))
-         (res/Err (s/DwErrCorrupt "i64 page uncomp_len != rows*8")))
-        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
-         (res/Err (s/DwErrCorrupt "i64 CODEC-NONE page data_len != rows*8")))
-        ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-         (res/Ok (fd-mmap-read-i64-vec mh doff rows)))
-        (t
-         (let* ((raw-u8 (fd-mmap-read-u8 mh doff dlen))
-                (acrc (bytes-crc32c raw-u8 0 dlen)))
-           (cond
-             ((not (fx= acrc dcrc))
-              (res/Err (s/DwErrCorrupt "i64 page CRC32C mismatch")))
-             ((fx= cod (f/CODEC-NONE))
-              (res/Ok (bytes-to-i64-vec raw-u8 0 rows)))
-             (t
-              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw) (res/Ok (bytes-to-i64-vec raw 0 rows)))))))))))
+    (let ((rows (f/dwchunkpagemeta-rows pm)))
+      (if (page-mmap-fast-p pm 3 chk-crc)
+        (res/Ok (fd-mmap-read-i64-vec mh (f/dwchunkpagemeta-data-off pm) rows))
+        (pr-to-i64 (read-page-checked-mmap mh pm 3 "i64 page uncomp_len != rows*8"
+                     "i64 CODEC-NONE page data_len != rows*8" "i64 page CRC32C mismatch") rows))))
 
-  ;; Read one f64 column page from mmap handle mh enforcing exact ulen == rows*8 & CODEC-NONE dlen == ulen!
+  ;; Read one f64 column page from mmap handle mh enforcing exact ulen/dlen and optional CRC32C.
   (def- read-f64-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro)
-    (let* ((doff (f/dwchunkpagemeta-data-off pm))
-           (dlen (f/dwchunkpagemeta-data-len pm))
-           (ulen (f/dwchunkpagemeta-uncomp-len pm))
-           (dcrc (f/dwchunkpagemeta-data-crc pm))
-           (rows (f/dwchunkpagemeta-rows pm))
-           (cod (f/dwchunkpagemeta-codec pm))
-           (need (fxshl rows 3)))
-      (cond
-        ((not (fx= ulen need))
-         (res/Err (s/DwErrCorrupt "f64 page uncomp_len != rows*8")))
-        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
-         (res/Err (s/DwErrCorrupt "f64 CODEC-NONE page data_len != rows*8")))
-        ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-         (res/Ok (fd-mmap-read-f64-vec mh doff rows)))
-        (t
-         (let* ((raw-u8 (fd-mmap-read-u8 mh doff dlen))
-                (acrc (bytes-crc32c raw-u8 0 dlen)))
-           (cond
-             ((not (fx= acrc dcrc))
-              (res/Err (s/DwErrCorrupt "f64 page CRC32C mismatch")))
-             ((fx= cod (f/CODEC-NONE))
-              (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
-             (t
-              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw) (res/Ok (bytes-to-f64-vec raw 0 rows)))))))))))
+    (let ((rows (f/dwchunkpagemeta-rows pm)))
+      (if (page-mmap-fast-p pm 3 chk-crc)
+        (res/Ok (fd-mmap-read-f64-vec mh (f/dwchunkpagemeta-data-off pm) rows))
+        (pr-to-f64 (read-page-checked-mmap mh pm 3 "f64 page uncomp_len != rows*8"
+                     "f64 CODEC-NONE page data_len != rows*8" "f64 page CRC32C mismatch") rows))))
 
-  ;; Read one i32 column page from mmap handle mh enforcing exact ulen == rows*4 & CODEC-NONE dlen == ulen!
+  ;; Read one i32 column page from mmap handle mh enforcing exact ulen/dlen and optional CRC32C.
   (def- read-i32-page-mmap ((mh i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro)
-    (let* ((doff (f/dwchunkpagemeta-data-off pm))
-           (dlen (f/dwchunkpagemeta-data-len pm))
-           (ulen (f/dwchunkpagemeta-uncomp-len pm))
-           (dcrc (f/dwchunkpagemeta-data-crc pm))
-           (rows (f/dwchunkpagemeta-rows pm))
-           (cod (f/dwchunkpagemeta-codec pm))
-           (need (fxshl rows 2)))
-      (cond
-        ((not (fx= ulen need))
-         (res/Err (s/DwErrCorrupt "i32 page uncomp_len != rows*4")))
-        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
-         (res/Err (s/DwErrCorrupt "i32 CODEC-NONE page data_len != rows*4")))
-        ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-         (res/Ok (fd-mmap-read-i32-vec mh doff rows)))
-        (t
-         (let* ((raw-u8 (fd-mmap-read-u8 mh doff dlen))
-                (acrc (bytes-crc32c raw-u8 0 dlen)))
-           (cond
-             ((not (fx= acrc dcrc))
-              (res/Err (s/DwErrCorrupt "i32 page CRC32C mismatch")))
-             ((fx= cod (f/CODEC-NONE))
-              (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
-             (t
-              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw) (res/Ok (bytes-to-i32-vec raw 0 rows)))))))))))
+    (let ((rows (f/dwchunkpagemeta-rows pm)))
+      (if (page-mmap-fast-p pm 2 chk-crc)
+        (res/Ok (fd-mmap-read-i32-vec mh (f/dwchunkpagemeta-data-off pm) rows))
+        (pr-to-i32 (read-page-checked-mmap mh pm 2 "i32 page uncomp_len != rows*4"
+                     "i32 CODEC-NONE page data_len != rows*4" "i32 page CRC32C mismatch") rows))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Inner Vectorized Chunk Evaluators for Q1 (with Full-Inclusion ts Skip!)
@@ -331,174 +317,112 @@
               (q1-chunk-sel-ts ts amt qty sel (fx+ j 1) k ts-lo ts-hi min-amt min-nan cnt sa sq)))
           (q1-chunk-sel-ts ts amt qty sel (fx+ j 1) k ts-lo ts-hi min-amt min-nan cnt sa sq)))))
 
-  ;; Evaluate all chunks of one mmap-opened ALNDW1 stripe for Q1 (skipping ts I/O when ts-full is true!).
+  ;; Read and validate one page payload via lock-free pread with exact ulen/dlen, short-read, and CRC32C checks.
+  (def- read-page-checked-pread ((fd i64) (pm f/DwChunkPageMeta) (shift i64) (chk-crc bool)
+                                 (err-ulen str) (err-dlen str) (err-short str) (err-crc str))
+                                -> (res/Result PageRaw s/DwErr) (!fs-ro)
+    (let* ((doff (f/dwchunkpagemeta-data-off pm))
+           (dlen (f/dwchunkpagemeta-data-len pm))
+           (ulen (f/dwchunkpagemeta-uncomp-len pm))
+           (dcrc (f/dwchunkpagemeta-data-crc pm))
+           (cod (f/dwchunkpagemeta-codec pm))
+           (need (fxshl (f/dwchunkpagemeta-rows pm) shift)))
+      (cond
+        ((not (fx= ulen need)) (res/Err (s/DwErrCorrupt err-ulen)))
+        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need))) (res/Err (s/DwErrCorrupt err-dlen)))
+        (t
+         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
+           (cond
+             ((not (fx= (u8-vec-len raw-u8) dlen)) (res/Err (s/DwErrCorrupt err-short)))
+             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc)) (res/Ok (PrU8 raw-u8)))
+             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc)) (res/Err (s/DwErrCorrupt err-crc)))
+             ((fx= cod (f/CODEC-NONE)) (res/Ok (PrU8 raw-u8)))
+             (t
+              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw) (res/Ok (PrStr raw)))))))))))
+
+  ;; Lock-free pread i64 page reader with exact ulen/dlen and short-read validation.
+  (def- read-i64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro)
+    (pr-to-i64 (read-page-checked-pread fd pm 3 chk-crc "i64 pread page uncomp_len != rows*8"
+                 "i64 pread CODEC-NONE data_len != rows*8" "short pread on i64 page" "i64 pread page CRC32C mismatch")
+               (f/dwchunkpagemeta-rows pm)))
+
+  ;; Lock-free pread f64 page reader with exact ulen/dlen and short-read validation.
+  (def- read-f64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro)
+    (pr-to-f64 (read-page-checked-pread fd pm 3 chk-crc "f64 pread page uncomp_len != rows*8"
+                 "f64 pread CODEC-NONE data_len != rows*8" "short pread on f64 page" "f64 pread page CRC32C mismatch")
+               (f/dwchunkpagemeta-rows pm)))
+
+  ;; Lock-free pread i32 page reader with exact ulen/dlen and short-read validation.
+  (def- read-i32-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro)
+    (pr-to-i32 (read-page-checked-pread fd pm 2 chk-crc "i32 pread page uncomp_len != rows*4"
+                 "i32 pread CODEC-NONE data_len != rows*4" "short pread on i32 page" "i32 pread page CRC32C mismatch")
+               (f/dwchunkpagemeta-rows pm)))
+
+  ;; Evaluate all chunks of one mmap or pread stripe for Q1 (skipping ts I/O when ts-full is true).
+  (def- q1-stripe-chunks-io ((use-mmap bool) (h i64) (pts (pvec f/DwChunkPageMeta)) (preg (pvec f/DwChunkPageMeta))
+                             (pamt (pvec f/DwChunkPageMeta)) (pqty (pvec f/DwChunkPageMeta))
+                             (ci i64) (nc i64) (ts-full bool) (chk-crc bool)
+                             (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64)
+                             (cnt i64) (sa f64) (sq i64)) -> (res/Result (tuple i64 f64 i64) s/DwErr) (!fs-ro !try)
+    (if (fx>= ci nc)
+      (res/Ok (vec cnt sa sq))
+      (match (if use-mmap
+               (read-i32-page-mmap h (pvec-ref preg ci) chk-crc)
+               (read-i32-page-pread h (pvec-ref preg ci) chk-crc))
+        ((res/Err e) (res/Err e))
+        ((res/Ok reg-v)
+         (let* ((rows (i32-vec-len reg-v))
+                (sel (i32-vec-filter-range reg-v 0 rows reg-eq reg-eq))
+                (k (i32-vec-len sel))
+                (min-nan (s/dw-f64-nan-p min-amt)))
+           (if (fx= k 0)
+             (q1-stripe-chunks-io use-mmap h pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt cnt sa sq)
+             (match (if use-mmap
+                      (read-f64-page-mmap h (pvec-ref pamt ci) chk-crc)
+                      (read-f64-page-pread h (pvec-ref pamt ci) chk-crc))
+               ((res/Err e) (res/Err e))
+               ((res/Ok amt-v)
+                (match (if use-mmap
+                         (read-i32-page-mmap h (pvec-ref pqty ci) chk-crc)
+                         (read-i32-page-pread h (pvec-ref pqty ci) chk-crc))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok qty-v)
+                   (cond
+                     ((or (not (fx= (f64-vec-len amt-v) rows)) (not (fx= (i32-vec-len qty-v) rows)))
+                      (res/Err (s/DwErrCorrupt (if use-mmap "mismatched Q1 chunk row counts" "mismatched Q1 pread chunk row counts"))))
+                     (ts-full
+                      (let ((r (q1-chunk-sel-nots amt-v qty-v sel 0 k min-amt min-nan cnt sa sq)))
+                        (q1-stripe-chunks-io use-mmap h pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt
+                                             (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))
+                     (t
+                      (match (if use-mmap
+                               (read-i64-page-mmap h (pvec-ref pts ci) chk-crc)
+                               (read-i64-page-pread h (pvec-ref pts ci) chk-crc))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok ts-v)
+                         (if (not (fx= (i64-vec-len ts-v) rows))
+                           (res/Err (s/DwErrCorrupt (if use-mmap "mismatched Q1 ts chunk row count" "mismatched Q1 pread ts chunk row count")))
+                           (let ((r (q1-chunk-sel-ts ts-v amt-v qty-v sel 0 k ts-lo ts-hi min-amt min-nan cnt sa sq)))
+                             (q1-stripe-chunks-io use-mmap h pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt
+                                                  (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))))))))))))))))
+
+  ;; Evaluate all chunks of one mmap-opened ALNDW1 stripe for Q1.
   (def- q1-stripe-chunks-mmap ((mh i64) (pts (pvec f/DwChunkPageMeta)) (preg (pvec f/DwChunkPageMeta))
                                (pamt (pvec f/DwChunkPageMeta)) (pqty (pvec f/DwChunkPageMeta))
                                (ci i64) (nc i64) (ts-full bool) (chk-crc bool)
                                (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64)
                                (cnt i64) (sa f64) (sq i64)) -> (res/Result (tuple i64 f64 i64) s/DwErr) (!fs-ro !try)
-    (if (fx>= ci nc)
-      (res/Ok (vec cnt sa sq))
-      (match (read-i32-page-mmap mh (pvec-ref preg ci) chk-crc)
-        ((res/Err e) (res/Err e))
-        ((res/Ok reg-v)
-          (let* ((rows (i32-vec-len reg-v))
-                 (sel (i32-vec-filter-range reg-v 0 rows reg-eq reg-eq))
-                 (k (i32-vec-len sel))
-                 (min-nan (s/dw-f64-nan-p min-amt)))
-            (if (fx= k 0)
-              (q1-stripe-chunks-mmap mh pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt cnt sa sq)
-              (match (read-f64-page-mmap mh (pvec-ref pamt ci) chk-crc)
-                ((res/Err e) (res/Err e))
-                ((res/Ok amt-v)
-                  (match (read-i32-page-mmap mh (pvec-ref pqty ci) chk-crc)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok qty-v)
-                      (cond
-                        ((or (not (fx= (f64-vec-len amt-v) rows)) (not (fx= (i32-vec-len qty-v) rows)))
-                         (res/Err (s/DwErrCorrupt "mismatched Q1 chunk row counts")))
-                        (ts-full
-                         (let ((r (q1-chunk-sel-nots amt-v qty-v sel 0 k min-amt min-nan cnt sa sq)))
-                           (q1-stripe-chunks-mmap mh pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt
-                                                  (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))
-                        (t
-                         (match (read-i64-page-mmap mh (pvec-ref pts ci) chk-crc)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok ts-v)
-                            (if (not (fx= (i64-vec-len ts-v) rows))
-                              (res/Err (s/DwErrCorrupt "mismatched Q1 ts chunk row count"))
-                              (let ((r (q1-chunk-sel-ts ts-v amt-v qty-v sel 0 k ts-lo ts-hi min-amt min-nan cnt sa sq)))
-                                (q1-stripe-chunks-mmap mh pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt
-                                                       (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))))))))))))))))
+    (q1-stripe-chunks-io t mh pts preg pamt pqty ci nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt cnt sa sq))
 
-  ;; Lock-free pread column readers (zero kernel mmap_lock / TLB shootdown contention across T=8 actors!).
-  ;; Enforces exact ulen == rows*8, CODEC-NONE dlen == rows*8, and short-read checks (contained by per-stripe xa-try).
-  (def- read-i64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i64-vec s/DwErr) (!fs-ro)
-    (let* ((doff (f/dwchunkpagemeta-data-off pm))
-           (dlen (f/dwchunkpagemeta-data-len pm))
-           (ulen (f/dwchunkpagemeta-uncomp-len pm))
-           (dcrc (f/dwchunkpagemeta-data-crc pm))
-           (rows (f/dwchunkpagemeta-rows pm))
-           (cod (f/dwchunkpagemeta-codec pm))
-           (need (fxshl rows 3)))
-      (cond
-        ((not (fx= ulen need))
-         (res/Err (s/DwErrCorrupt "i64 pread page uncomp_len != rows*8")))
-        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
-         (res/Err (s/DwErrCorrupt "i64 pread CODEC-NONE data_len != rows*8")))
-        (t
-         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
-           (cond
-             ((not (fx= (u8-vec-len raw-u8) dlen))
-              (res/Err (s/DwErrCorrupt "short pread on i64 page")))
-             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-              (res/Ok (bytes-to-i64-vec raw-u8 0 rows)))
-             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
-              (res/Err (s/DwErrCorrupt "i64 pread page CRC32C mismatch")))
-             ((fx= cod (f/CODEC-NONE))
-              (res/Ok (bytes-to-i64-vec raw-u8 0 rows)))
-             (t
-              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw) (res/Ok (bytes-to-i64-vec raw 0 rows)))))))))))
-
-  ;; Lock-free pread f64 page reader with exact ulen/dlen & short-read validation.
-  (def- read-f64-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result f64-vec s/DwErr) (!fs-ro)
-    (let* ((doff (f/dwchunkpagemeta-data-off pm))
-           (dlen (f/dwchunkpagemeta-data-len pm))
-           (ulen (f/dwchunkpagemeta-uncomp-len pm))
-           (dcrc (f/dwchunkpagemeta-data-crc pm))
-           (rows (f/dwchunkpagemeta-rows pm))
-           (cod (f/dwchunkpagemeta-codec pm))
-           (need (fxshl rows 3)))
-      (cond
-        ((not (fx= ulen need))
-         (res/Err (s/DwErrCorrupt "f64 pread page uncomp_len != rows*8")))
-        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
-         (res/Err (s/DwErrCorrupt "f64 pread CODEC-NONE data_len != rows*8")))
-        (t
-         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
-           (cond
-             ((not (fx= (u8-vec-len raw-u8) dlen))
-              (res/Err (s/DwErrCorrupt "short pread on f64 page")))
-             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-              (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
-             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
-              (res/Err (s/DwErrCorrupt "f64 pread page CRC32C mismatch")))
-             ((fx= cod (f/CODEC-NONE)) (res/Ok (bytes-to-f64-vec raw-u8 0 rows)))
-             (t
-              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw) (res/Ok (bytes-to-f64-vec raw 0 rows)))))))))))
-
-  ;; Lock-free pread i32 page reader with exact ulen/dlen & short-read validation.
-  (def- read-i32-page-pread ((fd i64) (pm f/DwChunkPageMeta) (chk-crc bool)) -> (res/Result i32-vec s/DwErr) (!fs-ro)
-    (let* ((doff (f/dwchunkpagemeta-data-off pm))
-           (dlen (f/dwchunkpagemeta-data-len pm))
-           (ulen (f/dwchunkpagemeta-uncomp-len pm))
-           (dcrc (f/dwchunkpagemeta-data-crc pm))
-           (rows (f/dwchunkpagemeta-rows pm))
-           (cod (f/dwchunkpagemeta-codec pm))
-           (need (fxshl rows 2)))
-      (cond
-        ((not (fx= ulen need))
-         (res/Err (s/DwErrCorrupt "i32 pread page uncomp_len != rows*4")))
-        ((and (fx= cod (f/CODEC-NONE)) (not (fx= dlen need)))
-         (res/Err (s/DwErrCorrupt "i32 pread CODEC-NONE data_len != rows*4")))
-        (t
-         (let ((raw-u8 (fd-pread-u8 fd dlen doff)))
-           (cond
-             ((not (fx= (u8-vec-len raw-u8) dlen))
-              (res/Err (s/DwErrCorrupt "short pread on i32 page")))
-             ((and (fx= cod (f/CODEC-NONE)) (not chk-crc))
-              (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
-             ((not (fx= (bytes-crc32c raw-u8 0 dlen) dcrc))
-              (res/Err (s/DwErrCorrupt "i32 pread page CRC32C mismatch")))
-             ((fx= cod (f/CODEC-NONE)) (res/Ok (bytes-to-i32-vec raw-u8 0 rows)))
-             (t
-              (match (decompress-page (u8-vec-to-str raw-u8) cod ulen)
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw) (res/Ok (bytes-to-i32-vec raw 0 rows)))))))))))
-
-  ;; Evaluate all chunks of one stripe via lock-free fd-pread-u8 (zero mmap_lock / TLB shootdowns across T=8!).
+  ;; Evaluate all chunks of one pread-opened ALNDW1 stripe for Q1.
   (def- q1-stripe-chunks-pread ((fd i64) (pts (pvec f/DwChunkPageMeta)) (preg (pvec f/DwChunkPageMeta))
                                 (pamt (pvec f/DwChunkPageMeta)) (pqty (pvec f/DwChunkPageMeta))
                                 (ci i64) (nc i64) (ts-full bool) (chk-crc bool)
                                 (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64)
                                 (cnt i64) (sa f64) (sq i64)) -> (res/Result (tuple i64 f64 i64) s/DwErr) (!fs-ro !try)
-    (if (fx>= ci nc)
-      (res/Ok (vec cnt sa sq))
-      (match (read-i32-page-pread fd (pvec-ref preg ci) chk-crc)
-        ((res/Err e) (res/Err e))
-        ((res/Ok reg-v)
-          (let* ((rows (i32-vec-len reg-v))
-                 (sel (i32-vec-filter-range reg-v 0 rows reg-eq reg-eq))
-                 (k (i32-vec-len sel))
-                 (min-nan (s/dw-f64-nan-p min-amt)))
-            (if (fx= k 0)
-              (q1-stripe-chunks-pread fd pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt cnt sa sq)
-              (match (read-f64-page-pread fd (pvec-ref pamt ci) chk-crc)
-                ((res/Err e) (res/Err e))
-                ((res/Ok amt-v)
-                  (match (read-i32-page-pread fd (pvec-ref pqty ci) chk-crc)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok qty-v)
-                      (cond
-                        ((or (not (fx= (f64-vec-len amt-v) rows)) (not (fx= (i32-vec-len qty-v) rows)))
-                         (res/Err (s/DwErrCorrupt "mismatched Q1 pread chunk row counts")))
-                        (ts-full
-                         (let ((r (q1-chunk-sel-nots amt-v qty-v sel 0 k min-amt min-nan cnt sa sq)))
-                           (q1-stripe-chunks-pread fd pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt
-                                                   (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))
-                        (t
-                         (match (read-i64-page-pread fd (pvec-ref pts ci) chk-crc)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok ts-v)
-                            (if (not (fx= (i64-vec-len ts-v) rows))
-                              (res/Err (s/DwErrCorrupt "mismatched Q1 pread ts chunk row count"))
-                              (let ((r (q1-chunk-sel-ts ts-v amt-v qty-v sel 0 k ts-lo ts-hi min-amt min-nan cnt sa sq)))
-                                (q1-stripe-chunks-pread fd pts preg pamt pqty (fx+ ci 1) nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt
-                                                        (vec-ref r 0) (vec-ref r 1) (vec-ref r 2))))))))))))))))))
+    (q1-stripe-chunks-io nil fd pts preg pamt pqty ci nc ts-full chk-crc ts-lo ts-hi reg-eq min-amt cnt sa sq))
 
   ;; Strided round-robin stripe scanner: uses direct mmap for single-thread (step==1) and lock-free pread for T>1!
   (def- q1-stripes-strided-mmap ((sdir str) (sc s/DwSchema) (snames (pvec str)) (si i64) (step i64) (ns i64)

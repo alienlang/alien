@@ -1,0 +1,645 @@
+;;; audio_rt.x64_audit_common -- Shared internal decoded x86-64 ELF64 / Windows x64 COFF
+;;; audit helpers (ABI suffixes, `.rodata` constant checks, RIP/reloc maps, epilogue span
+;;; binary search, base-register role dataflow, CFG loop bounds, and `div`/`ring_push_n` checks).
+;;; Pure (`--caps none --strict-types`).
+(module audio_rt.x64_audit_common
+  (export
+    abi-suffixes fp-suffixes starts-with-p add-err rd-u32 check-ro-u32x4
+    check-ro-u32x8 check-ro-u64x2 parse-hex8 check-nop-gap ends-with-term-p rev-prepend-insns
+    build-rip-map build-ro-map audit-rip-have-relocs is-gpr-save-p is-gpr-rest-p insns-to-vec
+    build-ret-set find-ret-indices collect-ep-spans hits-open-closed-p writes-gpr-p reads-sp-bp-p
+    audit-all-getters audit-ring-push-order ROLE-UNK ROLE-SLAB ROLE-HOST-IN ROLE-HOST-OUT
+    ro-slab-spans br-target collect-be-targets role-fix audit-proc-mem-loop build-off-idx
+    build-loop-prefs loop-has-progress-p clobbers-eflags-p proc-max-back-edges collect-br-targets audit-div-guard
+    scan-io-accesses)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.x64_obj_elf :as oe)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.emit_x64_rt :as rt)
+  (import audio_rt.emit_x64_vec :as vec)
+
+  ;; Exact ordered list of the 18 C ABI function suffixes.
+  (def abi-suffixes () -> (list str)
+    (list "_abi_version" "_layout_hash" "_slab_bytes" "_slab_align" "_max_frames"
+          "_channels_in" "_channels_out" "_latency_frames" "_ring_capacity"
+          "_init" "_param_set" "_table_set" "_bank_set" "_prefault" "_position"
+          "_ring_push_n" "_process" "_process_interleaved"))
+
+  ;; The 5 FP-touching ABI suffixes requiring `xmm6..15` preservation + MXCSR isolation + `vzeroupper`.
+  (def fp-suffixes () -> (list str)
+    (list "_init" "_param_set" "_bank_set" "_process" "_process_interleaved"))
+
+  ;; Prefix helper.
+  (def starts-with-p ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; Append non-empty error string `e` onto `errs`.
+  (def add-err ((errs (list str)) (e str)) -> (list str)
+    (if (equal e "") errs (cons e errs)))
+
+  ;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
+  (def rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off)
+          (fxor (fxshl (byte bs (fx+ off 1)) 8)
+                (fxor (fxshl (byte bs (fx+ off 2)) 16)
+                      (fxshl (byte bs (fx+ off 3)) 24)))))
+
+  ;; Verify a 16-byte splatted 32-bit constant at `off` in `ro`.
+  (def check-ro-u32x4 ((ro str) (off i64) (w i64)) -> bool
+    (and (fx>= off 0) (fx<= (fx+ off 16) (len ro))
+         (fx= (rd-u32 ro off) w) (fx= (rd-u32 ro (fx+ off 4)) w)
+         (fx= (rd-u32 ro (fx+ off 8)) w) (fx= (rd-u32 ro (fx+ off 12)) w)))
+
+  ;; Verify a 32-byte splatted 32-bit constant at `off` in `ro`.
+  (def check-ro-u32x8 ((ro str) (off i64) (w i64)) -> bool
+    (and (check-ro-u32x4 ro off w) (check-ro-u32x4 ro (fx+ off 16) w)))
+
+  ;; Verify a 16-byte splatted 64-bit `(lo, hi)` constant at `off` in `ro`.
+  (def check-ro-u64x2 ((ro str) (off i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= off 0) (fx<= (fx+ off 16) (len ro))
+         (fx= (rd-u32 ro off) lo) (fx= (rd-u32 ro (fx+ off 4)) hi)
+         (fx= (rd-u32 ro (fx+ off 8)) lo) (fx= (rd-u32 ro (fx+ off 12)) hi)))
+
+  ;; Parse lowercase hex digit to `0..15`, or `-1`.
+  (def- hex-val ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          (t -1)))
+
+  ;; Parse 8 lowercase hex characters starting at `pos` to u32, or `-1`.
+  (def parse-hex8 ((s str) (pos i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i 8) acc
+      (let ((d (hex-val (byte s (fx+ pos i)))))
+        (if (fx< d 0) -1 (parse-hex8 s pos (fx+ i 1) (fxor (fxshl acc 4) d))))))
+
+  ;; Verify every byte in `text[pos..lim)` is `0x90` (NOP) or `0xCC` (INT3).
+  (def check-nop-gap ((text str) (pos i64) (lim i64)) -> bool
+    (cond ((fx>= pos lim) t)
+          ((or (fx= (byte text pos) 144) (fx= (byte text pos) 204)) (check-nop-gap text (fx+ pos 1) lim))
+          (t nil)))
+
+  ;; True when `insns` ends in `OP-RET` or `OP-JMP`.
+  (def ends-with-term-p ((insns (list dec/DecInsn))) -> bool
+    (if (null insns) nil
+      (let ((last (nth (fx- (len insns) 1) insns)))
+        (or (fx= (dec/decinsn-op last) (dec/OP-RET)) (fx= (dec/decinsn-op last) (dec/OP-JMP))))))
+
+  ;; Prepend elements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def rev-prepend-insns ((xs (list dec/DecInsn)) (acc (list dec/DecInsn))) -> (list dec/DecInsn)
+    (if (null xs) acc (rev-prepend-insns (cdr xs) (cons (car xs) acc))))
+
+  ;; Build `disp-off -> DecInsn` map for RIP-relative instructions.
+  (def build-rip-map ((insns (list dec/DecInsn)) (acc (map i64 dec/DecInsn))) -> (map i64 dec/DecInsn)
+    (if (null insns) acc
+      (let ((ins (car insns)))
+        (if (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2) (fx>= (dec/decinsn-disp-off ins) 0))
+          (build-rip-map (cdr insns) (map-put acc (dec/decinsn-disp-off ins) ins))
+          (build-rip-map (cdr insns) acc)))))
+
+  ;; Build `name -> ObjSym` map for certified `.rdata`/`.rodata` symbols.
+  (def build-ro-map ((rs (list oe/ObjSym)) (acc (map str oe/ObjSym))) -> (map str oe/ObjSym)
+    (if (null rs) acc (build-ro-map (cdr rs) (map-put acc (oe/objsym-name (car rs)) (car rs)))))
+
+  ;; Verify every decoded RIP-relative instruction in `.text` carries a matching relocation.
+  (def audit-rip-have-relocs ((tag str) (insns (list dec/DecInsn)) (rel-syms (map i64 str)) (errs (list str))) -> (list str)
+    (if (null insns) errs
+      (let ((ins (car insns)))
+        (if (and (dec/decinsn-has-mem ins) (fx= (dec/decinsn-mem-base ins) -2)
+                 (null (map-get rel-syms (dec/decinsn-disp-off ins))))
+          (audit-rip-have-relocs tag (cdr insns) rel-syms
+            (cons (cat tag "unrelocated RIP-relative instruction at " (str (dec/decinsn-off ins))) errs))
+          (audit-rip-have-relocs tag (cdr insns) rel-syms errs)))))
+
+  ;; True when `i` is 64-bit GPR save `mov [rsp + disp], r64[reg]`.
+  (def is-gpr-save-p ((i dec/DecInsn) (reg i64) (disp i64)) -> bool
+    (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)
+         (fx= (dec/decinsn-mem-base i) 4) (fx= (dec/decinsn-mem-idx i) -1)
+         (fx= (dec/decinsn-mem-disp i) disp) (fx= (dec/decinsn-width i) 8)
+         (fx= (dec/decinsn-src1 i) reg)))
+
+  ;; True when `i` is 64-bit GPR restore `mov r64[reg], [rsp + disp]`.
+  (def is-gpr-rest-p ((i dec/DecInsn) (reg i64) (disp i64)) -> bool
+    (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (dec/decinsn-has-mem i) (not (dec/decinsn-mem-write i))
+         (fx= (dec/decinsn-mem-base i) 4) (fx= (dec/decinsn-mem-idx i) -1)
+         (fx= (dec/decinsn-mem-disp i) disp) (fx= (dec/decinsn-width i) 8)
+         (fx= (dec/decinsn-dst i) reg)))
+
+  ;; Fill `!vec` of decoded instructions from linked list `insns` in O(N).
+  (def- fill-insn-vec ((xs (list dec/DecInsn)) (v (!vec dec/DecInsn)) (i i64)) -> (vec dec/DecInsn)
+    (if (null xs) v (fill-insn-vec (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+
+  ;; Convert decoded instruction list to an O(1)-indexed vector (returns empty vec for `nil`).
+  (def insns-to-vec ((xs (list dec/DecInsn))) -> (vec dec/DecInsn)
+    (if (null xs) (vec)
+      (fill-insn-vec xs (vec-make (len xs) (car xs)) 0)))
+
+  ;; Build O(1) lookup set `ret-idx -> t` from `ret-idxs`.
+  (def build-ret-set ((rs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null rs) acc (build-ret-set (cdr rs) (map-put acc (car rs) t))))
+
+  ;; Collect instruction indices of all `OP-RET` instructions.
+  (def find-ret-indices ((insns (list dec/DecInsn)) (idx i64) (acc (list i64))) -> (list i64)
+    (if (null insns) (reverse acc)
+      (find-ret-indices (cdr insns) (fx+ idx 1)
+                        (if (fx= (dec/decinsn-op (car insns)) (dec/OP-RET)) (cons idx acc) acc))))
+
+  ;; Pack ascending `(start-pc, ret-pc)` epilogue spans into a flat `i64-vec` in O(m).
+  (def- pack-ep-spans ((iv (vec dec/DecInsn)) (ret-idxs (list i64)) (k i64) (j i64)
+                      (out !i64-vec)) -> (pair i64-vec i64)
+    (if (null ret-idxs) (cons out j)
+      (let ((ri (car ret-idxs)))
+        (if (fx>= ri k)
+          (let ((o (fxshl j 1)))
+            (pack-ep-spans iv (cdr ret-idxs) k (fx+ j 1)
+              (i64-vec-set (i64-vec-set out o (dec/decinsn-off (at iv (fx- ri k))))
+                           (fx+ o 1) (dec/decinsn-off (at iv ri)))))
+          (pack-ep-spans iv (cdr ret-idxs) k j out)))))
+
+  ;; Collect monotone packed `(start-pc, ret-pc)` epilogue spans backing off `k` instructions before each `ret`.
+  (def collect-ep-spans ((iv (vec dec/DecInsn)) (ret-idxs (list i64)) (k i64)) -> (pair i64-vec i64)
+    (pack-ep-spans iv ret-idxs k 0 (i64-vec-make (fxshl (len ret-idxs) 1) 0)))
+
+  ;; Binary search largest index `j in [0, m)` with `lo[j] < pc` (or `-1` if none).
+  (def- bsearch-span-lo ((spans i64-vec) (pc i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) (fx- lo 1)
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (fx< (i64-vec-ref spans (fxshl mid 1)) pc)
+          (bsearch-span-lo spans pc (fx+ mid 1) hi)
+          (bsearch-span-lo spans pc lo mid)))))
+
+  ;; True when `pc` falls strictly inside `(lo, hi]` for any monotone span in packed `spans` (O(log m)).
+  (def hits-open-closed-p ((pc i64) (spans i64-vec) (m i64)) -> bool
+    (if (fx<= m 0) nil
+      (let ((j (bsearch-span-lo spans pc 0 m)))
+        (and (fx>= j 0) (fx<= pc (i64-vec-ref spans (fx+ (fxshl j 1) 1)))))))
+
+  ;; True when instruction `i` writes GPR `decinsn-dst`.
+  (def writes-gpr-p ((i dec/DecInsn)) -> bool
+    (let ((op (dec/decinsn-op i)) (sub (dec/decinsn-subop i)))
+      (cond
+        ((or (fx< (dec/decinsn-dst i) 0) (dec/decinsn-mem-write i)) nil)
+        ((not (dec/decinsn-is-fp i))
+         (and (not (fx= op (dec/OP-CMP))) (not (fx= op (dec/OP-TEST)))
+              (not (fx= op (dec/OP-NOP))) (not (fx= op (dec/OP-RET)))
+              (not (fx= op (dec/OP-JMP))) (not (fx= op (dec/OP-JCC)))
+              (not (fx= op (dec/OP-PUSH)))))
+        (t
+         (or (and (fx= op (dec/OP-VMOV)) (fx= sub 126) (not (dec/decinsn-has-mem i)))
+             (and (fx= op (dec/OP-VCVT)) (fx= sub 44))
+             (and (fx= op (dec/OP-VSHUF)) (fx= sub 197))
+             (and (fx= op (dec/OP-VSHUF)) (fx= sub 22) (not (dec/decinsn-has-mem i))))))))
+
+  ;; True when instruction `i` reads `rsp (4)` or `rbp (5)` as a GPR source operand.
+  (def reads-sp-bp-p ((i dec/DecInsn)) -> bool
+    (let ((s1 (dec/decinsn-src1 i)) (s2 (dec/decinsn-src2 i))
+          (op (dec/decinsn-op i)) (opc (dec/decinsn-subop i)))
+      (if (not (dec/decinsn-is-fp i))
+        (or (fx= s1 4) (fx= s1 5) (fx= s2 4) (fx= s2 5))
+        (and (not (dec/decinsn-has-mem i)) (or (fx= s2 4) (fx= s2 5))
+             (or (and (fx= op (dec/OP-VMOV)) (fx= opc 110))
+                 (and (fx= op (dec/OP-VCVT)) (fx= opc 42))
+                 (and (fx= op (dec/OP-VSHUF)) (or (fx= opc 196) (fx= opc 34))))))))
+
+  ;; Check one 2-instruction constant getter.
+  (def- audit-getter ((tag str) (chk-fp bool) (nm str) (insns (list dec/DecInsn)) (is64 bool) (lo i64) (hi i64)) -> (list str)
+    (if (not (fx= (len insns) 2))
+      (list (cat tag "getter " nm " must be exactly 2 instructions"))
+      (let ((i0 (nth 0 insns)) (i1 (nth 1 insns)))
+        (cond
+          ((and chk-fp (or (dec/decinsn-is-fp i0) (dec/decinsn-is-vex i0))) (list (cat tag "FP/VEX in getter " nm)))
+          ((not (fx= (dec/decinsn-op i1) (dec/OP-RET))) (list (cat tag "getter " nm " must end with ret")))
+          (is64
+           (if (and (fx= (dec/decinsn-op i0) (dec/OP-MOVABS)) (fx= (dec/decinsn-dst i0) 0)
+                    (fx= (dec/decinsn-imm i0) (fxand lo 4294967295))
+                    (fx= (dec/decinsn-imm-hi i0) (fxand hi 4294967295)))
+             nil (list (cat tag "getter " nm " movabs imm64 mismatch"))))
+          (t
+           (if (and (fx= (dec/decinsn-op i0) (dec/OP-MOV)) (fx= (dec/decinsn-dst i0) 0)
+                    (not (dec/decinsn-has-mem i0)) (fx= (dec/decinsn-width i0) 4)
+                    (fx= (dec/decinsn-imm i0) (fxand lo 4294967295)))
+             nil (list (cat tag "getter " nm " mov eax, imm32 mismatch"))))))))
+
+  ;; Audit all 9 constant getters.
+  (def audit-all-getters ((tag str) (chk-fp bool) (p sc/Program) (pfx str) (fmap (map str (list dec/DecInsn)))) -> (list str)
+    (let* ((k (sc/program-kernel p)) (lay (sc/program-layout p))
+           (lh (lay/layout-hash lay))
+           (specs (list (cons "_abi_version" (cons nil (cons (sc/ABI-VERSION) 0)))
+                        (cons "_layout_hash" (cons t (cons (fxand lh 4294967295) (fxshr lh 32))))
+                        (cons "_slab_bytes" (cons nil (cons (lay/layout-slab-bytes lay) 0)))
+                        (cons "_slab_align" (cons nil (cons (lay/layout-slab-align lay) 0)))
+                        (cons "_max_frames" (cons nil (cons (ir/kernel-max-frames k) 0)))
+                        (cons "_channels_in" (cons nil (cons (ir/kernel-chans-in k) 0)))
+                        (cons "_channels_out" (cons nil (cons (ir/kernel-chans-out k) 0)))
+                        (cons "_latency_frames" (cons nil (cons (sc/program-latency p) 0)))
+                        (cons "_ring_capacity" (cons nil (cons (fxshl 1 (ir/kernel-ring-log2 k)) 0))))))
+      (audit-getter-loop tag chk-fp pfx specs fmap nil)))
+
+  ;; Loop over 9 getter specs.
+  (def- audit-getter-loop ((tag str) (chk-fp bool) (pfx str) (specs (list (pair str (pair bool (pair i64 i64)))))
+                          (fmap (map str (list dec/DecInsn))) (errs (list str))) -> (list str)
+    (if (null specs) errs
+      (let* ((sp (car specs)) (nm (cat pfx (car sp))) (is64 (car (cdr sp)))
+             (lo (car (cdr (cdr sp)))) (hi (cdr (cdr (cdr sp)))))
+        (audit-getter-loop tag chk-fp pfx (cdr specs) fmap (append (audit-getter tag chk-fp nm (or (map-get fmap nm) nil) is64 lo hi) errs)))))
+
+  ;; Check `prod @ 128` publication ordering in `_ring_push_n`.
+  (def audit-ring-push-order ((tag str) (dup-msg str) (early-msg str) (insns (list dec/DecInsn)) (last-copy i64) (first-prod i64) (n-prod i64)) -> (list str)
+    (if (null insns)
+      (cond
+        ((fx= n-prod 0) (list (cat tag "_ring_push_n missing prod @ 128 publication")))
+        ((fx> n-prod 1) (list (cat tag dup-msg)))
+        ((and (fx>= last-copy 0) (fx< first-prod last-copy))
+         (list (cat tag early-msg)))
+        (t nil))
+      (let* ((i (car insns)) (o (dec/decinsn-off i))
+             (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
+             (is-prod (and wr (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-idx i) -1)
+                           (fx= (dec/decinsn-mem-disp i) 128) (fx= (dec/decinsn-width i) 4)))
+             (is-copy (and wr (fx= (dec/decinsn-mem-base i) 7) (fx= (dec/decinsn-width i) 8))))
+        (audit-ring-push-order tag dup-msg early-msg (cdr insns) (if is-copy o last-copy)
+                               (if (and is-prod (fx< first-prod 0)) o first-prod)
+                               (if is-prod (fx+ n-prod 1) n-prod)))))
+
+  ;; Pointer role lattice value: unknown or non-pointer register.
+  (def ROLE-UNK () -> i64 0)
+
+  ;; Pointer role lattice value: base pointer to audio slab (`rbx`/`rcx`/`rdi`).
+  (def ROLE-SLAB () -> i64 1)
+
+  ;; Pointer role lattice value: host input buffer or planar pointer array.
+  (def ROLE-HOST-IN () -> i64 2)
+
+  ;; Pointer role lattice value: host output buffer or planar pointer array.
+  (def ROLE-HOST-OUT () -> i64 3)
+
+  ;; Pointer role lattice value: dereferenced planar host output channel pointer.
+  (def- ROLE-HOST-OUT-CH () -> i64 4)
+
+  ;; Pointer role lattice value: derived writable slab pointer (base offset tracked in `r + 64`).
+  (def- ROLE-SLAB-WR () -> i64 5)
+
+  ;; Pointer role lattice value: derived event-stage slab pointer (base offset tracked in `r + 64`).
+  (def- ROLE-SLAB-ES () -> i64 6)
+
+  ;; Pointer role lattice value: pointer into certified `.rodata` parameter metadata table.
+  (def- ROLE-PARAM-META () -> i64 7)
+
+  ;; Pointer role lattice value: validated slab byte offset loaded from parameter metadata.
+  (def- ROLE-PARAM-OFF () -> i64 8)
+
+  ;; Pointer role lattice value: pointer into certified read-only `.rodata` constant pool.
+  (def- ROLE-RODATA () -> i64 9)
+
+  ;; Collect read-only slab byte spans `(lo . hi)` that `_process` may never write directly.
+  (def ro-slab-spans ((p sc/Program) (rs (list ir/Region)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rs) (cons (cons 0 256) acc)
+      (let* ((r (car rs)) (kd (ir/region-kind r)))
+        (if (or (equal kd (ir/KParam)) (equal kd (ir/KTable)) (equal kd (ir/KMailbox)))
+          (if-some (pl (lay/layout-find (sc/program-layout p) (ir/region-name r)))
+            (let ((o (lay/placed-offset pl))) (ro-slab-spans p (cdr rs) (cons (cons o (fx+ o (ir/region-bytes r))) acc)))
+            (ro-slab-spans p (cdr rs) acc))
+          (ro-slab-spans p (cdr rs) acc)))))
+
+  ;; True when `[off, off + w)` overlaps any span in `spans`.
+  (def- hits-ro-span-p ((off i64) (w i64) (spans (list (pair i64 i64)))) -> bool
+    (cond ((null spans) nil)
+          ((and (fx< off (cdr (car spans))) (fx< (car (car spans)) (fx+ off w))) t)
+          (t (hits-ro-span-p off w (cdr spans)))))
+
+  ;; Update abstract GPR base-register role map `rm` for one decoded instruction `i`.
+  (def- step-role-map ((i dec/DecInsn) (rm (map i64 i64)) (rel-syms (map i64 str))
+                      (ro-spans (list (pair i64 i64))) (slab-sz i64) (esoff i64) (interleaved bool)) -> (map i64 i64)
+    (let ((op (dec/decinsn-op i)) (dst (dec/decinsn-dst i)))
+      (cond
+        ((or (not (writes-gpr-p i)) (fx= dst 4) (fx= dst 5)) rm)
+        ((and (fx= op (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) -2))
+         (let ((is-pm (equal (map-get rel-syms (dec/decinsn-disp-off i)) "Lparam_meta")))
+           (map-put rm dst (if is-pm (ROLE-PARAM-META) (ROLE-RODATA)))))
+        ((and (fx= op (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-idx i) -1)
+              (fx= (dec/decinsn-width i) 8))
+         (let ((d (dec/decinsn-mem-disp i)))
+           (cond
+             ((and (fx>= esoff 0) (fx= d esoff)) (map-put (map-put rm dst (ROLE-SLAB-ES)) (fx+ dst 64) d))
+             ((and (fx>= d 0) (fx< d slab-sz) (not (hits-ro-span-p d 1 ro-spans)))
+              (map-put (map-put rm dst (ROLE-SLAB-WR)) (fx+ dst 64) d))
+             (t (map-put rm dst (ROLE-UNK))))))
+        ((and (fx= op (dec/OP-LEA)) (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-idx i) -1)
+              (fx= (dec/decinsn-width i) 8))
+         (let* ((b (dec/decinsn-mem-base i))
+                (br (or (map-get rm b) (ROLE-UNK))))
+           (if (or (fx= br (ROLE-SLAB-WR)) (fx= br (ROLE-SLAB-ES)))
+             (map-put (map-put rm dst br) (fx+ dst 64) (fx+ (or (map-get rm (fx+ b 64)) 0) (dec/decinsn-mem-disp i)))
+             (map-put rm dst (ROLE-UNK)))))
+        ((and (not interleaved) (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-base i) 13)
+              (fx= (dec/decinsn-width i) 8))
+         (map-put rm dst (ROLE-HOST-OUT-CH)))
+        ((and (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i)
+              (fx= (or (map-get rm (dec/decinsn-mem-base i)) (ROLE-UNK)) (ROLE-PARAM-META))
+              (fx= (dec/decinsn-mem-disp i) 24) (fx= (dec/decinsn-width i) 4))
+         (map-put rm dst (ROLE-PARAM-OFF)))
+        ((and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i)))
+         (let ((rd (or (map-get rm dst) (ROLE-UNK)))
+               (rs (or (map-get rm (dec/decinsn-src1 i)) (ROLE-UNK))))
+           (cond
+             ((or (fx= rd (ROLE-PARAM-META)) (fx= rs (ROLE-PARAM-META))) (map-put rm dst (ROLE-PARAM-META)))
+             ((and (fx= rs (ROLE-SLAB-ES)) (fx= rd (ROLE-UNK)))
+              (map-put (map-put rm dst (ROLE-SLAB-ES)) (fx+ dst 64) (or (map-get rm (fx+ (dec/decinsn-src1 i) 64)) 0)))
+             (t (map-put rm dst (ROLE-UNK))))))
+        ((and (fx= op (dec/OP-MOV)) (not (dec/decinsn-has-mem i)) (fx>= (dec/decinsn-src1 i) 0) (fx= (dec/decinsn-width i) 8))
+         (let ((s (dec/decinsn-src1 i)))
+           (map-put (map-put rm dst (or (map-get rm s) (ROLE-UNK))) (fx+ dst 64) (or (map-get rm (fx+ s 64)) 0))))
+        (t (let ((r1 (map-put rm dst (ROLE-UNK))))
+             (if (or (fx= op (dec/OP-DIV)) (fx= op (dec/OP-IDIV))) (map-put r1 2 (ROLE-UNK)) r1))))))
+
+  ;; Role-map meet at a control-flow join: keep a register role and slab offset only where both maps agree.
+  (def- role-meet ((a (map i64 i64)) (b (map i64 i64)) (r i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (fx>= r 16) acc
+      (let* ((ra (or (map-get a r) (ROLE-UNK))) (oa (or (map-get a (fx+ r 64)) 0))
+             (ok (and (fx= ra (or (map-get b r) (ROLE-UNK)))
+                      (or (not (or (fx= ra (ROLE-SLAB-WR)) (fx= ra (ROLE-SLAB-ES)))) (fx= oa (or (map-get b (fx+ r 64)) 0))))))
+        (role-meet a b (fx+ r 1) (if ok (map-put (map-put acc r ra) (fx+ r 64) oa) acc)))))
+
+  ;; True when every role (and slab offset) of `h` also holds in `c`.
+  (def- role-sub-p ((h (map i64 i64)) (c (map i64 i64)) (r i64)) -> bool
+    (if (fx>= r 16) t
+      (let ((rh (or (map-get h r) (ROLE-UNK))))
+        (and (or (fx= rh (ROLE-UNK))
+                 (and (fx= rh (or (map-get c r) (ROLE-UNK)))
+                      (or (not (or (fx= rh (ROLE-SLAB-WR)) (fx= rh (ROLE-SLAB-ES))))
+                          (fx= (or (map-get h (fx+ r 64)) 0) (or (map-get c (fx+ r 64)) 0)))))
+             (role-sub-p h c (fx+ r 1))))))
+
+  ;; Role map holding at offset `o`, meeting fallthrough, forward-branch, and back-edge fixpoint states.
+  (def- role-join-at ((o i64) (rl (map i64 i64)) (live bool) (jt (map i64 (map i64 i64)))
+                     (be (map i64 (map i64 i64)))) -> (map i64 i64)
+    (let* ((js (map-get jt o)) (bs (map-get be o))
+           (r0 (cond ((null js) rl) (live (role-meet rl js 0 (map))) (t js))))
+      (cond ((null bs) r0) ((and (null js) (not live)) bs) (t (role-meet r0 bs 0 (map))))))
+
+  ;; Branch target offset of `i`, or -1 when not `jmp`/`jcc`.
+  (def br-target ((i dec/DecInsn)) -> i64
+    (if (or (fx= (dec/decinsn-op i) (dec/OP-JMP)) (fx= (dec/decinsn-op i) (dec/OP-JCC))) (dec/decinsn-target i) -1))
+
+  ;; Role-only pass returning the meet of every back-edge state per loop-head offset.
+  (def- role-pass ((insns (list dec/DecInsn)) (rel-syms (map i64 str)) (ro-spans (list (pair i64 i64)))
+                  (slab-sz i64) (esoff i64) (interleaved bool) (be (map i64 (map i64 i64))) (rl (map i64 i64))
+                  (live bool) (jt (map i64 (map i64 i64))) (bk (map i64 (map i64 i64)))) -> (map i64 (map i64 i64))
+    (if (null insns) bk
+      (let* ((i (car insns)) (o (dec/decinsn-off i)) (tgt (br-target i))
+             (rm1 (step-role-map i (role-join-at o rl live jt be) rel-syms ro-spans slab-sz esoff interleaved))
+             (fwd (fx> tgt o)) (pv (map-get (if fwd jt bk) tgt))
+             (nv (if (null pv) rm1 (role-meet pv rm1 0 (map)))))
+        (role-pass (cdr insns) rel-syms ro-spans slab-sz esoff interleaved be rm1
+                   (not (or (fx= (dec/decinsn-op i) (dec/OP-JMP)) (fx= (dec/decinsn-op i) (dec/OP-RET))))
+                   (if fwd (map-put jt tgt nv) jt) (if (and (fx>= tgt 0) (not fwd)) (map-put bk tgt nv) bk)))))
+
+  ;; Merge back-edge states `bk` into loop-head map `be` via meet.
+  (def- be-merge ((ks (list i64)) (bk (map i64 (map i64 i64))) (be (map i64 (map i64 i64))) (chg bool))
+      -> (pair (map i64 (map i64 i64)) bool)
+    (if (null ks) (cons be chg)
+      (let* ((k (car ks)) (n (map-get bk k)) (p (map-get be k)) (m (if (null p) n (role-meet p n 0 (map)))))
+        (be-merge (cdr ks) bk (map-put be k m) (or chg (null p) (not (role-sub-p p m 0)))))))
+
+  ;; Collect every back-edge (`tgt <= off`) target offset into a map.
+  (def collect-be-targets ((insns (list dec/DecInsn)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null insns) acc
+      (let* ((i (car insns)) (tgt (br-target i)))
+        (collect-be-targets (cdr insns)
+                            (if (and (fx>= tgt 0) (fx<= tgt (dec/decinsn-off i))) (map-put acc tgt 1) acc)))))
+
+  ;; Bounded fixpoint of loop-head role maps (fail closed).
+  (def role-fix ((insns (list dec/DecInsn)) (rel-syms (map i64 str)) (ro-spans (list (pair i64 i64)))
+                 (slab-sz i64) (esoff i64) (interleaved bool) (rm0 (map i64 i64)) (be (map i64 (map i64 i64)))
+                 (n i64)) -> (map i64 (map i64 i64))
+    (let* ((bk (role-pass insns rel-syms ro-spans slab-sz esoff interleaved be rm0 t (map) (map)))
+           (pr (be-merge (map-keys bk) bk be nil)))
+      (if (or (not (cdr pr)) (fx>= n 64)) (car pr)
+        (role-fix insns rel-syms ro-spans slab-sz esoff interleaved rm0 (car pr) (fx+ n 1)))))
+
+  ;; Forward scan tracking base-register roles, rejecting unauthorized slab/host/arbitrary stores, and checking publications.
+  (def audit-proc-mem-loop ((tag str) (be-role-msg str) (chk-sib0 bool) (nm str) (insns (list dec/DecInsn)) (rel-syms (map i64 str))
+                            (ro-spans (list (pair i64 i64))) (slab-sz i64) (esoff i64) (co i64)
+                            (interleaved bool) (rl (map i64 i64))
+                            (first-cons i64) (n-cons i64) (first-pos i64) (n-pos i64)
+                            (last-es-wr i64) (last-out-wr i64) (errs (list str))
+                            (tg (map i64 i64)) (live bool) (jt (map i64 (map i64 i64))) (hd (map i64 (map i64 i64)))
+                            (be (map i64 (map i64 i64)))) -> (list str)
+    (if (null insns)
+      (let* ((e1 (cond ((fx= n-cons 0) (cons (cat tag "missing cons @ 256 publication in " nm) errs))
+                       ((fx> n-cons 1) (cons (cat tag "duplicate/early cons @ 256 store in " nm) errs))
+                       (t errs)))
+             (e2 (cond ((fx= n-pos 0) (cons (cat tag "missing pos @ 260 publication in " nm) e1))
+                       ((fx> n-pos 1) (cons (cat tag "duplicate/early pos @ 260 store in " nm) e1))
+                       (t e1)))
+             (e3 (if (and (fx>= last-es-wr 0) (fx>= first-cons 0) (fx< first-cons last-es-wr))
+                   (cons (cat tag "cons @ 256 published before event_stage writes in " nm) e2) e2))
+             (e4 (if (and (fx> co 0) (or (fx< last-out-wr 0) (and (fx>= first-pos 0) (fx< first-pos last-out-wr))))
+                   (cons (cat tag "pos @ 260 published before host output writes in " nm) e3) e3)))
+        e4)
+      (let* ((i (car insns)) (o (dec/decinsn-off i))
+             (rm (role-join-at o rl live jt be))
+             (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
+             (mb (dec/decinsn-mem-base i)) (mi (dec/decinsn-mem-idx i))
+             (md (dec/decinsn-mem-disp i)) (mw (dec/decinsn-width i))
+             (br (or (map-get rm mb) (ROLE-UNK)))
+             (ir-role (if (fx>= mi 0) (or (map-get rm mi) (ROLE-UNK)) (ROLE-UNK)))
+             (is-slab-direct (and wr (fx= mb 3) (fx= mi -1)))
+             (is-slab-sib (and wr (fx= mb 3) (fx>= mi 0)))
+             (e-wr
+               (cond
+                 ((or (not wr) (fx= mb 4)) "")
+                 (is-slab-direct
+                  (if (or (fx< md 0) (fx> (fx+ md mw) slab-sz) (hits-ro-span-p md mw ro-spans))
+                    (cat tag "forbidden slab write [rbx+" (str md) "] into read-only/header/OOB in " nm)
+                    ""))
+                 (is-slab-sib
+                  (if (or (and (fx= md 0) (fx= (dec/decinsn-mem-scale i) 1) (fx= ir-role (ROLE-PARAM-OFF)))
+                          (and (fx>= md 0) (fx< md slab-sz) (not (hits-ro-span-p md mw ro-spans))))
+                    ""
+                    (cat tag "unvalidated SIB slab store [rbx+idx*s+" (str md) "] in " nm " at " (str o))))
+                 ((or (fx= br (ROLE-SLAB-WR)) (fx= br (ROLE-SLAB-ES)))
+                  (let ((ao (fx+ (or (map-get rm (fx+ mb 64)) 0) md)))
+                    (if (and (or (not chk-sib0) (fx= mi -1) (fx= md 0)) (fx>= md 0) (fx>= ao 0) (fx<= (fx+ ao mw) slab-sz)
+                             (not (hits-ro-span-p ao mw ro-spans))) ""
+                      (cat tag "slab-pointer store [slab+" (str ao) "] outside writable slab in " nm " at " (str o)))))
+                 ((or (fx= br (ROLE-HOST-OUT-CH)) (and interleaved (fx= br (ROLE-HOST-OUT))))
+                  "")
+                 (t (cat tag "store through unauthorized/unknown base reg " (str mb) " in " nm " at " (str o)))))
+             (is-cons (and is-slab-direct (fx= md 256) (fx= mw 4)))
+             (is-pos (and is-slab-direct (fx= md 260) (fx= mw 4)))
+             (fc1 (if (and is-cons (fx< first-cons 0)) o first-cons))
+             (nc1 (if is-cons (fx+ n-cons 1) n-cons))
+             (fp1 (if (and is-pos (fx< first-pos 0)) o first-pos))
+             (np1 (if is-pos (fx+ n-pos 1) n-pos))
+             (es1 (if (and wr (fx= br (ROLE-SLAB-ES))) o last-es-wr))
+             (out1 (if (and wr (or (fx= br (ROLE-HOST-OUT-CH)) (and interleaved (fx= br (ROLE-HOST-OUT))))) o last-out-wr))
+             (rm1 (step-role-map i rm rel-syms ro-spans slab-sz esoff interleaved))
+             (op (dec/decinsn-op i)) (tgt (br-target i))
+             (hd1 (if (null (map-get tg o)) hd (map-put hd o rm)))
+             (jt1 (if (fx<= tgt o) jt
+                    (map-put jt tgt (let ((pj (map-get jt tgt))) (if (null pj) rm1 (role-meet pj rm1 0 (map)))))))
+             (e-be (if (and (fx>= tgt 0) (fx<= tgt o)
+                            (let ((h (map-get hd1 tgt))) (or (null h) (not (role-sub-p h rm1 0)))))
+                     (cat tag be-role-msg nm " at " (str o))
+                     "")))
+        (audit-proc-mem-loop tag be-role-msg chk-sib0 nm (cdr insns) rel-syms ro-spans slab-sz esoff co interleaved rm1
+                             fc1 nc1 fp1 np1 es1 out1 (add-err (add-err errs e-wr) e-be)
+                             tg (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET)))) jt1 hd1 be))))
+
+  ;; Build `off -> idx` map for CFG checks.
+  (def build-off-idx ((insns (list dec/DecInsn)) (i i64) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null insns) acc (build-off-idx (cdr insns) (fx+ i 1) (map-put acc (dec/decinsn-off (car insns)) i))))
+
+  ;; Precompute prefix sums of non-`rsp` `add`/`sub` steps and `cmp`/`test` instructions over `iv[0..n)`.
+  (def build-loop-prefs ((iv (vec dec/DecInsn)) (i i64) (n i64) (ps !i32-vec) (pc !i32-vec))
+      -> (pair i32-vec i32-vec)
+    (if (fx>= i n) (cons ps pc)
+      (let* ((ins (at iv i)) (op (dec/decinsn-op ins))
+             (is-st (and (fx= op (dec/OP-ALU)) (or (fx= (dec/decinsn-subop ins) 0) (fx= (dec/decinsn-subop ins) 5))
+                         (not (fx= (dec/decinsn-dst ins) 4))))
+             (is-cm (or (fx= op (dec/OP-CMP)) (fx= op (dec/OP-TEST))))
+             (s1 (fx+ (i32-vec-ref ps i) (if is-st 1 0)))
+             (c1 (fx+ (i32-vec-ref pc i) (if is-cm 1 0))))
+        (build-loop-prefs iv (fx+ i 1) n (i32-vec-set ps (fx+ i 1) s1) (i32-vec-set pc (fx+ i 1) c1)))))
+
+  ;; True when range `iv[i..hi]` contains an exit `jcc` past `end-off` or at `end-off`.
+  (def- loop-has-exit-jcc-p ((iv (vec dec/DecInsn)) (i i64) (hi i64) (end-off i64)) -> bool
+    (if (fx> i hi) nil
+      (let ((ins (at iv i)))
+        (if (and (fx= (dec/decinsn-op ins) (dec/OP-JCC))
+                 (or (fx> (dec/decinsn-target ins) end-off) (fx= (dec/decinsn-off ins) end-off)))
+          t
+          (loop-has-exit-jcc-p iv (fx+ i 1) hi end-off)))))
+
+  ;; Check loop `[lo, hi]` has advancing non-`rsp` step, `cmp`/`test` (both O(1)), and exit `jcc`.
+  (def loop-has-progress-p ((iv (vec dec/DecInsn)) (ps i32-vec) (pc i32-vec) (lo i64) (hi i64) (end-off i64)) -> bool
+    (and (fx> (i32-vec-ref ps (fx+ hi 1)) (i32-vec-ref ps lo))
+         (fx> (i32-vec-ref pc (fx+ hi 1)) (i32-vec-ref pc lo))
+         (or (fx= (dec/decinsn-op (at iv hi)) (dec/OP-JCC))
+             (loop-has-exit-jcc-p iv lo hi end-off))))
+
+  ;; True when instruction `ins` modifies EFLAGS.
+  (def clobbers-eflags-p ((ins dec/DecInsn)) -> bool
+    (let ((op (dec/decinsn-op ins)))
+      (or (fx= op (dec/OP-ALU)) (fx= op (dec/OP-CMP)) (fx= op (dec/OP-TEST))
+          (fx= op (dec/OP-SHIFT)) (fx= op (dec/OP-IMUL)) (fx= op (dec/OP-MUL))
+          (fx= op (dec/OP-NEG)) (fx= op (dec/OP-BSR)) (fx= op (dec/OP-IDIV)) (fx= op (dec/OP-DIV)))))
+
+  ;; Count `SFor` / `SLoopExit` loops inside statement list `ss`.
+  (def- count-ir-loops ((ss (list ir/Stmt)) (acc i64)) -> i64
+    (if (null ss) acc
+      (let ((n (match (car ss)
+                 ((ir/SFor _ _ body) (fx+ 1 (count-ir-loops body 0)))
+                 ((ir/SLoopExit _ _ _ body) (fx+ 1 (count-ir-loops body 0)))
+                 ((ir/SIf _ th el) (fx+ (count-ir-loops th 0) (count-ir-loops el 0)))
+                 (_ 0))))
+        (count-ir-loops (cdr ss) (fx+ acc n)))))
+
+  ;; Exact back-edge budget contributed by `emit-x64-cas-seg` channel groups.
+  (def- cas-chans-back-edges ((hoist (list ir/Stmt)) (cs (list opt/CascadeChan)) (acc i64)) -> i64
+    (cond
+      ((null cs) acc)
+      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
+       (cas-chans-back-edges hoist (cdr (cdr cs)) (fx+ acc 6)))
+      (t
+       (cas-chans-back-edges hoist (cdr cs)
+         (fx+ acc (if (not (null (opt/cas-widen-f32x4 hoist (car cs)))) 4 2))))))
+
+  ;; Exact IR-certified extra back-edge budget when `p` matches `opt/step-match-cascade-interchange`.
+  (def- cas-extra-back-edges ((p sc/Program)) -> i64
+    (let* ((k (sc/program-kernel p)) (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
+           (maxf (ir/kernel-max-frames k)))
+      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
+               (null (sc/program-delays p)) (equal (ir/step-kind (car sts)) (ir/SKFrame)))
+        (if-some (pl (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts))))
+          (let* ((cs (opt/cas-chans pl)) (nc (len cs))
+                 (per-ch (if (fx>= maxf 8) 4 2))
+                 (hist-l (if-some (xb (sc/step-xf-bank p 0))
+                           (if (fx> (sc/bankspec-warm-hist xb) 0) 1 0) 0)))
+            (fx+ hist-l (fx+ (fx* nc per-ch) (cas-chans-back-edges (opt/cas-hoist pl) cs 0))))
+          0)
+        0)))
+
+  ;; Count IR loops across all steps of `p` (accounting for crossfade warm-up and instance B copies).
+  (def- count-prog-step-loops ((sts (list ir/Step)) (has-banks bool) (acc i64)) -> i64
+    (if (null sts) acc
+      (let* ((c (count-ir-loops (ir/step-body (car sts)) 0))
+             (mult (if (and has-banks (equal (ir/step-kind (car sts)) (ir/SKFrame))) 4 1)))
+        (count-prog-step-loops (cdr sts) has-banks (fx+ acc (fx* c mult))))))
+
+  ;; Count total `WireIn` channels across `SKBlock` steps (each bulk-copied via 2 back-edges: YMM + tail).
+  (def- count-blk-in-wires ((sts (list ir/Step)) (sws (list (list sc/Wire))) (acc i64)) -> i64
+    (if (null sts) acc
+      (let ((add (match (ir/step-kind (car sts))
+                   ((ir/SKBlock _) (len (car sws)))
+                   (_ 0))))
+        (count-blk-in-wires (cdr sts) (cdr sws) (fx+ acc add)))))
+
+  ;; Compute certified upper bound on CFG back-edges in `_process`/`_process_interleaved` from `sc/Program` IR.
+  (def proc-max-back-edges ((p sc/Program) (interleaved bool)) -> i64
+    (let* ((k (sc/program-kernel p)) (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
+           (blk-in-l (fx* 2 (count-blk-in-wires sts (sc/program-step-wires p) 0)))
+           (nb (len (sc/program-banks p))) (np (len (sc/program-params p)))
+           (ir-l (count-prog-step-loops sts (fx> nb 0) 0))
+           (sfi-extra (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
+                               (null (sc/program-delays p)) (null (sc/program-banks p)) (fx>= ir-l 1))
+                        3 0))
+           (cas-extra (if (fx= sfi-extra 0) (cas-extra-back-edges p) 0))
+           (ro-extra (if (and (fx= sfi-extra 0) (fx= cas-extra 0)) (vec/bulk-readout-extra-be p) 0))
+           (direct-blk-io (and (not interleaved) (fx= sfi-extra 0) (fx= cas-extra 0) (not (null (vec/try-bulk-readout p)))))
+           (io-l (cond
+                   (direct-blk-io 0)
+                   (interleaved (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0)))
+                   (t (fx+ (fx* 2 ci) (fx* 2 co)))))
+           (base-l (fx+ (fx+ 8 (fx+ sfi-extra (fx+ cas-extra ro-extra)))
+                        (fx+ (if (fx> np 0) 1 0) (fx* nb 24)))))
+      (fx+ blk-in-l (fx+ io-l (fx+ base-l ir-l)))))
+
+  ;; Count how many `jmp`/`jcc` instructions target each byte offset (O(N log N)).
+  (def collect-br-targets ((insns (list dec/DecInsn)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null insns) acc
+      (let ((op (dec/decinsn-op (car insns))))
+        (if (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC)))
+          (let* ((t0 (dec/decinsn-target (car insns)))
+                 (c0 (or (map-get acc t0) 0)))
+            (collect-br-targets (cdr insns) (map-put acc t0 (fx+ c0 1))))
+          (collect-br-targets (cdr insns) acc)))))
+
+  ;; Verify 32-bit unsigned `OP-DIV` at `idx` is preceded by `xor edx, edx` and dominated by `test r, r; je <fwd>`.
+  (def audit-div-guard ((tag str) (nm str) (iv (vec dec/DecInsn)) (tcnt (map i64 i64)) (idx i64) (r-div i64)) -> str
+    (if (fx< idx 3)
+      (cat tag "unguarded div in " nm)
+      (let* ((i-div (at iv idx))
+             (div-end (fx+ (dec/decinsn-off i-div) (dec/decinsn-len i-div)))
+             (i-jz (at iv (fx- idx 1))) (i-tst (at iv (fx- idx 2))) (i-xor (at iv (fx- idx 3)))
+             (ok (and (null (map-get tcnt (dec/decinsn-off i-div)))
+                      (null (map-get tcnt (dec/decinsn-off i-jz)))
+                      (null (map-get tcnt (dec/decinsn-off i-tst)))
+                      (not (dec/decinsn-has-mem i-div)) (fx= (dec/decinsn-width i-div) 4)
+                      (fx>= r-div 0) (not (fx= r-div 2))
+                      (fx= (dec/decinsn-op i-xor) (dec/OP-ALU)) (fx= (dec/decinsn-subop i-xor) 6)
+                      (not (dec/decinsn-has-mem i-xor)) (fx= (dec/decinsn-width i-xor) 4)
+                      (fx= (dec/decinsn-dst i-xor) 2) (fx= (dec/decinsn-src1 i-xor) 2)
+                      (fx= (dec/decinsn-op i-tst) (dec/OP-TEST)) (not (dec/decinsn-has-mem i-tst))
+                      (fx= (dec/decinsn-width i-tst) 4)
+                      (fx= (dec/decinsn-dst i-tst) r-div) (fx= (dec/decinsn-src1 i-tst) r-div)
+                      (fx= (dec/decinsn-op i-jz) (dec/OP-JCC)) (fx= (dec/decinsn-cc i-jz) (enc/CC-E))
+                      (fx>= (dec/decinsn-target i-jz) div-end))))
+        (if ok "" (cat tag "div missing dominating xor edx,edx + forward zero guard in " nm)))))
+
+  ;; Scan planar vs interleaved host I/O accesses on `r12` (`in`) and `r13` (`out`).
+  (def scan-io-accesses ((insns (list dec/DecInsn)) (n-ptr64 i64) (n-flt32 i64)) -> (pair i64 i64)
+    (if (null insns) (cons n-ptr64 n-flt32)
+      (let* ((i (car insns))
+             (on-io (and (dec/decinsn-has-mem i) (or (fx= (dec/decinsn-mem-base i) 12) (fx= (dec/decinsn-mem-base i) 13))))
+             (is-p64 (and on-io (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-mem-write i)) (fx= (dec/decinsn-width i) 8)))
+             (is-f32 (and on-io (fx= (dec/decinsn-op i) (dec/OP-VMOV)) (fx= (dec/decinsn-width i) 4))))
+        (scan-io-accesses (cdr insns) (if is-p64 (fx+ n-ptr64 1) n-ptr64) (if is-f32 (fx+ n-flt32 1) n-flt32)))))
+)

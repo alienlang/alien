@@ -17,6 +17,7 @@
     emit-interp-band-gain emit-dct22 emit-compute-frame-features)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.nodes_rnn_vad_fft :as rvfft)
 
@@ -36,15 +37,12 @@
   (def safe-v4 ((u ir/Expr)) -> ir/Expr
     (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kf32x4 0.0))))
 
-  ;; Scale normalized `[-1, 1]` input `u` to clamped FloatS16 `[-32768.0f, 32767.0f]`.
-  (def scale-clamp-s16 ((u ir/Expr)) -> ir/Expr
-    (let ((f32 (ir/TF32)))
-      (safe-f
-        (ir/XFBin (ir/FPmin) f32
-                  (ir/XFBin (ir/FPmax) f32
-                            (safe-f (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 u (kf32 0.0)) (kf32 32768.0)))
-                            (kf32 -32768.0))
-                  (kf32 32767.0)))))
+  ;; Scale unit-range float sample `u` by `32768.0f`, flush subnormals/NaN, and clamp to `[-32768, 32767]`.
+  (def scale-clamp-s16 ((u ir/Expr)) -> ir/Expr (fc/scale-clamp-s16 u))
+
+  ;; Emit pure IEEE-754 `log10(x-e)` (`x >= 0.01f`, `< 2 ULP`, zero libm) binding `out-var`.
+  (def emit-log10-rn ((fused bool) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
+    (fc/emit-log10 fused pfx x-e out-var))
 
   ;; Fused/unfused multiply-add (`a * b + c`) for scalar or vector `ty`.
   (def fmac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
@@ -64,98 +62,49 @@
   (def- emit-zero-v4 ((rn str) (n i64)) -> ir/Stmt
     (ir/SFor "zi" (fx/ n 4) (list (ir/SStore (ir/TF32x4) rn (ir/IMulc 4 (ir/IVar "zi")) (kf32x4 0.0)))))
 
+  ;; Map `emit-zero-v4` over `(name . count)` pairs.
+  (def- emit-zero-v4-list ((xs (list (pair str i64)))) -> (list ir/Stmt)
+    (if (null xs) nil
+      (cons (emit-zero-v4 (car (car xs)) (cdr (car xs))) (emit-zero-v4-list (cdr xs)))))
+
   ;; Initialize all `KScratch` regions once at block start so `check.aln` sees every scratch region fully dominated.
   (def- emit-zero-rn-scratch () -> (list ir/Stmt)
-    (list
-      (emit-zero-v4 "rn_xwin" 960)
-      (emit-zero-v4 "rn_fre" 480) (emit-zero-v4 "rn_fim" 480)
-      (emit-zero-v4 "rn_zre" 480) (emit-zero-v4 "rn_zim" 480)
-      (emit-zero-v4 "rn_xre" 484) (emit-zero-v4 "rn_xim" 484)
-      (emit-zero-v4 "rn_pre" 484) (emit-zero-v4 "rn_pim" 484)
-      (emit-zero-v4 "rn_ex" 24) (emit-zero-v4 "rn_ep" 24) (emit-zero-v4 "rn_exp" 24)
-      (emit-zero-v4 "rn_ly" 24) (emit-zero-v4 "rn_tmp22" 24) (emit-zero-v4 "rn_g" 24)
-      (emit-zero-v4 "rn_gf" 484) (emit-zero-v4 "rn_feat" 44)
-      (emit-zero-v4 "rn_plp" 864) (emit-zero-v4 "rn_plp1" 864)
-      (emit-zero-v4 "rn_plp2" 864) (emit-zero-v4 "rn_plp3" 864)
-      (emit-zero-v4 "rn_xlp4" 240)
-      (emit-zero-v4 "rn_ylp4" 392) (emit-zero-v4 "rn_ys1" 392)
-      (emit-zero-v4 "rn_ys2" 392) (emit-zero-v4 "rn_ys3" 392)
-      (emit-zero-v4 "rn_xcorr" 296) (emit-zero-v4 "rn_yy" 388)
-      (emit-zero-v4 "rn_ac5" 8) (emit-zero-v4 "rn_lpc" 8)
-      (emit-zero-v4 "rn_d0" 24) (emit-zero-v4 "rn_nin" 92) (emit-zero-v4 "rn_din" 116)
-      (emit-zero-v4 "rn_gz" 96) (emit-zero-v4 "rn_gr" 96)
-      (emit-zero-v4 "rn_gh" 96) (emit-zero-v4 "rn_ghr" 96) (emit-zero-v4 "rn_gt" 24)))
+    (emit-zero-v4-list
+      (list (cons "rn_xwin" 960) (cons "rn_fre" 480) (cons "rn_fim" 480) (cons "rn_zre" 480)
+            (cons "rn_zim" 480) (cons "rn_xre" 484) (cons "rn_xim" 484) (cons "rn_pre" 484)
+            (cons "rn_pim" 484) (cons "rn_ex" 24) (cons "rn_ep" 24) (cons "rn_exp" 24)
+            (cons "rn_ly" 24) (cons "rn_tmp22" 24) (cons "rn_g" 24) (cons "rn_gf" 484)
+            (cons "rn_feat" 44) (cons "rn_plp" 864) (cons "rn_plp1" 864) (cons "rn_plp2" 864)
+            (cons "rn_plp3" 864) (cons "rn_xlp4" 240) (cons "rn_ylp4" 392) (cons "rn_ys1" 392)
+            (cons "rn_ys2" 392) (cons "rn_ys3" 392) (cons "rn_xcorr" 296) (cons "rn_yy" 388)
+            (cons "rn_ac5" 8) (cons "rn_lpc" 8) (cons "rn_d0" 24) (cons "rn_nin" 92)
+            (cons "rn_din" 116) (cons "rn_gz" 96) (cons "rn_gr" 96) (cons "rn_gh" 96)
+            (cons "rn_ghr" 96) (cons "rn_gt" 24))))
 
   ;; ---- Regions & Frame-0 Table Unpack ----
 
   ;; Persistent `KState` and invocation-local `KScratch` regions for RNNoise owned by `owner`.
   (def rnnoise-state-regions ((owner str)) -> (list ir/Region)
-    (list
-      ;; Persistent state: `rn_i[0]=unpacked, [1]=memid, [2]=silence, [3]=last_period`
-      (ir/make-region "rn_i" (ir/EI32) 4 16 (ir/KState) owner)
-      ;; `rn_f[0]=last_gain, [1]=vad_prob, [2]=smoothed_vad, [3]=last_energy`
-      (ir/make-region "rn_f" (ir/EF32) 4 16 (ir/KState) owner)
-      (ir/make-region "rn_hp" (ir/EF32) 4 16 (ir/KState) owner)
-      (ir/make-region "rn_amem" (ir/EF32) 480 16 (ir/KState) owner)
-      (ir/make-region "rn_smem" (ir/EF32) 480 16 (ir/KState) owner)
-      (ir/make-region "rn_pbuf" (ir/EF32) 1728 16 (ir/KState) owner)
-      (ir/make-region "rn_cmem" (ir/EF32) 176 16 (ir/KState) owner)
-      (ir/make-region "rn_lastg" (ir/EF32) 24 16 (ir/KState) owner)
-      (ir/make-region "rn_h_vad" (ir/EF32) 24 16 (ir/KState) owner)
-      (ir/make-region "rn_h_noise" (ir/EF32) 48 16 (ir/KState) owner)
-      (ir/make-region "rn_h_den" (ir/EF32) 96 16 (ir/KState) owner)
-      ;; Unpacked once on frame 0 (`rn_i[0] == 0`):
-      (ir/make-region "rn_w" (ir/EF32) 87508 16 (ir/KState) owner)
-      (ir/make-region "rn_dct22" (ir/EF32) 484 16 (ir/KState) owner)
-      (ir/make-region "rn_eb_w" (ir/EF32) 400 16 (ir/KState) owner)
-      (ir/make-region "rn_eb_b" (ir/EI32) 400 16 (ir/KState) owner)
-      (ir/make-region "rn960_perm" (ir/EI32) 480 16 (ir/KState) owner)
-      (ir/make-region "rn960_tw" (ir/EF32) 952 16 (ir/KState) owner)
-      (ir/make-region "rn960_unp" (ir/EF32) 480 16 (ir/KState) owner)
-      ;; Block output & invocation-local scratch buffers:
-      (ir/make-region "rn_out" (ir/EF32) 480 16 (ir/KState) owner)
-      (ir/make-region "rn_out_f" (ir/EF32) 480 16 (ir/KState) owner)
-      (ir/make-region "rn_xhp" (ir/EF32) 480 16 (ir/KScratch) owner)
-      (ir/make-region "rn_xwin" (ir/EF32) 960 16 (ir/KScratch) owner)
-      (ir/make-region "rn_fre" (ir/EF32) 480 16 (ir/KScratch) owner)
-      (ir/make-region "rn_fim" (ir/EF32) 480 16 (ir/KScratch) owner)
-      (ir/make-region "rn_zre" (ir/EF32) 480 16 (ir/KScratch) owner)
-      (ir/make-region "rn_zim" (ir/EF32) 480 16 (ir/KScratch) owner)
-      (ir/make-region "rn_xre" (ir/EF32) 484 16 (ir/KScratch) owner)
-      (ir/make-region "rn_xim" (ir/EF32) 484 16 (ir/KScratch) owner)
-      (ir/make-region "rn_pre" (ir/EF32) 484 16 (ir/KScratch) owner)
-      (ir/make-region "rn_pim" (ir/EF32) 484 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ex" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ep" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_exp" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ly" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_tmp22" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_g" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_gf" (ir/EF32) 484 16 (ir/KScratch) owner)
-      (ir/make-region "rn_feat" (ir/EF32) 44 16 (ir/KScratch) owner)
-      ;; Pitch scratch:
-      (ir/make-region "rn_plp" (ir/EF32) 864 16 (ir/KScratch) owner)
-      (ir/make-region "rn_plp1" (ir/EF32) 864 16 (ir/KScratch) owner)
-      (ir/make-region "rn_plp2" (ir/EF32) 864 16 (ir/KScratch) owner)
-      (ir/make-region "rn_plp3" (ir/EF32) 864 16 (ir/KScratch) owner)
-      (ir/make-region "rn_xlp4" (ir/EF32) 240 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ylp4" (ir/EF32) 392 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ys1" (ir/EF32) 392 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ys2" (ir/EF32) 392 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ys3" (ir/EF32) 392 16 (ir/KScratch) owner)
-      (ir/make-region "rn_xcorr" (ir/EF32) 296 16 (ir/KScratch) owner)
-      (ir/make-region "rn_yy" (ir/EF32) 388 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ac5" (ir/EF32) 8 16 (ir/KScratch) owner)
-      (ir/make-region "rn_lpc" (ir/EF32) 8 16 (ir/KScratch) owner)
-      ;; RNN scratch:
-      (ir/make-region "rn_d0" (ir/EF32) 24 16 (ir/KScratch) owner)
-      (ir/make-region "rn_nin" (ir/EF32) 92 16 (ir/KScratch) owner)
-      (ir/make-region "rn_din" (ir/EF32) 116 16 (ir/KScratch) owner)
-      (ir/make-region "rn_gz" (ir/EF32) 96 16 (ir/KScratch) owner)
-      (ir/make-region "rn_gr" (ir/EF32) 96 16 (ir/KScratch) owner)
-      (ir/make-region "rn_gh" (ir/EF32) 96 16 (ir/KScratch) owner)
-      (ir/make-region "rn_ghr" (ir/EF32) 96 16 (ir/KScratch) owner)
-      (ir/make-region "rn_gt" (ir/EF32) 24 16 (ir/KScratch) owner)))
+    (append (list (ir/make-region "rn_i" (ir/EI32) 4 16 (ir/KState) owner))
+      (append (fc/make-regions (ir/EF32) 16 (ir/KState) owner (list
+          (cons "rn_f" 4) (cons "rn_hp" 4) (cons "rn_amem" 480) (cons "rn_smem" 480)
+          (cons "rn_pbuf" 1728) (cons "rn_cmem" 176) (cons "rn_lastg" 24) (cons "rn_h_vad" 24)
+          (cons "rn_h_noise" 48) (cons "rn_h_den" 96) (cons "rn_w" 87508) (cons "rn_dct22" 484)
+          (cons "rn_eb_w" 400)))
+      (append (list (ir/make-region "rn_eb_b" (ir/EI32) 400 16 (ir/KState) owner) (ir/make-region "rn960_perm" (ir/EI32) 480 16 (ir/KState) owner))
+      (append (fc/make-regions (ir/EF32) 16 (ir/KState) owner (list
+          (cons "rn960_tw" 952) (cons "rn960_unp" 480) (cons "rn_out" 480) (cons "rn_out_f" 480)))
+      (fc/make-regions (ir/EF32) 16 (ir/KScratch) owner (list
+          (cons "rn_xhp" 480) (cons "rn_xwin" 960) (cons "rn_fre" 480) (cons "rn_fim" 480)
+          (cons "rn_zre" 480) (cons "rn_zim" 480) (cons "rn_xre" 484) (cons "rn_xim" 484)
+          (cons "rn_pre" 484) (cons "rn_pim" 484) (cons "rn_ex" 24) (cons "rn_ep" 24)
+          (cons "rn_exp" 24) (cons "rn_ly" 24) (cons "rn_tmp22" 24) (cons "rn_g" 24)
+          (cons "rn_gf" 484) (cons "rn_feat" 44) (cons "rn_plp" 864) (cons "rn_plp1" 864)
+          (cons "rn_plp2" 864) (cons "rn_plp3" 864) (cons "rn_xlp4" 240) (cons "rn_ylp4" 392)
+          (cons "rn_ys1" 392) (cons "rn_ys2" 392) (cons "rn_ys3" 392) (cons "rn_xcorr" 296)
+          (cons "rn_yy" 388) (cons "rn_ac5" 8) (cons "rn_lpc" 8) (cons "rn_d0" 24)
+          (cons "rn_nin" 92) (cons "rn_din" 116) (cons "rn_gz" 96) (cons "rn_gr" 96)
+          (cons "rn_gh" 96) (cons "rn_ghr" 96) (cons "rn_gt" 24))))))))
 
   ;; Sign-extract packed int8 lane (`sh` in `{24, 16, 8, 0}`) from `pk` and scale by exact `1/256.0f`.
   (def- s8-lane-f32 ((sh i64)) -> ir/Expr
@@ -267,34 +216,6 @@
         (emit-tansig-rn (cat pfx "t") (ir/XFBin (ir/FMul) f32 (kf32 0.5) x-e) tv)
         (list (ir/SLet out-var f32 (ir/XFBin (ir/FAdd) f32 (kf32 0.5)
                                              (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XVar tv))))))))
-
-  ;; Emit pure IEEE-754 `log10(x-e)` (`x >= 0.01f`, `< 2 ULP`, zero libm) binding `out-var`.
-  (def emit-log10-rn ((fused bool) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
-          (vx (cat pfx "_x")) (vb (cat pfx "_b")) (ex0 (cat pfx "_e0")) (mb (cat pfx "_mb"))
-          (m0 (cat pfx "_m0")) (hi (cat pfx "_hi")) (m1 (cat pfx "_m1")) (ex1 (cat pfx "_e1"))
-          (lf (cat pfx "_lf")) (lf2 (cat pfx "_l2")) (lp (cat pfx "_lp")) (l2v (cat pfx "_lv")))
-      (list
-        (ir/SLet vx f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x-e (kf32 0.01)) (kf32 0.01)))
-        (ir/SLet vb i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar vx))))
-        (ir/SLet ex0 f32 (ir/XCvt (ir/CvtS) i32 f32
-                           (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar vb) (ki32 23)) (ki32 127))))
-        (ir/SLet mb i32 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar vb) (ki32 8388607)) (ki32 1065353216)))
-        (ir/SLet m0 f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar mb)) (kf32 1.0)))
-        (ir/SLet hi (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.4142135623730951) (ir/XVar m0)))
-        (ir/SLet m1 f32 (ir/XSelect f32 (ir/XVar hi) (ir/XFBin (ir/FMul) f32 (ir/XVar m0) (kf32 0.5)) (ir/XVar m0)))
-        (ir/SLet ex1 f32 (ir/XSelect f32 (ir/XVar hi) (ir/XFBin (ir/FAdd) f32 (ir/XVar ex0) (kf32 1.0)) (ir/XVar ex0)))
-        (ir/SLet lf f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar m1) (kf32 1.0))
-                                  (ir/XFBin (ir/FAdd) f32 (ir/XVar m1) (kf32 1.0))))
-        (ir/SLet lf2 f32 (ir/XFBin (ir/FMul) f32 (ir/XVar lf) (ir/XVar lf)))
-        (ir/SLet lp f32 (fmac fused f32 (ir/XVar lf2)
-                              (fmac fused f32 (ir/XVar lf2)
-                                    (fmac fused f32 (ir/XVar lf2) (kf32 0.14285714285714285) (kf32 0.2))
-                                    (kf32 0.3333333333333333))
-                              (kf32 1.0)))
-        (ir/SLet l2v f32 (fmac fused f32 (kf32 2.8853900817779268)
-                               (ir/XFBin (ir/FMul) f32 (ir/XVar lf) (ir/XVar lp)) (ir/XVar ex1)))
-        (ir/SLet out-var f32 (ir/XFBin (ir/FMul) f32 (ir/XVar l2v) (kf32 0.3010299956639812))))))
 
   ;; ---- HPF, Window, Band Energy/Correlation, Gain Interp & DCT ----
 

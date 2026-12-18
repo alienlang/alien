@@ -635,9 +635,7 @@
           (cons (cons fname (car pr)) (del es1 (cdr pr)))))))
 
   ;; Return a poisoned copy of hc (all subsequent cache operations fail with StorePersistFailed).
-  (def- hcache-poison ((hc HandleCache)) -> HandleCache
-    (make-handlecache (handlecache-mode hc) (handlecache-lru hc) (handlecache-dirty hc)
-                      (handlecache-early hc) (handlecache-early-set hc) t))
+  (def- hcache-poison ((hc HandleCache)) -> HandleCache (handlecache-with-poisoned hc t))
 
   ;; Access (open or touch) fname in the 16-handle LRU cache. Strictly enforces the 16-handle cap using LRU membership;
   ;; if evicting a dirty handle in normal/full mode and flush-fails is true, immediately poisons the cache and returns
@@ -757,91 +755,75 @@
   ;; Edition key for quarantine registries: "<enc-name>/<ed-id>".
   (def- ed-key ((nm str) (ed str)) -> str (cat nm (cat "/" ed)))
 
+  ;; Single-allocation SimFs updater macro validating keys at macro-expansion time and evaluating fs once.
+  (defmacro upd-simfs (fs &rest kvs)
+    (let* ((fields '(durable pending lost unreadable adapter-cls strongest-cls is-web boot-known
+                     boot-id data-quar intent-quar flushes probes fail-flush-at fail-write-at crash-after-op))
+           (parse (lambda (self xs acc)
+                    (cond
+                      ((null xs) acc)
+                      ((not (pairp (cdr xs))) (error "upd-simfs: odd key-value arguments"))
+                      (t
+                       (let ((k (car xs)))
+                         (cond
+                           ((not (symbolp k)) (error (cat "upd-simfs: non-symbol field key " (format-sexp k))))
+                           ((null (member k fields)) (error (cat "upd-simfs: unknown field " (str k))))
+                           ((has acc k) (error (cat "upd-simfs: duplicate field " (str k))))
+                           (t (funcall self self (cddr xs) (put acc k (cadr xs))))))))))
+           (m (funcall parse parse kvs (map)))
+           (direct (and (symbolp fs) (not (eq fs t))))
+           (sv (if direct fs `st#))
+           (mk (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((f (car xs)))
+                     (cons (if (has m f) (get m f) (list (sym (cat "simfs-" (str f))) sv))
+                           (funcall self self (cdr xs)))))))
+           (body (cons 'make-simfs (funcall mk mk fields))))
+      (if direct body `(let ((,sv ,fs)) ,body))))
+
   ;; Inject an unreadable-file fault on "<enc-name>/<ed-id>/<fname>" (use "." for directory listing).
   (def sim-set-unreadable ((fs SimFs) (nm str) (ed str) (fnm str) (flag bool)) -> SimFs
     (let ((u (if flag (put (simfs-unreadable fs) (sim-key nm ed fnm) t)
                (del (simfs-unreadable fs) (sim-key nm ed fnm)))))
-      (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) u (simfs-adapter-cls fs)
-                  (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs)
-                  (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                  (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+      (simfs-with-unreadable fs u)))
 
   ;; Configure the Nth subsequent flush (1-based; 0 disables) to fail with StorePersistFailed.
-  (def sim-set-fail-flush ((fs SimFs) (nth i64)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
-                (simfs-probes fs) nth (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+  (def sim-set-fail-flush ((fs SimFs) (nth i64)) -> SimFs (simfs-with-fail-flush-at fs nth))
 
   ;; Configure the Nth subsequent write (1-based; 0 disables) to fail with StoreQuotaFull.
-  (def sim-set-fail-write ((fs SimFs) (nth i64)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
-                (simfs-probes fs) (simfs-fail-flush-at fs) nth (simfs-crash-after-op fs)))
+  (def sim-set-fail-write ((fs SimFs) (nth i64)) -> SimFs (simfs-with-fail-write-at fs nth))
 
   ;; Configure an abrupt step-boundary interruption after the Nth storage step (write/unlink/flush; 0 disables).
-  (def sim-set-crash-after ((fs SimFs) (nth i64)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
-                (simfs-probes fs) (simfs-fail-flush-at fs) (simfs-fail-write-at fs) nth))
+  (def sim-set-crash-after ((fs SimFs) (nth i64)) -> SimFs (simfs-with-crash-after-op fs nth))
 
   ;; Replace the in-memory data-quarantine registry on fs (for direct registry and overflow-latch testing).
-  (def sim-set-data-quar ((fs SimFs) (dq QuarReg)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) dq (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+  (def sim-set-data-quar ((fs SimFs) (dq QuarReg)) -> SimFs (simfs-with-data-quar fs dq))
 
   ;; Replace the in-memory native intent-quarantine registry on fs (for direct registry testing).
-  (def sim-set-intent-quar ((fs SimFs) (iq QuarReg)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) iq (simfs-flushes fs) (simfs-probes fs)
-                (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+  (def sim-set-intent-quar ((fs SimFs) (iq QuarReg)) -> SimFs (simfs-with-intent-quar fs iq))
 
   ;; Clear fail-flush-at after a one-shot flush fault has fired.
-  (def- sim-clear-ff ((fs SimFs)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
-                (simfs-probes fs) 0 (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+  (def- sim-clear-ff ((fs SimFs)) -> SimFs (simfs-with-fail-flush-at fs 0))
 
   ;; Clear fail-write-at after a one-shot write fault has fired.
-  (def- sim-clear-fw ((fs SimFs)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
-                (simfs-probes fs) (simfs-fail-flush-at fs) 0 (simfs-crash-after-op fs)))
+  (def- sim-clear-fw ((fs SimFs)) -> SimFs (simfs-with-fail-write-at fs 0))
 
   ;; Increment the durability-probe counter on fs (skipped for `none` databases and unreadable `.destroying`).
-  (def- sim-inc-probe ((fs SimFs)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
-                (fx+ (simfs-probes fs) 1) (simfs-fail-flush-at fs) (simfs-fail-write-at fs)
-                (simfs-crash-after-op fs)))
+  (def- sim-inc-probe ((fs SimFs)) -> SimFs (simfs-with-probes fs (fx+ (simfs-probes fs) 1)))
 
   ;; Directly seed or corrupt raw bytes in pending (and optionally durable) for adversarial crash/corruption setup.
   (def sim-put-raw ((fs SimFs) (nm str) (ed str) (fnm str) (bytes str) (durable-too bool)) -> SimFs
     (let* ((k (sim-key nm ed fnm))
            (p (put (simfs-pending fs) k bytes))
            (d (if durable-too (put (simfs-durable fs) k bytes) (simfs-durable fs))))
-      (make-simfs d p (del (simfs-lost fs) k) (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
-                  (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
-                  (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                  (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+      (upd-simfs fs durable d pending p lost (del (simfs-lost fs) k))))
 
   ;; Directly delete a key from pending (and optionally durable) for adversarial crash/corruption setup.
   (def sim-del-raw ((fs SimFs) (nm str) (ed str) (fnm str) (durable-too bool)) -> SimFs
     (let* ((k (sim-key nm ed fnm))
            (p (del (simfs-pending fs) k))
            (d (if durable-too (del (simfs-durable fs) k) (simfs-durable fs))))
-      (make-simfs d p (del (simfs-lost fs) k) (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
-                  (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
-                  (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                  (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+      (upd-simfs fs durable d pending p lost (del (simfs-lost fs) k))))
 
   ;; Inspect pending raw bytes for "<nm>/<ed>/<fnm>" (returns "" if absent).
   (def sim-get-pending ((fs SimFs) (nm str) (ed str) (fnm str)) -> str
@@ -889,17 +871,16 @@
   ;; Simulate a crash: power-loss=t discards all unflushed pending changes (reverts to durable, clearing lost);
   ;; power-loss=nil (process termination) retains pending page-cache state AND lost-writeback marks. Registries clear.
   (def sim-crash ((fs SimFs) (power-loss bool)) -> SimFs
-    (let ((p (if power-loss (simfs-durable fs) (simfs-pending fs)))
-          (l (if power-loss (map) (simfs-lost fs))))
-      (make-simfs (simfs-durable fs) p l (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
-                  (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (quar-empty) (quar-empty)
-                  (simfs-flushes fs) (simfs-probes fs) 0 0 0)))
+    (upd-simfs fs pending (if power-loss (simfs-durable fs) (simfs-pending fs))
+               lost (if power-loss (map) (simfs-lost fs))
+               data-quar (quar-empty) intent-quar (quar-empty)
+               fail-flush-at 0 fail-write-at 0 crash-after-op 0))
 
   ;; Simulate a device reboot to a new boot identifier: keeps durable state, clears pending/lost and registries.
   (def sim-reboot ((fs SimFs) (boot-known bool) (boot-id str)) -> SimFs
-    (make-simfs (simfs-durable fs) (simfs-durable fs) (map) (simfs-unreadable fs) (simfs-adapter-cls fs)
-                (simfs-strongest-cls fs) (simfs-is-web fs) boot-known boot-id (quar-empty) (quar-empty)
-                (simfs-flushes fs) (simfs-probes fs) 0 0 0))
+    (upd-simfs fs pending (simfs-durable fs) lost (map) boot-known boot-known boot-id boot-id
+               data-quar (quar-empty) intent-quar (quar-empty)
+               fail-flush-at 0 fail-write-at 0 crash-after-op 0))
 
   ;; Read one file from pending as ReadVal.
   (def sim-read ((fs SimFs) (nm str) (ed str) (fnm str)) -> ReadVal
@@ -944,20 +925,13 @@
         (t (let ((ca1 (if (fx> ca 1) (fx- ca 1) 0))
                  (fw1 (if (fx> fw 1) (fx- fw 1) 0))
                  (k (sim-key nm ed fnm)))
-             (res/Ok (make-simfs (simfs-durable fs) (put (simfs-pending fs) k bytes) (del (simfs-lost fs) k)
-                                 (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
-                                 (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs)
-                                 (simfs-data-quar fs) (simfs-intent-quar fs)
-                                 (simfs-flushes fs) (simfs-probes fs) (simfs-fail-flush-at fs) fw1 ca1)))))))
+             (res/Ok (upd-simfs fs pending (put (simfs-pending fs) k bytes) lost (del (simfs-lost fs) k)
+                                fail-write-at fw1 crash-after-op ca1)))))))
 
   ;; Unlink a file from pending (clearing any lost mark so a deliberate unlink updates pending).
   (def- sim-unlink ((fs SimFs) (nm str) (ed str) (fnm str)) -> SimFs
     (let ((k (sim-key nm ed fnm)))
-      (make-simfs (simfs-durable fs) (del (simfs-pending fs) k) (del (simfs-lost fs) k) (simfs-unreadable fs)
-                  (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
-                  (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs)
-                  (simfs-flushes fs) (simfs-probes fs) (simfs-fail-flush-at fs) (simfs-fail-write-at fs)
-                  (simfs-crash-after-op fs))))
+      (upd-simfs fs pending (del (simfs-pending fs) k) lost (del (simfs-lost fs) k))))
 
   ;; Crash-steppable unlink: interrupts with StorePersistFailed when crash-after-op == 1, else decrements and unlinks.
   (def sim-unlink-step ((fs SimFs) (nm str) (ed str) (fnm str)) -> (res/Result SimFs (pair SimFs StoreErr))
@@ -1027,22 +1001,15 @@
                                       (simfs-pending fs) (simfs-durable fs) (simfs-lost fs)))
                   (l2 (mark-lost-pref (map-keys (simfs-durable fs)) pref (len pref)
                                       (simfs-pending fs) (simfs-durable fs) l1))
-                  (f-lost (make-simfs (simfs-durable fs) (simfs-pending fs) l2 (simfs-unreadable fs)
-                                      (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs)
-                                      (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
-                                      (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
-                                      0 (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+                  (f-lost (upd-simfs fs lost l2 fail-flush-at 0)))
              (res/Err (cons f-lost (StorePersistFailed)))))
           (t (let* ((ca1 (if (fx> ca 1) (fx- ca 1) 0))
                     (ff1 (if (fx> ff 1) (fx- ff 1) 0))
                     (d1 (flush-copy-pref (map-keys (simfs-pending fs)) pref (len pref)
                                          (simfs-pending fs) (simfs-lost fs) (simfs-durable fs)))
                     (d2 (flush-del-pref (map-keys d1) pref (len pref) (simfs-pending fs) (simfs-lost fs) d1)))
-               (res/Ok (make-simfs d2 (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
-                                   (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs)
-                                   (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
-                                   (simfs-intent-quar fs) (fx+ (simfs-flushes fs) 1) (simfs-probes fs)
-                                   ff1 (simfs-fail-write-at fs) ca1))))))))
+               (res/Ok (upd-simfs fs durable d2 flushes (fx+ (simfs-flushes fs) 1)
+                                  fail-flush-at ff1 crash-after-op ca1))))))))
 
   ;; Edition-scoped flush with data-quarantine on an actual flush fault (ff=1), but NOT on an abrupt crash (ca=1).
   (def sim-flush-data ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))

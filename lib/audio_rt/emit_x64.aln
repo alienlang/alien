@@ -14,6 +14,7 @@
 
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.emit_shared :as es)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
@@ -40,34 +41,12 @@
     (syms (list oe/ObjSym))
     (rels (list oe/ObjReloc)))
 
-  ;; Resolve slab offset of region `rn`.
-  (def- slab-off ((p sc/Program) (rn str)) -> i64
-    (if-some (pl (lay/layout-find (sc/program-layout p) rn))
-      (lay/placed-offset pl)
-      (error (cat "emit_x64: missing slab region " rn))))
-
   ;; Round `v` up to a multiple of 16.
   (def- align16 ((v i64)) -> i64 (fxand (fx+ v 15) -16))
 
   ;; Build `delay-region-name -> delay-index` map.
   (def- build-delay-map ((ds (list sc/DelaySpec)) (i i64) (acc (map str i64))) -> (map str i64)
     (if (null ds) acc (build-delay-map (cdr ds) (fx+ i 1) (map-put acc (sc/delayspec-region (car ds)) i))))
-
-  ;; Build `(out-slot-map . (xf-b-slot-map . total-out-slots))` for all `SKFrame` steps.
-  (def- build-out-slots ((p sc/Program) (sts (list ir/Step)) (si i64) (cur i64)
-                         (om (map i64 i64)) (xm (map i64 i64))) -> (pair (map i64 i64) (pair (map i64 i64) i64))
-    (if (null sts) (cons om (cons xm cur))
-      (let ((st (car sts)))
-        (match (ir/step-kind st)
-          ((ir/SKFrame)
-           (let* ((no (ir/step-outs st))
-                  (om1 (map-put om si cur))
-                  (cur1 (fx+ cur no))
-                  (xb (sc/step-xf-bank p si)))
-             (if (null xb)
-               (build-out-slots p (cdr sts) (fx+ si 1) cur1 om1 xm)
-               (build-out-slots p (cdr sts) (fx+ si 1) (fx+ cur1 no) om1 (map-put xm si cur1)))))
-          (_ (build-out-slots p (cdr sts) (fx+ si 1) cur om xm))))))
 
   ;; Count `SKBlock` steps in `sts`.
   (def- count-blocks ((sts (list ir/Step)) (acc i64)) -> i64
@@ -96,23 +75,6 @@
                (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
           (if (null pl) nil (cons (car sp) pl)))
         nil)))
-
-  ;; Compute conservative max eval-stack depth across all steps of `p` (including LICM-split bodies).
-  (def- max-prog-eval-depth ((p sc/Program) (sts (list ir/Step)) (rem-b i64) (acc i64)) -> i64
-    (if (null sts) acc
-      (let* ((st (car sts))
-             (d-raw (ex/stmts-eval-depth (ir/step-body st) 0))
-             (d1 (if (fx> d-raw acc) d-raw acc)))
-        (match (ir/step-kind st)
-          ((ir/SKFrame)
-           (let* ((cap (if (fx< rem-b 512) rem-b 512))
-                  (spr (opt/step-split-licm-budget (sc/program-kernel p) st cap))
-                  (sp (car spr))
-                  (rem1 (fx- rem-b (fx- cap (cdr spr))))
-                  (dh (ex/stmts-eval-depth (car sp) d1))
-                  (db (ex/stmts-eval-depth (cdr sp) dh)))
-             (max-prog-eval-depth p (cdr sts) rem1 db)))
-          (_ (max-prog-eval-depth p (cdr sts) rem-b d1))))))
 
   ;; Lookup block buffer region names for step `si`.
   (def- find-blk-rns ((bs (list (pair i64 (list str)))) (si i64)) -> (list str)
@@ -353,7 +315,7 @@
       (let* ((rn (sc/delayspec-region (car ds)))
              (r (ir/kernel-find-region (sc/program-kernel p) rn))
              (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
-             (coff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
+             (coff (fx+ (es/slab-off "emit_x64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
              (ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
         (if (ra/locslot-is-reg sl)
           (let* ((rg (ra/locslot-idx sl))
@@ -418,7 +380,7 @@
     (if (null ows) b
       (let* ((w (car ows))
              (maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (base (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* c maxf) 4)))
+             (base (fx+ (es/slab-off "emit_x64" p (sc/program-io-out p)) (fx* (fx* c maxf) 4)))
              (b1 (ex/emit-wire-to-xmm b ctx w 0))
              (b4 (if (wire-non-nan-p p w) b1
                    (let* ((b2 (enc/x-vcmp-rr b1 2 2 0 0 (enc/CMP-EQ-OQ)))
@@ -436,7 +398,7 @@
              (pr-r (or (map-get dregs rn) -1)))
         (if (fx>= pr-r 0)
           (emit-delay-adv (enc/x-alu-ri (enc/x-alu-ri b 0 0 pr-r 1) 4 0 pr-r mask) p (cdr ds) (fx+ di 1) dregs)
-          (let* ((coff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
+          (let* ((coff (fx+ (es/slab-off "emit_x64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
                  (b1 (enc/x-alu-ri (enc/x-alu-ri (enc/x-mov-rm b 0 (enc/RAX) (enc/RBX) coff) 0 0 (enc/RAX) 1) 4 0 (enc/RAX) mask)))
             (emit-delay-adv (enc/x-mov-mr b1 0 (enc/RBX) coff (enc/RAX)) p (cdr ds) (fx+ di 1) dregs))))))
 
@@ -451,7 +413,7 @@
   (def- emit-seg-min-per ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (nb i64)) -> enc/X64Buf
     (if (null sts) b
       (let ((nd (len (sc/program-delays p)))
-            (soff (slab-off p (sc/program-sched p))))
+            (soff (es/slab-off "emit_x64" p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
            (let* ((coff (fx+ soff (fx* (fx+ 1 (fx+ nd bi)) 4)))
@@ -471,7 +433,7 @@
   (def- emit-blk-push-chans ((b enc/X64Buf) (p sc/Program) (ctx ex/StepCtx) (rns (list str)) (ws (list sc/Wire))) -> enc/X64Buf
     (if (null rns) b
       (let* ((b1 (ex/emit-wire-to-xmm b ctx (car ws) 0))
-             (b2 (enc/x-vmov-sibr b1 4 (enc/RBX) (enc/RCX) 4 (slab-off p (car rns)) 0)))
+             (b2 (enc/x-vmov-sibr b1 4 (enc/RBX) (enc/RCX) 4 (es/slab-off "emit_x64" p (car rns)) 0)))
         (emit-blk-push-chans b2 p ctx (cdr rns) (cdr ws)))))
 
   ;; True when all wires in `ws` are read-only host inputs `(sc/WireIn ch)` (eligible for bulk YMM segment copy).
@@ -495,8 +457,8 @@
     (if (null rns) b
       (let* ((ch (match (car ws) ((sc/WireIn c) c) (_ 0)))
              (maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (src-base (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* ch maxf) 4)))
-             (dst-base (slab-off p (car rns)))
+             (src-base (fx+ (es/slab-off "emit_x64" p (sc/program-io-in p)) (fx* (fx* ch maxf) 4)))
+             (dst-base (es/slab-off "emit_x64" p (car rns)))
              (b0a (if direct-in
                     (enc/x-lea-rsib (enc/x-mov-rm b 1 (enc/RSI) (enc/R12) (fx* ch 8)) (enc/RSI) (enc/RSI) (enc/R10) 4 0)
                     b))
@@ -543,7 +505,7 @@
                                 (tmp-off i64) (si i64) (bi i64) (ci i64) (nb i64) (direct-in bool)) -> enc/X64Buf
     (if (null sts) b
       (let ((nd (len (sc/program-delays p)))
-            (soff (slab-off p (sc/program-sched p))))
+            (soff (es/slab-off "emit_x64" p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
            (if (all-wire-in-p (car sws))
@@ -570,7 +532,7 @@
                                  (sws (list (list sc/Wire))) (si i64) (bi i64) (ci i64) (nb i64)) -> enc/X64Buf
     (if (null sts) b
       (let ((nd (len (sc/program-delays p)))
-            (soff (slab-off p (sc/program-sched p))))
+            (soff (es/slab-off "emit_x64" p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock per)
            (if (all-wire-in-p (car sws))
@@ -593,7 +555,7 @@
     (if (null sts) (cons b lp)
       (let* ((st (car sts))
              (nd (len (sc/program-delays p)))
-             (soff (slab-off p (sc/program-sched p)))
+             (soff (es/slab-off "emit_x64" p (sc/program-sched p)))
              (is-blk (match (ir/step-kind st) ((ir/SKBlock _) t) (_ nil)))
              (per (match (ir/step-kind st) ((ir/SKBlock n) n) ((ir/SKControl n) n) (_ 0))))
         (if (fx<= per 0)
@@ -622,7 +584,7 @@
                                (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                                (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool) (pin-p bool))
       -> (pair enc/X64Buf ex/LocPool)
-    (let* ((esoff (slab-off p (sc/program-event-stage p)))
+    (let* ((esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
            (lt-p (enc/buf-new-lbl b)) (l-top (car lt-p)) (b1 (cdr lt-p))
            (ld-p (enc/buf-new-lbl b1)) (l-dn (car ld-p)) (b2 (cdr ld-p))
            (ln-p (enc/buf-new-lbl b2)) (l-nxt (car ln-p)) (b3 (cdr ln-p))
@@ -678,39 +640,14 @@
 
   ;; ---- Planar & Interleaved Host I/O Copy Helpers (`r12 = in`, `r13 = out`, `r14d = frames`) ----
 
-  ;; Copy planar inputs `in[c][0..frames)` -> `_adsp_io_in` using 8-wide YMM (`maxf >= 8`) or 4-wide XMM + scalar tail.
-  (def- emit-copy-in-planar ((b enc/X64Buf) (p sc/Program) (c i64) (ci i64)) -> enc/X64Buf
-    (if (fx>= c ci) b
+  ;; Copy planar audio between host array (`r12=in` or `r13=out`) and slab using 8-wide YMM or 4-wide XMM + tail.
+  (def- emit-copy-planar ((b enc/X64Buf) (p sc/Program) (is-out bool) (c i64) (nc i64)) -> enc/X64Buf
+    (if (fx>= c nc) b
       (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (dst-off (fx+ (slab-off p (sc/program-io-in p)) (fx* (fx* c maxf) 4)))
-             (b1 (enc/x-mov-rm b 1 (enc/RSI) (enc/R12) (fx* c 8)))  ;; rsi = in[c]
-             (b2 (enc/x-lea-rm b1 (enc/RDI) (enc/RBX) dst-off))
-             (b3 (enc/x-alu-rr b2 6 0 (enc/RCX) (enc/RCX)))          ;; f = 0
-             (lv-p (enc/buf-new-lbl b3)) (l-v (car lv-p)) (b4 (cdr lv-p))
-             (ls-p (enc/buf-new-lbl b4)) (l-s (car ls-p)) (b5 (cdr ls-p))
-             (ld-p (enc/buf-new-lbl b5)) (l-d (car ld-p)) (b6 (cdr ld-p))
-             (vw (cond ((fx>= maxf 8) 8) ((fx>= maxf 4) 4) (t 0)))
-             (b10 (if (fx= vw 0) b6
-                    (let* ((b7 (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl b6 l-v) 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) vw))
-                           (b8 (enc/x-jcc (enc/x-alu-rr b7 7 0 (enc/RAX) (enc/R14)) (enc/CC-A) l-s))
-                           (b9 (if (fx= vw 8)
-                                 (enc/x-vmov256-sibr (enc/x-vmov256-rsib b8 16 0 (enc/RSI) (enc/RCX) 4 0)
-                                                     16 (enc/RDI) (enc/RCX) 4 0 0)
-                                 (enc/x-vmov-sibr (enc/x-vmov-rsib b8 16 0 (enc/RSI) (enc/RCX) 4 0)
-                                                  16 (enc/RDI) (enc/RCX) 4 0 0))))
-                      (enc/x-jmp (enc/x-alu-ri b9 0 0 (enc/RCX) vw) l-v))))
-             (b11 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b10 l-s) 7 0 (enc/RCX) (enc/R14)) (enc/CC-AE) l-d))
-             (b12 (enc/x-vmov-sibr (enc/x-vmov-rsib b11 4 0 (enc/RSI) (enc/RCX) 4 0) 4 (enc/RDI) (enc/RCX) 4 0 0))
-             (b13 (enc/x-jmp (enc/x-alu-ri b12 0 0 (enc/RCX) 1) l-s)))
-        (emit-copy-in-planar (enc/buf-def-lbl b13 l-d) p (fx+ c 1) ci))))
-
-  ;; Copy planar outputs `_adsp_io_out` -> `out[c][0..frames)` using 8-wide YMM (`maxf >= 8`) or 4-wide XMM + scalar tail.
-  (def- emit-copy-out-planar ((b enc/X64Buf) (p sc/Program) (c i64) (co i64)) -> enc/X64Buf
-    (if (fx>= c co) b
-      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (src-off (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* c maxf) 4)))
-             (b1 (enc/x-lea-rm b (enc/RSI) (enc/RBX) src-off))
-             (b2 (enc/x-mov-rm b1 1 (enc/RDI) (enc/R13) (fx* c 8)))  ;; rdi = out[c]
+             (io-off (fx+ (es/slab-off "emit_x64" p (if is-out (sc/program-io-out p) (sc/program-io-in p))) (fx* (fx* c maxf) 4)))
+             (b2 (if is-out
+                   (enc/x-mov-rm (enc/x-lea-rm b (enc/RSI) (enc/RBX) io-off) 1 (enc/RDI) (enc/R13) (fx* c 8))
+                   (enc/x-lea-rm (enc/x-mov-rm b 1 (enc/RSI) (enc/R12) (fx* c 8)) (enc/RDI) (enc/RBX) io-off)))
              (b3 (enc/x-alu-rr b2 6 0 (enc/RCX) (enc/RCX)))
              (lv-p (enc/buf-new-lbl b3)) (l-v (car lv-p)) (b4 (cdr lv-p))
              (ls-p (enc/buf-new-lbl b4)) (l-s (car ls-p)) (b5 (cdr ls-p))
@@ -728,35 +665,13 @@
              (b11 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b10 l-s) 7 0 (enc/RCX) (enc/R14)) (enc/CC-AE) l-d))
              (b12 (enc/x-vmov-sibr (enc/x-vmov-rsib b11 4 0 (enc/RSI) (enc/RCX) 4 0) 4 (enc/RDI) (enc/RCX) 4 0 0))
              (b13 (enc/x-jmp (enc/x-alu-ri b12 0 0 (enc/RCX) 1) l-s)))
-        (emit-copy-out-planar (enc/buf-def-lbl b13 l-d) p (fx+ c 1) co))))
+        (emit-copy-planar (enc/buf-def-lbl b13 l-d) p is-out (fx+ c 1) nc))))
 
-  ;; Copy interleaved inputs `in[f * ci + c]` (`r12`) -> `_adsp_io_in`.
-  (def- emit-copy-in-interleaved ((b enc/X64Buf) (p sc/Program) (ci i64)) -> enc/X64Buf
-    (if (fx<= ci 0) b
+  ;; Copy interleaved audio between host buffer (`r12=in` or `r13=out`) and slab (`_adsp_io_in`/`_adsp_io_out`).
+  (def- emit-copy-interleaved ((b enc/X64Buf) (p sc/Program) (is-out bool) (nc i64)) -> enc/X64Buf
+    (if (fx<= nc 0) b
       (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (io-off (slab-off p (sc/program-io-in p)))
-             (b1 (enc/x-lea-rm b (enc/R10) (enc/RBX) io-off))
-             (b2 (enc/x-alu-rr b1 6 0 (enc/RCX) (enc/RCX)))          ;; f = 0
-             (lf-p (enc/buf-new-lbl b2)) (lf (car lf-p)) (b3 (cdr lf-p))
-             (lfd-p (enc/buf-new-lbl b3)) (lfd (car lfd-p)) (b4 (cdr lfd-p))
-             (lc-p (enc/buf-new-lbl b4)) (lc (car lc-p)) (b5 (cdr lc-p))
-             (lcd-p (enc/buf-new-lbl b5)) (lcd (car lcd-p)) (b6 (cdr lcd-p))
-             (b7 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b6 lf) 7 0 (enc/RCX) (enc/R14)) (enc/CC-AE) lfd))
-             (b8 (enc/x-alu-rr b7 6 0 (enc/RDX) (enc/RDX)))          ;; c = 0
-             (b9 (enc/x-jcc (enc/x-alu-ri (enc/buf-def-lbl b8 lc) 7 0 (enc/RDX) ci) (enc/CC-AE) lcd))
-             (b10 (enc/x-alu-rr (enc/x-imul-rri b9 1 (enc/RAX) (enc/RCX) ci) 0 1 (enc/RAX) (enc/RDX)))
-             (b11 (enc/x-vmov-rsib b10 4 0 (enc/R12) (enc/RAX) 4 0))
-             (b12 (enc/x-alu-rr (enc/x-imul-rri b11 1 (enc/RAX) (enc/RDX) maxf) 0 1 (enc/RAX) (enc/RCX)))
-             (b13 (enc/x-vmov-sibr b12 4 (enc/R10) (enc/RAX) 4 0 0))
-             (b14 (enc/x-jmp (enc/x-alu-ri b13 0 0 (enc/RDX) 1) lc))
-             (b15 (enc/x-jmp (enc/x-alu-ri (enc/buf-def-lbl b14 lcd) 0 0 (enc/RCX) 1) lf)))
-        (enc/buf-def-lbl b15 lfd))))
-
-  ;; Copy `_adsp_io_out` -> interleaved outputs `out[f * co + c]` (`r13`).
-  (def- emit-copy-out-interleaved ((b enc/X64Buf) (p sc/Program) (co i64)) -> enc/X64Buf
-    (if (fx<= co 0) b
-      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (io-off (slab-off p (sc/program-io-out p)))
+             (io-off (es/slab-off "emit_x64" p (if is-out (sc/program-io-out p) (sc/program-io-in p))))
              (b1 (enc/x-lea-rm b (enc/R10) (enc/RBX) io-off))
              (b2 (enc/x-alu-rr b1 6 0 (enc/RCX) (enc/RCX)))
              (lf-p (enc/buf-new-lbl b2)) (lf (car lf-p)) (b3 (cdr lf-p))
@@ -765,11 +680,16 @@
              (lcd-p (enc/buf-new-lbl b5)) (lcd (car lcd-p)) (b6 (cdr lcd-p))
              (b7 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b6 lf) 7 0 (enc/RCX) (enc/R14)) (enc/CC-AE) lfd))
              (b8 (enc/x-alu-rr b7 6 0 (enc/RDX) (enc/RDX)))
-             (b9 (enc/x-jcc (enc/x-alu-ri (enc/buf-def-lbl b8 lc) 7 0 (enc/RDX) co) (enc/CC-AE) lcd))
-             (b10 (enc/x-alu-rr (enc/x-imul-rri b9 1 (enc/RAX) (enc/RDX) maxf) 0 1 (enc/RAX) (enc/RCX)))
-             (b11 (enc/x-vmov-rsib b10 4 0 (enc/R10) (enc/RAX) 4 0))
-             (b12 (enc/x-alu-rr (enc/x-imul-rri b11 1 (enc/RAX) (enc/RCX) co) 0 1 (enc/RAX) (enc/RDX)))
-             (b13 (enc/x-vmov-sibr b12 4 (enc/R13) (enc/RAX) 4 0 0))
+             (b9 (enc/x-jcc (enc/x-alu-ri (enc/buf-def-lbl b8 lc) 7 0 (enc/RDX) nc) (enc/CC-AE) lcd))
+             (b13 (if is-out
+                    (let* ((ba (enc/x-alu-rr (enc/x-imul-rri b9 1 (enc/RAX) (enc/RDX) maxf) 0 1 (enc/RAX) (enc/RCX)))
+                           (bb (enc/x-vmov-rsib ba 4 0 (enc/R10) (enc/RAX) 4 0))
+                           (bc (enc/x-alu-rr (enc/x-imul-rri bb 1 (enc/RAX) (enc/RCX) nc) 0 1 (enc/RAX) (enc/RDX))))
+                      (enc/x-vmov-sibr bc 4 (enc/R13) (enc/RAX) 4 0 0))
+                    (let* ((ba (enc/x-alu-rr (enc/x-imul-rri b9 1 (enc/RAX) (enc/RCX) nc) 0 1 (enc/RAX) (enc/RDX)))
+                           (bb (enc/x-vmov-rsib ba 4 0 (enc/R12) (enc/RAX) 4 0))
+                           (bc (enc/x-alu-rr (enc/x-imul-rri bb 1 (enc/RAX) (enc/RDX) maxf) 0 1 (enc/RAX) (enc/RCX))))
+                      (enc/x-vmov-sibr bc 4 (enc/R10) (enc/RAX) 4 0 0))))
              (b14 (enc/x-jmp (enc/x-alu-ri b13 0 0 (enc/RDX) 1) lc))
              (b15 (enc/x-jmp (enc/x-alu-ri (enc/buf-def-lbl b14 lcd) 0 0 (enc/RCX) 1) lf)))
         (enc/buf-def-lbl b15 lfd))))
@@ -788,7 +708,7 @@
   (def- emit-x64-zero-outs ((b enc/X64Buf) (p sc/Program) (c i64) (co i64)) -> enc/X64Buf
     (if (fx>= c co) b
       (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (base (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* c maxf) 4))))
+             (base (fx+ (es/slab-off "emit_x64" p (sc/program-io-out p)) (fx* (fx* c maxf) 4))))
         (emit-x64-zero-outs (enc/x-vmov-sibr b 4 (enc/RBX) (enc/R15) 4 base 0) p (fx+ c 1) co))))
 
   ;; Load `_adsp_io_out[ch][r15]` into allocated `acc` slots for finalize loop.
@@ -798,7 +718,7 @@
     (if (null accs) (cons b (cons lp env))
       (let* ((nm (car (car accs))) (ch (cdr (car accs)))
              (maxf (ir/kernel-max-frames (sc/program-kernel p)))
-             (base (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
+             (base (fx+ (es/slab-off "emit_x64" p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
              (ap (ra/lp-alloc lp (ir/TF32))) (sl (car ap)) (lp1 (cdr ap))
              (b1 (if (ra/locslot-is-reg sl)
                    (enc/x-vmov-rsib b 4 (ra/locslot-idx sl) (enc/RBX) (enc/R15) 4 base)
@@ -999,8 +919,8 @@
            ;; Copy input samples -> `_adsp_io_in` (skipped when planar bulk-readout copies directly `in[c] -> _adsp_blk`)
            (b8 (cond
                  (direct-blk-io b7)
-                 (interleaved (emit-copy-in-interleaved b7 p ci))
-                 (t (emit-copy-in-planar b7 p 0 ci))))
+                 (interleaved (emit-copy-interleaved b7 p nil ci))
+                 (t (emit-copy-planar b7 p nil 0 ci))))
            ;; Load `pos` @ 260 into `r15d`, save `next_pos = pos + frames` @ `tmp-off + 40`, drain ring!
            (b9 (enc/x-mov-rm b8 0 (enc/R15) (enc/RBX) 260))
            (b10 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rr b9 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) (enc/R14))
@@ -1050,7 +970,7 @@
                                   out-map dmap ctx-io (cdr rev) stride pin-p))
                ((not (null cas-hit))
                 (if-some (xb (sc/step-xf-bank p 0))
-                  (let* ((boff (fx+ (slab-off p (sc/program-sched p))
+                  (let* ((boff (fx+ (es/slab-off "emit_x64" p (sc/program-sched p))
                                     (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4)))
                          (lg-p (enc/buf-new-lbl b29)) (l-gn (car lg-p)) (bc0 (cdr lg-p))
                          (ld-p (enc/buf-new-lbl bc0)) (l-dn (car ld-p)) (bc1 (cdr ld-p))
@@ -1086,8 +1006,8 @@
            ;; Copy `_adsp_io_out` -> host output buffers (skipped when direct readout already wrote `out[c]`), THEN publish `next_pos`!
            (b41 (cond
                   (direct-blk-io b40)
-                  (interleaved (emit-copy-out-interleaved b40 p co))
-                  (t (emit-copy-out-planar b40 p 0 co))))
+                  (interleaved (emit-copy-interleaved b40 p t co))
+                  (t (emit-copy-planar b40 p t 0 co))))
            (b42 (enc/x-mov-mr (enc/x-mov-rm b41 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 40)) 0 (enc/RBX) 260 (enc/RAX)))
            (b43 (enc/x-jmp (enc/x-alu-rr b42 6 0 (enc/RAX) (enc/RAX)) l-ret)))
       (cons b43 (cdr rpr))))
@@ -1101,9 +1021,9 @@
            (ci (ir/kernel-chans-in k))
            (co (ir/kernel-chans-out k))
            (sts (ir/kernel-steps k))
-           (esoff (slab-off p (sc/program-event-stage p)))
+           (esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
            (dmap (build-delay-map (sc/program-delays p) 0 (map)))
-           (osp (build-out-slots p sts 0 0 (map) (map)))
+           (osp (es/build-out-slots p sts 0 0 (map) (map)))
            (out-map (car osp)) (xf-map (car (cdr osp))) (n-outs (cdr (cdr osp)))
            ;; SysV protected [0..47], tmp-off=48, out-base=144;
            ;; Win64 protected [0..223] (7 GPRs + MXCSR@56 + xmm6..15), tmp-off=224, out-base=320.
@@ -1111,7 +1031,7 @@
            (out-base (if w64 320 144))
            (stride (if (prog-uses-ymm-p p) 32 16))
            (eval-base (fx+ out-base (align16 (fx* n-outs 4))))
-           (max-dep (fx+ (max-prog-eval-depth p sts 2048 1) 2))
+           (max-dep (fx+ (es/max-prog-eval-depth ops/stmts-eval-depth p sts 2048 1) 2))
            (eval-bytes (fx* max-dep stride))
            (loc-base (fx+ eval-base eval-bytes))
            (ctx-io (ex/stepctx-with-stride

@@ -347,49 +347,105 @@
               "Lgcp_tnext:" (ins "add.u32 %r6, %r6, 1") (ins "bra Lgcp_tlp")
               "Lgcp_tdone:" (ins "bar.warp.sync 0xffffffff")))))
 
-  ;; Emits unpack+ReLU+4-task FMA accumulation for one expert (%r16 + eoff) using packed regs at rbase (or fbase for f32).
-  (def- gcp-m4-acc1 ((dt sym) (eoff i64) (rbase i64) (fbase i64)) -> (list str)
-    (let ((vw (dt-vec-w dt)))
-      (cat-lines
-        (list
-          (if (eq dt 'f32)
-            (for-n 4 (lambda ((k i64))
-                       (let ((v (rg "f" (fx+ fbase k))))
-                         (list (ins (cat "max.NaN.f32 " v ", " v ", 0f00000000"))))))
-            (for-n 4 (lambda ((i i64))
-                       (let ((br (rg "r" (fx+ rbase i)))
-                             (v0 (rg "f" (fx+ 42 (fx* 2 i))))
-                             (v1 (rg "f" (fx+ 43 (fx* 2 i)))))
-                         (append (unpack2 dt v0 v1 br)
-                                 (list (ins (cat "max.NaN.f32 " v0 ", " v0 ", 0f00000000"))
-                                       (ins (cat "max.NaN.f32 " v1 ", " v1 ", 0f00000000"))))))))
-          (for-n 4 (lambda ((ti i64))
-                     (append
-                       (list (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r85, %r16")))
-                       (if (fx> eoff 0) (list (ins (cat "add.u32 %r17, %r17, " (str eoff)))) nil)
-                       (list (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
-                             (ins "ld.shared.f32 %f50, [%r18]"))
-                       (for-n vw (lambda ((k i64))
-                                   (let ((acc (rg "f" (fx+ 10 (fx+ (fx* ti vw) k))))
-                                         (val (rg "f" (fx+ (if (eq dt 'f32) fbase 42) k))))
-                                     (list (ins (cat "fma.rn.f32 " acc ", %f50, " val ", " acc)))))))))))))
+  ;; Shared guard checks for standard MMoE/PLE dims (B, D, T<=max-t, E_s, optional E_t) + gridy==1.
+  (def- mmoe-dim-guards ((max-t str) (has-et bool) (gx-chk (list str)) (aligns (list (list str)))) -> (list (list str))
+    (append
+      (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
+            '("setp.gt.u32 %p29, %r81, 4294967039")
+            '("setp.eq.u32 %p29, %r82, 0") (list (cat "setp.gt.u32 %p29, %r82, " max-t))
+            '("setp.eq.u32 %p29, %r83, 0")
+            (if has-et
+              '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
+                "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
+              '("setp.gt.u32 %p29, %r83, 32"))
+            gx-chk
+            '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1"))
+      aligns))
 
-  ;; Emits 128-bit single-pass multi-task MMoE combine (E_t == 0, T <= 4): 2x e-unrolled so two
-  ;; 128-bit streaming expert_out loads stay in flight simultaneously, streaming st.global.cs.v4 to y_out.
+  ;; Shared guard checks for tower-1 dims (T<=16, B, tw) + gridx ceil(B/8) + gridy==T.
+  (def- t1-dim-guards ((aligns (list (list str)))) -> (list (list str))
+    (append
+      (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
+            '("setp.eq.u32 %p29, %r81, 0") '("setp.eq.u32 %p29, %r82, 0")
+            '("setp.gt.u32 %p29, %r82, 4294967039")
+            (gridx-ceil8-1 "%r81")
+            '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80"))
+      aligns))
+
+  ;; Shared streaming or normal 128-bit store of vw f32 regs starting at fbase into [rd33] using pack regs pbase..pbase+3.
+  (def- st-vec128-base ((dt sym) (cs bool) (fbase i64) (pbase i64)) -> (list str)
+    (let ((pfx (if cs "st.global.cs.v4." "st.global.v4.")))
+      (if (eq dt 'f32)
+        (list (ins (cat pfx "f32 [%rd33], {" (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", "
+                        (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "}")))
+        (cat-lines
+          (list (for-n 4 (lambda ((i i64))
+                           (pack2 dt (rg "r" (fx+ pbase i))
+                                  (rg "f" (fx+ fbase (fx* 2 i))) (rg "f" (fx+ fbase (fx+ (fx* 2 i) 1))))))
+                (list (ins (cat pfx "b32 [%rd33], {" (rg "r" pbase) ", " (rg "r" (fx+ pbase 1)) ", "
+                                (rg "r" (fx+ pbase 2)) ", " (rg "r" (fx+ pbase 3)) "}"))))))))
+
+  ;; Shared 128-bit ReLU-dot step into %f0 (relu-a=t: ReLU on %rd32 with L1::no_allocate; nil: ReLU on %rd34).
+  (def- vec-relu-dot-step ((dt sym) (relu-a bool) (r-a i64) (r-b i64)) -> (list str)
+    (let ((lda (if relu-a "ld.global.nc.L1::no_allocate.v4." "ld.global.nc.v4.")))
+      (if (eq dt 'f32)
+        (append
+          (list (ins (cat lda "f32 {%f1, %f2, %f3, %f4}, [%rd32]"))
+                (ins "ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34]"))
+          (for-n 4 (lambda ((i i64))
+                     (let ((fa (rg "f" (fx+ 1 i))) (fb (rg "f" (fx+ 5 i))))
+                       (list (ins (cat "max.NaN.f32 " (if relu-a fa fb) ", " (if relu-a fa fb) ", 0f00000000"))
+                             (ins (cat "fma.rn.f32 %f0, " fa ", " fb ", %f0")))))))
+        (cat-lines
+          (list
+            (list (ins (cat lda "b32 {" (rg "r" r-a) ", " (rg "r" (fx+ r-a 1)) ", "
+                            (rg "r" (fx+ r-a 2)) ", " (rg "r" (fx+ r-a 3)) "}, [%rd32]"))
+                  (ins (cat "ld.global.nc.v4.b32 {" (rg "r" r-b) ", " (rg "r" (fx+ r-b 1)) ", "
+                            (rg "r" (fx+ r-b 2)) ", " (rg "r" (fx+ r-b 3)) "}, [%rd34]")))
+            (for-n 4 (lambda ((i i64))
+                       (cat-lines
+                         (list (unpack2 dt "%f1" "%f2" (rg "r" (fx+ r-a i)))
+                               (unpack2 dt "%f3" "%f4" (rg "r" (fx+ r-b i)))
+                               (if relu-a
+                                 (list (ins "max.NaN.f32 %f1, %f1, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f3, %f0")
+                                       (ins "max.NaN.f32 %f2, %f2, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f4, %f0"))
+                                 (list (ins "max.NaN.f32 %f3, %f3, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f3, %f0")
+                                       (ins "max.NaN.f32 %f4, %f4, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f4, %f0"))))))))))))
+
+  ;; Emits unpack+ReLU+4-task FMA accumulation for vw elements (4 or dt-vec-w) of expert (%r16 + eoff).
+  (def- m4-acc1 ((dt sym) (vw i64) (ftmp i64) (eoff i64) (rbase i64) (fbase i64)) -> (list str)
+    (cat-lines
+      (list
+        (if (eq dt 'f32)
+          (for-n 4 (lambda ((k i64))
+                     (let ((v (rg "f" (fx+ fbase k))))
+                       (list (ins (cat "max.NaN.f32 " v ", " v ", 0f00000000"))))))
+          (for-n (fx/ vw 2) (lambda ((i i64))
+                              (let ((v0 (rg "f" (fx+ ftmp (fx* 2 i)))) (v1 (rg "f" (fx+ (fx+ ftmp 1) (fx* 2 i)))))
+                                (append (unpack2 dt v0 v1 (rg "r" (fx+ rbase i)))
+                                        (list (ins (cat "max.NaN.f32 " v0 ", " v0 ", 0f00000000"))
+                                              (ins (cat "max.NaN.f32 " v1 ", " v1 ", 0f00000000"))))))))
+        (for-n 4 (lambda ((ti i64))
+                   (append
+                     (list (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r85, %r16")))
+                     (if (fx> eoff 0) (list (ins (cat "add.u32 %r17, %r17, " (str eoff)))) nil)
+                     (list (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
+                           (ins "ld.shared.f32 %f50, [%r18]"))
+                     (for-n vw (lambda ((k i64))
+                                 (let ((acc (rg "f" (fx+ 10 (fx+ (fx* ti vw) k))))
+                                       (val (rg "f" (fx+ (if (eq dt 'f32) fbase ftmp) k))))
+                                   (list (ins (cat "fma.rn.f32 " acc ", %f50, " val ", " acc))))))))))))
+
+  ;; Emits 128-bit single-pass multi-task MMoE combine (E_t == 0, T <= 4, 2x e-unrolled).
   (def- gcp-vec-mmoe4-body ((dt sym)) -> (list str)
     (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
       (cat-lines
         (list
-          ;; Zero 4 * vw accumulators in %f10 .. %f(10 + 4*vw - 1)
           (for-n (fx* 4 vw) (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
-          (list (ins "mov.u32 %r16, 0")
-                (ins "mul.lo.u32 %r22, %r1, %r86")
-                (ins "mad.lo.u32 %r22, %r22, %r81, %r15")
-                (ins (cat "mul.wide.u32 %rd34, %r81, " (str esz))))
+          (list (ins "mov.u32 %r16, 0") (ins "mul.lo.u32 %r22, %r1, %r86")
+                (ins "mad.lo.u32 %r22, %r22, %r81, %r15") (ins (cat "mul.wide.u32 %rd34, %r81, " (str esz))))
           (addr "%rd32" "%rd2" "%r22" esz)
-          ;; 2x unrolled main loop: 2 experts in flight per iteration
-          (list "Lgcp_m4e2:"
-                (ins "add.u32 %r19, %r16, 1")
+          (list "Lgcp_m4e2:" (ins "add.u32 %r19, %r16, 1")
                 (ins "setp.ge.u32 %p10, %r19, %r85") (ins "@%p10 bra Lgcp_m4e1")
                 (ins "add.u64 %rd33, %rd32, %rd34"))
           (if (eq dt 'f32)
@@ -397,42 +453,23 @@
                   (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f46, %f47, %f48, %f49}, [%rd33]"))
             (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")
                   (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r34, %r35, %r36, %r37}, [%rd33]")))
-          (gcp-m4-acc1 dt 0 30 42)
-          (gcp-m4-acc1 dt 1 34 46)
-          (list (ins "add.u32 %r16, %r16, 2")
-                (ins "add.u64 %rd32, %rd33, %rd34")
-                (ins "bra Lgcp_m4e2")
-                ;; Odd E_s remainder (0 or 1 expert)
-                "Lgcp_m4e1:"
-                (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgcp_m4d"))
+          (m4-acc1 dt vw 42 0 30 42) (m4-acc1 dt vw 42 1 34 46)
+          (list (ins "add.u32 %r16, %r16, 2") (ins "add.u64 %rd32, %rd33, %rd34") (ins "bra Lgcp_m4e2")
+                "Lgcp_m4e1:" (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgcp_m4d"))
           (if (eq dt 'f32)
             (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32]"))
             (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")))
-          (gcp-m4-acc1 dt 0 30 42)
+          (m4-acc1 dt vw 42 0 30 42)
           (list "Lgcp_m4d:")
-          ;; Store each active task t < T to y_out[t, b, d0..d0+vw-1]
           (for-n 4 (lambda ((ti i64))
-                     (let ((skip-lbl (cat "Lgcp_m4s" (str ti)))
-                           (base (fx+ 10 (fx* ti vw))))
+                     (let ((skip-lbl (cat "Lgcp_m4s" (str ti))))
                        (cat-lines
-                         (list
-                           (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti)))
-                                 (ins (cat "@%p9 bra " skip-lbl))
-                                 (ins (cat "mad.lo.u32 %r23, " (str ti) ", %r80, %r1"))
-                                 (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
-                           (addr "%rd33" "%rd3" "%r23" esz)
-                           (if (eq dt 'f32)
-                             (list (ins (cat "st.global.cs.v4.f32 [%rd33], {"
-                                             (rg "f" base) ", " (rg "f" (fx+ base 1)) ", "
-                                             (rg "f" (fx+ base 2)) ", " (rg "f" (fx+ base 3)) "}")))
-                             (cat-lines
-                               (list
-                                 (for-n 4 (lambda ((i i64))
-                                            (pack2 dt (rg "r" (fx+ 34 i))
-                                                   (rg "f" (fx+ base (fx* 2 i)))
-                                                   (rg "f" (fx+ base (fx+ (fx* 2 i) 1))))))
-                                 (list (ins "st.global.cs.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))
-                           (list (cat skip-lbl ":")))))))))))
+                         (list (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti))) (ins (cat "@%p9 bra " skip-lbl))
+                                     (ins (cat "mad.lo.u32 %r23, " (str ti) ", %r80, %r1"))
+                                     (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
+                               (addr "%rd33" "%rd3" "%r23" esz)
+                               (st-vec128-base dt t (fx+ 10 (fx* ti vw)) 34)
+                               (list (cat skip-lbl ":")))))))))))
 
   ;; Emits 128-bit vectorized combine body for task %r12 and base %r15 = d0.
   (def- gcp-vec-task-body ((dt sym)) -> (list str)
@@ -480,14 +517,7 @@
                 (ins "mad.lo.u32 %r23, %r12, %r80, %r1")
                 (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
           (addr "%rd33" "%rd3" "%r23" esz)
-          (if (eq dt 'f32)
-            (list (ins "st.global.v4.f32 [%rd33], {%f10, %f11, %f12, %f13}"))
-            (cat-lines
-              (list
-                (for-n 4 (lambda ((i i64))
-                           (pack2 dt (rg "r" (fx+ 34 i))
-                                  (rg "f" (fx+ 10 (fx* 2 i))) (rg "f" (fx+ 11 (fx* 2 i))))))
-                (list (ins "st.global.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))))))
+          (st-vec128-base dt nil 10 34)))))
 
   ;; Emits scalar combine loop over all tasks t for feature coordinate in %r24.
   (def- gcp-scalar-loop ((dt sym)) -> (list str)
@@ -528,18 +558,9 @@
                         '("%rd21" "%r80" "%r86" "%r81")
                         '("%rd22" "%r82" "%r80" "%r81")
                         '("%rd23" "%r80" "%r82" "%r85")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0")
-                        '("setp.eq.u32 %p29, %r81, 0")
-                        '("setp.gt.u32 %p29, %r81, 4294967039")
-                        '("setp.eq.u32 %p29, %r82, 0")
-                        '("setp.gt.u32 %p29, %r82, 16")
-                        '("setp.eq.u32 %p29, %r83, 0")
-                        '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
-                          "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
-                        (gridx-ceil8-1 "%r80")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
-                        (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" 3))))
+           (extra (mmoe-dim-guards "16" t (gridx-ceil8-1 "%r80")
+                    (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                          (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" 3)))))
       (cat-lines
         (list
           (head (mmoe-gate-combine-packed-name dt) (decl-params ps) 256 16384)
@@ -597,26 +618,7 @@
     (list (ceil-div bb 8) (if (fx<= tt 0) 0 tt) 1))
 
   ;; Emits 128-bit vectorized ReLU + dot product step into %f0.
-  (def- t1-fwd-vec-step ((dt sym)) -> (list str)
-    (if (eq dt 'f32)
-      (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f1, %f2, %f3, %f4}, [%rd32]")
-            (ins "ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34]")
-            (ins "max.NaN.f32 %f1, %f1, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f5, %f0")
-            (ins "max.NaN.f32 %f2, %f2, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f6, %f0")
-            (ins "max.NaN.f32 %f3, %f3, 0f00000000") (ins "fma.rn.f32 %f0, %f3, %f7, %f0")
-            (ins "max.NaN.f32 %f4, %f4, 0f00000000") (ins "fma.rn.f32 %f0, %f4, %f8, %f0"))
-      (cat-lines
-        (list
-          (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]")
-                (ins "ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34]"))
-          (for-n 4 (lambda ((i i64))
-                     (let ((ar (rg "r" (fx+ 20 i))) (wr (rg "r" (fx+ 24 i))))
-                       (cat-lines (list (unpack2 dt "%f1" "%f2" ar)
-                                        (unpack2 dt "%f3" "%f4" wr)
-                                        (list (ins "max.NaN.f32 %f1, %f1, 0f00000000")
-                                              (ins "fma.rn.f32 %f0, %f1, %f3, %f0")
-                                              (ins "max.NaN.f32 %f2, %f2, 0f00000000")
-                                              (ins "fma.rn.f32 %f0, %f2, %f4, %f0")))))))))))
+  (def- t1-fwd-vec-step ((dt sym)) -> (list str) (vec-relu-dot-step dt t 20 24))
 
   ;; Emits PTX entry lines for mmoe-relu-tower1-fwd.
   ;; Params: t0_pre [T,B,tw], w_t1 [T,tw], logits_out [T,B], T, B, tw.
@@ -624,17 +626,9 @@
     (let* ((esz (dt-esz dt)) (vw (dt-vec-w dt)) (vmask (fx- vw 1)) (vstep (fx* 32 vw)) (amask (fx- esz 1))
            (ps (list '(s . "t0_pre") '(s . "w_t1") '(s . "logits_out")
                      '(u32 . "T") '(u32 . "B") '(u32 . "tw")))
-           ;; %rd1=t0_pre, %rd2=w_t1, %rd3=logits_out; %r80=T, %r81=B, %r82=tw
-           (needs (list '("%rd20" "%r80" "%r81" "%r82")
-                        '("%rd21" "%r80" "%r82")
-                        '("%rd22" "%r80" "%r81")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
-                        '("setp.eq.u32 %p29, %r81, 0") '("setp.eq.u32 %p29, %r82, 0")
-                        '("setp.gt.u32 %p29, %r82, 4294967039")
-                        (gridx-ceil8-1 "%r81")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
-                        (ptr-align-chk "%rd3" amask))))
+           (needs (list '("%rd20" "%r80" "%r81" "%r82") '("%rd21" "%r80" "%r82") '("%rd22" "%r80" "%r81")))
+           (extra (t1-dim-guards (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                                       (ptr-align-chk "%rd3" amask)))))
       (cat-lines
         (list
           (head (mmoe-relu-tower1-fwd-name dt) (decl-params ps) 256 0)
@@ -733,13 +727,8 @@
            ;; %rd1=dlogit, %rd2=w_t1, %rd3=t0_act, %rd4=d_t0_pre; %r80=T, %r81=B, %r82=tw
            (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r80" "%r82")
                         '("%rd22" "%r80" "%r81" "%r82") '("%rd23" "%r80" "%r81" "%r82")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.gt.u32 %p29, %r80, 16")
-                        '("setp.eq.u32 %p29, %r81, 0") '("setp.eq.u32 %p29, %r82, 0")
-                        '("setp.gt.u32 %p29, %r82, 4294967039")
-                        (gridx-ceil8-1 "%r81")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
-                        (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" amask))))
+           (extra (t1-dim-guards (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                                       (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" amask)))))
       (cat-lines
         (list
           (head (mmoe-tower1-bwd-dpre-name dt) (decl-params ps) 256 0)
@@ -922,16 +911,9 @@
                         '("%rd21" "%r80" "%r82" "%r85")
                         '("%rd22" "%r80" "%r86" "%r81")
                         '("%rd23" "%r80" "%r86" "%r81")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
-                        '("setp.gt.u32 %p29, %r81, 4294967039")
-                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 16")
-                        '("setp.eq.u32 %p29, %r83, 0")
-                        '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
-                          "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
-                        (gridx-ceil8-2 "%r80" "%r86")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" 3)
-                        (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" amask))))
+           (extra (mmoe-dim-guards "16" t (gridx-ceil8-2 "%r80" "%r86")
+                    (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" 3)
+                          (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" amask)))))
       (cat-lines
         (list
           (head (mmoe-gate-combine-bwd-exp-relu-name dt) (decl-params ps) 256 0)
@@ -982,45 +964,18 @@
     (if (or (fx<= bb 0) (fx<= tt 0)) (list 0 1 1) (list (ceil-div (fx* bb tt) 8) 1 1)))
 
   ;; Emits 128-bit vectorized dot step into %f0 from dY [%rd32] and ReLU(expert_pre [%rd34]).
-  (def- bwd-gp-vec-dot ((dt sym)) -> (list str)
-    (if (eq dt 'f32)
-      (list (ins "ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd32]")
-            (ins "ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34]")
-            (ins "max.NaN.f32 %f5, %f5, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f5, %f0")
-            (ins "max.NaN.f32 %f6, %f6, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f6, %f0")
-            (ins "max.NaN.f32 %f7, %f7, 0f00000000") (ins "fma.rn.f32 %f0, %f3, %f7, %f0")
-            (ins "max.NaN.f32 %f8, %f8, 0f00000000") (ins "fma.rn.f32 %f0, %f4, %f8, %f0"))
-      (cat-lines
-        (list
-          (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")
-                (ins "ld.global.nc.v4.b32 {%r34, %r35, %r36, %r37}, [%rd34]"))
-          (for-n 4 (lambda ((i i64))
-                     (let ((ar (rg "r" (fx+ 30 i))) (br (rg "r" (fx+ 34 i))))
-                       (cat-lines (list (unpack2 dt "%f1" "%f2" ar) (unpack2 dt "%f3" "%f4" br)
-                                        (list (ins "max.NaN.f32 %f3, %f3, 0f00000000")
-                                              (ins "fma.rn.f32 %f0, %f1, %f3, %f0")
-                                              (ins "max.NaN.f32 %f4, %f4, 0f00000000")
-                                              (ins "fma.rn.f32 %f0, %f2, %f4, %f0")))))))))))
+  (def- bwd-gp-vec-dot ((dt sym)) -> (list str) (vec-relu-dot-step dt nil 30 34))
 
   ;; Emits PTX entry lines for mmoe-gate-combine-bwd-gate-packed.
-  ;; Params: dY [T,B,D], expert_out [B,E_total,D], probs [B,T,E_k] f32, d_gate_logits [B,T,E_k],
-  ;;         B, D, T, E_s, E_t.
   (def- bwd-gate-packed-entry ((dt sym)) -> (list str)
     (let* ((esz (dt-esz dt)) (vw (dt-vec-w dt)) (vmask (fx- vw 1)) (vstep (fx* 32 vw)) (amask (fx- esz 1))
            (ps (list '(s . "dy") '(s . "expert_out") '(s . "probs") '(s . "d_gate_logits")
                      '(u32 . "B") '(u32 . "D") '(u32 . "T") '(u32 . "E_s") '(u32 . "E_t")))
            (needs (list '("%rd20" "%r82" "%r80" "%r81") '("%rd21" "%r80" "%r86" "%r81")
                         '("%rd22" "%r80" "%r82" "%r85") '("%rd23" "%r80" "%r82" "%r85")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
-                        '("setp.gt.u32 %p29, %r81, 4294967039")
-                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 16")
-                        '("setp.eq.u32 %p29, %r83, 0")
-                        '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
-                          "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
-                        (gridx-ceil8-2 "%r80" "%r82")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
-                        (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask))))
+           (extra (mmoe-dim-guards "16" t (gridx-ceil8-2 "%r80" "%r82")
+                    (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                          (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask)))))
       (cat-lines
         (list
           (head (mmoe-gate-combine-bwd-gate-packed-name dt) (decl-params ps) 256 1024)
@@ -1144,17 +1099,7 @@
 
   ;; Emits 128-bit vectorized store of vw elements from %f(fbase..fbase+vw-1) to base + idx*esz.
   (def- st-vec128-f ((dt sym) (base str) (idx str) (fbase i64)) -> (list str)
-    (append (addr "%rd33" base idx (dt-esz dt))
-            (if (eq dt 'f32)
-              (list (ins (cat "st.global.v4.f32 [%rd33], {"
-                              (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", "
-                              (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "}")))
-              (cat-lines
-                (list (for-n 4 (lambda ((i i64))
-                                 (pack2 dt (rg "r" (fx+ 34 i))
-                                        (rg "f" (fx+ fbase (fx* 2 i)))
-                                        (rg "f" (fx+ fbase (fx+ (fx* 2 i) 1))))))
-                      (list (ins "st.global.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))))
+    (append (addr "%rd33" base idx (dt-esz dt)) (st-vec128-base dt nil fbase 34)))
 
   ;; Emits PTX entry lines for mmoe-tower1-bwd-fused.
   ;; Params: dlog [T,B], w_t1 [T,TW], t0_pre [T,B,TW], d_t0_pre [T,B,TW], dw_part [T,S,TW] f32,
@@ -1470,13 +1415,7 @@
                         (list (ins (cat "setp.gt.f32 %p2, " xv ", 0f00000000"))
                               (ins (cat "selp.f32 " ac ", " ac ", 0f00000000, %p2"))))))
           (addr "%rd33" "%rd4" "%r22" esz)
-          (if (eq dt 'f32)
-            (list (ins "st.global.cs.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}"))
-            (cat-lines
-              (list (for-n 4 (lambda ((i i64))
-                               (pack2 dt (rg "r" (fx+ 30 i))
-                                      (rg "f" (fx* 2 i)) (rg "f" (fx+ (fx* 2 i) 1)))))
-                    (list (ins "st.global.cs.v4.b32 [%rd33], {%r30, %r31, %r32, %r33}")))))
+          (st-vec128-base dt t 0 30)
           (list (ins "add.u32 %r16, %r16, 1") (ins "bra Lbf_ve2") "Lbf_ved:")))))
 
   ;; Emits warp-uniform scalar fallback for odd D or element-aligned DLPack slices.
@@ -1549,15 +1488,10 @@
            (needs (list '("%rd20" "%r82" "%r80" "%r81") '("%rd21" "%r80" "%r83" "%r81")
                         '("%rd22" "%r80" "%r82" "%r83") '("%rd23" "%r80" "%r83" "%r81")
                         '("%rd24" "%r80" "%r82" "%r83")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
-                        '("setp.gt.u32 %p29, %r81, 4294967039")
-                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 4")
-                        '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 32")
-                        (gridx-ceil8-1 "%r80")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
-                        (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask)
-                        (ptr-align-chk "%rd5" amask))))
+           (extra (mmoe-dim-guards "4" nil (gridx-ceil8-1 "%r80")
+                    (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                          (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask)
+                          (ptr-align-chk "%rd5" amask)))))
       (cat-lines
         (list
           (head (mmoe-gate-combine-bwd-fused-name dt) (decl-params ps) 256 8192)
@@ -1644,13 +1578,7 @@
                 (ins "add.u32 %r6, %r6, 1") (ins "bra Lsk_vl")
                 "Lsk_vd:" (ins "mad.lo.u32 %r7, %r1, %r82, %r4"))
           (addr "%rd33" "%rd2" "%r7" esz)
-          (if (eq dt 'f32)
-            (list (ins "st.global.cs.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}"))
-            (cat-lines
-              (list (for-n 4 (lambda ((i i64))
-                               (pack2 dt (rg "r" (fx+ 34 i))
-                                      (rg "f" (fx* 2 i)) (rg "f" (fx+ (fx* 2 i) 1)))))
-                    (list (ins "st.global.cs.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))
+          (st-vec128-base dt t 0 34)
           (list (ins "bra Lsk_end"))))))
 
   ;; Emits scalar fallback split-K reduction body for odd MN or element-aligned DLPack slices.
@@ -1730,33 +1658,7 @@
   (def mmoe-gate-combine-mmoe4-grid ((bb i64)) -> (list i64)
     (list (ceil-div bb 8) 1 1))
 
-  ;; Emits unpack+ReLU+4-task FMA for 4 elements of one expert (%r16 + eoff) in mmoe-gate-combine-mmoe4.
-  (def- gm4-acc1 ((dt sym) (eoff i64) (rbase i64) (fbase i64)) -> (list str)
-    (cat-lines
-      (list
-        (if (eq dt 'f32)
-          (for-n 4 (lambda ((k i64))
-                     (let ((v (rg "f" (fx+ fbase k))))
-                       (list (ins (cat "max.NaN.f32 " v ", " v ", 0f00000000"))))))
-          (for-n 2 (lambda ((i i64))
-                     (let ((br (rg "r" (fx+ rbase i)))
-                           (v0 (rg "f" (fx+ 30 (fx* 2 i))))
-                           (v1 (rg "f" (fx+ 31 (fx* 2 i)))))
-                       (append (unpack2 dt v0 v1 br)
-                               (list (ins (cat "max.NaN.f32 " v0 ", " v0 ", 0f00000000"))
-                                     (ins (cat "max.NaN.f32 " v1 ", " v1 ", 0f00000000"))))))))
-        (for-n 4 (lambda ((ti i64))
-                   (append
-                     (list (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r85, %r16")))
-                     (if (fx> eoff 0) (list (ins (cat "add.u32 %r17, %r17, " (str eoff)))) nil)
-                     (list (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
-                           (ins "ld.shared.f32 %f50, [%r18]"))
-                     (for-n 4 (lambda ((k i64))
-                                (let ((acc (rg "f" (fx+ 10 (fx+ (fx* ti 4) k))))
-                                      (val (rg "f" (fx+ (if (eq dt 'f32) fbase 30) k))))
-                                  (list (ins (cat "fma.rn.f32 " acc ", %f50, " val ", " acc))))))))))))
-
-  ;; Emits 4x e-unrolled 4-elem/thread combine body for E_t == 0, T <= 4 (<=44 regs, 5 CTAs/SM on A100, 1-wave B=4096).
+  ;; Emits 4x e-unrolled 4-elem/thread combine body for E_t == 0, T <= 4.
   (def- gm4-vec-body ((dt sym)) -> (list str)
     (let ((esz (dt-esz dt)))
       (cat-lines
@@ -1778,31 +1680,29 @@
                   (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r32, %r33}, [%rd33]")
                   (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r34, %r35}, [%rd35]")
                   (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r36, %r37}, [%rd36]")))
-          (gm4-acc1 dt 0 30 30) (gm4-acc1 dt 1 32 34) (gm4-acc1 dt 2 34 38) (gm4-acc1 dt 3 36 42)
+          (m4-acc1 dt 4 30 0 30 30) (m4-acc1 dt 4 30 1 32 34) (m4-acc1 dt 4 30 2 34 38) (m4-acc1 dt 4 30 3 36 42)
           (list (ins "add.u32 %r16, %r16, 4") (ins "add.u64 %rd32, %rd36, %rd34") (ins "bra Lgm4_e4")
                 "Lgm4_e1:" (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgm4_ed"))
           (if (eq dt 'f32)
             (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f30, %f31, %f32, %f33}, [%rd32]"))
             (list (ins "ld.global.nc.L1::no_allocate.v2.b32 {%r30, %r31}, [%rd32]")))
-          (gm4-acc1 dt 0 30 30)
-          (list (ins "add.u32 %r16, %r16, 1") (ins "add.u64 %rd32, %rd32, %rd34") (ins "bra Lgm4_e1")
-                "Lgm4_ed:")
+          (m4-acc1 dt 4 30 0 30 30)
+          (list (ins "add.u32 %r16, %r16, 1") (ins "add.u64 %rd32, %rd32, %rd34") (ins "bra Lgm4_e1") "Lgm4_ed:")
           (for-n 4 (lambda ((ti i64))
                      (let ((sk (cat "Lgm4_s" (str ti))) (fb (fx+ 10 (fx* ti 4))))
                        (cat-lines
-                         (list
-                           (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti))) (ins (cat "@%p9 bra " sk))
-                                 (ins (cat "mad.lo.u32 %r23, " (str ti) ", %r80, %r1"))
-                                 (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
-                           (addr "%rd33" "%rd3" "%r23" esz)
-                           (if (eq dt 'f32)
-                             (list (ins (cat "st.global.cs.v4.f32 [%rd33], {"
-                                             (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", "
-                                             (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "}")))
-                             (append (pack2 dt "%r34" (rg "f" fb) (rg "f" (fx+ fb 1)))
-                                     (pack2 dt "%r35" (rg "f" (fx+ fb 2)) (rg "f" (fx+ fb 3)))
-                                     (list (ins "st.global.cs.v2.b32 [%rd33], {%r34, %r35}"))))
-                           (list (cat sk ":")))))))))))
+                         (list (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti))) (ins (cat "@%p9 bra " sk))
+                                     (ins (cat "mad.lo.u32 %r23, " (str ti) ", %r80, %r1"))
+                                     (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
+                               (addr "%rd33" "%rd3" "%r23" esz)
+                               (if (eq dt 'f32)
+                                 (list (ins (cat "st.global.cs.v4.f32 [%rd33], {"
+                                                 (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", "
+                                                 (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "}")))
+                                 (append (pack2 dt "%r34" (rg "f" fb) (rg "f" (fx+ fb 1)))
+                                         (pack2 dt "%r35" (rg "f" (fx+ fb 2)) (rg "f" (fx+ fb 3)))
+                                         (list (ins "st.global.cs.v2.b32 [%rd33], {%r34, %r35}"))))
+                               (list (cat sk ":")))))))))))
 
   ;; Emits PTX entry lines for mmoe-gate-combine-mmoe4 (E_t == 0, 1 <= T <= 4, 1 <= E_s <= 32, 4KB smem).
   (def- gate-combine-mmoe4-entry ((dt sym)) -> (list str)
@@ -1811,14 +1711,9 @@
                      '(u32 . "B") '(u32 . "D") '(u32 . "T") '(u32 . "E_s")))
            (needs (list '("%rd20" "%r80" "%r82" "%r83") '("%rd21" "%r80" "%r83" "%r81")
                         '("%rd22" "%r82" "%r80" "%r81") '("%rd23" "%r80" "%r82" "%r83")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0") '("setp.eq.u32 %p29, %r81, 0")
-                        '("setp.gt.u32 %p29, %r81, 4294967039")
-                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 4")
-                        '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 32")
-                        (gridx-ceil8-1 "%r80")
-                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
-                        (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" 3))))
+           (extra (mmoe-dim-guards "4" nil (gridx-ceil8-1 "%r80")
+                    (list (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                          (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" 3)))))
       (cat-lines
         (list
           (head (mmoe-gate-combine-mmoe4-name dt) (decl-params ps) 256 4096)

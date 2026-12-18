@@ -1,0 +1,206 @@
+;;; audio_rt.fft_common -- Shared internal FFT, region-builder, and neural-feature IR helpers
+;;; for `audio_rt.nodes_*` and `audio_rt.opus_dsp_kernels`. Pure (`--caps none --strict-types`).
+(module audio_rt.fft_common
+  (export
+    make-regions fmac tw-vec-loop tw-radix-loop emit-cmul-v4 emit-r4-finish scale-clamp-s16 emit-log10
+    concat-stmts build-slide4-body)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import ml.math_pure :as mp)
+
+  ;; Exact f32 constant expression from an f64 literal.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Tail-recursive accumulator helper for `make-regions`.
+  (def- make-regions-acc ((el ir/Elem) (al i64) (kd ir/RKind) (owner str)
+                          (specs (list (pair str i64))) (acc (list ir/Region))) -> (list ir/Region)
+    (if (null specs) (reverse acc)
+      (make-regions-acc el al kd owner (cdr specs)
+                        (cons (ir/make-region (car (car specs)) el (cdr (car specs)) al kd owner) acc))))
+
+  ;; Build regions sharing `(elem, align, kind, owner)` from `(name . count)` pairs in exact order.
+  (def make-regions ((el ir/Elem) (al i64) (kd ir/RKind) (owner str) (specs (list (pair str i64)))) -> (list ir/Region)
+    (make-regions-acc el al kd owner specs nil))
+
+  ;; Fused/unfused multiply-add (`c + a * b`, or `c - a * b` when `sub-p` is true).
+  (def fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused
+      (ir/XFma ty (if sub-p (ir/XFUn (ir/FNeg) ty a) a) b c)
+      (ir/XFBin (if sub-p (ir/FSub) (ir/FAdd)) ty c (ir/XFBin (ir/FMul) ty a b))))
+
+  ;; Append `q` twiddle values (`cos` or `sin` of `j * step`) onto `acc` (reversed).
+  (def tw-vec-loop ((j i64) (q i64) (step f64) (is-sin bool) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= j q)
+      acc
+      (let* ((ang (f64* (f64 j) step))
+             (v (fe/f32-round (if is-sin (mp/sin ang) (mp/cos ang)))))
+        (tw-vec-loop (fx+ j 1) q step is-sin (cons (ev/VF v) acc)))))
+
+  ;; Append `(cos, sin)` pairs for harmonics `k = 1 .. r - 1` of a radix-`r` stage with stride `q`.
+  (def tw-radix-loop ((k i64) (r i64) (q i64) (base f64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= k r)
+      acc
+      (let* ((st (f64* (f64 k) base))
+             (a1 (tw-vec-loop 0 q st nil acc))
+             (a2 (tw-vec-loop 0 q st t a1)))
+        (tw-radix-loop (fx+ k 1) r q base a2))))
+
+  ;; Emit 4-wide complex forward twiddle multiply (`t<k>r`, `t<k>m`) at `ix` using twiddles at `c-ix`/`s-ix`.
+  (def emit-cmul-v4 ((fused bool) (k str) (re-rn str) (im-rn str) (tw-rn str)
+                     (ix ir/IExpr) (c-ix ir/IExpr) (s-ix ir/IExpr)) -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)) (xr (cat "x" k "r")) (xm (cat "x" k "m")) (c (cat "c" k)) (s (cat "s" k)))
+      (list
+        (ir/SLet xr v4 (ir/XLoad v4 re-rn ix))
+        (ir/SLet xm v4 (ir/XLoad v4 im-rn ix))
+        (ir/SLet c v4 (ir/XLoad v4 tw-rn c-ix))
+        (ir/SLet s v4 (ir/XLoad v4 tw-rn s-ix))
+        (ir/SLet (cat "t" k "r") v4
+                 (fmac fused v4 nil (ir/XVar xm) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xr) (ir/XVar c))))
+        (ir/SLet (cat "t" k "m") v4
+                 (fmac fused v4 t (ir/XVar xr) (ir/XVar s) (ir/XFBin (ir/FMul) v4 (ir/XVar xm) (ir/XVar c)))))))
+
+  ;; Emit forward radix-4 butterfly finish (`t0..t3` -> `i0..i3`) for scalar or `TF32x4` `ty`.
+  (def emit-r4-finish ((ty ir/Ty) (re-rn str) (im-rn str)
+                       (i0 ir/IExpr) (i1 ir/IExpr) (i2 ir/IExpr) (i3 ir/IExpr)) -> (list ir/Stmt)
+    (list
+      (ir/SLet "a0r" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t0r") (ir/XVar "t2r")))
+      (ir/SLet "a0m" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t0m") (ir/XVar "t2m")))
+      (ir/SLet "a1r" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t0r") (ir/XVar "t2r")))
+      (ir/SLet "a1m" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t0m") (ir/XVar "t2m")))
+      (ir/SLet "a2r" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t1r") (ir/XVar "t3r")))
+      (ir/SLet "a2m" ty (ir/XFBin (ir/FAdd) ty (ir/XVar "t1m") (ir/XVar "t3m")))
+      (ir/SLet "a3r" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t1r") (ir/XVar "t3r")))
+      (ir/SLet "a3m" ty (ir/XFBin (ir/FSub) ty (ir/XVar "t1m") (ir/XVar "t3m")))
+      (ir/SStore ty re-rn i0 (ir/XFBin (ir/FAdd) ty (ir/XVar "a0r") (ir/XVar "a2r")))
+      (ir/SStore ty im-rn i0 (ir/XFBin (ir/FAdd) ty (ir/XVar "a0m") (ir/XVar "a2m")))
+      (ir/SStore ty re-rn i2 (ir/XFBin (ir/FSub) ty (ir/XVar "a0r") (ir/XVar "a2r")))
+      (ir/SStore ty im-rn i2 (ir/XFBin (ir/FSub) ty (ir/XVar "a0m") (ir/XVar "a2m")))
+      (ir/SStore ty re-rn i1 (ir/XFBin (ir/FAdd) ty (ir/XVar "a1r") (ir/XVar "a3m")))
+      (ir/SStore ty im-rn i1 (ir/XFBin (ir/FSub) ty (ir/XVar "a1m") (ir/XVar "a3r")))
+      (ir/SStore ty re-rn i3 (ir/XFBin (ir/FSub) ty (ir/XVar "a1r") (ir/XVar "a3m")))
+      (ir/SStore ty im-rn i3 (ir/XFBin (ir/FAdd) ty (ir/XVar "a1m") (ir/XVar "a3r")))))
+
+  ;; Scale normalized `[-1, 1]` input `u` to clamped FloatS16 `[-32768.0f, 32767.0f]`.
+  (def scale-clamp-s16 ((u ir/Expr)) -> ir/Expr
+    (let* ((f32 (ir/TF32))
+           (sf (lambda ((x ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 x (kf32 0.0))))))
+      (funcall sf
+        (ir/XFBin (ir/FPmin) f32
+                  (ir/XFBin (ir/FPmax) f32
+                            (funcall sf (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 u (kf32 0.0)) (kf32 32768.0)))
+                            (kf32 -32768.0))
+                  (kf32 32767.0)))))
+
+  ;; Emit pure IEEE-754 `log10(x-e)` (`x >= 0.01f`, `< 2 ULP`, zero libm) binding `out-var`.
+  (def emit-log10 ((fused bool) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
+          (ki32 (lambda ((n i64)) -> ir/Expr (ir/XInt (ir/TI32) n)))
+          (fm (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr (fmac fused (ir/TF32) nil a b c)))
+          (vx (cat pfx "_x")) (vb (cat pfx "_b")) (ex0 (cat pfx "_e0")) (mb (cat pfx "_mb"))
+          (m0 (cat pfx "_m0")) (hi (cat pfx "_hi")) (m1 (cat pfx "_m1")) (ex1 (cat pfx "_e1"))
+          (lf (cat pfx "_lf")) (lf2 (cat pfx "_l2")) (lp (cat pfx "_lp")) (l2v (cat pfx "_lv")))
+      (list
+        (ir/SLet vx f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x-e (kf32 0.01)) (kf32 0.01)))
+        (ir/SLet vb i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar vx))))
+        (ir/SLet ex0 f32 (ir/XCvt (ir/CvtS) i32 f32
+                           (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar vb) (funcall ki32 23)) (funcall ki32 127))))
+        (ir/SLet mb i32 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar vb) (funcall ki32 8388607)) (funcall ki32 1065353216)))
+        (ir/SLet m0 f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar mb)) (kf32 1.0)))
+        (ir/SLet hi (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.4142135623730951) (ir/XVar m0)))
+        (ir/SLet m1 f32 (ir/XSelect f32 (ir/XVar hi) (ir/XFBin (ir/FMul) f32 (ir/XVar m0) (kf32 0.5)) (ir/XVar m0)))
+        (ir/SLet ex1 f32 (ir/XSelect f32 (ir/XVar hi) (ir/XFBin (ir/FAdd) f32 (ir/XVar ex0) (kf32 1.0)) (ir/XVar ex0)))
+        (ir/SLet lf f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar m1) (kf32 1.0))
+                                  (ir/XFBin (ir/FAdd) f32 (ir/XVar m1) (kf32 1.0))))
+        (ir/SLet lf2 f32 (ir/XFBin (ir/FMul) f32 (ir/XVar lf) (ir/XVar lf)))
+        (ir/SLet lp f32 (funcall fm (ir/XVar lf2)
+                                 (funcall fm (ir/XVar lf2)
+                                          (funcall fm (ir/XVar lf2) (kf32 0.14285714285714285) (kf32 0.2))
+                                          (kf32 0.3333333333333333))
+                                 (kf32 1.0)))
+        (ir/SLet l2v f32 (funcall fm (kf32 2.8853900817779268)
+                                  (ir/XFBin (ir/FMul) f32 (ir/XVar lf) (ir/XVar lp)) (ir/XVar ex1)))
+        (ir/SLet out-var f32 (ir/XFBin (ir/FMul) f32 (ir/XVar l2v) (kf32 0.3010299956639812))))))
+
+  ;; ---- Shared 4x-`y`-Reuse Sliding-`x` Dot-Product Builder ----
+
+  ;; Flatten a list of statement lists in order.
+  (def concat-stmts ((xss (list (list ir/Stmt)))) -> (list ir/Stmt)
+    (if (null xss) nil (append (car xss) (concat-stmts (cdr xss)))))
+
+  ;; Build `(lo, hi)` `TF32x4` `FMul` init or fused/unfused FMA update statements for `build-slide4-body`.
+  (def- s4-acc ((fused bool) (anm str) (xl str) (xh str) (yl str) (yh str) (init-p bool)) -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)) (al (cat anm "l")) (ah (cat anm "h"))
+          (fm (lambda ((a str) (b str) (c str)) -> ir/Expr
+                (if fused (ir/XFma (ir/TF32x4) (ir/XVar a) (ir/XVar b) (ir/XVar c))
+                  (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar c) (ir/XFBin (ir/FMul) (ir/TF32x4) (ir/XVar a) (ir/XVar b)))))))
+      (if init-p
+        (list (ir/SLet al v4 (ir/XFBin (ir/FMul) v4 (ir/XVar xl) (ir/XVar yl)))
+              (ir/SLet ah v4 (ir/XFBin (ir/FMul) v4 (ir/XVar xh) (ir/XVar yh))))
+        (list (ir/SSet al (funcall fm xl yl al)) (ir/SSet ah (funcall fm xh yh ah))))))
+
+  ;; Build lag-0 + lag-1 accumulator updates for group `grp` (`"a"`..`"d"`).
+  (def- s4-grp ((fused bool) (grp str) (xl str) (xh str) (init-p bool)) -> (list ir/Stmt)
+    (append (s4-acc fused (cat grp "0") xl xh "y0l" "y0h" init-p)
+            (s4-acc fused (cat grp "1") xl xh "y1l" "y1h" init-p)))
+
+  ;; Build `y0l/y0h/y1l/y1h` loads from `y-rn` at `base + off`.
+  (def- s4-load-y ((y-rn str) (base ir/IExpr) (off i64) (first-p bool)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4))
+           (mk (lambda ((nm str) (d i64)) -> ir/Stmt
+                 (let ((ld (ir/XLoad v4 y-rn (if (fx= d 0) base (ir/IAdd base (ir/IConst d))))))
+                   (if first-p (ir/SLet nm v4 ld) (ir/SSet nm ld))))))
+      (list (funcall mk "y0l" off) (funcall mk "y0h" (fx+ off 4))
+            (funcall mk "y1l" (fx+ off 1)) (funcall mk "y1h" (fx+ off 5)))))
+
+  ;; Build guarded+flushed horizontal-sum store into `out-rn[base + off]`.
+  (def- s4-store ((out-rn str) (base ir/IExpr) (off i64) (anm str)) -> ir/Stmt
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+          (ix (if (fx= off 0) base (ir/IAdd base (ir/IConst off)))))
+      (ir/SStore f32 out-rn ix
+                 (ir/XFUn (ir/FFlush) f32
+                          (ir/XGuard f32
+                                     (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar (cat anm "l")) (ir/XVar (cat anm "h"))))
+                                     (ir/XF32 0))))))
+
+  ;; Build exact canonical 4x-`y`-reuse sliding-`x` dot-product inner body (shared by Opus kernel emitter & x64 matcher).
+  (def build-slide4-body ((fused bool) (x-rn str) (y-rn str) (out-rn str) (base ir/IExpr)
+                          (jvn str) (n-st i64)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4))
+           (j8 (ir/IMulc 8 (ir/IVar jvn))) (yj (ir/IAdd base j8)) (tb (fx* (fx+ n-st 4) 8))
+           (ldx (lambda ((nm str) (ix ir/IExpr)) -> ir/Stmt (ir/SLet nm v4 (ir/XLoad v4 x-rn ix))))
+           (ldx2 (lambda ((p str) (o i64)) -> (list ir/Stmt)
+                   (list (funcall ldx (cat p "l") (ir/IConst o)) (funcall ldx (cat p "h") (ir/IConst (fx+ o 4))))))
+           (ldxj (lambda ((p str) (o i64)) -> (list ir/Stmt)
+                   (list (funcall ldx (cat p "l") (ir/IAdd j8 (ir/IConst o)))
+                         (funcall ldx (cat p "h") (ir/IAdd j8 (ir/IConst (fx+ o 4)))))))
+           (ramp (concat-stmts
+                   (list (funcall ldx2 "x0" 0) (s4-load-y y-rn base 0 t) (s4-grp fused "a" "x0l" "x0h" t)
+                         (funcall ldx2 "x1" 8) (s4-load-y y-rn base 8 nil)
+                         (s4-grp fused "a" "x1l" "x1h" nil) (s4-grp fused "b" "x0l" "x0h" t)
+                         (funcall ldx2 "x2" 16) (s4-load-y y-rn base 16 nil)
+                         (s4-grp fused "a" "x2l" "x2h" nil) (s4-grp fused "b" "x1l" "x1h" nil)
+                         (s4-grp fused "c" "x0l" "x0h" t)
+                         (funcall ldx2 "x3" 24) (s4-load-y y-rn base 24 nil)
+                         (s4-grp fused "a" "x3l" "x3h" nil) (s4-grp fused "b" "x2l" "x2h" nil)
+                         (s4-grp fused "c" "x1l" "x1h" nil) (s4-grp fused "d" "x0l" "x0h" t))))
+           (steady (ir/SFor jvn n-st
+                     (concat-stmts
+                       (list (funcall ldxj "xa" 32) (funcall ldxj "xb" 24) (funcall ldxj "xc" 16) (funcall ldxj "xd" 8)
+                             (s4-load-y y-rn yj 32 nil)
+                             (s4-grp fused "a" "xal" "xah" nil) (s4-grp fused "b" "xbl" "xbh" nil)
+                             (s4-grp fused "c" "xcl" "xch" nil) (s4-grp fused "d" "xdl" "xdh" nil)))))
+           (tail (concat-stmts
+                   (list (funcall ldx2 "t3" (fx- tb 8)) (funcall ldx2 "t2" (fx- tb 16)) (funcall ldx2 "t1" (fx- tb 24))
+                         (s4-load-y y-rn base tb nil)
+                         (s4-grp fused "b" "t3l" "t3h" nil) (s4-grp fused "c" "t2l" "t2h" nil)
+                         (s4-grp fused "d" "t1l" "t1h" nil)
+                         (s4-load-y y-rn base (fx+ tb 8) nil)
+                         (s4-grp fused "c" "t3l" "t3h" nil) (s4-grp fused "d" "t2l" "t2h" nil)
+                         (s4-load-y y-rn base (fx+ tb 16) nil) (s4-grp fused "d" "t3l" "t3h" nil))))
+           (stores (list (s4-store out-rn base 0 "a0") (s4-store out-rn base 1 "a1")
+                         (s4-store out-rn base 8 "b0") (s4-store out-rn base 9 "b1")
+                         (s4-store out-rn base 16 "c0") (s4-store out-rn base 17 "c1")
+                         (s4-store out-rn base 24 "d0") (s4-store out-rn base 25 "d1"))))
+      (append ramp (cons steady (append tail stores))))))
