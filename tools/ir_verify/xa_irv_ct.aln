@@ -2225,19 +2225,22 @@
   (let* ((old (get (get c "states") j))
          (a64-p (equal (get c "arch") "a64"))
          (ngpr (if a64-p 31 16))
-         (eq-in (xcb-loc-eq (at st 3) ngpr (if a64-p 31 4) (if a64-p 27 12)))
+         (sp-reg (if a64-p 31 4))
+         (hp-reg (if a64-p 27 12))
+         (eq-in (xcb-loc-eq (at st 3) ngpr sp-reg hp-reg))
          (old-eq (get-or (get c "leq") j (map)))
          (neq (if (null old) eq-in (xcb-eq-inter old-eq eq-in ngpr)))
          (lc (get-or c "lcnt" (map)))
          (cnt (get-or lc j 0))
          (nst0 (xcb-join old (vec (at st 0) (at st 1) (at st 2) (map)) (get-or c "spreg" 4)))
-         (nst (if (and (not (null old)) (fx>= cnt 6)) (xcb-widen-po-st old nst0) nst0)))
-    (if (and (not (null old)) (xcb-st-eq-p old nst) (xcb-eq-map-eq-p old-eq neq))
+         (nst (if (and (not (null old)) (fx>= cnt 6)) (xcb-widen-po-st old nst0) nst0))
+         (lsv (get-or c "lsv" (map)))
+         (nsv (xcb-propagate-sv c j old st nst old-eq eq-in ngpr sp-reg hp-reg)))
+    (if (and (not (null old)) (xcb-st-eq-p old nst) (xcb-eq-map-eq-p old-eq neq) (xcb-eq-map-eq-p (get-or lsv j (map)) nsv))
       c
-      (put (put (put (put (put c "states" (put (get c "states") j nst)) "leq" (put (get c "leq") j neq))
-                     "lcnt" (put lc j (fx+ cnt 1)))
-                "work" (cons j (get c "work")))
-           "chg" t))))
+      (put (put (put (put (put (put c "states" (put (get c "states") j nst)) "leq" (put (get c "leq") j neq))
+                          "lsv" (put lsv j nsv)) "lcnt" (put lc j (fx+ cnt 1)))
+                "work" (cons j (get c "work"))) "chg" t))))
 
 ;; Walk straight-line code from index i with state st until a stop, a jump, or fallthrough into a label.
 (def xcb-walk ((c xai-cfg-map) st (i i64) (start i64)) -> xai-cfg-map
@@ -2246,9 +2249,10 @@
       ((fx>= i (len iv)) (xct-viol c (cat "[B] " (get c "fnname") ": control falls off the end of the function")))
       ((and (fx> i start) (xcb-lbl-p (at iv i))) (xcb-propagate c i st))
       ((and (fx= i start) (fx= (map-len (at st 3)) 0))
-       (xcb-walk c (vec (at st 0) (at st 1) (at st 2)
-                        (xcb-entry-vns start 0 (get-or c "nregs" 32) (get-or (get c "leq") start (map)) (map)))
-                 i start))
+       (let ((m0 (xcb-entry-vns start 0 (get-or c "nregs" 32) (get-or (get c "leq") start (map)) (map))))
+         (xcb-walk c (vec (at st 0) (at st 1) (at st 2)
+                          (xcb-entry-vns-sv st (xcb-cur-sp c st) (get-or (get-or c "lsv" (map)) start (map)) m0))
+                   i start)))
       (t
        (let ((ci (put c "bukill" (get (at st 0) "ukill"))))
          (bind (c2 st1 ctl tgt) (if (equal (get c "arch") "a64") (xca-step ci st (at iv i) i) (xcb-step ci st (at iv i) i))
@@ -2285,7 +2289,7 @@
 
 ;; Keys of the per-function Level B frame saved around nested calls.
 (def xcb-frame-keys () -> xai-str-list
-  (list "fn" "fnname" "iv" "lmap" "jtbls" "states" "leq" "lcnt" "work" "exit" "exit-diz" "chg" "check" "spmod" "almap" "alvec" "altop" "bukill"))
+  (list "fn" "fnname" "iv" "lmap" "jtbls" "states" "leq" "lsv" "lcnt" "work" "exit" "exit-diz" "chg" "check" "spmod" "almap" "alvec" "altop" "bukill"))
 
 ;; Analyze MIR function lbl from entry state st and entry rsp mod 16 spmod (nil on AArch64 or unknown): (values c exit-state exit-diz).
 (def xcb-run-fn ((c xai-cfg-map) (lbl str) st spmod)
@@ -2304,9 +2308,10 @@
          (rm-in0 (xcb-regs-drop-di-pfx (del (del (at st 0) "lr-slot") "alwm") lpfx))
          (rm-in (if (equal (get c "arch") "a64") (put rm-in0 "lr-reg" (xct-const 1)) rm-in0))
          (st-in (vec rm-in (at st 1) (at st 2) (at st 3)))
-         (c2 (put (put (put (put (put (put (put (put c1 "jtbls" (if (fx> (xav-list-len ent) 5) (nth 5 ent) nil))
-                                                "states" (put (map) 0 st-in))
-                                           "leq" (map))
+         (c2 (put (put (put (put (put (put (put (put (put c1 "jtbls" (if (fx> (xav-list-len ent) 5) (nth 5 ent) nil))
+                                                     "states" (put (map) 0 st-in))
+                                                "leq" (map))
+                                           "lsv" (map))
                                       "lcnt" (map))
                                  "work" (list 0))
                             "exit" nil)

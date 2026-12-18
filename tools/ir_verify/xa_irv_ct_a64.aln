@@ -1586,6 +1586,82 @@
            (uk (xcb-ukill-join (get c "bukill") uk-s)))
       (if (equal uk uk-s) st (vec (put (at st 0) "ukill" uk) (at st 1) (at st 2) (at st 3))))))
 
+;; True iff abstract value `v` is a non-nil public pure scalar (no secret taint, no region provenance, no stack offset).
+(def- xcb-sv-scalar-p (v) -> bool
+  (and (not (null v)) (not (xct-s v)) (null (xct-rs v)) (null (xct-so v))))
+
+;; Build `vn -> smallest equal pure-public-scalar GPR rep < n` (skipping `sp-reg` and `hp-reg`) for `xcb-loc-sv-eq`.
+(def- xcb-sv-seen-loop (st (r i64) (n i64) (sp-reg i64) (hp-reg i64) (seen xct-amap)) -> xct-amap
+  (cond
+    ((fx>= r n) seen)
+    ((or (fx= r sp-reg) (fx= r hp-reg)) (xcb-sv-seen-loop st (fx+ r 1) n sp-reg hp-reg seen))
+    (t
+     (let ((vn (get (at st 3) r)))
+       (if (and (not (null vn)) (not (has seen vn)) (xcb-sv-scalar-p (xcb-reg st r)))
+         (xcb-sv-seen-loop st (fx+ r 1) n sp-reg hp-reg (put seen vn r))
+         (xcb-sv-seen-loop st (fx+ r 1) n sp-reg hp-reg seen))))))
+
+;; Extract canonical cross-label stack-slot-to-GPR equalities `off -> rep-GPR` for active aligned private slots in `st`.
+(def xcb-loc-sv-eq (st sp (n i64) (sp-reg i64) (hp-reg i64)) -> xct-amap
+  (if (or (null sp) (fx= (map-len (at st 3)) 0))
+    (map)
+    (let ((seen (xcb-sv-seen-loop st 0 n sp-reg hp-reg (map))))
+      (if (fx= (map-len seen) 0)
+        (map)
+        (map-fold
+          (lambda ((acc xct-amap) k e) -> xct-amap
+            (if (and (stringp k) (xav-str-starts-with-p k "sv") (pairp e) (numberp (car e))
+                     (xcb-active-slot-p sp (car e)) (has seen (cdr e))
+                     (xcb-sv-scalar-p (get (at st 2) (car e))))
+              (put acc (car e) (get seen (cdr e)))
+              acc))
+          (map) (at st 3))))))
+
+;; Build `(rep-in-a:rep-in-b) -> smallest GPR r < n` (skipping `sp-reg` and `hp-reg`) for `xcb-sv-inter`.
+(def- xcb-sv-pair-loop ((a xct-amap) (b xct-amap) (r i64) (n i64) (sp-reg i64) (hp-reg i64) (seen xct-amap)) -> xct-amap
+  (cond
+    ((fx>= r n) seen)
+    ((or (fx= r sp-reg) (fx= r hp-reg)) (xcb-sv-pair-loop a b (fx+ r 1) n sp-reg hp-reg seen))
+    (t
+     (let ((k (cat (str (xcb-eq-rep a r)) ":" (str (xcb-eq-rep b r)))))
+       (xcb-sv-pair-loop a b (fx+ r 1) n sp-reg hp-reg (if (has seen k) seen (put seen k r)))))))
+
+;; Intersect two cross-label stack-slot-to-GPR equality maps: `slot[off] == gpr[rep]` iff it holds in both `old` and `in`
+;; and `off` remains active and holds a pure public scalar in the joined state `nst`.
+(def xcb-sv-inter ((old-sv xct-amap) (in-sv xct-amap) (old-eq xct-amap) (in-eq xct-amap)
+                   (n i64) (sp-reg i64) (hp-reg i64) nst sp) -> xct-amap
+  (if (or (null sp) (fx= (map-len old-sv) 0) (fx= (map-len in-sv) 0))
+    (map)
+    (let ((seen (xcb-sv-pair-loop old-eq in-eq 0 n sp-reg hp-reg (map))))
+      (map-fold
+        (lambda ((acc xct-amap) off ra) -> xct-amap
+          (if (and (numberp off) (xcb-active-slot-p sp off) (has in-sv off)
+                   (xcb-sv-scalar-p (get (at nst 2) off)))
+            (let* ((k (cat (str (xcb-eq-rep old-eq ra)) ":" (str (xcb-eq-rep in-eq (get in-sv off)))))
+                   (rep (get seen k)))
+              (if (and (not (null rep)) (xcb-sv-scalar-p (xcb-reg nst rep))) (put acc off rep) acc))
+            acc))
+        (map) old-sv))))
+
+;; Compute joined cross-label stack-slot-to-GPR equality map for `xcb-propagate`.
+(def xcb-propagate-sv ((c xai-cfg-map) (j i64) old st nst (old-eq xct-amap) (eq-in xct-amap) (n i64) (sp-reg i64) (hp-reg i64)) -> xct-amap
+  (let ((sv-in (xcb-loc-sv-eq st (xcb-cur-sp c st) n sp-reg hp-reg)))
+    (if (null old)
+      sv-in
+      (xcb-sv-inter (get-or (get-or c "lsv" (map)) j (map)) sv-in old-eq eq-in n sp-reg hp-reg nst (xcb-cur-sp c nst)))))
+
+;; Seed block-entry stack-slot VNs from cross-label `lsv` (`off -> rep-GPR`) onto the register VN map `m`.
+(def xcb-entry-vns-sv (st sp (sv xct-amap) (m xct-amap)) -> xct-amap
+  (if (or (null sp) (fx= (map-len sv) 0))
+    m
+    (map-fold
+      (lambda ((acc xct-amap) off rep) -> xct-amap
+        (if (and (numberp off) (xcb-active-slot-p sp off) (has m rep)
+                 (xcb-sv-scalar-p (get (at st 2) off)) (xcb-sv-scalar-p (xcb-reg st rep)))
+          (put acc (cat "sv" (str off)) (cons off (get m rep)))
+          acc))
+      m sv)))
+
 ;; Block-entry value numbers: every register key below n gets a value number unique to this block execution,
 ;; sharing the canonical representative's number for registers proven equal on all paths into start.
 (def xcb-entry-vns ((start i64) (r i64) (n i64) (eq xct-amap) (m xct-amap)) -> xct-amap
