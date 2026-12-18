@@ -15,6 +15,7 @@
   (import result :as res)
   (import audio_rt.ir :as ir)
   (import audio_rt.emit_shared :as es)
+  (import audio_rt.emit_common :as ec)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
@@ -307,22 +308,29 @@
              (pg (ra/stmts-peak-gregs-no-xmasks bd (ra/find-xmm-mask-vars bd))))
         (plans-peak-gregs (cdr plans) (if (fx> pg acc) pg acc)))))
 
-  ;; Promote up to `cap` delay line cursors into free GPRs (`r8..r11`), pre-masked to `[0, cap - 1]`.
-  (def- promote-delay-regs ((b enc/X64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64) (cap i64)
-                            (lp ex/LocPool) (dm (map str i64)) (sls (list (pair i64 (pair i64 ex/LocSlot)))))
+  ;; Promote delay-line cursors into GPRs grouped by power-of-two `mask` (O(|delays|) via pre-indexed `cap-map` & `soff`).
+  (def- promote-delay-regs ((b enc/X64Buf) (cap-map (map str i64)) (soff i64) (ds (list sc/DelaySpec)) (di i64) (cap i64)
+                            (lp ex/LocPool) (dm (map str i64)) (cm (map i64 ex/LocSlot))
+                            (sls (list (pair i64 (pair i64 ex/LocSlot)))))
       -> (pair enc/X64Buf (pair ex/LocPool (pair (map str i64) (list (pair i64 (pair i64 ex/LocSlot))))))
-    (if (or (null ds) (fx<= cap 0)) (cons b (cons lp (cons dm (reverse sls))))
+    (if (null ds) (cons b (cons lp (cons dm (reverse sls))))
       (let* ((rn (sc/delayspec-region (car ds)))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn))
-             (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
-             (coff (fx+ (es/slab-off "emit_x64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
-             (ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
-        (if (ra/locslot-is-reg sl)
-          (let* ((rg (ra/locslot-idx sl))
-                 (b1 (enc/x-alu-ri (enc/x-mov-rm b 0 rg (enc/RBX) coff) 4 0 rg mask)))
-            (promote-delay-regs b1 p (cdr ds) (fx+ di 1) (fx- cap 1) lp1
-                                (map-put dm rn rg) (cons (cons coff (cons mask sl)) sls)))
-          (cons b (cons lp (cons dm (reverse sls))))))))
+             (cnt (or (map-get cap-map rn) 0))
+             (mask (if (fx> cnt 0) (fx- cnt 1) 0))
+             (coff (fx+ soff (fx* (fx+ 1 di) 4))))
+        (if-some (sl0 (map-get cm mask))
+          (promote-delay-regs b cap-map soff (cdr ds) (fx+ di 1) cap lp (map-put dm rn (ra/locslot-idx sl0)) cm
+                              (cons (cons coff (cons mask sl0)) sls))
+          (if (fx<= cap 0)
+            (promote-delay-regs b cap-map soff (cdr ds) (fx+ di 1) 0 lp dm cm sls)
+            (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
+              (if (ra/locslot-is-reg sl)
+                (let* ((rg (ra/locslot-idx sl))
+                       (b1 (enc/x-alu-ri (enc/x-mov-rm b 0 rg (enc/RBX) coff) 4 0 rg mask)))
+                  (promote-delay-regs b1 cap-map soff (cdr ds) (fx+ di 1) (fx- cap 1) lp1
+                                      (map-put dm rn rg) (map-put cm mask sl)
+                                      (cons (cons coff (cons mask sl)) sls)))
+                (promote-delay-regs b cap-map soff (cdr ds) (fx+ di 1) 0 lp dm cm sls))))))))
 
   ;; Flush promoted delay cursor GPRs back to `_adsp_sched` after the inner frame loop completes.
   (def- flush-delay-regs ((b enc/X64Buf) (sls (list (pair i64 (pair i64 ex/LocSlot))))) -> enc/X64Buf
@@ -330,13 +338,20 @@
       (let* ((it (car sls)) (coff (car it)) (sl (cdr (cdr it))))
         (flush-delay-regs (enc/x-mov-mr b 0 (enc/RBX) coff (ra/locslot-idx sl)) (cdr sls)))))
 
+  ;; Record precomputed statically `safe32` input port map `pm` into `nn` via unordered `map-fold` (O(|pm|), zero sort).
+  (def- add-safe-in-ports ((pm (map i64 bool)) (nn (map str bool))) -> (map str bool)
+    (if (fx= (len pm) 0) nn
+      (map-fold (lambda ((acc (map str bool)) (pt i64) (_ bool)) -> (map str bool)
+                  (map-put acc (cat "__safe_in_" (str pt)) t))
+                nn pm)))
+
   ;; Emit all `SKFrame` steps inline inside the inner frame loop (plus crossfade tails).
   (def- emit-frame-steps ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire)))
                           (plans (list SegPlan))
                           (si i64) (eval-base i64) (loc-base i64) (out-base i64)
                           (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
                           (dregs (map str i64)) (lp ex/LocPool) (vconsts (map i64 i64))
-                          (stride i64) (direct-io bool) (pin-p bool))
+                          (stride i64) (direct-io bool) (pin-p bool) (safe-outs (map i64 (map i64 bool))))
       -> (pair enc/X64Buf ex/LocPool)
     (if (null sts) (cons b lp)
       (let ((st (car sts)) (ws (car sws)))
@@ -350,9 +365,10 @@
                           (ex/stepctx-with-stride (ex/stepctx-with-pin (ex/stepctx-with-vconsts ctx0 vconsts) pin-p) stride)
                           dregs))
                   (ctx2 (ex/stepctx-with-accum-v4s (ex/stepctx-with-ymm ctx1 (SegPlan-ymm-p pl)) (SegPlan-accum-v4s pl)))
+                  (nn-s (add-safe-in-ports (ec/safe-in-ports-for-wires safe-outs ws) (SegPlan-h-nn pl)))
                   (ctx (ex/stepctx-with-kregs
                          (ex/stepctx-with-ib
-                           (ex/stepctx-with-twos (ex/stepctx-with-nn ctx2 (SegPlan-h-nn pl)) (SegPlan-h-twos pl))
+                           (ex/stepctx-with-twos (ex/stepctx-with-nn ctx2 nn-s) (SegPlan-h-twos pl))
                            (SegPlan-h-ib pl))
                          (SegPlan-kregs pl)))
                   (ra (ex/emit-step-body b ctx lp (SegPlan-henv pl) (SegPlan-body pl)))
@@ -362,9 +378,9 @@
                                                (or (map-get xf-map si) (error (cat "emit_x64: missing xf-slot " (str si))))
                                                eval-base loc-base out-base out-map dmap (cdr ra) stride pin-p))))
              (emit-frame-steps (car rb) p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap dregs (cdr rb) vconsts stride direct-io pin-p)))
+                               eval-base loc-base out-base out-map xf-map dmap dregs (cdr rb) vconsts stride direct-io pin-p safe-outs)))
           (_ (emit-frame-steps b p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap dregs lp vconsts stride direct-io pin-p))))))
+                               eval-base loc-base out-base out-map xf-map dmap dregs lp vconsts stride direct-io pin-p safe-outs))))))
 
   ;; True when wire `w` is statically proven non-NaN (safe to skip output `FCanon`).
   (def- wire-non-nan-p ((p sc/Program) (w sc/Wire)) -> bool
@@ -389,18 +405,23 @@
              (b5 (enc/x-vmov-sibr b4 4 (enc/RBX) (enc/R15) 4 base 0)))
         (emit-out-writes b5 p (cdr ows) (fx+ c 1) ctx))))
 
-  ;; Advance every delay cursor `cur = (cur + 1) & (cap - 1)` (in-register when promoted, else in `_adsp_sched`).
-  (def- emit-delay-adv ((b enc/X64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64) (dregs (map str i64))) -> enc/X64Buf
+  ;; Advance every delay cursor once per frame in O(|delays|) using pre-indexed `cap-map` & `soff`.
+  (def- emit-delay-adv ((b enc/X64Buf) (cap-map (map str i64)) (soff i64) (ds (list sc/DelaySpec)) (di i64)
+                        (dregs (map str i64)) (done (list i64))) -> enc/X64Buf
     (if (null ds) b
       (let* ((rn (sc/delayspec-region (car ds)))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn))
-             (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
+             (cnt (or (map-get cap-map rn) 0))
+             (mask (if (fx> cnt 0) (fx- cnt 1) 0))
              (pr-r (or (map-get dregs rn) -1)))
-        (if (fx>= pr-r 0)
-          (emit-delay-adv (enc/x-alu-ri (enc/x-alu-ri b 0 0 pr-r 1) 4 0 pr-r mask) p (cdr ds) (fx+ di 1) dregs)
-          (let* ((coff (fx+ (es/slab-off "emit_x64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
-                 (b1 (enc/x-alu-ri (enc/x-alu-ri (enc/x-mov-rm b 0 (enc/RAX) (enc/RBX) coff) 0 0 (enc/RAX) 1) 4 0 (enc/RAX) mask)))
-            (emit-delay-adv (enc/x-mov-mr b1 0 (enc/RBX) coff (enc/RAX)) p (cdr ds) (fx+ di 1) dregs))))))
+        (cond
+          ((and (fx>= pr-r 0) (not (null (member pr-r done))))
+           (emit-delay-adv b cap-map soff (cdr ds) (fx+ di 1) dregs done))
+          ((fx>= pr-r 0)
+           (emit-delay-adv (enc/x-alu-ri (enc/x-alu-ri b 0 0 pr-r 1) 4 0 pr-r mask) cap-map soff (cdr ds) (fx+ di 1) dregs (cons pr-r done)))
+          (t
+           (let* ((coff (fx+ soff (fx* (fx+ 1 di) 4)))
+                  (b1 (enc/x-alu-ri (enc/x-alu-ri (enc/x-mov-rm b 0 (enc/RAX) (enc/RBX) coff) 0 0 (enc/RAX) 1) 4 0 (enc/RAX) mask)))
+             (emit-delay-adv (enc/x-mov-mr b1 0 (enc/RBX) coff (enc/RAX)) cap-map soff (cdr ds) (fx+ di 1) dregs done)))))))
 
   ;; Clamp `ecx` defensively to `[0, per - 1]`.
   (def- emit-clamp-ctr ((b enc/X64Buf) (per i64)) -> enc/X64Buf
@@ -865,20 +886,24 @@
            (hr (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p nil))
            (b30a (car hr)) (lp-ha (car (cdr hr))) (plans (cdr (cdr hr)))
            (spare-g (fx- (ra/lp-free-gregs lp-ha) (plans-peak-gregs plans 0)))
-           (dpr (if (and (fx> spare-g 0) (not (null (sc/program-delays p))))
-                  (promote-delay-regs b30a p (sc/program-delays p) 0 spare-g lp-ha (map) nil)
+           (cap-map (if (null (sc/program-delays p)) (map)
+                      (ec/build-reg-cap-map (ir/kernel-regions (sc/program-kernel p)) (map))))
+           (d-soff (if (null (sc/program-delays p)) 0 (es/slab-off "emit_x64" p (sc/program-sched p))))
+           (dpr (if (and (fx> spare-g 0) (ec/promo-delays-ok-p p sts 0))
+                  (promote-delay-regs b30a cap-map d-soff (sc/program-delays p) 0 spare-g lp-ha (map) (map) nil)
                   (cons b30a (cons lp-ha (cons (map) nil)))))
            (b30 (car dpr)) (lp-h (car (cdr dpr)))
            (dregs (car (cdr (cdr dpr)))) (dsls (cdr (cdr (cdr dpr))))
+           (safe-outs (ec/precompute-step-safe-outs p))
            (b31 (enc/x-mov-rm b30 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
            (lfr-p (enc/buf-new-lbl b31)) (l-fr (car lfr-p)) (b32 (cdr lfr-p))
            (lfd-p (enc/buf-new-lbl b32)) (l-fdn (car lfd-p)) (b33 (cdr lfd-p))
            (b34 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b33 l-fr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                          7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-fdn))
            (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
-                                 eval-base loc-base out-base out-map xf-map dmap dregs lp-h (map) stride dir-io pin-p))
+                                 eval-base loc-base out-base out-map xf-map dmap dregs lp-h (map) stride dir-io pin-p safe-outs))
            (b35 (if dir-io (car rf) (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io)))
-           (b36 (emit-delay-adv b35 p (sc/program-delays p) 0 dregs))
+           (b36 (emit-delay-adv b35 cap-map d-soff (sc/program-delays p) 0 dregs nil))
            (b37 (emit-per-frame-periodic b36 p ctx-io sts (sc/program-step-wires p) 0 0 0 nb))
            (b38a (flush-delay-regs (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b37 0 0 (enc/R15) 1) l-fr) l-fdn) dsls))
            (rfl (emit-seg-flush b38a p plans eval-base loc-base out-base out-map dmap (cdr rf) stride pin-p))

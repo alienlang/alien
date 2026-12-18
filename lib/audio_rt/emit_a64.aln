@@ -128,8 +128,8 @@
   (def- emit-seg-hoist ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (rem-b i64)
                         (post-vlim i64) (post-glim i64) (eval-base i64) (loc-base i64) (out-base i64)
                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool)
-                        (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))))))
-      -> (pair buf/A64Buf (pair ex/LocPool (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))))))
+                        (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool))))))))
+      -> (pair buf/A64Buf (pair ex/LocPool (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool))))))))
     (if (null sts) (cons b (cons lp (reverse plans)))
       (let ((st (car sts)))
         (match (ir/step-kind st)
@@ -139,7 +139,7 @@
                   (spr (opt/step-split-licm-budget k st cap))
                   (sp (car spr))
                   (rem1 (fx- rem-b (fx- cap (cdr spr))))
-                  (body0 (ex/fold-mul2-body (car sp) (cdr sp)))
+                  (body0 (vec/fold-mul2-body (car sp) (cdr sp)))
                   (ctx (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap))
                   (bpk (car (ra/stmts-peak-regs body0)))
                   (resv (if (fx> bpk 6) bpk 6))
@@ -156,7 +156,7 @@
                               (let ((c (fx- free-v 5))) (if (fx> c 8) 8 c))
                               0))
                   (kp0 (opt/step-promote-kstate k excl (car sp) body0 cand-cap))
-                  (b0-cp (ex/fold-slet-store-stmts (ex/copy-prop-xvar-stmts (car (cdr kp0)))))
+                  (b0-cp (vec/fold-slet-store-stmts (vec/copy-prop-xvar-stmts (car (cdr kp0)))))
                   (pk-post (car (ra/stmts-peak-regs b0-cp)))
                   (kp (if (fx<= (fx+ pk-post (len (car kp0))) free-v)
                         (cons (car kp0) (cons b0-cp (cdr (cdr kp0))))
@@ -165,10 +165,10 @@
                                            0))
                                (kps (opt/step-promote-kstate k excl (car sp) body0 safe-cap)))
                           (cons (car kps)
-                                (cons (ex/fold-slet-store-stmts (ex/copy-prop-xvar-stmts (car (cdr kps))))
+                                (cons (vec/fold-slet-store-stmts (vec/copy-prop-xvar-stmts (car (cdr kps))))
                                       (cdr (cdr kps)))))))
                   (kpre (car kp)) (body1 (car (cdr kp))) (flushes (cdr (cdr kp)))
-                  (fv (ex/collect-fin-vars (car sp) nil))
+                  (fv (ex/collect-fin-vars (car sp) (map)))
                   (kr (if (null kpre)
                         (cons b1 (cons lp1 henv1))
                         (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
@@ -178,16 +178,16 @@
           (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) rem-b post-vlim post-glim eval-base loc-base out-base out-map dmap lp plans))))))
 
   ;; Lookup `(body . (hoist-env . (flush-stmts . fin-vars)))` for step `si`.
-  (def- find-plan ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))))) (si i64))
-      -> (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str))))
+  (def- find-plan ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool))))))) (si i64))
+      -> (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool))))
     (cond
-      ((null plans) (cons nil (cons (map) (cons nil nil))))
+      ((null plans) (cons nil (cons (map) (cons nil (map)))))
       ((fx= (car (car plans)) si) (cdr (car plans)))
       (t (find-plan (cdr plans) si))))
 
   ;; Emit post-segment `KState` flush stores AFTER the inner frame loop and BEFORE Phase 2.
   (def- emit-seg-flush ((b buf/A64Buf) (p sc/Program)
-                        (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str)))))))
+                        (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool)))))))
                         (eval-base i64) (loc-base i64) (out-base i64)
                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool))
       -> (pair buf/A64Buf ex/LocPool)
@@ -202,7 +202,7 @@
             (emit-seg-flush (car rf) p (cdr plans) eval-base loc-base out-base out-map dmap (cdr rf)))))))
 
   ;; Concatenate all `SKFrame` step bodies from `plans` for segment-wide constant-pinning analysis.
-  (def- all-plan-bodies ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str)))))))
+  (def- all-plan-bodies ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool)))))))
                          (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null plans) acc (all-plan-bodies (cdr plans) (append acc (car (cdr (car plans)))))))
 
@@ -224,6 +224,7 @@
 
   ;; Build `step-idx -> (map pt (pair out-ch nonnan-p))` for `SKFrame` outputs that can write directly to `_adsp_io_out`.
   (def- build-direct-outs ((p sc/Program) (ows (list sc/Wire)) (all-ows (list sc/Wire)) (ch i64)
+                           (nn-outs (map i64 (map i64 bool)))
                            (acc (map i64 (map i64 (pair i64 bool))))) -> (map i64 (map i64 (pair i64 bool)))
     (if (null ows) acc
       (let* ((w (car ows))
@@ -235,10 +236,10 @@
                                  (not (wire-used-by-steps-p si pt (sc/program-step-wires p)))
                                  (fx= (wire-count-in si pt all-ows 0) 1))
                           (let ((sm (or (map-get acc si) (map))))
-                            (map-put acc si (map-put sm pt (cons ch (es/wire-nonnan-p p w)))))
+                            (map-put acc si (map-put sm pt (cons ch (es/wire-nonnan-from-map-p nn-outs w)))))
                           acc)))
                      (_ acc))))
-        (build-direct-outs p (cdr ows) all-ows (fx+ ch 1) acc1))))
+        (build-direct-outs p (cdr ows) all-ows (fx+ ch 1) nn-outs acc1))))
 
   ;; True when `(WireOut si pt)` is handled directly by `SOut` in `direct-outs`.
   (def- direct-out-p ((do-all (map i64 (map i64 (pair i64 bool)))) (w sc/Wire)) -> bool
@@ -302,7 +303,7 @@
         (_ (stmts-has-sfor-p (cdr ss))))))
 
   ;; Compute max per-step `(peak-v . peak-g-with-sfor-headroom)` across `plans` (+4 GPRs for SFor base+ptr hoisting).
-  (def- max-plan-peaks ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str)))))))
+  (def- max-plan-peaks ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool)))))))
                         (pv i64) (pg i64)) -> (pair i64 i64)
     (if (null plans) (cons pv pg)
       (let* ((body (car (cdr (car plans))))
@@ -332,11 +333,12 @@
 
   ;; Emit all `SKFrame` steps inline inside the inner frame loop (plus crossfade tails for crossfading banks).
   (def- emit-frame-steps ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire)))
-                          (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (list str)))))))
+                          (plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (map str bool)))))))
                           (si i64) (eval-base i64) (loc-base i64) (out-base i64)
                           (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
                           (lp ex/LocPool) (vconsts (map i64 i64)) (sconsts (map i64 i64)) (dcur-regs (map str i64))
-                          (out-regs (map i64 i64)) (do-all (map i64 (map i64 (pair i64 bool)))) (io-ptrs (map i64 i64)))
+                          (out-regs (map i64 i64)) (do-all (map i64 (map i64 (pair i64 bool)))) (io-ptrs (map i64 i64))
+                          (safe-outs (map i64 (map i64 bool))))
       -> (pair buf/A64Buf ex/LocPool)
     (if (null sts) (cons b lp)
       (let ((st (car sts)) (ws (car sws)))
@@ -347,7 +349,8 @@
                   (fv (cdr (cdr (cdr pl))))
                   (do-m (or (map-get do-all si) (map)))
                   (ctx0 (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-map nil dmap))
-                  (ctx (ex/stepctx-with-seg ctx0 vconsts sconsts dcur-regs out-regs do-m io-ptrs fv))
+                  (s-in (ec/safe-in-ports-for-wires safe-outs ws))
+                  (ctx (ex/stepctx-with-seg ctx0 vconsts sconsts dcur-regs out-regs do-m io-ptrs fv s-in))
                   (ra (ex/emit-step-body b ctx lp (car (cdr pl)) (car pl)))
                   (xb (sc/step-xf-bank p si))
                   (rb (if (null xb) ra
@@ -356,25 +359,25 @@
                                                eval-base loc-base out-base out-map dmap (cdr ra)))))
              (emit-frame-steps (car rb) p (cdr sts) (cdr sws) plans (fx+ si 1)
                                eval-base loc-base out-base out-map xf-map dmap (cdr rb)
-                               vconsts sconsts dcur-regs out-regs do-all io-ptrs)))
+                               vconsts sconsts dcur-regs out-regs do-all io-ptrs safe-outs)))
           (_ (emit-frame-steps b p (cdr sts) (cdr sws) plans (fx+ si 1)
                                eval-base loc-base out-base out-map xf-map dmap lp
-                               vconsts sconsts dcur-regs out-regs do-all io-ptrs))))))
+                               vconsts sconsts dcur-regs out-regs do-all io-ptrs safe-outs))))))
 
   ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + w25) * 4`,
-  ;; skipping outputs already written directly by `SOut` (`do-all`).
+  ;; skipping outputs already written directly by `SOut` (`do-all`) and NaN checks via precomputed `nn-outs`.
   (def- emit-out-writes ((b buf/A64Buf) (p sc/Program) (ows (list sc/Wire)) (c i64)
                          (ctx ex/StepCtx) (do-all (map i64 (map i64 (pair i64 bool))))
-                         (io-ptrs (map i64 i64))) -> buf/A64Buf
+                         (io-ptrs (map i64 i64)) (nn-outs (map i64 (map i64 bool)))) -> buf/A64Buf
     (if (null ows) b
       (let ((w (car ows)))
         (if (direct-out-p do-all w)
-          (emit-out-writes b p (cdr ows) (fx+ c 1) ctx do-all io-ptrs)
+          (emit-out-writes b p (cdr ows) (fx+ c 1) ctx do-all io-ptrs nn-outs)
           (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
                  (io-off (es/slab-off "emit_a64" p (sc/program-io-out p)))
                  (b1 (ex/emit-wire-to-s0 b ctx w 0))
                  ;; Canonicalize NaN -> 0x7FC00000 unless statically guaranteed non-NaN
-                 (b3 (if (es/wire-nonnan-p p w) b1
+                 (b3 (if (es/wire-nonnan-from-map-p nn-outs w) b1
                        (let ((b2 (buf/b-mov-f32 b1 1 0 2143289344)))
                          (buf/buf-emit (buf/buf-emit b2 (enc/enc-fcmp-s 0 0)) (enc/enc-fcsel-s 0 0 1 (enc/CC-VC))))))
                  (b5 (buf/buf-emit b3 (enc/enc-lsl-imm 1 17 25 2)))
@@ -382,15 +385,10 @@
                        (buf/buf-emit b5 (enc/enc-str-fp-reg 4 0 bg 17))
                        (let ((b4 (buf/b-add-off b5 16 19 (fx+ io-off (fx* (fx* c maxf) 4)) 16)))
                          (buf/buf-emit b4 (enc/enc-str-fp-reg 4 0 16 17))))))
-            (emit-out-writes b6 p (cdr ows) (fx+ c 1) ctx do-all io-ptrs))))))
+            (emit-out-writes b6 p (cdr ows) (fx+ c 1) ctx do-all io-ptrs nn-outs))))))
 
   ;; True when any crossfading step references a delay line (if none do, safe to promote cursors into GPRs).
-  (def- a64-promo-delays-p ((p sc/Program) (sts (list ir/Step)) (si i64)) -> bool
-    (cond
-      ((null (sc/program-delays p)) nil)
-      ((null sts) t)
-      ((not (null (sc/step-xf-bank p si))) nil)
-      (t (a64-promo-delays-p p (cdr sts) (fx+ si 1)))))
+  (def- a64-promo-delays-p ((p sc/Program) (sts (list ir/Step)) (si i64)) -> bool (ec/promo-delays-ok-p p sts si))
 
   ;; Return mask bit width `k` (`1..30`) when `mask == (1 << k) - 1`, else `-1`.
   (def- a64-mask-bits ((v i64) (k i64)) -> i64
@@ -406,51 +404,59 @@
         (buf/buf-emit b (enc/enc-and-imm-mask 0 r r mk))
         (buf/buf-emit (buf/b-mov-u32 b 0 tmp mask) (enc/enc-and-reg 0 r r tmp)))))
 
-  ;; Promote up to `rem` delay cursors into free GPRs (`x9..x14`), pre-masked to `[0, cap - 1]` for `a64_audit_flow`.
-  (def- emit-a64-delay-pre ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64) (rem i64)
-                            (lp ex/LocPool) (dm (map str i64))) -> (pair buf/A64Buf (pair ex/LocPool (map str i64)))
-    (if (or (null ds) (fx<= rem 0))
+  ;; Pre-load masked delay cursors into GPRs grouped by power-of-two `mask` (O(|delays|) via pre-indexed `cap-map` & `soff`).
+  (def- emit-a64-delay-pre ((b buf/A64Buf) (cap-map (map str i64)) (soff i64) (ds (list sc/DelaySpec)) (di i64) (rem i64)
+                            (lp ex/LocPool) (dm (map str i64)) (cm (map i64 i64)))
+      -> (pair buf/A64Buf (pair ex/LocPool (map str i64)))
+    (if (null ds)
       (cons b (cons lp dm))
       (let* ((rn (sc/delayspec-region (car ds)))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn))
-             (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
-             (coff (fx+ (es/slab-off "emit_a64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
-             (ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
-        (if (not (ra/locslot-is-reg sl))
-          (cons b (cons lp dm))
-          (let* ((gr (ra/locslot-idx sl))
-                 (b1 (buf/b-ldr-mem b 0 gr 19 coff 16))
-                 (b2 (emit-and-mask-w b1 gr mask 1)))
-            (emit-a64-delay-pre b2 p (cdr ds) (fx+ di 1) (fx- rem 1) lp1 (map-put dm rn gr)))))))
+             (cnt (or (map-get cap-map rn) 0))
+             (mask (if (fx> cnt 0) (fx- cnt 1) 0)))
+        (if-some (gr0 (map-get cm mask))
+          (emit-a64-delay-pre b cap-map soff (cdr ds) (fx+ di 1) rem lp (map-put dm rn gr0) cm)
+          (if (fx<= rem 0)
+            (emit-a64-delay-pre b cap-map soff (cdr ds) (fx+ di 1) 0 lp dm cm)
+            (let* ((coff (fx+ soff (fx* (fx+ 1 di) 4)))
+                   (ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
+              (if (not (ra/locslot-is-reg sl))
+                (emit-a64-delay-pre b cap-map soff (cdr ds) (fx+ di 1) 0 lp dm cm)
+                (let* ((gr (ra/locslot-idx sl))
+                       (b1 (buf/b-ldr-mem b 0 gr 19 coff 16))
+                       (b2 (emit-and-mask-w b1 gr mask 1)))
+                  (emit-a64-delay-pre b2 cap-map soff (cdr ds) (fx+ di 1) (fx- rem 1) lp1
+                                      (map-put dm rn gr) (map-put cm mask gr))))))))))
 
-  ;; Flush promoted delay cursors back to `_adsp_sched` ONCE after the inner frame loop.
-  (def- emit-a64-delay-post ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64)
+  ;; Flush promoted delay cursors back to `_adsp_sched` ONCE after the inner frame loop (O(|delays|)).
+  (def- emit-a64-delay-post ((b buf/A64Buf) (soff i64) (ds (list sc/DelaySpec)) (di i64)
                              (dm (map str i64))) -> buf/A64Buf
     (if (null ds)
       b
       (let* ((rn (sc/delayspec-region (car ds)))
-             (coff (fx+ (es/slab-off "emit_a64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
+             (coff (fx+ soff (fx* (fx+ 1 di) 4)))
              (b1
                (if-some (gr (map-get dm rn))
                  (buf/b-str-mem b 0 gr 19 coff 16)
                  b)))
-        (emit-a64-delay-post b1 p (cdr ds) (fx+ di 1) dm))))
+        (emit-a64-delay-post b1 soff (cdr ds) (fx+ di 1) dm))))
 
-  ;; Advance every delay cursor `cur = (cur + 1) & (cap - 1)` (register-only when promoted, else slab).
-  (def- emit-delay-adv ((b buf/A64Buf) (p sc/Program) (ds (list sc/DelaySpec)) (di i64)
-                        (dm (map str i64))) -> buf/A64Buf
+  ;; Advance every delay cursor `cur = (cur + 1) & (cap - 1)` in O(|delays|) using pre-indexed `cap-map` & `soff`.
+  (def- emit-delay-adv ((b buf/A64Buf) (cap-map (map str i64)) (soff i64) (ds (list sc/DelaySpec)) (di i64)
+                        (dm (map str i64)) (done (list i64))) -> buf/A64Buf
     (if (null ds) b
       (let* ((rn (sc/delayspec-region (car ds)))
-             (r (ir/kernel-find-region (sc/program-kernel p) rn))
-             (mask (if (null r) 0 (fx- (ir/region-count r) 1)))
-             (coff (fx+ (es/slab-off "emit_a64" p (sc/program-sched p)) (fx* (fx+ 1 di) 4)))
-             (b3 (if-some (gr (map-get dm rn))
-                   (emit-and-mask-w (buf/buf-emit b (enc/enc-add-imm 0 gr gr 1 0)) gr mask 1)
-                   (let* ((b1 (buf/b-ldr-mem b 0 0 19 coff 16))
-                          (b2 (buf/buf-emit b1 (enc/enc-add-imm 0 0 0 1 0)))
-                          (b2a (emit-and-mask-w b2 0 mask 1)))
-                     (buf/b-str-mem b2a 0 0 19 coff 16)))))
-        (emit-delay-adv b3 p (cdr ds) (fx+ di 1) dm))))
+             (cnt (or (map-get cap-map rn) 0))
+             (mask (if (fx> cnt 0) (fx- cnt 1) 0))
+             (coff (fx+ soff (fx* (fx+ 1 di) 4))))
+        (if-some (gr (map-get dm rn))
+          (if (not (null (member gr done)))
+            (emit-delay-adv b cap-map soff (cdr ds) (fx+ di 1) dm done)
+            (emit-delay-adv (emit-and-mask-w (buf/buf-emit b (enc/enc-add-imm 0 gr gr 1 0)) gr mask 1)
+                            cap-map soff (cdr ds) (fx+ di 1) dm (cons gr done)))
+          (let* ((b1 (buf/b-ldr-mem b 0 0 19 coff 16))
+                 (b2 (buf/buf-emit b1 (enc/enc-add-imm 0 0 0 1 0)))
+                 (b2a (emit-and-mask-w b2 0 mask 1)))
+            (emit-delay-adv (buf/b-str-mem b2a 0 0 19 coff 16) cap-map soff (cdr ds) (fx+ di 1) dm done))))))
 
   ;; Clamp `w0` defensively to `[0, per - 1]` (matching `emit_c11.aln` / section 6.2 bounds).
   (def- emit-clamp-ctr ((b buf/A64Buf) (per i64)) -> buf/A64Buf
@@ -864,7 +870,7 @@
            (b24 (buf/buf-bcond (buf/buf-emit (buf/buf-def-lbl b23 l-t) (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-td))
            (la (emit-a64-load-accs b24 p (opt/sfi-accs plan) loc-base lp-fin henv))
            (rt (ex/emit-step-body (car la) ctx0 (car (cdr la)) (cdr (cdr la)) (touts-to-stmts (opt/sfi-tail-outs plan) nil)))
-           (b25 (emit-out-writes (car rt) p (sc/program-out-wires p) 0 ctx-io (map) (map)))
+           (b25 (emit-out-writes (car rt) p (sc/program-out-wires p) 0 ctx-io (map) (map) (es/program-nonnan-outs p)))
            (b26 (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b25 (enc/enc-add-imm 0 25 25 1 0)) l-t) l-td)))
       (cons b26 (ex/lp-reset-to lp (cdr rt)))))
 
@@ -1427,7 +1433,8 @@
            (all-b (all-plan-bodies plans nil))
            (pks (max-plan-peaks plans 0 0))
            (pk-v (car pks)) (pk-g (cdr pks))
-           (do-all (build-direct-outs p (sc/program-out-wires p) (sc/program-out-wires p) 0 (map)))
+           (nn-outs (es/program-nonnan-outs p))
+           (do-all (build-direct-outs p (sc/program-out-wires p) (sc/program-out-wires p) 0 nn-outs (map)))
            (inter-slots (if (null (sc/program-banks p))
                           (collect-inter-slots p sts (sc/program-step-wires p) sts (sc/program-step-wires p) out-map nil)
                           nil))
@@ -1443,7 +1450,10 @@
            (d-cap (if (a64-promo-delays-p p sts 0)
                     (let ((fg (ra/lp-free-gregs lp-hb))) (if (fx> fg g-res) (fx- fg g-res) 0))
                     0))
-           (dp (emit-a64-delay-pre b28c p (sc/program-delays p) 0 d-cap lp-hb (map)))
+           (cap-map (if (null (sc/program-delays p)) (map)
+                      (ec/build-reg-cap-map (ir/kernel-regions (sc/program-kernel p)) (map))))
+           (d-soff (if (null (sc/program-delays p)) 0 (es/slab-off "emit_a64" p (sc/program-sched p))))
+           (dp (emit-a64-delay-pre b28c cap-map d-soff (sc/program-delays p) 0 d-cap lp-hb (map) (map)))
            (b28d (car dp)) (lp-hd (car (cdr dp))) (dcur-regs (cdr (cdr dp)))
            ;; Hoist `_adsp_io_in` / `_adsp_io_out` channel base pointers into remaining spare GPRs!
            (ci (ir/kernel-chans-in (sc/program-kernel p)))
@@ -1452,7 +1462,8 @@
            (io-cap (let ((fg (fx- (ra/lp-free-gregs lp-hd) pk-g))) (if (fx> fg 0) fg 0)))
            (iop (emit-hoist-io-ptrs b28d p lp-hd io-keys io-cap (map)))
            (b28 (car iop)) (lp-h (car (cdr iop))) (io-ptrs (cdr (cdr iop)))
-           (ctx-io2 (ex/stepctx-with-seg ctx-io seg-vc seg-sc dcur-regs out-regs (map) io-ptrs nil))
+           (ctx-io2 (ex/stepctx-with-seg ctx-io seg-vc seg-sc dcur-regs out-regs (map) io-ptrs (map) (map)))
+           (safe-outs (ec/precompute-step-safe-outs p))
            (b29 (buf/buf-emit b28 (enc/enc-add-reg 0 28 23 24)))
            (b30 (buf/buf-emit b29 (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
            (lfr-p (buf/buf-new-lbl b30)) (l-fr (car lfr-p)) (b31 (cdr lfr-p))
@@ -1461,12 +1472,12 @@
            (b34 (buf/buf-bcond (buf/buf-emit b33 (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-fdn))
            (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
                                  eval-base loc-base out-base out-map xf-map dmap lp-h
-                                 seg-vc seg-sc dcur-regs out-regs do-all io-ptrs))
-           (b35 (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io2 do-all io-ptrs))
-           (b36 (emit-delay-adv b35 p (sc/program-delays p) 0 dcur-regs))
+                                 seg-vc seg-sc dcur-regs out-regs do-all io-ptrs safe-outs))
+           (b35 (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io2 do-all io-ptrs nn-outs))
+           (b36 (emit-delay-adv b35 cap-map d-soff (sc/program-delays p) 0 dcur-regs nil))
            (b37 (emit-per-frame-periodic b36 p ctx-io2 sts (sc/program-step-wires p) 0 0 0 nb))
            (b38a (buf/buf-def-lbl (buf/buf-b (buf/buf-emit b37 (enc/enc-add-imm 0 25 25 1 0)) l-fr) l-fdn))
-           (b38b (emit-a64-delay-post b38a p (sc/program-delays p) 0 dcur-regs))
+           (b38b (emit-a64-delay-post b38a d-soff (sc/program-delays p) 0 dcur-regs))
            (rfl (emit-seg-flush b38b p plans eval-base loc-base out-base out-map dmap (cdr rf))))
       (cons (car rfl) (ex/lp-reset-to lp (cdr rfl)))))
 

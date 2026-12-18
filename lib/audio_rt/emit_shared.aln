@@ -3,7 +3,7 @@
 ;;; Pure (`--caps none --strict-types`).
 (module audio_rt.emit_shared
   (export
-    slab-off-msg slab-off slab-off-or0 used-delays-stmts wire-nonnan-p
+    slab-off-msg slab-off slab-off-or0 used-delays-stmts wire-nonnan-p program-nonnan-outs wire-nonnan-from-map-p
     build-out-slots max-prog-eval-depth const-icmp-val expr-ty
     fits-i32-p iexpr-var-tok iexpr-key peel-add-const ix-vars-ok-p ix-nontrivial-p
     build-reg-info simplify-iexpr-with match-pack4-load-with
@@ -19,6 +19,7 @@
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.opt_licm :as opt)
+  (import audio_rt.emit_common :as ec)
 
   ;; ---- Shared Emitter & IR Query Utilities ----
 
@@ -71,6 +72,28 @@
       ((ir/XInsert _ _ a v) (used-delays-expr v (used-delays-expr a acc)))
       ((ir/XHadd _ a) (used-delays-expr a acc))
       (_ acc)))
+
+  ;; Precompute `step-idx -> (map out-port bool)` of statically non-NaN output ports for all non-XF steps in one O(|IR|) pass.
+  (def- precompute-nn-loop ((xfm (map i64 bool)) (sts (list ir/Step)) (si i64) (acc (map i64 (map i64 bool))))
+      -> (map i64 (map i64 bool))
+    (if (null sts) acc
+      (let ((acc1 (if (map-has xfm si) acc
+                    (let ((pm (opt/step-nonnan-out-ports (car sts))))
+                      (if (fx= (len pm) 0) acc (map-put acc si pm))))))
+        (precompute-nn-loop xfm (cdr sts) (fx+ si 1) acc1))))
+
+  ;; Precompute non-NaN output port map across every non-XF step of `p` in one O(|banks| + |IR|) pass (zero per-step bank scan).
+  (def program-nonnan-outs ((p sc/Program)) -> (map i64 (map i64 bool))
+    (let* ((k (sc/program-kernel p))
+           (xfm (ec/collect-xf-steps k (sc/program-banks p))))
+      (precompute-nn-loop xfm (ir/kernel-steps k) 0 (map))))
+
+  ;; O(1) lookup whether output wire `w` is statically non-NaN in precomputed `nn-outs`.
+  (def wire-nonnan-from-map-p ((nn-outs (map i64 (map i64 bool))) (w sc/Wire)) -> bool
+    (match w
+      ((sc/WireOut si pt)
+       (if-some (pm (map-get nn-outs si)) (map-has pm pt) nil))
+      (_ nil)))
 
   ;; True when output wire `w` is statically guaranteed non-NaN (skip redundant canonicalization).
   (def wire-nonnan-p ((p sc/Program) (w sc/Wire)) -> bool

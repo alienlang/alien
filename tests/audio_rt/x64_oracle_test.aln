@@ -954,6 +954,8 @@
       "ADSP_DECLARE_KERNEL(adsp_x64_r1b);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_r1b_sec);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_r1c);\n"
+      "ADSP_DECLARE_KERNEL(adsp_r1_sound);\n"
+      "ADSP_DECLARE_KERNEL(adsp_xf_safe);\n"
       "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
       "ADSP_DECLARE_KERNEL(adsp_disp_gm);\n"
       "ADSP_DECLARE_KERNEL(adsp_c11_biquad8);\n"
@@ -1148,6 +1150,27 @@
       "    if(adsp_x64_r1c_process(sr1c, NULL, pco, 1u) != 0) return 38;\n"
       "    printf(\"OPS_R1C\"); for(int c=0;c<9;c++) printf(\" %08x\", f32u(co[c][0])); printf(\"\\n\");\n"
       "    free(sr1c); }\n"
+      "  { void *sr1s = mk_slab(adsp_r1_sound_slab_align(), adsp_r1_sound_slab_bytes());\n"
+      "    adsp_r1_sound_init(sr1s, 48000u);\n"
+      "    uint32_t b1[6]={0x7FC00000u,0x80000000u,0x00000000u,0xFF800000u,0x7F800000u,0x3F000000u};\n"
+      "    uint32_t b2[6]={0xBF000000u,0x00000001u,0x3F800000u,0xBF800000u,0x3E800000u,0xBE800000u};\n"
+      "    float x1[6], x2[6], ro[16][6]; memcpy(x1,b1,24); memcpy(x2,b2,24);\n"
+      "    const float *pi1[1]={x1}, *pi2[1]={x2};\n"
+      "    float *po[16]={ro[0],ro[1],ro[2],ro[3],ro[4],ro[5],ro[6],ro[7],ro[8],ro[9],ro[10],ro[11],ro[12],ro[13],ro[14],ro[15]};\n"
+      "    if(adsp_r1_sound_process(sr1s, pi1, po, 6u) != 0) return 39;\n"
+      "    for(int c=0;c<16;c++){char tg[16]; snprintf(tg,sizeof(tg),\"R1A_%d\",c); dump_f32(tg,ro[c],6);}\n"
+      "    if(adsp_r1_sound_process(sr1s, pi2, po, 6u) != 0) return 40;\n"
+      "    for(int c=0;c<16;c++){char tg[16]; snprintf(tg,sizeof(tg),\"R1B_%d\",c); dump_f32(tg,ro[c],6);}\n"
+      "    free(sr1s); }\n"
+      "  { void *sxfs = mk_slab(adsp_xf_safe_slab_align(), adsp_xf_safe_slab_bytes());\n"
+      "    adsp_xf_safe_init(sxfs, 48000u);\n"
+      "    struct adsp_event xev[2]; memset(xev,0,sizeof(xev));\n"
+      "    xev[0].kind=ADSP_EV_BANK; xev[0].flags=ADSP_EV_FLAG_GROUP_HEAD; xev[0].target=0u; xev[0].when=2u; xev[0].group=2u;\n"
+      "    xev[1].kind=ADSP_EV_BANK_COEF; xev[1].flags=ADSP_EV_FLAG_GROUP_MEMBER; xev[1].target=0u; xev[1].when=2u; xev[1].value=0.0;\n"
+      "    if(adsp_xf_safe_ring_push_n(sxfs, xev, 2u) != 0) return 41;\n"
+      "    float xi[6]={0}, xo[6]={0}; const float *pxi[1]={xi}; float *pxo[1]={xo};\n"
+      "    if(adsp_xf_safe_process(sxfs, pxi, pxo, 6u) != 0) return 42;\n"
+      "    dump_f32(\"XF_SAFE\", xo, 6); free(sxfs); }\n"
       "  const uint8_t *opb = (const uint8_t*)sops;\n"
       "  printf(\"REG_o32\"); for(int i=0;i<26;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
       "  printf(\"REG_o64\"); for(int i=0;i<4;i++){uint64_t v;memcpy(&v,opb+" (str o64-off) "+i*8,8);printf(\" %016llx\",(unsigned long long)v);} printf(\"\\n\");\n"
@@ -1229,6 +1252,127 @@
           (fmt-line "P2_PV_L" (take-n (nth 0 (cdr r-pv)) 16 nil))
           (fmt-line "P2_PV_R" (take-n (nth 1 (cdr r-pv)) 16 nil)))))
 
+;; Differential R1/R2 soundness kernel (`adsp_r1_sound`, `fused`, 2 steps, 12 frames = 2x6 wraparound on cap=8 delays):
+;; tests positive upstream `WireOut 0 0` safety, `__safe_in_0` + finite `__bfin_u` x64 spoof defense, `SIf` /
+;; non-unrolled `SFor 10` / `SLoopExit 4` `SSet` invalidation, binary64 `-0.0` clamp & signed-zero tree equality,
+;; `TF32x4` non-zero `pmax`/`pmin`, and equal-capacity delay wraparound.
+(def- x64-r1-sound-program () -> sc/Program
+  (let* ((f32 (ir/TF32)) (f64t (ir/TF64)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
+         (nz64 (bits->f64 9223372036854775808))
+         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
+         (kv (lambda ((v f64)) -> ir/Expr (ir/XSplat v4 (ir/XF32 (fe/f32-bits v)))))
+         (safe0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XIn 0) (ir/XF32 0))))
+         (safe1 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XIn 1) (ir/XF32 0))))
+         (x64 (ir/XCvt (ir/CvtF32F64) f32 f64t (ir/XIn 0)))
+         (dn64 (ir/XSelect f64t (ir/XFCmp (ir/FEq) f64t x64 x64) x64 (ir/XF64 nz64)))
+         (cl64 (ir/XFBin (ir/FPmin) f64t (ir/XFBin (ir/FPmax) f64t dn64 (ir/XF64 -1.0)) (ir/XF64 0.0)))
+         (kt (ir/XLoad f64t "ktab" (ir/IConst 0)))
+         (xp0 (ir/XFBin (ir/FMul) f64t x64 (ir/XF64 0.0)))
+         (xn0 (ir/XFBin (ir/FMul) f64t x64 (ir/XF64 nz64)))
+         (kp0 (ir/XFBin (ir/FMul) f64t kt (ir/XF64 0.0)))
+         (kn0 (ir/XFBin (ir/FMul) f64t kt (ir/XF64 nz64)))
+         (cl-h1 (ir/XFBin (ir/FPmin) f64t
+                  (ir/XFBin (ir/FPmax) f64t (ir/XSelect f64t (ir/XFCmp (ir/FEq) f64t kp0 kp0) kn0 (ir/XF64 1.0)) (ir/XF64 -1.0))
+                  (ir/XF64 1.0)))
+         (ip (ir/XFBin (ir/FDiv) f64t (ir/XF64 1.0) xp0))
+         (in- (ir/XFBin (ir/FDiv) f64t (ir/XF64 1.0) xn0))
+         (ca-nn (ir/XCvt (ir/CvtF64F32) f64t f32 (ir/XFBin (ir/FAdd) f64t ip ip)))
+         (a-nn (ir/XCvt (ir/CvtF64F32) f64t f32 (ir/XFBin (ir/FAdd) f64t in- ip)))
+         (y-nn (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 ca-nn ca-nn) a-nn (ir/XF32 0)))
+         (dn-nn (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 y-nn y-nn) y-nn (funcall kf 1.0)))
+         (vv (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (funcall kv 0.0) (ir/XIn 0))
+               (ir/XF32 4286578688)) (ir/XF32 2147483648)) (ir/XF32 1)))
+         (vpmx (ir/XFBin (ir/FPmax) v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 vv vv) vv (funcall kv 0.5)) (funcall kv 0.5)))
+         (vpmn (ir/XFBin (ir/FPmin) v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 vv vv) vv (funcall kv -0.5)) (funcall kv -0.5)))
+         (fin-u (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XInt i32 0) (ir/XInt i32 8388607))
+                  (ir/XInt i32 1065353216)))
+         (regs (list (ir/make-region "ktab" (ir/EF64) 1 16 (ir/KConst) "")
+                     (ir/make-region "dl0" (ir/EF32) 8 16 (ir/KState) "n1")
+                     (ir/make-region "dl1" (ir/EF32) 8 16 (ir/KState) "n1")))
+         (b0 (list (ir/SOut 0 safe0)))
+         (b1 (list
+               (ir/SLet "__safe_in_0" f32 safe0)
+               (ir/SLet "__bfin_u" f32 (funcall kf 1.0))
+               (ir/SLet "u" i32 fin-u)
+               (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 0))
+                 (list (ir/SSet "u" (ir/XInt i32 2143289344)))
+                 (list (ir/SSet "u" (ir/XInt i32 2139095040))))
+               (ir/SLet "v" i32 fin-u)
+               (ir/SFor "i" 10 (list (ir/SSet "v" (ir/XInt i32 2143289344))))
+               (ir/SLet "w" i32 fin-u)
+               (ir/SLoopExit "j" 4 (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "j")) (ir/XInt i32 -1))
+                 (list (ir/SSet "w" (ir/XInt i32 2143289344))))
+               (ir/SLet "zp" f64t (ir/XF64 0.0))
+               (ir/SLet "zn" f64t (ir/XF64 nz64))
+               (ir/SLet "" f32 (ir/XIn 0))
+               (ir/SLet "d0" f32 (ir/XDelayRead "dl0" (ir/XInt i32 1)))
+               (ir/SLet "d1" f32 (ir/XDelayRead "dl1" (ir/XInt i32 2)))
+               (ir/SLet "se" f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "") (ir/XF32 0))))
+               (ir/SDelayWrite "dl0" (ir/XVar "se"))
+               (ir/SDelayWrite "dl1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "se") (funcall kf 0.5)))
+               (ir/SLet "vx" v4 vpmx)
+               (ir/SLet "vn" v4 vpmn)
+               (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 safe0 safe1))
+               (ir/SOut 1 (ir/XFBin (ir/FAdd) f32
+                            (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "u")) (ir/XF32 0))
+                            (ir/XFBin (ir/FAdd) f32
+                              (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "v")) (ir/XF32 0))
+                              (ir/XFBin (ir/FAdd) f32
+                                (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "w")) (ir/XF32 0))
+                                (ir/XGuard f32 (ir/XVar "__bfin_u") (ir/XF32 0))))))
+               (ir/SOut 2 (ir/XCvt (ir/CvtF64F32) f64t f32 cl64))
+               (ir/SOut 3 (ir/XCvt (ir/CvtF64F32) f64t f32 cl-h1))
+               (ir/SOut 4 (ir/XFBin (ir/FAdd) f32 (ir/XCvt (ir/CvtF64F32) f64t f32 (ir/XVar "zp"))
+                            (ir/XCvt (ir/CvtF64F32) f64t f32 (ir/XVar "zn"))))
+               (ir/SOut 5 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "d0") (ir/XVar "d1")) (ir/XVar "se")))
+               (ir/SOut 6 (ir/XExtract v4 0 (ir/XVar "vx")))
+               (ir/SOut 7 (ir/XExtract v4 1 (ir/XVar "vx")))
+               (ir/SOut 8 (ir/XExtract v4 2 (ir/XVar "vx")))
+               (ir/SOut 9 (ir/XExtract v4 3 (ir/XVar "vx")))
+               (ir/SOut 10 (ir/XExtract v4 0 (ir/XVar "vn")))
+               (ir/SOut 11 (ir/XExtract v4 1 (ir/XVar "vn")))
+               (ir/SOut 12 (ir/XExtract v4 2 (ir/XVar "vn")))
+               (ir/SOut 13 (ir/XExtract v4 3 (ir/XVar "vn")))
+               (ir/SOut 14 y-nn)
+               (ir/SOut 15 dn-nn)))
+         (k (ir/make-kernel "adsp_r1_sound" 16 1 16 (list 48000) 4 8 4 t 65536 regs
+              (list (ir/make-step "n0" (ir/SKFrame) 1 1 b0) (ir/make-step "n1" (ir/SKFrame) 2 16 b1))))
+         (ds (list (sc/make-delayspec "dl0" "n1") (sc/make-delayspec "dl1" "n1"))))
+    (sc/program-build k 0 nil nil nil ds (list (list (sc/WireIn 0)) (list (sc/WireIn 0) (sc/WireOut 0 0)))
+      (list (sc/WireOut 1 0) (sc/WireOut 1 1) (sc/WireOut 1 2) (sc/WireOut 1 3)
+            (sc/WireOut 1 4) (sc/WireOut 1 5) (sc/WireOut 1 6) (sc/WireOut 1 7)
+            (sc/WireOut 1 8) (sc/WireOut 1 9) (sc/WireOut 1 10) (sc/WireOut 1 11)
+            (sc/WireOut 1 12) (sc/WireOut 1 13) (sc/WireOut 1 14) (sc/WireOut 1 15))
+      nil (list (sc/make-constinit "ktab" (list (ev/VF 1.0)))) nil)))
+
+;; Crossfade downstream `safe32` retention oracle (`adsp_xf_safe`, `fused`): blends `2^-100` with `0.0` at `w=0.5`,
+;; verifying step 1's `safe32(XIn 0)` flushes `2^-101` (`0x0D000000`) to `+0.0` (`0x00000000`) at runtime!
+(def- x64-xf-safe-program () -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (sf (lambda ((e ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 e (ir/XF32 0)))))
+         (r-a (ir/make-region "bk_a" (ir/EF32) 1 16 (ir/KBank) ""))
+         (r-t (ir/make-region "bk_t" (ir/EF32) 1 16 (ir/KBank) ""))
+         (r-p (ir/make-region "bk_p" (ir/EF32) 1 16 (ir/KBank) ""))
+         (r-s (ir/make-region "bk_s" (ir/EF32) 1 16 (ir/KStage) ""))
+         (r-sa (ir/make-region "st_a" (ir/EF32) 1 16 (ir/KState) "n0"))
+         (r-sb (ir/make-region "st_b" (ir/EF32) 1 16 (ir/KState) "n0"))
+         (st0 (ir/make-step "n0" (ir/SKFrame) 1 1
+                (list (ir/SLet "y" f32 (funcall sf (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "st_a" (ir/IConst 0))
+                                                     (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "bk_a" (ir/IConst 0))))))
+                      (ir/SStore f32 "st_a" (ir/IConst 0) (ir/XF32 0))
+                      (ir/SOut 0 (ir/XVar "y")))))
+         (st1 (ir/make-step "n1" (ir/SKFrame) 1 1 (list (ir/SOut 0 (funcall sf (ir/XIn 0))))))
+         (bk (sc/make-bankspec 0 "bk" "bk_a" "bk_t" "bk_p" "bk_s" 1 1 nil 10.0 0.001 nil
+               (list 0) (list (fe/f32-of-bits 226492416)) (list "st_a" "st_b") 2 0))
+         (k (ir/make-kernel "adsp_xf_safe" 16 1 1 (list 48000) 4 4 4 t 65536 (list r-a r-t r-p r-s r-sa r-sb) (list st0 st1))))
+    (sc/program-build k 0 nil nil (list bk) nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
+      (list (sc/WireOut 1 0)) nil nil nil)))
+
+;; Format channel range `i..n-1` of `outs` with prefix `pfx`.
+(def- fmt-r1-lines ((pfx str) (outs (list (list f64))) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (fmt-r1-lines pfx outs (fx+ i 1) n (cons (fmt-line (cat pfx (str i)) (nth i outs)) acc))))
+
 ;; Build all expected output lines from `audio_rt.sched` (`fused` profile).
 (def- build-expected-lines ((p-bq sc/Program) (p-sv sc/Program) (p-sy sc/Program) (p-fv sc/Program)
                             (p-cl sc/Program) (p-v7 sc/Program) (p-v8 sc/Program) (p-v9 sc/Program)
@@ -1263,6 +1407,21 @@
          (r-r1b (run-ref (x64-r1b-program) 48000 (list (list (fe/nan-c) 1.25 10.0)) 3))
          (r-sec (run-ref (x64-r1b-sec-program) 48000 nil 1))
          (r-r1c (run-ref (x64-r1c-program) 48000 nil 1))
+         (p-r1s (x64-r1-sound-program))
+         (r1s-in1 (list (list (fe/f32-of-bits 2143289344) (fe/f32-of-bits 2147483648) 0.0
+                              (fe/f32-of-bits 4286578688) (fe/f32-of-bits 2139095040) 0.5)))
+         (r1s-in2 (list (list -0.5 (fe/f32-of-bits 1) 1.0 -1.0 0.25 -0.25)))
+         (st-r1s0 (ok-st (sc/sched-init p-r1s (sc/sched-empty p-r1s) 48000) "r1s-init"))
+         (r1sa (sc/sched-process p-r1s st-r1s0 r1s-in1 6))
+         (r1sb (sc/sched-process p-r1s (sc/schedout-state r1sa) r1s-in2 6))
+         (r1s-oa (sc/schedout-outs r1sa))
+         (r1s-ob (sc/schedout-outs r1sb))
+         (p-xfs (x64-xf-safe-program))
+         (st-xfs0 (ok-st (sc/sched-init p-xfs (sc/sched-empty p-xfs) 48000) "xfs-init"))
+         (xfs-ev (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 2 0.0)
+                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 0.0)))
+         (st-xfs1 (ok-st (sc/sched-ring-push-n p-xfs st-xfs0 xfs-ev) "xfs-push"))
+         (r-xfs (sc/sched-process p-xfs st-xfs1 (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6))
          (r-gm (run-ref p-gm 48000 (list i0 i1 i0 i1) 64)))
     (append
       (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
@@ -1293,7 +1452,11 @@
                                         (car (nth 2 (cdr r-r1c))) (car (nth 3 (cdr r-r1c)))
                                         (car (nth 4 (cdr r-r1c))) (car (nth 5 (cdr r-r1c)))
                                         (car (nth 6 (cdr r-r1c))) (car (nth 7 (cdr r-r1c)))
-                                        (car (nth 8 (cdr r-r1c)))))
+                                        (car (nth 8 (cdr r-r1c))))))
+            (append (fmt-r1-lines "R1A_" r1s-oa 0 16 nil)
+            (append (fmt-r1-lines "R1B_" r1s-ob 0 16 nil)
+            (list
+              (fmt-line "XF_SAFE" (car (sc/schedout-outs r-xfs)))
               (fmt-region-hex p-ops (car r-ops) "o32" 26)
               (fmt-region-hex p-ops (car r-ops) "o64" 4)
               (cat "REG_d "
@@ -1303,7 +1466,7 @@
                    (sub (fmt-region-hex p-ops (car r-ops) "d3" 1) 7 23) " "
                    (sub (fmt-region-hex p-ops (car r-ops) "b_snan" 1) 11 19) " "
                    (sub (fmt-region-hex p-ops (car r-ops) "b_nanop" 1) 12 20))
-              (fmt-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil)))))))
+              (fmt-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil)))))))))
 
 ;; Build a list of `n` `1.0` floats.
 (def- make-ones ((n i64) (acc (list f64))) -> (list f64)
@@ -1477,6 +1640,8 @@
               (p-r1b (x64-r1b-program))
               (p-sec (x64-r1b-sec-program))
               (p-r1c (x64-r1c-program))
+              (p-r1s (x64-r1-sound-program))
+              (p-xfs (x64-xf-safe-program))
               (sec-steps (ir/kernel-steps (sc/program-kernel p-sec)))
               (r1c-steps (ir/kernel-steps (sc/program-kernel p-r1c)))
               (widen-ok (and (not (null (vec/step-try-widen-vec8 (car (ir/kernel-steps (sc/program-kernel p-r1b))))))
@@ -1520,6 +1685,8 @@
               (o-r1b (write-x64-obj p-r1b dir))
               (o-sec (write-x64-obj p-sec dir))
               (o-r1c (write-x64-obj p-r1c dir))
+              (o-r1s (write-x64-obj p-r1s dir))
+              (o-xfs (write-x64-obj p-xfs dir))
               (o-wrap (build-and-audit-fallback p-gm dir cc root))
               (o-race (build-disp-race-objs p-gm dir cc root))
               (o-rnn (build-rnn-c11-objs p-r7 p-10 dir cc root)))
@@ -1543,7 +1710,7 @@
                    (_ (write-file drv-c (build-c-driver p-bq p-ops dir)))
                    (r-lnk (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                                      (cat "-I" root "/ext/audio_rt")
-                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b o-sec o-r1c
+                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b o-sec o-r1c o-r1s o-xfs
                                                      o-wrap (cat dir "/gm_c11.o") cbq-o)
                                                (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin))))) "")))
               (cond

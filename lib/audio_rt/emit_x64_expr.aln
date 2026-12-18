@@ -25,7 +25,10 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_regalloc :as ra)
+  (import audio_rt.regalloc_common :as rc)
   (import audio_rt.emit_x64_ops :as ops)
+  (import audio_rt.emit_common :as ec)
+  (import audio_rt.opt_licm :as opt)
   (import audio_rt.emit_x64_fold :as fold)
   (import audio_rt.emit_x64_gemv :as gemv)
 
@@ -89,6 +92,7 @@
     (accum-v4s (map str bool))
     (use-r15 bool)
     (kconst-i32 (map str (pair i64 i64)))
+    (sum-idx (map str (list str)))
     (cse (pair (map str (pair i64 i64)) (pair (map str i64) (map str i64)))))
 
   (type StepCtx StepCtxRec)
@@ -104,9 +108,9 @@
                      (blk-rns (list str)) (delay-idx-map (map str i64))) -> StepCtx
     (make-StepCtxRec prog eval-base loc-base out-base in-wires hist-off hist-hw hist-slot-reg
                      out-slot-base reg-remap out-slot-map blk-rns delay-idx-map (map) t (map) nil (map) (map) (map)
-                     nil 16 (map) nil (fold/build-kconst-i32-map prog) (cons (map) (cons (map) (map)))))
+                     nil 16 (map) nil (fold/build-kconst-i32-map prog) (map) (cons (map) (cons (map) (map)))))
 
-  ;; Rebuild `ctx` replacing its tail state fields.
+  ;; Rebuild `ctx` replacing its tail state fields (preserving `sum-idx`).
   (def- ctx-upd ((ctx StepCtx) (vc (map i64 i64)) (pin bool) (dm (map str i64)) (acc bool)
                  (u32 (map str bool)) (nn (map str bool)) (tw (map str bool))
                  (ym bool) (st i64) (av (map str bool)) (u15 bool)
@@ -115,7 +119,7 @@
                      (StepCtxRec-in-wires ctx) (StepCtxRec-hist-off ctx) (StepCtxRec-hist-hw ctx) (StepCtxRec-hist-slot-reg ctx)
                      (StepCtxRec-out-slot-base ctx) (StepCtxRec-reg-remap ctx) (StepCtxRec-out-slot-map ctx)
                      (StepCtxRec-blk-rns ctx) (StepCtxRec-delay-idx-map ctx) vc pin dm acc u32 nn tw ym st av u15
-                     (StepCtxRec-kconst-i32 ctx) cse))
+                     (StepCtxRec-kconst-i32 ctx) (StepCtxRec-sum-idx ctx) cse))
 
   ;; Return `ctx` updated with pinned `TF32x4` constant map `vc`.
   (def stepctx-with-vconsts ((ctx StepCtx) (vc (map i64 i64))) -> StepCtx
@@ -148,13 +152,10 @@
   (def stepctx-with-r15 ((ctx StepCtx) (u15 bool)) -> StepCtx
     (ctx-upd ctx (StepCtxRec-vconsts ctx) (StepCtxRec-pin-safe32 ctx) (StepCtxRec-delay-reg-map ctx) (StepCtxRec-accum-io-out ctx) (StepCtxRec-u32-vars ctx) (StepCtxRec-init-nn ctx) (StepCtxRec-two-vars ctx) (StepCtxRec-ymm-mode ctx) (StepCtxRec-slot-stride ctx) (StepCtxRec-accum-v4s ctx) u15 (StepCtxRec-cse ctx)))
 
-  ;; Return `ctx` recording loop counter `vn` as non-negative zero-extended 32-bit in its GPR and updated CSE state.
-  (def- stepctx-for ((ctx StepCtx) (vn str) (ib (map str (pair i64 i64)))
+  ;; Return `ctx` recording loop counter `vn` as non-negative zero-extended 32-bit in its GPR and updated CSE + `sum-idx`.
+  (def- stepctx-for ((ctx StepCtx) (vn str) (ib (map str (pair i64 i64))) (sidx (map str (list str)))
                      (kregs (map str i64)) (ixc (map str i64))) -> StepCtx
-    (ctx-upd ctx (StepCtxRec-vconsts ctx) (StepCtxRec-pin-safe32 ctx) (StepCtxRec-delay-reg-map ctx) (StepCtxRec-accum-io-out ctx)
-             (map-put (StepCtxRec-u32-vars ctx) vn t) (StepCtxRec-init-nn ctx) (StepCtxRec-two-vars ctx)
-             (StepCtxRec-ymm-mode ctx) (StepCtxRec-slot-stride ctx) (StepCtxRec-accum-v4s ctx) (StepCtxRec-use-r15 ctx)
-             (cons ib (cons kregs ixc))))
+    (stepctx-set-cse-idx ctx (map-put (StepCtxRec-u32-vars ctx) vn t) ib sidx kregs ixc))
 
   ;; Accessors for loop interval bounds, hoisted `KConst` base regs, and loop-cached `IExpr` GPRs.
   (def- ctx-ib ((ctx StepCtx)) -> (map str (pair i64 i64)) (car (StepCtxRec-cse ctx)))
@@ -222,47 +223,11 @@
 
   ;; Load `LocSlot` `sl` into register `dst` (supports register, stack spill `idx >= 0`, and remat slab `idx < 0`).
   (def emit-load-slot ((b enc/X64Buf) (ctx StepCtx) (sl ra/LocSlot) (dst i64)) -> enc/X64Buf
-    (let ((ty (ra/LocSlot-ty sl))
-          (idx (ra/LocSlot-idx sl))
-          (w (wide-ty-p ctx (ra/LocSlot-ty sl)))
-          (st (StepCtxRec-slot-stride ctx)))
-      (cond
-        ((ra/LocSlot-is-reg sl)
-         (cond
-           ((fx= dst idx) b)
-           (w (enc/x-vmov256-rr b dst idx))
-           ((ty-in-vreg-p ty) (enc/x-vmov-rr b dst idx))
-           (t (enc/x-mov-rr b (if (equal ty (ir/TI32)) 0 1) dst idx))))
-        ((fx< idx 0)
-         (let ((off (fx- -1 idx)))
-           (cond
-             (w (enc/x-vmov256-rm b 16 dst (R-SLAB) off))
-             ((ty-in-vreg-p ty) (enc/x-vmov-rm b (ty-vmov-kind ty nil) dst (R-SLAB) off))
-             (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (R-SLAB) off)))))
-        (t
-         (let ((off (fx+ (StepCtxRec-loc-base ctx) (fx* idx st))))
-           (cond
-             (w (enc/x-vmov256-rm b 16 dst (enc/RSP) off))
-             ((ty-in-vreg-p ty) (enc/x-vmov-rm b (ty-vmov-kind ty t) dst (enc/RSP) off))
-             (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (enc/RSP) off))))))))
+    (fold/load-slot-raw b sl dst (StepCtxRec-loc-base ctx) (StepCtxRec-slot-stride ctx) (wide-ty-p ctx (ra/LocSlot-ty sl))))
 
   ;; Store register `src` into `LocSlot` `sl`.
   (def emit-store-slot ((b enc/X64Buf) (ctx StepCtx) (sl ra/LocSlot) (src i64)) -> enc/X64Buf
-    (let ((ty (ra/LocSlot-ty sl))
-          (w (wide-ty-p ctx (ra/LocSlot-ty sl)))
-          (st (StepCtxRec-slot-stride ctx)))
-      (if (ra/LocSlot-is-reg sl)
-        (let ((dst (ra/LocSlot-idx sl)))
-          (cond
-            ((fx= dst src) b)
-            (w (enc/x-vmov256-rr b dst src))
-            ((ty-in-vreg-p ty) (enc/x-vmov-rr b dst src))
-            (t (enc/x-mov-rr b (if (equal ty (ir/TI32)) 0 1) dst src))))
-        (let ((off (fx+ (StepCtxRec-loc-base ctx) (fx* (ra/LocSlot-idx sl) st))))
-          (cond
-            (w (enc/x-vmov256-mr b 16 (enc/RSP) off src))
-            ((ty-in-vreg-p ty) (enc/x-vmov-mr b (ty-vmov-kind ty t) (enc/RSP) off src))
-            (t (enc/x-mov-mr b (if (equal ty (ir/TI32)) 0 1) (enc/RSP) off src)))))))
+    (fold/store-slot-raw b sl src (StepCtxRec-loc-base ctx) (StepCtxRec-slot-stride ctx) (wide-ty-p ctx (ra/LocSlot-ty sl))))
 
   ;; Spill temp `src` of type `ty` into eval-stack slot `depth`.
   (def- eval-spill ((b enc/X64Buf) (ctx StepCtx) (ty ir/Ty) (src i64) (depth i64)) -> enc/X64Buf
@@ -967,7 +932,8 @@
     (let ((dn-hit
             (if (ir/ty-float-p ty)
               (match m
-                ((ir/XFCmp (ir/FEq) mty x1 x2) (and (equal mty ty) (equal x1 x2) (equal x1 a)))
+                ((ir/XFCmp (ir/FEq) mty x1 x2)
+                 (and (equal mty ty) (ec/expr-bit-eq-p x1 x2) (ec/expr-bit-eq-p x1 a)))
                 (_ nil))
               nil))
           (xmm-mask-sl
@@ -1197,6 +1163,8 @@
            ((and (equal op (ir/FCanon)) (ops/expr-non-nan-p nn a))
             (if (fx>= ra0 0) (if (fx= dst ra0) b (vmov-rr-ty b ctx ty dst ra0))
               (eval-expr-to b ctx lp env nn wrote a dst depth)))
+           ((and (not (null inner)) (equal ty (ir/TF32)) (ops/expr-safe-in-p nn inner))
+            (eval-expr-to b ctx lp env nn wrote inner dst depth))
            ((and (not (null inner)) (equal ty (ir/TF32)) (fx< ra0 0))
             (ops/emit-safe-f32 (eval-expr-to b ctx lp env nn wrote src-e dst depth) ty dst dst pin))
            (t
@@ -1239,7 +1207,8 @@
            ((equal ty (ir/TMask)) (eval-mask-select-to b ctx lp env nn wrote m a rhs dst depth))
            (t (eval-select-to b ctx lp env nn wrote ty m a rhs dst depth)))))
       ((ir/XGuard ty a r)
-       (if (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))) (ops/expr-in-i32-range-p nn a))
+       (if (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
+                (or (ops/expr-in-i32-range-p nn a) (and (equal ty (ir/TF32)) (ops/expr-safe-in-p nn a))))
          (eval-expr-to b ctx lp env nn wrote a dst depth)
          (let* ((ra0 (direct-reg ctx env a))
                 (mr (mem-src-of (if (fx>= ra0 0) ctx (ctx-after ctx env a)) env r ty))
@@ -1265,7 +1234,7 @@
               (ra (if (fx>= ra0 0) ra0 t0)))
          (if (and (equal op (ir/CvtFI32)) (equal fr (ir/TF32))
                   (or (ops/expr-in-i32-range-p nn a)
-                      (match a ((ir/XVar nm) (or (map-get nn (cat "__i32_" nm)) nil)) (_ nil))))
+                      (match a ((ir/XVar nm) (and (not (ops/reserved-ib-name-p nm)) (or (map-get nn (cat "__i32_" nm)) nil))) (_ nil))))
            (enc/x-vcvttss2si b1 dst ra)
            (ops/emit-cvt b1 op fr to dst ra))))
       ((ir/XSplat ty a)
@@ -1482,48 +1451,6 @@
          (if (ra/LocSlot-is-reg sl) b1 (emit-store-slot b1 ctx sl (EV-V0)))))
       (_ b)))
 
-  ;; Emit 0-ULP ordered `lo128` then `hi128` accumulation of a widened YMM reduction `e` into `_adsp_io_out[pt][r15]`.
-  (def- emit-sout-accum-ymm ((b enc/X64Buf) (ctx StepCtx) (env (map str ra/LocSlot))
-                             (base i64) (e ir/Expr)) -> (? enc/X64Buf)
-    (match e
-      ((ir/XFBin (ir/FAdd) (ir/TF32) (ir/XExtract (ir/TF32x4) l0 (ir/XVar v0))
-                                     (ir/XExtract (ir/TF32x4) l1 (ir/XVar v1)))
-       (if (not (equal v0 v1)) nil
-         (if-some (sl (map-get env v0))
-           (let* ((in-r (ra/LocSlot-is-reg sl))
-                  (vr (if in-r (ra/LocSlot-idx sl) (ops/SCR-V0)))
-                  ;; Load YMM value into `vr` (if spilled, use `SCR-V0 = ymm2`)
-                  (b0 (if in-r b (emit-load-slot b ctx sl vr)))
-                  ;; Lo 128 (`vg = 2*k`): `xmm0 = lo[l0] + lo[l1]`
-                  (b1 (ops/emit-extract b0 (ir/TF32x4) l0 (EV-V0) vr))
-                  (b2 (ops/emit-extract b1 (ir/TF32x4) l1 (EV-V1) vr))
-                  (b3 (enc/x-vfp-rr b2 2 88 (EV-V0) (EV-V0) (EV-V1)))
-                  ;; `xmm1 = io_out + lo_sum`
-                  (b4 (enc/x-vmov-rsib b3 4 (EV-V1) (R-SLAB) (R-FR) 4 base))
-                  (b5 (enc/x-vfp-rr b4 2 88 (EV-V1) (EV-V1) (EV-V0)))
-                  ;; Hi 128 (`vg = 2*k + 1`): `xmm2 = hi128(vr)`, `xmm0 = hi[l0] + hi[l1]`, `xmm1 = xmm1 + xmm0`
-                  (b6 (enc/x-vextractf128-rr b5 (ops/SCR-V0) vr 1))
-                  (b7 (ops/emit-extract b6 (ir/TF32x4) l0 (EV-V0) (ops/SCR-V0)))
-                  (b8 (ops/emit-extract b7 (ir/TF32x4) l1 (ops/SCR-V1) (ops/SCR-V0)))
-                  (b9 (enc/x-vfp-rr b8 2 88 (EV-V0) (EV-V0) (ops/SCR-V1)))
-                  (b10 (enc/x-vfp-rr b9 2 88 (EV-V1) (EV-V1) (EV-V0))))
-             (enc/x-vmov-sibr b10 4 (R-SLAB) (R-FR) 4 base (EV-V1)))
-           nil)))
-      ((ir/XHadd (ir/TF32x4) (ir/XVar v0))
-       (if-some (sl (map-get env v0))
-         (let* ((in-r (ra/LocSlot-is-reg sl))
-                (vr (if in-r (ra/LocSlot-idx sl) (EV-V0)))
-                (b0 (if in-r b (emit-load-slot b ctx sl vr)))
-                (b1 (ops/emit-hadd b0 (ir/TF32x4) (EV-V1) vr))
-                (b2 (enc/x-vmov-rsib b1 4 (ops/SCR-V0) (R-SLAB) (R-FR) 4 base))
-                (b3 (enc/x-vfp-rr b2 2 88 (EV-V1) (ops/SCR-V0) (EV-V1)))
-                (b4 (enc/x-vextractf128-rr b3 (EV-V0) vr 1))
-                (b5 (ops/emit-hadd b4 (ir/TF32x4) (EV-V0) (EV-V0)))
-                (b6 (enc/x-vfp-rr b5 2 88 (EV-V1) (EV-V1) (EV-V0))))
-           (enc/x-vmov-sibr b6 4 (R-SLAB) (R-FR) 4 base (EV-V1)))
-         nil))
-      (_ nil)))
-
   ;; Emit `SOut pt e` (writing stack output slot, or accumulating directly into `_adsp_io_out[pt][r15]` when `accum-io-out=t`).
   (def- emit-sout ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                    (nn (map str bool)) (wrote (list str)) (pt i64) (e ir/Expr)) -> enc/X64Buf
@@ -1536,7 +1463,9 @@
                           (lay/placed-offset pl)
                           (error "emit_x64_expr: missing _adsp_io_out")))
                 (base (fx+ io-off (fx* (fx* pt maxf) 4)))
-                (y-hit (if (StepCtxRec-ymm-mode ctx) (emit-sout-accum-ymm b ctx env base e) nil)))
+                (y-hit (if (StepCtxRec-ymm-mode ctx)
+                         (fold/emit-sout-accum-ymm b env (StepCtxRec-loc-base ctx) (StepCtxRec-slot-stride ctx) base e)
+                         nil)))
            (if (not (null y-hit)) y-hit
              (let* ((vr (direct-reg ctx env e))
                     (b1 (if (fx>= vr 0) b (eval-expr-to b ctx lp env nn wrote e (EV-V0) 0)))
@@ -1693,112 +1622,144 @@
             (emit-cache-iexprs b2 ctx lp1 env (cdr pairs) (map-put ixc k rg)))
           (cons b (cons lp ixc))))))
 
-  ;; Return `ctx` with `u32-vars`, `ib`, and `ixc` replaced (preserving all other fields).
+  ;; Return `ctx` with `u32-vars`, `ib`, `sum-idx`, `kregs`, and `ixc` replaced.
+  (def- stepctx-set-cse-idx ((ctx StepCtx) (u32 (map str bool)) (ib (map str (pair i64 i64)))
+                             (sidx (map str (list str))) (kregs (map str i64)) (ixc (map str i64))) -> StepCtx
+    (make-StepCtxRec (StepCtxRec-prog ctx) (StepCtxRec-eval-base ctx) (StepCtxRec-loc-base ctx) (StepCtxRec-out-base ctx)
+                     (StepCtxRec-in-wires ctx) (StepCtxRec-hist-off ctx) (StepCtxRec-hist-hw ctx) (StepCtxRec-hist-slot-reg ctx)
+                     (StepCtxRec-out-slot-base ctx) (StepCtxRec-reg-remap ctx) (StepCtxRec-out-slot-map ctx)
+                     (StepCtxRec-blk-rns ctx) (StepCtxRec-delay-idx-map ctx) (StepCtxRec-vconsts ctx) (StepCtxRec-pin-safe32 ctx)
+                     (StepCtxRec-delay-reg-map ctx) (StepCtxRec-accum-io-out ctx) u32 (StepCtxRec-init-nn ctx)
+                     (StepCtxRec-two-vars ctx) (StepCtxRec-ymm-mode ctx) (StepCtxRec-slot-stride ctx)
+                     (StepCtxRec-accum-v4s ctx) (StepCtxRec-use-r15 ctx) (StepCtxRec-kconst-i32 ctx) sidx
+                     (cons ib (cons kregs ixc))))
+
+  ;; Return `ctx` with `u32-vars`, `ib`, and `ixc` replaced (preserving `sum-idx`).
   (def- stepctx-set-cse ((ctx StepCtx) (u32 (map str bool)) (ib (map str (pair i64 i64)))
                          (kregs (map str i64)) (ixc (map str i64))) -> StepCtx
-    (ctx-upd ctx (StepCtxRec-vconsts ctx) (StepCtxRec-pin-safe32 ctx) (StepCtxRec-delay-reg-map ctx)
-             (StepCtxRec-accum-io-out ctx) u32 (StepCtxRec-init-nn ctx) (StepCtxRec-two-vars ctx)
-             (StepCtxRec-ymm-mode ctx) (StepCtxRec-slot-stride ctx) (StepCtxRec-accum-v4s ctx)
-             (StepCtxRec-use-r15 ctx) (cons ib (cons kregs ixc))))
+    (stepctx-set-cse-idx ctx u32 ib (StepCtxRec-sum-idx ctx) kregs ixc))
 
-  ;; Return `ctx` with initial `TI32` interval-bounds map `ib` installed.
+  ;; Return `ctx` with initial `TI32` interval-bounds map `ib` installed (resetting `sum-idx`).
   (def stepctx-with-ib ((ctx StepCtx) (ib (map str (pair i64 i64)))) -> StepCtx
-    (stepctx-set-cse ctx (StepCtxRec-u32-vars ctx) ib (ctx-kregs ctx) (ctx-ixc ctx)))
+    (stepctx-set-cse-idx ctx (StepCtxRec-u32-vars ctx) ib (map) (ctx-kregs ctx) (ctx-ixc ctx)))
 
   ;; Return `ctx` with hoisted `KConst` base-pointer register map `kregs` installed.
   (def stepctx-with-kregs ((ctx StepCtx) (kregs (map str i64))) -> StepCtx
     (stepctx-set-cse ctx (StepCtxRec-u32-vars ctx) (ctx-ib ctx) kregs (ctx-ixc ctx)))
 
-  ;; Drop all mutated variables in `ss` from `u32-vars`, `ib`, and `ixc` on `ctx`.
-  (def- ctx-drop-mutated ((ctx StepCtx) (ss (list ir/Stmt))) -> StepCtx
-    (let ((muts (ops/stmts-mutated-vars ss nil)))
-      (if (null muts) ctx
-        (let ((d (fold/drop-vars-from-cse muts (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-ixc ctx))))
-          (stepctx-set-cse ctx (car d) (car (cdr d)) (ctx-kregs ctx) (cdr (cdr d)))))))
+  ;; Fail-closed lookup of precomputed `BlockInfo` at pre-order block ID `bid`.
+  (def- get-bi ((bm (map i64 rc/BlockInfo)) (bid i64)) -> rc/BlockInfo
+    (or (map-get bm bid) (error (cat "emit_x64_expr: missing BlockInfo for bid " (str bid)))))
 
-  ;; Emit `SFor vn n body` with `n==1` fold, GEMV/dot4/YMM-copy fast paths, 256-bit YMM widening, GPR eviction, CSE & bottom-test.
+  ;; Drop `wm` from `ctx` strictly via `ldelta ∩ wm` without rescanning `body` or `ib`; returns `(ctx' . lk)`.
+  (def- ctx-drop-loop-wm ((ctx StepCtx) (ldelta (map str bool)) (wm (map str bool))) -> (pair StepCtx (map str bool))
+    (let ((d (fold/drop-loop-wm-idx wm ldelta (StepCtxRec-u32-vars ctx) (ctx-ib ctx)
+                                    (StepCtxRec-sum-idx ctx) (ctx-ixc ctx))))
+      (cons (stepctx-set-cse-idx ctx (car (car d)) (cdr (car d)) (car (car (cdr d)))
+                                 (ctx-kregs ctx) (cdr (car (cdr d))))
+            (cdr (cdr d)))))
+
+  ;; Emit `SFor vn n body` using precomputed `binfo = (bm . xm-bm)`, `gowners` (`O(1)` eviction), and `ldelta`.
   (def- emit-sfor ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
+                   (gowners (map i64 (pair str ra/LocSlot)))
                    (wrote (list str)) (pf (map i64 (list ra/LocSlot))) (splats (map str bool))
-                   (vn str) (n i64) (body (list ir/Stmt)))
+                   (vn str) (n i64) (body (list ir/Stmt))
+                   (bi rc/BlockInfo) (binfo (pair (map i64 rc/BlockInfo) (map i64 (map str i64))))
+                   (cur-bid i64) (ldelta (map str bool)))
       -> (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot) (pair (map str bool) (pair (list str) (map i64 (list ra/LocSlot)))))))
-    (if (and (fx= n 1) (not (ops/reserved-ib-name-p vn)) (not (ops/stmts-uses-xvar-p body vn)))
-      (let* ((ib1 (fold/ib-put-var (ctx-ib ctx) vn (cons 0 0)))
-             (ixc0 (fold/drop-rdi-ixc (ops/prune-ixc (map-keys (ctx-ixc ctx)) (ctx-ixc ctx) (ops/iexpr-var-tok vn) (map))))
-             (ctx1 (stepctx-for ctx vn ib1 (ctx-kregs ctx) ixc0))
-             (rb (emit-stmts-w b ctx1 lp (map-del env vn) (StepCtxRec-init-nn ctx) wrote body t splats)))
-        (cons (car rb) (cons (ra/lp-reset-to lp (car (cdr rb))) (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rb))) pf))))))
-      (if-some (bg (if (or (StepCtxRec-ymm-mode ctx) (fx> (len (StepCtxRec-reg-remap ctx)) 0))
-                     nil
-                     (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) (StepCtxRec-blk-rns ctx) env
-                       (StepCtxRec-loc-base ctx) (StepCtxRec-slot-stride ctx) (StepCtxRec-pin-safe32 ctx)
-                       (ra/lp-used-v-mask lp) vn n body
-                       (lambda ((bx enc/X64Buf) (ix ir/IExpr) (d i64)) -> enc/X64Buf
-                         (eval-iexpr-to bx ctx env ix d 0)))))
-        (cons bg (cons lp (cons env (cons (StepCtxRec-init-nn ctx) (cons wrote pf)))))
-        (let* ((w8 (if (and (not (StepCtxRec-ymm-mode ctx)) (not (StepCtxRec-pin-safe32 ctx))
-                            (fx>= (StepCtxRec-slot-stride ctx) 32)
-                            (fx= (len (StepCtxRec-reg-remap ctx)) 0) (fx>= n 4) (fx= (fxand n 1) 0))
-                     (if-some (wp (gemv/try-widen-sfor-vec8 vn n body env splats))
-                       (let* ((b1 (cdr wp))
-                              (pkv (car (ra/stmts-peak-regs b1)))
-                              (fv (ra/lp-free-vregs-cap lp (stepctx-vcap ctx))))
-                         (if (and (fx>= fv pkv) (fx<= (stmts-eval-depth b1 1) 12)) wp nil))
-                       nil)
-                     nil))
-               (use-w8 (not (null w8)))
-               (b-pre (if use-w8 (ops/emit-bcast-ymm-regs b (car w8)) b))
-               (n-eff (if use-w8 (fxshr n 1) n))
-               (body-eff (if use-w8 (cdr w8) body))
-               (ctx-eff (ctx-drop-mutated (if use-w8 (stepctx-with-ymm ctx t) ctx) body-eff))
-               (gc (stepctx-gcap ctx-eff))
-               (need-ev (fx- 2 (ra/lp-free-gregs-cap lp gc)))
-               (evs (if (fx> need-ev 0)
-                      (ops/filter-evict-regs
-                        (ra/find-evictable-gregs lp env (ra/stmts-free-vars body-eff (list vn)) vn 5)
-                        (ctx-kregs ctx-eff) (ctx-ixc ctx-eff) (StepCtxRec-delay-reg-map ctx-eff) need-ev nil)
-                      nil))
-               (evr (evict-gregs b-pre ctx-eff lp env evs nil))
-               (be0 (car evr)) (lpe (car (cdr evr))) (enve (car (cdr (cdr evr)))) (saved (cdr (cdr (cdr evr))))
-               (ap (ra/lp-alloc-caps lpe (ir/TI32) (stepctx-vcap ctx-eff) gc)) (sl (car ap)) (lp1 (cdr ap))
-               (ib1 (fold/ib-put-var (ctx-ib ctx-eff) vn (cons 0 (if (fx> n-eff 0) (fx- n-eff 1) 0))))
-               (ixc0 (fold/drop-rdi-ixc (ops/prune-ixc (map-keys (ctx-ixc ctx-eff)) (ctx-ixc ctx-eff) (ops/iexpr-var-tok vn) (map))))
-               (body-pg (ra/stmts-peak-gregs-no-xmasks body-eff (ra/find-xmm-mask-vars body-eff)))
-               (spare-g (if (and (fx> n-eff 1) (fx= (len (StepCtxRec-reg-remap ctx-eff)) 0))
-                          (fx- (ra/lp-free-gregs-cap lp1 gc) body-pg) 0))
-               (avail (map-put (StepCtxRec-u32-vars ctx-eff) vn t))
-               (kmap (if (fx> spare-g 0) (ops/build-reg-info (ir/kernel-regions (sc/program-kernel (StepCtxRec-prog ctx-eff))) (map)) (map)))
-               (cse-p (ops/collect-for-cse body-eff kmap ib1 avail (ctx-kregs ctx-eff) spare-g))
-               (hk (ops/emit-hoist-kconsts be0 lp1 gc (car cse-p) (ctx-kregs ctx-eff)))
-               (be1 (car hk)) (lp2 (car (cdr hk))) (kregs1 (cdr (cdr hk)))
-               (b0 (if (ra/LocSlot-is-reg sl)
-                     (enc/x-alu-rr be1 6 0 (ra/LocSlot-idx sl) (ra/LocSlot-idx sl))
-                     (emit-store-slot (enc/x-alu-rr be1 6 0 (ops/SCR-G0) (ops/SCR-G0)) ctx-eff sl (ops/SCR-G0))))
-               (lt-p (enc/buf-new-lbl b0)) (l-top (car lt-p)) (b1 (cdr lt-p))
-               (env1 (map-put enve vn sl))
-               (ctx-c0 (stepctx-for ctx-eff vn ib1 kregs1 ixc0))
-               (rb (if (fx> n-eff 0)
-                     (let* ((ci (emit-cache-iexprs (enc/buf-def-lbl b1 l-top) ctx-c0 lp2 env1 (cdr cse-p) ixc0))
-                            (b1c (car ci)) (lp3 (car (cdr ci))) (ixc1 (cdr (cdr ci))))
-                       (emit-stmts-w b1c (stepctx-for ctx-eff vn ib1 kregs1 ixc1) lp3 env1
-                                     (StepCtxRec-init-nn ctx-eff) wrote body-eff t splats))
-                     (cons b1 (cons lp2 (cons enve wrote)))))
-               (b4 (restore-gregs
-                     (if (fx> n-eff 0)
-                       (emit-loop-cmp-jl (emit-loop-inc (car rb) ctx-eff sl) ctx-eff sl n-eff l-top)
-                       (car rb))
-                     ctx-eff saved))
-               (lp-out (ra/lp-reset-to lp (car (cdr rb)))))
-          (cons b4 (cons lp-out (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rb))) pf)))))))))
+    (let* ((wm (rc/BlockInfo-wm bi)) (fv-m (rc/BlockInfo-fv bi))
+           (cp (ctx-drop-loop-wm ctx ldelta wm)) (ctx-post (car cp)))
+      (if (and (fx= n 1) (not (ops/reserved-ib-name-p vn)) (not (map-has fv-m vn)))
+        (let* ((ip1 (fold/ib-put-var-idx (ctx-ib ctx-post) (StepCtxRec-sum-idx ctx-post) vn (cons 0 0)))
+               (ixc0 (fold/drop-rdi-ixc (fold/prune-ixc-tag (ctx-ixc ctx-post) (ops/iexpr-var-tok vn))))
+               (ctx1 (stepctx-for ctx-post vn (car ip1) (cdr ip1) (ctx-kregs ctx-post) ixc0))
+               (rb (emit-stmts-blk b ctx1 lp (map-del env vn) gowners (StepCtxRec-init-nn ctx-post) wrote body t splats
+                                   binfo cur-bid (rc/BlockInfo-lu bi) (map-put (map) vn t))))
+          (cons (car rb) (cons (ra/lp-reset-to lp (car (cdr rb))) (cons env (cons (StepCtxRec-init-nn ctx) (cons (car (cdr (cdr (cdr rb)))) pf))))))
+        (if-some (bg (if (or (StepCtxRec-ymm-mode ctx) (fx> (len (StepCtxRec-reg-remap ctx)) 0))
+                       nil
+                       (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) (StepCtxRec-blk-rns ctx) env
+                         (StepCtxRec-loc-base ctx) (StepCtxRec-slot-stride ctx) (StepCtxRec-pin-safe32 ctx)
+                         (ra/lp-used-v-mask lp) vn n body
+                         (lambda ((bx enc/X64Buf) (ix ir/IExpr) (d i64)) -> enc/X64Buf
+                           (eval-iexpr-to bx ctx env ix d 0)))))
+          (cons bg (cons lp (cons env (cons (StepCtxRec-init-nn ctx) (cons wrote pf)))))
+          (let* ((w8 (if (and (not (StepCtxRec-ymm-mode ctx)) (not (StepCtxRec-pin-safe32 ctx))
+                              (fx>= (StepCtxRec-slot-stride ctx) 32)
+                              (fx= (len (StepCtxRec-reg-remap ctx)) 0) (fx>= n 4) (fx= (fxand n 1) 0))
+                       (if-some (wp (gemv/try-widen-sfor-vec8 vn n body env splats))
+                         (let* ((b1 (cdr wp))
+                                (pkv (car (ra/stmts-peak-regs b1)))
+                                (fv (ra/lp-free-vregs-cap lp (stepctx-vcap ctx))))
+                           (if (and (fx>= fv pkv) (fx<= (stmts-eval-depth b1 1) 12)) wp nil))
+                         nil)
+                       nil))
+                 (use-w8 (not (null w8)))
+                 (b-pre (if use-w8 (ops/emit-bcast-ymm-regs b (car w8)) b))
+                 (n-eff (if use-w8 (fxshr n 1) n))
+                 (body-eff (if use-w8 (cdr w8) body))
+                 (ctx-eff (if use-w8 (stepctx-with-ymm ctx-post t) ctx-post))
+                 (gc (stepctx-gcap ctx-eff))
+                 (need-ev (fx- 2 (ra/lp-free-gregs-cap lp gc)))
+                 (evs (if (fx> need-ev 0)
+                        (ops/filter-evict-regs
+                          (ra/find-evictable-gregs lp gowners fv-m vn 5)
+                          (ctx-kregs ctx-eff) (ctx-ixc ctx-eff) (StepCtxRec-delay-reg-map ctx-eff) need-ev nil)
+                        nil))
+                 (evr (evict-gregs b-pre ctx-eff lp env evs nil))
+                 (be0 (car evr)) (lpe (car (cdr evr))) (enve (car (cdr (cdr evr)))) (saved (cdr (cdr (cdr evr))))
+                 (ap (ra/lp-alloc-caps lpe (ir/TI32) (stepctx-vcap ctx-eff) gc)) (sl (car ap)) (lp1 (cdr ap))
+                 (ip1 (fold/ib-put-var-idx (ctx-ib ctx-eff) (StepCtxRec-sum-idx ctx-eff) vn
+                        (cons 0 (if (fx> n-eff 0) (fx- n-eff 1) 0))))
+                 (ib1 (car ip1)) (si1 (cdr ip1))
+                 (ixc0 (fold/drop-rdi-ixc (fold/prune-ixc-tag (ctx-ixc ctx-eff) (ops/iexpr-var-tok vn))))
+                 (spare-g (if (and (fx> n-eff 1) (fx= (len (StepCtxRec-reg-remap ctx-eff)) 0))
+                            (fx- (ra/lp-free-gregs-cap lp1 gc)
+                                 (if use-w8 (ra/stmts-peak-gregs-no-xmasks body-eff (ra/find-xmm-mask-vars body-eff))
+                                   (rc/BlockInfo-pk-g bi)))
+                            0))
+                 (avail (map-put (StepCtxRec-u32-vars ctx-eff) vn t))
+                 (kmap (if (fx> spare-g 0) (ops/build-reg-info (ir/kernel-regions (sc/program-kernel (StepCtxRec-prog ctx-eff))) (map)) (map)))
+                 (cse-p (if (fx> spare-g 0) (ops/collect-for-cse body-eff kmap ib1 avail (ctx-kregs ctx-eff) spare-g) (cons nil nil)))
+                 (hk (ops/emit-hoist-kconsts be0 lp1 gc (car cse-p) (ctx-kregs ctx-eff)))
+                 (be1 (car hk)) (lp2 (car (cdr hk))) (kregs1 (cdr (cdr hk)))
+                 (b0 (if (ra/LocSlot-is-reg sl)
+                       (enc/x-alu-rr be1 6 0 (ra/LocSlot-idx sl) (ra/LocSlot-idx sl))
+                       (emit-store-slot (enc/x-alu-rr be1 6 0 (ops/SCR-G0) (ops/SCR-G0)) ctx-eff sl (ops/SCR-G0))))
+                 (lt-p (enc/buf-new-lbl b0)) (l-top (car lt-p)) (b1 (cdr lt-p))
+                 (env1 (map-put enve vn sl))
+                 (go1 (ra/gowners-bind gowners vn sl))
+                 (ctx-c0 (stepctx-for ctx-eff vn ib1 si1 kregs1 ixc0))
+                 (rb (if (fx> n-eff 0)
+                       (let* ((ci (emit-cache-iexprs (enc/buf-def-lbl b1 l-top) ctx-c0 lp2 env1 (cdr cse-p) ixc0))
+                              (b1c (car ci)) (lp3 (car (cdr ci))) (ixc1 (cdr (cdr ci)))
+                              (ctx-b (stepctx-for ctx-eff vn ib1 si1 kregs1 ixc1)))
+                         (if use-w8
+                           (emit-stmts-w b1c ctx-b lp3 env1 (StepCtxRec-init-nn ctx-eff) wrote body-eff t splats)
+                           (let ((r0 (emit-stmts-blk b1c ctx-b lp3 env1 go1 (StepCtxRec-init-nn ctx-eff) wrote body-eff t splats
+                                                     binfo cur-bid (rc/BlockInfo-lu bi) (map-put (map) vn t))))
+                             (cons (car r0) (cons (car (cdr r0)) (cons (car (cdr (cdr r0))) (car (cdr (cdr (cdr r0))))))))))
+                       (cons b1 (cons lp2 (cons enve wrote)))))
+                 (b4 (restore-gregs
+                       (if (fx> n-eff 0) (emit-loop-cmp-jl (emit-loop-inc (car rb) ctx-eff sl) ctx-eff sl n-eff l-top) (car rb))
+                       ctx-eff saved))
+                 (lp-out (ra/lp-reset-to lp (car (cdr rb)))))
+            (cons b4 (cons lp-out (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rb))) pf))))))))))
 
-  ;; Emit statement list `ss` with dead-local recycling, XMM-mask residency, copy-alias elimination & dest-coalescing.
+  ;; Emit statement list `ss` with precomputed `binfo = (bm . xm-bm)`, `gowners`, `ldelta`, `undos`, and `killed`.
   (def- emit-stmts-loop ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
+                         (gowners (map i64 (pair str ra/LocSlot)))
                          (nn (map str bool)) (wrote (list str)) (ss (list ir/Stmt)) (idx i64)
                          (recycle bool) (vcap i64) (gcap i64) (lu-map (map i64 i64))
-                         (pf (map i64 (list ra/LocSlot))) (xmasks (map str i64)) (splats (map str bool))) -> (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot) (list str))))
+                         (pf (map i64 (list ra/LocSlot))) (xmasks (map str i64)) (splats (map str bool))
+                         (binfo (pair (map i64 rc/BlockInfo) (map i64 (map str i64)))) (bid i64)
+                         (ldelta (map str bool)) (undos (list fold/X64SLetUndo)) (killed (map str bool))) -> (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot) (pair (list str) fold/X64BlkState))))
     (if (null ss)
-      (cons b (cons lp (cons env wrote)))
+      (cons b (cons lp (cons env (cons wrote (fold/rollback-x64-slets undos (StepCtxRec-u32-vars ctx) (ctx-ib ctx)
+                                                                      (StepCtxRec-sum-idx ctx) ldelta killed)))))
       (let* ((st (car ss))
              (rest (cdr ss))
+             (bm (car binfo))
              (splats-next
                (match st
                  ((ir/SLet nm ty e)
@@ -1809,7 +1770,8 @@
                  (_ splats)))
              (step-r
                (match st
-                 ((ir/SLet nm ty e) (emit-slet b ctx lp env nn wrote rest idx recycle vcap gcap lu-map pf xmasks nm ty e))
+                 ((ir/SLet nm ty e)
+                  (cons (emit-slet b ctx lp env nn wrote rest idx recycle vcap gcap lu-map pf xmasks nm ty e) nil))
                  ((ir/SSet nm e)
                    (let* ((sl (or (map-get env nm) (error (cat "emit_x64_expr: SSet unbound " nm))))
                           (nop-copy
@@ -1846,40 +1808,47 @@
                                 ((ra/LocSlot-is-reg sl) (eval-expr-to b ctx lp env nn wrote e (ra/LocSlot-idx sl) 0))
                                 (t (emit-store-slot (eval-expr-to b ctx lp env nn wrote e t0 0) ctx sl t0))))
                           (nn1 (ops/nn-update-var nn nm e)))
-                     (cons b2 (cons lp (cons env (cons nn1 (cons wrote pf)))))))
+                     (cons (cons b2 (cons lp (cons env (cons nn1 (cons wrote pf))))) nil)))
                  ((ir/SStore ty rn ix v)
-                  (cons (emit-sstore b ctx lp env nn wrote ty rn ix v) (cons lp (cons env (cons nn (cons wrote pf))))))
+                  (cons (cons (emit-sstore b ctx lp env nn wrote ty rn ix v) (cons lp (cons env (cons nn (cons wrote pf))))) nil))
                  ((ir/SIf c th el)
                   (let* ((le-p (enc/buf-new-lbl b)) (l-el (car le-p)) (b1 (cdr le-p))
                          (ln-p (enc/buf-new-lbl b1)) (l-end (car ln-p)) (b2 (cdr ln-p))
                          (b3 (emit-branch-if-false b2 ctx lp env nn wrote c l-el))
                          (ctx-if (stepctx-set-cse ctx (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-kregs ctx) (fold/drop-rdi-ixc (ctx-ixc ctx))))
-                         (rt (emit-stmts-w b3 ctx-if lp env nn wrote th t splats))
+                         (bi-th (get-bi bm bid)) (el-bid (rc/BlockInfo-next-bid bi-th)) (bi-el (get-bi bm el-bid))
+                         (rt (emit-stmts-blk b3 ctx-if lp env gowners nn wrote th t splats binfo bid (rc/BlockInfo-lu bi-th) ldelta))
                          (lp-t (ra/lp-reset-to lp (car (cdr rt))))
                          (b4 (enc/buf-def-lbl (enc/x-jmp (car rt) l-end) l-el))
-                         (re (emit-stmts-w b4 ctx-if lp-t env nn wrote el t splats))
+                         (re (emit-stmts-blk b4 ctx-if lp-t env gowners nn wrote el t splats binfo el-bid (rc/BlockInfo-lu bi-el) ldelta))
                          (lp-e (ra/lp-reset-to lp (car (cdr re))))
-                         (b5 (enc/buf-def-lbl (car re) l-end)))
-                    (cons b5 (cons lp-e (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rt))) pf)))))))
-                 ((ir/SFor vn n body) (emit-sfor b ctx lp env wrote pf splats vn n body))
+                         (b5 (enc/buf-def-lbl (car re) l-end))
+                         (jr (fold/join-x64-if-facts (cdr (cdr (cdr (cdr rt)))) (cdr (cdr (cdr (cdr re))))
+                                                     (ctx-ixc ctx-if) (rc/BlockInfo-wm bi-th) (rc/BlockInfo-wm bi-el))))
+                    (cons (cons b5 (cons lp-e (cons env (cons (StepCtxRec-init-nn ctx) (cons (car (cdr (cdr (cdr rt)))) pf))))) jr)))
+                 ((ir/SFor vn n body)
+                  (cons (emit-sfor b ctx lp env gowners wrote pf splats vn n body (get-bi bm bid) binfo bid ldelta) nil))
                  ((ir/SLoopExit vn n test body)
-                  (let* ((ctx-lx (ctx-drop-mutated ctx body))
+                  (let* ((bi (get-bi bm bid)) (wm (rc/BlockInfo-wm bi))
+                         (ctx-lx (car (ctx-drop-loop-wm ctx ldelta wm)))
                          (gc (stepctx-gcap ctx-lx))
                          (need-ev (fx- 2 (ra/lp-free-gregs-cap lp gc)))
                          (evs (if (fx> need-ev 0)
                                 (ops/filter-evict-regs
-                                  (ra/find-evictable-gregs lp env (ra/stmts-free-vars (list (ir/SLoopExit vn n test body)) nil) vn 5)
+                                  (ra/find-evictable-gregs lp gowners (rc/expr-fvs test (rc/BlockInfo-fv bi)) vn 5)
                                   (ctx-kregs ctx-lx) (ctx-ixc ctx-lx) (StepCtxRec-delay-reg-map ctx-lx) need-ev nil)
                                 nil))
                          (evr (evict-gregs b ctx-lx lp env evs nil))
                          (be0 (car evr)) (lpe (car (cdr evr))) (enve (car (cdr (cdr evr)))) (saved (cdr (cdr (cdr evr))))
                          (ap (ra/lp-alloc-caps lpe (ir/TI32) (stepctx-vcap ctx-lx) gc)) (sl (car ap)) (lp1 (cdr ap))
                          (env1 (map-put enve vn sl))
-                         (ib-pre (fold/ib-put-var (ctx-ib ctx-lx) vn (cons 0 (if (fx> n 0) (fx- n 1) 0))))
-                         (ib1 (fold/loop-exit-ib (ctx-ib ctx-lx) vn n test body))
-                         (ixc0 (fold/drop-rdi-ixc (ops/prune-ixc (map-keys (ctx-ixc ctx-lx)) (ctx-ixc ctx-lx) (ops/iexpr-var-tok vn) (map))))
-                         (ctx-t (stepctx-for ctx-lx vn ib-pre (ctx-kregs ctx-lx) ixc0))
-                         (ctx-b (stepctx-for ctx-lx vn ib1 (ctx-kregs ctx-lx) ixc0))
+                         (go1 (ra/gowners-bind gowners vn sl))
+                         (ip-pre (fold/ib-put-var-idx (ctx-ib ctx-lx) (StepCtxRec-sum-idx ctx-lx) vn
+                                   (cons 0 (if (fx> n 0) (fx- n 1) 0))))
+                         (ip1 (fold/loop-exit-ib-idx (ctx-ib ctx-lx) (StepCtxRec-sum-idx ctx-lx) vn n test wm))
+                         (ixc0 (fold/drop-rdi-ixc (fold/prune-ixc-tag (ctx-ixc ctx-lx) (ops/iexpr-var-tok vn))))
+                         (ctx-t (stepctx-for ctx-lx vn (car ip-pre) (cdr ip-pre) (ctx-kregs ctx-lx) ixc0))
+                         (ctx-b (stepctx-for ctx-lx vn (car ip1) (cdr ip1) (ctx-kregs ctx-lx) ixc0))
                          (b0 (if (ra/LocSlot-is-reg sl)
                                (enc/x-alu-rr be0 6 0 (ra/LocSlot-idx sl) (ra/LocSlot-idx sl))
                                (emit-store-slot (enc/x-alu-rr be0 6 0 (ops/SCR-G0) (ops/SCR-G0)) ctx-lx sl (ops/SCR-G0))))
@@ -1887,62 +1856,107 @@
                          (le-p (enc/buf-new-lbl b1)) (l-end (car le-p)) (b2 (cdr le-p))
                          (b3 (emit-loop-cmp (enc/buf-def-lbl b2 l-top) ctx-lx sl n l-end))
                          (b5 (emit-branch-cond b3 ctx-t lp1 env1 (StepCtxRec-init-nn ctx-lx) wrote test l-end nil))
-                         (rb (emit-stmts-w b5 ctx-b lp1 env1 (StepCtxRec-init-nn ctx-lx) wrote body t splats))
+                         (rb (emit-stmts-blk b5 ctx-b lp1 env1 go1 (StepCtxRec-init-nn ctx-lx) wrote body t splats
+                                             binfo bid (rc/BlockInfo-lu bi) (map-put (map) vn t)))
                          (b6 (restore-gregs (enc/buf-def-lbl (enc/x-jmp (emit-loop-inc (car rb) ctx-lx sl) l-top) l-end) ctx-lx saved))
                          (lp-out (ra/lp-reset-to lp (car (cdr rb)))))
-                    (cons b6 (cons lp-out (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rb))) pf)))))))
+                    (cons (cons b6 (cons lp-out (cons env (cons (StepCtxRec-init-nn ctx) (cons (car (cdr (cdr (cdr rb)))) pf))))) nil)))
                  ((ir/SOut pt e)
-                  (cons (emit-sout b ctx lp env nn wrote pt e) (cons lp (cons env (cons nn (cons wrote pf))))))
+                  (cons (cons (emit-sout b ctx lp env nn wrote pt e) (cons lp (cons env (cons nn (cons wrote pf))))) nil))
                  ((ir/SDelayWrite ln v)
                   (let ((dr (emit-sdelay-write b ctx lp env nn wrote ln v)))
-                    (cons (car dr) (cons lp (cons env (cons nn (cons (cdr dr) pf)))))))))
-             (b-next (car step-r))
-             (lp-next (car (cdr step-r)))
-             (env-next (car (cdr (cdr step-r))))
-             (nn-next (car (cdr (cdr (cdr step-r)))))
-             (w-next (car (cdr (cdr (cdr (cdr step-r))))))
-             (pf-next (cdr (cdr (cdr (cdr (cdr step-r))))))
+                    (cons (cons (car dr) (cons lp (cons env (cons nn (cons (cdr dr) pf))))) nil)))))
+             (sr (car step-r))
+             (if-jr (cdr step-r))
+             (b-next (car sr))
+             (lp-next (car (cdr sr)))
+             (env-next (car (cdr (cdr sr))))
+             (nn-next (car (cdr (cdr (cdr sr)))))
+             (w-next (car (cdr (cdr (cdr (cdr sr))))))
+             (pf-next (cdr (cdr (cdr (cdr (cdr sr))))))
+             (go-next
+               (match st
+                 ((ir/SLet nm _ _)
+                   (if-some (sl (map-get env-next nm))
+                     (ra/gowners-bind gowners nm sl)
+                     gowners))
+                 (_ gowners)))
              (lp-freed (free-at lp-next pf-next idx recycle))
              (ixc-post (fold/update-rdi-ixc (StepCtxRec-prog ctx) (StepCtxRec-reg-remap ctx) env
                                             (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-ixc ctx)
                                             (StepCtxRec-ymm-mode ctx) st))
-             (ctx-post (stepctx-set-cse ctx (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-kregs ctx) ixc-post))
-             (ctx-next
-               (match st
-                 ((ir/SLet nm ty e)
-                   (let* ((bd (if (equal ty (ir/TI32))
-                                (or (ops/expr-i32-bounds (ctx-ib ctx) e)
-                                    (fold/lookup-kconst-i32-bounds (StepCtxRec-kconst-i32 ctx) e))
-                                nil))
-                          (fb (if (equal ty (ir/TF32)) (fold/expr-f32-i32-bounds nn e) nil))
-                          (nn-u32 (and (not (null bd)) (fx>= (car bd) 0)))
-                          (u32n (if nn-u32 (map-put (StepCtxRec-u32-vars ctx) nm t)
-                                  (map-del (StepCtxRec-u32-vars ctx) nm)))
-                          (ib-p (if (ops/reserved-ib-name-p nm) (ctx-ib ctx) (fold/ib-prune-sums-for (ctx-ib ctx) nm)))
-                          (ib0
-                            (cond
-                              ((ops/reserved-ib-name-p nm) ib-p)
-                              ((not (null bd)) (map-put ib-p nm bd))
-                              (t (map-del ib-p nm))))
-                          (ibn
-                            (cond
-                              ((ops/reserved-ib-name-p nm) ib0)
-                              ((not (null fb))
-                               (map-put ib0 (cat "__fb_" nm) fb))
-                              (t (map-del ib0 (cat "__fb_" nm))))))
-                     (stepctx-set-cse ctx u32n ibn (ctx-kregs ctx)
-                                      (ops/prune-ixc (map-keys ixc-post) ixc-post (ops/iexpr-var-tok nm) (map)))))
-                 (_ (ctx-drop-mutated ctx-post (list st))))))
-        (emit-stmts-loop b-next ctx-next lp-freed env-next nn-next w-next rest (fx+ idx 1) recycle vcap gcap lu-map pf-next xmasks splats-next))))
+             (next-p (advance-x64-post ctx ixc-post nn st bm bid ldelta undos killed if-jr))
+             (ctx-n (car next-p))
+             (bid-n (car (cdr next-p)))
+             (ld-n (car (cdr (cdr next-p))))
+             (un-n (car (cdr (cdr (cdr next-p)))))
+             (kl-n (cdr (cdr (cdr (cdr next-p))))))
+        (emit-stmts-loop b-next ctx-n lp-freed env-next go-next nn-next w-next rest (fx+ idx 1) recycle vcap gcap lu-map
+                         pf-next xmasks splats-next binfo bid-n ld-n un-n kl-n))))
 
-  ;; Internal statement-list emitter carrying `wrote` delay lines, `nn` non-NaN set, and `splats` uniform-splat set.
+  ;; Advance `(ctx, bid, ldelta, undos, killed)` after lowering `st` (strict O(N log^2 N) small-to-large `SIf` joins).
+  (def- advance-x64-post ((ctx StepCtx) (ixc-post (map str i64)) (nn (map str bool)) (st ir/Stmt)
+                          (bm (map i64 rc/BlockInfo)) (bid i64) (ldelta (map str bool))
+                          (undos (list fold/X64SLetUndo)) (killed (map str bool))
+                          (if-jr (? (pair fold/X64BlkState (map str i64)))))
+      -> (pair StepCtx (pair i64 (pair (map str bool) (pair (list fold/X64SLetUndo) (map str bool)))))
+    (let ((ctx-post (stepctx-set-cse ctx (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (ctx-kregs ctx) ixc-post)))
+      (match st
+        ((ir/SLet nm ty e)
+         (let* ((u1 (cons (fold/record-x64-undo nm (StepCtxRec-u32-vars ctx) (ctx-ib ctx) ldelta killed) undos))
+                (r (fold/advance-slet-cse (StepCtxRec-u32-vars ctx) (ctx-ib ctx) (StepCtxRec-sum-idx ctx) ixc-post
+                                          ldelta (StepCtxRec-kconst-i32 ctx) nn nm ty e)))
+           (cons (stepctx-set-cse-idx ctx (car (car r)) (cdr (car r)) (car (car (cdr r)))
+                                      (ctx-kregs ctx) (cdr (car (cdr r))))
+                 (cons bid (cons (cdr (cdr r)) (cons u1 killed))))))
+        ((ir/SSet nm _)
+         (let* ((d (fold/drop-one-var-idx nm (StepCtxRec-u32-vars ctx-post) (ctx-ib ctx-post)
+                                          (StepCtxRec-sum-idx ctx-post) ixc-post))
+                (k1 (if (map-has ldelta nm) (map-put killed nm t) killed)))
+           (cons (stepctx-set-cse-idx ctx-post (car (car d)) (cdr (car d)) (car (cdr d))
+                                      (ctx-kregs ctx-post) (cdr (cdr d)))
+                 (cons bid (cons (map-del ldelta nm) (cons undos k1))))))
+        ((ir/SIf _ _ _)
+         (let* ((bi-th (get-bi bm bid)) (bi-el (get-bi bm (rc/BlockInfo-next-bid bi-th)))
+                (jr (or if-jr (error "emit_x64_expr: missing SIf join state")))
+                (stj (car jr))
+                (ctx-j (stepctx-set-cse-idx ctx (fold/X64BlkState-u32 stj) (fold/X64BlkState-ib stj)
+                                            (fold/X64BlkState-sidx stj) (ctx-kregs ctx) (cdr jr))))
+           (cons ctx-j (cons (rc/BlockInfo-next-bid bi-el)
+                             (cons (fold/X64BlkState-ldelta stj)
+                                   (cons undos (rc/map-union-s2l killed (fold/X64BlkState-killed stj))))))))
+        ((ir/SFor _ _ _)
+         (let* ((bi (get-bi bm bid)) (r (ctx-drop-loop-wm ctx-post ldelta (rc/BlockInfo-wm bi))))
+           (cons (car r) (cons (rc/BlockInfo-next-bid bi)
+                               (cons (rc/del-bool-keys ldelta (cdr r))
+                                     (cons undos (rc/map-union-s2l killed (cdr r))))))))
+        ((ir/SLoopExit _ _ _ _)
+         (let* ((bi (get-bi bm bid)) (r (ctx-drop-loop-wm ctx-post ldelta (rc/BlockInfo-wm bi))))
+           (cons (car r) (cons (rc/BlockInfo-next-bid bi)
+                               (cons (rc/del-bool-keys ldelta (cdr r))
+                                     (cons undos (rc/map-union-s2l killed (cdr r))))))))
+        (_ (cons ctx-post (cons bid (cons ldelta (cons undos killed))))))))
+
+  ;; Internal nested-block emitter reusing precomputed `binfo = (bm . xm-bm)`, `gowners`, `lu-map`, and `ldelta` (zero rescan).
+  (def- emit-stmts-blk ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
+                        (gowners (map i64 (pair str ra/LocSlot)))
+                        (nn (map str bool)) (wrote (list str)) (ss (list ir/Stmt)) (recycle bool) (splats (map str bool))
+                        (binfo (pair (map i64 rc/BlockInfo) (map i64 (map str i64)))) (cur-bid i64)
+                        (lu (map i64 i64)) (ldelta (map str bool)))
+      -> (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot) (pair (list str) fold/X64BlkState))))
+    (emit-stmts-loop b ctx lp env gowners nn wrote ss 0 recycle (stepctx-vcap ctx) (stepctx-gcap ctx)
+                     (if recycle lu (map)) (map) (if recycle (or (map-get (cdr binfo) cur-bid) (map)) (map))
+                     splats binfo (fx+ cur-bid 1) ldelta nil (map)))
+
+  ;; Internal top-level statement-list emitter (computes `BlockInfo` + XMM masks once in O(N log^2 N)).
   (def- emit-stmts-w ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                       (nn (map str bool)) (wrote (list str)) (ss (list ir/Stmt)) (recycle bool) (splats (map str bool)))
       -> (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot) (list str))))
-    (let ((lu (if recycle (ra/compute-last-use ss) (map)))
-          (xm (if recycle (ra/find-xmm-mask-vars ss) (map)))
-          (vc (stepctx-vcap ctx)))
-      (emit-stmts-loop b ctx lp env nn wrote ss 0 recycle vc (stepctx-gcap ctx) lu (map) xm splats)))
+    (let* ((bm (rc/precompute-block-info ss)) (b0 (get-bi bm 0))
+           (binfo (cons bm (if recycle (ra/precompute-xmm-masks ss) (map))))
+           (r (emit-stmts-blk b ctx lp env (ra/gowners-from-env env) nn wrote ss recycle splats binfo 0 (rc/BlockInfo-lu b0)
+                              (fold/ctx-tracked-keys (StepCtxRec-u32-vars ctx) (ctx-ib ctx)))))
+      (cons (car r) (cons (car (cdr r)) (cons (car (cdr (cdr r))) (car (cdr (cdr (cdr r)))))))))
 
   ;; Emit hoisted statement list `hs` with existing `env` consumed by `body-ss` and XMM register cap `vcap`.
   (def emit-hoist-stmts-env ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
@@ -1950,9 +1964,11 @@
       -> (pair enc/X64Buf (pair ra/LocPool (map str ra/LocSlot)))
     (if (null hs) (cons b (cons lp env))
       (let* ((lu (ra/compute-last-use-ext hs body-ss))
-             (bpg (ra/stmts-peak-gregs-no-xmasks body-ss (ra/find-xmm-mask-vars body-ss)))
+             (binfo (cons (rc/precompute-block-info hs) (ra/precompute-xmm-masks hs)))
+             (bpg (ra/stmts-peak-gregs-no-xmasks body-ss (or (map-get (ra/precompute-xmm-masks body-ss) 0) (map))))
              (gcap (if (fx>= bpg 4) 0 (fx- 4 bpg)))
-             (r (emit-stmts-loop b ctx lp env (StepCtxRec-init-nn ctx) nil hs 0 t vcap gcap lu (map) (map) (map))))
+             (r (emit-stmts-loop b ctx lp env (ra/gowners-from-env env) (StepCtxRec-init-nn ctx) nil hs 0 t vcap gcap lu
+                                 (map) (map) (map) binfo 1 (fold/ctx-tracked-keys (StepCtxRec-u32-vars ctx) (ctx-ib ctx)) nil (map))))
         (cons (car r) (cons (car (cdr r)) (car (cdr (cdr r))))))))
 
   ;; Emit hoisted statement list `hs` consumed by `body-ss` with explicit XMM register cap `vcap`.

@@ -17,15 +17,17 @@ build/alien-run --lib-dir lib bench/audio_rt/probe/run_probe.aln --iters 10000
 
 ## Observed Re-Measurements (x86-64 Linux, 3 runs, `1,000,000` calls of 128 frames)
 
-- **`arg_f64` (`gain_arg.aln`):**
+Historical baseline measurements recorded when `docs/ALIEN-AUDIO-DSP-DESIGN.md` section 3.2 was authored (prior to leaf C-ABI unboxed `f64` trampoline optimizations on `main`; current `build/alien --lib` compiles both variants with `trampoline_rt_ffi_box_f64=no` and `trampoline_syscall=no`, verified by `tests/audio_rt/linux_rt_test.aln`, while first-call thread attach and GC/nursery boundaries still remain outside real-time audio callback guarantees):
+
+- **`arg_f64` (`gain_arg.aln`, historical pre-leaf-C-ABI baseline):**
   - **First call (us / minflt):** 34.1-76.3 / 11
   - **Steady per call (ns):** 136.5-173.7
   - **Steady minflt:** 1,024 (4 MiB nursery)
-  - **Trampoline (`box_f64` / `syscall`):** yes / yes
-- **`const_gain` (`gain_const.aln`):**
+  - **Historical trampoline (`box_f64` / `syscall`):** yes / yes (current `main`: no / no)
+- **`const_gain` (`gain_const.aln`, historical pre-leaf-C-ABI baseline):**
   - **First call (us / minflt):** 38.0-65.8 / 10
   - **Steady per call (ns):** 134.4-139.4
   - **Steady minflt:** 0
-  - **Trampoline (`box_f64` / `syscall`):** no / yes
+  - **Historical trampoline (`box_f64` / `syscall`):** no / yes (current `main`: no / no)
 
 These figures are development-host measurements explaining the motivation for the standalone `audio_rt` ADSP IR pipeline; they are not real-time audio headline benchmarks.

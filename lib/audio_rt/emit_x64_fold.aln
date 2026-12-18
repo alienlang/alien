@@ -3,8 +3,13 @@
 ;;; Pure (--caps none --strict-types).
 (module audio_rt.emit_x64_fold
   (export
-    drop-rdi-ixc update-rdi-ixc expr-rdi-clean-p
-    ib-prune-sums-for ib-put-var loop-exit-ib drop-vars-from-cse
+    drop-rdi-ixc update-rdi-ixc expr-rdi-clean-p prune-ixc-tag
+    ib-prune-sums-for loop-exit-ib
+    ib-prune-sums-idx ib-put-var-idx loop-exit-ib-idx drop-var-map-idx drop-one-var-idx
+    drop-loop-wm-idx ctx-tracked-keys advance-slet-cse emit-sout-accum-ymm
+    X64SLetUndo record-x64-undo X64BlkState make-x64blkstate x64blkstate-u32 x64blkstate-ib
+    x64blkstate-sidx x64blkstate-ldelta x64blkstate-killed rollback-x64-slets join-x64-if-facts
+    load-slot-raw store-slot-raw
     expr-f32-i32-bounds build-kconst-i32-map lookup-kconst-i32-bounds emit-clamp-gpr-bd try-emit-pack4-shuf
     scaled-u32-ivar resolve-sib-fast mem-src-of commutable-mem-p t0-safe-rhs-p)
 
@@ -15,17 +20,24 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_regalloc :as ra)
+  (import audio_rt.regalloc_common :as rc)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.emit_common :as ec)
   (import audio_rt.emit_x64_ops :as ops)
 
-  ;; Remove all entries mapped to scratch `RDI` (`7`) from `ixc`.
-  (def- drop-rdi-loop ((ks (list str)) (ixc (map str i64)) (acc (map str i64))) -> (map str i64)
-    (if (null ks) acc
-      (let* ((k (car ks)) (r (or (map-get ixc k) -1)))
-        (drop-rdi-loop (cdr ks) ixc (if (or (fx< r 0) (fx= r (enc/RDI))) acc (map-put acc k r))))))
-
-  ;; Return `ixc` with any `RDI` (`7`) scratch-cache entry removed.
+  ;; Return `ixc` with any `RDI` (`7`) scratch-cache entry removed via unordered `map-fold` (O(|ixc|), zero sort).
   (def drop-rdi-ixc ((ixc (map str i64))) -> (map str i64)
-    (drop-rdi-loop (map-keys ixc) ixc (map)))
+    (if (fx= (len ixc) 0) ixc
+      (map-fold (lambda ((acc (map str i64)) (k str) (r i64)) -> (map str i64)
+                  (if (or (fx< r 0) (fx= r (enc/RDI))) acc (map-put acc k r)))
+                (map) ixc)))
+
+  ;; Drop all `ixc` entries mentioning `tag` via unordered `map-fold` (`O(|ixc|)`, zero sort).
+  (def prune-ixc-tag ((ixc (map str i64)) (tag str)) -> (map str i64)
+    (if (fx= (len ixc) 0) ixc
+      (map-fold (lambda ((acc (map str i64)) (k str) (r i64)) -> (map str i64)
+                  (if (fx>= (string-find k tag 0) 0) acc (map-put acc k r)))
+                (map) ixc)))
 
   ;; True when `ty` lives in an XMM/YMM register (so its destination never clobbers `RDI`).
   (def- fp-vreg-ty-p ((ty ir/Ty)) -> bool
@@ -73,7 +85,8 @@
       ((ir/XSelect ty m a b)
        (if (not (fp-vec-ty-p ty)) nil
          (let ((is-dn (match m
-                        ((ir/XFCmp (ir/FEq) mty x1 x2) (and (equal mty ty) (equal x1 x2) (equal x1 a)))
+                        ((ir/XFCmp (ir/FEq) mty x1 x2)
+                         (and (equal mty ty) (opt/expr-bit-eq-p x1 x2) (opt/expr-bit-eq-p x1 a)))
                         (_ nil))))
            (if (and is-dn (expr-rdi-clean-p env b)) (expr-single-fp-load env a) nil))))
       (_ nil)))
@@ -164,21 +177,12 @@
                 nil)))
           nil))))
 
-  ;; Remove every `"__sum_*"` entry from `ib` that mentions variable `nm`.
-  (def- prune-sums-loop ((ks (list str)) (ib (map str (pair i64 i64))) (nm str))
-      -> (map str (pair i64 i64))
-    (if (null ks) ib
-      (let ((k (car ks)))
-        (prune-sums-loop (cdr ks) (if (sum-key-mentions-p k nm) (map-del ib k) ib) nm))))
-
-  ;; Drop every `"__sum_*"` sum-bound entry in `ib` that references variable `nm`.
+  ;; Drop every `"__sum_*"` sum-bound entry in `ib` that references variable `nm` via unordered `map-fold` (O(|ib|)).
   (def ib-prune-sums-for ((ib (map str (pair i64 i64))) (nm str)) -> (map str (pair i64 i64))
-    (prune-sums-loop (map-keys ib) ib nm))
-
-  ;; Bind user variable `nm -> bd` in `ib` (pruning stale `"__sum_*"` and `"__fb_*"` entries for `nm`), ignoring reserved `"__"` names.
-  (def ib-put-var ((ib (map str (pair i64 i64))) (nm str) (bd (pair i64 i64))) -> (map str (pair i64 i64))
-    (if (ops/reserved-ib-name-p nm) ib
-      (map-put (map-del (ib-prune-sums-for ib nm) (cat "__fb_" nm)) nm bd)))
+    (if (fx= (len ib) 0) ib
+      (map-fold (lambda ((acc (map str (pair i64 i64))) (k str) (v (pair i64 i64))) -> (map str (pair i64 i64))
+                  (if (sum-key-mentions-p k nm) acc (map-put acc k v)))
+                (map) ib)))
 
   ;; Extract variable name from `XVar nm` or `XIdx (IVar nm)`, or `nil`.
   (def- match-i32-var ((e ir/Expr)) -> (? str)
@@ -194,18 +198,45 @@
         nil)
       nil))
 
-  ;; Derive `vn + kv` sum bound `[0, hi]` from negated `SLoopExit` exit test when `kv >= 0`, unmutated, and overflow-free.
-  (def loop-exit-ib ((ib (map str (pair i64 i64))) (vn str) (n i64) (test ir/Expr)
-                     (body (list ir/Stmt))) -> (map str (pair i64 i64))
+  ;; Delete every key in `ks` from `ib` (`O(|ks|)`).
+  (def- del-ib-keys ((ib (map str (pair i64 i64))) (ks (list str))) -> (map str (pair i64 i64))
+    (if (null ks) ib (del-ib-keys (map-del ib (car ks)) (cdr ks))))
+
+  ;; Drop all `"__sum_*"` entries mentioning `nm` via reverse index `sidx` (`O(1)` when `nm` has no sum bounds).
+  (def ib-prune-sums-idx ((ib (map str (pair i64 i64))) (sidx (map str (list str))) (nm str))
+      -> (pair (map str (pair i64 i64)) (map str (list str)))
+    (if-some (ks (map-get sidx nm))
+      (cons (del-ib-keys ib ks) (map-del sidx nm))
+      (cons ib sidx)))
+
+  ;; Bind `nm -> bd` in `(ib . sidx)` (`O(1)` when no sum bounds mention `nm`), ignoring reserved `"__"` names.
+  (def ib-put-var-idx ((ib (map str (pair i64 i64))) (sidx (map str (list str))) (nm str) (bd (pair i64 i64)))
+      -> (pair (map str (pair i64 i64)) (map str (list str)))
+    (if (ops/reserved-ib-name-p nm) (cons ib sidx)
+      (let ((p (ib-prune-sums-idx ib sidx nm)))
+        (cons (map-put (map-del (car p) (cat "__fb_" nm)) nm bd) (cdr p)))))
+
+  ;; Record sum key `sk` under both `vn` and `kv` in `sidx` (`O(1)`).
+  (def- sidx-add-sum ((sidx (map str (list str))) (vn str) (kv str) (sk str)) -> (map str (list str))
+    (let* ((s1 (map-put sidx vn (cons sk (or (map-get sidx vn) nil))))
+           (s2 (map-put s1 kv (cons sk (or (map-get s1 kv) nil)))))
+      s2))
+
+  ;; Derive `vn + kv` sum bound `[0, hi]` into `(ib . sidx)` in `O(1)` using precomputed mutation map `wm` (zero body walk).
+  (def loop-exit-ib-idx ((ib (map str (pair i64 i64))) (sidx (map str (list str))) (vn str) (n i64)
+                         (test ir/Expr) (wm (map str bool)))
+      -> (pair (map str (pair i64 i64)) (map str (list str)))
     (let* ((vmax (if (fx> n 0) (fx- n 1) 0))
-           (ib1 (ib-put-var ib vn (cons 0 vmax)))
+           (p1 (ib-put-var-idx ib sidx vn (cons 0 vmax)))
+           (ib1 (car p1)) (si1 (cdr p1))
            (add-sum
-             (lambda ((kv str) (hi i64) (no-ovf bool)) -> (map str (pair i64 i64))
+             (lambda ((kv str) (hi i64) (no-ovf bool)) -> (pair (map str (pair i64 i64)) (map str (list str)))
                (if (and no-ovf (fx>= hi 0) (fx<= hi 1073741822)
                         (not (equal kv vn)) (not (ops/reserved-ib-name-p vn)) (not (ops/reserved-ib-name-p kv))
-                        (not (ra/stmts-mutates-var-p body vn)) (not (ra/stmts-mutates-var-p body kv)))
-                 (map-put ib1 (ops/sum-ib-key vn kv) (cons 0 hi))
-                 ib1))))
+                        (not (map-has wm vn)) (not (map-has wm kv)))
+                 (let ((sk (ops/sum-ib-key vn kv)))
+                   (cons (map-put ib1 sk (cons 0 hi)) (sidx-add-sum si1 vn kv sk)))
+                 p1))))
       (match test
         ;; Exit when `lim - kv <= vn` -> body has `vn < lim - kv` => `vn + kv <= lim - 1`.
         ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XInt (ir/TI32) lim) ek) ev)
@@ -215,8 +246,8 @@
              (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
                       (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
                            (fx>= (car bk) 0) (ops/fits-i32-p (- lim (cdr bk)))))
-             ib1)
-           ib1))
+             p1)
+           p1))
         ;; Exit when `lim <= vn + kv` -> body has `vn + kv < lim` => `vn + kv <= lim - 1`.
         ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) lim) (ir/XIBin (ir/IAddW) (ir/TI32) a b))
          (if-some (kv (match-add-peer vn a b))
@@ -224,8 +255,8 @@
              (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
                       (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
                            (fx>= (car bk) 0) (ops/fits-i32-p (+ vmax (cdr bk)))))
-             ib1)
-           ib1))
+             p1)
+           p1))
         ;; Exit when `lim1 < vn + kv` -> body has `vn + kv <= lim1`.
         ((ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) lim1) (ir/XIBin (ir/IAddW) (ir/TI32) a b))
          (if-some (kv (match-add-peer vn a b))
@@ -233,19 +264,239 @@
              (funcall add-sum kv (if (fixnump lim1) lim1 -1)
                       (and (fixnump lim1) (fx>= lim1 0) (fx<= lim1 1073741822)
                            (fx>= (car bk) 0) (ops/fits-i32-p (+ vmax (cdr bk)))))
-             ib1)
-           ib1))
-        (_ ib1))))
+             p1)
+           p1))
+        (_ p1))))
 
-  ;; Drop all names in `vs` from `(u32 . (ib . ixc))`, pruning any stale `"__sum_*"` bounds referencing them.
-  (def drop-vars-from-cse ((vs (list str)) (u32 (map str bool)) (ib (map str (pair i64 i64))) (ixc (map str i64)))
-      -> (pair (map str bool) (pair (map str (pair i64 i64)) (map str i64)))
-    (if (null vs) (cons u32 (cons ib ixc))
-      (let* ((nm (car vs))
-             (ib1 (if (ops/reserved-ib-name-p nm) ib
-                    (ib-prune-sums-for (map-del (map-del ib nm) (cat "__fb_" nm)) nm))))
-        (drop-vars-from-cse (cdr vs) (map-del u32 nm) ib1
-                            (ops/prune-ixc (map-keys ixc) ixc (ops/iexpr-var-tok nm) (map))))))
+  ;; Derive `vn + kv` sum bound `[0, hi]` (legacy unindexed wrapper; prunes pre-existing stale sum bounds for `vn`).
+  (def loop-exit-ib ((ib (map str (pair i64 i64))) (vn str) (n i64) (test ir/Expr)
+                     (body (list ir/Stmt))) -> (map str (pair i64 i64))
+    (let ((ib0 (if (ops/reserved-ib-name-p vn) ib (ib-prune-sums-for ib vn))))
+      (car (loop-exit-ib-idx ib0 (map) vn n test (opt/mutated-vars-map body (map))))))
+
+  ;; Collect initial `ldelta` key union of `(u32-vars, ib)` (non-reserved user vars) in `O(|u32| + |ib|)`.
+  (def ctx-tracked-keys ((u32 (map str bool)) (ib (map str (pair i64 i64)))) -> (map str bool)
+    (map-fold (lambda ((acc (map str bool)) (k str) (_ (pair i64 i64))) -> (map str bool)
+                (cond
+                  ((not (ops/reserved-ib-name-p k)) (map-put acc k t))
+                  ((and (fx> (len k) 5) (equal (sub k 0 5) "__fb_")) (map-put acc (sub k 5 (len k)) t))
+                  (t acc)))
+              u32 ib))
+
+  ;; Advance `(u32, ib, sidx, ixc, ldelta)` after `(SLet nm ty e)` in `O(1 + |sidx[nm]| + |ixc|)` (zero `ib` scan).
+  (def advance-slet-cse ((u32 (map str bool)) (ib (map str (pair i64 i64))) (sidx (map str (list str)))
+                         (ixc (map str i64)) (ldelta (map str bool)) (kci (map str (pair i64 i64)))
+                         (nn (map str bool)) (nm str) (ty ir/Ty) (e ir/Expr))
+      -> (pair (pair (map str bool) (map str (pair i64 i64)))
+               (pair (pair (map str (list str)) (map str i64)) (map str bool)))
+    (let* ((bd (if (equal ty (ir/TI32))
+                 (or (ops/expr-i32-bounds ib e) (lookup-kconst-i32-bounds kci e))
+                 nil))
+           (fb (if (equal ty (ir/TF32)) (expr-f32-i32-bounds nn e) nil))
+           (nn-u32 (and (not (null bd)) (fx>= (car bd) 0)))
+           (u32n (if nn-u32 (map-put u32 nm t) (map-del u32 nm)))
+           (res (ops/reserved-ib-name-p nm))
+           (ip-p (if res (cons ib sidx) (ib-prune-sums-idx ib sidx nm)))
+           (ib-p (car ip-p)) (si-p (cdr ip-p))
+           (ib0 (cond (res ib-p) ((not (null bd)) (map-put ib-p nm bd)) (t (map-del ib-p nm))))
+           (ibn (cond (res ib0) ((not (null fb)) (map-put ib0 (cat "__fb_" nm) fb)) (t (map-del ib0 (cat "__fb_" nm)))))
+           (ld1 (if (or nn-u32 (not (null bd)) (not (null fb))) (map-put ldelta nm t) ldelta))
+           (ixc1 (prune-ixc-tag ixc (ops/iexpr-var-tok nm))))
+      (cons (cons u32n ibn) (cons (cons si-p ixc1) ld1))))
+
+  ;; Saved pre-`SLet` fact entry for O(1)-per-`SLet` block-exit rollback across nested `SIf` arms.
+  (struct X64SLetUndo
+    (nm str)
+    (old-u32 bool)
+    (old-ib (? (pair i64 i64)))
+    (old-fb (? (pair i64 i64)))
+    (old-ld bool)
+    (old-k bool))
+
+  ;; Compact per-block fact state returned by `emit-stmts-blk` for strict O(N log^2 N) small-to-large `SIf` joins.
+  (struct X64BlkState
+    (u32 (map str bool))
+    (ib (map str (pair i64 i64)))
+    (sidx (map str (list str)))
+    (ldelta (map str bool))
+    (killed (map str bool)))
+
+  ;; Snapshot pre-`SLet` fact state of `nm` before binding it inside a block (`O(1)`).
+  (def record-x64-undo ((nm str) (u32 (map str bool)) (ib (map str (pair i64 i64)))
+                        (ldelta (map str bool)) (killed (map str bool))) -> X64SLetUndo
+    (let ((res (ops/reserved-ib-name-p nm)))
+      (make-X64SLetUndo nm (map-has u32 nm)
+                        (if res nil (map-get ib nm))
+                        (if res nil (map-get ib (cat "__fb_" nm)))
+                        (map-has ldelta nm) (map-has killed nm))))
+
+  ;; Roll back all block-local `SLet` fact insertions in LIFO order while preserving outer-var kills (`O(|undos|)`).
+  (def rollback-x64-slets ((undos (list X64SLetUndo)) (u32 (map str bool)) (ib (map str (pair i64 i64)))
+                           (sidx (map str (list str))) (ldelta (map str bool)) (killed (map str bool))) -> X64BlkState
+    (if (null undos)
+      (make-X64BlkState u32 ib sidx ldelta killed)
+      (let* ((u (car undos))
+             (nm (X64SLetUndo-nm u))
+             (res (ops/reserved-ib-name-p nm))
+             (u32-1 (if (X64SLetUndo-old-u32 u) (map-put u32 nm t) (map-del u32 nm)))
+             (ib0
+               (if res
+                 ib
+                 (if-some (oib (X64SLetUndo-old-ib u))
+                   (map-put ib nm oib)
+                   (map-del ib nm))))
+             (ib1
+               (if res
+                 ib0
+                 (if-some (ofb (X64SLetUndo-old-fb u))
+                   (map-put ib0 (cat "__fb_" nm) ofb)
+                   (map-del ib0 (cat "__fb_" nm)))))
+             (ld1 (if (X64SLetUndo-old-ld u) (map-put ldelta nm t) (map-del ldelta nm)))
+             (k1 (if (X64SLetUndo-old-k u) (map-put killed nm t) (map-del killed nm))))
+        (rollback-x64-slets (cdr undos) u32-1 ib1 sidx ld1 k1))))
+
+  ;; Join `SIf` branch-exit `X64BlkState`s via small-to-large kill propagation (`O(min(|k-th|, |k-el|) log N + |ixc|)`).
+  (def join-x64-if-facts ((st-th X64BlkState) (st-el X64BlkState) (ixc-base (map str i64))
+                          (wm-th (map str bool)) (wm-el (map str bool))) -> (pair X64BlkState (map str i64))
+    (let* ((ixc0 (ec/prune-ixc-map (ec/prune-ixc-map ixc-base wm-th) wm-el))
+           (th-big (fx>= (len (X64BlkState-killed st-th)) (len (X64BlkState-killed st-el))))
+           (big (if th-big st-th st-el))
+           (k-sm (X64BlkState-killed (if th-big st-el st-th)))
+           (d (drop-var-map-idx k-sm (X64BlkState-u32 big) (X64BlkState-ib big) (X64BlkState-sidx big) ixc0))
+           (ld1 (rc/del-bool-keys (X64BlkState-ldelta big) k-sm))
+           (kb (rc/map-union-s2l (X64BlkState-killed big) k-sm)))
+      (cons (make-X64BlkState (car (car d)) (cdr (car d)) (car (cdr d)) ld1 kb) (cdr (cdr d)))))
+
+  ;; Drop loop/branch mutations `wm` strictly via `ldelta ∩ wm` (`O(min(|ldelta|, |wm|) + |ixc|)`);
+  ;; returns `((u32' . ib') . ((sidx' . ixc') . lk))` for strict O(N log N) nested loop/if invalidation.
+  (def drop-loop-wm-idx ((wm (map str bool)) (ldelta (map str bool)) (u32 (map str bool))
+                         (ib (map str (pair i64 i64))) (sidx (map str (list str))) (ixc (map str i64)))
+      -> (pair (pair (map str bool) (map str (pair i64 i64)))
+               (pair (pair (map str (list str)) (map str i64)) (map str bool)))
+    (let* ((ixc1 (ec/prune-ixc-map ixc wm))
+           (hits (rc/intersect-bool-maps ldelta wm)))
+      (if (fx= (len hits) 0)
+        (cons (cons u32 ib) (cons (cons sidx ixc1) (map)))
+        (let ((d (drop-var-map-idx hits u32 ib sidx ixc1)))
+          (cons (car d) (cons (cdr d) hits))))))
+
+  ;; Drop one mutated variable `nm` from `(u32, ib, sidx, ixc)` in `O(1 + |sidx[nm]| + |ixc|)` (never scans `ib`).
+  (def drop-one-var-idx ((nm str) (u32 (map str bool)) (ib (map str (pair i64 i64)))
+                         (sidx (map str (list str))) (ixc (map str i64)))
+      -> (pair (pair (map str bool) (map str (pair i64 i64))) (pair (map str (list str)) (map str i64)))
+    (let* ((u32-1 (map-del u32 nm))
+           (p (if (ops/reserved-ib-name-p nm) (cons ib sidx)
+                (let ((pr (ib-prune-sums-idx ib sidx nm)))
+                  (cons (map-del (map-del (car pr) nm) (cat "__fb_" nm)) (cdr pr)))))
+           (ixc-1 (prune-ixc-tag ixc (ops/iexpr-var-tok nm))))
+      (cons (cons u32-1 (car p)) (cons (cdr p) ixc-1))))
+
+  ;; Drop all names in mutation map `wm` from `(u32, ib, sidx, ixc)` via `sidx` without scanning `ib`
+  ;; (`O(min(|u32|, |wm|) + |wm| + sum_{k in wm} |sidx[k]| + |ixc|)`, zero sorts).
+  (def drop-var-map-idx ((wm (map str bool)) (u32 (map str bool)) (ib (map str (pair i64 i64)))
+                         (sidx (map str (list str))) (ixc (map str i64)))
+      -> (pair (pair (map str bool) (map str (pair i64 i64))) (pair (map str (list str)) (map str i64)))
+    (if (fx= (len wm) 0) (cons (cons u32 ib) (cons sidx ixc))
+      (let* ((u32-1 (cond
+                      ((fx= (len u32) 0) u32)
+                      ((fx<= (len u32) (len wm))
+                       (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) -> (map str bool)
+                                   (if (map-has wm k) acc (map-put acc k t)))
+                                 (map) u32))
+                      (t (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) -> (map str bool) (map-del acc k))
+                                   u32 wm))))
+             (p (map-fold (lambda ((acc (pair (map str (pair i64 i64)) (map str (list str)))) (nm str) (_ bool))
+                              -> (pair (map str (pair i64 i64)) (map str (list str)))
+                            (if (ops/reserved-ib-name-p nm) acc
+                              (let ((pr (ib-prune-sums-idx (car acc) (cdr acc) nm)))
+                                (cons (map-del (map-del (car pr) nm) (cat "__fb_" nm)) (cdr pr)))))
+                          (cons ib sidx) wm))
+             (ixc-1 (ec/prune-ixc-map ixc wm)))
+        (cons (cons u32-1 (car p)) (cons (cdr p) ixc-1)))))
+
+  ;; Load `LocSlot` `sl` into register `dst` (register, stack spill `idx >= 0`, or remat slab `idx < 0`).
+  (def load-slot-raw ((b enc/X64Buf) (sl ra/LocSlot) (dst i64) (loc-base i64) (stride i64) (wide bool)) -> enc/X64Buf
+    (let ((ty (ra/LocSlot-ty sl)) (idx (ra/LocSlot-idx sl))
+          (vreg-p (or (ir/ty-float-p (ra/LocSlot-ty sl)) (ir/ty-vector-p (ra/LocSlot-ty sl)))))
+      (cond
+        ((ra/LocSlot-is-reg sl)
+         (cond
+           ((fx= dst idx) b)
+           (wide (enc/x-vmov256-rr b dst idx))
+           (vreg-p (enc/x-vmov-rr b dst idx))
+           (t (enc/x-mov-rr b (if (equal ty (ir/TI32)) 0 1) dst idx))))
+        ((fx< idx 0)
+         (let ((off (fx- -1 idx)))
+           (cond
+             (wide (enc/x-vmov256-rm b 16 dst (enc/RBX) off))
+             (vreg-p (enc/x-vmov-rm b (ops/ty-vmov-kind ty nil) dst (enc/RBX) off))
+             (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (enc/RBX) off)))))
+        (t
+         (let ((off (fx+ loc-base (fx* idx stride))))
+           (cond
+             (wide (enc/x-vmov256-rm b 16 dst (enc/RSP) off))
+             (vreg-p (enc/x-vmov-rm b (ops/ty-vmov-kind ty t) dst (enc/RSP) off))
+             (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (enc/RSP) off))))))))
+
+  ;; Store register `src` into `LocSlot` `sl`.
+  (def store-slot-raw ((b enc/X64Buf) (sl ra/LocSlot) (src i64) (loc-base i64) (stride i64) (wide bool)) -> enc/X64Buf
+    (let ((ty (ra/LocSlot-ty sl))
+          (vreg-p (or (ir/ty-float-p (ra/LocSlot-ty sl)) (ir/ty-vector-p (ra/LocSlot-ty sl)))))
+      (if (ra/LocSlot-is-reg sl)
+        (let ((dst (ra/LocSlot-idx sl)))
+          (cond
+            ((fx= dst src) b)
+            (wide (enc/x-vmov256-rr b dst src))
+            (vreg-p (enc/x-vmov-rr b dst src))
+            (t (enc/x-mov-rr b (if (equal ty (ir/TI32)) 0 1) dst src))))
+        (let ((off (fx+ loc-base (fx* (ra/LocSlot-idx sl) stride))))
+          (cond
+            (wide (enc/x-vmov256-mr b 16 (enc/RSP) off src))
+            (vreg-p (enc/x-vmov-mr b (ops/ty-vmov-kind ty t) (enc/RSP) off src))
+            (t (enc/x-mov-mr b (if (equal ty (ir/TI32)) 0 1) (enc/RSP) off src)))))))
+
+  ;; Emit 0-ULP ordered `lo128` then `hi128` accumulation of a widened YMM reduction `e` into `_adsp_io_out[pt][r15]`.
+  (def emit-sout-accum-ymm ((b enc/X64Buf) (env (map str ra/LocSlot)) (loc-base i64) (stride i64)
+                            (base i64) (e ir/Expr)) -> (? enc/X64Buf)
+    (let ((load-ymm (lambda ((bx enc/X64Buf) (sl ra/LocSlot) (vr i64)) -> enc/X64Buf
+                      (let ((idx (ra/LocSlot-idx sl)))
+                        (if (fx< idx 0)
+                          (enc/x-vmov256-rm bx 16 vr (enc/RBX) (fx- -1 idx))
+                          (enc/x-vmov256-rm bx 16 vr (enc/RSP) (fx+ loc-base (fx* idx stride))))))))
+      (match e
+        ((ir/XFBin (ir/FAdd) (ir/TF32) (ir/XExtract (ir/TF32x4) l0 (ir/XVar v0))
+                                       (ir/XExtract (ir/TF32x4) l1 (ir/XVar v1)))
+         (if (not (equal v0 v1)) nil
+           (if-some (sl (map-get env v0))
+             (let* ((in-r (ra/LocSlot-is-reg sl))
+                    (vr (if in-r (ra/LocSlot-idx sl) (ops/SCR-V0)))
+                    (b0 (if in-r b (funcall load-ymm b sl vr)))
+                    (b1 (ops/emit-extract b0 (ir/TF32x4) l0 0 vr))
+                    (b2 (ops/emit-extract b1 (ir/TF32x4) l1 1 vr))
+                    (b3 (enc/x-vfp-rr b2 2 88 0 0 1))
+                    (b4 (enc/x-vmov-rsib b3 4 1 (enc/RBX) (enc/R15) 4 base))
+                    (b5 (enc/x-vfp-rr b4 2 88 1 1 0))
+                    (b6 (enc/x-vextractf128-rr b5 (ops/SCR-V0) vr 1))
+                    (b7 (ops/emit-extract b6 (ir/TF32x4) l0 0 (ops/SCR-V0)))
+                    (b8 (ops/emit-extract b7 (ir/TF32x4) l1 (ops/SCR-V1) (ops/SCR-V0)))
+                    (b9 (enc/x-vfp-rr b8 2 88 0 0 (ops/SCR-V1)))
+                    (b10 (enc/x-vfp-rr b9 2 88 1 1 0)))
+               (enc/x-vmov-sibr b10 4 (enc/RBX) (enc/R15) 4 base 1))
+             nil)))
+        ((ir/XHadd (ir/TF32x4) (ir/XVar v0))
+         (if-some (sl (map-get env v0))
+           (let* ((in-r (ra/LocSlot-is-reg sl))
+                  (vr (if in-r (ra/LocSlot-idx sl) 0))
+                  (b0 (if in-r b (funcall load-ymm b sl vr)))
+                  (b1 (ops/emit-hadd b0 (ir/TF32x4) 1 vr))
+                  (b2 (enc/x-vmov-rsib b1 4 (ops/SCR-V0) (enc/RBX) (enc/R15) 4 base))
+                  (b3 (enc/x-vfp-rr b2 2 88 1 (ops/SCR-V0) 1))
+                  (b4 (enc/x-vextractf128-rr b3 0 vr 1))
+                  (b5 (ops/emit-hadd b4 (ir/TF32x4) 0 0))
+                  (b6 (enc/x-vfp-rr b5 2 88 1 1 0)))
+             (enc/x-vmov-sibr b6 4 (enc/RBX) (enc/R15) 4 base 1))
+           nil))
+        (_ nil))))
 
   ;; Extract finite `f32` constant value inside `[-2^30, 2^30]` as truncated `i64` from `XF32`, or `nil`.
   (def- xf32-trunc-i32 ((e ir/Expr)) -> (? i64)

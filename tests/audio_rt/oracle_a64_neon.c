@@ -29,6 +29,8 @@
 #include "adsp_opus_celt_mdct_960.h"
 #include "adsp_opus_silk_resamp_16_to_48k.h"
 #include "adsp_opus_pitch_xcorr.h"
+#include "adsp_r1_sound.h"
+#include "adsp_xf_safe.h"
 #include "a64_oracle_offs.h"
 
 static void sys_write(int fd, const void *buf, size_t n) {
@@ -538,6 +540,42 @@ void _start(void) {
     CHECK(nz > 0u, 159);
   }
   emit_f32_chunks("OP_PX_", oout960, 256u);
+
+  /* === 17. r1_sound (2x6 hostile frames = 12 frames wrapping cap=8 delays across segment boundary) === */
+  uint8_t *s_r1 = alloc_mmap(adsp_r1_sound_slab_bytes());
+  CHECK(s_r1 != NULL && call_s((const void *)adsp_r1_sound_init, (uint64_t)s_r1, 48000u, 0, 0, 0.0, 176) == 0, 177);
+  uint32_t r1_ib1[6] = {0x7FC00000u, 0x80000000u, 0x00000000u, 0xFF800000u, 0x7F800000u, 0x3F000000u};
+  uint32_t r1_ib2[6] = {0xBF000000u, 0x00000001u, 0x3F800000u, 0xBF800000u, 0x3E800000u, 0xBE800000u};
+  float r1_in1[6], r1_in2[6];
+  __builtin_memcpy(r1_in1, r1_ib1, 24u);
+  __builtin_memcpy(r1_in2, r1_ib2, 24u);
+  float r1_o[16][6];
+  const float *r1_ins1[1] = {r1_in1};
+  const float *r1_ins2[1] = {r1_in2};
+  float *r1_outs[16] = {r1_o[0], r1_o[1], r1_o[2], r1_o[3], r1_o[4], r1_o[5], r1_o[6], r1_o[7],
+                        r1_o[8], r1_o[9], r1_o[10], r1_o[11], r1_o[12], r1_o[13], r1_o[14], r1_o[15]};
+  const char *r1_ta[16] = {"R1A_0","R1A_1","R1A_2","R1A_3","R1A_4","R1A_5","R1A_6","R1A_7",
+                           "R1A_8","R1A_9","R1A_10","R1A_11","R1A_12","R1A_13","R1A_14","R1A_15"};
+  const char *r1_tb[16] = {"R1B_0","R1B_1","R1B_2","R1B_3","R1B_4","R1B_5","R1B_6","R1B_7",
+                           "R1B_8","R1B_9","R1B_10","R1B_11","R1B_12","R1B_13","R1B_14","R1B_15"};
+  CHECK(call_s((const void *)adsp_r1_sound_process, (uint64_t)s_r1, (uint64_t)r1_ins1, (uint64_t)r1_outs, 6u, 0.0, 178) == 0, 179);
+  for (uint32_t c = 0u; c < 16u; c++) emit_f32_line(r1_ta[c], r1_o[c], 6u);
+  CHECK(call_s((const void *)adsp_r1_sound_process, (uint64_t)s_r1, (uint64_t)r1_ins2, (uint64_t)r1_outs, 6u, 0.0, 180) == 0, 181);
+  for (uint32_t c = 0u; c < 16u; c++) emit_f32_line(r1_tb[c], r1_o[c], 6u);
+
+  /* === 18. xf_safe (crossfade 0.5 * 2^-100 = 2^-101 -> downstream safe32 MUST flush to +0.0 at frame 2) === */
+  uint8_t *s_xfs = alloc_mmap(adsp_xf_safe_slab_bytes());
+  CHECK(s_xfs != NULL && call_s((const void *)adsp_xf_safe_init, (uint64_t)s_xfs, 48000u, 0, 0, 0.0, 182) == 0, 183);
+  struct adsp_event xfs_ev[2];
+  xfs_ev[0] = mk_ev(3u, 1u, 0u, 2u, 2u, 0.0);
+  xfs_ev[1] = mk_ev(4u, 2u, 0u, 2u, 0u, 0.0);
+  CHECK(call_s((const void *)adsp_xf_safe_ring_push_n, (uint64_t)s_xfs, (uint64_t)xfs_ev, 2u, 0, 0.0, 184) == 0, 185);
+  float xfs_in[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float xfs_out[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  const float *xfs_ins[1] = {xfs_in};
+  float *xfs_outs[1] = {xfs_out};
+  CHECK(call_s((const void *)adsp_xf_safe_process, (uint64_t)s_xfs, (uint64_t)xfs_ins, (uint64_t)xfs_outs, 6u, 0.0, 186) == 0, 187);
+  emit_f32_line("XF_SAFE", xfs_out, 6u);
 
   (void)rd_i64;
   put_str("A64_NEON_DONE\n");
