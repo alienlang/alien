@@ -2152,8 +2152,8 @@
            m
            (xav-cfm-store m (fx+ 1099511627776 off) 8
              (if (fx= op 71) (xav-cfi-src-bits a (xav-i2 ins)) (xav-cfi-imm-bits (xav-i2 ins)))))))
-      ((39 136 144 72 74 96 98 107 115 122 128 151 292 307 327)
-       (let ((w (case op (39 1) (144 2) ((136 115) 4) ((72 74 96) 8) ((98 151) 16) ((292 307 327) 64) (else 32))))
+      ((39 136 144 72 74 96 98 107 115 122 128 151 292 307 327 340)
+       (let ((w (case op (39 1) (144 2) ((136 115) 4) ((72 74 96) 8) ((98 151) 16) ((292 307 327 340) 64) (else 32))))
          (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) w -1)))
       (else m))))
 
