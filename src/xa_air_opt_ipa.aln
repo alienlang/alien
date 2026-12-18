@@ -2229,15 +2229,17 @@
         (xa-air-opt-l-can-cascade-p blks (fx+ b 1) nb)))))
 
 ;; Runs up to `rem` quick post-DCE jump-thread/prune/DCE cleanup rounds to cascade collapsed dead-branch blocks.
-(def xa-air-opt-l-post-dce-cascade (blks blkidx chg has-hnd has-hcase (rem i64))
+;; `jt-opt` carries `has-hcase` plus `'no-eq`/`'hcase-no-eq` suppression for wasm/opt-size.
+(def xa-air-opt-l-post-dce-cascade (blks blkidx chg has-hnd jt-opt (rem i64))
   (if (fx<= rem 0)
     (list blks blkidx chg)
-    (let ((tr (xa-air-opt-l-jump-thread-core-opt blks has-hcase)))
+    (let ((tr (xa-air-opt-l-jump-thread-core-opt blks jt-opt)))
       (if (null (cdr tr))
         (list blks blkidx chg)
         (let* ((pr (xa-air-opt-prune-unreachable-with-rpo (car tr) blkidx nil))
+               (has-hcase (or (eq jt-opt t) (eq jt-opt 'hcase-no-eq)))
                (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase))))
-          (xa-air-opt-l-post-dce-cascade (car dr) (nth 1 pr) t has-hnd has-hcase (fx- rem 1)))))))
+          (xa-air-opt-l-post-dce-cascade (car dr) (nth 1 pr) t has-hnd jt-opt (fx- rem 1)))))))
 
 ;;; ---- High-Arity x86-64 Overflow-Arg Optimizations (Caller Direct-Imm & Callee Leaf Direct-TC) ----
 
