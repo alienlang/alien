@@ -142,6 +142,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 ## Cross-Link Related Docs Where Sensible
 
 - **Link subsystems, features, and cited docs on first meaningful mention:** Whenever a changelog entry, overview, or guide names a subsystem or feature that has its own page in `docs/` (for example `[AlienServe](ALIEN-SERVE.md)`, `[AlienEmbed](ALIEN-EMBED.md)`, `[AlienFSM](ALIEN-FSM.md)`, `[AlienTouch](TOUCH.md)`, `[AlienDB](ALIEN-DB-GUIDE.md)`, `[AlienOS](ALIEN-OS-API.md)`, or `[OpenTelemetry](ALIEN-OTEL-DESIGN.md)`), link it with a clean relative Markdown path instead of leaving it as plain text or unlinked backticks.
+- **Deep-link cited repo modules, source files, proofs, and benchmarks:** Whenever a changelog or guide cites a concrete module (`web.otel` -> `[`web.otel`](../lib/web/otel.aln)`), directory (`lib/otel/`), Lean proof file, or benchmark JSON, wrap the first mention per page in a verified relative deep link.
 - **Avoid link clutter:** Link the first meaningful mention per page (or per major section in long guides), never repeat the same link in consecutive sentences, and verify every new relative link with `./tools/scripts/sync-doc-links.aln --check`.
 
 ## Developer-First Pillar Guides & Technical Appendices
