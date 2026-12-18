@@ -1830,7 +1830,7 @@
           (cons (list 'imm-i kw) ms)))
       (cons a0 ms))))
 ;; Resolve constant tagged fixnum word `(* k 8)` from the loop preheader's edge argument for a tagged IV, else nil.
-(def- xa-air-opt-loop-pre-b0-imm (lp iv fx)
+(def- xa-air-opt-loop-pre-b0-imm ((lp vec) iv (fx vec))
   (let* ((hblk (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
          (pidx (xa-air-opt-sf-param-pos (xa-air-blk-params hblk) (vec-ref iv 1) 0))
          (pblk (vec-ref (vec-ref fx 0) (vec-ref lp 4)))
@@ -2045,7 +2045,7 @@
      (xa-air-pwf-ptw-ops-hit-blk-p (cons (nth 2 (car ops)) (cdr ops)) b0n))
     (t (xa-air-pwf-ptw-ops-hit-blk-p (cdr ops) b0n))))
 ;; Push vector elements `i..n-1` of a static `mod-data` payload onto worklist `wl`.
-(def- xa-air-pwf-ptw-esc-push-vec (v (i i64) (n i64) wl)
+(def xa-air-pwf-ptw-esc-push-vec (v (i i64) (n i64) wl)
   (if (fx>= i n) wl
     (xa-air-pwf-ptw-esc-push-vec v (fx+ i 1) n (cons (vec-ref v i) wl))))
 ;; Tail-recursive worklist scan marking any symbol/string inside a static `mod-data` payload as escaped.
@@ -2177,7 +2177,7 @@
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), tags
 ;; closed-world constant-fixnum entry args before lowering, lowers only the packed-vector FBIP closure, runs
 ;; `xa-air-ptw-mod-pass-safe`, promotes `sv-nomv`, and returns `(list hfuncs nil nil)` when zero twins remain.
-(def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
+(def- xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
   (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
     (if (null seeds) (list hfuncs nil nil)
       (let* ((all-m (nth 0 sc))
@@ -2742,7 +2742,8 @@
                 (let ((f3a (xa-air-opt-r3-prop-len-ret-fns-data (xa-air-opt-r3-ipa-i32-pwf-fns-data (xa-air-opt-r3-inl-pwf-fns f3) mod-data) mod-data)))
                   (xa-air-opt-r4-post-mod-data (xa-air-m4b-par-map-ord f3a 'r2post nil 16) mod-data)))
                (t (xa-air-opt-r2-post-mod-data f3 mod-data))))
-         (f5 (xa-air-wproof-l-check-pre-ipa (if o2-p (xa-air-opt-lv-tile-rep-fns f4) f4) nil))
+         (f4b (if o2-p (xa-air-opt-affrec-mod (xa-air-opt-lv-tile-rep-fns f4) nil) f4))
+         (f5 (xa-air-wproof-l-check-pre-ipa f4b nil))
          (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
          (lfns (xa-air-l-fix-effects-opts f5 priv-p)))
     (cons (xa-air-mk-mod (xa-air-mod-name hmod1) mod-data lfns (xa-air-mod-attrs hmod1)) bclo-tbl)))

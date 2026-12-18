@@ -99,7 +99,7 @@
 ;; 60-bit borrow mask of a uniqueness list: bit `i` set for a borrow slot at parameter index `i < 60`. A borrow at
 ;; index 60 or above is checked inside its unit but never published (a cross-unit caller then consumes, which is
 ;; sound).
-(def xa-bor-mask (pu idx acc)
+(def- xa-bor-mask (pu idx acc)
   (cond
     ((or (null pu) (>= idx 60)) acc)
     ((xa-bor-slot-p (car pu)) (xa-bor-mask (cdr pu) (+ idx 1) (fxor acc (fxshl 1 idx))))
@@ -1031,7 +1031,7 @@
             (xa-air-opt-loop-wf-scan-rs (cdr ids) blocks uses valtbl
               (if (nth 3 r) (put exp-blks b t) exp-blks) (nth 1 r) (nth 2 r))))))))
 ;; O(N) memoized identity worklist resolving `ws` to one common length-stable header param `hp`, stepping through `exp-calls`.
-(def- xa-air-opt-loop-ident-ex-wl (ws lp fx rs exp-calls seen hp (n i64))
+(def- xa-air-opt-loop-ident-ex-wl (ws (lp vec) (fx vec) rs exp-calls seen hp (n i64))
   (cond
     ((null ws) hp)
     ((or (fx> n 256) (not (xa-air-opt-licm-var-p (car ws)))) nil)
@@ -1141,7 +1141,7 @@
     (let ((cn (get bmap (xa-air-blk-name (vec-ref blocks (car ids))))))
       (xa-air-opt-loop-wf-clone-bset (cdr ids) blocks bmap (if (null cn) acc (put acc cn t))))))
 ;; Expand reachable cold FBIP blocks in fast-clone `cblks` under writable plan `wf`; returns expanded `cblks` or `'fail`.
-(def xa-air-opt-loop-wf-expand-clone (cblks wf lp fx blocks bmap vmap taken)
+(def xa-air-opt-loop-wf-expand-clone (cblks wf lp (fx vec) blocks bmap vmap taken)
   (let ((exp-blks (nth 4 wf)))
     (if (or (null exp-blks) (fx= (map-len exp-blks) 0))
       cblks
@@ -2128,3 +2128,466 @@
                   (xa-air-mk-mod (xa-air-mod-name lmod) mod-data
                     (xa-air-ptw-cw-apply fns direct-m nil)
                     (xa-air-mod-attrs lmod)))))))))))
+
+;; MSLF: Modular Non-Aliasing Store-to-Load Forwarding (exact O(N+E) GFP m8, mod-S residue, O(1) tin/tout dom).
+(def- xa-air-mslf-has-mx-u ((blocks vec) (b i64) (nb i64) iv (i i64) (ni i64) (mask i64) (stc i64) has-lh) -> bool
+  (cond
+    ((and (fx= mask 7) (or has-lh (fx>= stc 2))) t)
+    ((fx< i ni)
+      (let* ((ins (vec-ref iv i))
+             (op0 (xa-air-inst-op ins))
+             (cand
+               (or (eq op0 'l.loadx) (eq op0 'l.storex) (eq op0 'l.load) (eq op0 'l.store)
+                   (and (stringp op0) (fx>= (len op0) 6) (fx= (at op0 0) 108)
+                        (let ((c2 (at op0 2))) (or (fx= c2 108) (fx= c2 115)))))))
+        (if (not cand)
+          (xa-air-mslf-has-mx-u blocks b nb iv (fx+ i 1) ni mask stc has-lh)
+          (let* ((op (if (stringp op0) op0 (str op0)))
+                 (is-lx (equal op "l.loadx"))
+                 (is-sx (and (not is-lx) (equal op "l.storex")))
+                 (is-ld (and (not is-lx) (not is-sx) (equal op "l.load")))
+                 (is-st (and (not is-lx) (not is-sx) (not is-ld) (equal op "l.store")))
+                 (plain
+                   (and (or is-lx is-sx is-ld is-st) (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins))))
+                 (as (if plain (xa-air-inst-args ins) nil))
+                 (ty-ok
+                   (and plain (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)
+                        (let ((t0 (xa-air-v-op-arg1 (car as))))
+                          (or (eq t0 'i32) (eq t0 'i64) (eq t0 'f64) (eq t0 'val)
+                              (and (stringp t0)
+                                   (or (equal t0 "i32") (equal t0 "i64") (equal t0 "f64") (equal t0 "val")))))))
+                 (st-ok
+                   (and ty-ok (or is-st is-sx)
+                        (let ((na (xa-list-len as)))
+                          (and (fx= na (if is-st 4 6)) (eq (xa-air-v-op-tag (nth (fx- na 1) as)) 'var)))))
+                 (m1
+                   (cond
+                     ((and ty-ok is-lx) (fxor mask 5))
+                     (st-ok (fxor mask (if is-sx 3 2)))
+                     ((and ty-ok is-ld) (fxor mask 4))
+                     (t mask))))
+            (xa-air-mslf-has-mx-u blocks b nb iv (fx+ i 1) ni m1 (if (and ty-ok (or is-st is-sx)) (fx+ stc 1) stc)
+              has-lh)))))
+    ((fx>= b nb) nil)
+    (t
+      (let* ((blk (vec-ref blocks b))
+             (niv (xa-air-blk-insts blk)))
+        (xa-air-mslf-has-mx-u blocks (fx+ b 1) nb niv 0 (vec-len niv) mask stc
+          (or has-lh (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")))))))
+;; Record each block parameter name in `ps` as defined in block `b`.
+(def- xa-air-mslf-put-db (ps (b i64) (db-m !map)) -> !map
+  (if (null ps) db-m (xa-air-mslf-put-db (cdr ps) b (put db-m (xa-air-v-param-name (car ps)) b))))
+;; Seed `m8-m` with every `i64` block/function parameter for greatest-fixed-point mod-8 analysis.
+(def- xa-air-mslf-scan-ps-m8 (ps (m8-m !map)) -> !map
+  (if (null ps)
+    m8-m
+    (let ((p (car ps)))
+      (xa-air-mslf-scan-ps-m8 (cdr ps)
+        (if (equal (str (xa-air-v-param-type p)) "i64") (put m8-m (xa-air-v-param-name p) t) m8-m)))))
+;; Single-pass scan collecting def-map, def-block, mod-8 candidates, `h.refine` refs, and store/load blocks.
+(def- xa-air-mslf-scan-u ((blocks vec) (b i64) (nb i64) iv (i i64) (ni i64) it (def-m !map) (db-m !map) (m8-m !map) (href-m !map) (st-m !map) (ld-m !map) (mx-m !map))
+  (cond
+    ((fx< i ni)
+      (let* ((ins (vec-ref iv i))
+             (op0 (xa-air-inst-op ins))
+             (op (if (stringp op0) op0 (str op0)))
+             (c0 (if (fx> (len op) 0) (at op 0) 0))
+             (as (xa-air-inst-args ins))
+             (ds (xa-air-inst-dsts ins))
+             (one-d (and (pairp ds) (null (cdr ds))))
+             (dnm (if one-d (xa-air-v-dst-name (car ds)) ""))
+             (cb (fx- b 1))
+             (is-l (fx= c0 108))
+             (is-sx (and is-l (equal op "l.storex")))
+             (is-lx (and is-l (not is-sx) (equal op "l.loadx")))
+             (ixv
+               (if (and (or is-sx is-lx) (fx>= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 2 as)) 'var))
+                 (xa-air-v-op-arg1 (nth 2 as))
+                 nil)))
+        (xa-air-mslf-scan-u blocks b nb iv (fx+ i 1) ni it (if one-d (put def-m dnm ins) def-m)
+          (if one-d (put db-m dnm cb) (xa-air-mslf-put-db ds cb db-m))
+          (if (and one-d is-l (let ((ty (xa-air-v-param-type (car ds)))) (or (eq ty 'i64) (equal ty "i64")))
+                   (xa-set-has op " l.shl l.and l.mul l.add l.sub l.select l.copy l.val.bits "))
+            (put m8-m dnm t)
+            m8-m)
+          (if (and (fx= c0 104) (or (equal op "h.refine") (equal op "h.check")) (pairp as)
+                   (eq (xa-air-v-op-tag (car as)) 'var))
+            (put href-m (xa-air-v-op-arg1 (car as)) t)
+            href-m)
+          (if (or is-sx (and is-l (equal op "l.store"))) (put st-m cb t) st-m)
+          (if (or is-lx (and is-l (equal op "l.load"))) (put ld-m cb t) ld-m) (if (null ixv) mx-m (put mx-m ixv t)))))
+    ((fx>= b nb) (list def-m db-m m8-m href-m st-m ld-m mx-m))
+    (t
+      (let* ((blk (vec-ref blocks b))
+             (ps (xa-air-blk-params blk))
+             (niv (xa-air-blk-insts blk))
+             (seed-p
+               (and (fx> b 0) (not (has it (str (xa-air-blk-name blk))))
+                    (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")))))
+        (xa-air-mslf-scan-u blocks (fx+ b 1) nb niv 0 (vec-len niv) it def-m (xa-air-mslf-put-db ps b db-m)
+          (if seed-p (xa-air-mslf-scan-ps-m8 ps m8-m) m8-m) href-m st-m ld-m mx-m)))))
+;; True when operand `o` is either a multiple-of-8 immediate or a variable still in `m8-m`.
+(def- xa-air-mslf-op-m8-p (o m8-m) -> bool
+  (let ((tg (xa-air-v-op-tag o)))
+    (cond
+      ((eq tg 'imm-i) (let ((k (xa-air-v-op-arg1 o))) (and (xa-air-s3-fixnum-p k) (fx= (fxand k 7) 0))))
+      ((eq tg 'var) (has m8-m (xa-air-v-op-arg1 o)))
+      (t nil))))
+;; True when instruction `ins` preserves the mod-8 invariant under current `m8-m`.
+(def- xa-air-mslf-inst-m8-p (ins m8-m vt) -> bool
+  (let ((op (str (xa-air-inst-op ins)))
+        (as (xa-air-inst-args ins)))
+    (cond
+      ((and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (eq (xa-air-v-op-tag (car as)) 'var))
+        (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) vt) "fix"))
+      ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
+        (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))))
+      ((and (or (equal op "l.and") (equal op "l.mul")) (fx= (xa-list-len as) 2))
+        (or (xa-air-mslf-op-m8-p (nth 0 as) m8-m) (xa-air-mslf-op-m8-p (nth 1 as) m8-m)))
+      ((and (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2))
+        (and (xa-air-mslf-op-m8-p (nth 0 as) m8-m) (xa-air-mslf-op-m8-p (nth 1 as) m8-m)))
+      ((and (equal op "l.select") (fx= (xa-list-len as) 3))
+        (and (xa-air-mslf-op-m8-p (nth 1 as) m8-m) (xa-air-mslf-op-m8-p (nth 2 as) m8-m)))
+      ((and (equal op "l.copy") (fx= (xa-list-len as) 1)) (xa-air-mslf-op-m8-p (nth 0 as) m8-m))
+      (t nil))))
+;; Record reverse dependency `src -> dst` in `dep-m` for mod-8 GFP worklist propagation.
+(def- xa-air-mslf-dep-op (op dst m8-m dep-m)
+  (if (and (eq (xa-air-v-op-tag op) 'var) (has m8-m (xa-air-v-op-arg1 op)) (not (equal (xa-air-v-op-arg1 op) dst)))
+    (let ((sv (xa-air-v-op-arg1 op))) (put dep-m sv (cons dst (get dep-m sv))))
+    dep-m))
+;; Build mod-8 dependency graph across instructions and seed the invalidation worklist.
+(def- xa-air-mslf-m8-dep-defs (ks def-m m8-m vt dep-m wl)
+  (if (null ks)
+    (cons dep-m wl)
+    (let* ((k (car ks))
+           (ins (get def-m k)))
+      (cond
+        ((null ins) (xa-air-mslf-m8-dep-defs (cdr ks) def-m m8-m vt dep-m wl))
+        ((not (xa-air-mslf-inst-m8-p ins m8-m vt)) (xa-air-mslf-m8-dep-defs (cdr ks) def-m m8-m vt dep-m (cons k wl)))
+        (t
+          (let* ((op (str (xa-air-inst-op ins)))
+                 (as (xa-air-inst-args ins))
+                 (d1
+                   (cond
+                     ((xa-set-has op " l.and l.mul l.add l.sub ")
+                       (xa-air-mslf-dep-op (nth 1 as) k m8-m (xa-air-mslf-dep-op (nth 0 as) k m8-m dep-m)))
+                     ((equal op "l.select")
+                       (xa-air-mslf-dep-op (nth 2 as) k m8-m (xa-air-mslf-dep-op (nth 1 as) k m8-m dep-m)))
+                     ((equal op "l.copy") (xa-air-mslf-dep-op (nth 0 as) k m8-m dep-m))
+                     (t dep-m))))
+            (xa-air-mslf-m8-dep-defs (cdr ks) def-m m8-m vt d1 wl)))))))
+;; Record block-parameter edge dependencies for mod-8 GFP propagation and enqueue non-mod-8 params.
+(def- xa-air-mslf-m8-dep-pargs (ps args m8-m dep-m wl)
+  (if (or (null ps) (null args))
+    (cons dep-m wl)
+    (let ((nm (xa-air-v-param-name (car ps)))
+          (a (car args)))
+      (cond
+        ((not (has m8-m nm)) (xa-air-mslf-m8-dep-pargs (cdr ps) (cdr args) m8-m dep-m wl))
+        ((not (xa-air-mslf-op-m8-p a m8-m)) (xa-air-mslf-m8-dep-pargs (cdr ps) (cdr args) m8-m dep-m (cons nm wl)))
+        (t (xa-air-mslf-m8-dep-pargs (cdr ps) (cdr args) m8-m (xa-air-mslf-dep-op a nm m8-m dep-m) wl))))))
+;; Scan terminator edge arguments across all blocks for mod-8 GFP dependencies.
+(def- xa-air-mslf-m8-dep-blks ((blocks vec) (b i64) (nb i64) ops bi m8-m dep-m wl)
+  (cond
+    ((pairp ops)
+      (let* ((o (car ops))
+             (tg (xa-air-v-op-tag o))
+             (br
+               (cond
+                 ((eq tg 'blk-ref) o)
+                 ((and (eq tg 'sw-arm) (eq (xa-air-v-op-tag (nth 2 o)) 'blk-ref)) (nth 2 o))
+                 (t nil)))
+             (tid (if (null br) nil (get bi (str (xa-air-v-op-arg1 br)))))
+             (r
+               (if (null tid)
+                 (cons dep-m wl)
+                 (xa-air-mslf-m8-dep-pargs (xa-air-blk-params (vec-ref blocks tid)) (nth 2 br) m8-m dep-m wl))))
+        (xa-air-mslf-m8-dep-blks blocks b nb (cdr ops) bi m8-m (car r) (cdr r))))
+    ((fx>= b nb) (cons dep-m wl))
+    (t
+      (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+        (xa-air-mslf-m8-dep-blks blocks (fx+ b 1) nb (if (null tm) nil (xa-air-term-args tm)) bi m8-m dep-m wl)))))
+;; Enqueue dependent variables whose defining instruction lost its mod-8 invariant.
+(def- xa-air-mslf-m8-push-deps (deps m8-m def-m vt wl)
+  (if (null deps)
+    wl
+    (let ((u (car deps)))
+      (xa-air-mslf-m8-push-deps (cdr deps) m8-m def-m vt
+        (if (and (has m8-m u) (let ((ins (get def-m u))) (or (null ins) (not (xa-air-mslf-inst-m8-p ins m8-m vt)))))
+          (cons u wl)
+          wl)))))
+;; Drain the mod-8 invalidation worklist to compute the exact greatest fixed point.
+(def- xa-air-mslf-m8-drain (wl m8-m def-m dep-m vt)
+  (if (null wl)
+    m8-m
+    (let ((v (car wl)))
+      (if (not (has m8-m v))
+        (xa-air-mslf-m8-drain (cdr wl) m8-m def-m dep-m vt)
+        (let ((m1 (del m8-m v)))
+          (xa-air-mslf-m8-drain (xa-air-mslf-m8-push-deps (get dep-m v) m1 def-m vt (cdr wl)) m1 def-m dep-m vt))))))
+;; Decode a plain `l.load`/`l.loadx`/`l.store`/`l.storex` address into canonical key and stride metadata.
+(def- xa-air-mslf-decode (op as m8-m)
+  (let* ((is-x (or (equal op "l.loadx") (equal op "l.storex")))
+         (is-s (or (equal op "l.store") (equal op "l.storex")))
+         (want (fx+ (if is-x 5 3) (if is-s 1 0))))
+    (if (not
+          (and (fx= (xa-list-len as) want) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type)
+               (eq (xa-air-v-op-tag (nth 1 as)) 'var)))
+      nil
+      (let* ((ty (str (xa-air-v-op-arg1 (nth 0 as))))
+             (w (cond ((equal ty "i32") 4) ((or (equal ty "i64") (equal ty "f64") (equal ty "val")) 8) (t 0)))
+             (b (xa-air-v-op-arg1 (nth 1 as))))
+        (cond
+          ((fx= w 0) nil)
+          ((not is-x)
+            (if (and (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 2 as))))
+              (let ((d (xa-air-v-op-arg1 (nth 2 as))))
+                (if (or (fx< d -1073741824) (fx> d 1073741824))
+                  nil
+                  (vec ty b nil 0 d w 0 (cat ty "|" b "||0|" (str d)))))
+              nil))
+          ((and (eq (xa-air-v-op-tag (nth 2 as)) 'var) (eq (xa-air-v-op-tag (nth 3 as)) 'imm-i)
+                (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 3 as))) (eq (xa-air-v-op-tag (nth 4 as)) 'imm-i)
+                (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 4 as))))
+            (let ((ix (xa-air-v-op-arg1 (nth 2 as)))
+                  (sc (xa-air-v-op-arg1 (nth 3 as)))
+                  (d (xa-air-v-op-arg1 (nth 4 as))))
+              (if (or (fx< d -1073741824) (fx> d 1073741824) (not (or (fx= sc 1) (fx= sc 2) (fx= sc 4) (fx= sc 8))))
+                nil
+                (vec ty b ix sc d w (if (has m8-m ix) (fx* 8 sc) sc) (cat ty "|" b "|" ix "|" (str sc) "|" (str d))))))
+          (t nil))))))
+;; Drop every entry in `mem-m` that may alias store descriptor `a` using modular stride disjointness.
+(def- xa-air-mslf-kill (ks (a vec) mem-m acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (e (get mem-m k))
+           (b (car e))
+           (disj
+             (if (not (equal (vec-ref a 1) (vec-ref b 1)))
+               nil
+               (let ((ia (vec-ref a 2))
+                     (ib (vec-ref b 2))
+                     (da (vec-ref a 4))
+                     (db (vec-ref b 4))
+                     (wa (vec-ref a 5))
+                     (wb (vec-ref b 5)))
+                 (if (or (and (null ia) (null ib))
+                         (and (not (null ia)) (not (null ib)) (equal ia ib) (fx= (vec-ref a 3) (vec-ref b 3))))
+                   (or (fx<= (fx+ da wa) db) (fx<= (fx+ db wb) da))
+                   (let* ((ma (vec-ref a 6))
+                          (mb (vec-ref b 6))
+                          (s (cond ((null ia) mb) ((null ib) ma) ((fx< ma mb) ma) (t mb))))
+                     (and (fx>= s 8) (fx= (fxand s (fx- s 1)) 0)
+                          (let ((r (fxand (fx- da db) (fx- s 1)))) (and (fx>= r wb) (fx<= r (fx- s wa)))))))))))
+      (xa-air-mslf-kill (cdr ks) a mem-m (if disj (put acc k e) acc)))))
+;; Step MSLF memory state across instruction vector `iv`, optionally forwarding dominated loads.
+(def- xa-air-mslf-step-iv ((iv vec) (i i64) (n i64) (b i64) vt db-m m8-m href-m dt mem-m sub-m rw-p acc chg)
+  (if (fx>= i n)
+    (list mem-m (if chg (xa-air-list-to-vec (reverse acc)) iv) sub-m chg)
+    (let* ((ins (vec-ref iv i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0)))
+           (as (xa-air-inst-args ins))
+           (ds (xa-air-inst-dsts ins))
+           (acc1 (if rw-p (cons ins acc) acc))
+           (plain (and (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins)))))
+      (cond
+        ((and plain (or (equal op "l.store") (equal op "l.storex")))
+          (let ((d (xa-air-mslf-decode op as m8-m)))
+            (if (null d)
+              (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt (map) sub-m rw-p acc1 chg)
+              (let* ((vop (if (equal op "l.store") (nth 3 as) (nth 5 as)))
+                     (m1 (if (fx= (map-len mem-m) 0) mem-m (xa-air-mslf-kill (map-keys mem-m) d mem-m (map))))
+                     (m2
+                       (if (and (eq (xa-air-v-op-tag vop) 'var) (equal (str (xa-air-v-op-type vop vt)) (vec-ref d 0))
+                                (or (fx< (map-len m1) 32) (has m1 (vec-ref d 7))))
+                         (put m1 (vec-ref d 7) (cons d (xa-air-v-op-arg1 vop)))
+                         m1)))
+                (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt m2 sub-m rw-p acc1 chg)))))
+        ((and rw-p (fx> (map-len mem-m) 0) plain (or (equal op "l.load") (equal op "l.loadx")) (pairp ds)
+              (null (cdr ds)))
+          (let ((d (xa-air-mslf-decode op as m8-m))
+                (dnm (xa-air-v-dst-name (car ds))))
+            (if (or (null d) (not (equal (str (xa-air-v-param-type (car ds))) (vec-ref d 0))))
+              (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt mem-m sub-m rw-p acc1 chg)
+              (let* ((hit (get mem-m (vec-ref d 7)))
+                     (da (if (null hit) nil (get db-m (cdr hit))))
+                     (dom-ok (and (not (null da)) (xa-air-v-dom-p da b dt)))
+                     (dir-v
+                       (if (and (not (null hit)) (not (has href-m dnm)) (equal (vec-ref (car hit) 7) (vec-ref d 7))
+                                dom-ok)
+                         (cdr hit)
+                         nil)))
+                (if (not (null dir-v))
+                  (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt mem-m
+                    (put sub-m dnm (let ((r (get sub-m dir-v))) (if (null r) (xa-air-vop dir-v) r))) rw-p acc t)
+                  (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt mem-m sub-m rw-p acc1 chg))))))
+        ((and (fx> (map-len mem-m) 0)
+              (let ((info (xa-air-op-info op)))
+                (or (null info) (xa-air-v-any-call-op-p op) (not (fx= (fxand (nth 4 info) 222) 0)))))
+          (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt (map) sub-m rw-p acc1 chg))
+        (t (xa-air-mslf-step-iv iv (fx+ i 1) n b vt db-m m8-m href-m dt mem-m sub-m rw-p acc1 chg))))))
+;; Intersect two available-store maps, keeping entries agreeing on identical stored SSA values.
+(def- xa-air-mslf-inter (ks m1 m2 acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (e1 (get m1 k))
+           (e2 (get m2 k)))
+      (xa-air-mslf-inter (cdr ks) m1 m2 (if (and (not (null e2)) (equal (cdr e1) (cdr e2))) (put acc k e1) acc)))))
+;; Join predecessor available-store maps at block entry (`strict-p` requires all predecessors defined).
+(def- xa-air-mslf-join (ps out-m strict-p cur)
+  (if (null ps)
+    (if (null cur) (map) cur)
+    (let ((p (car ps)))
+      (if (not (has out-m p))
+        (if strict-p (map) (xa-air-mslf-join (cdr ps) out-m strict-p cur))
+        (let ((pm (get out-m p)))
+          (cond
+            ((fx= (map-len pm) 0) (map))
+            ((null cur) (xa-air-mslf-join (cdr ps) out-m strict-p pm))
+            (t
+              (let ((m1 (xa-air-mslf-inter (map-keys cur) cur pm (map))))
+                (if (fx= (map-len m1) 0) (map) (xa-air-mslf-join (cdr ps) out-m strict-p m1))))))))))
+;; True when maps `m1` and `m2` store identical values for every key in `ks`.
+(def- xa-air-mslf-map-eq-ks (ks m1 m2) -> bool
+  (or (null ks)
+      (let* ((k (car ks))
+             (e1 (get m1 k))
+             (e2 (get m2 k)))
+        (and (not (null e2)) (equal (cdr e1) (cdr e2)) (xa-air-mslf-map-eq-ks (cdr ks) m1 m2)))))
+;; True when any block in `out-m` retains at least one available store entry.
+(def- xa-air-mslf-out-any-p (ks out-m) -> bool
+  (and (pairp ks) (or (fx> (map-len (get out-m (car ks))) 0) (xa-air-mslf-out-any-p (cdr ks) out-m))))
+;; Execute one forward RPO dataflow pass updating per-block available-store out-maps.
+(def- xa-air-mslf-df-pass (rpo (blocks vec) preds-m it vt db-m m8-m href-m st-m strict-p out-m chg any-ne)
+  (if (null rpo)
+    (list out-m chg any-ne)
+    (let* ((b (car rpo))
+           (blk (vec-ref blocks b))
+           (in-m
+             (if (or (fx= b 0) (has it (str (xa-air-blk-name blk)))
+                     (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+               (map)
+               (xa-air-mslf-join (get preds-m b) out-m strict-p nil)))
+           (om
+             (if (and (fx= (map-len in-m) 0) (not (has st-m b)))
+               in-m
+               (let ((iv (xa-air-blk-insts blk)))
+                 (nth 0 (xa-air-mslf-step-iv iv 0 (vec-len iv) b vt db-m m8-m href-m nil in-m (map) nil nil nil)))))
+           (old (get out-m b))
+           (diff
+             (or (null old) (not (fx= (map-len old) (map-len om))) (not (xa-air-mslf-map-eq-ks (map-keys old) old om)))))
+      (xa-air-mslf-df-pass (cdr rpo) blocks preds-m it vt db-m m8-m href-m st-m strict-p (put out-m b om)
+        (or chg diff) (or any-ne (fx> (map-len om) 0))))))
+;; Iterate forward available-store dataflow until convergence or iteration cap.
+(def- xa-air-mslf-df-fix (rpo (blocks vec) preds-m it vt db-m m8-m href-m st-m has-lh out-m (pass i64))
+  (let* ((strict-p (or (fx> pass 0) (not has-lh)))
+         (r (xa-air-mslf-df-pass rpo blocks preds-m it vt db-m m8-m href-m st-m strict-p out-m nil nil)))
+    (cond
+      ((or (not (nth 2 r)) (not has-lh) (and strict-p (not (nth 1 r)))) (nth 0 r))
+      ((fx>= pass 5) nil)
+      (t (xa-air-mslf-df-fix rpo blocks preds-m it vt db-m m8-m href-m st-m has-lh (nth 0 r) (fx+ pass 1))))))
+;; Apply forwarded load value substitutions `sub-m` across all blocks and terminators.
+(def- xa-air-mslf-sub-blks ((blocks vec) (b i64) (nb i64) sub-m acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b))
+           (tm (xa-air-blk-term blk))
+           (tm1
+             (if (null tm)
+               nil
+               (xa-air-mk-term (xa-air-term-op tm) (xa-air-opt-subst-ops (xa-air-term-args tm) sub-m nil)
+                 (xa-air-term-src tm) (xa-air-term-attrs tm)))))
+      (xa-air-mslf-sub-blks blocks (fx+ b 1) nb sub-m
+        (cons
+          (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+            (xa-air-r2rl-sub-insts (xa-air-blk-insts blk) sub-m) tm1 (xa-air-blk-attrs blk))
+          acc)))))
+;; Rewrite blocks in RPO by forwarding dominated loads from converged `out-m`.
+(def- xa-air-mslf-rw-rpo (rpo (blocks vec) preds-m it vt db-m m8-m href-m st-m ld-m dt out-m sub-m ed-m chg)
+  (if (null rpo)
+    (list ed-m sub-m chg)
+    (let* ((b (car rpo))
+           (blk (vec-ref blocks b)))
+      (if (not (has ld-m b))
+        (xa-air-mslf-rw-rpo (cdr rpo) blocks preds-m it vt db-m m8-m href-m st-m ld-m dt out-m sub-m ed-m chg)
+        (let ((in-m
+                (if (or (fx= b 0) (has it (str (xa-air-blk-name blk)))
+                        (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+                  (map)
+                  (xa-air-mslf-join (get preds-m b) out-m t nil))))
+          (if (and (fx= (map-len in-m) 0) (not (has st-m b)))
+            (xa-air-mslf-rw-rpo (cdr rpo) blocks preds-m it vt db-m m8-m href-m st-m ld-m dt out-m sub-m ed-m chg)
+            (let* ((iv (xa-air-blk-insts blk))
+                   (sr (xa-air-mslf-step-iv iv 0 (vec-len iv) b vt db-m m8-m href-m dt in-m sub-m t nil nil))
+                   (ed1
+                     (if (nth 3 sr)
+                       (put ed-m b
+                         (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 1 sr)
+                           (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
+                       ed-m)))
+              (xa-air-mslf-rw-rpo (cdr rpo) blocks preds-m it vt db-m m8-m href-m st-m ld-m dt out-m (nth 2 sr) ed1
+                (or chg (nth 3 sr))))))))))
+;; Run modular strided store-to-load forwarding (MSLF) on one function.
+(def- xa-air-opt-mod-slf-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0))
+         (at (xa-air-fn-attrs fn)))
+    (if (or (fx< nb 1) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-ptw-cold-wrap-p fn)
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
+            (xa-air-v-has-attr-p at "wproof-body") (not (xa-air-mslf-has-mx-u blocks 0 nb nil 0 0 0 0 nil))
+            (not (xa-air-r4-no-reg-p blocks 0 nb)) (xa-air-opt-has-handler-p blocks 0 nb))
+      fn
+      (let* ((bi (xa-air-fn-blkidx fn))
+             (vt (xa-air-fn-valtbl fn))
+             (has-lh (xa-air-r2-has-lh-p blocks 0 nb))
+             (pri (if (fx= nb 1) (list (map) '(0) (put (map) 0 0)) (xa-air-opt-blks-pri blocks bi)))
+             (preds-m (nth 0 pri))
+             (rpo (nth 1 pri))
+             (idom (nth 2 pri)))
+        (if (not (fx= (xa-list-len rpo) nb))
+          fn
+          (let* ((it (map))
+                 (sc (xa-air-mslf-scan-u blocks 0 nb nil 0 0 it (map) (map) (map) (map) (map) (map) (map)))
+                 (def-m (nth 0 sc))
+                 (db-m (nth 1 sc))
+                 (m8-0 (nth 2 sc))
+                 (href-m (nth 3 sc))
+                 (st-m (nth 4 sc))
+                 (ld-m (nth 5 sc))
+                 (mx-m (nth 6 sc))
+                 (m8-m
+                   (if (and (fx> (map-len m8-0) 0) (xa-air-r4hr-any-in-m (map-keys mx-m) m8-0))
+                     (let* ((r1 (xa-air-mslf-m8-dep-defs (map-keys m8-0) def-m m8-0 vt (map) nil))
+                            (r2 (xa-air-mslf-m8-dep-blks blocks 0 nb nil bi m8-0 (car r1) (cdr r1))))
+                       (xa-air-mslf-m8-drain (cdr r2) m8-0 def-m (car r2) vt))
+                     (map)))
+                 (out-m (xa-air-mslf-df-fix rpo blocks preds-m it vt db-m m8-m href-m st-m has-lh (map) 0))
+                 (f1
+                   (if (or (null out-m)
+                           (and (not (xa-air-mslf-out-any-p (map-keys out-m) out-m))
+                                (not (xa-air-r4hr-any-in-m (map-keys st-m) ld-m))))
+                     fn
+                     (let* ((dt (xa-air-v-dom-euler idom nb))
+                            (rw
+                              (xa-air-mslf-rw-rpo rpo blocks preds-m it vt db-m m8-m href-m st-m ld-m dt out-m (map)
+                                (map) nil)))
+                       (if (not (nth 2 rw))
+                         fn
+                         (let ((sm (nth 1 rw)))
+                           (if (and (fx> (map-len sm) 0) (not (xa-air-r2u-facts-clean-p fn blocks sm)))
+                             fn
+                             (let* ((b1 (xa-air-r2-apply-edits blocks 0 nb (nth 0 rw) nil))
+                                    (b2 (if (fx= (map-len sm) 0) b1 (xa-air-mslf-sub-blks b1 0 nb sm nil))))
+                               (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn b2))))))))))
+            (if (eq f1 fn) fn (xa-air-opt-r17-stlf-sink-fn f1))))))))
+;; Sequential MSLF loop for small/medium modules (avoids `pmap-vec` dispatch overhead).
+(def- xa-air-mslf-mod-loop (fns acc)
+  (if (null fns) (reverse acc) (xa-air-mslf-mod-loop (cdr fns) (cons (xa-air-opt-mod-slf-fn (car fns)) acc))))
+;; Module entry running MSLF sequentially for small/medium modules and via `pmap-vec` for large ones.
+(def xa-air-opt-mod-slf-fns (fns)
+  (if (fx< (xa-list-len fns) 256)
+    (xa-air-mslf-mod-loop fns nil)
+    (xa-be-x64-vec-to-list (pmap-vec xa-air-opt-mod-slf-fn (xa-air-list-to-vec fns)))))

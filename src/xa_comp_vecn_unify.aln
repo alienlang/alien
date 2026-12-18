@@ -1127,7 +1127,7 @@
     nil))
 
 ;; Verifies that `raw-hn` resolves to its builtin identity (not shadowed locally or in module defs/sigs).
-(def- xa-vlu-unshadowed-bi-p (raw-hn env state)
+(def- xa-vlu-unshadowed-bi-p (raw-hn env (state vec))
   (or (xa-bi-alias-p raw-hn)
     (and (null (xa-avl-get raw-hn (car env))) (null (xa-sb-has-p raw-hn (vec-ref state 1)))
       (null (xa-gtyp-raw-signature raw-hn state)) (null (xa-sb-has-p raw-hn (vec-ref state 2))))))
@@ -1285,7 +1285,7 @@
     (t (list "g" "vec" (list elem)))))
 
 ;; Unifies two `"vec"` element types nominally and invariantly for `vec-append`, returning `(elem . dyn')`.
-(def- xa-vlu-elem-unify-nom (e1 e2 empty1 empty2 state dyn)
+(def- xa-vlu-elem-unify-nom (e1 e2 empty1 empty2 (state vec) dyn)
   (let* ((sub (car dyn)) (d1 (xa-gtyp-deref e1 sub)) (d2 (xa-gtyp-deref e2 sub)))
     (cond
       ((and empty1 (null d1)) (cons d2 dyn))
@@ -1345,7 +1345,7 @@
          (cons (xa-vlu-mk-vec-res fam (car er) (if (null len0) nil (xa-vlin-add len0 1)) (xa-vlu-facts (car dyn1))) dyn1))))))
 
 ;; Checks the pushed element `tx` against `fam`/`elem`, returning `(result-elem . dyn')`.
-(def- xa-vlu-push-chk-elem (fam elem empty0 tx state dyn)
+(def- xa-vlu-push-chk-elem (fam elem empty0 tx (state vec) dyn)
   (let* ((sub (car dyn)) (dt (xa-gtyp-deref tx sub)) (de (xa-gtyp-deref elem sub)))
     (cond
       ((not (equal fam "vec"))

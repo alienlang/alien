@@ -577,7 +577,7 @@
     (t (xa-xao6-msort-str-runs (xa-xao6-merge-str-pass runs nil)))))
 
 ;; Deterministically sort a list of strings via natural merge sort for `XAO7` binary maps.
-(def- xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
+(def xa-xao6-sort-str-list ((xs xa-comp-str-list)) -> xa-comp-str-list
   (if (or (null xs) (null (cdr xs)))
     xs
     (xa-xao6-msort-str-runs (xa-xao6-runs-str xs nil nil))))
@@ -1966,7 +1966,7 @@
 ;; Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
 ;; and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
 ;; build-mode suffix, which keys the XAO cache).
-(def xa-xao-fp-contract-key (mode)
+(def- xa-xao-fp-contract-key (mode)
   (if (equal mode "fast") "fp-contract=fast" ""))
 
 ;; Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) and `--otel` to `cmod`.

@@ -1382,7 +1382,7 @@
 ;; candidates (never globally exempting guarded params), solves path-sensitive forward-intersection guard facts bound
 ;; strictly to fused `l.and 7 + l.eq/ne 0 + br` edges, and runs a greatest-fixpoint `vkind = 1, nfx = 0` proof over
 ;; RA's `loc-map`, CSP `save-plan`, instructions, and phi/back-edge joins (including loop-header block 0).
-(def xa-be-x64-r1w-param-ra-fn (fn mfn vmap ra fn-lbl-map ipra-m)
+(def- xa-be-x64-r1w-param-ra-fn (fn mfn vmap ra fn-lbl-map ipra-m)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blocks)))
     (if (fx= nb 0) nil
       (let ((pm0 (xa-be-x64-r1w-fix-params (xa-air-fn-params fn) (map))))
@@ -1991,7 +1991,7 @@
 ;; `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
 ;; table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
 ;; units); it doubles as the assembler seed since no referenced external is a unit-local label.
-(def xa-be-x64-emit-jit (u-irs init-ir top-irs udata symalist jitvbase)
+(def- xa-be-x64-emit-jit (u-irs init-ir top-irs udata symalist jitvbase)
   (let* ((u-n (xa-be-x64-jit-norm-irs u-irs nil))
          (init-n (xa-norm-insts init-ir))
          (top-n (xa-be-x64-jit-norm-irs top-irs nil))
@@ -2231,7 +2231,7 @@
 ;; Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
 ;; sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
 ;; `xa_init_program` exactly like the AOT layout so top-level quotes and backtraces behave identically.
-(def xa-be-x64-compile-jit-from-cmod (cmod0 symalist jitvbase)
+(def- xa-be-x64-compile-jit-from-cmod (cmod0 symalist jitvbase)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "jit" t nil)))
@@ -2417,7 +2417,7 @@
       (equal op "l.le") (equal op "l.lt") (equal op "l.ge") (equal op "l.gt")
       (equal op "l.eq") (equal op "l.ne")))
 ;; If non-cold 0-param single-pred block `gid` holds <= 1 pure cmp inst ending in `br` to a tiny latch `L`, return `L` else nil.
-(def- xa-be-x64-r4-fast-guard-latch ((gid i64) (b i64) blks blkidx pred-cnt)
+(def- xa-be-x64-r4-fast-guard-latch ((gid i64) (b i64) (blks vec) blkidx pred-cnt)
   (if (or (fx<= gid 0) (fx= gid b) (not (equal (get pred-cnt gid) 1))) nil
     (let* ((gblk (vec-ref blks gid)) (gt (xa-air-blk-term gblk)) (gat (xa-air-blk-attrs gblk)) (giv (xa-air-blk-insts gblk)))
       (if (or (pairp (xa-air-blk-params gblk)) (fx> (vec-len giv) 1)
@@ -2448,7 +2448,7 @@
         ((fx= (car ord) aft) (xa-be-x64-r3-ins-after (cdr ord) aft mv (cons mv (cons (car ord) acc))))
         (t (xa-be-x64-r3-ins-after (cdr ord) aft mv (cons (car ord) acc)))))
 
-(def- xa-be-x64-r3-latch-find (ord blks blkidx pred-cnt)
+(def- xa-be-x64-r3-latch-find (ord (blks vec) blkidx pred-cnt)
   (if (or (null ord) (null (cdr ord))) nil
     (let* ((b (car ord)) (nx (cadr ord)) (blk (vec-ref blks b)) (tm (xa-air-blk-term blk)))
       (if (or (null tm) (not (equal (str (xa-air-term-op tm)) "br"))
@@ -2734,9 +2734,15 @@
 (def xa-be-x64-lcf-skip-lbls (xs)
   (if (and (pairp xs) (fx= (car (car xs)) 0) (xa-be-x64-peep-local-lbl-p (nth 1 (car xs))))
     (xa-be-x64-lcf-skip-lbls (cdr xs)) xs))
+;; True when list `xs` has at least `n` elements in O(min(n, len)) bounded time (never walks the full tail).
+(def xa-list-has-n-p (xs (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((null xs) nil)
+    (t (xa-list-has-n-p (cdr xs) (fx- n 1)))))
 ;; Match cached-index sign-extending load `(120 ri A breg off) (22 ri lim) (5|6 "ae" _) [(0 _)*] (34 ri shk) (120 rv A ri disp)`.
 (def xa-be-x64-lcf-match-cld (xs)
-  (if (fx< (xa-list-len xs) 5) nil
+  (if (not (xa-list-has-n-p xs 5)) nil
     (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (r3 (xa-be-x64-lcf-skip-lbls (cddr (cdr xs)))))
       (if (not (and (fx= (car i0) 120) (fx= (car i1) 22) (or (fx= (car i2) 5) (fx= (car i2) 6))
                     (equal (nth 1 i2) "ae") (pairp r3) (pairp (cdr r3)))) nil

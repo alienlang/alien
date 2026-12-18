@@ -1648,20 +1648,29 @@
         ((eq tg 'sw-arm) (xa-air-dbp-inst-tgts-ops (cons (nth 2 op) (cdr ops)) m))
         (t (xa-air-dbp-inst-tgts-ops (cdr ops) m))))))
 
-;; Scan all instructions of `blks` collecting instruction-referenced block names into `m`.
-(def xa-air-dbp-inst-tgts-blks (blks (b i64) (nb i64) m)
+;; Private inner block scan for `xa-air-dbp-inst-tgts-blks` (zero per-block `vec`/`i64` guards).
+(def- xa-air-dbp-inst-tgts-lp ((blks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
-    (let* ((insts (xa-air-blk-insts (vec-ref blks b)))
+    (let* ((blk (vec-ref blks b))
+           (insts (if (vecp blk) (vec-ref blk 4) (xa-air-blk-insts blk)))
            (m1 (xa-air-dbp-inst-tgts-is insts 0 (vec-len insts) m)))
-      (xa-air-dbp-inst-tgts-blks blks (fx+ b 1) nb m1))))
+      (xa-air-dbp-inst-tgts-lp blks (fx+ b 1) nb m1))))
+
+;; Scan all instructions of `blks` collecting instruction-referenced block names into `m`.
+(def xa-air-dbp-inst-tgts-blks ((blks vec) (b i64) (nb i64) m)
+  (xa-air-dbp-inst-tgts-lp blks b nb m))
 
 ;; Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
-(def- xa-air-dbp-inst-tgts-is (insts (i i64) (n i64) m)
+(def- xa-air-dbp-inst-tgts-is ((insts vec) (i i64) (n i64) m)
   (if (fx>= i n) m
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+    (let* ((ins (vec-ref insts i))
+           (ivp (vecp ins))
+           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
+           (hit (or (eq op0 'h.case) (eq op0 'h.catch.enter)
+                    (and (stringp op0) (fx>= (len op0) 6) (fx= (char-code-at op0 0) 104)
+                         (or (equal op0 "h.case") (equal op0 "h.catch.enter"))))))
       (xa-air-dbp-inst-tgts-is insts (fx+ i 1) n
-        (if (and (fx> (len op) 1) (fx= (char-code-at op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
-          (xa-air-dbp-inst-tgts-ops (xa-air-inst-args ins) m) m)))))
+        (if hit (xa-air-dbp-inst-tgts-ops (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) m) m)))))
 
 ;; Mark every string/symbol name referenced inside relational `facts` (e.g. `len-of`, `len-lin`) as used.
 (def xa-air-dbp-mark-facts (stk used-m)
@@ -2001,7 +2010,7 @@
 
 ;; True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
 ;; loop-invariant block param passed unchanged on the back-edge!).
-(def- xa-air-uiv-inv-src (opnd pre-bid hbid blks valtbl)
+(def- xa-air-uiv-inv-src (opnd pre-bid hbid (blks vec) valtbl)
   (let ((tg (xa-air-v-op-tag opnd)))
     (cond
       ((eq tg 'imm-i) (cons 'imm (/ (xa-air-v-op-arg1 opnd) 8)))
@@ -2116,7 +2125,7 @@
 (def- xa-air-uiv-add-id-sars (sars m) (if (null sars) m (xa-air-uiv-add-id-sars (cdr sars) (put m (car sars) 'id))))
 
 ;; Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
-(def- xa-air-uiv-try-param (fn blks hbid pre-bid (pos i64) valtbl)
+(def- xa-air-uiv-try-param (fn (blks vec) hbid pre-bid (pos i64) valtbl)
   (let* ((hblk (vec-ref blks hbid)) (hname (str (xa-air-blk-name hblk)))
          (p (nth pos (xa-air-blk-params hblk))) (iv (xa-air-v-param-name p))
          (iv-fs (xa-air-v-param-facts p))
@@ -2180,7 +2189,7 @@
       (if (null src) nil (xa-air-uiv-build-cmps (cdr cmps) pre-bid hbid blks valtbl (cons (cons (car (car cmps)) src) acc))))))
 
 ;; Apply the verified tagged-IV unboxing transformation and run `xa-air-opt-l-fn-pre` to fold offsets.
-(def- xa-air-uiv-apply (fn blks hbid pre-bid back-bid pos iv iv-bits init-op add-var step-src back-var sub8-m sar-m lim-r)
+(def- xa-air-uiv-apply (fn (blks vec) hbid pre-bid back-bid pos iv iv-bits init-op add-var step-src back-var sub8-m sar-m lim-r)
   (let* ((hblk (vec-ref blks hbid)) (hname (str (xa-air-blk-name hblk)))
          (pblk (vec-ref blks pre-bid)) (pinsts (xa-air-blk-insts pblk))
          (iv-u (cat "uiv_" iv))
@@ -2228,7 +2237,7 @@
       (xa-air-uiv-scan-blks fn blks 1 nb (xa-air-fn-valtbl fn) (xa-air-dbp-inst-tgts-blks blks 0 nb (map))))))
 
 ;; Walk blocks `b..nb-1` looking for one unboxable tagged-fixnum IV.
-(def- xa-air-uiv-scan-blks (fn blks (b i64) (nb i64) valtbl inst-tgts)
+(def- xa-air-uiv-scan-blks (fn (blks vec) (b i64) (nb i64) valtbl inst-tgts)
   (if (fx>= b nb) fn
     (let* ((blk (vec-ref blks b)) (bn (str (xa-air-blk-name blk))) (pblk (vec-ref blks (fx- b 1)))
            (ptm (xa-air-blk-term pblk))
@@ -2844,7 +2853,7 @@
       (xa-air-opt-lv-fmm-join128 (cdr items) (cdr prs) vty128 (cdr cb) fx (cons (car cb) acc)))))
 
 ;; Build a 256-bit or 512-bit `min`/`max` horizontal exit block (`vextractf64x4` + `vextractf128` + `v.zeroupper` + 128-bit fold + `0.0` guard).
-(def- xa-air-opt-lv-fmm-wide-exit (ve-nm lp dps spec vty (tb i64) fx taken)
+(def- xa-air-opt-lv-fmm-wide-exit (ve-nm (lp vec) dps spec vty (tb i64) fx taken)
   (let* ((ety (vec-ref spec 0)) (f32-p (equal ety "f32")) (items (vec-ref spec 1)) (cprs (vec-ref spec 2))
          (vty256 (list 'vec ety (if f32-p 8 4))) (vty128 (list 'vec ety (if f32-p 4 2)))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))

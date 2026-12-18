@@ -224,7 +224,7 @@
   (and (symbolp x) (let ((s (str x))) (and (> (len s) 0) (equal (at s 0) 33)))))
 
 ;; Separates an optional `!cap` or `(!c1 !c2)` capability annotation from a `defun` body.
-(def xa-defun-split-cap (rest)
+(def- xa-defun-split-cap (rest)
   (if (and (pairp rest) (pairp (cdr rest)))
     (let ((c0 (car rest)))
       (cond
@@ -308,7 +308,7 @@
 
 ;; Recognizes a closed union TYPE argument `(or T1 T2 ...)` (nested unions and `nil` members included), so the `or`
 ;; refinement head never swallows the element type of `-> (<container> (or ...))`.
-(def xa-ret-or-type-union-p (p0 ctx)
+(def- xa-ret-or-type-union-p (p0 ctx)
   (and (xa-ret-or-union-shape-p p0)
     (xa-ret-or-type-args-loop (cdr p0) ctx)))
 
@@ -602,7 +602,7 @@
 
 ;; Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated. The updated
 ;; container of an in-place SIMD/beam builtin (xa-uq-ro-upd-idx) counts as mutated like a `put`/`*-set` target.
-(def xa-cc-mut-finish-call (hn pvals env mut kstk state)
+(def- xa-cc-mut-finish-call (hn pvals env mut kstk state)
   (let* ((is-bi (xa-bi-alias-p hn))
          (bhn (if is-bi (xa-bi-name hn) hn))
          (funs (nth 0 state)))
@@ -926,7 +926,7 @@
 
 ;; Heuristic identifying type expressions in 2-element lists to disambiguate `(defstruct S (x T))` vs
 ;; `(defstruct S (x y))`.
-(def xa-mac-field-texpr-p-in (texpr stbl tpset)
+(def- xa-mac-field-texpr-p-in (texpr stbl tpset)
   (cond
     ((xa-is-type-expr-loop (list (cons texpr nil)) stbl nil tpset nil t) t)
     ((and (pairp texpr) (xa-asm-proper-list-p texpr) (symbolp (car texpr))) t)
@@ -961,13 +961,13 @@
           r2)))))
 
 ;; Deterministic polynomial hash (mod 100000) seeding an ADT's variant discriminant base tag.
-(def xa-data-str-hash (s i n acc)
+(def- xa-data-str-hash (s i n acc)
   (if (>= i n)
     acc
     (xa-data-str-hash s (+ i 1) n (mod (+ (* acc 31) (char-code-at s i)) 100000))))
 
 ;; Linear-probing allocator assigning each ADT a collision-free 64-tag discriminant range starting at 1000.
-(def xa-data-alloc-base-loop (h cnt stbl)
+(def- xa-data-alloc-base-loop (h cnt stbl)
   (if (>= cnt 100000)
     (error "Data error: exhausted ADT tag space")
     (let ((base (+ 1000 (* h 64))))
@@ -995,7 +995,7 @@
     (xa-mac-struct-ftypes-in (cdr fields) stbl tpset (cons (xa-mac-field-type-in (car fields) stbl tpset) acc))))
 
 ;; Collects raw surface field type expressions for generic instantiation and static typechecking.
-(def xa-mac-struct-rawftypes (fields acc)
+(def- xa-mac-struct-rawftypes (fields acc)
   (if (null fields)
     (reverse acc)
     (let* ((sp (car fields))

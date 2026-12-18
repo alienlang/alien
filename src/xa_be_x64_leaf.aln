@@ -679,7 +679,7 @@
 
 ;; Emit a Win64 C-ABI 0-arg lifecycle wrapper saving all Win64 nonvol GPRs + xmm6..15 around call target and
 ;; preserving the caller's GetLastError value across the runtime call (design 5.2: every C-callable entrypoint).
-(def- xa-be-x64-win64-life-wrap0 (c-sym rt-sym)
+(def xa-be-x64-win64-life-wrap0 (c-sym rt-sym)
   (let* ((a0 (xa-be-x64-win64-save-xmms 6
                (list '(12 4 216)
                      '(18 15) '(18 14) '(18 13) '(18 12)
@@ -1025,10 +1025,13 @@
        (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
          (or (not (pairp rem)) (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)
              (not (and (or (fx= tb 32) (fx= tb 64)) (or (equal ety "f64") (equal ety "f32")))))))
-      ((equal opstr "v.pack")
+      ((or (equal opstr "v.pack") (equal opstr "v.packh"))
        (or (not (pairp (cdr rem))) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
-           (fx< (xa-be-x64-ra-op-xmm (nth 0 rem) vmap loc-map) 0)
-           (fx< (xa-be-x64-ra-op-xmm (nth 1 rem) vmap loc-map) 0)))
+           (if (and (equal opstr "v.pack") (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32")
+                    (equal (str (xa-air-v-op-type (nth 0 rem) valtbl)) "i64"))
+             nil
+             (or (fx< (xa-be-x64-ra-op-xmm (nth 0 rem) vmap loc-map) 0)
+                 (fx< (xa-be-x64-ra-op-xmm (nth 1 rem) vmap loc-map) 0)))))
       ((equal opstr "v.extract")
        (let ((sb (if (pairp rem) (xa-be-x64-v-bytes (xa-air-v-op-type (car rem) valtbl)) 0)))
          (or (not (pairp rem)) (not (or (fx= sb 32) (fx= sb 64)))
@@ -1041,7 +1044,7 @@
       (t t))))
 
 ;; True when a 256/512-bit `v.broadcast` of `(car rem)` into `d0-ty` has no register-resident lowering.
-(def xa-be-x64-wide-bcast-bad-p (rem d0-ty vmap loc-map)
+(def- xa-be-x64-wide-bcast-bad-p (rem d0-ty vmap loc-map)
   (if (not (pairp rem))
     t
     (let* ((src (car rem))
@@ -1091,7 +1094,7 @@
     (t (xa-be-x64-wide-unlowered-blks blocks (fx+ b 1) nb valtbl vmap loc-map))))
 
 ;; Scan of xa-be-x64-wide-unlowered-p over the instructions i.. of one block.
-(def- xa-be-x64-wide-unlowered-insts (insts (i i64) valtbl vmap loc-map)
+(def- xa-be-x64-wide-unlowered-insts ((insts vec) (i i64) valtbl vmap loc-map)
   (cond
     ((fx>= i (vec-len insts)) nil)
     ((xa-be-x64-wide-inst-bad-p (vec-ref insts i) valtbl vmap loc-map) t)
@@ -2297,7 +2300,7 @@
                (label 98) (vzeroupper) (mov-ri 0 -1) (add-ri 4 72) (ret) (label 99) (vzeroupper) (mov-rr 0 8) (add-ri 4 72) (ret)))))
 
 ;; Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
-(def xa-x64-media-leaf-ir (fname)
+(def- xa-x64-media-leaf-ir (fname)
   (let ((r4 (xa-x64-r4-media-leaf-ir fname)))
     (cond
       ((not (null r4)) r4)

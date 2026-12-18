@@ -109,7 +109,7 @@
 
 ;; Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
 ;; tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
-(def xa-nt-chk-nested (cur stk)
+(def- xa-nt-chk-nested (cur stk)
   (cond
     ((not (pairp cur)) (if (null stk) t (xa-nt-chk-nested (car stk) (cdr stk))))
     ((not (pairp (car cur))) (xa-nt-chk-nested (cdr cur) stk))
@@ -558,7 +558,7 @@
 ;; expected, of newtype `own`); `hm` maps each generated name to its newtype (seeded with the imported newtypes') and
 ;; `defs` lists every other name, newest first, so the first clashing definition in source order is the one reported
 ;; (as `alien-eval` reports it). The embedded stdlib block (`instd`) is skipped: a helper may shadow a stdlib name.
-(def xa-nt-chk-helper-redefs (forms st pend own hm defs instd)
+(def- xa-nt-chk-helper-redefs (forms st pend own hm defs instd)
   (if (null (pairp forms))
     (if (null hm) t (xa-nt-chk-helper-hits (reverse defs) hm))
     (let* ((f (xa-nt-unwrap-top (car forms)))
@@ -1269,7 +1269,7 @@
     (t 0)))
 
 ;; Mono union code of a generic term (members of `("or" ...)` and `("?" x)` flattened, `nil` kept).
-(def xa-nt-gcode (t0 dyn st)
+(def- xa-nt-gcode (t0 dyn st)
   (let ((d (xa-gtyp-deref t0 (car dyn))))
     (cond
       ((xa-gtyp-tag-p d "?") (cons 'or (cons "nil" (xa-nt-gcode-list (list (nth 1 d)) dyn st nil))))

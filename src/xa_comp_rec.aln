@@ -619,7 +619,7 @@
 (def xa-rec-palias-p (e) (and (pairp e) (equal (car e) " ?palias")))
 ;; Body of parameterized alias entry `e` instantiated with type arguments `args`, or nil when `e` is no such
 ;; entry or the arity differs.
-(def- xa-rec-palias-app (e args)
+(def xa-rec-palias-app (e args)
   (if (and (xa-rec-palias-p e) (equal (xa-list-len (nth 1 e)) (xa-list-len args)))
     (xa-rec-psubst (nth 2 e) (xa-ta-bind-submap (nth 1 e) args nil))
     nil))
@@ -771,7 +771,7 @@
      (xa-air-l-guard-kind-sym fc))
     (t 'none)))
 ;; Closed-world field table `(open-p (key required-p fkind) ...)` of a record's canonical text.
-(def xa-rec-cw-fields (canon)
+(def- xa-rec-cw-fields (canon)
   (let ((pr (xa-rec-code-parse (cat "rec:" canon))))
     (cons (xa-rec-p-open pr) (xa-rec-cw-fields-loop (xa-rec-p-fields pr) nil))))
 ;; Worker of `xa-rec-cw-fields` over parsed `(key req canonT)` fields.
@@ -903,7 +903,7 @@
   (let ((hit (xa-sb-get-val canon (vec-ref ctx 9))))
     (if (null hit) (xa-rec-cw-fields canon) hit)))
 ;; Context with `canon`'s closed-world field table memoized in slot 9 (field tables are never nil).
-(def- xa-rec-cw-memo-fill (canon ctx)
+(def- xa-rec-cw-memo-fill (canon (ctx vec))
   (if (xa-sb-has-p canon (vec-ref ctx 9))
     ctx
     (xa-air-l-cw-ctx-set ctx 9 (xa-sb-put canon (xa-rec-cw-fields canon) (vec-ref ctx 9)))))
@@ -1082,7 +1082,7 @@
               (xa-air-l-cw-scan-logged defs sqs dm (cdr fx) sctx (map)))))))))
 ;; Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
 ;; else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
-(def xa-cwh-solve (defs sqs cands fn-sigs elig)
+(def- xa-cwh-solve (defs sqs cands fn-sigs elig)
   (let* ((ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
          (b0 (xa-cwh-pass-raw defs sqs ir cands fn-sigs elig (map)))
          (sr0 (nth 0 b0))
@@ -1323,9 +1323,9 @@
 ;;; twins are 100% `nogc`/`nhr`/`ipra`, retargeting interior calls to
 ;;; `<callee>__pwf`, and running full AIR-L GVN/KB/LICM cleanup.
 
-(def- xa-air-ptw-kind-ok-p (k) (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8) (eq k 'strbuf)))
+(def xa-air-ptw-kind-ok-p (k) (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8) (eq k 'strbuf)))
 
-(def- xa-air-ptw-kind-str (k)
+(def xa-air-ptw-kind-str (k)
   (cond
     ((eq k 'i64) "i64-vec")
     ((eq k 'f64) "f64-vec")
@@ -1335,7 +1335,7 @@
     ((eq k 'strbuf) "strbuf")
     (t nil)))
 
-(def- xa-air-ptw-trap-rt-p (rtn)
+(def xa-air-ptw-trap-rt-p (rtn)
   (and (stringp rtn) (not (equal rtn "rt_err_i64_msg"))
        (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
            (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err"))))
@@ -1348,15 +1348,15 @@
   (xa-set-has rtn
     " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_char_code rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_caar rt_b_cadr rt_b_cdar rt_b_cddr rt_b_string_eq_at rt_b_str_eq rt_str_range_eq rt_b_slice_eq rt_b_slice_len rt_b_slice_ref rt_b_string_find rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_non_ascii rt_b_bytes_find_json_special rt_b_bytes_find_html_special rt_b_bytes_skip_ws rt_b_bytes_skip_json_ws rt_b_bytes_scan_atom rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_len rt_b_length rt_b_nth rt_b_map_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_i32_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_eq rt_b_equal rt_equal_bool rt_b_member rt_b_assoc rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz rt_b_map_get rt_b_map_has rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_map_get_str_range rt_b_bytes_crc32c rt_b_crc32_ieee_str rt_b_crc32_ieee_u8_vec rt_b_adler32_update rt_b_adler32_combine rt_b_bytes_xxh32 rt_b_bytes_xxh64_low rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at "))
 
-(def- xa-air-ptw-fbip-rt-p (rtn) (let ((k (xa-air-pwf-rt-kind rtn))) (and (not (null k)) (xa-air-ptw-kind-ok-p k))))
+(def xa-air-ptw-fbip-rt-p (rtn) (let ((k (xa-air-pwf-rt-kind rtn))) (and (not (null k)) (xa-air-ptw-kind-ok-p k))))
 
-(def- xa-air-ptw-sites-kind-ok-p (sites)
+(def xa-air-ptw-sites-kind-ok-p (sites)
   (cond
     ((null sites) t)
     ((not (xa-air-ptw-kind-ok-p (nth 5 (car sites)))) nil)
     (t (xa-air-ptw-sites-kind-ok-p (cdr sites)))))
 
-(def- xa-air-ptw-has-pfx-p (ks)
+(def xa-air-ptw-has-pfx-p (ks)
   (cond
     ((null ks) nil)
     ((and (stringp (car ks)) (string-eq-at (car ks) 0 "ptw_")) t)
@@ -1388,7 +1388,7 @@
            (ok (and (not (null m)) (fx= (xa-air-ipa-get-cnt uses (nth 7 m)) 2) (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1))))
       (xa-air-ptw-collect-fbox-blks blocks (fx+ b 1) nb uses (if ok (put acc b t) acc)))))
 
-(def- xa-air-ptw-ovf-alu-p (op) (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")))
+(def xa-air-ptw-ovf-alu-p (op) (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")))
 
 (def- xa-air-ptw-match-fbox-cold (blk)
   (let* ((insts (xa-air-blk-insts blk))
@@ -1615,7 +1615,7 @@
                (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp)))))
         (t (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))))))
 
-(def- xa-air-ptw-kill-dsts (ds st)
+(def xa-air-ptw-kill-dsts (ds st)
   (if (null ds) st (xa-air-ptw-kill-dsts (cdr ds) (xa-air-pwf-kill st (xa-air-v-dst-name (car ds))))))
 
 (def- xa-air-ptw-meet-two (ks m1 m2 acc)
@@ -1624,7 +1624,7 @@
            (mv (xa-air-ptw-meet-val (get m1 k) (get m2 k))))
       (xa-air-ptw-meet-two (cdr ks) m1 m2 (if (null mv) acc (put acc k mv))))))
 
-(def- xa-air-ptw-join-edges (es exits params pacc st-acc first-p strict-p deadf)
+(def xa-air-ptw-join-edges (es exits params pacc st-acc first-p strict-p deadf)
   (if (null es) (cons st-acc pacc)
     (let* ((e (car es))
            (pr (nth 0 e)))
@@ -1648,7 +1648,7 @@
            (np (if (null mv) (xa-air-pwf-kill pacc pn) (put pacc pn mv))))
       (xa-air-ptw-join-pargs (cdr params) (cdr eargs) pst np first-p (fx+ idx 1)))))
 ;; Remove every block parameter name from `st` before merging incoming edge-argument provenance.
-(def- xa-air-ptw-kill-params (params st)
+(def xa-air-ptw-kill-params (params st)
   (if (null params) st (xa-air-ptw-kill-params (cdr params) (xa-air-pwf-kill st (xa-air-v-param-name (car params))))))
 
 (def- xa-air-ptw-walk-pass (rpo blocks preds deadf cands ro-fns retp exits entry-st strict-p ok-p ret-k ret-seen)
@@ -1689,7 +1689,7 @@
                    (xa-air-ptw-walk-pass (cdr rpo) blocks preds deadf cands ro-fns retp (put exits b st1) entry-st strict-p t nrk t)))
                 (t (xa-air-ptw-walk-pass (cdr rpo) blocks preds deadf cands ro-fns retp (put exits b st1) entry-st strict-p t ret-k ret-seen))))))))))
 
-(def- xa-air-ptw-sites-ok-p (sites exits)
+(def xa-air-ptw-sites-ok-p (sites exits)
   (if (null sites) t
     (let* ((s (car sites))
            (st (get exits (nth 0 s))))
@@ -1706,7 +1706,7 @@
             (if (xa-air-ptw-sites-ok-p sites nex) (list t (nth 2 pr) nex) (cons nil nil))
             (xa-air-ptw-verify-fp rpo blocks preds deadf sites cands ro-fns retp est nex nex (fx- rounds 1))))))))
 
-(def- xa-air-ptw-verify-rec (rec cands ro-fns retp)
+(def- xa-air-ptw-verify-rec ((rec vec) cands ro-fns retp)
   (let* ((fn (vec-ref rec 0))
          (blocks (xa-air-fn-blocks fn))
          (rpo (car (vec-ref rec 7)))
@@ -1772,7 +1772,7 @@
 ;; matching `rt_fbip_i32_vec_set` (lines 1640-1658) and `rt_fbip_u8_vec_set` (lines 2021-2038) bit-for-bit.
 (def- xa-air-ptw-nm (s fs) (cat "ptw_" (cat s (cat "_" fs))))
 ;; Count occurrences of `(var vnm)` inside flat operand list `ops`.
-(def- xa-air-ptw-count-var-ops (ops vnm n)
+(def xa-air-ptw-count-var-ops (ops vnm n)
   (if (null ops) n (xa-air-ptw-count-var-ops (cdr ops) vnm (if (equal (xa-air-pwf-var (car ops)) vnm) (fx+ n 1) n))))
 
 (def- xa-air-ptw-expand-cold-fbip (blk b b-st uses)
@@ -2082,7 +2082,7 @@
       (xa-air-ptw-retarget-blks blocks (fx+ b 1) nb twins
         (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) ninsts nterm (xa-air-blk-attrs blk)) acc)))))
 
-(def- xa-air-ptw-all-decs (sites acc)
+(def xa-air-ptw-all-decs (sites acc)
   (if (null sites) acc (xa-air-ptw-all-decs (cdr sites) (cons (cons (car sites) t) acc))))
 
 (def- xa-air-ptw-has-kind-fact-p (fs)
@@ -2102,7 +2102,7 @@
                 p)
               acc)))))
 
-(def- xa-air-ptw-tag-b0 (blocks pidx kstr)
+(def- xa-air-ptw-tag-b0 ((blocks vec) pidx kstr)
   (let* ((b0 (vec-ref blocks 0))
          (nb0 (xa-air-mk-blk 0 (xa-air-blk-name b0)
                 (xa-air-ptw-tag-param (xa-air-blk-params b0) 0 pidx kstr nil)
@@ -2114,7 +2114,7 @@
     (xa-air-list-to-vec (reverse acc))
     (xa-air-ptw-replace-b0 blocks (fx+ i 1) nb nb0 (cons (if (fx= i 0) nb0 (vec-ref blocks i)) acc))))
 
-(def- xa-air-ptw-twin-attrs (attrs acc)
+(def xa-air-ptw-twin-attrs (attrs acc)
   (if (null attrs)
     (let ((res (reverse acc)))
       (if (xa-air-v-has-attr-p res "mod-local") res (cons "mod-local" res)))
@@ -2123,7 +2123,7 @@
         (xa-air-ptw-twin-attrs (cdr attrs) acc)
         (xa-air-ptw-twin-attrs (cdr attrs) (cons a acc))))))
 ;; True when twin entry parameter `pname` holds proven kind `pk` on entry and every non-dead back-edge into `b0`.
-(def- xa-air-ptw-b0-kind-ok-p (rec pname pk exits)
+(def- xa-air-ptw-b0-kind-ok-p ((rec vec) pname pk exits)
   (let* ((es (get (vec-ref rec 8) 0))
          (sk (vec-ref rec 3)))
     (if (null es)
@@ -2209,10 +2209,10 @@
            (still-wd (xa-air-v-has-attr-p (xa-air-blk-attrs nblk) "lv-wdisp")))
       (xa-air-ptw-elide-lv-wdisp-loop blocks (fx+ i 1) nb nst (or any-wdisp still-wd) (cons nblk acc)))))
 ;; Elide proven `rt_w1d_vec_writable` and `sandbox != 2` checks across `<fn>__pwf` twin blocks and drop stale `lv-wdisp`/`lv-wfh`.
-(def- xa-air-ptw-elide-lv-wdisp (blocks i nb nst acc)
+(def xa-air-ptw-elide-lv-wdisp (blocks i nb nst acc)
   (let ((_ acc)) (xa-air-ptw-elide-lv-wdisp-loop blocks i nb nst nil nil)))
 
-(def- xa-air-ptw-tag-plist (plist rec exits sk bv nparams)
+(def xa-air-ptw-tag-plist (plist rec exits sk bv nparams)
   (if (null plist)
     (cons bv nparams)
     (let* ((p (car plist)) (pidx (car p)) (pnm (cdr p))
@@ -2272,7 +2272,7 @@
         (cons (xa-air-mk-blk (fx+ i off) (xa-air-blk-name b) (xa-air-blk-params b)
                 (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
-(def- xa-air-ptw-wrap-orig (rec)
+(def xa-air-ptw-wrap-orig (rec)
   (let* ((fn (vec-ref rec 0))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
@@ -2427,8 +2427,10 @@
          (o2-p (xa-air-any-o2-non-size-p fns0))
          (fns1 (xa-air-opt-l-inline-ro-loop-fns (xa-air-ipa-len-range-l-mod fns0 mod-data)))
          (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
-         (p1 (xa-air-opt-l-inline-straight-mod (xa-air-ptw-post-fns-ro fns2 (xa-air-pwf-ro-fns fns2 (map)) nil))))
-    (xa-air-wproof-l-check-pre-ipa (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-air-opt-r2-post-mod-data p1 mod-data)) p1) nil)))
+         (p1 (xa-air-opt-l-inline-straight-mod (xa-air-ptw-post-fns-ro fns2 (xa-air-pwf-ro-fns fns2 (map)) nil)))
+         (p2 (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-air-opt-r2-post-mod-data p1 mod-data)) p1))
+         (p3 (if o2-p (xa-air-opt-affrec-mod p2 nil) p2)))
+    (xa-air-wproof-l-check-pre-ipa p3 nil)))
 (def- xa-air-ptw-post-par-task (t0) (xa-air-opt-l-fn-post-ro (car t0) (cdr t0)))
 (def- xa-air-ptw-post-fns-ro (fns ro-fns acc)
   (cond
@@ -2730,7 +2732,7 @@
       (equal op "v.broadcast") (equal op "v.pack") (equal op "v.packh") (equal op "v.extract")))
 
 ;; Look up proven upper bound `v <= len_v - K` (`K >= 0`) from `len-m`, `span-m`, or single-step `l.sub`/`l.add`.
-(def- xa-air-dsb-ub-get (v def-m len-m span-m)
+(def xa-air-dsb-ub-get (v def-m len-m span-m)
   (let ((hl (xa-air-dsb-hi-len v def-m len-m)))
     (cond
       ((pairp hl) hl)
@@ -2751,18 +2753,18 @@
              (t (xa-air-dsb-ub-extra v def-m span-m))))))))
 
 ;; Store proven signed upper bound `v <= lv - k` (`k >= 0`) into `span-m` (does NOT prove `v >= 0`).
-(def- xa-air-dsb-put-ub (v lv (k i64) span-m)
+(def xa-air-dsb-put-ub (v lv (k i64) span-m)
   (let* ((uk (cat "ub|" v)) (ou (get span-m uk)))
     (if (and (pairp ou) (equal (car ou) lv) (fx>= (cdr ou) k)) span-m (put span-m uk (cons lv k)))))
 
 ;; Store proven full non-negative span `0 <= v <= lv - k` (`k >= 0`) into `span-m` (`ub|` + `@` span witness).
-(def- xa-air-dsb-put-span (v lv (k i64) span-m)
+(def xa-air-dsb-put-span (v lv (k i64) span-m)
   (let* ((s1 (xa-air-dsb-put-ub v lv k span-m))
          (ak (cat v (cat "@" lv))) (oa (get s1 ak)))
     (if (and (numberp oa) (fx>= oa k)) s1 (put s1 ak k))))
 
 ;; True when `idx` is provably in `[0, 2^60 - 1]` so `(l.ge (idx | ((len - W) - idx)) 0)` is bit-identical to `(l.le idx hi)`.
-(def- xa-air-dsb-idx-ge0-p (idx def-m len-m fit-m span-m) -> bool
+(def xa-air-dsb-idx-ge0-p (idx def-m len-m fit-m span-m) -> bool
   (cond
     ((has len-m idx) t)
     ((and (has span-m (cat idx "@ge0")) (has fit-m idx)) t)
@@ -2797,7 +2799,7 @@
                (t nil))))))))
 
 ;; Match `_bpl = (l.select (l.uge len W) (l.sub len W) 0)` (`len` in `len-m`, `0 <= W <= 4096`), returning `(len . W)` or nil.
-(def- xa-air-dsb-bpl-len (bpl def-m len-m)
+(def xa-air-dsb-bpl-len (bpl def-m len-m)
   (if (has len-m bpl) (cons bpl 0)
     (let ((db (get def-m bpl)))
       (if (not (and (pairp db) (equal (car db) "l.select") (fx= (xa-list-len (cdr db)) 3)
@@ -2812,7 +2814,7 @@
             hl nil))))))
 
 ;; Propagate general signed comparison branch facts (`gt0`, `ge0`, `0 < d <= dst`, transitive `ub`) along `(op as)` with polarity `pol`.
-(def- xa-air-dsb-edge-cmp (op pol as def-m len-m fit-m span-m sub-m)
+(def xa-air-dsb-edge-cmp (op pol as def-m len-m fit-m span-m sub-m)
   (if (not (fx= (xa-list-len as) 2)) (cons span-m sub-m)
     (let* ((eop (if pol op (xa-air-opt-l-dp-neg-cmp op))) (a (car as)) (b (cadr as))
            (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b)))
@@ -2847,7 +2849,7 @@
         (t (cons span-m sub-m))))))
 
 ;; Rewrite dominated `(l.sar (l.add x 8*c) 3)` -> `(l.add xu c)` when `0 <= xu = x >> 3 <= len - W` dominates.
-(def- xa-air-dsb-sar-rew (ins def-m span-m)
+(def xa-air-dsb-sar-rew (ins def-m span-m)
   (let ((as (xa-air-inst-args ins)))
     (if (not (and (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.sar") (null (xa-air-inst-facts ins))
                   (null (xa-air-inst-attrs ins)) (fx= (xa-list-len as) 2)

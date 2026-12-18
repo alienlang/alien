@@ -384,6 +384,9 @@
       ;; 16-bit SIB scale-1 store mov-xr16 (opcode 389) across REX.R/X/B, rbp/r13 base, disp0/8/32 (with & without disp):
       (xav-gen-cross 389 (list (list 0 5 8 12 13) (list 0 1 8 12 15) (list 0 7 8 15)))
       (xav-gen-cross 389 (list (list 0 5 8 12 13) (list 0 1 8 12 15) (list 0 7 8 15) (list 0 11 -8 128 -256)))
+      ;; 32-bit memory-operand cmp-mi32 (390) and or32-rm (391):
+      (xav-gen-cross 390 (list (list 0 4 5 7 8 12 13 15) (list 0 11 -16 256) (list 0 1 -128 127 1000 -100000)))
+      (xav-gen-cross 391 (list (list 0 1 7 8 15) (list 0 4 5 7 8 12 13 15) (list 0 11 -16 256)))
       (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)

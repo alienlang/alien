@@ -1147,7 +1147,8 @@
         (xa-be-a64-find-shared-epi (cdr ord) blks rets valtbl hot-bid first-cold cold-m)))))
 
 ;; Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
-(def xa-be-a64-emit-fn-body-ex (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw-p cmod1 ev-p)
+(def- xa-be-a64-emit-fn-body-ex
+  (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw-p cmod1 ev-p)
   (let* ((fname (xa-air-fn-name air-l-fn))
          (fn-lbl (xa-be-a64-fn-lbl fname fn-lbl-map))
          (fattrs (xa-air-fn-attrs air-l-fn))
@@ -2130,7 +2131,7 @@
         (xa-be-a64-pp-hoist-seg-base ir6 lm4 li4 call-use-m single-ret-p raw-mv-p)))))
 
 ;; Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
-(def- xa-be-a64-fmls-lane (is i k ety dst off base-d uses)
+(def- xa-be-a64-fmls-lane ((is vec) i k ety dst off base-d uses)
   (let* ((ia (vec-ref is i)) (ib (vec-ref is (fx+ i 1))) (ic (vec-ref is (fx+ i 2)))
          (f (vec-ref is (fx+ i 3))) (st (vec-ref is (fx+ i 4)))
          (a (xa-be-a64-fmls-extract ia k ety uses)) (b (xa-be-a64-fmls-extract ib k ety uses))
@@ -2204,7 +2205,7 @@
       nil)))
 
 ;; Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction.
-(def- xa-be-a64-fmls-candidate-p (is i)
+(def- xa-be-a64-fmls-candidate-p ((is vec) i)
   (and (fx<= (fx+ i 10) (vec-len is)) (equal (xa-air-inst-op (vec-ref is i)) "v.extract")
        (equal (xa-air-inst-op (vec-ref is (fx+ i 3))) "l.fmsub")))
 
@@ -2565,7 +2566,7 @@
             (xa-append-fast cdata data)))))))
 
 ;; True when `iv[j, lim)` reaches `(lbl tgt)` after at least one non-label instruction (`seen`).
-(def- xa-be-a64-ev-has-body-lbl-p (iv j lim tgt seen)
+(def- xa-be-a64-ev-has-body-lbl-p ((iv vec) j lim tgt seen)
   (cond
     ((fx>= j lim) nil)
     ((eq (car (at iv j)) 'lbl)
@@ -2573,7 +2574,7 @@
     (t (xa-be-a64-ev-has-body-lbl-p iv (fx+ j 1) lim tgt t))))
 
 ;; Scan straight-line shrink-wrap prologue/restore instructions from `j` to `lim` for `(b blbl) (lbl lh) ... (lbl blbl)`.
-(def- xa-be-a64-ev-sw-join-scan (iv j lim n)
+(def- xa-be-a64-ev-sw-join-scan ((iv vec) j lim n)
   (if (fx>= j lim)
     nil
     (let* ((ins (at iv j))

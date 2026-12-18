@@ -2045,7 +2045,7 @@
 
 ;; Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
 ;; `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
-(def- xa-be-a64-qs-rewrite-obj-code (forms qs-set acc)
+(def xa-be-a64-qs-rewrite-obj-code (forms qs-set acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
@@ -2073,7 +2073,7 @@
 
 ;; Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
 ;; unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
-(def xa-be-a64-init-program-qs (cmod sq top-fn fn-lbl-map qs-reset-p)
+(def- xa-be-a64-init-program-qs (cmod sq top-fn fn-lbl-map qs-reset-p)
   (let* ((st0 (vec cmod (map) nil 0 (map) nil 0 (map) (map) nil 0))
          (ir (xa-qs-images-loop sq nil st0))
          (st1 (at ir 1))

@@ -475,7 +475,7 @@
 ;; Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
 ;; `(r (Router !e))` or `(r (Router (!e !io)))`). A function type's own effect slot is skipped: the typed-effect
 ;; argument checks already cover a callback passed there, while nothing outside the type checker sees a nominal arg.
-(def xa-fncap-rawt-nom-evars (stk acc)
+(def- xa-fncap-rawt-nom-evars (stk acc)
   (if (null stk)
     acc
     (let ((x (car stk))
@@ -507,7 +507,7 @@
 ;; publishes an effect variable.
 ;; The effect checker already charges the caller for such a call, so it is not the unaccounted `any`-typed
 ;; dynamic call that `!dyn` isolation exists to catch; `xa-fncap-pass2-loop` exempts it.
-(def xa-fncap-eff-tracked-p (e bnd stypes depth)
+(def- xa-fncap-eff-tracked-p (e bnd stypes depth)
   (cond
     ((> depth 8) nil)
     ((symbolp e)

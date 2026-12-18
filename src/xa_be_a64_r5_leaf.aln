@@ -261,7 +261,7 @@
     (xa-sba-s "l .Lqp")))
 
 ;; Emit one NEON exact s4 4x4 scaled IDCT pass (IJG jidctred) from [sp+256] to [sp+0] (ncol_b=32 for Pass 1, 16 for Pass 2).
-(def- xa-r5a-idct4-pass-onto (acc pfx ncol-b bias shift)
+(def xa-r5a-idct4-pass-onto (acc pfx ncol-b bias shift)
   (let* ((sshr-base (fxor 1327498240 (fxshl (fx- 32 shift) 16)))
          (lhead (cat pfx "_h"))
          (a0 (->> acc

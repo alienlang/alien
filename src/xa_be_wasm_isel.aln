@@ -559,7 +559,7 @@
     (xa-be-wasm-native-pad (cdr ds) (fx+ k 1) fx
       (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx (xa-obj-wasm-i64-const 7 acc)))))
 ;; Stash typed extra results into the legacy globals, leaving the primary result on the stack.
-(def xa-be-wasm-native-to-mv (vts k acc)
+(def- xa-be-wasm-native-to-mv (vts k acc)
   (if (fx<= k 0) acc
     (xa-be-wasm-native-to-mv (cdr vts) (fx- k 1)
       (xa-obj-wasm-global-set (xa-be-wasm-g-mv k) (xa-be-wasm-conv (car vts) 126 acc)))))
