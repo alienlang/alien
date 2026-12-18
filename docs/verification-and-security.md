@@ -121,7 +121,7 @@ In code review and CI, a reviewer only needs to verify that the one-line contrac
 For critical subsystems (parsers, compilers, authorization checks, financial ledgers), keep the theorems in a **separate `.lean` file** (protected by CODEOWNERS or CI rules) that imports the auto-extracted definitions. This is how Alien itself verifies [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln):
 
 1. An agent freely rewrites or optimizes the Alien implementation ([`verif_targets.aln`](../bench/verify/verif_targets.aln)).
-2. `build/alien-lean` mechanically re-extracts the body into [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) in `~4–6 ms`.
+2. `build/alien-lean` mechanically re-extracts the body into [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) in `~4-6 ms`.
 3. Lean 4 checks the untouched spec file [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) against the new extracted definitions.
 
 Even if an agent completely changes an algorithm or introduces a subtle bug on one rare AST shape, the external theorem file cannot be silently weakened by editing `.aln` code, and Lean rejects the change.
@@ -165,7 +165,7 @@ Rust is widely respected for compile-time safety, and its borrow checker genuine
   - **Alien (`--verify-native` / `--verify`):** 53/53 E-graph laws kernel-checked + live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) certificates
 - **Direct 1-to-1 Lean 4 extraction:**
   - **Rust (Borrow Checker):** Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling
-  - **Alien (`--verify-native` / `--verify`):** Built into the compiler (`~4–6 ms`, zero Mathlib)
+  - **Alien (`--verify-native` / `--verify`):** Built into the compiler (`~4-6 ms`, zero Mathlib)
 
 ### Real Extracted Theorems in This Repository
 
@@ -332,7 +332,7 @@ Both declared contracts are proved: `__xat_impl_ord_i64_cmp_spec` for the `impl`
 
 ## 2. Mechanized Lean 4 Extraction & `alien --verify`
 
-`build/alien-lean` ([`tools/xa_lean.aln`](../tools/xa_lean.aln)) translates unmodified pure-by-default Alien programs directly into **self-contained, zero-`partial`, zero-Mathlib Lean 4** in **`~4–6 ms`** (`6.34 ms` recorded in [`bench/verify/verif_results.json`](../bench/verify/verif_results.json)).
+`build/alien-lean` ([`tools/xa_lean.aln`](../tools/xa_lean.aln)) translates unmodified pure-by-default Alien programs directly into **self-contained, zero-`partial`, zero-Mathlib Lean 4** in **`~4-6 ms`** (`6.34 ms` recorded in [`bench/verify/verif_results.json`](../bench/verify/verif_results.json)).
 
 ```bash
 # Extract pure Alien to Lean 4
@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     - An `instance` target must be an allowlisted capitalized class applied to plain arguments (no depth-0 operators), with a unique basename checked in every namespace it elaborates into.
 - **Live IR gate**:
   - Compiles [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) through AIR x86-64 at `-O1` and `-O2` (`xa-dump-air-lean-to` / `xa-dump-air-lean-o2-to`), emits `RawEncCheck` obligations, and kernel-checks `AlienLiveIR.live_ir_encoding_valid` (unknown opcodes become `.invalidOp` and fail closed).
-  - AIR-H/AIR-L/MIR CFG, SSA, P1, and R1–R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--file` and the post-RA checker, with differential testing across lowering and instruction selection.
+  - AIR-H/AIR-L/MIR CFG, SSA, P1, and R1-R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--file` and the post-RA checker, with differential testing across lowering and instruction selection.
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
 - **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L471) (its x86-64 arm in `src/xa_air_rt_w2_sb.aln`) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..386` (excluding reserved and COFF-only pseudo-opcodes).
@@ -812,7 +812,7 @@ build/alien-verify --self-test
 
 ## 4. Proof-Carrying Parallel E-Graph Optimizer (`--opt` / `alien-opt`)
 
-`build/alien-opt` ([`tools/xa_opt.aln`](../tools/xa_opt.aln)) is an optional HAMT-accelerated equality-saturation AST optimizer written in 100% pure Alien. It uses `!map`, `with-arena`, and **4-chunk [`pmap-vec`](api-reference.md#zero-capability-pure-concurrency) per-defun parallelism** (`1.88x–2.39x` faster).
+`build/alien-opt` ([`tools/xa_opt.aln`](../tools/xa_opt.aln)) is an optional HAMT-accelerated equality-saturation AST optimizer written in 100% pure Alien. It uses `!map`, `with-arena`, and **4-chunk [`pmap-vec`](api-reference.md#zero-capability-pure-concurrency) per-defun parallelism** (`1.88x-2.39x` faster).
 
 Unlike conventional optimizing compilers where miscompilations can silently break tested code, `alien-opt` applies formally proved rewrite rules and can emit a Lean 4 certificate proving the optimized AST equals the input.
 
@@ -987,7 +987,7 @@ build/alien --jit-aln untrusted.aln --safe-jit --timeout-ms 5000 --run entry
 - **No escape primitives & `!try` nesting boundaries**:
   - [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is **nestable outside sandboxes** (active mode `TC+320 == 3` saves/restores the unwind frame) and **strictly forbidden inside [`xa-jit-sandbox`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4)** (`"xa-try is not available inside a sandbox"`).
   - [`xa-jit-call`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), [`xa-jit-sandbox`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4), and [`xa-jit-sandbox-isolated`](api-reference.md#9-live-wx-jit--hardened-sandboxes-4) remain non-nestable inside both sandboxes and `xa-try` (a sandbox can never be granted the `jit` capability).
-- **Macro expansion sandbox**: Compile-time `defmacro` expansion runs natively inside `xa-jit-sandbox` with `--caps none` (depth 256, 200,000 expansions, `5e7` base steps + bounded call-site bonus, `2e8`–`1e9` compilation step pool, 64 MiB batch allocation; see [Language Guide](language-guide.md)).
+- **Macro expansion sandbox**: Compile-time `defmacro` expansion runs natively inside `xa-jit-sandbox` with `--caps none` (depth 256, 200,000 expansions, `5e7` base steps + bounded call-site bonus, `2e8`-`1e9` compilation step pool, 64 MiB batch allocation; see [Language Guide](language-guide.md)).
 
 ### Tier 2: OS-Isolated Subprocess Sandbox (`xa-jit-sandbox-isolated` / `--safe-jit`)
 
@@ -1042,7 +1042,7 @@ SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against
   - **Enforcement & Behavior:** Counts bytes of TCP-delivered messages queued in mailboxes (each small message costs its 4 KiB node size). A connection with nothing outstanding always receives its next frame.
 - **Process-wide pending queue cap:**
   - **Value:** **256 MiB** (+ **32 MiB** exemption pool = **288 MiB** hard total)
-  - **Enforcement & Behavior:** Admits quiet peers holding `<= 256 KiB`, bounding both live and orphaned (closed) connections (2,000–6,000 queueing connections plateau at `~288 MiB` RSS).
+  - **Enforcement & Behavior:** Admits quiet peers holding `<= 256 KiB`, bounding both live and orphaned (closed) connections (2,000-6,000 queueing connections plateau at `~288 MiB` RSS).
 - **Flow-control polling & stall disconnect:**
   - **Value:** **`1..50 ms`** backoff / **`30 s`** stall
   - **Enforcement & Behavior:** Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded.
