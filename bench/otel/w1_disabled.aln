@@ -1,0 +1,32 @@
+;;; bench/otel/w1_disabled.aln -- W1 Compile-Time Disabled (--no-otel) benchmark workload
+;;; Instrumented with Layer A with-span, trace-attr, and otel-ctx-get; compiled with --no-otel -O2
+;;; and compared against w1_uninst.aln for 0 B stripped binary delta, 0 extra insns, and 0.0 ns/op.
+
+(export xa-cli-main)
+
+;; Run n iterations of integer mixing wrapped in Layer A with-span (erased under --no-otel).
+(def- work-loop ((i i64) (n i64) (acc i64)) -> i64 !trace
+  (if (fx>= i n)
+    acc
+    (let ((nxt (with-span "w1.work" (list (otel-kv-i64 "iter" i))
+                 (fxand (fxxor (fx+ (fx* acc 1103515245) 12345) i) 536870911))))
+      (work-loop (fx+ i 1) n nxt))))
+
+;; Parse optional positive iteration count from argv, falling back to default-n.
+(def- parse-iters ((args (list str)) (default-n i64)) -> i64
+  (if (null args)
+    default-n
+    (let ((v (int (car args))))
+      (if (fx> v 0) v default-n))))
+
+;; Entry point timing n iterations and printing standardized RESULT metrics.
+(def xa-cli-main () -> i64 (!trace !io)
+  (let* ((n (parse-iters (cli-args) 50000000))
+         (t0 (sys-time-ns))
+         (chk (work-loop 0 n 17))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1)))
+    (print (cat "RESULT workload=w1_disabled iters=" (str n)
+                " elapsed_ns=" (str dt)
+                " checksum=" (str chk)))
+    0))
