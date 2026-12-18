@@ -5,13 +5,23 @@
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.sched :as sc)
 (import audio_rt.opt_licm :as opt)
+(import audio_rt.regalloc_common :as rc)
+(import audio_rt.a64_regalloc :as ra)
+(import audio_rt.x64_regalloc :as xra)
+(import audio_rt.emit_common :as ecom)
+(import audio_rt.emit_x64_ops :as xops)
+(import audio_rt.emit_x64_fold :as xfold)
 (import audio_rt.emit_c11 :as ec)
 (import audio_rt.emit_a64 :as ea)
+(import audio_rt.emit_x64 :as ex)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.nodes_reverb :as nrev)
 (import audio_rt.nodes_studio :as nst)
+(import audio_rt.nodes_fx_p3 :as nfx3)
+(import audio_rt.nodes_synth_p3 :as nsp3)
+(import audio_rt.nodes_rnn_vad :as nvad)
 
 (def- need ((ok bool) (msg str)) -> i64
   (if ok 0 (error (cat "opt_p21_test FAIL: " msg))))
@@ -389,6 +399,383 @@
                                               ((res/Err m) (error (cat "fuse XIdx a64: " m))))))
     0))
 
+;; Regression: hoisted CSE (`dedup-hoist`), subexpression LICM, `step-out-safe-p`, `bits-if-finite-p`,
+;; and audited AArch64/x86-64/Wasm32 emission of `W6_comp_lim`, `tape_sat`, `wt_synth`, and `W7_rnn_vad`.
+(def- test-hoist-cse-and-safe-opts () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         ;; 1. Hoist CSE collapses 4 duplicate `hb_c[0..7]` copies in `tape_sat` (`40 -> 16` hoisted SLets).
+         (ptp (nfx3/tape-sat-program t))
+         (ktp (sc/program-kernel ptp))
+         (sptp (opt/step-split-licm ktp (car (ir/kernel-steps ktp))))
+         (_1 (need (fx<= (len (car sptp)) 16) "tape_sat hoisted SLets must dedup to <= 16"))
+         ;; 2. Subexpression LICM hoists `1-atk`, `1-rel`, `rat<=1` in W6 step 0 and `-ce` in W6 step 1.
+         (pw6 (kw2/w6-comp-lim t))
+         (kw6 (sc/program-kernel pw6))
+         (w6s0 (nth 0 (ir/kernel-steps kw6)))
+         (w6s1 (nth 1 (ir/kernel-steps kw6)))
+         (_2 (need (fx>= (len (car (opt/step-split-licm kw6 w6s0))) 9) "W6 step 0 must hoist >= 9 invariants"))
+         (_3 (need (fx>= (len (car (opt/step-split-licm kw6 w6s1))) 3) "W6 step 1 must hoist >= 3 invariants"))
+         ;; 3. `step-out-safe-p` positive on W6 step 0 outputs and negative on unguarded output.
+         (_4 (need (and (opt/step-out-safe-p w6s0 0) (opt/step-out-safe-p w6s0 1)) "W6 step 0 outs must be safe32"))
+         (bad-st (ir/make-step "u" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ir/XIn 0)))))
+         (_5 (need (not (opt/step-out-safe-p bad-st 0)) "unguarded XIn must not satisfy step-out-safe-p"))
+         ;; 4. `bits-if-finite-p` positive on mantissa-mask | 0x3f800000, negative when exp bits can be 0xFF.
+         (e-ok (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "ub") (ir/XInt i32 8388607)) (ir/XInt i32 1065353216)))
+         (e-bad1 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "ub") (ir/XInt i32 2147483647)) (ir/XInt i32 1065353216)))
+         (e-bad2 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "ub") (ir/XInt i32 8388607)) (ir/XInt i32 2139095040)))
+         (_6 (need (opt/bits-if-finite-p e-ok) "mantissa mask | 1.0f must satisfy bits-if-finite-p"))
+         (_7 (need (not (opt/bits-if-finite-p e-bad1)) "unmasked exponent bits must fail bits-if-finite-p"))
+         (_8 (need (not (opt/bits-if-finite-p e-bad2)) "Inf/NaN exponent constant must fail bits-if-finite-p"))
+         ;; 5. LICM soundness regressions (R1 adversarial counterexamples: shadowing capture, -0.0/+0.0 CSE, empty local "").
+         (rp (ir/make-region "p" (ir/EF32) 1 16 (ir/KParam) "n"))
+         (st-cap1 (ir/make-step "n" (ir/SKFrame) 1 1
+                    (list (ir/SLet "a" f32 (ir/XLoad f32 "p" (ir/IConst 0)))
+                          (ir/SLet "b" f32 (ir/XLoad f32 "p" (ir/IConst 0)))
+                          (ir/SLet "a" f32 (ir/XIn 0))
+                          (ir/SOut 0 (ir/XVar "b")))))
+         (k-cap1 (ir/make-kernel "k_cap1" 16 1 1 (list 48000) 4 4 4 nil 100000 (list rp) (list st-cap1)))
+         (sp-cap1 (opt/step-split-licm k-cap1 st-cap1))
+         (_c1 (need (equal (nth 1 (cdr sp-cap1)) (ir/SOut 0 (ir/XVar "b")))
+                    "LICM dedup must not capture shadowed hoisted target 'a'"))
+         (st-cap2 (ir/make-step "n" (ir/SKFrame) 1 1
+                    (list (ir/SLet "a" f32 (ir/XLoad f32 "p" (ir/IConst 0)))
+                          (ir/SLet "a" f32 (ir/XIn 0))
+                          (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XLoad f32 "p" (ir/IConst 0)))))))
+         (k-cap2 (ir/make-kernel "k_cap2" 16 1 1 (list 48000) 4 4 4 nil 100000 (list rp) (list st-cap2)))
+         (sp-cap2 (opt/step-split-licm k-cap2 st-cap2))
+         (_c2 (need (not (equal (nth 1 (cdr sp-cap2))
+                                (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "a")))))
+                    "LICM subexpr hoist must not capture shadowed hoisted target 'a'"))
+         (st-z64 (ir/make-step "n" (ir/SKFrame) 0 2
+                   (list (ir/SLet "zp" (ir/TF64) (ir/XF64 0.0))
+                         (ir/SLet "zn" (ir/TF64) (ir/XF64 (bits->f64 9223372036854775808)))
+                         (ir/SOut 0 (ir/XCvt (ir/CvtF64F32) (ir/TF64) f32 (ir/XVar "zp")))
+                         (ir/SOut 1 (ir/XCvt (ir/CvtF64F32) (ir/TF64) f32 (ir/XVar "zn"))))))
+         (k-z64 (ir/make-kernel "k_z64" 16 0 2 (list 48000) 4 4 4 nil 100000 nil (list st-z64)))
+         (sp-z64 (opt/step-split-licm k-z64 st-z64))
+         (_c3 (need (and (fx>= (len (car sp-z64)) 2)
+                         (match (nth 0 (cdr sp-z64))
+                           ((ir/SOut 0 e0) (match (nth 1 (cdr sp-z64)) ((ir/SOut 1 e1) (not (equal e0 e1))) (_ nil)))
+                           (_ nil)))
+                    "LICM CSE must NOT merge XF64(+0.0) and XF64(-0.0)"))
+         (st-emp (ir/make-step "n" (ir/SKFrame) 1 1
+                   (list (ir/SLet "ia" i32 (ir/XInt i32 7))
+                         (ir/SLet "ib" i32 (ir/XInt i32 7))
+                         (ir/SLet "" f32 (ir/XIn 0))
+                         (ir/SOut 0 (ir/XVar "")))))
+         (k-emp (ir/make-kernel "k_emp" 16 1 1 (list 48000) 4 4 4 nil 100000 nil (list st-emp)))
+         (sp-emp (opt/step-split-licm k-emp st-emp))
+         (_c4 (need (equal (nth 1 (cdr sp-emp)) (ir/SOut 0 (ir/XVar "")))
+                    "LICM subst-ren-stmts must NOT substitute empty-name local '' with 0"))
+         ;; 5b. Signed-zero non-NaN prover counterexample (`opt/expr-nonnan-f32-p` & `xops/expr-non-nan-p`)
+         ;; AND structural proof that upstream `WireOut 0 0` safety elides redundant downstream `safe32` guards!
+         (f64t (ir/TF64))
+         (nz64 (bits->f64 9223372036854775808))
+         (x64 (ir/XCvt (ir/CvtF32F64) f32 f64t (ir/XIn 0)))
+         (ip (ir/XFBin (ir/FDiv) f64t (ir/XF64 1.0) (ir/XFBin (ir/FMul) f64t x64 (ir/XF64 0.0))))
+         (in- (ir/XFBin (ir/FDiv) f64t (ir/XF64 1.0) (ir/XFBin (ir/FMul) f64t x64 (ir/XF64 nz64))))
+         (ca-nn (ir/XCvt (ir/CvtF64F32) f64t f32 (ir/XFBin (ir/FAdd) f64t ip ip)))
+         (a-nn (ir/XCvt (ir/CvtF64F32) f64t f32 (ir/XFBin (ir/FAdd) f64t in- ip)))
+         (y-nn (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 ca-nn ca-nn) a-nn (ir/XF32 0)))
+         (_c5 (need (not (opt/expr-nonnan-f32-p (map) y-nn))
+                    "expr-nonnan-f32-p must NOT conflate +0.0 and -0.0 inside denan subtrees"))
+         (_c6 (need (not (xops/expr-non-nan-p (map) y-nn))
+                    "x64 expr-non-nan-p must NOT conflate +0.0 and -0.0 inside denan subtrees"))
+         ;; 5c. Signed-zero vector near-denan counterexample for `emit_x64_fold/update-rdi-ixc` (`expr-single-fp-load`):
+         ;; positive true-denan caches `ix -> RDI`, whereas `+0.0` vs `-0.0` near-denan must drop `RDI` cache!
+         (v2 (ir/TF64x2))
+         (r-vb (ir/make-region "vb" (ir/EF64) 16 16 (ir/KState) "s0"))
+         (dix (ir/IAdd (ir/IVar "ii") (ir/IVar "ii")))
+         (vp0 (ir/XFBin (ir/FAdd) v2 (ir/XLoad v2 "vb" dix) (ir/XSplat v2 (ir/XF64 0.0))))
+         (vn0 (ir/XFBin (ir/FAdd) v2 (ir/XLoad v2 "vb" dix) (ir/XSplat v2 (ir/XF64 nz64))))
+         (st-dn-ok (ir/SLet "okv" v2 (ir/XSelect v2 (ir/XFCmp (ir/FEq) v2 vp0 vp0) vp0 (ir/XSplat v2 (ir/XF64 0.0)))))
+         (st-dn-bad (ir/SLet "bdv" v2 (ir/XSelect v2 (ir/XFCmp (ir/FEq) v2 vp0 vp0) vn0 (ir/XSplat v2 (ir/XF64 0.0)))))
+         (st-v2 (ir/make-step "s0" (ir/SKFrame) 0 1
+                  (list (ir/SFor "ii" 4 (list st-dn-ok st-dn-bad)) (ir/SOut 0 (ir/XF32 0)))))
+         (p-v2 (sc/program-build
+                 (ir/make-kernel "k_v2_rdi" 16 0 1 (list 48000) 4 4 4 t 100000 (list r-vb) (list st-v2))
+                 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         (ib-ii (map-put (map) "ii" (cons 0 3)))
+         (rdi-ok (xfold/update-rdi-ixc p-v2 (map) (map) (map) ib-ii (map) nil st-dn-ok))
+         (rdi-bad (xfold/update-rdi-ixc p-v2 (map) (map) (map) ib-ii (map) nil st-dn-bad))
+         (_c6a (need (fx= (len rdi-ok) 1) "true vector denan SLet must cache dynamic index in RDI"))
+         (_c6b (need (fx= (len rdi-bad) 0) "signed-zero vector near-denan SLet must NOT cache RDI via equal"))
+         (_c6c (match (ex/emit-x64-elf p-v2) ((res/Ok bs) (need (fx> (len bs) 0) "p-v2 x64 elf")) ((res/Err m) (error m))))
+         (sf0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XIn 0) (ir/XF32 0))))
+         (sf2 (ir/XFBin (ir/FAdd) f32 sf0 sf0))
+         (sf4 (ir/XFBin (ir/FAdd) f32 sf2 sf2))
+         (sf8 (ir/XFBin (ir/FAdd) f32 sf4 sf4))
+         (mk-w-prog (lambda ((s0-safe bool) (fused bool)) -> sc/Program
+                      (let* ((b0 (list (ir/SOut 0 (if s0-safe sf0 (ir/XIn 0)))))
+                             (b1 (list (ir/SOut 0 sf8)))
+                             (k (ir/make-kernel (if s0-safe "k_wsafe" "k_wunsf") 16 1 1 (list 48000) 4 4 4 fused 65536 nil
+                                  (list (ir/make-step "n0" (ir/SKFrame) 1 1 b0) (ir/make-step "n1" (ir/SKFrame) 1 1 b1)))))
+                        (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
+                          (list (sc/WireOut 1 0)) nil nil nil))))
+         (p-ws-u (funcall mk-w-prog t nil))
+         (p-wu-u (funcall mk-w-prog nil nil))
+         (p-ws-f (funcall mk-w-prog t t))
+         (p-wu-f (funcall mk-w-prog nil t))
+         (_c7 (need (or (map-get (ecom/safe-in-ports-for-wires (ecom/precompute-step-safe-outs p-ws-u) (list (sc/WireOut 0 0))) 0) nil)
+                    "safe-in-ports-for-wires must propagate upstream safe32 WireOut 0 0"))
+         (_c8 (need (not (or (map-get (ecom/safe-in-ports-for-wires (ecom/precompute-step-safe-outs p-wu-u) (list (sc/WireOut 0 0))) 0) nil))
+                    "safe-in-ports-for-wires must NOT mark unguarded WireOut 0 0 safe"))
+         (w-sf (match (ew/emit-wasm p-ws-u nil) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (w-un (match (ew/emit-wasm p-wu-u nil) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (_c9 (need (fx< (len w-sf) (len w-un)) "upstream WireOut safety must shrink emitted Wasm32 code"))
+         (a-sf (match (ea/emit-a64-elf p-ws-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (a-un (match (ea/emit-a64-elf p-wu-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (_c10 (need (fx< (len a-sf) (len a-un)) "upstream WireOut safety must shrink emitted AArch64 ELF"))
+         (x-sf (match (ex/emit-x64-elf p-ws-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (x-un (match (ex/emit-x64-elf p-wu-f) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (_c11 (need (fx< (len x-sf) (len x-un)) "upstream WireOut safety must shrink emitted x86-64 ELF"))
+         ;; 6. Audited AArch64 + x86-64 + Wasm32 emission on `tape_sat`, `wt_synth`, `W7_rnn_vad`, `W6_comp_lim`.
+         (pwt (nsp3/wt-synth-program t))
+         (pw7 (nvad/w7-rnn-vad-program 48000 t))
+         (_9 (match (ea/emit-a64-elf ptp) ((res/Ok bs) (need (fx> (len bs) 100) "tape_sat a64")) ((res/Err m) (error m))))
+         (_10 (match (ea/emit-a64-elf pwt) ((res/Ok bs) (need (fx> (len bs) 100) "wt_synth a64")) ((res/Err m) (error m))))
+         (_11 (match (ea/emit-a64-elf pw7) ((res/Ok bs) (need (fx> (len bs) 100) "w7_rnn_vad a64")) ((res/Err m) (error m))))
+         (_12 (match (ex/emit-x64-elf pw6) ((res/Ok bs) (need (fx> (len bs) 100) "w6 x64")) ((res/Err m) (error m))))
+         (_13 (match (ew/emit-wasm (kw2/w6-comp-lim nil) nil) ((res/Ok bs) (need (fx> (len bs) 100) "w6 wasm")) ((res/Err m) (error m)))))
+    0))
+
+;; Regression test for `collect-xf-steps` / `precompute-step-safe-outs` crossfading exclusion and multi-step banks:
+;; a crossfading step's linear blend `omw*ya + w*yb` can underflow below `2^-100` or overflow, so downstream
+;; `safe32` guards MUST NOT be elided, while a bank shared across 2 steps matches `sc/bank-xf-step-idx == -1`.
+(def test-xf-safe-out-exclusion () -> i64
+  (let* ((f32 (ir/TF32))
+         (sf (lambda ((e ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 e (ir/XF32 0)))))
+         (r-a (ir/make-region "bk_a" (ir/EF32) 1 16 (ir/KBank) ""))
+         (r-t (ir/make-region "bk_t" (ir/EF32) 1 16 (ir/KBank) ""))
+         (r-p (ir/make-region "bk_p" (ir/EF32) 1 16 (ir/KBank) ""))
+         (r-s (ir/make-region "bk_s" (ir/EF32) 1 16 (ir/KStage) ""))
+         (r-sa (ir/make-region "st_a" (ir/EF32) 1 16 (ir/KState) "n0"))
+         (r-sb (ir/make-region "st_b" (ir/EF32) 1 16 (ir/KState) "n0"))
+         (st0 (ir/make-step "n0" (ir/SKFrame) 1 1
+                (list (ir/SLet "y" f32 (funcall sf (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "st_a" (ir/IConst 0))
+                                                     (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "bk_a" (ir/IConst 0))))))
+                      (ir/SStore f32 "st_a" (ir/IConst 0) (ir/XF32 0))
+                      (ir/SOut 0 (ir/XVar "y")))))
+         (st1 (ir/make-step "n1" (ir/SKFrame) 1 1 (list (ir/SOut 0 (funcall sf (ir/XIn 0))))))
+         (st1-sh (ir/make-step "n1" (ir/SKFrame) 1 1
+                   (list (ir/SOut 0 (funcall sf (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "bk_a" (ir/IConst 0))))))))
+         (mk-p (lambda ((nm str) (s1 ir/Step) (flen i64) (fused bool)) -> sc/Program
+                 (let* ((bk (sc/make-bankspec 0 "bk" "bk_a" "bk_t" "bk_p" "bk_s" 1 1 nil 10.0 0.001 nil
+                              (list 0) (list (fe/f32-of-bits 226492416)) (if (fx> flen 0) (list "st_a" "st_b") (list "st_a")) flen 0))
+                        (k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 fused 65536 (list r-a r-t r-p r-s r-sa r-sb) (list st0 s1))))
+                   (sc/program-build k 0 nil nil (list bk) nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
+                     (list (sc/WireOut 1 0)) nil nil nil))))
+         (p-xf (funcall mk-p "k_xf_s" st1 2 nil))
+         (p-nx (funcall mk-p "k_nx_s" st1 0 nil))
+         (p-sh (funcall mk-p "k_sh_s" st1-sh 2 nil))
+         (so-xf (ecom/precompute-step-safe-outs p-xf))
+         (so-nx (ecom/precompute-step-safe-outs p-nx))
+         (so-sh (ecom/precompute-step-safe-outs p-sh))
+         (_1 (need (fx= (sc/bank-xf-step-idx (sc/program-kernel p-xf) (car (sc/program-banks p-xf))) 0)
+                   "single-step fading bank must bind to step 0"))
+         (_2 (need (null (map-get so-xf 0)) "crossfading step 0 must be excluded from precompute-step-safe-outs"))
+         (_3 (need (not (null (map-get so-nx 0))) "non-fading step 0 must remain in precompute-step-safe-outs"))
+         (_4 (need (not (or (map-get (ecom/safe-in-ports-for-wires so-xf (list (sc/WireOut 0 0))) 0) nil))
+                   "downstream port wired from crossfading step 0 must NOT be marked safe"))
+         (_5 (need (fx= (sc/bank-xf-step-idx (sc/program-kernel p-sh) (car (sc/program-banks p-sh))) -1)
+                   "2-step shared bank must return bank-xf-step-idx == -1"))
+         (_6 (need (not (null (map-get so-sh 0))) "2-step shared bank must match bank-xf-step-idx and keep step 0 safe"))
+         ;; Verify reference interpreter: bank A=2^-100 (`0x0D800000`) blended with B=0.0 at w=0.5 (frame 2)
+         ;; produces `2^-101` (`0x0D000000`), which step 1's `safe32` MUST flush to exact `+0.0` (`0x00000000`),
+         ;; while pre-fade frames 0..1 preserve `2^-100` (`0x0D800000`). Live Wasm32/x64/AArch64 execution is
+         ;; verified bit-exact via `adsp_xf_safe` in `wasm_oracle_test`, `x64_oracle_test`, and `a64_oracle_test`.
+         (st0-r (cdr (sc/sched-init p-xf (sc/sched-empty p-xf) 48000)))
+         (ev-xf (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 2 0.0)
+                      (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 0.0)))
+         (st1-r (cdr (sc/sched-ring-push-n p-xf st0-r ev-xf)))
+         (ro (sc/sched-process p-xf st1-r (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6))
+         (ys (car (sc/schedout-outs ro)))
+         (_7 (need (and (fx= (fe/f32-bits (nth 0 ys)) 226492416)
+                        (fx= (fe/f32-bits (nth 1 ys)) 226492416)
+                        (fx= (fe/f32-bits (nth 2 ys)) 0)
+                        (fx= (fe/f32-bits (nth 3 ys)) 0))
+                   "crossfade 0.5 * 2^-100 = 2^-101 at frame 2 must be flushed to +0.0 while pre-fade frames preserve 2^-100")))
+    0))
+
+;; Build depth-`d` nested `select(FEq(e, e), e, 0.0f)` DAG (`E_{k+1} = select(FEq(E_k, E_k), E_k, 0.0f)`).
+(def- mk-select-dag ((d i64) (e ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) e
+    (let ((f32 (ir/TF32)))
+      (mk-select-dag (fx- d 1) (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 e e) e (ir/XF32 0))))))
+
+;; Build `n` distinct live finite `SLet` locals (`1.0f + i * 2^-23`, so LICM never deduplicates them).
+(def- mk-fin-sifs ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-fin-sifs (fx+ i 1) n (cons (ir/SLet (cat "fv" (str i)) (ir/TF32) (ir/XF32 (fx+ 1065353216 i))) acc))))
+
+;; Chain sum `fv0 + fv1 + ... + fv(n-1)` so all `n` distinct finite locals stay genuinely live across joins.
+(def- mk-sum-fvs ((i i64) (n i64) (acc ir/Expr)) -> ir/Expr
+  (if (fx>= i n) acc
+    (mk-sum-fvs (fx+ i 1) n (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XVar (cat "fv" (str i)))))))
+
+;; Build depth-`d` nested `IClamp` index chain `IClamp(0, 15, ... IClamp(0, 15, IConst 1)...)` exercising O(|ix|) interning.
+(def- mk-clamp-ix ((d i64) (ix ir/IExpr)) -> ir/IExpr
+  (if (fx<= d 0) ix (mk-clamp-ix (fx- d 1) (ir/IClamp 0 15 ix))))
+
+;; Build `n` distinct `XGuard(XIn 0, 0.0f)` non-NaN `SLet`s (`nn0..nn{n-1}`) exercising O(1) map-backed `nn-vars`.
+(def- mk-nn-slets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-nn-slets (fx+ i 1) n
+      (cons (ir/SLet (cat "nn" (str i)) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0))) acc))))
+
+;; Chain sum `FCanon(pfx0) + ... + FCanon(pfx(n-1))` to verify `nn-vars` fact preservation via matched-AST ELF size.
+(def- mk-sum-fcanon-pfx ((pfx str) (i i64) (n i64) (acc ir/Expr)) -> ir/Expr
+  (if (fx>= i n) acc
+    (mk-sum-fcanon-pfx pfx (fx+ i 1) n
+      (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XFUn (ir/FCanon) (ir/TF32) (ir/XVar (cat pfx (str i))))))))
+
+;; Build `n` distinct non-finite locals (`XIn 0 + i * 2^-23`) and `SSet`s for nested-`SIf` join complexity regression.
+(def- mk-other-slets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-other-slets (fx+ i 1) n
+      (cons (ir/SLet (cat "ov" (str i)) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 (fx+ 1065353216 i)))) acc))))
+
+(def- mk-other-ssets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-other-ssets (fx+ i 1) n (cons (ir/SSet (cat "ov" (str i)) (ir/XIn 0)) acc))))
+
+;; Wrap `inner` in `d` nested `SIf` blocks (exercises O(N log N) `SLetUndo` + small-to-large `killed` joins).
+(def- mk-nested-sifs ((d i64) (inner (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= d 0) inner
+    (mk-nested-sifs (fx- d 1)
+      (list (ir/SIf (ir/XFCmp (ir/FEq) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) inner nil)))))
+
+;; Wrap `inner` in `d` distinct nested `SLoopExit` loops with trip limit `1` (exercises O(N log N) `ldelta` loop prep).
+(def- mk-nested-loop-exits ((d i64) (inner (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= d 0) inner
+    (mk-nested-loop-exits (fx- d 1)
+      (list (ir/SLoopExit (cat "le" (str d)) 1
+              (ir/XFCmp (ir/FEq) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) inner)))))
+
+(def- mk-empty-sifs ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-empty-sifs (fx+ i 1) n
+      (cons (ir/SIf (ir/XFCmp (ir/FEq) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) nil nil) acc))))
+
+;; Verify AArch64 linear-pass correctness & non-tautological peak-reg counts: `rc/precompute-block-info` matches
+;; independent hand-computed peak counts + `ra/compute-last-use` on shadowed nested `SIf`/`SFor`, and depth-8
+;; `select(FEq(E_k,E_k),E_k,0)` + depth-60 nested `IClamp` + 40 distinct live finite locals + 40 other locals mutated
+;; inside 40 nested `SIf`s + 40 empty `SIf`s compile cleanly via `ea/emit-a64-elf`.
+(def- test-a64-linear-passes () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (ss (list (ir/SLet "x" f32 (ir/XF32 1065353216))
+                   (ir/SFor "i" 4 (list (ir/SLet "t" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XF32 1065353216)))
+                                        (ir/SIf (ir/XFCmp (ir/FEq) f32 (ir/XVar "t") (ir/XF32 0))
+                                          (list (ir/SLet "u" f32 (ir/XVar "t")) (ir/SSet "x" (ir/XVar "u")))
+                                          (list (ir/SLet "v" f32 (ir/XVar "t")) (ir/SSet "x" (ir/XVar "v"))))))
+                   (ir/SLet "x" f32 (ir/XF32 1073741824))
+                   (ir/SOut 0 (ir/XVar "x"))))
+         (bm (rc/precompute-block-info ss))
+         (b0 (or (map-get bm 0) (error "missing root BlockInfo")))
+         (b1 (or (map-get bm 1) (error "missing SFor BlockInfo")))
+         (b2 (or (map-get bm 2) (error "missing SIf-then BlockInfo")))
+         (b3 (or (map-get bm 3) (error "missing SIf-else BlockInfo")))
+         (_1 (need (equal (rc/BlockInfo-lu b0) (ra/compute-last-use ss))
+                   "precompute-block-info root lu must match compute-last-use with shadowed SLet"))
+         (_2 (need (and (fx= (rc/BlockInfo-pk-v b0) 3) (fx= (rc/BlockInfo-pk-g b0) 1)
+                        (fx= (rc/BlockInfo-pk-v b1) 2) (fx= (rc/BlockInfo-pk-g b1) 0)
+                        (fx= (rc/BlockInfo-pk-v b2) 1) (fx= (rc/BlockInfo-pk-g b2) 0)
+                        (fx= (rc/BlockInfo-pk-v b3) 1) (fx= (rc/BlockInfo-pk-g b3) 0))
+                   "precompute-block-info must match exact hand-computed peak regs for root/SFor/SIf blocks"))
+         (dag-e (mk-select-dag 8 (ir/XIn 0)))
+         (clamp-f (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (mk-clamp-ix 60 (ir/IConst 1)))))
+         (fvs-sum (mk-sum-fvs 0 40 (ir/XFBin (ir/FAdd) f32 dag-e clamp-f)))
+         (st-lin (ir/make-step "n0" (ir/SKFrame) 1 1
+                   (append (mk-fin-sifs 0 40 nil)
+                           (append (mk-nn-slets 0 40 nil)
+                                   (append (mk-other-slets 0 40 nil)
+                                           (append (mk-other-ssets 0 40 nil)
+                                                   (append (mk-nested-sifs 40 (mk-other-ssets 0 40 nil))
+                                                           (append (mk-nested-loop-exits 10 (mk-other-ssets 0 40 nil))
+                                                                   (append (mk-empty-sifs 0 40 nil)
+                                                                           (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 fvs-sum (ir/XVar "ov39")))))))))))))
+         (k-lin (ir/make-kernel "k_a64_lin" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-lin)))
+         (p-lin (sc/program-build k-lin 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (_3 (match (ea/emit-a64-elf p-lin) ((res/Ok bs) (need (fx> (len bs) 0) "a64 linear pass emit")) ((res/Err m) (error m))))
+         ;; Verify non-NaN facts on `nn0..nn39` survive 40 unrelated `SSet`s via IDENTICAL-statement-count matched ASTs
+         ;; differing solely in `FCanon(nn0..39)` (elided) vs `FCanon(ov0..39)` (40 canonicalization sequences emitted).
+         (nn-base (append (mk-nn-slets 0 40 nil) (append (mk-other-slets 0 40 nil) (mk-other-ssets 0 40 nil))))
+         (st-nn-elide (ir/make-step "n0" (ir/SKFrame) 1 1
+                        (append nn-base (list (ir/SOut 0 (mk-sum-fcanon-pfx "nn" 0 40 (ir/XVar "ov39")))))))
+         (st-nn-keep (ir/make-step "n0" (ir/SKFrame) 1 1
+                       (append nn-base (list (ir/SOut 0 (mk-sum-fcanon-pfx "ov" 0 40 (ir/XVar "nn39")))))))
+         (p-elide (sc/program-build (ir/make-kernel "k_nn_e" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-nn-elide))
+                                    0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (p-keep (sc/program-build (ir/make-kernel "k_nn_k" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-nn-keep))
+                                   0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (sz-elide (match (ea/emit-a64-elf p-elide) ((res/Ok bs) (len bs)) ((res/Err m) (error m))))
+         (sz-keep (match (ea/emit-a64-elf p-keep) ((res/Ok bs) (len bs)) ((res/Err m) (error m))))
+         (_4 (need (fx<= (fx+ sz-elide 320) sz-keep)
+                   (cat "nn-vars must survive 40 unrelated SSet writes and elide 40 FCanons: elide="
+                        (str sz-elide) " keep=" (str sz-keep)))))
+    0))
+
+;; Build `n` distinct tracked `TI32` `SLet`s (`iv0..iv{n-1} = i`) exercising x86-64 `ldelta` + `gowners`.
+(def- mk-i32-slets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-i32-slets (fx+ i 1) n (cons (ir/SLet (cat "iv" (str i)) (ir/TI32) (ir/XInt (ir/TI32) i)) acc))))
+
+;; Wrap `inner` in `d` nested `SIf` blocks each introducing a fresh XMM-mask candidate `m<d>` (`O(N log^2 N)`).
+(def- mk-nested-mask-sifs ((d i64) (inner (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= d 0) inner
+    (let* ((f32 (ir/TF32)) (mn (cat "mk" (str d)))
+           (arm (cons (ir/SLet mn (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 1065353216)))
+                  (cons (ir/SSet "ov0" (ir/XSelect f32 (ir/XVar mn) (ir/XIn 0) (ir/XF32 0))) inner))))
+      (mk-nested-mask-sifs (fx- d 1)
+        (list (ir/SIf (ir/XFCmp (ir/FEq) f32 (ir/XIn 0) (ir/XF32 0)) arm nil))))))
+
+;; Build `n` sequential pressured `SFor` loops exercising O(1) 5-GPR `gowners` eviction under 40 outer `TI32` locals.
+(def- mk-pressured-loops ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (mk-pressured-loops (fx+ i 1) n
+      (cons (ir/SFor (cat "pl" (str i)) 2
+              (list (ir/SLet (cat "t" (str i)) (ir/TI32)
+                      (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XIdx (ir/IVar (cat "pl" (str i)))) (ir/XVar "iv0")))
+                    (ir/SSet "iv1" (ir/XVar (cat "t" (str i))))))
+            acc))))
+
+;; Verify x86-64 single-pass `precompute-xmm-masks` parity against `find-xmm-mask-vars` across nested/shadowed `SIf`s,
+;; plus O(N log^2 N) nested `SIf` joins + nested XMM-mask candidates + O(1) `gowners` GPR eviction under 40 outer locals.
+(def- test-x64-linear-passes () -> i64
+  (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (mty (ir/TMask))
+         (th1 (list (ir/SLet "m_in" mty (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0)))
+                    (ir/SLet "m_sh" mty (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0)))
+                    (ir/SOut 0 (ir/XSelect f32 (ir/XVar "m_in") (ir/XIn 0) (ir/XF32 0)))))
+         (el1 (list (ir/SLet "m_64" mty (ir/XFCmp (ir/FLt) f64 (ir/XF64 0.0) (ir/XF64 0.0)))
+                    (ir/SSet "ov0" (ir/XSelect f32 (ir/XVar "m_bad") (ir/XIn 0) (ir/XF32 0)))))
+         (ss-xm (list (ir/SLet "ov0" f32 (ir/XIn 0))
+                      (ir/SLet "m_ok" mty (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0)))
+                      (ir/SLet "m_sh" mty (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0)))
+                      (ir/SLet "m_bad" mty (ir/XFCmp (ir/FLt) f64 (ir/XF64 0.0) (ir/XF64 0.0)))
+                      (ir/SIf (ir/XFCmp (ir/FEq) f32 (ir/XIn 0) (ir/XF32 0)) th1 el1)
+                      (ir/SOut 0 (ir/XSelect f32 (ir/XVar "m_ok") (ir/XIn 0) (ir/XF32 0)))))
+         (xm (xra/precompute-xmm-masks ss-xm))
+         (_1 (need (equal (or (map-get xm 0) (map)) (xra/find-xmm-mask-vars ss-xm))
+                   "precompute-xmm-masks root must match find-xmm-mask-vars"))
+         (_2 (need (equal (or (map-get xm 1) (map)) (xra/find-xmm-mask-vars th1))
+                   "precompute-xmm-masks then-arm must match find-xmm-mask-vars"))
+         (_3 (need (equal (or (map-get xm 2) (map)) (xra/find-xmm-mask-vars el1))
+                   "precompute-xmm-masks else-arm must match find-xmm-mask-vars"))
+         ;; Stress x86-64 emitter with 40 outer tracked `TI32` `SLet`s + 40 unrelated `SSet`s inside 40 nested XMM-mask `SIf`s
+         ;; + 15 pressured sequential loops, compiling cleanly through full `x64_audit`.
+         (st-x64 (ir/make-step "n0" (ir/SKFrame) 1 1
+                   (append (mk-i32-slets 0 40 nil)
+                           (append (mk-other-slets 0 40 nil)
+                                   (append (mk-nested-mask-sifs 40 (mk-other-ssets 0 40 nil))
+                                           (append (mk-pressured-loops 0 15 nil)
+                                                   (list (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ov39")
+                                                                      (ir/XCvt (ir/CvtS) (ir/TI32) f32
+                                                                        (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "iv1") (ir/XVar "iv39"))))))))))))
+         (k-x64 (ir/make-kernel "k_x64_lin" 16 1 1 (list 48000) 4 4 4 t 1000000 nil (list st-x64)))
+         (p-x64 (sc/program-build k-x64 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (_4 (match (ex/emit-x64-elf p-x64) ((res/Ok bs) (need (fx> (len bs) 0) "x64 linear pass emit")) ((res/Err m) (error m)))))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -402,5 +789,9 @@
          (_10 (test-cascade-positives))
          (_11 (test-cascade-negatives))
          (_12 (test-nonnan-and-delay-promo))
-         (_13 (test-cascade-iexpr-simplify)))
+         (_13 (test-cascade-iexpr-simplify))
+         (_14 (test-hoist-cse-and-safe-opts))
+         (_15 (test-xf-safe-out-exclusion))
+         (_16 (test-a64-linear-passes))
+         (_17 (test-x64-linear-passes)))
     0))
