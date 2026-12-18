@@ -1,0 +1,444 @@
+;;; bench/verify/media/media_extraction_fold.aln -- Pure O(|AST|) bottom-up evaluation-preserving
+;;; constant folder and literal truth/integer evaluators for check-media-extraction.aln.
+
+(module media_extraction_fold
+  (export parse-int-atom const-int falsy-lit? truthy-lit? always-truthy? fold-const-ast const-truth
+          merge-live-maps intersect-live-maps zero-absorbing-expr? collect-sym-atoms collect-prov-atoms
+          unwrap-val any-in-live? drop-names-map)
+
+  ;; True iff string s appears in list xs.
+  (def- str-in? ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in? s (cdr xs)))))
+
+  ;; Skips leading ASCII '0' digits in s[i..n), keeping at least one digit at n-1.
+  (def- skip-lead-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 48)) (skip-lead-zeros s (fx+ i 1) n) i))
+
+  ;; Parses ASCII digits in s[i..n) into signed value, returning (ok . val).
+  (def- parse-int-digits ((s str) (i i64) (n i64) (acc i64) (neg bool)) -> (pair bool i64)
+    (if (fx>= i n)
+      (cons t (if neg (fx- 0 acc) acc))
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-int-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) neg)
+          (cons nil 0)))))
+
+  ;; Parses an S-expression atom as a base-10 signed integer literal (arbitrary leading zeros, <= 18 significant digits).
+  (def parse-int-atom ((e any)) -> (pair bool i64)
+    (if (not (stringp e))
+      (cons nil 0)
+      (let ((n (len e)))
+        (cond
+          ((fx= n 0) (cons nil 0))
+          ((fx= (byte e 0) 45)
+           (if (fx< n 2)
+             (cons nil 0)
+             (let ((i0 (skip-lead-zeros e 1 n)))
+               (if (fx> (fx- n i0) 18) (cons nil 0) (parse-int-digits e i0 n 0 t)))))
+          (t (let ((i0 (skip-lead-zeros e 0 n)))
+               (if (fx> (fx- n i0) 18) (cons nil 0) (parse-int-digits e i0 n 0 nil))))))))
+
+  ;; Safe small-range check for BigInt-promoting +, -, * (|x| <= 1e9 ensures a*b <= 1e18 < 2^60, never BigInt).
+  (def- safe-small-int? ((v i64)) -> bool
+    (and (fx>= v -1000000000) (fx<= v 1000000000)))
+
+  ;; Folds a variadic constant integer op (fx+/+/fx*/*) over list xs.
+  (def- const-int-variadic ((hd str) (xs (list any)) (acc i64)) -> (pair bool i64)
+    (if (null xs)
+      (cons t acc)
+      (let ((p (const-int (car xs))))
+        (if (not (car p))
+          (cons nil 0)
+          (let ((v (cdr p)))
+            (cond
+              ((equal hd "fx+") (const-int-variadic hd (cdr xs) (fx+ acc v)))
+              ((equal hd "fx*") (const-int-variadic hd (cdr xs) (fx* acc v)))
+              ((and (equal hd "+") (safe-small-int? acc) (safe-small-int? v))
+               (const-int-variadic hd (cdr xs) (fx+ acc v)))
+              ((and (equal hd "*") (safe-small-int? acc) (safe-small-int? v))
+               (const-int-variadic hd (cdr xs) (fx* acc v)))
+              (t (cons nil 0))))))))
+
+  ;; Evaluates constant integer expressions (literals, 1-arg progn, variadic fx+/+/fx*/*, and binary fx ops).
+  ;; Ordinary +, -, * only fold within safe small range so BigInt-promoting expressions never wrap-fold.
+  (def const-int ((e any)) -> (pair bool i64)
+    (cond
+      ((stringp e) (parse-int-atom e))
+      ((not (pairp e)) (cons nil 0))
+      (t (let ((hd (car e)) (tl (cdr e)))
+           (cond
+             ((not (stringp hd)) (cons nil 0))
+             ((and (equal hd "progn") (fx= (len tl) 1)) (const-int (car tl)))
+             ((and (or (equal hd "fx+") (equal hd "+")) (fx>= (len tl) 2))
+              (const-int-variadic hd tl 0))
+             ((and (or (equal hd "fx*") (equal hd "*")) (fx>= (len tl) 2))
+              (const-int-variadic hd tl 1))
+             ((fx= (len tl) 2)
+              (let ((a (const-int (nth 0 tl))) (b (const-int (nth 1 tl))))
+                (if (and (car a) (car b))
+                  (let ((va (cdr a)) (vb (cdr b)))
+                    (cond
+                      ((equal hd "fx-") (cons t (fx- va vb)))
+                      ((and (equal hd "-") (safe-small-int? va) (safe-small-int? vb)) (cons t (fx- va vb)))
+                      ((and (equal hd "fx/") (not (fx= vb 0))) (cons t (fx/ va vb)))
+                      ((and (equal hd "fxmod") (not (fx= vb 0))) (cons t (fxmod va vb)))
+                      ((equal hd "fxand") (cons t (fxand va vb)))
+                      ((equal hd "fxor") (cons t (fxor va vb)))
+                      ((equal hd "fxxor") (cons t (fxxor va vb)))
+                      ((and (equal hd "fxshl") (fx>= vb 0) (fx< vb 64)) (cons t (fxshl va vb)))
+                      ((and (equal hd "fxshr") (fx>= vb 0) (fx< vb 64)) (cons t (fxshr va vb)))
+                      (t (cons nil 0))))
+                  (cons nil 0))))
+             (t (cons nil 0)))))))
+
+  ;; True iff s[i..n) is a numeric float literal (digits with '.' and optional exponent).
+  (def- float-atom-go ((s str) (i i64) (n i64) (dig bool) (dot bool)) -> bool
+    (if (fx>= i n)
+      (and dig dot)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57)) (float-atom-go s (fx+ i 1) n t dot))
+          ((and (fx= b 46) (not dot)) (float-atom-go s (fx+ i 1) n dig t))
+          ((and dig (or (fx= b 101) (fx= b 69)) (fx< (fx+ i 1) n))
+           (let* ((j (if (or (fx= (byte s (fx+ i 1)) 43) (fx= (byte s (fx+ i 1)) 45)) (fx+ i 2) (fx+ i 1))))
+             (and (fx< j n) (car (parse-int-digits s j n 0 nil)))))
+          (t nil)))))
+
+  ;; True iff e is an Alien float literal atom (always truthy at runtime).
+  (def- float-atom? ((e any)) -> bool
+    (if (not (stringp e))
+      nil
+      (let ((n (len e)))
+        (cond
+          ((fx< n 2) nil)
+          ((or (fx= (byte e 0) 45) (fx= (byte e 0) 43)) (float-atom-go e 1 n nil nil))
+          (t (float-atom-go e 0 n nil nil))))))
+
+  ;; True iff e is a constant Alien falsy literal ("nil", bare |nil|="#barsym:nil", or (quote nil)/(quote ())).
+  ;; Note: (quote |nil|) = (quote "#barsym:nil") is a non-nil symbol in Alien and therefore truthy, NOT falsy.
+  (def falsy-lit? ((e any)) -> bool
+    (or (and (stringp e) (or (equal e "nil") (equal e "#barsym:nil")))
+        (and (pairp e) (stringp (car e)) (equal (car e) "quote") (pairp (cdr e)) (null (cdr (cdr e)))
+             (or (null (car (cdr e))) (and (stringp (car (cdr e))) (equal (car (cdr e)) "nil"))))))
+
+  ;; True iff e is a constant Alien truthy literal ("t", integer/float atom, string literal, or non-nil quote).
+  (def truthy-lit? ((e any)) -> bool
+    (cond
+      ((falsy-lit? e) nil)
+      ((stringp e)
+       (or (equal e "t")
+           (and (fx>= (len e) 2) (fx= (byte e 0) 34))
+           (car (parse-int-atom e))
+           (float-atom? e)))
+      ((and (pairp e) (stringp (car e)) (equal (car e) "quote") (pairp (cdr e)) (null (cdr (cdr e)))) t)
+      (t nil)))
+
+  ;; True iff any element of xs is always-truthy?.
+  (def- any-always-truthy? ((xs (list any))) -> bool
+    (cond ((null xs) nil) ((always-truthy? (car xs)) t) (t (any-always-truthy? (cdr xs)))))
+
+  ;; True iff every element of xs is always-truthy?.
+  (def- all-always-truthy? ((xs (list any))) -> bool
+    (cond ((null xs) t) ((always-truthy? (car xs)) (all-always-truthy? (cdr xs))) (t nil)))
+
+  ;; True iff e always evaluates to a truthy value (reachability analysis only; never erases evaluated operands).
+  (def always-truthy? ((e any)) -> bool
+    (cond
+      ((truthy-lit? e) t)
+      ((not (pairp e)) nil)
+      ((not (stringp (car e))) nil)
+      (t (let ((hd (car e)) (tl (cdr e)))
+           (cond
+             ((equal hd "or") (any-always-truthy? tl))
+             ((equal hd "and") (all-always-truthy? tl))
+             ((and (equal hd "not") (fx= (len tl) 1)) (falsy-lit? (car tl)))
+             ((and (equal hd "progn") (pairp tl)) (always-truthy? (last-el tl)))
+             (t nil))))))
+
+  ;; Single-pass O(|AST|) bottom-up constant folder (evaluation-preserving, zero subtree rescans).
+  (def- fold-list ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (fold-const-ast (car xs)) (fold-list (cdr xs)))))
+
+  ;; Folds RHS expressions of a let/let* binding list.
+  (def- fold-binds ((bs (list any))) -> (list any)
+    (if (null bs)
+      nil
+      (let ((b (car bs)))
+        (cons (if (and (pairp b) (pairp (cdr b)))
+                (cons (car b) (cons (fold-const-ast (car (cdr b))) (cdr (cdr b))))
+                b)
+              (fold-binds (cdr bs))))))
+
+  ;; Folds cond clauses, pruning leading falsy clauses and truncating after the first truthy literal test.
+  (def- fold-cond-clauses ((cls (list any))) -> (list any)
+    (if (null cls)
+      nil
+      (let ((cl (car cls)))
+        (if (not (pairp cl))
+          (cons cl (fold-cond-clauses (cdr cls)))
+          (let ((t1 (fold-const-ast (car cl)))
+                (b1 (fold-list (cdr cl))))
+            (cond
+              ((falsy-lit? t1) (fold-cond-clauses (cdr cls)))
+              ((truthy-lit? t1) (list (if (null b1) (list "t" t1) (cons "t" b1))))
+              (t (cons (cons t1 b1) (fold-cond-clauses (cdr cls))))))))))
+
+  ;; Folds the body expressions of case/match arms while preserving their key/pattern heads.
+  (def- fold-case-arms ((arms (list any))) -> (list any)
+    (if (null arms)
+      nil
+      (let ((a (car arms)))
+        (cons (if (pairp a) (cons (car a) (fold-list (cdr a))) a) (fold-case-arms (cdr arms))))))
+
+  ;; Checks grouped integer list key ((0 1) ...): returns (valid? . matched?).
+  (def- case-list-key-match ((ks any) (v i64)) -> (pair bool bool)
+    (cond
+      ((null ks) (cons t nil))
+      ((not (pairp ks)) (cons nil nil))
+      (t (let ((p (parse-int-atom (car ks))) (r (case-list-key-match (cdr ks) v)))
+           (if (and (car p) (car r)) (cons t (or (fx= (cdr p) v) (cdr r))) (cons nil nil))))))
+
+  ;; Picks matching case arm matching Alien semantics (scalar int, grouped int list, else/t default).
+  ;; Returns (folded? . expr); refuses to fold if an earlier arm has an unrecognized key.
+  (def- fold-case-pick ((arms (list any)) (v i64)) -> (pair bool any)
+    (if (null arms)
+      (cons t "nil")
+      (let* ((a (car arms))
+             (k (if (pairp a) (car a) nil))
+             (b (if (pairp a) (cdr a) nil))
+             (body (cond ((null b) "nil") ((null (cdr b)) (car b)) (t (cons "progn" b)))))
+        (cond
+          ((and (stringp k) (or (equal k "else") (equal k "t"))) (cons t body))
+          ((stringp k)
+           (let ((kp (parse-int-atom k)))
+             (cond
+               ((not (car kp)) (cons nil nil))
+               ((fx= (cdr kp) v) (cons t body))
+               (t (fold-case-pick (cdr arms) v)))))
+          ((pairp k)
+           (let ((km (case-list-key-match k v)))
+             (cond
+               ((not (car km)) (cons nil nil))
+               ((cdr km) (cons t body))
+               (t (fold-case-pick (cdr arms) v)))))
+          (t (cons nil nil))))))
+
+  ;; Evaluation-preserving (and ...): short-circuits on leading falsy or folds all-literal chains; never drops evaluated operands.
+  (def- fold-bool-and-all ((xs (list any)) (last any)) -> (pair bool any)
+    (if (null xs)
+      (cons t last)
+      (let ((x (car xs)))
+        (cond ((falsy-lit? x) (cons t "nil"))
+              ((truthy-lit? x) (fold-bool-and-all (cdr xs) x))
+              (t (cons nil nil))))))
+
+  ;; Evaluation-preserving (and ...) folder over already-folded operand list xs.
+  (def- fold-bool-and ((xs (list any))) -> any
+    (cond
+      ((null xs) "t")
+      ((falsy-lit? (car xs)) "nil")
+      (t (let ((r (fold-bool-and-all xs "t"))) (if (car r) (cdr r) (cons "and" xs))))))
+
+  ;; Evaluation-preserving (or ...): short-circuits on leading truthy or folds all-falsy chains; never drops evaluated operands.
+  (def- fold-bool-or-all ((xs (list any))) -> (pair bool any)
+    (if (null xs)
+      (cons t "nil")
+      (let ((x (car xs)))
+        (cond ((truthy-lit? x) (cons t x))
+              ((falsy-lit? x) (fold-bool-or-all (cdr xs)))
+              (t (cons nil nil))))))
+
+  ;; Evaluation-preserving (or ...) folder over already-folded operand list xs.
+  (def- fold-bool-or ((xs (list any))) -> any
+    (cond
+      ((null xs) "nil")
+      ((truthy-lit? (car xs)) (car xs))
+      (t (let ((r (fold-bool-or-all xs))) (if (car r) (cdr r) (cons "or" xs))))))
+
+  ;; Strictly O(arity) non-recursive integer folder on already-folded literal args (zero subtree re-traversal).
+  (def- shallow-int-var ((op str) (xs (list any)) (acc i64) (safe bool)) -> (pair bool i64)
+    (if (null xs)
+      (cons t acc)
+      (let ((p (parse-int-atom (car xs))))
+        (if (or (not (car p)) (and safe (not (safe-small-int? (cdr p)))))
+          (cons nil 0)
+          (let ((nv (cond ((or (equal op "fx+") (equal op "+")) (fx+ acc (cdr p)))
+                          ((or (equal op "fx*") (equal op "*")) (fx* acc (cdr p)))
+                          (t acc))))
+            (if (and safe (not (safe-small-int? nv))) (cons nil 0) (shallow-int-var op (cdr xs) nv safe)))))))
+
+  ;; Evaluates a shallow integer op over already-folded literal arguments in O(arity).
+  (def- fold-shallow-int ((hd str) (args (list any))) -> (pair bool i64)
+    (let ((n (len args)))
+      (cond
+        ((or (equal hd "fx+") (equal hd "+")) (shallow-int-var hd args 0 (equal hd "+")))
+        ((or (equal hd "fx*") (equal hd "*")) (shallow-int-var hd args 1 (equal hd "*")))
+        ((and (fx= n 1) (or (equal hd "fx-") (equal hd "-")))
+         (let ((pa (parse-int-atom (car args))))
+           (if (and (car pa) (or (equal hd "fx-") (safe-small-int? (cdr pa)))) (cons t (fx- 0 (cdr pa))) (cons nil 0))))
+        ((fx= n 2)
+         (let ((pa (parse-int-atom (nth 0 args))) (pb (parse-int-atom (nth 1 args))))
+           (if (and (car pa) (car pb))
+             (let ((va (cdr pa)) (vb (cdr pb)))
+               (cond
+                 ((equal hd "fx-") (cons t (fx- va vb)))
+                 ((and (equal hd "-") (safe-small-int? va) (safe-small-int? vb)) (cons t (fx- va vb)))
+                 ((and (equal hd "fx/") (not (fx= vb 0))) (cons t (fx/ va vb)))
+                 ((and (equal hd "fxmod") (not (fx= vb 0))) (cons t (fxmod va vb)))
+                 ((equal hd "fxand") (cons t (fxand va vb)))
+                 ((equal hd "fxor") (cons t (fxor va vb)))
+                 ((equal hd "fxxor") (cons t (fxxor va vb)))
+                 ((and (equal hd "fxshl") (fx>= vb 0) (fx< vb 64)) (cons t (fxshl va vb)))
+                 ((and (equal hd "fxshr") (fx>= vb 0) (fx< vb 64)) (cons t (fxshr va vb)))
+                 (t (cons nil 0))))
+             (cons nil 0))))
+        (t (cons nil 0)))))
+
+  ;; Evaluates a shallow already-folded arithmetic/comparison/boolean node in strictly O(arity).
+  (def- fold-shallow-op ((hd str) (args (list any))) -> any
+    (cond
+      ((and (equal hd "not") (fx= (len args) 1))
+       (cond ((falsy-lit? (car args)) "t") ((truthy-lit? (car args)) "nil") (t (cons hd args))))
+      ((equal hd "and") (fold-bool-and args))
+      ((equal hd "or") (fold-bool-or args))
+      ((and (fx= (len args) 2)
+            (str-in? hd (list "fx=" "=" "equal" "fx<" "<" "fx<=" "<=" "fx>" ">" "fx>=" ">=")))
+       (let ((pa (parse-int-atom (nth 0 args))) (pb (parse-int-atom (nth 1 args))))
+         (if (and (car pa) (car pb))
+           (let ((va (cdr pa)) (vb (cdr pb)))
+             (cond
+               ((or (equal hd "fx=") (equal hd "=") (equal hd "equal")) (if (fx= va vb) "t" "nil"))
+               ((or (equal hd "fx<") (equal hd "<")) (if (fx< va vb) "t" "nil"))
+               ((or (equal hd "fx<=") (equal hd "<=")) (if (fx<= va vb) "t" "nil"))
+               ((or (equal hd "fx>") (equal hd ">")) (if (fx> va vb) "t" "nil"))
+               ((or (equal hd "fx>=") (equal hd ">=")) (if (fx>= va vb) "t" "nil"))
+               (t (cons hd args))))
+           (cons hd args))))
+      ((str-in? hd (list "fx+" "+" "fx-" "-" "fx*" "*" "fx/" "fxmod" "fxand" "fxor" "fxxor" "fxshl" "fxshr"))
+       (let ((ci (fold-shallow-int hd args)))
+         (if (car ci) (str (cdr ci)) (cons hd args))))
+      (t (cons hd args))))
+
+  ;; Single-pass bottom-up O(|AST|) constant folder (evaluation-preserving; never drops evaluated operands/tests).
+  (def fold-const-ast ((e any)) -> any
+    (if (not (pairp e))
+      e
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((not (stringp hd)) (fold-list e))
+          ((or (equal hd "quote") (equal hd "quasiquote")) e)
+          ((and (equal hd "progn") (pairp tl))
+           (let ((f1 (fold-list tl)))
+             (if (null (cdr f1)) (car f1) (cons "progn" f1))))
+          ((and (or (equal hd "let") (equal hd "let*")) (pairp tl) (pairp (cdr tl)))
+           (let ((bs1 (fold-binds (car tl))) (b1 (fold-list (cdr tl))))
+             (if (and (null bs1) (null (cdr b1))) (car b1) (cons hd (cons bs1 b1)))))
+          ((and (equal hd "bind") (fx>= (len tl) 3))
+           (cons "bind" (cons (car tl) (cons (fold-const-ast (nth 1 tl)) (fold-list (cdr (cdr tl)))))))
+          ((and (equal hd "lambda") (pairp tl) (pairp (cdr tl)))
+           (cons "lambda" (cons (car tl) (fold-list (cdr tl)))))
+          ((and (equal hd "match") (pairp tl))
+           (cons "match" (cons (fold-const-ast (car tl)) (fold-case-arms (cdr tl)))))
+          ((and (equal hd "if") (fx>= (len tl) 2))
+           (let ((t1 (fold-const-ast (nth 0 tl)))
+                 (tb1 (fold-const-ast (nth 1 tl)))
+                 (eb1 (if (fx>= (len tl) 3) (fold-const-ast (nth 2 tl)) "nil")))
+             (cond
+               ((falsy-lit? t1) eb1)
+               ((truthy-lit? t1) tb1)
+               (t (list "if" t1 tb1 eb1)))))
+          ((equal hd "cond")
+           (let ((cs1 (fold-cond-clauses tl)))
+             (cond
+               ((null cs1) "nil")
+               ((and (null (cdr cs1)) (pairp (car cs1)) (truthy-lit? (car (car cs1))))
+                (let ((b (cdr (car cs1))))
+                  (cond ((null b) (car (car cs1))) ((null (cdr b)) (car b)) (t (cons "progn" b)))))
+               (t (cons "cond" cs1)))))
+          ((and (equal hd "case") (pairp tl))
+           (let* ((sc1 (fold-const-ast (car tl)))
+                  (as1 (fold-case-arms (cdr tl)))
+                  (sp (parse-int-atom sc1)))
+             (if (car sp)
+               (let ((pk (fold-case-pick as1 (cdr sp))))
+                 (if (car pk) (cdr pk) (cons "case" (cons sc1 as1))))
+               (cons "case" (cons sc1 as1)))))
+          (t (fold-shallow-op hd (fold-list tl)))))))
+
+  ;; Evaluates constant boolean truth of an S-expression via single-pass fold-const-ast: 'true, 'false, or 'unknown.
+  (def const-truth ((e any)) -> sym
+    (let ((f (fold-const-ast e)))
+      (cond
+        ((falsy-lit? f) 'false)
+        ((truthy-lit? f) 'true)
+        (t 'unknown))))
+
+  ;; Small-to-large union of two (map str bool) maps via unordered map-fold: O(min(|a|,|b|)), zero sorting.
+  (def merge-live-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
+    (if (fx<= (len a) (len b))
+      (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) (map-put acc k t)) b a)
+      (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) (map-put acc k t)) a b)))
+
+  ;; Intersects two (map str bool) maps via unordered map-fold on the smaller map: O(min(|a|,|b|)), zero sorting.
+  (def intersect-live-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
+    (if (fx<= (len a) (len b))
+      (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) (if (map-has b k) (map-put acc k t) acc)) (map) a)
+      (map-fold (lambda ((acc (map str bool)) (k str) (_ bool)) (if (map-has a k) (map-put acc k t) acc)) (map) b)))
+
+  ;; Returns the last element of a non-empty list, or nil for empty.
+  (def- last-el ((xs (list any))) -> any
+    (cond ((null xs) nil) ((null (cdr xs)) (car xs)) (t (last-el (cdr xs)))))
+
+  ;; Parses an unsigned base-10 integer string, returning -1 on invalid input.
+  (def- parse-uint ((st str) (i i64) (n i64) (acc i64)) -> i64
+    (cond ((fx= n 0) -1) ((fx>= i n) acc)
+          (t (let ((b (byte st i)))
+               (if (and (fx>= b 48) (fx<= b 57)) (parse-uint st (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1)))))
+
+  ;; True iff e is an arithmetic/bitwise zero-absorbing expression whose operand cannot affect the result.
+  (def zero-absorbing-expr? ((e any)) -> bool
+    (if (or (not (pairp e)) (not (stringp (car e))))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((or (equal hd "fx*") (equal hd "fxand"))
+           (and (fx= (len tl) 2) (or (equal (nth 0 tl) "0") (equal (nth 1 tl) "0"))))
+          ((or (equal hd "fx/") (equal hd "fx%") (equal hd "fxmod") (equal hd "fxshl") (equal hd "fxshr"))
+           (and (fx= (len tl) 2)
+                (or (equal (nth 0 tl) "0")
+                    (and (equal hd "fxshr") (stringp (nth 1 tl))
+                         (fx>= (parse-uint (nth 1 tl) 0 (len (nth 1 tl)) 0) 32)))))
+          (t nil)))))
+
+  ;; Collects all non-numeric, non-boolean symbol atoms in AST e into acc.
+  (def collect-sym-atoms ((e any) (acc (list str))) -> (list str)
+    (cond
+      ((stringp e)
+       (if (or (equal e "t") (equal e "nil") (equal e "_") (car (parse-int-atom e))
+               (and (fx> (len e) 0) (fx= (byte e 0) 39)) (str-in? e acc))
+         acc (cons e acc)))
+      ((pairp e) (collect-sym-atoms (cdr e) (collect-sym-atoms (car e) acc)))
+      (t acc)))
+
+  ;; Collects all variable names and RHS symbol atoms from provenance list prov into acc.
+  (def collect-prov-atoms ((prov (list any)) (acc (list str))) -> (list str)
+    (if (null prov) acc (collect-prov-atoms (cdr prov) (collect-sym-atoms (car prov) acc))))
+
+  ;; Unwraps trivial single-value wrappers (progn ... x) and (let () x) / (let* () x).
+  (def unwrap-val ((e any)) -> any
+    (if (not (pairp e))
+      e
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (equal hd "progn") (pairp tl)) (unwrap-val (last-el tl)))
+          ((and (stringp hd) (or (equal hd "let") (equal hd "let*")) (pairp tl) (null (car tl)) (pairp (cdr tl)))
+           (unwrap-val (last-el (cdr tl))))
+          (t e)))))
+
+  ;; True iff any name in nms is present in live map.
+  (def any-in-live? ((nms (list str)) (live (map str bool))) -> bool
+    (cond ((null nms) nil) ((map-has live (car nms)) t) (t (any-in-live? (cdr nms) live))))
+
+  ;; Removes every name in nms from live map.
+  (def drop-names-map ((nms (list str)) (live (map str bool))) -> (map str bool)
+    (if (null nms) live (drop-names-map (cdr nms) (map-del live (car nms))))))

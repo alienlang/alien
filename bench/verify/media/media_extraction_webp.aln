@@ -1,0 +1,1982 @@
+;;; bench/verify/media/media_extraction_webp.aln -- Universal-dominance + wire-provenance caller-drift checks
+;;; and negative mutation self-tests for P24 (webp_riff_geom) and P25 (webp_lossless_geom) across lib/webp*.aln.
+
+(module media_extraction_webp
+  (export check-webp-p24-p25-caller-links)
+  (import str :as s)
+  (import media_extraction_ast :as ast)
+  (import media_extraction_fold :as mf)
+
+  ;; Collects names of failed (name . ok) checks in order.
+  (def- collect-missing ((checks (list (list any))) (acc (list str))) -> (list str)
+    (if (null checks)
+      (reverse acc)
+      (let ((c (car checks)))
+        (collect-missing (cdr checks) (if (nth 1 c) acc (cons (nth 0 c) acc))))))
+
+  ;; True iff AST e contains atom name anywhere (used to forbid recursive calls or writes in exempted branches).
+  (def- expr-has-atom? ((e any) (name str)) -> bool
+    (cond
+      ((stringp e) (equal e name))
+      ((pairp e) (or (expr-has-atom? (car e) name) (expr-has-atom? (cdr e) name)))
+      (t nil)))
+
+  ;; True iff list xs contains an element equal to pat and no element with const-truth 'true (un-short-circuited or).
+  (def- or-has-pat-unblocked? ((xs (list any)) (pat any) (found bool)) -> bool
+    (cond
+      ((null xs) found)
+      ((eq (ast/const-truth (car xs)) 'true) nil)
+      ((equal (car xs) pat) (or-has-pat-unblocked? (cdr xs) pat t))
+      (t (or-has-pat-unblocked? (cdr xs) pat found))))
+
+  ;; Strict WebP rejecting error constructor: ONLY (res/err ...), never steperr.
+  (def- webp-err-expr? ((e any)) -> bool
+    (and (pairp e) (stringp (car e)) (equal (car e) "res/err")))
+
+  ;; True iff e is a literal negative signed 32-bit integer (-2147483648 <= c < 0).
+  (def- neg-i32-lit? ((e any)) -> bool
+    (let ((cp (ast/parse-int-atom e))) (and (car cp) (fx< (cdr cp) 0) (fx>= (cdr cp) -2147483648))))
+
+  ;; True iff e is a rejecting expression for rej-kind ('err, 'bool-nil, 'trailer, 'pixmeta).
+  ;; For 'trailer and 'pixmeta, requires a representable negative signed i32 error code (-2147483648 <= c < 0).
+  (def- reject-expr? ((e any) (rej-kind sym)) -> bool
+    (cond
+      ((eq rej-kind 'err) (webp-err-expr? e))
+      ((eq rej-kind 'bool-nil) (eq (ast/const-truth e) 'false))
+      ((eq rej-kind 'trailer)
+       (and (pairp e) (stringp (car e)) (equal (car e) "err-trailer-core") (fx>= (len e) 3)
+            (equal (nth 1 e) "budgeted") (neg-i32-lit? (nth 2 e))))
+      ((eq rej-kind 'pixmeta)
+       (and (pairp e) (stringp (car e)) (equal (car e) "err-pix-meta") (fx>= (len e) 2)
+            (neg-i32-lit? (nth 1 e))))
+      (t nil)))
+
+  ;; True iff e is an err-trailer-core call whose budgeted flag is "t" inside a cond clause proving budgeted is true.
+  (def- budgeted-trailer-err? ((test any) (e any)) -> bool
+    (and (pairp test) (stringp (car test)) (equal (car test) "and")
+         (pairp (cdr test)) (equal (nth 1 test) "budgeted")
+         (pairp e) (stringp (car e)) (equal (car e) "err-trailer-core") (fx>= (len e) 3)
+         (equal (nth 1 e) "t") (neg-i32-lit? (nth 2 e))))
+
+  ;; True iff every reachable clause in clauses ends in reject-expr? and ends with an unconditional true fallback.
+  (def- cond-all-rej? ((clauses (list any)) (rej-kind sym)) -> bool
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+             (ct (ast/const-truth test)))
+        (cond
+          ((eq ct 'false) (cond-all-rej? (cdr clauses) rej-kind))
+          ((eq ct 'true) (reject-expr? (ast/last-elem br0) rej-kind))
+          (t (and (reject-expr? (ast/last-elem br0) rej-kind) (cond-all-rej? (cdr clauses) rej-kind)))))))
+
+  ;; True iff guard test matches pat under strict test-mode ('neg, 'neg-or, or 'exact-raw).
+  (def- guard-test-ok? ((test any) (pat any) (test-mode sym)) -> bool
+    (cond
+      ((eq test-mode 'neg) (equal test (list "not" pat)))
+      ((eq test-mode 'neg-or)
+       (let ((neg (list "not" pat)))
+         (or (equal test neg)
+             (and (pairp test) (stringp (car test)) (equal (car test) "or")
+                  (not (eq (ast/const-truth test) 'true))
+                  (or-has-pat-unblocked? (cdr test) neg nil)))))
+      ((eq test-mode 'exact-raw) (equal test pat))
+      (t nil)))
+
+  ;; True iff a cond clause (test, last-b) is an explicitly verified non-recursive base case for allow-kind.
+  (def- clause-exempt? ((test any) (last-b any) (allow-kind sym)) -> bool
+    (cond
+      ((eq allow-kind 'walk-vp8x-eof)
+       (and (equal test (list "fx=" "i" "n")) (not (expr-has-atom? last-b "walk-vp8x"))))
+      ((eq allow-kind 'walk-anmf-eof)
+       (and (equal test (list "fx=" "pos" "end")) (not (expr-has-atom? last-b "walk-anmf-inner"))))
+      ((eq allow-kind 'trail-eof)
+       (and (equal test (list "fx=" "pos" "n")) (eq (ast/const-truth last-b) 'true)))
+      ((eq allow-kind 'dpc-no-cache)
+       (and (equal test (list "fx=" "flag" "0"))
+            (pairp last-b) (stringp (car last-b)) (equal (car last-b) "decode-model-core")
+            (fx>= (len last-b) 7) (equal (nth 6 last-b) "0")))
+      (t nil)))
+
+  ;; Processes parallel let bindings against (prot, prov), returning (ok . (new-prot . new-prov)).
+  (def- let-apply-prov ((binds (list any)) (prot (list str)) (prov (list any))) -> (pair bool (pair (list str) (list any)))
+    (if (null binds)
+      (cons t (cons prot prov))
+      (let* ((b (car binds))
+             (vname (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (hit (ast/prov-lookup prov vname)))
+        (cond
+          ((ast/str-in-list? vname prot) (cons nil (cons prot prov)))
+          ((not (null hit))
+           (if (equal rhs (car (cdr hit)))
+             (let-apply-prov (cdr binds) (cons vname prot) (ast/prov-drop prov vname))
+             (cons nil (cons prot prov))))
+          (t (let-apply-prov (cdr binds) prot prov))))))
+
+  ;; Universal guard dominance + wire provenance: checks disallowed/reserved binders on raw AST, folds constants
+  ;; once in O(|AST|), and enforces every reachable path either rejects, matches allow-kind, or passes guard-test-ok?.
+  (def- univ-guard-dom? ((e any) (pat any) (prot (list str)) (prov (list any))
+                         (rej-kind sym) (test-mode sym) (allow-kind sym)) -> bool
+    (if (ast/has-disallowed-binder? e)
+      nil
+      (let ((body (if (and (pairp e) (stringp (car e)) (or (equal (car e) "def") (equal (car e) "def-")))
+                    (ast/def-body-expr e) e)))
+        (univ-guard-dom-go? (ast/fold-const-ast body) pat prot prov rej-kind test-mode allow-kind))))
+
+  (def- univ-guard-dom-go? ((e any) (pat any) (prot (list str)) (prov (list any))
+                            (rej-kind sym) (test-mode sym) (allow-kind sym)) -> bool
+    (cond
+      ((and (null prov) (reject-expr? e rej-kind)) nil)
+      ((not (pairp e)) nil)
+      (t (let ((hd (car e)) (tl (cdr e)))
+           (cond
+             ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+              (univ-guard-dom-go? (ast/def-body-expr e) pat prot prov rej-kind test-mode allow-kind))
+             ((and (stringp hd) (equal hd "progn"))
+              (if (null tl) nil (univ-guard-dom-go? (ast/last-elem tl) pat prot prov rej-kind test-mode allow-kind)))
+             ((and (stringp hd) (equal hd "let") (pairp tl) (pairp (cdr tl)))
+              (let ((pr (let-apply-prov (car tl) prot prov)))
+                (and (car pr)
+                     (univ-guard-dom-go? (ast/last-elem (cdr tl)) pat (car (cdr pr)) (cdr (cdr pr))
+                                         rej-kind test-mode allow-kind))))
+             ((and (stringp hd) (equal hd "let*") (pairp tl) (pairp (cdr tl)))
+              (univ-guard-letstar? (car tl) (ast/last-elem (cdr tl)) pat prot prov rej-kind test-mode allow-kind))
+             ((and (stringp hd) (equal hd "cond"))
+              (univ-guard-cond? tl pat prot prov rej-kind test-mode allow-kind nil))
+             ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+              (univ-guard-if? (nth 0 tl) (nth 1 tl) (nth 2 tl) pat prot prov rej-kind test-mode allow-kind))
+             (t nil))))))
+
+  ;; Sequential let* helper for univ-guard-dom?.
+  (def- univ-guard-letstar? ((binds (list any)) (body any) (pat any) (prot (list str)) (prov (list any))
+                              (rej-kind sym) (test-mode sym) (allow-kind sym)) -> bool
+    (if (null binds)
+      (univ-guard-dom-go? body pat prot prov rej-kind test-mode allow-kind)
+      (let* ((b (car binds))
+             (vname (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (hit (ast/prov-lookup prov vname)))
+        (cond
+          ((ast/str-in-list? vname prot) nil)
+          ((not (null hit))
+           (if (equal rhs (car (cdr hit)))
+             (univ-guard-letstar? (cdr binds) body pat (cons vname prot) (ast/prov-drop prov vname)
+                                  rej-kind test-mode allow-kind)
+             nil))
+          (t (univ-guard-letstar? (cdr binds) body pat prot prov rej-kind test-mode allow-kind))))))
+
+  ;; If-expression helper for univ-guard-dom? (operates on fold-const-ast output; O(1) constant checks).
+  (def- univ-guard-if? ((test any) (t-br any) (e-br any) (pat any) (prot (list str)) (prov (list any))
+                         (rej-kind sym) (test-mode sym) (allow-kind sym)) -> bool
+    (cond
+      ((ast/truthy-lit? test) (univ-guard-dom-go? t-br pat prot prov rej-kind test-mode allow-kind))
+      ((ast/falsy-lit? test) (univ-guard-dom-go? e-br pat prot prov rej-kind test-mode allow-kind))
+      ((and (null prov) (guard-test-ok? test pat test-mode)
+            (reject-expr? t-br rej-kind) (not (reject-expr? e-br rej-kind))) t)
+      ((and (null prov) (eq test-mode 'neg)
+            (equal test pat) (not (reject-expr? t-br rej-kind)) (reject-expr? e-br rej-kind)) t)
+      (t (let* ((w1 (univ-guard-dom-go? t-br pat prot prov rej-kind test-mode allow-kind))
+                (w2 (univ-guard-dom-go? e-br pat prot prov rej-kind test-mode allow-kind))
+                (ok1 (or (reject-expr? t-br rej-kind) (clause-exempt? test t-br allow-kind) w1))
+                (ok2 (or (reject-expr? e-br rej-kind) w2)))
+           (and ok1 ok2 (or w1 w2))))))
+
+  ;; Cond-expression helper for univ-guard-dom? (operates on fold-const-ast output; O(1) constant checks).
+  (def- univ-guard-cond? ((clauses (list any)) (pat any) (prot (list str)) (prov (list any))
+                           (rej-kind sym) (test-mode sym) (allow-kind sym) (seen bool)) -> bool
+    (if (null clauses)
+      seen
+      (let* ((c0 (car clauses)) (rest (cdr clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+             (last-b (ast/last-elem br0)))
+        (cond
+          ((ast/falsy-lit? test) (univ-guard-cond? rest pat prot prov rej-kind test-mode allow-kind seen))
+          ((and (null prov) (not (null rest)) (guard-test-ok? test pat test-mode)
+                (reject-expr? last-b rej-kind)) t)
+          ((and (null prov) (not (null rest)) (eq test-mode 'neg) (equal test pat)
+                (not (reject-expr? last-b rej-kind)) (cond-all-rej? rest rej-kind)) t)
+          ((ast/truthy-lit? test)
+           (let ((w (univ-guard-dom-go? last-b pat prot prov rej-kind test-mode allow-kind)))
+             (and (or (reject-expr? last-b rej-kind) w) (or seen w))))
+          ((or (reject-expr? last-b rej-kind) (and (eq rej-kind 'trailer) (budgeted-trailer-err? test last-b))
+               (clause-exempt? test last-b allow-kind))
+           (univ-guard-cond? rest pat prot prov rej-kind test-mode allow-kind seen))
+          (t (let ((w (univ-guard-dom-go? last-b pat prot prov rej-kind test-mode allow-kind)))
+               (and w (univ-guard-cond? rest pat prot prov rej-kind test-mode allow-kind t))))))))
+
+  ;; Counts arms in a (case ...) form whose key matches key.
+  (def- count-case-arms ((arms (list any)) (key str) (acc i64)) -> i64
+    (if (null arms)
+      acc
+      (let ((a (car arms)))
+        (count-case-arms (cdr arms) key
+                         (if (and (pairp a) (stringp (car a)) (equal (car a) key)) (fx+ acc 1) acc)))))
+
+  ;; Returns body of unique matching case arm if count == 1, or entire arms list when key == "__all__".
+  (def- find-case-arm-in ((arms (list any)) (key str)) -> any
+    (cond
+      ((equal key "__all__") arms)
+      ((not (fx= (count-case-arms arms key 0) 1)) nil)
+      (t (find-case-arm-hit arms key))))
+
+  ;; True iff e is equal to any element of xs.
+  (def- any-in-list? ((x any) (xs (list any))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (any-in-list? x (cdr xs)))))
+
+  ;; Verifies every arm in a (case ...) form belongs to ok-keys (once each) or err-keys (with pure err-expr? body),
+  ;; and exact total arm count == len(ok-keys) + len(err-keys) (forbids duplicate/extra/mutated-error arms).
+  (def- case-arms-closed-go? ((arms (list any)) (ok-keys (list str)) (err-keys (list any))) -> bool
+    (if (null arms)
+      t
+      (let* ((a (car arms)) (k (if (pairp a) (car a) nil))
+             (br (if (and (pairp a) (pairp (cdr a))) (ast/last-elem (cdr a)) nil)))
+        (cond
+          ((and (stringp k) (ast/str-in-list? k ok-keys))
+           (case-arms-closed-go? (cdr arms) ok-keys err-keys))
+          ((and (any-in-list? k err-keys) (webp-err-expr? br))
+           (case-arms-closed-go? (cdr arms) ok-keys err-keys))
+          (t nil)))))
+
+  (def- case-arms-closed? ((arms any) (ok-keys (list str)) (err-keys (list any))) -> bool
+    (and (pairp arms)
+         (fx= (len arms) (fx+ (len ok-keys) (len err-keys)))
+         (case-arms-closed-go? arms ok-keys err-keys)))
+
+  ;; Locates the matching arm body in a case arm list already known to have count == 1.
+  (def- find-case-arm-hit ((arms (list any)) (key str)) -> any
+    (if (null arms)
+      nil
+      (let ((a (car arms)))
+        (if (and (pairp a) (stringp (car a)) (equal (car a) key) (pairp (cdr a)))
+          (ast/last-elem (cdr a))
+          (find-case-arm-hit (cdr arms) key)))))
+
+  ;; Spine-strict search for `(case <scrut> ... (<key> <body>) ...)` inside live AST e:
+  ;; fails closed if any non-rejecting (non-exempt) branch, disallowed binder, or shadowing of prot/prov exists on the spine.
+  (def- find-case-arm-spine ((e any) (scrut str) (key str) (allow-kind sym)
+                             (prot (list str)) (prov (list any))) -> any
+    (if (not (pairp e))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+           (find-case-arm-spine (ast/def-body-expr e) scrut key allow-kind prot prov))
+          ((and (stringp hd) (equal hd "progn"))
+           (if (null tl) nil (find-case-arm-spine (ast/last-elem tl) scrut key allow-kind prot prov)))
+          ((and (stringp hd) (equal hd "let") (pairp tl) (pairp (cdr tl)))
+           (let ((pr (let-apply-prov (car tl) prot prov)))
+             (if (car pr)
+               (find-case-arm-spine (ast/last-elem (cdr tl)) scrut key allow-kind (car (cdr pr)) (cdr (cdr pr)))
+               nil)))
+          ((and (stringp hd) (equal hd "let*") (pairp tl) (pairp (cdr tl)))
+           (find-case-arm-letstar-spine (car tl) (ast/last-elem (cdr tl)) scrut key allow-kind prot prov))
+          ((and (stringp hd) (equal hd "case") (pairp tl) (stringp (car tl)) (equal (car tl) scrut) (null prov))
+           (find-case-arm-in (cdr tl) key))
+          ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+           (let ((ct (ast/const-truth (nth 0 tl))) (tb (nth 1 tl)) (eb (nth 2 tl)))
+             (cond
+               ((eq ct 'true) (find-case-arm-spine tb scrut key allow-kind prot prov))
+               ((eq ct 'false) (find-case-arm-spine eb scrut key allow-kind prot prov))
+               ((webp-err-expr? tb) (find-case-arm-spine eb scrut key allow-kind prot prov))
+               ((webp-err-expr? eb) (find-case-arm-spine tb scrut key allow-kind prot prov))
+               (t nil))))
+          ((and (stringp hd) (equal hd "cond"))
+           (find-case-arm-cond-spine tl scrut key allow-kind prot prov))
+          (t nil)))))
+
+  ;; Sequential let* helper for find-case-arm-spine (enforces exact provenance and forbids shadowing prot).
+  (def- find-case-arm-letstar-spine ((binds (list any)) (body any) (scrut str) (key str) (allow-kind sym)
+                                     (prot (list str)) (prov (list any))) -> any
+    (if (null binds)
+      (find-case-arm-spine body scrut key allow-kind prot prov)
+      (let* ((b (car binds))
+             (vname (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (hit (ast/prov-lookup prov vname)))
+        (cond
+          ((ast/str-in-list? vname prot) nil)
+          ((not (null hit))
+           (if (equal rhs (car (cdr hit)))
+             (find-case-arm-letstar-spine (cdr binds) body scrut key allow-kind (cons vname prot) (ast/prov-drop prov vname))
+             nil))
+          (t (find-case-arm-letstar-spine (cdr binds) body scrut key allow-kind prot prov))))))
+
+  ;; Cond spine helper for find-case-arm-spine: every clause preceding the continuing branch must reject or be exempt.
+  (def- find-case-arm-cond-spine ((clauses (list any)) (scrut str) (key str) (allow-kind sym)
+                                  (prot (list str)) (prov (list any))) -> any
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil))
+             (ct (ast/const-truth test)))
+        (cond
+          ((eq ct 'false) (find-case-arm-cond-spine (cdr clauses) scrut key allow-kind prot prov))
+          ((eq ct 'true) (find-case-arm-spine br0 scrut key allow-kind prot prov))
+          ((or (webp-err-expr? br0) (clause-exempt? test br0 allow-kind))
+           (find-case-arm-cond-spine (cdr clauses) scrut key allow-kind prot prov))
+          (t nil)))))
+
+  ;; Extracts the EOF `(fx= i n)` clause body from walk-vp8x's top-level cond without allowing shadowing.
+  (def- find-eof-clause ((e any) (eof-test any)) -> any
+    (let* ((b0 (ast/def-body-expr e))
+           (b (if (and (pairp b0) (stringp (car b0)) (equal (car b0) "let") (pairp (cdr b0)) (pairp (cdr (cdr b0))))
+                (ast/last-elem (cdr (cdr b0))) b0)))
+      (if (and (pairp b) (stringp (car b)) (equal (car b) "cond"))
+        (find-eof-clause-go (cdr b) eof-test)
+        nil)))
+
+  (def- find-eof-clause-go ((clauses (list any)) (eof-test any)) -> any
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses)) (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil)))
+        (if (equal test eof-test) br0 (find-eof-clause-go (cdr clauses) eof-test)))))
+
+  ;; Extracts the f-anim and still-image branches from walk-vp8x's EOF cond (forbidding shadowing).
+  ;; Extracts either the animated or still-image branch from walk-vp8x's (fx= i n) EOF let/cond body.
+  (def- find-wv-eof-branch ((eof-br any) (want-anim bool)) -> any
+    (let* ((want-bs (list (list "cw" (list "fxshr" "cwh" "25"))
+                          (list "ch" (list "fxand" "cwh" "33554431"))
+                          (list "es0" (list "i64-vec-ref" "st" "6"))
+                          (list "ee0" (list "i64-vec-ref" "st" "7"))))
+           (body (if (and (pairp eof-br) (stringp (car eof-br)) (equal (car eof-br) "let")
+                          (pairp (cdr eof-br)) (equal (nth 1 eof-br) want-bs) (pairp (cdr (cdr eof-br))))
+                   (ast/last-elem (cdr (cdr eof-br)))
+                   eof-br)))
+      (if (and (pairp body) (stringp (car body)) (equal (car body) "cond"))
+        (find-wv-eof-cond (cdr body) want-anim)
+        nil)))
+
+  (def- find-wv-eof-cond ((clauses (list any)) (want-anim bool)) -> any
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses)) (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil))
+             (ct (ast/const-truth test))
+             (is-anim (or (and (stringp test) (equal test "f-anim"))
+                          (equal test (list "not" (list "fx=" (list "fxand" "fl" "16") "0"))))))
+        (cond
+          ((eq ct 'false) (find-wv-eof-cond (cdr clauses) want-anim))
+          ((and want-anim is-anim) br0)
+          ((and (not want-anim) (eq ct 'true)) br0)
+          ((or (webp-err-expr? br0) (and (not want-anim) is-anim))
+           (find-wv-eof-cond (cdr clauses) want-anim))
+          (t nil)))))
+
+  ;; True iff a cond test in transforms-u8 tests a provably disjoint transform kind (0, 1, or 2; not 3).
+  (def- disjoint-kind-non3? ((test any)) -> bool
+    (or (equal test (list "fx=" "kind" "0"))
+        (equal test (list "fx=" "kind" "1"))
+        (equal test (list "fx=" "kind" "2"))))
+
+  ;; Walks the inner cond of transforms-u8, extracting either the kind==3 palette arm or the final t spatial arm.
+  (def- find-tu8-inner-cond ((clauses (list any)) (want-pal bool) (found any)) -> any
+    (if (null clauses)
+      found
+      (let* ((c0 (car clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil))
+             (ct (ast/const-truth test)))
+        (cond
+          ((eq ct 'false) (find-tu8-inner-cond (cdr clauses) want-pal found))
+          ((and want-pal (equal test (list "fx=" "kind" "3")))
+           (if (not (null found)) nil (find-tu8-inner-cond (cdr clauses) t br0)))
+          ((and want-pal (not (null found)))
+           (if (eq ct 'true) found (find-tu8-inner-cond (cdr clauses) t found)))
+          ((and (not want-pal) (eq ct 'true)) br0)
+          ((or (webp-err-expr? br0) (disjoint-kind-non3? test)
+               (and (not want-pal) (equal test (list "fx=" "kind" "3"))))
+           (find-tu8-inner-cond (cdr clauses) want-pal found))
+          (t nil)))))
+
+  ;; Spine-strict extractor for transforms-u8 palette (want-pal=t) or spatial (want-pal=nil) arm (forbids spine shadowing).
+  (def- find-transforms-u8-arm ((e any) (want-pal bool) (prot (list str)) (prov (list any))) -> any
+    (if (not (pairp e))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+           (find-transforms-u8-arm (ast/def-body-expr e) want-pal prot prov))
+          ((and (stringp hd) (equal hd "let") (pairp tl) (pairp (cdr tl)))
+           (let ((pr (let-apply-prov (car tl) prot prov)))
+             (if (car pr) (find-transforms-u8-arm (ast/last-elem (cdr tl)) want-pal (car (cdr pr)) (cdr (cdr pr))) nil)))
+          ((and (stringp hd) (equal hd "let*") (pairp tl) (pairp (cdr tl)))
+           (find-tu8-letstar (car tl) (ast/last-elem (cdr tl)) want-pal prot prov))
+          ((and (stringp hd) (equal hd "cond"))
+           (if (null prov)
+             (find-tu8-inner-cond tl want-pal nil)
+             (find-tu8-outer-cond tl want-pal prot prov)))
+          (t nil)))))
+
+  ;; Sequential let* helper for find-transforms-u8-arm.
+  (def- find-tu8-letstar ((binds (list any)) (body any) (want-pal bool) (prot (list str)) (prov (list any))) -> any
+    (if (null binds)
+      (find-transforms-u8-arm body want-pal prot prov)
+      (let* ((b (car binds))
+             (vname (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (hit (ast/prov-lookup prov vname)))
+        (cond
+          ((ast/str-in-list? vname prot) nil)
+          ((not (null hit))
+           (if (equal rhs (car (cdr hit)))
+             (find-tu8-letstar (cdr binds) body want-pal (cons vname prot) (ast/prov-drop prov vname))
+             nil))
+          (t (find-tu8-letstar (cdr binds) body want-pal prot prov))))))
+
+  ;; Outer cond walker for transforms-u8: only allows rejecting or (fx= flag 0) clauses before the t branch.
+  (def- find-tu8-outer-cond ((clauses (list any)) (want-pal bool) (prot (list str)) (prov (list any))) -> any
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil))
+             (ct (ast/const-truth test)))
+        (cond
+          ((eq ct 'false) (find-tu8-outer-cond (cdr clauses) want-pal prot prov))
+          ((eq ct 'true) (find-transforms-u8-arm br0 want-pal prot prov))
+          ((or (webp-err-expr? br0) (equal test (list "fx=" "flag" "0")))
+           (find-tu8-outer-cond (cdr clauses) want-pal prot prov))
+          (t nil)))))
+
+  ;; Extracts positional binder slot names in declaration order (preserving "_" wildcards for (values ...) pairing).
+  (def- extract-binder-slots ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (extract-binder-slots (cdr xs) (cons (ast/bind-name (car xs)) acc))))
+
+  ;; Extracts binder variable names from a lambda or bind parameter list ((x T) ...), skipping "_" wildcards.
+  (def- extract-binder-names ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((nm (ast/bind-name (car xs))))
+        (extract-binder-names (cdr xs) (if (equal nm "_") acc (cons nm acc))))))
+
+  ;; True iff any name in names appears in ban.
+  (def- any-in-ban? ((names (list str)) (ban (list str))) -> bool
+    (cond
+      ((null names) nil)
+      ((ast/str-in-list? (car names) ban) t)
+      (t (any-in-ban? (cdr names) ban))))
+
+  (def- drop-bind-names ((binds (list any)) (lb (map str bool))) -> (map str bool)
+    (if (null binds)
+      lb
+      (let* ((b (car binds)) (nm (if (pairp b) (ast/bind-name (car b)) "_")))
+        (drop-bind-names (cdr binds) (map-del lb nm)))))
+
+  ;; Applies one let/let* binding (nm rhs) to color-cache checker state (ban, prov, val-var, val-once).
+  ;; Returns (ok . (new-prov . new-val-once)); rejects constant/zero-absorbing val-var RHS and illegal shadows.
+  (def- cc-apply-bind ((nm str) (rhs any) (ban (list str)) (prov (list any))
+                       (val-var str) (val-once bool)) -> (pair bool (pair (list any) bool))
+    (let ((hit (ast/prov-lookup prov nm)))
+      (cond
+        ((not (null hit))
+         (if (equal rhs (car (cdr hit)))
+           (cons t (cons (ast/prov-drop prov nm) val-once))
+           (cons nil (cons prov val-once))))
+        ((equal nm val-var)
+         (if (and val-once (pairp rhs) (not (mf/zero-absorbing-expr? rhs)) (not (car (ast/const-int rhs))))
+           (cons t (cons prov nil))
+           (cons nil (cons prov nil))))
+        ((equal nm "i") (cons nil (cons prov val-once)))
+        ((equal nm "i1")
+         (if (or (equal rhs (list "fx+" "i" "1")) (equal rhs (list "fx+" "i" "mlen"))
+                 (equal rhs (list "i32-vec-ref" "o1" (list "fx+" "tb" "1")))
+                 (equal rhs (list "get-i64-u8" "b1" (list "fx+" "st-off" "8")))
+                 (equal rhs (list "get-i64-u8" "b5" (list "fx+" "st-off" "8"))))
+           (cons t (cons prov val-once)) (cons nil (cons prov val-once))))
+        ((equal nm "boff")
+         (if (equal rhs (list "fxshl" "i" "2")) (cons t (cons prov val-once)) (cons nil (cons prov val-once))))
+        ((ast/str-in-list? nm ban) (cons nil (cons prov val-once)))
+        (t (cons t (cons prov val-once))))))
+
+  ;; Applies all parallel let bindings to color-cache checker state (ban, prov, val-var, val-once).
+  (def- cc-apply-let-binds ((binds (list any)) (ban (list str)) (prov (list any))
+                            (val-var str) (val-once bool)) -> (pair bool (pair (list any) bool))
+    (if (null binds)
+      (cons t (cons prov val-once))
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (st (cc-apply-bind nm rhs ban prov val-var val-once)))
+        (if (car st)
+          (cc-apply-let-binds (cdr binds) ban (car (cdr st)) val-var (cdr (cdr st)))
+          st))))
+
+  ;; True iff e is a test provably false when cb > 0 (e.g. (fx< cb 0), (fx<= cb 0), (fx= cb 0)).
+  (def- cb-neg-test? ((test any)) -> bool
+    (or (equal test (list "fx<" "cb" "0")) (equal test (list "fx<=" "cb" "0"))
+        (equal test (list "fx=" "cb" "0")) (equal test (list "fx>" "0" "cb"))
+        (equal test (list "fx>=" "0" "cb")) (equal test (list "fx=" "0" "cb"))))
+
+  ;; True iff e is a test provably true when cb > 0 (e.g. (fx> cb 0), (fx>= cb 1)).
+  (def- cb-pos-test? ((test any)) -> bool
+    (or (equal test (list "fx>" "cb" "0")) (equal test (list "fx>=" "cb" "1"))
+        (equal test (list "fx<" "0" "cb")) (equal test (list "fx<=" "1" "cb"))))
+
+  ;; True iff e is a structural sibling color-cache write (i32-vec-set buf (+ base (hash v2 cb)) v2)
+  ;; or (u8-vec-set-u32 buf (fxshl (+ base (hash v2 cb)) 2) v2) for a non-constant symbol v2 != val-var.
+  (def- sibling-cc-write? ((e any) (val-var str)) -> bool
+    (if (or (not (pairp e)) (not (stringp (car e))) (fx< (len e) 4))
+      nil
+      (let* ((hd (car e))
+             (idx (nth 2 e))
+             (val (nth 3 e))
+             (sum-e (cond
+                      ((equal hd "i32-vec-set") idx)
+                      ((and (equal hd "u8-vec-set-u32") (pairp idx) (equal (car idx) "fxshl") (fx= (len idx) 3) (equal (nth 2 idx) "2"))
+                       (nth 1 idx))
+                      (t nil)))
+             (h-e (if (and (pairp sum-e) (equal (car sum-e) "fx+") (fx= (len sum-e) 3)) (nth 2 sum-e) nil)))
+        (and (stringp val) (not (equal val val-var)) (not (car (ast/parse-int-atom val)))
+             (pairp h-e) (equal (car h-e) "wlg/vp8l-color-cache-hash") (fx= (len h-e) 3)
+             (equal (nth 1 h-e) val) (equal (nth 2 h-e) "cb")))))
+
+  ;; Strict allowlist of pixel-array slot indices for enclosing i32-vec-set/u8-vec-set-u32 wrapping a cc-write buffer.
+  ;; Rejects arbitrary/aliased indices (e.g. let-bound cache slot k) so outer writes can never overwrite a cache entry.
+  (def- safe-pix-slot-idx? ((idx any)) -> bool
+    (or (equal idx "i") (equal idx "i1") (equal idx "boff")
+        (equal idx (list "fx+" "i" "1"))
+        (equal idx (list "fxshl" "i" "2"))
+        (equal idx (list "fxshl" (list "fx+" "i" "1") "2"))))
+
+  ;; True iff call head hd is a pixel-buffer write operation whose uncached use marks bit 0 (has-uncached-write).
+  (def- pix-write-head? ((hd str)) -> bool
+    (ast/str-in-list? hd (list "i32-vec-set" "u8-vec-set" "u8-vec-set-u32"
+                               "fill-match-i32" "u8-vec-fill-u32" "u8-vec-copy" "rep-bytes!")))
+
+  ;; True iff call head hd is an allowlisted pixel-buffer mutator or verified continuation in lib/webp_pixels.aln.
+  (def- cc-buf-call? ((hd str)) -> bool
+    (ast/str-in-list? hd (list "i32-vec-set" "u8-vec-set-u32" "put-i64-u8!" "put-u8-ok!" "rep-bytes!"
+                               "copy-match-cc-d4" "copy-match-cc" "leaf-exit-plain" "tail-loop"
+                               "copy-match-u8-loop!" "fast-tile-gen" "fast-lit-cc-ca" "fast-lit-gonly" "values")))
+
+  ;; Packs cc-walk return tuple: (cnt . (flags . must-return-vars)), where flags bit 0 (1) = has-pix-write,
+  ;; bit 1 (2) = has-cc-lookup ((fx- s0/sym0 280)), bit 2 (4) = has-sibling-cc-write. Single-pass O(|AST| log |AST|).
+  (def- cc-res ((cnt i64) (fl i64) (m (map str bool))) -> (pair i64 (pair i64 (map str bool)))
+    (cons cnt (cons fl m)))
+
+  ;; Strict allowlist for a 0-count sibling branch alongside a verified cc-write branch (fail-closed against uncached writes).
+  (def- cc-safe-zero-br? ((br any) (fl i64) (m (map str bool)) (cb-mode sym)) -> bool
+    (let ((ubr (mf/unwrap-val br)))
+      (or (eq cb-mode 'zero)
+          (stringp ubr)
+          (not (fx= (fxand fl 2) 0))
+          (not (fx= (fxand fl 4) 0))
+          (and (fx= (fxand fl 1) 0)
+               (or (fx> (len m) 0)
+                   (and (pairp ubr) (stringp (car ubr))
+                        (or (ast/str-in-list? (car ubr) (list "leaf-exit-match" "leaf-exit-plain" "finish-owned"
+                                                              "err-trailer-core" "err-u8-sentinel" "fb-u8-sentinel"
+                                                              "res/err" "put-i64-u8!" "put-u8-ok!"))
+                            (and (equal (car ubr) "fast-lit-cc-ca-sec") (equal (ast/last-elem ubr) "out"))
+                            (and (equal (car ubr) "copy-match-cc") (pairp (cdr ubr)) (equal (nth 1 ubr) "out"))
+                            (and (equal (car ubr) "copy-match-u8-loop!") (pairp (cdr ubr)) (equal (nth 1 ubr) "buf")))))))))
+
+  (def- cc-walk ((e any) (pat any) (vec-var str) (val-var str)
+                 (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym))
+                -> (pair i64 (pair i64 (map str bool)))
+    (cond
+      ((equal e pat)
+       (if (and (eq cb-mode 'pos) (null prov))
+         (cc-res 1 0 (map-put (map) vec-var t))
+         (cc-res 0 0 (map))))
+      ((or (equal e (list "fx-" "s0" "280")) (equal e (list "fx-" "sym0" "280")))
+       (cc-res 0 2 (map)))
+      ((stringp e) (cc-res 0 0 (map-put (map) e t)))
+      ((not (pairp e)) (cc-res 0 0 (map)))
+      ((mf/zero-absorbing-expr? e) (cc-res 0 0 (map)))
+      (t (let ((hd (car e)) (tl (cdr e))
+               (vec-bound? (and (not val-once) (null (ast/prov-lookup prov vec-var)))))
+           (cond
+             ((and (stringp hd) (ast/disallowed-binder-head? hd)) (cc-res -1000000 0 (map)))
+             ((and (stringp hd) (or (equal hd "quote") (equal hd "quasiquote"))) (cc-res 0 0 (map)))
+             ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+              (cc-walk (ast/def-body-expr e) pat vec-var val-var ban prov val-once cb-mode))
+             ((and (stringp hd) (or (equal hd "or") (equal hd "and") (equal hd "lambda")
+                                    (equal hd "i32-vec-len") (equal hd "u8-vec-len"))) (cc-res 0 0 (map)))
+             ((and (stringp hd) (equal hd "progn"))
+              (if (null tl) (cc-res 0 0 (map))
+                (cc-walk-progn tl pat vec-var val-var ban prov val-once cb-mode 0)))
+             ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+              (cc-walk-if (nth 0 tl) (nth 1 tl) (nth 2 tl) pat vec-var val-var ban prov val-once cb-mode vec-bound?))
+             ((and (stringp hd) (equal hd "cond"))
+              (if vec-bound? (cc-res 0 0 (map))
+                (cc-walk-cond tl pat vec-var val-var ban prov val-once cb-mode nil nil nil 0 0 (map) t)))
+             ((and (stringp hd) (equal hd "case") (pairp tl)) (cc-res 0 0 (map)))
+             ((and (stringp hd) (equal hd "bind") (fx>= (len tl) 3))
+              (cc-walk-bind (nth 0 tl) (nth 1 tl) (ast/last-elem (cdr (cdr tl)))
+                            pat vec-var val-var ban prov val-once cb-mode))
+             ((and (stringp hd) (equal hd "match") (pairp tl))
+              (if vec-bound? (cc-res 0 0 (map))
+                (cc-walk-match (cdr tl) pat vec-var val-var ban prov val-once cb-mode nil nil 0 0 (map) t)))
+             ((and (stringp hd) (equal hd "with-lit-sec-ca") (fx= (len tl) 10)
+                   (stringp (nth 0 tl)) (stringp (nth 1 tl)) (stringp (nth 2 tl))
+                   (not (ast/str-in-list? (nth 0 tl) ban)) (not (ast/str-in-list? (nth 1 tl) ban)))
+              (let ((vo2 (if (equal (nth 2 tl) val-var) (if val-once nil val-once) val-once)))
+                (if (and (equal (nth 2 tl) val-var) (not val-once))
+                  (cc-res 0 0 (map))
+                  (cc-walk (nth 9 tl) pat vec-var val-var ban prov vo2 cb-mode))))
+             ((and (stringp hd) (or (equal hd "let") (equal hd "let*")) (pairp tl) (pairp (cdr tl)))
+              (if (equal hd "let*")
+                (cc-walk-letstar (car tl) (ast/last-elem (cdr tl)) pat vec-var val-var ban prov val-once cb-mode)
+                (cc-walk-let (car tl) (ast/last-elem (cdr tl)) pat vec-var val-var ban prov val-once cb-mode)))
+             ((and (stringp hd) (sibling-cc-write? e val-var))
+              (let ((r (cc-walk-list tl pat vec-var val-var ban prov val-once cb-mode 0 0 (map))))
+                (cc-res (car r) (fxor (car (cdr r)) 4) (cdr (cdr r)))))
+             ((and (stringp hd) (or (equal hd "i32-vec-set") (equal hd "u8-vec-set-u32")) (fx>= (len tl) 3)
+                   (not (safe-pix-slot-idx? (nth 1 tl))))
+              (cc-res 0 1 (map)))
+             ((and (stringp hd) (cc-buf-call? hd))
+              (let* ((r (cc-walk-list tl pat vec-var val-var ban prov val-once cb-mode 0 0 (map)))
+                     (fl (fxor (car (cdr r)) (if (pix-write-head? hd) 1 0))))
+                (cc-res (car r) fl (cdr (cdr r)))))
+             ((and (stringp hd) (pix-write-head? hd))
+              (let ((r (cc-walk-list tl pat vec-var val-var ban prov val-once cb-mode 0 0 (map))))
+                (cc-res 0 (fxor (car (cdr r)) 1) (map))))
+             (t
+              (let ((r (cc-walk-list tl pat vec-var val-var ban prov val-once cb-mode 0 0 (map))))
+                (cc-res 0 (car (cdr r)) (map)))))))))
+
+  ;; Walks non-tail progn prefix expressions (collecting flags only) and returns tail result with merged flags.
+  (def- cc-walk-progn ((xs (list any)) (pat any) (vec-var str) (val-var str)
+                       (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym) (fl i64))
+                      -> (pair i64 (pair i64 (map str bool)))
+    (if (null (cdr xs))
+      (let ((r (cc-walk (car xs) pat vec-var val-var ban prov val-once cb-mode)))
+        (cc-res (car r) (fxor fl (car (cdr r))) (cdr (cdr r))))
+      (let ((r (cc-walk (car xs) pat vec-var val-var ban prov val-once cb-mode)))
+        (cc-walk-progn (cdr xs) pat vec-var val-var ban prov val-once cb-mode (fxor fl (car (cdr r)))))))
+
+  ;; If helper for single-pass cc-walk (operates on fold-const-ast output; O(1) constant check, zero rescans).
+  (def- cc-walk-if ((test any) (tb any) (eb any) (pat any) (vec-var str) (val-var str)
+                    (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym) (vec-bound? bool))
+                    -> (pair i64 (pair i64 (map str bool)))
+    (let ((utb (mf/unwrap-val tb)) (ueb (mf/unwrap-val eb)))
+      (cond
+        ((equal tb eb) (cc-walk tb pat vec-var val-var ban prov val-once cb-mode))
+        ((ast/truthy-lit? test) (cc-walk tb pat vec-var val-var ban prov val-once cb-mode))
+        ((ast/falsy-lit? test) (cc-walk eb pat vec-var val-var ban prov val-once cb-mode))
+        ((and (eq cb-mode 'pos) (cb-pos-test? test))
+         (cc-walk tb pat vec-var val-var ban prov val-once 'pos))
+        ((and (eq cb-mode 'pos) (cb-neg-test? test))
+         (cc-walk eb pat vec-var val-var ban prov val-once 'pos))
+        ((equal test (list "fx>" "cb" "0"))
+         (cond
+           ((eq cb-mode 'zero) (cc-res 0 0 (map)))
+           ((and (eq cb-mode 'guarded) (null prov) (equal utb pat) (equal ueb vec-var))
+            (cc-res 1 0 (map-put (map) vec-var t)))
+           (t (let ((r1 (cc-walk tb pat vec-var val-var ban prov val-once cb-mode))
+                    (r2 (cc-walk eb pat vec-var val-var ban prov val-once cb-mode)))
+                (cc-res 0 (fxor (car (cdr r1)) (car (cdr r2)))
+                        (mf/intersect-live-maps (cdr (cdr r1)) (cdr (cdr r2))))))))
+        (vec-bound?
+         (let ((r1 (cc-walk tb pat vec-var val-var ban prov val-once cb-mode))
+               (r2 (cc-walk eb pat vec-var val-var ban prov val-once cb-mode)))
+           (cc-res 0 (fxor (car (cdr r1)) (car (cdr r2)))
+                   (mf/intersect-live-maps (cdr (cdr r1)) (cdr (cdr r2))))))
+        ((or (equal utb pat) (equal ueb pat) (equal utb vec-var) (equal ueb vec-var)) (cc-res 0 0 (map)))
+        (t (let* ((r1 (cc-walk tb pat vec-var val-var ban prov val-once cb-mode))
+                  (r2 (cc-walk eb pat vec-var val-var ban prov val-once cb-mode))
+                  (c1 (car r1)) (f1 (car (cdr r1))) (m1 (cdr (cdr r1)))
+                  (c2 (car r2)) (f2 (car (cdr r2))) (m2 (cdr (cdr r2)))
+                  (asym? (or (and (fx> c1 0) (fx= c2 0) (not (cc-safe-zero-br? eb f2 m2 cb-mode)))
+                             (and (fx= c1 0) (fx> c2 0) (not (cc-safe-zero-br? tb f1 m1 cb-mode))))))
+             (if asym?
+               (cc-res -1000000 (fxor f1 f2) (map))
+               (cc-res (fx+ c1 c2) (fxor f1 f2) (mf/intersect-live-maps m1 m2))))))))
+
+  ;; Finds 0-based index of target name in nms, or -1 if absent.
+  (def- index-in-names ((nms (list str)) (target str) (i i64)) -> i64
+    (cond ((null nms) -1) ((equal (car nms) target) i) (t (index-in-names (cdr nms) target (fx+ i 1)))))
+
+  ;; Walks positional (values e0 e1 ...) slots in bind, only walking slot k when binder nm_k is in live-body.
+  (def- cc-walk-bind-values ((nms (list str)) (vals (list any)) (live-body (map str bool))
+                             (pat any) (vec-var str) (val-var str) (ban (list str))
+                             (prov (list any)) (val-once bool) (cb-mode sym)
+                             (acc i64) (fl i64) (m-acc (map str bool))) -> (pair i64 (pair i64 (map str bool)))
+    (cond
+      ((or (null nms) (null vals)) (cc-res acc fl m-acc))
+      ((map-has live-body (car nms))
+       (let ((rr (cc-walk (car vals) pat vec-var val-var ban prov val-once cb-mode)))
+         (cc-walk-bind-values (cdr nms) (cdr vals) live-body pat vec-var val-var ban prov val-once cb-mode
+                              (fx+ acc (car rr)) (fxor fl (car (cdr rr))) (mf/merge-live-maps (cdr (cdr rr)) m-acc))))
+      (t
+       (cc-walk-bind-values (cdr nms) (cdr vals) live-body pat vec-var val-var ban prov val-once cb-mode acc fl m-acc))))
+
+  ;; Bind helper for single-pass cc-walk: pairs (values ...) slots positionally with binder names,
+  ;; requires bound var to be must-returned in body, and rejects constant/zero-absorbing val-var producer at its slot.
+  (def- cc-walk-bind ((bvars any) (rhs any) (body any) (pat any) (vec-var str) (val-var str)
+                      (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym))
+                     -> (pair i64 (pair i64 (map str bool)))
+    (let* ((slots (extract-binder-slots bvars nil))
+           (nms (extract-binder-names bvars nil))
+           (vidx (index-in-names slots val-var 0))
+           (urhs (mf/unwrap-val rhs))
+           (is-vals (and (pairp urhs) (stringp (car urhs)) (equal (car urhs) "values")))
+           (val-slot (if (and (fx>= vidx 0) is-vals (fx> (len (cdr urhs)) vidx)) (nth vidx (cdr urhs)) urhs))
+           (rhs-ok (or (fx< vidx 0)
+                       (and (pairp val-slot) (not (mf/zero-absorbing-expr? val-slot))
+                            (not (car (ast/const-int val-slot))))))
+           (b-st (if rhs-ok (cc-apply-bind-names nms ban prov val-var val-once) (cons nil val-once)))
+           (rb (if (car b-st)
+                 (cc-walk body pat vec-var val-var ban prov (cdr b-st) cb-mode)
+                 (let ((rf (cc-walk body pat vec-var val-var ban prov nil 'zero)))
+                   (cc-res 0 (car (cdr rf)) (map)))))
+           (mb (cdr (cdr rb)))
+           (mb1 (mf/drop-names-map nms mb)))
+      (cond
+        (is-vals
+         (cc-walk-bind-values slots (cdr urhs) mb pat vec-var val-var ban prov val-once cb-mode (car rb) (car (cdr rb)) mb1))
+        ((mf/any-in-live? nms mb)
+         (let ((rr (cc-walk urhs pat vec-var val-var ban prov val-once cb-mode)))
+           (cc-res (fx+ (car rb) (car rr)) (fxor (car (cdr rb)) (car (cdr rr))) (mf/merge-live-maps (cdr (cdr rr)) mb1))))
+        (t (cc-res (car rb) (car (cdr rb)) mb1)))))
+
+  ;; Parallel let helper for single-pass O(|AST| log |AST|) cc-walk (walks body ONCE, then used RHSs ONCE).
+  (def- cc-walk-let ((binds (list any)) (body any) (pat any) (vec-var str) (val-var str)
+                     (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym))
+                    -> (pair i64 (pair i64 (map str bool)))
+    (let* ((bst (cc-apply-let-binds binds ban prov val-var val-once))
+           (rb (if (car bst)
+                 (cc-walk body pat vec-var val-var ban (car (cdr bst)) (cdr (cdr bst)) cb-mode)
+                 (let ((rf (cc-walk body pat vec-var val-var ban prov nil 'zero)))
+                   (cc-res 0 (car (cdr rf)) (map)))))
+           (mb (cdr (cdr rb)))
+           (mb-drop (drop-bind-names binds mb)))
+      (cc-walk-let-rhss binds mb pat vec-var val-var ban prov val-once cb-mode (car rb) (car (cdr rb)) mb-drop)))
+
+  (def- cc-walk-let-rhss ((binds (list any)) (mb (map str bool)) (pat any) (vec-var str) (val-var str)
+                          (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym)
+                          (acc i64) (fl i64) (live (map str bool))) -> (pair i64 (pair i64 (map str bool)))
+    (if (null binds)
+      (cc-res acc fl live)
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+        (if (map-has mb nm)
+          (let ((rr (cc-walk rhs pat vec-var val-var ban prov val-once cb-mode)))
+            (cc-walk-let-rhss (cdr binds) mb pat vec-var val-var ban prov val-once cb-mode
+                              (fx+ acc (car rr)) (fxor fl (car (cdr rr))) (mf/merge-live-maps (cdr (cdr rr)) live)))
+          (cc-walk-let-rhss (cdr binds) mb pat vec-var val-var ban prov val-once cb-mode acc fl live)))))
+
+  ;; O(1) check for an exact VP8L color-cache lookup RHS in a let* binding (sets flags bit 1 = 2 without rescans).
+  (def- cc-lookup-rhs? ((rhs any)) -> bool
+    (or (equal rhs (list "i32-vec-ref" "out" (list "fx+" "cbase" (list "fx-" "sym0" "280"))))
+        (equal rhs (list "i32-vec-ref" "out" (list "fx+" "cbase" (list "fx-" "s0" "280"))))
+        (equal rhs (list "i32-vec-ref" "out" (list "fx+" "n" (list "fx-" "sym0" "280"))))
+        (equal rhs (list "fx-" "sym0" "280"))
+        (equal rhs (list "fx-" "s0" "280"))))
+
+  ;; Sequential let* helper for single-pass O(|AST| log |AST|) cc-walk: descends forward updating prov/val-once, unwinds RHSs backward.
+  (def- cc-walk-letstar ((binds (list any)) (body any) (pat any) (vec-var str) (val-var str)
+                         (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym))
+                        -> (pair i64 (pair i64 (map str bool)))
+    (if (null binds)
+      (cc-walk body pat vec-var val-var ban prov val-once cb-mode)
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (lk (if (cc-lookup-rhs? rhs) 2 0))
+             (bst (cc-apply-bind nm rhs ban prov val-var val-once)))
+        (if (not (car bst))
+          (let ((rf (cc-walk-letstar (cdr binds) body pat vec-var val-var ban prov nil 'zero))
+                (rr (cc-walk rhs pat vec-var val-var ban prov nil 'zero)))
+            (cc-res 0 (fxor lk (fxor (car (cdr rf)) (car (cdr rr)))) (map)))
+          (let* ((rest (cc-walk-letstar (cdr binds) body pat vec-var val-var ban
+                                        (car (cdr bst)) (cdr (cdr bst)) cb-mode))
+                 (rm (cdr (cdr rest)))
+                 (used (map-has rm nm))
+                 (m1 (map-del rm nm)))
+            (if used
+              (let ((rr (cc-walk rhs pat vec-var val-var ban prov val-once cb-mode)))
+                (cc-res (fx+ (car rest) (car rr)) (fxor lk (fxor (car (cdr rest)) (car (cdr rr))))
+                        (mf/merge-live-maps (cdr (cdr rr)) m1)))
+              (cc-res (car rest) (fxor lk (car (cdr rest))) m1)))))))
+
+  ;; Cond helper for single-pass cc-walk: uses bottom-up flags (bit 0 = uncached write, bit 1 = cc lookup), zero rescans.
+  (def- cc-walk-cond ((clauses (list any)) (pat any) (vec-var str) (val-var str)
+                      (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym)
+                      (seen-match bool) (seen-pos bool) (seen-raw-w bool)
+                      (acc i64) (fl-acc i64) (m-acc (map str bool)) (first? bool))
+                     -> (pair i64 (pair i64 (map str bool)))
+    (if (null clauses)
+      (if (and seen-pos seen-raw-w) (cc-res -1000000 fl-acc (map)) (cc-res acc fl-acc m-acc))
+      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+             (br (if (and (pairp cl) (pairp (cdr cl))) (ast/last-elem (cdr cl)) nil))
+             (ubr (mf/unwrap-val br)))
+        (cond
+          ((or (ast/falsy-lit? test) (and (eq cb-mode 'pos) (cb-neg-test? test)))
+           (cc-walk-cond (cdr clauses) pat vec-var val-var ban prov val-once cb-mode
+                         seen-match seen-pos seen-raw-w acc fl-acc m-acc first?))
+          ((or (ast/truthy-lit? test) (and (eq cb-mode 'pos) (cb-pos-test? test)))
+           (let* ((cm1 (if (and (eq cb-mode 'split) seen-match) 'pos cb-mode))
+                  (rr (cc-walk br pat vec-var val-var ban prov val-once cm1))
+                  (c0 (car rr)) (f0 (car (cdr rr))) (m0 (cdr (cdr rr)))
+                  (sp1 (or seen-pos (fx> c0 0)))
+                  (sr1 (or seen-raw-w (and (fx= c0 0) (not (cc-safe-zero-br? br f0 m0 cm1)))))
+                  (m2 (if first? m0 (mf/intersect-live-maps m-acc m0))))
+             (if (and sp1 sr1) (cc-res -1000000 (fxor fl-acc f0) (map))
+               (cc-res (fx+ acc c0) (fxor fl-acc f0) m2))))
+          ((equal ubr pat) (cc-res 0 0 (map)))
+          (t (let* ((cm1 (cond
+                           ((equal test (list "fx=" "cb" "0")) 'zero)
+                           ((and (eq cb-mode 'split) (equal test (list "fx<" "sym0" "256"))) 'guarded)
+                           (t cb-mode)))
+                    (sm1 (or seen-match (equal test (list "fx<" "sym0" "280"))))
+                    (rr (cc-walk br pat vec-var val-var ban prov val-once cm1))
+                    (c0 (car rr)) (f0 (car (cdr rr))) (m0 (cdr (cdr rr)))
+                    (sp1 (or seen-pos (fx> c0 0)))
+                    (is-match-arm (and (eq cb-mode 'split) (equal test (list "fx<" "sym0" "280"))))
+                    (sr1 (or seen-raw-w (and (fx= c0 0) (not is-match-arm)
+                                             (not (equal test (list "and" (list "fx=" "cb" "0")
+                                                                    (list "fx>=" "dist" (list "fx-" "end" "i")))))
+                                             (not (cc-safe-zero-br? br f0 m0 cm1)))))
+                    (m2 (if first? m0 (mf/intersect-live-maps m-acc m0))))
+               (cc-walk-cond (cdr clauses) pat vec-var val-var ban prov val-once cb-mode sm1 sp1 sr1
+                             (fx+ acc c0) (fxor fl-acc f0) m2 nil)))))))
+
+  ;; Match helper for single-pass cc-walk: enforces universal symmetry (every arm must write cc if any arm does).
+  (def- cc-walk-match ((arms (list any)) (pat any) (vec-var str) (val-var str)
+                       (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym)
+                       (seen-pos bool) (seen-zero bool) (acc i64) (fl-acc i64) (m-acc (map str bool)) (first? bool))
+                      -> (pair i64 (pair i64 (map str bool)))
+    (if (null arms)
+      (if (and seen-pos seen-zero) (cc-res -1000000 fl-acc (map)) (cc-res acc fl-acc m-acc))
+      (let* ((a (car arms))
+             (pvars (if (pairp a) (ast/collect-pat-vars (car a) nil) nil))
+             (br (if (and (pairp a) (pairp (cdr a))) (ast/last-elem (cdr a)) nil))
+             (rr (if (any-in-ban? pvars ban) (cc-res 0 0 (map))
+                   (cc-walk br pat vec-var val-var ban prov val-once cb-mode)))
+             (c0 (car rr)) (f0 (car (cdr rr)))
+             (md (mf/drop-names-map pvars (cdr (cdr rr))))
+             (m2 (if first? md (mf/intersect-live-maps m-acc md))))
+        (cc-walk-match (cdr arms) pat vec-var val-var ban prov val-once cb-mode
+                       (or seen-pos (fx> c0 0)) (or seen-zero (fx= c0 0))
+                       (fx+ acc c0) (fxor fl-acc f0) m2 nil))))
+
+  ;; List helper for single-pass cc-walk (merges arg flags & must-vars for allowlisted buffer-propagating calls).
+  (def- cc-walk-list ((xs (list any)) (pat any) (vec-var str) (val-var str)
+                      (ban (list str)) (prov (list any)) (val-once bool) (cb-mode sym)
+                      (acc i64) (fl i64) (m-acc (map str bool))) -> (pair i64 (pair i64 (map str bool)))
+    (if (null xs)
+      (cc-res acc fl m-acc)
+      (let ((rr (cc-walk (car xs) pat vec-var val-var ban prov val-once cb-mode)))
+        (cc-walk-list (cdr xs) pat vec-var val-var ban prov val-once cb-mode
+                      (fx+ acc (car rr)) (fxor fl (car (cdr rr))) (mf/merge-live-maps (cdr (cdr rr)) m-acc)))))
+
+  ;; Applies binder names from (bind ...) to color-cache state, returning (ok . new-val-once).
+  (def- cc-apply-bind-names ((nms (list str)) (ban (list str)) (prov (list any))
+                             (val-var str) (val-once bool)) -> (pair bool bool)
+    (if (null nms)
+      (cons t val-once)
+      (let ((nm (car nms)))
+        (cond
+          ((equal nm val-var)
+           (if val-once (cc-apply-bind-names (cdr nms) ban prov val-var nil) (cons nil nil)))
+          ((or (not (null (ast/prov-lookup prov nm))) (ast/str-in-list? nm ban)) (cons nil val-once))
+          (t (cc-apply-bind-names (cdr nms) ban prov val-var val-once))))))
+
+  ;; Collects only LHS bound variable names from provenance list prov into acc.
+  (def- collect-prov-lhs ((prov (list any)) (acc (list str))) -> (list str)
+    (if (null prov)
+      acc
+      (let ((nm (car (car prov))))
+        (collect-prov-lhs (cdr prov) (if (ast/str-in-list? nm acc) acc (cons nm acc))))))
+
+  ;; Convenience wrapper counting live unshadowed color-cache writes for one site spec under cb-mode ('pos, 'guarded, 'split).
+  ;; Pre-checks disallowed/reserved binders on raw AST, folds constants once in O(|AST|), then runs single-pass cc-walk.
+  (def- count-cc-site ((fn-form any) (pat any) (vec-var str) (val-var str) (prov (list any)) (cb-mode sym)) -> i64
+    (if (ast/has-disallowed-binder? fn-form)
+      0
+      (let* ((ban (collect-prov-lhs prov (mf/collect-sym-atoms pat (list "out" "buf" "m" "masks-cb" "gm-cb"))))
+             (body (ast/fold-const-ast (ast/def-body-expr fn-form))))
+        (car (cc-walk body pat vec-var val-var ban prov t cb-mode)))))
+
+  ;; Applies one binding (nm rhs) to call-pinning state (ban, prov, sh), returning (new-prov . new-sh).
+  (def- sca-apply-bind ((nm str) (rhs any) (ban (list str)) (prov (list any)) (sh bool)) -> (pair (list any) bool)
+    (if (not (ast/str-in-list? nm ban))
+      (cons prov sh)
+      (let ((hit (ast/prov-lookup prov nm)))
+        (if (and (not sh) (not (null hit)) (equal rhs (car (cdr hit))))
+          (cons (ast/prov-drop prov nm) sh)
+          (cons prov t)))))
+
+  ;; Applies parallel let bindings to call-pinning state (ban, prov, sh), returning (new-prov . new-sh).
+  (def- sca-apply-let-binds ((binds (list any)) (ban (list str)) (prov (list any)) (sh bool)) -> (pair (list any) bool)
+    (if (null binds)
+      (cons prov sh)
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (nxt (sca-apply-bind nm rhs ban prov sh)))
+        (sca-apply-let-binds (cdr binds) ban (car nxt) (cdr nxt)))))
+
+  ;; True iff e contains ZERO calls to fn-name and ZERO disallowed binder forms (O(|AST|), used for non-tail positions).
+  (def- no-call-in-expr? ((e any) (fn-name str)) -> bool
+    (if (not (pairp e))
+      t
+      (let ((hd (car e)))
+        (if (and (stringp hd) (or (equal hd fn-name) (ast/disallowed-binder-head? hd)))
+          nil
+          (no-call-in-list? e fn-name)))))
+
+  (def- no-call-in-list? ((xs (list any)) (fn-name str)) -> bool
+    (cond
+      ((null xs) t)
+      ((not (no-call-in-expr? (car xs) fn-name)) nil)
+      (t (no-call-in-list? (cdr xs) fn-name))))
+
+  ;; True iff e is an allowed rejecting tail exit for exit-kind ('err, 'trail-eof, or 'dpc).
+  (def- allowed-tail-exit? ((e any) (exit-kind sym)) -> bool
+    (cond
+      ((eq exit-kind 'err) (webp-err-expr? e))
+      ((eq exit-kind 'trail-eof) (equal e "nil"))
+      ((eq exit-kind 'dpc) (reject-expr? e 'trailer))
+      (t nil)))
+
+  ;; Single-pass O(|AST|) universal tail-dominance checker returning (ok . tail-call-count).
+  ;; Operates on fold-const-ast output (O(1) constant check, zero rescans). Enforces:
+  ;; (1) ZERO calls to fn-name in any non-tail position (including inside error payloads);
+  ;; (2) EVERY reachable tail exit is EITHER a verified call to fn-name (arg idx == want-arg, unshadowed, prov satisfied)
+  ;;     OR an allowed rejecting/EOF exit for exit-kind;
+  ;; (3) exhaustive default arm in cond/case, and 'trail-eof ((fx= pos n) t) ONLY at top-level cond with unshadowed pos/n.
+  (def- tail-scan ((e any) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                   (prov (list any)) (sh bool) (exit-kind sym) (allow-eof bool)) -> (pair bool i64)
+    (cond
+      ((allowed-tail-exit? e exit-kind)
+       (if (no-call-in-expr? e fn-name) (cons t 0) (cons nil 0)))
+      ((not (pairp e)) (cons nil 0))
+      (t
+       (let ((hd (car e))
+             (tl (cdr e)))
+         (cond
+           ((not (stringp hd)) (cons nil 0))
+           ((ast/disallowed-binder-head? hd) (cons nil 0))
+           ((equal hd fn-name)
+            (if (and (not sh) (null prov) (fx> (len e) idx) (equal (nth idx e) want-arg)
+                     (no-call-in-list? tl fn-name))
+              (cons t 1)
+              (cons nil 0)))
+           ((equal hd "progn") (tail-scan-seq tl fn-name idx want-arg ban prov sh exit-kind nil))
+           ((and (equal hd "if") (fx>= (len tl) 3))
+            (cond
+              ((not (no-call-in-expr? (nth 0 tl) fn-name)) (cons nil 0))
+              ((ast/truthy-lit? (nth 0 tl)) (tail-scan (nth 1 tl) fn-name idx want-arg ban prov sh exit-kind nil))
+              ((ast/falsy-lit? (nth 0 tl)) (tail-scan (nth 2 tl) fn-name idx want-arg ban prov sh exit-kind nil))
+              (t (let ((r1 (tail-scan (nth 1 tl) fn-name idx want-arg ban prov sh exit-kind nil))
+                       (r2 (tail-scan (nth 2 tl) fn-name idx want-arg ban prov sh exit-kind nil)))
+                   (cons (and (car r1) (car r2)) (fx+ (cdr r1) (cdr r2)))))))
+           ((equal hd "cond") (tail-scan-cond tl fn-name idx want-arg ban prov sh exit-kind allow-eof 0))
+           ((and (equal hd "case") (pairp tl))
+            (if (not (no-call-in-expr? (car tl) fn-name))
+              (cons nil 0)
+              (tail-scan-case (cdr tl) fn-name idx want-arg ban prov sh exit-kind 0 nil)))
+           ((and (equal hd "match") (pairp tl))
+            (if (not (no-call-in-expr? (car tl) fn-name))
+              (cons nil 0)
+              (tail-scan-match (cdr tl) fn-name idx want-arg ban prov sh exit-kind 0)))
+           ((and (equal hd "let") (pairp tl) (pairp (cdr tl)))
+            (if (not (tail-binds-clean? (car tl) fn-name))
+              (cons nil 0)
+              (let ((ps (sca-apply-let-binds (car tl) ban prov sh)))
+                (tail-scan-seq (cdr tl) fn-name idx want-arg ban (car ps) (cdr ps) exit-kind nil))))
+           ((and (equal hd "let*") (pairp tl) (pairp (cdr tl)))
+            (tail-scan-letstar (car tl) (cdr tl) fn-name idx want-arg ban prov sh exit-kind))
+           ((and (equal hd "bind") (fx>= (len tl) 3))
+            (if (not (no-call-in-expr? (nth 1 tl) fn-name))
+              (cons nil 0)
+              (let ((sh2 (or sh (any-in-ban? (extract-binder-names (nth 0 tl) nil) ban))))
+                (tail-scan-seq (cdr (cdr tl)) fn-name idx want-arg ban prov sh2 exit-kind nil))))
+           (t (cons nil 0)))))))
+
+  ;; Verifies all non-tail prefix expressions in a sequence have zero calls to fn-name, then tail-scans the final expr.
+  (def- tail-scan-seq ((xs (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                       (prov (list any)) (sh bool) (exit-kind sym) (allow-eof bool)) -> (pair bool i64)
+    (cond
+      ((null xs) (cons nil 0))
+      ((null (cdr xs)) (tail-scan (car xs) fn-name idx want-arg ban prov sh exit-kind allow-eof))
+      ((not (no-call-in-expr? (car xs) fn-name)) (cons nil 0))
+      (t (tail-scan-seq (cdr xs) fn-name idx want-arg ban prov sh exit-kind allow-eof))))
+
+  (def- tail-binds-clean? ((binds (list any)) (fn-name str)) -> bool
+    (if (null binds)
+      t
+      (let* ((b (car binds)) (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+        (and (no-call-in-expr? rhs fn-name) (tail-binds-clean? (cdr binds) fn-name)))))
+
+  (def- tail-scan-letstar ((binds (list any)) (body-seq (list any)) (fn-name str) (idx i64) (want-arg any)
+                           (ban (list str)) (prov (list any)) (sh bool) (exit-kind sym)) -> (pair bool i64)
+    (if (null binds)
+      (tail-scan-seq body-seq fn-name idx want-arg ban prov sh exit-kind nil)
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+        (if (not (no-call-in-expr? rhs fn-name))
+          (cons nil 0)
+          (let ((ps (sca-apply-bind nm rhs ban prov sh)))
+            (tail-scan-letstar (cdr binds) body-seq fn-name idx want-arg ban (car ps) (cdr ps) exit-kind))))))
+
+  ;; Requires exhaustive (t ...) fallback arm; permits 'trail-eof ((fx= pos n) t) ONLY when allow-eof && (not sh).
+  (def- tail-scan-cond ((clauses (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                        (prov (list any)) (sh bool) (exit-kind sym) (allow-eof bool) (acc i64)) -> (pair bool i64)
+    (if (null clauses)
+      (cons nil 0)
+      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+             (bseq (if (pairp cl) (cdr cl) nil))
+             (br (if (pairp bseq) (ast/last-elem bseq) nil)))
+        (cond
+          ((not (no-call-in-expr? test fn-name)) (cons nil 0))
+          ((ast/falsy-lit? test) (tail-scan-cond (cdr clauses) fn-name idx want-arg ban prov sh exit-kind allow-eof acc))
+          ((ast/truthy-lit? test)
+           (let ((r (tail-scan-seq bseq fn-name idx want-arg ban prov sh exit-kind nil)))
+             (cons (car r) (fx+ acc (cdr r)))))
+          ((and allow-eof (not sh) (eq exit-kind 'trail-eof) (clause-exempt? test br 'trail-eof)
+                (pairp bseq) (null (cdr bseq)))
+           (tail-scan-cond (cdr clauses) fn-name idx want-arg ban prov sh exit-kind allow-eof acc))
+          ((and (eq exit-kind 'dpc) (pairp bseq) (null (cdr bseq))
+                (budgeted-trailer-err? test br) (no-call-in-expr? br fn-name))
+           (tail-scan-cond (cdr clauses) fn-name idx want-arg ban prov sh exit-kind allow-eof acc))
+          (t (let ((r (tail-scan-seq bseq fn-name idx want-arg ban prov sh exit-kind nil)))
+               (if (not (car r))
+                 (cons nil 0)
+                 (tail-scan-cond (cdr clauses) fn-name idx want-arg ban prov sh exit-kind allow-eof (fx+ acc (cdr r))))))))))
+
+  ;; Requires exhaustive (else ...) default arm in case.
+  (def- tail-scan-case ((arms (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                        (prov (list any)) (sh bool) (exit-kind sym) (acc i64) (has-else bool)) -> (pair bool i64)
+    (if (null arms)
+      (cons has-else acc)
+      (let* ((a (car arms)) (k (if (pairp a) (car a) nil))
+             (bseq (if (pairp a) (cdr a) nil))
+             (r (tail-scan-seq bseq fn-name idx want-arg ban prov sh exit-kind nil)))
+        (if (not (car r))
+          (cons nil 0)
+          (tail-scan-case (cdr arms) fn-name idx want-arg ban prov sh exit-kind (fx+ acc (cdr r))
+                          (or has-else (and (stringp k) (or (equal k "else") (equal k "t")))))))))
+
+  (def- tail-scan-match ((arms (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                         (prov (list any)) (sh bool) (exit-kind sym) (acc i64)) -> (pair bool i64)
+    (if (null arms)
+      (cons t acc)
+      (let* ((a (car arms))
+             (pvars (if (pairp a) (ast/collect-pat-vars (car a) nil) nil))
+             (bseq (if (pairp a) (cdr a) nil))
+             (sh2 (or sh (any-in-ban? pvars ban)))
+             (r (tail-scan-seq bseq fn-name idx want-arg ban prov sh2 exit-kind nil)))
+        (if (not (car r))
+          (cons nil 0)
+          (tail-scan-match (cdr arms) fn-name idx want-arg ban prov sh exit-kind (fx+ acc (cdr r)))))))
+
+  ;; Strict universal tail-dominance pinning: checks disallowed/reserved binders on raw AST, folds constants once
+  ;; in O(|AST|), bans pos & n for 'trail-eof, and runs single-pass O(|AST|) tail-scan.
+  (def- all-live-tail-calls-arg-eq-prov? ((e any) (fn-name str) (idx i64) (want-arg any)
+                                          (prov (list any)) (exit-kind sym)) -> bool
+    (if (ast/has-disallowed-binder? e)
+      nil
+      (let* ((ban0 (cons fn-name (mf/collect-prov-atoms prov (mf/collect-sym-atoms want-arg nil))))
+             (ban (if (eq exit-kind 'trail-eof) (cons "pos" (cons "n" ban0)) ban0))
+             (ef (ast/fold-const-ast e))
+             (r (tail-scan ef fn-name idx want-arg ban prov nil exit-kind (eq exit-kind 'trail-eof))))
+        (and (car r) (fx> (cdr r) 0)))))
+
+  (def- all-live-tail-calls-arg-eq? ((e any) (fn-name str) (idx i64) (want-arg any) (exit-kind sym)) -> bool
+    (all-live-tail-calls-arg-eq-prov? e fn-name idx want-arg nil exit-kind))
+
+  ;; True iff e is a rejecting error branch for val-scan ((res/err ...), err-pix-meta <0, err-trailer-core <0, err-u8-sentinel <0).
+  (def- val-branch-err? ((e any)) -> bool
+    (or (webp-err-expr? e) (reject-expr? e 'pixmeta) (reject-expr? e 'trailer)
+        (and (pairp e) (stringp (car e)) (equal (car e) "err-u8-sentinel") (fx>= (len e) 2)
+             (neg-i32-lit? (nth 1 e)))))
+
+  ;; True iff e is a rejecting error branch under a guard test proving its error-code variable is < 0.
+  (def- val-branch-err-cond? ((test any) (e any)) -> bool
+    (or (val-branch-err? e)
+        (budgeted-trailer-err? test e)
+        (and (pairp e) (stringp (car e)) (equal (car e) "err-u8-sentinel") (fx= (len e) 2)
+             (stringp (nth 1 e)) (equal test (list "fx<" (nth 1 e) "0")))
+        (and (pairp e) (stringp (car e)) (equal (car e) "err-pix-meta") (fx>= (len e) 2)
+             (stringp (nth 1 e)) (equal test (list "fx<" (nth 1 e) "0")))
+        (and (pairp e) (stringp (car e)) (equal (car e) "err-trailer-core") (fx>= (len e) 3)
+             (equal (nth 1 e) "budgeted") (stringp (nth 2 e)) (equal test (list "fx<" (nth 2 e) "0")))))
+  ;; Combines two branch live-var maps for val-scan: drops error-exit branches, intersects non-error branches.
+  (def- val-combine-br ((e1 any) (l1 (map str bool)) (e2 any) (l2 (map str bool))) -> (map str bool)
+    (cond
+      ((and (val-branch-err? e1) (val-branch-err? e2)) (map))
+      ((val-branch-err? e1) l2)
+      ((val-branch-err? e2) l1)
+      (t (mf/intersect-live-maps l1 l2))))
+
+  ;; Single-pass O(|AST| log |AST|) bottom-up value-position call scanner returning (ok . (cnt . live-vars)).
+  ;; Operates on fold-const-ast output (O(1) constant checks, zero rescans), rejects quoted names & zero-absorbing
+  ;; wrappers, requires (null prov) at matched calls, and intersects live vars across non-error branches.
+  (def- val-scan ((e any) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                  (prov (list any)) (sh bool) (in-val bool) (var-live bool)) -> (pair bool (pair i64 (map str bool)))
+    (cond
+      ((stringp e)
+       (let ((is-var (and var-live (not (ast/truthy-lit? e)) (not (ast/falsy-lit? e)))))
+         (cons t (cons 0 (if is-var (map-put (map) e t) (map))))))
+      ((not (pairp e)) (cons t (cons 0 (map))))
+      ((mf/zero-absorbing-expr? e)
+       (let ((r (val-scan-list (cdr e) fn-name idx want-arg ban prov sh nil nil t 0 (map))))
+         (cons (car r) (cons 0 (map)))))
+      (t
+       (let ((hd (car e))
+             (tl (cdr e)))
+         (cond
+           ((not (stringp hd)) (val-scan-list e fn-name idx want-arg ban prov sh nil var-live t 0 (map)))
+           ((ast/disallowed-binder-head? hd) (cons nil (cons 0 (map))))
+           ((or (equal hd "quote") (equal hd "quasiquote")) (cons t (cons 0 (map))))
+           ((equal hd fn-name)
+            (let ((ok (and (not sh) (null prov) (fx> (len e) idx) (equal (nth idx e) want-arg)))
+                  (c0 (if in-val 1 0)))
+              (val-scan-list tl fn-name idx want-arg ban prov sh nil var-live ok c0 (map))))
+           ((or (equal hd "i32-vec-len") (equal hd "u8-vec-len") (equal hd "or") (equal hd "and"))
+            (val-scan-list tl fn-name idx want-arg ban prov sh nil nil t 0 (map)))
+           ((equal hd "progn") (val-scan-seq tl fn-name idx want-arg ban prov sh in-val var-live t 0))
+           ((and (or (equal hd "car") (equal hd "cdr")) (fx= (len tl) 1)
+                 (let ((u (mf/unwrap-val (car tl)))) (and (pairp u) (stringp (car u)) (equal (car u) "cons") (fx= (len u) 3))))
+            (let* ((u (mf/unwrap-val (car tl)))
+                   (keep (if (equal hd "car") (nth 1 u) (nth 2 u)))
+                   (drop (if (equal hd "car") (nth 2 u) (nth 1 u)))
+                   (rd (val-scan drop fn-name idx want-arg ban prov sh nil nil))
+                   (rk (val-scan keep fn-name idx want-arg ban prov sh in-val var-live)))
+              (cons (and (car rd) (car rk)) (cons (fx+ (car (cdr rd)) (car (cdr rk))) (cdr (cdr rk))))))
+           ((and (or (equal hd "car") (equal hd "cdr")) (fx= (len tl) 1)
+                 (let ((u (mf/unwrap-val (car tl)))) (and (pairp u) (stringp (car u)) (equal (car u) "list") (pairp (cdr u)))))
+            (let* ((elts (cdr (mf/unwrap-val (car tl))))
+                   (keep (if (equal hd "car") (car elts) (cons "list" (cdr elts))))
+                   (drop (if (equal hd "car") (cdr elts) (list (car elts))))
+                   (rd (val-scan-list drop fn-name idx want-arg ban prov sh nil nil t 0 (map)))
+                   (rk (val-scan keep fn-name idx want-arg ban prov sh in-val var-live)))
+              (cons (and (car rd) (car rk)) (cons (fx+ (car (cdr rd)) (car (cdr rk))) (cdr (cdr rk))))))
+           ((and (equal hd "nth") (fx= (len tl) 2) (car (ast/parse-int-atom (nth 0 tl)))
+                 (let ((u (mf/unwrap-val (nth 1 tl)))) (and (pairp u) (stringp (car u)) (equal (car u) "list"))))
+            (let* ((k (cdr (ast/parse-int-atom (nth 0 tl))))
+                   (elts (cdr (mf/unwrap-val (nth 1 tl))))
+                   (keep (if (and (fx>= k 0) (fx< k (len elts))) (nth k elts) "nil"))
+                   (rd (val-scan-list elts fn-name idx want-arg ban prov sh nil nil t 0 (map)))
+                   (rk (val-scan keep fn-name idx want-arg ban prov sh in-val var-live)))
+              (cons (and (car rd) (car rk)) (cons (car (cdr rk)) (cdr (cdr rk))))))
+           ((equal hd "if")
+            (if (fx< (len tl) 3) (cons nil (cons 0 (map)))
+              (let ((r0 (val-scan (nth 0 tl) fn-name idx want-arg ban prov sh nil nil)))
+                (cond
+                  ((not (car r0)) r0)
+                  ((ast/truthy-lit? (nth 0 tl)) (val-scan (nth 1 tl) fn-name idx want-arg ban prov sh in-val var-live))
+                  ((ast/falsy-lit? (nth 0 tl)) (val-scan (nth 2 tl) fn-name idx want-arg ban prov sh in-val var-live))
+                  (t (let* ((tb (nth 1 tl)) (eb (nth 2 tl))
+                            (r1 (val-scan tb fn-name idx want-arg ban prov sh in-val var-live))
+                            (r2 (val-scan eb fn-name idx want-arg ban prov sh in-val var-live))
+                            (c1 (car (cdr r1))) (l1 (cdr (cdr r1)))
+                            (c2 (car (cdr r2))) (l2 (cdr (cdr r2)))
+                            (e1 (val-branch-err-cond? (nth 0 tl) tb)) (e2 (val-branch-err? eb))
+                            (asym (and in-val (not e1) (not e2)
+                                       (or (and (fx> c1 0) (fx= c2 0)) (and (fx> c2 0) (fx= c1 0))))))
+                       (if asym (cons nil (cons 0 (map)))
+                         (cons (and (car r1) (car r2)) (cons (fx+ c1 c2) (val-combine-br tb l1 eb l2))))))))))
+           ((equal hd "cond") (val-scan-cond tl fn-name idx want-arg ban prov sh in-val var-live t 0 (map) nil nil nil))
+           ((and (equal hd "case") (pairp tl))
+            (let ((r0 (val-scan (car tl) fn-name idx want-arg ban prov sh nil nil)))
+              (if (not (car r0)) r0
+                (val-scan-case (cdr tl) fn-name idx want-arg ban prov sh in-val var-live t 0 (map) nil nil nil nil))))
+           ((and (equal hd "match") (pairp tl))
+            (val-scan-match-root (car tl) (cdr tl) fn-name idx want-arg ban prov sh in-val var-live))
+           ((and (equal hd "let") (pairp tl) (pairp (cdr tl)))
+            (val-scan-let (car tl) (cdr tl) fn-name idx want-arg ban prov sh in-val var-live))
+           ((and (equal hd "let*") (pairp tl) (pairp (cdr tl)))
+            (val-scan-letstar (car tl) (cdr tl) fn-name idx want-arg ban prov sh in-val var-live))
+           ((and (equal hd "bind") (fx>= (len tl) 3))
+            (val-scan-bind (nth 0 tl) (nth 1 tl) (cdr (cdr tl)) fn-name idx want-arg ban prov sh in-val var-live))
+           ((and (equal hd "lambda") (pairp tl) (pairp (cdr tl)))
+            (let ((sh2 (or sh (any-in-ban? (extract-binder-names (car tl) nil) ban))))
+              (val-scan-seq (cdr tl) fn-name idx want-arg ban prov sh2 nil nil t 0)))
+           ((equal hd "res/ok")
+            (val-scan-list tl fn-name idx want-arg ban prov sh in-val var-live t 0 (map)))
+           ((or (equal hd "cons") (equal hd "list"))
+            (val-scan-list tl fn-name idx want-arg ban prov sh nil var-live t 0 (map)))
+           (t (val-scan-list tl fn-name idx want-arg ban prov sh nil var-live t 0 (map))))))))
+
+  ;; Scans non-tail prefix exprs of progn/let/let*/bind with in-val=nil/var-live=nil, returning final tail expr's live-vars.
+  (def- val-scan-seq ((xs (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                      (prov (list any)) (sh bool) (in-val bool) (var-live bool) (ok bool) (cnt i64))
+                     -> (pair bool (pair i64 (map str bool)))
+    (cond
+      ((or (not ok) (null xs)) (cons ok (cons cnt (map))))
+      ((null (cdr xs))
+       (let ((r (val-scan (car xs) fn-name idx want-arg ban prov sh in-val var-live)))
+         (cons (and ok (car r)) (cons (fx+ cnt (car (cdr r))) (cdr (cdr r))))))
+      (t (let ((r (val-scan (car xs) fn-name idx want-arg ban prov sh nil nil)))
+           (val-scan-seq (cdr xs) fn-name idx want-arg ban prov sh in-val var-live (and ok (car r)) (fx+ cnt (car (cdr r))))))))
+
+  (def- val-scan-list ((xs (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                       (prov (list any)) (sh bool) (in-val bool) (var-live bool)
+                       (ok bool) (cnt i64) (live (map str bool)))
+                      -> (pair bool (pair i64 (map str bool)))
+    (if (or (not ok) (null xs))
+      (cons ok (cons cnt live))
+      (let* ((r (val-scan (car xs) fn-name idx want-arg ban prov sh in-val var-live))
+             (r-live (if var-live (mf/merge-live-maps (cdr (cdr r)) live) live)))
+        (val-scan-list (cdr xs) fn-name idx want-arg ban prov sh in-val var-live (and ok (car r)) (fx+ cnt (car (cdr r))) r-live))))
+
+  ;; Cond helper for val-scan: intersects live vars across non-error clauses; rejects asymmetric direct-call arms.
+  (def- val-scan-cond ((clauses (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                       (prov (list any)) (sh bool) (in-val bool) (var-live bool)
+                       (ok bool) (cnt i64) (live (map str bool)) (has-non-err bool) (has-pos bool) (has-empty bool))
+                      -> (pair bool (pair i64 (map str bool)))
+    (if (or (not ok) (null clauses))
+      (cons (and ok (not (and in-val has-pos))) (cons cnt (map)))
+      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+             (bseq (if (pairp cl) (cdr cl) nil))
+             (btail (if (pairp bseq) (ast/last-elem bseq) nil))
+             (r0 (val-scan test fn-name idx want-arg ban prov sh nil nil)))
+        (cond
+          ((not (car r0)) (cons nil (cons 0 (map))))
+          ((ast/falsy-lit? test)
+           (val-scan-cond (cdr clauses) fn-name idx want-arg ban prov sh in-val var-live ok cnt live has-non-err has-pos has-empty))
+          ((ast/truthy-lit? test)
+           (let* ((rb (val-scan-seq bseq fn-name idx want-arg ban prov sh in-val var-live ok 0))
+                  (c0 (car (cdr rb))) (l0 (cdr (cdr rb)))
+                  (is-e (val-branch-err-cond? test btail))
+                  (hp1 (or has-pos (and (not is-e) (fx> c0 0))))
+                  (he1 (or has-empty (and (not is-e) (fx= c0 0))))
+                  (l2 (cond (is-e live) (has-non-err (mf/intersect-live-maps l0 live)) (t l0))))
+             (if (and in-val hp1 he1)
+               (cons nil (cons 0 (map)))
+               (cons (car rb) (cons (fx+ cnt c0) l2)))))
+          (t (let* ((rb (val-scan-seq bseq fn-name idx want-arg ban prov sh in-val var-live ok 0))
+                    (c0 (car (cdr rb))) (l0 (cdr (cdr rb)))
+                    (is-e (val-branch-err-cond? test btail))
+                    (hp1 (or has-pos (and (not is-e) (fx> c0 0))))
+                    (he1 (or has-empty (and (not is-e) (fx= c0 0))))
+                    (l2 (cond (is-e live) (has-non-err (mf/intersect-live-maps l0 live)) (t l0))))
+               (val-scan-cond (cdr clauses) fn-name idx want-arg ban prov sh in-val var-live
+                              (car rb) (fx+ cnt c0) l2 (or has-non-err (not is-e)) hp1 he1)))))))
+
+  ;; Case helper for val-scan: intersects live vars across non-error arms; rejects asymmetric direct-call arms.
+  (def- val-scan-case ((arms (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                       (prov (list any)) (sh bool) (in-val bool) (var-live bool)
+                       (ok bool) (cnt i64) (live (map str bool)) (has-non-err bool) (has-else bool)
+                       (has-pos bool) (has-empty bool))
+                      -> (pair bool (pair i64 (map str bool)))
+    (if (or (not ok) (null arms))
+      (if (and in-val has-pos (or has-empty (not has-else)))
+        (cons nil (cons 0 (map)))
+        (cons ok (cons cnt (if has-else live (map)))))
+      (let* ((a (car arms)) (k (if (pairp a) (car a) nil))
+             (bseq (if (pairp a) (cdr a) nil))
+             (btail (if (pairp bseq) (ast/last-elem bseq) nil))
+             (rb (val-scan-seq bseq fn-name idx want-arg ban prov sh in-val var-live ok 0))
+             (c0 (car (cdr rb))) (l0 (cdr (cdr rb)))
+             (is-e (val-branch-err? btail))
+             (hp1 (or has-pos (and (not is-e) (fx> c0 0))))
+             (he1 (or has-empty (and (not is-e) (fx= c0 0))))
+             (l2 (cond (is-e live) (has-non-err (mf/intersect-live-maps l0 live)) (t l0))))
+        (val-scan-case (cdr arms) fn-name idx want-arg ban prov sh in-val var-live
+                       (car rb) (fx+ cnt c0) l2 (or has-non-err (not is-e))
+                       (or has-else (and (stringp k) (or (equal k "else") (equal k "t")))) hp1 he1))))
+
+  (def- val-scan-match-root ((scrut any) (arms (list any)) (fn-name str) (idx i64) (want-arg any)
+                             (ban (list str)) (prov (list any)) (sh bool) (in-val bool) (var-live bool))
+                            -> (pair bool (pair i64 (map str bool)))
+    (let* ((ra (val-scan-match-arms arms fn-name idx want-arg ban prov sh in-val var-live t 0 (map) nil nil nil nil))
+           (sv (and in-val (cdr (cdr ra))))
+           (rs (val-scan scrut fn-name idx want-arg ban prov sh sv var-live)))
+      (cons (and (car ra) (car rs))
+            (cons (fx+ (car (car (cdr ra))) (car (cdr rs)))
+                  (mf/merge-live-maps (cdr (car (cdr ra))) (cdr (cdr rs)))))))
+
+  (def- val-scan-match-arms ((arms (list any)) (fn-name str) (idx i64) (want-arg any) (ban (list str))
+                             (prov (list any)) (sh bool) (in-val bool) (var-live bool) (ok bool) (cnt i64)
+                             (live (map str bool)) (has-non-err bool) (used-s bool) (has-pos bool) (has-empty bool))
+                            -> (pair bool (pair (pair i64 (map str bool)) bool))
+    (if (or (not ok) (null arms))
+      (if (and in-val has-pos has-empty)
+        (cons nil (cons (cons 0 (map)) nil))
+        (cons ok (cons (cons cnt live) used-s)))
+      (let* ((a (car arms))
+             (pat (if (pairp a) (car a) nil))
+             (is-err (and (pairp pat) (stringp (car pat)) (equal (car pat) "res/err")))
+             (pvars (if (pairp a) (ast/collect-pat-vars pat nil) nil))
+             (bseq (if (pairp a) (cdr a) nil))
+             (btail (if (pairp bseq) (ast/last-elem bseq) nil))
+             (sh2 (or sh (any-in-ban? pvars ban)))
+             (rb (val-scan-seq bseq fn-name idx want-arg ban prov sh2 in-val var-live ok 0))
+             (c0 (car (cdr rb))) (al (cdr (cdr rb)))
+             (u1 (or used-s (and (not is-err) (not (null pvars)) (mf/any-in-live? pvars al))))
+             (dr (mf/drop-names-map pvars al))
+             (be (val-branch-err? btail))
+             (hp1 (or has-pos (and (not be) (fx> c0 0))))
+             (he1 (or has-empty (and (not be) (fx= c0 0))))
+             (l1 (cond (be live) (has-non-err (mf/intersect-live-maps dr live)) (t dr))))
+        (val-scan-match-arms (cdr arms) fn-name idx want-arg ban prov sh in-val var-live
+                             (car rb) (fx+ cnt c0) l1 (or has-non-err (not be)) u1 hp1 he1))))
+
+  (def- val-scan-let ((binds (list any)) (bseq (list any)) (fn-name str) (idx i64) (want-arg any)
+                      (ban (list str)) (prov (list any)) (sh bool) (in-val bool) (var-live bool))
+                     -> (pair bool (pair i64 (map str bool)))
+    (let* ((ps (sca-apply-let-binds binds ban prov sh))
+           (rb (val-scan-seq bseq fn-name idx want-arg ban (car ps) (cdr ps) in-val var-live t 0))
+           (lb (cdr (cdr rb)))
+           (ld (drop-bind-names binds lb)))
+      (val-scan-let-rhss binds lb fn-name idx want-arg ban prov sh in-val var-live (car rb) (car (cdr rb)) ld)))
+
+  (def- val-scan-let-rhss ((binds (list any)) (lb (map str bool)) (fn-name str) (idx i64) (want-arg any)
+                           (ban (list str)) (prov (list any)) (sh bool) (in-val bool) (var-live bool)
+                           (ok bool) (cnt i64) (live (map str bool))) -> (pair bool (pair i64 (map str bool)))
+    (if (or (not ok) (null binds))
+      (cons ok (cons cnt live))
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (urhs (mf/unwrap-val rhs))
+             (is-pair-lit (and (pairp urhs) (stringp (car urhs)) (or (equal (car urhs) "cons") (equal (car urhs) "list"))))
+             (hit (and (map-has lb nm) (not is-pair-lit)))
+             (used-c (and in-val hit))
+             (used-v (and var-live hit))
+             (rr (val-scan rhs fn-name idx want-arg ban prov sh used-c used-v))
+             (l1 (if used-v (mf/merge-live-maps (cdr (cdr rr)) live) live)))
+        (val-scan-let-rhss (cdr binds) lb fn-name idx want-arg ban prov sh in-val var-live
+                           (and ok (car rr)) (fx+ cnt (car (cdr rr))) l1))))
+
+  (def- val-scan-letstar ((binds (list any)) (bseq (list any)) (fn-name str) (idx i64) (want-arg any)
+                          (ban (list str)) (prov (list any)) (sh bool) (in-val bool) (var-live bool))
+                         -> (pair bool (pair i64 (map str bool)))
+    (if (null binds)
+      (val-scan-seq bseq fn-name idx want-arg ban prov sh in-val var-live t 0)
+      (let* ((b (car binds))
+             (nm (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (ps (sca-apply-bind nm rhs ban prov sh))
+             (rest (val-scan-letstar (cdr binds) bseq fn-name idx want-arg ban (car ps) (cdr ps) in-val var-live)))
+        (if (not (car rest))
+          rest
+          (let* ((lb (cdr (cdr rest)))
+                 (urhs (mf/unwrap-val rhs))
+                 (is-pair-lit (and (pairp urhs) (stringp (car urhs)) (or (equal (car urhs) "cons") (equal (car urhs) "list"))))
+                 (hit (and (map-has lb nm) (not is-pair-lit)))
+                 (used-c (and in-val hit))
+                 (used-v (and var-live hit))
+                 (l0 (map-del lb nm))
+                 (rr (val-scan rhs fn-name idx want-arg ban prov sh used-c used-v))
+                 (l1 (if used-v (mf/merge-live-maps (cdr (cdr rr)) l0) l0)))
+            (cons (car rr) (cons (fx+ (car (cdr rest)) (car (cdr rr))) l1)))))))
+
+  (def- val-scan-bind ((bvars any) (rhs any) (bseq (list any)) (fn-name str) (idx i64) (want-arg any)
+                       (ban (list str)) (prov (list any)) (sh bool) (in-val bool) (var-live bool))
+                      -> (pair bool (pair i64 (map str bool)))
+    (let* ((slots (extract-binder-slots bvars nil))
+           (nms (extract-binder-names bvars nil))
+           (sh2 (or sh (any-in-ban? nms ban)))
+           (rb (val-scan-seq bseq fn-name idx want-arg ban prov sh2 in-val var-live t 0)))
+      (if (not (car rb))
+        rb
+        (let* ((lb (cdr (cdr rb)))
+               (l0 (mf/drop-names-map nms lb))
+               (urhs (mf/unwrap-val rhs))
+               (is-vals (and (pairp urhs) (stringp (car urhs)) (equal (car urhs) "values"))))
+          (if is-vals
+            (val-scan-bind-vals slots (cdr urhs) lb fn-name idx want-arg ban prov sh in-val var-live (car rb) (car (cdr rb)) l0)
+            (let* ((hit (mf/any-in-live? nms lb))
+                   (used-c (and in-val hit))
+                   (used-v (and var-live hit))
+                   (rr (val-scan urhs fn-name idx want-arg ban prov sh used-c used-v))
+                   (l1 (if used-v (mf/merge-live-maps (cdr (cdr rr)) l0) l0)))
+              (cons (car rr) (cons (fx+ (car (cdr rb)) (car (cdr rr))) l1))))))))
+
+  (def- val-scan-bind-vals ((nms (list str)) (vals (list any)) (lb (map str bool))
+                            (fn-name str) (idx i64) (want-arg any) (ban (list str)) (prov (list any))
+                            (sh bool) (in-val bool) (var-live bool) (ok bool) (cnt i64) (live (map str bool)))
+                           -> (pair bool (pair i64 (map str bool)))
+    (if (or (not ok) (null vals))
+      (cons ok (cons cnt live))
+      (let* ((hit (and (pairp nms) (map-has lb (car nms))))
+             (used-c (and in-val hit))
+             (used-v (and var-live hit))
+             (rr (val-scan (car vals) fn-name idx want-arg ban prov sh used-c used-v))
+             (l1 (if used-v (mf/merge-live-maps (cdr (cdr rr)) live) live)))
+        (val-scan-bind-vals (if (pairp nms) (cdr nms) nil) (cdr vals) lb fn-name idx want-arg ban prov sh in-val var-live
+                            (and ok (car rr)) (fx+ cnt (car (cdr rr))) l1))))
+
+  ;; True iff every live call (fn-name ...) inside e has arg at 1-based idx equal to want-arg with zero
+  ;; illegal lexical shadowing, zero disallowed/reserved binders, prov satisfied, and >= 1 live value-producing call.
+  (def- all-live-calls-arg-eq-prov? ((e any) (fn-name str) (idx i64) (want-arg any) (prov (list any))) -> bool
+    (if (ast/has-disallowed-binder? e)
+      nil
+      (let* ((ban (cons fn-name (mf/collect-prov-atoms prov (mf/collect-sym-atoms want-arg nil))))
+             (ef (ast/fold-const-ast e))
+             (r (val-scan ef fn-name idx want-arg ban prov nil t t)))
+        (and (car r) (fx> (car (cdr r)) 0)))))
+
+  (def- all-live-calls-arg-eq? ((e any) (fn-name str) (idx i64) (want-arg any)) -> bool
+    (all-live-calls-arg-eq-prov? e fn-name idx want-arg nil))
+
+  ;; Verifies positive polarity + wire provenance + live write flow of wlg/vp8l-huff-len-ok? in webp_huffman:read-lengths:
+  ;; base-case if test is exact (or (fx= i n) (fx= count 0)), x = (read-symbol in p cl), k = (fxand x 4095) with zero
+  ;; pre- or post-shadowing of in/p/cl/x/k, positive (wlg/vp8l-huff-len-ok? k) gates (u8-vec-set out i k) passed
+  ;; directly as the 9th arg (out) of the recursive read-lengths call, base case calls (build-budget out ...),
+  ;; and zero u8-vec-set writes appear in any non-positive or base branch.
+  (def- check-read-lengths-guard? ((f-rl any)) -> bool
+    (let ((body (ast/fold-const-ast (ast/def-body-expr f-rl))))
+      (and (not (ast/has-disallowed-binder? f-rl))
+           (pairp body) (stringp (car body)) (equal (car body) "if") (fx>= (len (cdr body)) 3)
+           (equal (nth 1 body) (list "or" (list "fx=" "i" "n") (list "fx=" "count" "0")))
+           (not (expr-has-atom? (nth 2 body) "u8-vec-set"))
+           (all-live-calls-arg-eq? (nth 2 body) "build-budget" 1 "out")
+           (let ((eb (nth 3 body)))
+             (and (pairp eb) (stringp (car eb)) (equal (car eb) "let*") (pairp (cdr eb)) (pairp (cdr (cdr eb)))
+                  (let* ((binds (car (cdr eb)))
+                         (prot (list "in" "p" "cl" "count" "i" "n" "out"))
+                         (ok-pre (not (ast/binds-shadow-prot? binds prot)))
+                         (ok-x (ast/letstar-has-binding? binds "x" (list "read-symbol" "in" "p" "cl") prot nil))
+                         (ok-k (ast/letstar-has-binding? binds "k" (list "fxand" "x" "4095") (cons "x" prot) nil))
+                         (cform (ast/last-elem (cdr (cdr eb)))))
+                    (and ok-pre ok-x ok-k (pairp cform) (stringp (car cform)) (equal (car cform) "cond")
+                         (check-read-lengths-cond? (cdr cform)))))))))
+
+  ;; Verifies webp_huffman's cold-path error builder huff-err has its exact (res/Err msg) body.
+  (def- huff-err-ok? ((wh-defs (map str any))) -> bool
+    (let ((f-he (ast/mod-def-get wh-defs "huff-err")))
+      (and (not (null f-he)) (not (ast/has-disallowed-binder? f-he))
+           (equal (extract-binder-slots (nth 2 f-he) nil) (list "msg"))
+           (equal (ast/def-body-expr f-he)
+                  (list "cond"
+                        (list (list "fx<" (list "len" "msg") "0") (list "at" (list "vec" (list "res/err" "msg")) "0"))
+                        (list (list "fx<" (list "len" "msg") "-1") (list "huff-err" "msg"))
+                        (list "t" (list "res/err" "msg")))))))
+
+  ;; True iff e is a rejecting error expression in webp_huffman ((res/err ...) or (huff-err <str>)).
+  (def- huff-err-expr? ((e any)) -> bool
+    (or (webp-err-expr? e)
+        (and (pairp e) (stringp (car e)) (equal (car e) "huff-err") (fx= (len e) 2))))
+
+  ;; Cond walker for check-read-lengths-guard?: requires live (u8-vec-set out i k) to flow directly into recursive read-lengths.
+  ;; Rejects any unconditional truthy clause before (wlg/vp8l-huff-len-ok? k) so unreachable guards are never credited.
+  (def- check-read-lengths-cond? ((clauses (list any))) -> bool
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses)) (rest (cdr clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil)))
+        (cond
+          ((ast/falsy-lit? test) (check-read-lengths-cond? rest))
+          ((mf/always-truthy? test) nil)
+          ((huff-err-expr? br0) (check-read-lengths-cond? rest))
+          ((equal test (list "wlg/vp8l-huff-len-ok?" "k"))
+           (and (not (null rest))
+                (all-live-calls-arg-eq? br0 "read-lengths" 9 (list "u8-vec-set" "out" "i" "k"))
+                (not (expr-has-atom? rest "u8-vec-set"))))
+          (t nil)))))
+
+  ;; Verifies one walk-vp8x recursive case arm tail-calls walk-vp8x with exact s, n, nxt, max-frames, anmf-cnt, cwh, st, anmfs.
+  (def- wv-arm-pin? ((arm any) (cnt-e any) (st-e any) (anmfs-e any)) -> bool
+    (and (not (null arm))
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 1 "s" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 2 "n" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 3 "nxt" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 5 "max-frames" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 6 cnt-e 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 7 "cwh" 'err)
+         (or (null st-e) (all-live-tail-calls-arg-eq? arm "walk-vp8x" 9 st-e 'err))
+         (all-live-tail-calls-arg-eq? arm "walk-vp8x" 10 anmfs-e 'err)))
+
+  ;; Verifies one walk-anmf-inner recursive case arm tail-calls walk-anmf-inner with exact s, nxt, end, and st! update.
+  (def- wa-arm-pin? ((arm any) (st-e any)) -> bool
+    (and (not (null arm))
+         (all-live-tail-calls-arg-eq? arm "walk-anmf-inner" 1 "s" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-anmf-inner" 2 "nxt" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-anmf-inner" 3 "end" 'err)
+         (all-live-tail-calls-arg-eq? arm "walk-anmf-inner" 6 st-e 'err)))
+
+  ;; Verifies parse-riff and walk-vp8x P24/P25 call sites + closed case arms + tail value flow in lib/webp.aln.
+  (def- check-webp-riff-links ((wb-defs (map str any))) -> (list str)
+    (let* ((f-pr (ast/mod-def-get wb-defs "parse-riff"))
+           (pr-prot (list "s" "lim" "max-frames"))
+           (pr-step-prov (list (list "n" (list "len" "s"))
+                               (list "tag" (list "c/u32le" "s" "12"))
+                               (list "sz" (list "c/u32le" "s" "16"))
+                               (list "data" "20")
+                               (list "stop" (list "fx+" "data" "sz"))
+                               (list "nxt" (list "wrg/riff-chunk-next" "12" "sz"))
+                               (list "rem0" (list "fx-" (list "c/codeclimits-max-blocks" "lim") "1"))))
+           (pr-arms (find-case-arm-spine f-pr "tag" "__all__" 'none pr-prot pr-step-prov))
+           (f-pr-vp8 (find-case-arm-spine f-pr "tag" "540561494" 'none pr-prot pr-step-prov))
+           (f-pr-vp8l (find-case-arm-spine f-pr "tag" "1278758998" 'none pr-prot pr-step-prov))
+           (f-pr-vp8x (find-case-arm-spine f-pr "tag" "1480085590" 'none pr-prot pr-step-prov))
+           (f-wv (ast/mod-def-get wb-defs "walk-vp8x"))
+           (wv-prot (list "s" "n" "i" "left" "max-frames" "anmf-cnt" "cwh" "fl" "st" "anmfs"))
+           (wv-step-prov (list (list "tag" (list "c/u32le" "s" "i"))
+                               (list "sz" (list "c/u32le" "s" (list "fx+" "i" "4")))
+                               (list "data" (list "fx+" "i" "8"))
+                               (list "stop" (list "fx+" "data" "sz"))
+                               (list "nxt" (list "wrg/riff-chunk-next" "i" "sz"))))
+           (wv-dom-prov (list (list "sz" (list "c/u32le" "s" (list "fx+" "i" "4")))
+                              (list "data" (list "fx+" "i" "8"))
+                              (list "stop" (list "fx+" "data" "sz"))
+                              (list "nxt" (list "wrg/riff-chunk-next" "i" "sz"))))
+           (wv-arms (find-case-arm-spine f-wv "tag" "__all__" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-iccp (find-case-arm-spine f-wv "tag" "1346585417" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-exif (find-case-arm-spine f-wv "tag" "1179211845" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-xmp (find-case-arm-spine f-wv "tag" "542133592" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-anim (find-case-arm-spine f-wv "tag" "1296649793" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-anmf (find-case-arm-spine f-wv "tag" "1179471425" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-alph (find-case-arm-spine f-wv "tag" "1213221953" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-vp8 (find-case-arm-spine f-wv "tag" "540561494" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-vp8l (find-case-arm-spine f-wv "tag" "1278758998" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-else (find-case-arm-spine f-wv "tag" "else" 'walk-vp8x-eof wv-prot wv-step-prov))
+           (f-wv-eof (find-eof-clause f-wv (list "fx=" "i" "n")))
+           (f-wv-eof-anim (find-wv-eof-branch f-wv-eof t))
+           (f-wv-eof-still (find-wv-eof-branch f-wv-eof nil))
+           (pr-vp8x-prov (list (list "rw" (list "u24le" "s" "24")) (list "rh" (list "u24le" "s" "27"))
+                               (list "cw" (list "fx+" "1" "rw")) (list "ch" (list "fx+" "1" "rh"))))
+           (pr-vp8l-prov (list (list "hd" (list "c/u32le" "s" "21"))
+                               (list "rw" (list "fxand" "hd" "16383"))
+                               (list "rh" (list "fxand" (list "fxshr" "hd" "14") "16383"))
+                               (list "w" (list "fx+" "1" "rw")) (list "h" (list "fx+" "1" "rh"))))
+           (vp8l-dims-pat (list "wlg/vp8l-dims-ok?" "rw" "rh"
+                                (list "c/codeclimits-max-width" "lim") (list "c/codeclimits-max-height" "lim")
+                                (list "c/codeclimits-max-pixels" "lim") (list "c/codeclimits-max-bytes" "lim")))
+           (vp8x-dims-pat (list "wrg/vp8x-canvas-ok?" "rw" "rh"
+                                (list "c/codeclimits-max-width" "lim") (list "c/codeclimits-max-height" "lim")
+                                (list "c/codeclimits-max-pixels" "lim") (list "c/codeclimits-max-bytes" "lim")))
+           (trail-pat (list "trailing-riff-ok?" "s" "nxt" "n" "rem0"))
+           (wv-ok-keys (list "1346585417" "1179211845" "542133592" "1296649793" "1179471425"
+                             "1213221953" "540561494" "1278758998" "else"))
+           (checks
+             (list
+               (list "webp:parse-riff:chunk-step-ok"
+                     (and (univ-guard-dom? f-pr (list "wrg/riff-chunk-step-ok?" "12" "sz" "n") (list "s" "lim")
+                            (list (list "n" (list "len" "s")) (list "sz" (list "c/u32le" "s" "16"))
+                                  (list "data" "20") (list "stop" (list "fx+" "data" "sz"))
+                                  (list "nxt" (list "wrg/riff-chunk-next" "12" "sz"))) 'err 'neg 'none)
+                          (case-arms-closed? pr-arms (list "540561494" "1278758998" "1480085590") (list "else"))
+                          (not (null f-pr-vp8)) (not (null f-pr-vp8l)) (not (null f-pr-vp8x))
+                          (univ-guard-dom? f-pr-vp8 trail-pat (list "s" "nxt" "n" "rem0") nil 'err 'neg 'none)
+                          (all-live-calls-arg-eq? f-pr-vp8 "check-vp8-header" 2 "data")
+                          (all-live-calls-arg-eq? f-pr-vp8 "check-vp8-header" 3 "stop")
+                          (all-live-calls-arg-eq? f-pr-vp8 "make-rifflayout" 7 "data")
+                          (all-live-calls-arg-eq? f-pr-vp8 "make-rifflayout" 8 "stop")))
+               (list "webp:parse-riff:chunk-next"
+                     (ast/live-exact-binding? f-pr "nxt" (list "wrg/riff-chunk-next" "12" "sz") (list "s" "lim")))
+               (list "webp:parse-riff:vp8x-canvas-ok"
+                     (and (univ-guard-dom? f-pr-vp8x vp8x-dims-pat (list "s" "lim") pr-vp8x-prov 'err 'neg 'none)
+                          (all-live-tail-calls-arg-eq? f-pr-vp8x "walk-vp8x" 1 "s" 'err)
+                          (all-live-tail-calls-arg-eq? f-pr-vp8x "walk-vp8x" 2 "n" 'err)
+                          (all-live-tail-calls-arg-eq? f-pr-vp8x "walk-vp8x" 3 "nxt" 'err)
+                          (all-live-tail-calls-arg-eq? f-pr-vp8x "walk-vp8x" 4 "rem0" 'err)
+                          (all-live-tail-calls-arg-eq? f-pr-vp8x "walk-vp8x" 5 "max-frames" 'err)
+                          (all-live-tail-calls-arg-eq? f-pr-vp8x "walk-vp8x" 6 "0" 'err)
+                          (all-live-tail-calls-arg-eq-prov? f-pr-vp8x "walk-vp8x" 7
+                            (list "fxor" (list "fxshl" "cw" "25") "ch") pr-vp8x-prov 'err)))
+               (list "webp:parse-riff:vp8l-dims-ok"
+                     (and (univ-guard-dom? f-pr-vp8l vp8l-dims-pat (list "s" "lim") pr-vp8l-prov 'err 'neg-or 'none)
+                          (univ-guard-dom? f-pr-vp8l trail-pat (list "s" "nxt" "n" "rem0") nil 'err 'neg 'none)
+                          (all-live-calls-arg-eq-prov? f-pr-vp8l "make-rifflayout" 2 "w" pr-vp8l-prov)
+                          (all-live-calls-arg-eq-prov? f-pr-vp8l "make-rifflayout" 3 "h" pr-vp8l-prov)
+                          (all-live-calls-arg-eq? f-pr-vp8l "make-rifflayout" 7 "data")
+                          (all-live-calls-arg-eq? f-pr-vp8l "make-rifflayout" 8 "stop")))
+               (list "webp:walk-vp8x:chunk-step-ok"
+                     (and (univ-guard-dom? f-wv (list "wrg/riff-chunk-step-ok?" "i" "sz" "n") (list "s" "n" "i")
+                            wv-dom-prov 'err 'neg 'walk-vp8x-eof)
+                          (case-arms-closed? wv-arms wv-ok-keys (list "1480085590"))
+                          (wv-arm-pin? f-wv-iccp "anmf-cnt" "st" "anmfs")
+                          (wv-arm-pin? f-wv-exif "anmf-cnt" (list "set-pair!" "st" "6" "data" "stop") "anmfs")
+                          (wv-arm-pin? f-wv-xmp "anmf-cnt" "st" "anmfs")
+                          (wv-arm-pin? f-wv-anim "anmf-cnt" nil "anmfs")
+                          (wv-arm-pin? f-wv-alph "anmf-cnt" (list "set-pair!" "st" "4" "data" "stop") "anmfs")
+                          (wv-arm-pin? f-wv-vp8 "anmf-cnt" (list "set-pair!" "st" "2" "data" "stop") "anmfs")
+                          (wv-arm-pin? f-wv-vp8l "anmf-cnt" (list "set-pair!" "st" "2" "data" "stop") "anmfs")
+                          (wv-arm-pin? f-wv-else "anmf-cnt" "st" "anmfs")
+                          (not (null f-wv-eof-anim)) (not (null f-wv-eof-still))
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 2 "cw")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 3 "ch")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 7 "0")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 8 "0")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 9 "0")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 10 "0")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 11 "es0")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 12 "ee0")
+                          (all-live-calls-arg-eq? f-wv-eof-anim "make-rifflayout" 15 (list "reverse" "anmfs"))
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 2 "cw")
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 3 "ch")
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 7 (list "i64-vec-ref" "st" "2"))
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 8 (list "i64-vec-ref" "st" "3"))
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 9 (list "i64-vec-ref" "st" "4"))
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 10 (list "i64-vec-ref" "st" "5"))
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 11 "es0")
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 12 "ee0")
+                          (all-live-calls-arg-eq? f-wv-eof-still "make-rifflayout" 15 "nil")))
+               (list "webp:walk-vp8x:chunk-next"
+                     (ast/live-exact-binding? f-wv "nxt" (list "wrg/riff-chunk-next" "i" "sz") (list "s" "n" "i")))
+               (list "webp:walk-vp8x:anmf-chunk-ok"
+                     (and (univ-guard-dom? f-wv-anmf (list "wrg/anmf-chunk-ok?" "sz" "anmf-cnt" "max-frames")
+                            (list "s" "n" "i" "sz" "max-frames" "anmf-cnt") nil 'err 'neg 'none)
+                          (wv-arm-pin? f-wv-anmf (list "fx+" "anmf-cnt" "1")
+                                       "st" (list "cons" (list "cons" "data" "stop") "anmfs")))))))
+      (collect-missing checks nil)))
+
+  ;; Verifies trailing-riff-ok?, walk-anmf-inner, and decode-vp8l-rgba P24/P25 call sites in lib/webp.aln.
+  (def- check-webp-anmf-links ((wb-defs (map str any))) -> (list str)
+    (let* ((f-tr (ast/mod-def-get wb-defs "trailing-riff-ok?"))
+           (f-wa (ast/mod-def-get wb-defs "walk-anmf-inner"))
+           (wa-prot (list "s" "pos" "end" "left" "fl" "st"))
+           (wa-step-prov (list (list "tag" (list "c/u32le" "s" "pos"))
+                               (list "sz" (list "c/u32le" "s" (list "fx+" "pos" "4")))
+                               (list "data" (list "fx+" "pos" "8"))
+                               (list "stop" (list "fx+" "data" "sz"))
+                               (list "nxt" (list "wrg/riff-chunk-next" "pos" "sz"))))
+           (wa-dom-prov (list (list "sz" (list "c/u32le" "s" (list "fx+" "pos" "4")))
+                              (list "data" (list "fx+" "pos" "8"))
+                              (list "stop" (list "fx+" "data" "sz"))
+                              (list "nxt" (list "wrg/riff-chunk-next" "pos" "sz"))))
+           (wa-arms (find-case-arm-spine f-wa "tag" "__all__" 'walk-anmf-eof wa-prot wa-step-prov))
+           (f-wa-alph (find-case-arm-spine f-wa "tag" "1213221953" 'walk-anmf-eof wa-prot wa-step-prov))
+           (f-wa-vp8 (find-case-arm-spine f-wa "tag" "540561494" 'walk-anmf-eof wa-prot wa-step-prov))
+           (f-wa-vp8l (find-case-arm-spine f-wa "tag" "1278758998" 'walk-anmf-eof wa-prot wa-step-prov))
+           (f-wa-else (find-case-arm-spine f-wa "tag" "else" 'walk-anmf-eof wa-prot wa-step-prov))
+           (f-wa-eof (find-eof-clause f-wa (list "fx=" "pos" "end")))
+           (f-dl (ast/mod-def-get wb-defs "decode-vp8l-rgba"))
+           (dl-dims-prov (list (list "hd" (list "c/u32le" "s" (list "fx+" "s0" "1")))
+                               (list "rw" (list "fxand" "hd" "16383"))
+                               (list "rh" (list "fxand" (list "fxshr" "hd" "14") "16383"))
+                               (list "w" (list "fx+" "1" "rw")) (list "height" (list "fx+" "1" "rh"))))
+           (vp8l-dims-pat (list "wlg/vp8l-dims-ok?" "rw" "rh"
+                                (list "c/codeclimits-max-width" "lim") (list "c/codeclimits-max-height" "lim")
+                                (list "c/codeclimits-max-pixels" "lim") (list "c/codeclimits-max-bytes" "lim")))
+           (checks
+             (list
+               (list "webp:trailing-riff-ok?:chunk-step-ok"
+                     (and (univ-guard-dom? f-tr (list "wrg/riff-chunk-step-ok?" "pos" "csz" "n") (list "s" "pos" "n" "rem")
+                            (list (list "csz" (list "c/u32le" "s" (list "fx+" "pos" "4"))))
+                            'bool-nil 'neg 'trail-eof)
+                          (all-live-tail-calls-arg-eq-prov? (ast/def-body-expr f-tr) "trailing-riff-ok?" 2
+                            (list "wrg/riff-chunk-next" "pos" "csz")
+                            (list (list "csz" (list "c/u32le" "s" (list "fx+" "pos" "4")))) 'trail-eof)))
+               (list "webp:trailing-riff-ok?:chunk-next"
+                     (ast/live-exact-unshadowed? (ast/def-body-expr f-tr) (list "wrg/riff-chunk-next" "pos" "csz")
+                                                 (list "s" "pos" "n" "rem")))
+               (list "webp:walk-anmf-inner:chunk-step-ok"
+                     (and (univ-guard-dom? f-wa (list "wrg/riff-chunk-step-ok?" "pos" "sz" "end") (list "s" "pos" "end")
+                            wa-dom-prov 'err 'neg 'walk-anmf-eof)
+                          (case-arms-closed? wa-arms (list "1213221953" "540561494" "1278758998" "else")
+                                             (list (list "1179471425" "1296649793" "1480085590")))
+                          (wa-arm-pin? f-wa-alph (list "set-pair!" "st" "2" "data" "stop"))
+                          (wa-arm-pin? f-wa-vp8 (list "set-pair!" "st" "0" "data" "stop"))
+                          (wa-arm-pin? f-wa-vp8l (list "set-pair!" "st" "0" "data" "stop"))
+                          (wa-arm-pin? f-wa-else "st")
+                          (not (null f-wa-eof))
+                          (all-live-calls-arg-eq? f-wa-eof "make-anmfinner" 2 (list "i64-vec-ref" "st" "0"))
+                          (all-live-calls-arg-eq? f-wa-eof "make-anmfinner" 3 (list "i64-vec-ref" "st" "1"))
+                          (all-live-calls-arg-eq? f-wa-eof "make-anmfinner" 4 (list "i64-vec-ref" "st" "2"))
+                          (all-live-calls-arg-eq? f-wa-eof "make-anmfinner" 5 (list "i64-vec-ref" "st" "3"))))
+               (list "webp:walk-anmf-inner:chunk-next"
+                     (ast/live-exact-binding? f-wa "nxt" (list "wrg/riff-chunk-next" "pos" "sz") (list "s" "pos" "end")))
+               (list "webp:decode-vp8l-rgba:vp8l-dims-ok"
+                     (and (univ-guard-dom? f-dl vp8l-dims-pat (list "s" "s0" "e0" "lim") dl-dims-prov 'err 'neg-or 'none)
+                          (all-live-calls-arg-eq-prov? (ast/def-body-expr f-dl) "tr/decode-transforms-u8-hw" 3 "w" dl-dims-prov)
+                          (all-live-calls-arg-eq-prov? (ast/def-body-expr f-dl) "tr/decode-transforms-u8-hw" 4 "height" dl-dims-prov))))))
+      (collect-missing checks nil)))
+
+  ;; True iff no top-level def in module defs map locally shadows any top-level def name in the same module.
+  (def- mod-no-local-shadows? ((defs (map str any))) -> bool
+    (map-fold (lambda ((ok bool) (_ str) (f any)) (and ok (not (ast/def-shadows-mod? f defs)))) t defs))
+
+  ;; Verifies all P24/P25 container call sites in lib/webp.aln (single-pass AST module parse + import/shadow/hygiene).
+  (def- check-webp-container-links ((wb-src str)) -> (list str)
+    (let* ((wb (ast/strip-aln wb-src 0 (len wb-src) nil nil (strbuf-new (len wb-src))))
+           (wb-mod (ast/parse-mod-defs wb nil))
+           (wb-defs (cdr wb-mod))
+           (wb-imps (ast/mod-imports-ok? wb "webp"
+                      (list (cons "res" "result") (cons "img" "image") (cons "c" "image_codec")
+                            (cons "mg" "media_geom") (cons "wrg" "webp_riff_geom")
+                            (cons "wlg" "webp_lossless_geom") (cons "h" "webp_huffman")
+                            (cons "p" "webp_pixels") (cons "tr" "webp_transform")
+                            (cons "vd" "webp_vp8_decode") (cons "vy" "webp_vp8_yuv")))))
+      (append (if (and (car wb-mod) wb-imps (mod-no-local-shadows? wb-defs)) nil (list "webp:module-hygiene"))
+              (append (check-webp-riff-links wb-defs) (check-webp-anmf-links wb-defs)))))
+
+  ;; Builds exact i32-vec-set color-cache write S-expression pattern.
+  (def- cc-i32-write ((vec-var str) (base-var str) (val-var str)) -> any
+    (list "i32-vec-set" vec-var (list "fx+" base-var (list "wlg/vp8l-color-cache-hash" val-var "cb")) val-var))
+
+  ;; Builds exact u8-vec-set-u32 color-cache write S-expression pattern.
+  (def- cc-u8-write ((vec-var str) (base-var str) (val-var str)) -> any
+    (list "u8-vec-set-u32" vec-var (list "fxshl" (list "fx+" base-var (list "wlg/vp8l-color-cache-hash" val-var "cb")) "2") val-var))
+
+  ;; Verifies all 18 color-cache write sites in lib/webp_pixels.aln write directly through wlg/vp8l-color-cache-hash
+  ;; in value position with zero hash-inl duplication, exact cb/base/buffer provenance, and zero lexical shadowing.
+  (def- check-webp-pixels-hashes ((wp str) (wp-defs (map str any))) -> (list str)
+    (let* ((f-d4 (ast/mod-def-get wp-defs "copy-match-cc-d4"))
+           (f-cc (ast/mod-def-get wp-defs "copy-match-cc"))
+           (f-am (ast/mod-def-get wp-defs "apply-match-copy!"))
+           (f-cs (ast/mod-def-get wp-defs "fast-lit-cc-ca-sec"))
+           (f-ca (ast/mod-def-get wp-defs "fast-lit-cc-ca"))
+           (f-go (ast/mod-def-get wp-defs "fast-lit-gonly"))
+           (f-tg (ast/mod-def-get wp-defs "fast-tile-gen"))
+           (f-tl (ast/mod-def-get wp-defs "tail-loop"))
+           (f-ul (ast/mod-def-get wp-defs "copy-match-u8-loop!"))
+           (f-um (ast/mod-def-get wp-defs "copy-match-u8!"))
+           (f-r5 (ast/mod-def-get wp-defs "r5-sec-one-u8!"))
+           (p-o1-v (list "o1" (list "i32-vec-set" "out" "i" "v")))
+           (p-o1-v0 (list "o1" (list "i32-vec-set" "out" "i" "v0")))
+           (p-o1-v1 (list "o1" (list "i32-vec-set" "out" "i" "v1")))
+           (p-o3-v1 (list "o3" (list "i32-vec-set" "o2" (list "fx+" "i" "1") "v1")))
+           (p-o3-v2 (list "o3" (list "i32-vec-set" "o2" "i1" "v2")))
+           (p-b1-v (list "b1" (list "u8-vec-set-u32" "buf" (list "fxshl" "i" "2") "v")))
+           (p-cb-m (list "cb" (list "model-cache-bits" "m")))
+           (p-n-m (list "n" (list "model-count" "m")))
+           (p-cb-mc (list "cb" (list "fxshr" "masks-cb" "33")))
+           (p-cb-gm (list "cb" (list "fxshr" "gm-cb" "11")))
+           (checks
+             (list
+               (list "webp_pixels:no-hash-inl-dup"
+                     (and (fx< (s/index-of wp "hash-inl") 0) (fx< (s/index-of wp "506832829") 0)))
+               (list "webp_pixels:tail-loop:color-cache-hash"
+                     (fx= (count-cc-site f-tl (cc-i32-write "o1" "n" "v") "o1" "v" (list p-n-m p-cb-m p-o1-v) 'split) 2))
+               (list "webp_pixels:copy-match-cc-d4:color-cache-hash"
+                     (and (fx= (count-cc-site f-d4 (cc-i32-write "o1" "cbase" "v0") "o1" "v0" (list p-o1-v0) 'pos) 1)
+                          (fx= (count-cc-site f-d4 (cc-i32-write "o3" "cbase" "v1") "o3" "v1" (list p-o3-v1) 'pos) 1)
+                          (fx= (count-cc-site f-d4 (cc-i32-write "o1" "cbase" "v") "o1" "v" (list p-o1-v) 'pos) 1)))
+               (list "webp_pixels:copy-match-cc:color-cache-hash"
+                     (fx= (count-cc-site f-cc (cc-i32-write "o1" "cbase" "v") "o1" "v" (list p-o1-v) 'pos) 1))
+               (list "webp_pixels:apply-match-copy!:color-cache-hash"
+                     (fx= (count-cc-site f-am (cc-i32-write "o1" "n" "v") "o1" "v"
+                            (list (list "o1" (list "fill-match-i32" "out" "i" "i1" "v"))) 'guarded) 1))
+               (list "webp_pixels:fast-lit-cc-ca-sec:color-cache-hash"
+                     (fx= (count-cc-site f-cs (cc-i32-write "o1" "cbase" "v") "o1" "v" (list p-cb-mc p-o1-v) 'pos) 1))
+               (list "webp_pixels:fast-lit-cc-ca:color-cache-hash"
+                     (and (fx= (count-cc-site f-ca (cc-i32-write "o1" "cbase" "v1") "o1" "v1" (list p-cb-mc p-o1-v1) 'pos) 1)
+                          (fx= (count-cc-site f-ca (cc-i32-write "o3" "cbase" "v2") "o3" "v2" (list p-cb-mc p-o3-v2) 'pos) 1)))
+               (list "webp_pixels:fast-lit-gonly:color-cache-hash"
+                     (and (fx= (count-cc-site f-go (cc-i32-write "o1" "cbase" "v") "o1" "v" (list p-cb-gm p-o1-v) 'guarded) 1)
+                          (fx= (count-cc-site f-go (cc-i32-write "o3" "cbase" "v2") "o3" "v2" (list p-cb-gm p-o3-v2) 'guarded) 1)))
+               (list "webp_pixels:fast-tile-gen:color-cache-hash"
+                     (fx= (count-cc-site f-tg (cc-i32-write "o1" "n" "v") "o1" "v" (list p-n-m p-o1-v) 'split) 2))
+               (list "webp_pixels:copy-match-u8-loop!:color-cache-hash"
+                     (fx= (count-cc-site f-ul (cc-u8-write "b1" "n" "v") "b1" "v" (list p-b1-v) 'guarded) 1))
+               (list "webp_pixels:copy-match-u8!:color-cache-hash"
+                     (fx= (count-cc-site f-um (cc-u8-write "buf" "n" "v") "buf" "v" nil 'guarded) 1))
+               (list "webp_pixels:r5-sec-one-u8!:color-cache-hash"
+                     (fx= (count-cc-site f-r5 (cc-u8-write "b1" "n" "v") "b1" "v" (list p-n-m p-cb-m p-b1-v) 'split) 2)))))
+      (collect-missing checks nil)))
+
+  ;; Spine-strict extractor for the flag != 0 cache-bits arm inside decode-pixels-core (forbids spine shadowing).
+  (def- find-dpc-cache-arm ((e any) (prot (list str)) (prov (list any))) -> any
+    (if (not (pairp e))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+           (find-dpc-cache-arm (ast/def-body-expr e) prot prov))
+          ((and (stringp hd) (equal hd "let") (pairp tl) (pairp (cdr tl)))
+           (let ((pr (let-apply-prov (car tl) prot prov)))
+             (if (car pr) (find-dpc-cache-arm (ast/last-elem (cdr tl)) (car (cdr pr)) (cdr (cdr pr))) nil)))
+          ((and (stringp hd) (equal hd "let*") (pairp tl) (pairp (cdr tl)))
+           (find-dpc-letstar (car tl) (ast/last-elem (cdr tl)) prot prov))
+          ((and (stringp hd) (equal hd "cond")) (find-dpc-cache-cond tl prot prov))
+          (t nil)))))
+
+  ;; Sequential let* helper for find-dpc-cache-arm.
+  (def- find-dpc-letstar ((binds (list any)) (body any) (prot (list str)) (prov (list any))) -> any
+    (if (null binds)
+      (find-dpc-cache-arm body prot prov)
+      (let* ((b (car binds))
+             (vname (if (pairp b) (ast/bind-name (car b)) "_"))
+             (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+             (hit (ast/prov-lookup prov vname)))
+        (cond
+          ((ast/str-in-list? vname prot) nil)
+          ((not (null hit))
+           (if (equal rhs (car (cdr hit)))
+             (find-dpc-letstar (cdr binds) body (cons vname prot) (ast/prov-drop prov vname))
+             nil))
+          (t (find-dpc-letstar (cdr binds) body prot prov))))))
+
+  ;; Cond spine helper for find-dpc-cache-arm: walks rejecting clauses and the (fx= flag 0) clause to reach the t arm.
+  (def- find-dpc-cache-cond ((clauses (list any)) (prot (list str)) (prov (list any))) -> any
+    (if (null clauses)
+      nil
+      (let* ((c0 (car clauses))
+             (test (if (pairp c0) (car c0) nil))
+             (br0 (if (and (pairp c0) (pairp (cdr c0))) (ast/last-elem (cdr c0)) nil))
+             (ct (ast/const-truth test)))
+        (cond
+          ((eq ct 'false) (find-dpc-cache-cond (cdr clauses) prot prov))
+          ((eq ct 'true)
+           (if (and (null prov) (pairp br0) (stringp (car br0)) (equal (car br0) "let") (pairp (cdr br0))
+                    (equal (car (cdr br0)) (list (list "cache" (list "h/read-bits" "in" "q" "4")))))
+             br0
+             (find-dpc-cache-arm br0 prot prov)))
+          ((or (reject-expr? br0 'trailer) (budgeted-trailer-err? test br0) (clause-exempt? test br0 'dpc-no-cache))
+           (find-dpc-cache-cond (cdr clauses) prot prov))
+          (t nil)))))
+
+  ;; Verifies exact parameter names and exact AST bodies of webp_pixels.aln error helpers
+  ;; (err-trailer-core, err-pix-meta, err-u8-sentinel) so none can return success values or swap parameters.
+  (def- wp-err-helpers-ok? ((wp-defs (map str any))) -> bool
+    (let* ((f-etc (ast/mod-def-get wp-defs "err-trailer-core"))
+           (f-epm (ast/mod-def-get wp-defs "err-pix-meta"))
+           (f-eu8 (ast/mod-def-get wp-defs "err-u8-sentinel"))
+           (etc-body
+             (list "let*"
+                   (list (list "sr" (list "cond" (list (list "fx<" "rem-lut" "0") "0")
+                                          (list (list "fx>" "rem-lut" "8388608") "8388608") (list "t" "rem-lut")))
+                         (list (list "v0" "!i32-vec") (list "i32-vec-make" (list "if" "budgeted" "5" "3") "0"))
+                         (list (list "v1" "!i32-vec") (list "i32-vec-set" (list "i32-vec-set" "v0" "0" "code") "2" "sr")))
+                   (list "if" "budgeted"
+                         (list "let" (list (list "rw" (list "if" (list "fx<" "rem-work" "0") "0" "rem-work")))
+                               (list "i32-vec-set" (list "i32-vec-set" "v1" "3" (list "fxand" "rw" "2147483647"))
+                                     "4" (list "fxshr" "rw" "31")))
+                         "v1"))))
+      (and (not (null f-etc)) (not (ast/has-disallowed-binder? f-etc))
+           (equal (extract-binder-slots (nth 2 f-etc) nil) (list "budgeted" "code" "rem-lut" "rem-work"))
+           (equal (ast/def-body-expr f-etc) etc-body)
+           (not (null f-epm)) (not (ast/has-disallowed-binder? f-epm))
+           (equal (extract-binder-slots (nth 2 f-epm) nil) (list "code" "rl" "rw"))
+           (equal (ast/def-body-expr f-epm)
+                  (list "make-pixmeta" "code" "0" "0" (list "i32-vec-make" "0" "0") "0" "0" "0" "rl" "rw"))
+           (not (null f-eu8)) (not (ast/has-disallowed-binder? f-eu8))
+           (equal (extract-binder-slots (nth 2 f-eu8) nil) (list "code"))
+           (equal (ast/def-body-expr f-eu8)
+                  (list "u8-vec-make" "1" (list "if" (list "fx<" "code" "0") (list "fx-" "0" "code") "0"))))))
+
+  ;; Checks module hygiene, import-alias pinning, and zero local shadowing across webp_pixels/webp_transform/webp_huffman.
+  (def- lossless-mod-hyg ((wp str) (wp-mod (pair bool (map str any)))
+                          (wt str) (wt-mod (pair bool (map str any)))
+                          (wh str) (wh-mod (pair bool (map str any)))) -> (list str)
+    (append
+      (if (and (car wp-mod) (mod-no-local-shadows? (cdr wp-mod))
+               (ast/mod-imports-ok? wp "webp_pixels"
+                 (list (cons "res" "result") (cons "wlg" "webp_lossless_geom")
+                       (cons "h" "webp_huffman") (cons "c" "image_codec"))))
+        nil (list "webp_pixels:module-hygiene"))
+      (append
+        (if (and (car wt-mod) (mod-no-local-shadows? (cdr wt-mod))
+                 (ast/mod-imports-ok? wt "webp_transform"
+                   (list (cons "res" "result") (cons "wlg" "webp_lossless_geom")
+                         (cons "h" "webp_huffman") (cons "p" "webp_pixels"))))
+          nil (list "webp_transform:module-hygiene"))
+        (if (and (car wh-mod) (mod-no-local-shadows? (cdr wh-mod))
+                 (ast/mod-imports-ok? wh "webp_huffman"
+                   (list (cons "res" "result") (cons "wlg" "webp_lossless_geom"))))
+          nil (list "webp_huffman:module-hygiene")))))
+
+  ;; Verifies all P25 (webp_lossless_geom) call sites + guarded value flow across webp_pixels, webp_transform, and webp_huffman.
+  (def- check-webp-lossless-links ((wp-src str) (wt-src str) (wh-src str)) -> (list str)
+    (let* ((strip1 (lambda ((raw str)) (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
+           (wp (strip1 wp-src)) (wt (strip1 wt-src)) (wh (strip1 wh-src))
+           (wp-macs (list "fast-sym-inl" "pack-s32-argb" "with-lit-sec-ca"))
+           (wt-macs (list "add-argb-s32" "avg-argb" "adiff" "sad-argb" "swar-clamp2-biased"
+                          "swar-clamp2" "add-mix-full" "swar-mix-half2" "add-mix-half" "add-argb-u32"))
+           (wp-mod (ast/parse-mod-defs wp wp-macs))
+           (wt-mod (ast/parse-mod-defs wt wt-macs))
+           (wh-mod (ast/parse-mod-defs wh nil))
+           (wp-defs (cdr wp-mod)) (wt-defs (cdr wt-mod)) (wh-defs (cdr wh-mod))
+           (f-cs (ast/mod-def-get wp-defs "ceil-shift"))
+           (f-gxy (ast/mod-def-get wp-defs "group-at-xy"))
+           (f-wmc (ast/mod-def-get wp-defs "with-meta-core"))
+           (f-dpc (ast/mod-def-get wp-defs "decode-pixels-core"))
+           (f-rpme (ast/mod-def-get wp-defs "read-pixel-meta-ex"))
+           (f-rpm (ast/mod-def-get wp-defs "read-pixel-meta"))
+           (f-dpmu (ast/mod-def-get wp-defs "decode-pixels-from-meta-u8"))
+           (f-bb (ast/mod-def-get wt-defs "bundle-bits"))
+           (f-rtl (ast/mod-def-get wt-defs "read-transforms-list"))
+           (f-tb (ast/mod-def-get wt-defs "transforms-budget"))
+           (f-tu8 (ast/mod-def-get wt-defs "transforms-u8"))
+           (rtl-prot (list "in" "bit0" "w" "height" "sb" "trs" "limit" "max-pixels" "rem-lut" "rem-work"))
+           (rtl-outer-prov (list (list "flag" (list "h/read-bits" "in" "bit0" "1"))
+                                 (list "q" (list "fx+" "bit0" "1"))
+                                 (list "kind" (list "h/read-bits" "in" "q" "2"))
+                                 (list "adv" (list "fx+" "q" "2"))))
+           (f-rtl-pal (find-transforms-u8-arm f-rtl t rtl-prot rtl-outer-prov))
+           (f-rtl-spat (find-transforms-u8-arm f-rtl nil rtl-prot rtl-outer-prov))
+           (f-rl (ast/mod-def-get wh-defs "read-lengths"))
+           (dims-pat (list "wlg/vp8l-dims-ok?" (list "fx-" "w" "1") (list "fx-" "height" "1")
+                           "16384" "16384" "max-pixels" (list "fxshl" "max-pixels" "2")))
+           (rpm-cc-test (list "and" (list "not" (list "fx=" "flag" "0"))
+                              (list "not" (list "wlg/vp8l-color-cache-bits-ok?" "cache"))))
+           (rpm-cc-prov (list (list "flag" (list "h/read-bits" "in" "p" "1"))
+                              (list "q" (list "fx+" "p" "1"))
+                              (list "cache" (list "if" (list "fx=" "flag" "0") "0" (list "h/read-bits" "in" "q" "4")))))
+           (pm-cc-prov (list (list "cache" (list "pixmeta-cache" "pm"))
+                             (list "cache-size" (list "wlg/vp8l-color-cache-size" "cache"))))
+           (rtl-pal-prov (list (list "v" (list "h/read-bits" "in" "adv" "8"))
+                               (list "pal-n" (list "fx+" "v" "1"))
+                               (list "shift" (list "wlg/vp8l-palette-xbits" "pal-n"))))
+           (rtl-spat-prov (list (list "v" (list "h/read-bits" "in" "adv" "3"))
+                                (list "shift" (list "fx+" "v" "2"))
+                                (list "sw" (list "wlg/vp8l-subsample-size" "w" "shift"))
+                                (list "sh" (list "wlg/vp8l-subsample-size" "height" "shift"))))
+           (checks
+             (list
+               (list "webp_pixels:ceil-shift:subsample-size"
+                     (equal (ast/def-body-expr f-cs) (list "wlg/vp8l-subsample-size" "n" "shift")))
+               (list "webp_pixels:group-at-xy:tile-index"
+                     (let* ((gb (ast/def-body-expr f-gxy))
+                            (gif (if (and (pairp gb) (stringp (car gb)) (equal (car gb) "let")
+                                          (equal (nth 1 gb) (list (list "shift" (list "model-shift" "m")))))
+                                   (ast/last-elem (cdr (cdr gb))) nil))
+                            (gelse (if (and (pairp gif) (stringp (car gif)) (equal (car gif) "if")
+                                            (equal (nth 1 gif) (list "fx=" "shift" "0")))
+                                     (nth 3 gif) nil)))
+                       (and (not (null gelse))
+                            (ast/live-exact-binding? f-gxy "o" (list "wlg/vp8l-tile-index" "x" "y" "shift" (list "model-stride" "m")) (list "m" "x" "y"))
+                            (all-live-calls-arg-eq-prov? gelse "at" 2 "id"
+                              (list (list "o" (list "wlg/vp8l-tile-index" "x" "y" "shift" (list "model-stride" "m")))
+                                    (list "id" (list "fxand" (list "fxshr" (list "i32-vec-ref" (list "model-meta" "m") "o") "8") "65535")))))))
+               (list "webp_pixels:with-meta-core:color-cache-size"
+                     (and (ast/live-exact-binding? f-wmc "cache-size" (list "wlg/vp8l-color-cache-size" "cache") (list "in" "pm" "w" "height"))
+                          (all-live-calls-arg-eq-prov? (ast/def-body-expr f-wmc) "read-groups-budget" 4
+                            (list "fx+" "280" "cache-size") pm-cc-prov)))
+               (list "webp_pixels:decode-pixels-core:dims-ok"
+                     (and (wp-err-helpers-ok? wp-defs)
+                          (univ-guard-dom? f-rpme dims-pat (list "w" "height" "max-pixels" "budgeted") nil 'pixmeta 'neg-or 'none)
+                          (equal (ast/def-body-expr f-dpc)
+                                 (list "let*"
+                                       (list (list "pm" (list "read-pixel-meta-ex" "in" "p" "w" "height" "main" "limit" "max-pixels" "rem-lut" "rem-work" "budgeted"))
+                                             (list "st" (list "pixmeta-st" "pm")))
+                                       (list "if" (list "fx<" "st" "0")
+                                             (list "err-trailer-core" "budgeted" "st" (list "pixmeta-rl" "pm") (list "pixmeta-rw" "pm"))
+                                             (list "with-meta-core" "in" "pm" "w" "height" "limit" "budgeted"))))))
+               (list "webp_pixels:read-pixel-meta:dims-ok"
+                     (equal (ast/def-body-expr f-rpm)
+                            (list "read-pixel-meta-ex" "in" "p" "w" "height" "t" "limit" "max-pixels" "rem-lut" "rem-work" "budgeted")))
+               (list "webp_pixels:read-pixel-meta:cache-bits-ok"
+                     (and (univ-guard-dom? f-rpme rpm-cc-test (list "in" "p" "w" "height" "max-pixels" "budgeted") rpm-cc-prov 'pixmeta 'exact-raw 'none)
+                          (all-live-calls-arg-eq-prov? (ast/def-body-expr f-rpme) "make-pixmeta" 7 "cache" rpm-cc-prov)))
+               (list "webp_pixels:read-pixel-meta:color-cache-size"
+                     (ast/live-exact-binding? f-rpme "cache-size" (list "wlg/vp8l-color-cache-size" "cache") (list "w" "height" "max-pixels")))
+               (list "webp_pixels:decode-pixels-from-meta-u8:color-cache-size"
+                     (and (ast/live-exact-binding? f-dpmu "cache-size" (list "wlg/vp8l-color-cache-size" "cache") (list "in" "pm" "w" "height"))
+                          (all-live-calls-arg-eq-prov? (ast/def-body-expr f-dpmu) "read-groups-budget" 4
+                            (list "fx+" "280" "cache-size") pm-cc-prov)))
+               (list "webp_transform:bundle-bits:palette-xbits"
+                     (equal (ast/def-body-expr f-bb) (list "wlg/vp8l-palette-xbits" "n")))
+               (list "webp_transform:read-transforms-list:palette-size-ok"
+                     (and (not (null f-rtl-pal))
+                          (univ-guard-dom? f-rtl-pal (list "wlg/vp8l-palette-size-ok?" "v") (list "in" "bit0" "adv" "w" "height")
+                            (list (list "v" (list "h/read-bits" "in" "adv" "8"))) 'err 'neg 'none)
+                          (ast/live-exact-binding? f-rtl-pal "shift" (list "wlg/vp8l-palette-xbits" "pal-n") (list "in" "bit0" "adv" "w" "height"))
+                          (all-live-calls-arg-eq-prov? f-rtl-pal "read-transforms-list" 3
+                            (list "wlg/vp8l-subsample-size" "w" "shift") rtl-pal-prov)
+                          (all-live-calls-arg-eq? (ast/def-body-expr f-tb) "read-transforms-list" 3 "w")
+                          (all-live-calls-arg-eq? (ast/def-body-expr f-tu8) "read-transforms-list" 3 "w")))
+               (list "webp_transform:read-transforms-list:subsample-wh"
+                     (and (not (null f-rtl-spat))
+                          (ast/live-exact-binding? f-rtl-spat "sw" (list "wlg/vp8l-subsample-size" "w" "shift") (list "in" "bit0" "adv" "w" "height"))
+                          (ast/live-exact-binding? f-rtl-spat "sh" (list "wlg/vp8l-subsample-size" "height" "shift") (list "in" "bit0" "adv" "w" "height"))
+                          (all-live-calls-arg-eq-prov? f-rtl-spat "sub-pix" 3 "sw" rtl-spat-prov)
+                          (all-live-calls-arg-eq-prov? f-rtl-spat "sub-pix" 4 "sh" rtl-spat-prov)))
+               (list "webp_huffman:read-lengths:huff-len-ok"
+                     (and (huff-err-ok? wh-defs) (check-read-lengths-guard? f-rl)))))
+           (hyg (lossless-mod-hyg wp wp-mod wt wt-mod wh wh-mod)))
+      (append hyg (append (check-webp-pixels-hashes wp wp-defs) (collect-missing checks nil)))))
+
+  ;; Verifies all P24 and P25 production call sites across webp, webp_pixels, webp_transform, and webp_huffman.
+  (def check-webp-p24-p25-caller-links ((wb-src str) (wp-src str) (wt-src str) (wh-src str)) -> (list str)
+    (append (check-webp-container-links wb-src) (check-webp-lossless-links wp-src wt-src wh-src))))

@@ -9,6 +9,7 @@
           decode-transforms-for-rgba-budget bundle-bits
           vp8l-pack-rgba vp8l-pack-rgba-u8 alph-unfilter!)
   (import result :as res)
+  (import webp_lossless_geom :as wlg)
   (import webp_huffman :as h)
   (import webp_pixels :as p)
 
@@ -32,7 +33,7 @@
 
   ;; Number of horizontal subsampling bits for the color indexing transform.
   (def bundle-bits ((n i64)) -> i64
-    (cond ((fx<= n 2) 3) ((fx<= n 4) 2) ((fx<= n 16) 1) (t 0)))
+    (wlg/vp8l-palette-xbits n))
 
   ;; ---------------------------------------------------------------------------
   ;; Hygienic inline channel helpers (zero cross-module calls per pixel)
@@ -277,15 +278,15 @@
              ((or (fx= bit 0) (not (fx= (fxand seen bit) 0))) (res/Err "webp: duplicate or truncated transform"))
              ((fx= kind 3)
               (let ((v (h/read-bits in adv 8)))
-                (if (fx< v 0)
+                (if (not (wlg/vp8l-palette-size-ok? v))
                   (res/Err "webp: truncated color index table")
-                  (let* ((pal-n (fx+ v 1)) (shift (bundle-bits pal-n))
+                  (let* ((pal-n (fx+ v 1)) (shift (wlg/vp8l-palette-xbits pal-n))
                          (pad-sz (if (fx= shift 0) 256 (fxshl 1 (fxshr 8 shift))))
                          (ppix (sub-pix in (fx+ adv 8) pal-n 1 limit 256 rem-lut rem-work bud))
                          (plen (i32-vec-len ppix)) (pst (i32-vec-ref ppix (fx- plen ts))))
                     (if (fx< pst 0)
                       (res/Err (p/code-err-msg pst))
-                      (read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (p/ceil-shift w shift) height sb1
+                      (read-transforms-list in (i32-vec-ref ppix (fx- plen (fx- ts 1))) (wlg/vp8l-subsample-size w shift) height sb1
                                             (cons (make-transform 3 w shift (palette-undo ppix 0 pal-n 0 (i32-vec-make pad-sz 0))) trs)
                                             limit max-pixels (i32-vec-ref ppix (fx- plen (fx- ts 2)))
                                             (sub-rw ppix plen rem-work bud)))))))
@@ -296,7 +297,7 @@
               (let ((v (h/read-bits in adv 3)))
                 (if (fx< v 0)
                   (res/Err "webp: truncated spatial transform")
-                  (let* ((shift (fx+ v 2)) (sw (p/ceil-shift w shift)) (sh (p/ceil-shift height shift))
+                  (let* ((shift (fx+ v 2)) (sw (wlg/vp8l-subsample-size w shift)) (sh (wlg/vp8l-subsample-size height shift))
                          (spix (sub-pix in (fx+ adv 3) sw sh limit max-pixels rem-lut rem-work bud))
                          (slen (i32-vec-len spix)) (sst (i32-vec-ref spix (fx- slen ts))))
                     (cond

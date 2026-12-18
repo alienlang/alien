@@ -1,0 +1,41 @@
+;;; lib/webp_riff_geom.aln -- Pure scalar WebP RIFF container, VP8X canvas, and ANMF chunk geometry (P24).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero imports, zero allocations.
+
+(module webp_riff_geom
+  (export riff-chunk-next riff-chunk-step-ok? vp8x-canvas-ok? anmf-chunk-ok?)
+
+  ;; Advances a RIFF chunk cursor past its 8-byte header and even-padded payload (pos + 8 + payload + (payload & 1)).
+  (def riff-chunk-next ((pos i64) (payload i64)) -> i64
+    (fx+ (fx+ pos 8) (fx+ payload (fxand payload 1))))
+
+  ;; True iff a RIFF chunk at pos with payload bytes fits inside [0, riff-end] <= u32-max without 61-bit wrap.
+  (def riff-chunk-step-ok? ((pos i64) (payload i64) (riff-end i64)) -> bool
+    (and (fx>= pos 0)
+         (fx>= payload 0)
+         (fx<= payload 2147483647)
+         (fx>= riff-end 0)
+         (fx<= riff-end 4294967295)
+         (fx<= pos riff-end)
+         (fx<= (riff-chunk-next pos payload) riff-end)))
+
+  ;; True iff 24-bit VP8X canvas minus-1 dimensions produce a valid canvas within RFC 9649 and CodecLimits caps.
+  (def vp8x-canvas-ok? ((raw-w-minus1 i64) (raw-h-minus1 i64)
+                        (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> bool
+    (if (or (fx< raw-w-minus1 0) (fx> raw-w-minus1 16777215)
+            (fx< raw-h-minus1 0) (fx> raw-h-minus1 16777215))
+      nil
+      (let* ((cw (fx+ raw-w-minus1 1))
+             (ch (fx+ raw-h-minus1 1))
+             (px (fx* cw ch)))
+        (and (fx<= cw max-w)
+             (fx<= ch max-h)
+             (fx<= px 4294967295)
+             (fx<= px max-px)
+             (fx<= (fx* px 4) max-bytes)))))
+
+  ;; True iff an ANMF chunk has at least its 16-byte header and stays within the caller frame budget (negative = unlimited).
+  (def anmf-chunk-ok? ((payload i64) (anmf-cnt i64) (max-frames i64)) -> bool
+    (and (fx>= payload 16)
+         (fx<= payload 2147483647)
+         (fx>= anmf-cnt 0)
+         (or (fx< max-frames 0) (fx< anmf-cnt max-frames)))))
