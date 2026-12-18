@@ -991,6 +991,223 @@ static void test_ios_scroll_viewport_and_subtree_depth(void) {
     puts("[PASS] iOS regressions: send_viewport rollback, scroll bounds, & subtree_h depth");
 }
 
+static void test_ios_native_kind_pass1_parity(void) {
+    AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));
+    need(mock != NULL, "native parity mock alloc");
+    am_mock_uikit_init(mock);
+    AMUIKitOps ops = am_mock_uikit_ops();
+    AmIosHost *h = am_ios_host_create_with_config_profile(
+        AM_PROFILE_UI_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+    need(h != NULL, "native parity host create");
+
+    uint8_t bp[1024];
+    AmPw w;
+    AmPatchEnvelope env;
+    memset(&env, 0, sizeof(env));
+    env.patch_bytes = bp;
+    bool nr = false;
+
+    /* 1. Same-patch PROP_NATIVE_KIND mutation (same length & different length) must fail Pass 1 with 0 mutations. */
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 1U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"map", 3U);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"maq", 3U);
+    am_pw_frame(&w, 1U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 1U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "same-patch NATIVE_KIND same-len mutation must fail Pass 1");
+    need(mock->reset_calls == 0U && mock->mutation_calls == 0U,
+         "same-patch NATIVE_KIND mutation must cause 0 UIKit mutations");
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 1U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"map", 3U);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"map2", 4U);
+    am_pw_frame(&w, 1U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 1U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "same-patch NATIVE_KIND prefix/len mutation must fail Pass 1");
+    need(mock->reset_calls == 0U && mock->mutation_calls == 0U,
+         "same-patch NATIVE_KIND len mutation must cause 0 UIKit mutations");
+
+    /* 2. Exact 64-byte NATIVE_KIND accepted, idempotent re-set accepted, 64-byte last-byte mutations (larger & smaller) rejected. */
+    uint8_t k64a[AM_NATIVE_KIND_MAX_BYTES];
+    uint8_t k64b[AM_NATIVE_KIND_MAX_BYTES];
+    uint8_t k64s[AM_NATIVE_KIND_MAX_BYTES];
+    memset(k64a, 'b', sizeof(k64a));
+    memset(k64b, 'b', sizeof(k64b));
+    memset(k64s, 'b', sizeof(k64s));
+    k64b[AM_NATIVE_KIND_MAX_BYTES - 1U] = 'c';
+    k64s[AM_NATIVE_KIND_MAX_BYTES - 1U] = 'a';
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 1U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, k64a, (uint16_t)sizeof(k64a));
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, k64a, (uint16_t)sizeof(k64a));
+    am_pw_frame(&w, 1U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 1U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 1U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+         "64-byte NATIVE_KIND and same-patch idempotent re-set must pass");
+
+    /* 3. Incremental idempotent re-set accepted; incremental mutation (last byte / len) rejected with 0 mutations. */
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, k64a, (uint16_t)sizeof(k64a));
+    am_pw_finish(&w, 0U, 1U, 2U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+         "incremental idempotent NATIVE_KIND re-set must pass");
+
+    uint32_t m_before = mock->mutation_calls;
+    uint32_t r_before = mock->reset_calls;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, k64b, (uint16_t)sizeof(k64b));
+    am_pw_finish(&w, 0U, 1U, 3U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "incremental 64-byte last-byte NATIVE_KIND mutation must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "incremental NATIVE_KIND mutation must cause 0 UIKit mutations");
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, k64s, (uint16_t)sizeof(k64s));
+    am_pw_finish(&w, 0U, 1U, 3U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "incremental 64-byte lexicographically smaller NATIVE_KIND mutation must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "incremental smaller NATIVE_KIND mutation must cause 0 UIKit mutations");
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, k64a, (uint16_t)(sizeof(k64a) - 1U));
+    am_pw_finish(&w, 0U, 1U, 3U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "incremental shorter-prefix NATIVE_KIND mutation must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "incremental prefix NATIVE_KIND mutation must cause 0 UIKit mutations");
+
+    /* 4. UNSET_PROP(PROP_NATIVE_KIND) rejected on AM_VIEW_NATIVE. */
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_unset(&w, 1U, AM_PROP_NATIVE_KIND);
+    am_pw_finish(&w, 0U, 1U, 3U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "UNSET_PROP(NATIVE_KIND) on AM_VIEW_NATIVE must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "UNSET_PROP(NATIVE_KIND) on AM_VIEW_NATIVE must cause 0 UIKit mutations");
+
+    /* 5. FULL_RESET destroy+recreate of same ID with a different NATIVE_KIND is allowed. */
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 1U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"map", 3U);
+    am_pw_destroy(&w, 1U);
+    am_pw_create(&w, 1U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"camera", 6U);
+    am_pw_frame(&w, 1U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 1U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 2U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK,
+         "FULL_RESET destroy+recreate with different NATIVE_KIND must pass");
+
+    /* 5b. 1-byte NATIVE_KIND immutability: commit "b", accept idempotent "b", reject larger "c" and smaller "a". */
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 1U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"b", 1U);
+    am_pw_frame(&w, 1U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 1U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 3U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "1-byte NATIVE_KIND commit must pass");
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"b", 1U);
+    am_pw_finish(&w, 0U, 3U, 2U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "1-byte NATIVE_KIND idempotent re-set must pass");
+
+    m_before = mock->mutation_calls;
+    r_before = mock->reset_calls;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"c", 1U);
+    am_pw_finish(&w, 0U, 3U, 3U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "1-byte NATIVE_KIND mutation to larger kind must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "1-byte NATIVE_KIND larger mutation must cause 0 UIKit mutations");
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_set_str(&w, 1U, AM_PROP_NATIVE_KIND, (const uint8_t *)"a", 1U);
+    am_pw_finish(&w, 0U, 3U, 3U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "1-byte NATIVE_KIND mutation to smaller kind must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "1-byte NATIVE_KIND smaller mutation must cause 0 UIKit mutations");
+
+    /* 6. UNSET_PROP(PROP_NATIVE_KIND) on non-native node (AM_VIEW_BOX) rejected in both FULL_RESET & incremental. */
+    m_before = mock->mutation_calls;
+    r_before = mock->reset_calls;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 10U, AM_VIEW_BOX);
+    am_pw_unset(&w, 10U, AM_PROP_NATIVE_KIND);
+    am_pw_frame(&w, 10U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 10U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 4U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "FULL_RESET UNSET_PROP(NATIVE_KIND) on AM_VIEW_BOX must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "FULL_RESET UNSET_PROP(NATIVE_KIND) on AM_VIEW_BOX must cause 0 UIKit mutations");
+
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 10U, AM_VIEW_BOX);
+    am_pw_frame(&w, 10U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 10U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 4U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_OK, "commit AM_VIEW_BOX root");
+
+    m_before = mock->mutation_calls;
+    r_before = mock->reset_calls;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_unset(&w, 10U, AM_PROP_NATIVE_KIND);
+    am_pw_finish(&w, 0U, 4U, 2U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "incremental UNSET_PROP(NATIVE_KIND) on AM_VIEW_BOX must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "incremental UNSET_PROP(NATIVE_KIND) on AM_VIEW_BOX must cause 0 UIKit mutations");
+
+    /* 7. 65-byte NATIVE_KIND rejected in Pass 1 with 0 reset and 0 UIKit mutation calls (protects 64-byte inline buffer). */
+    uint8_t k65[AM_NATIVE_KIND_MAX_BYTES + 1U];
+    memset(k65, 'a', sizeof(k65));
+    m_before = mock->mutation_calls;
+    r_before = mock->reset_calls;
+    am_pw_begin(&w, bp, sizeof(bp), false);
+    am_pw_create(&w, 21U, AM_VIEW_NATIVE);
+    am_pw_set_str(&w, 21U, AM_PROP_NATIVE_KIND, k65, (uint16_t)sizeof(k65));
+    am_pw_frame(&w, 21U, 0, 0, 160, 160);
+    am_pw_set_root(&w, 21U);
+    am_pw_finish(&w, AMBP_FLAG_FULL_RESET, 5U, 1U);
+    env.patch_len = w.len;
+    need(am_ios_host_apply_patch(h, &env, &nr) == AM_ERR_INVALID,
+         "65-byte NATIVE_KIND FULL_RESET must fail Pass 1");
+    need(mock->mutation_calls == m_before && mock->reset_calls == r_before,
+         "65-byte NATIVE_KIND FULL_RESET must cause 0 reset and 0 UIKit mutations");
+
+    am_ios_host_destroy(h);
+    free(mock);
+    puts("[PASS] iOS Pass-1 PROP_NATIVE_KIND immutability and non-native UNSET parity");
+}
+
 int main(void) {
     test_https_url_vectors();
     test_json_service_vectors();
@@ -999,6 +1216,7 @@ int main(void) {
     test_present_screen_id_zero();
     test_ios_w20c_regressions();
     test_ios_scroll_viewport_and_subtree_depth();
+    test_ios_native_kind_pass1_parity();
 #ifndef ALIEN_TOUCH_RELEASE
     test_ios_dev_tape();
 #endif

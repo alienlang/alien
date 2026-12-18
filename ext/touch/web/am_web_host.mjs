@@ -1,16 +1,16 @@
-import {AM,AmInvalid,cl,decodeAmbp,decodeAmef,encodeEvBatch,trsInvert,utf8Len} from "./am_web_codec.mjs";
+import {AM,G,M,OA,FZ,AmInvalid,cl,decodeAmbp,decodeAmef,encodeEvBatch,trsInvert,utf8Len} from "./am_web_codec.mjs";
 import {TextMeasurer,watchMeasureEnv} from "./am_web_measure.mjs";
 import {AlienWebNativeRegistry,dispatchNative,installStandardServices} from "./am_web_native.mjs";
 import {AbortBreaker,ModalHistory,Reconciler,prepare} from "./am_web_reconciler.mjs";
 import {Coalescer,EMPTY_LEDGER,GestureController,buildCancelBatch,issuePermit,ledgerAdd,ledgerRemove} from "./am_web_gestures.mjs";
-export const WASM_EXPORTS=Object.freeze("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch committed_frame_seq".split(" ").map((n)=>"am_wasm_"+n));
-const HALT=Symbol("halt"),OA=Object.assign,M=Math,G=globalThis;
+export const WASM_EXPORTS=FZ("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch committed_frame_seq".split(" ").map((n)=>"am_wasm_"+n));
+const HALT=Symbol("halt");
 export class AlienWebHost{
 constructor(o){
 const x=o.wasm.exports||o.wasm,win=o.win||G,doc=o.doc||win.document,nav=o.navigator||win.navigator,now=o.now||(()=>performance.now());
 for(const n of WASM_EXPORTS)if(typeof x[n]!=="function")throw new TypeError("missing export "+n);
 if(!(x.memory?.buffer instanceof ArrayBuffer))throw new TypeError("missing memory");
-OA(this,{x,mem:x.memory,win,doc,nav,now,mount:o.mount,profile:o.profile??2,policy:o.policy??63,tier:o.tier??1,onFault:o.onFault,onCoreError:o.onCoreError,effects:o.effects||{},state:"NEW",busy:false,hasTree:false,queue:[],cancelQ:[],fifo:[],applied:[0,0],envGen:1,breaker:new AbortBreaker(now),ledger:EMPTY_LEDGER,preReset:EMPTY_LEDGER,registry:o.registry||installStandardServices(new AlienWebNativeRegistry(),{navigator:nav,document:doc}),measurer:o.measurer||new TextMeasurer({ctx:doc.createElement("canvas").getContext("2d")})});
+OA(this,{x,mem:x.memory,win,doc,nav,now,mount:o.mount,profile:o.profile??2,policy:o.policy??63,tier:o.tier??1,onFault:o.onFault,onCoreError:o.onCoreError,effects:o.effects||{},state:"NEW",busy:!1,hasTree:!1,queue:[],cancelQ:[],fifo:[],applied:[0,0],envGen:1,breaker:new AbortBreaker(now),ledger:EMPTY_LEDGER,preReset:EMPTY_LEDGER,registry:o.registry||installStandardServices(new AlienWebNativeRegistry(),{navigator:nav,document:doc}),measurer:o.measurer||new TextMeasurer({ctx:doc.createElement("canvas").getContext("2d")})});
 this.coal=new Coalescer((r)=>{this.guard(()=>this.turn(r,null));this.drain(1);},o.raf);
 this.gestures=new GestureController(this,{now,timers:o.timers});
 this.rec=new Reconciler({doc,mount:o.mount,measurer:this.measurer,gestures:this.gestures,registry:this.registry,win,assetUrl:o.assetUrl,cb:this});
@@ -18,15 +18,15 @@ if(o.history)this.modal=new ModalHistory(o.history,o.hostId||M.random().toString
 }
 call(n,...a){
 if(!this.x)throw HALT;
-try{return(this.x[n]||this.x["am_wasm_"+n])(...a);}catch(e){if(e===HALT)throw e;this.x=null;this.fault("trap: "+(e?.name||e),true);}
+try{return(this.x[n]||this.x["am_wasm_"+n])(...a);}catch(e){if(e===HALT)throw e;this.x=null;this.fault("trap: "+(e?.name||e),!0);}
 }
 out(){const v=new DataView(this.mem.buffer,this.outPtr,32),u=(o)=>v.getUint32(o,1);return{status:v.getInt32(0,1),flags:u(4),token:v.getBigUint64(8,1),ptr:u(16),len:u(20),meta0:u(24)};}
 okOut(o,st=0){return o.status===st&&o.ptr+o.len<=this.mem.buffer.byteLength;}
 span(o,st=0){if(!this.okOut(o,st))this.fault("out");return new Uint8Array(this.mem.buffer).slice(o.ptr,o.ptr+o.len);}
 write(k,b){
 const p=this.call("buf_ptr",k)>>>0,c=this.call("buf_cap",k)>>>0,m=this.mem.buffer;
-if(b.length>c||p+b.length>m.byteLength)return false;
-new Uint8Array(m).set(b,p);return true;
+if(b.length>c||p+b.length>m.byteLength)return !1;
+new Uint8Array(m).set(b,p);return !0;
 }
 guard(fn){try{return fn();}catch(e){if(e!==HALT)try{this.fault("host: "+e);}catch{}return -1;}}
 start(bc){
@@ -40,7 +40,7 @@ this.modal?.resume();this.viewport();return 0;
 });
 }
 fault(reason,trapped){
-if(this.state[0]==="F"||this.state[0]==="D")throw HALT;
+if(this.state<"N")throw HALT;
 this.state="FAULTED";this.clear(trapped);
 const n=this.doc.createElement("div");
 n.setAttribute("role","alert");n.textContent="This app stopped. Reload to retry.";
@@ -88,9 +88,9 @@ this.guard(()=>this.turn(b,null));for(const r of b)r.done?.();
 }
 }
 live(r){
-if(r.kind===1||r.kind===7||r.kind===8)return true;
+if(r.kind===1||r.kind===7||r.kind===8)return !0;
 if(r.kind===9||r.kind===19)return r.arg3===this.call("committed_code_epoch");
-if(r.arg3!==this.epoch()||!this.node(r.target))return false;
+if(r.arg3!==this.epoch()||!this.node(r.target))return !1;
 const n=r.nat,h=this.bound(r.target,r.kind);
 return n?n.mount===r.snap[0]&&n.bind===r.snap[1]&&h&&r.handler===h:r.handler===h&&(h||r.kind===6);
 }
@@ -103,27 +103,27 @@ this.enqueue({kind:1,arg0:cl(M.round((w.devicePixelRatio||1)*16),16,128),arg1:vp
 }
 navPop(done){this.enqueue({kind:7,arg1:M.max(0,this.rec.committed.stack.length-1),arg3:this.epoch(),done});}
 lifecycle(k){
-if(!this.ready()||!this.hasTree||(k|0)!==k||k<0||k>4)return false;
-this.enqueue({kind:19,arg0:k,arg3:this.call("committed_code_epoch")});return true;
+if(!this.ready()||!this.hasTree||(k|0)!==k||k<0||k>4)return !1;
+this.enqueue({kind:19,arg0:k,arg3:this.call("committed_code_epoch")});return !0;
 }
 modalChanged(a,b){this.modal?.changed(a,b);}
 native(id,nat,m,code,a1,a2,s,ev){
 const str=String(s??"");
-if(nat.mount!==m||!this.ready()||code!==(code|0)||utf8Len(str)>4096||str.includes("\0"))return false;
+if(nat.mount!==m||!this.ready()||code!==(code|0)||utf8Len(str)>4096||str.includes("\0"))return !1;
 const r={kind:18,target:id,handler:this.bound(id,18),arg0:code,arg1:a1>>>0,arg2:a2|0,arg3:this.epoch(),str,nat,snap:[nat.mount,nat.bind]};
-ev?this.emitDirect(r,ev):this.enqueue(r);return true;
+ev?this.emitDirect(r,ev):this.enqueue(r);return !0;
 }
 turn(recs,permit){
 recs=recs.filter((r)=>this.live(r));
 if(!recs.length||!this.ready())return 0;
-this.busy=true;
+this.busy=!0;
 try{
 const amev=encodeEvBatch(0,...this.applied,recs);
 if(!this.write(1,amev))return -1;
 const rc=this.pump(this.call("step",amev.length));
 if(rc===2)this.transact(permit);else if(rc<0)this.onCoreError?.(rc);
 return rc;
-}finally{this.busy=false;}
+}finally{this.busy=!1;}
 }
 pump(rc){
 while(rc===1){
@@ -138,7 +138,7 @@ if(rc<0&&this.call("turn_state")===3){this.call("abort",o.token,1);return rc;}
 return rc;
 }
 transact(permit,rec){
-const o=this.out(),retry=()=>(rec?false:this.recover());
+const o=this.out(),retry=()=>!rec&&this.recover();
 if(o.flags!==1)this.fault("p");
 let prep;
 try{prep=prepare(decodeAmbp(this.span(o,2),this.profile),this.rec.committed,this.ledger);}catch(e){
@@ -149,7 +149,7 @@ return retry();
 }
 if(this.call("commit",o.token)){if(this.call("turn_state")!==4)this.fault("cm");this.call("abort",o.token,2);return retry();}
 const pre=this.ledger,{reset,viewEpoch,frameSeq}=prep.patch;
-this.hasTree=true;this.applied=[viewEpoch,frameSeq];this.intake();
+this.hasTree=!0;this.applied=[viewEpoch,frameSeq];this.intake();
 if(reset&&!this.preReset.length)this.preReset=pre;
 try{this.rec.publish(prep);}catch(e){
 if(e===HALT)throw e;
@@ -162,10 +162,10 @@ if(reset){
 this.gestures.reset();
 try{this.cancelQ=this.cancelQ.concat(buildCancelBatch(this.preReset,(i,k)=>this.bound(i,k),viewEpoch));this.preReset=EMPTY_LEDGER;}catch{}
 }
-this.dispatch(rec?null:permit);return true;
+this.dispatch(rec?null:permit);return !0;
 }
 recover(){
-for(let i=0;i<2;i++)if(!this.hasTree||this.call("emit_recovery_reset")!==2)this.fault("rec");else if(this.transact(null,1))return true;
+for(let i=0;i<2;i++)if(!this.hasTree||this.call("emit_recovery_reset")!==2)this.fault("rec");else if(this.transact(null,1))return !0;
 this.fault("rec2");
 }
 intake(){
