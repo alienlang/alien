@@ -1,0 +1,671 @@
+;;; lib/otel/export_grpc.aln -- Pure-Alien OTLP/gRPC v1.3.2 exporter over ACR HTTP/2 (h2c & pinned TLS 1.3 ALPN h2)
+;;; Pure URL/path/header/config validation + (!io !fs-ro !actors !try) unary Protobuf exporter enforcing
+;;; Section 5.2 gRPC anti-smuggling header checks, ONE end-to-end deadline across connect + call + retries,
+;;; trap-safe client cleanup, strict PartialSuccess Protobuf validation, and OTLP/gRPC retry classification.
+
+(module otel.export_grpc
+  (export
+    OTLP-GRPC-TRACE-PATH OTLP-GRPC-METRICS-PATH OTLP-GRPC-LOGS-PATH
+    OtelGrpcTarget make-otelgrpctarget otelgrpctarget-p
+    otelgrpctarget-tls-p otelgrpctarget-host otelgrpctarget-port
+    OtelGrpcConfig make-otelgrpcconfig otelgrpcconfig-p
+    otelgrpcconfig-endpoint otelgrpcconfig-service-path otelgrpcconfig-headers
+    otelgrpcconfig-timeout-ms otelgrpcconfig-max-retries otelgrpcconfig-retry-base-ms
+    otelgrpcconfig-pinned-pubkey-hex
+    otel-grpc-signal-path otel-grpc-parse-url otel-grpc-validate-target
+    otel-grpc-retryable-status-p otel-grpc-parse-retry-info otel-grpc-config-default
+    otel-grpc-config-from-env otel-grpc-config-from-env-pinned
+    otel-grpc-export otel-grpc-sink
+    otel-grpc-provider-start otel-grpc-actor-provider-start)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_h2 :as h2)
+  (import acr_grpc :as grpc)
+  (import acr_grpc_stream :as gs)
+  (import acr_http_client :as hc)
+  (import json_scan :as js)
+  (import protobuf_wire :as pbw)
+  (import otel.context :as oct)
+  (import otel.env :as oenv)
+  (import otel.proto_wire :as pw)
+  (import otel.sdk :as osdk)
+  (import web.types :as wt)
+
+  ;; Canonical OTLP/gRPC v1.3.2 TraceService Export RPC path.
+  (def OTLP-GRPC-TRACE-PATH () -> str
+    "/opentelemetry.proto.collector.trace.v1.TraceService/Export")
+
+  ;; Canonical OTLP/gRPC v1.3.2 MetricsService Export RPC path.
+  (def OTLP-GRPC-METRICS-PATH () -> str
+    "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export")
+
+  ;; Canonical OTLP/gRPC v1.3.2 LogsService Export RPC path.
+  (def OTLP-GRPC-LOGS-PATH () -> str
+    "/opentelemetry.proto.collector.logs.v1.LogsService/Export")
+
+  ;; Parsed h2c or TLS 1.3 ALPN h2 gRPC connection endpoint.
+  (struct OtelGrpcTarget
+    (tls-p bool)
+    (host str)
+    (port i64))
+
+  ;; Configuration for an OTLP/gRPC v1.3.2 exporter instance.
+  (struct OtelGrpcConfig
+    (endpoint str)
+    (service-path str)
+    (headers (list (pair str str)))
+    (timeout-ms i64)
+    (max-retries i64)
+    (retry-base-ms i64)
+    (pinned-pubkey-hex str))
+
+  ;; Map an OTLP signal name ("traces", "metrics", "logs") to its canonical v1.3.2 gRPC RPC path.
+  (def otel-grpc-signal-path ((signal str)) -> (res/Result str str)
+    (cond
+      ((equal signal "traces") (res/Ok (OTLP-GRPC-TRACE-PATH)))
+      ((equal signal "metrics") (res/Ok (OTLP-GRPC-METRICS-PATH)))
+      ((equal signal "logs") (res/Ok (OTLP-GRPC-LOGS-PATH)))
+      (t (res/Err "invalid-otlp-signal"))))
+
+  ;; True iff s[i..n) contains only visible ASCII without SP, CTL, DEL, '#', or '?'.
+  (def- url-clean-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx> b 32) (fx< b 127) (not (fx= b 35)) (not (fx= b 63)))
+          (url-clean-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Parse authority ("host" or "host:port") with default port 4317, rejecting '@' userinfo and non-IPv4/localhost hosts.
+  (def- parse-grpc-authority ((auth str)) -> (res/Result (pair str i64) str)
+    (let ((n (len auth)))
+      (cond
+        ((fx= n 0) (res/Err "empty-otlp-host"))
+        ((fx>= (bytes-find-byte auth 0 64) 0) (res/Err "otlp-url-userinfo-forbidden"))
+        ((fx= (byte auth 0) 91) (res/Err "unsupported-otlp-grpc-host"))
+        (t
+         (let* ((col (bytes-find-byte auth 0 58))
+                (raw-h (if (fx< col 0) auth (sub auth 0 col)))
+                (lh (wt/ascii-lower raw-h))
+                (is-loc (equal lh "localhost"))
+                (is-v4 (hc/http-ipv4-literal-p raw-h)))
+           (cond
+             ((and (not is-loc) (not is-v4)) (res/Err "unsupported-otlp-grpc-host"))
+             ((fx< col 0) (res/Ok (cons (if is-loc "localhost" raw-h) 4317)))
+             (t
+              (let ((p (wt/parse-nonneg-i64-strict (sub auth (fx+ col 1) n))))
+                (if (and (not (null p)) (fx>= p 1) (fx<= p 65535))
+                  (res/Ok (cons (if is-loc "localhost" raw-h) p))
+                  (res/Err "invalid-otlp-port"))))))))))
+
+  ;; Parse a case-insensitive http:// (h2c) or https:// (TLS 1.3 ALPN h2) OTLP/gRPC endpoint URL (default port 4317).
+  (def otel-grpc-parse-url ((url str)) -> (res/Result OtelGrpcTarget str)
+    (let* ((u (wt/trim-ows url))
+           (n (len u)))
+      (if (or (fx= n 0) (not (url-clean-loop u 0 n)))
+        (res/Err "invalid-otlp-url")
+        (let* ((is-http (and (fx>= n 7) (equal (wt/ascii-lower (sub u 0 7)) "http://")))
+               (is-https (and (fx>= n 8) (equal (wt/ascii-lower (sub u 0 8)) "https://"))))
+          (if (and (not is-http) (not is-https))
+            (res/Err "unsupported-otlp-url-scheme")
+            (let* ((rest (sub u (if is-https 8 7) n))
+                   (sl (bytes-find-byte rest 0 47))
+                   (auth (if (fx< sl 0) rest (sub rest 0 sl)))
+                   (tail (if (fx< sl 0) "" (sub rest sl (len rest)))))
+              (if (and (fx> (len tail) 0) (not (equal tail "/")))
+                (res/Err "invalid-otlp-url")
+                (match (parse-grpc-authority auth)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok hp) (res/Ok (make-otelgrpctarget is-https (car hp) (cdr hp))))))))))))
+
+  ;; Decode and verify an optional 64-hex-char Ed25519 TLS pin, failing closed on unpinned https:// targets.
+  (def otel-grpc-validate-target ((tgt OtelGrpcTarget) (pinned-hex str)) -> (res/Result (pair OtelGrpcTarget str) str)
+    (if (not (otelgrpctarget-tls-p tgt))
+      (res/Ok (cons tgt ""))
+      (let ((hx (wt/ascii-lower (wt/trim-ows pinned-hex))))
+        (if (not (fx= (len hx) 64))
+          (res/Err "https-requires-pinned-key")
+          (match (oct/otel-hex-to-bytes hx)
+            ((res/Err _) (res/Err "https-requires-pinned-key"))
+            ((res/Ok raw)
+             (if (fx= (len raw) 32)
+               (res/Ok (cons tgt raw))
+               (res/Err "https-requires-pinned-key"))))))))
+
+  ;; Split a canonical gRPC RPC path "/<service>/<method>" into (service . method) fail-closed.
+  (def- split-grpc-path ((path str)) -> (res/Result (pair str str) str)
+    (let ((n (len path)))
+      (if (or (fx< n 4) (not (fx= (byte path 0) 47)) (not (url-clean-loop path 0 n)))
+        (res/Err "invalid-otlp-grpc-path")
+        (let ((sep (bytes-find-byte path 1 47)))
+          (if (or (fx<= sep 1) (fx>= (fx+ sep 1) n) (fx>= (bytes-find-byte path (fx+ sep 1) 47) 0))
+            (res/Err "invalid-otlp-grpc-path")
+            (res/Ok (cons (sub path 1 sep) (sub path (fx+ sep 1) n))))))))
+
+  ;; True iff gRPC status code is unconditionally retryable per OTLP/gRPC v1.3.2
+  ;; (CANCELLED=1, DEADLINE_EXCEEDED=4, ABORTED=10, INTERNAL=13, UNAVAILABLE=14; status 8 requires RetryInfo).
+  (def otel-grpc-retryable-status-p ((status i64)) -> bool
+    (or (fx= status 1)
+        (fx= status 4)
+        (fx= status 10)
+        (fx= status 13)
+        (fx= status 14)))
+
+  ;; Construct default OTLP/gRPC v1.3.2 trace exporter configuration targeting http://127.0.0.1:4317.
+  (def otel-grpc-config-default () -> OtelGrpcConfig
+    (make-otelgrpcconfig "http://127.0.0.1:4317" (OTLP-GRPC-TRACE-PATH) nil 10000 2 50 ""))
+
+  ;; Build a validated OtelGrpcConfig from an environment map and optional 64-char hex Ed25519 TLS pin.
+  (def otel-grpc-config-from-env-pinned ((env (map str str)) (pinned-pubkey-hex str))
+                                        -> (res/Result OtelGrpcConfig str)
+    (let ((raw-proto (wt/ascii-lower (wt/trim-ows (get-or env "OTEL_EXPORTER_OTLP_PROTOCOL" "")))))
+      (if (and (fx> (len raw-proto) 0) (not (equal raw-proto "grpc")))
+        (res/Err "unsupported-otlp-grpc-protocol")
+        (match (oenv/otel-config-from-env-map (put env "OTEL_EXPORTER_OTLP_PROTOCOL" "grpc"))
+          ((res/Err e) (res/Err e))
+          ((res/Ok base)
+           (let* ((tep (wt/trim-ows (get-or env "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" "")))
+                  (gep (wt/trim-ows (get-or env "OTEL_EXPORTER_OTLP_ENDPOINT" "")))
+                  (ep (cond ((fx> (len tep) 0) tep) ((fx> (len gep) 0) gep) (t "http://127.0.0.1:4317"))))
+             (match (otel-grpc-parse-url ep)
+               ((res/Err e) (res/Err e))
+               ((res/Ok tgt)
+                (match (otel-grpc-validate-target tgt pinned-pubkey-hex)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _)
+                   (res/Ok (make-otelgrpcconfig ep (OTLP-GRPC-TRACE-PATH)
+                             (oenv/otelconfig-headers base) (oenv/otelconfig-timeout-ms base)
+                             2 50 pinned-pubkey-hex))))))))))))
+
+  ;; Build a validated OtelGrpcConfig from an environment map (fails closed on unpinned https:// endpoints).
+  (def otel-grpc-config-from-env ((env (map str str))) -> (res/Result OtelGrpcConfig str)
+    (otel-grpc-config-from-env-pinned env ""))
+
+  ;; Convert validated (k . v) header pairs into a metadata map in O(n log n).
+  (def- pairs-to-md ((xs (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null xs) acc (pairs-to-md (cdr xs) (put acc (car (car xs)) (cdr (car xs))))))
+
+  ;; Compute overflow-safe monotonic deadline-ns clamped to <= 600,000 ms (safe for 61-bit fixnums).
+  (def- grpc-deadline-ns ((tmo-ms i64)) -> i64 !io
+    (let* ((clamped (cond ((fx<= tmo-ms 0) 10000) ((fx> tmo-ms 600000) 600000) (t tmo-ms)))
+           (delta (fx* clamped 1000000))
+           (now (sys-time-ns))
+           (max-i61 1152921504606846975))
+      (if (fx> delta (fx- max-i61 now)) max-i61 (fx+ now delta))))
+
+  ;; Remaining whole milliseconds until deadline-ns using ceiling division (0 when expired).
+  (def- rem-deadline-ms ((deadline-ns i64)) -> i64 !io
+    (let ((diff (fx- deadline-ns (sys-time-ns))))
+      (if (fx<= diff 0) 0 (fx/ (fx+ diff 999999) 1000000))))
+
+  ;; Wait until end-ns via green ACR reactor accept timeout on an ephemeral socket (zero mailbox scan).
+  ;; Any nil return before end-ns indicates an accept/reactor error and fails closed without busy-waiting.
+  (def- backoff-sleep-loop ((lfd i64) (end-ns i64)) -> bool (!io !try)
+    (let ((rem (rem-deadline-ms end-ns)))
+      (if (fx<= rem 0)
+        t
+        (let ((afd (net/acr-tcp-accept-opt lfd (fx+ rem 1))))
+          (cond
+            ((not (null afd))
+             (progn (xa-try (lambda () (net/acr-tcp-close afd))) (backoff-sleep-loop lfd end-ns)))
+            ((fx>= (sys-time-ns) end-ns) t)
+            (t nil))))))
+
+  ;; Sleep ms milliseconds via green ACR reactor timer without touching the caller's mailbox; returns nil if
+  ;; the timer socket cannot be created or exits before end-ns so retries fail closed.
+  (def- backoff-sleep ((ms i64)) -> bool (!io !try)
+    (if (fx<= ms 0)
+      t
+      (let ((lp (net/acr-tcp-listen-opt 0)))
+        (if (null lp)
+          nil
+          (let* ((lfd (car lp))
+                 (end-ns (fx+ (sys-time-ns) (fx* ms 1000000)))
+                 (tr (xa-try (lambda () -> bool (backoff-sleep-loop lfd end-ns))))
+                 (_c (xa-try (lambda () (net/acr-tcp-close lfd)))))
+            (and (eq (at tr 0) 'ok) (at tr 1) (fx>= (sys-time-ns) end-ns)))))))
+
+  ;; Outcome of one gRPC export attempt; retry-ms >= 0 overrides exponential backoff (from RetryInfo).
+  (struct GrpcAttemptRes (kind sym) (err str) (retry-ms i64))
+
+  ;; Parse an unsigned decimal ASCII string into i64, returning nil on empty or non-digit input.
+  (def- parse-reply-u64 ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57) (fx> acc 100000000000))
+          nil
+          (parse-reply-u64 s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+
+  ;; Parse a signed decimal ASCII string (for retry-ms, e.g. "-1" or "120"), returning nil if invalid.
+  (def- parse-reply-i64 ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte s 0) 45)
+         (if (fx= n 1) nil (let ((v (parse-reply-u64 s 1 n 0))) (if (null v) nil (fx- 0 v)))))
+        (t (parse-reply-u64 s 0 n 0)))))
+
+  ;; True iff protobuf wire type wt is valid in proto3 (0=varint, 1=fixed64, 2=LD, 5=fixed32; rejects 3/4/6/7).
+  (def- valid-pb-wt-p ((wt i64)) -> bool
+    (or (fx= wt 0) (fx= wt 1) (fx= wt 2) (fx= wt 5)))
+
+  ;; Decode google.protobuf.Duration (field 1 seconds, field 2 nanos) to EOF, merging onto (sec, nanos); nil if malformed.
+  (def- decode-duration-pair ((s str) (p i64) (end i64) (sec i64) (nanos i64)) -> (? (pair i64 i64))
+    (if (fx>= p end)
+      (cons sec nanos)
+      (bind ((fnum i64) (wt i64) (q i64)) (pbw/rd-tag s p end)
+        (cond
+          ((or (fx< q 0) (not (valid-pb-wt-p wt))) nil)
+          ((and (fx= fnum 1) (fx= wt 0))
+           (bind ((hi i64) (lo i64) (q2 i64)) (pbw/rd-varint s q end)
+             (cond
+               ((or (fx< q2 0) (fx>= hi 2147483648)) nil)
+               ((or (fx> hi 0) (fx> lo 600)) (decode-duration-pair s q2 end 600 nanos))
+               (t (decode-duration-pair s q2 end lo nanos)))))
+          ((and (fx= fnum 2) (fx= wt 0))
+           (bind ((hi i64) (lo i64) (q2 i64)) (pbw/rd-varint s q end)
+             (if (or (fx< q2 0) (fx> hi 0) (fx>= lo 1000000000)) nil (decode-duration-pair s q2 end sec lo))))
+          ((or (fx= fnum 1) (fx= fnum 2)) nil)
+          (t (let ((q2 (pbw/skip-wire s q end wt))) (if (fx< q2 0) nil (decode-duration-pair s q2 end sec nanos))))))))
+
+  ;; Decode google.rpc.RetryInfo (field 1 Duration retry_delay, merging repeated occurrences) to EOF into clamped ms.
+  (def- decode-retry-info-ms ((s str) (p i64) (end i64) (sec i64) (nanos i64)) -> (? i64)
+    (if (fx>= p end)
+      (let ((ms (fx+ (fx* sec 1000) (fx/ (fx+ nanos 999999) 1000000))))
+        (if (fx> ms 600000) 600000 ms))
+      (bind ((fnum i64) (wt i64) (q i64)) (pbw/rd-tag s p end)
+        (cond
+          ((or (fx< q 0) (not (valid-pb-wt-p wt))) nil)
+          ((and (fx= fnum 1) (fx= wt 2))
+           (bind ((a i64) (q2 i64)) (pbw/rd-len s q end)
+             (if (fx< q2 0) nil
+               (let ((dp (decode-duration-pair s a q2 sec nanos)))
+                 (if (null dp) nil (decode-retry-info-ms s q2 end (car dp) (cdr dp)))))))
+          ((fx= fnum 1) nil)
+          (t (let ((q2 (pbw/skip-wire s q end wt))) (if (fx< q2 0) nil (decode-retry-info-ms s q2 end sec nanos))))))))
+
+  ;; Validate one google.protobuf.Any detail to EOF (enforcing UTF-8 on type_url), returning (valid-p . maybe-retry-ms).
+  (def- decode-any-retry-info ((s str) (p i64) (end i64) (turl str) (val str)) -> (pair bool (? i64))
+    (if (fx>= p end)
+      (if (equal turl "type.googleapis.com/google.rpc.RetryInfo")
+        (let ((d (decode-retry-info-ms val 0 (len val) 0 0)))
+          (if (null d) (cons nil nil) (cons t d)))
+        (cons t nil))
+      (bind ((fnum i64) (wt i64) (q i64)) (pbw/rd-tag s p end)
+        (cond
+          ((or (fx< q 0) (not (valid-pb-wt-p wt))) (cons nil nil))
+          ((and (fx= fnum 1) (fx= wt 2))
+           (bind ((a i64) (q2 i64)) (pbw/rd-len s q end)
+             (if (fx< q2 0) (cons nil nil)
+               (let ((tu (sub s a q2)))
+                 (if (not (js/valid-utf8-p tu)) (cons nil nil) (decode-any-retry-info s q2 end tu val))))))
+          ((and (fx= fnum 2) (fx= wt 2))
+           (bind ((a i64) (q2 i64)) (pbw/rd-len s q end)
+             (if (fx< q2 0) (cons nil nil) (decode-any-retry-info s q2 end turl (sub s a q2)))))
+          ((or (fx= fnum 1) (fx= fnum 2)) (cons nil nil))
+          (t (let ((q2 (pbw/skip-wire s q end wt))) (if (fx< q2 0) (cons nil nil) (decode-any-retry-info s q2 end turl val))))))))
+
+  ;; Validate the entire google.rpc.Status envelope to EOF (enforcing UTF-8 on message), returning (code . first-retry-ms).
+  (def- scan-status-retry-info ((s str) (p i64) (end i64) (code i64) (found (? i64))) -> (? (pair i64 (? i64)))
+    (if (fx>= p end)
+      (cons code found)
+      (bind ((fnum i64) (wt i64) (q i64)) (pbw/rd-tag s p end)
+        (cond
+          ((or (fx< q 0) (not (valid-pb-wt-p wt))) nil)
+          ((and (fx= fnum 1) (fx= wt 0))
+           (bind ((hi i64) (lo i64) (q2 i64)) (pbw/rd-varint s q end)
+             (if (or (fx< q2 0) (not (fx= hi 0)) (fx>= lo 2147483648)) nil
+               (scan-status-retry-info s q2 end lo found))))
+          ((and (fx= fnum 2) (fx= wt 2))
+           (bind ((a i64) (q2 i64)) (pbw/rd-len s q end)
+             (if (or (fx< q2 0) (not (js/valid-utf8-p (sub s a q2)))) nil
+               (scan-status-retry-info s q2 end code found))))
+          ((and (fx= fnum 3) (fx= wt 2))
+           (bind ((a i64) (q2 i64)) (pbw/rd-len s q end)
+             (if (fx< q2 0) nil
+               (let ((ar (decode-any-retry-info s a q2 "" "")))
+                 (if (not (car ar)) nil
+                   (scan-status-retry-info s q2 end code (if (null found) (cdr ar) found)))))))
+          ((or (fx= fnum 1) (fx= fnum 2) (fx= fnum 3)) nil)
+          (t (let ((q2 (pbw/skip-wire s q end wt))) (if (fx< q2 0) nil (scan-status-retry-info s q2 end code found))))))))
+
+  ;; Parse google.rpc.Status Protobuf bytes from grpc-status-details-bin, validating the entire envelope
+  ;; to EOF and requiring Status.code == expected-status before returning RetryInfo delay ms (or nil).
+  (def otel-grpc-parse-retry-info ((status-pb str) (expected-status i64)) -> (? i64)
+    (if (fx= (len status-pb) 0)
+      nil
+      (let ((st (scan-status-retry-info status-pb 0 (len status-pb) 0 nil)))
+        (if (or (null st) (not (fx= (car st) expected-status))) nil (cdr st)))))
+
+  ;; Extract grpc-status-details-bin strictly from the header block that supplied grpc-status
+  ;; (trailers when trailers carry grpc-status, else initial headers for trailers-only responses).
+  (def- status-details-bytes ((resp grpc/GrpcResponse)) -> str
+    (let ((ts (grpc/grpcresponse-trailers resp))
+          (hs (grpc/grpcresponse-headers resp)))
+      (cond
+        ((has ts "grpc-status") (get-or ts "grpc-status-details-bin" ""))
+        ((has hs "grpc-status") (get-or hs "grpc-status-details-bin" ""))
+        (t ""))))
+
+  ;; Classify a unary GrpcResponse per OTLP/gRPC v1.3.2: validates PartialSuccess on OK and RetryInfo on 8 and 14.
+  (def- classify-grpc-resp ((resp grpc/GrpcResponse)) -> GrpcAttemptRes
+    (let ((st (grpc/grpcresponse-status resp)))
+      (cond
+        ((fx= st 0)
+         (match (pw/otel-pb-decode-partial-success (grpc/grpcresponse-payload resp))
+           ((res/Err _) (make-grpcattemptres 'fail "otlp-grpc-malformed-response" -1))
+           ((res/Ok ps)
+            (if (pw/otel-u64-nonzero-p (pw/otelpartialsuccess-rejected ps))
+              (make-grpcattemptres 'fail "otlp-grpc-partial-rejected" -1)
+              (make-grpcattemptres 'ok "" -1)))))
+        ((fx= st 8)
+         (let ((ri (otel-grpc-parse-retry-info (status-details-bytes resp) 8)))
+           (if (null ri)
+             (make-grpcattemptres 'fail "otlp-grpc-status-8" -1)
+             (make-grpcattemptres 'retry "otlp-grpc-status-8" ri))))
+        ((fx= st 14)
+         (let ((ri (otel-grpc-parse-retry-info (status-details-bytes resp) 14)))
+           (make-grpcattemptres 'retry "otlp-grpc-status-14" (if (null ri) -1 ri))))
+        ((otel-grpc-retryable-status-p st)
+         (make-grpcattemptres 'retry (cat "otlp-grpc-status-" (str st)) -1))
+        (t
+         (make-grpcattemptres 'fail (cat "otlp-grpc-status-" (str st)) -1)))))
+
+  ;; Connect a cleartext h2c GrpcClient bounded by timeout-ms, closing the TCP fd on H2 setup trap.
+  (def- connect-h2c-bounded ((host str) (port i64) (timeout-ms i64)) -> (? grpc/GrpcClient) (!io !actors !try)
+    (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
+      (if (null fd)
+        nil
+        (let* ((tr (h2/H2TcpTransport fd))
+               (auth (cat host ":" (str port)))
+               (h2-tr (xa-try (lambda () -> (? h2/H2Client)
+                                (h2/acr-h2-connect-transport-opts tr auth "http" 16777221)))))
+          (if (not (eq (at h2-tr 0) 'ok))
+            (progn (xa-try (lambda () (net/acr-tcp-close fd))) nil)
+            (let ((c (at h2-tr 1)))
+              (if (null c) nil (gs/make-grpcclient c tr nil auth 0 "" ""))))))))
+
+  ;; Execute one h2c or pinned TLS 1.3 unary call inside an isolated worker actor with trap-safe cleanup.
+  (def- grpc-attempt-exec ((tgt OtelGrpcTarget) (pin-bytes str) (svc str) (meth str)
+                           (md (map str str)) (payload str) (deadline-ns i64))
+                          -> GrpcAttemptRes (!io !fs-ro !actors !try)
+    (let ((rem1 (rem-deadline-ms deadline-ns)))
+      (if (fx<= rem1 0)
+        (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1)
+        (let* ((host (otelgrpctarget-host tgt))
+               (port (otelgrpctarget-port tgt))
+               (tls-p (otelgrpctarget-tls-p tgt))
+               (conn-tr
+                 (xa-try
+                   (lambda () -> (? grpc/GrpcClient)
+                     (if tls-p
+                       (grpc/grpc-connect-tls host port host (map 'pin pin-bytes 'timeout-ms (str rem1)))
+                       (connect-h2c-bounded host port rem1)))))
+               (cli (if (eq (at conn-tr 0) 'ok) (at conn-tr 1) nil)))
+          (if (null cli)
+            (cond
+              ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+              (tls-p (make-grpcattemptres 'retry "otlp-grpc-tls-connect-failed" -1))
+              (t (make-grpcattemptres 'retry "otlp-grpc-connect-failed" -1)))
+            (let* ((call-tr
+                     (xa-try
+                       (lambda () -> GrpcAttemptRes
+                         (let ((rem2 (rem-deadline-ms deadline-ns)))
+                           (if (fx<= rem2 0)
+                             (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1)
+                             (let ((resp (grpc/grpc-call cli svc meth payload md rem2)))
+                               (if (fx>= (sys-time-ns) deadline-ns)
+                                 (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1)
+                                 (classify-grpc-resp resp))))))))
+                   (_cl (xa-try (lambda () (grpc/grpc-close cli)))))
+              (cond
+                ((eq (at call-tr 0) 'ok) (at call-tr 1))
+                ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+                (t (make-grpcattemptres 'retry "otlp-grpc-transport-error" -1)))))))))
+
+  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to rt_acr_pid_alive (zero monitor/alloc).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+  ;; True iff string s starts with prefix pfx (zero allocation).
+  (def- pfx-p ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (string-eq-at s 0 pfx)))
+
+  ;; True iff an accepted TCP peer address string belongs to localhost loopback.
+  (def- loopback-peer-p ((peer (? str))) -> bool
+    (and (not (null peer))
+         (or (pfx-p peer "127.0.0.1:")
+             (pfx-p peer "[::1]:")
+             (pfx-p peer "::ffff:127.0.0.1:"))))
+
+  ;; Write all bytes of s to fd bounded by timeout-ms.
+  (def- write-all-opt ((fd i64) (s str) (off i64) (timeout-ms i64)) -> bool !io
+    (if (fx>= off (len s))
+      t
+      (let ((w (net/acr-tcp-write-opt fd (sub s off (len s)) timeout-ms)))
+        (if (or (null w) (fx<= w 0)) nil (write-all-opt fd s (fx+ off w) timeout-ms)))))
+
+  ;; Read up to 512 bytes from reply socket fd until newline or EOF within deadline-ns using O(n) !strbuf.
+  (def- read-reply-line ((fd i64) (deadline-ns i64) (sb !strbuf) (tot i64)) -> str !io
+    (let ((rem (rem-deadline-ms deadline-ns)))
+      (if (or (fx<= rem 0) (fx>= tot 512))
+        (strbuf-to-str sb)
+        (let ((ch (net/acr-tcp-read-opt fd (fx- 512 tot) rem)))
+          (if (or (null ch) (fx= (len ch) 0))
+            (strbuf-to-str sb)
+            (let* ((nl (string-find ch "\n" 0))
+                   (part (if (fx>= nl 0) (sub ch 0 nl) ch))
+                   ((sb2 !strbuf) (strbuf-push-str! sb part)))
+              (if (fx>= nl 0)
+                (strbuf-to-str sb2)
+                (read-reply-line fd deadline-ns sb2 (fx+ tot (len part))))))))))
+
+  ;; Encode GrpcAttemptRes as a single authenticated line "<tok>:<kind>:<retry-ms>:<err>\n".
+  (def- encode-attempt-res ((tok str) (res GrpcAttemptRes)) -> str
+    (let* ((kd (grpcattemptres-kind res))
+           (ks (cond ((eq kd 'ok) "ok") ((eq kd 'retry) "retry") ((eq kd 'timeout) "timeout") (t "fail"))))
+      (cat tok ":" ks ":" (str (grpcattemptres-retry-ms res)) ":" (grpcattemptres-err res) "\n")))
+
+  ;; Decode and authenticate one worker reply line "<tok>:<kind>:<retry-ms>:<err>", or nil on token/format mismatch.
+  (def- decode-attempt-res ((tok str) (line str)) -> (? GrpcAttemptRes)
+    (let ((pfx (cat tok ":")))
+      (if (not (pfx-p line pfx))
+        nil
+        (let* ((rest (sub line (len pfx) (len line)))
+               (c1 (string-find rest ":" 0)))
+          (if (fx<= c1 0)
+            nil
+            (let* ((ks (sub rest 0 c1))
+                   (r2 (sub rest (fx+ c1 1) (len rest)))
+                   (c2 (string-find r2 ":" 0)))
+              (if (fx<= c2 0)
+                nil
+                (let ((rm (parse-reply-i64 (sub r2 0 c2)))
+                      (er (sub r2 (fx+ c2 1) (len r2)))
+                      (kd (cond ((equal ks "ok") 'ok) ((equal ks "retry") 'retry)
+                                ((equal ks "timeout") 'timeout) ((equal ks "fail") 'fail) (t nil))))
+                  (if (or (null rm) (null kd)) nil (make-grpcattemptres kd er rm))))))))))
+
+  ;; Worker actor running one isolated connect+RPC+close attempt and replying over a private loopback socket.
+  ;; Never receives or touches the caller's PID or mailbox.
+  (def- attempt-worker ((lport i64) (tok str) (tgt OtelGrpcTarget) (pin-bytes str)
+                        (svc str) (meth str) (md (map str str)) (payload str) (deadline-ns i64))
+                       -> i64 (!io !fs-ro !actors !try)
+    (let* ((tr (xa-try (lambda () -> GrpcAttemptRes
+                         (grpc-attempt-exec tgt pin-bytes svc meth md payload deadline-ns))))
+           (res (cond
+                  ((eq (at tr 0) 'ok) (at tr 1))
+                  ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+                  (t (make-grpcattemptres 'retry "otlp-grpc-transport-error" -1))))
+           (cfd (net/acr-tcp-connect-opt "127.0.0.1" lport 100)))
+      (if (not (null cfd))
+        (progn
+          (xa-try (lambda () (write-all-opt cfd (encode-attempt-res tok res) 0 100)))
+          (xa-try (lambda () (net/acr-tcp-close cfd)))
+          0)
+        0)))
+
+  ;; Read, authenticate, and decode one accepted reply socket, unconditionally closing afd.
+  (def- read-valid-reply ((afd i64) (tok str) (deadline-ns i64)) -> (? GrpcAttemptRes) (!io !try)
+    (let* ((peer (net/acr-tcp-peer-addr afd))
+           (out (if (not (loopback-peer-p peer))
+                  nil
+                  (let ((tr (xa-try (lambda () -> str (read-reply-line afd deadline-ns (strbuf-new 128) 0)))))
+                    (if (eq (at tr 0) 'ok) (decode-attempt-res tok (at tr 1)) nil))))
+           (_cl (xa-try (lambda () (net/acr-tcp-close afd)))))
+      out))
+
+  ;; Bind an ephemeral reply listener whose port is strictly distinct from avoid-port.
+  (def- bind-reply-listener ((avoid-port i64)) -> (? (pair i64 i64)) (!io !try)
+    (let ((lp1 (net/acr-tcp-listen-opt 0)))
+      (cond
+        ((null lp1) nil)
+        ((not (fx= (cdr lp1) avoid-port)) lp1)
+        (t (let* ((lp2 (net/acr-tcp-listen-opt 0))
+                  (_c1 (xa-try (lambda () (net/acr-tcp-close (car lp1))))))
+             lp2)))))
+
+  ;; Drain any already-queued loopback reply after worker exit (up to tries connections) within deadline-ns.
+  (def- drain-dead-worker-socket ((lfd i64) (tok str) (deadline-ns i64) (tries i64)) -> GrpcAttemptRes (!io !try)
+    (cond
+      ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+      ((fx<= tries 0) (make-grpcattemptres 'fail "otlp-grpc-spawn-failed" -1))
+      (t (let ((afd (net/acr-tcp-accept-opt lfd 1)))
+           (cond
+             ((fx>= (sys-time-ns) deadline-ns)
+              (if (not (null afd)) (xa-try (lambda () (net/acr-tcp-close afd))) nil)
+              (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+             ((null afd) (make-grpcattemptres 'fail "otlp-grpc-spawn-failed" -1))
+             (t (let ((got (read-valid-reply afd tok deadline-ns)))
+                  (cond
+                    ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+                    ((not (null got)) got)
+                    (t (drain-dead-worker-socket lfd tok deadline-ns (fx- tries 1)))))))))))
+
+  ;; Wait for the authenticated worker reply on lfd strictly within deadline-ns, touching zero caller mailbox slots.
+  (def- await-worker-socket ((lfd i64) (worker (pid i64)) (tok str) (deadline-ns i64)) -> GrpcAttemptRes (!io !actors !try)
+    (let ((rem (rem-deadline-ms deadline-ns)))
+      (if (fx<= rem 0)
+        (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1)
+        (let* ((w-ms (if (fx< rem 25) rem 25))
+               (afd (net/acr-tcp-accept-opt lfd w-ms)))
+          (cond
+            ((fx>= (sys-time-ns) deadline-ns)
+             (if (not (null afd)) (xa-try (lambda () (net/acr-tcp-close afd))) nil)
+             (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+            ((not (null afd))
+             (let ((got (read-valid-reply afd tok deadline-ns)))
+               (cond
+                 ((fx>= (sys-time-ns) deadline-ns) (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1))
+                 ((not (null got)) got)
+                 (t (await-worker-socket lfd worker tok deadline-ns)))))
+            ((__acr_rt_pid_alive worker)
+             (await-worker-socket lfd worker tok deadline-ns))
+            (t (drain-dead-worker-socket lfd tok deadline-ns 8)))))))
+
+  ;; Execute one h2c or pinned TLS 1.3 unary call in an isolated worker replying over a private loopback socket.
+  ;; Zero caller mailbox slots, zero caller monitors, and zero recv-match/stash scans are ever performed.
+  (def- grpc-call-once ((tgt OtelGrpcTarget) (pin-bytes str) (svc str) (meth str)
+                        (md (map str str)) (payload str) (deadline-ns i64))
+                       -> GrpcAttemptRes (!io !fs-ro !actors !try)
+    (let ((rem0 (rem-deadline-ms deadline-ns)))
+      (if (fx<= rem0 0)
+        (make-grpcattemptres 'timeout "otlp-grpc-timeout" -1)
+        (let ((tok (oct/otel-bytes-to-hex (sys-random-bytes 16)))
+              (lp (bind-reply-listener (otelgrpctarget-port tgt))))
+          (if (null lp)
+            (make-grpcattemptres 'fail "otlp-grpc-transport-error" -1)
+            (let* ((lfd (car lp))
+                   (lport (cdr lp))
+                   (sp-tr (xa-try (lambda () -> (pid i64)
+                                    (spawn (lambda ()
+                                             (attempt-worker lport tok tgt pin-bytes svc meth md payload deadline-ns))
+                                           nil))))
+                   (out (if (not (eq (at sp-tr 0) 'ok))
+                          (make-grpcattemptres 'fail "otlp-grpc-spawn-failed" -1)
+                          (let ((wt (xa-try (lambda () -> GrpcAttemptRes
+                                              (await-worker-socket lfd (at sp-tr 1) tok deadline-ns)))))
+                            (if (eq (at wt 0) 'ok)
+                              (at wt 1)
+                              (make-grpcattemptres 'fail "otlp-grpc-transport-error" -1)))))
+                   (_cl (xa-try (lambda () (net/acr-tcp-close lfd)))))
+              out))))))
+
+  ;; Bounded exponential-backoff retry loop governed by ONE end-to-end deadline-ns across connect, calls, and sleeps.
+  (def- export-retry-loop ((tgt OtelGrpcTarget) (pin-bytes str) (svc str) (meth str)
+                           (md (map str str)) (payload str) (deadline-ns i64)
+                           (rem i64) (delay-ms i64)) -> (res/Result bool str) (!io !fs-ro !actors !try)
+    (if (fx>= (sys-time-ns) deadline-ns)
+      (res/Err "otlp-grpc-timeout")
+      (let* ((cl (grpc-call-once tgt pin-bytes svc meth md payload deadline-ns))
+             (kd (grpcattemptres-kind cl)))
+        (cond
+          ((eq kd 'ok) (res/Ok t))
+          ((eq kd 'timeout) (res/Err "otlp-grpc-timeout"))
+          ((and (eq kd 'retry) (fx> rem 0))
+           (let* ((rem2 (rem-deadline-ms deadline-ns))
+                  (ov (grpcattemptres-retry-ms cl)))
+             (if (or (fx<= rem2 0) (and (fx>= ov 0) (fx> ov rem2)))
+               (res/Err "otlp-grpc-timeout")
+               (let* ((want (if (fx>= ov 0) ov delay-ms))
+                      (slp (if (fx< want rem2) want rem2))
+                      (nxt (let ((d2 (fx* delay-ms 2))) (if (fx> d2 30000) 30000 d2))))
+                 (if (backoff-sleep slp)
+                   (export-retry-loop tgt pin-bytes svc meth md payload deadline-ns (fx- rem 1) nxt)
+                   (res/Err (grpcattemptres-err cl)))))))
+          (t (res/Err (grpcattemptres-err cl)))))))
+
+  ;; Export one Protobuf OTLP request payload over OTLP/gRPC (h2c or pinned TLS 1.3 ALPN h2) under ONE deadline.
+  (def otel-grpc-export ((cfg OtelGrpcConfig) (payload str)) -> (res/Result bool str) (!io !fs-ro !actors !try)
+    (if (fx> (len payload) 16777216)
+      (res/Err "otlp-grpc-payload-too-large")
+      (match (otel-grpc-parse-url (otelgrpcconfig-endpoint cfg))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tgt0)
+         (match (otel-grpc-validate-target tgt0 (otelgrpcconfig-pinned-pubkey-hex cfg))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tgt-pin)
+            (match (split-grpc-path (otelgrpcconfig-service-path cfg))
+              ((res/Err e) (res/Err e))
+              ((res/Ok sm)
+               (match (oenv/otel-validate-grpc-headers (otelgrpcconfig-headers cfg))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok clean-hdrs)
+                  (let* ((md (pairs-to-md clean-hdrs (map)))
+                         (dl (grpc-deadline-ns (otelgrpcconfig-timeout-ms cfg)))
+                         (r0 (otelgrpcconfig-max-retries cfg))
+                         (rem (cond ((fx< r0 0) 0) ((fx> r0 5) 5) (t r0)))
+                         (b0 (otelgrpcconfig-retry-base-ms cfg))
+                         (d0 (cond ((fx<= b0 0) 50) ((fx> b0 10000) 10000) (t b0))))
+                    (export-retry-loop (car tgt-pin) (cdr tgt-pin) (car sm) (cdr sm)
+                      md payload dl rem d0))))))))))))
+
+  ;; Expand to a hygienic zero-!dyn OtelSink lambda exporting Protobuf OTLP batches via OTLP/gRPC.
+  ;; Emits (lambda ...) in direct argument position for zero !dyn; evaluates cfg once per sink call (pass a pre-bound OtelGrpcConfig).
+  (defmacro otel-grpc-sink (cfg)
+    (let ((fn (sym "otel.export_grpc/otel-grpc-export")))
+      `(lambda ((pay# str))
+         (,fn ,cfg pay#))))
+
+  ;; Start a SyncTracerProvider exporting Protobuf OTLP batches over OTLP/gRPC with zero !dyn capability.
+  (def otel-grpc-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str)
+                                 (max-slots i64) (max-ring-bytes i64) (cfg OtelGrpcConfig))
+                                -> (res/Result (osdk/SyncTracerProvider (!io !fs-ro !actors !try)) str)
+                                (!trace !io !fs-ro !actors !try)
+    (osdk/otel-sync-provider-start r sc schema-url (osdk/OTEL-FMT-PROTOBUF)
+      max-slots max-ring-bytes 0
+      (lambda ((payload str)) -> (res/Result bool str)
+        (otel-grpc-export cfg payload))))
+
+  ;; Start an ACR ActorTracerProvider exporting Protobuf OTLP batches over OTLP/gRPC with zero !dyn capability.
+  (def otel-grpc-actor-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str)
+                                       (max-slots i64) (max-ring-bytes i64) (delay-ms i64)
+                                       (cfg OtelGrpcConfig))
+                                      -> (res/Result osdk/ActorTracerProvider str)
+                                      (!trace !io !fs-ro !actors !try)
+    (osdk/otel-start-batch-processor r sc schema-url (osdk/OTEL-FMT-PROTOBUF)
+      max-slots max-ring-bytes 0 delay-ms
+      (lambda ((payload str)) -> (res/Result bool str)
+        (otel-grpc-export cfg payload)))))
