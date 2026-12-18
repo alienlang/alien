@@ -292,7 +292,9 @@
   (def- resolve-rel-url ((base-url str) (raw-url str)) -> str
     (let ((ru (trim-s raw-url)))
       (cond
-        ((fx= (len ru) 0) base-url)
+        ((fx= (len ru) 0)
+         (let ((h0 (bytes-find-byte base-url 0 35)))
+           (if (fx< h0 0) base-url (sub base-url 0 h0))))
         ((and (fx>= (len ru) 2) (fx= (byte ru 0) 47) (fx= (byte ru 1) 47))
          (let ((sc (scheme-colon-pos base-url 0 (len base-url))))
            (if (fx> sc 0) (cat (sub base-url 0 (fx+ sc 1)) ru) ru)))
