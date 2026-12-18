@@ -417,6 +417,7 @@
       (list 19 5) (list 21))
     ;; Builtin closures origin/main added after the closure-name list was first written (strbuf, bytes, fd, u8-vec R1).
     (xav-air-pos-builtin-clo-fixture)
+    (xav-air-pos-vshl16-fixture)
     ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
     (xav-amir-pos "air-mir-pos-r61-leasib-scale3-fx" "xfn_n3r61_pos_1" 2 t
       (list 0 "xfn_n3r61_pos_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -2298,7 +2299,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 141)
+(def- xav-air-mir-pos-count () -> i64 142)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

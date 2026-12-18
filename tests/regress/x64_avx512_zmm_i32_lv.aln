@@ -1,8 +1,8 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64
 ;; Exhaustive 512-bit AVX-512 ZMM / 256-bit AVX2 / 128-bit i32-vec auto-vectorization regression suite:
 ;; covers vector IV SR, small-const mul SR, 2x unroll, SIB fold, widening i32->i64 sum (0..65 + 300k),
-;; L1-tiled repeat loops (tr_disp verified), and all adversarial soundness reproducers:
-;; r-dependent scalar/start, conditional skip, untyped source with reps=0/3, non-zero const i0=7,
+;; L1-tiled repeat loops (tr_disp emission & guards pinned by xa-air-lv-tr-selftest), and all adversarial soundness reproducers:
+;; r-dependent scalar/start, bare IV arg, conditional skip, untyped source with reps=0/3, non-zero const i0=7,
 ;; 61-bit |k| >= 2^57 constants, (fxshl k 3) mul, outer-latch store, user-error trap, alias/COW/OOB.
 
 ;; Wrap signed 64-bit value to signed 32-bit two's-complement range for exact scalar reference checks.
@@ -184,14 +184,82 @@
 
 ;; Finding #6b: pass with a conditional user error (must NOT skip trap).
 (def- err-pass ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
-  (if (fx>= i n) a
-    (if (fx= i 2500) (error "boom-2500")
-      (err-pass (i32-vec-set a i (fxand (fx+ (i32-vec-ref a i) 1) 1073741823)) (fx+ i 1) n))))
+  (cond
+    ((fx>= i n) a)
+    ((fx= i 2500) (error "boom-2500"))
+    (t
+     (err-pass (i32-vec-set a i (fxand (fx+ (i32-vec-ref a i) 1) 1073741823)) (fx+ i 1) n))))
 
 ;; Finding #6b: outer repeat loop calling `err-pass`.
 (def- reps-err-pass ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
   (if (fx>= r reps) a
     (reps-err-pass (err-pass a 0 n) (fx+ r 1) reps n)))
+
+;; Shared pure pass with multiple callers (kept out-of-line so 2-fn `xa-air-lv-tr-match-outer` inspects each caller).
+(def- shared-inc-pass ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (shared-inc-pass (i32-vec-set a i (fxand (fx+ (i32-vec-ref a i) 1) 1073741823)) (fx+ i 1) n)))
+
+;; Header-store regression: outer entry `b0` mutates `a[0] = 555` before `(fx>= r reps)` (must NOT bypass `b0`).
+(def- reps-b0-store ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (let (((a1 !i32-vec) (i32-vec-set a 0 555)))
+    (if (fx>= r reps) a1
+      (reps-b0-store (shared-inc-pass a1 0 n) (fx+ r 1) reps n))))
+
+;; Late header-store regression: binds `(fx>= r reps)` first so `i32-vec-set` is the final instruction in `b0`.
+(def- reps-b0-store-late ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (let* ((done (fx>= r reps))
+         ((a1 !i32-vec) (i32-vec-set a 0 555)))
+    (if done a1
+      (reps-b0-store-late (shared-inc-pass a1 0 n) (fx+ r 1) reps n))))
+
+;; Pure non-noreturn helper dividing by `d` (traps on `d = 0`).
+(def- b0-div-chk ((d i64) (k i64)) -> i64
+  (if (fx<= k 0) (fx/ 100 d) (fx+ (b0-div-chk d (fx- k 1)) 1)))
+
+;; Header-trap regression: outer entry `b0` calls `b0-div-chk` before `(fx>= r reps)` (must NOT swallow div-zero trap).
+(def- reps-b0-trap ((a !i32-vec) (r i64) (reps i64) (n i64) (d i64)) -> !i32-vec
+  (let ((_ (b0-div-chk d 1)))
+    (if (fx>= r reps) a
+      (reps-b0-trap (shared-inc-pass a 0 n) (fx+ r 1) reps n d))))
+
+;; Late header-trap regression: binds `(fx>= r reps)` first so `b0-div-chk` is the final instruction in `b0`.
+(def- reps-b0-trap-late ((a !i32-vec) (r i64) (reps i64) (n i64) (d i64)) -> !i32-vec
+  (let* ((done (fx>= r reps))
+         (_ (b0-div-chk d 1)))
+    (if done a
+      (reps-b0-trap-late (shared-inc-pass a 0 n) (fx+ r 1) reps n d))))
+
+;; Early-exit value check: outer body exits early at `r = 1` after calling `shared-inc-pass` (must run 2 passes, not 5;
+;; AIR-level early-exit/latch tiling guards are pinned directly by `xa-air-lv-tr-selftest`).
+(def- reps-early-exit ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (let (((a2 !i32-vec) (shared-inc-pass a 0 n)))
+      (if (fx= r 1) a2
+        (reps-early-exit a2 (fx+ r 1) reps n)))))
+
+;; Shared pure pass with two `[0 .. 3000)` callers (kept out-of-line so 2-fn `xa-air-lv-tr-match-outer` inspects `reps-r-iv`).
+(def- add-k-iv-pass ((a !i32-vec) (i i64) (n i64) (k i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (add-k-iv-pass (i32-vec-set a i (fxand (fx+ (i32-vec-ref a i) k) 1073741823)) (fx+ i 1) n k)))
+
+;; Second caller keeping `add-k-iv-pass` out-of-line while preserving `(len-is 3000)` / `(range 0 0)` IPA facts.
+(def- reps-r-iv-ctrl ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-r-iv-ctrl (add-k-iv-pass a 0 n 1) (fx+ r 1) reps n)))
+
+;; Bare-IV scalar-arg regression: passes outer loop counter `r` directly as `k` (must NOT freeze `k` at `r0`).
+(def- reps-r-iv ((a !i32-vec) (r i64) (reps i64) (n i64)) -> !i32-vec
+  (if (fx>= r reps) a
+    (reps-r-iv (add-k-iv-pass a 0 n r) (fx+ r 1) reps n)))
+
+;; Compact 16-wide AVX-512 `v.shl` multiply-SR loop (`* 15` and `* 2147483647`); `alien-ir-verify` parity is pinned by
+;; `air-pos-vshl16-i32` and `air-neg-vshl-*` in `tools/ir_verify/xa_irv_tests_neg_c.aln`.
+(def- zmm-vshl-sr ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) a
+    (let* ((v (i32-vec-ref a i))
+           (nv (fxand (fx+ (fx* v 15) (fx* v 2147483647)) 2147483647)))
+      (zmm-vshl-sr (i32-vec-set a i nv) (fx+ i 1) n))))
 
 ;; Dedicated 3000-element initializer preserving `(len-is 3000)` for `xform-reps-tiled` `tr_disp` verification.
 (def- init-mask-3k ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -243,7 +311,16 @@
          ;; #5: shl3 mul k=2 -> *16+7 four times on 1: 1->23->375->6007->96119
          ((sh !i32-vec) (shl3-mul-reps (i32-vec-make n 1) 0 4 n 2))
          ;; #6a: outer latch sets a[0]=99 every iter; a[1] gets +4
-         ((ls !i32-vec) (reps-latch-store (i32-vec-make n 0) 0 4 n)))
+         ((ls !i32-vec) (reps-latch-store (i32-vec-make n 0) 0 4 n))
+         ;; Header store/trap (early & late), early exit, bare IV arg (0+1+2+3+4=10), and 16-wide v.shl multiply SR
+         ((bs !i32-vec) (reps-b0-store (i32-vec-make 3000 0) 0 4 3000))
+         ((bsl !i32-vec) (reps-b0-store-late (i32-vec-make 3000 0) 0 4 3000))
+         ((bt !i32-vec) (reps-b0-trap (i32-vec-make 3000 0) 0 4 3000 5))
+         ((btl !i32-vec) (reps-b0-trap-late (i32-vec-make 3000 0) 0 4 3000 5))
+         ((ee !i32-vec) (reps-early-exit (i32-vec-make 3000 0) 0 5 3000))
+         ((rc !i32-vec) (reps-r-iv-ctrl (i32-vec-make 3000 0) 0 4 3000))
+         ((ri !i32-vec) (reps-r-iv (i32-vec-make 3000 0) 0 5 3000))
+         ((zs !i32-vec) (zmm-vshl-sr (i32-vec-make 65 3) 0 65)))
     (and (fx= (i32-vec-ref s1 0) 15) (fx= (i32-vec-ref s1 2999) 15)
          (fx= (i32-vec-ref s2 0) 28) (fx= (i32-vec-ref s3 0) 1)
          (fx= (i32-vec-ref st 0) 1) (fx= (i32-vec-ref st 1) 2)
@@ -252,7 +329,13 @@
          (chk-xform c7 0 n 7 n 0 4)
          (fx= (i32-vec-ref hi0 0) 42) (fx= (i32-vec-ref hi0 2999) 42)
          (fx= (i32-vec-ref sh 0) 96119) (fx= (i32-vec-ref sh 2999) 96119)
-         (fx= (i32-vec-ref ls 0) 99) (fx= (i32-vec-ref ls 1) 4))))
+         (fx= (i32-vec-ref ls 0) 99) (fx= (i32-vec-ref ls 1) 4)
+         (fx= (i32-vec-ref bs 0) 555) (fx= (i32-vec-ref bs 1) 4)
+         (fx= (i32-vec-ref bsl 0) 555) (fx= (i32-vec-ref bsl 1) 4)
+         (fx= (i32-vec-ref bt 0) 4) (fx= (i32-vec-ref btl 0) 4)
+         (fx= (i32-vec-ref ee 0) 2)
+         (fx= (i32-vec-ref rc 0) 4) (fx= (i32-vec-ref ri 0) 10) (fx= (i32-vec-ref ri 2999) 10)
+         (fx= (i32-vec-ref zs 0) 42) (fx= (i32-vec-ref zs 64) 42))))
 
 ;; True when calling `th` under `xa-try` returns `#(err ...)`.
 (def- traps-p (th) -> bool !try
@@ -281,8 +364,12 @@
          (t-bigL (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
                                        (reps-huge-L v 0 3) 0))))
          (t-uerr (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 1)))
-                                       (reps-err-pass v 0 3 3000) 0)))))
-    (and cow-ok alias-ok r0-ok t-u8 t-f64 t-oob t-bigL t-uerr)))
+                                       (reps-err-pass v 0 3 3000) 0))))
+         (t-b0div (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 0)))
+                                        (reps-b0-trap v 0 4 3000 0) 0))))
+         (t-b0div-late (traps-p (lambda () (let (((v !i32-vec) (i32-vec-make 3000 0)))
+                                             (reps-b0-trap-late v 0 4 3000 0) 0)))))
+    (and cow-ok alias-ok r0-ok t-u8 t-f64 t-oob t-bigL t-uerr t-b0div t-b0div-late)))
 
 ;; Verify multi-source tiled map for disjoint `(a, b)` across odd length `2081`.
 (def- test-two-src () -> bool
