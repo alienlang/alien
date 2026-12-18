@@ -166,14 +166,18 @@
     (res/Ok (make-nlsqresult (state-x s) (state-r s) (state-cost s) status
               (state-calls s) (state-yes s) (state-no s))))
 
-  ;; Nielsen's accepted-step cubic update never reduces damping by more than threefold.
-  (def- shrink ((mu f64) (rho f64)) -> f64
+  ;; Nielsen's accepted-step update; relaxes rapidly toward Gauss-Newton only when no rejections occurred,
+  ;; |rho-1| < 0.001 (99.9% quadratic model accuracy), and actual cost drop exceeds 85% of old cost.
+  (def- shrink ((mu f64) (rho f64) (actual f64) (old-cost f64) (no i64)) -> f64
     (if (f64= mu 0.0)
       0.0
-      (let* ((r (if (f64> rho 1.0) 1.0 rho))
-             (v (f64- (f64* 2.0 r) 1.0))
-             (factor (f64- 1.0 (f64* (f64* v v) v)))
-             (next (f64* mu (if (f64< factor 0.3333333333333333) 0.3333333333333333 factor))))
+      (let* ((err (let ((d (f64- rho 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+             (factor (if (and (fx= no 0) (f64< err 0.001) (f64> actual (f64* 0.85 old-cost)))
+                       1.0e-5
+                       (let* ((r (if (f64> rho 1.0) 1.0 rho)) (v (f64- (f64* 2.0 r) 1.0))
+                              (f0 (f64- 1.0 (f64* (f64* v v) v))))
+                         (if (f64< f0 0.3333333333333333) 0.3333333333333333 f0))))
+             (next (f64* mu factor)))
         (cond ((f64< next 1.0e-30) 1.0e-30) ((f64> next 1.0e30) 1.0e30) (t next)))))
 
   ;; Evaluates termination criteria on an accepted step, returning 'cont to keep iterating.
@@ -204,7 +208,8 @@
   ;; Convergence checks apply only to successful projected trials, not tiny rejected steps.
   (def- accept ((model Model) (o NlsqOptions) (s State) (x f64-vec) (r f64-vec) (c0 f64-vec) (c0-ok bool)
                  (p f64-vec) (cost f64) (actual f64) (pred f64) (calls i64)) -> LmStep
-    (let* ((n (model-n model)) (rho (f64/ actual pred)) (mu (shrink (state-damping s) rho))
+    (let* ((n (model-n model)) (rho (f64/ actual pred))
+           (mu (shrink (state-damping s) rho actual (state-cost s) (state-no s)))
            (next (make-state x r c0 c0-ok cost calls (fx+ (state-yes s) 1) (state-no s) mu 2.0))
            (st (accept-status o x r p n (model-m model) (state-cost s) cost actual pred rho)))
       (if (eq st 'cont) (LmIter next) (LmDone (finish next st)))))
@@ -344,7 +349,7 @@
                        (let* ((cost1 (lin/cost-half-norm2 r1 m)) (actual (f64- cost cost1)))
                          (if (not (and (f64= (f64- cost1 cost1) 0.0) (f64> actual 0.0)))
                            (lm-jac-loop f jac o n m has-b 2 x r j cost calls1 yes no damping nu g gram active lb1 d1 p1)
-                           (let* ((rho (f64/ actual pred)) (mu (shrink damping rho)) (yes1 (fx+ yes 1))
+                           (let* ((rho (f64/ actual pred)) (mu (shrink damping rho actual cost no)) (yes1 (fx+ yes 1))
                                   (st (accept-status o y r1 p1 n m cost cost1 actual pred rho)))
                              (if (eq st 'cont)
                                (lm-jac-loop f jac o n m has-b 0 y r1 j cost1 calls1 yes1 no mu 2.0 g gram active lb1 d1 p1)
