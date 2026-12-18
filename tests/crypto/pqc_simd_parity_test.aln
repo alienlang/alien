@@ -8,6 +8,7 @@
 (import result :as res)
 (import crypto :as c)
 (import crypto_sha3 :as s3)
+(import crypto_mlkem_ntt :as ntt)
 (import crypto_mlkem :as kem)
 (import crypto_mldsa :as dsa)
 
@@ -130,13 +131,15 @@
   (fxor mode (fxor (fxshl k 2) (fxor (fxshl o 5) (fxor (fxshl ao 13) (fxor (fxshl as 21) (fxshl bo 29)))))))
 
 ;; Hex SHA-256 of every `i64-vec-pqmul` case: ML-DSA products with and without accumulation at the AVX2 range bound
-;; and past it, and ML-KEM BaseCaseMultiply with k = 1, 3, 4, row and column strides, in range and past the bound.
+;; and past it, and ML-KEM BaseCaseMultiply with k = 1, 2, 3, 4, row and column strides, in range and past the bound.
 (def- pqmul-transcript () -> str
   (c/hex-encode
     (sha256
       (cat (pqmul-case (pq-spec 0 0 1 2 0 3) 7 536870912 51) (pqmul-case (pq-spec 1 0 2 5 0 1) 536870912 8380417 52)
            (pqmul-case (pq-spec 1 0 3 7 0 0) 536870913 8380417 53) (pqmul-case (pq-spec 0 0 0 1 0 2) 5 536870913 54)
-           (pqmul-case (pq-spec 2 1 0 4 1 3) 9 32768 61) (pqmul-case (pq-spec 2 3 1 0 1 0) 9 3329 62)
+           (pqmul-case (pq-spec 2 1 0 4 1 3) 9 32768 61) (pqmul-case (pq-spec 2 2 1 0 1 0) 9 3329 66)
+           (pqmul-case (pq-spec 2 2 2 1 2 1) 9 32768 67) (pqmul-case (pq-spec 2 2 0 0 2 0) 9 32769 68)
+           (pqmul-case (pq-spec 2 3 1 0 1 0) 9 3329 62)
            (pqmul-case (pq-spec 2 3 2 1 3 1) 9 4096 63) (pqmul-case (pq-spec 2 4 3 0 2 0) 9 32768 64)
            (pqmul-case (pq-spec 2 3 0 0 2 0) 9 32769 65)))))
 
@@ -162,21 +165,32 @@
 (def- kemkeys-dk-of ((k kem/KemKeys)) -> str
   (kem/kemkeys-dk k))
 
-;; ML-KEM-768 and ML-KEM-1024 expanded-key parity.
+;; ML-KEM-512, ML-KEM-768 and ML-KEM-1024 expanded-key parity.
 (def- check-kems () -> bool
   (let* ((d (gen 32 37 9))
          (z (gen 32 37 10))
          (m (gen 32 37 11))
+         (k5 (ok! (kem/mlkem512-keygen-internal d z) "kem512 keygen"))
          (k7 (ok! (kem/mlkem768-keygen-internal d z) "kem768 keygen"))
          (k1 (ok! (kem/mlkem1024-keygen-internal d z) "kem1024 keygen"))
+         (e5 (ok! (kem/mlkem512-expand-ek (kem/kemkeys-ek k5)) "kem512 expand-ek"))
          (e7 (ok! (kem/mlkem768-expand-ek (kem/kemkeys-ek k7)) "kem768 expand-ek"))
-         (e1 (ok! (kem/mlkem1024-expand-ek (kem/kemkeys-ek k1)) "kem1024 expand-ek")))
-    (check-kem "mlkem768" k7 e7 (ok! (kem/mlkem768-expand-dk (kem/kemkeys-dk k7)) "kem768 expand-dk")
-               (ok! (kem/mlkem768-encaps-internal (kem/kemkeys-ek k7) m) "kem768 encaps")
+         (e1 (ok! (kem/mlkem1024-expand-ek (kem/kemkeys-ek k1)) "kem1024 expand-ek"))
+         (d5 (ok! (kem/mlkem512-expand-dk (kem/kemkeys-dk k5)) "kem512 expand-dk"))
+         (d7 (ok! (kem/mlkem768-expand-dk (kem/kemkeys-dk k7)) "kem768 expand-dk"))
+         (c5 (ok! (kem/mlkem512-encaps-internal (kem/kemkeys-ek k5) m) "kem512 encaps"))
+         (c7 (ok! (kem/mlkem768-encaps-internal (kem/kemkeys-ek k7) m) "kem768 encaps")))
+    (check-kem "mlkem512" k5 e5 d5 c5
+               (ok! (kem/mlkem-encaps-expanded e5 m) "kem512 encaps-expanded") kem/mlkem512-decaps)
+    (check-kem "mlkem768" k7 e7 d7 c7
                (ok! (kem/mlkem-encaps-expanded e7 m) "kem768 encaps-expanded") kem/mlkem768-decaps)
     (check-kem "mlkem1024" k1 e1 (ok! (kem/mlkem1024-expand-dk (kem/kemkeys-dk k1)) "kem1024 expand-dk")
                (ok! (kem/mlkem1024-encaps-internal (kem/kemkeys-ek k1) m) "kem1024 encaps")
                (ok! (kem/mlkem-encaps-expanded e1 m) "kem1024 encaps-expanded") kem/mlkem1024-decaps)
+    (check "mlkem512 expand-ek rejects 768 ek" (err? (kem/mlkem512-expand-ek (kem/kemkeys-ek k7))))
+    (check "mlkem512 expand-dk rejects 768 dk" (err? (kem/mlkem512-expand-dk (kem/kemkeys-dk k7))))
+    (check "mlkem512 decaps-expanded rejects 768 ct" (err? (kem/mlkem-decaps-expanded d5 (kem/kemenc-ct c7))))
+    (check "mlkem768 decaps-expanded rejects 512 ct" (err? (kem/mlkem-decaps-expanded d7 (kem/kemenc-ct c5))))
     (check "mlkem768 expand-ek length" (err? (kem/mlkem768-expand-ek (kem/kemkeys-ek k1))))
     (check "mlkem1024 expand-dk length" (err? (kem/mlkem1024-expand-dk (kem/kemkeys-dk k7))))))
 
@@ -220,7 +234,36 @@
 
 ;; Pinned `i64-vec-pqmul` transcript, computed with the portable scalar routines (ALIEN_NO_HW_PQC=1).
 (def- pqmul-pin () -> str
-  "6b510e6fb890f91a59e098b1290712a81edfa000475917e64d11a2dae6233b0f")
+  "0fc754d9ab6052b972ad39d9e6819da32859fb6b25053f2e79d838d59c5beaf1")
+
+;; True when dst0[0..256) equals dst1[1..257) coefficient for coefficient.
+(def- poly-shift-eq ((v0 i64-vec) (v1 i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 256) t)
+    ((fx= (i64-vec-ref v0 i) (i64-vec-ref v1 (fx+ i 1)))
+     (poly-shift-eq v0 v1 (fx+ i 1)))
+    (t nil)))
+
+;; Check aligned (o = 0, i64-vec-pqmul) vs unaligned (o = 1, bm-scalar) exact signed parity for k = 1..4.
+(def- check-bm-case ((label str) (a i64-vec) (b i64-vec) (as i64) (k i64)) -> bool
+  (let ((d0 (ntt/basemul-acc-at (i64-vec-make 257 0) 0 a 0 as b 0 k))
+        (d1 (ntt/basemul-acc-at (i64-vec-make 257 0) 1 a 0 as b 0 k)))
+    (check label (poly-shift-eq d0 d1 0))))
+
+;; Verify public basemul-acc-at returns bit-identical signed coefficients across aligned and unaligned offsets.
+(def- check-basemul-align () -> bool
+  (let* ((a128 (put (put (i64-vec-make 512 0) 0 128) 256 128))
+         (b128 (put (put (i64-vec-make 512 0) 1 128) 257 128))
+         (ar (fill (i64-vec-make 4096 0) 0 4096 71 3329))
+         (br (fill (i64-vec-make 1024 0) 0 1024 73 3329)))
+    (check-bm-case "basemul align k=2 edge 128" a128 b128 256 2)
+    (check-bm-case "basemul align k=1 row" ar br 256 1)
+    (check-bm-case "basemul align k=2 row" ar br 256 2)
+    (check-bm-case "basemul align k=2 col" ar br 512 2)
+    (check-bm-case "basemul align k=3 row" ar br 256 3)
+    (check-bm-case "basemul align k=3 col" ar br 768 3)
+    (check-bm-case "basemul align k=4 row" ar br 256 4)
+    (check-bm-case "basemul align k=4 col" ar br 1024 4)))
 
 ;; Run every check; raises on the first failure.
 (def main () -> str
@@ -238,6 +281,7 @@
     (check-shake-x4)
     (check "NTT transcript" (equal (ntt-transcript) (ntt-pin)))
     (check "pqmul transcript" (equal (pqmul-transcript) (pqmul-pin)))
+    (check-basemul-align)
     (check-kems)
     (check-dsa 44)
     (check-dsa 65)
