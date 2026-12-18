@@ -13,6 +13,50 @@
 - **Freestanding C11 (`audio_rt.emit_c11`)**: portable `-ffreestanding -fno-builtin` C11 fallback with `vector_size(16)` SIMD and zero libc calls (`nm -u` = 0 undefined symbols).
 - **Exact Reference Oracle (`audio_rt.eval`, `audio_rt.sched`)**: pure Alien evaluator with correctly rounded IEEE-754 binary32/64 arithmetic and double-rounding-free `fma`, serving as the 0-ULP bit-exact oracle for every backend.
 
+---
+
+## Benchmarks
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-mac-dark.svg">
+  <img alt="Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6" src="assets/bench/audio-rt-mac-light.svg" width="390">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-voice-dark.svg">
+  <img alt="Alien Audio DSP Spectral and Voice Performance" src="assets/bench/audio-rt-voice-light.svg" width="390">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-phase3-dark.svg">
+  <img alt="Alien Audio DSP Neural RNNoise and Opus SIMD Performance" src="assets/bench/audio-rt-phase3-light.svg" width="390">
+</picture>
+
+- **Live Apple M4 Pro `[MAC]` & Physical Android 16/17 highlights (`bench/audio_rt/results_mac_a64.json`, 48 kHz / 128 frames, 0-ULP vs reference; 5/5 direct NEON sweep vs JUCE 8.0.6 + 20/20 bit-exact 0-ULP FNV-1a parity across Apple M4 Pro, physical Samsung Galaxy S25 `SM-S931U1` Snapdragon 8 Elite Android 17, physical Samsung Galaxy S23 `SM-S911U1` Snapdragon 8 Gen 2 Android 16, and Linux x86-64)**:
+  - `W1 biquad8`: `1.34 us` direct NEON (`1,985x` RT, `2.67x` faster than JUCE 8.0.6 `3.59 us`, beats bare C++ scalar `1.39 us` and ties `-ffast-math` `1.34 us`) and `1.28 us` freestanding C11 (`2,081x` RT, `2.81x` JUCE, beats both bare C++ scalar `1.41 us` and `-ffast-math` `1.36 us`).
+  - `W2 svf16`: `0.89 us` direct NEON (`2,994x` RT, `2.32x` faster than JUCE 8.0.6 `2.06 us`, `1.65x` faster than C++ scalar `1.47 us`, beats Clang C11 `0.92 us`) and `0.92 us` freestanding C11 (`2,893x` RT).
+  - `W5 Freeverb`: `1.41 us` direct NEON (`1,896x` RT, `1.56x` faster than JUCE 8.0.6 `2.19 us`, Mach-O `11,056 B`).
+  - `W6 comp_lim`: `3.44 us` direct NEON (`776x` RT, `1.38x` faster than JUCE 8.0.6 `4.75 us`) and `3.20 us` freestanding C11 (`833x` RT, `1.48x` JUCE).
+  - `W3 synth64`: `16.63 us` direct NEON (`160.4x` RT, beats BOTH bare `<arm_neon.h>` C++ SIMD `17.81 us` (`1.07x`) and JUCE 8.0.6 `17.38 us` (`1.05x`), `1.41x` faster than C++ scalar `23.38 us`, Mach-O `14,528 B`).
+  - Extended direct NEON on M4 Pro (6/6 Opus DSP sweep over Apple Clang `-O3` C11): `opus_silk_resamp_8k` `0.44 vs 0.83 us` (`1.89x`), `opus_silk_resamp_16k` `0.56 vs 0.94 us` (`1.68x`), `opus_silk_resamp_12k` `0.67 vs 1.00 us` (`1.49x`), `opus_pitch_xcorr` `0.93 vs 1.26 us` (`1.35x`), `opus_celt_imdct_960` `1.71 vs 2.44 us` (`1.43x`), `opus_celt_mdct_960` `2.40 vs 3.05 us` (`1.27x`), `chorus` `1.94 us` (`1,376x` RT), `binaural_hrtf` `2.03 us` (`1,313x` RT), `shimmer_delay` `3.66 vs 4.06 us` (`1.11x`), `W9_aec_16k` `5.53 us` (`3.46 us` C11), `multiband_comp3` `11.56 us`, `zdf_ladder` `16.13 vs 17.41 us` (`1.08x`), `W7_rnn_vad_48k` `20.10 us` (`8.26 us` C11), `pitch_shift` `22.25 us`, `fm4_synth` `22.94 us` (`17.87 us` C11).
+  - Physical Android 17 (`SM-S931U1`, Snapdragon 8 Elite, 16KB-page ELF64 PIE, 20/20 0-ULP matching M4 Pro & x86-64): direct NEON beats NDK Clang `-O3` C11 on 14/20 kernels including **6/6 Opus DSP (`1.45x-2.31x`: `silk_resamp_{8,12,16}k` `0.49/0.48/0.50 vs 1.09/1.11/1.14 us`, `celt_imdct_960` `1.68 vs 2.74 us`, `celt_mdct_960` `2.11 vs 3.19 us`, `pitch_xcorr` `0.80 vs 1.16 us`)**, `W1` `1.60 vs 1.76 us`, `W2` `1.07 vs 1.33 us`, `W3` `16.42 vs 30.93 us` (`1.88x`), `W5` `2.04 vs 2.69 us` (`1.32x`), `zdf_ladder` `12.12 vs 14.78 us` (`1.22x`), `fm4_synth` `18.91 vs 19.65 us` (`1.04x`), `granular` `3.55 vs 3.92 us` (`1.10x`), and `shimmer_delay` `2.52 vs 2.60 us`; plus physical Android 16 (`SM-S911U1`, Snapdragon 8 Gen 2, 20/20 0-ULP) where `W8b_neural_ns` C11 `44.24 us` beats upstream Xiph RNNoise `46.39 us`.
+- **Linux x86-64 & Wasm32 SIMD128 highlights (`bench/audio_rt/results.json`, 48 kHz / 128 frames, 7-round medians, 0-ULP vs reference)**:
+  - Direct Wasm32 SIMD128 sweeps 8/8 median comparisons across V8 (Node) and JSC (Bun) (unshared arms): `W1` `2.56 / 3.47 us` (`1.88x / 2.38x` faster than C++, `12,486 B`), `W2` `1.95 / 1.91 us` (`1.17x / 1.22x` vs SIMD128; `1.02x / 1.21x` vs scalar, `4,845 B`), `W3` `47.42 / 51.14 us` (`1.02x / 1.02x` vs SIMD128, `10,248 B`), and `W6` `4.78 / 4.74 us` (`1.35x / 1.49x` faster than bare C++ Wasm, `5,394 B`).
+  - Native x86-64 (`0-ULP`, full ABI vs strict bare C++ `-O3`): zero-clang direct 256-bit YMM `alien_x64_avx2` sweeps all 4 core native median workloads (`W1` `1.13` vs `2.24` scalar / `2.01 us` `-ffast-math`, `W2` `1.30` vs `1.65` SIMD / `1.63` scalar / `1.43 us` `-ffast-math`, `W3` `19.19` vs `33.33` SIMD / `29.03 us` `-ffast-math`, and `W6` `4.53` vs `5.24 us` scalar / `5.58 us` C11; `W6` trails `-ffast-math` `4.06 us` at `0.90x`, WIP).
+- **Spectral & Voice highlights (`bench/audio_rt/results_w45.json`, interleaved `[LINUX]` C11 vs WebRTC `1.3` `-O3` / `[ENGINE]` Node V8 `wasm32`)**:
+  - `W7 VAD 16 / 48 kHz`: `0.98 us` vs WebRTC `0.99 us` (`1.01x` faster, `10,204x` RT) and `3.43 us` vs WebRTC `4.37 us` (`1.27x` faster, `2,916x` RT); `1.49 / 7.05 us` in `15.0 / 16.0 KB` direct `wasm32`.
+  - `W8 NS 16 / 48 kHz`: `4.39 us` vs WebRTC `5.62 us` (`1.28x` faster, `2,278x` RT; `4.63 us` in `wasm32`, also faster than native WebRTC) and `8.74 us` vs WebRTC `12.91 us` (`1.48x` faster, `1,144x` RT; `17.92 us` in `51.3 KB` `wasm32`).
+  - `W10b Voice 16 / 48 kHz`: `7.17 us` vs WebRTC `9.42 us` (`1.31x` faster, `1,395x` RT; `6.98 us` in `wasm32`) and `15.95 us` vs WebRTC `25.00 us` (`1.57x` faster, `627x` RT; `24.39 us` in `wasm32`, 128-frame LCM `4.27 us` mean / `18.27 us` p99).
+  - `W4 1s Stereo Conv`: `37.54 us` Alien C11 (`71.0x` RT) and `34.47 us` in direct `wasm32` SIMD128 (`77.4x` RT); dynamic `KTable` variant runs at `37.22 / 34.33 us` in a `13.6 KB` `.wasm` (`59x` smaller) and `26.5 KB` arm64 Mach-O (`31x` smaller).
+  - `W5 Stereo Freeverb`: `1.41 us` Apple M4 Pro direct NEON (`1,896x` RT, `1.56x` faster than JUCE 8.0.6 in `results_mac_a64.json`), `3.18 us` Linux C11 (`839x` RT), and `3.24 us` in `5.6 KB` direct `wasm32` (`823x` RT).
+  - `W9 AEC 16 kHz`: `8.42 us` Alien C11 (`950.2x` RT), `8.38 us` Apple M4 Pro NEON (`955x` RT in `results_mac_a64.json`), and `14.14 us` in `35.2 KB` direct `wasm32` (`565.9x` RT), achieving `50.84 dB` far-end ERLE and `37.38 dB` double-talk SI-SDR.
+  - `W9 AEC vs WebRTC 1.3 AEC3` (speech-like head-to-head, `bench/audio_rt/bench_aec3.cc`): `9.19 us` C11 (**8.58x** faster than WebRTC AEC3 `78.85 us/10ms`) and `12.09 us` direct x86-64 AVX2 (**6.66x** faster than `80.54 us/10ms`), achieving `54.36 dB` vs `29.51 dB` speech ERLE and `16.88 dB` vs `10.23 dB` speech double-talk SI-SDR.
+  - `W7_rnn_vad` & self-contained `W10b_full` vs WebRTC 1.3 APM (`tests/audio_rt/rnn_vad_parity_test.aln`, `124`-file SHA-256 verified closure): `W7_rnn_vad` `11.26-12.14 us` vs WebRTC `29.29-31.29 us` (**2.58x-2.61x** faster, `F1 = 1.00000` across `16/24/32/48 kHz`, `40.7-46.9 us` Wasm32, `29.7 KB` `.wasm`); `W10b_full` `19.71 / 27.21 / 28.31 us` vs WebRTC `AudioProcessing` `44.92 / 56.38 / 54.01 us` (**1.91x-2.28x** faster across `16/32/48 kHz`, `99.47%-100.00%` agreement, `57.4-86.0 dB` SNR, includes `+10 ms` `SKBlock` framing latency vs APM).
+  - `W8b_neural_ns` vs pinned `xiph/rnnoise v0.1.1` (48 kHz / 480 frames = 10,000 us budget, `83.10 dB` fused / `85.37 dB` unfused parity SNR, VAD `F1 = 1.00000`, `100.1 KB` gz `.wasm`): `53.64 us` direct x86-64 AVX2/FMA (**2.96x** faster than `158.81 us` C), `42.30 us` Linux C11 (**3.75x**), `65.31 us` Node V8 Wasm32 SIMD128 (**2.43x** faster than native C), `76.05 us` Bun JSC Wasm32 (**2.09x**), `47.00 us` Apple M4 Pro direct NEON (**1.70x** faster than `80.00 us` C), `29.00 us` Apple M4 Pro C11 (**2.76x**), and `44.24 us` physical Android 16 `SM-S911U1` C11 (**1.05x** vs `46.39 us` C).
+  - Modular Synth & FX Suite (128 frames @ 48 kHz = 2,667 us budget, direct NEON M4 Pro / direct NEON Android 17 S25 / direct x86-64 AVX2 vs Clang `-O3 -march=native` C11): `shimmer_delay` `3.66 / 2.52 / 3.94 us` (x64 `1.52x` vs Clang `5.97 us`), `granular` `4.24 / 3.55 / 6.47 us` (x64 beats Clang `6.55 us`), `tape_sat` `4.65 / 4.05 / 6.27 us` (x64 `1.07x` vs Clang `6.72 us`), `wt_synth` `7.44 / 6.12 / 7.66 us` (vs `7.18 us` Clang), `zdf_ladder` `16.13 / 12.12 / 12.41 us` (x64 `1.14x` vs Clang `14.13 us`; M4 Pro `1.08x`; S25 `1.22x`), `fm4_synth` `22.94 / 18.91 / 23.89 us` (x64 8-wide YMM matches Clang AVX-512 `23.79 us`; S25 beats NDK Clang `19.65 us`).
+
+---
+
 ## Architecture and Safety Guarantees
 
 - **Zero heap allocation, zero locks, zero syscalls on the audio thread**: every kernel operates on a single caller-provided, 128-byte aligned, prefaulted slab (`slab_bytes`, `slab_align`). Verified under Linux `LD_PRELOAD` RT interposer (`ext/audio_rt/linux/adsp_rt_interpose.c`), Valgrind memcheck, trap-mode UBSan, ASan+UBSan, and TSan.
@@ -78,45 +122,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
   - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}` + `lib/audio_rt/os_media_bridge.aln` with Boehm-fenced C11 seqlock and revocation-safe 4-slot SPSC ring), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames (`examples/games/spatial_audio_demo.aln`).
 - **Web AudioWorklet (`ext/audio_rt/web/`)**: COOP/COEP `SharedArrayBuffer` and MessagePort single-grant processors (`adsp_processor.mjs`) with zero-GC dual-slot latency-compensated raised-cosine hot-swap and shared-mode SAB event mirroring, main-thread retirement controller, and `[2^23, 2^24)` generation-tagged `CaptureController` (`adsp_main.mjs`) verified with zero GC collections over `10^6` quanta under `node --trace-gc` AND live real-browser Apple WebKit (`WKWebView` AudioWorklet + hot-swap + Web Worker Opus/WAV/FLAC E2E + iOS 26.2 Simulator Mobile Safari).
 
-## Benchmarks
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-mac-dark.svg">
-  <img alt="Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6" src="assets/bench/audio-rt-mac-light.svg" width="390">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-voice-dark.svg">
-  <img alt="Alien Audio DSP Spectral and Voice Performance" src="assets/bench/audio-rt-voice-light.svg" width="390">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-phase3-dark.svg">
-  <img alt="Alien Audio DSP Neural RNNoise and Opus SIMD Performance" src="assets/bench/audio-rt-phase3-light.svg" width="390">
-</picture>
-
-- **Live Apple M4 Pro `[MAC]` & Physical Android 16/17 highlights (`bench/audio_rt/results_mac_a64.json`, 48 kHz / 128 frames, 0-ULP vs reference; 5/5 direct NEON sweep vs JUCE 8.0.6 + 20/20 bit-exact 0-ULP FNV-1a parity across Apple M4 Pro, physical Samsung Galaxy S25 `SM-S931U1` Snapdragon 8 Elite Android 17, physical Samsung Galaxy S23 `SM-S911U1` Snapdragon 8 Gen 2 Android 16, and Linux x86-64)**:
-  - `W1 biquad8`: `1.34 us` direct NEON (`1,985x` RT, `2.67x` faster than JUCE 8.0.6 `3.59 us`, beats bare C++ scalar `1.39 us` and ties `-ffast-math` `1.34 us`) and `1.28 us` freestanding C11 (`2,081x` RT, `2.81x` JUCE, beats both bare C++ scalar `1.41 us` and `-ffast-math` `1.36 us`).
-  - `W2 svf16`: `0.89 us` direct NEON (`2,994x` RT, `2.32x` faster than JUCE 8.0.6 `2.06 us`, `1.65x` faster than C++ scalar `1.47 us`, beats Clang C11 `0.92 us`) and `0.92 us` freestanding C11 (`2,893x` RT).
-  - `W5 Freeverb`: `1.41 us` direct NEON (`1,896x` RT, `1.56x` faster than JUCE 8.0.6 `2.19 us`, Mach-O `11,056 B`).
-  - `W6 comp_lim`: `3.44 us` direct NEON (`776x` RT, `1.38x` faster than JUCE 8.0.6 `4.75 us`) and `3.20 us` freestanding C11 (`833x` RT, `1.48x` JUCE).
-  - `W3 synth64`: `16.63 us` direct NEON (`160.4x` RT, beats BOTH bare `<arm_neon.h>` C++ SIMD `17.81 us` (`1.07x`) and JUCE 8.0.6 `17.38 us` (`1.05x`), `1.41x` faster than C++ scalar `23.38 us`, Mach-O `14,528 B`).
-  - Extended direct NEON on M4 Pro (6/6 Opus DSP sweep over Apple Clang `-O3` C11): `opus_silk_resamp_8k` `0.44 vs 0.83 us` (`1.89x`), `opus_silk_resamp_16k` `0.56 vs 0.94 us` (`1.68x`), `opus_silk_resamp_12k` `0.67 vs 1.00 us` (`1.49x`), `opus_pitch_xcorr` `0.93 vs 1.26 us` (`1.35x`), `opus_celt_imdct_960` `1.71 vs 2.44 us` (`1.43x`), `opus_celt_mdct_960` `2.40 vs 3.05 us` (`1.27x`), `chorus` `1.94 us` (`1,376x` RT), `binaural_hrtf` `2.03 us` (`1,313x` RT), `shimmer_delay` `3.66 vs 4.06 us` (`1.11x`), `W9_aec_16k` `5.53 us` (`3.46 us` C11), `multiband_comp3` `11.56 us`, `zdf_ladder` `16.13 vs 17.41 us` (`1.08x`), `W7_rnn_vad_48k` `20.10 us` (`8.26 us` C11), `pitch_shift` `22.25 us`, `fm4_synth` `22.94 us` (`17.87 us` C11).
-  - Physical Android 17 (`SM-S931U1`, Snapdragon 8 Elite, 16KB-page ELF64 PIE, 20/20 0-ULP matching M4 Pro & x86-64): direct NEON beats NDK Clang `-O3` C11 on 14/20 kernels including **6/6 Opus DSP (`1.45x-2.31x`: `silk_resamp_{8,12,16}k` `0.49/0.48/0.50 vs 1.09/1.11/1.14 us`, `celt_imdct_960` `1.68 vs 2.74 us`, `celt_mdct_960` `2.11 vs 3.19 us`, `pitch_xcorr` `0.80 vs 1.16 us`)**, `W1` `1.60 vs 1.76 us`, `W2` `1.07 vs 1.33 us`, `W3` `16.42 vs 30.93 us` (`1.88x`), `W5` `2.04 vs 2.69 us` (`1.32x`), `zdf_ladder` `12.12 vs 14.78 us` (`1.22x`), `fm4_synth` `18.91 vs 19.65 us` (`1.04x`), `granular` `3.55 vs 3.92 us` (`1.10x`), and `shimmer_delay` `2.52 vs 2.60 us`; plus physical Android 16 (`SM-S911U1`, Snapdragon 8 Gen 2, 20/20 0-ULP) where `W8b_neural_ns` C11 `44.24 us` beats upstream Xiph RNNoise `46.39 us`.
-- **Linux x86-64 & Wasm32 SIMD128 highlights (`bench/audio_rt/results.json`, 48 kHz / 128 frames, 7-round medians, 0-ULP vs reference)**:
-  - Direct Wasm32 SIMD128 sweeps 8/8 median comparisons across V8 (Node) and JSC (Bun) (unshared arms): `W1` `2.56 / 3.47 us` (`1.88x / 2.38x` faster than C++, `12,486 B`), `W2` `1.95 / 1.91 us` (`1.17x / 1.22x` vs SIMD128; `1.02x / 1.21x` vs scalar, `4,845 B`), `W3` `47.42 / 51.14 us` (`1.02x / 1.02x` vs SIMD128, `10,248 B`), and `W6` `4.78 / 4.74 us` (`1.35x / 1.49x` faster than bare C++ Wasm, `5,394 B`).
-  - Native x86-64 (`0-ULP`, full ABI vs strict bare C++ `-O3`): zero-clang direct 256-bit YMM `alien_x64_avx2` sweeps all 4 core native median workloads (`W1` `1.13` vs `2.24` scalar / `2.01 us` `-ffast-math`, `W2` `1.30` vs `1.65` SIMD / `1.63` scalar / `1.43 us` `-ffast-math`, `W3` `19.19` vs `33.33` SIMD / `29.03 us` `-ffast-math`, and `W6` `4.53` vs `5.24 us` scalar / `5.58 us` C11; `W6` trails `-ffast-math` `4.06 us` at `0.90x`, WIP).
-- **Spectral & Voice highlights (`bench/audio_rt/results_w45.json`, interleaved `[LINUX]` C11 vs WebRTC `1.3` `-O3` / `[ENGINE]` Node V8 `wasm32`)**:
-  - `W7 VAD 16 / 48 kHz`: `0.98 us` vs WebRTC `0.99 us` (`1.01x` faster, `10,204x` RT) and `3.43 us` vs WebRTC `4.37 us` (`1.27x` faster, `2,916x` RT); `1.49 / 7.05 us` in `15.0 / 16.0 KB` direct `wasm32`.
-  - `W8 NS 16 / 48 kHz`: `4.39 us` vs WebRTC `5.62 us` (`1.28x` faster, `2,278x` RT; `4.63 us` in `wasm32`, also faster than native WebRTC) and `8.74 us` vs WebRTC `12.91 us` (`1.48x` faster, `1,144x` RT; `17.92 us` in `51.3 KB` `wasm32`).
-  - `W10b Voice 16 / 48 kHz`: `7.17 us` vs WebRTC `9.42 us` (`1.31x` faster, `1,395x` RT; `6.98 us` in `wasm32`) and `15.95 us` vs WebRTC `25.00 us` (`1.57x` faster, `627x` RT; `24.39 us` in `wasm32`, 128-frame LCM `4.27 us` mean / `18.27 us` p99).
-  - `W4 1s Stereo Conv`: `37.54 us` Alien C11 (`71.0x` RT) and `34.47 us` in direct `wasm32` SIMD128 (`77.4x` RT); dynamic `KTable` variant runs at `37.22 / 34.33 us` in a `13.6 KB` `.wasm` (`59x` smaller) and `26.5 KB` arm64 Mach-O (`31x` smaller).
-  - `W5 Stereo Freeverb`: `1.41 us` Apple M4 Pro direct NEON (`1,896x` RT, `1.56x` faster than JUCE 8.0.6 in `results_mac_a64.json`), `3.18 us` Linux C11 (`839x` RT), and `3.24 us` in `5.6 KB` direct `wasm32` (`823x` RT).
-  - `W9 AEC 16 kHz`: `8.42 us` Alien C11 (`950.2x` RT), `8.38 us` Apple M4 Pro NEON (`955x` RT in `results_mac_a64.json`), and `14.14 us` in `35.2 KB` direct `wasm32` (`565.9x` RT), achieving `50.84 dB` far-end ERLE and `37.38 dB` double-talk SI-SDR.
-  - `W9 AEC vs WebRTC 1.3 AEC3` (speech-like head-to-head, `bench/audio_rt/bench_aec3.cc`): `9.19 us` C11 (**8.58x** faster than WebRTC AEC3 `78.85 us/10ms`) and `12.09 us` direct x86-64 AVX2 (**6.66x** faster than `80.54 us/10ms`), achieving `54.36 dB` vs `29.51 dB` speech ERLE and `16.88 dB` vs `10.23 dB` speech double-talk SI-SDR.
-  - `W7_rnn_vad` & self-contained `W10b_full` vs WebRTC 1.3 APM (`tests/audio_rt/rnn_vad_parity_test.aln`, `124`-file SHA-256 verified closure): `W7_rnn_vad` `11.26-12.14 us` vs WebRTC `29.29-31.29 us` (**2.58x-2.61x** faster, `F1 = 1.00000` across `16/24/32/48 kHz`, `40.7-46.9 us` Wasm32, `29.7 KB` `.wasm`); `W10b_full` `19.71 / 27.21 / 28.31 us` vs WebRTC `AudioProcessing` `44.92 / 56.38 / 54.01 us` (**1.91x-2.28x** faster across `16/32/48 kHz`, `99.47%-100.00%` agreement, `57.4-86.0 dB` SNR, includes `+10 ms` `SKBlock` framing latency vs APM).
-  - `W8b_neural_ns` vs pinned `xiph/rnnoise v0.1.1` (48 kHz / 480 frames = 10,000 us budget, `83.10 dB` fused / `85.37 dB` unfused parity SNR, VAD `F1 = 1.00000`, `100.1 KB` gz `.wasm`): `53.64 us` direct x86-64 AVX2/FMA (**2.96x** faster than `158.81 us` C), `42.30 us` Linux C11 (**3.75x**), `65.31 us` Node V8 Wasm32 SIMD128 (**2.43x** faster than native C), `76.05 us` Bun JSC Wasm32 (**2.09x**), `47.00 us` Apple M4 Pro direct NEON (**1.70x** faster than `80.00 us` C), `29.00 us` Apple M4 Pro C11 (**2.76x**), and `44.24 us` physical Android 16 `SM-S911U1` C11 (**1.05x** vs `46.39 us` C).
-  - Modular Synth & FX Suite (128 frames @ 48 kHz = 2,667 us budget, direct NEON M4 Pro / direct NEON Android 17 S25 / direct x86-64 AVX2 vs Clang `-O3 -march=native` C11): `shimmer_delay` `3.66 / 2.52 / 3.94 us` (x64 `1.52x` vs Clang `5.97 us`), `granular` `4.24 / 3.55 / 6.47 us` (x64 beats Clang `6.55 us`), `tape_sat` `4.65 / 4.05 / 6.27 us` (x64 `1.07x` vs Clang `6.72 us`), `wt_synth` `7.44 / 6.12 / 7.66 us` (vs `7.18 us` Clang), `zdf_ladder` `16.13 / 12.12 / 12.41 us` (x64 `1.14x` vs Clang `14.13 us`; M4 Pro `1.08x`; S25 `1.22x`), `fm4_synth` `22.94 / 18.91 / 23.89 us` (x64 8-wide YMM matches Clang AVX-512 `23.79 us`; S25 beats NDK Clang `19.65 us`).
+---
 
 ## Running Tests and Verification
 
