@@ -19,7 +19,7 @@
          (tc (put tc 200 0))
          (tc (put tc 208 0))
          (tc (put tc 216 0))
-         (tc (put tc 496 1023))
+         (tc (put tc 496 2047))
          (tc (put tc 65496 0))
          (tc (put tc -1 268500992))
          (tc (put tc -2 536870912)))

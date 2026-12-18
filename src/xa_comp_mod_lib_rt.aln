@@ -959,6 +959,7 @@
          (extras (cons (xa-lrt-a64-attach-sym td)
                    (cons (xa-lrt-x64-enter-sym td)
                      '("rt_lib_run_mod_init_on_tc"
+                       "rt_lib_abi_v1_otel_off" "rt_lib_abi_v1_otel_on"
                        "rt_catch_barrier" "rt_tail_guard" "rt_tail_guard_chk"
                        "rt_try_catch" "rt_bad_ret" "rt_x64_wr_slow" "rt_thr_pthread_start"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
@@ -980,12 +981,16 @@
   '((50) (0 "xa_lib_mod_desc") (46 0) (47 "xa_mut_globals_start") (47 "xa_mut_globals_end")
     (47 "xa_const_globals_start") (47 "xa_const_globals_end") (47 "xa_init_program") (46 0) (46 0) (46 0) (46 0)))
 
+;; Return the shared-runtime OTel ABI link-guard symbol name (`rt_lib_abi_v1_otel_on` or `rt_lib_abi_v1_otel_off`).
+(def xa-lrt-otel-abi-sym (otel-p)
+  (if otel-p "rt_lib_abi_v1_otel_on" "rt_lib_abi_v1_otel_off"))
+
 ;; Emit x86-64 `--lib-shared-rt` per-module lifecycle exports + 2-insn platform+TC ABI-tagged `rt_lib_enter` thunk.
-(def- xa-lrt-x64-shared-mod-entry (lib-pfx eb-p tgt-desc)
+(def- xa-lrt-x64-shared-mod-entry (lib-pfx eb-p tgt-desc otel-sym)
   (let ((pfx (if (stringp lib-pfx) lib-pfx "")) (enter-sym (xa-lrt-x64-enter-sym tgt-desc)))
     (xa-append-fast (if eb-p (xa-be-x64-emit-eb-lifecycle-wrappers pfx) nil) (list
         (list 0 (cat pfx "alien_abi_version")) (list 4 0 1) (list 21) (list 0 (cat pfx "alien_lib_init"))
-        (list 15 7 "xa_lib_mod_desc") (list 7 "rt_lib_shared_init_mod")
+        (list 15 11 otel-sym) (list 15 7 "xa_lib_mod_desc") (list 7 "rt_lib_shared_init_mod")
         (list 0 (cat pfx "alien_lib_thread_detach")) (list 7 "rt_lib_thread_detach")
         (list 0 (cat pfx "alien_lib_thread_trim")) (list 7 "rt_lib_thread_trim")
         (list 0 (cat pfx "alien_lib_shutdown")) (list 7 "rt_lib_shared_shutdown")
@@ -1050,30 +1055,44 @@
   (and (pairp f) (if a64-p (eq (car f) 'lbl) (fx= (car f) 0)) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0) (let ((nm (nth 1 f)))
          (or (not (fx= (char-code-at nm 0) 46)) (and (fx>= (len nm) 13) (equal (sub nm 0 13) ".Ltramp_slow_"))))))
 
-;; Flush one structured trampoline slice `cur-rev` into `acc`, prepending `__xa_exp_eh_<idx>` when it enters the shared runtime.
-(def- xa-lrt-mark-tramp-flush (cur-rev a64-p idx acc)
-  (if (null cur-rev) (cons acc idx) (let ((sl (reverse cur-rev))) (if (xa-lrt-tramp-slice-calls-enter-p sl a64-p)
+;; Return t when trampoline slice label `f` is a top-level non-dot export entry (including fast leaf exports).
+(def- xa-lrt-tramp-export-entry-p (f a64-p)
+  (and (pairp f) (if a64-p (eq (car f) 'lbl) (fx= (car f) 0)) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+       (not (fx= (char-code-at (nth 1 f) 0) 46))))
+
+;; Flush one structured trampoline slice `cur-rev` into `acc`, prepending a live OTel ABI relocation on every export entry
+;; and a zero-byte local `__xa_exp_eh_<idx>` marker when it enters the shared runtime.
+(def- xa-lrt-mark-tramp-flush (cur-rev a64-p otel-sym idx acc)
+  (if (null cur-rev) (cons acc idx)
+    (let* ((sl (reverse cur-rev))
+           (pin (if (and (stringp otel-sym) (xa-lrt-tramp-export-entry-p (car sl) a64-p))
+                  (if a64-p (list 'adr-lbl 16 otel-sym) (list 15 11 otel-sym))
+                  nil))
+           (tl1 (if (null pin) (cdr sl) (cons pin (cdr sl)))))
+      (if (xa-lrt-tramp-slice-calls-enter-p sl a64-p)
         (let ((mk (if a64-p (list 'lbl (cat "__xa_exp_eh_" (str idx))) (list 0 (cat "__xa_exp_eh_" (str idx))))))
-          (cons (xa-rev-prepend (cons (car sl) (cons mk (cdr sl))) acc) (fx+ idx 1))) (cons (xa-rev-prepend sl acc) idx)))))
+          (cons (xa-rev-prepend (cons (car sl) (cons mk tl1)) acc) (fx+ idx 1)))
+        (cons (xa-rev-prepend (cons (car sl) tl1) acc) idx)))))
 
 ;; Loop driver for `xa-lrt-mark-tramp-ir`.
-(def- xa-lrt-mark-tramp-loop (xs a64-p cur-rev idx acc)
-  (if (null xs) (let ((r (xa-lrt-mark-tramp-flush cur-rev a64-p idx acc))) (cons (reverse (car r)) (cdr r))) (let ((f (car xs)))
-      (if (xa-lrt-tramp-boundary-p f a64-p) (let ((r (xa-lrt-mark-tramp-flush cur-rev a64-p idx acc)))
-          (xa-lrt-mark-tramp-loop (cdr xs) a64-p (list f) (cdr r) (car r)))
-        (xa-lrt-mark-tramp-loop (cdr xs) a64-p (cons f cur-rev) idx acc)))))
+(def- xa-lrt-mark-tramp-loop (xs a64-p otel-sym cur-rev idx acc)
+  (if (null xs) (let ((r (xa-lrt-mark-tramp-flush cur-rev a64-p otel-sym idx acc))) (cons (reverse (car r)) (cdr r))) (let ((f (car xs)))
+      (if (xa-lrt-tramp-boundary-p f a64-p) (let ((r (xa-lrt-mark-tramp-flush cur-rev a64-p otel-sym idx acc)))
+          (xa-lrt-mark-tramp-loop (cdr xs) a64-p otel-sym (list f) (cdr r) (car r)))
+        (xa-lrt-mark-tramp-loop (cdr xs) a64-p otel-sym (cons f cur-rev) idx acc)))))
 
-;; Mark every shared-rt export trampoline in structured `exp-ir` with a zero-byte local `__xa_exp_eh_<n>` symbol.
-(def- xa-lrt-mark-tramp-ir (exp-ir a64-p)
-  (xa-lrt-mark-tramp-loop exp-ir a64-p nil 0 nil))
+;; Mark every shared-rt export trampoline in structured `exp-ir` with a live OTel ABI relocation and `__xa_exp_eh_<n>` marker.
+(def- xa-lrt-mark-tramp-ir (exp-ir a64-p otel-sym)
+  (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil 0 nil))
 
 ;; Emit an x86-64 `--lib-shared-rt` module `.o` (ZERO `rt_*` definitions; all `rt_*` references remain undefined).
 (def- xa-lrt-emit-x64-shared-mod (cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p) (!fs-ro !try)
   (if (pairp cbs) (error "Target error: --lib-shared-rt does not yet support ffi-callback")
     (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
+         (otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
          (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn tc-r15-p)) (modf (car ipr))
-         (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil)) (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc))
-         (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil)) (code-all (xa-obj-flatten-irs-rev
+         (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil)) (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
+         (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil otel-sym)) (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
          (ncode0 (xa-norm-insts code-all)) (code-def0 (xa-obj-x64-collect-defs ncode0 (map)))
          (ncode (xa-lrt-x64-fix-ext-jcc ncode0 code-def0 (map) nil nil)) (code-refs (xa-obj-x64-collect-ref-lbls ncode (map)))
@@ -1105,10 +1124,10 @@
         (cons (list 'b (cat "rt_lib_ext_bytes_" s)) (cons (list 'lbl (cat pfx "alien_ext_bytes_" s)) acc))))))
 
 ;; Emit AArch64 `--lib-shared-rt` per-module lifecycle exports + 2-insn `rt_lib_attach_tc` thunk delegating atomically to platform-tagged `rt_lib_shared_attach_tc_<os>(desc)`.
-(def- xa-lrt-a64-shared-mod-entry (lib-pfx eb-p tgt-desc)
+(def- xa-lrt-a64-shared-mod-entry (lib-pfx eb-p tgt-desc otel-sym)
   (let ((pfx (if (stringp lib-pfx) lib-pfx "")) (attach-sym (xa-lrt-a64-attach-sym tgt-desc))) (xa-append-fast (list
         (list 'lbl (cat pfx "alien_abi_version")) '(movz 0 1 0) '(ret)
-        (list 'lbl (cat pfx "alien_lib_init")) '(adr-lbl 0 "xa_lib_mod_desc") '(b "rt_lib_shared_init_mod")
+        (list 'lbl (cat pfx "alien_lib_init")) (list 'adr-lbl 16 otel-sym) '(adr-lbl 0 "xa_lib_mod_desc") '(b "rt_lib_shared_init_mod")
         (list 'lbl (cat pfx "alien_lib_thread_detach")) '(b "rt_lib_thread_detach")
         (list 'lbl (cat pfx "alien_lib_thread_trim")) '(b "rt_lib_thread_trim")
         (list 'lbl (cat pfx "alien_lib_shutdown")) '(b "rt_lib_shared_shutdown")
@@ -1155,9 +1174,10 @@
 ;; and top-level init runs before `rt_lib_freeze_mod_range` (so lazy `xa_qs_cells` could retain un-frozen init-TC BigInts).
 (def- xa-lrt-build-a64-shared-mod-ir (cmod0 lmod1 top-fn fn-lbl-map lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p)
   (if (pairp cbs) (error "Target error: --lib-shared-rt does not yet support ffi-callback")
-    (let* ((ipr (xa-be-a64-init-program-ir-as "xa_init_program" t cmod2 top-fn fn-lbl-map)) (modf (car ipr))
-         (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) t nil)) (entry-ir (xa-lrt-a64-shared-mod-entry lib-pfx eb-p tgt-desc))
-         (exp-mk (xa-lrt-mark-tramp-ir exp-ir t)) (code-all0 (xa-obj-flatten-irs-rev
+    (let* ((otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
+         (ipr (xa-be-a64-init-program-ir-as "xa_init_program" t cmod2 top-fn fn-lbl-map)) (modf (car ipr))
+         (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) t nil)) (entry-ir (xa-lrt-a64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
+         (exp-mk (xa-lrt-mark-tramp-ir exp-ir t otel-sym)) (code-all0 (xa-obj-flatten-irs-rev
                       (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
          (code-all (xa-lrt-a64-fix-ext-br code-all0 (xa-obj-a64-label-set code-all0 (map)) (map) nil nil))
          (code-refs (xa-obj-a64-collect-ref-lbls code-all (map))) (udata0 (xa-be-a64-x86data-to-a64-loop
@@ -1254,17 +1274,27 @@
             (error (cat "--rt-from: unknown builtin closure symbol " s)))
         (xa-lrt-bclo-keys-from-syms (cdr syms) bclo-tbl acc)))))
 
-;; Fail closed if x86-64 `--rt-from` objects require a mismatched platform or TC ABI (Linux `%gs` vs Linux `r15` vs Android `r15`).
-(def- xa-lrt-check-x64-abi-match (syms td)
-  (xa-lrt-check-x64-abi-loop syms (xa-lrt-x64-enter-sym td)))
+;; Fail closed if `--rt-from` objects require the opposite `rt_lib_abi_v1_otel_{on,off}` link-guard symbol.
+(def- xa-lrt-check-otel-abi-loop (syms want)
+  (if (null syms) t
+    (let ((s (car syms)))
+      (if (and (stringp s) (string-eq-at s 0 "rt_lib_abi_v1_otel_") (not (equal s want)))
+        (error (cat "--emit-lib-rt: OTel ABI mismatch (object requires " s ", target emits " want ")"))
+        (xa-lrt-check-otel-abi-loop (cdr syms) want)))))
+
+;; Fail closed if x86-64 `--rt-from` objects require a mismatched platform, TC, or OTel ABI.
+(def- xa-lrt-check-x64-abi-match (syms td otel-sym)
+  (let ((_o (xa-lrt-check-otel-abi-loop syms otel-sym)))
+    (xa-lrt-check-x64-abi-loop syms (xa-lrt-x64-enter-sym td))))
 (def- xa-lrt-check-x64-abi-loop (syms want)
   (if (null syms) t (let ((s (car syms))) (if (and (stringp s) (string-eq-at s 0 "rt_lib_shared_enter_") (not (equal s want)))
         (error (cat "--emit-lib-rt: ABI mismatch (object requires " s ", target emits " want ")"))
         (xa-lrt-check-x64-abi-loop (cdr syms) want)))))
 
-;; Fail closed if AArch64 `--rt-from` objects require a mismatched platform runtime ABI (e.g. Linux vs Android vs Apple).
-(def- xa-lrt-check-a64-abi-match (syms td)
-  (let ((want (xa-lrt-a64-attach-sym td))) (xa-lrt-check-a64-abi-loop syms want)))
+;; Fail closed if AArch64 `--rt-from` objects require a mismatched platform or OTel runtime ABI.
+(def- xa-lrt-check-a64-abi-match (syms td otel-sym)
+  (let ((_o (xa-lrt-check-otel-abi-loop syms otel-sym))
+        (want (xa-lrt-a64-attach-sym td))) (xa-lrt-check-a64-abi-loop syms want)))
 (def- xa-lrt-check-a64-abi-loop (syms want)
   (if (null syms) t (let ((s (car syms))) (if (and (stringp s) (string-eq-at s 0 "rt_lib_shared_attach_tc_") (not (equal s want)))
         (error (cat "--emit-lib-rt: AArch64 platform ABI mismatch (object requires " s ", target emits " want ")"))
@@ -1278,14 +1308,15 @@
     (t
      (error (cat "--emit-lib-rt: unresolved --rt-from runtime symbol: " (car syms))))))
 
-;; Collect all non-JIT, non-ACR, non-CLI runtime routine names for full reusable `--emit-lib-rt` (when `--rt-from` omitted).
-(def- xa-lrt-full-lib-rt-roots (forms acc)
+;; Collect all non-JIT, non-ACR, non-CLI runtime routine names for full reusable `--emit-lib-rt` (excluding the opposite OTel ABI marker).
+(def- xa-lrt-full-lib-rt-roots (forms drop-otel acc)
   (if (null forms) (reverse acc) (let* ((f (car forms)) (hd (if (pairp f) (xa-air-rt-kw-str (car f)) ""))
            (nm (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil))) (if (and (equal hd "routine") (stringp nm)
+               (not (equal nm drop-otel))
                (not (string-eq-at nm 0 "rt_acr_")) (not (string-eq-at nm 0 "rt_cli_")) (not (string-eq-at nm 0 "rt_w2s_jit_"))
                (not (string-eq-at nm 0 "rt_w1s_helper_")) (not (equal nm "rt_sandbox_worker_main"))
-               (not (equal nm "rt_b_xa_jit_call"))) (xa-lrt-full-lib-rt-roots (cdr forms) (cons nm acc))
-        (xa-lrt-full-lib-rt-roots (cdr forms) acc)))))
+               (not (equal nm "rt_b_xa_jit_call"))) (xa-lrt-full-lib-rt-roots (cdr forms) drop-otel (cons nm acc))
+        (xa-lrt-full-lib-rt-roots (cdr forms) drop-otel acc)))))
 
 ;; Collect all defined non-dot `rt_*` symbols in `def-m` as hidden global entries `(hidden . name)`.
 (def- xa-lrt-hidden-rt-globals (ks want-m all-p acc)
@@ -1294,26 +1325,19 @@
         (xa-lrt-hidden-rt-globals (cdr ks) want-m all-p acc)))))
 
 ;; Emit x86-64 shared runtime object `alien_rt.o` for `--emit-lib-rt` (shaken to `--rt-from` or full compact-lib).
-(def- xa-lrt-emit-lib-rt-x64 (td rt-from-paths) (!fs-ro !try)
-  (let* ((tc-r15-p (xa-tgt-tc-r15-p td))
-         (android-p (xa-tgt-android-p td))
-         (ra-tgt (xa-air-ra-target-for-x64-td td))
-         (bclo-tbl (xa-air-rt-bclo-table))
-         (has-from (pairp rt-from-paths))
+(def- xa-lrt-emit-lib-rt-x64 (td rt-from-paths) (!io !fs-ro !try)
+  (let* ((tc-r15-p (xa-tgt-tc-r15-p td)) (android-p (xa-tgt-android-p td)) (ra-tgt (xa-air-ra-target-for-x64-td td))
+         (otel-p (xa-cli-otel-p)) (otel-sym (xa-lrt-otel-abi-sym otel-p)) (drop-otel (xa-lrt-otel-abi-sym (not otel-p)))
+         (bclo-tbl (xa-air-rt-bclo-table)) (has-from (pairp rt-from-paths))
          (req-syms (if has-from (xa-lrt-scan-undef-rt-syms rt-from-paths td (map) nil) nil))
-         (_abi-chk (if has-from (xa-lrt-check-x64-abi-match req-syms td) t))
-         (u-refs0 (if has-from req-syms (xa-lrt-full-lib-rt-roots (xa-air-rt-full-merged-forms-for-lazy td) nil)))
+         (_abi-chk (if has-from (xa-lrt-check-x64-abi-match req-syms td otel-sym) t))
+         (u-refs0 (if has-from req-syms (xa-lrt-full-lib-rt-roots (xa-air-rt-full-merged-forms-for-lazy td) drop-otel nil)))
          (bclo-refs0 (if has-from (xa-lrt-bclo-keys-from-syms req-syms bclo-tbl nil) (map-keys bclo-tbl)))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (core-roots (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots)))
-         (extra-roots (xa-append-fast req-syms core-roots))
-         (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil))
-         (link-mode (cons 'compact-lib obj-alts))
-         (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t))
-         (rt-pr (xa-air-rt-shaken-mod-from-refs-mode td u-refs0 extra-roots nil link-mode))
-         (rt-mod (car rt-pr))
-         (rt-lbl-map (cdr rt-pr))
-         (rt-fns (xa-air-mod-funcs rt-mod))
+         (core-roots (cons otel-sym (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots)))) (extra-roots (xa-append-fast req-syms core-roots))
+         (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil)) (link-mode (cons 'compact-lib obj-alts))
+         (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t)) (rt-pr (xa-air-rt-shaken-mod-from-refs-mode td u-refs0 extra-roots nil link-mode))
+         (rt-mod (car rt-pr)) (rt-lbl-map (cdr rt-pr)) (rt-fns (xa-air-mod-funcs rt-mod))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0)))
          (rt-dm (xa-air-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
          (cmod1 (xa-air-preintern-data-loop (xa-air-mod-data rt-mod) cmod0))
@@ -1356,14 +1380,15 @@
       xa-dwarf-obj-add-eh-only)))
 
 ;; Emit AArch64 shared runtime object `alien_rt.o` for `--emit-lib-rt` (ELF64 Android/Linux or Apple Mach-O64).
-(def- xa-lrt-emit-lib-rt-a64 (td minos sdk rt-from-paths) (!fs-ro !try)
+(def- xa-lrt-emit-lib-rt-a64 (td minos sdk rt-from-paths) (!io !fs-ro !try)
   (let* ((apple-p (xa-tgt-apple-p td)) (ra-tgt (xa-air-ra-target-a64)) (bclo-tbl (xa-air-rt-bclo-table))
+         (otel-p (xa-cli-otel-p)) (otel-sym (xa-lrt-otel-abi-sym otel-p)) (drop-otel (xa-lrt-otel-abi-sym (not otel-p)))
          (has-from (pairp rt-from-paths)) (req-syms (if has-from (xa-lrt-scan-undef-rt-syms rt-from-paths td (map) nil) nil))
-         (_abi-chk (if has-from (xa-lrt-check-a64-abi-match req-syms td) t))
-         (u-refs0 (if has-from req-syms (xa-lrt-full-lib-rt-roots (xa-air-rt-full-merged-forms-for-lazy td) nil)))
+         (_abi-chk (if has-from (xa-lrt-check-a64-abi-match req-syms td otel-sym) t))
+         (u-refs0 (if has-from req-syms (xa-lrt-full-lib-rt-roots (xa-air-rt-full-merged-forms-for-lazy td) drop-otel nil)))
          (bclo-refs0 (if has-from (xa-lrt-bclo-keys-from-syms req-syms bclo-tbl nil) (map-keys bclo-tbl)))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (core-roots (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots))) (extra-roots (xa-append-fast req-syms core-roots))
+         (core-roots (cons otel-sym (xa-append-fast bclo-flbls (xa-lrt-shared-rt-core-roots)))) (extra-roots (xa-append-fast req-syms core-roots))
          (obj-alts (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots t t t t nil)) (link-mode (cons 'compact-lib obj-alts))
          (cmod0 (xa-cmod-upd (xa-cmod-new) :pure t)) (raw (xa-air-rt-shaken-raw-from-refs-opts td u-refs0 extra-roots link-mode nil))
          (rt-mod-data (nth 0 raw)) (rt-rforms0 (nth 1 raw)) (rt-sigs (nth 2 raw)) (rt-lbl-map (nth 3 raw))

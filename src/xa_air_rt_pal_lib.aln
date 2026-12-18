@@ -1910,9 +1910,11 @@
           ($x48 (sym-addr "rt_lib_init_state") 0 0)
           (call-void "rt_lib_lock_release") (ret 0))))))
 
-;; Shared-runtime GC root scanners & init-TC perm freezer (zero-cost no-op in static executables).
+;; Shared-runtime GC root scanners, OTel ABI link guards & init-TC perm freezer (zero-cost no-op in static executables).
 (def- xa-air-rt-pal-lib-shared-gc ()
   '(
+    (routine "rt_lib_abi_v1_otel_off" () -> () (attrs noguard no-tc) (impl (static (ret)) (portable (ret))))
+    (routine "rt_lib_abi_v1_otel_on" () -> () (attrs noguard no-tc) (impl (static (ret)) (portable (ret))))
     (routine "rt_w1s_gc_scan_mod_list_minor" ((tc i64) (ns i64) (nsz i64) (to_slot i64)) -> ()
       (attrs noguard)
       (impl (static (ret))

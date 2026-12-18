@@ -1803,7 +1803,7 @@
 (def xao-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw") (equal low "fs")
       (equal low "net") (equal low "exec") (equal low "actors") (equal low "jit")
-      (equal low "try") (equal low "dyn")))
+      (equal low "try") (equal low "dyn") (equal low "ffi") (equal low "trace")))
 
 ;; Validate a single capability symbol such as !io, !fs-ro, or !dyn.
 (def xao-valid-cap-sym-p (sym) -> bool

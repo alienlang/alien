@@ -1813,6 +1813,36 @@
             (xa-cat4 "Illegal unique fact on non-allocating op " opstr " value " (str nm))))
         (xa-air-v-check-unique-nonalloc-dsts (cdr dsts) opstr valtbl fn-name blk-name src errs)))))
 
+;; True when runtime callee `cname` is one of the 10 OTel LIFO scope-transition routines (forbidden in `tailcall.rt`).
+(def xa-air-v-otel-scope-rt-p (cname)
+  (and (stringp cname)
+       (xa-air-v-tok-in-p cname
+         "|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|")))
+
+;; True when runtime callee `cname` is one of the 3 OTel op-token-bound provider routines requiring a live top `SYNC_OP` slot.
+(def xa-air-v-otel-op-rt-p (cname)
+  (and (stringp cname)
+       (xa-air-v-tok-in-p cname "|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|")))
+
+;; True when runtime callee `cname` participates in the CFG OTel LIFO scope-token verifier (`feat-otel-scope` bit 7 = 128).
+(def xa-air-v-otel-cfg-rt-p (cname)
+  (or (xa-air-v-otel-scope-rt-p cname) (xa-air-v-otel-op-rt-p cname)))
+
+;; Trusted compiler-owned capability requirement for `call.rt`/`tailcall.rt` targets (`0` for non-OTel, bitmask for
+;; user-callable OTel leaves, or `'priv-only` for internal/unknown `rt_otel_*` leaves forbidden in unprivileged user AIR).
+(def xa-air-rt-required-cap (cname)
+  (if (or (not (stringp cname)) (fx< (len cname) 8) (not (equal (sub cname 0 8) "rt_otel_")))
+    0
+    (cond
+      ((xa-air-v-tok-in-p cname
+         "|rt_otel_trace_event|rt_otel_trace_attr|rt_otel_trace_link|rt_otel_set_status|rt_otel_ctx_get|rt_otel_ctx_ts|rt_otel_ctx_bag|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|")
+       1024)
+      ((xa-air-v-tok-in-p cname
+         "|rt_otel_claim_drain_cap|rt_otel_release_drain_cap|rt_otel_set_sampler_cfg|rt_otel_ring_drain|rt_otel_provider_activate|rt_otel_provider_begin_shutdown|rt_otel_provider_finish_shutdown|rt_otel_flush_fence_begin|rt_otel_flush_fence_check|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|rt_otel_stats_snapshot|rt_otel_refresh_clock_offset|rt_otel_seed_prng|rt_otel_allow_degraded_prng|rt_otel_incarnation_status|")
+       1025)
+      ((equal cname "rt_otel_after_fork") 1041)
+      (t 'priv-only))))
+
 ;; Walks a block's instructions checking op validity, arity, prefix pinning, unique, TC, offsets, atomics, and typing.
 (def- xa-air-v-check-insts-struct (insts i n b seen-non-refine blocks blkidx valtbl data-map fn-map seen-defs fmask fn-name blk-name priv-p errs)
   (if (fx>= i n)
@@ -1869,7 +1899,8 @@
            (b8 (if (xa-air-v-consuming-op-p opstr flags attrs) 8 0))
            (unique-fact-p (xa-air-v-has-fact-p facts "unique"))
            (b16 (if unique-fact-p 16 0))
-           (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) (fxor b16 (fxor b32 b64))))))
+           (b128 (if (and (equal opstr "call.rt") (xa-air-v-otel-cfg-rt-p (xa-air-v-callee-name args))) 128 0))
+           (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) (fxor b16 (fxor b32 (fxor b64 b128)))))))
            (e4a (if (null facts) e3
                   (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3)))
            (e4 (if (null (xa-air-v-get-attr attrs "ret-guard"))
@@ -2020,6 +2051,9 @@
          (cname (xa-air-v-callee-name args))
          (callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
     (cond
+      ((and (equal opstr "tailcall.rt") (xa-air-v-otel-scope-rt-p cname))
+       (xa-air-v-push-err ea fn-name blk-name src
+         (cat "tailcall.rt is forbidden for OTel scope-transition routine: " cname)))
       ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
        (if (null callee)
          ea
@@ -2278,12 +2312,14 @@
            (ext (if (and (equal opstr "h.clo.new") (not (xa-air-v-dyn-thunk-p cn))) (xa-air-v-clo-ext cn fn-map) nil)))
       (if (and (null dep) (xa-air-v-call-op-p opstr) (stringp cn))
         'unk
-        (cons (fxor (fxor (car acc) (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0))
-                    (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
-                          (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))
-                                   (or (null pa) (null (cdr pa))))
-                            256 0)))
-              (if (null dep) (cdr acc) (cons dep (cdr acc))))))))
+        (let* ((rt-rc (if (or (equal opstr "call.rt") (equal opstr "tailcall.rt")) (xa-air-rt-required-cap cn) 0))
+               (rt-m (if (eq rt-rc 'priv-only) (xa-cap-all-mask) (if (numberp rt-rc) rt-rc 0))))
+          (cons (fxor (fxor (car acc) (fxor rt-m (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0)))
+                      (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
+                            (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))
+                                     (or (null pa) (null (cdr pa))))
+                              256 0)))
+                (if (null dep) (cdr acc) (cons dep (cdr acc)))))))))
 
 ;; `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
 (def- xa-air-v-eff-insts (insts i n fn-map acc)
@@ -2376,11 +2412,20 @@
                           fn-name blk-name src (xa-cat3 opstr " " cname) e1))))
              (cons u2 e2)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
-       (let* ((call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
+       (let* ((cname (xa-air-v-callee-name args))
+              (rt-req (if full-priv-p 0 (xa-air-rt-required-cap cname)))
+              (e2 (cond
+                    ((eq rt-req 'priv-only)
+                     (xa-air-v-push-err e1 fn-name blk-name src
+                       (cat "Privileged OTel runtime routine forbidden in unprivileged user AIR: " (str cname))))
+                    ((and (numberp rt-req) (fx> rt-req 0))
+                     (xa-air-v-check-cap-allowed rt-req fn-caps fn-name blk-name src (xa-cat3 opstr " " (str cname)) e1))
+                    (t e1)))
+              (call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
               (u1 (if (and full-priv-p has-attr-eff)
                     (fxor (fxor used-eff attr-eff) call-trap)
                     (fxor (fxor (fxor used-eff op-eff) attr-eff) call-trap))))
-         (cons u1 e1)))
+         (cons u1 e2)))
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
        (cons (fxor (fxor (fxor used-eff op-eff) attr-eff) 32) e1))
       (t
@@ -2526,11 +2571,14 @@
                        (xa-air-v-count-fn-uses blocks 0 nb valtbl (map))
                        (map)))
              (e7 (xa-air-v-check-unique-blks-uses blocks 0 nb in-edges-m valtbl uses-m fn-name e6))
-             ;; No region instruction means every stack is empty. The later dataflow passes use
+             ;; No region or OTel-scope instruction means every stack is empty. The later dataflow passes use
              ;; rpo-num for reachability and read missing region stacks as nil.
-             (rres (if (and (null e7) (fx= (fxand feat-mask 97) 0))
+             (rres (if (and (null e7) (fx= (fxand feat-mask 225) 0))
                      (cons (map) e7)
-                     (xa-air-v-check-regions-cfg fn ordered-vars (not (fx= (fxand feat-mask 1) 0)) succs-m e7)))
+                     (xa-air-v-check-regions-cfg-ext fn ordered-vars
+                       (not (fx= (fxand feat-mask 1) 0))
+                       (not (fx= (fxand feat-mask 128) 0))
+                       succs-m e7)))
              (rstack-m (car rres))
              (e8 (cdr rres))
              (do-young-wb (or allow-priv-p (not (fx= (fxand feat-mask 4) 0))))

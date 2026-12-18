@@ -422,7 +422,10 @@
            (e1 (if (not (equal (fxand mask 2) 0)) (cons "write" e2) e2)))
       (if (not (equal (fxand mask 1) 0)) (cons "read" e1) e1))))
 
-;; Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi) to its bitmask value.
+;; Full 11-bit capability namespace mask covering io(1)..ffi(512) and trace(1024).
+(def xa-cap-all-mask () -> i64 2047)
+
+;; Maps a capability name (io, fs-ro, fs-rw, fs, net, ..., ffi, trace) to its bitmask value.
 (def xa-air-cap-bit ((name str)) -> i64
   (cond
     ((equal name "io") 1)
@@ -436,16 +439,20 @@
     ((equal name "try") 128)
     ((equal name "dyn") 256)
     ((equal name "ffi") 512)
+    ((equal name "trace") 1024)
     ((equal name "io+ffi") 513)
     ((equal name "io+fs-ro") 3)
     ((equal name "io+fs-rw") 5)
+    ((equal name "trace+io") 1025)
+    ((equal name "trace+io+exec") 1041)
     (t 0)))
 
-;; Decodes a 10-bit capability bitmask (0..1023) into its canonical ordered list of capability names.
+;; Decodes an 11-bit capability bitmask (0..2047) into its canonical ordered list of capability names.
 (def xa-air-cap-names (mask) -> xa-air-str-list
-  (if (or (not (numberp mask)) (< mask 0) (> mask 1023))
+  (if (or (not (numberp mask)) (< mask 0) (> mask (xa-cap-all-mask)))
     nil
-    (let* ((c9 (if (not (equal (fxand mask 512) 0)) (list "ffi") nil))
+    (let* ((c10 (if (not (equal (fxand mask 1024) 0)) (list "trace") nil))
+           (c9 (if (not (equal (fxand mask 512) 0)) (cons "ffi" c10) c10))
            (c8 (if (not (equal (fxand mask 256) 0)) (cons "dyn" c9) c9))
            (c7 (if (not (equal (fxand mask 128) 0)) (cons "try" c8) c8))
            (c6 (if (not (equal (fxand mask 64) 0)) (cons "jit" c7) c7))
@@ -458,7 +465,7 @@
 
 ;; Checks whether required capabilities are permitted, treating fs-rw as implying fs-ro.
 (def xa-air-cap-allowed-p (req allowed) -> bool
-  (if (or (not (numberp req)) (not (numberp allowed)) (< req 0) (> req 1023) (< allowed 0) (> allowed 1023))
+  (if (or (not (numberp req)) (not (numberp allowed)) (< req 0) (> req (xa-cap-all-mask)) (< allowed 0) (> allowed (xa-cap-all-mask)))
     nil
     (let ((eff (if (not (equal (fxand allowed 4) 0)) (fxor allowed 2) allowed)))
       (equal (fxand req eff) req))))
@@ -483,8 +490,8 @@
 ;; WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 (def- xa-tgt-cap-deny-wasm-wasi () -> int (xa-tgt-cap-deny-wasm-unknown))
 
-;; Return the freestanding denied capability bitmask covering all 10 canonical capability bits (io=1..ffi=512).
-(def- xa-tgt-cap-deny-freestanding () -> int 1023)
+;; Return the freestanding denied capability bitmask covering bits 0..9 (io=1..ffi=512), permitting erased !trace under --no-otel.
+(def xa-tgt-cap-deny-freestanding () -> int (fx- (xa-cap-all-mask) 1024))
 
 ;; Lookup canonical target descriptor (name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain) or nil.
 (def xa-tgt-lookup (raw-name)
@@ -1578,8 +1585,8 @@
 ;; and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
 (def xa-air-v-dyn-thunk-p (nm) (and (stringp nm) (> (len nm) 10) (equal (sub nm 0 10) "__xat_dyn_")))
 
-;; True for a capability mask, a fixnum in 0..1023.
-(def- xa-air-v-cap-mask-p (m) (and (numberp m) (>= m 0) (<= m 1023)))
+;; True for a capability mask, a fixnum in 0..2047.
+(def- xa-air-v-cap-mask-p (m) (and (numberp m) (>= m 0) (<= m (xa-cap-all-mask))))
 
 ;; Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
 ;; copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
@@ -1613,12 +1620,12 @@
     (t (fxor acc (xa-air-v-cap-atom-mask req)))))
 
 ;; Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
-;; rejects, charges all 10 bits.
+;; rejects, charges all 11 bits.
 (def- xa-air-v-cap-atom-mask (r)
   (cond
     ((numberp r) r)
-    ((pairp r) 1023)
-    (t (let ((b (xa-air-cap-bit (str r)))) (if (fx= b 0) 1023 b)))))
+    ((pairp r) (xa-cap-all-mask))
+    (t (let ((b (xa-air-cap-bit (str r)))) (if (fx= b 0) (xa-cap-all-mask) b)))))
 
 ;; Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
 (def xa-air-v-attrs-req-mask (attrs acc)
@@ -1659,7 +1666,7 @@
 (def- xa-air-v-eff-deps-or (deps em acc)
   (if (null deps)
     acc
-    (xa-air-v-eff-deps-or (cdr deps) em (fxor acc (if (has em (car deps)) (get em (car deps)) 1023)))))
+    (xa-air-v-eff-deps-or (cdr deps) em (fxor acc (if (has em (car deps)) (get em (car deps)) (xa-cap-all-mask))))))
 
 ;; `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
 ;; caps alone (every bit when not a mask) for a body with a direct call out of the module.
@@ -1671,7 +1678,7 @@
            (bs (xa-air-fn-blocks f))
            (s (if (numberp d) (xa-air-v-eff-blks bs 0 (xa-air-v-nblks bs) fn-map (cons (fxand d 256) nil)) 'unk)))
       (xa-air-v-eff-summs (cdr funcs) fn-map
-        (cons (cons (xa-air-fn-name f) (if (eq s 'unk) (list (if (numberp d) d 1023)) s)) acc)))))
+        (cons (cons (xa-air-fn-name f) (if (eq s 'unk) (list (if (numberp d) d (xa-cap-all-mask))) s)) acc)))))
 
 ;; Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
 ;; (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.

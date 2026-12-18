@@ -661,16 +661,18 @@
 (def xal-build-dd-flags-ext ((mode str)) -> xal-StrList
   (let ((acr (xal-acr-mode-of mode))
         (lse (xal-a64-lse-dd-flag mode))
-        (dp (xal-a64-dp-dd-flag mode)))
+        (dp (xal-a64-dp-dd-flag mode))
+        (otel-p (fx>= (string-find mode "+otel" 0) 0)))
     (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
             (append (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)
-                    (append (if (xal-o2-mode-p mode) (list "-O2") nil)
-                            (append (cond
-                                      ((equal acr "acr") (list "--acr"))
-                                      ((equal acr "acr-coop") (list "--acr-coop"))
-                                      (t nil))
-                                    (append (if lse (list lse) nil)
-                                            (if dp (list dp) nil))))))))
+                    (append (if otel-p (list "--otel") nil)
+                            (append (if (xal-o2-mode-p mode) (list "-O2") nil)
+                                    (append (cond
+                                              ((equal acr "acr") (list "--acr"))
+                                              ((equal acr "acr-coop") (list "--acr-coop"))
+                                              (t nil))
+                                            (append (if lse (list lse) nil)
+                                                    (if dp (list dp) nil)))))))))
 
 ;; Derive the exact compiler cache key directly from a 32-byte raw SHA-256 digest (identical to `xal-compiler-cache-key-tc`).
 (def- xal-compiler-cache-key-sha ((target str) (tc-mode str) (raw-sha str)) -> str
@@ -1631,9 +1633,10 @@
                (t b1)))
          (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
          (b4 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b3 (list "--fp-contract=fast")) b3))
+         (b4o (if (fx>= (string-find tc-mode "+otel" 0) 0) (append b4 (list "--otel")) b4))
          (lse (if is-ios (xal-a64-lse-dd-flag tc-mode) nil))
          (dp (if is-ios (xal-a64-dp-dd-flag tc-mode) nil))
-         (b5 (if lse (append b4 (list lse)) b4))
+         (b5 (if lse (append b4o (list lse)) b4o))
          (b6 (if dp (append b5 (list dp)) b5))
          (dflags (xal-dbg-obj-cli-flags tc-mode cwd dbg-srcs))
          (b7 (if dflags (append b6 dflags) b6)))
@@ -1917,10 +1920,12 @@
          (lse (if is-a64 (xal-a64-lse-dd-flag tc-mode) nil))
          (dp (if is-a64 (xal-a64-dp-dd-flag tc-mode) nil))
          (fpc (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0))
+         (otel-p (fx>= (string-find tc-mode "+otel" 0) 0))
          (extra (append (if vir (list "--verify-ir") nil)
                         (append (if fpc (list "--fp-contract=fast") nil)
-                                (append (if lse (list lse) nil)
-                                        (if dp (list dp) nil))))))
+                                (append (if otel-p (list "--otel") nil)
+                                        (append (if lse (list lse) nil)
+                                                (if dp (list dp) nil)))))))
     (if extra (append b1 (cons "--" extra)) b1)))
 
 ;; Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache.

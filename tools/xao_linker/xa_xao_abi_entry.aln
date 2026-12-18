@@ -621,3 +621,303 @@
 (def xa-xao-abi-entry-verify-links ((iobjs (list xal-IdxObjPair)) (is-a64 bool)) -> any
   (let ((ow (xa-xao-abi-entry-owners iobjs (map))))
     (if (at ow 1) (at ow 1) (xa-xao-abi-entry-rels-loop iobjs (vec iobjs is-a64 (at ow 0)) (map)))))
+
+;;; ============================================================================
+;;; Layer A OTel XAO9 Sections (`csrcdep` / `pgraph`), `--otel` ABI Check, and
+;;; Standalone COMDAT-Bound O(V + E) `CAP_SOURCE_DEP` + Transitive Purity Pass
+;;; ============================================================================
+
+;; True when raw XAO bytes carry the `XAO9` magic (24 sections = 22 XAO8 + `csrcdep` + `pgraph`, 108-byte header).
+(def xal-xao9-p ((raw str)) -> bool
+  (and (fx>= (len raw) 108) (string-eq-at raw 0 "XAO9")))
+
+;; XAO9 wire section names in header order: the 22 XAO8 sections plus `csrcdep` and `pgraph`.
+(def xal-xao9-sec-names () -> xal-StrList
+  (append (xal-t18c-xao8-sec-names) '("csrcdep" "pgraph")))
+
+;; Packed `CAP_SOURCE_DEP` binary section of a decoded XaoObject (slot 28), or `""`.
+(def xal-obj-csrcdep ((obj vec)) -> str
+  (vec-get-or obj 28 ""))
+
+;; Packed sparse `O(V + E)` purity graph section of a decoded XaoObject (slot 29), or `""`.
+(def xal-obj-pgraph ((obj vec)) -> str
+  (vec-get-or obj 29 ""))
+
+;; Validate packed `CAP_SOURCE_DEP` framing `[u32 slen, sym[slen], u32 cmask(0..2047), u32 req_pure(0..1)]*`.
+(def xal-validate-csrcdep-bin ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx>= pos end) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> (fx+ slen 8) (fx- end (fx+ pos 4))))
+         nil
+         (let* ((vpos (fx+ (fx+ pos 4) slen))
+                (cm (bytes-u32-at bin vpos))
+                (rp (bytes-u32-at bin (fx+ vpos 4))))
+           (and (fx>= cm 0) (fx<= cm 2047) (or (fx= rp 0) (fx= rp 1))
+                (xal-validate-csrcdep-bin bin (fx+ vpos 8) end))))))))
+
+;; Skip and range-check `cnt` u32 local target node IDs `< ncnt` in a packed `pgraph` node.
+(def- xal-val-pg-lids ((bin str) (pos i64) (end i64) (cnt i64) (ncnt i64)) -> i64
+  (cond
+    ((fx<= cnt 0) pos)
+    ((fx> (fx+ pos 4) end) -1)
+    ((fx>= (bytes-u32-at bin pos) ncnt) -1)
+    (t (xal-val-pg-lids bin (fx+ pos 4) end (fx- cnt 1) ncnt))))
+
+;; Skip and bound-check `cnt` length-prefixed external symbol strings in a packed `pgraph` node.
+(def- xal-val-pg-exts ((bin str) (pos i64) (end i64) (cnt i64)) -> i64
+  (cond
+    ((fx<= cnt 0) pos)
+    ((fx> (fx+ pos 4) end) -1)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> slen (fx- end (fx+ pos 4))))
+         -1
+         (xal-val-pg-exts bin (fx+ (fx+ pos 4) slen) end (fx- cnt 1)))))))
+
+;; Validate `rem` packed `pgraph` nodes starting at `pos` against total node count `ncnt`.
+(def- xal-val-pg-nodes ((bin str) (pos i64) (end i64) (rem i64) (ncnt i64)) -> bool
+  (cond
+    ((fx<= rem 0) (fx= pos end))
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((slen (bytes-u32-at bin pos)))
+       (if (or (fx> slen 268435456) (fx> (fx+ slen 8) (fx- end (fx+ pos 4))))
+         nil
+         (let* ((fpos (fx+ (fx+ pos 4) slen))
+                (flg (bytes-u32-at bin fpos))
+                (nloc (bytes-u32-at bin (fx+ fpos 4))))
+           (if (or (fx> flg 15) (fx> nloc 1048576))
+             nil
+             (let ((p1 (xal-val-pg-lids bin (fx+ fpos 8) end nloc ncnt)))
+               (if (or (fx< p1 0) (fx> (fx+ p1 4) end))
+                 nil
+                 (let ((next (bytes-u32-at bin p1)))
+                   (if (fx> next 1048576)
+                     nil
+                     (let ((p2 (xal-val-pg-exts bin (fx+ p1 4) end next)))
+                       (if (fx< p2 0) nil (xal-val-pg-nodes bin p2 end (fx- rem 1) ncnt))))))))))))))
+
+;; Validate packed sparse `O(V + E)` `pgraph` section bytes (`[u32 node_count] nodes*`).
+(def xal-validate-pgraph-bin ((bin str) (pos i64) (end i64)) -> bool
+  (cond
+    ((fx= pos end) t)
+    ((fx> (fx+ pos 4) end) nil)
+    (t
+     (let ((ncnt (bytes-u32-at bin pos)))
+       (if (fx> ncnt 1048576) nil (xal-val-pg-nodes bin (fx+ pos 4) end ncnt ncnt))))))
+
+;; Validate XAO9 extra sections (`bexp`, `bchk`, `csrcdep`, `pgraph`) using header offset vector `pv`.
+(def xal-xao9-secs-ok ((raw str) (pv vec)) -> bool
+  (and (xal-t18c-bor-secs-ok raw pv)
+       (xal-validate-csrcdep-bin raw (at pv 22) (at pv 23))
+       (xal-validate-pgraph-bin raw (at pv 23) (at pv 24))))
+
+;; Verify all non-runtime XaoObjects agree on `--otel` vs `--no-otel` (slot 27), failing closed on mixed links.
+(def xal-detect-otel-loop ((objs xal-VecList) (seen-on bool) (seen-off bool)) -> any
+  (if (null objs)
+    (if (and seen-on seen-off) "Link error: cannot link mixed --otel and --no-otel XAO objects" nil)
+    (let ((obj (car objs)))
+      (if (at obj 2)
+        (xal-detect-otel-loop (cdr objs) seen-on seen-off)
+        (let* ((op (not (null (vec-get-or obj 27 nil))))
+               (non (or seen-on op))
+               (noff (or seen-off (not op))))
+          (if (and non noff)
+            "Link error: cannot link mixed --otel and --no-otel XAO objects"
+            (xal-detect-otel-loop (cdr objs) non noff)))))))
+
+;; Entry point enforcing homogeneous `--otel`/`--no-otel` ABI across all linked non-runtime XAO objects.
+(def xal-detect-otel ((objs xal-VecList)) -> any
+  (xal-detect-otel-loop objs nil nil))
+
+;; Read `cnt` u32 local edge targets from packed `pgraph` node into a list, returning `(values list next-pos)`.
+(def- xal-pg-read-u32s ((bin str) (pos i64) (cnt i64) (acc xal-IntList))
+  (if (fx<= cnt 0)
+    (values (reverse acc) pos)
+    (xal-pg-read-u32s bin (fx+ pos 4) (fx- cnt 1) (cons (bytes-u32-at bin pos) acc))))
+
+;; Read `cnt` length-prefixed external edge symbol names from packed `pgraph` node, returning `(values list next-pos)`.
+(def- xal-pg-read-strs ((bin str) (pos i64) (cnt i64) (acc xal-StrList))
+  (if (fx<= cnt 0)
+    (values (reverse acc) pos)
+    (bind (s p1) (xal-read-str-at bin pos)
+      (xal-pg-read-strs bin p1 (fx- cnt 1) (cons s acc)))))
+
+;; Unpack `rem` `pgraph` nodes into a reversed list of `#(name flags local-ids ext-names)`.
+(def- xal-pg-unpack-nodes ((bin str) (pos i64) (rem i64) (acc xal-VecList)) -> vec
+  (if (fx<= rem 0)
+    (apply vec (reverse acc))
+    (bind (nm p1) (xal-read-str-at bin pos)
+      (let* ((flg (bytes-u32-at bin p1))
+             (nloc (bytes-u32-at bin (fx+ p1 4))))
+        (bind (lids p2) (xal-pg-read-u32s bin (fx+ p1 8) nloc nil)
+          (let ((next (bytes-u32-at bin p2)))
+            (bind (eeds p3) (xal-pg-read-strs bin (fx+ p2 4) next nil)
+              (xal-pg-unpack-nodes bin p3 (fx- rem 1) (cons (vec nm flg lids eeds) acc)))))))))
+
+;; Unpack one object's `pgraph` binary section into a vector of node descriptors (empty vec if absent).
+(def- xal-unpack-pgraph ((bin str)) -> vec
+  (if (fx< (len bin) 4)
+    (vec)
+    (xal-pg-unpack-nodes bin 4 (bytes-u32-at bin 0) nil)))
+
+;; Record COMDAT-winning `.text` function definitions (`xfn:<fn>` / `xa_fn_<fn>`) from `defs-bin` into `win-own`,
+;; strictly keeping the FIRST definition for any duplicate COMDAT symbol (matching `xal-reg-defs-loop`).
+(def- xal-sd-reg-text-defs ((defs-bin str) (pos i64) (n i64) (oi i64) (win-own xal-IntMap)) -> xal-IntMap
+  (if (fx>= pos n)
+    win-own
+    (let* ((slen (bytes-u32-at defs-bin (fx+ pos 4)))
+           (s0 (fx+ pos 8))
+           (s1 (fx+ s0 slen))
+           (sym (sub defs-bin s0 s1))
+           (parsed (xal-parse-rel-sym sym)))
+      (if (and (not (null parsed)) (eq (at parsed 0) 'fn))
+        (let* ((fn (at parsed 1))
+               (w1 (if (has win-own fn) win-own (put win-own fn oi))))
+          (xal-sd-reg-text-defs defs-bin s1 n oi w1))
+        (xal-sd-reg-text-defs defs-bin s1 n oi win-own)))))
+
+;; Bind exported `pgraph` nodes of object `oi` into `win-pnode` (`sym -> (oi . nid)`), strictly honoring COMDAT winners.
+(def- xal-sd-bind-pg-roots ((pg vec) (i i64) (n i64) (oi i64) (win-own xal-IntMap) (win-pnode (map str any)))
+  -> (map str any)
+  (if (fx>= i n)
+    win-pnode
+    (let* ((nd (at pg i))
+           (nm (at nd 0))
+           (flg (at nd 1))
+           (owner (get-or win-own nm -1))
+           (is-win (or (fx= owner oi) (and (fx< owner 0) (not (has win-pnode nm))))))
+      (xal-sd-bind-pg-roots pg (fx+ i 1) n oi win-own
+        (if (and (not (fx= (fxand flg 1) 0)) is-win (not (has win-pnode nm)))
+          (put win-pnode nm (cons oi i))
+          win-pnode)))))
+
+;; Build COMDAT-winning owner map, `pgraph` node vectors per object, and `win-pnode` across all linked objects.
+(def- xal-sd-build-winners ((iobjs (list xal-IdxObjPair)) (win-own xal-IntMap) (pgs (map i64 vec)) (win-pnode (map str any)))
+  -> vec
+  (if (null iobjs)
+    (vec win-own pgs win-pnode)
+    (let* ((pr (car iobjs)) (oi (car pr)) (obj (cdr pr))
+           (tdefs (at obj 7))
+           (w1 (xal-sd-reg-text-defs tdefs 0 (len tdefs) oi win-own))
+           (pbin (xal-obj-pgraph obj))
+           (pg (if (fx= (len pbin) 0) (vec) (xal-unpack-pgraph pbin)))
+           (pgs1 (if (fx= (len pg) 0) pgs (put pgs oi pg)))
+           (wp1 (if (fx= (len pg) 0) win-pnode (xal-sd-bind-pg-roots pg 0 (len pg) oi w1 win-pnode))))
+      (xal-sd-build-winners (cdr iobjs) w1 pgs1 wp1))))
+
+;; Check all `CAP_SOURCE_DEP` records of one object for bitwise `(export.cap_mask & ~checked_cap_mask) == 0`,
+;; returning `(values err-or-nil pure-roots-acc)`.
+(def- xal-sd-check-obj-bin ((bin str) (pos i64) (n i64) (win-own xal-IntMap) (all-cexp xal-OwnerMaskMap) (proots xal-StrList))
+  (if (fx>= pos n)
+    (values nil proots)
+    (bind (sym p1) (xal-read-str-at bin pos)
+      (let* ((cm (bytes-u32-at bin p1))
+             (rp (bytes-u32-at bin (fx+ p1 4)))
+             (ehit (get all-cexp sym))
+             (has-def (or (has win-own sym) (not (null ehit)))))
+        (if (not has-def)
+          (values (cat "Link error: CAP_SOURCE_DEP unresolved imported symbol " sym) proots)
+          (let* ((emask (if (null ehit) 0 (cdr ehit)))
+                 (eff-cm (if (not (fx= (fxand cm 4) 0)) (fxor cm 2) cm))
+                 (bad (fxand emask (fxxor 2047 eff-cm))))
+            (if (not (fx= bad 0))
+              (values (cat "Link error: CAP_SOURCE_DEP capability violation for "
+                        (cat sym (cat " (exported mask " (cat (str emask) (cat ", checked mask " (cat (str cm) ")"))))))
+                      proots)
+              (xal-sd-check-obj-bin bin (fx+ p1 8) n win-own all-cexp (if (fx= rp 1) (cons sym proots) proots)))))))))
+
+;; Run Pass 1 bitwise `CAP_SOURCE_DEP` containment across every object (relocation-independent).
+(def- xal-sd-check-all-objs ((iobjs (list xal-IdxObjPair)) (win-own xal-IntMap) (all-cexp xal-OwnerMaskMap) (proots xal-StrList))
+  (if (null iobjs)
+    (values nil proots)
+    (let* ((obj (cdr (car iobjs)))
+           (sdbin (xal-obj-csrcdep obj))
+           (sdlen (len sdbin)))
+      (if (fx= sdlen 0)
+        (xal-sd-check-all-objs (cdr iobjs) win-own all-cexp proots)
+        (bind (err pr1) (xal-sd-check-obj-bin sdbin 0 sdlen win-own all-cexp proots)
+          (if err (values err pr1) (xal-sd-check-all-objs (cdr iobjs) win-own all-cexp pr1)))))))
+
+;; Push local edges `(oi, tid)` onto the shared memoized purity DFS stack.
+(def- xal-sd-push-local-edges ((oi i64) (lids xal-IntList) (root str) (wpath str) (stk (list any))) -> (list any)
+  (if (null lids)
+    stk
+    (xal-sd-push-local-edges oi (cdr lids) root wpath (cons (list 'enter oi (car lids) root wpath) stk))))
+
+;; Resolve and push external edges through COMDAT-selected `win-pnode`, failing closed on missing summaries.
+(def- xal-sd-push-ext-edges ((eeds xal-StrList) (win-pnode (map str any)) (root str) (wpath str) (stk (list any)))
+  (if (null eeds)
+    (values nil stk)
+    (let* ((ex (car eeds))
+           (hit (get win-pnode ex)))
+      (if (null hit)
+        (values (cat "Link error: CAP_SOURCE_DEP transitive purity violation for "
+                  (cat root (cat ": " (cat wpath (cat " -> " (cat ex " (missing purity summary)"))))))
+                stk)
+        (xal-sd-push-ext-edges (cdr eeds) win-pnode root wpath
+          (cons (list 'enter (car hit) (cdr hit) root wpath) stk))))))
+
+;; Shared memoized iterative `O(V + E)` DFS/SCC verifier across all `req_pure_bits == 1` roots.
+(def- xal-sd-dfs-loop ((stk (list any)) (pgs (map i64 vec)) (win-pnode (map str any)) (all-cexp xal-OwnerMaskMap) (memo xal-IntMap))
+  -> any
+  (if (null stk)
+    nil
+    (let* ((fr (car stk)) (rem (cdr stk)) (kind (car fr)))
+      (if (eq kind 'exit)
+        (xal-sd-dfs-loop rem pgs win-pnode all-cexp (put memo (nth 1 fr) 2))
+        (let* ((oi (nth 1 fr)) (nid (nth 2 fr)) (root (nth 3 fr)) (wpath (nth 4 fr))
+               (key (cat (str oi) (cat ":" (str nid))))
+               (st (get-or memo key 0)))
+          (if (fx> st 0)
+            (xal-sd-dfs-loop rem pgs win-pnode all-cexp memo)
+            (let* ((pg (get pgs oi))
+                   (nd (if (and (not (null pg)) (fx< nid (len pg))) (at pg nid) nil)))
+              (if (null nd)
+                (cat "Link error: CAP_SOURCE_DEP transitive purity violation for " (cat root ": missing pgraph node"))
+                (let* ((nm (at nd 0)) (flg (at nd 1)) (lids (at nd 2)) (eeds (at nd 3))
+                       (nwpath (if (fx= (len wpath) 0) nm (cat wpath (cat " -> " nm))))
+                       (ehit (if (not (fx= (fxand flg 1) 0)) (get all-cexp nm) nil))
+                       (emask (if (null ehit) 0 (cdr ehit))))
+                  (cond
+                    ((not (fx= (fxand flg 2) 0))
+                     (cat "Link error: CAP_SOURCE_DEP transitive purity violation for "
+                       (cat root (cat ": " (cat nwpath " (mutates state)")))))
+                    ((not (fx= (fxand flg 4) 0))
+                     (cat "Link error: CAP_SOURCE_DEP transitive purity violation for "
+                       (cat root (cat ": " (cat nwpath " (escapes via return-val)")))))
+                    ((or (not (fx= (fxand flg 8) 0)) (fx> emask 0))
+                     (cat "Link error: CAP_SOURCE_DEP transitive purity violation for "
+                       (cat root (cat ": " (cat nwpath " (impure or indirect call)")))))
+                    (t
+                     (let* ((s0 (cons (list 'exit key) rem))
+                            (s1 (xal-sd-push-local-edges oi lids root nwpath s0)))
+                       (bind (eerr s2) (xal-sd-push-ext-edges eeds win-pnode root nwpath s1)
+                         (if eerr eerr (xal-sd-dfs-loop s2 pgs win-pnode all-cexp (put memo key 1))))))))))))))))
+
+;; Seed the shared `O(V + E)` purity DFS worklist from all `req_pure_bits == 1` root symbols.
+(def- xal-sd-seed-pure-roots ((proots xal-StrList) (win-pnode (map str any)) (stk (list any)))
+  (if (null proots)
+    (values nil stk)
+    (let* ((r (car proots))
+           (hit (get win-pnode r)))
+      (if (null hit)
+        (values (cat "Link error: CAP_SOURCE_DEP purity check failed: missing purity summary for " r) stk)
+        (xal-sd-seed-pure-roots (cdr proots) win-pnode (cons (list 'enter (car hit) (cdr hit) r "") stk))))))
+
+;; Standalone relocation-independent fail-closed `CAP_SOURCE_DEP` + COMDAT-bound `O(V + E)` transitive purity pass.
+(def xal-verify-cap-source-deps ((iobjs (list xal-IdxObjPair)) (all-cexp xal-OwnerMaskMap)) -> any
+  (let* ((wb (xal-sd-build-winners iobjs (map) (map) (map)))
+         (win-own (at wb 0))
+         (pgs (at wb 1))
+         (win-pnode (at wb 2)))
+    (bind (err1 proots) (xal-sd-check-all-objs iobjs win-own all-cexp nil)
+      (cond
+        (err1 err1)
+        ((null proots) nil)
+        (t
+         (bind (err2 stk0) (xal-sd-seed-pure-roots proots win-pnode nil)
+           (if err2 err2 (xal-sd-dfs-loop stk0 pgs win-pnode all-cexp (map)))))))))

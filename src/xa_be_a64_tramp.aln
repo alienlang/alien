@@ -1436,7 +1436,7 @@
       nil
       (let* ((mt-opts (xa-mt-opts-mk-cli td t nil pfx minos sdk (xa-be-a64-cli-lse-p)))
              (cmod0 (xa-xao-cmod-fp-contract-mode
-                      (xa-air-prep-cmod-mt-stash forms caps-str shk o2-real contracts tc-mode mt-opts allow-stash)
+                      (xa-air-prep-cmod-mt-otel forms caps-str shk o2-real contracts tc-mode mt-opts allow-stash (xa-cli-otel-p))
                       fp-contract))
              (ffi (xa-cmod-ffi cmod0))
              (exts (if (pairp ffi) (car ffi) nil))
