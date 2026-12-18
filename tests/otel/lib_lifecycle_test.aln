@@ -496,6 +496,115 @@
           (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
           (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails)))))
 
+;; Verify that partial shard-unmap failure during `alien_lib_shutdown()` after cross-worker ACR span completion
+;; across 24 workers preserves `gp+480` (retired_active_spans), `gp+352` (hi_slots_used), and surviving `ready[i]`
+;; bytes so subsequent `alien_lib_init()` + `otel-provider-activate` succeeds and `otel-ring-drain` reclaims them.
+(def- test-lib-partial-shard-unmap-recovery ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (if (not (which-p "gcc"))
+    (progn (print "[SKIP] lib-shutdown-partial-shard-unmap-recovery: gcc not found") fails)
+    (let* ((asrc (cat "(extern-c host-fail-init \"host_fail_init\" () -> i64)\n"
+                      "(extern-c host-arm-deny \"host_arm_deny\" () -> i64)\n"
+                      "(export-c \"ps_recover_and_drain\" ps_recover_and_drain () -> i64)\n"
+                      "(def xw-act ((parent any) (idx i64)) -> i64 (!trace !actors)\n"
+                      "  (with-span \"xw.s\" (list (otel-kv-i64 \"i\" idx)) (send parent 'r) (let ((_g (recv))) 0))\n"
+                      "  (send parent 'd) 0)\n"
+                      "(def sp-xw ((i i64) (n i64) (me any) (acc (list any))) -> (list any) (!trace !actors)\n"
+                      "  (if (fx>= i n) acc (sp-xw (fx+ i 1) n me (cons (spawn xw-act (list me i)) acc))))\n"
+                      "(def wk-xw ((ps (list any))) -> i64 !actors\n"
+                      "  (if (null ps) 0 (progn (send (car ps) 'go) (wk-xw (cdr ps)))))\n"
+                      "(def wt-n ((n i64)) -> i64 !actors (if (fx<= n 0) 0 (progn (recv) (wt-n (fx- n 1)))))\n"
+                      "(def dr-all ((cap any) (acc i64)) -> i64 (!trace !io)\n"
+                      "  (let ((n (len (cdr (otel-ring-drain cap 128))))) (if (fx= n 0) acc (dr-all cap (fx+ acc n)))))\n"
+                      "(def ps_run_xworker () -> i64 (!trace !io !actors)\n"
+                      "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c))\n"
+                      "         (a (otel-provider-activate cap 131072 67108864))\n"
+                      "         (_s (otel-set-sampler-cfg cap 1 0)) (me (self))\n"
+                      "         (ps (sp-xw 0 96 me nil)) (_r (wt-n 96)) (_w (wk-xw ps)) (_d (wt-n 96))\n"
+                      "         (dr (dr-all cap 0)) (_bs (otel-provider-begin-shutdown cap))\n"
+                      "         (fs (otel-provider-finish-shutdown cap t (cdr a)))\n"
+                      "         (_rl (otel-release-drain-cap cap)))\n"
+                      "    (if (and (car c) (car a) (fx= dr 96) (car fs)) 1 -1)))\n"
+                      "(if (fx= (host-fail-init) 1)\n"
+                      "  (let ((r (ps_run_xworker))) (host-arm-deny) (if (fx= r 1) (error \"Stack overflow\") (error \"xw\"))) 0)\n"
+                      "(def ps_recover_and_drain () -> i64 (!trace !io)\n"
+                      "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c))\n"
+                      "         (a (otel-provider-activate cap 131072 67108864))\n"
+                      "         (_d1 (otel-ring-drain cap 128)) (_d2 (otel-ring-drain cap 128))\n"
+                      "         (_bs (otel-provider-begin-shutdown cap))\n"
+                      "         (fs (otel-provider-finish-shutdown cap t (cdr a)))\n"
+                      "         (_rl (otel-release-drain-cap cap)))\n"
+                      "    (if (and (car c) (car a) (car fs)) 1 -1)))\n"))
+           (csrc (cat "#define _GNU_SOURCE\n#include <errno.h>\n#include <linux/audit.h>\n#include <linux/filter.h>\n"
+                      "#include <linux/seccomp.h>\n#include <signal.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+                      "#include <stdlib.h>\n#include <sys/prctl.h>\n#include <sys/syscall.h>\n#include <ucontext.h>\n#include <unistd.h>\n"
+                      "static volatile sig_atomic_t g_deny_partial = 0, g_sh_calls = 0, g_sh_denied = 0, g_sh_reclaimed = 0;\n"
+                      "static int g_fail = 1;\nint64_t host_fail_init(void) { return g_fail; }\n"
+                      "int64_t host_arm_deny(void) { g_deny_partial = 1; return 0; }\n"
+                      "static void sigsys_h(int sig, siginfo_t *si, void *uctx) {\n"
+                      "  (void)sig; (void)si; ucontext_t *uc = (ucontext_t *)uctx;\n"
+                      "  uintptr_t addr = (uintptr_t)uc->uc_mcontext.gregs[REG_RDI];\n"
+                      "  size_t len = (size_t)uc->uc_mcontext.gregs[REG_RSI];\n"
+                      "  if (len == 2101248 || len == 1576960 || len == 1052672 || len == 790528) {\n"
+                      "    int n = ++g_sh_calls;\n"
+                      "    if (g_deny_partial && (n == 1 || n == 17)) {\n"
+                      "      g_sh_denied++; uc->uc_mcontext.gregs[REG_RAX] = -EPERM; return;\n"
+                      "    }\n"
+                      "    long rc = 0;\n"
+                      "    for (size_t off = 0; off < len; off += 65536) {\n"
+                      "      size_t ch = (len - off > 65536) ? 65536 : (len - off);\n"
+                      "      if (syscall(SYS_munmap, addr + off, ch) != 0) rc = -EPERM;\n"
+                      "    }\n"
+                      "    if (rc == 0 && !g_deny_partial && g_sh_denied > 0) g_sh_reclaimed++;\n"
+                      "    uc->uc_mcontext.gregs[REG_RAX] = rc; return;\n"
+                      "  }\n"
+                      "  uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;\n}\n"
+                      "static int install_bpf(void) {\n"
+                      "  struct sigaction sa; sa.sa_sigaction = sigsys_h; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO;\n"
+                      "  if (sigaction(SIGSYS, &sa, NULL) != 0) return -1;\n"
+                      "  struct sock_filter f[] = {\n"
+                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[1]))),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 2101248, 3, 0),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1576960, 2, 0),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1052672, 1, 0),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 790528, 0, 1),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)\n  };\n"
+                      "  struct sock_fprog p = { (unsigned short)(sizeof(f) / sizeof(f[0])), f };\n"
+                      "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n"
+                      "  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p) != 0) return -1;\n"
+                      "  return 0;\n}\n"
+                      "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\n"
+                      "extern int alien_lib_shutdown(void);\nextern int64_t ps_recover_and_drain(void);\n"
+                      "int main(void) {\n"
+                      "  setenv(\"ALIEN_ACR_WORKERS\", \"24\", 1);\n"
+                      "  if (install_bpf() != 0) return 77;\n"
+                      "  if (alien_lib_init() == 0) return 1;\n"
+                      "  int denied = (int)g_sh_denied;\n"
+                      "  if (denied < 1 || (int)g_sh_calls < 2) return 2;\n"
+                      "  g_fail = 0; g_deny_partial = 0;\n"
+                      "  if (alien_lib_init() != 0) return 3;\n"
+                      "  if (ps_recover_and_drain() != 1) return 4;\n"
+                      "  if ((int)g_sh_reclaimed < denied) return 5;\n"
+                      "  if (alien_lib_thread_detach() != 0) return 6;\n"
+                      "  if (alien_lib_shutdown() != 0) return 7;\n"
+                      "  return 0;\n}\n"))
+           (ap (cat dir "/ps_mm.aln")) (cp (cat dir "/ps_mm.c")) (op (cat dir "/ps_mm.o")) (bp (cat dir "/ps_mm"))
+           (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
+           (cr (run-cmd (list "build/alien" "--file" ap "--acr" "--lib" "--otel" "-O1" "--out-obj" op)))
+           (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
+           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
+      (if (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 77))
+        (progn (print "[SKIP] lib-shutdown-partial-shard-unmap-recovery: seccomp unavailable") fails)
+        (check "lib-shutdown-partial-shard-unmap-recovery"
+          (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
+          (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails)))))
+
 ;; Entry point running all Wave 2 --lib lifecycle and shared-rt ABI tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-lib-" (str (sys-time-ns))))
@@ -505,7 +614,8 @@
          (f2 (test-lib-prefix-and-thunks dir f1))
          (f3 (test-lib-rollback-bss-reset dir f2))
          (f4 (test-lib-rollback-munmap-restore dir f3))
+         (f5 (test-lib-partial-shard-unmap-recovery dir f4))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f4 0)
+    (if (fx= f5 0)
       (progn (print "=== ALL WAVE 2 OTEL LIB LIFECYCLE TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL LIB LIFECYCLE TESTS FAILED: " (str f4) " ===")) (error "lib_lifecycle_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL LIB LIFECYCLE TESTS FAILED: " (str f5) " ===")) (error "lib_lifecycle_test failed")))))
