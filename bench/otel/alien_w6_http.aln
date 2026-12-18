@@ -1,0 +1,100 @@
+;;; bench/otel/alien_w6_http.aln -- W6 End-to-End HTTP/1.1 + W3C Trace Context Propagation Server (Alien ACR)
+;;; Compiled twice:
+;;;   --acr --no-otel -O2 : compile-time disabled baseline (mode=off)
+;;;   --acr --otel -O2    : 1% TraceIdRatioBased sampling (mode=ratio1) and 100% AlwaysOn (mode=all)
+;;; Usage: alien_w6_http -- <off|ratio1|all> [port=0]
+
+(import result :as res)
+(import acr_http :as http)
+(import otel.context :as oct)
+
+(export xa-cli-main)
+
+;; Parse optional non-negative integer arg at idx, returning fallback when absent.
+(def- parse-nonneg ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx<= (len args) idx)
+    fallback
+    (let ((v (int (nth idx args))))
+      (if (fx>= v 0) v fallback))))
+
+;; Background drain actor keeping SPSC rings empty during W6 ratio1/all HTTP runs.
+(def- drain-loop ((cap any)) -> i64 (!trace !io !actors)
+  (let* ((r (otel-ring-drain cap 128))
+         (k (len (cdr r))))
+    (if (fx= k 0)
+      (let ((_t (recv-timeout 1))) (drain-loop cap))
+      (drain-loop cap))))
+
+;; Background actor owning OtelDrainCap, configuring sampler mode, and draining spans continuously.
+(def- otel-bg-actor ((parent any) (mode str)) -> i64 (!trace !io !actors)
+  (let* ((cap (cdr (otel-claim-drain-cap)))
+         (_inc (otel-provider-activate cap 65536 16777216))
+         (_s (cond
+               ((equal mode "ratio1") (otel-set-sampler-cfg cap 2 10000))
+               ((equal mode "all") (otel-set-sampler-cfg cap 1 0))
+               (t (otel-set-sampler-cfg cap 0 0)))))
+    (send parent 'otel-ready)
+    (drain-loop cap)))
+
+;; Extract single string value from an HttpHeaders map entry with one lookup (str or (list str)).
+(def- hdr-str ((hdrs (map str (or str (list str)))) (k str)) -> str
+  (let ((v (get-or hdrs k "")))
+    (cond
+      ((stringp v) v)
+      ((pairp v) (car v))
+      (t ""))))
+
+;; Handle GET /bench with explicit method/path routing, W3C traceparent extraction, SERVER span, and 3 HTTP attributes.
+(def- handle-bench ((base-resp http/HttpResp) (not-found-resp http/HttpResp)
+                    (base-hdrs (map str (or str (list str))))
+                    (body str) (req http/HttpReq)) -> http/HttpResp !trace
+  (cond
+    ((not (and (equal (get req ':method) "GET") (equal (get req ':path) "/bench")))
+     not-found-resp)
+    ((otel-enabled-p)
+     (let* ((hdrs (get req ':headers))
+            (tp0 (hdr-str hdrs "traceparent"))
+            (ts0 (hdr-str hdrs "tracestate"))
+            (in-ctx (if (fx> (len tp0) 0)
+                      (match (oct/otel-traceparent-to-ctx tp0 t)
+                        ((res/Ok c) c)
+                        ((res/Err _) ""))
+                      "")))
+       (otel-with-ctx in-ctx ts0 ""
+         (with-span-kind 2 "GET /bench"
+           (list (otel-kv-str "http.request.method" "GET")
+                 (otel-kv-str "url.path" "/bench")
+                 (otel-kv-i64 "http.response.status_code" 200))
+           (match (oct/otel-ctx-to-traceparent (otel-ctx-get))
+             ((res/Ok out-tp)
+              (http/acr-http-response 200 (put base-hdrs "traceparent" out-tp) body))
+             ((res/Err _) base-resp))))))
+    (t base-resp)))
+
+;; Park forever while serving benchmark load until terminated by SIGTERM/SIGINT.
+(def- park-forever () -> i64 !actors
+  (let ((_m (recv))) (park-forever)))
+
+;; CLI entrypoint starting W6 HTTP/1.1 server and printing READY <port>.
+(def xa-cli-main () -> i64 (!trace !io !actors)
+  (let* ((args (cli-args))
+         (mode (if (pairp args) (car args) "off"))
+         (port (parse-nonneg args 1 0))
+         (body "{\"ok\":true,\"service\":\"otel_bench\"}")
+         (base-resp (http/acr-http-json 200 body))
+         (not-found-resp (http/acr-http-json 404 "{\"error\":\"not_found\"}"))
+         (base-hdrs (map "content-type" "application/json; charset=utf-8"))
+         (_otel (if (and (otel-enabled-p) (not (equal mode "off")))
+                  (let ((me (self)))
+                    (spawn otel-bg-actor (list me mode))
+                    (recv))
+                  nil))
+         (srv (http/acr-http-start port
+                (lambda ((req http/HttpReq)) -> http/HttpResp
+                  (handle-bench base-resp not-found-resp base-hdrs body req))
+                (map ':max-keep-alive-requests 100000 ':acceptors 4 ':reuseport t))))
+    (if (null srv)
+      (progn (print "FAIL: acr-http-start failed") 1)
+      (progn
+        (print (cat "READY " (str (http/acr-http-port srv))))
+        (park-forever)))))

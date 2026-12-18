@@ -1,0 +1,329 @@
+;;; bench/otel/alien_w2_w5.aln -- Alien native OpenTelemetry benchmarks for W2a, W2b, W3b-sat, W4, and W5
+;;; Compile with: build/alien --lib-dir lib -O2 --otel --file bench/otel/alien_w2_w5.aln --out-elf ...
+;;; Subcommands:
+;;;   w2a [iters=10000000]        SDK-disabled (no active provider) span loop
+;;;   w2b [iters=10000000]        Active provider, AlwaysOff sampler, full W3C context propagation
+;;;   w3b_sat [iters=1000000]     Saturation drop-on-full producer hot path (ring pre-filled)
+;;;   w4 [iters=1000000]          W3C traceparent + tracestate + baggage parse/validate/format round-trip
+;;;   w5 [batches=1000]           OTLP/Protobuf v1.3.2 encode of batches x 512 spans + FNV-1a digest
+
+(import result :as res)
+(import otel.context :as oct)
+(import otel.proto_wire :as pw)
+
+(export xa-cli-main)
+
+;; Parse optional positive integer positional arg at idx, or return fallback.
+(def- parse-pos ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx<= (len args) idx)
+    fallback
+    (let ((v (int (nth idx args))))
+      (if (fx> v 0) v fallback))))
+
+;; Build a 16-byte big-endian non-zero trace_id for span index i.
+(def- make-trace-id ((i i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 16))
+         ((sb1 !strbuf) (strbuf-push-byte! sb0 1))
+         ((sb2 !strbuf) (strbuf-push-byte! sb1 2))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 3))
+         ((sb4 !strbuf) (strbuf-push-byte! sb3 4))
+         ((sb5 !strbuf) (strbuf-push-byte! sb4 5))
+         ((sb6 !strbuf) (strbuf-push-byte! sb5 6))
+         ((sb7 !strbuf) (strbuf-push-byte! sb6 7))
+         ((sb8 !strbuf) (strbuf-push-byte! sb7 8))
+         ((sb9 !strbuf) (strbuf-push-byte! sb8 9))
+         ((sb10 !strbuf) (strbuf-push-byte! sb9 10))
+         ((sb11 !strbuf) (strbuf-push-byte! sb10 11))
+         ((sb12 !strbuf) (strbuf-push-byte! sb11 12))
+         ((sb13 !strbuf) (strbuf-push-byte! sb12 13))
+         ((sb14 !strbuf) (strbuf-push-byte! sb13 14))
+         ((sb15 !strbuf) (strbuf-push-byte! sb14 (fxand (fxshr i 8) 255)))
+         ((sb16 !strbuf) (strbuf-push-byte! sb15 (fxand i 255))))
+    (strbuf-to-str sb16)))
+
+;; Build an 8-byte big-endian non-zero span_id for span index i.
+(def- make-span-id ((i i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 8))
+         ((sb1 !strbuf) (strbuf-push-byte! sb0 16))
+         ((sb2 !strbuf) (strbuf-push-byte! sb1 32))
+         ((sb3 !strbuf) (strbuf-push-byte! sb2 48))
+         ((sb4 !strbuf) (strbuf-push-byte! sb3 64))
+         ((sb5 !strbuf) (strbuf-push-byte! sb4 80))
+         ((sb6 !strbuf) (strbuf-push-byte! sb5 96))
+         ((sb7 !strbuf) (strbuf-push-byte! sb6 (fxand (fx+ (fxshr i 8) 1) 255)))
+         ((sb8 !strbuf) (strbuf-push-byte! sb7 (fxand i 255))))
+    (strbuf-to-str sb8)))
+
+;; Build an 8-byte parent_span_id (all zero for root i == 0, non-zero otherwise).
+(def- make-parent-id ((i i64)) -> str
+  (if (fx= i 0)
+    (let* (((s0 !strbuf) (strbuf-new 8))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s0 0) 0) 0) 0))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 0) 0) 0) 0)))
+      (strbuf-to-str s2))
+    (let* (((s0 !strbuf) (strbuf-new 8))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s0 160) 176) 192) 208))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 224) 240) 0) 1)))
+      (strbuf-to-str s2))))
+
+;; Construct exact 64-bit timestamp OtelU64 for 1700000000000000000 + delta-ns (no 61-bit overflow).
+;; 1700000000000000000 = hi32 395812094, lo32 908722176.
+(def- make-ts-u64 ((delta i64)) -> pw/OtelU64
+  (let* ((lo0 (fx+ 908722176 delta))
+         (carry (fxshr lo0 32))
+         (lo (fxand lo0 4294967295))
+         (hi (fx+ 395812094 carry)))
+    (pw/make-otelu64 hi lo)))
+
+;; Compute 32-bit FNV-1a hash of byte string s for cross-language wire-parity verification.
+(def- fnv1a-32-loop ((s str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n)
+    h
+    (let* ((x (fxxor h (byte s i)))
+           (m (fxand (fx* x 16777619) 4294967295)))
+      (fnv1a-32-loop s (fx+ i 1) n m))))
+
+;; Compute unsigned 32-bit FNV-1a digest of byte string s.
+(def- fnv1a-32 ((s str)) -> i64
+  (fnv1a-32-loop s 0 (len s) 2166136261))
+
+;; ---------------------------------------------------------------------------
+;; W2a: SDK-Disabled (No Active Provider)
+;; ---------------------------------------------------------------------------
+
+;; Emit n spans while provider is inactive (state == 0).
+(def- w2a-loop ((i i64) (n i64) (acc i64)) -> i64 !trace
+  (if (fx>= i n)
+    acc
+    (let ((v (with-span "w2a.op" nil (fx+ acc 1))))
+      (w2a-loop (fx+ i 1) n v))))
+
+;; Run W2a and print standardized RESULT metrics.
+(def- cmd-w2a ((args (list str))) -> i64 (!trace !io)
+  (let* ((n (parse-pos args 1 10000000))
+         (_warm (w2a-loop 0 10000 0))
+         (t0 (sys-time-ns))
+         (chk (w2a-loop 0 n 0))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1)))
+    (print (cat "RESULT workload=w2a iters=" (str n)
+                " elapsed_ns=" (str dt)
+                " checksum=" (str chk)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; W2b: Active Provider, AlwaysOff / Sampled-Out With Full W3C Propagation
+;; ---------------------------------------------------------------------------
+
+;; Emit n sampled-out spans under active W3C context with attributes skipped in mode 1.
+(def- w2b-loop ((i i64) (n i64) (acc i64)) -> i64 !trace
+  (if (fx>= i n)
+    acc
+    (let ((v (with-span "w2b.op" (list (otel-kv-i64 "iter" i)) (fx+ acc 1))))
+      (w2b-loop (fx+ i 1) n v))))
+
+;; Run W2b with AlwaysOff sampler and active W3C context propagation.
+(def- cmd-w2b ((args (list str))) -> i64 (!trace !io)
+  (let* ((n (parse-pos args 1 10000000))
+         (cap (cdr (otel-claim-drain-cap)))
+         (inc (cdr (otel-provider-activate cap 4096 4194304)))
+         (_s (otel-set-sampler-cfg cap 0 0))
+         (root-ctx (match (oct/otel-traceparent-to-ctx "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" t)
+                     ((res/Ok c) c)
+                     ((res/Err _) (error "bad root ctx"))))
+         (res-pair (otel-with-ctx root-ctx "congo=t61rcWkgMzE" "user=42"
+                     (let* ((_warm (w2b-loop 0 10000 0))
+                            (t0 (sys-time-ns))
+                            (chk (w2b-loop 0 n 0))
+                            (t1 (sys-time-ns)))
+                       (cons chk (if (fx> t1 t0) (fx- t1 t0) 1)))))
+         (st (cdr (otel-stats-snapshot cap)))
+         (_bs (otel-provider-begin-shutdown cap))
+         (_fs (otel-provider-finish-shutdown cap t inc))
+         (_rl (otel-release-drain-cap cap)))
+    (print (cat "RESULT workload=w2b iters=" (str n)
+                " elapsed_ns=" (str (cdr res-pair))
+                " drained=" (str (at st 0))
+                " dropped=" (str (at st 1))
+                " checksum=" (str (car res-pair))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; W3b-sat: Saturation Drop-on-Full Throughput (Producer Hot Path Under Full Ring)
+;; ---------------------------------------------------------------------------
+
+;; Emit n sampled-in spans with one scalar i64 attribute into the active shard.
+(def- w3b-loop ((i i64) (n i64) (acc i64)) -> i64 !trace
+  (if (fx>= i n)
+    acc
+    (let ((v (with-span "w3.span" (list (otel-kv-i64 "seq" i)) (fx+ acc 1))))
+      (w3b-loop (fx+ i 1) n v))))
+
+;; Run W3b-sat by filling the ring first, then timing n drop-on-full spans.
+(def- cmd-w3b-sat ((args (list str))) -> i64 (!trace !io)
+  (let* ((n (parse-pos args 1 1000000))
+         (cap (cdr (otel-claim-drain-cap)))
+         (inc (cdr (otel-provider-activate cap 4096 4194304)))
+         (_s (otel-set-sampler-cfg cap 1 0))
+         (_fill (w3b-loop 0 2048 0))
+         (st0 (cdr (otel-stats-snapshot cap)))
+         (drop0 (at st0 1))
+         (t0 (sys-time-ns))
+         (chk (w3b-loop 0 n 0))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1))
+         (st1 (cdr (otel-stats-snapshot cap)))
+         (dropped (fx- (at st1 1) drop0))
+         (_bs (otel-provider-begin-shutdown cap))
+         (_fs (otel-provider-finish-shutdown cap nil inc))
+         (_rl (otel-release-drain-cap cap)))
+    (print (cat "RESULT workload=w3b_sat iters=" (str n)
+                " elapsed_ns=" (str dt)
+                " dropped=" (str dropped)
+                " checksum=" (str chk)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; W4: W3C traceparent + tracestate + baggage Round-Trip (1M iterations)
+;; ---------------------------------------------------------------------------
+
+;; Compute byte-content mix for one formatted W3C (tp . (ts . bag)) triple (uses first/last bytes + lengths).
+(def- w4-mix ((tp str) (ts str) (bag str)) -> i64
+  (let ((n0 (len tp))
+        (n1 (len ts))
+        (n2 (len bag)))
+    (fx+ (fx+ n0 (fx+ n1 n2))
+      (fxxor (if (fx> n0 0) (byte tp (fx- n0 1)) 0)
+        (fxxor (if (fx> n1 0) (byte ts 0) 0)
+               (if (fx> n2 0) (byte bag (fx- n2 1)) 0))))))
+
+;; Run one W4 parse+format round-trip and return its content+length mix.
+(def- w4-one ((tp str) (ts str) (bag str)) -> i64
+  (match (oct/otel-bundle-parse tp ts bag t)
+    ((res/Err _) (error "w4 parse failed"))
+    ((res/Ok b)
+     (match (oct/otel-bundle-format b)
+       ((res/Err _) (error "w4 format failed"))
+       ((res/Ok p) (w4-mix (car p) (car (cdr p)) (cdr (cdr p))))))))
+
+;; Format one W4 fixture into "tp|ts|bag" for cross-language full-byte FNV-1a verification.
+(def- w4-fixture-str ((tp str) (ts str) (bag str)) -> str
+  (match (oct/otel-bundle-parse tp ts bag t)
+    ((res/Err _) (error "w4 fixture parse failed"))
+    ((res/Ok b)
+     (match (oct/otel-bundle-format b)
+       ((res/Err _) (error "w4 fixture format failed"))
+       ((res/Ok p) (cat (car p) "|" (car (cdr p)) "|" (cdr (cdr p))))))))
+
+;; Execute n iterations cycling across 4 W3C fixtures (2 canonical + 2 non-canonical/dup-key).
+(def- w4-loop ((i i64) (n i64) (tps (vec str)) (tss (vec str)) (bags (vec str)) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((idx (fxand i 3))
+           (d (w4-one (at tps idx) (at tss idx) (at bags idx))))
+      (w4-loop (fx+ i 1) n tps tss bags (fx+ acc d)))))
+
+;; Run W4 across canonical and non-canonical fixtures and print standardized RESULT metrics + full byte FNV-1a.
+(def- cmd-w4 ((args (list str))) -> i64 !io
+  (let* ((n (parse-pos args 1 1000000))
+         (tp0 "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+         (tp1 "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00")
+         (tps (vec tp0 tp1 tp0 tp1))
+         (tss (vec "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+                   "vendor1=val1,vendor2=val2,vendor3=val3"
+                   " rojo=00f067aa0ba902b7 , congo=t61rcWkgMzE "
+                   "congo=t61rcWkgMzE"))
+         (bags (vec "userId=alice,serverNode=DF%2028,isProduction=false"
+                    "tenant=acme,region=us-west,tier=gold"
+                    "env=dev, userId=alice, env=prod"
+                    " k1 = v1%20a;prop=1 , k2 = v2 "))
+         (all-fix (cat (w4-fixture-str (at tps 0) (at tss 0) (at bags 0)) "\n"
+                       (w4-fixture-str (at tps 1) (at tss 1) (at bags 1)) "\n"
+                       (w4-fixture-str (at tps 2) (at tss 2) (at bags 2)) "\n"
+                       (w4-fixture-str (at tps 3) (at tss 3) (at bags 3))))
+         (fix-h32 (fnv1a-32 all-fix))
+         (_warm (w4-loop 0 2000 tps tss bags 0))
+         (t0 (sys-time-ns))
+         (chk (w4-loop 0 n tps tss bags 0))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1)))
+    (print (cat "RESULT workload=w4 iters=" (str n)
+                " elapsed_ns=" (str dt)
+                " fixtures_fnv1a=" (str fix-h32)
+                " checksum=" (str chk)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; W5: OTLP/Protobuf v1.3.2 Batch Encode (1,000 x 512 spans)
+;; ---------------------------------------------------------------------------
+
+;; Construct one realistic HTTP SERVER OtelRawSpan for index i in 0..511.
+(def- make-w5-span ((i i64)) -> pw/OtelRawSpan
+  (let* ((attrs (vec (pw/make-otelattr "http.request.method" (pw/OVStr "GET"))
+                     (pw/make-otelattr "url.path" (pw/OVStr "/api/v1/orders"))
+                     (pw/make-otelattr "http.response.status_code" (pw/OVInt64 (pw/make-otelu64 0 200)))
+                     (pw/make-otelattr "net.peer.port" (pw/OVInt64 (pw/make-otelu64 0 (fx+ 443 (fxand i 63)))))))
+         (st-ns (make-ts-u64 (fx* i 1000)))
+         (en-ns (make-ts-u64 (fx+ (fx* i 1000) 250000))))
+    (pw/make-otelrawspan
+      (make-trace-id i) (make-span-id i) (make-parent-id i)
+      1 t (fx= (fxand i 1) 1) 2 1 "" "congo=t61rcWkgMzE" "GET /api/v1/orders"
+      st-ns en-ns 0 0 0 attrs (vec) (vec))))
+
+;; Populate a vector of n OtelRawSpan records in place.
+(def- build-w5-spans ((i i64) (n i64) (dst (!vec pw/OtelRawSpan))) -> (vec pw/OtelRawSpan)
+  (if (fx>= i n)
+    dst
+    (build-w5-spans (fx+ i 1) n (put dst i (make-w5-span i)))))
+
+;; Encode batches x 512 spans into OTLP/Protobuf v1.3.2 wire bytes.
+(def- w5-loop ((i i64) (batches i64) (r pw/OtelResource) (sc pw/OtelScope)
+               (spans (vec pw/OtelRawSpan)) (schema str) (acc i64)) -> i64
+  (if (fx>= i batches)
+    acc
+    (let ((wire (pw/otel-pb-encode-trace-request r sc spans schema)))
+      (w5-loop (fx+ i 1) batches r sc spans schema (fx+ acc (len wire))))))
+
+;; Run W5 and print standardized RESULT metrics plus exact byte length, FNV-1a digest, and optional sample dump.
+(def- cmd-w5 ((args (list str))) -> i64 (!io !fs)
+  (let* ((batches (parse-pos args 1 1000))
+         (dump-path (if (fx> (len args) 2) (nth 2 args) ""))
+         (r (pw/make-otelresource
+              (vec (pw/make-otelattr "service.name" (pw/OVStr "otel-bench-svc"))
+                   (pw/make-otelattr "service.version" (pw/OVStr "1.0.0"))
+                   (pw/make-otelattr "deployment.environment" (pw/OVStr "production")))
+              0))
+         (sc (pw/make-otelscope "alien.otel.bench" "1.3.2" (vec) 0))
+         (schema "https://opentelemetry.io/schemas/1.26.0")
+         (dummy (make-w5-span 0))
+         (spans (build-w5-spans 0 512 (vec-make 512 dummy)))
+         (sample (pw/otel-pb-encode-trace-request r sc spans schema))
+         (_dmp (if (fx> (len dump-path) 0) (write-file dump-path sample) nil))
+         (blen (len sample))
+         (h32 (fnv1a-32 sample))
+         (_warm (w5-loop 0 5 r sc spans schema 0))
+         (t0 (sys-time-ns))
+         (tot-bytes (w5-loop 0 batches r sc spans schema 0))
+         (t1 (sys-time-ns))
+         (dt (if (fx> t1 t0) (fx- t1 t0) 1)))
+    (print (cat "RESULT workload=w5 batches=" (str batches)
+                " spans_per_batch=512"
+                " elapsed_ns=" (str dt)
+                " batch_bytes=" (str blen)
+                " fnv1a_32=" (str h32)
+                " total_bytes=" (str tot-bytes)))
+    0))
+
+;; CLI entrypoint dispatching W2a, W2b, W3b-sat, W4, and W5.
+(def xa-cli-main () -> i64 (!trace !io !fs)
+  (let ((args (cli-args)))
+    (if (null args)
+      (progn (print "Usage: alien_w2_w5 -- <w2a|w2b|w3b_sat|w4|w5> [args]") 2)
+      (let ((cmd (car args)))
+        (cond
+          ((equal cmd "w2a") (cmd-w2a args))
+          ((equal cmd "w2b") (cmd-w2b args))
+          ((equal cmd "w3b_sat") (cmd-w3b-sat args))
+          ((equal cmd "w4") (cmd-w4 args))
+          ((equal cmd "w5") (cmd-w5 args))
+          (t (progn (print (cat "unknown cmd: " cmd)) 2)))))))
