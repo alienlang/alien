@@ -2670,20 +2670,37 @@
             (t30 (if (or all-p (equal section "m11"))
                    (run-modes repo-dir alien "m11_bug_swarm_neon2_r42_test" "tests/ml/m11_bug_swarm_neon2_r42_test.aln"
                      nil "M11_BUG_SWARM_NEON2_R42_ALL_PASSED" (ml-modes) t29)
-                   t29)))
+                   t29))
+            (t31 (if (or all-p (equal section "serve"))
+                   (run-serve repo-dir alien t30)
+                   t30)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t30)
-         t30)))))
+         (run-cli repo-dir alien tmp-dir t31)
+         t31)))))
+
+;; Run AlienServe CPU host C++ test (self-contained mock CUDA + verbatim k_sample_rows) and real-engine ACR E2E suite.
+(def- run-serve ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
+  (let* ((tbase (sh/getenv-or "TMPDIR" "/tmp"))
+         (bdir (cat tbase "/as_host_build_" (str (sys-time-ns))))
+         (t1 (run-marker-check repo-dir
+               "alien_serve_host_test (CPU mock CUDA + verbatim k_sample_rows)"
+               (list "sh" "-c" (cat "trap 'rm -rf " bdir "' EXIT; make -C ext/ml/serve BUILD_DIR=" bdir " test-host"))
+               nil
+               "[PASS] alien_serve_host_test:"
+               tally))
+         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2))))
+    (run-modes repo-dir alien "alien_serve_e2e_test" "tests/ml/alien_serve_e2e_test.aln"
+      (list "--acr") "ALIEN_SERVE_E2E_PASSED" modes t1)))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
+  "usage: tests/ml/run_ml_tests.aln [all|cpu|serve|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
 
-;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8).
+;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8 + serve).
 (def- cpu-ml-sections ((fast bool)) -> (list str)
   (if fast
-    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4")
-    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8")))
+    (list "m0" "m1a" "m1b" "m2b" "m3a" "m3b" "m4" "serve")
+    (list "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m8" "serve")))
 
 ;; Parse leading --fast, --full, --jobs N / -j N flags, returning #(jobs fast-mode rest err).
 ;; jobs=0 means unspecified; fast-mode is 'fast, 'full, or 'default.
@@ -2708,7 +2725,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
+         (valid-sections (list "all" "cpu" "serve" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))
@@ -2779,7 +2796,7 @@
          (cwd (or (sh/cwd) "."))
          (jlist (build-ml-par-jobs (car (sys-argv)) env cwd fast secs nil))
          (_ (print (cat "=== Running " (str (len secs)) " ML CPU suites (jobs="
-                        (str jobs) (if fast ", --fast: m0..m1b,m2b,m3a..m4 (-O2+GC64K)" ", --full: m0..m4,m8") ") ===")))
+                        (str jobs) (if fast ", --fast: m0..m1b,m2b,m3a..m4,serve (-O2+GC64K)" ", --full: m0..m4,m8,serve") ") ===")))
          (results (sh/run-parallel jobs jlist))
          (tally (report-ml-par results 0 0 (map) 0))
          (skips (at tally 2))
@@ -2809,7 +2826,8 @@
          (print (usage-str))
          (print "  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix")
          (print "  --jobs N         Parallel worker count for cpu suite (1..32; default 8)")
-         (print "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4 in --fast; adds m2a,m8 in --full)")
+         (print "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve in --fast; adds m2a,m8 in --full)")
+         (print "  serve            Run AlienServe CPU host test (mock CUDA + k_sample_rows) and real-engine ACR E2E suite")
          (print "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m8_llama         Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main)")
          (print "  verify           Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
