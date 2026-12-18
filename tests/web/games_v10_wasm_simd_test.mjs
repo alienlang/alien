@@ -243,7 +243,8 @@ function skipValType(buf, pos) {
 }
 
 // Strict fail-closed Wasm instruction decoder: bounds-checks every immediate and trailing `end` (0x0b),
-// and throws on any unrecognized opcode or reserved 0xfc/0xfd sub-opcode. Returns `{ simdOps, calls }`.
+// and throws on any unrecognized opcode or reserved 0xfc/0xfd sub-opcode.
+// Returns `{ simdOps, simdOffsets, coreOps, xorOffsets, calls, callSites, globalGets, globalSets, hasV128Type }`.
 function decodeFuncBodyFull(body) {
   let [ldecls, p] = readUleb(body, 0);
   let hasV128Type = false;
@@ -257,6 +258,9 @@ function decodeFuncBodyFull(body) {
   const coreOps = new Set();
   const xorOffsets = []; // byte offsets of `i64.xor` (0x85) in `body`
   const calls = new Set();
+  const callSites = []; // { off, fidx } for every `call` (0x10) and `return_call` (0x12)
+  const globalGets = []; // { off, gidx } for every `global.get` (0x23)
+  const globalSets = []; // { off, gidx } for every `global.set` (0x24)
   const end = body.length;
   const ctrl = ['fn'];
   while (p < end) {
@@ -295,10 +299,13 @@ function decodeFuncBodyFull(body) {
     } else if (op === 0x10 || op === 0x12) {
       let cidx; [cidx, p] = readUleb(body, p);
       calls.add(cidx);
+      callSites.push({ off: opPos, fidx: cidx });
     } else if (op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d ||
                op === 0x20 || op === 0x21 || op === 0x22 ||
                op === 0x23 || op === 0x24 || op === 0x25 || op === 0x26 || op === 0x3f || op === 0x40 || op === 0xd2) {
-      [, p] = readUleb(body, p);
+      let imm; [imm, p] = readUleb(body, p);
+      if (op === 0x23) globalGets.push({ off: opPos, gidx: imm });
+      else if (op === 0x24) globalSets.push({ off: opPos, gidx: imm });
     } else if (op === 0xd0) {
       const ht = body[p];
       if (ht === 0x70 || ht === 0x6f) p = skipFixed(body, p, 1);
@@ -350,7 +357,67 @@ function decodeFuncBodyFull(body) {
     }
   }
   if (ctrl.length !== 0) throw new Error(`unbalanced control nesting at end of body (depth=${ctrl.length})`);
-  return { simdOps, simdOffsets, coreOps, xorOffsets, calls, hasV128Type };
+  return { simdOps, simdOffsets, coreOps, xorOffsets, calls, callSites, globalGets, globalSets, hasV128Type };
+}
+
+function getCalledFrameHelpers(mod, dec) {
+  const hit = [];
+  for (const [nm, idxs] of mod.funcNames.entries()) {
+    if (!nm.startsWith('__wasm_pro') && !nm.startsWith('__wasm_epi')) continue;
+    for (const idx of idxs) {
+      if (dec.calls.has(idx)) hit.push(nm);
+    }
+  }
+  return hit;
+}
+
+// Dynamically discover compacted shadow-frame global indices ($fp, $ssp, and optional $tsb)
+// by inspecting __wasm_pro* and non-__wasm_epi1 __wasm_epi* helper bodies (__wasm_epi1 also writes $mvn).
+function getFrameGlobalIndices(mod) {
+  const globals = new Set();
+  for (const [nm, idxs] of mod.funcNames.entries()) {
+    if (!nm.startsWith('__wasm_pro') && !(nm.startsWith('__wasm_epi') && nm !== '__wasm_epi1')) continue;
+    for (const fidx of idxs) {
+      const li = fidx - mod.importedFuncs;
+      if (li < 0 || li >= mod.bodies.length) continue;
+      const dec = decodeFuncBodyFull(mod.bodies[li]);
+      for (const gs of dec.globalSets) globals.add(gs.gidx);
+      for (const gg of dec.globalGets) globals.add(gg.gidx);
+    }
+  }
+  return globals;
+}
+
+// Inspect both outlined (__wasm_pro* / __wasm_epi* calls) and inline (global.get / global.set on discovered
+// frame globals) shadow-frame activity along with exact instruction byte offsets inside `body`.
+function getFrameActivity(mod, dec, frameGlobals) {
+  const proIdxToName = new Map();
+  const epiIdxToName = new Map();
+  for (const [nm, idxs] of mod.funcNames.entries()) {
+    if (nm.startsWith('__wasm_pro')) {
+      for (const idx of idxs) proIdxToName.set(idx, nm);
+    } else if (nm.startsWith('__wasm_epi')) {
+      for (const idx of idxs) epiIdxToName.set(idx, nm);
+    }
+  }
+  const proHelpers = [];
+  const epiHelpers = [];
+  const proCallOffsets = [];
+  const epiCallOffsets = [];
+  for (const cs of dec.callSites) {
+    if (proIdxToName.has(cs.fidx)) {
+      proHelpers.push(proIdxToName.get(cs.fidx));
+      proCallOffsets.push(cs.off);
+    } else if (epiIdxToName.has(cs.fidx)) {
+      epiHelpers.push(epiIdxToName.get(cs.fidx));
+      epiCallOffsets.push(cs.off);
+    }
+  }
+  const frameGlobalGets = dec.globalGets.filter((g) => frameGlobals.has(g.gidx));
+  const frameGlobalSets = dec.globalSets.filter((g) => frameGlobals.has(g.gidx));
+  const proOffsets = [...proCallOffsets, ...frameGlobalSets.map((g) => g.off)];
+  const minProOff = proOffsets.length > 0 ? Math.min(...proOffsets) : Infinity;
+  return { proHelpers, epiHelpers, proCallOffsets, epiCallOffsets, frameGlobalGets, frameGlobalSets, proOffsets, minProOff };
 }
 
 function decodeFuncBody(body) { return decodeFuncBodyFull(body).simdOps; }
@@ -459,6 +526,72 @@ function selfTestDecoder() {
     const ops = decodeFuncBody(new Uint8Array(bytes));
     assert.ok(ops.has(sub) && [...ops].some(isF64x2OrMask), `Expected f64x2 op 0x${sub.toString(16)} to be classified`);
   }
+  // 4. Synthetic module with 1 imported function + defined __wasm_pro/__wasm_epi1/caller_fn/inline_pro_fn:
+  //    unit-tests import-offset index handling, getFrameGlobalIndices (__wasm_epi1 $mvn exclusion),
+  //    getCalledFrameHelpers, callSites/globalGets/globalSets offsets, and getFrameActivity (outlined & inline).
+  const encStr = (s) => { const b = [...Buffer.from(s, 'utf8')]; assert.ok(b.length < 128); return [b.length, ...b]; };
+  const encSec = (id, payload) => { assert.ok(payload.length < 128); return [id, payload.length, ...payload]; };
+  const encBody = (bytes) => { assert.ok(bytes.length < 128); return [bytes.length, ...bytes]; };
+  const nameEntries = [
+    [0, 'imp_fn'],
+    [1, '__wasm_pro'],
+    [2, '__wasm_epi1'],
+    [3, 'caller_fn'],
+    [4, 'inline_pro_fn'],
+  ];
+  const nameSubPayload = [nameEntries.length, ...nameEntries.flatMap(([idx, nm]) => [idx, ...encStr(nm)])];
+  assert.ok(nameSubPayload.length < 128);
+  const nameSecPayload = [...encStr('name'), 0x01, nameSubPayload.length, ...nameSubPayload];
+  const synthFrameMod = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...encSec(1, [0x01, 0x60, 0x00, 0x00]), // 1 type: () -> ()
+    ...encSec(2, [0x01, ...encStr('e'), ...encStr('i'), 0x00, 0x00]), // 1 imported func at fidx 0
+    ...encSec(3, [0x04, 0x00, 0x00, 0x00, 0x00]), // 4 defined funcs at fidx 1..4
+    ...encSec(10, [
+      0x04,
+      // fidx 1 (local 0) = __wasm_pro: reads/writes frame globals 2 and 3
+      ...encBody([0x00, 0x23, 0x02, 0x24, 0x02, 0x23, 0x03, 0x24, 0x03, 0x0b]),
+      // fidx 2 (local 1) = __wasm_epi1: writes non-frame global 4 ($mvn) plus frame global 2
+      ...encBody([0x00, 0x41, 0x01, 0x24, 0x04, 0x23, 0x02, 0x24, 0x02, 0x0b]),
+      // fidx 3 (local 2) = caller_fn: call __wasm_pro@1, f64x2.lt@3(sub@4), global.set 4@7, global.get 3@9, global.set 3@11, call imp_fn@13
+      ...encBody([0x00, 0x10, 0x01, 0xfd, 0x49, 0x41, 0x01, 0x24, 0x04, 0x23, 0x03, 0x24, 0x03, 0x10, 0x00, 0x0b]),
+      // fidx 4 (local 3) = inline_pro_fn: no helper calls, inline global.set 3@3 before f64x2.lt@5(sub@6)
+      ...encBody([0x00, 0x23, 0x03, 0x24, 0x03, 0xfd, 0x49, 0x0b]),
+    ]),
+    ...encSec(0, nameSecPayload),
+  ]);
+  const sCaller = getNamedBodyInfo(synthFrameMod, 'caller_fn');
+  assert.equal(sCaller.mod.importedFuncs, 1, 'Synthetic frame module must parse 1 imported function');
+  assert.equal(sCaller.fidx, 3, 'caller_fn must resolve to global fidx 3 after 1 import');
+  const sFrameGlobals = getFrameGlobalIndices(sCaller.mod);
+  assert.deepEqual([...sFrameGlobals].sort((a, b) => a - b), [2, 3],
+    'getFrameGlobalIndices must extract globals [2, 3] from __wasm_pro (index >= nImports) and exclude $mvn global 4 from __wasm_epi1');
+  const sCallerDec = decodeFuncBodyFull(sCaller.body);
+  assert.deepEqual(getCalledFrameHelpers(sCaller.mod, sCallerDec), ['__wasm_pro'],
+    'getCalledFrameHelpers must identify __wasm_pro across import offset');
+  assert.deepEqual(sCallerDec.callSites, [{ off: 1, fidx: 1 }, { off: 13, fidx: 0 }],
+    'decodeFuncBodyFull must record exact callSite offsets and global func indices');
+  assert.deepEqual(sCallerDec.globalGets, [{ off: 9, gidx: 3 }],
+    'decodeFuncBodyFull must record exact global.get offsets and indices');
+  assert.deepEqual(sCallerDec.globalSets, [{ off: 7, gidx: 4 }, { off: 11, gidx: 3 }],
+    'decodeFuncBodyFull must record exact global.set offsets and indices');
+  const sCallerFrame = getFrameActivity(sCaller.mod, sCallerDec, sFrameGlobals);
+  assert.deepEqual(sCallerFrame.proCallOffsets, [1]);
+  assert.deepEqual(sCallerFrame.frameGlobalGets, [{ off: 9, gidx: 3 }]);
+  assert.deepEqual(sCallerFrame.frameGlobalSets, [{ off: 11, gidx: 3 }],
+    'getFrameActivity must filter out non-frame global.set 4 ($mvn)');
+  assert.equal(sCallerFrame.minProOff, 1);
+  assert.ok(sCallerFrame.minProOff < sCallerDec.simdOffsets.get(0x49)[0] - 1,
+    'caller_fn outlined prologue offset 1 must precede f64x2.lt opcode offset 3');
+  const sInline = getNamedBodyInfo(synthFrameMod, 'inline_pro_fn');
+  const sInlineDec = decodeFuncBodyFull(sInline.body);
+  assert.deepEqual(getCalledFrameHelpers(sInline.mod, sInlineDec), [],
+    'inline_pro_fn has 0 outlined helper calls');
+  const sInlineFrame = getFrameActivity(sInline.mod, sInlineDec, sFrameGlobals);
+  assert.deepEqual(sInlineFrame.frameGlobalSets, [{ off: 3, gidx: 3 }],
+    'getFrameActivity must detect inline frame global.set even with 0 helper calls');
+  assert.ok(sInlineFrame.minProOff < sInlineDec.simdOffsets.get(0x49)[0] - 1,
+    'inline_pro_fn inline prologue offset 3 must precede f64x2.lt opcode offset 5');
 }
 
 function compileWasm(srcPath, outPath, extraArgs) {
@@ -531,22 +664,79 @@ function main() {
       (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j
         (find-hit-cold xs ys (fx+ j 1) n xi yi)))
     (fx+ (cold-alloc n) 1)))
+(def- cold-loop ((xs &f64-vec) (ys &f64-vec) (i i64) (iters i64) (acc i64)) -> i64
+  (if (fx< i iters)
+    (let ((xi (if (fx= (fxand i 63) 0) 1000.0 0.0)))
+      (cold-loop xs ys (fx+ i 1) iters (fx+ acc (fx+ 1 (find-hit-cold xs ys 0 9 xi 0.0)))))
+    acc))
 (def- run-cold () -> i64
   (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))
         (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)))
     (find-hit-cold xs ys 0 9 0.0 0.0)))
+(def- run-cold-loop ((iters i64)) -> i64
+  (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))
+        (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)))
+    (cold-loop xs ys 0 iters 0)))
 (export-c "run_cold" run-cold () -> i32)
+(export-c "run_cold_loop" run-cold-loop ((iters i32)) -> i32)
+`);
+    const framedSrc = path.join(tmp, 'only_framed_dir.aln');
+    fs.writeFileSync(framedSrc, `
+(def- cold-alloc ((n i64)) -> i64
+  (let ((v (f64-vec-make (if (fx> n 0) n 1) 0.0)))
+    (f64-vec-len v)))
+(def- find-hit-framed ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64
+  (if (fx< j n)
+    (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)))
+      (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j
+        (find-hit-framed xs ys (fx+ j 1) n xi yi)))
+    (fx+ (cold-alloc n) (f64->int (f64-vec-ref xs 0)))))
+(def- framed-loop ((xs &f64-vec) (ys &f64-vec) (i i64) (iters i64) (acc i64)) -> i64
+  (if (fx< i iters)
+    (let ((xi (if (fx= (fxand i 63) 0) 1000.0 0.0)))
+      (framed-loop xs ys (fx+ i 1) iters (fx+ acc (fx+ 1 (find-hit-framed xs ys 0 9 xi 0.0)))))
+    acc))
+(def- run-framed () -> i64
+  (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))
+        (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)))
+    (find-hit-framed xs ys 0 9 0.0 0.0)))
+(def- run-framed-loop ((iters i64)) -> i64
+  (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))
+        (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)))
+    (framed-loop xs ys 0 iters 0)))
+(export-c "run_framed" run-framed () -> i32)
+(export-c "run_framed_loop" run-framed-loop ((iters i32)) -> i32)
+`);
+    const recSrc = path.join(tmp, 'only_rec_dir.aln');
+    fs.writeFileSync(recSrc, `
+(def- cold-rec ((n i64)) -> i64
+  (if (fx<= n 0) 0 (fx+ 1 (cold-rec (fx- n 1)))))
+(def- find-hit-rec ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (xi f64) (yi f64)) -> i64
+  (if (fx< j n)
+    (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)))
+      (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j
+        (find-hit-rec xs ys (fx+ j 1) n xi yi)))
+    (fx+ (cold-rec n) 1)))
+(def- run-rec () -> i64
+  (let ((xs (f64-vec-set (f64-vec-make 9 100.0) 3 0.0))
+        (ys (f64-vec-set (f64-vec-make 9 100.0) 3 0.0)))
+    (find-hit-rec xs ys 0 9 0.0 0.0)))
+(export-c "run_rec" run-rec () -> i32)
 `);
     const posSimdPath = path.join(tmp, 'pos_simd.wasm');
     const posScalarPath = path.join(tmp, 'pos_scalar.wasm');
     const rejSimdPath = path.join(tmp, 'rej_simd.wasm');
     const dirSimdPath = path.join(tmp, 'dir_simd.wasm');
     const coldSimdPath = path.join(tmp, 'cold_simd.wasm');
+    const framedSimdPath = path.join(tmp, 'framed_simd.wasm');
+    const recSimdPath = path.join(tmp, 'rec_simd.wasm');
     const posSimd = compileWasm(posSrc, posSimdPath, []);
     const posScalar = compileWasm(posSrc, posScalarPath, ['--wasm-no-simd']);
     const rejSimd = compileWasm(rejSrc, rejSimdPath, []);
     const dirSimd = compileWasm(dirSrc, dirSimdPath, []);
     const coldSimd = compileWasm(coldSrc, coldSimdPath, []);
+    const framedSimd = compileWasm(framedSrc, framedSimdPath, []);
+    const recSimd = compileWasm(recSrc, recSimdPath, []);
 
     // 0x49 (73) = f64x2.lt; 0xc4 (196) = i64x2.bitmask.
     // Exact function-body identity + call-graph reachability from exported entry points + whole-module invariants:
@@ -625,14 +815,43 @@ function main() {
     dirMutInst.exports.alien_lib_init();
     assert.equal(Number(dirMutInst.exports.run_dir()), 0, 'Dynamic dir-ret witness: mutating f64x2.lt->gt must return 0 directly');
 
-    // Negative dir-ret exclusion witness (`framed`/`cold-wrap`): `find-hit-cold` has the exact same direct-return
-    // hit block as `find-hit-dir` plus a cold allocating exit (`cold-alloc`). It STILL executes the SIMD pre-loop
-    // (f64x2.lt->eq flips 3 -> 10), but MUST NOT use raw Wasm `return` (f64x2.lt->gt falls back to scalar -> 3, not 0).
+    // Unframed `no-nat-pure` dir-ret witness: `find-hit-cold` has K=S=R=0 (neither xs nor ys is live across
+    // `cold-alloc`), and `xa-be-wasm-rt-safe-set` proves `cold-alloc` -> `rt_f64_vec_make` is strictly acyclic
+    // bounded-depth, so `find-hit-cold` is genuinely unframed (0 outlined frame helpers AND 0 inline accesses
+    // to dynamically discovered $fp/$ssp globals) and safely uses raw Wasm `return` (`f64x2.lt->eq` flips 3 -> 10;
+    // `f64x2.lt->gt` returns 0 directly; 100,000 in-module calls inside a single export activation show 0 leak).
+    const LOOP_ITERS = 100000;
+    const LOOP_MISSES = Math.ceil(LOOP_ITERS / 64); // i = 0, 64, 128, ... => 1563
+    const LOOP_HITS = LOOP_ITERS - LOOP_MISSES; // 98437
+    const COLD_LOOP_WANT = LOOP_HITS * (1 + 3) + LOOP_MISSES * (1 + 10); // 410941
+    const COLD_LOOP_GT_WANT = LOOP_ITERS * (1 + 0); // 100000 (distinct from export-c error sentinel 0)
+    const FRAMED_LOOP_WANT = LOOP_HITS * (1 + 3) + LOOP_MISSES * (1 + 109); // 565678
+
     const coldInfo = getNamedBodyInfo(coldSimd, 'find-hit-cold');
+    const runColdInfo = getNamedBodyInfo(coldSimd, 'run-cold');
+    const coldLoopInfo = getNamedBodyInfo(coldSimd, 'cold-loop');
     assertExportReaches(coldInfo.mod, 'run_cold', coldInfo.fidx);
+    assertExportReaches(coldInfo.mod, 'run_cold_loop', coldLoopInfo.fidx);
+    assertExportReaches(coldInfo.mod, 'run_cold_loop', coldInfo.fidx);
+    const coldFrameGlobals = getFrameGlobalIndices(coldInfo.mod);
+    assert.ok(coldFrameGlobals.size >= 2,
+      `Non-vacuity control: coldSimd must discover >= 2 frame globals ($fp/$ssp), got ${coldFrameGlobals.size}`);
+    const runColdFrame = getFrameActivity(coldInfo.mod, decodeFuncBodyFull(runColdInfo.body), coldFrameGlobals);
+    assert.ok(runColdFrame.proHelpers.length > 0 && runColdFrame.epiHelpers.length > 0,
+      'Non-vacuity control: run-cold must call __wasm_pro* and __wasm_epi* helpers');
+    const coldLoopDec = decodeFuncBodyFull(coldLoopInfo.body);
+    assert.ok(coldLoopDec.calls.has(coldInfo.fidx),
+      'cold-loop must call find-hit-cold directly (must not inline it away)');
     const coldDec = decodeFuncBodyFull(coldInfo.body);
+    const coldFrame = getFrameActivity(coldInfo.mod, coldDec, coldFrameGlobals);
+    assert.deepEqual(getCalledFrameHelpers(coldInfo.mod, coldDec), [],
+      'find-hit-cold (no-nat-pure, K=0) must emit 0 shadow-frame prologue/epilogue calls');
+    assert.deepEqual(coldFrame.frameGlobalGets, [],
+      'find-hit-cold must emit 0 inline global.get accesses on discovered frame globals ($fp/$ssp)');
+    assert.deepEqual(coldFrame.frameGlobalSets, [],
+      'find-hit-cold must emit 0 inline global.set accesses on discovered frame globals ($fp/$ssp)');
     const coldLtOff = coldDec.simdOffsets.get(0x49);
-    assert.equal(coldLtOff && coldLtOff.length, 1, 'find-hit-cold must still emit 1 f64x2.lt pre-loop');
+    assert.equal(coldLtOff && coldLtOff.length, 1, 'find-hit-cold must emit 1 f64x2.lt pre-loop');
     const coldBase = coldInfo.body.byteOffset - coldSimd.byteOffset;
     const coldMutEq = new Uint8Array(coldSimd); coldMutEq[coldBase + coldLtOff[0]] = 0x47;
     const coldMutGt = new Uint8Array(coldSimd); coldMutGt[coldBase + coldLtOff[0]] = 0x4a;
@@ -640,10 +859,108 @@ function main() {
     const coldMutGtPath = path.join(tmp, 'cold_mut_gt.wasm');
     fs.writeFileSync(coldMutEqPath, coldMutEq);
     fs.writeFileSync(coldMutGtPath, coldMutGt);
-    for (const [label, bytes, want] of [['cold_orig', coldSimd, 3], ['cold_eq', coldMutEq, 10], ['cold_gt_no_dir_ret', coldMutGt, 3]]) {
+    for (const [label, bytes, want, loopWant] of [
+      ['cold_orig', coldSimd, 3, COLD_LOOP_WANT],
+      ['cold_eq', coldMutEq, 10, null],
+      ['cold_gt_dir_ret', coldMutGt, 0, COLD_LOOP_GT_WANT],
+    ]) {
       const ci = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
       ci.exports.alien_lib_init();
       assert.equal(Number(ci.exports.run_cold()), want, `${label}: expected ${want}`);
+      if (loopWant !== null) {
+        assert.equal(Number(ci.exports.run_cold_loop(LOOP_ITERS)), loopWant,
+          `${label} in-module ${LOOP_ITERS}-iter loop: expected exact sum ${loopWant} with 0 shadow-stack overflow`);
+      }
+    }
+
+    // Entry-framed soundness witness (`framed`, K=1 GC root `xs` live across `cold-alloc`): `find-hit-framed`
+    // reads `xs[0]` after `(cold-alloc n)` so its shadow-frame prologue executes strictly BEFORE `f64x2.lt`
+    // (`minProOff < ltOff - 1`), meaning a live shadow frame is active at the SIMD hit. Emitting raw Wasm
+    // `return` there would skip `__wasm_epi` and leak shadow-stack frames on every hit. It STILL executes the
+    // SIMD pre-loop (`f64x2.lt->eq` flips 3 -> 109), MUST fall back to scalar (`f64x2.lt->gt` -> 3, not 0),
+    // and survives 100,000 in-module calls inside a single export activation with exact sum and 0 overflow.
+    const framedInfo = getNamedBodyInfo(framedSimd, 'find-hit-framed');
+    const runFramedInfo = getNamedBodyInfo(framedSimd, 'run-framed');
+    const framedLoopInfo = getNamedBodyInfo(framedSimd, 'framed-loop');
+    assertExportReaches(framedInfo.mod, 'run_framed', framedInfo.fidx);
+    assertExportReaches(framedInfo.mod, 'run_framed_loop', framedLoopInfo.fidx);
+    assertExportReaches(framedInfo.mod, 'run_framed_loop', framedInfo.fidx);
+    const framedFrameGlobals = getFrameGlobalIndices(framedInfo.mod);
+    assert.ok(framedFrameGlobals.size >= 2,
+      `Non-vacuity control: framedSimd must discover >= 2 frame globals ($fp/$ssp), got ${framedFrameGlobals.size}`);
+    const runFramedFrame = getFrameActivity(framedInfo.mod, decodeFuncBodyFull(runFramedInfo.body), framedFrameGlobals);
+    assert.ok(runFramedFrame.proHelpers.length > 0,
+      'Non-vacuity control: run-framed must call __wasm_pro*');
+    const framedLoopDec = decodeFuncBodyFull(framedLoopInfo.body);
+    assert.ok(framedLoopDec.calls.has(framedInfo.fidx),
+      'framed-loop must call find-hit-framed directly (must not inline it away)');
+    const framedDec = decodeFuncBodyFull(framedInfo.body);
+    const framedFrame = getFrameActivity(framedInfo.mod, framedDec, framedFrameGlobals);
+    const framedLtOff = framedDec.simdOffsets.get(0x49);
+    assert.equal(framedLtOff && framedLtOff.length, 1, 'find-hit-framed must still emit 1 f64x2.lt pre-loop');
+    assert.ok(framedFrame.proOffsets.length > 0 && framedFrame.minProOff < framedLtOff[0] - 1,
+      `find-hit-framed (K=1) must push its shadow frame strictly BEFORE f64x2.lt (minProOff=${framedFrame.minProOff}, ltOpOff=${framedLtOff[0] - 1})`);
+    assert.ok(framedFrame.epiCallOffsets.some((off) => off > framedLtOff[0]) ||
+              framedFrame.frameGlobalSets.some((gs) => gs.off > framedLtOff[0]),
+      'find-hit-framed must emit a frame epilogue after f64x2.lt');
+    const framedBase = framedInfo.body.byteOffset - framedSimd.byteOffset;
+    const framedMutEq = new Uint8Array(framedSimd); framedMutEq[framedBase + framedLtOff[0]] = 0x47;
+    const framedMutGt = new Uint8Array(framedSimd); framedMutGt[framedBase + framedLtOff[0]] = 0x4a;
+    const framedMutEqPath = path.join(tmp, 'framed_mut_eq.wasm');
+    const framedMutGtPath = path.join(tmp, 'framed_mut_gt.wasm');
+    fs.writeFileSync(framedMutEqPath, framedMutEq);
+    fs.writeFileSync(framedMutGtPath, framedMutGt);
+    for (const [label, bytes, want, loopWant] of [
+      ['framed_orig', framedSimd, 3, FRAMED_LOOP_WANT],
+      ['framed_eq', framedMutEq, 109, null],
+      ['framed_gt_no_dir_ret', framedMutGt, 3, FRAMED_LOOP_WANT],
+    ]) {
+      const fi = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+      fi.exports.alien_lib_init();
+      assert.equal(Number(fi.exports.run_framed()), want, `${label}: expected ${want}`);
+      if (loopWant !== null) {
+        assert.equal(Number(fi.exports.run_framed_loop(LOOP_ITERS)), loopWant,
+          `${label} in-module ${LOOP_ITERS}-iter loop: expected exact sum ${loopWant} with 0 shadow-stack overflow`);
+      }
+    }
+
+    // Current conservative-policy pin (NOT a soundness invariant): `find-hit-rec` calls recursive `cold-rec`
+    // only on the cold miss exit, so `sw-pro` shrink-wraps `__wasm_pro_nat` + inline `$ssp` restore AFTER the
+    // SIMD pre-loop (`minProOff > ltOff`). Its hot SIMD path is frameless, so dir-ret there would be sound;
+    // dir-ret is suppressed today by the conservative `(not (get fx "framed"))` and `(fx= (or (get fx "nat") 0) 0)`
+    // conjuncts in `src/xa_be_wasm_r5_leaf.aln` (`find-hit-rec` is an ssp-only frame, so `framed` is set because
+    // `nat > 0`). Relaxing both for shrink-wrapped prologues that do not dominate the SIMD hit block is legal
+    // and should update `rec_gt_policy_pin` from 3 to 0.
+    const recInfo = getNamedBodyInfo(recSimd, 'find-hit-rec');
+    const runRecInfo = getNamedBodyInfo(recSimd, 'run-rec');
+    assertExportReaches(recInfo.mod, 'run_rec', recInfo.fidx);
+    const recFrameGlobals = getFrameGlobalIndices(recInfo.mod);
+    assert.ok(recFrameGlobals.size >= 2,
+      `Non-vacuity control: recSimd must discover >= 2 frame globals ($fp/$ssp), got ${recFrameGlobals.size}`);
+    const runRecFrame = getFrameActivity(recInfo.mod, decodeFuncBodyFull(runRecInfo.body), recFrameGlobals);
+    assert.ok(runRecFrame.proHelpers.length > 0,
+      'Non-vacuity control: run-rec must call __wasm_pro*');
+    const recDec = decodeFuncBodyFull(recInfo.body);
+    const recFrame = getFrameActivity(recInfo.mod, recDec, recFrameGlobals);
+    const recLtOff = recDec.simdOffsets.get(0x49);
+    assert.equal(recLtOff && recLtOff.length, 1, 'find-hit-rec must still emit 1 f64x2.lt pre-loop');
+    assert.ok(recFrame.proCallOffsets.length > 0 && recFrame.minProOff > recLtOff[0],
+      `find-hit-rec policy pin must confirm shrink-wrapped prologue strictly AFTER f64x2.lt (minProOff=${recFrame.minProOff}, ltOff=${recLtOff[0]})`);
+    assert.ok(recFrame.frameGlobalGets.every((g) => g.off > recLtOff[0]),
+      'find-hit-rec policy pin must have zero frame-global reads before f64x2.lt');
+    assert.ok(recFrame.frameGlobalSets.some((gs) => gs.off > recFrame.minProOff),
+      'find-hit-rec policy pin must observe inline $ssp epilogue global.set after shrink-wrapped prologue');
+    const recBase = recInfo.body.byteOffset - recSimd.byteOffset;
+    const recMutEq = new Uint8Array(recSimd); recMutEq[recBase + recLtOff[0]] = 0x47;
+    const recMutGt = new Uint8Array(recSimd); recMutGt[recBase + recLtOff[0]] = 0x4a;
+    const recMutEqPath = path.join(tmp, 'rec_mut_eq.wasm');
+    const recMutGtPath = path.join(tmp, 'rec_mut_gt.wasm');
+    fs.writeFileSync(recMutEqPath, recMutEq);
+    fs.writeFileSync(recMutGtPath, recMutGt);
+    for (const [label, bytes, want] of [['rec_orig', recSimd, 3], ['rec_eq', recMutEq, 10], ['rec_gt_policy_pin', recMutGt, 3]]) {
+      const ri = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+      ri.exports.alien_lib_init();
+      assert.equal(Number(ri.exports.run_rec()), want, `${label}: expected ${want}`);
     }
 
     // Runtime verification of matched-pair isolated modules in Node V8 (both flag=0 and flag=1):
@@ -811,8 +1128,18 @@ function main() {
           [${JSON.stringify(dirSimdPath)}, 'run_dir', [[[], 3]]],
           [${JSON.stringify(dirMutPath)}, 'run_dir', [[[], 0]]],
           [${JSON.stringify(coldSimdPath)}, 'run_cold', [[[], 3]]],
+          [${JSON.stringify(coldSimdPath)}, 'run_cold_loop', [[[${LOOP_ITERS}], ${COLD_LOOP_WANT}]]],
           [${JSON.stringify(coldMutEqPath)}, 'run_cold', [[[], 10]]],
-          [${JSON.stringify(coldMutGtPath)}, 'run_cold', [[[], 3]]],
+          [${JSON.stringify(coldMutGtPath)}, 'run_cold', [[[], 0]]],
+          [${JSON.stringify(coldMutGtPath)}, 'run_cold_loop', [[[${LOOP_ITERS}], ${COLD_LOOP_GT_WANT}]]],
+          [${JSON.stringify(framedSimdPath)}, 'run_framed', [[[], 3]]],
+          [${JSON.stringify(framedSimdPath)}, 'run_framed_loop', [[[${LOOP_ITERS}], ${FRAMED_LOOP_WANT}]]],
+          [${JSON.stringify(framedMutEqPath)}, 'run_framed', [[[], 109]]],
+          [${JSON.stringify(framedMutGtPath)}, 'run_framed', [[[], 3]]],
+          [${JSON.stringify(framedMutGtPath)}, 'run_framed_loop', [[[${LOOP_ITERS}], ${FRAMED_LOOP_WANT}]]],
+          [${JSON.stringify(recSimdPath)}, 'run_rec', [[[], 3]]],
+          [${JSON.stringify(recMutEqPath)}, 'run_rec', [[[], 10]]],
+          [${JSON.stringify(recMutGtPath)}, 'run_rec', [[[], 3]]],
           [${JSON.stringify(ptw2SimdPath)}, 'run_ptw2', [[[8, 2], -4]]],
           [${JSON.stringify(posScalarPath)}, 'run_pos', [[[0], 3], [[1], 103]]],
           [${JSON.stringify(rejSimdPath)}, 'run_rej', [[[0], 9], [[1], 100]]],
