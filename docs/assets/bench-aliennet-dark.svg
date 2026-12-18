@@ -8,43 +8,43 @@
   <text x="16" y="80" font-size="16.2" font-weight="700" fill="#f0f6fc">Scalar Roots (Typed Alien-S S2)</text>
   <text x="16" y="99" font-size="13.0" fill="#94a3b8">Bar = Alien / slowest rival | shorter is faster</text>
   <text x="16" y="124" font-size="14.5" font-weight="700" fill="#f0f6fc">zone-v4</text>
-  <text x="370" y="124" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">2.97 ns (1.03x C | 1.0x R)</text>
+  <text x="370" y="124" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">2.96 ns (1.03x C | 1.01x R)</text>
   <rect x="16" y="131" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="131" width="343" height="10" rx="4" fill="#2dd4bf"/>
+  <rect x="16" y="131" width="342" height="10" rx="4" fill="#2dd4bf"/>
   <text x="16" y="164" font-size="14.5" font-weight="700" fill="#f0f6fc">zone-v6</text>
-  <text x="370" y="164" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">2.63 ns (1.16x C | 1.04x R)</text>
+  <text x="370" y="164" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">2.62 ns (1.17x C | 1.05x R)</text>
   <rect x="16" y="171" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="171" width="304" height="10" rx="4" fill="#2dd4bf"/>
+  <rect x="16" y="171" width="303" height="10" rx="4" fill="#2dd4bf"/>
   <text x="16" y="204" font-size="14.5" font-weight="700" fill="#f0f6fc">tx-chunk</text>
-  <text x="370" y="204" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">6.62 ns (0.98x C | 1.08x R)</text>
+  <text x="370" y="204" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">6.27 ns (1.03x C | 1.14x R)</text>
   <rect x="16" y="211" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="211" width="327" height="10" rx="4" fill="#2dd4bf"/>
+  <rect x="16" y="211" width="309" height="10" rx="4" fill="#2dd4bf"/>
   <text x="16" y="244" font-size="14.5" font-weight="700" fill="#f0f6fc">dial-ok</text>
-  <text x="370" y="244" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">10.38 ns (1.01x C | 1.3x R)</text>
+  <text x="370" y="244" text-anchor="end" font-size="14.2" font-weight="700" fill="#2dd4bf">10.35 ns (1.01x C | 1.3x R)</text>
   <rect x="16" y="251" width="354" height="10" rx="4" fill="#21262d"/>
   <rect x="16" y="251" width="272" height="10" rx="4" fill="#2dd4bf"/>
   <text x="16" y="292" font-size="16.2" font-weight="700" fill="#f0f6fc">Wire, Parser, HTTP/1.1 &amp; Broker</text>
   <text x="16" y="311" font-size="13.0" fill="#94a3b8">Bar = Alien / slowest rival | C = C11, R = Rust</text>
   <text x="16" y="336" font-size="14.5" font-weight="700" fill="#f0f6fc">l2l3-eth</text>
-  <text x="370" y="336" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">7.45 ns (1.1x C | 1.06x R)</text>
+  <text x="370" y="336" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">7.43 ns (1.1x C | 1.06x R)</text>
   <rect x="16" y="343" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="343" width="321" height="10" rx="4" fill="#38bdf8"/>
+  <rect x="16" y="343" width="320" height="10" rx="4" fill="#38bdf8"/>
   <text x="16" y="376" font-size="14.5" font-weight="700" fill="#f0f6fc">url-parse</text>
-  <text x="370" y="376" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">99.89 ns (2.76x C | 2.82x R)</text>
+  <text x="370" y="376" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">98.97 ns (2.78x C | 2.83x R)</text>
   <rect x="16" y="383" width="354" height="10" rx="4" fill="#21262d"/>
   <rect x="16" y="383" width="125" height="10" rx="4" fill="#38bdf8"/>
   <text x="16" y="416" font-size="14.5" font-weight="700" fill="#f0f6fc">policy</text>
-  <text x="370" y="416" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">137.15 ns (0.99x C | 1.28x R)</text>
+  <text x="370" y="416" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">113.45 ns (1.21x C | 1.55x R)</text>
   <rect x="16" y="423" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="423" width="276" height="10" rx="4" fill="#38bdf8"/>
+  <rect x="16" y="423" width="228" height="10" rx="4" fill="#38bdf8"/>
   <text x="16" y="456" font-size="14.5" font-weight="700" fill="#f0f6fc">http1</text>
-  <text x="370" y="456" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">129.30 ns (1.72x C | 3.0x R)</text>
+  <text x="370" y="456" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">182.90 ns (1.2x C | 2.1x R)</text>
   <rect x="16" y="463" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="463" width="118" height="10" rx="4" fill="#38bdf8"/>
+  <rect x="16" y="463" width="168" height="10" rx="4" fill="#38bdf8"/>
   <text x="16" y="496" font-size="14.5" font-weight="700" fill="#f0f6fc">broker</text>
-  <text x="370" y="496" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">798.00 ns (1.04x C | 1.31x R)</text>
+  <text x="370" y="496" text-anchor="end" font-size="14.2" font-weight="700" fill="#38bdf8">2025.66 ns (0.41x C | 0.52x R)</text>
   <rect x="16" y="503" width="354" height="10" rx="4" fill="#21262d"/>
-  <rect x="16" y="503" width="270" height="10" rx="4" fill="#38bdf8"/>
+  <rect x="16" y="503" width="354" height="10" rx="4" fill="#38bdf8"/>
   <text x="16" y="544" font-size="16.2" font-weight="700" fill="#f0f6fc">Static Footprint (T0 &amp; T1)</text>
   <text x="16" y="563" font-size="13.0" fill="#94a3b8">16 KiB A.6 static data design budget vs .o</text>
   <text x="16" y="588" font-size="14.5" font-weight="600" fill="#94a3b8">T0 net code / data</text>
@@ -52,10 +52,10 @@
   <text x="16" y="612" font-size="14.5" font-weight="600" fill="#94a3b8">T1 A.6 design budget</text>
   <text x="370" y="612" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">16,384 B | 0 B crypto</text>
   <text x="16" y="636" font-size="14.5" font-weight="600" fill="#94a3b8">T1 demo .o (.text)</text>
-  <text x="370" y="636" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1698.4 KiB</text>
+  <text x="370" y="636" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1368.0 KiB</text>
   <text x="16" y="660" font-size="14.5" font-weight="600" fill="#94a3b8">T1 demo .o (.data+.bss)</text>
-  <text x="370" y="660" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">127.0 KiB</text>
+  <text x="370" y="660" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">126.4 KiB</text>
   <rect x="16" y="678" width="354" height="48" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="1"/>
-  <text x="193" y="698" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">7/9 #1 vs C11 -O3 | 8/9 #1 vs Rust -O3</text>
+  <text x="193" y="698" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">8/9 #1 vs C11 -O3 | 8/9 #1 vs Rust -O3</text>
   <text x="193" y="716" text-anchor="middle" font-size="13.0" font-weight="700" fill="#2dd4bf">Sec. 12 targets: 4/4 | aliennet_results.json</text>
 </svg>
