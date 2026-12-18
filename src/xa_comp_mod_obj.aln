@@ -140,7 +140,7 @@
 (def- xa-obj-otel-roots (cmod lib-p)
   (if (xa-cmod-otel-p cmod)
     (if lib-p
-      '("alien_otel_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind")
+      '("rt_otel_lib_after_fork" "rt_otel_retire_tc" "rt_otel_lib_shutdown" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind")
       '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind"))
     nil))
 
@@ -1034,6 +1034,24 @@
 ;; Return `--lib` lifecycle export names: all 19 (core + ext-bytes) when `eb-p`, else the 6 core lifecycle names.
 (def xa-obj-life-names-opt (lib-pfx eb-p)
   (if eb-p (xa-ffi-lifecycle-names lib-pfx) (xa-ffi-lifecycle-names-core lib-pfx)))
+;; Return the prefixed C symbol name for `alien_otel_after_fork` under `--lib-prefix`.
+(def xa-obj-otel-fork-sym (lib-pfx)
+  (cat (if (stringp lib-pfx) lib-pfx "") "alien_otel_after_fork"))
+;; Prepend an x86-64 `<pfx>alien_otel_after_fork` wrapper thunk when `otel-p` (Win64 saves nonvol regs + GetLastError).
+(def xa-obj-x64-otel-fork-wrap (lib-pfx otel-p win64-p ir)
+  (if otel-p
+    (let ((sym (xa-obj-otel-fork-sym lib-pfx)))
+      (xa-append-fast
+        (if win64-p
+          (xa-be-x64-win64-life-wrap0 sym "rt_otel_lib_after_fork")
+          (list (list 0 sym) '(7 "rt_otel_lib_after_fork")))
+        ir))
+    ir))
+;; Prepend an AArch64 `<pfx>alien_otel_after_fork` wrapper thunk when `otel-p`.
+(def xa-obj-a64-otel-fork-wrap (lib-pfx otel-p ir)
+  (if otel-p
+    (xa-append-fast (list (list 'lbl (xa-obj-otel-fork-sym lib-pfx)) '(b "rt_otel_lib_after_fork")) ir)
+    ir))
 ;; Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
 (def xa-obj-x64-prewarm-init-ir (entry-ir aead-p sha-p r15-p in-init acc)
   (if (or (null entry-ir) (and (not aead-p) (not sha-p)))
@@ -1144,7 +1162,7 @@
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs0 (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
-         (gdefs (if (and lib-p (xa-cmod-otel-p cmod2)) (cons "alien_otel_after_fork" gdefs0) gdefs0))
+         (gdefs (if (and lib-p (xa-cmod-otel-p cmod2)) (cons (xa-obj-otel-fork-sym lib-pfx) gdefs0) gdefs0))
          (bopts (list (cons 'lib-p lib-p)
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
@@ -1217,7 +1235,8 @@
       lrt-out
       (let* ((entry-ir (xa-obj-x64-use-err-h htake-p
                          (cond
-                           (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p))
+                           (lib-p (xa-obj-x64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod2) win64-p
+                                    (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p)))
                            (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
                            (t main-ir0))))
          (exact-p (not uses-jit-p))
@@ -1400,7 +1419,7 @@
       lrt-ir
       (let* ((entry-ir (xa-obj-a64-use-err-h htake-p
                          (cond
-                           (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))
+                           (lib-p (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))
                            (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
                            (t main-ir0))))
          (exact-p (not uses-jit-p))
@@ -1493,7 +1512,7 @@
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
-                  (xa-append-fast (if (xa-cmod-otel-p cmod0) (cons "alien_otel_after_fork" (xa-obj-life-names-opt lib-pfx eb-p)) (xa-obj-life-names-opt lib-pfx eb-p)) exp-csyms)
+                  (xa-append-fast (if (xa-cmod-otel-p cmod0) (cons (xa-obj-otel-fork-sym lib-pfx) (xa-obj-life-names-opt lib-pfx eb-p)) (xa-obj-life-names-opt lib-pfx eb-p)) exp-csyms)
                   (cons "main" exp-csyms)))
          (watch (xa-obj-x64-str-set gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))

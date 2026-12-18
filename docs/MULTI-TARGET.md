@@ -93,8 +93,8 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
   - Values (`1..4294967296`; runtime `0..4294967296`) clamp to 64 KiB to 1 GiB (4 KiB aligned; 64 KiB on AArch64) and scale old-gen VA reservations (`clamp(semi * 16, 4 MiB, 1 GiB)`, override via `ALIEN_OLD_VA_CAP=<bytes|0>`).
   - Does not resize library-thread heaps; on `wasm32`, overrides the default nursery (including under `--wasm-compact`).
 - `-O0`, `-O1` *(default)*, `-O2`, `-Os`: Optimization level for native ELF64, `--out-obj`, `--lib`, and WebAssembly targets (`-O0` skips AIR-H/AIR-L optimization passes and `--lib` leaf C-ABI clone search for fastest dev builds; `-O2` enables full loop/IPA passes; `-Os` minimizes code size while preserving `--lib` leaf C-ABI fast paths).
-- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 6 core lifecycle functions (and 13 R2 `ext-bytes` host-mapping exports on hosted POSIX native targets, tree-shaken at `-Os` when `ext-bytes` is unused; `--emit-header` always declares all 13 on hosted POSIX native targets).
-- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the emitted lifecycle exports (the 6 core `<pfx>alien_*` functions on all targets plus the 13 hosted POSIX native R2 `<pfx>alien_ext_bytes_*` functions), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
+- `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 6 core lifecycle functions (plus 13 R2 `ext-bytes` host-mapping exports on hosted POSIX native targets, tree-shaken at `-Os` when `ext-bytes` is unused; `--emit-header` always declares all 13 on hosted POSIX native targets, and `<pfx>alien_otel_after_fork` when built with `--otel`).
+- `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the emitted lifecycle exports (the 6 core `<pfx>alien_*` functions on all targets, the 13 hosted POSIX native R2 `<pfx>alien_ext_bytes_*` functions, and `<pfx>alien_otel_after_fork` when built with `--otel`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
 - `--lib-tc=gs|r15`: Optional Thread Context base-register mode for `x86-64-linux --lib` objects (default: `gs`).
   - `gs` keeps `%gs:` as the TC base (freeing `r15` as an extra GPR for register-heavy loops; uses `wrgsbase` or `arch_prctl(ARCH_SET_GS)` on entry/exit, skipping both when `old_gs == tc`).
   - `r15` emits a closed-bundle object pinning `r15` as the TC base with zero `%gs:` operands, zero `rdgsbase`/`wrgsbase`, and zero `arch_prctl(ARCH_GET_GS/ARCH_SET_GS)` syscalls (matching Android x86-64 TLS hygiene and lowering non-leaf call overhead, at the cost of one fewer GPR on long loops).
@@ -479,7 +479,7 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 
 ### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
 
-Every `--lib` artifact exports 6 core lifecycle functions on all targets, plus 13 native R2 `ext-bytes` host-mapping exports on hosted POSIX native targets:
+Every `--lib` artifact exports 6 core lifecycle functions on all targets, plus 13 native R2 `ext-bytes` host-mapping exports on hosted POSIX native targets, and `<pfx>alien_otel_after_fork` when built with `--otel`:
 
 - `ext-bytes` exports are omitted on Win64, Wasm32, and freestanding Linux, and tree-shaken at `-Os` when unused (`--emit-header` still declares all 13 on hosted POSIX native targets).
 - `--lib-prefix` prefixes all emitted lifecycle exports; `--emit-header` emits a case-preserving hex include guard (`ALIEN_FFI_HDR_<hex>_H`) and wraps the 128-byte `ExtBytesRegistry` v1 typedef in `#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED`.
@@ -506,6 +506,9 @@ int32_t     <pfx>alien_ext_bytes_unpin(int64_t slot_tok);
 int32_t     <pfx>alien_ext_bytes_revoke(int64_t slot_tok);
 int32_t     <pfx>alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);
 int32_t     <pfx>alien_ext_bytes_force_revoke_thread(uint32_t flags);
+
+/* Native OTel post-fork recovery (emitted only under --otel; omitted under --no-otel) */
+int64_t     <pfx>alien_otel_after_fork(void);   /* 0 = ok, -1 = not quiescent/unattached, -2 = unmap/PRNG error, -3 = unsupported target */
 ```
 
 The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows TLS rather than `pthread_key_t`; explicitly detach calling threads before shutdown. WebAssembly uses per-instance state; its thread detach and shutdown exports do not perform native thread cleanup.
