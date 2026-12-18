@@ -1163,12 +1163,13 @@
          (list 'let (list (list s-ot (list s-cent (nth 0 rargs) (nth 1 rargs) (nth 2 rargs))))
            (cons s-end (cons 1 (cons s-ot (cdr (cdr (cdr rargs))))))))
         ((equal hn "otel-spawn-child")
-         (let ((s-oc (sym "__xa_oc")) (s-ots (sym "__xa_ots")) (s-obg (sym "__xa_obg"))
-               (s-oag (sym "__xa_oag")) (fn-e (nth 0 rargs)))
-           (list 'let (list (list s-oc '(otel-ctx-get)) (list s-ots '(otel-ctx-tracestate))
-                            (list s-obg '(otel-ctx-baggage)) (list s-oag (nth 1 rargs)))
+         (let ((s-ofn (sym "__xa_ofn")) (s-oag (sym "__xa_oag"))
+               (s-oc (sym "__xa_oc")) (s-ots (sym "__xa_ots")) (s-obg (sym "__xa_obg")))
+           (list 'let (list (list s-ofn (nth 0 rargs)) (list s-oag (nth 1 rargs))
+                            (list s-oc '(otel-ctx-get)) (list s-ots '(otel-ctx-tracestate))
+                            (list s-obg '(otel-ctx-baggage)))
              (list 'spawn
-               (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list 'apply fn-e s-oag)) nil))))
+               (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list 'apply s-ofn s-oag)) nil))))
         (t (cons (sym hn) rargs))))
     (cond
       ((equal hn "otel-enabled-p") nil)
