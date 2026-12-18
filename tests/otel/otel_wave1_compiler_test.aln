@@ -691,6 +691,188 @@
              (not (has-sub-p nm-out "rt_otel_")))
         nm-out))))
 
+;; ---------------------------------------------------------------------------
+;; 10. Audit Regressions: AIR Verifier (`tailcall.rt` op-rt, `h.catch-ret`)
+;; ---------------------------------------------------------------------------
+
+;; Compile and run an Alien program under `dir/tag.bin`, returning `run-cmd` output (or compile error).
+(def- compile-and-run ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!fs !exec)
+  (let* ((src-p (cat dir "/" tag ".aln"))
+         (bin-p (cat dir "/" tag ".bin"))
+         (_w (write-file src-p src))
+         (rc (run-cmd (append (list "build/alien" "--compiler" "build/alien-compiler" "--file" src-p "--bin" bin-p) extra))))
+    (if (fx= (nth 0 rc) 0) (run-cmd (list bin-p "--call" "main")) rc)))
+
+;; Verify AIR verifier rejects `tailcall.rt` on `rt_otel_*_op` and `h.catch-ret` with unclosed OTel scope above checkpoint.
+(def- test-audit-air-regressions ((fails i64)) -> i64 (!io !exec)
+  (let* ((neg-tc-op
+           "(air-module m (func f ((c val)) -> (val) (attrs (effects read write alloc move hp trap) (caps trace io))
+             (block b0 ((c val))
+               (tailcall.rt (sym rt_otel_ring_drain_op) c (i 8)))))")
+         (neg-catch-ret
+           "(air-module m (func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap) (caps trace try))
+             (block b0 ((x val))
+               (h.catch.enter (blk h))
+               (= (tok val) (call.rt (sym rt_otel_span_enter)))
+               (h.catch-ret x))
+             (block h ((e val)) (attrs handler)
+               (ret e))))"))
+    (->> fails
+      (check-air-case "audit-air-tailcall-rt-op-rejected" neg-tc-op nil "tailcall.rt is forbidden")
+      (check-air-case "audit-air-h-catch-ret-unclosed-scope-rejected" neg-catch-ret nil "h.catch-ret"))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Audit Regressions: Frontend (HOF purity, shadowing, undef/attrs, tok call-head, empty let, dead def-, pure-syntax)
+;; ---------------------------------------------------------------------------
+
+;; Verify HOF metadata purity bypasses, module-level shadowing, undefined metadata symbols, integer attrs,
+;; `OtelSyncOpTok` call-head & `setq`, empty `(let ())`, dead `def-` under `--shake`, and `xa-check-pure-syntax`.
+(def- test-audit-frontend-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((hof-mf-src
+           (cat "(def bad-step ((k str) (v i64) (acc str)) -> str !io (print k) acc)\n"
+                "(def main () -> i64 (!trace !io) (with-span (map-fold bad-step \"s\" (map \"a\" 1)) nil 1))\n"))
+         (hof-pm-src
+           (cat "(def bad-el ((x i64)) -> i64 (let ((sb (strbuf-new))) (strbuf-push-byte! sb 65) x))\n"
+                "(def main () -> i64 !trace (with-span \"s\" (list (otel-kv-i64 \"k\" (at (pmap-vec bad-el (vec 1)) 0))) 1))\n"))
+         (shad-src
+           (cat "(def with-span ((a i64) (b i64) (c i64)) -> i64 (fx+ a (fx+ b c)))\n"
+                "(def otel-kv-str ((a i64) (b i64)) -> i64 (fx* a b))\n"
+                "(def main () -> i64 (fx+ (with-span 10 20 30) (otel-kv-str 3 4)))\n"))
+         (undef-src "(def main () -> i64 !trace (with-span (missing-span-name) nil 1))\n")
+         (bad-attr-src "(def main () -> i64 !trace (with-span \"s\" 42 1))\n")
+         (tok-call-src
+           "(def main () -> i64 (!trace !io) (otel-with-sync-op (tok (otel-claim-drain-cap)) (tok 1) 0))\n")
+         (empty-let-src
+           (cat "(def main () -> i64 !trace\n"
+                "  (fx+ (let () (with-span \"a\" nil 20)) (let* () (with-span \"b\" nil 22))))\n"))
+         (dead-def-src
+           (cat "(def- dead-traced ((x i64)) -> i64 !trace\n"
+                "  (with-span \"dead\" (list (otel-kv-str \"k\" \"v\")) (fx+ x 1)))\n"
+                "(def main () -> i64 42)\n"))
+         (pure-sync-bad-src
+           "(def main () -> i64 (!trace !io) (otel-with-sync-op (tok (otel-claim-drain-cap)) (setq x 1) 0))\n")
+         (r-hmf (compile-src dir "hof_mf" hof-mf-src '()))
+         (r-hpm (compile-src dir "hof_pm" hof-pm-src '()))
+         (r-sh (compile-and-run dir "shad_ok" shad-src '("--caps" "none")))
+         (r-u0 (compile-src dir "undef_no" undef-src '("--no-typecheck" "--no-otel")))
+         (r-u1 (compile-src dir "undef_on" undef-src '("--no-typecheck" "--otel")))
+         (r-ba (compile-src dir "bad_attr" bad-attr-src '()))
+         (r-tc0 (compile-src dir "tok_ch0" tok-call-src '("--no-typecheck" "--no-otel")))
+         (r-tc1 (compile-src dir "tok_ch1" tok-call-src '("--no-typecheck" "--otel")))
+         (r-el (compile-and-run dir "empty_let" empty-let-src '()))
+         (r-dd (compile-and-run dir "dead_def" dead-def-src '("--shake" "--caps" "none")))
+         (r-ps (compile-src dir "pure_sb" pure-sync-bad-src '())))
+    (->> fails
+      (check "audit-hof-map-fold-metadata-bypass-rejected"
+        (and (not (fx= (nth 0 r-hmf) 0)) (has-sub-p (nth 3 r-hmf) "metadata purity")) (nth 3 r-hmf))
+      (check "audit-hof-pmap-vec-metadata-bypass-rejected"
+        (and (not (fx= (nth 0 r-hpm) 0)) (has-sub-p (nth 3 r-hpm) "metadata purity")) (nth 3 r-hpm))
+      (check "audit-module-level-shadowing-preserved"
+        (and (fx= (nth 0 r-sh) 0) (has-sub-p (nth 1 r-sh) "72")) (nth 3 r-sh))
+      (check "audit-undef-meta-sym-rejected-no-otel"
+        (and (not (fx= (nth 0 r-u0) 0)) (has-sub-p (nth 3 r-u0) "undefined symbol")) (nth 3 r-u0))
+      (check "audit-undef-meta-sym-rejected-otel-before-w1gate"
+        (and (not (fx= (nth 0 r-u1) 0)) (has-sub-p (nth 3 r-u1) "undefined symbol")) (nth 3 r-u1))
+      (check "audit-int-attrs-rejected-pre-erasure-typecheck"
+        (not (fx= (nth 0 r-ba) 0)) (nth 3 r-ba))
+      (check "audit-tok-call-head-rejected-no-otel"
+        (and (not (fx= (nth 0 r-tc0) 0)) (has-sub-p (nth 3 r-tc0) "OtelSyncOpTok")) (nth 3 r-tc0))
+      (check "audit-tok-call-head-rejected-otel"
+        (and (not (fx= (nth 0 r-tc1) 0)) (has-sub-p (nth 3 r-tc1) "OtelSyncOpTok")) (nth 3 r-tc1))
+      (check "audit-empty-let-and-letstar-erased-ok"
+        (and (fx= (nth 0 r-el) 0) (has-sub-p (nth 1 r-el) "42")) (nth 3 r-el))
+      (check "audit-dead-def-with-span-and-kv-passes-shake"
+        (and (fx= (nth 0 r-dd) 0) (has-sub-p (nth 1 r-dd) "42")) (nth 3 r-dd))
+      (check "audit-pure-syntax-rejects-setq-in-sync-op"
+        (and (not (fx= (nth 0 r-ps) 0)) (has-sub-p (nth 3 r-ps) "Pure error")) (nth 3 r-ps)))))
+
+;; ---------------------------------------------------------------------------
+;; 12. Audit Regressions: XAO Struct/Map Metadata, XIF, COMDAT Two-Pass, XAO1 Round-Trip, Eval & Verify
+;; ---------------------------------------------------------------------------
+
+;; Verify XAO struct-field + `(map "a" 1)` metadata, XIF `!io` helper rejection & `(__xa_xif_feat "otel")` round-trip,
+;; two-pass COMDAT non-owner spoof rejection, XAO1 text round-trip, and `alien-eval`/`alien-verify` `(otel-enabled-p)`.
+(def- test-audit-xao-and-tools-regressions ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((xdir (cat dir "/xao_meta"))
+         (xcache (cat dir "/xao_meta_cache"))
+         (_mk1 (sys-mkdir xdir))
+         (_mk2 (sys-mkdir xcache))
+         (_chm (run-cmd (list "/bin/chmod" "700" xcache)))
+         (m1 (cat xdir "/u_meta.aln"))
+         (man1 (cat xdir "/m1.manifest"))
+         (elf1 (cat xdir "/u_meta.elf"))
+         (_w1 (write-file m1
+                (cat "(struct Rec (x i64))\n"
+                     "(def mk ((n i64)) -> i64 !trace\n"
+                     "  (let ((r (make-Rec n)) (mp (map \"a\" 1)))\n"
+                     "    (with-span \"op\" (list (otel-kv-i64 \"rx\" (Rec-x r)) (otel-kv-i64 \"mv\" (get-or mp \"a\" 0))) (fx+ n 1))))\n"
+                     "(def main () -> i64 !trace (mk 41))\n")))
+         (_wm1 (write-file man1 (cat m1 "\n")))
+         (r-xmeta (run-cmd (list "build/alien-link" "--manifest" man1 "--out-elf" elf1
+                                 "--compiler" "build/alien-compiler" "--cache-dir" xcache)))
+         (r-xrun (if (fx= (nth 0 r-xmeta) 0) (run-cmd (list elf1 "--call" "main")) '(-1 "" "" "")))
+         ;; XIF: `!io` helper inside metadata caught during `xa-xao-iface`, and `(__xa_xif_feat "otel")` accepted by `xa-xao-iface-with`.
+         (xif-bad-p (cat dir "/xif_bad.aln"))
+         (_wxb (write-file xif-bad-p
+                 (cat "(def bad-io () -> str !io (print \"z\") \"z\")\n"
+                      "(def main () -> i64 !trace (with-span (bad-io) nil 1))\n")))
+         (r-xif-bad (run-cmd (list "build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" xif-bad-p "--raw")))
+         (xif-ok-p (cat dir "/xif_ok.aln"))
+         (xif-ext-p (cat dir "/xif_ext.aln"))
+         (_wxo (write-file xif-ok-p "(def f ((x i64)) -> i64 (fx+ x 1))\n"))
+         (_wxe (write-file xif-ext-p "((xif-meta (__xa_xif_feat \"otel\")))\n"))
+         (r-xif-rt (run-cmd (list "build/alien-compiler" "--call" "xa-xao-iface-with"
+                                  "--aln-file-arg" xif-ok-p "--aln-file-arg" xif-ext-p "--raw")))
+         ;; Two-pass COMDAT non-owner spoof + XAO1 text round-trip tested against linker library.
+         (lsrc0 (read-file "build/xa_xao_linker_all.aln"))
+         (cut-pos (string-find lsrc0 "\n(def xa-cli-main ()" 0))
+         (lsrc (if (fx> cut-pos 0) (sub lsrc0 0 cut-pos) lsrc0))
+         (u-src
+           (cat
+             "(def main () -> i64 !io\n"
+             "  (let* ((tdef-f (bytes-concat (list (bytes-u32 0) (bytes-u32 5) \"xfn:f\")))\n"
+             "         (pg-pure (bytes-concat (list (bytes-u32 1) (bytes-u32 1) \"f\" (bytes-u32 1) (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (pg-imp (bytes-concat (list (bytes-u32 1) (bytes-u32 1) \"f\" (bytes-u32 3) (bytes-u32 0) (bytes-u32 0))))\n"
+             "         (sd-req (bytes-concat (list (bytes-u32 1) \"f\" (bytes-u32 0) (bytes-u32 1))))\n"
+             "         (o-spoof (vec \"os_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil \"\" pg-pure))\n"
+             "         (o-real (vec \"or_\" nil nil \"\" \"\" \"\" \"\" tdef-f \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil \"\" pg-imp))\n"
+             "         (o-call (vec \"oc_\" nil nil \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" nil sd-req \"\"))\n"
+             "         (e-spoof (xal-verify-cap-source-deps (list (cons 0 o-spoof) (cons 1 o-real) (cons 2 o-call)) (map)))\n"
+             "         (o-rt0 (vec \"ort_\" nil nil \"\\xc3\" \"\" \"\" \"\" tdef-f \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" \"\" nil nil nil \"\" nil \"\" \"\" t sd-req pg-pure))\n"
+             "         (ser (xal-serialize-xao1 o-rt0))\n"
+             "         (rt-ok (bind (o2 e2) (xal-parse-xao1 ser)\n"
+             "                  (and (null e2) (not (null (at o2 27))) (equal (at o2 28) sd-req) (equal (at o2 29) pg-pure)))))\n"
+             "    (print (list (not (null e-spoof)) rt-ok)) 0))\n"))
+         (u-all (cat dir "/audit_link_unit.aln"))
+         (u-bin (cat dir "/audit_link_unit.bin"))
+         (_wu (write-file u-all (cat lsrc "\n" u-src)))
+         (r-uc (run-cmd (list "build/alien" "--compiler" "build/alien-compiler" "--file" u-all "--bin" u-bin)))
+         (r-ur (if (fx= (nth 0 r-uc) 0) (run-cmd (list u-bin "--call" "main")) '(-1 "" "" "")))
+         ;; `alien-eval` & `alien-verify` `(otel-enabled-p)` returning `nil`.
+         (ev-p (cat dir "/ev_otel.aln"))
+         (_wev (write-file ev-p "(def main () -> bool (ensures (not result)) (otel-enabled-p))\n"))
+         (r-ev (run-cmd (list "build/alien-eval" "--eval-file" ev-p "--call" "main")))
+         (r-vf (run-cmd (list "build/alien-verify" "--file" ev-p))))
+    (->> fails
+      (check "audit-xao-struct-and-map-metadata-ok"
+        (and (fx= (nth 0 r-xmeta) 0) (fx= (nth 0 r-xrun) 0) (has-sub-p (nth 1 r-xrun) "42"))
+        (cat "lnk=" (nth 3 r-xmeta) " run=" (nth 3 r-xrun)))
+      (check "audit-xif-rejects-io-helper-in-metadata"
+        (and (not (fx= (nth 0 r-xif-bad) 0)) (has-sub-p (nth 3 r-xif-bad) "metadata purity"))
+        (nth 3 r-xif-bad))
+      (check "audit-xif-with-roundtrips-otel-feat-marker"
+        (and (fx= (nth 0 r-xif-rt) 0) (has-sub-p (nth 1 r-xif-rt) "XIF1"))
+        (nth 3 r-xif-rt))
+      (check "audit-comdat-two-pass-rejects-non-owner-spoof-and-xao1-roundtrip"
+        (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0) (has-sub-p (nth 1 r-ur) "(t t)"))
+        (cat "c=" (nth 3 r-uc) " r=" (nth 3 r-ur)))
+      (check "audit-alien-eval-otel-enabled-p-returns-nil"
+        (and (fx= (nth 0 r-ev) 0) (has-sub-p (nth 1 r-ev) "nil"))
+        (nth 3 r-ev))
+      (check "audit-alien-verify-otel-enabled-p-proves-nil"
+        (fx= (nth 0 r-vf) 0)
+        (nth 3 r-vf)))))
+
 ;; Entry point executing all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien-otel-w1-test-" (str (sys-time-ns))))
@@ -705,7 +887,10 @@
          (f7 (test-air-verifier f6))
          (f8 (test-xao-cap-source-dep dir f7))
          (f9 (test-shared-rt-abi-guard dir f8))
+         (f10 (test-audit-air-regressions f9))
+         (f11 (test-audit-frontend-regressions dir f10))
+         (f12 (test-audit-xao-and-tools-regressions dir f11))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f9 0)
+    (if (fx= f12 0)
       (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f9) " failure(s) ===")) 1))))
+      (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f12) " failure(s) ===")) 1))))

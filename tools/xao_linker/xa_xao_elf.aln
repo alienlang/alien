@@ -2422,8 +2422,19 @@
         nil
         (xal-verify-uniq-links-loop iobjs all-uexp)))))
 
-;; Aggregate all CAP_EXPORT masks plus global EFF_ESCAPE and PURE_IND_CALL flags across all linked objects.
-(def xal-collect-cap-info ((iobjs (list xal-IdxObjPair)) (all-cexp xal-UniqOwnerMaskMap) (any-ee bool) (any-pic bool)) -> vec
+;; Unpack one object's CAP_EXPORT binary table strictly for symbols owned by `oi` in Pass-1 `.text` `win-own` (or absent from `.text`).
+(def- xal-collect-cexp-bin-win ((bin str) (pos i64) (n i64) (oi i64) (win-own xal-IntMap) (mp xal-UniqOwnerMaskMap)) -> xal-UniqOwnerMaskMap
+  (if (fx>= pos n)
+    mp
+    (bind (nm p1) (xal-read-str-at bin pos)
+      (let* ((um (xal-read-u64-at bin p1))
+             (owner (get-or win-own nm -1))
+             (allow (or (fx= owner oi) (and (fx< owner 0) (not (has mp nm))))))
+        (xal-collect-cexp-bin-win bin (fx+ p1 8) n oi win-own
+          (if (and allow (not (has mp nm))) (put mp nm (cons oi um)) mp))))))
+
+;; Pass-2 worker aggregating CAP_EXPORT masks strictly bound to Pass-1 `.text` COMDAT winners.
+(def- xal-collect-cap-info-p2 ((iobjs (list xal-IdxObjPair)) (win-own xal-IntMap) (all-cexp xal-UniqOwnerMaskMap) (any-ee bool) (any-pic bool)) -> vec
   (if (null iobjs)
     (vec all-cexp any-ee any-pic)
     (let* ((pair (car iobjs))
@@ -2431,10 +2442,15 @@
            (obj (cdr pair))
            (ce (at obj 18))
            (clen (len ce))
-           ((nce xal-UniqOwnerMaskMap) (if (fx= clen 0) all-cexp (xal-collect-all-uexp-bin ce 0 clen oi all-cexp)))
+           ((nce xal-UniqOwnerMaskMap) (if (fx= clen 0) all-cexp (xal-collect-cexp-bin-win ce 0 clen oi win-own all-cexp)))
            (nee (or any-ee (at obj 20)))
            (npic (or any-pic (at obj 21))))
-      (xal-collect-cap-info (cdr iobjs) nce nee npic))))
+      (xal-collect-cap-info-p2 (cdr iobjs) win-own nce nee npic))))
+
+;; Aggregate all CAP_EXPORT masks (two-pass bound to `.text` COMDAT winners) plus global EFF_ESCAPE and PURE_IND_CALL flags.
+(def xal-collect-cap-info ((iobjs (list xal-IdxObjPair)) (all-cexp xal-UniqOwnerMaskMap) (any-ee bool) (any-pic bool)) -> vec
+  (let ((win-own (xal-sd-collect-text-owners iobjs (map))))
+    (xal-collect-cap-info-p2 iobjs win-own all-cexp any-ee any-pic)))
 
 ;; Verify one external call or closure reference against the global CAP_EXPORT masks. A cross-unit reference must
 ;; carry the target's exact mask in CAP_CHECKED (the unit was compiled against it, so the effect was charged), and a
