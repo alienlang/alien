@@ -6,9 +6,13 @@
 (def- has-sub-p ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
 
+(def- which-path ((prog str)) -> str !exec
+  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) ""))
+         (o (nth 1 r)) (n (len o)))
+    (if (and (fx> n 0) (fx= (byte o (fx- n 1)) 10)) (sub o 0 (fx- n 1)) o)))
+
 (def- which-p ((prog str)) -> bool !exec
-  (let ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " >/dev/null 2>&1")) "")))
-    (fx= (nth 0 r) 0)))
+  (fx> (len (which-path prog)) 0))
 
 (def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
   (let* ((res (sys-exec argv ""))
@@ -219,7 +223,278 @@
           (cat (nth 3 l-ok1) (nth 3 l-ok2)))
         (check "shared-rt-gc-sections-rejects-cross-link"
           (and (not (fx= (nth 0 l-bad1) 0)) (not (fx= (nth 0 l-bad2) 0)))
-          (cat (nth 3 l-bad1) (nth 3 l-bad2)))))))
+          (cat (nth 3 l-bad1) (nth 3 l-bad2)))
+        (check "shared-rt-otel-exports-after-fork-x64-and-a64"
+          (if (not (which-p "nm")) t
+            (let ((nx (run-cmd (list "nm" "-g" "--defined-only" rt-on)))
+                  (na (run-cmd (list "nm" "-g" "--defined-only" a64-rt))))
+              (and (fx= (nth 0 nx) 0) (has-sub-p (nth 1 nx) "T alien_otel_after_fork")
+                   (fx= (nth 0 na) 0) (has-sub-p (nth 1 na) "T alien_otel_after_fork"))))
+          "missing alien_otel_after_fork in shared-rt")))))
+
+;; Extract the disassembly slice of one function symbol from `objdump` output (until next empty line or EOF).
+(def- fn-disasm-slice ((out str) (sym str)) -> str
+  (let* ((hdr (cat "<" sym ">:"))
+         (p (string-find out hdr 0)))
+    (if (fx< p 0) ""
+      (let ((e (string-find out "\n\n" p)))
+        (if (fx< e 0) (sub out p (len out)) (sub out p e))))))
+
+;; Verify Win64 C-ABI nonvolatile register + GetLastError preservation on `<sym>` in a COFF `.obj`.
+(def- win64-fork-wrap-ok-p ((obj str) (sym str)) -> bool (!io !exec)
+  (let ((od (which-path "objdump")))
+    (if (fx= (len od) 0) t
+      (let* ((d (run-cmd (list od "-dr" obj)))
+             (fn (if (fx= (nth 0 d) 0) (fn-disasm-slice (nth 1 d) sym) "")))
+        (and (has-sub-p fn "push   %rdi") (has-sub-p fn "push   %rsi")
+             (has-sub-p fn "GetLastError") (has-sub-p fn "SetLastError")
+             (has-sub-p fn "rt_otel_lib_after_fork"))))))
+
+;; Verify --lib-prefix isolation (foo_ gs + bar_ tc-r15 + unprefixed linked into one C binary with non-quiescent
+;; per-library fork discrimination), prefixed Android/AArch64/Win64 thunks, Win64 unprefixed ABI wrap, and JIT --no-otel.
+(def- test-lib-prefix-and-thunks ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (if (not (which-p "gcc"))
+    (progn (print "[SKIP] lib-prefix-and-thunks: gcc not found") fails)
+    (let* ((s1 "(export-c \"foo_fn\" foo_fn ((x i64)) -> i64)\n(def foo_fn ((x i64)) -> i64 !trace (with-span \"foo\" nil (fx+ x 1)))\n")
+           (s2 "(export-c \"bar_fn\" bar_fn ((x i64)) -> i64)\n(def bar_fn ((x i64)) -> i64 !trace (with-span \"bar\" nil (fx+ x 2)))\n")
+           (s3 "(export-c \"np_fn\" np_fn ((x i64)) -> i64)\n(def np_fn ((x i64)) -> i64 !trace (with-span \"np\" nil (fx+ x 3)))\n")
+           (sj "(def main () -> i64 !jit (if (pairp (xa-jit-sandbox '((def f () 1)) \"f\" nil \"\" 65536 1000)) 0 1))\n")
+           (hc (cat "#include <pthread.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+                    "extern int foo_alien_lib_init(void);\nextern int bar_alien_lib_init(void);\nextern int alien_lib_init(void);\n"
+                    "extern int foo_alien_lib_thread_detach(void);\nextern int bar_alien_lib_thread_detach(void);\nextern int alien_lib_thread_detach(void);\n"
+                    "extern int foo_alien_lib_shutdown(void);\nextern int bar_alien_lib_shutdown(void);\nextern int alien_lib_shutdown(void);\n"
+                    "extern int64_t foo_alien_otel_after_fork(void);\nextern int64_t bar_alien_otel_after_fork(void);\nextern int64_t alien_otel_after_fork(void);\n"
+                    "extern int64_t foo_fn(int64_t);\nextern int64_t bar_fn(int64_t);\nextern int64_t np_fn(int64_t);\n"
+                    "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;\n"
+                    "static int rdy = 0, dn = 0;\n"
+                    "static void *hold_foo(void *a) { (void)a; if (foo_fn(1) != 2) exit(21); pthread_mutex_lock(&mu); rdy = 1; pthread_cond_signal(&cv); while (!dn) pthread_cond_wait(&cv, &mu); pthread_mutex_unlock(&mu); if (foo_alien_lib_thread_detach() != 0) exit(22); return NULL; }\n"
+                    "static void *hold_bar(void *a) { (void)a; if (bar_fn(1) != 3) exit(23); pthread_mutex_lock(&mu); rdy = 1; pthread_cond_signal(&cv); while (!dn) pthread_cond_wait(&cv, &mu); pthread_mutex_unlock(&mu); if (bar_alien_lib_thread_detach() != 0) exit(24); return NULL; }\n"
+                    "static int run_nonq(void *(*fn)(void *), int64_t ef, int64_t eb, int64_t en) {\n"
+                    "  pthread_t t; rdy = 0; dn = 0; if (pthread_create(&t, NULL, fn, NULL) != 0) return -1;\n"
+                    "  pthread_mutex_lock(&mu); while (!rdy) pthread_cond_wait(&cv, &mu); pthread_mutex_unlock(&mu);\n"
+                    "  pid_t p = fork();\n"
+                    "  if (p == 0) { int64_t rf = foo_alien_otel_after_fork(), rb = bar_alien_otel_after_fork(), rn = alien_otel_after_fork(); _exit((rf == ef && rb == eb && rn == en) ? 0 : 9); }\n"
+                    "  int st = 0; waitpid(p, &st, 0);\n"
+                    "  pthread_mutex_lock(&mu); dn = 1; pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); pthread_join(t, NULL);\n"
+                    "  return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;\n}\n"
+                    "int main(void) {\n"
+                    "  if (foo_alien_lib_init() != 0 || bar_alien_lib_init() != 0 || alien_lib_init() != 0) return 1;\n"
+                    "  if (foo_fn(10) != 11 || bar_fn(10) != 12 || np_fn(10) != 13) return 2;\n"
+                    "  if (run_nonq(hold_foo, -1, 0, 0) != 0) return 3;\n"
+                    "  if (run_nonq(hold_bar, 0, -1, 0) != 0) return 4;\n"
+                    "  pid_t p = fork();\n"
+                    "  if (p == 0) { _exit((foo_alien_otel_after_fork() == 0 && bar_alien_otel_after_fork() == 0 && alien_otel_after_fork() == 0 && foo_fn(1) == 2 && bar_fn(1) == 3 && np_fn(1) == 4) ? 0 : 9); }\n"
+                    "  int st = 0; waitpid(p, &st, 0); if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 5;\n"
+                    "  if (foo_alien_lib_thread_detach() != 0 || bar_alien_lib_thread_detach() != 0 || alien_lib_thread_detach() != 0) return 6;\n"
+                    "  if (foo_alien_lib_shutdown() != 0 || bar_alien_lib_shutdown() != 0 || alien_lib_shutdown() != 0) return 7;\n"
+                    "  return 0;\n}\n"))
+           (f1p (cat dir "/pfx1.aln")) (f2p (cat dir "/pfx2.aln")) (f3p (cat dir "/pfx3.aln")) (fjp (cat dir "/jit_no.aln"))
+           (hcp (cat dir "/pfx_host.c")) (o1 (cat dir "/pfx1.o")) (o2 (cat dir "/pfx2_r15.o")) (o3 (cat dir "/pfx3_np.o"))
+           (oand (cat dir "/and_pfx.o")) (oa64 (cat dir "/a64_pfx.o")) (owp (cat dir "/win_pfx.obj"))
+           (owu (cat dir "/win_unpfx.obj")) (ojit (cat dir "/jit_no.o")) (bpfx (cat dir "/pfx_host"))
+           (_w1 (write-file f1p s1)) (_w2 (write-file f2p s2)) (_w3 (write-file f3p s3)) (_w4 (write-file fjp sj)) (_w5 (write-file hcp hc))
+           (c1 (run-cmd (list "build/alien" "--file" f1p "--lib" "--lib-prefix" "foo_" "--otel" "-O1" "--out-obj" o1)))
+           (c2 (run-cmd (list "build/alien" "--file" f2p "--lib" "--lib-prefix" "bar_" "--lib-tc=r15" "--otel" "-O1" "--out-obj" o2)))
+           (c3 (run-cmd (list "build/alien" "--file" f3p "--lib" "--otel" "-O1" "--out-obj" o3)))
+           (cand (run-cmd (list "build/alien" "--file" f1p "--lib" "--lib-prefix" "p1_" "--otel" "--target" "x86-64-linux-android" "-O1" "--out-obj" oand)))
+           (ca64 (run-cmd (list "build/alien" "--file" f1p "--lib" "--lib-prefix" "foo_" "--otel" "--target" "aarch64-linux" "-O1" "--out-obj" oa64)))
+           (cwp (run-cmd (list "build/alien" "--file" f1p "--lib" "--lib-prefix" "p1_" "--otel" "--target" "x86-64-windows" "-O1" "--out-obj" owp)))
+           (cwu (run-cmd (list "build/alien" "--file" f1p "--lib" "--otel" "--target" "x86-64-windows" "-O1" "--out-obj" owu)))
+           (cjit (run-cmd (list "build/alien" "--file" fjp "--no-otel" "-O1" "--out-obj" ojit)))
+           (gl (if (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 c3) 0))
+                 (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" hcp o1 o2 o3 "-lpthread" "-o" bpfx)) '(-1 "" "" "")))
+           (rl (if (fx= (nth 0 gl) 0) (run-cmd (list bpfx)) '(-1 "" "" "")))
+           (ok-sym (if (not (which-p "nm")) t
+                     (let ((n2 (run-cmd (list "nm" "-g" "--defined-only" o2)))
+                           (nand (run-cmd (list "nm" "-g" "--defined-only" oand)))
+                           (na64 (run-cmd (list "nm" "-g" "--defined-only" oa64)))
+                           (nwp (run-cmd (list "nm" "-g" "--defined-only" owp)))
+                           (nwu (run-cmd (list "nm" "-g" "--defined-only" owu)))
+                           (njit (run-cmd (list "nm" ojit))))
+                       (and (fx= (nth 0 n2) 0) (has-sub-p (nth 1 n2) "T bar_alien_otel_after_fork") (not (has-sub-p (nth 1 n2) "T alien_otel_after_fork"))
+                            (fx= (nth 0 nand) 0) (has-sub-p (nth 1 nand) "T p1_alien_otel_after_fork") (not (has-sub-p (nth 1 nand) "T alien_otel_after_fork"))
+                            (fx= (nth 0 na64) 0) (has-sub-p (nth 1 na64) "T foo_alien_otel_after_fork") (not (has-sub-p (nth 1 na64) "T alien_otel_after_fork"))
+                            (fx= (nth 0 nwp) 0) (has-sub-p (nth 1 nwp) "T p1_alien_otel_after_fork") (not (has-sub-p (nth 1 nwp) "T alien_otel_after_fork"))
+                            (fx= (nth 0 nwu) 0) (has-sub-p (nth 1 nwu) "T alien_otel_after_fork")
+                            (fx= (nth 0 njit) 0) (not (has-sub-p (nth 1 njit) "rt_otel_")) (not (has-sub-p (nth 1 njit) "alien_otel_"))))))
+           (ok-a64 (let ((od (which-path "objdump")))
+                     (if (fx= (len od) 0) t
+                       (let* ((da (run-cmd (list od "-d" oa64)))
+                              (fn (if (fx= (nth 0 da) 0) (fn-disasm-slice (nth 1 da) "foo_alien_otel_after_fork") "")))
+                         (has-sub-p fn "<rt_otel_lib_after_fork>")))))
+           (ok-win (and (win64-fork-wrap-ok-p owp "p1_alien_otel_after_fork")
+                        (win64-fork-wrap-ok-p owu "alien_otel_after_fork"))))
+      (->> fails
+        (check "lib-prefix-3lib-nonq-fork-and-r15-android-a64-exports"
+          (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 c3) 0) (fx= (nth 0 cand) 0)
+               (fx= (nth 0 ca64) 0) (fx= (nth 0 cjit) 0) (fx= (nth 0 gl) 0) (fx= (nth 0 rl) 0) ok-sym ok-a64)
+          (cat "gl=" (nth 3 gl) " rl=" (str (nth 0 rl)) " sym=" (str ok-sym) " a64=" (str ok-a64)))
+        (check "lib-win64-otel-fork-wrap-prefixed-and-unprefixed"
+          (and (fx= (nth 0 cwp) 0) (fx= (nth 0 cwu) 0) ok-win)
+          (cat "wp=" (nth 3 cwp) " wu=" (nth 3 cwu) " dis=" (str ok-win)))))))
+
+;; Verify complete rt_otel_lib_shutdown BSS reset across OOM init-rollback + retry (gp[0..511] + 16896..43007).
+(def- test-lib-rollback-bss-reset ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (if (not (which-p "gcc"))
+    (progn (print "[SKIP] lib-init-rollback-otel-bss-reset: gcc not found") fails)
+    (let* ((rbs (cat "(extern-c host_fail_init \"host_fail_init\" () -> i64)\n"
+                     "(export-c \"rb_check\" rb_check () -> i64)\n"
+                     "(def emit_many ((i i64) (n i64)) -> i64 !trace\n"
+                     "  (if (fx>= i n) 0 (progn (with-span \"rb.s\" nil nil) (emit_many (fx+ i 1) n))))\n"
+                     "(def rb_init_fn () -> i64 (!trace !io !ffi)\n"
+                     "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c)))\n"
+                     "    (if (not (fx= (host_fail_init) 0))\n"
+                     "      (let* ((a1 (otel-provider-activate cap 256 2097152))\n"
+                     "             (_e (emit_many 0 100))\n"
+                     "             (_d (otel-ring-drain cap 16))\n"
+                     "             (_f (otel-flush-fence-begin cap))\n"
+                     "             (_b1 (otel-provider-begin-shutdown cap))\n"
+                     "             (_f1 (otel-provider-finish-shutdown cap nil (cdr a1)))\n"
+                     "             (_a2 (otel-provider-activate cap 256 2097152))\n"
+                     "             (_sm (otel-set-sampler-cfg cap 0 0)))\n"
+                     "        (error \"Stack overflow\"))\n"
+                     "      (progn (otel-release-drain-cap cap) 0))))\n"
+                     "(rb_init_fn)\n"
+                     "(def all_zero_7 ((sn (vec int)) (i i64)) -> bool\n"
+                     "  (if (fx>= i 7) t (if (= (at sn i) 0) (all_zero_7 sn (fx+ i 1)) nil)))\n"
+                     "(def rb_check () -> i64 (!trace !io)\n"
+                     "  (let* ((st1 (otel-incarnation-status 1)) (st2 (otel-incarnation-status 2))\n"
+                     "         (c (otel-claim-drain-cap)) (cap (cdr c))\n"
+                     "         (sn0 (cdr (otel-stats-snapshot cap)))\n"
+                     "         (fc (otel-flush-fence-check cap 1))\n"
+                     "         (a (otel-provider-activate cap 512 2097152)))\n"
+                     "    (with-span \"after.rb\" nil nil)\n"
+                     "    (let* ((dr (cdr (otel-ring-drain cap 16))) (sn1 (cdr (otel-stats-snapshot cap)))\n"
+                     "           (_bs (otel-provider-begin-shutdown cap)) (_fs (otel-provider-finish-shutdown cap t (cdr a)))\n"
+                     "           (_r (otel-release-drain-cap cap)))\n"
+                     "      (if (and (car st1) (= (cdr st1) 3) (car st2) (= (cdr st2) 3)\n"
+                     "               (car c) (all_zero_7 sn0 0) (not (car fc)) (equal (cdr fc) \"invalid-fence\")\n"
+                     "               (car a) (= (cdr a) 1) (fx= (len dr) 1) (= (at sn1 0) 1) (= (at sn1 1) 0)) 1 -1))))\n"))
+           (rbc (cat "#include <stdint.h>\n"
+                     "static int g_fail = 1;\nint64_t host_fail_init(void) { return g_fail; }\n"
+                     "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\n"
+                     "extern int alien_lib_shutdown(void);\nextern int64_t rb_check(void);\n"
+                     "int main(void) {\n"
+                     "  if (alien_lib_init() == 0) return 1;\n"
+                     "  g_fail = 0;\n"
+                     "  if (alien_lib_init() != 0) return 2;\n"
+                     "  if (rb_check() != 1) return 3;\n"
+                     "  if (alien_lib_thread_detach() != 0) return 4;\n"
+                     "  if (alien_lib_shutdown() != 0) return 5;\n"
+                     "  return 0;\n}\n"))
+           (rbsp (cat dir "/rb.aln")) (rbcp (cat dir "/rb.c")) (rbo (cat dir "/rb.o")) (rbb (cat dir "/rb_bin"))
+           (_w1 (write-file rbsp rbs)) (_w2 (write-file rbcp rbc))
+           (crb (run-cmd (list "build/alien" "--file" rbsp "--lib" "--otel" "-O1" "--out-obj" rbo)))
+           (grb (if (fx= (nth 0 crb) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" rbcp rbo "-lpthread" "-o" rbb)) '(-1 "" "" "")))
+           (rrb (if (fx= (nth 0 grb) 0) (run-cmd (list rbb)) '(-1 "" "" ""))))
+      (check "lib-init-rollback-otel-bss-reset"
+        (and (fx= (nth 0 crb) 0) (fx= (nth 0 grb) 0) (fx= (nth 0 rrb) 0))
+        (cat (nth 3 crb) " " (nth 3 grb) " rc=" (str (nth 0 rrb))) fails))))
+
+;; Verify failed-munmap restore of retained shard slot/byte budgets and extent dir/count/bytes across rollback.
+(def- test-lib-rollback-munmap-restore ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (if (not (which-p "gcc"))
+    (progn (print "[SKIP] lib-init-rollback-munmap-restore: gcc not found") fails)
+    (let* ((asrc (cat "(extern-c host_fail_init \"host_fail_init\" () -> i64)\n"
+                      "(export-c \"rb_budget_chk\" rb_budget_chk () -> i64)\n"
+                      "(export-c \"rb_alloc_chk\" rb_alloc_chk () -> i64)\n"
+                      "(def rb_init () -> i64 (!trace !io !ffi)\n"
+                      "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c)))\n"
+                      "    (if (not (fx= (host_fail_init) 0))\n"
+                      "      (progn (otel-provider-activate cap 2048 4194304)\n"
+                      "        (with-span \"rb.mm\" (list (otel-kv-i64 \"k\" 1)) nil)\n"
+                      "        (error \"Stack overflow\"))\n"
+                      "      (progn (otel-release-drain-cap cap) 0))))\n"
+                      "(rb_init)\n"
+                      "(def rb_budget_chk () -> i64 (!trace !io)\n"
+                      "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c))\n"
+                      "         (a1 (otel-provider-activate cap 256 4194304))\n"
+                      "         (a2 (otel-provider-activate cap 4096 100000))\n"
+                      "         (_r (otel-release-drain-cap cap)))\n"
+                      "    (if (and (car c) (not (car a1)) (equal (cdr a1) \"retained-shards-exceed-budget\")\n"
+                      "             (not (car a2)) (equal (cdr a2) \"retained-shards-exceed-budget\")) 1 -1)))\n"
+                      "(def rb_alloc_chk () -> i64 (!trace !io)\n"
+                      "  (let* ((c (otel-claim-drain-cap)) (cap (cdr c))\n"
+                      "         (a (otel-provider-activate cap 512 2097152)))\n"
+                      "    (with-span \"rb.ok\" (list (otel-kv-i64 \"k\" 2)) nil)\n"
+                      "    (let* ((dr (cdr (otel-ring-drain cap 16)))\n"
+                      "           (_bs (otel-provider-begin-shutdown cap)) (_fs (otel-provider-finish-shutdown cap t (cdr a)))\n"
+                      "           (_r (otel-release-drain-cap cap)))\n"
+                      "      (if (and (car c) (car a) (fx= (len dr) 1)) 1 -1))))\n"))
+           (csrc (cat "#define _GNU_SOURCE\n#include <errno.h>\n#include <linux/audit.h>\n#include <linux/filter.h>\n"
+                      "#include <linux/seccomp.h>\n#include <signal.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+                      "#include <sys/prctl.h>\n#include <sys/syscall.h>\n#include <sys/wait.h>\n#include <ucontext.h>\n#include <unistd.h>\n"
+                      "static volatile sig_atomic_t g_deny_sh = 1, g_deny_ex = 1;\n"
+                      "static volatile sig_atomic_t g_sh_calls = 0, g_ex_calls = 0;\n"
+                      "static int g_fail = 1;\nint64_t host_fail_init(void) { return g_fail; }\n"
+                      "static void sigsys_h(int sig, siginfo_t *si, void *uctx) {\n"
+                      "  (void)sig; (void)si; ucontext_t *uc = (ucontext_t *)uctx;\n"
+                      "  uintptr_t addr = (uintptr_t)uc->uc_mcontext.gregs[REG_RDI];\n"
+                      "  size_t len = (size_t)uc->uc_mcontext.gregs[REG_RSI];\n"
+                      "  if (len == 200704) {\n"
+                      "    g_sh_calls++;\n"
+                      "    if (g_deny_sh) { uc->uc_mcontext.gregs[REG_RAX] = -EPERM; return; }\n"
+                      "    long r1 = syscall(SYS_munmap, addr, 4096); long r2 = syscall(SYS_munmap, addr + 4096, 200704 - 4096);\n"
+                      "    uc->uc_mcontext.gregs[REG_RAX] = (r1 == 0 && r2 == 0) ? 0 : -EPERM; return;\n  }\n"
+                      "  if (len == 65536) {\n"
+                      "    g_ex_calls++;\n"
+                      "    if (g_deny_ex) { uc->uc_mcontext.gregs[REG_RAX] = -EPERM; return; }\n"
+                      "    long r1 = syscall(SYS_munmap, addr, 32768); long r2 = syscall(SYS_munmap, addr + 32768, 32768);\n"
+                      "    uc->uc_mcontext.gregs[REG_RAX] = (r1 == 0 && r2 == 0) ? 0 : -EPERM; return;\n  }\n"
+                      "  uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;\n}\n"
+                      "static int install_bpf(void) {\n"
+                      "  struct sigaction sa; sa.sa_sigaction = sigsys_h; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_SIGINFO;\n"
+                      "  if (sigaction(SIGSYS, &sa, NULL) != 0) return -1;\n"
+                      "  struct sock_filter f[] = {\n"
+                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, arch))),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, nr))),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+                      "    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (offsetof(struct seccomp_data, args[1]))),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 200704, 2, 0),\n"
+                      "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 65536, 1, 0),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),\n"
+                      "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP)\n  };\n"
+                      "  struct sock_fprog p = { (unsigned short)(sizeof(f) / sizeof(f[0])), f };\n"
+                      "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;\n"
+                      "  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p) != 0) return -1;\n"
+                      "  return 0;\n}\n"
+                      "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\n"
+                      "extern int alien_lib_shutdown(void);\nextern int64_t alien_otel_after_fork(void);\n"
+                      "extern int64_t rb_budget_chk(void);\nextern int64_t rb_alloc_chk(void);\n"
+                      "int main(void) {\n"
+                      "  if (install_bpf() != 0) return 77;\n"
+                      "  if (alien_lib_init() == 0) return 1;\n"
+                      "  int e1 = (int)g_ex_calls;\n"
+                      "  if (g_sh_calls < 1 || e1 < 2) return 2;\n"
+                      "  g_fail = 0;\n"
+                      "  if (alien_lib_init() != 0) return 3;\n"
+                      "  if (rb_budget_chk() != 1) return 4;\n"
+                      "  g_deny_sh = 0; g_deny_ex = 0; g_ex_calls = 0;\n"
+                      "  pid_t p = fork();\n"
+                      "  if (p == 0) {\n"
+                      "    if (alien_otel_after_fork() != 0) _exit(10);\n"
+                      "    if ((int)g_ex_calls < 2) _exit(11);\n"
+                      "    if (rb_alloc_chk() != 1) _exit(12);\n"
+                      "    _exit(0);\n  }\n"
+                      "  int st = 0; waitpid(p, &st, 0);\n"
+                      "  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return 5;\n"
+                      "  if (alien_lib_thread_detach() != 0) return 6;\n"
+                      "  if (alien_lib_shutdown() != 0) return 7;\n"
+                      "  if ((int)g_ex_calls < 2) return 8;\n"
+                      "  return 0;\n}\n"))
+           (ap (cat dir "/rb_mm.aln")) (cp (cat dir "/rb_mm.c")) (op (cat dir "/rb_mm.o")) (bp (cat dir "/rb_mm"))
+           (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
+           (cr (run-cmd (list "build/alien" "--file" ap "--lib" "--otel" "-O1" "--out-obj" op)))
+           (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
+           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
+      (if (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 77))
+        (progn (print "[SKIP] lib-init-rollback-munmap-restore: seccomp unavailable") fails)
+        (check "lib-init-rollback-munmap-restore"
+          (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
+          (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails)))))
 
 ;; Entry point running all Wave 2 --lib lifecycle and shared-rt ABI tests.
 (def xa-cli-main () (!io !fs !exec)
@@ -227,7 +502,10 @@
          (_mk (sys-mkdir dir))
          (f0 (test-lib-c-host dir 0))
          (f1 (test-shared-rt-abi-gate dir f0))
+         (f2 (test-lib-prefix-and-thunks dir f1))
+         (f3 (test-lib-rollback-bss-reset dir f2))
+         (f4 (test-lib-rollback-munmap-restore dir f3))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f1 0)
+    (if (fx= f4 0)
       (progn (print "=== ALL WAVE 2 OTEL LIB LIFECYCLE TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL LIB LIFECYCLE TESTS FAILED: " (str f1) " ===")) (error "lib_lifecycle_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL LIB LIFECYCLE TESTS FAILED: " (str f4) " ===")) (error "lib_lifecycle_test failed")))))

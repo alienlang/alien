@@ -49,6 +49,10 @@
 (spin-hint))))
 (routine \"rt_otel_spin_unlock\" ((lp i64)) -> () (attrs noguard no-tc)
 (store-rel i64 (i64->ptr lp) 0 0))
+(routine \"rt_otel_ts_to_ns\" ((ts ptr)) -> (i64) (attrs noguard no-tc)
+(let ((sec i64 (load i64 ts 0)) (ns i64 (load i64 ts 8)))
+(if (or (u> sec 9223372036) (u>= ns 1000000000) (and (== sec 9223372036) (> ns 854775807))) (ret -1))
+(ret (+ (* sec 1000000000) ns))))
 (routine \"rt_otel_linux_clk_raw\" ((clk i64)) -> (i64) (attrs noguard no-tc)
 (impl
 (linux-glibc
@@ -56,20 +60,27 @@
 (rc i64 (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 clk (ptr->i64 ts))))))
 (if (!= rc 0) (set! rc (sys clock_gettime clk (ptr->i64 ts))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (static
-(let* ((ts ptr (alloca 16)) (clo i64 (val->i64 (data \"rt_vdso_clock_clo\")))
-(fn i64 (load-acq i64 (i64->ptr (+ clo 8)) 0))
-(rc i64 (if (> fn 0)
-(sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or clo 4)) (i64->val clk) (i64->val (ptr->i64 ts))))))
-(sys clock_gettime clk (ptr->i64 ts)))))
+(let ((ts ptr (alloca 16)) (rc i64 -1))
+(impl
+(x86-64
+(let ((fn i64 (load-acq i64 (i64->ptr (sym-addr \"rt_vdso_clock_fn\")) 0)))
+(if (> fn 0)
+(let ((clo ptr (alloca 16)))
+(store i64 clo 8 fn)
+(set! rc (sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or (ptr->i64 clo) 4)) (i64->val clk) (i64->val (ptr->i64 ts)))))))))))
+(portable
+(let* ((clo i64 (val->i64 (data \"rt_vdso_clock_clo\"))) (fn i64 (load-acq i64 (i64->ptr (+ clo 8)) 0)))
+(if (> fn 0)
+(set! rc (sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or clo 4)) (i64->val clk) (i64->val (ptr->i64 ts)))))))))))
 (if (!= rc 0) (set! rc (sys clock_gettime clk (ptr->i64 ts))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (portable
 (let* ((ts ptr (alloca 16)) (rc i64 (sys clock_gettime clk (ptr->i64 ts))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))))
 (routine \"rt_otel_mono_raw\" () -> (i64) (attrs noguard no-tc)
 (impl
 (wasm32 (tailcall \"rt_wasm_clock_ns\" 1))
@@ -77,7 +88,7 @@
 (let* ((ts ptr (alloca 16))
 (rc i64 (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 6 (ptr->i64 ts))))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (windows
 (let* ((cnt ptr (alloca 8)) (frq ptr (alloca 8))
 (ok1 i64 (sext i64 (trunc i32 (call-ext-raw \"QueryPerformanceCounter\" 0 (ptr->i64 cnt)))))
@@ -94,7 +105,7 @@
 (let* ((ts ptr (alloca 16))
 (rc i64 (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 0 (ptr->i64 ts))))))
 (if (!= rc 0) (ret -1))
-(ret (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8)))))
+(ret (call \"rt_otel_ts_to_ns\" ts))))
 (windows
 (let ((ft ptr (alloca 8)))
 (call-ext-raw-void \"GetSystemTimePreciseAsFileTime\" 0 (ptr->i64 ft))
@@ -464,7 +475,7 @@
   (xa-std-parse-lisp
     "(routine \"rt_otel_enc_any\" ((el val) (dst i64) (pos i64) (lim i64) (dep i64) (nc ptr)) -> (i64) (attrs noguard)
 (let* ((w i64 (val->i64 el)) (tg i64 (and w 7)))
-(if (== tg 0) (tailcall \"rt_otel_enc_val\" el 1 (nil) dst pos lim dep nc))
+(if (or (== tg 0) (== tg 6)) (tailcall \"rt_otel_enc_val\" el 1 (nil) dst pos lim dep nc))
 (if (== tg 2) (tailcall \"rt_otel_enc_val\" el 6 (nil) dst pos lim dep nc))
 (if (== w 7) (tailcall \"rt_otel_enc_val\" el 4 (nil) dst pos lim dep nc))
 (if (== w (val->i64 (load val (i64->ptr (sym-addr \"rt_val_t\")) 0)))
@@ -1618,7 +1629,14 @@
 (let ((warr i64 (load-acq i64 gp 488)))
 (if (!= warr 0) (progn (call \"rt_pal_munmap_raw\" warr 4096) (store-rel i64 gp 488 0))))
 (call \"rt_otel_clear_sidecars\")
-(call \"rt_otel_unmap_all_extents\") (ret)))
+(let* ((_uok i64 (call \"rt_otel_unmap_all_extents\"))
+(keep_dp i64 (load i64 gp 288)) (keep_dc i64 (load i64 gp 296))
+(keep_eu i64 (load i64 gp 344)) (keep_su i64 (load i64 gp 112)) (keep_bu i64 (load i64 gp 120)))
+(memset gp (trunc i8 0) 512)
+(store i64 gp 112 keep_su) (store i64 gp 120 keep_bu)
+(store i64 gp 288 keep_dp) (store i64 gp 296 keep_dc) (store i64 gp 344 keep_eu)
+(store i64 gp 480 -1)
+(memset (i64->ptr (+ g 16896)) (trunc i8 0) 26112) (ret))))
 (routine \"rt_otel_after_fork_core\" ((tc i64) (max_ed i64)) -> (i64) (attrs noguard no-tc)
 (impl
 (windows (ret 3))
@@ -1668,7 +1686,7 @@
 (if (== rc 1) (tailcall \"rt_otel_err\" (data \"rt_d_otel_e_fq\")))
 (if (== rc 2) (tailcall \"rt_otel_err\" (data \"rt_d_otel_e_fmm\")))
 (tailcall \"rt_otel_err\" (data \"rt_d_otel_e_unsup\")))))
-(routine \"alien_otel_after_fork\" () -> (i64) (attrs noguard no-tc)
+(routine \"rt_otel_lib_after_fork\" () -> (i64) (attrs noguard no-tc)
 (impl
 (static (ret -1))
 (portable
@@ -1860,13 +1878,13 @@
 
 ;; Emit one OTel scope-exit `call.rt` (`span_end`, `ctx_exit`, or `sync_op_exit`, single or `_mv`) and record its cap.
 (def xa-air-l-emit-otel-exit (kind tokv mv-p st)
-  (let* ((rt (cond
-               ((fx= kind 0) (if mv-p "rt_otel_span_end_mv" "rt_otel_span_end"))
-               ((fx= kind 1) (if mv-p "rt_otel_ctx_exit_mv" "rt_otel_ctx_exit"))
-               (t (if mv-p "rt_otel_sync_op_exit_mv" "rt_otel_sync_op_exit"))))
-         (cap (if (fx= kind 2) 1025 1024))
-         (st1 (xa-air-l-st-add-cap st cap)))
-    (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym rt) (list 'var tokv)) st1)))
+  (let ((rt (cond
+              ((fx= kind 0) (if mv-p "rt_otel_span_end_mv" "rt_otel_span_end"))
+              ((fx= kind 1) (if mv-p "rt_otel_ctx_exit_mv" "rt_otel_ctx_exit"))
+              (t (if mv-p "rt_otel_sync_op_exit_mv" "rt_otel_sync_op_exit")))))
+    (->> (if (fx= kind 2) 1025 1024)
+      (xa-air-l-st-add-cap st)
+      (xa-air-l-emit-0 "call.rt" (list (list 'imm-sym rt) (list 'var tokv))))))
 
 ;; Unwind `otel-stack` LIFO down to target suffix `stop` before lexical `return-val` or dynamic `h.catch-ret`.
 (def xa-air-l-unwind-otel-loop (cur stop mv-p st)
@@ -1884,32 +1902,34 @@
          (tokv (if (symbolp toks) (xa-sb-get-val (str toks) env) nil))
          (old-os (xa-air-l-st-ostack st))
          (bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st)) want-mv)))
-    (if (not (stringp tokv))
-      (xa-air-l-cont (list 'err "air-lower: __xa_otel_end requires SSA token binding") kstk st)
-      (if (fx= kind 2)
-        (let* ((mkeys (xa-air-l-st-mutkeys st))
-               (pre-mv (xa-air-l-st-mutvals st))
-               (be (xa-air-l-fresh-blk "ose_" st))
-               (bo (xa-air-l-fresh-blk "oso_" (cdr be)))
-               (bj (xa-air-l-fresh-blk "osj_" (cdr bo)))
-               (ip (xa-air-l-emit1 "osp" "b1" "h.is" (list (list 'imm-kind "pair") (list 'var tokv)) (cdr bj)))
-               (st1 (xa-air-l-close-blk
-                      (xa-air-mk-term "br"
-                        (list (list 'var (car ip)) (list 'blk-ref (car be) nil) (list 'blk-ref (car bo) nil)) nil nil)
-                      (cdr ip)))
-               (st2 (xa-air-l-open-blk (car be) nil nil st1))
-               (st3 (xa-air-l-emit-otel-exit 2 tokv nil st2))
-               (pr (xa-air-l-res-to-vars (list 'ok tokv) bmv st3))
-               (evargs (xa-air-l-map-vars (car pr) nil))
-               (emargs (if (null mkeys) nil (xa-air-l-mut-blk-args-keys mkeys pre-mv nil)))
-               (ejargs (if (null emargs) evargs (xa-append-fast evargs emargs)))
-               (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bj) ejargs)) nil nil) (cdr pr)))
-               (st5 (xa-air-l-st-set-ostack (xa-air-l-open-blk (car bo) nil nil st4) (cons (cons 2 tokv) old-os))))
-          (xa-air-l-eval-seq body env nil bmv
-            (cons (list 'otel-end 2 tokv old-os in-tail want-mv (car bj) bmv mkeys) kstk) st5))
-        (let ((st1 (xa-air-l-st-set-ostack st (cons (cons kind tokv) old-os))))
-          (xa-air-l-eval-seq body env nil bmv
-            (cons (list 'otel-end kind tokv old-os in-tail want-mv nil bmv nil) kstk) st1))))))
+    (cond
+      ((not (stringp tokv))
+       (xa-air-l-cont (list 'err "air-lower: __xa_otel_end requires SSA token binding") kstk st))
+      ((fx= kind 2)
+       (let* ((mkeys (xa-air-l-st-mutkeys st))
+              (pre-mv (xa-air-l-st-mutvals st))
+              (be (xa-air-l-fresh-blk "ose_" st))
+              (bo (xa-air-l-fresh-blk "oso_" (cdr be)))
+              (bj (xa-air-l-fresh-blk "osj_" (cdr bo)))
+              (ip (xa-air-l-emit1 "osp" "b1" "h.is" (list (list 'imm-kind "pair") (list 'var tokv)) (cdr bj)))
+              (st1 (xa-air-l-close-blk
+                     (xa-air-mk-term "br"
+                       (list (list 'var (car ip)) (list 'blk-ref (car be) nil) (list 'blk-ref (car bo) nil)) nil nil)
+                     (cdr ip)))
+              (st2 (xa-air-l-open-blk (car be) nil nil st1))
+              (st3 (xa-air-l-emit-otel-exit 2 tokv nil st2))
+              (pr (xa-air-l-res-to-vars (list 'ok tokv) bmv st3))
+              (evargs (xa-air-l-map-vars (car pr) nil))
+              (emargs (if (null mkeys) nil (xa-air-l-mut-blk-args-keys mkeys pre-mv nil)))
+              (ejargs (if (null emargs) evargs (xa-append-fast evargs emargs)))
+              (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bj) ejargs)) nil nil) (cdr pr)))
+              (st5 (xa-air-l-st-set-ostack (xa-air-l-open-blk (car bo) nil nil st4) (cons (cons 2 tokv) old-os))))
+         (xa-air-l-eval-seq body env nil bmv
+           (cons (list 'otel-end 2 tokv old-os in-tail want-mv (car bj) bmv mkeys) kstk) st5)))
+      (t
+       (let ((st1 (xa-air-l-st-set-ostack st (cons (cons kind tokv) old-os))))
+         (xa-air-l-eval-seq body env nil bmv
+           (cons (list 'otel-end kind tokv old-os in-tail want-mv nil bmv nil) kstk) st1))))))
 
 ;; Close an `--otel` scope frame (`with-span`, `otel-with-ctx`, or `otel-with-sync-op`) preserving single/MV results.
 (def xa-air-l-cont-otel-end (vres fr rem st)

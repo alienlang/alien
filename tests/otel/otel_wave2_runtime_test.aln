@@ -20,9 +20,9 @@
   (equal (trim-nl out) exp))
 
 (def- which-path ((prog str)) -> str !exec
-  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) ""))
-         (o (nth 1 r)))
-    (trim-nl o)))
+  (->> (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) "")
+    (nth 1)
+    trim-nl))
 
 (def- which-p ((prog str)) -> bool !exec
   (fx> (len (which-path prog)) 0))
@@ -113,6 +113,8 @@
     "                      (otel-kv-kvlist \"i\" (list (otel-kv-i64 \"nk\" 7))))\n"
     "                (trace-attr (otel-kv-str \"extra\" \"ok\"))\n"
     "                (trace-attr (otel-kv-str (mk-rep \"k\" 100 \"\") (mk-rep \"v\" 4091 \"\")))\n"
+    "                (trace-attr (otel-kv-array \"bi64\" (list 2000000000000000000 -2000000000000000000)))\n"
+    "                (trace-attr (list 'otel-kv-array \"biovf\" (list (id-any 100000000000000000000))))\n"
     "                (trace-attr (list 'otel-kv-i64 \"bigovf\" (id-any 100000000000000000000)))\n"
     "                (trace-attr (mk-nest-arr 9))\n"
     "                (trace-attr (list 'otel-kv-array \"badv\" 3.5))\n"
@@ -135,8 +137,8 @@
     "                         (fx= (pw/otelrawspan-span-kind sp) 2) (fx= (pw/otelrawspan-status-code sp) 2)\n"
     "                         (equal (pw/otelrawspan-status-msg sp) \"err-msg\")\n"
     "                         (equal (pw/otelrawspan-tracestate sp) \"123@sys=v1,k=v2\")\n"
-    "                         (fx= (len (pw/otelrawspan-attrs sp)) 11)\n"
-    "                         (fx= (pw/otelrawspan-dropped-attrs sp) 4)\n"
+    "                         (fx= (len (pw/otelrawspan-attrs sp)) 12)\n"
+    "                         (fx= (pw/otelrawspan-dropped-attrs sp) 5)\n"
     "                         (fx= (len (pw/otelrawspan-events sp)) 1)\n"
     "                         (fx= (len (pw/otelevent-attrs (at (pw/otelrawspan-events sp) 0))) 2)\n"
     "                         (fx= (pw/otelevent-dropped-attrs (at (pw/otelrawspan-events sp) 0)) 0)\n"
@@ -365,16 +367,26 @@
          (_wo (write-file osp osrc))
          (ox64 (cat dir "/acr_o_x64.o"))
          (oa64 (cat dir "/acr_o_a64.o"))
+         (ox64p (cat dir "/acr_o_x64_pfx.o"))
+         (oa64p (cat dir "/acr_o_a64_pfx.o"))
          (co-x64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "x86-64-linux-android" "--out-obj" ox64)))
          (co-a64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "aarch64-linux" "--out-obj" oa64)))
+         (co-x64p (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--lib-prefix" "p1_" "--otel" "--target" "x86-64-linux-android" "--out-obj" ox64p)))
+         (co-a64p (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--lib-prefix" "p1_" "--otel" "--target" "aarch64-linux" "--out-obj" oa64p)))
          (ok-exp (if (not (which-p "nm"))
                    t
                    (let* ((tx (run-cmd (list "nm" "-g" "--defined-only" ox64)))
-                          (ta (run-cmd (list "nm" "-g" "--defined-only" oa64))))
+                          (ta (run-cmd (list "nm" "-g" "--defined-only" oa64)))
+                          (txp (run-cmd (list "nm" "-g" "--defined-only" ox64p)))
+                          (tap (run-cmd (list "nm" "-g" "--defined-only" oa64p))))
                      (and (fx= (nth 0 tx) 0) (has-sub-p (nth 1 tx) "T alien_otel_after_fork")
-                          (fx= (nth 0 ta) 0) (has-sub-p (nth 1 ta) "T alien_otel_after_fork"))))))
+                          (fx= (nth 0 ta) 0) (has-sub-p (nth 1 ta) "T alien_otel_after_fork")
+                          (fx= (nth 0 txp) 0) (has-sub-p (nth 1 txp) "T p1_alien_otel_after_fork")
+                          (not (has-sub-p (nth 1 txp) "T alien_otel_after_fork"))
+                          (fx= (nth 0 tap) 0) (has-sub-p (nth 1 tap) "T p1_alien_otel_after_fork")
+                          (not (has-sub-p (nth 1 tap) "T alien_otel_after_fork")))))))
     (check "wave2-acr-otel-out-obj-x64-and-a64"
-      (and (fx= (nth 0 co-x64) 0) (fx= (nth 0 co-a64) 0) ok-exp)
+      (and (fx= (nth 0 co-x64) 0) (fx= (nth 0 co-a64) 0) (fx= (nth 0 co-x64p) 0) (fx= (nth 0 co-a64p) 0) ok-exp)
       (cat "x64=" (nth 3 co-x64) " a64=" (nth 3 co-a64) " exp=" (str ok-exp)) f1)))
 
 ;; Verify x86-64 locked-xchg Dekker fence disassembly specifically inside rt_otel_ring_push and rt_otel_drain_core.
