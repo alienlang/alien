@@ -1,0 +1,137 @@
+;; regress: modes=o1,o2,a64
+;; Regression test for effect-polymorphic (!e) and multi-value closure (h.mv.call) length-header safety:
+;;   1. LICM must not hoist string length loads across !e direct closure calls (call.clo) or h.mv.call.
+;;   2. LUT-BCE must not version loops in f64 dual-entry workers of !e functions calling !e helpers.
+;; Each loop passes an FFI callback that shrinks the object's length word to 2 at iteration 5; every case
+;; must trap with "Index out of bounds" at both -O1 and -O2 instead of reading past the shrunk length.
+
+(struct (Box !e) (f (fn (i64) i64 !e)))
+
+;; Parses an ASCII hex substring s[i..e) (up to 14 hex digits) into an i64 address.
+(def- parse-hex ((s str) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx>= i e) acc
+    (let* ((c (char-code-at s i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                (t -1))))
+      (if (fx< d 0) -1 (parse-hex s (fx+ i 1) e (fx+ (fxshl acc 4) d))))))
+
+;; Scans 8-byte-aligned addresses in [p, end) for three consecutive u32 words matching (w0, w1, w2) with header len.
+(def- scan-range ((p i64) (end i64) (w0 i64) (w1 i64) (w2 i64) (want-len i64)) -> i64 !ffi
+  (cond
+    ((fx>= (fx+ p 12) end) 0)
+    ((and (fx= (ffi-read-u32 p 0) w0)
+          (fx= (ffi-read-u32 p 4) w1)
+          (fx= (ffi-read-u32 p 8) w2)
+          (= (ffi-read-i64 (fx- p 8) 0) want-len))
+     p)
+    (t (scan-range (fx+ p 8) end w0 w1 w2 want-len))))
+
+;; Finds the next newline at or after i in s, or (len s).
+(def- line-end ((s str) (i i64) (n i64)) -> i64
+  (let ((nl (string-find s "\n" i)))
+    (if (fx< nl 0) n nl)))
+
+;; Scans rw-p mappings in /proc/self/maps text `maps` starting at byte offset `i` for our object payload address.
+(def- find-in-maps ((maps str) (i i64) (n i64) (w0 i64) (w1 i64) (w2 i64) (want-len i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((le (line-end maps i n))
+           (dash (string-find maps "-" i))
+           (sp1 (if (and (fx> dash i) (fx< dash le)) (string-find maps " " dash) -1))
+           (is-rw (and (fx> sp1 dash) (fx< (fx+ sp1 4) le)
+                       (fx<= (fx- dash i) 14) (fx<= (fx- sp1 (fx+ dash 1)) 14)
+                       (fx= (char-code-at maps (fx+ sp1 1)) 114)
+                       (fx= (char-code-at maps (fx+ sp1 2)) 119)))
+           (lo (if is-rw (parse-hex maps i dash 0) -1))
+           (hi (if is-rw (parse-hex maps (fx+ dash 1) sp1 0) -1))
+           (span (if (and (fx> lo 0) (fx> hi lo)) (fx- hi lo) 0))
+           (hit (if (and is-rw (fx>= span 4096) (fx<= span 268435456))
+                  (scan-range (fx+ lo 16) hi w0 w1 w2 want-len) 0)))
+      (if (fx> hit 0) hit (find-in-maps maps (fx+ le 1) n w0 w1 w2 want-len)))))
+
+;; FFI callback that shrinks the stashed object's length word at [d - 8] to 2 on iteration 5.
+(def shrink-cb ((i i64)) -> i64 !ffi
+  (if (fx= i 5) (progn (ffi-write-i64 (fx- (ffi-state-get) 8) 0 2) 1) 0))
+
+;; Multi-value FFI callback with the same header shrink on iteration 5.
+(def shrink-mv ((i i64)) -> (values i64 i64) !ffi
+  (values (shrink-cb i) 1))
+
+;; Effect-polymorphic Box callback dispatcher.
+(def (step !e) ((bx (Box !e)) (i i64)) -> i64 !e
+  (funcall (box-f bx) i))
+
+;; String loop with direct !e closure call (lowers to call.clo with pure attr): LICM must not hoist string length.
+(def (lp-str-clod !e) ((cb (fn (i64) i64 !e)) (s str) (n i64) (i i64) (acc i64)) -> i64 !e
+  (if (fx>= i n) acc
+    (let* ((c (char-code-at s (fxand i 15)))
+           (r (cb i)))
+      (lp-str-clod cb s n (fx+ i 1) (fx+ acc (fx+ c r))))))
+
+;; String loop with multi-value closure call (lowers to h.mv.call): LICM must not hoist string length.
+(def lp-str-mv ((cb (fn (i64) (values i64 i64) !ffi)) (s str) (n i64) (i i64) (acc i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i n) acc
+    (let ((c (char-code-at s (fxand i 15))))
+      (mv-let (r k) (cb i)
+        (lp-str-mv cb s n (fx+ i 1) (fx+ acc (fx+ c (fx+ r k))))))))
+
+;; Effect-polymorphic f64-accumulator loop calling !e helper `step`: dual-entry f64 worker must carry poly-eff.
+(def (lp-f64-box !e) ((bx (Box !e)) (v i32-vec) (n i64) (i i64) (acc f64)) -> f64 !e
+  (if (fx>= i n) acc
+    (let* ((i0 (fxand i 15))
+           (i1 (fxand (fx+ i 1) 15))
+           (x (i32-vec-ref v i0))
+           (r (step bx i))
+           (y (i32-vec-ref v i1)))
+      (lp-f64-box bx v n (fx+ i 1) (f64+ acc (f64 (fx+ x (fx+ y r))))))))
+
+;; Builds a freshly heap-allocated string of length n starting with a dynamically computed 12-byte signature.
+(def- mk-sig-str-loop ((sb !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (mk-sig-str-loop (strbuf-push-byte! sb (fx+ 65 (fxand (fx+ (fx* i 7) seed) 31))) (fx+ i 1) n seed)))
+
+(def- mk-sig-str ((n i64) (seed i64)) -> str
+  (strbuf-to-str (mk-sig-str-loop (strbuf-new n) 0 n seed)))
+
+;; Packs 4 bytes of string s starting at offset o into a little-endian u32 word.
+(def- str-u32 ((s str) (o i64)) -> i64
+  (fx+ (char-code-at s o)
+    (fx+ (fxshl (char-code-at s (fx+ o 1)) 8)
+      (fx+ (fxshl (char-code-at s (fx+ o 2)) 16)
+        (fxshl (char-code-at s (fx+ o 3)) 24)))))
+
+;; Builds an i32-vec of length n filled with base + k.
+(def- fill-i32 ((v !i32-vec) (i i64) (n i64) (base i64)) -> !i32-vec
+  (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx+ base i)) (fx+ i 1) n base)))
+
+;; True when xa-try result r is a bounds-check trap.
+(def- oob-trap-p (r) -> bool
+  (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find (at r 1) "Index out of bounds" 0) 0)))
+
+(def main () -> (list bool) (!io !fs !ffi !try !dyn)
+  (let* ((z (len (sys-argv)))
+         (slen (fx+ 64 z))
+         (s1 (mk-sig-str slen 13))
+         (s2 (mk-sig-str slen 29))
+         (vlen (fx+ 64 z))
+         (v (fill-i32 (i32-vec-make vlen 0) 0 vlen 16909056))
+         (maps (read-file "/proc/self/maps"))
+         (mlen (len maps))
+         (d1 (find-in-maps maps 0 mlen (str-u32 s1 0) (str-u32 s1 4) (str-u32 s1 8) slen))
+         (d2 (find-in-maps maps 0 mlen (str-u32 s2 0) (str-u32 s2 4) (str-u32 s2 8) slen))
+         (dv (find-in-maps maps 0 mlen 16909056 16909057 16909058 vlen))
+         (_s1 (ffi-state-set d1))
+         (r1 (if (fx> d1 0) (xa-try (lambda () (lp-str-clod shrink-cb s1 20 0 0))) nil))
+         (_r1 (if (fx> d1 0) (ffi-write-i64 (fx- d1 8) 0 slen) 0))
+         (_s2 (ffi-state-set d2))
+         (r2 (if (fx> d2 0) (xa-try (lambda () (lp-str-mv shrink-mv s2 20 0 0))) nil))
+         (_r2 (if (fx> d2 0) (ffi-write-i64 (fx- d2 8) 0 slen) 0))
+         (bx (make-box shrink-cb))
+         (_sv (ffi-state-set dv))
+         (r3 (if (fx> dv 0) (xa-try (lambda () (lp-f64-box bx v 20 0 0.0))) nil))
+         (_rv (if (fx> dv 0) (ffi-write-i64 (fx- dv 8) 0 vlen) 0)))
+    (list (fx> d1 0) (oob-trap-p r1)
+          (fx> d2 0) (oob-trap-p r2)
+          (fx> dv 0) (oob-trap-p r3))))
