@@ -252,19 +252,35 @@
   (def- backoff-sleep ((ms i64)) -> bool !actors
     (if (fx<= ms 0) t (recv-match ((:after ms) t))))
 
-  ;; True iff a decoded JSON integer or decimal-string counter value represents a strictly non-zero rejection count.
-  (def- (json-count-nonzero-p a) ((v a)) -> bool
+  ;; Strictly validate one JSON partialSuccess rejection counter: null/absent -> Ok nil, 0/"0" -> Ok nil,
+  ;; positive int/digit-string -> Ok t, empty string/non-numeric/negative/other type -> Err malformed.
+  (def- (json-check-count a) ((v a)) -> (res/Result bool str)
     (cond
-      ((null v) nil)
-      ((fixnump v) (not (fx= v 0)))
+      ((or (null v) (j/json-null-p v)) (res/Ok nil))
+      ((fixnump v)
+       (cond
+         ((fx< v 0) (res/Err "otlp-http-malformed-response"))
+         ((fx= v 0) (res/Ok nil))
+         (t (res/Ok t))))
       ((stringp v)
-       (let ((s (wt/trim-ows v)))
-         (and (fx> (len s) 0) (not (equal s "0")))))
-      (t t)))
+       (let ((n (wt/parse-nonneg-i64-strict v)))
+         (cond
+           ((null n) (res/Err "otlp-http-malformed-response"))
+           ((fx= n 0) (res/Ok nil))
+           (t (res/Ok t)))))
+      (t (res/Err "otlp-http-malformed-response"))))
 
-  ;; Validate an OTLP/HTTP JSON 2xx response body for valid JSON and zero partialSuccess rejections.
+  ;; Inspect one optional rejection field in partialSuccess map ps, failing closed on malformed or non-zero values.
+  (def- (check-json-ps-field a) ((ps (map str a)) (k str)) -> (pair sym str)
+    (if (not (has ps k))
+      (cons 'ok "")
+      (match (json-check-count (get ps k))
+        ((res/Err e) (cons 'fail e))
+        ((res/Ok nz) (if nz (cons 'fail "otlp-http-partial-rejected") (cons 'ok ""))))))
+
+  ;; Validate an OTLP/HTTP JSON 2xx response body: only exact empty "" is skipped; whitespace-only fails closed.
   (def- check-json-2xx-body ((bd str)) -> (pair sym str)
-    (if (fx= (len (wt/trim-ows bd)) 0)
+    (if (fx= (len bd) 0)
       (cons 'ok "")
       (let ((dec (j/decode bd)))
         (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
@@ -276,11 +292,14 @@
                 (cond
                   ((or (null ps) (j/json-null-p ps)) (cons 'ok ""))
                   ((not (mapp ps)) (cons 'fail "otlp-http-malformed-response"))
-                  ((or (and (has ps "rejectedSpans") (json-count-nonzero-p (get ps "rejectedSpans")))
-                       (and (has ps "rejectedDataPoints") (json-count-nonzero-p (get ps "rejectedDataPoints")))
-                       (and (has ps "rejectedLogRecords") (json-count-nonzero-p (get ps "rejectedLogRecords"))))
-                   (cons 'fail "otlp-http-partial-rejected"))
-                  (t (cons 'ok ""))))))))))
+                  (t
+                   (let ((r1 (check-json-ps-field ps "rejectedSpans")))
+                     (if (not (eq (car r1) 'ok))
+                       r1
+                       (let ((r2 (check-json-ps-field ps "rejectedDataPoints")))
+                         (if (not (eq (car r2) 'ok))
+                           r2
+                           (check-json-ps-field ps "rejectedLogRecords"))))))))))))))
 
   ;; Classify a received HttpClientResp: 2xx validates Protobuf/JSON PartialSuccess; 429/502/503/504 retries; 4xx fails.
   (def- classify-http-resp ((resp (? http/HttpClientResp)) (is-pb bool)) -> (pair sym str)
@@ -335,13 +354,13 @@
 
   ;; Bounded exponential-backoff retry loop governed by ONE end-to-end deadline-ns across all attempts.
   (def- export-retry-loop ((tgt OtelHttpTarget) (hdrs (map str str)) (body str) (deadline-ns i64)
-                           (pinned str) (is-pb bool) (rem i64) (delay-ms i64))
-                          -> (res/Result bool str) (!io !fs-ro !actors !try)
+                           (pinned str) (is-pb bool) (rem i64) (delay-ms i64)) -> (res/Result bool str) (!io !fs-ro !actors !try)
     (let ((rem-ms (rem-deadline-ms deadline-ns)))
       (if (fx<= rem-ms 0)
         (res/Err "otlp-http-timeout")
         (let ((cl (http-post-once tgt hdrs body rem-ms pinned is-pb)))
           (cond
+            ((fx>= (sys-time-ns) deadline-ns) (res/Err "otlp-http-timeout"))
             ((eq (car cl) 'ok) (res/Ok t))
             ((and (eq (car cl) 'retry) (fx> rem 0))
              (let ((rem2 (rem-deadline-ms deadline-ns)))
