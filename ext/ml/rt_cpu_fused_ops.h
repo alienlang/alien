@@ -3619,6 +3619,16 @@ static inline int64_t rt_ls_reduce_target(const RtLvCtx *tctx, int nt, int64_t r
     return (bad || bi < 0 || !isfinite(lsum) || !isfinite(bv)) ? -1 : bi;
 }
 
+/* Plain-step backoff after z consecutive zero-accept rounds. With a cumulative acceptance rate
+ * below 1/4, each probe costs a draft catch-up plus a wider verify that cannot pay back, so the
+ * second miss skips 16 steps and the third stops drafting for the rest of the request. Otherwise
+ * the short 2/4/8 schedule keeps probing. Mirrored by spec-backoff-skip in lib/ml/infer_engine.aln. */
+static inline int64_t rt_ls_backoff_skip(int64_t z, int64_t accepted, int64_t drafted, int64_t max_new) {
+    if (z < 2) return 0;
+    if (accepted * 4 < drafted) return z == 2 ? 16 : max_new;
+    return z == 2 ? 2 : (z == 3 ? 4 : 8);
+}
+
 /* Single persistent pool worker running optional prefills + ALL speculative rounds with zero pool joins! */
 static void rt_ls_spec_worker(void *arg, int tid, int nt) {
     RtLsSpecLoop *L = (RtLsSpecLoop *)arg;
@@ -3804,7 +3814,7 @@ static void rt_ls_spec_worker(void *arg, int tid, int nt) {
                         L->d_feed_len = 1; L->d_feed[0] = last_tok;
                         L->kcur = a + 1 < L->k_draft ? a + 1 : L->k_draft;
                         L->z_streak = a == 0 ? L->z_streak + 1 : 0;
-                        L->skip = L->z_streak < 2 ? 0 : (L->z_streak == 2 ? 2 : (L->z_streak == 3 ? 4 : 8));
+                        L->skip = rt_ls_backoff_skip(L->z_streak, L->accepted, L->drafted, L->max_new);
                     }
                     L->pending = last_tok;
                 }
