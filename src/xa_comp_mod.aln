@@ -159,7 +159,7 @@
            pend
            t))))
 
-;; Re-attach slot 10 (`acr-preempt`) and slot 11 (`fp-contract=fast`) from `cf` onto `ncf`, keeping defaults byte-identical.
+;; Re-attach slot 10 (`acr-preempt`), slot 11 (`fp-contract=fast`), and slot 12 (`otel-p`) from `cf` onto `ncf`.
 (def xa-cflags-keep11 (ncf cf)
   (let* ((a10 (xa-nth-safe 10 cf))
          (ncf1 (if (and (not (null a10)) (null (xa-nth-safe 10 ncf)))
@@ -167,8 +167,54 @@
                        (xa-nth-safe 4 ncf) (xa-nth-safe 5 ncf) (xa-nth-safe 6 ncf) (xa-nth-safe 7 ncf)
                        (xa-nth-safe 8 ncf) (xa-nth-safe 9 ncf) a10)
                  ncf))
-         (k (xa-nth-safe 11 cf)))
-    (if (null k) ncf1 (xa-xao-cflags-put11 ncf1 0 k nil))))
+         (k (xa-nth-safe 11 cf))
+         (ncf2 (if (null k) ncf1 (xa-xao-cflags-put11 ncf1 0 k nil)))
+         (a12 (xa-nth-safe 12 cf)))
+    (if (null a12) ncf2 (xa-cflags-put12 ncf2 0 a12 nil))))
+
+;; Pad compiler flags `cf` with nil to 12 slots and store `v` at slot 12 (`otel-p`), preserving any trailing slots.
+(def xa-cflags-put12 (cf i v acc)
+  (if (fx= i 12)
+    (let ((tl (if (pairp cf) (cdr cf) nil)))
+      (if (null tl) (reverse (cons v acc)) (xa-append-fast (reverse (cons v acc)) tl)))
+    (xa-cflags-put12 (if (pairp cf) (cdr cf) nil) (fx+ i 1) v (cons (if (pairp cf) (car cf) nil) acc))))
+
+;; Report whether `--otel` compile-time tracing is enabled on `mod` (`cflags` slot 12, default nil).
+(def xa-cmod-otel-p (mod)
+  (not (null (xa-nth-safe 12 (xa-cmod-cflags mod)))))
+
+;; Return `mod` with `cflags` slot 12 (`otel-p`) set when `otel-p` is non-nil; default nil leaves `mod` unchanged.
+(def xa-cmod-with-otel (mod otel-p)
+  (if (null otel-p)
+    mod
+    (xa-cmod-set-cflags mod (xa-cflags-put12 (xa-cmod-cflags mod) 0 t nil))))
+
+;; Scan delimited driver flags `av` for `--otel` / `--no-otel` (last wins, default nil), skipping value-taking obj flags.
+(def- xa-cli-otel-loop (av v)
+  (if (not (pairp av))
+    v
+    (let ((a (car av)) (rest (cdr av)))
+      (cond
+        ((equal a "--otel") (xa-cli-otel-loop rest t))
+        ((equal a "--no-otel") (xa-cli-otel-loop rest nil))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-cli-otel-loop (cdr rest) v) v))
+        (t (xa-cli-otel-loop rest v))))))
+
+;; Effective `--otel` boolean flag from process argv after `--` (default nil).
+(def xa-cli-otel-p () (!io !try)
+  (xa-cli-otel-loop (xa-cli-argv-after-dd) nil))
+
+;; Fail closed when `--otel` is combined with freestanding or compact-tc / wasm-embedded targets.
+(def xa-otel-check-target-gate (mod)
+  (if (not (xa-cmod-otel-p mod))
+    t
+    (let* ((td (xa-cmod-target-desc mod))
+           (os (if (pairp td) (xa-tgt-os td) ""))
+           (wo (if (and (pairp td) (fx> (xa-list-len td) 8)) (nth 8 td) nil)))
+      (if (or (equal os "none")
+              (and (mapp wo) (xa-obj-wasm-embedded-wo-p wo)))
+        (error "Target error: --otel is unsupported on freestanding or compact-tc targets")
+        t))))
 
 ;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 (def xa-cmod-no-typecheck-p (mod)

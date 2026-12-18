@@ -310,7 +310,8 @@
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
                   mod1s0
                   (xa-check-fn-caps-mod mod1s0 nil)))
-         (mod1f (xa-infer-fixparams mod1s))
+         (mod1o (xa-otel-frontend-stage mod1s t nil))
+         (mod1f (xa-infer-fixparams mod1o))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1f) (xa-cmod-xcmfuns mod1f) nil) nil))
          (mod1ty0 (if o2 (xa-air-prep-cmod-canon-tail mod1f mres0 t) (xa-infer-types-mod mod1f)))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod mod1ty0))
@@ -1282,12 +1283,12 @@
     f))
 
 ;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
-(def xa-xao-iface (forms0) (!jit !try) (xa-xao-iface-core forms0 nil nil t nil))
+(def xa-xao-iface (forms0) (!jit !io !try) (xa-xao-iface-core forms0 nil nil t nil))
 
 ;; Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
 ;; unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
 ;; tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
-(def xa-xao-iface-with (forms0 extforms) (!jit !try)
+(def xa-xao-iface-with (forms0 extforms) (!jit !io !try)
   (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
          (raw-items (if (pairp extforms) (car extforms) nil))
          (_ok (xa-xao-chk-ifitems raw-items))
@@ -1354,7 +1355,7 @@
 
 ;; Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
 ;; and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
-(def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !try)
+(def xa-xao-iface-core (forms0 ifm pins partial xme-p) (!jit !io !try)
   (let* ((tp0 (if xme-p (xa-mod-xao-xme-meta forms0) (list forms0 nil nil)))
          (forms0b (xa-nt-desugar-forms (nth 0 tp0)))
          (_pgchk (xa-umac-chk-progn-defmacro-loop (xa-umac-tag-forms forms0b nil nil)))
@@ -1364,6 +1365,7 @@
                     (has-mac (xa-xif-expand-mac-forms forms0b ifm partial))
                     (has-mod (xa-xif-expand-mod-forms forms0b ifm partial))
                     (t forms0b)))
+         (_otel-if (xa-otel-validate-iface-forms mforms0))
          (uif (if (xa-mod-has-forms-p forms0b) (xa-mod-unit-iface forms0b ifm) (cons nil nil)))
          (xme-mods (nth 2 tp0))
          (mod-metas (if (null xme-mods) (car uif) (xa-append-fast (car uif) xme-mods)))
@@ -1428,7 +1430,8 @@
          ;; imported newtype) share the one `(__xa_xif_feat "t21")` marker, emitted at most once.
          (t21p (or (nth 2 r2) (xa-xif-metas-need-t21-p metas0)
                    (xa-nte-iface-t21-p pub-metas (list udefs gdefs) (xa-nte-meta-names (xa-append-fast sdmetas ifm) nil))))
-         (feat (if t21p (xa-append-fast feat0 (list (list '__xa_xif_feat "t21"))) feat0))
+         (feat1 (if t21p (xa-append-fast feat0 (list (list '__xa_xif_feat "t21"))) feat0))
+         (feat (if (xa-cli-otel-p) (xa-append-fast feat1 (list (list '__xa_xif_feat "otel"))) feat1))
          (metas (xa-append-fast mod-metas (xa-append-fast pub-metas (xa-append-fast (xa-append-fast feat trmetas) tgen))))
          ;; Trait names, trait method names and impl trait/type names are triggers too: mentioning any of them in
          ;; a sibling unit requires this module's interface (top-level forms only, as module blocks are expanded).

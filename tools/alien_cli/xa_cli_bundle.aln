@@ -851,7 +851,7 @@
       (equal k "file") (equal k "orig-file")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
-      (equal k "o2") (equal k "o1-set") (equal k "strict-types") (equal k "fp-contract")
+      (equal k "o2") (equal k "o1-set") (equal k "strict-types") (equal k "fp-contract") (equal k "otel")
       (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
@@ -915,7 +915,9 @@
                                   "--raw"))
                       (cmd1 (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
                       (fpc (get opts "fp-contract"))
-                      (cmd (if (null fpc) cmd1 (append cmd1 (list "--" (cat "--fp-contract=" fpc)))))
+                      (dd (append (if (null fpc) nil (list (cat "--fp-contract=" fpc)))
+                                  (if (get opts "otel") (list "--otel") nil)))
+                      (cmd (if (null dd) cmd1 (append cmd1 (cons "--" dd))))
                       (ex (sys-exec cmd ""))
                       (rc (nth 0 ex))
                       (out (nth 1 ex))

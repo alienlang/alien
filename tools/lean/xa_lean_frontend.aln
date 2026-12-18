@@ -1442,7 +1442,7 @@
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw")
       (equal low "fs") (equal low "net") (equal low "exec")
       (equal low "actors") (equal low "jit") (equal low "try")
-      (equal low "dyn") (equal low "ffi")))
+      (equal low "dyn") (equal low "ffi") (equal low "trace")))
 
 ;; Tests whether a symbol is a valid effect variable (`!e` where `e` is not a builtin cap, `pure`, or unique base).
 (def xal-eff-var-sym-p (sym)

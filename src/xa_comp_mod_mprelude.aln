@@ -2020,10 +2020,10 @@
       (strict-tc 'strict)
       (t nil))))
 
-;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
+;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, OTel stage, `-O2` precheck/transforms, types) for AIR.
 (def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
   (xa-xao-cmod-fp-contract
-    (xa-air-prep-cmod-tc forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil)))
+    (xa-air-prep-cmod-core-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p))))
 
 ;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 ;; instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
@@ -2035,8 +2035,12 @@
 ;; (`__xa_recv_stash_take` / `__xa_recv_stash_put`) for the trusted `tools/xa_eval_ext.aln` evaluator build only;
 ;; `mt-opts` (xa-mt-opts-mk, or nil for a stock static ELF64) selects a multi-target object build.
 (def xa-air-prep-cmod-core (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
-  (let ((hd (xa-air-prep-cmod-head forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash
-              mt-opts)))
+  (xa-air-prep-cmod-core-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts nil))
+
+;; `xa-air-prep-cmod-core` threading explicit `otel-p` (`cflags` slot 12) before the OTel frontend stage and `-O2` `mres0`.
+(def xa-air-prep-cmod-core-otel (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts otel-p) (!jit !try)
+  (let ((hd (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash
+              mt-opts otel-p)))
     (xa-air-prep-cmod-canon-tail (at hd 0) (at hd 1) o2)))
 
 ;; Canonical frontend after `xa-air-prep-cmod-head`: the `-O2` declared-type precheck, then `-O2` precheck/transforms and
@@ -2046,11 +2050,12 @@
   (let ((prety (if o2 (xa-o2-precheck-types-with mod1c mres0) nil)))
     (car (xa-air-prep-cmod-tail mod1c mres0 o2 (not (null prety)) nil))))
 
-;; Frontend through the caps check (plus the `-O2` `mres` table), returning `#(mod1c mres0)` for `xa-air-prep-cmod-tail`;
-;; the declared-type `-O2` precheck sits between the two halves so a caller may run it later. A non-nil `mt-opts` records
-;; the object target (FFI validation, target capability denials) and roots export-c / ffi-callback functions like
-;; `xa-air-prep-cmod-mt`.
+;; Frontend through the caps check and OTel stage (default `--no-otel`), returning `#(mod1c mres0)`.
 (def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
+  (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts nil))
+
+;; Frontend through the caps check and Layer A OTel stage with explicit `otel-p` (`cflags` slot 12), returning `#(mod1c mres0)`.
+(def xa-air-prep-cmod-head-otel (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts otel-p) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
          (cflags0
@@ -2059,7 +2064,8 @@
              nil))
          (strict-tc (eq tc-mode 'strict))
          (no-tc (and (not strict-tc) (not (null tc-mode))))
-         (cflags (xa-cflags-with-mt (xa-cflags-with-tc cflags0 no-tc strict-tc) mt-opts))
+         (cflags1 (xa-cflags-with-mt (xa-cflags-with-tc cflags0 no-tc strict-tc) mt-opts))
+         (cflags (if otel-p (xa-cflags-put12 cflags1 0 t nil) cflags1))
          (mod-info0 (xa-air-shake-uforms-info forms nil nil))
          (upm (if pre-p (cons (xa-nt-desugar-forms forms) (if (eq pre-p t) nil pre-p)) (xa-expand-user-macros-pm forms allow-stash nil)))
          (uforms (car upm))
@@ -2086,10 +2092,11 @@
          (mod1s (xa-air-shake-mod-u mod1u shk (xa-air-mt-std-roots mt-opts mod1 std-roots) has-user-std
                   (if (eq shk 'keep-mod) (list nil nil (xa-air-shake-info-exp mod-info)) mod-info)))
          (_dead (xa-air-check-dropped-user-fns-u mod1u mod1s (xa-air-shake-info-exp mod-info)))
-         (mod1c (xa-check-caps-mod
-                  (if (or (null shk) (null (xa-cmod-caps mod1s)))
-                    mod1s
-                    (xa-check-fn-caps-mod mod1s t))))
+         (mod1c0 (xa-check-caps-mod
+                   (if (or (null shk) (null (xa-cmod-caps mod1s)))
+                     mod1s
+                     (xa-check-fn-caps-mod mod1s t))))
+         (mod1c (xa-otel-frontend-stage mod1c0 nil (xa-air-mt-std-roots mt-opts mod1c0 std-roots)))
          (mres0 (if o2 (xa-o2-mres-build (xa-cmod-xcmfunord mod1c) (xa-cmod-xcmfuns mod1c) nil) nil)))
     (vec mod1c mres0)))
 

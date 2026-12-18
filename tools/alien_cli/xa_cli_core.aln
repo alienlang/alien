@@ -1211,8 +1211,9 @@
     (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     (print "                            (preserves runtime type/memory safety guards and capability checks)")
     (print "  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
-    (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi")
-    (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi (unknown names are an error)")
+    (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi, trace")
+    (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi, trace (unknown names are an error)")
+    (print "  --otel / --no-otel        Enable or erase OpenTelemetry tracing forms (default: --no-otel, zero-cost erasure)")
     (print "  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
     (print "  --fast                    Use warm background compile daemon when eligible (x86-64; falls back to cold)")
     (print "  --json                    Emit machine-readable single-line JSON output and diagnostics")
@@ -1702,11 +1703,11 @@
         (cons nil (cat "invalid --setup-git-diff value: " raw " (expected py, js, ts, rust, go, or erl)"))
         (xac-parse-args-loop (cdr rest) (put opts "setup-git-diff" norm))))))
 
-;; Check whether a single capability token is one of the 10 supported static capability names.
+;; Check whether a single capability token is one of the 11 supported static capability names.
 (def xac-caps-flag-name-ok-p ((s str)) -> bool
   (or (equal s "io") (equal s "fs-ro") (equal s "fs-rw") (equal s "fs")
       (equal s "net") (equal s "exec") (equal s "actors") (equal s "jit")
-      (equal s "try") (equal s "ffi")))
+      (equal s "try") (equal s "ffi") (equal s "trace")))
 
 ;; Validate each comma-separated capability name in a --caps list.
 (def xac-caps-parts-valid-loop ((s str) (n i64) (start i64) (i i64)) -> bool
@@ -1731,7 +1732,7 @@
       (if (xac-caps-valid-p v)
         (xac-parse-args-loop (cdr rest) (put opts "caps" v))
         (cons nil (cat "invalid --caps value: " (car rest)
-                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi)"))))))
+                       " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi, trace)"))))))
 
 ;; Consume the --assemble flag and its optional directory argument (defaulting to '.').
 (def xac-take-assemble ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1954,6 +1955,8 @@
         ((equal a "--runtime") (xac-take-runtime rest opts))
         ((xac-starts-with-p a "--runtime=") (xac-set-runtime (sub a 10 (len a)) rest opts))
         ((xac-starts-with-p a "--fp-contract=") (xac-set-fp-contract (sub a 14 (len a)) rest opts))
+        ((equal a "--otel") (xac-parse-args-loop rest (put opts "otel" t)))
+        ((equal a "--no-otel") (xac-parse-args-loop rest (put opts "otel" nil)))
         ((equal a "--diag-format") (xac-take-diag-format rest opts))
         ((xac-starts-with-p a "--diag-format=") (xac-set-diag-format (sub a 14 (len a)) rest opts))
         ((equal a "--warn") (xac-take-warn rest opts))
