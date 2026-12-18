@@ -1,0 +1,386 @@
+;;; lib/otel/proto_json.aln -- Pure OTLP v1.3.2 Protobuf JSON encoder
+;;; 100% pure (--caps none --strict-types), reusing lib/sjson.aln, lib/base64.aln, and otel-sanitize-utf8.
+;;; Emits strict RFC 8259 OTLP v1.3.2 JSON directly into a single !strbuf with lowercase hex IDs, integer enums,
+;;; Base64 bytesValue, and exact decimal string encoding for ALL 64-bit integer fields.
+
+(module otel.proto_json
+  (export
+    otel-u64-to-udec otel-u64-to-sdec
+    otel-json-encode-trace-request
+    otel-json-encode-metrics-request
+    otel-json-encode-logs-request)
+
+  (import sjson :as j)
+  (import base64 :as b64)
+  (import otel.context :as ctx)
+  (import otel.proto_wire :as pw)
+
+  ;; Format an OtelU64 (hi32, lo32) as an exact unsigned 64-bit decimal string.
+  (def otel-u64-to-udec ((u pw/OtelU64)) -> str
+    (str (+ (* (pw/otelu64-hi32 u) 4294967296) (pw/otelu64-lo32 u))))
+
+  ;; Format an OtelU64 (hi32, lo32) as an exact signed two's-complement 64-bit decimal string.
+  (def otel-u64-to-sdec ((u pw/OtelU64)) -> str
+    (let* ((hi (pw/otelu64-hi32 u))
+           (lo (pw/otelu64-lo32 u))
+           (uv (+ (* hi 4294967296) lo)))
+      (if (fx>= hi 2147483648)
+        (str (- uv 18446744073709551616))
+        (str uv))))
+
+  ;; True iff every byte in s[i..n) is zero.
+  (def- zero-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (zero-bytes-p s (fx+ i 1) n))))
+
+  ;; Push a UTF-8-sanitized, RFC 8259 JSON-escaped double-quoted string into sb.
+  (def- push-jstr ((sb !strbuf) (s str)) -> !strbuf
+    (let ((esc (j/json-escape (pw/otel-sanitize-utf8 s))))
+      (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) esc) 34)))
+
+  ;; Push a raw ASCII string wrapped in double quotes into sb (for hex, decimal strings, and base64).
+  (def- push-raw-qstr ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34))
+
+  ;; Push an IEEE-754 double from raw (hi32, lo32) bits as a Protobuf JSON number or "NaN"/"Infinity"/"-Infinity".
+  (def- push-double-bits ((sb !strbuf) (u pw/OtelU64)) -> !strbuf
+    (let* ((hi (pw/otelu64-hi32 u))
+           (lo (pw/otelu64-lo32 u))
+           (exp (fxand (fxshr hi 20) 2047))
+           (mant-hi (fxand hi 1048575))
+           (sign (fxshr hi 31)))
+      (if (fx= exp 2047)
+        (if (and (fx= mant-hi 0) (fx= lo 0))
+          (push-raw-qstr sb (if (fx= sign 1) "-Infinity" "Infinity"))
+          (push-raw-qstr sb "NaN"))
+        (strbuf-push-str! sb (j/encode (bits->f64 (+ (* hi 4294967296) lo)))))))
+
+  ;; Push an OTLP v1.3.2 AnyValue JSON object into sb.
+  (def- push-anyval ((sb !strbuf) (v pw/OtelVal)) -> !strbuf
+    (match v
+      ((pw/OVStr s)
+       (strbuf-push-byte! (push-jstr (strbuf-push-str! sb "{\"stringValue\":") s) 125))
+      ((pw/OVBool b)
+       (strbuf-push-str! sb (if b "{\"boolValue\":true}" "{\"boolValue\":false}")))
+      ((pw/OVInt64 u)
+       (strbuf-push-byte! (push-raw-qstr (strbuf-push-str! sb "{\"intValue\":") (otel-u64-to-sdec u)) 125))
+      ((pw/OVDoubleBits u)
+       (strbuf-push-byte! (push-double-bits (strbuf-push-str! sb "{\"doubleValue\":") u) 125))
+      ((pw/OVBytes b)
+       (strbuf-push-byte! (push-raw-qstr (strbuf-push-str! sb "{\"bytesValue\":") (b64/base64-encode b)) 125))
+      ((pw/OVArray xs)
+       (let* (((s1 !strbuf) (strbuf-push-str! sb "{\"arrayValue\":{\"values\":["))
+              ((s2 !strbuf) (push-val-arr s1 xs 0 (len xs))))
+         (strbuf-push-str! s2 "]}}")))
+      ((pw/OVKvList xs)
+       (let* (((s1 !strbuf) (strbuf-push-str! sb "{\"kvlistValue\":{\"values\":"))
+              ((s2 !strbuf) (push-attrs s1 xs)))
+         (strbuf-push-str! s2 "}}")))))
+
+  ;; Push comma-separated AnyValue objects into sb.
+  (def- push-val-arr ((sb !strbuf) (xs (vec pw/OtelVal)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-anyval s1 (at xs i))))
+        (push-val-arr s2 xs (fx+ i 1) n))))
+
+  ;; Push a JSON array of OTLP KeyValue objects into sb.
+  (def- push-attrs ((sb !strbuf) (xs (vec pw/OtelAttr))) -> !strbuf
+    (strbuf-push-byte! (push-attrs-loop (strbuf-push-byte! sb 91) xs 0 (len xs)) 93))
+
+  ;; Tail-recursive worker for push-attrs.
+  (def- push-attrs-loop ((sb !strbuf) (xs (vec pw/OtelAttr)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((a (at xs i))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-jstr (strbuf-push-str! s1 "{\"key\":") (pw/otelattr-key a)))
+             ((s3 !strbuf) (push-anyval (strbuf-push-str! s2 ",\"value\":") (pw/otelattr-val a))))
+        (push-attrs-loop (strbuf-push-byte! s3 125) xs (fx+ i 1) n))))
+
+  ;; Push an OTLP Resource JSON object into sb.
+  (def- push-resource ((sb !strbuf) (r pw/OtelResource)) -> !strbuf
+    (let* (((s1 !strbuf) (push-attrs (strbuf-push-str! sb "{\"attributes\":") (pw/otelresource-attrs r)))
+           (da (pw/otelresource-dropped-attrs r))
+           ((s2 !strbuf) (if (fx> da 0) (strbuf-push-i64! (strbuf-push-str! s1 ",\"droppedAttributesCount\":") da) s1)))
+      (strbuf-push-byte! s2 125)))
+
+  ;; Push an OTLP InstrumentationScope JSON object into sb.
+  (def- push-scope ((sb !strbuf) (sc pw/OtelScope)) -> !strbuf
+    (let* (((s1 !strbuf) (push-jstr (strbuf-push-str! sb "{\"name\":") (pw/otelscope-name sc)))
+           (ver (pw/otelscope-version sc))
+           ((s2 !strbuf) (if (fx> (len ver) 0) (push-jstr (strbuf-push-str! s1 ",\"version\":") ver) s1))
+           (attrs (pw/otelscope-attrs sc))
+           ((s3 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s2 ",\"attributes\":") attrs) s2))
+           (da (pw/otelscope-dropped-attrs sc))
+           ((s4 !strbuf) (if (fx> da 0) (strbuf-push-i64! (strbuf-push-str! s3 ",\"droppedAttributesCount\":") da) s3)))
+      (strbuf-push-byte! s4 125)))
+
+  ;; Push comma-separated Span.Event JSON objects into sb.
+  (def- push-events-loop ((sb !strbuf) (evs (vec pw/OtelEvent)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((ev (at evs i))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 "{\"timeUnixNano\":") (otel-u64-to-udec (pw/otelevent-time ev))))
+             ((s3 !strbuf) (push-jstr (strbuf-push-str! s2 ",\"name\":") (pw/otelevent-name ev)))
+             (attrs (pw/otelevent-attrs ev))
+             ((s4 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s3 ",\"attributes\":") attrs) s3))
+             (da (pw/otelevent-dropped-attrs ev))
+             ((s5 !strbuf) (if (fx> da 0) (strbuf-push-i64! (strbuf-push-str! s4 ",\"droppedAttributesCount\":") da) s4)))
+        (push-events-loop (strbuf-push-byte! s5 125) evs (fx+ i 1) n))))
+
+  ;; Push comma-separated Span.Link JSON objects into sb.
+  (def- push-links-loop ((sb !strbuf) (lks (vec pw/OtelLink)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((lk (at lks i))
+             (lflags (fxor (fxand (pw/otellink-trace-flags lk) 255) (if (pw/otellink-remote lk) 768 256)))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 "{\"traceId\":") (ctx/otel-bytes-to-hex (pw/otellink-trace-id lk))))
+             ((s3 !strbuf) (push-raw-qstr (strbuf-push-str! s2 ",\"spanId\":") (ctx/otel-bytes-to-hex (pw/otellink-span-id lk))))
+             (ts (pw/otellink-tracestate lk))
+             ((s4 !strbuf) (if (fx> (len ts) 0) (push-jstr (strbuf-push-str! s3 ",\"traceState\":") ts) s3))
+             (attrs (pw/otellink-attrs lk))
+             ((s5 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s4 ",\"attributes\":") attrs) s4))
+             (da (pw/otellink-dropped-attrs lk))
+             ((s6 !strbuf) (if (fx> da 0) (strbuf-push-i64! (strbuf-push-str! s5 ",\"droppedAttributesCount\":") da) s5))
+             ((s7 !strbuf) (strbuf-push-i64! (strbuf-push-str! s6 ",\"flags\":") lflags)))
+        (push-links-loop (strbuf-push-byte! s7 125) lks (fx+ i 1) n))))
+
+  ;; Push one OTLP v1.3.2 Span JSON object into sb.
+  (def- push-span ((sb !strbuf) (sp pw/OtelRawSpan)) -> !strbuf
+    (let* ((pid (pw/otelrawspan-parent-span-id sp))
+           (has-pid (not (zero-bytes-p pid 0 (len pid))))
+           (sflags (fxor (fxand (pw/otelrawspan-trace-flags sp) 255)
+                     (fxor (if (pw/otelrawspan-has-is-remote sp) 256 0)
+                           (if (pw/otelrawspan-is-remote sp) 512 0))))
+           ((s1 !strbuf) (push-raw-qstr (strbuf-push-str! sb "{\"traceId\":") (ctx/otel-bytes-to-hex (pw/otelrawspan-trace-id sp))))
+           ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 ",\"spanId\":") (ctx/otel-bytes-to-hex (pw/otelrawspan-span-id sp))))
+           (ts (pw/otelrawspan-tracestate sp))
+           ((s3 !strbuf) (if (fx> (len ts) 0) (push-jstr (strbuf-push-str! s2 ",\"traceState\":") ts) s2))
+           ((s4 !strbuf) (if has-pid (push-raw-qstr (strbuf-push-str! s3 ",\"parentSpanId\":") (ctx/otel-bytes-to-hex pid)) s3))
+           ((s5 !strbuf) (push-jstr (strbuf-push-str! s4 ",\"name\":") (pw/otelrawspan-name sp)))
+           ((s6 !strbuf) (strbuf-push-i64! (strbuf-push-str! s5 ",\"kind\":") (pw/otelrawspan-span-kind sp)))
+           ((s7 !strbuf) (push-raw-qstr (strbuf-push-str! s6 ",\"startTimeUnixNano\":") (otel-u64-to-udec (pw/otelrawspan-start-ns sp))))
+           ((s8 !strbuf) (push-raw-qstr (strbuf-push-str! s7 ",\"endTimeUnixNano\":") (otel-u64-to-udec (pw/otelrawspan-end-ns sp))))
+           (attrs (pw/otelrawspan-attrs sp))
+           ((s9 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s8 ",\"attributes\":") attrs) s8))
+           (da (pw/otelrawspan-dropped-attrs sp))
+           ((s10 !strbuf) (if (fx> da 0) (strbuf-push-i64! (strbuf-push-str! s9 ",\"droppedAttributesCount\":") da) s9))
+           (evs (pw/otelrawspan-events sp))
+           ((s11 !strbuf) (if (fx> (len evs) 0)
+                            (strbuf-push-byte! (push-events-loop (strbuf-push-str! s10 ",\"events\":[") evs 0 (len evs)) 93) s10))
+           (de (pw/otelrawspan-dropped-events sp))
+           ((s12 !strbuf) (if (fx> de 0) (strbuf-push-i64! (strbuf-push-str! s11 ",\"droppedEventsCount\":") de) s11))
+           (lks (pw/otelrawspan-links sp))
+           ((s13 !strbuf) (if (fx> (len lks) 0)
+                            (strbuf-push-byte! (push-links-loop (strbuf-push-str! s12 ",\"links\":[") lks 0 (len lks)) 93) s12))
+           (dl (pw/otelrawspan-dropped-links sp))
+           ((s14 !strbuf) (if (fx> dl 0) (strbuf-push-i64! (strbuf-push-str! s13 ",\"droppedLinksCount\":") dl) s13))
+           (sc (pw/otelrawspan-status-code sp))
+           (sm (pw/otelrawspan-status-msg sp))
+           ((s15 !strbuf)
+             (if (or (fx> sc 0) (fx> (len sm) 0))
+               (let* (((st1 !strbuf) (strbuf-push-i64! (strbuf-push-str! s14 ",\"status\":{\"code\":") sc))
+                      ((st2 !strbuf) (if (fx> (len sm) 0) (push-jstr (strbuf-push-str! st1 ",\"message\":") sm) st1)))
+                 (strbuf-push-byte! st2 125))
+               s14))
+           ((s16 !strbuf) (if (fx> sflags 0) (strbuf-push-i64! (strbuf-push-str! s15 ",\"flags\":") sflags) s15)))
+      (strbuf-push-byte! s16 125)))
+
+  ;; Push comma-separated Span JSON objects into sb.
+  (def- push-spans-loop ((sb !strbuf) (xs (vec pw/OtelRawSpan)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+        (push-spans-loop (push-span s1 (at xs i)) xs (fx+ i 1) n))))
+
+  ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest as strict RFC 8259 JSON.
+  (def otel-json-encode-trace-request ((res pw/OtelResource) (sc pw/OtelScope)
+                                       (spans (vec pw/OtelRawSpan)) (schema-url str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 256))
+           ((s1 !strbuf) (push-resource (strbuf-push-str! s0 "{\"resourceSpans\":[{\"resource\":") res))
+           ((s2 !strbuf) (push-scope (strbuf-push-str! s1 ",\"scopeSpans\":[{\"scope\":") sc))
+           ((s3 !strbuf) (push-spans-loop (strbuf-push-str! s2 ",\"spans\":[") spans 0 (len spans)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 93))
+           ((s5 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") schema-url) s4))
+           ((s6 !strbuf) (strbuf-push-str! s5 "}]"))
+           ((s7 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") schema-url) s6)))
+      (strbuf-to-str (strbuf-push-str! s7 "}]}"))))
+
+  ;; Push a JSON array of unsigned 64-bit decimal strings into sb.
+  (def- push-u64-str-arr ((sb !strbuf) (xs (vec pw/OtelU64)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+        (push-u64-str-arr (push-raw-qstr s1 (otel-u64-to-udec (at xs i))) xs (fx+ i 1) n))))
+
+  ;; Push a JSON array of IEEE-754 double values into sb.
+  (def- push-dbl-arr ((sb !strbuf) (xs (vec pw/OtelU64)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+        (push-dbl-arr (push-double-bits s1 (at xs i)) xs (fx+ i 1) n))))
+
+  ;; Push comma-separated NumberDataPoint JSON objects into sb.
+  (def- push-num-pts-loop ((sb !strbuf) (pts (vec pw/OtelNumberPoint)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((pt (at pts i))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 "{\"startTimeUnixNano\":")
+                             (otel-u64-to-udec (pw/otelnumberpoint-start-ns pt))))
+             ((s3 !strbuf) (push-raw-qstr (strbuf-push-str! s2 ",\"timeUnixNano\":")
+                             (otel-u64-to-udec (pw/otelnumberpoint-time-ns pt))))
+             (attrs (pw/otelnumberpoint-attrs pt))
+             ((s4 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s3 ",\"attributes\":") attrs) s3))
+             ((s5 !strbuf)
+               (if (pw/otelnumberpoint-is-double pt)
+                 (push-double-bits (strbuf-push-str! s4 ",\"asDouble\":") (pw/otelnumberpoint-val pt))
+                 (push-raw-qstr (strbuf-push-str! s4 ",\"asInt\":") (otel-u64-to-sdec (pw/otelnumberpoint-val pt)))))
+             (fl (pw/otelnumberpoint-flags pt))
+             ((s6 !strbuf) (if (fx> fl 0) (strbuf-push-i64! (strbuf-push-str! s5 ",\"flags\":") fl) s5)))
+        (push-num-pts-loop (strbuf-push-byte! s6 125) pts (fx+ i 1) n))))
+
+  ;; Push comma-separated HistogramDataPoint JSON objects into sb.
+  (def- push-hist-pts-loop ((sb !strbuf) (pts (vec pw/OtelHistPoint)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((pt (at pts i))
+             (bcs (pw/otelhistpoint-bucket-counts pt))
+             (bds (pw/otelhistpoint-bounds-bits pt))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 "{\"startTimeUnixNano\":")
+                             (otel-u64-to-udec (pw/otelhistpoint-start-ns pt))))
+             ((s3 !strbuf) (push-raw-qstr (strbuf-push-str! s2 ",\"timeUnixNano\":")
+                             (otel-u64-to-udec (pw/otelhistpoint-time-ns pt))))
+             ((s4 !strbuf) (push-raw-qstr (strbuf-push-str! s3 ",\"count\":")
+                             (otel-u64-to-udec (pw/otelhistpoint-count pt))))
+             ((s5 !strbuf) (strbuf-push-byte! (push-u64-str-arr (strbuf-push-str! s4 ",\"bucketCounts\":[") bcs 0 (len bcs)) 93))
+             ((s6 !strbuf) (strbuf-push-byte! (push-dbl-arr (strbuf-push-str! s5 ",\"explicitBounds\":[") bds 0 (len bds)) 93))
+             (attrs (pw/otelhistpoint-attrs pt))
+             ((s7 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s6 ",\"attributes\":") attrs) s6))
+             ((s8 !strbuf) (if (pw/otelhistpoint-has-sum pt) (push-double-bits (strbuf-push-str! s7 ",\"sum\":") (pw/otelhistpoint-sum-bits pt)) s7))
+             ((s9 !strbuf) (if (pw/otelhistpoint-has-min pt) (push-double-bits (strbuf-push-str! s8 ",\"min\":") (pw/otelhistpoint-min-bits pt)) s8))
+             ((s10 !strbuf) (if (pw/otelhistpoint-has-max pt) (push-double-bits (strbuf-push-str! s9 ",\"max\":") (pw/otelhistpoint-max-bits pt)) s9)))
+        (push-hist-pts-loop (strbuf-push-byte! s10 125) pts (fx+ i 1) n))))
+
+  ;; Push an ExponentialHistogram Buckets JSON object into sb.
+  (def- push-exp-buckets ((sb !strbuf) (b pw/OtelExpBuckets)) -> !strbuf
+    (let* ((cs (pw/otelexpbuckets-counts b))
+           ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "{\"offset\":") (pw/otelexpbuckets-offset b)))
+           ((s2 !strbuf) (push-u64-str-arr (strbuf-push-str! s1 ",\"bucketCounts\":[") cs 0 (len cs))))
+      (strbuf-push-str! s2 "]}")))
+
+  ;; Push comma-separated ExponentialHistogramDataPoint JSON objects into sb.
+  (def- push-exphist-pts-loop ((sb !strbuf) (pts (vec pw/OtelExpHistPoint)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((pt (at pts i))
+             ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 "{\"startTimeUnixNano\":")
+                             (otel-u64-to-udec (pw/otelexphistpoint-start-ns pt))))
+             ((s3 !strbuf) (push-raw-qstr (strbuf-push-str! s2 ",\"timeUnixNano\":")
+                             (otel-u64-to-udec (pw/otelexphistpoint-time-ns pt))))
+             ((s4 !strbuf) (push-raw-qstr (strbuf-push-str! s3 ",\"count\":")
+                             (otel-u64-to-udec (pw/otelexphistpoint-count pt))))
+             ((s5 !strbuf) (strbuf-push-i64! (strbuf-push-str! s4 ",\"scale\":") (pw/otelexphistpoint-scale pt)))
+             ((s6 !strbuf) (push-raw-qstr (strbuf-push-str! s5 ",\"zeroCount\":")
+                             (otel-u64-to-udec (pw/otelexphistpoint-zero-count pt))))
+             ((s7 !strbuf) (push-exp-buckets (strbuf-push-str! s6 ",\"positive\":") (pw/otelexphistpoint-positive pt)))
+             ((s8 !strbuf) (push-exp-buckets (strbuf-push-str! s7 ",\"negative\":") (pw/otelexphistpoint-negative pt)))
+             (attrs (pw/otelexphistpoint-attrs pt))
+             ((s9 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s8 ",\"attributes\":") attrs) s8))
+             ((s10 !strbuf) (if (pw/otelexphistpoint-has-sum pt) (push-double-bits (strbuf-push-str! s9 ",\"sum\":") (pw/otelexphistpoint-sum-bits pt)) s9))
+             ((s11 !strbuf) (if (pw/otelexphistpoint-has-min pt) (push-double-bits (strbuf-push-str! s10 ",\"min\":") (pw/otelexphistpoint-min-bits pt)) s10))
+             ((s12 !strbuf) (if (pw/otelexphistpoint-has-max pt) (push-double-bits (strbuf-push-str! s11 ",\"max\":") (pw/otelexphistpoint-max-bits pt)) s11))
+             ((s13 !strbuf) (if (pw/otel-u64-nonzero-p (pw/otelexphistpoint-zero-threshold-bits pt))
+                              (push-double-bits (strbuf-push-str! s12 ",\"zeroThreshold\":") (pw/otelexphistpoint-zero-threshold-bits pt)) s12)))
+        (push-exphist-pts-loop (strbuf-push-byte! s13 125) pts (fx+ i 1) n))))
+
+  ;; Push one OtelWireMetric JSON object into sb.
+  (def- push-metric ((sb !strbuf) (m pw/OtelWireMetric)) -> !strbuf
+    (let* (((s1 !strbuf) (push-jstr (strbuf-push-str! sb "{\"name\":") (pw/otelwiremetric-name m)))
+           (desc (pw/otelwiremetric-description m))
+           ((s2 !strbuf) (if (fx> (len desc) 0) (push-jstr (strbuf-push-str! s1 ",\"description\":") desc) s1))
+           (unit (pw/otelwiremetric-unit m))
+           ((s3 !strbuf) (if (fx> (len unit) 0) (push-jstr (strbuf-push-str! s2 ",\"unit\":") unit) s2))
+           ((s4 !strbuf)
+             (match (pw/otelwiremetric-data m)
+               ((pw/OMGauge pts)
+                (strbuf-push-str! (push-num-pts-loop (strbuf-push-str! s3 ",\"gauge\":{\"dataPoints\":[") pts 0 (len pts)) "]}"))
+               ((pw/OMSum pts temp mono)
+                (let* (((u1 !strbuf) (push-num-pts-loop (strbuf-push-str! s3 ",\"sum\":{\"dataPoints\":[") pts 0 (len pts)))
+                       ((u2 !strbuf) (strbuf-push-i64! (strbuf-push-str! u1 "],\"aggregationTemporality\":") temp)))
+                  (strbuf-push-str! u2 (if mono ",\"isMonotonic\":true}" ",\"isMonotonic\":false}"))))
+               ((pw/OMHistogram pts temp)
+                (let (((u1 !strbuf) (push-hist-pts-loop (strbuf-push-str! s3 ",\"histogram\":{\"dataPoints\":[") pts 0 (len pts))))
+                  (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! u1 "],\"aggregationTemporality\":") temp) 125)))
+               ((pw/OMExpHistogram pts temp)
+                (let (((u1 !strbuf) (push-exphist-pts-loop (strbuf-push-str! s3 ",\"exponentialHistogram\":{\"dataPoints\":[") pts 0 (len pts))))
+                  (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! u1 "],\"aggregationTemporality\":") temp) 125))))))
+      (strbuf-push-byte! s4 125)))
+
+  ;; Push comma-separated Metric JSON objects into sb.
+  (def- push-metrics-loop ((sb !strbuf) (ms (vec pw/OtelWireMetric)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+        (push-metrics-loop (push-metric s1 (at ms i)) ms (fx+ i 1) n))))
+
+  ;; Encode an OTLP v1.3.2 ExportMetricsServiceRequest as strict RFC 8259 JSON.
+  (def otel-json-encode-metrics-request ((res pw/OtelResource) (sc pw/OtelScope)
+                                         (metrics (vec pw/OtelWireMetric)) (schema-url str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 256))
+           ((s1 !strbuf) (push-resource (strbuf-push-str! s0 "{\"resourceMetrics\":[{\"resource\":") res))
+           ((s2 !strbuf) (push-scope (strbuf-push-str! s1 ",\"scopeMetrics\":[{\"scope\":") sc))
+           ((s3 !strbuf) (push-metrics-loop (strbuf-push-str! s2 ",\"metrics\":[") metrics 0 (len metrics)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 93))
+           ((s5 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") schema-url) s4))
+           ((s6 !strbuf) (strbuf-push-str! s5 "}]"))
+           ((s7 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") schema-url) s6)))
+      (strbuf-to-str (strbuf-push-str! s7 "}]}"))))
+
+  ;; Push one OtelWireLog JSON object into sb.
+  (def- push-log ((sb !strbuf) (lg pw/OtelWireLog)) -> !strbuf
+    (let* (((s1 !strbuf) (push-raw-qstr (strbuf-push-str! sb "{\"timeUnixNano\":") (otel-u64-to-udec (pw/otelwirelog-time-ns lg))))
+           ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 ",\"observedTimeUnixNano\":") (otel-u64-to-udec (pw/otelwirelog-observed-ns lg))))
+           ((s3 !strbuf) (strbuf-push-i64! (strbuf-push-str! s2 ",\"severityNumber\":") (pw/otelwirelog-severity-num lg)))
+           (stxt (pw/otelwirelog-severity-text lg))
+           ((s4 !strbuf) (if (fx> (len stxt) 0) (push-jstr (strbuf-push-str! s3 ",\"severityText\":") stxt) s3))
+           ((s5 !strbuf) (push-anyval (strbuf-push-str! s4 ",\"body\":") (pw/otelwirelog-body lg)))
+           (attrs (pw/otelwirelog-attrs lg))
+           ((s6 !strbuf) (if (fx> (len attrs) 0) (push-attrs (strbuf-push-str! s5 ",\"attributes\":") attrs) s5))
+           (da (pw/otelwirelog-dropped-attrs lg))
+           ((s7 !strbuf) (if (fx> da 0) (strbuf-push-i64! (strbuf-push-str! s6 ",\"droppedAttributesCount\":") da) s6))
+           (fl (pw/otelwirelog-flags lg))
+           ((s8 !strbuf) (if (fx> fl 0) (strbuf-push-i64! (strbuf-push-str! s7 ",\"flags\":") fl) s7))
+           (tid (pw/otelwirelog-trace-id lg))
+           ((s9 !strbuf) (if (fx> (len tid) 0) (push-raw-qstr (strbuf-push-str! s8 ",\"traceId\":") (ctx/otel-bytes-to-hex tid)) s8))
+           (sid (pw/otelwirelog-span-id lg))
+           ((s10 !strbuf) (if (fx> (len sid) 0) (push-raw-qstr (strbuf-push-str! s9 ",\"spanId\":") (ctx/otel-bytes-to-hex sid)) s9)))
+      (strbuf-push-byte! s10 125)))
+
+  ;; Push comma-separated LogRecord JSON objects into sb.
+  (def- push-logs-loop ((sb !strbuf) (xs (vec pw/OtelWireLog)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+        (push-logs-loop (push-log s1 (at xs i)) xs (fx+ i 1) n))))
+
+  ;; Encode an OTLP v1.3.2 ExportLogsServiceRequest as strict RFC 8259 JSON.
+  (def otel-json-encode-logs-request ((res pw/OtelResource) (sc pw/OtelScope)
+                                      (logs (vec pw/OtelWireLog)) (schema-url str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new 256))
+           ((s1 !strbuf) (push-resource (strbuf-push-str! s0 "{\"resourceLogs\":[{\"resource\":") res))
+           ((s2 !strbuf) (push-scope (strbuf-push-str! s1 ",\"scopeLogs\":[{\"scope\":") sc))
+           ((s3 !strbuf) (push-logs-loop (strbuf-push-str! s2 ",\"logRecords\":[") logs 0 (len logs)))
+           ((s4 !strbuf) (strbuf-push-byte! s3 93))
+           ((s5 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s4 ",\"schemaUrl\":") schema-url) s4))
+           ((s6 !strbuf) (strbuf-push-str! s5 "}]"))
+           ((s7 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! s6 ",\"schemaUrl\":") schema-url) s6)))
+      (strbuf-to-str (strbuf-push-str! s7 "}]}")))))

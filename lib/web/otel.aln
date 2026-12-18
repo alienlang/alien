@@ -16,6 +16,7 @@
 
   (import result :as res)
   (import crypto :as crypto)
+  (import otel.context :as oct)
   (import web.types :as wt)
   (import web.mw :as mw)
 
@@ -31,92 +32,24 @@
     (trace-flags i64)
     (tracestate str))
 
-  ;; Decode a single lowercase hex byte [0-9a-f] to 0..15, returning -1 for uppercase or non-hex.
-  (def- lower-hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
-
-  ;; True iff s[i..end) consists exclusively of lowercase hex digits [0-9a-f] and contains at least one non-zero digit.
-  (def- lower-hex-nonzero-loop ((s str) (i i64) (end i64) (any-nz bool)) -> bool
-    (if (fx>= i end)
-      any-nz
-      (let ((v (lower-hex-val (byte s i))))
-        (if (fx< v 0)
-          nil
-          (lower-hex-nonzero-loop s (fx+ i 1) end (or any-nz (fx> v 0)))))))
-
-  ;; Map nibble 0..15 to its lowercase ASCII hex character byte.
-  (def- hex-char-byte ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-  ;; Format a byte 0..255 as two lowercase hex characters.
-  (def- byte-to-hex2 ((v i64)) -> str
-    (let* ((clamped (fxand v 255))
-           (sb0 (strbuf-new 2))
-           (sb1 (strbuf-push-byte! sb0 (hex-char-byte (fxshr clamped 4))))
-           (sb2 (strbuf-push-byte! sb1 (hex-char-byte (fxand clamped 15)))))
-      (strbuf-to-str sb2)))
-
-  ;; True iff hdr[0..2) is a lowercase-hex traceparent version other than the reserved "ff".
-  (def- tp-version-ok-p ((hdr str)) -> bool
-    (and (fx>= (lower-hex-val (byte hdr 0)) 0) (fx>= (lower-hex-val (byte hdr 1)) 0)
-         (not (equal (sub hdr 0 2) "ff"))))
-
-  ;; True iff every byte in s[i..end) is a visible ASCII character (0x21..0x7E), rejecting CTLs, CR/LF, NUL, and spaces.
-  (def- tp-tail-ok-p ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (if (and (fx>= b 33) (fx<= b 126))
-          (tp-tail-ok-p s (fx+ i 1) end)
-          nil))))
-
-  ;; True iff the header length fits its version: exactly 55 bytes for version 00; for a future version (01..fe) per
-  ;; W3C Trace Context Level 1 section 4.3, either 55 bytes or >= 57 bytes with '-' at byte 55 followed by visible ASCII.
-  (def- tp-length-ok-p ((hdr str) (ver str)) -> bool
-    (let ((n (len hdr)))
-      (if (equal ver "00")
-        (fx= n 55)
-        (or (fx= n 55)
-            (and (fx>= n 57) (fx= (byte hdr 55) 45) (tp-tail-ok-p hdr 56 n))))))
-
-  ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>"), rejecting all-zero IDs, ff, uppercase, and
-  ;; bad lengths. A future version (01..fe) is parsed by its version-00 prefix and keeps only the sampled flag bit.
+  ;; Strictly parse a W3C Level 1 traceparent ("00-<32hex>-<16hex>-<2hex>") delegating core parsing to otel.context.
+  ;; Preserves legacy web.otel behavior: future versions (01..fe) keep only the sampled flag bit.
   (def otel-parse-traceparent ((hdr str)) -> (res/Result TraceContext str)
-    (if (fx< (len hdr) 55)
-      (res/Err "otel: traceparent must be at least 55 bytes")
-      (let ((d0 (byte hdr 2))
-            (d1 (byte hdr 35))
-            (d2 (byte hdr 52))
-            (ver (sub hdr 0 2))
-            (f0 (lower-hex-val (byte hdr 53)))
-            (f1 (lower-hex-val (byte hdr 54))))
-        (cond
-          ((or (not (fx= d0 45)) (not (fx= d1 45)) (not (fx= d2 45)))
-           (res/Err "otel: traceparent missing '-' delimiters"))
-          ((not (tp-version-ok-p hdr))
-           (res/Err "otel: unsupported or invalid traceparent version"))
-          ((not (tp-length-ok-p hdr ver))
-           (res/Err "otel: traceparent length does not match its version"))
-          ((not (lower-hex-nonzero-loop hdr 3 35 nil))
-           (res/Err "otel: invalid or all-zero trace-id"))
-          ((not (lower-hex-nonzero-loop hdr 36 52 nil))
-           (res/Err "otel: invalid or all-zero parent-id"))
-          ((or (fx< f0 0) (fx< f1 0))
-           (res/Err "otel: invalid trace-flags hex"))
-          (t
-           (let ((flags (fxor (fxshl f0 4) f1)))
-             (res/Ok (make-tracecontext ver (sub hdr 3 35) (sub hdr 36 52)
-                       (if (equal ver "00") flags (fxand flags 1)) ""))))))))
+    (match (oct/otel-parse-traceparent hdr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tp)
+       (let ((ver (oct/oteltraceparent-version tp))
+             (flags (oct/oteltraceparent-trace-flags tp)))
+         (res/Ok (make-tracecontext ver (oct/oteltraceparent-trace-id tp)
+                   (oct/oteltraceparent-parent-id tp)
+                   (if (equal ver "00") flags (fxand flags 1)) ""))))))
 
   ;; Format a TraceContext into canonical lowercase W3C traceparent header syntax.
   (def otel-format-traceparent ((tc TraceContext)) -> str
     (cat (tracecontext-version tc) "-"
          (tracecontext-trace-id tc) "-"
          (tracecontext-parent-id tc) "-"
-         (byte-to-hex2 (tracecontext-trace-flags tc))))
+         (oct/otel-byte-to-hex2 (tracecontext-trace-flags tc))))
 
   ;; Derive a deterministic non-zero 32-hex-char trace-id from seed and sequence counter (pure --caps none).
   (def otel-new-trace-id ((seed str) (seq i64)) -> str
@@ -132,71 +65,9 @@
         "0000000000000001"
         h)))
 
-  ;; True iff b may follow the first byte of a W3C tracestate key: lcalpha, DIGIT, '_', '-', '*' or '/'.
-  (def- ts-key-char-p ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 95) (fx= b 45) (fx= b 42) (fx= b 47)))
-
-  ;; True iff s[i..n) consists only of tracestate key characters.
-  (def- ts-key-chars-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((ts-key-char-p (byte s i)) (ts-key-chars-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True iff s[a..b) is a key part of 1..cap bytes whose first byte is lcalpha (or also DIGIT when digit-ok).
-  (def- ts-key-part-p ((s str) (a i64) (b i64) (cap i64) (digit-ok bool)) -> bool
-    (and (fx> b a) (fx<= (fx- b a) cap)
-         (let ((c (byte s a)))
-           (or (and (fx>= c 97) (fx<= c 122)) (and digit-ok (fx>= c 48) (fx<= c 57))))
-         (ts-key-chars-p s a b)))
-
-  ;; True iff k is a W3C Level 1 tracestate key: a simple-key (lcalpha then up to 255 key chars) or a multi-tenant
-  ;; key tenant@system (tenant up to 241 bytes starting lcalpha or DIGIT, system up to 14 bytes starting lcalpha).
-  (def- ts-key-p ((k str)) -> bool
-    (let* ((n (len k))
-           (at0 (bytes-find-byte k 0 64)))
-      (if (fx< at0 0)
-        (ts-key-part-p k 0 n 256 nil)
-        (and (ts-key-part-p k 0 at0 241 t) (ts-key-part-p k (fx+ at0 1) n 14 nil)))))
-
-  ;; True iff s[i..n) holds only tracestate value chars: 0x20..0x7E except ',' and '='.
-  (def- ts-val-chars-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((b (byte s i))) (and (fx>= b 32) (fx<= b 126) (not (fx= b 44)) (not (fx= b 61))))
-       (ts-val-chars-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True iff v is a W3C tracestate value: 1..256 value chars not ending in a space.
-  (def- ts-val-p ((v str)) -> bool
-    (let ((n (len v)))
-      (and (fx> n 0) (fx<= n 256) (not (fx= (byte v (fx- n 1)) 32)) (ts-val-chars-p v 0 n))))
-
-  ;; Validate W3C tracestate list-members: each non-empty member is key=value with a valid key and value, no key is
-  ;; repeated, and there are 1..32 members in total.
-  (def- valid-tracestate-members ((s str) (pos i64) (n i64) (keys (list str))) -> bool
-    (if (fx>= pos n)
-      (and (not (null keys)) (fx<= (len keys) 32))
-      (let* ((c0 (bytes-find-byte s pos 44))
-             (end (if (fx< c0 0) n c0))
-             (item (wt/trim-ows (sub s pos end)))
-             (next-pos (if (fx< c0 0) n (fx+ c0 1))))
-        (if (fx= (len item) 0)
-          (valid-tracestate-members s next-pos n keys)
-          (let* ((eq0 (bytes-find-byte item 0 61))
-                 (k (if (fx> eq0 0) (sub item 0 eq0) "")))
-            (if (or (fx<= eq0 0) (fx>= (len keys) 32) (not (ts-key-p k))
-                    (not (ts-val-p (sub item (fx+ eq0 1) (len item))))
-                    (not (null (member k keys))))
-              nil
-              (valid-tracestate-members s next-pos n (cons k keys))))))))
-
   ;; True iff tracestate satisfies W3C Trace Context Level 1 limits (<= 512 bytes, 1..32 valid, unique members).
   (def- valid-tracestate-p ((s str)) -> bool
-    (and (fx> (len s) 0) (fx<= (len s) 512)
-         (wt/valid-header-val-p s)
-         (valid-tracestate-members s 0 (len s) nil)))
+    (and (wt/valid-header-val-p s) (oct/otel-tracestate-valid-strict-p s)))
 
   ;; Build a deterministic per-request seed suffix from request metadata and ReqEnv clock/nonce.
   (def- req-trace-material ((seed str) (req wt/WebReq) (env wt/ReqEnv)) -> str
