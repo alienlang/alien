@@ -1,0 +1,133 @@
+(module main
+  (import result :as res)
+  (import str :as s)
+  (import embed_ffi :as ffi)
+  (import embed_tok :as etok)
+  (import embed_packer :as pk)
+
+  (def- env-str ((k str) (dflt str)) -> str !ffi (ffi/ae-getenv k dflt))
+  (def- env-int ((k str) (dflt i64)) -> i64 !ffi
+    (let ((v (ffi/ae-getenv k "")))
+      (if (fx= (len v) 0) dflt
+        (let ((p (s/parse-int-strict v))) (if (null p) dflt p)))))
+
+  (def- build-pos-ramp ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (build-pos-ramp (fx+ i 1) n (strbuf-push-u32! sb i))))
+
+  (def- split-str-batches ((seqs (vec str)) (i i64) (n i64)
+                           (max-toks i64) (max-seqs i64)
+                           (cur (list str)) (cur-t i64) (cur-b i64)
+                           (acc (list (vec str)))) -> (list (vec str))
+    (if (fx>= i n)
+      (reverse (if (null cur) acc (cons (apply vec (reverse cur)) acc)))
+      (let* ((v (at seqs i))
+             (l (fxshr (len v) 2)))
+        (if (and (fx> cur-b 0) (or (fx> (fx+ cur-t l) max-toks) (fx>= cur-b max-seqs)))
+          (split-str-batches seqs i n max-toks max-seqs nil 0 0
+                             (cons (apply vec (reverse cur)) acc))
+          (split-str-batches seqs (fx+ i 1) n max-toks max-seqs
+                             (cons v cur) (fx+ cur-t l) (fx+ cur-b 1) acc)))))
+
+  (def- sum-str-toks ((vs (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (sum-str-toks vs (fx+ i 1) n (fx+ acc (fxshr (len (at vs i)) 2)))))
+
+  (def- filter-nonempty ((ls (list str)) (acc (list str))) -> (vec str)
+    (if (null ls) (apply vec (reverse acc))
+      (let ((x (car ls)))
+        (filter-nonempty (cdr ls) (if (fx> (len x) 0) (cons x acc) acc)))))
+
+  (def- slice-str-vec ((v (vec str)) (i i64) (end i64) (acc (list str))) -> (vec str)
+    (if (fx>= i end) (apply vec (reverse acc))
+      (slice-str-vec v (fx+ i 1) end (cons (at v i) acc))))
+
+  (def- stage-and-submit ((eng i64) (sl ffi/AeSlot) (pb pk/PackedBatch)) -> i64 !ffi
+    (let* ((_w0 (ffi/ae-write-bytes (ffi/aeslot-tok-ptr sl) 0 (pk/packedbatch-tok-bytes pb)))
+           (_w1 (ffi/ae-write-bytes (ffi/aeslot-cu-ptr sl) 0 (pk/packedbatch-cu-bytes pb)))
+           (_w2 (ffi/ae-write-bytes (ffi/aeslot-pos-ptr sl) 0 (pk/packedbatch-pos-bytes pb)))
+           (_w3 (ffi/ae-write-bytes (ffi/aeslot-odim-ptr sl) 0 (pk/packedbatch-odim-bytes pb))))
+      (ffi/ae-submit-slot eng sl (pk/packedbatch-b pb) (pk/packedbatch-total-toks pb) 0 0 0)))
+
+  (def- drain-inflight ((eng i64) (inflight (list (pair ffi/AeSlot i64))) (dim i64)) -> i64 !ffi
+    (if (null inflight) 0
+      (let* ((head (car inflight)) (sl (car head)) (cnt (cdr head))
+             (_w (ffi/ae-wait-slot eng sl))
+             (_raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+             (_r (ffi/ae-release-slot eng sl)))
+        (drain-inflight eng (cdr inflight) dim))))
+
+  (def- submit-batches ((eng i64) (batches (list (vec str))) (dim i64) (ramp str)
+                        (inflight (list (pair ffi/AeSlot i64))))
+    -> (list (pair ffi/AeSlot i64)) !ffi
+    (if (null batches) inflight
+      (match (ffi/ae-acquire-slot eng)
+        ((res/Ok sl)
+         (let* ((pb (pk/pack-packed-str-batch-sorted (car batches) dim ramp))
+                (rc (stage-and-submit eng sl pb)))
+           (if (fx= rc 0)
+             (submit-batches eng (cdr batches) dim ramp (cons (cons sl (pk/packedbatch-b pb)) inflight))
+             (progn (ffi/ae-abort-slot eng sl) (error (cat "submit rc=" (str rc)))))))
+        ((res/Err _)
+         (let* ((rev (reverse inflight)) (oldest (car rev)) (sl (car oldest)) (cnt (cdr oldest))
+                (_w (ffi/ae-wait-slot eng sl))
+                (_raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+                (_r (ffi/ae-release-slot eng sl)))
+           (submit-batches eng batches dim ramp (reverse (cdr rev))))))))
+
+  (def- pipe-chunks ((eng i64) (tok etok/QwenTok) (texts (vec str)) (pos i64) (n i64)
+                     (cdocs i64) (mt i64) (ms i64) (dim i64) (ramp str)
+                     (inf (list (pair ffi/AeSlot i64))) (acc-t i64))
+    -> (pair (list (pair ffi/AeSlot i64)) i64) !ffi
+    (if (fx>= pos n) (cons inf acc-t)
+      (let* ((e0 (fx+ pos cdocs)) (end (if (fx> e0 n) n e0))
+             (sub-t (slice-str-vec texts pos end nil))
+             (seqs (etok/qwen-tok-encode-batch-packed tok sub-t 8192))
+             (nt (sum-str-toks seqs 0 (len seqs) 0))
+             (bs (split-str-batches seqs 0 (len seqs) mt ms nil 0 0 nil))
+             (inf2 (submit-batches eng bs dim ramp inf)))
+        (pipe-chunks eng tok texts end n cdocs mt ms dim ramp inf2 (fx+ acc-t nt)))))
+
+  (def- run-iters ((eng i64) (tok etok/QwenTok) (texts (vec str)) (cdocs i64) (mt i64) (ms i64)
+                   (dim i64) (ramp str) (it i64) (iters i64)
+                   (inf (list (pair ffi/AeSlot i64))) (td i64) (tt i64)) -> (vec i64) (!io !ffi)
+    (if (fx>= it iters)
+      (let ((_d (drain-inflight eng (reverse inf) dim))) (vec td tt))
+      (let ((pr (pipe-chunks eng tok texts 0 (len texts) cdocs mt ms dim ramp inf 0)))
+        (run-iters eng tok texts cdocs mt ms dim ramp (fx+ it 1) iters (car pr)
+                   (fx+ td (len texts)) (fx+ tt (cdr pr))))))
+
+  (def run () -> i64 (!io !fs-ro !ffi)
+    (let* ((mdir (env-str "AE_MODEL_DIR" "./models/qwen3-embed-0.6b"))
+           (tfile (env-str "AE_TOK_FILE" "./models/qwen3-embed-0.6b/qwen3.tiktoken"))
+           (cfile (env-str "AE_CORPUS" "./bench/ml/embed/data/text_200.txt"))
+           (mt (env-int "AE_BATCH_TOKENS" 16384))
+           (ms (env-int "AE_BATCH_SEQS" 256))
+           (cdocs (env-int "AE_CHUNK_DOCS" 81))
+           (iters (env-int "AE_ITERS" 5))
+           (ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
+      (match (etok/qwen-tok-load tfile 151643)
+        ((res/Err e) (progn (print e) 1))
+        ((res/Ok tok)
+         (let* ((texts (filter-nonempty (s/split-lines (read-file cfile)) nil))
+                (cr (ffi/ae-create-preset 1 0 mt ms 0 0))
+                (eng (cdr cr))
+                (_l (ffi/ae-load-safetensors eng mdir))
+                (_w (ffi/ae-warmup eng))
+                (_wp (run-iters eng tok texts cdocs mt ms 1024 ramp 0 1 nil 0 0))
+                (t0 (sys-time-ns))
+                (rs (run-iters eng tok texts cdocs mt ms 1024 ramp 0 iters nil 0 0))
+                (t1 (sys-time-ns))
+                (tt0 (sys-time-ns))
+                (_tk (etok/qwen-tok-encode-batch-packed tok texts 8192))
+                (tt1 (sys-time-ns))
+                (hbm (ffi/ae-get-hbm-stats eng)))
+           (print (cat "{\"engine\":\"alien-embed-stock\",\"docs\":" (str (at rs 0))
+                       ",\"tokens\":" (str (at rs 1))
+                       ",\"e2e_ns\":" (str (fx- t1 t0))
+                       ",\"tok_1pass_ns\":" (str (fx- tt1 tt0))
+                       ",\"iters\":" (str iters)
+                       ",\"hbm_bytes\":" (str (at hbm 7))
+                       ",\"kv_cache_bytes\":" (str (at hbm 6)) "}"))
+           (ffi/ae-destroy eng) 0)))))
+  (run))

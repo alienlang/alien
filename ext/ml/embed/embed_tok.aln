@@ -1,0 +1,185 @@
+;;; ./ext/ml/embed/embed_tok.aln
+;;; High-throughput Pure-.aln Qwen3 ByteLevel BPE Tokenizer (zero Python GIL).
+;;;
+;;; Phase 2 optimized:
+;;; - Exact Qwen2/Qwen3 pre-tokenizer with inline ASCII word fast-path + full Unicode Cl100k fallback
+;;; - Zero-repack packed LE u32 output (qwen-tok-encode-batch-packed)
+;;; - Chunked 16-way parallel pmap-vec with shared per-chunk post-regex exact piece memo!
+
+(module embed_tok
+  (export QwenTok make-qwentok qwentok-model qwentok-eos-id
+          qwen-tok-load qwen-tok-encode qwen-tok-encode-batch
+          qwen-tok-encode-with-eos qwen-tok-encode-batch-packed qwen-tok-encode-vec-serial)
+  (import result :as res)
+  (import bpe :as bpe)
+  (import bpe_model :as bm)
+  (import bpe_pretok :as pre)
+  (import bpe_merge :as merge)
+  (import unicode_utf8 :as utf)
+
+  (struct QwenTok
+    (model bpe/BpeModel)
+    (eos-id i64)
+    (cache (map str i32-vec)))
+
+  ;; Note: in Alien, `fxor` is bitwise OR (so (fxor b 32) folds ASCII uppercase A..Z to lowercase a..z).
+  (def- ascii-letter? ((b i64)) -> bool
+    (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True when Unicode code point cp is in common non-ASCII decimal/fullwidth number ranges (\p{N}).
+  (def- non-ascii-num? ((cp i64)) -> bool
+    (or (and (fx>= cp 65296) (fx<= cp 65305))  ;; Fullwidth ０-９
+        (and (fx>= cp 1632)  (fx<= cp 1641))   ;; Arabic-Indic ٠-٩
+        (and (fx>= cp 1776)  (fx<= cp 1785))   ;; Extended Arabic-Indic ۰-۹
+        (and (fx>= cp 2406)  (fx<= cp 2415))   ;; Devanagari ०-९
+        (and (fx>= cp 178)   (fx<= cp 179))    ;; ² ³
+        (fx= cp 185)                           ;; ¹
+        (and (fx>= cp 188)   (fx<= cp 190))))  ;; ¼ ½ ¾
+
+  (def- utf8-step ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 1)
+      ((fx< b 224) 2)
+      ((fx< b 240) 3)
+      (t 4)))
+
+  (def- decode-cp-at ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) b0)
+        ((and (fx< b0 224) (fx< (fx+ i 1) n))
+         (fxor (fxshl (fxand b0 31) 6) (fxand (byte s (fx+ i 1)) 63)))
+        ((and (fx< b0 240) (fx< (fx+ i 2) n))
+         (fxor (fxshl (fxand b0 15) 12)
+               (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63))))
+        (t 0))))
+
+  (def- scan-ascii-letters ((s str) (n i64) (i i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (if (ascii-letter? b) (scan-ascii-letters s n (fx+ i 1)) i)
+          -1)))) ;; signal non-ASCII continuation -> fall back to full Unicode Cl100k!
+
+  ;; Exact Qwen2/Qwen3 pre-tokenizer:
+  ;; Identical to Cl100k across full Unicode except \p{N} matches strictly 1 digit per piece.
+  ;; Fast-paths pure ASCII words (" word" / "word") without UTF-8 table classification!
+  (def- qwen-next-piece ((s str) (n i64) (i i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ;; 1-codepoint \p{N} rule for Qwen2/Qwen3 (both ASCII 0..9 and non-ASCII Unicode numbers!)
+        ((and (fx>= b 48) (fx<= b 57)) (fx+ i 1))
+        ((and (fx>= b 128) (non-ascii-num? (decode-cp-at s i n)))
+         (let ((e (fx+ i (utf8-step b)))) (if (fx<= e n) e n)))
+        ;; Pure ASCII word starting with letter
+        ((and (fx< b 128) (ascii-letter? b))
+         (let ((e (scan-ascii-letters s n (fx+ i 1))))
+           (if (fx> e 0) e (pre/next-piece (pre/Cl100k) s i n))))
+        ;; Pure ASCII " word" (space + ASCII letter)
+        ((and (fx= b 32) (fx< (fx+ i 1) n)
+              (let ((b2 (byte s (fx+ i 1)))) (and (fx< b2 128) (ascii-letter? b2))))
+         (let ((e (scan-ascii-letters s n (fx+ i 2))))
+           (if (fx> e 0) e (pre/next-piece (pre/Cl100k) s i n))))
+        ;; General Unicode / contraction / punctuation / whitespace -> exact Cl100k
+        (t (pre/next-piece (pre/Cl100k) s i n)))))
+
+  ;; Tail-recursive full string encoding loop -> packed LE u32 strbuf, returning (packed . updated_memo)!
+  (def- encode-loop-memo ((m bpe/BpeModel) (s str) (i i64) (n i64) (out !strbuf) (memo (map str str)))
+    -> (pair str (map str str))
+    (if (fx>= i n)
+      (cons (strbuf-to-str out) memo)
+      (let* ((j (qwen-next-piece s n i))
+             (direct (bm/rank-at m s i j)))
+        (if (fx>= direct 0)
+          (encode-loop-memo m s j n (strbuf-push-u32! out direct) memo)
+          (let* ((piece (sub s i j))
+                 (cached (get-or memo piece "")))
+            (if (fx> (len cached) 0)
+              (encode-loop-memo m s j n (strbuf-push-str! out cached) memo)
+              (match (merge/encode-piece m s i j)
+                ((res/Err e) (error (cat "bpe merge failed: " e)))
+                ((res/Ok packed)
+                 (encode-loop-memo m s j n (strbuf-push-str! out packed)
+                   (if (fx< (len memo) 8192) (put memo piece packed) memo))))))))))
+
+  ;; Truncate packed LE u32 bytes to (max-len - 1) tokens and append eos-id as 4 LE bytes!
+  (def- append-eos-packed ((raw str) (eos-id i64) (max-len i64)) -> str
+    (let* ((cnt0 (fxshr (len raw) 2))
+           (lim (fx- max-len 1))
+           (cnt (if (fx> cnt0 lim) lim cnt0))
+           (keep (if (fx< cnt cnt0) (sub raw 0 (fxshl cnt 2)) raw)))
+      (strbuf-to-str
+        (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len keep) 4)) keep) eos-id))))
+
+  ;; Encode a slice [start, end) of texts sharing ONE piece memo across the whole chunk!
+  (def- encode-chunk-packed ((m bpe/BpeModel) (eos-id i64) (max-len i64)
+                             (texts (vec str)) (i i64) (end i64)
+                             (memo (map str str)) (acc (list str))) -> (list str)
+    (if (fx>= i end) (reverse acc)
+      (let* ((s (at texts i))
+             (n (len s))
+             (pm (encode-loop-memo m s 0 n (strbuf-new (fx+ 64 n)) memo))
+             (raw (car pm))
+             (memo2 (cdr pm))
+             (with-eos (append-eos-packed raw eos-id max-len)))
+        (encode-chunk-packed m eos-id max-len texts (fx+ i 1) end memo2 (cons with-eos acc)))))
+
+  (def- make-chunk-ranges ((n i64) (nchunks i64) (c i64) (acc (list (pair i64 i64))))
+    -> (vec (pair i64 i64))
+    (if (fx>= c nchunks) (apply vec (reverse acc))
+      (let* ((s (fx/ (fx* c n) nchunks))
+             (e (fx/ (fx* (fx+ c 1) n) nchunks)))
+        (make-chunk-ranges n nchunks (fx+ c 1) (if (fx< s e) (cons (cons s e) acc) acc)))))
+
+  (def- flatten-lists ((vs (vec (list str))) (i i64) (n i64) (acc (list str))) -> (vec str)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (flatten-lists vs (fx+ i 1) n (rev-prepend (at vs i) acc))))
+
+  (def- rev-prepend ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; Loads Qwen3 tiktoken rank table.
+  (def qwen-tok-load ((tiktoken-path str) (eos-id i64)) -> (res/Result QwenTok str) !fs-ro
+    (let* ((raw (read-file tiktoken-path))
+           (lim (bpe/bpe-default-limits)))
+      (match (bpe/bpe-load-tiktoken raw (pre/Raw) lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok m) (res/Ok (make-qwentok m eos-id (map)))))))
+
+  ;; Encodes one UTF-8 string into exact Qwen3 token IDs (i32-vec).
+  (def qwen-tok-encode ((tok QwenTok) (s str)) -> (res/Result i32-vec str)
+    (let* ((n (len s))
+           (pm (encode-loop-memo (qwentok-model tok) s 0 n (strbuf-new (fx+ 64 n)) (map))))
+      (res/Ok (merge/packed-to-ids (car pm)))))
+
+  ;; Encodes and appends profile EOS token.
+  (def qwen-tok-encode-with-eos ((tok QwenTok) (s str) (max-len i64)) -> (res/Result i32-vec str)
+    (let* ((n (len s))
+           (pm (encode-loop-memo (qwentok-model tok) s 0 n (strbuf-new (fx+ 64 n)) (map))))
+      (res/Ok (merge/packed-to-ids (append-eos-packed (car pm) (qwentok-eos-id tok) max-len)))))
+
+  ;; Single-thread fast path for ACR HTTP workers (zero pmap-vec barrier; ACR already runs 16-32 workers in parallel!).
+  (def qwen-tok-encode-vec-serial ((tok QwenTok) (texts (vec str)) (max-len i64)) -> (vec str)
+    (apply vec (encode-chunk-packed (qwentok-model tok) (qwentok-eos-id tok) max-len texts 0 (len texts) (map) nil)))
+
+  ;; Parallel chunked batch tokenization returning PACKED LE u32 byte strings directly (ZERO i32-vec repack!).
+  (def qwen-tok-encode-batch-packed ((tok QwenTok) (texts (vec str)) (max-len i64)) -> (vec str)
+    (let ((n (len texts)))
+      (if (fx<= n 4)
+        (apply vec (encode-chunk-packed (qwentok-model tok) (qwentok-eos-id tok) max-len texts 0 n (map) nil))
+        (let* ((nchunks (if (fx< n 16) n 16))
+               (ranges (make-chunk-ranges n nchunks 0 nil))
+               (m (qwentok-model tok))
+               (eos (qwentok-eos-id tok))
+               (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (list str)
+                                  (encode-chunk-packed m eos max-len texts (car rg) (cdr rg) (map) nil))
+                                ranges)))
+          (flatten-lists parts 0 (len parts) nil)))))
+
+  ;; Legacy i32-vec batch wrapper
+  (def qwen-tok-encode-batch ((tok QwenTok) (texts (vec str)) (max-len i64))
+    -> (vec (res/Result i32-vec str))
+    (let ((packed (qwen-tok-encode-batch-packed tok texts max-len)))
+      (pmap-vec (lambda ((raw str)) -> (res/Result i32-vec str)
+                  (res/Ok (merge/packed-to-ids raw)))
+                packed))))
