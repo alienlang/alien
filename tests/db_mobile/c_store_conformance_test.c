@@ -24,6 +24,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/sysmacros.h>
+#endif
 
 static int g_checks = 0;
 static int g_fails = 0;
@@ -203,7 +206,18 @@ static void test_mountinfo_class(void) {
         "25 1 8:5 / /f2st rw - f2fs /dev/sda5 rw,fsync_mode=strict\n"
         "26 1 8:6 / /f2ckpt rw - f2fs /dev/sda6 rw,fsync_mode=posix,checkpoint=disable\n"
         "27 1 8:7 / /f2nb rw - f2fs /dev/sda7 rw,fsync_mode=nobarrier\n"
-        "28 1 0:42 / /tmp rw - tmpfs tmpfs rw\n";
+        "28 1 0:42 / /tmp rw - tmpfs tmpfs rw\n"
+        "29 1 8:8 / /f2ckpt0 rw - f2fs /dev/sda8 rw,lazytime,checkpoint=disable:0,fsync_mode=posix\n"
+        "30 1 8:9 / /f2ckptp rw - f2fs /dev/sda9 rw,fsync_mode=posix,checkpoint=disable:10%\n"
+        "31 1 8:10 / /f2ckptn rw - f2fs /dev/sda10 rw,fsync_mode=strict,checkpoint=disable:1024\n"
+        "32 1 8:11 / /f2ckptf6 rw,checkpoint=disable:0 - f2fs /dev/sda11 rw,fsync_mode=posix\n"
+        "33 1 8:12 / /f2ckptb6 rw,checkpoint=disable - f2fs /dev/sda12 rw,fsync_mode=posix\n"
+        "34 1 8:13 / /f2ckptd rw - f2fs /dev/sda13 rw,fsync_mode=posix,checkpoint=disabled\n"
+        "35 1 8:14 / /f2ckptx rw - f2fs /dev/sda14 rw,fsync_mode=posix,xcheckpoint=disable:0\n"
+        "36 1 8:15 / /f2ckptf rw - f2fs /dev/sda15 rw,fsync_mode=posix,checkpoint=disablf\n"
+        "37 1 8:16 / /f2ckptc rw - f2fs /dev/sda16 rw,fsync_mode=posix,checkpoint=disablx:0\n"
+        "38 1 8:17 / /f2ckptm rw - f2fs /dev/sda17 rw,fsync_mode=posix,checkpoint=disabl:0\n"
+        "39 1 8:18 / /f2ckpte rw - f2fs /dev/sda18 rw,fsync_mode=posix,checkpoint=disable:\n";
     CHECK(adm_store_parse_mountinfo_class(mi, 8, 1) == ADM_DUR_CLASS_POWER, "ext4 default power");
     CHECK(adm_store_parse_mountinfo_class(mi, 8, 2) == ADM_DUR_CLASS_TERM, "ext4 nobarrier term");
     CHECK(adm_store_parse_mountinfo_class(mi, 8, 3) == ADM_DUR_CLASS_TERM, "ext4 barrier=0 term");
@@ -213,6 +227,17 @@ static void test_mountinfo_class(void) {
     CHECK(adm_store_parse_mountinfo_class(mi, 8, 7) == ADM_DUR_CLASS_TERM, "f2fs nobarrier term");
     CHECK(adm_store_parse_mountinfo_class(mi, 0, 42) == ADM_DUR_CLASS_TERM, "tmpfs term");
     CHECK(adm_store_parse_mountinfo_class(mi, 99, 99) == ADM_DUR_CLASS_TERM, "unknown dev term");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 8) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:0 term");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 9) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:10% term");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 10) == ADM_DUR_CLASS_TERM, "f2fs ckpt=disable:1024 term");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 11) == ADM_DUR_CLASS_TERM, "f2fs mount_opts ckpt=disable:0 term");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 12) == ADM_DUR_CLASS_TERM, "f2fs mount_opts ckpt=disable term");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 13) == ADM_DUR_CLASS_POWER, "f2fs non-colon checkpoint=disabled power");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 14) == ADM_DUR_CLASS_POWER, "f2fs xcheckpoint=disable:0 power");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 15) == ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disablf power");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 16) == ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disablx:0 power");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 17) == ADM_DUR_CLASS_POWER, "f2fs near-miss checkpoint=disabl:0 power");
+    CHECK(adm_store_parse_mountinfo_class(mi, 8, 18) == ADM_DUR_CLASS_TERM, "f2fs empty-arg checkpoint=disable: term");
 }
 
 /* --------------------------------------------------------------------------
@@ -1452,6 +1477,598 @@ static void test_fifo_nonblocking_rejection(const char *tmpdir) {
     adm_store_destroy(&st);
 }
 
+/* --------------------------------------------------------------------------
+ * Test 12: Container-bounded ancestry flush, missing inactive manifest slot
+ * recovery, multi-line mountinfo fail-closed parsing, and bounded directory
+ * cleanup with batched unlink.
+ * -------------------------------------------------------------------------- */
+static void test_store_boundary_and_recovery_regressions(const char *tmpdir) {
+    /* 1. ancestry_flush never climbs above container_path when root_path == container_path. */
+    {
+        char pdir[512], cdir[600];
+        snprintf(pdir, sizeof(pdir), "%s/sealed_parent", tmpdir);
+        snprintf(cdir, sizeof(cdir), "%s/container", pdir);
+        CHECK(mkdir(pdir, 0700) == 0 && mkdir(cdir, 0700) == 0, "b12: mkdir sealed_parent/container");
+        CHECK(chmod(pdir, 0111) == 0, "b12: chmod 0111 parent outside container");
+
+        AdmStore st;
+        CHECK(adm_store_init(&st, cdir, cdir) == ADM_OK, "b12: init root==container");
+        st.faults.override_class = ADM_DUR_CLASS_TERM;
+        uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot0, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "same_root_db", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK,
+              "b12: create_edition succeeds with root==container under 0111 parent");
+        /* Expected dir flushes: init-dir + creation_barrier(ed, name, root) + stable-dir = 5 (0 above container). */
+        CHECK(st.faults.flush_dir_count == 5u, "b12: ancestry_flush performs 0 dir flushes above container_path");
+        CHECK(st.ancestry_flushed_class == ADM_DUR_CLASS_TERM, "b12: root==container records ancestry_flushed_class");
+        CHECK(adm_store_destroy_name(&st, "same_root_db") == ADM_OK,
+              "b12: destroy_name succeeds with root==container under 0111 parent");
+        free(slot0);
+        adm_store_destroy(&st);
+        CHECK(chmod(pdir, 0700) == 0, "b12: restore parent 0700");
+    }
+
+    /* 2. Missing inactive manifest.1 (or manifest.0) is recreated safely on write_manifest_slot; symlink fails CORRUPT. */
+    {
+        char r2[512];
+        snprintf(r2, sizeof(r2), "%s/missing_slot", tmpdir);
+        CHECK(mkdir(r2, 0700) == 0, "b12: mkdir missing_slot");
+        AdmStore st;
+        CHECK(adm_store_init(&st, r2, tmpdir) == ADM_OK, "b12: init missing_slot");
+        st.faults.override_class = ADM_DUR_CLASS_TERM;
+        uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "m1rec", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b12: create m1rec");
+
+        char m1p[1024];
+        snprintf(m1p, sizeof(m1p), "%s/m1rec/ed-%s/manifest.1", r2, eid);
+        CHECK(unlink(m1p) == 0, "b12: unlink inactive manifest.1");
+
+        AdmStoreOpenOpts oo;
+        memset(&oo, 0, sizeof(oo));
+        oo.require_writable = true;
+        AdmStoreHandle h;
+        CHECK(adm_store_open_edition(&st, "m1rec", &oo, &h) == ADM_OK, "b12: open_edition with missing manifest.1");
+        CHECK(h.m0_fd >= 0 && h.m1_fd < 0, "b12: m0 pinned and m1 initially absent");
+
+        make_valid_slot(slot, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+              "b12: write_manifest_slot recreates missing manifest.1");
+        CHECK(h.m1_fd >= 0, "b12: m1_fd pinned after recreate");
+        adm_store_handle_close(&h);
+
+        /* Re-open after unlinking manifest.0; verify slot 1 wins and slot 0 is recreated on write,
+         * and verify a symlink placed at missing manifest.0 fails closed with ADM_ERR_CORRUPT. */
+        char m0p[1024];
+        snprintf(m0p, sizeof(m0p), "%s/m1rec/ed-%s/manifest.0", r2, eid);
+        CHECK(unlink(m0p) == 0, "b12: unlink inactive manifest.0");
+        CHECK(adm_store_open_edition(&st, "m1rec", &oo, &h) == ADM_OK, "b12: open_edition with missing manifest.0");
+        CHECK(h.m0_fd < 0 && h.m1_fd >= 0, "b12: m1 pinned and m0 initially absent");
+        CHECK(symlink("/nonexistent_target", m0p) == 0, "b12: place symlink at missing manifest.0");
+        make_valid_slot(slot, 3u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 0, slot, ADM_ADMN_SLOT_BYTES) == ADM_ERR_CORRUPT,
+              "b12: write_manifest_slot rejects symlink at missing slot with CORRUPT");
+        CHECK(unlink(m0p) == 0, "b12: remove symlink at manifest.0");
+        uint64_t df_m0 = st.faults.flush_dir_count;
+        CHECK(adm_store_handle_write_manifest_slot(&h, 0, slot, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+              "b12: write_manifest_slot recreates missing manifest.0");
+        CHECK(h.m0_fd >= 0 && h.m0_fd != h.m1_fd, "b12: m0_fd pinned after recreate");
+        CHECK(st.faults.flush_dir_count == df_m0 + 1u && !h.dir_dirty,
+              "b12: recreate manifest.0 performs 1 edition dir fsync and clears dir_dirty");
+        make_valid_slot(slot, 4u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 0, slot, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+              "b12: second write_manifest_slot to slot 0 reuses pinned m0_fd");
+        CHECK(st.faults.flush_dir_count == df_m0 + 1u,
+              "b12: second write to recreated manifest.0 performs 0 extra dir fsyncs");
+        adm_store_handle_close(&h);
+        free(slot);
+        adm_store_destroy(&st);
+    }
+
+    /* 3. mountinfo parser scans all matching device lines and fails closed on any degrading or overlong line. */
+    {
+        const char *mi_degrade =
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "11 1 8:1 / /mnt rw,nobarrier - ext4 /dev/sda1 rw,nobarrier\n";
+        CHECK(adm_store_parse_mountinfo_class(mi_degrade, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b12: mountinfo second line nobarrier degrades ext4 to TERM");
+
+        const char *mi_all_ok =
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "11 1 8:1 / /mnt rw - ext4 /dev/sda1 rw\n";
+        CHECK(adm_store_parse_mountinfo_class(mi_all_ok, 8u, 1u) == ADM_DUR_CLASS_POWER,
+              "b12: mountinfo duplicate valid ext4 lines remain POWER");
+
+        const char *mi_malformed_second =
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "11 1 8:1 / /mnt rw no_separator_here\n";
+        CHECK(adm_store_parse_mountinfo_class(mi_malformed_second, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b12: mountinfo malformed second matching line fails closed to TERM");
+
+        char overlong[2400];
+        const char *pfx = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 1 8:1 / /";
+        size_t plen = strlen(pfx);
+        memcpy(overlong, pfx, plen);
+        memset(overlong + plen, 'x', 2200u);
+        memcpy(overlong + plen + 2200u, " rw - ext4 /dev/sda1 rw,nobarrier\n", 35u);
+        CHECK(adm_store_parse_mountinfo_class(overlong, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b12: mountinfo overlong matching line fails closed to TERM");
+    }
+
+    /* 4. delete_edition_contents_except refuses nested vec_staging/vec_staging and cleans >80 files across batches. */
+    {
+        char r4[512];
+        snprintf(r4, sizeof(r4), "%s/bounded_del", tmpdir);
+        CHECK(mkdir(r4, 0700) == 0, "b12: mkdir bounded_del");
+        AdmStore st;
+        CHECK(adm_store_init(&st, r4, tmpdir) == ADM_OK, "b12: init bounded_del");
+        uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot0, gen_buf, log_buf, ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "vnest", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b12: create vnest");
+
+        char vp1[1024], vp2[1200];
+        snprintf(vp1, sizeof(vp1), "%s/vnest/ed-%s/vec_staging", r4, eid);
+        snprintf(vp2, sizeof(vp2), "%s/vec_staging", vp1);
+        CHECK(mkdir(vp1, 0700) == 0 && mkdir(vp2, 0700) == 0, "b12: create nested vec_staging/vec_staging");
+        CHECK(adm_store_destroy_name(&st, "vnest") == ADM_ERR_CORRUPT,
+              "b12: destroy refuses nested vec_staging/vec_staging with CORRUPT");
+        CHECK(rmdir(vp2) == 0, "b12: remove nested vec_staging");
+
+        /* Populate 85 regular files inside vec_staging to exercise multi-batch deletion (>64 entries). */
+        for (int i = 0; i < 85; i++) {
+            char fp[1200];
+            snprintf(fp, sizeof(fp), "%s/f%03d.tmp", vp1, i);
+            int fd = open(fp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            CHECK(fd >= 0, "b12: create batch file");
+            if (fd >= 0) close(fd);
+        }
+        CHECK(adm_store_destroy_name(&st, "vnest") == ADM_OK,
+              "b12: destroy removes valid vec_staging with 85 files cleanly");
+        free(slot0);
+        adm_store_destroy(&st);
+    }
+}
+
+static void test_store_mountinfo_and_guard_regressions(const char *tmpdir) {
+    /* 1. Manifest recreate pins: O_EXCL hardlink refusal, dir_dirty fsync, and 0600 permissions. */
+    {
+        char r1[512];
+        snprintf(r1, sizeof(r1), "%s/slot_guards", tmpdir);
+        CHECK(mkdir(r1, 0700) == 0, "b13: mkdir slot_guards");
+        AdmStore st;
+        CHECK(adm_store_init(&st, r1, tmpdir) == ADM_OK, "b13: init slot_guards");
+        st.faults.override_class = ADM_DUR_CLASS_TERM;
+        uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "m1sec", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b13: create m1sec");
+
+        char m0p[1024], m1p[1024], extp[1024], extp0[1024];
+        snprintf(m0p, sizeof(m0p), "%s/m1sec/ed-%s/manifest.0", r1, eid);
+        snprintf(m1p, sizeof(m1p), "%s/m1sec/ed-%s/manifest.1", r1, eid);
+        snprintf(extp, sizeof(extp), "%s/outside_sentinel.txt", r1);
+        snprintf(extp0, sizeof(extp0), "%s/outside_m0_link.txt", r1);
+        CHECK(unlink(m1p) == 0, "b13: unlink manifest.1");
+
+        const char *sentinel = "OUTSIDE_KEEP_DATA\n";
+        int sfd = open(extp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        CHECK(sfd >= 0 && write(sfd, sentinel, strlen(sentinel)) == (ssize_t)strlen(sentinel), "b13: write outside sentinel");
+        if (sfd >= 0) close(sfd);
+        CHECK(link(extp, m1p) == 0, "b13: hardlink outside sentinel at missing manifest.1");
+
+        AdmStoreOpenOpts oo;
+        memset(&oo, 0, sizeof(oo));
+        oo.require_writable = true;
+        AdmStoreHandle h;
+        CHECK(adm_store_open_edition(&st, "m1sec", &oo, &h) == ADM_ERR_CORRUPT,
+              "b13: open rejects hardlinked manifest.1 (st_nlink != 1) with CORRUPT");
+        CHECK(unlink(m1p) == 0, "b13: unlink hardlinked manifest.1");
+
+        /* Also reject hardlinked manifest.0 (st_nlink == 2) on writable open. */
+        CHECK(link(m0p, extp0) == 0, "b13: hardlink manifest.0 to external path");
+        CHECK(adm_store_open_edition(&st, "m1sec", &oo, &h) == ADM_ERR_CORRUPT,
+              "b13: open rejects hardlinked manifest.0 (st_nlink != 1) with CORRUPT");
+        CHECK(unlink(extp0) == 0, "b13: unlink external manifest.0 hardlink");
+
+        CHECK(adm_store_open_edition(&st, "m1sec", &oo, &h) == ADM_OK, "b13: open with absent manifest.1");
+        CHECK(h.m0_fd >= 0 && h.m1_fd < 0 && !h.dir_dirty, "b13: m1 absent and dir_dirty clear");
+        CHECK(link(extp, m1p) == 0, "b13: place hardlink at absent manifest.1 after open");
+
+        make_valid_slot(slot, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot, ADM_ADMN_SLOT_BYTES) == ADM_ERR_CORRUPT,
+              "b13: O_EXCL rejects hardlink at missing manifest slot with CORRUPT");
+        CHECK(h.m1_fd < 0, "b13: m1_fd stays unpinned after hardlink refusal");
+
+        char sbuf[64];
+        memset(sbuf, 0, sizeof(sbuf));
+        int rfd = open(extp, O_RDONLY | O_CLOEXEC);
+        ssize_t nrd = (rfd >= 0) ? read(rfd, sbuf, sizeof(sbuf) - 1u) : -1;
+        if (rfd >= 0) close(rfd);
+        CHECK(nrd == (ssize_t)strlen(sentinel) && strcmp(sbuf, sentinel) == 0,
+              "b13: hardlink target untouched on O_EXCL refusal");
+        CHECK(unlink(m1p) == 0 && unlink(extp) == 0, "b13: remove hardlink and sentinel");
+
+        uint64_t df0 = st.faults.flush_dir_count;
+        mode_t old_um = umask(0);
+        AdmStatus wst = adm_store_handle_write_manifest_slot(&h, 1, slot, ADM_ADMN_SLOT_BYTES);
+        umask(old_um);
+        CHECK(wst == ADM_OK, "b13: recreate missing manifest.1 succeeds");
+        CHECK(st.faults.flush_dir_count == df0 + 1u && !h.dir_dirty,
+              "b13: recreate performs exactly 1 edition dir fsync and clears dir_dirty");
+        struct stat mst;
+        CHECK(stat(m1p, &mst) == 0 && S_ISREG(mst.st_mode) && (mst.st_mode & 0777) == 0600 && mst.st_nlink == 1,
+              "b13: recreated manifest slot is private 0600 regular file with nlink 1");
+
+        make_valid_slot(slot, 3u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+              "b13: subsequent slot write reuses pinned fd");
+        CHECK(st.faults.flush_dir_count == df0 + 1u, "b13: subsequent write performs 0 extra dir fsyncs");
+        adm_store_handle_close(&h);
+        free(slot);
+        adm_store_destroy(&st);
+    }
+
+    /* 2. Mountinfo exact 2047/2048 boundary, overlong token boundaries, truncation, short lines, and 64 KiB cap. */
+    {
+        const char *pfx = "10 1 8:1 / /";
+        const char *sfx = " rw - ext4 /dev/sda1 rw\n";
+        size_t plen = strlen(pfx);
+        size_t slen = strlen(sfx) - 1u; /* exclude '\n' */
+
+        char l2047[2052];
+        size_t pad2047 = 2047u - plen - slen;
+        memcpy(l2047, pfx, plen);
+        memset(l2047 + plen, 'a', pad2047);
+        memcpy(l2047 + plen + pad2047, sfx, strlen(sfx) + 1u);
+        CHECK(adm_store_parse_mountinfo_class(l2047, 8u, 1u) == ADM_DUR_CLASS_POWER,
+              "b13: mountinfo exact 2047-byte valid ext4 line parses as POWER");
+
+        char l2048[2052];
+        size_t pad2048 = 2048u - plen - slen;
+        memcpy(l2048, pfx, plen);
+        memset(l2048 + plen, 'a', pad2048);
+        memcpy(l2048 + plen + pad2048, sfx, strlen(sfx) + 1u);
+        CHECK(adm_store_parse_mountinfo_class(l2048, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: mountinfo exact 2048-byte matching line fails closed to TERM");
+
+        /* Overlong non-matching lines with adjacent digits (18:1 left boundary, 8:10 right boundary) keep POWER. */
+        char ov_adj[5000];
+        const char *ok_head = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n";
+        const char *ov_left = "11 1 18:1 / /";
+        const char *ov_right = "12 1 8:10 / /";
+        size_t off = 0u;
+        memcpy(ov_adj + off, ok_head, strlen(ok_head));
+        off += strlen(ok_head);
+        memcpy(ov_adj + off, ov_left, strlen(ov_left));
+        off += strlen(ov_left);
+        memset(ov_adj + off, 'x', 2100u);
+        off += 2100u;
+        memcpy(ov_adj + off, sfx, strlen(sfx));
+        off += strlen(sfx);
+        memcpy(ov_adj + off, ov_right, strlen(ov_right));
+        off += strlen(ov_right);
+        memset(ov_adj + off, 'y', 2100u);
+        off += 2100u;
+        memcpy(ov_adj + off, sfx, strlen(sfx) + 1u);
+        CHECK(adm_store_parse_mountinfo_class(ov_adj, 8u, 1u) == ADM_DUR_CLASS_POWER,
+              "b13: overlong 18:1 and 8:10 lines do not falsely match 8:1");
+
+        /* Overlong line starting with "8:1 " at pos==0 and ending with " 8:1" at line end fail closed. */
+        char ov_edge[2300];
+        memcpy(ov_edge, ok_head, strlen(ok_head));
+        off = strlen(ok_head);
+        memcpy(ov_edge + off, "8:1 ", 4u);
+        off += 4u;
+        memset(ov_edge + off, 'z', 2100u);
+        off += 2100u;
+        ov_edge[off++] = '\n';
+        ov_edge[off] = '\0';
+        CHECK(adm_store_parse_mountinfo_class(ov_edge, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: overlong line with matching dev at pos 0 fails closed");
+
+        memcpy(ov_edge, ok_head, strlen(ok_head));
+        off = strlen(ok_head);
+        memset(ov_edge + off, 'z', 2100u);
+        off += 2100u;
+        memcpy(ov_edge + off, " 8:1\n", 6u);
+        CHECK(adm_store_parse_mountinfo_class(ov_edge, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: overlong line with matching dev at line end fails closed");
+
+        /* Truncated final line without newline (single-line and after valid entry) and short line fail closed. */
+        CHECK(adm_store_parse_mountinfo_class("10 1 8:1 / / rw - ext4 /dev/sda1 rw", 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: mountinfo final line without trailing newline fails closed");
+        CHECK(adm_store_parse_mountinfo_class("10 1 8:1 / / rw - ext4 /dev/sda1 rw,nob", 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: mountinfo truncated option without newline fails closed");
+        CHECK(adm_store_parse_mountinfo_class("10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 1 8:1 / /mnt rw - ext4 /dev/sda1 rw,nob",
+                                              8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: mountinfo valid line followed by cut nobarrier line fails closed");
+        CHECK(adm_store_parse_mountinfo_class("10 1 8:1 / / rw - ext4 /dev/sda1 rw\n99 1 0:42 / /tmp rw - tmpfs tmpfs rw",
+                                              8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: mountinfo valid line followed by unterminated trailing line fails closed");
+        CHECK(adm_store_parse_mountinfo_class("10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 1 8:1 / /\n", 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b13: mountinfo short matching line (<6 fields) fails closed");
+
+#if defined(__linux__)
+        /* 64 KiB read-cap fail-closed check through adm_store_detect_class + override_mountinfo. */
+        char mr[512], mi_ok[600], mi_65535_ok[600], mi_65535_nl_plus[600], mi_cap[600], mi_big[600];
+        snprintf(mr, sizeof(mr), "%s/mi_cap_root", tmpdir);
+        CHECK(mkdir(mr, 0700) == 0, "b13: mkdir mi_cap_root");
+        struct stat dst;
+        CHECK(stat(mr, &dst) == 0, "b13: stat mi_cap_root");
+        unsigned long dmaj = (unsigned long)major(dst.st_dev);
+        unsigned long dmin = (unsigned long)minor(dst.st_dev);
+        unsigned long omaj = dmaj + 90u;
+
+        snprintf(mi_ok, sizeof(mi_ok), "%s/mi_ok.txt", mr);
+        snprintf(mi_65535_ok, sizeof(mi_65535_ok), "%s/mi_65535_ok.txt", mr);
+        snprintf(mi_65535_nl_plus, sizeof(mi_65535_nl_plus), "%s/mi_65535_nl_plus.txt", mr);
+        snprintf(mi_cap, sizeof(mi_cap), "%s/mi_cap.txt", mr);
+        snprintf(mi_big, sizeof(mi_big), "%s/mi_big.txt", mr);
+
+        char valid_line[160];
+        int vlen = snprintf(valid_line, sizeof(valid_line), "10 1 %lu:%lu / / rw - ext4 /dev/d0 rw\n", dmaj, dmin);
+        CHECK(vlen > 0, "b13: format valid mountinfo line");
+
+        FILE *fok = fopen(mi_ok, "wb");
+        CHECK(fok != NULL && fwrite(valid_line, 1u, (size_t)vlen, fok) == (size_t)vlen, "b13: write mi_ok");
+        if (fok != NULL) fclose(fok);
+
+        /* Exact 65535-byte valid file (positive control at cap-1 boundary) ending cleanly on '\n'. */
+        FILE *f65535 = fopen(mi_65535_ok, "wb");
+        CHECK(f65535 != NULL, "b13: open mi_65535_ok");
+        if (f65535 != NULL) {
+            fwrite(valid_line, 1u, (size_t)vlen, f65535);
+            size_t written = (size_t)vlen;
+            char pad_line[128];
+            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
+            while (written + (size_t)plen_p < 65535u) {
+                fwrite(pad_line, 1u, (size_t)plen_p, f65535);
+                written += (size_t)plen_p;
+            }
+            size_t rem = 65535u - written;
+            if (rem > 1u) {
+                for (size_t k = 0u; k + 1u < rem; k++) fputc('#', f65535);
+            }
+            if (rem > 0u) fputc('\n', f65535);
+            fclose(f65535);
+        }
+        struct stat st65535;
+        CHECK(stat(mi_65535_ok, &st65535) == 0 && st65535.st_size == 65535, "b13: mi_65535_ok is exact 65535 bytes");
+
+        /* >64 KiB file whose first 65535 bytes end cleanly on '\n', followed by a degraded entry at byte 65535. */
+        FILE *f65535p = fopen(mi_65535_nl_plus, "wb");
+        CHECK(f65535p != NULL, "b13: open mi_65535_nl_plus");
+        if (f65535p != NULL) {
+            fwrite(valid_line, 1u, (size_t)vlen, f65535p);
+            size_t written = (size_t)vlen;
+            char pad_line[128];
+            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
+            while (written + (size_t)plen_p < 65535u) {
+                fwrite(pad_line, 1u, (size_t)plen_p, f65535p);
+                written += (size_t)plen_p;
+            }
+            size_t rem = 65535u - written;
+            if (rem > 1u) {
+                for (size_t k = 0u; k + 1u < rem; k++) fputc('#', f65535p);
+            }
+            if (rem > 0u) fputc('\n', f65535p);
+            fprintf(f65535p, "11 1 %lu:%lu / /mnt rw,nobarrier - ext4 /dev/d0 rw,nobarrier\n", dmaj, dmin);
+            fclose(f65535p);
+        }
+
+        /* Exact 65536-byte file: valid line + non-matching padding lines reaching exactly 65536 bytes. */
+        FILE *fcap = fopen(mi_cap, "wb");
+        CHECK(fcap != NULL, "b13: open mi_cap");
+        if (fcap != NULL) {
+            fwrite(valid_line, 1u, (size_t)vlen, fcap);
+            size_t written = (size_t)vlen;
+            char pad_line[128];
+            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
+            while (written + (size_t)plen_p < 65536u) {
+                fwrite(pad_line, 1u, (size_t)plen_p, fcap);
+                written += (size_t)plen_p;
+            }
+            size_t rem = 65536u - written;
+            if (rem > 1u) {
+                for (size_t k = 0u; k + 1u < rem; k++) fputc('#', fcap);
+            }
+            if (rem > 0u) fputc('\n', fcap);
+            fclose(fcap);
+        }
+
+        /* >64 KiB file with degraded matching entry after the 64 KiB boundary. */
+        FILE *fbig = fopen(mi_big, "wb");
+        CHECK(fbig != NULL, "b13: open mi_big");
+        if (fbig != NULL) {
+            fwrite(valid_line, 1u, (size_t)vlen, fbig);
+            size_t written = (size_t)vlen;
+            char pad_line[128];
+            int plen_p = snprintf(pad_line, sizeof(pad_line), "99 1 %lu:1 / /other rw - tmpfs tmpfs rw\n", omaj);
+            while (written < 66000u) {
+                fwrite(pad_line, 1u, (size_t)plen_p, fbig);
+                written += (size_t)plen_p;
+            }
+            fprintf(fbig, "11 1 %lu:%lu / /mnt rw,nobarrier - ext4 /dev/d0 rw,nobarrier\n", dmaj, dmin);
+            fclose(fbig);
+        }
+
+        AdmStore mst_c;
+        CHECK(adm_store_init(&mst_c, mr, tmpdir) == ADM_OK, "b13: init mi_cap store");
+        mst_c.faults.override_mountinfo = mi_ok;
+        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_POWER, "b13: detect_class valid mountinfo -> POWER");
+        mst_c.faults.override_mountinfo = mi_65535_ok;
+        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_POWER,
+              "b13: detect_class exact 65535B valid mountinfo -> POWER");
+        mst_c.faults.override_mountinfo = mi_65535_nl_plus;
+        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_TERM,
+              "b13: detect_class 65535B newline prefix + degraded entry fails closed");
+        mst_c.faults.override_mountinfo = mi_cap;
+        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_TERM, "b13: detect_class exact 65536B mountinfo fails closed");
+        mst_c.faults.override_mountinfo = mi_big;
+        CHECK(adm_store_detect_class(&mst_c) == ADM_DUR_CLASS_TERM, "b13: detect_class >64 KiB mountinfo fails closed");
+        adm_store_destroy(&mst_c);
+#endif
+    }
+
+    /* 3. Open-path vec_staging depth-1 bound, 255-byte name handling, and zero-progress delete guard. */
+    {
+        char r3[512];
+        snprintf(r3, sizeof(r3), "%s/del_guards", tmpdir);
+        CHECK(mkdir(r3, 0700) == 0, "b13: mkdir del_guards");
+        AdmStore st;
+        CHECK(adm_store_init(&st, r3, tmpdir) == ADM_OK, "b13: init del_guards");
+        uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot, gen_buf, log_buf, ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "vopen", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b13: create vopen");
+
+        char vp1[1024], vp2[1100], orph[1200];
+        snprintf(vp1, sizeof(vp1), "%s/vopen/ed-%s/vec_staging", r3, eid);
+        snprintf(vp2, sizeof(vp2), "%s/vec_staging", vp1);
+        snprintf(orph, sizeof(orph), "%s/orphan.tmp", vp2);
+        CHECK(mkdir(vp1, 0700) == 0 && mkdir(vp2, 0700) == 0, "b13: mkdir nested vec_staging");
+        int ofd = open(orph, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        CHECK(ofd >= 0, "b13: create nested orphan.tmp");
+        if (ofd >= 0) close(ofd);
+
+        AdmStoreOpenOpts oo;
+        memset(&oo, 0, sizeof(oo));
+        oo.require_writable = true;
+        AdmStoreHandle h;
+        CHECK(adm_store_open_edition(&st, "vopen", &oo, &h) == ADM_OK, "b13: open_edition with nested vec_staging");
+        CHECK(access(orph, F_OK) == 0, "b13: open-path reclamation does not recurse into vec_staging/vec_staging");
+        adm_store_handle_close(&h);
+
+        CHECK(unlink(orph) == 0 && rmdir(vp2) == 0, "b13: clean nested vec_staging");
+        /* 255-byte regular filename + mixed long/short multi-batch names inside vec_staging delete cleanly. */
+        char n255[256];
+        memset(n255, 'a', 255u);
+        n255[255] = '\0';
+        char p255[1400];
+        snprintf(p255, sizeof(p255), "%s/%s", vp1, n255);
+        int fd255 = open(p255, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        CHECK(fd255 >= 0, "b13: create 255-byte filename in vec_staging");
+        if (fd255 >= 0) close(fd255);
+        for (int i = 0; i < 70; i++) {
+            char plong[1400], pshort[1400];
+            snprintf(plong, sizeof(plong),
+                     "%s/long_batch_name_pad_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_%03d.tmp",
+                     vp1, i);
+            int fl = open(plong, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            if (fl >= 0) close(fl);
+            snprintf(pshort, sizeof(pshort), "%s/s%02d", vp1, i);
+            int fs = open(pshort, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            if (fs >= 0) close(fs);
+        }
+        CHECK(adm_store_destroy_name(&st, "vopen") == ADM_OK,
+              "b13: destroy cleans 255-byte and mixed-length multi-batch names cleanly");
+
+        /* Zero-progress delete guard: ghost entry whose fstatat returns ENOENT fails cleanly without spinning. */
+        CHECK(adm_store_create_edition(&st, "vghost", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b13: create vghost");
+        char gp[1024];
+        snprintf(gp, sizeof(gp), "%s/vghost/ed-%s/ghost.tmp", r3, eid);
+        int gfd = open(gp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        CHECK(gfd >= 0, "b13: create ghost.tmp");
+        if (gfd >= 0) close(gfd);
+
+        st.faults.fail_op = ADM_FAULT_STAT;
+        st.faults.fail_match_name = "ghost.tmp";
+        st.faults.fail_errno = EIO;
+        st.faults.fail_once = true;
+        CHECK(adm_store_destroy_name(&st, "vghost") == ADM_ERR_PERSIST_FAILED,
+              "b13: ADM_FAULT_STAT EIO fails destroy cleanly");
+
+        st.faults.fail_op = ADM_FAULT_STAT;
+        st.faults.fail_match_name = "ghost.tmp";
+        st.faults.fail_errno = ENOENT;
+        st.faults.fail_once = false;
+        CHECK(adm_store_destroy_name(&st, "vghost") == ADM_ERR_PERSIST_FAILED,
+              "b13: zero-progress delete pass returns PERSIST_FAILED instead of looping forever");
+
+        /* Transient ENOENT on ghost.tmp with another file present makes progress on pass 1 and deletes on pass 2. */
+        char g2p[1024];
+        snprintf(g2p, sizeof(g2p), "%s/vghost/ed-%s/other.tmp", r3, eid);
+        int g2fd = open(g2p, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        CHECK(g2fd >= 0, "b13: create other.tmp alongside ghost.tmp");
+        if (g2fd >= 0) close(g2fd);
+        st.faults.fail_op = ADM_FAULT_STAT;
+        st.faults.fail_match_name = "ghost.tmp";
+        st.faults.fail_errno = ENOENT;
+        st.faults.fail_once = true;
+        CHECK(adm_store_destroy_name(&st, "vghost") == ADM_OK,
+              "b13: transient ENOENT on one entry completes cleanly once progress is made");
+        st.faults.fail_op = ADM_FAULT_NONE;
+        st.faults.fail_match_name = NULL;
+        free(slot);
+        adm_store_destroy(&st);
+    }
+
+    /* 4. ancestry_flush 32-level cap: 32 levels succeeds; 33 levels fails closed without marking flushed. */
+    {
+        char cdir[512], cur[900], root32[900], root33[900];
+        snprintf(cdir, sizeof(cdir), "%s/anc_depth", tmpdir);
+        CHECK(mkdir(cdir, 0700) == 0, "b13: mkdir anc_depth container");
+        strcpy(cur, cdir);
+        root32[0] = '\0';
+        root33[0] = '\0';
+        for (int lvl = 1; lvl <= 33; lvl++) {
+            strcat(cur, "/d");
+            CHECK(mkdir(cur, 0700) == 0, "b13: mkdir nested ancestry dir");
+            if (lvl == 32) strcpy(root32, cur);
+            if (lvl == 33) strcpy(root33, cur);
+        }
+
+        uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+        char eid[32];
+
+        AdmStore st32;
+        CHECK(adm_store_init(&st32, root32, cdir) == ADM_OK, "b13: init 32-level root");
+        st32.faults.override_class = ADM_DUR_CLASS_TERM;
+        CHECK(adm_store_create_edition(&st32, "ok32", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK,
+              "b13: 32-level ancestry climb reaches container and succeeds");
+        CHECK(st32.ancestry_flushed_class == ADM_DUR_CLASS_TERM, "b13: 32-level marks ancestry flushed");
+        CHECK(adm_store_destroy_name(&st32, "ok32") == ADM_OK, "b13: destroy ok32");
+        adm_store_destroy(&st32);
+
+        AdmStore st33;
+        CHECK(adm_store_init(&st33, root33, cdir) == ADM_OK, "b13: init 33-level root");
+        st33.faults.override_class = ADM_DUR_CLASS_TERM;
+        CHECK(adm_store_create_edition(&st33, "deep33a", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_ERR_PERSIST_FAILED,
+              "b13: 33-level ancestry climb hits cap and fails closed with PERSIST_FAILED");
+        CHECK(st33.ancestry_flushed_class == 0u, "b13: 33-level failure does not mark ancestry flushed");
+        CHECK(adm_store_create_edition(&st33, "deep33b", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_ERR_PERSIST_FAILED,
+              "b13: second 33-level create still fails closed");
+        CHECK(st33.ancestry_flushed_class == 0u, "b13: ancestry_flushed_class remains 0");
+        adm_store_destroy(&st33);
+        free(slot);
+    }
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
@@ -1469,6 +2086,8 @@ int main(void) {
     test_storage_hardening_regressions(tmpdir);
     test_admission_trap_and_bridge(tmpdir);
     test_fifo_nonblocking_rejection(tmpdir);
+    test_store_boundary_and_recovery_regressions(tmpdir);
+    test_store_mountinfo_and_guard_regressions(tmpdir);
     rm_rf_dir(tmpdir);
 
     if (g_fails != 0) {
