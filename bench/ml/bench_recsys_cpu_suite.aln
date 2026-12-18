@@ -77,35 +77,72 @@
         (parse-str-csv-loop (cdr parts) acc)
         (parse-str-csv-loop (cdr parts) (cons tok acc))))))
 
-;; Extracts CLI option value after key or returns dflt.
-(def- cli-opt ((argv (list str)) (key str) (dflt str)) -> str
-  (cond
-    ((or (null argv) (null (cdr argv))) dflt)
-    ((equal (car argv) key) (car (cdr argv)))
-    (t (cli-opt (cdr argv) key dflt))))
+;; Splits --flag=value tokens into separate ("--flag" "value") pairs in one pass.
+(def- normalize-argv-loop ((args (list str)) (acc (list str))) -> (list str)
+  (if (null args) (reverse acc)
+    (let* ((tok (car args))
+           (eq-i (if (strx/starts-with tok "--") (string-find tok "=" 2) -1)))
+      (if (fx>= eq-i 2)
+        (normalize-argv-loop (cdr args)
+                             (cons (sub tok (fx+ eq-i 1) (len tok))
+                                   (cons (sub tok 0 eq-i) acc)))
+        (normalize-argv-loop (cdr args) (cons tok acc))))))
 
-;; Returns t iff flag appears in argv.
-(def- cli-flag ((argv (list str)) (flag str)) -> bool
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) flag) t)
-    (t (cli-flag (cdr argv) flag))))
+;; Returns t iff tok names one of this script's value-taking CLI options.
+(def- cli-value-opt-p ((tok str)) -> bool
+  (or (equal tok "--threads") (equal tok "--suites") (equal tok "--python")
+      (equal tok "--alien") (equal tok "--json") (equal tok "--rt-bin")
+      (equal tok "--rt-lib") (equal tok "--bf16-reps")))
 
-;; Returns the value after key, nil when key is absent, and raises when key is the last argument.
-(def- cli-opt-strict ((argv (list str)) (key str)) -> (? str)
-  (cond
-    ((null argv) nil)
-    ((not (equal (car argv) key)) (cli-opt-strict (cdr argv) key))
-    ((null (cdr argv)) (error (cat "bench_recsys_cpu_suite: " key " needs a value")))
-    (t (car (cdr argv)))))
+;; Parses normalized CLI arguments into a map, rejecting missing values and unknown flags.
+(def- parse-cli-loop ((args (list str)) (opts (map str str))) -> (map str str)
+  (if (null args) opts
+    (let ((tok (car args))
+          (rest (cdr args)))
+      (cond
+        ((equal tok "--quick") (parse-cli-loop rest (put opts "--quick" "1")))
+        ((cli-value-opt-p tok)
+         (if (or (null rest) (fx= (len (car rest)) 0) (strx/starts-with (car rest) "--"))
+           (error (cat "bench_recsys_cpu_suite: missing value for " tok))
+           (parse-cli-loop (cdr rest) (put opts tok (car rest)))))
+        (t (error (cat "bench_recsys_cpu_suite: unknown argument '" tok "'")))))))
 
-;; Parses a positive integer CLI option, dflt when absent; raises on a non-integer or a value <= 0.
-(def- cli-pos-int ((argv (list str)) (key str) (dflt i64)) -> i64
-  (let ((raw (cli-opt-strict argv key)))
-    (if (null raw) dflt
-      (let ((v (strx/parse-int-strict (str raw))))
-        (if (and (fixnump v) (fx> v 0)) v
-          (error (cat "bench_recsys_cpu_suite: " key " must be a positive integer, got '" (str raw) "'")))))))
+;; Parses a positive integer CLI option from opts, dflt when absent; raises on non-integer or <= 0.
+(def- cli-pos-int ((opts (map str str)) (key str) (dflt i64)) -> i64
+  (if (not (has opts key)) dflt
+    (let* ((raw (get opts key))
+           (v (strx/parse-int-strict raw)))
+      (if (and (fixnump v) (fx> v 0)) v
+        (error (cat "bench_recsys_cpu_suite: " key " must be a positive integer, got '" raw "'"))))))
+
+;; Validates each requested suite token against the supported suite set.
+(def- validate-suites-loop ((xs (list str)) (valid (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((str-member-p (car xs) valid) (validate-suites-loop (cdr xs) valid))
+    (t
+     (error (cat "bench_recsys_cpu_suite: unknown suite '" (car xs)
+                 "' (valid: ann,tbe_v2,hstu_dot,hstu_ranker,featprep,bf16_gemm)")))))
+
+;; Parses and validates a --suites CSV argument, rejecting empty lists and unknown suite names.
+(def- parse-and-validate-suites! ((raw str)) -> (list str)
+  (let* ((valid (list "ann" "tbe_v2" "hstu_dot" "hstu_ranker" "featprep" "bf16_gemm"))
+         (xs (parse-str-csv raw)))
+    (if (null xs)
+      (error "bench_recsys_cpu_suite: --suites cannot be empty (valid: ann,tbe_v2,hstu_dot,hstu_ranker,featprep,bf16_gemm)")
+      (progn (validate-suites-loop xs valid) xs))))
+
+;; Rejects an explicit --python path that is not a runnable interpreter before probing modules.
+(def- check-python-arg! ((cli-py str)) -> bool (!fs-ro !exec)
+  (cond
+    ((fx= (len cli-py) 0) t)
+    ((not (sh/exec-p cli-py))
+     (error (cat "bench_recsys_cpu_suite: --python '" cli-py "' is not executable")))
+    (t
+     (let ((r (sh/exec-timeout 15 nil (list cli-py "-c" "pass") "")))
+       (if (fx= (at r 0) 0) t
+         (error (cat "bench_recsys_cpu_suite: --python '" cli-py "' failed startup probe (rc="
+                     (str (at r 0)) ")")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Python + package discovery (zero hardcoded paths, avoids /usr/local/bin/python3)
@@ -128,18 +165,62 @@
 
 ;; Resolves a Python interpreter supporting mod-name from --python, env vars, or PATH.
 (def- resolve-python-with ((cli-py str) (mod-name str)) -> (? str) (!fs-ro !exec)
-  (let* ((e1 (sh/getenv "ALIEN_BENCH_PY"))
-         (e2 (sh/getenv "PYTHON3"))
-         (e3 (sh/getenv "VIRTUAL_ENV"))
-         (venv-py (if (and (not (null e3)) (fx> (len e3) 0)) (sh/path-join e3 "bin/python3") ""))
-         (path-env (sh/getenv "PATH")))
-    (cond
-      ((and (fx> (len cli-py) 0) (py-has-mod-p cli-py mod-name)) cli-py)
-      ((and (not (null e1)) (py-has-mod-p e1 mod-name)) e1)
-      ((and (not (null e2)) (py-has-mod-p e2 mod-name)) e2)
-      ((and (fx> (len venv-py) 0) (py-has-mod-p venv-py mod-name)) venv-py)
-      ((not (null path-env)) (find-py-in-path (strx/split-str path-env ":") mod-name))
-      (t nil))))
+  (if (fx> (len cli-py) 0)
+    (if (py-has-mod-p cli-py mod-name) cli-py nil)
+    (let* ((e1 (sh/getenv "ALIEN_BENCH_PY"))
+           (e2 (sh/getenv "PYTHON3"))
+           (e3 (sh/getenv "VIRTUAL_ENV"))
+           (venv-py (if (and (not (null e3)) (fx> (len e3) 0)) (sh/path-join e3 "bin/python3") ""))
+           (path-env (sh/getenv "PATH")))
+      (cond
+        ((and (not (null e1)) (py-has-mod-p e1 mod-name)) e1)
+        ((and (not (null e2)) (py-has-mod-p e2 mod-name)) e2)
+        ((and (fx> (len venv-py) 0) (py-has-mod-p venv-py mod-name)) venv-py)
+        ((not (null path-env)) (find-py-in-path (strx/split-str path-env ":") mod-name))
+        (t nil)))))
+
+;; Checks that an explicitly supplied --python can import the required baseline module(s)
+;; for each explicitly requested suite (or at least one suite when --suites is defaulted).
+(def- check-explicit-py-suite! ((cli-py str) (s str) (py-torch (? str)) (py-faiss (? str)) (py-np (? str)))
+  -> bool (!fs-ro !exec)
+  (cond
+    ((or (equal s "tbe_v2") (equal s "hstu_dot") (equal s "hstu_ranker") (equal s "bf16_gemm"))
+     (if (null py-torch)
+       (error (cat "--python '" cli-py "' cannot import required module 'torch' for requested suite '" s "'"))
+       t))
+    ((equal s "ann")
+     (if (null py-faiss)
+       (error (cat "--python '" cli-py "' cannot import required module 'faiss' for requested suite 'ann'"))
+       t))
+    ((equal s "featprep")
+     (cond
+       ((null py-np)
+        (error (cat "--python '" cli-py "' cannot import required module 'numpy' for requested suite 'featprep'")))
+       ((not (py-has-mod-p cli-py "mmh3"))
+        (error (cat "--python '" cli-py "' cannot import required module 'mmh3' for requested suite 'featprep'")))
+       ((not (py-has-mod-p cli-py "xxhash"))
+        (error (cat "--python '" cli-py "' cannot import required module 'xxhash' for requested suite 'featprep'")))
+       (t t)))
+    (t t)))
+
+;; Validates explicit --python baseline imports across requested suites.
+(def- check-explicit-py-suites-loop ((cli-py str) (xs (list str)) (py-torch (? str)) (py-faiss (? str))
+                                     (py-np (? str))) -> bool (!fs-ro !exec)
+  (if (null xs) t
+    (progn
+      (check-explicit-py-suite! cli-py (car xs) py-torch py-faiss py-np)
+      (check-explicit-py-suites-loop cli-py (cdr xs) py-torch py-faiss py-np))))
+
+;; Enforces that an explicit --python can run requested baselines (keeping skips for auto-discovery).
+(def- check-explicit-py-baselines! ((cli-py str) (explicit-suites bool) (suites-req (list str))
+                                    (py-torch (? str)) (py-faiss (? str)) (py-np (? str))) -> bool (!fs-ro !exec)
+  (cond
+    ((fx= (len cli-py) 0) t)
+    (explicit-suites (check-explicit-py-suites-loop cli-py suites-req py-torch py-faiss py-np))
+    ((and (null py-torch) (null py-faiss)
+          (or (null py-np) (not (py-has-mod-p cli-py "mmh3")) (not (py-has-mod-p cli-py "xxhash"))))
+     (error (cat "--python '" cli-py "' cannot import required baseline modules (torch, faiss, or numpy+mmh3+xxhash) for any suite")))
+    (t t)))
 
 ;; ---------------------------------------------------------------------------
 ;; Compilation & Markdown table parsing helpers
@@ -663,15 +744,76 @@
         (t (error (cat "bench_recsys_cpu_suite: --rt-lib '" p
                        "' is neither a file nor a directory holding libalien_ml_rt.so")))))))
 
-;; Copies the exact --rt-lib FILE into a fresh tmp subdirectory as libalien_ml_rt.so, so -lalien_ml_rt
-;; and LD_LIBRARY_PATH load that file and never a sibling libalien_ml_rt.so of another build.
-(def- stage-rt-lib-file! ((rt-lib str) (tmp str)) -> str (!io !fs !exec)
+;; Returns t iff name is a safe single-component filename for staging inside a temp dir.
+(def- safe-lib-alias-p ((name str)) -> bool
+  (and (fx> (len name) 0)
+       (not (equal name "."))
+       (not (equal name ".."))
+       (fx< (string-find name "/" 0) 0)))
+
+;; Extracts the bracketed DT_SONAME token from `readelf -d` output lines, or nil.
+(def- parse-readelf-soname ((lines (list str))) -> (? str)
+  (if (null lines) nil
+    (let* ((ln (car lines))
+           (idx (string-find ln "(SONAME)" 0)))
+      (if (fx< idx 0)
+        (parse-readelf-soname (cdr lines))
+        (let* ((lb (string-find ln "[" idx))
+               (rb (if (fx>= lb 0) (string-find ln "]" (fx+ lb 1)) -1)))
+          (if (and (fx>= lb 0) (fx> rb (fx+ lb 1)))
+            (let ((so (strx/trim (sub ln (fx+ lb 1) rb))))
+              (if (safe-lib-alias-p so) so nil))
+            (parse-readelf-soname (cdr lines))))))))
+
+;; Extracts the SONAME token from `objdump -p` output lines, or nil.
+(def- parse-objdump-soname ((lines (list str))) -> (? str)
+  (if (null lines) nil
+    (let ((parts (strx/split-ws (strx/trim (car lines)))))
+      (if (and (fx>= (length parts) 2) (equal (car parts) "SONAME"))
+        (let ((so (nth 1 parts)))
+          (if (safe-lib-alias-p so) so nil))
+        (parse-objdump-soname (cdr lines))))))
+
+;; Detects the ELF DT_SONAME of a shared library via readelf or objdump, or nil when absent.
+(def- detect-elf-soname ((path str)) -> (? str) (!fs-ro !exec)
+  (let* ((re (sh/which "readelf"))
+         (s1 (if (not (null re))
+               (let ((r (sh/exec-cmd (list (str re) "-d" path) "")))
+                 (if (fx= (at r 0) 0) (parse-readelf-soname (strx/split-str (at r 1) "\n")) nil))
+               nil)))
+    (if (not (null s1)) s1
+      (let ((od (sh/which "objdump")))
+        (if (not (null od))
+          (let ((r (sh/exec-cmd (list (str od) "-p" path) "")))
+            (if (fx= (at r 0) 0) (parse-objdump-soname (strx/split-str (at r 1) "\n")) nil))
+          nil)))))
+
+;; Creates an alias inside dir pointing to dst (hardlink with copy fallback) when safe and distinct.
+(def- stage-lib-alias! ((dir str) (dst str) (name (? str))) -> bool (!fs-ro !exec)
+  (if (or (null name) (not (safe-lib-alias-p (str name))) (equal (str name) "libalien_ml_rt.so"))
+    t
+    (let ((alias (sh/path-join dir (str name))))
+      (cond
+        ((sh/exists-p alias) t)
+        ((or (sh/hardlink dst alias) (sh/cp-file dst alias)) t)
+        (t
+         (error (cat "bench_recsys_cpu_suite: cannot stage library alias " alias)))))))
+
+;; Stages the exact --rt-lib FILE into tmp/rt_lib_exact as libalien_ml_rt.so plus its basename and
+;; ELF DT_SONAME (when set), so -lalien_ml_rt links it and LD_LIBRARY_PATH loads that exact file.
+(def- stage-rt-lib-file! ((rt-lib str) (tmp str)) -> str (!io !fs !fs-ro !exec)
   (let* ((dir (sh/path-join tmp "rt_lib_exact"))
          (_mk (sh/mkdir-p dir))
          (dst (sh/path-join dir "libalien_ml_rt.so")))
-    (if (sh/cp-file rt-lib dst)
-      (progn (print (cat "  bf16 lib: --rt-lib " rt-lib " (staged as " dst ")")) dir)
-      (error (cat "bench_recsys_cpu_suite: cannot stage --rt-lib " rt-lib " into " dir)))))
+    (if (not (sh/cp-file rt-lib dst))
+      (error (cat "bench_recsys_cpu_suite: cannot stage --rt-lib " rt-lib " into " dir))
+      (let* ((base (sh/basename rt-lib))
+             (soname (detect-elf-soname rt-lib))
+             (_a1 (stage-lib-alias! dir dst base))
+             (_a2 (stage-lib-alias! dir dst soname))
+             (sn-note (if (null soname) "" (cat ", soname=" (str soname)))))
+        (print (cat "  bf16 lib: --rt-lib " rt-lib " (staged as " dst sn-note ")"))
+        dir))))
 
 ;; Returns the directory holding libalien_ml_rt.so: the staged --rt-lib FILE or the --rt-lib directory
 ;; when given, else a native library built into tmp, else the daemon's own directory; nil when none is.
@@ -764,7 +906,8 @@
 ;; library resolves, else the daemon loop. An explicit --rt-lib or a pool-size mismatch never falls back.
 (def- run-suite-bf16! ((alien str) (tmp str) (rt-bin str) (rt-lib (? str)) (py-torch (? str)) (threads i64) (reps i64))
   -> (map str any) (!io !fs !fs-ro !net !exec !try)
-  (let ((lib-dir (if (null py-torch) nil (resolve-rt-lib-dir! rt-lib rt-bin tmp))))
+  (let* ((_chk (check-rt-lib-arg! rt-lib))
+         (lib-dir (if (null py-torch) nil (resolve-rt-lib-dir! rt-lib rt-bin tmp))))
     (if (or (null py-torch) (null lib-dir))
       (run-suite-bf16-daemon! tmp rt-bin py-torch threads reps)
       (let ((r (run-suite-bf16-inproc! alien tmp lib-dir (str py-torch) threads reps)))
@@ -838,7 +981,6 @@
                                      (r3 (bench-bf16-shape! sess py-ph "1024x1024x1024" 1024 1024 1024 reps))
                                      (r4 (bench-bf16-shape! sess py-ph "2048x2048x2048" 2048 2048 2048 reps)))
                                 (list r1 r2 r3 r4)))))
-                        (_q (xa-try (lambda () (proc-write py-ph "QUIT\n"))))
                         (_c (xa-try (lambda () (proc-write py-ph nil))))
                         (_w (xa-try (lambda () (proc-wait py-ph))))
                         (rows (if (and (vecp py-res) (eq (at py-res 0) 'ok))
@@ -906,20 +1048,23 @@
 
 ;; CLI entrypoint for bench/ml/bench_recsys_cpu_suite.aln with guaranteed temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((argv (cli-args))
-         (threads (cli-pos-int argv "--threads" 8))
-         (suites-req (parse-str-csv (cli-opt argv "--suites" "ann,tbe_v2,hstu_dot,hstu_ranker,featprep,bf16_gemm")))
-         (quick (cli-flag argv "--quick"))
-         (cli-py (cli-opt argv "--python" ""))
-         (alien (cli-opt argv "--alien" "build/alien"))
-         (json-out (cli-opt argv "--json" ""))
+  (let* ((opts (parse-cli-loop (normalize-argv-loop (cli-args) nil) (make-map)))
+         (threads (cli-pos-int opts "--threads" 8))
+         (bf16-reps (cli-pos-int opts "--bf16-reps" 15))
+         (rt-lib (if (has opts "--rt-lib") (get opts "--rt-lib") nil))
+         (_rl (check-rt-lib-arg! rt-lib))
+         (suites-req (parse-and-validate-suites!
+                       (map-get-or opts "--suites" "ann,tbe_v2,hstu_dot,hstu_ranker,featprep,bf16_gemm")))
+         (quick (has opts "--quick"))
+         (cli-py (map-get-or opts "--python" ""))
+         (_py (check-python-arg! cli-py))
+         (alien (map-get-or opts "--alien" "build/alien"))
+         (json-out (map-get-or opts "--json" ""))
+         (rt-cli (map-get-or opts "--rt-bin" ""))
          (py-torch (resolve-python-with cli-py "torch"))
          (py-faiss (resolve-python-with cli-py "faiss"))
          (py-np (resolve-python-with cli-py "numpy"))
-         (rt-cli (cli-opt argv "--rt-bin" ""))
-         (rt-lib (cli-opt-strict argv "--rt-lib"))
-         (_rl (check-rt-lib-arg! rt-lib))
-         (bf16-reps (cli-pos-int argv "--bf16-reps" 15))
+         (_pb (check-explicit-py-baselines! cli-py (has opts "--suites") suites-req py-torch py-faiss py-np))
          (tmp (sh/mktemp-dir "recsys_cpu_suite_"))
          (run-res
            (xa-try
