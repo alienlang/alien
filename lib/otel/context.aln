@@ -1,0 +1,696 @@
+;;; lib/otel/context.aln -- Pure W3C Trace Context Level 1, W3C Baggage, and 26-byte OtelCtx codec
+;;; 100% pure (--caps none --strict-types), Lean-extractable, zero external dependencies.
+;;; Implements strict traceparent (preserving all 8 trace-flags bits across versions 00..fe),
+;;; tracestate (with W3C Section 3.3.1.4 truncation), W3C Baggage (<= 64 members, <= 8192 B),
+;;; and 26-byte binary OtelCtx <-> lowercase hex conversion using 32-bit i64 limbs.
+
+(module otel.context
+  (export
+    OTEL-CTX-LEN OTEL-TRACESTATE-MAX-BYTES OTEL-TRACESTATE-MAX-MEMBERS
+    OTEL-BAGGAGE-MAX-BYTES OTEL-BAGGAGE-MAX-MEMBERS
+    OtelCtxParts make-otelctxparts otelctxparts-tid0 otelctxparts-tid1 otelctxparts-tid2
+    otelctxparts-tid3 otelctxparts-sid0 otelctxparts-sid1 otelctxparts-flags otelctxparts-remote
+    OtelTraceparent make-oteltraceparent oteltraceparent-version oteltraceparent-trace-id
+    oteltraceparent-parent-id oteltraceparent-trace-flags
+    OtelPropBundle make-otelpropbundle otelpropbundle-ctx otelpropbundle-tracestate otelpropbundle-baggage
+    otel-lower-hex-val otel-byte-to-hex2 otel-bytes-to-hex otel-hex-to-bytes
+    otel-ctx-valid-p otel-ctx-encode otel-ctx-decode
+    otel-ctx-from-hex otel-ctx-trace-id-hex otel-ctx-span-id-hex otel-ctx-flags otel-ctx-remote-p
+    otel-parse-traceparent otel-format-traceparent
+    otel-traceparent-to-ctx otel-ctx-to-traceparent
+    otel-tracestate-key-p otel-tracestate-val-p otel-tracestate-valid-strict-p
+    otel-parse-tracestate otel-propagate-tracestate
+    otel-baggage-valid-p otel-parse-baggage otel-format-baggage
+    otel-bundle-parse otel-bundle-format)
+
+  (import result :as res)
+
+  ;; Fixed binary byte length of Layer A OtelCtx ([0..15] tid BE, [16..23] sid BE, [24] flags, [25] remote).
+  (def OTEL-CTX-LEN () -> i64 26)
+
+  ;; Maximum W3C Trace Context Level 1 tracestate output byte length.
+  (def OTEL-TRACESTATE-MAX-BYTES () -> i64 512)
+
+  ;; Maximum W3C Trace Context Level 1 tracestate list-member count.
+  (def OTEL-TRACESTATE-MAX-MEMBERS () -> i64 32)
+
+  ;; Maximum W3C Baggage header byte length.
+  (def OTEL-BAGGAGE-MAX-BYTES () -> i64 8192)
+
+  ;; Maximum W3C Baggage list-member count.
+  (def OTEL-BAGGAGE-MAX-MEMBERS () -> i64 64)
+
+  ;; Unpacked 26-byte OtelCtx fields using six unsigned 32-bit big-endian limbs (0..4294967295).
+  (struct OtelCtxParts
+    (tid0 i64)
+    (tid1 i64)
+    (tid2 i64)
+    (tid3 i64)
+    (sid0 i64)
+    (sid1 i64)
+    (flags i64)
+    (remote bool))
+
+  ;; Parsed W3C Trace Context Level 1 traceparent header preserving all 8 trace-flags bits.
+  (struct OtelTraceparent
+    (version str)
+    (trace-id str)
+    (parent-id str)
+    (trace-flags i64))
+
+  ;; Normalized W3C propagation bundle combining 26-byte OtelCtx, tracestate, and baggage.
+  (struct OtelPropBundle
+    (ctx str)
+    (tracestate str)
+    (baggage str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Lowercase Hex & 32-Bit Limb Utilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode a single lowercase ASCII hex byte [0-9a-f] to 0..15, returning -1 for uppercase or non-hex.
+  (def otel-lower-hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Map nibble 0..15 to its lowercase ASCII hex character byte.
+  (def- hex-nibble-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Format a byte 0..255 as two lowercase ASCII hex characters.
+  (def otel-byte-to-hex2 ((v i64)) -> str
+    (let* ((clamped (fxand v 255))
+           ((sb0 !strbuf) (strbuf-new 2))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 (hex-nibble-byte (fxshr clamped 4))))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble-byte (fxand clamped 15)))))
+      (strbuf-to-str sb2)))
+
+  ;; Push lowercase hex characters for bytes s[i..n) into sb.
+  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-nibble-byte (fxshr b 4))))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble-byte (fxand b 15)))))
+        (bytes-to-hex-loop s (fx+ i 1) n sb2))))
+
+  ;; Convert raw byte string s to its lowercase hexadecimal representation.
+  (def otel-bytes-to-hex ((s str)) -> str
+    (bytes-to-hex-loop s 0 (len s) (strbuf-new (fx* (len s) 2))))
+
+  ;; Decode pairs of lowercase hex characters in h[i..n) into sb; returns Err on non-lowercase-hex.
+  (def- hex-to-bytes-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((hi (otel-lower-hex-val (byte h i)))
+            (lo (otel-lower-hex-val (byte h (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err "otel: invalid lowercase hex byte")
+          (hex-to-bytes-loop h (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  ;; Convert an even-length lowercase hex string to raw bytes, failing closed on uppercase or odd length.
+  (def otel-hex-to-bytes ((h str)) -> (res/Result str str)
+    (let ((n (len h)))
+      (if (not (fx= (fxand n 1) 0))
+        (res/Err "otel: odd hex string length")
+        (hex-to-bytes-loop h 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; Parse 8 lowercase hex bytes starting at s[off..off+8) into an unsigned 32-bit i64 limb, or -1 if invalid.
+  (def- parse-hex-u32 ((s str) (off i64)) -> i64
+    (parse-hex-u32-loop s off (fx+ off 8) 0))
+
+  ;; Tail-recursive accumulator for parse-hex-u32.
+  (def- parse-hex-u32-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((v (otel-lower-hex-val (byte s i))))
+        (if (fx< v 0)
+          -1
+          (parse-hex-u32-loop s (fx+ i 1) end (fxor (fxshl acc 4) v))))))
+
+  ;; Push a 32-bit unsigned limb v in big-endian byte order into sb.
+  (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+      (strbuf-push-byte! s3 (fxand v 255))))
+
+  ;; Push 8 lowercase hex characters for unsigned 32-bit limb v into sb.
+  (def- push-u32-hex ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32-hex-loop sb v 28))
+
+  ;; Tail-recursive 8-nibble emitter for push-u32-hex.
+  (def- push-u32-hex-loop ((sb !strbuf) (v i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0)
+      sb
+      (push-u32-hex-loop
+        (strbuf-push-byte! sb (hex-nibble-byte (fxand (fxshr v shift) 15)))
+        v (fx- shift 4))))
+
+  ;; True iff v lies in the unsigned 32-bit range [0, 4294967295].
+  (def- u32-in-range-p ((v i64)) -> bool
+    (and (fx>= v 0) (fx<= v 4294967295)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. 26-Byte Binary OtelCtx Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff ctx is a valid 26-byte OtelCtx (non-zero trace_id, non-zero span_id, remote in {0, 1}).
+  (def otel-ctx-valid-p ((ctx str)) -> bool
+    (if (not (fx= (len ctx) 26))
+      nil
+      (let ((t0 (bytes-u32be-at ctx 0))
+            (t1 (bytes-u32be-at ctx 4))
+            (t2 (bytes-u32be-at ctx 8))
+            (t3 (bytes-u32be-at ctx 12))
+            (s0 (bytes-u32be-at ctx 16))
+            (s1 (bytes-u32be-at ctx 20))
+            (rem (byte ctx 25)))
+        (and (not (fx= (fxor (fxor t0 t1) (fxor t2 t3)) 0))
+             (not (fx= (fxor s0 s1) 0))
+             (or (fx= rem 0) (fx= rem 1))))))
+
+  ;; Encode validated 32-bit limbs, 8-bit trace-flags, and remote flag into a 26-byte binary OtelCtx.
+  (def otel-ctx-encode ((p OtelCtxParts)) -> (res/Result str str)
+    (let ((t0 (otelctxparts-tid0 p))
+          (t1 (otelctxparts-tid1 p))
+          (t2 (otelctxparts-tid2 p))
+          (t3 (otelctxparts-tid3 p))
+          (s0 (otelctxparts-sid0 p))
+          (s1 (otelctxparts-sid1 p))
+          (fl (otelctxparts-flags p))
+          (rm (otelctxparts-remote p)))
+      (cond
+        ((not (and (u32-in-range-p t0) (u32-in-range-p t1) (u32-in-range-p t2)
+                   (u32-in-range-p t3) (u32-in-range-p s0) (u32-in-range-p s1)))
+         (res/Err "otel: context limb out of u32 range"))
+        ((fx= (fxor (fxor t0 t1) (fxor t2 t3)) 0)
+         (res/Err "otel: all-zero trace-id"))
+        ((fx= (fxor s0 s1) 0)
+         (res/Err "otel: all-zero span-id"))
+        ((or (fx< fl 0) (fx> fl 255))
+         (res/Err "otel: trace-flags out of 0..255 range"))
+        (t
+         (let* (((sb0 !strbuf) (strbuf-new 26))
+                ((sb1 !strbuf) (push-u32-be sb0 t0))
+                ((sb2 !strbuf) (push-u32-be sb1 t1))
+                ((sb3 !strbuf) (push-u32-be sb2 t2))
+                ((sb4 !strbuf) (push-u32-be sb3 t3))
+                ((sb5 !strbuf) (push-u32-be sb4 s0))
+                ((sb6 !strbuf) (push-u32-be sb5 s1))
+                ((sb7 !strbuf) (strbuf-push-byte! sb6 fl))
+                ((sb8 !strbuf) (strbuf-push-byte! sb7 (if rm 1 0))))
+           (res/Ok (strbuf-to-str sb8)))))))
+
+  ;; Decode a 26-byte binary OtelCtx into validated 32-bit limbs, trace-flags, and remote flag.
+  (def otel-ctx-decode ((ctx str)) -> (res/Result OtelCtxParts str)
+    (if (not (fx= (len ctx) 26))
+      (res/Err "otel: context must be 26 bytes")
+      (let ((t0 (bytes-u32be-at ctx 0))
+            (t1 (bytes-u32be-at ctx 4))
+            (t2 (bytes-u32be-at ctx 8))
+            (t3 (bytes-u32be-at ctx 12))
+            (s0 (bytes-u32be-at ctx 16))
+            (s1 (bytes-u32be-at ctx 20))
+            (fl (byte ctx 24))
+            (rm (byte ctx 25)))
+        (cond
+          ((fx= (fxor (fxor t0 t1) (fxor t2 t3)) 0) (res/Err "otel: all-zero trace-id"))
+          ((fx= (fxor s0 s1) 0) (res/Err "otel: all-zero span-id"))
+          ((and (not (fx= rm 0)) (not (fx= rm 1))) (res/Err "otel: invalid remote byte"))
+          (t (res/Ok (make-otelctxparts t0 t1 t2 t3 s0 s1 fl (fx= rm 1))))))))
+
+  ;; Construct a 26-byte OtelCtx from 32-char lowercase hex trace-id, 16-char span-id, flags, and remote.
+  (def otel-ctx-from-hex ((trace-hex str) (span-hex str) (flags i64) (remote bool)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len trace-hex) 32)) (res/Err "otel: trace-id hex must be 32 chars"))
+      ((not (fx= (len span-hex) 16)) (res/Err "otel: span-id hex must be 16 chars"))
+      (t
+       (let ((t0 (parse-hex-u32 trace-hex 0))
+             (t1 (parse-hex-u32 trace-hex 8))
+             (t2 (parse-hex-u32 trace-hex 16))
+             (t3 (parse-hex-u32 trace-hex 24))
+             (s0 (parse-hex-u32 span-hex 0))
+             (s1 (parse-hex-u32 span-hex 8)))
+         (if (or (fx< t0 0) (fx< t1 0) (fx< t2 0) (fx< t3 0) (fx< s0 0) (fx< s1 0))
+           (res/Err "otel: invalid lowercase hex in trace-id or span-id")
+           (otel-ctx-encode (make-otelctxparts t0 t1 t2 t3 s0 s1 flags remote)))))))
+
+  ;; Extract the 32-char lowercase hex trace-id from a valid 26-byte OtelCtx.
+  (def otel-ctx-trace-id-hex ((ctx str)) -> (res/Result str str)
+    (match (otel-ctx-decode ctx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* (((sb0 !strbuf) (strbuf-new 32))
+              ((sb1 !strbuf) (push-u32-hex sb0 (otelctxparts-tid0 p)))
+              ((sb2 !strbuf) (push-u32-hex sb1 (otelctxparts-tid1 p)))
+              ((sb3 !strbuf) (push-u32-hex sb2 (otelctxparts-tid2 p)))
+              ((sb4 !strbuf) (push-u32-hex sb3 (otelctxparts-tid3 p))))
+         (res/Ok (strbuf-to-str sb4))))))
+
+  ;; Extract the 16-char lowercase hex span-id from a valid 26-byte OtelCtx.
+  (def otel-ctx-span-id-hex ((ctx str)) -> (res/Result str str)
+    (match (otel-ctx-decode ctx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* (((sb0 !strbuf) (strbuf-new 16))
+              ((sb1 !strbuf) (push-u32-hex sb0 (otelctxparts-sid0 p)))
+              ((sb2 !strbuf) (push-u32-hex sb1 (otelctxparts-sid1 p))))
+         (res/Ok (strbuf-to-str sb2))))))
+
+  ;; Return the 8-bit trace-flags byte (0..255) of a valid 26-byte OtelCtx, or -1 if invalid.
+  (def otel-ctx-flags ((ctx str)) -> i64
+    (if (otel-ctx-valid-p ctx) (byte ctx 24) -1))
+
+  ;; Return t iff ctx is a valid 26-byte OtelCtx with the remote flag set.
+  (def otel-ctx-remote-p ((ctx str)) -> bool
+    (and (otel-ctx-valid-p ctx) (fx= (byte ctx 25) 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. W3C Trace Context Level 1 traceparent
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s[i..end) contains only lowercase hex digits and at least one non-zero digit.
+  (def- lower-hex-nonzero-p ((s str) (i i64) (end i64) (any-nz bool)) -> bool
+    (if (fx>= i end)
+      any-nz
+      (let ((v (otel-lower-hex-val (byte s i))))
+        (if (fx< v 0)
+          nil
+          (lower-hex-nonzero-p s (fx+ i 1) end (or any-nz (fx> v 0)))))))
+
+  ;; True iff every byte in s[i..end) is visible ASCII (0x21..0x7E), rejecting CTLs, CR/LF, NUL, and spaces.
+  (def- visible-ascii-range-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 33) (fx<= b 126))
+          (visible-ascii-range-p s (fx+ i 1) end)
+          nil))))
+
+  ;; True iff hdr[0..2) is a lowercase-hex traceparent version in 00..fe (rejecting ff).
+  (def- tp-version-ok-p ((hdr str)) -> bool
+    (let ((v0 (otel-lower-hex-val (byte hdr 0)))
+          (v1 (otel-lower-hex-val (byte hdr 1))))
+      (and (fx>= v0 0) (fx>= v1 0) (not (and (fx= v0 15) (fx= v1 15))))))
+
+  ;; True iff hdr length matches version: exactly 55 for "00"; 55 or >= 57 with '-' + visible ASCII for 01..fe.
+  (def- tp-length-ok-p ((hdr str) (ver str)) -> bool
+    (let ((n (len hdr)))
+      (if (equal ver "00")
+        (fx= n 55)
+        (or (fx= n 55)
+            (and (fx>= n 57) (fx= (byte hdr 55) 45) (visible-ascii-range-p hdr 56 n))))))
+
+  ;; Strictly parse a W3C Level 1 traceparent, preserving ALL 8 trace-flags bits across versions 00..fe.
+  (def otel-parse-traceparent ((hdr str)) -> (res/Result OtelTraceparent str)
+    (if (fx< (len hdr) 55)
+      (res/Err "otel: traceparent must be at least 55 bytes")
+      (let ((d0 (byte hdr 2))
+            (d1 (byte hdr 35))
+            (d2 (byte hdr 52))
+            (ver (sub hdr 0 2))
+            (f0 (otel-lower-hex-val (byte hdr 53)))
+            (f1 (otel-lower-hex-val (byte hdr 54))))
+        (cond
+          ((or (not (fx= d0 45)) (not (fx= d1 45)) (not (fx= d2 45)))
+           (res/Err "otel: traceparent missing '-' delimiters"))
+          ((not (tp-version-ok-p hdr))
+           (res/Err "otel: unsupported or invalid traceparent version"))
+          ((not (tp-length-ok-p hdr ver))
+           (res/Err "otel: traceparent length does not match its version"))
+          ((not (lower-hex-nonzero-p hdr 3 35 nil))
+           (res/Err "otel: invalid or all-zero trace-id"))
+          ((not (lower-hex-nonzero-p hdr 36 52 nil))
+           (res/Err "otel: invalid or all-zero parent-id"))
+          ((or (fx< f0 0) (fx< f1 0))
+           (res/Err "otel: invalid trace-flags hex"))
+          (t
+           (res/Ok (make-oteltraceparent ver (sub hdr 3 35) (sub hdr 36 52)
+                     (fxor (fxshl f0 4) f1))))))))
+
+  ;; Format an OtelTraceparent into canonical 55-byte lowercase W3C traceparent syntax.
+  (def otel-format-traceparent ((tp OtelTraceparent)) -> str
+    (cat (oteltraceparent-version tp) "-"
+         (oteltraceparent-trace-id tp) "-"
+         (oteltraceparent-parent-id tp) "-"
+         (otel-byte-to-hex2 (oteltraceparent-trace-flags tp))))
+
+  ;; Parse a W3C traceparent header directly into a 26-byte binary OtelCtx preserving all 8 trace-flags bits.
+  (def otel-traceparent-to-ctx ((hdr str) (remote bool)) -> (res/Result str str)
+    (match (otel-parse-traceparent hdr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tp)
+       (otel-ctx-from-hex
+         (oteltraceparent-trace-id tp)
+         (oteltraceparent-parent-id tp)
+         (oteltraceparent-trace-flags tp)
+         remote))))
+
+  ;; Format a valid 26-byte binary OtelCtx as a canonical version-00 W3C traceparent header.
+  (def otel-ctx-to-traceparent ((ctx str)) -> (res/Result str str)
+    (match (otel-ctx-decode ctx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* (((sb0 !strbuf) (strbuf-new 55))
+              ((sb1 !strbuf) (strbuf-push-str! sb0 "00-"))
+              ((sb2 !strbuf) (push-u32-hex sb1 (otelctxparts-tid0 p)))
+              ((sb3 !strbuf) (push-u32-hex sb2 (otelctxparts-tid1 p)))
+              ((sb4 !strbuf) (push-u32-hex sb3 (otelctxparts-tid2 p)))
+              ((sb5 !strbuf) (push-u32-hex sb4 (otelctxparts-tid3 p)))
+              ((sb6 !strbuf) (strbuf-push-byte! sb5 45))
+              ((sb7 !strbuf) (push-u32-hex sb6 (otelctxparts-sid0 p)))
+              ((sb8 !strbuf) (push-u32-hex sb7 (otelctxparts-sid1 p)))
+              ((sb9 !strbuf) (strbuf-push-byte! sb8 45))
+              (fl (otelctxparts-flags p))
+              ((sb10 !strbuf) (strbuf-push-byte! sb9 (hex-nibble-byte (fxshr fl 4))))
+              ((sb11 !strbuf) (strbuf-push-byte! sb10 (hex-nibble-byte (fxand fl 15)))))
+         (res/Ok (strbuf-to-str sb11))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Shared Header Hygiene & W3C tracestate (Section 3.3.1.4 Truncation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff every byte in s is valid HTTP header-field value text (HTAB 0x09 or 0x20..0x7E), rejecting CR/LF/NUL/CTL.
+  (def- header-no-ctl-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
+          (header-no-ctl-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Advance i past leading OWS (SP 0x20 or HTAB 0x09) within [i..end).
+  (def- skip-ows-left ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+      (skip-ows-left s (fx+ i 1) end)
+      i))
+
+  ;; Retreat end past trailing OWS (SP 0x20 or HTAB 0x09) within [start..end).
+  (def- skip-ows-right ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx> end start) (let ((b (byte s (fx- end 1)))) (or (fx= b 32) (fx= b 9))))
+      (skip-ows-right s start (fx- end 1))
+      end))
+
+  ;; Trim leading and trailing HTTP OWS (SP / HTAB) from s[a..b).
+  (def- trim-ows-slice ((s str) (a i64) (b i64)) -> str
+    (let* ((lo (skip-ows-left s a b))
+           (hi (skip-ows-right s lo b)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; True iff b may follow the first byte of a W3C tracestate key: lcalpha, DIGIT, '_', '-', '*', or '/'.
+  (def- ts-key-char-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95) (fx= b 45) (fx= b 42) (fx= b 47)))
+
+  ;; True iff s[i..n) consists solely of tracestate key characters.
+  (def- ts-key-chars-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((ts-key-char-p (byte s i)) (ts-key-chars-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff s[a..b) is a tracestate key component of 1..cap bytes starting with lcalpha (or DIGIT if digit-ok).
+  (def- ts-key-part-p ((s str) (a i64) (b i64) (cap i64) (digit-ok bool)) -> bool
+    (and (fx> b a) (fx<= (fx- b a) cap)
+         (let ((c (byte s a)))
+           (or (and (fx>= c 97) (fx<= c 122)) (and digit-ok (fx>= c 48) (fx<= c 57))))
+         (ts-key-chars-p s a b)))
+
+  ;; True iff k is a valid W3C Trace Context Level 1 tracestate simple or multi-tenant key.
+  (def otel-tracestate-key-p ((k str)) -> bool
+    (let* ((n (len k))
+           (at0 (bytes-find-byte k 0 64)))
+      (if (fx< at0 0)
+        (ts-key-part-p k 0 n 256 nil)
+        (and (ts-key-part-p k 0 at0 241 t) (ts-key-part-p k (fx+ at0 1) n 14 nil)))))
+
+  ;; True iff s[i..n) holds only valid tracestate value bytes (0x20..0x7E excluding ',' and '=').
+  (def- ts-val-chars-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (and (fx>= b 32) (fx<= b 126) (not (fx= b 44)) (not (fx= b 61))))
+       (ts-val-chars-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff v is a valid W3C tracestate value (1..256 value chars not ending in a space).
+  (def otel-tracestate-val-p ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx> n 0) (fx<= n 256) (not (fx= (byte v (fx- n 1)) 32)) (ts-val-chars-p v 0 n))))
+
+  ;; Parse tracestate members in s[pos..n), rejecting invalid grammar and duplicate keys in O(n) via seen map.
+  (def- parse-ts-loop ((s str) (pos i64) (n i64) (max-m i64) (cnt i64) (seen (map str bool))
+                       (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (if (fx>= pos n)
+      (res/Ok (reverse acc))
+      (let* ((c0 (bytes-find-byte s pos 44))
+             (end (if (fx< c0 0) n c0))
+             (item (trim-ows-slice s pos end))
+             (next-pos (if (fx< c0 0) n (fx+ c0 1))))
+        (if (fx= (len item) 0)
+          (parse-ts-loop s next-pos n max-m cnt seen acc)
+          (let* ((eq0 (bytes-find-byte item 0 61))
+                 (k (if (fx> eq0 0) (sub item 0 eq0) ""))
+                 (v (if (fx> eq0 0) (sub item (fx+ eq0 1) (len item)) "")))
+            (cond
+              ((fx<= eq0 0) (res/Err "otel: tracestate member missing '='"))
+              ((fx>= cnt max-m) (res/Err "otel: tracestate exceeds member parse cap"))
+              ((not (otel-tracestate-key-p k)) (res/Err "otel: invalid tracestate key"))
+              ((not (otel-tracestate-val-p v)) (res/Err "otel: invalid tracestate value"))
+              ((has seen k) (res/Err "otel: duplicate tracestate key"))
+              (t (parse-ts-loop s next-pos n max-m (fx+ cnt 1) (put seen k t) (cons (cons k v) acc)))))))))
+
+  ;; True iff s strictly satisfies W3C tracestate limits (1..512 B, 1..32 valid unique members, no CTLs).
+  (def otel-tracestate-valid-strict-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (or (fx<= n 0) (fx> n 512) (not (header-no-ctl-p s 0 n)))
+        nil
+        (match (parse-ts-loop s 0 n 32 0 (map) nil)
+          ((res/Ok xs) (not (null xs)))
+          ((res/Err _) nil)))))
+
+  ;; Parse a W3C tracestate header (up to 8192 B / 128 raw members) failing closed on CTLs, syntax, or duplicate keys.
+  (def otel-parse-tracestate ((s str)) -> (res/Result (list (pair str str)) str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok nil))
+        ((fx> n 8192) (res/Err "otel: tracestate input exceeds 8192-byte cap"))
+        ((not (header-no-ctl-p s 0 n)) (res/Err "otel: invalid control byte in tracestate"))
+        (t (parse-ts-loop s 0 n 128 0 (map) nil)))))
+
+  ;; Compute combined formatted byte length of tracestate member list xs ("k=v" joined by ",").
+  (def- ts-formatted-len ((xs (list (pair str str))) (acc i64) (first bool)) -> i64
+    (if (null xs)
+      acc
+      (let* ((e (car xs))
+             (mlen (fx+ (len (car e)) (fx+ 1 (len (cdr e)))))
+             (sep (if first 0 1)))
+        (ts-formatted-len (cdr xs) (fx+ acc (fx+ sep mlen)) nil))))
+
+  ;; W3C Section 3.3.1.4 step 1: filter out members whose individual "k=v" length exceeds 128 bytes.
+  (def- ts-drop-over-128 ((xs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null xs)
+      (reverse acc)
+      (let* ((e (car xs))
+             (mlen (fx+ (len (car e)) (fx+ 1 (len (cdr e))))))
+        (ts-drop-over-128 (cdr xs) (if (fx> mlen 128) acc (cons e acc))))))
+
+  ;; W3C Section 3.3.1.4 step 2: keep the leftmost prefix fitting within <= 32 members and <= 512 bytes.
+  (def- ts-keep-prefix ((xs (list (pair str str))) (cnt i64) (used i64) (acc (list (pair str str))))
+    -> (list (pair str str))
+    (if (or (null xs) (fx>= cnt 32))
+      (reverse acc)
+      (let* ((e (car xs))
+             (mlen (fx+ (len (car e)) (fx+ 1 (len (cdr e)))))
+             (next-used (fx+ used (if (fx= cnt 0) mlen (fx+ 1 mlen)))))
+        (if (fx> next-used 512)
+          (reverse acc)
+          (ts-keep-prefix (cdr xs) (fx+ cnt 1) next-used (cons e acc))))))
+
+  ;; Render validated tracestate entries into a canonical comma-separated string.
+  (def- format-ts-loop ((xs (list (pair str str))) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((e (car xs))
+             ((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car e)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 61))
+             ((s4 !strbuf) (strbuf-push-str! s3 (cdr e))))
+        (format-ts-loop (cdr xs) nil s4))))
+
+  ;; Validate and propagate tracestate, applying W3C Section 3.3.1.4 truncation when > 512 B or > 32 members.
+  (def otel-propagate-tracestate ((s str)) -> (res/Result str str)
+    (match (otel-parse-tracestate s)
+      ((res/Err e) (res/Err e))
+      ((res/Ok xs)
+       (if (null xs)
+         (res/Ok "")
+         (let* ((total (ts-formatted-len xs 0 t))
+                (step1 (if (fx> total 512) (ts-drop-over-128 xs nil) xs))
+                (kept (ts-keep-prefix step1 0 0 nil)))
+           (res/Ok (format-ts-loop kept t (strbuf-new 64))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. W3C Baggage (<= 64 members, <= 8192 B, Fail-Closed Validation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff byte b is an RFC 7230 HTTP token character (tchar) for W3C Baggage keys.
+  (def- tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42)
+        (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; True iff s[i..n) consists solely of RFC 7230 tchar bytes.
+  (def- tchars-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((tchar-p (byte s i)) (tchars-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff k is a valid non-empty W3C Baggage key (1..256 tchar bytes).
+  (def- bag-key-p ((k str)) -> bool
+    (let ((n (len k)))
+      (and (fx> n 0) (fx<= n 256) (tchars-p k 0 n))))
+
+  ;; True iff byte b is a valid W3C baggage-octet (0x21, 0x23..0x2B, 0x2D..0x3A, 0x3C..0x5B, 0x5D..0x7E).
+  (def- bag-octet-p ((b i64)) -> bool
+    (and (fx>= b 33) (fx<= b 126)
+         (not (fx= b 34)) (not (fx= b 44)) (not (fx= b 59)) (not (fx= b 92))))
+
+  ;; True iff s[i..n) contains only valid W3C baggage-octet bytes.
+  (def- bag-octets-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((bag-octet-p (byte s i)) (bag-octets-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validate optional semicolon-separated baggage properties in s[pos..n).
+  (def- bag-props-ok-p ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      t
+      (let* ((sc (bytes-find-byte s pos 59))
+             (end (if (fx< sc 0) n sc))
+             (prop (trim-ows-slice s pos end))
+             (next-pos (if (fx< sc 0) n (fx+ sc 1))))
+        (if (fx= (len prop) 0)
+          nil
+          (let ((eq0 (bytes-find-byte prop 0 61)))
+            (if (fx< eq0 0)
+              (and (bag-key-p prop) (bag-props-ok-p s next-pos n))
+              (let ((pk (trim-ows-slice prop 0 eq0))
+                    (pv (trim-ows-slice prop (fx+ eq0 1) (len prop))))
+                (and (bag-key-p pk) (bag-octets-p pv 0 (len pv))
+                     (bag-props-ok-p s next-pos n)))))))))
+
+  ;; True iff raw value+properties string v satisfies W3C Baggage value and property grammar.
+  (def- bag-val-p ((v str)) -> bool
+    (let* ((n (len v))
+           (sc (bytes-find-byte v 0 59)))
+      (if (fx< sc 0)
+        (bag-octets-p v 0 n)
+        (let ((val-part (trim-ows-slice v 0 sc)))
+          (and (bag-octets-p val-part 0 (len val-part))
+               (bag-props-ok-p v (fx+ sc 1) n))))))
+
+  ;; Parse comma-separated W3C Baggage members in s[pos..n), rejecting > 64 members or duplicate keys.
+  (def- parse-bag-loop ((s str) (pos i64) (n i64) (cnt i64) (seen (map str bool))
+                        (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (if (fx>= pos n)
+      (res/Ok (reverse acc))
+      (let* ((c0 (bytes-find-byte s pos 44))
+             (end (if (fx< c0 0) n c0))
+             (item (trim-ows-slice s pos end))
+             (next-pos (if (fx< c0 0) n (fx+ c0 1))))
+        (if (fx= (len item) 0)
+          (res/Err "otel: empty baggage member")
+          (let ((eq0 (bytes-find-byte item 0 61)))
+            (if (fx<= eq0 0)
+              (res/Err "otel: baggage member missing '='")
+              (let ((k (trim-ows-slice item 0 eq0))
+                    (v (trim-ows-slice item (fx+ eq0 1) (len item))))
+                (cond
+                  ((fx>= cnt 64) (res/Err "otel: baggage exceeds 64 members"))
+                  ((not (bag-key-p k)) (res/Err "otel: invalid baggage key"))
+                  ((not (bag-val-p v)) (res/Err "otel: invalid baggage value"))
+                  ((has seen k) (res/Err "otel: duplicate baggage key"))
+                  (t (parse-bag-loop s next-pos n (fx+ cnt 1) (put seen k t) (cons (cons k v) acc)))))))))))
+
+  ;; Strictly parse a W3C Baggage header (<= 8192 B, <= 64 unique members, zero CR/LF/NUL/CTL).
+  (def otel-parse-baggage ((s str)) -> (res/Result (list (pair str str)) str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Ok nil))
+        ((fx> n 8192) (res/Err "otel: baggage exceeds 8192 bytes"))
+        ((not (header-no-ctl-p s 0 n)) (res/Err "otel: invalid control byte in baggage"))
+        (t (parse-bag-loop s 0 n 0 (map) nil)))))
+
+  ;; True iff s is a valid W3C Baggage header (empty or <= 64 unique members and <= 8192 bytes).
+  (def otel-baggage-valid-p ((s str)) -> bool
+    (match (otel-parse-baggage s)
+      ((res/Ok _) t)
+      ((res/Err _) nil)))
+
+  ;; Format validated W3C Baggage entries into canonical comma-separated form within 64 members / 8192 B.
+  (def- format-bag-loop ((xs (list (pair str str))) (cnt i64) (seen (map str bool)) (sb !strbuf))
+    -> (res/Result str str)
+    (if (null xs)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((e (car xs))
+             (k (car e))
+             (v (cdr e)))
+        (cond
+          ((fx>= cnt 64) (res/Err "otel: baggage exceeds 64 members"))
+          ((not (bag-key-p k)) (res/Err "otel: invalid baggage key"))
+          ((not (bag-val-p v)) (res/Err "otel: invalid baggage value"))
+          ((has seen k) (res/Err "otel: duplicate baggage key"))
+          (t
+           (let* ((add-len (fx+ (if (fx= cnt 0) 0 1) (fx+ (len k) (fx+ 1 (len v)))))
+                  (next-len (fx+ (strbuf-len sb) add-len)))
+             (if (fx> next-len 8192)
+               (res/Err "otel: baggage exceeds 8192 bytes")
+               (let* (((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
+                      ((s2 !strbuf) (strbuf-push-str! s1 k))
+                      ((s3 !strbuf) (strbuf-push-byte! s2 61))
+                      ((s4 !strbuf) (strbuf-push-str! s3 v)))
+                 (format-bag-loop (cdr xs) (fx+ cnt 1) (put seen k t) s4)))))))))
+
+  ;; Format a list of (key . value) pairs into a validated W3C Baggage header string.
+  (def otel-format-baggage ((entries (list (pair str str)))) -> (res/Result str str)
+    (format-bag-loop entries 0 (map) (strbuf-new 64)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Canonical Propagation Bundle (traceparent + tracestate + baggage)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse and normalize (traceparent, tracestate, baggage); empty traceparent drops tracestate to "".
+  (def otel-bundle-parse ((tp-hdr str) (ts-hdr str) (bag-hdr str) (remote bool)) -> (res/Result OtelPropBundle str)
+    (match (otel-parse-baggage bag-hdr)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bag-entries)
+       (match (otel-format-baggage bag-entries)
+         ((res/Err e) (res/Err e))
+         ((res/Ok norm-bag)
+          (if (fx= (len tp-hdr) 0)
+            (res/Ok (make-otelpropbundle "" "" norm-bag))
+            (match (otel-traceparent-to-ctx tp-hdr remote)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ctx)
+               (match (otel-propagate-tracestate ts-hdr)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok norm-ts)
+                  (res/Ok (make-otelpropbundle ctx norm-ts norm-bag))))))))))))
+
+  ;; Format a normalized OtelPropBundle back into (traceparent . (tracestate . baggage)).
+  (def otel-bundle-format ((b OtelPropBundle)) -> (res/Result (pair str (pair str str)) str)
+    (let ((ctx (otelpropbundle-ctx b))
+          (ts (otelpropbundle-tracestate b))
+          (bag (otelpropbundle-baggage b)))
+      (if (fx= (len ctx) 0)
+        (res/Ok (cons "" (cons "" bag)))
+        (match (otel-ctx-to-traceparent ctx)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tp) (res/Ok (cons tp (cons ts bag)))))))))

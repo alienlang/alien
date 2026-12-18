@@ -1,0 +1,571 @@
+;;; tests/otel/otel_core_test.aln -- Pure (--caps none --strict-types) unit test suite for lib/otel/* core
+;;; Covers otel.{context,sampler,proto_wire,proto_json,metrics,core} and web.otel consolidation parity.
+;;; Run on x86-64 (-O1 and -O2) and compile-check on wasm32-unknown-unknown.
+
+(import result :as res)
+(import sjson :as j)
+(import json_scan :as scan)
+(import protobuf_wire :as pwire)
+(import otel.context :as ctx)
+(import otel.sampler :as smp)
+(import otel.proto_wire :as pw)
+(import otel.proto_json :as pj)
+(import otel.metrics :as met)
+(import otel.core :as core)
+(import web.otel :as wotel)
+
+;; Fail loudly with label when ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; True iff a Result is Ok.
+(def- (is-ok a b) ((r (res/Result a b))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; True iff a Result is Err with exact message msg.
+(def- (is-err-msg a) ((r (res/Result a str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) ((res/Ok _) nil)))
+
+;; Repeat string s n times into sb.
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Build n comma-separated tracestate members "k<i>=<val>".
+(def- mk-ts ((i i64) (n i64) (val str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "k" (str i) "=" val))))
+      (mk-ts (fx+ i 1) n val s2))))
+
+;; Build n comma-separated baggage members "b<i>=v".
+(def- mk-bag ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "b" (str i) "=v"))))
+      (mk-bag (fx+ i 1) n s2))))
+
+;; ---------------------------------------------------------------------------
+;; 1. otel.context Tests (W3C traceparent, tracestate, baggage, 26 B OtelCtx)
+;; ---------------------------------------------------------------------------
+
+;; Verify W3C traceparent parsing preserves all 8 trace-flags bits across 00..fe and rejects malformed inputs.
+(def- test-context-traceparent () -> bool
+  (let* ((tid "4bf92f3577b34da6a3ce929d0e0e4736")
+         (sid "00f067aa0ba902b7")
+         (tp00 (cat "00-" tid "-" sid "-85"))
+         (tp01 (cat "01-" tid "-" sid "-fe-future"))
+         (tpfe (cat "fe-" tid "-" sid "-ff")))
+    (and
+      (chk "ctx-tp-v00-8bit-flags"
+        (match (ctx/otel-parse-traceparent tp00)
+          ((res/Ok tp)
+           (and (equal (ctx/oteltraceparent-version tp) "00")
+                (equal (ctx/oteltraceparent-trace-id tp) tid)
+                (equal (ctx/oteltraceparent-parent-id tp) sid)
+                (fx= (ctx/oteltraceparent-trace-flags tp) 133)
+                (equal (ctx/otel-format-traceparent tp) tp00)))
+          (_ nil)))
+      (chk "ctx-tp-v01-preserves-all-8-flags"
+        (match (ctx/otel-parse-traceparent tp01)
+          ((res/Ok tp) (fx= (ctx/oteltraceparent-trace-flags tp) 254))
+          (_ nil)))
+      (chk "ctx-tp-vfe-preserves-ff-flags"
+        (match (ctx/otel-parse-traceparent tpfe)
+          ((res/Ok tp) (fx= (ctx/oteltraceparent-trace-flags tp) 255))
+          (_ nil)))
+      (chk "ctx-tp-reject-ff-version" (not (is-ok (ctx/otel-parse-traceparent (cat "ff-" tid "-" sid "-01")))))
+      (chk "ctx-tp-reject-zero-tid" (not (is-ok (ctx/otel-parse-traceparent (cat "00-00000000000000000000000000000000-" sid "-01")))))
+      (chk "ctx-tp-reject-zero-sid" (not (is-ok (ctx/otel-parse-traceparent (cat "00-" tid "-0000000000000000-01")))))
+      (chk "ctx-tp-reject-uppercase" (not (is-ok (ctx/otel-parse-traceparent (cat "00-4BF92F3577B34DA6A3CE929D0E0E4736-" sid "-01")))))
+      (chk "ctx-tp-reject-v00-extra" (not (is-ok (ctx/otel-parse-traceparent (cat tp00 "-x")))))
+      (chk "ctx-tp-reject-ctl-tail" (not (is-ok (ctx/otel-parse-traceparent (cat "01-" tid "-" sid "-01-a\r\nb")))))
+      (chk "ctx-26b-roundtrip-high-limbs"
+        (match (ctx/otel-ctx-from-hex "deadbeefcafebabe01234567ffffffff" "fedcba9876543210" 171 t)
+          ((res/Ok c)
+           (and (fx= (len c) 26)
+                (ctx/otel-ctx-valid-p c)
+                (fx= (ctx/otel-ctx-flags c) 171)
+                (ctx/otel-ctx-remote-p c)
+                (match (ctx/otel-ctx-trace-id-hex c)
+                  ((res/Ok th) (equal th "deadbeefcafebabe01234567ffffffff")) (_ nil))
+                (match (ctx/otel-ctx-span-id-hex c)
+                  ((res/Ok sh) (equal sh "fedcba9876543210")) (_ nil))
+                (match (ctx/otel-ctx-to-traceparent c)
+                  ((res/Ok tp) (equal tp "00-deadbeefcafebabe01234567ffffffff-fedcba9876543210-ab"))
+                  (_ nil))))
+          (_ nil)))
+      (chk "ctx-26b-reject-bad-remote"
+        (not (ctx/otel-ctx-valid-p (cat (rep-str (bytes-byte 1) 24 (strbuf-new 24)) (bytes-byte 1) (bytes-byte 2))))))))
+
+;; Verify W3C tracestate (including Section 3.3.1.4 truncation) and W3C Baggage validation & bundles.
+(def- test-context-ts-baggage () -> bool
+  (let* ((long-val (rep-str "x" 140 (strbuf-new 144)))
+         (oversized-ts (cat "big=" long-val "," (mk-ts 0 30 "short123456789" (strbuf-new 512))))
+         (ts-35 (mk-ts 0 35 "v" (strbuf-new 256)))
+         (bag-64 (mk-bag 0 64 (strbuf-new 512)))
+         (bag-65 (mk-bag 0 65 (strbuf-new 512)))
+         (bag-8193 (cat "k=" (rep-str "a" 8191 (strbuf-new 8200)))))
+    (and
+      (chk "ts-propagate-trunc-over-128-and-512"
+        (match (ctx/otel-propagate-tracestate oversized-ts)
+          ((res/Ok out)
+           (and (fx<= (len out) 512)
+                (fx< (string-find out "big=" 0) 0)
+                (ctx/otel-tracestate-valid-strict-p out)))
+          (_ nil)))
+      (chk "ts-propagate-trunc-over-32-members"
+        (match (ctx/otel-propagate-tracestate ts-35)
+          ((res/Ok out)
+           (and (ctx/otel-tracestate-valid-strict-p out)
+                (fx>= (string-find out "k0=v" 0) 0)
+                (fx>= (string-find out "k31=v" 0) 0)
+                (fx< (string-find out "k32=v" 0) 0)))
+          (_ nil)))
+      (chk "ts-reject-dup-key" (not (is-ok (ctx/otel-propagate-tracestate "a=1,b=2,a=3"))))
+      (chk "ts-reject-crlf" (not (is-ok (ctx/otel-propagate-tracestate "a=1\r\nb=2"))))
+      (chk "ts-reject-nul" (not (is-ok (ctx/otel-propagate-tracestate (cat "a=1" (bytes-byte 0))))))
+      (chk "bag-valid-with-props"
+        (match (ctx/otel-parse-baggage "userId=alice;tier=gold, req=42")
+          ((res/Ok xs)
+           (and (fx= (len xs) 2)
+                (match (ctx/otel-format-baggage xs)
+                  ((res/Ok s) (equal s "userId=alice;tier=gold,req=42")) (_ nil))))
+          (_ nil)))
+      (chk "bag-64-ok" (ctx/otel-baggage-valid-p bag-64))
+      (chk "bag-65-reject" (not (ctx/otel-baggage-valid-p bag-65)))
+      (chk "bag-8193-reject" (not (ctx/otel-baggage-valid-p bag-8193)))
+      (chk "bag-dup-key-reject" (not (ctx/otel-baggage-valid-p "k=1,k=2")))
+      (chk "bag-ctl-reject" (not (ctx/otel-baggage-valid-p "k=1\nb=2")))
+      (chk "bundle-roundtrip"
+        (let ((tp "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-81"))
+          (match (ctx/otel-bundle-parse tp "rojo=1,congo=2" "env=prod" t)
+            ((res/Ok b)
+             (match (ctx/otel-bundle-format b)
+               ((res/Ok out)
+                (and (equal (car out) tp)
+                     (equal (car (cdr out)) "rojo=1,congo=2")
+                     (equal (cdr (cdr out)) "env=prod")))
+               (_ nil)))
+            (_ nil))))
+      (chk "bundle-empty-tp-drops-ts-keeps-bag"
+        (match (ctx/otel-bundle-parse "" "rojo=1" "env=prod" nil)
+          ((res/Ok b)
+           (and (equal (ctx/otelpropbundle-ctx b) "")
+                (equal (ctx/otelpropbundle-tracestate b) "")
+                (equal (ctx/otelpropbundle-baggage b) "env=prod")))
+          (_ nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. otel.sampler Tests (endpoints, single-word packing, 5-arm ParentBased, TailPolicy)
+;; ---------------------------------------------------------------------------
+
+;; Verify sampler thresholds, boundary endpoints, invalid inputs, 5-arm ParentBased, and TailBuffer caps.
+(def- test-sampler () -> bool
+  (let* ((t0 (smp/otel-ratio-threshold-u50 0))
+         (t1 (smp/otel-ratio-threshold-u50 1))
+         (t50 (smp/otel-ratio-threshold-u50 500000))
+         (t999 (smp/otel-ratio-threshold-u50 999999))
+         (t1m (smp/otel-ratio-threshold-u50 1000000)))
+    (and
+      (chk "smp-thr-0" (fx= t0 0))
+      (chk "smp-thr-1" (fx= t1 1125899906))
+      (chk "smp-thr-500k" (fx= t50 562949953421312))
+      (chk "smp-thr-999999" (fx= t999 1125898780942717))
+      (chk "smp-thr-1m" (fx= t1m 1125899906842624))
+      (chk "smp-ratio-0-drops-zero" (fx= (smp/otel-sampler-eval-ratio t0 0 0) 0))
+      (chk "smp-ratio-1-exact-boundary"
+        (and (fx= (smp/otel-sampler-eval-ratio t1 0 1125899905) 2)
+             (fx= (smp/otel-sampler-eval-ratio t1 0 1125899906) 0)))
+      (chk "smp-ratio-999999-drops-max50" (fx= (smp/otel-sampler-eval-ratio t999 262143 4294967295) 0))
+      (chk "smp-ratio-1m-samples-max50" (fx= (smp/otel-sampler-eval-ratio t1m 262143 4294967295) 2))
+      (chk "smp-reject-bad-ppm-neg" (not (is-ok (smp/otel-sampler-pack-word 2 -1))))
+      (chk "smp-reject-bad-ppm-high" (not (is-ok (smp/otel-sampler-pack-word 2 1000001))))
+      (chk "smp-reject-reserved-bits" (not (is-ok (smp/otel-sampler-pack-word 8192 500000))))
+      (chk "smp-reject-bad-kind" (not (is-ok (smp/otel-sampler-pack-word 5 0))))
+      (chk "smp-reject-bad-pb-arm" (not (is-ok (smp/otel-sampler-pack-word (fxor 3 (fxshl 3 5)) 0))))
+      (chk "smp-pack-unpack-roundtrip"
+        (match (smp/otel-sampler-parent-based-word 2 500000 2 0 1 0)
+          ((res/Ok w)
+           (and (fx= (smp/otel-sampler-word-threshold w) 562949953421312)
+                (let* ((mb (smp/otel-sampler-word-mode-bits w))
+                       (o-root-lo (smp/otel-sampler-eval w nil nil 0 0 0))
+                       (o-root-hi (smp/otel-sampler-eval w nil nil 0 262143 4294967295))
+                       (o-rs (smp/otel-sampler-eval w t t 171 0 0))
+                       (o-ru (smp/otel-sampler-eval w t t 170 0 0))
+                       (o-ls (smp/otel-sampler-eval w t nil 133 0 0))
+                       (o-lu (smp/otel-sampler-eval w t nil 132 0 0)))
+                  (and (fx= (fxand mb 7) 3)
+                       (fx= (smp/sampleoutcome-decision o-root-lo) 2)
+                       (fx= (smp/sampleoutcome-decision o-root-hi) 0)
+                       (fx= (smp/sampleoutcome-decision o-rs) 2)
+                       (fx= (smp/sampleoutcome-trace-flags o-rs) 171)
+                       (fx= (smp/sampleoutcome-decision o-ru) 0)
+                       (fx= (smp/sampleoutcome-trace-flags o-ru) 170)
+                       (fx= (smp/sampleoutcome-decision o-ls) 1)
+                       (fx= (smp/sampleoutcome-trace-flags o-ls) 132)
+                       (fx= (smp/sampleoutcome-decision o-lu) 0)
+                       (fx= (smp/sampleoutcome-trace-flags o-lu) 132)))))
+          (_ nil)))
+      (chk "smp-tail-policy-bounds"
+        (and (not (is-ok (smp/otel-tail-policy-new 4097 10 1024 4096 0 t t)))
+             (not (is-ok (smp/otel-tail-policy-new 10 257 1024 4096 0 t t)))
+             (not (is-ok (smp/otel-tail-policy-new 10 10 65537 131072 0 t t)))
+             (not (is-ok (smp/otel-tail-policy-new 10 10 1024 33554433 0 t t)))
+             (match (smp/otel-tail-policy-new 2 2 100 150 5000 t nil)
+               ((res/Ok pol)
+                (let* ((b0 (smp/otel-tail-buffer-new pol))
+                       (r1 (smp/otel-tail-buffer-admit b0 "t1" 60 1000 nil nil))
+                       (r2 (smp/otel-tail-buffer-admit (car r1) "t1" 30 6000 nil nil))
+                       ;; 3rd span on t1 exceeds max_spans_per_trace=2
+                       (r3 (smp/otel-tail-buffer-admit (car r2) "t1" 5 100 nil nil))
+                       ;; t2 fits (total 90+50=140 <= 150)
+                       (r4 (smp/otel-tail-buffer-admit (car r3) "t2" 50 200 t nil))
+                       ;; t3 exceeds max_buffered_traces=2
+                       (r5 (smp/otel-tail-buffer-admit (car r4) "t3" 10 100 nil nil))
+                       (ev1 (smp/otel-tail-buffer-evict (car r5) "t1"))
+                       (ev2 (smp/otel-tail-buffer-evict (car ev1) "t2")))
+                  (and (cdr r1) (cdr r2) (not (cdr r3)) (cdr r4) (not (cdr r5))
+                       (cdr ev1) (cdr ev2)
+                       (fx= (smp/tailbuffer-total-bytes (car ev2)) 0)
+                       (fx= (smp/tailbuffer-dropped-traces (car ev2)) 1)
+                       (fx= (smp/tailbuffer-dropped-spans (car ev2)) 2))))
+               (_ nil)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. otel.proto_wire Tests (Independent Positive & Malformed OTEL_RAW_V1 + OTLP PB)
+;; ---------------------------------------------------------------------------
+
+;; Build a raw 80-byte OTEL_RAW_V1 header + payload directly from bytes (independent of otel-raw-v1-encode).
+(def- raw-hdr ((magic str) (flags i64) (tid str) (sid str) (pid str) (evcnt i64)
+               (rsv i64) (nm str) (inl str) (dyn str)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 256))
+         ((sb1 !strbuf) (pwire/put-u32 (strbuf-push-str! sb0 magic) flags))
+         ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb1 tid) sid) pid))
+         ;; start_unix_ns = 1000, end_unix_ns = 2000 (u64-le)
+         ((sb3 !strbuf) (pwire/put-u32 (pwire/put-u32 sb2 1000) 0))
+         ((sb4 !strbuf) (pwire/put-u32 (pwire/put-u32 sb3 2000) 0))
+         ;; dropped_attrs=1, dropped_events=2, dropped_links=3, event_cnt=evcnt
+         ((sb5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! sb4 1) 2) 3) evcnt))
+         ((sb6 !strbuf) (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 sb5 (len nm)) (len inl)) (len dyn)) rsv))
+         ((sb7 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb6 nm) inl) dyn)))
+    (strbuf-to-str sb7)))
+
+;; Wrap payload in a raw OTEL_RAW_V1 TLV (tag: u8, len: u32-le, payload).
+(def- raw-tlv ((tag i64) (body str)) -> str
+  (strbuf-to-str (strbuf-push-str! (pwire/put-u32 (strbuf-push-byte! (strbuf-new (fx+ 5 (len body))) tag) (len body)) body)))
+
+;; Construct a raw bare attribute with string value (key_len u16-le, key, 0x04, vlen u32-le, val).
+(def- raw-bare-str-attr ((k str) (v str)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 32))
+         ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u16! s0 (len k)) k))
+         ((s2 !strbuf) (strbuf-push-str! (pwire/put-u32 (strbuf-push-byte! s1 4) (len v)) v)))
+    (strbuf-to-str s2)))
+
+;; Construct a depth-d nested 1-element array value payload (depth=9 exceeds MAX_DEPTH=8).
+(def- raw-nested-arr ((d i64)) -> str
+  (if (fx<= d 0)
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 2) 1))
+    (let ((inner (raw-nested-arr (fx- d 1))))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-push-byte! (strbuf-new (fx+ 3 (len inner))) 6) 1) inner)))))
+
+;; Construct a 256-element bool array value (1 array node + 256 leaf nodes = 257 > MAX_NODES=256).
+(def- raw-256-arr ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256)
+    (strbuf-to-str sb)
+    (raw-256-arr (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb 2) 1))))
+
+;; Verify independent positive & malformed OTEL_RAW_V1 raw-ABI vectors.
+(def- test-raw-v1-vectors () -> bool
+  (let* ((tid (rep-str (bytes-byte 17) 16 (strbuf-new 16)))
+         (ztid (rep-str (bytes-byte 0) 16 (strbuf-new 16)))
+         (sid (rep-str (bytes-byte 34) 8 (strbuf-new 8)))
+         (zsid (rep-str (bytes-byte 0) 8 (strbuf-new 8)))
+         (inl1 (raw-tlv 4 (raw-bare-str-attr "http.method" "GET")))
+         (ev-body (strbuf-to-str
+                    (let* (((s0 !strbuf) (strbuf-new 64))
+                           ((s1 !strbuf) (pwire/put-u32 (pwire/put-u32 s0 1500) 0))
+                           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u16! s1 4) "ping"))
+                           ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 1)))
+                      (strbuf-push-str! s3 (raw-bare-str-attr "ev.k" "ev.v")))))
+         (lk-body (strbuf-to-str
+                    (let* (((s0 !strbuf) (strbuf-new 64))
+                           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! s0 tid) sid))
+                           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 1) 1))
+                           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-u16! s2 6) "rojo=1"))
+                           ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s3 0) 1)))
+                      (strbuf-push-str! s4 (raw-bare-str-attr "lk.k" "lk.v")))))
+         (dyn-ok (cat (raw-tlv 2 "ok-msg") (raw-tlv 3 "congo=2") (raw-tlv 5 ev-body) (raw-tlv 6 lk-body)))
+         ;; flags: trace_flags=0x81 | HAS_IS_REMOTE(0x100) | IS_REMOTE(0x200) | kind=2(SERVER)<<16 | status=1(OK)<<19 | icnt=1<<24
+         (fl-ok (fxor 129 (fxor 256 (fxor 512 (fxor (fxshl 2 16) (fxor (fxshl 1 19) (fxshl 1 24)))))))
+         (good-root (raw-hdr "OTR1" fl-ok tid sid zsid 1 0 "GET /items" inl1 dyn-ok))
+         ;; Malformed vectors
+         (bad-zero-tid (raw-hdr "OTR1" fl-ok ztid sid zsid 1 0 "x" inl1 dyn-ok))
+         (bad-zero-sid (raw-hdr "OTR1" fl-ok tid zsid zsid 1 0 "x" inl1 dyn-ok))
+         (bad-rsv-flag (raw-hdr "OTR1" (fxor fl-ok (fxshl 1 10)) tid sid zsid 1 0 "x" inl1 dyn-ok))
+         (bad-rsv-hdr (raw-hdr "OTR1" fl-ok tid sid zsid 1 1 "x" inl1 dyn-ok))
+         (bad-rem-no-has (raw-hdr "OTR1" (fxor 1 512) tid sid zsid 0 0 "x" "" ""))
+         (bad-kind-6 (raw-hdr "OTR1" (fxshl 6 16) tid sid zsid 0 0 "x" "" ""))
+         (bad-status-3 (raw-hdr "OTR1" (fxshl 3 19) tid sid zsid 0 0 "x" "" ""))
+         (bad-icnt-5 (raw-hdr "OTR1" (fxshl 5 24) tid sid zsid 0 0 "x" "" ""))
+         (bad-icnt-mismatch (raw-hdr "OTR1" (fxor fl-ok (fxshl 2 24)) tid sid zsid 1 0 "x" inl1 dyn-ok))
+         (bad-inl-non04 (raw-hdr "OTR1" (fxshl 1 24) tid sid zsid 0 0 "x" (raw-tlv 2 "nope") ""))
+         (bad-dup-smsg (raw-hdr "OTR1" 1 tid sid zsid 0 0 "x" "" (cat (raw-tlv 2 "a") (raw-tlv 2 "b"))))
+         (bad-dup-ts (raw-hdr "OTR1" 1 tid sid zsid 0 0 "x" "" (cat (raw-tlv 3 "a=1") (raw-tlv 3 "b=2"))))
+         (bad-ev-mismatch (raw-hdr "OTR1" fl-ok tid sid zsid 2 0 "x" inl1 dyn-ok))
+         (bad-lk-zero-tid
+           (raw-hdr "OTR1" 1 tid sid zsid 0 0 "x" ""
+             (raw-tlv 6 (strbuf-to-str
+                          (let* (((s0 !strbuf) (strbuf-new 40))
+                                 ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! s0 ztid) sid)))
+                            (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! s1 0) 0) 0) 0) 0))))))
+         (bad-depth-9
+           (raw-hdr "OTR1" 1 tid sid zsid 0 0 "x" ""
+             (raw-tlv 4 (cat (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-new 4) 1) "d"))
+                             (raw-nested-arr 9)))))
+         (bad-nodes-257
+           (raw-hdr "OTR1" 1 tid sid zsid 0 0 "x" ""
+             (raw-tlv 4 (cat (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-new 4) 1) "n"))
+                             (raw-256-arr 0 (strbuf-push-u16! (strbuf-push-byte! (strbuf-new 520) 6) 256))))))
+         (bad-val-4097
+           (raw-hdr "OTR1" 1 tid sid zsid 0 0 "x" ""
+             (raw-tlv 4 (raw-bare-str-attr "big" (rep-str "a" 4093 (strbuf-new 4100)))))))
+    (and
+      (chk "raw-v1-pos-root-decode"
+        (match (pw/otel-raw-v1-decode good-root)
+          ((res/Ok sp)
+           (and (equal (pw/otelrawspan-name sp) "GET /items")
+                (fx= (pw/otelrawspan-trace-flags sp) 129)
+                (pw/otelrawspan-has-is-remote sp)
+                (pw/otelrawspan-is-remote sp)
+                (fx= (pw/otelrawspan-span-kind sp) 2)
+                (fx= (pw/otelrawspan-status-code sp) 1)
+                (equal (pw/otelrawspan-status-msg sp) "ok-msg")
+                (equal (pw/otelrawspan-tracestate sp) "congo=2")
+                (fx= (len (pw/otelrawspan-attrs sp)) 1)
+                (fx= (len (pw/otelrawspan-events sp)) 1)
+                (fx= (len (pw/otelrawspan-links sp)) 1)
+                ;; Round-trip via encoder -> decoder
+                (match (pw/otel-raw-v1-encode sp)
+                  ((res/Ok re)
+                   (match (pw/otel-raw-v1-decode re)
+                     ((res/Ok sp2) (equal (pw/otelrawspan-name sp2) "GET /items"))
+                     (_ nil)))
+                  (_ nil))))
+          (_ nil)))
+      (chk "raw-v1-neg-zero-tid" (is-err-msg (pw/otel-raw-v1-decode bad-zero-tid) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-zero-sid" (is-err-msg (pw/otel-raw-v1-decode bad-zero-sid) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-rsv-flag" (is-err-msg (pw/otel-raw-v1-decode bad-rsv-flag) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-rsv-hdr" (is-err-msg (pw/otel-raw-v1-decode bad-rsv-hdr) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-rem-no-has" (is-err-msg (pw/otel-raw-v1-decode bad-rem-no-has) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-kind-6" (is-err-msg (pw/otel-raw-v1-decode bad-kind-6) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-status-3" (is-err-msg (pw/otel-raw-v1-decode bad-status-3) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-icnt-5" (is-err-msg (pw/otel-raw-v1-decode bad-icnt-5) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-icnt-mismatch" (is-err-msg (pw/otel-raw-v1-decode bad-icnt-mismatch) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-inl-non04" (is-err-msg (pw/otel-raw-v1-decode bad-inl-non04) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-dup-smsg" (is-err-msg (pw/otel-raw-v1-decode bad-dup-smsg) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-dup-ts" (is-err-msg (pw/otel-raw-v1-decode bad-dup-ts) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-ev-mismatch" (is-err-msg (pw/otel-raw-v1-decode bad-ev-mismatch) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-lk-zero-tid" (is-err-msg (pw/otel-raw-v1-decode bad-lk-zero-tid) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-depth-9" (is-err-msg (pw/otel-raw-v1-decode bad-depth-9) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-nodes-257" (is-err-msg (pw/otel-raw-v1-decode bad-nodes-257) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-val-4097" (is-err-msg (pw/otel-raw-v1-decode bad-val-4097) "malformed-otel-raw-v1"))
+      (chk "raw-v1-neg-trailing" (is-err-msg (pw/otel-raw-v1-decode (cat good-root "Z")) "malformed-otel-raw-v1")))))
+
+;; Verify UTF-8 sanitizer, OTLP v1.3.2 Protobuf & JSON encoding (all decoded via sjson/decode), and PartialSuccess.
+(def- test-otlp-wire-and-json () -> bool
+  (let* ((bad-utf8 (cat "hi" (bytes-byte 255) "ok"))
+         (clean-utf8 (pw/otel-sanitize-utf8 bad-utf8))
+         (tid (rep-str (bytes-byte 171) 16 (strbuf-new 16)))
+         (sid (rep-str (bytes-byte 205) 8 (strbuf-new 8)))
+         (zsid (rep-str (bytes-byte 0) 8 (strbuf-new 8)))
+         ;; Full 64-bit timestamps (> 2^60): 1700000000000000000 = 0x17976054_9c790000
+         (t-start (pw/make-otelu64 395796564 2625175552))
+         (t-end (pw/make-otelu64 395796564 2625185552))
+         (neg-min (pw/make-otelu64 2147483648 0))
+         (u64-max (pw/make-otelu64 4294967295 4294967295))
+         (attrs (vec (pw/make-otelattr "i64.min" (pw/OVInt64 neg-min))
+                     (pw/make-otelattr "flag" (pw/OVBool t))
+                     (pw/make-otelattr "pi" (pw/OVDoubleBits (met/otel-f64-to-u64 3.14)))
+                     (pw/make-otelattr "nan" (pw/OVDoubleBits (pw/make-otelu64 2146959360 0)))
+                     (pw/make-otelattr "bin" (pw/OVBytes "abc"))
+                     (pw/make-otelattr "bad" (pw/OVStr bad-utf8))
+                     (pw/make-otelattr "arr" (pw/OVArray (vec (pw/OVStr "x") (pw/OVBool nil))))
+                     (pw/make-otelattr "kvl" (pw/OVKvList (vec (pw/make-otelattr "a" (pw/OVStr "b")))))))
+         (sp (pw/make-otelrawspan tid sid zsid 1 t nil 2 1 "done" "rojo=1" "op" t-start t-end 0 0 0 attrs (vec) (vec)))
+         (res-obj (pw/make-otelresource (vec (pw/make-otelattr "service.name" (pw/OVStr "demo"))) 0))
+         (sc-obj (pw/make-otelscope "alien.otel" "1.0.0" (vec) 0))
+         (pb-tr (pw/otel-pb-encode-trace-request res-obj sc-obj (vec sp) "https://opentelemetry.io/schemas/1.26.0"))
+         (js-tr (pj/otel-json-encode-trace-request res-obj sc-obj (vec sp) "https://opentelemetry.io/schemas/1.26.0"))
+         ;; PartialSuccess wire payload: field 1 submsg { field 1 varint 42, field 2 string "partial" }
+         (ps-inner (strbuf-to-str
+                     (let* (((b0 !strbuf) (strbuf-new 32))
+                            ((b1 !strbuf) (pwire/put-v32 (pwire/put-tag-fast b0 1 0) 42)))
+                       (pwire/put-len-fast (pwire/put-tag-fast b1 2 2) "partial"))))
+         (ps-wire (strbuf-to-str (pwire/put-len-fast (pwire/put-tag-fast (strbuf-new 32) 1 2) ps-inner))))
+    (and
+      (chk "utf8-sanitize-valid" (and (scan/valid-utf8-p clean-utf8) (fx= (len clean-utf8) 7)))
+      (chk "u64-dec-full-64bit"
+        (and (equal (pj/otel-u64-to-udec u64-max) "18446744073709551615")
+             (equal (pj/otel-u64-to-sdec neg-min) "-9223372036854775808")))
+      (chk "pb-trace-nonempty" (and (fx> (len pb-tr) 64) (fx= (byte pb-tr 0) 10)))
+      (chk "json-trace-valid-rfc8259" (eq (car (j/decode js-tr)) 'ok))
+      (chk "json-trace-has-64bit-dec-strs"
+        (and (fx>= (string-find js-tr "\"intValue\":\"-9223372036854775808\"" 0) 0)
+             (fx>= (string-find js-tr "\"bytesValue\":\"YWJj\"" 0) 0)
+             (fx>= (string-find js-tr "\"doubleValue\":\"NaN\"" 0) 0)
+             (fx< (string-find js-tr "\"parentSpanId\"" 0) 0)))
+      (chk "pb-partial-success-empty"
+        (match (pw/otel-pb-decode-partial-success "")
+          ((res/Ok ps) (and (not (pw/otel-u64-nonzero-p (pw/otelpartialsuccess-rejected ps)))
+                            (equal (pw/otelpartialsuccess-error-message ps) "")))
+          (_ nil)))
+      (chk "pb-partial-success-42"
+        (match (pw/otel-pb-decode-partial-success ps-wire)
+          ((res/Ok ps) (and (fx= (pw/otelu64-lo32 (pw/otelpartialsuccess-rejected ps)) 42)
+                            (equal (pw/otelpartialsuccess-error-message ps) "partial")))
+          (_ nil)))
+      (chk "pb-partial-success-malformed"
+        (not (is-ok (pw/otel-pb-decode-partial-success (bytes-byte 255))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. otel.metrics Tests (Instruments, Explicit & Exponential Histograms, Bounds, Logs)
+;; ---------------------------------------------------------------------------
+
+;; Register n dummy counters into m to test the 256-instrument ceiling.
+(def- reg-n-counters ((m met/OtelMeter) (i i64) (n i64)) -> (res/Result met/OtelMeter str)
+  (if (fx>= i n)
+    (res/Ok m)
+    (match (met/otel-meter-register-counter m (cat "c" (str i)) "" "1" 2)
+      ((res/Err e) (res/Err e))
+      ((res/Ok m2) (reg-n-counters m2 (fx+ i 1) n)))))
+
+;; Record n distinct series into counter name to test the 2048-series cap -> "__overflow__".
+(def- rec-n-series ((m met/OtelMeter) (name str) (i i64) (n i64)) -> met/OtelMeter
+  (if (fx>= i n)
+    m
+    (let ((attrs (vec (pw/make-otelattr "id" (pw/OVStr (str i))))))
+      (match (met/otel-meter-record-num m name attrs 1.0)
+        ((res/Ok m2) (rec-n-series m2 name (fx+ i 1) n))
+        ((res/Err _) m)))))
+
+;; Sum all bucket counts in a (vec i64).
+(def- sum-i64-vec ((xs (vec i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i64-vec xs (fx+ i 1) n (fx+ acc (at xs i)))))
+
+;; Verify all metric instruments, automatic exponential downscaling, caps, and correlated logs.
+(def- test-metrics-and-logs () -> bool
+  (let* ((m0 (met/otel-meter-new))
+         (m1 (match (met/otel-meter-register-counter m0 "req.cnt" "count" "1" 1) ((res/Ok x) x) (_ m0)))
+         (m2 (match (met/otel-meter-register-updown m1 "queue.depth" "depth" "1" 2) ((res/Ok x) x) (_ m1)))
+         (m3 (match (met/otel-meter-register-gauge m2 "cpu.temp" "temp" "C") ((res/Ok x) x) (_ m2)))
+         (m4 (match (met/otel-meter-register-histogram m3 "lat.ms" "lat" "ms" 2 (vec 1.0 5.0 10.0)) ((res/Ok x) x) (_ m3)))
+         (m5 (match (met/otel-meter-register-exp-histogram m4 "exp.ms" "exp" "ms" 2 16 8) ((res/Ok x) x) (_ m4)))
+         (a0 (vec (pw/make-otelattr "route" (pw/OVStr "/v1"))))
+         (m6 (match (met/otel-meter-record-num m5 "req.cnt" a0 3.0) ((res/Ok x) x) (_ m5)))
+         (m7 (match (met/otel-meter-record-num m6 "queue.depth" a0 -2.0) ((res/Ok x) x) (_ m6)))
+         (m8 (match (met/otel-meter-record-num m7 "cpu.temp" a0 42.5) ((res/Ok x) x) (_ m7)))
+         (m9 (match (met/otel-meter-record-hist m8 "lat.ms" a0 0.5) ((res/Ok x) x) (_ m8)))
+         (m10 (match (met/otel-meter-record-hist m9 "lat.ms" a0 7.0) ((res/Ok x) x) (_ m9)))
+         (m11 (match (met/otel-meter-record-hist m10 "lat.ms" a0 50.0) ((res/Ok x) x) (_ m10)))
+         ;; ExponentialHistogram across 12 orders of magnitude forcing automatic scale downscaling!
+         (eh0 (match (met/otel-exp-hist-new 16 8 0.0) ((res/Ok x) x) (_ (error "exp-init"))))
+         (eh1 (met/otel-exp-hist-record (met/otel-exp-hist-record (met/otel-exp-hist-record
+                (met/otel-exp-hist-record (met/otel-exp-hist-record eh0 0.0) 0.001) 1.0) 1000.0) 1000000000.0))
+         (eh2 (met/otel-exp-hist-record eh1 -4.0))
+         (m12 (match (met/otel-meter-record-hist m11 "exp.ms" a0 0.001) ((res/Ok x) x) (_ m11)))
+         (m13 (match (met/otel-meter-record-hist m12 "exp.ms" a0 1000000.0) ((res/Ok x) x) (_ m12)))
+         (col (met/otel-meter-collect m13 (pw/otel-u64-from-i64 100) (pw/otel-u64-from-i64 200)))
+         (m-after-delta (car col))
+         (wire-ms (cdr col))
+         (res-obj (pw/make-otelresource (vec) 0))
+         (sc-obj (pw/make-otelscope "alien.otel" "1.0" (vec) 0))
+         (pb-m (pw/otel-pb-encode-metrics-request res-obj sc-obj wire-ms ""))
+         (js-m (pj/otel-json-encode-metrics-request res-obj sc-obj wire-ms ""))
+         ;; Overflow key (> 1024 B) & 2049th series cap
+         (big-key (met/otel-canonical-attr-key (vec (pw/make-otelattr "k" (pw/OVStr (rep-str "a" 1100 (strbuf-new 1100)))))))
+         (m-ov0 (match (met/otel-meter-register-counter (met/otel-meter-new) "s" "" "1" 2) ((res/Ok x) x) (_ (met/otel-meter-new))))
+         (m-ov1 (rec-n-series m-ov0 "s" 0 2055))
+         (inst-ov (get (met/otelmeter-instruments m-ov1) "s"))
+         ;; Correlated OtelLogRecord
+         (valid-ctx (match (ctx/otel-ctx-from-hex "4bf92f3577b34da6a3ce929d0e0e4736" "00f067aa0ba902b7" 1 nil)
+                      ((res/Ok c) c) (_ "")))
+         (lg1 (met/otel-log-record-new valid-ctx (pw/otel-u64-from-i64 10) (pw/otel-u64-from-i64 11)
+                9 "INFO" (pw/OVStr "hello") a0))
+         (lg2 (met/otel-log-record-new "" (pw/otel-u64-from-i64 10) (pw/otel-u64-from-i64 11)
+                17 "ERROR" (pw/OVStr "err") (vec-make 135 (pw/make-otelattr "k" (pw/OVBool t)))))
+         (pb-l (pw/otel-pb-encode-logs-request res-obj sc-obj (vec lg1 lg2) ""))
+         (js-l (pj/otel-json-encode-logs-request res-obj sc-obj (vec lg1 lg2) "")))
+    (and
+      (chk "met-counter-reject-neg" (not (is-ok (met/otel-meter-record-num m5 "req.cnt" a0 -1.0))))
+      (chk "met-hist-reject-unsorted" (not (is-ok (met/otel-explicit-hist-new (vec 5.0 2.0)))))
+      (chk "met-hist-reject-over-128" (not (is-ok (met/otel-explicit-hist-new (vec-make 129 1.0)))))
+      (chk "met-exp-downscaled-bounded"
+        (and (fx< (met/exphiststate-scale eh2) 8)
+             (fx<= (len (met/expbucketstore-counts (met/exphiststate-pos eh2))) 16)
+             (fx<= (len (met/expbucketstore-counts (met/exphiststate-neg eh2))) 16)
+             (fx= (met/exphiststate-count eh2) 6)
+             (fx= (met/exphiststate-zero-count eh2) 1)
+             (fx= (sum-i64-vec (met/expbucketstore-counts (met/exphiststate-pos eh2)) 0
+                    (len (met/expbucketstore-counts (met/exphiststate-pos eh2))) 0) 4)
+             (fx= (sum-i64-vec (met/expbucketstore-counts (met/exphiststate-neg eh2)) 0
+                    (len (met/expbucketstore-counts (met/exphiststate-neg eh2))) 0) 1)))
+      (chk "met-delta-reset-cumulative-kept"
+        (let ((c-after (get (met/otelmeter-instruments m-after-delta) "req.cnt"))
+              (u-after (get (met/otelmeter-instruments m-after-delta) "queue.depth")))
+          (and (not (null c-after)) (fx= (len (met/metricinstrument-series c-after)) 0)
+               (not (null u-after)) (fx= (len (met/metricinstrument-series u-after)) 1))))
+      (chk "met-256-inst-cap"
+        (match (reg-n-counters (met/otel-meter-new) 0 256)
+          ((res/Ok full) (not (is-ok (met/otel-meter-register-counter full "extra" "" "1" 2))))
+          (_ nil)))
+      (chk "met-key-over-1024-overflow" (equal big-key "__overflow__"))
+      (chk "met-series-2048-overflow"
+        (and (not (null inst-ov))
+             (fx<= (len (met/metricinstrument-series inst-ov)) 2049)
+             (has (met/metricinstrument-series inst-ov) "__overflow__")
+             (fx= (met/metricinstrument-overflow-drops inst-ov) 7)))
+      (chk "met-pb-and-json-valid" (and (fx> (len pb-m) 32) (eq (car (j/decode js-m)) 'ok)))
+      (chk "log-ctx-correlation-and-cap"
+        (and (fx= (len (pw/otelwirelog-trace-id lg1)) 16)
+             (fx= (len (pw/otelwirelog-span-id lg1)) 8)
+             (fx= (pw/otelwirelog-flags lg1) 1)
+             (fx= (len (pw/otelwirelog-trace-id lg2)) 0)
+             (fx= (len (pw/otelwirelog-attrs lg2)) 128)
+             (fx= (pw/otelwirelog-dropped-attrs lg2) 7)
+             (fx> (len pb-l) 32)
+             (eq (car (j/decode js-l)) 'ok))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. otel.core Facade & web.otel Consolidation Regression Parity
+;; ---------------------------------------------------------------------------
+
+;; Verify otel.core facade wrappers and web.otel legacy masking vs otel.context full 8-bit preservation.
+(def- test-facade-and-web-parity () -> bool
+  (let ((tp-v01 "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff-ext"))
+    (and
+      (chk "core-facade-traceparent-8bit"
+        (match (core/otel-parse-traceparent tp-v01)
+          ((res/Ok tp) (fx= (ctx/oteltraceparent-trace-flags tp) 255))
+          (_ nil)))
+      (chk "web-otel-legacy-v01-masks-flags"
+        (match (wotel/otel-parse-traceparent tp-v01)
+          ((res/Ok tc) (fx= (wotel/tracecontext-trace-flags tc) 1))
+          (_ nil)))
+      (chk "core-facade-sampler"
+        (match (core/otel-sampler-pack-word 2 1000000)
+          ((res/Ok w) (fx= (smp/sampleoutcome-decision (core/otel-sampler-eval w nil nil 0 262143 4294967295)) 2))
+          (_ nil))))))
+
+;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
+(def main () -> i64
+  (if (and (test-context-traceparent)
+           (test-context-ts-baggage)
+           (test-sampler)
+           (test-raw-v1-vectors)
+           (test-otlp-wire-and-json)
+           (test-metrics-and-logs)
+           (test-facade-and-web-parity))
+    0
+    1))
