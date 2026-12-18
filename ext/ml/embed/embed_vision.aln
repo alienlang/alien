@@ -1,0 +1,339 @@
+;;; ./ext/ml/embed/embed_vision.aln
+;;; AlienEmbed Vision & Multimodal Backfill Engine (Phase 2 Pipelined & Token-Budget Packed!)
+;;; - W2 (Vision-SigLIP2 SigLIP2-SO400M-384): Overlaps Pure-.aln JPEG/WebP decode+resize of chunk N+1 WITH GPU ViT+MAP of chunk N!
+;;; - W3 (Qwen3-VL-8B Backfill): Token-budget + length-sorted packing (max_tokens=8192/12288, max_imgs=16) + batched ViT + CPU/GPU overlap!
+
+(module main
+  (import result :as res)
+  (import str :as s)
+  (import ml.bin_codec :as bc)
+  (import embed_ffi :as ffi)
+  (import embed_tok :as etok)
+  (import embed_img :as eimg)
+  (import embed_packer :as pk)
+
+  (def- env-str ((k str) (dflt str)) -> str !ffi (ffi/ae-getenv k dflt))
+  (def- env-int ((k str) (dflt i64)) -> i64 !ffi
+    (let ((v (ffi/ae-getenv k "")))
+      (if (fx= (len v) 0) dflt
+        (let ((p (s/parse-int-strict v))) (if (null p) dflt p)))))
+
+  (def- filter-nonempty ((ls (list str)) (acc (list str))) -> (vec str)
+    (if (null ls) (apply vec (reverse acc))
+      (let ((x (car ls)))
+        (filter-nonempty (cdr ls) (if (fx> (len x) 0) (cons x acc) acc)))))
+
+  (def- load-files-loop ((paths (vec str)) (i i64) (n i64) (acc (list str))) -> (vec str) !fs-ro
+    (if (fx>= i n) (apply vec (reverse acc))
+      (load-files-loop paths (fx+ i 1) n (cons (read-file (at paths i)) acc))))
+
+  (def- slice-str-vec ((v (vec str)) (i i64) (end i64) (acc (list str))) -> (vec str)
+    (if (fx>= i end) (apply vec (reverse acc))
+      (slice-str-vec v (fx+ i 1) end (cons (at v i) acc))))
+
+  (def- drain-inflight ((eng i64) (inflight (list (pair ffi/AeSlot i64))) (dim i64)) -> i64 !ffi
+    (if (null inflight) 0
+      (let* ((head (car inflight))
+             (sl (car head))
+             (cnt (cdr head))
+             (wrc (ffi/ae-wait-slot eng sl)))
+        (if (not (fx= wrc 0))
+          (error (cat "ae-wait-slot failed rc=" (str wrc)))
+          (let* ((_raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+                 (rrc (ffi/ae-release-slot eng sl)))
+            (if (not (fx= rrc 0))
+              (error (cat "ae-release-slot failed rc=" (str rrc)))
+              (drain-inflight eng (cdr inflight) dim)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; W2: Vision-SigLIP2 SigLIP2-SO400M-384 (Overlapped Pure-.aln Decode || 3-Slot GPU ViT+MAP!)
+  ;; -------------------------------------------------------------------------
+  (def- stage-vit-imgs ((sl ffi/AeSlot) (imgs (vec (res/Result eimg/DecodedRgb str)))
+                        (cnt i64) (i i64) (rgb-off i64)) -> i64 !ffi
+    (if (fx>= i cnt) rgb-off
+      (match (at imgs i)
+        ((res/Err e) (error (cat "img decode err: " e)))
+        ((res/Ok d)
+         (let* ((raw (bc/u8-vec-to-bytes (eimg/decodedrgb-rgb d)))
+                (nbytes (len raw)))
+           (if (not (fx= nbytes 442368)) ;; exact 384*384*3 bytes
+             (error (cat "SigLIP2 decoded RGB byte size mismatch: " (str nbytes)))
+             (let* ((_w0 (ffi/ae-write-bytes (ffi/aeslot-rgb-ptr sl) rgb-off raw))
+                    (desc (pk/pack-img-desc-bytes i 384 384 0 rgb-off))
+                    (_w1 (ffi/ae-write-bytes (ffi/aeslot-img-ptr sl) (fx* i 24) desc)))
+               (stage-vit-imgs sl imgs cnt (fx+ i 1) (fx+ rgb-off nbytes)))))))))
+
+  (def- submit-vit-one ((eng i64) (imgs (vec (res/Result eimg/DecodedRgb str)))
+                        (inflight (list (pair ffi/AeSlot i64))))
+    -> (list (pair ffi/AeSlot i64)) !ffi
+    (match (ffi/ae-acquire-slot eng)
+      ((res/Ok sl)
+       (let* ((cnt (len imgs))
+              (rbytes (stage-vit-imgs sl imgs cnt 0 0))
+              (rc (ffi/ae-submit-slot eng sl cnt 0 cnt 2 rbytes)))
+         (if (fx= rc 0)
+           (cons (cons sl cnt) inflight)
+           (progn (ffi/ae-abort-slot eng sl) (error (cat "vit submit rc=" (str rc)))))))
+      ((res/Err arc)
+       (if (or (not (fx= arc -6)) (null inflight))
+         (error (cat "vit acquire failed rc=" (str arc)))
+         (let* ((rev (reverse inflight))
+                (oldest (car rev))
+                (sl (car oldest))
+                (cnt (cdr oldest))
+                (wrc (ffi/ae-wait-slot eng sl)))
+           (if (not (fx= wrc 0))
+             (error (cat "vit wait failed rc=" (str wrc)))
+             (let* ((_out (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* 1152 4))))
+                    (_r (ffi/ae-release-slot eng sl)))
+               (submit-vit-one eng imgs (reverse (cdr rev))))))))))
+
+  ;; Pipelined W2 loop: decodes chunk k+1 (bs images) on CPU WHILE chunk k runs on A100!
+  (def- pipeline-vit-pass ((eng i64) (blobs (vec str)) (start i64) (n i64) (bs i64) (fast-sc bool)
+                           (inflight (list (pair ffi/AeSlot i64))))
+    -> (list (pair ffi/AeSlot i64)) !ffi
+    (if (fx>= start n) inflight
+      (let* ((end0 (fx+ start bs))
+             (end (if (fx> end0 n) n end0))
+             (sub-b (slice-str-vec blobs start end nil))
+             (decoded (eimg/decode-image-batch-resized sub-b 384 384 fast-sc))
+             (inf2 (submit-vit-one eng decoded inflight)))
+        (pipeline-vit-pass eng blobs end n bs fast-sc inf2))))
+
+  (def- bench-vit-iters ((eng i64) (blobs (vec str)) (bs i64) (fast-sc bool)
+                         (iter i64) (iters i64) (inflight (list (pair ffi/AeSlot i64)))
+                         (tot-imgs i64)) -> i64 (!io !ffi)
+    (if (fx>= iter iters)
+      (let ((_d (drain-inflight eng (reverse inflight) 1152))) tot-imgs)
+      (let ((inf2 (pipeline-vit-pass eng blobs 0 (len blobs) bs fast-sc inflight)))
+        (bench-vit-iters eng blobs bs fast-sc (fx+ iter 1) iters inf2 (fx+ tot-imgs (len blobs))))))
+
+  (def- run-bench-vit () -> i64 (!io !fs-ro !ffi)
+    (let* ((mdir (env-str "AE_MODEL_DIR" "./models/siglip2-so400m-384"))
+           (manifest (env-str "AE_IMG_MANIFEST" "./bench/ml/embed/data/vision_imgs/manifest.txt"))
+           (bs0 (env-int "AE_BATCH_SEQS" 32))
+           (bs
+             (cond
+               ((fx> bs0 32) 32)
+               ((fx< bs0 1) 1)
+               (t bs0)))
+           (iters (env-int "AE_ITERS" 5))
+           (fast-sc (fx= (env-int "AE_FAST_SCALED" 0) 1))
+           (paths (filter-nonempty (s/split-lines (read-file manifest)) nil))
+           (blobs (load-files-loop paths 0 (len paths) nil))
+           (cr (ffi/ae-create-preset 3 0 0 32 32 0)))
+      (if (not (fx= (car cr) 0))
+        (progn (print (cat "CREATE_ERR: " (str (car cr)))) 1)
+        (let* ((eng (cdr cr))
+               (rc1 (ffi/ae-load-safetensors eng mdir))
+               (rc2 (if (fx= rc1 0) (ffi/ae-warmup eng) rc1)))
+          (if (not (fx= rc2 0))
+            (progn (ffi/ae-destroy eng) (print (cat "INIT_ERR: " (str rc2))) 1)
+            (let* ((_w (bench-vit-iters eng blobs bs fast-sc 0 1 nil 0))
+                   (t0 (sys-time-ns))
+                   (nimgs (bench-vit-iters eng blobs bs fast-sc 0 iters nil 0))
+                   (t1 (sys-time-ns))
+                   (e2e-ns (fx- t1 t0))
+                   (hbm (ffi/ae-get-hbm-stats eng)))
+              (print (cat "{\"engine\":\"alien-embed\",\"mode\":\"bench-vit\",\"fast_scaled\":"
+                          (if fast-sc "true" "false")
+                          ",\"images\":" (str nimgs)
+                          ",\"e2e_ns\":" (str e2e-ns)
+                          ",\"iters\":" (str iters)
+                          ",\"hbm_bytes\":" (str (at hbm 7))
+                          ",\"kv_cache_bytes\":" (str (at hbm 6)) "}"))
+              (ffi/ae-destroy eng)
+              0))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; W3: Qwen3-VL-8B Backfill (Token-Budget Length-Sorted Packing + Batched ViT + Overlap!)
+  ;; -------------------------------------------------------------------------
+  (def- push-repeat-u32! ((sb !strbuf) (val i64) (cnt i64)) -> !strbuf
+    (if (fx<= cnt 0) sb
+      (push-repeat-u32! (strbuf-push-u32! sb val) val (fx- cnt 1))))
+
+  ;; Sort item indices 0..n-1 by text byte length (64-bin decreasing order) so batches pack tightly!
+  (def- txt-bin ((s str)) -> i64
+    (let ((b (fxshr (len s) 7)))
+      (if (fx> b 63) 63 b)))
+
+  ;; Zero-append linear prepend across bins 0..63 (walking 0->63 and reversing -> decreasing-bin order!)
+  (def- prepend-vl-bin ((texts (vec str)) (i i64) (n i64) (target i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (prepend-vl-bin texts (fx+ i 1) n target
+                      (if (fx= (txt-bin (at texts i)) target) (cons i acc) acc))))
+
+  (def- sort-vl-indices ((texts (vec str)) (n i64) (bin i64) (acc (list i64))) -> (vec i64)
+    (if (fx> bin 63) (apply vec (reverse acc))
+      (sort-vl-indices texts n (fx+ bin 1) (prepend-vl-bin texts 0 n bin acc))))
+
+  ;; Split sorted VL item indices into batches strictly fitting max_toks & max_imgs (rejecting oversized singletons!).
+  (def- split-vl-batches ((order (vec i64)) (seqs (vec str)) (i i64) (n i64)
+                          (max-toks i64) (max-imgs i64)
+                          (cur (list i64)) (cur-t i64) (cur-b i64)
+                          (acc (list (vec i64)))) -> (list (vec i64))
+    (if (fx>= i n)
+      (reverse (if (null cur) acc (cons (apply vec (reverse cur)) acc)))
+      (let* ((idx (at order i))
+             (tlen (fxshr (len (at seqs idx)) 2))
+             (item-t (fx+ 329 tlen))) ;; 4 prefix + 324 img_pad + 1 vis_end + tlen
+        (cond
+          ((fx> item-t max-toks)
+           (error (cat "single VL item exceeds max_tokens: " (str item-t))))
+          ((and (fx> cur-b 0) (or (fx> (fx+ cur-t item-t) max-toks) (fx>= cur-b max-imgs)))
+           (split-vl-batches order seqs i n max-toks max-imgs nil 0 0
+                             (cons (apply vec (reverse cur)) acc)))
+          (t
+           (split-vl-batches order seqs (fx+ i 1) n max-toks max-imgs
+                             (cons idx cur) (fx+ cur-t item-t) (fx+ cur-b 1) acc))))))
+
+  (def- gather-blobs ((blobs (vec str)) (idxs (vec i64)) (i i64) (n i64) (acc (list str))) -> (vec str)
+    (if (fx>= i n) (apply vec (reverse acc))
+      (gather-blobs blobs idxs (fx+ i 1) n (cons (at blobs (at idxs i)) acc))))
+
+  (def- stage-vl-batch ((sl ffi/AeSlot) (imgs (vec (res/Result eimg/DecodedRgb str)))
+                        (seqs (vec str)) (idxs (vec i64)) (cnt i64)
+                        (i i64) (tok-off i64) (rgb-off i64)) -> (pair i64 i64) !ffi
+    (if (fx>= i cnt)
+      (let ((_c (ffi/ae-write-i32-le (ffi/aeslot-cu-ptr sl) (fxshl cnt 2) tok-off)))
+        (cons tok-off rgb-off))
+      (match (at imgs i)
+        ((res/Err e) (error (cat "vl img decode err: " e)))
+        ((res/Ok d)
+         (let* ((raw-rgb (bc/u8-vec-to-bytes (eimg/decodedrgb-rgb d)))
+                (rlen (len raw-rgb)))
+           (if (not (fx= rlen 995328)) ;; exact 576*576*3 bytes
+             (error (cat "Qwen3-VL decoded RGB byte size mismatch: " (str rlen)))
+             (let* ((t-packed (at seqs (at idxs i)))
+                    (tlen (fxshr (len t-packed) 2))
+                    (seq-len (fx+ 329 tlen))
+                    (tok-bytes (strbuf-to-str
+                                 (strbuf-push-str!
+                                   (strbuf-push-u32!
+                                     (push-repeat-u32!
+                                       (strbuf-push-u32!
+                                         (strbuf-push-u32!
+                                           (strbuf-push-u32!
+                                             (strbuf-push-u32! (strbuf-new (fxshl seq-len 2)) 151644) 872) 198) 151652)
+                                       151655 324)
+                                     151653)
+                                   t-packed)))
+                    (p3-bytes (pk/build-mrope-pos3d-bytes 4 18 18 (fx+ 1 tlen)))
+                    (_w0 (ffi/ae-write-bytes (ffi/aeslot-tok-ptr sl) (fxshl tok-off 2) tok-bytes))
+                    (_w1 (ffi/ae-write-bytes (ffi/aeslot-pos3d-ptr sl) (fx* tok-off 12) p3-bytes))
+                    (_w2 (ffi/ae-write-i32-le (ffi/aeslot-cu-ptr sl) (fxshl i 2) tok-off))
+                    (_w3 (ffi/ae-write-i32-le (ffi/aeslot-odim-ptr sl) (fxshl i 2) 4096))
+                    (_w4 (ffi/ae-write-bytes (ffi/aeslot-rgb-ptr sl) rgb-off raw-rgb))
+                    (idesc (pk/pack-img-desc-bytes i 576 576 (fx+ tok-off 4) rgb-off))
+                    (_w5 (ffi/ae-write-bytes (ffi/aeslot-img-ptr sl) (fx* i 24) idesc)))
+               (stage-vl-batch sl imgs seqs idxs cnt (fx+ i 1) (fx+ tok-off seq-len) (fx+ rgb-off rlen)))))))))
+
+  (def- submit-vl-batches ((eng i64) (blobs (vec str)) (seqs (vec str))
+                           (batches (list (vec i64))) (fast-sc bool)
+                           (inflight (list (pair ffi/AeSlot i64))))
+    -> (list (pair ffi/AeSlot i64)) !ffi
+    (if (null batches) inflight
+      (let* ((idxs (car batches))
+             (cnt (len idxs))
+             ;; Decode THIS batch's images on CPU while previous batches run on A100!
+             (b-blobs (gather-blobs blobs idxs 0 cnt nil))
+             (decoded (eimg/decode-image-batch-resized b-blobs 576 576 fast-sc)))
+        (submit-vl-one eng decoded seqs idxs (cdr batches) blobs fast-sc inflight))))
+
+  (def- submit-vl-one ((eng i64) (decoded (vec (res/Result eimg/DecodedRgb str)))
+                       (seqs (vec str)) (idxs (vec i64)) (rest (list (vec i64)))
+                       (blobs (vec str)) (fast-sc bool)
+                       (inflight (list (pair ffi/AeSlot i64))))
+    -> (list (pair ffi/AeSlot i64)) !ffi
+    (match (ffi/ae-acquire-slot eng)
+      ((res/Ok sl)
+       (let* ((cnt (len idxs))
+              (tr (stage-vl-batch sl decoded seqs idxs cnt 0 0 0))
+              (rc (ffi/ae-submit-slot eng sl cnt (car tr) cnt 3 (cdr tr))))
+         (if (fx= rc 0)
+           (submit-vl-batches eng blobs seqs rest fast-sc (cons (cons sl cnt) inflight))
+           (progn (ffi/ae-abort-slot eng sl) (error (cat "vl submit rc=" (str rc)))))))
+      ((res/Err arc)
+       (if (or (not (fx= arc -6)) (null inflight))
+         (error (cat "vl acquire failed rc=" (str arc)))
+         (let* ((rev (reverse inflight))
+                (oldest (car rev))
+                (sl (car oldest))
+                (cnt (cdr oldest))
+                (wrc (ffi/ae-wait-slot eng sl)))
+           (if (not (fx= wrc 0))
+             (error (cat "vl wait failed rc=" (str wrc)))
+             (let* ((_out (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* 4096 4))))
+                    (_r (ffi/ae-release-slot eng sl)))
+               (submit-vl-one eng decoded seqs idxs rest blobs fast-sc (reverse (cdr rev))))))))))
+
+  (def- bench-vl-iters ((eng i64) (tok etok/QwenTok) (blobs (vec str)) (texts (vec str))
+                        (max-toks i64) (max-imgs i64) (fast-sc bool)
+                        (iter i64) (iters i64) (inflight (list (pair ffi/AeSlot i64)))
+                        (tot-items i64)) -> i64 (!io !ffi)
+    (if (fx>= iter iters)
+      (let ((_d (drain-inflight eng (reverse inflight) 4096))) tot-items)
+      (let* ((seqs (etok/qwen-tok-encode-batch-packed tok texts 2048))
+             (order (sort-vl-indices texts (len texts) 0 nil))
+             (batches (split-vl-batches order seqs 0 (len texts) max-toks max-imgs nil 0 0 nil))
+             (inf2 (submit-vl-batches eng blobs seqs batches fast-sc inflight)))
+        (bench-vl-iters eng tok blobs texts max-toks max-imgs fast-sc
+                        (fx+ iter 1) iters inf2 (fx+ tot-items (len texts))))))
+
+  (def- run-bench-vl () -> i64 (!io !fs-ro !ffi)
+    (let* ((mdir (env-str "AE_MODEL_DIR" "./models/qwen3-vl-8b"))
+           (tfile (env-str "AE_TOK_FILE" "./models/qwen3-embed-0.6b/qwen3.tiktoken"))
+           (manifest (env-str "AE_IMG_MANIFEST" "./bench/ml/embed/data/vl_shard/imgs.txt"))
+           (tcorpus (env-str "AE_CORPUS" "./bench/ml/embed/data/vl_shard/texts.txt"))
+           (max-toks0 (env-int "AE_BATCH_TOKENS" 8192))
+           (max-toks
+             (cond
+               ((fx> max-toks0 12288) 12288)
+               ((fx< max-toks0 512) 512)
+               (t max-toks0)))
+           (max-imgs0 (env-int "AE_BATCH_SEQS" 16))
+           (max-imgs
+             (cond
+               ((fx> max-imgs0 16) 16)
+               ((fx< max-imgs0 1) 1)
+               (t max-imgs0)))
+           (iters (env-int "AE_ITERS" 3))
+           (fast-sc (fx= (env-int "AE_FAST_SCALED" 0) 1)))
+      (match (etok/qwen-tok-load tfile 151645)
+        ((res/Err e) (progn (print (cat "TOK_ERR: " e)) 1))
+        ((res/Ok tok)
+         (let* ((paths (filter-nonempty (s/split-lines (read-file manifest)) nil))
+                (blobs (load-files-loop paths 0 (len paths) nil))
+                (texts (filter-nonempty (s/split-lines (read-file tcorpus)) nil))
+                (cr (ffi/ae-create-preset 4 0 12288 64 16 0)))
+           (if (not (fx= (car cr) 0))
+             (progn (print (cat "CREATE_ERR: " (str (car cr)))) 1)
+             (let* ((eng (cdr cr))
+                    (rc1 (ffi/ae-load-safetensors eng mdir))
+                    (rc2 (if (fx= rc1 0) (ffi/ae-warmup eng) rc1)))
+               (if (not (fx= rc2 0))
+                 (progn (ffi/ae-destroy eng) (print (cat "INIT_ERR: " (str rc2))) 1)
+                 (let* ((_w (bench-vl-iters eng tok blobs texts max-toks max-imgs fast-sc 0 1 nil 0))
+                        (t0 (sys-time-ns))
+                        (nitems (bench-vl-iters eng tok blobs texts max-toks max-imgs fast-sc 0 iters nil 0))
+                        (t1 (sys-time-ns))
+                        (e2e-ns (fx- t1 t0))
+                        (hbm (ffi/ae-get-hbm-stats eng)))
+                   (print (cat "{\"engine\":\"alien-embed\",\"mode\":\"bench-vl\",\"fast_scaled\":"
+                               (if fast-sc "true" "false")
+                               ",\"items\":" (str nitems)
+                               ",\"e2e_ns\":" (str e2e-ns)
+                               ",\"iters\":" (str iters)
+                               ",\"hbm_bytes\":" (str (at hbm 7))
+                               ",\"kv_cache_bytes\":" (str (at hbm 6)) "}"))
+                   (ffi/ae-destroy eng)
+                   0)))))))))
+
+  (def main-entry () -> i64 (!io !fs-ro !ffi)
+    (let ((mode (env-str "AE_MODE" "bench-vit")))
+      (cond
+        ((equal mode "bench-vit") (run-bench-vit))
+        ((equal mode "bench-vl") (run-bench-vl))
+        (t (progn (print (cat "Unknown AE_MODE: " mode)) 1)))))
+
+  (main-entry))
