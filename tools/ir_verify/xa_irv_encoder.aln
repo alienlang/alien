@@ -189,7 +189,7 @@
     acc
     (let* ((d (car disps))
            (ins (if (or (fx= op 96) (fx= op 98) (fx= op 107) (fx= op 136)
-                        (fx= op 115) (fx= op 122) (fx= op 128) (fx= op 151) (fx= op 292) (fx= op 307) (fx= op 327))
+                        (fx= op 115) (fx= op 122) (fx= op 128) (fx= op 151) (fx= op 292) (fx= op 307) (fx= op 327) (fx= op 340))
                   (list op base d xr)
                   (list op xr base d))))
       (xav-gen-sse-mem-disps op xr base (cdr disps) (cons ins acc)))))
@@ -298,10 +298,10 @@
       (xav-gen-cross 197 (list (list 0 7 8 15) (list 0 4 5 12 13) (list 1 5 12 15) ids (list 0 1 2 3)))
       ;; SIB vector moves (210 load / 211 store) of every kind (movupd, movdqu, vmovupd, vmovdqu): REX.R/X/B and
       ;; VEX ~R/~X/~B, rsp/r12 bases, rbp/r13 disp0, r12/r13 indexes, scales 1 and 8, disp8/disp32 boundaries
-      (xav-gen-cross 210 (list (list 0 7 8 15) (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) vds (list 0 3) (list 0 1 2 3 4 5 6)))
-      (xav-gen-cross 211 (list (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) (list 0 7 8 15) vds (list 0 3) (list 0 1 2 3 4 5 6)))
-      (xav-gen-cross 210 (list (list 0 8 15) (list 0 4 5 12 13) (list 0 12) (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192) (list 0 2 3) (list 4 5 6)))
-      (xav-gen-cross 211 (list (list 0 4 5 12 13) (list 0 12) (list 0 8 15) (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192) (list 0 2 3) (list 4 5 6)))
+      (xav-gen-cross 210 (list (list 0 7 8 15) (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) vds (list 0 3) (list 0 1 2 3 4 5 6 7)))
+      (xav-gen-cross 211 (list (list 0 4 5 8 12 13) (list 0 1 5 8 12 13) (list 0 7 8 15) vds (list 0 3) (list 0 1 2 3 4 5 6 7)))
+      (xav-gen-cross 210 (list (list 0 8 15) (list 0 4 5 12 13) (list 0 12) (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192) (list 0 2 3) (list 4 5 6 7)))
+      (xav-gen-cross 211 (list (list 0 4 5 12 13) (list 0 12) (list 0 8 15) (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192) (list 0 2 3) (list 4 5 6 7)))
       ;; SHA-NI & SSE/SSSE3 opcodes 151..160 + paddb (179), pcmpgtb (181), minsd/maxsd (184, 185), paddq/psubq/subpd/pand (192..195)
       (xav-gen-sse-mem 151 (list 0 7 8 12 15) (list 0 4 5 12 13) (list 0 16 -16 256))
       (xav-gen-rr-ops (list 152 153 154 156 158 159 160 179 181 184 185 192 193 194 195 198 199 200 201 202 203 204 205 206
@@ -372,11 +372,32 @@
       (xav-gen-cross 336 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 337 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 7 31)))
       (xav-gen-cross 338 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 7 31)))
+      (xav-gen-zmm-int-ops)
       (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
       (xav-gen-cross 177 (list regs16))
       (xav-gen-cross 178 (list regs16)))))
+
+;; Sweep 512-bit AVX-512F+DQ EVEX `i64`/`i32` opcodes 339..357, 361 and 256-bit AVX2 `i32` opcodes 358..360.
+(def- xav-gen-zmm-int-ops ((acc list)) -> list
+  (let* ((r '(0 7 8 15)) (rrr (list r r r)) (bs '(0 4 5 8 12 13))
+         (rrs (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9))))
+    (->> acc
+      (xav-gen-sse-mem 339 r bs (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192))
+      (xav-gen-sse-mem 340 r bs (list 0 8 11 19 64 75 -64 128 -8192 8128 -8256 8192))
+      (xav-gen-rr-ops (list 341 343 361) rrs)
+      (xav-gen-sse-mem 342 r bs (list 0 8 11 -8 16 -1024 1016 -1032 1024))
+      (xav-gen-sse-mem 344 r bs (list 0 4 11 -4 8 -512 508 -516 512))
+      (xav-gen-cross 345 (list r r (list 0 1)))
+      (xav-gen-cross 346 rrr) (xav-gen-cross 347 rrr) (xav-gen-cross 348 rrr) (xav-gen-cross 349 rrr)
+      (xav-gen-cross 350 rrr) (xav-gen-cross 351 rrr) (xav-gen-cross 352 rrr) (xav-gen-cross 353 rrr)
+      (xav-gen-cross 354 (list r r (list 0 1 7 63)))
+      (xav-gen-cross 355 (list r r (list 0 1 7 63)))
+      (xav-gen-cross 356 (list r r (list 0 1 7 63)))
+      (xav-gen-cross 357 (list r r (list 0 1 7 31)))
+      (xav-gen-cross 358 rrr) (xav-gen-cross 359 rrr)
+      (xav-gen-cross 360 (list r r (list 0 1 7 31))))))
 
 ;; Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
 (def- xav-gen-fpx-ops ((acc list)) -> list
@@ -945,7 +966,12 @@
                     "(308 15 8) (309 2 5 -52) (309 8 12 75) (210 9 13 1 11 0 5) (211 12 8 15 64 3 5) "
                     "(310 15 8 12) (311 8 15 12) (312 12 8 15) (313 0 15 8) (314 15 8) "
                     "(315 15 8 12) (316 0 15 8) (317 15 8 12) (318 0 15 8) (319 15 8) (320 8 15) "
-                    "(321 15 8 12) (322 0 15 8) (323 15 8) (324 15 8 12) (325 0 15 8) (21)) ((46 1)) 0)"))
+                    "(321 15 8 12) (322 0 15 8) (323 15 8) (324 15 8 12) (325 0 15 8) "
+                    "(339 15 13 0) (339 8 12 64) (340 5 -72 0) (210 9 13 1 11 0 7) (211 12 8 15 64 3 7) "
+                    "(341 15 8) (342 2 5 -88) (342 8 12 11) (343 15 8) (344 2 5 -52) (344 8 12 75) "
+                    "(345 0 15 1) (345 15 8 0) (346 15 8 12) (347 8 15 12) (348 12 8 15) (349 0 15 8) "
+                    "(350 15 8 12) (351 8 8 8) (352 15 8 12) (353 0 15 8) (354 15 8 7) (355 0 15 5) "
+                    "(356 15 8 63) (357 0 15 31) (358 15 8 12) (359 0 15 8) (360 15 8 7) (361 15 8) (21)) ((46 1)) 0)"))
          (hex (cat "c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720"
                    "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8"
                    "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea"
@@ -959,12 +985,17 @@
                    "62527d4818f862f27d481855f362527d481884244b00000062517c48108c0d0b00000062117c48117cc401"
                    "62513c4858fc625104485cc462513c4859e762d104485ec062517c4851f8"
                    "62513c485dfc62d104485fc062523d48b8fc62d20548a8c0450f5ef8450f51c7"
-                   "c4413c5cfcc4c1045ec0c4417c51f8c4413c5dfcc4c1045fc0c3")))
+                   "c4413c5cfcc4c1045ec0c4417c51f8c4413c5dfcc4c1045fc0"
+                   "6251fe486f7d006251fe486f44240162f1fe487f85b8ffffff6251fe486f8c0d0b0000006211fe487f7cc401"
+                   "6252fd4859f862f2fd485955f56252fd485984240b0000006252fd487cf862f27d485855f362527d485884244b000000"
+                   "6273fd483bf8016253fd483bc7006251bd48d4fc62518548fbc46252bd4840e762d18548dbc06251bd48ebfc"
+                   "6251bd48efc06252bd4839fc62d285483dc062d1854873d00762d1fd4873f70562d1854872e03f62d17d4872e71f"
+                   "c4423d39fcc4c2053dc0c4c10572e00762527d4825f8c3")))
     (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-emit-elf-packed" "--args" args "--out-elf" path)
                       "AVX2 integer x86 encoder fixture")
       (if (null ok) (values nil msg)
         (let ((raw (read-file path)))
-          (if (and (fx>= (len raw) 620) (xav-enc-hex-at-p raw 192 hex 0))
+          (if (and (fx>= (len raw) 824) (xav-enc-hex-at-p raw 192 hex 0))
             (values t "avx2_int_bytes=OK")
             (values nil "AVX2 integer x86 fixture: text bytes differ")))))))
 

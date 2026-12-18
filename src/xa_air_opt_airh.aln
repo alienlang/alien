@@ -2833,14 +2833,14 @@
 ;;; 6. Wide 4-Acc / 8-Acc Bit-Exact `f64` Mode-A Reduction Vectorizer (512/256/128-Bit)
 ;;; ============================================================================
 
-;; Match `l.select (l.fcmp olt/ogt ...)` as `('vop a b)` for `'mmt` clamp/ReLU trees after if-conversion, or nil.
-(def xa-air-opt-lv-mmt-sel (a fx)
+;; Match `l.select` on float `l.fcmp` (`flt-p = t`) or signed `i64` compare (`flt-p = nil`) as `(vop a b)` for `'mmt`, or nil.
+(def xa-air-opt-lv-mmt-sel (a flt-p fx)
   (let* ((as (if (equal (xa-air-opt-loop-def-op a fx) "l.select") (xa-air-opt-loop-def-args a fx) nil))
-         (cs (if (and (fx= (xa-list-len as) 3) (equal (xa-air-opt-loop-def-op (nth 0 as) fx) "l.fcmp"))
-               (xa-air-opt-loop-def-args (nth 0 as) fx) nil))
-         (pr (if (and (fx= (xa-list-len cs) 3) (eq (xa-air-v-op-tag (nth 0 cs)) 'imm-sym)) (str (xa-air-v-op-arg1 (nth 0 cs))) nil))
-         (dir (if (or (null pr) (not (xa-air-opt-licm-var-p (nth 1 as))) (equal (nth 1 as) (nth 2 as))) nil
-                (xa-air-opt-lv-mm-dir pr (nth 1 cs) (nth 2 cs) (nth 1 as) (nth 2 as) t))))
+         (cm (if (fx= (xa-list-len as) 3) (xa-air-opt-lv-mmt-cmp (nth 0 as) fx) nil))
+         (ok-t (and (not (null cm)) (not (equal (nth 1 as) (nth 2 as)))
+                    (if flt-p (and (equal (xa-air-opt-loop-def-op (nth 0 as) fx) "l.fcmp") (xa-air-opt-licm-var-p (nth 1 as)))
+                      (not (equal (xa-air-opt-loop-def-op (nth 0 as) fx) "l.fcmp")))))
+         (dir (if (not ok-t) nil (xa-air-opt-lv-mm-dir (nth 0 cm) (nth 1 cm) (nth 2 cm) (nth 1 as) (nth 2 as) t))))
     (if (null dir) nil (list (car dir) (nth 1 as) (nth 2 as)))))
 
 ;; Allocate `n` `(name vty)` extra header params: `(eps . taken)`.
