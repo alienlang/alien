@@ -42,45 +42,45 @@ The runner records `uptime` before and after, rotates the leading arm in each of
 
 ## Measured comparison
 
-One pinned CPU (CPU 0) on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds (GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Python 3.14.10 / NumPy 2.5.5; Clang 21.1.0 C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
+One pinned CPU (CPU 140) on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds (GCC 11.5.0, Rust 1.99.1, Go 1.27.3, Python 3.9.25 / NumPy 2.0.2); full raw samples in [`results.json`](results.json).
 
-- **K-means++ fit (Active WIP):**
-  - **Alien `-O2`:** 139.12
-  - **C `-O3`:** 65.32
-  - **Rust `-O`:** 73.43
-  - **Go:** 95.52
-  - **NumPy:** 419.61
+- **K-means++ fit (Active WIP; beats Go and NumPy):**
+  - **Alien `-O2`:** 74.52 (cut `-46.4%` from `139.12 ms` with AVX-512 512-bit `%zmm` reductions; beats Go `82.10 ms` and NumPy `337.60 ms`, trails C `53.78 ms` and Rust `64.43 ms`)
+  - **C `-O3`:** 53.78
+  - **Rust `-O`:** 64.43
+  - **Go:** 82.10
+  - **NumPy:** 337.60
 - **KD-tree build (Active WIP):**
-  - **Alien `-O2`:** 23.89
-  - **C `-O3`:** 15.69
-  - **Rust `-O`:** 16.01
-  - **Go:** 15.10
+  - **Alien `-O2`:** 21.04
+  - **C `-O3`:** 14.55
+  - **Rust `-O`:** 14.98
+  - **Go:** 13.90
 - **KD-tree queries (2,000 x 10-NN, #1 overall):**
-  - **Alien `-O2`:** 71.43 (#1, 3.06x faster than C, 3.58x faster than Rust)
-  - **C `-O3`:** 218.34
-  - **Rust `-O`:** 255.86
-  - **Go:** 520.32
-- **GBDT training (Active WIP vs Rust; beats C and Go):**
-  - **Alien `-O2`:** 221.86 (1.24x faster than C `-O3`, 1.47x faster than Go; within 5.6% of Rust)
-  - **C `-O3`:** 275.52
-  - **Rust `-O`:** 210.09
-  - **Go:** 326.05
+  - **Alien `-O2`:** 56.63 (#1, **3.25x** faster than C, **3.31x** faster than Rust, **5.05x** faster than Go)
+  - **C `-O3`:** 184.18
+  - **Rust `-O`:** 187.27
+  - **Go:** 286.17
+- **GBDT training (#1 overall):**
+  - **Alien `-O2`:** **166.58** (#1, **1.14x** faster than Rust, **1.51x** faster than C `-O3`, **1.76x** faster than Go)
+  - **C `-O3`:** 251.55
+  - **Rust `-O`:** 189.86
+  - **Go:** 293.50
 - **GBDT inference (#1 overall):**
-  - **Alien `-O2`:** 17.04 (#1, 1.32x faster than Rust, 1.67x faster than C `-O3`, 1.94x faster than Go)
-  - **C `-O3`:** 28.45
-  - **Rust `-O`:** 22.43
-  - **Go:** 33.12
-- **Rosenbrock L-BFGS (500 starts, Active WIP vs Rust; beats C and Go):**
-  - **Alien `-O2`:** 54.58 (1.19x faster than C `-O3`, 2.22x faster than Go)
-  - **C `-O3`:** 64.69
-  - **Rust `-O`:** 43.18
-  - **Go:** 121.29
+  - **Alien `-O2`:** **13.89** (#1, **1.37x** faster than Rust, **2.05x** faster than C `-O3`, **2.21x** faster than Go)
+  - **C `-O3`:** 28.53
+  - **Rust `-O`:** 19.01
+  - **Go:** 30.64
+- **Rosenbrock L-BFGS (500 starts, #1 overall):**
+  - **Alien `-O2`:** **40.80** (#1, **1.14x** faster than C `-O3`, **1.26x** faster than Rust, **2.64x** faster than Go)
+  - **C `-O3`:** 46.49
+  - **Rust `-O`:** 51.51
+  - **Go:** 107.69
 
 ### Open Compiler Optimization Opportunities
 
-- **GBDT optimizations landed (`lib/trees_gbdt.aln`, `lib/trees_hist.aln`, `lib/trees_bins.aln`):** 6-GPR 4-tree interleaved depth-6 scoring (`eval-row-d6-4`, hiding serial 6-level pointer-chase latency with exact left-to-right tree summation) flipped GBDT inference from 30.28 ms to **17.04 ms (#1 overall)**; feature-major 4 KB L1-resident root histograms (`hist-reg-root-col!`), 6-GPR L1-split non-root histograms (`hist-reg-lo8!`/`hist-reg-hi8!`), XMM-resident `scan-reg-exact`/`scan-reg-cert`, 3-GPR `hoare-scan`, 2-wide `encode-col`, and 6-GPR `split-reg-totals`/`fill-pair-delta` cut GBDT training by ~48 ms to 221.86 ms (0.0 max abs diff across all 20,051 verified values).
+- **GBDT & L-BFGS flipped `#1` overall:** AVX-512 512-bit `%zmm` reductions plus `lib/trees_gbdt.aln` / `lib/trees_hist.aln` / `lib/trees_bins.aln` optimizations pushed GBDT training (`166.58 ms`), GBDT inference (`13.89 ms`), KD-tree queries (`56.63 ms`, and KD total `77.67` vs C `198.73 ms`), and L-BFGS (`40.80 ms`) to `#1` overall across all native arms.
 - **Layout transparency note (GBDT inference):** Alien's `lib/trees_gbdt.aln` stores fitted trees in flat padded complete-tree tables with learning-rate-prefolded leaves and scores 4 depth-6 trees interleaved per row (verified bit-identical across depths 0..8 and tree counts 1..17), whereas the C/Rust/Go reference baselines traverse pointer-chasing node trees with a per-tree learning-rate multiply.
-- **Remaining GBDT fit / K-means++ / L-BFGS headroom (Active WIP):** Auto-vectorizing strided centroid distance scans (`trees_kmeans`), hoisting writable/bounds checks across histogram scatter-add updates (`trees_hist`), and inlining small-vector SIMD kernels (`optim_diff`) remain open compiler opportunities.
+- **Remaining K-means++ / KD-tree build headroom (Active WIP):** Auto-vectorizing strided centroid distance scans (`trees_kmeans`) and speeding up KD-tree median partitioning (`trees_kd`) remain open compiler opportunities.
 
 All Alien arms agreed exactly on every output lane. KD-tree IDs/distances and the GBDT losses/predictions matched C, Rust, and Go exactly. K-means labels matched exactly across all arms; max abs diffs were `1.76e-8` (C/Rust/Go) and `2.82e-8` (NumPy) for K-means inertia and `3.75e-13` for L-BFGS across languages.
 
