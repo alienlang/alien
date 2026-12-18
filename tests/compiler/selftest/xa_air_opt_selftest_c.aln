@@ -328,7 +328,7 @@
               "loop-step0-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_nested" "l.ult") 1) "loop-nested-len-prop-bce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_rev" "l.ult") 1) "loop-affine-rev-bce")
-            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 2) (xa-air-opt-lv-st-dual-ok m "lp_fsub" 2 1))
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 3) (xa-air-opt-lv-st-triple-ok m "lp_fsub" 3 2 1))
               "loop-vec-fsub")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")
@@ -919,8 +919,14 @@
   (let* ((fn (xa-air-opt-licm-st-find-fn m fname)) (uf (if (null fn) nil (xa-air-opt-loop-unforce-fn fn))))
     (if (null uf) nil (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (list uf) (xa-air-mod-attrs m)))))
 
-;; Fixture `fname` of module `m` with its dual-width selects stripped (xa-air-opt-lv-avx2-strip-fn), as a one-function
+;; Fixture `fname` of module `m` with its 512-bit selects stripped (xa-air-opt-lv-avx512-strip-fn), as a one-function
 ;; module, or nil.
+(def xa-air-opt-lv-st-stripped-512 (m fname)
+  (let* ((fn (xa-air-opt-licm-st-find-fn m fname)) (sf (if (null fn) nil (xa-air-opt-lv-avx512-strip-fn fn))))
+    (if (null sf) nil (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (list sf) (xa-air-mod-attrs m)))))
+
+;; Fixture `fname` of module `m` with its 512- and 256-bit selects stripped (xa-air-opt-lv-avx2-strip-fn), as a
+;; one-function module, or nil.
 (def xa-air-opt-lv-st-stripped (m fname)
   (let* ((fn (xa-air-opt-licm-st-find-fn m fname)) (sf (if (null fn) nil (xa-air-opt-lv-avx2-strip-fn fn))))
     (if (null sf) nil (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (list sf) (xa-air-mod-attrs m)))))
@@ -929,10 +935,29 @@
 ;; over both arms, and, stripped to its 128-bit arm, `n2` vector stores, no 256-bit value or select, and verifies.
 (def xa-air-opt-lv-st-dual-ok (m fname (n4 i64) (n2 i64))
   (let ((sm (xa-air-opt-lv-st-stripped m fname)))
-    (and (fx= (xa-air-opt-loop-st-n m fname 'lv-avx2) 1) (fx= (xa-air-opt-loop-st-n m fname "v.zeroupper") 1)
+    (and (fx= (xa-air-opt-loop-st-n m fname 'lv-avx512) 0)
+         (fx= (xa-air-opt-loop-st-n m fname 'lv-avx2) 1) (fx= (xa-air-opt-loop-st-n m fname "v.zeroupper") 1)
          (fx= (xa-air-opt-loop-st-n m fname "v.store") n4) (fx= (xa-air-opt-loop-st-n m fname "l.cpu.has") 1)
          (not (null sm)) (fx= (xa-air-opt-loop-st-n sm fname "v.store") n2) (fx= (xa-air-opt-loop-st-n sm fname 'lv-avx2) 0)
          (fx= (xa-air-opt-loop-st-n sm fname "v.zeroupper") 0) (fx= (xa-air-opt-loop-st-n sm fname "l.cpu.has") 0)
+         (not (null (car (xa-air-verify-mod-opts sm t)))))))
+
+;; True when the triple-width fixture `fname` holds one `lv-avx512` and one `lv-avx2` select, two `v.zeroupper` exits,
+;; `n8` vector stores across all three arms, strips cleanly via `xa-air-opt-lv-avx512-strip-fn` to a verified dual-width
+;; module (`n4` stores), and strips cleanly via `xa-air-opt-lv-avx2-strip-fn` to a verified 128-bit module (`n2` stores).
+(def xa-air-opt-lv-st-triple-ok (m fname (n8 i64) (n4 i64) (n2 i64))
+  (let ((s5 (xa-air-opt-lv-st-stripped-512 m fname))
+        (sm (xa-air-opt-lv-st-stripped m fname)))
+    (and (fx= (xa-air-opt-loop-st-n m fname 'lv-avx512) 1) (fx= (xa-air-opt-loop-st-n m fname 'lv-avx2) 1)
+         (fx= (xa-air-opt-loop-st-n m fname "v.zeroupper") 2) (fx= (xa-air-opt-loop-st-n m fname "v.store") n8)
+         (fx= (xa-air-opt-loop-st-n m fname "l.cpu.has") 2)
+         (not (null s5)) (fx= (xa-air-opt-loop-st-n s5 fname 'lv-avx512) 0)
+         (fx= (xa-air-opt-loop-st-n s5 fname 'lv-avx2) 1) (fx= (xa-air-opt-loop-st-n s5 fname "v.zeroupper") 1)
+         (fx= (xa-air-opt-loop-st-n s5 fname "v.store") n4) (fx= (xa-air-opt-loop-st-n s5 fname "l.cpu.has") 1)
+         (not (null (car (xa-air-verify-mod-opts s5 t))))
+         (not (null sm)) (fx= (xa-air-opt-loop-st-n sm fname 'lv-avx512) 0)
+         (fx= (xa-air-opt-loop-st-n sm fname 'lv-avx2) 0) (fx= (xa-air-opt-loop-st-n sm fname "v.zeroupper") 0)
+         (fx= (xa-air-opt-loop-st-n sm fname "v.store") n2) (fx= (xa-air-opt-loop-st-n sm fname "l.cpu.has") 0)
          (not (null (car (xa-air-verify-mod-opts sm t)))))))
 
 ;; True when the revoked fixture `fname` keeps no `lv-wfh` header and no vector store and passes the AIR verifier.
@@ -969,7 +994,7 @@
                                            (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" "v.store") 2))
               "lv-wdiv2-slp")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_wdiv2") "lv-wdiv2-unforce")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-dual-ok m "lv_ms2" 4 2) "lv-ms2-slp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-triple-ok m "lv_ms2" 6 4 2) "lv-ms2-slp")
             (xa-air-opt-licm-st-check (and (xa-air-opt-lv-st-dual-ok m "lv_w4" 3 2)
                                            (fx= (xa-air-opt-loop-st-n m "lv_w4" "v.sqrt") 3)
                                            (fx= (xa-air-opt-loop-st-n m "lv_w4" "v.div") 3)
@@ -980,10 +1005,10 @@
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-unforce-ok m "lv_w4") "lv-w4-unforce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_wdiv2" 'lv-avx2) 1) "lv-wdiv2-w4")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lv_msraw" "v.store") 0) "lv-msraw-scalar")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-dual-ok m "lv_mssame" 4 2) "lv-mssame-slp")
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-triple-ok m "lv_mssame" 6 4 2) "lv-mssame-slp")
             (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_bcf" "l.fcmp") 1)
-                                           (fx= (xa-air-opt-lv-st-comm-n m "lv_bcf") 2)
-                                           (xa-air-opt-lv-st-dual-ok m "lv_bcf" 2 1))
+                                           (fx= (xa-air-opt-lv-st-comm-n m "lv_bcf") 3)
+                                           (xa-air-opt-lv-st-triple-ok m "lv_bcf" 3 2 1))
               "lv-bcf-commute")
             (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lv_bci" "l.fcmp") 0)
                                            (fx= (xa-air-opt-lv-st-comm-n m "lv_bci") 2)
