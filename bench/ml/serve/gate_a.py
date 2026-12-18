@@ -17,6 +17,7 @@ import asyncio
 import ctypes
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -152,6 +153,10 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
     med_abs = float(np.median(diff))
     max_abs = float(np.max(diff))
     top1_match = int(np.argmax(as_logits)) == int(np.argmax(ref_logits))
+    prefill_as_top3 = set(np.argsort(as_logits)[-3:].tolist())
+    prefill_ref_top3 = set(np.argsort(ref_logits)[-3:].tolist())
+    prefill_top3_match = (prefill_as_top3 == prefill_ref_top3)
+    assert prefill_top3_match, f"{name} prefill top-3 mismatch: AS={prefill_as_top3} vs PT={prefill_ref_top3}"
 
     # Teacher-forced 8-step decode logit parity vs PyTorch BF16 (verifies CUDA Graph B=1 decode path!)
     tf_min_cos = 1.0
@@ -178,13 +183,17 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
         assert lib.as_ffi_launch(h, slot) == 0 and lib.as_ffi_wait(h, slot) == 0
         dl = np.zeros(V, dtype=np.float32)
         assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, dl.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+        assert np.all(np.isfinite(dl)), f"{name} teacher-forced decode produced non-finite logits at step {step}"
         c_step = float(np.dot(dl, tf_ref[step]) / (np.linalg.norm(dl) * np.linalg.norm(tf_ref[step])))
+        assert math.isfinite(c_step), f"{name} teacher-forced decode non-finite cosine at step {step}"
         if c_step < tf_min_cos: tf_min_cos = c_step
         pos += 1
     assert tf_min_cos >= 0.9997, f"{name} teacher-forced decode min_cos={tf_min_cos}"
 
-    # Exact GPU top_k=3 membership test (verify sampled tokens across 8 seeds strictly lie inside top-3 logits!)
-    top3_set = set(np.argsort(dl)[-3:].tolist())
+    # Exact GPU top_k=3 agreement with PyTorch reference logits (AND sampled tokens across 8 seeds strictly inside ref top-3!)
+    as_top3_set = set(np.argsort(dl)[-3:].tolist())
+    pt_top3_set = set(np.argsort(tf_ref[7])[-3:].tolist())
+    assert as_top3_set == pt_top3_set, f"{name} top_k=3 ref mismatch: AS={as_top3_set} vs PT={pt_top3_set}"
     for sd in range(100, 108):
         lib.as_ffi_reset_step(h, 0, 1)
         assert lib.as_ffi_add_token(h, 0, ref_gen[7], pos - 1, 0, -1) == 0
@@ -192,7 +201,7 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
         assert lib.as_ffi_add_logits_row(h, 0, 0, 1000, 1000, 3, sd, pos - 1) == 0
         assert lib.as_ffi_launch(h, 0) == 0 and lib.as_ffi_wait(h, 0) == 0
         st_tok = int(lib.as_ffi_get_sampled(h, 0, 0))
-        assert st_tok in top3_set, f"{name} top_k=3 violation: sampled {st_tok} not in top3 {top3_set}"
+        assert st_tok in pt_top3_set, f"{name} top_k=3 violation: sampled {st_tok} not in PyTorch ref top3 {pt_top3_set}"
 
     # 32-token greedy decode via CUDA Graph bucket B=1 (fresh seq_slot=1)
     lib.as_ffi_reset_step(h, 0, 0)
@@ -257,10 +266,10 @@ def check_bf16_model(lib, name, mdir, check_multibatch=False):
         mb_ok = True
 
     lib.as_ffi_destroy(h)
-    assert cos >= 0.9998 and top1_match and med_abs <= 0.0625, f"{name} failed: cos={cos} med={med_abs} top1={top1_match}"
-    print(f"[PASS] Gate A BF16 {name}: cos={cos:.6f} tf8_min_cos={tf_min_cos:.6f} med={med_abs:.5f} top1=EXACT topk3=EXACT greedy={greedy_match}/32 multibatch={mb_ok}")
+    assert cos >= 0.9998 and top1_match and prefill_top3_match and med_abs <= 0.05, f"{name} failed: cos={cos} med={med_abs} top1={top1_match} top3={prefill_top3_match}"
+    print(f"[PASS] Gate A BF16 {name}: cos={cos:.6f} tf8_min_cos={tf_min_cos:.6f} med={med_abs:.5f} top1=EXACT prefill_top3=EXACT decode_topk3=EXACT greedy={greedy_match}/32 multibatch={mb_ok}")
     print(f"       AS={tok.decode(gen[:12])!r} | PT={tok.decode(ref_gen[:12])!r}")
-    return {"cos": cos, "tf8_decode_min_cos": tf_min_cos, "median_abs": med_abs, "max_abs": max_abs, "top1_exact": top1_match, "topk3_exact": True, "greedy_match_32": greedy_match, "multibatch_padded": mb_ok}
+    return {"cos": cos, "tf8_decode_min_cos": tf_min_cos, "median_abs": med_abs, "max_abs": max_abs, "top1_exact": top1_match, "prefill_top3_exact": prefill_top3_match, "topk3_exact": True, "greedy_match_32": greedy_match, "multibatch_padded": mb_ok}
 
 def check_awq_exact_dequant(lib, name, mdir):
     # Independent pure-AutoAWQ FP16 reference (NO BF16 rounding mask!)
@@ -291,9 +300,18 @@ def check_awq_exact_dequant(lib, name, mdir):
     assert h != 0
     max_err = float(lib.as_engine_verify_awq_dequant(ctypes.c_void_p(h), 0, ref_fp32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), N, K))
     assert max_err == 0.0, f"{name} AWQ exact FP16 dequant err={max_err}"
+    # Negative test: verify NaN / Inf reference values fail closed (< 0) instead of silently passing!
+    ref_nan = ref_fp32.copy()
+    ref_nan[0, 0] = np.float32("nan")
+    nan_rc = float(lib.as_engine_verify_awq_dequant(ctypes.c_void_p(h), 0, ref_nan.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), N, K))
+    assert nan_rc < 0.0, f"{name} AWQ verifier failed to reject NaN: rc={nan_rc}"
+    ref_nan[0, 0] = np.float32("inf")
+    inf_rc = float(lib.as_engine_verify_awq_dequant(ctypes.c_void_p(h), 0, ref_nan.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), N, K))
+    assert inf_rc < 0.0, f"{name} AWQ verifier failed to reject Inf: rc={inf_rc}"
 
-    # Verify ALL 4 AWQ kernel dispatch paths (M=1 GEMV, M=16 Marlin<1>, M=32 Marlin<2>, M=48 dequant+cuBLASLt)
-    # produce identical top-1 & cosine >= 0.9995 on decode logits (proving qw_col/scales_col/zeros_col + MMA math!)
+    # Verify ALL AWQ kernel dispatch paths:
+    # M=1 (k_awq_gemv_m1_lop3), M=16/32/48 (k_awq_marlin_v4<1/2/3>),
+    # plus M=384 (Marlin-V4<4> upper boundary) vs M=385 (production k_awq_dequant_to_bf16 + cuBLASLt path)!
     tok = AutoTokenizer.from_pretrained(mdir)
     ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
     V = lib.as_ffi_get_info(h, 4)
@@ -325,20 +343,52 @@ def check_awq_exact_dequant(lib, name, mdir):
         assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
         return arr, int(lib.as_ffi_get_sampled(h, 1, 0))
 
-    l_m1, t_m1   = run_decode_batch(1)   # k_awq_w4a16_gemv_direct<1>
-    l_m16, t_m16 = run_decode_batch(16)  # k_awq_marlin_mma<1>
-    l_m32, t_m32 = run_decode_batch(32)  # k_awq_marlin_mma<2>
-    l_m48, t_m48 = run_decode_batch(48)  # k_awq_dequant_to_bf16 + cuBLASLt
+    def run_prefill_boundary(total_tokens):
+        # Launch a prefill step with exactly `total_tokens` tokens (testing 384 Marlin-V4<4> vs 385 dequant+cuBLASLt)
+        # using `ids` repeated as identical sequences in slots 60.. (with tail padded by one shorter sequence)
+        lib.as_ffi_reset_step(h, 0, 0)
+        rem = total_tokens
+        slot_i = 60
+        off = 0
+        blk_cur = 250
+        first_logits_added = False
+        while rem > 0:
+            chunk = len(ids) if rem >= len(ids) else rem
+            cb = (chunk + 15) // 16
+            for lb in range(cb):
+                assert lib.as_ffi_add_block_delta(h, 0, slot_i, lb, blk_cur) == 0
+                blk_cur += 1
+            for i in range(chunk):
+                assert lib.as_ffi_add_token(h, 0, ids[i], i, slot_i, -1) >= 0
+            assert lib.as_ffi_add_prefill_seq(h, 0, slot_i, off, chunk, chunk) == 0
+            if not first_logits_added:
+                assert lib.as_ffi_add_logits_row(h, 0, off + chunk - 1, 0, 1000, 0, 42, chunk - 1) == 0
+                first_logits_added = True
+            off += chunk
+            rem -= chunk
+            slot_i += 1
+        assert lib.as_ffi_launch(h, 0) == 0 and lib.as_ffi_wait(h, 0) == 0
+        arr = np.zeros(V, dtype=np.float32)
+        assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
+        return arr, int(lib.as_ffi_get_sampled(h, 0, 0))
+
+    l_m1, t_m1   = run_decode_batch(1)   # k_awq_gemv_m1_lop3<2>
+    l_m16, t_m16 = run_decode_batch(16)  # k_awq_marlin_v4<1>
+    l_m32, t_m32 = run_decode_batch(32)  # k_awq_marlin_v4<2>
+    l_m48, t_m48 = run_decode_batch(48)  # k_awq_marlin_v4<3>
+    l_384, t_384 = run_prefill_boundary(384)  # k_awq_marlin_v4<4> upper boundary
+    l_385, t_385 = run_prefill_boundary(385)  # k_awq_dequant_to_bf16 + cuBLASLt serving path
     lib.as_ffi_destroy(h)
 
     cos16 = float(np.dot(l_m1, l_m16) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m16)))
     cos32 = float(np.dot(l_m1, l_m32) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m32)))
     cos48 = float(np.dot(l_m1, l_m48) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m48)))
-    assert min(cos16, cos32, cos48) >= 0.9995 and t_m1 == t_m16 == t_m32 == t_m48, (
-        f"{name} AWQ kernel mismatch: cos=({cos16:.5f},{cos32:.5f},{cos48:.5f}) top1=({t_m1},{t_m16},{t_m32},{t_m48})"
+    cos_b = float(np.dot(l_384, l_385) / (np.linalg.norm(l_384) * np.linalg.norm(l_385)))
+    assert min(cos16, cos32, cos48, cos_b) >= 0.9995 and t_m1 == t_m16 == t_m32 == t_m48 and t_384 == t_385 == t0_tok, (
+        f"{name} AWQ kernel mismatch: cos=({cos16:.5f},{cos32:.5f},{cos48:.5f},384v385={cos_b:.5f}) top1=({t_m1},{t_m16},{t_m32},{t_m48}; {t_384},{t_385})"
     )
-    print(f"[PASS] Gate A AWQ {name}: dequant_err=0.000000 | M=1 vs M=16/32/48 cos=({cos16:.6f},{cos32:.6f},{cos48:.6f}) top1=ALL_EXACT({tok.decode([t_m1])!r})")
-    return {"max_abs_err": max_err, "cos_m1_m16": cos16, "cos_m1_m32": cos32, "cos_m1_m48": cos48, "top1_all_exact": True}
+    print(f"[PASS] Gate A AWQ {name}: prod_dequant_err=0.000000 | M=1 vs 16/32/48 cos=({cos16:.6f},{cos32:.6f},{cos48:.6f}) | 384 vs 385 cos={cos_b:.6f} top1=ALL_EXACT")
+    return {"max_abs_err": max_err, "cos_m1_m16": cos16, "cos_m1_m32": cos32, "cos_m1_m48": cos48, "cos_384_385": cos_b, "top1_all_exact": True}
 
 async def check_awq_live_marlin_consistency(name, mdir, port):
     proc, ready_ms = start_server(mdir, port)
@@ -398,14 +448,21 @@ async def check_end_to_end_http_and_stress(port):
             {"prompt": "hi", "presence_penalty": 0.5},
             {"prompt": "hi", "logit_bias": {"1": 1.0}},
             {"prompt": "hi", "temperature": "hot"},
+            {"prompt": "hi", "temperature": 1e19},
+            {"prompt": "hi", "temperature": 1e308},
+            {"prompt": "hi", "temperature": 100.1},
+            {"prompt": "hi", "top_p": 0.0005},
+            {"prompt": "hi", "seed": 999999999999999999999999999},
+            {"prompt": "hi", "top_k": 999999999999999999999999999},
+            {"prompt": "hi", "max_tokens": 999999999999999999999999999},
             {"prompt": "hi", "stream": "yes"},
         ]
         for bc in bad_cases:
             st, _ = http_req(port, "/v1/completions", bc)
             assert st == 400, f"Expected 400 for {bc}, got {st}"
         st, ok_lp = http_req(port, "/v1/completions", {"prompt": "Hello", "max_tokens": 4, "logprobs": False, "temperature": 0.0})
-        assert st == 200, f"logprobs=false should be 200, got {st}"
-        print(f"[PASS] Gate A HTTP 400 strict validation ({len(bad_cases)}/{len(bad_cases)} rejected + logprobs=false allowed)")
+        assert st == 200 and ok_lp.get("created", 0) >= 1700000000, f"Server died or non-Unix created timestamp: {st} {ok_lp}"
+        print(f"[PASS] Gate A HTTP 400 strict validation ({len(bad_cases)}/{len(bad_cases)} rejected incl. temp=1e19, top_p=0.0005 & bignums, Unix created OK)")
 
         # 2. /v1/chat/completions real special-token encoding parity vs HF apply_chat_template
         msgs = [{"role": "system", "content": "You are concise."}, {"role": "user", "content": "What is 2 + 2?"}]
@@ -550,6 +607,98 @@ async def check_end_to_end_http_and_stress(port):
     finally:
         stop_server(proc)
 
+    # 6b. 68-way (>64 parking cap overflow!) cold shared-prefix coalescing + direct in-scheduler bypass proof:
+    # Run on a chunked-prefill server (`--max-num-batched-tokens 2048`) with a ~7,518-token cold prefix
+    # (4 chunks: 2048 + 2048 + 2048 + 1374).
+    # 1) Start 1 cold leader and wait for `/health` active>=1 & cold_leaders>=1.
+    # 2) Enqueue 67 matching cold followers behind it and wait for `/health` cold_leaders>=1 & waiting>=67
+    #    (failing closed before sending either unrelated request if polling times out!).
+    # 3) Send 2 unrelated short prompts strictly BEHIND all 67 cold followers.
+    # 4) Assert directly from `/health` that the sealed binary recorded:
+    #      - cold_overflow_defers >= 3 (full 64-entry parking bucket + >=3 overflow followers deferred)
+    #      - cold_bypass_admits >= 2   (both unrelated prompts admitted while `deferred-rev` was non-empty
+    #                                   and `cold-leaders` was STILL active, strictly BEFORE prefix release!)
+    #      - 1/68 cold leader, 67/68 exact cached (`expected_cached` tokens each)
+    #      - unrelated_max < earliest_follower!
+    ovf_port = port + 10
+    ovf_proc, _ = start_server(mdir, ovf_port, extra_args=["--max-num-batched-tokens", "2048"])
+    try:
+        cold_p = "Cold shared-prefix coalescing overflow proof unique-seed-987654321. " + ("Distributed systems memory safety and zero-copy Radix prefix trees for GPU inference. " * 500)
+        cold_ptoks = len(tok.encode(cold_p))
+        expected_cached = ((cold_ptoks - 1) // 16) * 16
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=128)) as sess:
+            async with sess.get(f"http://127.0.0.1:{ovf_port}/health") as r:
+                await r.json()
+            t_start = time.perf_counter()
+            async def one_cold(i):
+                async with sess.post(f"http://127.0.0.1:{ovf_port}/v1/completions",
+                                     json={"prompt": cold_p, "max_tokens": 8, "temperature": 0.0}) as r:
+                    assert r.status == 200
+                    d = await r.json()
+                    return d["usage"]["prompt_tokens"], d["usage"]["prompt_tokens_details"]["cached_tokens"], time.perf_counter() - t_start
+            async def one_unrelated(k):
+                async with sess.post(f"http://127.0.0.1:{ovf_port}/v1/completions",
+                                     json={"prompt": f"Unrelated quick prompt #{k}: 2+2=", "max_tokens": 1, "temperature": 0.0}) as r:
+                    assert r.status == 200
+                    return (await r.json())["choices"][0]["text"], time.perf_counter() - t_start
+
+            leader_task = asyncio.create_task(one_cold(0))
+            deadline_l = time.perf_counter() + 5.0
+            leader_obs = None
+            while time.perf_counter() < deadline_l:
+                async with sess.get(f"http://127.0.0.1:{ovf_port}/health") as hr:
+                    hd = await hr.json()
+                if int(hd.get("active", 0)) >= 1 and int(hd.get("cold_leaders", 0)) >= 1:
+                    leader_obs = (hd, time.perf_counter() - t_start)
+                    break
+                await asyncio.sleep(0.002)
+            assert leader_obs is not None, "Timed out waiting for cold leader to become active!"
+
+            foll_tasks = [asyncio.create_task(one_cold(i)) for i in range(1, 68)]
+            obs_before = None
+            deadline_poll = time.perf_counter() + 5.0
+            while time.perf_counter() < deadline_poll:
+                async with sess.get(f"http://127.0.0.1:{ovf_port}/health") as hr:
+                    hd = await hr.json()
+                if int(hd.get("cold_leaders", 0)) >= 1 and int(hd.get("waiting", 0)) >= 67:
+                    obs_before = (hd, time.perf_counter() - t_start)
+                    break
+                await asyncio.sleep(0.002)
+            assert obs_before is not None, "Polling timed out before observing cold_leaders>=1 and waiting>=67!"
+            # Send unrelated short requests ONLY AFTER all 67 cold followers are queued ahead of them!
+            unrel_res = await asyncio.gather(one_unrelated(0), one_unrelated(1))
+            async with sess.get(f"http://127.0.0.1:{ovf_port}/health") as hr_after:
+                hd_after = await hr_after.json()
+            cold_res = await asyncio.gather(leader_task, *foll_tasks)
+    finally:
+        stop_server(ovf_proc)
+
+    hd_pre, t_obs = obs_before
+    cold_hits = [c for _, c, _ in cold_res]
+    follower_times = [t for _, c, t in cold_res if c > 0]
+    leader_times = [t for _, c, t in cold_res if c == 0]
+    unrel_max_t = max(t for _, t in unrel_res)
+    follower_min_t = min(follower_times) if follower_times else 0.0
+    cold_max_t = max(t for _, _, t in cold_res)
+    n_cold = sum(1 for c in cold_hits if c == 0)
+    n_exact_warm = sum(1 for c in cold_hits if c == expected_cached)
+    assert int(hd_after.get("cold_overflow_defers", 0)) >= 3, (
+        f"Did not overflow 64-entry parking bucket: hd_after={hd_after}"
+    )
+    assert int(hd_after.get("cold_bypass_admits", 0)) >= 2, (
+        f"Unrelated requests did not bypass full 64-parked + >=3 overflow BEFORE cold prefix release: hd_after={hd_after}"
+    )
+    assert n_cold == 1 and n_exact_warm == 67, f"Cold coalescing failed: cold={n_cold}, exact_warm={n_exact_warm} (expected={expected_cached}, unique={set(cold_hits)})"
+    assert unrel_max_t < follower_min_t, f"Unrelated requests HOL-blocked behind >64 cold followers: unrel_max={unrel_max_t*1000:.1f}ms >= earliest_follower={follower_min_t*1000:.1f}ms"
+    print(f"[PASS] Gate A 68-way Cold Prefix Coalescing (>64 cap overflow) + pre-release bypass proof: pre=/health(cold_leaders={hd_pre['cold_leaders']},waiting={hd_pre['waiting']}@{t_obs*1000:.0f}ms); post=/health(cold_overflow_defers={hd_after['cold_overflow_defers']},cold_bypass_admits={hd_after['cold_bypass_admits']}); 1/68 cold, 67/68 exact cached ({expected_cached}/{cold_ptoks} toks); unrelated_max={unrel_max_t*1000:.0f}ms < earliest_follower={follower_min_t*1000:.0f}ms")
+    out["cold_coalesce_68way"] = {
+        "pre_health": hd_pre, "pre_observed_ms": round(t_obs*1000, 1),
+        "post_unrelated_health": hd_after,
+        "cold": n_cold, "exact_warm": n_exact_warm, "expected_cached_toks": expected_cached, "prompt_toks": cold_ptoks,
+        "unrel_max_ms": round(unrel_max_t*1000, 1), "earliest_follower_ms": round(follower_min_t*1000, 1),
+        "leader_ms": round(leader_times[0]*1000, 1), "cold_tail_ms": round(cold_max_t*1000, 1),
+    }
+
     # 8. Forced Radix Eviction under tight KV pool (--max-kv-blocks 96!) + Qwen3 ChatML check
     proc_ev, _ = start_server(MODELS["qwen3_bf16"], port + 1, extra_args=["--max-kv-blocks", "96"])
     try:
@@ -585,6 +734,14 @@ async def main():
     print(f"Binary: {BIN}  SHA-256={report['binary_sha256']}")
     print(f"CUDA.a: {report['cuda_a']}  SHA-256={report['cuda_a_sha256']}")
     print(f"CUDA.so:{SO}  SHA-256={report['cuda_so_sha256']}")
+    # 0. Tokenizer broker expiry & confirmed handoff boundary self-test on exact sealed binary
+    br_p = subprocess.run([BIN, "--selftest-broker"], capture_output=True, text=True, timeout=15)
+    assert br_p.returncode == 0 and "[selftest-broker PASS]" in br_p.stdout, (
+        f"Broker expiry/handoff selftest failed: rc={br_p.returncode} out={br_p.stdout!r} err={br_p.stderr!r}"
+    )
+    print(f"[PASS] Gate A Tokenizer Broker Expiry & Confirmed Handoff: {br_p.stdout.strip()}")
+    report["broker_expiry_selftest"] = br_p.stdout.strip()
+
     lib = load_cuda_lib()
     report["bf16_llama3"] = check_bf16_model(lib, "Llama-3.1-8B-Instruct", MODELS["llama3_bf16"], check_multibatch=True)
     report["bf16_qwen3"]  = check_bf16_model(lib, "Qwen3-8B", MODELS["qwen3_bf16"], check_multibatch=True)
@@ -594,10 +751,19 @@ async def main():
     report["awq_live_qwen3"]  = await check_awq_live_marlin_consistency("Qwen3-8B-AWQ", MODELS["qwen3_awq"], 18092)
     report["e2e_http_stress"] = await check_end_to_end_http_and_stress(18093)
 
-    out_path = f"{ROOT}/results/gate_a_v8.json"
+    report["checks"] = [
+        "broker_expiry_and_confirmed_handoff",
+        "bf16_llama3", "bf16_qwen3", "awq_dequant_and_paths_llama3", "awq_dequant_and_paths_qwen3",
+        "awq_live_llama3", "awq_live_qwen3", "http400_and_dos_bignum_guard", "chat_llama3_special_tokens",
+        "cross_token_ascii_and_utf8_stop", "gpu_topk_topp_philox", "40way_2k_prefix_cascade_burst",
+        "unicode_tokenizer_parity_and_long_prefill", "68way_cold_prefix_coalescing",
+        "kv_5state_conservation", "qwen3_chatml_and_forced_deep_eviction"
+    ]
+    report["checks_passed"] = len(report["checks"])
+    out_path = os.environ.get("ALIEN_SERVE_GATE_OUT", f"{ROOT}/gate_a.json")
     with open(out_path, "w") as f:
         json.dump(report, f, indent=2)
-    print(f"\n========== ALL GATE A v8 CHECKS PASSED 100% (saved {out_path}) ==========")
+    print(f"\n========== ALL {report['checks_passed']}/{report['checks_passed']} GATE A v8 CHECKS PASSED 100% (saved {out_path}) ==========")
 
 if __name__ == "__main__":
     asyncio.run(main())

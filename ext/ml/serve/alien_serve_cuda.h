@@ -158,6 +158,8 @@ int64_t as_ffi_create(const char* model_dir, int64_t mem_util_milli, int64_t max
 void    as_ffi_destroy(int64_t handle);
 int64_t as_ffi_get_info(int64_t handle, int64_t field_idx);
 void    as_ffi_reset_step(int64_t handle, int64_t slot, int64_t is_pure_decode);
+void    as_ffi_set_pure_decode(int64_t handle, int64_t slot, int64_t is_pure_decode);
+int64_t as_ffi_unix_time_sec(void);
 int64_t as_ffi_add_block_delta(int64_t handle, int64_t slot, int64_t seq_slot, int64_t logical_blk, int64_t phys_blk);
 int64_t as_ffi_add_token(int64_t handle, int64_t slot, int64_t tok_id, int64_t pos, int64_t seq_slot, int64_t prev_out_idx);
 int64_t as_ffi_add_decode_row(int64_t handle, int64_t slot, int64_t seq_slot, int64_t kv_len);
