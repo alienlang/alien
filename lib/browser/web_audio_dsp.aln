@@ -393,10 +393,16 @@
       ((fx>= k 2) (delay-num-secs (fx- k 2) (cons (list 0.0 0.0 1.0) acc)))
       (t (reverse (cons (list 0.0 1.0 0.0) acc)))))
 
-  ;; Convert monic `(c1 . c2)` pairs to `(1.0, c1, c2)` numerator triples.
-  (def- quads-to-num-triples ((qs (list (pair f64 f64))) (acc (list (list f64)))) -> (list (list f64))
-    (if (null qs) (reverse acc)
-      (quads-to-num-triples (cdr qs) (cons (list 1.0 (car (car qs)) (cdr (car qs))) acc))))
+  ;; Convert monic `(c1 . c2)` pairs to `(b0, b1, b2)` numerator triples, optionally folding one odd leading
+  ;; delay `z^-1` into a linear factor `(c1 . 0.0)` as `(0.0, 1.0, c1)` so order <= 20 always fits in <= 10 SOS.
+  (def- quads-to-num-triples ((qs (list (pair f64 f64))) (odd-del bool) (acc (list (list f64))))
+      -> (pair bool (list (list f64)))
+    (cond
+      ((null qs) (cons odd-del (reverse acc)))
+      ((and odd-del (f64= (cdr (car qs)) 0.0))
+       (quads-to-num-triples (cdr qs) nil (cons (list 0.0 1.0 (car (car qs))) acc)))
+      (t
+       (quads-to-num-triples (cdr qs) odd-del (cons (list 1.0 (car (car qs)) (cdr (car qs))) acc)))))
 
   ;; Scale first numerator triple by `g0` (creating `(g0, 0, 0)` if empty).
   (def- apply-num-gain ((ns (list (list f64))) (g0 f64)) -> (list (list f64))
@@ -480,9 +486,13 @@
                     (match (factor-monic mon-b)
                       ((res/Err e) (res/Err e))
                       ((res/Ok num-qs)
-                       (let* ((n-secs (apply-num-gain
-                                        (append (delay-num-secs k-del nil)
-                                                (quads-to-num-triples num-qs nil))
+                       (let* ((odd-del (and (fx= (fxand k-del 1) 1)
+                                            (fx> (fx+ (fx/ (fx+ k-del 1) 2) (len num-qs))
+                                                 (WEB-AUDIO-MAX-IIR-SECTIONS))))
+                              (nt-pr (quads-to-num-triples num-qs odd-del nil))
+                              (rem-del (if (and odd-del (not (car nt-pr))) (fx- k-del 1) k-del))
+                              (n-secs (apply-num-gain
+                                        (append (delay-num-secs rem-del nil) (cdr nt-pr))
                                         g0))
                               (sos (zip-sos n-secs den-qs nil))
                               (n-sec (fx/ (len sos) 5)))
