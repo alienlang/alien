@@ -1,11 +1,18 @@
 ;;; xa_comp_types_apply.aln -- Higher-order builtins, call dispatcher (`xa-gtyp-apply-call-val`), uvar erasure, flags, `mv-let` binding
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;; Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
-;; its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
+;; Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply`/`spawn` through an unknown or bare `fn` callee
+;; checks its arguments as `any` parameters would; dispatches by leading char so non-HO builtins exit in O(1).
 (def- xa-gtyp-eval-ho-bi (hn argc args_orig arg_vals env state dyn)
-  (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state
-    (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
+  (if (fx= (len hn) 0)
+    nil
+    (case (at hn 0)
+      ((97 115)
+       (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state
+         (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
+      ((102 109 112 120)
+       (xa-gtyp-eval-ho-bi-core hn argc args_orig arg_vals env state dyn))
+      (else nil))))
 
 ;; Checks that every callable member of `ft` (a single `fn` or a union of functions) has an effect allowed in `state`.
 (def- xa-gtyp-chk-fn-eff-list (hn ms state subst)
@@ -1291,28 +1298,32 @@
   (let* ((hn (xa-bi-name hn))
          (_dop (xa-trdyn-bi-opaque hn arg_vals state dyn))
          (_nte (xa-nt-gchk-call hn argc arg_vals state dyn))
-         (fast-bi (if (xa-nt-cast-head-p hn) 'slow (xa-gtyp-apcv-fast-bi hn argc arg_vals state))))
+         (is-ntc (xa-nt-cast-head-p hn))
+         (fast-bi (if is-ntc 'slow (xa-gtyp-apcv-fast-bi hn argc arg_vals state)))
+         (c0 (if (fx> (len hn) 0) (at hn 0) 0)))
     (cond
-      ((xa-nt-cast-head-p hn) (cons (xa-nt-gcast-term args_orig state) dyn))
+      (is-ntc (cons (xa-nt-gcast-term args_orig state) dyn))
       ((not (eq fast-bi 'slow)) (cons fast-bi dyn))
-      ((equal hn "__xa_raw_f64_ref") (cons "f64" dyn))
-      ((equal hn "__xa_raw_i64_ref") (cons "i64" dyn))
-      ((xa-set-has hn " __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p ") (cons "bool" dyn))
+      ((and (fx= c0 95) (equal hn "__xa_raw_f64_ref")) (cons "f64" dyn))
+      ((and (fx= c0 95) (equal hn "__xa_raw_i64_ref")) (cons "i64" dyn))
+      ((and (fx= c0 95) (xa-set-has hn " __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p ")) (cons "bool" dyn))
       ((and (or (equal hn "vec-set") (equal hn "put")) (fx= argc 3))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig (xa-gtyp-vecset-strict-exps args_orig arg_vals (car dyn)) state dyn)))
          (xa-gtyp-upd-keep-neg hn (cdr arg_vals) (xa-gtyp-eval-vecset hn args_orig arg_vals state dyn) state)))
-      ((and (equal hn "vec-push") (xa-vlu-bi-p hn argc))
+      ((and (fx= c0 118) (equal hn "vec-push") (xa-vlu-bi-p hn argc))
        (xa-vlu-eval-bi hn argc args_orig arg_vals env state dyn))
-      ((or (equal hn "error") (equal hn "__xa_contract_fail") (equal hn "not")
-           (xa-set-has hn " vec __xa_raw_f64_struct __xa_raw_i64_struct ")
+      ((or (and (fx= c0 101) (equal hn "error"))
+           (and (fx= c0 95) (equal hn "__xa_contract_fail"))
+           (and (fx= c0 110) (equal hn "not"))
+           (and (or (fx= c0 118) (fx= c0 95)) (xa-set-has hn " vec __xa_raw_f64_struct __xa_raw_i64_struct "))
            (and (or (equal hn "vec-ref") (equal hn "at")) (fx= argc 2))
-           (and (equal hn "vec-make") (fx= argc 2))
+           (and (fx= c0 118) (equal hn "vec-make") (fx= argc 2))
            (xa-vlu-bi-p hn argc) (xa-gtyp-packed-bi-p hn argc))
        (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
          (cond
            ((or (equal hn "error") (equal hn "__xa_contract_fail")) (cons "__err__" dyn))
            ((equal hn "not") (cons "bool" dyn))
-           ((xa-set-has hn " vec __xa_raw_f64_struct __xa_raw_i64_struct ") (xa-gtyp-eval-vec hn args_orig arg_vals state dyn))
+           ((and (or (fx= c0 118) (fx= c0 95)) (xa-set-has hn " vec __xa_raw_f64_struct __xa_raw_i64_struct ")) (xa-gtyp-eval-vec hn args_orig arg_vals state dyn))
            ((or (equal hn "vec-ref") (equal hn "at"))
             (xa-gtyp-eval-vecref hn args_orig arg_vals env state
               (if (equal hn "at") (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn) dyn)))
@@ -1325,8 +1336,7 @@
                   (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))))))))
       (t (xa-gtyp-apcv-bi-slow hn args_orig arg_vals env state dyn argc)))))
 
-;; Fast monomorphic typing lookup for a handful of builtins keyed by `(at hn 0)`; returns the result base type or
-;; `'slow` to fall through.
+;; Fast monomorphic typing lookup for hot builtins keyed by `(at hn 0)`; returns the result base type or `'slow`.
 (def- xa-gtyp-apcv-fast-bi (hn argc arg_vals state)
   (if (and (null (vec-ref state 10)) (fx> (len hn) 0))
     (case (at hn 0)
@@ -1336,14 +1346,23 @@
            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "i64"))) "i64" 'slow))
          'slow))
       (99
-       (if (and (equal argc 2) (equal hn "cat"))
-         (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)))
-           (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "str"))) "str" 'slow))
-         'slow))
+       (cond
+         ((and (equal argc 2) (equal hn "cat"))
+          (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)))
+            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "str"))) "str" 'slow)))
+         ((and (equal argc 3) (equal hn "cat"))
+          (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)) (t2 (nth 2 arg_vals)))
+            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "str")) (or (null t2) (equal t2 "str"))) "str" 'slow)))
+         ((and (equal argc 2) (equal hn "char-code-at"))
+          (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)))
+            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "i64"))) "i64" 'slow)))
+         (t 'slow)))
       (101 (if (and (equal argc 2) (or (equal hn "eq") (equal hn "equal"))) (xa-trdyn-eq-chk arg_vals state "bool") 'slow))
       (102
        (cond
          ((and (equal argc 1) (equal hn "f64p")) "bool")
+         ((and (equal argc 1) (equal hn "fx-"))
+          (let ((t0 (car arg_vals))) (if (or (null t0) (equal t0 "i64")) "i64" 'slow)))
          ((and (equal argc 2) (fx>= (len hn) 3) (fx= (at hn 1) 120))
           (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)))
             (if (and (or (null t0) (equal t0 "i64")) (or (null t1) (equal t1 "i64")))
@@ -1353,13 +1372,33 @@
                 (t 'slow))
               'slow)))
          (t 'slow)))
-      (109 (if (and (equal argc 1) (equal hn "mapp")) "bool" 'slow))
-      (110 (if (and (equal argc 1) (xa-str-in hn "null" "not" "numberp")) "bool" 'slow))
+      (109
+       (cond
+         ((and (equal argc 1) (equal hn "mapp")) "bool")
+         ((and (equal argc 1) (equal hn "map-len"))
+          (let ((t0 (car arg_vals))) (if (or (null t0) (equal t0 "map")) "i64" 'slow)))
+         (t 'slow)))
+      (110
+       (cond
+         ((and (equal argc 1) (xa-str-in hn "null" "not" "numberp")) "bool")
+         ((and (equal argc 1) (equal hn "number-to-string"))
+          (let ((t0 (car arg_vals))) (if (or (null t0) (equal t0 "i64") (equal t0 "int")) "str" 'slow)))
+         (t 'slow)))
       (112 (if (and (equal argc 1) (equal hn "pairp")) "bool" 'slow))
       (115
        (cond
          ((and (equal argc 1) (equal hn "str")) "str")
          ((and (equal argc 1) (or (equal hn "symbolp") (equal hn "stringp"))) "bool")
+         ((and (equal argc 1) (equal hn "string-length"))
+          (let ((t0 (car arg_vals))) (if (or (null t0) (equal t0 "str")) "i64" 'slow)))
+         ((and (equal argc 1) (equal hn "symbol-to-string"))
+          (let ((t0 (car arg_vals))) (if (or (null t0) (equal t0 "sym") (equal t0 "bool") (equal t0 "nil")) "str" 'slow)))
+         ((and (equal argc 3) (or (equal hn "sub") (equal hn "substring")))
+          (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)) (t2 (nth 2 arg_vals)))
+            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "i64")) (or (null t2) (equal t2 "i64"))) "str" 'slow)))
+         ((and (equal argc 2) (equal hn "string-append"))
+          (let ((t0 (car arg_vals)) (t1 (nth 1 arg_vals)))
+            (if (and (or (null t0) (equal t0 "str")) (or (null t1) (equal t1 "str"))) "str" 'slow)))
          (t 'slow)))
       (118 (if (and (equal argc 1) (equal hn "vecp")) "bool" 'slow))
       (else 'slow))
