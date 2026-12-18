@@ -986,6 +986,7 @@
     ((or (equal name "rt_b_strbuf_push_str") (equal name "rt_fbip_strbuf_push_str")) "sbpush-str")
     ((or (equal name "rt_b_strbuf_push_slice") (equal name "rt_fbip_strbuf_push_slice")) "sbpush-slice")
     ((or (equal name "rt_b_strbuf_to_str") (equal name "rt_fbip_strbuf_to_str")) "sbstr")
+    ((or (equal name "rt_b_bytes_from_tvec") (equal name "rt_fbip_bytes_from_tvec")) "tvec-str")
     ((or (equal name "rt_str_append2") (equal name "rt_b_substring")) "strcopy")
     ((equal name "rt_b_bytes_patch_u32") "patch32")
     ((or (equal name "rt_w1d_vec_writable") (equal name "rt_w1d_strbuf_writable")
@@ -1170,7 +1171,10 @@
          (values (xct-rg-write-loop c2 ids 24 (xct-s a1) nil) a0)))
       ((or (equal kind "sbpush-str") (equal kind "sbpush-slice"))
        (xct-rt-sbpush-span c (equal kind "sbpush-slice") name args site where))
-      (t (xct-rt-sbstr c name a0 site where)))))
+      ((equal kind "tvec-str")
+       (let ((c0 (xct-need-pub (xct-need-pub c a1 (cat "start passed to " name) where) a2 (cat "count passed to " name) where)))
+         (xct-rt-sbstr c0 name a0 a2 site where)))
+      (t (xct-rt-sbstr c name a0 (xct-pub) site where)))))
 
 ;; CT summary of `strbuf-push-str!` / `strbuf-push-slice!` (`rt_b_` copy, `rt_fbip_` in place): builder pointer,
 ;; source string pointer, builder metadata (header/len/cap), source string metadata (header/len), and slice bounds
@@ -1208,14 +1212,18 @@
 ;; last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
 ;; (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
 ;; consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
-(def xct-rt-sbstr ((c xai-cfg-map) (name str) a0 (site str) (where str))
+(def xct-rt-sbstr ((c xai-cfg-map) (name str) a0 a2 (site str) (where str))
   (let* ((c1 (xct-need-pub c a0 (cat "buffer pointer passed to " name) where))
          (ids (xct-base-ids a0))
-         (fb (equal name "rt_fbip_strbuf_to_str")))
-    (bind (cs cfx) (xct-rg-read-loop c1 ids 24 nil t)
-      (let* ((ms (xct-rg-meta-sec-p c1 ids t))
+         (tv (or (equal name "rt_b_bytes_from_tvec") (equal name "rt_fbip_bytes_from_tvec")))
+         (fb (or (equal name "rt_fbip_strbuf_to_str") (equal name "rt_fbip_bytes_from_tvec")))
+         (boff (if tv 16 24)))
+    (bind (cs cfx) (xct-rg-read-loop c1 ids boff nil t)
+      (let* ((ms (xct-rg-meta-sec-p c1 ids (not tv)))
              (c2 (if ms (xct-viol c1 (cat where ": secret buffer length passed to " name " (length-dependent copy)")) c1))
-             (c3 (if fb (xct-rg-write-loop (xct-rg-write-loop c2 ids 8 ms t) ids 24 cs nil) c2))
+             (c2b (if (and tv cs (not (and (xct-known-p a2) (not (fx= (xct-ko a2) 8)))))
+                    (xct-viol c2 (cat where ": secret vector passed to " name " with possible 1-byte interned lookup")) c2))
+             (c3 (if fb (xct-rg-write-loop (xct-rg-write-loop c2b ids 8 ms t) ids boff cs nil) c2b))
              (sv (xct-ptr-av site "str")))
         (values (xct-rg-put c3 site ms cs nil "str")
                 (if fb (xct-with-rs sv (xct-rs-union (xct-rs sv) (xct-mem-rs a0)) nil) sv))))))

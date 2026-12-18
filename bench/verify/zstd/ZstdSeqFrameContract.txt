@@ -1,0 +1,167 @@
+theorem window_size_exact_and_bounds (wd : Nat) (hwd : wd < 256) :
+    zstd_window_size_typed (wd : Int) = (rfcWindowSize wd : Int) ∧
+    1024 ≤ rfcWindowSize wd ∧
+    rfcWindowSize wd ≤ 4123168604160
+
+theorem window_size_monotone (w1 w2 : Nat) (h1 : w1 ≤ w2) :
+    rfcWindowSize w1 ≤ rfcWindowSize w2
+
+theorem window_size_aval_bridge (wd : Nat) (hwd : wd < 256) :
+    zstd_window_size (AVal.int (wd : Int)) = AVal.int (rfcWindowSize wd : Int)
+
+theorem clamp_hint_bounds (hint : Int) (hlo : -(2 ^ 60 : Int) ≤ hint) (hhi : hint < 2 ^ 60) :
+    0 ≤ zstd_seq_clamp_hint_typed hint ∧ zstd_seq_clamp_hint_typed hint ≤ 67108864
+
+theorem skip_frame_in_safety (bs : List UInt8) (p send : Nat)
+    (hsend_le : send ≤ bs.length) (hsend_lt : send + 8 < 2 ^ 60) (hp_lt : p + 8 < 2 ^ 60) :
+    (p + 8 > send → zstd_skip_frame_in (AVal.str bs) (AVal.int p) (AVal.int send) = AVal.int (-1)) ∧
+    (p + 8 ≤ send →
+      let sz := aLeNat ((bs.drop (p + 4)).take 4)
+      (sz > send - (p + 8) →
+        zstd_skip_frame_in (AVal.str bs) (AVal.int p) (AVal.int send) = AVal.int (-1)) ∧
+      (sz ≤ send - (p + 8) →
+        zstd_skip_frame_in (AVal.str bs) (AVal.int p) (AVal.int send) = AVal.int ((p + 8 + sz : Nat) : Int) ∧
+        p + 8 ≤ p + 8 + sz ∧ p + 8 + sz ≤ send))
+
+theorem block_limit_never_decodes (sb : ZstdSeqSeqblock) (o : List UInt8) (q r e : Int) :
+    zstd_seq_block_limit_typed sb ≠ ZstdSeqStreamemit.zstd_seq_sdecoded o q r e
+
+theorem after_block_iff_finish (last : Bool) (endPos : Int) (ent : ZstdSeqEntropy) (budget : Int) :
+    (last = true → zstd_after_block_typed last endPos ent budget =
+      ZstdSeqCursor.zstd_seq_finish endPos budget) ∧
+    (last = false → zstd_after_block_typed last endPos ent budget =
+      ZstdSeqCursor.zstd_seq_atblock endPos ent budget)
+
+theorem extracted_block_max_for_frame_exact (one : Bool) (win : Int)
+    (hwin : -(2 ^ 60 : Int) ≤ win ∧ win < 2 ^ 60) :
+    (one = true → zstd_block_max_for_frame_typed one win = 131072) ∧
+    (one = false → zstd_block_max_for_frame_typed one win = if win < 131072 then win else 131072)
+
+theorem extracted_validate_block_header_sound (kind n max cmax endPos send : Int)
+    (hk : -(2 ^ 60 : Int) ≤ kind ∧ kind < 2 ^ 60)
+    (hn : -(2 ^ 60 : Int) ≤ n ∧ n < 2 ^ 60)
+    (hmax : -(2 ^ 60 : Int) ≤ max ∧ max < 2 ^ 60)
+    (hcmax : -(2 ^ 60 : Int) ≤ cmax ∧ cmax < 2 ^ 60)
+    (hend : -(2 ^ 60 : Int) ≤ endPos ∧ endPos < 2 ^ 60)
+    (hsend : -(2 ^ 60 : Int) ≤ send ∧ send < 2 ^ 60) :
+    let st := zstd_validate_block_header_typed kind n max cmax endPos send
+    let lim := if kind = 2 then cmax else max
+    (kind = 3 → st = 1) ∧
+    (kind ≠ 3 ∧ (n > lim ∨ endPos > send) → st = 2) ∧
+    (kind ≠ 3 ∧ n ≤ lim ∧ endPos ≤ send → st = 0)
+
+theorem extracted_validate_frame_params_sound (typed one : Bool) (n win cap winCap id dictId : Int)
+    (hn : -(2 ^ 60 : Int) ≤ n ∧ n < 2 ^ 60)
+    (hwin : -(2 ^ 60 : Int) ≤ win ∧ win < 2 ^ 60)
+    (hcap : -(2 ^ 60 : Int) ≤ cap ∧ cap < 2 ^ 60)
+    (hwcap : -(2 ^ 60 : Int) ≤ winCap ∧ winCap < 2 ^ 60)
+    (hid : -(2 ^ 60 : Int) ≤ id ∧ id < 2 ^ 60)
+    (hdid : -(2 ^ 60 : Int) ≤ dictId ∧ dictId < 2 ^ 60) :
+    let st := zstd_validate_frame_params_typed typed one n win cap winCap id dictId
+    (typed = true ∧ id ≠ 0 → st = 1) ∧
+    (st = 0 → n ≤ cap ∧ win ≤ winCap ∧ (id = 0 ∨ (typed = false ∧ id = dictId))) ∧
+    ((typed = false ∨ id = 0) ∧ n ≤ cap ∧ win ≤ winCap ∧ (id = 0 ∨ id = dictId) → st = 0)
+
+theorem extracted_next_u8_cap_amortized (usable req : Nat)
+    (hu : usable < 2 ^ 30) (hr : req < 2 ^ 30) :
+    let nc := zstd_seq_next_u8_cap_typed (usable : Int) (req : Int)
+    (req : Int) ≤ nc ∧
+    (Nat.min (2 * Nat.max usable 64) 67239936 : Int) ≤ nc ∧
+    nc ≤ (Nat.max req 67239936 : Int)
+
+theorem extracted_charge_work_ok_sound (chargeD empty : Bool) (d0 e0 : Nat)
+    (hd : d0 < 2 ^ 30) (he : e0 < 2 ^ 30) :
+    let ok := zstd_seq_charge_work_ok_p_typed chargeD empty (d0 : Int) (e0 : Int)
+    (ok = true ↔ (chargeD = false ∨ 1 ≤ d0) ∧ (empty = false ∨ 1 ≤ e0)) ∧
+    (ok = true → (chargeD = true ∨ empty = true) →
+      (if chargeD then d0 - 1 else d0) + (if empty then e0 - 1 else e0) < d0 + e0)
+
+theorem extracted_repeat_step_matches_rfc8878 (v l r1 r2 r3 : Nat)
+    (hv : 1 ≤ v) (hv_lt : v < 2 ^ 32) (hl : l < 2 ^ 30)
+    (hr1 : r1 < 2 ^ 30) (hr2 : r2 < 2 ^ 30) (hr3 : r3 < 2 ^ 30) :
+    let rep := zstd_seq_resolve_offset_rep_typed (v : Int) (l : Int)
+    let dist := zstd_seq_resolve_offset_dist_typed (v : Int) rep (r1 : Int) (r2 : Int) (r3 : Int)
+    let r2' := zstd_seq_next_repeat_c_typed rep (r1 : Int) (r2 : Int)
+    let r3' := zstd_seq_next_repeat_d_typed rep (r2 : Int) (r3 : Int)
+    let (edist, _, er2', er3') := rfcRepeatStep v l r1 r2 r3
+    dist = edist ∧ r2' = (er2' : Int) ∧ r3' = (er3' : Int)
+
+theorem extracted_can_enter_leaf_guarantees_packed_cd_sound
+    (count bit end8 r1 r2 r3 base cap v l : Nat)
+    (hcnt : count < 2 ^ 30) (hbit : bit < 2 ^ 40) (hend : end8 < 2 ^ 40)
+    (hr1b : r1 < 2 ^ 30) (hr2b : r2 < 2 ^ 30) (hr3b : r3 < 2 ^ 30)
+    (hbaseb : base < 2 ^ 30) (hcapb : cap < 2 ^ 30)
+    (hv : 1 ≤ v) (hv_lt : v < 2 ^ 32) (hl : l < 2 ^ 30) :
+    let enter := zstd_seq_can_enter_leaf_p_typed (count : Int) (bit : Int) (end8 : Int)
+                   (r1 : Int) (r2 : Int) (r3 : Int) (base : Int) (cap : Int)
+    (r1 ≥ 2 ^ 28 ∨ r2 ≥ 2 ^ 28 ∨ r3 ≥ 2 ^ 28 ∨ base + cap ≥ 2 ^ 28 → enter = false) ∧
+    (enter = true →
+      let cd := r2 ||| (r3 <<< 28)
+      let rep := zstd_seq_resolve_offset_rep_typed (v : Int) (l : Int)
+      let edist := zstd_seq_resolve_offset_dist_typed (v : Int) rep (r1 : Int) (r2 : Int) (r3 : Int)
+      let er2' := zstd_seq_next_repeat_c_typed rep (r1 : Int) (r2 : Int)
+      let er3' := zstd_seq_next_repeat_d_typed rep (r2 : Int) (r3 : Int)
+      let (pdist, cd') := packedCdStep v l r1 cd
+      count > 1 ∧ bit ≤ end8 ∧ r1 < 2 ^ 28 ∧ r2 < 2 ^ 28 ∧ r3 < 2 ^ 28 ∧ base + cap < 2 ^ 28 ∧
+      pdist = edist ∧
+      ((cd' &&& 268435455 : Nat) : Int) = er2' ∧
+      ((cd' >>> 28 : Nat) : Int) = er3' ∧
+      (pdist ≤ (base + cap : Int) → pdist < (2 ^ 28 : Int)) ∧
+      (cd' &&& 268435455) < 2 ^ 28 ∧
+      (cd' >>> 28) < 2 ^ 28)
+
+theorem extracted_repeat_offset_zero_case_caught (r2 r3 : Nat) (hr2 : r2 < 2 ^ 30) (hr3 : r3 < 2 ^ 30) :
+    let rep := zstd_seq_resolve_offset_rep_typed 3 0
+    zstd_seq_resolve_offset_dist_typed 3 rep 1 (r2 : Int) (r3 : Int) = 0
+
+theorem copy_match_preserves_outside (buf : Nat → UInt8) (dst dist m j : Nat)
+    (hout : j < dst ∨ dst + m ≤ j) :
+    copyMatchBytewise buf dst dist m j = buf j
+
+theorem copy_match_periodic_exact (buf : Nat → UInt8) (dst dist m i : Nat)
+    (hd1 : 1 ≤ dist) (hdle : dist ≤ dst) (hi : i < m) :
+    copyMatchBytewise buf dst dist m (dst + i) = buf (dst - dist + i % dist)
+
+theorem copy_chunk_doubling_equiv (buf : Nat → UInt8) (dst dist made take j : Nat)
+    (hd1 : 1 ≤ dist) (hdle : dist ≤ dst) (hdiv : dist ∣ made) (htake : take ≤ made) :
+    copyChunk (copyMatchBytewise buf dst dist made) (dst + made) dst take j =
+    copyMatchBytewise buf dst dist (made + take) j
+
+theorem wild_rle_u32_broadcast_matches_bytewise (b0 b1 : Nat) (hb0 : b0 < 256) (hb1 : b1 < 256) :
+    let w1 := b0 * 16843009
+    let p2 := b0 + 256 * b1
+    let w2 := p2 ||| (p2 <<< 16)
+    (w1 % 256 = b0 ∧ (w1 / 256) % 256 = b0 ∧ (w1 / 65536) % 256 = b0 ∧ (w1 / 16777216) % 256 = b0) ∧
+    (w2 % 256 = b0 ∧ (w2 / 256) % 256 = b1 ∧ (w2 / 65536) % 256 = b0 ∧ (w2 / 16777216) % 256 = b1)
+
+theorem seq_leaf_bounds_and_40b_trailer_disjoint
+    (base cap outLen win lend o lp l m dist : Nat)
+    (hout_min : 128 ≤ outLen)
+    (ho_ge : lp ≤ o)
+    (hlend_le : lend ≤ Nat.min (base + cap) (outLen - 128))
+    (g_lit : lp + l ≤ lend)
+    (g_cap : (o - lp) + m ≤ Nat.min (base + cap) (outLen - 128) - lend)
+    (g_dist_pos : 1 ≤ dist)
+    (g_dist_hist : dist ≤ o + l)
+    (g_dist_win : dist ≤ win) :
+    let dst := o + l
+    let total := dst + m
+    total + (lend - (lp + l)) ≤ base + cap ∧
+    total + (lend - (lp + l)) ≤ outLen - 128 ∧
+    o + 32 < outLen - 40 ∧
+    dst + 16 < outLen - 40 ∧
+    total + 32 < outLen - 40 ∧
+    dst - dist + m ≤ total ∧
+    dist ≤ win
+
+theorem extracted_seq_err_never_succeeds (code : Int) (sb : AVal)
+    (hc : code = 1 ∨ code = 2 ∨ code = 3 ∨ code = 4 ∨ code = 5)
+    (hsb : sb = AVal.nil ∨
+      (aIsBoxedStruct "__struct_zstd_seq/seqblock" 15 sb = true ∧
+       aIsStr (zstd_seq_seqblock_message sb) = true)) :
+    (aIsDataTag "__data_19:zstd_seq/streamemit:zstd_seq/sinvalid"
+      (zstd_seq_seq_err (AVal.int code) sb) = true ∨
+     aIsDataTag "__data_19:zstd_seq/streamemit:zstd_seq/sstopped"
+      (zstd_seq_seq_err (AVal.int code) sb) = true) ∧
+    aIsDataTag "__data_19:zstd_seq/streamemit:zstd_seq/sdecoded"
+      (zstd_seq_seq_err (AVal.int code) sb) = false

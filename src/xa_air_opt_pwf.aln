@@ -1078,12 +1078,13 @@
 ;;; reachable from the call counts unless the path first re-enters the block that defines the value, which a loop
 ;;; does before it builds the next builder. Every other site calls the copying `rt_b_strbuf_to_str`.
 
-;; True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable).
+;; True when AIR-H instruction `ins` is a freeze site (`rt_fbip_strbuf_to_str` or `rt_fbip_bytes_from_tvec` on a variable).
 (def- xa-air-sbf-site-p (ins)
-  (let ((args (xa-air-inst-args ins)))
-    (and (equal (xa-air-pwf-op ins) "call.rt") (fx= (xa-list-len args) 2)
-         (equal (xa-air-v-callee-name args) "rt_fbip_strbuf_to_str")
-         (eq (xa-air-v-op-tag (nth 1 args)) 'var))))
+  (let* ((args (xa-air-inst-args ins))
+         (rtn (if (and (equal (xa-air-pwf-op ins) "call.rt") (pairp (cdr args))) (xa-air-v-callee-name args) nil)))
+    (and (not (null rtn)) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+         (or (and (equal rtn "rt_fbip_strbuf_to_str") (fx= (xa-list-len args) 2))
+             (and (equal rtn "rt_fbip_bytes_from_tvec") (fx= (xa-list-len args) 4))))))
 
 ;; True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
 (def- xa-air-sbf-any-p (blocks b nb i)
@@ -1104,6 +1105,15 @@
       ((or (equal op "h.check") (equal op "h.refine") (equal op "l.copy")) args)
       ((or (equal op "h.select") (equal op "l.select")) (cdr args))
       ((and (not (null rtn)) (not (equal rtn "rt_b_strbuf_new")) (xa-word-strbuf-rt-p rtn)) (list (nth 1 args)))
+      ((and (not (null rtn))
+            (xa-set-has rtn " rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_u8_vec_fill rt_fbip_u8_vec_fill rt_b_u8_vec_copy_str rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str_2d rt_fbip_u8_vec_copy_str_2d rt_b_u8_vec_blit_2d rt_fbip_u8_vec_blit_2d rt_b_u8_vec_lut256 rt_fbip_u8_vec_lut256 rt_b_u8_vec_swizzle4 rt_fbip_u8_vec_swizzle4 rt_b_u8_vec_deinterleave rt_fbip_u8_vec_deinterleave rt_b_u8_vec_interleave rt_fbip_u8_vec_interleave rt_b_u8_vec_macc_u8 rt_fbip_u8_vec_macc_u8 rt_b_u8_vec_resample_v16 rt_fbip_u8_vec_resample_v16 rt_ffi_read_bytes_into rt_fbip_ffi_read_bytes_into rt_b_secret_slot_aead_seal_into rt_fbip_secret_slot_aead_seal_into rt_b_secret_slot_aead_open_into rt_fbip_secret_slot_aead_open_into rt_b_secret_slot_aes128_ecb_into rt_fbip_secret_slot_aes128_ecb_into rt_b_secret_slot_aes256_ecb_into rt_fbip_secret_slot_aes256_ecb_into rt_b_secret_slot_quic_1rtt_seal_into rt_fbip_secret_slot_quic_1rtt_seal_into rt_b_secret_slot_quic_1rtt_open_into rt_fbip_secret_slot_quic_1rtt_open_into "))
+       (list (nth 1 args)))
+      ((and (not (null rtn)) (pairp (cdr (cdr args)))
+            (xa-set-has rtn " rt_b_u8_vec_byte_op rt_fbip_u8_vec_byte_op rt_b_u8_vec_vp8_lpf rt_fbip_u8_vec_vp8_lpf "))
+       (list (nth 2 args)))
+      ((and (not (null rtn)) (pairp (cdr (cdr (cdr args))))
+            (xa-set-has rtn " rt_b_u8_vec_png_unfilter_row rt_fbip_u8_vec_png_unfilter_row "))
+       (list (nth 3 args)))
       (t nil))))
 
 ;; True when the SSA name `m` is a variable operand of `ops` (at any depth).
@@ -1279,6 +1289,9 @@
          (not (or (xa-air-sbf-names-p m (xa-air-sbf-alias-ops ins)) (equal op "h.is") (equal op "h.eq")
                   (equal op "h.null") (equal rtn "rt_b_strbuf_len") (equal rtn "rt_b_strbufp")
                   (equal rtn "rt_b_strbuf_to_str") (equal rtn "rt_fbip_strbuf_to_str")
+                  (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_u8_vecp") (equal rtn "rt_b_u8_vec_ref")
+                  (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
+                  (equal rtn "rt_b_bytes_from_tvec") (equal rtn "rt_fbip_bytes_from_tvec")
                   (xa-air-sbf-borrow-call-p m ins))))))))
 
 ;; True when some use record of `us` (the uses of class member `m`) escapes.
@@ -1302,42 +1315,40 @@
     ((has seen (car xs)) (xa-air-sbf-unseen (cdr xs) seen acc))
     (t (xa-air-sbf-unseen (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
 
-;; True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
-;; value's definition block, nil when unknown); `seen` holds the blocks already queued.
-(def- xa-air-sbf-reach-p (wl db us succ seen)
-  (if (null wl)
-    nil
+;; Map of block index -> t for every block containing a use record in `us` (O(U)).
+(def- xa-air-sbf-use-blks (us m)
+  (if (null us) m (xa-air-sbf-use-blks (cdr us) (put m (nth 0 (car us)) t))))
+
+;; True when a use block in `ublks` is reachable from `wl` before entering `db` (O(B + E)).
+(def- xa-air-sbf-reach-p (wl db ublks succ seen)
+  (if (null wl) nil
     (let ((x (car wl)))
       (cond
-        ((and (not (null db)) (fx= x db)) (xa-air-sbf-reach-p (cdr wl) db us succ seen))
-        ((xa-air-sbf-use-in-p us x -2) t)
-        (t
-         (let ((nx (xa-air-sbf-unseen (get succ x) seen nil)))
-           (xa-air-sbf-reach-p (xa-append-fast nx (cdr wl)) db us succ (xa-obj-x64-str-set nx seen))))))))
+        ((and (not (null db)) (fx= x db)) (xa-air-sbf-reach-p (cdr wl) db ublks succ seen))
+        ((has ublks x) t)
+        (t (let ((nx (xa-air-sbf-unseen (get succ x) seen nil)))
+             (xa-air-sbf-reach-p (xa-append-fast nx (cdr wl)) db ublks succ (xa-obj-x64-str-set nx seen))))))))
 
-;; True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
-;; that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
-(def- xa-air-sbf-live-after-p (m sb si defs uses succ)
-  (let* ((d (get defs m))
-         (db (if (null d) nil (nth 0 d)))
-         (us (get uses m)))
+;; True when `m` may be used after freeze site `(sb, si)` (same-block later use or reachable from successors/handlers).
+;; Enqueues handler list `hl` at most once per query so graph build is O(B + E) and traversal is O(B + E + H + U).
+(def- xa-air-sbf-live-after-p (m sb si defs uses succ hl)
+  (let* ((d (get defs m)) (db (if (null d) nil (nth 0 d))) (us (get uses m)))
     (cond
       ((and (not (null db)) (fx= db sb) (fx> (nth 1 d) si)) nil)
       ((xa-air-sbf-use-in-p us sb si) t)
-      (t (let ((s0 (get succ sb)))
-           (xa-air-sbf-reach-p s0 db us succ (xa-obj-x64-str-set s0 (map))))))))
+      (t (let ((s0 (xa-append-fast hl (get succ sb))))
+           (xa-air-sbf-reach-p s0 db (xa-air-sbf-use-blks us (map)) succ (xa-obj-x64-str-set s0 (map))))))))
 
 ;; True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`.
-(def- xa-air-sbf-members-ok-p (ms b i defs uses succ)
+(def- xa-air-sbf-members-ok-p (ms b i defs uses succ hl)
   (cond
     ((null ms) t)
     ((xa-air-sbf-any-escape-p (car ms) (get uses (car ms))) nil)
-    ((xa-air-sbf-live-after-p (car ms) b i defs uses succ) nil)
-    (t (xa-air-sbf-members-ok-p (cdr ms) b i defs uses succ))))
+    ((xa-air-sbf-live-after-p (car ms) b i defs uses succ hl) nil)
+    (t (xa-air-sbf-members-ok-p (cdr ms) b i defs uses succ hl))))
 
-;; Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
-;; plus each handler block of `hl` (an exception may reach a handler from anywhere).
-(def- xa-air-sbf-succ (blocks b nb blkidx hl m)
+;; Explicit CFG successor map (block index -> list) of blocks `b..nb-1` in O(B + E); handlers stay in shared list `hl`.
+(def- xa-air-sbf-succ (blocks b nb blkidx m)
   (if (fx>= b nb)
     m
     (let* ((blk (vec-ref blocks b))
@@ -1345,7 +1356,7 @@
            (term (xa-air-blk-term blk))
            (r0 (xa-air-pwf-irr-insts insts 0 (xa-air-v-ninsts insts) blkidx (map)))
            (r1 (if (null term) r0 (xa-air-pwf-irr-stk (xa-air-term-args term) blkidx r0))))
-      (xa-air-sbf-succ blocks (fx+ b 1) nb blkidx hl (put m b (xa-append-fast hl (map-keys r1)))))))
+      (xa-air-sbf-succ blocks (fx+ b 1) nb blkidx (put m b (map-fold (lambda (a k _v) (cons k a)) nil r1))))))
 
 ;; Indices of the handler blocks of `b..nb-1`, consed onto `acc`.
 (def- xa-air-sbf-handlers (blocks b nb acc)
@@ -1357,18 +1368,19 @@
 
 ;; Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
 ;; instruction `i`) that fail xa-air-sbf-members-ok-p.
-(def- xa-air-sbf-demote (blocks b nb i sc succ dem)
+(def- xa-air-sbf-demote (blocks b nb i sc succ hl dem)
   (cond
     ((fx>= b nb) dem)
-    ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-demote blocks (fx+ b 1) nb 0 sc succ dem))
+    ((fx>= i (xa-air-v-ninsts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sbf-demote blocks (fx+ b 1) nb 0 sc succ hl dem))
     (t
      (let ((ins (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks b)) i)))
-       (xa-air-sbf-demote blocks b nb (fx+ i 1) sc succ
+       (xa-air-sbf-demote blocks b nb (fx+ i 1) sc succ hl
          (if (and (xa-air-sbf-site-p ins)
                   (not (xa-air-sbf-members-ok-p
-                         (map-keys (xa-air-sbf-class (list (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ins)))) (map)
+                         (map-fold (lambda (a k _v) (cons k a)) nil
+                           (xa-air-sbf-class (list (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ins)))) (map)
                                      (nth 0 sc) (nth 1 sc) (nth 2 sc) blocks))
-                         b i (nth 0 sc) (nth 1 sc) succ)))
+                         b i (nth 0 sc) (nth 1 sc) succ hl)))
            (put dem (xa-air-sbf-pkey b i) t)
            dem))))))
 
@@ -1380,9 +1392,11 @@
     (let ((ins (xa-air-v-inst-at insts i)))
       (xa-air-sbf-rw-insts insts (fx+ i 1) n b dem
         (cons (if (has dem (xa-air-sbf-pkey b i))
-                (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
-                  (cons (list 'imm-sym "rt_b_strbuf_to_str") (cdr (xa-air-inst-args ins)))
-                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                (let ((dem-rtn (if (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_fbip_bytes_from_tvec")
+                                 "rt_b_bytes_from_tvec" "rt_b_strbuf_to_str")))
+                  (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                    (cons (list 'imm-sym dem-rtn) (cdr (xa-air-inst-args ins)))
+                    (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                 ins)
               acc)))))
 
@@ -1406,8 +1420,9 @@
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn))
              (sc (xa-air-sbf-scan blocks 0 nb blkidx (list (map) (map) (map))))
-             (succ (xa-air-sbf-succ blocks 0 nb blkidx (xa-air-sbf-handlers blocks 0 nb nil) (map)))
-             (dem (xa-air-sbf-demote blocks 0 nb 0 sc succ (map))))
+             (hl (xa-air-sbf-handlers blocks 0 nb nil))
+             (succ (xa-air-sbf-succ blocks 0 nb blkidx (map)))
+             (dem (xa-air-sbf-demote blocks 0 nb 0 sc succ hl (map))))
         (if (fx= (map-len dem) 0)
           fn
           (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-air-sbf-rw-blocks blocks 0 nb dem nil))))))))
