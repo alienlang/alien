@@ -998,6 +998,19 @@
                 (rb1 (xa-be-leaf-ub-try-r18 (nth 4 sf) f used-nc)))
             (list (nth 0 ra1) (nth 1 ra1) (nth 2 ra1) (nth 3 ra1) rb1)) (xa-be-leaf-ub-try-r18 sf f used-nc))))))
 
+;; Clear transient `usm`/`zseq`/`shl-bad` caches on one 4-element state `st`.
+(def- xa-be-leaf-ub-clr-usm-4 (st)
+  (let* ((r0 (nth 0 st))
+         (r1 (if (mapp (get r0 "usm")) (put (put (put r0 "usm" nil) "zseq" nil) "shl-bad" nil) r0)))
+    (list r1 (nth 1 st) (nth 2 st) (nth 3 st))))
+;; Clear transient `usm`/`zseq`/`shl-bad` caches on a 4- or 5-element finish-loopraw result state `st`.
+(def- xa-be-leaf-ub-clr-usm-st (st)
+  (let* ((r0 (nth 0 st))
+         (r1 (if (mapp (get r0 "usm")) (put (put (put r0 "usm" nil) "zseq" nil) "shl-bad" nil) r0)))
+    (if (pairp (cdr (cdr (cdr (cdr st)))))
+      (list r1 (nth 1 st) (nth 2 st) (nth 3 st) (xa-be-leaf-ub-clr-usm-4 (nth 4 st)))
+      (list r1 (nth 1 st) (nth 2 st) (nth 3 st)))))
+
 ;; Final-round completion with the two untagging variants: the base variant (R11p, R16, R12, R13) completed through
 ;; `xa-be-leaf-ub-finish-pick`, and the loop-raw variant (R11p, R14 raw loop carriers, R12g generalized distribution,
 ;; R13), carried past R14 only when R14 applied and completed only when its live cost could still win. The loop-raw
@@ -1006,9 +1019,13 @@
 ;; stands, so code the new rules cannot clearly improve is unchanged. A kept loop-raw state carries the base state rb as
 ;; a fifth element, the base-variant result the drivers compare it against at machine level.
 (def xa-be-leaf-ub-finish-loopraw (s2 f used-nc)
-  (let ((s1p (xa-be-leaf-ub-untag-r11p s2 f))) (if (xa-be-leaf-ub-untag-idle-p s2 s1p)
+  (let* ((s1p (xa-be-leaf-ub-untag-r11p s2 f)) (r0 (nth 0 s1p)) (had-u (mapp (get r0 "usm")))
+         (s1w (if (and (not had-u) (xa-be-leaf-rw-big-p r0))
+                (list (xa-be-leaf-rw-ensure-sites r0) (nth 1 s1p) (nth 2 s1p) (nth 3 s1p)) s1p)))
+    (if (xa-be-leaf-ub-untag-idle-p s2 s1w)
       (xa-be-leaf-ub-finish-tail s2 f)
-      (xa-be-leaf-ub-finish-variants s2 s1p f used-nc))))
+      (let ((out (xa-be-leaf-ub-finish-variants s2 s1w f used-nc)))
+        (if had-u out (xa-be-leaf-ub-clr-usm-st out))))))
 ;; R15 over every select of s2 on its own attempt counter (one attempt per select), so it never spends the global search
 ;; budget; the result carries s2's remaining budget unchanged.
 (def xa-be-leaf-ub-r15-pass (s2 f)
@@ -1017,12 +1034,15 @@
     (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 s2))))
 ;; True when no untagging pass can fire on s2 (R11p applied nothing in s1p, and there are no R16, R12, R13 or R14
 ;; candidates), so both variants would complete exactly as the tail on s2 (a search-side shortcut; the replay replays
-;; the recorded steps).
+;; the recorded steps). Warms `usm` before R16/R12/R13/R14 candidate probes on large refs so idle checks stay linear.
 (def xa-be-leaf-ub-untag-idle-p (s2 s1p)
-  (let ((ref (nth 0 s1p)))
-    (and (eq (nth 1 s1p) (nth 1 s2)) (null (xa-be-leaf-ub-r16-cands ref)) (null (xa-be-leaf-ub-r12-cands ref (get ref "order") nil nil))
-         (null (xa-be-leaf-ub-iv8-cands ref (cdr (get ref "order")) nil))
-         (or (not (xa-be-leaf-ub-back-edge-p ref)) (null (xa-be-leaf-ub-r14-cands ref (cdr (get ref "order")) nil))))))
+  (if (not (eq (nth 1 s1p) (nth 1 s2))) nil
+    (let* ((r0 (nth 0 s1p))
+           (ref (if (and (not (mapp (get r0 "usm"))) (xa-be-leaf-rw-big-p r0))
+                  (xa-be-leaf-rw-ensure-sites r0) r0)))
+      (and (null (xa-be-leaf-ub-r16-cands ref)) (null (xa-be-leaf-ub-r12-cands ref (get ref "order") nil nil))
+           (null (xa-be-leaf-ub-iv8-cands ref (cdr (get ref "order")) nil))
+           (or (not (xa-be-leaf-ub-back-edge-p ref)) (null (xa-be-leaf-ub-r14-cands ref (cdr (get ref "order")) nil)))))))
 ;; True when some block reference targets a block at or before its source in block order (every CFG cycle has one).
 (def xa-be-leaf-ub-back-edge-p (ref)
   (xa-be-leaf-ub-back-edge-ns ref (get ref "order") (xa-be-leaf-ub-pos-map (get ref "order") 0 (map))))
@@ -1160,18 +1180,27 @@
 (def- xa-be-leaf-ub-r16-keep (ref ws acc)
   (cond ((null ws) (reverse acc)) (t (xa-be-leaf-ub-r16-keep ref (cdr ws) (if (xa-be-leaf-rw-r16-x ref (car ws)) (cons (car ws) acc) acc)))))
 (def- xa-be-leaf-ub-untag-rest (s1p s f g)
-  (let* ((r0 (xa-be-leaf-rw-ensure-sites (xa-be-leaf-ub-ensure-cycm (nth 0 s1p))))
-         (c14 (if (and g (xa-be-leaf-ub-back-edge-p r0)) (xa-be-leaf-ub-r14-cands r0 (cdr (get r0 "order")) nil) nil))
-         (r0c (if (null c14) r0 (xa-be-leaf-rw-r14-ensure-cycv r0)))
-         (s1w (list r0c (nth 1 s1p) (nth 2 s1p) (nth 3 s1p)))
-         (s1 (if (null c14) s1w (xa-be-leaf-ub-try-each s1w f 'R14 c14))))
-    (if (and g (not (xa-be-leaf-ub-rule-in-p (nth 1 s1) 'R14))) (list (nth 0 s1) (nth 1 s1) (nth 2 s1) (nth 3 s))
-      (let* ((s16 (xa-be-leaf-ub-try-each s1 f 'R16 (xa-be-leaf-ub-r16-cands (nth 0 s1))))
-             (s16w (if g (list (xa-be-leaf-rw-ensure-shl-bad (nth 0 s16)) (nth 1 s16) (nth 2 s16) (nth 3 s16)) s16))
-             (s2 (xa-be-leaf-ub-r12-fix s16w f (if g 8 4) g))
-             (c13 (xa-be-leaf-ub-iv8-cands (nth 0 s2) (cdr (get (nth 0 s2) "order")) nil))
-             (s3 (if (null c13) s2 (xa-be-leaf-ub-try-each-w s2 f 'R13 c13))))
-        (list (nth 0 s3) (nth 1 s3) (nth 2 s3) (nth 3 s))))))
+  (let* ((ref0 (nth 0 s1p))
+         (had-usm (mapp (get ref0 "usm")))
+         (c14 (if (and g (xa-be-leaf-ub-back-edge-p ref0)) (xa-be-leaf-ub-r14-cands ref0 (cdr (get ref0 "order")) nil) nil)))
+    (if (and g (null c14))
+      (list ref0 (nth 1 s1p) (nth 2 s1p) (nth 3 s))
+      (let* ((r0 (cond
+                   ((pairp c14) (xa-be-leaf-rw-r14-ensure-cycv (xa-be-leaf-rw-ensure-sites (xa-be-leaf-ub-ensure-cycm ref0))))
+                   ((and (not had-usm) (xa-be-leaf-rw-big-p ref0)) (xa-be-leaf-rw-ensure-sites ref0))
+                   (t ref0)))
+             (s1w (list r0 (nth 1 s1p) (nth 2 s1p) (nth 3 s1p)))
+             (s1 (if (null c14) s1w (xa-be-leaf-ub-try-each s1w f 'R14 c14))))
+        (if (and g (not (xa-be-leaf-ub-rule-in-p (nth 1 s1) 'R14)))
+          (let ((rf (if had-usm (nth 0 s1) (xa-be-leaf-iv-puts (nth 0 s1) (list "usm" nil "zseq" nil "shl-bad" nil)))))
+            (list rf (nth 1 s1) (nth 2 s1) (nth 3 s)))
+          (let* ((s16 (xa-be-leaf-ub-try-each s1 f 'R16 (xa-be-leaf-ub-r16-cands (nth 0 s1))))
+                 (s16w (if g (list (xa-be-leaf-rw-ensure-shl-bad (nth 0 s16)) (nth 1 s16) (nth 2 s16) (nth 3 s16)) s16))
+                 (s2 (xa-be-leaf-ub-r12-fix s16w f (if g 8 4) g))
+                 (c13 (xa-be-leaf-ub-iv8-cands (nth 0 s2) (cdr (get (nth 0 s2) "order")) nil))
+                 (s3 (if (null c13) s2 (xa-be-leaf-ub-try-each-w s2 f 'R13 c13)))
+                 (rf (if had-usm (nth 0 s3) (xa-be-leaf-iv-puts (nth 0 s3) (list "usm" nil "zseq" nil "shl-bad" nil)))))
+            (list rf (nth 1 s3) (nth 2 s3) (nth 3 s))))))))
 
 ;; `xa-be-leaf-ub-try-each` that warms the cached analysis before every attempt (a no-op unless the previous success
 ;; dirtied it), so a failed attempt never discards a freshly computed analysis and the next one recomputes it. The
@@ -1201,7 +1230,7 @@
     (xa-be-leaf-ub-iv8-cands ref (cdr ns) (xa-be-leaf-ub-iv8-ps ref (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref (car ns))) acc))))
 (def- xa-be-leaf-ub-iv8-ps (ref ps acc)
   (cond ((null ps) acc)
-        ((and (equal (str (xa-air-v-param-type (car ps))) "i64") (xa-be-leaf-ub-sar3-site-p (xa-be-leaf-rw-sites ref (car (car ps))) (car (car ps))))
+        ((and (equal (str (xa-air-v-param-type (car ps))) "i64") (xa-be-leaf-ub-sar3-site-p (xa-be-leaf-rw-sites-u ref (car (car ps))) (car (car ps))))
          (xa-be-leaf-ub-iv8-ps ref (cdr ps) (cons (car (car ps)) acc)))
         (t (xa-be-leaf-ub-iv8-ps ref (cdr ps) acc))))
 (def- xa-be-leaf-ub-sar3-site-p (ss n)
