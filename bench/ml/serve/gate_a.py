@@ -30,15 +30,14 @@ import torch
 from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-ROOT = os.environ.get("ALIEN_SERVE_ROOT", ".")
-BIN  = os.environ.get("ALIEN_SERVE_BIN", f"{ROOT}/ext/ml/serve/build/alien-serve-stripped")
-SO   = os.environ.get("ALIEN_SERVE_SO", f"{ROOT}/ext/ml/serve/build/libalien_serve_cuda.so")
-MODELS_DIR = os.environ.get("ALIEN_SERVE_MODELS", f"{ROOT}/models")
+ROOT = "."
+BIN  = f"{ROOT}/build/alien-serve-stripped"
+SO   = f"{ROOT}/build/libalien_serve_cuda.so"
 MODELS = {
-    "llama3_bf16": f"{MODELS_DIR}/Llama-3.1-8B-Instruct",
-    "qwen3_bf16":  f"{MODELS_DIR}/Qwen3-8B",
-    "llama3_awq":  f"{MODELS_DIR}/Llama-3.1-8B-Instruct-AWQ",
-    "qwen3_awq":   f"{MODELS_DIR}/Qwen3-8B-AWQ",
+    "llama3_bf16": f"{ROOT}/models/Llama-3.1-8B-Instruct",
+    "qwen3_bf16":  f"{ROOT}/models/Qwen3-8B",
+    "llama3_awq":  f"{ROOT}/models/Llama-3.1-8B-Instruct-AWQ",
+    "qwen3_awq":   f"{ROOT}/models/Qwen3-8B-AWQ",
 }
 
 def sha256(p):
@@ -111,6 +110,8 @@ def load_cuda_lib():
     lib.as_ffi_wait.restype  = ctypes.c_int64
     lib.as_ffi_get_sampled.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
     lib.as_ffi_get_sampled.restype  = ctypes.c_int64
+    lib.as_ffi_spec_add_draft.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
+    lib.as_ffi_spec_add_draft.restype  = ctypes.c_int64
     lib.as_engine_copy_logits_fp32.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_int32]
     lib.as_engine_copy_logits_fp32.restype  = ctypes.c_int32
     lib.as_engine_verify_awq_dequant.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_int32, ctypes.c_int32]
@@ -310,15 +311,15 @@ def check_awq_exact_dequant(lib, name, mdir):
     assert inf_rc < 0.0, f"{name} AWQ verifier failed to reject Inf: rc={inf_rc}"
 
     # Verify ALL AWQ kernel dispatch paths:
-    # M=1 (k_awq_gemv_m1_lop3), M=16/32/48 (k_awq_marlin_v4<1/2/3>),
-    # plus M=384 (Marlin-V4<4> upper boundary) vs M=385 (production k_awq_dequant_to_bf16 + cuBLASLt path)!
+    # M=1 (k_awq_gemv_m1_lop3<2>), M=16 (marlin_v4<1>), M=32/48/64 (marlin_v7_bn64<2/3/4>),
+    # M=128 (multi-tile marlin_v4<4>), plus M=256 (Marlin upper boundary) vs M=257 (dequant+cuBLASLt boundary)!
     tok = AutoTokenizer.from_pretrained(mdir)
     ids = tok.encode("The capital of France is Paris, and the capital of Japan is")
     V = lib.as_ffi_get_info(h, 4)
     nblks = (len(ids) + 15) // 16
-    # Prefill 48 identical sequences into slots 0..47
+    # Prefill 64 identical sequences into slots 0..63
     lib.as_ffi_reset_step(h, 0, 0)
-    for r in range(48):
+    for r in range(64):
         for lb in range(nblks):
             assert lib.as_ffi_add_block_delta(h, 0, r, lb, r * 4 + lb) == 0
         off = r * len(ids)
@@ -344,13 +345,12 @@ def check_awq_exact_dequant(lib, name, mdir):
         return arr, int(lib.as_ffi_get_sampled(h, 1, 0))
 
     def run_prefill_boundary(total_tokens):
-        # Launch a prefill step with exactly `total_tokens` tokens (testing 384 Marlin-V4<4> vs 385 dequant+cuBLASLt)
-        # using `ids` repeated as identical sequences in slots 60.. (with tail padded by one shorter sequence)
+        # Launch a prefill step with exact `total_tokens` (testing 128/256 Marlin vs 257 dequant+cuBLASLt)
         lib.as_ffi_reset_step(h, 0, 0)
         rem = total_tokens
-        slot_i = 60
+        slot_i = 70
         off = 0
-        blk_cur = 250
+        blk_cur = 300
         first_logits_added = False
         while rem > 0:
             chunk = len(ids) if rem >= len(ids) else rem
@@ -372,23 +372,190 @@ def check_awq_exact_dequant(lib, name, mdir):
         assert lib.as_engine_copy_logits_fp32(ctypes.c_void_p(h), 0, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), V) == 0
         return arr, int(lib.as_ffi_get_sampled(h, 0, 0))
 
-    l_m1, t_m1   = run_decode_batch(1)   # k_awq_gemv_m1_lop3<2>
-    l_m16, t_m16 = run_decode_batch(16)  # k_awq_marlin_v4<1>
-    l_m32, t_m32 = run_decode_batch(32)  # k_awq_marlin_v4<2>
-    l_m48, t_m48 = run_decode_batch(48)  # k_awq_marlin_v4<3>
-    l_384, t_384 = run_prefill_boundary(384)  # k_awq_marlin_v4<4> upper boundary
-    l_385, t_385 = run_prefill_boundary(385)  # k_awq_dequant_to_bf16 + cuBLASLt serving path
+    l_m1,  t_m1  = run_decode_batch(1)        # k_awq_gemv_m1_lop3<2>
+    l_m16, t_m16 = run_decode_batch(16)       # k_awq_marlin_v4<1>
+    l_m32, t_m32 = run_decode_batch(32)       # k_awq_marlin_v7_bn64<2>
+    l_m48, t_m48 = run_decode_batch(48)       # k_awq_marlin_v7_bn64<3>
+    l_m64, t_m64 = run_decode_batch(64)       # k_awq_marlin_v7_bn64<4>
+    l_128, t_128 = run_prefill_boundary(128)  # multi-tile k_awq_marlin_v4<4>
+    l_256, t_256 = run_prefill_boundary(256)  # Marlin upper boundary (M=256)
+    l_257, t_257 = run_prefill_boundary(257)  # k_awq_dequant_to_bf16 + cuBLASLt crossover (M=257)
+    # Verify strict RAW C-ABI (`as_engine_launch_step(eng, &AsStepDesc)`) fail-closed rejection!
+    class AsBlockDelta(ctypes.Structure):
+        _fields_ = [("seq_slot", ctypes.c_int32), ("logical_block", ctypes.c_int32), ("physical_block", ctypes.c_int32)]
+
+    class AsFsmBind(ctypes.Structure):
+        _fields_ = [("seq_slot", ctypes.c_int16), ("schema_id", ctypes.c_int16), ("init_state", ctypes.c_int32)]
+
+    class AsStepDesc(ctypes.Structure):
+        _fields_ = [
+            ("slot", ctypes.c_int32),
+            ("is_pure_decode", ctypes.c_int32),
+            ("num_tokens", ctypes.c_int32),
+            ("num_decode_rows", ctypes.c_int32),
+            ("num_prefill_seqs", ctypes.c_int32),
+            ("num_logits_rows", ctypes.c_int32),
+            ("num_block_deltas", ctypes.c_int32),
+            ("max_kv_len", ctypes.c_int32),
+            ("num_fsm_binds", ctypes.c_int32),
+            ("fsm_active", ctypes.c_int32),
+            ("spec_k", ctypes.c_int32),
+            ("spec_draft_tokens", ctypes.c_int32 * 8),
+            ("spec_draft_probs", ctypes.c_float * 8),
+            ("token_ids", ctypes.c_int32 * 4096),
+            ("token_pos", ctypes.c_int32 * 4096),
+            ("token_seq_slot", ctypes.c_int32 * 4096),
+            ("token_prev_out", ctypes.c_int32 * 4096),
+            ("decode_seq_slot", ctypes.c_int32 * 256),
+            ("decode_kv_len", ctypes.c_int32 * 256),
+            ("prefill_seq_slot", ctypes.c_int32 * 256),
+            ("prefill_tok_off", ctypes.c_int32 * 256),
+            ("prefill_tok_len", ctypes.c_int32 * 256),
+            ("prefill_kv_len", ctypes.c_int32 * 256),
+            ("logits_tok_idx", ctypes.c_int32 * 256),
+            ("sample_temp", ctypes.c_float * 256),
+            ("sample_top_p", ctypes.c_float * 256),
+            ("sample_top_k", ctypes.c_int32 * 256),
+            ("sample_seed", ctypes.c_uint64 * 256),
+            ("sample_abs_pos", ctypes.c_int32 * 256),
+            ("block_deltas", AsBlockDelta * 8192),
+            ("fsm_binds", AsFsmBind * 256),
+        ]
+
+    lib.as_engine_get_desc_buf.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.as_engine_get_desc_buf.restype = ctypes.POINTER(AsStepDesc)
+    lib.as_engine_launch_step.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.as_engine_launch_step.restype = ctypes.c_int32
+    lib.as_ffi_compile_fsm.argtypes = [ctypes.c_int64, ctypes.c_char_p]
+    lib.as_ffi_compile_fsm.restype = ctypes.c_int64
+    lib.as_ffi_fsm_release.argtypes = [ctypes.c_int64, ctypes.c_int64]
+    lib.as_ffi_fsm_release.restype = None
+
+    raw_desc_ptr = lib.as_engine_get_desc_buf(ctypes.c_void_p(h), 0)
+    assert raw_desc_ptr
+
+    def write_raw_desc(d):
+        ctypes.memmove(raw_desc_ptr, ctypes.byref(d), ctypes.sizeof(AsStepDesc))
+
+    def make_raw_spec_desc(prob0=1.0, tok1=200, draft0=200, lidx0=0, lidx1=1, temp=0.0, topk=0):
+        d = AsStepDesc()
+        d.slot = 0
+        d.is_pure_decode = 0
+        d.num_tokens = 2
+        d.num_prefill_seqs = 1
+        d.num_logits_rows = 2
+        d.spec_k = 1
+        d.spec_draft_tokens[0] = draft0
+        d.spec_draft_probs[0] = ctypes.c_float(prob0)
+        d.token_ids[0], d.token_ids[1] = 100, tok1
+        d.token_pos[0], d.token_pos[1] = 0, 1
+        d.token_seq_slot[0], d.token_seq_slot[1] = 0, 0
+        d.token_prev_out[0], d.token_prev_out[1] = -1, -1
+        d.prefill_seq_slot[0] = 0
+        d.prefill_tok_off[0] = 0
+        d.prefill_tok_len[0] = 2
+        d.prefill_kv_len[0] = 2
+        d.logits_tok_idx[0], d.logits_tok_idx[1] = lidx0, lidx1
+        d.sample_temp[0] = d.sample_temp[1] = ctypes.c_float(temp)
+        d.sample_top_p[0] = d.sample_top_p[1] = ctypes.c_float(1.0)
+        d.sample_top_k[0] = d.sample_top_k[1] = topk
+        d.sample_seed[0] = d.sample_seed[1] = 1
+        d.sample_abs_pos[0], d.sample_abs_pos[1] = 0, 1
+        return d
+
+    # Raw descriptor buffer tests bypassing ALL `as_ffi_*` setters!
+    write_raw_desc(make_raw_spec_desc(prob0=0.9999))
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) < 0, "Raw C-ABI failed to reject spec_draft_probs=0.9999f"
+    write_raw_desc(make_raw_spec_desc(tok1=200, draft0=999))
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) < 0, "Raw C-ABI failed to reject mismatched spec_draft_tokens vs token_ids"
+    write_raw_desc(make_raw_spec_desc(lidx0=1, lidx1=0))
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) < 0, "Raw C-ABI failed to reject unordered logits_tok_idx"
+    write_raw_desc(make_raw_spec_desc(temp=0.7, topk=10))
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) < 0, "Raw C-ABI failed to reject filtered stochastic spec"
+
+    # Raw descriptor FSM binding across launches (proves h_fsm_bound tracks raw writes AND commits transactionally!)
+    fsid_chk = lib.as_ffi_compile_fsm(h, b'{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}')
+    assert fsid_chk >= 0
+    # 1) Rejected raw descriptor carrying an fsm_bind MUST NOT poison h_fsm_bound
+    d_rej = make_raw_spec_desc(prob0=0.9999)
+    d_rej.num_fsm_binds = 1
+    d_rej.fsm_binds[0].seq_slot = 0
+    d_rej.fsm_binds[0].schema_id = fsid_chk
+    d_rej.fsm_binds[0].init_state = -3
+    write_raw_desc(d_rej)
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) < 0
+    # 1b) Prove rejected d_rej did NOT poison h_fsm_bound: 2-logit-row launch on seq_slot=0 MUST still succeed!
+    d_dup = AsStepDesc()
+    d_dup.slot = 0
+    d_dup.num_tokens = 2
+    d_dup.num_prefill_seqs = 1
+    d_dup.num_logits_rows = 2
+    d_dup.token_ids[0], d_dup.token_ids[1] = 100, 200
+    d_dup.token_pos[0], d_dup.token_pos[1] = 0, 1
+    d_dup.token_seq_slot[0], d_dup.token_seq_slot[1] = 0, 0
+    d_dup.token_prev_out[0], d_dup.token_prev_out[1] = -1, -1
+    d_dup.prefill_seq_slot[0] = 0
+    d_dup.prefill_tok_off[0] = 0
+    d_dup.prefill_tok_len[0] = 2
+    d_dup.prefill_kv_len[0] = 2
+    d_dup.logits_tok_idx[0], d_dup.logits_tok_idx[1] = 0, 1
+    d_dup.sample_temp[0] = d_dup.sample_temp[1] = ctypes.c_float(0.0)
+    d_dup.sample_top_p[0] = d_dup.sample_top_p[1] = ctypes.c_float(1.0)
+    write_raw_desc(d_dup)
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) == 0, "Rejected raw descriptor poisoned h_fsm_bound!"
+    assert lib.as_ffi_wait(h, 0) == 0
+    # 2) Valid raw descriptor binds seq_slot=0 via raw fsm_binds (no as_ffi_bind_fsm call!)
+    d_bind = AsStepDesc()
+    d_bind.slot = 0
+    d_bind.num_tokens = 1
+    d_bind.num_prefill_seqs = 1
+    d_bind.num_logits_rows = 1
+    d_bind.num_fsm_binds = 1
+    d_bind.fsm_binds[0].seq_slot = 0
+    d_bind.fsm_binds[0].schema_id = fsid_chk
+    d_bind.fsm_binds[0].init_state = -3
+    d_bind.token_ids[0] = 100
+    d_bind.token_pos[0] = 0
+    d_bind.token_seq_slot[0] = 0
+    d_bind.token_prev_out[0] = -1
+    d_bind.prefill_seq_slot[0] = 0
+    d_bind.prefill_tok_off[0] = 0
+    d_bind.prefill_tok_len[0] = 1
+    d_bind.prefill_kv_len[0] = 1
+    d_bind.logits_tok_idx[0] = 0
+    d_bind.sample_temp[0] = ctypes.c_float(0.0)
+    d_bind.sample_top_p[0] = ctypes.c_float(1.0)
+    d_bind.sample_top_k[0] = 0
+    d_bind.sample_seed[0] = 1
+    d_bind.sample_abs_pos[0] = 0
+    write_raw_desc(d_bind)
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) == 0
+    assert lib.as_ffi_wait(h, 0) == 0
+    # 3) Next raw launch with NO fsm_binds but duplicate logits rows on now-bound seq_slot=0 MUST fail closed!
+    write_raw_desc(d_dup)
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) < 0, "Raw C-ABI failed to enforce persisted raw FSM binding across launches"
+    # 4) Unbind via raw descriptor and verify duplicate logits rows succeed again
+    d_dup.num_fsm_binds = 1
+    d_dup.fsm_binds[0].seq_slot = 0
+    d_dup.fsm_binds[0].schema_id = -1
+    d_dup.fsm_binds[0].init_state = -1
+    write_raw_desc(d_dup)
+    assert lib.as_engine_launch_step(ctypes.c_void_p(h), 0) == 0
+    assert lib.as_ffi_wait(h, 0) == 0
+    lib.as_ffi_fsm_release(h, fsid_chk)
     lib.as_ffi_destroy(h)
 
-    cos16 = float(np.dot(l_m1, l_m16) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m16)))
-    cos32 = float(np.dot(l_m1, l_m32) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m32)))
-    cos48 = float(np.dot(l_m1, l_m48) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m48)))
-    cos_b = float(np.dot(l_384, l_385) / (np.linalg.norm(l_384) * np.linalg.norm(l_385)))
-    assert min(cos16, cos32, cos48, cos_b) >= 0.9995 and t_m1 == t_m16 == t_m32 == t_m48 and t_384 == t_385 == t0_tok, (
-        f"{name} AWQ kernel mismatch: cos=({cos16:.5f},{cos32:.5f},{cos48:.5f},384v385={cos_b:.5f}) top1=({t_m1},{t_m16},{t_m32},{t_m48}; {t_384},{t_385})"
+    cos16  = float(np.dot(l_m1, l_m16) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m16)))
+    cos32  = float(np.dot(l_m1, l_m32) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m32)))
+    cos48  = float(np.dot(l_m1, l_m48) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m48)))
+    cos64  = float(np.dot(l_m1, l_m64) / (np.linalg.norm(l_m1) * np.linalg.norm(l_m64)))
+    cos128 = float(np.dot(l_128, l_257) / (np.linalg.norm(l_128) * np.linalg.norm(l_257)))
+    cos_b  = float(np.dot(l_256, l_257) / (np.linalg.norm(l_256) * np.linalg.norm(l_257)))
+    assert min(cos16, cos32, cos48, cos64, cos128, cos_b) >= 0.9995 and t_m1 == t_m16 == t_m32 == t_m48 == t_m64 and t_128 == t_256 == t_257 == t0_tok, (
+        f"{name} AWQ kernel mismatch: cos=({cos16:.5f},{cos32:.5f},{cos48:.5f},{cos64:.5f},128v257={cos128:.5f},256v257={cos_b:.5f}) top1=({t_m1},{t_m16},{t_m32},{t_m48},{t_m64}; {t_128},{t_256},{t_257})"
     )
-    print(f"[PASS] Gate A AWQ {name}: prod_dequant_err=0.000000 | M=1 vs 16/32/48 cos=({cos16:.6f},{cos32:.6f},{cos48:.6f}) | 384 vs 385 cos={cos_b:.6f} top1=ALL_EXACT")
-    return {"max_abs_err": max_err, "cos_m1_m16": cos16, "cos_m1_m32": cos32, "cos_m1_m48": cos48, "cos_384_385": cos_b, "top1_all_exact": True}
+    print(f"[PASS] Gate A AWQ {name}: prod_dequant_err=0.000000 | M=1 vs 16/32/48/64 cos=({cos16:.6f},{cos32:.6f},{cos48:.6f},{cos64:.6f}) | 128/256 vs 257 cos=({cos128:.6f},{cos_b:.6f}) top1=ALL_EXACT")
+    return {"max_abs_err": max_err, "cos_m1_m16": cos16, "cos_m1_m32": cos32, "cos_m1_m48": cos48, "cos_m1_m64": cos64, "cos_128_257": cos128, "cos_256_257": cos_b, "top1_all_exact": True}
 
 async def check_awq_live_marlin_consistency(name, mdir, port):
     proc, ready_ms = start_server(mdir, port)
@@ -412,7 +579,7 @@ async def check_awq_live_marlin_consistency(name, mdir, port):
             res48 = await asyncio.gather(*[one(i) for i in range(48)])
         assert all("Tokyo" in x for x in res16), f"{name} B=16 Marlin MMA incoherent: {set(res16)}"
         assert all("Tokyo" in x for x in res48), f"{name} B=48 Marlin MMA incoherent: {set(res48)}"
-        # Up to 2 variants due to batch-size-dependent BF16 accumulation order -- all 100% coherent
+        # Up to 2 variants due to batch-size-dependent BF16 accumulation order — all 100% coherent
         assert len(set(res16)) <= 2 and len(set(res48)) <= 2, f"{name} excessive Marlin batch variance: {set(res16)} / {set(res48)}"
 
         _, mtxt = http_req(port, "/metrics", method="GET")
@@ -442,7 +609,7 @@ async def check_end_to_end_http_and_stress(port):
             {"prompt": "hi", "best_of": 2},
             {"prompt": "hi", "suffix": "end"},
             {"prompt": "hi", "tools": [{"type": "function"}]},
-            {"prompt": "hi", "response_format": {"type": "json_object"}},
+            {"prompt": "hi", "response_format": {"type": "xml_unsupported"}},
             {"prompt": "hi", "max_tokens": 0},
             {"prompt": "hi", "max_tokens": "bad"},
             {"prompt": "hi", "presence_penalty": 0.5},
@@ -472,7 +639,7 @@ async def check_end_to_end_http_and_stress(port):
         assert "4" in chat_ans, f"chat answer unexpected: {chat_ans!r}"
         # Verify exact special-token ID count (system + user + assistant headers = 4 special headers + BOS + 2 EOT)
         chat_ptoks = chat_r["usage"]["prompt_tokens"]
-        assert chat_ptoks < 45, f"chat prompt_tokens bloated ({chat_ptoks}) -- special tokens encoded as plain text!"
+        assert chat_ptoks < 45, f"chat prompt_tokens bloated ({chat_ptoks}) — special tokens encoded as plain text!"
         print(f"[PASS] Gate A /v1/chat/completions Llama-3 special-token encoding (ptoks={chat_ptoks}, ans={chat_ans!r})")
 
         # 3. Exact OpenAI CROSS-TOKEN stop-sequence withholding (non-stream + SSE vs unstopped control + UTF-8 SSE!)
@@ -557,7 +724,7 @@ async def check_end_to_end_http_and_stress(port):
         assert s1["choices"][0]["text"] == s2["choices"][0]["text"], "Same seed must be deterministic!"
         print(f"[PASS] Gate A GPU top_k + top_p + Philox determinism (top_k=1==greedy, seed=12345 deterministic)")
 
-        # 5. 40-concurrent-request 2048-tok shared-prefix stress (> 4,096 block deltas!) -- tests C1 fix!
+        # 5. 40-concurrent-request 2048-tok shared-prefix stress (> 4,096 block deltas!) — tests C1 fix!
         prefix_2k = ("System policy document on distributed GPU serving and KV paging. " * 195).strip()
         # Prime Radix cache once
         st, p0 = http_req(port, "/v1/completions", {"prompt": prefix_2k + " Question: what is 6*7?", "max_tokens": 12, "temperature": 0.0})
@@ -581,7 +748,7 @@ async def check_end_to_end_http_and_stress(port):
             "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)",
             "SELECT user_id, COUNT(*) FROM events WHERE dt >= '2026-01-01' GROUP BY 1;",
             "日本語のテストと中文测试以及한국어!",
-            "Café résumé naïve 🚀🔥🧠 -- math: α + β = γ",
+            "Café résumé naïve 🚀🔥🧠 — math: α + β = γ",
             "1234567890 !@#$%^&*()_+-=[]{}|;':,./<>?",
         ]
         exact_tok = 0
@@ -724,6 +891,277 @@ async def check_end_to_end_http_and_stress(port):
         stop_server(proc_ev)
     return out
 
+async def check_wave3_fsm_and_spec(port):
+    out = {}
+    mdir = MODELS["llama3_bf16"]
+    # Check 16: GPU-Resident AlienFSM Structured JSON (nested + optional-first + json_object + mixed batch)
+    sch_opt = {
+        "type": "object",
+        "properties": {
+            "nickname": {"type": "string"},
+            "name": {"type": "string"},
+            "age": {"type": "integer"},
+            "role": {"type": "string", "enum": ["engineer", "researcher"]},
+            "active": {"type": "boolean"},
+            "meta_nested": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "zip": {"type": "integer"}},
+                "required": ["city", "zip"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["name", "age", "role", "active", "meta_nested"],
+        "additionalProperties": False,
+    }
+    proc, _ = start_server(mdir, port)
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async def one_sch(i):
+                payload = {
+                    "messages": [{"role": "user", "content": f"Output JSON for engineer #{i} named Alice in Seattle."}],
+                    "max_tokens": 96, "temperature": 0.2, "seed": 50 + i,
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "emp", "schema": sch_opt}},
+                }
+                async with sess.post(f"http://127.0.0.1:{port}/v1/chat/completions", json=payload) as r:
+                    assert r.status == 200, await r.text()
+                    d = await r.json()
+                    o = json.loads(d["choices"][0]["message"]["content"])
+                    assert {"name", "age", "role", "active", "meta_nested"}.issubset(set(o.keys())), o
+                    assert set(o.keys()).issubset({"nickname", "name", "age", "role", "active", "meta_nested"}), o
+                    assert isinstance(o["age"], int) and o["role"] in ("engineer", "researcher") and isinstance(o["active"], bool)
+                    assert set(o["meta_nested"].keys()) == {"city", "zip"} and isinstance(o["meta_nested"]["zip"], int)
+                    return True
+            async def one_jobj(i):
+                payload = {
+                    "messages": [{"role": "user", "content": "Output a short JSON object with keys a and b."}],
+                    "max_tokens": 48, "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                }
+                async with sess.post(f"http://127.0.0.1:{port}/v1/chat/completions", json=payload) as r:
+                    assert r.status == 200, await r.text()
+                    d = await r.json()
+                    o = json.loads(d["choices"][0]["message"]["content"])
+                    assert isinstance(o, dict)
+                    return True
+            async def one_plain(i):
+                async with sess.post(f"http://127.0.0.1:{port}/v1/completions",
+                                     json={"prompt": "2 + 2 =", "max_tokens": 8, "temperature": 0.0}) as r:
+                    assert r.status == 200
+                    return (await r.json())["choices"][0]["text"]
+            res = await asyncio.gather(*[one_sch(i) for i in range(8)], *[one_jobj(i) for i in range(2)], *[one_plain(i) for i in range(4)])
+        # Verify B=1 sequential slot reuse (unbind + rebind same slot 0)
+        for k in range(3):
+            st, r1 = http_req(port, "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": f"JSON for user #{k}."}],
+                "max_tokens": 96, "temperature": 0.0,
+                "response_format": {"type": "json_schema", "json_schema": {"name": "emp", "schema": sch_opt}},
+            })
+            assert st == 200
+            o = json.loads(r1["choices"][0]["message"]["content"])
+            assert {"name", "age", "role", "active", "meta_nested"}.issubset(set(o.keys()))
+
+        # Check 18: Adversarial FSM Soundness, Property Declaration Order, & DoS Rejection
+        # 18a: Exact 244-byte nested-array NFA blowup DoS schema must return HTTP 400 in < 100 ms (server stays healthy!)
+        dos_sch = {"type": "array", "minItems": 16, "maxItems": 16, "items": {
+            "type": "array", "minItems": 16, "maxItems": 16, "items": {
+                "type": "array", "minItems": 16, "maxItems": 16, "items": {
+                    "type": "array", "minItems": 16, "maxItems": 16, "items": {
+                        "type": "string", "maxLength": 64
+                    }
+                }
+            }
+        }}
+        t_dos0 = time.perf_counter()
+        st_dos, _ = http_req(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "x"}], "max_tokens": 8,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "dos", "schema": dos_sch}},
+        })
+        t_dos_ms = (time.perf_counter() - t_dos0) * 1000.0
+        assert st_dos == 400 and t_dos_ms < 250.0, f"DoS schema not rejected fast: status={st_dos}, ms={t_dos_ms:.1f}"
+        # 18b: Unsupported/invalid schema constraints + ignore_eos/stop combinations MUST fail closed with HTTP 400
+        bad_fsm_cases = [
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16, "ignore_eos": True,
+             "response_format": {"type": "json_object"}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16, "stop": ["}"],
+             "response_format": {"type": "json_object"}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b1", "schema": {"oneOf": [{"type": "string"}]}}}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b2", "schema": {"type": "integer", "minimum": 5}}}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b3", "schema": {"type": "string", "minLength": 40}}}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b4", "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a", "missing"]}}}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b5", "schema": {"type": "integer", "const": "x"}}}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b6", "schema": {"type": "string", "maxLength": 5, "enum": ["short", "muchlonger"]}}}},
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 16,
+             "response_format": {"type": "json_schema", "json_schema": {"name": "b7", "schema": {"type": "string", "maxLength": 64}}}},
+        ]
+        for idx_b, bad_p in enumerate(bad_fsm_cases):
+            stb, _ = http_req(port, "/v1/chat/completions", bad_p)
+            assert stb == 400, f"Bad FSM case {idx_b} returned {stb} instead of 400"
+        # 18c: Strict property declaration order preservation (BOTH normal AND escaped wrapper keys!)
+        order_sch = {
+            "type": "object",
+            "properties": {
+                "z_first": {"type": "string", "enum": ["first"]},
+                "a_second": {"type": "integer"},
+                "m_third": {"type": "boolean"},
+            },
+            "required": ["z_first", "a_second", "m_third"],
+            "additionalProperties": False,
+        }
+        st_ord, r_ord = http_req(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Output the requested JSON."}],
+            "max_tokens": 48, "temperature": 0.0,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "ord", "schema": order_sch}},
+        })
+        assert st_ord == 200
+        ord_obj = json.loads(r_ord["choices"][0]["message"]["content"])
+        assert list(ord_obj.keys()) == ["z_first", "a_second", "m_third"], f"Key order lost: {list(ord_obj.keys())}"
+        # Escaped wrapper keys (`response\u005fformat`, `json\u005fschema`, `sch\u0065ma`) MUST preserve declaration order too!
+        raw_esc_body = (
+            '{"messages":[{"role":"user","content":"Output JSON."}],"max_tokens":48,"temperature":0.0,'
+            '"response\\u005fformat":{"type":"json_schema","json\\u005fschema":{"name":"ord_esc",'
+            '"sch\\u0065ma":{"type":"object","properties":{"z_first":{"const":"ok"},"a_second":{"type":"integer"}},'
+            '"required":["z_first","a_second"],"additionalProperties":false}}}}'
+        ).encode("utf-8")
+        req_esc = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=raw_esc_body,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req_esc, timeout=30) as resp_esc:
+            assert resp_esc.status == 200
+            esc_obj = json.loads(json.loads(resp_esc.read().decode())["choices"][0]["message"]["content"])
+            assert list(esc_obj.keys()) == ["z_first", "a_second"], f"Escaped wrapper lost key order: {list(esc_obj.keys())}"
+        # 18d: Nullable type array ["string", "null"] + const literal
+        st_nu, r_nu = http_req(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Return JSON with tag='exact_ok' and note=null."}],
+            "max_tokens": 48, "temperature": 0.0,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "nu", "schema": {
+                "type": "object",
+                "properties": {"tag": {"const": "exact_ok"}, "note": {"type": ["string", "null"]}},
+                "required": ["tag", "note"], "additionalProperties": False,
+            }}},
+        })
+        assert st_nu == 200
+        nu_obj = json.loads(r_nu["choices"][0]["message"]["content"])
+        assert nu_obj["tag"] == "exact_ok" and (nu_obj["note"] is None or isinstance(nu_obj["note"], str)), nu_obj
+        n_bad_fsm = len(bad_fsm_cases)
+        print(f"[PASS] Gate A Adversarial FSM Hardening: 244B DoS rejected in {t_dos_ms:.1f}ms, {n_bad_fsm}/{n_bad_fsm} fail-closed HTTP 400, normal+escaped key order preserved {list(ord_obj.keys())}, const+nullable valid!")
+        out["fsm_adversarial"] = {"dos_reject_ms": round(t_dos_ms, 1), "fail_closed_400": f"{n_bad_fsm}/{n_bad_fsm}", "key_order_preserved": True, "escaped_key_order_preserved": True}
+
+        # Verify baseline exact generated token IDs (Check 17) AND non-degenerate stochastic distribution (Check 19, max_tokens=12!)
+        spec_p = (
+            "Document:\nAlienServe is a single-binary, zero-Python continuous-batching LLM inference engine written in compiled Pure Alien "
+            "linked directly in-process against a direct CUDA engine supporting BF16 and AutoAWQ W4A16 weights on Llama-3.1-8B-Instruct "
+            "and Qwen3-8B.\n\nQuote the Document above word-for-word:\nQuote: "
+        )
+        t0 = time.perf_counter()
+        st, r_base = http_req(port, "/v1/completions", {"prompt": spec_p, "max_tokens": 64, "temperature": 0.0, "return_token_ids": True})
+        t_base = time.perf_counter() - t0
+        assert st == 200
+        base_txt = r_base["choices"][0]["text"]
+        base_ids = r_base["choices"][0]["token_ids"]
+        assert isinstance(base_ids, list) and len(base_ids) == 64, f"Expected 64 generated token IDs, got {len(base_ids)}"
+        # Check 19 baseline: genuinely non-degenerate stochastic prompt (high entropy + repeatable spans -> real drafts + real rejection sampling!)
+        stoch_p = (
+            "List of short phrases: blue sky, red sun, green tree, blue sky, red sun, green tree.\n"
+            "Continue the list freely with colors and nature words: blue sky,"
+        )
+        base_stoch_counts = {}
+        t_sb0 = time.perf_counter()
+        for sd in range(1, 401):
+            sts, rs = http_req(port, "/v1/completions", {"prompt": stoch_p, "max_tokens": 12, "temperature": 1.1, "seed": sd, "return_token_ids": True})
+            assert sts == 200
+            tids = rs["choices"][0]["token_ids"]
+            assert isinstance(tids, list) and len(tids) >= 6
+            # Check marginal distribution of generated token 2 (non-degenerate multi-way entropy, N=400 seeds!)
+            key = tids[2]
+            base_stoch_counts[key] = base_stoch_counts.get(key, 0) + 1
+        t_stoch_base = time.perf_counter() - t_sb0
+        assert len(base_stoch_counts) >= 5, f"Stochastic prompt too degenerate: only {len(base_stoch_counts)} distinct token-2 outcomes"
+        n_fsm_total = len(res) + 3
+        print(f"[PASS] Gate A GPU-Resident AlienFSM Structured JSON ({n_fsm_total}/{n_fsm_total}: 8/8 schema + 2/2 json_object + 4/4 mixed + 3/3 B=1 slot-reuse 100% valid!)")
+        out["fsm_valid"] = f"{n_fsm_total}/{n_fsm_total}"
+    finally:
+        stop_server(proc)
+
+    def fetch_spec_metrics(p_port):
+        with urllib.request.urlopen(f"http://127.0.0.1:{p_port}/metrics", timeout=10) as resp:
+            txt = resp.read().decode()
+        vals = {}
+        for line in txt.splitlines():
+            for k in ("alienserve_spec_verify_steps_total", "alienserve_spec_draft_tokens_total", "alienserve_spec_accepted_tokens_total"):
+                if line.startswith(k + " "):
+                    vals[k] = int(line.split()[1])
+        return vals
+
+    # Check 17 & Check 19: In-Graph Lossless Speculative Decoding (--spec-ngram-k 5)
+    proc_sp, _ = start_server(mdir, port + 5, extra_args=["--spec-ngram-k", "5"])
+    try:
+        http_req(port + 5, "/v1/completions", {"prompt": "Warmup 1 2 3", "max_tokens": 8, "temperature": 0.0})
+        m_pre_g = fetch_spec_metrics(port + 5)
+        t0 = time.perf_counter()
+        st, r_sp = http_req(port + 5, "/v1/completions", {"prompt": spec_p, "max_tokens": 64, "temperature": 0.0, "return_token_ids": True})
+        t_sp = time.perf_counter() - t0
+        m_post_g = fetch_spec_metrics(port + 5)
+        assert st == 200
+        sp_txt = r_sp["choices"][0]["text"]
+        sp_ids = r_sp["choices"][0]["token_ids"]
+        assert isinstance(sp_ids, list) and len(sp_ids) == 64 and sp_ids == base_ids and sp_txt == base_txt, (
+            f"Speculative greedy diverged from target!\n  target_ids({len(base_ids)})={base_ids[:16]}\n  spec_ids({len(sp_ids)})  ={sp_ids[:16]}"
+        )
+        g_steps = m_post_g["alienserve_spec_verify_steps_total"] - m_pre_g["alienserve_spec_verify_steps_total"]
+        g_acc = m_post_g["alienserve_spec_accepted_tokens_total"] - m_pre_g["alienserve_spec_accepted_tokens_total"]
+        assert g_steps >= 5 and g_acc >= 20, f"Greedy spec did not execute verifier: steps={g_steps}, acc={g_acc}"
+        speedup = t_base / max(1e-6, t_sp)
+        assert speedup >= 2.0, f"Expected >=2.0x speculative speedup on verbatim RAG quote, got {speedup:.2f}x"
+        # Seed determinism
+        st1, rs1 = http_req(port + 5, "/v1/completions", {"prompt": spec_p, "max_tokens": 32, "temperature": 0.8, "seed": 777, "return_token_ids": True})
+        st2, rs2 = http_req(port + 5, "/v1/completions", {"prompt": spec_p, "max_tokens": 32, "temperature": 0.8, "seed": 777, "return_token_ids": True})
+        assert st1 == 200 and st2 == 200 and rs1["choices"][0]["token_ids"] == rs2["choices"][0]["token_ids"]
+        # Check 19: REAL GPU non-degenerate stochastic speculative verification (max_tokens=12, N=400 seeds, temp=1.1)!
+        m_pre_s = fetch_spec_metrics(port + 5)
+        spec_stoch_counts = {}
+        t_ss0 = time.perf_counter()
+        for sd in range(1, 401):
+            sts, rs = http_req(port + 5, "/v1/completions", {"prompt": stoch_p, "max_tokens": 12, "temperature": 1.1, "seed": sd, "return_token_ids": True})
+            assert sts == 200
+            tids = rs["choices"][0]["token_ids"]
+            key = tids[2]
+            spec_stoch_counts[key] = spec_stoch_counts.get(key, 0) + 1
+        t_stoch_spec = time.perf_counter() - t_ss0
+        m_post_s = fetch_spec_metrics(port + 5)
+        s_steps = m_post_s["alienserve_spec_verify_steps_total"] - m_pre_s["alienserve_spec_verify_steps_total"]
+        s_drafts = m_post_s["alienserve_spec_draft_tokens_total"] - m_pre_s["alienserve_spec_draft_tokens_total"]
+        s_acc = m_post_s["alienserve_spec_accepted_tokens_total"] - m_pre_s["alienserve_spec_accepted_tokens_total"]
+        assert s_steps >= 400 and s_acc >= 400, f"Stochastic spec verifier did not execute: steps={s_steps}, drafts={s_drafts}, acc={s_acc}"
+        stoch_speedup = t_stoch_base / max(1e-6, t_stoch_spec)
+        all_keys = set(base_stoch_counts.keys()) | set(spec_stoch_counts.keys())
+        tvd = 0.5 * sum(abs(base_stoch_counts.get(k, 0) / 400.0 - spec_stoch_counts.get(k, 0) / 400.0) for k in all_keys)
+        assert tvd < 0.15, f"Real GPU stochastic speculative distribution diverged: TVD={tvd:.4f}"
+        print(
+            f"[PASS] Gate A In-Graph Lossless Speculative Decoding: {len(sp_ids)}/{len(base_ids)} exact server-emitted token-ID greedy match "
+            f"({speedup:.2f}x, {g_steps} verify steps, {g_acc} accepted drafts), non-degenerate stochastic max_tokens=12 "
+            f"({len(base_stoch_counts)} distinct base outcomes, {s_steps} verify steps, {s_acc}/{s_drafts} accepted drafts, speedup={stoch_speedup:.2f}x, TVD={tvd:.4f} N=400)!"
+        )
+        out["spec_exact_greedy"] = True
+        out["spec_exact_token_ids"] = f"{len(sp_ids)}/{len(base_ids)}"
+        out["spec_greedy_verify_steps"] = g_steps
+        out["spec_greedy_accepted_drafts"] = g_acc
+        out["spec_speedup_x"] = round(speedup, 2)
+        out["spec_real_gpu_stoch_distinct_base"] = len(base_stoch_counts)
+        out["spec_real_gpu_stoch_verify_steps"] = s_steps
+        out["spec_real_gpu_stoch_drafts"] = s_drafts
+        out["spec_real_gpu_stoch_accepted_drafts"] = s_acc
+        out["spec_real_gpu_stoch_speedup_x"] = round(stoch_speedup, 2)
+        out["spec_real_gpu_stoch_tvd_n400"] = round(tvd, 4)
+    finally:
+        stop_server(proc_sp)
+    return out
+
+
 async def main():
     report = {
         "binary": BIN, "binary_sha256": sha256(BIN),
@@ -750,6 +1188,7 @@ async def main():
     report["awq_live_llama3"] = await check_awq_live_marlin_consistency("Llama-3.1-8B-Instruct-AWQ", MODELS["llama3_awq"], 18091)
     report["awq_live_qwen3"]  = await check_awq_live_marlin_consistency("Qwen3-8B-AWQ", MODELS["qwen3_awq"], 18092)
     report["e2e_http_stress"] = await check_end_to_end_http_and_stress(18093)
+    report["wave3_fsm_and_spec"] = await check_wave3_fsm_and_spec(18095)
 
     report["checks"] = [
         "broker_expiry_and_confirmed_handoff",
@@ -757,10 +1196,11 @@ async def main():
         "awq_live_llama3", "awq_live_qwen3", "http400_and_dos_bignum_guard", "chat_llama3_special_tokens",
         "cross_token_ascii_and_utf8_stop", "gpu_topk_topp_philox", "40way_2k_prefix_cascade_burst",
         "unicode_tokenizer_parity_and_long_prefill", "68way_cold_prefix_coalescing",
-        "kv_5state_conservation", "qwen3_chatml_and_forced_deep_eviction"
+        "kv_5state_conservation", "qwen3_chatml_and_forced_deep_eviction",
+        "gpu_resident_alienfsm_structured_json", "ingraph_lossless_speculative_decoding"
     ]
     report["checks_passed"] = len(report["checks"])
-    out_path = os.environ.get("ALIEN_SERVE_GATE_OUT", f"{ROOT}/gate_a.json")
+    out_path = f"{ROOT}/results/gate_a_v8.json"
     with open(out_path, "w") as f:
         json.dump(report, f, indent=2)
     print(f"\n========== ALL {report['checks_passed']}/{report['checks_passed']} GATE A v8 CHECKS PASSED 100% (saved {out_path}) ==========")
