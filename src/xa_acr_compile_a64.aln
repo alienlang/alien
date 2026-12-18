@@ -982,8 +982,8 @@
          (cmod0b (nth 2 s1))
          (data-map (nth 3 s1))
          (lmod0 (nth 4 s1))
-         (uses-jit-p (nth 5 s1))
-         (bclo-refs0 (nth 6 s1)))
+         (otel-p (xa-cmod-otel-p cmod0b)) (td1 (xa-air-rt-target-with-otel td1 otel-p))
+         (uses-jit-p (nth 5 s1)) (bclo-refs0 (nth 6 s1)))
     (if uses-jit-p
       (error "acr-compile-a64-obj: JIT-host compilation is not supported by the ACR runtime")
       (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
@@ -992,7 +992,7 @@
              (fn-lbl-map (xa-acr-all-bclo-fn-lbls fn-lbl-map0))
              (a64-asm-ir (xa-acr-a64-full-asm-ir-for td1))
              (man (xa-acr-a64-manifest-for a64-asm-ir td1))
-             (manifest (xa-acr-prepare-manifest man))
+             (manifest (xa-acr-prepare-manifest-td man td1))
              (stock-raw (cdr manifest))
              (vr (car manifest)))
         (cond
@@ -1067,7 +1067,7 @@
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
-                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps pthread-p (or lib-p1 has-ffi)) nil nil) (cdr pswap)))
+                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) otel-p) nil nil) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-use-err-h htake-p (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil)))
                   (cb-ir (xa-obj-a64-use-err-h htake-p (xa-be-a64-emit-callback-tramps-lse cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b))))

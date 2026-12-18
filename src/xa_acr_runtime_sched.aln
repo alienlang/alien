@@ -1376,6 +1376,7 @@
     ;; Lazily initialize ACR multicore mode, pre-interned symbols, config, and N worker OS threads.
     (routine "rt_acr_ensure_sched" () -> ()
       (if (!= (@gla "acr_inited") 0) (ret))
+      (impl (otel (store-rel i64 (i64->ptr (sym-addr "rt_otel_bss")) 496 1)) (portable (progn)))
       (call-void "rt_w2p_enter_multicore")
       (call "rt_b_string_to_symbol" (data "acr_d_sym_ok"))
       (call "rt_b_string_to_symbol" (data "acr_d_sym_err"))

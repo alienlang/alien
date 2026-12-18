@@ -1,16 +1,20 @@
 #!/usr/bin/env alien-run
 ;;; tests/otel/clock_pal_test.aln -- Wave 2 OTel Clock PAL, Monotonic Clamping & Wasm Synthetic Counter Tests
-;;; Verifies Linux/POSIX vDSO checked clocks, single-offset span+event conversion, wall-clock calibration,
-;;; otel-refresh-clock-offset, and hostless Wasm32 synthetic counter behavior.
+;;; Verifies checked OS clocks (no-tc Linux clock_gettime), single-offset span+event conversion, tight wall-clock
+;;; accuracy, otel-refresh-clock-offset, and hostless Wasm32 synthetic counter behavior.
 
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
+(def- trim-nl ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (trim-nl (sub s 0 (fx- n 1)))
+      s)))
+
+(def- exact-out-p ((out str) (exp str)) -> bool
+  (equal (trim-nl out) exp))
 
 (def- which-path ((prog str)) -> str !exec
-  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) ""))
-         (o (nth 1 r))
-         (n (len o)))
-    (if (and (fx> n 0) (fx= (byte o (fx- n 1)) 10)) (sub o 0 (fx- n 1)) o)))
+  (let ((r (sys-exec (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")) "")))
+    (trim-nl (nth 1 r))))
 
 (def- which-p ((prog str)) -> bool !exec
   (fx> (len (which-path prog)) 0))
@@ -32,7 +36,7 @@
          (argv (append (list "build/alien" "--file" sp "--otel" "--out-elf" bp) extra)))
     (cons bp (run-cmd argv))))
 
-;; Native x86-64 + AArch64 clock PAL test: monotonic ordering across 256 spans, event >= start, wall accuracy, refresh.
+;; Native x86-64 + AArch64 clock PAL test: monotonic ordering across 64 spans, event in [start, end], tight wall/duration.
 (def- test-native-clocks ((dir str) (fails i64)) -> i64 (!io !fs !exec)
   (let* ((src
            (cat
@@ -44,7 +48,7 @@
              "           (st (bytes-u64-at b 40)) (en (bytes-u64-at b 48))\n"
              "           (nlen (fxor (byte b 64) (fxshl (byte b 65) 8)))\n"
              "           (ev-ts (bytes-u64-at b (fx+ 80 (fx+ nlen 5)))))\n"
-             "      (if (and (>= st prev) (>= en st) (>= ev-ts st) (<= ev-ts en))\n"
+             "      (if (and (>= st prev) (>= en st) (< (- en st) 200000000) (>= ev-ts st) (<= ev-ts en))\n"
              "        (chk-mono spans (fx+ i 1) n st) nil))))\n"
              "(def main () -> i64 (!trace !io)\n"
              "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
@@ -52,19 +56,21 @@
              "         (wall0 (sys-wall-seconds))\n"
              "         (ref1 (otel-refresh-clock-offset cap))\n"
              "         (_run (emit-n 0 64))\n"
+             "         (wall1 (sys-wall-seconds))\n"
              "         (spans (cdr (otel-ring-drain cap 128)))\n"
              "         (n (len spans))\n"
              "         (ok-mono (chk-mono spans 0 n 0))\n"
              "         (st0 (if (fx> n 0) (bytes-u64-at (at spans 0) 40) 0))\n"
+             "         (en-last (if (fx> n 0) (bytes-u64-at (at spans (fx- n 1)) 48) 0))\n"
              "         (st0-sec (/ st0 1000000000))\n"
-             "         (diff (if (>= st0-sec wall0) (- st0-sec wall0) (- wall0 st0-sec)))\n"
+             "         (en-sec (/ en-last 1000000000))\n"
              "         (_bs (otel-provider-begin-shutdown cap))\n"
              "         (_fs (otel-provider-finish-shutdown cap t inc)))\n"
-             "    (if (and (car ref1) (fx= n 64) ok-mono (<= diff 2)) 0 1)))\n"))
+             "    (if (and (car ref1) (fx= n 64) ok-mono (>= st0-sec wall0) (<= st0-sec (+ wall1 1)) (<= en-sec (+ wall1 1))) 0 1)))\n"))
          (cx (compile-otel dir "clk_x64" src '("-O1")))
          (rx (if (fx= (nth 1 cx) 0) (run-cmd (list (car cx) "--call" "main" "--args" "()")) '(-1 "" "" "")))
          (f1 (check "clock-pal-x64-monotonic-and-wall"
-               (and (fx= (nth 1 cx) 0) (fx= (nth 0 rx) 0) (has-sub-p (nth 1 rx) "0"))
+               (and (fx= (nth 1 cx) 0) (fx= (nth 0 rx) 0) (exact-out-p (nth 1 rx) "0"))
                (cat "c=" (nth 4 cx) " r=" (nth 3 rx))
                fails))
          (qpath (which-path "qemu-aarch64")))
@@ -72,7 +78,7 @@
       (let* ((ca (compile-otel dir "clk_a64" src '("--target" "aarch64-linux")))
              (ra (if (fx= (nth 1 ca) 0) (run-cmd (list qpath (car ca) "--call" "main" "--args" "()")) '(-1 "" "" ""))))
         (check "clock-pal-a64-monotonic-and-wall"
-          (and (fx= (nth 1 ca) 0) (fx= (nth 0 ra) 0) (has-sub-p (nth 1 ra) "0"))
+          (and (fx= (nth 1 ca) 0) (fx= (nth 0 ra) 0) (exact-out-p (nth 1 ra) "0"))
           (cat "c=" (nth 4 ca) " r=" (nth 3 ra))
           f1))
       (progn (print "[SKIP] clock-pal-a64-monotonic-and-wall: qemu-aarch64 not found") f1))))
@@ -108,7 +114,7 @@
            (js (cat "const fs=require('fs');(async()=>{const {instance}=await WebAssembly.instantiate(fs.readFileSync('" wp "'),{});console.log(instance.exports.main());})();"))
            (rr (if (fx= (nth 0 cr) 0) (run-cmd (list "node" "-e" js)) '(-1 "" "" ""))))
       (check "clock-pal-wasm32-synth"
-        (and (fx= (nth 0 cr) 0) (fx= (nth 0 rr) 0) (has-sub-p (nth 1 rr) "42"))
+        (and (fx= (nth 0 cr) 0) (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "42"))
         (cat "c=" (nth 3 cr) " r=" (nth 3 rr))
         fails))))
 

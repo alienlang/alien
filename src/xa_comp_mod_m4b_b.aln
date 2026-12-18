@@ -76,7 +76,7 @@
                    (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p alts par-p))))
       (if (not (null fast))
         fast
-        (let* ((roots1 (if otel-p (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind") roots) roots))
+        (let* ((roots1 (if otel-p (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind" "rt_otel_export_catch_r") roots) roots))
                (r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots1 link-mode index))
                (v1 (nth 4 r1)))
           (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" v1)
