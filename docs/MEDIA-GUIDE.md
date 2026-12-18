@@ -23,7 +23,7 @@
 - **Wasm32 Zero-Import Footprint (`--wasm-strip --wasm-compact`, 49 promoted parity modules):**
   - Decode-only (`alien_media_decode.wasm`, 0 imports): **483,071 B** raw / **197,388 B** (`192.8 KiB`) `gzip -9n` (enforced under `256,000 B` / `250 KiB` gzip).
   - Full (`alien_media_full.wasm`, 0 imports): **890,186 B** raw / **361,684 B** (`353.2 KiB`) `gzip -9n`.
-- **Headline 28-Row Benchmark Highlights (`bench/media/results.json`, `publishable: false` exploratory 5-round snapshot, `28/28` `#1`: `1.42x` matched-arm codec geomean over the fastest rival across all 23 image rows vs `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, and `Wuffs v0.4`, plus `1.24x` geomean across all 5 1080p camera stages vs `libyuv 71532fd`):**
+- **Headline 28-Row Benchmark Highlights ([`bench/media/results.json`](../bench/media/results.json), `publishable: false` exploratory 5-round snapshot, `28/28` `#1`: `1.42x` matched-arm codec geomean over the fastest rival across all 23 image rows vs `libjpeg-turbo 3.1.0` AVX2, `libpng 1.6.59`, `libwebp 1.6.0`, and `Wuffs v0.4`, plus `1.24x` geomean across all 5 1080p camera stages vs `libyuv 71532fd`):**
   - **JPEG Decode & Encode (faster than `libjpeg-turbo 3.1.0` AVX2 across every primary and fast arm):**
     - 12 MP Progressive `photo12mp_prog_q85`: **`107.54 ms`** vs `libjpeg-turbo` AVX2 `130.15 ms` (**1.21x** faster, **1.70x** portable-C `183.36 ms`).
     - 1080p Baseline `photo1080_q75`: **`6.461 ms`** vs `libjpeg-turbo` AVX2 `6.568 ms` (**1.02x** faster, **2.43x** portable-C `15.68 ms`).
@@ -112,36 +112,36 @@ Run it directly with `alien-run`:
 
 ## 3. Codec and Container Matrix
 
-- **PNG (`lib/png.aln`, `lib/png_decode.aln`, `lib/png_enc.aln`, `lib/png_zlib.aln`):**
+- **PNG ([`lib/png.aln`](../lib/png.aln), [`lib/png_decode.aln`](../lib/png_decode.aln), [`lib/png_enc.aln`](../lib/png_enc.aln), [`lib/png_zlib.aln`](../lib/png_zlib.aln)):**
   - **Decode:** All color types (0, 2, 3, 4, 6), bit depths 1/2/4/8/16, Adam7 interlacing, `tRNS`, CRC verification, `gAMA`/`sRGB` metadata, and zero-allocation preflight admission (`media_decode/png-admit-budget`).
   - **Strict RFC 2083 Chunk Ordering (`PLTE`/`tRNS`/`gAMA`/`sRGB`):** Fails closed on out-of-order or illegal `PLTE`, `tRNS`, `gAMA`, and `sRGB` chunks rather than silently tolerating them, rejecting `PLTE` after `tRNS` or `IDAT`, duplicate `PLTE`/`tRNS`, `PLTE` on grayscale color types 0/4, `tRNS` on alpha color types 4/6, `tRNS` before `PLTE` or exceeding palette entry count on indexed color type 3, and `gAMA`/`sRGB` after `PLTE` or `IDAT`.
   - **Encode:** Lossless DEFLATE + adaptive Paeth/Sub/Up/Average row filtering (`png/png-encode`).
-- **WebP (`lib/webp.aln`, `lib/webp_vp8_decode.aln`, `lib/webp_vp8_enc.aln`, `lib/webp_encode.aln`):**
+- **WebP ([`lib/webp.aln`](../lib/webp.aln), [`lib/webp_vp8_decode.aln`](../lib/webp_vp8_decode.aln), [`lib/webp_vp8_enc.aln`](../lib/webp_vp8_enc.aln), [`lib/webp_encode.aln`](../lib/webp_encode.aln)):**
   - **Decode:** Lossless VP8L (RFC 9649), lossy VP8 keyframes (RFC 6386), animated `ANIM`/`ANMF`/`ALPH` canvas compositing with `O(1)`-stack span blending and fast Huffman/transform paths, and embedded `EXIF` chunk orientation.
   - **Encode:** Lossless VP8L with palette, predictor/color/subtract-green transforms, LZ77, and color cache (`webp_encode/encode`), plus lossy VP8 keyframe encoding (`webp_vp8_enc/webp-encode-vp8`, `webp_vp8_enc/webp-encode-vp8-opts`) with `I4x4` (`B_PRED`) 10-mode intra prediction, content-adaptive loop filtering (`filter-strength` in `-1..63` where `-1` is auto; `sharpness` in `-1..7` where `-1` is default auto when `filter-strength = -1` and `0..7` emits an explicit header sharpness verbatim), chroma RD mode selection, and zero-copy `u8-vec` entrypoints (`webp_vp8_enc/webp-encode-vp8-u8`, `webp_vp8_enc/webp-encode-vp8-u8-opts`). Packed Gray8 (`ch=1`), RGB8 (`ch=3`), and RGBA8 (`ch=4`, dropping alpha) `u8-vec` frames scale up to `256 MiB` within RFC 6386 `16383x16383` dimensions (including 24 MP `6000x4000` at `72 MB` / `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) without hitting the `64 MiB` `str` ceiling, while enforcing the 19-bit Partition 0 cap (`524,287 B`) and `max-output-bytes` (`1024..67108864 B`).
-- **JPEG (`lib/jpeg.aln`, `lib/jpeg_enc.aln`, `lib/jpeg_fdct.aln`, `lib/jpeg_idct.aln`):**
+- **JPEG ([`lib/jpeg.aln`](../lib/jpeg.aln), [`lib/jpeg_enc.aln`](../lib/jpeg_enc.aln), [`lib/jpeg_fdct.aln`](../lib/jpeg_fdct.aln), [`lib/jpeg_idct.aln`](../lib/jpeg_idct.aln)):**
   - **Decode:** Baseline and progressive DCT, grayscale and YCbCr subsampling, restart markers, and APP1 EXIF orientation.
   - **Strict `DHT`/`DQT` Fail-Closed Policy:** Alien's JPEG decoder intentionally fails closed on JPEGs missing a `DHT` segment (such as MJPEG or webcam frames where `libjpeg` falls back to standard Annex K tables) and on `DQT` entries equal to `0`.
   - **Host `pthread` Stack Sizing:** On `pthread` hosts, `-Os` JPEG decode (and all non-JPEG codecs) fit within a `16 KiB` thread stack, while `-O2` baseline and progressive JPEG decode can exceed `16 KiB` (`>= 20 KiB` recommended; `18 KiB` passed all tested files).
   - **Encode:** Baseline JPEG encoder with configurable quality `1..100`, scaled quantization tables, strict Kraft-validated Huffman tables (`jpeg_enc/jpeg-encode`, `jpeg_enc/jpeg-encode-fast`, `jpeg_enc/jpeg-encode-opts`), and zero-copy `u8-vec` entrypoints (`jpeg_enc/jpeg-encode-u8`, `jpeg_enc/jpeg-encode-fast-u8`, `jpeg_enc/jpeg-encode-u8-opts`). Packed Gray8 and RGB8 `u8-vec` frames scale up to `256 MiB` (`89.48 MP` / `85.33 Mi pixels` RGB8, including 24 MP `6000x4000` at `72 MB` / `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) with periodic token-budget projection and without hitting the `64 MiB` `str` ceiling, failing closed when compressed output exceeds `max-output-bytes` (`1024..67108864 B`).
-- **GIF (`lib/gif.aln`, `lib/gif_encode.aln`):**
+- **GIF ([`lib/gif.aln`](../lib/gif.aln), [`lib/gif_encode.aln`](../lib/gif_encode.aln)):**
   - **Decode:** GIF87a and GIF89a still images and multi-frame disposal-aware animations.
   - **Encode:** GIF89a animation writer with local palettes, delta-box cropping, and bounded LZW output (`gif_encode/encode`).
-- **BMP (`lib/bmp.aln`):**
+- **BMP ([`lib/bmp.aln`](../lib/bmp.aln)):**
   - **Decode:** Uncompressed RGB/RGBA and indexed BMP rasters under strict dimension and byte limits.
-- **EXIF D4 Orientation (`lib/media_exif.aln`, `lib/media_exif_tiff.aln`, `lib/media_exif_geom.aln`):**
+- **EXIF D4 Orientation ([`lib/media_exif.aln`](../lib/media_exif.aln), [`lib/media_exif_tiff.aln`](../lib/media_exif_tiff.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln)):**
   - **Parsing:** Little-endian (`II`) and big-endian (`MM`) TIFF IFD0 tag `0x0112` parsing for JPEG APP1 and WebP EXIF chunks with bounded offset validation.
   - **Transforms:** Lossless dihedral D4 orientation transforms (`1..8`), swapping width and height cleanly for orientations `5..8`.
 
 ## 4. Camera Grading and Color Pipeline
 
-- **Validated Multi-Plane Frames (`lib/media_frame.aln`):** Represents packed (`gray8`, `rgb8`, `rgba8`) and planar YUV (`nv21`, `nv12`, `i420`) rasters with saturating byte/work accounting (`FrameLimits`, `PipelineLimits`).
-- **Color and Resizing (`lib/media_yuv.aln`, `lib/media_resize.aln`, `lib/media_lut.aln`, `lib/media_filter.aln`):**
+- **Validated Multi-Plane Frames ([`lib/media_frame.aln`](../lib/media_frame.aln)):** Represents packed (`gray8`, `rgb8`, `rgba8`) and planar YUV (`nv21`, `nv12`, `i420`) rasters with saturating byte/work accounting (`FrameLimits`, `PipelineLimits`).
+- **Color and Resizing ([`lib/media_yuv.aln`](../lib/media_yuv.aln), [`lib/media_resize.aln`](../lib/media_resize.aln), [`lib/media_lut.aln`](../lib/media_lut.aln), [`lib/media_filter.aln`](../lib/media_filter.aln)):**
   - Q14 fixed-point ITU-R BT.601 and BT.709 YUV-to-RGB conversion proven within 1 LSB of exact arithmetic.
   - Bilinear and exact-overlap area downscaling (`ResizeBilinear`, `ResizeArea`).
   - 33x33x33 tetrahedral 3D LUT interpolation (`mlut/lut-g5-reference-33`).
   - Composable filter stages (`color-matrix-stage`, `FilterContrast`, `FilterSaturation`, `FilterBrightness`, `FilterVignette`, `FilterGrain`).
-- **Versioned Presets (`lib/media_pipeline.aln`):** Deterministic presets (`none`, `warm-film`, `mono`, `vivid`, `vignette`, plus 3D LUT cinema) supporting single-pass or banded execution (`pipeline-run`, `pipeline-run-bands`).
+- **Versioned Presets ([`lib/media_pipeline.aln`](../lib/media_pipeline.aln)):** Deterministic presets (`none`, `warm-film`, `mono`, `vivid`, `vignette`, plus 3D LUT cinema) supporting single-pass or banded execution (`pipeline-run`, `pipeline-run-bands`).
 
 ## 5. Embeddable Mobile and Web SDK (`ext/media_mobile/`)
 
@@ -153,10 +153,10 @@ All native and web targets share one frozen 10-code error contract (`AMM_OK = 0`
 
 Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
-- **Native C11 (`ext/media_mobile/core/`):** Thread-safe C11 wrapper (`amm_core.h`, `amm_core.c`) linking `lib/media_ffi_decode_native.aln` or `lib/media_ffi_full_native.aln` compiled via `build/alien --lib --strict-types --strict-c-abi --lib-prefix amm_`.
-- **Apple iOS and macOS (`ext/media_mobile/ios/`, `ext/media_mobile/Package.swift`):** SwiftPM package and reproducible 3-slice `arm64` XCFramework builder (`./ext/media_mobile/ios/build_xcframework.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMediaMeta` exposes raw `icc`/`exif`/`xmp` `Data?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`.
-- **Android 15 (`ext/media_mobile/android/`):** Kotlin bindings and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`.
-- **Zero-Import Web / Wasm32 (`ext/media_mobile/web/`):**
+- **Native C11 ([`ext/media_mobile/core/`](../ext/media_mobile/core/)):** Thread-safe C11 wrapper ([`amm_core.h`](../ext/media_mobile/core/amm_core.h), [`amm_core.c`](../ext/media_mobile/core/amm_core.c)) linking [`lib/media_ffi_decode_native.aln`](../lib/media_ffi_decode_native.aln) or [`lib/media_ffi_full_native.aln`](../lib/media_ffi_full_native.aln) compiled via `build/alien --lib --strict-types --strict-c-abi --lib-prefix amm_`.
+- **Apple iOS and macOS ([`ext/media_mobile/ios/`](../ext/media_mobile/ios/), [`ext/media_mobile/Package.swift`](../ext/media_mobile/Package.swift)):** SwiftPM package and reproducible 3-slice `arm64` XCFramework builder (`./ext/media_mobile/ios/build_xcframework.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMediaMeta` exposes raw `icc`/`exif`/`xmp` `Data?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`.
+- **Android 15 ([`ext/media_mobile/android/`](../ext/media_mobile/android/)):** Kotlin bindings and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`.
+- **Zero-Import Web / Wasm32 ([`ext/media_mobile/web/`](../ext/media_mobile/web/)):**
   - Built with `./ext/media_mobile/web/build_web.aln` using `--target wasm32-web --lib --strict-types --strict-c-abi --wasm-strip --wasm-compact`.
   - Enforces **0** Wasm host imports and an exact **22-export** (decode-only), **27-export** (W12 full source rebuilt with `alien_gc_stats`), or **28-export** (current full) allowlist with export kind checking in [`ext/media_mobile/web/index.mjs`](../ext/media_mobile/web/index.mjs) (older pre-`alien_gc_stats` Wasm binaries fail closed and must be rebuilt with the matching compiler).
   - `sdk.extractMeta(data)` returns `{ icc, exif, xmp, hasIcc, hasExif, hasXmp, totalBytes, xmpText }` with full TypeScript definitions (`index.d.ts`, `index.d.mts`).
@@ -165,7 +165,7 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
 ## 6. Security and Formal Verification
 
-- **Mechanized Lean 4 Proofs (`bench/verify/media/`):**
+- **Mechanized Lean 4 Proofs ([`bench/verify/media/`](../bench/verify/media/)):**
   - **128** public (**234** total) theorems in [`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) and [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) with **0** `sorry` and **0** `sorryAx`, verified by `make verify-media`.
   - Proves PNG scanline byte math, Adam7 partition/scatter bounds, branchless Paeth equivalence, packed/planar frame dimension guards, bilinear and exact-overlap area resize weights, plane byte-span disjointness, Q14 BT.601/BT.709 YUV-to-RGB accuracy within 1, 3D tetrahedral LUT weights and identity, VP8 macroblock/token/ANMF bounds, JPEG MCU/DQT/Kraft DHT invariants, EXIF TIFF IFD0 bounds, bijective D4 orientation transforms over all positive dimensions, VP8 lossy encoder qindex/bool-step/RIFF bounds, GIF87a/89a LZW/interlace/canvas-tile bounds, BMP DIB/`INT32_MIN`-safe height/RLE/bitfield-mask disjointness and contiguity/channel-scaling bounds, and WebP RIFF/VP8X chunk/canvas/ANMF and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds (P1-P25).
   - Enforces zero extraction drift and strict 14-root decode-only import isolation via [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln).
@@ -187,7 +187,7 @@ python3 -m http.server 8080 --directory examples/media/studio
 ```
 
 - **Reproducible Showcase GIF ([`examples/media/render_showcase_gif.aln`](../examples/media/render_showcase_gif.aln)):**
-  - Pure-Alien generator using `lib/gif_encode` plus live `lib/jpeg_enc`, `lib/media_decode`, `lib/media_exif`, `lib/media_pipeline`, `lib/webp_vp8_enc`, `lib/webp_encode`, and `lib/png` outputs.
+  - Pure-Alien generator using `lib/gif_encode` plus live `lib/jpeg_enc`, [`lib/media_decode`](../lib/media_decode.aln), `lib/media_exif`, `lib/media_pipeline`, `lib/webp_vp8_enc`, `lib/webp_encode`, and `lib/png` outputs.
   - Regenerate or run the fail-closed freshness and structural gate (`GIF89a`, `640x400`, 18 frames, `<= 1.5 MiB`):
 
 ```bash

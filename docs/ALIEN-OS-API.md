@@ -83,7 +83,7 @@ Key trust invariants:
 
 ### 1.4 Security Guarantees (Summary)
 
-Each guarantee below is normative, specified in the section named, and pinned by a negative regression in `tests/os_app_api_test.aln`:
+Each guarantee below is normative, specified in the section named, and pinned by a negative regression in [`tests/os_app_api_test.aln`](../tests/os_app_api_test.aln):
 
 - **Borrowed authority stays borrowed (section 4.7)**: a child derived from a launcher-borrowed handle through `os-derive`, `os-subdir` or `os-derive-oneshot` (`DirCap` and `TxCap`) has `K` (64) cleared, so an app can never bump the epoch of an object it was only lent.
 - **No `G`-only stat oracle (section 4.7)**: `os-derive-oneshot` on a `DirCap` needs SDK `R` or `W` before its `fs_stat`, the same rule `os-open-at` applies.
@@ -235,7 +235,7 @@ Typed wrapper `sys-<name>`; positional arguments. Rights are checked on the name
 - **Staged IPC**: `ipc_reserve_move slot handle dst`, `ipc_commit_detach xfer`, `ipc_abort_move xfer`, `ipc_release_frame handle`.
 - **Lifecycle & service**: `domain_begin_crash dom`, `domain_begin_recovery dom`, `domain_finish_respawn dom`, `domain_fail dom`, `latch_ro`, `reboot boot_id` (service only), `snapshot slot table after` (service only).
 - **Device (HW-HAL Tier-2):** `dev_mmio_map slot map_off map_len perm`, `dev_dma_map slot frame iova len perm`, `dev_dma_unmap slot iova len`, `dev_dma_lend slot frame iova len perm` (kernel lender only), `dev_reset slot`.
-  - Each returns a `DevOutcome` payload `(tag error_token value diag)`. Typed wrappers live in `lib/os_dev.aln`; drivers without these services return `ERR_NOSYS` ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Sections 4.2 and 7.3).
+  - Each returns a `DevOutcome` payload `(tag error_token value diag)`. Typed wrappers live in [`lib/os_dev.aln`](../lib/os_dev.aln); drivers without these services return `ERR_NOSYS` ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Sections 4.2 and 7.3).
 
 ### 5.3 Slots, Validity, Derivation & One-Shot Caps
 
@@ -428,8 +428,8 @@ Rather than hand-writing raw `OsProg` plumbing for stateful or graphical AlienOS
   - `(os-switch-role "compositor")` deterministically fails with `ERR_ARG`.
 - **Capability-scoped AlienDB persistence**: `os-mvc-save-state` and `os-mvc-load-state` persist compact versioned AlienDB snapshots (`<= 65,536 B`) under `/app` via `FileCap` CAS, surfacing `ERR_CAS`, `ERR_PATH`, `ERR_RIGHTS`, and `ERR_QUOTA` fail-closed.
 - **Zero-copy GUI frames & click round-trips**:
-  - `defui-view` trees lower via `mvc.display` into renderable `CompactDisplayFrame` payloads (`<= 48` commands, `<= 3,900 B`).
-  - Frames move zero-copy via `os-send-move` (trapping re-read/re-send with `ERR_MOVED`), paint in `compositor` via `browser.paint`, and feed validated `(frame-seq, hit-idx)` clicks back into `app` via `os-mvc-step`.
+  - `defui-view` trees lower via [`mvc.display`](../lib/mvc/display.aln) into renderable `CompactDisplayFrame` payloads (`<= 48` commands, `<= 3,900 B`).
+  - Frames move zero-copy via `os-send-move` (trapping re-read/re-send with `ERR_MOVED`), paint in `compositor` via [`browser.paint`](../lib/browser/paint.aln), and feed validated `(frame-seq, hit-idx)` clicks back into `app` via `os-mvc-step`.
 
 See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and runnable **[Universal AlienPic on AlienOS](../examples/alienpic/mvc/alienos_app.aln)**.
 
@@ -437,7 +437,7 @@ See the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[Alien App Builder Guid
 
 ## 15. Desktop Service Calls (`ui_*`, Profile Bit 128)
 
-Applications running on the `T3` desktop profile call the composite desktop driver (`lib/os_ui_svc.aln`, profile `127 | 128 = 255`) through Tier 2 typed wrappers in [`lib/os_ui_sys.aln`](../lib/os_ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`; `lib/os_sys.aln` and `os-profile-all = 127` stay unchanged). Stateful JSON transport over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in [`lib/os_ui_service.aln`](../lib/os_ui_service.aln) without modifying [`lib/os_service.aln`](../lib/os_service.aln). Full protocol semantics and error precedence live in [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md) Sections 3.3-3.5 and Appendix C.
+Applications running on the `T3` desktop profile call the composite desktop driver ([`lib/os_ui_svc.aln`](../lib/os_ui_svc.aln), profile `127 | 128 = 255`) through Tier 2 typed wrappers in [`lib/os_ui_sys.aln`](../lib/os_ui_sys.aln) (`OS-PROFILE-DESKTOP = 128`; [`lib/os_sys.aln`](../lib/os_sys.aln) and `os-profile-all = 127` stay unchanged). Stateful JSON transport over `os_k_boot` / `os_k_exec` / `os_k_read` (`ui_version = 1`) lives in [`lib/os_ui_service.aln`](../lib/os_ui_service.aln) without modifying [`lib/os_service.aln`](../lib/os_service.aln). Full protocol semantics and error precedence live in [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md) Sections 3.3-3.5 and Appendix C.
 
 - **Surfaces & buffers:** `svc-ui-surface-create`, `svc-ui-buf-reserve` (`FRAME` or `AUDIO` transfer primitive), `svc-ui-commit` (`FMT-COMPACT` or reserved `FMT-PIXEL` with seqlock `DisplayCopySlot` publication), `svc-ui-surface-geometry`, `svc-ui-surface-reserve-rects`, `svc-ui-surface-derive` (fenced cross-domain derivation with recipient provenance merge), `svc-ui-surface-destroy`, `svc-ui-surface-revoke`, `svc-ui-configure-ack`, and `svc-ui-object-tile` (in-sink `dom=17` decode without exposing pixels).
 - **Input & focus:** `svc-ui-input-recv` (cursor-retiring transient read over `ev_seq`, exempt from replay and reset-generation checks) and `svc-ui-focus-request` (gesture-gated Root 9).

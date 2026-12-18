@@ -23,8 +23,8 @@ For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production
 
 AlienTouch renders **real native platform views** on both mobile operating systems rather than re-implementing widgets on a custom GPU canvas:
 
-- **iOS (`ext/touch/ios/`):** [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c) validates binary `AMBP v1` patches and drives [`AMUIKitHost.m`](../ext/touch/ios/AMUIKitHost.m), which mounts native `UIKit` controls (`UIScrollView`, `UILabel`, `UIButton`, `UITextField`, `UISwitch`, `UIImageView`, and native `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing. Navigation pushes and pops use a host-managed Core Animation stack ([`AMUIKitHostPresent.h`](../ext/touch/ios/AMUIKitHostPresent.h)) rather than `UINavigationController`.
-- **Android (`ext/touch/android/`):** [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) and [`AndroidViewBackend.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) mount real Android Material 3 views (`AlienLayoutViewGroup`, pooled drawables, native scroll containers, inputs, and dialogs).
+- **iOS ([`ext/touch/ios/`](../ext/touch/ios/)):** [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c) validates binary `AMBP v1` patches and drives [`AMUIKitHost.m`](../ext/touch/ios/AMUIKitHost.m), which mounts native `UIKit` controls (`UIScrollView`, `UILabel`, `UIButton`, `UITextField`, `UISwitch`, `UIImageView`, and native `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing. Navigation pushes and pops use a host-managed Core Animation stack ([`AMUIKitHostPresent.h`](../ext/touch/ios/AMUIKitHostPresent.h)) rather than `UINavigationController`.
+- **Android ([`ext/touch/android/`](../ext/touch/android/)):** [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) and [`AndroidViewBackend.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) mount real Android Material 3 views (`AlienLayoutViewGroup`, pooled drawables, native scroll containers, inputs, and dialogs).
 - **What stays authentic out of the box:** native scroll deceleration and bounce physics, platform IME composition and default spellcheck, Dynamic Type / font scaling, VoiceOver, TalkBack, and GPU-composited native transitions.
 
 ### What happens when Apple or Google ships a brand-new OS UI capability?
@@ -43,7 +43,7 @@ This is an honest trade-off of any cross-platform view abstraction:
 
 ### How does hot code reload work on both iOS and Android without JIT?
 
-During development, AlienTouch compiles your `.aln` screen into **verified `AMBC v1` fixed-frame register bytecode** (`lib/touch/bc_emit.aln`) and executes it inside a small freestanding C11 interpreter ([`ext/touch/core/am_vm.c`](../ext/touch/core/am_vm.c)):
+During development, AlienTouch compiles your `.aln` screen into **verified `AMBC v1` fixed-frame register bytecode** ([`lib/touch/bc_emit.aln`](../lib/touch/bc_emit.aln)) and executes it inside a small freestanding C11 interpreter ([`ext/touch/core/am_vm.c`](../ext/touch/core/am_vm.c)):
 
 - **Zero `W^X` JIT:** Because the dev engine interprets verified register bytecode rather than generating executable machine code at runtime, it runs identically on iOS devices/simulators, Android devices/emulators, and WebAssembly without special entitlements.
 - **Incremental delta pushes:** On file save, the dev daemon emits compact **`AMDP v1`** binary deltas (**104 B-820 B**, verified byte-exact by `am_bc_apply_delta`) over a persistent TCP connection (`AMDV`), applying updates directly to the running host while keeping scroll position and app state intact.
@@ -56,7 +56,7 @@ During development, AlienTouch compiles your `.aln` screen into **verified `AMBC
 
 No. **Release builds strip the VM and every reload symbol completely at compile time:**
 
-- Compiling for production with `--release --aot-only` (`-DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY`) excludes `am_vm.c`, `am_reload.c`, `am_app_hot_reload`, dev tape code, and JNI `nativeHotReload` completely.
+- Compiling for production with `--release --aot-only` (`-DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY`) excludes `am_vm.c`, [`am_reload.c`](../ext/touch/core/am_reload.c), `am_app_hot_reload`, dev tape code, and JNI `nativeHotReload` completely.
 - Your application logic compiles ahead of time into static **ARM64 Mach-O (iOS)** or **ARM64 ELF `.so` (Android)** machine code linked straight into the app binary, carrying **0% VM execution overhead** and **0 dynamic code loading paths**, designed to align with Apple App Store Guideline 2.5.2 and Google Play's dynamic-code policies (no interpreter or downloaded executable code in release builds).
 - A release symbol audit (`zero_vm_symbols_audit: PASS`) verifies that zero VM, reload, or dev-tape symbols exist in stripped release binaries:
   - **Android ARM64 release `.so` (`-Os --gc-sections`, 16 KiB page aligned):** **`87.6 KiB`** (`89,752 B`) core runtime (`24.4%` smaller than the **`115.9 KiB`** / `118,648 B` VM-enabled release `.so`), and **`167.3 KiB`** (`171,344 B`) including the full 42-function `AlienPic` app.
@@ -83,7 +83,7 @@ Measured on the `W1` benchmark suite in [`bench/touch/head_to_head_report.json`]
 
 Mutable object graphs make live code replacement tricky because closures, hidden singletons, or partially migrated references can survive across reloads. AlienTouch avoids those failure modes by enforcing a strict pure-value UI contract:
 
-- **Checked pure UI profile (`lib/touch/fe.aln`):** App logic runs under `--strict-types --caps none` with pure-value immutable `State` and explicit `(update state event)` and `(view state)` entrypoints. Closures inside `State`, unordered maps, and hidden mutable globals are rejected statically by the frontend.
+- **Checked pure UI profile ([`lib/touch/fe.aln`](../lib/touch/fe.aln)):** App logic runs under `--strict-types --caps none` with pure-value immutable `State` and explicit `(update state event)` and `(view state)` entrypoints. Closures inside `State`, unordered maps, and hidden mutable globals are rejected statically by the frontend.
 - **Canonical `AMST v1` state snapshots:** Before swapping bytecode, the runtime serializes the committed `State` into `AMST v1` (copying all live strings out of retiring bytecode string pools). Traversal is strictly bounded by depth and size caps; exceeding a cap returns `AM_ERR_STATE_TOO_LARGE` transactionally without disturbing the running screen.
 - **Schema verification and structural migration:** The runtime verifies the incoming `AMBC v1` module (36-opcode fixed-frame ISA, register bounds, capability subset check) and compares canonical schema descriptors. With `AM_RELOAD_FLAG_AUTO_MIGRATE`, adding, removing, or reordering fields in `State` migrates live values structurally by field name without resetting mounted views. Any verification error leaves the previous valid code and state untouched and surfaces a non-destructive dev HUD overlay.
 - **Honest trade-off:** That determinism comes directly from a restricted programming model. Because `State` cannot hold closures, reference-counted service handles, or arbitrary mutable singletons, developers must model stateful resources explicitly as data IDs and side-effect commands rather than capturing objects directly in view closures.
@@ -124,7 +124,7 @@ AlienTouch is designed for **bidirectional incremental embedding** inside existi
   - **iOS:** Mount `AMUIKitViewController` directly inside any existing `UINavigationController`, `UITabBarController`, or SwiftUI view hierarchy via [`AMSwiftUIBridge.swift`](../ext/touch/ios/swiftui/AMSwiftUIBridge.swift) (verified under Swift 6 strict concurrency). `touch_cli.aln pack --target ios` emits a drop-in SwiftPM package.
   - **Android:** Mount `AlienTouchHost` inside any existing `Activity`, `Fragment`, or Jetpack Compose screen via [`AlienComposeBridge.kt`](../ext/touch/android/compose/AlienComposeBridge.kt). `touch_cli.aln pack --target android` emits a 16 KiB-aligned Gradle/CMake AAR module.
 - **Embed existing native widgets inside AlienTouch screens:** Use `AM_VIEW_NATIVE` to mount existing UIKit, SwiftUI, Android View, or Jetpack Compose components inside an AlienTouch layout tree. Registries (`AlienNativeRegistries` on Android, `AMSwiftUIBridge.register(on:kind:content:)` on iOS) are default-deny per host instance and communicate through typed `AM_EV_NATIVE_EVENT` events and `AM_EFF_NATIVE` effects.
-- **Or eject to standalone zero-Alien-runtime SwiftUI / Jetpack Compose source:** If a team wants pure Swift 6 + SwiftUI or Kotlin + Jetpack Compose Material 3 source with zero Alien runtime dependency, run `touch_cli.aln build APP.aln --target swiftui|compose --mode eject` (`examples/touch/emit_swift.aln` / `emit_kotlin.aln`). See the [Native SwiftUI & Compose Codegen Guide](TOUCH-NATIVE-CODEGEN.md) for parity guarantees and release binary sizes.
+- **Or eject to standalone zero-Alien-runtime SwiftUI / Jetpack Compose source:** If a team wants pure Swift 6 + SwiftUI or Kotlin + Jetpack Compose Material 3 source with zero Alien runtime dependency, run `touch_cli.aln build APP.aln --target swiftui|compose --mode eject` ([`examples/touch/emit_swift.aln`](../examples/touch/emit_swift.aln) / [`emit_kotlin.aln`](../examples/touch/emit_kotlin.aln)). See the [Native SwiftUI & Compose Codegen Guide](TOUCH-NATIVE-CODEGEN.md) for parity guarantees and release binary sizes.
 - **Honest integration considerations for large existing codebases:**
   - Adopting AlienTouch screen-by-screen means building and maintaining thin typed bridges to your app's existing networking client, authentication/session layer, analytics/logging pipeline, and feature-flag system.
   - That bridge layer stays small when screens communicate via coarse-grained domain commands (`AM_EFF_NATIVE`) rather than mirroring dozens of fine-grained native singletons across the boundary.
@@ -142,7 +142,7 @@ Keep hardware-bound and OS-privileged APIs in thin, idiomatic **Swift** and **Ko
 - **What can move into shared pure Alien alongside UI:** Once raw frames, encrypted blobs, or records cross into pure logic, Alien ships zero-dependency cross-platform modules for the compute-heavy layers that native apps typically duplicate across C++/Swift/Kotlin:
   - Offline crash-safe storage & vector/FTS search ([`AlienDB Mobile`](ALIEN-DB-MOBILE-GUIDE.md))
   - Pure image codecs & camera pixel pipelines ([`Alien Mobile Media`](MEDIA-GUIDE.md))
-  - Constant-time cryptography (`lib/crypto.aln`) and on-device ML inference (`lib/ml_mobile/`)
+  - Constant-time cryptography ([`lib/crypto.aln`](../lib/crypto.aln)) and on-device ML inference ([`lib/ml_mobile/`](../lib/ml_mobile/))
 
 ---
 

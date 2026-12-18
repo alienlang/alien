@@ -27,7 +27,7 @@ This guide describes the checked-in APIs. The [design](ALIEN-WEB-DESIGN.md) also
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
-- **Native HTTP/1.1, Typed `ALNR` RPC & SSR:** Leads matched C, Go, and Node.js across dynamic JSON APIs, typed binary RPC, escaped `SafeHtml` SSR, and HTTP + 10k in-process KV workloads (`bench/web/results.json`), plus 5-endpoint TechEmpower-style suites (`bench/web/techempower/`).
+- **Native HTTP/1.1, Typed `ALNR` RPC & SSR:** Leads matched C, Go, and Node.js across dynamic JSON APIs, typed binary RPC, escaped `SafeHtml` SSR, and HTTP + 10k in-process KV workloads ([`bench/web/results.json`](../bench/web/results.json)), plus 5-endpoint TechEmpower-style suites ([`bench/web/techempower/`](../bench/web/techempower/README.md)).
 - **Security & Formal Verification:** Built-in TLS 1.3, HTTP/2, HTTP/3 over QUIC, WebAuthn/TOTP/OIDC auth, and **925** public machine-checked Lean 4 safety theorems (`0 sorry`). Full protocol tuning, verification inventory, and test suites live in **[`docs/ALIEN-WEB-INTERNALS.md`](ALIEN-WEB-INTERNALS.md#benchmarks-and-tuning)**.
 
 ---
@@ -733,16 +733,16 @@ Save as `snapshot.aln` to see an in-process read at a previous commit. This exam
 
 Three strictly opt-in production batteries provide compression, bounded caching, and GCRA rate limiting (see [the production batteries design](ALIEN-WEB-WAVE7-DESIGN.md)):
 
-- **BREACH-safe compression & conditional HTTP (`web.http_cond`, `web.compress_core`, `web.conditional`, `web.compress`, `web.compress_static`, `web.compress_req`):**
+- **BREACH-safe compression & conditional HTTP ([`web.http_cond`](../lib/web/http_cond.aln), [`web.compress_core`](../lib/web/compress_core.aln), [`web.conditional`](../lib/web/conditional.aln), `web.compress`, `web.compress_static`, `web.compress_req`):**
   - Shared RFC 9110 `Accept-Encoding` negotiation, canonical `Vary` merging, strict entity-tag parsing (`if-list-parse`), and `cond-eval` / `cond-write-plan`.
   - Dynamic response compression (`mw-compress`) runs only on audited routes (`CompressPublic` or `CompressExplicitOptInNoSecrets`) above a non-overridable BREACH floor (refusing auth/cookie/secret headers, `no-transform`, and the seven wire CSRF markers). Never stack `mw-compress` with `mw-conditional` or `mw-gzip`.
   - Bounded request decoding (`mw-decompress-req` / `req-decode-body`) caps compressed bytes, decoded bytes, expansion ratio, empty dynamic blocks, and single-member/single-frame structure.
-- **Bounded S3-FIFO/TTL cache & HTTP response caching (`web.cache_core`, `web.cache_http`, `web.cache`):**
+- **Bounded S3-FIFO/TTL cache & HTTP response caching ([`web.cache_core`](../lib/web/cache_core.aln), [`web.cache_http`](../lib/web/cache_http.aln), [`web.cache`](../lib/web/cache.aln)):**
   - Fixed-K two-actor slot-gate shell (`cache-start`, `cache-get!`, `cache-put!`, `cache-del!`, `cache-purge!`, `cache-stop`) with zero per-call actor spawns or monitors, dual-half slot liveness probes on bind and recycle, hard shard mailbox bounds (`K + persist-window + 64`), and fail-closed `/proc/self/environ` limit checks.
   - `web.cache_http` provides validated `Cache-Control` construction (`cache-control-build`), `response-cache-validate` (`max-value-bytes`, per-principal `authz` + `realm`, explicit `HEAD` overlap), length-framed HTTP keys, binary `AWC1` envelopes, and zero-`!dyn` middleware macros (`mw-response-cache`, `cache-with-response-cache`).
   - `CacheShared` refuses credentials, TLS peer certificates, `Set-Cookie`, secret markers, CSP nonces, `private`, `no-store`, `no-cache`, `max-age=0`, and pre-encoded responses; `CachePerPrincipal` runs `authz` before lookup and never persists entries; `HEAD` hits a `GET` entry only when `head-equivalent-to-get = t` and never populates the cache.
-  - Durable persistence (`mvc.cache_repo`) reclaims expired rows on disk during warm-start (in bounded solo batches while streaming 3-row pages directly into shards); for long-running persistent caches, operators should use `cache-purge!` and bounded key spaces (for example avoiding unbounded raw query strings on shared persistent routes).
-- **Exact-integer GCRA rate limiting (`web.ratelimit_core`, `web.ratelimit`):**
+  - Durable persistence ([`mvc.cache_repo`](../lib/mvc/cache_repo.aln)) reclaims expired rows on disk during warm-start (in bounded solo batches while streaming 3-row pages directly into shards); for long-running persistent caches, operators should use `cache-purge!` and bounded key spaces (for example avoiding unbounded raw query strings on shared persistent routes).
+- **Exact-integer GCRA rate limiting ([`web.ratelimit_core`](../lib/web/ratelimit_core.aln), [`web.ratelimit`](../lib/web/ratelimit.aln)):**
   - Per-policy isolated tables with idle-only eviction, keyed overflow buckets, HMAC-SHA256 56-bit sharding, and a single joint stage plan (`rl-stages-plan`) enforcing disjoint network and principal policies.
   - Default middleware order (outermost first): `mw-security-headers -> [mw-ratelimit-network] -> mw-jwt-auth -> mw-ratelimit-principal -> mw-decompress-req -> mw-compress -> mw-response-cache -> handler`.
 
@@ -810,7 +810,7 @@ node tests/web/browser_e2e_test.mjs --chromium
 When you are building a full-stack web application (models, forms, sessions, CSRF, migrations, background jobs, and real-time updates) or sharing domain schemas and live sync across Web, AlienTouch, Native Desktop, and AlienOS, use **[AlienMVC (`mvc`)](ALIEN-MVC-GUIDE.md)** on top of `web`:
 
 - **Compile-time MVC macros**: `defschema`/`defmodel` (`db` MVCC + delta-replicated `MvcRepo`), `defview`/`deflayout` (single-pass `SafeHtmlBuilder` with zero raw-HTML escape hatch), `defroutes` (path-first `BearerScopeTable`), `defcontroller` (inlined `before-action` chains), `defjob`, and `defapp`.
-- **Multi-platform live sync**: pair `mvc.stream` (HTML DOM patches for browsers) with `mvc.sync_broker` (`mvc-delta-v1` SSE with session `sid` or Bearer `"jwt:" + jti` grants) so one AlienWeb server synchronizes AlienTouch, Native Desktop, and AlienOS clients from the same AlienDB store.
+- **Multi-platform live sync**: pair [`mvc.stream`](../lib/mvc/stream.aln) (HTML DOM patches for browsers) with [`mvc.sync_broker`](../lib/mvc/sync_broker.aln) (`mvc-delta-v1` SSE with session `sid` or Bearer `"jwt:" + jti` grants) so one AlienWeb server synchronizes AlienTouch, Native Desktop, and AlienOS clients from the same AlienDB store.
 - **Kernel `WebReq.peer-addr` & production wiring**: [`web.server`](../lib/web/server.aln) (H1) and [`web.tls_split`](../lib/web/tls_split.aln) (TLS 1.3 H1 and H2) populate `WebReq.peer-addr` once per accepted TCP socket via `acr_net/acr-tcp-peer-addr` with zero per-request syscall overhead (`web.h3_server` keeps `""` fail-closed until `acr_h3` exposes QUIC peer addresses).
   - Unlocks live `web.proxy/proxy-extract-client` trusted CIDR attribution, loopback `/metrics` authentication in [`mvc.prod`](../lib/mvc/prod.aln), and cooperative `SIGTERM`/`SIGINT` graceful drain (`acr-signal-wait`).
 - **Next steps**: see the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, the **[Flagship Multi-Tenant SaaS Showcase](../examples/mvc/alienmvc_saas.aln)**, and the runnable **[Universal AlienPic Web Server](../examples/alienpic/mvc/web_app.aln)**.
