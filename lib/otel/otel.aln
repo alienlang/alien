@@ -1,4 +1,4 @@
-;;; lib/otel/otel.aln -- Top-level Layer B OpenTelemetry facade re-exporting core, env, SDK, and HTTP/Unix exporters
+;;; lib/otel/otel.aln -- Top-level Layer B OpenTelemetry facade re-exporting core, env, SDK, and HTTP/gRPC/Unix exporters
 ;;; Pure/Wasm32 callers needing --caps none MUST import otel.core (which never imports this effectful facade).
 
 (module otel.otel
@@ -7,6 +7,8 @@
     FlushStats ShutdownStats OtelStats OtelWasmStaging
     SyncTracerProvider ActorTracerProvider
     OtelHttpTarget OtelHttpOpts
+    OTLP-GRPC-TRACE-PATH OTLP-GRPC-METRICS-PATH OTLP-GRPC-LOGS-PATH
+    OtelGrpcTarget OtelGrpcConfig
     otel-config-default otel-config-from-env-map otel-config-resolve otel-config-from-env
     otel-config-sampler-cfg otel-config-resource
     otel-validate-http-headers otel-validate-grpc-headers otel-parse-env-headers
@@ -17,6 +19,9 @@
     otel-start-batch-processor otel-actor-force-flush otel-actor-set-sampler otel-actor-shutdown
     otel-http-opts-from-config otel-http-opts-from-config-pinned otel-http-export
     otel-http-sync-provider-start otel-http-batch-processor-start
+    otel-grpc-signal-path otel-grpc-parse-url otel-grpc-validate-target otel-grpc-retryable-status-p
+    otel-grpc-config-default otel-grpc-config-from-env otel-grpc-config-from-env-pinned
+    otel-grpc-export otel-grpc-sink otel-grpc-provider-start otel-grpc-actor-provider-start
     otel-unix-frame-encode otel-unix-frame-decode otel-unix-export-raw otel-unix-export-line
     otel-unix-raw-sync-provider-start otel-unix-sync-provider-start otel-unix-batch-processor-start)
 
@@ -25,6 +30,7 @@
   (import otel.env :as oenv)
   (import otel.sdk :as osdk)
   (import otel.export_http :as ohttp)
+  (import otel.export_grpc :as ogrpc)
   (import otel.export_unix :as oux)
 
   (type OtelConfig oenv/OtelConfig)
@@ -39,6 +45,8 @@
   (type ActorTracerProvider osdk/ActorTracerProvider)
   (type OtelHttpTarget ohttp/OtelHttpTarget)
   (type OtelHttpOpts ohttp/OtelHttpOpts)
+  (type OtelGrpcTarget ogrpc/OtelGrpcTarget)
+  (type OtelGrpcConfig ogrpc/OtelGrpcConfig)
 
   ;; Re-exported environment configuration and anti-smuggling header validators.
   (def otel-config-default () -> OtelConfig (oenv/otel-config-default))
@@ -114,6 +122,50 @@
                                        -> (res/Result ActorTracerProvider str)
                                        (!trace !io !fs-ro !actors !try)
     (ohttp/otel-http-batch-processor-start r sc u fmt ms mb d opts))
+
+  ;; Canonical OTLP/gRPC v1.3.2 TraceService Export RPC path.
+  (def OTLP-GRPC-TRACE-PATH () -> str (ogrpc/OTLP-GRPC-TRACE-PATH))
+  ;; Canonical OTLP/gRPC v1.3.2 MetricsService Export RPC path.
+  (def OTLP-GRPC-METRICS-PATH () -> str (ogrpc/OTLP-GRPC-METRICS-PATH))
+  ;; Canonical OTLP/gRPC v1.3.2 LogsService Export RPC path.
+  (def OTLP-GRPC-LOGS-PATH () -> str (ogrpc/OTLP-GRPC-LOGS-PATH))
+  ;; Map an OTLP signal name ("traces", "metrics", "logs") to its canonical gRPC RPC path.
+  (def otel-grpc-signal-path ((sig str)) -> (res/Result str str) (ogrpc/otel-grpc-signal-path sig))
+  ;; Parse a case-insensitive http:// or https:// OTLP/gRPC endpoint URL (default port 4317).
+  (def otel-grpc-parse-url ((url str)) -> (res/Result OtelGrpcTarget str) (ogrpc/otel-grpc-parse-url url))
+  ;; Decode and validate a 64-hex Ed25519 pin for https:// targets, failing closed when unpinned.
+  (def otel-grpc-validate-target ((tgt OtelGrpcTarget) (pin str)) -> (res/Result (pair OtelGrpcTarget str) str)
+    (ogrpc/otel-grpc-validate-target tgt pin))
+  ;; True iff gRPC status code is unconditionally retryable per OTLP/gRPC v1.3.2 ({1,4,10,13,14}; 8 needs RetryInfo).
+  (def otel-grpc-retryable-status-p ((st i64)) -> bool (ogrpc/otel-grpc-retryable-status-p st))
+  ;; Return the default OTLP/gRPC v1.3.2 trace exporter configuration targeting http://127.0.0.1:4317.
+  (def otel-grpc-config-default () -> OtelGrpcConfig (ogrpc/otel-grpc-config-default))
+  ;; Build a validated OtelGrpcConfig from an environment map (fails closed on unpinned https://).
+  (def otel-grpc-config-from-env ((env (map str str))) -> (res/Result OtelGrpcConfig str)
+    (ogrpc/otel-grpc-config-from-env env))
+  ;; Build a validated OtelGrpcConfig from an environment map and optional 64-hex Ed25519 TLS pin.
+  (def otel-grpc-config-from-env-pinned ((env (map str str)) (pin str)) -> (res/Result OtelGrpcConfig str)
+    (ogrpc/otel-grpc-config-from-env-pinned env pin))
+  ;; Export one Protobuf OTLP payload over OTLP/gRPC (h2c or pinned TLS 1.3 ALPN h2) under one deadline.
+  (def otel-grpc-export ((cfg OtelGrpcConfig) (payload str)) -> (res/Result bool str) (!io !fs-ro !actors !try)
+    (ogrpc/otel-grpc-export cfg payload))
+  ;; Expand to a hygienic zero-!dyn OtelSink lambda exporting Protobuf OTLP batches over OTLP/gRPC.
+  ;; Emits (lambda ...) in direct argument position for zero !dyn; evaluates cfg once per sink call (pass a pre-bound OtelGrpcConfig).
+  (defmacro otel-grpc-sink (cfg)
+    (let ((fn (sym "otel.export_grpc/otel-grpc-export")))
+      `(lambda ((pay# str))
+         (,fn ,cfg pay#))))
+  ;; Start a SyncTracerProvider exporting Protobuf OTLP batches over OTLP/gRPC with zero !dyn.
+  (def otel-grpc-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (ms i64) (mb i64) (cfg OtelGrpcConfig))
+                                -> (res/Result (SyncTracerProvider (!io !fs-ro !actors !try)) str)
+                                (!trace !io !fs-ro !actors !try)
+    (ogrpc/otel-grpc-provider-start r sc u ms mb cfg))
+  ;; Start an ACR ActorTracerProvider exporting Protobuf OTLP batches over OTLP/gRPC with zero !dyn.
+  (def otel-grpc-actor-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str)
+                                       (ms i64) (mb i64) (d i64) (cfg OtelGrpcConfig))
+                                      -> (res/Result ActorTracerProvider str)
+                                      (!trace !io !fs-ro !actors !try)
+    (ogrpc/otel-grpc-actor-provider-start r sc u ms mb d cfg))
   (def otel-unix-frame-encode ((p str) (mb i64)) -> (res/Result str str) (oux/otel-unix-frame-encode p mb))
   (def otel-unix-frame-decode ((b str) (mb i64)) -> (res/Result (pair str str) str) (oux/otel-unix-frame-decode b mb))
   (def otel-unix-export-raw ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!io !net !try)
