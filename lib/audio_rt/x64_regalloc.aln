@@ -11,7 +11,7 @@
     LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-caps lp-alloc-spill lp-alloc-tmp-vreg lp-free-vreg
     lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs lp-used-v-mask
     lp-free-vregs lp-free-vregs-cap lp-free-gregs lp-free-gregs-cap
-    compute-last-use compute-last-use-ext stmts-free-vars gowners-bind gowners-from-env find-evictable-gregs
+    compute-last-use compute-last-use-ext stmts-free-vars gowners-bind gowners-after-slet gowners-unbind-evs gowners-from-env find-evictable-gregs
     stmts-peak-regs stmts-peak-gregs-no-xmasks stmts-live-out-vregs collect-v4-consts
     find-xmm-mask-vars precompute-xmm-masks stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p
     same-slot-p slot-freed-before-p first-dying-vreg remove-slot any-alias-mutated-p find-coalesce-dst)
@@ -183,17 +183,48 @@
   (def stmts-free-vars ((ss (list ir/Stmt)) (shadow (list str))) -> (map str i64)
     (rc/nested-uses ss 0 shadow (map)))
 
+  ;; True when `sl` occupies a physical GPR register (`r8..r11`, `r15`).
+  (def- gpr-reg-slot-p ((sl LocSlot)) -> bool
+    (and (LocSlot-is-reg sl)
+         (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl)))))
+
   ;; Record `(nm . sl)` as live owner of its physical GPR bit (`0..4`) in `go` when `sl` is a GPR register slot (`O(1)`).
   (def gowners-bind ((go (map i64 (pair str LocSlot))) (nm str) (sl LocSlot)) -> (map i64 (pair str LocSlot))
-    (if (and (LocSlot-is-reg sl)
-             (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl))))
-      (map-put go (greg-to-bit (LocSlot-idx sl)) (cons nm sl))
+    (if (gpr-reg-slot-p sl) (map-put go (greg-to-bit (LocSlot-idx sl)) (cons nm sl)) go))
+
+  ;; Update `go` after `(SLet nm ty e)` in `O(1)`: fresh GPR alloc binds `nm`, copy-alias (`src-alias`) marks
+  ;; the shared physical GPR non-evictable (`""`), and dest-coalescing (`coal-dnm`) preserves its live target owner.
+  (def gowners-after-slet ((go (map i64 (pair str LocSlot))) (lp LocPool) (env (map str LocSlot))
+                           (env-next (map str LocSlot)) (nm str) (e ir/Expr)) -> (map i64 (pair str LocSlot))
+    (if-some (sl (map-get env-next nm))
+      (if (not (gpr-reg-slot-p sl))
+        go
+        (let ((bit (greg-to-bit (LocSlot-idx sl))))
+          (if (fx= (fxand (LocPool-used-g lp) (fxshl 1 bit)) 0)
+            (map-put go bit (cons nm sl))
+            (let ((is-alias
+                    (match e
+                      ((ir/XVar src)
+                        (if-some (ssl (map-get env src))
+                          (same-slot-p ssl sl)
+                          nil))
+                      (_ nil))))
+              (if is-alias (map-put go bit (cons "" sl)) go)))))
       go))
 
-  ;; Seed initial `gowners` map (`bit 0..4 -> (nm . sl)`) from entry `env` via unordered `map-fold` (no key sort).
+  ;; Remove evicted physical GPR bits in `evs` from `go` (`O(|evs|) <= 5`).
+  (def gowners-unbind-evs ((go (map i64 (pair str LocSlot))) (evs (list (pair str LocSlot))))
+      -> (map i64 (pair str LocSlot))
+    (if (null evs) go
+      (let ((sl (cdr (car evs))))
+        (gowners-unbind-evs (if (gpr-reg-slot-p sl) (map-del go (greg-to-bit (LocSlot-idx sl))) go) (cdr evs)))))
+
+  ;; Seed initial `gowners` map (`bit 0..4 -> (nm . sl)`, or `("" . sl)` when aliased) from `env` via unordered `map-fold`.
   (def gowners-from-env ((env (map str LocSlot))) -> (map i64 (pair str LocSlot))
     (map-fold (lambda ((acc (map i64 (pair str LocSlot))) (nm str) (sl LocSlot)) -> (map i64 (pair str LocSlot))
-                (gowners-bind acc nm sl))
+                (if (not (gpr-reg-slot-p sl)) acc
+                  (let ((bit (greg-to-bit (LocSlot-idx sl))))
+                    (if (map-has acc bit) (map-put acc bit (cons "" sl)) (map-put acc bit (cons nm sl))))))
               (map) env))
 
   ;; Scan physical GPR bits `bit..4` (`<= 5` iterations, strict O(1)) for up to `limit` live evictable outer GPR locals.
@@ -204,7 +235,7 @@
               (if (fx= (fxand used-g (fxshl 1 bit)) 0) acc
                 (if-some (p (map-get go bit))
                   (let ((k (car p)) (sl (cdr p)))
-                    (if (and (not (equal k skip)) (not (map-has used k)))
+                    (if (and (not (equal k "")) (not (equal k skip)) (not (map-has used k)))
                       (cons (cons k sl) acc)
                       acc))
                   acc))))
