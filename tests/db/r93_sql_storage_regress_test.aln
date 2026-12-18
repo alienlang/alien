@@ -49,12 +49,59 @@
 (def- reserved-cols-loop ((names (list str)) (ok bool)) -> bool !io
   (if (null names) ok (reserved-cols-loop (cdr names) (and (reserved-col-ok (car names)) ok))))
 
-;; Section 1: reserved identifiers of sql, PostgreSQL and SQLite are quoted wherever they are rendered.
+;; True iff every word in ws is quoted verbatim as "\"<w>\"" by sr/sql-quote-ident.
+(def- db-all-quoted-lp ((ws (list str))) -> bool
+  (cond
+    ((null ws) t)
+    ((match (sr/sql-quote-ident (car ws))
+       ((res/Ok q) (equal q (cat "\"" (car ws) "\"")))
+       (_ nil))
+     (db-all-quoted-lp (cdr ws)))
+    (t nil)))
+
+;; Build a non-reserved ASCII identifier starting with byte b0 followed by (n - 1) 'z' bytes.
+(def- db-make-bare-id ((b0 i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 1) (bytes-concat (cons (bytes-byte b0) acc))
+    (db-make-bare-id b0 (fx- n 1) (cons "z" acc))))
+
+;; True iff every non-reserved identifier across b0 in 'a'..'z' and len in 1..18 stays bare.
+(def- db-bare-grid-lp ((b0 i64) (n i64)) -> bool
+  (cond
+    ((fx> b0 122) t)
+    ((fx> n 18) (db-bare-grid-lp (fx+ b0 1) 1))
+    (t
+     (let ((w (db-make-bare-id b0 n nil)))
+       (if (match (sr/sql-quote-ident w) ((res/Ok q) (equal q w)) (_ nil))
+         (db-bare-grid-lp b0 (fx+ n 1))
+         nil)))))
+
+;; Section 1: all 127 PostgreSQL and SQLite reserved keywords are quoted and non-reserved identifiers stay bare.
 (def- test-reserved-identifiers () -> bool !io
   (let ((names (list "left" "right" "full" "with" "when" "then" "else" "unique" "cross" "using" "glob" "cast"
-                     "to" "window" "grant" "for" "only" "column" "analyze" "transaction" "if" "raise")))
-    (and (reserved-cols-loop names t)
-         (chk "plain identifiers stay bare" (match (sr/sql-quote-ident "balance") ((res/Ok s) (equal s "balance")) (_ nil))))))
+                     "to" "window" "grant" "for" "only" "column" "analyze" "transaction" "if" "raise"))
+        (all-resv
+          (list "add" "all" "alter" "analyse" "analyze" "and" "any" "array" "as" "asc"
+                "asymmetric" "authorization" "autoincrement" "begin" "between" "binary" "both" "by" "case" "cast"
+                "check" "collate" "collation" "column" "commit" "concurrently" "constraint" "create" "cross"
+                "current_catalog" "current_date" "current_role" "current_schema" "current_time" "current_timestamp"
+                "current_user" "default" "deferrable" "delete" "desc" "distinct" "do" "drop" "else" "end"
+                "escape" "except" "exists" "false" "fetch" "filter" "for" "foreign" "freeze" "from"
+                "full" "glob" "grant" "group" "having" "if" "ilike" "in" "index" "indexed"
+                "initially" "inner" "insert" "intersect" "into" "is" "isnull" "join" "key" "lateral"
+                "leading" "left" "like" "limit" "localtime" "localtimestamp" "natural" "not" "nothing" "notnull"
+                "null" "offset" "on" "only" "or" "order" "outer" "over" "overlaps" "placing"
+                "primary" "raise" "references" "returning" "right" "rollback" "select" "session_user" "set" "similar"
+                "some" "symmetric" "system_user" "table" "tablesample" "then" "to" "trailing" "transaction" "true"
+                "union" "unique" "update" "user" "using" "values" "variadic" "verbose" "when" "where"
+                "window" "with")))
+    (all-ok
+      (list (reserved-cols-loop names t)
+            (chk "all 127 reserved keywords quoted" (db-all-quoted-lp all-resv))
+            (chk "uppercase reserved keywords quoted" (db-all-quoted-lp (list "SELECT" "CURRENT_USER" "ORDER")))
+            (chk "non-reserved bucket grid stays bare" (db-bare-grid-lp 97 1))
+            (chk "plain and mixed-case identifiers stay bare"
+                 (and (match (sr/sql-quote-ident "balance") ((res/Ok s) (equal s "balance")) (_ nil))
+                      (match (sr/sql-quote-ident "Balance") ((res/Ok s) (equal s "Balance")) (_ nil))))))))
 
 ;; Table ck(id, x i64 with CHECK x-chk, y f64 with CHECK y-chk, on bool) with table id 15.
 (def- ck-schema ((x-chk str) (y-chk str)) -> dbt/TableSchema
@@ -148,7 +195,45 @@
                (let ((q (sr/make-queryast (cat "q" (bytes-byte 255)) "bc" nil (sr/PredTrue) nil -1 (sr/AggNone) "")))
                  (match (sr/db-render-query (sr/DialectPostgres) q)
                    ((res/Err (dbt/DbErrSql m)) (has-sub m "UTF-8"))
-                   (_ nil)))))))
+                   (_ nil))))
+          (chk "empty column list fails closed in db-render-ddl"
+               (let ((empty-sc (dbt/make-tableschema 20 "empty_t" 1 "id" nil nil 'raft)))
+                 (and (match (sr/db-render-ddl (sr/DialectPostgres) empty-sc)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "no columns"))
+                        (_ nil))
+                      (match (sr/db-render-ddl (sr/DialectSqlite) empty-sc)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "no columns"))
+                        (_ nil)))))
+          (chk "missing primary key column fails closed in db-render-ddl"
+               (let ((bad-pk (dbt/make-tableschema 21 "bad_pk" 1 "missing_pk"
+                               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'raft))
+                     (no-pk (dbt/make-tableschema 22 "no_pk" 1 ""
+                              (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'raft)))
+                 (and (match (sr/db-render-ddl (sr/DialectPostgres) bad-pk)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "primary key"))
+                        (_ nil))
+                      (match (sr/db-render-ddl (sr/DialectSqlite) bad-pk)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "primary key"))
+                        (_ nil))
+                      (match (sr/db-render-ddl (sr/DialectPostgres) no-pk)
+                        ((res/Ok ddl) (not (has-sub ddl "PRIMARY KEY")))
+                        (_ nil)))))
+          (chk "duplicate column names fail closed in db-render-ddl"
+               (let ((dup-exact (dbt/make-tableschema 23 "dup_t" 1 "id"
+                                  (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'i64 nil "")
+                                        (dbt/make-coldef "x" 'i64 nil "")) nil 'raft))
+                     (dup-ci (dbt/make-tableschema 24 "dup_ci" 1 "id"
+                               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'i64 nil "")
+                                     (dbt/make-coldef "X" 'i64 nil "")) nil 'raft)))
+                 (and (match (sr/db-render-ddl (sr/DialectPostgres) dup-exact)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "duplicate column"))
+                        (_ nil))
+                      (match (sr/db-render-ddl (sr/DialectSqlite) dup-exact)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "duplicate column"))
+                        (_ nil))
+                      (match (sr/db-render-ddl (sr/DialectPostgres) dup-ci)
+                        ((res/Err (dbt/DbErrSql m)) (has-sub m "duplicate column"))
+                        (_ nil))))))))
 
 ;; Runs every section and returns 0 only when all pass; any failure exits nonzero via tk/finish!.
 (def main () -> i64 !io
