@@ -86,7 +86,7 @@
 (def xa-be-leaf-rw-idx-insts-u (st bn is d)
   (if (null is) st (xa-be-leaf-rw-idx-insts-u (xa-be-leaf-rw-idx-ops st bn (xa-air-inst-args (car is)) d) bn (cdr is) d)))
 ;; Update the incremental parameter-type map `ptm` (`param-name -> type-str`) for parameter list `ps`.
-(def xa-be-leaf-rw-idx-ptys (ptm ps add-p)
+(def- xa-be-leaf-rw-idx-ptys (ptm ps add-p)
   (if (null ps)
     ptm
     (let ((p (car ps)))
@@ -117,7 +117,7 @@
     (if (and (pairp k) (eq (car k) 'imm-i) (numberp (nth 1 k)) (not (f64p (nth 1 k))) (>= (nth 1 k) 1) (<= (nth 1 k) 62))
       (nth 1 k) nil)))
 ;; True when instruction `ins` reading `(l.shl _ (i a))` word `nm` satisfies the R12g `sar-a-uses-p` predicate.
-(def xa-be-leaf-rw-sar-g-inst-ok-p (ins nm a)
+(def- xa-be-leaf-rw-sar-g-inst-ok-p (ins nm a)
   (let ((o (xa-be-leaf-rw-op ins)))
     (or (and (or (equal o "l.sar") (equal o "l.shr"))
              (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg ins 0) nm) (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg ins 1) a))

@@ -1067,12 +1067,6 @@
          (if (null cl) nil (cons cl nil))))
       (t nil))))
 
-;; Legacy clone entry (shared freestanding trampolines pack arguments without representation tags): a unified clone
-;; is returned only when every tag packs identically there.
-(def xa-be-x64-leaf-clone-try (d flbl idx td)
-  (let ((r (xa-be-x64-leaf-clone-try-tags d flbl idx td)))
-    (if (and (pairp r) (xa-be-leaf-legacy-tags-p (cdr r))) (car r) nil)))
-
 ;; Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
 ;; Every eligible `--lib` export (int-only, f64, mixed, c-ptr, u64, bool) goes through the unified AIR-L pipeline and
 ;; the three-symbol layout; there is no separate int-only path.

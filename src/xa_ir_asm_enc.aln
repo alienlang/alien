@@ -1156,7 +1156,7 @@
            (mrm (xa-modrm 3 0 (xa-reg-lo dst))))
       (cons (xa-pk3-u32 rex 247 mrm (xa-chk-i32 imm "test-ri")) acc))))
 ;; Encode compact 8-bit test r8, imm8 (0xA8 for al, 0xF6 /0 with REX for spl..r15b).
-(def xa-enc-testri8-raw (dst imm acc)
+(def- xa-enc-testri8-raw (dst imm acc)
   (cond
     ((fx= dst 0) (cons (xa-pk2 168 imm) acc))
     ((fx<= dst 3) (cons (xa-pk3 246 (xa-modrm 3 0 dst) imm) acc))
@@ -1475,23 +1475,77 @@
              (pfx (fxor 216172782113783808 (fxor rex (fxor (fxshl opc 8) (fxshl mrm 16))))))
         (cons (cons lbl (fx- (fx+ vaddr 7) addend)) (cons pfx acc)))
       (xa-enc-ripop-dst opc r lbl (fx+ dst addend) vaddr acc))))
-;; Emit shorter 32-bit zero-extending `and eax/r32, imm32` (`25 imm32` = 5 B, `81 e? imm32` = 6 B; `dst < 8`).
+;; Byte size of shorter 32-bit zero-extending `and r32, imm` (`0..127` -> 3 B `83 e? imm8`, else 5/6 B).
+(def- xa-stream-and32-ri-size (dst imm)
+  (cond ((fx<= imm 127) 3) ((fx= dst 0) 5) (t 6)))
+;; Emit shorter 32-bit zero-extending `and eax/r32, imm` (`83 e? imm8` = 3 B, `25 imm32` = 5 B, `81 e? imm32` = 6 B; `dst < 8`).
 (def- xa-stream-enc-and32-ri (dst imm acc)
-  (if (fx= dst 0)
-    (cons (xa-pk1-u32 37 imm) acc)
-    (cons (xa-pk2-u32 129 (xa-modrm 3 4 dst) imm) acc)))
-;; Build streaming fusion env `#(mode r11-env ret-kills-p)` for one function's IR (`mode` is `t`, `'user`, or `nil`).
+  (cond
+    ((fx<= imm 127) (cons (xa-pk3 131 (xa-modrm 3 4 dst) imm) acc))
+    ((fx= dst 0) (cons (xa-pk1-u32 37 imm) acc))
+    (t (cons (xa-pk2-u32 129 (xa-modrm 3 4 dst) imm) acc))))
+;; Emit 5-byte `bt $k, %reg` (`REX.W 0f ba /4 imm8`, testing bit `k` in `31..63` into CF).
+(def- xa-stream-enc-bt (reg k acc)
+  (cons (xa-pk5 (xa-rex 1 0 0 (xa-reg-hi reg)) 15 186 (xa-modrm 3 4 (xa-reg-lo reg)) k) acc))
+;; Rewrite the trailing `(5|6 "e"|"ne" tgt)` after fused `bt $k, %reg` to `(5|6 "ae"|"b" tgt)`.
+(def- xa-stream-bt-tail (rest)
+  (let* ((r1 (xa-stream-skip-xdbg rest)) (r2 (xa-stream-skip-xdbg (cdr r1))) (br (car r2)))
+    (cons (list (car br) (if (equal (nth 1 br) "e") "ae" "b") (nth 2 br)) (cdr r2))))
+;; Emit 2/3-byte zero-idiom `xor r32, r32` (`31 c0+9*d` or `45 31 c0+9*lo`) for `(4 dst 0)` when flags are dead.
+(def- xa-stream-enc-xor0 (dst acc)
+  (if (fx< dst 8)
+    (cons (xa-pk2 49 (xa-modrm 3 dst dst)) acc)
+    (let ((lo (fxand dst 7))) (cons (xa-pk3 69 49 (xa-modrm 3 lo lo)) acc))))
+;; True when `(38|245 dst base disp)` encodes 1 B shorter as 32-bit zero-extending `movzbl`/`movzwl` (`0f b6/b7`, no REX).
+(def- xa-stream-movzx32-p (mode op ins)
+  (and (eq mode 'user) (or (fx= op 38) (fx= op 245)) (fx< (nth 1 ins) 8) (fx< (nth 2 ins) 8)))
+;; Emit 32-bit zero-extending `movzbl`/`movzwl` (`0f b6/b7 [base+disp]`, `dst < 8` and `base < 8`, 1 B shorter than REX.W).
+(def- xa-stream-enc-movzx32 (op dst base disp acc)
+  (xa-enc-mem-tail-raw dst base disp (cons (xa-pk2 15 (if (fx= op 38) 182 183)) acc)))
+;; Byte size of fused `cmp [base+disp], imm` for load op `ld-op` (`2`=64b, `135`=32b, `245`=16b, `38`=8b).
+(def- xa-stream-cmp-mi-size (ld-op base disp imm)
+  (let* ((tail (xa-mem-tail-len base disp)) (hi (if (fx>= base 8) 1 0)) (s8 (xa-i8-fits imm)))
+    (case ld-op
+      (2 (fx+ (fx+ 2 tail) (if s8 1 4)))
+      (135 (fx+ (fx+ (fx+ 1 hi) tail) (if s8 1 4)))
+      (245 (fx+ (fx+ (fx+ 2 hi) tail) (if s8 1 2)))
+      (else (fx+ (fx+ (fx+ 1 hi) tail) 1)))))
+;; Emit fused `cmp [base+disp], imm` (`ld-op` = `2`: 64b, `135`: 32b, `245`: 16b, `38`: 8b) via `xa-enc-mem-tail-raw`.
+(def- xa-stream-enc-cmp-mi (ld-op base disp imm acc)
+  (let* ((b (xa-chk-reg16 base "cmp-mi"))
+         (bhi (xa-reg-hi b))
+         (blo (xa-reg-lo b))
+         (s8 (xa-i8-fits imm)))
+    (case ld-op
+      (2
+       (let ((a1 (xa-enc-mem-tail-raw 7 blo disp (cons (xa-pk2 (xa-rex 1 0 0 bhi) (if s8 131 129)) acc))))
+         (cons (if s8 (xa-pk1 (fxand imm 255)) (xa-pk-u32 imm)) a1)))
+      (135
+        (let ((opc (if s8 131 129)))
+          (->> (if (fx= bhi 1) (cons (xa-pk2 65 opc) acc) (cons (xa-pk1 opc) acc))
+            (xa-enc-mem-tail-raw 7 blo disp)
+            (cons (if s8 (xa-pk1 (fxand imm 255)) (xa-pk-u32 imm))))))
+      (245
+        (let ((opc (if s8 131 129)))
+          (->> (if (fx= bhi 1) (cons (xa-pk3 102 65 opc) acc) (cons (xa-pk2 102 opc) acc))
+            (xa-enc-mem-tail-raw 7 blo disp)
+            (cons
+              (if s8 (xa-pk1 (fxand imm 255)) (xa-pk2 (fxand imm 255) (fxand (fxshr imm 8) 255)))))))
+      (else
+        (->> (if (fx= bhi 1) (cons (xa-pk2 65 128) acc) (cons (xa-pk1 128) acc))
+          (xa-enc-mem-tail-raw 7 blo disp)
+          (cons (xa-pk1 (fxand imm 255))))))))
+;; Build streaming fusion env `#(mode r11-env ret-kills-p cmpmi-env)` for one function's IR (`mode` is `t`, `'user`, or `nil`).
 (def xa-stream-mk-fenv (mode insts)
-  (if (null mode)
-    nil
-    (let ((rk (xa-stream-ret-kills-p insts)))
-      (vec mode (xa-stream-r11-dead-env insts rk) rk))))
+  (xa-stream-build-fenv mode insts))
 ;; Extract fusion mode (`nil`, `t`, or `'user`) from `fenv`.
 (def- xa-fenv-mode (fenv) (if (vecp fenv) (at fenv 0) fenv))
 ;; Extract optional `#(lbl-m no-lbl-r11 rk)` deadness env from `fenv`.
 (def- xa-fenv-r11 (fenv) (if (vecp fenv) (at fenv 1) nil))
 ;; Extract `ret-kills-p` (no local subroutine calls in function) from `fenv`.
 (def- xa-fenv-rk (fenv) (if (vecp fenv) (at fenv 2) nil))
+;; Extract optional `load-cmp-imm` dead-reg env from `fenv`.
+(def- xa-fenv-cmpmi (fenv) (if (vecp fenv) (at fenv 3) nil))
 ;; Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
 (def- xa-stream-enc-ripop (opc r lbl vaddr lbls acc)
   (let ((dst (xa-lbl-get-val lbl lbls)))
@@ -1571,13 +1625,28 @@
            (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p)))
         ((22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p))
         ((2 14)
-         (let* ((t1 (cdr ins)) (t2 (cdr t1)) (bl (fxand (car t2) 7)) (disp (car (cdr t2)))
-                (sib (if (fx= bl 4) 1 0))
-                (sz (cond
-                      ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 3 sib))
-                      ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 4 sib))
-                      (t (fx+ 7 sib)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
+         (if (and (fx= op 2) fuse-p (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                  (xa-stream-cmp-mi-ok-p ins rest (xa-fenv-cmpmi fuse-p)))
+           (xa-stream-p1-fuse-step rest pos
+             (xa-stream-cmp-mi-size 2 (nth 2 ins) (nth 3 ins) (nth 2 (car (xa-stream-skip-xdbg rest))))
+             origin evts meta fuse-p)
+           (let* ((t1 (cdr ins)) (t2 (cdr t1)) (bl (fxand (car t2) 7)) (disp (car (cdr t2)))
+                  (sib (if (fx= bl 4) 1 0))
+                  (sz (cond
+                        ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 3 sib))
+                        ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 4 sib))
+                        (t (fx+ 7 sib)))))
+             (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p))))
+        ((38 135 245)
+         (cond
+           ((and fuse-p (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                 (xa-stream-cmp-mi-ok-p ins rest (xa-fenv-cmpmi fuse-p)))
+            (xa-stream-p1-fuse-step rest pos
+              (xa-stream-cmp-mi-size op (nth 2 ins) (nth 3 ins) (nth 2 (car (xa-stream-skip-xdbg rest))))
+              origin evts meta fuse-p))
+           ((and fuse-p (xa-stream-movzx32-p (xa-fenv-mode fuse-p) op ins))
+            (xa-stream-pass1-align-cursor rest (fx+ pos (fx+ 2 (xa-mem-tail-len (nth 2 ins) (nth 3 ins)))) origin evts meta fuse-p))
+           (t (xa-stream-pass1-align-cursor rest (fx+ pos (xa-inst-size ins pos)) origin evts meta fuse-p))))
         ((3 39)
          (let* ((t1 (cdr ins)) (bl (fxand (car t1) 7)) (disp (car (cdr t1)))
                 (sib (if (fx= bl 4) 1 0))
@@ -1587,8 +1656,15 @@
                       (t (fx+ 7 sib)))))
            (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         (4
-         (let* ((t1 (cdr ins)) (sz (xa-movri-size (car t1) (car (cdr t1)))))
-           (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
+         (let* ((t1 (cdr ins)) (dst (car t1)) (imm (car (cdr t1))))
+           (if (and fuse-p (fx= dst 11) (> imm 2147483647)
+                    (xa-stream-bt-info (xa-fenv-mode fuse-p) (xa-fenv-rk fuse-p) (xa-fenv-r11 fuse-p) (xa-fenv-cmpmi fuse-p) ins rest))
+             (xa-stream-p1-fuse-step rest pos 5 origin evts meta fuse-p)
+             (let ((sz (if (and fuse-p (equal imm 0)
+                                (xa-stream-xor0-p (xa-fenv-mode fuse-p) (xa-fenv-rk fuse-p) (xa-fenv-cmpmi fuse-p) ins rest))
+                         (if (fx< dst 8) 2 3)
+                         (xa-movri-size dst imm))))
+               (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))))
         (5
          (let* ((lbl (car (cdr (cdr ins))))
                 (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575)))
@@ -1606,7 +1682,7 @@
         ((10 11 12 31 32 33 266)
          (let* ((args (cdr ins)) (dst (car args)) (imm (cadr args))
                 (sz (cond ((fx= op 266) (xa-add32ri-size dst imm))
-                          ((and fuse-p (fx= op 31) (xa-stream-and32-ri-p ins)) (if (fx= dst 0) 5 6))
+                          ((and fuse-p (fx= op 31) (xa-stream-and32-ri-mode-p (xa-fenv-mode fuse-p) ins)) (xa-stream-and32-ri-size dst imm))
                           (t (xa-aluri-size dst imm)))))
            (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p)))
         (13
@@ -1695,9 +1771,9 @@
       (8 (let ((lbl (nth 1 ins))) (xa-enc-jmps-raw-to lbl vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (47 (let ((lbl (nth 1 ins))) (xa-enc-inst-raw ins vaddr (if (numberp lbl) ltbl gtbl) acc)))
       (else (xa-enc-inst-raw ins vaddr gtbl acc)))))
-;; 5-register direct self-TCO pass-2 encoder (`penv = #(gtbl ltbl mode r11-env rk)`), valid when `vbase` is aligned.
+;; 5-register direct self-TCO pass-2 encoder (`penv = #(gtbl ltbl mode r11-env rk cmpmi-env)`), valid when `vbase` is aligned.
 ;; Inlines hot `memop`/`movri`/`aluri`/`testri` encoders plus streaming `leave`, stack-guard, `lea [rip+lbl+tag]`,
-;; `cmp r,[rip+lbl]`, and `and32-ri` fusions.
+;; `cmp r,[rip+lbl]`, `and32-ri`, `cmp [base+disp],imm`, `movzx32`, `xor0`, and `bt` fusions.
 (def- xa-stream-fn-pass2-core (insts va penv brflags acc)
   (if (null insts) acc
     (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)))
@@ -1709,24 +1785,43 @@
            (let ((fields (cdr ins)))
              (xa-stream-fn-pass2-core rest (fx+ va 3) penv brflags (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc)))))
         ((2 14)
-         (let* ((t1 (cdr ins)) (t2 (cdr t1)) (r (car t1)) (base (car t2)) (disp (car (cdr t2)))
-                (opc8 (if (fx= op 2) 35584 36096)) (bl (fxand base 7)) (hassib (fx= bl 4))
-                (rex (fxor (if (fx>= r 8) 76 72) (if (fx>= base 8) 1 0)))
-                (hdr (fxor (fxor rex opc8) (fxshl (fxor (fxshl (fxand r 7) 3) bl) 16))))
-           (cond
-             ((and (fx= disp 0) (not (fx= bl 5)))
-              (if hassib (xa-stream-fn-pass2-core rest (fx+ va 4) penv brflags (cons (fxor 288230376755691520 hdr) acc))
-                (xa-stream-fn-pass2-core rest (fx+ va 3) penv brflags (cons (fxor 216172782113783808 hdr) acc))))
-             ((and (fx>= disp -128) (fx<= disp 127))
-              (let ((h3 (fxor hdr 4194304)))
-                (if hassib
-                  (xa-stream-fn-pass2-core rest (fx+ va 5) penv brflags (cons (fxor 360287970793619456 (fxor h3 (fxshl (fxand disp 255) 32))) acc))
-                  (xa-stream-fn-pass2-core rest (fx+ va 4) penv brflags (cons (fxor 288230376151711744 (fxor h3 (fxshl (fxand disp 255) 24))) acc)))))
-             (t
-              (let ((d32 (fxand (xa-chk-i32 disp "mem32") 4294967295)) (h3 (fxor hdr 8388608)))
-                (if hassib
-                  (xa-stream-fn-pass2-core rest (fx+ va 8) penv brflags (cons (fxor 360287970189639716 (fxshl d32 8)) (cons (fxor 216172782113783808 h3) acc)))
-                  (xa-stream-fn-pass2-core rest (fx+ va 7) penv brflags (cons (fxor 504403158265495552 (fxor h3 (fxshl d32 24))) acc))))))))
+         (if (and (fx= op 2) (at penv 5) (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                  (xa-stream-cmp-mi-ok-p ins rest (at penv 5)))
+           (let* ((r1 (xa-stream-skip-xdbg rest)) (base (nth 2 ins)) (disp (nth 3 ins)) (imm (nth 2 (car r1))))
+             (xa-stream-fn-pass2-core (cdr r1) (fx+ va (xa-stream-cmp-mi-size 2 base disp imm)) penv brflags
+               (xa-stream-enc-cmp-mi 2 base disp imm acc)))
+           (let* ((t1 (cdr ins)) (t2 (cdr t1)) (r (car t1)) (base (car t2)) (disp (car (cdr t2)))
+                  (opc8 (if (fx= op 2) 35584 36096)) (bl (fxand base 7)) (hassib (fx= bl 4))
+                  (rex (fxor (if (fx>= r 8) 76 72) (if (fx>= base 8) 1 0)))
+                  (hdr (fxor (fxor rex opc8) (fxshl (fxor (fxshl (fxand r 7) 3) bl) 16))))
+             (cond
+               ((and (fx= disp 0) (not (fx= bl 5)))
+                (if hassib (xa-stream-fn-pass2-core rest (fx+ va 4) penv brflags (cons (fxor 288230376755691520 hdr) acc))
+                  (xa-stream-fn-pass2-core rest (fx+ va 3) penv brflags (cons (fxor 216172782113783808 hdr) acc))))
+               ((and (fx>= disp -128) (fx<= disp 127))
+                (let ((h3 (fxor hdr 4194304)))
+                  (if hassib
+                    (xa-stream-fn-pass2-core rest (fx+ va 5) penv brflags (cons (fxor 360287970793619456 (fxor h3 (fxshl (fxand disp 255) 32))) acc))
+                    (xa-stream-fn-pass2-core rest (fx+ va 4) penv brflags (cons (fxor 288230376151711744 (fxor h3 (fxshl (fxand disp 255) 24))) acc)))))
+               (t
+                (let ((d32 (fxand (xa-chk-i32 disp "mem32") 4294967295)) (h3 (fxor hdr 8388608)))
+                  (if hassib
+                    (xa-stream-fn-pass2-core rest (fx+ va 8) penv brflags (cons (fxor 360287970189639716 (fxshl d32 8)) (cons (fxor 216172782113783808 h3) acc)))
+                    (xa-stream-fn-pass2-core rest (fx+ va 7) penv brflags (cons (fxor 504403158265495552 (fxor h3 (fxshl d32 24))) acc)))))))))
+        ((38 135 245)
+         (cond
+           ((and (at penv 5) (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                 (xa-stream-cmp-mi-ok-p ins rest (at penv 5)))
+            (let* ((r1 (xa-stream-skip-xdbg rest)) (base (nth 2 ins)) (disp (nth 3 ins)) (imm (nth 2 (car r1))))
+              (xa-stream-fn-pass2-core (cdr r1) (fx+ va (xa-stream-cmp-mi-size op base disp imm)) penv brflags
+                (xa-stream-enc-cmp-mi op base disp imm acc))))
+           ((xa-stream-movzx32-p (at penv 2) op ins)
+            (let ((dst (nth 1 ins)) (base (nth 2 ins)) (disp (nth 3 ins)))
+              (xa-stream-fn-pass2-core rest (fx+ va (fx+ 2 (xa-mem-tail-len base disp))) penv brflags
+                (xa-stream-enc-movzx32 op dst base disp acc))))
+           (t
+            (let* ((sz (xa-inst-size ins va)) (nacc (xa-stream-fn-enc-inst ins va (at penv 0) (at penv 1) acc)))
+              (xa-stream-fn-pass2-core rest (fx+ va sz) penv brflags nacc)))))
         ((3 39)
          (let* ((t1 (cdr ins)) (t2 (cdr t1)) (base (car t1)) (disp (car t2)) (r (car (cdr t2)))
                 (is3 (fx= op 3)) (opc8 (if is3 35072 34816)) (bl (fxand base 7)) (hassib (fx= bl 4))
@@ -1747,16 +1842,15 @@
                   (xa-stream-fn-pass2-core rest (fx+ va 8) penv brflags (cons (fxor 360287970189639716 (fxshl d32 8)) (cons (fxor 216172782113783808 h3) acc)))
                   (xa-stream-fn-pass2-core rest (fx+ va 7) penv brflags (cons (fxor 504403158265495552 (fxor h3 (fxshl d32 24))) acc))))))))
         (4
-         (let* ((t1 (cdr ins)) (dst (car t1)) (imm (car (cdr t1))) (hi (xa-reg-hi dst)) (dlo (xa-reg-lo dst)))
-           (if (xa-u32-fits imm)
-             (let ((opb (fx+ 184 dlo)))
-               (if (fx= hi 1)
-                 (xa-stream-fn-pass2-core rest (fx+ va 6) penv brflags (cons (fxor 432345564227567681 (fxor (fxshl opb 8) (fxshl imm 16))) acc))
-                 (xa-stream-fn-pass2-core rest (fx+ va 5) penv brflags (cons (fxor 360287970189639680 (fxor opb (fxshl imm 8))) acc))))
-             (let ((rex (xa-rex-b hi)))
-               (if (xa-i32-fits imm)
-                 (xa-stream-fn-pass2-core rest (fx+ va 7) penv brflags (cons (fxor 504403158265546496 (fxor rex (fxor (fxshl (xa-modrm 3 0 dlo) 16) (fxshl (fxand imm 4294967295) 24)))) acc))
-                 (xa-stream-fn-pass2-core rest (fx+ va 10) penv brflags (xa-push-u64-raw imm (cons (xa-pk2 rex (fx+ 184 dlo)) acc))))))))
+         (let* ((t1 (cdr ins)) (dst (car t1)) (imm (car (cdr t1)))
+                (bt (if (and (fx= dst 11) (> imm 2147483647))
+                      (xa-stream-bt-info (at penv 2) (at penv 4) (at penv 3) (at penv 5) ins rest)
+                      nil)))
+           (cond
+             (bt (xa-stream-fn-pass2-core (xa-stream-bt-tail rest) (fx+ va 5) penv brflags (xa-stream-enc-bt (car bt) (cdr bt) acc)))
+             ((and (equal imm 0) (xa-stream-xor0-p (at penv 2) (at penv 4) (at penv 5) ins rest))
+              (xa-stream-fn-pass2-core rest (fx+ va (if (fx< dst 8) 2 3)) penv brflags (xa-stream-enc-xor0 dst acc)))
+             (t (xa-stream-fn-pass2-core rest (fx+ va (xa-movri-size dst imm)) penv brflags (xa-enc-movri-raw dst imm acc))))))
         (5
          (let* ((t1 (cdr ins)) (cc (car t1)) (lbl (car (cdr t1))) (tbl (if (numberp lbl) (at penv 1) (at penv 0)))
                 (issh (and (pairp brflags) (car brflags))) (nbr (if (pairp brflags) (cdr brflags) nil)))
@@ -1777,8 +1871,8 @@
          (let* ((args (cdr ins)) (dst (car args)) (imm (cadr args)))
            (cond
              ((fx= op 266) (xa-stream-fn-pass2-core rest (fx+ va (xa-add32ri-size dst imm)) penv brflags (xa-enc-add32ri-raw dst imm acc)))
-             ((and (fx= op 31) (xa-stream-and32-ri-p ins))
-              (xa-stream-fn-pass2-core rest (fx+ va (if (fx= dst 0) 5 6)) penv brflags (xa-stream-enc-and32-ri dst imm acc)))
+             ((and (fx= op 31) (xa-stream-and32-ri-mode-p (at penv 2) ins))
+              (xa-stream-fn-pass2-core rest (fx+ va (xa-stream-and32-ri-size dst imm)) penv brflags (xa-stream-enc-and32-ri dst imm acc)))
              (t (xa-stream-fn-pass2-core rest (fx+ va (xa-aluri-size dst imm)) penv brflags (xa-enc-aluri-raw op dst imm acc))))))
         (13
          (let* ((t1 (cdr ins)) (dst (car t1)) (imm (car (cdr t1))))
@@ -1831,9 +1925,34 @@
              (xa-stream-fn-pass2-unaligned (cdr (xa-stream-skip-xdbg rest)) (fx+ pos 1) vbase gtbl ltbl brflags (cons 72057594037928137 acc) fuse-p)
              (let ((fields (cdr ins)))
                (xa-stream-fn-pass2-unaligned rest (fx+ pos 3) vbase gtbl ltbl brflags (cons (xa-enc-rr-word 137 (car fields) (car (cdr fields))) acc) fuse-p))))
-        (31 (if (and fuse-p (xa-stream-and32-ri-p ins))
+        ((2 38 135 245)
+         (cond
+           ((and fuse-p (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+                 (xa-stream-cmp-mi-ok-p ins rest (xa-fenv-cmpmi fuse-p)))
+            (let* ((r1 (xa-stream-skip-xdbg rest)) (base (nth 2 ins)) (disp (nth 3 ins)) (imm (nth 2 (car r1))))
+              (xa-stream-fn-pass2-unaligned (cdr r1) (fx+ pos (xa-stream-cmp-mi-size op base disp imm)) vbase gtbl ltbl brflags
+                (xa-stream-enc-cmp-mi op base disp imm acc) fuse-p)))
+           ((and fuse-p (xa-stream-movzx32-p (xa-fenv-mode fuse-p) op ins))
+            (let ((dst (nth 1 ins)) (base (nth 2 ins)) (disp (nth 3 ins)))
+              (xa-stream-fn-pass2-unaligned rest (fx+ pos (fx+ 2 (xa-mem-tail-len base disp))) vbase gtbl ltbl brflags
+                (xa-stream-enc-movzx32 op dst base disp acc) fuse-p)))
+           (t
+            (let* ((sz (xa-inst-size ins pos)) (nacc (xa-stream-fn-enc-inst ins va gtbl ltbl acc)))
+              (xa-stream-fn-pass2-unaligned rest (fx+ pos sz) vbase gtbl ltbl brflags nacc fuse-p)))))
+        (4
+         (let* ((dst (nth 1 ins)) (imm (nth 2 ins))
+                (bt (if (and fuse-p (fx= dst 11) (> imm 2147483647))
+                      (xa-stream-bt-info (xa-fenv-mode fuse-p) (xa-fenv-rk fuse-p) (xa-fenv-r11 fuse-p) (xa-fenv-cmpmi fuse-p) ins rest)
+                      nil)))
+           (cond
+             (bt (xa-stream-fn-pass2-unaligned (xa-stream-bt-tail rest) (fx+ pos 5) vbase gtbl ltbl brflags (xa-stream-enc-bt (car bt) (cdr bt) acc) fuse-p))
+             ((and fuse-p (equal imm 0) (xa-stream-xor0-p (xa-fenv-mode fuse-p) (xa-fenv-rk fuse-p) (xa-fenv-cmpmi fuse-p) ins rest))
+              (xa-stream-fn-pass2-unaligned rest (fx+ pos (if (fx< dst 8) 2 3)) vbase gtbl ltbl brflags (xa-stream-enc-xor0 dst acc) fuse-p))
+             (t (let* ((sz (xa-inst-size ins pos)) (nacc (xa-stream-fn-enc-inst ins va gtbl ltbl acc)))
+                  (xa-stream-fn-pass2-unaligned rest (fx+ pos sz) vbase gtbl ltbl brflags nacc fuse-p))))))
+        (31 (if (and fuse-p (xa-stream-and32-ri-mode-p (xa-fenv-mode fuse-p) ins))
               (let ((dst (nth 1 ins)) (imm (nth 2 ins)))
-                (xa-stream-fn-pass2-unaligned rest (fx+ pos (if (fx= dst 0) 5 6)) vbase gtbl ltbl brflags (xa-stream-enc-and32-ri dst imm acc) fuse-p))
+                (xa-stream-fn-pass2-unaligned rest (fx+ pos (xa-stream-and32-ri-size dst imm)) vbase gtbl ltbl brflags (xa-stream-enc-and32-ri dst imm acc) fuse-p))
               (let* ((sz (xa-inst-size ins pos)) (nacc (xa-stream-fn-enc-inst ins va gtbl ltbl acc)))
                 (xa-stream-fn-pass2-unaligned rest (fx+ pos sz) vbase gtbl ltbl brflags nacc fuse-p))))
         (15 (let* ((r (nth 1 ins)) (lbl (nth 2 ins)) (tbl (if (numberp lbl) ltbl gtbl)))
@@ -1874,7 +1993,7 @@
 (def xa-stream-fn-pass2-fenv (insts pos vbase gtbl ltbl brflags acc fenv)
   (if (and fenv (or (fx= (fxand vbase 63) 0) (fx= (fxand vbase (xa-align-req-mask insts 15)) 0)))
     (xa-stream-fn-pass2-core insts (fx+ vbase pos)
-      (vec gtbl ltbl (xa-fenv-mode fenv) (xa-fenv-r11 fenv) (xa-fenv-rk fenv)) brflags acc)
+      (vec gtbl ltbl (xa-fenv-mode fenv) (xa-fenv-r11 fenv) (xa-fenv-rk fenv) (xa-fenv-cmpmi fenv)) brflags acc)
     (xa-stream-fn-pass2-unaligned insts pos vbase gtbl ltbl brflags acc fenv)))
 ;; Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
 ;; or relaxed label layout, and encodes pass-2 bytes. `fuse-p` enables streaming fusions (`t` for runtime, `'user` for user ELF).
