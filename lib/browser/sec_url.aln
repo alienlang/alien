@@ -667,18 +667,42 @@
                   (res/Err "ERR_SSRF: blocked loopback/private hostname")
                   (res/Ok (cons h warn)))))))))))
 
-  ;; Canonicalize URL path segments: collapse `.` and `..` without escaping root.
-  (def- canon-path-segs ((segs (list str)) (stack (list str))) -> (res/Result (list str) str)
-    (if (null segs)
-      (res/Ok (reverse stack))
-      (let ((seg (car segs)))
+  ;; Classify a WHATWG URL path segment: 1 for single-dot (`.` / `%2e` / `%2E`), 2 for double-dot (`..` / `.%2e` / `%2e.` / `%2e%2e`), else 0.
+  (def- dot-seg-kind ((seg str)) -> i64
+    (let ((n (len seg)))
+      (cond
+        ((fx= n 1) (if (fx= (byte seg 0) 46) 1 0))
+        ((fx= n 2) (if (and (fx= (byte seg 0) 46) (fx= (byte seg 1) 46)) 2 0))
+        ((fx= n 3) (if (and (fx= (byte seg 0) 37) (fx= (byte seg 1) 50) (or (fx= (byte seg 2) 101) (fx= (byte seg 2) 69))) 1 0))
+        ((fx= n 4)
+         (cond
+           ((and (fx= (byte seg 0) 46) (fx= (byte seg 1) 37) (fx= (byte seg 2) 50) (or (fx= (byte seg 3) 101) (fx= (byte seg 3) 69))) 2)
+           ((and (fx= (byte seg 0) 37) (fx= (byte seg 1) 50) (or (fx= (byte seg 2) 101) (fx= (byte seg 2) 69)) (fx= (byte seg 3) 46)) 2)
+           (t 0)))
+        ((fx= n 6)
+         (if (and (fx= (byte seg 0) 37) (fx= (byte seg 1) 50) (or (fx= (byte seg 2) 101) (fx= (byte seg 2) 69))
+                  (fx= (byte seg 3) 37) (fx= (byte seg 4) 50) (or (fx= (byte seg 5) 101) (fx= (byte seg 5) 69))) 2 0))
+        (t 0))))
+
+  ;; Canonicalize URL path segments in `s[i, n)` (after leading `/`) per WHATWG dot-segment rules
+  ;; without collapsing empty segments, failing closed on root escape.
+  ;; Returns `(Ok (segs . trailing-slash?))`.
+  (def- canon-path-go ((s str) (i i64) (n i64) (stack (list str)) (trail bool)) -> (res/Result (pair (list str) bool) str)
+    (if (fx>= i n)
+      (res/Ok (cons (reverse stack) trail))
+      (let* ((sl0 (find-byte s i n 47))
+             (last? (fx< sl0 0))
+             (e (if last? n sl0))
+             (seg (sub s i e))
+             (dk (dot-seg-kind seg))
+             (ni (if last? n (fx+ e 1))))
         (cond
-          ((or (fx= (len seg) 0) (equal seg ".")) (canon-path-segs (cdr segs) stack))
-          ((equal seg "..")
+          ((fx= dk 1) (canon-path-go s ni n stack (or last? (fx= ni n))))
+          ((fx= dk 2)
            (if (null stack)
              (res/Err "ERR_URL: path traversal escapes root")
-             (canon-path-segs (cdr segs) (cdr stack))))
-          (t (canon-path-segs (cdr segs) (cons seg stack)))))))
+             (canon-path-go s ni n (cdr stack) (or last? (fx= ni n)))))
+          (t (canon-path-go s ni n (cons seg stack) (and (not last?) (fx= ni n))))))))
 
   ;; Join canonicalized path segments with leading '/'.
   (def- join-path-segs ((segs (list str)) (sb !strbuf) (started bool) (trailing-slash bool)) -> str
@@ -714,16 +738,15 @@
 
   ;; Canonicalize a URL path string.
   (def- canonicalize-path ((raw-path str)) -> (res/Result str str)
-    (if (fx= (len raw-path) 0)
-      (res/Ok "/")
-      (let* ((n (len raw-path))
-             (trailing (and (fx> n 1) (fx= (byte raw-path (fx- n 1)) 47)))
-             (segs (split-byte raw-path 47)))
-        (match (canon-path-segs segs nil)
-          ((res/Err e) (res/Err e))
-          ((res/Ok clean)
-           (res/Ok (pct-encode-req-target
-                     (join-path-segs clean (strbuf-new (fx+ n 4)) nil (and trailing (not (null clean)))))))))))
+    (let ((n (len raw-path)))
+      (if (or (fx= n 0) (and (fx= n 1) (fx= (byte raw-path 0) 47)))
+        (res/Ok "/")
+        (let ((i0 (if (fx= (byte raw-path 0) 47) 1 0)))
+          (match (canon-path-go raw-path i0 n nil nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (res/Ok (pct-encode-req-target
+                       (join-path-segs (car pr) (strbuf-new (fx+ n 4)) nil (cdr pr))))))))))
 
   ;; Split authority into (pair host port-int); default-port used if no ':port'.
   (def- split-host-port ((auth str) (default-port i64)) -> (res/Result (pair str i64) str)
@@ -835,7 +858,7 @@
                                      (rn (len rest))
                                      (hash-i (find-byte rest 0 rn 35))
                                      (pre-hash (if (fx< hash-i 0) rest (sub rest 0 hash-i)))
-                                     (frag (if (fx< hash-i 0) "" (sub rest (fx+ hash-i 1) rn)))
+                                     (frag (if (fx< hash-i 0) "" (pct-encode-req-target (sub rest (fx+ hash-i 1) rn))))
                                      (q-i (find-byte pre-hash 0 (len pre-hash) 63))
                                      (raw-path (if (fx< q-i 0) pre-hash (sub pre-hash 0 q-i)))
                                      (query (if (fx< q-i 0) "" (pct-encode-req-target (sub pre-hash (fx+ q-i 1) (len pre-hash))))))
@@ -861,7 +884,15 @@
     (let ((n (len ref))
           (opaque-base? (origin-opaque (safeurl-origin base))))
       (cond
-        ((fx= n 0) (res/Ok base))
+        ((fx= n 0)
+         (if (fx= (len (safeurl-fragment base)) 0)
+           (res/Ok base)
+           (let* ((orig (safeurl-origin base))
+                  (q (safeurl-query base))
+                  (q-part (if (fx= (len q) 0) "" (cat "?" q)))
+                  (canon (cat (origin-to-str orig) (safeurl-path base) q-part)))
+             (res/Ok (make-safeurl (safeurl-scheme-id base) (safeurl-scheme base) (safeurl-host base)
+                                   (safeurl-port base) (safeurl-path base) q "" orig canon (safeurl-homograph-warn base))))))
         ((has-bad-raw-byte? ref 0 n) (res/Err "ERR_URL: control byte or backslash rejected"))
         ((and (fx>= n 2) (fx= (byte ref 0) 47) (fx= (byte ref 1) 47))
          (if opaque-base?
@@ -881,7 +912,7 @@
            (let* ((orig (safeurl-origin base))
                   (q (safeurl-query base))
                   (q-part (if (fx= (len q) 0) "" (cat "?" q)))
-                  (frag (sub ref 1 n))
+                  (frag (pct-encode-req-target (sub ref 1 n)))
                   (canon (cat (origin-to-str orig) (safeurl-path base) q-part "#" frag)))
              (if (fx> (len canon) 8192)
                (res/Err "ERR_URL: overlong URL")

@@ -33,7 +33,9 @@
           join-array-p array-search-p array-concat-p
           PrimRes PText PBool PNum PTexts PThrow PFatal
           prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop
-          arr-to-num-p dom-parent-map str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
+          arr-to-num-p to-num-work-p str-eq-cost str-rel-cost rx-source-str
+          count-fetch-effects fetch-opts-err c2d-append-op
+          dom-parent-map str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -948,6 +950,75 @@
 
   (def (arr-to-num-p a) ((xs (vec a)) (is-arr (fn (a) (? (vec a)))) (is-nullish (fn (a) bool)) (to-s (fn (a) str))) -> f64
     (arr-to-num-go xs 0 is-arr is-nullish to-s))
+
+  ;; Metered fuel estimate for ECMA-262 ToNumber on strings and nested single-element arrays (depth <= 65, matching arr-to-num-go).
+  (def (to-num-work-p a) ((v a) (d i64) (as-str (fn (a) (? str))) (as-arr (fn (a) (? (vec a))))) -> i64
+    (if (fx> d 65) (fxshl d 1)
+      (let ((s (funcall as-str v)))
+        (if (not (null s)) (fx+ (fxshl d 1) (fx/ (len s) 16))
+          (let ((xs (funcall as-arr v)))
+            (if (and (not (null xs)) (fx= (len xs) 1)) (to-num-work-p (at xs 0) (fx+ d 1) as-str as-arr) (fxshl d 1)))))))
+
+  ;; Count pending `"fetch"` effects in a realm effect queue.
+  (def count-fetch-effects ((es (list JsEffect)) (acc i64)) -> i64
+    (if (null es) acc (count-fetch-effects (cdr es) (if (equal (jseffect-kind (car es)) "fetch") (fx+ acc 1) acc))))
+
+  ;; Validate `fetch()` credentials, mode, method, and same-origin policy; returns an error string or nil when allowed.
+  (def fetch-opts-err ((cred-s str) (mode-s str) (meth-s str) (chk (pair bool str))
+                       (enforce-same? bool) (realm-orig str)) -> (? str)
+    (let ((ml (bytes-ascii-downcase meth-s)))
+      (cond
+        ((not (equal cred-s "omit")) "TypeError: fetch credentials must be 'omit'")
+        ((not (or (equal mode-s "same-origin") (equal mode-s "cors"))) "TypeError: unsupported fetch mode")
+        ((not (car chk)) (cat "SecurityError: fetch blocked: " (cdr chk)))
+        ((not (or (equal ml "get") (equal ml "head") (equal ml "post"))) "TypeError: disallowed fetch method")
+        ((and (equal mode-s "same-origin") enforce-same?
+              (or (equal realm-orig "null")
+                  (not (match (u/sec-url-parse (cdr chk) (u/url-default-policy))
+                         ((res/Ok du) (and (not (u/origin-opaque (u/safeurl-origin du))) (equal (u/origin-to-str (u/safeurl-origin du)) realm-orig)))
+                         (_ nil)))))
+         "SecurityError: cross-origin fetch blocked in same-origin mode")
+        (t nil))))
+
+  ;; Validate and append a Canvas 2D op record onto `" __c2d_ops"` (<= 16 KiB, blocks delimiter injection).
+  (def c2d-append-op ((prev str) (cid str) (prop str) (fs str) (cx str) (cy str) (cw str) (ch str)) -> (? str)
+    (if (and (fx> (len cx) 0) (fx> (len cy) 0) (fx> (len cw) 0) (fx> (len ch) 0) (fx<= (len cid) 64) (fx<= (len fs) 16)
+             (fx< (string-find cid "|" 0) 0) (fx< (string-find cid "\n" 0) 0) (fx< (string-find fs "|" 0) 0) (fx< (string-find fs "\n" 0) 0))
+      (let ((rec (cat cid "|" prop "|" fs "|" cx "|" cy "|" cw "|" ch)))
+        (if (fx< (fx+ (len prev) (len rec)) 16384) (if (fx= (len prev) 0) rec (cat prev "\n" rec)) nil))
+      nil))
+
+  ;; Fuel cost for comparing two equal-length strings for equality or two strings relationally.
+  (def str-eq-cost ((a str) (b str)) -> i64 (if (fx= (len a) (len b)) (fx/ (len a) 64) 0))
+  (def str-rel-cost ((a str) (b str)) -> i64 (fx/ (if (fx< (len a) (len b)) (len a) (len b)) 16))
+
+  ;; ECMA-262 EscapeRegExpPattern(P): empty -> "(?:)", escape unescaped `/` outside `[...]` and LineTerminators.
+  (def- rx-source-go ((s str) (i i64) (n i64) (in-cls bool) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (let ((nx (byte s (fx+ i 1))))
+             (cond
+               ((fx= nx 10) (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-str! sb "\\n")))
+               ((fx= nx 13) (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-str! sb "\\r")))
+               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 2)) 128) (fx= (byte s (fx+ i 3)) 168))
+                (rx-source-go s (fx+ i 4) n in-cls (strbuf-push-str! sb "\\u2028")))
+               ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 2)) 128) (fx= (byte s (fx+ i 3)) 169))
+                (rx-source-go s (fx+ i 4) n in-cls (strbuf-push-str! sb "\\u2029")))
+               (t (rx-source-go s (fx+ i 2) n in-cls (strbuf-push-byte! (strbuf-push-byte! sb 92) nx))))))
+          ((and (fx= b 47) (not in-cls)) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\/")))
+          ((fx= b 91) (rx-source-go s (fx+ i 1) n t (strbuf-push-byte! sb 91)))
+          ((fx= b 93) (rx-source-go s (fx+ i 1) n nil (strbuf-push-byte! sb 93)))
+          ((fx= b 10) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-str! sb "\\r")))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 168))
+           (rx-source-go s (fx+ i 3) n in-cls (strbuf-push-str! sb "\\u2028")))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128) (fx= (byte s (fx+ i 2)) 169))
+           (rx-source-go s (fx+ i 3) n in-cls (strbuf-push-str! sb "\\u2029")))
+          (t (rx-source-go s (fx+ i 1) n in-cls (strbuf-push-byte! sb b)))))))
+
+  (def rx-source-str ((pat str)) -> str (if (fx= (len pat) 0) "(?:)" (rx-source-go pat 0 (len pat) nil (strbuf-new (fx+ (len pat) 8)))))
 
   ;; Build child -> parent ID map over a DOM table for event bubbling.
   (def- dom-parent-kids ((pid str) (kids (list str)) (acc (map str str))) -> (map str str)
