@@ -2203,7 +2203,10 @@
   (if (fx>= i n) nil
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
            (hit (and (pairp as) (pairp (cdr as))
-                     (or (and (equal op "l.sar") (equal (nth 0 as) (xa-air-vop vbits)) (equal (nth 1 as) '(imm-i 3)))
+                     (or (and (equal op "l.sar") (equal (nth 0 as) (xa-air-vop vbits)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
+                              (let ((k (xa-air-v-op-arg1 (nth 1 as)))) (and (numberp k) (not (f64p k)) (fx>= k 3) (fx<= k 63))))
+                         (and (equal op "l.and") (equal (nth 0 as) (xa-air-vop vbits)) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
+                              (let ((m (xa-air-v-op-arg1 (nth 1 as)))) (and (xa-air-opt-kb-word-p m) (= (mod m 8) 0))))
                          (and (or (equal op "l.add") (equal op "l.sub"))
                               (or (equal (nth 0 as) (xa-air-vop vbits)) (equal (nth 1 as) (xa-air-vop vbits))))
                          (and (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))
@@ -2270,7 +2273,7 @@
     (let ((e (car es)))
       (xa-air-sroa-inc-pos (cdr es) pos (if (fx< pos (xa-list-len (cdr e))) (cons (cons (car e) (nth pos (cdr e))) acc) acc)))))
 ;; Select all profitable `val (fix)` params of header `hbid` (recording proven `fit60` range flag in element 3).
-(def- xa-air-uiv2-pick-params (ps (j i64) (hbid i64) hname body-set all-ks blocks nb valtbl frefs cand-m inc-m acc)
+(def- xa-air-uiv2-pick-params (ps (j i64) (hbid i64) hname body-set all-ks blocks nb idom valtbl fn frefs cand-m inc-m acc)
   (if (null ps) (reverse acc)
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (pfs (xa-air-v-param-facts p))
            (ok0 (and (equal (str (xa-air-v-param-type p)) "val") (xa-air-v-has-fact-p pfs "fix")
@@ -2281,8 +2284,12 @@
            (vb-nm (if (and (pairp ur) (car ur)) (xa-air-uiv2-find-vbits-body all-ks blocks pn) nil))
            (pays (and (not (null vb-nm)) (xa-air-uiv2-vbits-pays-p vb-nm all-ks blocks)))
            (rg (if pays (xa-air-opt-kb-param-rng pfs) nil))
-           (f60 (and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743))))
-      (xa-air-uiv2-pick-params (cdr ps) (fx+ j 1) hbid hname body-set all-ks blocks nb valtbl frefs cand-m inc-m
+           (f60 (cond ((not pays) nil)
+                      ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) 'f57)
+                      ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) t)
+                      ((xa-air-uiv2-infer-f60-p eds pn hbid body-set blocks idom valtbl fn) 'f57)
+                      (t nil))))
+      (xa-air-uiv2-pick-params (cdr ps) (fx+ j 1) hbid hname body-set all-ks blocks nb idom valtbl fn frefs cand-m inc-m
         (if pays (cons (list j pn (cdr ur) f60) acc) acc)))))
 ;; Returns true when every incoming edge argument in `eds` is a `'var` operand.
 (def- xa-air-uiv2-eds-vars-p (eds)
@@ -2366,14 +2373,11 @@
                  (xa-air-uiv2-collect-fix-ops hiv 0 (vec-len hiv) (map)) tid0 nil (map) (map))
                (list nil (map) (map) tid0)))
          (hc (if (and (not (null body-ks)) (not (null pre-b)) (not (fx= pre-b hbid)))
-               (xa-air-uiv2-hoist-inv-cmp hiv 0 (vec-len hiv) pre-b hbid valtbl idom shl-by-p (nth 3 hr) (nth 0 hr) (map) (nth 1 hr))
+               (xa-air-uiv2-hoist-inv-cmp-blks body-ks blocks pre-b hbid valtbl idom shl-by-p (nth 3 hr) (nth 0 hr) (map) (nth 1 hr))
                (list (nth 0 hr) (map) (nth 3 hr))))
          (hsub (nth 1 hc))
          (blks0 (if (fx= (map-len hsub) 0) blocks
-                  (xa-air-r2-apply-edits blocks 0 nb
-                    (put (map) hbid (xa-air-mk-blk hbid (xa-air-blk-name hblk) (xa-air-blk-params hblk)
-                                      (xa-air-uiv2-sub-hiv hiv 0 (vec-len hiv) hsub nil)
-                                      (xa-air-blk-term hblk) (xa-air-blk-attrs hblk))) nil)))
+                  (xa-air-r2-apply-edits blocks 0 nb (xa-air-uiv2-sub-blks body-ks blocks hsub (map)) nil)))
          (add-m (if (null (nth 0 hc)) add-m0 (put add-m0 pre-b (xa-append-fast (get add-m0 pre-b) (reverse (nth 0 hc))))))
          (br (xa-air-uiv2-rw-blks blks0 0 nb hbid sel-pos sel-nm shl-by-p prep add-m tm-m valtbl (nth 2 hc) (nth 1 hr) nil))
          (bv0 (car br)) (sub (cdr br))
@@ -2410,7 +2414,7 @@
            (un (cat "uiv2_" pn)) (sn (cat "uiv2s_" pn))
            (i1 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3))))
       (xa-air-uiv2-build-sel (cdr sel) (put pos-m pos (cons pn un)) (put nm-m pn un) (put shl-m pn sn) (cons i1 prep)
-        (if is60 (put f60-m un t) f60-m)))))
+        (if is60 (put f60-m un is60) f60-m)))))
 ;; Replaces selected `val (fix)` parameters in header parameter list `ps` with unboxed `i64` params.
 (def- xa-air-uiv2-rw-ps (ps (j i64) sel-pos acc)
   (if (null ps) (reverse acc)
@@ -2510,12 +2514,12 @@
                                   (equal (str (xa-air-v-op-arg1 (car as))) "rt_w1d_vec_writable"))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
 ;; Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
-(def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) valtbl frefs cm (only-pos i64) inc-m)
+(def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) idom valtbl fn frefs cm (only-pos i64) inc-m)
   (if (fx= (map-len cm) 0) nil
-    (let* ((sel (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks nb valtbl frefs cm inc-m nil) only-pos))
+    (let* ((sel (xa-air-uiv2-filter-pos (xa-air-uiv2-pick-params bps 0 h bn body-set all-ks blocks nb idom valtbl fn frefs cm inc-m nil) only-pos))
            (cm1 (xa-air-uiv2-sel-pos-set sel (map))))
       (if (or (null sel) (fx= (map-len cm1) (map-len cm))) sel
-        (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks nb valtbl frefs cm1 only-pos inc-m)))))
+        (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks nb idom valtbl fn frefs cm1 only-pos inc-m)))))
 ;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
 (def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom be-m valtbl frefs inst-tgts (only-pos i64) f60-m inc-m)
   (if (null rpo)
@@ -2525,7 +2529,7 @@
            (bn (str (xa-air-blk-name blk)))
            (bes (get be-m h))
            (bps (xa-air-blk-params blk))
-           (is-hdr (and (fx> h 0) (pairp bes) (pairp bps) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
+           (is-hdr (and (not (fx= only-pos -2)) (fx> h 0) (pairp bes) (pairp bps) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
                         (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) (not (has inst-tgts bn))))
            (is-join (and (not is-hdr) (fx< only-pos 0) (fx> h 0) (null bes) (pairp bps)
                          (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) (not (has inst-tgts bn)))))
@@ -2535,7 +2539,7 @@
                 (body-ks (map-keys body-set))
                 (hot-gc (xa-air-uiv2-body-hot-gc-p body-ks blocks))
                 (cm0 (cond (hot-gc (map)) ((fx>= only-pos 0) (put (map) only-pos t)) (t (xa-air-uiv2-cand-pos bps 0 frefs valtbl (map)))))
-                (sel (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks (vec-len blocks) valtbl frefs cm0 only-pos inc-m)))
+                (sel (xa-air-uiv2-pick-fix bps h bn body-set all-ks blocks (vec-len blocks) idom valtbl fn frefs cm0 only-pos inc-m)))
            (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom be-m valtbl frefs inst-tgts only-pos f60-m inc-m)
              (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom f60-m))))
         (is-join
@@ -2570,6 +2574,8 @@
 (def xa-air-opt-uiv2-fn-ex (fn) (xa-air-uiv2-rounds fn 10 -1 (map)))
 ;; Unboxes a single `val (fix)` loop-header parameter slot `pos`, returning `(new-fn . f60-seed)`.
 (def xa-air-opt-uiv2-one-fn-ex (fn (pos i64) f60-m) (xa-air-uiv2-rounds fn 1 pos f60-m))
+;; Unboxes eligible non-loop `val (fix)` join parameters only (`only-pos = -2`), returning `(new-fn . f60-seed)`.
+(def- xa-air-opt-uiv2-joins-fn-ex (fn f60-m) (xa-air-uiv2-rounds fn 6 -2 f60-m))
 ;; Record `vn -> root` for every `vn` in `ks` into `rm`.
 (def- xa-air-r8-fill-rm (ks root rm) (if (null ks) rm (xa-air-r8-fill-rm (cdr ks) root (put rm (car ks) root))))
 ;; Build `var -> entry-root` across fixed-length packed-vector entry params of `blks[0]` using shared `prep`.

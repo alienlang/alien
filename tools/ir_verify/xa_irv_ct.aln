@@ -775,17 +775,16 @@
                         (t (xcb-set-flags st2 (xct-s a) (xcb-arith-src r))))
                 0 nil)))))
 
-;; Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15.
+;; Variable shifts by cl (57/58/67) or BMI2 3-reg (384/385/386): a secret count is a sink; enforces exact arity and GPR 0..15.
 (def xcb-step-shift-cl ((c xai-cfg-map) st ins (idx i64))
-  (if (not (and (fx= (xav-list-len ins) 2) (xav-reg-ok-p (nth 1 ins))))
-    (values (xct-viol c (cat (xcb-where c idx) ": invalid register in variable shift (fail closed)")) st 3 nil)
-    (let* ((d (nth 1 ins))
-           (a (xcb-reg st d))
-           (cnt (xcb-reg st 1))
-           (c1 (if (xct-s cnt) (xct-viol c (cat (xcb-where c idx) ": secret variable shift count in cl")) c))
-           (r0 (xct-data (list a cnt)))
-           (r (if (and (fx= (nth 0 ins) 67) (xct-fx a)) (put r0 4 t) r0)))
-      (values c1 (xcb-set-flags (xcb-set st d r) (or (at (xcb-flags st) 0) (xct-s r)) nil) 0 nil))))
+  (let* ((op (nth 0 ins)) (b2 (or (fx= op 384) (fx= op 385) (fx= op 386))) (al (xav-list-len ins)))
+    (if (not (if b2 (and (fx= al 4) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins)) (xav-reg-ok-p (nth 3 ins)))
+               (and (fx= al 2) (xav-reg-ok-p (nth 1 ins)))))
+      (values (xct-viol c (cat (xcb-where c idx) ": invalid register in variable shift (fail closed)")) st 3 nil)
+      (let* ((d (nth 1 ins)) (a (xcb-reg st (if b2 (nth 2 ins) d))) (cnt (xcb-reg st (if b2 (nth 3 ins) 1)))
+             (c1 (if (xct-s cnt) (xct-viol c (cat (xcb-where c idx) ": secret variable shift count in " (if b2 "BMI2 shift" "cl"))) c))
+             (r0 (xct-data (list a cnt))) (r (if (and (or (fx= op 67) (fx= op 386)) (xct-fx a)) (put r0 4 t) r0)))
+        (values c1 (if b2 (xcb-set st d r) (xcb-set-flags (xcb-set st d r) (or (at (xcb-flags st) 0) (xct-s r)) nil)) 0 nil)))))
 
 ;; cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability.
 (def xcb-step-cmp ((c xai-cfg-map) st ins (idx i64))
@@ -2155,7 +2154,7 @@
       ((and (or (fx= op 11) (fx= op 12) (fx= op 31)) (equal (nth 1 ins) 4)) (xcb-step-rsp c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 11 12 23 24 25 26 27 31 32 33 37 266 279 280 281 282 283)) (xcb-step-alu c st ins idx))
       ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 285) (fx= op 286)) (xcb-step-shift-k c st ins idx))
-      ((or (fx= op 57) (fx= op 58) (fx= op 67)) (xcb-step-shift-cl c st ins idx))
+      ((or (fx= op 57) (fx= op 58) (fx= op 67) (fx= op 384) (fx= op 385) (fx= op 386)) (xcb-step-shift-cl c st ins idx))
       ((or (fx= op 10) (fx= op 22) (fx= op 13) (fx= op 28) (fx= op 263)) (xcb-step-cmp c st ins idx))
       ((or (fx= op 29) (fx= op 30) (fx= op 76) (fx= op 140)) (xcb-step-flag-use c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163 287 288)) (xcb-step-mov c st ins idx))

@@ -601,7 +601,7 @@
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))
          (tramp (xa-acr-c-gc-run-gate-x64
                   (xa-air-m4b-trampoline-ir-mask
-                    (fxor (if cli-main-p 15359 15358)
+                    (fxor (if cli-main-p 146431 146430)
                           (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 32768)))
                   nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
@@ -1352,6 +1352,7 @@
                    (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))))
          (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2))
          (t2c0 (if (or (not (null (xa-air-rt-in-list-p "rt_x64_detect_avx2_fma" refs)))
+                       (not (null (xa-air-rt-in-list-p "rt_x64_detect_bmi2" refs)))
                        (not (null (xa-air-rt-in-list-p "rt_x64_detect_avx512vl_dq" refs))))
                  (xa-rt-x64-detect-avx2-onto t2b) t2b))
          (t2c1 (if (or (not (null (xa-air-rt-in-list-p "rt_x64_u8_copy_avx512" refs)))

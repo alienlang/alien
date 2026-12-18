@@ -1995,6 +1995,8 @@
       (vec repo need-cd "u8blit2d" (xrt-aln-script repo "tests/compiler/u8_vec_blit_2d_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "u8-vec-fbip-freeze-copy" ""
       (vec repo need-cd "u8fbip" (xrt-aln-script repo "tests/compiler/u8_vec_fbip_freeze_copy_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "ipa-ub-bmi2-select" ""
+      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "bytes-find-html-special" ""
       (vec repo need-cd "htmlspc" (xrt-aln-script repo "tests/compiler/bytes_find_html_special_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p3-par-o2-a64-xao" ""
