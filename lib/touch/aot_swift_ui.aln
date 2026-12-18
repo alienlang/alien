@@ -138,6 +138,7 @@
   fileprivate var queuedEvents: [QueueItem] = []
   fileprivate var pendingVp: (Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double)? = nil
   fileprivate var lastGeoPt: (Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double) = (390, 844, 2, 59, 34, 0, 0)
+  fileprivate var lastVpInsQ4: (Swift.Int32, Swift.Int32, Swift.UInt32) = (0, 0, 0)
   public private(set) var currentKeyboardBotPt: Swift.Double = 0
   fileprivate var modalReopenTick: Swift.UInt64 = 0
   fileprivate var undeliveredEffects: [(" app-name "Runtime.IssuedEffect, " app-name "EffectReceipt?)] = []
@@ -261,10 +262,12 @@ extension " app-name "Store {
     let stQ4 = Swift.UInt32(Self.roundQ4(safeTop, 0, 536870911)); let sbQ4 = Swift.UInt32(Self.roundQ4(safeBot, 0, 536870911))
     let slQ4 = Self.roundQ4(safeLeft, 0, 536870911); let srQ4 = Self.roundQ4(safeRight, 0, 536870911)
     let kbQ4 = Swift.UInt32(Self.roundQ4(kbBot, 0, 536870911))
+    let insEq = session.hooks.profile == 0
+      ? (slQ4 == lastVpInsQ4.0 && srQ4 == lastVpInsQ4.1 && kbQ4 == lastVpInsQ4.2)
+      : (slQ4 == session.vp.safeLeft && srQ4 == session.vp.safeRight && Swift.Int32(bitPattern: kbQ4) == session.vp.keyboardBot)
     if session.mounted && wQ4 == session.vp.w && hQ4 == session.vp.h && Swift.Int32(scQ4) == session.vp.scale
         && Swift.Int32(bitPattern: stQ4) == session.vp.safeTop && Swift.Int32(bitPattern: sbQ4) == session.vp.safeBot
-        && slQ4 == session.vp.safeLeft && srQ4 == session.vp.safeRight
-        && Swift.Int32(bitPattern: kbQ4) == session.vp.keyboardBot { return }
+        && insEq { return }
     let prevGen = vpGen
     let nextGen = prevGen + 1
     vpGen = nextGen
@@ -278,7 +281,7 @@ extension " app-name "Store {
         arg0: 0, arg1: slQ4, arg1U: Swift.UInt32(bitPattern: slQ4), arg2: srQ4, arg3U: kbQ4, arg4U: 0, auxSeq: nextGen, strBytes: [])
       rc = applyRecords([vp, ins], flags: 0, bumpMount: false)
     }
-    if rc != " app-name "Runtime.AmStatus.ok { vpGen = prevGen }
+    if rc == " app-name "Runtime.AmStatus.ok { lastVpInsQ4 = (slQ4, srQ4, kbQ4) } else { vpGen = prevGen }
   }
 }
 "))

@@ -189,7 +189,7 @@ public typealias " app-name "NativeViewSlot =
   private val runner: " app-name "Runtime.AlienTurnRunner = " app-name "Runtime.AlienTurnRunner(\"" app-name "-ui-worker\")
   private val effectiveCapMask: Long = cb.capMask and hostPolicyMask
   private var committedState: " app-name "Runtime.AlienVal = " app-name "Runtime.AlienVal.NilVal
-  private var committedViewEpoch: Long = 1L; private var nextViewEpoch: Long = 2L; private var committedCodeEpoch: Long = 1L
+  private var committedViewEpoch: Long = 0L; private var nextViewEpoch: Long = 1L; private var committedCodeEpoch: Long = 1L
   private var receiptGen: Long = 1L; private var revision: Long = 1L; private var uiRevision: Long = 1L
   private var modalReopenTick: Long = 0L; private var mountEpoch: Long = 1L; private var nextEffectId: Long = 1L
   private var nextMountId: Long = 1L; private var nextRowInstanceId: Long = 1L; private var vpGen: Long = 1L
@@ -283,7 +283,7 @@ public typealias " app-name "NativeViewSlot =
           }
           committedState = pr.car; pendingAsync.clear(); pendingAsync.addAll(stagedPending); nextEffectId = idBox.nextId
           vpW = 6240; vpH = 13504; vpScale = 32; vpTop = 944; vpBot = 544; vpLeft = 0; vpRight = 0; vpKb = 0
-          committedViewEpoch = 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
+          committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
           syncBaseTreeMounts(vt, true)
           " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, committedViewEpoch,
             committedCodeEpoch, modalReopenTick, uiRevision, vt, snapSt, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, issued, null)
@@ -295,7 +295,7 @@ public typealias " app-name "NativeViewSlot =
       } else {
         val viewCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(viewCtx, cb.entryView(viewCtx, st), false, false))
-        committedViewEpoch = 1L; hasCommittedTree = true; syncBaseTreeMounts(vt, true)
+        committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L; hasCommittedTree = true; syncBaseTreeMounts(vt, true)
         " app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch, committedViewEpoch,
           committedCodeEpoch, modalReopenTick, uiRevision, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null)
       }
@@ -663,9 +663,9 @@ public typealias " app-name "NativeViewSlot =
       val stQ4 = roundQ4(safeTopDp, 0, 536870911); val sbQ4 = roundQ4(safeBotDp, 0, 536870911)
       val slQ4 = roundQ4(safeLeftDp, 0, 536870911); val srQ4 = roundQ4(safeRightDp, 0, 536870911)
       val kbQ4 = roundQ4(kbBotDp, 0, 536870911)
-      if (wQ4 == vpW && hQ4 == vpH && scQ4 == vpScale && stQ4 == vpTop && sbQ4 == vpBot &&
+      if (hasCommittedTree && wQ4 == vpW && hQ4 == vpH && scQ4 == vpScale && stQ4 == vpTop && sbQ4 == vpBot &&
         slQ4 == vpLeft && srQ4 == vpRight && kbQ4 == vpKb) return@enqueueDrain
-      val hasNz = (slQ4 != 0 || srQ4 != 0 || kbQ4 != 0)
+      val hasNz = (profile != 0 && (slQ4 != 0 || srQ4 != 0 || kbQ4 != 0))
       val rc = if (profile == 0) {
         applyViewportTurn(false)
       } else {
@@ -1211,8 +1211,10 @@ public typealias " app-name "NativeViewSlot =
           val rcpt = if (ck != null) " app-name "EffectReceipt(storeInstanceId, receiptGen, committedCodeEpoch, ef.id, ck) else null
           " app-name "IssuedEffect(ef.id, ef.kind, ef.payload, rcpt)
         }
+        val firstMount = !hasCommittedTree
+        if (firstMount && nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT) throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED)
         committedState = pr.car; hasCommittedTree = true
-        if (committedViewEpoch == 0L) committedViewEpoch = 1L
+        if (firstMount) { committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L }
         pendingAsync.clear(); pendingAsync.addAll(stagedPending); nextEffectId = idBox.nextId
         revision += 1L
         val mountsChanged = syncBaseTreeMounts(vt, false)
@@ -1283,6 +1285,7 @@ public typealias " app-name "NativeViewSlot =
     if (committedCodeEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || revision == Long.MAX_VALUE) {
       return " app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED
     }
+    if (!hasCommittedTree) return " app-name "Runtime.AmStatus.ERR_INVALID
     val res = runner.runSync {
       try {
         val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
@@ -1330,7 +1333,7 @@ public typealias " app-name "NativeViewSlot =
 
   public fun resetStore(): Int {
     if (draining) return " app-name "Runtime.AmStatus.ERR_BUSY
-    if (nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT) return " app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED
+    if (nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || revision == Long.MAX_VALUE) return " app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED
     draining = true
     val rc = try {
       val res = runner.runSync {
@@ -1339,9 +1342,10 @@ public typealias " app-name "NativeViewSlot =
           val st = cb.entryInit(ctx)
           " app-name "Runtime.amStateConforms(ctx, st, frozenSchemaDesc)
           val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, st), false, (vpLeft != 0 || vpRight != 0 || vpKb != 0)))
+          val wasMounted = hasCommittedTree
           committedState = st; hasCommittedTree = true
           committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L
-          receiptGen += 1L; revision += 1L; uiRevision += 1L; mountEpoch += 1L
+          receiptGen += 1L; revision += 1L; uiRevision += 1L; if (wasMounted) mountEpoch += 1L
           pendingAsync.clear(); nextEffectId = 1L; rowMounts.clear()
           resetScrollStateOnEpochBump()
           syncBaseTreeMounts(vt, true)

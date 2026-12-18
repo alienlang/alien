@@ -273,7 +273,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     }
     var nextVp = vp
     nextVp.w = wQ4; nextVp.h = hQ4; nextVp.scale = scQ4; nextVp.safeTop = stQ4; nextVp.safeBot = sbQ4
-    if hooks.profile != 0 { nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4 }
+    nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4
     if !mounted && nextViewEpoch >= " app-name "Runtime.rolloverLimit { return }
     do {
       let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)

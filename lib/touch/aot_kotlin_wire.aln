@@ -1362,9 +1362,25 @@
       return out
     }
 
+    private class WireKey(val k: Int, val key: Long, val aux: Long, val nk: ByteArray?) {
+      override fun equals(other: Any?): Boolean =
+        other is WireKey && k == other.k && key == other.key && aux == other.aux &&
+          (if (nk == null) other.nk == null else (other.nk != null && nk.contentEquals(other.nk)))
+      override fun hashCode(): Int {
+        val h = 31 * (31 * k + key.hashCode()) + aux.hashCode()
+        return if (nk != null) 31 * h + nk.contentHashCode() else h
+      }
+    }
+    private fun keyOf(k: Int, key: Long, fid: Long, lid: Long, nk: ByteArray?): WireKey =
+      WireKey(k, key, if (k == 6) fid else if (k == 9) lid else 0L, if (k == 12) nk else null)
+    private fun indexOld(pool: List<WireNode>?): HashMap<WireKey, java.util.ArrayDeque<WireNode>>? {
+      if (pool == null || pool.isEmpty()) return null
+      val m = HashMap<WireKey, java.util.ArrayDeque<WireNode>>(pool.size * 2)
+      for (oc in pool) m.getOrPut(keyOf(oc.kind, oc.effectiveKey, oc.fieldId, oc.listId, oc.nativeKind)) { java.util.ArrayDeque(1) }.addLast(oc)
+      return m
+    }
     fun buildNode(lay: LayNode, old: WireNode?, effKeyOverride: Long?): WireNode {
-      val vn = lay.vn
-      val effKey = effKeyOverride ?: vn.key
+      val vn = lay.vn; val effKey = effKeyOverride ?: vn.key
       val wid: Long = if (!fullReset && old != null) old.wireId else {
         if (nextId >= ROLLOVER_LIMIT) throw AlienTrap(AmStatus.ERR_EPOCH_EXHAUSTED)
         val id = nextId; nextId += 1L; id
@@ -1372,56 +1388,40 @@
       var lhr = if (!fullReset && old != null) old.lastHostRev else 0L
       if (vn.kind == 6 && !fullReset && old != null) stagedEdits[old.wireId]?.let { lhr = it }
       val oldList = if (vn.kind == 9) oldLists[vn.listId] else null
-      var sgen = if (fullReset) 0L else (oldList?.scrollGen ?: 0L)
-      var sseq = if (fullReset) 0L else (oldList?.lastSampleSeq ?: 0L)
+      var sgen = if (fullReset) 0L else (oldList?.scrollGen ?: 0L); var sseq = if (fullReset) 0L else (oldList?.lastSampleSeq ?: 0L)
       var sy = if (vn.kind == 9) (oldList?.scrollY ?: 0L) else (old?.scrollY ?: 0L)
       var smax = if (vn.kind == 9) (oldList?.maxScroll ?: 0L) else (old?.maxScroll ?: 0L)
       var sjump = if (vn.kind == 9) (oldList?.jumpSeq ?: 0L) else (old?.jumpSeq ?: 0L)
-      var svel = 0
-      if (vn.kind == 9) stagedScrolls[vn.listId]?.let { sy = it.scrollY; sseq = it.sampleSeq; svel = it.velocity }
+      if (vn.kind == 9) stagedScrolls[vn.listId]?.let { sy = it.scrollY; sseq = it.sampleSeq }
       else if (vn.kind == 8) {
         if (old != null) stagedSvs[old.wireId]?.let { sy = it }
         smax = kotlin.math.max(0L, lay.contentH - lay.h.toLong())
         if (vn.jumpSeq > sjump) { sy = vn.jumpTargetQ4.coerceIn(0L, smax); sjump = vn.jumpSeq } else { sy = sy.coerceIn(0L, smax) }
       }
-      val matched = HashSet<Long>()
-      fun findOld(pool: List<WireNode>?, k: Int, key: Long, fid: Long, lid: Long, nk: ByteArray?): WireNode? {
-        if (pool == null) return null
-        for (oc in pool) {
-          if (oc.wireId in matched) continue
-          if (wireIdentEq(oc, k, key, fid, lid, nk)) { matched.add(oc.wireId); return oc }
-        }
-        return null
-      }
-      val baseCh = java.util.ArrayList<WireNode>(lay.kids.size)
+      val oldCh = indexOld(old?.children); val baseCh = java.util.ArrayList<WireNode>(lay.kids.size)
       for (cl in lay.kids) {
         val cv = cl.vn
-        val oc = findOld(old?.children, cv.kind, cv.key, cv.fieldId, cv.listId, vnodeNativeKind(cv))
+        val oc = oldCh?.get(keyOf(cv.kind, cv.key, cv.fieldId, cv.listId, vnodeNativeKind(cv)))?.pollFirst()
         baseCh.add(buildNode(cl, oc, null))
       }
       val rowCh = java.util.ArrayList<WireNode>()
       if (vn.kind == 9) {
         val pl = preparedLists[vn.listId]
         if (pl != null) {
-          val lw = pl.lw
-          sy = lw.clampedScroll; smax = lw.maxScroll; sjump = lw.stagedJumpSeq
-          val remount = (oldList != null) && (old == null)
-          val bumped = lw.genBumped || remount || sseq >= ROLLOVER_LIMIT
-          if (fullReset) { sgen = 0L; sseq = 0L }
-          else if (bumped) { sgen += 1L; sseq = 0L }
+          val lw = pl.lw; sy = lw.clampedScroll; smax = lw.maxScroll; sjump = lw.stagedJumpSeq
+          val bumped = lw.genBumped || ((oldList != null) && (old == null)) || sseq >= ROLLOVER_LIMIT
+          if (fullReset) { sgen = 0L; sseq = 0L } else if (bumped) { sgen += 1L; sseq = 0L }
+          val oldRw = if (pl.rows.isNotEmpty()) indexOld(old?.rowChildren) else null
           for (off in pl.rows.indices) {
             layCheckQ4(off.toLong() * vn.lazyItemHQ4.toLong())
-            val r = lw.firstIdx + off.toLong()
-            val rvn = pl.rows[off]
-            val oc = findOld(old?.rowChildren, rvn.kind, r, rvn.fieldId, rvn.listId, vnodeNativeKind(rvn))
-            val rlay = layoutRoot(rvn, lay.w, vn.lazyItemHQ4, vp.scale)
-            rowCh.add(buildNode(rlay, oc, r))
+            val r = lw.firstIdx + off.toLong(); val rvn = pl.rows[off]
+            val oc = oldRw?.get(keyOf(rvn.kind, r, rvn.fieldId, rvn.listId, vnodeNativeKind(rvn)))?.pollFirst()
+            rowCh.add(buildNode(layoutRoot(rvn, lay.w, vn.lazyItemHQ4, vp.scale), oc, r))
           }
         }
       }
       val wn = WireNode(wid, vn, effKey, vnodeNativeKind(vn), lhr, sgen, sseq, sy, smax, sjump, baseCh, rowCh)
-      byId[wid] = wn
-      return wn
+      byId[wid] = wn; return wn
     }
 
     fun reconcile(vt: ValidatedViewTree, oldTree: WireTree?): WireTree {

@@ -266,6 +266,10 @@
   (need (match (nc/validate-package-name "com.class.app") ((nc/ValErr _ _) t) (_ nil)) "keyword package accepted")
   (need (match (nc/validate-package-name "com.example.myapp") ((nc/ValOk) t) (_ nil)) "valid package rejected")
   (need (equal (nc/to-pascal-ident "1Item") "N1Item") "digit-leading pascal ident broken")
+  (need (equal (nc/to-pascal-ident "---") "V") "separator-only pascal ident must be uppercase V")
+  (need (equal (nc/to-camel-ident "---") "v") "separator-only camel ident must be lowercase v")
+  (need (equal (nc/to-pascal-ident "$") "X36") "symbol-leading pascal ident must be uppercase X36")
+  (need (equal (nc/to-camel-ident "$") "x36") "symbol-leading camel ident must be lowercase x36")
   (need (not (np/validate-rel-path "../escape.kt")) "parent traversal path accepted")
   (need (not (np/validate-rel-path "/abs/path.kt")) "absolute path accepted")
   (need (np/validate-rel-path "Sources/App/Main.swift") "valid rel path rejected")
@@ -4664,6 +4668,391 @@
     (check-audit-stress work-dir swiftc kotlinc java-bin)
     (check-ui-store-regressions work-dir swiftc kotlinc java-bin jar-bin)
     (check-dead-runtime-shaking work-dir swiftc kotlinc java-bin)
+    (check-punct-model-codegen work-dir swiftc kotlinc java-bin)
+    (check-linear-wire-reconcile work-dir swiftc kotlinc java-bin)
+    (check-kt-holder-lifecycle-parity work-dir kotlinc java-bin)
+    (check-sw-profile0-vp-dedup work-dir swiftc)
+    0))
+
+;; Build N i59 fields f0..f{n-1} for wide-struct codegen testing.
+(def- mk-punct-wide-fields ((i i64) (n i64)) -> (list fe/MirField)
+  (if (>= i n) nil (cons (fe/make-mirfield (cat "f" (str i)) (fe/MTI59)) (mk-punct-wide-fields (+ i 1) n))))
+
+;; Build a validated MirMod for direct-MIR punctuation-name model emission tests.
+(def- mk-punct-mir ((types (list fe/MirTypeDef)) (st-ty fe/MirType) (init-e fe/MirExpr)) -> fe/MirMod
+  (let* ((desc (match (nc/encode-amsd-desc types st-ty)
+                 ((res/Ok d) d)
+                 ((res/Err e) (error (cat "punct amsd err: " e)))))
+         (h8 (sub (sha256 desc) 0 8))
+         (fns (list (fe/make-mirfn "init" 0 nil nil (fe/MTAny) init-e)
+                    (fe/make-mirfn "update" 1 nil
+                      (list (fe/make-mirparam "s" (fe/MTAny)) (fe/make-mirparam "e" (fe/MTAny)))
+                      (fe/MTAny) (fe/MEPrim "cons" (list (fe/MEVar "s") (fe/MENil))))
+                    (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTAny)))
+                      (fe/MTAny) (fe/MENil)))))
+    (fe/make-mirmod 0 types st-ty desc h8 fns 0 1 2 65535 65535)))
+
+;; Verify punctuation-only and symbol-leading type names ("---", "$") compile cleanly under kotlinc -Werror and swiftc 6.
+(def- check-punct-model-codegen ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat work-dir "/punct_models"))
+         (_ (run-ok (list "mkdir" "-p" (cat d "/z") (cat d "/a") (cat d "/w")) "mkdir punct_models"))
+         (m-zero (mk-punct-mir (list (fe/make-mirtypedef "---" 0 nil nil nil)
+                                     (fe/make-mirtypedef "$" 1 nil (list (fe/make-mirfield "x" (fe/MTI59))) nil))
+                               (fe/MTRef 0 "---") (fe/MEMkStruct 0 0 nil)))
+         (m-adt (mk-punct-mir (list (fe/make-mirtypedef "---" 0 t nil
+                                      (list (fe/make-mirctor "A" 0 nil)
+                                            (fe/make-mirctor "B" 1 (list (fe/make-mirfield "n" (fe/MTI59)))))))
+                              (fe/MTRef 0 "---") (fe/MEMkStruct 0 0 nil)))
+         (m-wide (mk-punct-mir (list (fe/make-mirtypedef "---" 0 nil (mk-punct-wide-fields 0 105) nil))
+                               (fe/MTI59) (fe/MEInt 0)))
+         (kz (write-kt-files (cat d "/z") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-zero (nc/make-kotlinemitopts "PzApp" "com.parity.pz" nil nil 2 63))) nil))
+         (ka (write-kt-files (cat d "/a") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-adt (nc/make-kotlinemitopts "PaApp" "com.parity.pa" nil nil 2 63))) nil))
+         (kw (write-kt-files (cat d "/w") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-wide (nc/make-kotlinemitopts "PwApp" "com.parity.pw" nil nil 2 63))) nil))
+         (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pz.jar")) kz) "kotlinc zero-struct ---"))
+         (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pa.jar")) ka) "kotlinc adt ---"))
+         (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pw.jar")) kw) "kotlinc wide-struct ---"))
+         (_ (write-file (cat d "/PaDrv.kt")
+              (cat "package com.parity.pa\nfun main() {\n"
+                   "  val ctx = PaAppRuntime.ExecCtx(2, 0L, PaAppKernel.STR_POOL)\n"
+                   "  val enc = PaAppModels.toAlienVal_V(ctx, PaAppModels.V.B(77L))\n"
+                   "  val dec = PaAppModels.fromAlienVal_V(enc)\n"
+                   "  check(dec == PaAppModels.V.B(77L))\n}\n")))
+         (_ (run-kt-driver kotlinc java-bin (cat d "/pa.jar") (cat d "/PaDrv.kt") (cat d "/padrv.jar") "com.parity.pa.PaDrvKt" "punct ADT roundtrip"))
+         (_ (write-file (cat d "/pz.swift") (sw/swift-ok-src (sw/aot-emit-swift m-zero (nc/make-swiftemitopts "PzApp" nil nil 2 63)))))
+         (_ (write-file (cat d "/pa.swift") (sw/swift-ok-src (sw/aot-emit-swift m-adt (nc/make-swiftemitopts "PaApp" nil nil 2 63)))))
+         (_ (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-parse-as-library" "-typecheck" (cat d "/pz.swift")) "swiftc zero-struct ---"))
+         (_ (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-parse-as-library" "-typecheck" (cat d "/pa.swift")) "swiftc adt ---")))
+    0))
+
+;; Verify O(N) WireTree child & lazy-row reconciliation (with nativeKind content-equality and reorder wireId stability) in Swift and Kotlin.
+(def- check-linear-wire-reconcile ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat work-dir "/wire_linear"))
+         (_ (run-ok (list "mkdir" "-p" (cat d "/kt")) "mkdir wire_linear"))
+         (src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                   "(def update ((s State) (ev Event)) (cons (make-state (+ (State-n s) 1)) nil))\n"
+                   "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-button 1 (default-style) \"b\" 1))))\n"))
+         (sw-src (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/make-swiftemitopts "LinWire" nil nil 2 63))))
+         (_ (need (and (> (str-find-idx sw-src "struct _WireKey" 0) 0) (< (str-find-idx sw-src "where !used[j]" 0) 0)) "swift wire must use O(N) _WireKey index"))
+         (sw-drv (cat "import Foundation\n" sw-src "\n"
+                      "final class _LinBox: @unchecked Sendable { var rev = false; var nk = \"map_a\"; var swapAux = false }\n"
+                      "@main struct LinMain {\n"
+                      "  static func main() {\n"
+                      "    let base = LinWireKernel.defaultHooks(); let bx = _LinBox()\n"
+                      "    let hooks = LinWireRuntime.KernelHooks(profile: 2, policyMask: 63, moduleCapMask: 0,\n"
+                      "      schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool,\n"
+                      "      hasMigrate: false, hasRenderRow: true, fnInit: base.fnInit, fnUpdate: base.fnUpdate,\n"
+                      "      fnView: { _, _ in\n"
+                      "        let st = LinWireRuntime.AmLayoutStyle(); var kids: [LinWireRuntime.AlienVal] = []\n"
+                      "        let n = 3000; kids.reserveCapacity(n + 5)\n"
+                      "        for j in 0..<n {\n"
+                      "          let k = bx.rev ? Int64(n - j) : Int64(j + 1)\n"
+                      "          kids.append(.vnodeVal(LinWireRuntime.AlienVNode(kind: 11, key: k, style: st, props: [], binds: [], children: [],\n"
+                      "            fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)))\n"
+                      "        }\n"
+                      "        let nk = LinWireRuntime.PropEntry(propId: 108, strVal: LinWireRuntime.AlienBytes(Array(bx.nk.utf8)))\n"
+                      "        kids.append(.vnodeVal(LinWireRuntime.AlienVNode(kind: 12, key: 99999, style: st, props: [nk], binds: [], children: [],\n"
+                      "          fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)))\n"
+                      "        var lst = LinWireRuntime.AmLayoutStyle(); lst.hQ4 = 1280\n"
+                      "        let lA: UInt32 = bx.swapAux ? 8 : 7; let lB: UInt32 = bx.swapAux ? 7 : 8\n"
+                      "        kids.append(.vnodeVal(LinWireRuntime.AlienVNode(kind: 9, key: 0, style: lst, props: [], binds: [], children: [],\n"
+                      "          fieldId: 0, listId: lA, lazyTotal: 4, lazyItemHQ4: 640, lazyBaseOv: 1, lazyMaxOv: 1, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)))\n"
+                      "        kids.append(.vnodeVal(LinWireRuntime.AlienVNode(kind: 9, key: 0, style: lst, props: [], binds: [], children: [],\n"
+                      "          fieldId: 0, listId: lB, lazyTotal: 4, lazyItemHQ4: 640, lazyBaseOv: 1, lazyMaxOv: 1, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)))\n"
+                      "        let fA: UInt32 = bx.swapAux ? 11 : 10; let fB: UInt32 = bx.swapAux ? 10 : 11\n"
+                      "        let fpA = LinWireRuntime.PropEntry(propId: 16, i32Val: Int32(fA))\n"
+                      "        let fpB = LinWireRuntime.PropEntry(propId: 16, i32Val: Int32(fB))\n"
+                      "        kids.append(.vnodeVal(LinWireRuntime.AlienVNode(kind: 6, key: 0, style: st, props: [fpA], binds: [], children: [],\n"
+                      "          fieldId: fA, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)))\n"
+                      "        kids.append(.vnodeVal(LinWireRuntime.AlienVNode(kind: 6, key: 0, style: st, props: [fpB], binds: [], children: [],\n"
+                      "          fieldId: fB, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)))\n"
+                      "        return .vnodeVal(LinWireRuntime.AlienVNode(kind: 1, key: 1, style: st, props: [], binds: [], children: kids,\n"
+                      "          fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0))\n"
+                      "      }, fnMigrate: nil, fnRenderRow: { _, _, _, ri in\n"
+                      "        let st = LinWireRuntime.AmLayoutStyle()\n"
+                      "        return .vnodeVal(LinWireRuntime.AlienVNode(kind: 11, key: ri + 1, style: st, props: [], binds: [], children: [],\n"
+                      "          fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0))\n"
+                      "      })\n"
+                      "    func mkVp(_ ve: UInt32, _ fs: UInt32, _ gen: UInt32) -> [UInt8] {\n"
+                      "      let b = LinWireRuntime.ByteBuf(cap: 128)\n"
+                      "      _ = try? b.put([65,77,69,86]); _ = try? b.u16(1); _ = try? b.u16(0); _ = try? b.u32(ve); _ = try? b.u32(fs); _ = try? b.u32(2)\n"
+                      "      _ = try? b.u8(1); _ = try? b.u8(0); _ = try? b.u16(0); _ = try? b.u32(0); _ = try? b.u32(0); _ = try? b.u32(gen)\n"
+                      "      _ = try? b.i64(32); _ = try? b.i32(6240); _ = try? b.i32(13504); _ = try? b.u32(0); _ = try? b.u32(0); _ = try? b.u32(gen)\n"
+                      "      _ = try? b.u8(13); _ = try? b.u8(0); _ = try? b.u16(0); _ = try? b.u32(0); _ = try? b.u32(0); _ = try? b.u32(gen)\n"
+                      "      _ = try? b.i64(0); _ = try? b.i32(0); _ = try? b.i32(0); _ = try? b.u32(0); _ = try? b.u32(0); _ = try? b.u32(gen)\n"
+                      "      return b.bytes\n"
+                      "    }\n"
+                      "    let sess = LinWireRuntime.HeadlessSession(hooks)\n"
+                      "    precondition(sess.stepAmev(mkVp(0, 0, 1)).0 == 0)\n"
+                      "    let wFirst0 = sess.mainWire!.children[0].wireId\n"
+                      "    let wLast0 = sess.mainWire!.children[2999].wireId\n"
+                      "    let wNat0 = sess.mainWire!.children[3000].wireId\n"
+                      "    let wL7 = sess.mainWire!.children[3001].wireId; let wL8 = sess.mainWire!.children[3002].wireId\n"
+                      "    let wRow0 = sess.mainWire!.children[3001].rowChildren[0].wireId\n"
+                      "    let wF10 = sess.mainWire!.children[3003].wireId; let wF11 = sess.mainWire!.children[3004].wireId\n"
+                      "    bx.rev = true; bx.nk = \"map_b\"; bx.swapAux = true\n"
+                      "    precondition(sess.stepAmev(mkVp(sess.viewEpoch, sess.frameSeq, 2)).0 == 0)\n"
+                      "    precondition(sess.mainWire!.children[0].wireId == wLast0 && sess.mainWire!.children[2999].wireId == wFirst0)\n"
+                      "    precondition(sess.mainWire!.children[3000].wireId != wNat0)\n"
+                      "    precondition(sess.mainWire!.children[3001].wireId == wL8 && sess.mainWire!.children[3002].wireId == wL7)\n"
+                      "    precondition(sess.mainWire!.children[3002].rowChildren[0].wireId == wRow0)\n"
+                      "    precondition(sess.mainWire!.children[3003].wireId == wF11 && sess.mainWire!.children[3004].wireId == wF10)\n"
+                      "    let wNat1 = sess.mainWire!.children[3000].wireId\n"
+                      "    precondition(sess.stepAmev(mkVp(sess.viewEpoch, sess.frameSeq, 3)).0 == 0)\n"
+                      "    precondition(sess.mainWire!.children[3000].wireId == wNat1)\n"
+                      "  }\n}\n"))
+         (_ (write-file (cat d "/lin_sw.swift") sw-drv))
+         (_ (run-ok (list swiftc "-O" "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/lin_sw.swift") "-o" (cat d "/lin_sw")) "swiftc linear wire"))
+         (_ (run-ok (list (cat d "/lin_sw")) "run swiftc linear wire"))
+         (kt-fs (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "LinWire" "com.parity.lw" nil nil 2 63))))
+         (kt-rt (find-kt-content kt-fs "LinWireRuntime.kt"))
+         (_ (need (and (> (str-find-idx kt-rt "private class WireKey(" 0) 0) (< (str-find-idx kt-rt "fun findOld(" 0) 0)) "kotlin wire must use O(N) WireKey index"))
+         (kt-paths (write-kt-files (cat d "/kt") kt-fs nil))
+         (_ (write-file (cat d "/kt/LinMain.kt")
+              (cat "package com.parity.lw\nfun main() {\n"
+                   "  val base = LinWireKernel.callbacks(); val st = LinWireRuntime.AmLayoutStyle()\n"
+                   "  var revOrder = false; var natKind = \"map_a\"; var fid = 10L; var lid = 7L\n"
+                   "  val cb = LinWireRuntime.KernelCallbacks(base.capMask, base.schemaDesc, base.schemaHash, base.strPool, base.entryInit, base.entryUpdate,\n"
+                   "    { _, _ ->\n"
+                   "      val n = 3000\n"
+                   "      val kids = Array<LinWireRuntime.AlienVal>(n + 3) { j ->\n"
+                   "        if (j < n) {\n"
+                   "          val k = if (revOrder) (n - j).toLong() else (j + 1).toLong()\n"
+                   "          LinWireRuntime.AlienVal.VNodeVal(LinWireRuntime.AlienVNode(11, k, st, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "        } else if (j == n) {\n"
+                   "          val nk = LinWireRuntime.PropEntry(108, LinWireRuntime.AlienBytes(natKind.toByteArray(Charsets.UTF_8)))\n"
+                   "          LinWireRuntime.AlienVal.VNodeVal(LinWireRuntime.AlienVNode(12, 99999L, st, arrayOf(nk), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "        } else if (j == n + 1) {\n"
+                   "          val lst = LinWireRuntime.AmLayoutStyle(hQ4 = 1280)\n"
+                   "          LinWireRuntime.AlienVal.VNodeVal(LinWireRuntime.AlienVNode(9, 99998L, lst, emptyArray(), emptyArray(), emptyArray(), 0L, lid, 4L, 640, 1, 1, false, 0L, 0L))\n"
+                   "        } else {\n"
+                   "          val fp = LinWireRuntime.PropEntry(16, fid.toInt())\n"
+                   "          LinWireRuntime.AlienVal.VNodeVal(LinWireRuntime.AlienVNode(6, 99997L, st, arrayOf(fp), emptyArray(), emptyArray(), fid, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "        }\n"
+                   "      }\n"
+                   "      LinWireRuntime.AlienVal.VNodeVal(LinWireRuntime.AlienVNode(1, 1L, st, emptyArray(), emptyArray(), kids, 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "    }, null, { _, _, _, ri ->\n"
+                   "      val k = (ri as LinWireRuntime.AlienVal.IntVal).v + 1L\n"
+                   "      LinWireRuntime.AlienVal.VNodeVal(LinWireRuntime.AlienVNode(11, k, st, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "    })\n"
+                   "  fun mkVp(ve: Long, fs: Long, gen: Long): ByteArray {\n"
+                   "    val b = LinWireRuntime.ByteBuf(128)\n"
+                   "    b.u32(0x56454D41L); b.u16(1); b.u16(0); b.u32(ve); b.u32(fs); b.u32(2L)\n"
+                   "    b.u8(1); b.u8(0); b.u16(0); b.u32(0L); b.u32(0L); b.u32(gen)\n"
+                   "    b.i64(32L); b.i32(6240); b.i32(13504); b.i32(0); b.i32(0); b.u32(gen)\n"
+                   "    b.u8(13); b.u8(0); b.u16(0); b.u32(0L); b.u32(0L); b.u32(gen)\n"
+                   "    b.i64(0L); b.i32(0); b.i32(0); b.i32(0); b.i32(0); b.u32(gen)\n"
+                   "    return b.toByteArray()\n"
+                   "  }\n"
+                   "  LinWireRuntime.HeadlessSession(cb, 2, 63L).use { sess ->\n"
+                   "    check(sess.stepAmev(mkVp(0L, 0L, 1L)).status == 0)\n"
+                   "    val wFirst0 = sess.wireTree!!.mainRoot!!.children[0].wireId\n"
+                   "    val wLast0 = sess.wireTree!!.mainRoot!!.children[2999].wireId\n"
+                   "    val wNat0 = sess.wireTree!!.mainRoot!!.children[3000].wireId\n"
+                   "    val wList0 = sess.wireTree!!.mainRoot!!.children[3001].wireId\n"
+                   "    val wRow0 = sess.wireTree!!.mainRoot!!.children[3001].rowChildren[0].wireId\n"
+                   "    val wTf0 = sess.wireTree!!.mainRoot!!.children[3002].wireId\n"
+                   "    revOrder = true; natKind = \"map_b\"; fid = 11L\n"
+                   "    check(sess.stepAmev(mkVp(sess.committedViewEpoch, sess.committedFrameSeq, 2L)).status == 0)\n"
+                   "    check(sess.wireTree!!.mainRoot!!.children[0].wireId == wLast0 && sess.wireTree!!.mainRoot!!.children[2999].wireId == wFirst0)\n"
+                   "    check(sess.wireTree!!.mainRoot!!.children[3000].wireId != wNat0 && sess.wireTree!!.mainRoot!!.children[3002].wireId != wTf0)\n"
+                   "    check(sess.wireTree!!.mainRoot!!.children[3001].wireId == wList0 && sess.wireTree!!.mainRoot!!.children[3001].rowChildren[0].wireId == wRow0)\n"
+                   "    val wNat1 = sess.wireTree!!.mainRoot!!.children[3000].wireId; lid = 8L\n"
+                   "    check(sess.stepAmev(mkVp(sess.committedViewEpoch, sess.committedFrameSeq, 3L)).status == 0)\n"
+                   "    check(sess.wireTree!!.mainRoot!!.children[3000].wireId == wNat1 && sess.wireTree!!.mainRoot!!.children[3001].wireId != wList0)\n"
+                   "  }\n}\n")))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" (cat d "/lw.jar") (cat d "/kt/LinMain.kt")) kt-paths) "kotlinc linear wire"))
+         (_ (run-ok (list java-bin "-jar" (cat d "/lw.jar")) "run kotlinc linear wire")))
+    0))
+
+;; Verify Kotlin noop and full StateHolder failed-boot lifecycle parity, profile-0 viewport dedup, and noop renderRow reentrancy.
+(def- check-kt-holder-lifecycle-parity ((work-dir str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat work-dir "/kt_life"))
+         (_ (run-ok (list "mkdir" "-p" (cat d "/noop") (cat d "/full")) "mkdir kt_life"))
+         (noop-src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                        "(def update ((s State) (ev Event)) (cons s nil))\n"
+                        "(def view ((s State)) (v-lazy-list 1 (default-style) 1 10 640 2 4 0 0 0))\n"
+                        "(def render-row ((s State) (lid i64) (ri i64)) (v-text 1 (default-style) \"r\"))\n"))
+         (full-src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                        "(def update ((s State) (ev Event)) (cons (make-state (+ (State-n s) 1)) nil))\n"
+                        "(def view ((s State)) (v-button 1 (default-style) \"b\" 1))\n"))
+         (n-fs (kt/kotlin-ok-files (kt/aot-compile-kotlin-src noop-src (nc/make-kotlinemitopts "NlApp" "com.parity.nl" t nil 2 63))))
+         (n-ui (find-kt-content n-fs "NlAppUi.kt"))
+         (n1 (str-find-idx n-ui "public data class NlAppEffectReceipt" 0))
+         (n2 (str-find-idx n-ui "public typealias NlAppNativeViewSlot" 0))
+         (n3 (str-find-idx n-ui "public class NlAppStateHolder(" 0))
+         (n4 (str-find-idx n-ui "public class NlAppViewModel" 0))
+         (_ (need (and (> n1 0) (> n2 n1) (> n3 n2) (> n4 n3)) "nl shim bounds"))
+         (n-non-ui (write-kt-except (cat d "/noop") n-fs "NlAppUi.kt"))
+         (_ (write-file (cat d "/noop/NlShim.kt")
+              (cat "package com.parity.nl\nimport java.util.concurrent.atomic.AtomicLong\n"
+                   "public interface MutableState<T> { var value: T }\n"
+                   "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+                   "public interface StateFlow<out T> { val value: T }\n"
+                   "public class MutableStateFlow<T>(override var value: T) : StateFlow<T> { fun asStateFlow(): StateFlow<T> = this }\n"
+                   (sub n-ui n1 n2) "\n" (sub n-ui n3 n4) "\n")))
+         (_ (write-file (cat d "/noop/NlMain.kt")
+              (cat "package com.parity.nl\nfun main() {\n"
+                   "  val b = NlAppKernel.callbacks()\n"
+                   "  val ok = NlAppStateHolder(cb = b, profile = 2)\n"
+                   "  val amst = ok.snapshot.value.stateAmst\n"
+                   "  var fail = true; var retNil = false\n"
+                   "  val fcb = NlAppRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                   "    { c, s -> if (fail) throw NlAppRuntime.AlienTrap(NlAppRuntime.AmStatus.ERR_INVALID) else if (retNil) NlAppRuntime.AlienVal.NilVal else b.entryView(c, s) }, null, b.entryRenderRow)\n"
+                   "  val h1 = NlAppStateHolder(cb = fcb, profile = 2)\n"
+                   "  fail = false\n"
+                   "  check(h1.migrateFromSnapshot(amst) == NlAppRuntime.AmStatus.ERR_INVALID && h1.snapshot.value.viewEpoch == 0L && h1.snapshot.value.revision == 0L)\n"
+                   "  check(h1.resetStore() == 0 && h1.snapshot.value.viewEpoch == 1L && h1.snapshot.value.mountEpoch == 1L)\n"
+                   "  check(h1.resetStore() == 0 && h1.snapshot.value.viewEpoch == 2L && h1.snapshot.value.mountEpoch == 2L)\n"
+                   "  fail = true\n"
+                   "  val h2 = NlAppStateHolder(cb = fcb, profile = 2)\n"
+                   "  fail = false; h2.updateViewport(0f, 0f, 2f)\n"
+                   "  check(h2.snapshot.value.revision == 1L && h2.snapshot.value.viewEpoch == 1L)\n"
+                   "  fail = true; retNil = true\n"
+                   "  val h3 = NlAppStateHolder(cb = fcb, profile = 2)\n"
+                   "  fail = false; h3.updateViewport(390f, 844f, 2f)\n"
+                   "  check(h3.snapshot.value.revision == 1L && h3.snapshot.value.uiRevision == 0L && h3.snapshot.value.viewEpoch == 1L)\n"
+                   "  val h0 = NlAppStateHolder(cb = b, profile = 0)\n"
+                   "  h0.updateViewport(400f, 800f, 2f, 10f, 10f, 12f, 8f, 200f)\n"
+                   "  val p0r1 = h0.snapshot.value.revision\n"
+                   "  h0.updateViewport(400f, 800f, 2f, 10f, 10f, 12f, 8f, 200f)\n"
+                   "  check(h0.snapshot.value.revision == p0r1)\n"
+                   "  val fRev = h0.javaClass.getDeclaredField(\"revision\").apply { isAccessible = true }\n"
+                   "  fRev.set(h0, Long.MAX_VALUE)\n"
+                   "  check(h0.resetStore() == NlAppRuntime.AmStatus.ERR_EPOCH_EXHAUSTED)\n"
+                   "  fail = true\n"
+                   "  val hLim = NlAppStateHolder(cb = fcb, profile = 2)\n"
+                   "  val fNve = hLim.javaClass.getDeclaredField(\"nextViewEpoch\").apply { isAccessible = true }\n"
+                   "  fNve.set(hLim, NlAppRuntime.ROLLOVER_LIMIT)\n"
+                   "  fail = false; hLim.updateViewport(400f, 800f, 2f)\n"
+                   "  check(hLim.snapshot.value.revision == 0L)\n"
+                   "  var h5Ref: NlAppStateHolder? = null; var reentRes = 0; var reentMig = 0; var enqRan = false; var nestedBusy = 0\n"
+                   "  var mode = 0\n"
+                   "  val rcb = NlAppRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate, b.entryView, null,\n"
+                   "    { c, s, lid, ri ->\n"
+                   "      if (mode == 1) { reentRes = h5Ref!!.resetStore(); reentMig = h5Ref!!.migrateFromSnapshot(amst) }\n"
+                   "      else if (mode == 2) { mode = 0; h5Ref!!.enqueueMigration(amst) { _ -> enqRan = true; h5Ref!!.renderRow(1L, 0L, h5Ref!!.snapshot.value.revision); nestedBusy = h5Ref!!.resetStore() } }\n"
+                   "      b.entryRenderRow!!(c, s, lid, ri)\n"
+                   "    })\n"
+                   "  val h5 = NlAppStateHolder(cb = rcb, profile = 2); h5Ref = h5\n"
+                   "  mode = 1\n"
+                   "  val r1 = h5.renderRow(1L, 0L, h5.snapshot.value.revision)\n"
+                   "  check(reentRes == NlAppRuntime.AmStatus.ERR_BUSY && reentMig == NlAppRuntime.AmStatus.ERR_BUSY && r1.first == 0)\n"
+                   "  mode = 2\n"
+                   "  val r2 = h5.renderRow(1L, 0L, h5.snapshot.value.revision)\n"
+                   "  check(enqRan && r2.first == NlAppRuntime.AmStatus.ERR_INVALID && r2.second == null && nestedBusy == NlAppRuntime.AmStatus.ERR_BUSY)\n"
+                   "}\n")))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" (cat d "/nl.jar") (cat d "/noop/NlShim.kt") (cat d "/noop/NlMain.kt")) n-non-ui) "kotlinc noop holder lifecycle"))
+         (_ (run-ok (list java-bin "-jar" (cat d "/nl.jar")) "run kotlinc noop holder lifecycle"))
+         ;; Full StateHolder parity check
+         (f-fs (kt/kotlin-ok-files (kt/aot-compile-kotlin-src full-src (nc/make-kotlinemitopts "FlApp" "com.parity.fl" t nil 2 63))))
+         (f-ui (find-kt-content f-fs "FlAppUi.kt"))
+         (f1 (str-find-idx f-ui "public data class FlAppEffectReceipt" 0))
+         (f2 (str-find-idx f-ui "public typealias FlAppNativeViewSlot" 0))
+         (f3 (str-find-idx f-ui "public class FlAppStateHolder(" 0))
+         (f4 (str-find-idx f-ui "public class FlAppViewModel" 0))
+         (_ (need (and (> f1 0) (> f2 f1) (> f3 f2) (> f4 f3)) "fl shim bounds"))
+         (f-non-ui (write-kt-except (cat d "/full") f-fs "FlAppUi.kt"))
+         (_ (write-file (cat d "/full/FlShim.kt")
+              (cat "package com.parity.fl\nimport java.util.concurrent.atomic.AtomicLong\n"
+                   "public interface StateFlow<out T> { val value: T }\n"
+                   "public class MutableStateFlow<T>(override var value: T) : StateFlow<T> { fun asStateFlow(): StateFlow<T> = this }\n"
+                   (sub f-ui f1 f2) "\n" (sub f-ui f3 f4) "\n")))
+         (_ (write-file (cat d "/full/FlMain.kt")
+              (cat "package com.parity.fl\nfun main() {\n"
+                   "  val b = FlAppKernel.callbacks()\n"
+                   "  val amst = FlAppStateHolder(cb = b, profile = 2).use { it.snapshot.value.stateAmst }\n"
+                   "  var fail = true; var retNil = false\n"
+                   "  val fcb = FlAppRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                   "    { c, s -> if (fail) throw FlAppRuntime.AlienTrap(FlAppRuntime.AmStatus.ERR_INVALID) else if (retNil) FlAppRuntime.AlienVal.NilVal else b.entryView(c, s) }, null, null)\n"
+                   "  FlAppStateHolder(cb = fcb, profile = 2).use { h1 ->\n"
+                   "    fail = false\n"
+                   "    check(h1.migrateFromSnapshot(amst) == FlAppRuntime.AmStatus.ERR_INVALID && h1.snapshot.value.viewEpoch == 0L)\n"
+                   "    check(h1.resetStore() == 0 && h1.snapshot.value.viewEpoch == 1L && h1.snapshot.value.mountEpoch == 1L)\n"
+                   "    check(h1.resetStore() == 0 && h1.snapshot.value.viewEpoch == 2L && h1.snapshot.value.mountEpoch == 2L)\n"
+                   "  }\n"
+                   "  fail = true\n"
+                   "  FlAppStateHolder(cb = fcb, profile = 2).use { h2 ->\n"
+                   "    fail = false; h2.updateViewport(0f, 0f, 2f)\n"
+                   "    check(h2.snapshot.value.revision == 1L && h2.snapshot.value.viewEpoch == 1L)\n"
+                   "  }\n"
+                   "  fail = true; retNil = true\n"
+                   "  FlAppStateHolder(cb = fcb, profile = 2).use { h3 ->\n"
+                   "    fail = false; h3.updateViewport(390f, 844f, 2f)\n"
+                   "    check(h3.snapshot.value.revision == 1L && h3.snapshot.value.uiRevision == 0L && h3.snapshot.value.viewEpoch == 1L)\n"
+                   "  }\n"
+                   "  FlAppStateHolder(cb = b, profile = 0).use { h0 ->\n"
+                   "    h0.updateViewport(400f, 800f, 2f, 10f, 10f, 12f, 8f, 200f)\n"
+                   "    val p0r1 = h0.snapshot.value.revision\n"
+                   "    h0.updateViewport(400f, 800f, 2f, 10f, 10f, 12f, 8f, 200f)\n"
+                   "    check(h0.snapshot.value.revision == p0r1)\n"
+                   "    val fRev = h0.javaClass.getDeclaredField(\"revision\").apply { isAccessible = true }\n"
+                   "    fRev.set(h0, Long.MAX_VALUE)\n"
+                   "    check(h0.resetStore() == FlAppRuntime.AmStatus.ERR_EPOCH_EXHAUSTED)\n"
+                   "  }\n"
+                   "  fail = true\n"
+                   "  FlAppStateHolder(cb = fcb, profile = 2).use { hLim ->\n"
+                   "    val fNve = hLim.javaClass.getDeclaredField(\"nextViewEpoch\").apply { isAccessible = true }\n"
+                   "    fNve.set(hLim, FlAppRuntime.ROLLOVER_LIMIT)\n"
+                   "    fail = false; hLim.updateViewport(400f, 800f, 2f)\n"
+                   "    check(hLim.snapshot.value.revision == 0L)\n"
+                   "  }\n}\n")))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" (cat d "/fl.jar") (cat d "/full/FlShim.kt") (cat d "/full/FlMain.kt")) f-non-ui) "kotlinc full holder lifecycle"))
+         (_ (run-ok (list java-bin "-jar" (cat d "/fl.jar")) "run kotlinc full holder lifecycle")))
+    0))
+
+;; Verify Swift noop and full Store profile-0 updateViewport deduplication with nonzero safeLeft/safeRight/kbBot.
+(def- check-sw-profile0-vp-dedup ((work-dir str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat work-dir "/sw_vp0"))
+         (_ (run-ok (list "mkdir" "-p" d) "mkdir sw_vp0"))
+         (obs-shim (cat "public enum Observation {\n  public protocol Observable {}\n"
+                        "  public struct ObservationRegistrar {\n    public init() {}\n"
+                        "    public func access<S, M>(_ s: S, keyPath: KeyPath<S, M>) {}\n"
+                        "    public func withMutation<S, M, T>(of s: S, keyPath: KeyPath<S, M>, _ body: () throws -> T) rethrows -> T { try body() }\n  }\n}\n"))
+         (noop-src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                        "(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"hi\"))\n"))
+         (full-src (cat "(struct State (n i64))\n(def init () (make-state 0))\n"
+                        "(def update ((s State) (ev Event)) (cons (make-state (+ (State-n s) 1)) nil))\n"
+                        "(def view ((s State)) (v-button 1 (default-style) \"b\" 1))\n"))
+         (ns (sw/swift-ok-src (sw/aot-compile-swift-src noop-src (nc/make-swiftemitopts "SwVpN" t nil 0 63))))
+         (na (str-find-idx ns "\n#if canImport(SwiftUI)" 0))
+         (nb (str-find-idx ns "public struct SwVpNEffectReceipt" 0))
+         (nc1 (str-find-idx ns "public struct SwVpNRootView<" 0))
+         (_ (need (and (> na 0) (> nb na) (> nc1 nb)) "sw vpn bounds"))
+         (_ (write-file (cat d "/vpn.swift")
+              (cat "import Foundation\n" (sub ns 0 na) "\n" obs-shim (sub ns nb nc1) "\n"
+                   "@main struct VpnDrv {\n  @MainActor static func main() {\n"
+                   "    let st = SwVpNStore()\n"
+                   "    st.updateViewport(widthPt: 400, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10)\n"
+                   "    let r0 = st.snapshot.revision\n"
+                   "    st.updateViewport(widthPt: 400, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10, safeLeft: 12, safeRight: 8, kbBot: 200)\n"
+                   "    let r1 = st.snapshot.revision\n"
+                   "    precondition(r1 == r0 + 1)\n"
+                   "    st.updateViewport(widthPt: 400, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10, safeLeft: 12, safeRight: 8, kbBot: 200)\n"
+                   "    precondition(st.snapshot.revision == r1)\n"
+                   "    st.updateViewport(widthPt: 420, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10, safeLeft: 12, safeRight: 8, kbBot: 200)\n"
+                   "    precondition(st.snapshot.revision == r1 + 1)\n  }\n}\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/vpn.swift") "-o" (cat d "/vpn")) "swiftc noop profile-0 vp dedup"))
+         (_ (run-ok (list (cat d "/vpn")) "run swiftc noop profile-0 vp dedup"))
+         (fs (sw/swift-ok-src (sw/aot-compile-swift-src full-src (nc/make-swiftemitopts "SwVpF" t nil 0 63))))
+         (fa (str-find-idx fs "\n#if canImport(SwiftUI)" 0))
+         (fb (str-find-idx fs "public struct SwVpFEffectReceipt" 0))
+         (fc (str-find-idx fs "fileprivate struct SwVpFScrollOffsetKey" 0))
+         (_ (need (and (> fa 0) (> fb fa) (> fc fb)) "sw vpf bounds"))
+         (_ (write-file (cat d "/vpf.swift")
+              (cat "import Foundation\n" (sub fs 0 fa) "\n" obs-shim (sub fs fb fc) "\n"
+                   "@main struct VpfDrv {\n  @MainActor static func main() {\n"
+                   "    let st = SwVpFStore()\n"
+                   "    st.updateViewport(widthPt: 400, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10)\n"
+                   "    let r0 = st.snapshot.revision\n"
+                   "    st.updateViewport(widthPt: 400, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10, safeLeft: 12, safeRight: 8, kbBot: 200)\n"
+                   "    let r1 = st.snapshot.revision\n"
+                   "    precondition(r1 == r0 + 1)\n"
+                   "    st.updateViewport(widthPt: 400, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10, safeLeft: 12, safeRight: 8, kbBot: 200)\n"
+                   "    precondition(st.snapshot.revision == r1)\n"
+                   "    st.updateViewport(widthPt: 420, heightPt: 800, scale: 2, safeTop: 10, safeBot: 10, safeLeft: 12, safeRight: 8, kbBot: 200)\n"
+                   "    precondition(st.snapshot.revision == r1 + 1)\n  }\n}\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/vpf.swift") "-o" (cat d "/vpf")) "swiftc full profile-0 vp dedup"))
+         (_ (run-ok (list (cat d "/vpf")) "run swiftc full profile-0 vp dedup")))
     0))
 
 ;; Main entrypoint: expects optional scratch directory argument.

@@ -370,15 +370,17 @@ public fun " app-name "AppEntry() {
       val stQ4 = roundQ4(safeTopDp, 0, 536870911); val sbQ4 = roundQ4(safeBotDp, 0, 536870911)
       val slQ4 = roundQ4(safeLeftDp, 0, 536870911); val srQ4 = roundQ4(safeRightDp, 0, 536870911)
       val kbQ4 = roundQ4(kbBotDp, 0, 536870911)
-      if (wQ4 == vpW && hQ4 == vpH && scQ4 == vpScale && stQ4 == vpTop && sbQ4 == vpBot &&
+      if (hasCommittedTree && wQ4 == vpW && hQ4 == vpH && scQ4 == vpScale && stQ4 == vpTop && sbQ4 == vpBot &&
         slQ4 == vpLeft && srQ4 == vpRight && kbQ4 == vpKb) return@enqueueDrain
+      val firstMount = !hasCommittedTree
+      if (firstMount && nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT) return@enqueueDrain
       val hasNz = (profile != 0 && (slQ4 != 0 || srQ4 != 0 || kbQ4 != 0))
       try {
         val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         if (profile != 0) { ctx.chargeFuel(1L); ctx.chargeWork(10L + committedStateWork) }
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, committedState), false, hasNz))
         val mountsChanged = syncMountState(vt, false)
-        hasCommittedTree = true; if (committedViewEpoch == 0L) committedViewEpoch = 1L
+        hasCommittedTree = true; if (firstMount) { committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L }
         revision += 1L; if (mountsChanged) uiRevision += 1L
         vpW = wQ4; vpH = hQ4; vpScale = scQ4; vpTop = stQ4; vpBot = sbQ4
         vpLeft = slQ4; vpRight = srQ4; vpKb = kbQ4
@@ -459,7 +461,7 @@ public fun " app-name "AppEntry() {
           val viewCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
           viewCtx.chargeFuel(1L); viewCtx.chargeWork(10L + stWork)
           val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(viewCtx, cb.entryView(viewCtx, st), false, false))
-          committedViewEpoch = 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
+          committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
           vpW = 6240; vpH = 13504; vpScale = 32; vpTop = 944; vpBot = 544; vpLeft = 0; vpRight = 0; vpKb = 0
           liveListTotals = HashMap(); scanListTotals(vt.mainRoot); syncMountState(vt, true)
           " app-name "RevisionSnapshot(storeInstanceId, 1L, 1L, 1L, 1L, 0L, 1L, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null)
@@ -470,7 +472,7 @@ public fun " app-name "AppEntry() {
       } else {
         val viewCtx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(viewCtx, cb.entryView(viewCtx, st), false, false))
-        committedViewEpoch = 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
+        committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L; revision = 1L; uiRevision = 1L; hasCommittedTree = true
         liveListTotals = HashMap(); scanListTotals(vt.mainRoot); syncMountState(vt, true)
         " app-name "RevisionSnapshot(storeInstanceId, 1L, 1L, 1L, 1L, 0L, 1L, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null)
       }
@@ -483,6 +485,7 @@ public fun " app-name "AppEntry() {
     if (committedCodeEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || revision == Long.MAX_VALUE) {
       return " app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED
     }
+    if (!hasCommittedTree) return " app-name "Runtime.AmStatus.ERR_INVALID
     return try {
       val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
       val hdr = " app-name "Runtime.amstHeader(amstBytes)
@@ -504,7 +507,7 @@ public fun " app-name "AppEntry() {
 
   private fun applyResetNow(): Int {
     if (fatalInitError != 0) return fatalInitError
-    if (nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT) return " app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED
+    if (nextViewEpoch >= " app-name "Runtime.ROLLOVER_LIMIT || revision == Long.MAX_VALUE) return " app-name "Runtime.AmStatus.ERR_EPOCH_EXHAUSTED
     return try {
       val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
       val st = cb.entryInit(ctx)
@@ -512,9 +515,10 @@ public fun " app-name "AppEntry() {
       " app-name "Runtime.amStateConforms(ctx, st, frozenSchemaDesc)
       val stWork = w0 - ctx.work
       val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, cb.entryView(ctx, st), false, (vpLeft != 0 || vpRight != 0 || vpKb != 0)))
+      val wasMounted = hasCommittedTree
       committedState = st; committedStateWork = stWork; hasCommittedTree = true
       committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L
-      revision += 1L; uiRevision += 1L; mountEpoch += 1L
+      revision += 1L; uiRevision += 1L; if (wasMounted) mountEpoch += 1L
       liveListTotals = HashMap(); scanListTotals(vt.mainRoot); syncMountState(vt, true)
       publishSnap(" app-name "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
         committedViewEpoch, committedCodeEpoch, 0L, uiRevision, vt, st, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null))
@@ -551,13 +555,23 @@ public fun " app-name "AppEntry() {
     val rfn = cb.entryRenderRow ?: return Pair(" app-name "Runtime.AmStatus.ERR_NO_ROW_RENDERER, null)
     val tot = liveListTotals[listId]
     if (!hasCommittedTree || tot == null || rowIndex < 0L || rowIndex >= tot) return Pair(" app-name "Runtime.AmStatus.ERR_INVALID, null)
-    return try {
+    val startMount = mountEpoch
+    val wasDraining = draining
+    draining = true
+    val res = try {
       val ctx = " app-name "Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
       val rv = rfn(ctx, committedState, " app-name "Runtime.AlienVal.IntVal(listId), " app-name "Runtime.AlienVal.IntVal(rowIndex))
       if (rv !is " app-name "Runtime.AlienVal.VNodeVal) throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.ERR_INVALID)
       val vt = validateSupportedViewTree(" app-name "Runtime.validateViewTree(ctx, rv, true, false))
       Pair(" app-name "Runtime.AmStatus.OK, vt.mainRoot)
     } catch (t: " app-name "Runtime.AlienTrap) { Pair(t.code, null) }
+    finally { draining = wasDraining }
+    if (!wasDraining && fifoQueue.isNotEmpty()) enqueueDrain {}
+    val curTot = liveListTotals[listId]
+    if (!hasCommittedTree || mountEpoch != startMount || curTot == null || rowIndex < 0L || rowIndex >= curTot) {
+      return Pair(" app-name "Runtime.AmStatus.ERR_INVALID, null)
+    }
+    return res
   }
 
   public override fun close() {}
@@ -672,7 +686,7 @@ public typealias " app-name "NativeViewSlot =
   private var mountEpoch: Long = 1L
   private var committedViewEpoch: Long = 0L
   private var committedCodeEpoch: Long = 1L
-  private var nextViewEpoch: Long = 2L
+  private var nextViewEpoch: Long = 1L
   private var vpW: Int = 0
   private var vpH: Int = 0
   private var vpScale: Int = 32
