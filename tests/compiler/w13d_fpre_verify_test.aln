@@ -689,6 +689,613 @@
        (verify-example-both comp irv wd xstr-src "xstr_codeva")
        (neg-forged-xstr irv wd (cat wd "/xstr_codeva_o2.elf") (cat wd "/xstr_codeva_o2.dump")))))
 
+;; Executable fixture combining static closures, lifted captured lambda, dense case jump table,
+;; AVX2 media leaf (`rt_r4_byte_op_hw`), and AVX-512 SIMD batch leaf (`rt_simd_batch_hw`).
+(def- fixture-img-forgery () -> str
+  (cat "(def add1 ((x i64)) -> i64 (fx+ x 1))\n"
+       "(def mul2 ((x i64) (y i64)) -> i64 (fx* x y))\n"
+       "(def ap1 (f x) (funcall f x))\n"
+       "(def sel ((n i64)) -> i64 (case n (0 10) (1 21) (2 32) (3 43) (4 54) (5 65) (6 76) (7 87) (8 98) (9 19) (t 0)))\n"
+       "(def lam-test ((k i64)) -> i64 (let ((f (lambda (x) (fx+ x k)))) (funcall f 10)))\n"
+       "(def run-all ()\n"
+       "  (let* ((u (u8-vec-make 64 1)) (u2 (u8-vec-make 64 2)) (dst (u8-vec-make 64 0))\n"
+       "         (i32v (i32-vec-make 64 0)))\n"
+       "    (list (ap1 add1 5) (mul2 3 4) (sel 3) (lam-test 7)\n"
+       "          (u8-vec-ref (u8-vec-byte-op 0 dst 0 u 0 u2 0 64) 0)\n"
+       "          (i32-vec-ref (i32-vec-simd-batch 0 i32v i32v i32v 64) 0))))\n"
+       "(print (len (run-all)))\n"))
+
+;; Executable fixture combining static closure + AVX-512 media leaves (`rt_r4_macc_u8_hw`, `rt_r4_nv12_hw`).
+(def- fixture-img-forgery-media () -> str
+  (cat "(def add1 ((x i64)) -> i64 (fx+ x 1))\n"
+       "(def ap1 (f x) (funcall f x))\n"
+       "(def run-m ()\n"
+       "  (let* ((u (u8-vec-make 256 1)) (u2 (u8-vec-make 256 2)) (dst (u8-vec-make 256 0))\n"
+       "         (offs (i64-vec-from-list '(0 1 2 0)))\n"
+       "         (spec (i64-vec-from-list '(3 16 77 150 29 0 3 3 3 1 128 8))))\n"
+       "    (list (ap1 add1 5)\n"
+       "          (u8-vec-ref (u8-vec-macc-u8 dst 0 u u u u offs spec) 0)\n"
+       "          (u8-vec-ref (u8-vec-png-unfilter-row 10 13 dst 0 u 0 u2 0 (fxor 16 (fxor (fxshl 4 16) (fxshl 2 19)))) 0))))\n"
+       "(print (len (run-m)))\n"))
+
+;; Find first `data-objs` entry whose name begins with `pfx`.
+(def- find-dobj-pfx ((xs list) (pfx str)) -> list
+  (cond
+    ((null xs) nil)
+    ((fx= (string-find (nth 0 (car xs)) pfx 0) 0) (car xs))
+    (t (find-dobj-pfx (cdr xs) pfx))))
+
+;; Find item `(kind name ...)` whose `[start, end)` contains `va`, or nil.
+(def- find-item-va ((xs list) (va i64)) -> list
+  (cond
+    ((null xs) nil)
+    ((and (fx>= va (nth 3 (car xs))) (fx< va (nth 4 (car xs)))) (car xs))
+    (t (find-item-va (cdr xs) va))))
+
+;; Locate unique instruction byte sequence `pat` inside item `it`'s ELF bytes and return its VA, or -1.
+(def- find-insn-va ((elf str) (it list) (pat str)) -> i64
+  (let* ((st (nth 3 it)) (en (nth 4 it))
+         (chunk (sub elf (fx- st 4194304) (fx- en 4194304)))
+         (off (string-find chunk pat 0)))
+    (if (fx< off 0) -1 (fx+ st off))))
+
+;; Remove any existing entry at data VA `dva` from sorted `drefs`.
+(def- drefs-drop ((xs list) (dva i64) (acc list)) -> list
+  (if (null xs)
+    (reverse acc)
+    (drefs-drop (cdr xs) dva (if (fx= (nth 0 (car xs)) dva) acc (cons (car xs) acc)))))
+
+;; Insert `(dva nm tva)` in ascending `dva` order into `drefs`.
+(def- drefs-ins ((xs list) (dva i64) (nm str) (tva i64) (acc list)) -> list
+  (cond
+    ((null xs) (reverse (cons (list dva nm tva) acc)))
+    ((fx< dva (nth 0 (car xs))) (append (reverse (cons (list dva nm tva) acc)) xs))
+    (t (drefs-ins (cdr xs) dva nm tva (cons (car xs) acc)))))
+
+;; Update `drefs` after patching data word `dva` to `new-val`.
+(def- drefs-update ((drefs list) (items list) (dva i64) (new-val i64)) -> list
+  (let* ((d0 (drefs-drop drefs dva nil))
+         (it (find-item-va items new-val)))
+    (if (null it) d0 (drefs-ins d0 dva (nth 1 it) new-val nil))))
+
+;; Format a `(drefs ...)` clause matching the compiler's exact dump format.
+(def- fmt-drefs ((xs list) (acc list)) -> str
+  (if (null xs)
+    (cat "(drefs" (string-join (reverse acc) "") ")")
+    (let ((e (car xs)))
+      (fmt-drefs (cdr xs) (cons (cat " (" (str (nth 0 e)) " \"" (nth 1 e) "\" " (str (nth 2 e)) ")") acc)))))
+
+;; Replace the `(drefs...)` line in `dump` with `new-drefs`.
+(def- replace-drefs ((dump str) (new-drefs str)) -> str
+  (let* ((p0 (string-find dump "  (drefs" 0))
+         (nl (if (fx< p0 0) -1 (string-find dump "\n" p0))))
+    (if (fx< nl 0) dump (cat (sub dump 0 p0) "  " new-drefs (sub dump nl (len dump))))))
+
+;; Patch 8-byte data word at `dva` to `new-val`, sync `(drefs ...)`, and assert `--image` rejects with `want`.
+(def- patch-dword-neg ((irv str) (wd str) (elf str) (dump str) (items list) (drefs list)
+                       (data-off i64) (dv i64) (dva i64) (new-val i64) (label str) (want str)) -> i64 (!fs !io !exec)
+  (let* ((foff (fx+ data-off (fx- dva dv)))
+         (elf2 (patch elf foff (bytes-u64 new-val)))
+         (dump2 (replace-drefs dump (fmt-drefs (drefs-update drefs items dva new-val) nil)))
+         (ep (cat wd "/forg.elf")) (dp (cat wd "/forg.dump")))
+    (write-file ep elf2)
+    (write-file dp dump2)
+    (rejects irv (list "--air-file" dp "--image" ep) label want)))
+
+;; Patch a list of `(dva new-val)` 8-byte data words, sync `(drefs ...)`, and assert `--image` rejects with `want`.
+(def- patch-dwords-loop ((elf str) (drefs list) (items list) (data-off i64) (dv i64) (ps list)) -> (pair str list)
+  (if (null ps)
+    (cons elf drefs)
+    (let* ((p (car ps)) (dva (car p)) (v (cdr p))
+           (elf2 (patch elf (fx+ data-off (fx- dva dv)) (bytes-u64 v)))
+           (dr2 (drefs-update drefs items dva v)))
+      (patch-dwords-loop elf2 dr2 items data-off dv (cdr ps)))))
+
+;; Run static closure-record (`xclo_*`, `xclo_lam_*`) and `rt_simd_batch_hw`/`rt_r4_byte_op_hw` mid-routine forgeries.
+(def- neg-matrix-forgery-clo ((irv str) (wd str) (exe str) (elf str) (dump str) (rtv list) (data-off i64) (dv i64)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs)) (drefs (rtv-clause rtv 'drefs))
+         (xclo1 (find-dobj dobjs "xclo_1")) (xclo1-va (nth 1 xclo1))
+         (xclolam (find-dobj-pfx dobjs "xclo_lam_")) (xclolam-va (nth 1 xclolam))
+         (xfn1 (find-item items "xfn_1")) (xfn2 (find-item items "xfn_2"))
+         (xfnlam (find-item items "xfn_lam_0"))
+         (gc-va (nth 3 (find-item items "rt_gc_run")))
+         (cons-va (nth 3 (find-item items "rt_b_cons")))
+         (xfn1-mid (find-insn-va elf xfn1 (mk-bytes '(72 141 71 8) nil)))
+         (simd-mid (find-insn-va elf (find-item items "rt_simd_batch_hw") (mk-bytes '(98 97 126 72 111 12 36) nil)))
+         (byteop-mid (find-insn-va elf (find-item items "rt_r4_byte_op_hw") (mk-bytes '(196 225 249 110 216) nil)))
+         (c1-pat (cat "(\"xclo_1\" " (str xclo1-va) " 40)"))
+         (xclo2 (find-dobj dobjs "xclo_2")) (xclo2-va (nth 1 xclo2))
+         (xclo3 (find-dobj dobjs "xclo_3")) (xclo3-va (nth 1 xclo3))
+         (c2-pat (cat "(\"xclo_2\" " (str xclo2-va) " 40)"))
+         (c23-pat (cat "(\"xclo_2\" " (str xclo2-va) " 40) (\"xclo_3\" " (str xclo3-va) " 40)")))
+    (+ (check (and (fx> xfn1-mid 0) (fx> simd-mid 0) (fx> byteop-mid 0))
+         "locate mid-function and simd/byteop HW leaf interior instruction VAs"
+         (str (list xfn1-mid simd-mid byteop-mid)))
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) gc-va
+         "forgery 1A: xclo_1 redirected to rt_gc_run" "does not target entry of xfn_1")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) cons-va
+         "forgery 1B: xclo_1 redirected to rt_b_cons" "does not target entry of xfn_1")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) (nth 3 xfn2)
+         "forgery 1C: xclo_1 redirected to wrong user fn xfn_2" "does not target entry of xfn_1")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) xfn1-mid
+         "forgery 1D: xclo_1 redirected to mid-function of xfn_1" "does not target entry of xfn_1")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) (nth 3 xfnlam)
+         "forgery 1E: xclo_1 redirected to env-reading lambda xfn_lam_0" "does not target entry of xfn_1")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 16) 99
+         "forgery 1F: xclo_1 forged arity 99" "arity disagrees with AIR-L signature")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv xclo1-va 0
+         "forgery 1G: xclo_1 forged header word" "forged header, nenv, or self word")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 24) 1
+         "forgery 1H: xclo_1 forged nonzero nenv" "forged header, nenv, or self word")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 32) 0
+         "forgery 1I: xclo_1 forged self word" "forged header, nenv, or self word")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclolam-va 8) gc-va
+         "forgery 1J: xclo_lam redirected to rt_gc_run" "does not target entry of xfn_lam_0")
+       (patch-dump-neg irv wd exe (replace-first dump c1-pat (cat "(\"xclo_1\" " (str xclo1-va) " 32)"))
+         "forgery 1K: xclo_1 resized to 32B in data-objs" "invalid size, alignment, or bounds")
+       (patch-dump-neg irv wd exe (replace-first dump c2-pat (cat "(\"xclo_999\" " (str xclo2-va) " 40)"))
+         "forgery 1L: bogus xclo_999 without user item" "has no matching user function item")
+       (patch-dump-neg irv wd exe (replace-first dump c23-pat (cat "(\"xclo_2\" " (str (fx+ xclo2-va 1)) " 40)"))
+         "forgery 1M: unaligned xclo_2 in data-objs" "invalid size, alignment, or bounds")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) simd-mid
+         "forgery 2A: mid-routine entry into rt_simd_batch_hw EVEX" "unguarded AVX-512 EVEX instruction")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ xclo1-va 8) byteop-mid
+         "forgery 2B: mid-routine entry into rt_r4_byte_op_hw AVX2" "rule (a) violation"))))
+
+;; Build `fixture-img-forgery-media` and run `rt_r4_macc_u8_hw`/`rt_r4_nv12_hw` mid-routine EVEX forgeries.
+(def- neg-matrix-forgery-media ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/img_forg_m.aln")) (exe (cat wd "/img_forg_m.elf")) (dump (cat wd "/img_forg_m.dump"))
+         (_ (write-file src (fixture-img-forgery-media)))
+         (b (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" exe "--arg" dump "--args" "(t)") "")))
+    (if (not (fx= (at b 0) 0))
+      (check nil "build img_forg_m fixture" (at b 2))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" exe) ""))
+             (r (sh/exec-cmd (list exe) "")) (p (try-parse-lisp (at r 1)))
+             (elf (read-file exe)) (dump-s (read-file dump))
+             (parsed (car (parse-lisp dump-s))) (rtv (cdr (nth 5 parsed)))
+             (items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs)) (drefs (rtv-clause rtv 'drefs))
+             (data-off (bytes-u32-at elf 128)) (dv (fx+ 4194304 data-off))
+             (xclo1-va (nth 1 (find-dobj dobjs "xclo_1")))
+             (macc-mid (find-insn-va elf (find-item items "rt_r4_macc_u8_hw") (mk-bytes '(98 82 125 72 88 255) nil)))
+             (nv12-mid (find-insn-va elf (find-item items "rt_r4_nv12_hw") (mk-bytes '(98 82 125 72 88 192) nil))))
+        (+ (check (and (fx= (at r 0) 0) (eq (at p 0) 'ok) (equal (at p 1) '(3)))
+             "img_forg_m fixture executes correctly" (cat (at r 1) (at r 2)))
+           (check (and (fx> macc-mid 0) (fx> nv12-mid 0))
+             "locate macc/nv12 EVEX interior instruction VAs" (str (list macc-mid nv12-mid)))
+           (accepts irv (list "--air-file" dump "--image" exe) "img_forg_m valid baseline passes --image")
+           (patch-dword-neg irv wd elf dump-s items drefs data-off dv (fx+ xclo1-va 8) macc-mid
+             "forgery 2C: mid-routine entry into rt_r4_macc_u8_hw EVEX" "rt_r4_macc_u8_hw@")
+           (patch-dword-neg irv wd elf dump-s items drefs data-off dv (fx+ xclo1-va 8) nv12-mid
+             "forgery 2D: mid-routine entry into rt_r4_nv12_hw EVEX" "rt_r4_nv12_hw@"))))))
+
+;; Locate the byte offset of the `BTBL2` sentinel (`1112817987`) inside `xa_exports_table` starting at `pos`.
+(def- find-btbl2-off ((elf str) (foff i64) (pos i64) (sz i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 24) sz) -1)
+    ((and (fx= (bytes-u64-at elf (fx+ foff pos)) 0)
+          (fx= (bytes-u64-at elf (fx+ foff (fx+ pos 8))) 1112817987)
+          (fx= (bytes-u64-at elf (fx+ foff (fx+ pos 16))) 0))
+     (fx+ pos 24))
+    (t (find-btbl2-off elf foff (fx+ pos 24) sz))))
+
+;; Run jump-table (`xjtbl_*`), `xa_exports_table` (Phase 1 + `BTBL2`), and unaccounted user-data code-pointer forgeries.
+(def- neg-matrix-forgery-jtbl-exp ((irv str) (wd str) (exe str) (elf str) (dump str) (rtv list) (data-off i64) (dv i64)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs)) (drefs (rtv-clause rtv 'drefs))
+         (jtbl (find-dobj-pfx dobjs "xjtbl_")) (jnm (nth 0 jtbl)) (jva (nth 1 jtbl)) (jsz (nth 2 jtbl))
+         (expt (find-dobj dobjs "xa_exports_table")) (eva (nth 1 expt)) (esz (nth 2 expt))
+         (efoff (fx+ data-off (fx- eva dv)))
+         (bt-off (find-btbl2-off elf efoff 0 esz))
+         (bt-va (fx+ eva bt-off))
+         (bt-end-va (fx+ eva (fx- esz 16)))
+         (prof (find-dobj dobjs "xa_prof_table")) (pva (nth 1 prof))
+         (xclolam (find-dobj-pfx dobjs "xclo_lam_")) (xclolam-va (nth 1 xclolam))
+         (xfn1 (find-item items "xfn_1")) (top-it (find-item items "xfn___air_top_init"))
+         (xfn1-mid (find-insn-va elf xfn1 (mk-bytes '(72 141 71 8) nil)))
+         (gc-va (nth 3 (find-item items "rt_gc_run")))
+         (j-pat (cat "(\"" jnm "\" " (str jva) " " (str jsz) ")"))
+         (e-pat (cat "(\"xa_exports_table\" " (str eva) " " (str esz) ")"))
+         (p-pat (cat "(\"xa_prof_table\" " (str pva) " " (str (nth 2 prof)) ")"))
+         (m-etrail (patch-dwords-loop elf drefs items data-off dv (list (cons eva 0) (cons (fx+ eva 8) 0) (cons (fx+ eva 16) 0))))
+         (m-btrail (patch-dwords-loop elf drefs items data-off dv (list (cons bt-va 0) (cons (fx+ bt-va 8) 0))))
+         (m-btrunc (patch-dwords-loop elf drefs items data-off dv
+                     (list (cons bt-end-va (bytes-u64-at elf (fx+ efoff bt-off)))
+                           (cons (fx+ bt-end-va 8) (nth 3 xfn1)))))
+         (ep1 (cat wd "/forg_etrail.elf")) (dp1 (cat wd "/forg_etrail.dump"))
+         (ep2 (cat wd "/forg_btrail.elf")) (dp2 (cat wd "/forg_btrail.dump"))
+         (ep3 (cat wd "/forg_btrunc.elf")) (dp3 (cat wd "/forg_btrunc.dump")))
+    (write-file ep1 (car m-etrail))
+    (write-file dp1 (replace-drefs dump (fmt-drefs (cdr m-etrail) nil)))
+    (write-file ep2 (car m-btrail))
+    (write-file dp2 (replace-drefs dump (fmt-drefs (cdr m-btrail) nil)))
+    (write-file ep3 (car m-btrunc))
+    (write-file dp3 (replace-drefs dump (fmt-drefs (cdr m-btrunc) nil)))
+    (+ (check (fx> bt-off 0) "locate BTBL2 offset in xa_exports_table" (str bt-off))
+       (patch-dword-neg irv wd elf dump items drefs data-off dv jva gc-va
+         "forgery 3A: jump table slot redirected to rt_gc_run" "targets outside verified boundaries")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv jva (nth 3 top-it)
+         "forgery 3B: jump table slot redirected to later user fn" "targets outside verified boundaries")
+       (patch-dump-neg irv wd exe (replace-first dump j-pat (cat "(\"" jnm "\" " (str jva) " " (str (fx- jsz 8)) ")"))
+         "forgery 3C: jump table resized in data-objs" "missing or has invalid size/bounds")
+       (patch-dump-neg irv wd exe (replace-first dump p-pat (cat p-pat " (\"xjtbl_forged\" " (str (fx+ pva (nth 2 prof))) " 0)"))
+         "forgery 3D: undeclared xjtbl_forged in data-objs" "undeclared jump table in data-objs")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ eva 8) gc-va
+         "forgery 3E: xa_exports_table entry redirected to rt_gc_run" "does not target a verified top-level static closure")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ eva 8) xclolam-va
+         "forgery 3F: xa_exports_table entry redirected to xclo_lam" "does not target a verified top-level static closure")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ eva 16) 99
+         "forgery 3G: xa_exports_table forged arity 99" "entry arity disagrees with static closure record")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv eva 0
+         "forgery 3H: xa_exports_table name pointer outside user data" "name pointer outside user file-backed data")
+       (rejects irv (list "--air-file" dp1 "--image" ep1)
+         "forgery 3I: xa_exports_table trailing bytes after terminator" "trailing bytes after terminator")
+       (patch-dump-neg irv wd exe (replace-first dump e-pat (cat "(\"xa_exports_table\" " (str eva) " 16)"))
+         "forgery 3J: xa_exports_table resized below 24B" "xa_exports_table has invalid size, alignment, or bounds")
+       (patch-dump-neg irv wd exe (replace-first dump e-pat (cat "(\"xa_exports_table\" " (str eva) " " (str (fx- bt-off 24)) ")"))
+         "forgery 3K: xa_exports_table truncated before terminator" "xa_exports_table truncated before terminator")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv bt-va 1
+         "forgery 3L: BTBL2 name pointer smuggled as 1" "BTBL2 name pointer outside user file-backed data")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ bt-va 8) gc-va
+         "forgery 3M: BTBL2 code pointer redirected to rt_gc_run" "BTBL2 code pointer does not target a user function entry")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ bt-va 8) xfn1-mid
+         "forgery 3N: BTBL2 code pointer redirected to mid-function" "BTBL2 code pointer does not target a user function entry")
+       (rejects irv (list "--air-file" dp2 "--image" ep2)
+         "forgery 3O: BTBL2 trailing bytes after terminator" "trailing bytes after BTBL2 terminator")
+       (rejects irv (list "--air-file" dp3 "--image" ep3)
+         "forgery 3P: BTBL2 truncated before terminator" "BTBL2 truncated before terminator")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv pva gc-va
+         "forgery 3Q: unaccounted user data pointer to rt_gc_run" "unaccounted user data code pointer")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv pva (nth 3 xfn1)
+         "forgery 3R: unaccounted user data pointer to xfn_1" "unaccounted user data code pointer"))))
+
+;; Replace all occurrences of `old` in `s` with `new` in O(N).
+(def- replace-all ((s str) (old str) (new str) (from i64) (acc list)) -> str
+  (let ((i (string-find s old from)))
+    (if (fx< i 0)
+      (bytes-concat (reverse (cons (sub s from (len s)) acc)))
+      (replace-all s old new (fx+ i (len old)) (cons new (cons (sub s from i) acc))))))
+
+;; Keep only `drefs` entries whose data VA is strictly below `hi`.
+(def- drefs-below ((xs list) (hi i64) (acc list)) -> list
+  (if (null xs)
+    (reverse acc)
+    (drefs-below (cdr xs) hi (if (fx< (nth 0 (car xs)) hi) (cons (car xs) acc) acc))))
+
+;; Drop `drefs` entries whose data VA falls in `[lo, hi)`.
+(def- drefs-drop-range ((xs list) (lo i64) (hi i64) (acc list)) -> list
+  (if (null xs)
+    (reverse acc)
+    (let ((v (nth 0 (car xs))))
+      (drefs-drop-range (cdr xs) lo hi (if (and (fx>= v lo) (fx< v hi)) acc (cons (car xs) acc))))))
+
+;; Truncate ELF file-backed data to `new-fb-end` (updating `p_filesz` while keeping `p_memsz`), sync `drefs`, and assert reject.
+(def- trunc-elf-neg ((irv str) (wd str) (elf str) (dump str) (drefs list) (data-off i64) (dv i64)
+                     (new-fb-end i64) (label str) (want str)) -> i64 (!fs !io !exec)
+  (let* ((new-filesz (fx- new-fb-end dv))
+         (elf2 (patch (sub elf 0 (fx+ data-off new-filesz)) 152 (bytes-u64 new-filesz)))
+         (dump2 (replace-drefs dump (fmt-drefs (drefs-below drefs new-fb-end nil) nil)))
+         (ep (cat wd "/forg_trunc.elf")) (dp (cat wd "/forg_trunc.dump")))
+    (write-file ep elf2)
+    (write-file dp dump2)
+    (rejects irv (list "--air-file" dp "--image" ep) label want)))
+
+;; Read signed 32-bit LE integer at `p` in `s`.
+(def- read-i32 ((s str) (p i64)) -> i64
+  (let ((u (bytes-u32-at s p))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Shift every RIP-relative rel32 inside `[p, end - 3)` targeting `old-va` by `delta`; return `(elf2 . hit)`.
+(def- shift-item-rel32 ((elf str) (p i64) (end i64) (old-va i64) (delta i64) (hit bool)) -> (pair str bool)
+  (if (fx> (fx+ p 4) end)
+    (cons elf hit)
+    (let* ((rel (read-i32 elf p))
+           (va (fx+ (fx+ 4194304 (fx+ p 4)) rel)))
+      (if (fx= va old-va)
+        (shift-item-rel32 (patch elf p (bytes-u32 (fxand (fx+ rel delta) 4294967295)))
+          (fx+ p 4) end old-va delta t)
+        (shift-item-rel32 elf (fx+ p 1) end old-va delta hit)))))
+
+;; Shift all rel32 references to `old-va` across `items` by `delta` and update each modified item's `MACH-SHA`.
+(def- shift-all-rel32 ((items list) (elf str) (dump str) (old-va i64) (delta i64)) -> (pair str str)
+  (if (null items)
+    (cons elf dump)
+    (let* ((it (car items)) (kd (car it)) (st (nth 3 it)) (en (nth 4 it))
+           (r (shift-item-rel32 elf (fx- st 4194304) (fx- en 4194304) old-va delta nil)))
+      (if (not (cdr r))
+        (shift-all-rel32 (cdr items) elf dump old-va delta)
+        (let* ((elf2 (car r))
+               (old-sha (if (eq kd 'rt) (nth 6 it) (nth 5 it)))
+               (new-sha (sha-hex (sub elf2 (fx- st 4194304) (fx- en 4194304)))))
+          (shift-all-rel32 (cdr items) elf2 (replace-first dump old-sha new-sha) old-va delta))))))
+
+;; Find the data-obj entry immediately preceding `target-va` in `dobjs`.
+(def- find-prev-dobj ((xs list) (target-va i64)) -> list
+  (cond
+    ((null xs) nil)
+    ((fx= (fx+ (nth 1 (car xs)) (nth 2 (car xs))) target-va) (car xs))
+    (t (find-prev-dobj (cdr xs) target-va))))
+
+;; Find the second data-obj whose name begins with `pfx` (skipping `skip-nm`).
+(def- find-dobj-pfx-other ((xs list) (pfx str) (skip-nm str)) -> list
+  (cond
+    ((null xs) nil)
+    ((and (fx= (string-find (nth 0 (car xs)) pfx 0) 0) (not (equal (nth 0 (car xs)) skip-nm))) (car xs))
+    (t (find-dobj-pfx-other (cdr xs) pfx skip-nm))))
+
+;; Fixture with a framed dense 10-arm `case` jump table (leave + ret epilogues).
+(def- fixture-framed-jtbl () -> str
+  (cat "(def framed-sw ((n i64) (xs list)) -> i64\n"
+       "  (let ((h (len xs)))\n"
+       "    (case n\n"
+       "      (0 (fx+ h 10)) (1 (fx+ h 21)) (2 (fx+ h 32)) (3 (fx+ h 43))\n"
+       "      (4 (fx+ h 54)) (5 (fx+ h 65)) (6 (fx+ h 76)) (7 (fx+ h 87))\n"
+       "      (8 (fx+ h 98)) (9 (fx+ h 19)) (t h))))\n"
+       "(print (framed-sw 3 '(1 2 3)))\n"))
+
+;; Minimal `xa-cli-main` fixture with a single jump table for BSS-overlap and unaligned-table checks.
+(def- fixture-cli-jtbl () -> str
+  (cat "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((n (len (cli-args))))\n"
+       "    (case n (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (6 6) (7 7) (8 8) (9 9) (t 0))))\n"))
+
+;; Fixture exercising private non-boxed-ABI helpers (`(rets f64)`, `(params f64)`, `raw-mv`).
+(def- fixture-abi-pins () -> str
+  (cat "(def- ret-only-f64 ((a str) (b str)) -> f64 (if (fx> (len a) (len b)) 1.5 2.5))\n"
+       "(def- par-only-f64 ((x f64)) -> str (if (f64< x 0.0) \"neg\" \"pos\"))\n"
+       "(def- raw-mv-priv ((n i64) (a str) (b str)) -> (values str str)\n"
+       "  (if (fx<= n 0) (values a b) (raw-mv-priv (fx- n 1) b a)))\n"
+       "(def pub1 ((x i64)) -> str\n"
+       "  (par-only-f64 (f64+ (ret-only-f64 \"abc\" \"d\") (if (fx> x 0) 0.5 1.5))))\n"
+       "(def pub2 ((a str) (b str)) -> str\n"
+       "  (if (f64> (f64+ (ret-only-f64 a b) 0.5) 0.0) a b))\n"
+       "(def pub3 ((n i64) (a str) (b str)) -> str\n"
+       "  (bind (p q) (raw-mv-priv n a b) (cat p q)))\n"
+       "(print (list (pub1 5) (pub2 \"ab\" \"c\") (pub3 3 \"x\" \"y\")))\n"))
+
+;; Locate the byte offset of export entry targeting closure VA `want-clo` inside `xa_exports_table`.
+(def- find-exp-clo-off ((elf str) (foff i64) (pos i64) (sz i64) (want-clo i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 24) sz) -1)
+    ((and (fx= (bytes-u64-at elf (fx+ foff pos)) 0) (fx= (bytes-u64-at elf (fx+ foff (fx+ pos 16))) 0)) -1)
+    ((fx= (bytes-u64-at elf (fx+ foff (fx+ pos 8))) want-clo) pos)
+    (t (find-exp-clo-off elf foff (fx+ pos 24) sz want-clo))))
+
+;; Verify exact jump-table arm-label binding (slot->ret skipping leave, arm swap) plus BSS-overlap and unaligned `xjtbl_*`.
+(def- neg-matrix-jtbl-exact ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((s1 (cat wd "/jt_fr.aln")) (e1 (cat wd "/jt_fr.elf")) (d1 (cat wd "/jt_fr.dump"))
+         (s2 (cat wd "/jt_cli.aln")) (e2 (cat wd "/jt_cli.elf")) (d2 (cat wd "/jt_cli.dump"))
+         (_ (write-file s1 (fixture-framed-jtbl)))
+         (_ (write-file s2 (fixture-cli-jtbl)))
+         (b1 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" s1 "--arg" e1 "--arg" d1 "--args" "(t)") ""))
+         (b2 (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" s2 "--arg" e2 "--arg" d2 "--args" "(t)") "")))
+    (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)))
+      (check nil "build jtbl exact fixtures" (cat (at b1 2) (at b2 2)))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" e1 e2) ""))
+             (r1 (sh/exec-cmd (list e1) "")) (p1 (try-parse-lisp (at r1 1)))
+             (elf1 (read-file e1)) (dump1 (read-file d1)) (rtv1 (cdr (nth 5 (car (parse-lisp dump1)))))
+             (its1 (rtv-clause rtv1 'items)) (dos1 (rtv-clause rtv1 'data-objs)) (drs1 (rtv-clause rtv1 'drefs))
+             (doff1 (bytes-u32-at elf1 128)) (dv1 (fx+ 4194304 doff1))
+             (xfn1 (find-item its1 "xfn_1")) (jt1 (find-dobj-pfx dos1 "xjtbl_")) (jva1 (nth 1 jt1))
+             (lv-va (find-insn-va elf1 xfn1 (mk-bytes '(201 195) nil)))
+             (ret-va (if (fx> lv-va 0) (fx+ lv-va 1) -1))
+             (arm1-va (bytes-u64-at elf1 (fx+ doff1 (fx+ (fx- jva1 dv1) 8))))
+             (elf2 (read-file e2)) (dump2 (read-file d2)) (rtv2 (cdr (nth 5 (car (parse-lisp dump2)))))
+             (its2 (rtv-clause rtv2 'items)) (dos2 (rtv-clause rtv2 'data-objs)) (drs2 (rtv-clause rtv2 'drefs))
+             (doff2 (bytes-u32-at elf2 128)) (dv2 (fx+ 4194304 doff2))
+             (jt2 (find-dobj-pfx dos2 "xjtbl_")) (jnm2 (nth 0 jt2)) (jva2 (nth 1 jt2)) (jsz2 (nth 2 jt2))
+             (xclo2 (find-dobj dos2 "xclo_1"))
+             (dump2-noclo (replace-first dump2 (cat " (\"xclo_1\" " (str (nth 1 xclo2)) " 40)") ""))
+             (prev2 (find-prev-dobj dos2 jva2)) (pnm2 (nth 0 prev2)) (pva2 (nth 1 prev2)) (psz2 (nth 2 prev2))
+             (jfoff2 (fx+ doff2 (fx- jva2 dv2)))
+             (sh2 (shift-all-rel32 its2 (patch elf2 (fx- jfoff2 1) (sub elf2 jfoff2 (fx+ jfoff2 jsz2))) dump2 jva2 -1))
+             (d2-unal (replace-drefs
+                        (replace-first (cdr sh2)
+                          (cat "(\"" pnm2 "\" " (str pva2) " " (str psz2) ") (\"" jnm2 "\" " (str jva2) " " (str jsz2) ")")
+                          (cat "(\"" pnm2 "\" " (str pva2) " " (str (fx- psz2 1)) ") (\"" jnm2 "\" " (str (fx- jva2 1)) " " (str jsz2) ")"))
+                        (fmt-drefs (drefs-drop-range drs2 (fx- jva2 8) (fx+ jva2 jsz2) nil) nil)))
+             (eu (cat wd "/jt_unal.elf")) (du (cat wd "/jt_unal.dump")))
+        (write-file eu (car sh2))
+        (write-file du d2-unal)
+        (+ (check (and (fx= (at r1 0) 0) (eq (at p1 0) 'ok) (equal (at p1 1) '(46)))
+             "framed jtbl fixture executes correctly" (cat (at r1 1) (at r1 2)))
+           (check (fx> ret-va 0) "locate leave+ret instruction boundary in framed-sw" (str ret-va))
+           (accepts irv (list "--air-file" d1 "--image" e1) "framed jtbl valid baseline passes --image")
+           (accepts irv (list "--air-file" d2 "--image" e2) "cli jtbl valid baseline passes --image")
+           (patch-dword-neg irv wd elf1 dump1 its1 drs1 doff1 dv1 (fx+ jva1 24) ret-va
+             "forgery 4A: framed jump-table slot redirected to ret skipping leave"
+             "jump table slot targets disagree with declared USER-MIR arm labels")
+           (patch-dword-neg irv wd elf1 dump1 its1 drs1 doff1 dv1 jva1 arm1-va
+             "forgery 4B: jump-table slot 0 swapped to slot 1 arm VA"
+             "jump table slot targets disagree with declared USER-MIR arm labels")
+           (trunc-elf-neg irv wd elf2 dump2-noclo drs2 doff2 dv2 (fx+ jva2 (fx- jsz2 8))
+             "forgery 4C: jump table extending past fb-end into BSS" "missing or has invalid size/bounds in data-objs")
+           (rejects irv (list "--air-file" du "--image" eu)
+             "forgery 4D: unaligned jump table in data-objs" "missing or has invalid size/bounds in data-objs"))))))
+
+;; Verify non-boxed-ABI closures (`(rets f64)`, `(params f64)`, `raw-mv`) cannot enter `xa_exports_table`.
+(def- neg-matrix-abi-exports ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/abi_pins.aln")) (exe (cat wd "/abi_pins.elf")) (dump (cat wd "/abi_pins.dump"))
+         (_ (write-file src (fixture-abi-pins)))
+         (b (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" exe "--arg" dump "--args" "(t)") "")))
+    (if (not (fx= (at b 0) 0))
+      (check nil "build abi_pins fixture" (at b 2))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" exe) ""))
+             (r (sh/exec-cmd (list exe) "")) (p (try-parse-lisp (at r 1)))
+             (elf (read-file exe)) (dump-s (read-file dump))
+             (rtv (cdr (nth 5 (car (parse-lisp dump-s)))))
+             (its (rtv-clause rtv 'items)) (dos (rtv-clause rtv 'data-objs)) (drs (rtv-clause rtv 'drefs))
+             (doff (bytes-u32-at elf 128)) (dv (fx+ 4194304 doff))
+             (expt (find-dobj dos "xa_exports_table")) (eva (nth 1 expt)) (esz (nth 2 expt))
+             (efoff (fx+ doff (fx- eva dv)))
+             (c1 (nth 1 (find-dobj dos "xclo_1"))) (c2 (nth 1 (find-dobj dos "xclo_2")))
+             (c4 (nth 1 (find-dobj dos "xclo_4"))) (c5 (nth 1 (find-dobj dos "xclo_5")))
+             (c6 (nth 1 (find-dobj dos "xclo_6")))
+             (clam (find-dobj-pfx dos "xclo_lam_")) (clam-nm (nth 0 clam)) (clam-va (nth 1 clam))
+             (o-pub1 (find-exp-clo-off elf efoff 0 esz c4))
+             (o-pub2 (find-exp-clo-off elf efoff 0 esz c5))
+             (o-pub3 (find-exp-clo-off elf efoff 0 esz c6))
+             (d-rmv (replace-all (replace-all dump-s clam-nm "xclo_99" 0 nil) "xfn_lam_0" "xfn_99" 0 nil))
+             (e-rmv (patch elf (fx+ efoff (fx+ o-pub3 8)) (bytes-u64 clam-va)))
+             (ep-rmv (cat wd "/abi_rmv.elf")) (dp-rmv (cat wd "/abi_rmv.dump")))
+        (write-file ep-rmv e-rmv)
+        (write-file dp-rmv d-rmv)
+        (+ (check (and (fx= (at r 0) 0) (eq (at p 0) 'ok) (equal (at p 1) '(("pos" "ab" "yx"))))
+             "abi_pins fixture executes correctly" (cat (at r 1) (at r 2)))
+           (check (and (fx>= o-pub1 0) (fx>= o-pub2 0) (fx>= o-pub3 0))
+             "locate pub1/pub2/pub3 entries in xa_exports_table" (str (list o-pub1 o-pub2 o-pub3)))
+           (accepts irv (list "--air-file" dump "--image" exe) "abi_pins valid baseline passes --image")
+           (patch-dword-neg irv wd elf dump-s its drs doff dv (fx+ eva (fx+ o-pub2 8)) c1
+             "forgery 5A: def- returning unboxed f64 redirected into xa_exports_table"
+             "does not target a verified top-level static closure")
+           (patch-dword-neg irv wd elf dump-s its drs doff dv (fx+ eva (fx+ o-pub1 8)) c2
+             "forgery 5B: def- taking unboxed f64 param redirected into xa_exports_table"
+             "does not target a verified top-level static closure")
+           (rejects irv (list "--air-file" dp-rmv "--image" ep-rmv)
+             "forgery 5C: raw-mv closure redirected into xa_exports_table"
+             "does not target a verified top-level static closure"))))))
+
+;; Fixture with private `def-` helpers carrying AIR-L parameter precondition facts (`kind pair`/`kind vec`/`range`/`fix`).
+(def- fixture-precond-pins () -> str
+  (cat "(def- priv-deref ((p pair) (v (vec i64)) (i i64)) -> i64\n"
+       "  (fx+ (car p) (at v i)))\n"
+       "(def- priv-fix ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc (priv-fix (fx- n 1) (fx+ acc n))))\n"
+       "(def pub-wrap ((a i64) (b i64)) -> i64\n"
+       "  (fx+ (priv-deref (cons a b) (vec 10 20) (if (fx> a 0) 1 0))\n"
+       "       (priv-fix (if (fx> b 0) 3 1) 0)))\n"
+       "(print (pub-wrap 3 4))\n"))
+
+;; Verify private `def-` closures carrying AIR-L parameter precondition facts cannot enter `xa_exports_table`
+;; via a 24-byte ELF-only `xa_exports_table` patch with zero edits to the MIR dump.
+(def- neg-matrix-precond-exports ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/precond_pins.aln")) (exe (cat wd "/precond_pins.elf")) (dump (cat wd "/precond_pins.dump"))
+         (_ (write-file src (fixture-precond-pins)))
+         (b (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" exe "--arg" dump "--args" "(t)") "")))
+    (if (not (fx= (at b 0) 0))
+      (check nil "build precond_pins fixture" (at b 2))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" exe) ""))
+             (r (sh/exec-cmd (list exe) "")) (p (try-parse-lisp (at r 1)))
+             (elf (read-file exe)) (dump-s (read-file dump))
+             (rtv (cdr (nth 5 (car (parse-lisp dump-s)))))
+             (dos (rtv-clause rtv 'data-objs))
+             (doff (bytes-u32-at elf 128)) (dv (fx+ 4194304 doff))
+             (expt (find-dobj dos "xa_exports_table")) (eva (nth 1 expt)) (esz (nth 2 expt))
+             (efoff (fx+ doff (fx- eva dv)))
+             (xen1 (nth 1 (find-dobj dos "xen_1"))) (c1 (nth 1 (find-dobj dos "xclo_1")))
+             (xen2 (nth 1 (find-dobj dos "xen_2"))) (c2 (nth 1 (find-dobj dos "xclo_2")))
+             (c3 (nth 1 (find-dobj dos "xclo_3")))
+             (o-pub (find-exp-clo-off elf efoff 0 esz c3))
+             (ep1 (cat wd "/precond_pair.elf")) (ep2 (cat wd "/precond_fix.elf"))
+             (e1 (patch elf (fx+ efoff o-pub) (cat (bytes-u64 xen1) (bytes-u64 c1) (bytes-u64 3))))
+             (e2 (patch elf (fx+ efoff o-pub) (cat (bytes-u64 xen2) (bytes-u64 c2) (bytes-u64 2)))))
+        (write-file ep1 e1)
+        (write-file ep2 e2)
+        (+ (check (and (fx= (at r 0) 0) (eq (at p 0) 'ok) (equal (at p 1) '(29)))
+             "precond_pins fixture executes correctly" (cat (at r 1) (at r 2)))
+           (check (fx>= o-pub 0) "locate pub-wrap entry in xa_exports_table" (str o-pub))
+           (accepts irv (list "--air-file" dump "--image" exe) "precond_pins valid baseline passes --image")
+           (rejects irv (list "--air-file" dump "--image" ep1)
+             "forgery 5O: 24B ELF-only export redirect to pair/vec/range precondition def- rejected"
+             "does not target a verified top-level static closure")
+           (rejects irv (list "--air-file" dump "--image" ep2)
+             "forgery 5P: 24B ELF-only export redirect to fixnum precondition def- rejected"
+             "does not target a verified top-level static closure"))))))
+
+;; Run targeted pins for __air_top_init export forgery, export C-string name/NUL binding, XAO-prefixed undeclared jtbl,
+;; cross-function duplicate jtbl, BSS-overlapping xclo/exports, out-of-bounds/unterminated BTBL2/Phase1 names, and unaligned exports.
+(def- neg-matrix-forgery-pins ((irv str) (wd str) (exe str) (elf str) (dump str) (rtv list) (data-off i64) (dv i64)) -> i64 (!fs !io !exec)
+  (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs)) (drefs (rtv-clause rtv 'drefs))
+         (fb-end (fx+ dv (fx- (len elf) data-off)))
+         (expt (find-dobj dobjs "xa_exports_table")) (eva (nth 1 expt)) (esz (nth 2 expt))
+         (efoff (fx+ data-off (fx- eva dv)))
+         (bt-off (find-btbl2-off elf efoff 0 esz)) (bt-va (fx+ eva bt-off))
+         (prof (find-dobj dobjs "xa_prof_table")) (pva (nth 1 prof)) (psz (nth 2 prof))
+         (xen1 (find-dobj dobjs "xen_1")) (xen2 (find-dobj dobjs "xen_2"))
+         (xclo6 (find-dobj dobjs "xclo_6")) (xclo6-va (nth 1 xclo6))
+         (top-va (nth 3 (find-item items "xfn___air_top_init")))
+         (jt1 (find-dobj-pfx dobjs "xjtbl_")) (jnm1 (nth 0 jt1))
+         (jt2 (find-dobj-pfx-other dobjs "xjtbl_" jnm1)) (jnm2 (nth 0 jt2))
+         (rtv-i (string-find dump "(rt-air-v1" 0))
+         (d-dupjt (cat (replace-all (sub dump 0 rtv-i) jnm2 jnm1 0 nil) (sub dump rtv-i (len dump))))
+         (m-top (patch-dwords-loop elf drefs items data-off dv (list (cons (fx+ xclo6-va 8) top-va))))
+         (d-top (replace-drefs
+                  (replace-first dump (cat "(\"xclo_6\" " (str xclo6-va) " 40)")
+                    (cat "(\"xclo___air_top_init\" " (str xclo6-va) " 40)"))
+                  (fmt-drefs (cdr m-top) nil)))
+         (ep-top (cat wd "/forg_top.elf")) (dp-top (cat wd "/forg_top.dump"))
+         (elf-nonul (patch elf (fx+ data-off (fx+ (fx- (nth 1 xen1) dv) 4)) (bytes-byte 97)))
+         (ep-nonul (cat wd "/forg_nonul.elf"))
+         (elf-btnonul (patch (patch elf (fx+ data-off (fx- (fx- fb-end 8) dv)) "AAAAAAAA")
+                        (fx+ data-off (fx- bt-va dv)) (bytes-u64 (fx- fb-end 8))))
+         (ep-btnonul (cat wd "/forg_btnonul.elf"))
+         (sh-exp (shift-all-rel32 items (patch elf (fx+ efoff 1) (sub elf efoff (fx+ efoff esz))) dump eva 1))
+         (d-eunal (replace-drefs
+                    (replace-first (cdr sh-exp)
+                      (cat "(\"xa_exports_table\" " (str eva) " " (str esz) ") (\"xa_prof_table\" " (str pva) " " (str psz) ")")
+                      (cat "(\"xa_exports_table\" " (str (fx+ eva 1)) " " (str esz) ")"))
+                    (fmt-drefs (drefs-drop-range drefs eva (fx+ eva (fx+ esz psz)) nil) nil)))
+         (ep-eunal (cat wd "/forg_eunal.elf")) (dp-eunal (cat wd "/forg_eunal.dump"))
+         (p-pat (cat "(\"xa_prof_table\" " (str pva) " " (str psz) ")")))
+    (write-file ep-top (car m-top))
+    (write-file dp-top d-top)
+    (write-file ep-nonul elf-nonul)
+    (write-file ep-btnonul elf-btnonul)
+    (write-file ep-eunal (car sh-exp))
+    (write-file dp-eunal d-eunal)
+    (+ (rejects irv (list "--air-file" dp-top "--image" ep-top)
+         "forgery 5D: forged xclo___air_top_init targeting xfn___air_top_init in xa_exports_table"
+         "does not target a verified top-level static closure")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv eva (nth 1 xen2)
+         "forgery 5E: swapped export C-string name disagrees with target closure"
+         "xa_exports_table entry name disagrees with static closure target")
+       (rejects irv (list "--air-file" (cat wd "/img_forg.dump") "--image" ep-nonul)
+         "forgery 5F: export C-string missing NUL terminator"
+         "xa_exports_table entry name disagrees with static closure target")
+       (patch-dump-neg irv wd exe d-dupjt
+         "forgery 5G: cross-function duplicate xjtbl_* declaration in USER-MIR" "already defined by table of")
+       (patch-dump-neg irv wd exe (replace-first dump p-pat (cat p-pat " (\"o1_xjtbl_forged\" " (str (fx+ pva psz)) " 0)"))
+         "forgery 5H: XAO-prefixed undeclared o1_xjtbl_forged in data-objs" "undeclared jump table in data-objs")
+       (trunc-elf-neg irv wd elf dump drefs data-off dv (fx+ xclo6-va 32)
+         "forgery 5I: static closure record extending past fb-end into BSS" "has invalid size, alignment, or bounds")
+       (trunc-elf-neg irv wd elf dump drefs data-off dv (fx+ eva (fx- esz 8))
+         "forgery 5J: xa_exports_table extending past fb-end into BSS"
+         "xa_exports_table has invalid size, alignment, or bounds")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv bt-va fb-end
+         "forgery 5K: BTBL2 name pointer >= fb-end" "BTBL2 name pointer outside user file-backed data")
+       (rejects irv (list "--air-file" (cat wd "/img_forg.dump") "--image" ep-btnonul)
+         "forgery 5Q: BTBL2 non-NUL-terminated name pointer near fb-end"
+         "missing NUL terminator")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv eva fb-end
+         "forgery 5L: xa_exports_table name pointer >= fb-end" "xa_exports_table name pointer outside user file-backed data")
+       (patch-dword-neg irv wd elf dump items drefs data-off dv eva (fx- fb-end 2)
+         "forgery 5M: xa_exports_table C-string extending past fb-end"
+         "xa_exports_table name pointer outside user file-backed data")
+       (rejects irv (list "--air-file" dp-eunal "--image" ep-eunal)
+         "forgery 5N: unaligned xa_exports_table in data-objs"
+         "xa_exports_table has invalid size, alignment, or bounds"))))
+
+;; Build `fixture-img-forgery` and run all closure, mid-routine HW leaf, jump-table, exports, and data-pointer forgeries.
+(def- neg-matrix-image-forgery ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/img_forg.aln")) (exe (cat wd "/img_forg.elf")) (dump (cat wd "/img_forg.dump"))
+         (_ (write-file src (fixture-img-forgery)))
+         (b (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" exe "--arg" dump "--args" "(t)") "")))
+    (if (not (fx= (at b 0) 0))
+      (check nil "build img_forg fixture" (at b 2))
+      (let* ((_ (sh/exec-cmd (list "chmod" "+x" exe) ""))
+             (r (sh/exec-cmd (list exe) "")) (p (try-parse-lisp (at r 1)))
+             (elf-s (read-file exe)) (dump-s (read-file dump))
+             (parsed (car (parse-lisp dump-s))) (rtv (cdr (nth 5 parsed)))
+             (data-off (bytes-u32-at elf-s 128))
+             (dv (fx+ 4194304 data-off)))
+        (+ (check (and (fx= (at r 0) 0) (eq (at p 0) 'ok) (equal (at p 1) '(6)))
+             "img_forg fixture executes correctly" (cat (at r 1) (at r 2)))
+           (accepts irv (list "--air-file" dump "--image" exe) "img_forg valid baseline passes --image")
+           (neg-matrix-forgery-clo irv wd exe elf-s dump-s rtv data-off dv)
+           (neg-matrix-forgery-jtbl-exp irv wd exe elf-s dump-s rtv data-off dv)
+           (neg-matrix-forgery-pins irv wd exe elf-s dump-s rtv data-off dv)
+           (neg-matrix-jtbl-exact comp irv wd)
+           (neg-matrix-abi-exports comp irv wd)
+           (neg-matrix-precond-exports comp irv wd)
+           (neg-matrix-forgery-media comp irv wd))))))
+
 ;; Build real linked ELFs + (rt-air-v1 ...) dumps and run the complete positive, negative, and corpus matrices.
 (def- suite ((wd str) (alien str) (comp str) (irv str)) -> i64 (!io !exec !fs)
   (let* ((src (cat wd "/fp.aln")) (exe (cat wd "/fp.elf")) (bad (cat wd "/bad.elf")) (dump (cat wd "/fp.dump"))
@@ -729,6 +1336,7 @@
            (neg-user-fpx-fastpath comp)
            (verify-r3-r4-fixtures comp irv wd)
            (verify-guard-site-fixtures comp irv wd)
+           (neg-matrix-image-forgery comp irv wd)
            (corpus-check comp irv wd))))))
 
 ;; Run in isolated scratch space using the freshly built native tools.
