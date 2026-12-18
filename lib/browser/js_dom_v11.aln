@@ -12,14 +12,13 @@
           JS-MAX-TIMERS JS-MAX-TIMER-DELAY-MS
           TimerEntry make-timerentry timerentry-p timerentry-id timerentry-delay-ms timerentry-order timerentry-fn-idx
           timer-clamp-delay timer-sort-queue timer-enqueue-ok?
-          dom-to-entries query-dom-metered query-dom
-          dom-classlist-op
+          query-dom
           dataset-prop-to-attr dataset-attr-to-prop dataset-extract-map
-          dom-create-tag-allowed? dom-create-element dom-append-child dom-remove-child
-          dom-add-listener dom-check-listener-cap
+          dom-create-tag-allowed?
+          dom-add-listener
           dom-plan-fetch-json
           apply-storage-effects-go
-          first-index? full-scan-method? prim-str-cost limit-error?
+          first-index? full-scan-method? limit-error?
           num-arith-op num-cmp-op str-cmp-op
           RealmCore make-realmcore realmcore-p
           realmcore-dom realmcore-logs realmcore-effects realmcore-fuel realmcore-heap realmcore-muts realmcore-listeners
@@ -117,7 +116,7 @@
   ;; --- Mediated DOM Query Projection (reusing js_dom_v10) ---
 
   ;; Project JsDomNode map into `d10/DomEntry` map for `lib/css_selector` queries.
-  (def dom-to-entries ((dom (map str JsDomNode)) (ks (list str)) (acc (map str d10/DomEntry))) -> (map str d10/DomEntry)
+  (def- dom-to-entries ((dom (map str JsDomNode)) (ks (list str)) (acc (map str d10/DomEntry))) -> (map str d10/DomEntry)
     (if (null ks)
       acc
       (let* ((k (car ks)) (nd (get dom k)))
@@ -125,7 +124,7 @@
           (put acc k (d10/make-domentry (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-attrs nd) (jsdomnode-children nd)))))))
 
   ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)`.
-  (def query-dom-metered ((dom (map str JsDomNode)) (sel str) (all? bool)) -> (pair (list str) i64)
+  (def- query-dom-metered ((dom (map str JsDomNode)) (sel str) (all? bool)) -> (pair (list str) i64)
     (d10/dom-query-css-metered (dom-to-entries dom (map-keys dom) (map)) sel all?))
 
   ;; CSS selector query returning matched node IDs in document order.
@@ -136,7 +135,7 @@
 
   ;; Apply `classList.add|remove|toggle|contains(tok)` to current class string `cur`.
   ;; Returns `(Ok (new-class-str . bool-result))` or `(Err msg)`.
-  (def dom-classlist-op ((cur str) (op str) (tok str)) -> (res/Result (pair str bool) str)
+  (def- dom-classlist-op ((cur str) (op str) (tok str)) -> (res/Result (pair str bool) str)
     (cond
       ((equal op "contains")
        (if (not (bi/class-tok-valid? tok))
@@ -219,9 +218,7 @@
       (cond
         ((or (fx= n 0) (fx> n 32) (not (and (fx>= (byte tg 0) 97) (fx<= (byte tg 0) 122))) (not (tag-chars-ok? tg 0 n)))
          (res/Err (cat "InvalidCharacterError: invalid tag name " raw-tag)))
-        ((or (equal tg "script") (equal tg "iframe") (equal tg "object") (equal tg "embed")
-             (equal tg "applet") (equal tg "frame") (equal tg "frameset") (equal tg "base")
-             (equal tg "meta") (equal tg "link") (equal tg "style") (equal tg "svg") (equal tg "math"))
+        ((lim/tbl-has? ";script;iframe;object;embed;applet;frame;frameset;base;meta;link;style;svg;math;" tg)
          (res/Err (cat "SecurityError: createElement blocked active tag <" tg ">")))
         (t (res/Ok tg)))))
 
@@ -236,7 +233,7 @@
 
   ;; Create a new bounded DOM node in `dom` under a unique synthetic id `__c<k>`, enforcing `max_nodes` and
   ;; never overwriting existing element IDs. Returns `(Ok (new-id . new-dom))` or `(Err msg)`.
-  (def dom-create-element ((dom (map str JsDomNode)) (raw-tag str) (next-id i64) (lims lim/BrowserLimits))
+  (def- dom-create-element ((dom (map str JsDomNode)) (raw-tag str) (next-id i64) (lims lim/BrowserLimits))
       -> (res/Result (pair str (map str JsDomNode)) str)
     (match (dom-create-tag-allowed? raw-tag)
       ((res/Err e) (res/Err e))
@@ -299,7 +296,7 @@
 
   ;; Append `child-id` to `parent-id`'s children after detaching from any existing parent (strict single-parent tree;
   ;; rejects missing nodes, self-append, ancestor cycles, and depth/step-budget exhaustion).
-  (def dom-append-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
+  (def- dom-append-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
     (cond
       ((or (not (has dom parent-id)) (not (has dom child-id)))
        (res/Err "NotFoundError: appendChild requires existing DOM nodes"))
@@ -313,7 +310,7 @@
          (res/Ok (put dom1 parent-id pnd1))))))
 
   ;; Remove `child-id` from `parent-id`'s children (errors if not a direct child).
-  (def dom-remove-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
+  (def- dom-remove-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
     (if (not (has dom parent-id))
       (res/Err "NotFoundError: removeChild parent does not exist")
       (let* ((pnd (get dom parent-id))
@@ -327,7 +324,7 @@
   ;; --- Listener Cap & Registration Helpers ---
 
   ;; Check per-element (16) and realm-wide (64) listener caps before registering `(id-s, ev)`.
-  (def dom-check-listener-cap ((lmap (map str (list str))) (id-s str) (ev str)) -> (res/Result bool str)
+  (def- dom-check-listener-cap ((lmap (map str (list str))) (id-s str) (ev str)) -> (res/Result bool str)
     (let* ((lk (bi/listener-key id-s ev))
            (cur (get-or lmap lk nil)))
       (cond
@@ -454,21 +451,18 @@
         (equal m "split") (equal m "replace") (equal m "replaceAll")))
 
   ;; Exact `(fuel . heap)` cost of a string primitive method.
-  (def prim-str-cost ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (deep-b i64)) -> (pair i64 i64)
-    (cond
-      ((equal meth "charAt") (cons 1 (fx+ 8 ol)))
-      ((equal meth "toString") (cons 1 0))
-      ((or (equal meth "startsWith") (equal meth "endsWith") (equal meth "includes")
-           (equal meth "indexOf") (equal meth "charCodeAt"))
-       (cons (fx+ 1 (fx/ scan-sc 16)) 8))
-      ((or (equal meth "slice") (equal meth "substring") (equal meth "repeat")
-           (equal meth "padStart") (equal meth "padEnd") (equal meth "concat"))
-       (cons (fx+ 1 (fx/ ol 16)) (if same? 0 (fx+ 8 ol))))
-      ((equal meth "split")
-       (cons (fx+ 1 (fx/ (fx+ n deep-b) 16)) deep-b))
-      ((or (equal meth "replace") (equal meth "replaceAll"))
-       (let ((sc (if (fx> ol n) ol n))) (cons (fx+ 1 (fx/ sc 16)) (if same? 0 (fx+ 8 ol)))))
-      (t (cons (fx+ 1 (fx/ n 16)) (if same? 0 (fx+ 8 ol))))))
+  (def- prim-str-cost ((meth str) (n i64) (ol i64) (same? bool) (scan-sc i64) (deep-b i64)) -> (pair i64 i64)
+    (let ((c (lim/tbl-u8
+               ";charAt=00;toString=01;startsWith=02;endsWith=02;includes=02;indexOf=02;charCodeAt=02;slice=03;substring=03;repeat=03;padStart=03;padEnd=03;concat=03;split=04;replace=05;replaceAll=05;"
+               meth)))
+      (cond
+        ((fx= c 0) (cons 1 (fx+ 8 ol)))
+        ((fx= c 1) (cons 1 0))
+        ((fx= c 2) (cons (fx+ 1 (fx/ scan-sc 16)) 8))
+        ((fx= c 3) (cons (fx+ 1 (fx/ ol 16)) (if same? 0 (fx+ 8 ol))))
+        ((fx= c 4) (cons (fx+ 1 (fx/ (fx+ n deep-b) 16)) deep-b))
+        ((fx= c 5) (let ((sc (if (fx> ol n) ol n))) (cons (fx+ 1 (fx/ sc 16)) (if same? 0 (fx+ 8 ol)))))
+        (t (cons (fx+ 1 (fx/ n 16)) (if same? 0 (fx+ 8 ol)))))))
 
   ;; True for uncatchable resource/security limit error messages.
   (def limit-error? ((e str)) -> bool
@@ -923,10 +917,7 @@
 
   ;; Classify extended Array method name into numeric mode code, or -1 if unknown.
   (def jarr-cb-mode ((meth str)) -> i64
-    (cond ((equal meth "map") 0) ((equal meth "filter") 1) ((equal meth "forEach") 2) ((equal meth "find") 3)
-          ((equal meth "findIndex") 4) ((equal meth "some") 5) ((equal meth "every") 6)
-          ((equal meth "reduce") 7) ((equal meth "concat") 8) ((equal meth "reverse") 9)
-          ((equal meth "push") 10) ((equal meth "pop") 11) (t -1)))
+    (lim/tbl-u8 ";map=00;filter=01;forEach=02;find=03;findIndex=04;some=05;every=06;reduce=07;concat=08;reverse=09;push=10;pop=11;" meth))
 
   ;; Pure DOM read-only property lookup for `eval-dom-member`: returns `(kind . val)` where kind 1 = string, 0 = not handled.
   (def dom-read-prop ((nd JsDomNode) (id-s str) (prop str) (web? bool)) -> (pair i64 str)

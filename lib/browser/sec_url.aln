@@ -13,7 +13,7 @@
           safeurl-path safeurl-query safeurl-fragment safeurl-origin safeurl-canonical safeurl-homograph-warn
           sec-url-parse sec-url-resolve sec-url-check-subresource sec-url-check-redirect
           sec-ip-blocked? sec-host-is-private? sec-punycode-decode-label sec-host-homograph?
-          u-i64->str)
+          )
 
   (import result :as res)
   (import common_util :as _cu)
@@ -61,7 +61,7 @@
            ((sb1 !strbuf) (if (fx> q 0) (i64-pos-digs! sb q) sb)))
       (strbuf-push-byte! sb1 (fx+ 48 r))))
 
-  (def u-i64->str ((n i64)) -> str
+  (def- u-i64->str ((n i64)) -> str
     (cond
       ((fx= n 0) "0")
       ((fx= n -1152921504606846976) "-1152921504606846976")

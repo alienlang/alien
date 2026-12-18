@@ -3,8 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero external module imports, Wasm32-clean.
 
 (module browser.web_v13
-  (export V13-MAX-SEL-TOKENS V13-MAX-COMPOUND V13-MAX-PSEUDO-LEN V13-MAX-Z-LAYERS
-          V13-Z-MIN V13-Z-MAX V13-MAX-ABS-DEPTH
+  (export   V13-MAX-PSEUDO-LEN V13-MAX-Z-LAYERS
           AbsLayer make-abslayer abslayer-p
           abslayer-idx abslayer-z abslayer-x abslayer-y abslayer-w abslayer-h
           abslayer-box-start abslayer-box-end
@@ -37,19 +36,19 @@
       (fx= (vs/sec-css-sel-pseudo-ok sel-tokens compound-cnt pseudo-len pseudo-depth) 1)))
 
   ;; Maximum selector token scans per compound match (strict O(n) bound).
-  (def V13-MAX-SEL-TOKENS () -> i64 128)
+  (def- V13-MAX-SEL-TOKENS () -> i64 128)
   ;; Maximum simple selectors inside one compound selector.
-  (def V13-MAX-COMPOUND () -> i64 64)
+  (def- V13-MAX-COMPOUND () -> i64 64)
   ;; Maximum byte length of extracted `::before` / `::after` CSS `content` text.
   (def V13-MAX-PSEUDO-LEN () -> i64 256)
   ;; Maximum number of positioned layers sorted by `z-index`.
   (def V13-MAX-Z-LAYERS () -> i64 4096)
   ;; Minimum clamped CSS `z-index`.
-  (def V13-Z-MIN () -> i64 -100000)
+  (def- V13-Z-MIN () -> i64 -100000)
   ;; Maximum clamped CSS `z-index`.
-  (def V13-Z-MAX () -> i64 100000)
+  (def- V13-Z-MAX () -> i64 100000)
   ;; Maximum nested `position: absolute` containing-block depth.
-  (def V13-MAX-ABS-DEPTH () -> i64 32)
+  (def- V13-MAX-ABS-DEPTH () -> i64 32)
   ;; Maximum `::before`/`::after` rules collected per stylesheet pass.
   (def- V13-MAX-PSEUDO-RULES () -> i64 64)
   ;; Maximum CSS bytes scanned in a single pseudo-rule pass (1 MiB).

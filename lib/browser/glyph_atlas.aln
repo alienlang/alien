@@ -18,7 +18,7 @@
           glyph-atlas-new glyph-atlas-lookup glyph-atlas-warm-ascii
           glyph-atlas-warm-text glyph-atlas-warm-sizes glyph-atlas-warm-metrics glyph-atlas-ensure-text
           glyph-atlas-covers-text?
-          glyph-atlas-draw-text! glyph-atlas-measure-q4
+          glyph-atlas-draw-text! glyph-atlas-draw-text-fallback! glyph-atlas-measure-q4
           ThemePalette make-themepalette themepalette-p
           themepalette-bg themepalette-surface themepalette-fg themepalette-muted
           themepalette-accent themepalette-border themepalette-selection themepalette-focus
@@ -77,25 +77,25 @@
   ;; Compile-time macro generating the 512-byte RO 128-entry 3x5 ASCII glyph mask table.
   (defmacro glyph3x5-ro-bytes ()
     (let* ((gval (lambda (ch0)
-                   (let ((ch (if (and (>= ch0 97) (<= ch0 122)) (- ch0 32) ch0)))
+                   (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
                      (cond
-                       ((= ch 65) 11117) ((= ch 66) 27502) ((= ch 67) 14627) ((= ch 68) 27501)
-                       ((= ch 69) 31183) ((= ch 70) 31180) ((= ch 71) 14699) ((= ch 72) 23533)
-                       ((= ch 73) 29847) ((= ch 74) 4694)  ((= ch 75) 23469) ((= ch 76) 18727)
-                       ((= ch 77) 24557) ((= ch 78) 23549) ((= ch 79) 11114) ((= ch 80) 27500)
-                       ((= ch 81) 11131) ((= ch 82) 27509) ((= ch 83) 14478) ((= ch 84) 29842)
-                       ((= ch 85) 23407) ((= ch 86) 23402) ((= ch 87) 23421) ((= ch 88) 23213)
-                       ((= ch 89) 23186) ((= ch 90) 29351)
-                       ((= ch 48) 11114) ((= ch 49) 11415) ((= ch 50) 25255) ((= ch 51) 25230)
-                       ((= ch 52) 23497) ((= ch 53) 31118) ((= ch 54) 14831) ((= ch 55) 29257)
-                       ((= ch 56) 31599) ((= ch 57) 11150)
-                       ((= ch 45) 448)   ((= ch 46) 2)     ((= ch 58) 1040)  ((= ch 47) 5956)
-                       ((= ch 33) 9362)  ((= ch 40) 5410)  ((= ch 41) 17492) ((= ch 61) 3640)
-                       ((= ch 43) 1488)  ((= ch 44) 18)    ((= ch 35) 11245) ((= ch 63) 25154)
-                       ((= ch 95) 7)     ((= ch 32) 0)     (t 11114)))))
+                       ((fx= ch 65) 11117) ((fx= ch 66) 27502) ((fx= ch 67) 14627) ((fx= ch 68) 27501)
+                       ((fx= ch 69) 31183) ((fx= ch 70) 31180) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
+                       ((fx= ch 73) 29847) ((fx= ch 74) 4694)  ((fx= ch 75) 23469) ((fx= ch 76) 18727)
+                       ((fx= ch 77) 24557) ((fx= ch 78) 23549) ((fx= ch 79) 11114) ((fx= ch 80) 27500)
+                       ((fx= ch 81) 11131) ((fx= ch 82) 27509) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
+                       ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23421) ((fx= ch 88) 23213)
+                       ((fx= ch 89) 23186) ((fx= ch 90) 29351)
+                       ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 25255) ((fx= ch 51) 25230)
+                       ((fx= ch 52) 23497) ((fx= ch 53) 31118) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
+                       ((fx= ch 56) 31599) ((fx= ch 57) 11150)
+                       ((fx= ch 45) 448)   ((fx= ch 46) 2)     ((fx= ch 58) 1040)  ((fx= ch 47) 5956)
+                       ((fx= ch 33) 9362)  ((fx= ch 40) 5410)  ((fx= ch 41) 17492) ((fx= ch 61) 3640)
+                       ((fx= ch 43) 1488)  ((fx= ch 44) 18)    ((fx= ch 35) 11245) ((fx= ch 63) 25154)
+                       ((fx= ch 95) 7)     ((fx= ch 32) 0)     (t 11114)))))
            (loop (lambda (self i acc)
-                   (if (= i 128) (bytes-concat (reverse acc))
-                     (self self (+ i 1) (cons (bytes-u32 (gval i)) acc))))))
+                   (if (fx= i 128) (bytes-concat (reverse acc))
+                     (self self (fx+ i 1) (cons (bytes-u32 (gval i)) acc))))))
       (loop loop 0 nil)))
 
   ;; Build a 128-entry ASCII 3x5 glyph lookup table from compile-time RO bytes.
@@ -1088,7 +1088,7 @@
                            (gx i64) (gy i64) (ag AtlasGlyph) (sy i64)
                            (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (let ((gw (atlasglyph-w ag)) (gh (atlasglyph-h ag)) (alpha (atlasglyph-alpha ag)))
-      (if (or (fx<= gw 0) (fx<= gh 0) (fx> gw 256) (fx> gh 256)
+      (if (or (fx<= gw 0) (fx<= gh 0) (fx> gw 512) (fx> gh 512)
               (fx< gx -1000000000) (fx> gx 1000000000)
               (fx< gy -1000000000) (fx> gy 1000000000)
               (fx< sy 0) (fx> (fx* gw gh) (u8-vec-len alpha)))
@@ -1126,8 +1126,8 @@
                  (ag (glyph-atlas-lookup at0 gid px)))
             (if (null ag)
               (let* ((adv-q4 (glyph-advance-fallback-q4 font gid px upem))
-                     (gw0 (clamp-i (fx+ (fxshr adv-q4 4) (fx+ (fxshr px 1) 6)) 12 128))
-                     (gh0 (clamp-i (fx+ px (fx+ (fxshr px 1) 6)) 16 192))
+                     (gw0 (clamp-i (fx+ (fxshr adv-q4 4) (fx+ (fxshr px 1) 6)) 12 512))
+                     (gh0 (clamp-i (fx+ px (fx+ (fxshr px 1) 6)) 16 512))
                      (asc0 (clamp-i (fx+ px 2) 8 (fx- gh0 4)))
                      (do-fb? (and (not (fx= ch 32)) (fx> rem-fb 0)))
                      ((b1 !u8-vec) (if (not do-fb?)
@@ -1144,24 +1144,39 @@
                 (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt ni n
                   (fx+ p1 (atlasglyph-adv-q4 ag)) base-y gid rr gg bb aa rem-fb))))))))
 
-  ;; Render text with TrueType kerning using pre-cached anti-aliased GlyphAtlas coverage masks
-  ;; with O(1) ASCII table lookup and on-the-fly TrueType fallback for uncached px sizes or codepoints.
-  (def glyph-atlas-draw-text! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+  ;; Shared TrueType atlas + fallback text draw helper parameterized by pixel-size range and fallback glyph cap.
+  (def- atlas-draw-text-core! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                                (at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
-                               (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
+                               (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)
+                               (min-px i64) (max-px i64) (max-fb i64)) -> !u8-vec
     (let* ((aa (fxand rgba 255))
            (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
            (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
            (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
       (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
-              (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
+              (fx< px min-px) (fx> px max-px) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
         buf
         (let* ((avec (get-or (glyphatlas-ascii-tables at0) px (vec)))
                (has-avec (fx= (len avec) 95)))
           (atlas-draw-loop! buf w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px (ttf/ttf-units-per-em font)
             txt 0 (len txt) x-q4 (fxshr y-q4 4) -1
-            (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) aa 64)))))
+            (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) aa max-fb)))))
+
+  ;; Render text with TrueType kerning using pre-cached anti-aliased GlyphAtlas coverage masks
+  ;; with O(1) ASCII table lookup and on-the-fly TrueType fallback for uncached px sizes or codepoints.
+  (def glyph-atlas-draw-text! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                               (at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
+                               (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
+    (atlas-draw-text-core! buf w h clip at0 font px txt x-q4 y-q4 rgba 6 96 64))
+
+  ;; Full-range TrueType text rasterizer (1..256 px, up to 4096 fallback glyphs/run) for uncached or large-size runs.
+  (def glyph-atlas-draw-text-fallback! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
+                                        (at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
+                                        (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
+    (let ((px1 (if (fx> px 256) 256 px))
+          (mfb (let ((n (len txt))) (if (fx> n 4096) 4096 n))))
+      (atlas-draw-text-core! buf w h clip at0 font px1 txt x-q4 y-q4 rgba 1 256 mfb)))
 
   ;; Measure exact kerning-aware horizontal width in Q4 fixed-point using O(1) ASCII table + TrueType fallback.
   (def- atlas-measure-loop ((at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64)

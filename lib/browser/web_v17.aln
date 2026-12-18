@@ -6,7 +6,7 @@
 (module browser.web_v17
   (export CSS-MATH-NONE
           CssMathVal make-cssmathval cssmathval-p cssmathval-ok cssmathval-q16 cssmathval-dim cssmathval-ops
-          v17-eval-css-math v17-eval-css-len-px v17-parse-plain-len-px
+          v17-eval-css-math v17-eval-css-len-px
           ObjFitRect make-objfitrect objfitrect-p objfitrect-ok
           objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh
           objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh
@@ -24,8 +24,8 @@
           v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit?
           v17-find-admit? v17-find-step-idx
           v17-live-fx-budget-ok? v17-gif-meta-ok?
-          v17-css-string-end v17-var-at? v17-var-candidate? v17-find-var-call v17-has-var? v17-match-var-rparen
-          v17-valid-var-name? v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw
+          v17-css-string-end  v17-var-candidate?  v17-has-var?
+           v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw
           v17-elem-var-budget v17-css-compute-vars-b v17-css-compute-vars v17-css-var-cycles)
 
   (import browser.verify_sec :as vs)
@@ -345,7 +345,7 @@
           cl (CSS-MATH-NONE)))))
 
   ;; Parse a plain (non-math-function) CSS length with overflow-safe saturation to [min-px, max-px].
-  (def v17-parse-plain-len-px ((raw str) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
+  (def- v17-parse-plain-len-px ((raw str) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
                                (is-fs bool) (min-px i64) (max-px i64)) -> i64
     (let* ((tr (trim raw)) (n (len tr)))
       (cond
@@ -710,7 +710,7 @@
       (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
 
   ;; True when an unprefixed ASCII case-insensitive `var(` call starts at s[i].
-  (def v17-var-at? ((s str) (i i64) (n i64)) -> bool
+  (def- v17-var-at? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= (fx+ i 4) n)
          (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
            (and (or (fx= b0 118) (fx= b0 86)) (or (fx= b1 97) (fx= b1 65))
@@ -730,7 +730,7 @@
         (t (v17-var-candidate? s (fx+ lp 1))))))
 
   ;; First index >= i of an unquoted, unprefixed `var(` in s[i, n), or -1.
-  (def v17-find-var-call ((s str) (i i64) (n i64)) -> i64
+  (def- v17-find-var-call ((s str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 4) n)
       -1
       (let ((b (byte s i)))
@@ -744,7 +744,7 @@
     (and (fx>= (len s) 6) (v17-var-candidate? s 0) (fx>= (v17-find-var-call s 0 (len s)) 0)))
 
   ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and quoted strings, or -1.
-  (def v17-match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
+  (def- v17-match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((b (byte s i)))
@@ -759,7 +759,7 @@
     (cond ((fx>= i n) t) ((_cu/ws?-2 (byte s i)) nil) (t (no-cws? s (fx+ i 1) n))))
 
   ;; True when s is a valid CSS custom property name (`--` followed by >= 1 non-whitespace byte).
-  (def v17-valid-var-name? ((s str)) -> bool
+  (def- v17-valid-var-name? ((s str)) -> bool
     (let ((n (len s)))
       (and (fx>= n 3) (fx= (byte s 0) 45) (fx= (byte s 1) 45) (no-cws? s 2 n))))
 

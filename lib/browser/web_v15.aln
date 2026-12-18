@@ -6,9 +6,7 @@
 
 (module browser.web_v15
   (export
-    V15-MAX-GRAD-STOPS V15-MAX-SHADOWS V15-MAX-SHADOW-BOXES V15-MAX-PSEUDO-BOXES
-    V15-MAX-FX-PIXELS V15-MAX-RASTER-PIXELS V15-MAX-STREAM-OPS V15-MAX-CSS-PROBES V15-MAX-JS-PROBES
-    V15-MIN-HIT-OPACITY V15-OCCLUDE-TRANS-CUTOFF
+
     v15-div255-exact v15-blend-channel v15-blend-rgba-over v15-eff-opacity
     v15-parse-opacity v15-parse-letter-spacing v15-parse-text-decoration
     CssGradStop make-cssgradstop cssgradstop-rgba cssgradstop-pos
@@ -37,17 +35,17 @@
   (import browser.web_v17 :as w17)
   (import browser.css_core :as css)
 
-  (def V15-MAX-GRAD-STOPS () -> i64 8)
-  (def V15-MAX-SHADOWS () -> i64 4)
-  (def V15-MAX-SHADOW-BOXES () -> i64 64)
-  (def V15-MAX-PSEUDO-BOXES () -> i64 256)
-  (def V15-MAX-FX-PIXELS () -> i64 4194304)
-  (def V15-MAX-RASTER-PIXELS () -> i64 16777216)
-  (def V15-MAX-STREAM-OPS () -> i64 65536)
-  (def V15-MAX-CSS-PROBES () -> i64 65536)
-  (def V15-MAX-JS-PROBES () -> i64 4096)
-  (def V15-MIN-HIT-OPACITY () -> i64 51)
-  (def V15-OCCLUDE-TRANS-CUTOFF () -> i64 204)
+  (def- V15-MAX-GRAD-STOPS () -> i64 8)
+  (def- V15-MAX-SHADOWS () -> i64 4)
+  (def- V15-MAX-SHADOW-BOXES () -> i64 64)
+  (def- V15-MAX-PSEUDO-BOXES () -> i64 256)
+  (def- V15-MAX-FX-PIXELS () -> i64 4194304)
+  (def- V15-MAX-RASTER-PIXELS () -> i64 16777216)
+  (def- V15-MAX-STREAM-OPS () -> i64 65536)
+  (def- V15-MAX-CSS-PROBES () -> i64 65536)
+  (def- V15-MAX-JS-PROBES () -> i64 4096)
+  (def- V15-MIN-HIT-OPACITY () -> i64 51)
+  (def- V15-OCCLUDE-TRANS-CUTOFF () -> i64 204)
 
   ;; Exact division-by-255 identity for x in [0, 65025]: bit-exact with (x + 127) / 255.
   (def v15-div255-exact ((x i64)) -> i64

@@ -97,7 +97,7 @@
         (res/Ok sess)
         (let* ((lims (lim/browser-clamp-limits (sv/auditpolicy-limits (browsersession-policy sess))))
                (actn (ast/amldoc-actn doc))
-               (max-aid (if (null actn) -1 (- (len (ast/amlactn-handlers actn)) 1)))
+               (max-aid (if (null actn) -1 (fx- (len (ast/amlactn-handlers actn)) 1)))
                (w (browsersession-w-px sess))
                (h (browsersession-h-px sess))
                (env (lay/make-layoutenv (* w 16) (* h 16) t (browsersession-scroll-y-q4 sess)
@@ -132,9 +132,9 @@
            (old-bytes (if (has bms aid)
                         (let ((ob (get bms aid))) (* (* (pt/bitmapasset-w ob) (pt/bitmapasset-h ob)) 4))
                         0))
-           (base-bytes (- (browsersession-bitmap-bytes sess) old-bytes)))
+           (base-bytes (fx- (browsersession-bitmap-bytes sess) old-bytes)))
       (cond
-        ((not (= (pt/bitmapasset-owner-gen bm) (browsersession-gen sess)))
+        ((not (fx= (pt/bitmapasset-owner-gen bm) (browsersession-gen sess)))
          (res/Err "ERR_STALE: BitmapAsset owner_gen does not match active session generation"))
         ((not (lim/budget-allow-add? base-bytes add-bytes
                                      (lim/browserlimits-max-total-decoded-image-bytes lims)))
@@ -142,7 +142,7 @@
         (t
          (let ((s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
                      (browsersession-doc sess) (browsersession-report sess) (browsersession-vm-state sess)
-                     (put bms aid bm) (+ base-bytes add-bytes)
+                     (put bms aid bm) (fx+ base-bytes add-bytes)
                      (browsersession-font sess) (browsersession-scroll-y-q4 sess)
                      (browsersession-w-px sess) (browsersession-h-px sess)
                      (browsersession-bg-rgba sess) (browsersession-safe-reader sess)
@@ -160,11 +160,11 @@
   ;; reload or a self-link) replaces the entry like an HTML same-URL navigation and keeps Forward either way.
   (def- commit-loaded-doc ((sess BrowserSession) (raw-url str) (orig u/Origin) (doc ast/AmlDoc)
                           (rep sv/SecReport) (push-hist bool)) -> (res/Result BrowserSession str)
-    (let* ((is-hist-replay? (and (> (len (browsersession-url sess)) 0)
+    (let* ((is-hist-replay? (and (fx> (len (browsersession-url sess)) 0)
                                  (equal (browsersession-url sess) raw-url)))
            (do-push? (and push-hist (not is-hist-replay?)))
            (prev-url (browsersession-url sess))
-           (hb (if (and do-push? (> (len prev-url) 0) (not (equal prev-url raw-url)))
+           (hb (if (and do-push? (fx> (len prev-url) 0) (not (equal prev-url raw-url)))
                  (cons prev-url (browsersession-hist-back sess))
                  (browsersession-hist-back sess)))
            (hf (if do-push? nil (browsersession-hist-fwd sess)))
@@ -173,7 +173,7 @@
            (s1 (make-browsersession raw-url orig doc rep st0 (map) 0 (browsersession-font sess) 0
                  (browsersession-w-px sess) (browsersession-h-px sess) (browsersession-bg-rgba sess)
                  (browsersession-safe-reader sess) hb hf nil (vec) (vec) nil ""
-                 (browsersession-policy sess) (+ (browsersession-gen sess) 1) nil)))
+                 (browsersession-policy sess) (fx+ (browsersession-gen sess) 1) nil)))
       (relayout-session s1)))
 
   ;; Load, parse, audit, layout, and commit an .aml source document.
@@ -277,7 +277,7 @@
             (res/Ok sess)
             (let ((hk (pt/hitentry-kind hit)) (tgt (pt/hitentry-target-idx hit)))
               (cond
-                ((= hk (pt/HIT-LINK))
+                ((fx= hk (pt/HIT-LINK))
                  (let ((raw-href (if (null rb) "" (find-link-url rb (pt/hitentry-node-id hit))))
                        (upol (sv/auditpolicy-url-policy (browsersession-policy sess))))
                    (match (u/sec-url-parse (browsersession-url sess) upol)
@@ -296,13 +296,13 @@
                                    fr (browsersession-tile-hashes sess) (browsersession-prev-tile-hashes sess)
                                    (browsersession-last-effects sess) (u/safeurl-canonical next-su)
                                    (browsersession-policy sess) (browsersession-gen sess) rb))))))))
-                ((= hk (pt/HIT-ACTION))
+                ((fx= hk (pt/HIT-ACTION))
                  (let ((actn (ast/amldoc-actn doc)) (st (browsersession-vm-state sess)))
                    (if (or (null actn) (null st))
                      (res/Ok sess)
                      (let* ((lims (lim/browser-clamp-limits (sv/auditpolicy-limits (browsersession-policy sess))))
                             (rep (browsersession-report sess))
-                            (allow-eff (and (not (null rep)) (>= (sv/secreport-risk-tier rep) 2))))
+                            (allow-eff (and (not (null rep)) (fx>= (sv/secreport-risk-tier rep) 2))))
                        (match (vm/aml-vm-run-handler actn st tgt (vm/VI64 0) allow-eff lims)
                          ((res/Err e) (res/Err e))
                          ((res/Ok run-ok)
@@ -335,26 +335,26 @@
 
   ;; Update a reactive AMLV1 string or i64 state field cleanly (e.g. from text input) and re-layout.
   (def- set-vec-idx ((v (vec vm/VmVal)) (idx i64) (val vm/VmVal) (i i64) (n i64) (acc (list vm/VmVal))) -> (vec vm/VmVal)
-    (if (>= i n)
+    (if (fx>= i n)
       (apply vec (reverse acc))
-      (set-vec-idx v idx val (+ i 1) n (cons (if (= i idx) val (at v i)) acc))))
+      (set-vec-idx v idx val (fx+ i 1) n (cons (if (fx= i idx) val (at v i)) acc))))
 
   ;; Lookup declared type_tag for state field `idx`, or -1 if out of bounds.
   (def- field-tag-at ((fs (list ast/AmlStateField)) (idx i64)) -> i64
-    (cond ((null fs) -1) ((= idx 0) (ast/amlstatefield-type-tag (car fs))) (t (field-tag-at (cdr fs) (- idx 1)))))
+    (cond ((null fs) -1) ((fx= idx 0) (ast/amlstatefield-type-tag (car fs))) (t (field-tag-at (cdr fs) (fx- idx 1)))))
 
   ;; Compute total byte size of all VStr values in a VmState fields vector (enforcing <= 512 KiB).
   (def- total-state-str-bytes ((fs (vec vm/VmVal)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let ((add (match (at fs i) ((vm/VStr s) (len s)) (_ 0))))
-        (total-state-str-bytes fs (fx+ i 1) n (+ acc add)))))
+        (total-state-str-bytes fs (fx+ i 1) n (fx+ acc add)))))
 
   (def- vm-val-matches-tag? ((val vm/VmVal) (tt i64)) -> bool
     (match val
-      ((vm/VI64 _) (= tt (ast/FT-I64)))
-      ((vm/VBool _) (= tt (ast/FT-BOOL)))
-      ((vm/VStr _) (= tt (ast/FT-STR)))
+      ((vm/VI64 _) (fx= tt (ast/FT-I64)))
+      ((vm/VBool _) (fx= tt (ast/FT-BOOL)))
+      ((vm/VStr _) (fx= tt (ast/FT-STR)))
       (_ nil)))
 
   ;; Update a reactive AMLV1 state field with strict schema type_tag and 64 KiB / 512 KiB string caps (M7 fix).
@@ -365,14 +365,14 @@
         (let ((actn (ast/amldoc-actn doc)) (fs (vm/vmstate-fields st)))
           (cond
             ((null actn) (res/Err "ERR_STATE: active document has no ACTN schema"))
-            ((or (< idx 0) (>= idx (len fs))) (res/Err "ERR_STATE: state field index out of bounds"))
+            ((or (fx< idx 0) (fx>= idx (len fs))) (res/Err "ERR_STATE: state field index out of bounds"))
             ((not (vm-val-matches-tag? val (field-tag-at (ast/amlactn-fields actn) idx)))
              (res/Err "ERR_VM_TYPE: input value does not match declared state field type_tag"))
-            ((match val ((vm/VStr s) (> (len s) 65536)) (_ nil))
+            ((match val ((vm/VStr s) (fx> (len s) 65536)) (_ nil))
              (res/Err "ERR_LIMIT: input string exceeds 64 KiB per-field cap"))
             (t
              (let ((fs2 (set-vec-idx fs idx val 0 (len fs) nil)))
-               (if (> (total-state-str-bytes fs2 0 (len fs2) 0) 524288)
+               (if (fx> (total-state-str-bytes fs2 0 (len fs2) 0) 524288)
                  (res/Err "ERR_LIMIT: total reactive state string bytes exceed 512 KiB")
                  (let* ((st2 (vm/make-vmstate fs2 (vm/vmstate-cum-fuel st)))
                         (s1 (make-browsersession (browsersession-url sess) (browsersession-origin sess)
@@ -401,7 +401,7 @@
       (if (null src)
         (cons sess "")
         (let* ((tgt (car src))
-               (dst (if (> (len (browsersession-url sess)) 0) (cons (browsersession-url sess) dst0) dst0))
+               (dst (if (fx> (len (browsersession-url sess)) 0) (cons (browsersession-url sess) dst0) dst0))
                (s1 (make-browsersession tgt (browsersession-origin sess) (browsersession-doc sess)
                      (browsersession-report sess) (browsersession-vm-state sess)
                      (browsersession-bitmaps sess) (browsersession-bitmap-bytes sess)

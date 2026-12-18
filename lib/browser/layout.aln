@@ -169,18 +169,17 @@
           ((and (fx= k (ast/PK-MEDIA-DARK)) (not (eq (fx= v 1) dark))) nil)
           (t (media-matches-props? (cdr ps) vw-q4 dark))))))
 
-  ;; Default semantic font-size in Q4 when ComputedStyle uses the 256 Q4 (16 px) default (inlined at every call site).
-  (defmacro effective-font-size-q4 (kind st)
-    `(let ((k# ,kind) (fs# (ast/computedstyle-font-size-q4 ,st)))
-       (cond
-         ((not (fx= fs# 256)) (if (fx<= fs# 0) 256 fs#))
-         ((fx= k# (ast/NK-H1)) 512)
-         ((fx= k# (ast/NK-H2)) 384)
-         ((fx= k# (ast/NK-H3)) 320)
-         ((fx= k# (ast/NK-H4)) 288)
-         ((fx= k# (ast/NK-CODE)) 224)
-         ((fx= k# (ast/NK-PRE)) 224)
-         (t 256))))
+  ;; Default semantic font-size in Q4 when ComputedStyle uses the 256 Q4 (16 px) default.
+  (def- effective-font-size-q4 ((kind i64) (st ast/ComputedStyle)) -> i64
+    (let ((fs (ast/computedstyle-font-size-q4 st)))
+      (cond
+        ((not (fx= fs 256)) (if (fx<= fs 0) 256 fs))
+        ((fx= kind (ast/NK-H1)) 512)
+        ((fx= kind (ast/NK-H2)) 384)
+        ((fx= kind (ast/NK-H3)) 320)
+        ((fx= kind (ast/NK-H4)) 288)
+        ((or (fx= kind (ast/NK-CODE)) (fx= kind (ast/NK-PRE))) 224)
+        (t 256))))
 
   ;; Resolve dynamic text for NK-BIND-TEXT against VmState, or return static node text.
   (def- resolve-node-text ((nd ast/AmlNode) (actn (? ast/AmlActn)) (env LayoutEnv)) -> str
@@ -658,25 +657,51 @@
         (t
          (layout-flow-step nd k st bx by box-w cx cy cw pt pb mb nid)))))
 
+  ;; Build a finished container `LayLeaf` box from common geometry, style, children, and effective height.
+  (def- make-leaf-box ((fnid i64) (k i64) (bx i64) (by i64) (box-w i64) (fh i64) (st ast/ComputedStyle)
+                       (txt str) (aid i64) (link-url str) (kids (list LayoutBox)) (eff-h i64) (nid i64)) -> LayStep
+    (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st txt nil aid link-url kids eff-h) nid))
+
+  ;; Shared grid row-advance step for `LFGridU` (uniform) and `LFGridT` (track-sized): returns unboxed `(values acc2 ny nc nrh nrc nrm)` (zero heap allocation).
+  (def- advance-grid-row ((ch LayoutBox) (y1 i64) (c0 i64) (span i64) (ncols i64) (gap i64)
+                          (rh0 i64) (rc0 i64) (rm0 bool) (acc0 (list LayoutBox)))
+      -> (values (list LayoutBox) i64 i64 i64 i64 bool)
+    (let* ((bh (rectq4-h (layoutbox-rect ch)))
+           (rm1 (or rm0 (and (fx> rc0 0) (not (fx= bh rh0)))))
+           (rh1 (if (fx> bh rh0) bh rh0))
+           (nxt-col (fx+ c0 span)) (rc1 (fx+ rc0 1)) (acc1 (cons ch acc0))
+           (full? (fx>= nxt-col ncols))
+           (acc2 (if (and full? rm1) (stretch-top-k acc1 rc1 rh1 nil) acc1))
+           (ny (if full? (qadd (qadd y1 rh1) gap) y1)))
+      (values acc2 ny (if full? 0 nxt-col) (if full? 0 rh1) (if full? 0 rc1) (if full? nil rm1))))
+
+  ;; Finalize a grid container once all children are laid out (shared by `LFGridU` and `LFGridT`).
+  (def- finish-grid-leaf ((fnid i64) (k i64) (st ast/ComputedStyle) (bx i64) (by i64) (box-w i64)
+                          (pb i64) (mb i64) (aid i64) (ny i64) (nrh i64) (nrc i64) (nrm bool)
+                          (acc2 (list LayoutBox)) (nid i64)) -> LayStep
+    (let* ((facc (if (and nrm (fx> nrc 0)) (stretch-top-k acc2 nrc nrh nil) acc2))
+           (end-y (if (fx> nrh 0) (qadd ny nrh) ny))
+           (auto-h (qadd (qsub end-y by) pb))
+           (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
+      (make-leaf-box fnid k bx by box-w fh st "" aid "" (reverse facc) (qadd fh mb) nid)))
+
   ;; Advance top container frame with finished child `ch`, returning LayLeaf (frame done) or LayPush (next child).
   (def- layout-advance-frame ((fr LayFrame) (ch LayoutBox) (lc LCtx) (nid i64)) -> LayStep
     (match fr
       ((LFFlow mode fnid k st bx by box-w cx cur-y cw gap pb mb line-h saved-ch txt aid link-url rem acc)
        (let ((y1 (qadd cur-y (rectq4-h (layoutbox-rect ch)))) (acc1 (cons ch acc)))
          (if (null rem)
-           (let* ((h0 (ast/computedstyle-h-q4 st)) (kids (reverse acc1)))
+           (let* ((h0 (ast/computedstyle-h-q4 st)) (kids (reverse acc1)) (auto-h (qadd (qsub y1 by) pb)))
              (cond
                ((fx= mode 1)
-                (let* ((ch-q (qadd (qsub y1 by) pb))
-                       (fh (if (fx>= h0 0) h0 (qmin ch-q (layoutenv-viewport-h-q4 (lctx-env lc))))))
-                  (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st "" nil aid "" kids (qadd ch-q mb)) nid)))
+                (let ((fh (if (fx>= h0 0) h0 (qmin auto-h (layoutenv-viewport-h-q4 (lctx-env lc))))))
+                  (make-leaf-box fnid k bx by box-w fh st "" aid "" kids (qadd auto-h mb) nid)))
                ((fx= mode 2)
                 (let ((fh (if (fx>= h0 0) h0 (qmin saved-ch (layoutenv-viewport-h-q4 (lctx-env lc))))))
-                  (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st "" nil aid "" kids saved-ch) nid)))
+                  (make-leaf-box fnid k bx by box-w fh st "" aid "" kids saved-ch nid)))
                (t
-                (let* ((auto-h (qadd (qsub y1 by) pb))
-                       (fh (if (fx>= h0 0) h0 (qmax line-h auto-h))))
-                  (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st txt nil aid link-url kids (qadd fh mb)) nid)))))
+                (let ((fh (if (fx>= h0 0) h0 (qmax line-h auto-h))))
+                  (make-leaf-box fnid k bx by box-w fh st txt aid link-url kids (qadd fh mb) nid)))))
            (let ((yn (qadd y1 gap)))
              (LayPush (LFFlow mode fnid k st bx by box-w cx yn cw gap pb mb line-h saved-ch txt aid link-url (cdr rem) acc1)
                (car rem) cx yn cw nid)))))
@@ -686,7 +711,7 @@
          (if (null rem)
            (let* ((auto-h (qadd (qadd mh1 pt) pb))
                   (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
-             (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st "" nil aid "" (reverse acc1) (qadd fh mb)) nid))
+             (make-leaf-box fnid k bx by box-w fh st "" aid "" (reverse acc1) (qadd fh mb) nid))
            (let* ((x0 (qadd nx gap)) (rem-w (qmax 0 (qsub cw (qsub x0 nx)))))
              (LayPush (LFHStack fnid k st bx by box-w x0 cy cw gap pt pb mb mh1 aid (cdr rem) acc1)
                (car rem) x0 cy rem-w nid)))))
@@ -696,7 +721,7 @@
          (if (null rem)
            (let* ((end-y (qadd cur-y rh1)) (auto-h (qadd (qsub end-y by) pb))
                   (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
-             (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st "" nil aid "" (reverse acc1) (qadd fh mb)) nid))
+             (make-leaf-box fnid k bx by box-w fh st "" aid "" (reverse acc1) (qadd fh mb) nid))
            (let* ((nnd (car rem)) (cst (lctx-style lc (ast/amlnode-style-id nnd)))
                   (est-w (let ((cw0 (ast/computedstyle-w-q4 cst))) (if (fx>= cw0 0) cw0 cw)))
                   (x-try (qadd nx gap))
@@ -706,39 +731,17 @@
              (LayPush (LFHWrap fnid k st bx by box-w x-base x0 y0 cw gap pb mb rh0 aid (cdr rem) acc1)
                nnd x0 y0 rem-w nid)))))
       ((LFGridU fnid k st bx by box-w x0 cx0 y1 c0 span ncols col-w col-step gap pb mb rh0 rc0 rm0 aid rem acc0)
-       (let* ((bh (rectq4-h (layoutbox-rect ch)))
-              (rm1 (or rm0 (and (fx> rc0 0) (not (fx= bh rh0)))))
-              (rh1 (if (fx> bh rh0) bh rh0))
-              (nxt-col (fx+ c0 span)) (rc1 (fx+ rc0 1)) (acc1 (cons ch acc0))
-              (full? (fx>= nxt-col ncols))
-              (acc2 (if (and full? rm1) (stretch-top-k acc1 rc1 rh1 nil) acc1))
-              (ny (if full? (qadd (qadd y1 rh1) gap) y1))
-              (nc (if full? 0 nxt-col))
-              (ncx (cond (full? x0) ((fx= span 1) (qadd cx0 col-step)) (t (qadd x0 (fx* nxt-col col-step)))))
-              (nrh (if full? 0 rh1)) (nrc (if full? 0 rc1)) (nrm (if full? nil rm1)))
+       (bind ((acc2 (list LayoutBox)) (ny i64) (nc i64) (nrh i64) (nrc i64) (nrm bool))
+             (advance-grid-row ch y1 c0 span ncols gap rh0 rc0 rm0 acc0)
          (if (null rem)
-           (let* ((facc (if (and nrm (fx> nrc 0)) (stretch-top-k acc2 nrc nrh nil) acc2))
-                  (end-y (if (fx> nrh 0) (qadd ny nrh) ny))
-                  (auto-h (qadd (qsub end-y by) pb))
-                  (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
-             (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st "" nil aid "" (reverse facc) (qadd fh mb)) nid))
-           (grid-u-push fnid k st bx by box-w x0 ncx ny nc ncols col-w col-step gap pb mb nrh nrc nrm aid rem acc2 nid))))
+           (finish-grid-leaf fnid k st bx by box-w pb mb aid ny nrh nrc nrm acc2 nid)
+           (let ((ncx (cond ((fx= nc 0) x0) ((fx= span 1) (qadd cx0 col-step)) (t (qadd x0 (fx* nc col-step))))))
+             (grid-u-push fnid k st bx by box-w x0 ncx ny nc ncols col-w col-step gap pb mb nrh nrc nrm aid rem acc2 nid)))))
       ((LFGridT fnid k st bx by box-w col-xs col-ws y1 c0 span ncols gap pb mb rh0 rc0 rm0 aid rem acc0)
-       (let* ((bh (rectq4-h (layoutbox-rect ch)))
-              (rm1 (or rm0 (and (fx> rc0 0) (not (fx= bh rh0)))))
-              (rh1 (if (fx> bh rh0) bh rh0))
-              (nxt-col (fx+ c0 span)) (rc1 (fx+ rc0 1)) (acc1 (cons ch acc0))
-              (full? (fx>= nxt-col ncols))
-              (acc2 (if (and full? rm1) (stretch-top-k acc1 rc1 rh1 nil) acc1))
-              (ny (if full? (qadd (qadd y1 rh1) gap) y1))
-              (nc (if full? 0 nxt-col))
-              (nrh (if full? 0 rh1)) (nrc (if full? 0 rc1)) (nrm (if full? nil rm1)))
+       (bind ((acc2 (list LayoutBox)) (ny i64) (nc i64) (nrh i64) (nrc i64) (nrm bool))
+             (advance-grid-row ch y1 c0 span ncols gap rh0 rc0 rm0 acc0)
          (if (null rem)
-           (let* ((facc (if (and nrm (fx> nrc 0)) (stretch-top-k acc2 nrc nrh nil) acc2))
-                  (end-y (if (fx> nrh 0) (qadd ny nrh) ny))
-                  (auto-h (qadd (qsub end-y by) pb))
-                  (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
-             (LayLeaf (make-layoutbox fnid k (make-rectq4 bx by box-w fh) st "" nil aid "" (reverse facc) (qadd fh mb)) nid))
+           (finish-grid-leaf fnid k st bx by box-w pb mb aid ny nrh nrc nrm acc2 nid)
            (grid-t-push fnid k st bx by box-w col-xs col-ws ny nc ncols gap pb mb nrh nrc nrm aid rem acc2 nid))))))
 
   ;; Single-function self-tail-recursive layout loop (O(1) stack on Wasm32 --wasm-no-tail-call).
