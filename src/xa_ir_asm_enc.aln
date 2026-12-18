@@ -104,7 +104,7 @@
     ((104 105 186) 3)
     ((106 111 121 126 127 134) (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     ((107 122 128) (fx+ 4 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
-    ((291 292 293 294 295 296 297 298 299 300 301 302 303 304) (xa-evex-zmm-size ins))
+    ((291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 321 322 323 324 325) (xa-evex-zmm-size ins))
     ((108 109 110 113 123 124 125 129 130 131 132 133 161 162) 5)
     ((112 253 254 255 257 258 264 270 274 275 276 278) 6)
     (265 7)
@@ -120,7 +120,7 @@
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
     ((164 165 166 167 172 173 174 175 176 177 178 212 213 214 249 250 251 252 256 259 260 268 269 271 272 273 277 289 290) 5)
-    ((169 170 198 200 202) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
+    ((169 170 198 200 202 319 320) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
     (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     ((155 156 239)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
@@ -381,8 +381,8 @@
        (case op (152 111) (153 109) (154 254) (168 239) (179 252) (181 100) (192 212) (193 251) (194 92)
          (195 219) (199 250) (201 93) (203 95) (204 102) (205 244) (206 98) (208 94) (else 81))
        (nth 1 ins) (nth 2 ins) acc))
-    ((169 170 198 200 202)
-     (xa-enc-0f-xx-raw (case op (169 88) (170 89) (198 92) (200 93) (else 95)) (nth 1 ins) (nth 2 ins) acc))
+    ((169 170 198 200 202 319 320)
+     (xa-enc-0f-xx-raw (case op (169 88) (170 89) (198 92) (200 93) (202 95) (319 94) (else 81)) (nth 1 ins) (nth 2 ins) acc))
     ((158 159 160 240 241 242)
      (xa-enc-0f38-xx-raw (case op (158 203) (159 204) (160 205) (240 200) (241 201) (else 202)) (nth 1 ins) (nth 2 ins) acc))
     (155 (xa-enc-xxi-raw 102 112 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
@@ -455,7 +455,7 @@
   (let ((op (car ins)))
     (cond ((fx< op 80) (xa-enc-inst-raw-low ins vaddr lbls acc))
           ((fx< op 130) (xa-enc-inst-raw-mid ins vaddr lbls acc))
-          ((and (fx>= op 291) (fx<= op 304)) (xa-enc-evex-zmm-raw op ins acc))
+          ((or (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 325))) (xa-enc-evex-zmm-raw op ins acc))
           ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278))) (xa-enc-avx2-int-raw op ins acc))
           (t (xa-enc-inst-raw-high ins vaddr lbls acc)))))
 
@@ -751,7 +751,7 @@
       (cons (xa-pk4 pfx 15 opc2 mrm) acc))))
 
 ;; Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
-(def- xa-chk-u8 (n what)
+(def xa-chk-u8 (n what)
   (if (and (numberp n) (not (f64p n)) (>= n 0) (<= n 255))
     n
     (error (cat "Invalid u8 immediate in " what ": " (str n)))))
@@ -859,7 +859,7 @@
     (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
 
 ;; Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
-(def- xa-enc-vex-yyy-pp-raw (m5 pp w opc ydst ysrc1 ysrc2 acc)
+(def xa-enc-vex-yyy-pp-raw (m5 pp w opc ydst ysrc1 ysrc2 acc)
   (xa-enc-vex-rrr-pp-raw m5 pp w 1 opc ydst ysrc1 ysrc2 acc))
 
 ;; Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
@@ -878,7 +878,7 @@
   (xa-enc-vex-ymem-pp-raw m5 1 opc yreg base disp acc))
 
 ;; Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
-(def- xa-enc-vex-yy-pp-raw (m5 pp opc dst src acc)
+(def xa-enc-vex-yy-pp-raw (m5 pp opc dst src acc)
   (let* ((b1 (xa-vex-b1 (xa-reg-hi dst) (xa-reg-hi src) m5))
          (b2 (xa-vex-b2-pp 0 0 1 pp))
          (mrm (xa-modrm 3 (xa-reg-lo dst) (xa-reg-lo src))))
@@ -1110,7 +1110,7 @@
 ;; store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
 ;; a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
 (def- xa-xidx-size (ins)
-  (if (and (fx>= (car ins) 210) (fx= (nth 6 ins) 4))
+  (if (and (fx>= (car ins) 210) (fx>= (nth 6 ins) 4))
     (fx+ 5 (xa-evex-sib-tail-len (if (fx= (car ins) 211) (nth 1 ins) (nth 2 ins)) (nth 4 ins) 6))
     (fx+ (if (or (and (fx>= (car ins) 210) (fx>= (nth 6 ins) 2)) (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8) (fx>= (nth 3 ins) 8)) 4 3)
          (xa-idx-disp-tail-len (if (fx= (car ins) 211) (nth 1 ins) (nth 2 ins)) (nth 4 ins)))))
@@ -1152,12 +1152,12 @@
          (b (if st-p (nth 1 ins) (nth 2 ins))) (i (if st-p (nth 2 ins) (nth 3 ins))) (k (nth 6 ins))
          (opc (cond ((fx= (fxand k 1) 0) (if st-p 17 16)) (st-p 127) (t 111))))
     (cond
-      ((not (and (fx>= k 0) (fx<= k 4))) (error (cat "Invalid SIB vector move kind (0..4): " (str k))))
+      ((not (and (fx>= k 0) (fx<= k 5))) (error (cat "Invalid SIB vector move kind (0..5): " (str k))))
       ((fx< k 2) (xa-enc-pfx-xidx-raw (if (fx= k 0) 102 243) opc x b i (nth 5 ins) (nth 4 ins) acc))
-      ((fx= k 4)
+      ((fx>= k 4)
        (let ((xc (xa-chk-reg16 x "vsib")) (bc (xa-chk-reg16 b "vsib")) (ic (xa-chk-sib-idx i (nth 5 ins))))
          (xa-enc-evex-sib-tail-raw (xa-reg-lo xc) bc ic (nth 5 ins) (nth 4 ins) 6
-           (cons (xa-pk5 98 (xa-evex-p0 1 xc ic bc) 253 72 (if st-p 17 16)) acc))))
+           (cons (xa-pk5 98 (xa-evex-p0 1 xc ic bc) (if (fx= k 4) 253 124) 72 (if st-p 17 16)) acc))))
       (t
        (let ((xc (xa-chk-reg16 x "vsib")) (bc (xa-chk-reg16 b "vsib")) (ic (xa-chk-sib-idx i (nth 5 ins))))
          (xa-enc-sib-tail-raw (xa-reg-lo xc) bc ic (nth 5 ins) (nth 4 ins)
