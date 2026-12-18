@@ -534,58 +534,76 @@ static bool csv_has_token(const char *opts, const char *tok) {
     return false;
 }
 
-/* Parse /proc/self/mountinfo content for (dev_major, dev_minor) per section 4 allowlist. */
+/* Parse /proc/self/mountinfo content for (dev_major, dev_minor) per section 4 allowlist.
+ * Fails closed to ADM_DUR_CLASS_TERM if any matching mount entry degrades barriers, omits
+ * required options, uses an unallowlisted fstype, or cannot be parsed cleanly. */
 uint8_t adm_store_parse_mountinfo_class(const char *mountinfo_text, unsigned long dev_major, unsigned long dev_minor) {
     if (mountinfo_text == NULL) {
         return ADM_DUR_CLASS_TERM;
     }
     char want_dev[64];
     snprintf(want_dev, sizeof(want_dev), "%lu:%lu", dev_major, dev_minor);
+    size_t want_len = strlen(want_dev);
+    bool found = false;
     const char *line = mountinfo_text;
     while (*line != '\0') {
         const char *nl = strchr(line, '\n');
         size_t llen = (nl != NULL) ? (size_t)(nl - line) : strlen(line);
-        if (llen > 0u && llen < 2048u) {
-            char buf[2048];
-            memcpy(buf, line, llen);
-            buf[llen] = '\0';
-            /* Fields: 1:id 2:parent 3:major:minor 4:root 5:mount 6:mount_opts ... "-" fstype src super_opts */
-            char *save = NULL;
-            char *f1 = strtok_r(buf, " ", &save);
-            char *f2 = strtok_r(NULL, " ", &save);
-            char *f3 = strtok_r(NULL, " ", &save);
-            char *f4 = strtok_r(NULL, " ", &save);
-            char *f5 = strtok_r(NULL, " ", &save);
-            char *f6 = strtok_r(NULL, " ", &save);
-            (void)f1;
-            (void)f2;
-            (void)f4;
-            (void)f5;
-            if (f3 != NULL && f6 != NULL && strcmp(f3, want_dev) == 0) {
-                char *tok = strtok_r(NULL, " ", &save);
-                while (tok != NULL && strcmp(tok, "-") != 0) {
-                    tok = strtok_r(NULL, " ", &save);
+        if (llen > 0u) {
+            if (llen >= 2048u) {
+                for (size_t pos = 0u; pos + want_len <= llen; pos++) {
+                    if (memcmp(line + pos, want_dev, want_len) == 0 &&
+                        (pos == 0u || line[pos - 1u] == ' ') &&
+                        (pos + want_len == llen || line[pos + want_len] == ' ')) {
+                        return ADM_DUR_CLASS_TERM;
+                    }
                 }
-                char *fstype = (tok != NULL) ? strtok_r(NULL, " ", &save) : NULL;
-                char *src = (fstype != NULL) ? strtok_r(NULL, " ", &save) : NULL;
-                char *sopts = (src != NULL) ? strtok_r(NULL, " ", &save) : NULL;
-                (void)src;
-                if (fstype != NULL && sopts != NULL) {
+            } else {
+                char buf[2048];
+                memcpy(buf, line, llen);
+                buf[llen] = '\0';
+                /* Fields: 1:id 2:parent 3:major:minor 4:root 5:mount 6:mount_opts ... "-" fstype src super_opts */
+                char *save = NULL;
+                char *f1 = strtok_r(buf, " ", &save);
+                char *f2 = strtok_r(NULL, " ", &save);
+                char *f3 = strtok_r(NULL, " ", &save);
+                char *f4 = strtok_r(NULL, " ", &save);
+                char *f5 = strtok_r(NULL, " ", &save);
+                char *f6 = strtok_r(NULL, " ", &save);
+                (void)f1;
+                (void)f2;
+                (void)f4;
+                (void)f5;
+                if (f3 != NULL && f6 != NULL && strcmp(f3, want_dev) == 0) {
+                    char *tok = strtok_r(NULL, " ", &save);
+                    while (tok != NULL && strcmp(tok, "-") != 0) {
+                        tok = strtok_r(NULL, " ", &save);
+                    }
+                    char *fstype = (tok != NULL) ? strtok_r(NULL, " ", &save) : NULL;
+                    char *src = (fstype != NULL) ? strtok_r(NULL, " ", &save) : NULL;
+                    char *sopts = (src != NULL) ? strtok_r(NULL, " ", &save) : NULL;
+                    (void)src;
+                    if (fstype == NULL || sopts == NULL) {
+                        return ADM_DUR_CLASS_TERM;
+                    }
                     bool nobar = csv_has_token(f6, "nobarrier") || csv_has_token(f6, "barrier=0") ||
                                  csv_has_token(sopts, "nobarrier") || csv_has_token(sopts, "barrier=0");
+                    bool line_power = false;
                     if (strcmp(fstype, "ext4") == 0) {
-                        return nobar ? ADM_DUR_CLASS_TERM : ADM_DUR_CLASS_POWER;
-                    }
-                    if (strcmp(fstype, "f2fs") == 0) {
+                        line_power = !nobar;
+                    } else if (strcmp(fstype, "f2fs") == 0) {
                         bool ckpt_off = csv_has_token(f6, "checkpoint=disable") ||
                                         csv_has_token(sopts, "checkpoint=disable");
                         bool fsync_ok = csv_has_token(f6, "fsync_mode=posix") ||
                                         csv_has_token(f6, "fsync_mode=strict") ||
                                         csv_has_token(sopts, "fsync_mode=posix") ||
                                         csv_has_token(sopts, "fsync_mode=strict");
-                        return (!nobar && !ckpt_off && fsync_ok) ? ADM_DUR_CLASS_POWER : ADM_DUR_CLASS_TERM;
+                        line_power = (!nobar && !ckpt_off && fsync_ok);
                     }
-                    return ADM_DUR_CLASS_TERM;
+                    if (!line_power) {
+                        return ADM_DUR_CLASS_TERM;
+                    }
+                    found = true;
                 }
             }
         }
@@ -594,7 +612,7 @@ uint8_t adm_store_parse_mountinfo_class(const char *mountinfo_text, unsigned lon
         }
         line = nl + 1;
     }
-    return ADM_DUR_CLASS_TERM;
+    return found ? ADM_DUR_CLASS_POWER : ADM_DUR_CLASS_TERM;
 }
 
 static bool find_nearest_existing_dir(const char *path, char *out, size_t out_cap) {
@@ -1457,6 +1475,17 @@ static AdmStatus ancestry_flush(AdmStore *store, uint8_t cls) {
     }
     pthread_mutex_unlock(&store->mu);
 
+    /* When root_path equals container_path, no parent sits strictly inside the container
+     * (root_fd itself is flushed by creation_barrier/destruction_barrier); never climb above container_path. */
+    if (store->container_path[0] != '\0' && strcmp(store->root_path, store->container_path) == 0) {
+        pthread_mutex_lock(&store->mu);
+        if (store->ancestry_flushed_class < cls) {
+            store->ancestry_flushed_class = cls;
+        }
+        pthread_mutex_unlock(&store->mu);
+        return ADM_OK;
+    }
+
     /* Flush parent of root_path up to container_path (inclusive). */
     char cur[1024];
     strcpy(cur, store->root_path);
@@ -1558,7 +1587,8 @@ static AdmStatus destruction_barrier(AdmStore *store, int root_fd, int name_fd, 
     return ADM_OK;
 }
 
-static AdmStatus delete_edition_contents_except(AdmStore *store, int ed_fd, const char *keep_name) {
+static AdmStatus delete_edition_contents_except_depth(AdmStore *store, int ed_fd, const char *keep_name,
+                                                      bool allow_vec_staging) {
     for (;;) {
         int dupfd = dup(ed_fd);
         if (dupfd < 0) {
@@ -1570,44 +1600,51 @@ static AdmStatus delete_edition_contents_except(AdmStore *store, int ed_fd, cons
             return ADM_ERR_PERSIST_FAILED;
         }
         rewinddir(dir);
-        char target[256];
-        target[0] = '\0';
+        char batch[64][256];
+        size_t bcnt = 0u;
         struct dirent *de;
-        while ((de = readdir(dir)) != NULL) {
+        while (bcnt < 64u && (de = readdir(dir)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
                 continue;
             }
             if (keep_name != NULL && strcmp(de->d_name, keep_name) == 0) {
                 continue;
             }
-            strncpy(target, de->d_name, sizeof(target) - 1u);
-            target[sizeof(target) - 1u] = '\0';
-            break;
+            strncpy(batch[bcnt], de->d_name, sizeof(batch[bcnt]) - 1u);
+            batch[bcnt][sizeof(batch[bcnt]) - 1u] = '\0';
+            bcnt++;
         }
         closedir(dir);
-        if (target[0] == '\0') {
+        if (bcnt == 0u) {
             return ADM_OK;
         }
-        if (strcmp(target, "vec_staging") == 0) {
-            int sfd = openat(ed_fd, "vec_staging", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (sfd >= 0) {
-                AdmStatus sst = delete_edition_contents_except(store, sfd, NULL);
-                close(sfd);
-                if (sst != ADM_OK) {
-                    return sst;
+        for (size_t i = 0u; i < bcnt; i++) {
+            const char *target = batch[i];
+            if (allow_vec_staging && strcmp(target, "vec_staging") == 0) {
+                int sfd = openat(ed_fd, "vec_staging", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if (sfd >= 0) {
+                    AdmStatus sst = delete_edition_contents_except_depth(store, sfd, NULL, false);
+                    close(sfd);
+                    if (sst != ADM_OK) {
+                        return sst;
+                    }
+                    AdmStatus rst = safe_unlinkat(store, ed_fd, "vec_staging", true, NULL);
+                    if (rst != ADM_OK) {
+                        return rst;
+                    }
+                    continue;
                 }
-                AdmStatus rst = safe_unlinkat(store, ed_fd, "vec_staging", true, NULL);
-                if (rst != ADM_OK) {
-                    return rst;
-                }
-                continue;
+            }
+            AdmStatus st = safe_unlinkat(store, ed_fd, target, false, NULL);
+            if (st != ADM_OK) {
+                return st;
             }
         }
-        AdmStatus st = safe_unlinkat(store, ed_fd, target, false, NULL);
-        if (st != ADM_OK) {
-            return st;
-        }
     }
+}
+
+static AdmStatus delete_edition_contents_except(AdmStore *store, int ed_fd, const char *keep_name) {
+    return delete_edition_contents_except_depth(store, ed_fd, keep_name, true);
 }
 
 static AdmStatus remove_garbage_edition(AdmStore *store, int name_fd, const char *ed_dir) {
@@ -2398,7 +2435,7 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
     if (out->writable && out->ed_fd >= 0) {
         int sfd = openat(out->ed_fd, "vec_staging", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (sfd >= 0) {
-            (void)delete_edition_contents_except(store, sfd, NULL);
+            (void)delete_edition_contents_except_depth(store, sfd, NULL, false);
             close(sfd);
         }
     }
@@ -3176,7 +3213,28 @@ AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
     int fd = (slot_idx == 0) ? h->m0_fd : h->m1_fd;
     const char *fname = (slot_idx == 0) ? "manifest.0" : "manifest.1";
     if (fd < 0) {
-        return ADM_ERR_IO;
+        if (h->ed_fd < 0) {
+            return ADM_ERR_IO;
+        }
+        int nfd = openat(h->ed_fd, fname, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        if (nfd < 0) {
+            if (errno == ELOOP || errno == EISDIR || errno == EEXIST) {
+                return ADM_ERR_CORRUPT;
+            }
+            return errno_to_write_status(errno);
+        }
+        struct stat mst;
+        if (fstat(nfd, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+            close(nfd);
+            return ADM_ERR_CORRUPT;
+        }
+        if (slot_idx == 0) {
+            h->m0_fd = nfd;
+        } else {
+            h->m1_fd = nfd;
+        }
+        h->dir_dirty = true;
+        fd = nfd;
     }
     int werr = 0;
     if (pwrite_all(h->store, fd, fname, slot_bytes, len, 0u, &werr) < 0) {

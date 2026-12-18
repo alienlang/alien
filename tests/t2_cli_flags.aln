@@ -1815,6 +1815,23 @@
                                             "--src" psrc "--out" pout "--pre" pre-e) ""))
          (f3 (chk (and (not (fx= (at r-psf 0) 0)) (s/contains (combined-out r-psf) "not a regular file"))
                   "pack-ptx rejects FIFO inside --src without hanging" f2))
+         (_rmsf (sys-unlink src-fifo))
+         (pvic (sh/path-join hd "pvic"))
+         (pvic-h (sh/path-join pvic "keep.h"))
+         (pwork (sh/path-join hd "pwork"))
+         (_mpv (and (sh/mkdir-p pvic) (sh/mkdir-p pwork) (write-file pvic-h "/* keep */\n")))
+         (r-pt1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+                                            "--src" psrc "--out" (sh/path-join pwork "../pvic") "--pre" pre-e) ""))
+         (r-pt2 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+                                            "--src" psrc "--out" ".." "--pre" pre-e) ""))
+         (r-pt3 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/pack-ptx.aln"
+                                            "--src" psrc "--out" pout "--pre" pre-e
+                                            "--emit-corpus" (sh/path-join pwork "../pvic")) ""))
+         (f3b (chk (and (not (fx= (at r-pt1 0) 0)) (not (fx= (at r-pt2 0) 0)) (not (fx= (at r-pt3 0) 0))
+                        (s/contains (combined-out r-pt1) "unsafe or symlinked --out")
+                        (s/contains (combined-out r-pt3) "unsafe or symlinked --emit-corpus")
+                        (equal (sh/read-file-or pvic-h "") "/* keep */\n"))
+                   "pack-ptx rejects '..' traversal in --out and --emit-corpus without deleting sibling files" f3))
          (r-br1 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-brotli-dict.aln"
                                             "--from" fifo "--out-dir" sreal) ""))
          (r-br2 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-brotli-dict.aln"
@@ -1824,7 +1841,7 @@
          (f4 (chk (and (not (fx= (at r-br1 0) 0)) (not (fx= (at r-br2 0) 0)) (not (fx= (at r-br3 0) 0))
                        (not (s/contains (combined-out r-br2) "Backtrace:"))
                        (not (s/contains (combined-out r-br3) "Backtrace:")))
-                  "gen-brotli-dict rejects FIFO and ELOOP cleanly without hanging or backtrace" f3))
+                  "gen-brotli-dict rejects FIFO and ELOOP cleanly without hanging or backtrace" f3b))
          (r-fp8 (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/gen-cublaslt-fp8.aln"
                                             "--check" eloop-a) ""))
          (f5 (chk (and (not (fx= (at r-fp8 0) 0)) (not (s/contains (combined-out r-fp8) "Backtrace:")))

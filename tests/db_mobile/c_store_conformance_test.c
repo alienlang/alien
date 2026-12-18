@@ -1452,6 +1452,160 @@ static void test_fifo_nonblocking_rejection(const char *tmpdir) {
     adm_store_destroy(&st);
 }
 
+/* --------------------------------------------------------------------------
+ * Test 12: Container-bounded ancestry flush, missing inactive manifest slot
+ * recovery, multi-line mountinfo fail-closed parsing, and bounded directory
+ * cleanup with batched unlink.
+ * -------------------------------------------------------------------------- */
+static void test_store_boundary_and_recovery_regressions(const char *tmpdir) {
+    /* 1. ancestry_flush never climbs above container_path when root_path == container_path. */
+    {
+        char pdir[512], cdir[600];
+        snprintf(pdir, sizeof(pdir), "%s/sealed_parent", tmpdir);
+        snprintf(cdir, sizeof(cdir), "%s/container", pdir);
+        CHECK(mkdir(pdir, 0700) == 0 && mkdir(cdir, 0700) == 0, "b12: mkdir sealed_parent/container");
+        CHECK(chmod(pdir, 0111) == 0, "b12: chmod 0111 parent outside container");
+
+        AdmStore st;
+        CHECK(adm_store_init(&st, cdir, cdir) == ADM_OK, "b12: init root==container");
+        st.faults.override_class = ADM_DUR_CLASS_TERM;
+        uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot0, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "same_root_db", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK,
+              "b12: create_edition succeeds with root==container under 0111 parent");
+        /* Expected dir flushes: init-dir + creation_barrier(ed, name, root) + stable-dir = 5 (0 above container). */
+        CHECK(st.faults.flush_dir_count == 5u, "b12: ancestry_flush performs 0 dir flushes above container_path");
+        CHECK(adm_store_destroy_name(&st, "same_root_db") == ADM_OK,
+              "b12: destroy_name succeeds with root==container under 0111 parent");
+        free(slot0);
+        adm_store_destroy(&st);
+        CHECK(chmod(pdir, 0700) == 0, "b12: restore parent 0700");
+    }
+
+    /* 2. Missing inactive manifest.1 (or manifest.0) is recreated safely on write_manifest_slot; symlink fails CORRUPT. */
+    {
+        char r2[512];
+        snprintf(r2, sizeof(r2), "%s/missing_slot", tmpdir);
+        CHECK(mkdir(r2, 0700) == 0, "b12: mkdir missing_slot");
+        AdmStore st;
+        CHECK(adm_store_init(&st, r2, tmpdir) == ADM_OK, "b12: init missing_slot");
+        st.faults.override_class = ADM_DUR_CLASS_TERM;
+        uint8_t *slot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot, gen_buf, log_buf, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "m1rec", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b12: create m1rec");
+
+        char m1p[1024];
+        snprintf(m1p, sizeof(m1p), "%s/m1rec/ed-%s/manifest.1", r2, eid);
+        CHECK(unlink(m1p) == 0, "b12: unlink inactive manifest.1");
+
+        AdmStoreOpenOpts oo;
+        memset(&oo, 0, sizeof(oo));
+        oo.require_writable = true;
+        AdmStoreHandle h;
+        CHECK(adm_store_open_edition(&st, "m1rec", &oo, &h) == ADM_OK, "b12: open_edition with missing manifest.1");
+        CHECK(h.m0_fd >= 0 && h.m1_fd < 0, "b12: m0 pinned and m1 initially absent");
+
+        make_valid_slot(slot, 2u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 1, slot, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+              "b12: write_manifest_slot recreates missing manifest.1");
+        CHECK(h.m1_fd >= 0, "b12: m1_fd pinned after recreate");
+        adm_store_handle_close(&h);
+
+        /* Re-open after unlinking manifest.0; verify slot 1 wins and slot 0 is recreated on write,
+         * and verify a symlink placed at missing manifest.0 fails closed with ADM_ERR_CORRUPT. */
+        char m0p[1024];
+        snprintf(m0p, sizeof(m0p), "%s/m1rec/ed-%s/manifest.0", r2, eid);
+        CHECK(unlink(m0p) == 0, "b12: unlink inactive manifest.0");
+        CHECK(adm_store_open_edition(&st, "m1rec", &oo, &h) == ADM_OK, "b12: open_edition with missing manifest.0");
+        CHECK(h.m0_fd < 0 && h.m1_fd >= 0, "b12: m1 pinned and m0 initially absent");
+        CHECK(symlink("/nonexistent_target", m0p) == 0, "b12: place symlink at missing manifest.0");
+        make_valid_slot(slot, 3u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_TERM, 4194304u);
+        CHECK(adm_store_handle_write_manifest_slot(&h, 0, slot, ADM_ADMN_SLOT_BYTES) == ADM_ERR_CORRUPT,
+              "b12: write_manifest_slot rejects symlink at missing slot with CORRUPT");
+        CHECK(unlink(m0p) == 0, "b12: remove symlink at manifest.0");
+        CHECK(adm_store_handle_write_manifest_slot(&h, 0, slot, ADM_ADMN_SLOT_BYTES) == ADM_OK,
+              "b12: write_manifest_slot recreates missing manifest.0");
+        adm_store_handle_close(&h);
+        free(slot);
+        adm_store_destroy(&st);
+    }
+
+    /* 3. mountinfo parser scans all matching device lines and fails closed on any degrading or overlong line. */
+    {
+        const char *mi_degrade =
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "11 1 8:1 / /mnt rw,nobarrier - ext4 /dev/sda1 rw,nobarrier\n";
+        CHECK(adm_store_parse_mountinfo_class(mi_degrade, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b12: mountinfo second line nobarrier degrades ext4 to TERM");
+
+        const char *mi_all_ok =
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "11 1 8:1 / /mnt rw - ext4 /dev/sda1 rw\n";
+        CHECK(adm_store_parse_mountinfo_class(mi_all_ok, 8u, 1u) == ADM_DUR_CLASS_POWER,
+              "b12: mountinfo duplicate valid ext4 lines remain POWER");
+
+        const char *mi_malformed_second =
+            "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "11 1 8:1 / /mnt rw no_separator_here\n";
+        CHECK(adm_store_parse_mountinfo_class(mi_malformed_second, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b12: mountinfo malformed second matching line fails closed to TERM");
+
+        char overlong[2400];
+        const char *pfx = "10 1 8:1 / / rw - ext4 /dev/sda1 rw\n11 1 8:1 / /";
+        size_t plen = strlen(pfx);
+        memcpy(overlong, pfx, plen);
+        memset(overlong + plen, 'x', 2200u);
+        memcpy(overlong + plen + 2200u, " rw - ext4 /dev/sda1 rw,nobarrier\n", 35u);
+        CHECK(adm_store_parse_mountinfo_class(overlong, 8u, 1u) == ADM_DUR_CLASS_TERM,
+              "b12: mountinfo overlong matching line fails closed to TERM");
+    }
+
+    /* 4. delete_edition_contents_except refuses nested vec_staging/vec_staging and cleans >80 files across batches. */
+    {
+        char r4[512];
+        snprintf(r4, sizeof(r4), "%s/bounded_del", tmpdir);
+        CHECK(mkdir(r4, 0700) == 0, "b12: mkdir bounded_del");
+        AdmStore st;
+        CHECK(adm_store_init(&st, r4, tmpdir) == ADM_OK, "b12: init bounded_del");
+        uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+        uint8_t gen_buf[64], log_buf[ADM_ADML_HEADER_BYTES];
+        AdmCreateFiles cf;
+        make_create_files(slot0, gen_buf, log_buf, ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, &cf);
+        char eid[32];
+        CHECK(adm_store_create_edition(&st, "vnest", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
+                                       4194304u, &cf, eid, sizeof(eid)) == ADM_OK, "b12: create vnest");
+
+        char vp1[1024], vp2[1200];
+        snprintf(vp1, sizeof(vp1), "%s/vnest/ed-%s/vec_staging", r4, eid);
+        snprintf(vp2, sizeof(vp2), "%s/vec_staging", vp1);
+        CHECK(mkdir(vp1, 0700) == 0 && mkdir(vp2, 0700) == 0, "b12: create nested vec_staging/vec_staging");
+        CHECK(adm_store_destroy_name(&st, "vnest") == ADM_ERR_CORRUPT,
+              "b12: destroy refuses nested vec_staging/vec_staging with CORRUPT");
+        CHECK(rmdir(vp2) == 0, "b12: remove nested vec_staging");
+
+        /* Populate 85 regular files inside vec_staging to exercise multi-batch deletion (>64 entries). */
+        for (int i = 0; i < 85; i++) {
+            char fp[1200];
+            snprintf(fp, sizeof(fp), "%s/f%03d.tmp", vp1, i);
+            int fd = open(fp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            CHECK(fd >= 0, "b12: create batch file");
+            if (fd >= 0) close(fd);
+        }
+        CHECK(adm_store_destroy_name(&st, "vnest") == ADM_OK,
+              "b12: destroy removes valid vec_staging with 85 files cleanly");
+        free(slot0);
+        adm_store_destroy(&st);
+    }
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/adm_conf_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
@@ -1469,6 +1623,7 @@ int main(void) {
     test_storage_hardening_regressions(tmpdir);
     test_admission_trap_and_bridge(tmpdir);
     test_fifo_nonblocking_rejection(tmpdir);
+    test_store_boundary_and_recovery_regressions(tmpdir);
     rm_rf_dir(tmpdir);
 
     if (g_fails != 0) {

@@ -720,13 +720,17 @@
                ((let ((st (at lr 1))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))) t)
                (t (symlink-prefix-p p (fx+ i 1) n)))))))))
 
-;; True when an output directory path is non-empty, NUL-free, not "/" or ".", and has no symlinked prefix.
+;; True when an output directory path is non-empty, NUL-free, not "/" or ".", traversal-free, and has no symlinked prefix.
 (def- safe-out-dir-p ((p str)) -> bool (!fs-ro !try)
   (let ((q (if (fx> (len p) 0) (strip-slashes p (len p)) "")))
     (and (fx> (len q) 0)
          (fx< (bytes-find-byte q 0 0) 0)
          (not (equal q "/"))
          (not (equal q "."))
+         (not (equal q ".."))
+         (not (s/starts-with q "../"))
+         (not (s/ends-with q "/.."))
+         (not (s/contains q "/../"))
          (not (symlink-prefix-p q (if (fx= (byte q 0) 47) 1 0) (len q))))))
 
 ;; Runs the packer with validated options; returns the exit code.
