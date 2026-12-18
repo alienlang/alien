@@ -1210,14 +1210,19 @@ test-otel-runtime: build/alien-compiler build/alien build/alien-run
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/clock_pal_test.aln; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/lib_lifecycle_test.aln
 
-# Run OpenTelemetry core unit tests (-O1/-O2 under --caps none --strict-types) and Wave 3 SDK/exporter E2E suite.
+# Run OpenTelemetry core unit tests (-O1/-O2 under --caps none --strict-types), Wave 3 SDK, and Wave 4 OTLP/gRPC E2E suites.
 test-otel: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	OTEL_TMP=$$(mktemp -d); trap 'rm -rf "$$OTEL_TMP"' EXIT; \
-	./build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/otel/otel_core_test.aln --bin "$$OTEL_TMP/otel_core_o1" && "$$OTEL_TMP/otel_core_o1"; \
-	./build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/otel/otel_core_test.aln --bin "$$OTEL_TMP/otel_core_o2" && "$$OTEL_TMP/otel_core_o2"; \
+	./build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/otel/otel_core_test.aln --bin "$$OTEL_TMP/otel_core_o1"; \
+	O1_OUT=$$("$$OTEL_TMP/otel_core_o1" --call main --args '()'); \
+	printf '%s\n' "$$O1_OUT"; [ "$$(printf '%s\n' "$$O1_OUT" | tail -n 1)" = "0" ]; \
+	./build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/otel/otel_core_test.aln --bin "$$OTEL_TMP/otel_core_o2"; \
+	O2_OUT=$$("$$OTEL_TMP/otel_core_o2" --call main --args '()'); \
+	printf '%s\n' "$$O2_OUT"; [ "$$(printf '%s\n' "$$O2_OUT" | tail -n 1)" = "0" ]; \
 	echo "[OK] test-otel: otel_core_test passed (-O1 and -O2)"; \
-	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave3_sdk_test.aln
+	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave3_sdk_test.aln; \
+	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otlp_grpc_test.aln
 
 # Verify the Init-only OpenTelemetry Lean 4.37.1 proof suites under bench/verify/otel/.
 verify-otel: build/alien-compiler build/alien build/alien-run
