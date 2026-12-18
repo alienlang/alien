@@ -390,11 +390,15 @@
         (call-void "rt_spin_unlock" lk)))
     (routine "rt_acr_tc_fresh" () i64
       (let-mv ((tc i64) (fresh i64)) (call "rt_acr_tc_alloc_ex") (if (== tc 0) (ret 0))
-        (if (== fresh 0) (call-void "rt_acr_clear_tc" tc)) (@s tc 0 tc) (ret tc)))
+        (if (== fresh 0)
+          (progn
+            (call-void "rt_acr_clear_tc" tc)
+            (@s (+ tc 77384) 0 (+ (@l (+ tc 77384) 0) 1))))
+        (@s tc 0 tc) (ret tc)))
     (routine "rt_acr_tc_alloc_ex" () -> (i64 i64) (attrs noguard)
       (let-mv ((tc i64) (fresh i64)) (call "rt_acr_tc_get_ex")
         ($x12 tc
-          (progn (if (== fresh 0) (@s (+ tc 122992) 0 0))
+          (progn (if (== fresh 0) (progn (@s (+ tc 122992) 0 0) (@s (+ tc 77384) 0 (+ (@l (+ tc 77384) 0) 1))))
             ($x9 (mslot (call "rt_acr_mag_slot" 124088))
               (if (and (!= mslot 0) (>= (@gl "acr_tc_cache") 64))
                 (let* ((dp ptr (i64->ptr (+ mslot 24))) (d i64 (+ (load i64 dp 0) 1)))
@@ -827,7 +831,7 @@
                slot (+ srsp (if (!= x64 0) 40 0)))
             ($x12 ($x6 blk 8)
               (call-void "rt_acr_dimg_restore" act blk ntc top nfresh)
-              (progn ($x13 nfresh (call-void "rt_acr_clear_tc" ntc))
+              (progn ($x13 nfresh (progn (call-void "rt_acr_clear_tc" ntc) (@s (+ ntc 77384) 0 (+ (@l (+ ntc 77384) 0) 1))))
                 (call "rt_acr_snap_sparse" ntc (+ blk (load i64 (i64->ptr blk) 48)) 1 0)
                 (memcpy (i64->ptr (- top used)) (i64->ptr (+ blk ($x6 blk 56))) used)))
             (while (== 1 1)

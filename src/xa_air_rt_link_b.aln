@@ -86,7 +86,7 @@
     ((let ((nm (car refs)))
        (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_")
             (xa-set-has nm
-              " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
+              " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
      t)
     (t (xa-air-rt-refs-use-sym-p (cdr refs)))))
 
@@ -97,7 +97,7 @@
     ((let ((nm (car refs)))
        (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_")
             (xa-set-has nm
-              " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
+              " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest ")))
      t)
     (t (xa-air-rt-refs-use-hot-sym-p (cdr refs)))))
 
@@ -313,11 +313,13 @@
          (a3f0 (cond
                 (no-sym-p
                  (cons '("rt_intern_buf" . "rt_intern_t_only")
-                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop") a3e)))
+                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
+                     (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a3e))))
                 (st-sym-p
                  (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
                    (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
-                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol") a3e))))
+                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
+                       (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a3e)))))
                 (t a3e)))
          (a3f (cons '("rt_w1s_gc_scan_mod_list_minor" . "rt_freeze_noop")
                 (cons '("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop") a3f0)))
@@ -444,11 +446,13 @@
          (a2d (cond
                 (no-sym-p
                  (cons '("rt_intern_buf" . "rt_intern_t_only")
-                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop") a2c)))
+                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop")
+                     (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a2c))))
                 (st-sym-p
                  (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
                    (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
-                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol") a2c))))
+                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
+                       (cons '("rt_sym_cache_clr" . "rt_freeze_noop") a2c)))))
                 (t a2c)))
          (no-alloc-p (and no-consts (not par-p) (not try-p) (not clo-p) (not arena-p)
                           (not all-val-p) (not ffi-flt-p) (fx= (fxand bits0 16383) 0)
