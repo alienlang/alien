@@ -1,0 +1,604 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Comprehensive module macro hygiene flow pins: return-val seed scanners, indirect-call
+;; scope pushers, flow-walk lexical/bfl/rvfl gates, macro-body lambda return-val seeding,
+;; cond/case/quasiquote/HOF data preservation, and unqualified-import hole-pattern variants.
+
+;; 1. has-rv-p: return-val only inside a let-binding initializer.
+(module m_a07
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h (c) (let ((x (if (eq c 1) (return-val (list 'helper)) 0))) x))
+  (defmacro m (c) (catch-return (let ((chk (h c))) (+ chk 1)))))
+
+;; 2. has-rv-p: lambda escaping a helper's catch-return as the only source.
+(module m_a05
+  (export helper m)
+  (def helper () -> i64 99)
+  (def make-b () (catch-return (lambda (y) (if (pairp y) (return-val y) 0))))
+  (defmacro m ()
+    (catch-return
+      (let ((f (make-b)))
+        (let ((chk (f (list 'helper)))) (+ chk 1))))))
+
+;; 3. has-rv-p: lambda inside a caught return-val payload.
+(module m_a02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def make-b () (catch-return (return-val (lambda (y) (if (pairp y) (return-val y) 0)))))
+  (defmacro m ()
+    (catch-return
+      (let ((f (make-b)))
+        (let ((chk (f (list 'helper)))) (+ chk 1))))))
+
+;; 4. has-ind-p + ind-rv: helper whose only indirect call is a parameter call.
+(module m_b03
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-p (f x) (f x))
+  (defmacro m () (catch-return (let ((chk (call-p h-fwd (list 'helper)))) (+ chk 1)))))
+
+;; 5. has-ind-p: helper whose only indirect call is a computed head.
+(module m_b04
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-c (fs x) ((car fs) x))
+  (defmacro m () (catch-return (let ((chk (call-c (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 6. has-ind-p: helper whose only indirect call is apply.
+(module m_r03b
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-a (f xs) (apply f xs))
+  (defmacro m () (catch-return (let ((chk (call-a h-fwd (list (list 'helper))))) (+ chk 1)))))
+
+;; 7. has-ind-p: lambda parameter called inside an immediately-invoked lambda in a helper.
+(module m_b08
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-iife (fs x) ((lambda (g) (g x)) (car fs)))
+  (defmacro m () (catch-return (let ((chk (call-iife (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 8. has-ind-p: function bound by let in a helper.
+(module m_b09
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-let (fs x) (let ((g (car fs))) (g x)))
+  (defmacro m () (catch-return (let ((chk (call-let (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 9. has-ind-p: function bound by let* and called in a subsequent binding RHS.
+(module m_b14
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-ls (fs x) (let* ((g (car fs)) (r (g x))) r))
+  (defmacro m () (catch-return (let ((chk (call-ls (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 10. has-ind-p: function bound by if-some in a helper.
+(module m_b10
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-is (fs x) (if-some (g (car fs)) (g x) 0))
+  (defmacro m () (catch-return (let ((chk (call-is (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 11. has-ind-p: function bound by bind in a helper.
+(module m_b11
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-bd (fs x) (bind (g u) (values (car fs) 0) (g x)))
+  (defmacro m () (catch-return (let ((chk (call-bd (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 12. has-ind-p: function bound by if-match in a helper.
+(module m_b12
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-im (fs x) (if-match (list g) fs (g x) 0))
+  (defmacro m () (catch-return (let ((chk (call-im (list h-fwd) (list 'helper)))) (+ chk 1)))))
+
+;; 13. has-ind-p: function bound by bare-variable match pattern in a helper.
+(module m_b13
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def call-mm (f x) (match f (g (g x))))
+  (defmacro m () (catch-return (let ((chk (call-mm h-fwd (list 'helper)))) (+ chk 1)))))
+
+;; 14. Flow walk: if-some local function binder in lex.
+(module m_i01
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (if-some (g (car (list h-fwd))) (g (list 'helper)) 0))) (+ chk 1)))))
+
+;; 15. Flow walk: if-match local function binder in lex.
+(module m_j01
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (if-match (list g) (list h-fwd) (g (list 'helper)) 0))) (+ chk 1)))))
+
+;; 16. Flow walk: bind local function binder in lex.
+(module m_k01
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (bind (g u) (values h-fwd 0) (g (list 'helper))))) (+ chk 1)))))
+
+;; 17. Flow walk: match local function binder in lex.
+(module m_n01
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (match (list h-fwd) ((list g) (g (list 'helper))) (_ 0)))) (+ chk 1)))))
+
+;; 18. Flow walk: non-IIFE lambda parameter in lex with non-flowing inner let.
+(module m_l02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((call (lambda (f) (let ((r (f (list 'helper)))) (+ r 1)))))
+        (let ((chk (call h-fwd))) (+ chk 1))))))
+
+;; 19. Flow walk: if-some initializer flows when body unwinds via return-val.
+(module m_i03
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (if-some (v (list 'helper)) (h-fwd v) 0))) (+ chk 1)))))
+
+;; 20. Flow walk: if-match scrutinee flows when body unwinds via return-val.
+(module m_j02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (if-match (list v) (list (list 'helper)) (h-fwd v) 0))) (+ chk 1)))))
+
+;; 21. Flow walk: bind RHS flows when body unwinds via return-val.
+(module m_k02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (bind (v u) (values (list 'helper) 0) (h-fwd v)))) (+ chk 1)))))
+
+;; 22. Flow walk: match scrutinee flows when body unwinds via return-val.
+(module m_n02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (match (list (list 'helper)) ((list v) (h-fwd v)) (_ 0)))) (+ chk 1)))))
+
+;; 23. Flow walk: later let* binding flowing causes earlier let* binding to flow.
+(module m_h05
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (let* ((a (list 'helper)) (b (h-fwd a))) b))) (+ chk 1)))))
+
+;; 24. Flow walk: immediately-invoked lambda with return-val in module without rv helpers.
+(module m_g01
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((chk ((lambda (v) (if (pairp v) (return-val v) 0)) (list 'helper)))) (+ chk 1)))))
+
+;; 25. Flow walk: immediately-invoked lambda with &rest parameter.
+(module m_g07
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    ((lambda (&rest xs) (car xs)) (list 'helper))))
+
+;; 26. Flow walk: local function shadowing consumer builtin len.
+(module m_e04
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((len h-fwd))
+        (let ((chk (len (list 'helper)))) (+ chk 1))))))
+
+;; 27. Flow walk: lambda created inside data-only catch-return and invoked later.
+(module m_l01
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (let ((fs (catch-return (list (lambda () (h-fwd (list 'helper)))))))
+                   ((car fs)))))
+        (+ chk 1)))))
+
+;; 28. Flow walk: return-val in non-tail body form.
+(module m_m06
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-nt () (return-val (list 'helper)) 0)
+  (defmacro m () (catch-return (let ((chk (h-nt))) (+ chk 1)))))
+
+;; 29. Flow walk: helper calling its function parameter with locally built payload.
+(module m_p02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def h-pass (f) (let ((chk (f (list 'helper)))) (+ chk 1)))
+  (defmacro m () (catch-return (let ((r (h-pass h-fwd))) (+ r 1)))))
+
+;; 30. Data: helper whose funcall/local indirect call is caught by its own catch-return.
+(module m_b05
+  (export helper m-trig m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m-trig (x) (catch-return (let ((chk (funcall bail x))) (+ chk 1))))
+  (def h-caught (f x) (catch-return (if (eq x 0) (funcall f x) 'helper)))
+  (defmacro m () (if (eq (h-caught (lambda (z) z) 1) 'helper) 1 0)))
+
+;; 31. Data: helper whose computed-head indirect call is caught by its own catch-return.
+(module m_b06
+  (export helper m-trig m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m-trig (x) (catch-return (let ((chk (funcall bail x))) (+ chk 1))))
+  (def h-caught (fs x) (catch-return (if (eq x 0) ((car fs) x) 'helper)))
+  (defmacro m () (if (eq (h-caught (list (lambda (z) z)) 1) 'helper) 1 0)))
+
+;; 32. Data: helper containing an immediately-invoked lambda.
+(module m_b15
+  (export helper m-trig m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m-trig (x) (catch-return (let ((chk (funcall bail x))) (+ chk 1))))
+  (def h-iife (x) ((lambda (y) (if (eq y 1) 'helper 'other)) x))
+  (defmacro m () (if (eq (h-iife 1) 'helper) 1 0)))
+
+;; 33. Data: quoted helper name does not add a reverse edge.
+(module m_c02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (def pick-q (x) (if (eq x 0) 'bail 'helper))
+  (defmacro m () (if (eq (pick-q 1) 'helper) 1 0)))
+
+;; 34. Data: isolated module calling return-val helper inside data-only catch-return.
+(module m_e02
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m ()
+    (let ((r (catch-return (bail 99))))
+      (if (equal r (list 'helper)) 1 0))))
+
+;; 35. Data: immediately-invoked lambda non-flowing arg stays unrewritten while flowing arg qualifies.
+(module m_g02
+  (export helper five m)
+  (def helper () -> i64 99)
+  (def five () -> i64 5)
+  (defmacro m ()
+    ((lambda (unused res) (if (eq unused 'helper) res `(five))) 'helper `(helper))))
+
+;; 36. Termination: mutually recursive return-val helpers terminate BFS cleanly.
+(module m_c06
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-a (n) (if (eq n 0) (return-val (list 'helper)) (h-b (- n 1))))
+  (def h-b (n) (if (eq n 0) 0 (h-a (- n 1))))
+  (defmacro m (n) (catch-return (let ((chk (h-a n))) (+ chk 1)))))
+
+;; 37. Hole pattern: unqualified-import nullary variant is not kept as a clause-body binder.
+(module m_o04_base
+  (export Tag2 Nil2 Val2 is-nil2)
+  (data Tag2 (Nil2) (Val2 (v i64)))
+  (def is-nil2 ((t Tag2)) -> i64 (match t (Nil2 1) (_ 0))))
+
+(module m_o04_mac
+  (import m_o04_base)
+  (export m)
+  (defmacro m (pat e)
+    `(match ,e
+       ((list Nil2 ,pat) (is-nil2 (Nil2)))
+       (_ 5))))
+
+;; 38. Macro-body lambda with uncaught return-val called via local variable (no rv helper).
+(module m_lam_loc
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (catch-return
+      (let ((bail (lambda (y) (if (pairp y) (return-val y) 0))))
+        (let ((chk (bail (list 'helper)))) (+ chk 1))))))
+
+;; 39. Macro-body lambda with uncaught return-val passed to an indirect-call helper (no rv helper).
+(module m_lam_hof
+  (export helper m)
+  (def helper () -> i64 99)
+  (def run (f x) (f x))
+  (defmacro m ()
+    (catch-return
+      (let ((chk (run (lambda (y) (if (pairp y) (return-val y) 0)) (list 'helper)))) (+ chk 1)))))
+
+;; 40. Negative: macro-body lambda whose return-val is caught by its own catch-return keeps data exact.
+(module m_lam_caught
+  (export helper m)
+  (def helper () -> i64 99)
+  (defmacro m ()
+    (let ((f (lambda (y) (catch-return (progn (return-val y) 0)))))
+      (let ((r (f (list 'helper))))
+        (if (equal r (list 'helper)) 1 0)))))
+
+;; 41. Negative: direct uncaught return-val in macro body (outside lambda) does not promote indirect data helpers.
+(module m_lam_direct
+  (export helper m-dead m)
+  (def helper () -> i64 99)
+  (def run (f x) (f x))
+  (defmacro m-dead () (if nil (return-val 1) 0))
+  (defmacro m ()
+    (if (eq (run (lambda (x) 'helper) 0) 'helper) 1 0)))
+
+;; 42. Negative: quasiquote template containing (lambda ... (return-val ...)) does not enable rv seed.
+(module m_lam_qq_neg
+  (export helper m-emit m-data)
+  (def helper () -> i64 99)
+  (def run (f x) (f x))
+  (defmacro m-emit () `(lambda (y) (return-val y)))
+  (defmacro m-data ()
+    (if (eq (run (lambda (x) 'helper) 0) 'helper) 1 0)))
+
+;; 42b. Negative: quoted (return-val ...) in helper does not enable rv seed.
+(module m_rv_q_neg
+  (export helper m)
+  (def helper () -> i64 99)
+  (def pick () (if (pairp '(return-val 1)) 'helper 'other))
+  (defmacro m () (if (eq (pick) 'helper) 1 0)))
+
+;; 43. Positive: helper with uncaught return-val inside a quasiquote unquote hole.
+(module m_rv_qq_pos
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-q (c) `(ok ,(if (eq c 1) (return-val (list 'helper)) 0)))
+  (defmacro m (c) (catch-return (let ((chk (h-q c))) (if (pairp chk) 1 0)))))
+
+;; 44. Data: cond helpers stay data in modules with active return-val function values.
+(module m_cond_data
+  (export helper m-trig m-sym m-car)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m-trig (x) (catch-return (let ((chk (funcall bail x))) (+ chk 1))))
+  (def pickc (x) (cond ((> x 0) 'helper) (t 'other)))
+  (def pickcl (x) (cond ((> x 0) (list 'helper x)) (t (list 'other x))))
+  (defmacro m-sym () (if (eq (pickc 1) 'helper) 1 0))
+  (defmacro m-car () (if (eq (car (pickcl 1)) 'helper) 1 0)))
+
+;; 45. Positive: indirect call inside a cond clause test.
+(module m_cond_ind_t
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def ct (f x) (cond ((f x) 1) (t 0)))
+  (defmacro m () (catch-return (let ((chk (ct h-fwd (list 'helper)))) (+ chk 1)))))
+
+;; 46. Positive: indirect call inside a cond clause body.
+(module m_cond_ind_b
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def cb (f x) (cond ((> 1 0) (f x)) (t 0)))
+  (defmacro m () (catch-return (let ((chk (cb h-fwd (list 'helper)))) (+ chk 1)))))
+
+;; 47. Data: case helper with key list stays data in module with active return-val function values.
+(module m_case_data
+  (export helper m-trig m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m-trig (x) (catch-return (let ((chk (funcall bail x))) (+ chk 1))))
+  (def pickk (x) (case x ((1 2) 'helper) (t 'other)))
+  (defmacro m () (if (eq (pickk 1) 'helper) 1 0)))
+
+;; 48. Positive: indirect call inside a case scrutinee.
+(module m_case_ind_s
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def cs (f x) (case (f x) ((1 2) 1) (t 0)))
+  (defmacro m () (catch-return (let ((chk (cs h-fwd (list 'helper)))) (+ chk 1)))))
+
+;; 49. Positive: indirect call inside a case clause body.
+(module m_case_ind_b
+  (export helper m)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def cbd (f x) (case 1 ((1 2) (f x)) (t 0)))
+  (defmacro m () (catch-return (let ((chk (cbd h-fwd (list 'helper)))) (+ chk 1)))))
+
+;; 50. Data: quasiquote datum pair list and nested depth-1 unquote stay data with active rv fnval.
+(module m_qq_data
+  (export helper m-trig m m-nested)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (defmacro m-trig (x) (catch-return (let ((chk (funcall bail x))) (+ chk 1))))
+  (def pickq () `((1 2) helper))
+  (def pickq2 () (if nil ``(ok ,((car nil) 1)) 'helper))
+  (defmacro m () (if (eq (car (cdr (pickq))) 'helper) 1 0))
+  (defmacro m-nested () (if (eq (pickq2) 'helper) 1 0)))
+
+;; 51. Positive: indirect call inside depth-0 and nested depth-1 quasiquote unquote holes.
+(module m_qq_ind
+  (export helper m0 m1)
+  (def helper () -> i64 99)
+  (def h-fwd (v) (if (pairp v) (return-val v) 0))
+  (def q0 (f x) `(ok ,(f x)))
+  (def q1 (f x) ``(ok ,,(f x)))
+  (defmacro m0 () (catch-return (let ((chk (q0 h-fwd (list 'helper)))) (if (pairp chk) 1 0))))
+  (defmacro m1 () (catch-return (let ((chk (q1 h-fwd (list 'helper)))) (if (pairp chk) 1 0)))))
+
+;; 52. Data: HOF helper stays data when return-val helper is only called directly (plus quote/case/qq refs).
+(module m_hof_data
+  (export helper m-bail m)
+  (def helper () -> i64 99)
+  (def bail (x) (if (eq x 99) (return-val (list 'helper)) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (f (car xs)) (my-map f (cdr xs)))))
+  (def key-bail (x)
+    (let ((q 'bail) (qq `(x bail)))
+      (case x ((x bail) (list q)) (t qq))))
+  (defmacro m-bail (x) (catch-return (let ((chk (bail x))) (+ chk 1))))
+  (defmacro m ()
+    (let ((u (key-bail 'other)))
+      (if (and (pairp u) (equal (my-map (lambda (x) 'helper) '(1)) '(helper))) 1 0))))
+
+;; 53. Positive: HOF helper promoted when return-val helper is passed as a function value.
+(module m_hof_val
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return (let ((chk (my-map bail (list (list 'helper))))) (if (pairp chk) 1 0)))))
+
+;; 54. Positive: HOF helper promoted when a lambda calls a return-val helper.
+(module m_hof_lam
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return (let ((chk (my-map (lambda (v) (bail v)) (list (list 'helper))))) (if (pairp chk) 1 0)))))
+
+;; 55. Positive: HOF helper promoted when a helper returns a lambda containing uncaught return-val.
+(module m_hof_mk
+  (export helper m)
+  (def helper () -> i64 99)
+  (def make-b () (lambda (v) (if (pairp v) (return-val v) 0)))
+  (def my-map (f xs) (if (null xs) nil (cons (f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return (let ((chk (my-map (make-b) (list (list 'helper))))) (if (pairp chk) 1 0)))))
+
+;; 56. Positive: HOF helper promoted when return-val helper appears as 1-element cond clause test.
+(module m_hof_cond_val
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return
+      (let ((fn (cond (bail))))
+        (let ((chk (my-map fn (list (list 'helper))))) (if (pairp chk) 1 0))))))
+
+;; 57. Positive: HOF helper promoted when return-val helper appears inside a quasiquote unquote hole.
+(module m_hof_qq_val
+  (export helper m)
+  (def helper () -> i64 99)
+  (def bail (v) (if (pairp v) (return-val v) 0))
+  (def my-map (f xs) (if (null xs) nil (cons (f (car xs)) (my-map f (cdr xs)))))
+  (defmacro m ()
+    (catch-return
+      (let ((fns `(,bail)))
+        (let ((chk (my-map (car fns) (list (list 'helper))))) (if (pairp chk) 1 0))))))
+
+(import m_a07 :as a07)
+(import m_a05 :as a05)
+(import m_a02 :as a02)
+(import m_b03 :as b03)
+(import m_b04 :as b04)
+(import m_r03b :as r03b)
+(import m_b08 :as b08)
+(import m_b09 :as b09)
+(import m_b14 :as b14)
+(import m_b10 :as b10)
+(import m_b11 :as b11)
+(import m_b12 :as b12)
+(import m_b13 :as b13)
+(import m_i01 :as i01)
+(import m_j01 :as j01)
+(import m_k01 :as k01)
+(import m_n01 :as n01)
+(import m_l02 :as l02)
+(import m_i03 :as i03)
+(import m_j02 :as j02)
+(import m_k02 :as k02)
+(import m_n02 :as n02)
+(import m_h05 :as h05)
+(import m_g01 :as g01)
+(import m_g07 :as g07)
+(import m_e04 :as e04)
+(import m_l01 :as l01)
+(import m_m06 :as m06)
+(import m_p02 :as p02)
+(import m_b05 :as b05)
+(import m_b06 :as b06)
+(import m_b15 :as b15)
+(import m_c02 :as c02)
+(import m_e02 :as e02)
+(import m_g02 :as g02)
+(import m_c06 :as c06)
+(import m_o04_base :as o04b)
+(import m_o04_mac :as o04m)
+(import m_lam_loc :as lamloc)
+(import m_lam_hof :as lamhof)
+(import m_lam_caught :as lamc)
+(import m_lam_direct :as lamd)
+(import m_lam_qq_neg :as lamqqn)
+(import m_rv_q_neg :as rvqn)
+(import m_rv_qq_pos :as rvqqp)
+(import m_cond_data :as cdata)
+(import m_cond_ind_t :as cindt)
+(import m_cond_ind_b :as cindb)
+(import m_case_data :as kdata)
+(import m_case_ind_s :as kinds)
+(import m_case_ind_b :as kindb)
+(import m_qq_data :as qdata)
+(import m_qq_ind :as qind)
+(import m_hof_data :as hdata)
+(import m_hof_val :as hval)
+(import m_hof_lam :as hlam)
+(import m_hof_mk :as hmk)
+(import m_hof_cond_val :as hcv)
+(import m_hof_qq_val :as hqv)
+
+;; Use-site ADT colliding with unqualified-import nullary variant Nil2.
+(data UTag2 (Nil2) (Other2))
+
+;; Use-site helper colliding with module helpers (7 = silent capture, 99 = hygienic).
+(def helper () -> i64 7)
+
+;; Evaluates every module macro hygiene flow pin and returns the ordered result tuple.
+(def main () -> (list i64)
+  (list
+    (a07/m 1) (a05/m) (a02/m)
+    (b03/m) (b04/m) (r03b/m) (b08/m) (b09/m) (b14/m) (b10/m) (b11/m) (b12/m) (b13/m)
+    (i01/m) (j01/m) (k01/m) (n01/m) (l02/m)
+    (i03/m) (j02/m) (k02/m) (n02/m) (h05/m)
+    (g01/m) (g07/m) (e04/m) (l01/m) (m06/m) (p02/m)
+    (b05/m) (b06/m) (b15/m) (c02/m) (e02/m) (g02/m) (c06/m 2)
+    (o04m/m _ (list (o04b/Nil2) 1))
+    (lamloc/m) (lamhof/m) (lamc/m) (lamd/m) (lamqqn/m-data) (rvqn/m) (rvqqp/m 1)
+    (cdata/m-sym) (cdata/m-car) (cindt/m) (cindb/m)
+    (kdata/m) (kinds/m) (kindb/m)
+    (qdata/m) (qdata/m-nested) (qind/m0) (qind/m1)
+    (hdata/m) (hval/m) (hlam/m) (hmk/m) (hcv/m) (hqv/m)))

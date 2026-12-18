@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Malformed `(= (Item extra) Box)` associated-type constraint in normal module code must be rejected.
+
+(module m
+  (export Box make-box box-v Iter bad-iter)
+
+  (struct Box (v i64))
+  (trait (Iter a) (:type Item) (next ((x a)) -> (Item a)))
+  (impl (Iter i64) (:type Item Box)
+    ;; Boxes the integer value.
+    (def next ((x i64)) -> Box (make-box x)))
+
+  ;; Function with malformed associated-type binding `(= (Item extra) Box)`.
+  (def bad-iter ((x i64)) -> (dyn (Iter (= (Item extra) Box)))
+    (pack-dyn (Iter (= (Item extra) Box)) x)))
+
+(import m :as m)
+
+;; Invokes the malformed associated-type function.
+(def main () -> i64 (m/box-v (m/next (m/bad-iter 42))))
