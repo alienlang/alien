@@ -991,8 +991,52 @@
                                      (fx= (xa-air-opt-loop-st-n m "lp_fcache" 'lv-avx2) 1))
         "loop-vec-fmm-cache")
       (xa-air-opt-licm-st-check (xa-air-opt-lv-st-sar-ovf-ok-p) "loop-sar-u-ovf-kept")
-      (xa-air-opt-licm-st-check (xa-air-opt-lv-st-vsum-dom-ok-p) "vsum-jump-dom-kept"))
+      (xa-air-opt-licm-st-check (xa-air-opt-lv-st-vsum-dom-ok-p) "vsum-jump-dom-kept")
+      (xa-air-opt-licm-st-check (xa-air-opt-lv-st-i64-mmt-ok) "lv-i64-mmt-zmm")
+      (xa-air-opt-licm-st-check (xa-air-opt-lv-st-ffi-zmm-ok) "lv-ffi-i64-zmm"))
     nil))
+
+;; Verify 3-tier 512/256/128-bit `i64` `'mmt` clamp map (`vpminsq`/`vpmaxsq`).
+(def- xa-air-opt-lv-st-i64-mmt-ok ()
+  (let* ((s (cat "(air-module m (attrs privileged)\n"
+                 "  (func lv_i64cl ((d val ((kind i64-vec))) (a val ((kind i64-vec))) (lo i64) (hi i64) (n i64)) -> (i64)\n"
+                 "    (attrs (effects read write div) loop-opt)\n"
+                 "    (block e ((d val ((kind i64-vec))) (a val ((kind i64-vec))) (lo i64) (hi i64) (n i64)) (jump (h (i 0))))\n"
+                 "    (block h ((i i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b x))\n"
+                 "    (block b () (= (v i64) (l.loadx (type i64) a i (i 8) (i 11))) (= (c1 b1) (l.lt v lo))\n"
+                 "      (= (t1 i64) (l.select c1 lo v)) (= (c2 b1) (l.gt t1 hi)) (= (t2 i64) (l.select c2 hi t1))\n"
+                 "      (l.storex (type i64) d i (i 8) (i 11) t2) (= (i1 i64) (l.add i (i 1))) (jump (h i1)))\n"
+                 "    (block x () (ret (i 0)))))\n"))
+         (pr (xa-air-parse-str s)) (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (m (if (null m0) nil (xa-air-opt-loop-mod m0))))
+    (and (not (null m)) (car (xa-air-verify-mod-opts m0 t)) (car (xa-air-verify-mod-opts m t))
+         (xa-air-opt-lv-st-triple-ok m "lv_i64cl" 3 2 1)
+         (fx= (xa-air-opt-loop-st-n m "lv_i64cl" "v.min") 3)
+         (fx= (xa-air-opt-loop-st-n m "lv_i64cl" "v.max") 3))))
+
+;; Verify 8-wide 512-bit FFI raw-pointer `i64` reduction (`lv-avx512` + `lv-avx2` + clean strip).
+(def- xa-air-opt-lv-st-ffi-zmm-ok ()
+  (let* ((s (cat "(air-module m (attrs privileged)\n"
+                 "  (func lv_ffir ((p i64) (n i64)) -> (val)\n"
+                 "    (attrs (caps ffi) (effects read write alloc move hp trap div) loop-opt)\n"
+                 "    (block e ((p i64) (n i64)) (= (z val) (h.const (i 0)) (facts fix)) (jump (h (i 0) z)))\n"
+                 "    (block h ((i i64) (s val (fix))) (attrs loop-header lv-bce-fh) (= (c b1) (l.lt i n)) (br c b x))\n"
+                 "    (block b () (= (fp ptr) (l.i64.to.ptr p) (cap ffi)) (= (v i64) (l.loadx (type i64) fp i (i 1) (i 0)))\n"
+                 "      (= (v8 i64) (l.shl v (i 3))) (= (vs i64) (l.sar v8 (i 3))) (= (okc b1) (l.eq vs v)) (br okc ok sl))\n"
+                 "    (block ok () (= (vw val) (l.fix.word v8) (attr tag0 t)) (jump (j vw)))\n"
+                 "    (block sl () (attrs cold) (= (sv val) (call.rt (sym rt_i64_to_val) v)) (jump (j sv)))\n"
+                 "    (block j ((rv val)) (= (rb i64) (l.val.bits rv)) (= (sb i64) (l.val.bits s)) (= (na i64) (l.add sb rb))\n"
+                 "      (= (nw val) (l.fix.word na) (attr tag0 t)) (= (i1 i64) (l.add i (i 8))) (jump (h i1 nw)))\n"
+                 "    (block x () (ret s))))\n"))
+         (pr (xa-air-parse-str s)) (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (m (if (null m0) nil (xa-air-opt-loop-mod m0)))
+         (s5 (if (null m) nil (xa-air-opt-lv-st-stripped-512 m "lv_ffir")))
+         (s2 (if (null m) nil (xa-air-opt-lv-st-stripped m "lv_ffir"))))
+    (and (not (null m)) (car (xa-air-verify-mod-opts m0 t)) (car (xa-air-verify-mod-opts m t))
+         (fx= (xa-air-opt-loop-st-n m "lv_ffir" 'lv-avx512) 1)
+         (fx= (xa-air-opt-loop-st-n m "lv_ffir" 'lv-avx2) 1)
+         (not (null s5)) (fx= (xa-air-opt-loop-st-n s5 "lv_ffir" 'lv-avx512) 0) (car (xa-air-verify-mod-opts s5 t))
+         (not (null s2)) (fx= (xa-air-opt-loop-st-n s2 "lv_ffir" 'lv-avx2) 0) (car (xa-air-verify-mod-opts s2 t)))))
 
 ;; Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap.
 (def- xa-air-opt-lv-st-sar-ovf-ok-p ()

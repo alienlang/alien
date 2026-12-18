@@ -982,13 +982,13 @@
       ((and (pairp ds) (fx= (xa-be-x64-ra-op-xmm (list 'var (xa-air-v-dst-name (car ds))) vmap loc-map) -1)) t)
       ((equal opstr "v.load")
        (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
-         (or (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32")))))
+         (or (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32") (equal ety "i64")))))
              (xa-be-x64-wide-mem-bad-p rem (cdr (cdr rem)) vmap loc-map))))
       ((equal opstr "v.store")
        (let* ((vty (cond (has-ty (xa-air-v-op-arg1 (car args))) ((pairp (cdr (cdr rem))) (xa-air-v-op-type (nth 2 rem) valtbl)) (t nil)))
               (tb (xa-be-x64-v-bytes vty)) (ety (if (null vty) "" (nth 0 (xa-be-x64-vec-info vty)))))
          (or (not (pairp (cdr (cdr rem)))) (fx< (xa-be-x64-ra-op-xmm (nth 2 rem) vmap loc-map) 0)
-             (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32")))))
+             (and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32") (equal ety "i64")))))
              (xa-be-x64-wide-mem-bad-p rem (cdr (cdr (cdr rem))) vmap loc-map))))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div")
            (equal opstr "v.min") (equal opstr "v.max")
@@ -1002,11 +1002,11 @@
            (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
            (fx< (xa-be-x64-ra-op-xmm (nth 1 args) vmap loc-map) 0)
            (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32"))))
-      ((or (equal opstr "v.shr") (equal opstr "v.shl"))
-       (let ((tb (xa-be-x64-v-bytes d0-ty)))
+      ((or (equal opstr "v.shr") (equal opstr "v.shl") (equal opstr "v.sar"))
+       (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
          (or (not (fx= (xa-list-len args) 2)) (not (or (fx= tb 32) (fx= tb 64)))
              (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)
-             (not (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32")))))
+             (not (or (equal ety "i32") (equal ety "i64"))))))
       ((equal opstr "v.fma")
        (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
          (or (not (pairp (cdr (cdr args))))
@@ -1027,8 +1027,9 @@
          (or (not (pairp rem)) (not (or (fx= sb 32) (fx= sb 64)))
              (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0))))
       ((equal opstr "v.widen")
-       (or (not (pairp rem)) (not (fx= (xa-be-x64-v-bytes d0-ty) 32))
-           (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0)))
+       (let ((tb (xa-be-x64-v-bytes d0-ty)) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
+         (or (not (pairp rem)) (not (or (fx= tb 32) (and (fx= tb 64) (equal ety "i64"))))
+             (fx< (xa-be-x64-ra-op-xmm (car rem) vmap loc-map) 0))))
       ((equal opstr "v.broadcast") (xa-be-x64-wide-bcast-bad-p rem d0-ty vmap loc-map))
       (t t))))
 
@@ -1041,7 +1042,7 @@
            (tb (xa-be-x64-v-bytes d0-ty))
            (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
       (cond
-        ((and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32"))))) t)
+        ((and (not (fx= tb 32)) (not (and (fx= tb 64) (or (equal ety "f64") (equal ety "f32") (equal ety "i32") (equal ety "i64"))))) t)
         ((or (and (eq tag 'imm-i) (equal (xa-air-v-op-arg1 src) 0)) (and (eq tag 'imm-f) (equal (xa-air-v-op-arg1 src) "0.0")))
          nil)
         ((or (equal ety "f64") (equal ety "f32")) (not (or (eq tag 'var) (eq tag 'imm-f))))
@@ -1096,11 +1097,11 @@
     (t (xa-be-x64-wide-unlowered-insts insts (fx+ i 1) valtbl vmap loc-map))))
 
 ;; SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with element type `ety`: 0 movupd, 1 movdqu, 2 vmovupd,
-;; 3 vmovdqu, 4 EVEX 512-bit vmovupd (`f64`), 5 EVEX 512-bit vmovups (`f32`), 6 EVEX 512-bit vmovdqu32 (`i32`).
+;; 3 vmovdqu, 4 EVEX 512-bit vmovupd (`f64`), 5 EVEX 512-bit vmovups (`f32`), 6 vmovdqu32 (`i32`), 7 vmovdqu64 (`i64`).
 (def xa-be-x64-v-kind (tb ety)
   (cond
     ((fx= tb 64)
-     (cond ((equal ety "f64") 4) ((equal ety "f32") 5) ((equal ety "i32") 6) (t (error "x64 SIMD: unsupported 512-bit SIB element type"))))
+     (cond ((equal ety "f64") 4) ((equal ety "f32") 5) ((equal ety "i32") 6) ((equal ety "i64") 7) (t (error "x64 SIMD: unsupported 512-bit SIB element type"))))
     (t (fx+ (if (fx= tb 32) 2 0) (if (or (equal ety "f64") (equal ety "f32")) 0 1)))))
 
 ;; Displacement of a folded vector address tail (`((imm-i disp) ...)`), else 0.
