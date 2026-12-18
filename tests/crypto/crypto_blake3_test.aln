@@ -1,0 +1,298 @@
+;;; tests/crypto/crypto_blake3_test.aln -- Unit, official KAT, streaming, XOF seek, and O(1) live-state tests for lib/crypto_blake3.aln
+
+(import crypto :as c)
+(import crypto_blake3 :as b3)
+(import result :as res)
+
+;; Assert `ok` is true, returning 1 on pass or raising an error with `msg`.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "FAIL: " msg))))
+
+;; Unwrap a `Result str str`, failing the test on `Err`.
+(def- uw ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected Err: " e)))))
+
+;; Return true iff `Result str str` is `Err`.
+(def- is-err ((r (res/Result str str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Return true iff `Result Blake3State str` is `Err`.
+(def- is-err-st ((r (res/Result b3/Blake3State str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Return true iff `haystack` contains substring `needle` starting at or after `pos`.
+(def- has-sub-loop ((haystack str) (needle str) (pos i64) (limit i64)) -> bool
+  (cond
+    ((fx> pos limit) nil)
+    ((equal (sub haystack pos (fx+ pos (len needle))) needle) t)
+    (t (has-sub-loop haystack needle (fx+ pos 1) limit))))
+
+;; Return true iff `haystack` contains substring `needle`.
+(def- has-sub ((haystack str) (needle str)) -> bool
+  (let ((hlen (len haystack))
+        (nlen (len needle)))
+    (if (fx< hlen nlen) nil (has-sub-loop haystack needle 0 (fx- hlen nlen)))))
+
+;; Official BLAKE3 test-vector byte pattern: byte[i] = i mod 251.
+(def- pat-loop ((b !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str b)
+    (pat-loop (strbuf-push-byte! b (fxmod i 251)) (fx+ i 1) n)))
+
+;; Construct the `n`-byte official BLAKE3 test-vector pattern (`byte[i] = i mod 251`).
+(def- make-pat ((n i64)) -> str
+  (pat-loop (strbuf-new n) 0 n))
+
+;; Build a deterministic `n`-byte context string `(i * 13 + 7) mod 256` for multi-chunk `derive_key` KATs.
+(def- ctx-pat-loop ((b !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str b)
+    (ctx-pat-loop (strbuf-push-byte! b (fxand (fx+ (fx* i 13) 7) 255)) (fx+ i 1) n)))
+
+;; Construct an `n`-byte deterministic context string.
+(def- make-ctx-pat ((n i64)) -> str
+  (ctx-pat-loop (strbuf-new n) 0 n))
+
+;; Read `total` bytes from `root` in bounded slices of `step` bytes, returning the concatenated XOF output.
+(def- read-chunked-loop ((root b3/Blake3Output) (off i64) (total i64) (step i64) (acc !strbuf)) -> str
+  (if (fx>= off total)
+    (strbuf-to-str acc)
+    (let* ((rem (fx- total off))
+           (take (if (fx< rem step) rem step)))
+      (read-chunked-loop root (fx+ off take) total step
+                         (strbuf-push-str! acc (uw (b3/blake3-output-read root off take)))))))
+
+;; Stream `s` into `st` in fixed-size slices of `step` bytes.
+(def- stream-step ((st b3/Blake3State) (s str) (pos i64) (n i64) (step i64)) -> b3/Blake3State
+  (if (fx>= pos n) st
+    (let* ((rem (fx- n pos))
+           (take (if (fx< rem step) rem step)))
+      (stream-step (b3/blake3-update st (sub s pos (fx+ pos take))) s (fx+ pos take) n step))))
+
+;; Stream `s` with irregular rotating chunk sizes (1, 7, 63, 64, 65, 1023, 1024, 1025, 3).
+(def- stream-irreg ((st b3/Blake3State) (s str) (pos i64) (n i64) (k i64)) -> b3/Blake3State
+  (if (fx>= pos n) st
+    (let* ((step (cond
+                   ((fx= k 0) 1) ((fx= k 1) 7) ((fx= k 2) 63) ((fx= k 3) 64)
+                   ((fx= k 4) 65) ((fx= k 5) 1023) ((fx= k 6) 1024) ((fx= k 7) 1025) (t 3)))
+           (rem (fx- n pos))
+           (take (if (fx< rem step) rem step)))
+      (stream-irreg (b3/blake3-update st (sub s pos (fx+ pos take))) s (fx+ pos take) n (fxmod (fx+ k 1) 9)))))
+
+;; Official BLAKE3 test_vectors.json KATs covering 131-byte outputs for hash, keyed MAC, and derive_key across 0..2049 B.
+(def- test-official-kats () -> i64
+  (let* ((key "whats the Elvish word for friend")
+         (ctx "BLAKE3 2019-12-27 16:29:52 test vectors context")
+         (p0 "") (p1 (make-pat 1)) (p64 (make-pat 64)) (p65 (make-pat 65))
+         (p1024 (make-pat 1024)) (p1025 (make-pat 1025)) (p2048 (make-pat 2048)) (p2049 (make-pat 2049)))
+    (fx+ (check (equal (c/hex-encode (b3/blake3 "hello world"))
+                       "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24") "KAT hello world")
+         (fx+ (check (equal (c/hex-encode (b3/blake3 "abc"))
+                            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85") "KAT abc")
+              (fx+ (check (equal (c/hex-encode (uw (b3/blake3-xof p0 131)))
+                                 "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d")
+                          "KAT hash131 len=0")
+                   (fx+ (check (equal (c/hex-encode (uw (b3/blake3-keyed-xof key p0 131)))
+                                      "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d3b73cbf97b797d5e59948c7ef788f54372df45e45e4293c7dc18c1d41144a9758be58960856be1eabbe22c2653190de560ca3b2ac4aa692a9210694254c371e851bc8f")
+                               "KAT keyed131 len=0")
+                        (fx+ (check (equal (c/hex-encode (uw (b3/blake3-derive-key ctx p0 131)))
+                                           "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4a3f746752c6b0ce6a83b0da81d59649257cdf8eb3e9f7d4998e41021fac119deefb896224ac99f860011f73609e6e0e4540f93b273e56547dfd3aa1a035ba6689d89a0")
+                                    "KAT derive131 len=0")
+                             (fx+ (check (equal (c/hex-encode (uw (b3/blake3-xof p1 131)))
+                                                "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213c3a6cb8bf623e20cdb535f8d1a5ffb86342d9c0b64aca3bce1d31f60adfa137b358ad4d79f97b47c3d5e79f179df87a3b9776ef8325f8329886ba42f07fb138bb502f4081cbcec3195c5871e6c23e2cc97d3c69a613eba131e5f1351f3f1da786545e5")
+                                         "KAT hash131 len=1")
+                                  (fx+ (check (equal (c/hex-encode (uw (b3/blake3-xof p64 131)))
+                                                     "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98fc9cc56cb831ffe33ea8e7e1d1df09b26efd2767670066aa82d023b1dfe8ab1b2b7fbb5b97592d46ffe3e05a6a9b592e2949c74160e4674301bc3f97e04903f8c6cf95b863174c33228924cdef7ae47559b10b294acd660666c4538833582b43f82d74")
+                                              "KAT hash131 len=64")
+                                       (fx+ (check (equal (c/hex-encode (uw (b3/blake3-keyed-xof key p65 131)))
+                                                          "c0a4edefa2d2accb9277c371ac12fcdbb52988a86edc54f0716e1591b4326e72d5e795f46a596b02d3d4bfb43abad1e5d19211152722ec1f20fef2cd413e3c22f2fc5da3d73041275be6ede3517b3b9f0fc67ade5956a672b8b75d96cb43294b9041497de92637ed3f2439225e683910cb3ae923374449ca788fb0f9bea92731bc26ad")
+                                                   "KAT keyed131 len=65")
+                                            (fx+ (check (equal (c/hex-encode (uw (b3/blake3-derive-key ctx p1024 131)))
+                                                               "7356cd7720d5b66b6d0697eb3177d9f8d73a4a5c5e968896eb6a6896843027066c23b601d3ddfb391e90d5c8eccdef4ae2a264bce9e612ba15e2bc9d654af1481b2e75dbabe615974f1070bba84d56853265a34330b4766f8e75edd1f4a1650476c10802f22b64bd3919d246ba20a17558bc51c199efdec67e80a227251808d8ce5bad")
+                                                        "KAT derive131 len=1024")
+                                                 (fx+ (check (equal (c/hex-encode (uw (b3/blake3-xof p1025 131)))
+                                                                    "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bfe332b0ef84b409108cda080e6269ed4b3e2c3f7d722aa4cdc98d16deb554e5627be8f955c98e1d5f9565a9194cad0c4285f93700062d9595adb992ae68ff12800ab67a")
+                                                             "KAT hash131 len=1025")
+                                                      (fx+ (check (equal (c/hex-encode (uw (b3/blake3-keyed-xof key p2048 131)))
+                                                                         "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd10173b961cd574288194b23ece278c330fbb8585485e74967f31352a8183aa782b2b22f26cdcadb61eed1a5bc144b8198fbb0c13abbf8e3192c145d0a5c21633b0ef86054f42809df823389ee40811a5910dcbd1018af31c3b43aa55201ed4edaac74fe")
+                                                                  "KAT keyed131 len=2048")
+                                                           (fx+ (check (equal (c/hex-encode (uw (b3/blake3-derive-key ctx p2049 131)))
+                                                                              "2ea477c5515cc3dd606512ee72bb3e0e758cfae7232826f35fb98ca1bcbdf27316d8e9e79081a80b046b60f6a263616f33ca464bd78d79fa18200d06c7fc9bffd808cc4755277a7d5e09da0f29ed150f6537ea9bed946227ff184cc66a72a5f8c1e4bd8b04e81cf40fe6dc4427ad5678311a61f4ffc39d195589bdbc670f63ae70f4b6")
+                                                                       "KAT derive131 len=2049")
+                                                                (check (equal (c/hex-encode (b3/blake3 p2049))
+                                                                              "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030")
+                                                                       "KAT hash32 len=2049")))))))))))))))
+
+;; Verify streaming chunking equivalence across critical block and Merkle chunk boundaries.
+(def- test-streaming-len ((n i64)) -> i64
+  (let* ((msg (make-pat n))
+         (ref (b3/blake3 msg))
+         (s1 (b3/blake3-finalize (stream-step (b3/blake3-init) msg 0 n 1)))
+         (s63 (b3/blake3-finalize (stream-step (b3/blake3-init) msg 0 n 63)))
+         (s64 (b3/blake3-finalize (stream-step (b3/blake3-init) msg 0 n 64)))
+         (s1024 (b3/blake3-finalize (stream-step (b3/blake3-init) msg 0 n 1024)))
+         (sirr (b3/blake3-finalize (stream-irreg (b3/blake3-init) msg 0 n 0))))
+    (fx+ (check (c/ct-eq ref s1) (cat "stream step=1 len=" (str n)))
+         (fx+ (check (c/ct-eq ref s63) (cat "stream step=63 len=" (str n)))
+              (fx+ (check (c/ct-eq ref s64) (cat "stream step=64 len=" (str n)))
+                   (fx+ (check (c/ct-eq ref s1024) (cat "stream step=1024 len=" (str n)))
+                        (check (c/ct-eq ref sirr) (cat "stream irreg len=" (str n)))))))))
+
+;; Run streaming equivalence tests across 0..9217 B including non-destructive mid-stream finalization.
+(def- test-streaming-all () -> i64
+  (let* ((c0 (test-streaming-len 0))
+         (c1 (test-streaming-len 63))
+         (c2 (test-streaming-len 64))
+         (c3 (test-streaming-len 65))
+         (c4 (test-streaming-len 1023))
+         (c5 (test-streaming-len 1024))
+         (c6 (test-streaming-len 1025))
+         (c7 (test-streaming-len 2048))
+         (c8 (test-streaming-len 3072))
+         (c9 (test-streaming-len 4096))
+         (c10 (test-streaming-len 7168))
+         (c11 (test-streaming-len 8192))
+         (c12 (test-streaming-len 9217))
+         ;; Non-destructive mid-stream finalize + continue
+         (p1 (make-pat 1500))
+         (p2 (make-pat 2700))
+         (st1 (b3/blake3-update (b3/blake3-init) p1))
+         (h1 (b3/blake3-finalize st1))
+         (h12 (b3/blake3-finalize (b3/blake3-update st1 p2))))
+    (fx+ (fx+ c0 (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5)))))
+         (fx+ (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 c12))))))
+              (fx+ (check (c/ct-eq h1 (b3/blake3 p1)) "non-destructive finalize mid-stream")
+                   (check (c/ct-eq h12 (b3/blake3 (cat p1 p2))) "continue after finalize"))))))
+
+;; Return true iff `s` contains at least `limit` consecutive ASCII digits starting at or after `i`.
+(def- has-digit-run-loop ((s str) (i i64) (run i64) (limit i64)) -> bool
+  (cond
+    ((fx>= run limit) t)
+    ((fx>= i (len s)) nil)
+    (t
+     (let ((b (byte s i)))
+       (if (and (fx>= b 48) (fx<= b 57))
+         (has-digit-run-loop s (fx+ i 1) (fx+ run 1) limit)
+         (has-digit-run-loop s (fx+ i 1) 0 limit))))))
+
+;; Verify `rendered` prints opaque `#<i64-vec:8>`/`#<i64-vec:16>` markers with zero ASCII or decimal word leakage.
+(def- redacted-p ((rendered str)) -> bool
+  (and (has-sub rendered "#<i64-vec:8>")
+       (has-sub rendered "#<i64-vec:16>")
+       (not (has-sub rendered "SUPERSECRET"))
+       (not (has-sub rendered "1162892627"))
+       (not (has-sub rendered "1128616786"))
+       (not (has-digit-run-loop rendered 0 0 5))))
+
+;; Test XOF expansion, pinned high-offset seeks, bounded chunked reads, keyed MAC, multi-chunk derive_key, bounds, and redaction.
+(def- test-xof-keyed-bounds () -> i64
+  (let* ((msg (make-pat 3100))
+         (p2049 (make-pat 2049))
+         (key "whats the Elvish word for friend")
+         (full (uw (b3/blake3-xof msg 1024)))
+         (st (b3/blake3-update (b3/blake3-init) msg))
+         (root (b3/blake3-root-output st))
+         (chunked (read-chunked-loop root 0 1024 257 (strbuf-new 1024)))
+         (s0 (uw (b3/blake3-output-read root 0 32)))
+         (s1 (uw (b3/blake3-finalize-xof-seek st 1 65)))
+         (s64 (uw (b3/blake3-output-read root 64 128)))
+         (s199 (uw (b3/blake3-finalize-xof-seek st 199 57)))
+         ;; Independently pinned high 64-bit output block counters on pat(2049):
+         ;; exact 32-bit carry ((2^32 - 1)*64 + 37), 2^40 + 17, near max (2^60 - 65), and exact max (2^60 - 1).
+         (root2049 (b3/blake3-root-output (b3/blake3-update (b3/blake3-init) p2049)))
+         (carry-off 274877906917)
+         (hi-off 1099511627793)
+         (near-max-off 1152921504606846911)
+         (exact-max-off 1152921504606846975)
+         (seek-carry (uw (b3/blake3-output-read root2049 carry-off 64)))
+         (seek-hi (uw (b3/blake3-output-read root2049 hi-off 64)))
+         (seek-near-max (uw (b3/blake3-output-read root2049 near-max-off 64)))
+         (seek-max (uw (b3/blake3-output-read root2049 exact-max-off 64)))
+         ;; Keyed MAC + verify + domain separation vs plain hash
+         (mac (uw (b3/blake3-keyed key msg)))
+         (mac-xof (uw (b3/blake3-keyed-xof key msg 64)))
+         (bad-mac (cat (bytes-byte (fxxor (byte mac 0) 1)) (sub mac 1 32)))
+         ;; Multi-chunk derive_key context (> 2048 B, 3 chunks) pinned to independent spec oracle
+         (long-ctx (make-ctx-pat 2050))
+         (p1500 (make-pat 1500))
+         (dk32 (uw (b3/blake3-derive-key long-ctx p1500 32)))
+         (dk131 (uw (b3/blake3-derive-key long-ctx p1500 131)))
+         (dk-st (uw (b3/blake3-finalize-xof (b3/blake3-update (b3/blake3-init-derive-key long-ctx) p1500) 131)))
+         (dk-diff (uw (b3/blake3-derive-key (cat long-ctx "x") p1500 32)))
+         ;; Diagnostic redaction checks: str and format-sexp must never print buffered secret bytes or keyed CVs
+         (secret-marker "SUPERSECRET_IKM_DO_NOT_PRINT_42")
+         (dk-sec-st (b3/blake3-update (b3/blake3-init-derive-key "redaction-ctx") (cat (make-pat 2048) secret-marker)))
+         (dk-sec-out (b3/blake3-root-output dk-sec-st))
+         (k-sec-st (match (b3/blake3-init-keyed key)
+                     ((res/Ok s) (b3/blake3-update s (cat (make-pat 2048) secret-marker)))
+                     ((res/Err e) (error e))))
+         (k-sec-out (b3/blake3-root-output k-sec-st)))
+    (fx+ (check (c/ct-eq s0 (b3/blake3 msg)) "XOF prefix 32 B matches blake3")
+         (fx+ (check (c/ct-eq chunked full) "bounded chunked output-read slices match one-shot XOF")
+              (fx+ (check (c/ct-eq s1 (sub full 1 66)) "XOF seek offset=1 matches full")
+                   (fx+ (check (c/ct-eq s64 (sub full 64 192)) "XOF seek offset=64 matches full")
+                        (fx+ (check (c/ct-eq s199 (sub full 199 256)) "XOF seek offset=199 matches full")
+                             (fx+ (check (equal (c/hex-encode seek-carry)
+                                                "71d14614554f8d91ff6057d73bb8cf2ed8fb341547b5769fa2180ad0ae78150baf80dddae0e414c342696788006c84c9c05a56cb8959e3b91530b44e70a40e47")
+                                         "pinned XOF seek across 2^32 - 1 -> 2^32 block-counter carry")
+                                  (fx+ (check (equal (c/hex-encode seek-hi)
+                                                     "f6150830bad448ba5421fa1212cafb47aed09f6a5e2c9bf3fc7a4a2883b8e5f78c096b46711241b39bb36cfc5535e6c0c8506bae7705e61ea5f9869acaea8cd2")
+                                              "pinned XOF seek at 2^40 + 17")
+                                       (fx+ (check (equal (c/hex-encode seek-near-max)
+                                                          "351163dbab9c6780d3cf698a956eb08a6153facf6ded6ae0fa055d19eaf2b86fdaac4720c1285f9853ef077b1a80cb10abf7364075813a9263a2fc78dfa0c11b")
+                                                   "pinned XOF seek at 2^60 - 65")
+                                            (fx+ (check (equal (c/hex-encode seek-max)
+                                                               "46574e6498457346939e68e92197bfd77af06fcc8aa191466115413be53e383a4191b3becc3a5fae066547197fec4388d90d952344ff54c2f055e150712d7c3f")
+                                                        "pinned XOF seek at max 2^60 - 1")
+                                                 (fx+ (check (equal (uw (b3/blake3-xof msg 0)) "") "XOF outlen=0 returns empty")
+                                                      (fx+ (check (equal (uw (b3/blake3-keyed-xof key msg 0)) "") "keyed-xof outlen=0 returns empty")
+                                                           (fx+ (check (equal (uw (b3/blake3-derive-key long-ctx p1500 0)) "") "derive-key outlen=0 returns empty")
+                                                                (fx+ (check (b3/blake3-keyed-verify key msg mac) "keyed-verify accepts valid tag")
+                                                                     (fx+ (check (c/ct-eq (sub mac-xof 0 32) mac) "keyed-xof prefix matches keyed")
+                                                                          (fx+ (check (not (c/ct-eq mac (b3/blake3 msg))) "keyed domain-separated from hash")
+                                                                               (fx+ (check (not (b3/blake3-keyed-verify key msg bad-mac)) "keyed-verify rejects flipped tag")
+                                                                                    (fx+ (check (not (b3/blake3-keyed-verify key "wrong" mac)) "keyed-verify rejects wrong msg")
+                                                                                         (fx+ (check (not (b3/blake3-keyed-verify "short" msg mac)) "keyed-verify rejects short key")
+                                                                                              (fx+ (check (not (b3/blake3-keyed-verify key msg "short")) "keyed-verify rejects short tag")
+                                                                                                   (fx+ (check (equal (c/hex-encode dk32)
+                                                                                                                      "aff4af3d22c45154fcc9bc0310623c13a5aab369b2c05b6e08cad03902847504")
+                                                                                                               "pinned 32-byte derive_key with 2050-byte multi-chunk context")
+                                                                                                        (fx+ (check (equal (c/hex-encode dk131)
+                                                                                                                           "aff4af3d22c45154fcc9bc0310623c13a5aab369b2c05b6e08cad039028475040ff4e43ff1ba1e1e29a2dd404045ec49ffe6cae49bc2298c8a4e278122c7bba3144691d9c8bd52d6d2a740ae3ccd1ede540bc59e8e9a0c7f0f37e8bccda505ea0847fe38cfe21017a96a21d1a5d75b83f1917230fc2ffae538124e7c586b050fd03b09")
+                                                                                                                    "pinned 131-byte derive_key with 2050-byte multi-chunk context")
+                                                                                                             (fx+ (check (c/ct-eq dk131 dk-st) "streaming derive_key matches one-shot (>2KiB ctx)")
+                                                                                                                  (fx+ (check (not (c/ct-eq dk32 dk-diff)) "derive_key domain separation on big ctx")
+                                                                                                                       (fx+ (check (redacted-p (str dk-sec-st)) "str(derive state) redacts buffered secret")
+                                                                                                                            (fx+ (check (redacted-p (format-sexp dk-sec-st)) "format-sexp(derive state) redacts buffered secret")
+                                                                                                                                 (fx+ (check (redacted-p (format-sexp dk-sec-out)) "format-sexp(derive output) redacts buffered secret")
+                                                                                                                                      (fx+ (check (redacted-p (str k-sec-st)) "str(keyed state) redacts buffered secret")
+                                                                                                                                           (fx+ (check (redacted-p (format-sexp k-sec-st)) "format-sexp(keyed state) redacts buffered secret")
+                                                                                                                                                (fx+ (check (redacted-p (format-sexp k-sec-out)) "format-sexp(keyed output) redacts buffered secret")
+                                                                                                                                                     (fx+ (check (is-err-st (b3/blake3-init-keyed "short")) "reject short key init")
+                                                                                                                                                          (fx+ (check (is-err (b3/blake3-keyed "short" msg)) "reject short key one-shot")
+                                                                                                                                                               (fx+ (check (is-err (b3/blake3-keyed-xof "short" msg 0)) "keyed-xof validates key before outlen=0")
+                                                                                                                                                                    (fx+ (check (is-err (b3/blake3-xof msg -1)) "reject negative outlen")
+                                                                                                                                                                         (fx+ (check (is-err (b3/blake3-xof msg 268435457)) "reject >256 MiB outlen")
+                                                                                                                                                                              (fx+ (check (is-err (b3/blake3-keyed-xof key msg -1)) "keyed-xof rejects negative outlen")
+                                                                                                                                                                                   (fx+ (check (is-err (b3/blake3-derive-key long-ctx p1500 268435457)) "derive-key rejects >256 MiB outlen")
+                                                                                                                                                                                        (fx+ (check (is-err (b3/blake3-finalize-xof st -1)) "finalize-xof rejects negative outlen")
+                                                                                                                                                                                             (fx+ (check (is-err (b3/blake3-finalize-xof-seek st -1 32)) "finalize-xof-seek rejects negative offset")
+                                                                                                                                                                                                  (check (is-err (b3/blake3-output-read root -1 32)) "reject negative offset")))))))))))))))))))))))))))))))))))))))))
+
+;; Stream 4 MiB in 16 KiB chunks (4,096 chunks, 12-level Merkle tree) and pin the exact digest under O(1) live state.
+(def- stream-4m-loop ((st b3/Blake3State) (blk str) (n i64)) -> b3/Blake3State
+  (if (fx<= n 0) st
+    (stream-4m-loop (b3/blake3-update st blk) blk (fx- n 1))))
+
+;; Run the 4 MiB streaming digest check to validate O(1) live heap under GC64K.
+(def- test-stream-4m () -> i64
+  (let* ((blk (make-pat 16384))
+         (d (b3/blake3-finalize (stream-4m-loop (b3/blake3-init) blk 256))))
+    (check (equal (c/hex-encode d) "b6e63ea68bed77d552fe9ed7d975123fad36ae1afc4d4708e3b5aa4cc58ac549")
+           "4 MiB streaming BLAKE3 digest")))
+
+;; Run all BLAKE3 unit, official KAT, streaming, XOF seek, redaction, and 4 MiB tests.
+(def main () -> str
+  (let* ((n1 (test-official-kats))
+         (n2 (test-streaming-all))
+         (n3 (test-xof-keyed-bounds))
+         (n4 (test-stream-4m)))
+    (cat "ALL_TESTS_PASSED (crypto_blake3: " (str (fx+ n1 (fx+ n2 (fx+ n3 n4)))) " checks)")))

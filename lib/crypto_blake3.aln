@@ -1,0 +1,891 @@
+;;; lib/crypto_blake3.aln -- Pure constant-time BLAKE3 cryptographic hash, keyed MAC, KDF, and XOF
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero BigInt, zero `mod`,
+;;; zero secret-dependent branches, and zero secret-indexed memory accesses (ARX-only compression).
+;;; Implements the official BLAKE3 specification (2021-11-02):
+;;; - One-shot hash (`blake3`, `blake3-xof`), 32-byte keyed MAC (`blake3-keyed`, `blake3-keyed-xof`, `blake3-keyed-verify`),
+;;;   and domain-separated key derivation (`blake3-derive-key`).
+;;; - O(1)-live-state streaming `Blake3State` (`blake3-init`, `blake3-init-keyed`, `blake3-init-derive-key`,
+;;;   `blake3-update`, `blake3-finalize`, `blake3-finalize-xof`, `blake3-finalize-xof-seek`, `blake3-root-output`,
+;;;   `blake3-output-read`) using a persistent cons-list Merkle CV stack (<= 54 entries, amortized O(1) per chunk)
+;;;   and non-printable `(i64-vec 16)` block buffer so `str` / `format-sexp` never print secret key material or CVs.
+;;; - Bulk chunk path using a single linear workspace vector (`!i64-vec 448`) and register-resident
+;;;   7-round ARX compression with zero `sub` on secret inputs and zero per-chunk heap allocation at `-O2`
+;;;   (scalarized pair return; 24 B/chunk at `-O1`).
+;;; - Single-call XOF output ceiling is `256 MiB` (`268,435,456 B`; peak heap `~2 * outlen` because the output builder
+;;;   and final string briefly overlap). On memory-constrained targets such as default `wasm32-web`, stream bounded slices
+;;;   from a cached `Blake3Output` via `blake3-root-output` + `blake3-output-read`; requests exceeding host/Wasm memory
+;;;   fail with a runtime OOM trap rather than `Err`. Seek offsets are supported across `0 <= offset <= 2^60 - 1`
+;;;   (Alien's non-negative 61-bit fixnum range).
+
+(module crypto_blake3
+  (import result :as res)
+  (import ct :as ct)
+  (export Blake3State Blake3Output
+          blake3 blake3-xof blake3-keyed blake3-keyed-xof blake3-keyed-verify blake3-derive-key
+          blake3-init blake3-init-keyed blake3-init-derive-key
+          blake3-update blake3-finalize blake3-finalize-xof blake3-finalize-xof-seek
+          blake3-root-output blake3-output-read)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Specification constants and low-level 32-bit ARX primitives
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum single-call XOF output allocation (256 MiB) to prevent hostile-input OOM.
+  (def- max-xof-bytes () -> i64 268435456)
+
+  ;; Mask to 32-bit unsigned word (`0xFFFFFFFF`).
+  (def- u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+  ;; Right-rotate 32-bit unsigned word `x` (pre-evaluated symbol) by constant `r` bits (`0 < r < 32`).
+  (defmacro rotr32-var (v r)
+    `(fxand (fxor (fxshr ,v ,r) (fxshl ,v ,(fx- 32 r))) 4294967295))
+
+  ;; Build an immutable 8-word `i64-vec` initialized to the standard BLAKE3 IV (SHA-256 initial state).
+  (def- iv-words () -> (i64-vec 8)
+    (let* (((v (!i64-vec 8)) (i64-vec-make 8 0))
+           ((v (!i64-vec 8)) (put v 0 1779033703))  ; 0x6A09E667
+           ((v (!i64-vec 8)) (put v 1 3144134277))  ; 0xBB67AE85
+           ((v (!i64-vec 8)) (put v 2 1013904242))  ; 0x3C6EF372
+           ((v (!i64-vec 8)) (put v 3 2773480762))  ; 0xA54FF53A
+           ((v (!i64-vec 8)) (put v 4 1359893119))  ; 0x510E527F
+           ((v (!i64-vec 8)) (put v 5 2600822924))  ; 0x9B05688C
+           ((v (!i64-vec 8)) (put v 6 528734635))   ; 0x1F83D9AB
+           ((v (!i64-vec 8)) (put v 7 1541459225))) ; 0x5BE0CD19
+      v))
+
+  ;; Unpack 8 little-endian 32-bit words from `s[off..off+32)` into an `(i64-vec 8)`.
+  (def- load-words8 ((s str) (off i64)) -> (i64-vec 8)
+    (let* (((v (!i64-vec 8)) (i64-vec-make 8 0))
+           ((v (!i64-vec 8)) (put v 0 (bytes-u32-at s off)))
+           ((v (!i64-vec 8)) (put v 1 (bytes-u32-at s (fx+ off 4))))
+           ((v (!i64-vec 8)) (put v 2 (bytes-u32-at s (fx+ off 8))))
+           ((v (!i64-vec 8)) (put v 3 (bytes-u32-at s (fx+ off 12))))
+           ((v (!i64-vec 8)) (put v 4 (bytes-u32-at s (fx+ off 16))))
+           ((v (!i64-vec 8)) (put v 5 (bytes-u32-at s (fx+ off 20))))
+           ((v (!i64-vec 8)) (put v 6 (bytes-u32-at s (fx+ off 24))))
+           ((v (!i64-vec 8)) (put v 7 (bytes-u32-at s (fx+ off 28)))))
+      v))
+
+  ;; Pack 8 little-endian 32-bit words from `v[0..7]` into a 32-byte string.
+  (def- words8-to-str ((v (i64-vec 8))) -> str
+    (let* (((b !strbuf) (strbuf-new 32))
+           ((b !strbuf) (strbuf-push-u32! b (at v 0)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 1)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 2)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 3)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 4)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 5)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 6)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 7))))
+      (strbuf-to-str b)))
+
+  ;; Pack 16 little-endian 32-bit words from `v[0..15]` into a 64-byte string.
+  (def- words16-to-str ((v (i64-vec 16))) -> str
+    (let* (((b !strbuf) (strbuf-new 64))
+           ((b !strbuf) (strbuf-push-u32! b (at v 0)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 1)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 2)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 3)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 4)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 5)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 6)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 7)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 8)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 9)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 10)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 11)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 12)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 13)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 14)))
+           ((b !strbuf) (strbuf-push-u32! b (at v 15))))
+      (strbuf-to-str b)))
+
+  ;; Copy bytes `s[off..off+n)` into `buf` without `sub`.
+  (def- push-bytes-loop ((buf !strbuf) (s str) (off i64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      buf
+      (push-bytes-loop (strbuf-push-byte! buf (byte s (fx+ off i))) s off (fx+ i 1) n)))
+
+  ;; Append `n` zero bytes into `buf`.
+  (def- push-zeros-loop ((buf !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      buf
+      (push-zeros-loop (strbuf-push-byte! buf 0) (fx- n 1))))
+
+  ;; Build an all-zero 16-word `(i64-vec 16)` block buffer.
+  (def- zero-block16 () -> (i64-vec 16)
+    (i64-vec-make 16 0))
+
+  ;; Copy an immutable 16-word block into a fresh linear `(!i64-vec 16)` for O(1) partial-block updates.
+  (def- clone-block16 ((src (i64-vec 16))) -> (!i64-vec 16)
+    (let* (((dst (!i64-vec 16)) (i64-vec-make 16 0))
+           ((dst (!i64-vec 16)) (put dst 0 (at src 0)))
+           ((dst (!i64-vec 16)) (put dst 1 (at src 1)))
+           ((dst (!i64-vec 16)) (put dst 2 (at src 2)))
+           ((dst (!i64-vec 16)) (put dst 3 (at src 3)))
+           ((dst (!i64-vec 16)) (put dst 4 (at src 4)))
+           ((dst (!i64-vec 16)) (put dst 5 (at src 5)))
+           ((dst (!i64-vec 16)) (put dst 6 (at src 6)))
+           ((dst (!i64-vec 16)) (put dst 7 (at src 7)))
+           ((dst (!i64-vec 16)) (put dst 8 (at src 8)))
+           ((dst (!i64-vec 16)) (put dst 9 (at src 9)))
+           ((dst (!i64-vec 16)) (put dst 10 (at src 10)))
+           ((dst (!i64-vec 16)) (put dst 11 (at src 11)))
+           ((dst (!i64-vec 16)) (put dst 12 (at src 12)))
+           ((dst (!i64-vec 16)) (put dst 13 (at src 13)))
+           ((dst (!i64-vec 16)) (put dst 14 (at src 14))))
+      (put dst 15 (at src 15))))
+
+  ;; Write `n` bytes from `s[pos..pos+n)` into zero-initialized little-endian byte slots `blen..blen+n-1` of `b`.
+  (def- buf-put-bytes! ((b (!i64-vec 16)) (blen i64) (s str) (pos i64) (i i64) (n i64)) -> (!i64-vec 16)
+    (if (fx>= i n)
+      b
+      (let* ((bidx (fx+ blen i))
+             (widx (fxand (fxshr bidx 2) 15))
+             (shift (fxshl (fxand bidx 3) 3))
+             (w (fxor (at b widx) (fxshl (byte s (fx+ pos i)) shift))))
+        (buf-put-bytes! (put b widx w) blen s pos (fx+ i 1) n))))
+
+  ;; Append `n` bytes (`blen + n <= 64`) from `s[pos..pos+n)` into packed block `src`, returning an immutable `(i64-vec 16)`.
+  (def- buf-append ((src (i64-vec 16)) (blen i64) (s str) (pos i64) (n i64)) -> (i64-vec 16)
+    (buf-put-bytes! (clone-block16 src) blen s pos 0 n))
+
+  ;; Load 16 little-endian `u32` words from `s[off..off+64)` into an `(i64-vec 16)`.
+  (def- load-block16 ((s str) (off i64)) -> (i64-vec 16)
+    (let* (((m (!i64-vec 16)) (i64-vec-make 16 0))
+           ((m (!i64-vec 16)) (put m 0 (bytes-u32-at s off)))
+           ((m (!i64-vec 16)) (put m 1 (bytes-u32-at s (fx+ off 4))))
+           ((m (!i64-vec 16)) (put m 2 (bytes-u32-at s (fx+ off 8))))
+           ((m (!i64-vec 16)) (put m 3 (bytes-u32-at s (fx+ off 12))))
+           ((m (!i64-vec 16)) (put m 4 (bytes-u32-at s (fx+ off 16))))
+           ((m (!i64-vec 16)) (put m 5 (bytes-u32-at s (fx+ off 20))))
+           ((m (!i64-vec 16)) (put m 6 (bytes-u32-at s (fx+ off 24))))
+           ((m (!i64-vec 16)) (put m 7 (bytes-u32-at s (fx+ off 28))))
+           ((m (!i64-vec 16)) (put m 8 (bytes-u32-at s (fx+ off 32))))
+           ((m (!i64-vec 16)) (put m 9 (bytes-u32-at s (fx+ off 36))))
+           ((m (!i64-vec 16)) (put m 10 (bytes-u32-at s (fx+ off 40))))
+           ((m (!i64-vec 16)) (put m 11 (bytes-u32-at s (fx+ off 44))))
+           ((m (!i64-vec 16)) (put m 12 (bytes-u32-at s (fx+ off 48))))
+           ((m (!i64-vec 16)) (put m 13 (bytes-u32-at s (fx+ off 52))))
+           ((m (!i64-vec 16)) (put m 14 (bytes-u32-at s (fx+ off 56))))
+           ((m (!i64-vec 16)) (put m 15 (bytes-u32-at s (fx+ off 60)))))
+      m))
+
+  ;; Pack two 8-word chaining values `left` and `right` into a 16-word parent block.
+  (def- parent-block16 ((left (i64-vec 8)) (right (i64-vec 8))) -> (i64-vec 16)
+    (let* (((m (!i64-vec 16)) (i64-vec-make 16 0))
+           ((m (!i64-vec 16)) (put m 0 (at left 0)))
+           ((m (!i64-vec 16)) (put m 1 (at left 1)))
+           ((m (!i64-vec 16)) (put m 2 (at left 2)))
+           ((m (!i64-vec 16)) (put m 3 (at left 3)))
+           ((m (!i64-vec 16)) (put m 4 (at left 4)))
+           ((m (!i64-vec 16)) (put m 5 (at left 5)))
+           ((m (!i64-vec 16)) (put m 6 (at left 6)))
+           ((m (!i64-vec 16)) (put m 7 (at left 7)))
+           ((m (!i64-vec 16)) (put m 8 (at right 0)))
+           ((m (!i64-vec 16)) (put m 9 (at right 1)))
+           ((m (!i64-vec 16)) (put m 10 (at right 2)))
+           ((m (!i64-vec 16)) (put m 11 (at right 3)))
+           ((m (!i64-vec 16)) (put m 12 (at right 4)))
+           ((m (!i64-vec 16)) (put m 13 (at right 5)))
+           ((m (!i64-vec 16)) (put m 14 (at right 6)))
+           ((m (!i64-vec 16)) (put m 15 (at right 7))))
+      m))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Register-resident 7-round BLAKE3 ARX compression (single-eval rotations)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Expand one register-resident BLAKE3 quarter-round `(a b c d)` with message words `(mx my)`, evaluating each XOR once.
+  (defmacro b3-qround (a b c0 d mx my body)
+    `(let* ((,a (fxand (fx+ (fx+ ,a ,b) ,mx) 4294967295))
+            (,d (fxxor ,d ,a))
+            (,d (rotr32-var ,d 16))
+            (,c0 (fxand (fx+ ,c0 ,d) 4294967295))
+            (,b (fxxor ,b ,c0))
+            (,b (rotr32-var ,b 12))
+            (,a (fxand (fx+ (fx+ ,a ,b) ,my) 4294967295))
+            (,d (fxxor ,d ,a))
+            (,d (rotr32-var ,d 8))
+            (,c0 (fxand (fx+ ,c0 ,d) 4294967295))
+            (,b (fxxor ,b ,c0))
+            (,b (rotr32-var ,b 7)))
+       ,body))
+
+  ;; Expand one full register-resident BLAKE3 round over locals `v0..v15` and message words `w0..w15`.
+  (defmacro b3-round-m (w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 body)
+    `(b3-qround v0 v4 v8 v12 ,w0 ,w1
+       (b3-qround v1 v5 v9 v13 ,w2 ,w3
+         (b3-qround v2 v6 v10 v14 ,w4 ,w5
+           (b3-qround v3 v7 v11 v15 ,w6 ,w7
+             (b3-qround v0 v5 v10 v15 ,w8 ,w9
+               (b3-qround v1 v6 v11 v12 ,w10 ,w11
+                 (b3-qround v2 v7 v8 v13 ,w12 ,w13
+                   (b3-qround v3 v4 v9 v14 ,w14 ,w15 ,body)))))))))
+
+  ;; Expand all 7 unrolled BLAKE3 rounds over locals `v0..v15` and message words `m0..m15`, then run `body`.
+  (defmacro b3-7rounds-m (body)
+    `(b3-round-m m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15
+       (b3-round-m m2 m6 m3 m10 m7 m0 m4 m13 m1 m11 m12 m5 m9 m14 m15 m8
+         (b3-round-m m3 m4 m10 m12 m13 m2 m7 m14 m6 m5 m9 m0 m11 m15 m8 m1
+           (b3-round-m m10 m7 m12 m9 m14 m3 m13 m15 m4 m0 m11 m2 m5 m8 m1 m6
+             (b3-round-m m12 m13 m9 m11 m15 m10 m14 m8 m7 m2 m5 m3 m0 m1 m6 m4
+               (b3-round-m m9 m14 m11 m5 m8 m12 m15 m1 m13 m3 m0 m10 m2 m6 m4 m7
+                 (b3-round-m m11 m15 m5 m0 m1 m9 m8 m6 m14 m10 m2 m12 m3 m4 m7 m13 ,body))))))))
+
+  ;; Full 16-word BLAKE3 compression (`out[0..7] = v[0..7] ^ v[8..15]`, `out[8..15] = v[8..15] ^ cv[0..7]`).
+  (def- compress16 ((cv (i64-vec 8)) (m (i64-vec 16)) (counter i64) (block-len i64) (flags i64)) -> (i64-vec 16)
+    (let ((v0 (at cv 0)) (v1 (at cv 1)) (v2 (at cv 2)) (v3 (at cv 3))
+          (v4 (at cv 4)) (v5 (at cv 5)) (v6 (at cv 6)) (v7 (at cv 7))
+          (v8 1779033703) (v9 3144134277) (v10 1013904242) (v11 2773480762)
+          (v12 (u32 counter)) (v13 (u32 (fxshr counter 32))) (v14 block-len) (v15 flags)
+          (m0 (at m 0)) (m1 (at m 1)) (m2 (at m 2)) (m3 (at m 3))
+          (m4 (at m 4)) (m5 (at m 5)) (m6 (at m 6)) (m7 (at m 7))
+          (m8 (at m 8)) (m9 (at m 9)) (m10 (at m 10)) (m11 (at m 11))
+          (m12 (at m 12)) (m13 (at m 13)) (m14 (at m 14)) (m15 (at m 15)))
+      (b3-7rounds-m
+        (let* (((out (!i64-vec 16)) (i64-vec-make 16 0))
+               ((out (!i64-vec 16)) (put out 0 (fxxor v0 v8)))
+               ((out (!i64-vec 16)) (put out 1 (fxxor v1 v9)))
+               ((out (!i64-vec 16)) (put out 2 (fxxor v2 v10)))
+               ((out (!i64-vec 16)) (put out 3 (fxxor v3 v11)))
+               ((out (!i64-vec 16)) (put out 4 (fxxor v4 v12)))
+               ((out (!i64-vec 16)) (put out 5 (fxxor v5 v13)))
+               ((out (!i64-vec 16)) (put out 6 (fxxor v6 v14)))
+               ((out (!i64-vec 16)) (put out 7 (fxxor v7 v15)))
+               ((out (!i64-vec 16)) (put out 8 (fxxor v8 (at cv 0))))
+               ((out (!i64-vec 16)) (put out 9 (fxxor v9 (at cv 1))))
+               ((out (!i64-vec 16)) (put out 10 (fxxor v10 (at cv 2))))
+               ((out (!i64-vec 16)) (put out 11 (fxxor v11 (at cv 3))))
+               ((out (!i64-vec 16)) (put out 12 (fxxor v12 (at cv 4))))
+               ((out (!i64-vec 16)) (put out 13 (fxxor v13 (at cv 5))))
+               ((out (!i64-vec 16)) (put out 14 (fxxor v14 (at cv 6)))))
+          (put out 15 (fxxor v15 (at cv 7)))))))
+
+  ;; Extract the first 8 chaining-value words from a 16-word `compress16` output.
+  (def- take-words8 ((w (i64-vec 16))) -> (i64-vec 8)
+    (let* (((out (!i64-vec 8)) (i64-vec-make 8 0))
+           ((out (!i64-vec 8)) (put out 0 (at w 0)))
+           ((out (!i64-vec 8)) (put out 1 (at w 1)))
+           ((out (!i64-vec 8)) (put out 2 (at w 2)))
+           ((out (!i64-vec 8)) (put out 3 (at w 3)))
+           ((out (!i64-vec 8)) (put out 4 (at w 4)))
+           ((out (!i64-vec 8)) (put out 5 (at w 5)))
+           ((out (!i64-vec 8)) (put out 6 (at w 6))))
+      (put out 7 (at w 7))))
+
+  ;; Chaining-value (8-word) compression from 16-word vector `m`.
+  (def- compress-cv ((cv (i64-vec 8)) (m (i64-vec 16)) (counter i64) (block-len i64) (flags i64)) -> (i64-vec 8)
+    (take-words8 (compress16 cv m counter block-len flags)))
+
+  ;; Chaining-value (8-word) compression from 64-byte slice `s[off..off+64)`.
+  (def- compress-cv-str ((cv (i64-vec 8)) (s str) (off i64) (counter i64) (block-len i64) (flags i64)) -> (i64-vec 8)
+    (take-words8 (compress16 cv (load-block16 s off) counter block-len flags)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Workspace bulk chunk loop (`ws`: [0..7] CV, [8..15] key, [16..447] 54-entry stack; zero per-chunk alloc at -O2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copy 8 words inside `ws` from `src-off` to `dst-off` (masked non-negative for CT region analysis).
+  (def- ws-copy8! ((ws (!i64-vec 448)) (src-off i64) (dst-off i64)) -> (!i64-vec 448)
+    (let* ((so (fxand src-off 511))
+           (do (fxand dst-off 511))
+           (w0 (at ws so)) (w1 (at ws (fx+ so 1)))
+           (w2 (at ws (fx+ so 2))) (w3 (at ws (fx+ so 3)))
+           (w4 (at ws (fx+ so 4))) (w5 (at ws (fx+ so 5)))
+           (w6 (at ws (fx+ so 6))) (w7 (at ws (fx+ so 7)))
+           ((ws (!i64-vec 448)) (put ws do w0))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 1) w1))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 2) w2))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 3) w3))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 4) w4))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 5) w5))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 6) w6)))
+      (put ws (fx+ do 7) w7)))
+
+  ;; Load an immutable 8-word `(i64-vec 8)` into `ws[dst-off..dst-off+7]`.
+  (def- ws-load-vec8! ((ws (!i64-vec 448)) (v (i64-vec 8)) (dst-off i64)) -> (!i64-vec 448)
+    (let* ((do (fxand dst-off 511))
+           ((ws (!i64-vec 448)) (put ws do (at v 0)))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 1) (at v 1)))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 2) (at v 2)))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 3) (at v 3)))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 4) (at v 4)))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 5) (at v 5)))
+           ((ws (!i64-vec 448)) (put ws (fx+ do 6) (at v 6))))
+      (put ws (fx+ do 7) (at v 7))))
+
+  ;; Extract 8 words from `ws[src-off..src-off+7]` into an immutable `(i64-vec 8)`.
+  (def- ws-extract8 ((ws (i64-vec 448)) (src-off i64)) -> (i64-vec 8)
+    (let* ((so (fxand src-off 511))
+           ((v (!i64-vec 8)) (i64-vec-make 8 0))
+           ((v (!i64-vec 8)) (put v 0 (at ws so)))
+           ((v (!i64-vec 8)) (put v 1 (at ws (fx+ so 1))))
+           ((v (!i64-vec 8)) (put v 2 (at ws (fx+ so 2))))
+           ((v (!i64-vec 8)) (put v 3 (at ws (fx+ so 3))))
+           ((v (!i64-vec 8)) (put v 4 (at ws (fx+ so 4))))
+           ((v (!i64-vec 8)) (put v 5 (at ws (fx+ so 5))))
+           ((v (!i64-vec 8)) (put v 6 (at ws (fx+ so 6)))))
+      (put v 7 (at ws (fx+ so 7)))))
+
+  ;; Push `depth` newly produced CVs from `ws[16..]` onto persistent `stack` in LIFO order (`ws[16 + (depth-1)*8]` at `car`).
+  (def- ws-push-stack-loop ((ws (i64-vec 448)) (i i64) (depth i64) (stack (list (i64-vec 8)))) -> (list (i64-vec 8))
+    (if (fx>= i depth)
+      stack
+      (ws-push-stack-loop ws (fx+ i 1) depth
+                          (cons (ws-extract8 ws (fx+ 16 (fxshl i 3))) stack))))
+
+  ;; Hot 6-register-arg zero-allocation loop compressing all 16 blocks of a 1,024-byte chunk at `s[off..off+1024)` into `ws[0..7]`.
+  (def- ws-compress-chunk! ((ws (!i64-vec 448)) (s str) (off i64) (blk-idx i64)
+                            (chunk-ctr i64) (flags i64)) -> (!i64-vec 448)
+    (let* ((f-start (if (fx= blk-idx 0) 1 0))
+           (f-end (if (fx= blk-idx 15) 2 0))
+           ((ws (!i64-vec 448)) (ws-compress-str-block! ws s (fx+ off (fxshl blk-idx 6))
+                                                        chunk-ctr 64 (fxor flags (fxor f-start f-end)))))
+      (if (fx= blk-idx 15)
+        ws
+        (ws-compress-chunk! ws s off (fx+ blk-idx 1) chunk-ctr flags))))
+
+  ;; Compress parent node `ws[lo..lo+8) || ws[0..7]` under key `ws[8..15]` with flags `rf`, writing 8-word CV to `ws[0..7]`.
+  (def- ws-parent-step! ((ws (!i64-vec 448)) (lo i64) (rf i64)) -> (!i64-vec 448)
+    (let ((v0 (at ws 8)) (v1 (at ws 9)) (v2 (at ws 10)) (v3 (at ws 11))
+          (v4 (at ws 12)) (v5 (at ws 13)) (v6 (at ws 14)) (v7 (at ws 15))
+          (v8 1779033703) (v9 3144134277) (v10 1013904242) (v11 2773480762)
+          (v12 0) (v13 0) (v14 64) (v15 rf)
+          (m0 (at ws lo)) (m1 (at ws (fx+ lo 1))) (m2 (at ws (fx+ lo 2))) (m3 (at ws (fx+ lo 3)))
+          (m4 (at ws (fx+ lo 4))) (m5 (at ws (fx+ lo 5))) (m6 (at ws (fx+ lo 6))) (m7 (at ws (fx+ lo 7)))
+          (m8 (at ws 0)) (m9 (at ws 1)) (m10 (at ws 2)) (m11 (at ws 3))
+          (m12 (at ws 4)) (m13 (at ws 5)) (m14 (at ws 6)) (m15 (at ws 7)))
+      (b3-7rounds-m
+        (let* (((ws (!i64-vec 448)) (put ws 0 (fxxor v0 v8)))
+               ((ws (!i64-vec 448)) (put ws 1 (fxxor v1 v9)))
+               ((ws (!i64-vec 448)) (put ws 2 (fxxor v2 v10)))
+               ((ws (!i64-vec 448)) (put ws 3 (fxxor v3 v11)))
+               ((ws (!i64-vec 448)) (put ws 4 (fxxor v4 v12)))
+               ((ws (!i64-vec 448)) (put ws 5 (fxxor v5 v13)))
+               ((ws (!i64-vec 448)) (put ws 6 (fxxor v6 v14))))
+          (put ws 7 (fxxor v7 v15))))))
+
+  ;; Merge `ws[0..7]` onto the workspace CV stack (`ws[16..]`, depth `depth`) per trailing zeros of `tc`.
+  (def- ws-merge-cv! ((ws (!i64-vec 448)) (depth i64) (tc i64) (flags i64)) -> (!i64-vec 448)
+    (if (and (fx> depth 0) (fx= (fxand tc 1) 0))
+      (let* ((lo (fx+ 16 (fxshl (fxand (fx- depth 1) 63) 3)))
+             ((ws (!i64-vec 448)) (ws-parent-step! ws lo (fxor flags 4))))
+        (ws-merge-cv! ws (fx- depth 1) (fxshr tc 1) flags))
+      (ws-copy8! ws 0 (fx+ 16 (fxshl depth 3)))))
+
+  ;; Compute the post-merge stack depth after merging `tc` onto a stack of `depth` entries.
+  (def- merged-depth ((depth i64) (tc i64)) -> i64
+    (if (and (fx> depth 0) (fx= (fxand tc 1) 0))
+      (merged-depth (fx- depth 1) (fxshr tc 1))
+      (fx+ depth 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Merkle tree output node, CV stack, and O(1)-live-state Blake3State
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finalized root output node supporting random-access XOF expansion at arbitrary byte offsets.
+  (struct Blake3Output
+    (cv (i64-vec 8))
+    (block (i64-vec 16))
+    (counter i64)
+    (block-len i64)
+    (flags i64))
+
+  ;; Compute the 8-word chaining value of an intermediate `Blake3Output` node.
+  (def- output-cv ((o Blake3Output)) -> (i64-vec 8)
+    (compress-cv (blake3output-cv o) (blake3output-block o)
+                 (blake3output-counter o) (blake3output-block-len o) (blake3output-flags o)))
+
+  ;; Construct a parent `Blake3Output` combining left and right 8-word chaining values under `key-words` and `flags`.
+  (def- parent-output ((left (i64-vec 8)) (right (i64-vec 8)) (key-words (i64-vec 8)) (flags i64)) -> Blake3Output
+    (make-blake3output key-words (parent-block16 left right) 0 64 (fxor flags 4)))
+
+  ;; Compute the 8-word chaining value of a parent node directly.
+  (def- parent-cv ((left (i64-vec 8)) (right (i64-vec 8)) (key-words (i64-vec 8)) (flags i64)) -> (i64-vec 8)
+    (compress-cv key-words (parent-block16 left right) 0 64 (fxor flags 4)))
+
+  ;; O(1)-live-state BLAKE3 streaming hasher.
+  ;; `buf-words` is a non-printable `(i64-vec 16)` zero-padded beyond `buf-len`; `cv-stack` is a persistent cons-list
+  ;; of at most 54 `(i64-vec 8)` chaining values (top of stack at `car`), ensuring amortized O(1) stack maintenance
+  ;; and zero secret-byte exposure under `str` / `format-sexp`.
+  (struct Blake3State
+    (key-words (i64-vec 8))
+    (flags i64)
+    (chunk-cv (i64-vec 8))
+    (chunk-ctr i64)
+    (blocks-compressed i64)
+    (buf-words (i64-vec 16))
+    (buf-len i64)
+    (cv-stack (list (i64-vec 8))))
+
+  ;; Construct a fresh `Blake3State` for `key-words` and domain `flags`.
+  (def- state-new ((kw (i64-vec 8)) (flags i64)) -> Blake3State
+    (make-blake3state kw flags kw 0 0 (zero-block16) 0 nil))
+
+  ;; Merge `new-cv` onto persistent `cv-stack` in amortized O(1) per chunk per trailing zeros of `tc`.
+  (def- stack-merge-loop ((stack (list (i64-vec 8))) (new-cv (i64-vec 8)) (tc i64)
+                          (kw (i64-vec 8)) (flags i64)) -> (list (i64-vec 8))
+    (if (and (not (null stack)) (fx= (fxand tc 1) 0))
+      (stack-merge-loop (cdr stack) (parent-cv (car stack) new-cv kw flags)
+                        (fxshr tc 1) kw flags)
+      (cons new-cv stack)))
+
+  ;; Push a completed chunk's `cv` onto `st`'s persistent Merkle CV stack and start the next chunk (`chunk-ctr + 1`).
+  (def- push-completed-chunk ((st Blake3State) (chunk-cv (i64-vec 8))) -> Blake3State
+    (let* ((kw (blake3state-key-words st))
+           (flags (blake3state-flags st))
+           (total-chunks (fx+ (blake3state-chunk-ctr st) 1))
+           (nstack (stack-merge-loop (blake3state-cv-stack st) chunk-cv total-chunks kw flags)))
+      (make-blake3state kw flags kw total-chunks 0 (zero-block16) 0 nstack)))
+
+  ;; Compute `(cons new-ws-depth remaining-stack)` after merging `tc` against `ws-depth` workspace entries and persistent `stack`.
+  (def- merge-depth-stack ((ws-depth i64) (tc i64) (stack (list (i64-vec 8)))) -> (pair i64 (list (i64-vec 8)))
+    (cond
+      ((and (fx= (fxand tc 1) 0) (fx> ws-depth 0))
+       (merge-depth-stack (fx- ws-depth 1) (fxshr tc 1) stack))
+      ((and (fx= (fxand tc 1) 0) (not (null stack)))
+       (merge-depth-stack 0 (fxshr tc 1) (cdr stack)))
+      (t (cons (fx+ ws-depth 1) stack))))
+
+  ;; Merge `ws[0..7]` against local workspace entries `ws[16..]` (`ws-depth`) and persistent `stack`, writing result to `ws[16..]`.
+  (def- ws-merge-with-stack! ((ws (!i64-vec 448)) (ws-depth i64) (tc i64)
+                              (stack (list (i64-vec 8))) (flags i64)) -> (!i64-vec 448)
+    (cond
+      ((and (fx= (fxand tc 1) 0) (fx> ws-depth 0))
+       (let* ((lo (fx+ 16 (fxshl (fxand (fx- ws-depth 1) 63) 3)))
+              ((ws (!i64-vec 448)) (ws-parent-step! ws lo (fxor flags 4))))
+         (ws-merge-with-stack! ws (fx- ws-depth 1) (fxshr tc 1) stack flags)))
+      ((and (fx= (fxand tc 1) 0) (not (null stack)))
+       (let* (((ws (!i64-vec 448)) (ws-load-vec8! ws (car stack) 16))
+              ((ws (!i64-vec 448)) (ws-parent-step! ws 16 (fxor flags 4))))
+         (ws-merge-with-stack! ws 0 (fxshr tc 1) (cdr stack) flags)))
+      (t (ws-copy8! ws 0 (fx+ 16 (fxshl ws-depth 3))))))
+
+  ;; Self-tail-recursive bulk loop processing full 1,024-byte chunks while strictly more than 1,024 bytes remain
+  ;; (zero per-chunk heap allocation at `-O2`; `merge-depth-stack`'s `(pair ...)` allocates 24 B/chunk at `-O1`).
+  (def- bulk-chunks-loop! ((ws (!i64-vec 448)) (kw (i64-vec 8)) (df i64) (ctr i64)
+                           (stack (list (i64-vec 8))) (s str) (pos i64) (end i64)) -> (pair Blake3State i64)
+    (let ((ws-depth (fxshr df 8))
+          (flags (fxand df 255)))
+      (if (fx<= (fx- end pos) 1024)
+        (let ((nstack (ws-push-stack-loop ws 0 ws-depth stack)))
+          (cons (make-blake3state kw flags kw ctr 0 (zero-block16) 0 nstack) pos))
+        (let* (((ws (!i64-vec 448)) (ws-copy8! ws 8 0))
+               ((ws (!i64-vec 448)) (ws-compress-chunk! ws s pos 0 ctr flags))
+               (total-chunks (fx+ ctr 1))
+               (ds (merge-depth-stack ws-depth total-chunks stack))
+               ((ws (!i64-vec 448)) (ws-merge-with-stack! ws ws-depth total-chunks stack flags)))
+          (bulk-chunks-loop! ws kw (fxor (fxshl (car ds) 8) flags) total-chunks
+                             (cdr ds) s (fx+ pos 1024) end)))))
+
+  ;; Initialize the linear 448-word workspace with key `kw` (leaving existing `cv-stack` untouched) and run `bulk-chunks-loop!`.
+  (def- run-bulk-chunks ((st Blake3State) (s str) (pos i64) (end i64)) -> (pair Blake3State i64)
+    (let* ((kw (blake3state-key-words st))
+           ((ws (!i64-vec 448)) (ws-load-vec8! (i64-vec-make 448 0) kw 8)))
+      (bulk-chunks-loop! ws kw (blake3state-flags st) (blake3state-chunk-ctr st)
+                         (blake3state-cv-stack st) s pos end)))
+
+  ;; Main streaming absorption loop over `s[pos..end)` preserving the BLAKE3 invariant that the final chunk/block stays buffered.
+  (def- update-loop ((st Blake3State) (s str) (pos i64) (end i64)) -> Blake3State
+    (if (fx>= pos end)
+      st
+      (let* ((bw (blake3state-buf-words st))
+             (blen (blake3state-buf-len st))
+             (bc (blake3state-blocks-compressed st))
+             (rem (fx- end pos)))
+        (cond
+          ;; Flush a full 1,024-byte chunk (15 compressed blocks + 64 buffered bytes) now that more bytes have arrived.
+          ((and (fx= bc 15) (fx= blen 64))
+           (let* ((f-end (fxor (blake3state-flags st) 2))
+                  (cv (compress-cv (blake3state-chunk-cv st) bw (blake3state-chunk-ctr st) 64 f-end)))
+             (update-loop (push-completed-chunk st cv) s pos end)))
+          ;; Fast path: aligned chunk start with at least two full chunks plus trailing byte (`rem > 2048`).
+          ((and (fx= bc 0) (fx= blen 0) (fx> rem 2048))
+           (let ((res0 (run-bulk-chunks st s pos end)))
+             (update-loop (car res0) s (cdr res0) end)))
+          ;; Flush a full 64-byte buffered block inside the current chunk (bc < 15) now that more bytes have arrived.
+          ((fx= blen 64)
+           (let* ((f-start (if (fx= bc 0) 1 0))
+                  (cv (compress-cv (blake3state-chunk-cv st) bw
+                                   (blake3state-chunk-ctr st) 64 (fxor (blake3state-flags st) f-start))))
+             (update-loop (make-blake3state (blake3state-key-words st) (blake3state-flags st)
+                                            cv (blake3state-chunk-ctr st) (fx+ bc 1) (zero-block16) 0
+                                            (blake3state-cv-stack st))
+                          s pos end)))
+          ;; Direct 64-byte block compression from `s` without copying when `buf` is empty, `bc < 15`, and > 64 bytes remain.
+          ((and (fx= blen 0) (fx< bc 15) (fx> rem 64))
+           (let* ((f-start (if (fx= bc 0) 1 0))
+                  (cv (compress-cv-str (blake3state-chunk-cv st) s pos
+                                       (blake3state-chunk-ctr st) 64 (fxor (blake3state-flags st) f-start))))
+             (update-loop (make-blake3state (blake3state-key-words st) (blake3state-flags st)
+                                            cv (blake3state-chunk-ctr st) (fx+ bc 1) bw 0
+                                            (blake3state-cv-stack st))
+                          s (fx+ pos 64) end)))
+          ;; Buffer up to `64 - blen` bytes directly into the non-printable 16-word block buffer.
+          (t
+           (let* ((need (fx- 64 blen))
+                  (take (if (fx< rem need) rem need))
+                  (nbw (buf-append bw blen s pos take)))
+             (update-loop (make-blake3state (blake3state-key-words st) (blake3state-flags st)
+                                            (blake3state-chunk-cv st) (blake3state-chunk-ctr st) bc
+                                            nbw (fx+ blen take) (blake3state-cv-stack st))
+                          s (fx+ pos take) end)))))))
+
+  ;; Fold remaining CVs from persistent `cv-stack` (top at `car`) onto `out`, yielding the Merkle tree root output.
+  (def- fold-stack-loop ((stack (list (i64-vec 8))) (out Blake3Output)
+                         (kw (i64-vec 8)) (flags i64)) -> Blake3Output
+    (if (null stack)
+      out
+      (fold-stack-loop (cdr stack) (parent-output (car stack) (output-cv out) kw flags) kw flags)))
+
+  ;; Expand `rem` bytes of XOF output starting at 64-byte block `ctr`, skipping `skip` bytes from the first block.
+  (def- xof-expand-loop ((o Blake3Output) (ctr i64) (skip i64) (rem i64) (buf !strbuf)) -> str
+    (if (fx<= rem 0)
+      (strbuf-to-str buf)
+      (let* ((blk (words16-to-str (compress16 (blake3output-cv o) (blake3output-block o)
+                                              ctr (blake3output-block-len o)
+                                              (fxor (blake3output-flags o) 8))))
+             (avail (fx- 64 skip))
+             (take (if (fx< rem avail) rem avail))
+             ((buf !strbuf) (if (and (fx= skip 0) (fx= take 64))
+                              (strbuf-push-str! buf blk)
+                              (push-bytes-loop buf blk skip 0 take))))
+        (xof-expand-loop o (fx+ ctr 1) 0 (fx- rem take) buf))))
+
+  ;; Pad slice `s[pos..pos+n)` (`0 <= n <= 64`) with trailing zeros to exactly 64 bytes without `sub`.
+  (def- pad-slice64 ((s str) (pos i64) (n i64)) -> str
+    (let* (((b !strbuf) (strbuf-new 64))
+           ((b !strbuf) (push-bytes-loop b s pos 0 n))
+           ((b !strbuf) (push-zeros-loop b (fx- 64 n))))
+      (strbuf-to-str b)))
+
+  ;; Pack `ws[0..7]` into a 32-byte little-endian string.
+  (def- ws-head8-to-str ((ws (i64-vec 448))) -> str
+    (let* (((b !strbuf) (strbuf-new 32))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 0)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 1)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 2)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 3)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 4)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 5)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 6)))
+           ((b !strbuf) (strbuf-push-u32! b (at ws 7))))
+      (strbuf-to-str b)))
+
+  ;; Compress one block from `s[off..off+64)` into `ws[0..7]` with explicit `counter`, `blen`, `flags`.
+  (def- ws-compress-str-block! ((ws (!i64-vec 448)) (s str) (off i64) (counter i64) (blen i64) (flags i64)) -> (!i64-vec 448)
+    (let ((v0 (at ws 0)) (v1 (at ws 1)) (v2 (at ws 2)) (v3 (at ws 3))
+          (v4 (at ws 4)) (v5 (at ws 5)) (v6 (at ws 6)) (v7 (at ws 7))
+          (v8 1779033703) (v9 3144134277) (v10 1013904242) (v11 2773480762)
+          (v12 (u32 counter)) (v13 (u32 (fxshr counter 32))) (v14 blen) (v15 flags)
+          (m0 (bytes-u32-at s off)) (m1 (bytes-u32-at s (fx+ off 4)))
+          (m2 (bytes-u32-at s (fx+ off 8))) (m3 (bytes-u32-at s (fx+ off 12)))
+          (m4 (bytes-u32-at s (fx+ off 16))) (m5 (bytes-u32-at s (fx+ off 20)))
+          (m6 (bytes-u32-at s (fx+ off 24))) (m7 (bytes-u32-at s (fx+ off 28)))
+          (m8 (bytes-u32-at s (fx+ off 32))) (m9 (bytes-u32-at s (fx+ off 36)))
+          (m10 (bytes-u32-at s (fx+ off 40))) (m11 (bytes-u32-at s (fx+ off 44)))
+          (m12 (bytes-u32-at s (fx+ off 48))) (m13 (bytes-u32-at s (fx+ off 52)))
+          (m14 (bytes-u32-at s (fx+ off 56))) (m15 (bytes-u32-at s (fx+ off 60))))
+      (b3-7rounds-m
+        (let* (((ws (!i64-vec 448)) (put ws 0 (fxxor v0 v8)))
+               ((ws (!i64-vec 448)) (put ws 1 (fxxor v1 v9)))
+               ((ws (!i64-vec 448)) (put ws 2 (fxxor v2 v10)))
+               ((ws (!i64-vec 448)) (put ws 3 (fxxor v3 v11)))
+               ((ws (!i64-vec 448)) (put ws 4 (fxxor v4 v12)))
+               ((ws (!i64-vec 448)) (put ws 5 (fxxor v5 v13)))
+               ((ws (!i64-vec 448)) (put ws 6 (fxxor v6 v14))))
+          (put ws 7 (fxxor v7 v15))))))
+
+  ;; Fold remaining `ws[16..]` stack entries from `idx` down to `0` onto `ws[0..7]`, applying ROOT on `idx == 0`.
+  (def- ws-fold-root! ((ws (!i64-vec 448)) (idx i64) (flags i64)) -> (!i64-vec 448)
+    (if (fx< idx 0)
+      ws
+      (let* ((lo (fx+ 16 (fxshl (fxand idx 63) 3)))
+             (rf (if (fx= idx 0) (fxor flags 12) (fxor flags 4)))
+             ((ws (!i64-vec 448)) (ws-parent-step! ws lo rf)))
+        (ws-fold-root! ws (fx- idx 1) flags))))
+
+  ;; Compress the final chunk `s[pos..len(s))` (`0 <= len(s) - pos <= 1024`) and fold the workspace stack to a 32-byte digest.
+  ;; `bdf` packs public metadata `(bc << 16) | (depth << 8) | flags` so all 5 arguments stay in registers.
+  (def- oneshot-tail-loop! ((ws (!i64-vec 448)) (s str) (pos i64) (ctr i64) (bdf i64)) -> str
+    (let* ((rem (fx- (len s) pos))
+           (bc (fxshr bdf 16))
+           (depth (fxand (fxshr bdf 8) 255))
+           (flags (fxand bdf 255)))
+      (if (fx> rem 64)
+        (let* ((f-start (if (fx= bc 0) 1 0))
+               ((ws (!i64-vec 448)) (ws-compress-str-block! ws s pos ctr 64 (fxor flags f-start))))
+          (oneshot-tail-loop! ws s (fx+ pos 64) ctr (fx+ bdf 65536)))
+        (let* ((f-start (if (fx= bc 0) 1 0))
+               (f-root (if (fx= depth 0) 8 0))
+               (fin-flags (fxor flags (fxor f-start (fxor 2 f-root))))
+               (blk (pad-slice64 s pos rem))
+               ((ws (!i64-vec 448)) (ws-compress-str-block! ws blk 0 ctr rem fin-flags))
+               ((ws (!i64-vec 448)) (if (fx= depth 0) ws (ws-fold-root! ws (fx- depth 1) flags))))
+          (ws-head8-to-str ws)))))
+
+  ;; Zero-struct one-shot bulk loop compressing full 1,024-byte chunks before delegating the final chunk to `oneshot-tail-loop!`.
+  ;; `df` packs public metadata `(depth << 8) | flags` so all 5 arguments stay in registers.
+  (def- oneshot-chunks-loop! ((ws (!i64-vec 448)) (s str) (pos i64) (ctr i64) (df i64)) -> str
+    (let ((depth (fxshr df 8))
+          (flags (fxand df 255)))
+      (if (fx<= (fx- (len s) pos) 1024)
+        (let (((ws (!i64-vec 448)) (ws-copy8! ws 8 0)))
+          (oneshot-tail-loop! ws s pos ctr df))
+        (let* (((ws (!i64-vec 448)) (ws-copy8! ws 8 0))
+               ((ws (!i64-vec 448)) (ws-compress-chunk! ws s pos 0 ctr flags))
+               (total (fx+ ctr 1))
+               (ndepth (merged-depth depth total))
+               ((ws (!i64-vec 448)) (ws-merge-cv! ws depth total flags)))
+          (oneshot-chunks-loop! ws s (fx+ pos 1024) total (fxor (fxshl ndepth 8) flags))))))
+
+  ;; Load a 64-byte string `blk` into `ws[16..31]` as 16 little-endian `u32` words.
+  (def- ws-load-block16! ((ws (!i64-vec 448)) (blk str)) -> (!i64-vec 448)
+    (let* (((ws (!i64-vec 448)) (put ws 16 (bytes-u32-at blk 0)))
+           ((ws (!i64-vec 448)) (put ws 17 (bytes-u32-at blk 4)))
+           ((ws (!i64-vec 448)) (put ws 18 (bytes-u32-at blk 8)))
+           ((ws (!i64-vec 448)) (put ws 19 (bytes-u32-at blk 12)))
+           ((ws (!i64-vec 448)) (put ws 20 (bytes-u32-at blk 16)))
+           ((ws (!i64-vec 448)) (put ws 21 (bytes-u32-at blk 20)))
+           ((ws (!i64-vec 448)) (put ws 22 (bytes-u32-at blk 24)))
+           ((ws (!i64-vec 448)) (put ws 23 (bytes-u32-at blk 28)))
+           ((ws (!i64-vec 448)) (put ws 24 (bytes-u32-at blk 32)))
+           ((ws (!i64-vec 448)) (put ws 25 (bytes-u32-at blk 36)))
+           ((ws (!i64-vec 448)) (put ws 26 (bytes-u32-at blk 40)))
+           ((ws (!i64-vec 448)) (put ws 27 (bytes-u32-at blk 44)))
+           ((ws (!i64-vec 448)) (put ws 28 (bytes-u32-at blk 48)))
+           ((ws (!i64-vec 448)) (put ws 29 (bytes-u32-at blk 52)))
+           ((ws (!i64-vec 448)) (put ws 30 (bytes-u32-at blk 56))))
+      (put ws 31 (bytes-u32-at blk 60))))
+
+  ;; Fold `ws[16..]` entries from `idx` down to `1` onto `ws[0..7]`, leaving the final left child in `ws[16..23]`.
+  (def- ws-fold-to-one! ((ws (!i64-vec 448)) (idx i64) (flags i64)) -> (!i64-vec 448)
+    (if (fx<= idx 0)
+      ws
+      (let* ((lo (fx+ 16 (fxshl (fxand idx 63) 3)))
+             ((ws (!i64-vec 448)) (ws-parent-step! ws lo (fxor flags 4))))
+        (ws-fold-to-one! ws (fx- idx 1) flags))))
+
+  ;; Push 16 `u32` little-endian words into linear `!strbuf` `dst`.
+  (def- push-words16! ((dst !strbuf) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
+                      (w4 i64) (w5 i64) (w6 i64) (w7 i64)
+                      (w8 i64) (w9 i64) (w10 i64) (w11 i64)
+                      (w12 i64) (w13 i64) (w14 i64) (w15 i64)) -> !strbuf
+    (let* (((dst !strbuf) (strbuf-push-u32! dst w0))
+           ((dst !strbuf) (strbuf-push-u32! dst w1))
+           ((dst !strbuf) (strbuf-push-u32! dst w2))
+           ((dst !strbuf) (strbuf-push-u32! dst w3))
+           ((dst !strbuf) (strbuf-push-u32! dst w4))
+           ((dst !strbuf) (strbuf-push-u32! dst w5))
+           ((dst !strbuf) (strbuf-push-u32! dst w6))
+           ((dst !strbuf) (strbuf-push-u32! dst w7))
+           ((dst !strbuf) (strbuf-push-u32! dst w8))
+           ((dst !strbuf) (strbuf-push-u32! dst w9))
+           ((dst !strbuf) (strbuf-push-u32! dst w10))
+           ((dst !strbuf) (strbuf-push-u32! dst w11))
+           ((dst !strbuf) (strbuf-push-u32! dst w12))
+           ((dst !strbuf) (strbuf-push-u32! dst w13))
+           ((dst !strbuf) (strbuf-push-u32! dst w14)))
+      (strbuf-push-u32! dst w15)))
+
+  ;; Emit `take` (`1 <= take <= 64`) root XOF bytes from root CV `ws[0..7]` and root block `ws[16..31]` at block `ctr`.
+  (def- ws-xof-block! ((ws (i64-vec 448)) (ctr i64) (blen i64) (rf i64) (take i64) (buf !strbuf)) -> !strbuf
+    (let ((c0 (at ws 0)) (c1 (at ws 1)) (c2 (at ws 2)) (c3 (at ws 3))
+          (c4 (at ws 4)) (c5 (at ws 5)) (c6 (at ws 6)) (c7 (at ws 7))
+          (v0 (at ws 0)) (v1 (at ws 1)) (v2 (at ws 2)) (v3 (at ws 3))
+          (v4 (at ws 4)) (v5 (at ws 5)) (v6 (at ws 6)) (v7 (at ws 7))
+          (v8 1779033703) (v9 3144134277) (v10 1013904242) (v11 2773480762)
+          (v12 (u32 ctr)) (v13 (u32 (fxshr ctr 32))) (v14 blen) (v15 rf)
+          (m0 (at ws 16)) (m1 (at ws 17)) (m2 (at ws 18)) (m3 (at ws 19))
+          (m4 (at ws 20)) (m5 (at ws 21)) (m6 (at ws 22)) (m7 (at ws 23))
+          (m8 (at ws 24)) (m9 (at ws 25)) (m10 (at ws 26)) (m11 (at ws 27))
+          (m12 (at ws 28)) (m13 (at ws 29)) (m14 (at ws 30)) (m15 (at ws 31)))
+      (b3-7rounds-m
+        (if (fx= take 64)
+          (push-words16! buf
+            (fxxor v0 v8) (fxxor v1 v9) (fxxor v2 v10) (fxxor v3 v11)
+            (fxxor v4 v12) (fxxor v5 v13) (fxxor v6 v14) (fxxor v7 v15)
+            (fxxor v8 c0) (fxxor v9 c1) (fxxor v10 c2) (fxxor v11 c3)
+            (fxxor v12 c4) (fxxor v13 c5) (fxxor v14 c6) (fxxor v15 c7))
+          (let ((tmp (strbuf-to-str
+                       (push-words16! (strbuf-new 64)
+                         (fxxor v0 v8) (fxxor v1 v9) (fxxor v2 v10) (fxxor v3 v11)
+                         (fxxor v4 v12) (fxxor v5 v13) (fxxor v6 v14) (fxxor v7 v15)
+                         (fxxor v8 c0) (fxxor v9 c1) (fxxor v10 c2) (fxxor v11 c3)
+                         (fxxor v12 c4) (fxxor v13 c5) (fxxor v14 c6) (fxxor v15 c7)))))
+            (push-bytes-loop buf tmp 0 0 take))))))
+
+  ;; Zero-struct XOF expansion loop from root CV `ws[0..7]` and root block `ws[16..31]` (`outlen > 0`).
+  (def- ws-xof-expand-loop ((ws (i64-vec 448)) (ctr i64) (rem i64) (blen i64) (rf i64) (buf !strbuf)) -> str
+    (if (fx<= rem 0)
+      (strbuf-to-str buf)
+      (let ((take (if (fx< rem 64) rem 64)))
+        (ws-xof-expand-loop ws (fx+ ctr 1) (fx- rem take) blen rf
+                            (ws-xof-block! ws ctr blen rf take buf)))))
+
+  ;; Finalize a zero-struct workspace to arbitrary `outlen > 0` XOF bytes (CT-clean for secret keys/messages with public `outlen`).
+  (def- oneshot-tail-xof-loop! ((ws (!i64-vec 448)) (s str) (pos i64) (ctr i64) (bdf i64) (outlen i64)) -> str
+    (let* ((rem (fx- (len s) pos))
+           (bc (fxshr bdf 16))
+           (depth (fxand (fxshr bdf 8) 255))
+           (flags (fxand bdf 255)))
+      (if (fx> rem 64)
+        (let* ((f-start (if (fx= bc 0) 1 0))
+               ((ws (!i64-vec 448)) (ws-compress-str-block! ws s pos ctr 64 (fxor flags f-start))))
+          (oneshot-tail-xof-loop! ws s (fx+ pos 64) ctr (fx+ bdf 65536) outlen))
+        (let* ((f-start (if (fx= bc 0) 1 0))
+               (blk (pad-slice64 s pos rem)))
+          (if (fx= depth 0)
+            (let (((ws (!i64-vec 448)) (ws-load-block16! ws blk)))
+              (ws-xof-expand-loop ws 0 outlen rem (fxor flags (fxor f-start 10)) (strbuf-new outlen)))
+            (let* (((ws (!i64-vec 448)) (ws-compress-str-block! ws blk 0 ctr rem (fxor flags (fxor f-start 2))))
+                   ((ws (!i64-vec 448)) (ws-fold-to-one! ws (fx- depth 1) flags))
+                   ((ws (!i64-vec 448)) (ws-copy8! ws 0 24))
+                   ((ws (!i64-vec 448)) (ws-copy8! ws 8 0)))
+              (ws-xof-expand-loop ws 0 outlen 64 (fxor flags 12) (strbuf-new outlen))))))))
+
+  ;; Zero-struct one-shot XOF bulk loop compressing full 1,024-byte chunks before delegating to `oneshot-tail-xof-loop!`.
+  (def- oneshot-chunks-xof-loop! ((ws (!i64-vec 448)) (s str) (pos i64) (ctr i64) (df i64) (outlen i64)) -> str
+    (let ((depth (fxshr df 8))
+          (flags (fxand df 255)))
+      (if (fx<= (fx- (len s) pos) 1024)
+        (let (((ws (!i64-vec 448)) (ws-copy8! ws 8 0)))
+          (oneshot-tail-xof-loop! ws s pos ctr df outlen))
+        (let* (((ws (!i64-vec 448)) (ws-copy8! ws 8 0))
+               ((ws (!i64-vec 448)) (ws-compress-chunk! ws s pos 0 ctr flags))
+               (total (fx+ ctr 1))
+               (ndepth (merged-depth depth total))
+               ((ws (!i64-vec 448)) (ws-merge-cv! ws depth total flags)))
+          (oneshot-chunks-xof-loop! ws s (fx+ pos 1024) total (fxor (fxshl ndepth 8) flags) outlen)))))
+
+  ;; Direct zero-struct CT-clean arbitrary-`outlen` BLAKE3 XOF under key words `kw` and domain `flags` (`outlen > 0`).
+  (def- oneshot-xof-ws ((kw (i64-vec 8)) (flags i64) (msg str) (outlen i64)) -> str
+    (if (fx= outlen 32)
+      (oneshot32-ws kw flags msg)
+      (let (((ws (!i64-vec 448)) (ws-load-vec8! (i64-vec-make 448 0) kw 8)))
+        (oneshot-chunks-xof-loop! ws msg 0 0 flags outlen))))
+
+  ;; Direct zero-struct CT-clean 32-byte BLAKE3 hash under key words `kw` and domain `flags`.
+  (def- oneshot32-ws ((kw (i64-vec 8)) (flags i64) (msg str)) -> str
+    (let (((ws (!i64-vec 448)) (ws-load-vec8! (i64-vec-make 448 0) kw 8)))
+      (oneshot-chunks-loop! ws msg 0 0 flags)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Public streaming and one-shot API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a standard BLAKE3 streaming hasher.
+  (def blake3-init () -> Blake3State
+    (state-new (iv-words) 0))
+
+  ;; Initialize a BLAKE3 keyed-MAC streaming hasher with a 32-byte secret key.
+  (def blake3-init-keyed ((key32 str)) -> (res/Result Blake3State str)
+    (if (not (fx= (len key32) 32))
+      (res/Err "crypto_blake3: keyed hash requires a 32-byte key")
+      (res/Ok (state-new (load-words8 key32 0) 16))))
+
+  ;; Initialize a BLAKE3 `derive_key` streaming hasher for domain-separation string `context`.
+  (def blake3-init-derive-key ((context str)) -> Blake3State
+    (state-new (load-words8 (oneshot32-ws (iv-words) 32 context) 0) 64))
+
+  ;; Absorb arbitrary byte slice `chunk` into `st` in O(len chunk) amortized time and O(1) bounded live state
+  ;; (at most 54 CV vectors = 3,456 B of CV payloads plus cons/struct headers, ~5 KiB worst-case at 2^64 - 1 bytes).
+  (def blake3-update ((st Blake3State) (chunk str)) -> Blake3State
+    (update-loop st chunk 0 (len chunk)))
+
+  ;; Compute the root `Blake3Output` node of `st` without destroying `st`.
+  (def blake3-root-output ((st Blake3State)) -> Blake3Output
+    (let* ((bc (blake3state-blocks-compressed st))
+           (f-start (if (fx= bc 0) 1 0))
+           (chunk-out (make-blake3output
+                        (blake3state-chunk-cv st)
+                        (blake3state-buf-words st)
+                        (blake3state-chunk-ctr st)
+                        (blake3state-buf-len st)
+                        (fxor (blake3state-flags st) (fxor f-start 2)))))
+      (fold-stack-loop (blake3state-cv-stack st) chunk-out
+                       (blake3state-key-words st) (blake3state-flags st))))
+
+  ;; Read `outlen` XOF bytes from a finalized `Blake3Output` starting at byte `offset` (`0 <= offset <= 2^60 - 1`,
+  ;; `0 <= outlen <= 256 MiB`). On memory-constrained targets (such as default `wasm32-web`), prefer bounded chunked reads.
+  (def blake3-output-read ((o Blake3Output) (offset i64) (outlen i64)) -> (res/Result str str)
+    (cond
+      ((fx< offset 0) (res/Err "crypto_blake3: XOF offset must be non-negative"))
+      ((or (fx< outlen 0) (fx> outlen (max-xof-bytes)))
+       (res/Err "crypto_blake3: XOF output length must be in 0..268435456 bytes"))
+      ((fx= outlen 0) (res/Ok ""))
+      (t
+       (let ((start-ctr (fxshr offset 6))
+             (skip (fxand offset 63)))
+         (res/Ok (xof-expand-loop o start-ctr skip outlen (strbuf-new outlen)))))))
+
+  ;; Finalize `st` to a 32-byte BLAKE3 digest (non-destructive).
+  (def blake3-finalize ((st Blake3State)) -> str
+    (let ((o (blake3-root-output st)))
+      (words8-to-str (compress-cv (blake3output-cv o) (blake3output-block o)
+                                  0 (blake3output-block-len o) (fxor (blake3output-flags o) 8)))))
+
+  ;; Finalize `st` to `outlen` XOF bytes starting at offset 0 (`0 <= outlen <= 256 MiB`, non-destructive).
+  ;; Validates `outlen` in O(1) before folding the Merkle root.
+  (def blake3-finalize-xof ((st Blake3State) (outlen i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< outlen 0) (fx> outlen (max-xof-bytes)))
+       (res/Err "crypto_blake3: XOF output length must be in 0..268435456 bytes"))
+      ((fx= outlen 0) (res/Ok ""))
+      (t (blake3-output-read (blake3-root-output st) 0 outlen))))
+
+  ;; Finalize `st` to `outlen` XOF bytes starting at byte `offset` (`0 <= offset <= 2^60 - 1`, `0 <= outlen <= 256 MiB`,
+  ;; non-destructive). Validates `offset` and `outlen` in O(1) before folding the Merkle root.
+  (def blake3-finalize-xof-seek ((st Blake3State) (offset i64) (outlen i64)) -> (res/Result str str)
+    (cond
+      ((fx< offset 0) (res/Err "crypto_blake3: XOF offset must be non-negative"))
+      ((or (fx< outlen 0) (fx> outlen (max-xof-bytes)))
+       (res/Err "crypto_blake3: XOF output length must be in 0..268435456 bytes"))
+      ((fx= outlen 0) (res/Ok ""))
+      (t (blake3-output-read (blake3-root-output st) offset outlen))))
+
+  ;; One-shot standard 32-byte BLAKE3 digest.
+  (def blake3 ((msg str)) -> str
+    (oneshot32-ws (iv-words) 0 msg))
+
+  ;; One-shot standard BLAKE3 extendable-output hash (`0 <= outlen <= 256 MiB`).
+  ;; Validates `outlen` in O(1) before hashing; returns `(Ok "")` immediately when `outlen == 0`.
+  (def blake3-xof ((msg str) (outlen i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< outlen 0) (fx> outlen (max-xof-bytes)))
+       (res/Err "crypto_blake3: XOF output length must be in 0..268435456 bytes"))
+      ((fx= outlen 0) (res/Ok ""))
+      (t (res/Ok (oneshot-xof-ws (iv-words) 0 msg outlen)))))
+
+  ;; One-shot 32-byte BLAKE3 keyed MAC (`len(key32) == 32`).
+  (def blake3-keyed ((key32 str) (msg str)) -> (res/Result str str)
+    (if (not (fx= (len key32) 32))
+      (res/Err "crypto_blake3: keyed hash requires a 32-byte key")
+      (res/Ok (oneshot32-ws (load-words8 key32 0) 16 msg))))
+
+  ;; One-shot BLAKE3 keyed MAC with extendable XOF output (`len(key32) == 32`, `0 <= outlen <= 256 MiB`).
+  ;; Validates `key32` and `outlen` in O(1) before hashing; returns `(Ok "")` immediately when `outlen == 0`.
+  (def blake3-keyed-xof ((key32 str) (msg str) (outlen i64)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len key32) 32)) (res/Err "crypto_blake3: keyed hash requires a 32-byte key"))
+      ((or (fx< outlen 0) (fx> outlen (max-xof-bytes)))
+       (res/Err "crypto_blake3: XOF output length must be in 0..268435456 bytes"))
+      ((fx= outlen 0) (res/Ok ""))
+      (t (res/Ok (oneshot-xof-ws (load-words8 key32 0) 16 msg outlen)))))
+
+  ;; Constant-time verification of a 32-byte BLAKE3 keyed MAC tag (`len(key32) == 32`, `len(tag) == 32`).
+  (def blake3-keyed-verify ((key32 str) (msg str) (tag str)) -> bool
+    (if (or (not (fx= (len key32) 32)) (not (fx= (len tag) 32)))
+      nil
+      (ct/ct-eq (oneshot32-ws (load-words8 key32 0) 16 msg) tag)))
+
+  ;; One-shot BLAKE3 `derive_key` KDF (`context` domain string, `key-material`, `0 <= outlen <= 256 MiB`).
+  ;; Validates `outlen` in O(1) before hashing `context` or `key-material`; returns `(Ok "")` immediately when `outlen == 0`.
+  (def blake3-derive-key ((context str) (key-material str) (outlen i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< outlen 0) (fx> outlen (max-xof-bytes)))
+       (res/Err "crypto_blake3: XOF output length must be in 0..268435456 bytes"))
+      ((fx= outlen 0) (res/Ok ""))
+      (t (res/Ok (oneshot-xof-ws (load-words8 (oneshot32-ws (iv-words) 32 context) 0) 64 key-material outlen))))))

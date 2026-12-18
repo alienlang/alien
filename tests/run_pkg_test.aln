@@ -1452,7 +1452,8 @@
   (list "crypto" "crypto_field25519" "crypto_scalar25519" "crypto_hash" "crypto_aes_ct"
         "crypto_sha3" "crypto_mlkem_ntt" "crypto_mlkem" "crypto_mldsa_ntt" "crypto_mldsa"
         "crypto_slhdsa_hash" "crypto_slhdsa_internal" "crypto_slhdsa"
-        "crypto_hpke" "webauth_jwks" "crypto_p256" "crypto_safe" "crypto_stream"))
+        "crypto_hpke" "webauth_jwks" "crypto_p256" "crypto_safe" "crypto_stream"
+        "crypto_xeddsa" "crypto_blake3"))
 
 ;; Compiles each named pure lib/ crypto module standalone at -O2 with --caps none --strict-types.
 (def- run-crypto-compiles (repo-dir alien tmp-dir mods tally) (!io !exec)
@@ -1474,6 +1475,8 @@
         (list "crypto_pqc_mlkem" "tests/crypto/pqc_mlkem_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_noise_pq" "tests/crypto/noise_pq_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_stream" "tests/crypto/crypto_stream_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_xeddsa" "tests/crypto/crypto_xeddsa_test.aln" "ALL_TESTS_PASSED")
+        (list "crypto_blake3" "tests/crypto/crypto_blake3_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_pqc_mldsa" "tests/crypto/pqc_mldsa_test.aln" "PASS: ML-DSA functional regressions")
         (list "crypto_pqc_slhdsa_hpke" "tests/crypto/pqc_slhdsa_hpke_test.aln" "ALL_TESTS_PASSED")
         (list "crypto_webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")
@@ -1754,6 +1757,9 @@
       (list "--strict-types" "--caps" "io") "CRYPTO_SCALE_OK" (list 'o2))
     (run-pure-a64 repo-dir alien tmp-dir "crypto" "tests/crypto_test.aln")
     (run-crypto-suites repo-dir alien tmp-dir (crypto-suites))
+    (run-peak-live-modes repo-dir alien "crypto_blake3 4 MiB O(1) live state PEAK_LIVE <= 64 KiB"
+      "tests/crypto/crypto_blake3_test.aln" (list "--strict-types" "--caps" "none")
+      "ALL_TESTS_PASSED" 65536 (list 'o2gc))
     (run-crypto-stream-modes repo-dir alien tmp-dir)
     (run-crypto-p256-hw-dispatch repo-dir alien tmp-dir)
     (run-linked-crypto repo-dir alien tmp-dir "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203 adversarial vectors")
