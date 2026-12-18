@@ -1448,8 +1448,8 @@
          (if (null args)
            (xa-air-l-cw-run ks (cons "nil" vs) ctx)
            (xa-air-l-cw-run (xa-air-l-cw-push-or-rev (reverse args) env (cons (list 'join argc) ks) t) vs ctx)))
-        ((or (eq hd 'progn) (eq hd 'with-arena))
-         (xa-air-l-cw-run (xa-air-l-cw-push-seq args env ks) vs ctx))
+        ((or (eq hd 'progn) (eq hd 'with-arena) (equal (str hd) "__xa_otel_end"))
+         (xa-air-l-cw-run (xa-air-l-cw-push-seq (if (equal (str hd) "__xa_otel_end") (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) args) env ks) vs ctx))
         ((eq hd 'case)
          (if (fx< argc 1)
            (xa-air-l-cw-run ks (cons 'none vs) ctx)
@@ -1781,8 +1781,8 @@
               (xa-air-l-cw-tself-loop
                 (xa-air-l-cw-tself-all (car args) (cons (cons (nth 1 args) nil) (xa-air-l-cw-tself-seq (cdr (cdr args)) tl rem)))
                 self))
-             ((or (eq hd 'progn) (eq hd 'with-arena) (eq hd 'and) (eq hd 'or))
-              (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-seq args tl rem) self))
+             ((or (eq hd 'progn) (eq hd 'with-arena) (equal (str hd) "__xa_otel_end") (eq hd 'and) (eq hd 'or))
+              (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-seq (if (equal (str hd) "__xa_otel_end") (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) args) tl rem) self))
              ;; Any other form, its head included (a non-symbol head is an expression, a binding or a clause).
              (t (xa-air-l-cw-tself-loop (xa-air-l-cw-tself-all e rem) self)))))))))
 
@@ -2061,7 +2061,7 @@
        (if (and (symbolp hd)
                 (let ((hn (symbol-to-string hd)))
                   (or (equal hn "catch-return") (equal hn "return-val") (equal hn "with-arena")
-                      (equal hn "__xa_setq") (equal hn "__xa_while"))))
+                      (equal hn "__xa_otel_end") (equal hn "__xa_setq") (equal hn "__xa_while"))))
          t
          (xa-air-l-rcc-body-bad-p (xa-air-l-rcc-push-items e (cdr stk))))))))
 
@@ -2095,7 +2095,7 @@
                 fn-sigs acc))
              ((or (eq hd 'let) (eq hd 'let*) (eq hd 'bind) (eq hd 'mv-let))
               (xa-air-l-rcc-tails (if (pairp args) (xa-air-l-rcc-push-last (cdr args) rem) rem) fn-sigs acc))
-             ((or (eq hd 'progn) (eq hd 'and) (eq hd 'or) (eq hd 'with-arena) (eq hd 'catch-return)
+             ((or (eq hd 'progn) (eq hd 'and) (eq hd 'or) (eq hd 'with-arena) (equal (str hd) "__xa_otel_end") (eq hd 'catch-return)
                   (eq hd '__xa_uniq))
               (xa-air-l-rcc-tails (xa-air-l-rcc-push-last args rem) fn-sigs acc))
              ((eq hd '->>)

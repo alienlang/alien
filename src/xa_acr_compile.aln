@@ -659,9 +659,10 @@
               (opt-rforms (nth 0 shaken))
               (data-norm (nth 1 shaken))
               ;; Live-lower only reachable optional Alien-S v2 runtime routines (never touching x64 templates).
-              (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+              (merged-sigs0 (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+              (merged-sigs (if (xa-cmod-otel-p cmod0b) (xa-air-rt-scan-mod-sigs (xa-air-rt-w1-otel-forms) merged-sigs0) merged-sigs0))
               (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (nth 3 shaken) merged-sigs))
+              (opt-fns0 (xa-air-rt-lower-routines opt-rforms (xa-air-rt-target-with-otel (nth 3 shaken) (xa-cmod-otel-p cmod0b)) merged-sigs))
               (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
               (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
               (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
