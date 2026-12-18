@@ -754,8 +754,8 @@
                      (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm fpm-bare l2b rmask wmask code-lbls nhr-cs3)
                      ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
              (fpm1u (xav-amir-us-step ins op mkind base disp width rsp framed fpm fpm1))
-             (fpm1h (xav-amir-nz-step ins prev-ins op wmask fpm
-                      (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u)))
+             (fpm1h (xav-amir-efx-step ins op mkind base framed fpm
+                      (xav-amir-nz-step ins prev-ins op wmask fpm (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u))))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
                          0
                          (fxor (if (and (fx= (fxand nhr-cs0 1) 0) (not (fx= (fxand nhr-cs3 1) 0))) 4096 0)
@@ -1024,7 +1024,7 @@
                        fpm1 ubnds um cd1) nil)))))))
 
 ;; Build the post-call MIR state for a verified returning call (`is-gc-call` / optional verifier IPRA summary).
-(def- xav-amir-call-post-st ((ins list) prev-ins (st xai-amir-st) (fn-name str) tgt (is-gc-call bool) (rt-tbls any)
+(def- xav-amir-call-post-st ((ins list) prev-ins (st xai-amir-st) (fn-name str) tgt (is-gc-call bool) meta-ngc rt-tbls
                              (l2b xai-str-int-map) (code-lbls xai-str-set) (sw i64) (f4 i64) soffs1 (am1 i64) (b1 i64) (aux1 i64))
   -> xai-amir-st
   (let* ((rsp (at st 0)) (nslots (at st 1)) (vk (at st 5)) (rslots (at st 6))
@@ -1106,7 +1106,8 @@
                       (xav-amir-llbl-clr
                         (if is-wrs (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall)))
                         (cond (is-wrs wcall) ((equal tgt "rt_tail_guard_chk") 0) (t gclr)))))
-             (nfpm (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0)))
+             (nfpm1 (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0)))
+             (nfpm (if (has nfpm1 43) (del nfpm1 43) nfpm1))
              (ncd (xav-amir-call-dead-cd (at st 13) tgt gset gclr))
              (nfl-call (let ((fc (xav-flag-clr f4 31232)))
                          (if (and is-user-call (not ipra-call-p)) (xav-flag-set fc 16384) fc))))
@@ -1116,7 +1117,7 @@
                 (t (xav-ubnd-del-mask ubnds um wcall)))
           (let ((nst (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls rsp nslots nfl-call nam nb1 vk1
                        (if (and is-gc-call framed (xav-flag-pm f4 1024))
-                         (xav-amir-uninit-below-window (fx+ rsp 8) -8 nslots rslots t)
+                         (xav-amir-uninit-below-window (fx+ rsp 8) -8 nslots rslots (xav-amir-gc-lo meta-ngc nslots f4))
                          rslots)
                        soffs1 naux nnfx nfpm nub num ncd)))
             ;; Never let an IPRA leaf call clear forged CFI marks on caller-saved GPRs (rdx/rcx/r8 or untouched rax).
@@ -1243,7 +1244,7 @@
        (values nil st (cat fn-name "@" (str idx) ": "
                            (xav-amir-fpm-uncounted-gc-err fpm 0 nslots meta-ngc gc-lo))))
       ((not (equal perr "")) (values nil st perr))
-      (t (values t (xav-amir-call-post-st ins prev-ins st fn-name tgt is-gc-call rt-tbls l2b code-lbls sw f4 soffs1 am1 b1 aux1) nil)))))
+      (t (values t (xav-amir-call-post-st ins prev-ins st fn-name tgt is-gc-call meta-ngc rt-tbls l2b code-lbls sw f4 soffs1 am1 b1 aux1) nil)))))
 
 ;; Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
 ;; call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
@@ -2341,7 +2342,7 @@
 ;; with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
 ;; Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) and `25` (`rmv-ex`)
-;; on a 26-slot vec `rt-tbls` (slot 22 = `fn-fxret`, slot 23 = `rmv-vm`, slot 24 = `rmv-ex-map`).
+;; on a 27-slot vec `rt-tbls` (slot 22 = `fn-fxret`, slot 23 = `rmv-vm`, slot 24 = `rmv-ex-map`, slot 26 = `fn-fxpar`).
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil))
          (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
@@ -2354,18 +2355,19 @@
          (fxr (xav-rt-tbl rt-tbls 22 nil))
          (rvm (xav-rt-tbl rt-tbls 23 nil))
          (rmex-m (xav-rt-tbl rt-tbls 24 nil))
-         (rmex (if (and (not (null rmex-m)) (has rmex-m fn-name)) (get rmex-m fn-name) 0)))
+         (rmex (if (and (not (null rmex-m)) (has rmex-m fn-name)) (get rmex-m fn-name) 0))
+         (fxp (xav-rt-tbl rt-tbls 25 nil)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4)
            mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
            (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14)
-           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex)
+           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map))
            (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr (xav-rt-tbl rt-tbls 6 nil)
            (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil)
            (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil) (xav-rt-tbl rt-tbls 12 nil)
            mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil)
-           in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex))))
+           in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2390,10 +2392,7 @@
              (reader-p (xav-amir-env-reader-p fn-name ftbls))
              (need (fxor (fxor (if (nth 6 idx-res) 1 0) (if cfi-p 2 0)) (if reader-p 4 0)))
              (am0 (if (at ftbls 18) 0 4096))
-             (in0 (if cfi-p
-                    (xav-amir-st-cfie (xav-amir-mk-st 0 0 0 am0 0 1515543125 0 nil 0 0 (map) (map) 0 cd0)
-                      2049 1024 nil (if reader-p 4294967296 0))
-                    (xav-amir-mk-st 0 0 0 am0 0 1515543125 0 nil 0 0 (map) (map) 0 cd0))))
+             (in0 (xav-amir-fxpar-in0 ftbls fn-name am0 cd0 cfi-p reader-p)))
         (bind (vok vmsg vn)
           (if (fx= flen 6)
            (bind (jok jerr jtbl-map claimed) (xav-amir-build-jtbl-map (nth 5 fent) l2b fn-name (map) (map))
@@ -2625,6 +2624,9 @@
                               (fn-fxret (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                           (xav-amir-compute-fxret mir-fns icache)
                                           (map)))
+                              (fn-fxpar (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                                          (xav-amir-compute-fxpar mir-fns (nth 4 form) icache lmod)
+                                          (map)))
                               (dump-no-tc (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                             (xav-amir-dump-no-tc-p mir-fns)
                                             nil))
@@ -2635,7 +2637,7 @@
                                          (xav-t2-in-bytes-map (nth 4 form) lmod (map))
                                          (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret
                                          (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod)
-                                         (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod))))
+                                         (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) fn-fxpar)))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))

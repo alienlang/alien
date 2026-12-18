@@ -400,8 +400,9 @@
 ;; still holding a pointer relative to the old chain top ('ctop, 'cslot or 'cprev, any offset) becomes a TC pointer of
 ;; unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 (def xav-fpm-catch-changed ((fpm xai-fp-map)) -> xai-fp-map
-  (let ((f0 (if (has fpm 42) (del fpm 42) fpm)))
-    (if (xav-fpm-bare-p f0) f0 (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts f0) 0))))
+  (let* ((f0 (if (has fpm 42) (del fpm 42) fpm))
+         (f1 (if (has f0 43) (del f0 43) f0)))
+    (if (xav-fpm-bare-p f1) f1 (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts f1) 0))))
 
 ;; Turn the catch-record provenance ('ctop, 'cslot, 'cprev) of every register from `r` up to 15 into 'raw.
 (def xav-fpm-catch-changed-loop ((fpm xai-fp-map) (r i64)) -> xai-fp-map
@@ -423,17 +424,16 @@
     ((has fpm 40) (del fpm 40))
     (t fpm)))
 
-;; True when `fpm` holds at most the unwritten stack byte set (key 40), nursery headroom state (key 41), and must-nonzero
-;; GPR bitmask (key 42), which no provenance, label, catch or no-heap-regs rule reads, keeping empty-fpm fast paths exact.
+;; True when `fpm` holds at most the unwritten stack byte set (key 40), nursery headroom state (key 41), must-nonzero
+;; GPR bitmask (key 42), and incoming proven-fixnum TC extra-arg bitmask (key 43), keeping empty-fpm fast paths exact.
 (def xav-fpm-bare-p ((fpm xai-fp-map)) -> bool
   (let ((n (map-len fpm)))
     (cond
       ((fx= n 0) t)
-      ((fx> n 3) nil)
+      ((fx> n 4) nil)
       (t
-       (fx= n (fx+ (if (has fpm 40) 1 0)
-                   (fx+ (if (has fpm 41) 1 0)
-                        (if (has fpm 42) 1 0))))))))
+       (fx= n (fx+ (fx+ (if (has fpm 40) 1 0) (if (has fpm 41) 1 0))
+                   (fx+ (if (has fpm 42) 1 0) (if (has fpm 43) 1 0))))))))
 
 ;; Must-nonzero GPR bitmask (fpm key 42): bit `r` is 1 when GPR `r` is proven nonzero on every path to this point.
 (def xav-fpm-nz ((fpm xai-fp-map)) -> i64
@@ -760,9 +760,9 @@
         ((fx= k 41)
          (let ((m (xav-hp-join va (get-or b k nil))))
            (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
-        ((fx= k 42)
-         (let ((m (fxand va (get-or b 42 0))))
-           (cond ((fx= m va) a) ((fx= m 0) (del a 42)) (t (put a 42 m)))))
+        ((or (fx= k 42) (fx= k 43))
+         (let ((m (fxand va (get-or b k 0))))
+           (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
         ((and (has b k) (equal va (get b k))) a)
         ((fx>= k 32) (del a k))
         ((eq va 'raw) a)
@@ -1008,14 +1008,16 @@
       rslots
       (xav-taint-store-loop (xav-align-down-8 lo) (xav-align-down-8 (fx- ahi 1)) lo hi rslots))))
 
-;; Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
-;; spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
+;; Mark 8-byte stack slots from OFF down to END (step 8) 'uninit; `'clob`/`'adr` keep their tag across reuse.
+;; With KEEP-RAW truthy (GC call), plain raw slots (`t`) stay raw, and when KEEP-RAW is the negative floor `gc-lo`,
+;; proven-fixnum (`'fx`) uncounted spill slots strictly below `gc-lo` survive unscanned (GC never relocates fixnums).
 (def xav-uninit-range-loop (off end rslots keep-raw)
   (if (fx< off end)
     rslots
     (xav-uninit-range-loop (fx- off 8) end
       (let ((tag (xav-rs-get rslots off)))
-        (if (or (eq tag 'clob) (eq tag 'adr) (and keep-raw (eq tag t)))
+        (if (or (eq tag 'clob) (eq tag 'adr)
+                (and keep-raw (or (eq tag t) (and (fixnump keep-raw) (fx< off keep-raw) (eq tag 'fx)))))
           rslots
           (xav-rs-put rslots off 'uninit)))
       keep-raw)))
