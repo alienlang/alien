@@ -281,12 +281,14 @@
                (rx-tx-ok (and (fx= (u8-vec-ref rx1 0) (u8-vec-ref p1 hlen))
                               (fx= (u8-vec-ref tx1 33) 16)))
                ((s1 !i64-vec) (if (fx>= idx 0) (put samps idx dt) samps)))
-          (if (not rx-tx-ok)
-            (error "s1a wire-ring RX copy or ACK emit verification failed")
-            (if (and (fx= rem 1) (not (u8-vec-eq-range rx1 0 p1 hlen pl)))
-              (error "s1a wire-ring final full RX payload verification failed")
-              (s1a-wire-loop (fx- rem 1) (if (fx>= idx 0) (fx+ idx 1) idx)
-                             (fx+ seq pl) plen live st1 p1 rx1 tx1 s1))))))))
+          (cond
+            ((not rx-tx-ok)
+             (error "s1a wire-ring RX copy or ACK emit verification failed"))
+            ((and (fx= rem 1) (not (u8-vec-eq-range rx1 0 p1 hlen pl)))
+             (error "s1a wire-ring final full RX payload verification failed"))
+            (t
+             (s1a-wire-loop (fx- rem 1) (if (fx>= idx 0) (fx+ idx 1) idx)
+                            (fx+ seq pl) plen live st1 p1 rx1 tx1 s1))))))))
 
 ;; Benchmark Suite 1a for a given payload length (warm warmup + 2000 measured: 900 for 64 B, 400 for 1220 B).
 (def- bench-suite-1a-size ((d0 ds/DualStackState) (cid i64) (live tsrv/SrvLiveAuth)
@@ -315,25 +317,28 @@
            ((dst1 !u8-vec) (u8-vec-copy dst 0 src 0 plen)))
       (s1b-ring-warm st1 req src dst1 plen (fx- rem 1)))))
 
-;; Measured loop for Suite 1b zero-alloc provenance loopback ring (runtime req vec matching C11/Rust).
+;; Measured loop for Suite 1b zero-alloc provenance loopback ring (6-register ABI, runtime req vec matching C11/Rust).
 ;; Poisons dst[0] before each copy and verifies dst[0], dst[plen-1], final 100% payload, and delivered_bytes.
 (def- s1b-ring-meas ((st !i64-vec) (samps !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec)
-                     (idx i64) (plen i64)) -> !i64-vec !io
-  (if (fx>= idx 2000)
-    (if (not (fx= (i64-vec-ref st 6) (fx* 3000 plen)))
-      (error "s1b delivered_bytes total mismatch")
-      samps)
-    (let* (((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor (u8-vec-ref src 0) 255)))
-           (t0 (sys-time-ns))
-           (k56 (i64-vec-ref req 0)) (ms (i64-vec-ref req 1))
-           ((st1 !i64-vec) (lb/loopback-ring-step-fast! st k56 plen ms))
-           ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
-           (dt (fx- (sys-time-ns) t0)))
-      (if (or (not (fx= (u8-vec-ref dst1 0) (u8-vec-ref src 0)))
-              (not (fx= (u8-vec-ref dst1 (fx- plen 1)) (u8-vec-ref src (fx- plen 1))))
-              (and (fx= idx 1999) (not (u8-vec-eq-range dst1 0 src 0 plen))))
-        (error "s1b payload copy verification failed")
-        (s1b-ring-meas st1 (i64-vec-set samps idx dt) req src dst1 (fx+ idx 1) plen)))))
+                     (idx i64)) -> !i64-vec !io
+  (let ((plen (len src)))
+    (if (fx>= idx 2000)
+      (if (or (not (fx= (i64-vec-ref st 6) (fx* 3000 plen)))
+              (not (u8-vec-eq-range dst 0 src 0 plen)))
+        (error "s1b delivered_bytes or payload verification mismatch")
+        samps)
+      (let* ((s0 (u8-vec-ref src 0))
+             ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor s0 255)))
+             (t0 (sys-time-ns))
+             (k56 (i64-vec-ref req 0)) (ms (i64-vec-ref req 1))
+             ((st1 !i64-vec) (lb/loopback-ring-step-fast! st k56 plen ms))
+             ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))
+             (dt (fx- (sys-time-ns) t0))
+             (last (fx- plen 1)))
+        (if (not (fx= (fxor (fxxor (u8-vec-ref dst1 0) s0)
+                            (fxxor (u8-vec-ref dst1 last) (u8-vec-ref src last))) 0))
+          (error "s1b payload copy verification failed")
+          (s1b-ring-meas st1 (i64-vec-set samps idx dt) req src dst1 (fx+ idx 1)))))))
 
 ;; Benchmark Suite 1b for a given payload length (1,000 warmup + 2,000 measured, matching C11/Rust 1-to-1).
 (def- bench-suite-1b-size ((d0 ds/DualStackState) (plen i64)) -> (map str any) !io
@@ -352,7 +357,7 @@
          ((dst0 !u8-vec) (u8-vec-make 1600 0))
          ((sv0 !i64-vec) (i64-vec-make 2000 0))
          (t0 (sys-time-ns))
-         ((sv !i64-vec) (s1b-ring-meas st1 sv0 req src-v dst0 0 plen))
+         ((sv !i64-vec) (s1b-ring-meas st1 sv0 req src-v dst0 0))
          (tot (fx- (sys-time-ns) t0)))
     (stats-map (i64v->list sv 1999 nil) tot 2000 plen)))
 
@@ -541,11 +546,13 @@
            (dt (fx- (sys-time-ns) t0))
            (b-ok (and (fx= (u8-vec-ref out1 0) (u8-vec-ref src16k 0))
                       (fx= (u8-vec-ref out1 16383) (u8-vec-ref src16k 16383)))))
-      (if (or (not (fx= n1 16)) (not (fx= n2 16384)) (not b-ok))
-        (error "h2 unexpected output size or payload byte mismatch")
-        (if (and (fx= idx 1999) (not (u8-vec-eq-range out1 0 src16k 0 16384)))
-          (error "h2 final full 16 KiB payload mismatch")
-          (bench-h2-meas dt0 hdrs src16k fb1 out1 (i64-vec-set samps idx dt) (fx+ idx 1)))))))
+      (cond
+        ((or (not (fx= n1 16)) (not (fx= n2 16384)) (not b-ok))
+         (error "h2 unexpected output size or payload byte mismatch"))
+        ((and (fx= idx 1999) (not (u8-vec-eq-range out1 0 src16k 0 16384)))
+         (error "h2 final full 16 KiB payload mismatch"))
+        (t
+         (bench-h2-meas dt0 hdrs src16k fb1 out1 (i64-vec-set samps idx dt) (fx+ idx 1)))))))
 
 ;; Benchmark Suite 2 pure HTTP/2 HPACK + 16 KiB DATA frame codec.
 (def- bench-suite-2-h2 () -> (map str any) !io
