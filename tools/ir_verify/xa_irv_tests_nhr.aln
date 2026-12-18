@@ -1051,7 +1051,8 @@
               (append (xav-pol-neg-fx-flag-slot-cases)
                       (append (xav-pol-neg-fxret-adr-cases)
                         (append (xav-pol-neg-cs-jtbl-nilm-cases)
-                                (append (xav-pol-neg-t2-rsp-cases) (xav-pol-neg-pflags-cases))))))))))))
+                                (append (xav-pol-neg-t2-rsp-cases)
+                                  (append (xav-pol-neg-pflags-cases) (xav-pol-neg-fxpar-cases)))))))))))))
 
 ;; Negative controls for x86-64 Tier-2 `raw-mv` must-def `[rsp+disp]` and `push`/`pop` offset/slot tracking.
 (def- xav-pol-neg-t2-rsp-cases () -> list
@@ -1606,7 +1607,8 @@
                       (append (xav-pol-pos-fxret-adr-cases)
                         (append (xav-pol-pos-cs-jtbl-nilm-cases)
                                 (append (xav-pol-pos-t2-rmv-ctrl-cases)
-                                  (append (xav-pol-pos-t2-rsp-cases) (xav-pol-pos-pflags-cases)))))))))))))
+                                  (append (xav-pol-pos-t2-rsp-cases)
+                                    (append (xav-pol-pos-pflags-cases) (xav-pol-pos-fxpar-cases))))))))))))))
 
 ;; Positive control for x86-64 Tier-2 `raw-mv` must-def `push`/`pop` of defined registers and `[rsp+disp]` slot round-trip.
 (def- xav-pol-pos-t2-rsp-cases () -> list
