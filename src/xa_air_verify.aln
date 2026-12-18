@@ -1141,7 +1141,7 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 (def- xa-air-v-typing-vec-a-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|"))
+  (xa-air-v-tok-in-p opstr "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|v.sar|"))
 
 ;; SIMD loads, stores, arithmetic, broadcast, and widen ops.
 (def- xa-air-v-check-inst-typing-vec-a (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1218,15 +1218,17 @@
                        (xa-air-type-eq-p (xa-air-v-op-type (nth 1 args) valtbl) d0ty)
                        (numberp kv) (not (f64p kv)) (>= kv 0) (<= kv 31))))
          (if ok errs (xa-air-v-push-err errs fn-name blk-name src "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"))))
-      ((or (equal opstr "v.shr") (equal opstr "v.shl"))
+      ((or (equal opstr "v.shr") (equal opstr "v.shl") (equal opstr "v.sar"))
        (let* ((k (if (fx= (xa-list-len args) 2) (nth 1 args) nil))
               (kv (if (eq (xa-air-v-op-tag k) 'imm-i) (xa-air-v-op-arg1 k) nil))
-              (ok (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "i32")
-                       (or (equal (nth 2 d0ty) 4) (equal (nth 2 d0ty) 8) (equal (nth 2 d0ty) 16))
+              (ety (if (xa-air-v-vec-type-p d0ty) (str (nth 1 d0ty)) ""))
+              (lanes (if (xa-air-v-vec-type-p d0ty) (nth 2 d0ty) 0))
+              (i32-ok (and (equal ety "i32") (or (equal lanes 4) (equal lanes 8) (equal lanes 16)) (numberp kv) (not (f64p kv)) (>= kv 0) (<= kv 31)))
+              (i64-ok (and (equal ety "i64") (or (equal lanes 2) (equal lanes 4) (equal lanes 8)) (numberp kv) (not (f64p kv)) (>= kv 0) (<= kv 63)))
+              (ok (and (fx= ndsts 1) (or i32-ok i64-ok)
                        (fx= (xa-list-len args) 2)
-                       (xa-air-type-eq-p (xa-air-v-op-type (nth 0 args) valtbl) d0ty)
-                       (numberp kv) (not (f64p kv)) (>= kv 0) (<= kv 31))))
-         (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " expects (vec i32 4|8|16), imm 0..31")))))
+                       (xa-air-type-eq-p (xa-air-v-op-type (nth 0 args) valtbl) d0ty))))
+         (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " expects (vec i32 4|8|16) imm 0..31 or (vec i64 2|4|8) imm 0..63")))))
       ((equal opstr "v.widen")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))

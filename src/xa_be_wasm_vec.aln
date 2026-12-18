@@ -155,7 +155,9 @@
         (cons (xa-be-wasm-set d0 123 fx shuf) (cdr r1)))
       (let* ((r (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc))
              (k (xa-air-v-op-arg1 (nth 1 args)))
-             (code (if (equal op "v.shr") 173 171)))
+             (i64-p (equal (str (nth 1 (xa-air-v-param-type (car (xa-air-inst-dsts ins))))) "i64"))
+             (code (cond (i64-p (cond ((equal op "v.shr") 205) ((equal op "v.sar") 204) (t 203)))
+                         ((equal op "v.shr") 173) ((equal op "v.sar") 172) (t 171))))
         (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd code (xa-obj-wasm-i32-const k (car r)))) (cdr r))))))
 
 ;; Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
