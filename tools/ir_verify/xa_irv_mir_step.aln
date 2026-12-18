@@ -2300,12 +2300,7 @@
            (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
           ((and (null (nth 3 fent)) (not (xav-amir-has-guard-p insts req-frame)))
            (cat fn-name ": missing entry stack guard (gs:[504])"))
-          (t
-           (let ((berr (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts)))
-             (cond
-               ((not (null berr)) berr)
-               ((xav-bopts-fpx-p bopts) nil)
-               (t (xav-amir-fpx-guard-err insts fn-name (if (fx= flen 6) (nth 5 fent) nil)))))))))))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts)))))))
 
 ;; Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 ;; maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
@@ -2483,8 +2478,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 386)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..386): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 387)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..387): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
@@ -2650,11 +2645,14 @@
                                           (cat "[" (str mode) " MIR] " msg-m)
                                           (xav-amir-mir-fail-msg mir-fns fn-entries tbls code-lbls form lmod (str mode) msg-m))
                                     (fx+ nf-h nf-l) m-fns m-insts)
-                            (let ((v2-p (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2)))
-                              (bind (ok-t2 msg-t2) (xav-x64-tier2-verify-mod (nth 4 form) lmod v2-p)
-                                (if (null ok-t2)
-                                  (values nil (cat "[" (str mode) " MIR-T2] " msg-t2) (fx+ nf-h nf-l) m-fns m-insts)
-                                  (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))))))))
+                            (let ((ferr (if (or (null mir-fns) (xav-bopts-fpx-p bopts)) nil (xav-amir-fpx-guard-fns mir-fns))))
+                              (if (not (null ferr))
+                                (values nil (cat "[" (str mode) " MIR] " ferr) (fx+ nf-h nf-l) m-fns m-insts)
+                                (let ((v2-p (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2)))
+                                  (bind (ok-t2 msg-t2) (xav-x64-tier2-verify-mod (nth 4 form) lmod v2-p)
+                                    (if (null ok-t2)
+                                      (values nil (cat "[" (str mode) " MIR-T2] " msg-t2) (fx+ nf-h nf-l) m-fns m-insts)
+                                      (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))))))))))
     (t
      (values nil (cat "unknown AIR dump head: " (str (car form))) 0 0 0))))
 

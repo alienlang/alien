@@ -60,10 +60,10 @@
                      "eff" (xa-air-fn-effects fn) "caps" (xa-air-fn-caps fn) "attrs" (xa-air-fn-attrs fn)
                      "order" (car ob) "blk" (cdr ob) "tags" (xa-be-leaf-rw-init-tags (xa-air-fn-params fn) cps (map))
                      "rp" (map) "nz" (map) "bigs" bigs1 "has-u64-big" has-u64-big "ro" ro1 "f64s" f64s1 "crc-ok" crc-ok
-                     "has-alloca" nil "ro-err-blks" (map) "defm" (map) "uc" (map) "useb" (map) "pc" (map) "preds" (map)
+                     "has-alloca" nil "ro-err-blks" (map) "defm" (map) "pty" (map) "uc" (map) "useb" (map) "pc" (map) "preds" (map)
                      "cycm" nil "usm" nil "zseq" nil "znxt" 1 "shl-bad" nil
                      "tch" nil "wr-tch" nil "tch-stale" nil "r8e-ret-cnt" nil "r8e-sole" nil "dom-cache" nil "excl-cache" nil "forb-cache" nil
-                     "log" nil "an" nil "w2m" nil "r9g-pre" nil "dom-kids" nil "r6-an" nil "r6-tch" nil "r6-w2m" nil "dirty" t "cps" cps "cret" cret "round" 0 "fresh" 0))))
+                     "log" nil "an" nil "w2m" nil "r9g-pre" nil "dom-kids" nil "r16-e" nil "r6-an" nil "r6-tch" nil "r6-w2m" nil "dirty" t "cps" cps "cret" cret "round" 0 "fresh" 0))))
     (xa-be-leaf-rw-idx-init r0 (car ob))))
 
 ;; Populate incremental def/use/pred indexes across initial block list ns in O(N).
@@ -85,6 +85,14 @@
     (t (xa-be-leaf-rw-idx-ops st bn (cdr os) d))))
 (def xa-be-leaf-rw-idx-insts-u (st bn is d)
   (if (null is) st (xa-be-leaf-rw-idx-insts-u (xa-be-leaf-rw-idx-ops st bn (xa-air-inst-args (car is)) d) bn (cdr is) d)))
+;; Update the incremental parameter-type map `ptm` (`param-name -> type-str`) for parameter list `ps`.
+(def xa-be-leaf-rw-idx-ptys (ptm ps add-p)
+  (if (null ps)
+    ptm
+    (let ((p (car ps)))
+      (xa-be-leaf-rw-idx-ptys
+        (if add-p (put ptm (car p) (str (xa-air-v-param-type p))) (del ptm (car p)))
+        (cdr ps) add-p))))
 (def xa-be-leaf-rw-idx-defs-ps (dm bn ps add-p)
   (if (null ps) dm (let ((nm (car (car ps))))
       (xa-be-leaf-rw-idx-defs-ps (if add-p (put dm nm (cons bn 'param)) (del dm nm)) bn (cdr ps) add-p))))
@@ -278,12 +286,14 @@
 (def xa-be-leaf-rw-idx-blk-delta (ref b d)
   (let* ((bn (xa-be-leaf-rb-name b)) (add-p (fx> d 0)) (dm0 (get ref "defm"))
          (dm1 (xa-be-leaf-rw-idx-defs-is (xa-be-leaf-rw-idx-defs-ps dm0 bn (xa-be-leaf-rb-params b) add-p)
-                bn (xa-be-leaf-rb-insts b) add-p)) (u0 (cons (get ref "uc") (get ref "useb")))
+                bn (xa-be-leaf-rb-insts b) add-p))
+         (pt1 (xa-be-leaf-rw-idx-ptys (get ref "pty") (xa-be-leaf-rb-params b) add-p))
+         (u0 (cons (get ref "uc") (get ref "useb")))
          (u1 (xa-be-leaf-rw-idx-ops (xa-be-leaf-rw-idx-insts-u u0 bn (xa-be-leaf-rb-insts b) d)
                bn (xa-air-term-args (xa-be-leaf-rb-term b)) d))
          (e1 (xa-be-leaf-rw-idx-edges (cons (get ref "pc") (get ref "preds")) bn
                (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term b)) d))
-         (r1 (xa-be-leaf-iv-puts ref (list "defm" dm1 "uc" (car u1) "useb" (cdr u1) "pc" (car e1) "preds" (cdr e1)))))
+         (r1 (xa-be-leaf-iv-puts ref (list "defm" dm1 "pty" pt1 "uc" (car u1) "useb" (cdr u1) "pc" (car e1) "preds" (cdr e1)))))
     (if add-p (xa-be-leaf-rw-us-blk r1 bn nil nil (xa-be-leaf-rb-insts b) (xa-be-leaf-rb-term b) dm0 dm1)
       (xa-be-leaf-rw-us-blk r1 bn (xa-be-leaf-rb-insts b) (xa-be-leaf-rb-term b) nil nil dm0 dm1))))
 
@@ -313,7 +323,7 @@
 ;; Replace (or add) block record b, incrementally updating `defm`/`uc`/`useb`/`pc`/`preds` on changed parts only.
 (def xa-be-leaf-rw-put-blk (ref b)
   (let* ((bn (xa-be-leaf-rb-name b)) (old (xa-be-leaf-rw-blk ref bn))) (if (null old)
-      (let* ((r0 (put (put (xa-be-leaf-rw-idx-blk-delta ref b 1) "blk" (put (get ref "blk") bn b)) "dom-kids" nil))
+      (let* ((r0 (put (put (put (xa-be-leaf-rw-idx-blk-delta ref b 1) "blk" (put (get ref "blk") bn b)) "dom-kids" nil) "r16-e" nil))
              (r0a (if (not (null (get r0 "r8e-ret-cnt"))) (xa-be-leaf-iv-puts r0 (list "r8e-ret-cnt" nil "r8e-sole" nil)) r0))
              (ex (get r0a "r8ncro-excl"))) (if (and (get r0a "r8ncro-excl-init") (xa-be-leaf-rw-r8ncro-excl-blk-p b))
           (put r0a "r8ncro-excl" (put (if (mapp ex) ex (map)) bn t)) r0a))
@@ -324,6 +334,9 @@
              (dm2 (if i-chg (xa-be-leaf-rw-idx-defs-is dm1 bn (xa-be-leaf-rb-insts old) nil) dm1))
              (dm3 (if p-chg (xa-be-leaf-rw-idx-defs-ps dm2 bn (xa-be-leaf-rb-params b) t) dm2))
              (dm4 (if i-chg (xa-be-leaf-rw-idx-defs-is dm3 bn (xa-be-leaf-rb-insts b) t) dm3))
+             (pt0 (get ref "pty"))
+             (pt1 (if p-chg (xa-be-leaf-rw-idx-ptys (xa-be-leaf-rw-idx-ptys pt0 (xa-be-leaf-rb-params old) nil)
+                              (xa-be-leaf-rb-params b) t) pt0))
              (u0 (cons (get ref "uc") (get ref "useb")))
              (u1 (if i-chg (xa-be-leaf-rw-idx-insts-u (xa-be-leaf-rw-idx-insts-u u0 bn (xa-be-leaf-rb-insts old) -1)
                              bn (xa-be-leaf-rb-insts b) 1) u0))
@@ -335,12 +348,13 @@
              (e-chg (and t-chg (not (xa-be-leaf-rw-tgts-eq-p ors nrs))))
              (e1 (if e-chg (xa-be-leaf-rw-idx-edges (xa-be-leaf-rw-idx-edges e0 bn ors -1) bn nrs 1) e0)))
         (let* ((r1 (xa-be-leaf-iv-puts ref
-                     (list "blk" (put (get ref "blk") bn b) "defm" dm4 "uc" (car u2) "useb" (cdr u2) "pc" (car e1) "preds" (cdr e1))))
+                     (list "blk" (put (get ref "blk") bn b) "defm" dm4 "pty" pt1 "uc" (car u2) "useb" (cdr u2) "pc" (car e1) "preds" (cdr e1))))
                (r1u (if (or i-chg t-chg)
                       (xa-be-leaf-rw-us-blk r1 bn (if i-chg (xa-be-leaf-rb-insts old) nil) (if t-chg (xa-be-leaf-rb-term old) nil)
                         (if i-chg (xa-be-leaf-rb-insts b) nil) (if t-chg (xa-be-leaf-rb-term b) nil) dm0 dm4) r1))
-               (r2 (if (not (null (get r1u "r8e-ret-cnt"))) (xa-be-leaf-iv-puts r1u (list "r8e-ret-cnt" nil "r8e-sole" nil)) r1u)))
-          (if (and e-chg (not (null (get r2 "dom-kids")))) (put r2 "dom-kids" nil) r2))))))
+               (r2 (if (not (null (get r1u "r8e-ret-cnt"))) (xa-be-leaf-iv-puts r1u (list "r8e-ret-cnt" nil "r8e-sole" nil)) r1u))
+               (r3 (if (and (or p-chg t-chg) (not (null (get r2 "r16-e")))) (put r2 "r16-e" nil) r2)))
+          (if (and e-chg (not (null (get r3 "dom-kids")))) (put r3 "dom-kids" nil) r3))))))
 
 ;; Remove block record named bn and subtract its defs/uses/edges from incremental indexes (also pruning `ro-err-blks`
 ;; and latching `"excl-del"` in O(1) whenever an active `r8ncro-excl` block is deleted).
@@ -348,7 +362,8 @@
   (let ((old (xa-be-leaf-rw-blk ref bn))) (if (null old) ref
       (let* ((r0 (put (xa-be-leaf-rw-idx-blk-delta ref old -1) "blk" (del (get ref "blk") bn)))
              (r1 (if (null (get r0 "dom-kids")) r0 (put r0 "dom-kids" nil)))
-             (r1a (if (not (null (get r1 "r8e-ret-cnt"))) (xa-be-leaf-iv-puts r1 (list "r8e-ret-cnt" nil "r8e-sole" nil)) r1))
+             (r1b (if (null (get r1 "r16-e")) r1 (put r1 "r16-e" nil)))
+             (r1a (if (not (null (get r1b "r8e-ret-cnt"))) (xa-be-leaf-iv-puts r1b (list "r8e-ret-cnt" nil "r8e-sole" nil)) r1b))
              (rb (get r1a "ro-err-blks")) (r2 (if (and (mapp rb) (has rb bn)) (put r1a "ro-err-blks" (del rb bn)) r1a))
              (ex (get r2 "r8ncro-excl"))) (if (and (mapp ex) (get ex bn)) (put r2 "excl-del" t) r2)))))
 
@@ -575,6 +590,40 @@
 (def- xa-be-leaf-rw-repl-is-many (is old news acc)
   (cond ((null is) nil) ((eq (car is) old) (cons t (xa-rev-prepend acc (xa-append-fast news (cdr is)))))
         (t (xa-be-leaf-rw-repl-is-many (cdr is) old news (cons (car is) acc)))))
+
+;; Batch-replace a map `rm` (`d0 -> (old . new)`, each with a non-nil `d0`) in block `bn` in a single O(|insts|+|rm|) pass.
+(def xa-be-leaf-rw-repl-map-blk (ref bn rm)
+  (let* ((b (xa-be-leaf-rw-blk ref bn))
+         (ois (if b (xa-be-leaf-rb-insts b) nil))
+         (res (if b (xa-be-leaf-rw-repl-map-is ois rm nil nil nil) nil))
+         (olds (if res (nth 1 res) nil)))
+    (if (null olds)
+      ref
+      (let* ((news (nth 2 res))
+             (nb (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b) (nth 0 res) (xa-be-leaf-rb-term b) (xa-be-leaf-rb-attrs b)))
+             (dm0 (get ref "defm"))
+             (dm1 (xa-be-leaf-rw-idx-defs-is (xa-be-leaf-rw-idx-defs-is dm0 bn olds nil) bn news t))
+             (u1 (xa-be-leaf-rw-idx-insts-u (xa-be-leaf-rw-idx-insts-u (cons (get ref "uc") (get ref "useb")) bn olds -1) bn news 1))
+             (r1 (xa-be-leaf-iv-puts ref (list "blk" (put (get ref "blk") bn nb) "defm" dm1 "uc" (car u1) "useb" (cdr u1))))
+             (usm (get r1 "usm"))
+             (sb (get r1 "shl-bad")))
+        (if (and (not (mapp usm)) (not (mapp sb)))
+          r1
+          (let* ((s1 (xa-be-leaf-rw-us-insts (cons usm sb) dm0 bn olds -1))
+                 (sb1 (xa-be-leaf-rw-sb-sync (cdr s1) (car s1) olds nil))
+                 (s2 (xa-be-leaf-rw-us-insts (cons (car s1) sb1) dm1 bn news 1))
+                 (sb2 (xa-be-leaf-rw-sb-sync (cdr s2) (car s2) news t)))
+            (xa-be-leaf-iv-puts r1 (list "usm" (car s2) "shl-bad" sb2))))))))
+;; Single-pass instruction list splicer for `xa-be-leaf-rw-repl-map-blk`.
+(def- xa-be-leaf-rw-repl-map-is (is rm acc olds news)
+  (if (null is)
+    (list (reverse acc) olds news)
+    (let* ((ins (car is))
+           (d0 (xa-be-leaf-rw-d0 ins))
+           (hit (if (and d0 (has rm d0)) (get rm d0) nil)))
+      (if (and hit (eq ins (car hit)))
+        (xa-be-leaf-rw-repl-map-is (cdr is) rm (cons (cdr hit) acc) (cons ins olds) (cons (cdr hit) news))
+        (xa-be-leaf-rw-repl-map-is (cdr is) rm (cons ins acc) olds news)))))
 
 ;; Replace the terminator of block bn.
 (def xa-be-leaf-rw-set-term (ref bn tm)
