@@ -115,6 +115,46 @@ theorem headerValid_rejects_zero_sid (h : RawHeader) (hz : h.sidNonZero = false)
     headerValid h = false := by
   unfold headerValid; simp [hz]
 
+/-- Concrete 80-byte raw header reader checking magic `"OTR1"`, flags, non-zero tid/sid, and exact length. -/
+def rdU16Le (bs : List Nat) (off : Nat) : Nat :=
+  bs[off]! + bs[off + 1]! * 256
+
+def rdU32Le (bs : List Nat) (off : Nat) : Nat :=
+  bs[off]! + bs[off + 1]! * 256 + bs[off + 2]! * 65536 + bs[off + 3]! * 16777216
+
+def anyNonZeroByte (bs : List Nat) : Bool :=
+  bs.any (fun b => b != 0)
+
+def headerValidBytes (raw : List Nat) : Bool :=
+  if raw.length < 80 then false
+  else
+    let magic := rdU32Le raw 0
+    let fl := rdU32Le raw 4
+    let tidNz := anyNonZeroByte ((raw.drop 8).take 16)
+    let sidNz := anyNonZeroByte ((raw.drop 24).take 8)
+    let evCnt := rdU16Le raw 62
+    let nlen := rdU32Le raw 64
+    let ilen := rdU32Le raw 68
+    let dlen := rdU32Le raw 72
+    let rsv := rdU32Le raw 76
+    (magic == MAGIC_OTR1) && flagsValid fl && (rsv == 0) &&
+    tidNz && sidNz && (nlen ≤ RAW_MAX_NAME) && (ilen ≤ RAW_MAX_INLINE_TLV) &&
+    (dlen ≤ RAW_MAX_DYN_TLV) && (evCnt ≤ RAW_MAX_EVENTS) &&
+    (RAW_HDR_LEN + nlen + ilen + dlen == raw.length)
+
+/-- Non-vacuous witness: a real 80-byte root span with all-zero `parent_span_id` (bytes 32..39 = 0) passes `headerValidBytes`. -/
+def rootSpanWitness80 : List Nat :=
+  [79, 84, 82, 49, 1, 0, 0, 0] ++
+  [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] ++
+  [1, 0, 0, 0, 0, 0, 0, 0] ++
+  [0, 0, 0, 0, 0, 0, 0, 0] ++
+  List.replicate 40 0
+
+theorem headerValidBytes_accepts_concrete_root_span :
+    headerValidBytes rootSpanWitness80 = true ∧
+    anyNonZeroByte ((rootSpanWitness80.drop 32).take 8) = false := by
+  exact ⟨by decide, by decide⟩
+
 /-- Root-span sentinel: flipping `pidNonZero` to `false` (all-zero `parent_span_id`) leaves header validity unchanged. -/
 theorem headerValid_accepts_zero_parent_span_id (h : RawHeader) :
     headerValid { h with pidNonZero := false } = headerValid h := by
@@ -232,7 +272,105 @@ theorem stepDynTlv_rejects_unknown_tag (st : DynState) (t : Nat) (h : t < 2 ∨ 
   | 2 | 3 | 4 | 5 | 6 => omega
   | _ + 7 => rfl
 
-/-! ## 2. Protobuf Varint, Tag & Submessage Framing Length Conservation -/
+/-- Full record TLV validation combining inline `0x04` count (`icnt <= 4`), dyn TLVs, and `event_cnt` parity. -/
+def decodeRecordTlvs (h : RawHeader) (inlineTags dynTags : List Nat) : Option DynState :=
+  let icnt := (h.flags / 16777216) % 8
+  if !headerValid h || !inlineTlvsValid icnt inlineTags then none
+  else
+    match foldDynTlvs ⟨false, false, icnt, 0, 0⟩ dynTags with
+    | none => none
+    | some st => if st.evCnt == h.eventCnt then some st else none
+
+/-- Combined `inline + dyn` attributes NEVER exceed 128 and `st.evCnt == h.eventCnt` holds on every decoded record. -/
+theorem decodeRecordTlvs_parity_and_combined_cap (h : RawHeader) (itags dtags : List Nat) (st : DynState)
+    (hok : decodeRecordTlvs h itags dtags = some st) :
+    st.attrCnt ≤ RAW_MAX_ATTRS ∧ st.evCnt = h.eventCnt ∧ st.evCnt ≤ RAW_MAX_EVENTS ∧ st.lkCnt ≤ RAW_MAX_LINKS := by
+  unfold decodeRecordTlvs at hok
+  cases hbad : (!headerValid h || !inlineTlvsValid ((h.flags / 16777216) % 8) itags)
+  · simp only [hbad, Bool.false_eq_true, ↓reduceIte] at hok
+    simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at hbad
+    have hi4 : (h.flags / 16777216) % 8 ≤ 4 := by
+      unfold inlineTlvsValid at hbad
+      have h2 := hbad.2
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h2
+      exact h2.1.2
+    cases hf : foldDynTlvs ⟨false, false, (h.flags / 16777216) % 8, 0, 0⟩ dtags with
+    | none => simp [hf] at hok
+    | some st0 =>
+      simp only [hf] at hok
+      cases heq : (st0.evCnt == h.eventCnt)
+      · simp [heq] at hok
+      · simp only [heq, ↓reduceIte, Option.some.injEq] at hok
+        subst hok
+        have hc := foldDynTlvs_enforces_caps ⟨false, false, (h.flags / 16777216) % 8, 0, 0⟩ st0 dtags
+          (by dsimp only; unfold RAW_MAX_ATTRS; omega) (by dsimp only; decide) (by dsimp only; decide) hf
+        exact ⟨hc.1, beq_iff_eq.mp heq, hc.2.1, hc.2.2⟩
+  · simp [hbad] at hok
+
+/-- Bare event/link attribute sequence validator enforcing `<= 128` attrs and exact byte consumption. -/
+def bareAttrsValid (attrCount : Nat) (attrLens : List Nat) (payloadBytes : Nat) : Bool :=
+  (attrCount ≤ RAW_MAX_ATTRS) && (attrLens.length == attrCount) &&
+  (attrLens.foldl (· + ·) 0 == payloadBytes)
+
+theorem bareAttrsValid_enforces_cap_and_exact_end (cnt : Nat) (lens : List Nat) (nbytes : Nat)
+    (h : bareAttrsValid cnt lens nbytes = true) :
+    cnt ≤ RAW_MAX_ATTRS ∧ lens.length = cnt ∧ lens.foldl (· + ·) 0 = nbytes := by
+  unfold bareAttrsValid at h
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+/-- Recursive `val_tag` attribute tree enforcing `depth <= 8`, `nodes <= 256`, and `encoded <= 4096 B`. -/
+inductive ValTree where
+  | scalar (encodedBytes : Nat)
+  | container (children : List ValTree)
+
+mutual
+  def valTreeNodes : ValTree → Nat
+    | .scalar _ => 1
+    | .container cs => 1 + valListNodes cs
+  def valListNodes : List ValTree → Nat
+    | [] => 0
+    | c :: rest => valTreeNodes c + valListNodes rest
+end
+
+mutual
+  def valTreeDepth : ValTree → Nat
+    | .scalar _ => 0
+    | .container cs => 1 + valListMaxDepth cs
+  def valListMaxDepth : List ValTree → Nat
+    | [] => 0
+    | c :: rest => max (valTreeDepth c) (valListMaxDepth rest)
+end
+
+mutual
+  def valTreeBytes : ValTree → Nat
+    | .scalar b => b
+    | .container cs => 3 + valListBytes cs
+  def valListBytes : List ValTree → Nat
+    | [] => 0
+    | c :: rest => valTreeBytes c + valListBytes rest
+end
+
+def valTreeValid (t : ValTree) : Bool :=
+  (valTreeDepth t ≤ RAW_MAX_VAL_DEPTH) &&
+  (valTreeNodes t ≤ RAW_MAX_VAL_NODES) &&
+  (valTreeBytes t ≤ RAW_MAX_VAL_BYTES)
+
+theorem valTreeValid_enforces_bounds (t : ValTree) (h : valTreeValid t = true) :
+    valTreeDepth t ≤ 8 ∧ valTreeNodes t ≤ 256 ∧ valTreeBytes t ≤ 4096 := by
+  unfold valTreeValid RAW_MAX_VAL_DEPTH RAW_MAX_VAL_NODES RAW_MAX_VAL_BYTES at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.1.1, h.1.2, h.2⟩
+
+theorem valTreeValid_rejects_depth_gt_8 (t : ValTree) (hd : valTreeDepth t > 8) :
+    valTreeValid t = false := by
+  unfold valTreeValid RAW_MAX_VAL_DEPTH
+  have h1 : decide (valTreeDepth t ≤ 8) = false := by simp; omega
+  simp [h1]
+
+/-! ## 2. Protobuf 64-Bit Varint (Max 10 Bytes), Tag & Submessage Framing Length Conservation -/
+
+def POW2_64 : Nat := 18446744073709551616
 
 def encodeVarint (n : Nat) : List Nat :=
   if h : n < 128 then [n]
@@ -240,47 +378,96 @@ def encodeVarint (n : Nat) : List Nat :=
 termination_by n
 decreasing_by omega
 
-def decodeVarintAux : List Nat → Nat → Nat → Option (Nat × List Nat)
-  | [], _, _ => none
-  | b :: rest, shift, acc =>
-    if b < 128 then some (acc + b * shift, rest)
-    else decodeVarintAux rest (shift * 128) (acc + (b - 128) * shift)
+/-- Strictly 64-bit bounded Protobuf varint decoder: rejects > 10 bytes and 10th byte > 1 (`>= 2^64`). -/
+def decodeVarintAux : List Nat → Nat → Nat → Nat → Option (Nat × List Nat)
+  | [], _, _, _ => none
+  | b :: rest, step, shift, acc =>
+    if step ≥ 10 then none
+    else if step == 9 then
+      if b ≤ 1 then some (acc + b * shift, rest) else none
+    else if b < 128 then some (acc + b * shift, rest)
+    else decodeVarintAux rest (step + 1) (shift * 128) (acc + (b - 128) * shift)
 
 def decodeVarint (bs : List Nat) : Option (Nat × List Nat) :=
-  decodeVarintAux bs 1 0
+  decodeVarintAux bs 0 1 0
 
 theorem encodeVarint_nonempty (n : Nat) : encodeVarint n ≠ [] := by
   unfold encodeVarint
   split <;> simp
 
-private theorem decodeVarintAux_encodeVarint (n shift acc : Nat) (tail : List Nat) :
-    decodeVarintAux (encodeVarint n ++ tail) shift acc = some (acc + n * shift, tail) := by
-  induction n using Nat.strongRecOn generalizing shift acc with
-  | ind n ih =>
-    unfold encodeVarint
-    split
-    · rename_i hlt
-      simp [decodeVarintAux, hlt]
-    · rename_i hge
-      have hsub : n / 128 < n := by omega
-      have hnotlt : ¬ ((n % 128) + 128 < 128) := by omega
-      simp only [List.cons_append, decodeVarintAux, hnotlt, ↓reduceIte, Nat.add_sub_cancel]
-      rw [ih (n / 128) hsub (shift * 128) (acc + (n % 128) * shift)]
-      congr 2
-      have hdm : n = 128 * (n / 128) + n % 128 := (Nat.div_add_mod n 128).symm
-      calc
-        acc + n % 128 * shift + n / 128 * (shift * 128)
-            = acc + (n % 128 * shift + (128 * (n / 128)) * shift) := by
-              rw [Nat.add_assoc]; congr 1
-              rw [Nat.mul_comm shift 128, ← Nat.mul_assoc, Nat.mul_comm (n / 128) 128]
-        _ = acc + (n % 128 + 128 * (n / 128)) * shift := by rw [← Nat.add_mul]
-        _ = acc + n * shift := by rw [Nat.add_comm (n % 128), ← hdm]
+/-- Rejects any 11-byte (overlong) varint stream whose first 10 bytes all carry continuation bit `>= 128`. -/
+theorem decodeVarint_rejects_11_bytes (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 : Nat) (tail : List Nat)
+    (h0 : b0 ≥ 128) (h1 : b1 ≥ 128) (h2 : b2 ≥ 128) (h3 : b3 ≥ 128) (h4 : b4 ≥ 128)
+    (h5 : b5 ≥ 128) (h6 : b6 ≥ 128) (h7 : b7 ≥ 128) (h8 : b8 ≥ 128) (h9 : b9 ≥ 128) :
+    decodeVarint (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: b8 :: b9 :: tail) = none := by
+  unfold decodeVarint
+  have g0 : ¬ (b0 < 128) := by omega
+  have g1 : ¬ (b1 < 128) := by omega
+  have g2 : ¬ (b2 < 128) := by omega
+  have g3 : ¬ (b3 < 128) := by omega
+  have g4 : ¬ (b4 < 128) := by omega
+  have g5 : ¬ (b5 < 128) := by omega
+  have g6 : ¬ (b6 < 128) := by omega
+  have g7 : ¬ (b7 < 128) := by omega
+  have g8 : ¬ (b8 < 128) := by omega
+  have g9 : ¬ (b9 ≤ 1) := by omega
+  simp [decodeVarintAux, g0, g1, g2, g3, g4, g5, g6, g7, g8, g9]
 
-/-- Exact Protobuf varint decode-after-encode round-trip with arbitrary trailing bytes. -/
-theorem decodeVarint_encodeVarint (n : Nat) (tail : List Nat) :
+private theorem decodeVarintAux_encodeVarint (n step shift acc : Nat) (tail : List Nat)
+    (hbound : step < 10 ∧ (step = 9 → n ≤ 1) ∧ (step < 9 → n < 2 ^ (64 - 7 * step))) :
+    decodeVarintAux (encodeVarint n ++ tail) step shift acc = some (acc + n * shift, tail) := by
+  induction n using Nat.strongRecOn generalizing step shift acc with
+  | ind n ih =>
+    obtain ⟨hs10, hs9, hslt⟩ := hbound
+    unfold encodeVarint
+    by_cases h9 : step = 9
+    · subst h9
+      have hle1 : n ≤ 1 := hs9 rfl
+      have hlt128 : n < 128 := by omega
+      simp [hlt128, decodeVarintAux, hle1]
+    · have hlt9 : step < 9 := by omega
+      have h9f : (step == 9) = false := beq_false_of_ne h9
+      have hge10f : ¬ (step ≥ 10) := by omega
+      split
+      · rename_i hlt
+        simp [decodeVarintAux, hge10f, h9f, hlt]
+      · rename_i hge
+        have hsub : n / 128 < n := by omega
+        have hnotlt : ¬ ((n % 128) + 128 < 128) := by omega
+        simp only [List.cons_append, decodeVarintAux, hge10f, ↓reduceIte, h9f, Bool.false_eq_true, hnotlt, Nat.add_sub_cancel]
+        have hnext : step + 1 < 10 ∧ (step + 1 = 9 → n / 128 ≤ 1) ∧
+            (step + 1 < 9 → n / 128 < 2 ^ (64 - 7 * (step + 1))) := by
+          refine ⟨by omega, ?_, ?_⟩
+          · intro h8
+            have hs8 : step = 8 := by omega
+            subst hs8
+            have hnb := hslt (by omega)
+            have h256 : 2 ^ (64 - 7 * 8) = 256 := rfl
+            rw [h256] at hnb
+            omega
+          · intro hlt8
+            have hnb := hslt hlt9
+            have hpow : 2 ^ (64 - 7 * step) = 2 ^ (64 - 7 * (step + 1)) * 128 := by
+              have h1 : 64 - 7 * step = (64 - 7 * (step + 1)) + 7 := by omega
+              rw [h1, Nat.pow_add]
+            rw [hpow] at hnb
+            exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hnb)
+        rw [ih (n / 128) hsub (step + 1) (shift * 128) (acc + (n % 128) * shift) hnext]
+        congr 2
+        have hdm : n = 128 * (n / 128) + n % 128 := (Nat.div_add_mod n 128).symm
+        calc
+          acc + n % 128 * shift + n / 128 * (shift * 128)
+              = acc + (n % 128 * shift + (128 * (n / 128)) * shift) := by
+                rw [Nat.add_assoc]; congr 1
+                rw [Nat.mul_comm shift 128, ← Nat.mul_assoc, Nat.mul_comm (n / 128) 128]
+          _ = acc + (n % 128 + 128 * (n / 128)) * shift := by rw [← Nat.add_mul]
+          _ = acc + n * shift := by rw [Nat.add_comm (n % 128), ← hdm]
+
+/-- Exact 64-bit Protobuf varint decode-after-encode round-trip for ALL `n < 2^64` with arbitrary trailing bytes. -/
+theorem decodeVarint_encodeVarint (n : Nat) (tail : List Nat) (hn : n < POW2_64) :
     decodeVarint (encodeVarint n ++ tail) = some (n, tail) := by
   unfold decodeVarint
-  rw [decodeVarintAux_encodeVarint]
+  rw [decodeVarintAux_encodeVarint n 0 1 0 tail ⟨by omega, by omega, fun _ => by simpa [POW2_64] using hn⟩]
   simp
 
 def encodeTag (fnum wt : Nat) : List Nat :=
@@ -295,10 +482,12 @@ def decodeTag (bs : List Nat) : Option (Nat × Nat × List Nat) :=
     if fnum == 0 || wt > 5 then none
     else some (fnum, wt, rest)
 
-theorem decodeTag_encodeTag (fnum wt : Nat) (tail : List Nat) (hf : fnum ≥ 1) (hwt : wt ≤ 5) :
+theorem decodeTag_encodeTag (fnum wt : Nat) (tail : List Nat)
+    (hf : fnum ≥ 1) (hfmax : fnum ≤ 536870911) (hwt : wt ≤ 5) :
     decodeTag (encodeTag fnum wt ++ tail) = some (fnum, wt, tail) := by
   unfold decodeTag encodeTag
-  rw [decodeVarint_encodeVarint]
+  have hlt : fnum * 8 + wt < POW2_64 := by unfold POW2_64; omega
+  rw [decodeVarint_encodeVarint (fnum * 8 + wt) tail hlt]
   have hdiv : (fnum * 8 + wt) / 8 = fnum := by omega
   have hmod : (fnum * 8 + wt) % 8 = wt := by omega
   have hf0 : (fnum == 0) = false := beq_false_of_ne (by omega)
@@ -326,13 +515,14 @@ theorem frameSubmsg_length (fnum : Nat) (body : List Nat) :
       (encodeTag fnum 2).length + (encodeVarint body.length).length + body.length := by
   simp [frameSubmsg, List.length_append, Nat.add_assoc]
 
-/-- Exact submessage framing round-trip with arbitrary trailing fields. -/
-theorem unframeSubmsg_frameSubmsg (fnum : Nat) (body tail : List Nat) (hf : fnum ≥ 1) :
+/-- Exact submessage framing round-trip for valid field numbers (`1..2^29-1`) and 64-bit lengths. -/
+theorem unframeSubmsg_frameSubmsg (fnum : Nat) (body tail : List Nat)
+    (hf : fnum ≥ 1) (hfmax : fnum ≤ 536870911) (hlen : body.length < POW2_64) :
     unframeSubmsg (frameSubmsg fnum body ++ tail) = some (fnum, body, tail) := by
   unfold unframeSubmsg frameSubmsg
   rw [List.append_assoc, List.append_assoc]
-  simp only [decodeTag_encodeTag fnum 2 (encodeVarint body.length ++ (body ++ tail)) hf (by decide)]
-  simp only [decodeVarint_encodeVarint body.length (body ++ tail)]
+  simp only [decodeTag_encodeTag fnum 2 (encodeVarint body.length ++ (body ++ tail)) hf hfmax (by decide)]
+  simp only [decodeVarint_encodeVarint body.length (body ++ tail) hlen]
   simp
 
 /-! ## 3. RFC 3629 `otel-sanitize-utf8` Well-Formedness & Idempotence -/
