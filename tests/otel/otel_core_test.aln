@@ -136,7 +136,13 @@
       (chk "bag-64-ok" (ctx/otel-baggage-valid-p bag-64))
       (chk "bag-65-reject" (not (ctx/otel-baggage-valid-p bag-65)))
       (chk "bag-8193-reject" (not (ctx/otel-baggage-valid-p bag-8193)))
-      (chk "bag-dup-key-reject" (not (ctx/otel-baggage-valid-p "k=1,k=2")))
+      (chk "bag-dup-key-last-wins"
+        (match (ctx/otel-parse-baggage "a=one,b=2,a=two")
+          ((res/Ok xs)
+           (match (ctx/otel-format-baggage xs)
+             ((res/Ok s) (equal s "b=2,a=two"))
+             (_ nil)))
+          (_ nil)))
       (chk "bag-ctl-reject" (not (ctx/otel-baggage-valid-p "k=1\nb=2")))
       (chk "bundle-roundtrip"
         (let ((tp "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-81"))
@@ -450,9 +456,9 @@
         ((res/Ok m2) (rec-n-series m2 name (fx+ i 1) n))
         ((res/Err _) m)))))
 
-;; Sum all bucket counts in a (vec i64).
-(def- sum-i64-vec ((xs (vec i64)) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc (sum-i64-vec xs (fx+ i 1) n (fx+ acc (at xs i)))))
+;; Sum all bucket counts in a (pvec i64).
+(def- sum-i64-pvec ((xs (pvec i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i64-pvec xs (fx+ i 1) n (fx+ acc (pvec-ref xs i)))))
 
 ;; Verify all metric instruments, automatic exponential downscaling, caps, and correlated logs.
 (def- test-metrics-and-logs () -> bool
@@ -503,14 +509,14 @@
       (chk "met-hist-reject-over-128" (not (is-ok (met/otel-explicit-hist-new (vec-make 129 1.0)))))
       (chk "met-exp-downscaled-bounded"
         (and (fx< (met/exphiststate-scale eh2) 8)
-             (fx<= (len (met/expbucketstore-counts (met/exphiststate-pos eh2))) 16)
-             (fx<= (len (met/expbucketstore-counts (met/exphiststate-neg eh2))) 16)
+             (fx<= (pvec-len (met/expbucketstore-counts (met/exphiststate-pos eh2))) 16)
+             (fx<= (pvec-len (met/expbucketstore-counts (met/exphiststate-neg eh2))) 16)
              (fx= (met/exphiststate-count eh2) 6)
              (fx= (met/exphiststate-zero-count eh2) 1)
-             (fx= (sum-i64-vec (met/expbucketstore-counts (met/exphiststate-pos eh2)) 0
-                    (len (met/expbucketstore-counts (met/exphiststate-pos eh2))) 0) 4)
-             (fx= (sum-i64-vec (met/expbucketstore-counts (met/exphiststate-neg eh2)) 0
-                    (len (met/expbucketstore-counts (met/exphiststate-neg eh2))) 0) 1)))
+             (fx= (sum-i64-pvec (met/expbucketstore-counts (met/exphiststate-pos eh2)) 0
+                    (pvec-len (met/expbucketstore-counts (met/exphiststate-pos eh2))) 0) 4)
+             (fx= (sum-i64-pvec (met/expbucketstore-counts (met/exphiststate-neg eh2)) 0
+                    (pvec-len (met/expbucketstore-counts (met/exphiststate-neg eh2))) 0) 1)))
       (chk "met-delta-reset-cumulative-kept"
         (let ((c-after (get (met/otelmeter-instruments m-after-delta) "req.cnt"))
               (u-after (get (met/otelmeter-instruments m-after-delta) "queue.depth")))
@@ -523,9 +529,9 @@
       (chk "met-key-over-1024-overflow" (equal big-key "__overflow__"))
       (chk "met-series-2048-overflow"
         (and (not (null inst-ov))
-             (fx<= (len (met/metricinstrument-series inst-ov)) 2049)
+             (fx= (len (met/metricinstrument-series inst-ov)) 2048)
              (has (met/metricinstrument-series inst-ov) "__overflow__")
-             (fx= (met/metricinstrument-overflow-drops inst-ov) 7)))
+             (fx= (met/metricinstrument-overflow-drops inst-ov) 8)))
       (chk "met-pb-and-json-valid" (and (fx> (len pb-m) 32) (eq (car (j/decode js-m)) 'ok)))
       (chk "log-ctx-correlation-and-cap"
         (and (fx= (len (pw/otelwirelog-trace-id lg1)) 16)
@@ -558,6 +564,121 @@
           ((res/Ok w) (fx= (smp/sampleoutcome-decision (core/otel-sampler-eval w nil nil 0 262143 4294967295)) 2))
           (_ nil))))))
 
+;; Build an empty 0x02 status_msg TLV inside a valid OTEL_RAW_V1 record to verify fail-closed rejection.
+(def- mk-empty-02-raw () -> str
+  (raw-hdr "OTR1" 1 (rep-str (bytes-byte 1) 16 (strbuf-new 16)) (rep-str (bytes-byte 2) 8 (strbuf-new 8))
+    (rep-str (bytes-byte 0) 8 (strbuf-new 8)) 0 0 "n" "" (raw-tlv 2 "")))
+
+;; Regression tests covering all adversarial audit findings (H1/H2/M/L across sampler, context, proto, metrics).
+(def- test-audit-regressions () -> bool
+  (let* ((tid16 (rep-str (bytes-byte 17) 16 (strbuf-new 16)))
+         (sid8 (rep-str (bytes-byte 34) 8 (strbuf-new 8)))
+         (pid0 (rep-str (bytes-byte 0) 8 (strbuf-new 8)))
+         (u1 (pw/otel-u64-from-i64 100))
+         ;; H1: TailBuffer fixnum wraparound & negative span-bytes
+         (pol (match (smp/otel-tail-policy-new 4 4 1000 2000 0 t t) ((res/Ok p) p) (_ (error "pol"))))
+         (tb0 (smp/otel-tail-buffer-new pol))
+         (tb1 (car (smp/otel-tail-buffer-admit tb0 "t1" 10 0 nil nil)))
+         (r-wrap-ex (smp/otel-tail-buffer-admit tb1 "t1" 1152921504606846975 0 nil nil))
+         (r-wrap-new (smp/otel-tail-buffer-admit tb1 "t2" 1152921504606846975 0 nil nil))
+         (r-neg-sb (smp/otel-tail-buffer-admit tb1 "t1" -5 0 nil nil))
+         ;; Context: W3C Sec 3.3 malformed tracestate keeps valid parent, baggage edge cases, formatter safety
+         (tp-ok "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+         (big-bag-key (cat (rep-str "k" 300 (strbuf-new 300)) "=ok"))
+         (bad-tp-struct (ctx/make-oteltraceparent "00" "4bf92f3577b34da6a3ce929d0e0e4736\r\n" "00f067aa0ba902b7" 1))
+         (valid-ctx (match (ctx/otel-traceparent-to-ctx tp-ok nil) ((res/Ok c) c) (_ "")))
+         (bad-bundle (ctx/make-otelpropbundle valid-ctx "a=1\r\nX-Inject: 1" ""))
+         ;; Proto H2: 3000-byte attr spills to dyn_tlv + 2048-byte event name + incremental 16KiB cap
+         (attr-3k (pw/make-otelattr "big" (pw/OVStr (rep-str "z" 3000 (strbuf-new 3000)))))
+         (ev-2k (pw/make-otelevent u1 (rep-str "e" 2048 (strbuf-new 2048)) 0 (vec)))
+         (sp-spill (pw/make-otelrawspan tid16 sid8 pid0 1 nil nil 1 0 "" "" "spill" u1 u1 0 0 0
+                     (vec attr-3k) (vec ev-2k) (vec)))
+         (sp-bad-u16 (pw/make-otelrawspan tid16 sid8 pid0 1 nil nil 1 0 "" "" "u16" u1 u1 70000 0 0 (vec) (vec) (vec)))
+         (sp-over-16k (pw/make-otelrawspan tid16 sid8 pid0 1 nil nil 1 0 "" "" "oom" u1 u1 0 0 0
+                        (vec-make 6 attr-3k) (vec) (vec)))
+         ;; PartialSuccess negative int64 (-1 = 0xFFFFFFFFFFFFFFFF as 10-byte varint)
+         (neg1-v (strbuf-to-str (pwire/put-v64 (pwire/put-tag-fast (strbuf-new 16) 1 0) 4294967295 4294967295)))
+         (neg1-ps (strbuf-to-str (pwire/put-len-fast (pwire/put-tag-fast (strbuf-new 24) 1 2) neg1-v)))
+         ;; Duplicate attr dedup + independent schema_url
+         (dup-attrs (vec (pw/make-otelattr "k" (pw/OVStr "first")) (pw/make-otelattr "k" (pw/OVStr "second"))))
+         (res-dup (pw/make-otelresource dup-attrs 0))
+         (sc-dup (pw/make-otelscope "s" "1" (vec) 0))
+         (js-ex (pj/otel-json-encode-trace-request-ex res-dup sc-dup (vec) "https://res.example/1" "https://scope.example/2"))
+         ;; Metrics H2: key framing collision + depth > 4 overflow + > 128 attrs + ln precision + max-buckets=2 + neg sum
+         (k-col1 (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVStr (cat "1" (bytes-byte 31) "b=s:2"))))))
+         (k-col2 (met/otel-canonical-attr-key (vec (pw/make-otelattr "a" (pw/OVStr "1")) (pw/make-otelattr "b" (pw/OVStr "2")))))
+         (deep5 (pw/OVArray (vec (pw/OVArray (vec (pw/OVArray (vec (pw/OVArray (vec (pw/OVArray (vec (pw/OVBool t))))))))))))
+         (k-deep5 (met/otel-canonical-attr-key (vec (pw/make-otelattr "d" deep5))))
+         (k-129 (met/otel-canonical-attr-key (vec-make 129 (pw/make-otelattr "x" (pw/OVBool t)))))
+         (k-huge (met/otel-canonical-attr-key (vec (pw/make-otelattr "h" (pw/OVBytes (rep-str "A" 100000 (strbuf-new 100000)))))))
+         (eh-prec0 (match (met/otel-exp-hist-new 160 20 0.0) ((res/Ok h) h) (_ (error "ehp"))))
+         (eh-p1 (met/otel-exp-hist-record eh-prec0 1.99999869))
+         (eh-p2 (met/otel-exp-hist-record eh-prec0 1.9992386373289799))
+         (eh-mb2-0 (match (met/otel-exp-hist-new 2 20 0.0) ((res/Ok h) h) (_ (error "eh2"))))
+         (eh-mb2-1 (met/otel-exp-hist-record (met/otel-exp-hist-record eh-mb2-0 5.0e-324) 1.0e308))
+         ;; Negative histogram sum omission
+         (mh0 (match (met/otel-meter-register-histogram (met/otel-meter-new) "nh" "" "ms" 2 (vec 0.0 10.0))
+                ((res/Ok m) m) (_ (met/otel-meter-new))))
+         (mh1 (match (met/otel-meter-record-hist mh0 "nh" (vec) -5.0) ((res/Ok m) m) (_ mh0)))
+         (mh-wire (cdr (met/otel-meter-collect mh1 u1 u1))))
+    (and
+      (chk "reg-h1-tail-wraparound-existing" (not (cdr r-wrap-ex)))
+      (chk "reg-h1-tail-wraparound-new" (not (cdr r-wrap-new)))
+      (chk "reg-h1-tail-neg-span-bytes" (not (cdr r-neg-sb)))
+      (chk "reg-ctx-malformed-ts-keeps-parent"
+        (match (ctx/otel-bundle-parse tp-ok "bad=1,bad=2" "env=prod" t)
+          ((res/Ok b) (and (fx= (len (ctx/otelpropbundle-ctx b)) 26)
+                           (equal (ctx/otelpropbundle-tracestate b) "")
+                           (equal (ctx/otelpropbundle-baggage b) "env=prod")))
+          (_ nil)))
+      (chk "reg-bag-edge-cases"
+        (and (not (ctx/otel-baggage-valid-p "a=b,"))
+             (not (ctx/otel-baggage-valid-p "k=v;"))
+             (not (ctx/otel-baggage-valid-p "k=v;p=1;"))
+             (not (ctx/otel-baggage-valid-p "k=v;prop="))
+             (not (ctx/otel-baggage-valid-p "k=x%GG"))
+             (not (ctx/otel-baggage-valid-p "k=x%1"))
+             (ctx/otel-baggage-valid-p "k=hello%20world;p=1")
+             (ctx/otel-baggage-valid-p big-bag-key)))
+      (chk "reg-ctx-formatter-injection-blocked"
+        (and (equal (ctx/otel-format-traceparent bad-tp-struct) "")
+             (not (is-ok (ctx/otel-bundle-format bad-bundle)))))
+      (chk "reg-h2-raw-spill-3k-and-2k-event"
+        (match (pw/otel-raw-v1-encode sp-spill)
+          ((res/Ok bin)
+           (and (fx= (bytes-u32-at bin 68) 0)
+                (match (pw/otel-raw-v1-decode bin)
+                  ((res/Ok d) (and (fx= (len (pw/otelrawspan-attrs d)) 1)
+                                   (fx= (len (pw/otelevent-name (at (pw/otelrawspan-events d) 0))) 2048)))
+                  (_ nil))))
+          (_ nil)))
+      (chk "reg-raw-u16-and-16k-and-empty02-reject"
+        (and (not (is-ok (pw/otel-raw-v1-encode sp-bad-u16)))
+             (not (is-ok (pw/otel-raw-v1-encode sp-over-16k)))
+             (not (is-ok (pw/otel-raw-v1-decode (mk-empty-02-raw))))))
+      (chk "reg-partial-success-reject-neg1"
+        (not (is-ok (pw/otel-pb-decode-partial-success neg1-ps))))
+      (chk "reg-dedup-attrs-and-indep-schema-url"
+        (and (fx< (string-find js-ex "\"first\"" 0) 0)
+             (fx>= (string-find js-ex "\"second\"" 0) 0)
+             (fx>= (string-find js-ex "https://res.example/1" 0) 0)
+             (fx>= (string-find js-ex "https://scope.example/2" 0) 0)))
+      (chk "reg-h2-metric-key-collision-and-overflow"
+        (and (not (equal k-col1 k-col2))
+             (equal k-deep5 "__overflow__")
+             (equal k-129 "__overflow__")
+             (equal k-huge "__overflow__")))
+      (chk "reg-ln-mantissa-53bit-scale20"
+        (and (fx= (met/expbucketstore-offset (met/exphiststate-pos eh-p1)) 1048575)
+             (fx= (met/expbucketstore-offset (met/exphiststate-pos eh-p2)) 1048000)))
+      (chk "reg-exp-max-buckets-2-subnormal-to-1e308"
+        (and (fx= (met/exphiststate-scale eh-mb2-1) -11)
+             (fx<= (pvec-len (met/expbucketstore-counts (met/exphiststate-pos eh-mb2-1))) 2)))
+      (chk "reg-hist-neg-omits-sum"
+        (match (pw/otelwiremetric-data (at mh-wire 0))
+          ((pw/OMHistogram pts _t) (not (pw/otelhistpoint-has-sum (at pts 0))))
+          (_ nil))))))
+
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64
   (if (and (test-context-traceparent)
@@ -566,6 +687,7 @@
            (test-raw-v1-vectors)
            (test-otlp-wire-and-json)
            (test-metrics-and-logs)
-           (test-facade-and-web-parity))
+           (test-facade-and-web-parity)
+           (test-audit-regressions))
     0
     1))
