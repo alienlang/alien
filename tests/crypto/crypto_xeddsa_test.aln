@@ -1,0 +1,164 @@
+;;; tests/crypto/crypto_xeddsa_test.aln -- Unit, KAT, and adversarial tests for lib/crypto_xeddsa.aln
+
+(import crypto :as c)
+(import crypto_field25519 :as f)
+(import crypto_xeddsa :as x)
+(import result :as res)
+
+;; Assert `ok` is true, returning 1 on pass or raising an error with `msg`.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "FAIL: " msg))))
+
+;; Unwrap a `Result str str`, failing the test on `Err`.
+(def- uw ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected Err: " e)))))
+
+;; Return true iff `Result str str` is `Err`.
+(def- is-err ((r (res/Result str str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Return true iff `Result XEd25519VerifyKey str` is `Err`.
+(def- is-err-vk ((r (res/Result x/XEd25519VerifyKey str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Return true iff `Result XEd25519SignKey str` is `Err`.
+(def- is-err-sk ((r (res/Result x/XEd25519SignKey str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Return a copy of `s` with byte `idx` XORed by `mask`.
+(def- flip-byte ((s str) (idx i64) (mask i64)) -> str
+  (let* ((n (len s))
+         ((b !strbuf) (strbuf-new n))
+         ((b !strbuf) (flip-loop b s idx mask 0 n)))
+    (strbuf-to-str b)))
+
+;; Copy bytes of `s[i..n)` into `b`, XORing byte `idx` by `mask`.
+(def- flip-loop ((b !strbuf) (s str) (idx i64) (mask i64) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) b
+    (let ((v (byte s i)))
+      (flip-loop (strbuf-push-byte! b (if (fx= i idx) (fxxor v mask) v)) s idx mask (fx+ i 1) n))))
+
+;; Decode a hex string literal into raw bytes, failing the test on invalid hex.
+(def- hex-unwrap ((h str)) -> str
+  (match (c/hex-decode h) ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Verify sign/verify across 12 keys covering both Edwards sign bits (0 and 1), Ed25519 cross-check, and typed keys.
+(def- test-keys-loop ((i i64) (s0 i64) (s1 i64)) -> i64
+  (if (fx>= i 12)
+    (fx+ (check (fx> s0 0) "must exercise sign-bit=0 keys")
+         (check (fx> s1 0) "must exercise sign-bit=1 keys"))
+    (let* ((k (c/sha256 (cat "xeddsa-key-" (str i))))
+           (z (c/sha512 (cat "xeddsa-nonce-" (str i))))
+           (msg (if (fx= i 0) "" (cat "Signal XEdDSA message #" (str i) " payload")))
+           (kc (f/x25519-clamp-scalar k))
+           (raw-e (f/ed-base-encode5 kc))
+           (sbit (fxand (fxshr (byte raw-e 31) 7) 1))
+           (u (uw (x/xeddsa-public-key k)))
+           (a (uw (x/xeddsa-edwards-public-key k)))
+           (a-from-u (uw (x/xeddsa-montgomery-to-edwards u)))
+           (u-from-a (uw (x/xeddsa-edwards-to-montgomery a)))
+           (sig (uw (x/xeddsa-sign k msg z)))
+           (sk (match (x/xed25519-sign-key k) ((res/Ok v) v) ((res/Err e) (error e))))
+           (vk (x/xed25519-verify-key-of sk))
+           (vk2 (match (x/xed25519-verify-key u) ((res/Ok v) v) ((res/Err e) (error e))))
+           (sig2 (uw (x/xed25519-sign sk msg z)))
+           (_ (check (fx= (fxand (byte a 31) 128) 0) "A sign bit must be 0"))
+           (_ (check (c/ct-eq a a-from-u) "montgomery-to-edwards matches calculate-key-pair"))
+           (_ (check (c/ct-eq u u-from-a) "edwards-to-montgomery round-trips"))
+           (_ (check (x/xeddsa-verify u msg sig) "stateless xeddsa-verify accepts valid sig"))
+           (_ (check (c/ed25519-verify a msg sig) "RFC 8032 ed25519-verify accepts XEdDSA sig under A"))
+           (_ (check (c/ct-eq sig sig2) "precomputed xed25519-sign matches stateless xeddsa-sign"))
+           (_ (check (x/xed25519-verify vk msg sig2) "xed25519-verify accepts valid sig"))
+           (_ (check (x/xed25519-verify vk2 msg sig) "verify-key from u accepts valid sig"))
+           (_ (check (c/ct-eq (x/xed25519-verify-key-bytes vk) u) "verify-key-bytes returns u"))
+           (_ (check (c/ct-eq (x/xed25519-verify-key-edwards vk) a) "verify-key-edwards returns A"))
+           (_ (check (not (x/xeddsa-verify u (cat msg "x") sig)) "rejects tampered message"))
+           (_ (check (not (x/xeddsa-verify u msg (flip-byte sig 0 1))) "rejects flipped R[0]"))
+           (_ (check (not (x/xeddsa-verify u msg (flip-byte sig 31 128))) "rejects flipped R sign bit"))
+           (_ (check (not (x/xeddsa-verify u msg (flip-byte sig 32 1))) "rejects flipped s[0]"))
+           (_ (check (not (x/xeddsa-verify u msg (flip-byte sig 63 128))) "rejects s >= 2^255"))
+           (_ (check (not (x/xeddsa-verify (flip-byte u 0 1) msg sig)) "rejects flipped u[0]")))
+      (test-keys-loop (fx+ i 1)
+                      (if (fx= sbit 0) (fx+ s0 1) s0)
+                      (if (fx= sbit 1) (fx+ s1 1) s1)))))
+
+;; Test RFC 7748 basepoint u = 9 <-> Ed25519 basepoint B and exact OpenSSL cross-checked vector.
+(def- test-basepoint-and-kat () -> i64
+  (let* ((u9 (hex-unwrap "0900000000000000000000000000000000000000000000000000000000000000"))
+         (by (hex-unwrap "5866666666666666666666666666666666666666666666666666666666666666"))
+         (a9 (uw (x/xeddsa-montgomery-to-edwards u9)))
+         (u9b (uw (x/xeddsa-edwards-to-montgomery by)))
+         (u9-s1 (uw (x/xeddsa-edwards-to-montgomery (flip-byte by 31 128))))
+         (k0 (c/sha256 "k-0"))
+         (z0 (c/sha512 "z-0"))
+         (sig0 (uw (x/xeddsa-sign k0 "hello XEdDSA 0" z0)))
+         (exp-u0 "062bcbacce061be035cf8d45fdfa0a7880a40bb9dc9b7673d6032ee5e521271d")
+         (exp-a0 "c483462179e0e6b68f4a01a443f5a243655117ba6ff71ad47f3f1be4ebde6c5e")
+         (exp-sig0 "11e2635d316a757ba5e8ce5441cc804577817aaa2775175708d753907c0564ed3435aa6b9fefd7ee4f78a76390e5fc56b9747097f7afa92799ebd4520ec49503"))
+    (fx+ (check (c/ct-eq a9 by) "u=9 maps to Ed25519 basepoint B")
+         (fx+ (check (c/ct-eq u9b u9) "B maps back to u=9")
+              (fx+ (check (c/ct-eq u9-s1 u9) "B with sign bit 1 also maps to u=9")
+                   (fx+ (check (equal (c/hex-encode (uw (x/xeddsa-public-key k0))) exp-u0) "KAT u0 matches OpenSSL X25519")
+                        (fx+ (check (equal (c/hex-encode (uw (x/xeddsa-edwards-public-key k0))) exp-a0) "KAT A0 matches spec derivation")
+                             (fx+ (check (equal (c/hex-encode sig0) exp-sig0) "KAT sig0 matches spec derivation")
+                                  (check (c/ed25519-verify (hex-unwrap exp-a0) "hello XEdDSA 0" sig0) "KAT sig0 verifies under RFC 8032 Ed25519")))))))))
+
+;; Test hostile/adversarial encodings: non-canonical u, singular u=p-1, torsion points, twist points, s >= L, lengths.
+(def- test-adversarial () -> i64
+  (let* ((k0 (c/sha256 "k-0"))
+         (z0 (c/sha512 "z-0"))
+         (u0 (uw (x/xeddsa-public-key k0)))
+         (sig0 (uw (x/xeddsa-sign k0 "adv" z0)))
+         ;; Non-canonical & singular u values
+         (u-p-minus-1 (hex-unwrap "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u-p         (hex-unwrap "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u-max-255   (hex-unwrap "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u-bit255    (flip-byte u0 31 128))
+         ;; Low-order Curve25519 Montgomery points (order 2, 4, 8, 8)
+         (u-zero      (hex-unwrap "0000000000000000000000000000000000000000000000000000000000000000"))
+         (u-one       (hex-unwrap "0100000000000000000000000000000000000000000000000000000000000000"))
+         (u-ord8a     (hex-unwrap "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"))
+         (u-ord8b     (hex-unwrap "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"))
+         ;; Quadratic twist point (u = 2 is not on Curve25519 prime-order curve)
+         (u-twist2    (hex-unwrap "0200000000000000000000000000000000000000000000000000000000000000"))
+         ;; Edwards identity (0, 1), negative zero (y=1, sign=1), non-canonical y=p, and order-2 (0, -1)
+         (ed-id       (hex-unwrap "0100000000000000000000000000000000000000000000000000000000000000"))
+         (ed-neg-zero (hex-unwrap "0100000000000000000000000000000000000000000000000000000000000080"))
+         (ed-y-eq-p   (hex-unwrap "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (ed-ord2     (hex-unwrap "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         ;; Malleable s = L (exact group order)
+         (s-eq-l      (hex-unwrap "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (sig-s-l     (cat (sub sig0 0 32) s-eq-l))
+         (sig-r-id    (cat ed-id (sub sig0 32 64)))
+         (sk0 (match (x/xed25519-sign-key k0) ((res/Ok v) v) ((res/Err e) (error e)))))
+    (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-p-minus-1)) "reject u = p - 1")
+         (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-p)) "reject u = p")
+              (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-max-255)) "reject u = 2^255 - 1")
+                   (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-bit255)) "reject bit-255 set u")
+                        (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-zero)) "reject u = 0 (order 2)")
+                             (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-one)) "reject u = 1 (order 4)")
+                                  (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-ord8a)) "reject order-8 u a")
+                                       (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-ord8b)) "reject order-8 u b")
+                                            (fx+ (check (is-err (x/xeddsa-montgomery-to-edwards u-twist2)) "reject twist u = 2")
+                                                 (fx+ (check (is-err (x/xeddsa-edwards-to-montgomery ed-id)) "reject ed identity")
+                                                      (fx+ (check (is-err (x/xeddsa-edwards-to-montgomery ed-neg-zero)) "reject ed -0 (y=1, sign=1)")
+                                                           (fx+ (check (is-err (x/xeddsa-edwards-to-montgomery ed-y-eq-p)) "reject ed non-canonical y=p")
+                                                                (fx+ (check (is-err (x/xeddsa-edwards-to-montgomery ed-ord2)) "reject ed order-2")
+                                                                     (fx+ (check (not (x/xeddsa-verify u-bit255 "adv" sig0)) "verify rejects non-canonical u")
+                                                                          (fx+ (check (not (x/xeddsa-verify u-p-minus-1 "adv" sig0)) "verify rejects u=p-1")
+                                                                               (fx+ (check (not (x/xeddsa-verify u0 "adv" sig-s-l)) "verify rejects s == L")
+                                                                                    (fx+ (check (not (x/xeddsa-verify u0 "adv" sig-r-id)) "verify rejects identity R")
+                                                                                         (fx+ (check (is-err (x/xeddsa-sign "short" "m" z0)) "reject short key")
+                                                                                              (fx+ (check (is-err (x/xeddsa-sign k0 "m" "short")) "reject short nonce")
+                                                                                                   (fx+ (check (is-err-sk (x/xed25519-sign-key "short")) "reject short sign-key")
+                                                                                                        (fx+ (check (is-err-vk (x/xed25519-verify-key u-p)) "reject non-canonical verify-key")
+                                                                                                             (fx+ (check (not (x/xeddsa-verify "short" "m" sig0)) "verify rejects short u")
+                                                                                                                  (fx+ (check (not (x/xeddsa-verify u0 "m" "short")) "verify rejects short sig")
+                                                                                                                       (check (is-err (x/xed25519-sign sk0 "m" "short")) "typed sign rejects short nonce"))))))))))))))))))))))))))
+
+;; Run all Signal XEdDSA (XEd25519) unit, KAT, and adversarial tests.
+(def main () -> str
+  (let* ((n1 (test-keys-loop 0 0 0))
+         (n2 (test-basepoint-and-kat))
+         (n3 (test-adversarial)))
+    (cat "ALL_TESTS_PASSED (crypto_xeddsa: " (str (fx+ n1 (fx+ n2 n3))) " checks)")))

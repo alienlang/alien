@@ -16,6 +16,8 @@
 (import noise :as n)
 (import age :as a)
 (import crypto_stream :as cs)
+(import crypto_xeddsa :as xe2)
+(import crypto_blake3 :as b3)
 
 ;; A vector must succeed before its bytes count as parity evidence.
 (def- (ok v) ((result (r/Result v str))) -> v
@@ -316,6 +318,38 @@
     (require (and (equal sct (ok (cs/aes256-cbc-encrypt-pkcs7 key iv msg))) (equal spt msg)) "cbc-stream cbc parity")
     (row "cbc-stream" (list etm h1 m1))))
 
+;; Signal XEdDSA (XEd25519) sign, verify, RFC 8032 Ed25519 cross-verify, and Montgomery<->Edwards birational parity.
+(def- xeddsa-row ((seed str) (other str) (msg str)) -> (pair str str)
+  (let* ((z64 (cat seed other))
+         (u (ok (xe2/xeddsa-public-key seed)))
+         (a (ok (xe2/xeddsa-edwards-public-key seed)))
+         (sig (ok (xe2/xeddsa-sign seed msg z64))))
+    (require (equal a (ok (xe2/xeddsa-montgomery-to-edwards u))) "xeddsa mont->ed")
+    (require (equal u (ok (xe2/xeddsa-edwards-to-montgomery a))) "xeddsa ed->mont")
+    (require (and (xe2/xeddsa-verify u msg sig) (c/ed25519-verify a msg sig)) "xeddsa verify")
+    (require (not (xe2/xeddsa-verify u (tamper msg) sig)) "xeddsa reject tamper")
+    (row "xeddsa" (list u a sig))))
+
+;; BLAKE3 one-shot, multi-chunk streaming, keyed MAC, derive_key, bounded chunked XOF read, and 32-bit carry XOF seek.
+(def- blake3-row ((seed str) (msg str)) -> (pair str str)
+  (let* ((big (cat msg (cat msg (cat msg (cat msg (cat msg (cat msg (cat msg (cat msg msg)))))))))
+         (h1 (b3/blake3 big))
+         (st (b3/blake3-update (b3/blake3-update (b3/blake3-init) (sub big 0 1025)) (sub big 1025 (len big))))
+         (h2 (b3/blake3-finalize st))
+         (km (ok (b3/blake3-keyed seed big)))
+         (dk (ok (b3/blake3-derive-key "wasm32 blake3 context" big 48)))
+         (root (b3/blake3-root-output st))
+         (full-xof (ok (b3/blake3-xof big 192)))
+         (part0 (ok (b3/blake3-output-read root 0 97)))
+         (part1 (ok (b3/blake3-output-read root 97 95)))
+         (xs (ok (b3/blake3-output-read root 37 64)))
+         (xs-carry (ok (b3/blake3-output-read root 274877906917 64))))
+    (require (equal h1 h2) "blake3 streaming parity")
+    (require (equal (cat part0 part1) full-xof) "blake3 bounded chunked output-read parity")
+    (require (and (b3/blake3-keyed-verify seed big km)
+                  (not (b3/blake3-keyed-verify seed (tamper big) km))) "blake3 keyed verify")
+    (row "blake3" (list h1 km dk xs xs-carry))))
+
 ;; Run the ordered, target-independent transcript using public test keys only.
 (def- crypto-rows () -> (list (pair str str))
   (let ((seed (c/sha256 "first test key")) (other (c/sha256 "second test key")) (msg (bytes-up-to 129)))
@@ -329,7 +363,7 @@
                                    (ok (c/hkdf-sha512 "salt" seed "info" 73))
                                    (ok (c/pbkdf2-hmac-sha256 seed "salt" 64 48))))
               (aead-row seed msg) (aead-iv-row seed msg) (blake2b-row seed msg) (sha1-row seed msg)
-              (cbc-stream-row seed other msg)
+              (cbc-stream-row seed other msg) (xeddsa-row seed other msg) (blake3-row seed msg)
               (curve25519-row seed other msg) (p256-row seed msg)
               (kem-row seed other) (dsa-row seed msg)
               (hpke-row 32 seed other msg) (hpke-row 25722 seed other msg)
@@ -360,6 +394,8 @@
     ("blake2b" . "e7374775ee00ffb5e659b996a041fe8ca86dc96bc2de928dd92429fe3f64e771")
     ("sha1" . "1ffd8f1554b9f613ceae0e0dc76846363b06989ec18e6790256bb3eadf0155f6")
     ("cbc-stream" . "c50b0e6377f7d8b8ad55dae0742843cd912669801addf5d1a489b1174a0a3a68")
+    ("xeddsa" . "5f5c9f55eaee04d8b1624e50a32cdcea0792ec87d86ca25c618787804e3845df")
+    ("blake3" . "a471efb0cdfe044c8eef051ed05ccdc745e84d73f7fcef9062b714e7bfa09a41")
     ("curve25519" . "c7b7763fbc45a0fbc398c855fdcde413a8d9148e633b7812e017329c4683dbc8")
     ("p256" . "adfdb9c60a52aecca6a0878b73e2b403bbe062f3dbd3df08b8cb1e452767ace3")
     ("ml-kem-768" . "168ecda86185b87d761ac42df7ff5988642aceffc2603ddf07e9d4e9db3bb204")
