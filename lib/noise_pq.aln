@@ -1,0 +1,656 @@
+;;; lib/noise_pq.aln -- Pure Sans-IO Post-Quantum Hybrid Noise Protocol (X25519 + FIPS 203 ML-KEM)
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, opt-in so classical
+;;; `lib/noise.aln` binaries incur zero ML-KEM/SHA-3 code-size overhead.
+;;; Implements an Alien-defined PQNoise-style hybrid profile over 36 suites:
+;;;   Noise_{XX,IK,NK}_25519+MLKEM{512,768,1024}_{ChaChaPoly,AESGCM}_{SHA256,BLAKE2b}
+;;; Built directly over `noise`'s SymmetricState, CipherState, TransportState, and wipeable
+;;; non-moving SecretSlot `NoiseSlotTransport`. This is an Alien-specific hybrid profile (not an
+;;; IETF or Noise-WG standard): XX matches the Noise HFS `XXhfs` token schedule (`pqe`/`ekem`),
+;;; while IK and NK add responder static pre-message `pqs` and `skem` (with `se` before `ekem` in
+;;; IK flight 1):
+;;;   - XX: -> e, pqe | <- e, ee, ekem, s, es | -> s, se
+;;;   - IK: (pre: <- s, pqs) -> e, es, skem, pqe, s, ss | <- e, ee, se, ekem
+;;;   - NK: (pre: <- s, pqs) -> e, es, skem, pqe | <- e, ee, ekem
+;;; Security properties by pattern and flight:
+;;;   - XX flight 0 payload is cleartext (unencrypted). IK and NK flight 0 payloads are encrypted
+;;;     under responder static keys (`es` + `skem`), giving passive PQ confidentiality if the
+;;;     responder's static ML-KEM key stays uncompromised, but NOT forward secrecy (and IK/NK
+;;;     flight 0 is replayable unless the application deduplicates it).
+;;;   - Post-quantum forward secrecy and passive quantum confidentiality apply to all post-`ekem`
+;;;     flights (flight 1+, XX flight 2) and completed transport keys via ephemeral `pqe`/`ekem`
+;;;     combined with X25519 `ee`.
+;;;   - IK and NK authenticate the responder with both X25519 (`es`) and static ML-KEM (`skem`, PQ).
+;;;   - XX authenticates both parties with X25519 only, and IK authenticates the initiator with
+;;;     X25519 only (an active quantum attacker can impersonate X25519-only parties, and in XX can
+;;;     expose the initiator's static key); NK has an anonymous initiator.
+;;; Every ML-KEM public key (wire, pre-shared, and embedded in `dk`) is validated under FIPS 203
+;;; Section 7.2 (coeff < q), static `dk` imports validate H(ek) under Section 7.3, static X25519
+;;; keypairs validate pub == X25519(priv, 9), and pre-shared remote keys reject any low-order
+;;; u-coordinate yielding an all-zero X25519 product. Completed snapshots omit local static and
+;;; ephemeral keys (`s`, `e`, `pq-s`, `pq-e-dk`), all expanded matrices, `ck`, and the handshake
+;;; cipher key (prior immutable snapshots are not zeroed in place; callers should release prior
+;;; handshake states and the initial `TransportState` after converting to `NoiseSlotTransport`).
+
+(module noise_pq
+  (import result :as res)
+  (import crypto :as c)
+  (import crypto_mlkem :as kem)
+  (import noise :as ns)
+  (export noise-pq-protocol-supported?
+          noise-pq-kem-ek-len noise-pq-kem-dk-len noise-pq-kem-ct-len
+          NoisePqKemKeypair noisepqkemkeypair-level noisepqkemkeypair-ek noisepqkemkeypair-dk
+          noise-pq-kem-keypair-from-seed noise-pq-kem-keypair-from-dk
+          PqHandshakeState
+          pqhandshakestate-ss pqhandshakestate-pattern pqhandshakestate-kem-level
+          pqhandshakestate-initiator pqhandshakestate-msg-idx
+          pqhandshakestate-rs pqhandshakestate-remote-pq-s pqhandshakestate-done
+          PqWriteResult pqwriteresult-state pqwriteresult-message pqwriteresult-transport
+          PqReadResult pqreadresult-state pqreadresult-payload pqreadresult-transport
+          noise-pq-handshake-init noise-pq-write-message noise-pq-read-message)
+
+  ;; Validated static or ephemeral FIPS 203 ML-KEM keypair with pre-expanded DecapsKey for fast decaps.
+  (struct NoisePqKemKeypair (level i64) (ek str) (dk str) (dkey kem/DecapsKey))
+
+  ;; Parsed protocol parameters: pattern ('xx/'ik/'nk), ML-KEM level (512/768/1024), cipher, and hash.
+  (struct PqProto (pattern sym) (kem-level i64) (cipher-alg sym) (hash-alg sym))
+
+  ;; Immutable hybrid Post-Quantum Noise handshake state (use only the latest snapshot per turn).
+  (struct PqHandshakeState
+    (ss ns/SymmetricState) (pattern sym) (kem-level i64) (initiator bool) (msg-idx i64)
+    (s (? ns/NoiseKeypair)) (e (? ns/NoiseKeypair)) (rs (? str)) (re (? str))
+    (pq-s (? NoisePqKemKeypair)) (pq-e-dk (? str))
+    (remote-pq-s (? str)) (remote-pq-s-key (? kem/EncapsKey))
+    (remote-pq-e-key (? kem/EncapsKey)) (done bool))
+
+  ;; Result of one outgoing PQ Noise handshake message: updated state, wire bytes, and optional transport.
+  (struct PqWriteResult (state PqHandshakeState) (message str) (transport (? ns/TransportState)))
+
+  ;; Result of one incoming PQ Noise handshake message: updated state, payload, and optional transport.
+  (struct PqReadResult (state PqHandshakeState) (payload str) (transport (? ns/TransportState)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. ML-KEM parameter sizes and validated keypair helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return the FIPS 203 encapsulation key length (800, 1184, or 1568 bytes; 0 if unsupported).
+  (def noise-pq-kem-ek-len ((level i64)) -> i64
+    (cond ((fx= level 512) 800) ((fx= level 768) 1184) ((fx= level 1024) 1568) (t 0)))
+
+  ;; Return the FIPS 203 decapsulation key length (1632, 2400, or 3168 bytes; 0 if unsupported).
+  (def noise-pq-kem-dk-len ((level i64)) -> i64
+    (cond ((fx= level 512) 1632) ((fx= level 768) 2400) ((fx= level 1024) 3168) (t 0)))
+
+  ;; Return the FIPS 203 ciphertext length (768, 1088, or 1568 bytes; 0 if unsupported).
+  (def noise-pq-kem-ct-len ((level i64)) -> i64
+    (cond ((fx= level 512) 768) ((fx= level 768) 1088) ((fx= level 1024) 1568) (t 0)))
+
+  ;; Validate an ML-KEM encapsulation key under FIPS 203 Section 7.2 (length and coeff < q).
+  (def- check-ek ((level i64) (ek str)) -> bool
+    (cond
+      ((fx= level 512) (kem/mlkem512-check-ek ek))
+      ((fx= level 768) (kem/mlkem768-check-ek ek))
+      ((fx= level 1024) (kem/mlkem1024-check-ek ek))
+      (t nil)))
+
+  ;; Validate (Section 7.2) and expand an ML-KEM encapsulation key for level 512, 768, or 1024.
+  (def- expand-ek ((level i64) (ek str)) -> (res/Result kem/EncapsKey str)
+    (cond
+      ((fx= level 512) (kem/mlkem512-expand-ek ek))
+      ((fx= level 768) (kem/mlkem768-expand-ek ek))
+      ((fx= level 1024) (kem/mlkem1024-expand-ek ek))
+      (t (res/Err "noise_pq: unsupported ML-KEM level"))))
+
+  ;; Validate (Section 7.3 length and H(ek)) and expand an ML-KEM decapsulation key; callers check ek via check-ek.
+  (def- expand-dk ((level i64) (dk str)) -> (res/Result kem/DecapsKey str)
+    (cond
+      ((fx= level 512) (kem/mlkem512-expand-dk dk))
+      ((fx= level 768) (kem/mlkem768-expand-dk dk))
+      ((fx= level 1024) (kem/mlkem1024-expand-dk dk))
+      (t (res/Err "noise_pq: unsupported ML-KEM level"))))
+
+  ;; Derive a validated ML-KEM keypair for level 512, 768, or 1024 from a 64-byte d || z seed.
+  (def- keygen-seed ((level i64) (seed str)) -> (res/Result kem/KemKeys str)
+    (cond
+      ((fx= level 512) (kem/mlkem512-keygen-seed seed))
+      ((fx= level 768) (kem/mlkem768-keygen-seed seed))
+      ((fx= level 1024) (kem/mlkem1024-keygen-seed seed))
+      (t (res/Err "noise_pq: unsupported ML-KEM level"))))
+
+  ;; Decapsulate a raw ML-KEM ciphertext with an unexpanded ephemeral dk (single ExpandA).
+  (def- decaps-raw ((level i64) (dk str) (ct str)) -> (res/Result str str)
+    (cond
+      ((fx= level 512) (kem/mlkem512-decaps dk ct))
+      ((fx= level 768) (kem/mlkem768-decaps dk ct))
+      ((fx= level 1024) (kem/mlkem1024-decaps dk ct))
+      (t (res/Err "noise_pq: unsupported ML-KEM level"))))
+
+  ;; Derive a validated NoisePqKemKeypair (with pre-expanded DecapsKey) from a 64-byte d || z seed.
+  (def noise-pq-kem-keypair-from-seed ((level i64) (seed str)) -> (res/Result NoisePqKemKeypair str)
+    (if (not (fx= (len seed) 64))
+      (res/Err "noise_pq: ML-KEM seed must be 64 bytes")
+      (match (keygen-seed level seed)
+        ((res/Err e) (res/Err (cat "noise_pq: " e)))
+        ((res/Ok kp)
+         (let ((ek (kem/kemkeys-ek kp)) (dk (kem/kemkeys-dk kp)))
+           (match (expand-dk level dk)
+             ((res/Err e) (res/Err (cat "noise_pq: " e)))
+             ((res/Ok dkey) (res/Ok (make-noisepqkemkeypair level ek dk dkey)))))))))
+
+  ;; Import and validate an existing ML-KEM decapsulation key (FIPS 203 Section 7.2 coeff < q and Section 7.3 H(ek)).
+  (def noise-pq-kem-keypair-from-dk ((level i64) (dk str)) -> (res/Result NoisePqKemKeypair str)
+    (let ((ek-len (noise-pq-kem-ek-len level))
+          (dk-len (noise-pq-kem-dk-len level)))
+      (cond
+        ((fx= dk-len 0) (res/Err "noise_pq: unsupported ML-KEM level"))
+        ((not (fx= (len dk) dk-len)) (res/Err "noise_pq: invalid ML-KEM decapsulation key length"))
+        (t
+         (let* ((pke-dk-len (fx- (fx- dk-len ek-len) 64))
+                (ek (sub dk pke-dk-len (fx+ pke-dk-len ek-len))))
+           (if (not (check-ek level ek))
+             (res/Err "noise_pq: embedded ML-KEM encapsulation key failed FIPS 203 Section 7.2 check")
+             (match (expand-dk level dk)
+               ((res/Err e) (res/Err (cat "noise_pq: " e)))
+               ((res/Ok dkey) (res/Ok (make-noisepqkemkeypair level ek dk dkey))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Protocol name parsing and token schedules (all 36 hybrid suites)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Split s on ASCII '_' into a list of non-empty/empty segments in O(n) single pass.
+  (def- split-underscore ((s str) (pos i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= pos n) (reverse (cons (sub s start n) acc)))
+      ((fx= (byte s pos) 95) (split-underscore s (fx+ pos 1) (fx+ pos 1) n (cons (sub s start pos) acc)))
+      (t (split-underscore s (fx+ pos 1) start n acc))))
+
+  ;; Parse pattern token ("XX", "IK", or "NK").
+  (def- parse-pat ((s str)) -> (? sym)
+    (cond ((equal s "XX") 'xx) ((equal s "IK") 'ik) ((equal s "NK") 'nk) (t nil)))
+
+  ;; Parse hybrid DH+KEM token ("25519+MLKEM512", "25519+MLKEM768", or "25519+MLKEM1024").
+  (def- parse-kem ((s str)) -> i64
+    (cond ((equal s "25519+MLKEM512") 512)
+          ((equal s "25519+MLKEM768") 768)
+          ((equal s "25519+MLKEM1024") 1024)
+          (t 0)))
+
+  ;; Parse AEAD cipher token ("ChaChaPoly" or "AESGCM").
+  (def- parse-cipher ((s str)) -> (? sym)
+    (cond ((equal s "ChaChaPoly") 'chachapoly) ((equal s "AESGCM") 'aesgcm) (t nil)))
+
+  ;; Parse hash token ("SHA256" or "BLAKE2b").
+  (def- parse-hash ((s str)) -> (? sym)
+    (cond ((equal s "SHA256") 'sha256) ((equal s "BLAKE2b") 'blake2b) (t nil)))
+
+  ;; Parse a canonical hybrid PQ Noise protocol name into PqProto in O(1), or Err if unsupported.
+  (def- parse-pq-protocol ((name str)) -> (res/Result PqProto str)
+    (if (fx> (len name) 64)
+      (res/Err "noise_pq: unsupported protocol name")
+      (let ((parts (split-underscore name 0 0 (len name) nil)))
+        (if (not (fx= (len parts) 5))
+          (res/Err "noise_pq: unsupported protocol name")
+          (let* ((p0 (car parts))
+                 (r1 (cdr parts)) (p1 (car r1))
+                 (r2 (cdr r1)) (p2 (car r2))
+                 (r3 (cdr r2)) (p3 (car r3))
+                 (p4 (car (cdr r3)))
+                 (pat (parse-pat p1))
+                 (lvl (parse-kem p2))
+                 (cip (parse-cipher p3))
+                 (hsh (parse-hash p4)))
+            (if (and (equal p0 "Noise") (not (null pat)) (fx> lvl 0) (not (null cip)) (not (null hsh)))
+              (res/Ok (make-pqproto pat lvl cip hsh))
+              (res/Err "noise_pq: unsupported protocol name")))))))
+
+  ;; Return t iff protocol-name is one of the 36 supported hybrid X25519+ML-KEM Noise suites.
+  (def noise-pq-protocol-supported? ((protocol-name str)) -> bool
+    (res/ok-p (parse-pq-protocol protocol-name)))
+
+  ;; Return the total number of handshake messages for pattern pat (3 for XX, 2 for IK/NK).
+  (def- pq-msg-count ((pat sym)) -> i64
+    (if (eq pat 'xx) 3 2))
+
+  ;; Return the ordered token list for message idx of hybrid PQ pattern pat.
+  (def- pq-pattern-tokens ((pat sym) (idx i64)) -> (list sym)
+    (cond
+      ((eq pat 'xx)
+       (cond ((fx= idx 0) (list 'e 'pqe))
+             ((fx= idx 1) (list 'e 'ee 'ekem 's 'es))
+             (t (list 's 'se))))
+      ((eq pat 'ik)
+       (if (fx= idx 0) (list 'e 'es 'skem 'pqe 's 'ss) (list 'e 'ee 'se 'ekem)))
+      (t
+       (if (fx= idx 0) (list 'e 'es 'skem 'pqe) (list 'e 'ee 'ekem)))))
+
+  ;; True when sym tok appears in token list toks.
+  (def- has-tok? ((tok sym) (toks (list sym))) -> bool
+    (cond
+      ((null toks) nil)
+      ((eq (car toks) tok) t)
+      (t (has-tok? tok (cdr toks)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Handshake initialization and pre-message binding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fixed clamped X25519 scalar 2^254 + 8 (coprime to curve and twist prime orders; zero iff order(P) | 8).
+  (def- x25519-probe-scalar () -> str
+    (strbuf-to-str (strbuf-push-byte! (push-zero-bytes (strbuf-push-byte! (strbuf-new 32) 8) 30) 64)))
+
+  ;; Append n zero bytes to sb.
+  (def- push-zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zero-bytes (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; True iff pub is a 32-byte X25519 u-coordinate whose product with clamped 2^254+8 is non-zero.
+  (def- valid-x25519-pub? ((pub (? str))) -> bool
+    (if (or (null pub) (not (fx= (len pub) 32)))
+      nil
+      (res/ok-p (c/x25519 (x25519-probe-scalar) pub))))
+
+  ;; True iff kp is a non-nil 32-byte X25519 NoiseKeypair whose pub matches X25519(priv, 9) in constant time.
+  (def- valid-x25519-kp? ((kp (? ns/NoiseKeypair))) -> bool
+    (if (or (null kp)
+            (not (fx= (len (ns/noisekeypair-priv kp)) 32))
+            (not (fx= (len (ns/noisekeypair-pub kp)) 32)))
+      nil
+      (match (c/x25519-base (ns/noisekeypair-priv kp))
+        ((res/Err _e) nil)
+        ((res/Ok pub) (c/ct-eq pub (ns/noisekeypair-pub kp))))))
+
+  ;; Initialize XX handshake state (no pre-message static keys; valid local X25519 static required).
+  (def- init-xx ((ss ns/SymmetricState) (lvl i64) (init bool)
+                 (ls (? ns/NoiseKeypair)) (rs (? str))
+                 (lpqs (? NoisePqKemKeypair)) (rpqs (? str))) -> (res/Result PqHandshakeState str)
+    (cond
+      ((not (valid-x25519-kp? ls)) (res/Err "noise_pq: XX requires valid 32-byte local X25519 static keypair"))
+      ((not (null rs)) (res/Err "noise_pq: XX does not take a pre-shared remote X25519 static key"))
+      ((not (null lpqs)) (res/Err "noise_pq: XX does not take a local static ML-KEM keypair"))
+      ((not (null rpqs)) (res/Err "noise_pq: XX does not take a pre-shared remote static ML-KEM key"))
+      (t (res/Ok (make-pqhandshakestate ss 'xx lvl init 0 ls nil nil nil nil nil nil nil nil nil)))))
+
+  ;; Initialize IK or NK initiator state (binds pre-message <- s, pqs into transcript hash h).
+  (def- init-known-responder-init ((ss ns/SymmetricState) (pat sym) (lvl i64)
+                                   (ls (? ns/NoiseKeypair)) (rs (? str))
+                                   (lpqs (? NoisePqKemKeypair)) (rpqs (? str))) -> (res/Result PqHandshakeState str)
+    (cond
+      ((and (eq pat 'ik) (not (valid-x25519-kp? ls)))
+       (res/Err "noise_pq: IK requires valid 32-byte local X25519 static keypair"))
+      ((and (eq pat 'nk) (not (null ls)))
+       (res/Err "noise_pq: NK initiator does not take a local X25519 static keypair"))
+      ((not (null lpqs)) (res/Err "noise_pq: initiator does not take a local static ML-KEM keypair"))
+      ((or (null rs) (not (valid-x25519-pub? rs)))
+       (res/Err "noise_pq: initiator requires valid non-low-order 32-byte remote X25519 static key"))
+      ((null rpqs) (res/Err "noise_pq: initiator requires remote static ML-KEM encapsulation key"))
+      (t
+       (match (expand-ek lvl rpqs)
+         ((res/Err e) (res/Err (cat "noise_pq: invalid remote static ML-KEM key: " e)))
+         ((res/Ok rpqs-key)
+          (let ((ss2 (ns/sym-mix-hash (ns/sym-mix-hash ss rs) rpqs)))
+            (res/Ok (make-pqhandshakestate ss2 pat lvl t 0 ls nil rs nil nil nil rpqs rpqs-key nil nil))))))))
+
+  ;; Initialize IK or NK responder state (binds pre-message <- s, pqs into transcript hash h).
+  (def- init-known-responder-resp ((ss ns/SymmetricState) (pat sym) (lvl i64)
+                                   (ls (? ns/NoiseKeypair)) (rs (? str))
+                                   (lpqs (? NoisePqKemKeypair)) (rpqs (? str))) -> (res/Result PqHandshakeState str)
+    (cond
+      ((or (null ls) (not (valid-x25519-kp? ls)))
+       (res/Err "noise_pq: responder requires valid 32-byte local X25519 static keypair"))
+      ((null lpqs) (res/Err "noise_pq: responder requires matching local static ML-KEM keypair"))
+      ((not (and (fx= (noisepqkemkeypair-level lpqs) lvl)
+                 (fx= (len (noisepqkemkeypair-ek lpqs)) (noise-pq-kem-ek-len lvl))
+                 (fx= (len (noisepqkemkeypair-dk lpqs)) (noise-pq-kem-dk-len lvl))))
+       (res/Err "noise_pq: responder requires matching local static ML-KEM keypair"))
+      ((not (null rs)) (res/Err "noise_pq: responder does not take a pre-shared remote X25519 static key"))
+      ((not (null rpqs)) (res/Err "noise_pq: responder does not take a pre-shared remote static ML-KEM key"))
+      (t
+       (let ((ss2 (ns/sym-mix-hash (ns/sym-mix-hash ss (ns/noisekeypair-pub ls)) (noisepqkemkeypair-ek lpqs))))
+         (res/Ok (make-pqhandshakestate ss2 pat lvl nil 0 ls nil nil nil lpqs nil nil nil nil nil))))))
+
+  ;; Initialize a hybrid PQ Noise handshake for XX, IK, or NK with prologue and pattern-required keys.
+  (def noise-pq-handshake-init ((protocol-name str) (initiator bool) (prologue str)
+                                (local-static (? ns/NoiseKeypair)) (remote-static (? str))
+                                (local-pq-static (? NoisePqKemKeypair)) (remote-pq-static (? str)))
+    -> (res/Result PqHandshakeState str)
+    (if (fx> (len prologue) (ns/noise-max-prologue-len))
+      (res/Err "noise_pq: prologue exceeds limit")
+      (match (parse-pq-protocol protocol-name)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((pat (pqproto-pattern pr))
+                (lvl (pqproto-kem-level pr))
+                (ss0 (ns/sym-mix-hash (ns/sym-init-with protocol-name (pqproto-cipher-alg pr) (pqproto-hash-alg pr))
+                                      prologue)))
+           (cond
+             ((eq pat 'xx) (init-xx ss0 lvl initiator local-static remote-static local-pq-static remote-pq-static))
+             (initiator (init-known-responder-init ss0 pat lvl local-static remote-static local-pq-static
+                                                   remote-pq-static))
+             (t (init-known-responder-resp ss0 pat lvl local-static remote-static local-pq-static
+                                           remote-pq-static))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Token execution (DH, PQ ephemeral keygen, and PQ KEM encaps/decaps)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return a copy of hs with updated SymmetricState ss.
+  (def- with-ss ((hs PqHandshakeState) (ss ns/SymmetricState)) -> PqHandshakeState
+    (make-pqhandshakestate ss (pqhandshakestate-pattern hs) (pqhandshakestate-kem-level hs)
+      (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+      (pqhandshakestate-s hs) (pqhandshakestate-e hs) (pqhandshakestate-rs hs) (pqhandshakestate-re hs)
+      (pqhandshakestate-pq-s hs) (pqhandshakestate-pq-e-dk hs)
+      (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+      (pqhandshakestate-remote-pq-e-key hs) (pqhandshakestate-done hs)))
+
+  ;; Perform one X25519 DH operation, rejecting missing keys or low-order all-zero shared secrets.
+  (def- do-dh ((kp (? ns/NoiseKeypair)) (pub (? str))) -> (res/Result str str)
+    (cond
+      ((null kp) (res/Err "noise_pq: missing local X25519 keypair"))
+      ((null pub) (res/Err "noise_pq: missing remote X25519 public key"))
+      (t
+       (match (c/x25519 (ns/noisekeypair-priv kp) pub)
+         ((res/Err e) (res/Err (cat "noise_pq: " e)))
+         ((res/Ok shared) (res/Ok shared))))))
+
+  ;; Apply one classical DH token ('ee, 'es, 'se, or 'ss) to PqHandshakeState hs.
+  (def- apply-dh ((hs PqHandshakeState) (tok sym)) -> (res/Result PqHandshakeState str)
+    (let* ((init (pqhandshakestate-initiator hs))
+           (r (cond
+                ((eq tok 'ee) (do-dh (pqhandshakestate-e hs) (pqhandshakestate-re hs)))
+                ((eq tok 'es) (if init (do-dh (pqhandshakestate-e hs) (pqhandshakestate-rs hs))
+                                       (do-dh (pqhandshakestate-s hs) (pqhandshakestate-re hs))))
+                ((eq tok 'se) (if init (do-dh (pqhandshakestate-s hs) (pqhandshakestate-re hs))
+                                       (do-dh (pqhandshakestate-e hs) (pqhandshakestate-rs hs))))
+                (t (do-dh (pqhandshakestate-s hs) (pqhandshakestate-rs hs))))))
+      (match r
+        ((res/Err e) (res/Err e))
+        ((res/Ok shared) (res/Ok (with-ss hs (ns/sym-mix-key (pqhandshakestate-ss hs) shared)))))))
+
+  ;; Compute exact wire byte overhead of a PQ handshake message (excluding payload bytes).
+  (def- pq-write-overhead ((toks (list sym)) (lvl i64) (has-k bool) (acc i64)) -> i64
+    (if (null toks)
+      (fx+ acc (if has-k 16 0))
+      (let ((tk (car toks)))
+        (cond
+          ((eq tk 'e) (pq-write-overhead (cdr toks) lvl has-k (fx+ acc 32)))
+          ((eq tk 's) (pq-write-overhead (cdr toks) lvl has-k (fx+ acc (if has-k 48 32))))
+          ((eq tk 'pqe)
+           (pq-write-overhead (cdr toks) lvl has-k (fx+ acc (fx+ (noise-pq-kem-ek-len lvl) (if has-k 16 0)))))
+          ((or (eq tk 'skem) (eq tk 'ekem))
+           (pq-write-overhead (cdr toks) lvl t (fx+ acc (fx+ (noise-pq-kem-ct-len lvl) (if has-k 16 0)))))
+          (t (pq-write-overhead (cdr toks) lvl t acc))))))
+
+  ;; Build a standard noise/TransportState from a final pre-strip SymmetricState and handshake metadata.
+  (def- build-pq-transport ((hs PqHandshakeState) (ss ns/SymmetricState)) -> ns/TransportState
+    (let* ((pair-cs (ns/sym-split ss))
+           (init (pqhandshakestate-initiator hs))
+           (send-cs (if init (car pair-cs) (cdr pair-cs)))
+           (recv-cs (if init (cdr pair-cs) (car pair-cs))))
+      (ns/make-transportstate send-cs recv-cs (ns/symmetricstate-h ss) (pqhandshakestate-rs hs) init)))
+
+  ;; Strip chaining key and handshake cipher key from a completed SymmetricState, keeping only transcript hash h.
+  (def- strip-done-ss ((ss ns/SymmetricState)) -> ns/SymmetricState
+    (ns/make-symmetricstate (ns/make-cipherstate nil 0 0 (ns/symmetricstate-cipher-alg ss))
+      "" (ns/symmetricstate-h ss) (ns/symmetricstate-hash-alg ss)))
+
+  ;; Advance message index after a flight; omit local secret keys, expanded matrices, and ck/cipher key once done.
+  (def- advance-hs ((hs PqHandshakeState) (ss ns/SymmetricState)) -> PqHandshakeState
+    (let* ((nidx (fx+ (pqhandshakestate-msg-idx hs) 1))
+           (done (fx>= nidx (pq-msg-count (pqhandshakestate-pattern hs))))
+           (ss-keep (if done (strip-done-ss ss) ss))
+           (s-keep (if done nil (pqhandshakestate-s hs)))
+           (e-keep (if done nil (pqhandshakestate-e hs)))
+           (pqs-keep (if done nil (pqhandshakestate-pq-s hs)))
+           (pqe-keep (if done nil (pqhandshakestate-pq-e-dk hs)))
+           (rpqs-k (if done nil (pqhandshakestate-remote-pq-s-key hs)))
+           (rpqe-k (if done nil (pqhandshakestate-remote-pq-e-key hs))))
+      (make-pqhandshakestate ss-keep (pqhandshakestate-pattern hs) (pqhandshakestate-kem-level hs)
+        (pqhandshakestate-initiator hs) nidx
+        s-keep e-keep (pqhandshakestate-rs hs) (pqhandshakestate-re hs)
+        pqs-keep pqe-keep
+        (pqhandshakestate-remote-pq-s hs) rpqs-k rpqe-k done)))
+
+  ;; Execute outgoing 'skem or 'ekem token: encapsulate to remote expanded key, EncryptAndHash(ct), MixKey(ss).
+  (def- write-kem-token ((hs PqHandshakeState) (tk sym) (pq-coin (? str)))
+    -> (res/Result (pair PqHandshakeState str) str)
+    (let ((ekey (if (eq tk 'skem) (pqhandshakestate-remote-pq-s-key hs) (pqhandshakestate-remote-pq-e-key hs))))
+      (cond
+        ((null ekey) (res/Err "noise_pq: missing remote ML-KEM encapsulation key"))
+        ((or (null pq-coin) (not (fx= (len pq-coin) 32)))
+         (res/Err "noise_pq: KEM encapsulation requires 32-byte pq-coin"))
+        (t
+         (match (kem/mlkem-encaps-expanded ekey pq-coin)
+           ((res/Err e) (res/Err (cat "noise_pq: " e)))
+           ((res/Ok enc)
+            (match (ns/sym-encrypt-and-hash (pqhandshakestate-ss hs) (kem/kemenc-ct enc))
+              ((res/Err e) (res/Err (cat "noise_pq: " e)))
+              ((res/Ok pr)
+               (let ((ss2 (ns/sym-mix-key (car pr) (kem/kemenc-ss enc))))
+                 (res/Ok (cons (with-ss hs ss2) (cdr pr))))))))))))
+
+  ;; Process outgoing hybrid PQ handshake tokens in order, then encrypt and hash trailing payload.
+  (def- write-pq-tokens ((hs PqHandshakeState) (toks (list sym)) (eph-priv (? str)) (pq-seed (? str))
+                         (pq-coin (? str)) (payload str) (acc (list str))) -> (res/Result PqWriteResult str)
+    (if (null toks)
+      (match (ns/sym-encrypt-and-hash (pqhandshakestate-ss hs) payload)
+        ((res/Err e) (res/Err (cat "noise_pq: " e)))
+        ((res/Ok pr)
+         (let* ((wire (bytes-concat (reverse (cons (cdr pr) acc))))
+                (hs1 (advance-hs hs (car pr)))
+                (tr (if (pqhandshakestate-done hs1) (build-pq-transport hs (car pr)) nil)))
+           (if (fx> (len wire) (ns/noise-max-message-len))
+             (res/Err "noise_pq: handshake message exceeds 65535 bytes")
+             (res/Ok (make-pqwriteresult hs1 wire tr))))))
+      (let ((tk (car toks)))
+        (cond
+          ((eq tk 'e)
+           (if (null eph-priv)
+             (res/Err "noise_pq: write-message requires 32-byte eph-priv for 'e' token")
+             (match (ns/noise-keypair-from-priv eph-priv)
+               ((res/Err e) (res/Err (cat "noise_pq: " e)))
+               ((res/Ok ekp)
+                (let* ((epub (ns/noisekeypair-pub ekp))
+                       (hs1 (make-pqhandshakestate (ns/sym-mix-hash (pqhandshakestate-ss hs) epub)
+                              (pqhandshakestate-pattern hs) (pqhandshakestate-kem-level hs)
+                              (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+                              (pqhandshakestate-s hs) ekp (pqhandshakestate-rs hs) (pqhandshakestate-re hs)
+                              (pqhandshakestate-pq-s hs) (pqhandshakestate-pq-e-dk hs)
+                              (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+                              (pqhandshakestate-remote-pq-e-key hs) nil)))
+                  (write-pq-tokens hs1 (cdr toks) eph-priv pq-seed pq-coin payload (cons epub acc)))))))
+          ((eq tk 'pqe)
+           (if (null pq-seed)
+             (res/Err "noise_pq: write-message requires 64-byte pq-seed for 'pqe' token")
+             (match (keygen-seed (pqhandshakestate-kem-level hs) pq-seed)
+               ((res/Err e) (res/Err (cat "noise_pq: " e)))
+               ((res/Ok pqkp)
+                (match (ns/sym-encrypt-and-hash (pqhandshakestate-ss hs) (kem/kemkeys-ek pqkp))
+                  ((res/Err e) (res/Err (cat "noise_pq: " e)))
+                  ((res/Ok pr)
+                   (let ((hs1 (make-pqhandshakestate (car pr)
+                                (pqhandshakestate-pattern hs) (pqhandshakestate-kem-level hs)
+                                (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+                                (pqhandshakestate-s hs) (pqhandshakestate-e hs)
+                                (pqhandshakestate-rs hs) (pqhandshakestate-re hs)
+                                (pqhandshakestate-pq-s hs) (kem/kemkeys-dk pqkp)
+                                (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+                                (pqhandshakestate-remote-pq-e-key hs) nil)))
+                     (write-pq-tokens hs1 (cdr toks) eph-priv pq-seed pq-coin payload (cons (cdr pr) acc)))))))))
+          ((eq tk 's)
+           (let ((skp (pqhandshakestate-s hs)))
+             (if (null skp)
+               (res/Err "noise_pq: missing local X25519 static keypair for 's' token")
+               (match (ns/sym-encrypt-and-hash (pqhandshakestate-ss hs) (ns/noisekeypair-pub skp))
+                 ((res/Err e) (res/Err (cat "noise_pq: " e)))
+                 ((res/Ok pr)
+                  (write-pq-tokens (with-ss hs (car pr)) (cdr toks) eph-priv pq-seed pq-coin payload
+                                   (cons (cdr pr) acc)))))))
+          ((or (eq tk 'skem) (eq tk 'ekem))
+           (match (write-kem-token hs tk pq-coin)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (write-pq-tokens (car pr) (cdr toks) eph-priv pq-seed pq-coin payload (cons (cdr pr) acc)))))
+          (t
+           (match (apply-dh hs tk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hs1) (write-pq-tokens hs1 (cdr toks) eph-priv pq-seed pq-coin payload acc))))))))
+
+  ;; Validate that caller-supplied entropy arguments match the exact tokens required by this flight.
+  (def- check-write-entropy ((toks (list sym)) (eph-priv (? str)) (pq-seed (? str)) (pq-coin (? str)))
+    -> (res/Result bool str)
+    (let ((need-e (has-tok? 'e toks))
+          (need-pqe (has-tok? 'pqe toks))
+          (need-kem (or (has-tok? 'skem toks) (has-tok? 'ekem toks))))
+      (cond
+        ((and need-e (or (null eph-priv) (not (fx= (len eph-priv) 32))))
+         (res/Err "noise_pq: write-message requires 32-byte eph-priv for 'e' token"))
+        ((and (not need-e) (not (null eph-priv)))
+         (res/Err "noise_pq: unexpected eph-priv for message without 'e' token"))
+        ((and need-pqe (or (null pq-seed) (not (fx= (len pq-seed) 64))))
+         (res/Err "noise_pq: write-message requires 64-byte pq-seed for 'pqe' token"))
+        ((and (not need-pqe) (not (null pq-seed)))
+         (res/Err "noise_pq: unexpected pq-seed for message without 'pqe' token"))
+        ((and need-kem (or (null pq-coin) (not (fx= (len pq-coin) 32))))
+         (res/Err "noise_pq: write-message requires 32-byte pq-coin for KEM token"))
+        ((and (not need-kem) (not (null pq-coin)))
+         (res/Err "noise_pq: unexpected pq-coin for message without KEM token"))
+        (t (res/Ok t)))))
+
+  ;; Emit the next hybrid PQ handshake message using explicit caller entropy matching the flight's tokens.
+  (def noise-pq-write-message ((hs PqHandshakeState) (payload str)
+                               (eph-priv (? str)) (pq-seed (? str)) (pq-coin (? str)))
+    -> (res/Result PqWriteResult str)
+    (let* ((idx (pqhandshakestate-msg-idx hs))
+           (init (pqhandshakestate-initiator hs))
+           (my-turn (if init (fx= (fxand idx 1) 0) (fx= (fxand idx 1) 1))))
+      (cond
+        ((pqhandshakestate-done hs) (res/Err "noise_pq: handshake already complete"))
+        ((not my-turn) (res/Err "noise_pq: out-of-turn write-message"))
+        (t
+         (let* ((toks (pq-pattern-tokens (pqhandshakestate-pattern hs) idx))
+                (ov (pq-write-overhead toks (pqhandshakestate-kem-level hs)
+                      (ns/cipher-has-key? (ns/symmetricstate-cs (pqhandshakestate-ss hs))) 0)))
+           (if (fx> (fx+ (len payload) ov) (ns/noise-max-message-len))
+             (res/Err "noise_pq: handshake message exceeds 65535 bytes")
+             (match (check-write-entropy toks eph-priv pq-seed pq-coin)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _ok) (write-pq-tokens hs toks eph-priv pq-seed pq-coin payload nil)))))))))
+
+  ;; Execute incoming 'skem or 'ekem token: DecryptAndHash(ct), constant-time decaps, MixKey(ss).
+  (def- read-kem-token ((hs PqHandshakeState) (tk sym) (wire-ct str)) -> (res/Result PqHandshakeState str)
+    (if (eq tk 'skem)
+      (let ((kp (pqhandshakestate-pq-s hs)))
+        (if (null kp)
+          (res/Err "noise_pq: missing local static ML-KEM keypair for decapsulation")
+          (match (ns/sym-decrypt-and-hash (pqhandshakestate-ss hs) wire-ct)
+            ((res/Err e) (res/Err (cat "noise_pq: " e)))
+            ((res/Ok pr)
+             (match (kem/mlkem-decaps-expanded (noisepqkemkeypair-dkey kp) (cdr pr))
+               ((res/Err e) (res/Err (cat "noise_pq: " e)))
+               ((res/Ok ss-bytes) (res/Ok (with-ss hs (ns/sym-mix-key (car pr) ss-bytes)))))))))
+      (let ((edk (pqhandshakestate-pq-e-dk hs)))
+        (if (null edk)
+          (res/Err "noise_pq: missing local ephemeral ML-KEM key for decapsulation")
+          (match (ns/sym-decrypt-and-hash (pqhandshakestate-ss hs) wire-ct)
+            ((res/Err e) (res/Err (cat "noise_pq: " e)))
+            ((res/Ok pr)
+             (match (decaps-raw (pqhandshakestate-kem-level hs) edk (cdr pr))
+               ((res/Err e) (res/Err (cat "noise_pq: " e)))
+               ((res/Ok ss-bytes) (make-pqhandshakestate-clear-pqe hs (ns/sym-mix-key (car pr) ss-bytes))))))))))
+
+  ;; Return Ok with updated SymmetricState and ephemeral pq-e omitted from the returned snapshot after 'ekem.
+  (def- make-pqhandshakestate-clear-pqe ((hs PqHandshakeState) (ss ns/SymmetricState))
+    -> (res/Result PqHandshakeState str)
+    (res/Ok (make-pqhandshakestate ss (pqhandshakestate-pattern hs) (pqhandshakestate-kem-level hs)
+              (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+              (pqhandshakestate-s hs) (pqhandshakestate-e hs)
+              (pqhandshakestate-rs hs) (pqhandshakestate-re hs)
+              (pqhandshakestate-pq-s hs) nil
+              (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+              (pqhandshakestate-remote-pq-e-key hs) nil)))
+
+  ;; Process incoming hybrid PQ handshake tokens from message[pos..end) and decrypt trailing payload.
+  (def- read-pq-tokens ((hs PqHandshakeState) (toks (list sym)) (message str) (pos i64) (end i64))
+    -> (res/Result PqReadResult str)
+    (if (null toks)
+      (match (ns/sym-decrypt-and-hash (pqhandshakestate-ss hs) (sub message pos end))
+        ((res/Err e) (res/Err (cat "noise_pq: " e)))
+        ((res/Ok pr)
+         (let* ((hs1 (advance-hs hs (car pr)))
+                (tr (if (pqhandshakestate-done hs1) (build-pq-transport hs (car pr)) nil)))
+           (res/Ok (make-pqreadresult hs1 (cdr pr) tr)))))
+      (let ((tk (car toks))
+            (rem (fx- end pos))
+            (lvl (pqhandshakestate-kem-level hs))
+            (has-k (ns/cipher-has-key? (ns/symmetricstate-cs (pqhandshakestate-ss hs)))))
+        (cond
+          ((eq tk 'e)
+           (if (fx< rem 32)
+             (res/Err "noise_pq: truncated handshake message (missing ephemeral X25519 key)")
+             (let* ((re (sub message pos (fx+ pos 32)))
+                    (hs1 (make-pqhandshakestate (ns/sym-mix-hash (pqhandshakestate-ss hs) re)
+                           (pqhandshakestate-pattern hs) lvl
+                           (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+                           (pqhandshakestate-s hs) (pqhandshakestate-e hs)
+                           (pqhandshakestate-rs hs) re
+                           (pqhandshakestate-pq-s hs) (pqhandshakestate-pq-e-dk hs)
+                           (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+                           (pqhandshakestate-remote-pq-e-key hs) nil)))
+               (read-pq-tokens hs1 (cdr toks) message (fx+ pos 32) end))))
+          ((eq tk 'pqe)
+           (let ((need (fx+ (noise-pq-kem-ek-len lvl) (if has-k 16 0))))
+             (if (fx< rem need)
+               (res/Err "noise_pq: truncated handshake message (missing ephemeral ML-KEM key)")
+               (match (ns/sym-decrypt-and-hash (pqhandshakestate-ss hs) (sub message pos (fx+ pos need)))
+                 ((res/Err e) (res/Err (cat "noise_pq: " e)))
+                 ((res/Ok pr)
+                  (match (expand-ek lvl (cdr pr))
+                    ((res/Err e) (res/Err (cat "noise_pq: invalid remote ephemeral ML-KEM key: " e)))
+                    ((res/Ok rekey)
+                     (let ((hs1 (make-pqhandshakestate (car pr)
+                                  (pqhandshakestate-pattern hs) lvl
+                                  (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+                                  (pqhandshakestate-s hs) (pqhandshakestate-e hs)
+                                  (pqhandshakestate-rs hs) (pqhandshakestate-re hs)
+                                  (pqhandshakestate-pq-s hs) (pqhandshakestate-pq-e-dk hs)
+                                  (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+                                  rekey nil)))
+                       (read-pq-tokens hs1 (cdr toks) message (fx+ pos need) end)))))))))
+          ((eq tk 's)
+           (let ((need (if has-k 48 32)))
+             (if (fx< rem need)
+               (res/Err "noise_pq: truncated handshake message (missing static X25519 key)")
+               (match (ns/sym-decrypt-and-hash (pqhandshakestate-ss hs) (sub message pos (fx+ pos need)))
+                 ((res/Err e) (res/Err (cat "noise_pq: " e)))
+                 ((res/Ok pr)
+                  (let ((hs1 (make-pqhandshakestate (car pr)
+                               (pqhandshakestate-pattern hs) lvl
+                               (pqhandshakestate-initiator hs) (pqhandshakestate-msg-idx hs)
+                               (pqhandshakestate-s hs) (pqhandshakestate-e hs)
+                               (cdr pr) (pqhandshakestate-re hs)
+                               (pqhandshakestate-pq-s hs) (pqhandshakestate-pq-e-dk hs)
+                               (pqhandshakestate-remote-pq-s hs) (pqhandshakestate-remote-pq-s-key hs)
+                               (pqhandshakestate-remote-pq-e-key hs) nil)))
+                    (read-pq-tokens hs1 (cdr toks) message (fx+ pos need) end)))))))
+          ((or (eq tk 'skem) (eq tk 'ekem))
+           (let ((need (fx+ (noise-pq-kem-ct-len lvl) (if has-k 16 0))))
+             (if (fx< rem need)
+               (res/Err "noise_pq: truncated handshake message (missing ML-KEM ciphertext)")
+               (match (read-kem-token hs tk (sub message pos (fx+ pos need)))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok hs1) (read-pq-tokens hs1 (cdr toks) message (fx+ pos need) end))))))
+          (t
+           (match (apply-dh hs tk)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hs1) (read-pq-tokens hs1 (cdr toks) message pos end))))))))
+
+  ;; Consume one incoming hybrid PQ handshake message of at most 65,535 bytes.
+  (def noise-pq-read-message ((hs PqHandshakeState) (message str)) -> (res/Result PqReadResult str)
+    (let* ((idx (pqhandshakestate-msg-idx hs))
+           (init (pqhandshakestate-initiator hs))
+           (my-turn (if init (fx= (fxand idx 1) 1) (fx= (fxand idx 1) 0))))
+      (cond
+        ((pqhandshakestate-done hs) (res/Err "noise_pq: handshake already complete"))
+        ((not my-turn) (res/Err "noise_pq: out-of-turn read-message"))
+        ((fx> (len message) (ns/noise-max-message-len))
+         (res/Err "noise_pq: handshake message exceeds 65535 bytes"))
+        (t (read-pq-tokens hs (pq-pattern-tokens (pqhandshakestate-pattern hs) idx) message 0 (len message)))))))
