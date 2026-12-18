@@ -1594,9 +1594,10 @@
       (xa-otel-fmt-xao1-srcdep (cdr ks) mp
         (cons (cat "CAP_SOURCE_DEP " (cat (xa-xao-esc k) (cat " " (cat (str (car pr)) (cat " " (cat (str (cdr pr)) "\n")))))) acc)))))
 
-;; Join integers (`esc-p`=nil) or escaped strings (`esc-p`=t) with spaces onto `acc` for `XAO1` `PGRAPH_NODE` formatting.
+;; Push space-separated integers (`esc-p`=nil) or escaped strings (`esc-p`=t) onto reversed chunk list `acc` in O(E).
 (def- xa-otel-fmt-sp (xs esc-p acc)
-  (if (null xs) acc (xa-otel-fmt-sp (cdr xs) esc-p (cat acc (cat " " (if esc-p (xa-xao-esc (car xs)) (str (car xs))))))))
+  (if (null xs) acc
+    (xa-otel-fmt-sp (cdr xs) esc-p (cons (if esc-p (xa-xao-esc (car xs)) (str (car xs))) (cons " " acc)))))
 
 ;; Format sorted sparse `PGRAPH_NODE` lines in `XAO1` text format (`PGRAPH_NODE <sym> <flags> <nloc> <lids...> <next> <esym...>`).
 (def- xa-otel-fmt-xao1-pgraph (ks pg idmap acc)
@@ -1604,8 +1605,10 @@
     (let* ((k (car ks)) (nd (get pg k))
            (lids (xa-otel-pgraph-map-ids (xa-xao6-sort-str-list (nth 1 nd)) idmap nil))
            (eeds (xa-xao6-sort-str-list (nth 2 nd)))
-           (p1 (cat "PGRAPH_NODE " (cat (xa-xao-esc (string-downcase k)) (cat " " (cat (str (nth 0 nd)) (cat " " (str (xa-list-len lids))))))))
-           (p2 (xa-otel-fmt-sp lids nil p1)))
-      (xa-otel-fmt-xao1-pgraph (cdr ks) pg idmap
-        (cons (cat (xa-otel-fmt-sp eeds t (cat p2 (cat " " (str (xa-list-len eeds))))) "\n") acc)))))
+           (a1 (cons (str (xa-list-len lids))
+                 (cons " " (cons (str (nth 0 nd)) (cons " " (cons (xa-xao-esc (string-downcase k)) (cons "PGRAPH_NODE " acc)))))))
+           (a2 (xa-otel-fmt-sp lids nil a1))
+           (a3 (cons (str (xa-list-len eeds)) (cons " " a2)))
+           (a4 (cons "\n" (xa-otel-fmt-sp eeds t a3))))
+      (xa-otel-fmt-xao1-pgraph (cdr ks) pg idmap a4))))
 

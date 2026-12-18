@@ -1778,9 +1778,11 @@
 
 ;; Zero-alloc precheck: true when `xs` has >= 2 consecutive `(142 5 off 7)` nil-slot stores.
 (def- xa-be-x64-has-nil-run2-p (xs) -> bool
-  (if (or (null xs) (null (cdr xs))) nil
-    (if (and (xa-be-x64-nil-store-p (car xs)) (xa-be-x64-nil-store-p (car (cdr xs)))) t
-      (xa-be-x64-has-nil-run2-p (cdr xs)))))
+  (cond
+    ((or (null xs) (null (cdr xs))) nil)
+    ((and (xa-be-x64-nil-store-p (car xs)) (xa-be-x64-nil-store-p (car (cdr xs))))
+     t)
+    (t (xa-be-x64-has-nil-run2-p (cdr xs)))))
 
 ;; Compact runs of `movq $7, off(%rbp)` (8-11 B each) into `mov $7, %r11d` (6 B) + `mov %r11, off(%rbp)` (4-7 B each)
 ;; whenever `r11` is proven dead (`min-k` = 2; returns `ir` eq if unchanged).
