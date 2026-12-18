@@ -1932,6 +1932,12 @@
               nil))
           nil)))))
 
+;; True when `eq-imm` jump threading must be suppressed (all Wasm32 targets, including hot `-O2 --wasm-compact` functions
+;; whose ADT guard outliner matches the unthreaded tag chain, plus `-Os` functions).
+(def xa-air-opt-no-eq-p (fn)
+  (let ((at (xa-air-fn-attrs fn)))
+    (or (xa-air-v-has-attr-p at "tgt-wasm") (xa-air-v-has-attr-p at "opt-size"))))
+
 ;; Match `(l.eq (var v) (imm-i k))` (single dst `want-dst`, no facts/attrs) returning `(v . u64(k))` or nil.
 (def xa-air-opt-match-eq-imm (ins want-dst)
   (let ((op (xa-air-inst-op ins)))
