@@ -368,3 +368,647 @@
   (let* ((fns0 (xa-os-il-rounds (xa-air-mod-funcs m) max-insts 0 4))
          (fns (xa-os-il-fold-pack-fns fns0 nil)))
     (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-l-fix-effects-opts fns t) (xa-air-mod-attrs m))))
+
+;; Returns integer value if `op` is `(imm-i n)`, else nil.
+(def xa-os-il-imm-i (op)
+  (if (and (pairp op) (eq (car op) 'imm-i) (numberp (nth 1 op)) (not (f64p (nth 1 op)))) (nth 1 op) nil))
+
+;; Returns bit position `b` (`0..62`) when `v = 2^b`, else -1.
+(def xa-os-il-pow2-bit (v b)
+  (cond
+    ((or (<= v 0) (> b 62)) -1)
+    ((= v 1) b)
+    ((= (- v (* (/ v 2) 2)) 0) (xa-os-il-pow2-bit (/ v 2) (+ b 1)))
+    (t -1)))
+
+;; Counts trailing zero bits of positive integer `v`, returning `(tz . odd-quotient)`.
+(def xa-os-il-tz (v s)
+  (if (= (- v (* (/ v 2) 2)) 0) (xa-os-il-tz (/ v 2) (+ s 1)) (cons s v)))
+
+;; Recognizes a wide contiguous bitmask `((1 << w) - 1) << s` (`> 2^31 - 1`, `s >= 1`, `w >= 1`, `s + w < 64`),
+;; returning `(s . w)`, else nil.
+(def xa-os-il-mask-sw (m)
+  (if (or (null m) (<= m 2147483647))
+    nil
+    (let* ((tz (xa-os-il-tz m 0))
+           (s (car tz))
+           (w (xa-os-il-pow2-bit (+ (cdr tz) 1) 0)))
+      (if (and (>= s 1) (>= w 1) (< (+ s w) 64)) (cons s w) nil))))
+
+;; Indexes single-destination SSA definitions of one block into `defs`.
+(def xa-os-il-def-insts (insts i n defs)
+  (if (>= i n)
+    defs
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins)))
+      (xa-os-il-def-insts insts (+ i 1) n
+        (if (and (pairp dsts) (null (cdr dsts))) (put defs (nth 0 (car dsts)) ins) defs)))))
+
+;; Indexes all single-destination SSA definitions across a function's blocks.
+(def xa-os-il-def-blks (blocks i n defs)
+  (if (>= i n)
+    defs
+    (let ((insts (xa-air-blk-insts (vec-ref blocks i))))
+      (xa-os-il-def-blks blocks (+ i 1) n (xa-os-il-def-insts insts 0 (vec-len insts) defs)))))
+
+;; Matches `(l.and x (imm-i m))` (either operand order), returning `(x . m)` or nil.
+(def xa-os-il-match-and-imm (ins)
+  (if (and ins (equal (xa-air-inst-op ins) "l.and") (= (length (xa-air-inst-args ins)) 2))
+    (let* ((as (xa-air-inst-args ins))
+           (a (nth 0 as)) (b (nth 1 as))
+           (ia (xa-os-il-imm-i a)) (ib (xa-os-il-imm-i b)))
+      (cond (ib (cons a ib)) (ia (cons b ia)) (t nil)))
+    nil))
+
+;; Matches `(op v (imm-i 0))` (either operand order) for `op` (`l.ne` or `l.eq`), returning `v` or nil.
+(def xa-os-il-match-cmp0 (ins op)
+  (if (and ins (equal (xa-air-inst-op ins) op) (= (length (xa-air-inst-args ins)) 2))
+    (let* ((as (xa-air-inst-args ins))
+           (a (nth 0 as)) (b (nth 1 as)))
+      (cond ((equal b '(imm-i 0)) a) ((equal a '(imm-i 0)) b) (t nil)))
+    nil))
+
+;; Matches `(l.zext (imm-type "i64") (var v))`, returning `v` or nil.
+(def xa-os-il-match-zext64 (ins)
+  (if (and ins (equal (xa-air-inst-op ins) "l.zext") (= (length (xa-air-inst-args ins)) 2)
+           (equal (nth 0 (xa-air-inst-args ins)) '(imm-type "i64")))
+    (xa-os-il-var-name (nth 1 (xa-air-inst-args ins)))
+    nil))
+
+;; True when instruction `ins` has a single destination of type `"i64"`.
+(def xa-os-il-i64-dst-p (ins)
+  (let ((ds (if ins (xa-air-inst-dsts ins) nil)))
+    (and (pairp ds) (null (cdr ds)) (equal (nth 1 (car ds)) "i64"))))
+
+;; True when operand `op` has AIR type `"i64"` under `valtbl`.
+(def xa-os-il-i64-op-p (op valtbl) (equal (xa-air-v-op-type op valtbl) "i64"))
+
+;; Matches `(l.zext i64 (l.eq (l.and x 1) 0))` on an `i64` operand `x`, returning `x` or nil.
+(def xa-os-il-match-bit0-zero (op defs valtbl)
+  (let* ((vn (xa-os-il-var-name op))
+         (cv (if vn (xa-os-il-match-zext64 (get defs vn)) nil))
+         (eq0 (if cv (xa-os-il-match-cmp0 (get defs cv) "l.eq") nil))
+         (av (if eq0 (xa-os-il-var-name eq0) nil))
+         (ai (if av (get defs av) nil))
+         (am (if (xa-os-il-i64-dst-p ai) (xa-os-il-match-and-imm ai) nil)))
+    (if (and am (= (cdr am) 1) (xa-os-il-i64-op-p (car am) valtbl)) (car am) nil)))
+
+;; Matches `(l.zext i64 (l.ge y 0))` on an `i64` operand `y`, returning `y` or nil.
+(def xa-os-il-match-ge0 (op defs valtbl)
+  (let* ((vn (xa-os-il-var-name op))
+         (cv (if vn (xa-os-il-match-zext64 (get defs vn)) nil))
+         (ci (if cv (get defs cv) nil)))
+    (if (and ci (equal (xa-air-inst-op ci) "l.ge") (= (length (xa-air-inst-args ci)) 2)
+             (equal (nth 1 (xa-air-inst-args ci)) '(imm-i 0))
+             (xa-os-il-i64-op-p (nth 0 (xa-air-inst-args ci)) valtbl))
+      (nth 0 (xa-air-inst-args ci))
+      nil)))
+
+;; Attempts algebraic bit-level folding on one `i64` instruction, returning `(changed next-tc . rev-insts)` or nil.
+(def xa-os-il-alg-one (ins defs valtbl pfx tc)
+  (let* ((op (xa-air-inst-op ins))
+         (dsts (xa-air-inst-dsts ins))
+         (args (xa-air-inst-args ins))
+         (src (xa-air-inst-src ins))
+         (attrs (xa-air-inst-attrs ins))
+         (ok64 (and (xa-os-il-i64-dst-p ins) (= (length args) 2))))
+    (cond
+      ((not ok64) nil)
+      ;; Rule 1: (l.shl (l.zext i64 (l.ne (l.and x (1<<k)) 0)) s) -> (l.shl v_and (s - k))
+      ((equal op "l.shl")
+       (let* ((s (xa-os-il-imm-i (nth 1 args)))
+              (v3 (xa-os-il-var-name (nth 0 args)))
+              (v2 (if (and s (>= s 0) (<= s 63) v3) (xa-os-il-match-zext64 (get defs v3)) nil))
+              (v1op (if v2 (xa-os-il-match-cmp0 (get defs v2) "l.ne") nil))
+              (v1 (if v1op (xa-os-il-var-name v1op) nil))
+              (def1 (if v1 (get defs v1) nil))
+              (am (if (and (xa-os-il-i64-dst-p def1) (xa-os-il-i64-op-p v1op valtbl))
+                    (xa-os-il-match-and-imm def1) nil))
+              (k (if (and am (xa-os-il-i64-op-p (car am) valtbl)) (xa-os-il-pow2-bit (cdr am) 0) -1)))
+         (if (and (>= k 0) (<= k s))
+           (let ((ni (if (= s k)
+                       (xa-air-mk-inst dsts "l.add" (list v1op '(imm-i 0)) nil src attrs)
+                       (xa-air-mk-inst dsts "l.shl" (list v1op (list 'imm-i (- s k))) nil src attrs))))
+             (cons t (cons tc (list ni))))
+           nil)))
+      ;; Rule 2a: (l.and (l.shl x s) (((1<<w)-1) << s)) -> (l.shr (l.shl x (64 - w)) (64 - w - s))
+      ((equal op "l.and")
+       (let* ((am (xa-os-il-match-and-imm ins))
+              (sw (if am (xa-os-il-mask-sw (cdr am)) nil))
+              (vn (if sw (xa-os-il-var-name (car am)) nil))
+              (vi (if vn (get defs vn) nil)))
+         (if (and (xa-os-il-i64-dst-p vi) (xa-os-il-i64-op-p (car am) valtbl)
+                  (equal (xa-air-inst-op vi) "l.shl") (= (length (xa-air-inst-args vi)) 2)
+                  (equal (xa-os-il-imm-i (nth 1 (xa-air-inst-args vi))) (car sw))
+                  (xa-os-il-i64-op-p (nth 0 (xa-air-inst-args vi)) valtbl))
+           (let* ((x (nth 0 (xa-air-inst-args vi)))
+                  (s (car sw)) (w (cdr sw))
+                  (tn (cat pfx (str tc)))
+                  (i1 (xa-air-mk-inst (list (list tn "i64")) "l.shl" (list x (list 'imm-i (- 64 w))) nil src attrs))
+                  (i2 (xa-air-mk-inst dsts "l.shr" (list (list 'var tn) (list 'imm-i (- (- 64 w) s))) nil src attrs)))
+             (cons t (cons (+ tc 1) (list i2 i1))))
+           nil)))
+      ;; Rule 2b: (l.shr (l.and x (((1<<w)-1) << s)) s) -> (l.shr (l.shl x (64 - s - w)) (64 - w))
+      ((equal op "l.shr")
+       (let* ((s (xa-os-il-imm-i (nth 1 args)))
+              (vn (if s (xa-os-il-var-name (nth 0 args)) nil))
+              (vi (if vn (get defs vn) nil))
+              (am (if (and (xa-os-il-i64-dst-p vi) (xa-os-il-i64-op-p (nth 0 args) valtbl))
+                    (xa-os-il-match-and-imm vi) nil))
+              (sw (if (and am (xa-os-il-i64-op-p (car am) valtbl)) (xa-os-il-mask-sw (cdr am)) nil)))
+         (if (and sw (= (car sw) s))
+           (let* ((x (car am))
+                  (w (cdr sw))
+                  (tn (cat pfx (str tc)))
+                  (i1 (xa-air-mk-inst (list (list tn "i64")) "l.shl" (list x (list 'imm-i (- (- 64 s) w))) nil src attrs))
+                  (i2 (xa-air-mk-inst dsts "l.shr" (list (list 'var tn) (list 'imm-i (- 64 w))) nil src attrs)))
+             (cons t (cons (+ tc 1) (list i2 i1))))
+           nil)))
+      ;; Rule 3: (l.or (l.zext i64 (l.eq (l.and x 1) 0)) (l.zext i64 (l.ge y 0))) -> (l.xor (l.and (l.shr y 63) x) 1)
+      ((equal op "l.or")
+       (let* ((a (nth 0 args))
+              (b (nth 1 args))
+              (xa (xa-os-il-match-bit0-zero a defs valtbl))
+              (yb (if xa (xa-os-il-match-ge0 b defs valtbl) nil))
+              (xb (if yb nil (xa-os-il-match-bit0-zero b defs valtbl)))
+              (ya (if xb (xa-os-il-match-ge0 a defs valtbl) nil))
+              (x
+                (cond
+                  (yb xa)
+                  (ya xb)
+                  (t nil)))
+              (y (if yb yb ya)))
+         (if (and x y)
+           (let* ((t1 (cat pfx (str tc)))
+                  (t2 (cat pfx (str (+ tc 1))))
+                  (i1 (xa-air-mk-inst (list (list t1 "i64")) "l.shr" (list y '(imm-i 63)) nil src attrs))
+                  (i2 (xa-air-mk-inst (list (list t2 "i64")) "l.and" (list (list 'var t1) x) nil src attrs))
+                  (i3 (xa-air-mk-inst dsts "l.xor" (list (list 'var t2) '(imm-i 1)) nil src attrs)))
+             (cons t (cons (+ tc 2) (list i3 i2 i1))))
+           nil)))
+      (t nil))))
+
+;; Applies algebraic bit-level folds across one block's instructions.
+(def xa-os-il-alg-insts (insts i n defs valtbl pfx tc acc chg)
+  (if (>= i n)
+    (list chg tc (if chg (xa-air-list-to-vec (reverse acc)) insts))
+    (let* ((ins (vec-ref insts i))
+           (r (xa-os-il-alg-one ins defs valtbl pfx tc)))
+      (if r
+        (xa-os-il-alg-insts insts (+ i 1) n defs valtbl pfx (car (cdr r)) (append (cdr (cdr r)) acc) t)
+        (xa-os-il-alg-insts insts (+ i 1) n defs valtbl pfx tc (cons ins acc) chg)))))
+
+;; Recognizes a pure `(l.trunc (imm-type T) (imm-i c))` constant-truncation instruction.
+(def xa-os-il-trunc-imm-p (ins)
+  (and (equal (xa-air-inst-op ins) "l.trunc") (= (length (xa-air-inst-args ins)) 2)
+       (pairp (nth 0 (xa-air-inst-args ins))) (eq (car (nth 0 (xa-air-inst-args ins))) 'imm-type)
+       (not (null (xa-os-il-imm-i (nth 1 (xa-air-inst-args ins)))))))
+
+;; Parses a narrow constant store (`i32` or `i16`) into `(kind ty base idx sc disp cval)`, else nil.
+(def xa-os-il-parse-cstore (ins defs)
+  (let ((op (xa-air-inst-op ins))
+        (args (xa-air-inst-args ins)))
+    (cond
+      ((and (equal op "l.storex") (= (length args) 6) (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type)
+            (or (equal (nth 1 (nth 0 args)) "i32") (equal (nth 1 (nth 0 args)) "i16")))
+       (let* ((ty (nth 1 (nth 0 args)))
+              (d (xa-os-il-imm-i (nth 4 args)))
+              (vn (xa-os-il-var-name (nth 5 args)))
+              (vi (if vn (get defs vn) nil))
+              (cv (if (and vi (xa-os-il-trunc-imm-p vi)) (xa-os-il-imm-i (nth 1 (xa-air-inst-args vi))) nil)))
+         (if (and d cv) (list 'storex ty (nth 1 args) (nth 2 args) (nth 3 args) d cv) nil)))
+      ((and (equal op "l.store") (= (length args) 4) (pairp (nth 0 args)) (eq (car (nth 0 args)) 'imm-type)
+            (or (equal (nth 1 (nth 0 args)) "i32") (equal (nth 1 (nth 0 args)) "i16")))
+       (let* ((ty (nth 1 (nth 0 args)))
+              (d (xa-os-il-imm-i (nth 2 args)))
+              (vn (xa-os-il-var-name (nth 3 args)))
+              (vi (if vn (get defs vn) nil))
+              (cv (if (and vi (xa-os-il-trunc-imm-p vi)) (xa-os-il-imm-i (nth 1 (xa-air-inst-args vi))) nil)))
+         (if (and d cv) (list 'store ty (nth 1 args) nil nil d cv) nil)))
+      (t nil))))
+
+;; Skips pure `l.trunc` of immediates starting at `j`, returning `(next-j . rev-skipped)`.
+(def xa-os-il-skip-truncs (insts j n acc)
+  (if (and (< j n) (xa-os-il-trunc-imm-p (vec-ref insts j)))
+    (xa-os-il-skip-truncs insts (+ j 1) n (cons (vec-ref insts j) acc))
+    (cons j acc)))
+
+;; Coalesces adjacent constant `i32+i32 -> i64` and `i16+i16 -> i32` stores within one basic block.
+(def xa-os-il-coal-insts (insts i n defs pfx tc acc chg)
+  (if (>= i n)
+    (list chg tc (if chg (xa-air-list-to-vec (reverse acc)) insts))
+    (let* ((ins (vec-ref insts i))
+           (s1 (xa-os-il-parse-cstore ins defs)))
+      (if (null s1)
+        (xa-os-il-coal-insts insts (+ i 1) n defs pfx tc (cons ins acc) chg)
+        (let* ((sk (xa-os-il-skip-truncs insts (+ i 1) n nil))
+               (j (car sk))
+               (s2 (if (< j n) (xa-os-il-parse-cstore (vec-ref insts j) defs) nil))
+               (ty (nth 1 s1))
+               (w (if (equal ty "i32") 4 2))
+               (c1 (nth 6 s1))
+               (c2 (if s2 (nth 6 s2) -1))
+               (lo-ok (and (>= c1 0) (<= c1 (if (= w 4) 4294967295 65535))))
+               (hi-ok (and (>= c2 0) (<= c2 (if (= w 4) 2147483647 65535))))
+               (disp-ok (or (eq (nth 0 s1) 'store) (and (>= (nth 5 s1) -4095) (<= (nth 5 s1) 4095)))))
+          (if (and s2 lo-ok hi-ok disp-ok
+                   (eq (nth 0 s1) (nth 0 s2)) (equal ty (nth 1 s2))
+                   (equal (nth 2 s1) (nth 2 s2)) (equal (nth 3 s1) (nth 3 s2)) (equal (nth 4 s1) (nth 4 s2))
+                   (= (nth 5 s2) (+ (nth 5 s1) w)))
+            (let* ((src (xa-air-inst-src ins)) (attrs (xa-air-inst-attrs ins))
+                   (comb (if (= w 4) (+ c1 (* c2 4294967296)) (+ c1 (* c2 65536)))))
+              (if (= w 4)
+                (let ((st (if (eq (nth 0 s1) 'storex)
+                            (xa-air-mk-inst nil "l.storex"
+                              (list '(imm-type "i64") (nth 2 s1) (nth 3 s1) (nth 4 s1) (list 'imm-i (nth 5 s1))
+                                    (list 'imm-i comb)) nil src attrs)
+                            (xa-air-mk-inst nil "l.store"
+                              (list '(imm-type "i64") (nth 2 s1) (list 'imm-i (nth 5 s1)) (list 'imm-i comb))
+                              nil src attrs))))
+                  (xa-os-il-coal-insts insts (+ j 1) n defs pfx tc (cons st (append (cdr sk) acc)) t))
+                (let* ((tn (cat pfx (str tc)))
+                       (tr (xa-air-mk-inst (list (list tn "i32")) "l.trunc"
+                             (list '(imm-type "i32") (list 'imm-i comb)) nil src attrs))
+                       (st (if (eq (nth 0 s1) 'storex)
+                             (xa-air-mk-inst nil "l.storex"
+                               (list '(imm-type "i32") (nth 2 s1) (nth 3 s1) (nth 4 s1) (list 'imm-i (nth 5 s1))
+                                     (list 'var tn)) nil src attrs)
+                             (xa-air-mk-inst nil "l.store"
+                               (list '(imm-type "i32") (nth 2 s1) (list 'imm-i (nth 5 s1)) (list 'var tn))
+                               nil src attrs))))
+                  (xa-os-il-coal-insts insts (+ j 1) n defs pfx (+ tc 1)
+                    (cons st (cons tr (append (cdr sk) acc))) t))))
+            (xa-os-il-coal-insts insts (+ i 1) n defs pfx tc (cons ins acc) chg)))))))
+
+;; Runs algebraic bit-level folds and adjacent constant store coalescing across one function's blocks.
+(def xa-os-il-post-opt-blks (blocks i n defs valtbl pfx tc acc chg)
+  (if (>= i n)
+    (cons chg (if chg (xa-air-list-to-vec (reverse acc)) blocks))
+    (let* ((b (vec-ref blocks i))
+           (r1 (xa-os-il-alg-insts (xa-air-blk-insts b) 0 (vec-len (xa-air-blk-insts b)) defs valtbl pfx tc nil nil))
+           (iv1 (nth 2 r1))
+           (r2 (xa-os-il-coal-insts iv1 0 (vec-len iv1) defs pfx (nth 1 r1) nil nil))
+           (bchg (or (nth 0 r1) (nth 0 r2)))
+           (nb (if bchg
+                 (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                                (nth 2 r2) (xa-air-blk-term b) (xa-air-blk-attrs b))
+                 b)))
+      (xa-os-il-post-opt-blks blocks (+ i 1) n defs valtbl pfx (nth 1 r2) (cons nb acc) (or chg bchg)))))
+
+;; Picks a fresh `pf#k#` prefix unused by any value or block name of function `f`.
+(def xa-os-il-pick-pf (names k)
+  (if (xa-os-il-fresh-p names (cat "pf#" (str k) "#")) (cat "pf#" (str k) "#") (xa-os-il-pick-pf names (+ k 1))))
+
+;; Collects target block names from `blk-ref` trees inside terminator operand list `ops`.
+(def xa-os-il-term-targets (ops acc)
+  (cond
+    ((not (pairp ops)) acc)
+    ((eq (car ops) 'blk-ref) (cons (nth 1 ops) acc))
+    (t (xa-os-il-term-targets (cdr ops) (xa-os-il-term-targets (car ops) acc)))))
+
+;; Inserts `pred` into the predecessor list of each target in `tgts` inside `pm`.
+(def xa-os-il-add-preds (tgts pred pm)
+  (if (null tgts)
+    pm
+    (let* ((t0 (car tgts))
+           (cur (get pm t0)))
+      (xa-os-il-add-preds (cdr tgts) pred (if (member pred cur) pm (put pm t0 (cons pred cur)))))))
+
+;; Builds a `blk-name -> (pred-names...)` map across all blocks of a function.
+(def xa-os-il-preds-map (blocks i n pm)
+  (if (>= i n)
+    pm
+    (let* ((b (vec-ref blocks i))
+           (tgts (xa-os-il-term-targets (xa-air-term-args (xa-air-blk-term b)) nil)))
+      (xa-os-il-preds-map blocks (+ i 1) n (xa-os-il-add-preds tgts (xa-air-blk-name b) pm)))))
+
+;; True when every name in `ps` is present in region set `reg`.
+(def xa-os-il-all-in-p (ps reg)
+  (cond ((null ps) t) ((null (get reg (car ps))) nil) (t (xa-os-il-all-in-p (cdr ps) reg))))
+
+;; One closure step adding non-`ret`, non-entry blocks whose predecessors all lie inside `reg`.
+(def xa-os-il-region-step (blocks i n reg pm chg)
+  (if (>= i n)
+    (cons chg reg)
+    (let* ((b (vec-ref blocks i))
+           (nm (xa-air-blk-name b))
+           (ps (get pm nm)))
+      (if (and (> i 0) (null (get reg nm)) (not (equal (xa-air-term-op (xa-air-blk-term b)) "ret"))
+               (pairp ps) (xa-os-il-all-in-p ps reg))
+        (xa-os-il-region-step blocks (+ i 1) n (put reg nm t) pm t)
+        (xa-os-il-region-step blocks (+ i 1) n reg pm chg)))))
+
+;; Computes the fixed-point dominated region rooted at `hdr-name`.
+(def xa-os-il-region (blocks n hdr-name pm)
+  (xa-os-il-region-loop blocks n (put (map) hdr-name t) pm))
+
+;; Fixed-point helper for `xa-os-il-region`.
+(def xa-os-il-region-loop (blocks n reg pm)
+  (let ((r (xa-os-il-region-step blocks 0 n reg pm nil)))
+    (if (car r) (xa-os-il-region-loop blocks n (cdr r) pm) (cdr r))))
+
+;; Records SSA value names defined by block params or instruction dsts into `m`.
+(def xa-os-il-mark-defs (ds m)
+  (if (null ds) m (xa-os-il-mark-defs (cdr ds) (put m (nth 0 (car ds)) t))))
+
+;; Records all SSA value names defined by instructions of one block into `m`.
+(def xa-os-il-mark-inst-defs (insts i n m)
+  (if (>= i n)
+    m
+    (xa-os-il-mark-inst-defs insts (+ i 1) n (xa-os-il-mark-defs (xa-air-inst-dsts (vec-ref insts i)) m))))
+
+;; Collects all SSA value names defined inside blocks of region `reg`.
+(def xa-os-il-reg-defs (blocks i n reg m)
+  (if (>= i n)
+    m
+    (let ((b (vec-ref blocks i)))
+      (if (get reg (xa-air-blk-name b))
+        (let* ((m1 (xa-os-il-mark-defs (xa-air-blk-params b) m))
+               (iv (xa-air-blk-insts b)))
+          (xa-os-il-reg-defs blocks (+ i 1) n reg (xa-os-il-mark-inst-defs iv 0 (vec-len iv) m1)))
+        (xa-os-il-reg-defs blocks (+ i 1) n reg m)))))
+
+;; True when operand tree `ops` references any variable name in set `rdefs`.
+(def xa-os-il-uses-any-p (ops rdefs)
+  (cond
+    ((not (pairp ops)) nil)
+    ((eq (car ops) 'var) (not (null (get rdefs (nth 1 ops)))))
+    (t (or (xa-os-il-uses-any-p (car ops) rdefs) (xa-os-il-uses-any-p (cdr ops) rdefs)))))
+
+;; True when any instruction in `insts` references a variable in `rdefs`.
+(def xa-os-il-insts-use-p (insts i n rdefs)
+  (cond
+    ((>= i n) nil)
+    ((xa-os-il-uses-any-p (xa-air-inst-args (vec-ref insts i)) rdefs) t)
+    (t (xa-os-il-insts-use-p insts (+ i 1) n rdefs))))
+
+;; True when no block outside `reg` references any SSA value defined inside `reg`.
+(def xa-os-il-reg-closed-p (blocks i n reg rdefs)
+  (if (>= i n)
+    t
+    (let ((b (vec-ref blocks i)))
+      (if (get reg (xa-air-blk-name b))
+        (xa-os-il-reg-closed-p blocks (+ i 1) n reg rdefs)
+        (let ((iv (xa-air-blk-insts b)))
+          (if (or (xa-os-il-insts-use-p iv 0 (vec-len iv) rdefs)
+                  (xa-os-il-uses-any-p (xa-air-term-args (xa-air-blk-term b)) rdefs))
+            nil
+            (xa-os-il-reg-closed-p blocks (+ i 1) n reg rdefs)))))))
+
+;; Checks that every block in `reg` is safe to clone, counts total insts, and checks for an early exit from `reg \ {hdr}`.
+(def xa-os-il-reg-stats (blocks i n reg hdr-name insts has-exit)
+  (if (>= i n)
+    (list t insts has-exit)
+    (let ((b (vec-ref blocks i)))
+      (if (null (get reg (xa-air-blk-name b)))
+        (xa-os-il-reg-stats blocks (+ i 1) n reg hdr-name insts has-exit)
+        (let* ((iv (xa-air-blk-insts b))
+               (tm (xa-air-blk-term b))
+               (op (xa-air-term-op tm))
+               (tgts (xa-os-il-term-targets (xa-air-term-args tm) nil))
+               (exits (and (not (equal (xa-air-blk-name b) hdr-name)) (not (xa-os-il-all-in-p tgts reg)))))
+          (if (or (not (xa-os-il-insts-ok-p iv 0 (vec-len iv)))
+                  (not (xa-os-il-params-ok-p (xa-air-blk-params b)))
+                  (not (or (equal op "jump") (equal op "br") (equal op "switch") (equal op "ret")
+                           (equal op "trap") (equal op "unreachable"))))
+            (list nil 0 nil)
+            (xa-os-il-reg-stats blocks (+ i 1) n reg hdr-name (+ insts (vec-len iv)) (or has-exit exits))))))))
+
+;; Finds the unique preheader outside `reg` jumping to `(hdr (imm-i 0))`, returning its name or nil.
+(def xa-os-il-find-preheader (blocks i n reg hdr-name found)
+  (if (>= i n)
+    found
+    (let* ((b (vec-ref blocks i))
+           (nm (xa-air-blk-name b))
+           (tm (xa-air-blk-term b))
+           (tgts (xa-os-il-term-targets (xa-air-term-args tm) nil)))
+      (cond
+        ((or (get reg nm) (not (member hdr-name tgts)))
+         (xa-os-il-find-preheader blocks (+ i 1) n reg hdr-name found))
+        ((and (null found) (equal (xa-air-term-op tm) "jump")
+              (equal (xa-air-term-args tm) (list (list 'blk-ref hdr-name '((imm-i 0))))))
+         (xa-os-il-find-preheader blocks (+ i 1) n reg hdr-name nm))
+        (t nil)))))
+
+;; Renames operands inside a peeled loop copy: vars in `rdefs` get `pfx` (except `iv` -> 0), targets in
+;; `reg \ {hdr}` get `pfx`, while `hdr` and outside targets keep their original block names.
+(def xa-os-il-peel-op (op pfx iv rdefs reg hdr-name)
+  (cond
+    ((not (pairp op)) op)
+    ((eq (car op) 'var)
+     (let ((vn (nth 1 op)))
+       (cond ((equal vn iv) '(imm-i 0)) ((get rdefs vn) (list 'var (cat pfx vn))) (t op))))
+    ((eq (car op) 'blk-ref)
+     (let* ((bn (nth 1 op))
+            (nbn (if (and (get reg bn) (not (equal bn hdr-name))) (cat pfx bn) bn)))
+       (list 'blk-ref nbn (xa-os-il-peel-ops (nth 2 op) pfx iv rdefs reg hdr-name nil))))
+    ((eq (car op) 'sw-arm)
+     (list 'sw-arm (nth 1 op) (xa-os-il-peel-op (nth 2 op) pfx iv rdefs reg hdr-name)))
+    (t op)))
+
+;; Maps `xa-os-il-peel-op` over an operand list.
+(def xa-os-il-peel-ops (ops pfx iv rdefs reg hdr-name acc)
+  (if (null ops)
+    (reverse acc)
+    (xa-os-il-peel-ops (cdr ops) pfx iv rdefs reg hdr-name
+      (cons (xa-os-il-peel-op (car ops) pfx iv rdefs reg hdr-name) acc))))
+
+;; Copies one instruction for the peeled loop region.
+(def xa-os-il-peel-inst (ins pfx iv rdefs reg hdr-name)
+  (xa-air-mk-inst (xa-os-il-rename-defs (xa-air-inst-dsts ins) pfx nil) (xa-air-inst-op ins)
+                  (xa-os-il-peel-ops (xa-air-inst-args ins) pfx iv rdefs reg hdr-name nil) nil
+                  (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+
+;; Copies every instruction of a vector for the peeled loop region.
+(def xa-os-il-peel-insts (insts i n pfx iv rdefs reg hdr-name acc)
+  (if (>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-os-il-peel-insts insts (+ i 1) n pfx iv rdefs reg hdr-name
+      (cons (xa-os-il-peel-inst (vec-ref insts i) pfx iv rdefs reg hdr-name) acc))))
+
+;; Drops `"loop-header"` from a block attribute list when cloning the peeled header.
+(def xa-os-il-drop-lh (attrs acc)
+  (cond
+    ((null attrs) (reverse acc))
+    ((equal (car attrs) "loop-header") (xa-os-il-drop-lh (cdr attrs) acc))
+    (t (xa-os-il-drop-lh (cdr attrs) (cons (car attrs) acc)))))
+
+;; Emits the rewritten block list: redirects `pre` to the peeled header and appends the peeled region copies.
+(def xa-os-il-peel-build (blocks i n pre pfx iv rdefs reg hdr-name orig-acc peel-acc)
+  (if (>= i n)
+    (xa-air-list-to-vec (append (reverse orig-acc) (reverse peel-acc)))
+    (let* ((b (vec-ref blocks i))
+           (nm (xa-air-blk-name b))
+           (nb (if (equal nm pre)
+                 (xa-air-mk-blk 0 nm (xa-air-blk-params b) (xa-air-blk-insts b)
+                   (xa-air-mk-term "jump" (list (list 'blk-ref (cat pfx hdr-name) nil))
+                                   (xa-air-term-src (xa-air-blk-term b)) nil)
+                   (xa-air-blk-attrs b))
+                 b)))
+      (if (get reg nm)
+        (let* ((ivv (xa-air-blk-insts b))
+               (tm (xa-air-blk-term b))
+               (pb (xa-air-mk-blk 0 (cat pfx nm)
+                     (if (equal nm hdr-name) nil (xa-os-il-rename-defs (xa-air-blk-params b) pfx nil))
+                     (xa-os-il-peel-insts ivv 0 (vec-len ivv) pfx iv rdefs reg hdr-name nil)
+                     (xa-air-mk-term (xa-air-term-op tm)
+                       (xa-os-il-peel-ops (xa-air-term-args tm) pfx iv rdefs reg hdr-name nil)
+                       (xa-air-term-src tm) (xa-air-term-attrs tm))
+                     (if (equal nm hdr-name) (xa-os-il-drop-lh (xa-air-blk-attrs b) nil) (xa-air-blk-attrs b)))))
+          (xa-os-il-peel-build blocks (+ i 1) n pre pfx iv rdefs reg hdr-name (cons nb orig-acc) (cons pb peel-acc)))
+        (xa-os-il-peel-build blocks (+ i 1) n pre pfx iv rdefs reg hdr-name (cons nb orig-acc) peel-acc)))))
+
+;; Picks a fresh `pl#k#` prefix unused by any value or block name of function `f`.
+(def xa-os-il-pick-pl (names k)
+  (if (xa-os-il-fresh-p names (cat "pl#" (str k) "#")) (cat "pl#" (str k) "#") (xa-os-il-pick-pl names (+ k 1))))
+
+;; Scans blocks for a small 0-initialized early-exit counted loop header to peel once, returning `(changed . fn)`.
+(def xa-os-il-peel-scan (f blocks i n pm)
+  (if (>= i n)
+    (cons nil f)
+    (let* ((b (vec-ref blocks i))
+           (hdr (xa-air-blk-name b))
+           (ps (xa-air-blk-params b)))
+      (if (and (member "loop-header" (xa-air-blk-attrs b))
+               (pairp ps) (null (cdr ps)) (equal (nth 1 (car ps)) "i64") (null (nth 2 (car ps))))
+        (let* ((reg (xa-os-il-region blocks n hdr pm))
+               (pre (xa-os-il-find-preheader blocks 0 n reg hdr nil))
+               (st (if pre (xa-os-il-reg-stats blocks 0 n reg hdr 0 nil) nil))
+               (rdefs (if (and st (nth 0 st) (<= (nth 1 st) 20) (nth 2 st))
+                        (xa-os-il-reg-defs blocks 0 n reg (map)) nil)))
+          (if (and rdefs (xa-os-il-reg-closed-p blocks 0 n reg rdefs))
+            (let* ((pfx (xa-os-il-pick-pl (xa-os-il-names f) 0))
+                   (nblks (xa-os-il-peel-build blocks 0 n pre pfx (nth 0 (car ps)) rdefs reg hdr nil nil)))
+              (cons t (xa-air-opt-rebuild-fn f nblks)))
+            (xa-os-il-peel-scan f blocks (+ i 1) n pm)))
+        (xa-os-il-peel-scan f blocks (+ i 1) n pm)))))
+
+;; Peels iteration 0 of a small 0-initialized early-exit counted loop in `f`, returning `(changed . fn)`.
+(def xa-os-il-peel-fn (f)
+  (let* ((blocks (xa-air-fn-blocks f))
+         (n (vec-len blocks)))
+    (if (<= n 2)
+      (cons nil f)
+      (xa-os-il-peel-scan f blocks 1 n (xa-os-il-preds-map blocks 0 n (map))))))
+
+;; Applies post-opt bit-level algebraic folds, adjacent constant-store coalescing, and counted-loop
+;; iteration-0 peeling to one function, returning `(changed . fn)`.
+(def xa-os-il-post-opt-fn (f)
+  (let* ((pr (xa-os-il-peel-fn f))
+         (f1 (cdr pr))
+         (blocks (xa-air-fn-blocks f1))
+         (n (vec-len blocks))
+         (defs (xa-os-il-def-blks blocks 0 n (map)))
+         (valtbl (xa-air-fn-valtbl f1))
+         (pfx (xa-os-il-pick-pf (xa-os-il-names f1) 0))
+         (r (xa-os-il-post-opt-blks blocks 0 n defs valtbl pfx 0 nil nil)))
+    (if (car r) (cons t (xa-air-opt-rebuild-fn f1 (cdr r))) pr)))
+
+;; Applies `xa-os-il-post-opt-fn` to every function of `fns`, running per-function AIR-L cleanup only on modified functions.
+(def xa-os-il-post-opt-fns (fns acc chg)
+  (if (null fns)
+    (cons chg (reverse acc))
+    (let* ((r (xa-os-il-post-opt-fn (car fns)))
+           (nf (if (car r) (xa-air-opt-l-fn-core (cdr r)) (cdr r))))
+      (xa-os-il-post-opt-fns (cdr fns) (cons nf acc) (or chg (car r))))))
+
+;; Applies post-opt bit-level algebraic folds and adjacent constant-store coalescing across a module.
+(def xa-os-il-post-opt-mod (m)
+  (let ((r (xa-os-il-post-opt-fns (xa-air-mod-funcs m) nil nil)))
+    (if (car r)
+      (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-l-fix-effects-opts (cdr r) t) (xa-air-mod-attrs m))
+      m)))
+
+;; Builds a minimal single-block AIR-L function for post-opt guard self-tests.
+(def xa-os-il-st-fn (name params ret insts term-op term-args blk-attrs)
+  (let* ((blk (xa-air-mk-blk 0 "entry" params (xa-air-list-to-vec insts)
+                             (xa-air-mk-term term-op term-args nil nil) blk-attrs))
+         (f0 (xa-air-mk-fn name params ret 0 0 (vec blk) nil nil nil nil)))
+    (xa-air-opt-rebuild-fn f0 (xa-air-fn-blocks f0))))
+
+;; Runs `xa-os-il-post-opt-fn` on `f` and asserts `changed == want-chg` and AIR-L verification passes.
+(def xa-os-il-st-case (tag f want-chg)
+  (let* ((r (xa-os-il-post-opt-fn f))
+         (got (not (null (car r))))
+         (m (xa-air-mk-mod "st" nil (xa-air-l-fix-effects-opts (list (cdr r)) t) '("air-l" "privileged")))
+         (vr (xa-air-verify-mod-opts m t)))
+    (cond
+      ((not (eq got want-chg)) (cat tag ": want-chg=" (str want-chg) " got=" (str got)))
+      ((not (car vr)) (cat tag ": verify failed: " (str (car (nth 1 vr)))))
+      (t ""))))
+
+;; Builds Rule 1/2a/2b/3 negative counterexample functions for narrow `i32` and `ptr` operands.
+(def xa-os-il-st-alg-cases ()
+  (let* ((r1 (xa-os-il-st-fn "r1_i32" '(("x" "i32" nil)) '("i64")
+               (list (xa-air-mk-inst '(("a" "i32")) "l.and" '((var "x") (imm-i 4)) nil nil nil)
+                     (xa-air-mk-inst '(("c" "b1")) "l.ne" '((var "a") (imm-i 0)) nil nil nil)
+                     (xa-air-mk-inst '(("z" "i64")) "l.zext" '((imm-type "i64") (var "c")) nil nil nil)
+                     (xa-air-mk-inst '(("r" "i64")) "l.shl" '((var "z") (imm-i 63)) nil nil nil))
+               "ret" '((var "r")) nil))
+         (r2a (xa-os-il-st-fn "r2a_i32" '(("x" "i32" nil)) '("i64")
+                (list (xa-air-mk-inst '(("s" "i32")) "l.shl" '((var "x") (imm-i 12)) nil nil nil)
+                      (xa-air-mk-inst '(("r" "i64")) "l.and" '((var "s") (imm-i 4294963200)) nil nil nil))
+                "ret" '((var "r")) nil))
+         (r2b (xa-os-il-st-fn "r2b_i32" '(("x" "i32" nil)) '("i64")
+                (list (xa-air-mk-inst '(("a" "i32")) "l.and" '((var "x") (imm-i 4294963200)) nil nil nil)
+                      (xa-air-mk-inst '(("r" "i64")) "l.shr" '((var "a") (imm-i 12)) nil nil nil))
+                "ret" '((var "r")) nil))
+         (r3p (xa-os-il-st-fn "r3_ptr" '(("x" "i64" nil) ("y" "ptr" nil)) '("i64")
+                (list (xa-air-mk-inst '(("a" "i64")) "l.and" '((var "x") (imm-i 1)) nil nil nil)
+                      (xa-air-mk-inst '(("c1" "b1")) "l.eq" '((var "a") (imm-i 0)) nil nil nil)
+                      (xa-air-mk-inst '(("z1" "i64")) "l.zext" '((imm-type "i64") (var "c1")) nil nil nil)
+                      (xa-air-mk-inst '(("c2" "b1")) "l.ge" '((var "y") (imm-i 0)) nil nil nil)
+                      (xa-air-mk-inst '(("z2" "i64")) "l.zext" '((imm-type "i64") (var "c2")) nil nil nil)
+                      (xa-air-mk-inst '(("r" "i64")) "l.or" '((var "z1") (var "z2")) nil nil nil))
+                "ret" '((var "r")) nil))
+         (r3ok (xa-os-il-st-fn "r3_i64" '(("x" "i64" nil) ("y" "i64" nil)) '("i64")
+                 (list (xa-air-mk-inst '(("a" "i64")) "l.and" '((var "x") (imm-i 1)) nil nil nil)
+                       (xa-air-mk-inst '(("c1" "b1")) "l.eq" '((var "a") (imm-i 0)) nil nil nil)
+                       (xa-air-mk-inst '(("z1" "i64")) "l.zext" '((imm-type "i64") (var "c1")) nil nil nil)
+                       (xa-air-mk-inst '(("c2" "b1")) "l.ge" '((var "y") (imm-i 0)) nil nil nil)
+                       (xa-air-mk-inst '(("z2" "i64")) "l.zext" '((imm-type "i64") (var "c2")) nil nil nil)
+                       (xa-air-mk-inst '(("r" "i64")) "l.or" '((var "z1") (var "z2")) nil nil nil))
+                 "ret" '((var "r")) nil)))
+    (list (list "r1-i32-neg" r1 nil) (list "r2a-i32-neg" r2a nil) (list "r2b-i32-neg" r2b nil)
+          (list "r3-ptr-neg" r3p nil) (list "r3-i64-pos" r3ok t))))
+
+;; Builds `l.storex` displacement-guard and block-0 loop-peel self-test cases.
+(def xa-os-il-st-mem-peel-cases ()
+  (let* ((st-hi (xa-os-il-st-fn "st_4096" '(("p" "ptr" nil) ("idx" "i64" nil)) '("i64")
+                  (list (xa-air-mk-inst '(("t1" "i32")) "l.trunc" '((imm-type "i32") (imm-i 1)) nil nil nil)
+                        (xa-air-mk-inst nil "l.storex"
+                          '((imm-type "i32") (var "p") (var "idx") (imm-i 1) (imm-i 4096) (var "t1")) nil nil nil)
+                        (xa-air-mk-inst '(("t2" "i32")) "l.trunc" '((imm-type "i32") (imm-i 2)) nil nil nil)
+                        (xa-air-mk-inst nil "l.storex"
+                          '((imm-type "i32") (var "p") (var "idx") (imm-i 1) (imm-i 4100) (var "t2")) nil nil nil))
+                  "ret" '((imm-i 0)) nil))
+         (st-ok (xa-os-il-st-fn "st_4092" '(("p" "ptr" nil) ("idx" "i64" nil)) '("i64")
+                  (list (xa-air-mk-inst '(("t1" "i32")) "l.trunc" '((imm-type "i32") (imm-i 1)) nil nil nil)
+                        (xa-air-mk-inst nil "l.storex"
+                          '((imm-type "i32") (var "p") (var "idx") (imm-i 1) (imm-i 4092) (var "t1")) nil nil nil)
+                        (xa-air-mk-inst '(("t2" "i32")) "l.trunc" '((imm-type "i32") (imm-i 2)) nil nil nil)
+                        (xa-air-mk-inst nil "l.storex"
+                          '((imm-type "i32") (var "p") (var "idx") (imm-i 1) (imm-i 4096) (var "t2")) nil nil nil))
+                  "ret" '((imm-i 0)) nil))
+         (b0 (xa-air-mk-blk 0 "entry" '(("iv" "i64" nil))
+               (vec (xa-air-mk-inst '(("c" "b1")) "l.ne" '((var "iv") (imm-i 0)) nil nil nil))
+               (xa-air-mk-term "br" '((var "c") (blk-ref "done" nil) (blk-ref "step" nil)) nil nil)
+               '("loop-header")))
+         (b1 (xa-air-mk-blk 1 "step" nil (vec)
+               (xa-air-mk-term "jump" '((blk-ref "entry" ((imm-i 0)))) nil nil) nil))
+         (b2 (xa-air-mk-blk 2 "done" nil (vec) (xa-air-mk-term "ret" '((imm-i 0)) nil nil) nil))
+         (p0 (xa-air-opt-rebuild-fn (xa-air-mk-fn "peel_b0" '(("iv" "i64" nil)) '("i64") 0 0 (vec b0 b1 b2) nil nil nil nil)
+                                    (vec b0 b1 b2))))
+    (list (list "storex-disp4096-neg" st-hi nil) (list "storex-disp4092-pos" st-ok t) (list "peel-blk0-neg" p0 nil))))
+
+;; Runs all `xa-os-il-post-opt-fn` soundness guard checks, returning `"ok"` or the first failure message.
+(def xa-os-il-st-loop (cs)
+  (if (null cs)
+    "ok"
+    (let* ((c (car cs))
+           (err (xa-os-il-st-case (nth 0 c) (nth 1 c) (nth 2 c))))
+      (if (> (len err) 0) err (xa-os-il-st-loop (cdr cs))))))
+
+;; Entry point invoked by `tests/run_os_kvm_test.aln` to verify all post-opt type/displacement/peel guards.
+(def xa-os-il-post-opt-selftest ()
+  (xa-os-il-st-loop (append (xa-os-il-st-alg-cases) (xa-os-il-st-mem-peel-cases))))
