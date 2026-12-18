@@ -67,10 +67,9 @@ Build the driver with `build/alien --lib-dir lib --caps io,fs -O2 --file bench/j
 
 ## Current Results and Open Compiler Optimization Opportunities
 
-Latest CPU-72 GCC 15.2.1 in-process measurements (`results.json`, C ASan+UBSan+LSan pass):
+Latest CPU-140 9-rep in-process measurements (`results.json`, C ASan+UBSan+LSan skipped in this snapshot: `[SKIP] sanitizer runtimes unavailable`):
 
-- **Alien #1 on 8 of 9 workloads:** `json` **23.2 ms** (vs Rust 23.3 ms, C 35.8 ms), `sjson` **21.0 ms** (vs Rust 24.0 ms, C 35.9 ms), `jsonrpc` **34.6 ms** (vs Node 80.2 ms, Go 203.3 ms), `sse` **15.1 ms** (vs Node 90.3 ms, Go 94.9 ms), `jwt-hs256` **60.2 ms** (vs Go 286.6 ms), `jwt-eddsa` **103.9 ms** (vs Go 117.7 ms), `semver` **63.6 ms** (vs Node 92.7 ms, Go 113.0 ms), `glob` **11.1 ms** (vs Node 68.4 ms, Go 188.3 ms)
-- **`jsonl`:** Alien **57.4 ms** (25 MiB RSS, beating Rust 63.0 ms, Node 117.5 ms, Python 320.7 ms, Go 411.3 ms; vs C 44.1 ms)
+- **Alien #1 on 9 of 9 workloads (pending sanitizer re-verification):** `json` **15.41 ms** (vs Rust 26.10 ms, C 50.64 ms), `sjson` **17.09 ms** (vs Rust 26.44 ms, C 50.90 ms), `jsonl` **47.37 ms** (vs C 52.04 ms, Rust 73.69 ms, Node 197.29 ms, Python 359.41 ms, Go 422.41 ms), `jsonrpc` **34.53 ms** (vs Node 133.14 ms, Go 201.54 ms), `sse` **19.66 ms** (vs Go 100.80 ms, Node 158.07 ms), `jwt-hs256` **51.79 ms** (vs Go 277.51 ms, Python 476.98 ms), `jwt-eddsa` **99.40 ms** (vs Go 120.41 ms, Node 262.75 ms), `semver` **34.52 ms** (vs Go 109.34 ms, Node 130.88 ms), `glob` **12.59 ms** (vs Node 114.73 ms, Go 195.07 ms).
 
 Open compiler optimization opportunities on `jsonl`:
 
