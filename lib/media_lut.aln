@@ -25,32 +25,62 @@
     (tab-b u8-vec)
     (packed i64-vec))
 
-  ;; Detects 3-bit axis dependency masks (bit 0=R, 1=G, 2=B) for all 3 output channels in one grid pass.
-  (def- scan-lut-deps ((e i32-vec) (n i64) (sg i64) (sb i64) (ir i64) (ig i64) (ib i64)
-                       (dr i64) (dg i64) (db i64)) -> i64
-    (cond
-      ((and (fx= dr 7) (fx= dg 7) (fx= db 7)) 511)
-      ((fx>= ib n) (fxor dr (fxor (fxshl dg 3) (fxshl db 6))))
-      ((fx>= ig n) (scan-lut-deps e n sg sb 0 0 (fx+ ib 1) dr dg db))
-      ((fx>= ir n) (scan-lut-deps e n sg sb 0 (fx+ ig 1) ib dr dg db))
-      (t
-       (let* ((idx (fx+ (fx* ir 3) (fx+ (fx* ig sg) (fx* ib sb))))
-              (vr (i32-vec-ref e idx))
-              (vg (i32-vec-ref e (fx+ idx 1)))
-              (vb (i32-vec-ref e (fx+ idx 2)))
-              (i0r (fx+ (fx* ig sg) (fx* ib sb)))
-              (i0g (fx+ (fx* ir 3) (fx* ib sb)))
-              (i0b (fx+ (fx* ir 3) (fx* ig sg)))
-              (dr1 (fxor dr (fxor (if (not (fx= vr (i32-vec-ref e i0r))) 1 0)
-                                  (fxor (if (not (fx= vr (i32-vec-ref e i0g))) 2 0)
-                                        (if (not (fx= vr (i32-vec-ref e i0b))) 4 0)))))
-              (dg1 (fxor dg (fxor (if (not (fx= vg (i32-vec-ref e (fx+ i0r 1)))) 1 0)
-                                  (fxor (if (not (fx= vg (i32-vec-ref e (fx+ i0g 1)))) 2 0)
-                                        (if (not (fx= vg (i32-vec-ref e (fx+ i0b 1)))) 4 0)))))
-              (db1 (fxor db (fxor (if (not (fx= vb (i32-vec-ref e (fx+ i0r 2)))) 1 0)
-                                  (fxor (if (not (fx= vb (i32-vec-ref e (fx+ i0g 2)))) 2 0)
-                                        (if (not (fx= vb (i32-vec-ref e (fx+ i0b 2)))) 4 0))))))
-         (scan-lut-deps e n sg sb (fx+ ir 1) ig ib dr1 dg1 db1)))))
+  ;; Non-inlined Result Err builder for Lut3D construction and .cube parsing (prevents -Os inlining & ret-sroa).
+  (def- err-lut ((msg str)) -> (res/Result Lut3D str)
+    (if (fx< (len msg) 0) (err-lut msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for Frame LUT application.
+  (def- err-lframe ((msg str)) -> (res/Result mf/Frame str)
+    (if (fx< (len msg) 0) (err-lframe msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for .cube i64 token parsers.
+  (def- err-li64 ((msg str)) -> (res/Result i64 str)
+    (if (fx< (len msg) 0) (err-li64 msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for .cube domain validators.
+  (def- err-lbool ((msg str)) -> (res/Result bool str)
+    (if (fx< (len msg) 0) (err-lbool msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for .cube mantissa parsing.
+  (def- err-lcp ((msg str)) -> (res/Result CubeParts str)
+    (if (fx< (len msg) 0) (err-lcp msg) (res/Err msg)))
+
+  ;; Detects 3-bit axis dependency masks (bit 0=R, 1=G, 2=B) for all 3 channels in 4 register params.
+  ;; p-cur = ir(0..6) | (ig<<7)(7..13) | (ib<<14)(14..20) | (dm<<21)(21..29), where dm = dr|(dg<<3)|(db<<6).
+  (def- scan-lut-deps ((e i32-vec) (n i64) (p-cur i64)) -> i64
+    (let ((dm (fxshr p-cur 21))
+          (ib (fxand (fxshr p-cur 14) 127))
+          (ig (fxand (fxshr p-cur 7) 127))
+          (ir (fxand p-cur 127)))
+      (cond
+        ((fx= dm 511) 511)
+        ((fx>= ib n) dm)
+        ((fx>= ig n) (scan-lut-deps e n (fxor (fxshl (fx+ ib 1) 14) (fxshl dm 21))))
+        ((fx>= ir n) (scan-lut-deps e n (fxor (fxshl (fx+ ig 1) 7) (fxor (fxshl ib 14) (fxshl dm 21)))))
+        (t
+         (let* ((sg (fx* n 3))
+                (sb (fx* n sg))
+                (r3 (fx* ir 3))
+                (gs (fx* ig sg))
+                (bs (fx* ib sb))
+                (idx (fx+ r3 (fx+ gs bs)))
+                (i0r (fx+ gs bs))
+                (i0g (fx+ r3 bs))
+                (i0b (fx+ r3 gs))
+                (vr (i32-vec-ref e idx))
+                (vg (i32-vec-ref e (fx+ idx 1)))
+                (vb (i32-vec-ref e (fx+ idx 2)))
+                (dr1 (fxor (if (not (fx= vr (i32-vec-ref e i0r))) 1 0)
+                           (fxor (if (not (fx= vr (i32-vec-ref e i0g))) 2 0)
+                                 (if (not (fx= vr (i32-vec-ref e i0b))) 4 0))))
+                (dg1 (fxor (if (not (fx= vg (i32-vec-ref e (fx+ i0r 1)))) 8 0)
+                           (fxor (if (not (fx= vg (i32-vec-ref e (fx+ i0g 1)))) 16 0)
+                                 (if (not (fx= vg (i32-vec-ref e (fx+ i0b 1)))) 32 0))))
+                (db1 (fxor (if (not (fx= vb (i32-vec-ref e (fx+ i0r 2)))) 64 0)
+                           (fxor (if (not (fx= vb (i32-vec-ref e (fx+ i0g 2)))) 128 0)
+                                 (if (not (fx= vb (i32-vec-ref e (fx+ i0b 2)))) 256 0))))
+                (ndm (fxor dm (fxor dr1 (fxor dg1 db1)))))
+           (scan-lut-deps e n (fxor (fx+ ir 1) (fxor (fxshl ig 7) (fxor (fxshl ib 14) (fxshl ndm 21))))))))))
 
   ;; Fills exact 256-byte 1D table for channel c along stride st (st=0 for constant).
   (def- build-1d-tab! ((e i32-vec) (atab i32-vec) (c i64) (st i64) (v i64) (tab !u8-vec)) -> u8-vec
@@ -65,28 +95,30 @@
              (out (fxshr (fx+ (fx+ (fx* (fx- 256 fr) v0) (fx* fr v1)) 32768) 16)))
         (build-1d-tab! e atab c st (fx+ v 1) (u8-vec-set tab v out)))))
 
-  ;; Fills exact 65536-byte 2D triangle-interpolated table for channel c along strides (sa, sb).
-  (def- build-2d-tab! ((e i32-vec) (atab i32-vec) (c i64) (sa i64) (sb i64)
-                       (va i64) (vb i64) (tab !u8-vec)) -> u8-vec
-    (cond
-      ((fx>= va 256) tab)
-      ((fx>= vb 256) (build-2d-tab! e atab c sa sb (fx+ va 1) 0 tab))
-      (t
-       (let* ((ea (i32-vec-ref atab va))
-              (eb (i32-vec-ref atab vb))
-              (ia (fxshr ea 9)) (fa (fxand ea 511))
-              (ib (fxshr eb 9)) (fb (fxand eb 511))
-              (base (fx+ (fx* ia sa) (fx+ (fx* ib sb) c)))
-              (v00 (i32-vec-ref e base))
-              (v11 (i32-vec-ref e (fx+ base (fx+ sa sb))))
-              (out (if (fx>= fa fb)
-                     (fxshr (fx+ (fx+ (fx* (fx- 256 fa) v00)
-                                      (fx+ (fx* (fx- fa fb) (i32-vec-ref e (fx+ base sa)))
-                                           (fx* fb v11))) 32768) 16)
-                     (fxshr (fx+ (fx+ (fx* (fx- 256 fb) v00)
-                                      (fx+ (fx* (fx- fb fa) (i32-vec-ref e (fx+ base sb)))
-                                           (fx* fa v11))) 32768) 16))))
-         (build-2d-tab! e atab c sa sb va (fx+ vb 1) (u8-vec-set tab (fxor va (fxshl vb 8)) out))))))
+  ;; Fills exact 65536-byte 2D triangle-interpolated table for channel c along strides (sa, sb) (6 register params).
+  ;; p-cva = c(0..2) | (va<<3)(3..11) | (vb<<12)(12..20).
+  (def- build-2d-tab! ((e i32-vec) (atab i32-vec) (sa i64) (sb i64) (p-cva i64) (tab !u8-vec)) -> u8-vec
+    (let ((c (fxand p-cva 7))
+          (va (fxand (fxshr p-cva 3) 511))
+          (vb (fxshr p-cva 12)))
+      (cond
+        ((fx>= va 256) tab)
+        ((fx>= vb 256) (build-2d-tab! e atab sa sb (fxor c (fxshl (fx+ va 1) 3)) tab))
+        (t
+         (let* ((ea (i32-vec-ref atab va))
+                (eb (i32-vec-ref atab vb))
+                (ia (fxshr ea 9)) (fa (fxand ea 511))
+                (ib (fxshr eb 9)) (fb (fxand eb 511))
+                (base (fx+ (fx* ia sa) (fx+ (fx* ib sb) c)))
+                (v00 (i32-vec-ref e base))
+                (v11 (i32-vec-ref e (fx+ base (fx+ sa sb))))
+                (ab? (fx>= fa fb))
+                (fhi (if ab? fa fb))
+                (flo (if ab? fb fa))
+                (vmid (i32-vec-ref e (fx+ base (if ab? sa sb))))
+                (out (fxshr (fx+ (fx+ (fx* (fx- 256 fhi) v00)
+                                      (fx+ (fx* (fx- fhi flo) vmid) (fx* flo v11))) 32768) 16)))
+           (build-2d-tab! e atab sa sb (fx+ p-cva 4096) (u8-vec-set tab (fxor va (fxshl vb 8)) out)))))))
 
   ;; Builds exact 1D (256 B) or 2D (64 KiB) lookup table for channel c with dependency mask dep in 0..6.
   (def- build-ch-tab ((e i32-vec) (atab i32-vec) (c i64) (dep i64) (sg i64) (sb i64)) -> u8-vec
@@ -95,9 +127,9 @@
       ((fx= dep 1) (build-1d-tab! e atab c 3 0 (u8-vec-make 256 0)))
       ((fx= dep 2) (build-1d-tab! e atab c sg 0 (u8-vec-make 256 0)))
       ((fx= dep 4) (build-1d-tab! e atab c sb 0 (u8-vec-make 256 0)))
-      ((fx= dep 3) (build-2d-tab! e atab c 3 sg 0 0 (u8-vec-make 65536 0)))
-      ((fx= dep 5) (build-2d-tab! e atab c 3 sb 0 0 (u8-vec-make 65536 0)))
-      (t (build-2d-tab! e atab c sg sb 0 0 (u8-vec-make 65536 0)))))
+      ((fx= dep 3) (build-2d-tab! e atab 3 sg c (u8-vec-make 65536 0)))
+      ((fx= dep 5) (build-2d-tab! e atab 3 sb c (u8-vec-make 65536 0)))
+      (t (build-2d-tab! e atab sg sb c (u8-vec-make 65536 0)))))
 
   ;; Returns true iff all 3 channels of lut use exact 1D/2D byte tables and can compose a following 256-byte 1D LUT.
   (def lut-can-compose-1d? ((lut Lut3D)) -> bool
@@ -107,17 +139,20 @@
            (db (fxand (fxshr dm 6) 7)))
       (and (fx< dr 7) (fx< dg 7) (fx< db 7))))
 
+  ;; Remaps one channel lookup table through a 256-byte 1D LUT via R4 u8-vec-lut256.
+  (def- remap-ch-tab ((tab u8-vec) (clut u8-vec)) -> u8-vec
+    (let ((n (u8-vec-len tab)))
+      (u8-vec-lut256 (u8-vec-make n 0) 0 tab 0 clut n)))
+
   ;; Composes a 256-byte 1D channel LUT (e.g. brightness/contrast) onto a <=2D Lut3D via R4 u8-vec-lut256 (bit-exact).
   (def lut-compose-1d ((lut Lut3D) (clut u8-vec)) -> Lut3D
     (if (or (not (lut-can-compose-1d? lut)) (fx< (u8-vec-len clut) 256))
       lut
-      (let* ((tr0 (lut3d-tab-r lut))
-             (tg0 (lut3d-tab-g lut))
-             (tb0 (lut3d-tab-b lut))
-             (tr1 (u8-vec-lut256 (u8-vec-make (u8-vec-len tr0) 0) 0 tr0 0 clut (u8-vec-len tr0)))
-             (tg1 (u8-vec-lut256 (u8-vec-make (u8-vec-len tg0) 0) 0 tg0 0 clut (u8-vec-len tg0)))
-             (tb1 (u8-vec-lut256 (u8-vec-make (u8-vec-len tb0) 0) 0 tb0 0 clut (u8-vec-len tb0))))
-        (make-Lut3D (lut3d-size lut) (lut3d-entries lut) (lut3d-dep-mask lut) tr1 tg1 tb1 (lut3d-packed lut)))))
+      (make-Lut3D (lut3d-size lut) (lut3d-entries lut) (lut3d-dep-mask lut)
+                  (remap-ch-tab (lut3d-tab-r lut) clut)
+                  (remap-ch-tab (lut3d-tab-g lut) clut)
+                  (remap-ch-tab (lut3d-tab-b lut) clut)
+                  (lut3d-packed lut))))
 
   ;; Packs 3*n3 Q8 i32 entries into n3 48-bit i64 entries (R | G<<16 | B<<32) for 1-load tetrahedral lookup.
   (def- pack-lut-entries! ((src i32-vec) (dst !i64-vec) (i i64) (n3 i64)) -> i64-vec
@@ -134,7 +169,7 @@
   (def- finish-lut ((n i64) (entries i32-vec)) -> Lut3D
     (let* ((sg (fx* n 3))
            (sb (fx* n sg))
-           (dm (scan-lut-deps entries n sg sb 0 0 0 0 0 0))
+           (dm (scan-lut-deps entries n 0))
            (dr (fxand dm 7))
            (dg (fxand (fxshr dm 3) 7))
            (db (fxand (fxshr dm 6) 7)))
@@ -207,7 +242,7 @@
   ;; Builds an exact identity 3D LUT for N in 2..65.
   (def lut-identity ((n i64)) -> (res/Result Lut3D str)
     (if (or (fx< n 2) (fx> n 65))
-      (res/Err "media: LUT size must be in 2..65")
+      (err-lut "media: LUT size must be in 2..65")
       (let* ((tot (fx* 3 (fx* n (fx* n n))))
              ((v !i32-vec) (fill-identity! (i32-vec-make tot 0) n (fx- n 1) (fxshr (fx- n 1) 1) 0 0 0 0)))
         (res/Ok (finish-lut n v)))))
@@ -247,11 +282,11 @@
   ;; Validates and wraps caller-supplied Q8 i32-vec entries into a Lut3D.
   (def lut-from-entries ((n i64) (entries i32-vec)) -> (res/Result Lut3D str)
     (cond
-      ((or (fx< n 2) (fx> n 65)) (res/Err "media: LUT size must be in 2..65"))
+      ((or (fx< n 2) (fx> n 65)) (err-lut "media: LUT size must be in 2..65"))
       ((not (fx= (i32-vec-len entries) (fx* 3 (fx* n (fx* n n)))))
-       (res/Err "media: LUT entry count does not match 3 * N^3"))
+       (err-lut "media: LUT entry count does not match 3 * N^3"))
       ((not (check-entries entries 0 (i32-vec-len entries)))
-       (res/Err "media: LUT entry out of 0..65280 Q8 range"))
+       (err-lut "media: LUT entry out of 0..65280 Q8 range"))
       (t (res/Ok (finish-lut n entries)))))
 
   ;; ---------------------------------------------------------------------------
@@ -338,7 +373,7 @@
                         (d !i32-vec) (k i64) (frac-seen i64)) -> (res/Result CubeParts str)
     (if (fx>= pos end)
       (if (or (not seen-int?) (and seen-dot? (not seen-frac?)))
-        (res/Err "media: invalid .cube float token")
+        (err-lcp "media: invalid .cube float token")
         (res/Ok (make-CubeParts neg? d k (fx- 0 frac-seen))))
       (let ((b (byte s pos)))
         (cond
@@ -360,10 +395,22 @@
                          (fx+ ep0 1) ep0))
                   (er (parse-exp-digits s ep1 end 0 0)))
              (if (not (car er))
-               (res/Err "media: invalid .cube exponent")
+               (err-lcp "media: invalid .cube exponent")
                (let ((lex-exp (if eneg? (fx- 0 (cdr er)) (cdr er))))
                  (res/Ok (make-CubeParts neg? d k (fx- lex-exp frac-seen)))))))
-          (t (res/Err "media: invalid .cube float token"))))))
+          (t (err-lcp "media: invalid .cube float token"))))))
+
+  ;; Shared sign/length check and mantissa parse for both .cube value and domain tokens.
+  (def- parse-cube-parts ((s str) (start i64) (end i64) (bad-msg str)) -> (res/Result CubeParts str)
+    (let ((tlen (fx- end start)))
+      (if (or (fx<= tlen 0) (fx> tlen 32))
+        (err-lcp "media: .cube token length out of 1..32")
+        (let* ((b0 (byte s start))
+               (neg? (fx= b0 45))
+               (p0 (if (or (fx= b0 45) (fx= b0 43)) (fx+ start 1) start)))
+          (if (fx>= p0 end)
+            (err-lcp bad-msg)
+            (parse-mantissa s p0 end neg? nil nil nil (i32-vec-make 32 0) 0 0))))))
 
   ;; Converts normalized decimal digits d[0..k-1] * 10^exp10 into exact half-even Q8 [0, 65280].
   (def- finish-cube-float ((neg? bool) (d i32-vec) (k0 i64) (exp0 i64)) -> (res/Result i64 str)
@@ -376,9 +423,7 @@
          (let ((mag (fx+ (fx- k 1) exp10)))
            (cond
              ((fx<= mag -7) (res/Ok 0))
-             ((fx> mag 0) (res/Ok 65280))
-             ((and (fx= mag 0) (or (fx> (i32-vec-ref d 0) 1) (fx> k 1))) (res/Ok 65280))
-             ((and (fx= mag 0) (fx= k 1) (fx= (i32-vec-ref d 0) 1)) (res/Ok 65280))
+             ((fx>= mag 0) (res/Ok 65280))
              (t
               (let* ((fdigs (fx- 0 exp10))
                      (p (mul-digits-65280! d k (fx- k 1) (i32-vec-make 44 0) 0))
@@ -393,42 +438,26 @@
 
   ;; Parses one <= 32-char .cube numeric token s[start..end) into exact Q8 [0, 65280].
   (def- parse-cube-token ((s str) (start i64) (end i64)) -> (res/Result i64 str)
-    (let ((tlen (fx- end start)))
-      (if (or (fx<= tlen 0) (fx> tlen 32))
-        (res/Err "media: .cube token length out of 1..32")
-        (let* ((b0 (byte s start))
-               (neg? (fx= b0 45))
-               (p0 (if (or (fx= b0 45) (fx= b0 43)) (fx+ start 1) start)))
-          (if (fx>= p0 end)
-            (res/Err "media: invalid .cube float token")
-            (match (parse-mantissa s p0 end neg? nil nil nil (i32-vec-make 32 0) 0 0)
-              ((res/Err e) (res/Err e))
-              ((res/Ok cp)
-               (finish-cube-float (cubeparts-neg cp) (cubeparts-digits cp)
-                                  (cubeparts-k cp) (cubeparts-exp10 cp)))))))))
+    (match (parse-cube-parts s start end "media: invalid .cube float token")
+      ((res/Err e) (err-li64 e))
+      ((res/Ok cp)
+       (finish-cube-float (cubeparts-neg cp) (cubeparts-digits cp)
+                          (cubeparts-k cp) (cubeparts-exp10 cp)))))
 
   ;; Checks whether one <= 32-char domain token equals exact mathematical 0 (want=0) or 1 (want=1), without clamping.
   (def- check-domain-tok ((s str) (start i64) (end i64) (want i64)) -> (res/Result bool str)
-    (let ((tlen (fx- end start)))
-      (if (or (fx<= tlen 0) (fx> tlen 32))
-        (res/Err "media: .cube token length out of 1..32")
-        (let* ((b0 (byte s start))
-               (neg? (fx= b0 45))
-               (p0 (if (or (fx= b0 45) (fx= b0 43)) (fx+ start 1) start)))
-          (if (fx>= p0 end)
-            (res/Err "media: invalid .cube domain token")
-            (match (parse-mantissa s p0 end neg? nil nil nil (i32-vec-make 32 0) 0 0)
-              ((res/Err e) (res/Err e))
-              ((res/Ok cp)
-               (let* ((is-neg (cubeparts-neg cp))
-                      (d (cubeparts-digits cp))
-                      (tr (trim-trail d (cubeparts-k cp) 0))
-                      (k (car tr))
-                      (exp10 (fx+ (cubeparts-exp10 cp) (cdr tr)))
-                      (ok (if (fx= want 0)
-                            (fx= k 0)
-                            (and (not is-neg) (fx= k 1) (fx= (i32-vec-ref d 0) 1) (fx= exp10 0)))))
-                 (if ok (res/Ok t) (res/Err "media: .cube only supports [0, 1] domain"))))))))))
+    (match (parse-cube-parts s start end "media: invalid .cube domain token")
+      ((res/Err e) (err-lbool e))
+      ((res/Ok cp)
+       (let* ((is-neg (cubeparts-neg cp))
+              (d (cubeparts-digits cp))
+              (tr (trim-trail d (cubeparts-k cp) 0))
+              (k (car tr))
+              (exp10 (fx+ (cubeparts-exp10 cp) (cdr tr)))
+              (ok (if (fx= want 0)
+                    (fx= k 0)
+                    (and (not is-neg) (fx= k 1) (fx= (i32-vec-ref d 0) 1) (fx= exp10 0)))))
+         (if ok (res/Ok t) (err-lbool "media: .cube only supports [0, 1] domain"))))))
 
   ;; Parses positive integer token s[start..end) (returns -1 on invalid).
   (def- parse-uint ((s str) (pos i64) (end i64) (acc i64)) -> i64
@@ -439,8 +468,8 @@
           (parse-uint s (fx+ pos 1) end (fx+ (fx* acc 10) (fx- b 48)))
           -1))))
 
-  ;; Parses three RGB tokens from one .cube data line into packed Q8 (vr | vg<<17 | vb<<34).
-  (def- parse-rgb-triple ((s str) (p0 i64) (le i64)) -> (res/Result i64 str)
+  ;; Splits a 3-token line s[p0..le) into (values e0 p1 e1 p2 e2); returns e0=-1 unless exactly 3 tokens exist.
+  (def- split-3-toks ((s str) (p0 i64) (le i64)) -> (values i64 i64 i64 i64 i64)
     (let* ((e0 (scan-tok-end s p0 le))
            (p1 (skip-ws s e0 le))
            (e1 (scan-tok-end s p1 le))
@@ -448,32 +477,34 @@
            (e2 (scan-tok-end s p2 le))
            (p3 (skip-ws s e2 le)))
       (if (or (fx>= p1 le) (fx>= p2 le) (fx< p3 le))
-        (res/Err "media: .cube data line must have exactly 3 values")
+        (values -1 0 0 0 0)
+        (values e0 p1 e1 p2 e2))))
+
+  ;; Parses three RGB tokens from one .cube data line into packed Q8 (vr | vg<<17 | vb<<34).
+  (def- parse-rgb-triple ((s str) (p0 i64) (le i64)) -> (res/Result i64 str)
+    (bind (e0 p1 e1 p2 e2) (split-3-toks s p0 le)
+      (if (fx< e0 0)
+        (err-li64 "media: .cube data line must have exactly 3 values")
         (match (parse-cube-token s p0 e0)
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (err-li64 e))
           ((res/Ok vr)
            (match (parse-cube-token s p1 e1)
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (err-li64 e))
              ((res/Ok vg)
               (match (parse-cube-token s p2 e2)
-                ((res/Err e) (res/Err e))
+                ((res/Err e) (err-li64 e))
                 ((res/Ok vb) (res/Ok (fxor vr (fxor (fxshl vg 17) (fxshl vb 34)))))))))))))
 
   ;; Validates DOMAIN_MIN (want=0) or DOMAIN_MAX (want=1) 3-token line using exact unclamped comparison.
   (def- check-domain-line ((s str) (p0 i64) (le i64) (want i64)) -> (res/Result bool str)
-    (let* ((e0 (scan-tok-end s p0 le))
-           (p1 (skip-ws s e0 le))
-           (e1 (scan-tok-end s p1 le))
-           (p2 (skip-ws s e1 le))
-           (e2 (scan-tok-end s p2 le))
-           (p3 (skip-ws s e2 le)))
-      (if (or (fx>= p1 le) (fx>= p2 le) (fx< p3 le))
-        (res/Err "media: invalid .cube domain line")
+    (bind (e0 p1 e1 p2 e2) (split-3-toks s p0 le)
+      (if (fx< e0 0)
+        (err-lbool "media: invalid .cube domain line")
         (match (check-domain-tok s p0 e0 want)
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (err-lbool e))
           ((res/Ok _)
            (match (check-domain-tok s p1 e1 want)
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (err-lbool e))
              ((res/Ok _) (check-domain-tok s p2 e2 want))))))))
 
   ;; Zero-allocation keyword equality check on s[p0..e0).
@@ -485,8 +516,8 @@
                          (n i64) (tot i64) (got i64) (v !i32-vec)) -> (res/Result Lut3D str)
     (if (fx>= pos slen)
       (cond
-        ((fx= n 0) (res/Err "media: .cube missing LUT_3D_SIZE"))
-        ((not (fx= got tot)) (res/Err "media: .cube entry count mismatch"))
+        ((fx= n 0) (err-lut "media: .cube missing LUT_3D_SIZE"))
+        ((not (fx= got tot)) (err-lut "media: .cube entry count mismatch"))
         (t (res/Ok (finish-lut n v))))
       (let* ((le (find-lf s pos slen))
              (next (if (fx< le slen) (fx+ le 1) slen))
@@ -496,43 +527,39 @@
           (let ((e0 (scan-tok-end s p0 le)))
             (cond
               ((kw-eq? s p0 e0 "TITLE") (parse-cube-loop s next slen plim n tot got v))
-              ((kw-eq? s p0 e0 "LUT_1D_SIZE") (res/Err "media: 1D .cube LUTs are not supported"))
-              ((kw-eq? s p0 e0 "DOMAIN_MIN")
-               (match (check-domain-line s (skip-ws s e0 le) le 0)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok _) (parse-cube-loop s next slen plim n tot got v))))
-              ((kw-eq? s p0 e0 "DOMAIN_MAX")
-               (match (check-domain-line s (skip-ws s e0 le) le 1)
-                 ((res/Err e) (res/Err e))
+              ((kw-eq? s p0 e0 "LUT_1D_SIZE") (err-lut "media: 1D .cube LUTs are not supported"))
+              ((or (kw-eq? s p0 e0 "DOMAIN_MIN") (kw-eq? s p0 e0 "DOMAIN_MAX"))
+               (match (check-domain-line s (skip-ws s e0 le) le (if (kw-eq? s p0 e0 "DOMAIN_MAX") 1 0))
+                 ((res/Err e) (err-lut e))
                  ((res/Ok _) (parse-cube-loop s next slen plim n tot got v))))
               ((kw-eq? s p0 e0 "LUT_3D_SIZE")
                (if (not (fx= n 0))
-                 (res/Err "media: duplicate LUT_3D_SIZE")
+                 (err-lut "media: duplicate LUT_3D_SIZE")
                  (let* ((p1 (skip-ws s e0 le))
                         (e1 (scan-tok-end s p1 le))
                         (p2 (skip-ws s e1 le))
                         (sz (if (and (fx< p1 e1) (fx>= p2 le)) (parse-uint s p1 e1 0) -1)))
                    (cond
-                     ((or (fx< sz 2) (fx> sz 65)) (res/Err "media: LUT_3D_SIZE must be in 2..65"))
+                     ((or (fx< sz 2) (fx> sz 65)) (err-lut "media: LUT_3D_SIZE must be in 2..65"))
                      (t
                       (let* ((n3 (fx* sz (fx* sz sz)))
                              (max-len (fx+ 4096 (fx* 104 n3)))
                              (bc (mf/sat-bytes-add (mf/cap-align (fx* 12 n3)) 2048))
                              (wc (mf/sat-work-add 64 (mf/sat-work-add (mf/sat-work-mul 4 slen) (mf/sat-work-mul 32 n3)))))
                         (cond
-                          ((fx> slen max-len) (res/Err "media: .cube text exceeds size-proportional limit"))
+                          ((fx> slen max-len) (err-lut "media: .cube text exceeds size-proportional limit"))
                           ((fx> bc (mf/pipelinelimits-max-working-bytes plim))
-                           (res/Err "media: .cube working bytes exceed limit"))
+                           (err-lut "media: .cube working bytes exceed limit"))
                           ((fx> wc (mf/pipelinelimits-max-work plim))
-                           (res/Err "media: .cube work exceeds limit"))
+                           (err-lut "media: .cube work exceeds limit"))
                           ((fx< (fx- slen next) (fx- (fx* 6 n3) 1))
-                           (res/Err "media: .cube entry count mismatch"))
+                           (err-lut "media: .cube entry count mismatch"))
                           (t (parse-cube-loop s next slen plim sz n3 0 (i32-vec-make (fx* 3 n3) 0))))))))))
-              ((fx= n 0) (res/Err "media: .cube data appeared before LUT_3D_SIZE"))
-              ((fx>= got tot) (res/Err "media: .cube has too many data entries"))
+              ((fx= n 0) (err-lut "media: .cube data appeared before LUT_3D_SIZE"))
+              ((fx>= got tot) (err-lut "media: .cube has too many data entries"))
               (t
                (match (parse-rgb-triple s p0 le)
-                 ((res/Err e) (res/Err e))
+                 ((res/Err e) (err-lut e))
                  ((res/Ok pk)
                   (let* ((idx (fx* 3 got))
                          ((v0 !i32-vec) (i32-vec-set v idx (fxand pk 131071)))
@@ -545,10 +572,10 @@
     (let* ((slen (len text))
            (w0 (mf/sat-work-add 64 (mf/sat-work-mul 4 slen))))
       (cond
-        ((fx> slen 33554432) (res/Err "media: .cube text exceeds 32 MiB limit"))
+        ((fx> slen 33554432) (err-lut "media: .cube text exceeds 32 MiB limit"))
         ((fx< (mf/pipelinelimits-max-working-bytes plim) 2048)
-         (res/Err "media: .cube working bytes exceed limit"))
-        ((fx> w0 (mf/pipelinelimits-max-work plim)) (res/Err "media: work limit exceeded during admission"))
+         (err-lut "media: .cube working bytes exceed limit"))
+        ((fx> w0 (mf/pipelinelimits-max-work plim)) (err-lut "media: work limit exceeded during admission"))
         (t (parse-cube-loop text 0 slen plim 0 0 0 (i32-vec-make 0 0))))))
 
   ;; ---------------------------------------------------------------------------
@@ -663,18 +690,24 @@
                  ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
             (lut-row4! packed atab3 n n2 d3 b1 (fx+ pi 4) pend px out))))))
 
-  ;; Applies LUT across h rows starting at off with row stride.
-  (def- lut-rows! ((packed i64-vec) (atab3 i32-vec) (n i64) (n2 i64) (d3 i64)
-                   (buf !u8-vec) (off i64) (stride i64) (y i64) (h i64) (w i64) (ch i64)) -> !u8-vec
-    (if (fx>= y h)
-      buf
-      (let* ((roff (mg/plane-row-offset off stride y))
-             (pend (fx+ roff (fx* w ch)))
-             ((b1 !u8-vec)
-              (if (fx= ch 4)
-                (lut-row4! packed atab3 n n2 d3 buf roff pend -1 0)
-                (lut-row! packed atab3 n n2 d3 buf roff pend -1 0))))
-        (lut-rows! packed atab3 n n2 d3 b1 off stride (fx+ y 1) h w ch))))
+  ;; Applies LUT across h rows starting at off with row stride (p-nwhc = n | (ch<<7) | ((w-1)<<10) | ((h-1)<<30)).
+  (def- lut-rows! ((packed i64-vec) (atab3 i32-vec) (buf !u8-vec) (off i64) (stride i64)
+                   (y i64) (p-nwhc i64)) -> !u8-vec
+    (let ((h (fx+ (fxshr p-nwhc 30) 1)))
+      (if (fx>= y h)
+        buf
+        (let* ((n (fxand p-nwhc 127))
+               (ch (fxand (fxshr p-nwhc 7) 7))
+               (w (fx+ (fxand (fxshr p-nwhc 10) 1048575) 1))
+               (n2 (fx* n n))
+               (d3 (fx+ 1 (fx+ n n2)))
+               (roff (mg/plane-row-offset off stride y))
+               (pend (fx+ roff (fx* w ch)))
+               ((b1 !u8-vec)
+                (if (fx= ch 4)
+                  (lut-row4! packed atab3 n n2 d3 buf roff pend -1 0)
+                  (lut-row! packed atab3 n n2 d3 buf roff pend -1 0))))
+          (lut-rows! packed atab3 b1 off stride (fx+ y 1) p-nwhc)))))
 
   ;; Applies 1D-separable RGB tables (R<-tr[r], G<-tg[g], B<-tb[b]) across straight rgba8 span (2x-unrolled, alpha untouched).
   (def- lut-row4-1d! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (buf !u8-vec) (pi i64) (pend i64)) -> !u8-vec
@@ -741,49 +774,47 @@
       ((fx= dep 5) (u8-vec-ref tab (fxor r (fxshl b 8))))
       (t (u8-vec-ref tab (fxor g (fxshl b 8))))))
 
-  ;; Applies arbitrary <=2D channel tables across rgb8 (ch=3) or straight rgba8 (ch=4) row.
-  (def- lut-row-2d-gen! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (dr i64) (dg i64) (db i64)
-                         (buf !u8-vec) (pi i64) (pend i64) (ch i64)) -> !u8-vec
-    (cond
-      ((fx>= pi pend) buf)
-      ((fx= ch 4)
-       (let* ((px (u8-vec-u32-at buf pi))
-              (r (fxand px 255))
-              (g (fxand (fxshr px 8) 255))
-              (b (fxand (fxshr px 16) 255))
-              (nr (tab-eval-ch tr dr r g b))
-              (ng (tab-eval-ch tg dg r g b))
-              (nb (tab-eval-ch tb db r g b))
-              (out (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
-              ((b1 !u8-vec) (u8-vec-set-u32 buf pi out)))
-         (lut-row-2d-gen! tr tg tb dr dg db b1 (fx+ pi 4) pend ch)))
-      (t
-       (let* ((rg (u8-vec-u16-at buf pi))
-              (r (fxand rg 255))
-              (g (fxshr rg 8))
-              (b (u8-vec-ref buf (fx+ pi 2)))
-              (nr (tab-eval-ch tr dr r g b))
-              (ng (tab-eval-ch tg dg r g b))
-              (nb (tab-eval-ch tb db r g b))
-              ((b0 !u8-vec) (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))))
-              ((b1 !u8-vec) (u8-vec-set b0 (fx+ pi 2) nb)))
-         (lut-row-2d-gen! tr tg tb dr dg db b1 (fx+ pi 3) pend ch)))))
-
-  ;; Applies <=2D channel tables across h rows starting at off with row stride.
-  (def- lut-rows-2d! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (dr i64) (dg i64) (db i64)
-                      (buf !u8-vec) (off i64) (stride i64) (y i64) (h i64) (w i64) (ch i64)) -> !u8-vec
-    (if (fx>= y h)
+  ;; Applies arbitrary <=2D channel tables across rgb8 (ch=3) or straight rgba8 (ch=4) row (8 packed params).
+  (def- lut-row-2d-gen! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (dm i64)
+                        (buf !u8-vec) (pi i64) (pend i64) (ch i64)) -> !u8-vec
+    (if (fx>= pi pend)
       buf
-      (let* ((roff (mg/plane-row-offset off stride y))
-             (pend (fx+ roff (fx* w ch)))
+      (let* ((ch4? (fx= ch 4))
+             (px (if ch4? (u8-vec-u32-at buf pi) (u8-vec-u16-at buf pi)))
+             (r (fxand px 255))
+             (g (fxand (fxshr px 8) 255))
+             (b (if ch4? (fxand (fxshr px 16) 255) (u8-vec-ref buf (fx+ pi 2))))
+             (nr (tab-eval-ch tr (fxand dm 7) r g b))
+             (ng (tab-eval-ch tg (fxand (fxshr dm 3) 7) r g b))
+             (nb (tab-eval-ch tb (fxand (fxshr dm 6) 7) r g b))
              ((b1 !u8-vec)
-              (cond
-                ((and (fx= ch 4) (fx= dr 3) (fx= dg 6) (fx= db 4))
-                 (lut-row4-rg-gb-b! tr tg tb buf roff pend))
-                ((and (fx= ch 4) (or (fx= dr 0) (fx= dr 1)) (or (fx= dg 0) (fx= dg 2)) (or (fx= db 0) (fx= db 4)))
-                 (lut-row4-1d! tr tg tb buf roff pend))
-                (t (lut-row-2d-gen! tr tg tb dr dg db buf roff pend ch)))))
-        (lut-rows-2d! tr tg tb dr dg db b1 off stride (fx+ y 1) h w ch))))
+              (if ch4?
+                (u8-vec-set-u32 buf pi (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxand px -16777216)))))
+                (u8-vec-set (u8-vec-set-u16 buf pi (fxor nr (fxshl ng 8))) (fx+ pi 2) nb))))
+        (lut-row-2d-gen! tr tg tb dm b1 (fx+ pi ch) pend ch))))
+
+  ;; Applies <=2D channel tables across h rows starting at off (p-dwhc = dm(0..8) | (ch<<9) | ((w-1)<<12) | ((h-1)<<32)).
+  (def- lut-rows-2d! ((tr u8-vec) (tg u8-vec) (tb u8-vec)
+                      (buf !u8-vec) (off i64) (stride i64) (y i64) (p-dwhc i64)) -> !u8-vec
+    (let ((h (fx+ (fxshr p-dwhc 32) 1)))
+      (if (fx>= y h)
+        buf
+        (let* ((dm (fxand p-dwhc 511))
+               (dr (fxand dm 7))
+               (dg (fxand (fxshr dm 3) 7))
+               (db (fxand (fxshr dm 6) 7))
+               (ch (fxand (fxshr p-dwhc 9) 7))
+               (w (fx+ (fxand (fxshr p-dwhc 12) 1048575) 1))
+               (roff (mg/plane-row-offset off stride y))
+               (pend (fx+ roff (fx* w ch)))
+               ((b1 !u8-vec)
+                (cond
+                  ((and (fx= ch 4) (fx= dr 3) (fx= dg 6) (fx= db 4))
+                   (lut-row4-rg-gb-b! tr tg tb buf roff pend))
+                  ((and (fx= ch 4) (or (fx= dr 0) (fx= dr 1)) (or (fx= dg 0) (fx= dg 2)) (or (fx= db 0) (fx= db 4)))
+                   (lut-row4-1d! tr tg tb buf roff pend))
+                  (t (lut-row-2d-gen! tr tg tb dm buf roff pend ch)))))
+          (lut-rows-2d! tr tg tb b1 off stride (fx+ y 1) p-dwhc)))))
 
   ;; Verifies that atab matches the canonical 768-entry pre-scaled 3-axis table for grid size n.
   (def- axis3-tab-valid-go? ((atab i32-vec) (n i64) (n2 i64) (v i64)) -> bool
@@ -811,56 +842,41 @@
            (fx= (i32-vec-ref atab 767) (fxor (fxshl (fx* nm2 n2) 9) 256))
            (axis3-tab-valid-go? atab n n2 0))))
 
+  ;; Returns true iff (off, stride, w, h, ch) fits inside borrowed buffer buf for rgb8 (3) or rgba8 (4).
+  (def- lut-buf-ok? ((buf &u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> bool
+    (and (or (fx= ch 3) (fx= ch 4))
+         (fx>= w 1) (fx<= w 1048576) (fx>= h 1) (fx<= h 1048576)
+         (mf/buf-in-bounds? buf off h stride (fx* w ch))))
+
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place using a prebuilt 768-entry axis table.
   (def lut-apply-buf-with-axis! ((lut Lut3D) (atab i32-vec) (buf !u8-vec) (off i64) (stride i64)
                                  (w i64) (h i64) (ch i64)) -> !u8-vec
-    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
-            (fx< w 1) (fx> w 1048576) (fx< h 1) (fx> h 1048576)
-            (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
+    (if (not (lut-buf-ok? buf off stride w h ch))
       buf
-      (let* ((dm (lut3d-dep-mask lut))
-             (dr (fxand dm 7))
-             (dg (fxand (fxshr dm 3) 7))
-             (db (fxand (fxshr dm 6) 7)))
-        (if (and (fx< dr 7) (fx< dg 7) (fx< db 7))
-          (lut-rows-2d! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) dr dg db buf off stride 0 h w ch)
-          (let* ((n (lut3d-size lut))
-                 (n2 (fx* n n))
-                 (d3 (fx+ 1 (fx+ n n2)))
-                 (tab3 (if (axis3-tab-valid? atab n) atab (lut-build-axis3-tab n))))
-            (lut-rows! (lut3d-packed lut) tab3 n n2 d3 buf off stride 0 h w ch))))))
+      (let ((plan (if (lut-can-compose-1d? lut)
+                    (make-LutPlan lut (i32-vec-make 0 0))
+                    (let ((n (lut3d-size lut)))
+                      (make-LutPlan lut (if (axis3-tab-valid? atab n) atab (lut-build-axis3-tab n)))))))
+        (lut-apply-plan-raw! plan buf off stride w h ch))))
 
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut (totality-guarded, wrap-safe).
   (def lut-apply-buf! ((lut Lut3D) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
-    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
-            (fx< w 1) (fx> w 1048576) (fx< h 1) (fx> h 1048576)
-            (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
+    (if (not (lut-buf-ok? buf off stride w h ch))
       buf
-      (let* ((dm (lut3d-dep-mask lut))
-             (dr (fxand dm 7))
-             (dg (fxand (fxshr dm 3) 7))
-             (db (fxand (fxshr dm 6) 7)))
-        (if (and (fx< dr 7) (fx< dg 7) (fx< db 7))
-          (lut-rows-2d! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) dr dg db buf off stride 0 h w ch)
-          (let* ((n (lut3d-size lut))
-                 (n2 (fx* n n))
-                 (d3 (fx+ 1 (fx+ n n2))))
-            (lut-rows! (lut3d-packed lut) (lut-build-axis3-tab n) n n2 d3 buf off stride 0 h w ch))))))
+      (lut-apply-plan-raw! (lut-plan lut) buf off stride w h ch)))
 
   ;; Applies a 3D LUT to a straight-alpha rgba8 or rgb8 Frame under FrameLimits and PipelineLimits.
   (def lut-apply-frame ((src mf/Frame) (lut Lut3D) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
     (let ((fmt (mf/frame-format src)))
       (if (and (not (eq fmt 'rgba8)) (not (eq fmt 'rgb8)))
-        (res/Err "media: LUT requires straight rgba8 or rgb8")
+        (err-lframe "media: LUT requires straight rgba8 or rgb8")
         (let* ((w (mf/frame-width src))
                (h (mf/frame-height src))
                (ch (mf/format-packed-channels fmt))
-               (nbytes (mg/check-dims-bytes w h ch 8
-                         (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                         (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
+               (nbytes (mf/frame-check-dims w h ch 8 flim)))
           (cond
-            ((fx< nbytes 0) (res/Err "media: LUT output exceeds frame limits"))
-            ((fx> nbytes 268435456) (res/Err "media: LUT output exceeds 256 MiB single-vector limit"))
+            ((fx< nbytes 0) (err-lframe "media: LUT output exceeds frame limits"))
+            ((fx> nbytes 268435456) (err-lframe "media: LUT output exceeds 256 MiB single-vector limit"))
             (t
              (let* ((lut-bytes (lut-working-bytes lut))
                     (wb (mf/sat-bytes-add lut-bytes
@@ -868,9 +884,9 @@
                     (wk (mf/sat-work-add 272 (mf/sat-work-mul 32 (mf/sat-work-mul w h)))))
                (cond
                  ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
-                  (res/Err "media: LUT working bytes exceed limit"))
+                  (err-lframe "media: LUT working bytes exceed limit"))
                  ((fx> wk (mf/pipelinelimits-max-work plim))
-                  (res/Err "media: LUT work exceeds limit"))
+                  (err-lframe "media: LUT work exceeds limit"))
                  (t
                   (let* ((p0 (mf/frame-plane src 0))
                          (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
@@ -931,42 +947,49 @@
           (lut-vig-row4! tr tg tb gtab max-r2 b1 (fx+ pl 4) pl-end (fx- pr 4)
                          (fx+ num dnum) (fx+ dnum 2048) nr2 nlo ngv)))))
 
-  ;; Runs single-pass fused (RG, GB, B) LUT + Vignette across band rows [y0, y0 + rows) of straight rgba8.
+  ;; Runs single-pass fused (RG, GB, B) LUT + Vignette across band rows [y0, y0 + rows) (11 params).
+  ;; p-whr = (w-1) | ((full-h-1)<<20) | (r2-vig<<40); p-yrr = y0 | (r<<20) | ((rows-1)<<40), r <= last < 2^20.
   (def- lut-vig-rows! ((tr u8-vec) (tg u8-vec) (tb u8-vec) (gtab i32-vec)
-                       (max-r2 i64) (half-r2 i64) (dx0 i64) (dnum0 i64) (vig-lim i64) (r2-vig i64)
-                       (buf !u8-vec) (off i64) (stride i64) (w i64) (full-h i64)
-                       (y0 i64) (r i64) (rows i64)) -> !u8-vec
-    (if (fx>= r rows)
-      buf
-      (let* ((roff (mg/plane-row-offset off stride r))
-             (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
-             (dy2-sq (fx* dy2 dy2))
-             (half-w (fxshr w 1))
-             (xi (mfilt/vig-row-xi w dy2-sq vig-lim r2-vig))
-             ((b1 !u8-vec)
-              (if (fx<= xi 0)
-                buf
-                (let* ((num0 (fx+ (fxshl (fx+ (fx* dx0 dx0) dy2-sq) 8) half-r2))
-                       (r0-raw (fx/ num0 max-r2))
-                       (r0 (if (fx> r0-raw 256) 256 r0-raw))
-                       (gv0 (i32-vec-ref gtab r0)))
-                  (lut-vig-row4! tr tg tb gtab max-r2 buf roff (fx+ roff (fxshl xi 2))
-                                 (fx+ roff (fxshl (fx- w 1) 2)) num0 dnum0 r0 (fx* r0 max-r2) gv0))))
-             ((b2 !u8-vec)
-              (cond
-                ((fx< xi half-w)
-                 (lut-row4-rg-gb-b! tr tg tb b1 (fx+ roff (fxshl xi 2)) (fx+ roff (fxshl (fx- w xi) 2))))
-                ((fx= (fxand w 1) 1)
-                 (let* ((pm (fx+ roff (fxshl half-w 2)))
-                        (rm-raw (fx/ (fx+ (fxshl dy2-sq 8) half-r2) max-r2))
-                        (rm (if (fx> rm-raw 256) 256 rm-raw))
-                        (gvm (i32-vec-ref gtab rm)))
-                   (if (fx= gvm 256)
-                     (lut-row4-rg-gb-b! tr tg tb b1 pm (fx+ pm 4))
-                     (u8-vec-set-u32 b1 pm (lut-vig-px tr tg tb (u8-vec-u32-at b1 pm) gvm)))))
-                (t b1))))
-        (lut-vig-rows! tr tg tb gtab max-r2 half-r2 dx0 dnum0 vig-lim r2-vig
-                       b2 off stride w full-h y0 (fx+ r 1) rows))))
+                       (max-r2 i64) (vig-lim i64) (buf !u8-vec) (off i64) (stride i64)
+                       (p-whr i64) (p-yrr i64)) -> !u8-vec
+    (let* ((r (fxand (fxshr p-yrr 20) 1048575))
+           (last (fxshr p-yrr 40))
+           (w (fx+ (fxand p-whr 1048575) 1))
+           (full-h (fx+ (fxand (fxshr p-whr 20) 1048575) 1))
+           (r2-vig (fxshr p-whr 40))
+           (y0 (fxand p-yrr 1048575))
+           (half-r2 (fxshr max-r2 1))
+           (dx0 (fx- 1 w))
+           (roff (mg/plane-row-offset off stride r))
+           (dy2 (fx- (fx+ (fxshl (fx+ y0 r) 1) 1) full-h))
+           (dy2-sq (fx* dy2 dy2))
+           (half-w (fxshr w 1))
+           (xi (mfilt/vig-row-xi w dy2-sq vig-lim r2-vig))
+           ((b1 !u8-vec)
+            (if (fx<= xi 0)
+              buf
+              (let* ((num0 (fx+ (fxshl (fx+ (fx* dx0 dx0) dy2-sq) 8) half-r2))
+                     (r0-raw (fx/ num0 max-r2))
+                     (r0 (if (fx> r0-raw 256) 256 r0-raw))
+                     (gv0 (i32-vec-ref gtab r0)))
+                (lut-vig-row4! tr tg tb gtab max-r2 buf roff (fx+ roff (fxshl xi 2))
+                               (fx+ roff (fxshl (fx- w 1) 2)) num0 (fxshl (fx+ dx0 1) 10) r0 (fx* r0 max-r2) gv0))))
+           ((b2 !u8-vec)
+            (cond
+              ((fx< xi half-w)
+               (lut-row4-rg-gb-b! tr tg tb b1 (fx+ roff (fxshl xi 2)) (fx+ roff (fxshl (fx- w xi) 2))))
+              ((fx= (fxand w 1) 1)
+               (let* ((pm (fx+ roff (fxshl half-w 2)))
+                      (rm-raw (fx/ (fx+ (fxshl dy2-sq 8) half-r2) max-r2))
+                      (rm (if (fx> rm-raw 256) 256 rm-raw))
+                      (gvm (i32-vec-ref gtab rm)))
+                 (if (fx= gvm 256)
+                   (lut-row4-rg-gb-b! tr tg tb b1 pm (fx+ pm 4))
+                   (u8-vec-set-u32 b1 pm (lut-vig-px tr tg tb (u8-vec-u32-at b1 pm) gvm)))))
+              (t b1))))
+      (if (fx>= r last)
+        b2
+        (lut-vig-rows! tr tg tb gtab max-r2 vig-lim b2 off stride p-whr (fx+ p-yrr 1048576)))))
 
   ;; Applies a (RG, GB, B) LutPlan fused with a 257-entry vignette gain table in one pass over rgba8 (totality-guarded).
   (def lut-apply-plan-vig! ((plan LutPlan) (gtab i32-vec) (buf !u8-vec) (off i64) (stride i64)
@@ -974,38 +997,35 @@
     (if (or (not (lut-plan-can-fuse-vig? plan))
             (fx< w 1) (fx> w 1048576) (fx< full-h 1) (fx> full-h 1048576)
             (fx< y0 0) (fx> y0 full-h) (fx< rows 1) (fx> rows (fx- full-h y0))
-            (not (mg/plane-in-bounds? (u8-vec-len buf) off rows stride (fxshl w 2) 8589934592)))
+            (not (mf/buf-in-bounds? buf off rows stride (fxshl w 2))))
       buf
       (let ((r2-vig (mfilt/vig-gtab-r2-start gtab)))
         (cond
           ((fx< r2-vig 0) buf)
-          ((fx> r2-vig 256) (lut-apply-plan! plan buf off stride w rows 4))
+          ((fx> r2-vig 256) (lut-apply-plan-raw! plan buf off stride w rows 4))
           (t
            (let* ((lut (lutplan-lut plan))
                   (mr2-raw (fx+ (fx* (fx- w 1) (fx- w 1)) (fx* (fx- full-h 1) (fx- full-h 1))))
                   (max-r2 (if (fx< mr2-raw 1) 1 mr2-raw))
-                  (half-r2 (fxshr max-r2 1))
-                  (rhs (fx- (fx* r2-vig max-r2) half-r2))
+                  (rhs (fx- (fx* r2-vig max-r2) (fxshr max-r2 1)))
                   (vig-lim (if (fx<= rhs 0) 0 (fxshr (fx+ rhs 255) 8)))
-                  (dx0 (fx- 1 w)))
+                  (p-whr (fxor (fx- w 1) (fxor (fxshl (fx- full-h 1) 20) (fxshl r2-vig 40))))
+                  (p-yrr (fxor y0 (fxshl (fx- rows 1) 40))))
              (lut-vig-rows! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) gtab
-                            max-r2 half-r2 dx0 (fxshl (fx+ dx0 1) 10) vig-lim r2-vig
-                            buf off stride w full-h y0 0 rows)))))))
+                            max-r2 vig-lim buf off stride p-whr p-yrr)))))))
+
+  ;; Applies a LutPlan to a pre-validated rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place.
+  (def- lut-apply-plan-raw! ((plan LutPlan) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
+    (let* ((lut (lutplan-lut plan))
+           (dm (lut3d-dep-mask lut)))
+      (if (lut-can-compose-1d? lut)
+        (lut-rows-2d! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) buf off stride 0
+                      (fxor dm (fxor (fxshl ch 9) (fxor (fxshl (fx- w 1) 12) (fxshl (fx- h 1) 32)))))
+        (lut-rows! (lut3d-packed lut) (lutplan-axis3 plan) buf off stride 0
+                   (fxor (lut3d-size lut) (fxor (fxshl ch 7) (fxor (fxshl (fx- w 1) 10) (fxshl (fx- h 1) 30))))))))
 
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through a LutPlan (totality-guarded).
   (def lut-apply-plan! ((plan LutPlan) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
-    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
-            (fx< w 1) (fx> w 1048576) (fx< h 1) (fx> h 1048576)
-            (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
+    (if (not (lut-buf-ok? buf off stride w h ch))
       buf
-      (let* ((lut (lutplan-lut plan))
-             (dm (lut3d-dep-mask lut))
-             (dr (fxand dm 7))
-             (dg (fxand (fxshr dm 3) 7))
-             (db (fxand (fxshr dm 6) 7)))
-        (if (and (fx< dr 7) (fx< dg 7) (fx< db 7))
-          (lut-rows-2d! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) dr dg db buf off stride 0 h w ch)
-          (let* ((n (lut3d-size lut))
-                 (n2 (fx* n n))
-                 (d3 (fx+ 1 (fx+ n n2))))
-            (lut-rows! (lut3d-packed lut) (lutplan-axis3 plan) n n2 d3 buf off stride 0 h w ch)))))))
+      (lut-apply-plan-raw! plan buf off stride w h ch))))

@@ -35,17 +35,16 @@
                (hev (cond ((fx>= lvl 40) 2) ((fx>= lvl 15) 1) (t 0))))
           (fxor (fxshl lvl 16) (fxor (fxshl il 8) hev))))))
 
-  ;; Inline RFC 6386 simple-filter pixel pair: evaluates to (new_p0 | (new_q0 << 8)) or -1 when unchanged.
-  (defmacro simple-px-inl (p1 p0 q0 q1 thresh2)
-    `(let* ((p1# ,p1) (p0# ,p0) (q0# ,q0) (q1# ,q1))
-       (if (fx<= (fx+ (fxshl (iabs-inl (fx- p0# q0#)) 2) (iabs-inl (fx- p1# q1#))) ,thresh2)
-         (let* ((fw# (s8-inl (fx+ (fx* 3 (fx- q0# p0#)) (s8-inl (fx- p1# q1#)))))
-                (a1# (fxshr (s8-inl (fx+ fw# 4)) 3))
-                (a2# (fxshr (s8-inl (fx+ fw# 3)) 3)))
-           (if (fx= (fxor a1# a2#) 0)
-             -1
-             (fxor (u8-inl (fx+ p0# a2#)) (fxshl (u8-inl (fx- q0# a1#)) 8))))
-         -1)))
+  ;; RFC 6386 simple-filter pixel pair shared by V and H loops: returns new_p0|(new_q0<<8) or -1.
+  (def- simple-px ((p1 i64) (p0 i64) (q0 i64) (q1 i64) (thresh2 i64)) -> i64
+    (if (fx<= (fx+ (fxshl (iabs-inl (fx- p0 q0)) 2) (iabs-inl (fx- p1 q1))) thresh2)
+      (let* ((fw (s8-inl (fx+ (fx* 3 (fx- q0 p0)) (s8-inl (fx- p1 q1)))))
+             (a1 (fxshr (s8-inl (fx+ fw 4)) 3))
+             (a2 (fxshr (s8-inl (fx+ fw 3)) 3)))
+        (if (fx= (fxor a1 a2) 0)
+          -1
+          (fxor (u8-inl (fx+ p0 a2)) (fxshl (u8-inl (fx- q0 a1)) 8))))
+      -1))
 
   ;; Simple vertical edge filter (step = 1) using u32 load, flat-span fast-skip, and u16 store.
   (def- simple-v-loop! ((pl !u8-vec) (p i64) (st i64) (cnt i64) (thresh2 i64)) -> !u8-vec
@@ -55,8 +54,8 @@
              ((pl1 !u8-vec)
               (if (fx= (fxand (fxxor w (fxshr w 8)) 16777215) 0)
                 pl
-                (let ((r (simple-px-inl (fxand w 255) (fxand (fxshr w 8) 255)
-                                        (fxand (fxshr w 16) 255) (fxshr w 24) thresh2)))
+                (let ((r (simple-px (fxand w 255) (fxand (fxshr w 8) 255)
+                                    (fxand (fxshr w 16) 255) (fxshr w 24) thresh2)))
                   (if (fx< r 0) pl (u8-vec-set-u16 pl (fx- p 1) r))))))
         (simple-v-loop! pl1 (fx+ p st) st (fx- cnt 1) thresh2))))
 
@@ -72,7 +71,7 @@
              ((pl1 !u8-vec)
               (if (and (fx= p0 q0) (fx= p1 q1))
                 pl
-                (let ((r (simple-px-inl p1 p0 q0 q1 thresh2)))
+                (let ((r (simple-px p1 p0 q0 q1 thresh2)))
                   (if (fx< r 0)
                     pl
                     (u8-vec-set (u8-vec-set pl pm1 (fxand r 255)) p (fxshr r 8)))))))
@@ -82,37 +81,36 @@
   ;; Per-macroblock and full-frame Y / UV loop filter drivers
   ;; ---------------------------------------------------------------------------
 
+  ;; Filters 3 inner edges at off+step, off+2*step, off+3*step (mode: 0=simple-V, 1=simple-H, 2=R5-H, 3=R5-V).
+  (def- filter-inner3! ((y !u8-vec) (off i64) (step i64) (st i64) (mode i64) (param i64) (k i64)) -> !u8-vec
+    (if (fx>= k 4)
+      y
+      (let* ((o (fx+ off (fx* k step)))
+             ((y1 !u8-vec)
+              (cond
+                ((fx= mode 0) (simple-v-loop! y o st 16 param))
+                ((fx= mode 1) (simple-h-loop! y o st (fxshl st 1) 16 param))
+                (t (u8-vec-vp8-lpf mode y o st 16 param)))))
+        (filter-inner3! y1 off step st mode param (fx+ k 1)))))
+
   ;; Filters one luma 16x16 macroblock in RFC 6386 Section 15.4 order (V-MB, V-inner, H-MB, H-inner).
   (def- filter-mb-y! ((y !u8-vec) (off i64) (st i64) (mb-x i64) (mb-y i64)
                       (simple? bool) (lvl i64) (il i64) (hev i64) (skip-in? bool)) -> !u8-vec
     (let* ((blim (fx+ (fxshl lvl 1) il))
            (mblim2 (fx+ (fxshl (fx+ blim 4) 1) 1))
            (blim2 (fx+ (fxshl blim 1) 1))
-           (s2 (fxshl st 1))
            (s4 (fxshl st 2)))
       (if simple?
         (let* (((y1 !u8-vec) (if (fx> mb-x 0) (simple-v-loop! y off st 16 mblim2) y))
-               ((y2 !u8-vec) (if skip-in? y1
-                               (let* (((a !u8-vec) (simple-v-loop! y1 (fx+ off 4) st 16 blim2))
-                                      ((b !u8-vec) (simple-v-loop! a (fx+ off 8) st 16 blim2)))
-                                 (simple-v-loop! b (fx+ off 12) st 16 blim2))))
-               ((y3 !u8-vec) (if (fx> mb-y 0) (simple-h-loop! y2 off st s2 16 mblim2) y2)))
-          (if skip-in? y3
-            (let* (((a !u8-vec) (simple-h-loop! y3 (fx+ off s4) st s2 16 blim2))
-                   ((b !u8-vec) (simple-h-loop! a (fx+ off (fxshl s4 1)) st s2 16 blim2)))
-              (simple-h-loop! b (fx+ off (fx* 3 s4)) st s2 16 blim2))))
+               ((y2 !u8-vec) (if skip-in? y1 (filter-inner3! y1 off 4 st 0 blim2 1)))
+               ((y3 !u8-vec) (if (fx> mb-y 0) (simple-h-loop! y2 off st (fxshl st 1) 16 mblim2) y2)))
+          (if skip-in? y3 (filter-inner3! y3 off s4 st 1 blim2 1)))
         (let* ((mb-blh (fxor (fxshl (fx+ blim 4) 16) (fxor (fxshl il 8) hev)))
                (in-blh (fxor (fxshl blim 16) (fxor (fxshl il 8) hev)))
                ((y1 !u8-vec) (if (fx> mb-x 0) (u8-vec-vp8-lpf 1 y off st 16 mb-blh) y))
-               ((y2 !u8-vec) (if skip-in? y1
-                               (let* (((a !u8-vec) (u8-vec-vp8-lpf 3 y1 (fx+ off 4) st 16 in-blh))
-                                      ((b !u8-vec) (u8-vec-vp8-lpf 3 a (fx+ off 8) st 16 in-blh)))
-                                 (u8-vec-vp8-lpf 3 b (fx+ off 12) st 16 in-blh))))
+               ((y2 !u8-vec) (if skip-in? y1 (filter-inner3! y1 off 4 st 3 in-blh 1)))
                ((y3 !u8-vec) (if (fx> mb-y 0) (u8-vec-vp8-lpf 0 y2 off st 16 mb-blh) y2)))
-          (if skip-in? y3
-            (let* (((a !u8-vec) (u8-vec-vp8-lpf 2 y3 (fx+ off s4) st 16 in-blh))
-                   ((b !u8-vec) (u8-vec-vp8-lpf 2 a (fx+ off (fxshl s4 1)) st 16 in-blh)))
-              (u8-vec-vp8-lpf 2 b (fx+ off (fx* 3 s4)) st 16 in-blh)))))))
+          (if skip-in? y3 (filter-inner3! y3 off s4 st 2 in-blh 1))))))
 
   ;; Filters one chroma 8x8 macroblock (normal filter only) in RFC 6386 Section 15.4 order via R5 SIMD leaf.
   (def- filter-mb-uv! ((c !u8-vec) (off i64) (st i64) (mb-x i64) (mb-y i64)
