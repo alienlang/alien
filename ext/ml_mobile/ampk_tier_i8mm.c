@@ -445,48 +445,46 @@ static void i8mm_pack_a8_256_8t(const uint8_t *const a_ptrs[8], size_t ao, int16
     }
 }
 
-/* Inline streaming 32-byte (2x16B) 4-row x 8-token packed-A smmla + scale-MLA (32 smmla, 4 uzp/mla pairs). */
-#define I8MM_4X8_PK32_MLA(W0A_, W1A_, W2A_, W3A_, W0B_, W1B_, W2B_, W3B_, AP0_, AP1_, VSC_) do { \
-    int8x16_t w01a_, w01b_, w23a_, w23b_, w01c_, w01d_, w23c_, w23d_, a0_, a1_; \
-    int32x4_t m01_, m23_; \
+/* Inline streaming 32-byte (2x16B) 4-row x 8-token packed-A smmla + scale-MLA (32 smmla, 4 uzp/mla pairs;
+ * halves qs loads & zips; 0 Q-spills on Apple/A76/X3 tuning, 12-14 spill/reload ops under -mcpu=generic). */
+#define I8MM_4X8_ZPK32_MLA(Z01A_, Z01B_, Z23A_, Z23B_, Z01C_, Z01D_, Z23C_, Z23D_, OP_, AP0_, AP1_, VSC_) do { \
+    int8x16_t w01a_ = OP_(Z01A_), w01b_ = OP_(Z01B_), w23a_ = OP_(Z23A_), w23b_ = OP_(Z23B_), a0_, a1_; \
     const int8_t *p0_ = (AP0_), *p1_ = (AP1_); \
     int32x4_t vsc_ = (VSC_); \
-    i8mm_zip_2x8((W0A_), (W1A_), &w01a_, &w01b_); \
-    i8mm_zip_2x8((W2A_), (W3A_), &w23a_, &w23b_); \
-    i8mm_zip_2x8((W0B_), (W1B_), &w01c_, &w01d_); \
-    i8mm_zip_2x8((W2B_), (W3B_), &w23c_, &w23d_); \
+    int32x4_t m01_0_, m23_0_, m01_1_, m23_1_, m01_2_, m23_2_, m01_3_, m23_3_; \
     a0_ = vld1q_s8(p0_ + 0u);  a1_ = vld1q_s8(p0_ + 16u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
-    a0_ = vld1q_s8(p1_ + 0u);  a1_ = vld1q_s8(p1_ + 16u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(m01_, w01c_, a0_), w01d_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(m23_, w23c_, a0_), w23d_, a1_); \
-    vss0 = vmlaq_s32(vss0, vuzp1q_s32(m01_, m23_), vsc_); \
-    vss1 = vmlaq_s32(vss1, vuzp2q_s32(m01_, m23_), vsc_); \
+    m01_0_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
+    m23_0_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
     a0_ = vld1q_s8(p0_ + 32u); a1_ = vld1q_s8(p0_ + 48u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
-    a0_ = vld1q_s8(p1_ + 32u); a1_ = vld1q_s8(p1_ + 48u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(m01_, w01c_, a0_), w01d_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(m23_, w23c_, a0_), w23d_, a1_); \
-    vss2 = vmlaq_s32(vss2, vuzp1q_s32(m01_, m23_), vsc_); \
-    vss3 = vmlaq_s32(vss3, vuzp2q_s32(m01_, m23_), vsc_); \
+    m01_1_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
+    m23_1_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
     a0_ = vld1q_s8(p0_ + 64u); a1_ = vld1q_s8(p0_ + 80u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
-    a0_ = vld1q_s8(p1_ + 64u); a1_ = vld1q_s8(p1_ + 80u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(m01_, w01c_, a0_), w01d_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(m23_, w23c_, a0_), w23d_, a1_); \
-    vss4 = vmlaq_s32(vss4, vuzp1q_s32(m01_, m23_), vsc_); \
-    vss5 = vmlaq_s32(vss5, vuzp2q_s32(m01_, m23_), vsc_); \
+    m01_2_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
+    m23_2_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
     a0_ = vld1q_s8(p0_ + 96u); a1_ = vld1q_s8(p0_ + 112u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
+    m01_3_ = vmmlaq_s32(vmmlaq_s32(z, w01a_, a0_), w01b_, a1_); \
+    m23_3_ = vmmlaq_s32(vmmlaq_s32(z, w23a_, a0_), w23b_, a1_); \
+    w01a_ = OP_(Z01C_); w01b_ = OP_(Z01D_); w23a_ = OP_(Z23C_); w23b_ = OP_(Z23D_); \
+    a0_ = vld1q_s8(p1_ + 0u);  a1_ = vld1q_s8(p1_ + 16u); \
+    m01_0_ = vmmlaq_s32(vmmlaq_s32(m01_0_, w01a_, a0_), w01b_, a1_); \
+    m23_0_ = vmmlaq_s32(vmmlaq_s32(m23_0_, w23a_, a0_), w23b_, a1_); \
+    vss0 = vmlaq_s32(vss0, vuzp1q_s32(m01_0_, m23_0_), vsc_); \
+    vss1 = vmlaq_s32(vss1, vuzp2q_s32(m01_0_, m23_0_), vsc_); \
+    a0_ = vld1q_s8(p1_ + 32u); a1_ = vld1q_s8(p1_ + 48u); \
+    m01_1_ = vmmlaq_s32(vmmlaq_s32(m01_1_, w01a_, a0_), w01b_, a1_); \
+    m23_1_ = vmmlaq_s32(vmmlaq_s32(m23_1_, w23a_, a0_), w23b_, a1_); \
+    vss2 = vmlaq_s32(vss2, vuzp1q_s32(m01_1_, m23_1_), vsc_); \
+    vss3 = vmlaq_s32(vss3, vuzp2q_s32(m01_1_, m23_1_), vsc_); \
+    a0_ = vld1q_s8(p1_ + 64u); a1_ = vld1q_s8(p1_ + 80u); \
+    m01_2_ = vmmlaq_s32(vmmlaq_s32(m01_2_, w01a_, a0_), w01b_, a1_); \
+    m23_2_ = vmmlaq_s32(vmmlaq_s32(m23_2_, w23a_, a0_), w23b_, a1_); \
+    vss4 = vmlaq_s32(vss4, vuzp1q_s32(m01_2_, m23_2_), vsc_); \
+    vss5 = vmlaq_s32(vss5, vuzp2q_s32(m01_2_, m23_2_), vsc_); \
     a0_ = vld1q_s8(p1_ + 96u); a1_ = vld1q_s8(p1_ + 112u); \
-    m01_ = vmmlaq_s32(vmmlaq_s32(m01_, w01c_, a0_), w01d_, a1_); \
-    m23_ = vmmlaq_s32(vmmlaq_s32(m23_, w23c_, a0_), w23d_, a1_); \
-    vss6 = vmlaq_s32(vss6, vuzp1q_s32(m01_, m23_), vsc_); \
-    vss7 = vmlaq_s32(vss7, vuzp2q_s32(m01_, m23_), vsc_); \
+    m01_3_ = vmmlaq_s32(vmmlaq_s32(m01_3_, w01a_, a0_), w01b_, a1_); \
+    m23_3_ = vmmlaq_s32(vmmlaq_s32(m23_3_, w23a_, a0_), w23b_, a1_); \
+    vss6 = vmlaq_s32(vss6, vuzp1q_s32(m01_3_, m23_3_), vsc_); \
+    vss7 = vmlaq_s32(vss7, vuzp2q_s32(m01_3_, m23_3_), vsc_); \
 } while (0)
 
 #define I8MM_4X8_PK_MLA_SUB(W0_, W1_, W2_, W3_, AP_, VSC_, B32_) do { \
@@ -608,37 +606,37 @@ static void i8mm_dot_q4_k_4r_core(const uint8_t *hdr, size_t h_stride, size_t h_
             uint8x16_t sc_23 = vreinterpretq_u8_u16(vcombine_u16(
                 vzip1_u16(vreinterpret_u16_u8(z01b), vreinterpret_u16_u8(z23b)),
                 vzip2_u16(vreinterpret_u16_u8(z01b), vreinterpret_u16_u8(z23b))));
+            uint8_t sc_t[32];
+            vst1q_u8(sc_t, sc_01);
+            vst1q_u8(sc_t + 16u, sc_23);
             int32x4_t vss0 = z, vss1 = z, vss2 = z, vss3 = z, vss4 = z, vss5 = z, vss6 = z, vss7 = z;
+#define I8MM_LO4(V_) vreinterpretq_s8_u8(vandq_u8(vreinterpretq_u8_s8(V_), low_mask))
+#define I8MM_HI4(V_) vreinterpretq_s8_u8(vshrq_n_u8(vreinterpretq_u8_s8(V_), 4))
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
-            for (unsigned sb = 0u; sb < 8u; sb++) {
-                unsigned qo = (sb >> 1) * 32u, sl = sb * 2u;
-                int32x4_t vsc = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vget_low_u8(sc_01)))));
-                sc_01 = vextq_u8(sc_01, sc_23, 4);
-                sc_23 = vextq_u8(sc_23, sc_23, 4);
-                int8x16_t w0a, w1a, w2a, w3a, w0b, w1b, w2b, w3b;
-                if ((sb & 1u) == 0u) {
-                    w0a = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q0 + qo),       low_mask));
-                    w1a = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q1 + qo),       low_mask));
-                    w2a = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q2 + qo),       low_mask));
-                    w3a = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q3 + qo),       low_mask));
-                    w0b = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q0 + qo + 16u), low_mask));
-                    w1b = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q1 + qo + 16u), low_mask));
-                    w2b = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q2 + qo + 16u), low_mask));
-                    w3b = vreinterpretq_s8_u8(vandq_u8(vld1q_u8(q3 + qo + 16u), low_mask));
-                } else {
-                    w0a = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q0 + qo),       4));
-                    w1a = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q1 + qo),       4));
-                    w2a = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q2 + qo),       4));
-                    w3a = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q3 + qo),       4));
-                    w0b = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q0 + qo + 16u), 4));
-                    w1b = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q1 + qo + 16u), 4));
-                    w2b = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q2 + qo + 16u), 4));
-                    w3b = vreinterpretq_s8_u8(vshrq_n_u8(vld1q_u8(q3 + qo + 16u), 4));
-                }
-                I8MM_4X8_PK32_MLA(w0a, w1a, w2a, w3a, w0b, w1b, w2b, w3b, ap[sl], ap[sl + 1u], vsc);
+            for (unsigned p = 0u; p < 4u; p++) {
+                unsigned qo = p * 32u, sl = p * 4u;
+                int8x16_t z01a, z01b, z23a, z23b, z01c, z01d, z23c, z23d;
+                i8mm_zip_2x8(vreinterpretq_s8_u8(vld1q_u8(q0 + qo)),
+                             vreinterpretq_s8_u8(vld1q_u8(q1 + qo)), &z01a, &z01b);
+                i8mm_zip_2x8(vreinterpretq_s8_u8(vld1q_u8(q2 + qo)),
+                             vreinterpretq_s8_u8(vld1q_u8(q3 + qo)), &z23a, &z23b);
+                i8mm_zip_2x8(vreinterpretq_s8_u8(vld1q_u8(q0 + qo + 16u)),
+                             vreinterpretq_s8_u8(vld1q_u8(q1 + qo + 16u)), &z01c, &z01d);
+                i8mm_zip_2x8(vreinterpretq_s8_u8(vld1q_u8(q2 + qo + 16u)),
+                             vreinterpretq_s8_u8(vld1q_u8(q3 + qo + 16u)), &z23c, &z23d);
+                uint8x8_t sc0_u8 = vreinterpret_u8_u32(vdup_n_u32(ampk_load_u32(sc_t + p * 8u)));
+                int32x4_t vsc0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(sc0_u8))));
+                I8MM_4X8_ZPK32_MLA(z01a, z01b, z23a, z23b, z01c, z01d, z23c, z23d,
+                                   I8MM_LO4, ap[sl], ap[sl + 1u], vsc0);
+                uint8x8_t sc1_u8 = vreinterpret_u8_u32(vdup_n_u32(ampk_load_u32(sc_t + p * 8u + 4u)));
+                int32x4_t vsc1 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(sc1_u8))));
+                I8MM_4X8_ZPK32_MLA(z01a, z01b, z23a, z23b, z01c, z01d, z23c, z23d,
+                                   I8MM_HI4, ap[sl + 2u], ap[sl + 3u], vsc1);
             }
+#undef I8MM_LO4
+#undef I8MM_HI4
             float32x4_t vdw, vdm;
             i8mm_q4k_load_dm(h0, h1, h2, h3, &vdw, &vdm);
             uint8x8_t m0 = vcreate_u8(i8mm_q4k_unpack_mn(h0 + 4u));
