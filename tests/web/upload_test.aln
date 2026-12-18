@@ -496,23 +496,78 @@
       ((res/Err e) (res/Err e))
       ((res/Ok s2) (feed-n-chunks s2 chunk (fx- k 1))))))
 
-;; 11. Forged MultipartCfg > 64 MiB cap regression: must return 413 cleanly instead of crashing in bytes-concat.
+;; Feeds two chunks into a fresh MultipartStream with boundary "bnd" and returns the second feed result.
+(def- feed-two-chunks ((cfg up/MultipartCfg) (c1 str) (c2 str)) -> (res/Result up/MultipartStream up/MultipartErr)
+  (match (up/multipart-stream-new cfg "bnd")
+    ((res/Err e) (res/Err e))
+    ((res/Ok s0)
+     (match (up/multipart-stream-feed s0 c1)
+       ((res/Err e) (res/Err e))
+       ((res/Ok s1) (up/multipart-stream-feed s1 c2))))))
+
+;; Feeds three chunks into a fresh MultipartStream with boundary "bnd" and returns the third feed result.
+(def- feed-three-chunks ((cfg up/MultipartCfg) (c1 str) (c2 str) (c3 str)) -> (res/Result up/MultipartStream up/MultipartErr)
+  (match (feed-two-chunks cfg c1 c2)
+    ((res/Err e) (res/Err e))
+    ((res/Ok s2) (up/multipart-stream-feed s2 c3))))
+
+;; 11. Forged MultipartCfg > 64 MiB cap regression: exact 64 MiB accepted, >64 MiB returns 413 cleanly with no raise.
 (def- test-forged-64m-part-cap () -> bool
   (let* ((cfg (up/make-multipartcfg 4 100000000 100000000 8192 nil))
+         (cfg64 (up/make-multipartcfg 4 65536 65536 64 nil))
          (big1m (rep-str-sb "aaaaaaaaaaaaaaaa" 65536 (strbuf-new 1048576)))
-         (r (match (up/multipart-stream-new cfg "bnd")
-              ((res/Err e) (res/Err e))
-              ((res/Ok s0)
-               (match (up/multipart-stream-feed s0 "--bnd\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n")
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok s1)
-                  (match (feed-n-chunks s1 big1m 65)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok s66) (up/multipart-stream-feed s66 "\r\n--bnd--\r\n")))))))))
-    (chk "forged-100mib-max-part-clamped-to-64mib-returns-413"
-      (match r
-        ((res/Err e) (fx= (up/multiparterr-status e) 413))
-        (_ nil)))))
+         (big64m (rep-str-sb big1m 64 (strbuf-new 67108864)))
+         (hdr43 "--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r")
+         (ok-part
+           (chk "forged-100mib-max-part-clamped-to-64mib-returns-413"
+             (match (match (up/multipart-stream-new cfg "bnd")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok s0)
+                       (match (up/multipart-stream-feed s0 "--bnd\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n")
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok s1)
+                          (match (feed-n-chunks s1 big1m 65)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok s66) (up/multipart-stream-feed s66 "\r\n--bnd--\r\n")))))))
+               ((res/Err e) (fx= (up/multiparterr-status e) 413))
+               (_ nil))))
+         (ok-hdr64
+           (chk "split-header-plus-64mib-chunk-returns-413-no-raise"
+             (match (feed-two-chunks cfg hdr43 big64m)
+               ((res/Err e) (fx= (up/multiparterr-status e) 413))
+               (_ nil))))
+         (ok-exact
+           (chk "split-header-exact-64mib-buffer-ok"
+             (match (feed-two-chunks cfg hdr43 (cat "\n" (sub big64m 0 67108820)))
+               ((res/Ok _) t)
+               (_ nil))))
+         (ok-over1
+           (chk "split-header-64mib-plus-1-returns-413-no-raise"
+             (match (feed-two-chunks cfg hdr43 (cat "\n" (sub big64m 0 67108821)))
+               ((res/Err e) (fx= (up/multiparterr-status e) 413))
+               (_ nil))))
+         (ok-1b
+           (chk "split-header-1b-stash-plus-64mib-returns-413-no-raise"
+             (match (feed-two-chunks cfg "--bnd\r\nC" big64m)
+               ((res/Err e) (fx= (up/multiparterr-status e) 413))
+               (_ nil))))
+         (ok-3feed
+           (chk "split-header-3feed-64mib-plus-1-returns-413-no-raise"
+             (match (feed-three-chunks cfg "--bnd\r\nC" "ontent-Disposition: form-data; name=\"a\"\r\n\r"
+                      (cat "\n" (sub big64m 0 67108821)))
+               ((res/Err e) (fx= (up/multiparterr-status e) 413))
+               (_ nil))))
+         (ok-hcap-ok
+           (chk "split-header-cap64-plus3-67b-ok"
+             (match (feed-two-chunks cfg64 (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 37 ""))
+               ((res/Ok _) t)
+               (_ nil))))
+         (ok-hcap-over
+           (chk "split-header-cap64-plus4-68b-413"
+             (match (feed-two-chunks cfg64 (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 38 ""))
+               ((res/Err e) (fx= (up/multiparterr-status e) 413))
+               (_ nil)))))
+    (and ok-part ok-hdr64 ok-exact ok-over1 ok-1b ok-3feed ok-hcap-ok ok-hcap-over)))
 
 ;; Feeds body in fixed-size 1-byte chunks and returns 0 on Ok or the HTTP error status on Err.
 (def- feed-byte-by-byte-status ((cfg up/MultipartCfg) (bnd str) (body str) (i i64) (st up/MultipartStream)) -> i64
