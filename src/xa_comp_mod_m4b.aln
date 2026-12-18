@@ -614,8 +614,9 @@
          (m11 (if (or cp-p (xa-air-rt-in-list-p "rt_has_avx512vl_dq" u-refs)) (fxor m10 8192) m10))
          (m12 (if (or (xa-sb-has-p "rt_b_sys_time_ns" rt-kept) (xa-air-rt-in-list-p "rt_b_sys_time_ns" u-refs))
                 (fxor m11 16384) m11))
-         (m13 (if cp-p (fxor m12 32768) m12)))
-    (if (xa-sb-has-p "rt_otel_unwind_to_depth" rt-kept) (fxor m13 65536) m13)))
+         (m13 (if cp-p (fxor m12 32768) m12))
+         (m14 (if (xa-sb-has-p "rt_otel_unwind_to_depth" rt-kept) (fxor m13 65536) m13)))
+    (if (xa-air-rt-in-list-p "rt_has_bmi2" u-refs) (fxor m14 131072) m14)))
 
 ;; Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
 (def xa-air-m4b-export-p (cmod nm)
@@ -2709,11 +2710,12 @@
                  (q14 (xa-air-kd-post-seed-fn-lp (xa-air-opt-r2-post-dom-fn q13) lpres))
                  (q15 (xa-air-opt-r1-sink-br-fn q14))
                  (q16 (if (and (eq q15 q6) (fx= (fxand qm 16) 0)) q15 (xa-air-opt-r1-load2-win-fn q15)))
-                 (q17 (xa-air-opt-kb-lo32-fn (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16))))
+                 (q17a (xa-air-opt-kb-lo32-fn (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16))))
+                 (q17 (xa-air-opt-q17-bundle-fn q17a))
                  (q17b (let ((fa (xa-air-fn-attrs q17)))
                          (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))
                            q17 (xa-air-opt-l-hoist-imm64-fn q17))))
-                 (q17c (if cyc (xa-air-hgh-sink-lh-shl-fn (xa-air-opt-licm-hoist-hdr-guard-fn q17b)) q17b))
+                 (q17c (if cyc (xa-air-opt-remat-exit-tag-fn (xa-air-hgh-sink-lh-shl-fn (xa-air-opt-licm-hoist-hdr-guard-fn q17b))) q17b))
                  (q17d (if (eq q17c q17b) q17c (xa-air-opt-r1-sink-br-fn q17c))) (q18 (xa-air-opt-r1-sink-cold-fn q17d))
                  (q19 (xa-be-wasm-spec-str-fn (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18))))
                  (fa19 (xa-air-fn-attrs q19)))
@@ -2726,3 +2728,109 @@
 (def- xa-air-m4b-opt-l-fn-lp (fn0 lpres) (xa-air-m4b-opt-l-fn-post-ro-lp (xa-air-m4b-opt-l-fn-pre fn0) nil lpres))
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 (def- xa-air-m4b-opt-l-fn (fn0) (xa-air-m4b-opt-l-fn-post-ro-lp (xa-air-m4b-opt-l-fn-pre fn0) nil nil))
+;;; ============================================================================
+;;; Demanded-Lo32 `trunc32(sar3(...))` Shift Elimination & Proven-i32 Range Elision
+;;; ============================================================================
+;; Resolve operand `op` to a `(depth . tree)` recipe whose `<< 3` yields `op` (mod 2^35), or nil.
+(def- xa-air-t32-unshl (op sh3-m)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((eq tg 'var) (get sh3-m (xa-air-v-op-arg1 op)))
+      ((eq tg 'imm-i)
+       (let ((c (xa-air-v-op-arg1 op)))
+         (if (and (numberp c) (not (f64p c)) (= (mod c 8) 0))
+           (let ((q (xa-air-dp-sar-exact c 3))) (if (xa-air-s3-fixnum-p q) (cons 0 (list 'imm q)) nil)) nil)))
+      (t nil))))
+
+;; Record unshifted recipes in `sh3-m` and `(l.sar x 3)` defs in `sar3-m` across one block.
+(def- xa-air-t32-scan-iv ((iv vec) (i i64) (n i64) sh3-m sar3-m)
+  (if (fx>= i n) (cons sh3-m sar3-m)
+    (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
+           (one (and (pairp as) (pairp (cdr as)) (null (cddr as)) (pairp ds) (null (cdr ds))
+                     (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+                     (equal (str (xa-air-v-param-type (car ds))) "i64")))
+           (dn (if one (xa-air-v-dst-name (car ds)) nil))
+           (op (if one (xa-air-opt-licm-opstr (xa-air-inst-op ins)) ""))
+           (c2 (if (fx>= (len op) 3) (char-code-at op 2) 0)))
+      (cond
+        ((not (and one (or (fx= c2 115) (fx= c2 97) (fx= c2 111) (fx= c2 120))))
+         (xa-air-t32-scan-iv iv (fx+ i 1) n sh3-m sar3-m))
+        ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
+              (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 3))
+         (xa-air-t32-scan-iv iv (fx+ i 1) n sh3-m (put sar3-m dn (xa-air-v-op-arg1 (car as)))))
+        ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
+              (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 3))
+         (xa-air-t32-scan-iv iv (fx+ i 1) n (put sh3-m dn (cons 0 (list 'var (xa-air-v-op-arg1 (car as))))) sar3-m))
+        ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var))
+         (let ((u0 (get sh3-m (xa-air-v-op-arg1 (car as)))))
+           (if (and (pairp u0) (fx< (car u0) 4))
+             (xa-air-t32-scan-iv iv (fx+ i 1) n (put sh3-m dn (cons (fx+ (car u0) 1) (list 'op "l.shl" (cdr u0) (list 'raw (cadr as))))) sar3-m)
+             (xa-air-t32-scan-iv iv (fx+ i 1) n sh3-m sar3-m))))
+        ((and (fx= (xa-list-len as) 2)
+              (or (equal op "l.or") (equal op "l.and") (equal op "l.xor") (equal op "l.add") (equal op "l.sub")))
+         (let ((u0 (xa-air-t32-unshl (car as) sh3-m)) (u1 (xa-air-t32-unshl (cadr as) sh3-m)))
+           (if (and (pairp u0) (pairp u1) (fx< (if (fx> (car u0) (car u1)) (car u0) (car u1)) 4))
+             (let ((dp (fx+ 1 (if (fx> (car u0) (car u1)) (car u0) (car u1)))))
+               (xa-air-t32-scan-iv iv (fx+ i 1) n (put sh3-m dn (cons dp (list 'op op (cdr u0) (cdr u1)))) sar3-m))
+             (xa-air-t32-scan-iv iv (fx+ i 1) n sh3-m sar3-m))))
+        (t (xa-air-t32-scan-iv iv (fx+ i 1) n sh3-m sar3-m))))))
+
+;; Scan all blocks in RPO order to populate `sh3-m` and `sar3-m`.
+(def- xa-air-t32-scan-rpo (rpo (blks vec) sh3-m sar3-m)
+  (if (null rpo) (cons sh3-m sar3-m)
+    (let* ((iv (xa-air-blk-insts (vec-ref blks (car rpo))))
+           (r (xa-air-t32-scan-iv iv 0 (vec-len iv) sh3-m sar3-m)))
+      (xa-air-t32-scan-rpo (cdr rpo) blks (car r) (cdr r)))))
+
+;; Materialize an unshifted recipe tree into `acc` using an explicit tail-recursive worklist (Stage-0 safe).
+(def- xa-air-t32-mat (stk vals vt tk (id i64) acc)
+  (if (null stk) (list (car vals) tk id acc)
+    (let ((it (car stk)) (tl (cdr stk)))
+      (cond
+        ((eq (car it) 'var) (xa-air-t32-mat tl (cons (xa-air-vop (cadr it)) vals) vt tk id acc))
+        ((eq (car it) 'imm) (xa-air-t32-mat tl (cons (xa-air-iop (cadr it)) vals) vt tk id acc))
+        ((eq (car it) 'raw) (xa-air-t32-mat tl (cons (cadr it) vals) vt tk id acc))
+        ((eq (car it) 'op)
+         (xa-air-t32-mat (cons (nth 2 it) (cons (nth 3 it) (cons (list 'emit (nth 1 it)) tl))) vals vt tk id acc))
+        (t
+         (let* ((v1 (car vals)) (v0 (cadr vals))
+                (nm (xa-air-opt-loop-fresh-blk "_t32_" "" id vt tk))
+                (ni (xa-air-mk-inst (list (list nm "i64")) (cadr it) (list v0 v1) nil nil nil)))
+           (xa-air-t32-mat tl (cons (xa-air-vop nm) (cddr vals)) vt (put tk nm t) (fx+ id 1) (cons ni acc))))))))
+
+;; Rewrite each lo61-only `sr = (l.sar x 3)` ONCE at its def site using `sh3-m[x]` (zero duplicate recomputation on u56!).
+(def- xa-air-t32-rw-iv ((iv vec) (i i64) (n i64) sh3-m ok-m vt tk (id i64) acc chg)
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) iv) tk id chg)
+    (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+           (rec (if (and (not (null dn)) (has ok-m dn)) (get sh3-m (get ok-m dn)) nil)))
+      (if (null rec)
+        (xa-air-t32-rw-iv iv (fx+ i 1) n sh3-m ok-m vt tk id (cons ins acc) chg)
+        (let* ((mr (xa-air-t32-mat (list (cdr rec)) nil vt tk id acc))
+               (ni (xa-air-mk-inst ds "l.add" (list (nth 0 mr) (xa-air-iop 0)) nil (xa-air-inst-src ins) nil)))
+          (xa-air-t32-rw-iv iv (fx+ i 1) n sh3-m ok-m vt (nth 1 mr) (nth 2 mr) (cons ni (nth 3 mr)) t))))))
+
+;; Apply `xa-air-t32-rw-iv` across blocks `b..nb-1`.
+(def- xa-air-t32-rw-blks ((blks vec) (b i64) (nb i64) sh3-m ok-m vt tk (id i64) acc chg)
+  (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
+           (r (xa-air-t32-rw-iv iv 0 (vec-len iv) sh3-m ok-m vt tk id nil nil))
+           (nbk (if (nth 3 r) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
+      (xa-air-t32-rw-blks blks (fx+ b 1) nb sh3-m ok-m vt (nth 1 r) (nth 2 r) (cons nbk acc) (or chg (nth 3 r))))))
+
+;; True iff at least one `sar3-m` entry consumes a key present in `sh3-m` (skips `fact-refs` on non-overlapping funcs).
+(def- xa-air-t32-any-hit-p (ks sar3-m sh3-m) -> bool
+  (and (pairp ks) (or (has sh3-m (get sar3-m (car ks))) (xa-air-t32-any-hit-p (cdr ks) sar3-m sh3-m))))
+
+;; Exact demanded-lo61 pass: replaces lo61-only `sr = (l.sar op(shl3(a), shl3(b)) 3)` ONCE with `op(a, b)` for all 64-bit inputs.
+(def- xa-air-opt-trunc32-sar3-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn))) fn
+      (let* ((rpo (if (fx<= nb 1) '(0) (xa-air-opt-rpo-dense blks (xa-air-fn-blkidx fn) (xa-air-opt-has-handler-p blks 0 nb) nil)))
+             (sc (xa-air-t32-scan-rpo rpo blks (map) (map))))
+        (if (or (fx= (map-len (car sc)) 0) (fx= (map-len (cdr sc)) 0)
+                (not (xa-air-t32-any-hit-p (map-keys (cdr sc)) (cdr sc) (car sc)))) fn
+          (let ((ok-m (xa-air-t32-filter-lo61 fn blks nb (car sc) (cdr sc))))
+            (if (fx= (map-len ok-m) 0) fn
+              (let ((rw (xa-air-t32-rw-blks blks 0 nb (car sc) ok-m (xa-air-fn-valtbl fn) (map) 0 nil nil)))
+                (if (not (cdr rw)) fn (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car rw))))))))))))

@@ -310,9 +310,9 @@
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
-;; Loop context with optional immutable-string in-bounds context `cstr-cx` and raw-header-safe flag `vl-ok`.
-(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok))
+;; Loop context with immutable-string context `cstr-cx`, raw-header-safe flag `vl-ok` (slot 13), and disjoint-subtag write mask `wmask` (slot 14).
+(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask)
+  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask))
 ;; Name `vn` resolved through the merged-duplicate map (at most 64 hops, as xa-air-opt-subst-resolve).
 (def xa-air-opt-licm-resolve (vn merged (k i64))
   (if (or (fx>= k 64) (not (has merged vn)))
@@ -439,18 +439,20 @@
                              (equal (xa-air-v-op-arg1 (nth 2 args)) 6)))))
          (clx-p (and (equal op "l.loadx") (equal dty "i8")
                      (not (xa-air-opt-licm-tag-p (xa-air-inst-attrs ins) "volatile"))
-                     (xa-air-opt-licm-cstr-loadx-ok-p args cx))))
+                     (xa-air-opt-licm-cstr-loadx-ok-p args cx)))
+         (dld-p (xa-air-licm-disj-load-ok-p ins op args dty cx)))
     (if (or (and (null cls) (not hs-p) (not clx-p))
-            (and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
+            (and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not dld-p) (not (xa-air-opt-licm-class-ok-p cls args dty cx prefix-ok)))
             (not (xa-air-opt-licm-facts-ok-p (xa-air-inst-facts ins) cx sel)))
       nil
       (let ((nargs (xa-air-opt-licm-map-args args cx sel nil)))
         (cond
           ((eq nargs 'no) nil)
+          ((and dld-p (not (xa-air-licm-disj-load-ok-p ins op nargs dty cx))) nil)
           ((and vl-p (not (xa-air-opt-licm-vec-len-args-p nargs (vec-ref cx 3)))
                 (not (has (vec-ref cx 2) (nth 1 (nth 1 args)))))
            nil)
-          ((and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (vec-ref cx 5) (not (equal dty "val"))
+          ((and (not hs-p) (not sb-p) (not vl-p) (not clx-p) (not dld-p) (vec-ref cx 5) (not (equal dty "val"))
                 (not (xa-air-opt-licm-all-stable-p args nargs cx)))
            nil)
           (t (xa-air-mk-inst dsts (xa-air-inst-op ins) nargs (xa-air-inst-facts ins)
@@ -624,24 +626,27 @@
       gs
       (let* ((cstr-cx (xa-air-opt-licm-cstr-ctx pre (nth 1 li) preds-m blocks bm))
              (vl-ok (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))))
+             (wmask (if (or (nth 4 li) (nth 6 li) (not (nth 5 li))) -1 (xa-air-licm-wmask-blks (nth 1 li) bm blocks valtbl 0)))
              (cx (xa-air-opt-licm-mk-cx-ex (nth 0 li) dm (nth 3 li) valtbl blocks (nth 4 li) (nth 5 li)
-                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok))
+                   (xa-air-opt-licm-pre-jump-p pre blocks) (vec-ref gs 4) blkidx (nth 6 li) (nth 7 li) cstr-cx vl-ok wmask))
              (st (xa-air-opt-licm-sel-blks (nth 1 li) h bm blocks cx (list nil (map) (map) (map))))
              (kept (xa-air-opt-licm-keep (nth 0 st) (map) nil (nth 2 st))))
         (if (null kept)
           gs
           (let* ((dd (xa-air-opt-licm-dedupe kept (map) (map) (map) nil))
                  (nomv (and (fx> (vec-len gs) 5) (vec-ref gs 5) (not (vec-ref cx 11))))
-                 (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3)) (nth 3 st))))
+                 (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3) cx) (nth 3 st))))
             (xa-air-opt-licm-commit pre (nth 1 li) dd (xa-air-opt-licm-optional (nth 0 dd) (nth 2 st) late1) bm cx
               gs)))))))
-;; Removes immutable vector/string length loads from the optional `late` set in call-free `sv-nomv` loops.
-(def- xa-air-opt-licm-drop-vl-late (insts late valtbl)
+;; Removes immutable vector/string length loads and disjoint-subtag packed-vec loads from `late` in call-free `sv-nomv` loops.
+(def- xa-air-opt-licm-drop-vl-late (insts late valtbl cx)
   (if (or (null insts) (fx= (map-len late) 0)) late
     (let* ((ins (car insts)) (ds (xa-air-inst-dsts ins)) (dn (if (pairp ds) (nth 0 (car ds)) nil))
-           (is-vl (and (not (null dn)) (has late dn) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.load")
-                       (xa-air-opt-licm-vec-len-args-p (xa-air-inst-args ins) valtbl))))
-      (xa-air-opt-licm-drop-vl-late (cdr insts) (if is-vl (del late dn) late) valtbl))))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+           (is-vl (and (not (null dn)) (has late dn) (equal op "l.load")
+                       (or (xa-air-opt-licm-vec-len-args-p as valtbl)
+                           (xa-air-licm-disj-load-ok-p ins op as (if (pairp ds) (str (nth 1 (car ds))) "") cx)))))
+      (xa-air-opt-licm-drop-vl-late (cdr insts) (if is-vl (del late dn) late) valtbl cx))))
 ;; Names of the optional moves of a deduplicated kept list: the new-kind length loads (`late`) and the wanted `f64`
 ;; constants (`want`) that no other kept instruction reads (after merging, so a constant whose duplicate is read is
 ;; not optional), i.e. those the original cost model would have left in the loop.

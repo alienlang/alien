@@ -1215,33 +1215,33 @@
                           (r (xa-air-h2l-u8copy-mask (car shi) soff ksoff fail src (cdr shi))))
                      (cons (list 'var (car r)) (xa-air-h2l-guard "l.ge" (list (list 'var (cadr r)) (list 'imm-i 0)) fail src (cddr r)))))))
         (cons (car db) (cons (car sb) (cdr sb)))))))
-;; Load/store word sequences for constant-count inline `u8-vec-copy` (`all loads precede all stores`).
+;; Load/store word or 128-bit SIMD sequences for constant-count inline `u8-vec-copy` (`all loads precede all stores`).
+(def- xa-air-h2l-u8copy-voff (op co d st)
+  (if (null op) (cons (list 'imm-i (+ d (if (null co) 0 co))) st) (let ((a (xa-air-h2l-emit-fresh "i64" "l.add" (list op (list 'imm-i d)) st))) (cons (list 'var (car a)) (cdr a)))))
 (def- xa-air-h2l-u8copy-ld (sv so-op cso ty step off ccnt vs st)
   (if (fx>= off ccnt) (cons (reverse vs) st)
     (let* ((d (+ 11 off))
-           (r (if (null so-op)
-                (xa-air-h2l-emit-fresh ty "l.load" (list (list 'imm-type ty) sv (list 'imm-i (+ d (if (null cso) 0 cso)))) st)
-                (xa-air-h2l-emit-fresh ty "l.loadx" (list (list 'imm-type ty) sv so-op (list 'imm-i 1) (list 'imm-i d)) st))))
+           (r (cond ((pairp ty) (let ((od (xa-air-h2l-u8copy-voff so-op cso d st))) (xa-air-h2l-emit-fresh ty "v.load" (list (list 'imm-type ty) sv (car od)) (cdr od))))
+                    ((null so-op) (xa-air-h2l-emit-fresh ty "l.load" (list (list 'imm-type ty) sv (list 'imm-i (+ d (if (null cso) 0 cso)))) st))
+                    (t (xa-air-h2l-emit-fresh ty "l.loadx" (list (list 'imm-type ty) sv so-op (list 'imm-i 1) (list 'imm-i d)) st)))))
       (xa-air-h2l-u8copy-ld sv so-op cso ty step (fx+ off step) ccnt (cons (cons d (car r)) vs) (cdr r)))))
 (def- xa-air-h2l-u8copy-st (dv do-op cdo ty ps st)
   (if (null ps) st
     (let ((d (caar ps)) (v (list 'var (cdar ps))))
       (xa-air-h2l-u8copy-st dv do-op cdo ty (cdr ps)
-        (if (null do-op)
-          (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type ty) dv (list 'imm-i (+ d (if (null cdo) 0 cdo))) v) nil nil st)
-          (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type ty) dv do-op (list 'imm-i 1) (list 'imm-i d) v) nil nil st))))))
-;; Emit zero-call, overlap-safe inline word copy for constant `ccnt` in `{4, 8, 16, 32}` (all loads precede all stores).
+        (cond ((pairp ty) (let ((od (xa-air-h2l-u8copy-voff do-op cdo d st))) (xa-air-h2l-emit-facts nil "v.store" (list (list 'imm-type ty) dv (car od) v) nil nil (cdr od))))
+              ((null do-op) (xa-air-h2l-emit-facts nil "l.store" (list (list 'imm-type ty) dv (list 'imm-i (+ d (if (null cdo) 0 cdo))) v) nil nil st))
+              (t (xa-air-h2l-emit-facts nil "l.storex" (list (list 'imm-type ty) dv do-op (list 'imm-i 1) (list 'imm-i d) v) nil nil st)))))))
+;; Emit zero-call, overlap-safe inline word/SIMD copy for constant `ccnt` in `{4, 8, 16, 32}` (all loads precede all stores).
 (def- xa-air-h2l-u8copy-inline (dv sv do-op cdo so-op cso ccnt jblk src st)
-  (let* ((ty (if (fx= ccnt 4) "i32" "i64")) (step (if (fx= ccnt 4) 4 8))
-         (ld (xa-air-h2l-u8copy-ld sv so-op cso ty step 0 ccnt nil st))
-         (s1 (xa-air-h2l-u8copy-st dv do-op cdo ty (car ld) (cdr ld))))
+  (let* ((ty (cond ((fx= ccnt 4) "i32") ((fx= ccnt 8) "i64") (t (list 'vec "i8" 16)))) (step (cond ((fx= ccnt 4) 4) ((fx= ccnt 8) 8) (t 16))) (ld (xa-air-h2l-u8copy-ld sv so-op cso ty step 0 ccnt nil st)) (s1 (xa-air-h2l-u8copy-st dv do-op cdo ty (car ld) (cdr ld))))
     (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s1)))
 
-;; Emit the non-overlapping fast copy tail of `u8-vec-copy` (`dst != src`, `cnt > 0`), jumping to `join` with `dv`.
+;; Emit the non-overlapping fast copy tail of `u8-vec-copy` (`dst != src` or disjoint spans, `cnt > 0`), jumping to `join` with `dv`.
 (def- xa-air-h2l-u8copy-fast (dv sv do-op so-op cnt-op fail jblk src st)
   (let* ((db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list dv) st))
-         (sb (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sv) (cdr db)))
-         (s0 (xa-air-h2l-guard "l.ne" (list (list 'var (car db)) (list 'var (car sb))) fail src (cdr sb)))
+         (sb (if (equal dv sv) db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sv) (cdr db))))
+         (s0 (xa-air-h2l-u8copy-disj-guard (equal dv sv) (car db) (car sb) do-op so-op cnt-op fail src (cdr sb)))
          (dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car db)) (list 'imm-i 11)) s0))
          (dp (if (null do-op) dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car dp0)) do-op) (cdr dp0))))
          (sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sb)) (list 'imm-i 11)) (cdr dp)))
