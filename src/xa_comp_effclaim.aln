@@ -430,7 +430,7 @@
 ;; Classify one of the 30 Layer A OTel forms by name, returning `(kind min-arity max-arity)` or nil (`-1` = variadic).
 (def xa-otel-form-spec (hn)
   (case (xa-kv-code hn
-          " otel-enabled-p:e with-span:s with-span-kind:k trace-event:2 trace-attr:1 trace-link:3 otel-span-set-status:2 otel-ctx-get:c otel-ctx-tracestate:c otel-ctx-baggage:c otel-with-ctx:w otel-with-sync-op:y otel-ring-drain-op:o otel-ack-export-op:o otel-finish-shutdown-op:O otel-claim-drain-cap:0 otel-after-fork:0 otel-release-drain-cap:a otel-provider-begin-shutdown:a otel-flush-fence-begin:a otel-stats-snapshot:a otel-refresh-clock-offset:a otel-allow-degraded-prng:a otel-incarnation-status:a otel-ring-drain:b otel-flush-fence-check:b otel-seed-prng:b otel-set-sampler-cfg:d otel-provider-activate:d otel-provider-finish-shutdown:d ")
+          " otel-enabled-p:e with-span:s with-span-kind:k trace-event:2 trace-attr:1 trace-link:3 otel-span-set-status:2 otel-ctx-get:c otel-ctx-tracestate:c otel-ctx-baggage:c otel-with-ctx:w otel-with-sync-op:y otel-ring-drain-op:o otel-ack-export-op:o otel-finish-shutdown-op:O otel-claim-drain-cap:0 otel-after-fork:0 otel-release-drain-cap:a otel-provider-begin-shutdown:a otel-flush-fence-begin:a otel-stats-snapshot:a otel-refresh-clock-offset:a otel-allow-degraded-prng:a otel-incarnation-status:a otel-ring-drain:b otel-flush-fence-check:b otel-seed-prng:b otel-spawn-child:b otel-set-sampler-cfg:d otel-provider-activate:d otel-provider-finish-shutdown:d ")
     (101 '(enabled 0 0)) (115 '(span 3 -1)) (107 '(span-kind 4 -1)) (49 '(meta0 1 1)) (50 '(meta0 2 2))
     (51 '(meta0 3 3)) (99 '(ctx-get 0 0)) (119 '(with-ctx 4 -1)) (121 '(sync-op 2 -1)) (111 '(op-tok 2 2))
     (79 '(op-tok 3 3)) (48 '(prov 0 0)) (97 '(prov 1 1)) (98 '(prov 2 2)) (100 '(prov 3 3)) (else nil)))
@@ -467,7 +467,7 @@
       otel-provider-begin-shutdown otel-provider-finish-shutdown otel-flush-fence-begin
       otel-flush-fence-check otel-with-sync-op otel-ring-drain-op otel-ack-export-op
       otel-finish-shutdown-op otel-stats-snapshot otel-refresh-clock-offset otel-seed-prng
-      otel-allow-degraded-prng otel-incarnation-status otel-after-fork
+      otel-allow-degraded-prng otel-incarnation-status otel-after-fork otel-spawn-child
       otel-kv-i64 otel-kv-int otel-kv-i64-hl otel-kv-bool otel-kv-f64 otel-kv-str otel-kv-bytes
       otel-kv-array otel-kv-kvlist)
     (map)))
@@ -1134,8 +1134,43 @@
       ((equal hn "otel-flush-fence-check") (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t t))))
       ((or (equal hn "otel-ack-export-op") (equal hn "otel-seed-prng")) (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t nil))))
       ((equal hn "otel-stats-snapshot") (xa-otel-vchk-progn rargs "a" 0 nil '((cons t (vec 0 0 0 0 0 0 0)))))
+      ((equal hn "otel-allow-degraded-prng") (xa-otel-vchk-progn rargs "a" 0 nil '((cons t nil))))
       ((equal hn "otel-incarnation-status") (xa-otel-vchk-progn rargs "i" 0 nil '((cons t 0))))
+      ((equal hn "otel-after-fork") '(cons t nil))
+      ((equal hn "otel-spawn-child") (list 'spawn (nth 0 rargs) (nth 1 rargs)))
       (t nil))
+    (if (eq mode 'otel)
+      (let ((s-end (sym "__xa_otel_end")) (s-ent (sym "__xa_otel_span_enter"))
+            (s-cmt (sym "__xa_otel_span_commit")) (s-cent (sym "__xa_otel_ctx_enter"))
+            (s-cinst (sym "__xa_otel_ctx_install_root")) (s-ot (sym "__xa_ot")))
+      (cond
+        ((equal hn "otel-enabled-p") t)
+        ((equal hn "with-span")
+         (list 'let (list (list s-ot (list s-ent)))
+           (cons s-end
+             (cons 0 (cons s-ot
+               (cons (list 'if (list (sym "__xa_b_fx=") (list (sym "__xa_b_fxand") s-ot 3) 2)
+                       (list s-cmt s-ot 1 (nth 0 rargs) (nth 1 rargs)) nil)
+                     (cdr (cdr rargs))))))))
+        ((equal hn "with-span-kind")
+         (list 'let (list (list s-ot (list s-ent)))
+           (cons s-end
+             (cons 0 (cons s-ot
+               (cons (list 'if (list (sym "__xa_b_fx=") (list (sym "__xa_b_fxand") s-ot 3) 2)
+                       (list s-cmt s-ot (nth 0 rargs) (nth 1 rargs) (nth 2 rargs)) nil)
+                     (cdr (cdr (cdr rargs)))))))))
+        ((equal hn "otel-with-ctx")
+         (list 'let (list (list s-ot (list s-cent (nth 0 rargs) (nth 1 rargs) (nth 2 rargs))))
+           (cons s-end (cons 1 (cons s-ot (cdr (cdr (cdr rargs))))))))
+        ((equal hn "otel-spawn-child")
+         (let ((s-oc (sym "__xa_oc")) (s-ots (sym "__xa_ots")) (s-obg (sym "__xa_obg"))
+               (s-ofn (sym "__xa_ofn")) (s-oag (sym "__xa_oag")))
+           (list 'let (list (list s-oc '(otel-ctx-get)) (list s-ots '(otel-ctx-tracestate))
+                            (list s-obg '(otel-ctx-baggage)) (list s-ofn (nth 0 rargs))
+                            (list s-oag (nth 1 rargs)))
+             (list (sym "__xa_b_spawn")
+               (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list (sym "__xa_b_apply") s-ofn s-oag)) nil))))
+        (t (cons (sym hn) rargs))))
     (cond
       ((equal hn "otel-enabled-p") nil)
       ((equal hn "with-span") (xa-otel-mk-body-seq (cdr (cdr rargs))))
@@ -1150,7 +1185,8 @@
       ((equal hn "otel-flush-fence-check") (xa-otel-mk-progn-ret rargs '(cons t t)))
       ((equal hn "otel-stats-snapshot") (xa-otel-mk-progn-ret rargs '(cons t (vec 0 0 0 0 0 0 0))))
       ((equal hn "otel-after-fork") '(cons t nil))
-      (t (xa-otel-mk-progn-ret rargs '(cons t nil))))))
+      ((equal hn "otel-spawn-child") (list 'spawn (nth 0 rargs) (nth 1 rargs)))
+      (t (xa-otel-mk-progn-ret rargs '(cons t nil)))))))
 
 ;; Lower one pure `otel-kv-*` constructor `(hn . rargs)` (never erased under `--no-otel`; typechecks in `'vchk`).
 (def- xa-otel-rw-build-kv (hn rargs mode)
@@ -1272,7 +1308,13 @@
                  ((eq tag 'let-b) (xa-otel-rw-cont (cons (car hn) (cons (cdr hn) (if (eq mode 'erase) (xa-otel-clean-seq items nil) items))) ctx mode rem))
                  ((eq tag 'cond-cl) (xa-otel-rw-cond-start (cdr hn) (nth 1 fr) (cons items (car hn)) ctx mode rem))
                  ((eq tag 'case-cl) (xa-otel-rw-case-start (nth 0 hn) (nth 1 hn) (nth 3 hn) (nth 1 fr) (cons (cons (nth 4 hn) items) (nth 2 hn)) ctx mode rem))
-                 ((eq tag 'sync-b) (xa-otel-rw-cont (list 'progn (cdr hn) (cons 'let (cons (list (list (car hn) 0)) items))) ctx mode rem))
+                 ((eq tag 'sync-b)
+                  (xa-otel-rw-cont
+                    (if (eq mode 'otel)
+                      (list 'let (list (list (car hn) (list (sym "__xa_otel_sync_op_enter") (cdr hn))))
+                        (cons (sym "__xa_otel_end") (cons 2 (cons (car hn) items))))
+                      (list 'progn (cdr hn) (cons 'let (cons (list (list (car hn) 0)) items))))
+                    ctx mode rem))
                  ((and (eq mode 'erase) (pairp items) (eq (car items) 'progn)) (xa-otel-rw-cont (xa-otel-mk-body-seq (cdr items)) ctx mode rem))
                  (t (xa-otel-rw-cont items ctx mode rem)))))))
         (1 (xa-otel-rw-let-start (nth 1 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr) (nth 7 fr) (cons (list (nth 2 fr) val) (nth 8 fr)) ctx mode rem))
@@ -1365,17 +1407,16 @@
              (mod1 (xa-cmod-upd mod :globs g1))
              (_vchk (if (xa-cmod-no-typecheck-p mod1)
                       t
-                      (let ((_discard (xa-infer-types-mod-opts (xa-otel-rw-mod mod1 'vchk) t nil))) t)))
-             (_w1gate (if (xa-cmod-otel-p mod1)
-                        (error "OTel error: --otel runtime arrives in Wave 2")
-                        t))
-             (mod2 (xa-otel-rw-mod mod1 'erase))
-             (nfncaps (xa-otel-strip-trace-fncaps (xa-cmod-xcmfunord mod2) (xa-cmod-fncaps mod2)))
-             (g2 (xa-otel-strip-trace-globs (map-keys (xa-cmod-xcmglobs mod2)) (xa-cmod-xcmglobs mod2)))
-             (mod3 (xa-cmod-set-fncaps (xa-cmod-upd mod2 :globs g2) nfncaps)))
-        (if (or is-xao-p (not (null shk-roots)))
-          (xa-otel-prune-dead mod3 is-xao-p shk-roots)
-          mod3)))))
+                      (let ((_discard (xa-infer-types-mod-opts (xa-otel-rw-mod mod1 'vchk) t nil))) t))))
+        (if (xa-cmod-otel-p mod1)
+          (xa-otel-rw-mod mod1 'otel)
+          (let* ((mod2 (xa-otel-rw-mod mod1 'erase))
+                 (nfncaps (xa-otel-strip-trace-fncaps (xa-cmod-xcmfunord mod2) (xa-cmod-fncaps mod2)))
+                 (g2 (xa-otel-strip-trace-globs (map-keys (xa-cmod-xcmglobs mod2)) (xa-cmod-xcmglobs mod2)))
+                 (mod3 (xa-cmod-set-fncaps (xa-cmod-upd mod2 :globs g2) nfncaps)))
+            (if (or is-xao-p (not (null shk-roots)))
+              (xa-otel-prune-dead mod3 is-xao-p shk-roots)
+              mod3)))))))
 
 ;; Build a lowercase membership map from public function name list `pubs`.
 (def- xa-otel-low-set (pubs acc)

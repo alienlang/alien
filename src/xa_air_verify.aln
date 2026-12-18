@@ -1843,7 +1843,7 @@
     0
     (cond
       ((xa-air-v-tok-in-p cname
-         "|rt_otel_trace_event|rt_otel_trace_attr|rt_otel_trace_link|rt_otel_set_status|rt_otel_ctx_get|rt_otel_ctx_ts|rt_otel_ctx_bag|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|")
+         "|rt_otel_trace_event|rt_otel_trace_attr|rt_otel_trace_link|rt_otel_set_status|rt_otel_ctx_get|rt_otel_ctx_ts|rt_otel_ctx_bag|rt_otel_ctx_install_root|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|")
        1024)
       ((xa-air-v-tok-in-p cname
          "|rt_otel_claim_drain_cap|rt_otel_release_drain_cap|rt_otel_set_sampler_cfg|rt_otel_ring_drain|rt_otel_provider_activate|rt_otel_provider_begin_shutdown|rt_otel_provider_finish_shutdown|rt_otel_flush_fence_begin|rt_otel_flush_fence_check|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|rt_otel_stats_snapshot|rt_otel_refresh_clock_offset|rt_otel_seed_prng|rt_otel_allow_degraded_prng|rt_otel_incarnation_status|")

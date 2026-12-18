@@ -2536,9 +2536,12 @@
 (def- xa-air-dt-unsafe-insts-p (is (i i64) (n i64))
   (if (fx>= i n)
     nil
-    (let ((op (str (xa-air-inst-op (vec-ref is i)))))
+    (let* ((ins (vec-ref is i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
       (if (or (equal op "h.arena.enter") (equal op "h.arena.exit")
-              (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.case"))
+              (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.case")
+              (and (equal op "call.rt") (pairp args) (xa-air-v-otel-scope-rt-p (xa-air-v-callee-name args))))
         t
         (xa-air-dt-unsafe-insts-p is (fx+ i 1) n)))))
 

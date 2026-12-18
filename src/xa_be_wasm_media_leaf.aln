@@ -2600,8 +2600,15 @@
   (if (not (xa-be-wasm-uses-try-p mc))
     (list nil (xa-obj-wasm-i64-const 7 nil))
     (let* ((fx (put (put (xa-be-wasm-gen-fx 1 2) "has-hnd" t) "res" (list 126)))
-           (sv 14) (tg-s 20) (tg-v 21)
+           (sv 14) (tg-s 20) (tg-v 21) (od-l 22) (osd-l 23)
            (tg-p (xa-be-wasm-has-tg-p mc))
+           (ot-info (xa-be-wasm-fn-info "rt_otel_unwind_to_depth" mc))
+           (tc-b (xa-be-wasm-tc-base))
+           (ot-save (if (null ot-info) nil
+                      (xa-be-wasm-asm nil (i32 (+ tc-b 77352)) (mem 41 3 0) (lset od-l)
+                        (i32 (+ tc-b 77368)) (mem 41 3 0) (lset osd-l))))
+           (ot-unw (if (null ot-info) nil
+                     (xa-be-wasm-asm nil (i64 tc-b) (i64 tc-b) (lget od-l) (lget osd-l) (i64 1) (call (nth 0 ot-info)))))
            (scr (xa-be-wasm-scratch mc))
            (le (xa-be-wasm-lasterr mc))
            (scr24 (+ scr 24)) (scr56 (+ scr 56)) (scr60 (+ scr 60)) (scr72 (+ scr 72))
@@ -2625,6 +2632,7 @@
                      (xa-be-wasm-acc-append mk-vec)))
            (err-vec (xa-be-wasm-asm nil
                       (xa-be-wasm-restore-state sv mc)
+                      (xa-be-wasm-acc-append ot-unw)
                       (xa-be-wasm-acc-append tg-rest)
                       (xa-be-wasm-slot-put 1 (xa-be-wasm-asm nil (call-fn "rt_wasm_try_msg" mc)) fx)
                       (xa-be-wasm-acc-append dec-d)
@@ -2652,6 +2660,7 @@
                      (i32 scr72) (i64 0) (mem 55 3 0)
                      (xa-be-wasm-acc-append dec-d)
                      (xa-be-wasm-restore-state sv mc)
+                     (xa-be-wasm-acc-append ot-unw)
                      (xa-be-wasm-acc-append tg-rest)
                      (rethrow 0)
                      (end)
@@ -2661,7 +2670,7 @@
                      (xa-be-wasm-acc-append dec-d)
                      (xa-be-wasm-acc-append ok-vec)
                      (end)))))
-      (list (xa-append-fast (xa-be-wasm-gen-locals) (xa-append-fast (xa-be-wasm-state-locals) (list 126 126)))
+      (list (xa-append-fast (xa-be-wasm-gen-locals) (xa-append-fast (xa-be-wasm-state-locals) (if (null ot-info) (list 126 126) (list 126 126 126 126))))
         (xa-be-wasm-asm nil
           (lget 0) (i64 7) (op 131) (i64 4) (op 82)
           (xa-be-wasm-acc-append
@@ -2672,6 +2681,7 @@
           (xa-be-wasm-slot-put 0 (xa-obj-wasm-local-get 0 nil) fx)
           (xa-be-wasm-slot-put 1 (xa-obj-wasm-i64-const 7 nil) fx)
           (xa-be-wasm-save-state sv mc)
+          (xa-be-wasm-acc-append ot-save)
           (xa-be-wasm-acc-append tg-save)
           (i32 scr24) (i32 0) (mem 54 2 0)
           (i32 scr72) (i64 0) (mem 55 3 0)
@@ -2748,7 +2758,7 @@
          (fc-fr (if cm (xa-obj-wasm-i64-const 0 nil) (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0))))
          (cs-fr (if cm (xa-obj-wasm-i64-const 0 nil) (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0)))))
     (xa-be-wasm-asm nil
-      (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-host-rec-size)) (op 125) (ltee 0)
+      (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-host-rec-size-mc mc)) (op 125) (ltee 0)
       (i64 (xa-be-wasm-shadow-soft-mc mc)) (op 83)
       (if 64) (call-fn st-fn mc)
       (xa-be-wasm-acc-append (if (xa-be-wasm-try-noeh-p mc) (xa-be-wasm-asm nil (i32 scr60) (i32 0) (mem 54 2 0)) nil))
@@ -2759,6 +2769,13 @@
       (lget 0) (op 167) (xa-be-wasm-acc-append ad-fr) (mem 55 3 16)
       (lget 0) (op 167) (xa-be-wasm-acc-append fc-fr) (mem 55 3 24)
       (lget 0) (op 167) (xa-be-wasm-acc-append cs-fr) (mem 55 3 32)
+      (xa-be-wasm-acc-append
+        (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_act_bump" mc)) (tcb (xa-be-wasm-tc-base)))
+          (if (null oi) nil
+            (xa-be-wasm-asm nil
+              (lget 0) (op 167) (i32 (+ tcb 77352)) (mem 41 3 0) (mem 55 3 80)
+              (lget 0) (op 167) (i32 (+ tcb 77368)) (mem 41 3 0) (mem 55 3 88)
+              (lget 0) (op 167) (call (nth 0 oi)) (mem 55 3 96)))))
       (xa-be-wasm-acc-append
         (if try-p
           (xa-be-wasm-asm nil
@@ -2806,7 +2823,7 @@
           nil))
       (lget 0) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
       (gget (xa-be-wasm-g-imp-rec)) (op 167) (i32 2) (op 114) (gset (xa-be-wasm-g-act))
-      (lget 0) (op 173) (i64 (xa-be-wasm-host-rec-size)) (op 124) (gset (xa-be-wasm-g-ssp)))))
+      (lget 0) (op 173) (i64 (xa-be-wasm-host-rec-size-mc mc)) (op 124) (gset (xa-be-wasm-g-ssp)))))
 
 ;; Extra `xa-try` string-stashing helpers (`rt_try_stash_str`, `rt_try_stash_argv`) preserving untruncated caught
 ;; `(error ...)` messages of any length (parsed from compact source via `xa-std-parse-lisp`: 0 B quote-init `.text`).

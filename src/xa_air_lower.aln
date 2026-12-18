@@ -99,7 +99,7 @@
 (def xa-air-l-mk-st (fn-sigs data-tbl data-rev next-data-id)
   (vec 0 nil nil nil
     (vec nil 0 1 fn-sigs data-tbl data-rev next-data-id 0 (map) nil 0 nil 0 0 nil (cons "entry" nil)
-      nil nil 0 nil nil nil nil 0 nil nil nil)))
+      nil nil 0 nil nil nil nil 0 nil nil nil nil)))
 
 ;; Read the name of the function currently being lowered from cold state.
 (def xa-air-l-st-fn (st) (vec-ref (vec-ref st 4) 0))
@@ -140,6 +140,8 @@
 (def xa-air-l-st-adepth (st) (vec-ref (vec-ref st 4) 10))
 ;; Read the stack of lexically enclosing `catch-return` frames for local early-return lowering.
 (def xa-air-l-st-cstack (st) (vec-ref (vec-ref st 4) 11))
+;; Read the stack of lexically enclosing `--otel` scope frames `((kind . tok-var) ...)` for LIFO unwind.
+(def xa-air-l-st-ostack (st) (vec-ref (vec-ref st 4) 27))
 ;; Read the bitmask of capabilities dynamically required by instructions lowered in the current function.
 (def xa-air-l-st-rcaps (st) (vec-ref (vec-ref st 4) 12))
 ;; Read the declared capability bitmask of the function currently being lowered.
@@ -191,7 +193,7 @@
         (vec-ref c 3) (vec-ref c 4) (vec-ref c 5) (vec-ref c 6)
         0 used nil 0 nil 0 fn-caps ret-guards (cons self-tgt pguards)
         (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) nil (map) 0 (vec-ref c 24) nil nil))))
+        (vec-ref c 20) nil (map) 0 (vec-ref c 24) nil nil nil))))
 
 ;; Replace the currently open basic block header and instruction list in the lowering state.
 (def- xa-air-l-st-set-blk (st bname bparams binsts battrs)
@@ -260,6 +262,12 @@
     (xa-air-l-st-with-cold st
       (vec-set c 11 cs))))
 
+;; Replace the active lexical `--otel` scope-token stack in the lowering state.
+(def xa-air-l-st-set-ostack (st os)
+  (let ((c (vec-ref st 4)))
+    (xa-air-l-st-with-cold st
+      (vec-set c 27 os))))
+
 ;; Bitwise-OR a required capability bitmask into the current function's observed capability set.
 (def xa-air-l-st-add-cap (st cap-bit)
   (let ((c (vec-ref st 4)))
@@ -293,7 +301,7 @@
         (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) 0
         used0 nil 0 nil 0 (vec-ref c 13) rguards (cons self-tgt pguards)
         (vec-ref c 16) nil nlam-id (vec-ref c 19)
-        sq nil (map) 0 root0 nil (vec-ref c 26)))))
+        sq nil (map) 0 root0 nil (vec-ref c 26) nil))))
 
 ;; Restore the enclosing function's lowering state after compiling a lambda, merging back data,
 ;; signatures, and lifted lambdas.
@@ -844,7 +852,7 @@
 
 ;; Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 (def xa-air-l-special-form-p (hn)
-  (xa-set-has hn " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "))
+  (xa-set-has hn " quote __xa_vec_lit __xa_uniq __xa_while __xa_setq __xa_raw_f64_struct __xa_raw_f64_ref __xa_raw_i64_struct __xa_raw_i64_ref __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_lam_ret __xa_otel_end lambda ->> progn let let* if cond case and or values mv-let bind with-arena catch-return return-val def def- defun defun-local export "))
 
 ;; Push every expression in a list onto the return-count analysis worklist with the same mode and environment.
 (def- xa-air-l-push-all-mode (exprs mode env in-catch stk)
@@ -1090,12 +1098,13 @@
                   (let ((nv (xa-list-len args)))
                     (xa-air-l-infer-retcnt-loop s1 fn-ret-map t (if (fx> nv max-cnt) nv max-cnt)))
                   (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv max-cnt))))
-             ((or (equal hn "progn") (equal hn "with-arena"))
-              (if (null args)
-                (let ((nc (if (and (eq mode 'tail) (fx< max-cnt 1)) 1 max-cnt)))
-                  (xa-air-l-infer-retcnt-loop rem fn-ret-map has-mv nc))
-                (xa-air-l-infer-retcnt-loop (xa-air-l-push-seq-mode args mode env in-catch rem)
-                  fn-ret-map has-mv max-cnt)))
+             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "__xa_otel_end"))
+              (let ((seq (if (equal hn "__xa_otel_end") (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) args)))
+                (if (null seq)
+                  (let ((nc (if (and (eq mode 'tail) (fx< max-cnt 1)) 1 max-cnt)))
+                    (xa-air-l-infer-retcnt-loop rem fn-ret-map has-mv nc))
+                  (xa-air-l-infer-retcnt-loop (xa-air-l-push-seq-mode seq mode env in-catch rem)
+                    fn-ret-map has-mv max-cnt))))
              ((equal hn "catch-return")
               (cond
                 ((eq mode 'scan-ret)
@@ -1255,10 +1264,11 @@
                 (xa-air-l-expr-can-mv-loop
                   (if in-catch (xa-air-l-push-all-mode args 'scan-ret env t rem) rem)
                   mv-set fn-ret-map)))
-             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "and") (equal hn "or"))
-              (xa-air-l-expr-can-mv-loop
-                (if (null args) rem (xa-air-l-push-seq-mode args mode env in-catch rem))
-                mv-set fn-ret-map))
+             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "__xa_otel_end") (equal hn "and") (equal hn "or"))
+              (let ((seq (if (equal hn "__xa_otel_end") (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) args)))
+                (xa-air-l-expr-can-mv-loop
+                  (if (null seq) rem (xa-air-l-push-seq-mode seq mode env in-catch rem))
+                  mv-set fn-ret-map)))
              ((equal hn "catch-return")
               (if (or (eq mode 'scan-ret) (null args))
                 (xa-air-l-expr-can-mv-loop rem mv-set fn-ret-map)
@@ -1540,8 +1550,9 @@
               (xa-air-l-exact-mv-loop (if (pairp (cdr args)) (cons (list 'tail (nth 1 args) env nil) rem) rem)
                 n fn-ret-map sigs exact-m))
              ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "->>")) nil)
-             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "and") (equal hn "or"))
-              (xa-air-l-exact-mv-loop (xa-air-l-push-seq-mode args 'tail env nil rem) n fn-ret-map sigs exact-m))
+             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "__xa_otel_end") (equal hn "and") (equal hn "or"))
+              (let ((seq (if (equal hn "__xa_otel_end") (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) args)))
+                (xa-air-l-exact-mv-loop (xa-air-l-push-seq-mode seq 'tail env nil rem) n fn-ret-map sigs exact-m)))
              ((or (equal hn "let") (equal hn "let*"))
               (if (or (null args) (not (xa-air-proper-list-p (car args))))
                 nil

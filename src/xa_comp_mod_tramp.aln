@@ -943,16 +943,36 @@
 (def- xa-air-m4b-tramp-try-unwind-ir (acc)
   (xa-air-m4b-tramp-try-unwind-ir-opts acc nil))
 
+;; Optional OTel try-frame save of TC+77352 (otel-depth) and TC+77368 (otel-sync-depth) at [rbp-232..-240].
+(def- xa-air-m4b-tramp-try-otel-save (otel-p acc)
+  (if otel-p
+    (xa-asm acc (sub-ri 4 16) (mov-rgs 8 77352) (mov-mr 5 -232 8) (mov-rgs 8 77368) (mov-mr 5 -240 8))
+    acc))
+
+;; Optional OTel try-catch unwind restoring (otel-depth, otel-sync-depth) strictly to the try-entry depth.
+(def- xa-air-m4b-tramp-try-otel-unwind (otel-p acc)
+  (if otel-p
+    (xa-asm acc
+      (mov-rgs 7 0) (mov-rr 6 7) (mov-rm 2 5 -232) (mov-rm 1 5 -240) (mov-ri 8 1)
+      (call "rt_otel_unwind_to_depth"))
+    acc))
+
+;; Emit the M4b unwind and try trampolines with optional FFI c-str cleanup and `--otel` scope unwind.
+(def- xa-air-m4b-tramp-try-unwind-ir-opts-ext (acc ffi-p otel-p)
+  (->> acc
+    xa-air-m4b-tramp-try-ir-a
+    (xa-air-m4b-tramp-try-ffi-save ffi-p)
+    (xa-air-m4b-tramp-try-otel-save otel-p)
+    xa-air-m4b-tramp-try-ir-b
+    (xa-air-m4b-tramp-try-ffi-unwind ffi-p)
+    (xa-air-m4b-tramp-try-otel-unwind otel-p)
+    xa-air-m4b-tramp-try-ir-c))
+
 ;; Emit the M4b unwind and try trampolines. ffi-p (relocatable objects with C FFI or --lib) also saves TC[70064]
 ;; (ffi-cleanup-top) at try entry and, when the try catches a trap, unwinds the c-str buffers marshaled inside the
 ;; thunk back to that saved top (static builds never marshal C strings and keep the plain trampoline).
 (def- xa-air-m4b-tramp-try-unwind-ir-opts (acc ffi-p)
-  (->> acc
-    xa-air-m4b-tramp-try-ir-a
-    (xa-air-m4b-tramp-try-ffi-save ffi-p)
-    xa-air-m4b-tramp-try-ir-b
-    (xa-air-m4b-tramp-try-ffi-unwind ffi-p)
-    xa-air-m4b-tramp-try-ir-c))
+  (xa-air-m4b-tramp-try-unwind-ir-opts-ext acc ffi-p nil))
 
 ;; Try trampoline segment A: rt_catch_barrier, rt_bad_ret, rt_unwind_return, and rt_b_xa_try entry through the
 ;; TC state saves into its frame.
@@ -1165,13 +1185,17 @@
       (xa-air-m4b-ur-arena-r15-onto (xa-rev-prepend (xa-air-m4b-patch-r15-try-loop fwd nil) acc))
       (xa-rev-prepend fwd acc))))
 
+;; Emit M4b try/unwind trampolines with optional tc-r15 2-root mode, FFI cleanup, and `--otel` scope unwind.
+(def xa-air-m4b-tramp-try-unwind-ir-td-ext (acc tc-r15-p ffi-p otel-p)
+  (if tc-r15-p
+    (xa-air-m4b-ur-arena-r15-onto
+      (xa-rev-prepend (xa-air-m4b-patch-r15-try-loop (reverse (xa-air-m4b-tramp-try-unwind-ir-opts-ext nil ffi-p otel-p)) nil) acc))
+    (xa-air-m4b-tramp-try-unwind-ir-opts-ext acc ffi-p otel-p)))
+
 ;; Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets);
 ;; ffi-p selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
 (def xa-air-m4b-tramp-try-unwind-ir-td (acc tc-r15-p ffi-p)
-  (if tc-r15-p
-    (xa-air-m4b-ur-arena-r15-onto
-      (xa-rev-prepend (xa-air-m4b-patch-r15-try-loop (reverse (xa-air-m4b-tramp-try-unwind-ir-opts nil ffi-p)) nil) acc))
-    (xa-air-m4b-tramp-try-unwind-ir-opts acc ffi-p)))
+  (xa-air-m4b-tramp-try-unwind-ir-td-ext acc tc-r15-p ffi-p nil))
 
 ;; Emit M4b concurrency and sandbox trampolines for target flags: x86-64 Android (android-p, tc-r15) gets a raw-mode
 ;; `rt_jit_invoke_tramp` that tail-jumps to the entry with its arguments unpacked (the actor error hook runs through
@@ -1384,6 +1408,7 @@
          (sblj-p (not (fx= (fxand mask 256) 0)))
          (crc-p (not (fx= (fxand mask 512) 0)))
          (catch-p (not (fx= (fxand mask 1024) 0))) (wr-p (not (fx= (fxand mask 2048) 0))) (sse41-p (fxor (if (not (fx= (fxand mask 4096) 0)) 1 0) (if (not (fx= (fxand mask 8192) 0)) 2 0)))
+         (otel-p (not (fx= (fxand mask 65536) 0)))
          (a0 (xa-air-m4b-tramp-start-prefix-ir-opts dd-p sse41-p nil))
          (a1 (xa-asm a0 (jcc "e" (if cli-main-p ".Lm4b_exit0" ".Lm4b_nocli"))))
          (a2 (xa-air-m4b-tramp-start-custom-ir a1))
@@ -1392,7 +1417,7 @@
          (a5 (if cli-main-p a4 (xa-air-m4b-tramp-cli-call-ir a4)))
          (a6 (xa-air-m4b-tramp-clo-ir-shaken a5 nil gc-p tguard-p cvec-p wr-p))
          (a7 (cond
-               (try-p (xa-air-m4b-tramp-try-unwind-ir a6))
+               (try-p (xa-air-m4b-tramp-try-unwind-ir-opts-ext a6 nil otel-p))
                (catch-p (xa-air-m4b-tramp-catch-only-ir-td a6 nil))
                (t a6)))
          (a8 (cond

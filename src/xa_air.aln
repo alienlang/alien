@@ -379,6 +379,7 @@
     ((equal name "io+fs-rw") 5)
     ((equal name "trace+io") 1025)
     ((equal name "trace+io+exec") 1041)
+    ((equal name "trace+actors") 1056)
     (t 0)))
 ;; Decodes an 11-bit capability bitmask (0..2047) into its canonical ordered list of capability names.
 (def xa-air-cap-names (mask) -> xa-air-str-list

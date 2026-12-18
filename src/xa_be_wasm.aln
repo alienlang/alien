@@ -166,6 +166,10 @@
 ;; c-str scratch top, try_depth|err_flag, $tg_ssp, $tg_state} (aligned to 80 bytes).
 (def xa-be-wasm-host-rec-size () 80)
 
+;; Return the reentrant host-import recovery record size (`112` under `--otel`, `80` otherwise).
+(def xa-be-wasm-host-rec-size-mc (mc)
+  (if (not (null (xa-be-wasm-fn-info "rt_otel_wasm_restore_imp" mc))) 112 80))
+
 ;; Static message reported by rt_wasm_oob_trap (formatted like rt_fatal_str output).
 (def- xa-be-wasm-msg-oob () "LispError: Memory access out of bounds\n")
 
@@ -1675,15 +1679,21 @@
 ;; Load the innermost host import record into `lrec` (`i32`) using `ltmp` (`i32`) and restore $ssp, $fp, $g_tsb,
 ;; arena depth, FFI cleanup head, and c-str top.
 (def xa-be-wasm-restore-imp-rec-at (lrec ltmp mc acc)
-  (let ((rec (xa-obj-wasm-local-get lrec nil)))
-    (xa-be-wasm-asm acc
-      (gget (xa-be-wasm-g-imp-rec)) (op 167) (lset lrec)
-      (lget lrec) (op 173) (gset (xa-be-wasm-g-ssp))
-      (lget lrec) (mem 41 3 8) (gset (xa-be-wasm-g-fp))
-      (xa-be-wasm-sync-tsb-from-fp ltmp)
-      (xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc)
-      (xa-be-wasm-unwind-ffi-to (xa-obj-wasm-mem 41 3 24 rec) mc)
-      (xa-be-wasm-set-cstr-top (xa-obj-wasm-mem 41 3 32 rec) mc))))
+  (let* ((rec (xa-obj-wasm-local-get lrec nil))
+         (or-info (xa-be-wasm-fn-info "rt_otel_wasm_restore_imp" mc))
+         (a0 (xa-be-wasm-asm acc
+               (gget (xa-be-wasm-g-imp-rec)) (op 167) (lset lrec)
+               (lget lrec) (op 173) (gset (xa-be-wasm-g-ssp))
+               (lget lrec) (mem 41 3 8) (gset (xa-be-wasm-g-fp))
+               (xa-be-wasm-sync-tsb-from-fp ltmp)
+               (xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc)
+               (xa-be-wasm-unwind-ffi-to (xa-obj-wasm-mem 41 3 24 rec) mc)
+               (xa-be-wasm-set-cstr-top (xa-obj-wasm-mem 41 3 32 rec) mc))))
+    (if (null or-info) a0
+      (xa-be-wasm-asm a0
+        (i64 (xa-be-wasm-tc-base)) (lget lrec) (mem 41 3 80)
+        (lget lrec) (mem 41 3 88) (lget lrec) (mem 41 3 96)
+        (call (nth 0 or-info))))))
 
 (def xa-be-wasm-restore-imp-rec (mc acc)
   (xa-be-wasm-restore-imp-rec-at 0 1 mc acc))
@@ -1723,7 +1733,10 @@
                  (i32 0) (gset (xa-be-wasm-g-tsb))
                  (xa-be-wasm-unwind-arena-to zero mc)
                  (xa-be-wasm-unwind-ffi-to zero mc)
-                 (xa-be-wasm-set-cstr-top zero mc)))
+                 (xa-be-wasm-set-cstr-top zero mc)
+                 (xa-be-wasm-acc-append
+                   (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_idle_exit" mc)))
+                     (if (null oi) nil (xa-be-wasm-asm nil (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi))))))))
          (core (if (xa-be-wasm-has-imp-p mc)
                  (xa-be-wasm-asm nil
                    (gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64)
@@ -2252,6 +2265,15 @@
 ;; runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
 ;; exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
 ;; top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
+;; Emit top-level idle-exit OTel recovery strictly when returning to IDLE with `$imp_rec == 0` (`is_idle_host_exit = 1`).
+(def- xa-be-wasm-otel-idle-if (mc acc)
+  (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_idle_exit" mc)))
+    (if (null oi)
+      acc
+      (if (xa-be-wasm-has-imp-p mc)
+        (xa-be-wasm-asm acc (gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi)) (end))
+        (xa-be-wasm-asm acc (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi)))))))
+
 (def- xa-be-wasm-helper-guard-ex (sv bt body dflt edflt mc)
   (if (xa-be-wasm-o mc "no-eh")
     (xa-be-wasm-asm nil (xa-be-wasm-enter-dflt edflt mc) (xa-be-wasm-save-state sv mc) (xa-be-wasm-acc-append body)
@@ -2259,8 +2281,8 @@
     (xa-be-wasm-asm nil
       (xa-be-wasm-enter-dflt edflt mc) (xa-be-wasm-save-state sv mc)
       (try bt) (xa-be-wasm-acc-append body)
-      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-acc-append dflt)
-      (catch-all) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave-mc mc) (rethrow 0) (end)
+      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-otel-idle-if mc) (xa-be-wasm-acc-append dflt)
+      (catch-all) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-otel-idle-if mc) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave-mc mc) (rethrow 0) (end)
       (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave-mc mc))))
 
 (def xa-be-wasm-helper-guard (sv bt body dflt mc) (xa-be-wasm-helper-guard-ex sv bt body dflt dflt mc))

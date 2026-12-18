@@ -69,7 +69,7 @@
                   (if (equal (str (car args)) vname) t (xa-euv-loop (cons (nth 1 args) rem) vname)))
                  ((equal hn "__xa_uniq") (xa-euv-loop (if (pairp (cdr args)) (cons (nth 1 args) rem) rem) vname))
                  ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "__xa_while")
-                    (equal hn "catch-return") (equal hn "return-val") (equal hn "values") (equal hn "with-arena"))
+                    (equal hn "catch-return") (equal hn "return-val") (equal hn "values") (equal hn "with-arena") (equal hn "__xa_otel_end"))
                   (xa-euv-loop (xa-rev-prepend args rem) vname))
                  ((equal hn vname) t)
                  (t (xa-euv-loop (xa-rev-prepend args rem) vname)))))))))))
@@ -103,7 +103,7 @@
 ;; Control-flow and dynamic-call heads (`lambda`, `__xa_setq`, `__xa_while`, `with-arena`, `catch-return`,
 ;; `funcall`) barred from `-O2` inlining.
 (def- xa-o2-inline-banned-head-p (hname)
-  (if (or (equal hname "lambda") (equal hname "__xa_setq") (equal hname "__xa_while") (equal hname "with-arena"))
+  (if (or (equal hname "lambda") (equal hname "__xa_setq") (equal hname "__xa_while") (equal hname "with-arena") (equal hname "__xa_otel_end"))
     t
     (or (equal hname "catch-return") (equal hname "return-val") (equal hname "funcall"))))
 
@@ -424,7 +424,7 @@
          nil
          (let ((nshads (xa-o2-sc-add-list (car args) shads)))
            (xa-o2-sc-seq (cdr args) (cons 0 1) nshads t nil nil (cons (list 13) kstk) slname sn in jn))))
-      ((or (equal hn "__xa_while") (equal hn "with-arena")) nil)
+      ((or (equal hn "__xa_while") (equal hn "with-arena") (equal hn "__xa_otel_end")) nil)
       ((equal hn "__xa_uniq")
        (if (pairp (cdr args)) (xa-o2-sc-eval (nth 1 args) shads in-lam kstk slname sn in jn) nil))
       ((or (equal hn "catch-return") (equal hn "return-val"))
@@ -1173,7 +1173,7 @@
        (cond
          ((equal hn "quote")
           (xa-o2-sf-cont (and (equal argc 1) (numberp (car args)) (xa-fixnum-fits (car args))) kstk sfctx))
-         ((or (equal hn "progn") (equal hn "with-arena"))
+         ((or (equal hn "progn") (equal hn "with-arena") (equal hn "__xa_otel_end"))
           (if (null args)
             (xa-o2-sf-cont nil kstk sfctx)
             (xa-o2-sf-eval (xa-typ-last-expr args) sfenv lex tenv kstk sfctx)))
@@ -1495,7 +1495,7 @@
                        (nsf (xa-o2-sfenv-shadow vars sfenv)))
                   (xa-o2-tf-loop (cons (list (nth 1 args) lex tenv sfenv) (xa-o2-tf-push-xs (cdr (cdr args)) nlex ntenv nsf rem)) totalset tstate funs ftypes stypes globs mset))))
              ((or (equal hn "lambda") (equal hn "funcall") (equal hn "apply") (equal hn "catch-return")
-                (equal hn "return-val") (equal hn "with-arena") (equal hn "__xa_while") (equal hn "__xa_setq")
+                (equal hn "return-val") (equal hn "with-arena") (equal hn "__xa_otel_end") (equal hn "__xa_while") (equal hn "__xa_setq")
                 (equal hn "__xa_uniq") (xa-internal-op-name-p hn))
               nil)
              ((not (null (xa-sb-has-p hn lex))) nil)
@@ -2022,7 +2022,7 @@
                  ((equal hn "__xa_uniq")
                   (xa-o2-fv-add (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem) fvs))
                  ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "__xa_while")
-                      (equal hn "catch-return") (equal hn "return-val") (equal hn "values") (equal hn "with-arena"))
+                      (equal hn "catch-return") (equal hn "return-val") (equal hn "values") (equal hn "with-arena") (equal hn "__xa_otel_end"))
                   (xa-o2-fv-add (xa-push-exprs-with shad rem args) fvs))
                  (t
                   (xa-o2-fv-add (xa-push-exprs-with shad rem args)
@@ -2279,7 +2279,7 @@
 (def xa-o2-special-head-p (hn)
   (xa-str-in hn
     "if" "and" "or" "progn" "__xa_while" "catch-return" "return-val" "values"
-    "with-arena" "let" "let*" "cond" "case" "mv-let" "lambda" "__xa_setq"
+    "with-arena" "__xa_otel_end" "let" "let*" "cond" "case" "mv-let" "lambda" "__xa_setq"
     "quote" "__xa_vec_lit" "__xa_uniq"))
 
 ;; Extracts the variable name of a symbol copy-prop RHS (returning nil for `nil` or non-symbols) for capture checking.
@@ -2414,7 +2414,7 @@
 ;; Identifies control/internal heads (`if`, `progn`, `and`, `or`, `__xa_*`) that are never substituted as
 ;; call-position variables.
 (def xa-o2-noncall-head-p (hn)
-  (or (xa-str-in hn "if" "progn" "and" "or" "__xa_while" "values" "with-arena" "catch-return" "return-val")
+  (or (xa-str-in hn "if" "progn" "and" "or" "__xa_while" "values" "with-arena" "__xa_otel_end" "catch-return" "return-val")
       (xa-internal-op-name-p hn)))
 
 ;; Special-form dispatcher for `-O2` substitution; wraps call-head variable replacements in `(progn repl)`
