@@ -482,43 +482,69 @@
     (let ((cl (car cls)))
       (xa-otel-has-push-case (cdr cls) (if (pairp cl) (xa-rev-prepend (cdr cl) stk) stk)))))
 
-;; Fast explicit-stack AST check returning true iff any unshadowed OTel form or `otel-kv-*` symbol appears in `stk`.
-(def- xa-otel-has-forms-stk-p (stk funs exts)
-  (if (null stk)
-    nil
-    (let ((x (car stk)) (rem (cdr stk)))
+;; Build the 39-entry symbol hash map for O(1) interned-symbol presence checks (zero `str` conversion per AST node).
+(def- xa-otel-build-sym-map-loop (syms m)
+  (if (null syms) m (xa-otel-build-sym-map-loop (cdr syms) (put m (car syms) t))))
+
+;; Return a 39-entry map of all Layer A OTel form and `otel-kv-*` symbols.
+(def- xa-otel-sym-map ()
+  (xa-otel-build-sym-map-loop
+    '(otel-enabled-p with-span with-span-kind trace-event trace-attr trace-link otel-span-set-status
+      otel-ctx-get otel-ctx-tracestate otel-ctx-baggage otel-with-ctx otel-claim-drain-cap
+      otel-release-drain-cap otel-set-sampler-cfg otel-ring-drain otel-provider-activate
+      otel-provider-begin-shutdown otel-provider-finish-shutdown otel-flush-fence-begin
+      otel-flush-fence-check otel-with-sync-op otel-ring-drain-op otel-ack-export-op
+      otel-finish-shutdown-op otel-stats-snapshot otel-refresh-clock-offset otel-seed-prng
+      otel-allow-degraded-prng otel-incarnation-status otel-after-fork
+      otel-kv-i64 otel-kv-int otel-kv-bool otel-kv-f64 otel-kv-str otel-kv-bytes
+      otel-kv-empty otel-kv-array otel-kv-kvlist)
+    (map)))
+
+;; Zero-alloc spine AST scanner returning true iff any unshadowed OTel symbol in `sym-m` appears in `xs` or `stk`.
+(def- xa-otel-has-scan-list (xs stk sym-m funs exts)
+  (if (null (pairp xs))
+    (if (null stk)
+      nil
+      (xa-otel-has-scan-list (car stk) (cdr stk) sym-m funs exts))
+    (let ((x (car xs)) (nxt (cdr xs)))
       (cond
         ((symbolp x)
-         (let ((sn (str x)))
-           (if (and (xa-otel-any-name-p sn) (not (xa-otel-shadowed-p sn nil funs exts)))
-             t
-             (xa-otel-has-forms-stk-p rem funs exts))))
+         (if (and (has sym-m x) (not (xa-otel-shadowed-p (str x) nil funs exts)))
+           t
+           (xa-otel-has-scan-list nxt stk sym-m funs exts)))
         ((pairp x)
          (let ((hd (car x)))
            (cond
              ((and (symbolp hd) (or (eq hd 'quote) (eq hd '__xa_vec_lit)))
-              (xa-otel-has-forms-stk-p rem funs exts))
+              (xa-otel-has-scan-list nxt stk sym-m funs exts))
              ((and (symbolp hd) (eq hd 'case) (pairp (cdr x)))
-              (xa-otel-has-forms-stk-p (cons (nth 1 x) (xa-otel-has-push-case (cdr (cdr x)) rem)) funs exts))
-             (t (xa-otel-has-forms-stk-p (cons hd (cons (cdr x) rem)) funs exts)))))
-        (t (xa-otel-has-forms-stk-p rem funs exts))))))
+              (let ((s1 (if (pairp nxt) (cons nxt stk) stk)))
+                (xa-otel-has-scan-list (cons (nth 1 x) nil) (xa-otel-has-push-case (cdr (cdr x)) s1) sym-m funs exts)))
+             (t
+              (xa-otel-has-scan-list x (if (pairp nxt) (cons nxt stk) stk) sym-m funs exts)))))
+        (t (xa-otel-has-scan-list nxt stk sym-m funs exts))))))
+
+;; Fast explicit-stack AST check returning true iff any unshadowed OTel form or `otel-kv-*` symbol appears in `stk`.
+(def- xa-otel-has-forms-stk-p (stk funs exts)
+  (xa-otel-has-scan-list stk nil (xa-otel-sym-map) funs exts))
 
 ;; Fast module-level OTel presence scan across `xcmfuns` and `xcmtops` for O(1) skip when absent.
-(def- xa-otel-has-forms-funs-p (names funs exts)
+(def- xa-otel-has-forms-funs-p (names funs exts sym-m)
   (if (null names)
     nil
     (let ((hit (xa-sb-get (car names) funs)))
-      (if (and (not (null hit)) (xa-otel-has-forms-stk-p (nth 3 (cdr hit)) funs exts))
+      (if (and (not (null hit)) (xa-otel-has-scan-list (nth 3 (cdr hit)) nil sym-m funs exts))
         t
-        (xa-otel-has-forms-funs-p (cdr names) funs exts)))))
+        (xa-otel-has-forms-funs-p (cdr names) funs exts sym-m)))))
 
 ;; True iff module `mod` contains any unshadowed Layer A OTel form or `otel-kv-*` constructor.
 (def xa-otel-has-forms-mod-p (mod)
   (let* ((funs (xa-cmod-xcmfuns mod))
          (tt0 (xa-cmod-typtbl mod))
-         (exts (if (null tt0) nil (car (cdr tt0)))))
-    (or (xa-otel-has-forms-funs-p (xa-cmod-xcmfunord mod) funs exts)
-        (xa-otel-has-forms-stk-p (xa-cmod-xcmtops mod) funs exts))))
+         (exts (if (null tt0) nil (car (cdr tt0))))
+         (sym-m (xa-otel-sym-map)))
+    (or (xa-otel-has-forms-funs-p (xa-cmod-xcmfunord mod) funs exts sym-m)
+        (xa-otel-has-scan-list (xa-cmod-xcmtops mod) nil sym-m funs exts))))
 
 ;; Remove list of variable names `ns` from AVL map `mp` (used when lexical bindings shadow an outer token).
 (def- xa-otel-avl-drop-list (ns mp)
