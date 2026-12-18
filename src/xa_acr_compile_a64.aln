@@ -1059,7 +1059,7 @@
                   (or1 (xa-obj-a64-compile-fns opt-fns merged-lbls opt-dm cmod1p ra-tgt nil))
                   (cmod2 (car or1))
                   (opt-irs (cdr or1))
-                  (ipr (xa-be-a64-init-program-ir cmod2 top-fn fn-lbl-map))
+                  (ipr (xa-be-a64-init-program-qs-dispatch cmod2 top-fn fn-lbl-map lib-p1))
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
