@@ -480,7 +480,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L56):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L799)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L802)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L60):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
@@ -533,7 +533,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(error msg ...)`
   - **Cap:** `pure`
   - **Description:** Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`.
-- **[`xa-try`](../src/xa_comp_mod_tramp.aln#L1037):**
+- **[`xa-try`](../src/xa_comp_mod_tramp.aln#L1057):**
   - **Signature:** `(xa-try thunk)`
   - **Cap:** `!try`
   - **Description:** Invoke 0-arg closure `thunk`, returning `#(ok val)` on success or `#(err msg)` on `LispError` (`val` types as `any`, so thunks returning values with effect/refinement obligations are rejected). **Nestable** across x86-64, AArch64, and `alien-eval` (isolating `catch-return`, `with-arena`, and `xa-jit-call` arenas while preserving `recv-match` stashes). Independent of `!jit`; disallowed inside `xa-jit-sandbox*` (`"xa-try is not available inside a sandbox"`).

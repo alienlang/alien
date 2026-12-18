@@ -76,7 +76,7 @@
                    (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p alts par-p))))
       (if (not (null fast))
         fast
-        (let* ((roots1 (if otel-p (cons "rt_otel_retire_tc" (cons "rt_otel_unwind_to_depth" roots)) roots))
+        (let* ((roots1 (if otel-p (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_enter" "rt_otel_catch_exit" "rt_otel_catch_unwind") roots) roots))
                (r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots1 link-mode index))
                (v1 (nth 4 r1)))
           (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" v1)
@@ -165,7 +165,7 @@
          ;; Every caller's `bclo-refs0` already holds the closures of `cmod0b`'s data and quotes, which the merge would
          ;; drop as duplicates, so only the runtime routines and runtime data are scanned here.
          (bclo-refs (cond
-                      (uses-jit-p (map-keys bclo-tbl))
+                      (uses-jit-p (xa-air-rt-bclo-keys-for bclo-tbl (xa-cmod-otel-p cmod0b)))
                       ((pairp (nth 5 raw))
                        (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-bclo-refs-from-lists (nth 2 rpr) (car (nth 5 raw)))))
                       (t
