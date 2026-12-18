@@ -27,11 +27,13 @@
 (def- to-fx ((x int)) -> i64
   (if (fixnump x) (fx+ x 0) 0))
 
-;; Validates a Wasm32 linear-memory span [p, p + n) in full-width int before narrowing.
+;; Validates a Wasm32 linear-memory span [p, p + n) in full-width int (non-inlined under -Os).
 (def- span-range-ok? ((p int) (n int)) -> bool
-  (and (fixnump p) (fixnump n)
-       (fx> p 0) (fx>= n 0) (fx<= p 4294967295) (fx<= n 268435456)
-       (fx<= n (fx- 4294967295 p))))
+  (cond
+    ((or (not (fixnump p)) (not (fixnump n))) nil)
+    ((or (fx<= p 0) (fx< n 0) (fx> p 4294967295) (fx> n 268435456) (fx> n (fx- 4294967295 p))) nil)
+    ((fx> n 0) (span-range-ok? p 0))
+    (t t)))
 
 ;; Verifies a range-checked Wasm32 linear-memory span [p, p + n) against live memory.size.
 ;; Note: wasm32-web forbids !try and has no user-level memory.size builtin, so out-of-live-memory
@@ -40,12 +42,14 @@
   (ffi-ptr-add p n)
   0)
 
-;; Returns true iff two positive Wasm32 linear-memory spans [p1, p1+n1) and [p2, p2+n2) do not overlap.
+;; Returns true iff two positive Wasm32 linear-memory spans [p1, p1+n1) and [p2, p2+n2) do not overlap (non-inlined).
 (def- spans-disjoint? ((p1 int) (n1 int) (p2 int) (n2 int)) -> bool
-  (and (fixnump p1) (fixnump n1) (fixnump p2) (fixnump n2)
-       (not (fx= p1 p2))
-       (or (fx<= (fx+ p1 n1) p2)
-           (fx<= (fx+ p2 n2) p1))))
+  (cond
+    ((or (not (fixnump p1)) (not (fixnump n1)) (not (fixnump p2)) (not (fixnump n2))) nil)
+    ((fx= p1 p2) nil)
+    ((and (fx> (fx+ p1 n1) p2) (fx> (fx+ p2 n2) p1)) nil)
+    ((fx> n1 0) (spans-disjoint? p1 0 p2 0))
+    (t t)))
 
 ;; Zeroes 24-byte meta_ptr, records error msg, and returns rc.
 (def- fail-meta! ((meta-ptr int) (rc i64) (msg str)) -> i64 !ffi
@@ -97,6 +101,10 @@
   (moutb i64)
   (auto-orient bool))
 
+;; Non-inlined Result Err builder for wire limits parsing (keeps parse-wire-limits compact).
+(def- err-wl ((msg str)) -> (res/Result WireLimits str)
+  (if (fx< (len msg) 0) (err-wl msg) (res/Err msg)))
+
 ;; Parses and strictly validates the 56-byte (7x u64 LE) limits_ptr wire layout.
 (def- parse-wire-limits ((raw str)) -> (res/Result WireLimits str)
   (bind (mw ok0) (read-u64-masked raw 0 4294967295)
@@ -109,12 +117,12 @@
                     (moutb (bytes-u32-at raw 52)))
                 (cond
                   ((not (and ok0 ok1 ok2 ok3 ok4 ok5))
-                   (res/Err "amm: limits field out of range"))
+                   (err-wl "amm: limits field out of range"))
                   ((not (fx= (fxand f-lo 4294967294) 0))
-                   (res/Err "amm: limits reserved flag bits must be zero"))
+                   (err-wl "amm: limits reserved flag bits must be zero"))
                   ((or (fx< mw 1) (fx< mh 1) (fx< mpx 1) (fx< mb 1)
                        (fx< mfr 1) (fx< minb 1) (fx< moutb 1))
-                   (res/Err "amm: limits fields must be >= 1"))
+                   (err-wl "amm: limits fields must be >= 1"))
                   (t
                    (res/Ok (make-WireLimits mw mh mpx mb mfr minb moutb (fx= f-lo 1)))))))))))))
 
@@ -137,24 +145,19 @@
       (if (fx> n 67108864)
         (set-err -3 "amm: input exceeds 64 MiB exif_orientation limit")
         (let* ((data (ffi-read-str in-ptr n))
-               (fmt (mdc/sniff-format data)))
-          (cond
-            ((or (eq fmt 'jpeg)
-                 (and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
-             (match (mex/exif-jpeg-orientation data)
-               ((res/Ok o) (ok-ret o))
-               ((res/Err e) (set-err (classify-decode-err e) e))))
-            ((eq fmt 'webp)
-             (match (mex/exif-webp-orientation data)
-               ((res/Ok o) (ok-ret o))
-               ((res/Err e) (set-err (classify-decode-err e) e))))
-            ((eq fmt 'png)
-             (match (mex/exif-png-orientation data)
-               ((res/Ok o) (ok-ret o))
-               ((res/Err e) (set-err (classify-decode-err e) e))))
-            ((or (eq fmt 'gif) (eq fmt 'bmp))
-             (ok-ret 1))
-            (t (set-err -2 "amm: unsupported image format"))))))))
+               (fmt (mdc/sniff-format data))
+               (ores
+                (cond
+                  ((or (eq fmt 'jpeg)
+                       (and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
+                   (mex/exif-jpeg-orientation data))
+                  ((eq fmt 'webp) (mex/exif-webp-orientation data))
+                  ((eq fmt 'png) (mex/exif-png-orientation data))
+                  ((or (eq fmt 'gif) (eq fmt 'bmp)) (res/Ok 1))
+                  (t (res/Err "amm: unsupported image format")))))
+          (match ores
+            ((res/Ok o) (ok-ret o))
+            ((res/Err e) (set-err (classify-decode-err e) e))))))))
 
 ;; Executes decoded image transfer into out_ptr and meta_ptr after span and limits validation.
 (def- decode-run ((in-ptr int) (in-n i64) (wl WireLimits) (out-ptr int) (out-cap i64) (meta-ptr int)) -> i64 !ffi

@@ -74,6 +74,18 @@
     (preflight-work i64)
     (rem-work i64))
 
+  ;; Non-inlined Result Err builder for PngBudget admission (prevents -Os inlining & ret-sroa bloat).
+  (def- err-pbud ((msg str)) -> (res/Result PngBudget str)
+    (if (fx< (len msg) 0) (err-pbud msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for Frame decode entrypoints.
+  (def- err-dframe ((msg str)) -> (res/Result mf/Frame str)
+    (if (fx< (len msg) 0) (err-dframe msg) (res/Err msg)))
+
+  ;; Non-inlined Result Err builder for DecodedMedia dispatchers.
+  (def- err-dm ((msg str)) -> (res/Result DecodedMedia str)
+    (if (fx< (len msg) 0) (err-dm msg) (res/Err msg)))
+
   ;; Reads big-endian unsigned 32-bit integer from string s at offset pos via single LE load + byte swap.
   (def- u32be ((s str) (pos i64)) -> i64
     (let ((v (bytes-u32-at s pos)))
@@ -96,7 +108,7 @@
   ;; Conservative vector-of-buffers working bytes: n * (cap-align(elem-sz) + 96) + cap-align(8 * n).
   (def- vec-table-bytes ((n i64) (elem-sz i64)) -> i64
     (bsum4 (mf/sat-bytes-mul n (mf/cap-align elem-sz))
-           (mf/cap-align (fx* 8 n))
+           (mf/cap-align (fxshl n 3))
            (mf/sat-bytes-mul 96 n) 0))
 
   ;; Raw scanline payload bytes (excluding filter byte) for width w, color type ct, bit depth bd.
@@ -129,7 +141,7 @@
 
   ;; Maps PNG chunk preflight error code to a single Result Err allocation.
   (def- png-walk-err ((code i64)) -> (res/Result PngBudget str)
-    (res/Err
+    (err-pbud
       (cond
         ((fx= code 1) "png: missing IEND chunk")
         ((fx= code 2) "media: work limit exceeded during admission")
@@ -165,15 +177,23 @@
              (b-fb-tot (bsum4 b-joined b-pages (mf/cap-align exp-s) 65536))
              (b-inf-pk (if (fx> b-def-tot b-fb-tot) b-def-tot b-fb-tot)))
         (if (fx> b-join-pk b-inf-pk) b-join-pk b-inf-pk))
-      (bsum4 (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 ne-idat-cnt))) b-pages 131072 0)))
+      (bsum4 (mf/sat-bytes-mul 2 (mf/cap-align (fxshl ne-idat-cnt 3))) b-pages 131072 0)))
 
-  ;; Computes conservative PNG working-bytes and work totals after zero-alloc chunk preflight.
-  (def- finalize-png-budget ((dlen i64) (w i64) (h i64) (ct i64) (bd i64) (im i64)
-                             (exp-s i64) (plte-n i64) (has-trns? bool)
-                             (idat-cnt i64) (ne-idat-cnt i64) (tot-idat i64)
-                             (w-pf i64) (rem-work i64)
-                             (flim mf/FrameLimits) (enforce-flim? bool)) -> (res/Result PngBudget str)
-    (let* ((out-ch (cond
+  ;; Computes conservative PNG working-bytes and work totals after zero-alloc chunk preflight (8 packed params).
+  (def- finalize-png-budget ((flim mf/FrameLimits) (dlen-plte i64) (p-ihdr i64)
+                             (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem-work i64)) -> (res/Result PngBudget str)
+    (let* ((dlen (fxand dlen-plte 34359738367))
+           (plte-n (fxshr dlen-plte 35))
+           (w (fxand p-ihdr 2097151))
+           (h (fxand (fxshr p-ihdr 21) 2097151))
+           (ct (fxand (fxshr p-ihdr 42) 7))
+           (bd (fxand (fxshr p-ihdr 45) 31))
+           (im (fxand (fxshr p-ihdr 50) 1))
+           (has-trns? (fx= (fxand (fxshr p-ihdr 52) 1) 1))
+           (enforce-flim? (fx= (fxand (fxshr p-ihdr 53) 1) 1))
+           (idat-cnt (fxand p-icnt 1073741823))
+           (ne-idat-cnt (fxshr p-icnt 30))
+           (out-ch (cond
                      ((fx= ct 0) (if has-trns? 2 1))
                      ((or (fx= ct 2) (fx= ct 3)) (if has-trns? 4 3))
                      ((fx= ct 4) 2)
@@ -185,12 +205,8 @@
       (cond
         ((fx< hard-bytes 0) (png-walk-err 14))
         ((and enforce-flim?
-              (or (fx< (mg/check-dims-bytes w h out-ch out-depth
-                         (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                         (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim)) 0)
-                  (fx< (mg/check-dims-bytes w h norm-ch 8
-                         (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                         (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim)) 0)))
+              (or (fx< (mf/frame-check-dims w h out-ch out-depth flim) 0)
+                  (fx< (mf/frame-check-dims w h norm-ch 8 flim) 0)))
          (png-walk-err 15))
         ((and enforce-flim? (or (fx> hard-bytes 268435456) (fx> (fx* (fx* w h) norm-ch) 268435456)))
          (png-walk-err 16))
@@ -230,70 +246,75 @@
            (res/Ok (make-PngBudget w h out-ch out-depth norm-ch exp-s tot-idat
                                    b-png w-png w-pf rem-work)))))))
 
-  ;; Zero-allocation PNG chunk preflight walk debiting 32 work units before each chunk header.
-  (def- walk-png-chunks ((data str) (pos i64) (dlen i64)
-                         (w i64) (h i64) (ct i64) (bd i64) (im i64) (exp-s i64)
-                         (saw-ihdr? bool) (plte-n i64) (has-trns? bool)
-                         (idat-cnt i64) (ne-idat-cnt i64) (tot-idat i64)
-                         (w-pf i64) (rem i64)
-                         (flim mf/FrameLimits) (enforce-flim? bool)) -> (res/Result PngBudget str)
-    (cond
-      ((fx>= pos dlen) (png-walk-err 1))
-      ((fx< rem 32) (png-walk-err 2))
-      ((fx> (fx+ pos 12) dlen) (png-walk-err 3))
-      (t
-       (let* ((rem1 (fx- rem 32))
-              (w-pf1 (mf/sat-work-add w-pf 32))
-              (clen (u32be data pos))
-              (tpos (fx+ pos 4))
-              (dpos (fx+ pos 8))
-              (next (fx+ dpos (fx+ clen 4))))
-         (cond
-           ((or (fx>= clen 2147483648) (fx> next dlen)) (png-walk-err 4))
-           ((not saw-ihdr?)
-            (if (or (not (string-eq-at data tpos "IHDR")) (not (fx= clen 13)))
-              (png-walk-err 5)
-              (let* ((iw (u32be data dpos))
-                     (ih (u32be data (fx+ dpos 4)))
-                     (ibd (byte data (fx+ dpos 8)))
-                     (ict (byte data (fx+ dpos 9)))
-                     (icomp (byte data (fx+ dpos 10)))
-                     (ifilt (byte data (fx+ dpos 11)))
-                     (iim (byte data (fx+ dpos 12)))
-                     (es (pg/png-expected-bytes iw ih ict ibd iim)))
-                (cond
-                  ((or (not (fx= icomp 0)) (not (fx= ifilt 0))) (png-walk-err 6))
-                  ((fx<= es 0) (png-walk-err 7))
-                  (t (walk-png-chunks data next dlen iw ih ict ibd iim es t
-                                      0 nil 0 0 0 w-pf1 rem1 flim enforce-flim?))))))
-           ((string-eq-at data tpos "IHDR") (png-walk-err 8))
-           ((string-eq-at data tpos "PLTE")
-            (if (or (fx< clen 3) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
-              (png-walk-err 9)
-              (walk-png-chunks data next dlen w h ct bd im exp-s t
-                               (fx/ clen 3) has-trns? idat-cnt ne-idat-cnt tot-idat
-                               w-pf1 rem1 flim enforce-flim?)))
-           ((string-eq-at data tpos "tRNS")
-            (let ((eff-trns (or has-trns? (fx= ct 0) (fx= ct 2) (and (fx= ct 3) (fx> clen 0)))))
-              (walk-png-chunks data next dlen w h ct bd im exp-s t
-                               plte-n eff-trns idat-cnt ne-idat-cnt tot-idat
-                               w-pf1 rem1 flim enforce-flim?)))
-           ((string-eq-at data tpos "IDAT")
-            (walk-png-chunks data next dlen w h ct bd im exp-s t
-                             plte-n has-trns? (fx+ idat-cnt 1)
-                             (if (fx> clen 0) (fx+ ne-idat-cnt 1) ne-idat-cnt)
-                             (fx+ tot-idat clen) w-pf1 rem1 flim enforce-flim?))
-           ((string-eq-at data tpos "IEND")
-            (cond
-              ((not (fx= clen 0)) (png-walk-err 10))
-              ((not (fx= next dlen)) (png-walk-err 11))
-              ((fx= idat-cnt 0) (png-walk-err 12))
-              ((fx= ne-idat-cnt 0) (png-walk-err 13))
-              (t (finalize-png-budget dlen w h ct bd im exp-s plte-n has-trns?
-                                      idat-cnt ne-idat-cnt tot-idat w-pf1 rem1 flim enforce-flim?))))
-           (t (walk-png-chunks data next dlen w h ct bd im exp-s t
-                               plte-n has-trns? idat-cnt ne-idat-cnt tot-idat
-                               w-pf1 rem1 flim enforce-flim?)))))))
+  ;; Zero-allocation PNG chunk preflight walk debiting 32 work units before each chunk header (9 packed params).
+  (def- walk-png-chunks ((data str) (flim mf/FrameLimits) (pos-plte i64) (p-ihdr i64)
+                         (p-icnt i64) (exp-s i64) (tot-idat i64) (w-pf i64) (rem i64)) -> (res/Result PngBudget str)
+    (let ((dlen (len data))
+          (pos (fxand pos-plte 34359738367))
+          (plte-hi (fxand pos-plte -34359738368)))
+      (cond
+        ((fx>= pos dlen) (png-walk-err 1))
+        ((fx< rem 32) (png-walk-err 2))
+        ((fx> (fx+ pos 12) dlen) (png-walk-err 3))
+        (t
+         (let* ((rem1 (fx- rem 32))
+                (wpf1 (fx+ w-pf 32))
+                (clen (u32be data pos))
+                (tpos (fx+ pos 4))
+                (dpos (fx+ pos 8))
+                (next (fx+ dpos (fx+ clen 4)))
+                (saw-ihdr? (fx= (fxand (fxshr p-ihdr 51) 1) 1)))
+           (cond
+             ((or (fx>= clen 2147483648) (fx> next dlen)) (png-walk-err 4))
+             ((not saw-ihdr?)
+              (if (or (not (string-eq-at data tpos "IHDR")) (not (fx= clen 13)))
+                (png-walk-err 5)
+                (let* ((iw (u32be data dpos))
+                       (ih (u32be data (fx+ dpos 4)))
+                       (ibd (byte data (fx+ dpos 8)))
+                       (ict (byte data (fx+ dpos 9)))
+                       (icomp (byte data (fx+ dpos 10)))
+                       (ifilt (byte data (fx+ dpos 11)))
+                       (iim (byte data (fx+ dpos 12)))
+                       (es (pg/png-expected-bytes iw ih ict ibd iim)))
+                  (cond
+                    ((or (not (fx= icomp 0)) (not (fx= ifilt 0))) (png-walk-err 6))
+                    ((fx<= es 0) (png-walk-err 7))
+                    (t
+                     (let* ((cw (if (fx> iw 1048577) 1048577 iw))
+                            (ch (if (fx> ih 1048577) 1048577 ih))
+                            (enf-bit (fxand p-ihdr 9007199254740992))
+                            (nihdr (fxor cw
+                                         (fxor (fxshl ch 21)
+                                               (fxor (fxshl ict 42)
+                                                     (fxor (fxshl ibd 45)
+                                                           (fxor (fxshl iim 50)
+                                                                 (fxor 2251799813685248 enf-bit))))))))
+                       (walk-png-chunks data flim next nihdr 0 es 0 wpf1 rem1)))))))
+             ((string-eq-at data tpos "IHDR") (png-walk-err 8))
+             ((string-eq-at data tpos "PLTE")
+              (if (or (fx< clen 3) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
+                (png-walk-err 9)
+                (walk-png-chunks data flim (fxor next (fxshl (fx/ clen 3) 35)) p-ihdr p-icnt exp-s tot-idat wpf1 rem1)))
+             ((string-eq-at data tpos "tRNS")
+              (let* ((ct (fxand (fxshr p-ihdr 42) 7))
+                     (eff-trns (or (fx= ct 0) (fx= ct 2) (and (fx= ct 3) (fx> clen 0))))
+                     (nihdr (if eff-trns (fxor p-ihdr 4503599627370496) p-ihdr)))
+                (walk-png-chunks data flim (fxor next plte-hi) nihdr p-icnt exp-s tot-idat wpf1 rem1)))
+             ((string-eq-at data tpos "IDAT")
+              (let* ((ic1 (fx+ (fxand p-icnt 1073741823) 1))
+                     (ne0 (fxshr p-icnt 30))
+                     (ne1 (if (fx> clen 0) (fx+ ne0 1) ne0)))
+                (walk-png-chunks data flim (fxor next plte-hi) p-ihdr
+                                 (fxor ic1 (fxshl ne1 30)) exp-s (fx+ tot-idat clen) wpf1 rem1)))
+             ((string-eq-at data tpos "IEND")
+              (cond
+                ((not (fx= clen 0)) (png-walk-err 10))
+                ((not (fx= next dlen)) (png-walk-err 11))
+                ((fx= (fxand p-icnt 1073741823) 0) (png-walk-err 12))
+                ((fx= (fxshr p-icnt 30) 0) (png-walk-err 13))
+                (t (finalize-png-budget flim (fxor dlen plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1))))
+             (t (walk-png-chunks data flim (fxor next plte-hi) p-ihdr p-icnt exp-s tot-idat wpf1 rem1))))))))
 
   ;; Shared PNG admission entry used by png-admit-budget, decode-image, and thumbnail.
   (def png-admit-budget-with ((data str) (mlim MediaLimits) (prior-work i64)
@@ -308,10 +329,9 @@
               ((not (eq (sniff-format data) 'png)) "png: invalid PNG signature")
               (t ""))))
       (if (fx> (len err) 0)
-        (res/Err err)
-        (walk-png-chunks data 8 dlen 0 0 0 0 0 0 nil 0 nil 0 0 0
-                         (mf/sat-work-add prior-work 8) (fx- rem0 8)
-                         (medialimits-flim mlim) enforce-flim?))))
+        (err-pbud err)
+        (walk-png-chunks data (medialimits-flim mlim) 8 (if enforce-flim? 9007199254740992 0)
+                         0 0 0 (mf/sat-work-add prior-work 8) (fx- rem0 8)))))
 
   ;; Standalone conservative PNG admission bound (zero heap allocations during preflight).
   (def png-admit-budget ((data str) (mlim MediaLimits)) -> (res/Result PngBudget str)
@@ -319,10 +339,9 @@
 
   ;; Decodes an admitted PNG and normalizes it to a Frame.
   (def decode-png-to-frame ((data str) (flim mf/FrameLimits)) -> (res/Result mf/Frame str)
-    (let ((r (png/png-decode-opts data (mi/frame-limits->image-limits flim))))
-      (if (res/err-p r)
-        (res/Err (res/err-err r))
-        (mi/image-to-frame (png/pngdecoded-image (res/ok-val r)) flim))))
+    (match (png/png-decode-opts data (mi/frame-limits->image-limits flim))
+      ((res/Err e) (err-dframe e))
+      ((res/Ok dec) (mi/image-to-frame (png/pngdecoded-image dec) flim))))
 
   ;; Fail-closed budgeted image decode: admits PNG with working-bytes + work bounds; rejects non-PNG.
   (def decode-image ((data str) (mlim MediaLimits)) -> (res/Result mf/Frame str)
@@ -337,39 +356,32 @@
               ((or (eq fmt 'jpeg) (eq fmt 'webp) (eq fmt 'gif) (eq fmt 'bmp)) "media: unsupported-budget")
               (t "media: unsupported image format"))))
       (if (fx> (len err) 0)
-        (res/Err err)
-        (let ((bres (png-admit-budget-with data mlim 16 t)))
-          (if (res/err-p bres)
-            (res/Err (res/err-err bres))
-            (let* ((bud (res/ok-val bres))
-                   (berr
-                    (cond
-                      ((fx> (pngbudget-working-bytes bud) (mf/pipelinelimits-max-working-bytes plim))
-                       "media: PNG working bytes exceed limit")
-                      ((fx> (pngbudget-work bud) (mf/pipelinelimits-max-work plim))
-                       "media: PNG work exceeds limit")
-                      (t ""))))
-              (if (fx> (len berr) 0)
-                (res/Err berr)
-                (decode-png-to-frame data flim))))))))
+        (err-dframe err)
+        (match (png-admit-budget-with data mlim 16 t)
+          ((res/Err e) (err-dframe e))
+          ((res/Ok bud)
+           (let ((berr
+                  (cond
+                    ((fx> (pngbudget-working-bytes bud) (mf/pipelinelimits-max-working-bytes plim))
+                     "media: PNG working bytes exceed limit")
+                    ((fx> (pngbudget-work bud) (mf/pipelinelimits-max-work plim))
+                     "media: PNG work exceeds limit")
+                    (t ""))))
+             (if (fx> (len berr) 0)
+               (err-dframe berr)
+               (decode-png-to-frame data flim))))))))
 
   ;; Builds WebP or generic CodecLimits (32 Mi pixels / 128 MiB for checked WebP APIs; 8 Mi pixels / 32 MiB otherwise).
   (def- media-webp-limits ((mlim MediaLimits) (mw i64) (mh i64) (webp-16mp? bool)) -> ic/CodecLimits
-    (let ((flim (medialimits-flim mlim))
-          (defc (ic/codec-default-limits)))
+    (let* ((flim (medialimits-flim mlim))
+           (mpx (mf/framelimits-max-pixels flim))
+           (mb (mf/framelimits-max-bytes flim))
+           (minb (medialimits-max-input mlim))
+           (mfr (medialimits-max-frames mlim))
+           (mblk (ic/codeclimits-max-blocks (ic/codec-default-limits))))
       (if webp-16mp?
-        (ic/codec-limits-webp mw mh
-                              (mf/framelimits-max-pixels flim)
-                              (mf/framelimits-max-bytes flim)
-                              (medialimits-max-input mlim)
-                              (medialimits-max-frames mlim)
-                              (ic/codeclimits-max-blocks defc))
-        (ic/codec-limits mw mh
-                         (mf/framelimits-max-pixels flim)
-                         (mf/framelimits-max-bytes flim)
-                         (medialimits-max-input mlim)
-                         (medialimits-max-frames mlim)
-                         (ic/codeclimits-max-blocks defc)))))
+        (ic/codec-limits-webp mw mh mpx mb minb mfr mblk)
+        (ic/codec-limits mw mh mpx mb minb mfr mblk))))
 
   ;; Builds CodecLimits from MediaLimits for GIF/BMP decoders.
   (def- media-codec-limits ((mlim MediaLimits)) -> ic/CodecLimits
@@ -388,32 +400,30 @@
   ;; Applies optional EXIF orientation to a decoded Frame and wraps DecodedMedia.
   (def- finish-decoded-frame ((fr-res (res/Result mf/Frame str)) (ori i64) (apply? bool)
                               (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result DecodedMedia str)
-    (if (res/err-p fr-res)
-      (res/Err (res/err-err fr-res))
-      (let ((fr0 (res/ok-val fr-res)))
-        (if apply?
-          (let ((ores (mf/frame-orient fr0 ori flim plim)))
-            (if (res/err-p ores)
-              (res/Err (res/err-err ores))
-              (res/Ok (make-DecodedMedia (res/ok-val ores) ori t))))
-          (res/Ok (make-DecodedMedia fr0 ori nil))))))
+    (match fr-res
+      ((res/Err e) (err-dm e))
+      ((res/Ok fr0)
+       (if apply?
+         (match (mf/frame-orient fr0 ori flim plim)
+           ((res/Err e) (err-dm e))
+           ((res/Ok fr1) (res/Ok (make-DecodedMedia fr1 ori t))))
+         (res/Ok (make-DecodedMedia fr0 ori nil))))))
 
   ;; Converts an Image Result to a normalized, optionally oriented DecodedMedia Result.
   (def- finish-decoded-image ((im-res (res/Result img/Image str)) (ori i64) (apply? bool)
                               (pre-flim mf/FrameLimits) (flim mf/FrameLimits)
                               (plim mf/PipelineLimits)) -> (res/Result DecodedMedia str)
-    (if (res/err-p im-res)
-      (res/Err (res/err-err im-res))
-      (finish-decoded-frame (mi/image-to-frame (res/ok-val im-res) pre-flim) ori apply? flim plim)))
+    (match im-res
+      ((res/Err e) (err-dm e))
+      ((res/Ok im)
+       (finish-decoded-frame (mi/image-to-frame im pre-flim) ori apply? flim plim))))
 
   ;; Validates post-orientation raster byte count against FrameLimits and 256 MiB cap, returning "" or error string.
   (def- check-post-orient-bytes ((sw i64) (sh i64) (nch i64) (swap? bool)
                                  (flim mf/FrameLimits) (fmt-err str)) -> str
     (let* ((rw (if swap? sh sw))
            (rh (if swap? sw sh))
-           (nbytes (mg/check-dims-bytes rw rh nch 8
-                     (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
-                     (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
+           (nbytes (mf/frame-check-dims rw rh nch 8 flim)))
       (cond
         ((fx< nbytes 0) fmt-err)
         ((fx> nbytes 268435456) "media: decoded raster exceeds 256 MiB frame limit")
@@ -426,23 +436,20 @@
            (apply? (and (not (eq orient-mode 'none)) (fx>= ori 2) (fx<= ori 8)))
            (swap? (and (not (eq orient-mode 'none)) (fx>= ori 5) (fx<= ori 8)))
            (pre-flim (pre-orient-flim flim swap?))
-           (jlim (img/image-limits-i64 (mf/framelimits-max-width pre-flim)
-                                       (mf/framelimits-max-height pre-flim)
-                                       (mf/framelimits-max-pixels flim)
-                                       (mf/framelimits-max-bytes flim)))
-           (jres (jpeg/jpeg-decode-opts data (jpeg/jpeg-opts jlim nil))))
-      (if (res/err-p jres)
-        (res/Err (res/err-err jres))
-        (let* ((im (jpeg/jpegdecoded-image (res/ok-val jres)))
-               (err
-                (if (fx> (img/image-chunk-rows im) 0)
-                  "media: decoded raster exceeds 256 MiB frame limit"
-                  (check-post-orient-bytes (img/image-width im) (img/image-height im)
-                                           (mi/image-norm-channels im) swap? flim
-                                           "media: post-orientation JPEG exceeds frame limits"))))
-          (if (fx> (len err) 0)
-            (res/Err err)
-            (finish-decoded-frame (mi/image-to-frame im pre-flim) ori apply? flim plim))))))
+           (jlim (mi/frame-limits->image-limits pre-flim)))
+      (match (jpeg/jpeg-decode-opts data (jpeg/jpeg-opts jlim nil))
+        ((res/Err e) (err-dm e))
+        ((res/Ok jdec)
+         (let* ((im (jpeg/jpegdecoded-image jdec))
+                (err
+                 (if (fx> (img/image-chunk-rows im) 0)
+                   "media: decoded raster exceeds 256 MiB frame limit"
+                   (check-post-orient-bytes (img/image-width im) (img/image-height im)
+                                            (mi/image-norm-channels im) swap? flim
+                                            "media: post-orientation JPEG exceeds frame limits"))))
+           (if (fx> (len err) 0)
+             (err-dm err)
+             (finish-decoded-frame (mi/image-to-frame im pre-flim) ori apply? flim plim)))))))
 
   ;; Decodes WebP reusing one bound ParsedWebpLayout for EXIF extraction, frame-cap admission, and frame-0 decode.
   (def- decode-webp-core ((data str) (mlim MediaLimits) (orient-mode sym)
@@ -452,23 +459,22 @@
            (orient-webp? (eq orient-mode 'all))
            (wflim (pre-orient-flim flim orient-webp?))
            (wlim (media-webp-limits mlim (mf/framelimits-max-width wflim)
-                                    (mf/framelimits-max-height wflim) webp-16mp?))
-           (parsed (if enforce-frame-cap
-                     (webp/webp-parse-riff-layout data wlim (medialimits-max-frames mlim))
-                     (webp/webp-parse-riff-layout-unlimited data wlim))))
-      (if (res/err-p parsed)
-        (res/Err (res/err-err parsed))
-        (let* ((pl (res/ok-val parsed))
-               (ly (webp/parsedwebplayout-layout pl))
-               (ori (res/result-unwrap-or (mex/exif-orientation-from-riff-layout pl) 1))
-               (apply? (and orient-webp? (fx>= ori 2) (fx<= ori 8)))
-               (swap? (and orient-webp? (fx>= ori 5) (fx<= ori 8)))
-               (err (check-post-orient-bytes (webp/rifflayout-cw ly) (webp/rifflayout-ch ly) 4 swap? flim
-                                             "media: post-orientation WebP exceeds frame limits")))
-          (if (fx> (len err) 0)
-            (res/Err err)
-            (finish-decoded-image (webp/webp-decode-with-layout pl t) ori apply?
-                                  (pre-orient-flim flim swap?) flim plim))))))
+                                    (mf/framelimits-max-height wflim) webp-16mp?)))
+      (match (if enforce-frame-cap
+               (webp/webp-parse-riff-layout data wlim (medialimits-max-frames mlim))
+               (webp/webp-parse-riff-layout-unlimited data wlim))
+        ((res/Err e) (err-dm e))
+        ((res/Ok pl)
+         (let* ((ly (webp/parsedwebplayout-layout pl))
+                (ori (res/result-unwrap-or (mex/exif-orientation-from-riff-layout pl) 1))
+                (apply? (and orient-webp? (fx>= ori 2) (fx<= ori 8)))
+                (swap? (and orient-webp? (fx>= ori 5) (fx<= ori 8)))
+                (err (check-post-orient-bytes (webp/rifflayout-cw ly) (webp/rifflayout-ch ly) 4 swap? flim
+                                              "media: post-orientation WebP exceeds frame limits")))
+           (if (fx> (len err) 0)
+             (err-dm err)
+             (finish-decoded-image (webp/webp-decode-with-layout pl t) ori apply?
+                                   (pre-orient-flim flim swap?) flim plim)))))))
 
   ;; Decodes PNG with eXIf orientation, asymmetric FrameLimits, and at-most-once frame-orient when orient-mode is 'all.
   (def- decode-png-core ((data str) (flim mf/FrameLimits) (plim mf/PipelineLimits)
@@ -490,7 +496,7 @@
              ((fx> (len data) (medialimits-max-input mlim)) "media: input exceeds limit")
              (t ""))))
       (if (fx> (len err) 0)
-        (res/Err err)
+        (err-dm err)
         (let ((fmt (sniff-format data))
               (flim (medialimits-flim mlim))
               (plim (medialimits-plim mlim)))
@@ -507,7 +513,7 @@
                  1 nil flim flim plim)))
             ((eq fmt 'bmp)
              (finish-decoded-image (bmp/bmp-decode-opts data (media-codec-limits mlim)) 1 nil flim flim plim))
-            (t (res/Err "media: unsupported image format")))))))
+            (t (err-dm "media: unsupported image format")))))))
 
   ;; Explicit raster-limits-only decoder with configurable orient-mode ('none, 'jpeg-only, 'all) and frame-cap admission.
   (def decode-image-raster-limits-only-opts ((data str) (mlim MediaLimits) (orient-mode sym)
@@ -516,7 +522,6 @@
 
   ;; Explicit raster-limits-only decoder preserving legacy JPEG-only auto-orient, 8 MP WebP cap, and unlimited WebP frame-0.
   (def decode-image-raster-limits-only ((data str) (mlim MediaLimits)) -> (res/Result mf/Frame str)
-    (let ((r (decode-raster-core data mlim 'jpeg-only nil nil)))
-      (if (res/err-p r)
-        (res/Err (res/err-err r))
-        (res/Ok (decodedmedia-frame (res/ok-val r)))))))
+    (match (decode-raster-core data mlim 'jpeg-only nil nil)
+      ((res/Err e) (err-dframe e))
+      ((res/Ok dm) (res/Ok (decodedmedia-frame dm))))))
