@@ -308,7 +308,7 @@
       (list "u64-mix-script" (xa-be-leaf-st-rules (nth 2 mix)) '("r11u" "r11u" "r5" "r6" "r6final"))
       (list "add1-tier2-one-bail" (xa-be-leaf-st-sum add1) (list '("tagged-61-signed") '("i64") 1))
       (list "read-u8-tier1" (xa-be-leaf-st-sum rd8) (list '("raw-ptr56") '("i64") 0))
-      (list "write-i32-tier2-two-bails" (xa-be-leaf-st-sum wr32) (list '("raw-ptr56" "tagged-61-signed") '("i64") 2))
+      (list "write-i32-tier2-two-bails" (xa-be-leaf-st-sum wr32) (list '("raw-ptr56" "raw-i64-61") '("i64") 2))
       (list "read-i64-collapsed-tier1" (xa-be-leaf-st-sum rd64) (list '("raw-ptr56") '("i64") 0))
       (list "read-i64-r3" (not (null (member "r3" (xa-be-leaf-st-rules (nth 2 rd64))))) t)
       (list "read-i64-no-cold-call" (xa-be-leaf-st-has-op-p (nth 1 rd64) "call.rt" nil) nil)
@@ -333,7 +333,7 @@
       (list "f64-add-fadd-kept" (xa-be-leaf-st-has-op-p (nth 1 fadd) "l.fadd" nil) t)
       (list "f64-lt-bool-ret" (xa-be-leaf-st-sum flt) (list '("raw-f64" "raw-f64") '("i64") 0))
       (list "f64-max-select-promoted" (xa-be-leaf-st-sum fmax) (list '("raw-f64" "raw-f64") '("f64") 0))
-      (list "mix-4-carriers" (xa-be-leaf-st-sum mix4) (list '("raw-f64" "tagged-61-signed" "raw-f64" "raw-bool") '("f64") 0))
+      (list "mix-4-carriers" (xa-be-leaf-st-sum mix4) (list '("raw-f64" "raw-i64-61" "raw-f64" "raw-bool") '("f64") 0))
       (list "mix-ret-i64" (xa-be-leaf-st-sum mri) (list '("raw-f64" "raw-f64" "tagged-61-signed") '("i64") 0))
       (list "e-s3-f64-truthiness-declines" (xa-be-leaf-st-unify (xa-be-leaf-fx-s3) '(("x" . "f64")) "i64") nil)
       (list "noop-alloc-declines" (xa-be-leaf-st-unify (xa-be-leaf-fx-noop) '(("x" . "i64")) "i64") nil)
@@ -401,7 +401,9 @@
          (r (xa-be-leaf-st-unify pk pp "int")) (u (nth 1 r)) (sc (nth 2 r))
          (fm (xa-be-leaf-fx-mix4)) (fcp '(("a" . "f64") ("n" . "i64") ("b" . "f64") ("c" . "bool")))
          (rm (xa-be-leaf-st-unify fm fcp "f64"))
-         (fpre (xa-be-leaf-st-fn fm "")))
+         (fpre (xa-be-leaf-st-fn fm ""))
+         (dg (xa-be-leaf-fx-divg)) (du (xa-be-leaf-st-uu))
+         (rdg (xa-be-leaf-st-unify dg du "u64")))
     (list
       (list "sanity-pkt-validates" (xa-be-leaf-st-val pk pp "int" u sc) t)
       (list "sanity-mix4-validates" (xa-be-leaf-st-val fm fcp "f64" (nth 1 rm) (nth 2 rm)) t)
@@ -415,15 +417,15 @@
       (list "deleted-store-rejects" (xa-be-leaf-st-val pk pp "int" (xa-be-leaf-st-drop-op u "ffv_34" "l.store") sc) nil)
       (list "deleted-store-effects-check" (xa-be-leaf-ub-effects-ok-p (xa-be-leaf-st-fn pk "") (xa-be-leaf-st-drop-op u "ffv_34" "l.store")
                                               (get (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn pk "") pp "int") sc) "log")) nil)
-      (list "reordered-fp-effects-check" (xa-be-leaf-ub-effects-ok-p fpre (xa-be-leaf-st-swap2 (nth 1 rm) "thn_0" 1)
+      (list "reordered-fp-effects-check" (xa-be-leaf-ub-effects-ok-p fpre (xa-be-leaf-st-swap2 (nth 1 rm) "thn_0" 0)
                                              (get (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn fpre fcp "f64") (nth 2 rm)) "log")) nil)
-      (list "reordered-fp-rejects" (xa-be-leaf-st-val fm fcp "f64" (xa-be-leaf-st-swap2 (nth 1 rm) "thn_0" 1) (nth 2 rm)) nil)
+      (list "reordered-fp-rejects" (xa-be-leaf-st-val fm fcp "f64" (xa-be-leaf-st-swap2 (nth 1 rm) "thn_0" 0) (nth 2 rm)) nil)
       (list "dropped-ret-for-bail-rejects" (xa-be-leaf-st-val pk pp "int" (xa-be-leaf-st-set-term u "els_11" (xa-be-leaf-rw-bail-term)) sc) nil)
       (list "dropped-ret-exits-check" (xa-be-leaf-ub-exits-ok-p (xa-be-leaf-st-fn pk "") (xa-be-leaf-st-set-term u "els_11" (xa-be-leaf-rw-bail-term))
                                           (get (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn pk "") pp "int") sc) "log")) nil)
       (list "exits-check-accepts-real-clone" (xa-be-leaf-ub-exits-ok-p (xa-be-leaf-st-fn pk "") u
                                                 (get (xa-be-leaf-ub-replay (xa-be-leaf-rw-of-fn (xa-be-leaf-st-fn pk "") pp "int") sc) "log")) t)
-      (list "param-pruned-arg-kept-rejects" (xa-be-leaf-st-val pk pp "int" (xa-be-leaf-st-drop-params u "ffjn_14") sc) nil))))
+      (list "param-pruned-arg-kept-rejects" (xa-be-leaf-st-val dg du "u64" (xa-be-leaf-st-drop-params (nth 1 rdg) "lb_8") (nth 2 rdg)) nil))))
 
 ;; Hostile reference IR: each mutation removes a proof obligation, so the transaction rejects and cloning declines (or
 ;; the carrier falls back to its tagged tag).

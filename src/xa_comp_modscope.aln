@@ -995,7 +995,7 @@
   (cond
     ((null ps) nil)
     ((let ((fty (xa-be-x64-param-fty (car ps))))
-       (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))) t)
+       (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-rawi64-61"))) t)
     (t (xa-obj-fs-x64-has-chk64-p (cdr ps)))))
 
 ;; Scan AIR-L instructions `i..n-1` of a freestanding pure-scalar helper; returns `(cons ok callees)`.
@@ -1357,8 +1357,13 @@
          (untag-r (xa-be-x64-leaf-untag-clone-try-ex d flbl idx td))
          (untag0 (if (null untag-r) nil (car untag-r)))
          (nnz-p (and (not (null untag-r)) (cdr untag-r)))
-         (clone0 (if (null untag0) (xa-be-x64-leaf-clone-try d flbl idx td) untag0))
+         (cl-tag (if (not (null untag0)) (cons untag0 nil)
+                   (let ((r (xa-be-x64-leaf-clone-try-tags d flbl idx td)))
+                     (if (and (pairp r) (xa-be-leaf-fs-tags-p (cdr r))) r nil))))
+         (clone0 (if (pairp cl-tag) (car cl-tag) nil))
+         (tags0 (if (pairp cl-tag) (cdr cl-tag) nil))
          (untag-p (not (null untag0)))
+         (eps (if (null clone0) params (xa-be-leaf-entry-params params tags0)))
          (cl-res
            (cond
              ((not (null clone0)) (cons clone0 need))
@@ -1375,7 +1380,7 @@
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body0 (car cl-res))
              (need1 (cdr cl-res))
-             (has64 (xa-obj-fs-x64-has-chk64-p params))
+             (has64 (xa-obj-fs-x64-has-chk64-p eps))
              (nn-fast-p (and untag-p has64 (fx<= (xa-list-len params) 5)))
              (body1 (if (and nn-fast-p nnz-p (pairp body0) (fx= (car (car body0)) 0))
                       (let ((dz (xa-obj-fs-x64-drop-rax0-zext (cdr body0) nil)))
@@ -1395,11 +1400,11 @@
              (g0a (cons (list 16 11 "rt_lib_fs_guard") (cons (list 0 c-sym) (list (list 51)))))
              (g0 (if has64 g0a (cons (list 10 11 0) g0a)))
              (g1 (cons (list 5 "ne" l-slow)
-                   (if nn-fast-p (xa-be-x64-leaf-chk-nn-args params g0) (xa-be-x64-leaf-chk-args-td params nil g0))))
-             (g2 (if untag-p (cons (list 0 l-tag) g1) (xa-be-x64-leaf-tag-args-td params 0 0 0 nil (cons (list 0 l-tag) g1))))
+                   (if nn-fast-p (xa-be-x64-leaf-chk-nn-args params g0) (xa-be-x64-leaf-chk-args-td eps nil g0))))
+             (g2 (if untag-p (cons (list 0 l-tag) g1) (xa-be-x64-leaf-tag-args-td eps 0 0 0 nil (cons (list 0 l-tag) g1))))
              ;; Slow path validates args FIRST (zero transient 2->0->2 clear when an overflowing call enters at state 2!)
              (s0 (cons (list 27 11 11) (list (list 0 l-slow))))
-             (s1 (if has64 (cons (list 5 "ne" l-ovf) (xa-be-x64-leaf-chk-args-td params nil s0)) s0))
+             (s1 (if has64 (cons (list 5 "ne" l-ovf) (xa-be-x64-leaf-chk-args-td eps nil s0)) s0))
              (s1b (if nn-fast-p
                     (->> s1 (cons (list 16 0 "rt_lib_fs_guard")) (cons (list 10 0 0)) (cons (list 5 "e" l-ok)))
                     s1))
@@ -1772,8 +1777,13 @@
          (ret-ty (str (xa-ffi-exp-ret d)))
          (on-err (xa-ffi-exp-on-error d))
          (untag0 (xa-be-a64-leaf-untag-clone-try d flbl idx))
-         (clone0 (if (null untag0) (xa-be-a64-leaf-clone-try d flbl idx) untag0))
+         (cl-tag (if (not (null untag0)) (cons untag0 nil)
+                   (let ((r (xa-be-a64-leaf-clone-try-tags d flbl idx)))
+                     (if (and (pairp r) (xa-be-leaf-fs-tags-p (cdr r))) r nil))))
+         (clone0 (if (pairp cl-tag) (car cl-tag) nil))
+         (tags0 (if (pairp cl-tag) (cdr cl-tag) nil))
          (untag-p (not (null untag0)))
+         (eps (if (null clone0) params (xa-be-leaf-entry-params params tags0)))
          (cl-res
            (cond
              ((not (null clone0)) (cons clone0 need))
@@ -1801,12 +1811,12 @@
                    (cons '(adr-lbl 9 "rt_lib_fs_guard"))
                    (cons '(ldar-x 9 9))
                    (cons (list 'cbnz 9 l-slow))))
-             (g1 (xa-be-a64-leaf-check-args params 0 l-slow g0))
-             (g2 (if untag-p (cons (list 'lbl l-tag) g1) (xa-be-a64-leaf-tag-args params 0 (cons (list 'lbl l-tag) g1))))
+             (g1 (xa-be-a64-leaf-check-args eps 0 l-slow g0))
+             (g2 (if untag-p (cons (list 'lbl l-tag) g1) (xa-be-a64-leaf-tag-args eps 0 (cons (list 'lbl l-tag) g1))))
              ;; Cold slow path delegates linearizable guard transitions to shared `.Lfs_a64_guard_slow`
              ;; inside a CFI-recognized `stp/bl/ldp` call bracket (zero fast-path overhead, full unwinding).
              (s-hdr (list (list 'lbl l-slow)))
-             (s0 (xa-be-a64-leaf-check-args params 0 l-ovf s-hdr))
+             (s0 (xa-be-a64-leaf-check-args eps 0 l-ovf s-hdr))
              (has-ovf (not (eq s0 s-hdr)))
              (s1 (->> s0
                    (cons '(movz 14 0 0))

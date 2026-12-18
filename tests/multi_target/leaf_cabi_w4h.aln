@@ -44,7 +44,7 @@
     (w4h-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
 
   (def w4h-expect ()
-    "w4h_bloom_probe=2,w4h_crc32c_small=1,w4h_crc32c_dyn=2,w4h_ascii_lower=1,w4h_hdr_u16_le_be=1,w4h_find_byte=1,w4h_memeq_copy=1,w4h_hex_encode_lut=1,w4h_ipv4_parse_lut=1,w4h_b64_decode_lut=1,w4h_ipv6_parse_lut=1,w4h_path_confine=1,w4h_hdr_scratch=1,w4h_nibble_hist=1,w4h_multiarg_compact_skip=2,w4h_neg_escape_scratch=0,w4h_neg_big_scratch=0,w4h_neg_wrap_scratch=0")
+    "w4h_bloom_probe=1,w4h_crc32c_small=1,w4h_crc32c_dyn=2,w4h_ascii_lower=1,w4h_hdr_u16_le_be=1,w4h_find_byte=1,w4h_memeq_copy=1,w4h_hex_encode_lut=1,w4h_ipv4_parse_lut=1,w4h_b64_decode_lut=1,w4h_ipv6_parse_lut=1,w4h_path_confine=1,w4h_hdr_scratch=1,w4h_nibble_hist=1,w4h_multiarg_compact_skip=2,w4h_neg_escape_scratch=0,w4h_neg_big_scratch=0,w4h_neg_wrap_scratch=0")
 
   (def w4h-slow-flags ()
     '("--globalize-symbol=xa_lf_slow_w4h_bloom_probe"
@@ -75,7 +75,7 @@
                  br))
            (ok (and (w4h-ok-p br) (w4h-ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
       (if (not ok) (print (cat "    w4h-qualify-" tag ": rc=" (str (at qr 0)) " " (s/trim (w4h-out qr)))) nil)
-      (w4h-chk st (cat "W4H qualify " tgt ": 15/15 promoted (12 T1 + 3 T2 + 3 neg T0), 0 calls/TC in fast, metadata & unwind clean") ok)))
+      (w4h-chk st (cat "W4H qualify " tgt ": 15/15 promoted (13 T1 + 2 T2 + 3 neg T0), 0 calls/TC in fast, metadata & unwind clean") ok)))
 
   ;; Live x86-64 ELF parity arm.
   (def w4h-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
