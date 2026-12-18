@@ -41,7 +41,7 @@
   (if uses-jit-p
     (if (xa-air-m4b-tmpl-have-p)
       (xa-comp-rt-full-fast-otel otel-p)
-      (xa-air-rt-full-raw-and-lbl-map))
+      (xa-air-rt-full-raw-and-lbl-map-for (xa-air-rt-target-with-otel "x86-64" otel-p)))
     (let* ((cli-main-p (xa-air-m4b-main-export-p cmod0b))
            (dd-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-refs) (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs0)))
            (bclo-fns (xa-air-m4b-bclo-target-fns bclo-refs0 bclo-tbl nil))

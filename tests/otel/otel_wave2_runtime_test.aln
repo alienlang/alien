@@ -117,8 +117,8 @@
     "                (trace-attr (mk-nest-arr 9))\n"
     "                (trace-attr (list 'otel-kv-array \"badv\" 3.5))\n"
     "                (trace-attr (list 'fake-kv-str \"badp\" \"x\"))\n"
-    "                (trace-event \"ev1\" (list (otel-kv-bool \"evb\" t)))\n"
-    "                (trace-link fake-ctx \"lk=1\" (list (otel-kv-i64 \"li\" 9)))\n"
+    "                (trace-event \"ev1\" (list (otel-kv-bool \"evb\" t) (otel-kv-str (mk-rep \"e\" 100 \"\") (mk-rep \"w\" 4091 \"\"))))\n"
+    "                (trace-link fake-ctx \"lk=1\" (list (otel-kv-i64 \"li\" 9) (otel-kv-str (mk-rep \"l\" 100 \"\") (mk-rep \"u\" 4091 \"\"))))\n"
     "                (otel-span-set-status 2 \"err-msg\")\n"
     "                (list (otel-ctx-tracestate) (otel-ctx-baggage) (len (otel-ctx-get))))))\n"
     "         ;; Status clear test: ERROR with msg -> OK clears stale message\n"
@@ -138,7 +138,11 @@
     "                         (fx= (len (pw/otelrawspan-attrs sp)) 11)\n"
     "                         (fx= (pw/otelrawspan-dropped-attrs sp) 4)\n"
     "                         (fx= (len (pw/otelrawspan-events sp)) 1)\n"
-    "                         (fx= (len (pw/otelrawspan-links sp)) 1)))))\n"
+    "                         (fx= (len (pw/otelevent-attrs (at (pw/otelrawspan-events sp) 0))) 2)\n"
+    "                         (fx= (pw/otelevent-dropped-attrs (at (pw/otelrawspan-events sp) 0)) 0)\n"
+    "                         (fx= (len (pw/otelrawspan-links sp)) 1)\n"
+    "                         (fx= (len (pw/otellink-attrs (at (pw/otelrawspan-links sp) 0))) 2)\n"
+    "                         (fx= (pw/otellink-dropped-attrs (at (pw/otelrawspan-links sp) 0)) 0)))))\n"
     "         (ok-clr (match dec2\n"
     "                   ((res/Err _) nil)\n"
     "                   ((res/Ok sp) (and (fx= (pw/otelrawspan-status-code sp) 1) (equal (pw/otelrawspan-status-msg sp) \"\"))))))"
@@ -359,11 +363,19 @@
          (osrc "(export-c \"demo_acr_o_fn\" demo_acr_o_fn ((x i64)) -> i64)\n(def demo_acr_o_fn ((x i64)) -> i64 !trace (with-span \"acr.obj\" nil (fx+ x 1)))\n")
          (osp (cat dir "/acr_o.aln"))
          (_wo (write-file osp osrc))
-         (co-x64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "x86-64-linux-android" "--out-obj" (cat dir "/acr_o_x64.o"))))
-         (co-a64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "aarch64-linux" "--out-obj" (cat dir "/acr_o_a64.o")))))
+         (ox64 (cat dir "/acr_o_x64.o"))
+         (oa64 (cat dir "/acr_o_a64.o"))
+         (co-x64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "x86-64-linux-android" "--out-obj" ox64)))
+         (co-a64 (run-cmd (list "build/alien" "--file" osp "--acr" "--lib" "--otel" "--target" "aarch64-linux" "--out-obj" oa64)))
+         (ok-exp (if (not (which-p "nm"))
+                   t
+                   (let* ((tx (run-cmd (list "nm" "-g" "--defined-only" ox64)))
+                          (ta (run-cmd (list "nm" "-g" "--defined-only" oa64))))
+                     (and (fx= (nth 0 tx) 0) (has-sub-p (nth 1 tx) "T alien_otel_after_fork")
+                          (fx= (nth 0 ta) 0) (has-sub-p (nth 1 ta) "T alien_otel_after_fork"))))))
     (check "wave2-acr-otel-out-obj-x64-and-a64"
-      (and (fx= (nth 0 co-x64) 0) (fx= (nth 0 co-a64) 0))
-      (cat "x64=" (nth 3 co-x64) " a64=" (nth 3 co-a64)) f1)))
+      (and (fx= (nth 0 co-x64) 0) (fx= (nth 0 co-a64) 0) ok-exp)
+      (cat "x64=" (nth 3 co-x64) " a64=" (nth 3 co-a64) " exp=" (str ok-exp)) f1)))
 
 ;; Verify x86-64 locked-xchg Dekker fence disassembly specifically inside rt_otel_ring_push and rt_otel_drain_core.
 (def- test-locked-xchg-disasm ((dir str) (fails i64)) -> i64 (!io !fs !exec)
@@ -474,10 +486,14 @@
              "    (if (and (equal (at in-try 0) 'ok) (fx= (at in-try 1) 26)\n"
              "             (equal (at in-sb2 0) 'err) (equal (at in-sb1 0) 'err)) 0 1)))\n"))
          (c1 (compile-bin dir "sb_gate" src '("-O1")))
-         (r1 (if (fx= (nth 1 c1) 0) (run-cmd (list (car c1) "--call" "main" "--args" "()")) '(-1 "" "" ""))))
-    (check "wave2-trusted-sb3-vs-tier1-and-tier2-sandbox-denied"
-      (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
-      (cat (nth 4 c1) (nth 3 r1)) fails)))
+         (r1 (if (fx= (nth 1 c1) 0) (run-cmd (list (car c1) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (c2 (compile-bin dir "sb_gate_a64" src '("--target" "aarch64-linux" "-O1")))
+         (f1 (check "wave2-trusted-sb3-vs-tier1-and-tier2-sandbox-denied"
+               (and (fx= (nth 1 c1) 0) (fx= (nth 0 r1) 0) (exact-out-p (nth 1 r1) "0"))
+               (cat (nth 4 c1) (nth 3 r1)) fails)))
+    (check "wave2-a64-jit-host-otel-compile"
+      (fx= (nth 1 c2) 0)
+      (nth 4 c2) f1)))
 
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
