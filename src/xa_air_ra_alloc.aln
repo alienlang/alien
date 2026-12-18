@@ -929,13 +929,13 @@
           (xa-air-ra-wv-post-apply (cdr ps) (if (and (fx> c 0) (fx<= c 450)) (i64-vec-set wm e (xa-air-ra-max2 1 (fxshr c 4))) wm)))))))
 
 ;; Fused single-pass dense block+inst weight accumulator preserving exact per-block const-decay and fused-`b1` zeroing order.
-(def xa-air-ra-wv-blks-c (ord blks dv x64-p ms (i i64) (nm i64) (bw i64) (wm !i64-vec) pcands) -> !i64-vec
+(def xa-air-ra-wv-blks-c (ord blks dv sp x64-p ms (i i64) (nm i64) (bw i64) (wm !i64-vec) pcands) -> !i64-vec
   (cond
     ((fx< i nm)
      (let* ((mi (vec-ref ms i)) (us (vec-ref mi 1)) (ds (vec-ref mi 2))
             (np (if (and x64-p (null us) (pairp ds) (null (cdr ds)) (equal (vec-ref mi 0) "l.add"))
                   (cons (vec-ref (car ds) 1) pcands) pcands)))
-       (xa-air-ra-wv-blks-c ord blks dv x64-p ms (fx+ i 1) nm bw
+       (xa-air-ra-wv-blks-c ord blks dv sp x64-p ms (fx+ i 1) nm bw
          (xa-air-ra-wv-opnds ds bw (xa-air-ra-wv-opnds us bw wm)) np)))
     ((not (null ms))
      (let* ((blk (vec-ref blks (car ord)))
@@ -945,13 +945,14 @@
             (cv (if (and (pairp tus) (null (cdr tus))) (vec-ref (car tus) 1) -1))
             (np (if (and (numberp cv) (fx>= cv 0) (xa-air-ra-fused-cmp-def-p (vec-ref ms (fx- nm 2)) cv))
                   (cons (cons cv bw) pcands) pcands)))
-       (xa-air-ra-wv-blks-c (cdr ord) blks dv x64-p nil 0 0 0 w1 np)))
+       (xa-air-ra-wv-blks-c (cdr ord) blks dv sp x64-p nil 0 0 0 w1 np)))
     ((null ord) (xa-air-ra-wv-post-apply (reverse pcands) wm))
     (t
-     (let* ((bid (car ord)) (blk (vec-ref blks bid)) (nbw (xa-air-ra-w-blk-bw blk bid dv))
+     (let* ((bid (car ord)) (blk (vec-ref blks bid))
+            (nbw (if (null sp) (xa-air-ra-w-blk-bw blk bid dv) (xa-air-ra-w-blk-bw-sp blk bid dv sp)))
             (nms (vec-ref blk 4)) (nnm (vec-len nms))
             ((w0 !i64-vec) (xa-air-ra-wv-vids (vec-ref blk 3) (if (fx>= nbw 100) (fx* nbw 4) nbw) wm)))
-       (xa-air-ra-wv-blks-c ord blks dv x64-p nms 0 nnm nbw w0 pcands)))))
+       (xa-air-ra-wv-blks-c ord blks dv sp x64-p nms 0 nnm nbw w0 pcands)))))
 
 ;; Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
 (def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl-dv order blks vregs target nil))

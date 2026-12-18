@@ -1407,7 +1407,9 @@
          (dd-p (not (fx= (fxand mask 128) 0)))
          (sblj-p (not (fx= (fxand mask 256) 0)))
          (crc-p (not (fx= (fxand mask 512) 0)))
-         (catch-p (not (fx= (fxand mask 1024) 0))) (wr-p (not (fx= (fxand mask 2048) 0))) (sse41-p (fxor (if (not (fx= (fxand mask 4096) 0)) 1 0) (if (not (fx= (fxand mask 8192) 0)) 2 0)))
+         (catch-p (not (fx= (fxand mask 1024) 0))) (wr-p (not (fx= (fxand mask 2048) 0)))
+         (sse41-p (fxor (if (not (fx= (fxand mask 4096) 0)) 1 0)
+                        (fxor (if (not (fx= (fxand mask 8192) 0)) 2 0) (if (not (fx= (fxand mask 131072) 0)) 4 0))))
          (otel-p (not (fx= (fxand mask 65536) 0)))
          (a0 (xa-air-m4b-tramp-start-prefix-ir-opts dd-p sse41-p nil))
          (a1 (xa-asm a0 (jcc "e" (if cli-main-p ".Lm4b_exit0" ".Lm4b_nocli"))))
@@ -1431,7 +1433,7 @@
 
 ;; Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 (def xa-air-m4b-trampoline-ir-opts (cli-main-p)
-  (xa-air-m4b-trampoline-ir-mask (if cli-main-p 64511 64510)))
+  (xa-air-m4b-trampoline-ir-mask (if cli-main-p 195583 195582)))
 
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
 (def xa-air-m4b-trampoline-ir ()

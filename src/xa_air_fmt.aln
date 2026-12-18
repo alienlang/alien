@@ -277,7 +277,7 @@
 ;; Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
 (def- xa-air-reserved-clause-p (hd) -> bool
   (or (equal hd "wproof") (equal hd "wproof-body") (equal hd "wproof-calls") (equal hd "abi") (equal hd "fma3")
-      (equal hd "f16c") (equal hd "sse41") (equal hd "fpre") (equal hd "nz") (equal hd "u32")))
+      (equal hd "f16c") (equal hd "sse41") (equal hd "bmi2") (equal hd "fpre") (equal hd "nz") (equal hd "u32")))
 
 ;; Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 ;; `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
@@ -288,7 +288,7 @@
              ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
              (t nil))))
     (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre") (equal k "mod-local")
-        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world") (equal k "leaf-nojt"))))
+        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world") (equal k "leaf-nojt") (equal k "ipa-ub"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def- xa-air-reserved-attr-key-p (k)

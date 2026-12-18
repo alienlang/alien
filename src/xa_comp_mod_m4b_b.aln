@@ -145,7 +145,7 @@
                               (if (xa-cmod-o2-p cmod0b) 8192 0))))
                      (uses-jit-p (xa-air-m4b-trampoline-ir-opts cli-main-p))
                      (t (xa-air-m4b-trampoline-ir-mask
-                          (fxor (if cli-main-p 15359 15358)
+                          (fxor (if cli-main-p 146431 146430)
                                 (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0) 49152))))))
          (sst1a (xa-stream-add-ir tramp-ir 4194304
                   (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil)))
@@ -2216,7 +2216,11 @@
               (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
                 (if (fx= (map-len keep) 0) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil)
                   (let* ((mk (xa-air-pwf-ptw-filter-mark mid all-m keep (xa-air-wproof-fn-map-add pre (map)) nil nil))
-                         (lfns1 (xa-air-ipa-svnm-promote-x64 (car mk))))
+                         (mk0 (if (eq esc0 'overflow) (car mk)
+                                (let* ((w0 (xa-air-wproof-l-check-pre-ipa (car mk) nil))
+                                       (ext-esc (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
+                                  (xa-air-ipa-len-range-l-sub w0 mod-data ext-esc))))
+                         (lfns1 (xa-air-ipa-svnm-promote-x64 mk0)))
                     (list (cdr pt) lfns1 (cdr mk))))))))))))
 ;; Collect cloned `l.sar(_, 3)` index names from BCE checks `cks` whose preheader proved `>= 0` and no overflow.
 (def- xa-air-opt-l-cks-set (cks vmap fx acc)

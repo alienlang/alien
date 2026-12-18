@@ -102,7 +102,7 @@
 ;; are also the only labels mov-ripr (op 17) may write.
 (def- xav-amir-rrip-raw-lbl-p (lbl (code-lbls xai-str-set)) -> bool
   (and (stringp lbl) (not (and (not (null code-lbls)) (has code-lbls lbl)))
-       (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_f16c") (equal lbl "rt_has_sse41") (equal lbl "rt_has_avx512vl_dq") (equal lbl "rt_has_fsgsbase")
+       (or (equal lbl "rt_has_avx2_fma") (equal lbl "rt_has_f16c") (equal lbl "rt_has_sse41") (equal lbl "rt_has_avx512vl_dq") (equal lbl "rt_has_bmi2") (equal lbl "rt_has_fsgsbase")
            (equal lbl "rt_hash_seed") (xav-str-starts-with-p lbl "xpc_"))))
 
 ;; True when label `lbl` names code of the M4b trampolines entered only by the runtime itself (`_start`, the `m4b_*`
@@ -415,8 +415,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 383) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..383: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 386) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..386: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -439,7 +439,7 @@
                       (and (xav-reg-ok-p (xav-i2 ins)) (xav-i32-ok-p (xav-i3 ins)))))
              nil (cat fn-name "@" (str idx) ": invalid SIMD mem operand in op " (str op))))
           ((215 216 217 218 219 220 221 222 223 224 225 226) (xav-check-fpx-inst ins fn-name idx op alen))
-          ((172 174 175 176 212 213 249 250 251 252 264 268 269 273 277 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378)
+          ((172 174 175 176 212 213 249 250 251 252 264 268 269 273 277 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386)
            (if (and (fx= alen 4) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)) (xav-reg-ok-p (xav-i3 ins)))
              nil (cat fn-name "@" (str idx) ": invalid VEX yyy operand in op " (str op))))
           ((40 42 44 187 120 246 247)
@@ -683,7 +683,7 @@
        (or (fx= op 110) (fx= op 125) (fx= op 161) (fx= op 162) (fx= op 175) (fx= op 176)
            (fx= op 215) (fx= op 216) (fx= op 225) (fx= op 226) (fx= op 262) (fx= op 264) (fx= op 265)
            (fx= op 277) (fx= op 278) (fx= op 289) (fx= op 290)
-           (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 361)) (and (fx>= op 366) (fx<= op 383))
+           (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 361)) (and (fx>= op 366) (fx<= op 386))
            (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 (car insts))) (fx>= (nth 6 (car insts)) 4)))) t)
     (t (xav-amir-has-fpx-op-p (cdr insts)))))
 
@@ -729,13 +729,13 @@
 
 ;; True when MIR opcode `op` never modifies EFLAGS on x86-64.
 (def- xav-fpx-keep-flags-p ((op i64)) -> bool
-  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 142 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383) t) (else nil)))
+  (case op ((0 1 2 3 4 5 6 7 14 15 16 17 18 19 79 80 142 259 273 274 275 276 277 278 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386) t) (else nil)))
 
 ;; True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
 (def- xav-fpx-keep-sm-p ((op i64)) -> bool
   (case op
     ((0 1 2 4 5 6 7 10 11 12 13 14 15 16 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 76 79 80
-      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383) t)
+      82 83 85 86 87 88 89 90 91 92 93 94 95 97 140 141 163 215 216 217 218 219 220 221 222 223 224 225 226 249 250 251 252 253 254 255 256 257 258 259 260 262 263 264 265 266 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 293 294 295 296 297 298 299 300 301 302 303 304 305 306 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 328 329 330 331 332 333 334 335 336 337 338 339 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386) t)
     (else nil)))
 
 ;; Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
@@ -746,7 +746,8 @@
       (16
        (let* ((d (xav-i1 ins)) (lbl (xav-i2 ins))
               (fid (cond ((equal lbl "rt_has_avx2_fma") 1) ((equal lbl "rt_has_f16c") 2)
-                         ((equal lbl "rt_has_sse41") 3) ((equal lbl "rt_has_avx512vl_dq") 4) (t 0)))
+                         ((equal lbl "rt_has_sse41") 3) ((equal lbl "rt_has_avx512vl_dq") 4)
+                         ((equal lbl "rt_has_bmi2") 5) (t 0)))
               (sm1 (if (or (fx= d 4) (fx= d 5)) (map) sm)))
          (vec gm (xav-fpx-rm-set rm d fid) sm1 cc)))
       (1
@@ -874,14 +875,15 @@
                        ((or (fx= op 225) (fx= op 226)) 2) ((fx= op 262) 4)
                        ((or (fx= op 264) (fx= op 265) (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 326) (fx<= op 357)) (fx= op 361) (and (fx>= op 371) (fx<= op 383))
                             (and (or (fx= op 210) (fx= op 211)) (fixnump (nth 6 ins)) (fx>= (nth 6 ins) 4))) 8)
-                       (t 0))))
+                       ((or (fx= op 384) (fx= op 385) (fx= op 386)) 16) (t 0))))
       (if (fx= need 0)
         (xav-amir-fpx-check-sites iv states (fx+ i 1) n fn-name)
         (let* ((st (at states i)) (gm (if (null st) 0 (at st 0))))
           (if (not (fx= (fxand gm need) 0))
             (xav-amir-fpx-check-sites iv states (fx+ i 1) n fn-name)
             (cat fn-name "@" (str i) ": numeric SIMD opcode " (str op) " requires proven "
-                 (cond ((fx= need 1) "rt_has_avx2_fma") ((fx= need 2) "rt_has_f16c") ((fx= need 4) "rt_has_sse41") (t "rt_has_avx512vl_dq"))
+                 (cond ((fx= need 1) "rt_has_avx2_fma") ((fx= need 2) "rt_has_f16c") ((fx= need 4) "rt_has_sse41")
+                       ((fx= need 8) "rt_has_avx512vl_dq") (t "rt_has_bmi2"))
                  " guard or byte-grounded CPU feature evidence")))))))
 
 ;; Fill vector `v` from list `xs` starting at index `i`.
@@ -918,14 +920,14 @@
       ((143 245 261) (values (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i1 ins)) 0 0))
       (144 (values (fxor (xav-bitm (xav-i1 ins)) (xav-bitm (xav-i3 ins))) 0 0 0))
       (145 (values (xav-bitm (xav-i3 ins)) (xav-bitm (xav-i2 ins)) 0 0))
-      ((148 287) (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
+      ((148 287 384 385 386) (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
       (else (xav-inst-rw-masks ins)))))
 
 ;; Memory access classification extending xav-mem-access-info for R5 opcodes 142..144 with direct hot-op fast paths.
 (def xav-amir-mem-info (ins)
   (let ((op (car ins)))
     (case op
-      ((0 1 4 5 6 7 8 9 10 11 12 13 14 15 16 18 19 20 21 22 23 24 25 26 27 28 263 266 267 31 32 33 34 35 36 37 70 71 75 76 77 140 141 145 148 150 163 186 191 279 280 281 282 283 284 285 286 287 288)
+      ((0 1 4 5 6 7 8 9 10 11 12 13 14 15 16 18 19 20 21 22 23 24 25 26 27 28 263 266 267 31 32 33 34 35 36 37 70 71 75 76 77 140 141 145 148 150 163 186 191 279 280 281 282 283 284 285 286 287 288 384 385 386)
        (values 0 0 0 0))
       (2 (values 1 (xav-i2 ins) (xav-i3 ins) 8))
       ((3 142) (values 3 (xav-i1 ins) (xav-i2 ins) 8))
@@ -1387,7 +1389,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 383) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 386) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)
@@ -2973,28 +2975,4 @@
                  a1)))
       (xav-amir-st-cfi hst a2 (at hst 15) (at hst 16)))))
 
-;; GC-root check of a store of `w` bytes into the thread context at offset `off` (direct gs: or through the exact TC
-;; base) by `ins` in value-kind state `vk`: every collection scans mv-roots gs:[232..264) and extra-args
-;; gs:[512 .. 512 + 8*gs:[200]) as roots, and multi-value receivers, catch handlers and callees load them as tagged
-;; values, so a store overlapping gs:[232..264) or gs:[512..8704) must be an aligned qword of a value (a GPR of kind
-;; tagged or any, an immediate fixnum or nil), never a raw or uninitialized word or a partial, XMM or atomic store.
-;; "" or why.
-(def xav-amir-root-word-store-err ((ins list) off (w i64) (vk i64)) -> str
-  (let ((rgn (cond
-               ((not (numberp off)) "")
-               ((and (fx< off 264) (fx> (fx+ off w) 232)) "mv-roots gs:[232..264)")
-               ((and (fx< off 8704) (fx> (fx+ off w) 512)) "extra-args gs:[512..8704)")
-               (t ""))))
-    (cond
-      ((equal rgn "") "")
-      ((not (and (fx= w 8) (fx= (fxand off 7) 0))) (cat "partial or unaligned store into the GC-scanned " rgn))
-      (t
-       (let ((op (car ins)))
-         (cond
-           ((or (fx= op 71) (fx= op 3))
-            (let ((k (xav-vk-get vk (if (fx= op 71) (nth 2 ins) (nth 3 ins)))))
-              (if (or (fx= k 1) (fx= k 3)) "" (cat "raw word stored into the GC-scanned " rgn))))
-           ((or (fx= op 150) (fx= op 142))
-            (let ((imm (if (fx= op 150) (nth 2 ins) (nth 3 ins))))
-              (if (or (equal imm 7) (equal (mod imm 8) 0)) "" (cat "raw immediate stored into the GC-scanned " rgn))))
-           (t (cat "XMM or atomic store into the GC-scanned " rgn))))))))
+;; (moved xav-amir-root-word-store-err to tools/ir_verify/xa_irv_encoder.aln)
