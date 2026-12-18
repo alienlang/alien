@@ -2,7 +2,8 @@
 ;;; polarity-aware guard dominance, and binding-provenance helpers for check-media-extraction.aln.
 
 (module media_extraction_ast
-  (export strip-aln parse-def-form def-body-expr last-elem str-in-list? bind-name
+  (export strip-aln parse-def-form def-body-expr last-elem str-in-list?
+          ascii-ci-eq? sexp-ci-eq? var-in-list? prot-shadowed? def-params-shadow-err? bind-name
           const-truth binds-liveness var-reaches-live? live-var-in-expr?
           live-call-in-expr? count-live-calls-in-expr pred-controls-distinct-branch?
           count-pred-branches live-bind4-with-lanes? live-lane-store?
@@ -10,83 +11,162 @@
           exact-guard-branch? exact-guard-prov? exact-or-guard-unshadowed?
           live-exact-binding? ifd-hdr-guard-dominates? letstar-has-binding?
           prov-lookup prov-drop binds-shadow-prot? pat-shadows-prot?
-          err-expr? ok-expr?)
+          err-expr? ok-expr? self-test-reader)
   (import str :as s)
 
-  ;; Strips Alien ; line comments and replaces string literal contents with spaces so comments/strings never satisfy caller checks.
-  (def strip-aln ((src str) (i i64) (n i64) (in-str bool) (in-cmt bool) (sb !strbuf)) -> str
+  ;; True iff byte b is Alien whitespace or form delimiter (matching xa-std-is-delim).
+  (def- tok-delim? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 59) (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44)))
+
+  ;; True iff '|' at index i starts a quoted symbol token (after BOF, delimiter, ',@', or end of a quoted token).
+  (def- bar-open? ((src str) (i i64) (le i64)) -> bool
+    (or (fx= i 0) (fx= i le) (tok-delim? (byte src (fx- i 1)))
+        (and (fx>= i 2) (fx= (byte src (fx- i 1)) 64) (fx= (byte src (fx- i 2)) 44))))
+
+  ;; Unescapes one byte following '\' inside a |...| symbol, matching Alien's reader (n->LF, t->TAB, r->CR, else literal).
+  (def- bar-unesc-byte ((b i64)) -> i64
+    (cond ((fx= b 110) 10) ((fx= b 116) 9) ((fx= b 114) 13) (t b)))
+
+  ;; Strips Alien ; line comments and blanks "..." string contents while preserving |...| bar symbols verbatim.
+  (def- strip-aln-go ((src str) (i i64) (n i64) (delim i64) (esc bool) (in-cmt bool) (le i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
       (let ((b (byte src i)))
         (cond
           (in-cmt
            (if (fx= b 10)
-             (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb 10))
-             (strip-aln src (fx+ i 1) n nil t sb)))
-          (in-str
+             (strip-aln-go src (fx+ i 1) n 0 nil nil le (strbuf-push-byte! sb 10))
+             (strip-aln-go src (fx+ i 1) n 0 nil t le sb)))
+          ((fx= delim 34)
            (cond
-             ((and (fx= b 92) (fx< (fx+ i 1) n)) (strip-aln src (fx+ i 2) n t nil (strbuf-push-byte! sb 32)))
-             ((fx= b 34) (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb 34)))
-             (t (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 32)))))
-          ((fx= b 59) (strip-aln src (fx+ i 1) n nil t sb))
-          ((fx= b 34) (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 34)))
-          (t (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))))))
+             (esc (strip-aln-go src (fx+ i 1) n 34 nil nil le (strbuf-push-byte! sb 32)))
+             ((fx= b 92) (strip-aln-go src (fx+ i 1) n 34 t nil le (strbuf-push-byte! sb 32)))
+             ((fx= b 34) (strip-aln-go src (fx+ i 1) n 0 nil nil (fx+ i 1) (strbuf-push-byte! sb 34)))
+             (t (strip-aln-go src (fx+ i 1) n 34 nil nil le (strbuf-push-byte! sb 32)))))
+          ((fx= delim 124)
+           (cond
+             (esc (strip-aln-go src (fx+ i 1) n 124 nil nil le (strbuf-push-byte! sb b)))
+             ((fx= b 92) (strip-aln-go src (fx+ i 1) n 124 t nil le (strbuf-push-byte! sb 92)))
+             ((fx= b 124) (strip-aln-go src (fx+ i 1) n 0 nil nil (fx+ i 1) (strbuf-push-byte! sb 124)))
+             (t (strip-aln-go src (fx+ i 1) n 124 nil nil le (strbuf-push-byte! sb b)))))
+          ((fx= b 59) (strip-aln-go src (fx+ i 1) n 0 nil t le sb))
+          ((fx= b 34) (strip-aln-go src (fx+ i 1) n 34 nil nil le (strbuf-push-byte! sb 34)))
+          ((and (fx= b 124) (bar-open? src i le)) (strip-aln-go src (fx+ i 1) n 124 nil nil le (strbuf-push-byte! sb 124)))
+          (t (strip-aln-go src (fx+ i 1) n 0 nil nil le (strbuf-push-byte! sb b)))))))
+
+  ;; Strips Alien ; line comments (and an initial line-0 #! shebang) and replaces string literal contents with spaces.
+  (def strip-aln ((src str) (i i64) (n i64) (in-str bool) (in-cmt bool) (sb !strbuf)) -> str
+    (let ((sheb (and (fx= i 0) (not in-str) (fx>= n 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))))
+      (strip-aln-go src i n (if in-str 34 0) nil (or in-cmt sheb) -1 sb)))
 
   ;; Returns true iff byte b is ASCII whitespace.
   (def- ws? ((b i64)) -> bool
     (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
-  ;; Skips whitespace in stripped source starting at i.
+  ;; Skips whitespace and ';' line comments in source starting at i.
   (def- skip-ws ((src str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ws? (byte src i))) (skip-ws src (fx+ i 1) n) i))
+    (if (fx>= i n)
+      i
+      (let ((b (byte src i)))
+        (cond
+          ((ws? b) (skip-ws src (fx+ i 1) n))
+          ((fx= b 59) (skip-ws src (skip-cmt src (fx+ i 1) n) n))
+          (t i)))))
 
-  ;; Scans end of an atom token in stripped source.
-  (def- scan-atom ((src str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (not (ws? (byte src i)))
-             (not (fx= (byte src i) 40)) (not (fx= (byte src i) 41)))
-      (scan-atom src (fx+ i 1) n)
-      i))
+  ;; Skips to end of a ';' line comment.
+  (def- skip-cmt ((src str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte src i) 10) (fx+ i 1)) (t (skip-cmt src (fx+ i 1) n))))
 
-  ;; Scans closing quote of a stripped string literal.
+  ;; Scans a bare atom token until any Alien delimiter, folding ASCII uppercase to lowercase.
+  (def- read-atom ((src str) (i i64) (n i64) (sb !strbuf))
+    (if (or (fx>= i n) (tok-delim? (byte src i)))
+      (cons (strbuf-to-str sb) i)
+      (read-atom src (fx+ i 1) n (strbuf-push-byte! sb (ascii-lower-byte (byte src i))))))
+
+  ;; Scans a |...| bar-quoted symbol starting just after opening '|', decoding '\' escapes and folding ASCII case.
+  (def- read-bar ((src str) (i i64) (n i64) (sb !strbuf))
+    (if (fx>= i n)
+      (cons (strbuf-to-str sb) n)
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 124) (cons (strbuf-to-str sb) (fx+ i 1)))
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (read-bar src (fx+ i 2) n (strbuf-push-byte! sb (ascii-lower-byte (bar-unesc-byte (byte src (fx+ i 1)))))))
+          (t (read-bar src (fx+ i 1) n (strbuf-push-byte! sb (ascii-lower-byte b))))))))
+
+  ;; Scans closing quote of a string literal (respecting '\' escapes).
   (def- scan-str ((src str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
+      ((and (fx= (byte src i) 92) (fx< (fx+ i 1) n)) (scan-str src (fx+ i 2) n))
       ((fx= (byte src i) 34) (fx+ i 1))
       (t (scan-str src (fx+ i 1) n))))
 
-  ;; Parses one S-expression starting at pos, returning (expr . next-pos).
-  (def- parse-sexp ((src str) (pos i64) (n i64)) -> (pair any i64)
-    (let ((i (skip-ws src pos n)))
-      (cond
-        ((fx>= i n) (cons nil i))
-        ((fx= (byte src i) 40) (parse-list src (fx+ i 1) n nil))
-        ((fx= (byte src i) 34)
-         (let ((j (scan-str src (fx+ i 1) n))) (cons (sub src i j) j)))
-        (t (let ((j (scan-atom src i n))) (cons (sub src i j) j))))))
+  ;; Restores a bare-dot sentinel to "." when not acting as a dotted-pair separator.
+  (def- undot (x) (if (eq x 'dot) "." x))
 
-  ;; Parses elements of a parenthesized S-expression list until ')'.
-  (def- parse-list ((src str) (pos i64) (n i64) (acc (list any))) -> (pair any i64)
+  ;; Reverses xs onto tail while restoring any stray bare-dot sentinels to ".".
+  (def- rev-undot (xs tail)
+    (if (null xs) tail (rev-undot (cdr xs) (cons (undot (car xs)) tail))))
+
+  ;; Closes a reversed list frame, splicing dotted pairs (a ... . b) identically to parse-lisp.
+  (def- close-list (rxs)
+    (if (and (pairp rxs) (pairp (cdr rxs)) (pairp (cdr (cdr rxs))) (eq (nth 1 rxs) 'dot))
+      (rev-undot (cdr (cdr rxs)) (undot (car rxs)))
+      (rev-undot rxs nil)))
+
+  ;; Parses one S-expression starting at pos, folding ASCII symbol case and decoding |...| symbols, returning (expr . next-pos).
+  (def- parse-sexp ((src str) (pos i64) (n i64))
+    (let ((i (skip-ws src pos n)))
+      (if (fx>= i n)
+        (cons nil i)
+        (let ((b (byte src i)))
+          (cond
+            ((fx= b 40) (parse-list src (fx+ i 1) n nil nil))
+            ((fx= b 41) (cons "" (fx+ i 1)))
+            ((and (fx= b 35) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 40))
+             (let ((r (parse-list src (fx+ i 2) n nil t))) (cons (cons 'vec (car r)) (cdr r))))
+            ((fx= b 39) (let ((r (parse-sexp src (fx+ i 1) n))) (cons (list "quote" (undot (car r))) (cdr r))))
+            ((fx= b 96) (let ((r (parse-sexp src (fx+ i 1) n))) (cons (list "quasiquote" (undot (car r))) (cdr r))))
+            ((fx= b 44)
+             (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 64))
+               (let ((r (parse-sexp src (fx+ i 2) n))) (cons (list "unquote-splicing" (undot (car r))) (cdr r)))
+               (let ((r (parse-sexp src (fx+ i 1) n))) (cons (list "unquote" (undot (car r))) (cdr r)))))
+            ((fx= b 34) (let ((j (scan-str src (fx+ i 1) n))) (cons (sub src i j) j)))
+            ((fx= b 124) (read-bar src (fx+ i 1) n (strbuf-new 16)))
+            (t (let ((r (read-atom src i n (strbuf-new 16))))
+                 (if (equal (car r) ".") (cons 'dot (cdr r)) r))))))))
+
+  ;; Parses elements of a parenthesized S-expression list (or #( vector when is-vec is true) until ')'.
+  (def- parse-list ((src str) (pos i64) (n i64) acc (is-vec bool))
     (let ((i (skip-ws src pos n)))
       (cond
-        ((fx>= i n) (cons (reverse acc) i))
-        ((fx= (byte src i) 41) (cons (reverse acc) (fx+ i 1)))
+        ((fx>= i n) (cons (if is-vec (rev-undot acc nil) (close-list acc)) i))
+        ((fx= (byte src i) 41) (cons (if is-vec (rev-undot acc nil) (close-list acc)) (fx+ i 1)))
         (t (let ((r (parse-sexp src i n)))
-             (parse-list src (cdr r) n (cons (car r) acc)))))))
+             (parse-list src (cdr r) n (cons (car r) acc) is-vec))))))
 
-  ;; Finds matching closing paren index for open paren at pos, or n if unclosed.
-  (def- match-form-end ((src str) (i i64) (n i64) (depth i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte src i) 40) (match-form-end src (fx+ i 1) n (fx+ depth 1)))
-      ((fx= (byte src i) 41) (if (fx= depth 1) (fx+ i 1) (match-form-end src (fx+ i 1) n (fx- depth 1))))
-      (t (match-form-end src (fx+ i 1) n depth))))
+  ;; Finds matching closing paren index for open paren at pos (respecting "..." strings and |...| symbols), or n if unclosed.
+  (def- match-form-end ((src str) (i i64) (n i64) (depth i64) (delim i64) (esc bool) (le i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte src i)))
+        (cond
+          ((not (fx= delim 0))
+           (let ((closed (and (not esc) (fx= b delim))))
+             (match-form-end src (fx+ i 1) n depth (if closed 0 delim) (and (not esc) (fx= b 92)) (if closed (fx+ i 1) le))))
+          ((fx= b 34) (match-form-end src (fx+ i 1) n depth 34 nil le))
+          ((and (fx= b 124) (bar-open? src i le)) (match-form-end src (fx+ i 1) n depth 124 nil le))
+          ((fx= b 40) (match-form-end src (fx+ i 1) n (fx+ depth 1) 0 nil le))
+          ((fx= b 41) (if (fx= depth 1) (fx+ i 1) (match-form-end src (fx+ i 1) n (fx- depth 1) 0 nil le)))
+          (t (match-form-end src (fx+ i 1) n depth 0 nil le))))))
 
   ;; Parses the stripped S-expression for the top-level def starting with pfx, or nil.
-  (def parse-def-form ((clean str) (pfx str)) -> any
+  (def parse-def-form ((clean str) (pfx str))
     (let ((hit (s/index-of clean pfx)))
       (if (fx< hit 0)
         nil
-        (let ((end (match-form-end clean hit (len clean) 0)))
+        (let ((end (match-form-end clean hit (len clean) 0 0 nil -1)))
           (car (parse-sexp clean hit end))))))
 
   ;; Returns the last element of a non-empty list, or nil.
@@ -104,6 +184,49 @@
       ((equal name (car xs)) t)
       (t (str-in-list? name (cdr xs)))))
 
+  ;; Lowercases an ASCII byte (A-Z -> a-z).
+  (def- ascii-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Compares two strings for ASCII case-insensitive equality starting at index i.
+  (def- ascii-ci-eq-at? ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ascii-lower-byte (byte a i)) (ascii-lower-byte (byte b i)))
+       (ascii-ci-eq-at? a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff strings a and b are equal under Alien's ASCII case folding.
+  (def ascii-ci-eq? ((a str) (b str)) -> bool
+    (let ((na (len a)))
+      (and (fx= na (len b)) (ascii-ci-eq-at? a b 0 na))))
+
+  ;; Structural S-expression equality with ASCII case-insensitive comparison on string atoms.
+  (def sexp-ci-eq? (a b) -> bool
+    (cond
+      ((and (stringp a) (stringp b)) (ascii-ci-eq? a b))
+      ((and (pairp a) (pairp b)) (and (sexp-ci-eq? (car a) (car b)) (sexp-ci-eq? (cdr a) (cdr b))))
+      (t (equal a b))))
+
+  ;; True iff identifier name matches any entry in xs under Alien's ASCII case folding.
+  (def var-in-list? ((name str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((ascii-ci-eq? name (car xs)) t)
+      (t (var-in-list? name (cdr xs)))))
+
+  ;; True iff name shadows any protected variable in prot or any result/error constructor (res/Err, StepErr, res/Ok).
+  (def prot-shadowed? ((name str) (prot (list str))) -> bool
+    (or (var-in-list? name prot)
+        (ascii-ci-eq? name "res/Err")
+        (ascii-ci-eq? name "StepErr")
+        (ascii-ci-eq? name "res/Ok")))
+
+  ;; True iff a (def ...) / (def- ...) form binds a result/error constructor as a parameter.
+  (def def-params-shadow-err? (form) -> bool
+    (and (pairp form) (pairp (cdr form)) (pairp (cdr (cdr form)))
+         (pairp (nth 2 form)) (binds-shadow-prot? (nth 2 form) nil)))
+
   ;; Extracts bound variable name from a let binding lhs (either "var" or ("var" type)).
   (def bind-name ((lhs any)) -> str
     (cond
@@ -111,10 +234,10 @@
       ((and (pairp lhs) (stringp (car lhs))) (car lhs))
       (t "_")))
 
-  ;; Returns true iff S-expression e references symbol name as an atom anywhere.
+  ;; Returns true iff S-expression e references symbol name as an atom anywhere (case-insensitive).
   (def- expr-uses-var? ((e any) (name str)) -> bool
     (cond
-      ((stringp e) (equal e name))
+      ((stringp e) (ascii-ci-eq? e name))
       ((pairp e) (or (expr-uses-var? (car e) name) (expr-uses-var? (cdr e) name)))
       (t nil)))
 
@@ -152,14 +275,23 @@
       (let ((v (const-truth (car xs))))
         (cond ((eq v 'false) 'false) ((eq v 'true) (const-and (cdr xs) acc)) (t (const-and (cdr xs) 'unknown))))))
 
+  ;; True iff head hd is a non-evaluated data container ('vec literal or quote form).
+  (def- data-form? (hd) -> bool
+    (or (eq hd 'vec) (and (stringp hd) (equal hd "quote"))))
+
   ;; Evaluates constant boolean truth of an S-expression: 'true, 'false, or 'unknown.
   (def const-truth ((e any)) -> sym
     (cond
+      ((null e) 'false)
       ((and (stringp e) (equal e "t")) 'true)
       ((and (stringp e) (equal e "nil")) 'false)
       ((not (pairp e)) 'unknown)
       (t (let ((hd (car e)) (tl (cdr e)))
            (cond
+             ((eq hd 'vec) 'true)
+             ((and (stringp hd) (equal hd "quote") (pairp tl))
+              (let ((q (car tl)))
+                (if (or (null q) (and (stringp q) (equal q "nil"))) 'false 'true)))
              ((and (stringp hd) (equal hd "not") (pairp tl))
               (let ((v (const-truth (car tl)))) (cond ((eq v 'true) 'false) ((eq v 'false) 'true) (t 'unknown))))
              ((and (stringp hd) (equal hd "or")) (const-or tl 'false))
@@ -360,6 +492,7 @@
       ((or (not (pairp e)) (zero-absorbing-expr? e)) acc)
       (t (let ((hd (car e)) (tl (cdr e)))
            (cond
+             ((data-form? hd) acc)
              ((and (stringp hd) (equal hd "or"))
               (if (eq (const-truth e) 'true) acc (collect-live-vars-sc tl 'true acc)))
              ((and (stringp hd) (equal hd "and"))
@@ -431,6 +564,7 @@
       nil
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) nil)
           ((and (stringp hd) (equal hd callee)) t)
           ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-call-short-circuit? tl 'true callee)))
           ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-call-short-circuit? tl 'false callee)))
@@ -496,6 +630,7 @@
       0
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) 0)
           ((and (stringp hd) (equal hd callee))
            (fx+ 1 (count-live-calls-in-list tl callee)))
           ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
@@ -547,7 +682,7 @@
       (let* ((b (car binds))
              (vname (if (pairp b) (bind-name (car b)) "_")))
         (if (and (not (equal vname "_"))
-                 (str-in-list? vname outer)
+                 (var-in-list? vname outer)
                  (or (expr-uses-var? dp vname) (expr-uses-var? a0 vname) (expr-uses-var? a1 vname)))
           t
           (binds-shadow-any? (cdr binds) (if (equal vname "_") outer (cons vname outer)) dp a0 a1)))))
@@ -566,6 +701,7 @@
       nil
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) nil)
           ((and (stringp hd) (equal hd "bind") (fx>= (len tl) 3) (pairp (car tl)) (pairp (nth 1 tl))
                 (stringp (car (nth 1 tl))) (equal (car (nth 1 tl)) callee)
                 (fx= (len (car tl)) 4)
@@ -649,6 +785,7 @@
       nil
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) nil)
           ((store-matches-lane? e dst-pat callee a0-pat a1-pat) t)
           ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
            (let ((flags (cdr (binds-liveness (car tl) (cdr tl) (equal hd "let*")))))
@@ -704,7 +841,7 @@
              (vname (if (pairp b) (bind-name (car b)) "_"))
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
              (shadows? (and (not (equal vname "_"))
-                            (str-in-list? vname outer)
+                            (var-in-list? vname outer)
                             (or (expr-uses-var? dp vname) (expr-uses-var? a0 vname) (expr-uses-var? a1 vname))))
              (next-outer (if (equal vname "_") outer (cons vname outer))))
         (cond
@@ -725,6 +862,7 @@
       0
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) 0)
           ((and (stringp hd) (equal hd "cond"))
            (fx+ (count-cond-distinct tl (last-cond-br tl) pred-callee 0) (count-list-pred tl pred-callee 0)))
           ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
@@ -779,6 +917,7 @@
       nil
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) nil)
           ((and (stringp hd) (equal hd "or")) (pred-branch-short-circuit? tl 'true pred-callee bound-var))
           ((and (stringp hd) (equal hd "and")) (pred-branch-short-circuit? tl 'false pred-callee bound-var))
           ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
@@ -822,25 +961,40 @@
           ((pred-controls-distinct-branch? rhs pred-callee bound-var) t)
           (t (binds-pred-branch? rest body pred-callee bound-var))))))
 
-  ;; True iff any binding in binds introduces a variable in prot.
+  ;; True iff any binding in binds introduces a variable in prot or shadows an error/result ctor (case-insensitive).
   (def binds-shadow-prot? ((binds (list any)) (prot (list str))) -> bool
     (if (null binds)
       nil
-      (let ((b (car binds)))
-        (if (and (pairp b) (str-in-list? (bind-name (car b)) prot))
+      (let* ((b (car binds))
+             (nm (cond ((pairp b) (bind-name (car b))) ((stringp b) b) (t "_"))))
+        (if (prot-shadowed? nm prot)
           t
           (binds-shadow-prot? (cdr binds) prot)))))
 
-  ;; True iff match pattern pat introduces any variable in prot.
+  ;; True iff match pattern pat introduces any variable in prot or shadows an error/result ctor (case-insensitive).
   (def pat-shadows-prot? ((pat any) (prot (list str))) -> bool
     (cond
-      ((and (stringp pat) (not (equal pat "_"))) (str-in-list? pat prot))
+      ((and (stringp pat) (not (equal pat "_"))) (prot-shadowed? pat prot))
       ((pairp pat) (pat-list-shadows-prot? (cdr pat) prot))
       (t nil)))
 
   ;; List helper for pat-shadows-prot?.
   (def- pat-list-shadows-prot? ((ps (list any)) (prot (list str))) -> bool
     (cond ((null ps) nil) ((pat-shadows-prot? (car ps) prot) t) (t (pat-list-shadows-prot? (cdr ps) prot))))
+
+  ;; Walks a quasiquoted template at nesting depth d, invoking live-exact-unshadowed? only inside depth-1 unquotes.
+  (def- live-exact-qq? (q (d i64) pat (prot (list str))) -> bool
+    (if (not (pairp q))
+      nil
+      (let ((hd (car q)) (tl (cdr q)))
+        (cond
+          ((and (stringp hd) (equal hd "quasiquote") (pairp tl))
+           (live-exact-qq? (car tl) (fx+ d 1) pat prot))
+          ((and (stringp hd) (or (equal hd "unquote") (equal hd "unquote-splicing")) (pairp tl))
+           (if (fx= d 1)
+             (live-exact-unshadowed? (car tl) pat prot)
+             (live-exact-qq? (car tl) (fx- d 1) pat prot)))
+          (t (or (live-exact-qq? hd d pat prot) (live-exact-qq? tl d pat prot)))))))
 
   ;; True iff AST e contains exact S-expression pat in a live non-discarded position with none of prot shadowed.
   (def live-exact-unshadowed? ((e any) (pat any) (prot (list str))) -> bool
@@ -849,6 +1003,9 @@
       ((or (not (pairp e)) (zero-absorbing-expr? e)) nil)
       (t (let ((hd (car e)) (tl (cdr e)))
            (cond
+             ((data-form? hd) nil)
+             ((and (stringp hd) (equal hd "quasiquote") (pairp tl))
+              (live-exact-qq? (car tl) 1 pat prot))
              ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-exact-unsh-sc? tl 'true pat prot)))
              ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-exact-unsh-sc? tl 'false pat prot)))
              ((and (stringp hd) (equal hd "if"))
@@ -915,7 +1072,7 @@
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
         (cond
           ((and (car flags) (live-exact-unshadowed? rhs pat prot)) t)
-          ((and is-star (str-in-list? vname prot)) nil)
+          ((and is-star (prot-shadowed? vname prot)) nil)
           (t (live-exact-unsh-binds? rest (cdr flags) body pat prot is-star))))))
 
   ;; Short-circuit helper for live-exact-unshadowed?.
@@ -933,18 +1090,18 @@
     (cond ((null xs) nil) ((live-exact-unshadowed? (car xs) pat prot) t)
           (t (live-exact-unsh-list? (cdr xs) pat prot))))
 
-  ;; Looks up an expected provenance RHS for binding vname in prov; returns nil if absent.
+  ;; Looks up an expected provenance RHS for binding vname in prov (case-insensitive); returns nil if absent.
   (def prov-lookup ((prov (list any)) (vname str)) -> any
     (cond
       ((null prov) nil)
-      ((equal (car (car prov)) vname) (car prov))
+      ((ascii-ci-eq? (car (car prov)) vname) (car prov))
       (t (prov-lookup (cdr prov) vname))))
 
-  ;; Removes binding vname from provenance checklist prov once its exact RHS is verified.
+  ;; Removes binding vname from provenance checklist prov once its exact RHS is verified (case-insensitive).
   (def prov-drop ((prov (list any)) (vname str)) -> (list any)
     (cond
       ((null prov) nil)
-      ((equal (car (car prov)) vname) (cdr prov))
+      ((ascii-ci-eq? (car (car prov)) vname) (cdr prov))
       (t (cons (car prov) (prov-drop (cdr prov) vname)))))
 
   ;; True iff pat appears live, unshadowed, and only after every (var rhs) in prov was bound verbatim in enclosing let*.
@@ -982,7 +1139,7 @@
              (hit (prov-lookup prov vname)))
         (cond
           ((and (car flags) (null prov) (live-exact-unshadowed? rhs pat prot)) t)
-          ((str-in-list? vname prot) nil)
+          ((prot-shadowed? vname prot) nil)
           ((not (null hit))
            (if (equal rhs (car (cdr hit)))
              (live-exact-prov-binds? rest (cdr flags) body pat (cons vname prot) (prov-drop prov vname))
@@ -1005,13 +1162,13 @@
     (cond ((null xs) nil) ((null (cdr xs)) (live-exact-prov? (car xs) pat prot prov))
           (t (live-exact-prov-seq? (cdr xs) pat prot prov))))
 
-  ;; True iff e is a rejecting error constructor call ((res/Err ...) or (StepErr ...)).
-  (def err-expr? ((e any)) -> bool
-    (and (pairp e) (stringp (car e)) (or (equal (car e) "res/Err") (equal (car e) "StepErr"))))
+  ;; True iff e is a rejecting error constructor call ((res/Err ...) or (StepErr ...)), case-insensitive.
+  (def err-expr? (e) -> bool
+    (and (pairp e) (stringp (car e)) (or (ascii-ci-eq? (car e) "res/err") (ascii-ci-eq? (car e) "steperr"))))
 
-  ;; True iff e is an accepting result constructor call ((res/Ok ...)).
-  (def ok-expr? ((e any)) -> bool
-    (and (pairp e) (stringp (car e)) (equal (car e) "res/Ok")))
+  ;; True iff e is an accepting result constructor call ((res/Ok ...)), case-insensitive.
+  (def ok-expr? (e) -> bool
+    (and (pairp e) (stringp (car e)) (ascii-ci-eq? (car e) "res/ok")))
 
   ;; True iff every reachable clause in clauses ends in an Err expression and clauses ends with an unconditional true fallback.
   (def- cond-all-reject? ((clauses (list any))) -> bool
@@ -1034,8 +1191,10 @@
       nil
       (let ((hd (car e)) (tl (cdr e)))
         (cond
+          ((data-form? hd) nil)
           ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
-           (exact-guard-unshadowed? (def-body-expr e) pat prot req-err))
+           (and (not (def-params-shadow-err? e))
+                (exact-guard-unshadowed? (def-body-expr e) pat prot req-err)))
           ((and (stringp hd) (equal hd "progn"))
            (exact-guard-seq? tl pat prot req-err))
           ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
@@ -1044,7 +1203,7 @@
                   (neg? (equal test (list "not" pat)))
                   (match-ok (cond
                               ((eq req-err 'none) (or pos? neg?))
-                              ((eq req-err 'then) (and pos? (err-expr? br1)))
+                              ((eq req-err 'then) (or (and pos? (err-expr? br1)) (and neg? (err-expr? br2))))
                               (t (or (and neg? (err-expr? br1)) (and pos? (err-expr? br2)))))))
              (or (and match-ok (not (equal br1 br2)))
                  (and (not (eq ct 'false)) (exact-guard-unshadowed? br1 pat prot req-err))
@@ -1082,7 +1241,7 @@
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
         (cond
           ((and (car flags) (exact-guard-unshadowed? rhs pat prot req-err)) t)
-          ((and is-star (str-in-list? vname prot)) nil)
+          ((and is-star (prot-shadowed? vname prot)) nil)
           (t (exact-guard-binds? (cdr binds) (cdr flags) body pat prot req-err is-star))))))
 
   ;; Match helper for exact-guard-unshadowed?.
@@ -1107,7 +1266,8 @@
              (neg? (equal test (list "not" pat)))
              (match-ok (cond
                          ((eq req-err 'none) (and (or pos? neg?) (not (equal br0 br1))))
-                         ((eq req-err 'then) (and pos? (err-expr? (last-elem br0)) (not (equal br0 br1))))
+                         ((eq req-err 'then) (or (and pos? (err-expr? (last-elem br0)) (not (equal br0 br1)))
+                                                 (and neg? (not (err-expr? (last-elem br0))) (cond-all-reject? rest))))
                          (t (or (and neg? (err-expr? (last-elem br0)) (not (equal br0 br1)))
                                 (and pos? (not (err-expr? (last-elem br0))) (cond-all-reject? rest)))))))
         (cond
@@ -1127,45 +1287,48 @@
 
   ;; Universal post-provenance guard dominance: every reachable branch must return Err or pass the exact pat -> Err guard.
   (def- exact-guard-dom? ((e any) (pat any) (prot (list str)) (req-err sym)) -> bool
-    (cond
-      ((err-expr? e) t)
-      ((not (pairp e)) nil)
-      (t (let ((hd (car e)) (tl (cdr e)))
-           (cond
-             ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
-              (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
-                (cond
-                  ((and (eq req-err 'neg-then)
-                        (or (and (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br)))
-                            (and (equal test pat) (not (err-expr? t-br)) (err-expr? e-br)))) t)
-                  ((and (eq req-err 'then)
-                        (or (and (equal test pat) (err-expr? t-br) (not (err-expr? e-br)))
-                            (and (equal test (list "not" pat)) (not (err-expr? t-br)) (err-expr? e-br)))) t)
-                  (t (let* ((ct (const-truth test))
-                            (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
-                            (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
-                            (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
-                            (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
-                       (and ok1 ok2 (or w1 w2)))))))
-             ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
-             ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
-              (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
-             ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
-             (t nil))))))
+    (if (not (pairp e))
+      nil
+      (let ((hd (car e)) (tl (cdr e)))
+        (cond
+          ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+           (let ((test (nth 0 tl)) (t-br (nth 1 tl)) (e-br (nth 2 tl)))
+             (cond
+               ((and (eq req-err 'neg-then)
+                     (or (and (equal test (list "not" pat)) (err-expr? t-br) (not (err-expr? e-br)))
+                         (and (equal test pat) (not (err-expr? t-br)) (err-expr? e-br)))) t)
+               ((and (eq req-err 'then)
+                     (or (and (equal test pat) (err-expr? t-br) (not (err-expr? e-br)))
+                         (and (equal test (list "not" pat)) (not (err-expr? t-br)) (err-expr? e-br)))) t)
+               (t (let* ((ct (const-truth test))
+                         (w1 (and (not (eq ct 'false)) (exact-guard-dom? t-br pat prot req-err)))
+                         (w2 (and (not (eq ct 'true)) (exact-guard-dom? e-br pat prot req-err)))
+                         (ok1 (or (eq ct 'false) (err-expr? t-br) w1))
+                         (ok2 (or (eq ct 'true) (err-expr? e-br) w2)))
+                    (and ok1 ok2 (or w1 w2)))))))
+          ((and (stringp hd) (equal hd "cond")) (exact-guard-dom-cond? tl pat prot req-err nil))
+          ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+           (and (not (binds-shadow-prot? (car tl) prot)) (exact-guard-dom? (last-elem (cdr tl)) pat prot req-err)))
+          ((and (stringp hd) (equal hd "progn")) (if (null tl) nil (exact-guard-dom? (last-elem tl) pat prot req-err)))
+          (t nil)))))
 
   ;; Universal cond helper for exact-guard-dom?.
   (def- exact-guard-dom-cond? ((clauses (list any)) (pat any) (prot (list str)) (req-err sym) (seen bool)) -> bool
     (if (null clauses)
       seen
-      (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil))
+      (let* ((cl (car clauses)) (rest (cdr clauses)) (test (if (pairp cl) (car cl) nil))
              (body (if (pairp cl) (cdr cl) nil)) (last-b (last-elem body)) (ct (const-truth test)))
         (cond
-          ((eq ct 'false) (exact-guard-dom-cond? (cdr clauses) pat prot req-err seen))
-          ((and (eq req-err 'neg-then) (equal test (list "not" pat)) (err-expr? last-b)) t)
-          ((and (eq req-err 'then) (equal test pat) (err-expr? last-b)) t)
+          ((eq ct 'false) (exact-guard-dom-cond? rest pat prot req-err seen))
+          ((and (eq req-err 'neg-then)
+                (or (and (equal test (list "not" pat)) (err-expr? last-b) (not (null rest)))
+                    (and (equal test pat) (not (err-expr? last-b)) (cond-all-reject? rest)))) t)
+          ((and (eq req-err 'then)
+                (or (and (equal test pat) (err-expr? last-b) (not (null rest)))
+                    (and (equal test (list "not" pat)) (not (err-expr? last-b)) (cond-all-reject? rest)))) t)
           ((eq ct 'true) (let ((w (exact-guard-dom? last-b pat prot req-err))) (and (or (err-expr? last-b) w) (or seen w))))
           (t (let ((w (exact-guard-dom? last-b pat prot req-err)))
-               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? (cdr clauses) pat prot req-err (or seen w)))))))))
+               (and (or (err-expr? last-b) w) (exact-guard-dom-cond? rest pat prot req-err (or seen w)))))))))
 
   ;; True iff exact predicate guard pat holds (with req-err polarity) after every (var rhs) in prov is bound verbatim
   ;; in enclosing let* without shadowing any variable in prot (verified prov vars are added to prot).
@@ -1178,7 +1341,8 @@
       (t (let ((hd (car e)) (tl (cdr e)))
            (cond
              ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
-              (exact-guard-prov? (def-body-expr e) pat prot prov req-err))
+              (and (not (def-params-shadow-err? e))
+                   (exact-guard-prov? (def-body-expr e) pat prot prov req-err)))
              ((and (stringp hd) (equal hd "let*"))
               (exact-guard-prov-binds? (car tl) (cdr tl) pat prot prov req-err))
              ((and (stringp hd) (equal hd "let"))
@@ -1207,7 +1371,7 @@
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
              (hit (prov-lookup prov vname)))
         (cond
-          ((str-in-list? vname prot) nil)
+          ((prot-shadowed? vname prot) nil)
           ((not (null hit))
            (if (equal rhs (car (cdr hit)))
              (exact-guard-prov-binds? (cdr binds) body pat (cons vname prot) (prov-drop prov vname) req-err)
@@ -1258,7 +1422,8 @@
       (let ((hd (car e)) (tl (cdr e)) (neg (list "not" pat)))
         (cond
           ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
-           (exact-or-guard-unshadowed? (def-body-expr e) pat prot))
+           (and (not (def-params-shadow-err? e))
+                (exact-or-guard-unshadowed? (def-body-expr e) pat prot)))
           ((and (stringp hd) (equal hd "progn")) (exact-or-guard-seq? tl pat prot))
           ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
            (let ((test (nth 0 tl)) (br1 (nth 1 tl)) (br2 (nth 2 tl)) (ct (const-truth (nth 0 tl))))
@@ -1292,7 +1457,7 @@
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
         (cond
           ((and (car flags) (exact-or-guard-unshadowed? rhs pat prot)) t)
-          ((and is-star (str-in-list? vname prot)) nil)
+          ((and is-star (prot-shadowed? vname prot)) nil)
           (t (exact-or-guard-binds? (cdr binds) (cdr flags) body pat prot is-star))))))
 
   ;; Cond helper for exact-or-guard-unshadowed?.
@@ -1359,7 +1524,7 @@
         (cond
           ((and (car flags) (equal nm vname) (equal rhs rhs-pat)) t)
           ((and (car flags) (live-exact-binding? rhs vname rhs-pat prot)) t)
-          ((and is-star (str-in-list? nm prot)) nil)
+          ((and is-star (prot-shadowed? nm prot)) nil)
           (t (live-exact-binding-binds? (cdr binds) (cdr flags) body vname rhs-pat prot is-star))))))
 
   ;; Cond helper for live-exact-binding?.
@@ -1480,7 +1645,67 @@
              (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
         (cond
           (found
-           (if (str-in-list? nm prot) nil (letstar-has-binding? (cdr binds) vname rhs-pat prot t)))
+           (if (prot-shadowed? nm prot) nil (letstar-has-binding? (cdr binds) vname rhs-pat prot t)))
           ((and (equal nm vname) (equal rhs rhs-pat))
            (letstar-has-binding? (cdr binds) vname rhs-pat prot t))
-          (t (letstar-has-binding? (cdr binds) vname rhs-pat prot nil)))))))
+          (t (letstar-has-binding? (cdr binds) vname rhs-pat prot nil))))))
+
+  ;; Self-tests reader parity (shebang, dotted pairs, #( vectors, quote/quasiquote, const-truth) and data-form stops.
+  (def self-test-reader () -> bool
+    (let* ((pf (lambda ((raw str))
+                 (def-body-expr (parse-def-form (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw))) "(def- f "))))
+           (st (lambda ((raw str)) (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
+           (gx (list "g" "x"))
+           (q-if (list "quote" (list "if" (list "ok?" "w") (list "res/Ok" "w") (list "res/Err" "e"))))
+           (b4-in (list "bind" (list "a" "b" "c" "d") (list "f")
+                        (list "list"
+                              (list "i32-vec-set" "h" "ho" (list "s" "a"))
+                              (list "i32-vec-set" "h" (list "fx+" "ho" "1") (list "s" "b"))
+                              (list "i32-vec-set" "h" (list "fx+" "ho" "2") (list "s" "c"))
+                              (list "i32-vec-set" "h" (list "fx+" "ho" "3") (list "s" "d")))))
+           (q-b4 (list "quote" b4-in))
+           (q-st (list "quote" (list "i32-vec-set" "h" "ho" (list "s" "a")))))
+      (and (equal (st "") "")
+           (equal (st "#") "#")
+           (equal (st "#!") "")
+           (equal (pf "#!\"\n(def- f () 1)") "1")
+           (equal (pf "x! (def- f () 1)") "1")
+           (equal (pf "#x (def- f () 1)") "1")
+           (equal (pf "(def- f () |A\\BC|)") "abc")
+           (equal (pf "(def- f () (a b . (c d)))") (list "a" "b" "c" "d"))
+           (equal (pf "(def- f () (a . b))") (cons "a" "b"))
+           (equal (pf "(def- f () (a |.| (b)))") (list "a" "." (list "b")))
+           (equal (pf "(def- f () (a '. (b)))") (list "a" (list "quote" ".") (list "b")))
+           (equal (pf "(def- f () (. a))") (list "." "a"))
+           (equal (pf "(def- f () (a .))") (list "a" "."))
+           (equal (pf "(def- f () #(a . b))") (cons 'vec (list "a" "." "b")))
+           (equal (pf "(def- f () `(,a ,@b))")
+                  (list "quasiquote" (list (list "unquote" "a") (list "unquote-splicing" "b"))))
+           (eq (const-truth nil) 'false)
+           (eq (const-truth (pf "(def- f () ())")) 'false)
+           (eq (const-truth (pf "(def- f () |NIL|)")) 'false)
+           (eq (const-truth (pf "(def- f () 'nil)")) 'false)
+           (eq (const-truth (pf "(def- f () '())")) 'false)
+           (eq (const-truth (pf "(def- f () 'x)")) 'true)
+           (eq (const-truth (pf "(def- f () ''nil)")) 'true)
+           (eq (const-truth (pf "(def- f () #())")) 'true)
+           (not (live-exact-unshadowed? (pf "(def- f () '(g x))") gx nil))
+           (not (live-exact-unshadowed? (pf "(def- f () #(g x))") gx nil))
+           (not (live-exact-unshadowed? (pf "(def- f () `(g x))") gx nil))
+           (live-exact-unshadowed? (pf "(def- f () `(,(g x)))") gx nil)
+           (live-exact-unshadowed? (pf "(def- f () `(,@(g x)))") gx nil)
+           (not (live-exact-unshadowed? (pf "(def- f () ``(,(g x)))") gx nil))
+           (live-exact-unshadowed? (pf "(def- f () ``(,,(g x)))") gx nil)
+           (live-exact-unshadowed? (pf "(def- f () ``(,,@(g x)))") gx nil)
+           (not (live-var-in-expr? (list "quote" "x") "x"))
+           (not (live-var-in-expr? (cons 'vec (list "x")) "x"))
+           (not (live-call-in-expr? (list "quote" gx) "g"))
+           (fx= (count-live-calls-in-expr (list "quote" gx) "g") 0)
+           (not (live-bind4-with-lanes? q-b4 "f" "a" "b" "c" "d" "s"))
+           (not (live-lane-store? q-st "ho" "s" "a" "" nil))
+           (not (exact-guard-unshadowed? q-if (list "ok?" "w") (list "w") 'neg-then))
+           (not (pred-controls-distinct-branch? q-if "ok?" ""))
+           (fx= (count-pred-branches q-if "ok?") 0)
+           (sexp-ci-eq? (list "A" (list "B")) (list "a" (list "b")))
+           (not (sexp-ci-eq? (list "A" "b") (list "X" "b")))
+           (not (sexp-ci-eq? (list "A" "b") (list "A" "x")))))))

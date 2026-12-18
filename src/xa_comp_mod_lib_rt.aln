@@ -339,8 +339,8 @@
     (xa-append-fast (if eb-p (xa-lrt-x64-leaf-eb-stubs pfx win64-p) nil) (xa-append-fast (reverse (xa-be-x64-tramp-emit-const s nil))
         (xa-append-fast (xa-lrt-x64-leaf-slow-enter has-rng win64-p) (if has-rng (xa-lrt-x64-leaf-tls-err win64-p) nil))))))
 
-;; Emit minimal x86-64 pure-leaf `.data` (state words, optional TLS key & eb magic, error strings, rt_val_t, plus leaf RO LUTs).
-(def- xa-lrt-x64-leaf-data (cmod has-rng eb-p)
+;; Emit minimal x86-64 pure-leaf `.data` (state words, optional TLS key & eb magic, error strings, rt_val_t, plus live leaf RO LUTs).
+(def- xa-lrt-x64-leaf-data (cmod has-rng eb-p ref-m)
   (let* ((base0 '((50) (0 "rt_lib_init_state") (46 0) (0 "rt_lib_err_active") (46 0)
                   (0 "rt_lib_leaf_gate") (46 0) (0 "rt_pl_shut_err") (46 0) (0 "rt_val_t") (46 11)
                   (0 "rt_pl_msg_shut") (48 "alien_lib: library has been shut down") (49 1) (50)
@@ -348,7 +348,7 @@
          (base1 (if eb-p (xa-append-fast base0 '((0 "rt_pl_eb_magic") (48 "TYBTXE2R") (50))) base0)) (base (if has-rng
                  (xa-append-fast base1 '((0 "rt_pl_err_key") (46 0) (0 "rt_pl_tls_users") (46 0)
                                          (0 "rt_pl_msg_ovf") (48 "FFI: integer out of range") (49 1) (50))) base1))
-         (ro (reverse (xa-filter-xcmdata-live (xa-cmod-xcmdata cmod) (map))))) (if (null ro) base (xa-append-fast base ro))))
+         (ro (xa-obj-x64-shake-pal-data (reverse (xa-cmod-xcmdata cmod)) ref-m nil nil nil))) (if (null ro) base (xa-append-fast base ro))))
 
 ;; Emit a complete zero-GC x86-64 ELF64 or Win64 COFF `.o` for a pure-leaf `--lib` module.
 (def- xa-lrt-emit-x64-pure-leaf (cmod exps lib-pfx tgt-desc exp-map eb-p) (!fs-ro !try)
@@ -356,7 +356,7 @@
          (tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc))) (has-rng (xa-lrt-any-rng-p exps exp-map "x86-64"))
          (life-ir (xa-lrt-x64-leaf-lifecycle lib-pfx has-rng win64-p eb-p))
          (exps-ir (xa-lrt-x64-rewrite-exps exps exp-map win64-p nil)) (ncode (xa-norm-insts (xa-append-fast life-ir exps-ir)))
-         (ndata (xa-norm-insts (xa-lrt-x64-leaf-data cmod has-rng eb-p))) (ext-syms (cond ((not has-rng) nil)
+         (ndata (xa-norm-insts (xa-lrt-x64-leaf-data cmod has-rng eb-p (xa-obj-x64-collect-ref-lbls ncode (map))))) (ext-syms (cond ((not has-rng) nil)
                      (win64-p '("FlsAlloc" "FlsGetValue" "FlsSetValue" "FlsFree"))
                      (t '("pthread_key_create" "pthread_getspecific" "pthread_setspecific" "pthread_key_delete"))))
          (exp-csyms (xa-obj-export-c-syms exps nil)) (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms))
@@ -543,7 +543,7 @@
 (def- xa-lrt-build-a64-pure-leaf-ir (cmod exps lib-pfx exp-map eb-p)
   (let* ((has-rng (xa-lrt-any-rng-p exps exp-map "aarch64")) (life-ir (xa-lrt-a64-leaf-lifecycle lib-pfx has-rng eb-p))
          (exps-ir (xa-lrt-a64-rewrite-exps exps exp-map nil)) (code-all (xa-append-fast life-ir exps-ir))
-         (data-all (xa-be-a64-x86data-to-a64-loop (xa-lrt-x64-leaf-data cmod has-rng eb-p) nil))
+         (data-all (xa-be-a64-x86data-to-a64-loop (xa-lrt-x64-leaf-data cmod has-rng eb-p (xa-obj-a64-collect-ref-lbls code-all (map))) nil))
          (ext-syms (if has-rng '("pthread_key_create" "pthread_getspecific" "pthread_setspecific" "pthread_key_delete") nil))
          (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) (xa-obj-export-c-syms exps nil)))
          (_hcol (xa-lrt-reject-user-rt-defs gdefs nil (xa-obj-allowed-exts-td nil nil))) (watch (xa-obj-x64-str-set gdefs (map)))
