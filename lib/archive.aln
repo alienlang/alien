@@ -1736,31 +1736,36 @@
              (t
               (let* ((raw-name (sub raw nstart estart))
                      (dos-dir (and is-dos (not (fx= (fxand ext-attr 16) 0))))
-                     (is-dir (or (ends-with-slash? raw-name) (fx= u-ftype 16384) dos-dir))
+                     (is-dir (or (ends-with-slash? raw-name) (and is-unix (fx= u-ftype 16384)) dos-dir))
                      (kind (if is-dir 'dir 'file)))
-                (if (and (fx= u-ftype 32768) (ends-with-slash? raw-name))
-                  (res/Err (cat "archive: unsafe path: file path ends with /: " raw-name))
-                  (bind-ok ((_ex-ok (if (fx= elen 0) (res/Ok t) (validate-zip-extra raw estart cstart raw-name)))
-                            (canon (validate-entry-path raw-name kind)))
-                    (cond
-                      ((and is-dir (not (fx= uncomp 0)))
-                       (res/Err "archive: directory entry must have empty payload"))
-                      ((and rej-dup (has seen canon))
-                       (res/Err (cat "archive: duplicate path: " canon)))
-                      (t
-                       (let* ((perm (fxand u-mode 4095))
-                              (mode
-                                (cond
-                                  ((and is-unix (or (fx> u-ftype 0) (fx> perm 0))) perm)
-                                  (is-dir 493)
-                                  (t 420)))
-                              (mtime (if (fx= elen 0)
-                                       (dos-to-unix dtime ddate)
-                                       (zip-resolve-mtime raw estart cstart dtime ddate)))
-                              (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
-                              ((seen2 (!map str bool)) (if rej-dup (put seen canon t) seen)))
-                         (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
-                                       seen2 (fx+ decl-tot uncomp) (cons rec acc)))))))))))))))
+                (cond
+                  ((and (fx= u-ftype 32768) (ends-with-slash? raw-name))
+                   (res/Err (cat "archive: unsafe path: file path ends with /: " raw-name)))
+                  ((or (and (fx= u-ftype 32768) dos-dir)
+                       (and is-dos (fx= u-ftype 16384) (not dos-dir)))
+                   (res/Err "archive: zip conflicting file and directory attributes"))
+                  (t
+                   (bind-ok ((_ex-ok (if (fx= elen 0) (res/Ok t) (validate-zip-extra raw estart cstart raw-name)))
+                             (canon (validate-entry-path raw-name kind)))
+                     (cond
+                       ((and is-dir (not (fx= uncomp 0)))
+                        (res/Err "archive: directory entry must have empty payload"))
+                       ((and rej-dup (has seen canon))
+                        (res/Err (cat "archive: duplicate path: " canon)))
+                       (t
+                        (let* ((perm (fxand u-mode 4095))
+                               (mode
+                                 (cond
+                                   ((and is-unix (or (fx> u-ftype 0) (fx> perm 0))) perm)
+                                   (is-dir 493)
+                                   (t 420)))
+                               (mtime (if (fx= elen 0)
+                                        (dos-to-unix dtime ddate)
+                                        (zip-resolve-mtime raw estart cstart dtime ddate)))
+                               (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
+                               ((seen2 (!map str bool)) (if rej-dup (put seen canon t) seen)))
+                          (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
+                                        seen2 (fx+ decl-tot uncomp) (cons rec acc))))))))))))))))
 
   ;; Matches a 16-byte (with 0x08074b50 signature) or 12-byte Data Descriptor at data-end against CD fields.
   (def- match-data-descriptor ((raw str) (data-end i64) (cd-off i64) (crc i64) (comp i64) (uncomp i64)) -> i64
