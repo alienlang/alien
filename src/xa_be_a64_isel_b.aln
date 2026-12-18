@@ -952,47 +952,63 @@
     (xa-be-a64-simd-lane-loop opstr (fx+ idx 1) lanes tmp0 tmp1 tmp2 t0
       (xa-be-a64-simd-lane-step opstr (fx* idx 8) tmp0 tmp1 tmp2 t0 st))))
 
-;; Unroll 8-byte paired-lane emulation for `v.umulhs` and `v.shl` (`k > 0`) across `i32` lanes `idx..lanes-1`.
-(def- xa-be-a64-v-i32-ext-loop (um-p k idx lanes tmp0 tmp1 t0 t1 st)
+;; Unroll 8-byte paired-lane emulation for `v.umulhs`, `i32` `v.shl`/`v.sar`, and `i64` `v.shl`/`v.shr`/`v.sar` (`k > 0`).
+(def- xa-be-a64-v-i32-ext-loop (opstr i64-p k idx lanes tmp0 tmp1 t0 t1 st)
   (if (fx>= idx lanes)
     st
-    (let* ((off (fx* idx 4))
+    (let* ((off (fx* idx (if i64-p 8 4)))
            (d-a (fx+ tmp0 off))
-           (s1 (if um-p
-                 (->> st
-                   (xa-be-a64-emit-load-off 'x t0 29 d-a 17)
-                   (xa-be-a64-emit-load-off 'x t1 29 (fx+ tmp1 off) 17)
-                   (xa-be-a64-emit (list 'ubfm 16 t0 0 31))
-                   (xa-be-a64-emit (list 'ubfm 17 t1 0 31))
-                   (xa-be-a64-emit (list 'mul 16 16 17))
-                   (xa-be-a64-emit (list 'ubfm 16 16 (fx+ 32 k) 63))
-                   (xa-be-a64-emit (list 'ubfm t0 t0 32 63))
-                   (xa-be-a64-emit (list 'ubfm t1 t1 32 63))
-                   (xa-be-a64-emit (list 'mul t0 t0 t1))
-                   (xa-be-a64-emit (list 'ubfm t0 t0 (fx+ 32 k) 63))
-                   (xa-be-a64-emit (list 'orr-r-lsl 16 16 t0 32)))
-                 (->> st
-                   (xa-be-a64-emit-load-off 'x 16 29 d-a 17)
-                   (xa-be-a64-emit (list 'ubfm t0 16 32 63))
-                   (xa-be-a64-emit (list 'ubfm t0 t0 (fx- 64 k) (fx- 63 k)))
-                   (xa-be-a64-emit (list 'ubfm 16 16 (fx- 64 k) (fx- 31 k)))
-                   (xa-be-a64-emit (list 'orr-r-lsl 16 16 t0 32))))))
-      (xa-be-a64-v-i32-ext-loop um-p k (fx+ idx 2) lanes tmp0 tmp1 t0 t1
+           (s1 (cond
+                 (i64-p
+                  (->> st
+                    (xa-be-a64-emit-load-off 'x 16 29 d-a 17)
+                    (xa-be-a64-emit (cond ((equal opstr "v.shl") (list 'ubfm 16 16 (fx- 64 k) (fx- 63 k)))
+                                          ((equal opstr "v.shr") (list 'ubfm 16 16 k 63))
+                                          (t (list 'sbfm 16 16 k 63))))))
+                 ((equal opstr "v.umulhs")
+                  (->> st
+                    (xa-be-a64-emit-load-off 'x t0 29 d-a 17)
+                    (xa-be-a64-emit-load-off 'x t1 29 (fx+ tmp1 off) 17)
+                    (xa-be-a64-emit (list 'ubfm 16 t0 0 31))
+                    (xa-be-a64-emit (list 'ubfm 17 t1 0 31))
+                    (xa-be-a64-emit (list 'mul 16 16 17))
+                    (xa-be-a64-emit (list 'ubfm 16 16 (fx+ 32 k) 63))
+                    (xa-be-a64-emit (list 'ubfm t0 t0 32 63))
+                    (xa-be-a64-emit (list 'ubfm t1 t1 32 63))
+                    (xa-be-a64-emit (list 'mul t0 t0 t1))
+                    (xa-be-a64-emit (list 'ubfm t0 t0 (fx+ 32 k) 63))
+                    (xa-be-a64-emit (list 'orr-r-lsl 16 16 t0 32))))
+                 ((equal opstr "v.sar")
+                  (->> st
+                    (xa-be-a64-emit-load-off 'x 16 29 d-a 17)
+                    (xa-be-a64-emit (list 'sbfm t0 16 (fx+ 32 k) 63))
+                    (xa-be-a64-emit (list 'sbfm 16 16 k 31))
+                    (xa-be-a64-emit (list 'ubfm 16 16 0 31))
+                    (xa-be-a64-emit (list 'orr-r-lsl 16 16 t0 32))))
+                 (t
+                  (->> st
+                    (xa-be-a64-emit-load-off 'x 16 29 d-a 17)
+                    (xa-be-a64-emit (list 'ubfm t0 16 32 63))
+                    (xa-be-a64-emit (list 'ubfm t0 t0 (fx- 64 k) (fx- 63 k)))
+                    (xa-be-a64-emit (list 'ubfm 16 16 (fx- 64 k) (fx- 31 k)))
+                    (xa-be-a64-emit (list 'orr-r-lsl 16 16 t0 32)))))))
+      (xa-be-a64-v-i32-ext-loop opstr i64-p k (fx+ idx (if i64-p 1 2)) lanes tmp0 tmp1 t0 t1
         (xa-be-a64-emit-store-off 'x 16 29 d-a 17 s1)))))
 
-;; Lower `v.shr` (native NEON `ushr.4s`), `v.shl`, and `v.umulhs` on `(vec i32 4)`.
+;; Lower `v.shr`, `v.shl`, `v.sar`, and `v.umulhs` on `(vec i32 4)` or `(vec i64 2)`.
 (def- xa-be-a64-emit-v-i32-ext (opstr d0-xloc d0-ty args loc-map vmap fr data-map st)
-  (let* ((um-p (equal opstr "v.umulhs"))
+  (let* ((vi (xa-be-x64-vec-info d0-ty)) (i64-p (equal (nth 0 vi) "i64"))
+         (um-p (equal opstr "v.umulhs"))
          (op-a (nth 0 args))
          (k (xa-air-v-op-arg1 (nth (if um-p 2 1) args))))
-    (if (or (equal opstr "v.shr") (and (equal opstr "v.shl") (fx= k 0)))
+    (if (or (and (not um-p) (fx= k 0)) (and (not i64-p) (equal opstr "v.shr")))
       (let* ((rd (xa-be-a64-v-dst-reg d0-xloc 30))
              (pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st))
              (s1 (if (fx= k 0)
                    (if (fx= rd (car pa)) (cdr pa) (xa-be-a64-emit (list 'v-mov rd (car pa)) (cdr pa)))
                    (xa-be-a64-emit (list 'v-ushr (xa-be-a64-v-arr-of d0-ty) rd (car pa) k) (cdr pa)))))
         (xa-be-a64-v-put d0-xloc rd fr s1))
-      (let* ((lanes (nth 1 (xa-be-x64-vec-info d0-ty)))
+      (let* ((lanes (nth 1 vi))
              (tmp0 (xa-be-a64-fr-tmp0 fr)) (tmp1 (xa-be-a64-fr-tmp1 fr))
              (tmp2 (xa-be-a64-fr-tmp2 fr)) (tmp3 (xa-be-a64-fr-tmp3 fr))
              (t0 (xa-be-a64-pick-gpr-temp nil))
@@ -1004,7 +1020,7 @@
                      (xa-be-a64-emit-store-off 'q 30 29 tmp1 17)
                      (xa-be-a64-emit-store-off 'x t1 29 tmp2 17))))
              (s2 (->> s1 (xa-be-a64-emit-store-off 'x t0 29 tmp3 17)
-                   (xa-be-a64-v-i32-ext-loop um-p k 0 lanes tmp0 tmp1 t0 t1)
+                   (xa-be-a64-v-i32-ext-loop opstr i64-p k 0 lanes tmp0 tmp1 t0 t1)
                    (xa-be-a64-emit-load-off 'x t0 29 tmp3 17)))
              (s3 (if (not um-p) s2 (xa-be-a64-emit-load-off 'x t1 29 tmp2 17 s2)))
              (dx (xa-be-a64-op-fpr-id d0-xloc)))
@@ -1756,7 +1772,7 @@
          ((equal opstr "v.sqrt")
           (xa-be-a64-emit-v-neon-un 'v-fsqrt (xa-be-a64-v-arr-of d0-ty) d0-xloc (car args) loc-map vmap fr data-map st))
          ((equal opstr "v.sdot") (xa-be-a64-emit-vsdot d0-xloc args valtbl loc-map vmap fr data-map st))
-         ((or (equal opstr "v.umulhs") (equal opstr "v.shr") (equal opstr "v.shl"))
+         ((or (equal opstr "v.umulhs") (equal opstr "v.shr") (equal opstr "v.shl") (equal opstr "v.sar"))
           (xa-be-a64-emit-v-i32-ext opstr d0-xloc d0-ty args loc-map vmap fr data-map st))
          ((equal opstr "v.f16.widen") (xa-be-a64-emit-vf16-widen d0-xloc args loc-map vmap fr data-map st))
          ((equal opstr "v.f16.narrow") (xa-be-a64-emit-vf16-narrow d0-xloc args loc-map vmap fr data-map st))

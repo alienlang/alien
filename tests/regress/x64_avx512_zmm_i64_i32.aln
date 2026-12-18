@@ -1,0 +1,385 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Exhaustive 7-mode regression test for 512-bit EVEX AVX-512 `%zmm` integer vectorization:
+;;; 8-wide `i64`/`u64` & 16-wide `i32`/`u32` maps, shifts, clamps, multi-store SLP, aliasing `-16..+16`,
+;;; reductions (`add`/`xor`/`and`/`or`/`min`/`max`), widening `i32->i64` sum, and `chk61` overflow replay.
+
+;; Fill deterministic `i64-vec` covering full 64-bit signed/unsigned edge values (`INT64_MIN`/`MAX`, 61-bit edges).
+(def- fill-i64-edge ((v !i64-vec) (i i64) (n i64) (salt i64)) -> !i64-vec
+  (if (fx>= i n)
+    v
+    (let* ((k (mod (fx+ i salt) 10))
+           (val (cond
+                  ((fx= k 0) 0)
+                  ((fx= k 1) -1)
+                  ((fx= k 2) 1)
+                  ((fx= k 3) -9223372036854775808)
+                  ((fx= k 4) 9223372036854775807)
+                  ((fx= k 5) -1152921504606846976)
+                  ((fx= k 6) 1152921504606846975)
+                  ((fx= k 7) (u64->i64 (u64- (u64* (fx+ i 17) 2654435761) 123456789)))
+                  ((fx= k 8) (u64->i64 (u64-xor -6148914691236517206 (u64-shl (fx+ i 3) 13))))
+                  (t (u64->i64 (u64+ -42 (u64* (fx+ i 5) -7046029254386353131)))))))
+      (fill-i64-edge (i64-vec-set v i val) (fx+ i 1) n salt))))
+
+;; Build deterministic `i64-vec` of length `n` with full 64-bit edge values.
+(def- mk-i64-edge ((n i64) (salt i64)) -> !i64-vec (fill-i64-edge (i64-vec-make n 0) 0 n salt))
+
+;; Fill deterministic `i64-vec` strictly inside 61-bit signed fixnum range.
+(def- fill-i64-fix ((v !i64-vec) (i i64) (n i64) (salt i64)) -> i64-vec
+  (if (fx>= i n)
+    v
+    (let ((val (fx- (fx* (fx+ (mod (fx+ i salt) 29) 1) 104729) 1500000)))
+      (fill-i64-fix (i64-vec-set v i val) (fx+ i 1) n salt))))
+
+;; Build deterministic 61-bit-fixnum-safe `i64-vec` of length `n`.
+(def- mk-i64-fix ((n i64) (salt i64)) -> i64-vec (fill-i64-fix (i64-vec-make n 0) 0 n salt))
+
+;; Fill deterministic `i32-vec` covering `INT32_MIN`, `INT32_MAX`, `-1`, `0`, `1`, and mixed signs.
+(def- fill-i32-edge ((v !i32-vec) (i i64) (n i64) (salt i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let* ((k (mod (fx+ i salt) 8))
+           (val (cond
+                  ((fx= k 0) 0)
+                  ((fx= k 1) -1)
+                  ((fx= k 2) 1)
+                  ((fx= k 3) -2147483648)
+                  ((fx= k 4) 2147483647)
+                  ((fx= k 5) -1000000000)
+                  ((fx= k 6) 1000000000)
+                  (t (fx- (fx* (mod (fx+ i salt) 97) 1000003) 48000000)))))
+      (fill-i32-edge (i32-vec-set v i val) (fx+ i 1) n salt))))
+
+;; Build deterministic `i32-vec` of length `n`.
+(def- mk-i32-edge ((n i64) (salt i64)) -> !i32-vec (fill-i32-edge (i32-vec-make n 0) 0 n salt))
+
+;; Scalar FNV-1a digest over `i64-vec` (exact across all optimization levels and targets).
+(def- digest-u64-go ((v &i64-vec) (i i64) (n i64) (h int)) -> int
+  (if (fx>= i n) h (digest-u64-go v (fx+ i 1) n (u64->i64 (u64* (u64-xor h (i64-vec-ref v i)) 1099511628211)))))
+
+;; Compute scalar FNV-1a digest of `i64-vec`.
+(def- digest-u64 ((v &i64-vec) (n i64)) -> int (digest-u64-go v 0 n 1469598103934665603))
+
+;; Scalar FNV-1a digest over `i32-vec`.
+(def- digest-i32-go ((v &i32-vec) (i i64) (n i64) (h int)) -> int
+  (if (fx>= i n) h (digest-i32-go v (fx+ i 1) n (u64->i64 (u64* (u64-xor h (i32-vec-ref v i)) 1099511628211)))))
+
+;; Compute scalar FNV-1a digest of `i32-vec`.
+(def- digest-i32 ((v &i32-vec) (n i64)) -> int (digest-i32-go v 0 n 1469598103934665603))
+
+;; 8-wide `u64` elementwise add map (`vpaddq`).
+(def- map-u64-add! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-add! (i64-vec-set dst i (u64->i64 (u64+ (i64-vec-ref a i) (i64-vec-ref b i)))) a b (fx+ i 1) n)))
+
+;; 8-wide `u64` elementwise sub map (`vpsubq`).
+(def- map-u64-sub! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-sub! (i64-vec-set dst i (u64->i64 (u64- (i64-vec-ref a i) (i64-vec-ref b i)))) a b (fx+ i 1) n)))
+
+;; 8-wide `u64` elementwise mul map (`vpmullq` on AVX-512DQ).
+(def- map-u64-mul! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-mul! (i64-vec-set dst i (u64->i64 (u64* (i64-vec-ref a i) (i64-vec-ref b i)))) a b (fx+ i 1) n)))
+
+;; 8-wide `u64` elementwise bitwise AND map (`vpandq`).
+(def- map-u64-and! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-and! (i64-vec-set dst i (u64->i64 (u64-and (i64-vec-ref a i) (i64-vec-ref b i)))) a b (fx+ i 1) n)))
+
+;; 8-wide `u64` elementwise bitwise OR map (`vporq`).
+(def- map-u64-or! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-or! (i64-vec-set dst i (u64->i64 (u64-or (i64-vec-ref a i) (i64-vec-ref b i)))) a b (fx+ i 1) n)))
+
+;; 8-wide `u64` elementwise bitwise XOR map (`vpxorq`).
+(def- map-u64-xor! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-xor! (i64-vec-set dst i (u64->i64 (u64-xor (i64-vec-ref a i) (i64-vec-ref b i)))) a b (fx+ i 1) n)))
+
+;; 8-wide `u64` shift left by 7 (`vpsllq`).
+(def- map-u64-shl7! ((dst !i64-vec) (a &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-shl7! (i64-vec-set dst i (u64->i64 (u64-shl (i64-vec-ref a i) 7))) a (fx+ i 1) n)))
+
+;; 8-wide `u64` logical shift right by 1 (`vpsrlq`).
+(def- map-u64-shr1! ((dst !i64-vec) (a &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-u64-shr1! (i64-vec-set dst i (u64->i64 (u64-shr (i64-vec-ref a i) 1))) a (fx+ i 1) n)))
+
+;; 8-wide `i64` arithmetic shift right by 1 (`vpsraq` & AVX2 `2^62` bias emulation).
+(def- map-i64-sar1! ((dst !i64-vec) (a &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-i64-sar1! (i64-vec-set dst i (u64->i64 (u64-sar (i64-vec-ref a i) 1))) a (fx+ i 1) n)))
+
+;; 8-wide `i64` arithmetic shift right by 3 (`vpsraq` & AVX2 `2^60` boundary).
+(def- map-i64-sar3! ((dst !i64-vec) (a &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-i64-sar3! (i64-vec-set dst i (u64->i64 (u64-sar (i64-vec-ref a i) 3))) a (fx+ i 1) n)))
+
+;; 8-wide `i64` arithmetic shift right by 63 (sign mask `-1` or `0`).
+(def- map-i64-sar63! ((dst !i64-vec) (a &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) dst (map-i64-sar63! (i64-vec-set dst i (u64->i64 (u64-sar (i64-vec-ref a i) 63))) a (fx+ i 1) n)))
+
+;; 8-wide signed `i64` ternary clamp map (`vpminsq` + `vpmaxsq`).
+(def map-i64-clamp! ((dst !i64-vec) (a &i64-vec) (lo i64) (hi i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((x (i64-vec-ref a i)) (y (if (fx< x lo) lo x)) (z (if (fx> y hi) hi y)))
+      (map-i64-clamp! (i64-vec-set dst i z) a lo hi (fx+ i 1) n))))
+
+;; 8-wide signed `i64` elementwise min map (`vpminsq`).
+(def map-i64-min! ((dst !i64-vec) (a &i64-vec) (b &i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    dst
+    (let ((x (i64-vec-ref a i)) (y (i64-vec-ref b i)))
+      (map-i64-min! (i64-vec-set dst i (if (< x y) x y)) a b (fx+ i 1) n))))
+
+;; 16-wide `i32` ternary clamp map (`vpminsd` + `vpmaxsd`).
+(def- map-i32-clamp! ((dst !i32-vec) (a &i32-vec) (lo i64) (hi i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let* ((x (i32-vec-ref a i)) (y (if (fx< x lo) lo x)) (z (if (fx> y hi) hi y)))
+      (map-i32-clamp! (i32-vec-set dst i z) a lo hi (fx+ i 1) n))))
+
+;; 16-wide `i32` arithmetic shift right by 7 (`vpsrad`).
+(def- map-i32-sar7! ((dst !i32-vec) (a &i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (map-i32-sar7! (i32-vec-set dst i (fxshr (i32-vec-ref a i) 7)) a (fx+ i 1) n)))
+
+;; 16-wide `i32` arithmetic shift right by 31 (`vpsrad` sign mask `-1` or `0`).
+(def- map-i32-sar31! ((dst !i32-vec) (a &i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (map-i32-sar31! (i32-vec-set dst i (fxshr (i32-vec-ref a i) 31)) a (fx+ i 1) n)))
+
+;; 16-wide `i32` bitwise AND map (`vpandd`).
+(def- map-i32-and! ((dst !i32-vec) (a &i32-vec) (b &i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (map-i32-and! (i32-vec-set dst i (fxand (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n)))
+
+;; Multi-store 8-wide `i64` SLP kernel (stabilizer-style XOR/AND/OR/MUL/SHL/SHR/SAR 3-store loop).
+(def slp-u64-3st! ((d0 !i64-vec) (d1 !i64-vec) (d2 !i64-vec) (a &i64-vec) (b &i64-vec) (k i64) (i i64) (n i64))
+  -> (values i64-vec i64-vec i64-vec)
+  (if (fx>= i n)
+    (values d0 d1 d2)
+    (let* ((x (i64-vec-ref a i)) (y (i64-vec-ref b i))
+           (t0 (u64->i64 (u64-xor x (u64-and y k))))
+           (t1 (u64->i64 (u64+ (u64* x y) (u64-sar y 5))))
+           (t2 (u64->i64 (u64-or (u64-shl x 3) (u64-shr y 7)))))
+      (slp-u64-3st! (i64-vec-set d0 i t0) (i64-vec-set d1 i t1) (i64-vec-set d2 i t2) a b k (fx+ i 1) n))))
+
+;; Same-vector `u64` shifted XOR with runtime offset (tests 64B `'noov`/`'noov2` aliasing for `-16..+16`).
+(def slp-u64-alias! ((v !i64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    v
+    (let ((di (fx+ doff i)) (si (fx+ soff i)))
+      (slp-u64-alias! (i64-vec-set v di (u64->i64 (u64-xor (i64-vec-ref v di) (i64-vec-ref v si)))) doff soff (fx+ i 1) n))))
+
+;; Same-vector `i32` shifted XOR with runtime offset (tests 64B aliasing for `-16..+16`).
+(def slp-i32-alias! ((v !i32-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let ((di (fx+ doff i)) (si (fx+ soff i)))
+      (slp-i32-alias! (i32-vec-set v di (fxxor (i32-vec-ref v di) (i32-vec-ref v si))) doff soff (fx+ i 1) n))))
+
+;; 8-wide `u64` sum reduction (`vpaddq` + `vextracti64x4`).
+(def red-u64-add ((a &i64-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) (u64->i64 acc) (red-u64-add a (fx+ i 1) n (u64+ acc (i64-vec-ref a i)))))
+
+;; 8-wide `u64` XOR reduction (`vpxorq` + `vextracti64x4`).
+(def red-u64-xor ((a &i64-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) (u64->i64 acc) (red-u64-xor a (fx+ i 1) n (u64-xor acc (i64-vec-ref a i)))))
+
+;; 8-wide `u64` AND reduction (`vpandq` + `vextracti64x4`).
+(def red-u64-and ((a &i64-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) (u64->i64 acc) (red-u64-and a (fx+ i 1) n (u64-and acc (i64-vec-ref a i)))))
+
+;; 8-wide `u64` OR reduction (`vporq` + `vextracti64x4`).
+(def red-u64-or ((a &i64-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) (u64->i64 acc) (red-u64-or a (fx+ i 1) n (u64-or acc (i64-vec-ref a i)))))
+
+;; 8-wide signed `i64` MIN reduction (`vpminsq` + `vextracti64x4`, `chk61` fixnum-checked).
+(def red-i64-min ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (let ((x (i64-vec-ref a i))) (red-i64-min a (fx+ i 1) n (if (fx< x acc) x acc)))))
+
+;; 8-wide signed `i64` MAX reduction (`vpmaxsq` + `vextracti64x4`, `chk61` fixnum-checked).
+(def red-i64-max ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (let ((x (i64-vec-ref a i))) (red-i64-max a (fx+ i 1) n (if (fx> x acc) x acc)))))
+
+;; 8-wide fixnum-checked (`chk61`) `i64-vec` XOR reduction (replays scalar on 61-bit overflow).
+(def red-i64-chk61-xor ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i64-chk61-xor a (fx+ i 1) n (fxxor acc (i64-vec-ref a i)))))
+
+;; 8-wide `i64` fixnum sum reduction (`vpaddq` + `vextracti64x4`, `chk61` fixnum-checked).
+(def red-i64-chk61-add ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i64-chk61-add a (fx+ i 1) n (fx+ acc (i64-vec-ref a i)))))
+
+;; 8-wide `i64` fixnum AND reduction (`vpandq` + `vextracti64x4`, `chk61`).
+(def red-i64-chk61-and ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i64-chk61-and a (fx+ i 1) n (fxand acc (i64-vec-ref a i)))))
+
+;; 8-wide `i64` fixnum OR reduction (`vporq` + `vextracti64x4`, `chk61`).
+(def red-i64-chk61-or ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i64-chk61-or a (fx+ i 1) n (fxor acc (i64-vec-ref a i)))))
+
+;; 16-wide widening `i32 -> i64` sum reduction (`vpmovsxdq zmm, ymm` + `vpaddq zmm`).
+(def- red-i32-sum ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i32-sum a (fx+ i 1) n (fx+ acc (i32-vec-ref a i)))))
+
+;; 16-wide `i32` XOR reduction (`vpxord zmm` + `vextracti64x4`).
+(def- red-i32-xor ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i32-xor a (fx+ i 1) n (fxxor acc (i32-vec-ref a i)))))
+
+;; 16-wide `i32` AND reduction (`vpandd zmm` + `vextracti64x4`).
+(def- red-i32-and ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i32-and a (fx+ i 1) n (fxand acc (i32-vec-ref a i)))))
+
+;; 16-wide `i32` OR reduction (`vpord zmm` + `vextracti64x4`).
+(def- red-i32-or ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (red-i32-or a (fx+ i 1) n (fxor acc (i32-vec-ref a i)))))
+
+;; 16-wide `i32` MIN reduction (`vpminsd zmm` + `vextracti64x4`).
+(def- red-i32-min ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (let ((x (i32-vec-ref a i))) (red-i32-min a (fx+ i 1) n (if (fx< x acc) x acc)))))
+
+;; 16-wide `i32` MAX reduction (`vpmaxsd zmm` + `vextracti64x4`).
+(def- red-i32-max ((a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (let ((x (i32-vec-ref a i))) (red-i32-max a (fx+ i 1) n (if (fx> x acc) x acc)))))
+
+;; Non-vectorizable scalar reference oracle for `i64` binary/unary/clamp ops (uses runtime `tag` switch).
+(def- ref-i64-op ((tag i64) (x int) (y int) (lo int) (hi int)) -> int
+  (case tag
+    (0 (u64->i64 (u64+ x y))) (1 (u64->i64 (u64- x y))) (2 (u64->i64 (u64* x y)))
+    (3 (u64->i64 (u64-and x y))) (4 (u64->i64 (u64-or x y))) (5 (u64->i64 (u64-xor x y)))
+    (6 (u64->i64 (u64-shl x 7))) (7 (u64->i64 (u64-shr x 1))) (8 (u64->i64 (u64-sar x 1)))
+    (9 (u64->i64 (u64-sar x 3))) (10 (u64->i64 (u64-sar x 63)))
+    (11 (let ((t0 (if (< x lo) lo x))) (if (> t0 hi) hi t0)))
+    (12 (if (< x y) x y))
+    (13 (u64->i64 (u64-xor x (u64-and y lo))))
+    (14 (u64->i64 (u64+ (u64* x y) (u64-sar y 5))))
+    (else (u64->i64 (u64-or (u64-shl x 3) (u64-shr y 7))))))
+
+;; Compute scalar reference FNV-1a digest of `ref-i64-op(tag, a[i], b[i], lo, hi)` across `0..n-1`.
+(def- ref-i64-digest ((tag i64) (a &i64-vec) (b &i64-vec) (lo int) (hi int) (i i64) (n i64) (h int)) -> int
+  (if (fx>= i n) h
+    (let ((v (ref-i64-op tag (i64-vec-ref a i) (i64-vec-ref b i) lo hi)))
+      (ref-i64-digest tag a b lo hi (fx+ i 1) n (u64->i64 (u64* (u64-xor h v) 1099511628211))))))
+
+;; Compute scalar reference FNV-1a digest for `i32` ops (`tag`: 0 clamp, 1 sar7, 2 sar31, 3 and).
+(def- ref-i32-digest ((tag i64) (a &i32-vec) (b &i32-vec) (lo i64) (hi i64) (i i64) (n i64) (h int)) -> int
+  (if (fx>= i n) h
+    (let* ((x (i32-vec-ref a i)) (y (i32-vec-ref b i))
+           (v (case tag (0 (let ((t0 (if (fx< x lo) lo x))) (if (fx> t0 hi) hi t0)))
+                (1 (fxshr x 7)) (2 (fxshr x 31)) (else (fxand x y)))))
+      (ref-i32-digest tag a b lo hi (fx+ i 1) n (u64->i64 (u64* (u64-xor h v) 1099511628211))))))
+
+;; Scalar reference oracle for `i64`/`i32` reductions (`tag` prevents loop-vec matching).
+(def- ref-red64 ((tag i64) (a &i64-vec) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n) acc
+    (let ((x (i64-vec-ref a i)))
+      (ref-red64 tag a (fx+ i 1) n
+        (case tag (0 (u64->i64 (u64+ acc x))) (1 (u64->i64 (u64-xor acc x))) (2 (u64->i64 (u64-and acc x)))
+          (3 (u64->i64 (u64-or acc x))) (4 (if (< x acc) x acc)) (5 (if (> x acc) x acc)) (else (u64->i64 (u64-xor acc x))))))))
+
+;; Scalar reference oracle for `i32` reductions.
+(def- ref-red32 ((tag i64) (a &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((x (i32-vec-ref a i)))
+      (ref-red32 tag a (fx+ i 1) n
+        (case tag (0 (fx+ acc x)) (1 (fxxor acc x)) (2 (fxand acc x)) (3 (fxor acc x))
+          (4 (if (fx< x acc) x acc)) (else (if (fx> x acc) x acc)))))))
+
+;; Helper: 0 when `a == b`, else 1.
+(def- eq-err ((a int) (b int)) -> i64 (if (equal a b) 0 1))
+
+;; Verify all `i64`/`u64` maps and multi-store SLP at length `n`: returns error count.
+(def- check-i64-maps ((n i64)) -> i64
+  (let* ((a (mk-i64-edge n 1)) (b (mk-i64-edge n 4)) (lo -1000000000000) (hi 1000000000000)
+         (k 614891469123651720)
+         (e0 (eq-err (digest-u64 (map-u64-add! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 0 a b lo hi 0 n 1469598103934665603)))
+         (e1 (eq-err (digest-u64 (map-u64-sub! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 1 a b lo hi 0 n 1469598103934665603)))
+         (e2 (eq-err (digest-u64 (map-u64-mul! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 2 a b lo hi 0 n 1469598103934665603)))
+         (e3 (eq-err (digest-u64 (map-u64-and! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 3 a b lo hi 0 n 1469598103934665603)))
+         (e4 (eq-err (digest-u64 (map-u64-or! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 4 a b lo hi 0 n 1469598103934665603)))
+         (e5 (eq-err (digest-u64 (map-u64-xor! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 5 a b lo hi 0 n 1469598103934665603)))
+         (e6 (eq-err (digest-u64 (map-u64-shl7! (i64-vec-make n 0) a 0 n) n) (ref-i64-digest 6 a b lo hi 0 n 1469598103934665603)))
+         (e7 (eq-err (digest-u64 (map-u64-shr1! (i64-vec-make n 0) a 0 n) n) (ref-i64-digest 7 a b lo hi 0 n 1469598103934665603)))
+         (e8 (eq-err (digest-u64 (map-i64-sar1! (i64-vec-make n 0) a 0 n) n) (ref-i64-digest 8 a b lo hi 0 n 1469598103934665603)))
+         (e9 (eq-err (digest-u64 (map-i64-sar3! (i64-vec-make n 0) a 0 n) n) (ref-i64-digest 9 a b lo hi 0 n 1469598103934665603)))
+         (e10 (eq-err (digest-u64 (map-i64-sar63! (i64-vec-make n 0) a 0 n) n) (ref-i64-digest 10 a b lo hi 0 n 1469598103934665603)))
+         (e11 (eq-err (digest-u64 (map-i64-clamp! (i64-vec-make n 0) (mk-i64-fix n 1) lo hi 0 n) n) (ref-i64-digest 11 (mk-i64-fix n 1) b lo hi 0 n 1469598103934665603)))
+         (e12 (eq-err (digest-u64 (map-i64-min! (i64-vec-make n 0) a b 0 n) n) (ref-i64-digest 12 a b lo hi 0 n 1469598103934665603))))
+    (bind (s0 s1 s2) (slp-u64-3st! (i64-vec-make n 0) (i64-vec-make n 0) (i64-vec-make n 0) a b k 0 n)
+      (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))
+           (fx+ (fx+ (fx+ e8 e9) (fx+ e10 e11))
+                (fx+ e12 (fx+ (eq-err (digest-u64 s0 n) (ref-i64-digest 13 a b k hi 0 n 1469598103934665603))
+                              (fx+ (eq-err (digest-u64 s1 n) (ref-i64-digest 14 a b k hi 0 n 1469598103934665603))
+                                   (eq-err (digest-u64 s2 n) (ref-i64-digest 15 a b k hi 0 n 1469598103934665603))))))))))
+
+;; Verify all `i64`/`u64` and `i32` reductions + `i32` maps at length `n`: returns error count.
+(def- check-reds-and-i32 ((n i64)) -> i64
+  (let* ((a64 (mk-i64-edge n 2)) (fx64 (mk-i64-fix n 3)) (a32 (mk-i32-edge n 1)) (b32 (mk-i32-edge n 5))
+         (lo -500000000) (hi 500000000)
+         (r64 (fx+ (fx+ (eq-err (red-u64-add a64 0 n 17) (ref-red64 0 a64 0 n 17))
+                        (eq-err (red-u64-xor a64 0 n 99) (ref-red64 1 a64 0 n 99)))
+                   (fx+ (fx+ (eq-err (red-u64-and a64 0 n -1) (ref-red64 2 a64 0 n -1))
+                             (eq-err (red-u64-or a64 0 n 5) (ref-red64 3 a64 0 n 5)))
+                        (fx+ (fx+ (eq-err (red-i64-min fx64 0 n 1000) (ref-red64 4 fx64 0 n 1000))
+                                  (eq-err (red-i64-max fx64 0 n -1000) (ref-red64 5 fx64 0 n -1000)))
+                             (fx+ (fx+ (eq-err (red-i64-chk61-xor fx64 0 n 77) (ref-red64 6 fx64 0 n 77))
+                                       (eq-err (red-i64-chk61-add fx64 0 n 17) (ref-red64 0 fx64 0 n 17)))
+                                  (fx+ (eq-err (red-i64-chk61-and fx64 0 n -1) (ref-red64 2 fx64 0 n -1))
+                                       (eq-err (red-i64-chk61-or fx64 0 n 5) (ref-red64 3 fx64 0 n 5))))))))
+         (m32 (fx+ (fx+ (eq-err (digest-i32 (map-i32-clamp! (i32-vec-make n 0) a32 lo hi 0 n) n)
+                                (ref-i32-digest 0 a32 b32 lo hi 0 n 1469598103934665603))
+                        (eq-err (digest-i32 (map-i32-sar7! (i32-vec-make n 0) a32 0 n) n)
+                                (ref-i32-digest 1 a32 b32 lo hi 0 n 1469598103934665603)))
+                   (fx+ (eq-err (digest-i32 (map-i32-sar31! (i32-vec-make n 0) a32 0 n) n)
+                                (ref-i32-digest 2 a32 b32 lo hi 0 n 1469598103934665603))
+                        (eq-err (digest-i32 (map-i32-and! (i32-vec-make n 0) a32 b32 0 n) n)
+                                (ref-i32-digest 3 a32 b32 lo hi 0 n 1469598103934665603)))))
+         (r32 (fx+ (fx+ (eq-err (red-i32-sum a32 0 n 13) (ref-red32 0 a32 0 n 13))
+                        (eq-err (red-i32-xor a32 0 n -21) (ref-red32 1 a32 0 n -21)))
+                   (fx+ (fx+ (eq-err (red-i32-and a32 0 n -1) (ref-red32 2 a32 0 n -1))
+                             (eq-err (red-i32-or a32 0 n 9) (ref-red32 3 a32 0 n 9)))
+                        (fx+ (eq-err (red-i32-min a32 0 n 500) (ref-red32 4 a32 0 n 500))
+                             (eq-err (red-i32-max a32 0 n -500) (ref-red32 5 a32 0 n -500)))))))
+    (fx+ r64 (fx+ m32 r32))))
+
+;; Scalar reference same-vector shifted XOR (reads runtime step from `sv` so vectorizer cannot fold step=1).
+(def- ref-alias64 ((v !i64-vec) (sv &i64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (let ((di (fx+ doff i)) (si (fx+ soff i)) (st (i64-vec-ref sv 0)))
+      (ref-alias64 (i64-vec-set v di (u64->i64 (u64-xor (i64-vec-ref v di) (i64-vec-ref v si)))) sv doff soff (fx+ i st) n))))
+
+;; Scalar reference same-vector `i32` shifted XOR (reads runtime step from `sv` so vectorizer cannot fold step=1).
+(def- ref-alias32 ((v !i32-vec) (sv &i64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let ((di (fx+ doff i)) (si (fx+ soff i)) (st (i64-vec-ref sv 0)))
+      (ref-alias32 (i32-vec-set v di (fxxor (i32-vec-ref v di) (i32-vec-ref v si))) sv doff soff (fx+ i st) n))))
+
+;; Exhaustively verify same-vector aliasing for every delta in `-16..+16` on `i64-vec` and `i32-vec`.
+(def- check-aliasing-go ((sv &i64-vec) (delta i64) (errs i64)) -> i64
+  (if (fx> delta 16)
+    errs
+    (let* ((n 48) (pad 20) (tot 88) (doff pad) (soff (fx+ pad delta))
+           (v64 (slp-u64-alias! (mk-i64-edge tot (fx+ delta 30)) doff soff 0 n))
+           (r64 (ref-alias64 (mk-i64-edge tot (fx+ delta 30)) sv doff soff 0 n))
+           (v32 (slp-i32-alias! (mk-i32-edge tot (fx+ delta 30)) doff soff 0 n))
+           (r32 (ref-alias32 (mk-i32-edge tot (fx+ delta 30)) sv doff soff 0 n)))
+      (check-aliasing-go sv (fx+ delta 1)
+        (fx+ errs (fx+ (eq-err (digest-u64 v64 tot) (digest-u64 r64 tot))
+                       (eq-err (digest-i32 v32 tot) (digest-i32 r32 tot))))))))
+
+;; Verify `chk61` 61-bit fixnum overflow replay triggers identically across AVX-512/AVX2/SSE2/-O1/eval at lanes 0, 7, 15, 33.
+(def- check-chk61-pos ((pos i64)) -> i64 !try
+  (let* ((n 35)
+         (v (i64-vec-set (mk-i64-fix n 11) pos 4611686018427387904))
+         (e1 (if (eq (at (xa-try (lambda () (red-i64-chk61-xor v 0 n 0))) 0) 'err) 0 1))
+         (e2 (if (eq (at (xa-try (lambda () (red-i64-chk61-add v 0 n 0))) 0) 'err) 0 1))
+         (e3 (if (eq (at (xa-try (lambda () (red-i64-min v 0 n 0))) 0) 'err) 0 1))
+         (e4 (if (eq (at (xa-try (lambda () (red-i64-max v 0 n 0))) 0) 'err) 0 1)))
+    (fx+ (fx+ e1 e2) (fx+ e3 e4))))
+
+;; Sweep trip counts `0..97` exercising 512/256/128-bit and scalar tails.
+(def- sweep-lens ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc
+    (let ((n (car xs)))
+      (sweep-lens (cdr xs) (fx+ acc (fx+ (check-i64-maps n) (check-reds-and-i32 n)))))))
+
+;; Entry point: verifies every map, shift, clamp, SLP, reduction, aliasing, and `chk61` overflow replay case.
+(def main () -> i64 (!io !try)
+  (let* ((lens (list 0 1 2 3 4 7 8 9 15 16 17 31 32 33 64 65 97))
+         (sv (i64-vec-make 1 1))
+         (e-chk (fx+ (fx+ (check-chk61-pos 0) (check-chk61-pos 7))
+                     (fx+ (check-chk61-pos 15) (check-chk61-pos 33))))
+         (tot (fx+ (sweep-lens lens 0) (fx+ (check-aliasing-go sv -16 0) e-chk))))
+    (print (if (fx= tot 0) "PASS x64_avx512_zmm_i64_i32" (cat "FAIL errs=" (str tot))))
+    tot))
