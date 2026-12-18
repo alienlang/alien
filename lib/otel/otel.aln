@@ -1,0 +1,132 @@
+;;; lib/otel/otel.aln -- Top-level Layer B OpenTelemetry facade re-exporting core, env, SDK, and HTTP/Unix exporters
+;;; Pure/Wasm32 callers needing --caps none MUST import otel.core (which never imports this effectful facade).
+
+(module otel.otel
+  (export
+    OtelConfig OtelDrainCap OtelSink OtelRawSink
+    FlushStats ShutdownStats OtelStats OtelWasmStaging
+    SyncTracerProvider ActorTracerProvider
+    OtelHttpTarget OtelHttpOpts
+    otel-config-default otel-config-from-env-map otel-config-resolve otel-config-from-env
+    otel-config-sampler-cfg otel-config-resource
+    otel-validate-http-headers otel-validate-grpc-headers otel-parse-env-headers
+    otel-sync-provider-start otel-sync-provider-start-with-cap
+    otel-set-sampler otel-stats otel-force-flush otel-force-flush-raw
+    otel-wasm-staging-new otel-wasm-take-batch otel-wasm-flush-to-staging
+    otel-shutdown otel-sync-release
+    otel-start-batch-processor otel-actor-force-flush otel-actor-set-sampler otel-actor-shutdown
+    otel-http-opts-from-config otel-http-export
+    otel-http-sync-provider-start otel-http-batch-processor-start
+    otel-unix-frame-encode otel-unix-frame-decode otel-unix-export-raw otel-unix-export-line
+    otel-unix-raw-sync-provider-start otel-unix-sync-provider-start otel-unix-batch-processor-start)
+
+  (import result :as res)
+  (import otel.proto_wire :as pw)
+  (import otel.env :as oenv)
+  (import otel.sdk :as osdk)
+  (import otel.export_http :as ohttp)
+  (import otel.export_unix :as oux)
+
+  (type OtelConfig oenv/OtelConfig)
+  (type OtelDrainCap osdk/OtelDrainCap)
+  (type (OtelSink !e) (osdk/OtelSink !e))
+  (type (OtelRawSink !e) (osdk/OtelRawSink !e))
+  (type FlushStats osdk/FlushStats)
+  (type ShutdownStats osdk/ShutdownStats)
+  (type OtelStats osdk/OtelStats)
+  (type OtelWasmStaging osdk/OtelWasmStaging)
+  (type (SyncTracerProvider !e) (osdk/SyncTracerProvider !e))
+  (type ActorTracerProvider osdk/ActorTracerProvider)
+  (type OtelHttpTarget ohttp/OtelHttpTarget)
+  (type OtelHttpOpts ohttp/OtelHttpOpts)
+
+  ;; Re-exported environment configuration and anti-smuggling header validators.
+  (def otel-config-default () -> OtelConfig (oenv/otel-config-default))
+  (def otel-config-from-env-map ((env (map str str))) -> (res/Result OtelConfig str) (oenv/otel-config-from-env-map env))
+  (def otel-config-resolve ((env (map str str)) (prog (? OtelConfig))) -> (res/Result OtelConfig str)
+    (oenv/otel-config-resolve env prog))
+  (def otel-config-from-env ((prog (? OtelConfig))) -> (res/Result OtelConfig str) (!io !exec)
+    (oenv/otel-config-from-env prog))
+  (def otel-config-sampler-cfg ((cfg OtelConfig)) -> (res/Result (pair i64 i64) str) (oenv/otel-config-sampler-cfg cfg))
+  (def otel-config-resource ((cfg OtelConfig)) -> pw/OtelResource (oenv/otel-config-resource cfg))
+  (def otel-validate-http-headers ((hs (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (oenv/otel-validate-http-headers hs))
+  (def otel-validate-grpc-headers ((hs (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (oenv/otel-validate-grpc-headers hs))
+  (def otel-parse-env-headers ((raw str)) -> (res/Result (list (pair str str)) str) (oenv/otel-parse-env-headers raw))
+
+  ;; Re-exported effect-polymorphic SyncTracerProvider and ActorTracerProvider SDK.
+  (def (otel-sync-provider-start !e)
+       ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64) (ms i64) (mb i64) (mbb i64) (sink (OtelSink !e)))
+       -> (res/Result (SyncTracerProvider !e) str) (!trace !io !e)
+    (osdk/otel-sync-provider-start r sc u fmt ms mb mbb sink))
+  (def (otel-sync-provider-start-with-cap !e)
+       ((cap OtelDrainCap) (r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
+        (ms i64) (mb i64) (mbb i64) (sink (OtelSink !e)))
+       -> (res/Result (SyncTracerProvider !e) str) (!trace !io !e)
+    (osdk/otel-sync-provider-start-with-cap cap r sc u fmt ms mb mbb sink))
+  (def (otel-set-sampler !e) ((p (SyncTracerProvider !e)) (mb i64) (ppm i64)) -> (res/Result bool str) (!trace !io)
+    (osdk/otel-set-sampler p mb ppm))
+  (def (otel-stats !e) ((p (SyncTracerProvider !e))) -> (res/Result OtelStats str) (!trace !io) (osdk/otel-stats p))
+  (def (otel-force-flush !e) ((p (SyncTracerProvider !e)) (tmo i64)) -> (res/Result FlushStats str) (!trace !io !e)
+    (osdk/otel-force-flush p tmo))
+  (def (otel-force-flush-raw !e !s) ((p (SyncTracerProvider !s)) (rs (OtelRawSink !e)) (tmo i64))
+                                    -> (res/Result FlushStats str) (!trace !io !e)
+    (osdk/otel-force-flush-raw p rs tmo))
+  (def otel-wasm-staging-new () -> OtelWasmStaging (osdk/otel-wasm-staging-new))
+  (def otel-wasm-take-batch ((stg OtelWasmStaging)) -> (pair (? str) OtelWasmStaging) (osdk/otel-wasm-take-batch stg))
+  (def (otel-wasm-flush-to-staging !s) ((p (SyncTracerProvider !s)) (stg OtelWasmStaging) (tmo i64))
+                                       -> (res/Result (pair FlushStats OtelWasmStaging) str) (!trace !io)
+    (osdk/otel-wasm-flush-to-staging p stg tmo))
+  (def (otel-shutdown !e) ((p (SyncTracerProvider !e)) (tmo i64)) -> (res/Result ShutdownStats str) (!trace !io !e)
+    (osdk/otel-shutdown p tmo))
+  (def (otel-sync-release !e) ((p (SyncTracerProvider !e))) -> (res/Result bool str) (!trace !io)
+    (osdk/otel-sync-release p))
+  (def (otel-start-batch-processor !e)
+       ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64) (ms i64) (mb i64) (mbb i64) (d i64) (sink (OtelSink !e)))
+       -> (res/Result ActorTracerProvider str) (!trace !io !actors !e)
+    (osdk/otel-start-batch-processor r sc u fmt ms mb mbb d sink))
+  (def otel-actor-force-flush ((p ActorTracerProvider) (tmo i64)) -> (res/Result FlushStats str) (!trace !io !actors)
+    (osdk/otel-actor-force-flush p tmo))
+  (def otel-actor-set-sampler ((p ActorTracerProvider) (v i64) (mb i64) (ppm i64) (tmo i64))
+                              -> (res/Result bool str) (!trace !io !actors)
+    (osdk/otel-actor-set-sampler p v mb ppm tmo))
+  (def otel-actor-shutdown ((p ActorTracerProvider) (tmo i64)) -> (res/Result ShutdownStats str) (!trace !io !actors)
+    (osdk/otel-actor-shutdown p tmo))
+
+  ;; Re-exported OTLP/HTTP and AF_UNIX exporters.
+  (def otel-http-opts-from-config ((cfg OtelConfig) (sig str)) -> (res/Result OtelHttpOpts str)
+    (ohttp/otel-http-opts-from-config cfg sig))
+  (def otel-http-export ((opts OtelHttpOpts) (payload str)) -> (res/Result bool str) (!io !fs-ro !actors !try)
+    (ohttp/otel-http-export opts payload))
+  (def otel-http-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
+                                      (ms i64) (mb i64) (opts OtelHttpOpts))
+                                     -> (res/Result (SyncTracerProvider (!io !fs-ro !actors !try)) str)
+                                     (!trace !io !fs-ro !actors !try)
+    (ohttp/otel-http-sync-provider-start r sc u fmt ms mb opts))
+  (def otel-http-batch-processor-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
+                                        (ms i64) (mb i64) (d i64) (opts OtelHttpOpts))
+                                       -> (res/Result ActorTracerProvider str)
+                                       (!trace !io !fs-ro !actors !try)
+    (ohttp/otel-http-batch-processor-start r sc u fmt ms mb d opts))
+  (def otel-unix-frame-encode ((p str) (mb i64)) -> (res/Result str str) (oux/otel-unix-frame-encode p mb))
+  (def otel-unix-frame-decode ((b str) (mb i64)) -> (res/Result (pair str str) str) (oux/otel-unix-frame-decode b mb))
+  (def otel-unix-export-raw ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!net !try)
+    (oux/otel-unix-export-raw sp p tmo))
+  (def otel-unix-export-line ((sp str) (p str) (tmo i64)) -> (res/Result bool str) (!net !try)
+    (oux/otel-unix-export-line sp p tmo))
+  (def otel-unix-raw-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
+                                          (ms i64) (mb i64) (sp str) (tmo i64))
+                                         -> (res/Result (SyncTracerProvider (!net !try)) str)
+                                         (!trace !io !net !try)
+    (oux/otel-unix-raw-sync-provider-start r sc u fmt ms mb sp tmo))
+  (def otel-unix-sync-provider-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
+                                      (ms i64) (mb i64) (sp str) (tmo i64))
+                                     -> (res/Result (SyncTracerProvider (!net !try)) str)
+                                     (!trace !io !net !try)
+    (oux/otel-unix-sync-provider-start r sc u fmt ms mb sp tmo))
+  (def otel-unix-batch-processor-start ((r pw/OtelResource) (sc pw/OtelScope) (u str) (fmt i64)
+                                        (ms i64) (mb i64) (d i64) (sp str) (tmo i64))
+                                       -> (res/Result ActorTracerProvider str)
+                                       (!trace !io !net !actors !try)
+    (oux/otel-unix-batch-processor-start r sc u fmt ms mb d sp tmo)))

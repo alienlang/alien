@@ -2099,6 +2099,8 @@
       (xrt-aln-script repo "tests/multi_target/dom_prop_ovf_range_pin_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "i32_vec_simd_pin_test" ""
       (xrt-aln-script repo "tests/multi_target/i32_vec_simd_pin_test.aln" nil) env-s wd 120)
+    (xrt-cmd-job "otel-wave3-sdk" ""
+      (xrt-aln-script repo "tests/otel/otel_wave3_sdk_test.aln" nil) env-s wd 180)
     (xrt-cmd-job "check-test-hygiene" "" (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) env-s wd nil)
     (xrt-cmd-job "render_iteration_gif --check" ""
       (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)

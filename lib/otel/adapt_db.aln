@@ -1,0 +1,45 @@
+;;; lib/otel/adapt_db.aln -- Thin AlienDB OpenTelemetry query and transaction span adapter
+;;; Zero heavy DB engine coupling: emits CLIENT spans (SpanKind = 3) with OpenTelemetry DB semantic attributes
+;;; (db.system = "aliendb", db.operation.name, db.namespace, db.collection.name) and compiles cleanly under --no-otel.
+
+(module otel.adapt_db
+  (export
+    OTEL-DB-SYSTEM
+    otel-db-with-query otel-db-with-txn otel-db-record-rows otel-db-record-error)
+
+  ;; Canonical OpenTelemetry db.system semantic attribute value for AlienDB.
+  (def OTEL-DB-SYSTEM () -> str "aliendb")
+
+  ;; Build a canonical span name "<op> <target>" (or "<op>" when target is empty) for AlienDB operations.
+  (def- db-span-name ((op str) (target str)) -> str
+    (if (fx> (len target) 0) (cat op " " target) op))
+
+  ;; Execute an AlienDB query thunk inside a CLIENT span (SpanKind = 3) with DB semantic attributes.
+  (def (otel-db-with-query !e r) ((db-ns str) (op str) (target str) (f (fn () r !e))) -> r (!trace !e)
+    (let ((sname (db-span-name op target)))
+      (with-span-kind 3 sname
+        (list (otel-kv-str "db.system" "aliendb")
+              (otel-kv-str "db.operation.name" op)
+              (otel-kv-str "db.namespace" db-ns)
+              (otel-kv-str "db.collection.name" target))
+        (funcall f))))
+
+  ;; Execute an AlienDB transaction thunk inside a CLIENT span recording db.namespace and transaction mode.
+  (def (otel-db-with-txn !e r) ((db-ns str) (mode str) (f (fn () r !e))) -> r (!trace !e)
+    (let ((sname (cat "TXN " mode)))
+      (with-span-kind 3 sname
+        (list (otel-kv-str "db.system" "aliendb")
+              (otel-kv-str "db.operation.name" "TXN")
+              (otel-kv-str "db.namespace" db-ns)
+              (otel-kv-str "aliendb.txn.mode" mode))
+        (funcall f))))
+
+  ;; Record returned row count on the active AlienDB span.
+  (def otel-db-record-rows ((rows i64)) -> bool !trace
+    (trace-attr (otel-kv-i64 "db.response.returned_rows" rows))
+    t)
+
+  ;; Mark the active AlienDB span with ERROR status and message msg.
+  (def otel-db-record-error ((msg str)) -> bool !trace
+    (otel-span-set-status 2 msg)
+    t))
