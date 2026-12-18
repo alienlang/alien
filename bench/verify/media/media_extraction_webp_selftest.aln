@@ -1283,4 +1283,4 @@
                                                                                       (if (not (fx= rc20 0))
                                                                                         rc20
                                                                                         (let ((rc21 (run-self-test-mutants-t wb wp wt wh)))
-                                                                                          (if (fx= rc21 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=306") 0) rc21))))))))))))))))))))))))))))))))))))))))))))))
+                                                                                          (if (fx= rc21 0) (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=318") 0) rc21))))))))))))))))))))))))))))))))))))))))))))))
