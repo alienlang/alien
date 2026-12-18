@@ -782,9 +782,17 @@
 (def- xa-builtin-info-u (name)
   (or (xa-bi-tbl name " unix-listen:1 unix-accept:1 unix-connect:1 unix-read-line:1 unix-read-line-bounded:3 unix-write:2 unix-write-bounded:3 unix-close:1 uring-probe:0 uring-batch-pwrite-sync:4 uring-batch-pread-u8:3 uring-open:1 uring-close:1 uring-ring-pwrite-sync:5 uring-ring-pread-u8:4 ") (xa-builtin-info-u8 name)))
 
-;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, and `future`.
+;; Builtin table partition (`o*`): Layer A OpenTelemetry runtime primitives.
+(def- xa-builtin-info-o (name)
+  (xa-bi-tbl name " otel-span-set-status:2:rt_otel_set_status:rt_clo_otel_set_status otel-ctx-get:0:rt_otel_ctx_get:rt_clo_otel_ctx_get otel-ctx-tracestate:0:rt_otel_ctx_ts:rt_clo_otel_ctx_ts otel-ctx-baggage:0:rt_otel_ctx_bag:rt_clo_otel_ctx_bag otel-claim-drain-cap:0:rt_otel_claim_drain_cap:rt_clo_otel_claim_drain_cap otel-release-drain-cap:1:rt_otel_release_drain_cap:rt_clo_otel_release_drain_cap otel-set-sampler-cfg:3:rt_otel_set_sampler_cfg:rt_clo_otel_set_sampler_cfg otel-ring-drain:2:rt_otel_ring_drain:rt_clo_otel_ring_drain otel-provider-activate:3:rt_otel_provider_activate:rt_clo_otel_provider_activate otel-provider-begin-shutdown:1:rt_otel_provider_begin_shutdown:rt_clo_otel_provider_begin_shutdown otel-provider-finish-shutdown:3:rt_otel_provider_finish_shutdown:rt_clo_otel_provider_finish_shutdown otel-flush-fence-begin:1:rt_otel_flush_fence_begin:rt_clo_otel_flush_fence_begin otel-flush-fence-check:2:rt_otel_flush_fence_check:rt_clo_otel_flush_fence_check otel-ring-drain-op:2:rt_otel_ring_drain_op:rt_clo_otel_ring_drain_op otel-ack-export-op:2:rt_otel_ack_export_op:rt_clo_otel_ack_export_op otel-finish-shutdown-op:3:rt_otel_finish_shutdown_op:rt_clo_otel_finish_shutdown_op otel-stats-snapshot:1:rt_otel_stats_snapshot:rt_clo_otel_stats_snapshot otel-refresh-clock-offset:1:rt_otel_refresh_clock_offset:rt_clo_otel_refresh_clock_offset otel-seed-prng:2:rt_otel_seed_prng:rt_clo_otel_seed_prng otel-allow-degraded-prng:1:rt_otel_allow_degraded_prng:rt_clo_otel_allow_degraded_prng otel-incarnation-status:1:rt_otel_incarnation_status:rt_clo_otel_incarnation_status otel-after-fork:0:rt_otel_after_fork:rt_clo_otel_after_fork "))
+
+;; Builtin table partition (`t*`): Layer A OpenTelemetry span-event/attr/link emitters.
+(def- xa-builtin-info-t (name)
+  (xa-bi-tbl name " trace-event:2:rt_otel_trace_event:rt_clo_otel_trace_event trace-attr:1:rt_otel_trace_attr:rt_clo_otel_trace_attr trace-link:3:rt_otel_trace_link:rt_clo_otel_trace_link "))
+
+;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, `future`, and `--otel`.
 (def- xa-builtin-info-under (name)
-  (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future "))
+  (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future __xa_otel_span_enter:0:rt_otel_span_enter:rt_otel_span_enter __xa_otel_span_commit:4:rt_otel_span_commit:rt_otel_span_commit __xa_otel_ctx_enter:3:rt_otel_ctx_enter:rt_otel_ctx_enter __xa_otel_ctx_install_root:3:rt_otel_ctx_install_root:rt_otel_ctx_install_root __xa_otel_sync_op_enter:1:rt_otel_sync_op_enter:rt_otel_sync_op_enter "))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 (def xa-builtin-info (name)
@@ -829,9 +837,11 @@
           (t nil)))
       (109 (xa-builtin-info-m name))
       (110 (xa-builtin-info-n name))
+      (111 (xa-builtin-info-o name))
       (112 (xa-builtin-info-p name))
       (114 (xa-builtin-info-r name))
       (115 (xa-builtin-info-s name))
+      (116 (xa-builtin-info-t name))
       (117 (xa-builtin-info-u name))
       (118 (xa-builtin-info-v name))
       (119

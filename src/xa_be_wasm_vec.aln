@@ -2354,7 +2354,7 @@
             (lget 1) (mem 41 3 56) (gset (xa-be-wasm-g-tg-state)))
           nil))
       (lget 1) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
-      (lget 1) (op 173) (i64 (xa-be-wasm-host-rec-size)) (op 124) (gset (xa-be-wasm-g-ssp))
+      (lget 1) (op 173) (i64 (xa-be-wasm-host-rec-size-mc mc)) (op 124) (gset (xa-be-wasm-g-ssp))
       (else)
       (xa-be-wasm-poison-busy-handles mc)
       (end)

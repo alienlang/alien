@@ -241,12 +241,19 @@
   (xa-air-par-rt-lower-compile-loop-fpre rforms target-s sigs bclo-tbl fn-lbl-map data-map mod sst sdefs target bacc tmpl
     (xa-air-rt-fpre-table)))
 
+;; True iff routine `nm` carries an `(impl (otel ...))` hook and must compile live under `--otel`.
+(def- xa-air-rt-otel-hooked-p (nm)
+  (or (equal nm "rt_lib_tc_free") (equal nm "rt_lib_release_globals")
+      (equal nm "rt_w2p_actor_catch") (equal nm "rt_w2p_apply_list_entry")))
+
 ;; Share one precondition table across all routines in the worker rather than deriving it from a shard.
 (def- xa-air-par-rt-lower-compile-loop-fpre (rforms target-s sigs bclo-tbl fn-lbl-map data-map mod sst sdefs target bacc tmpl fpre)
   (if (null rforms)
     (list mod sst sdefs (reverse bacc))
     (let* ((form (car rforms))
-           (start (if tmpl (xa-air-m4b-tmpl-find tmpl (xa-air-rt-routine-name form) mod) nil)))
+           (rnm (xa-air-rt-routine-name form))
+           (skip-t (and (xa-air-rt-target-otel-p target-s) (xa-air-rt-otel-hooked-p rnm)))
+           (start (if (and tmpl (not skip-t)) (xa-air-m4b-tmpl-find tmpl rnm mod) nil)))
       (if (null start)
         (let* ((res (xa-air-par-rt-compile-one form target-s sigs fn-lbl-map data-map mod target fpre))
                (opt (car res))
@@ -725,9 +732,13 @@
         (t (error "xa-air-rt: unknown module form"))))))
 
 ;; Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
-(def xa-comp-rt-full-fast ()
-  (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-full-merged-forms-lazy) nil nil (map))))
+(def xa-comp-rt-full-fast-otel (otel-p)
+  (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-lazy) otel-p) nil nil (map))))
     (list (nth 0 r) (nth 1 r) nil (nth 2 r))))
+
+;; Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
+(def xa-comp-rt-full-fast ()
+  (xa-comp-rt-full-fast-otel nil))
 
 ;; Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
 ;; returns nil if any routine lacks a template.
@@ -964,7 +975,7 @@
               (if collect-bc-p (xa-air-rr-unchunk-loop (nth 2 sr) 0 n nworkers nil) nil)))
           (let* ((cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
                  (tmpl-full (if (null tmpl) nil (xa-comp-tmpl-materialize-all tmpl)))
-                 (full-forms (xa-air-rt-full-merged-forms-lazy))
+                 (full-forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-lazy) (xa-cmod-otel-p cmodp)))
                  (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
                  (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
                  (dm1 (if (null data-map)
@@ -973,7 +984,7 @@
                           (xa-be-x64-build-data-map-loop mod-data (map)))
                         data-map))
                  (tasks (xa-air-split-chunks-rr (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) nworkers id0 10000000 cmodw
-                          flm1 dm1 sigs1 (list target-s bclo-tbl tmpl-full (xa-air-rt-fpre-table))))
+                          flm1 dm1 sigs1 (list (xa-air-rt-target-with-otel target-s (xa-cmod-otel-p cmodp)) bclo-tbl tmpl-full (xa-air-rt-fpre-table))))
                  (res-vec (if (fx= nworkers 1)
                             (vec (xa-air-par-rt-lower-compile-chunk (at tasks 0)))
                             (pmap-vec xa-air-par-rt-lower-compile-chunk tasks)))
@@ -990,7 +1001,7 @@
               (if (null bclo-tbl)
                 nil
                 (xa-air-rr-unchunk-loop (xa-air-rr-chunk-vecs-loop res-vec 0 nil) 0 n nworkers nil))))))
-      (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms-lazy) nil))
+      (let* ((full-forms (if (null sigs) (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-lazy) (xa-cmod-otel-p cmod)) nil))
              (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
              (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
              (x64-ro-p (and (equal target-s "x86-64") (null data-map) (not (null rforms))))
@@ -1000,7 +1011,7 @@
                       (xa-be-x64-build-rt-data-map mod-data (map))
                       (xa-be-x64-build-data-map-loop mod-data (map)))
                     data-map))
-             (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) target-s sigs1 bclo-tbl
+             (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) (xa-air-rt-target-with-otel target-s (xa-cmod-otel-p cmod)) sigs1 bclo-tbl
                     flm1 dm1 cmod1 sst0 nil (xa-air-ra-target-x64) nil nil)))
         (list (car res) (nth 1 res) (nth 3 res))))))
 
@@ -1477,7 +1488,7 @@
       (label "rt_peer_buckets") (zero-bytes 2048) (label "rt_conn_pend") (zero-bytes 2048) (label "rt_hs_slots") (zero-bytes 256)
       (label "rt_unix_fd_tab") (zero-bytes 32768) (label "rt_shm_tab") (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
-      (label "rt_slab_pool") (zero-bytes 544)
+      (label "rt_slab_pool") (zero-bytes 544) (label "rt_otel_bss") (zero-bytes 45056)
       (align16) (label "m4b_shani_shuf") (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
       (align16) (label "m4b_shani_k32") (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list)) (align8))
     xa-air-m4b-rt-data-scalars

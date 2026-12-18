@@ -497,7 +497,7 @@
                      (xa-sb-has-p "rt_jit_invoke_tramp" ref-m))))
     (xa-append-fast (xa-be-a64-tramp-core-ir-shaken gc-p tguard-p cvec-p clone-p strip-clone-p)
       (xa-append-fast
-        (cond (try-p (xa-be-a64-tramp-try-ir-opts ffi-p)) (catch-p (xa-be-a64-tramp-catch-only-ir)) (t nil))
+        (cond (try-p (xa-be-a64-tramp-try-ir-opts-ext ffi-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m)))) (catch-p (xa-be-a64-tramp-catch-only-ir)) (t nil))
         (if uses-jit-p
           (xa-be-a64-tramp-sb-ir-opts-cpu shani-p crc32c-p cpu-det-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p cpu-det-p))))))
@@ -897,7 +897,7 @@
          (rt-cacc (nth 2 tsst))
          (rt-sdefs (nth 2 tres))
          (rt-bclo-lists (nth 3 tres))
-         (live-fns (if (null live-rforms) nil (xa-air-rt-lower-routines live-rforms tgt-desc sigs)))
+         (live-fns (if (null live-rforms) nil (xa-air-rt-lower-routines live-rforms (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) sigs)))
          (rt-dm (if (null live-fns) (map) (xa-be-x64-build-rt-data-map rt-mod-data (map))))
          (rr (if (null live-fns) (cons cmod2b nil) (xa-obj-x64-compile-rt-td live-fns rt-lbl-map rt-dm cmod2b ra-tgt tgt-desc)))
          (live-bclos (if (null live-fns) nil (xa-air-rt-collect-bclo-refs (xa-air-mk-mod "xa_rt_live" nil live-fns nil) nil)))
@@ -917,7 +917,7 @@
                      (xa-sb-has-p "rt_jit_invoke_tramp" ref-m)))
          (wr-p (or uses-jit-p (xa-sb-has-p "rt_x64_wr_slow" ref-m)))
          (t0 (xa-air-m4b-tramp-clo-ir-shaken nil tc-r15-p gc-p tguard-p cvec-p wr-p))
-         (t1 (cond (try-p (xa-air-m4b-tramp-try-unwind-ir-td t0 tc-r15-p ffi-p))
+         (t1 (cond (try-p (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 tc-r15-p ffi-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m))))
                    (catch-p (xa-air-m4b-tramp-catch-only-ir-td t0 tc-r15-p))
                    (t t0)))
          (t2 (xa-air-m4b-tramp-par-sb-ir-shaken t1 tc-r15-p android-p clone-p sblj-p uses-jit-p))

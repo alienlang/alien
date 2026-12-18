@@ -501,7 +501,7 @@
 (def- xa-be-a64-full-rt-chunk (task)
   (let* ((rt-lbls (nth 3 task))
          (shared (nth 7 task))
-         (fns (xa-air-rt-lower-routines (nth 1 task) "aarch64" (car shared)))
+         (fns (xa-air-rt-lower-routines (nth 1 task) (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p (nth 2 task))) (car shared)))
          (sv-m (cdr shared))
          (cm (xa-be-a64-cmod-chunk-init (nth 2 task) (car task))))
     (if (xa-be-a64-rt-sv-matches-p fns rt-lbls sv-m)
@@ -522,7 +522,7 @@
          (id-step 10000000)
          (sv-m (xa-be-a64-rt-sv-init rforms fn-lbl-map (map) nil)))
     (if (or (fx< n 48) (not (null (xa-cmod-sandbox-p cmod))))
-      (xa-be-a64-compile-mod-packed-par (xa-air-rt-lower-routines rforms "aarch64" sigs) fn-lbl-map data-map cmod nil nil)
+      (xa-be-a64-compile-mod-packed-par (xa-air-rt-lower-routines rforms (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod)) sigs) fn-lbl-map data-map cmod nil nil)
       (let* ((bmap (xa-air-rr-deal-loop rforms 0 nworkers (map)))
              (tasks (xa-be-a64-rr-rt-tasks bmap 0 nworkers id0 id-step cmod fn-lbl-map data-map nil (cons sigs sv-m) nil))
              (res-vec (pmap-vec xa-be-a64-full-rt-chunk tasks))
@@ -533,7 +533,7 @@
             (xa-cmod-xcmstrs cmod) (xa-cmod-xcmstrord cmod)
             (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod)
             (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))
-          (xa-be-a64-compile-mod-packed-par (xa-air-rt-lower-routines rforms "aarch64" sigs) fn-lbl-map data-map cmod nil nil))))))
+          (xa-be-a64-compile-mod-packed-par (xa-air-rt-lower-routines rforms (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod)) sigs) fn-lbl-map data-map cmod nil nil))))))
 
 ;; Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 (def- xa-be-a64-ast-sv-builtin-p (bn)

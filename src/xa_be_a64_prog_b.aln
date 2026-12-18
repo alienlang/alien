@@ -55,17 +55,21 @@
 (def xa-be-a64-tramp-core-ir-shaken (gc-p tguard-p cvec-p clone-p strip-clone-p)
   (xa-be-a64-slice-core-loop (xa-be-a64-tramp-core-ir) gc-p tguard-p cvec-p clone-p strip-clone-p t nil))
 
-;; Assemble shaken AArch64 static-ELF trampolines omitting dead GC, try/unwind, clone, tail-guard, dashdash, and sandbox paths.
-(def- xa-be-a64-trampoline-ir-shaken-ext (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p)
+;; Assemble shaken AArch64 static-ELF trampolines with optional `--otel` try-unwind hook.
+(def- xa-be-a64-trampoline-ir-shaken-otel (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p otel-p)
   (xa-append-fast
     (xa-be-a64-tramp-start-ir-opts-dd cli-main-p dd-p)
     (xa-append-fast
       (xa-be-a64-tramp-core-ir-shaken gc-p tguard-p cvec-p clone-p nil)
       (xa-append-fast
-        (cond (try-p (xa-be-a64-tramp-try-ir)) (catch-p (xa-be-a64-tramp-catch-only-ir)) (t nil))
+        (cond (try-p (xa-be-a64-tramp-try-ir-opts-ext nil otel-p)) (catch-p (xa-be-a64-tramp-catch-only-ir)) (t nil))
         (if full-sb-p
           (xa-be-a64-tramp-sb-ir-opts shani-p crc32c-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p t))))))
+
+;; Assemble shaken AArch64 static-ELF trampolines omitting dead GC, try/unwind, clone, tail-guard, dashdash, and sandbox paths.
+(def- xa-be-a64-trampoline-ir-shaken-ext (cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p)
+  (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p full-sb-p tguard-p cvec-p shani-p crc32c-p nil))
 
 ;; Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
 (def- xa-be-a64-trampoline-ir-shaken (cli-main-p shani-p crc32c-p)
@@ -764,7 +768,9 @@
                      (xa-sb-has-p "rt_b_cli_args" rt-names-m)
                      (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_b_cli_args"))))
                    (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs-f)))
-         (tramp-only (xa-be-a64-trampoline-ir-shaken-ext cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p))
+         (otel-p (if raw-p (xa-sb-has-p "rt_otel_unwind_to_depth" rt-names-m)
+                   (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_otel_unwind_to_depth")))))
+         (tramp-only (xa-be-a64-trampoline-ir-shaken-otel cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p otel-p))
          (stub-refs (if uses-jit-p
                       nil
                       (xa-obj-a64-collect-ref-lbls tramp-only rt-refs)))
