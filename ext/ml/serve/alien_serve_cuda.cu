@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <climits>
+#include <cerrno>
 #include <cmath>
 #include <ctime>
 #include <string>
@@ -56,6 +58,8 @@ namespace mini_json {
 struct Value {
     enum Type { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } type = J_NULL;
     bool b = false;
+    bool is_int = false;
+    int64_t i64 = 0;
     double num = 0.0;
     std::string str;
     std::vector<Value> arr;
@@ -68,30 +72,93 @@ struct Value {
         auto it = obj.find(k);
         return (it != obj.end()) ? it->second : empty;
     }
-    int64_t as_i64(int64_t def = 0) const { return (type == J_NUM) ? (int64_t)llround(num) : def; }
-    double as_f64(double def = 0.0) const { return (type == J_NUM) ? num : def; }
+    int64_t as_i64(int64_t def = 0) const {
+        if (type != J_NUM) return def;
+        if (is_int) return i64;
+        if (!std::isfinite(num) || num < -9007199254740992.0 || num > 9007199254740992.0 || std::trunc(num) != num) {
+            return def;
+        }
+        return (int64_t)num;
+    }
+    double as_f64(double def = 0.0) const { return (type == J_NUM && std::isfinite(num)) ? num : def; }
     std::string as_str(const std::string& def = "") const { return (type == J_STR) ? str : def; }
 };
 
 struct Parser {
+    static constexpr int kMaxDepth = 128;
     const char* s;
     size_t len, pos;
     Parser(const char* p, size_t n) : s(p), len(n), pos(0) {}
     void skip_ws() {
         while (pos < len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++;
     }
+    static int hex_val(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    }
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp < 0x80u) {
+            out.push_back((char)cp);
+        } else if (cp < 0x800u) {
+            out.push_back((char)(0xC0u | (cp >> 6)));
+            out.push_back((char)(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back((char)(0xE0u | (cp >> 12)));
+            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back((char)(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back((char)(0xF0u | (cp >> 18)));
+            out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back((char)(0x80u | (cp & 0x3Fu)));
+        }
+    }
     bool parse_str(std::string& out) {
         if (pos >= len || s[pos] != '"') return false;
         pos++;
         out.clear();
         while (pos < len && s[pos] != '"') {
-            if (s[pos] == '\\' && pos + 1 < len) {
+            if (s[pos] == '\\') {
+                if (pos + 1 >= len) return false;
                 pos++;
                 char c = s[pos++];
                 if (c == 'n') out.push_back('\n');
                 else if (c == 'r') out.push_back('\r');
                 else if (c == 't') out.push_back('\t');
-                else out.push_back(c);
+                else if (c == 'b') out.push_back('\b');
+                else if (c == 'f') out.push_back('\f');
+                else if (c == '"' || c == '\\' || c == '/') out.push_back(c);
+                else if (c == 'u') {
+                    if (pos + 4 > len) return false;
+                    uint32_t cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        int hv = hex_val(s[pos++]);
+                        if (hv < 0) return false;
+                        cp = (cp << 4) | (uint32_t)hv;
+                    }
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && pos + 6 <= len && s[pos] == '\\' && s[pos + 1] == 'u') {
+                        uint32_t lo = 0;
+                        bool ok = true;
+                        for (int k = 0; k < 4; ++k) {
+                            int hv = hex_val(s[pos + 2 + k]);
+                            if (hv < 0) { ok = false; break; }
+                            lo = (lo << 4) | (uint32_t)hv;
+                        }
+                        if (ok && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            pos += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        } else {
+                            cp = 0xFFFDu;
+                        }
+                    } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+                        cp = 0xFFFDu;
+                    }
+                    append_utf8(out, cp);
+                } else {
+                    return false;
+                }
             } else {
                 out.push_back(s[pos++]);
             }
@@ -100,7 +167,8 @@ struct Parser {
         pos++;
         return true;
     }
-    bool parse_val(Value& out) {
+    bool parse_val(Value& out, int depth = 0) {
+        if (depth > kMaxDepth) return false;
         skip_ws();
         if (pos >= len) return false;
         char c = s[pos];
@@ -120,7 +188,7 @@ struct Parser {
                 if (pos >= len || s[pos] != ':') return false;
                 pos++;
                 Value v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.obj[std::move(k)] = std::move(v);
                 skip_ws();
                 if (pos < len && s[pos] == ',') { pos++; continue; }
@@ -135,7 +203,7 @@ struct Parser {
             if (pos < len && s[pos] == ']') { pos++; return true; }
             while (pos < len) {
                 Value v;
-                if (!parse_val(v)) return false;
+                if (!parse_val(v, depth + 1)) return false;
                 out.arr.push_back(std::move(v));
                 skip_ws();
                 if (pos < len && s[pos] == ',') { pos++; continue; }
@@ -151,9 +219,11 @@ struct Parser {
             out.type = Value::J_NULL; pos += 4; return true;
         } else if (c == '-' || (c >= '0' && c <= '9')) {
             size_t start = pos;
+            bool is_float = false;
             while (pos < len) {
                 char nc = s[pos];
                 if ((nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.' || nc == 'e' || nc == 'E') {
+                    if (nc == '.' || nc == 'e' || nc == 'E') is_float = true;
                     pos++;
                 } else {
                     break;
@@ -166,8 +236,20 @@ struct Parser {
             nbuf[nlen] = '\0';
             char* endp = nullptr;
             out.type = Value::J_NUM;
+            out.is_int = false;
+            if (!is_float) {
+                errno = 0;
+                long long iv = strtoll(nbuf, &endp, 10);
+                if (endp == nbuf + nlen && errno != ERANGE) {
+                    out.is_int = true;
+                    out.i64 = (int64_t)iv;
+                    out.num = (double)iv;
+                    return true;
+                }
+            }
+            errno = 0;
             out.num = strtod(nbuf, &endp);
-            if (!endp || endp != nbuf + nlen) return false;
+            if (!endp || endp != nbuf + nlen || !std::isfinite(out.num)) return false;
             return true;
         }
         return false;
@@ -176,7 +258,9 @@ struct Parser {
 
 static bool parse(const char* buf, size_t len, Value& out) {
     Parser p(buf, len);
-    return p.parse_val(out);
+    if (!p.parse_val(out, 0)) return false;
+    p.skip_ws();
+    return p.pos == p.len;
 }
 } /* namespace mini_json */
 
@@ -238,7 +322,7 @@ struct SafetensorsRepo {
 
             uint64_t hlen = 0;
             memcpy(&hlen, base, 8);
-            if (hlen > (uint64_t)st.st_size - 8) return false;
+            if (hlen == 0 || hlen > (256ULL << 20) || hlen > (uint64_t)st.st_size - 8) return false;
             mini_json::Value hdr;
             if (!mini_json::parse((const char*)base + 8, (size_t)hlen, hdr) || hdr.type != mini_json::Value::J_OBJ) {
                 return false;
@@ -248,6 +332,12 @@ struct SafetensorsRepo {
             for (const auto& kv : hdr.obj) {
                 if (kv.first == "__metadata__") continue;
                 const auto& tmeta = kv.second;
+                if (tmeta.type != mini_json::Value::J_OBJ) return false;
+                if (tmeta["dtype"].type != mini_json::Value::J_STR ||
+                    tmeta["shape"].type != mini_json::Value::J_ARR ||
+                    tmeta["data_offsets"].type != mini_json::Value::J_ARR) {
+                    return false;
+                }
                 TensorView tv;
                 tv.dtype = tmeta["dtype"].as_str();
                 const auto& sh = tmeta["shape"].arr;
@@ -369,6 +459,7 @@ struct AsEngine {
     AsStepResult* h_res[AS_PIPELINE_SLOTS]{};
     int32_t*      d_sampled[AS_PIPELINE_SLOTS]{};
     cudaEvent_t   ev_done[AS_PIPELINE_SLOTS]{};
+    bool          slot_bad[AS_PIPELINE_SLOTS]{};
 
     /* Captured decode CUDA Graphs [bucket][slot] (standard + shared-prefix cascade) */
     bool graphs_enabled = false;
@@ -919,37 +1010,57 @@ AsEngine* as_engine_create(
         fprintf(stderr, "[AlienServe FAIL-CLOSED] Unsupported model_type='%s' (expected 'llama' or 'qwen3')\n", mtype.c_str());
         return fail_create(nullptr);
     }
+    auto read_i32_checked = [&](const char* key, int64_t def) -> int32_t {
+        int64_t v = cfg.has(key) ? cfg[key].as_i64(-1) : def;
+        if (v <= 0 || v > INT32_MAX) return -1;
+        return (int32_t)v;
+    };
     inf.has_qk_norm = (inf.arch == AS_ARCH_QWEN3) ? 1 : 0;
-    inf.hidden_size = (int32_t)cfg["hidden_size"].as_i64(0);
-    inf.intermediate_size = (int32_t)cfg["intermediate_size"].as_i64(0);
-    inf.num_hidden_layers = (int32_t)cfg["num_hidden_layers"].as_i64(0);
-    inf.num_attention_heads = (int32_t)cfg["num_attention_heads"].as_i64(0);
-    inf.num_kv_heads = (int32_t)cfg["num_key_value_heads"].as_i64(inf.num_attention_heads);
-    inf.head_dim = (int32_t)cfg["head_dim"].as_i64((inf.num_attention_heads > 0) ? (inf.hidden_size / inf.num_attention_heads) : 0);
-    inf.vocab_size = (int32_t)cfg["vocab_size"].as_i64(0);
-    inf.max_position_emb = (int32_t)cfg["max_position_embeddings"].as_i64(0);
+    inf.hidden_size = read_i32_checked("hidden_size", -1);
+    inf.intermediate_size = read_i32_checked("intermediate_size", -1);
+    inf.num_hidden_layers = read_i32_checked("num_hidden_layers", -1);
+    inf.num_attention_heads = read_i32_checked("num_attention_heads", -1);
+    inf.num_kv_heads = read_i32_checked("num_key_value_heads", inf.num_attention_heads);
+    inf.head_dim = read_i32_checked("head_dim", (inf.num_attention_heads > 0 && inf.hidden_size > 0)
+                                                    ? (inf.hidden_size / inf.num_attention_heads) : -1);
+    inf.vocab_size = read_i32_checked("vocab_size", -1);
+    inf.max_position_emb = read_i32_checked("max_position_embeddings", -1);
     inf.rms_norm_eps = (float)cfg["rms_norm_eps"].as_f64(1e-5);
     inf.rope_theta = (float)cfg["rope_theta"].as_f64(500000.0);
 
+    if (!std::isfinite(gpu_mem_util) || gpu_mem_util <= 0.0f || gpu_mem_util > 1.0f) {
+        return fail_create("Invalid gpu_mem_util (must be finite in (0.0, 1.0])");
+    }
     if (inf.hidden_size <= 0 || inf.intermediate_size <= 0 || inf.num_hidden_layers <= 0 ||
         inf.num_attention_heads <= 0 || inf.num_kv_heads <= 0 || inf.vocab_size <= 0 ||
+        inf.max_position_emb <= 0 ||
+        !std::isfinite(inf.rms_norm_eps) || inf.rms_norm_eps <= 0.0f ||
+        !std::isfinite(inf.rope_theta) || inf.rope_theta <= 0.0f ||
         inf.head_dim != AS_HEAD_DIM || (inf.num_attention_heads % inf.num_kv_heads) != 0 ||
         (inf.num_attention_heads / inf.num_kv_heads) > 8 ||
         (inf.hidden_size % 128) != 0 || (inf.intermediate_size % 128) != 0) {
-        return fail_create("Unsupported model geometry (head_dim=128, gqa<=8, H/FFN % 128 == 0 required)");
+        return fail_create("Unsupported model geometry (head_dim=128, gqa<=8, max_pos>0, H/FFN % 128 == 0 required)");
+    }
+    int64_t q_dim64 = (int64_t)inf.num_attention_heads * AS_HEAD_DIM;
+    int64_t kv_dim64 = (int64_t)inf.num_kv_heads * AS_HEAD_DIM;
+    if (q_dim64 + 2 * kv_dim64 > INT32_MAX ||
+        (int64_t)inf.intermediate_size * 2 > INT32_MAX ||
+        (int64_t)inf.hidden_size * 2 > INT32_MAX) {
+        return fail_create("Unsupported model geometry (dimension product exceeds int32)");
     }
 
     /* Parse scalar or array eos_token_id from config.json AND generation_config.json */
     for (int i = 0; i < 4; ++i) inf.eos_ids[i] = -1;
-    auto add_eos = [&](int32_t eid) {
-        if (eid < 0) return;
-        for (int i = 0; i < inf.num_eos_ids; ++i) if (inf.eos_ids[i] == eid) return;
-        if (inf.num_eos_ids < 4) inf.eos_ids[inf.num_eos_ids++] = eid;
+    auto add_eos = [&](int64_t eid) {
+        if (eid < 0 || eid >= (int64_t)inf.vocab_size) return;
+        int32_t eid32 = (int32_t)eid;
+        for (int i = 0; i < inf.num_eos_ids; ++i) if (inf.eos_ids[i] == eid32) return;
+        if (inf.num_eos_ids < 4) inf.eos_ids[inf.num_eos_ids++] = eid32;
     };
     auto parse_eos_field = [&](const mini_json::Value& eos_v) {
-        if (eos_v.type == mini_json::Value::J_NUM) add_eos((int32_t)eos_v.as_i64(-1));
+        if (eos_v.type == mini_json::Value::J_NUM) add_eos(eos_v.as_i64(-1));
         else if (eos_v.type == mini_json::Value::J_ARR) {
-            for (const auto& e : eos_v.arr) add_eos((int32_t)e.as_i64(-1));
+            for (const auto& e : eos_v.arr) add_eos(e.as_i64(-1));
         }
     };
     parse_eos_field(cfg["eos_token_id"]);
@@ -1010,6 +1121,11 @@ AsEngine* as_engine_create(
             rf_low    = rs["low_freq_factor"].as_f64(1.0);
             rf_high   = rs["high_freq_factor"].as_f64(4.0);
             rf_orig   = rs["original_max_position_embeddings"].as_f64(8192.0);
+            if (!std::isfinite(rf_factor) || !std::isfinite(rf_low) ||
+                !std::isfinite(rf_high) || !std::isfinite(rf_orig) ||
+                rf_factor <= 0.0 || rf_low <= 0.0 || rf_high <= rf_low || rf_orig <= 0.0) {
+                return fail_create("Invalid llama3 rope_scaling parameters");
+            }
         }
     }
     const double pi2 = 6.283185307179586476925286766559;
@@ -1043,11 +1159,13 @@ AsEngine* as_engine_create(
     int32_t Q_dim = Q * AS_HEAD_DIM;
     int32_t KV_dim = KV * AS_HEAD_DIM;
     int32_t QKV_N = Q_dim + 2 * KV_dim;
+    int32_t FFN2 = 2 * FFN;
+    int32_t H2 = 2 * H;
 
     int64_t wbytes = 0;
-    CREATE_CUDA_CHECK(cudaMalloc(&eng->d_embed, (size_t)V * H * 2)); wbytes += (int64_t)V * H * 2;
-    CREATE_CUDA_CHECK(cudaMalloc(&eng->d_norm, (size_t)H * 2));      wbytes += (int64_t)H * 2;
-    CREATE_CUDA_CHECK(cudaMalloc(&eng->d_lm_head, (size_t)V * H * 2)); wbytes += (int64_t)V * H * 2;
+    CREATE_CUDA_CHECK(cudaMalloc(&eng->d_embed, (size_t)V * H * 2)); wbytes += (int64_t)V * H2;
+    CREATE_CUDA_CHECK(cudaMalloc(&eng->d_norm, (size_t)H2));         wbytes += (int64_t)H2;
+    CREATE_CUDA_CHECK(cudaMalloc(&eng->d_lm_head, (size_t)V * H2));  wbytes += (int64_t)V * H2;
 
     if (!upload_as_bf16(repo.find("model.embed_tokens.weight"), eng->d_embed, (size_t)V * H, eng->stream) ||
         !upload_as_bf16(repo.find("model.norm.weight"), eng->d_norm, (size_t)H, eng->stream)) {
@@ -1140,10 +1258,10 @@ AsEngine* as_engine_create(
         !alloc_s((void**)&eng->d_q, (size_t)AS_MAX_TOKENS * Q_dim * 2) ||
         !alloc_s((void**)&eng->d_attn_out, (size_t)AS_MAX_TOKENS * Q_dim * 2) ||
         !alloc_s((void**)&eng->d_proj_out, (size_t)AS_MAX_TOKENS * H * 2) ||
-        !alloc_s((void**)&eng->d_gate_up, (size_t)AS_MAX_TOKENS * 2 * FFN * 2) ||
+        !alloc_s((void**)&eng->d_gate_up, (size_t)AS_MAX_TOKENS * FFN2 * 2) ||
         !alloc_s((void**)&eng->d_mlp_act, (size_t)AS_MAX_TOKENS * FFN * 2) ||
         !alloc_s((void**)&eng->d_x_f16, (size_t)512 * max_lin_k * sizeof(__half)) ||
-        !alloc_s((void**)&eng->d_logits_hidden, (size_t)AS_MAX_BATCH * H * 2) ||
+        !alloc_s((void**)&eng->d_logits_hidden, (size_t)AS_MAX_BATCH * H2) ||
         !alloc_s((void**)&eng->d_logits, (size_t)AS_MAX_BATCH * V * 2) ||
         !alloc_s((void**)&eng->d_gemv_partial, max_partial_elems * sizeof(float)) ||
         !alloc_s((void**)&eng->d_dec_o, (size_t)AS_MAX_BATCH * Q * AS_DECODE_SPLITS * AS_HEAD_DIM * sizeof(float)) ||
@@ -1177,8 +1295,18 @@ AsEngine* as_engine_create(
     CREATE_CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
     size_t reserve = (size_t)((1.0 - (double)gpu_mem_util) * (double)total_mem) + (512ULL * 1024 * 1024);
     size_t kv_budget = (free_mem > reserve) ? (free_mem - reserve) : 0;
-    size_t bytes_per_block = (size_t)inf.num_hidden_layers * 2 * KV * AS_BLOCK_SIZE * AS_HEAD_DIM * 2;
-    int32_t n_blocks = (int32_t)(kv_budget / bytes_per_block);
+    size_t kv_unit = (size_t)KV * 2 * AS_BLOCK_SIZE * AS_HEAD_DIM * 2;
+    if (kv_unit == 0 || (size_t)inf.num_hidden_layers > SIZE_MAX / kv_unit) {
+        return fail_create("KV block size overflow");
+    }
+    size_t bytes_per_block = (size_t)inf.num_hidden_layers * kv_unit;
+    size_t raw_blocks = kv_budget / bytes_per_block;
+    size_t max_safe_blocks = (size_t)(INT32_MAX / AS_BLOCK_SIZE);
+    if (raw_blocks > max_safe_blocks) raw_blocks = max_safe_blocks;
+    int32_t n_blocks = (int32_t)raw_blocks;
+    if (max_kv_blocks < 0) {
+        return fail_create("Invalid negative max_kv_blocks");
+    }
     if (max_kv_blocks > 0 && n_blocks > max_kv_blocks) n_blocks = max_kv_blocks;
     if (n_blocks < 64) {
         fprintf(stderr, "[AlienServe] Insufficient GPU memory for KV pool (free=%zu, bpb=%zu)\n", free_mem, bytes_per_block);
@@ -1357,6 +1485,7 @@ AsStepResult* as_engine_get_result_buf(AsEngine* eng, int32_t slot) {
 
 int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
     if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
+    if (eng->slot_bad[slot]) return -16;
     AsStepDesc* h = eng->h_desc[slot];
     h->slot = slot;
     /* Complete ABI bounds validation BEFORE touching GPU! */
@@ -1377,16 +1506,34 @@ int32_t as_engine_launch_step(AsEngine* eng, int32_t slot) {
         if (h->token_prev_out[i] < 0 && (unsigned)h->token_ids[i] >= (unsigned)eng->info.vocab_size) return -8;
     }
     for (int i = 0; i < h->num_decode_rows; ++i) {
-        if ((unsigned)h->decode_seq_slot[i] >= AS_MAX_BATCH || h->decode_kv_len[i] <= 0 || h->decode_kv_len[i] > max_pos) return -9;
+        if ((unsigned)h->decode_seq_slot[i] >= AS_MAX_BATCH || h->decode_kv_len[i] <= 0 ||
+            h->decode_kv_len[i] > max_pos || h->token_seq_slot[i] != h->decode_seq_slot[i] ||
+            h->decode_kv_len[i] - 1 != h->token_pos[i]) return -9;
     }
+    uint8_t prefill_used[AS_MAX_TOKENS];
+    if (h->num_prefill_seqs > 0) memset(prefill_used, 0, (size_t)h->num_tokens);
+    int32_t prefill_tok_sum = 0;
     for (int i = 0; i < h->num_prefill_seqs; ++i) {
-        if ((unsigned)h->prefill_seq_slot[i] >= AS_MAX_BATCH || h->prefill_tok_off[i] < 0 || h->prefill_tok_len[i] <= 0 ||
+        if ((unsigned)h->prefill_seq_slot[i] >= AS_MAX_BATCH ||
+            h->prefill_tok_off[i] < h->num_decode_rows || h->prefill_tok_len[i] <= 0 ||
             h->prefill_tok_off[i] >= h->num_tokens ||
             h->prefill_tok_len[i] > h->num_tokens - h->prefill_tok_off[i] ||
-            h->prefill_kv_len[i] <= 0 || h->prefill_kv_len[i] > max_pos) return -10;
+            h->prefill_kv_len[i] < h->prefill_tok_len[i] || h->prefill_kv_len[i] > max_pos) return -10;
+        int32_t off = h->prefill_tok_off[i];
+        int32_t end = off + h->prefill_tok_len[i];
+        int32_t base_pos = h->prefill_kv_len[i] - h->prefill_tok_len[i];
+        for (int32_t t = off; t < end; ++t) {
+            if (prefill_used[t] || h->token_seq_slot[t] != h->prefill_seq_slot[i] ||
+                h->token_pos[t] != base_pos + (t - off)) return -10;
+            prefill_used[t] = 1;
+        }
+        prefill_tok_sum += h->prefill_tok_len[i];
     }
+    if (prefill_tok_sum != h->num_tokens - h->num_decode_rows) return -10;
     for (int i = 0; i < h->num_logits_rows; ++i) {
         if ((unsigned)h->logits_tok_idx[i] >= (unsigned)h->num_tokens) return -11;
+        if (!std::isfinite(h->sample_temp[i]) || h->sample_temp[i] < 0.0f) return -11;
+        if (!std::isfinite(h->sample_top_p[i]) || h->sample_top_p[i] <= 0.0f || h->sample_top_p[i] > 1.0f) return -11;
     }
 
     eng->last_err = 0;
@@ -1451,7 +1598,8 @@ int32_t as_engine_poll_step(AsEngine* eng, int32_t slot) {
 }
 
 int32_t as_engine_copy_logits_fp32(AsEngine* eng, int32_t logit_row, float* dst_host_fp32, int32_t vocab_size) {
-    if (!eng || !dst_host_fp32 || logit_row < 0 || logit_row >= AS_MAX_BATCH || vocab_size > eng->info.vocab_size)
+    if (!eng || !dst_host_fp32 || logit_row < 0 || logit_row >= AS_MAX_BATCH ||
+        vocab_size <= 0 || vocab_size > eng->info.vocab_size)
         return -1;
     std::vector<__nv_bfloat16> h_bf16((size_t)vocab_size);
     CUDA_CHECK_INT(cudaStreamSynchronize(eng->stream));
@@ -1464,10 +1612,11 @@ int32_t as_engine_copy_logits_fp32(AsEngine* eng, int32_t logit_row, float* dst_
 }
 
 float as_engine_verify_awq_dequant(AsEngine* eng, int32_t layer_idx, const float* ref_fp32_q_weight, int32_t rows, int32_t cols) {
-    if (!eng || eng->info.quant_mode != AS_QUANT_AWQ_INT4 || layer_idx < 0 || layer_idx >= eng->info.num_hidden_layers)
+    if (!eng || !ref_fp32_q_weight || eng->info.quant_mode != AS_QUANT_AWQ_INT4 ||
+        layer_idx < 0 || layer_idx >= eng->info.num_hidden_layers)
         return -1.0f;
     const AwqMatrix& m = eng->layers[layer_idx].awq_qkv;
-    if (rows > m.N || cols != m.K) return -2.0f;
+    if (rows <= 0 || rows > m.N || cols != m.K) return -2.0f;
     /* 1. Verify exact FP32 AWQ dequant matches reference oracle */
     float* d_fp32 = nullptr;
     if (cudaMalloc(&d_fp32, (size_t)m.N * m.K * sizeof(float)) != cudaSuccess) return -3.0f;
@@ -1520,9 +1669,13 @@ int64_t as_engine_gpu_mem_used(AsEngine* eng) {
  * Flat Int64 FFI Helpers for Pure-Alien (.aln) extern-c Calls
  * ============================================================================ */
 int64_t as_ffi_create(const char* model_dir, int64_t mem_util_milli, int64_t max_kv_blocks, int64_t enable_graphs) {
+    if (!model_dir || mem_util_milli <= 0 || mem_util_milli > 1000 ||
+        max_kv_blocks < 0 || max_kv_blocks > INT32_MAX) {
+        return 0;
+    }
     AsModelInfo info{};
     float util = (float)mem_util_milli / 1000.0f;
-    AsEngine* eng = as_engine_create(model_dir, util, (int32_t)max_kv_blocks, (int32_t)enable_graphs, &info);
+    AsEngine* eng = as_engine_create(model_dir, util, (int32_t)max_kv_blocks, (int32_t)(enable_graphs != 0), &info);
     return (int64_t)(uintptr_t)eng;
 }
 void as_ffi_destroy(int64_t handle) { as_engine_destroy((AsEngine*)(uintptr_t)handle); }
@@ -1551,10 +1704,11 @@ int64_t as_ffi_get_info(int64_t handle, int64_t field_idx) {
 }
 void as_ffi_reset_step(int64_t handle, int64_t slot, int64_t is_pure_decode) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return;
+    eng->slot_bad[slot] = false;
     AsStepDesc* h = eng->h_desc[slot];
     h->slot = (int32_t)slot;
-    h->is_pure_decode = (int32_t)is_pure_decode;
+    h->is_pure_decode = (is_pure_decode == 2) ? 2 : (int32_t)(is_pure_decode != 0);
     h->num_tokens = 0;
     h->num_decode_rows = 0;
     h->num_prefill_seqs = 0;
@@ -1564,19 +1718,19 @@ void as_ffi_reset_step(int64_t handle, int64_t slot, int64_t is_pure_decode) {
 }
 void as_ffi_set_pure_decode(int64_t handle, int64_t slot, int64_t is_pure_decode) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return;
-    eng->h_desc[slot]->is_pure_decode = (int32_t)is_pure_decode;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return;
+    eng->h_desc[slot]->is_pure_decode = (is_pure_decode == 2) ? 2 : (int32_t)(is_pure_decode != 0);
 }
 int64_t as_ffi_unix_time_sec(void) {
     return (int64_t)time(nullptr);
 }
 int64_t as_ffi_add_block_delta(int64_t handle, int64_t slot, int64_t seq_slot, int64_t logical_blk, int64_t phys_blk) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
     AsStepDesc* h = eng->h_desc[slot];
-    if (h->num_block_deltas >= AS_MAX_BLOCK_DELTAS) return -1;
-    if ((unsigned)seq_slot >= AS_MAX_BATCH || (unsigned)logical_blk >= AS_MAX_BLOCKS_PER_SEQ ||
-        (unsigned)phys_blk >= (unsigned)eng->info.num_kv_blocks) return -2;
+    if (h->num_block_deltas >= AS_MAX_BLOCK_DELTAS) { eng->slot_bad[slot] = true; return -1; }
+    if ((uint64_t)seq_slot >= AS_MAX_BATCH || (uint64_t)logical_blk >= AS_MAX_BLOCKS_PER_SEQ ||
+        (uint64_t)phys_blk >= (uint64_t)eng->info.num_kv_blocks) { eng->slot_bad[slot] = true; return -2; }
     AsBlockDelta& d = h->block_deltas[h->num_block_deltas++];
     d.seq_slot = (int32_t)seq_slot;
     d.logical_block = (int32_t)logical_blk;
@@ -1585,11 +1739,17 @@ int64_t as_ffi_add_block_delta(int64_t handle, int64_t slot, int64_t seq_slot, i
 }
 int64_t as_ffi_add_token(int64_t handle, int64_t slot, int64_t tok_id, int64_t pos, int64_t seq_slot, int64_t prev_out_idx) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
+    if ((uint64_t)seq_slot >= AS_MAX_BATCH || pos < 0 || pos > INT32_MAX ||
+        prev_out_idx < -1 || prev_out_idx >= AS_MAX_BATCH ||
+        (prev_out_idx < 0 && (uint64_t)tok_id >= (uint64_t)eng->info.vocab_size)) {
+        eng->slot_bad[slot] = true;
+        return -2;
+    }
     AsStepDesc* h = eng->h_desc[slot];
-    if (h->num_tokens >= AS_MAX_TOKENS) return -1;
+    if (h->num_tokens >= AS_MAX_TOKENS) { eng->slot_bad[slot] = true; return -1; }
     int32_t idx = h->num_tokens++;
-    h->token_ids[idx] = (int32_t)tok_id;
+    h->token_ids[idx] = (prev_out_idx < 0) ? (int32_t)tok_id : 0;
     h->token_pos[idx] = (int32_t)pos;
     h->token_seq_slot[idx] = (int32_t)seq_slot;
     h->token_prev_out[idx] = (int32_t)prev_out_idx;
@@ -1597,9 +1757,13 @@ int64_t as_ffi_add_token(int64_t handle, int64_t slot, int64_t tok_id, int64_t p
 }
 int64_t as_ffi_add_decode_row(int64_t handle, int64_t slot, int64_t seq_slot, int64_t kv_len) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
+    if ((uint64_t)seq_slot >= AS_MAX_BATCH || kv_len <= 0 || kv_len > INT32_MAX) {
+        eng->slot_bad[slot] = true;
+        return -2;
+    }
     AsStepDesc* h = eng->h_desc[slot];
-    if (h->num_decode_rows >= AS_MAX_BATCH) return -1;
+    if (h->num_decode_rows >= AS_MAX_BATCH) { eng->slot_bad[slot] = true; return -1; }
     int32_t r = h->num_decode_rows++;
     h->decode_seq_slot[r] = (int32_t)seq_slot;
     h->decode_kv_len[r] = (int32_t)kv_len;
@@ -1608,9 +1772,14 @@ int64_t as_ffi_add_decode_row(int64_t handle, int64_t slot, int64_t seq_slot, in
 }
 int64_t as_ffi_add_prefill_seq(int64_t handle, int64_t slot, int64_t seq_slot, int64_t tok_off, int64_t tok_len, int64_t kv_len) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
+    if ((uint64_t)seq_slot >= AS_MAX_BATCH || tok_off < 0 || tok_off > AS_MAX_TOKENS ||
+        tok_len <= 0 || tok_len > AS_MAX_TOKENS || kv_len <= 0 || kv_len > INT32_MAX) {
+        eng->slot_bad[slot] = true;
+        return -2;
+    }
     AsStepDesc* h = eng->h_desc[slot];
-    if (h->num_prefill_seqs >= AS_MAX_BATCH) return -1;
+    if (h->num_prefill_seqs >= AS_MAX_BATCH) { eng->slot_bad[slot] = true; return -1; }
     int32_t p = h->num_prefill_seqs++;
     h->prefill_seq_slot[p] = (int32_t)seq_slot;
     h->prefill_tok_off[p] = (int32_t)tok_off;
@@ -1620,9 +1789,15 @@ int64_t as_ffi_add_prefill_seq(int64_t handle, int64_t slot, int64_t seq_slot, i
 }
 int64_t as_ffi_add_logits_row(int64_t handle, int64_t slot, int64_t tok_idx, int64_t temp_milli, int64_t top_p_milli, int64_t top_k, int64_t seed, int64_t abs_pos) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS) return -1;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
+    if ((uint64_t)tok_idx >= AS_MAX_TOKENS || temp_milli < 0 || temp_milli > 1000000 ||
+        top_p_milli <= 0 || top_p_milli > 1000 || top_k < 0 || top_k > INT32_MAX ||
+        abs_pos < 0 || abs_pos > INT32_MAX) {
+        eng->slot_bad[slot] = true;
+        return -2;
+    }
     AsStepDesc* h = eng->h_desc[slot];
-    if (h->num_logits_rows >= AS_MAX_BATCH) return -1;
+    if (h->num_logits_rows >= AS_MAX_BATCH) { eng->slot_bad[slot] = true; return -1; }
     int32_t lr = h->num_logits_rows++;
     h->logits_tok_idx[lr] = (int32_t)tok_idx;
     h->sample_temp[lr] = (float)temp_milli / 1000.0f;
@@ -1635,14 +1810,16 @@ int64_t as_ffi_add_logits_row(int64_t handle, int64_t slot, int64_t tok_idx, int
 int64_t as_ffi_max_block_deltas(void) { return AS_MAX_BLOCK_DELTAS; }
 int64_t as_ffi_max_blocks_per_seq(void) { return AS_MAX_BLOCKS_PER_SEQ; }
 int64_t as_ffi_launch(int64_t handle, int64_t slot) {
+    if ((uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
     return as_engine_launch_step((AsEngine*)(uintptr_t)handle, (int32_t)slot);
 }
 int64_t as_ffi_wait(int64_t handle, int64_t slot) {
+    if ((uint64_t)slot >= AS_PIPELINE_SLOTS) return -1;
     return as_engine_wait_step((AsEngine*)(uintptr_t)handle, (int32_t)slot);
 }
 int64_t as_ffi_get_sampled(int64_t handle, int64_t slot, int64_t out_idx) {
     AsEngine* eng = (AsEngine*)(uintptr_t)handle;
-    if (!eng || (unsigned)slot >= AS_PIPELINE_SLOTS || (unsigned)out_idx >= AS_MAX_BATCH) return -1;
+    if (!eng || (uint64_t)slot >= AS_PIPELINE_SLOTS || (uint64_t)out_idx >= AS_MAX_BATCH) return -1;
     return eng->h_res[slot]->sampled_tokens[out_idx];
 }
 int64_t as_ffi_gpu_mem_used(int64_t handle) {
