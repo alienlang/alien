@@ -684,8 +684,12 @@
     '(if (>= idx slen) (break))
     (list 'let '((c i64 (zext i64 (load i8 (i64->ptr base_p) idx))))
       '(if (== c 59)
-         (let ((nl i64 (sar (val->i64 (call "rt_w1d_find_byte_short"
-                                        (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+         (let ((nl i64 -1))
+           (impl
+             (x86-64 (set! nl (sar (val->i64 (call "rt_w1x_find_byte_sse" (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+             (aarch64 (set! nl (sar (val->i64 (call "rt_w1x_find_byte_sse" (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+             (portable
+               (set! nl (sar (val->i64 (call "rt_w1d_find_byte_short" (i64->ptr base_p) (+ idx 1) slen 10)) 3))))
            (set! idx (if (< nl 0) slen (+ nl 1)))
            (continue)))
       '(if (or (== c 39) (== c 96) (== c 44))
@@ -2513,8 +2517,14 @@
           (let* ((base_p i64 (+ (- (val->i64 src) 2) 16))
                  (c i64 (zext i64 (load i8 (i64->ptr base_p) idx))))
             (if (== c 59)
-              (let ((nl i64 (sar (val->i64 (call "rt_w1d_find_byte_short"
-                                             (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+              (let ((nl i64 -1))
+                (impl
+                  (x86-64
+                    (set! nl (sar (val->i64 (call "rt_w1x_find_byte_sse" (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+                  (aarch64
+                    (set! nl (sar (val->i64 (call "rt_w1x_find_byte_sse" (i64->ptr base_p) (+ idx 1) slen 10)) 3)))
+                  (portable
+                    (set! nl (sar (val->i64 (call "rt_w1d_find_byte_short" (i64->ptr base_p) (+ idx 1) slen 10)) 3))))
                 (set! idx (if (< nl 0) slen (+ nl 1)))
                 (continue)))
             (if (or (== c 34) (== c 124))
