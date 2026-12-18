@@ -110,7 +110,7 @@
 (def- xa-be-leaf-sp-dsts-params (ds acc)
   (if (null ds) (reverse acc)
     (xa-be-leaf-sp-dsts-params (cdr ds) (cons (list (xa-air-v-dst-name (car ds)) (xa-air-v-param-type (car ds)) nil) acc))))
-(def xa-be-leaf-sp-callee-ok-p (callee root-caps root-eff)
+(def- xa-be-leaf-sp-callee-ok-p (callee root-caps root-eff)
   (let* ((at (xa-air-fn-attrs callee))
          (cc (xa-be-leaf-sp-mask (xa-air-fn-caps callee)))
          (ce (xa-be-leaf-sp-mask (xa-air-fn-effects callee)))
@@ -153,7 +153,7 @@
 
 ;; Build an iterative reachability-DFS frame `#(nm fn blks bidx vt rtys work seen rblks sites may-ret cur-b cur-i)`
 ;; for function nm, or 'fail when its signature or block table is malformed.
-(def xa-be-leaf-sp-mk-frame (nm fn)
+(def- xa-be-leaf-sp-mk-frame (nm fn)
   (let* ((frets (xa-air-fn-rets fn)) (blks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks))
          (bidx (if (and (pairp frets) (fx> nb 0)) (xa-be-leaf-iv-cfg-names blks 0 nb (map)) 'fail)))
     (if (eq bidx 'fail)
@@ -178,7 +178,7 @@
 ;; returns `(topo sites-map may-ret-map rblks-map)` (topo bottom-up, callees strictly before callers, root-fn last;
 ;; `rblks-map` maps each reachable block index to `'full` or `('cut . call-inst-idx)` when a non-returning call cuts
 ;; off the remainder of that block) or 'fail on any reachable cycle or ineligible call site.
-(def xa-be-leaf-sp-dag (root-fn fn-map)
+(def- xa-be-leaf-sp-dag (root-fn fn-map)
   (let* ((rnm (str (xa-air-fn-name root-fn)))
          (rrets (xa-air-fn-rets root-fn))
          (rc (xa-be-leaf-sp-mask (xa-air-fn-caps root-fn)))
@@ -417,7 +417,7 @@
 
 ;; Process pending block queue `wl`: split non-tail `call`/`call.u` (re-queuing the join block so multiple calls in
 ;; one block splice sequentially) and rewrite `tailcall`/`tailcall.u`.
-(def xa-be-leaf-sp-scan-blks (wl smap used k out recs)
+(def- xa-be-leaf-sp-scan-blks (wl smap used k out recs)
   (if (null wl)
     (list (reverse out) k (reverse recs))
     (let* ((b (car wl)) (rest (cdr wl)) (sp (xa-be-leaf-sp-split-call (xa-be-leaf-rb-insts b) nil)))

@@ -2305,7 +2305,7 @@
         (list (xa-append-fast pref (list is-sh is-rg is-sl is-bt is-ht)) tm nil)))))
 
 ;; Rewrite header-only `hsub` substitutions on `hiv` (never touching blocks not dominated by `pre-b`).
-(def xa-air-uiv2-sub-hiv ((iv vec) (i i64) (n i64) hsub acc)
+(def- xa-air-uiv2-sub-hiv ((iv vec) (i i64) (n i64) hsub acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (let* ((ins (vec-ref iv i))
            (nargs (xa-air-opt-subst-ops (xa-air-inst-args ins) hsub nil)))
@@ -2315,7 +2315,7 @@
 
 ;; Scan header `iv[i..n)` for compares against loop-invariant `i64` operands proven tag-0 via `(attr k0/k1 "fix")`
 ;; (defined outside `hbid` and dominating `pre-b`), hoisting `(l.sar ov 3); (l.shl _ 3)` into `pre-b` for cmp untagging.
-(def xa-air-uiv2-hoist-inv-cmp ((iv vec) (i i64) (n i64) (pre-b i64) (hbid i64) valtbl idom shl-by-p (tid i64) adds hsub seen)
+(def- xa-air-uiv2-hoist-inv-cmp ((iv vec) (i i64) (n i64) (pre-b i64) (hbid i64) valtbl idom shl-by-p (tid i64) adds hsub seen)
   (if (fx>= i n) (list adds hsub tid)
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (as (xa-air-inst-args ins)) (at (xa-air-inst-attrs ins))

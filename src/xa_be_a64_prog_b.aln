@@ -843,7 +843,7 @@
           (cons (xa-tgt-lookup "aarch64-linux") (if (pairp mo) (cdr mo) (list nil nil "" 0 0))))))))
 
 ;; Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
-(def xa-be-a64-build-elf-from-cmod-tgt (cmod0 prof) (!jit !io !try)
+(def- xa-be-a64-build-elf-from-cmod-tgt (cmod0 prof) (!jit !io !try)
   (let* ((verify-ir (xa-cli-verify-ir-p))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -2208,7 +2208,7 @@
     (reverse a15)))
 
 ;; Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`.
-(def xa-be-a64-emit-c-tramp-core-lse-err (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)
+(def- xa-be-a64-emit-c-tramp-core-lse-err (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)
   (xa-be-a64-emit-c-tramp-core-lse-err-opt c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err nil))
 
 ;; Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
@@ -2489,7 +2489,7 @@
 
 ;; Copy only verified instructions. Short local branches are in range by the
 ;; clone size cap; no linker veneers or encoder scratch operands are needed.
-(def xa-be-a64-leaf-emit (code i labels seen pfx ret-ty acc)
+(def- xa-be-a64-leaf-emit (code i labels seen pfx ret-ty acc)
   (if (fx>= i (len code))
     (reverse acc)
     (let* ((ins (at code i)) (op (car ins)) (pos (xa-be-a64-leaf-branch-pos op))
@@ -2668,7 +2668,7 @@
       (t nil))))
 
 ;; Legacy clone entry for the shared freestanding trampoline (packs arguments without representation tags).
-(def xa-be-a64-leaf-clone-try (d flbl idx)
+(def- xa-be-a64-leaf-clone-try (d flbl idx)
   (let ((r (xa-be-a64-leaf-clone-try-tags d flbl idx)))
     (if (and (pairp r) (xa-be-leaf-legacy-tags-p (cdr r))) (car r) nil)))
 

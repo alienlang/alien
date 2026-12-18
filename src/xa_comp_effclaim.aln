@@ -428,7 +428,7 @@
 ;;; ============================================================================
 
 ;; Classify one of the 30 Layer A OTel forms by name, returning `(kind min-arity max-arity)` or nil (`-1` = variadic).
-(def xa-otel-form-spec (hn)
+(def- xa-otel-form-spec (hn)
   (case (xa-kv-code hn
           " otel-enabled-p:e with-span:s with-span-kind:k trace-event:2 trace-attr:1 trace-link:3 otel-span-set-status:2 otel-ctx-get:c otel-ctx-tracestate:c otel-ctx-baggage:c otel-with-ctx:w otel-with-sync-op:y otel-ring-drain-op:o otel-ack-export-op:o otel-finish-shutdown-op:O otel-claim-drain-cap:0 otel-after-fork:0 otel-release-drain-cap:a otel-provider-begin-shutdown:a otel-flush-fence-begin:a otel-stats-snapshot:a otel-refresh-clock-offset:a otel-allow-degraded-prng:a otel-incarnation-status:a otel-ring-drain:b otel-flush-fence-check:b otel-seed-prng:b otel-spawn-child:b otel-set-sampler-cfg:d otel-provider-activate:d otel-provider-finish-shutdown:d ")
     (101 '(enabled 0 0)) (115 '(span 3 -1)) (107 '(span-kind 4 -1)) (49 '(meta0 1 1)) (50 '(meta0 2 2))
@@ -436,15 +436,8 @@
     (79 '(op-tok 3 3)) (48 '(prov 0 0)) (97 '(prov 1 1)) (98 '(prov 2 2)) (100 '(prov 3 3)) (else nil)))
 
 ;; Exact arity for the 9 pure `otel-kv-*` attribute constructors (never erased under `--no-otel`), or -1.
-(def xa-otel-kv-arity (hn)
+(def- xa-otel-kv-arity (hn)
   (xa-kv-uint hn " otel-kv-i64:2 otel-kv-int:2 otel-kv-i64-hl:3 otel-kv-bool:2 otel-kv-f64:2 otel-kv-str:2 otel-kv-bytes:2 otel-kv-array:2 otel-kv-kvlist:2 "))
-
-;; True when symbol name `hn` is one of the 30 Layer A OTel forms or 9 pure `otel-kv-*` constructors.
-(def xa-otel-any-name-p (hn)
-  (and (stringp hn) (fx>= (len hn) 9)
-       (let ((c0 (at hn 0)))
-         (and (or (fx= c0 111) (fx= c0 116) (fx= c0 119))
-              (or (not (null (xa-otel-form-spec hn))) (fx>= (xa-otel-kv-arity hn) 0))))))
 
 ;; True when symbol name `nm` is shadowed by a lexical binding, module-level function (`xcmfuns`), or `extern-c`.
 (def- xa-otel-shadowed-p (nm bnd funs exts)
@@ -497,7 +490,7 @@
         t (xa-otel-has-forms-funs-p (cdr names) funs exts sym-m)))))
 
 ;; True iff module `mod` contains any unshadowed Layer A OTel form or `otel-kv-*` constructor; O(1) skip via ` ?saw_otel_scan`.
-(def xa-otel-has-forms-mod-p (mod)
+(def- xa-otel-has-forms-mod-p (mod)
   (let ((ut0 (xa-cmod-utbl mod)))
     (if (and (xa-sb-has-p " ?saw_otel_scan" ut0) (null (xa-sb-get-val " ?has_otel" ut0)))
       nil
@@ -642,7 +635,7 @@
           (xa-otel-validate-tokens-funs (cdr names) funs exts))))))
 
 ;; Entry point for unconditional Step A arity/shape and `OtelSyncOpTok` non-escape whitelist validation.
-(def xa-otel-validate-tokens-mod (mod)
+(def- xa-otel-validate-tokens-mod (mod)
   (let* ((funs (xa-cmod-xcmfuns mod)) (tt0 (xa-cmod-typtbl mod)) (exts (if (null tt0) nil (car (cdr tt0))))
          (_f (xa-otel-validate-tokens-funs (xa-cmod-xcmfunord mod) funs exts))
          (_t (xa-otel-tok-loop (xa-otel-tok-push (xa-cmod-xcmtops mod) nil nil nil nil) funs exts "<top-level>")))
@@ -843,7 +836,7 @@
             (put acc fn (list f1 (map-keys (nth 1 sr)) (map-keys (nth 2 sr))))))))))
 
 ;; Build the object-local sparse `O(V + E)` purity graph for `mod` (covering exported defs and local helpers).
-(def xa-otel-build-pgraph-mod (mod)
+(def- xa-otel-build-pgraph-mod (mod)
   (let* ((funs (xa-cmod-xcmfuns mod))
          (tt0 (xa-cmod-typtbl mod))
          (exts (if (null tt0) nil (car (cdr tt0))))
@@ -1357,7 +1350,7 @@
       m1)))
 
 ;; Attach sparse `O(V + E)` purity graph onto `mod` globals for XAO emission (even when `has-otel-forms-p` is false).
-(def xa-otel-attach-xao-pgraph (mod)
+(def- xa-otel-attach-xao-pgraph (mod)
   (let* ((pg (xa-otel-build-pgraph-mod mod))
          (g1 (xa-sb-put " ?xotel_pgraph " pg (xa-cmod-xcmglobs mod))))
     (xa-cmod-upd mod :globs g1)))
@@ -1445,7 +1438,7 @@
 
 ;; Pack `CAP_SOURCE_DEP` map `sym -> (checked_mask . req_pure_bits)` into XAO binary bytes:
 ;; `[u32 slen, sym[slen], u32 checked_cap_mask, u32 req_pure_bits]*`.
-(def xa-otel-pack-csrcdep (mod)
+(def- xa-otel-pack-csrcdep (mod)
   (let* ((globs (xa-cmod-xcmglobs mod))
          (h (if (null globs) nil (xa-sb-get " ?xotel_srcdep " globs)))
          (mp (if (null h) nil (cdr h))))
@@ -1526,7 +1519,7 @@
             (list sorted (xa-otel-pgraph-index sorted 0 (map)) pg)))))))
 
 ;; Pack the sparse `O(V + E)` object-local purity graph of `mod` into XAO9 binary bytes (`""` if no exported nodes).
-(def xa-otel-pack-pgraph (mod)
+(def- xa-otel-pack-pgraph (mod)
   (let ((ps (xa-otel-pgraph-sorted mod)))
     (if (null ps) ""
       (xa-otel-pack-pgraph-nodes (nth 0 ps) (nth 2 ps) (nth 1 ps) (list (bytes-u32 (xa-list-len (nth 0 ps))))))))

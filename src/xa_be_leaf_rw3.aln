@@ -142,7 +142,7 @@
 (def xa-be-leaf-rw-load-addr (ref ld) (xa-be-leaf-rw-mem-addr ref (xa-be-leaf-rw-dinst ref ld) nil))
 
 ;; Proven-Z congruence key for R3/R3w address matching: unwraps `(l.fix.word w)` strictly when `Z(w)` holds at `lbn`.
-(def xa-be-leaf-rw-zkey (cfg an lbn nm)
+(def- xa-be-leaf-rw-zkey (cfg an lbn nm)
   (xa-be-leaf-rw-zkey-f cfg an lbn nm 16))
 (def- xa-be-leaf-rw-zkey-f (cfg an lbn nm fuel)
   (let* ((k (xa-be-leaf-iv-ckey cfg nm))
@@ -552,7 +552,7 @@
 ;; True when store-block terminator `stm` and cold-block terminator `ctm` have equivalent exits: either both `jump`
 ;; to the same (possibly shared) join block passing identical args on every used parameter, or both resolve to an
 ;; identical `ret` (directly or through a 1-hop empty `ret` block).
-(def xa-be-leaf-rw-r3w-same-exit-p (ref stm ctm)
+(def- xa-be-leaf-rw-r3w-same-exit-p (ref stm ctm)
   (let ((sop (str (xa-air-term-op stm))) (cop (str (xa-air-term-op ctm)))
         (sta (xa-air-term-args stm)) (cta (xa-air-term-args ctm)))
     (cond
@@ -806,7 +806,7 @@
 (def- xa-be-leaf-rw-r5u64-boxes (ref ns m)
   (if (null ns) m
     (xa-be-leaf-rw-r5u64-boxes ref (cdr ns) (xa-be-leaf-rw-r5u64-boxes-is ref (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))) m))))
-(def xa-be-leaf-rw-r5u64-boxes-is (ref is m)
+(def- xa-be-leaf-rw-r5u64-boxes-is (ref is m)
   (if (null is)
     m
     (let* ((i (car is))
@@ -1280,7 +1280,7 @@
       (t nil))))
 ;; Strictly verify fast-arm join operand `arg0` computes exact reboxed `(v mod d)` for non-negative fixnum `v` and
 ;; positive fixnum `(dn, dk)`: returns `(t . srem-name-or-nil)` or nil.
-(def xa-be-leaf-rw-u64-mod-fast-eq (ref arg0 v dn dk)
+(def- xa-be-leaf-rw-u64-mod-fast-eq (ref arg0 v dn dk)
   (let* ((rv (xa-be-leaf-rw-vname arg0))
          (fwi (xa-be-leaf-rw-dop ref rv "l.fix.word"))
          (hc (if fwi nil (xa-be-leaf-rw-u64-const ref rv))))
@@ -2222,11 +2222,6 @@
                  (if (mapp wm) (xa-be-leaf-rw-w2-wm ref an wm dbn al) (xa-be-leaf-rw-w2 ref an dbn al))))
               (t nil))))))
 
-;; Shared W1/W2 divisor witness derivation using cached `w2m` when matching `(an, blk)`, else `w2` fallback.
-(def xa-be-leaf-rw-div-wit (ref an dbn i)
-  (let ((c (get ref "w2m")))
-    (xa-be-leaf-rw-div-wit-wm ref an (if (and (pairp c) (eq (nth 0 c) an) (eq (nth 1 c) (get ref "blk"))) (nth 2 c) nil) dbn i)))
-
 ;; O(1)-per-hop single-source parameter alias resolution via `cfg["psrc"]` precomputed in `xa-be-leaf-iv-cfg`.
 (def xa-be-leaf-rw-alias-src-an (an nm fuel)
   (if (or (fx<= fuel 0) (not (mapp an)))
@@ -2656,9 +2651,9 @@
     (let* ((vn (xa-be-leaf-rw-vname (nth j (nth 2 (car rs))))) (in (and vn (has vset vn))))
       (cond ((and all-p (not in)) nil) ((and (not all-p) in) t) (t (xa-be-leaf-rw-r5a-edge-p (cdr rs) j vset all-p))))))
 ;; Extra `u8-vec` multi-byte word setter/getter symbols admitted on stack-scratch `u8-vec` allocations.
-(def xa-be-leaf-rw-r5a-u8-set-p (rs)
+(def- xa-be-leaf-rw-r5a-u8-set-p (rs)
   (xa-set-has rs " rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 "))
-(def xa-be-leaf-rw-r5a-u8-get-p (rs)
+(def- xa-be-leaf-rw-r5a-u8-get-p (rs)
   (or (equal rs "rt_b_u8_vec_u16_at") (equal rs "rt_b_u8_vec_u32_at") (equal rs "rt_b_u8_vec_u56_at")))
 ;; Byte width of an element or multi-byte `u8-vec` load/store type `ty` against `spec`, or `0` when disallowed.
 (def xa-be-leaf-rw-r5a-mem-w (spec ty)
@@ -2708,7 +2703,7 @@
       (xa-be-leaf-rw-r5a-prune ref spec (cdr ks) vset (if ok (put acc v t) acc)))))
 
 ;; Classify every use of every value in `vset` (`ctx = #(ref spec ety eb k vset vks)`, `acc` map keys 0..6, or `'fail`).
-(def xa-be-leaf-rw-r5a-classify (ctx ks ss v acc)
+(def- xa-be-leaf-rw-r5a-classify (ctx ks ss v acc)
   (cond
     ((pairp ss)
      (let* ((ref (vec-ref ctx 0)) (spec (vec-ref ctx 1)) (ety (vec-ref ctx 2)) (eb (vec-ref ctx 3))
@@ -2946,7 +2941,7 @@
 ;; and rejected probes (retaining pure path compression without committing tentative bindings; strictly acyclic).
 (def- xa-be-leaf-rw-uf-comp (path root par)
   (if (null path) par (xa-be-leaf-rw-uf-comp (cdr path) root (put par (car path) root))))
-(def xa-be-leaf-rw-uf-find (x par path hops)
+(def- xa-be-leaf-rw-uf-find (x par path hops)
   (if (has par x)
     (xa-be-leaf-rw-uf-find (get par x) par (cons x path) (fx+ hops 1))
     (list x (if (and (pairp path) (pairp (cdr path))) (xa-be-leaf-rw-uf-comp (cdr path) x par) par) hops)))

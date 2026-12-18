@@ -47,7 +47,7 @@
   (xa-set-has a " --call --args --arg --int-arg --file-arg --file-arg2 --aln-file-arg --aln-manifest --out --out-elf --out-elf-hex --out-elf-raw --jit-aln --gc-size --gc-thresh -s --bench --repl-init --repl-step --repl-reply --turn-sep --script-file "))
 
 ;; Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
-(def xa-cli-no-typecheck-loop (argv)
+(def- xa-cli-no-typecheck-loop (argv)
   (if (null (pairp argv))
     nil
     (let ((a (car argv)))
@@ -72,7 +72,7 @@
       nil)))
 
 ;; Scan an argv tail (excluding `argv[0]`) before `--` for `--strict-types`, skipping values of value-taking flags.
-(def xa-cli-strict-types-loop (argv)
+(def- xa-cli-strict-types-loop (argv)
   (if (null (pairp argv))
     nil
     (let ((a (car argv)))
@@ -1154,7 +1154,7 @@
   (xa-host-export-filter (xa-export-names-for mod) (xa-cmod-utbl mod) nil))
 
 ;; Reject any JIT/sandbox host-callable exported function that declares a unique (`!`) parameter.
-(def xa-jit-export-uniq-loop (names utbl)
+(def- xa-jit-export-uniq-loop (names utbl)
   (if (null names)
     t
     (let ((uhit (xa-uq-utbl-get (car names) utbl)))
