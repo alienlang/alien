@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import sjson :as j)
 
 ;; Compile one embedded module with `--wasm-embedded --wasm-max-pages 1 --verify-ir` and enforce raw + gzip-9 size ceilings.
 (def- check-wasm-one ((name str) (src str) (wasm str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
@@ -47,13 +48,22 @@
                "  const mod = new WebAssembly.Module(bytes);\n"
                "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error(`${name}: unexpected imports`);\n"
                "  if (WebAssembly.Module.customSections(mod, 'name').length !== 0) throw new Error(`${name}: unstripped name`);\n"
-               "  let off = 8;\n"
+               "  let off = 8, memCount = 0, memMin = -1, memMax = -1;\n"
+               "  const uleb = () => { let v = 0, sh = 0; while (true) { const b = bytes[off++]; v |= (b & 0x7f) << sh; if ((b & 0x80) === 0) return v; sh += 7; } };\n"
                "  while (off < bytes.length) {\n"
                "    const id = bytes[off++];\n"
-               "    let sz = 0, sh = 0;\n"
-               "    while (true) { const b = bytes[off++]; sz |= (b & 0x7f) << sh; if ((b & 0x80) === 0) break; sh += 7; }\n"
-               "    if (id === 13) throw new Error(`${name}: unexpected EH tag section`);\n"
-               "    off += sz;\n"
+               "    const sz = uleb();\n"
+               "    const end = off + sz;\n"
+               "    if (id === 5) {\n"
+               "      memCount = uleb();\n"
+               "      if (memCount > 0) { const fl = bytes[off++]; memMin = uleb(); if (fl & 1) memMax = uleb(); }\n"
+               "    } else if (id === 13) {\n"
+               "      throw new Error(`${name}: unexpected EH tag section`);\n"
+               "    }\n"
+               "    off = end;\n"
+               "  }\n"
+               "  if (memCount !== 1 || memMin !== 1 || memMax !== 1) {\n"
+               "    throw new Error(`${name}: expected fixed 1-page memory (min=1,max=1), got count=${memCount} min=${memMin} max=${memMax}`);\n"
                "  }\n"
                "  const inst = new WebAssembly.Instance(mod, {});\n"
                "  const e = inst.exports;\n"
@@ -63,6 +73,8 @@
                "  if (rc !== 0) throw new Error(`${name}: init failed rc=${rc}`);\n"
                "  const pagesAfter = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
                "  if (pagesAfter !== pages) throw new Error(`${name}: unexpected nursery growth ${pages}->${pagesAfter}`);\n"
+               "  let grew = false; try { e.memory.grow(1); grew = true; } catch (_) {}\n"
+               "  if (grew) throw new Error(`${name}: memory.grow(1) succeeded on fixed 1-page build`);\n"
                "  return { e, pages, bytes: bytes.length };\n"
                "}\n"
                "// 1. dsp_signal (+ overflow trap & alien_last_error recovery)\n"
@@ -128,12 +140,20 @@
                "    pw.e.power_budget_admit(1n << 59n, (1n << 59n) - 1n, fxmax) !== 1n) throw new Error('power_budget mismatch');\n"
                "let ewTrap = false; try { pw.e.power_ewma_step(1n << 61n, 0n); } catch (_) { ewTrap = true; }\n"
                "if (!ewTrap || !readErr(pw).includes('61-bit i64 range') || pw.e.power_ewma_step(1000n, 1800n) !== 1100n || pw.e.alien_last_error() !== 0) throw new Error('power_ewma ovf fail');\n"
-               "console.log(`ALL_4_MODULES_PASS pages=${dsp.pages} imports=0 stripped=1 eh_tag=0 ovf=ok dsp=${dsp.bytes}B il=${il.bytes}B crc8=${fr.bytes}B power=${pw.bytes}B`);\n"))
-        (let* ((vr (sh/exec-cmd (list node js work) ""))
+               "// 5. Negative check: a 2-page (--wasm-max-pages 2) module must be rejected by loadAudit.\n"
+               "let twoPageErr = '';\n"
+               "try { loadAudit('power_budget_2p'); } catch (err) { twoPageErr = String(err); }\n"
+               "if (!twoPageErr.includes('expected fixed 1-page memory')) throw new Error(`2-page negative check failed: ${twoPageErr}`);\n"
+               "console.log(`ALL_4_MODULES_PASS pages=${dsp.pages} imports=0 stripped=1 eh_tag=0 ovf=ok neg2p=ok dsp=${dsp.bytes}B il=${il.bytes}B crc8=${fr.bytes}B power=${pw.bytes}B`);\n"))
+        (let* ((cr2 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                       "--wasm-embedded" "--wasm-max-pages" "2" "--verify-ir"
+                                       "--file" "examples/wasm_embedded/power_budget.aln"
+                                       "--out-obj" (cat work "/power_budget_2p.wasm")) ""))
+               (vr (if (fx= (at cr2 0) 0) (sh/exec-cmd (list node js work) "") cr2))
                (out (s/trim (at vr 1))))
-          (if (and (fx= (at vr 0) 0) (s/contains out "ALL_4_MODULES_PASS")
+          (if (and (fx= (at cr2 0) 0) (fx= (at vr 0) 0) (s/contains out "ALL_4_MODULES_PASS")
                    (s/contains out "imports=0") (s/contains out "stripped=1")
-                   (s/contains out "eh_tag=0") (s/contains out "ovf=ok"))
+                   (s/contains out "eh_tag=0") (s/contains out "ovf=ok") (s/contains out "neg2p=ok"))
             (progn (print (cat "[PASS] 4-module wasm-embedded live audit: " out)) 0)
             (progn (print-err (cat "[FAIL] 4-module wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
 
@@ -173,6 +193,47 @@
                       (progn (print "[PASS] interlock_sweep_two fault-injection check: detected exact 306/306 violations") 0)
                       (progn (print-err (cat "[FAIL] interlock_sweep_two fault-injection check:\n" (at vr 1) (at vr 2))) 1))))))))))))
 
+;; Verify `bench/embedded/gen_charts.aln` fails closed on a missing `alien_emb1p_ms` median in both render and --check modes without partial SVG writes.
+(def- check-gen-charts-failclosed ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((tmp (cat work "/gc_failclosed"))
+         (bd (cat tmp "/bench/embedded"))
+         (sd (cat tmp "/docs/assets/bench"))
+         (dec (j/decode (read-file "bench/embedded/results.json")))
+         (doc (if (car dec) (cdr dec) (error "invalid bench/embedded/results.json")))
+         (nb (j/jget-vec doc "native_benchmarks" (vec)))
+         (nb0 (put (at nb 0) "alien_ms" 999.5))
+         (nb-mut (vec nb0 (at nb 1) (at nb 2) (at nb 3)))
+         (w (j/jget-map doc "wasm32" (map)))
+         (wb (j/jget-vec w "benchmarks" (vec)))
+         (wb0 (del (at wb 0) "alien_emb1p_ms"))
+         (wb-mut (vec wb0 (at wb 1) (at wb 2) (at wb 3)))
+         (w-mut (put w "benchmarks" wb-mut))
+         (doc-mut (put (put doc "native_benchmarks" nb-mut) "wasm32" w-mut))
+         (mut-json (j/encode doc-mut))
+         (orig-nl (read-file "docs/assets/bench/embedded-native-light.svg"))
+         (orig-nd (read-file "docs/assets/bench/embedded-native-dark.svg"))
+         (orig-wl (read-file "docs/assets/bench/embedded-wasm-light.svg"))
+         (orig-wd (read-file "docs/assets/bench/embedded-wasm-dark.svg")))
+    (sh/exec-cmd (list "mkdir" "-p" bd sd) "")
+    (write-file (cat bd "/results.json") mut-json)
+    (write-file (cat sd "/embedded-native-light.svg") orig-nl)
+    (write-file (cat sd "/embedded-native-dark.svg") orig-nd)
+    (write-file (cat sd "/embedded-wasm-light.svg") orig-wl)
+    (write-file (cat sd "/embedded-wasm-dark.svg") orig-wd)
+    (let* ((r-chk (sh/exec-cmd (list "./build/alien-run" "bench/embedded/gen_charts.aln" "--root" tmp "--check") ""))
+           (r-gen (sh/exec-cmd (list "./build/alien-run" "bench/embedded/gen_charts.aln" "--root" tmp) ""))
+           (msg-chk (cat (at r-chk 1) (at r-chk 2)))
+           (msg-gen (cat (at r-gen 1) (at r-gen 2)))
+           (untouched (and (equal (read-file (cat sd "/embedded-native-light.svg")) orig-nl)
+                           (equal (read-file (cat sd "/embedded-native-dark.svg")) orig-nd)
+                           (equal (read-file (cat sd "/embedded-wasm-light.svg")) orig-wl)
+                           (equal (read-file (cat sd "/embedded-wasm-dark.svg")) orig-wd))))
+      (if (and (not (fx= (at r-chk 0) 0)) (s/contains msg-chk "alien_emb1p_ms")
+               (not (fx= (at r-gen 0) 0)) (s/contains msg-gen "alien_emb1p_ms")
+               untouched)
+        (progn (print "[PASS] gen_charts fail-closed check: missing alien_emb1p_ms rejected with diagnostic in --check and render, 0 partial writes") 0)
+        (progn (print-err (cat "[FAIL] gen_charts fail-closed check:\nchk=" msg-chk "\ngen=" msg-gen)) 1)))))
+
 ;; Entry point: build and live-audit all 4 modules in examples/wasm_embedded/ under tight raw and gzip-9 ratchets.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-wasm-emb-"))
@@ -184,5 +245,6 @@
                (check-runtime-all work (cat work "/verify.mjs"))
                1))
          (f6 (if (fx= f5 0) (check-sweep-fault work) 1))
+         (f7 (if (fx= f6 0) (check-gen-charts-failclosed work) 1))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6))) 0) 0 1)))
+    (if (fx= (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ (fx+ f5 f6) f7))) 0) 0 1)))
