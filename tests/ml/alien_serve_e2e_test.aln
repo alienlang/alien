@@ -21,11 +21,13 @@
            (entry (cat (if (fx= idx 0) "" ",") "\"" esc "\":" (str idx))))
       (build-tok-entries (fx+ b 1) (fx+ idx 1) (cons entry acc)))))
 
-;; Returns synthetic tokenizer.json text with printable ASCII + specials + '~' at id 256 (== vocab_size).
+;; Returns synthetic tokenizer.json text with printable ASCII + control bytes (>100 trie nodes for AlienFSM) + specials + '~' at id 256 (== vocab_size).
 (def- synth-tokenizer-json () -> str
   (cat "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{"
        (build-tok-entries 33 0 nil)
-       ",\"~\":256,\"\\u0120\":94,\"\\u010a\":95,\"\\u010d\":96,\"\\u0109\":97},\"merges\":[]},"
+       ",\"~\":256,\"\\u0120\":94,\"\\u010a\":95,\"\\u010d\":96,\"\\u0109\":97"
+       ",\"\\u0100\":98,\"\\u0101\":99,\"\\u0102\":100,\"\\u0103\":101"
+       ",\"\\u0104\":102,\"\\u0105\":103,\"\\u0106\":104,\"\\u0107\":105},\"merges\":[]},"
        "\"added_tokens\":["
        "{\"id\":200,\"content\":\"<|begin_of_text|>\",\"special\":true},"
        "{\"id\":201,\"content\":\"<|end_of_text|>\",\"special\":true},"
@@ -548,7 +550,8 @@
        "       'eos0 -1 'eos1 -1 'eos2 -1 'eos3 -1 'radix (radix-new 64 1 t)\n"
        "       'cold-leaders (map) 'cold-parked (map) 'parked-ids (map) 'parked-cancelled (map) 'parked-cnt 0\n"
        "       'cold-overflow-defers 0 'cold-bypass-admits 0 'waiting (q-new) 'waiting-fsm (map) 'rtag-map (map)\n"
-       "       'running (map) 'run-order nil 'free-slots (list 1 2 3) 'retired-slots nil 'pending-fsm-unbinds nil\n"
+       "       'rid-rtag (map) 'running (map) 'run-order nil 'free-slots (list 1 2 3) 'retired-slots nil\n"
+       "       'retired-fsms nil 'pending-fsm-unbinds nil\n"
        "       'snaps (map) 'last-launched-step 1 'completed-step 0 'preempt-cooldown nil\n"
        "       'next-rid 2 'next-gen 2 'total-reqs 1 'total-gen-toks 0 'preemptions 0\n"
        "       'spec-verify-steps 0 'spec-draft-toks 0 'spec-accepted-toks 0 'stop-flag nil))\n"
@@ -695,6 +698,240 @@
        "         (psnap (car (cdr (cdr (cdr pres))))))\n"
        "    (c-as-destroy eng)\n"
        "    (and (fx= (len psnap) 1) (fx= (get (car psnap) 'rid) 1))))\n"
+       "(def- wb-check-fsm-fence ((mdir str)) -> bool (!io !fs-ro !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (tok (cdr (l3t/l3tok-load-hf (cat mdir \"/tokenizer.json\"))))\n"
+       "         (req1 (put (put (put (wb-make-req 1 'decode 2 2 1) 'fsm-sid 0) 'max-tokens 1)\n"
+       "                    'utf8-buf (l3t/l3tok-utf8-new)))\n"
+       "         (st0 (put (put (put (put (put (wb-base-state eng) 'tok tok) 'running (map 1 req1))\n"
+       "                             'run-order (list 1)) 'last-launched-step 5) 'completed-step 4))\n"
+       "         ;; 1. Busy abort while step 5 in-flight MUST fence FSM at 5 (NOT release immediately!)\n"
+       "         (st-busy (put st0 'snaps (map 1 (map 'step 5))))\n"
+       "         (sa-b (handle-engine-msg! st-busy (list 'abort 1)))\n"
+       "         (ok-b (and (fx= (len (get sa-b 'retired-fsms)) 1)\n"
+       "                    (fx= (cdr (car (get sa-b 'retired-fsms))) 5)))\n"
+       "         ;; 2. Sweep at completed-step 4 keeps retired-fsms; sweep at 5 drains it!\n"
+       "         (sw4 (sweep-retired-fsms! sa-b 4))\n"
+       "         (sw5 (sweep-retired-fsms! sw4 5))\n"
+       "         (ok-sw (and (fx= (len (get sw4 'retired-fsms)) 1) (fx= (len (get sw5 'retired-fsms)) 0)))\n"
+       "         ;; 3. Idle abort (completed-step == last-launched-step == 5, snaps empty) sweeps immediately!\n"
+       "         (st-idle (put (put st0 'completed-step 5) 'snaps (map)))\n"
+       "         (sa-i (handle-engine-msg! st-idle (list 'abort 1)))\n"
+       "         (ok-i (fx= (len (get sa-i 'retired-fsms)) 0))\n"
+       "         ;; 4. Pipelined harvest-one-row! (cstep=4, last-launched=5) fences FSM at 5; harvest-step! sweeps at 5!\n"
+       "         (srow (map 'rid 1 'gen 1 'out-idx 0 'is-decode t 'is-final-prefill nil 'pos 2))\n"
+       "         (sh1 (harvest-one-row! st0 eng 0 4 srow))\n"
+       "         (ok-h1 (and (fx= (len (get sh1 'retired-fsms)) 1) (fx= (cdr (car (get sh1 'retired-fsms))) 5)))\n"
+       "         (st-hs (put (put st0 'snaps (map 0 (map 'step 5 'rows (list srow) 'out-map (map)))) 'last-launched-step 5))\n"
+       "         (sh2 (harvest-step! st-hs 0))\n"
+       "         (ok-h2 (fx= (len (get sh2 'retired-fsms)) 0))\n"
+       "         ;; 5. fail-step-rows! fences FSM at fence=5; harvest-spec-tokens! fences FSM at 5!\n"
+       "         (sf1 (fail-step-rows! st0 (list srow) 5))\n"
+       "         (ok-f1 (and (fx= (len (get sf1 'retired-fsms)) 1) (fx= (cdr (car (get sf1 'retired-fsms))) 5)))\n"
+       "         (sp1 (harvest-spec-tokens! st0 eng 0 1 0 1 2))\n"
+       "         (ok-sp (and (fx= (len (get sp1 'retired-fsms)) 1) (fx= (cdr (car (get sp1 'retired-fsms))) 5)))\n"
+       "         ;; 6. Preemption MUST NOT retire FSM (keeps it in waiting-fsm for resume!)\n"
+       "         (req-p (put (put req1 'priv-pbs (map 0 t)) 'priv-cnt 1))\n"
+       "         (st-p0 (put (put (put st0 'running (map 1 req-p)) 'run-order (list 1)) 'completed-step 4))\n"
+       "         (pr (try-preempt-one st-p0))\n"
+       "         (st-p1 (cdr pr))\n"
+       "         (ok-p (and (car pr) (fx= (len (get st-p1 'retired-fsms)) 0) (has (get st-p1 'waiting-fsm) 1))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (and ok-b ok-sw ok-i ok-h1 ok-h2 ok-f1 ok-sp ok-p)))\n"
+       "(def- wb-check-fsm-unbind-preserve ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         ;; Case A: tot-toks == 0 (in-flight-will-finish) MUST preserve pending-fsm-unbinds!\n"
+       "         (req-d (put (put (wb-make-req 1 'decode 2 2 1) 'emitted 3) 'max-tokens 4))\n"
+       "         (st-a0 (put (put (put (wb-base-state eng) 'running (map 1 req-d)) 'run-order (list 1))\n"
+       "                     'pending-fsm-unbinds (list 2)))\n"
+       "         (lr-a (build-and-launch-step! st-a0 2 (map 'out-map (map 1 (cons 1 0)))))\n"
+       "         (ok-a (and (not (car lr-a)) (equal (get (cdr lr-a) 'pending-fsm-unbinds) (list 2))))\n"
+       "         ;; Case B: launch fails (MOCK_FAIL_LAUNCH_AT=1) MUST preserve pending-fsm-unbinds & sweep retired-fsms <= completed-step!\n"
+       "         (req-p (wb-make-req 1 'prefill 0 0 0))\n"
+       "         (st-b0 (put (put (put (put (wb-base-state eng) 'running (map 1 req-p)) 'run-order (list 1))\n"
+       "                          'pending-fsm-unbinds (list 3)) 'retired-fsms (list (cons 0 0) (cons 1 5))))\n"
+       "         (lr-b (build-and-launch-step! st-b0 2 nil))\n"
+       "         (ok-b (and (not (car lr-b)) (equal (get (cdr lr-b) 'pending-fsm-unbinds) (list 3))\n"
+       "                    (equal (get (cdr lr-b) 'retired-fsms) (list (cons 1 5)))))\n"
+       "         ;; Case C: subsequent successful launch MUST clear pending-fsm-unbinds!\n"
+       "         (st-c0 (put (put (put (wb-base-state eng) 'running (map 1 req-p)) 'run-order (list 1))\n"
+       "                     'pending-fsm-unbinds (list 3)))\n"
+       "         (lr-c (build-and-launch-step! st-c0 2 nil))\n"
+       "         (ok-c (and (car lr-c) (null (get (cdr lr-c) 'pending-fsm-unbinds)))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (and ok-a ok-b ok-c)))\n"
+       "(def- wb-check-rtag-and-pq ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (spec (map 'ids (pvec-push (pvec-empty) 1) 'plen 1 'max-tokens 4 'temp-milli 0\n"
+       "                    'top-p-milli 1000 'top-k 0 'seed 1 'ignore-eos nil 'ret-tok-ids nil\n"
+       "                    'stops nil 'fsm-sid -1 'fsm-start -1))\n"
+       "         (st0 (wb-base-state eng))\n"
+       "         (st1 (handle-engine-msg! st0 (list 'submit (self) spec 777)))\n"
+       "         (rid1 (get (get st1 'rtag-map) 777))\n"
+       "         (st2 (handle-engine-msg! st1 (list 'abort rid1)))\n"
+       "         ;; Also test parked request abort cleans BOTH rtag-map and rid-rtag\n"
+       "         (st3 (handle-engine-msg! st2 (list 'submit (self) spec 888)))\n"
+       "         (rid2 (get (get st3 'rtag-map) 888))\n"
+       "         (st3p (put st3 'parked-ids (map rid2 t)))\n"
+       "         (st4 (handle-engine-msg! st3p (list 'abort rid2)))\n"
+       "         (ok-rt (and (fx= (len (get st2 'rtag-map)) 0) (fx= (len (get st2 'rid-rtag)) 0)\n"
+       "                     (fx= (len (get st4 'rtag-map)) 0) (fx= (len (get st4 'rid-rtag)) 0)))\n"
+       "         ;; Verify O(1) FIFO pending-expiry queue skips dispatched entries and sweeps expired in order\n"
+       "         (ld0 (pvec-set (make-zero-pvec 2 (pvec-empty)) 0 3))\n"
+       "         (gr0 (map 1 (list 0 100 (self) 'dispatched 0 nil)\n"
+       "                   2 (list 0 200 (self) 'pending 100 nil)\n"
+       "                   3 (list 0 300 (self) 'pending 250 nil)))\n"
+       "         (pq0 (pq-push (pq-push (pq-push (cons nil nil) 1 50) 2 100) 3 250))\n"
+       "         ;; At exact boundary now == 100, grant 2 (exp=100) MUST NOT expire yet (strict fx> now exp)\n"
+       "         (sw0 (broker-sweep-pending-q pq0 100 gr0 ld0 3 600 0))\n"
+       "         (sw1 (broker-sweep-pending-q (car sw0) 150 (car (cdr sw0)) (car (cdr (cdr sw0))) (car (cdr (cdr (cdr sw0)))) (car (cdr (cdr (cdr (cdr sw0))))) 0))\n"
+       "         (gr1 (car (cdr sw1)))\n"
+       "         (nf1 (car (cdr (cdr (cdr sw1)))))\n"
+       "         (sw2 (broker-sweep-pending-q (car sw1) 300 gr1 (car (cdr (cdr sw1))) nf1 (car (cdr (cdr (cdr (cdr sw1))))) 0))\n"
+       "         (ok-pq (and (has (car (cdr sw0)) 2) (fx= (car (cdr (cdr (cdr sw0)))) 3)\n"
+       "                     (has gr1 1) (not (has gr1 2)) (has gr1 3) (fx= nf1 2)\n"
+       "                     (has (car (cdr sw2)) 1) (not (has (car (cdr sw2)) 3)) (fx= (car (cdr (cdr (cdr sw2)))) 1))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (and ok-rt ok-pq)))\n"))
+
+;; Fourth whitebox probe tail: real FSM compile/release/sweep fences, running rtag cleanup, broker pend-q & delayed ack.
+(def- whitebox-probe-tail-d () -> str
+  (cat "(def- wb-check-fsm-harvest-fence ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (snaps (map 0 (map 'step 4 'rows nil 'out-map (map))\n"
+       "                     1 (map 'step 5 'rows nil 'out-map (map))))\n"
+       "         (st0 (put (put (put (put (wb-base-state eng) 'retired-fsms (list (cons 7 5)))\n"
+       "                             'last-launched-step 5) 'completed-step 3) 'snaps snaps))\n"
+       "         (st1 (harvest-step! st0 0))\n"
+       "         (ok1 (and (equal (get st1 'retired-fsms) (list (cons 7 5)))\n"
+       "                   (fx= (get st1 'completed-step) 4)\n"
+       "                   (not (has (get st1 'snaps) 0)) (has (get st1 'snaps) 1)))\n"
+       "         (st2 (harvest-step! st1 1))\n"
+       "         (ok2 (and (null (get st2 'retired-fsms)) (fx= (get st2 'completed-step) 5))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (and ok1 ok2)))\n"
+       "(def- wb-check-fsm-launch-fail-fence ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (req (wb-make-req 1 'prefill 0 0 0))\n"
+       "         (snaps (map 0 (map 'step 4 'rows nil 'out-map (map))\n"
+       "                     1 (map 'step 5 'rows nil 'out-map (map))))\n"
+       "         (st0 (put (put (put (put (put (put (wb-base-state eng) 'running (map 1 req))\n"
+       "                                      'run-order (list 1)) 'retired-fsms (list (cons 6 3) (cons 7 5)))\n"
+       "                             'last-launched-step 5) 'completed-step 3) 'snaps snaps))\n"
+       "         (lr (build-and-launch-step! st0 6 nil))\n"
+       "         (st1 (cdr lr)))\n"
+       "    (c-as-destroy eng)\n"
+       "    (and (not (car lr)) (equal (get st1 'retired-fsms) (list (cons 7 5))))))\n"
+       "(def- wb-fsm-cycle-go ((eng i64) (st any) (k i64) (n i64) (do-sweep bool)) -> bool (!io !ffi !actors)\n"
+       "  (if (fx>= k n)\n"
+       "    t\n"
+       "    (let ((sid (c-as-compile-fsm eng (cat \"{\\\"const\\\":\\\"s\" (str k) \"\\\"}\"))))\n"
+       "      (if (fx< sid 0)\n"
+       "        nil\n"
+       "        (if (not do-sweep)\n"
+       "          (wb-fsm-cycle-go eng st (fx+ k 1) n nil)\n"
+       "          (let* ((req (put (wb-make-req 1 'decode 2 2 1) 'fsm-sid sid))\n"
+       "                 (st1 (retire-req-fsm st req 100000))\n"
+       "                 (st2 (sweep-retired-fsms! st1 100000)))\n"
+       "            (if (not (null (get st2 'retired-fsms)))\n"
+       "              nil\n"
+       "              (wb-fsm-cycle-go eng st2 (fx+ k 1) n t))))))))\n"
+       "(def- wb-check-fsm-real-release ((mdir str)) -> bool (!io !ffi !actors)\n"
+       "  (let* ((eng1 (c-as-create mdir 800 64 0))\n"
+       "         (st1 (wb-base-state eng1))\n"
+       "         (ok-cyc (wb-fsm-cycle-go eng1 st1 0 64 t))\n"
+       "         (sid65 (if ok-cyc (c-as-compile-fsm eng1 \"{\\\"const\\\":\\\"s64\\\"}\") -99))\n"
+       "         (_ (if (fx>= sid65 0) (c-as-fsm-release eng1 sid65) 0))\n"
+       "         (_ (c-as-destroy eng1))\n"
+       "         ;; Negative control: 64 schemas compiled without release/sweep must fill all 64 slots -> 65th returns -2\n"
+       "         (eng2 (c-as-create mdir 800 64 0))\n"
+       "         (st2 (wb-base-state eng2))\n"
+       "         (ok-pin (wb-fsm-cycle-go eng2 st2 0 64 nil))\n"
+       "         (sid65-ctrl (if ok-pin (c-as-compile-fsm eng2 \"{\\\"const\\\":\\\"s64\\\"}\") -99))\n"
+       "         (_ (c-as-destroy eng2)))\n"
+       "    (and ok-cyc (fx>= sid65 0) ok-pin (fx= sid65-ctrl -2))))\n"
+       "(def- wb-check-running-rtag-cleanup ((mdir str)) -> bool (!io !fs-ro !ffi !actors)\n"
+       "  (let* ((eng (c-as-create mdir 800 64 0))\n"
+       "         (tok (cdr (l3t/l3tok-load-hf (cat mdir \"/tokenizer.json\"))))\n"
+       "         (spec (map 'ids (pvec-push (pvec-empty) 1) 'plen 1 'max-tokens 1 'temp-milli 0\n"
+       "                    'top-p-milli 1000 'top-k 0 'seed 1 'ignore-eos nil 'ret-tok-ids nil\n"
+       "                    'stops nil 'fsm-sid -1 'fsm-start -1))\n"
+       "         (st0 (put (wb-base-state eng) 'tok tok))\n"
+       "         ;; 1. Running abort cleans both rtag-map and rid-rtag\n"
+       "         (sa0 (admit-waiting (handle-engine-msg! st0 (list 'submit (self) spec 901)) 4))\n"
+       "         (rid1 (get (get sa0 'rtag-map) 901))\n"
+       "         (sa1 (handle-engine-msg! sa0 (list 'abort rid1)))\n"
+       "         (ok1 (and (has (get sa0 'running) rid1)\n"
+       "                   (fx= (len (get sa0 'rtag-map)) 1) (fx= (len (get sa0 'rid-rtag)) 1)\n"
+       "                   (fx= (len (get sa1 'rtag-map)) 0) (fx= (len (get sa1 'rid-rtag)) 0)))\n"
+       "         ;; 2. Running normal finish (harvest-one-row!) cleans both maps\n"
+       "         (sb0 (admit-waiting (handle-engine-msg! st0 (list 'submit (self) spec 902)) 4))\n"
+       "         (rid2 (get (get sb0 'rtag-map) 902))\n"
+       "         (gen2 (get (get (get sb0 'running) rid2) 'gen))\n"
+       "         (srow2 (map 'rid rid2 'gen gen2 'out-idx 0 'is-decode t 'is-final-prefill nil 'pos 1))\n"
+       "         (sb1 (harvest-one-row! sb0 eng 0 1 srow2))\n"
+       "         (ok2 (and (not (has (get sb1 'running) rid2))\n"
+       "                   (fx= (len (get sb1 'rtag-map)) 0) (fx= (len (get sb1 'rid-rtag)) 0)))\n"
+       "         ;; 3. Running fail (fail-step-rows!) cleans both maps\n"
+       "         (sc0 (admit-waiting (handle-engine-msg! st0 (list 'submit (self) spec 903)) 4))\n"
+       "         (rid3 (get (get sc0 'rtag-map) 903))\n"
+       "         (sc1 (fail-step-rows! sc0 (list (map 'rid rid3)) 1))\n"
+       "         (ok3 (and (not (has (get sc1 'running) rid3))\n"
+       "                   (fx= (len (get sc1 'rtag-map)) 0) (fx= (len (get sc1 'rid-rtag)) 0)))\n"
+       "         ;; 4. Running spec finish (harvest-spec-tokens!) cleans both maps\n"
+       "         (sd0 (admit-waiting (handle-engine-msg! st0 (list 'submit (self) spec 904)) 4))\n"
+       "         (rid4 (get (get sd0 'rtag-map) 904))\n"
+       "         (sd1 (harvest-spec-tokens! sd0 eng 0 rid4 0 1 1))\n"
+       "         (ok4 (and (not (has (get sd1 'running) rid4))\n"
+       "                   (fx= (len (get sd1 'rtag-map)) 0) (fx= (len (get sd1 'rid-rtag)) 0))))\n"
+       "    (c-as-destroy eng)\n"
+       "    (and ok1 ok2 ok3 ok4)))\n"))
+
+;; Fifth whitebox probe tail: broker pend-q ('down/'tok-cancel-wait), delayed ack drain, and probe dispatcher main.
+(def- whitebox-probe-tail-e () -> str
+  (cat "(def- wb-broker-stats ((b pid) (me pid)) -> (list i64) !actors\n"
+       "  (send b (list 'tok-stats me))\n"
+       "  (recv-match\n"
+       "    ((list 'tok-stats-ok f0 b0 rf0 rc0) (list f0 b0 rf0 rc0))\n"
+       "    ((:after 1000) (list -1 -1 -1 -1))))\n"
+       "(def- wb-check-broker-pq-and-ack () -> bool (!io !ffi !actors)\n"
+       "  (let* ((me (self))\n"
+       "         (b (spawn-tok-broker-ttl 4 200 0 nil 0 128 \"m\"))\n"
+       "         ;; 1. tok-cancel-wait for another client MUST preserve pend-q so pending grant expires after TTL\n"
+       "         (other (spawn (lambda () (recv-match ((:after 500) 0))) nil))\n"
+       "         (_ (send b (list 'tok-acquire me 501 100 nil)))\n"
+       "         (g1 (recv-match ((list 'tok-grant n0 t0 _w) :when (fx= n0 501) t0) ((:after 1000) -1)))\n"
+       "         (_ (send b (list 'tok-cancel-wait other)))\n"
+       "         (_ (recv-match ((:after 300) nil)))\n"
+       "         (s1 (wb-broker-stats b me))\n"
+       "         (ok-cw (and (fx> g1 0) (fx= (car s1) 0) (fx= (car (cdr s1)) 0)))\n"
+       "         ;; 2. 'down with unknown pid (wi < 0) MUST preserve pend-q so pending grant expires after TTL\n"
+       "         (_ (send b (list 'tok-acquire me 502 100 nil)))\n"
+       "         (g2 (recv-match ((list 'tok-grant n0 t0 _w) :when (fx= n0 502) t0) ((:after 1000) -1)))\n"
+       "         (_ (send b (list 'down me)))\n"
+       "         (_ (recv-match ((:after 300) nil)))\n"
+       "         (s2 (wb-broker-stats b me))\n"
+       "         (ok-du (and (fx> g2 0) (fx= (car s2) 0) (fx= (car (cdr s2)) 0)))\n"
+       "         ;; 3. 'down with live RF worker (wi >= 0) MUST preserve pend-q for plain grant on another worker\n"
+       "         (_ (send b (list 'tok-acquire me 503 100 t)))\n"
+       "         (g3 (recv-match ((list 'tok-grant n0 t0 wp) :when (fx= n0 503) (cons t0 wp)) ((:after 1000) (cons -1 me))))\n"
+       "         (_ (send b (list 'tok-done (car g3))))\n"
+       "         (_ (send b (list 'tok-acquire me 504 100 nil)))\n"
+       "         (g4 (recv-match ((list 'tok-grant n0 t0 _w) :when (fx= n0 504) t0) ((:after 1000) -1)))\n"
+       "         (_ (send b (list 'down (cdr g3))))\n"
+       "         (s3a (wb-broker-stats b me))\n"
+       "         (_ (recv-match ((:after 300) nil)))\n"
+       "         (s3b (wb-broker-stats b me))\n"
+       "         (ok-dw (and (fx> (car g3) 0) (fx> g4 0) (fx= (car s3a) 1)\n"
+       "                     (fx= (car s3b) 0) (fx= (car (cdr s3b)) 0)))\n"
+       "         ;; 4. Delayed tok-abort-ack MUST be drained by await-tok-abort-cleanup (requires blocking drain past (:after 0))\n"
+       "         (fb (spawn (lambda () (recv-match ((list 'tok-release-fsm _id) 0) ((:after 1000) 0))) nil))\n"
+       "         (_ (send me (list 'tok-res 7777 (cons 'ok (map 'fsm-sid 42)))))\n"
+       "         (_ (spawn (lambda () (recv-match ((:after 80) nil)) (send me (list 'tok-abort-ack 7777 'client-owns)) 0) nil))\n"
+       "         (c-rel (await-tok-abort-cleanup fb 7777))\n"
+       "         (leaked (recv-match ((list 'tok-abort-ack t0 _ow) :when (fx= t0 7777) 1) ((:after 180) 0)))\n"
+       "         (ok-ack (and (fx= c-rel 1) (fx= leaked 0))))\n"
+       "    (and ok-cw ok-du ok-dw ok-ack)))\n"
        "(def main () -> i64 (!io !fs-ro !net !ffi !actors !dyn)\n"
        "  (let ((mode (if (fx> (len (sys-argv)) 1) (at (sys-argv) 1) \"\"))\n"
        "        (mdir (if (fx> (len (sys-argv)) 2) (at (sys-argv) 2) \"\")))\n"
@@ -708,6 +945,14 @@
        "      ((equal mode \"ffi-stop\") (if (wb-check-ffi-stop mdir) 0 1))\n"
        "      ((equal mode \"out-cnt-cli\") (if (wb-check-out-cnt-and-cli mdir) 0 1))\n"
        "      ((equal mode \"prefill-delta-budget\") (if (wb-check-prefill-delta-budget mdir) 0 1))\n"
+       "      ((equal mode \"fsm-fence\") (if (wb-check-fsm-fence mdir) 0 1))\n"
+       "      ((equal mode \"fsm-unbind-preserve\") (if (wb-check-fsm-unbind-preserve mdir) 0 1))\n"
+       "      ((equal mode \"rtag-and-pq\") (if (wb-check-rtag-and-pq mdir) 0 1))\n"
+       "      ((equal mode \"fsm-harvest-fence\") (if (wb-check-fsm-harvest-fence mdir) 0 1))\n"
+       "      ((equal mode \"fsm-launch-fail-fence\") (if (wb-check-fsm-launch-fail-fence mdir) 0 1))\n"
+       "      ((equal mode \"fsm-real-release\") (if (wb-check-fsm-real-release mdir) 0 1))\n"
+       "      ((equal mode \"running-rtag-cleanup\") (if (wb-check-running-rtag-cleanup mdir) 0 1))\n"
+       "      ((equal mode \"broker-pq-and-ack\") (if (wb-check-broker-pq-and-ack) 0 1))\n"
        "      (t 2))))\n"))
 
 ;; Replaces the first occurrence of needle in hay with repl.
@@ -727,7 +972,8 @@
          (psrc (cat wdir "/wb_probe.aln"))
          (pobj (cat wdir "/wb_probe.o"))
          (pbin (cat wdir "/wb_probe")))
-    (write-file psrc (cat renamed (whitebox-probe-tail-a) (whitebox-probe-tail-b) (whitebox-probe-tail-c)))
+    (write-file psrc (cat renamed (whitebox-probe-tail-a) (whitebox-probe-tail-b) (whitebox-probe-tail-c)
+                          (whitebox-probe-tail-d) (whitebox-probe-tail-e)))
     (let ((brc (sh-rc (cat "./build/alien --acr --lib-dir lib --file " psrc " -O1 --out-obj " pobj
                            " && clang++ -O2 " pobj " " eng-o " " rt-o " -lstdc++ -lm -lpthread -o " pbin))))
       (if (not (fx= brc 0))
@@ -740,6 +986,14 @@
                (ok-fs (fx= (sh-rc (cat "timeout 10 " pbin " ffi-stop " mdir)) 0))
                (ok-oc (fx= (sh-rc (cat "timeout 10 " pbin " out-cnt-cli " mdir)) 0))
                (ok-db (fx= (sh-rc (cat "timeout 10 " pbin " prefill-delta-budget " mdir)) 0))
+               (ok-ff (fx= (sh-rc (cat "timeout 10 " pbin " fsm-fence " mdir)) 0))
+               (ok-fu (fx= (sh-rc (cat "timeout 10 env MOCK_FAIL_LAUNCH_AT=1 " pbin " fsm-unbind-preserve " mdir)) 0))
+               (ok-rp (fx= (sh-rc (cat "timeout 10 " pbin " rtag-and-pq " mdir)) 0))
+               (ok-hf (fx= (sh-rc (cat "timeout 10 " pbin " fsm-harvest-fence " mdir)) 0))
+               (ok-lf (fx= (sh-rc (cat "timeout 10 env MOCK_FAIL_LAUNCH_AT=1 " pbin " fsm-launch-fail-fence " mdir)) 0))
+               (ok-rr (fx= (sh-rc (cat "timeout 10 " pbin " fsm-real-release " mdir)) 0))
+               (ok-rc (fx= (sh-rc (cat "timeout 10 " pbin " running-rtag-cleanup " mdir)) 0))
+               (ok-bp (fx= (sh-rc (cat "timeout 10 " pbin " broker-pq-and-ack " mdir)) 0))
                (def-out (sh-out (cat "timeout 10 env MOCK_CUDA_TOTAL=1073741824 " pbin " --wb-mode defaults --model " mdir)))
                (ok-def (and (fx>= (s/index-of def-out "WB_BIND_PORT=8000") 0)
                             (fx>= (s/index-of def-out "WB_DEFAULTS max_seqs=256 free_slots=256 budget=4096 max_ctx=8192") 0)))
@@ -753,9 +1007,18 @@
           (if (not ok-fs) (print "[FAIL] whitebox scheduler FFI check + stop before req B failed") nil)
           (if (not ok-oc) (print "[FAIL] whitebox out-cnt / non-final prefill / CLI / compact-order failed") nil)
           (if (not ok-db) (print "[FAIL] whitebox prefill delta-budget deferral failed") nil)
+          (if (not ok-ff) (print "[FAIL] whitebox FSM release fence failed") nil)
+          (if (not ok-fu) (print "[FAIL] whitebox pending-fsm-unbinds preservation failed") nil)
+          (if (not ok-rp) (print "[FAIL] whitebox waiting/parked rtag cleanup & FIFO pend-q failed") nil)
+          (if (not ok-hf) (print "[FAIL] whitebox harvest-step! FSM sweep fence failed") nil)
+          (if (not ok-lf) (print "[FAIL] whitebox launch-fail FSM sweep fence failed") nil)
+          (if (not ok-rr) (print "[FAIL] whitebox real FSM compile/release 64+1 lifecycle failed") nil)
+          (if (not ok-rc) (print "[FAIL] whitebox running-request rtag-map/rid-rtag cleanup failed") nil)
+          (if (not ok-bp) (print "[FAIL] whitebox broker pend-q ('down/'tok-cancel-wait) & delayed ack drain failed") nil)
           (if (not ok-def) (print (cat "[FAIL] whitebox main defaults (port=8000, max_seqs=256) failed:\n" def-out)) nil)
           (if (not ok-ba) (print (cat "[FAIL] whitebox --bind-all negative port failed:\n" ba-out)) nil)
-          (and ok-sf ok-df ok-pf ok-as ok-rt ok-fs ok-oc ok-db ok-def ok-ba))))))
+          (and ok-sf ok-df ok-pf ok-as ok-rt ok-fs ok-oc ok-db ok-ff ok-fu ok-rp
+               ok-hf ok-lf ok-rr ok-rc ok-bp ok-def ok-ba))))))
 
 ;; Runs the primary HTTP + 24-way cascade-mode-2 batch + metrics + idle-CPU E2E session.
 (def- run-main-server-suite ((bin str) (mdir str) (pidf str) (logf str)) -> bool (!io !fs-ro !exec !actors)
