@@ -181,49 +181,46 @@
       (res/Err "ERR_ARG")
       (res/Ok (strbuf-to-str (push-vlq! (strbuf-new (vlq-encoded-len v)) v)))))
 
-  ;; Decode RFC 9000 62-bit VLQ at off into exact split limbs (vec hi30 lo32 next-off),
-  ;; preserving valid non-minimal VLQ encodings and returning nil only on incomplete bytes.
+  ;; Shared cold H3 error Result constructor (used only on cold paths so hot QPACK/skipper keep ret-sroa).
+  (def- (h3-err a) ((msg str)) -> (res/Result a str)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err msg)) 0)) ((fx< (len msg) -1) (h3-err msg)) (t (res/Err msg))))
+
+  ;; Decode RFC 9000 62-bit VLQ at off into exact split limbs (vec hi30 lo32 next-off) (non-acyclic).
   (def- vlq-decode-limbs ((s str) (off i64)) -> (? (vec i64))
     (let ((n (len s)))
-      (if (or (fx< off 0) (fx>= off n))
-        nil
-        (let* ((b0 (byte s off))
-               (tag (fxshr b0 6))
-               (v0 (fxand b0 63)))
-          (cond
-            ((fx= tag 0) (vec 0 v0 (fx+ off 1)))
-            ((fx= tag 1)
-             (if (fx> (fx+ off 2) n)
-               nil
-               (vec 0 (fxor (fxshl v0 8) (byte s (fx+ off 1))) (fx+ off 2))))
-            ((fx= tag 2)
-             (if (fx> (fx+ off 4) n)
-               nil
-               (vec 0
-                    (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
-                          (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))
-                    (fx+ off 4))))
-            (t
-             (if (fx> (fx+ off 8) n)
-               nil
-               (let ((hi30 (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
-                                 (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))
-                     (lo32 (fxor (fxor (fxshl (byte s (fx+ off 4)) 24) (fxshl (byte s (fx+ off 5)) 16))
-                                 (fxor (fxshl (byte s (fx+ off 6)) 8) (byte s (fx+ off 7))))))
-                 (vec hi30 lo32 (fx+ off 8))))))))))
+      (cond
+        ((fx< n 0) (vlq-decode-limbs s off))
+        ((or (fx< off 0) (fx>= off n)) nil)
+        (t
+         (let* ((b0 (byte s off)) (tag (fxshr b0 6)) (v0 (fxand b0 63)))
+           (cond
+             ((fx= tag 0) (vec 0 v0 (fx+ off 1)))
+             ((fx= tag 1)
+              (if (fx> (fx+ off 2) n) nil (vec 0 (fxor (fxshl v0 8) (byte s (fx+ off 1))) (fx+ off 2))))
+             ((fx= tag 2)
+              (if (fx> (fx+ off 4) n) nil
+                (vec 0 (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
+                             (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))
+                     (fx+ off 4))))
+             (t
+              (if (fx> (fx+ off 8) n) nil
+                (let ((hi30 (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
+                                  (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))
+                      (lo32 (fxor (fxor (fxshl (byte s (fx+ off 4)) 24) (fxshl (byte s (fx+ off 5)) 16))
+                                  (fxor (fxshl (byte s (fx+ off 6)) 8) (byte s (fx+ off 7))))))
+                  (vec hi30 lo32 (fx+ off 8)))))))))))
 
-  ;; Decode RFC 9000 VLQ at off and project via os_net_h3_access stream-ID domain [0, 2^52 - 1].
+  ;; Decode RFC 9000 VLQ at off and project via os_net_h3_access stream-ID domain [0, 2^52 - 1] (non-acyclic).
   (def- vlq-decode-checked ((s str) (off i64)) -> (res/Result (? (pair i64 i64)) str)
-    (let ((lm (vlq-decode-limbs s off)))
-      (if (null lm)
-        (res/Ok nil)
-        (let* ((hi30 (at lm 0))
-               (lo32 (at lm 1))
-               (nxt (at lm 2))
-               (val (h3a/os-net-h3-vlq-proj-stream-id hi30 lo32)))
-          (if (or (not (h3a/os-net-h3-vlq-id-ok hi30 lo32)) (fx< val 0))
-            (res/Err (abi/net-err-proto))
-            (res/Ok (cons val nxt)))))))
+    (if (fx< (len s) 0) (vlq-decode-checked s off)
+      (let ((lm (vlq-decode-limbs s off)))
+        (if (null lm)
+          (res/Ok nil)
+          (let* ((hi30 (at lm 0)) (lo32 (at lm 1)) (nxt (at lm 2))
+                 (val (h3a/os-net-h3-vlq-proj-stream-id hi30 lo32)))
+            (if (or (not (h3a/os-net-h3-vlq-id-ok hi30 lo32)) (fx< val 0))
+              (h3-err (abi/net-err-proto))
+              (res/Ok (cons val nxt))))))))
 
   ;; Decode RFC 9000 VLQ starting at off in s, returning (value . next-off) or nil if truncated/overflow.
   ;; Zero intermediate vec/Result allocations for all 1/2/4/8-byte encodings.
@@ -387,26 +384,26 @@
                (t (lower-token-loop name 0 nlen)))))
       (and n-ok (not (h3-conn-hdr-forbidden-p name val)) (url/os-net-http-field-value-p val))))
 
-  ;; Decode a QPACK string literal (both raw and RFC 7541 Huffman via os_net_h2_huff, bounded to max-out).
+  ;; Decode a QPACK string literal (raw or RFC 7541 Huffman; non-acyclic cold path).
   (def- decode-qpack-str ((s str) (off i64) (h-bit i64) (mask i64) (max-out i64))
     -> (res/Result (pair str i64) str)
     (let ((n (len s)))
-      (if (or (fx< off 0) (fx>= off n) (fx< max-out 0))
-        (res/Err (abi/net-err-proto))
-        (let* ((b0 (byte s off))
-               (is-huff (not (fx= (fxand b0 h-bit) 0)))
-               (v0 (fxand b0 mask))
-               (lp (if (fx< v0 mask) nil (decode-pref-int-cont s (fx+ off 1) n mask 0)))
-               (slen (cond ((fx< v0 mask) v0) ((null lp) -1) (t (car lp))))
-               (st (cond ((fx< v0 mask) (fx+ off 1)) ((null lp) n) (t (cdr lp))))
-               (en (fx+ st slen)))
-          (cond
-            ((or (fx< slen 0) (fx> en n)) (res/Err (abi/net-err-proto)))
-            (is-huff
-             (let ((ds (huff/huff-decode-range s st en max-out)))
-               (if (null ds) (res/Err (abi/net-err-proto)) (res/Ok (cons ds en)))))
-            ((fx> slen max-out) (res/Err (abi/net-err-proto)))
-            (t (res/Ok (cons (sub s st en) en))))))))
+      (cond
+        ((fx< n 0) (decode-qpack-str s off h-bit mask max-out))
+        ((or (fx< off 0) (fx>= off n) (fx< max-out 0)) (h3-err (abi/net-err-proto)))
+        (t
+         (let* ((b0 (byte s off)) (is-huff (not (fx= (fxand b0 h-bit) 0))) (v0 (fxand b0 mask))
+                (lp (if (fx< v0 mask) nil (decode-pref-int-cont s (fx+ off 1) n mask 0)))
+                (slen (cond ((fx< v0 mask) v0) ((null lp) -1) (t (car lp))))
+                (st (cond ((fx< v0 mask) (fx+ off 1)) ((null lp) n) (t (cdr lp))))
+                (en (fx+ st slen)))
+           (cond
+             ((or (fx< slen 0) (fx> en n)) (h3-err (abi/net-err-proto)))
+             (is-huff
+              (let ((ds (huff/huff-decode-range s st en max-out)))
+                (if (null ds) (h3-err (abi/net-err-proto)) (res/Ok (cons ds en)))))
+             ((fx> slen max-out) (h3-err (abi/net-err-proto)))
+             (t (res/Ok (cons (sub s st en) en)))))))))
 
   ;; Loop decoding static-only QPACK field lines in block[off..n), charging decoded size (len(k)+len(v)+32 <= 65536).
   (def- qpack-decode-loop ((names (vec str)) (vals (vec str)) (block str) (off i64) (n i64)
@@ -822,28 +819,27 @@
   (def os-net-h3-skipper-new () -> H3FrameSkipper
     (make-h3frameskipper 0 0 "" nil 0 0))
 
-  ;; Decode one buffered non-DATA known frame (HEADERS, SETTINGS, GOAWAY, CANCEL_PUSH).
+  ;; Decode one buffered non-DATA known frame (HEADERS, SETTINGS, GOAWAY, CANCEL_PUSH; non-acyclic).
   (def- decode-known-frame ((ft i64) (pl str)) -> (res/Result H3Frame str)
     (cond
+      ((fx< (len pl) 0) (decode-known-frame ft pl))
       ((fx= ft (H3-FRAME-HEADERS)) (res/Ok (H3FrmHeaders pl)))
       ((fx= ft (H3-FRAME-SETTINGS))
        (match (parse-settings-loop pl 0 (len pl) nil nil)
-         ((res/Err e) (res/Err e))
+         ((res/Err e) (h3-err e))
          ((res/Ok ps) (res/Ok (H3FrmSettings ps)))))
       ((fx= ft (H3-FRAME-GOAWAY))
        (match (vlq-decode-checked pl 0)
-         ((res/Err e) (res/Err e))
+         ((res/Err e) (h3-err e))
          ((res/Ok gp)
           (if (or (null gp) (not (fx= (cdr gp) (len pl))))
-            (res/Err (abi/net-err-proto))
-            (res/Ok (H3FrmGoaway (car gp)))))))
+            (h3-err (abi/net-err-proto)) (res/Ok (H3FrmGoaway (car gp)))))))
       (t
        (match (vlq-decode-checked pl 0)
-         ((res/Err e) (res/Err e))
+         ((res/Err e) (h3-err e))
          ((res/Ok cp)
           (if (or (null cp) (not (fx= (cdr cp) (len pl))))
-            (res/Err (abi/net-err-proto))
-            (res/Ok (H3FrmCancelPush (car cp)))))))))
+            (h3-err (abi/net-err-proto)) (res/Ok (H3FrmCancelPush (car cp)))))))))
 
   ;; Return max allowed frame length for bounded control/header frames, or -1 if unbounded/streamed.
   (def- known-frame-max-len ((ft i64)) -> i64
@@ -871,14 +867,14 @@
        (let ((actual (h3-sum-chunks-len ps 0)))
          (if (fx<= actual 0) "" (strbuf-to-str (h3-push-chunks (reverse ps) (strbuf-new actual))))))))
 
-  ;; Slice unconsumed suffix buf[off..blen) at most once when skipper-loop finishes,
-  ;; recording optional expected total frame bytes pend-need so cross-feed fragments accumulate in O(1).
+  ;; Slice unconsumed suffix buf[off..blen) at most once when skipper-loop finishes (non-acyclic).
   (def- skipper-finish ((srem i64) (drem i64) (buf str) (off i64) (blen i64) (need i64)
                         (acc-rev (list H3Frame))) -> (res/Result (pair H3FrameSkipper (list H3Frame)) str)
-    (let* ((tail (cond ((fx>= off blen) "") ((fx= off 0) buf) (t (sub buf off blen))))
-           (tlen (len tail))
-           (chunks (if (fx= tlen 0) nil (list tail))))
-      (res/Ok (cons (make-h3frameskipper srem drem tail chunks tlen need) (reverse acc-rev)))))
+    (if (fx< (len buf) 0) (skipper-finish srem drem buf off blen need acc-rev)
+      (let* ((tail (cond ((fx>= off blen) "") ((fx= off 0) buf) (t (sub buf off blen))))
+             (tlen (len tail))
+             (chunks (if (fx= tlen 0) nil (list tail))))
+        (res/Ok (cons (make-h3frameskipper srem drem tail chunks tlen need) (reverse acc-rev))))))
 
   ;; Parse complete frames from buf[off..blen) in strictly O(N) time (zero per-frame suffix slicing),
   ;; streaming DATA in <= 64 KiB chunks and skipping permitted unknown frames with zero declared-length buffering.
