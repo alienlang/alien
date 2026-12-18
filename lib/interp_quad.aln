@@ -159,12 +159,23 @@
     (let ((k (fxshl i 2)))
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h k a) (fx+ k 1) b) (fx+ k 2) v) (fx+ k 3) e)))
 
+  ;; Shared non-acyclic, ret-sroa-opaque error Result builder for interp_quad.
+  (def- (iq-err a) ((msg str)) -> (res/Result a str)
+    (cond
+      ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+      ((fx< (len msg) -1) (iq-err msg))
+      (t (res/Err msg))))
+
+  ;; Swaps 4 consecutive lanes at ki+k and kj+k in place (self-recursive so sift loops keep one shared copy).
+  (def- hdr-swap-loop ((h !f64-vec) (ki i64) (kj i64) (k i64)) -> !f64-vec
+    (if (fx>= k 4)
+      h
+      (let ((a (f64-vec-ref h (fx+ ki k))) (b (f64-vec-ref h (fx+ kj k))))
+        (hdr-swap-loop (f64-vec-set (f64-vec-set h (fx+ ki k) b) (fx+ kj k) a) ki kj (fx+ k 1)))))
+
   ;; Swaps heap records i and j in place.
   (def- hswap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
-    (let* ((ki (fxshl i 2)) (kj (fxshl j 2))
-           (a0 (f64-vec-ref h ki)) (a1 (f64-vec-ref h (fx+ ki 1))) (a2 (f64-vec-ref h (fx+ ki 2))) (a3 (f64-vec-ref h (fx+ ki 3)))
-           (b0 (f64-vec-ref h kj)) (b1 (f64-vec-ref h (fx+ kj 1))) (b2 (f64-vec-ref h (fx+ kj 2))) (b3 (f64-vec-ref h (fx+ kj 3))))
-      (hset (hset h i b0 b1 b2 b3) j a0 a1 a2 a3)))
+    (hdr-swap-loop h (fxshl i 2) (fxshl j 2) 0))
 
   ;; Restores the max-error heap order upward from record i.
   (def- sift-up ((h !f64-vec) (i i64)) -> !f64-vec
@@ -214,17 +225,15 @@
 
   ;; Packs invariant tolerances and signed 15-point GK15 nodes [epsabs epsrel limit 0 -x0 +x0 ... -x6 +x6].
   (def- make-qtol ((epsabs f64) (epsrel f64) (limit i64)) -> f64-vec
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 18 0.0)
-          0 epsabs) 1 epsrel) 2 (f64 limit)) 3 0.0)
-          4 -0.991455371120812639206854697526329) 5 0.991455371120812639206854697526329)
-          6 -0.949107912342758524526189684047851) 7 0.949107912342758524526189684047851)
-          8 -0.864864423359769072789712788640926) 9 0.864864423359769072789712788640926)
-          10 -0.741531185599394439863864773280788) 11 0.741531185599394439863864773280788)
-          12 -0.586087235467691130294144845693013) 13 0.586087235467691130294144845693013)
-          14 -0.405845151377397166906606412076961) 15 0.405845151377397166906606412076961)
-          16 -0.207784955007898467600689403773245) 17 0.207784955007898467600689403773245))
+    (f64-vec-from-list
+      (list epsabs epsrel (f64 limit) 0.0
+            -0.991455371120812639206854697526329 0.991455371120812639206854697526329
+            -0.949107912342758524526189684047851 0.949107912342758524526189684047851
+            -0.864864423359769072789712788640926 0.864864423359769072789712788640926
+            -0.741531185599394439863864773280788 0.741531185599394439863864773280788
+            -0.586087235467691130294144845693013 0.586087235467691130294144845693013
+            -0.405845151377397166906606412076961 0.405845151377397166906606412076961
+            -0.207784955007898467600689403773245 0.207784955007898467600689403773245)))
 
   ;; Inline fast-guard before sift-down: skips function call when root already dominates both children.
   (defmacro maybe-sift-down (h n le)
@@ -335,22 +344,32 @@
         (scale-inf-both! us yp ym (f64-vec-set out i (if (f64> u 0.0) (f64/ (f64/ (f64+ (f64-vec-ref yp i) (f64-vec-ref ym i)) u) u) 0.0))
                          (fx+ i 1) n))))
 
+  ;; Shared non-acyclic validation of quad/quad-vec bounds, tolerances and limit (returns "" when valid).
+  (def- quad-check-bounds ((a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64) (finite-only bool) (tag str)) -> str
+    (cond
+      ((fx< (len tag) 0)
+       (quad-check-bounds a b epsabs epsrel limit finite-only tag))
+      ((if finite-only (or (not (fin? a)) (not (fin? b))) (or (not (f64= a a)) (not (f64= b b))))
+       (if finite-only "quad: bounds must be finite" "quad: bounds must not be NaN"))
+      ((not (and (fin? epsabs) (fin? epsrel))) "quad: tolerances must be finite")
+      ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) "quad: tolerances must be non-negative")
+      ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
+       "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon")
+      ((or (fx< limit 1) (fx> limit 10000)) "quad: limit must be in [1, 10000]")
+      (t "")))
+
   ;; Integrates scalar f over [a, b] (either bound may be infinite, b < a flips the sign) to max(epsabs, epsrel * |I|)
   ;; with at most `limit` subintervals; Err only for invalid bounds or tolerances.
   (def quad ((f QuadFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result QuadResult str)
-    (let* ((inf (f64/ 1.0 0.0))
+    (let* ((err-msg (quad-check-bounds a b epsabs epsrel limit nil ""))
+           (inf (f64/ 1.0 0.0))
            (ninf (f64- 0.0 inf)))
       (cond
-        ((or (not (f64= a a)) (not (f64= b b))) (res/Err "quad: bounds must not be NaN"))
-        ((not (and (fin? epsabs) (fin? epsrel))) (res/Err "quad: tolerances must be finite"))
-        ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) (res/Err "quad: tolerances must be non-negative"))
-        ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
-         (res/Err "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon"))
-        ((or (fx< limit 1) (fx> limit 10000)) (res/Err "quad: limit must be in [1, 10000]"))
+        ((fx> (len err-msg) 0) (iq-err err-msg))
         ((f64= a b) (res/Ok (make-quadresult 0.0 0.0 0 0 0)))
         ((f64< b a)
          (match (quad f b a epsabs epsrel limit)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (iq-err e))
            ((res/Ok q) (res/Ok (make-quadresult (f64- 0.0 (quadresult-value q)) (quadresult-abserr q) (quadresult-neval q)
                                                 (quadresult-nsub q) (quadresult-status q))))))
         (t
@@ -380,18 +399,14 @@
   ;; Adaptive GK15 quadrature for a vectorized batch integrand f(xs) -> ys (evaluates 15 initial / 30 child nodes
   ;; per call with zero per-node f64 boxing; bit-identical semantics and error rules to `quad`).
   (def quad-vec ((f QuadVecFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result QuadResult str)
-    (let* ((inf (f64/ 1.0 0.0)) (ninf (f64- 0.0 inf)))
+    (let* ((err-msg (quad-check-bounds a b epsabs epsrel limit nil ""))
+           (inf (f64/ 1.0 0.0)) (ninf (f64- 0.0 inf)))
       (cond
-        ((or (not (f64= a a)) (not (f64= b b))) (res/Err "quad: bounds must not be NaN"))
-        ((not (and (fin? epsabs) (fin? epsrel))) (res/Err "quad: tolerances must be finite"))
-        ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) (res/Err "quad: tolerances must be non-negative"))
-        ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
-         (res/Err "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon"))
-        ((or (fx< limit 1) (fx> limit 10000)) (res/Err "quad: limit must be in [1, 10000]"))
+        ((fx> (len err-msg) 0) (iq-err err-msg))
         ((f64= a b) (res/Ok (make-quadresult 0.0 0.0 0 0 0)))
         ((f64< b a)
          (match (quad-vec f b a epsabs epsrel limit)
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (iq-err e))
            ((res/Ok q) (res/Ok (make-quadresult (f64- 0.0 (quadresult-value q)) (quadresult-abserr q) (quadresult-neval q)
                                                 (quadresult-nsub q) (quadresult-status q))))))
         (t
@@ -441,18 +456,25 @@
   ;; Shared AVX2 GK15 helpers & compile-time specialization macro `define-quad-avx`
   ;; ---------------------------------------------------------------------------
 
+  ;; Copies list elements into length-indexed 16-lane vector dst starting at index i.
+  (def- fill-v16! ((dst (f64-vec 16)) (xs (list f64)) (i i64)) -> (f64-vec 16)
+    (if (or (null xs) (fx>= i 16))
+      dst
+      (fill-v16! (f64-vec-set dst i (car xs)) (cdr xs) (fx+ i 1))))
+
   ;; 16-lane GK15 signed abscissa table [0, -x0, +x0, ..., -x6, +x6, 0] for length-indexed AVX2 evaluation.
   (def gk15-nodes16 () -> (f64-vec 16)
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-make 16 0.0)
-        1 -0.991455371120812639206854697526329) 2 0.991455371120812639206854697526329)
-        3 -0.949107912342758524526189684047851) 4 0.949107912342758524526189684047851)
-        5 -0.864864423359769072789712788640926) 6 0.864864423359769072789712788640926)
-        7 -0.741531185599394439863864773280788) 8 0.741531185599394439863864773280788)
-        9 -0.586087235467691130294144845693013) 10 0.586087235467691130294144845693013)
-        11 -0.405845151377397166906606412076961) 12 0.405845151377397166906606412076961)
-        13 -0.207784955007898467600689403773245) 14 0.207784955007898467600689403773245))
+    (fill-v16! (f64-vec-make 16 0.0)
+               (list 0.0
+                     -0.991455371120812639206854697526329 0.991455371120812639206854697526329
+                     -0.949107912342758524526189684047851 0.949107912342758524526189684047851
+                     -0.864864423359769072789712788640926 0.864864423359769072789712788640926
+                     -0.741531185599394439863864773280788 0.741531185599394439863864773280788
+                     -0.586087235467691130294144845693013 0.586087235467691130294144845693013
+                     -0.405845151377397166906606412076961 0.405845151377397166906606412076961
+                     -0.207784955007898467600689403773245 0.207784955007898467600689403773245
+                     0.0)
+               0))
 
   ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless vmaxsd).
   (defmacro dev2-at (w ys i j mean)
@@ -520,12 +542,7 @@
 
   ;; Swaps headered-heap records i and j (records start at lane 8: k = 8 + 4*i).
   (def- hdr-swap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
-    (let* ((ki (fx+ 8 (fxshl i 2))) (kj (fx+ 8 (fxshl j 2)))
-           (a0 (f64-vec-ref h ki)) (a1 (f64-vec-ref h (fx+ ki 1))) (a2 (f64-vec-ref h (fx+ ki 2))) (a3 (f64-vec-ref h (fx+ ki 3)))
-           (b0 (f64-vec-ref h kj)) (b1 (f64-vec-ref h (fx+ kj 1))) (b2 (f64-vec-ref h (fx+ kj 2))) (b3 (f64-vec-ref h (fx+ kj 3))))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h ki b0) (fx+ ki 1) b1) (fx+ ki 2) b2) (fx+ ki 3) b3)
-        kj a0) (fx+ kj 1) a1) (fx+ kj 2) a2) (fx+ kj 3) a3)))
+    (hdr-swap-loop h (fx+ 8 (fxshl i 2)) (fx+ 8 (fxshl j 2)) 0))
 
   ;; Inner upward sift loop over validated 8-lane-headered heap.
   (def- hdr-sift-up-loop ((h !f64-vec) (i i64)) -> !f64-vec
@@ -591,14 +608,7 @@
 
   ;; Validates finite bounds, tolerances and limit for specialized quadrature; returns "" on success.
   (def quad-validate-args ((a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> str
-    (cond
-      ((or (not (fin? a)) (not (fin? b))) "quad: bounds must be finite")
-      ((not (and (fin? epsabs) (fin? epsrel))) "quad: tolerances must be finite")
-      ((or (f64< epsabs 0.0) (f64< epsrel 0.0)) "quad: tolerances must be non-negative")
-      ((and (not (f64> epsabs 0.0)) (f64< epsrel 1.1102230246251565e-14))
-       "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon")
-      ((or (fx< limit 1) (fx> limit 10000)) "quad: limit must be in [1, 10000]")
-      (t "")))
+    (quad-check-bounds a b epsabs epsrel limit t ""))
 
   ;; Builds a QuadResult from the output header slots h[4..7] = [val, err, nsub, status] (fails closed on short/non-finite header).
   (def quad-hdr-result ((h &f64-vec)) -> QuadResult
@@ -613,17 +623,17 @@
 
   ;; 16-lane GK15 Kronrod weights paired with gk15-nodes16 (lane 15 = 0.0 for 4-wide AVX2 f64-vec-dot).
   (def gk15-weights16 () -> (f64-vec 16)
-    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-        (f64-vec-set (f64-vec-make 16 0.0)
-          0 0.209482141084727828012999174891714)
-          1 0.022935322010529224963732008058970) 2 0.022935322010529224963732008058970)
-          3 0.063092092629978553290700663189204) 4 0.063092092629978553290700663189204)
-          5 0.104790010322250183839876322541518) 6 0.104790010322250183839876322541518)
-          7 0.140653259715525918745189590510238) 8 0.140653259715525918745189590510238)
-          9 0.169004726639267902826583426598550) 10 0.169004726639267902826583426598550)
-          11 0.190350578064785409913256402421014) 12 0.190350578064785409913256402421014)
-          13 0.204432940075298892414161999234649) 14 0.204432940075298892414161999234649))
+    (fill-v16! (f64-vec-make 16 0.0)
+               (list 0.209482141084727828012999174891714
+                     0.022935322010529224963732008058970 0.022935322010529224963732008058970
+                     0.063092092629978553290700663189204 0.063092092629978553290700663189204
+                     0.104790010322250183839876322541518 0.104790010322250183839876322541518
+                     0.140653259715525918745189590510238 0.140653259715525918745189590510238
+                     0.169004726639267902826583426598550 0.169004726639267902826583426598550
+                     0.190350578064785409913256402421014 0.190350578064785409913256402421014
+                     0.204432940075298892414161999234649 0.204432940075298892414161999234649
+                     0.0)
+               0))
 
   ;; Weighted absolute sum over 15 GK15 lanes for sign-changing integrands when the non-negative fast path does not hold.
   (def gk15-abs15 ((ys &f64-vec) (w (f64-vec 16)) (i i64) (acc f64)) -> f64
@@ -821,14 +831,15 @@
                      ((__qa_h0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
                                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h
                                              0 __qa_ctx) 1 __qa_ea) 2 __qa_er) 3 (f64 __qa_lim)) 8 __qa_lo) 9 __qa_hi) 10 __qa_v0) 11 __qa_e0))
-                     ((__qa_h1 !f64-vec) (cond
-                                           ((not (and (f64= (f64- __qa_v0 __qa_v0) 0.0) (f64= (f64- __qa_e0 __qa_e0) 0.0)))
-                                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0 4 __qa_v0) 5 __qa_e0) 6 1.0) 7 3.0))
-                                           ((not (f64> __qa_e0 __qa_tol0))
-                                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0 4 __qa_v0) 5 __qa_e0) 6 1.0) 7 0.0))
-                                           ((fx<= __qa_lim 1)
-                                            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0 4 __qa_v0) 5 __qa_e0) 6 1.0) 7 1.0))
-                                           (t (,grow-fn __qa_tab (,adapt-fn __qa_tab __qa_yl0 (f64-vec-make 16 0.0) __qa_h0 1 __qa_v0 __qa_e0) __qa_lim)))))
+                     (__qa_st0 (cond
+                                 ((not (and (f64= (f64- __qa_v0 __qa_v0) 0.0) (f64= (f64- __qa_e0 __qa_e0) 0.0))) 3.0)
+                                 ((not (f64> __qa_e0 __qa_tol0)) 0.0)
+                                 ((fx<= __qa_lim 1) 1.0)
+                                 (t -1.0)))
+                     ((__qa_h1 !f64-vec)
+                      (if (not (f64< __qa_st0 0.0))
+                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set __qa_h0 4 __qa_v0) 5 __qa_e0) 6 1.0) 7 __qa_st0)
+                        (,grow-fn __qa_tab (,adapt-fn __qa_tab __qa_yl0 (f64-vec-make 16 0.0) __qa_h0 1 __qa_v0 __qa_e0) __qa_lim))))
                 (if __qa_flip (f64-vec-set __qa_h1 4 (f64- 0.0 (f64-vec-ref __qa_h1 4))) __qa_h1)))))
          (def- ,name ((__qa_ctx f64) (__qa_a f64) (__qa_b f64) (__qa_ea f64) (__qa_er f64) (__qa_lim i64)) -> (res/Result QuadResult str)
            (let ((__qa_err (quad-validate-args __qa_a __qa_b __qa_ea __qa_er __qa_lim)))
@@ -836,5 +847,4 @@
                (res/Err __qa_err)
                (let* ((__qa_lim1 (fx+ __qa_lim 1)) (__qa_cap (if (fx< 32 __qa_lim1) 32 __qa_lim1))
                       ((__qa_h1 !f64-vec) (,into-name __qa_ctx (gk15-nodes16) __qa_a __qa_b __qa_ea __qa_er __qa_lim (f64-vec-make (fx+ 8 (fxshl __qa_cap 2)) 0.0))))
-                 (res/Ok (quad-hdr-result __qa_h1)))))))))
-)
+                 (res/Ok (quad-hdr-result __qa_h1))))))))))

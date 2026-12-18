@@ -112,35 +112,54 @@
   (def rhs-ok-p ((v f64-vec) (n i64)) -> bool
     (and (fx= (f64-vec-len v) n) (vec-finite-p v)))
 
+  ;; Non-acyclic callback wrapper returning Some only for an n-lane finite result.
+  (def- call-rhs-ni ((f OdeFn) (t f64) (y f64-vec) (n i64) (tag str)) -> (res/Option f64-vec)
+    (if (fx< (len tag) 0)
+      (call-rhs-ni f t y n tag)
+      (let ((v (f t y)))
+        (if (rhs-ok-p v n) (res/Some v) (res/None)))))
+
   ;; Calls f(t, y), returning Some only for an n-lane finite result.
   (def call-rhs ((f OdeFn) (t f64) (y f64-vec) (n i64)) -> (res/Option f64-vec)
-    (let ((v (f t y)))
-      (if (rhs-ok-p v n) (res/Some v) (res/None))))
+    (call-rhs-ni f t y n ""))
+
+  ;; Shared non-acyclic, ret-sroa-opaque error Result builder for ODE checks.
+  (def- (oc-err a) ((msg str)) -> (res/Result a str)
+    (cond
+      ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+      ((fx< (len msg) -1) (oc-err msg))
+      (t (res/Err msg))))
+
+  ;; Non-acyclic option validator (single copy across all callers and max-dim constants).
+  (def- check-opts-impl ((opts OdeOpts) (t0 f64) (t1 f64) (y0 f64-vec) (max-dim i64) (tag str)) -> (res/Result i64 str)
+    (if (fx< (len tag) 0)
+      (check-opts-impl opts t0 t1 y0 max-dim tag)
+      (let ((rtol (odeopts-rtol opts))
+            (atol (odeopts-atol opts))
+            (ms (odeopts-max-step opts))
+            (fs (odeopts-first-step opts))
+            (beta (odeopts-beta opts))
+            (n (f64-vec-len y0)))
+        (cond
+          ((not (and (finite-p t0) (finite-p t1))) (oc-err "ode: t0 and t1 must be finite"))
+          ((not (finite-p (f64- t1 t0))) (oc-err "ode: time span overflows"))
+          ((fx< n 1) (oc-err "ode: y0 must have at least one component"))
+          ((fx> n max-dim) (oc-err "ode: state dimension exceeds limit"))
+          ((not (vec-finite-p y0)) (oc-err "ode: y0 must be finite"))
+          ((not (and (finite-p rtol) (finite-p atol))) (oc-err "ode: tolerances must be finite"))
+          ((not (f64> rtol 0.0)) (oc-err "ode: rtol must be positive"))
+          ((f64< atol 0.0) (oc-err "ode: atol must be non-negative"))
+          ((or (fx< (odeopts-max-steps opts) 1) (fx> (odeopts-max-steps opts) 100000000))
+           (oc-err "ode: max-steps must be in [1, 100000000]"))
+          ((not (f64> ms 0.0)) (oc-err "ode: max-step must be positive"))
+          ((or (not (finite-p fs)) (f64< fs 0.0)) (oc-err "ode: first-step must be finite and non-negative"))
+          ((f64> fs (absf (f64- t1 t0))) (oc-err "ode: first-step exceeds the integration interval"))
+          ((not (and (finite-p beta) (not (f64< beta 0.0)) (not (f64> beta 0.2)))) (oc-err "ode: beta must be in [0, 0.2]"))
+          (t (res/Ok n))))))
 
   ;; Validates tolerances, caps, step bounds, the initial state and the time span.
   (def check-opts ((opts OdeOpts) (t0 f64) (t1 f64) (y0 f64-vec) (max-dim i64)) -> (res/Result i64 str)
-    (let ((rtol (odeopts-rtol opts))
-          (atol (odeopts-atol opts))
-          (ms (odeopts-max-step opts))
-          (fs (odeopts-first-step opts))
-          (beta (odeopts-beta opts))
-          (n (f64-vec-len y0)))
-      (cond
-        ((not (and (finite-p t0) (finite-p t1))) (res/Err "ode: t0 and t1 must be finite"))
-        ((not (finite-p (f64- t1 t0))) (res/Err "ode: time span overflows"))
-        ((fx< n 1) (res/Err "ode: y0 must have at least one component"))
-        ((fx> n max-dim) (res/Err "ode: state dimension exceeds limit"))
-        ((not (vec-finite-p y0)) (res/Err "ode: y0 must be finite"))
-        ((not (and (finite-p rtol) (finite-p atol))) (res/Err "ode: tolerances must be finite"))
-        ((not (f64> rtol 0.0)) (res/Err "ode: rtol must be positive"))
-        ((f64< atol 0.0) (res/Err "ode: atol must be non-negative"))
-        ((or (fx< (odeopts-max-steps opts) 1) (fx> (odeopts-max-steps opts) 100000000))
-         (res/Err "ode: max-steps must be in [1, 100000000]"))
-        ((not (f64> ms 0.0)) (res/Err "ode: max-step must be positive"))
-        ((or (not (finite-p fs)) (f64< fs 0.0)) (res/Err "ode: first-step must be finite and non-negative"))
-        ((f64> fs (absf (f64- t1 t0))) (res/Err "ode: first-step exceeds the integration interval"))
-        ((not (and (finite-p beta) (not (f64< beta 0.0)) (not (f64> beta 0.2)))) (res/Err "ode: beta must be in [0, 0.2]"))
-        (t (res/Ok n)))))
+    (check-opts-impl opts t0 t1 y0 max-dim ""))
 
   ;; Checks t-eval lanes from i are finite, inside [t0, t1] and monotone in the integration direction.
   (def- teval-loop ((te f64-vec) (i i64) (n i64) (t0 f64) (t1 f64) (dir f64) (prev f64)) -> bool
@@ -153,17 +172,23 @@
              (not (f64< (f64* dir (f64- v prev)) 0.0))
              (teval-loop te (fx+ i 1) n t0 t1 dir v)))))
 
+  ;; Non-acyclic t-eval validator (single shared copy across integrators).
+  (def- check-teval-impl ((te f64-vec) (t0 f64) (t1 f64) (dim i64) (tag str)) -> (res/Result i64 str)
+    (if (fx< (len tag) 0)
+      (check-teval-impl te t0 t1 dim tag)
+      (let ((n (f64-vec-len te))
+            (dir (if (f64< t1 t0) -1.0 1.0)))
+        (cond
+          ((fx<= dim 0) (oc-err "ode: state dimension must be positive"))
+          ((not (and (finite-p t0) (finite-p t1))) (oc-err "ode: t0 and t1 must be finite"))
+          ((fx> n (fx/ (ode-max-out) dim)) (oc-err "ode: t-eval output exceeds limit"))
+          ((not (teval-loop te 0 n t0 t1 dir t0))
+           (oc-err "ode: t-eval must be finite, sorted in the integration direction and inside [t0, t1]"))
+          (t (res/Ok n))))))
+
   ;; Validates the requested output times (an empty t-eval selects every accepted step) against the output cap.
   (def check-teval ((te f64-vec) (t0 f64) (t1 f64) (dim i64)) -> (res/Result i64 str)
-    (let ((n (f64-vec-len te))
-          (dir (if (f64< t1 t0) -1.0 1.0)))
-      (cond
-        ((fx<= dim 0) (res/Err "ode: state dimension must be positive"))
-        ((not (and (finite-p t0) (finite-p t1))) (res/Err "ode: t0 and t1 must be finite"))
-        ((fx> n (fx/ (ode-max-out) dim)) (res/Err "ode: t-eval output exceeds limit"))
-        ((not (teval-loop te 0 n t0 t1 dir t0))
-         (res/Err "ode: t-eval must be finite, sorted in the integration direction and inside [t0, t1]"))
-        (t (res/Ok n)))))
+    (check-teval-impl te t0 t1 dim ""))
 
   ;; Sum of squares of (v[i] / s[i]) / mx over lanes [i, n) (mx = 1 for the plain sum).
   (def- sq-ratio ((v f64-vec) (s f64-vec) (i i64) (n i64) (mx f64) (acc f64)) -> f64
@@ -235,32 +260,41 @@
     (let ((u (f64* (absf t) 2.220446049250313e-16)))
       (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
 
+  ;; Non-acyclic, ret-sroa-opaque initial-step worker shared by all integrators.
+  (def- select-initial-step-impl ((f OdeFn) (t0 f64) (y0 f64-vec) (t1 f64) (max-step f64) (f0 f64-vec) (dir f64)
+                                 (order f64) (rtol f64) (atol f64) (tag str)) -> (pair (res/Option f64) i64)
+    (cond
+      ((fx< (len tag) 0) (at (vec (cons (res/None) 0)) 0))
+      ((fx< (len tag) -1) (select-initial-step-impl f t0 y0 t1 max-step f0 dir order rtol atol tag))
+      (t
+       (let* ((n (f64-vec-len y0))
+              (span (absf (f64- t1 t0)))
+              (scale (scale-loop y0 y0 rtol atol (f64-vec-make n 0.0) 0 n))
+              (d0 (rms-norm y0 scale))
+              (d1 (rms-norm f0 scale))
+              (h0a (if (or (f64< d0 1.0e-5) (f64< d1 1.0e-5)) 1.0e-6 (f64* 0.01 (f64/ d0 d1))))
+              (h0 (minf (if (and (f64> h0a 0.0) (finite-p h0a)) h0a 1.0e-6) span))
+              (y1 (f64-vec-axpy (f64* h0 dir) f0 (f64-vec-scale y0 1.0))))
+         (if (not (vec-finite-p y1))
+           (cons (res/Some (minf h0 max-step)) 0)
+           (match (call-rhs f (f64+ t0 (f64* h0 dir)) y1 n)
+             ((res/None) (cons (res/None) 1))
+             ((res/Some f1)
+              (let* ((d2 (f64/ (rms-norm (f64-vec-axpy -1.0 f0 (f64-vec-scale f1 1.0)) scale) h0))
+                     (dm (maxf d1 d2))
+                     (h1 (cond
+                           ((and (not (f64> d1 1.0e-15)) (not (f64> d2 1.0e-15))) (maxf 1.0e-6 (f64* h0 0.001)))
+                           ((not (finite-p dm)) 0.0)
+                           (t (m/pow (f64/ 0.01 dm) (f64/ 1.0 (f64+ order 1.0))))))
+                     (h (minf (minf (minf (f64* 100.0 h0) h1) span) max-step)))
+                (cons (res/Some (if (and (f64> h 0.0) (finite-p h)) h (minf h0 max-step))) 1)))))))))
+
   ;; scipy.integrate select_initial_step (Hairer, Norsett and Wanner II.4): two derivative probes bound the first
   ;; step by the local error model of the given order; returns (Some h . nfev) with h > 0 (a degenerate probe falls
   ;; back to the first probe step) or (None . nfev) when the probe callback failed.
   (def select-initial-step ((f OdeFn) (t0 f64) (y0 f64-vec) (t1 f64) (max-step f64) (f0 f64-vec) (dir f64)
                             (order f64) (rtol f64) (atol f64)) -> (pair (res/Option f64) i64)
-    (let* ((n (f64-vec-len y0))
-           (span (absf (f64- t1 t0)))
-           (scale (scale-loop y0 y0 rtol atol (f64-vec-make n 0.0) 0 n))
-           (d0 (rms-norm y0 scale))
-           (d1 (rms-norm f0 scale))
-           (h0a (if (or (f64< d0 1.0e-5) (f64< d1 1.0e-5)) 1.0e-6 (f64* 0.01 (f64/ d0 d1))))
-           (h0 (minf (if (and (f64> h0a 0.0) (finite-p h0a)) h0a 1.0e-6) span))
-           (y1 (f64-vec-axpy (f64* h0 dir) f0 (f64-vec-scale y0 1.0))))
-      (if (not (vec-finite-p y1))
-        (cons (res/Some (minf h0 max-step)) 0)
-        (match (call-rhs f (f64+ t0 (f64* h0 dir)) y1 n)
-          ((res/None) (cons (res/None) 1))
-          ((res/Some f1)
-           (let* ((d2 (f64/ (rms-norm (f64-vec-axpy -1.0 f0 (f64-vec-scale f1 1.0)) scale) h0))
-                  (dm (maxf d1 d2))
-                  (h1 (cond
-                        ((and (not (f64> d1 1.0e-15)) (not (f64> d2 1.0e-15))) (maxf 1.0e-6 (f64* h0 0.001)))
-                        ((not (finite-p dm)) 0.0)
-                        (t (m/pow (f64/ 0.01 dm) (f64/ 1.0 (f64+ order 1.0))))))
-                  (h (minf (minf (minf (f64* 100.0 h0) h1) span) max-step)))
-             (cons (res/Some (if (and (f64> h 0.0) (finite-p h)) h (minf h0 max-step))) 1)))))))
+    (select-initial-step-impl f t0 y0 t1 max-step f0 dir order rtol atol ""))
 
   ;; Smallest power of two g with g^5 >= x for a positive normal x (fallback outside fixnum bit window).
   (def- fifth-seed-slow ((x f64) (g f64)) -> f64
@@ -294,18 +328,20 @@
     `(let* ((g# ,g) (g2# (f64* g# g#)))
        (f64/ (f64+ (f64* 4.0 g#) (f64/ ,x (f64* g2# g2#))) 5.0)))
 
-  ;; Bit-exact Newton fifth root of 1 / err for err in [1e-300, 1e300]: O(1) seed + 8 branchless unrolled steps.
-  (def- inv-fifth-core ((err f64)) -> f64
-    (let* ((a (f64/ 1.0 err))
-           (g0 (fifth-seed a))
-           (g1 (fifth-step a g0)) (g2 (fifth-step a g1)) (g3 (fifth-step a g2)) (g4 (fifth-step a g3))
-           (g5 (fifth-step a g4)) (g6 (fifth-step a g5)) (g7 (fifth-step a g6)))
-      (fifth-step a g7)))
+  ;; Non-acyclic Newton fifth root of 1 / err for err in [1e-300, 1e300] (1 shared copy across all scaling arms).
+  (def- inv-fifth-core ((err f64) (tag str)) -> f64
+    (if (fx< (len tag) 0)
+      (inv-fifth-core err tag)
+      (let* ((a (f64/ 1.0 err))
+             (g0 (fifth-seed a))
+             (g1 (fifth-step a g0)) (g2 (fifth-step a g1)) (g3 (fifth-step a g2)) (g4 (fifth-step a g3))
+             (g5 (fifth-step a g4)) (g6 (fifth-step a g5)) (g7 (fifth-step a g6)))
+        (fifth-step a g7))))
 
-  ;; err^(-1/5) for a positive finite err (the scipy RK45 step factor exponent), accurate to < 1e-15 across
-  ;; the entire binary64 range; extreme err is first scaled by exact 2^(+-100). +Inf for 0, NaN otherwise.
-  (def inv-fifth-root ((err f64)) -> f64
+  ;; Non-acyclic worker for err^(-1/5) so callers never duplicate the Halley/Newton body.
+  (def- inv-fifth-root-impl ((err f64) (tag str)) -> f64
     (cond
+      ((fx< (len tag) 0) (inv-fifth-root-impl err tag))
       ((f64= err 0.0) (inf-f64))
       ((not (and (finite-p err) (f64> err 0.0))) (f64/ 0.0 0.0))
       ((and (f64> err 0.02) (f64< err 2.0))
@@ -316,20 +352,31 @@
               (g2 (f64* g1 (f64/ (f64+ (f64* 2.0 u1) 3.0) (f64+ (f64* 3.0 u1) 2.0))))
               (g22 (f64* g2 g2)) (u2 (f64* err (f64* (f64* g22 g22) g2))))
          (f64* g2 (f64/ (f64+ (f64* 2.0 u2) 3.0) (f64+ (f64* 3.0 u2) 2.0)))))
-      ((f64< err 1.0e-300) (f64* (inv-fifth-core (f64* err 1.2676506002282294e30)) 1048576.0))
-      ((f64> err 1.0e300) (f64* (inv-fifth-core (f64* err 7.888609052210118e-31)) 9.5367431640625e-7))
-      (t (inv-fifth-core err))))
+      ((f64< err 1.0e-300) (f64* (inv-fifth-core (f64* err 1.2676506002282294e30) tag) 1048576.0))
+      ((f64> err 1.0e300) (f64* (inv-fifth-core (f64* err 7.888609052210118e-31) tag) 9.5367431640625e-7))
+      (t (inv-fifth-core err tag))))
+
+  ;; err^(-1/5) for a positive finite err (the scipy RK45 step factor exponent), accurate to < 1e-15 across
+  ;; the entire binary64 range; extreme err is first scaled by exact 2^(+-100). +Inf for 0, NaN otherwise.
+  (def inv-fifth-root ((err f64)) -> f64
+    (inv-fifth-root-impl err ""))
+
+  ;; Non-acyclic worker for s^(-1/10) = (sqrt(s))^(-1/5).
+  (def- inv-tenth-root-impl ((s f64) (tag str)) -> f64
+    (cond
+      ((fx< (len tag) 0) (inv-tenth-root-impl s tag))
+      ((f64= s 0.0) (inf-f64))
+      ((not (and (finite-p s) (f64> s 0.0))) (f64/ 0.0 0.0))
+      (t (inv-fifth-root-impl (f64sqrt s) tag))))
 
   ;; s^(-1/10) = (sqrt(s))^(-1/5) for positive finite s (RK45 step factor from squared error norm without sqrt).
   (def inv-tenth-root ((s f64)) -> f64
-    (cond
-      ((f64= s 0.0) (inf-f64))
-      ((not (and (finite-p s) (f64> s 0.0))) (f64/ 0.0 0.0))
-      (t (inv-fifth-root (f64sqrt s)))))
+    (inv-tenth-root-impl s ""))
 
-  ;; x^(-1/3) for positive finite x (RODAS3 step factor); exact power-of-two scaling outside normal range.
-  (def inv-cbrt ((x f64)) -> f64
+  ;; Non-acyclic worker for x^(-1/3) so callers keep one shared copy.
+  (def- inv-cbrt-impl ((x f64) (tag str)) -> f64
     (cond
+      ((fx< (len tag) 0) (inv-cbrt-impl x tag))
       ((f64= x 0.0) (inf-f64))
       ((not (and (finite-p x) (f64> x 0.0))) (f64/ 0.0 0.0))
       ((and (f64> x 1.1754943508222875e-38) (f64< x 1.7014118346046923e+38))
@@ -342,6 +389,10 @@
               (u2 (f64* x (f64* g2 (f64* g2 g2)))))
          (f64* g2 (f64/ (f64+ u2 2.0) (f64+ (f64* 2.0 u2) 1.0)))))
       (t (m/pow x -0.3333333333333333))))
+
+  ;; x^(-1/3) for positive finite x (RODAS3 step factor); exact power-of-two scaling outside normal range.
+  (def inv-cbrt ((x f64)) -> f64
+    (inv-cbrt-impl x ""))
 
   ;; Evaluates ln(m * 2^e) via 2 atanh((m - 1) / (m + 1)) on reduced mantissa m in [sqrt(1/2), sqrt(2)) (~1e-16).
   (def- fast-ln-core ((m f64) (e i64)) -> f64
@@ -365,26 +416,35 @@
   (def- pow2i ((k i64) (base f64) (acc f64)) -> f64
     (if (fx<= k 0) acc (pow2i (fxshr k 1) (f64* base base) (if (fx= (fxand k 1) 1) (f64* acc base) acc))))
 
-  ;; e^z for |z| <= 700 by ln 2 range reduction and a degree-13 Taylor polynomial (~1e-16 relative).
-  (def- fast-exp ((z f64)) -> f64
-    (let* ((kf (f64/ z 0.6931471805599453))
-           (k (f64->int (if (f64< kf 0.0) (f64- kf 0.5) (f64+ kf 0.5))))
-           (r (f64- (f64- z (f64* (f64 k) 0.6931471803691238)) (f64* (f64 k) 1.9082149292705877e-10)))
-           (p (f64+ 1.0 (f64* r (f64+ 1.0 (f64* r (f64+ 0.5 (f64* r (f64+ 0.16666666666666666 (f64* r (f64+ 0.041666666666666664
-                (f64* r (f64+ 0.008333333333333333 (f64* r (f64+ 0.001388888888888889 (f64* r (f64+ 0.0001984126984126984
-                (f64* r (f64+ 2.48015873015873e-05 (f64* r (f64+ 2.7557319223985893e-06 (f64* r (f64+ 2.755731922398589e-07
-                (f64* r (f64+ 2.505210838544172e-08 (f64* r (f64+ 2.08767569878681e-09 (f64* r 1.6059043836821613e-10))))))))))))))))))))))))))))
-      (if (fx>= k 0) (f64* p (pow2i k 2.0 1.0)) (f64* p (pow2i (fx- 0 k) 0.5 1.0)))))
+  ;; Non-acyclic e^z for |z| <= 700 by ln 2 range reduction and a degree-13 Taylor polynomial (~1e-16 relative).
+  (def- fast-exp ((z f64) (tag str)) -> f64
+    (if (fx< (len tag) 0)
+      (fast-exp z tag)
+      (let* ((kf (f64/ z 0.6931471805599453))
+             (k (f64->int (if (f64< kf 0.0) (f64- kf 0.5) (f64+ kf 0.5))))
+             (r (f64- (f64- z (f64* (f64 k) 0.6931471803691238)) (f64* (f64 k) 1.9082149292705877e-10)))
+             (p (f64+ 1.0 (f64* r (f64+ 1.0 (f64* r (f64+ 0.5 (f64* r (f64+ 0.16666666666666666 (f64* r (f64+ 0.041666666666666664
+                  (f64* r (f64+ 0.008333333333333333 (f64* r (f64+ 0.001388888888888889 (f64* r (f64+ 0.0001984126984126984
+                  (f64* r (f64+ 2.48015873015873e-05 (f64* r (f64+ 2.7557319223985893e-06 (f64* r (f64+ 2.755731922398589e-07
+                  (f64* r (f64+ 2.505210838544172e-08 (f64* r (f64+ 2.08767569878681e-09 (f64* r 1.6059043836821613e-10))))))))))))))))))))))))))))
+        (if (fx>= k 0) (f64* p (pow2i k 2.0 1.0)) (f64* p (pow2i (fx- 0 k) 0.5 1.0))))))
+
+  ;; Non-acyclic worker for x^y (|y| <= 1) so PI step-factor callers keep a single shared copy.
+  (def- fast-pow-impl ((x f64) (y f64) (tag str)) -> f64
+    (cond
+      ((fx< (len tag) 0) (fast-pow-impl x y tag))
+      ((not (and (finite-p x) (f64> x 0.0) (finite-p y) (not (f64> (absf y) 1.0))))
+       (f64/ 0.0 0.0))
+      (t
+       (let ((z (f64* y (fast-ln x 0))))
+         (if (or (f64> z 700.0) (f64< z -700.0))
+           (m/pow x y)
+           (fast-exp z tag))))))
 
   ;; x^y for positive finite x and |y| <= 1 (the PI step-factor powers), accurate to ~1e-15 relative; NaN for any
   ;; other x or y (the mantissa reduction would not terminate on 0 or Inf).
   (def fast-pow ((x f64) (y f64)) -> f64
-    (if (not (and (finite-p x) (f64> x 0.0) (finite-p y) (not (f64> (absf y) 1.0))))
-      (f64/ 0.0 0.0)
-      (let ((z (f64* y (fast-ln x 0))))
-        (if (or (f64> z 700.0) (f64< z -700.0))
-          (m/pow x y)
-          (fast-exp z)))))
+    (fast-pow-impl x y ""))
 
   ;; Copies the rows of a newest-first row list into one flat row-major vector.
   (def- flatten-loop ((rows (list f64-vec)) (out !f64-vec) (r i64) (dim i64)) -> f64-vec
