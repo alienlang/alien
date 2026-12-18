@@ -160,15 +160,22 @@
   (def default-socket-budget () -> SocketBudget
     (make-socketbudget 2048 1024))
 
+  ;; Shared non-acyclic, ret-sroa-opaque error Result constructor for web.types (keeps 1 copy, 0 __ipa_ret clones).
+  (def- (wt-err a) ((msg str)) -> (res/Result a str)
+    (cond
+      ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
+      ((fx< (len msg) -1) (wt-err msg))
+      (t (res/Err msg))))
+
   ;; Validate that a SocketBudget leaves >= 256 headroom below ACR's 4,096-slot socket table without addition overflow.
   (def validate-socket-budget ((b SocketBudget)) -> (res/Result SocketBudget str)
     (let ((w (socketbudget-web-max-fds b))
           (r (socketbudget-reserved-fds b)))
       (cond
         ((or (fx<= w 0) (fx< r 0) (fx> w 3840) (fx> r 3840))
-         (res/Err "socket-budget: web_max_fds or reserved_fds out of bounds"))
+         (wt-err "socket-budget: web_max_fds or reserved_fds out of bounds"))
         ((fx> w (fx- 3840 r))
-         (res/Err "socket-budget: web_max_fds + reserved_fds exceeds 3840 ceiling"))
+         (wt-err "socket-budget: web_max_fds + reserved_fds exceeds 3840 ceiling"))
         (t (res/Ok b)))))
 
   ;; Hard admission constants matching docs/ALIEN-WEB-DESIGN.md Section 4.
@@ -331,40 +338,23 @@
     (let* ((n (len ct))
            (semi (bytes-find-byte ct 0 59))
            (end (if (fx< semi 0) n semi)))
-      (trim-ascii-ws (ascii-lower (sub ct 0 end)))))
+      (trim-ows (ascii-lower (sub ct 0 end)))))
 
-  ;; Trim leading and trailing ASCII space/tab bytes.
-  (def- trim-left ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
-      (trim-left s (fx+ i 1) n)
-      i))
-
-  ;; Find one past the last non-space/tab byte in s.
-  (def- trim-right ((s str) (j i64)) -> i64
-    (if (and (fx> j 0) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9)))
-      (trim-right s (fx- j 1))
-      j))
-
-  ;; Return s without leading or trailing ASCII OWS.
-  (def- trim-ascii-ws ((s str)) -> str
-    (let* ((n (len s))
-           (a (trim-left s 0 n))
-           (b (trim-right s n)))
-      (if (fx>= a b) "" (sub s a b))))
-
-  ;; True iff Content-Type carries an active HTML, XHTML, SVG, XML, XSL, or multipart-mixed MIME type.
+  ;; True iff Content-Type carries an active HTML, XHTML, SVG, XML, XSL, or multipart-mixed MIME type (non-acyclic).
   (def forbidden-html-mime-p ((ct str)) -> bool
-    (let* ((m (mime-essence ct))
-           (n (len m)))
-      (or (equal m "text/html")
-          (equal m "application/xhtml+xml")
-          (equal m "image/svg+xml")
-          (equal m "application/xml")
-          (equal m "text/xml")
-          (equal m "text/xsl")
-          (equal m "application/xslt+xml")
-          (equal m "multipart/x-mixed-replace")
-          (and (fx>= n 4) (string-eq-at m (fx- n 4) "+xml")))))
+    (if (fx< (len ct) 0)
+      (forbidden-html-mime-p ct)
+      (let* ((m (mime-essence ct))
+             (n (len m)))
+        (or (equal m "text/html")
+            (equal m "application/xhtml+xml")
+            (equal m "image/svg+xml")
+            (equal m "application/xml")
+            (equal m "text/xml")
+            (equal m "text/xsl")
+            (equal m "application/xslt+xml")
+            (equal m "multipart/x-mixed-replace")
+            (and (fx>= n 4) (string-eq-at m (fx- n 4) "+xml"))))))
 
   ;; Trim leading and trailing ASCII OWS (SP 32 / HTAB 9) from s.
   (def- trim-ows-l ((s str) (i i64) (n i64)) -> i64
@@ -387,15 +377,17 @@
           ((and (fx= b 46) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46)) nil)
           (t (safe-asset-path-loop s (fx+ i 1) n))))))
 
-  ;; Verify a Content-Type header carries a syntactically valid non-empty type/subtype media type.
+  ;; Verify a Content-Type header carries a syntactically valid non-empty type/subtype media type (non-acyclic).
   (def valid-media-type-p ((v str)) -> bool
-    (let* ((semi (bytes-find-byte v 0 59))
-           (base (trim-ows (if (fx< semi 0) v (sub v 0 semi))))
-           (sl (bytes-find-byte base 0 47)))
-      (and (fx> sl 0)
-           (fx< (fx+ sl 1) (len base))
-           (valid-header-name-p (sub base 0 sl))
-           (valid-header-name-p (sub base (fx+ sl 1) (len base))))))
+    (if (fx< (len v) 0)
+      (valid-media-type-p v)
+      (let* ((semi (bytes-find-byte v 0 59))
+             (base (trim-ows (if (fx< semi 0) v (sub v 0 semi))))
+             (sl (bytes-find-byte base 0 47)))
+        (and (fx> sl 0)
+             (fx< (fx+ sl 1) (len base))
+             (valid-header-name-p (sub base 0 sl))
+             (valid-header-name-p (sub base (fx+ sl 1) (len base)))))))
 
   ;; Construct a VerifiedAsset only from a validated root prefix, canonical relative URI, and valid MIME.
   ;; make-verifiedasset is intentionally unexported to block arbitrary filesystem path fabrication.
@@ -403,15 +395,15 @@
     -> (res/Result VerifiedAsset str)
     (cond
       ((or (fx= (len root-dir) 0) (not (fx= (byte root-dir 0) 47)) (not (safe-asset-path-loop root-dir 0 (len root-dir))))
-       (res/Err "asset: invalid root directory"))
+       (wt-err "asset: invalid root directory"))
       ((or (fx= (len url-path) 0) (not (fx= (byte url-path 0) 47)) (not (safe-asset-path-loop url-path 0 (len url-path))))
-       (res/Err "asset: invalid relative url-path"))
+       (wt-err "asset: invalid relative url-path"))
       ((or (not (valid-header-val-p content-type)) (not (valid-media-type-p content-type)))
-       (res/Err "asset: malformed content-type"))
-      ((or (fx= (len etag) 0) (not (valid-header-val-p etag))) (res/Err "asset: empty or malformed etag header value"))
-      ((fx< size 0) (res/Err "asset: negative size"))
+       (wt-err "asset: malformed content-type"))
+      ((or (fx= (len etag) 0) (not (valid-header-val-p etag))) (wt-err "asset: empty or malformed etag header value"))
+      ((fx< size 0) (wt-err "asset: negative size"))
       ((and (not allow-html) (forbidden-html-mime-p content-type))
-       (res/Err "asset: active HTML/XML/SVG mime requires explicit allow-html=t"))
+       (wt-err "asset: active HTML/XML/SVG mime requires explicit allow-html=t"))
       (t
        (let* ((rlen (len root-dir))
               (rtrim (if (and (fx> rlen 1) (fx= (byte root-dir (fx- rlen 1)) 47))
@@ -425,8 +417,8 @@
     -> (res/Result bool str)
     (if (null hs)
       (cond
-        ((fx> ct-cnt 1) (res/Err "duplicate Content-Type header"))
-        ((and need-ct (fx= ct-cnt 0)) (res/Err "non-empty RespBytes requires explicit Content-Type header"))
+        ((fx> ct-cnt 1) (wt-err "duplicate Content-Type header"))
+        ((and need-ct (fx= ct-cnt 0)) (wt-err "non-empty RespBytes requires explicit Content-Type header"))
         (t (res/Ok t)))
       (let* ((kv (car hs))
              (k (car kv))
@@ -436,12 +428,12 @@
           ((early-hint-field-p k)
            (if (and (fx< eh-cnt (EARLY-HINTS-MAX)) (early-hint-value-ok-p v))
              (validate-hdrs-loop (cdr hs) allow-html need-ct ct-cnt (fx+ eh-cnt 1))
-             (res/Err "invalid or excessive 103 Early Hints Link value")))
-          ((not (valid-header-name-p k)) (res/Err (cat "invalid response header name: " k)))
-          ((not (valid-header-val-p v)) (res/Err (cat "invalid response header value for: " k)))
-          ((and is-ct (not (valid-media-type-p v))) (res/Err (cat "malformed Content-Type value: " v)))
+             (wt-err "invalid or excessive 103 Early Hints Link value")))
+          ((not (valid-header-name-p k)) (wt-err (cat "invalid response header name: " k)))
+          ((not (valid-header-val-p v)) (wt-err (cat "invalid response header value for: " k)))
+          ((and is-ct (not (valid-media-type-p v))) (wt-err (cat "malformed Content-Type value: " v)))
           ((and is-ct (not allow-html) (forbidden-html-mime-p v))
-           (res/Err "active HTML/XML/SVG Content-Type requires RespHtml or explicit resp-raw-html-unsafe"))
+           (wt-err "active HTML/XML/SVG Content-Type requires RespHtml or explicit resp-raw-html-unsafe"))
           (t (validate-hdrs-loop (cdr hs) allow-html need-ct (if is-ct (fx+ ct-cnt 1) ct-cnt) eh-cnt))))))
 
   ;; True iff status is a final (non-1xx) RFC 9110 status code a handler may emit (200..599); 1xx/out-of-range
@@ -452,7 +444,7 @@
   ;; Validate response status/headers and enforce the end-to-end safe HTML sink policy across all RespBody variants.
   (def validate-resp-headers ((resp WebResp)) -> (res/Result bool str)
     (if (not (resp-status-final-p (webresp-status resp)))
-      (res/Err (cat "invalid final response status: " (str (webresp-status resp))))
+      (wt-err (cat "invalid final response status: " (str (webresp-status resp))))
       (validate-resp-headers-body resp)))
 
   ;; Header/sink validation for validate-resp-headers once the status is known to be a final 200..599 code.
@@ -747,20 +739,20 @@
   (def early-hint-link ((v str)) -> (res/Result EarlyHint str)
     (if (early-hint-value-ok-p v)
       (res/Ok (make-earlyhint v))
-      (res/Err "early hint: Link value must be <uri>[; params], visible ASCII, no trailing space, at most 2048 bytes")))
+      (wt-err "early hint: Link value must be <uri>[; params], visible ASCII, no trailing space, at most 2048 bytes")))
 
   ;; Validate an ordered Link value list (at most EARLY-HINTS-MAX entries) into EarlyHints.
   (def- hints-loop ((vs (list str)) (acc (list EarlyHint))) -> (res/Result (list EarlyHint) str)
     (if (null vs)
       (res/Ok (reverse acc))
       (match (early-hint-link (car vs))
-        ((res/Err e) (res/Err e))
+        ((res/Err e) (wt-err e))
         ((res/Ok h) (hints-loop (cdr vs) (cons h acc))))))
 
   ;; Validate a whole early-hint list, rejecting more than EARLY-HINTS-MAX values fail-closed.
   (def early-hints-validate ((vs (list str))) -> (res/Result (list EarlyHint) str)
     (if (fx> (len vs) (EARLY-HINTS-MAX))
-      (res/Err "early hints: more than 16 Link values")
+      (wt-err "early hints: more than 16 Link values")
       (hints-loop vs nil)))
 
   ;; True iff a final status may be preceded by 103 Early Hints (2xx and 3xx except 304; never 4xx or 5xx).
@@ -832,14 +824,18 @@
           ((ipv6-hex-p b) (ipv6-lit-scan s start (fx+ i 1) hi (fx+ sz 1) n has-gap))
           (t nil)))))
 
-  ;; True iff s[lo..hi) is a strictly valid unbracketed RFC 3986 IPv6 address literal (no zone IDs, <= 8 groups).
-  (def valid-ipv6-lit-p ((s str) (lo i64) (hi i64)) -> bool
+  ;; Private worker for valid-ipv6-lit-p so multi-i64 public API does not clone into __fx at -O2.
+  (def- valid-ipv6-lit-p-impl ((s str) (lo i64) (hi i64)) -> bool
     (let ((n (fx- hi lo)))
       (and (fx>= lo 0) (fx<= hi (len s)) (fx>= n 2) (fx<= n 45)
            (if (fx= (byte s lo) 58)
              (and (fx= (byte s (fx+ lo 1)) 58)
                   (or (fx= n 2) (ipv6-lit-scan s (fx+ lo 2) (fx+ lo 2) hi 0 0 t)))
              (ipv6-lit-scan s lo lo hi 0 0 nil)))))
+
+  ;; True iff s[lo..hi) is a strictly valid unbracketed RFC 3986 IPv6 address literal (no zone IDs, <= 8 groups).
+  (def valid-ipv6-lit-p ((s str) (lo i64) (hi i64)) -> bool
+    (valid-ipv6-lit-p-impl s (fx+ lo 0) (fx+ hi 0)))
 
   ;; Opt a response into RFC 8297 103 Early Hints: H1 (HTTP/1.1 only) and H2 send the hints before the final
   ;; response; HTTP/1.0, 304, 4xx and 5xx never get them, and H3 drops them.

@@ -73,12 +73,13 @@
           t
           (url-bad-byte-loop s (fx+ i 1) n)))))
 
+  ;; Private worker for html-url-has-bad-byte-p (avoids __fx cloning of public multi-i64 API at -O2).
+  (def- html-url-has-bad-byte-p-impl ((s str) (i i64) (n i64)) -> bool
+    (cond ((or (fx< i 0) (fx> n (len s))) t) ((fx>= i n) nil) (t (url-bad-byte-loop s i n))))
+
   ;; True iff s[i..n) contains any C0 control (<= 31), DEL (127), or backslash (92), failing closed on invalid bounds.
   (def html-url-has-bad-byte-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((or (fx< i 0) (fx> n (len s))) t)
-      ((fx>= i n) nil)
-      (t (url-bad-byte-loop s i n))))
+    (html-url-has-bad-byte-p-impl s (fx+ i 0) (fx+ n 0)))
 
   ;; True iff u is a single-slash local relative path (starts with '/' and second byte is neither '/' nor '\').
   (def html-local-single-slash-p ((u str)) -> bool
@@ -611,13 +612,17 @@
                (strbuf-push-str! (if (fx< run-start i) (strbuf-push-slice! sb s run-start i) sb) esc))))
           (t (push-json-script-go s (fx+ i 1) n run-start sb))))))
 
-  ;; Escape <, >, &, U+2028, and U+2029 across s[i..n) into !strbuf, clamping out-of-range caller bounds safely.
-  (def push-json-script-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+  ;; Private worker for push-json-script-loop (avoids __fx cloning of public multi-i64 API at -O2).
+  (def- push-json-script-loop-impl ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
     (let* ((slen (len s))
            (hi (cond ((fx< n 0) 0) ((fx> n slen) slen) (t n)))
            (lo (cond ((fx< i 0) 0) ((fx> i hi) hi) (t i)))
            (rs (cond ((fx< run-start 0) 0) ((fx> run-start lo) lo) (t run-start))))
       (push-json-script-go s lo hi rs sb)))
+
+  ;; Escape <, >, &, U+2028, and U+2029 across s[i..n) into !strbuf, clamping out-of-range caller bounds safely.
+  (def push-json-script-loop ((s str) (i i64) (n i64) (run-start i64) (sb !strbuf)) -> !strbuf
+    (push-json-script-loop-impl s (fx+ i 0) (fx+ n 0) (fx+ run-start 0) sb))
 
   ;; True iff prefix pfx is a safe URL prefix to which appending decimal digits [-0-9]+ yields a valid safe URL.
   (def safe-url-int-prefix-p ((pfx str)) -> bool

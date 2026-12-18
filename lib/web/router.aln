@@ -84,9 +84,24 @@
     (get-fast (? (vec (? FastRootRoute))))
     (empty-params (vec (pair str str))))
 
+  ;; Shared non-acyclic, ret-sroa-opaque route conflict error builder (1 copy, 0 __ipa_ret clones at -O2/-Os).
+  (def- (route-err a) ((msg str)) -> (res/Result a wt/WebErr)
+    (cond
+      ((fx< (len msg) 0) (at (vec (res/Err (wt/WebErrRouteConflict msg))) 0))
+      ((fx< (len msg) -1) (route-err msg))
+      (t (res/Err (wt/WebErrRouteConflict msg)))))
+
+  ;; Shared non-acyclic 10-field TrieNode constructor for cold startup route building.
+  (def- mk-trienode ((hid (? i64)) (st (map str TrieNode)) (sl (list (pair str TrieNode)))
+                     (sb0 (? (vec (? (pair str TrieNode))))) (sk (list str))
+                     (pnm str) (pk ParamKind) (pc (? TrieNode)) (wnm str) (wid (? i64))) -> TrieNode
+    (if (fx< (len pnm) 0)
+      (mk-trienode hid st sl sb0 sk pnm pk pc wnm wid)
+      (make-trienode hid st sl sb0 sk pnm pk pc wnm wid)))
+
   ;; Empty leaf TrieNode.
   (def- empty-node () -> TrieNode
-    (make-trienode nil (map) nil nil nil "" (ParamStr) nil "" nil))
+    (mk-trienode nil (map) nil nil nil "" (ParamStr) nil "" nil))
 
   ;; True iff s consists purely of [A-Za-z0-9_-] and is non-empty.
   (def- ident-ok-loop ((s str) (i i64) (n i64)) -> bool
@@ -108,15 +123,15 @@
         (let ((nm (sub seg 1 n)))
           (if (and (fx> (len nm) 0) (ident-ok-loop nm 0 (len nm)))
             (res/Ok (SegParam nm (ParamStr)))
-            (res/Err (wt/WebErrRouteConflict (cat "invalid param name: " seg)))))
+            (route-err (cat "invalid param name: " seg))))
         (let ((nm (sub seg 1 lt))
               (ty (sub seg (fx+ lt 1) (fx- n 1))))
           (cond
             ((or (fx<= (len nm) 0) (not (ident-ok-loop nm 0 (len nm))) (not (fx= (byte seg (fx- n 1)) 62)))
-             (res/Err (wt/WebErrRouteConflict (cat "malformed typed param: " seg))))
+             (route-err (cat "malformed typed param: " seg)))
             ((equal ty "i64") (res/Ok (SegParam nm (ParamI64))))
             ((equal ty "str") (res/Ok (SegParam nm (ParamStr))))
-            (t (res/Err (wt/WebErrRouteConflict (cat "unsupported param type: " ty)))))))))
+            (t (route-err (cat "unsupported param type: " ty))))))))
 
   ;; Split a route pattern starting with '/' into validated PatSegs.
   (def- parse-pattern-loop ((pat str) (pos i64) (n i64) (acc (list PatSeg))) -> (res/Result (list PatSeg) wt/WebErr)
@@ -131,9 +146,9 @@
           ((fx= (byte seg 0) 42)
            (let ((nm (sub seg 1 (len seg))))
              (cond
-               ((fx< next n) (res/Err (wt/WebErrRouteConflict "wildcard segment must be terminal")))
+               ((fx< next n) (route-err "wildcard segment must be terminal"))
                ((or (fx= (len nm) 0) (not (ident-ok-loop nm 0 (len nm))))
-                (res/Err (wt/WebErrRouteConflict (cat "invalid wildcard name: " seg))))
+                (route-err (cat "invalid wildcard name: " seg)))
                (t (res/Ok (reverse (cons (SegWild nm) acc)))))))
           ((fx= (byte seg 0) 58)
            (match (parse-param-seg seg)
@@ -145,7 +160,7 @@
   (def- parse-pattern ((pat str)) -> (res/Result (list PatSeg) wt/WebErr)
     (cond
       ((or (fx= (len pat) 0) (not (fx= (byte pat 0) 47)))
-       (res/Err (wt/WebErrRouteConflict (cat "route pattern must start with '/': " pat))))
+       (route-err (cat "route pattern must start with '/': " pat)))
       ((equal pat "/") (res/Ok nil))
       (t (parse-pattern-loop pat 1 (len pat) nil))))
 
@@ -198,12 +213,12 @@
                 (ks0 (trienode-static-keys node))
                 (ks1 (if (has st0 lit) ks0 (cons lit ks0)))
                 (st1 (put st0 lit child))
-                (up (make-trienode (trienode-handler-id node) st1 nil nil ks1
+                (up (mk-trienode (trienode-handler-id node) st1 nil nil ks1
                       (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                       (trienode-wild-name node) (trienode-wild-id node))))
            (trie-insert-up up (cdr frames))))
         ((InsParam node nm pk)
-         (let ((up (make-trienode (trienode-handler-id node) (trienode-statics node)
+         (let ((up (mk-trienode (trienode-handler-id node) (trienode-statics node)
                      nil nil (trienode-static-keys node)
                      nm pk child (trienode-wild-name node) (trienode-wild-id node))))
            (trie-insert-up up (cdr frames)))))))
@@ -213,9 +228,9 @@
       -> (res/Result TrieNode wt/WebErr)
     (if (null segs)
       (if (not (null (trienode-handler-id node)))
-        (res/Err (wt/WebErrRouteConflict "duplicate route registered"))
+        (route-err "duplicate route registered")
         (res/Ok (trie-insert-up
-                  (make-trienode rid (trienode-statics node) nil nil (trienode-static-keys node)
+                  (mk-trienode rid (trienode-statics node) nil nil (trienode-static-keys node)
                     (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                     (trienode-wild-name node) (trienode-wild-id node))
                   frames)))
@@ -228,13 +243,13 @@
            (if (and (not (null pc))
                     (or (not (equal (trienode-param-name node) nm))
                         (not (param-kind-eq (trienode-param-kind node) pk))))
-             (res/Err (wt/WebErrRouteConflict (cat "ambiguous sibling param: :" nm " vs :" (trienode-param-name node))))
+             (route-err (cat "ambiguous sibling param: :" nm " vs :" (trienode-param-name node)))
              (trie-insert-down (if (null pc) (empty-node) pc) (cdr segs) rid (cons (InsParam node nm pk) frames)))))
         ((SegWild nm)
          (if (not (null (trienode-wild-id node)))
-           (res/Err (wt/WebErrRouteConflict (cat "duplicate wildcard route: *" nm)))
+           (route-err (cat "duplicate wildcard route: *" nm))
            (res/Ok (trie-insert-up
-                     (make-trienode (trienode-handler-id node) (trienode-statics node)
+                     (mk-trienode (trienode-handler-id node) (trienode-statics node)
                        nil nil (trienode-static-keys node)
                        (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                        nm rid)
@@ -248,12 +263,14 @@
               (done-list (list (pair str TrieNode)))
               (done-map (map str TrieNode))))
 
-  ;; Finalize one TrieNode after all its children are frozen, building static-list and static-b0 once.
+  ;; Finalize one TrieNode after all its children are frozen, building static-list and static-b0 once (non-acyclic).
   (def- freeze-node-finish ((node TrieNode) (pchild (? TrieNode))
                             (sl (list (pair str TrieNode))) (st (map str TrieNode))) -> TrieNode
-    (make-trienode (trienode-handler-id node) st sl (build-static-b0 sl) nil
-      (trienode-param-name node) (trienode-param-kind node) pchild
-      (trienode-wild-name node) (trienode-wild-id node)))
+    (if (fx< (len (trienode-param-name node)) 0)
+      (freeze-node-finish node pchild sl st)
+      (mk-trienode (trienode-handler-id node) st sl (build-static-b0 sl) nil
+        (trienode-param-name node) (trienode-param-kind node) pchild
+        (trienode-wild-name node) (trienode-wild-id node))))
 
   ;; Direct self-tail-recursive post-order freeze pass computing static-list and static-b0 once per node in O(1) stack.
   (def- freeze-step ((entering bool) (cur TrieNode) (frames (list FreezeFrame))) -> TrieNode
@@ -312,8 +329,8 @@
           (pat (routespec-pattern sp))
           (rid (routespec-id sp)))
       (cond
-        ((equal m "TRACE") (res/Err (wt/WebErrRouteConflict "TRACE routes are forbidden (405 by policy)")))
-        ((not (wt/valid-header-name-p m)) (res/Err (wt/WebErrRouteConflict (cat "invalid HTTP method: " m))))
+        ((equal m "TRACE") (route-err "TRACE routes are forbidden (405 by policy)"))
+        ((not (wt/valid-header-name-p m)) (route-err (cat "invalid HTTP method: " m)))
         (t
          (match (parse-pattern pat)
            ((res/Err e) (res/Err e))
@@ -325,7 +342,7 @@
               (if (all-literal-p segs)
                 (let ((mp (get-or ex0 m (map))))
                   (if (has mp pat)
-                    (res/Err (wt/WebErrRouteConflict (cat "duplicate static route: " m " " pat)))
+                    (route-err (cat "duplicate static route: " m " " pat))
                     (res/Ok (make-router (put ex0 m (put mp pat rid)) tr0 ms1 nil nil nil (router-empty-params r)))))
                 (let ((root0 (get-or tr0 m (empty-node))))
                   (match (trie-insert root0 segs rid)
@@ -417,9 +434,8 @@
              (gt (get tries "GET")))
         (res/Ok (make-router (router-exact r) tries (router-methods r)
                   ge gt (build-get-fast gt) (router-empty-params r))))
-      (match (router-add-one r (car specs))
-        ((res/Err e) (res/Err e))
-        ((res/Ok r1) (router-build-loop (cdr specs) r1)))))
+      (let ((res1 (router-add-one r (car specs))))
+        (if (res/err-p res1) res1 (router-build-loop (cdr specs) (res/ok-val res1))))))
 
   ;; Compile a list of RouteSpecs into an immutable two-tier Router, failing closed on conflicts.
   (def router-build ((specs (list RouteSpec))) -> (res/Result Router wt/WebErr)
@@ -702,17 +718,10 @@
     (let ((n (len path)))
       (if (or (fx= n 0) (not (fx= (byte path 0) 47)))
         (RouteNotFound)
-        (let ((ge (router-get-exact r)))
-          (if (not (null ge))
-            (let ((ex-id (get ge path)))
-              (if (and (not (null ex-id)) (canonical-req-path-p path))
-                (RouteHit (make-routematch ex-id (router-empty-params r)))
-                (let ((gf (router-get-fast r)))
-                  (if (and (not (null gf)) (fx> n 1) (fx< (byte path 1) 128))
-                    (let* ((fc (at gf (byte path 1)))
-                           (hit (if (null fc) nil (match-fast-root fc path n))))
-                      (if (not (null hit)) (RouteHit hit) (match-get-slow r path n)))
-                    (match-get-slow r path n)))))
+        (let* ((ge (router-get-exact r))
+               (ex-id (if (null ge) nil (get ge path))))
+          (if (and (not (null ex-id)) (canonical-req-path-p path))
+            (RouteHit (make-routematch ex-id (router-empty-params r)))
             (let ((gf (router-get-fast r)))
               (if (and (not (null gf)) (fx> n 1) (fx< (byte path 1) 128))
                 (let* ((fc (at gf (byte path 1)))

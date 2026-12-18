@@ -38,11 +38,11 @@
     dw-isum-zero dw-isum-add dw-isum-merge dw-isum-finalize
     dw-dec-valid-p dw-dec-scale-pow10 dw-dec-add dw-dec-sub dw-dec-mul
     dw-f64-nan dw-f64-inf dw-f64-ninf dw-f64-neg-zero
-    dw-f64-nan-p dw-f64-finite-p dw-f64-neg-zero-p dw-f64-canon dw-f64-cmp-total
+    dw-f64-nan-p dw-f64-finite-p dw-f64-neg-zero-p dw-f64-canon dw-f64-cmp-total dw-f64-cmp-ni
     dw-f64-canon-bits dw-f32-canon-bits
     SafeNeumaier make-safeneumaier safeneumaier-sum safeneumaier-comp
     safeneumaier-pos-inf safeneumaier-neg-inf safeneumaier-has-nan safeneumaier-cnt
-    dw-sn-zero dw-sn-add dw-sn-merge dw-sn-finalize dw-sn-avg
+    dw-sn-zero dw-sn-add dw-sn-add-ni dw-sn-merge dw-sn-merge-ni dw-sn-finalize dw-sn-avg
     dw-str-prefix7 dw-str-cmp dw-str-cmp-slice dw-str-starts-with
     dw-u56-from-le8 dw-sbbf-make-table dw-sbbf-table-sha256-hex
     dw-sbbf-hash-i64 dw-sbbf-hash-i32 dw-sbbf-hash-bool dw-sbbf-hash-f64
@@ -430,6 +430,12 @@
            (digest (sha256 payload)))
       (u60-from-le8 digest 0)))
 
+  ;; Shared non-acyclic, ret-sroa-opaque schema validation error Result builder.
+  (def- (sc-err a) ((msg str)) -> (res/Result a DwErr)
+    (cond ((fx< (len msg) 0) (at (vec (res/Err (DwErrInvalidArg msg))) 0))
+          ((fx< (len msg) -1) (sc-err msg))
+          (t (res/Err (DwErrInvalidArg msg)))))
+
   ;; Validate all column definitions (unique non-empty names, valid Dec64 scale 0..9, FixedF32 dim > 0)
   ;; and return the populated O(1) column-name -> index map.
   (def- validate-cols-loop ((cols (pvec DwColDef)) (i i64) (n i64) (seen (!map str i64)))
@@ -441,12 +447,12 @@
              (ty (dwcoldef-type c)))
         (cond
           ((or (fx= (len nm) 0) (fx> (len nm) 128))
-           (res/Err (DwErrInvalidArg "column name length must be in 1..128")))
-          ((has seen nm) (res/Err (DwErrInvalidArg (cat "duplicate column: " nm))))
+           (sc-err "column name length must be in 1..128"))
+          ((has seen nm) (sc-err (cat "duplicate column: " nm)))
           ((match ty ((DwDec64 sc) (or (fx< sc 0) (fx> sc 9))) (_ nil))
-           (res/Err (DwErrInvalidArg (cat "Dec64 scale outside 0..9: " nm))))
+           (sc-err (cat "Dec64 scale outside 0..9: " nm)))
           ((match ty ((DwFixedF32 d) (or (fx<= d 0) (fx> d 16384))) (_ nil))
-           (res/Err (DwErrInvalidArg (cat "DwFixedF32 dim outside 1..16384: " nm))))
+           (sc-err (cat "DwFixedF32 dim outside 1..16384: " nm)))
           (t (validate-cols-loop cols (fx+ i 1) n (put seen nm i)))))))
 
   ;; Validate PK column indices are in [0..ncols), distinct, NotNull, and scalar PK-eligible!
@@ -456,12 +462,12 @@
       (res/Ok t)
       (let ((idx (pvec-ref pks i)))
         (cond
-          ((or (fx< idx 0) (fx>= idx ncols)) (res/Err (DwErrInvalidArg "PK column index out of bounds")))
-          ((has seen idx) (res/Err (DwErrInvalidArg "duplicate PK column index")))
+          ((or (fx< idx 0) (fx>= idx ncols)) (sc-err "PK column index out of bounds"))
+          ((has seen idx) (sc-err "duplicate PK column index"))
           ((dwcoldef-nullable (pvec-ref cols idx))
-           (res/Err (DwErrInvalidArg "PK column must be NotNull")))
+           (sc-err "PK column must be NotNull"))
           ((not (dw-type-sbbf-ok-p (dwcoldef-type (pvec-ref cols idx))))
-           (res/Err (DwErrInvalidArg "composite ML column type forbidden in PK")))
+           (sc-err "composite ML column type forbidden in PK"))
           (t (validate-pks-loop cols pks (fx+ i 1) n ncols (put seen idx t)))))))
 
   ;; Construct and validate a DwSchema with canonical u60 schema_hash and O(1) column-name index.
@@ -469,9 +475,9 @@
     (let ((ncols (pvec-len cols)))
       (cond
         ((or (fx<= (len name) 0) (fx> (len name) 128))
-         (res/Err (DwErrInvalidArg "table schema name length must be in 1..128")))
+         (sc-err "table schema name length must be in 1..128"))
         ((or (fx<= ncols 0) (fx> ncols 1024))
-         (res/Err (DwErrInvalidArg "column count must be in 1..1024")))
+         (sc-err "column count must be in 1..1024"))
         (t
          (match (validate-cols-loop cols 0 ncols (map))
            ((res/Err e) (res/Err e))
@@ -725,6 +731,10 @@
         ((f64> a b) 1)
         (t 0))))
 
+  ;; Non-acyclic wrapper of dw-f64-cmp-total for cold/fallback paths so -O2 keeps 1 shared copy.
+  (def dw-f64-cmp-ni ((a f64) (b f64) (s str)) -> i64
+    (if (fx< (len s) 0) (dw-f64-cmp-ni a b s) (dw-f64-cmp-total a b)))
+
   ;; Canonical 64-bit IEEE bits of f64 as (lo32 . hi32): -0.0 -> +0.0, NaN -> 0x7FF8000000000000.
   (def dw-f64-canon-bits ((x f64)) -> (pair i64 i64)
     (cond
@@ -790,6 +800,10 @@
                         (safeneumaier-pos-inf acc) (safeneumaier-neg-inf acc)
                         (safeneumaier-has-nan acc) nc x)))))
 
+  ;; Non-acyclic wrapper of dw-sn-add for cold/fallback paths so -O2 does not inline SafeNeumaier everywhere.
+  (def dw-sn-add-ni ((acc SafeNeumaier) (x f64) (s str)) -> SafeNeumaier
+    (if (fx< (len s) 0) (dw-sn-add-ni acc x s) (dw-sn-add acc x)))
+
   ;; Deterministic left-to-right SafeNeumaier merge operator (Section 3.2).
   (def dw-sn-merge ((a SafeNeumaier) (b SafeNeumaier)) -> SafeNeumaier
     (let* ((pi (fx+ (safeneumaier-pos-inf a) (safeneumaier-pos-inf b)))
@@ -800,6 +814,10 @@
       (sn-add-finite (safeneumaier-sum m1) (safeneumaier-comp m1)
                      (safeneumaier-pos-inf m1) (safeneumaier-neg-inf m1)
                      (safeneumaier-has-nan m1) cnt (safeneumaier-comp b))))
+
+  ;; Non-acyclic wrapper of dw-sn-merge for per-chunk/stripe merges so -O2 keeps 1 shared copy.
+  (def dw-sn-merge-ni ((a SafeNeumaier) (b SafeNeumaier) (s str)) -> SafeNeumaier
+    (if (fx< (len s) 0) (dw-sn-merge-ni a b s) (dw-sn-merge a b)))
 
   ;; Finalize SafeNeumaier SUM into canonical f64 (or nil if count == 0).
   (def dw-sn-finalize ((acc SafeNeumaier)) -> (? f64)
