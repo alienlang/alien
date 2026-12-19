@@ -2211,57 +2211,68 @@
            (xa-be-x64-lsr-pre-fwd rest iv lim step rm1 gp1 nil tw1)))
         (t (xa-be-x64-lsr-pre-fwd rest iv lim step (map) nil nil -1))))))
 
-;; Count references to `lbl` across `xs`; returns `t` iff `lbl` is referenced ONLY by its own `(5 cc lbl)` backedge
-;; and exactly one guarded external jump `(22 iv lim) (5 "g"|"ge" _) (7 lbl)` with a proven non-wrapping positive-step preheader.
-(def- xa-be-x64-lsr-verify-refs (xs prev2 prev1 rev-pre ref-m lbl iv lim step n-ext n-back) -> bool
-  (if (null xs) (and (fx= n-ext 1) (fx= n-back 1))
-    (let* ((ins (car xs)) (op (car ins)))
+;; Single O(I) pass indexing label refs and guarded `(22 _ _) (5|6 "g"|"ge" _) (7 lbl)` preheaders across `xs`.
+;; Returns `(list bad-m back-m ext-m)` where `ext-m[lbl] = (list prev2 prev1 rev-pre-body)`.
+(def- xa-be-x64-lsr-index-refs (xs prev2 prev1 rev-pre ref-m bad-m back-m ext-m)
+  (if (null xs) (list bad-m back-m ext-m)
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs))
+           (unref0 (and (fx= op 0) (not (has ref-m (nth 1 ins)))))
+           (np2 (if unref0 prev2 prev1))
+           (np1 (if unref0 prev1 ins))
+           (rst (or (and (fx= op 0) (not unref0)) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60)))
+           (nrp (cond (unref0 rev-pre) (rst nil) (t (cons ins rev-pre)))))
       (cond
-        ((or (and (fx= op 8) (equal (nth 1 ins) lbl))
-             (and (or (fx= op 15) (fx= op 16)) (equal (nth 2 ins) lbl))
-             (and (or (fx= op 17) (fx= op 47)) (equal (nth 1 ins) lbl)))
-         nil)
-        ((and (fx= op 7) (equal (nth 1 ins) lbl))
-         (if (and (pairp prev2) (fx= (car prev2) 22) (fx= (nth 1 prev2) iv) (fx= (nth 2 prev2) lim)
-                  (pairp prev1) (or (fx= (car prev1) 5) (fx= (car prev1) 6))
-                  (or (equal (nth 1 prev1) "g") (equal (nth 1 prev1) "ge"))
-                  (pairp rev-pre) (pairp (cdr rev-pre))
-                  (xa-be-x64-lsr-pre-fwd (reverse (cddr rev-pre)) iv lim step (map) nil nil -1))
-           (xa-be-x64-lsr-verify-refs (cdr xs) prev1 ins nil ref-m lbl iv lim step (fx+ n-ext 1) n-back)
-           nil))
-        (t
-         (let* ((is-back (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) lbl)))
-                (unref0 (and (fx= op 0) (not (has ref-m (nth 1 ins)))))
-                (rst (or (and (fx= op 0) (not unref0)) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21) (fx= op 59) (fx= op 60))))
-           (xa-be-x64-lsr-verify-refs (cdr xs) (if unref0 prev2 prev1) (if unref0 prev1 ins)
-             (cond (unref0 rev-pre) (rst nil) (t (cons ins rev-pre)))
-             ref-m lbl iv lim step n-ext (if is-back (fx+ n-back 1) n-back))))))))
+        ((or (fx= op 8) (fx= op 17) (fx= op 47))
+         (xa-be-x64-lsr-index-refs rest np2 np1 nrp ref-m (put bad-m (nth 1 ins) t) back-m ext-m))
+        ((or (fx= op 15) (fx= op 16))
+         (xa-be-x64-lsr-index-refs rest np2 np1 nrp ref-m (put bad-m (nth 2 ins) t) back-m ext-m))
+        ((and (fx= op 9) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+         (xa-be-x64-lsr-index-refs rest np2 np1 nrp ref-m (put bad-m (nth 1 ins) t) back-m ext-m))
+        ((fx= op 7)
+         (let* ((l (nth 1 ins))
+                (ok-g (and (not (has ext-m l)) (pairp prev2) (fx= (car prev2) 22)
+                           (pairp prev1) (or (fx= (car prev1) 5) (fx= (car prev1) 6))
+                           (or (equal (nth 1 prev1) "g") (equal (nth 1 prev1) "ge"))
+                           (pairp rev-pre) (pairp (cdr rev-pre)))))
+           (xa-be-x64-lsr-index-refs rest np2 np1 nil ref-m
+             (if ok-g bad-m (put bad-m l t)) back-m
+             (if ok-g (put ext-m l (list prev2 prev1 (cddr rev-pre))) ext-m))))
+        ((or (fx= op 5) (fx= op 6))
+         (let ((l (nth 2 ins)))
+           (xa-be-x64-lsr-index-refs rest np2 np1 nrp ref-m
+             (if (has back-m l) (put bad-m l t) bad-m) (put back-m l t) ext-m)))
+        (t (xa-be-x64-lsr-index-refs rest np2 np1 nrp ref-m bad-m back-m ext-m))))))
 
-;; Find the first eligible strided byte-store loop in `xs`. Returns `(list lbl base iv lim rw-body)` or nil.
-(def- xa-be-x64-lsr-find (xs full-ir no-ft lt-m ref-m single-ret-p)
+;; Find the first eligible strided byte-store loop in `xs` in O(I) total work. Returns `(list lbl base iv lim rw-body)` or nil.
+(def- xa-be-x64-lsr-find (xs no-ft prev-nr lt-m ridx (ret-m i64))
   (if (null xs) nil
     (let* ((ins (car xs)) (op (car ins))
            (hit (if (and (fx= op 0) no-ft)
                   (let* ((lbl (nth 1 ins))
-                         (m (xa-be-x64-lsr-match-body (cdr xs) lbl -1 -1 -1 0 nil)))
-                    (if (and (not (null m))
-                             (xa-be-x64-lsr-verify-refs full-ir nil nil nil ref-m lbl (nth 1 m) (nth 4 m) (nth 3 m) 0 0)
+                         (m (xa-be-x64-lsr-match-body (cdr xs) lbl -1 -1 -1 0 nil))
+                         (ext-e (if (and (not (null m)) (not (has (nth 0 ridx) lbl)) (has (nth 1 ridx) lbl))
+                                  (get (nth 2 ridx) lbl) nil)))
+                    (if (and (not (null ext-e))
+                             (fx= (nth 1 (nth 0 ext-e)) (nth 1 m))
+                             (fx= (nth 2 (nth 0 ext-e)) (nth 4 m))
+                             (xa-be-x64-lsr-pre-fwd (reverse (nth 2 ext-e)) (nth 1 m) (nth 4 m) (nth 3 m) (map) nil nil -1)
                              (let ((ax (nth 7 m)))
                                (cond
                                  ((null ax) nil)
                                  ((fx= (car (car ax)) 7)
                                   (let ((t1 (get lt-m (nth 1 (car ax))))) (and (not (null t1)) (xa-be-x64-pp-flags-dead-p t1 16))))
                                  (t (xa-be-x64-pp-flags-dead-p ax 16))))
-                             (xa-be-x64-pp-sld-dead-cfg-p (nth 2 m) (nth 7 m) lt-m nil (put (map) lbl t) 128 nil nil
-                               (cond ((eq single-ret-p 'sr1) 61497) (single-ret-p 61501) (t 61759))))
+                             (xa-be-x64-pp-sld-dead-cfg-p (nth 2 m) (nth 7 m) lt-m nil (put (map) lbl t) 128 (map) nil ret-m))
                       (list lbl (nth 0 m) (nth 1 m) (nth 4 m) (nth 6 m)) nil))
                   nil)))
       (if (not (null hit)) hit
-        (xa-be-x64-lsr-find (cdr xs) full-ir
-          (cond ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (fx= op 75)) t)
+        (xa-be-x64-lsr-find (cdr xs)
+          (cond ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) t)
+                ((and (fx= op 75) prev-nr) t)
                 ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)) no-ft)
                 (t nil))
-          lt-m ref-m single-ret-p)))))
+          (and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
+          lt-m ridx ret-m)))))
 
 ;; Apply one pointer-IV loop rewrite `(list lbl base iv lim rw-body)` across `xs` (`skip-p` skips the original body).
 (def- xa-be-x64-lsr-apply (xs lbl base iv lim rw-body skip-p acc)
@@ -2283,7 +2294,12 @@
   (if (not (xa-be-x64-lsr-has-cand-p ir nil nil)) ir
     (let* ((lt-m (xa-be-x64-pp-lbl-tails ir (map)))
            (ref-m (xa-be-x64-collect-ref-lbls ir (map)))
-           (hit (xa-be-x64-lsr-find ir ir nil lt-m ref-m single-ret-p)))
+           (ridx (xa-be-x64-lsr-index-refs ir nil nil nil ref-m (map) (map) (map)))
+           (ret-m (cond ((xa-be-x64-lv-has-lcall-p ir nil nil) 131071)
+                        ((eq single-ret-p 'sr1) 61497)
+                        (single-ret-p 61501)
+                        (t 61759)))
+           (hit (xa-be-x64-lsr-find ir nil nil lt-m ridx ret-m)))
       (if (null hit) ir
         (xa-be-x64-lsr-apply ir (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) (nth 4 hit) nil nil)))))
 
@@ -2363,7 +2379,7 @@
                       (let* ((ins1 (xa-be-x64-sw2-subst-ins ins cs-m))
                              (pi (if (pairp ins1) (xa-be-x64-sw-pure-info ins1 t) nil)))
                         (if (and (not (null pi)) (fx= (fxand (car pi) 61496) 0) (fx= (fxand (cdr pi) forbid) 0))
-                          (list (cdr xs) seen-st hops (fx- left 1) (cons ins1 acc) alt) nil)))))))
+                          (list (cdr xs) (or seen-st (fx= op 150)) hops (fx- left 1) (cons ins1 acc) alt) nil)))))))
              (st (if (not (null nxt)) nxt alt)))
         (if (null st) nil
           (xa-be-x64-sw2-scan-f2 (nth 0 st) forbid cs-m ref-m tails
@@ -2390,7 +2406,7 @@
              ((and (not seen-st) (xa-be-x64-peep-local-lbl-p tgt) (has tails tgt)
                    (xa-be-x64-sw-cold-err-trap-p (get tails tgt) 0))
               (xa-be-x64-sw-sr-find-cs r1 forbid ex ref-m tails seen-st written cs-m sunk (fx- left 1)
-                (cons (list 'sw-tr (nth 1 ins) tgt) acc)))
+                (cons (list 'sw-tr (nth 1 ins) tgt (reverse sunk)) acc)))
              (t nil))))
         ((and (fx= op 136) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
               (fx= (fxand (fxshl 1 (nth 1 ins)) 61496) 0) (fx= (fxand (fxshl 1 (nth 3 ins)) 61496) 0))
