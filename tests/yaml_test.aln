@@ -1087,6 +1087,38 @@
       (err-has? (y/yaml-to-json-str (nest-yseq 128 bad-utf8)) "invalid UTF-8 string for JSON")
       (err-has? (y/yaml-to-json-str (nest-ymap 128 bad-utf8)) "invalid UTF-8 string for JSON"))))
 
+;; Builds n indented mapping lines `    k00: val\n ...` for 24-key shape-cache budget tests.
+(def- mk-shape-keys ((i i64) (n i64) (val str) (acc str)) -> str
+  (if (fx>= i n) acc
+    (mk-shape-keys (fx+ i 1) n val
+      (cat acc "    k" (if (fx< i 10) "0" "") (str i) ": " val "\n"))))
+
+;; Verifies multiline numeric plain scalars stay strings and 24-key shape maps enforce exact node/expanded/byte budgets.
+(def- multiline-num-and-shape-budget-tests () -> bool
+  (let* ((seq19 "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]")
+         (doc-nodes (cat "root:\n  m0:\n" (mk-shape-keys 0 24 "1" "")
+                         "  m1:\n" (mk-shape-keys 0 24 seq19 "")))
+         (doc-exp (cat "anc: &s39\n" (mk-shape-keys 0 39 "1" "")
+                       "root:\n  m0:\n" (mk-shape-keys 0 24 "1" "")
+                       "  m1:\n" (mk-shape-keys 0 24 "*s39" "")))
+         (a1020 (let* ((a100 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                       (a20 "aaaaaaaaaaaaaaaaaaaa"))
+                  (cat a100 a100 a100 a100 a100 a100 a100 a100 a100 a100 a20)))
+         (doc-bytes (cat "anc: &big\n  x: " a1020 "\nroot:\n  m0:\n" (mk-shape-keys 0 24 "1" "")
+                         "  m1:\n" (mk-shape-keys 0 24 "*big" ""))))
+    (and
+      (ok-yval? (y/yaml-parse "a: 123\n\n  foo\n") (y/YMap (list (cons "a" (y/YStr "123\nfoo")))))
+      (ok-yval? (y/yaml-parse "a: -42\n\n  bar\n") (y/YMap (list (cons "a" (y/YStr "-42\nbar")))))
+      (ok-yval? (y/yaml-parse "a: 1.5\n\n  baz\n") (y/YMap (list (cons "a" (y/YStr "1.5\nbaz")))))
+      (ok-yval? (y/yaml-parse "a: +7\n\n  qux\n") (y/YMap (list (cons "a" (y/YStr "+7\nqux")))))
+      ;; Exact boundary pins (N Ok / N-1 Err) verify per-entry reserves 20/40/1024 and enclosing "+1" map-node terms.
+      (res/ok-p (y/yaml-parse-opts doc-nodes (y/yaml-opts 100000 64 508 100000 100 t)))
+      (err-has? (y/yaml-parse-opts doc-nodes (y/yaml-opts 100000 64 507 100000 100 t)) "node")
+      (res/ok-p (y/yaml-parse-opts doc-exp (y/yaml-opts 100000 64 100000 1028 100 t)))
+      (err-has? (y/yaml-parse-opts doc-exp (y/yaml-opts 100000 64 100000 1027 100 t)) "expanded")
+      (res/ok-p (y/yaml-parse-opts doc-bytes (y/yaml-opts 25680 64 100000 100000 100 t)))
+      (err-has? (y/yaml-parse-opts doc-bytes (y/yaml-opts 25679 64 100000 100000 100 t)) "max-bytes"))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
@@ -1109,5 +1141,6 @@
       ((not (hamt-dup-and-clamp-tests)) "FAIL: hamt-dup-and-clamp")
       ((not (metric-boundary-pins)) "FAIL: metric-boundary-pins")
       ((not (empty-merge-and-null-key-pins)) "FAIL: empty-merge-and-null-key-pins")
+      ((not (multiline-num-and-shape-budget-tests)) "FAIL: multiline-num-and-shape-budget")
       ((not (and (y/yaml-equal? dag40 dag40) (not (y/yaml-equal? dag40 (mk-yaml-dag 40 (y/YInt 2)))))) "FAIL: dag-equal")
       (t "ALL_TESTS_PASSED"))))
