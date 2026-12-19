@@ -483,61 +483,10 @@
         (f64+ acc (f64* (f64-vec-ref a (fx+ (fx* r n) t-idx)) (f64-vec-ref b (fx+ (fx* t-idx cols) c)))))))
 
   ;; Fast inline 2x2 A_i = -I - (h/6)*(J0 + 2*Jm) - (h^2/12)*Jm*J0 preserving exact 0.0+ summation order.
-  (def- write-a-block-2 ((j0 &f64-vec) (jm &f64-vec) (a-out !f64-vec) (base i64) (h6 f64) (h2-12 f64)) -> !f64-vec
-    (let* ((a00 (f64-vec-ref j0 0)) (a01 (f64-vec-ref j0 1)) (a10 (f64-vec-ref j0 2)) (a11 (f64-vec-ref j0 3))
-           (m00 (f64-vec-ref jm 0)) (m01 (f64-vec-ref jm 1)) (m10 (f64-vec-ref jm 2)) (m11 (f64-vec-ref jm 3))
-           (p00 (f64+ (f64+ 0.0 (f64* m00 a00)) (f64* m01 a10)))
-           (p01 (f64+ (f64+ 0.0 (f64* m00 a01)) (f64* m01 a11)))
-           (p10 (f64+ (f64+ 0.0 (f64* m10 a00)) (f64* m11 a10)))
-           (p11 (f64+ (f64+ 0.0 (f64* m10 a01)) (f64* m11 a11)))
-           (v00 (f64- (f64- -1.0 (f64* h6 (f64+ a00 (f64* 2.0 m00)))) (f64* h2-12 p00)))
-           (v01 (f64- (f64- 0.0 (f64* h6 (f64+ a01 (f64* 2.0 m01)))) (f64* h2-12 p01)))
-           (v10 (f64- (f64- 0.0 (f64* h6 (f64+ a10 (f64* 2.0 m10)))) (f64* h2-12 p10)))
-           (v11 (f64- (f64- -1.0 (f64* h6 (f64+ a11 (f64* 2.0 m11)))) (f64* h2-12 p11))))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a-out base v00) (fx+ base 1) v01)
-                     (fx+ base 2) v10) (fx+ base 3) v11)))
-
-  ;; Fast inline 2x2 B_i = I - (h/6)*(J1 + 2*Jm) + (h^2/12)*Jm*J1 preserving exact 0.0+ summation order.
-  (def- write-b-block-2 ((j1 &f64-vec) (jm &f64-vec) (b-out !f64-vec) (base i64) (h6 f64) (h2-12 f64)) -> !f64-vec
-    (let* ((b00 (f64-vec-ref j1 0)) (b01 (f64-vec-ref j1 1)) (b10 (f64-vec-ref j1 2)) (b11 (f64-vec-ref j1 3))
-           (m00 (f64-vec-ref jm 0)) (m01 (f64-vec-ref jm 1)) (m10 (f64-vec-ref jm 2)) (m11 (f64-vec-ref jm 3))
-           (p00 (f64+ (f64+ 0.0 (f64* m00 b00)) (f64* m01 b10)))
-           (p01 (f64+ (f64+ 0.0 (f64* m00 b01)) (f64* m01 b11)))
-           (p10 (f64+ (f64+ 0.0 (f64* m10 b00)) (f64* m11 b10)))
-           (p11 (f64+ (f64+ 0.0 (f64* m10 b01)) (f64* m11 b11)))
-           (v00 (f64+ (f64- 1.0 (f64* h6 (f64+ b00 (f64* 2.0 m00)))) (f64* h2-12 p00)))
-           (v01 (f64+ (f64- 0.0 (f64* h6 (f64+ b01 (f64* 2.0 m01)))) (f64* h2-12 p01)))
-           (v10 (f64+ (f64- 0.0 (f64* h6 (f64+ b10 (f64* 2.0 m10)))) (f64* h2-12 p10)))
-           (v11 (f64+ (f64- 1.0 (f64* h6 (f64+ b11 (f64* 2.0 m11)))) (f64* h2-12 p11))))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b-out base v00) (fx+ base 1) v01)
-                     (fx+ base 2) v10) (fx+ base 3) v11)))
-
-  ;; Fast inline 3x3 row writer for A_i / B_i (sgn = -1.0 for A_i, +1.0 for B_i), zero mat-mul-entry calls.
-  (def- write-ab-row-3 ((j &f64-vec) (jm &f64-vec) (out !f64-vec) (base i64) (r i64)
-                        (h6 f64) (h2-12 f64) (sgn f64)) -> !f64-vec
-    (let* ((r3 (fx* r 3)) (o (fx+ base r3))
-           (m0 (f64-vec-ref jm r3)) (m1 (f64-vec-ref jm (fx+ r3 1))) (m2 (f64-vec-ref jm (fx+ r3 2)))
-           (p0 (f64+ (f64+ (f64+ 0.0 (f64* m0 (f64-vec-ref j 0))) (f64* m1 (f64-vec-ref j 3))) (f64* m2 (f64-vec-ref j 6))))
-           (p1 (f64+ (f64+ (f64+ 0.0 (f64* m0 (f64-vec-ref j 1))) (f64* m1 (f64-vec-ref j 4))) (f64* m2 (f64-vec-ref j 7))))
-           (p2 (f64+ (f64+ (f64+ 0.0 (f64* m0 (f64-vec-ref j 2))) (f64* m1 (f64-vec-ref j 5))) (f64* m2 (f64-vec-ref j 8))))
-           (d0 (if (fx= r 0) sgn 0.0)) (d1 (if (fx= r 1) sgn 0.0)) (d2 (if (fx= r 2) sgn 0.0))
-           (t0 (f64- d0 (f64* h6 (f64+ (f64-vec-ref j r3) (f64* 2.0 m0)))))
-           (t1 (f64- d1 (f64* h6 (f64+ (f64-vec-ref j (fx+ r3 1)) (f64* 2.0 m1)))))
-           (t2 (f64- d2 (f64* h6 (f64+ (f64-vec-ref j (fx+ r3 2)) (f64* 2.0 m2)))))
-           (v0 (if (f64< sgn 0.0) (f64- t0 (f64* h2-12 p0)) (f64+ t0 (f64* h2-12 p0))))
-           (v1 (if (f64< sgn 0.0) (f64- t1 (f64* h2-12 p1)) (f64+ t1 (f64* h2-12 p1))))
-           (v2 (if (f64< sgn 0.0) (f64- t2 (f64* h2-12 p2)) (f64+ t2 (f64* h2-12 p2)))))
-      (f64-vec-set (f64-vec-set (f64-vec-set out o v0) (fx+ o 1) v1) (fx+ o 2) v2)))
-
   ;; Writes A_i = -I - (h/6)*(J0 + 2*Jm) - (h^2/12)*Jm*J0 into affine a-out for interval blk (borrows j0, jm).
   (def- write-a-block ((j0 &f64-vec) (jm &f64-vec) (a-out !f64-vec)
                        (base i64) (h6 f64) (h2-12 f64) (r i64) (c i64) (n i64)) -> !f64-vec
     (cond
-      ((and (fx= n 2) (fx= r 0) (fx= c 0)) (write-a-block-2 j0 jm a-out base h6 h2-12))
-      ((and (fx= n 3) (fx= r 0) (fx= c 0))
-       (write-ab-row-3 j0 jm
-         (write-ab-row-3 j0 jm (write-ab-row-3 j0 jm a-out base 0 h6 h2-12 -1.0) base 1 h6 h2-12 -1.0)
-         base 2 h6 h2-12 -1.0))
       ((fx>= r n) a-out)
       ((fx>= c n) (write-a-block j0 jm a-out base h6 h2-12 (fx+ r 1) 0 n))
       (t (let* ((idx (fx+ (fx* r n) c))
@@ -551,11 +500,6 @@
   (def- write-b-block ((j1 &f64-vec) (jm &f64-vec) (b-out !f64-vec)
                        (base i64) (h6 f64) (h2-12 f64) (r i64) (c i64) (n i64)) -> !f64-vec
     (cond
-      ((and (fx= n 2) (fx= r 0) (fx= c 0)) (write-b-block-2 j1 jm b-out base h6 h2-12))
-      ((and (fx= n 3) (fx= r 0) (fx= c 0))
-       (write-ab-row-3 j1 jm
-         (write-ab-row-3 j1 jm (write-ab-row-3 j1 jm b-out base 0 h6 h2-12 1.0) base 1 h6 h2-12 1.0)
-         base 2 h6 h2-12 1.0))
       ((fx>= r n) b-out)
       ((fx>= c n) (write-b-block j1 jm b-out base h6 h2-12 (fx+ r 1) 0 n))
       (t (let* ((idx (fx+ (fx* r n) c))
@@ -853,38 +797,11 @@
       (let ((x0 (f64-vec-ref x i)))
         (build-xmid-vec x (f64-vec-set xm i (f64+ x0 (f64* 0.5 (f64- (f64-vec-ref x (fx+ i 1)) x0)))) (fx+ i 1) m))))
 
-  ;; 6-GPR #505-BCE midpoint state builder for n=2 (zero helper calls).
-  (def- build-ymid-2 ((x f64-vec) (y f64-vec) (fn f64-vec) (ym !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) ym
-      (let* ((h8 (f64* 0.125 (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))))
-             (o0 (fxshl blk 1)) (o1 (fx+ o0 2)) (o0b (fx+ o0 1)) (o1b (fx+ o1 1))
-             (ym0 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y o0) (f64-vec-ref y o1)))
-                    (f64* h8 (f64- (f64-vec-ref fn o0) (f64-vec-ref fn o1)))))
-             (ym1 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y o0b) (f64-vec-ref y o1b)))
-                    (f64* h8 (f64- (f64-vec-ref fn o0b) (f64-vec-ref fn o1b))))))
-        (build-ymid-2 x y fn (f64-vec-set (f64-vec-set ym o0 ym0) o0b ym1) (fx+ blk 1) m))))
-
-  ;; 6-GPR #505-BCE midpoint state builder for n=3 (zero helper calls, Blasius fast path).
-  (def- build-ymid-3 ((x f64-vec) (y f64-vec) (fn f64-vec) (ym !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) ym
-      (let* ((h8 (f64* 0.125 (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))))
-             (o0 (fx* blk 3)) (o1 (fx+ o0 3))
-             (ym0 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y o0) (f64-vec-ref y o1)))
-                    (f64* h8 (f64- (f64-vec-ref fn o0) (f64-vec-ref fn o1)))))
-             (ym1 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y (fx+ o0 1)) (f64-vec-ref y (fx+ o1 1))))
-                    (f64* h8 (f64- (f64-vec-ref fn (fx+ o0 1)) (f64-vec-ref fn (fx+ o1 1))))))
-             (ym2 (f64+ (f64* 0.5 (f64+ (f64-vec-ref y (fx+ o0 2)) (f64-vec-ref y (fx+ o1 2))))
-                    (f64* h8 (f64- (f64-vec-ref fn (fx+ o0 2)) (f64-vec-ref fn (fx+ o1 2)))))))
-        (build-ymid-3 x y fn (f64-vec-set (f64-vec-set (f64-vec-set ym o0 ym0) (fx+ o0 1) ym1) (fx+ o0 2) ym2) (fx+ blk 1) m))))
-
   ;; Builds all m*n cubic Hermite midpoint states ym[o0+j] across intervals [0..m).
   (def- build-ymid-all ((x f64-vec) (y f64-vec) (fn f64-vec) (ym !f64-vec) (blk i64) (m i64) (n i64)) -> f64-vec
-    (cond
-      ((and (fx= n 2) (fx= blk 0)) (build-ymid-2 x y fn ym 0 m))
-      ((and (fx= n 3) (fx= blk 0)) (build-ymid-3 x y fn ym 0 m))
-      ((fx>= blk m) ym)
-      (t (let* ((h8 (f64* 0.125 (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))) (o0 (fx* blk n)))
-           (build-ymid-all x y fn (build-ymid-into y fn ym o0 (fx+ o0 n) h8 0 n) (fx+ blk 1) m n)))))
+    (if (fx>= blk m) ym
+      (let* ((h8 (f64* 0.125 (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))) (o0 (fx* blk n)))
+        (build-ymid-all x y fn (build-ymid-into y fn ym o0 (fx+ o0 n) h8 0 n) (fx+ blk 1) m n))))
 
   ;; Writes midpoint state y_{i+1/2} into ym[o0..o0+n) in place.
   (def- build-ymid-into ((y f64-vec) (fn f64-vec) (ym !f64-vec) (o0 i64) (o1 i64) (h8 f64) (j i64) (n i64)) -> !f64-vec
@@ -894,39 +811,12 @@
                     (f64* h8 (f64- (f64-vec-ref fn j0) (f64-vec-ref fn j1))))))
         (build-ymid-into y fn (f64-vec-set ym j0 val) o0 o1 h8 (fx+ j 1) n))))
 
-  ;; #505-BCE Simpson collocation residual writer for n=2 (zero helper calls).
-  (def- build-res-2 ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res !f64-vec) (blk i64) (m i64)) -> !f64-vec
-    (if (fx>= blk m) res
-      (let* ((h6 (f64/ (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)) 6.0))
-             (o0 (fxshl blk 1)) (o1 (fx+ o0 2)) (o0b (fx+ o0 1)) (o1b (fx+ o1 1))
-             (r0 (f64- (f64- (f64-vec-ref y o1) (f64-vec-ref y o0))
-                   (f64* h6 (f64+ (f64+ (f64-vec-ref fn o0) (f64* 4.0 (f64-vec-ref fm o0))) (f64-vec-ref fn o1)))))
-             (r1 (f64- (f64- (f64-vec-ref y o1b) (f64-vec-ref y o0b))
-                   (f64* h6 (f64+ (f64+ (f64-vec-ref fn o0b) (f64* 4.0 (f64-vec-ref fm o0b))) (f64-vec-ref fn o1b))))))
-        (build-res-2 x y fn fm (f64-vec-set (f64-vec-set res o0 r0) o0b r1) (fx+ blk 1) m))))
-
-  ;; #505-BCE Simpson collocation residual writer for n=3 (zero helper calls, Blasius fast path).
-  (def- build-res-3 ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res !f64-vec) (blk i64) (m i64)) -> !f64-vec
-    (if (fx>= blk m) res
-      (let* ((h6 (f64/ (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)) 6.0))
-             (o0 (fx* blk 3)) (o1 (fx+ o0 3))
-             (r0 (f64- (f64- (f64-vec-ref y o1) (f64-vec-ref y o0))
-                   (f64* h6 (f64+ (f64+ (f64-vec-ref fn o0) (f64* 4.0 (f64-vec-ref fm o0))) (f64-vec-ref fn o1)))))
-             (r1 (f64- (f64- (f64-vec-ref y (fx+ o1 1)) (f64-vec-ref y (fx+ o0 1)))
-                   (f64* h6 (f64+ (f64+ (f64-vec-ref fn (fx+ o0 1)) (f64* 4.0 (f64-vec-ref fm (fx+ o0 1)))) (f64-vec-ref fn (fx+ o1 1))))))
-             (r2 (f64- (f64- (f64-vec-ref y (fx+ o1 2)) (f64-vec-ref y (fx+ o0 2)))
-                   (f64* h6 (f64+ (f64+ (f64-vec-ref fn (fx+ o0 2)) (f64* 4.0 (f64-vec-ref fm (fx+ o0 2)))) (f64-vec-ref fn (fx+ o1 2)))))))
-        (build-res-3 x y fn fm (f64-vec-set (f64-vec-set (f64-vec-set res o0 r0) (fx+ o0 1) r1) (fx+ o0 2) r2) (fx+ blk 1) m))))
-
   ;; Writes all m*n Simpson collocation residuals res[o0+j] from flat fn and fm arrays.
   (def- build-res-all ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res !f64-vec)
                        (blk i64) (m i64) (n i64)) -> !f64-vec
-    (cond
-      ((and (fx= n 2) (fx= blk 0)) (build-res-2 x y fn fm res 0 m))
-      ((and (fx= n 3) (fx= blk 0)) (build-res-3 x y fn fm res 0 m))
-      ((fx>= blk m) res)
-      (t (let* ((h6 (f64/ (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)) 6.0)) (o0 (fx* blk n)))
-           (build-res-all x y fn fm (write-colloc-row-off y fn fm res o0 (fx+ o0 n) h6 0 n) (fx+ blk 1) m n)))))
+    (if (fx>= blk m) res
+      (let* ((h6 (f64/ (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)) 6.0)) (o0 (fx* blk n)))
+        (build-res-all x y fn fm (write-colloc-row-off y fn fm res o0 (fx+ o0 n) h6 0 n) (fx+ blk 1) m n))))
 
   ;; Writes one interval of Simpson collocation residuals reading fm from fm[o0+j].
   (def- write-colloc-row-off ((y f64-vec) (fn f64-vec) (fm &f64-vec) (res !f64-vec)
@@ -974,29 +864,6 @@
          (colloc-res-vec-core vfun bc x (build-xmid-vec x (f64-vec-make m 0.0) 0 m) nil y p
            m (at dims 1) (at dims 2) (at dims 3) (at dims 4) (at dims 5))))))
 
-  ;; 4-GPR single-!f64-vec #505-BCE copy+perturb for n=2 col 0 (zero invd allocation, zero TLS spills).
-  (def- perturb-2-c0 ((y f64-vec) (yp !f64-vec) (i i64) (cnt i64)) -> f64-vec
-    (if (fx>= i cnt) yp
-      (let* ((o0 (fxshl i 1)) (o1 (fx+ o0 1)))
-        (perturb-2-c0 y (f64-vec-set (f64-vec-set yp o0 (fd-perturb-m (f64-vec-ref y o0))) o1 (f64-vec-ref y o1))
-          (fx+ i 1) cnt))))
-
-  ;; 4-GPR single-!f64-vec #505-BCE copy+perturb for n=2 col 1 (zero invd allocation, zero TLS spills).
-  (def- perturb-2-c1 ((y f64-vec) (yp !f64-vec) (i i64) (cnt i64)) -> f64-vec
-    (if (fx>= i cnt) yp
-      (let* ((o0 (fxshl i 1)) (o1 (fx+ o0 1)))
-        (perturb-2-c1 y (f64-vec-set (f64-vec-set yp o0 (f64-vec-ref y o0)) o1 (fd-perturb-m (f64-vec-ref y o1)))
-          (fx+ i 1) cnt))))
-
-  ;; 5-GPR single-!f64-vec #505-BCE copy+perturb for n=3 col in {0,1,2} (zero invd allocation).
-  (def- perturb-3-c ((y f64-vec) (yp !f64-vec) (i i64) (cnt i64) (col i64)) -> f64-vec
-    (if (fx>= i cnt) yp
-      (let* ((o0 (fx* i 3)) (o1 (fx+ o0 1)) (o2 (fx+ o0 2))
-             (v0 (f64-vec-ref y o0)) (v1 (f64-vec-ref y o1)) (v2 (f64-vec-ref y o2)))
-        (perturb-3-c y (f64-vec-set (f64-vec-set (f64-vec-set yp o0 (if (fx= col 0) (fd-perturb-m v0) v0))
-                          o1 (if (fx= col 1) (fd-perturb-m v1) v1)) o2 (if (fx= col 2) (fd-perturb-m v2) v2))
-          (fx+ i 1) cnt col))))
-
   ;; Perturbs component col across all cnt interleaved states in yp and records 1/d in invd.
   (def- perturb-col-all ((y f64-vec) (yp !f64-vec) (invd !f64-vec) (i i64) (cnt i64) (n i64) (col i64)) -> (pair f64-vec f64-vec)
     (if (fx>= i cnt) (cons yp invd)
@@ -1004,33 +871,6 @@
         (if (or (f64= d 0.0) (not (finite-f64? d)) (not (finite-f64? vp)))
           (cons (f64-vec-make 0 0.0) invd)
           (perturb-col-all y (f64-vec-set yp idx vp) (f64-vec-set invd i (f64/ 1.0 d)) (fx+ i 1) cnt n col)))))
-
-  ;; Fused 1-pass contiguous #505-BCE FD Jacobian scatter for n=2 (writes all 4 contiguous entries j00,j01,j10,j11 once!).
-  (def- scatter-jac-2-both ((fp0 f64-vec) (fp1 f64-vec) (f0 f64-vec) (yp0 f64-vec) (yp1 f64-vec) (y f64-vec)
-                            (jout !f64-vec) (i i64) (cnt i64)) -> f64-vec
-    (if (fx>= i cnt) jout
-      (let* ((fo (fxshl i 1)) (fo1 (fx+ fo 1)) (jo (fxshl i 2))
-             (f0a (f64-vec-ref f0 fo)) (f0b (f64-vec-ref f0 fo1))
-             (id0 (f64/ 1.0 (f64- (f64-vec-ref yp0 fo) (f64-vec-ref y fo))))
-             (id1 (f64/ 1.0 (f64- (f64-vec-ref yp1 fo1) (f64-vec-ref y fo1)))))
-        (scatter-jac-2-both fp0 fp1 f0 yp0 yp1 y
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jout
-            jo (f64* (f64- (f64-vec-ref fp0 fo) f0a) id0))
-            (fx+ jo 1) (f64* (f64- (f64-vec-ref fp1 fo) f0a) id1))
-            (fx+ jo 2) (f64* (f64- (f64-vec-ref fp0 fo1) f0b) id0))
-            (fx+ jo 3) (f64* (f64- (f64-vec-ref fp1 fo1) f0b) id1))
-          (fx+ i 1) cnt))))
-
-  ;; #505-BCE FD Jacobian column scatter specialized for n=3 computing 1/(yp-y) inline (Blasius fast path).
-  (def- scatter-jac-3 ((fp f64-vec) (f0 f64-vec) (yp f64-vec) (y f64-vec) (jout !f64-vec) (i i64) (cnt i64) (col i64)) -> !f64-vec
-    (if (fx>= i cnt) jout
-      (let* ((fo (fx* i 3)) (fc (fx+ fo col)) (jo (fx+ (fx* i 9) col))
-             (id (f64/ 1.0 (f64- (f64-vec-ref yp fc) (f64-vec-ref y fc)))))
-        (scatter-jac-3 fp f0 yp y
-          (f64-vec-set (f64-vec-set (f64-vec-set jout jo (f64* (f64- (f64-vec-ref fp fo) (f64-vec-ref f0 fo)) id))
-            (fx+ jo 3) (f64* (f64- (f64-vec-ref fp (fx+ fo 1)) (f64-vec-ref f0 (fx+ fo 1))) id))
-            (fx+ jo 6) (f64* (f64- (f64-vec-ref fp (fx+ fo 2)) (f64-vec-ref f0 (fx+ fo 2))) id))
-          (fx+ i 1) cnt col))))
 
   ;; Scatters finite-difference column col of cnt n x n Jacobians from fp and f0 into jac-out.
   (def- scatter-jac-col ((fp f64-vec) (f0 f64-vec) (invd f64-vec) (jout !f64-vec)
@@ -1045,35 +885,18 @@
       (let ((d (f64* (f64- (f64-vec-ref fp (fx+ fo r)) (f64-vec-ref f0 (fx+ fo r))) id)))
         (scatter-jac-rows fp f0 id (f64-vec-set jout (fx+ jo (fx* r n)) d) fo jo (fx+ r 1) n))))
 
-  ;; Computes all cnt n x n ODE Jacobians df/dy in n batch evaluations of vfun (zero invd buffer for n in {2,3}).
+  ;; Computes all cnt n x n ODE Jacobians df/dy in n batch evaluations of vfun (compact bit-exact loop).
   (def- batch-fd-jy ((vfun BvpOdeBatchFn) (xs f64-vec) (ys f64-vec) (p f64-vec) (f0 f64-vec)
                      (jout !f64-vec) (col i64) (cnt i64) (n i64)) -> (r/Result f64-vec str)
-    (cond
-      ((fx>= col n) (r/Ok jout))
-      ((and (fx= n 2) (fx= col 0))
-       (let* ((cn (fxshl cnt 1))
-              (yp0 (perturb-2-c0 ys (f64-vec-make cn 0.0) 0 cnt))
-              (yp1 (perturb-2-c1 ys (f64-vec-make cn 0.0) 0 cnt))
-              (fp0 (vfun xs yp0 p cnt)) (fp1 (vfun xs yp1 p cnt)))
-         (if (not (and (fx= (f64-vec-len fp0) cn) (fx= (f64-vec-len fp1) cn) (vec-fin? fp0) (vec-fin? fp1)))
-           (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
-           (r/Ok (scatter-jac-2-both fp0 fp1 f0 yp0 yp1 ys jout 0 cnt)))))
-      ((fx= n 3)
-       (let* ((cn (fx* cnt 3)) (yp (perturb-3-c ys (f64-vec-make cn 0.0) 0 cnt col)))
-         (if (not (vec-fin? yp)) (r/Err "bvp: zero finite-difference step")
-           (let ((fp (vfun xs yp p cnt)))
-             (if (not (and (fx= (f64-vec-len fp) cn) (vec-fin? fp)))
-               (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
-               (batch-fd-jy vfun xs ys p f0 (scatter-jac-3 fp f0 yp ys jout 0 cnt col) (fx+ col 1) cnt 3))))))
-      (t
-       (let* ((cn (fx* cnt n))
-              (pr (perturb-col-all ys (copy-lanes-loop ys 0 (f64-vec-make cn 0.0) 0 cn 0) (f64-vec-make cnt 0.0) 0 cnt n col)))
-         (if (fx= (f64-vec-len (car pr)) 0)
-           (r/Err "bvp: zero finite-difference step")
-           (let ((fp (vfun xs (car pr) p cnt)))
-             (if (not (and (fx= (f64-vec-len fp) cn) (vec-fin? fp)))
-               (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
-               (batch-fd-jy vfun xs ys p f0 (scatter-jac-col fp f0 (cdr pr) jout 0 cnt n col) (fx+ col 1) cnt n))))))))
+    (if (fx>= col n) (r/Ok jout)
+      (let* ((cn (fx* cnt n))
+             (pr (perturb-col-all ys (copy-lanes-loop ys 0 (f64-vec-make cn 0.0) 0 cn 0) (f64-vec-make cnt 0.0) 0 cnt n col)))
+        (if (fx= (f64-vec-len (car pr)) 0)
+          (r/Err "bvp: zero finite-difference step")
+          (let ((fp (vfun xs (car pr) p cnt)))
+            (if (not (and (fx= (f64-vec-len fp) cn) (vec-fin? fp)))
+              (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
+              (batch-fd-jy vfun xs ys p f0 (scatter-jac-col fp f0 (cdr pr) jout 0 cnt n col) (fx+ col 1) cnt n)))))))
 
   ;; 5-GPR #505-BCE parameter Jacobian scatter for n=2, k=1 (Mathieu fast path, zero scatter-pjac-rows calls).
   (def- scatter-pjac-2k1 ((fp f64-vec) (f0 f64-vec) (pout !f64-vec) (i i64) (cnt i64) (inv-dp f64)) -> !f64-vec
@@ -1113,142 +936,6 @@
               (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
               (batch-fd-jp vfun xs ys p f0
                 (scatter-pjac-col fp f0 (f64/ 1.0 dp) pout 0 cnt n k col) (fx+ col 1) cnt n k)))))))
-
-  ;; 6-GPR single-!f64-vec #505-BCE A block assembler for n=2 (0 divsd, 0 TLS spills, 0 bounds checks).
-  (def- assemble-a-2 ((x f64-vec) (jn f64-vec) (jm f64-vec) (a-out !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) a-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o0 (fxshl blk 2))
-             (a00 (f64-vec-ref jn o0)) (a01 (f64-vec-ref jn (fx+ o0 1)))
-             (a10 (f64-vec-ref jn (fx+ o0 2))) (a11 (f64-vec-ref jn (fx+ o0 3)))
-             (m00 (f64-vec-ref jm o0)) (m01 (f64-vec-ref jm (fx+ o0 1)))
-             (m10 (f64-vec-ref jm (fx+ o0 2))) (m11 (f64-vec-ref jm (fx+ o0 3))))
-        (assemble-a-2 x jn jm
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a-out
-            o0 (f64- (f64- -1.0 (f64* h6 (f64+ a00 (f64* 2.0 m00)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m00 a00)) (f64* m01 a10)))))
-            (fx+ o0 1) (f64- (f64- 0.0 (f64* h6 (f64+ a01 (f64* 2.0 m01)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m00 a01)) (f64* m01 a11)))))
-            (fx+ o0 2) (f64- (f64- 0.0 (f64* h6 (f64+ a10 (f64* 2.0 m10)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m10 a00)) (f64* m11 a10)))))
-            (fx+ o0 3) (f64- (f64- -1.0 (f64* h6 (f64+ a11 (f64* 2.0 m11)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m10 a01)) (f64* m11 a11)))))
-          (fx+ blk 1) m))))
-
-  ;; 6-GPR single-!f64-vec #505-BCE B block assembler for n=2 (0 divsd, 0 TLS spills, 0 bounds checks).
-  (def- assemble-b-2 ((x f64-vec) (jn f64-vec) (jm f64-vec) (b-out !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) b-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o0 (fxshl blk 2)) (o1 (fx+ o0 4))
-             (b00 (f64-vec-ref jn o1)) (b01 (f64-vec-ref jn (fx+ o1 1)))
-             (b10 (f64-vec-ref jn (fx+ o1 2))) (b11 (f64-vec-ref jn (fx+ o1 3)))
-             (m00 (f64-vec-ref jm o0)) (m01 (f64-vec-ref jm (fx+ o0 1)))
-             (m10 (f64-vec-ref jm (fx+ o0 2))) (m11 (f64-vec-ref jm (fx+ o0 3))))
-        (assemble-b-2 x jn jm
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b-out
-            o0 (f64+ (f64- 1.0 (f64* h6 (f64+ b00 (f64* 2.0 m00)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m00 b00)) (f64* m01 b10)))))
-            (fx+ o0 1) (f64+ (f64- 0.0 (f64* h6 (f64+ b01 (f64* 2.0 m01)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m00 b01)) (f64* m01 b11)))))
-            (fx+ o0 2) (f64+ (f64- 0.0 (f64* h6 (f64+ b10 (f64* 2.0 m10)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m10 b00)) (f64* m11 b10)))))
-            (fx+ o0 3) (f64+ (f64- 1.0 (f64* h6 (f64+ b11 (f64* 2.0 m11)))) (f64* h2-12 (f64+ (f64+ 0.0 (f64* m10 b01)) (f64* m11 b11)))))
-          (fx+ blk 1) m))))
-
-  ;; 7-GPR #505-BCE C block assembler for n=2, k=1 (0 divsd, Mathieu fast path).
-  (def- assemble-c-2k1 ((x f64-vec) (jm f64-vec) (pn f64-vec) (pm f64-vec) (c-out !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) c-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o0 (fxshl blk 2)) (co (fxshl blk 1)) (co1 (fx+ co 2))
-             (m00 (f64-vec-ref jm o0)) (m01 (f64-vec-ref jm (fx+ o0 1)))
-             (m10 (f64-vec-ref jm (fx+ o0 2))) (m11 (f64-vec-ref jm (fx+ o0 3)))
-             (p00 (f64-vec-ref pn co)) (p01 (f64-vec-ref pn (fx+ co 1)))
-             (p10 (f64-vec-ref pn co1)) (p11 (f64-vec-ref pn (fx+ co1 1)))
-             (pm0 (f64-vec-ref pm co)) (pm1 (f64-vec-ref pm (fx+ co 1)))
-             (s0 (f64+ (f64+ p00 (f64* 4.0 pm0)) p10)) (s1 (f64+ (f64+ p01 (f64* 4.0 pm1)) p11))
-             (dp0 (f64- (f64+ (f64+ 0.0 (f64* m00 p00)) (f64* m01 p01)) (f64+ (f64+ 0.0 (f64* m00 p10)) (f64* m01 p11))))
-             (dp1 (f64- (f64+ (f64+ 0.0 (f64* m10 p00)) (f64* m11 p01)) (f64+ (f64+ 0.0 (f64* m10 p10)) (f64* m11 p11)))))
-        (assemble-c-2k1 x jm pn pm
-          (f64-vec-set (f64-vec-set c-out co (f64- (f64- 0.0 (f64* h6 s0)) (f64* h2-12 dp0)))
-            (fx+ co 1) (f64- (f64- 0.0 (f64* h6 s1)) (f64* h2-12 dp1)))
-          (fx+ blk 1) m))))
-
-  ;; Inline 3x3 row-by-col dot product (exact left-to-right 0.0 + m0*j0 + m1*j1 + m2*j2).
-  (defmacro dot3-m (m0 m1 m2 j0 j1 j2)
-    `(f64+ (f64+ (f64+ 0.0 (f64* ,m0 ,j0)) (f64* ,m1 ,j1)) (f64* ,m2 ,j2)))
-
-  ;; 6-GPR 6-store bw-coalesced #505-BCE A-block rows 0..1 assembler for n=3 (0 divsd!).
-  (def- assemble-a-3-r01 ((x f64-vec) (jn f64-vec) (jm f64-vec) (a-out !f64-vec) (blk i64) (m i64)) -> !f64-vec
-    (if (fx>= blk m) a-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o (fx* blk 9))
-             (a00 (f64-vec-ref jn o)) (a01 (f64-vec-ref jn (fx+ o 1))) (a02 (f64-vec-ref jn (fx+ o 2)))
-             (a10 (f64-vec-ref jn (fx+ o 3))) (a11 (f64-vec-ref jn (fx+ o 4))) (a12 (f64-vec-ref jn (fx+ o 5)))
-             (a20 (f64-vec-ref jn (fx+ o 6))) (a21 (f64-vec-ref jn (fx+ o 7))) (a22 (f64-vec-ref jn (fx+ o 8)))
-             (m00 (f64-vec-ref jm o)) (m01 (f64-vec-ref jm (fx+ o 1))) (m02 (f64-vec-ref jm (fx+ o 2)))
-             (m10 (f64-vec-ref jm (fx+ o 3))) (m11 (f64-vec-ref jm (fx+ o 4))) (m12 (f64-vec-ref jm (fx+ o 5))))
-        (assemble-a-3-r01 x jn jm
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a-out
-            o (f64- (f64- -1.0 (f64* h6 (f64+ a00 (f64* 2.0 m00)))) (f64* h2-12 (dot3-m m00 m01 m02 a00 a10 a20))))
-            (fx+ o 1) (f64- (f64- 0.0 (f64* h6 (f64+ a01 (f64* 2.0 m01)))) (f64* h2-12 (dot3-m m00 m01 m02 a01 a11 a21))))
-            (fx+ o 2) (f64- (f64- 0.0 (f64* h6 (f64+ a02 (f64* 2.0 m02)))) (f64* h2-12 (dot3-m m00 m01 m02 a02 a12 a22))))
-            (fx+ o 3) (f64- (f64- 0.0 (f64* h6 (f64+ a10 (f64* 2.0 m10)))) (f64* h2-12 (dot3-m m10 m11 m12 a00 a10 a20))))
-            (fx+ o 4) (f64- (f64- -1.0 (f64* h6 (f64+ a11 (f64* 2.0 m11)))) (f64* h2-12 (dot3-m m10 m11 m12 a01 a11 a21))))
-            (fx+ o 5) (f64- (f64- 0.0 (f64* h6 (f64+ a12 (f64* 2.0 m12)))) (f64* h2-12 (dot3-m m10 m11 m12 a02 a12 a22))))
-          (fx+ blk 1) m))))
-
-  ;; 6-GPR 3-store bw-coalesced #505-BCE A-block row 2 assembler for n=3 (0 divsd!).
-  (def- assemble-a-3-r2 ((x f64-vec) (jn f64-vec) (jm f64-vec) (a-out !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) a-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o (fx* blk 9))
-             (a00 (f64-vec-ref jn o)) (a01 (f64-vec-ref jn (fx+ o 1))) (a02 (f64-vec-ref jn (fx+ o 2)))
-             (a10 (f64-vec-ref jn (fx+ o 3))) (a11 (f64-vec-ref jn (fx+ o 4))) (a12 (f64-vec-ref jn (fx+ o 5)))
-             (a20 (f64-vec-ref jn (fx+ o 6))) (a21 (f64-vec-ref jn (fx+ o 7))) (a22 (f64-vec-ref jn (fx+ o 8)))
-             (m20 (f64-vec-ref jm (fx+ o 6))) (m21 (f64-vec-ref jm (fx+ o 7))) (m22 (f64-vec-ref jm (fx+ o 8))))
-        (assemble-a-3-r2 x jn jm
-          (f64-vec-set (f64-vec-set (f64-vec-set a-out
-            (fx+ o 6) (f64- (f64- 0.0 (f64* h6 (f64+ a20 (f64* 2.0 m20)))) (f64* h2-12 (dot3-m m20 m21 m22 a00 a10 a20))))
-            (fx+ o 7) (f64- (f64- 0.0 (f64* h6 (f64+ a21 (f64* 2.0 m21)))) (f64* h2-12 (dot3-m m20 m21 m22 a01 a11 a21))))
-            (fx+ o 8) (f64- (f64- -1.0 (f64* h6 (f64+ a22 (f64* 2.0 m22)))) (f64* h2-12 (dot3-m m20 m21 m22 a02 a12 a22))))
-          (fx+ blk 1) m))))
-
-  ;; Assembles A blocks for n=3 in two bw-coalesced #505-BCE passes.
-  (def- assemble-a-3 ((x f64-vec) (jn f64-vec) (jm f64-vec) (a-out !f64-vec) (_blk i64) (m i64)) -> f64-vec
-    (assemble-a-3-r2 x jn jm (assemble-a-3-r01 x jn jm a-out 0 m) 0 m))
-
-  ;; 6-GPR 6-store bw-coalesced #505-BCE B-block rows 0..1 assembler for n=3 (0 divsd!).
-  (def- assemble-b-3-r01 ((x f64-vec) (jn f64-vec) (jm f64-vec) (b-out !f64-vec) (blk i64) (m i64)) -> !f64-vec
-    (if (fx>= blk m) b-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o (fx* blk 9)) (o1 (fx+ o 9))
-             (b00 (f64-vec-ref jn o1)) (b01 (f64-vec-ref jn (fx+ o1 1))) (b02 (f64-vec-ref jn (fx+ o1 2)))
-             (b10 (f64-vec-ref jn (fx+ o1 3))) (b11 (f64-vec-ref jn (fx+ o1 4))) (b12 (f64-vec-ref jn (fx+ o1 5)))
-             (b20 (f64-vec-ref jn (fx+ o1 6))) (b21 (f64-vec-ref jn (fx+ o1 7))) (b22 (f64-vec-ref jn (fx+ o1 8)))
-             (m00 (f64-vec-ref jm o)) (m01 (f64-vec-ref jm (fx+ o 1))) (m02 (f64-vec-ref jm (fx+ o 2)))
-             (m10 (f64-vec-ref jm (fx+ o 3))) (m11 (f64-vec-ref jm (fx+ o 4))) (m12 (f64-vec-ref jm (fx+ o 5))))
-        (assemble-b-3-r01 x jn jm
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b-out
-            o (f64+ (f64- 1.0 (f64* h6 (f64+ b00 (f64* 2.0 m00)))) (f64* h2-12 (dot3-m m00 m01 m02 b00 b10 b20))))
-            (fx+ o 1) (f64+ (f64- 0.0 (f64* h6 (f64+ b01 (f64* 2.0 m01)))) (f64* h2-12 (dot3-m m00 m01 m02 b01 b11 b21))))
-            (fx+ o 2) (f64+ (f64- 0.0 (f64* h6 (f64+ b02 (f64* 2.0 m02)))) (f64* h2-12 (dot3-m m00 m01 m02 b02 b12 b22))))
-            (fx+ o 3) (f64+ (f64- 0.0 (f64* h6 (f64+ b10 (f64* 2.0 m10)))) (f64* h2-12 (dot3-m m10 m11 m12 b00 b10 b20))))
-            (fx+ o 4) (f64+ (f64- 1.0 (f64* h6 (f64+ b11 (f64* 2.0 m11)))) (f64* h2-12 (dot3-m m10 m11 m12 b01 b11 b21))))
-            (fx+ o 5) (f64+ (f64- 0.0 (f64* h6 (f64+ b12 (f64* 2.0 m12)))) (f64* h2-12 (dot3-m m10 m11 m12 b02 b12 b22))))
-          (fx+ blk 1) m))))
-
-  ;; 6-GPR 3-store bw-coalesced #505-BCE B-block row 2 assembler for n=3 (0 divsd!).
-  (def- assemble-b-3-r2 ((x f64-vec) (jn f64-vec) (jm f64-vec) (b-out !f64-vec) (blk i64) (m i64)) -> f64-vec
-    (if (fx>= blk m) b-out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0)) (o (fx* blk 9)) (o1 (fx+ o 9))
-             (b00 (f64-vec-ref jn o1)) (b01 (f64-vec-ref jn (fx+ o1 1))) (b02 (f64-vec-ref jn (fx+ o1 2)))
-             (b10 (f64-vec-ref jn (fx+ o1 3))) (b11 (f64-vec-ref jn (fx+ o1 4))) (b12 (f64-vec-ref jn (fx+ o1 5)))
-             (b20 (f64-vec-ref jn (fx+ o1 6))) (b21 (f64-vec-ref jn (fx+ o1 7))) (b22 (f64-vec-ref jn (fx+ o1 8)))
-             (m20 (f64-vec-ref jm (fx+ o 6))) (m21 (f64-vec-ref jm (fx+ o 7))) (m22 (f64-vec-ref jm (fx+ o 8))))
-        (assemble-b-3-r2 x jn jm
-          (f64-vec-set (f64-vec-set (f64-vec-set b-out
-            (fx+ o 6) (f64+ (f64- 0.0 (f64* h6 (f64+ b20 (f64* 2.0 m20)))) (f64* h2-12 (dot3-m m20 m21 m22 b00 b10 b20))))
-            (fx+ o 7) (f64+ (f64- 0.0 (f64* h6 (f64+ b21 (f64* 2.0 m21)))) (f64* h2-12 (dot3-m m20 m21 m22 b01 b11 b21))))
-            (fx+ o 8) (f64+ (f64- 1.0 (f64* h6 (f64+ b22 (f64* 2.0 m22)))) (f64* h2-12 (dot3-m m20 m21 m22 b02 b12 b22))))
-          (fx+ blk 1) m))))
-
-  ;; Assembles B blocks for n=3 in two bw-coalesced #505-BCE passes.
-  (def- assemble-b-3 ((x f64-vec) (jn f64-vec) (jm f64-vec) (b-out !f64-vec) (_blk i64) (m i64)) -> f64-vec
-    (assemble-b-3-r2 x jn jm (assemble-b-3-r01 x jn jm b-out 0 m) 0 m))
 
   ;; Computes dot product of row r of slice jm[jmo..] against col c of slice b[bo..] with inner dim n and b-stride bc.
   (def- mat-mul-off ((jm f64-vec) (jmo i64) (b f64-vec) (bo i64) (r i64) (c i64)
@@ -1296,26 +983,20 @@
                 (val (f64- (f64- 0.0 (f64* h6 psum)) (f64* h2-12 jmdp))))
            (write-c-block-off pn pm jm (f64-vec-set c-out (fx+ po0 idx) val) po0 po1 jmo h6 h2-12 r (fx+ c 1) n k)))))
 
-  ;; Assembles A, B, C blocks into a raw 6-vec tuple (a b c ga gb gp) without duplicating finiteness scans.
+  ;; Assembles A, B, C blocks into a raw 6-vec tuple (a b c ga gb gp) using compact bit-exact loops.
   (def- assemble-blocks-raw ((x f64-vec) (jn f64-vec) (jm f64-vec) (pn f64-vec) (pm f64-vec)
                              (a-out !f64-vec) (b-out !f64-vec) (c-out !f64-vec)
                              (ga f64-vec) (gb f64-vec) (gp f64-vec) (blk i64) (m i64) (n i64) (k i64)) -> (vec f64-vec)
-    (cond
-      ((and (fx= n 2) (fx<= k 1) (fx= blk 0))
-       (vec (assemble-a-2 x jn jm a-out 0 m) (assemble-b-2 x jn jm b-out 0 m)
-         (if (fx= k 1) (assemble-c-2k1 x jm pn pm c-out 0 m) c-out) ga gb gp))
-      ((and (fx= n 3) (fx= k 0) (fx= blk 0))
-       (vec (assemble-a-3 x jn jm a-out 0 m) (assemble-b-3 x jn jm b-out 0 m) c-out ga gb gp))
-      ((fx>= blk m) (vec a-out b-out c-out ga gb gp))
-      (t (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-                (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0))
-                (nn2 (fx* n n)) (o0 (fx* blk nn2)) (o1 (fx+ o0 nn2))
-                ((a1 !f64-vec) (write-a-block-off jn jm a-out o0 h6 h2-12 0 0 n))
-                ((b1 !f64-vec) (write-b-block-off jn jm b-out o0 o1 h6 h2-12 0 0 n))
-                (nk2 (fx* n k))
-                ((c1 !f64-vec) (if (fx= k 0) c-out
-                                 (write-c-block-off pn pm jm c-out (fx* blk nk2) (fx* (fx+ blk 1) nk2) o0 h6 h2-12 0 0 n k))))
-           (assemble-blocks-raw x jn jm pn pm a1 b1 c1 ga gb gp (fx+ blk 1) m n k)))))
+    (if (fx>= blk m) (vec a-out b-out c-out ga gb gp)
+      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
+             (h6 (f64/ h 6.0)) (h2-12 (f64/ (f64* h h) 12.0))
+             (nn2 (fx* n n)) (o0 (fx* blk nn2)) (o1 (fx+ o0 nn2))
+             ((a1 !f64-vec) (write-a-block-off jn jm a-out o0 h6 h2-12 0 0 n))
+             ((b1 !f64-vec) (write-b-block-off jn jm b-out o0 o1 h6 h2-12 0 0 n))
+             (nk2 (fx* n k))
+             ((c1 !f64-vec) (if (fx= k 0) c-out
+                              (write-c-block-off pn pm jm c-out (fx* blk nk2) (fx* (fx+ blk 1) nk2) o0 h6 h2-12 0 0 n k))))
+        (assemble-blocks-raw x jn jm pn pm a1 b1 c1 ga gb gp (fx+ blk 1) m n k))))
 
   ;; Core batch Jacobian block assembly returning raw (vec a b c ga gb gp) for direct factoring or CollocJac wrapping.
   (def- colloc-jac-vec-blocks ((vfun BvpOdeBatchFn) (bc BvpBcFn) (x f64-vec) (xm f64-vec) (y f64-vec) (p f64-vec)
@@ -1375,9 +1056,6 @@
                           (fx= (abd/bvp-narrow (colloceval-k ev)) k)))
                  (fx< nk 0) (fx< nxnn 0) (fx< mnn 0) (fx< nxnk 0) (fx< mnk 0))
                (r/Err "bvp: mismatched CollocEval or Jacobian exceeds max-lanes"))
-              ((and (fx>= mnn 1680) (fx<= mnn 12000))
-               (let ((xm (build-xmid-vec x (f64-vec-make m 0.0) 0 m)))
-                 (with-arena (colloc-jac-vec-core vfun bc x xm y p ev m nn k nx nxnn mnn nxnk mnk))))
               (t (colloc-jac-vec-core vfun bc x (build-xmid-vec x (f64-vec-make m 0.0) 0 m) y p ev m nn k nx nxnn mnn nxnk mnk))))))))
 
   ;; Builds Lobatto quadrature points xq[i] = x[i] + tv*(x[i+1] - x[i]) in 256-bit AVX2.
@@ -1386,48 +1064,6 @@
       (let ((x0 (f64-vec-ref x i)))
         (build-xq-vec x tv (f64-vec-set xq i (f64+ x0 (f64* tv (f64- (f64-vec-ref x (fx+ i 1)) x0)))) (fx+ i 1) m))))
 
-  ;; 6-GPR single-!f64-vec #505-BCE Hermite evaluator at local coordinate tv for n=2 (zero TLS spills!).
-  (def- build-hermite-2 ((x f64-vec) (y f64-vec) (fn f64-vec) (out !f64-vec) (blk i64) (m i64) (tv f64)) -> f64-vec
-    (if (fx>= blk m) out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (o0 (fxshl blk 1)) (o1 (fx+ o0 2)) (o0b (fx+ o0 1)) (o1b (fx+ o1 1))
-             (y0a (f64-vec-ref y o0)) (y1a (f64-vec-ref y o1)) (f0a (f64-vec-ref fn o0)) (f1a (f64-vec-ref fn o1))
-             (dya (f64- y1a y0a)) (a1a (f64* h f0a))
-             (a2a (f64- (f64* 3.0 dya) (f64* h (f64+ (f64* 2.0 f0a) f1a))))
-             (a3a (f64- (f64* h (f64+ f0a f1a)) (f64* 2.0 dya)))
-             (y0b (f64-vec-ref y o0b)) (y1b (f64-vec-ref y o1b)) (f0b (f64-vec-ref fn o0b)) (f1b (f64-vec-ref fn o1b))
-             (dyb (f64- y1b y0b)) (a1b (f64* h f0b))
-             (a2b (f64- (f64* 3.0 dyb) (f64* h (f64+ (f64* 2.0 f0b) f1b))))
-             (a3b (f64- (f64* h (f64+ f0b f1b)) (f64* 2.0 dyb)))
-             (pa (f64+ y0a (f64* tv (f64+ a1a (f64* tv (f64+ a2a (f64* tv a3a)))))))
-             (pb (f64+ y0b (f64* tv (f64+ a1b (f64* tv (f64+ a2b (f64* tv a3b))))))))
-        (build-hermite-2 x y fn (f64-vec-set (f64-vec-set out o0 pa) o0b pb) (fx+ blk 1) m tv))))
-
-  ;; 6-GPR single-!f64-vec #505-BCE Hermite evaluator at local coordinate tv for n=3 (zero TLS spills!).
-  (def- build-hermite-3 ((x f64-vec) (y f64-vec) (fn f64-vec) (out !f64-vec) (blk i64) (m i64) (tv f64)) -> f64-vec
-    (if (fx>= blk m) out
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-             (o0 (fx* blk 3)) (o1 (fx+ o0 3))
-             (y0a (f64-vec-ref y o0)) (y1a (f64-vec-ref y o1)) (f0a (f64-vec-ref fn o0)) (f1a (f64-vec-ref fn o1))
-             (dya (f64- y1a y0a)) (a1a (f64* h f0a))
-             (a2a (f64- (f64* 3.0 dya) (f64* h (f64+ (f64* 2.0 f0a) f1a))))
-             (a3a (f64- (f64* h (f64+ f0a f1a)) (f64* 2.0 dya)))
-             (y0b (f64-vec-ref y (fx+ o0 1))) (y1b (f64-vec-ref y (fx+ o1 1)))
-             (f0b (f64-vec-ref fn (fx+ o0 1))) (f1b (f64-vec-ref fn (fx+ o1 1)))
-             (dyb (f64- y1b y0b)) (a1b (f64* h f0b))
-             (a2b (f64- (f64* 3.0 dyb) (f64* h (f64+ (f64* 2.0 f0b) f1b))))
-             (a3b (f64- (f64* h (f64+ f0b f1b)) (f64* 2.0 dyb)))
-             (y0c (f64-vec-ref y (fx+ o0 2))) (y1c (f64-vec-ref y (fx+ o1 2)))
-             (f0c (f64-vec-ref fn (fx+ o0 2))) (f1c (f64-vec-ref fn (fx+ o1 2)))
-             (dyc (f64- y1c y0c)) (a1c (f64* h f0c))
-             (a2c (f64- (f64* 3.0 dyc) (f64* h (f64+ (f64* 2.0 f0c) f1c))))
-             (a3c (f64- (f64* h (f64+ f0c f1c)) (f64* 2.0 dyc)))
-             (pa (f64+ y0a (f64* tv (f64+ a1a (f64* tv (f64+ a2a (f64* tv a3a)))))))
-             (pb (f64+ y0b (f64* tv (f64+ a1b (f64* tv (f64+ a2b (f64* tv a3b)))))))
-             (pc (f64+ y0c (f64* tv (f64+ a1c (f64* tv (f64+ a2c (f64* tv a3c))))))))
-        (build-hermite-3 x y fn (f64-vec-set (f64-vec-set (f64-vec-set out o0 pa) (fx+ o0 1) pb) (fx+ o0 2) pc)
-          (fx+ blk 1) m tv))))
-
   ;; Evaluates cubic Hermite states S(x_i + tv*h) across all m intervals into out[0..m*n).
   (def- build-hermite-all ((x f64-vec) (y f64-vec) (fn f64-vec) (tv f64) (out !f64-vec)
                            (blk i64) (m i64) (n i64)) -> f64-vec
@@ -1435,65 +1071,14 @@
       (let ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))) (o0 (fx* blk n)))
         (build-hermite-all x y fn tv (hermite-val-into y fn out o0 o0 h tv 0 n) (fx+ blk 1) m n))))
 
-  ;; Inline 5-point Gauss-Lobatto weighted squared residual contribution for one component j0 (next node j1).
-  (defmacro lob-q-step (y fn f1 f3 res fm j0 j1 h inv-h t1 t3 q1 q2 q3 body)
-    `(let* ((y0# (f64-vec-ref ,y ,j0)) (y1# (f64-vec-ref ,y ,j1))
-            (fn0# (f64-vec-ref ,fn ,j0)) (fn1# (f64-vec-ref ,fn ,j1))
-            (dy# (f64- y1# y0#)) (a1# (f64* ,h fn0#))
-            (a2# (f64- (f64* 3.0 dy#) (f64* ,h (f64+ (f64* 2.0 fn0#) fn1#))))
-            (a3# (f64- (f64* ,h (f64+ fn0# fn1#)) (f64* 2.0 dy#)))
-            (sp1# (f64* ,inv-h (f64+ a1# (f64* ,t1 (f64+ (f64* 2.0 a2#) (f64* 3.0 (f64* ,t1 a3#)))))))
-            (sp3# (f64* ,inv-h (f64+ a1# (f64* ,t3 (f64+ (f64* 2.0 a2#) (f64* 3.0 (f64* ,t3 a3#)))))))
-            (fj1# (f64-vec-ref ,f1 ,j0)) (fj3# (f64-vec-ref ,f3 ,j0)) (fjm# (f64-vec-ref ,fm ,j0))
-            (r1# (f64/ (f64- sp1# fj1#) (f64+ 1.0 (abs-f64 fj1#))))
-            (r2# (f64/ (f64* 1.5 (f64-vec-ref ,res ,j0)) (f64* ,h (f64+ 1.0 (abs-f64 fjm#)))))
-            (r3# (f64/ (f64- sp3# fj3#) (f64+ 1.0 (abs-f64 fj3#))))
-            (,q1 (f64+ ,q1 (f64* r1# r1#)))
-            (,q2 (f64+ ,q2 (f64* r2# r2#)))
-            (,q3 (f64+ ,q3 (f64* r3# r3#))))
-       ,body))
-
-  ;; Inline #505-BCE 5-point Gauss-Lobatto L2 residual norm loop for n=2 (direct rms return enables full BCE).
-  ;; Direct-param hoisted-constant #505-BCE 5-point Gauss-Lobatto L2 residual norm loop for n=2 (full BCE + 0 sqrtsd/divsd consts!).
-  (def- lobatto-rms-vec-2 ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res f64-vec)
-                           (f1 f64-vec) (f3 f64-vec) (rms !f64-vec) (blk i64) (m i64)
-                           (t1 f64) (t3 f64) (w1 f64) (w2 f64)) -> f64-vec
-    (if (fx>= blk m) rms
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))) (inv-h (f64/ 1.0 h))
-             (o0 (fxshl blk 1)) (o1 (fx+ o0 2)) (q1 0.0) (q2 0.0) (q3 0.0))
-        (lob-q-step y fn f1 f3 res fm o0 o1 h inv-h t1 t3 q1 q2 q3
-          (lob-q-step y fn f1 f3 res fm (fx+ o0 1) (fx+ o1 1) h inv-h t1 t3 q1 q2 q3
-            (let ((val (f64sqrt (max-f64 0.0 (f64+ (f64* w1 (f64+ q1 q3)) (f64* w2 q2))))))
-              (lobatto-rms-vec-2 x y fn fm res f1 f3 (f64-vec-set rms blk val) (fx+ blk 1) m t1 t3 w1 w2)))))))
-
-  ;; Direct-param hoisted-constant #505-BCE 5-point Gauss-Lobatto L2 residual norm loop for n=3 (full BCE + 0 sqrtsd/divsd consts!).
-  (def- lobatto-rms-vec-3 ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res f64-vec)
-                           (f1 f64-vec) (f3 f64-vec) (rms !f64-vec) (blk i64) (m i64)
-                           (t1 f64) (t3 f64) (w1 f64) (w2 f64)) -> f64-vec
-    (if (fx>= blk m) rms
-      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk))) (inv-h (f64/ 1.0 h))
-             (o0 (fx* blk 3)) (o1 (fx+ o0 3)) (q1 0.0) (q2 0.0) (q3 0.0))
-        (lob-q-step y fn f1 f3 res fm o0 o1 h inv-h t1 t3 q1 q2 q3
-          (lob-q-step y fn f1 f3 res fm (fx+ o0 1) (fx+ o1 1) h inv-h t1 t3 q1 q2 q3
-            (lob-q-step y fn f1 f3 res fm (fx+ o0 2) (fx+ o1 2) h inv-h t1 t3 q1 q2 q3
-              (let ((val (f64sqrt (max-f64 0.0 (f64+ (f64* w1 (f64+ q1 q3)) (f64* w2 q2))))))
-                (lobatto-rms-vec-3 x y fn fm res f1 f3 (f64-vec-set rms blk val) (fx+ blk 1) m t1 t3 w1 w2))))))))
-
   ;; Computes 5-point Gauss-Lobatto L2 residual norms across all m intervals from pre-evaluated f1 and f3 arrays.
   (def- lobatto-rms-from-f ((x f64-vec) (y f64-vec) (fn f64-vec) (fm f64-vec) (res f64-vec)
                             (f1 f64-vec) (f3 f64-vec) (rms !f64-vec) (blk i64) (m i64) (n i64)) -> (r/Result f64-vec str)
-    (cond
-      ((and (fx= n 2) (fx= blk 0))
-       (finish-rms-vec (lobatto-rms-vec-2 x y fn fm res f1 f3 rms 0 m
-                         (lobatto-t1) (lobatto-t3) (f64/ 49.0 180.0) (f64/ 16.0 45.0))))
-      ((and (fx= n 3) (fx= blk 0))
-       (finish-rms-vec (lobatto-rms-vec-3 x y fn fm res f1 f3 rms 0 m
-                         (lobatto-t1) (lobatto-t3) (f64/ 49.0 180.0) (f64/ 16.0 45.0))))
-      ((fx>= blk m) (finish-rms-vec rms))
-      (t (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
-                (inv-h (f64/ 1.0 h)) (o0 (fx* blk n))
-                (val (lobatto-quad-off y fn f1 f3 res fm o0 h inv-h 0 n 0.0 0.0 0.0)))
-           (lobatto-rms-from-f x y fn fm res f1 f3 (f64-vec-set rms blk val) (fx+ blk 1) m n)))))
+    (if (fx>= blk m) (finish-rms-vec rms)
+      (let* ((h (f64- (f64-vec-ref x (fx+ blk 1)) (f64-vec-ref x blk)))
+             (inv-h (f64/ 1.0 h)) (o0 (fx* blk n))
+             (val (lobatto-quad-off y fn f1 f3 res fm o0 h inv-h 0 n 0.0 0.0 0.0)))
+        (lobatto-rms-from-f x y fn fm res f1 f3 (f64-vec-set rms blk val) (fx+ blk 1) m n))))
 
   ;; Fused 5-point Gauss-Lobatto quadrature integral reading f1 and f3 from flat offset o0+j.
   (def- lobatto-quad-off ((y f64-vec) (fn f64-vec) (f1 f64-vec) (f3 f64-vec) (res f64-vec) (fm f64-vec)
@@ -1518,18 +1103,14 @@
         (lobatto-quad-off y fn f1 f3 res fm o0 h inv-h (fx+ j 1) n
           (f64+ q1 (f64* r1 r1)) (f64+ q2 (f64* r2 r2)) (f64+ q3 (f64* r3 r3))))))
 
-  ;; Core body of bvp-lobatto-rms-residuals-vec shared by direct, session, and arena-wrapped paths.
+  ;; Core body of bvp-lobatto-rms-residuals-vec shared by direct and session paths.
   (def- lobatto-rms-vec-core ((vfun BvpOdeBatchFn) (x f64-vec) (xq1 f64-vec) (xq3 f64-vec) (xq-ok bool)
                                (y f64-vec) (p f64-vec) (ev CollocEval) (m i64) (nn i64) (mn i64)) -> (r/Result f64-vec str)
     (let* ((fn (colloceval-f-nodes ev))
            (fm (colloceval-f-mid ev))
            (res (colloceval-res ev))
-           (s1 (cond ((fx= nn 2) (build-hermite-2 x y fn (f64-vec-make mn 0.0) 0 m (lobatto-t1)))
-                     ((fx= nn 3) (build-hermite-3 x y fn (f64-vec-make mn 0.0) 0 m (lobatto-t1)))
-                     (t (build-hermite-all x y fn (lobatto-t1) (f64-vec-make mn 0.0) 0 m nn))))
-           (s3 (cond ((fx= nn 2) (build-hermite-2 x y fn (f64-vec-make mn 0.0) 0 m (lobatto-t3)))
-                     ((fx= nn 3) (build-hermite-3 x y fn (f64-vec-make mn 0.0) 0 m (lobatto-t3)))
-                     (t (build-hermite-all x y fn (lobatto-t3) (f64-vec-make mn 0.0) 0 m nn)))))
+           (s1 (build-hermite-all x y fn (lobatto-t1) (f64-vec-make mn 0.0) 0 m nn))
+           (s3 (build-hermite-all x y fn (lobatto-t3) (f64-vec-make mn 0.0) 0 m nn)))
       (if (not (and (or xq-ok (vec-fin? xq1)) (vec-fin? s1)))
         (r/Err "bvp: nonfinite ODE evaluation point")
         (let ((f1 (vfun xq1 s1 p m)))
@@ -1561,9 +1142,7 @@
                (r/Err "bvp: CollocEval dimensions do not match problem"))
               (t (let ((xq1 (build-xq-vec x (lobatto-t1) (f64-vec-make m 0.0) 0 m))
                        (xq3 (build-xq-vec x (lobatto-t3) (f64-vec-make m 0.0) 0 m)))
-                   (if (and (fx<= mn 12000) (let ((mnn (fx* mn nn))) (and (fx>= mnn 1680) (fx<= mnn 12000))))
-                     (with-arena (lobatto-rms-vec-core vfun x xq1 xq3 nil y p ev m nn mn))
-                     (lobatto-rms-vec-core vfun x xq1 xq3 nil y p ev m nn mn))))))))))
+                   (lobatto-rms-vec-core vfun x xq1 xq3 nil y p ev m nn mn)))))))))
 
   ;; Counts newly inserted points and newly split sub-intervals across [0..m-1].
   (def- count-inserts-split ((x f64-vec) (rms-res f64-vec) (ins !i64-vec) (i i64) (m i64)
@@ -1592,127 +1171,14 @@
                   (if (vec-fin? rf) (r/Ok (make-colloceval rf fn ym fm new-m nn kk))
                     (r/Err "bvp: nonfinite collocation residual"))))))))))
 
-  ;; Inline cubic Hermite value for one component at local coordinate tv (zero function calls).
-  (defmacro hval-1 (y0 y1 f0 f1 h tv)
-    `(let* ((y0# ,y0) (dy# (f64- ,y1 y0#)) (h# ,h) (f0# ,f0) (f1# ,f1) (t# ,tv)
-            (a1# (f64* h# f0#)) (a2# (f64- (f64* 3.0 dy#) (f64* h# (f64+ (f64* 2.0 f0#) f1#))))
-            (a3# (f64- (f64* h# (f64+ f0# f1#)) (f64* 2.0 dy#))))
-       (f64+ y0# (f64* t# (f64+ a1# (f64* t# (f64+ a2# (f64* t# a3#))))))))
-
-  ;; Single-loop n=2 node refinement + new-node packer (zero hermite-val-into/copy-lanes calls!).
-  (def- refine-pack-2 ((x f64-vec) (y f64-vec) (fn f64-vec) (ins i64-vec)
-                       (xn !f64-vec) (yn !f64-vec) (xi !f64-vec) (yi !f64-vec)
-                       (i i64) (dst i64) (idst i64) (m i64)) -> (vec f64-vec)
-    (if (fx>= i m)
-      (let ((mo (fxshl m 1)) (do (fxshl dst 1)))
-        (vec (f64-vec-set xn dst (f64-vec-ref x m))
-          (f64-vec-set (f64-vec-set yn do (f64-vec-ref y mo)) (fx+ do 1) (f64-vec-ref y (fx+ mo 1))) xi yi))
-      (let* ((x0 (f64-vec-ref x i)) (x1 (f64-vec-ref x (fx+ i 1))) (h (f64- x1 x0))
-             (o0 (fxshl i 1)) (o1 (fx+ o0 2)) (d0 (fxshl dst 1)) (cnt (i64-vec-ref ins i))
-             (y0a (f64-vec-ref y o0)) (y0b (f64-vec-ref y (fx+ o0 1)))
-             ((xn0 !f64-vec) (f64-vec-set xn dst x0))
-             ((yn0 !f64-vec) (f64-vec-set (f64-vec-set yn d0 y0a) (fx+ d0 1) y0b)))
-        (cond
-          ((fx= cnt 0) (refine-pack-2 x y fn ins xn0 yn0 xi yi (fx+ i 1) (fx+ dst 1) idst m))
-          ((fx= cnt 1)
-           (let* ((xm (f64+ x0 (f64* 0.5 h))) (io (fxshl idst 1))
-                  (pa (hval-1 y0a (f64-vec-ref y o1) (f64-vec-ref fn o0) (f64-vec-ref fn o1) h 0.5))
-                  (pb (hval-1 y0b (f64-vec-ref y (fx+ o1 1)) (f64-vec-ref fn (fx+ o0 1)) (f64-vec-ref fn (fx+ o1 1)) h 0.5)))
-             (refine-pack-2 x y fn ins (f64-vec-set xn0 (fx+ dst 1) xm)
-               (f64-vec-set (f64-vec-set yn0 (fx+ d0 2) pa) (fx+ d0 3) pb)
-               (f64-vec-set xi idst xm) (f64-vec-set (f64-vec-set yi io pa) (fx+ io 1) pb)
-               (fx+ i 1) (fx+ dst 2) (fx+ idst 1) m)))
-          (t
-           (let* ((h3 (f64/ h 3.0)) (xa (f64+ x0 h3)) (xb (f64+ x0 (f64* 2.0 h3))) (io (fxshl idst 1))
-                  (y1a (f64-vec-ref y o1)) (y1b (f64-vec-ref y (fx+ o1 1)))
-                  (f0a (f64-vec-ref fn o0)) (f0b (f64-vec-ref fn (fx+ o0 1)))
-                  (f1a (f64-vec-ref fn o1)) (f1b (f64-vec-ref fn (fx+ o1 1)))
-                  (t1 (f64/ 1.0 3.0)) (t2 (f64/ 2.0 3.0))
-                  (pa (hval-1 y0a y1a f0a f1a h t1)) (pb (hval-1 y0b y1b f0b f1b h t1))
-                  (qa (hval-1 y0a y1a f0a f1a h t2)) (qb (hval-1 y0b y1b f0b f1b h t2)))
-             (refine-pack-2 x y fn ins
-               (f64-vec-set (f64-vec-set xn0 (fx+ dst 1) xa) (fx+ dst 2) xb)
-               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set yn0 (fx+ d0 2) pa) (fx+ d0 3) pb) (fx+ d0 4) qa) (fx+ d0 5) qb)
-               (f64-vec-set (f64-vec-set xi idst xa) (fx+ idst 1) xb)
-               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set yi io pa) (fx+ io 1) pb) (fx+ io 2) qa) (fx+ io 3) qb)
-               (fx+ i 1) (fx+ dst 3) (fx+ idst 2) m)))))))
-
-  ;; Compact 3-store bw-coalesced n=2 split-midpoint collector (paired with #505-BCE build-ymid-2; ~200 insns!).
-  (def- pack-sp-mids-2 ((xn f64-vec) (ymn f64-vec) (ins i64-vec) (xms !f64-vec) (yms !f64-vec)
-                        (i i64) (dst i64) (sdst i64) (sub i64) (m i64)) -> (pair f64-vec f64-vec)
-    (if (fx>= i m) (cons xms yms)
-      (let ((cnt (i64-vec-ref ins i)))
-        (if (fx= cnt 0)
-          (pack-sp-mids-2 xn ymn ins xms yms (fx+ i 1) (fx+ dst 1) sdst 0 m)
-          (let* ((d (fx+ dst sub)) (sd (fx+ sdst sub)) (o0 (fxshl d 1)) (so (fxshl sd 1))
-                 (x0 (f64-vec-ref xn d))
-                 (xm (f64+ x0 (f64* 0.5 (f64- (f64-vec-ref xn (fx+ d 1)) x0))))
-                 ((xms1 !f64-vec) (f64-vec-set xms sd xm))
-                 ((yms1 !f64-vec) (f64-vec-set (f64-vec-set yms so (f64-vec-ref ymn o0))
-                                    (fx+ so 1) (f64-vec-ref ymn (fx+ o0 1)))))
-            (if (fx< sub cnt)
-              (pack-sp-mids-2 xn ymn ins xms1 yms1 i dst sdst (fx+ sub 1) m)
-              (pack-sp-mids-2 xn ymn ins xms1 yms1 (fx+ i 1) (fx+ d 1) (fx+ sd 1) 0 m)))))))
-
-  ;; Fast inline n=2 node-derivative merger (zero copy-lanes calls, replaces slow generic refine-merge-fn on layer!).
-  (def- refine-merge-fn-2 ((fn-old f64-vec) (fn-ins f64-vec) (ins i64-vec) (fnn !f64-vec)
-                           (i i64) (dst i64) (idst i64) (m i64)) -> f64-vec
-    (if (fx>= i m)
-      (let ((mo (fxshl m 1)) (do (fxshl dst 1)))
-        (f64-vec-set (f64-vec-set fnn do (f64-vec-ref fn-old mo)) (fx+ do 1) (f64-vec-ref fn-old (fx+ mo 1))))
-      (let* ((cnt (i64-vec-ref ins i)) (io (fxshl i 1)) (do (fxshl dst 1))
-             ((f0 !f64-vec) (f64-vec-set (f64-vec-set fnn do (f64-vec-ref fn-old io))
-                              (fx+ do 1) (f64-vec-ref fn-old (fx+ io 1)))))
-        (cond
-          ((fx= cnt 0) (refine-merge-fn-2 fn-old fn-ins ins f0 (fx+ i 1) (fx+ dst 1) idst m))
-          ((fx= cnt 1)
-           (let ((k0 (fxshl idst 1)))
-             (refine-merge-fn-2 fn-old fn-ins ins
-               (f64-vec-set (f64-vec-set f0 (fx+ do 2) (f64-vec-ref fn-ins k0)) (fx+ do 3) (f64-vec-ref fn-ins (fx+ k0 1)))
-               (fx+ i 1) (fx+ dst 2) (fx+ idst 1) m)))
-          (t
-           (let ((k0 (fxshl idst 1)))
-             (refine-merge-fn-2 fn-old fn-ins ins
-               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set f0
-                 (fx+ do 2) (f64-vec-ref fn-ins k0)) (fx+ do 3) (f64-vec-ref fn-ins (fx+ k0 1)))
-                 (fx+ do 4) (f64-vec-ref fn-ins (fx+ k0 2))) (fx+ do 5) (f64-vec-ref fn-ins (fx+ k0 3)))
-               (fx+ i 1) (fx+ dst 3) (fx+ idst 2) m)))))))
-
-  ;; Lean single-!f64-vec n=2 midpoint-derivative merger (paired with #505-BCE build-res-2, replaces 2,591-insn bloat!).
-  (def- refine-merge-fm-2 ((fm-old f64-vec) (fm-sp f64-vec) (ins i64-vec) (fmn !f64-vec)
-                           (i i64) (dst i64) (sdst i64) (m i64)) -> f64-vec
-    (if (fx>= i m) fmn
-      (let ((cnt (i64-vec-ref ins i)) (do (fxshl dst 1)))
-        (cond
-          ((fx= cnt 0)
-           (let ((io (fxshl i 1)))
-             (refine-merge-fm-2 fm-old fm-sp ins
-               (f64-vec-set (f64-vec-set fmn do (f64-vec-ref fm-old io)) (fx+ do 1) (f64-vec-ref fm-old (fx+ io 1)))
-               (fx+ i 1) (fx+ dst 1) sdst m)))
-          ((fx= cnt 1)
-           (let ((so (fxshl sdst 1)))
-             (refine-merge-fm-2 fm-old fm-sp ins
-               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fmn
-                 do (f64-vec-ref fm-sp so)) (fx+ do 1) (f64-vec-ref fm-sp (fx+ so 1)))
-                 (fx+ do 2) (f64-vec-ref fm-sp (fx+ so 2))) (fx+ do 3) (f64-vec-ref fm-sp (fx+ so 3)))
-               (fx+ i 1) (fx+ dst 2) (fx+ sdst 2) m)))
-          (t
-           (let ((so (fxshl sdst 1)))
-             (refine-merge-fm-2 fm-old fm-sp ins
-               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set fmn
-                 do (f64-vec-ref fm-sp so)) (fx+ do 1) (f64-vec-ref fm-sp (fx+ so 1)))
-                 (fx+ do 2) (f64-vec-ref fm-sp (fx+ so 2))) (fx+ do 3) (f64-vec-ref fm-sp (fx+ so 3)))
-                 (fx+ do 4) (f64-vec-ref fm-sp (fx+ so 4))) (fx+ do 5) (f64-vec-ref fm-sp (fx+ so 5)))
-               (fx+ i 1) (fx+ dst 3) (fx+ sdst 3) m)))))))
-
-  ;; Session-certified adaptive refinement that reuses unchanged node/midpoint ODE evaluations bit-for-bit.
+  ;; Session-certified adaptive refinement using compact bit-exact mesh refinement and evaluation.
   (def- (refine-inc-vec lim-t) ((vfun BvpOdeBatchFn) (x f64-vec) (y f64-vec) (p f64-vec) (ev CollocEval)
                                 (rms f64-vec) (tol f64) (max-nodes i64) (m i64) (nn i64) (kk i64)
                                 (cap i64) (mnodes i64) (limits lim-t))
       -> (r/Result (tuple f64-vec f64-vec int CollocEval (r/Option MeshSession)) str)
-    (let* ((nx (fx+ m 1)) (nk (fx+ nn kk))
+    (let* ((nx (fx+ m 1))
            (cs (count-inserts-split x rms (i64-vec-make m 0) 0 m tol 0 0))
-           (ins (at cs 0)) (tot (at cs 1)) (spm (at cs 2)))
+           (ins (at cs 0)) (tot (at cs 1)))
       (if (fx<= tot 0)
         (if (and (vec-fin? (colloceval-res ev)) (vec-fin? (colloceval-f-nodes ev))
               (vec-fin? (colloceval-y-mid ev)) (vec-fin? (colloceval-f-mid ev)))
@@ -1725,49 +1191,19 @@
                (new-nv (if (fx< new-yn 0) -1 (abd/bvp-checked-add new-yn kk cap))))
           (if (or (fx< new-nx 0) (fx< new-yn 0) (fx< new-nv 0))
             (r/Err "bvp: max_nodes exceeded")
-            (let* ((fn-old (colloceval-f-nodes ev)) (fm-old (colloceval-f-mid ev)) (res-old (colloceval-res ev)))
-              (if (not (fx= nn 2))
-                (match (refine-fill-loop x y fn-old ins (f64-vec-make new-nx 0.0) (f64-vec-make new-yn 0.0) 0 0 m nn tot)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok rf0)
-                   (let ((xn (at rf0 0)) (yn-new (at rf0 1)))
-                     (match (refine-eval-gen vfun xn yn-new p res-old m new-m nn kk new-nx new-yn new-mn new-nv)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok ev-new)
-                        (let* ((ms-next (if (fx< new-nx 512)
-                                          (match (build-mesh-session-cert xn nn kk cap mnodes limits)
-                                            ((r/Ok ms) (r/Some ms)) ((r/Err _) (r/None))) (r/None)))
-                               ((out (tuple f64-vec f64-vec int CollocEval (r/Option MeshSession))) (vec xn yn-new tot ev-new ms-next)))
-                          (r/Ok out)))))))
-                (let* ((pk (refine-pack-2 x y fn-old ins (f64-vec-make new-nx 0.0) (f64-vec-make new-yn 0.0)
-                             (f64-vec-make tot 0.0) (f64-vec-make (fxshl tot 1) 0.0) 0 0 0 m))
-                       (xn (at pk 0)) (yn-new (at pk 1)) (xi (at pk 2)) (yi (at pk 3)))
-                  (if (not (and (vec-fin? xn) (vec-fin? yn-new)))
-                    (r/Err "bvp: nonfinite refined mesh")
-                    (let ((fn-ins (vfun xi yi p tot)))
-                      (if (not (and (fx= (f64-vec-len fn-ins) (fxshl tot 1)) (vec-fin? fn-ins)))
-                        (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
-                        (let* ((fnn (refine-merge-fn-2 fn-old fn-ins ins (f64-vec-make new-yn 0.0) 0 0 0 m))
-                               (ymn (build-ymid-2 xn yn-new fnn (f64-vec-make new-mn 0.0) 0 new-m))
-                               (sp (pack-sp-mids-2 xn ymn ins (f64-vec-make spm 0.0) (f64-vec-make (fxshl spm 1) 0.0) 0 0 0 0 m))
-                               (xms (car sp)) (yms (cdr sp)))
-                          (if (not (and (vec-fin? xms) (vec-fin? yms)))
-                            (r/Err "bvp: nonfinite ODE evaluation point")
-                            (let ((fm-sp (vfun xms yms p spm)))
-                              (if (not (and (fx= (f64-vec-len fm-sp) (fxshl spm 1)) (vec-fin? fm-sp)))
-                                (r/Err "bvp: ODE callback returned wrong length or nonfinite value")
-                                (let* ((fmn (refine-merge-fm-2 fm-old fm-sp ins (f64-vec-make new-mn 0.0) 0 0 0 m))
-                                       ((r0 !f64-vec) (build-res-2 xn yn-new fnn fmn (f64-vec-make new-nv 0.0) 0 new-m))
-                                       (resn (copy-lanes res-old (fxshl m 1) r0 new-mn nk 0)))
-                                  (if (not (vec-fin? resn))
-                                    (r/Err "bvp: nonfinite collocation residual")
-                                    (let* ((ev-new (make-colloceval resn fnn ymn fmn new-m 2 kk))
-                                           (ms-next (if (fx< new-nx 512)
-                                                      (match (build-mesh-session-cert xn 2 kk cap mnodes limits)
-                                                        ((r/Ok ms) (r/Some ms)) ((r/Err _) (r/None))) (r/None)))
-                                           ((out (tuple f64-vec f64-vec int CollocEval (r/Option MeshSession)))
-                                            (vec xn yn-new tot ev-new ms-next)))
-                                      (r/Ok out)))))))))))))))))))
+            (let ((fn-old (colloceval-f-nodes ev)) (res-old (colloceval-res ev)))
+              (match (refine-fill-loop x y fn-old ins (f64-vec-make new-nx 0.0) (f64-vec-make new-yn 0.0) 0 0 m nn tot)
+                ((r/Err e) (r/Err e))
+                ((r/Ok rf0)
+                 (let ((xn (at rf0 0)) (yn-new (at rf0 1)))
+                   (match (refine-eval-gen vfun xn yn-new p res-old m new-m nn kk new-nx new-yn new-mn new-nv)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok ev-new)
+                      (let* ((ms-next (if (fx< new-nx 512)
+                                        (match (build-mesh-session-cert xn nn kk cap mnodes limits)
+                                          ((r/Ok ms) (r/Some ms)) ((r/Err _) (r/None))) (r/None)))
+                             ((out (tuple f64-vec f64-vec int CollocEval (r/Option MeshSession))) (vec xn yn-new tot ev-new ms-next)))
+                        (r/Ok out)))))))))))))
 
   ;; O(1) structural and vector-length certification of CollocEval against a MeshSession's dimensions.
   (def- sess-eval-ok? ((ev CollocEval) (m i64) (nn i64) (kk i64) (nvars i64) (yn i64) (mn i64)) -> bool
@@ -1814,9 +1250,7 @@
                     (cond
                       ((not (sess-eval-ok? ev m nn kk nvars yn mn)) (r/Err "bvp: invalid CollocEval"))
                       ((not (sess-yp-ok? y p yn kk)) (r/Err "bvp: state or parameter vector mismatch"))
-                      (t (match (if (and (fx>= mnn 1680) (fx<= mnn 12000))
-                                  (with-arena (colloc-jac-vec-blocks vfun bc x xm y p ev m nn kk nx nxnn mnn nxnk mnk))
-                                  (colloc-jac-vec-blocks vfun bc x xm y p ev m nn kk nx nxnn mnn nxnk mnk))
+                      (t (match (colloc-jac-vec-blocks vfun bc x xm y p ev m nn kk nx nxnn mnn nxnk mnk)
                            ((r/Err e) (r/Err e))
                            ((r/Ok blks)
                             (abd/bvp-abd-factor-solver (at blks 0) (at blks 1) (at blks 2)
