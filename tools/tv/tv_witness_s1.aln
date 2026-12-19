@@ -1,0 +1,31 @@
+;;; tools/tv/tv_witness_s1.aln -- Untrusted-Data Stage 1 Witness Synthesizer (O(F) hash-set lookup!)
+
+(module tv_witness_s1
+  (import str :as s)
+  (export synth-stage1-witness)
+
+  ;; O(N) line-based function name scanner (zero quadratic string slicing!).
+  (def- scan-fn-lines ((lns (list str)) (acc (list str))) -> (list str)
+    (if (null lns) (reverse acc)
+      (let* ((ln (s/trim (car lns))) (n (len ln)))
+        (scan-fn-lines (cdr lns)
+          (if (and (fx> n 7) (equal (sub ln 0 6) "(func "))
+            (let* ((rest (sub ln 6 n)) (sp (s/index-of rest " ")))
+              (if (fx> sp 0) (cons (sub rest 0 sp) acc) acc))
+            acc)))))
+
+  (def- to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (to-set (cdr xs) (put m (car xs) t))))
+
+  (def- build-hints ((sfns (list str)) (oset (map str bool)) (acc (list str))) -> (list str)
+    (if (null sfns) (reverse acc)
+      (let ((f (car sfns)))
+        (build-hints (cdr sfns) oset
+          (if (has oset f) (cons (cat "(\"" f "\" \"" f "\")") acc) acc)))))
+
+  (def synth-stage1-witness ((hmod-txt str) (lmod-txt str)) -> str
+    (let* ((sfns (scan-fn-lines (s/split-lines hmod-txt) nil))
+           (ofns (scan-fn-lines (s/split-lines lmod-txt) nil))
+           (oset (to-set ofns (map)))
+           (hints (build-hints sfns oset nil)))
+      (cat "(tv-wit-v1 (stage 1) (fn-map (" (string-join hints " ") ")))\n"))))

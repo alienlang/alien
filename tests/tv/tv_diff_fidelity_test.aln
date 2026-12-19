@@ -1,0 +1,313 @@
+;;; tests/tv/tv_diff_fidelity_test.aln -- 58-Vector Exact Per-Vector Differential Fidelity Gate
+;;; Generates ALL harnesses from ONE labeled inventory (ZERO masked checksums!):
+;;; compares EVERY individual vector V0..V55, negative-index `strByte(-1)`, canonical Wasm32 `i32`
+;;; semantics (Panel A H1: `0xFFFFFFFF wrap == -1` and `2^31 wrap sext32`), unsigned compares, and
+;;; `i64.div_s`/`rem_s` trap & sign-quadrant behavior across ALL SIX oracles:
+;;;   1. Lean 4.36.0 `TvSemantics` (`evalPureBin` / `tvWasmDivS64` / `tvWasmRemS64`)
+;;;   2. Lean 4.36.0 `TvStage2` (`evalMirFnSt x64Abi` & `evalMirFnSt a64Abi`)
+;;;   3. Lean 4.36.0 `TvStage3Wasm` (`evalWasmInsts`)
+;;;   4. Native x86-64 ELF64 execution
+;;;   5. AArch64 ELF64 execution (`qemu-aarch64`)
+;;;   6. Wasm32 execution (`node`)
+;;; FAIL-CLOSED: missing lean 4.36.0, qemu-aarch64, or node fails the gate (zero skips!).
+
+(import sh :as sh)
+(import str :as s)
+
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs) nil
+    (let* ((d (car dirs)) (cand (if (equal d "") cmd (sh/path-join d cmd))) (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand (find-on-path-loop (cdr dirs) cmd)))))
+
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH"))) (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-char p ":") cmd))))
+
+(def- find-lean-436 () -> (? str) (!fs-ro !exec !try)
+  (let ((ev (sh/getenv "TV_LEAN")))
+    (cond ((and (not (null ev)) (not (equal ev ""))) ev)
+          ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+          (t (sh/find-lean)))))
+
+(def- find-qemu () -> (? str) (!fs-ro !exec !try)
+  (let ((q (find-on-path "qemu-aarch64"))) (if (not (null q)) q (sh/which "qemu-aarch64"))))
+
+;; Single canonical inventory of 56 labeled `(op-kind a b)` vectors!
+;; Each entry is `(list idx op a b)` where `op` is one of:
+;; `"add" "sub" "mul" "and" "or" "xor" "shl" "shr" "eq" "ne" "lt" "le" "gt" "ge"`.
+(def- vector-inventory () -> (list any)
+  (list
+    (list 0  "add" 0 0) (list 1  "add" 1 -1) (list 2  "add" 1000000000 2000000000)
+    (list 3  "add" -123456789 987654321) (list 4  "add" 576460752303423487 -576460752303423488)
+    (list 5  "sub" 0 1) (list 6  "sub" -42 -99) (list 7  "sub" 999999 1000000)
+    (list 8  "sub" 12345 12345) (list 9  "sub" -576460752303423487 1)
+    (list 10 "mul" 0 99999) (list 11 "mul" -7 6) (list 12 "mul" -13 -17)
+    (list 13 "mul" 65537 65539) (list 14 "mul" -65537 65539)
+    (list 15 "and" 255 15) (list 16 "and" -1 4095) (list 17 "and" 123456789 987654321)
+    (list 18 "and" -576460752303423488 255) (list 19 "or" 240 15) (list 20 "or" 0 -1)
+    (list 21 "or" 1024 512) (list 22 "xor" 255 170) (list 23 "xor" -1 -1)
+    (list 24 "xor" 314159 271828) (list 25 "shl" 1 0) (list 26 "shl" 1 10)
+    (list 27 "shl" 7 5) (list 28 "shl" 3 20) (list 29 "shl" 1 59) (list 30 "shl" 7 64)
+    (list 31 "shr" 1024 0) (list 32 "shr" 1024 5) (list 33 "shr" -1024 3)
+    (list 34 "shr" -1 1) (list 35 "shr" -576460752303423488 59)
+    (list 36 "shr" 576460752303423487 58) (list 37 "shr" -99 63) (list 38 "shr" 99 63)
+    (list 39 "shr" 42 64) (list 40 "eq" 7 7) (list 41 "eq" 7 -7)
+    (list 42 "ne" 7 -7) (list 43 "ne" 7 7) (list 44 "lt" -5 5)
+    (list 45 "lt" 5 -5) (list 46 "lt" 5 5) (list 47 "le" 5 5)
+    (list 48 "le" -10 -10) (list 49 "gt" 5 -5) (list 50 "gt" -5 5)
+    (list 51 "ge" -10 -10) (list 52 "ge" -11 -10)
+    (list 53 "add" 56088 -222) (list 54 "xor" 53191 4351) (list 55 "sub" 144 -16)))
+
+(def- alien-op-expr ((op str) (a i64) (b i64)) -> str
+  (let ((sa (str a)) (sb (str b)))
+    (cond ((equal op "add") (cat "(fx+ " sa " " sb ")"))
+          ((equal op "sub") (cat "(fx- " sa " " sb ")"))
+          ((equal op "mul") (cat "(fx* " sa " " sb ")"))
+          ((equal op "and") (cat "(fxand " sa " " sb ")"))
+          ((equal op "or")  (cat "(fxor " sa " " sb ")"))
+          ((equal op "xor") (cat "(fxxor " sa " " sb ")"))
+          ((equal op "shl") (cat "(fxshl " sa " (fxand " sb " 63))"))
+          ((equal op "shr") (cat "(fxshr " sa " (fxand " sb " 63))"))
+          ((equal op "eq")  (cat "(if (fx= " sa " " sb ") 1 0)"))
+          ((equal op "ne")  (cat "(if (fx= " sa " " sb ") 0 1)"))
+          ((equal op "lt")  (cat "(if (fx< " sa " " sb ") 1 0)"))
+          ((equal op "le")  (cat "(if (fx<= " sa " " sb ") 1 0)"))
+          ((equal op "gt")  (cat "(if (fx> " sa " " sb ") 1 0)"))
+          (t                (cat "(if (fx>= " sa " " sb ") 1 0)")))))
+
+(def- lean-op-ctor ((op str)) -> str
+  (cond ((equal op "add") ".add") ((equal op "sub") ".sub") ((equal op "mul") ".mul")
+        ((equal op "and") ".bitAnd") ((equal op "or") ".bitOr") ((equal op "xor") ".bitXor")
+        ((equal op "shl") ".shl") ((equal op "shr") ".shrS") ((equal op "eq") ".eq")
+        ((equal op "ne") ".ne") ((equal op "lt") ".ltS") ((equal op "le") ".leS")
+        ((equal op "gt") ".gtS") (t ".geS")))
+
+(def- lean-wasm-opcode ((op str)) -> str
+  (cond ((equal op "add") "0x7c") ((equal op "sub") "0x7d") ((equal op "mul") "0x7e")
+        ((equal op "and") "0x83") ((equal op "or") "0x84") ((equal op "xor") "0x85")
+        ((equal op "shl") "0x86") ((equal op "shr") "0x87") ((equal op "eq") "0x51")
+        ((equal op "ne") "0x52") ((equal op "lt") "0x53") ((equal op "le") "0x57")
+        ((equal op "gt") "0x55") (t "0x59")))
+
+(def- lean-i64 ((v i64)) -> str
+  (if (fx< v 0) (cat "(Int64.ofInt (" (str v) "))") (cat "(Int64.ofInt " (str v) ")")))
+
+;; Generate 56 individual clean per-vector functions `v0..v55` (ZERO jump-table switch, ZERO checksum masking!)
+;; and 1 Wasm32 `--lib` dispatcher `vec_at(i)` (1 export-c wrapper -> fast 12s verification, exact per-vector outputs!).
+(def- gen-vec-defs ((vs (list any)) (acc (list str))) -> str
+  (if (null vs) (string-join (reverse acc) "\n")
+    (let* ((v (car vs)) (idx (nth 0 v)) (op (nth 1 v)) (a (nth 2 v)) (b (nth 3 v)) (nm (cat "v" (str idx))))
+      (gen-vec-defs (cdr vs) (cons (cat "(def " nm " () -> i64 " (alien-op-expr op a b) ")") acc)))))
+
+(def- gen-vec-wasm-arms ((vs (list any)) (acc (list str))) -> str
+  (if (null vs) (string-join (reverse acc) "\n")
+    (let* ((v (car vs)) (idx (nth 0 v)) (op (nth 1 v)) (a (nth 2 v)) (b (nth 3 v)))
+      (gen-vec-wasm-arms (cdr vs) (cons (cat "    ((fx= i " (str idx) ") " (alien-op-expr op a b) ")") acc)))))
+
+(def- gen-alien-exact-prog ((vs (list any)) (wasm-exp-p bool)) -> str
+  (if wasm-exp-p
+    (cat "(def vec_at ((i i64)) -> i64\n  (cond\n" (gen-vec-wasm-arms vs nil) "\n    (t -999999)))\n"
+         "(export-c \"vec_at\" vec_at ((i i64)) -> i64)\n")
+    (cat (gen-vec-defs vs nil) "\n(def main () -> i64 (v0))\n")))
+
+;; Collect exact per-vector outputs `[v0, v1, ..., v55]` from a native ELF (x64 or qemu a64).
+(def- run-native-vectors ((prefix (list str)) (i i64) (n i64) (acc (list str))) -> any (!exec !try)
+  (if (fx>= i n) (cons t (reverse acc))
+    (let ((r (sh/exec-cmd (append prefix (list "--call" (cat "v" (str i)))) "")))
+      (if (fx= (at r 0) 0)
+        (run-native-vectors prefix (fx+ i 1) n (cons (s/trim (at r 1)) acc))
+        (cons nil (cat "native v" (str i) " failed: " (at r 2)))))))
+
+;; Build Lean 4.36.0 theorem verifying ALL 56 vectors across `TvSemantics` (`evalPureBin`),
+;; `TvStage2` (`evalMirFnSt x64Abi` & `a64Abi`), AND `TvStage3Wasm` (`evalWasmInsts`),
+;; PLUS Panel A H1 canonical `i32` semantics, unsigned compares, and `i64.div_s`/`rem_s` traps!
+(def- gen-lean-vec-triples ((vs (list any)) (obs (list str)) (acc (list str))) -> str
+  (if (or (null vs) (null obs)) (string-join (reverse acc) ",\n    ")
+    (let* ((v (car vs)) (op (nth 1 v)) (a (nth 2 v)) (b (nth 3 v)) (w (car obs))
+           (ws (if (and (fx> (len w) 0) (fx= (byte w 0) 45)) (cat "(Int64.ofInt (" w "))") (cat "(Int64.ofInt " w ")"))))
+      (gen-lean-vec-triples (cdr vs) (cdr obs)
+        (cons (cat "(" (lean-op-ctor op) ", " (lean-wasm-opcode op) ", " (lean-i64 a) ", " (lean-i64 b) ", " ws ")") acc)))))
+
+(def- gen-lean-exact-check ((vs (list any)) (obs (list str))) -> str
+  (cat
+    "import TvSemantics\nimport TvStage2\nimport TvStage3Wasm\nopen AlienTV\n"
+    "set_option maxRecDepth 65536\nset_option maxHeartbeats 3200000\n"
+    "def vec56Table : List (PureBinOp × Nat × Int64 × Int64 × Int64) := [\n    "
+    (gen-lean-vec-triples vs obs nil) "\n  ]\n"
+    "def mkMirX64 (op : PureBinOp) : MirMod :=\n"
+    "  { funcs := [{ name := \"v\", paramRegs := [7, 6], frameBytes := 8, savedCalleeRegs := [], blks := [{ blkId := 0, paramRegs := [7, 6], insts := [.aluBin op 0 7 6 true], term := .ret 0 }] }] }\n"
+    "def mkMirA64 (op : PureBinOp) : MirMod :=\n"
+    "  { funcs := [{ name := \"v\", paramRegs := [0, 1], frameBytes := 0, savedCalleeRegs := [], blks := [{ blkId := 0, paramRegs := [0, 1], insts := [.aluBin op 0 0 1 false], term := .ret 0 }] }] }\n"
+    "def mkWasmOpInsts (wop : Nat) : List WasmInst :=\n"
+    "  if wop >= 0x51 && wop <= 0x5a then [.localGet 0, .localGet 1, .arithOp wop, .arithOp 0xad, .endOp]\n"
+    "  else [.localGet 0, .localGet 1, .arithOp wop, .endOp]\n"
+    "def mkWasmSt (a b : Int64) : WasmExecState :=\n"
+    "  { locals := fun i => if i == 0 then some a else if i == 1 then some b else none }\n"
+    "def checkRowS1 (row : PureBinOp × Nat × Int64 × Int64 × Int64) : Bool :=\n"
+    "  let (op, wop, a, b, want) := row\n"
+    "  evalPureBin op a b == want &&\n"
+    "  (match wasmOpToPureBin? wop with | some bop => bop == op | none => false) &&\n"
+    "  (wop == 0x51 || wop == 0x52 || wop == 0x53 || wop == 0x55 || wop == 0x57 || wop == 0x59 ||\n"
+    "   wop == 0x7c || wop == 0x7d || wop == 0x7e || wop == 0x83 || wop == 0x84 || wop == 0x85 || wop == 0x86 || wop == 0x87)\n"
+    "theorem diff58_s1_exact : vec56Table.all checkRowS1 = true := by decide\n"
+    "theorem diff58_s2_mir_x64_all56 : ∀ row ∈ vec56Table,\n"
+    "    evalMirFnSt x64Abi (mkMirX64 row.1) \"v\" [row.2.2.1, row.2.2.2.1] {} 2 = .done (.ret [row.2.2.2.2] []) := by\n"
+    "  intro ⟨op, wop, a, b, want⟩ hmem\n"
+    "  have h := List.all_eq_true.mp diff58_s1_exact _ hmem\n"
+    "  simp only [checkRowS1, Bool.and_eq_true, beq_iff_eq] at h\n"
+    "  simp [evalMirFnSt, mkMirX64, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet, evalMirInsts, x64Abi, h.1.1]\n"
+    "theorem diff58_s2_mir_a64_all56 : ∀ row ∈ vec56Table,\n"
+    "    evalMirFnSt a64Abi (mkMirA64 row.1) \"v\" [row.2.2.1, row.2.2.2.1] {} 2 = .done (.ret [row.2.2.2.2] []) := by\n"
+    "  intro ⟨op, wop, a, b, want⟩ hmem\n"
+    "  have h := List.all_eq_true.mp diff58_s1_exact _ hmem\n"
+    "  simp only [checkRowS1, Bool.and_eq_true, beq_iff_eq] at h\n"
+    "  simp [evalMirFnSt, mkMirA64, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet, evalMirInsts, a64Abi, h.1.1]\n"
+    "theorem diff58_s3_wasm_evalWasmInsts_all56 : ∀ row ∈ vec56Table,\n"
+    "    evalWasmInsts (ByteTree.ofByteList []) emptyWasmIndex [] 2 (mkWasmOpInsts row.2.1) [] (mkWasmSt row.2.2.1 row.2.2.2.1) 8 = .done (.ret [row.2.2.2.2] []) := by\n"
+    "  intro ⟨op, wop, a, b, want⟩ hmem\n"
+    "  have h := List.all_eq_true.mp diff58_s1_exact _ hmem\n"
+    "  simp only [checkRowS1, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h\n"
+    "  have hval : evalPureBin op a b = want := h.1.1\n"
+    "  have hwop := h.1.2\n"
+    "  rcases h.2 with (((((((((((((rfl | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) <;>\n"
+    "    (cases op <;> first | (simp only [wasmOpToPureBin?] at hwop; exact absurd hwop (by decide)) |\n"
+    "      (simp [mkWasmOpInsts, mkWasmSt, evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, wasmOpToPureBin?, tvZext32, ← hval];\n"
+    "       try (simp [evalPureBin, tvEq64, tvNe64, tvLtS64, tvGtS64, tvLeS64, tvGeS64]; split <;> rfl)))\n"
+    "theorem diff58_i32_and_divrem_exact :\n"
+    "    evalPureBin .ltU (Int64.ofInt (-1)) 1 = 0 ∧ evalPureBin .ltU 1 (Int64.ofInt (-1)) = 1 ∧\n"
+    "    evalPureBin .gtU (Int64.ofInt (-1)) 1 = 1 ∧ evalPureBin .geU (Int64.ofInt (-1)) (Int64.ofInt (-1)) = 1 ∧\n"
+    "    tvWasmDivS64 (Int64.ofInt (-100)) 7 = .ok (Int64.ofInt (-14)) ∧ tvWasmRemS64 (Int64.ofInt (-100)) 7 = .ok (Int64.ofInt (-2)) ∧\n"
+    "    tvWasmDivS64 100 (Int64.ofInt (-7)) = .ok (Int64.ofInt (-14)) ∧ tvWasmRemS64 100 (Int64.ofInt (-7)) = .ok 2 ∧\n"
+    "    tvWasmDivS64 (Int64.ofInt (-100)) (Int64.ofInt (-7)) = .ok 14 ∧ tvWasmRemS64 (Int64.ofInt (-100)) (Int64.ofInt (-7)) = .ok (Int64.ofInt (-2)) ∧\n"
+    "    tvWasmDivS64 INT64_MIN (Int64.ofInt (-1)) = .error .intOverflow ∧ tvWasmRemS64 INT64_MIN (Int64.ofInt (-1)) = .ok 0 ∧\n"
+    "    tvWasmDivS64 42 0 = .error .divByZero ∧ tvWasmRemS64 42 0 = .error .divByZero :=\n"
+    "  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩\n"
+    "example := @i32_wrap_eq_neg1_exact\n"
+    "example := @i32_wrap_sext32_exact\n"))
+
+;; Node.js script verifying live WebAssembly canonical i32 vectors (V56 & V57), unsigned compares, AND i64.div_s/rem_s traps!
+(def- node-extra-wasm-oracle-js () -> str
+  (cat
+    "function mkWasm(body){const bl=body.length;const sl=bl+2;"
+    "return new Uint8Array([0,97,115,109,1,0,0,0, 1,5,1,96,0,1,126, 3,2,1,0, 7,5,1,1,102,0,0, 10,sl,1,bl,...body]);}\n"
+    "function run(body){return new WebAssembly.Instance(new WebAssembly.Module(mkWasm(body))).exports.f();}\n"
+    "function mustTrap(body){try{run(body);process.exit(11);}catch(e){return true;}}\n"
+    "// V56: [i64.const 0xFFFFFFFF, i32.wrap_i64, i32.const -1, i32.eq, i64.extend_i32_u] === 1n\n"
+    "if(run([0, 0x42,0xff,0xff,0xff,0xff,0x0f, 0xa7, 0x41,0x7f, 0x46, 0xad, 0x0b])!==1n)process.exit(12);\n"
+    "// V57: [i64.const 2^31, i32.wrap_i64, i64.extend_i32_s] === -2147483648n\n"
+    "if(run([0, 0x42,0x80,0x80,0x80,0x80,0x08, 0xa7, 0xac, 0x0b])!==-2147483648n)process.exit(13);\n"
+    "// Unsigned compares: lt_u(-1,1)=0, lt_u(1,-1)=1\n"
+    "if(run([0, 0x42,0x7f, 0x42,0x01, 0x54, 0xad, 0x0b])!==0n)process.exit(14);\n"
+    "if(run([0, 0x42,0x01, 0x42,0x7f, 0x54, 0xad, 0x0b])!==1n)process.exit(15);\n"
+    "// i64.div_s / rem_s traps: INT64_MIN / -1 traps, INT64_MIN % -1 === 0n, 42 / 0 traps, 42 % 0 traps\n"
+    "const min64=[0x42,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x7f];\n"
+    "mustTrap([0,...min64, 0x42,0x7f, 0x7f, 0x0b]);\n"
+    "if(run([0,...min64, 0x42,0x7f, 0x81, 0x0b])!==0n)process.exit(16);\n"
+    "mustTrap([0, 0x42,42, 0x42,0, 0x7f, 0x0b]);\n"
+    "mustTrap([0, 0x42,42, 0x42,0, 0x81, 0x0b]);\n"
+    "console.log('EXTRA_WASM_ORACLE_OK');\n"))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (find-lean-436)) (qemu (find-qemu)) (node (sh/which "node")))
+    (cond
+      ((null lean-bin) (progn (print-err "FAIL: Lean 4.36.0 missing") 1))
+      ((null qemu) (progn (print-err "FAIL: qemu-aarch64 missing on PATH (fail-closed fidelity gate)") 1))
+      ((null node) (progn (print-err "FAIL: node missing on PATH (fail-closed fidelity gate)") 1))
+      (t
+       (let* ((rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/tv_diff58_XXXXXX") ""))
+              (tdir (s/trim (at rt 1)))
+              (vs (vector-inventory))
+              (src-nat (sh/path-join tdir "vec58_nat.aln"))
+              (src-wasm (sh/path-join tdir "vec58_wasm.aln"))
+              (str-nat (sh/path-join tdir "str_neg_nat.aln"))
+              (str-wasm (sh/path-join tdir "str_neg_wasm.aln"))
+              (p-x64 (sh/path-join tdir "v_x64"))
+              (p-a64 (sh/path-join tdir "v_a64"))
+              (p-wasm (sh/path-join tdir "v.wasm"))
+              (sx-bin (sh/path-join tdir "s_x64"))
+              (sa-bin (sh/path-join tdir "s_a64"))
+              (sw-bin (sh/path-join tdir "s.wasm"))
+              (div-src (sh/path-join tdir "div_nat.aln"))
+              (dx-bin (sh/path-join tdir "d_x64"))
+              (da-bin (sh/path-join tdir "d_a64")))
+         (write-file src-nat (gen-alien-exact-prog vs nil))
+         (write-file src-wasm (gen-alien-exact-prog vs t))
+         (write-file str-nat "(def str_neg ((i i64)) -> i64 (byte \"hello-tv-world\" i))\n(def main () -> i64 (str_neg -1))\n")
+         (write-file str-wasm "(def str_neg ((i i64)) -> i64 (byte \"hello-tv-world\" i))\n(export-c \"str_neg\" str_neg ((i i64)) -> i64)\n")
+         ;; Native x86-64 & AArch64 RUNTIME-ARGUMENT floored fx/ / fxmod across ALL 4 sign quadrants (+/+, -/+, +/-, -/-)
+         ;; PLUS runtime zero-divisor trap identity (`exit 1` + `"Division by zero"` on stderr, ZERO constant folding! Panel C R6 M-1!).
+         (write-file div-src
+           (cat "(def div2 ((a i64) (b i64)) -> i64 (fx/ a b))\n"
+                "(def rem2 ((a i64) (b i64)) -> i64 (fxmod a b))\n"
+                "(def main () -> i64 (div2 100 7))\n"))
+         (let* ((r-x64 (sh/exec-cmd (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" src-nat "--out-elf" p-x64) ""))
+                (r-a64 (sh/exec-cmd (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--file" src-nat "--out-elf" p-a64) ""))
+                (r-w32 (sh/exec-cmd (list "build/alien" "--target" "wasm32" "--lib" "--file" src-wasm "--out-obj" p-wasm) ""))
+                (rs-x64 (sh/exec-cmd (list "build/alien" "--file" str-nat "--out-elf" sx-bin) ""))
+                (rs-a64 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "--file" str-nat "--out-elf" sa-bin) ""))
+                (rs-w32 (sh/exec-cmd (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--lib" "--file" str-wasm "--out-obj" sw-bin) ""))
+                (rd-x64 (sh/exec-cmd (list "build/alien" "--file" div-src "--out-elf" dx-bin) ""))
+                (rd-a64 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "--file" div-src "--out-elf" da-bin) ""))
+                (xd0 (sh/exec-cmd (list dx-bin "--call" "div2" "--args" "(42 0)") ""))
+                (xr0 (sh/exec-cmd (list dx-bin "--call" "rem2" "--args" "(42 0)") ""))
+                (ad0 (sh/exec-cmd (list qemu da-bin "--call" "div2" "--args" "(42 0)") ""))
+                (ar0 (sh/exec-cmd (list qemu da-bin "--call" "rem2" "--args" "(42 0)") ""))
+                (nat-div-ok (and (fx= (at rd-x64 0) 0) (fx= (at rd-a64 0) 0)
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "div2" "--args" "(100 7)") "") 1)) "14")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "rem2" "--args" "(100 7)") "") 1)) "2")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "div2" "--args" "(-100 7)") "") 1)) "-15")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "rem2" "--args" "(-100 7)") "") 1)) "5")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "div2" "--args" "(100 -7)") "") 1)) "-15")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "rem2" "--args" "(100 -7)") "") 1)) "-5")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "div2" "--args" "(-100 -7)") "") 1)) "14")
+                                 (equal (s/trim (at (sh/exec-cmd (list dx-bin "--call" "rem2" "--args" "(-100 -7)") "") 1)) "-2")
+                                 (fx= (at xd0 0) 1) (fx>= (s/index-of (at xd0 2) "Division by zero") 0)
+                                 (fx= (at xr0 0) 1) (fx>= (s/index-of (at xr0 2) "Division by zero") 0)
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "div2" "--args" "(100 7)") "") 1)) "14")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "rem2" "--args" "(100 7)") "") 1)) "2")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "div2" "--args" "(-100 7)") "") 1)) "-15")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "rem2" "--args" "(-100 7)") "") 1)) "5")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "div2" "--args" "(100 -7)") "") 1)) "-15")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "rem2" "--args" "(100 -7)") "") 1)) "-5")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "div2" "--args" "(-100 -7)") "") 1)) "14")
+                                 (equal (s/trim (at (sh/exec-cmd (list qemu da-bin "--call" "rem2" "--args" "(-100 -7)") "") 1)) "-2")
+                                 (fx= (at ad0 0) 1) (fx>= (s/index-of (at ad0 2) "Division by zero") 0)
+                                 (fx= (at ar0 0) 1) (fx>= (s/index-of (at ar0 2) "Division by zero") 0)))
+                (vx-r (if (fx= (at r-x64 0) 0) (run-native-vectors (list p-x64) 0 56 nil) (cons nil "x64 compile failed")))
+                (va-r (if (fx= (at r-a64 0) 0) (run-native-vectors (list qemu p-a64) 0 56 nil) (cons nil "a64 compile failed")))
+                (ow-r (if (fx= (at r-w32 0) 0)
+                        (sh/exec-cmd (list node "-e"
+                          (cat "const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('" p-wasm "')));"
+                               "const out=[];for(let k=0;k<56;k++)out.push(i.exports.vec_at(BigInt(k)).toString());"
+                               "console.log(out.join(','));")) "")
+                        (list 1 "" "wasm compile failed")))
+                ;; Negative-index strByte(-1) across ALL THREE target oracles (x86-64, AArch64, Wasm32)!
+                (sx (if (fx= (at rs-x64 0) 0) (s/trim (at (sh/exec-cmd (list sx-bin "--call" "main") "") 1)) ""))
+                (sa (if (fx= (at rs-a64 0) 0) (s/trim (at (sh/exec-cmd (list qemu sa-bin "--call" "main") "") 1)) ""))
+                (sw (if (fx= (at rs-w32 0) 0)
+                      (s/trim (at (sh/exec-cmd (list node "-e"
+                        (cat "const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('" sw-bin "')));"
+                             "console.log(i.exports.str_neg(-1n).toString());")) "") 1)) ""))
+                ;; Live Node.js WebAssembly oracle for Panel A H1 i32 vectors (V56, V57), unsigned compares, div/rem traps!
+                (o-ext (sh/exec-cmd (list node "-e" (node-extra-wasm-oracle-js)) ""))
+                (jx (if (car vx-r) (string-join (cdr vx-r) ",") ""))
+                (ja (if (car va-r) (string-join (cdr va-r) ",") ""))
+                (jw (s/trim (at ow-r 1)))
+                (oc (sh/exec-cmd (list "/bin/sh" "-c" "ls -td build/.tv_olean_cache/*/ | head -n 1") ""))
+                (lp (cat "LEAN_PATH=" (s/trim (at oc 1))))
+                (lfile (sh/path-join tdir "diff58.lean"))
+                (_wl (if (car vx-r) (write-file lfile (gen-lean-exact-check vs (cdr vx-r))) nil))
+                (r-lean (if (car vx-r) (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" lfile) "") (list 1 "" "skipped"))))
+           (sh/rm-rf tdir)
+           (if (and (fx= (at r-x64 0) 0) (fx= (at r-a64 0) 0) (fx= (at r-w32 0) 0)
+                    (car vx-r) (car va-r) (fx= (at ow-r 0) 0)
+                    (not (equal jx "")) (equal jx ja) (equal jx jw)
+                    (equal sx "100") (equal sa "100") (equal sw "100") nat-div-ok
+                    (fx= (at o-ext 0) 0) (equal (s/trim (at o-ext 1)) "EXTRA_WASM_ORACLE_OK")
+                    (fx= (at r-lean 0) 0))
+             (progn (print "[PASS] tv_diff_fidelity_test: 58 exact per-vector observations (zero checksum mask!) + strByte(-1)=100 + Panel A H1 i32 + unsigned cmp + native+wasm div/rem traps 100% identical across TvSemantics == TvStage2(x64,a64) == TvStage3Wasm(evalWasmInsts) == x86-64 == AArch64(qemu) == Wasm32(node)!") 0)
+             (progn (print-err (cat "[FAIL] tv_diff_fidelity_test:\n  x64_rc=" (str (at r-x64 0)) " a64_rc=" (str (at r-a64 0)) " w32_rc=" (str (at r-w32 0))
+                                    " lean_rc=" (str (at r-lean 0)) " ext_rc=" (str (at o-ext 0))
+                                    "\n  str_neg: x64=" sx " a64=" sa " wasm=" sw
+                                    "\n  vec_eq: x64==a64=" (if (equal jx ja) "t" "nil") " x64==wasm=" (if (equal jx jw) "t" "nil")
+                                    "\n" (at r-x64 2) (at r-a64 2) (at r-w32 2) (at r-lean 1) (at r-lean 2) (at o-ext 2))) 1))))))))

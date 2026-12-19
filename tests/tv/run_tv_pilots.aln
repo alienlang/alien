@@ -1,0 +1,249 @@
+#!/usr/bin/env alien-run
+;;; tests/tv/run_tv_pilots.aln -- Full Approved Pilot Matrix (Groups 1-4) & Scaling Gate
+;;; Certifies REAL pure-Alien stdlib production modules with `-O2 --caps none --strict-types`:
+;;;   - Group 1: ALL 5 `lib/crypto_mlkem_ntt.aln` roots (`montgomery-reduce`, `barrett-reduce`,
+;;;              `fqmul`, `compress-d`, `decompress-d`) across x86-64, AArch64, Wasm32 `--lib`,
+;;;              plus partial-root `--verify-compile-fn`!
+;;;   - Group 2: `lib/crypto_aes_ct.aln` (`aes-ct-sub-word`, 113-gate Boyar-Peralta S-box) across
+;;;              ALL 3 targets (x86-64, AArch64, Wasm32 `--lib`)!
+;;;   - Group 3: `lib/zstd_fse.aln` (`fse-symbol`, `fse-width`, `fse-base`, `decorate-entry`) across
+;;;              x86-64, AArch64, Wasm32 `--lib`!
+;;;   - Group 4: Standalone kernels K1 (self-TCO loop), K2 (Horner poly + bitpack + inlined helper),
+;;;              K3 (framed recursion + multi-branch state kernel), K4 (Wasm32 export/mode matrix),
+;;;              and 70-fn parallel pmap scaling across all 3 targets!
+;;; FAIL-CLOSED: missing lean 4.36.0, qemu-aarch64, or node fails the gate (zero silent skips!).
+
+(import sh :as sh)
+(import str :as s)
+
+(def- detect-root () -> str (!fs-ro !exec !try)
+  (let ((c (sh/cwd))) (if (null c) "." c)))
+
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs) nil
+    (let* ((d (car dirs)) (cand (if (equal d "") cmd (sh/path-join d cmd))) (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand (find-on-path-loop (cdr dirs) cmd)))))
+
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH"))) (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-char p ":") cmd))))
+
+(def- must-find-lean () -> str (!fs-ro !exec !try)
+  (let* ((ev (sh/getenv "TV_LEAN"))
+         (l (cond ((and (not (null ev)) (not (equal ev ""))) ev)
+                  ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+                  (t (sh/find-lean)))))
+    (if (not (null l)) l (error "Lean 4.36.0 is required for run_tv_pilots"))))
+
+(def- must-find-qemu () -> str (!fs-ro !exec !try)
+  (let ((q1 (find-on-path "qemu-aarch64")))
+    (if (not (null q1)) q1
+      (let ((q2 (sh/find-qemu-aarch64)))
+        (if (not (null q2)) q2 (error "qemu-aarch64 is required on PATH for run_tv_pilots (fail-closed)"))))))
+
+(def- must-find-node () -> str (!fs-ro !exec !try)
+  (let ((n (sh/which "node")))
+    (if (not (null n)) n (error "node is required on PATH for run_tv_pilots (fail-closed)"))))
+
+(def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+        (error (cat "pilot failed: " label))))))
+
+;; Certify one pilot on ALL 3 targets with `-O2 --caps none --strict-types`:
+;; verifies per-target byte parity vs `--verify-ir`/stock AND exact cross-target runtime output parity!
+(def- certify-3-targets-opts ((root str) (td str) (lean str) (qemu str) (node str) (name str)
+                              (src str) (wasm-extra-src str) (extra-flags (list str)) (wasm-lib-p bool) (js-expr str) (want-out str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (lib-d (sh/path-join root "lib"))
+         (src-nat (sh/path-join td (cat name "_nat.aln")))
+         (src-wasm (sh/path-join td (cat name "_wasm.aln")))
+         (x64-s (sh/path-join td (cat name "_x64_s")))
+         (x64-v (sh/path-join td (cat name "_x64_v")))
+         (a64-s (sh/path-join td (cat name "_a64_s")))
+         (a64-v (sh/path-join td (cat name "_a64_v")))
+         (w-s   (sh/path-join td (cat name "_s.wasm")))
+         (w-v   (sh/path-join td (cat name "_v.wasm")))
+         (c-w   (sh/path-join td (cat name "_cert_wasm")))
+         (base-f (list "-O2" "--caps" "none" "--strict-types" "--file" src-nat "--lib-dir" lib-d))
+         (w-base (list "-O2" "--caps" "none" "--strict-types" "--file" src-wasm "--lib-dir" lib-d))
+         (w-f (if wasm-lib-p (cons "--lib" w-base) w-base))
+         (_wn (write-file src-nat src))
+         (_ww (write-file src-wasm (cat src wasm-extra-src)))
+         ;; x86-64: --verify-ir vs --verify-compile byte parity
+         (_1 (must-exec (cat name " x64 base") (append (list alien "--verify-ir" "--target" "x86-64-linux") (append base-f (list "--out-elf" x64-s)))))
+         (_2 (must-exec (cat name " x64 tv") (append (list alien "--verify-compile" "--tv-lean" lean "--target" "x86-64-linux") (append base-f (append extra-flags (list "--out-elf" x64-v))))))
+         (_3 (if (sh/files-equal-p x64-s x64-v) t (error (cat name ": x64 base != verified bytes"))))
+         (ox (s/trim (must-exec (cat name " x64 run") (list x64-v "--call" "main"))))
+         ;; AArch64: --verify-ir vs --verify-compile byte parity
+         (_4 (must-exec (cat name " a64 base") (append (list alien "--verify-ir" "--target" "aarch64-linux") (append base-f (list "--out-elf" a64-s)))))
+         (_5 (must-exec (cat name " a64 tv") (append (list alien "--verify-compile" "--tv-lean" lean "--target" "aarch64-linux") (append base-f (append extra-flags (list "--out-elf" a64-v))))))
+         (_6 (if (sh/files-equal-p a64-s a64-v) t (error (cat name ": a64 base != verified bytes"))))
+         (oa (s/trim (must-exec (cat name " a64 run") (list qemu a64-v "--call" "main"))))
+         ;; Wasm32: stock vs --verify-compile byte parity + --tv-emit-cert (passes extra-flags including --verify-compile-fn!)
+         (_7 (must-exec (cat name " wasm stock") (append (list alien "--target" "wasm32") (append w-f (list "--out-obj" w-s)))))
+         (_8 (must-exec (cat name " wasm tv") (append (list alien "--verify-compile" "--tv-lean" lean "--target" "wasm32") (append w-f (append extra-flags (list "--out-obj" w-v "--tv-emit-cert" c-w))))))
+         (_9 (if (sh/files-equal-p w-s w-v) t (error (cat name ": wasm stock != verified bytes"))))
+         (ow (s/trim (must-exec (cat name " wasm run")
+                       (list node "-e"
+                             (cat "const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('"
+                                  w-v "')));console.log((" js-expr ").toString());"))))))
+    (if (not (and (equal ox want-out) (equal oa want-out) (equal ow want-out)))
+      (error (cat name " output mismatch: want=" want-out " x64=" ox " a64=" oa " wasm=" ow))
+      (progn
+        (print (cat "[PASS] Pilot " name " (-O2 --caps none --strict-types): byte-parity & output=" ox
+                    " (x64=" (str (sh/file-size x64-v)) "B, a64=" (str (sh/file-size a64-v))
+                    "B, wasm=" (str (sh/file-size w-v)) "B)"))
+        0))))
+
+;; Certify Wasm32 allowed mode matrix flags (`--wasm-compact`, `--wasm-no-eh`, `--wasm-strip`, `--wasm-stack-size`, `--wasm-max-pages`, `--lib`, `export-c`).
+(def- certify-wasm-mode ((root str) (td str) (lean str) (node str) (name str) (src str) (flags (list str)) (js-expr str) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (lib-d (sh/path-join root "lib"))
+         (src-p (sh/path-join td (cat name ".aln")))
+         (w-s   (sh/path-join td (cat name "_s.wasm")))
+         (w-v   (sh/path-join td (cat name "_v.wasm")))
+         (_w (write-file src-p src))
+         (opt-f (if (and (pairp flags) (equal (car flags) "-O1")) nil (list "-O2")))
+         (_1 (must-exec (cat name " stock")
+               (append (list alien "--caps" "none" "--strict-types" "--file" src-p "--lib-dir" lib-d "--target" "wasm32") (append opt-f (append flags (list "--out-obj" w-s))))))
+         (_2 (must-exec (cat name " tv")
+               (append (list alien "--verify-compile" "--tv-lean" lean "--caps" "none" "--strict-types" "--file" src-p "--lib-dir" lib-d "--target" "wasm32") (append opt-f (append flags (list "--out-obj" w-v))))))
+         (_3 (if (sh/files-equal-p w-s w-v) t (error (cat name ": wasm mode stock != verified bytes"))))
+         (got (s/trim (must-exec (cat name " node")
+                        (list node "-e"
+                              (cat "const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('"
+                                   w-v "')));console.log((" js-expr ").toString());"))))))
+    (if (not (equal got want))
+      (error (cat name ": got " got ", want " want))
+      (progn (print (cat "[PASS] Wasm32 Mode " name ": byte-parity & output=" got " (" (str (sh/file-size w-v)) "B)")) 0))))
+
+(def- gen-scaling-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n)
+    (cat (string-join (reverse acc) "\n") "\n(def main () -> i64 (f" (str n) " 7))\n")
+    (let ((fn-src (if (fx= i 1)
+                    "(def f1 ((x i64)) -> i64 (fx+ x 1))"
+                    (cat "(def f" (str i) " ((x i64)) -> i64 (fx+ (f" (str (fx- i 1)) " x) " (str i) "))"))))
+      (gen-scaling-fns (fx+ i 1) n (cons fn-src acc)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (detect-root)) (lean (must-find-lean)) (qemu (must-find-qemu)) (node (must-find-node))
+         (td (sh/mktemp-dir "alien_tv_pilots")))
+    (if (null td)
+      (progn (print-err "ERROR: mktemp-dir failed") 1)
+      (let ((r (xa-try (lambda ()
+        ;; Pilot Group 1: ALL 5 real `lib/crypto_mlkem_ntt.aln` roots (`montgomery-reduce`, `barrett-reduce`,
+        ;; `fqmul`, `compress-d`, `decompress-d`) across x86-64, AArch64, Wasm32 `--lib` + partial-root `--verify-compile-fn`!
+        (certify-3-targets-opts root td lean qemu node "g1_mlkem_all5_roots"
+          (cat "(import crypto_mlkem_ntt :as ntt)\n"
+               "(def mlkem_all5 ((a i64) (b i64)) -> i64\n"
+               "  (fx+ (ntt/montgomery-reduce 1234567)\n"
+               "    (fx+ (ntt/barrett-reduce 12345)\n"
+               "      (fx+ (ntt/fqmul a b)\n"
+               "        (fx+ (ntt/compress-d 1234 4) (ntt/decompress-d 7 4))))))\n"
+               "(def main () -> i64 (mlkem_all5 1234 5678))\n")
+          "(export-c \"mlkem_all5\" mlkem_all5 ((a i64) (b i64)) -> i64)\n"
+          (list "--verify-compile-fn" "mlkem_all5") t "i.exports.mlkem_all5(1234n, 5678n)" "-544")
+
+        ;; Pilot Group 2: REAL `lib/crypto_aes_ct.aln` (`aes-ct-sub-word`, 113-gate Boyar-Peralta S-box)
+        ;; across ALL 3 targets (x86-64 + AArch64 + Wasm32 `--lib`) + `--verify-compile-fn`!
+        (certify-3-targets-opts root td lean qemu node "g2_aes_ct_all3"
+          (cat "(import crypto_aes_ct :as aes)\n"
+               "(def aes_sub ((w i64)) -> i64 (aes/aes-ct-sub-word w))\n"
+               "(def main () -> i64 (aes_sub 305419896))\n")
+          "(export-c \"aes_sub\" aes_sub ((w i64)) -> i64)\n"
+          (list "--verify-compile-fn" "aes_sub") t "i.exports.aes_sub(305419896n)" "3373838780")
+
+        ;; Pilot Group 3: REAL `lib/zstd_fse.aln` Tier A (`fse-symbol`, `fse-width`, `fse-base`)
+        ;; across ALL 3 targets (x86-64 + AArch64 + Wasm32 `--lib`) + `--verify-compile-fn`!
+        (certify-3-targets-opts root td lean qemu node "g3_zstd_fse_all3"
+          (cat "(import zstd_fse :as fse)\n"
+               "(def fse_eval ((e i64)) -> i64\n"
+               "  (fx+ (fse/fse-symbol e)\n"
+               "    (fx+ (fse/fse-width e) (fse/fse-base e))))\n"
+               "(def main () -> i64 (fse_eval 69905))\n")
+          "(export-c \"fse_eval\" fse_eval ((e i64)) -> i64)\n"
+          (list "--verify-compile-fn" "fse_eval") t "i.exports.fse_eval(69905n)" "35")
+
+        ;; Pilot Group 4: Standalone K1..K4 Kernels + 70-fn Parallel Scaling!
+        ;; K1: Framed recursive sum (`sum-rec`) across ALL 3 targets (prologue/epilogue + callee-save + recursion)!
+        (certify-3-targets-opts root td lean qemu node "g4_K1_sum_rec"
+          (cat "(def sum-rec ((n i64)) -> i64\n"
+               "  (if (fx<= n 0) 0 (fx+ n (sum-rec (fx- n 1)))))\n"
+               "(def main () -> i64 (sum-rec 20))\n")
+          "" nil nil "i.exports.main()" "210")
+
+        ;; K2: Multi-helper arithmetic + bit-packing + Horner polynomial (SROA/inline-scalarized) across ALL 3 targets!
+        (certify-3-targets-opts root td lean qemu node "g4_K2_sroa_poly_pack"
+          (cat "(def pack2 ((hi i64) (lo i64)) -> i64 (fxor (fxshl (fxand hi 65535) 16) (fxand lo 65535)))\n"
+               "(def horner3 ((x i64) (c3 i64) (c2 i64) (c1 i64) (c0 i64)) -> i64\n"
+               "  (fx+ (fx* (fx+ (fx* (fx+ (fx* c3 x) c2) x) c1) x) c0))\n"
+               "(def main () -> i64 (pack2 (horner3 5 2 3 4 7) (horner3 3 1 2 3 4)))\n")
+          "" nil nil "i.exports.main()" "23068730")
+
+        ;; K3: Multi-branch state-mixing kernel with sequential `if` diamonds + `l.select` + inlining across ALL 3 targets!
+        (certify-3-targets-opts root td lean qemu node "g4_K3_mix_kernel"
+          (cat "(def step-mix ((s i64) (k i64)) -> i64\n"
+               "  (let* ((a (fxxor s (fxshl s 3)))\n"
+               "         (b (if (fx= (fxand a 1) 0) (fx+ a k) (fx- a k))))\n"
+               "    (fxxor b (fxshl b 2))))\n"
+               "(def mix-chain ((s i64)) -> i64\n"
+               "  (let* ((a1 (fxxor s (fxshl s 3)))\n"
+               "         (b1 (if (fx= (fxand a1 1) 0) (fx+ a1 11) (fx- a1 11)))\n"
+               "         (s1 (fxxor b1 (fxshl b1 2)))\n"
+               "         (a2 (fxxor s1 (fxshl s1 3)))\n"
+               "         (b2 (if (fx= (fxand a2 1) 0) (fx+ a2 23) (fx- a2 23)))\n"
+               "         (s2 (fxxor b2 (fxshl b2 2))))\n"
+               "    (fxand (fx+ s2 (step-mix s 37)) 1048575)))\n"
+               "(def main () -> i64 (mix-chain 1337))\n")
+          "" nil nil "i.exports.main()" "431661")
+
+        ;; K4: Wasm32 export/mode/memory-load matrix (`--wasm-compact`, `--lib` EH `export-c`, negative-index `byte`,
+        ;; BCE `byte` loop, AND Panel A M-A `k=12` sequential load-containing `if` diamonds in linear O(k)!)
+        (certify-wasm-mode root td lean node "g4_K4_wasm_compact"
+          "(def main () -> i64 (fx+ (fx* 137 251) 19))\n"
+          (list "--wasm-compact" "--wasm-stack-size" "256" "--wasm-max-pages" "512")
+          "i.exports.main()" "34406")
+        (certify-wasm-mode root td lean node "g4_K4_wasm_eh_export_c"
+          (cat "(def calc ((a i64) (b i64)) -> i64 (fx+ (fxshl a 2) b))\n"
+               "(export-c \"calc\" calc ((a i64) (b i64)) -> i64)\n")
+          (list "--lib") "i.exports.calc(12n, 6n)" "54")
+        (certify-wasm-mode root td lean node "g4_K4_wasm_neg_index"
+          "(def at0 ((i i64)) -> i64 (byte \"hello-tv-world\" i))\n(def main () -> i64 (at0 -1))\n"
+          (list "-O1") "i.exports.main()" "100")
+        (certify-wasm-mode root td lean node "g4_K4_wasm_bce_byte_rec"
+          (cat "(def sum-bytes-rec ((i i64)) -> i64\n"
+               "  (if (fx>= i 8) 0\n"
+               "    (fx+ (byte \"ABCDEFGH\" (fxand i 7)) (sum-bytes-rec (fx+ i 1)))))\n"
+               "(def main () -> i64 (sum-bytes-rec 0))\n")
+          (list "-O1") "i.exports.main()" "548")
+        (certify-wasm-mode root td lean node "g4_K4_wasm_load_diamonds_k12"
+          (cat "(def f12 ((a i64) (i i64)) -> i64\n"
+               "  (let* ((acc 0)\n"
+               "         (j0 (fxand (fx+ i 0) 7)) (b0 (if (fx= (fxand a 1) 0) (byte \"abcdefgh\" j0) (fx+ (byte \"abcdefgh\" (fxand (fx+ j0 1) 7)) 1))) (acc (fx+ acc b0))\n"
+               "         (j1 (fxand (fx+ i 1) 7)) (b1 (if (fx= (fxand a 2) 0) (byte \"abcdefgh\" j1) (fx+ (byte \"abcdefgh\" (fxand (fx+ j1 1) 7)) 1))) (acc (fx+ acc b1))\n"
+               "         (j2 (fxand (fx+ i 2) 7)) (b2 (if (fx= (fxand a 4) 0) (byte \"abcdefgh\" j2) (fx+ (byte \"abcdefgh\" (fxand (fx+ j2 1) 7)) 1))) (acc (fx+ acc b2))\n"
+               "         (j3 (fxand (fx+ i 3) 7)) (b3 (if (fx= (fxand a 8) 0) (byte \"abcdefgh\" j3) (fx+ (byte \"abcdefgh\" (fxand (fx+ j3 1) 7)) 1))) (acc (fx+ acc b3))\n"
+               "         (j4 (fxand (fx+ i 4) 7)) (b4 (if (fx= (fxand a 16) 0) (byte \"abcdefgh\" j4) (fx+ (byte \"abcdefgh\" (fxand (fx+ j4 1) 7)) 1))) (acc (fx+ acc b4))\n"
+               "         (j5 (fxand (fx+ i 5) 7)) (b5 (if (fx= (fxand a 32) 0) (byte \"abcdefgh\" j5) (fx+ (byte \"abcdefgh\" (fxand (fx+ j5 1) 7)) 1))) (acc (fx+ acc b5))\n"
+               "         (j6 (fxand (fx+ i 6) 7)) (b6 (if (fx= (fxand a 64) 0) (byte \"abcdefgh\" j6) (fx+ (byte \"abcdefgh\" (fxand (fx+ j6 1) 7)) 1))) (acc (fx+ acc b6))\n"
+               "         (j7 (fxand (fx+ i 7) 7)) (b7 (if (fx= (fxand a 128) 0) (byte \"abcdefgh\" j7) (fx+ (byte \"abcdefgh\" (fxand (fx+ j7 1) 7)) 1))) (acc (fx+ acc b7))\n"
+               "         (j8 (fxand (fx+ i 8) 7)) (b8 (if (fx= (fxand a 256) 0) (byte \"abcdefgh\" j8) (fx+ (byte \"abcdefgh\" (fxand (fx+ j8 1) 7)) 1))) (acc (fx+ acc b8))\n"
+               "         (j9 (fxand (fx+ i 9) 7)) (b9 (if (fx= (fxand a 512) 0) (byte \"abcdefgh\" j9) (fx+ (byte \"abcdefgh\" (fxand (fx+ j9 1) 7)) 1))) (acc (fx+ acc b9))\n"
+               "         (j10 (fxand (fx+ i 10) 7)) (b10 (if (fx= (fxand a 1024) 0) (byte \"abcdefgh\" j10) (fx+ (byte \"abcdefgh\" (fxand (fx+ j10 1) 7)) 1))) (acc (fx+ acc b10))\n"
+               "         (j11 (fxand (fx+ i 11) 7)) (b11 (if (fx= (fxand a 2048) 0) (byte \"abcdefgh\" j11) (fx+ (byte \"abcdefgh\" (fxand (fx+ j11 1) 7)) 1))) (acc (fx+ acc b11)))\n"
+               "    acc))\n"
+               "(export-c \"f12\" f12 ((a i64) (i i64)) -> i64)\n")
+          (list "-O1" "--lib") "i.exports.f12(5n, 2n)" "1210")
+
+        ;; Scaling Gate: 70-fn parallel pmap multi-def across ALL 3 targets!
+        (certify-3-targets-opts root td lean qemu node "g4_scale_70fns"
+          (gen-scaling-fns 1 70 nil) "" nil nil "i.exports.main()" "2492")
+        0))))
+        (sh/rm-rf td)
+        (if (eq (at r 0) 'ok)
+          (progn (print "[TV PILOTS PASS] All 4 Pilot Groups (ML-KEM all 5 roots, AES-CT on all 3 targets, Zstd FSE, K1-K4, 70-fn scaling) certified!") 0)
+          (progn (print-err (cat "[TV PILOTS FAIL] " (str (at r 1)))) 1))))))

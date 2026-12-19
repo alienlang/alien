@@ -2171,6 +2171,11 @@
               (xa-obj-wasm-pp-grew-funcs funcs (cdr plan) nil)
               (xa-obj-wasm-pp-grew-exps exports (cdr plan) nil))))))
 
+;; Post-shaking old->new global map (TV dumper only; ordinary builds use `xa-obj-wasm-pp-globals` unchanged).
+(def xa-obj-wasm-pp-gremap (globals funcs exports)
+  (let ((u (xa-obj-wasm-pp-guse-exps exports (xa-obj-wasm-pp-guse-funcs funcs (map)))))
+    (if (fx= (map-len u) (xa-obj-wasm-len globals)) (map) (cdr (xa-obj-wasm-pp-type-plan globals u 0 0 (map) nil)))))
+
 ;;; ============================================================================
 ;;; 6. Self-test fixture
 ;;; ============================================================================

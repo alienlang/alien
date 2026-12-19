@@ -822,12 +822,20 @@
                   (xa-be-a64-cli-dotprod-p)))
          (cmod (if on-p (xa-on-cmod-enable cmod0) cmod0)))
     (xa-be-a64-build-elf-from-cmod cmod prof)))
-;; Build AArch64 ELF from AIR with optional `--opt-notes-raw` capture.
+;; Build AArch64 ELF from AIR with optional `--opt-notes-raw` and `--verify-ir-tv-dir` capture.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
-  (let ((on-p (xa-on-cli-raw-path)))
-    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
-      (xa-be-a64-build-elf-from-air-opts-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p)))
-      (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))
+  (let* ((on-p (xa-on-cli-raw-path))
+         (_tv (if (and (xa-cli-verify-ir-p) (xa-tv-dump-dir))
+                (let ((cm0 (xa-be-a64-cmod-with-tgt
+                             (xa-be-a64-cmod-with-dotprod
+                               (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure nil contracts trace-fn t)
+                                 (xa-be-a64-cli-lse-p))
+                               (xa-be-a64-cli-dotprod-p)))))
+                  (xa-tv-dump-hmod-ref cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0) "tgt-a64"))
+                nil))
+         (core-res (xa-be-a64-build-elf-from-air-opts-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p))))
+         (res (xa-tv-finish-a64-res core-res)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path) res (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))
 
 ;; Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 ;; fused parallel pipeline for >=64 definitions.
@@ -922,13 +930,17 @@
                        (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0p) top-fn nil)))
              (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
              (u-nhr (xa-be-a64-user-nhr-fns (car f-sp) cmod0p))
-             (u-res (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr))
+             (tv-on (and verify-ir (not (null (xa-tv-dump-dir)))))
+             (u-res (if tv-on
+                      (xa-be-a64-compile-mod-tv (car f-sp) fn-lbl-map data-map cmod0p u-nhr)
+                      (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr)))
              (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
              (u-chunks (nth 0 u-pl))
              (cmod0c1 (nth 1 u-pl))
-             (t-res (if (null (cdr f-sp))
-                      (xa-air-ok (list nil cmod0c1))
-                      (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir u-nhr)))
+             (t-res (cond
+                      ((null (cdr f-sp)) (xa-air-ok (list nil cmod0c1 nil)))
+                      (tv-on (xa-be-a64-compile-mod-tv (cdr f-sp) fn-lbl-map data-map cmod0c1 u-nhr))
+                      (t (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir u-nhr))))
              (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
              (top-chunks (nth 0 t-pl))
              (cmod0c (nth 1 t-pl))
@@ -941,9 +953,10 @@
              (cli-main-p (xa-air-m4b-main-export-p cmod0c))
              (er-pr (xa-be-a64-extra-roots-compact cmod0c refs bclo-refs0 bclo-flbls uses-jit-p cli-main-p))
              (rt-pr (xa-be-a64-elf-rt-plan-ext uses-jit-p refs (cdr er-pr) (car er-pr) bclo-refs0 cmod0c cli-main-p
-                      (xa-air-m4b-daemon-export-p cmod0c))))
-        (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map
-          (not (xa-be-a64-fns-has-mv-p lfuncs)))))))
+                      (xa-air-m4b-daemon-export-p cmod0c)))
+             (elf-out (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map
+                        (not (xa-be-a64-fns-has-mv-p lfuncs)))))
+        (if tv-on (vec 'tv-a64-res elf-out lmod fn-lbl-map top-fn (xa-append-fast (nth 2 u-pl) (nth 2 t-pl))) elf-out)))))
 
 ;; Default-option AArch64 AIR ELF64 build (no profiling, contracts, or tracing).
 (def xa-be-a64-build-elf-from-air (forms caps-str shk pure o2) (!jit !io !fs !try)

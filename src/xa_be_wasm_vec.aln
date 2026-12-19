@@ -500,7 +500,7 @@
   (map-fold (lambda (m lbl canon) (let ((a (get amap canon))) (if (null a) m (put m lbl a)))) amap aliases))
 ;; Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
 ;; Emits canonical sorted strings/closures, deduplicates immutable blobs, and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
-(def xa-be-wasm-layout-data-shaken (pre-recs nimp export-fidxs bclo-refs mc3)
+(def xa-be-wasm-layout-data-shaken (pre-recs nimp export-fidxs bclo-refs mc3 tv-p)
   (let* ((mod (get mc3 "cmod"))
          (oob-fidx (xa-be-wasm-fidx "rt_wasm_oob_trap" mc3))
          (sr (xa-be-wasm-scan-recs pre-recs nimp oob-fidx (map) (map) (map)))
@@ -552,7 +552,7 @@
                  (xa-be-wasm-mput "rt_wasm_ffi_limit" ffi-limit)))
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3b nil))
          (segs (xa-be-wasm-segments (reverse (car p2)) base)))
-    (list segs amap ffi-base ffi-limit mmap-base (cdr p2) live-seen)))
+    (list segs amap ffi-base ffi-limit mmap-base (if (null tv-p) (cdr p2) (put (cdr p2) "tv-wasm-data" (cons data-all daliases))) live-seen)))
 
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
