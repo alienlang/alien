@@ -459,14 +459,25 @@ static inline void rt_plan_cg_set_exec(RtState *st, RtCompiledPlan *pl, CUgraphE
 /* Forgets every plan-owned graph buffer without freeing it: a poisoned session (or a failed join of
  * an async replay) may still have kernels touching them; the context release reclaims the memory. */
 static void rt_plan_cg_quarantine(RtState *st, RtCompiledPlan *pl) {
-    bool cap_blocked = st && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool defer_handles = st && (st->cu.is_capturing || st->cu.capture_stuck || st->poisoned);
     rt_cgp_free(st, pl->cg_patch); /* CR11-W5: host tables and the template graph only, never the exec */
     pl->cg_patch = NULL;
-    if (cap_blocked && pl->cg_exec) (void)rt_cublas_defer_stuck_handle((void *)pl->cg_exec);
+    if (defer_handles && pl->cg_exec) (void)rt_cublas_defer_stuck_handle((void *)pl->cg_exec);
     rt_plan_cg_set_exec(st, pl, NULL);
-    if (cap_blocked && pl->cg_async_ev) (void)rt_cublas_defer_stuck_handle((void *)pl->cg_async_ev);
+    if (defer_handles && pl->cg_async_ev) (void)rt_cublas_defer_stuck_handle((void *)pl->cg_async_ev);
     pl->cg_async_ev = NULL;
     pl->cg_async_ev_recorded = false;
+    if (defer_handles) {
+        for (int i = 0; i < pl->cg_n_in; ++i)
+            if (pl->cg_in_bufs[i].dev_ptr)
+                (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)pl->cg_in_bufs[i].dev_ptr);
+        for (int i = 0; i < pl->cg_n_out; ++i)
+            if (pl->cg_out_bufs[i].dev_ptr)
+                (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)pl->cg_out_bufs[i].dev_ptr);
+        for (int i = 0; i < pl->cg_n_scratch; ++i)
+            if (pl->cg_scratch_bufs[i].dev_ptr)
+                (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)pl->cg_scratch_bufs[i].dev_ptr);
+    }
     memset(pl->cg_in_bufs, 0, sizeof(pl->cg_in_bufs));
     memset(pl->cg_out_bufs, 0, sizeof(pl->cg_out_bufs));
     memset(pl->cg_scratch_bufs, 0, sizeof(pl->cg_scratch_bufs));
@@ -496,8 +507,10 @@ static bool rt_plan_cg_destroy(RtState *st, RtCompiledPlan *pl) {
     /* CR9-W3: an async replay may still read or write the buffers cuMemFree'd below. A plan holding
      * no CUDA resource makes no driver call here, so an active or stuck capture never blocks its
      * release; outside capture a poisoned session still reports false so recapture paths bail. */
+    bool was_async_pending = pl->cg_async_pending;
     bool clean = rt_plan_holds_cuda(pl) ? (!cap_blocked && rt_plan_async_join(st, pl) && !st->poisoned)
                                         : (cap_blocked || !st->poisoned);
+    if (was_async_pending && !clean) st->plan_async_lost = true;
     pl->cg_async_pending = false;
     pl->cg_async_stream = NULL;
     pl->cg_async_ev_recorded = false;

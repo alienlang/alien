@@ -1,5 +1,7 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
-.PHONY: test-jagged-bmm-attn test-bmm-ex
+.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-host
+
+test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt
 
 # Use a private build directory so sanitizer and ordinary builds never share objects.
 test-bmm-ex:
@@ -25,3 +27,21 @@ test-jagged-bmm-attn:
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror $(LDFLAGS) \
 		test_rt_cuda_jagged_bmm_attn.c $(LDLIBS) -o build/test_rt_cuda_jagged_bmm_attn
 	./build/test_rt_cuda_jagged_bmm_attn
+
+test-pinned-async-lt:
+	@set -eu; \
+	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
+		printf '[SKIP] pinned-async-lt: %s not found\n' '$(firstword $(CC))'; exit 0; \
+	fi; \
+	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] pinned-async-lt mock CUDA requires Linux\n'; exit 0; fi; \
+	d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; \
+	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
+		alien_ml_rt_lib.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
+		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
+		mock_libcublas.c -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
+	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(LDFLAGS) test_rt_pinned_async_lt.c \
+		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_pinned_async_lt" -pthread -ldl -lm $(LDLIBS); \
+	"$$d/test_rt_pinned_async_lt" "$$d/mock_libcuda.so" "$$d/mock_libcublas.so" "$$d/cuda.log"
