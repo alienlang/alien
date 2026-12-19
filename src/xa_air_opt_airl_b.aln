@@ -383,7 +383,7 @@
          (nlog (if no-log nil (vec key nm (vec-ref av 1))))
          (n (vec-len av))
          ((s0 vec) (xa-air-opt-gvn-av-safe av))
-         (hp (or (and (fx> n 4) (vec-ref av 4)) (and (fx> (len key) 0) (fx= (char-code-at key 0) 63))))
+         (hp (or (fx<= n 4) (vec-ref av 4) (and (fx> (len key) 0) (fx= (char-code-at key 0) 63))))
          (ns
            (if (xa-air-opt-gvn-safe-p key ent)
              (cond

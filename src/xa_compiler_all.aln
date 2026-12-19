@@ -166435,7 +166435,7 @@ HJ U2 ^ !HJ0 xA8w
          (nlog (if no-log nil (vec key nm (vec-ref av 1))))
          (n (vec-len av))
          ((s0 vec) (xa-air-opt-gvn-av-safe av))
-         (hp (or (and (fx> n 4) (vec-ref av 4)) (and (fx> (len key) 0) (fx= (char-code-at key 0) 63))))
+         (hp (or (fx<= n 4) (vec-ref av 4) (and (fx> (len key) 0) (fx= (char-code-at key 0) 63))))
          (ns
            (if (xa-air-opt-gvn-safe-p key ent)
              (cond
@@ -179263,9 +179263,14 @@ HJ U2 ^ !HJ0 xA8w
            (other (cdr (cdr ent))))
       (xa-air-ra-lx-evict-drop-occ (cdr confs) (xa-air-ra-occ-drop occ ent nil) (cons other spills)))))
 
-;; Maximum vreg ID in `ivs` (-1 when empty) to size the dense linear-scan `loc-v` table.
+;; Max non-negative vreg ID in `ivs` (-1 if empty) to size `loc-v`; fails closed on negative/OOB IDs.
 (def- xa-air-ra-max-vid (ivs (m i64)) -> i64
-  (if (null ivs) m (xa-air-ra-max-vid (cdr ivs) (xa-air-ra-max2 m (vec-ref (car ivs) 0)))))
+  (if (null ivs)
+    m
+    (let ((vid (vec-ref (car ivs) 0)))
+      (if (or (fx< vid 0) (fx>= vid 16777216))
+        (error "AIR RA: invalid vreg id in linear-scan")
+        (xa-air-ra-max-vid (cdr ivs) (if (fx> vid m) vid m))))))
 
 ;; Binds `iv` to register index `i` in dense `loc-v` and updates `active` and `pm`, then resumes `ls-loop-u`.
 (def- xa-air-ra-lx-assign-u (iv rs (i i64) rest-ivs ord-ivs cx (loc-v !i64-vec) (loc-n i64)
@@ -179302,8 +179307,7 @@ HJ U2 ^ !HJ0 xA8w
           (xa-air-ra-lx-assign-u iv rs ev rest-ivs ord-ivs cx
             (xa-air-ra-lx-evict-drop-v confs loc-v) loc-n (vec-set active ev (car dr)) (cdr dr) wst used pm))))))
 
-;; Unboxed linear-scan step: honors fixed hints (with zero-save relocation), ties, edge-copy partners, free regs,
-;; relocation, and eviction.
+;; Unboxed linear-scan step: honors fixed hints (with zero-save relocation), ties, partners, free regs, reloc, eviction.
 (def- xa-air-ra-lx-step-live-u (iv (s i64) cands cmask rest-ivs ord-ivs cx (loc-v !i64-vec) (loc-n i64)
                                 active spills wst (used i64) pm)
   (let* ((rs (xa-air-ra-iv-ranges iv))
@@ -180033,8 +180037,7 @@ HJ U2 ^ !HJ0 xA8w
 (def- xa-air-ra-span-csps (csp-v s e)
   (if (fx< s 0) nil (xa-air-ra-span-csps-loop csp-v (xa-air-ra-vec-first-gt csp-v s 0 (vec-len csp-v)) e nil)))
 
-;; Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
-;; when every position of `ps` is known to be one).
+;; Adds save entry `ent` under each cold-safepoint position of `ps` (`csp-m`: set, or nil when all of `ps` qualify).
 (def- xa-air-ra-save-add (ps csp-m ent m)
   (cond
     ((null ps) m)
@@ -180133,8 +180136,7 @@ HJ U2 ^ !HJ0 xA8w
   (xa-air-ra-finalize-frame-and-res-used mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p
     need-moves-p nil))
 
-;; xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
-;; registers from `loc-map`).
+;; `xa-air-ra-finalize-frame-and-res-opts` with linear-scan `used-mask` (nil: derive used regs from `loc-map`).
 (def- xa-air-ra-finalize-frame-and-res-used (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p need-moves-p used-mask)
   (xa-air-ra-finalize-frame-and-res-live mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes
     skip-parcopy-p need-moves-p used-mask nil))
@@ -180397,8 +180399,7 @@ HJ U2 ^ !HJ0 xA8w
           ord0
           (xa-air-ra-hoist-traps-loop ord0 (vec-ref hm 1) (vec-ref hm 2) (vec-ref hm 3) nil))))))
 
-;; Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
-;; (from every block's successor list).
+;; Maps each block id in `want` (`xa-air-ra-bset-new`) to its sole predecessor from successor lists, or -1 if multiple.
 (def- xa-air-ra-unique-preds-loop (blks i n want m)
   (if (fx>= i n)
     m
