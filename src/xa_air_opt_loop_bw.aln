@@ -2782,7 +2782,6 @@
 ;; Monotonic Checked-`i32`-Store Coalescing (`xa-air-opt-r3-coal-i32-store-fn`)
 ;; ============================================================================
 
-;; True when `op` is a 100% pure, non-trapping, non-memory ALU/conversion op safe to sink into one `br` arm.
 ;; True when `op` is a pure, non-trapping AIR-L ALU or conversion op safe to sink or skip.
 (def- xa-air-r3sb-pure-op-p ((op str)) -> bool
   (xa-air-v-tok-in-p op "|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.val.bits|l.fix.word|l.sext|l.zext|l.trunc|h.const|"))
@@ -2811,13 +2810,13 @@
         (to-f (xa-air-r3sb-part-iv iv (fx- i 1) b t-arm f-arm nb ub-m idom ku tu (xa-air-r4-collect-vars-ops as fu) kept ts (cons ins fs) (put sm d t)))
         (t (xa-air-r3sb-part-iv iv (fx- i 1) b t-arm f-arm nb ub-m idom (xa-air-r4-collect-vars-ops as ku) tu fu (cons ins kept) ts fs sm))))))
 
-;; True when `ab` is a clean single-pred successor of `b` with no params, handler, indirect target, or leading pinned op.
+;; True when `ab` is a clean non-entry single-pred successor of `b` (hence `ab` cannot dominate `b`),
+;; with no params, handler, indirect target, or leading pinned op.
 (def- xa-air-r3sb-arm-ok-p ((blocks vec) (b i64) ab ob preds-m inst-tgts edits) -> bool
   (and (xa-air-r2bs-blk1-ok-p blocks ab b preds-m inst-tgts) (not (fx= ab b)) (not (equal ab ob)) (not (has edits ab))
        (let ((aiv (xa-air-blk-insts (vec-ref blocks ab))))
          (or (fx= (vec-len aiv) 0)
-             (let ((op0 (str (xa-air-inst-op (vec-ref aiv 0)))))
-               (and (not (equal op0 "h.refine")) (fx= (fxand (xa-air-v-op-flags op0) 4) 0)))))))
+             (fx= (fxand (xa-air-v-op-flags (xa-air-op-info (str (xa-air-inst-op (vec-ref aiv 0))))) 4) 0)))))
 
 ;; Scan blocks `b..nb-1` for `br` blocks with pure instructions used exclusively inside one single-pred arm.
 (def- xa-air-r3sb-scan ((blocks vec) (b i64) (nb i64) bi preds-m ub-m idom inst-tgts edits sm)
@@ -2855,9 +2854,11 @@
                   (xa-air-r3sb-scan blocks (fx+ b 1) nb bi preds-m ub-m idom inst-tgts e2 (nth 3 pr)))))))))))
 
 ;; Sink pure ALU/conversion instructions in a `br` block exclusively used in one single-pred successor into that arm.
+;; Conservatively skips functions containing arena/catch region ops so pure `val` defs never cross `h.arena.enter`.
 (def- xa-air-opt-r3-sink-br-pure-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-    (if (or (fx< nb 3) (fx> nb 128) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)) fn
+    (if (or (fx< nb 3) (fx> nb 128) (not (xa-air-opt-loop-enabled-p fn))
+            (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-r4-no-reg-p blocks 0 nb))) fn
       (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks bi))
              (preds-m (nth 0 pri)) (idom (nth 2 pri))
              (ub-m (xa-air-r3sb-use-blks blocks 0 nb 0 (map)))
@@ -2877,9 +2878,16 @@
            (and (eq (xa-air-v-op-tag (nth 1 ast)) 'var) (eq (xa-air-v-op-tag (nth 2 ast)) 'imm-i))
            (and (equal (nth 1 ast) (nth 1 ref-st)) (equal (nth 2 ast) (nth 2 ref-st)))))))
 
+;; True when every block id in `bs` is either `b1` or `b2` (O(|use-blks|) local-escape test over deduplicated use-block list).
+(def- xa-air-r3ci-ubs-in2-p (bs (b1 i64) (b2 i64)) -> bool
+  (cond
+    ((null bs) t)
+    ((or (fx= (car bs) b1) (fx= (car bs) b2)) (xa-air-r3ci-ubs-in2-p (cdr bs) b1 b2))
+    (t nil)))
+
 ;; Match consecutive monotonic checked-i32 increments `x+k1 <= INT32_MAX -> store i32 base disp; x+k2 <= INT32_MAX -> store`.
 ;; Emits single hot check `x+k2 <= INT32_MAX` + single store, with cold slow-path running exact `k1` check+store before trap.
-(def- xa-air-r3ci-try-blk (fn (blocks vec) (b i64) (nb i64) bi vt preds-m inst-tgts)
+(def- xa-air-r3ci-try-blk (fn (blocks vec) (b i64) (nb i64) bi vt preds-m inst-tgts ub-m frefs)
   (let* ((b1 (vec-ref blocks b)) (iv1 (xa-air-blk-insts b1)) (n1 (vec-len iv1)) (tm1 (xa-air-blk-term b1)))
     (if (or (fx< n1 2) (null tm1) (not (equal (str (xa-air-term-op tm1)) "br"))
             (not (null (xa-air-term-attrs tm1))) (not (fx= (xa-list-len (xa-air-term-args tm1)) 3)))
@@ -2911,20 +2919,27 @@
                          (a2d (xa-air-sroa-dst1 ia2)) (c2d (xa-air-sroa-dst1 ic2))
                          (aa2 (xa-air-inst-args ia2)) (ac2 (xa-air-inst-args ic2)) (t2as (xa-air-term-args tm2))
                          (b3id (if (xa-air-op-bref0-p (nth 1 t2as)) (get bi (xa-air-v-op-arg1 (nth 1 t2as))) -1))
-                         (ps3 (if (and (numberp b3id) (fx>= b3id 0)) (get preds-m b3id) nil)))
+                         ;; `b3id > 0` is defensive (entry block 0 is SSA-unreachable here because `b3` reads `a2d`).
+                         (ps3 (if (and (numberp b3id) (fx> b3id 0)) (get preds-m b3id) nil)))
                     (if (not (and (not (null a2d)) (not (null c2d)) (xa-air-r3ci-tr-st-p tr1 st1 a1d nil)
                                   (xa-air-inst-clean-p ia2 "l.add" 2) (xa-air-op-var-eq-p (nth 0 aa2) xnm) (xa-air-op-imm-rng-p (nth 1 aa2) (fx+ k1 1) 1048576)
                                   (xa-air-inst-clean-p ic2 "l.le" 2) (xa-air-op-var-eq-p (nth 0 ac2) a2d) (xa-air-op-imm-rng-p (nth 1 ac2) 2147483647 2147483647)
                                   (xa-air-op-var-eq-p (nth 0 t2as) c2d) (xa-air-op-bref0-p (nth 2 t2as))
-                                  (numberp b3id) (fx>= b3id 0) (not (fx= b3id b)) (not (fx= b3id b2id))
+                                  (numberp b3id) (fx> b3id 0) (not (fx= b3id b)) (not (fx= b3id b2id))
                                   (pairp ps3) (null (cdr ps3)) (fx= (car ps3) b2id)))
                       nil
                       (let* ((b3 (vec-ref blocks b3id)) (iv3 (xa-air-blk-insts b3))
+                             (t1d (xa-air-sroa-dst1 tr1))
                              (ok3 (and (fx>= (vec-len iv3) 2) (null (xa-air-blk-params b3))
                                        (xa-air-r3ci-tr-st-p (vec-ref iv3 0) (vec-ref iv3 1) a2d (xa-air-inst-args st1))))
-                             (loc (put (put (put (put (map) a1d t) c1d t) (xa-air-sroa-dst1 tr1) t) c2d t)))
-                        (if (not (and ok3 (xa-air-r2u-no-esc blocks 0 nb (put (put (map) b t) b2id t) loc)
-                                      (xa-air-r2u-facts-clean-p fn blocks loc)))
+                             (loc-ok (and ok3
+                                          (xa-air-r3ci-ubs-in2-p (get ub-m a1d) b b2id)
+                                          (xa-air-r3ci-ubs-in2-p (get ub-m c1d) b b2id)
+                                          (xa-air-r3ci-ubs-in2-p (get ub-m t1d) b b2id)
+                                          (xa-air-r3ci-ubs-in2-p (get ub-m c2d) b b2id)
+                                          (not (has frefs a1d)) (not (has frefs c1d))
+                                          (not (has frefs t1d)) (not (has frefs c2d)))))
+                        (if (not loc-ok)
                           nil
                           (let* ((cnm (xa-air-opt-loop-fresh-blk "_ci32_c" "" b bi (map)))
                                  (snm (xa-air-opt-loop-fresh-blk "_ci32_s" "" b bi (put (map) cnm t)))
@@ -2957,10 +2972,12 @@
             (not (xa-air-r3ci-has-chk-p blocks 0 nb)) (xa-air-opt-has-handler-p blocks 0 nb)) fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
              (preds-m (xa-air-r2u-preds blocks 0 nb bi (map)))
-             (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map))))
-        (xa-air-r3ci-scan fn blocks 0 nb bi vt preds-m inst-tgts)))))
+             (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
+             (ub-m (xa-air-r3sb-use-blks blocks 0 nb 0 (map)))
+             (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map)))))
+        (xa-air-r3ci-scan fn blocks 0 nb bi vt preds-m inst-tgts ub-m frefs)))))
 
-(def- xa-air-r3ci-scan (fn (blocks vec) (b i64) (nb i64) bi vt preds-m inst-tgts)
+(def- xa-air-r3ci-scan (fn (blocks vec) (b i64) (nb i64) bi vt preds-m inst-tgts ub-m frefs)
   (if (fx>= b nb) fn
-    (let ((r (xa-air-r3ci-try-blk fn blocks b nb bi vt preds-m inst-tgts)))
-      (if (not (null r)) r (xa-air-r3ci-scan fn blocks (fx+ b 1) nb bi vt preds-m inst-tgts)))))
+    (let ((r (xa-air-r3ci-try-blk fn blocks b nb bi vt preds-m inst-tgts ub-m frefs)))
+      (if (not (null r)) r (xa-air-r3ci-scan fn blocks (fx+ b 1) nb bi vt preds-m inst-tgts ub-m frefs)))))

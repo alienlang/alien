@@ -1507,14 +1507,16 @@
       (xa-be-x64-sw-sr-cands (cdr xs) (fx- left 1)
         (if (and (fx= op 5) (xa-be-x64-peep-local-lbl-p (nth 2 ins))) (put m (nth 2 ins) t) m)))))
 
-;; Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro + (7 L_trap)`.
+;; Rewrite `'sw-tr` cold error-trap branches in hoisted prefix to fresh `.Lswt_` stubs running `pro [+ sunk] + (7 L_trap)`.
 (def- xa-be-x64-sw-sr-rw-traps (xs pro cmod pfx-acc st-acc)
   (if (null xs)
     (list (reverse pfx-acc) st-acc cmod)
     (let ((ins (car xs)))
       (if (eq (car ins) 'sw-tr)
         (let* ((lp (xa-cmod-label ".Lswt_" cmod)) (tlbl (car lp)) (cmod1 (cdr lp))
-               (stub (cons (list 0 tlbl) (xa-append-fast pro (list (list 7 (nth 2 ins)))))))
+               (ex-sunk (if (pairp (cdr (cdr (cdr ins)))) (nth 3 ins) nil))
+               (tpro (if (null ex-sunk) pro (xa-append-fast pro ex-sunk)))
+               (stub (cons (list 0 tlbl) (xa-append-fast tpro (list (list 7 (nth 2 ins)))))))
           (xa-be-x64-sw-sr-rw-traps (cdr xs) pro cmod1
             (cons (list 5 (nth 1 ins) tlbl) pfx-acc) (xa-append-fast st-acc stub)))
         (xa-be-x64-sw-sr-rw-traps (cdr xs) pro cmod (cons ins pfx-acc) st-acc)))))
@@ -1538,7 +1540,7 @@
                    (built (xa-be-x64-sw-build-stub (nth 3 hit) (map) f2 nil nil)))
               (if (or (null built) (not (fx= (car (nth 2 built)) 21)))
                 (cons ir cmod)
-                (let* ((rw (xa-be-x64-sw-sr-rw-traps (nth 0 hit) pro2 cmod nil nil))
+                (let* ((rw (xa-be-x64-sw-sr-rw-traps (nth 0 hit) pro cmod nil nil))
                        (lps (xa-cmod-label ".Lsws_" (nth 2 rw))) (slbl (car lps)) (cmod2 (cdr lps))
                        (inv-cc (xa-be-x64-invert-cc (nth 1 hit)))
                        (rfall (xa-append-fast (nth 1 built) (list (nth 2 built))))
