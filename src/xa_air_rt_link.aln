@@ -333,17 +333,20 @@
          ((pairp hd)
           (let ((h1 (car hd))
                 (h2 (cdr hd)))
-            (if (and (pairp h2) (null (cdr h2)) (symbolp h1) (xa-air-rt-air-tag-sym-p h1))
-              (let ((v (car h2)))
-                (cond
-                  ((stringp v)
-                   (if (xa-air-rt-new-bclo-p v tbl seen)
-                     (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put v t seen) (cons v acc))
-                     (xa-air-rt-scan-list-bclos tl stk tbl seen acc)))
-                  ((or (numberp v) (null v) (f64p v))
-                   (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
-                  (t (xa-air-rt-scan-list-bclos h2 (if (null tl) stk (cons tl stk)) tbl seen acc))))
-              (xa-air-rt-scan-list-bclos hd (if (null tl) stk (cons tl stk)) tbl seen acc))))
+            (cond
+              ((and (pairp h2) (null (cdr h2)) (eq h1 'imm-str))
+               (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
+              ((and (pairp h2) (null (cdr h2)) (symbolp h1) (xa-air-rt-air-tag-sym-p h1))
+               (let ((v (car h2)))
+                 (cond
+                   ((stringp v)
+                    (if (xa-air-rt-new-bclo-p v tbl seen)
+                      (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put v t seen) (cons v acc))
+                      (xa-air-rt-scan-list-bclos tl stk tbl seen acc)))
+                   ((or (numberp v) (null v) (f64p v))
+                    (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
+                   (t (xa-air-rt-scan-list-bclos h2 (if (null tl) stk (cons tl stk)) tbl seen acc)))))
+              (t (xa-air-rt-scan-list-bclos hd (if (null tl) stk (cons tl stk)) tbl seen acc)))))
          ((stringp hd)
           (if (xa-air-rt-new-bclo-p hd tbl seen)
             (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put hd t seen) (cons hd acc))
@@ -375,14 +378,19 @@
            (op0 (xa-air-inst-op ins))
            (op (if (stringp op0) op0 (str op0)))
            (args (xa-air-inst-args ins)))
-      (if (and (fx= (len op) 9) (equal op "h.clo.new"))
-        (let* ((lbl (xa-air-rt-resolve-clo-lbl (xa-air-v-callee-name args)))
-               (res1 (if (and (stringp lbl) (xa-air-rt-new-bclo-p lbl tbl seen))
-                       (xa-air-rt-scan-list-bclos args nil tbl (xa-sb-put lbl t seen) (cons lbl acc))
-                       (xa-air-rt-scan-list-bclos args nil tbl seen acc))))
-          (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1)))
-        (let ((res1 (xa-air-rt-scan-list-bclos args nil tbl seen acc)))
-          (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1)))))))
+      (cond
+        ((and (or (equal op "h.const") (equal op "l.const")) (pairp args)
+              (let ((tg (xa-air-v-op-tag (car args)))) (or (eq tg 'imm-str) (eq tg 'imm-sym))))
+         (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl seen acc))
+        ((and (fx= (len op) 9) (equal op "h.clo.new"))
+         (let* ((lbl (xa-air-rt-resolve-clo-lbl (xa-air-v-callee-name args)))
+                (res1 (if (and (stringp lbl) (xa-air-rt-new-bclo-p lbl tbl seen))
+                        (xa-air-rt-scan-list-bclos args nil tbl (xa-sb-put lbl t seen) (cons lbl acc))
+                        (xa-air-rt-scan-list-bclos args nil tbl seen acc))))
+           (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1))))
+        (t
+         (let ((res1 (xa-air-rt-scan-list-bclos args nil tbl seen acc)))
+           (xa-air-rt-collect-insts-bclos insts (fx+ i 1) n tbl (car res1) (cdr res1))))))))
 
 ;; Scans all basic blocks and terminators of a function for referenced builtin closure labels.
 (def xa-air-rt-collect-blks-bclos (blks b nb tbl seen acc)
@@ -403,22 +411,17 @@
            (r (xa-air-rt-collect-blks-bclos blks 0 (xa-air-v-nblks blks) tbl seen acc)))
       (xa-air-rt-collect-fns-bclos (cdr fns) tbl (car r) (cdr r)))))
 
-;; Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR and compiler data/quotes.
+;; Collects the deduplicated list of rt_clo_* builtin closures needed across lowered AIR functions and compiler data.
+;; Static module data (`xa-air-mod-data`) and quoted s-expressions (`xa-cmod-xcmquos`) hold only user literals, never closures.
 (def xa-air-rt-collect-bclo-refs (lmod cmod)
   (let* ((tbl (xa-air-rt-bclo-table))
          (r0 (if (null lmod)
                (cons (map) nil)
                (xa-air-rt-collect-fns-bclos (xa-air-mod-funcs lmod) tbl (map) nil)))
-         (r1 (if (null lmod)
-               r0
-               (xa-air-rt-scan-sexp-bclos (xa-air-mod-data lmod) tbl (car r0) (cdr r0))))
          (r2 (if (null cmod)
-               r1
-               (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
-         (r3 (if (null cmod)
-               r2
-               (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
-    (reverse (cdr r3))))
+               r0
+               (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
+    (reverse (cdr r2))))
 
 ;; Maps an AIR trap kind string (type, bounds, div0, fuel, stack, etc.) to its runtime trap routine label.
 (def xa-air-rt-trap-label (kind)
@@ -516,9 +519,9 @@
            (cond
              ((eq tg 'imm-sym)
               (let ((s (if (stringp v) v (str v))))
-                (if (or (equal s "t") (equal s "nil") (string-eq-at s 0 "rt_"))
-                  (cons s acc)
-                  (cons "rt_intern_buf" (cons s acc)))))
+                (if (or (equal s "t") (equal s "T"))
+                  acc
+                  (cons "rt_intern_buf" acc))))
              ((eq tg 'imm-f) (cons "rt_f64_box" acc))
              ((and (eq tg 'imm-i) (numberp v) (not (f64p v)) (not (xa-air-rt-fixnum-fits-p v))
                    (or (equal op "h.const")

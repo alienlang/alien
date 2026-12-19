@@ -747,6 +747,149 @@
            (fx= (nth 0 rc24) 0) (exact-out-p (nth 1 rc24) "0"))
       (cat (nth 4 c2) " rc4=" (nth 3 rc4) " rc24=" (nth 3 rc24)) f1)))
 
+;; Build `n` stub functions `(def f<i> ((x i64)) -> i64 (+ x <i>))` to cross the `>= 2048`-def `xa-be-a64-obj-try-fused` threshold.
+(def- mk-fused-stubs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\n")
+    (mk-fused-stubs (fx+ i 1) n (cons (cat "(def f" (str i) " ((x i64)) -> i64 (+ x " (str i) "))") acc))))
+
+;; Collect available `nm` candidate paths in preference order (`llvm-nm` first for cross-target ELF/Mach-O support).
+(def- nm-candidates () -> (list str) (!fs-ro !exec)
+  (let* ((c0 (if (not (null (sys-stat "/opt/llvm/bin/llvm-nm"))) (list "/opt/llvm/bin/llvm-nm") nil))
+         (p1 (which-path "llvm-nm")) (p2 (which-path "llvm-nm-18")) (p3 (which-path "nm"))
+         (c1 (if (fx> (len p1) 0) (append c0 (list p1)) c0))
+         (c2 (if (fx> (len p2) 0) (append c1 (list p2)) c1)))
+    (if (fx> (len p3) 0) (append c2 (list p3)) c2)))
+
+;; Probe `nm` candidates in order using `--version` (independent of compiler-emitted `.o` files, so a malformed
+;; object always fails closed instead of masking as `[SKIP]`).
+(def- nm-probe-tool ((cands (list str)) (last-err str)) -> (list str) (!io !exec)
+  (if (null cands) (list "" (if (fx> (len last-err) 0) last-err "no nm tool found"))
+    (let* ((tool (car cands)) (r (run-cmd (list tool "--version"))))
+      (if (fx= (nth 0 r) 0) (list tool "") (nm-probe-tool (cdr cands) (nth 3 r))))))
+
+;; True when `ch` is a defined ELF `nm` symbol-type code (excludes `U`/`u` undefined references).
+(def- nm-def-code-p ((ch i64)) -> bool
+  (or (fx= ch 84) (fx= ch 116) (fx= ch 68) (fx= ch 100) (fx= ch 66) (fx= ch 98) (fx= ch 82) (fx= ch 114)))
+
+;; Parse one `nm` line `[addr ]<type> <name>` into `(type-byte . name)` or `nil`.
+(def- nm-parse-line ((ln str)) -> any
+  (let* ((n (len ln)) (sp2 (let ((k (fx- n 1))) (if (fx< k 0) -1 k))))
+    (if (fx< sp2 2) nil
+      (let* ((i (nm-rfind-sp ln sp2)))
+        (if (or (fx< i 2) (fx>= (fx+ i 1) n)) nil
+          (let ((ty (byte ln (fx- i 1))) (prev (byte ln (fx- i 2))))
+            (if (fx= prev 32) (cons ty (sub ln (fx+ i 1) n)) nil)))))))
+
+;; Find the last ASCII space at or before index `i` in `s`, or `-1`.
+(def- nm-rfind-sp ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 32) i) (t (nm-rfind-sp s (fx- i 1)))))
+
+;; Scan newline-separated ELF `nm` output from offset `pos` checking exact defined symbol (`def-only=t`) or prefix (`def-only=nil`).
+(def- nm-scan-lines ((out str) (pos i64) (n i64) (want str) (def-only bool)) -> bool
+  (if (fx>= pos n) nil
+    (let* ((nl (string-find out "\n" pos)) (end (if (fx< nl 0) n nl))
+           (ln (trim-nl (sub out pos end))) (pr (nm-parse-line ln))
+           (hit (if (null pr) nil
+                  (let ((ty (car pr)) (nm (cdr pr)))
+                    (if def-only
+                      (and (nm-def-code-p ty) (equal nm want))
+                      (or (string-eq-at nm 0 want) (string-eq-at nm 0 (cat "_" want))))))))
+      (if hit t (nm-scan-lines out (fx+ end 1) n want def-only)))))
+
+;; Regression: `--no-otel` objects whose strings/quotes/symbols mention `rt_clo_otel_*` (plus first-class builtin
+;; closures `car`/`cdr`) must compile cleanly with zero `rt_otel*`/`rt_clo_otel*` leaks across AArch64 Darwin,
+;; AArch64 Linux, x86-64 Linux, and Wasm32; both non-fused (`< 2048` defs) and fused (`2050 >= 2048` defs) AArch64
+;; `--otel` + `!jit` objects must compile cleanly and define `rt_jit_symtab`, `rt_otel_bss`, and `rt_otel_ack_export_op`.
+(def- test-obj-lit-and-jit-otel ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((pr-nm (nm-probe-tool (nm-candidates) ""))
+         (elf-nm (nth 0 pr-nm))
+         (src-lit
+           (cat
+             "(def pick-fn ((k i64)) (if (= k 0) car cdr))\n"
+             "(def xa-cli-main () (!io)\n"
+             "  (let ((s \"rt_clo_otel_ctx_get\") (q '(a \"rt_clo_otel_ctx_get\")) (y 'rt_clo_otel_ctx_get)\n"
+             "        (f (pick-fn (len (cli-args)))))\n"
+             "    (print (cat s \":\" (str (funcall f q)) \":\" (cadr q) \":\" (str y))) 0))\n"))
+         (sp-lit (cat dir "/no_otel_lit.aln"))
+         (_w1 (write-file sp-lit src-lit))
+         (o-dar (cat dir "/no_otel_lit_dar.o"))
+         (o-a64 (cat dir "/no_otel_lit_a64.o"))
+         (o-x64 (cat dir "/no_otel_lit_x64.o"))
+         (o-wasm (cat dir "/no_otel_lit.wasm"))
+         (c-dar (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                           "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--no-otel" "--file" sp-lit "--out-obj" o-dar)))
+         (c-a64 (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                           "--target" "aarch64-linux" "-O2" "--no-otel" "--file" sp-lit "--out-obj" o-a64)))
+         (c-x64 (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                           "--target" "x86-64-linux" "-O2" "--no-otel" "--file" sp-lit "--out-obj" o-x64)))
+         (c-wasm (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                            "--target" "wasm32-wasi" "-O2" "--no-otel" "--file" sp-lit "--out-obj" o-wasm)))
+         (comp-ok (and (fx= (nth 0 c-dar) 0) (fx= (nth 0 c-a64) 0) (fx= (nth 0 c-x64) 0) (fx= (nth 0 c-wasm) 0)))
+         (f0 (check "no-otel-lit-quote-sym-bclo-compile-4targets" comp-ok
+               (cat "dar=" (nth 3 c-dar) " a64=" (nth 3 c-a64) " x64=" (nth 3 c-x64) " wasm=" (nth 3 c-wasm)) fails))
+         (r-x64 (if (and comp-ok (fx> (len elf-nm) 0)) (run-cmd (list elf-nm o-x64)) '(-1 "" "" "")))
+         (r-a64 (if (and comp-ok (fx> (len elf-nm) 0)) (run-cmd (list elf-nm o-a64)) '(-1 "" "" "")))
+         (f1 (cond
+               ((not comp-ok) f0)
+               ((fx= (len elf-nm) 0)
+                (progn (print (cat "[SKIP] no-otel-lit-elf-zero-leak-and-bclo: nm unavailable: " (nth 1 pr-nm))) f0))
+               (t
+                (let* ((ox (nth 1 r-x64)) (oa (nth 1 r-a64))
+                       (nm-ok (and (fx= (nth 0 r-x64) 0) (fx= (nth 0 r-a64) 0)))
+                       (no-leak (and nm-ok
+                                     (not (nm-scan-lines oa 0 (len oa) "rt_otel" nil))
+                                     (not (nm-scan-lines oa 0 (len oa) "rt_clo_otel" nil))
+                                     (not (nm-scan-lines ox 0 (len ox) "rt_otel" nil))
+                                     (not (nm-scan-lines ox 0 (len ox) "rt_clo_otel" nil))))
+                       (has-bclo (and nm-ok
+                                      (nm-scan-lines oa 0 (len oa) "rt_clo_car" t)
+                                      (nm-scan-lines oa 0 (len oa) "rt_clo_cdr" t)
+                                      (nm-scan-lines ox 0 (len ox) "rt_clo_car" t)
+                                      (nm-scan-lines ox 0 (len ox) "rt_clo_cdr" t))))
+                  (check "no-otel-lit-elf-zero-leak-and-bclo" (and no-leak has-bclo)
+                    (cat "x64-nm=" (nth 3 r-x64) " a64-nm=" (nth 3 r-a64)
+                         " no-leak=" (str no-leak) " has-bclo=" (str has-bclo)) f0)))))
+         (jit-body
+           (cat "(def xa-cli-main () (!io !jit)\n"
+                "  (if (= (len (cli-args)) 999) (xa-jit-sandbox nil nil nil 0 0 0) 0))\n"))
+         (sp-nf (cat dir "/a64_jit_otel_nf.aln"))
+         (_w2 (write-file sp-nf jit-body))
+         (sp-fu (cat dir "/a64_jit_otel_fused.aln"))
+         (_w3 (write-file sp-fu (cat (mk-fused-stubs 0 2050 nil) "\n" jit-body)))
+         (o-nf-dar (cat dir "/a64_jit_otel_nf_dar.o"))
+         (o-fu-dar (cat dir "/a64_jit_otel_fu_dar.o"))
+         (o-nf-elf (cat dir "/a64_jit_otel_nf_elf.o"))
+         (o-fu-elf (cat dir "/a64_jit_otel_fu_elf.o"))
+         (c-nf-dar (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                              "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--otel" "--file" sp-nf "--out-obj" o-nf-dar)))
+         (c-fu-dar (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                              "--target" "aarch64-apple-darwin" "--minos" "14.0" "-O2" "--otel" "--file" sp-fu "--out-obj" o-fu-dar)))
+         (c-nf-elf (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                              "--target" "aarch64-linux" "-O2" "--otel" "--file" sp-nf "--out-obj" o-nf-elf)))
+         (c-fu-elf (run-cmd (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                              "--target" "aarch64-linux" "-O2" "--otel" "--file" sp-fu "--out-obj" o-fu-elf)))
+         (jit-ok (and (fx= (nth 0 c-nf-dar) 0) (fx= (nth 0 c-fu-dar) 0)
+                      (fx= (nth 0 c-nf-elf) 0) (fx= (nth 0 c-fu-elf) 0)))
+         (f2 (check "a64-jit-otel-nonfused-and-fused-compile" jit-ok
+               (cat "nf-dar=" (nth 3 c-nf-dar) " fu-dar=" (nth 3 c-fu-dar)
+                    " nf-elf=" (nth 3 c-nf-elf) " fu-elf=" (nth 3 c-fu-elf)) f1)))
+    (cond
+      ((not jit-ok) f2)
+      ((fx= (len elf-nm) 0)
+       (progn (print (cat "[SKIP] a64-jit-otel-nonfused-and-fused-defined-syms: nm unavailable: " (nth 1 pr-nm))) f2))
+      (t
+       (let* ((rn (run-cmd (list elf-nm o-nf-elf))) (rf (run-cmd (list elf-nm o-fu-elf)))
+              (on (nth 1 rn)) (of (nth 1 rf))
+              (syms-ok (and (fx= (nth 0 rn) 0) (fx= (nth 0 rf) 0)
+                            (nm-scan-lines on 0 (len on) "rt_jit_symtab" t)
+                            (nm-scan-lines on 0 (len on) "rt_otel_bss" t)
+                            (nm-scan-lines on 0 (len on) "rt_otel_ack_export_op" t)
+                            (nm-scan-lines of 0 (len of) "rt_jit_symtab" t)
+                            (nm-scan-lines of 0 (len of) "rt_otel_bss" t)
+                            (nm-scan-lines of 0 (len of) "rt_otel_ack_export_op" t))))
+         (check "a64-jit-otel-nonfused-and-fused-defined-syms" syms-ok
+           (cat "nf-nm=" (nth 3 rn) " fu-nm=" (nth 3 rf) " syms=" (str syms-ok)) f2))))))
+
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
@@ -759,7 +902,8 @@
          (f6 (test-w4-perf-regress dir f5))
          (f7 (test-w4-audit-regress dir f6))
          (f8 (test-w4-r2-drain-shutdown dir f7))
+         (f9 (test-obj-lit-and-jit-otel dir f8))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f8 0)
+    (if (fx= f9 0)
       (progn (print "=== ALL WAVE 2 OTEL RUNTIME TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f8) " ===")) (error "otel_wave2_runtime_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f9) " ===")) (error "otel_wave2_runtime_test failed")))))
