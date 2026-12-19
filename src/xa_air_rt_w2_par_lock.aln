@@ -116,8 +116,9 @@
   )))($x45 np 16 h)($x9(head head0 checked head0)(while(== 1 1)(if(!= head checked)(let((f2 val(call
   \"rt_w2p_sym_find_range\"head checked buf n h 1)))($x14(!=(val->i64 f2)7)f2)(set! checked head)))($x45 np
   24 head)(let-mv((old i64)(ok b1))(cas i64(i64->ptr slot_a)0 head np)($x14 ok(i64->val(or np 3)))(set! head
-  old))))(ret(nil))))))(if(>(tc-load arena-depth)0)($x8(stot(and(+(+ 16 n)8)-8)np(call
-  \"rt_w2p_perm_alloc_sym\"(+ 32 stot)))($x14(== np 0)(nil))(let*((sp i64(+ np 32))(spp ptr(i64->ptr sp))(
+  old))))(ret(nil))))))(if(and(!=(or(tc-load arena-depth)(and($x6(sym-addr\"rt_const_frozen\")0)2))0)(or(>(
+  tc-load arena-depth)0)(==(tc-load sandbox)0)))($x8(stot(and(+(+ 16 n)8)-8)np(
+  call\"rt_w2p_perm_alloc_sym\"(+ 32 stot)))($x14(== np 0)(nil))(let*((sp i64(+ np 32))(spp ptr(i64->ptr sp))(
   npp ptr(i64->ptr np))($x2 bkts($x6(sym-addr\"rt_sym_buckets\")0)slot_a(+ bkts(shl bkt 3))head($x6 slot_a 0
   )))($x3 spp 0($x28 stot 8 16)8 n)(call-void\"rt_w2p_copy_lower\"(+ sp 16)buf n)($x4(i64->ptr(+ sp 16))n 0)
   (store i64 npp 0 8216)(store val npp 8(i64->val(or sp 2)))($x3 npp 16 h 24 head)($x48 slot_a 0 np)(ret(
@@ -149,8 +150,9 @@
   let*(($x2 nxt($x6 cur 24)h($x6 cur 16))(in_n b1(and(!= ns 0)(u>= cur ns)(u< cur ne)))(in_o b1(and(!= os 0)
   (u>= cur os)(u< cur oe))))(if(or in_n in_o)(let*(($x2 nv($x6 cur 8)fnv(call\"rt_w1s_freeze_val\"nv)np(call
   \"rt_perm_alloc\"32))(npp ptr(i64->ptr np)))($x12 np(progn($x3 npp 0 8216 8 fnv 16 h 24 nxt)($x45 pa 0 np)
-  ($x45 cur 0(or np 1))($x10 pa(+ np 24)need_gc 1))(set! pa(+ cur 24))))($x8(nv($x6 cur 8)fnv(call
-  \"rt_w1s_freeze_val\"nv))($x11(!= fnv nv)($x45 cur 8 fnv)(set! need_gc 1))(set! pa(+ cur 24))))(set! cur
+  ($x45 cur 0(or np 1))($x10 pa(+ np 24)need_gc 1))(set! pa(+ cur 24))))($x8(nv($x6 cur 8)nva(and nv -8))($x11
+  (or(and(!= ns 0)(u>= nva ns)(u< nva ne))(and(!= os 0)(u>= nva os)(u< nva oe)))($x9(fnv(call
+  \"rt_w1s_freeze_val\"nv))($x11(!= fnv nv)($x45 cur 8 fnv)(set! need_gc 1))))(set! pa(+ cur 24))))(set! cur
   nxt))))($x23 bkt 1))($x9(wcur(tc-load weak-sym-head)bmsk 65535)($x52 bmsk 16383)(while(!= wcur 0)(let*((
   $x2 nxt($x6 wcur 24)h($x6 wcur 16)wbkt(and h bmsk))(in_n b1(and(!= ns 0)(u>= wcur ns)(u< wcur ne)))(in_o
   b1(and(!= os 0)(u>= wcur os)(u< wcur oe))))(if(or in_n in_o)(let*(($x2 nv($x6 wcur 8)fnv(call
