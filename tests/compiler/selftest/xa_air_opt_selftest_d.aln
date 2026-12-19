@@ -1973,3 +1973,171 @@
              (f1 (xa-air-opt-dom-span-bce-fn (car (xa-air-mod-funcs m0)))))
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))))))
 
+;; Verify `xa-air-opt-r3-sink-br-pure-fn` never sinks into entry block 0, pinned-op arms, or arena-region functions.
+(def- xa-air-opt-cg-sink-ok-p () -> bool
+  (let* ((s-b0 (cat "(air-module cg_sink_b0\n"
+                    "  (func g1 ((n i64)) -> (i64) (attrs (effects trap)) (block e ((n i64)) (ret n)))\n"
+                    "  (func g2 () -> (i64) (attrs (effects trap)) (block e () (ret (i 7))))\n"
+                    "  (func f () -> (i64) (attrs (effects trap div) loop-opt)\n"
+                    "    (block entry () (attrs loop-header)\n"
+                    "      (= (k i64) (call (sym g1) (i 1))) (= (c0 b1) (l.eq k (i 0))) (br c0 t0 e1))\n"
+                    "    (block t0 () (ret (i 0)))\n"
+                    "    (block e1 ()\n"
+                    "      (= (x i64) (call (sym g2)))\n"
+                    "      (= (y1 i64) (l.add x (i 1))) (= (y2 i64) (l.mul y1 (i 3)))\n"
+                    "      (= (c1 b1) (l.eq x (i 0))) (br c1 entry e2))\n"
+                    "    (block e2 () (ret y2))))\n"))
+         (p-b0 (xa-air-parse-str s-b0))
+         (m-b0 (if (xa-air-err-p p-b0) nil (cdr p-b0)))
+         (f-b0 (if (null m-b0) nil (xa-air-opt-r3-sink-br-pure-fn (nth 2 (xa-air-mod-funcs m-b0)))))
+         (vr-b0 (if (null f-b0) nil
+                  (xa-air-verify-mod (xa-air-mk-mod "cg_sink_b0" nil
+                    (list (nth 0 (xa-air-mod-funcs m-b0)) (nth 1 (xa-air-mod-funcs m-b0)) f-b0) nil))))
+         (ok-b0 (and (not (null f-b0)) (not (null vr-b0)) (not (null (car vr-b0)))
+                     (fx= (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-b0) 0))) 2)
+                     (not (xa-air-r2bs-blk1-ok-p (xa-air-fn-blocks f-b0) 0 2
+                            (put (map) 0 (list 2)) (map)))))
+         (s-ar (cat "(air-module cg_sink_arena\n"
+                    "  (func f ((v val) (a i64) (c b1)) -> (val) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                    "    (block entry ((v val) (a i64) (c b1))\n"
+                    "      (= (w val) (l.fix.word a)) (h.arena.enter) (br c b1 b2))\n"
+                    "    (block b1 () (= (r1 val) (h.arena.exit v)) (ret w))\n"
+                    "    (block b2 () (= (r2 val) (h.arena.exit v)) (ret r2))))\n"))
+         (p-ar (xa-air-parse-str s-ar))
+         (m-ar (if (xa-air-err-p p-ar) nil (cdr p-ar)))
+         (f-ar0 (if (null m-ar) nil (car (xa-air-mod-funcs m-ar))))
+         (vr-ar0 (if (null m-ar) nil (xa-air-verify-mod m-ar)))
+         (f-ar1 (if (null f-ar0) nil (xa-air-opt-r3-sink-br-pure-fn f-ar0)))
+         (vr-ar1 (if (null f-ar1) nil (xa-air-verify-mod (xa-air-mk-mod "cg_sink_arena" nil (list f-ar1) nil))))
+         (ok-ar (and (not (null f-ar0)) (not (null vr-ar0)) (not (null (car vr-ar0)))
+                     (not (null vr-ar1)) (not (null (car vr-ar1))) (eq f-ar1 f-ar0)))
+         (s-pin (cat "(air-module cg_sink_pin\n"
+                     "  (func f ((v val) (a i64) (c b1)) -> (i64) (attrs loop-opt)\n"
+                     "    (block entry ((v val) (a i64) (c b1))\n"
+                     "      (= (y i64) (l.add a (i 1))) (br c b1 b2))\n"
+                     "    (block b1 () (= (rv val) (h.refine v (fact (kind pair)))) (ret y))\n"
+                     "    (block b2 () (ret a))))\n"))
+         (p-pin (xa-air-parse-str s-pin))
+         (f-pin (if (xa-air-err-p p-pin) nil (car (xa-air-mod-funcs (cdr p-pin)))))
+         (pin-blks (if (null f-pin) nil (xa-air-fn-blocks f-pin)))
+         (pin-pri (if (null f-pin) nil (xa-air-opt-blks-pri pin-blks (xa-air-fn-blkidx f-pin))))
+         (ok-pin (and (not (null f-pin))
+                      (fx= (fxand (xa-air-v-op-flags (xa-air-op-info "h.refine")) 4) 4)
+                      (not (xa-air-r3sb-arm-ok-p pin-blks 0 1 2 (nth 0 pin-pri) (map) (map))))))
+    (and ok-b0 ok-ar ok-pin)))
+
+;; Run `xa-air-opt-r3-coal-i32-store-fn` on a valid two-store shape with custom `b3` tail; returns `'rw`, `'same`, or nil.
+(def- xa-air-opt-cg-ci32-run ((tail str))
+  (let* ((s (cat "(air-module cg_ci32_loc\n"
+                 "  (func f ((v val)) -> (i64) (attrs (effects read write trap div) loop-opt)\n"
+                 "    (block entry ((v val))\n"
+                 "      (= (x32 i32) (l.load (type i32) v (i 11))) (= (x i64) (l.sext (type i64) x32))\n"
+                 "      (= (a1 i64) (l.add x (i 1))) (= (c1 b1) (l.le a1 (i 2147483647))) (br c1 b2 tr1))\n"
+                 "    (block b2 ()\n"
+                 "      (= (t1 i32) (l.trunc (type i32) a1)) (l.store (type i32) v (i 11) t1)\n"
+                 "      (= (a2 i64) (l.add x (i 2))) (= (c2 b1) (l.le a2 (i 2147483647))) (br c2 b3 tr2))\n"
+                 "    (block b3 ()\n"
+                 "      (= (t2 i32) (l.trunc (type i32) a2)) (l.store (type i32) v (i 11) t2) " tail ")\n"
+                 "    (block tr1 () (attrs cold) (ret (i 1)))\n"
+                 "    (block tr2 () (attrs cold) (ret (i 2)))))\n"))
+         (p (xa-air-parse-str s))
+         (m0 (if (xa-air-err-p p) nil (cdr p)))
+         (vr0 (if (null m0) nil (xa-air-verify-mod m0)))
+         (f0 (if (and (not (null vr0)) (not (null (car vr0)))) (car (xa-air-mod-funcs m0)) nil))
+         (f1 (if (null f0) nil (xa-air-opt-r3-coal-i32-store-fn f0)))
+         (vr1 (if (null f1) nil (xa-air-verify-mod (xa-air-mk-mod "cg_ci32_loc" nil (list f1) nil)))))
+    (cond
+      ((or (null f1) (null vr1) (null (car vr1))) nil)
+      ((eq f1 f0) 'same)
+      (t 'rw))))
+
+;; Run `xa-air-opt-r2-simd-bytescan-fns` on a split-arm `fold-m` shape with custom `entry` terminator, `mblk` heavy
+;; target, and `heavy` block; verifies input and output and returns `'folded`, `'kept`, or nil.
+(def- xa-air-opt-cg-foldm-run ((eterm str) (hcall str) (hblk str))
+  (let* ((s (cat "(air-module cg_r2bs_foldm\n"
+                 "  (func f ((v val ((len-is 128) (kind u8-vec))) (k i64)) -> (i64) (attrs (effects read div) loop-opt)\n"
+                 "    (block entry ((v val ((len-is 128) (kind u8-vec))) (k i64)) " eterm ")\n"
+                 "    (block hdr ((iv i64) (acc i64)) (attrs loop-header)\n"
+                 "      (= (cd b1) (l.gt iv (i 128))) (br cd done chk))\n"
+                 "    (block chk ()\n"
+                 "      (= (b i8) (l.loadx (type i8) v iv (i 1) (i 10)))\n"
+                 "      (= (z i64) (l.zext (type i64) b)) (= (cm b1) (l.eq z (i 1))) (br cm mblk sblk))\n"
+                 "    (block mblk ()\n"
+                 "      (= (ckd b1) (l.gt iv (i 40))) (br ckd pblk " hcall "))\n"
+                 "    (block pblk ()\n"
+                 "      (= (iv1 i64) (l.add iv (i 1))) (= (acc1 i64) (l.add acc (i 1))) (jump (hdr iv1 acc1)))\n"
+                 "    " hblk "\n"
+                 "    (block sblk ()\n"
+                 "      (= (ivs i64) (l.add iv (i 1))) (jump (hdr ivs acc)))\n"
+                 "    (block done () (ret acc))))\n"))
+         (p (xa-air-parse-str s))
+         (m0 (if (xa-air-err-p p) nil (cdr p)))
+         (vr0 (if (null m0) nil (xa-air-verify-mod m0)))
+         (f0 (if (and (not (null vr0)) (not (null (car vr0)))) (car (xa-air-mod-funcs m0)) nil))
+         (f1 (if (null f0) nil (car (xa-air-opt-r2-simd-bytescan-fns (list f0) nil))))
+         (vr1 (if (null f1) nil (xa-air-verify-mod (xa-air-mk-mod "cg_r2bs_foldm" nil (list f1) nil))))
+         (mb (if (null f1) nil (xa-air-opt-st-blk-named-like f1 "mblk")))
+         (cb (if (null f1) nil (xa-air-opt-st-blk-named-like f1 "chk"))))
+    (cond
+      ((or (null f1) (eq f1 f0) (null vr1) (null (car vr1)) (null cb)) nil)
+      ((and (null mb) (equal (str (xa-air-v-op-arg1 (nth 1 (xa-air-term-args (xa-air-blk-term cb))))) "heavy")) 'folded)
+      ((and (not (null mb)) (equal (str (xa-air-term-op (xa-air-blk-term mb))) "br")) 'kept)
+      (t nil))))
+
+;; Verify checked-i32 coalescing locality (`a1`/`c1`/`t1`/`c2`) and `b2` single-pred guard, `r2bs` exit-to-entry block 0
+;; refusal, positive/negative `fold-m` incoming-edge guards, and O(1) Euler-tour dominance parity.
+(def- xa-air-opt-cg-ci32-r2bs-ok-p () -> bool
+  (let* ((ok-ci (and (eq (xa-air-opt-cg-ci32-run "(ret a2)") 'rw)
+                     (eq (xa-air-opt-cg-ci32-run "(ret a1)") 'same)
+                     (eq (xa-air-opt-cg-ci32-run "(= (r i64) (l.sext (type i64) t1)) (ret r)") 'same)
+                     (eq (xa-air-opt-cg-ci32-run "(= (r i64) (l.select c1 (i 1) (i 0))) (ret r)") 'same)
+                     (eq (xa-air-opt-cg-ci32-run "(= (r i64) (l.select c2 (i 1) (i 0))) (ret r)") 'same)
+                     (eq (xa-air-opt-cg-ci32-run "(jump b2)") 'same)
+                     (xa-air-r3ci-ubs-in2-p '(1 2) 1 2)
+                     (not (xa-air-r3ci-ubs-in2-p '(1 3) 1 2))))
+         (s-eb0 (cat "(air-module cg_r2bs_eb0\n"
+                     "  (func mk () -> (val) (attrs (effects read write alloc move hp trap div))\n"
+                     "    (block e () (= (z val) (h.const nil)) (ret z)))\n"
+                     "  (func f () -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                     "    (block entry ()\n"
+                     "      (= (v val) (call (sym mk)) (facts (kind u8-vec) (len-is 128))) (jump (hdr (i 1) (i 0))))\n"
+                     "    (block hdr ((iv i64) (acc i64)) (attrs loop-header)\n"
+                     "      (= (cd b1) (l.gt iv (i 128))) (br cd entry chk))\n"
+                     "    (block chk ()\n"
+                     "      (= (b i8) (l.loadx (type i8) v iv (i 1) (i 10)))\n"
+                     "      (= (z i64) (l.zext (type i64) b)) (= (cm b1) (l.eq z (i 1))) (br cm mblk sblk))\n"
+                     "    (block mblk ()\n"
+                     "      (= (iv1 i64) (l.add iv (i 1))) (= (acc1 i64) (l.add acc (i 1))) (jump (hdr iv1 acc1)))\n"
+                     "    (block sblk ()\n"
+                     "      (= (ivs i64) (l.add iv (i 1))) (jump (hdr ivs acc)))))\n"))
+         (p-eb0 (xa-air-parse-str s-eb0))
+         (m-eb0 (if (xa-air-err-p p-eb0) nil (cdr p-eb0)))
+         (vr-eb0 (if (null m-eb0) nil (xa-air-verify-mod m-eb0)))
+         (f-eb0 (if (and (not (null vr-eb0)) (not (null (car vr-eb0)))) (nth 1 (xa-air-mod-funcs m-eb0)) nil))
+         (f-eb1 (if (null f-eb0) nil (car (xa-air-opt-r2-simd-bytescan-fns (list f-eb0) nil))))
+         (ok-eb0 (and (not (null f-eb0)) (eq f-eb1 f-eb0)))
+         (hb0 "(block heavy () (= (av i64) (l.add acc (i 2))) (ret av))")
+         (ok-fm (and (eq (xa-air-opt-cg-foldm-run "(jump (hdr (i 0) (i 0)))" "heavy" hb0) 'folded)
+                     (eq (xa-air-opt-cg-foldm-run "(switch k ((i 0) (hdr (i 0) (i 0))) (default (hdr (i 1) (i 0))))" "heavy" hb0) 'folded)
+                     (eq (xa-air-opt-cg-foldm-run "(jump (hdr (i 1) (i 0)))" "(heavy ckd)"
+                           "(block heavy ((fl b1)) (= (addv i64) (l.select fl (i 2) (i 1))) (jump pblk))") 'kept)
+                     (eq (xa-air-opt-cg-foldm-run "(switch k ((i 0) (hdr (i -1) (i 0))) (default (hdr (i 0) (i 0))))" "heavy" hb0) 'kept)
+                     (eq (xa-air-opt-cg-foldm-run "(jump (hdr (i -1) (i 0)))" "heavy" hb0) 'kept)
+                     (eq (xa-air-opt-cg-foldm-run "(jump (hdr k (i 0)))" "heavy" hb0) 'kept)
+                     (eq (xa-air-opt-cg-foldm-run "(jump (hdr (i 0) (i 0)))" "heavy"
+                           "(block heavy () (= (ivh i64) (l.add iv (i -1))) (jump (hdr ivh acc)))") 'kept)))
+         ;; Euler-tour O(1) dominance check parity (root=0, 0->1->2, 0->3, 4 unreachable).
+         (idom (put (put (put (put (map) 0 0) 1 0) 2 1) 3 0))
+         (tt (xa-air-r2bs-dom-dfs (list (cons 0 0)) (xa-air-r2bs-dom-ch 1 5 idom (map)) (map) (map) 0))
+         (ok-dom (and (xa-air-r2bs-dom-o1-p 0 2 tt) (xa-air-r2bs-dom-o1-p 1 2 tt) (xa-air-r2bs-dom-o1-p 2 2 tt)
+                      (not (xa-air-r2bs-dom-o1-p 1 3 tt)) (not (xa-air-r2bs-dom-o1-p 2 1 tt))
+                      (not (xa-air-r2bs-dom-o1-p 0 4 tt)))))
+    (and ok-ci ok-eb0 ok-fm ok-dom)))
+
+;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, and `r2bs` entry-block/pinned-op/fold-m/O(1)-dom guards.
+(def xa-air-opt-core-guards-selftest ()
+  (xa-air-opt-licm-st-fails
+    (list (xa-air-opt-licm-st-check (xa-air-opt-cg-sink-ok-p) "r3sb-entry0-arena-pinned-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards"))
+    nil))
+

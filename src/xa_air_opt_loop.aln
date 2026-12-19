@@ -2739,17 +2739,17 @@
     (let ((nm (xa-air-opt-loop-fresh-blk pfx "" i tbl tk)))
       (xa-air-r2bs-fresh (fx- n 1) pfx (fx+ i 1) tbl (put tk nm t) (cons nm acc)))))
 
-;; Substitute `sub-m` across every block dominated by `ebid` (returns updated `edits` map).
-(def- xa-air-r2bs-sub-exit ((blocks vec) (b i64) (nb i64) (ebid i64) idom sub-m edits)
+;; Substitute `sub-m` across every block dominated by `ebid` in O(B + I) using Euler-tour timestamps `tt`.
+(def- xa-air-r2bs-sub-exit ((blocks vec) (b i64) (nb i64) (ebid i64) tt sub-m edits)
   (cond
     ((fx>= b nb) edits)
-    ((not (xa-air-r1-dom-p ebid b idom nb))
-     (xa-air-r2bs-sub-exit blocks (fx+ b 1) nb ebid idom sub-m edits))
+    ((not (xa-air-r2bs-dom-o1-p ebid b tt))
+     (xa-air-r2bs-sub-exit blocks (fx+ b 1) nb ebid tt sub-m edits))
     (t
      (let* ((blk (vec-ref blocks b))
             (niv (xa-air-opt-subst-insts-loop (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) sub-m nil))
             (ntm (xa-air-opt-subst-term (xa-air-blk-term blk) sub-m)))
-       (xa-air-r2bs-sub-exit blocks (fx+ b 1) nb ebid idom sub-m
+       (xa-air-r2bs-sub-exit blocks (fx+ b 1) nb ebid tt sub-m
          (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm (xa-air-blk-attrs blk))))))))
 
 ;; Build the 16-byte SIMD vector byte-count loop block (`v-blk`) using fresh names `vs[24..36)`.
@@ -2872,7 +2872,7 @@
                      (xa-air-mk-br c-sp (xa-air-bref0 p-nm) (nth 2 htas)) (xa-air-blk-attrs hblk))
                    (xa-air-mk-blk hbid hnm (xa-air-blk-params hblk) (vec) (xa-air-mk-jmp (xa-air-bref0 p-nm))
                      (xa-air-r2u-strip-lh (xa-air-blk-attrs hblk) nil))))
-         (ed0 (xa-air-r2bs-sub-exit blocks 0 nb ebid idom
+         (ed0 (xa-air-r2bs-sub-exit blocks 0 nb ebid (nth 15 hit)
                 (put (put (map) accnm (xa-air-vop fin-nm)) ivnm (xa-air-vop sid)) (map)))
          (ed1 (put ed0 hbid nh-blk))
          (ed2 (if (and (fx>= split-pt 0) fold-m)
@@ -2913,6 +2913,6 @@
                             (idom (nth 2 (xa-air-opt-blks-pri blocks bi)))
                             (preds-m (xa-air-r2u-preds blocks 0 nb bi (map)))
                             (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
-                            (hit (xa-air-r2bs-find f1 blocks 1 nb bi vt preds-m idom inst-tgts)))
+                            (hit (xa-air-r2bs-find f1 blocks 1 nb bi vt preds-m idom inst-tgts nil nil)))
                        (if (null hit) f1 (xa-air-r2bs-emit f1 blocks nb bi vt idom hit))))))))
       (xa-air-opt-r2-simd-bytescan-fns (cdr fns) (cons f2 acc)))))
