@@ -1,0 +1,298 @@
+;;; ext/ml/diffusion/diff_cli.aln -- Pure-Alien standalone Diffusion inference CLI & ABBA benchmark driver.
+;;; Links directly against libalien_diffusion_cuda.so (zero Python, zero IPC).
+;;; Compiles via:
+;;;   ./build/alien --acr -O2 --lib-dir lib --file ext/ml/diffusion/diff_cli.aln --out-obj diff_cli.o
+;;;   cc -O2 diff_cli.o -Lbuild -Wl,-rpath,$ORIGIN -lalien_diffusion_cuda -lm -lpthread -o alien-diffusion
+
+(import str :as s)
+(import image :as img)
+(import png :as png)
+(import result :as res)
+(import ml.math_pure :as mp)
+(import diff_slab :as slab)
+(import diff_scheduler :as sched)
+(import diff_ffi :as ffi)
+(import diff_tokenizer_clip :as clip)
+(import diff_tokenizer_t5 :as t5)
+
+(def- println ((msg str)) -> bool !io
+  (progn (print msg) t))
+
+(def- arg-or ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((null args) dflt)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-or (cdr args) flag dflt))))
+
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag (cdr args) flag))))
+
+(def- parse-i64-or ((sv str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict sv)))
+    (if (null v) dflt v)))
+
+(def- parse-f64-or ((sv str) (dflt f64)) -> f64
+  (let ((dot (s/index-of sv ".")))
+    (if (fx< dot 0)
+      (let ((iv (s/parse-int-strict sv)))
+        (if (null iv) dflt (f64 iv)))
+      (let* ((neg (and (fx> (len sv) 0) (fx= (byte sv 0) 45)))
+             (a (strbuf-to-str (strbuf-push-slice! (strbuf-new dot) sv 0 dot)))
+             (b-len (fx- (len sv) (fx+ dot 1)))
+             (b (strbuf-to-str (strbuf-push-slice! (strbuf-new b-len) sv (fx+ dot 1) (len sv))))
+             (ia (parse-i64-or a 0))
+             (ib (parse-i64-or b 0))
+             (scale (pow-10 b-len 1.0))
+             (abs-int (if (fx< ia 0) (fx- 0 ia) ia))
+             (mag (f64+ (f64 abs-int) (f64/ (f64 ib) scale))))
+        (if neg (f64- 0.0 mag) mag)))))
+
+(def- pow-10 ((k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (pow-10 (fx- k 1) (f64* acc 10.0))))
+
+;; Deterministic SplitMix64 + Box-Muller Gaussian latent generator (pure Alien!)
+;; Deterministic Lehmer MINSTD PRNG (48271 * 2147483647 = 1.03e14 << 2^60 fixnum limit!)
+(def- sm64-step ((s i64)) -> i64
+  (let* ((s0 (fxand (fx+ (if (fx< s 0) (fx- 0 s) s) 1) 2147483647))
+         (s1 (if (fx= s0 0) 1 s0)))
+    (fxmod (fx* s1 48271) 2147483647)))
+
+(def- u01-from-i64 ((x i64)) -> f64
+  (let ((u (fxand x 2147483647)))
+    (f64/ (f64+ (f64 u) 0.5) 2147483648.0)))
+
+(def- gen-gauss-go ((n i64) (st i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((s1 (sm64-step st))
+           (s2 (sm64-step s1))
+           (u1 (u01-from-i64 s1))
+           (u2 (u01-from-i64 s2))
+           (r (f64/ 1.0 (mp/rsqrt (f64* -2.0 (mp/log u1)))))
+           (th (f64* 6.283185307179586 u2))
+           (g0 (f64* r (mp/cos th)))
+           (g1 (f64* r (mp/sin th))))
+      (if (fx= n 1)
+        (reverse (cons g0 acc))
+        (gen-gauss-go (fx- n 2) s2 (cons g1 (cons g0 acc)))))))
+
+(def- repeat-i64 ((v i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 v (fx- n 1) (cons v acc))))
+
+(def- tile-list-go ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (tile-list-go xs (fx- k 1) (append xs acc))))
+
+(def- run-warmup-go ((h i64) (k i64)) -> i64 !ffi
+  (if (fx<= k 0) 0
+    (let ((rc (ffi/ad-run-e2e h)))
+      (if (not (fx= rc 0)) rc (run-warmup-go h (fx- k 1))))))
+
+(def- join-i64-go ((xs (list i64)) (first bool) (sb strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (let* ((sb1 (if first sb (strbuf-push-byte! sb 44)))
+           (sb2 (strbuf-push-str! sb1 (str (car xs)))))
+      (join-i64-go (cdr xs) nil sb2))))
+
+(def- join-f64-go ((xs (list f64)) (first bool) (sb strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (let* ((sb1 (if first sb (strbuf-push-byte! sb 44)))
+           (sb2 (strbuf-push-str! sb1 (s/fmt-f64-2 (car xs)))))
+      (join-f64-go (cdr xs) nil sb2))))
+
+(def- run-bench-go ((h i64) (k i64) (inc-rgb8 bool) (rgb-bytes i64) (acc (list f64))) -> (pair i64 (list f64)) (!io !ffi)
+  (if (fx<= k 0) (cons 0 (reverse acc))
+    (if inc-rgb8
+      (let* ((t0 (sys-time-ns))
+             (rc (ffi/ad-run-e2e h)))
+        (if (not (fx= rc 0)) (cons rc acc)
+          (let* ((rgb (ffi/ad-copy-rgb8 h rgb-bytes))
+                 (t1 (sys-time-ns)))
+            (if (not (fx= (car rgb) 0)) (cons (car rgb) acc)
+              (let ((ms (f64/ (f64 (fx- t1 t0)) 1000000.0)))
+                (run-bench-go h (fx- k 1) inc-rgb8 rgb-bytes (cons ms acc)))))))
+      (let ((rc (ffi/ad-run-e2e h)))
+        (if (not (fx= rc 0)) (cons rc acc)
+          (let ((ms (ffi/ad-get-stat-f64 h (ffi/ad-stat-e2e-ms))))
+            (run-bench-go h (fx- k 1) inc-rgb8 rgb-bytes (cons ms acc))))))))
+
+;; Convert raw RGB8 byte string into u8-vec for lib/image + lib/png
+(def- str-to-u8vec-go ((bs str) (i i64) (n i64) (uv !u8-vec)) -> u8-vec
+  (if (fx>= i n) uv
+    (str-to-u8vec-go bs (fx+ i 1) n (u8-vec-set uv i (byte bs i)))))
+
+(def- write-png-file ((path str) (w i64) (h i64) (rgb-str str)) -> bool (!io !fs-rw)
+  (let* ((n (len rgb-str))
+         (uv (str-to-u8vec-go rgb-str 0 n (u8-vec-make n 0)))
+         (im-r (img/image-make w h 3 8 uv)))
+    (if (not (res/ok-p im-r)) nil
+      (let ((enc (png/png-encode (res/ok-val im-r))))
+        (if (res/ok-p enc)
+          (progn (write-file path (res/ok-val enc)) t)
+          nil)))))
+
+(def- print-usage () -> bool !io
+  (progn
+    (println "Usage: alien-diffusion --model DIR --arch flux|dit [options]")
+    (println "  --prompt TEXT          Text prompt for FLUX")
+    (println "  --class-id N           ImageNet class ID (0..999) for DiT")
+    (println "  --width W --height H   Output resolution (default 1024x1024 FLUX, 256x256 DiT)")
+    (println "  --batch B              Batch size (default 1)")
+    (println "  --txt-len L            T5 sequence length (default 512)")
+    (println "  --steps N              Denoising steps (default 8 FLUX, 25 DiT)")
+    (println "  --scheduler S          euler | ddim | dpm2m")
+    (println "  --cfg F                CFG scale for DiT (default 4.0)")
+    (println "  --guidance F           Guidance scale for FLUX (default 3.5)")
+    (println "  --seed N               PRNG seed (default 42)")
+    (println "  --cond PATH            Optional conditioning .safetensors (z0 / prompt_embeds / class_ids)")
+    (println "  --out PATH             Output PNG file path")
+    (println "  --bench                Run warmup + timed benchmark loop")
+    (println "  --warmup K --iters M   Warmup & timed iteration counts (default 2, 5)")
+    (println "  --no-graph             Disable CUDA Graphs")
+    (println "  --autotune             Enable cuBLASLt initialized-operand autotuning")
+    (println "  --no-text-encoders     Skip loading CLIP/T5 weights (requires --cond)")
+    t))
+
+(def main () -> i64 (!io !fs-rw !ffi)
+  (let* ((raw-argv (sys-argv))
+         (args (if (null raw-argv) nil (cdr raw-argv))))
+  (if (or (null args) (has-flag args "--help") (has-flag args "-h"))
+    (progn (print-usage) 0)
+    (let* ((model-dir (arg-or args "--model" ""))
+           (arch-str  (arg-or args "--arch" "flux"))
+           (is-flux   (equal arch-str "flux"))
+           (arch-id   (if is-flux (ffi/ad-arch-flux) (ffi/ad-arch-dit)))
+           (prompt    (arg-or args "--prompt" "a vibrant futuristic alien landscape at sunset"))
+           (class-id  (parse-i64-or (arg-or args "--class-id" "207") 207))
+           (height    (parse-i64-or (arg-or args "--height" (if is-flux "1024" "256")) (if is-flux 1024 256)))
+           (width     (parse-i64-or (arg-or args "--width"  (if is-flux "1024" "256")) (if is-flux 1024 256)))
+           (bs        (parse-i64-or (arg-or args "--batch" "1") 1))
+           (txt-len   (parse-i64-or (arg-or args "--txt-len" (if is-flux "512" "0")) (if is-flux 512 0)))
+           (nsteps    (parse-i64-or (arg-or args "--steps" (if is-flux "8" "25")) (if is-flux 8 25)))
+           (sched-str (arg-or args "--scheduler" (if is-flux "euler" "dpm2m")))
+           (skind     (cond ((equal sched-str "euler") (ffi/ad-sched-flow-euler))
+                            ((equal sched-str "ddim")  (ffi/ad-sched-ddim))
+                            (t                         (ffi/ad-sched-dpm2m))))
+           (cfg-scale (parse-f64-or (arg-or args "--cfg" "4.0") 4.0))
+           (guid-sc   (parse-f64-or (arg-or args "--guidance" "3.5") 3.5))
+           (seed      (parse-i64-or (arg-or args "--seed" "42") 42))
+           (cond-path (arg-or args "--cond" ""))
+           (out-path  (arg-or args "--out" ""))
+           (do-bench  (has-flag args "--bench"))
+           (inc-rgb8  (has-flag args "--bench-include-rgb8"))
+           (tok-only  (has-flag args "--tokenize-only"))
+           (warmup    (parse-i64-or (arg-or args "--warmup" "2") 2))
+           (iters     (parse-i64-or (arg-or args "--iters" "5") 5))
+           (use-graph (if (has-flag args "--no-graph") 0 1))
+           (det-plan  (if (has-flag args "--autotune") 0 1))
+           (load-te   (if (and is-flux (not (has-flag args "--no-text-encoders")) (fx= (len cond-path) 0)) 1 0))
+           (sdtype    (if (has-flag args "--state-fp32") (ffi/ad-state-fp32) (ffi/ad-state-bf16)))
+           (vram-cap  (fx* 70 (fx* 1024 (fx* 1024 1024)))))
+      (cond
+        ((fx= (len model-dir) 0)
+          (progn (println "ERROR: --model DIR is required") 1))
+        (tok-only
+          (let* ((ct (clip/clip-load-from-model-dir model-dir))
+                 (tt (t5/t5-load-from-model-dir model-dir)))
+            (if (or (not (car ct)) (not (car tt)))
+              (progn (println "ERROR: failed to load CLIP/T5 tokenizers") 1)
+              (let ((cids (clip/clip-encode (cdr ct) prompt))
+                    (tids (t5/t5-encode (cdr tt) prompt txt-len)))
+                (println (cat "CLIP_IDS=" (join-i64-go cids t (strbuf-new 256))))
+                (println (cat "T5_IDS=" (join-i64-go tids t (strbuf-new 2048))))
+                0))))
+        ((or (fx<= nsteps 0) (fx> nsteps 256))
+          (progn (println "ERROR: --steps must be in [1, 256]") 1))
+        ((or (fx<= bs 0) (fx> bs 16))
+          (progn (println "ERROR: --batch must be in [1, 16]") 1))
+        (t
+        (let ((cr (ffi/ad-create model-dir arch-id (ffi/ad-quant-bf16) load-te vram-cap)))
+          (if (not (fx= (car cr) 0))
+            (progn (println (cat "ERROR ad_ffi_create: " (ffi/ad-last-error 0))) 1)
+            (let* ((h (cdr cr))
+                   (mcr (ffi/ad-get-model-config h))
+                   (mc (cdr mcr))
+                   (is-dpm (fx= skind (ffi/ad-sched-dpm2m)))
+                   (pl (slab/plan-slab is-flux (fx= load-te 1) is-dpm
+                                       bs height width txt-len
+                                       (ffi/modelcfg-hidden-dim mc)
+                                       (ffi/modelcfg-num-heads mc)
+                                       (ffi/modelcfg-head-dim mc)))
+                   (sc (cond
+                         (is-flux
+                           (sched/build-flux-schedule nsteps height width
+                             (fx= (ffi/modelcfg-use-dyn-shift mc) 1)
+                             (ffi/modelcfg-sched-shift mc)
+                             (ffi/modelcfg-sched-base-shift mc)
+                             (ffi/modelcfg-sched-max-shift mc)
+                             (ffi/modelcfg-base-img-seq mc)
+                             (ffi/modelcfg-max-img-seq mc)
+                             guid-sc))
+                         ((fx= skind (ffi/ad-sched-ddim))
+                           (sched/build-ddim-schedule nsteps 1000))
+                         (t
+                           (sched/build-dpm2m-schedule nsteps 1000))))
+                   (prc (ffi/ad-prepare-run h height width bs txt-len nsteps
+                                            skind sdtype use-graph det-plan
+                                            cfg-scale guid-sc sc pl)))
+              (if (not (fx= prc 0))
+                (progn (println (cat "ERROR ad_ffi_prepare_run: " (ffi/ad-last-error h)))
+                       (ffi/ad-destroy h) 1)
+                (let* ((cond-rc
+                         (if (fx> (len cond-path) 0)
+                           (let ((mask (if is-flux 3 5)))
+                             (ffi/ad-load-cond h cond-path mask))
+                           (let* ((c-lat (if is-flux 16 4))
+                                  (lat-n (fx* (fx* bs c-lat) (fx* (fx/ height 8) (fx/ width 8))))
+                                  (z0 (gen-gauss-go lat-n seed nil))
+                                  (r0 (ffi/ad-set-latents-f32 h z0)))
+                             (if (not (fx= r0 0)) r0
+                               (if is-flux
+                                 (let* ((ct (clip/clip-load-from-model-dir model-dir))
+                                        (tt (t5/t5-load-from-model-dir model-dir)))
+                                   (if (or (not (car ct)) (not (car tt))) -2
+                                     (let ((cids (tile-list-go (clip/clip-encode (cdr ct) prompt) bs nil))
+                                           (tids (tile-list-go (t5/t5-encode (cdr tt) prompt txt-len) bs nil)))
+                                       (ffi/ad-encode-text h bs cids 77 tids txt-len))))
+                                 (ffi/ad-set-class-ids h (repeat-i64 class-id bs nil))))))))
+                  (if (not (fx= cond-rc 0))
+                    (progn (println (cat "ERROR conditioning: " (ffi/ad-last-error h)))
+                           (ffi/ad-destroy h) 1)
+                    (let* ((wrc (run-warmup-go h (if do-bench warmup 0)))
+                           (tot-rgb (fx* bs (fx* (fx* height width) 3)))
+                           (br  (if (fx= wrc 0) (run-bench-go h (if do-bench iters 1) inc-rgb8 tot-rgb nil) (cons wrc nil))))
+                      (if (not (fx= (car br) 0))
+                        (progn (println (cat "ERROR run_e2e: " (ffi/ad-last-error h)))
+                               (ffi/ad-destroy h) 1)
+                        (let* ((times (cdr br))
+                               (med-ms (s/median-f64 times))
+                               (min-ms (s/min-f64 times))
+                               (wb (ffi/ad-get-stat-i64 h (ffi/ad-stat-weight-bytes)))
+                               (sb (ffi/ad-get-stat-i64 h (ffi/ad-stat-work-slab-bytes)))
+                               (gn (ffi/ad-get-stat-i64 h (ffi/ad-stat-graph-nodes)))
+                               (peak-gib (f64/ (f64 (fx+ wb sb)) 1073741824.0)))
+                          (println (cat "ALIEN_DIFFUSION arch=" arch-str
+                                        " res=" (str width) "x" (str height)
+                                        " steps=" (str nsteps)
+                                        " batch=" (str bs)
+                                        " sched=" sched-str
+                                        " graph=" (str use-graph)
+                                        " graph_nodes=" (str gn)
+                                        " median_ms=" (s/fmt-f64-2 med-ms)
+                                        " min_ms=" (s/fmt-f64-2 min-ms)
+                                        " peak_gib=" (s/fmt-f64-2 peak-gib)
+                                        " iters_ms=" (join-f64-go times t (strbuf-new 256))))
+                          (let ((exit-rc
+                                  (if (fx> (len out-path) 0)
+                                    (let* ((img-bytes (fx* (fx* height width) 3))
+                                           (rgb (ffi/ad-copy-rgb8 h (fx* bs img-bytes))))
+                                      (if (fx= (car rgb) 0)
+                                        (let ((first-img (strbuf-to-str (strbuf-push-slice! (strbuf-new img-bytes) (cdr rgb) 0 img-bytes))))
+                                          (if (write-png-file out-path width height first-img)
+                                            (progn (println (cat "WROTE_PNG " out-path)) 0)
+                                            (progn (println "ERROR: PNG encode failed") 1)))
+                                        (progn (println (cat "ERROR copy_rgb8: " (ffi/ad-last-error h))) 1)))
+                                    0)))
+                            (ffi/ad-destroy h)
+                            exit-rc))))))))))))))))

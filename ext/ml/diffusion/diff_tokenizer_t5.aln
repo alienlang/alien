@@ -1,0 +1,772 @@
+;;; ext/ml/diffusion/diff_tokenizer_t5.aln -- Pure-Alien T5-XXL SentencePiece Unigram Tokenizer.
+;;; Exact Trie-guided O(N * L) Viterbi dynamic-programming segmentation over HuggingFace
+;;; tokenizer_2/tokenizer.json Unigram vocab ([piece, score] table) with:
+;;;   - Real Base64 + SentencePiece Darts Double-Array Trie execution for Precompiled charsmaps
+;;;   - Exact UAX #15 NFKC/NFC via diff_unicode_tables
+;;;   - Exact lib/json.aln boolean/null decoding (js/json-true-p, js/json-false-p, js/json-null-p)
+;;;   - Ordered serialized normalizer & pre_tokenizer execution (Precompiled, NFKC, NFC, Strip,
+;;;     Replace, Prepend, WhitespaceSplit, Metaspace with split + prepend_scheme=always/first/never)
+;;;   - Fail-closed rejection of unsupported or malformed normalizer/pre_tokenizer ops
+;;;   - Zero-allocation added_tokens byte-Trie matching, fuse_unk=true, EOS=1, PAD=0, UNK=2.
+
+(module diff_tokenizer_t5
+  (import str :as s)
+  (import json :as js)
+  (import diff_ffi :as ffi)
+  (import diff_unicode_tables :as u)
+
+  (export T5Tokenizer make-t5tokenizer t5tokenizer-nodes t5tokenizer-added-nodes
+          t5tokenizer-ops t5tokenizer-max-piece t5tokenizer-unk-score
+          t5-pad-id t5-eos-id t5-unk-id
+          t5-load-from-model-dir t5-load-from-json t5-encode)
+
+  (def t5-pad-id () -> i64 0)
+  (def t5-eos-id () -> i64 1)
+  (def t5-unk-id () -> i64 2)
+
+  (struct TrieNode
+    (children (map i64 i64))
+    (tid i64)
+    (score f64))
+
+  ;; Ordered normalizer / pre-tokenizer operation:
+  ;;   kind=1 NFKC, kind=2 Precompiled (real Darts trie in blob, n1=trie_units, n2=pool_off),
+  ;;   kind=3 NFC, kind=4 Strip (b1=strip_left, b2=strip_right),
+  ;;   kind=5 Replace(String s1 -> s2), kind=6 Replace(Regex " {2,}" -> s2),
+  ;;   kind=7 Replace(Regex "\\s+" -> s2), kind=8 Prepend(s1),
+  ;;   kind=9 Metaspace (s1=replacement, n1=prepend_mode [0=never,1=first,2=always], b1=split),
+  ;;   kind=10 WhitespaceSplit
+  (struct NormOp
+    (kind i64)
+    (b1 bool)
+    (b2 bool)
+    (n1 i64)
+    (n2 i64)
+    (s1 str)
+    (s2 str)
+    (blob u8-vec))
+
+  (struct T5Tokenizer
+    (nodes (pvec TrieNode))
+    (added-nodes (pvec TrieNode))
+    (ops (list NormOp))
+    (max-piece i64)
+    (unk-score f64))
+
+  (def- empty-u8 () -> u8-vec (u8-vec-make 0 0))
+
+  ;; UTF-8 U+2581 LOWER ONE EIGHTH BLOCK ("_") = 0xE2 0x96 0x81
+  (def- metaspace () -> str
+    (let* ((sb0 (strbuf-new 3))
+           (sb1 (strbuf-push-byte! sb0 226))
+           (sb2 (strbuf-push-byte! sb1 150))
+           (sb3 (strbuf-push-byte! sb2 129)))
+      (strbuf-to-str sb3)))
+
+  (def- ws-span ((tstr str) (i i64) (n i64)) -> i64
+    (let ((cp (u/uni-utf8-cp tstr i n)))
+      (if (u/uni-is-space cp)
+        (let ((cl (u/uni-utf8-len (byte tstr i))))
+          (if (fx> (fx+ i cl) n) (fx- n i) cl))
+        0)))
+
+  (def- str-slice ((s str) (a i64) (b i64)) -> str
+    (if (fx>= a b) ""
+      (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- b a)) s a b))))
+
+  (def- starts-with ((tstr str) (i i64) (n i64) (pat str)) -> bool
+    (let ((m (len pat)))
+      (if (or (fx= m 0) (fx> (fx+ i m) n)) nil
+        (equal (str-slice tstr i (fx+ i m)) pat))))
+
+  ;; ==========================================================================
+  ;; Base64 decoder + SentencePiece Darts Double-Array Trie (precompiled_charsmap)
+  ;; ==========================================================================
+  (def- b64-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx+ (fx- c 97) 26))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ (fx- c 48) 52))
+      ((fx= c 43) 62)
+      ((fx= c 47) 63)
+      ((fx= c 61) -2)
+      (t -1)))
+
+  (def- b64-count-go ((s str) (i i64) (n i64) (valid i64) (pads i64)) -> (pair bool i64)
+    (if (fx>= i n)
+      (if (or (fx= valid 0) (not (fx= (fxmod (fx+ valid pads) 4) 0)) (fx> pads 2))
+        (cons nil 0)
+        (cons t (fx- (fx* (fx/ (fx+ valid pads) 4) 3) pads)))
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9))
+          (b64-count-go s (fx+ i 1) n valid pads)
+          (let ((v (b64-val c)))
+            (cond
+              ((fx>= v 0)
+                (if (fx> pads 0) (cons nil 0)
+                  (b64-count-go s (fx+ i 1) n (fx+ valid 1) pads)))
+              ((fx= v -2) (b64-count-go s (fx+ i 1) n valid (fx+ pads 1)))
+              (t (cons nil 0))))))))
+
+  (def- b64-next-nonws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9))
+          (b64-next-nonws s (fx+ i 1) n) i))))
+
+  (def- b64-fill-go ((s str) (i i64) (n i64) (out !u8-vec) (pos i64) (cap i64)) -> u8-vec
+    (let ((i0 (b64-next-nonws s i n)))
+      (if (or (fx>= i0 n) (fx>= pos cap)) out
+        (let* ((i1 (b64-next-nonws s (fx+ i0 1) n))
+               (i2 (b64-next-nonws s (fx+ i1 1) n))
+               (i3 (b64-next-nonws s (fx+ i2 1) n))
+               (v0 (b64-val (byte s i0)))
+               (v1 (b64-val (byte s i1)))
+               (v2 (if (fx< i2 n) (b64-val (byte s i2)) -2))
+               (v3 (if (fx< i3 n) (b64-val (byte s i3)) -2))
+               (b0 (fxor (fxshl v0 2) (fxshr v1 4)))
+               (b1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))
+               (b2 (fxand (fxor (fxshl v2 6) v3) 255)))
+          (cond
+            ((and (fx>= v2 0) (fx>= v3 0) (fx< (fx+ pos 2) cap))
+              (b64-fill-go s (fx+ i3 1) n
+                (u8-vec-set (u8-vec-set (u8-vec-set out pos b0) (fx+ pos 1) b1) (fx+ pos 2) b2)
+                (fx+ pos 3) cap))
+            ((and (fx>= v2 0) (fx< (fx+ pos 1) cap))
+              (b64-fill-go s (fx+ i3 1) n
+                (u8-vec-set (u8-vec-set out pos b0) (fx+ pos 1) b1)
+                (fx+ pos 2) cap))
+            (t
+              (b64-fill-go s (fx+ i3 1) n
+                (u8-vec-set out pos b0)
+                (fx+ pos 1) cap)))))))
+
+  (def- b64-decode ((s str)) -> (pair bool u8-vec)
+    (let ((cnt (b64-count-go s 0 (len s) 0 0)))
+      (if (not (car cnt))
+        (cons nil (empty-u8))
+        (let ((cap (cdr cnt)))
+          (cons t (b64-fill-go s 0 (len s) (u8-vec-make cap 0) 0 cap))))))
+
+  (def- u32-le ((bv u8-vec) (off i64)) -> i64
+    (fxor (u8-vec-ref bv off)
+      (fxor (fxshl (u8-vec-ref bv (fx+ off 1)) 8)
+        (fxor (fxshl (u8-vec-ref bv (fx+ off 2)) 16)
+              (fxshl (u8-vec-ref bv (fx+ off 3)) 24)))))
+
+  (def- darts-offset ((u i64)) -> i64
+    (fxshl (fxand (fxshr u 10) 4194303) (fxshr (fxand u 512) 6)))
+
+  (def- push-cstr-go ((bv u8-vec) (off i64) (blen i64) (sb strbuf)) -> strbuf
+    (if (fx>= off blen) sb
+      (let ((b (u8-vec-ref bv off)))
+        (if (fx= b 0) sb
+          (push-cstr-go bv (fx+ off 1) blen (strbuf-push-byte! sb b))))))
+
+  ;; First-prefix search in SentencePiece Darts double-array trie (matches spm_precompiled::transform)
+  (def- darts-first-prefix-go ((bv u8-vec) (tunits i64) (s str) (j i64) (end i64) (pos i64)) -> i64
+    (if (fx>= j end) -1
+      (let ((c (byte s j)))
+        (if (fx= c 0) -1
+          (let ((idx (fxxor pos c)))
+            (if (or (fx< idx 0) (fx>= idx tunits))
+              -1
+              (let ((u (u32-le bv (fx+ 4 (fx* idx 4)))))
+                (if (not (fx= (fxand u 2147483903) c))
+                  -1
+                  (let* ((pos2 (fxxor idx (darts-offset u)))
+                         (has-leaf (not (fx= (fxand (fxshr u 8) 1) 0))))
+                    (if (and has-leaf (fx>= pos2 0) (fx< pos2 tunits))
+                      (fxand (u32-le bv (fx+ 4 (fx* pos2 4))) 2147483647)
+                      (darts-first-prefix-go bv tunits s (fx+ j 1) end pos2)))))))))))
+
+  ;; Per-character original UTF-8 offset alignment helpers (matches HuggingFace normalizer.rs:999:
+  ;; every byte of a multibyte char starting at byte i carries alignment start offset i!)
+  (def- push-repeat-off ((v i64) (k i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx<= k 0) acc (push-repeat-off v (fx- k 1) (pvec-push acc v))))
+
+  (def- make-init-offs-go ((s str) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc
+      (let* ((cl (u/uni-utf8-len (byte s i)))
+             (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl)))
+             (span (fx- nxt i)))
+        (make-init-offs-go s nxt n (push-repeat-off i span acc)))))
+
+  (def- slice-offs-go ((offs (pvec i64)) (i i64) (end i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i end) acc
+      (slice-offs-go offs (fx+ i 1) end (pvec-push acc (pvec-ref offs i)))))
+
+  (def- cstr-len-go ((bv u8-vec) (off i64) (blen i64) (acc i64)) -> i64
+    (if (fx>= off blen) acc
+      (if (fx= (u8-vec-ref bv off) 0) acc
+        (cstr-len-go bv (fx+ off 1) blen (fx+ acc 1)))))
+
+  (def- precompiled-per-cp-go ((bv u8-vec) (tunits i64) (pool-off i64) (blen i64)
+                               (s str) (offs (pvec i64)) (i i64) (end i64)
+                               (sb strbuf) (oacc (pvec i64))) -> (pair strbuf (pvec i64))
+    (if (fx>= i end) (cons sb oacc)
+      (let* ((cl (u/uni-utf8-len (byte s i)))
+             (nxt (if (fx> (fx+ i cl) end) end (fx+ i cl)))
+             (root-pos (darts-offset (u32-le bv 4)))
+             (mval (darts-first-prefix-go bv tunits s i nxt root-pos)))
+        (if (fx>= mval 0)
+          (let* ((poff (fx+ pool-off mval))
+                 (rlen (cstr-len-go bv poff blen 0))
+                 (sb1 (push-cstr-go bv poff blen sb))
+                 (o1  (push-repeat-off (pvec-ref offs i) rlen oacc)))
+            (precompiled-per-cp-go bv tunits pool-off blen s offs nxt end sb1 o1))
+          (let ((sb1 (strbuf-push-slice! sb s i nxt))
+                (o1  (slice-offs-go offs i nxt oacc)))
+            (precompiled-per-cp-go bv tunits pool-off blen s offs nxt end sb1 o1))))))
+
+  ;; Exact HuggingFace tokenizers Precompiled::normalize:
+  ;;   grapheme < 6 UTF-8 bytes -> try transform(grapheme); on hit replace whole grapheme, on miss retry per code point!
+  ;;   grapheme >= 6 UTF-8 bytes -> transform each code point individually
+  (def- precompiled-str-go ((bv u8-vec) (tunits i64) (pool-off i64) (blen i64)
+                            (s str) (offs (pvec i64)) (i i64) (n i64)
+                            (sb strbuf) (oacc (pvec i64))) -> (pair str (pvec i64))
+    (if (fx>= i n) (cons (strbuf-to-str sb) oacc)
+      (let* ((gend (u/uni-next-grapheme s i n))
+             (glen (fx- gend i)))
+        (if (fx< glen 6)
+          (let* ((root-pos (darts-offset (u32-le bv 4)))
+                 (mval (darts-first-prefix-go bv tunits s i gend root-pos)))
+            (if (fx>= mval 0)
+              (let* ((poff (fx+ pool-off mval))
+                     (rlen (cstr-len-go bv poff blen 0))
+                     (sb1 (push-cstr-go bv poff blen sb))
+                     (o1  (push-repeat-off (pvec-ref offs i) rlen oacc)))
+                (precompiled-str-go bv tunits pool-off blen s offs gend n sb1 o1))
+              (let ((res (precompiled-per-cp-go bv tunits pool-off blen s offs i gend sb oacc)))
+                (precompiled-str-go bv tunits pool-off blen s offs gend n (car res) (cdr res)))))
+          (let ((res (precompiled-per-cp-go bv tunits pool-off blen s offs i gend sb oacc)))
+            (precompiled-str-go bv tunits pool-off blen s offs gend n (car res) (cdr res)))))))
+
+  ;; ==========================================================================
+  ;; Normalizer & Pre-Tokenizer Operators (all preserving original byte offsets)
+  ;; ==========================================================================
+  (def- apply-strip-left ((tstr str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((w (ws-span tstr i n)))
+        (if (fx> w 0) (apply-strip-left tstr (fx+ i w) n) i))))
+
+  (def- find-last-nonws-end ((tstr str) (i i64) (n i64) (last-end i64)) -> i64
+    (if (fx>= i n) last-end
+      (let ((w (ws-span tstr i n)))
+        (if (fx> w 0)
+          (find-last-nonws-end tstr (fx+ i w) n last-end)
+          (let* ((cl (u/uni-utf8-len (byte tstr i)))
+                 (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+            (find-last-nonws-end tstr nxt n nxt))))))
+
+  (def- apply-strip ((tstr str) (offs (pvec i64)) (left bool) (right bool)) -> (pair str (pvec i64))
+    (let* ((n (len tstr))
+           (i0 (if left (apply-strip-left tstr 0 n) 0))
+           (i1 (if right (find-last-nonws-end tstr i0 n i0) n)))
+      (cons (str-slice tstr i0 i1) (slice-offs-go offs i0 i1 (pvec-empty)))))
+
+  ;; HuggingFace NormalizedString::replace aligns replacement bytes to the LAST matched input byte!
+  (def- replace-str-offs-go ((tstr str) (offs (pvec i64)) (i i64) (n i64) (pat str) (rep str)
+                             (sb strbuf) (oacc (pvec i64))) -> (pair str (pvec i64))
+    (if (fx>= i n) (cons (strbuf-to-str sb) oacc)
+      (if (and (fx> (len pat) 0) (starts-with tstr i n pat))
+        (let* ((plen (len pat))
+               (last-off (pvec-ref offs (fx+ i (fx- plen 1)))))
+          (replace-str-offs-go tstr offs (fx+ i plen) n pat rep
+                               (strbuf-push-str! sb rep)
+                               (push-repeat-off last-off (len rep) oacc)))
+        (replace-str-offs-go tstr offs (fx+ i 1) n pat rep
+                             (strbuf-push-byte! sb (byte tstr i))
+                             (pvec-push oacc (pvec-ref offs i))))))
+
+  (def- skip-ascii-spaces ((tstr str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte tstr i) 32))
+      (skip-ascii-spaces tstr (fx+ i 1) n) i))
+
+  (def- replace-spaces2-offs-go ((tstr str) (offs (pvec i64)) (i i64) (n i64) (rep str)
+                                 (sb strbuf) (oacc (pvec i64))) -> (pair str (pvec i64))
+    (if (fx>= i n) (cons (strbuf-to-str sb) oacc)
+      (if (and (fx= (byte tstr i) 32) (fx< (fx+ i 1) n) (fx= (byte tstr (fx+ i 1)) 32))
+        (let ((j (skip-ascii-spaces tstr i n)))
+          (replace-spaces2-offs-go tstr offs j n rep
+                                   (strbuf-push-str! sb rep)
+                                   (push-repeat-off (pvec-ref offs (fx- j 1)) (len rep) oacc)))
+        (replace-spaces2-offs-go tstr offs (fx+ i 1) n rep
+                                 (strbuf-push-byte! sb (byte tstr i))
+                                 (pvec-push oacc (pvec-ref offs i))))))
+
+  (def- skip-ws-run ((tstr str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((w (ws-span tstr i n)))
+        (if (fx> w 0) (skip-ws-run tstr (fx+ i w) n) i))))
+
+  (def- replace-ws-offs-go ((tstr str) (offs (pvec i64)) (i i64) (n i64) (rep str)
+                            (sb strbuf) (oacc (pvec i64))) -> (pair str (pvec i64))
+    (if (fx>= i n) (cons (strbuf-to-str sb) oacc)
+      (let ((w (ws-span tstr i n)))
+        (if (fx> w 0)
+          (let ((j (skip-ws-run tstr (fx+ i w) n)))
+            (replace-ws-offs-go tstr offs j n rep
+                                (strbuf-push-str! sb rep)
+                                (push-repeat-off (pvec-ref offs (fx- j 1)) (len rep) oacc)))
+          (let* ((cl (u/uni-utf8-len (byte tstr i)))
+                 (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+            (replace-ws-offs-go tstr offs nxt n rep
+                                (strbuf-push-slice! sb tstr i nxt)
+                                (slice-offs-go offs i nxt oacc)))))))
+
+  (def- apply-prepend-offs ((tstr str) (offs (pvec i64)) (pref str)) -> (pair str (pvec i64))
+    (if (fx= (len tstr) 0) (cons "" (pvec-empty))
+      (let* ((base (if (fx> (pvec-len offs) 0) (pvec-ref offs 0) 0))
+             (o1 (push-repeat-off base (len pref) (pvec-empty)))
+             (o2 (slice-offs-go offs 0 (pvec-len offs) o1)))
+        (cons (cat pref tstr) o2))))
+
+  ;; Pre-tokenizer spans carry (text . orig-byte-offs) so Metaspace(first) checks orig-offs[0] == 0
+  (def- span-rev-go ((xs (list (pair str (pvec i64)))) (acc (list (pair str (pvec i64))))) -> (list (pair str (pvec i64)))
+    (if (null xs) acc (span-rev-go (cdr xs) (cons (car xs) acc))))
+
+  (def- ws-split-go ((tstr str) (offs (pvec i64)) (i i64) (n i64) (start i64)
+                     (acc (list (pair str (pvec i64))))) -> (list (pair str (pvec i64)))
+    (if (fx>= i n)
+      (span-rev-go (if (fx< start n)
+                     (cons (cons (str-slice tstr start n) (slice-offs-go offs start n (pvec-empty))) acc)
+                     acc) nil)
+      (let ((w (ws-span tstr i n)))
+        (if (fx> w 0)
+          (let ((acc1 (if (fx< start i)
+                        (cons (cons (str-slice tstr start i) (slice-offs-go offs start i (pvec-empty))) acc)
+                        acc)))
+            (ws-split-go tstr offs (fx+ i w) n (fx+ i w) acc1))
+          (let* ((cl (u/uni-utf8-len (byte tstr i)))
+                 (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+            (ws-split-go tstr offs nxt n start acc))))))
+
+  ;; Split piece right BEFORE each internal occurrence of rep (Metaspace split=true, MergedWithNext)
+  (def- split-on-rep-go ((tstr str) (offs (pvec i64)) (i i64) (n i64) (start i64)
+                         (rep str) (rlen i64) (acc (list (pair str (pvec i64))))) -> (list (pair str (pvec i64)))
+    (if (fx>= i n)
+      (span-rev-go (if (fx< start n)
+                     (cons (cons (str-slice tstr start n) (slice-offs-go offs start n (pvec-empty))) acc)
+                     acc) nil)
+      (if (and (fx> i start) (starts-with tstr i n rep))
+        (split-on-rep-go tstr offs (fx+ i rlen) n i rep rlen
+                         (cons (cons (str-slice tstr start i) (slice-offs-go offs start i (pvec-empty))) acc))
+        (split-on-rep-go tstr offs (fx+ i 1) n start rep rlen acc))))
+
+  (def- apply-metaspace-one ((tstr str) (offs (pvec i64)) (rep str) (prep-mode i64)
+                             (do-split bool) (is-first-seg bool)) -> (list (pair str (pvec i64)))
+    (if (fx= (len tstr) 0) nil
+      (let* ((rep-res (replace-str-offs-go tstr offs 0 (len tstr) " " rep (strbuf-new (fx+ (len tstr) 16)) (pvec-empty)))
+             (replaced (car rep-res))
+             (roffs    (cdr rep-res))
+             ;; HuggingFace Metaspace(first): prepend ONLY when span's original input offset == 0!
+             (orig0 (if (fx> (pvec-len roffs) 0) (pvec-ref roffs 0) -1))
+             (want-prep (or (fx= prep-mode 2) (and (fx= prep-mode 1) is-first-seg (fx= orig0 0))))
+             (do-prep (and want-prep (not (starts-with replaced 0 (len replaced) rep))))
+             (pref-res (if do-prep (apply-prepend-offs replaced roffs rep) (cons replaced roffs)))
+             (prefixed (car pref-res))
+             (poffs    (cdr pref-res)))
+        (if (and do-split (fx> (len rep) 0))
+          (split-on-rep-go prefixed poffs 0 (len prefixed) 0 rep (len rep) nil)
+          (cons (cons prefixed poffs) nil)))))
+
+  (def- span-list-append ((a (list (pair str (pvec i64)))) (b (list (pair str (pvec i64))))) -> (list (pair str (pvec i64)))
+    (if (null a) b (cons (car a) (span-list-append (cdr a) b))))
+
+  (def- map-spans-op ((spans (list (pair str (pvec i64)))) (op NormOp) (is-first-seg bool)) -> (list (pair str (pvec i64)))
+    (if (null spans) nil
+      (let* ((cur (car spans))
+             (tstr (car cur))
+             (offs (cdr cur))
+             (k (normop-kind op))
+             (out-cur
+               (cond
+                 ((fx= k 1) (cons (u/uni-nfkc-with-offs tstr offs) nil))
+                 ((fx= k 2)
+                   (let ((bv (normop-blob op)))
+                     (cons (precompiled-str-go bv (normop-n1 op) (normop-n2 op) (u8-vec-len bv)
+                                               tstr offs 0 (len tstr) (strbuf-new (fx+ (len tstr) 16)) (pvec-empty)) nil)))
+                 ((fx= k 3) (cons (u/uni-nfc-with-offs tstr offs) nil))
+                 ((fx= k 4) (cons (apply-strip tstr offs (normop-b1 op) (normop-b2 op)) nil))
+                 ((fx= k 5) (cons (replace-str-offs-go tstr offs 0 (len tstr) (normop-s1 op) (normop-s2 op) (strbuf-new (fx+ (len tstr) 16)) (pvec-empty)) nil))
+                 ((fx= k 6) (cons (replace-spaces2-offs-go tstr offs 0 (len tstr) (normop-s2 op) (strbuf-new (fx+ (len tstr) 16)) (pvec-empty)) nil))
+                 ((fx= k 7) (cons (replace-ws-offs-go tstr offs 0 (len tstr) (normop-s2 op) (strbuf-new (fx+ (len tstr) 16)) (pvec-empty)) nil))
+                 ((fx= k 8) (cons (apply-prepend-offs tstr offs (normop-s1 op)) nil))
+                 ((fx= k 9) (apply-metaspace-one tstr offs (normop-s1 op) (normop-n1 op) (normop-b1 op) is-first-seg))
+                 ((fx= k 10) (ws-split-go tstr offs 0 (len tstr) 0 nil))
+                 (t (cons cur nil)))))
+        (span-list-append out-cur (map-spans-op (cdr spans) op is-first-seg)))))
+
+  (def- exec-ops-spans ((spans (list (pair str (pvec i64)))) (ops (list NormOp)) (is-first-seg bool)) -> (list (pair str (pvec i64)))
+    (if (null ops) spans
+      (exec-ops-spans (map-spans-op spans (car ops) is-first-seg) (cdr ops) is-first-seg)))
+
+  ;; ==========================================================================
+  ;; Strict JSON pipeline parser (fail-closed on explicit null & mistyped fields)
+  ;; ==========================================================================
+  (def- list-append ((a (list NormOp)) (b (list NormOp))) -> (list NormOp)
+    (if (null a) b (cons (car a) (list-append (cdr a) b))))
+
+  (def- jnull-p ((v any)) -> bool
+    (or (null v) (js/json-null-p v)))
+
+  ;; Distinguish absent key (default) from explicit JSON null (fail-closed)!
+  (def- parse-bool-strict ((m (map str any)) (key str) (dflt bool)) -> (pair bool bool)
+    (if (not (map-has m key))
+      (cons t dflt)
+      (let ((v (map-get m key)))
+        (cond
+          ((js/json-true-p v) (cons t t))
+          ((js/json-false-p v) (cons t nil))
+          (t (cons nil nil))))))
+
+  (def- parse-str-opt-strict ((m (map str any)) (key str) (dflt str)) -> (pair bool str)
+    (if (not (map-has m key))
+      (cons t dflt)
+      (let ((v (map-get m key)))
+        (if (and (not (jnull-p v)) (stringp v)) (cons t v) (cons nil "")))))
+
+  (def- parse-str-req ((m (map str any)) (key str)) -> (pair bool str)
+    (if (not (map-has m key))
+      (cons nil "")
+      (let ((v (map-get m key)))
+        (if (and (not (jnull-p v)) (stringp v)) (cons t v) (cons nil "")))))
+
+  (def- utf8-cp-count-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((cl (u/uni-utf8-len (byte s i)))
+             (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+        (utf8-cp-count-go s nxt n (fx+ acc 1)))))
+
+  ;; HuggingFace Metaspace.split uses Option<bool> defaulting null -> true (metaspace.rs:45)
+  (def- parse-bool-null-default ((m (map str any)) (key str) (dflt bool)) -> (pair bool bool)
+    (if (not (map-has m key))
+      (cons t dflt)
+      (let ((v (map-get m key)))
+        (cond
+          ((jnull-p v) (cons t dflt))
+          ((js/json-true-p v) (cons t t))
+          ((js/json-false-p v) (cons t nil))
+          (t (cons nil nil))))))
+
+  (def- parse-metaspace-op ((obj (map str any))) -> (pair bool (list NormOp))
+    (let* ((rep-r (parse-str-opt-strict obj "replacement" (metaspace)))
+           (has-sch (map-has obj "prepend_scheme"))
+           (sch-r (if has-sch (parse-str-req obj "prepend_scheme") (cons t "")))
+           (add-r (parse-bool-null-default obj "add_prefix_space" t))
+           (spl-r (parse-bool-null-default obj "split" t)))
+      (if (or (not (car rep-r)) (not (car sch-r)) (not (car add-r)) (not (car spl-r))
+              (not (fx= (utf8-cp-count-go (cdr rep-r) 0 (len (cdr rep-r)) 0) 1)))
+        (cons nil nil)
+        (let* ((scheme (cdr sch-r))
+               (pmode
+                 (if has-sch
+                   (cond
+                     ((equal scheme "never") 0)
+                     ((equal scheme "first") 1)
+                     ((equal scheme "always") 2)
+                     (t -1))
+                   (if (cdr add-r) 2 0))))
+          (if (fx< pmode 0)
+            (cons nil nil)
+            (cons t (cons (make-normop 9 (cdr spl-r) nil pmode 0 (cdr rep-r) "" (empty-u8)) nil)))))))
+
+  (def- parse-replace-op ((obj (map str any))) -> (pair bool (list NormOp))
+    (let* ((pat (map-get obj "pattern"))
+           (cnt-r (parse-str-req obj "content")))
+      (if (or (jnull-p pat) (not (mapp pat)) (not (car cnt-r)))
+        (cons nil nil)
+        (let ((content (cdr cnt-r))
+              (lit (map-get pat "String"))
+              (rx  (map-get pat "Regex")))
+          (cond
+            ((and (not (jnull-p lit)) (stringp lit))
+              (cons t (cons (make-normop 5 nil nil 0 0 lit content (empty-u8)) nil)))
+            ((and (not (jnull-p rx)) (stringp rx) (equal rx " {2,}"))
+              (cons t (cons (make-normop 6 nil nil 0 0 "" content (empty-u8)) nil)))
+            ((and (not (jnull-p rx)) (stringp rx) (or (equal rx "\\s+") (equal rx "[ \\t\\r\\n]+")))
+              (cons t (cons (make-normop 7 nil nil 0 0 "" content (empty-u8)) nil)))
+            (t (cons nil nil)))))))
+
+  (def- parse-precompiled-op ((obj (map str any))) -> (pair bool (list NormOp))
+    (let ((b64 (map-get obj "precompiled_charsmap")))
+      (if (or (jnull-p b64) (not (stringp b64)) (fx= (len b64) 0))
+        (cons nil nil)
+        (let ((dec (b64-decode b64)))
+          (if (not (car dec))
+            (cons nil nil)
+            (let* ((bv (cdr dec))
+                   (blen (u8-vec-len bv)))
+              (if (fx< blen 8)
+                (cons nil nil)
+                (let ((tlen (u32-le bv 0)))
+                  (if (or (fx< tlen 4) (not (fx= (fxmod tlen 4) 0)) (fx> (fx+ 4 tlen) blen))
+                    (cons nil nil)
+                    (cons t (cons (make-normop 2 nil nil (fx/ tlen 4) (fx+ 4 tlen) "" "" bv) nil)))))))))))
+
+  (def- parse-norm-seq ((arr (vec any)) (i i64) (n i64) (acc (list NormOp))) -> (pair bool (list NormOp))
+    (if (fx>= i n) (cons t acc)
+      (let ((sub (parse-norm-node (vec-ref arr i))))
+        (if (not (car sub))
+          (cons nil nil)
+          (parse-norm-seq arr (fx+ i 1) n (list-append acc (cdr sub)))))))
+
+  (def- parse-norm-node ((node any)) -> (pair bool (list NormOp))
+    (if (jnull-p node) (cons t nil)
+      (if (not (mapp node)) (cons nil nil)
+        (let ((ty (map-get node "type")))
+          (cond
+            ((not (stringp ty)) (cons nil nil))
+            ((equal ty "Sequence")
+              (let ((sub (map-get node "normalizers")))
+                (if (jnull-p sub) (cons nil nil)
+                  (parse-norm-seq sub 0 (len sub) nil))))
+            ((equal ty "NFKC")
+              (cons t (cons (make-normop 1 nil nil 0 0 "" "" (empty-u8)) nil)))
+            ((equal ty "Precompiled") (parse-precompiled-op node))
+            ((equal ty "NFC")
+              (cons t (cons (make-normop 3 nil nil 0 0 "" "" (empty-u8)) nil)))
+            ((equal ty "Strip")
+              (let ((sl (parse-bool-strict node "strip_left" t))
+                    (sr (parse-bool-strict node "strip_right" t)))
+                (if (or (not (car sl)) (not (car sr)))
+                  (cons nil nil)
+                  (cons t (cons (make-normop 4 (cdr sl) (cdr sr) 0 0 "" "" (empty-u8)) nil)))))
+            ((equal ty "Replace") (parse-replace-op node))
+            ((equal ty "Prepend")
+              (let ((p (map-get node "prepend")))
+                (if (and (not (jnull-p p)) (stringp p))
+                  (cons t (cons (make-normop 8 nil nil 0 0 p "" (empty-u8)) nil))
+                  (cons nil nil))))
+            ((equal ty "Metaspace") (parse-metaspace-op node))
+            (t (cons nil nil)))))))
+
+  (def- parse-pretok-seq ((arr (vec any)) (i i64) (n i64) (acc (list NormOp))) -> (pair bool (list NormOp))
+    (if (fx>= i n) (cons t acc)
+      (let ((sub (parse-pretok-node (vec-ref arr i))))
+        (if (not (car sub))
+          (cons nil nil)
+          (parse-pretok-seq arr (fx+ i 1) n (list-append acc (cdr sub)))))))
+
+  (def- parse-pretok-node ((node any)) -> (pair bool (list NormOp))
+    (if (jnull-p node) (cons t nil)
+      (if (not (mapp node)) (cons nil nil)
+        (let ((ty (map-get node "type")))
+          (cond
+            ((not (stringp ty)) (cons nil nil))
+            ((equal ty "Sequence")
+              (let ((sub (map-get node "pretokenizers")))
+                (if (jnull-p sub) (cons nil nil)
+                  (parse-pretok-seq sub 0 (len sub) nil))))
+            ((equal ty "Metaspace") (parse-metaspace-op node))
+            ((equal ty "WhitespaceSplit")
+              (cons t (cons (make-normop 10 nil nil 0 0 "" "" (empty-u8)) nil)))
+            (t (cons nil nil)))))))
+
+  (def- parse-pipeline ((root (map str any))) -> (pair bool (list NormOp))
+    (let ((norm (map-get root "normalizer"))
+          (ptok (map-get root "pre_tokenizer")))
+      (if (and (jnull-p norm) (jnull-p ptok))
+        ;; Default SentencePiece pipeline ONLY when both keys are omitted in synthetic unit-test JSONs
+        (cons t (cons (make-normop 1 nil nil 0 0 "" "" (empty-u8))
+                  (cons (make-normop 10 nil nil 0 0 "" "" (empty-u8))
+                    (cons (make-normop 9 t nil 2 0 (metaspace) "" (empty-u8)) nil))))
+        (let ((rn (parse-norm-node norm)))
+          (if (not (car rn)) (cons nil nil)
+            (let ((rp (parse-pretok-node ptok)))
+              (if (not (car rp)) (cons nil nil)
+                (cons t (list-append (cdr rn) (cdr rp))))))))))
+
+  ;; ==========================================================================
+  ;; Byte-Trie Vocab & Viterbi Unigram DP
+  ;; ==========================================================================
+  (def- trie-insert-go ((nodes (pvec TrieNode)) (nid i64) (piece str) (k i64) (plen i64)
+                        (tid i64) (sc f64)) -> (pvec TrieNode)
+    (let ((nd (pvec-ref nodes nid)))
+      (if (fx>= k plen)
+        (pvec-set nodes nid (make-trienode (trienode-children nd) tid sc))
+        (let* ((b (byte piece k))
+               (ch (trienode-children nd))
+               (nxt (map-get-or ch b -1)))
+          (if (fx>= nxt 0)
+            (trie-insert-go nodes nxt piece (fx+ k 1) plen tid sc)
+            (let* ((new-id (pvec-len nodes))
+                   (nodes1 (pvec-push nodes (make-trienode (map) -1 -100.0)))
+                   (nodes2 (pvec-set nodes1 nid (make-trienode (map-put ch b new-id)
+                                                               (trienode-tid nd)
+                                                               (trienode-score nd)))))
+              (trie-insert-go nodes2 new-id piece (fx+ k 1) plen tid sc)))))))
+
+  (def- parse-added-trie-go ((arr (vec any)) (i i64) (n i64) (nodes (pvec TrieNode))) -> (pvec TrieNode)
+    (if (fx>= i n) nodes
+      (let* ((obj (vec-ref arr i))
+             (content (map-get obj "content"))
+             (tid (map-get obj "id")))
+        (if (or (jnull-p content) (jnull-p tid) (not (fixnump tid)) (fx= (len content) 0))
+          (parse-added-trie-go arr (fx+ i 1) n nodes)
+          (parse-added-trie-go arr (fx+ i 1) n
+            (trie-insert-go nodes 0 content 0 (len content) tid 0.0))))))
+
+  (def- parse-vocab-go ((arr (vec any)) (i i64) (n i64)
+                        (nodes (pvec TrieNode)) (maxp i64) (minsc f64)
+                        (added-nodes (pvec TrieNode)) (ops (list NormOp))) -> T5Tokenizer
+    (if (fx>= i n)
+      (make-t5tokenizer nodes added-nodes ops maxp (f64- minsc 10.0))
+      (let* ((pair-v (vec-ref arr i))
+             (piece (vec-ref pair-v 0))
+             (sc-raw (vec-ref pair-v 1))
+             (sc (if (f64p sc-raw) sc-raw (if (fixnump sc-raw) (f64 sc-raw) 0.0)))
+             (plen (len piece))
+             (mp2 (if (fx> plen maxp) plen maxp))
+             (ms2 (if (f64< sc minsc) sc minsc))
+             (nodes2 (if (fx> plen 0) (trie-insert-go nodes 0 piece 0 plen i sc) nodes)))
+        (parse-vocab-go arr (fx+ i 1) n nodes2 mp2 ms2 added-nodes ops))))
+
+  (def- empty-trie () -> (pvec TrieNode)
+    (pvec-push (pvec-empty) (make-trienode (map) -1 -100.0)))
+
+  (def t5-load-from-json ((json-str str)) -> (pair bool T5Tokenizer)
+    (let* ((en (empty-trie))
+           (empty-tok (make-t5tokenizer en en nil 0 -20.0))
+           (parsed (js/parse json-str)))
+      (if (not (car parsed))
+        (cons nil empty-tok)
+        (let* ((root (cdr parsed))
+               (model (map-get root "model"))
+               (vocab (if (jnull-p model) nil (map-get model "vocab")))
+               (pipe (parse-pipeline root))
+               (added-raw (map-get root "added_tokens"))
+               (added-tr (if (jnull-p added-raw) en (parse-added-trie-go added-raw 0 (len added-raw) en))))
+          (if (or (jnull-p vocab) (not (car pipe)))
+            (cons nil empty-tok)
+            (cons t (parse-vocab-go vocab 0 (len vocab) en 0 0.0 added-tr (cdr pipe))))))))
+
+  (def t5-load-from-model-dir ((model-dir str)) -> (pair bool T5Tokenizer) !ffi
+    (let ((r (ffi/ad-read-model-file model-dir "tokenizer_2" "tokenizer.json" 33554432)))
+      (if (not (fx= (car r) 0))
+        (let ((en (empty-trie)))
+          (cons nil (make-t5tokenizer en en nil 0 -20.0)))
+        (t5-load-from-json (cdr r)))))
+
+  (def- init-f64-pvec ((n i64) (val f64) (acc (pvec f64))) -> (pvec f64)
+    (if (fx<= n 0) acc (init-f64-pvec (fx- n 1) val (pvec-push acc val))))
+
+  (def- init-i64-pvec ((n i64) (val i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx<= n 0) acc (init-i64-pvec (fx- n 1) val (pvec-push acc val))))
+
+  (struct VitState
+    (scores (pvec f64))
+    (prevs (pvec i64))
+    (ids (pvec i64)))
+
+  (def- relax-trie ((norm str) (n i64) (i i64) (j i64) (nid i64) (base f64)
+                    (nodes (pvec TrieNode)) (st VitState)) -> VitState
+    (if (fx>= j n) st
+      (let* ((nd (pvec-ref nodes nid))
+             (nxt (map-get-or (trienode-children nd) (byte norm j) -1)))
+        (if (fx< nxt 0) st
+          (let* ((cnd (pvec-ref nodes nxt))
+                 (tid (trienode-tid cnd))
+                 (j1 (fx+ j 1))
+                 (st1 (if (fx< tid 0) st
+                        (let ((cand (f64+ base (trienode-score cnd)))
+                              (cur (pvec-ref (vitstate-scores st) j1)))
+                          (if (f64> cand cur)
+                            (make-vitstate
+                              (pvec-set (vitstate-scores st) j1 cand)
+                              (pvec-set (vitstate-prevs st) j1 i)
+                              (pvec-set (vitstate-ids st) j1 tid))
+                            st)))))
+            (relax-trie norm n i j1 nxt base nodes st1))))))
+
+  (def- viterbi-loop ((norm str) (n i64) (i i64) (tok T5Tokenizer) (st VitState)) -> VitState
+    (if (fx>= i n) st
+      (let ((base (pvec-ref (vitstate-scores st) i)))
+        (if (f64< base -1.0e29)
+          (viterbi-loop norm n (fx+ i 1) tok st)
+          (let* ((st1 (relax-trie norm n i i 0 base (t5tokenizer-nodes tok) st))
+                 (clen (u/uni-utf8-len (byte norm i)))
+                 (jfb (let ((e (fx+ i clen))) (if (fx< e n) e n)))
+                 (cand (f64+ base (t5tokenizer-unk-score tok)))
+                 (cur (pvec-ref (vitstate-scores st1) jfb))
+                 (st2 (if (f64> cand cur)
+                        (make-vitstate
+                          (pvec-set (vitstate-scores st1) jfb cand)
+                          (pvec-set (vitstate-prevs st1) jfb i)
+                          (pvec-set (vitstate-ids st1) jfb 2))
+                        st1)))
+            (viterbi-loop norm n (fx+ i 1) tok st2))))))
+
+  (def- backtrack ((pos i64) (st VitState) (prev-unk bool) (acc (list i64))) -> (list i64)
+    (if (fx<= pos 0) acc
+      (let ((p (pvec-ref (vitstate-prevs st) pos))
+            (tid (pvec-ref (vitstate-ids st) pos)))
+        (if (fx< p 0) acc
+          (if (and (fx= tid 2) prev-unk)
+            (backtrack p st t acc)
+            (backtrack p st (fx= tid 2) (cons tid acc)))))))
+
+  (def- encode-one-span ((tok T5Tokenizer) (span str)) -> (list i64)
+    (let ((n (len span)))
+      (if (fx= n 0) nil
+        (let* ((sc0 (pvec-set (init-f64-pvec (fx+ n 1) -1.0e30 (pvec-empty)) 0 0.0))
+               (pr0 (init-i64-pvec (fx+ n 1) -1 (pvec-empty)))
+               (id0 (init-i64-pvec (fx+ n 1) 2 (pvec-empty)))
+               (st (viterbi-loop span n 0 tok (make-vitstate sc0 pr0 id0))))
+          (backtrack n st nil nil)))))
+
+  (def- prepend-ids-rev ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (prepend-ids-rev (cdr xs) (cons (car xs) acc))))
+
+  (def- encode-spans-rev ((tok T5Tokenizer) (spans (list (pair str (pvec i64)))) (acc (list i64))) -> (list i64)
+    (if (null spans) acc
+      (encode-spans-rev tok (cdr spans) (prepend-ids-rev (encode-one-span tok (car (car spans))) acc))))
+
+  (def- encode-segment-rev ((tok T5Tokenizer) (seg str) (is-first bool) (acc (list i64))) -> (list i64)
+    (let* ((init-offs (make-init-offs-go seg 0 (len seg) (pvec-empty)))
+           (spans (exec-ops-spans (cons (cons seg init-offs) nil) (t5tokenizer-ops tok) is-first)))
+      (encode-spans-rev tok spans acc)))
+
+  (def- match-added-trie ((prompt str) (i i64) (j i64) (n i64) (nid i64)
+                          (nodes (pvec TrieNode)) (best-len i64) (best-tid i64)) -> (pair i64 i64)
+    (if (fx>= j n) (cons best-len best-tid)
+      (let* ((nd (pvec-ref nodes nid))
+             (nxt (map-get-or (trienode-children nd) (byte prompt j) -1)))
+        (if (fx< nxt 0) (cons best-len best-tid)
+          (let* ((cnd (pvec-ref nodes nxt))
+                 (tid (trienode-tid cnd))
+                 (j1 (fx+ j 1))
+                 (bl (if (fx>= tid 0) (fx- j1 i) best-len))
+                 (bt (if (fx>= tid 0) tid best-tid)))
+            (match-added-trie prompt i j1 n nxt nodes bl bt))))))
+
+  (def- split-encode-go ((prompt str) (i i64) (seg-start i64) (n i64) (is-first bool)
+                         (tok T5Tokenizer) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (let ((acc1 (if (fx< seg-start n)
+                    (encode-segment-rev tok (str-slice prompt seg-start n) is-first acc)
+                    acc)))
+        (reverse acc1))
+      (let ((m (match-added-trie prompt i i n 0 (t5tokenizer-added-nodes tok) 0 -1)))
+        (if (fx> (car m) 0)
+          (let* ((had-seg (fx< seg-start i))
+                 (acc1 (if had-seg
+                         (encode-segment-rev tok (str-slice prompt seg-start i) is-first acc)
+                         acc))
+                 (acc2 (cons (cdr m) acc1))
+                 (nxt (fx+ i (car m))))
+            (split-encode-go prompt nxt nxt n nil tok acc2))
+          (split-encode-go prompt (fx+ i 1) seg-start n is-first tok acc)))))
+
+  (def- emit-t5-go ((ids (list i64)) (pos i64) (max-len i64) (eos-done bool) (acc (list i64))) -> (list i64)
+    (if (fx>= pos max-len) (reverse acc)
+      (if (not eos-done)
+        (if (or (null ids) (fx= pos (fx- max-len 1)))
+          (emit-t5-go nil (fx+ pos 1) max-len t (cons 1 acc))
+          (emit-t5-go (cdr ids) (fx+ pos 1) max-len nil (cons (car ids) acc)))
+        (emit-t5-go nil (fx+ pos 1) max-len t (cons 0 acc)))))
+
+  (def t5-encode ((tok T5Tokenizer) (prompt str) (max-len i64)) -> (list i64)
+    (let ((raw-ids (split-encode-go prompt 0 0 (len prompt) t tok nil)))
+      (emit-t5-go raw-ids 0 max-len nil nil))))
