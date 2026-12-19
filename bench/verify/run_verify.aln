@@ -3630,6 +3630,8 @@
          "@manifest:bench/verify/zstd/zstd_roots.txt")
     (vec "CodecEmitExtracted" 'extracted "bench/verify/codec/CodecEmitExtracted.lean" "lib/codec_emit.aln"
          "@manifest:bench/verify/codec/codec_roots.txt")
+    (vec "F32MathExtracted" 'extracted "bench/verify/f32_math/F32MathExtracted.lean" "lib/f32_math.aln"
+         "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -10410,6 +10412,15 @@
          ((null (member "CodecEmitExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import CodecEmitExtracted'")))
          (t (cons 'ok nil)))))
+    ((equal label "F32MathProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "F32MathExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict f32_math Init-only allowlist")))
+         ((null (member "F32MathExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import F32MathExtracted'")))
+         (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
        (if (null bad)
@@ -12106,6 +12117,51 @@
        (rv-alien-s-resolve-args root (cdr (cdr args)) (cons resolved (cons "--source" acc)))))
     (t (rv-alien-s-resolve-args root (cdr args) (cons (car args) acc)))))
 
+;; True when name appears in xs.
+(def- rv-str-in-list-p (name xs)
+  (and (not (null xs)) (or (equal name (car xs)) (rv-str-in-list-p name (cdr xs)))))
+
+;; Collect unmodified expanded AST defs from a module body matching roots, returning (count defs exps).
+(def- rv-slice-mod-defs (mname body roots defs exps)
+  (if (null body)
+    (vec (length defs) (reverse defs) (reverse exps))
+    (let ((f (car body)))
+      (if (and (pairp f) (pairp (cdr f))
+               (or (equal (str (car f)) "def") (equal (str (car f)) "def-")
+                   (equal (str (car f)) "defun") (equal (str (car f)) "defun-local"))
+               (rv-str-in-list-p (cat mname "/" (str (car (cdr f)))) roots))
+        (rv-slice-mod-defs mname (cdr body) roots (cons (format-sexp f) defs) (cons (str (car (cdr f))) exps))
+        (rv-slice-mod-defs mname (cdr body) roots defs exps)))))
+
+;; Locate the first (module <name> ...) form in forms and rebuild it with only the requested roots.
+(def- rv-slice-find-mod (forms roots)
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
+        (let* ((mname (str (car (cdr f))))
+               (r (rv-slice-mod-defs mname (cdr (cdr f)) roots nil nil)))
+          (vec (at r 0)
+               (cat "(module " mname " (export " (s/join-nonempty (at r 2) " ") ")\n"
+                    (s/join-nonempty (at r 1) "\n") ")\n")))
+        (rv-slice-find-mod (cdr forms) roots)))))
+
+;; Slice only manifest root defs from expanded module source so unmodelled sibling float defs do not block alien-lean.
+(def- rv-slice-expanded-file (expanded roots-csv out-path mod) (!fs !try)
+  (let ((rd (rv-read-nonlink-file expanded)))
+    (if (not (car rd))
+      (cons 'err (cat mod ": cannot read expanded source: " (cdr rd)))
+      (let* ((roots (s/split-str roots-csv ","))
+             (forms (parse-lisp (cdr rd)))
+             (res (rv-slice-find-mod forms roots)))
+        (cond
+          ((null res) (cons 'err (cat mod ": no (module ...) form in expanded source")))
+          ((not (fx= (at res 0) (length roots)))
+           (cons 'err (cat mod ": expected " (str (length roots)) " root defs, found " (str (at res 0)))))
+          (t
+           (let ((w (rv-try-write-file out-path (at res 1))))
+             (if (car w) (cons 'ok out-path) (cons 'err (cat mod ": " (cdr w)))))))))))
+
 ;; Regenerates an 'extracted, 'prelude, 'alien-s-prelude, or 'alien-s-extracted bridge module in work-dir.
 ;; Returns ('ok . lean-bytes) or ('err . msg).
 (def rv-crypto-regen (root entry work-dir) (!fs !exec !try)
@@ -12158,22 +12214,32 @@
              (if (not (fx= (at r1 0) 0))
                (cons 'err (cat mod ": alien --expand-macros failed on " (at entry 3) ": " (at r1 1) (at r1 2)))
                (let* ((roots-raw (at entry 4))
-                      (roots-r (if (and (stringp roots-raw) (s/starts-with roots-raw "@manifest:"))
-                                 (rv-resolve-manifest-roots root (sub roots-raw 10 (len roots-raw)) mod)
-                                 (cons 'ok roots-raw))))
+                      (slice-p (and (stringp roots-raw) (s/starts-with roots-raw "@manifest-slice:")))
+                      (roots-r (cond
+                                 (slice-p (rv-resolve-manifest-roots root (sub roots-raw 16 (len roots-raw)) mod))
+                                 ((and (stringp roots-raw) (s/starts-with roots-raw "@manifest:"))
+                                  (rv-resolve-manifest-roots root (sub roots-raw 10 (len roots-raw)) mod))
+                                 (t (cons 'ok roots-raw)))))
                  (if (not (eq (car roots-r) 'ok))
                    roots-r
                    (let* ((roots-s (cdr roots-r))
-                          (lcmd (if (null roots-s)
-                                  (list alien-lean "--file" expanded "--module" mod "--import-prelude" "--out" regen)
-                                  (list alien-lean "--file" expanded "--roots" roots-s "--module" mod "--import-prelude" "--out" regen)))
-                          (r2 (sh/exec-timeout tsecs nil lcmd "")))
-                     (if (not (fx= (at r2 0) 0))
-                       (cons 'err (cat mod ": alien-lean --roots extraction failed: " (at r2 1) (at r2 2)))
-                       (let ((rd (rv-read-nonlink-file regen)))
-                         (if (car rd)
-                           (cons 'ok (cdr rd))
-                           (cons 'err (cat mod ": cannot read the regenerated module: " (cdr rd)))))))))))))))))
+                          (in-r (if slice-p
+                                  (rv-slice-expanded-file expanded roots-s
+                                    (sh/path-join work-dir (cat mod ".roots.aln")) mod)
+                                  (cons 'ok expanded))))
+                     (if (not (eq (car in-r) 'ok))
+                       in-r
+                       (let* ((in-file (cdr in-r))
+                              (lcmd (if (null roots-s)
+                                      (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--out" regen)
+                                      (list alien-lean "--file" in-file "--roots" roots-s "--module" mod "--import-prelude" "--out" regen)))
+                              (r2 (sh/exec-timeout tsecs nil lcmd "")))
+                         (if (not (fx= (at r2 0) 0))
+                           (cons 'err (cat mod ": alien-lean --roots extraction failed: " (at r2 1) (at r2 2)))
+                           (let ((rd (rv-read-nonlink-file regen)))
+                             (if (car rd)
+                               (cons 'ok (cdr rd))
+                               (cons 'err (cat mod ": cannot read the regenerated module: " (cdr rd)))))))))))))))))))
 
 ;; Resolves a module's comma-separated root list from a single-source `<Module>|<Out>|<Entry>|<Roots>` manifest file.
 (def rv-find-manifest-roots (lines mod)
