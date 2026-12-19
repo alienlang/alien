@@ -685,10 +685,29 @@
              (values nil nil))))
         ((and (f32-vecp dv) (= off 3))
          (values t (xaire-mk-i64 (f32-vec-len dv))))
+        ((and (f32-vecp dv) (equal mty "f32") (>= off 11) (= (mod (- off 11) 4) 0))
+         (let ((idx (/ (- off 11) 4)))
+           (if (and (>= idx 0) (< idx (f32-vec-len dv)))
+             (values t (xaire-mk-f64 (f32-vec-ref dv idx)))
+             (values nil nil))))
         ((and (i32-vecp dv) (= off 3))
          (values t (xaire-mk-i64 (i32-vec-len dv))))
+        ((and (i32-vecp dv) (equal mty "i32") (>= off 11) (= (mod (- off 11) 4) 0))
+         (let ((idx (/ (- off 11) 4)))
+           (if (and (>= idx 0) (< idx (i32-vec-len dv)))
+             (values t (xaire-mk-int-typed (i32-vec-ref dv idx) "i32"))
+             (values nil nil))))
         ((and (u8-vecp dv) (= off 3))
          (values t (xaire-mk-i64 (u8-vec-len dv))))
+        ((and (u8-vecp dv) (>= off 11))
+         (let ((p (- off 11)))
+           (cond
+             ((and (equal mty "i8") (< p (u8-vec-len dv)))
+              (values t (xaire-mk-int-typed (u8-vec-ref dv p) "i8")))
+             ((and (or (equal mty "i16") (equal mty "i32") (equal mty "i64"))
+                   (<= (+ p (xaire-type-bytes mty)) (u8-vec-len dv)))
+              (values t (xaire-mk-int-typed (xaire-host-u8v-load dv p (xaire-type-bytes mty) 0 0) mty)))
+             (t (values nil nil)))))
         ((and (strbufp dv) (= off 3))
          (values t (xaire-mk-i64 (strbuf-len dv))))
         ((and (stringp dv) (= off 6))
@@ -754,32 +773,120 @@
     (let ((b (xaire-host-str-byte s (+ o k))))
       (if (null b) nil (xaire-host-str-load s o w (+ k 1) (+ acc (* b (xaire-pow2 (* 8 k)))))))))
 
-;; Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8 payload bytes; i16, i32 and i64
-;; words anywhere in the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
+;; Little-endian `w`-byte word at payload offset `o` of a host `u8-vec`.
+(def- xaire-host-u8v-load ((v u8-vec) (o i64) (w i64) (k i64) (acc any))
+  (if (>= k w)
+    acc
+    (xaire-host-u8v-load v o w (+ k 1) (+ acc (* (u8-vec-ref v (+ o k)) (xaire-pow2 (* 8 k)))))))
+
+;; Fast-path indexed `l.loadx` over host vectors (`vec`, `i64-vec`, `f64-vec`, `i32-vec`, `f32-vec`, `u8-vec`, at any
+;; byte-aligned `idx * scale + disp` payload offset) and strings (i8 payload bytes; i16, i32 and i64 words anywhere in
+;; the string object; f64 and f32 payload floats, f32 held widened like every interpreted f32).
 (def xaire-host-loadx-shortcut ((base any) (idx any) (scale any) (disp any) (mty any) (dgen xaae-gen-set))
   (bind (okd dv) (xaire-deref base dgen)
-    (cond
-      ((null okd) (values 'err dv))
-      ((and (vecp dv) (equal mty "val") (= scale 8) (= disp 11) (>= idx 0) (< idx (vec-len dv)))
-       (values t (vec-ref dv idx)))
-      ((and (i64-vecp dv) (equal mty "i64") (= scale 8) (= disp 11) (>= idx 0) (< idx (i64-vec-len dv)))
-       (values t (xaire-mk-i64 (i64-vec-ref dv idx))))
-      ((and (f64-vecp dv) (equal mty "f64") (= scale 8) (= disp 11) (>= idx 0) (< idx (f64-vec-len dv)))
-       (values t (xaire-mk-f64 (f64-vec-ref dv idx))))
-      ((and (stringp dv) (equal mty "i8") (= scale 1) (>= (+ idx (- disp 14)) 0) (<= (+ idx (- disp 14)) (len dv)))
-       (let ((p (+ idx (- disp 14))))
-         (values t (xaire-mk-int-typed (if (< p (len dv)) (char-code-at dv p) 0) "i8"))))
-      ((and (stringp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64")))
-       (let ((word (xaire-host-str-load dv (+ (* idx scale) (+ disp 2)) (xaire-type-bytes mty) 0 0)))
-         (if (null word)
-           (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string object")))
-           (values t (xaire-mk-int-typed word mty)))))
-      ((and (stringp dv) (or (equal mty "f64") (equal mty "f32")))
-       (let ((p (- (+ (* idx scale) disp) 14)))
-         (if (or (< p 0) (> (+ p (if (equal mty "f64") 8 4)) (len dv)))
-           (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string payload")))
-           (values t (xaire-mk-f64 (if (equal mty "f64") (bytes-f64-at dv p) (bytes-f32-at dv p)))))))
-      (t (values nil nil)))))
+    (let* ((off (+ (* idx scale) disp))
+           (p (- off 11)))
+      (cond
+        ((null okd) (values 'err dv))
+        ((and (vecp dv) (equal mty "val") (>= p 0) (= (mod p 8) 0) (< (/ p 8) (vec-len dv)))
+         (values t (vec-ref dv (/ p 8))))
+        ((and (i64-vecp dv) (equal mty "i64") (>= p 0) (= (mod p 8) 0) (< (/ p 8) (i64-vec-len dv)))
+         (values t (xaire-mk-i64 (i64-vec-ref dv (/ p 8)))))
+        ((and (f64-vecp dv) (equal mty "f64") (>= p 0) (= (mod p 8) 0) (< (/ p 8) (f64-vec-len dv)))
+         (values t (xaire-mk-f64 (f64-vec-ref dv (/ p 8)))))
+        ((and (i32-vecp dv) (equal mty "i32") (>= p 0) (= (mod p 4) 0) (< (/ p 4) (i32-vec-len dv)))
+         (values t (xaire-mk-int-typed (i32-vec-ref dv (/ p 4)) "i32")))
+        ((and (f32-vecp dv) (equal mty "f32") (>= p 0) (= (mod p 4) 0) (< (/ p 4) (f32-vec-len dv)))
+         (values t (xaire-mk-f64 (f32-vec-ref dv (/ p 4)))))
+        ((and (u8-vecp dv) (equal mty "i8") (>= p 0) (< p (u8-vec-len dv)))
+         (values t (xaire-mk-int-typed (u8-vec-ref dv p) "i8")))
+        ((and (u8-vecp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64"))
+              (>= p 0) (<= (+ p (xaire-type-bytes mty)) (u8-vec-len dv)))
+         (values t (xaire-mk-int-typed (xaire-host-u8v-load dv p (xaire-type-bytes mty) 0 0) mty)))
+        ((and (stringp dv) (equal mty "i8") (= scale 1) (>= (+ idx (- disp 14)) 0) (<= (+ idx (- disp 14)) (len dv)))
+         (let ((sp (+ idx (- disp 14))))
+           (values t (xaire-mk-int-typed (if (< sp (len dv)) (char-code-at dv sp) 0) "i8"))))
+        ((and (stringp dv) (or (equal mty "i16") (equal mty "i32") (equal mty "i64")))
+         (let ((word (xaire-host-str-load dv (+ off 2) (xaire-type-bytes mty) 0 0)))
+           (if (null word)
+             (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string object")))
+             (values t (xaire-mk-int-typed word mty)))))
+        ((and (stringp dv) (or (equal mty "f64") (equal mty "f32")))
+         (let ((sp (- off 14)))
+           (if (or (< sp 0) (> (+ sp (if (equal mty "f64") 8 4)) (len dv)))
+             (values 'err (list 'trap "bounds" (cat "l.loadx " (str mty) " outside the string payload")))
+             (values t (xaire-mk-f64 (if (equal mty "f64") (bytes-f64-at dv sp) (bytes-f32-at dv sp)))))))
+        (t (values nil nil))))))
+
+;; Loads `lanes` little-endian SIMD lanes from host string `s` starting at object byte offset `o` (raw bits for floats,
+;; two's-complement wrapped integers otherwise).
+(def- xaire-host-vload-str-loop ((s str) (o i64) (ety str) (eb i64) (i i64) (lanes i64) (acc xaae-any-list)) -> xaae-any-list
+  (if (fx>= i lanes)
+    (reverse acc)
+    (let* ((w (xaire-host-str-load s (+ o (* i eb)) eb 0 0))
+           (el (if (or (equal ety "f64") (equal ety "f32")) w (xaire-int-wrap w (* eb 8)))))
+      (xaire-host-vload-str-loop s o ety eb (fx+ i 1) lanes (cons el acc)))))
+
+;; Loads `lanes` little-endian SIMD lanes from host `u8-vec` `v` starting at payload offset `p`.
+(def- xaire-host-vload-u8v-loop ((v u8-vec) (p i64) (ety str) (eb i64) (i i64) (lanes i64) (acc xaae-any-list)) -> xaae-any-list
+  (if (fx>= i lanes)
+    (reverse acc)
+    (let* ((w (xaire-host-u8v-load v (+ p (* i eb)) eb 0 0))
+           (el (if (or (equal ety "f64") (equal ety "f32")) w (xaire-int-wrap w (* eb 8)))))
+      (xaire-host-vload-u8v-loop v p ety eb (fx+ i 1) lanes (cons el acc)))))
+
+;; Loads `lanes` SIMD lanes from a typed host packed vector (`kind`: 0=i32, 1=f32, 2=i64, 3=f64) starting at element `idx`.
+(def- xaire-host-vload-pvec-loop ((dv any) (kind i64) (idx i64) (i i64) (lanes i64) (acc xaae-any-list)) -> xaae-any-list
+  (if (fx>= i lanes)
+    (reverse acc)
+    (let* ((k (+ idx i))
+           (el (case kind
+                 (0 (xaire-int-wrap (i32-vec-ref dv k) 32))
+                 (1 (xaire-f64-to-bits32 (f32-vec-ref dv k)))
+                 (2 (xaire-int-wrap (i64-vec-ref dv k) 64))
+                 (else (xaire-f64-to-bits (f64-vec-ref dv k))))))
+      (xaire-host-vload-pvec-loop dv kind idx (fx+ i 1) lanes (cons el acc)))))
+
+;; Fast-path `v.load` over host strings (tag 2, payload at `off = 14 + idx`) and packed vectors (`u8-vec`, `i32-vec`,
+;; `f32-vec`, `i64-vec`, `f64-vec`; tag 5, payload at `off = 11 + byte_off`), failing closed with a bounds trap on any
+;; out-of-range or misaligned host vector/string access.
+(def xaire-host-vload-shortcut ((base any) (off any) (ety str) (lanes i64) (dgen xaae-gen-set))
+  (bind (okd dv) (xaire-deref base dgen)
+    (let* ((eb (xaire-type-bytes ety))
+           (nbytes (* lanes eb)))
+      (cond
+        ((null okd) (values 'err dv))
+        ((stringp dv)
+         (let ((sp (- off 14)))
+           (if (or (< sp 0) (> (+ sp nbytes) (len dv)))
+             (values 'err (list 'trap "bounds" "v.load outside string payload"))
+             (values t (xaire-mk-vec ety (xaire-host-vload-str-loop dv (+ sp 16) ety eb 0 lanes nil))))))
+        ((u8-vecp dv)
+         (let ((p (- off 11)))
+           (if (or (< p 0) (> (+ p nbytes) (u8-vec-len dv)))
+             (values 'err (list 'trap "bounds" "v.load outside u8-vec payload"))
+             (values t (xaire-mk-vec ety (xaire-host-vload-u8v-loop dv p ety eb 0 lanes nil))))))
+        ((i32-vecp dv)
+         (let ((p (- off 11)))
+           (if (and (equal ety "i32") (>= p 0) (= (mod p 4) 0) (<= (+ (/ p 4) lanes) (i32-vec-len dv)))
+             (values t (xaire-mk-vec ety (xaire-host-vload-pvec-loop dv 0 (/ p 4) 0 lanes nil)))
+             (values 'err (list 'trap "bounds" "v.load outside i32-vec payload")))))
+        ((f32-vecp dv)
+         (let ((p (- off 11)))
+           (if (and (equal ety "f32") (>= p 0) (= (mod p 4) 0) (<= (+ (/ p 4) lanes) (f32-vec-len dv)))
+             (values t (xaire-mk-vec ety (xaire-host-vload-pvec-loop dv 1 (/ p 4) 0 lanes nil)))
+             (values 'err (list 'trap "bounds" "v.load outside f32-vec payload")))))
+        ((i64-vecp dv)
+         (let ((p (- off 11)))
+           (if (and (equal ety "i64") (>= p 0) (= (mod p 8) 0) (<= (+ (/ p 8) lanes) (i64-vec-len dv)))
+             (values t (xaire-mk-vec ety (xaire-host-vload-pvec-loop dv 2 (/ p 8) 0 lanes nil)))
+             (values 'err (list 'trap "bounds" "v.load outside i64-vec payload")))))
+        ((f64-vecp dv)
+         (let ((p (- off 11)))
+           (if (and (equal ety "f64") (>= p 0) (= (mod p 8) 0) (<= (+ (/ p 8) lanes) (f64-vec-len dv)))
+             (values t (xaire-mk-vec ety (xaire-host-vload-pvec-loop dv 3 (/ p 8) 0 lanes nil)))
+             (values 'err (list 'trap "bounds" "v.load outside f64-vec payload")))))
+        (t (values nil nil))))))
 
 ;; Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`).
 (def xaire-eval-l-ovf ((op str) (a any) (b any))
@@ -1609,10 +1716,16 @@
            (let* ((ety (nth 1 vty))
                   (lanes (nth 2 vty)))
              (xaire-ok* ((vals (xaire-eval-ops rem env mdata vt))
-                         (eff (xaire-resolve-mem-addr (nth 0 vals) (nth 1 vals) op dgen agen nil)))
-               (xaire-finish1 st dsts
-                 (xaire-mk-vec ety (xaire-simd-load-loop mem eff ety (xaire-type-bytes ety) 0 lanes nil))
-                 facts))))))
+                         (off (xaire-req-int (nth 1 vals) op)))
+               (bind (okh hres) (xaire-host-vload-shortcut (nth 0 vals) off ety lanes dgen)
+                 (cond
+                   ((eq okh 'err) (values nil hres))
+                   ((not (null okh)) (xaire-finish1 st dsts hres facts))
+                   (t
+                    (xaire-ok* ((eff (xaire-resolve-mem-addr (nth 0 vals) (nth 1 vals) op dgen agen nil)))
+                      (xaire-finish1 st dsts
+                        (xaire-mk-vec ety (xaire-simd-load-loop mem eff ety (xaire-type-bytes ety) 0 lanes nil))
+                        facts))))))))))
 
       ("v.store"
        (let* ((mr (xaire-extract-mty-and-rest args nil))
