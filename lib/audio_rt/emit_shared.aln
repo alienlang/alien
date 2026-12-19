@@ -224,68 +224,108 @@
         (build-reg-info (cdr rs) (map-put acc (ir/region-name r)
                                           (cons (ir/rkind-const-p (ir/region-kind r)) (ir/region-count r)))))))
 
-  ;; Simplify `IExpr` folding constants, constant `IVar` bounds (via `var-fn`), and in-bounds `IClamp` (via `bnds-fn`).
+  ;; Combine two optional `[lo, hi]` bounds for `IAdd` in O(1).
+  (def- add-opt-bnds ((ba (? (pair i64 i64))) (bb (? (pair i64 i64)))) -> (? (pair i64 i64))
+    (if (or (null ba) (null bb)) nil
+      (let ((lo (+ (car ba) (car bb))) (hi (+ (cdr ba) (cdr bb))))
+        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil))))
+
+  ;; Scale an optional `[lo, hi]` bound by constant `c` in O(1).
+  (def- mulc-opt-bnds ((c i64) (ba (? (pair i64 i64)))) -> (? (pair i64 i64))
+    (if (null ba) nil
+      (let* ((p0 (* c (car ba))) (p1 (* c (cdr ba)))
+             (lo (if (< p0 p1) p0 p1)) (hi (if (> p0 p1) p0 p1)))
+        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil))))
+
+  ;; Single-pass O(|ix|) `IExpr` simplifier returning `(simplified-expr . optional-bounds)` with zero subtree rescans.
+  (def- simplify-iexpr-bnds ((ib (map str (pair i64 i64))) (var-fn (fn (str) ir/IExpr))
+                             (bnds-fn (fn ((map str (pair i64 i64)) ir/IExpr) (? (pair i64 i64))))
+                             (ix ir/IExpr)) -> (pair ir/IExpr (? (pair i64 i64)))
+    (match ix
+      ((ir/IConst c) (cons ix (cons c c)))
+      ((ir/IVar nm)
+       (let ((v (funcall var-fn nm)))
+         (match v
+           ((ir/IConst c) (cons v (cons c c)))
+           (_ (cons v (funcall bnds-fn ib v))))))
+      ((ir/IClamp lo hi a)
+       (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
+              (a1 (car pa)) (ba (cdr pa)))
+         (if (and (not (null ba)) (fx>= (car ba) lo) (fx<= (cdr ba) hi))
+           pa
+           (cons (ir/IClamp lo hi a1) (if (fx<= lo hi) (cons lo hi) nil)))))
+      ((ir/IAdd a b)
+       (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
+              (pb (simplify-iexpr-bnds ib var-fn bnds-fn b))
+              (a1 (car pa)) (b1 (car pb)) (bb (add-opt-bnds (cdr pa) (cdr pb)))
+              (res
+                (match a1
+                  ((ir/IConst ca)
+                   (match b1
+                     ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
+                     ((ir/IAdd (ir/IConst c2) r)
+                      (if (fits-i32-p (+ ca c2))
+                        (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
+                        (ir/IAdd a1 b1)))
+                     ((ir/IAdd r (ir/IConst c2))
+                      (if (fits-i32-p (+ ca c2))
+                        (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
+                        (ir/IAdd a1 b1)))
+                     (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
+                  ((ir/IAdd (ir/IConst c2) r)
+                   (match b1
+                     ((ir/IConst cb)
+                      (if (fits-i32-p (+ c2 cb))
+                        (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
+                        (ir/IAdd a1 b1)))
+                     (_ (ir/IAdd a1 b1))))
+                  ((ir/IAdd r (ir/IConst c2))
+                   (match b1
+                     ((ir/IConst cb)
+                      (if (fits-i32-p (+ c2 cb))
+                        (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
+                        (ir/IAdd a1 b1)))
+                     (_ (ir/IAdd a1 b1))))
+                  (_ (match b1 ((ir/IConst cb) (if (fx= cb 0) a1 (ir/IAdd a1 b1))) (_ (ir/IAdd a1 b1)))))))
+         (cons res bb)))
+      ((ir/IMulc c a)
+       (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
+              (a1 (car pa)) (bm (mulc-opt-bnds c (cdr pa))))
+         (match a1
+           ((ir/IConst ca) (if (fits-i32-p (* c ca)) (cons (ir/IConst (fx* c ca)) bm) (cons (ir/IMulc c a1) bm)))
+           (_ (cons (if (fx= c 1) a1 (ir/IMulc c a1)) bm)))))
+      ((ir/IMask k a)
+       (let* ((pa (simplify-iexpr-bnds ib var-fn bnds-fn a))
+              (a1 (car pa)) (ba (cdr pa)))
+         (if (or (fx< k 1) (fx> k 30)) (cons (ir/IMask k a1) nil)
+           (let* ((mask (fx- (fxshl 1 k) 1))
+                  (p2 (match a1
+                        ((ir/IAdd x (ir/IConst c))
+                         (let* ((cm (fxand c mask)) (d (- cm c))
+                                (b2 (if (null ba) nil
+                                      (let ((lo (+ (car ba) d)) (hi (+ (cdr ba) d)))
+                                        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil)))))
+                           (cons (if (fx= cm 0) x (ir/IAdd x (ir/IConst cm))) b2)))
+                        ((ir/IAdd (ir/IConst c) x)
+                         (let* ((cm (fxand c mask)) (d (- cm c))
+                                (b2 (if (null ba) nil
+                                      (let ((lo (+ (car ba) d)) (hi (+ (cdr ba) d)))
+                                        (if (and (fits-i32-p lo) (fits-i32-p hi)) (cons lo hi) nil)))))
+                           (cons (if (fx= cm 0) x (ir/IAdd (ir/IConst cm) x)) b2)))
+                        (_ (cons a1 ba))))
+                  (a2 (car p2)) (ba2 (cdr p2)))
+             (match a2
+               ((ir/IConst c) (let ((cm (fxand c mask))) (cons (ir/IConst cm) (cons cm cm))))
+               (_ (if (and (not (null ba2)) (fx>= (car ba2) 0) (fx<= (cdr ba2) mask))
+                    (cons a2 ba2)
+                    (cons (ir/IMask k a2) (cons 0 mask)))))))))
+      (_ (cons ix (funcall bnds-fn ib ix)))))
+
+  ;; Simplify `IExpr` in O(|ix|) folding constants, constant `IVar` bounds (via `var-fn`), and in-bounds `IClamp`/`IMask`.
   (def simplify-iexpr-with ((ib (map str (pair i64 i64))) (var-fn (fn (str) ir/IExpr))
                             (bnds-fn (fn ((map str (pair i64 i64)) ir/IExpr) (? (pair i64 i64))))
                             (ix ir/IExpr)) -> ir/IExpr
-    (match ix
-      ((ir/IVar nm) (funcall var-fn nm))
-      ((ir/IClamp lo hi a)
-       (let ((a1 (simplify-iexpr-with ib var-fn bnds-fn a)))
-         (if-some (ba (funcall bnds-fn ib a1))
-           (if (and (fx>= (car ba) lo) (fx<= (cdr ba) hi)) a1 (ir/IClamp lo hi a1))
-           (ir/IClamp lo hi a1))))
-      ((ir/IAdd a b)
-       (let ((a1 (simplify-iexpr-with ib var-fn bnds-fn a)) (b1 (simplify-iexpr-with ib var-fn bnds-fn b)))
-         (match a1
-           ((ir/IConst ca)
-            (match b1
-              ((ir/IConst cb) (if (fits-i32-p (+ ca cb)) (ir/IConst (fx+ ca cb)) (ir/IAdd a1 b1)))
-              ((ir/IAdd (ir/IConst c2) r)
-               (if (fits-i32-p (+ ca c2))
-                 (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                 (ir/IAdd a1 b1)))
-              ((ir/IAdd r (ir/IConst c2))
-               (if (fits-i32-p (+ ca c2))
-                 (if (fx= (fx+ ca c2) 0) r (ir/IAdd (ir/IConst (fx+ ca c2)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (if (fx= ca 0) b1 (ir/IAdd a1 b1)))))
-           ((ir/IAdd (ir/IConst c2) r)
-            (match b1
-              ((ir/IConst cb)
-               (if (fits-i32-p (+ c2 cb))
-                 (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (ir/IAdd a1 b1))))
-           ((ir/IAdd r (ir/IConst c2))
-            (match b1
-              ((ir/IConst cb)
-               (if (fits-i32-p (+ c2 cb))
-                 (if (fx= (fx+ c2 cb) 0) r (ir/IAdd (ir/IConst (fx+ c2 cb)) r))
-                 (ir/IAdd a1 b1)))
-              (_ (ir/IAdd a1 b1))))
-           (_ (match b1 ((ir/IConst cb) (if (fx= cb 0) a1 (ir/IAdd a1 b1))) (_ (ir/IAdd a1 b1)))))))
-      ((ir/IMulc c a)
-       (let ((a1 (simplify-iexpr-with ib var-fn bnds-fn a)))
-         (match a1
-           ((ir/IConst ca) (if (fits-i32-p (* c ca)) (ir/IConst (fx* c ca)) (ir/IMulc c a1)))
-           (_ (if (fx= c 1) a1 (ir/IMulc c a1))))))
-      ((ir/IMask k a)
-       (let ((a1 (simplify-iexpr-with ib var-fn bnds-fn a)))
-         (if (or (fx< k 1) (fx> k 30)) (ir/IMask k a1)
-           (let* ((mask (fx- (fxshl 1 k) 1))
-                  (a2 (match a1
-                        ((ir/IAdd x (ir/IConst c))
-                         (let ((cm (fxand c mask))) (if (fx= cm 0) x (ir/IAdd x (ir/IConst cm)))))
-                        ((ir/IAdd (ir/IConst c) x)
-                         (let ((cm (fxand c mask))) (if (fx= cm 0) x (ir/IAdd (ir/IConst cm) x))))
-                        (_ a1))))
-             (match a2
-               ((ir/IConst c) (ir/IConst (fxand c mask)))
-               (_ (if-some (ba (funcall bnds-fn ib a2))
-                    (if (and (fx>= (car ba) 0) (fx<= (cdr ba) mask)) a2 (ir/IMask k a2))
-                    (ir/IMask k a2))))))))
-      (_ ix)))
+    (car (simplify-iexpr-bnds ib var-fn bnds-fn ix)))
 
   ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)` using simplifier `simp`.
   (def match-pack4-load-with ((simp (fn ((map str (pair i64 i64)) ir/IExpr) ir/IExpr))

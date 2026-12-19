@@ -498,7 +498,7 @@
       -> (values i64 i64 u8-vec)
     (let* ((off (fx+ pk-off (fx* idx 8)))
            (b0 (fxshr off 16)))
-      (if (and (fx= b0 (fxshr (fx+ off 7) 16)) (bm-bit-set-p bm b0))
+      (if (and (fx>= off 0) (fx<= off (fx- plen 8)) (fx= b0 (fxshr (fx+ off 7) 16)) (bm-bit-set-p bm b0))
         (let ((pk (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))))
           (if (null pk) (values 0 (if dirty 1 0) bm) (values pk (if dirty 3 2) bm)))
         (bind (st bm1) (ensure-bm-span raw plen bcrcs bm dirty off 8)
