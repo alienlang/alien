@@ -2412,7 +2412,8 @@ verify-vlm: build/alien-compiler build/alien build/alien-run
 	  echo "[OK] AlienVLM FFI ELF object compiled and all 10 C ABI imports verified"; \
 	else \
 	  echo "[SKIP] verify-vlm FFI import check: nm not found"; \
-	fi
+	fi; \
+	build/alien-run --lib-dir lib bench/verify/vlm/run_vlm_host_gates.aln
 
 
 verify: all verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm

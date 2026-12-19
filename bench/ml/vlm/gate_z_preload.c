@@ -46,51 +46,71 @@ typedef int (*fn_cuMemAlloc_v2)(unsigned long long *, size_t);
 typedef int (*fn_cuMemCreate)(unsigned long long *, size_t, const void *, unsigned long long);
 typedef int (*fn_cuMemMap)(unsigned long long, size_t, size_t, unsigned long long, unsigned long long);
 
+static void *vlm_resolve_sym(_Atomic uintptr_t *slot, const char *name) {
+    uintptr_t p = atomic_load_explicit(slot, memory_order_acquire);
+    if (!p) {
+        void *sym = dlsym(RTLD_NEXT, name);
+        if (sym) {
+            p = (uintptr_t)sym;
+            atomic_store_explicit(slot, p, memory_order_release);
+        }
+    }
+    return (void *)p;
+}
+
 int cudaMalloc(void **p, size_t sz) {
-    static fn_cudaMalloc real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cudaMalloc)dlsym(RTLD_NEXT, "cudaMalloc");
+    static _Atomic uintptr_t slot = 0;
+    fn_cudaMalloc real_fn = (fn_cudaMalloc)vlm_resolve_sym(&slot, "cudaMalloc");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[0], 1);
     return real_fn(p, sz);
 }
 int cudaMallocAsync(void **p, size_t sz, void *st) {
-    static fn_cudaMallocAsync real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cudaMallocAsync)dlsym(RTLD_NEXT, "cudaMallocAsync");
+    static _Atomic uintptr_t slot = 0;
+    fn_cudaMallocAsync real_fn = (fn_cudaMallocAsync)vlm_resolve_sym(&slot, "cudaMallocAsync");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[1], 1);
     return real_fn(p, sz, st);
 }
 int cudaMallocManaged(void **p, size_t sz, unsigned int fl) {
-    static fn_cudaMallocManaged real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cudaMallocManaged)dlsym(RTLD_NEXT, "cudaMallocManaged");
+    static _Atomic uintptr_t slot = 0;
+    fn_cudaMallocManaged real_fn = (fn_cudaMallocManaged)vlm_resolve_sym(&slot, "cudaMallocManaged");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[2], 1);
     return real_fn(p, sz, fl);
 }
 int cudaHostAlloc(void **p, size_t sz, unsigned int fl) {
-    static fn_cudaHostAlloc real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cudaHostAlloc)dlsym(RTLD_NEXT, "cudaHostAlloc");
+    static _Atomic uintptr_t slot = 0;
+    fn_cudaHostAlloc real_fn = (fn_cudaHostAlloc)vlm_resolve_sym(&slot, "cudaHostAlloc");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[3], 1);
     return real_fn(p, sz, fl);
 }
 int cudaMallocHost(void **p, size_t sz) {
-    static fn_cudaMallocHost real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cudaMallocHost)dlsym(RTLD_NEXT, "cudaMallocHost");
+    static _Atomic uintptr_t slot = 0;
+    fn_cudaMallocHost real_fn = (fn_cudaMallocHost)vlm_resolve_sym(&slot, "cudaMallocHost");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[4], 1);
     return real_fn(p, sz);
 }
 int cuMemAlloc_v2(unsigned long long *p, size_t sz) {
-    static fn_cuMemAlloc_v2 real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cuMemAlloc_v2)dlsym(RTLD_NEXT, "cuMemAlloc_v2");
+    static _Atomic uintptr_t slot = 0;
+    fn_cuMemAlloc_v2 real_fn = (fn_cuMemAlloc_v2)vlm_resolve_sym(&slot, "cuMemAlloc_v2");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[5], 1);
     return real_fn(p, sz);
 }
 int cuMemCreate(unsigned long long *h, size_t sz, const void *prop, unsigned long long fl) {
-    static fn_cuMemCreate real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cuMemCreate)dlsym(RTLD_NEXT, "cuMemCreate");
+    static _Atomic uintptr_t slot = 0;
+    fn_cuMemCreate real_fn = (fn_cuMemCreate)vlm_resolve_sym(&slot, "cuMemCreate");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[6], 1);
     return real_fn(h, sz, prop, fl);
 }
 int cuMemMap(unsigned long long ptr, size_t sz, size_t off, unsigned long long h, unsigned long long fl) {
-    static fn_cuMemMap real_fn = NULL;
-    if (!real_fn) real_fn = (fn_cuMemMap)dlsym(RTLD_NEXT, "cuMemMap");
+    static _Atomic uintptr_t slot = 0;
+    fn_cuMemMap real_fn = (fn_cuMemMap)vlm_resolve_sym(&slot, "cuMemMap");
+    if (!real_fn) return 3;
     if (atomic_load(&g_armed)) atomic_fetch_add(&g_hooks[7], 1);
     return real_fn(ptr, sz, off, h, fl);
 }

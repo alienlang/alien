@@ -426,7 +426,8 @@ extern "C" int vlm_engine_load_model_dir(VlmEngine *e, const char *model_dir, Vl
 extern "C" int vlm_engine_load_safetensors(VlmEngine *e, const VlmWeightManifest *manifest, VlmError *err) {
     if (err) memset(err, 0, sizeof(*err));
     if (!e || !manifest || manifest->struct_size != sizeof(VlmWeightManifest) ||
-        manifest->abi_version != VLM_ARENA_ABI_VERSION || !manifest->num_shards || !manifest->shard_paths) {
+        manifest->abi_version != VLM_ARENA_ABI_VERSION || manifest->reserved != 0u ||
+        !manifest->num_shards || !manifest->shard_paths) {
         vlm_set_err(err, VLM_ERR_INVALID_ARG, vlm_dma_state(e), "invalid VlmWeightManifest");
         return VLM_ERR_INVALID_ARG;
     }
@@ -467,7 +468,8 @@ extern "C" int vlm_engine_load_safetensors(VlmEngine *e, const VlmWeightManifest
         e->num_eos_ids = manifest->num_eos_ids;
         e->pad_id = manifest->pad_id;
         if (manifest->image_token_id < 0 || (uint64_t)manifest->image_token_id >= e->cfg.vocab_size ||
-            manifest->video_token_id < 0 || (uint64_t)manifest->video_token_id >= e->cfg.vocab_size) {
+            manifest->video_token_id < 0 || (uint64_t)manifest->video_token_id >= e->cfg.vocab_size ||
+            manifest->image_token_id == manifest->video_token_id) {
             vlm_set_err(err, VLM_ERR_INVALID_ARG, vlm_dma_state(e), "invalid manifest image/video token id");
             return VLM_ERR_INVALID_ARG;
         }
@@ -532,26 +534,48 @@ extern "C" int vlm_engine_required_encode_bytes(const VlmEngine *e, uint32_t num
         vlm_set_err(err, VLM_ERR_INVALID_ARG, dma, "invalid required_encode_bytes argument");
         return VLM_ERR_INVALID_ARG;
     }
-    if (e->cfg.family == VLM_FAMILY_SIGLIP) { *out_bytes = (uint64_t)num_media * 1152ULL * 2ULL; return VLM_OK; }
-    uint64_t tot_p = 0;
-    for (uint32_t m = 0; m < num_media; ++m) {
-        if (media[m].media_kind > VLM_MEDIA_VIDEO || !media[m].h_out || !media[m].w_out ||
-            (media[m].h_out % 28u) != 0u || (media[m].w_out % 28u) != 0u) {
-            vlm_set_err(err, VLM_ERR_INVALID_ARG, vlm_dma_state(e), "invalid media geometry at %u", m);
-            return VLM_ERR_INVALID_ARG;
-        }
-        uint64_t gt = 1ULL;
-        if (media[m].media_kind == VLM_MEDIA_VIDEO) {
-            if (!media[m].t_frames || media[m].t_frames > 8192u) {
-                vlm_set_err(err, VLM_ERR_INVALID_ARG, vlm_dma_state(e), "invalid video t_frames at %u", m);
+    if (e->cfg.family == VLM_FAMILY_SIGLIP) {
+        for (uint32_t m = 0; m < num_media; ++m) {
+            const VlmMediaDesc &md = media[m];
+            if (md.media_kind != VLM_MEDIA_IMAGE || md.t_frames != 1u || !md.h_in || !md.w_in ||
+                md.h_out != 384u || md.w_out != 384u || md.reserved != 0u) {
+                vlm_set_err(err, VLM_ERR_INVALID_ARG, dma, "invalid SigLIP media desc at %u", m);
                 return VLM_ERR_INVALID_ARG;
             }
-            gt = ((uint64_t)media[m].t_frames + 1ULL) / 2ULL;
+        }
+        *out_bytes = (uint64_t)num_media * 1152ULL * 2ULL;
+        return VLM_OK;
+    }
+    uint64_t tot_p = 0;
+    for (uint32_t m = 0; m < num_media; ++m) {
+        const VlmMediaDesc &md = media[m];
+        if (md.media_kind > VLM_MEDIA_VIDEO || md.reserved != 0u || !md.h_in || !md.w_in ||
+            !md.h_out || !md.w_out || (md.h_out % 28u) != 0u || (md.w_out % 28u) != 0u) {
+            vlm_set_err(err, VLM_ERR_INVALID_ARG, dma, "invalid media geometry at %u", m);
+            return VLM_ERR_INVALID_ARG;
+        }
+        uint64_t gh = md.h_out / 14u, gw = md.w_out / 14u;
+        if (gh > e->cfg.max_grid_side || gw > e->cfg.max_grid_side) {
+            vlm_set_err(err, VLM_ERR_BOUNDS, dma, "grid exceeds max_grid_side at %u", m);
+            return VLM_ERR_BOUNDS;
+        }
+        uint64_t gt = 1ULL;
+        if (md.media_kind == VLM_MEDIA_IMAGE) {
+            if (md.t_frames != 1u) {
+                vlm_set_err(err, VLM_ERR_INVALID_ARG, dma, "image t_frames must be 1 at %u", m);
+                return VLM_ERR_INVALID_ARG;
+            }
+        } else {
+            if (!md.t_frames || md.t_frames > 8192u || !std::isfinite(md.second_per_grid_t) || md.second_per_grid_t <= 0.0f) {
+                vlm_set_err(err, VLM_ERR_INVALID_ARG, dma, "invalid video desc at %u", m);
+                return VLM_ERR_INVALID_ARG;
+            }
+            gt = ((uint64_t)md.t_frames + 1ULL) / 2ULL;
         }
         uint64_t pm = 0ULL;
-        if (!vlm_mul3_u64(gt, (uint64_t)(media[m].h_out / 14u), (uint64_t)(media[m].w_out / 14u), &pm) ||
+        if (!vlm_mul3_u64(gt, gh, gw, &pm) ||
             !vlm_add_u64(tot_p, pm, &tot_p) || tot_p > e->cfg.max_patches) {
-            vlm_set_err(err, VLM_ERR_BOUNDS, vlm_dma_state(e), "patches > max");
+            vlm_set_err(err, VLM_ERR_BOUNDS, dma, "patches > max");
             return VLM_ERR_BOUNDS;
         }
     }

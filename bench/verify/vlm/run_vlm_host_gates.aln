@@ -1,0 +1,291 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/vlm/run_vlm_host_gates.aln -- GPU-free AlienVLM CUDA-host, live FFI C-ABI, and gate_z runner.
+;;; Invoked by `make verify-vlm` (zero .sh scripts, pure-OSS mock CUDA headers under bench/verify/vlm/mock_cuda/).
+
+(import sh :as sh)
+(import str :as s)
+
+(struct CxxTool (cc str) (ld-extra (list str)) (san-flags (list str)) (asan-p bool))
+(struct CTool (cc str) (ld-extra (list str)) (tsan-p bool))
+
+(def- env-or-empty ((k str)) -> str !exec
+  (let ((v (sh/getenv k)))
+    (if (null v) "" v)))
+
+(def- resolve-cc ((cand str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((equal cand "") nil)
+    ((fx>= (s/index-of cand "/") 0) (if (sh/exec-p cand) cand nil))
+    (t (sh/which cand))))
+
+(def- resolve-env-vars ((vars (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null vars)
+    (reverse acc)
+    (let ((c (resolve-cc (env-or-empty (car vars)))))
+      (resolve-env-vars (cdr vars) (if (null c) acc (cons c acc))))))
+
+(def- resolve-bins ((bins (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null bins)
+    (reverse acc)
+    (let ((c (resolve-cc (car bins))))
+      (resolve-bins (cdr bins) (if (null c) acc (cons c acc))))))
+
+(def- candidate-ccs ((vars (list str)) (bins (list str))) -> (list str) (!fs-ro !exec)
+  (append (resolve-env-vars vars nil) (resolve-bins bins nil)))
+
+(def- run-step ((label str) (env any) (argv (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((res (sh/exec-timeout 120 env argv ""))
+         (rc (at res 0))
+         (out (s/trim (at res 1)))
+         (err (s/trim (at res 2))))
+    (if (fx> (len out) 0) (print out) nil)
+    (if (fx= rc 0)
+      0
+      (progn
+        (if (fx> (len err) 0) (print-err err) nil)
+        (print-err (cat "[FAIL] verify-vlm host gate '" label "' exited " (str rc)))
+        1))))
+
+(def- san-env ((asan-p bool)) -> any
+  (if asan-p
+    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+    (list (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))))
+
+(def- try-cuda-probe ((cc str) (ldx (list str)) (san (list str)) (dir str) (tag str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir (cat "probe_" tag ".cu")))
+         (obj (sh/path-join dir (cat "probe_" tag ".o")))
+         (bin (sh/path-join dir (cat "probe_" tag)))
+         (code "#define __global__ __attribute__((global))\nstruct dim3{unsigned x,y,z;dim3(unsigned a=1,unsigned b=1,unsigned c=1):x(a),y(b),z(c){}};\ntypedef void* cudaStream_t;\nextern \"C\" int cudaConfigureCall(dim3,dim3,unsigned long=0,cudaStream_t=0){return 0;}\nextern \"C\" int cudaSetupArgument(const void*,unsigned long,unsigned long){return 0;}\nextern \"C\" int cudaLaunch(const void*){return 0;}\n__global__ void k(int x){(void)x;}\nint main(){k<<<1,1,0,nullptr>>>(0);return 0;}\n")
+         (ok (sh/write-atomic src code 384)))
+    (if (not ok)
+      nil
+      (let* ((c-argv (append (list cc "-x" "cuda" "--cuda-host-only" "-nocudainc" "-nocudalib" "-std=c++17")
+                             (append san (list "-c" src "-o" obj))))
+             (cb (sh/exec-cmd c-argv "")))
+        (if (not (fx= (at cb 0) 0))
+          nil
+          (let* ((l-argv (append (list cc) (append san (append ldx (list obj "-lstdc++" "-o" bin)))))
+                 (lb (sh/exec-cmd l-argv "")))
+            (if (not (fx= (at lb 0) 0))
+              nil
+              (fx= (at (sh/exec-timeout 30 nil (list bin) "") 0) 0))))))))
+
+(def- probe-cuda-cxx-loop ((ccs (list str)) (dir str) (idx i64)) -> (? CxxTool) (!fs !fs-ro !exec !try)
+  (if (null ccs)
+    nil
+    (let* ((cc (car ccs))
+           (tag (str idx))
+           (asan (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+           (trap (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+           (busr (list "-B/usr/bin")))
+      (cond
+        ((try-cuda-probe cc nil asan dir (cat "a" tag)) (make-cxxtool cc nil asan t))
+        ((try-cuda-probe cc busr asan dir (cat "ab" tag)) (make-cxxtool cc busr asan t))
+        ((try-cuda-probe cc nil trap dir (cat "t" tag)) (make-cxxtool cc nil trap nil))
+        ((try-cuda-probe cc busr trap dir (cat "tb" tag)) (make-cxxtool cc busr trap nil))
+        ((try-cuda-probe cc nil nil dir (cat "p" tag)) (make-cxxtool cc nil nil nil))
+        ((try-cuda-probe cc busr nil dir (cat "pb" tag)) (make-cxxtool cc busr nil nil))
+        (t (probe-cuda-cxx-loop (cdr ccs) dir (fx+ idx 1)))))))
+
+(def- try-c-probe ((cc str) (ldx (list str)) (flags (list str)) (dir str) (tag str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir (cat "cprobe_" tag ".c")))
+         (bin (sh/path-join dir (cat "cprobe_" tag)))
+         (ok (sh/write-atomic src "#include <pthread.h>\nint main(void){return 0;}\n" 384)))
+    (if (not ok)
+      nil
+      (let* ((argv (append (list cc "-std=c11") (append flags (append ldx (list src "-lpthread" "-o" bin)))))
+             (b (sh/exec-cmd argv "")))
+        (if (not (fx= (at b 0) 0))
+          nil
+          (fx= (at (sh/exec-timeout 30 nil (list bin) "") 0) 0))))))
+
+(def- probe-tsan-loop ((ccs (list str)) (dir str) (idx i64)) -> (? CTool) (!fs !fs-ro !exec !try)
+  (if (null ccs)
+    nil
+    (let* ((cc (car ccs))
+           (tag (str idx))
+           (ts (list "-fsanitize=thread"))
+           (busr (list "-B/usr/bin")))
+      (cond
+        ((try-c-probe cc nil ts dir (cat "ts" tag)) (make-ctool cc nil t))
+        ((try-c-probe cc busr ts dir (cat "tsb" tag)) (make-ctool cc busr t))
+        (t (probe-tsan-loop (cdr ccs) dir (fx+ idx 1)))))))
+
+(def- probe-plain-c-loop ((ccs (list str)) (dir str) (idx i64)) -> (? CTool) (!fs !fs-ro !exec !try)
+  (if (null ccs)
+    nil
+    (let* ((cc (car ccs))
+           (tag (str idx))
+           (busr (list "-B/usr/bin")))
+      (cond
+        ((try-c-probe cc nil nil dir (cat "pl" tag)) (make-ctool cc nil nil))
+        ((try-c-probe cc busr nil dir (cat "plb" tag)) (make-ctool cc busr nil))
+        (t (probe-plain-c-loop (cdr ccs) dir (fx+ idx 1)))))))
+
+(def- run-cuda-host-suite ((tool CxxTool) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cc (cxxtool-cc tool))
+         (ldx (cxxtool-ld-extra tool))
+         (san (cxxtool-san-flags tool))
+         (host-o (sh/path-join dir "check_cuda_host.o"))
+         (mock-o (sh/path-join dir "vlm_cuda_mocks_wrap.o"))
+         (bin (sh/path-join dir "check_cuda_host"))
+         (r1 (run-step "compile check_cuda_host.cu" nil
+                       (append (list cc "-x" "cuda" "--cuda-host-only" "-nocudainc" "-nocudalib"
+                                     "-std=c++17" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                               (append san (list "-Ibench/verify/vlm/mock_cuda" "-Ibench/verify/vlm"
+                                                 "-Iext/ml/vlm" "-c" "bench/verify/vlm/check_cuda_host.cu"
+                                                 "-o" host-o)))))
+         (r2 (if (fx= r1 0)
+               (run-step "compile vlm_cuda_mocks.cpp" nil
+                         (append (list cc "-std=c++17" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                       "-DVLM_MOCK_WRAP_PREAD")
+                                 (append san (list "-Ibench/verify/vlm/mock_cuda" "-Ibench/verify/vlm"
+                                                   "-c" "bench/verify/vlm/vlm_cuda_mocks.cpp"
+                                                   "-o" mock-o))))
+               1))
+         (r3 (if (fx= r2 0)
+               (run-step "link check_cuda_host" nil
+                         (append (list cc)
+                                 (append san
+                                         (append ldx (list "-Wl,--wrap=pread,--wrap=pread64"
+                                                           host-o mock-o "-lstdc++" "-lm" "-o" bin)))))
+               1)))
+    (if (fx= r3 0)
+      (run-step "run check_cuda_host" (san-env (cxxtool-asan-p tool)) (list bin))
+      1)))
+
+(def- run-ffi-suite ((tool CxxTool) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cc (cxxtool-cc tool))
+         (ldx (cxxtool-ld-extra tool))
+         (san (cxxtool-san-flags tool))
+         (drv-o (sh/path-join dir "vlm_ffi_drv.o"))
+         (drv-h (sh/path-join dir "vlm_ffi_drv.h"))
+         (eng-o (sh/path-join dir "eng_san.o"))
+         (mock-o (sh/path-join dir "mocks_san.o"))
+         (ffi-o (sh/path-join dir "ffi_san.o"))
+         (bin (sh/path-join dir "check_vlm_ffi_san"))
+         (eng-oom (sh/path-join dir "eng_oom.o"))
+         (mock-oom (sh/path-join dir "mocks_oom.o"))
+         (ffi-oom (sh/path-join dir "ffi_oom.o"))
+         (bin-oom (sh/path-join dir "check_vlm_ffi_oom"))
+         (r0 (run-step "build check_vlm_ffi_drv.aln" nil
+                       (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache"
+                             "--lib-dir" "ext/ml/vlm" "--file" "bench/verify/vlm/check_vlm_ffi_drv.aln"
+                             "--lib" "--out-obj" drv-o "--emit-header" drv-h)))
+         (r1 (if (fx= r0 0)
+               (run-step "compile vlm_engine.cu (host)" nil
+                         (append (list cc "-x" "cuda" "--cuda-host-only" "-nocudainc" "-nocudalib"
+                                       "-std=c++17" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                                 (append san (list "-Ibench/verify/vlm/mock_cuda" "-Iext/ml/vlm"
+                                                   "-c" "ext/ml/vlm/vlm_engine.cu" "-o" eng-o))))
+               1))
+         (r2 (if (fx= r1 0)
+               (run-step "compile vlm_cuda_mocks.cpp (ffi)" nil
+                         (append (list cc "-std=c++17" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                                 (append san (list "-Ibench/verify/vlm/mock_cuda" "-Ibench/verify/vlm"
+                                                   "-c" "bench/verify/vlm/vlm_cuda_mocks.cpp" "-o" mock-o))))
+               1))
+         (r3 (if (fx= r2 0)
+               (run-step "compile check_vlm_ffi.c" nil
+                         (append (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                                 (append san (list (cat "-I" dir) "-Iext/ml/vlm"
+                                                   "-c" "bench/verify/vlm/check_vlm_ffi.c" "-o" ffi-o))))
+               1))
+         (r4 (if (fx= r3 0)
+               (run-step "link check_vlm_ffi" nil
+                         (append (list cc)
+                                 (append san
+                                         (append ldx (list "-Wl,--wrap=vlm_smart_resize,--wrap=vlm_seq_alloc"
+                                                           ffi-o drv-o eng-o mock-o
+                                                           "-lstdc++" "-lm" "-lpthread" "-o" bin)))))
+               1))
+         (r5 (if (fx= r4 0)
+               (run-step "run check_vlm_ffi" (san-env (cxxtool-asan-p tool)) (list bin))
+               1))
+         (r6 (if (fx= r5 0)
+               (run-step "compile vlm_engine.cu (oom)" nil
+                         (list cc "-x" "cuda" "--cuda-host-only" "-nocudainc" "-nocudalib"
+                               "-std=c++17" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                               "-Ibench/verify/vlm/mock_cuda" "-Iext/ml/vlm"
+                               "-c" "ext/ml/vlm/vlm_engine.cu" "-o" eng-oom))
+               1))
+         (r7 (if (fx= r6 0)
+               (run-step "compile mocks (oom)" nil
+                         (list cc "-std=c++17" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                               "-Ibench/verify/vlm/mock_cuda" "-Ibench/verify/vlm"
+                               "-c" "bench/verify/vlm/vlm_cuda_mocks.cpp" "-o" mock-oom))
+               1))
+         (r8 (if (fx= r7 0)
+               (run-step "compile check_vlm_ffi.c (oom)" nil
+                         (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-DVLM_FFI_WRAP_MALLOC"
+                               (cat "-I" dir) "-Iext/ml/vlm"
+                               "-c" "bench/verify/vlm/check_vlm_ffi.c" "-o" ffi-oom))
+               1))
+         (r9 (if (fx= r8 0)
+               (run-step "link check_vlm_ffi (oom)" nil
+                         (append (list cc)
+                                 (append ldx (list "-Wl,--wrap=vlm_smart_resize,--wrap=vlm_seq_alloc,--wrap=malloc"
+                                                   ffi-oom drv-o eng-oom mock-oom
+                                                   "-lstdc++" "-lm" "-lpthread" "-o" bin-oom))))
+               1)))
+    (if (fx= r9 0)
+      (run-step "run check_vlm_ffi (oom)" nil (list bin-oom))
+      1)))
+
+(def- run-gate-z-suite ((ctool CTool) (cxx (? CxxTool)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cc (ctool-cc ctool))
+         (ldx (ctool-ld-extra ctool))
+         (tsan-p (ctool-tsan-p ctool))
+         (ts-flags (if tsan-p (list "-fsanitize=thread") nil))
+         (ts-env (if tsan-p (list (cons "TSAN_OPTIONS" "halt_on_error=1")) nil))
+         (so (sh/path-join dir "libvlm_mock_next.so"))
+         (mt-bin (sh/path-join dir "check_gate_z_mt"))
+         (nn-bin (sh/path-join dir "check_gate_z_nonext"))
+         (nn-cc (if (null cxx) cc (cxxtool-cc cxx)))
+         (nn-ldx (if (null cxx) ldx (cxxtool-ld-extra cxx)))
+         (nn-san (if (null cxx) nil (cxxtool-san-flags cxx)))
+         (nn-env (san-env (and (not (null cxx)) (cxxtool-asan-p cxx))))
+         (r1 (run-step "build libvlm_mock_next.so" nil
+                       (append (list cc "-x" "c" "-std=c11" "-O1" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror"
+                                     "-DVLM_GATE_Z_MOCK_NEXT")
+                               (append ldx (list "bench/verify/vlm/check_gate_z.c" "-o" so)))))
+         (r2 (if (fx= r1 0)
+               (run-step "build check_gate_z_mt" nil
+                         (append (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                                 (append ts-flags
+                                         (append ldx (list "bench/verify/vlm/check_gate_z.c"
+                                                           "bench/ml/vlm/gate_z_preload.c"
+                                                           (cat "-L" dir) "-lvlm_mock_next"
+                                                           (cat "-Wl,-rpath," dir)
+                                                           "-ldl" "-lpthread" "-o" mt-bin)))))
+               1))
+         (r3 (if (fx= r2 0) (run-step "run check_gate_z_mt" ts-env (list mt-bin)) 1))
+         (r4 (if (fx= r3 0)
+               (run-step "build check_gate_z_nonext" nil
+                         (append (list nn-cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                       "-DVLM_GATE_Z_NO_NEXT")
+                                 (append nn-san
+                                         (append nn-ldx (list "bench/verify/vlm/check_gate_z.c"
+                                                              "bench/ml/vlm/gate_z_preload.c"
+                                                              "-ldl" "-lpthread" "-o" nn-bin)))))
+               1)))
+    (if (fx= r4 0) (run-step "run check_gate_z_nonext" nn-env (list nn-bin)) 1)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/mktemp-dir "vlm_host_gates"))
+         (cxx-cands (candidate-ccs (list "VLM_HOST_CXX" "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC" "CXX" "CC")
+                                   (list "clang++" "clang")))
+         (c-cands (candidate-ccs (list "VLM_HOST_CC" "VLM_HOST_CXX" "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC" "CC")
+                                 (list "clang" "gcc" "cc")))
+         (cxx (probe-cuda-cxx-loop cxx-cands dir 0))
+         (tsan-c (probe-tsan-loop c-cands dir 0))
+         (ctool (if (null tsan-c) (probe-plain-c-loop c-cands dir 0) tsan-c))
+         (r-host (if (null cxx)
+                   (progn (print "[SKIP] verify-vlm CUDA-host/FFI whitebox: no clang CUDA host-only compiler found") 0)
+                   (fx+ (run-cuda-host-suite cxx dir) (run-ffi-suite cxx dir))))
+         (r-gz (if (null ctool)
+                 (progn (print "[SKIP] verify-vlm gate_z_preload whitebox: no C compiler found") 0)
+                 (run-gate-z-suite ctool cxx dir))))
+    (sh/rm-rf dir)
+    (if (fx= (fx+ r-host r-gz) 0) 0 1)))

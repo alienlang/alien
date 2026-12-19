@@ -10,7 +10,7 @@ static inline int vlm_run_encode_siglip(VlmEngine *eng, const VlmEncodeRequest *
     for (uint32_t b = 0; b < B; ++b) {
         const VlmMediaDesc &md = req->media[b];
         if (md.media_kind != VLM_MEDIA_IMAGE || md.t_frames != 1u || !md.h_in || !md.w_in ||
-            md.h_out != 384u || md.w_out != 384u) return VLM_ERR_INVALID_ARG;
+            md.h_out != 384u || md.w_out != 384u || md.reserved != 0u) return VLM_ERR_INVALID_ARG;
         uint64_t in_b = 0, hz_b = 0;
         if (!vlm_mul_u64(md.h_in, (uint64_t)md.w_in * 3ULL, &in_b) ||
             !vlm_add_u64(total_rgb, in_b, &total_rgb) || total_rgb > eng->cfg.max_input_rgb_bytes)
