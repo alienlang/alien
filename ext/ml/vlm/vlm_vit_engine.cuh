@@ -182,25 +182,43 @@ static inline int vlm_run_encode_qwen(VlmEngine *eng, const VlmEncodeRequest *re
     /* Store pos_hw_win [N, 2] (8*N bytes) in d_merger_h (2560*N bytes, unused until after all ViT blocks). */
     int32_t *d_pos_hw = (int32_t *)d_merger_h;
     auto fail_drain = [&](int frc) -> int {
+        if (frc == VLM_ERR_CUDA) eng->poisoned = 1u;
         int drc = vlm_drain_stream(eng, err, "encode_qwen_abort");
         if (drc != VLM_OK) return drc;
         vlm_set_err(err, frc, VLM_DMA_DRAINED, "Qwen2.5-VL encode aborted");
         return frc;
     };
+    /* Build compact tile-to-segment maps (eliminates wasted blocks on uneven packed segments). */
+    std::vector<uint32_t> tiles_full, tiles_win;
+    auto build_tiles = [](const std::vector<int32_t> &cu, std::vector<uint32_t> &out) {
+        for (size_t s = 0; s + 1 < cu.size(); ++s) {
+            int nt = (cu[s + 1] - cu[s] + 127) / 128;
+            for (int t = 0; t < nt; ++t) out.push_back(((uint32_t)s << 16) | (uint32_t)t);
+        }
+    };
+    build_tiles(cu_seq, tiles_full); build_tiles(cu_win, tiles_win);
+    uint32_t *d_tiles_full = (uint32_t *)eng->d_prefill_pos_3d;
+    uint32_t *d_tiles_win  = d_tiles_full + tiles_full.size();
     uint8_t *st_p = (uint8_t *)eng->h_stage;
     size_t o_win = 0, b_win = win_idx.size() * 4u;
     size_t o_rev = o_win + b_win, b_rev = rev_idx.size() * 4u;
     size_t o_cus = o_rev + b_rev, b_cus = cu_seq.size() * 4u;
     size_t o_cuw = o_cus + b_cus, b_cuw = cu_win.size() * 4u;
     size_t o_pos = o_cuw + b_cuw, b_pos = pos_hw_win.size() * 4u;
+    size_t o_tf  = o_pos + b_pos, b_tf  = tiles_full.size() * 4u;
+    size_t o_tw  = o_tf + b_tf,   b_tw  = tiles_win.size() * 4u;
     memcpy(st_p + o_win, win_idx.data(), b_win); memcpy(st_p + o_rev, rev_idx.data(), b_rev);
     memcpy(st_p + o_cus, cu_seq.data(), b_cus);  memcpy(st_p + o_cuw, cu_win.data(), b_cuw);
     memcpy(st_p + o_pos, pos_hw_win.data(), b_pos);
+    if (b_tf) memcpy(st_p + o_tf, tiles_full.data(), b_tf);
+    if (b_tw) memcpy(st_p + o_tw, tiles_win.data(), b_tw);
     if (cudaMemcpyAsync(eng->d_win_idx, st_p + o_win, b_win, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
         cudaMemcpyAsync(eng->d_rev_idx, st_p + o_rev, b_rev, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
         cudaMemcpyAsync(eng->d_cu_seqlens, st_p + o_cus, b_cus, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
         cudaMemcpyAsync(eng->d_cu_win_seqlens, st_p + o_cuw, b_cuw, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
         cudaMemcpyAsync(d_pos_hw, st_p + o_pos, b_pos, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+        (b_tf && cudaMemcpyAsync(d_tiles_full, st_p + o_tf, b_tf, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) ||
+        (b_tw && cudaMemcpyAsync(d_tiles_win, st_p + o_tw, b_tw, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) ||
         cudaMemsetAsync(&eng->d_ctrl->encode_nonfinite, 0, sizeof(uint32_t), eng->stream) != cudaSuccess)
         return fail_drain(VLM_ERR_CUDA);
     rc = vlm_drain_stream(eng, err, "encode_tables_h2d");
@@ -248,8 +266,10 @@ static inline int vlm_run_encode_qwen(VlmEngine *eng, const VlmEncodeRequest *re
         const int32_t *cu = is_full ? eng->d_cu_seqlens : eng->d_cu_win_seqlens;
         int nseq = is_full ? ((int)cu_seq.size() - 1) : ((int)cu_win.size() - 1);
         int mseq = is_full ? max_full : max_win;
+        const uint32_t *tmap = is_full ? d_tiles_full : d_tiles_win;
+        int ntiles = is_full ? (int)tiles_full.size() : (int)tiles_win.size();
         rc = vlm_dispatch_varlen_attn(eng->caps, req->opt_flags, d_Q, d_K, d_V, d_attn_o,
-                                      cu, nseq, mseq, 16, 16, 80, rsqrtf(80.0f), 0, eng->stream);
+                                      cu, nseq, mseq, 16, 16, 80, rsqrtf(80.0f), 0, eng->stream, 0, tmap, ntiles);
         if (rc != VLM_OK) return fail_drain(rc);
         rc = vlm_chunked_gemm_bf16(eng, d_attn_o, Np, W.proj_w, d_x_norm, Np, N, (int)Hv, (int)Hv, 4096, 1, 0);
         if (rc != VLM_OK) return fail_drain(rc);

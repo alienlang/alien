@@ -17,9 +17,11 @@
 
 static inline uint16_t vlm_f32_to_bf16_rne(float x, int *ok) {
     uint32_t u = 0; memcpy(&u, &x, sizeof(u));
-    if (((u >> 23) & 0xFFu) == 0xFFu || fabsf(x) > 3.38953139e38f) { *ok = 0; return 0u; }
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
+    if (((u >> 23) & 0xFFu) == 0xFFu) { *ok = 0; return 0u; }
+    uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+    uint16_t bf = (uint16_t)(r >> 16);
+    if ((bf & 0x7F80u) == 0x7F80u) { *ok = 0; return 0u; }
+    return bf;
 }
 static inline int vlm_check_bf16_finite(const uint16_t *p, size_t n) {
     for (size_t i = 0; i < n; ++i) if ((p[i] & 0x7F80u) == 0x7F80u) return 0;
@@ -35,9 +37,10 @@ struct VlmStEntry { std::string shard_path; uint32_t dtype; uint64_t data_off, b
 static inline uint64_t vlm_safetensors_dtype_bytes(const std::string &dt, uint32_t *code) {
     if (dt == "BF16") { *code = 0u; return 2ULL; }
     if (dt == "F32")  { *code = 1u; return 4ULL; }
+    if (dt == "F16")  { *code = 2u; return 2ULL; }
     *code = 99u;
     if (dt == "BOOL" || dt == "U8" || dt == "I8" || dt == "F8_E4M3" || dt == "F8_E5M2") return 1ULL;
-    if (dt == "F16" || dt == "I16" || dt == "U16") return 2ULL;
+    if (dt == "I16" || dt == "U16") return 2ULL;
     if (dt == "I32" || dt == "U32") return 4ULL;
     if (dt == "F64" || dt == "I64" || dt == "U64") return 8ULL;
     return 0ULL;
@@ -218,10 +221,12 @@ static inline int vlm_upload_padded_2d(VlmEngine *eng, int fd, const VlmStEntry 
 static inline int vlm_parse_generation_config(const std::string &dir, VlmEngine *eng, VlmError *err) {
     auto fail = [&](int code, const char *m) -> int { vlm_set_err(err, code, VLM_DMA_DRAINED, "%s", m); return code; };
     std::string path = dir + "/generation_config.json";
-    int fd = open(path.c_str(), O_RDONLY);
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
     if (fd < 0) return fail(VLM_ERR_INVALID_ARG, "required generation_config.json missing");
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (1 << 20)) { close(fd); return fail(VLM_ERR_INVALID_ARG, "invalid generation_config.json size"); }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (1 << 20)) {
+        close(fd); return fail(VLM_ERR_INVALID_ARG, "invalid generation_config.json file");
+    }
     std::string s((size_t)st.st_size, '\0');
     int rok = vlm_pread_exact(fd, &s[0], (size_t)st.st_size, 0); close(fd);
     if (!rok) return fail(VLM_ERR_IO, "failed to read generation_config.json");

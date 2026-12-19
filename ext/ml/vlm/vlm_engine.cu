@@ -209,10 +209,12 @@ static int vlm_load_shards_locked(VlmEngine *e, const std::vector<std::string> &
             vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "duplicate shard path %s", sp.c_str());
             rc = VLM_ERR_INVALID_ARG; break;
         }
-        int fd = open(sp.c_str(), O_RDONLY);
+        int fd = open(sp.c_str(), O_RDONLY | O_NONBLOCK);
         if (fd < 0) { vlm_set_err(err, VLM_ERR_IO, VLM_DMA_DRAINED, "cannot open shard %s", sp.c_str()); rc = VLM_ERR_IO; break; }
         struct stat st;
-        if (fstat(fd, &st) != 0) { close(fd); rc = VLM_ERR_IO; break; }
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd); vlm_set_err(err, VLM_ERR_IO, VLM_DMA_DRAINED, "non-regular shard %s", sp.c_str()); rc = VLM_ERR_IO; break;
+        }
         fds[sp] = fd;
         rc = vlm_parse_safetensors_hdr(sp, fd, (uint64_t)st.st_size, entries, err);
         if (rc != VLM_OK) break;
@@ -355,15 +357,24 @@ static int vlm_load_shards_locked(VlmEngine *e, const std::vector<std::string> &
     return rc;
 }
 
+static inline int vlm_check_engine_ready(VlmEngine *e, int need_weights, VlmError *err) {
+    uint32_t dma = e->dma_quarantined ? VLM_DMA_UNPROVEN_QUARANTINE : VLM_DMA_DRAINED;
+    if (e->context_lost) { vlm_set_err(err, VLM_ERR_CONTEXT_LOST, dma, "engine context lost"); return VLM_ERR_CONTEXT_LOST; }
+    if (e->poisoned)     { vlm_set_err(err, VLM_ERR_POISONED, dma, "engine poisoned"); return VLM_ERR_POISONED; }
+    if (need_weights && !e->weights_loaded) { vlm_set_err(err, VLM_ERR_NOT_LOADED, dma, "weights not loaded"); return VLM_ERR_NOT_LOADED; }
+    return VLM_OK;
+}
+
 extern "C" int vlm_engine_load_model_dir(VlmEngine *e, const char *model_dir, VlmError *err) {
     if (!e || !model_dir) { vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "null arg"); return VLM_ERR_INVALID_ARG; }
-    if (e->context_lost) return VLM_ERR_CONTEXT_LOST;
-    if (e->poisoned) return VLM_ERR_POISONED;
+    int rdy = vlm_check_engine_ready(e, 0, err);
+    if (rdy != VLM_OK) return rdy;
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     VlmCtxGuard cg(e->cu_ctx);
-    if (!cg.ok) return VLM_ERR_CUDA;
-    for (uint32_t i = 0; i < VLM_MAX_SEQS; ++i) if (e->seq_registry[i].live) return VLM_ERR_BUSY;
+    if (!cg.ok) { e->poisoned = 1u; vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "CUDA context bind failed"); return VLM_ERR_CUDA; }
+    for (uint32_t i = 0; i < VLM_MAX_SEQS; ++i)
+        if (e->seq_registry[i].live) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "active sequences exist"); return VLM_ERR_BUSY; }
 
     e->model_gen += 1ULL;
     e->vis_manifest.vis_epoch = 0ULL;
@@ -397,13 +408,14 @@ extern "C" int vlm_engine_load_safetensors(VlmEngine *e, const VlmWeightManifest
         vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid VlmWeightManifest");
         return VLM_ERR_INVALID_ARG;
     }
-    if (e->context_lost) return VLM_ERR_CONTEXT_LOST;
-    if (e->poisoned) return VLM_ERR_POISONED;
+    int rdy = vlm_check_engine_ready(e, 0, err);
+    if (rdy != VLM_OK) return rdy;
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     VlmCtxGuard cg(e->cu_ctx);
-    if (!cg.ok) return VLM_ERR_CUDA;
-    for (uint32_t i = 0; i < VLM_MAX_SEQS; ++i) if (e->seq_registry[i].live) return VLM_ERR_BUSY;
+    if (!cg.ok) { e->poisoned = 1u; vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "CUDA context bind failed"); return VLM_ERR_CUDA; }
+    for (uint32_t i = 0; i < VLM_MAX_SEQS; ++i)
+        if (e->seq_registry[i].live) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "active sequences exist"); return VLM_ERR_BUSY; }
 
     std::vector<std::string> shard_paths;
     shard_paths.reserve(manifest->num_shards);
@@ -449,10 +461,10 @@ extern "C" int vlm_seq_alloc(VlmEngine *e, uint32_t max_slots, uint64_t rng_seed
         vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid vlm_seq_alloc args");
         return VLM_ERR_INVALID_ARG;
     }
-    if (e->context_lost) return VLM_ERR_CONTEXT_LOST;
-    if (e->poisoned) return VLM_ERR_POISONED;
+    int rdy = vlm_check_engine_ready(e, 0, err);
+    if (rdy != VLM_OK) return rdy;
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     if (max_slots > e->cfg.max_rope_pos) {
         vlm_set_err(err, VLM_ERR_BOUNDS, VLM_DMA_DRAINED, "max_slots exceeds max_rope_pos");
         return VLM_ERR_BOUNDS;
@@ -477,9 +489,9 @@ extern "C" int vlm_seq_alloc(VlmEngine *e, uint32_t max_slots, uint64_t rng_seed
 }
 
 extern "C" int vlm_seq_free(VlmEngine *e, const VlmSeqHandle *handle, VlmError *err) {
-    if (!e || !handle) return VLM_ERR_INVALID_ARG;
+    if (!e || !handle) { vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "null arg"); return VLM_ERR_INVALID_ARG; }
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     VlmSeqSlot *s = vlm_lookup_seq(e, handle, 1);
     if (!s) { vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid/foreign seq handle"); return VLM_ERR_INVALID_ARG; }
     for (uint32_t i = 0; i < s->num_pages; ++i) e->free_page_stack[e->free_pages++] = s->page_ids[i];
@@ -519,39 +531,45 @@ extern "C" int vlm_engine_required_encode_bytes(const VlmEngine *e, uint32_t num
 
 extern "C" int vlm_engine_encode_images(VlmEngine *e, const VlmEncodeRequest *req,
                                         VlmVisManifest *out_manifest, VlmError *err) {
-    if (!e || !req || !req->media || !req->num_media || req->num_media > e->cfg.max_media_items) return VLM_ERR_INVALID_ARG;
-    if (e->context_lost) return VLM_ERR_CONTEXT_LOST;
-    if (e->poisoned) return VLM_ERR_POISONED;
-    if (!e->weights_loaded) return VLM_ERR_NOT_LOADED;
+    if (!e || !req || !req->media || !req->num_media || req->num_media > e->cfg.max_media_items) {
+        vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid encode_images argument");
+        return VLM_ERR_INVALID_ARG;
+    }
+    int rdy = vlm_check_engine_ready(e, 1, err);
+    if (rdy != VLM_OK) return rdy;
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     VlmCtxGuard cg(e->cu_ctx);
-    if (!cg.ok) return VLM_ERR_CUDA;
+    if (!cg.ok) { e->poisoned = 1u; vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "CUDA context bind failed"); return VLM_ERR_CUDA; }
     return (e->cfg.family == VLM_FAMILY_QWEN25_VL)
          ? vlm_run_encode_qwen(e, req, out_manifest, err)
          : vlm_run_encode_siglip(e, req, out_manifest, err);
 }
 
 extern "C" int vlm_engine_prefill(VlmEngine *e, const VlmPrefillRequest *req, VlmError *err) {
-    if (!e || !req || e->cfg.family != VLM_FAMILY_QWEN25_VL) return VLM_ERR_INVALID_ARG;
-    if (e->context_lost) return VLM_ERR_CONTEXT_LOST;
-    if (e->poisoned) return VLM_ERR_POISONED;
-    if (!e->weights_loaded) return VLM_ERR_NOT_LOADED;
+    if (!e || !req || e->cfg.family != VLM_FAMILY_QWEN25_VL) {
+        vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid prefill argument");
+        return VLM_ERR_INVALID_ARG;
+    }
+    int rdy = vlm_check_engine_ready(e, 1, err);
+    if (rdy != VLM_OK) return rdy;
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     VlmCtxGuard cg(e->cu_ctx);
-    if (!cg.ok) return VLM_ERR_CUDA;
+    if (!cg.ok) { e->poisoned = 1u; vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "CUDA context bind failed"); return VLM_ERR_CUDA; }
     return vlm_run_prefill(e, req, err);
 }
 
 extern "C" int vlm_engine_decode(VlmEngine *e, const VlmDecodeRequest *req, VlmError *err) {
-    if (!e || !req || e->cfg.family != VLM_FAMILY_QWEN25_VL) return VLM_ERR_INVALID_ARG;
-    if (e->context_lost) return VLM_ERR_CONTEXT_LOST;
-    if (e->poisoned) return VLM_ERR_POISONED;
-    if (!e->weights_loaded) return VLM_ERR_NOT_LOADED;
+    if (!e || !req || e->cfg.family != VLM_FAMILY_QWEN25_VL) {
+        vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid decode argument");
+        return VLM_ERR_INVALID_ARG;
+    }
+    int rdy = vlm_check_engine_ready(e, 1, err);
+    if (rdy != VLM_OK) return rdy;
     VlmInFlightGuard fg(&e->in_flight);
-    if (!fg.acquired) return VLM_ERR_BUSY;
+    if (!fg.acquired) { vlm_set_err(err, VLM_ERR_BUSY, VLM_DMA_DRAINED, "engine busy"); return VLM_ERR_BUSY; }
     VlmCtxGuard cg(e->cu_ctx);
-    if (!cg.ok) return VLM_ERR_CUDA;
+    if (!cg.ok) { e->poisoned = 1u; vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "CUDA context bind failed"); return VLM_ERR_CUDA; }
     return vlm_run_decode(e, req, err);
 }
