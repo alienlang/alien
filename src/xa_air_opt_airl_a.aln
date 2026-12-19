@@ -578,7 +578,8 @@
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
                  (if (eq nfit fit61-m) ext1 (list nfit alloc-m fstore1)) tmp-id acc-keep nchg-keep)))
             ((not (fx= c0 108))
-             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))
+             (let ((ext2 (if (and (fx= c0 118) (xa-air-v-mm-fit61-p opstr args)) (list (put fit61-m d0 t) alloc-m fstore1) ext1)))
+               (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext2 tmp-id acc-keep nchg-keep)))
             (t
              (let* ((dty0 (cadr (car dsts)))
                     (dty (if (stringp dty0) dty0 (str dty0)))

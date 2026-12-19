@@ -2650,8 +2650,10 @@
 ;; Extra `u8-vec` multi-byte word setter/getter symbols admitted on stack-scratch `u8-vec` allocations.
 (def- xa-be-leaf-rw-r5a-u8-set-p (rs)
   (xa-set-has rs " rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 "))
+;; Multi-byte `u8-vec` getter symbols admitted on stack-scratch `u8-vec` allocations.
 (def- xa-be-leaf-rw-r5a-u8-get-p (rs)
-  (or (equal rs "rt_b_u8_vec_u16_at") (equal rs "rt_b_u8_vec_u32_at") (equal rs "rt_b_u8_vec_u56_at")))
+  (or (equal rs "rt_b_u8_vec_u16_at") (equal rs "rt_b_u8_vec_u32_at") (equal rs "rt_b_u8_vec_u56_at")
+      (equal rs "rt_b_u8_vec_msb16_mask") (equal rs "rt_b_u8_vec_eq16_mask")))
 ;; Byte width of an element or multi-byte `u8-vec` load/store type `ty` against `spec`, or `0` when disallowed.
 (def xa-be-leaf-rw-r5a-mem-w (spec ty)
   (cond

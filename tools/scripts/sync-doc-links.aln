@@ -1633,6 +1633,8 @@
        "f64=" "rt_b_f64_eq" "f64sqrt" "rt_b_f64_sqrt" "f64-floor" "rt_b_f64_floor"
        "f64-ceil" "rt_b_f64_ceil" "f64-trunc" "rt_b_f64_trunc" "f64->int" "rt_b_f64_to_int"
        "f64->str" "rt_b_f64_to_str" "f64->bits" "rt_b_f64_to_bits" "bits->f64" "rt_b_bits_to_f64"
+       "f64->f32-bits" "rt_b_f64_to_f32_bits" "f32-bits->f64" "rt_b_f32_bits_to_f64"
+       "u8-vec-msb16-mask" "rt_b_u8_vec_msb16_mask" "u8-vec-eq16-mask" "rt_b_u8_vec_eq16_mask"
        "i64-popcnt" "rt_b_i64_popcnt" "i64-ctz" "rt_b_i64_ctz" "i64-clz" "rt_b_i64_clz"
        "xa-write-elf-raw" "rt_b_write_elf_raw"))
 

@@ -298,7 +298,7 @@
     (t
      (let* ((g (get (xae-genv-bindings genv) h))
             (u (cond
-                 ((null g) -1)
+                 ((null g) (xae-caps-lazy-bi-ub h genv))
                  ((and (or (equal s "funcall") (equal s "apply")) (pairp (cdr e)))
                   (xae-caps-callee-ub (cadr e) locals clenv genv))
                  (t (xae-caps-val-ub-flat g)))))
@@ -306,6 +306,13 @@
          -1
          (xae-caps-scan (xae-caps-push-forms (if (or (equal s "funcall") (equal s "apply")) (cddr e) (cdr e)) locals rem)
                         clenv genv (fx+ n 1) (fxor acc u)))))))
+
+;; Capability upper bound of a lazily-resolved builtin symbol `h` absent from `genv`, or -1 when unknown.
+(def- xae-caps-lazy-bi-ub (h genv) -> i64
+  (cond
+    ((xae-lazy-pure-bi-p h) 0)
+    ((and (not (xae-genv-pure-p genv)) (xae-lazy-impure-bi-p h)) (xae-caps-bi-ub (str h)))
+    (t -1)))
 
 ;; Upper bound of a global function value without scanning further lambdas.
 (def xae-caps-val-ub-flat (g) -> i64
@@ -317,7 +324,8 @@
 ;; Upper bound of the callee operand of `funcall` / `apply` in a lambda scan: a global function name, else unknown.
 (def xae-caps-callee-ub (f locals clenv genv) -> i64
   (if (and (symbolp f) (not (null f)) (not (xae-caps-local-p f locals clenv)))
-    (let ((g (get (xae-genv-bindings genv) f))) (if (null g) -1 (xae-caps-val-ub-flat g)))
+    (let ((g (get (xae-genv-bindings genv) f)))
+      (if (null g) (xae-caps-lazy-bi-ub f genv) (xae-caps-val-ub-flat g)))
     -1))
 
 ;; Pushes the elements of every `cond` clause.

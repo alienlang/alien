@@ -2250,7 +2250,7 @@
     ((or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/")
          (equal hn "f64<") (equal hn "f64>") (equal hn "f64="))
      2)
-    ((or (equal hn "f64sqrt") (equal hn "f64-floor") (equal hn "f64-ceil") (equal hn "f64-trunc") (equal hn "f64->str") (equal hn "f64->int") (equal hn "int") (equal hn "f64->bits")) 1)
+    ((or (equal hn "f64sqrt") (equal hn "f64-floor") (equal hn "f64-ceil") (equal hn "f64-trunc") (equal hn "f64->str") (equal hn "f64->int") (equal hn "int") (equal hn "f64->bits") (equal hn "f64->f32-bits")) 1)
     (t 0)))
 
 ;; True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
