@@ -359,48 +359,26 @@
 ;; Provide PAL mappings, page advice, protection, and JIT memory primitives.
 (def- xa-air-rt-pal-core-memory ()
   '(
-    (routine "rt_pal_mmap_anon" ((sz i64))
-      i64
-      (impl
-        (apple
-          ($x9 (m (call-ext-raw "mmap" 0 0 sz 3 4098 -1 0)) (if (== m -1) (tailcall "rt_pal_neg_errno")) (ret m)))
-        (portable (let ((m i64 (sys mmap 0 sz 3 34 -1 0))) (ret m)))))
-    (routine "rt_pal_mmap_anon_raw" ((sz i64))
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (impl
-        (apple ($x9 (m (call-ext-raw "mmap" 0 0 sz 3 4098 -1 0)) ($x16 (== m -1) "rt_pal_neg_errno_raw") (ret m)))
-        (portable (let ((m i64 (sys mmap 0 sz 3 34 -1 0))) (ret m)))))
-    (routine "rt_pal_munmap" (($x7 addr sz))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "munmap" 0 addr sz))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys munmap addr sz)))))
-    (routine "rt_pal_munmap_raw" (($x7 addr sz))
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "munmap" 0 addr sz))))
-            ($x16 (< rc 0) "rt_pal_neg_errno_raw")
-            (ret 0)))
-        (portable (ret (sys munmap addr sz)))))
-    (routine "rt_pal_mprotect" (($x7 addr sz prot))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "mprotect" 0 addr sz prot))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys mprotect addr sz prot)))))
+    (parse-s "rt_pal_mmap_anon" ((sz i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_mmap_anon\" ((sz i64)) i64 (impl (apple ($x9 (m (call-ext-raw \"mmap\" 0 0 sz 3 4098
+        -1 0)) (if (== m -1) (tailcall \"rt_pal_neg_errno\")) (ret m))) (portable (let ((m i64 (sys mmap 0
+        sz 3 34 -1 0))) (ret m)))))")
+    (parse-s "rt_pal_mmap_anon_raw" ((sz i64)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_mmap_anon_raw\" ((sz i64)) -> (i64) (attrs noguard no-tc) (impl (apple ($x9 (m
+        (call-ext-raw \"mmap\" 0 0 sz 3 4098 -1 0)) ($x16 (== m -1) \"rt_pal_neg_errno_raw\") (ret m)))
+        (portable (let ((m i64 (sys mmap 0 sz 3 34 -1 0))) (ret m)))))")
+    (parse-s "rt_pal_munmap" (($x7 addr sz)) (i64) (attrs noguard)
+      "(routine \"rt_pal_munmap\" (($x7 addr sz)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"munmap\" 0 addr sz)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys munmap addr sz)))))")
+    (parse-s "rt_pal_munmap_raw" (($x7 addr sz)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_munmap_raw\" (($x7 addr sz)) -> (i64) (attrs noguard no-tc) (impl (apple ($x9 (rc
+        (sext i64 (trunc i32 (call-ext-raw \"munmap\" 0 addr sz)))) ($x16 (< rc 0) \"rt_pal_neg_errno_raw\")
+        (ret 0))) (portable (ret (sys munmap addr sz)))))")
+    (parse-s "rt_pal_mprotect" (($x7 addr sz prot)) (i64) (attrs noguard)
+      "(routine \"rt_pal_mprotect\" (($x7 addr sz prot)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"mprotect\" 0 addr sz prot)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys mprotect addr sz prot)))))")
     (routine "rt_pal_madvise" (($x7 addr sz advice))
       i64
       (impl (apple (ret 0)) (windows (ret 0)) (portable (ret (sys madvise addr sz advice)))))
@@ -412,41 +390,22 @@
       (impl
         (apple ($x9 (m (call-ext-raw "mmap" 0 0 sz 1 2 fd 0)) (if (== m -1) (tailcall "rt_pal_neg_errno")) (ret m)))
         (portable (ret (sys mmap 0 sz 1 2 fd 0)))))
-    (routine "rt_pal_jit_wx" ((write_p i64))
-      ->
-      ()
-      (attrs noguard)
-      (impl
-        (darwin ($x9 (prot_on ($x12 write_p 0 1)) (call-ext-raw-void "pthread_jit_write_protect_np" 0 prot_on)))
-        (ios (ret))
-        (ios-sim (ret))
-        (portable (ret))))
-    (routine "rt_pal_jit_alloc" ((sz i64))
-      i64
-      (impl
-        (darwin
-          ($x9 (m (call-ext-raw "mmap" 0 0 sz 7 6146 -1 0)) (if (== m -1) (tailcall "rt_pal_neg_errno")) (ret m)))
-        (ios (ret -38))
-        (ios-sim (ret -38))
-        (portable (ret (sys mmap 0 sz 7 34 -1 0)))))
-    (routine "rt_pal_jit_write_protect" ((write_p i64))
-      ->
-      ()
-      (attrs noguard)
-      (impl
-        (darwin ($x9 (prot_on ($x12 write_p 0 1)) (call-ext-raw-void "pthread_jit_write_protect_np" 0 prot_on)))
-        (ios (ret))
-        (ios-sim (ret))
-        (portable (ret))))
-    (routine "rt_pal_jit_icache_invalidate" (($x7 addr sz))
-      ->
-      ()
-      (attrs noguard)
-      (impl
-        (darwin (call-ext-raw-void "sys_icache_invalidate" 0 addr sz))
-        (ios (ret))
-        (ios-sim (ret))
-        (portable (ret))))))
+    (parse-s "rt_pal_jit_wx" ((write_p i64)) () (attrs noguard)
+      "(routine \"rt_pal_jit_wx\" ((write_p i64)) -> () (attrs noguard) (impl (darwin ($x9 (prot_on ($x12
+        write_p 0 1)) (call-ext-raw-void \"pthread_jit_write_protect_np\" 0 prot_on))) (ios (ret)) (ios-sim
+        (ret)) (portable (ret))))")
+    (parse-s "rt_pal_jit_alloc" ((sz i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_jit_alloc\" ((sz i64)) i64 (impl (darwin ($x9 (m (call-ext-raw \"mmap\" 0 0 sz 7
+        6146 -1 0)) (if (== m -1) (tailcall \"rt_pal_neg_errno\")) (ret m))) (ios (ret -38)) (ios-sim (ret
+        -38)) (portable (ret (sys mmap 0 sz 7 34 -1 0)))))")
+    (parse-s "rt_pal_jit_write_protect" ((write_p i64)) () (attrs noguard)
+      "(routine \"rt_pal_jit_write_protect\" ((write_p i64)) -> () (attrs noguard) (impl (darwin ($x9
+        (prot_on ($x12 write_p 0 1)) (call-ext-raw-void \"pthread_jit_write_protect_np\" 0 prot_on))) (ios
+        (ret)) (ios-sim (ret)) (portable (ret))))")
+    (parse-s "rt_pal_jit_icache_invalidate" (($x7 addr sz)) () (attrs noguard)
+      "(routine \"rt_pal_jit_icache_invalidate\" (($x7 addr sz)) -> () (attrs noguard) (impl (darwin
+        (call-ext-raw-void \"sys_icache_invalidate\" 0 addr sz)) (ios (ret)) (ios-sim (ret)) (portable
+        (ret))))")))
 
 ;; Return PAL flag translation, 4-class error normalization, and memory management routines.
 ;; Raw compact PAL core memory, errno, and open-flag routines.
@@ -461,88 +420,46 @@
 ;; Provide basic thread creation, handle lookup, and joins.
 (def- xa-air-rt-pal-sync-net-threads ()
   '(
-    (routine "rt_pal_thread_spawn" (($x7 fn_ptr arg out_tid))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "pthread_create" 0 out_tid 0 fn_ptr arg))))
-            ($x14 (!= rc 0) (- 0 (call "rt_pal_map_os_errno" rc)))
-            (ret 0)))
-        (portable ($x9 (rc (call "rt_clone_thread" fn_ptr arg out_tid 0)) (if (< rc 0) (ret rc)) (ret 0)))))
-    (routine "rt_pal_spawn_thread" (($x7 entry arg sbase ssz tc counted))
-      i64
-      (impl
-        (static (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))
-        (linux
-          (let*
-            ((desc i64 (+ sbase (- ssz 64))) (dp ptr (i64->ptr desc))
-              ($x2 attr_i (ptr->i64 (alloca 128)) hout_i (ptr->i64 (alloca 16))))
-            ($x3 dp 0 entry 8 arg 16 tc 24 (tc-load ffi-host-gs))
-            (store i64 (i64->ptr hout_i) 0 0)
-            ($x9
-              (arc (sext i64 (trunc i32 (call-ext-raw "pthread_attr_init" 0 attr_i))))
-              ($x12 arc (ret (- 0 (call "rt_pal_map_os_errno" arc)))))
-            ($x9
-              (src (sext i64 (trunc i32 (call-ext-raw "pthread_attr_setstack" 0 attr_i (+ sbase 4096) (- ssz 4160)))))
-              ($x11 (!= src 0)
-                (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
-                (ret (- 0 (call "rt_pal_map_os_errno" src)))))
-            ($x12 counted (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 1))
-            ($x9
-              (crc
-                (sext i64
-                  (trunc i32 (call-ext-raw "pthread_create" 0 hout_i attr_i (sym-addr "rt_thr_pthread_start") desc))))
-              (call-ext-raw-void "pthread_attr_destroy" 0 attr_i)
-              ($x12 crc
-                (progn
-                  ($x12 counted (xadd i64 (i64->ptr (sym-addr "rt_lib_thr_live")) 0 -1))
-                  (ret (- 0 (call "rt_pal_map_os_errno" crc)))))
-              (ret ($x6 hout_i 0)))))
-        (android
-          ($x8
-            (hout_i (ptr->i64 (alloca 16))
-              lib_p
-              (if (and (!= counted 0) (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)) 1 0)
-              rc
-              0)
-            (store i64 (i64->ptr hout_i) 0 0)
-            (set! rc (call "rt_pal_thread_spawn_tc_opts" entry arg tc hout_i lib_p lib_p))
-            (if (< rc 0) (ret rc))
-            (ret ($x6 hout_i 0))))
-        (portable (tailcall "rt_clone_thread" entry arg (+ sbase (- ssz 16)) tc))))
-    (routine "rt_pal_thread_handle" ()
-      i64
-      (impl (static (ret (sys gettid)))
-        (linux (ret (call-ext-raw "pthread_self" 0)))
-        (apple
-          ($x14
-            (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
-            (or (call-ext-raw "pthread_self" 0) (shl 1 63)))
-          (ret 0))
-        (android
-          ($x14
-            (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
-            (or (call-ext-raw "pthread_self" 0) (shl 1 63)))
-          (ret 0))
-        (portable (ret (sys gettid)))))
+    (parse-s "rt_pal_thread_spawn" (($x7 fn_ptr arg out_tid)) (i64) (attrs noguard)
+      "(routine \"rt_pal_thread_spawn\" (($x7 fn_ptr arg out_tid)) i64 (impl (apple ($x9 (rc (sext i64
+        (trunc i32 (call-ext-raw \"pthread_create\" 0 out_tid 0 fn_ptr arg)))) ($x14 (!= rc 0) (- 0 (call
+        \"rt_pal_map_os_errno\" rc))) (ret 0))) (portable ($x9 (rc (call \"rt_clone_thread\" fn_ptr arg
+        out_tid 0)) (if (< rc 0) (ret rc)) (ret 0)))))")
+    (parse-s "rt_pal_spawn_thread" (($x7 entry arg sbase ssz tc counted)) (i64) (attrs noguard)
+      "(routine \"rt_pal_spawn_thread\" (($x7 entry arg sbase ssz tc counted)) i64 (impl (static (tailcall
+        \"rt_clone_thread\" entry arg (+ sbase (- ssz 16)) tc)) (linux (let* ((desc i64 (+ sbase (- ssz
+        64))) (dp ptr (i64->ptr desc)) ($x2 attr_i (ptr->i64 (alloca 128)) hout_i (ptr->i64 (alloca 16))))
+        ($x3 dp 0 entry 8 arg 16 tc 24 (tc-load ffi-host-gs)) (store i64 (i64->ptr hout_i) 0 0) ($x9 (arc
+        (sext i64 (trunc i32 (call-ext-raw \"pthread_attr_init\" 0 attr_i)))) ($x12 arc (ret (- 0 (call
+        \"rt_pal_map_os_errno\" arc))))) ($x9 (src (sext i64 (trunc i32 (call-ext-raw
+        \"pthread_attr_setstack\" 0 attr_i (+ sbase 4096) (- ssz 4160))))) ($x11 (!= src 0)
+        (call-ext-raw-void \"pthread_attr_destroy\" 0 attr_i) (ret (- 0 (call \"rt_pal_map_os_errno\" src)))))
+        ($x12 counted (xadd i64 (i64->ptr (sym-addr \"rt_lib_thr_live\")) 0 1)) ($x9 (crc (sext i64 (trunc
+        i32 (call-ext-raw \"pthread_create\" 0 hout_i attr_i (sym-addr \"rt_thr_pthread_start\") desc))))
+        (call-ext-raw-void \"pthread_attr_destroy\" 0 attr_i) ($x12 crc (progn ($x12 counted (xadd i64
+        (i64->ptr (sym-addr \"rt_lib_thr_live\")) 0 -1)) (ret (- 0 (call \"rt_pal_map_os_errno\" crc))))) (ret
+        ($x6 hout_i 0))))) (android ($x8 (hout_i (ptr->i64 (alloca 16)) lib_p (if (and (!= counted 0) (!=
+        (load-acq i64 (i64->ptr (sym-addr \"rt_lib_init_state\")) 0) 0)) 1 0) rc 0) (store i64 (i64->ptr
+        hout_i) 0 0) (set! rc (call \"rt_pal_thread_spawn_tc_opts\" entry arg tc hout_i lib_p lib_p)) (if (<
+        rc 0) (ret rc)) (ret ($x6 hout_i 0)))) (portable (tailcall \"rt_clone_thread\" entry arg (+ sbase (-
+        ssz 16)) tc))))")
+    (parse-s "rt_pal_thread_handle" () (i64) (attrs noguard)
+      "(routine \"rt_pal_thread_handle\" () i64 (impl (static (ret (sys gettid))) (linux (ret (call-ext-raw
+        \"pthread_self\" 0))) (apple ($x14 (!= (load-acq i64 (i64->ptr (sym-addr \"rt_lib_init_state\")) 0) 0)
+        (or (call-ext-raw \"pthread_self\" 0) (shl 1 63))) (ret 0)) (android ($x14 (!= (load-acq i64
+        (i64->ptr (sym-addr \"rt_lib_init_state\")) 0) 0) (or (call-ext-raw \"pthread_self\" 0) (shl 1 63)))
+        (ret 0)) (portable (ret (sys gettid)))))")
     (routine "rt_pal_thread_tryjoin" ((h i64))
       i64
       (impl (static (ret 0))
         (linux ($x13 (sext i64 (trunc i32 (call-ext-raw "pthread_tryjoin_np" 0 h 0))) (ret 1)) (ret 0))
         (portable (ret 0))))
-    (routine "rt_pal_thread_join" ((h i64))
-      ->
-      ()
-      (attrs noguard no-tc)
-      (impl (static (ret))
-        (linux (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0)) (ret))
-        (android
-          ($x11 (< h 0) (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0) (ret))
-          (if (!= h 0) (call-ext-raw-void "pthread_join" 0 h 0))
-          (ret))
-        (apple (if (< h 0) (call-ext-raw-void "pthread_join" 0 (and h 9223372036854775807) 0)) (ret))
-        (portable (ret))))))
+    (parse-s "rt_pal_thread_join" ((h i64)) () (attrs noguard no-tc)
+      "(routine \"rt_pal_thread_join\" ((h i64)) -> () (attrs noguard no-tc) (impl (static (ret)) (linux
+        (if (!= h 0) (call-ext-raw-void \"pthread_join\" 0 h 0)) (ret)) (android ($x11 (< h 0)
+        (call-ext-raw-void \"pthread_join\" 0 (and h 9223372036854775807) 0) (ret)) (if (!= h 0)
+        (call-ext-raw-void \"pthread_join\" 0 h 0)) (ret)) (apple (if (< h 0) (call-ext-raw-void
+        \"pthread_join\" 0 (and h 9223372036854775807) 0)) (ret)) (portable (ret))))")))
 
 ;; Provide pthread trampoline setup, teardown, and the fail-closed fallback.
 (def- xa-air-rt-pal-sync-net-trampoline ()
@@ -723,28 +640,16 @@
 ;; Expose thread identity, stack bounds, and scheduler yield.
 (def- xa-air-rt-pal-sync-net-stack-and-yield ()
   '(
-    (routine "rt_pal_tid" ()
-      i64
-      (impl
-        (apple
-          ($x8
-            (tid_i (ptr->i64 (alloca 8)) _rc (sext i64 (trunc i32 (call-ext-raw "pthread_threadid_np" 0 0 tid_i))))
-            (ret ($x6 tid_i 0))))
-        (portable (ret (sys gettid)))))
-    (routine "rt_pal_stack_limit" ()
-      i64
-      (impl
-        (apple
-          ($x8
-            (self (call-ext-raw "pthread_self" 0)
-              top
-              (call-ext-raw "pthread_get_stackaddr_np" 0 self)
-              sz
-              (call-ext-raw "pthread_get_stacksize_np" 0 self))
-            ($x14 (and (u> top sz) (u>= sz 131072)) (+ (- top sz) 65536))
-            ($x14 (and (u> top sz) (u>= sz 16384)) (+ (- top sz) (shr sz 1)))
-            (ret (- (fp-get) 524288))))
-        (portable ($x9 (lim ($x6 (sym-addr "rt_main_stk_limit") 0)) ($x12 lim (ret lim)) (ret (- (fp-get) 6291456))))))
+    (parse-s "rt_pal_tid" () (i64) (attrs noguard)
+      "(routine \"rt_pal_tid\" () i64 (impl (apple ($x8 (tid_i (ptr->i64 (alloca 8)) _rc (sext i64 (trunc
+        i32 (call-ext-raw \"pthread_threadid_np\" 0 0 tid_i)))) (ret ($x6 tid_i 0)))) (portable (ret (sys
+        gettid)))))")
+    (parse-s "rt_pal_stack_limit" () (i64) (attrs noguard)
+      "(routine \"rt_pal_stack_limit\" () i64 (impl (apple ($x8 (self (call-ext-raw \"pthread_self\" 0) top
+        (call-ext-raw \"pthread_get_stackaddr_np\" 0 self) sz (call-ext-raw \"pthread_get_stacksize_np\" 0
+        self)) ($x14 (and (u> top sz) (u>= sz 131072)) (+ (- top sz) 65536)) ($x14 (and (u> top sz) (u>=
+        sz 16384)) (+ (- top sz) (shr sz 1))) (ret (- (fp-get) 524288)))) (portable ($x9 (lim ($x6
+        (sym-addr \"rt_main_stk_limit\") 0)) ($x12 lim (ret lim)) (ret (- (fp-get) 6291456))))))")
     (parse-s "rt_pal_stack_limit_raw" nil (i64) (attrs noguard no-tc)
       "(routine \"rt_pal_stack_limit_raw\" nil -> (i64) (attrs noguard no-tc) (impl
       (static ($x9 (lim ($x6 (sym-addr \"rt_main_stk_limit\") 0)) ($x12 lim (ret lim)) (ret (- (fp-get) 524288))))
@@ -776,267 +681,127 @@
 ;; Provide futex setup, teardown, wait, and wake across native ABIs.
 (def- xa-air-rt-pal-sync-net-futex ()
   '(
-    (routine "rt_pal_futex_table_init" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (impl
-        (apple
-          ($x9
-            (base (sym-addr "rt_pal_futex_table") i 0)
-            (while (< i 64)
-              ($x8
-                (b (+ base (shl i 7)) rc1 (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_init" 0 b 0))))
-                ($x12 rc1
-                  (progn
-                    ($x9 (j (- i 1))
-                      (while (>= j 0)
-                        ($x9 (bj (+ base (shl j 7)))
-                        (call-ext-raw-void "pthread_cond_destroy" 0 (+ bj 64))
-                        (call-ext-raw-void "pthread_mutex_destroy" 0 bj)
-                        (store i64 (i64->ptr (+ bj 112)) 0 0))
-                        (set! j (- j 1))))
-                    (ret (- 0 (call "rt_pal_map_os_errno" rc1)))))
-                ($x9
-                  (rc2 (sext i64 (trunc i32 (call-ext-raw "pthread_cond_init" 0 (+ b 64) 0))))
-                  ($x12 rc2
-                    (progn
-                      (call-ext-raw-void "pthread_mutex_destroy" 0 b)
-                      ($x9 (j (- i 1))
-                        (while (>= j 0)
-                        ($x9 (bj (+ base (shl j 7)))
-                        (call-ext-raw-void "pthread_cond_destroy" 0 (+ bj 64))
-                        (call-ext-raw-void "pthread_mutex_destroy" 0 bj)
-                        (store i64 (i64->ptr (+ bj 112)) 0 0))
-                        (set! j (- j 1))))
-                      (ret (- 0 (call "rt_pal_map_os_errno" rc2))))))
-                (store i64 (i64->ptr (+ b 112)) 0 1))
-              (set! i (+ i 1)))
-            (ret 0)))
-        (portable (ret 0))))
-    (routine "rt_pal_futex_table_destroy" ()
-      ->
-      ()
-      (attrs noguard no-tc)
-      (impl
-        (apple
-          ($x9
-            (base (sym-addr "rt_pal_futex_table") i 0)
-            (while (< i 64)
-              ($x9 (b (+ base (shl i 7)))
-                ($x12 ($x6 (+ b 112) 0)
-                  (progn
-                    (call-ext-raw-void "pthread_cond_destroy" 0 (+ b 64))
-                    (call-ext-raw-void "pthread_mutex_destroy" 0 b)
-                    (store i64 (i64->ptr (+ b 112)) 0 0))))
-              (set! i (+ i 1)))))
-        (portable (ret))))
-    (routine "rt_pal_futex_wait" (($x7 addr expected timeout_ns))
-      i64
-      (impl
-        (apple
-          ($x8
-            (idx (and (shr addr 3) 63)
-              b
-              (+ (sym-addr "rt_pal_futex_table") (shl idx 7))
-              rc_lk
-              (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_lock" 0 b))))
-            ($x12 rc_lk (ret (- 0 (call "rt_pal_map_os_errno" rc_lk))))
-            ($x9
-              (cur (sext i64 (load-acq i32 (i64->ptr addr) 0)) exp32 (sext i64 (trunc i32 expected)))
-              ($x11 (!= cur exp32) (call-ext-raw-void "pthread_mutex_unlock" 0 b) (ret -11)))
-            ($x11 (< timeout_ns -1) (call-ext-raw-void "pthread_mutex_unlock" 0 b) (ret -22))
-            ($x9 (rc_w 0)
-              (if (== timeout_ns -1)
-                (set! rc_w (sext i64 (trunc i32 (call-ext-raw "pthread_cond_wait" 0 (+ b 64) b))))
-                (let*
-                  ((ts_i i64 (ptr->i64 (alloca 16))) (ts ptr (i64->ptr ts_i)))
-                  ($x3 ts 0 (sdiv timeout_ns 1000000000) 8 (srem timeout_ns 1000000000))
-                  (set! rc_w
-                    (sext i64 (trunc i32 (call-ext-raw "pthread_cond_timedwait_relative_np" 0 (+ b 64) b ts_i))))))
-              (call-ext-raw-void "pthread_mutex_unlock" 0 b)
-              ($x13 rc_w (ret 0))
-              (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
-        (portable (if (< timeout_ns -1) (ret -22))
-          (if (== timeout_ns -1)
-            (ret (sys futex addr 128 expected 0 0 0))
-            (let* ((ts ptr (alloca 16)))
-              ($x3 ts 0 (sdiv timeout_ns 1000000000) 8 (srem timeout_ns 1000000000))
-              (ret (sys futex addr 128 expected (ptr->i64 ts) 0 0)))))))
-    (routine "rt_pal_futex_wake" (($x7 addr count))
-      i64
-      (impl
-        (apple
-          ($x8
-            (idx (and (shr addr 3) 63)
-              b
-              (+ (sym-addr "rt_pal_futex_table") (shl idx 7))
-              rc_lk
-              (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_lock" 0 b))))
-            ($x12 rc_lk (ret (- 0 (call "rt_pal_map_os_errno" rc_lk))))
-            ($x9
-              (rc_w (sext i64 (trunc i32 (call-ext-raw "pthread_cond_broadcast" 0 (+ b 64)))))
-              (call-ext-raw-void "pthread_mutex_unlock" 0 b)
-              ($x13 rc_w (ret 0))
-              (ret (- 0 (call "rt_pal_map_os_errno" rc_w))))))
-        (portable (ret (sys futex addr 129 count 0 0 0)))))))
+    (parse-s "rt_pal_futex_table_init" () (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_futex_table_init\" () -> (i64) (attrs noguard no-tc) (impl (apple ($x9 (base
+        (sym-addr \"rt_pal_futex_table\") i 0) (while (< i 64) ($x8 (b (+ base (shl i 7)) rc1 (sext i64
+        (trunc i32 (call-ext-raw \"pthread_mutex_init\" 0 b 0)))) ($x12 rc1 (progn ($x9 (j (- i 1)) (while
+        (>= j 0) ($x9 (bj (+ base (shl j 7))) (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ bj 64))
+        (call-ext-raw-void \"pthread_mutex_destroy\" 0 bj) (store i64 (i64->ptr (+ bj 112)) 0 0)) (set! j (-
+        j 1)))) (ret (- 0 (call \"rt_pal_map_os_errno\" rc1))))) ($x9 (rc2 (sext i64 (trunc i32
+        (call-ext-raw \"pthread_cond_init\" 0 (+ b 64) 0)))) ($x12 rc2 (progn (call-ext-raw-void
+        \"pthread_mutex_destroy\" 0 b) ($x9 (j (- i 1)) (while (>= j 0) ($x9 (bj (+ base (shl j 7)))
+        (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ bj 64)) (call-ext-raw-void \"pthread_mutex_destroy\"
+        0 bj) (store i64 (i64->ptr (+ bj 112)) 0 0)) (set! j (- j 1)))) (ret (- 0 (call
+        \"rt_pal_map_os_errno\" rc2)))))) (store i64 (i64->ptr (+ b 112)) 0 1)) (set! i (+ i 1))) (ret 0)))
+        (portable (ret 0))))")
+    (parse-s "rt_pal_futex_table_destroy" () () (attrs noguard no-tc)
+      "(routine \"rt_pal_futex_table_destroy\" () -> () (attrs noguard no-tc) (impl (apple ($x9 (base
+        (sym-addr \"rt_pal_futex_table\") i 0) (while (< i 64) ($x9 (b (+ base (shl i 7))) ($x12 ($x6 (+ b
+        112) 0) (progn (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ b 64)) (call-ext-raw-void
+        \"pthread_mutex_destroy\" 0 b) (store i64 (i64->ptr (+ b 112)) 0 0)))) (set! i (+ i 1))))) (portable
+        (ret))))")
+    (parse-s "rt_pal_futex_wait" (($x7 addr expected timeout_ns)) (i64) (attrs noguard)
+      "(routine \"rt_pal_futex_wait\" (($x7 addr expected timeout_ns)) i64 (impl (apple ($x8 (idx (and (shr
+        addr 3) 63) b (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (sext i64 (trunc i32
+        (call-ext-raw \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\"
+        rc_lk)))) ($x9 (cur (sext i64 (load-acq i32 (i64->ptr addr) 0)) exp32 (sext i64 (trunc i32
+        expected))) ($x11 (!= cur exp32) (call-ext-raw-void \"pthread_mutex_unlock\" 0 b) (ret -11))) ($x11
+        (< timeout_ns -1) (call-ext-raw-void \"pthread_mutex_unlock\" 0 b) (ret -22)) ($x9 (rc_w 0) (if (==
+        timeout_ns -1) (set! rc_w (sext i64 (trunc i32 (call-ext-raw \"pthread_cond_wait\" 0 (+ b 64) b))))
+        (let* ((ts_i i64 (ptr->i64 (alloca 16))) (ts ptr (i64->ptr ts_i))) ($x3 ts 0 (sdiv timeout_ns
+        1000000000) 8 (srem timeout_ns 1000000000)) (set! rc_w (sext i64 (trunc i32 (call-ext-raw
+        \"pthread_cond_timedwait_relative_np\" 0 (+ b 64) b ts_i)))))) (call-ext-raw-void
+        \"pthread_mutex_unlock\" 0 b) ($x13 rc_w (ret 0)) (ret (- 0 (call \"rt_pal_map_os_errno\" rc_w))))))
+        (portable (if (< timeout_ns -1) (ret -22)) (if (== timeout_ns -1) (ret (sys futex addr 128
+        expected 0 0 0)) (let* ((ts ptr (alloca 16))) ($x3 ts 0 (sdiv timeout_ns 1000000000) 8 (srem
+        timeout_ns 1000000000)) (ret (sys futex addr 128 expected (ptr->i64 ts) 0 0)))))))")
+    (parse-s "rt_pal_futex_wake" (($x7 addr count)) (i64) (attrs noguard)
+      "(routine \"rt_pal_futex_wake\" (($x7 addr count)) i64 (impl (apple ($x8 (idx (and (shr addr 3) 63) b
+        (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (sext i64 (trunc i32 (call-ext-raw
+        \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\" rc_lk)))) ($x9
+        (rc_w (sext i64 (trunc i32 (call-ext-raw \"pthread_cond_broadcast\" 0 (+ b 64)))))
+        (call-ext-raw-void \"pthread_mutex_unlock\" 0 b) ($x13 rc_w (ret 0)) (ret (- 0 (call
+        \"rt_pal_map_os_errno\" rc_w)))))) (portable (ret (sys futex addr 129 count 0 0 0)))))")))
 
 ;; Translate socket address buffers between the PAL and Darwin layouts.
 (def- xa-air-rt-pal-sync-net-sockaddr ()
   '(
-    (routine "rt_pal_sockaddr_to_darwin" (($x7 src slen dst))
-      i64
-      ($x14 (or (== src 0) (< slen 2) (> slen 128)) src)
-      (memcpy (i64->ptr dst) (i64->ptr src) slen)
-      ($x9
-        (b0 ($x5 (i64->ptr dst) 0) b1 ($x5 (i64->ptr dst) 1))
-        ($x13 b1
-          (if (or (== b0 1) (== b0 2))
-            (progn ($x4 (i64->ptr dst) 0 (if (and (== b0 1) (> slen 106)) 106 slen)) ($x4 (i64->ptr dst) 1 b0))
-            ($x11 (== b0 10) ($x4 (i64->ptr dst) 0 slen) ($x4 (i64->ptr dst) 1 30)))))
-      (ret dst))
-    (routine "rt_pal_sun_path_too_long" (($x7 sa slen))
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (if (or (== sa 0) (< slen 3)) (ret 0))
-      (if (!= (zext i64 (load i16 (i64->ptr sa) 0)) 1) (ret 0))
-      ($x9 (n 0 lim (- slen 2))
-        (while (< n lim) ($x13 ($x5 (i64->ptr (+ sa 2)) n) (break)) (set! n (+ n 1)))
-        (ret (if (> n 103) 1 0))))
+    (parse-s "rt_pal_sockaddr_to_darwin" (($x7 src slen dst)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sockaddr_to_darwin\" (($x7 src slen dst)) i64 ($x14 (or (== src 0) (< slen 2) (>
+        slen 128)) src) (memcpy (i64->ptr dst) (i64->ptr src) slen) ($x9 (b0 ($x5 (i64->ptr dst) 0) b1
+        ($x5 (i64->ptr dst) 1)) ($x13 b1 (if (or (== b0 1) (== b0 2)) (progn ($x4 (i64->ptr dst) 0 (if
+        (and (== b0 1) (> slen 106)) 106 slen)) ($x4 (i64->ptr dst) 1 b0)) ($x11 (== b0 10) ($x4 (i64->ptr
+        dst) 0 slen) ($x4 (i64->ptr dst) 1 30))))) (ret dst))")
+    (parse-s "rt_pal_sun_path_too_long" (($x7 sa slen)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_sun_path_too_long\" (($x7 sa slen)) -> (i64) (attrs noguard no-tc) (if (or (== sa
+        0) (< slen 3)) (ret 0)) (if (!= (zext i64 (load i16 (i64->ptr sa) 0)) 1) (ret 0)) ($x9 (n 0 lim (-
+        slen 2)) (while (< n lim) ($x13 ($x5 (i64->ptr (+ sa 2)) n) (break)) (set! n (+ n 1))) (ret (if (>
+        n 103) 1 0))))")
     (routine "rt_pal_sockaddr_len_darwin" (($x7 sa slen))
       i64
       (if (or (== sa 0) (< slen 2)) (ret slen))
       ($x14 (and (== ($x5 (i64->ptr sa) 1) 1) (> slen 106)) 106)
       (ret slen))
-    (routine "rt_pal_sockaddr_from_darwin" (($x7 addr addrlen_ptr))
-      ->
-      ()
-      (attrs noguard no-tc)
-      (if (== addr 0) (ret))
-      (if (and (!= addrlen_ptr 0) (< ($x29 (i64->ptr addrlen_ptr) 0) 2)) (ret))
-      ($x9 (fam ($x5 (i64->ptr addr) 1)) ($x15 (== fam 30) fam 10) (store i16 (i64->ptr addr) 0 (trunc i16 fam)))
-      (ret))))
+    (parse-s "rt_pal_sockaddr_from_darwin" (($x7 addr addrlen_ptr)) () (attrs noguard no-tc)
+      "(routine \"rt_pal_sockaddr_from_darwin\" (($x7 addr addrlen_ptr)) -> () (attrs noguard no-tc) (if
+        (== addr 0) (ret)) (if (and (!= addrlen_ptr 0) (< ($x29 (i64->ptr addrlen_ptr) 0) 2)) (ret)) ($x9
+        (fam ($x5 (i64->ptr addr) 1)) ($x15 (== fam 30) fam 10) (store i16 (i64->ptr addr) 0 (trunc i16
+        fam))) (ret))")))
 
 ;; Provide socket creation and connection setup on each native ABI.
 (def- xa-air-rt-pal-sync-net-connections ()
   '(
-    (routine "rt_pal_socket" (($x7 domain stype proto))
-      i64
-      (impl
-        (apple
-          (let*
-            (($x2 ddom (if (== domain 10) 30 domain) base_ty (and stype 255)) (want_nb b1 (!= (and stype 2048) 0))
-              (want_ce b1 (!= (and stype 524288) 0))
-              (fd i64 (sext i64 (trunc i32 (call-ext-raw "socket" 0 ddom base_ty proto)))))
-            (if (< fd 0) (tailcall "rt_pal_neg_errno"))
-            (let ((one_i i64 (ptr->i64 (alloca 8))))
-              (store i32 (i64->ptr one_i) 0 (trunc i32 1))
-              (call-ext-raw-void "setsockopt" 0 fd 65535 4130 one_i 4))
-            (if want_ce (call-void "rt_pal_fcntl_cloexec" fd))
-            (if want_nb (call-void "rt_pal_fcntl_nonblock" fd 1))
-            (ret fd)))
-        (portable (ret (sys socket domain stype proto)))))
-    (routine "rt_pal_bind" (($x7 fd addr addrlen))
-      i64
-      (impl
-        (apple
-          ($x12 (call "rt_pal_sun_path_too_long" addr addrlen) (ret -36))
-          ($x8
-            (sa_i (ptr->i64 (alloca 128))
-              p
-              (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i)
-              rc
-              (sext i64 (trunc i32 (call-ext-raw "bind" 0 fd p (call "rt_pal_sockaddr_len_darwin" p addrlen)))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys bind fd addr addrlen)))))
-    (routine "rt_pal_listen" (($x7 fd backlog))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "listen" 0 fd backlog))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys listen fd backlog)))))
-    (routine "rt_pal_accept" (($x7 fd addr addrlen_ptr flags))
-      i64
-      (impl
-        (apple
-          ($x9
-            (cfd (sext i64 (trunc i32 (call-ext-raw "accept" 0 fd addr addrlen_ptr))))
-            (if (< cfd 0) (tailcall "rt_pal_neg_errno"))
-            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
-            (call-void "rt_pal_fcntl_cloexec" cfd)
-            (call-void "rt_pal_fcntl_nonblock" cfd ($x12 (and flags 2048) 1 0))
-            (ret cfd)))
-        (portable (ret (sys accept4 fd addr addrlen_ptr flags)))))
-    (routine "rt_pal_connect" (($x7 fd addr addrlen))
-      i64
-      (impl
-        (apple
-          ($x12 (call "rt_pal_sun_path_too_long" addr addrlen) (ret -36))
-          ($x8
-            (sa_i (ptr->i64 (alloca 128))
-              p
-              (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i)
-              rc
-              (sext i64 (trunc i32 (call-ext-raw "connect" 0 fd p (call "rt_pal_sockaddr_len_darwin" p addrlen)))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys connect fd addr addrlen)))))))
+    (parse-s "rt_pal_socket" (($x7 domain stype proto)) (i64) (attrs noguard)
+      "(routine \"rt_pal_socket\" (($x7 domain stype proto)) i64 (impl (apple (let* (($x2 ddom (if (==
+        domain 10) 30 domain) base_ty (and stype 255)) (want_nb b1 (!= (and stype 2048) 0)) (want_ce b1
+        (!= (and stype 524288) 0)) (fd i64 (sext i64 (trunc i32 (call-ext-raw \"socket\" 0 ddom base_ty
+        proto))))) (if (< fd 0) (tailcall \"rt_pal_neg_errno\")) (let ((one_i i64 (ptr->i64 (alloca 8))))
+        (store i32 (i64->ptr one_i) 0 (trunc i32 1)) (call-ext-raw-void \"setsockopt\" 0 fd 65535 4130 one_i
+        4)) (if want_ce (call-void \"rt_pal_fcntl_cloexec\" fd)) (if want_nb (call-void
+        \"rt_pal_fcntl_nonblock\" fd 1)) (ret fd))) (portable (ret (sys socket domain stype proto)))))")
+    (parse-s "rt_pal_bind" (($x7 fd addr addrlen)) (i64) (attrs noguard)
+      "(routine \"rt_pal_bind\" (($x7 fd addr addrlen)) i64 (impl (apple ($x12 (call
+        \"rt_pal_sun_path_too_long\" addr addrlen) (ret -36)) ($x8 (sa_i (ptr->i64 (alloca 128)) p (call
+        \"rt_pal_sockaddr_to_darwin\" addr addrlen sa_i) rc (sext i64 (trunc i32 (call-ext-raw \"bind\" 0 fd p
+        (call \"rt_pal_sockaddr_len_darwin\" p addrlen))))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret
+        0))) (portable (ret (sys bind fd addr addrlen)))))")
+    (parse-s "rt_pal_listen" (($x7 fd backlog)) (i64) (attrs noguard)
+      "(routine \"rt_pal_listen\" (($x7 fd backlog)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"listen\" 0 fd backlog)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys listen fd backlog)))))")
+    (parse-s "rt_pal_accept" (($x7 fd addr addrlen_ptr flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_accept\" (($x7 fd addr addrlen_ptr flags)) i64 (impl (apple ($x9 (cfd (sext i64
+        (trunc i32 (call-ext-raw \"accept\" 0 fd addr addrlen_ptr)))) (if (< cfd 0) (tailcall
+        \"rt_pal_neg_errno\")) (call-void \"rt_pal_sockaddr_from_darwin\" addr addrlen_ptr) (call-void
+        \"rt_pal_fcntl_cloexec\" cfd) (call-void \"rt_pal_fcntl_nonblock\" cfd ($x12 (and flags 2048) 1 0))
+        (ret cfd))) (portable (ret (sys accept4 fd addr addrlen_ptr flags)))))")
+    (parse-s "rt_pal_connect" (($x7 fd addr addrlen)) (i64) (attrs noguard)
+      "(routine \"rt_pal_connect\" (($x7 fd addr addrlen)) i64 (impl (apple ($x12 (call
+        \"rt_pal_sun_path_too_long\" addr addrlen) (ret -36)) ($x8 (sa_i (ptr->i64 (alloca 128)) p (call
+        \"rt_pal_sockaddr_to_darwin\" addr addrlen sa_i) rc (sext i64 (trunc i32 (call-ext-raw \"connect\" 0
+        fd p (call \"rt_pal_sockaddr_len_darwin\" p addrlen))))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\"))
+        (ret 0))) (portable (ret (sys connect fd addr addrlen)))))")))
 
 ;; Provide socket message I/O and map Darwin socket option numbers.
 (def- xa-air-rt-pal-sync-net-messages ()
   '(
-    (routine "rt_pal_sendto" (($x7 fd buf n flags addr addrlen))
-      i64
-      (impl
-        (apple
-          ($x12 (call "rt_pal_sun_path_too_long" addr addrlen) (ret -36))
-          ($x8
-            (sa_i (ptr->i64 (alloca 128))
-              p
-              (if (!= addr 0) (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i) 0)
-              dfl0
-              (and flags -16449)
-              dfl
-              (if (!= (and flags 64) 0) (or dfl0 128) dfl0)
-              dlen
-              (if (!= p 0) (call "rt_pal_sockaddr_len_darwin" p addrlen) 0)
-              rc
-              (call-ext-raw "sendto" 0 fd buf n dfl p dlen))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
-        (portable (ret (sys sendto fd buf n flags addr addrlen)))))
-    (routine "rt_pal_sendmsg" (($x7 fd mh flags))
-      i64
-      (impl
-        (apple
-          ($x8
-            (dfl0 (and flags -16449)
-              dfl
-              (if (!= (and flags 64) 0) (or dfl0 128) dfl0)
-              rc
-              (call-ext-raw "sendmsg" 0 fd mh dfl))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
-        (portable (ret -38))))
-    (routine "rt_pal_recvfrom" (($x7 fd buf n flags addr addrlen_ptr))
-      i64
-      (impl
-        (apple
-          ($x8
-            (dfl0 (and flags -65)
-              dfl
-              (if (!= (and flags 64) 0) (or dfl0 128) dfl0)
-              rc
-              (call-ext-raw "recvfrom" 0 fd buf n dfl addr addrlen_ptr))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
-            (ret rc)))
-        (portable (ret (sys recvfrom fd buf n flags addr addrlen_ptr)))))
+    (parse-s "rt_pal_sendto" (($x7 fd buf n flags addr addrlen)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sendto\" (($x7 fd buf n flags addr addrlen)) i64 (impl (apple ($x12 (call
+        \"rt_pal_sun_path_too_long\" addr addrlen) (ret -36)) ($x8 (sa_i (ptr->i64 (alloca 128)) p (if (!=
+        addr 0) (call \"rt_pal_sockaddr_to_darwin\" addr addrlen sa_i) 0) dfl0 (and flags -16449) dfl (if
+        (!= (and flags 64) 0) (or dfl0 128) dfl0) dlen (if (!= p 0) (call \"rt_pal_sockaddr_len_darwin\" p
+        addrlen) 0) rc (call-ext-raw \"sendto\" 0 fd buf n dfl p dlen)) (if (< rc 0) (tailcall
+        \"rt_pal_neg_errno\")) (ret rc))) (portable (ret (sys sendto fd buf n flags addr addrlen)))))")
+    (parse-s "rt_pal_sendmsg" (($x7 fd mh flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sendmsg\" (($x7 fd mh flags)) i64 (impl (apple ($x8 (dfl0 (and flags -16449) dfl
+        (if (!= (and flags 64) 0) (or dfl0 128) dfl0) rc (call-ext-raw \"sendmsg\" 0 fd mh dfl)) (if (< rc
+        0) (tailcall \"rt_pal_neg_errno\")) (ret rc))) (portable (ret -38))))")
+    (parse-s "rt_pal_recvfrom" (($x7 fd buf n flags addr addrlen_ptr)) (i64) (attrs noguard)
+      "(routine \"rt_pal_recvfrom\" (($x7 fd buf n flags addr addrlen_ptr)) i64 (impl (apple ($x8 (dfl0
+        (and flags -65) dfl (if (!= (and flags 64) 0) (or dfl0 128) dfl0) rc (call-ext-raw \"recvfrom\" 0 fd
+        buf n dfl addr addrlen_ptr)) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (call-void
+        \"rt_pal_sockaddr_from_darwin\" addr addrlen_ptr) (ret rc))) (portable (ret (sys recvfrom fd buf n
+        flags addr addrlen_ptr)))))")
     (parse-s "rt_pal_darwin_so_opt" ((optname i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_pal_darwin_so_opt\" ((optname i64)) -> (i64) (attrs noguard no-tc) (if (== optname 1) (ret 1))
       (if (== optname 2) (ret 4)) (if (== optname 3) (ret 4104)) (if (== optname 4) (ret 4103))
@@ -1048,84 +813,42 @@
 ;; Provide socket option access, name queries, shutdown, and polling.
 (def- xa-air-rt-pal-sync-net-options-and-poll ()
   '(
-    (routine "rt_pal_setsockopt" (($x7 fd level optname optval optlen))
-      i64
-      (impl
-        (apple
-          ($x9
-            (dlvl (if (== level 1) 65535 level) dopt (if (== level 1) (call "rt_pal_darwin_so_opt" optname) optname))
-            (if (< dopt 0) (ret -92))
-            ($x15 (and (== level 41) (== optname 26)) dopt 27)
-            ($x9
-              (rc (sext i64 (trunc i32 (call-ext-raw "setsockopt" 0 fd dlvl dopt optval optlen))))
-              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-              (ret 0))))
-        (portable (ret (sys setsockopt fd level optname optval optlen)))))
-    (routine "rt_pal_getsockopt"
-      (($x7 fd level optname optval optlen_ptr))
-      i64
-      (impl
-        (apple
-          ($x9
-            (dlvl (if (== level 1) 65535 level) dopt (if (== level 1) (call "rt_pal_darwin_so_opt" optname) optname))
-            (if (< dopt 0) (ret -92))
-            ($x15 (and (== level 41) (== optname 26)) dopt 27)
-            ($x9
-              (rc (sext i64 (trunc i32 (call-ext-raw "getsockopt" 0 fd dlvl dopt optval optlen_ptr))))
-              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-              (ret 0))))
-        (portable (ret (sys getsockopt fd level optname optval optlen_ptr)))))
-    (routine "rt_pal_getsockname" (($x7 fd addr addrlen_ptr))
-      i64
-      (impl (static (ret -38))
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
-            (ret 0)))
-        (portable
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "getsockname" 0 fd addr addrlen_ptr))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))))
-    (routine "rt_pal_getpeername" (($x7 fd addr addrlen_ptr))
-      i64
-      (impl (static (ret -38))
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "getpeername" 0 fd addr addrlen_ptr))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (call-void "rt_pal_sockaddr_from_darwin" addr addrlen_ptr)
-            (ret 0)))
-        (portable
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "getpeername" 0 fd addr addrlen_ptr))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))))
-    (routine "rt_pal_shutdown" (($x7 fd how))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "shutdown" 0 fd how))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys shutdown fd how)))))
-    (routine "rt_pal_poll" (($x7 fds nfds timeout_ms))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "poll" 0 fds nfds timeout_ms))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
-        (portable
-          (if (< timeout_ms 0)
-            (ret (sys ppoll fds nfds 0 0 8))
-            (let ((ts ptr (alloca 16)))
-              ($x3 ts 0 (sdiv timeout_ms 1000) 8 (* (srem timeout_ms 1000) 1000000))
-              (ret (sys ppoll fds nfds (ptr->i64 ts) 0 8)))))))))
+    (parse-s "rt_pal_setsockopt" (($x7 fd level optname optval optlen)) (i64) (attrs noguard)
+      "(routine \"rt_pal_setsockopt\" (($x7 fd level optname optval optlen)) i64 (impl (apple ($x9 (dlvl
+        (if (== level 1) 65535 level) dopt (if (== level 1) (call \"rt_pal_darwin_so_opt\" optname)
+        optname)) (if (< dopt 0) (ret -92)) ($x15 (and (== level 41) (== optname 26)) dopt 27) ($x9 (rc
+        (sext i64 (trunc i32 (call-ext-raw \"setsockopt\" 0 fd dlvl dopt optval optlen)))) (if (< rc 0)
+        (tailcall \"rt_pal_neg_errno\")) (ret 0)))) (portable (ret (sys setsockopt fd level optname optval
+        optlen)))))")
+    (parse-s "rt_pal_getsockopt" (($x7 fd level optname optval optlen_ptr)) (i64) (attrs noguard)
+      "(routine \"rt_pal_getsockopt\" (($x7 fd level optname optval optlen_ptr)) i64 (impl (apple ($x9
+        (dlvl (if (== level 1) 65535 level) dopt (if (== level 1) (call \"rt_pal_darwin_so_opt\" optname)
+        optname)) (if (< dopt 0) (ret -92)) ($x15 (and (== level 41) (== optname 26)) dopt 27) ($x9 (rc
+        (sext i64 (trunc i32 (call-ext-raw \"getsockopt\" 0 fd dlvl dopt optval optlen_ptr)))) (if (< rc 0)
+        (tailcall \"rt_pal_neg_errno\")) (ret 0)))) (portable (ret (sys getsockopt fd level optname optval
+        optlen_ptr)))))")
+    (parse-s "rt_pal_getsockname" (($x7 fd addr addrlen_ptr)) (i64) (attrs noguard)
+      "(routine \"rt_pal_getsockname\" (($x7 fd addr addrlen_ptr)) i64 (impl (static (ret -38)) (apple ($x9
+        (rc (sext i64 (trunc i32 (call-ext-raw \"getsockname\" 0 fd addr addrlen_ptr)))) (if (< rc 0)
+        (tailcall \"rt_pal_neg_errno\")) (call-void \"rt_pal_sockaddr_from_darwin\" addr addrlen_ptr) (ret
+        0))) (portable ($x9 (rc (sext i64 (trunc i32 (call-ext-raw \"getsockname\" 0 fd addr addrlen_ptr))))
+        (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))))")
+    (parse-s "rt_pal_getpeername" (($x7 fd addr addrlen_ptr)) (i64) (attrs noguard)
+      "(routine \"rt_pal_getpeername\" (($x7 fd addr addrlen_ptr)) i64 (impl (static (ret -38)) (apple ($x9
+        (rc (sext i64 (trunc i32 (call-ext-raw \"getpeername\" 0 fd addr addrlen_ptr)))) (if (< rc 0)
+        (tailcall \"rt_pal_neg_errno\")) (call-void \"rt_pal_sockaddr_from_darwin\" addr addrlen_ptr) (ret
+        0))) (portable ($x9 (rc (sext i64 (trunc i32 (call-ext-raw \"getpeername\" 0 fd addr addrlen_ptr))))
+        (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))))")
+    (parse-s "rt_pal_shutdown" (($x7 fd how)) (i64) (attrs noguard)
+      "(routine \"rt_pal_shutdown\" (($x7 fd how)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"shutdown\" 0 fd how)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys shutdown fd how)))))")
+    (parse-s "rt_pal_poll" (($x7 fds nfds timeout_ms)) (i64) (attrs noguard)
+      "(routine \"rt_pal_poll\" (($x7 fds nfds timeout_ms)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"poll\" 0 fds nfds timeout_ms)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret
+        rc))) (portable (if (< timeout_ms 0) (ret (sys ppoll fds nfds 0 0 8)) (let ((ts ptr (alloca 16)))
+        ($x3 ts 0 (sdiv timeout_ms 1000) 8 (* (srem timeout_ms 1000) 1000000)) (ret (sys ppoll fds nfds
+        (ptr->i64 ts) 0 8)))))))")))
 
 ;; Return PAL threading, stack bounds, Darwin 64-bucket futex parking table, and socket routines.
 ;; Raw compact PAL sync, thread, and network routines.
@@ -1147,15 +870,11 @@
 ;; Emit the cold stock Linux ELF64 vDSO resolver. Other targets never call these helpers.
 (def- xa-air-rt-pal-vdso-resolver ()
   '(
-    (routine "rt_pal_vdso_ehdr" ()
-      i64
-      ($x9
-        (p (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
-        (if (== p 0) (ret 0))
-        (while (!= (load i64 (i64->ptr p) 0) 0) (set! p (+ p 8)))
-        (set! p (+ p 8))
-        (let ((i i64 0)) (while (< i 64) ($x9 (tag (load i64 (i64->ptr p) 0)) (if (== tag 0) (ret 0)) ($x14 (== tag 33) (load i64 (i64->ptr p) 8))) (set! i (+ i 1)) (set! p (+ p 16))))
-        (ret 0)))
+    (parse-s "rt_pal_vdso_ehdr" () (i64) (attrs noguard)
+      "(routine \"rt_pal_vdso_ehdr\" () i64 ($x9 (p (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0)) (if
+        (== p 0) (ret 0)) (while (!= (load i64 (i64->ptr p) 0) 0) (set! p (+ p 8))) (set! p (+ p 8)) (let
+        ((i i64 0)) (while (< i 64) ($x9 (tag (load i64 (i64->ptr p) 0)) (if (== tag 0) (ret 0)) ($x14 (==
+        tag 33) (load i64 (i64->ptr p) 8))) (set! i (+ i 1)) (set! p (+ p 16)))) (ret 0)))")
     (parse-s "rt_pal_vdso_copy" (($x7 dst src n)) (i64) (attrs noguard)
       "(routine \"rt_pal_vdso_copy\" (($x7 dst src n)) i64 (let ((fds ptr (alloca 8)))
       ($x12 (sys pipe2 (ptr->i64 fds) 524288) (ret 0)) ($x9 (rd ($x29 fds 0) wr ($x29 fds 4) got 0)
@@ -1204,101 +923,50 @@
 ;; Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 (def- xa-air-rt-pal-vdso-clock ()
   '(
-    (routine "rt_pal_vdso_probe" ((entry i64))
-      i64
-      (if (== (tc-load sandbox) 2) (ret 0))
-      ;; Skip the 4 KiB vDSO header copy on tight stacks so PTHREAD_STACK_MIN callers fall back to raw clock_gettime.
-      (impl
-        (static (progn))
-        (portable
-          ($x9 (slim (tc-load stack-limit))
-            ($x14 (and (!= slim 0) (or (u> slim -8193) (u<= (fp-get) (+ slim 8192)))) 0))))
-      (let-mv ((old i64) (won b1))
-        (cas i64 (i64->ptr entry) 0 0 -1)
-        (if (not won) (ret old))
-        ($x9
-          (fn (call "rt_pal_vdso_lookup" (call "rt_pal_vdso_ehdr")))
-          (let ((pub i64 ($x13 fn -2 fn)))
-            (store-rel i64 (i64->ptr entry) 0 pub)
-            (impl (static (impl (x86-64 (store-rel i64 (i64->ptr (sym-addr "rt_vdso_clock_fn")) 0 pub))
-                                (portable (progn))))
-                  (portable (progn))))
-          (ret fn))))
-    (routine "rt_pal_vdso_gettime" (($x7 clk ts_i))
-      i64
-      (impl
-        (static (tailcall "rt_pal_vdso_gettime_raw" clk ts_i))
-        (linux-glibc
-          ($x13 (sext i64 (trunc i32 (call-ext-raw "clock_gettime" 0 clk ts_i))) (ret 0))
-          (ret (sys clock_gettime clk ts_i)))
-        (linux (tailcall "rt_pal_vdso_gettime_raw" clk ts_i))
-        (portable (ret (sys clock_gettime clk ts_i)))))
-    (routine "rt_pal_vdso_gettime_raw" (($x7 clk ts_i))
-      i64
-      (impl
-        (linux
-          ($x8
-            (clo (val->i64 (data "rt_vdso_clock_clo")) entry (+ clo 8) fn (load-acq i64 (i64->ptr entry) 0))
-            ($x13 fn (set! fn (call "rt_pal_vdso_probe" entry)))
-            (if
-              (and (> fn 0)
-                (==
-                  (sext i64 (trunc i32 (val->i64 (call-clo-raw (i64->val (or clo 4)) (i64->val clk) (i64->val ts_i)))))
-                  0))
-              (ret 0))
-            (ret (sys clock_gettime clk ts_i))))
-        (portable (ret (sys clock_gettime clk ts_i)))))
-    (routine "rt_b_sys_time_ns" ()
-      ->
-      (val)
-      (attrs noguard sv-nomv)
-      (if (== (tc-load sandbox) 2) (call-void "rt_w1s_chk_cap" 1))
-      (let ((tot i64 0))
-        (impl
-          (apple (set! tot (call "rt_pal_clock_ns")))
-          (linux
-            ($x9 (ts-i (ptr->i64 (alloca 16)))
-              ($x12 (call "rt_pal_vdso_gettime" 1 ts-i) (ret (fix-word 0)))
-              ($x9 (sec ($x6 ts-i 0) ns ($x6 ts-i 8))
-                (if (and (u< sec 1152921504) (u< ns 1000000000))
-                  (ret (fix-word (shl (+ (* sec 1000000000) ns) 3))))
-                (if
-                  (or (u> sec 9223372036) (u>= ns 1000000000) (and (== sec 9223372036) (> ns 854775807)))
-                  (ret (fix-word 0)))
-                (set! tot (+ (* sec 1000000000) ns)))))
-          (portable
-            (let*
-              ((ts ptr (alloca 16)) (rc i64 (sys clock_gettime 1 (ptr->i64 ts))))
-              (if (< rc 0) (ret (fix-word 0)))
-              (set! tot (+ (* (load i64 ts 0) 1000000000) (load i64 ts 8))))))
-        (if (and (>= tot 0) (== (sar (shl tot 3) 3) tot)) (ret (fix-word (shl tot 3))))
-        (ret (call-rt "rt_u64_to_val" tot))))
-    (routine "rt_b_sys_wall_seconds" ()
-      ->
-      (val)
-      (call-void "rt_w1s_chk_cap" 1)
-      ($x9 (ts-i (ptr->i64 (alloca 16)))
-        ($x3 (i64->ptr ts-i) 0 0 8 0)
-        (if (< (call "rt_pal_vdso_gettime" 0 ts-i) 0) (ret (fix-word -8)))
-        ($x9 (sec ($x6 ts-i 0))
-          (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec)) (ret (fix-word (shl sec 3))))
-          (ret (fix-word -8)))))))
+    (parse-s "rt_pal_vdso_probe" ((entry i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_vdso_probe\" ((entry i64)) i64 (if (== (tc-load sandbox) 2) (ret 0)) (impl (static
+        (progn)) (portable ($x9 (slim (tc-load stack-limit)) ($x14 (and (!= slim 0) (or (u> slim -8193)
+        (u<= (fp-get) (+ slim 8192)))) 0)))) (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr entry) 0 0
+        -1) (if (not won) (ret old)) ($x9 (fn (call \"rt_pal_vdso_lookup\" (call \"rt_pal_vdso_ehdr\"))) (let
+        ((pub i64 ($x13 fn -2 fn))) (store-rel i64 (i64->ptr entry) 0 pub) (impl (static (impl (x86-64
+        (store-rel i64 (i64->ptr (sym-addr \"rt_vdso_clock_fn\")) 0 pub)) (portable (progn)))) (portable
+        (progn)))) (ret fn))))")
+    (parse-s "rt_pal_vdso_gettime" (($x7 clk ts_i)) (i64) (attrs noguard)
+      "(routine \"rt_pal_vdso_gettime\" (($x7 clk ts_i)) i64 (impl (static (tailcall
+        \"rt_pal_vdso_gettime_raw\" clk ts_i)) (linux-glibc ($x13 (sext i64 (trunc i32 (call-ext-raw
+        \"clock_gettime\" 0 clk ts_i))) (ret 0)) (ret (sys clock_gettime clk ts_i))) (linux (tailcall
+        \"rt_pal_vdso_gettime_raw\" clk ts_i)) (portable (ret (sys clock_gettime clk ts_i)))))")
+    (parse-s "rt_pal_vdso_gettime_raw" (($x7 clk ts_i)) (i64) (attrs noguard)
+      "(routine \"rt_pal_vdso_gettime_raw\" (($x7 clk ts_i)) i64 (impl (linux ($x8 (clo (val->i64 (data
+        \"rt_vdso_clock_clo\")) entry (+ clo 8) fn (load-acq i64 (i64->ptr entry) 0)) ($x13 fn (set! fn
+        (call \"rt_pal_vdso_probe\" entry))) (if (and (> fn 0) (== (sext i64 (trunc i32 (val->i64
+        (call-clo-raw (i64->val (or clo 4)) (i64->val clk) (i64->val ts_i))))) 0)) (ret 0)) (ret (sys
+        clock_gettime clk ts_i)))) (portable (ret (sys clock_gettime clk ts_i)))))")
+    (parse-s "rt_b_sys_time_ns" () (val) (attrs noguard sv-nomv)
+      "(routine \"rt_b_sys_time_ns\" () -> (val) (attrs noguard sv-nomv) (if (== (tc-load sandbox) 2)
+        (call-void \"rt_w1s_chk_cap\" 1)) (let ((tot i64 0)) (impl (apple (set! tot (call
+        \"rt_pal_clock_ns\"))) (linux ($x9 (ts-i (ptr->i64 (alloca 16))) ($x12 (call \"rt_pal_vdso_gettime\" 1
+        ts-i) (ret (fix-word 0))) ($x9 (sec ($x6 ts-i 0) ns ($x6 ts-i 8)) (if (and (u< sec 1152921504) (u<
+        ns 1000000000)) (ret (fix-word (shl (+ (* sec 1000000000) ns) 3)))) (if (or (u> sec 9223372036)
+        (u>= ns 1000000000) (and (== sec 9223372036) (> ns 854775807))) (ret (fix-word 0))) (set! tot (+
+        (* sec 1000000000) ns))))) (portable (let* ((ts ptr (alloca 16)) (rc i64 (sys clock_gettime 1
+        (ptr->i64 ts)))) (if (< rc 0) (ret (fix-word 0))) (set! tot (+ (* (load i64 ts 0) 1000000000)
+        (load i64 ts 8)))))) (if (and (>= tot 0) (== (sar (shl tot 3) 3) tot)) (ret (fix-word (shl tot
+        3)))) (ret (call-rt \"rt_u64_to_val\" tot))))")
+    (parse-s "rt_b_sys_wall_seconds" () (val) nil
+      "(routine \"rt_b_sys_wall_seconds\" () -> (val) (call-void \"rt_w1s_chk_cap\" 1) ($x9 (ts-i (ptr->i64
+        (alloca 16))) ($x3 (i64->ptr ts-i) 0 0 8 0) (if (< (call \"rt_pal_vdso_gettime\" 0 ts-i) 0) (ret
+        (fix-word -8))) ($x9 (sec ($x6 ts-i 0)) (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec)) (ret
+        (fix-word (shl sec 3)))) (ret (fix-word -8)))))")))
 
 ;; Bridge Linux memory, open, RNG, clock, and futex calls to native APIs.
 (def- xa-air-rt-pal-compat-memory-and-time ()
   '(
-    (routine "rt_pal_sys_mmap" (($x7 addr sz prot flags fd off))
-      i64
-      (impl
-        (apple
-          ($x9 (dfl (if (!= (and flags 1) 0) 1 2))
-            ($x12 (and flags 16) (set! dfl (or dfl 16)))
-            ($x15 (!= (and flags 32) 0) dfl (or dfl 4096))
-            ($x9
-              (m (call-ext-raw "mmap" 0 addr sz prot dfl fd off))
-              (if (== m -1) (tailcall "rt_pal_neg_errno"))
-              (ret m))))
-        (portable (ret (sys mmap addr sz prot flags fd off)))))
+    (parse-s "rt_pal_sys_mmap" (($x7 addr sz prot flags fd off)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_mmap\" (($x7 addr sz prot flags fd off)) i64 (impl (apple ($x9 (dfl (if (!=
+        (and flags 1) 0) 1 2)) ($x12 (and flags 16) (set! dfl (or dfl 16))) ($x15 (!= (and flags 32) 0)
+        dfl (or dfl 4096)) ($x9 (m (call-ext-raw \"mmap\" 0 addr sz prot dfl fd off)) (if (== m -1)
+        (tailcall \"rt_pal_neg_errno\")) (ret m)))) (portable (ret (sys mmap addr sz prot flags fd off)))))")
     (parse-s "rt_pal_sys_openat" (($x7 dirfd path lfl mode)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_openat\" (($x7 dirfd path lfl mode)) i64 (impl (apple ($x9 (pfl (and lfl 3))
       ($x15 (!= (and lfl 64) 0) pfl (or pfl 4)) ($x12 (and lfl 128) (set! pfl (or pfl 512)))
@@ -1310,24 +978,14 @@
       fd (sext i64 (trunc i32 (call-ext-raw \"openat\" 3 dfd path os_fl mode))))
       (if (< fd 0) (tailcall \"rt_pal_neg_errno\")) (ret fd)))) (portable (ret (sys openat dirfd path lfl mode)))))")
     (routine "rt_pal_sys_getrandom" (($x7 buf n flags)) i64 (tailcall "rt_pal_getrandom" buf n))
-    (routine "rt_pal_sys_clock_gettime" (($x7 clk ts_i))
-      i64
-      (impl
-        (apple
-          ($x8
-            (dclk (if (== clk 1) 6 clk) rc (sext i64 (trunc i32 (call-ext-raw "clock_gettime" 0 dclk ts_i))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys clock_gettime clk ts_i)))))
-    (routine "rt_pal_sys_nanosleep" (($x7 req rem))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "nanosleep" 0 req rem))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys nanosleep req rem)))))
+    (parse-s "rt_pal_sys_clock_gettime" (($x7 clk ts_i)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_clock_gettime\" (($x7 clk ts_i)) i64 (impl (apple ($x8 (dclk (if (== clk 1) 6
+        clk) rc (sext i64 (trunc i32 (call-ext-raw \"clock_gettime\" 0 dclk ts_i)))) (if (< rc 0) (tailcall
+        \"rt_pal_neg_errno\")) (ret 0))) (portable (ret (sys clock_gettime clk ts_i)))))")
+    (parse-s "rt_pal_sys_nanosleep" (($x7 req rem)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_nanosleep\" (($x7 req rem)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"nanosleep\" 0 req rem)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys nanosleep req rem)))))")
     (parse-s "rt_pal_sys_futex" (($x7 addr op val ts_i u2 v3)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_futex\" (($x7 addr op val ts_i u2 v3)) i64 (let ((cmd i64 (and op 127))) (if
       (or (== cmd 0) (== cmd 9)) ($x13 ts_i (tailcall \"rt_pal_futex_wait\" addr val -1) (let*
@@ -1356,56 +1014,31 @@
       rc (sext i64 (trunc i32 (call-ext-raw \"fcntl\" 2 fd 4 nfl)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\"))
       (ret 0)))) (ret -22)) (portable (ret (sys fcntl fd cmd arg)))))")
     (routine "rt_pal_sys_accept4" (($x7 fd addr addrlen flags)) i64 (tailcall "rt_pal_accept" fd addr addrlen flags))
-    (routine "rt_pal_sys_ppoll" (($x7 fds nfds ts_i sm ssz))
-      i64
-      ($x13 ts_i (tailcall "rt_pal_poll" fds nfds -1)
-        (let*
-          ((tp ptr (i64->ptr ts_i)) (ms i64 (+ (* (load i64 tp 0) 1000) (sdiv (load i64 tp 8) 1000000))))
-          (tailcall "rt_pal_poll" fds nfds ms))))
-    (routine "rt_pal_sys_pipe2" (($x7 fds flags))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "pipe" 0 fds))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            ($x9
-              (rfd (sext i64 (load i32 (i64->ptr fds) 0)) wfd (sext i64 (load i32 (i64->ptr fds) 4)) err 0)
-              ($x12 (and flags 524288)
-                (progn
-                  (set! err (call "rt_pal_fcntl_cloexec" rfd))
-                  ($x15 (== err 0) err (call "rt_pal_fcntl_cloexec" wfd))))
-              ($x11 (and (== err 0) (!= (and flags 2048) 0))
-                (set! err (call "rt_pal_fcntl_nonblock" rfd 1))
-                ($x15 (== err 0) err (call "rt_pal_fcntl_nonblock" wfd 1)))
-              ($x11 (!= err 0) (call-void "rt_pal_close" rfd) (call-void "rt_pal_close" wfd) (ret err))
-              (ret 0))))
-        (portable (ret (sys pipe2 fds flags)))))
+    (parse-s "rt_pal_sys_ppoll" (($x7 fds nfds ts_i sm ssz)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_ppoll\" (($x7 fds nfds ts_i sm ssz)) i64 ($x13 ts_i (tailcall \"rt_pal_poll\"
+        fds nfds -1) (let* ((tp ptr (i64->ptr ts_i)) (ms i64 (+ (* (load i64 tp 0) 1000) (sdiv (load i64
+        tp 8) 1000000)))) (tailcall \"rt_pal_poll\" fds nfds ms))))")
+    (parse-s "rt_pal_sys_pipe2" (($x7 fds flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_pipe2\" (($x7 fds flags)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"pipe\" 0 fds)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) ($x9 (rfd (sext i64
+        (load i32 (i64->ptr fds) 0)) wfd (sext i64 (load i32 (i64->ptr fds) 4)) err 0) ($x12 (and flags
+        524288) (progn (set! err (call \"rt_pal_fcntl_cloexec\" rfd)) ($x15 (== err 0) err (call
+        \"rt_pal_fcntl_cloexec\" wfd)))) ($x11 (and (== err 0) (!= (and flags 2048) 0)) (set! err (call
+        \"rt_pal_fcntl_nonblock\" rfd 1)) ($x15 (== err 0) err (call \"rt_pal_fcntl_nonblock\" wfd 1))) ($x11
+        (!= err 0) (call-void \"rt_pal_close\" rfd) (call-void \"rt_pal_close\" wfd) (ret err)) (ret 0))))
+        (portable (ret (sys pipe2 fds flags)))))")
     (routine "rt_pal_sys_mkdirat" (($x7 dirfd path mode)) i64 (tailcall "rt_pal_mkdir" path mode))
-    (routine "rt_pal_sys_unlinkat" (($x7 dirfd path flags))
-      i64
-      (impl
-        (apple
-          ($x8
-            (dfd (if (== dirfd -100) -2 dirfd)
-              dfl
-              ($x12 (and flags 512) 128 0)
-              rc
-              (sext i64 (trunc i32 (call-ext-raw "unlinkat" 0 dfd path dfl))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys unlinkat dirfd path flags)))))
+    (parse-s "rt_pal_sys_unlinkat" (($x7 dirfd path flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_unlinkat\" (($x7 dirfd path flags)) i64 (impl (apple ($x8 (dfd (if (== dirfd
+        -100) -2 dirfd) dfl ($x12 (and flags 512) 128 0) rc (sext i64 (trunc i32 (call-ext-raw \"unlinkat\"
+        0 dfd path dfl)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0))) (portable (ret (sys
+        unlinkat dirfd path flags)))))")
     (routine "rt_pal_sys_renameat" (($x7 d1 src d2 dst)) i64 (tailcall "rt_pal_rename" src dst))
     (routine "rt_pal_sys_readlinkat" (($x7 dirfd path buf buflen)) i64 (tailcall "rt_pal_readlink" path buf buflen))
-    (routine "rt_pal_sys_fchmod" (($x7 fd mode))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "fchmod" 0 fd mode))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret (sys fchmod fd mode)))))
+    (parse-s "rt_pal_sys_fchmod" (($x7 fd mode)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_fchmod\" (($x7 fd mode)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"fchmod\" 0 fd mode)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys fchmod fd mode)))))")
     (routine "rt_pal_sys_fchmodat" (($x7 dirfd path mode flags)) i64 (tailcall "rt_pal_chmod" path mode))))
 
 ;; Bridge wait, signal delivery, and descriptor calls; supply ENOSYS stubs.
@@ -1421,54 +1054,27 @@
       (ls (call \"rt_pal_unmap_sig\" lo))
       (if (> ls 0) (store i32 (i64->ptr st_ptr) 0 (trunc i32 (or (and ws -128) ls))))))))) (ret rc)))
       (portable (ret (sys wait4 pid st_ptr opts ru)))))")
-    (routine "rt_pal_waitid_exited_nowait" (($x7 pid si))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "waitid" 0 1 pid si 36))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret -38))))
-    (routine "rt_pal_waitid_exited_nowait_nohang" (($x7 pid si))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "waitid" 0 1 pid si 37))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret 0)))
-        (portable (ret -38))))
-    (routine "rt_pal_sys_kill" (($x7 pid sig))
-      i64
-      (impl
-        (apple
-          ($x9
-            (dsig (if (== sig 0) 0 (call "rt_pal_map_sig" sig)))
-            (if (< dsig 0) (ret -22))
-            ($x9
-              (rc (sext i64 (trunc i32 (call-ext-raw "kill" 0 pid dsig))))
-              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-              (ret 0))))
-        (portable (ret (sys kill pid sig)))))
-    (routine "rt_pal_sys_dup3" (($x7 oldfd newfd flags))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "dup2" 0 oldfd newfd))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
-        (portable (ret (sys dup3 oldfd newfd flags)))))
-    (routine "rt_pal_sys_ioctl" (($x7 fd req arg))
-      i64
-      (impl
-        (apple
-          ($x9
-            (rc (sext i64 (trunc i32 (call-ext-raw "ioctl" 2 fd req arg))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
-        (portable (ret (sys ioctl fd req arg)))))
+    (parse-s "rt_pal_waitid_exited_nowait" (($x7 pid si)) (i64) (attrs noguard)
+      "(routine \"rt_pal_waitid_exited_nowait\" (($x7 pid si)) i64 (impl (apple ($x9 (rc (sext i64 (trunc
+        i32 (call-ext-raw \"waitid\" 0 1 pid si 36)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret -38))))")
+    (parse-s "rt_pal_waitid_exited_nowait_nohang" (($x7 pid si)) (i64) (attrs noguard)
+      "(routine \"rt_pal_waitid_exited_nowait_nohang\" (($x7 pid si)) i64 (impl (apple ($x9 (rc (sext i64
+        (trunc i32 (call-ext-raw \"waitid\" 0 1 pid si 37)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\"))
+        (ret 0))) (portable (ret -38))))")
+    (parse-s "rt_pal_sys_kill" (($x7 pid sig)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_kill\" (($x7 pid sig)) i64 (impl (apple ($x9 (dsig (if (== sig 0) 0 (call
+        \"rt_pal_map_sig\" sig))) (if (< dsig 0) (ret -22)) ($x9 (rc (sext i64 (trunc i32 (call-ext-raw
+        \"kill\" 0 pid dsig)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))) (portable (ret (sys
+        kill pid sig)))))")
+    (parse-s "rt_pal_sys_dup3" (($x7 oldfd newfd flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_dup3\" (($x7 oldfd newfd flags)) i64 (impl (apple ($x9 (rc (sext i64 (trunc
+        i32 (call-ext-raw \"dup2\" 0 oldfd newfd)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret rc)))
+        (portable (ret (sys dup3 oldfd newfd flags)))))")
+    (parse-s "rt_pal_sys_ioctl" (($x7 fd req arg)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_ioctl\" (($x7 fd req arg)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"ioctl\" 2 fd req arg)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret rc)))
+        (portable (ret (sys ioctl fd req arg)))))")
     (routine "rt_pal_sys_enosys0" () i64 (ret -38))
     (routine "rt_pal_sys_enosys1" ((a0 i64)) i64 (ret -38))
     (routine "rt_pal_sys_enosys2" (($x7 a0 a1)) i64 (ret -38))
@@ -1480,19 +1086,11 @@
 ;; Translate resource IDs, signals, masks, and sigaction layouts.
 (def- xa-air-rt-pal-compat-signal-layout ()
   '(
-    (routine "rt_pal_map_rlimit_res" ((res i64))
-      i64
-      (if (== res 0) (ret 0))
-      (if (== res 1) (ret 1))
-      (if (== res 2) (ret 2))
-      (if (== res 3) (ret 3))
-      (if (== res 4) (ret 4))
-      (if (== res 5) (ret 5))
-      (if (== res 6) (ret 7))
-      (if (== res 7) (ret 8))
-      (if (== res 8) (ret 6))
-      (if (== res 9) (ret 5))
-      (ret -1))
+    (parse-s "rt_pal_map_rlimit_res" ((res i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_map_rlimit_res\" ((res i64)) i64 (if (== res 0) (ret 0)) (if (== res 1) (ret 1))
+        (if (== res 2) (ret 2)) (if (== res 3) (ret 3)) (if (== res 4) (ret 4)) (if (== res 5) (ret 5))
+        (if (== res 6) (ret 7)) (if (== res 7) (ret 8)) (if (== res 8) (ret 6)) (if (== res 9) (ret 5))
+        (ret -1))")
     (parse-s "rt_pal_map_sig" ((sig i64)) (i64) (attrs noguard)
       "(routine \"rt_pal_map_sig\" ((sig i64)) i64 (if (or (< sig 1) (> sig 31)) (ret -1)) (if (== sig 7) (ret 10))
       ($x14 (== sig 10) 30) ($x14 (== sig 12) 31) (if (== sig 16) (ret -1)) (if (== sig 17) (ret 20))
@@ -1533,22 +1131,13 @@
 ;; Bridge resource limit queries and Linux stat layouts to native APIs.
 (def- xa-air-rt-pal-compat-limits-and-stat ()
   '(
-    (routine "rt_pal_sys_getrlimit" (($x7 res rlim))
-      i64
-      (impl
-        (apple
-          ($x9
-            (dres (call "rt_pal_map_rlimit_res" res))
-            (if (< dres 0) (ret -22))
-            ($x9
-              (rc (sext i64 (trunc i32 (call-ext-raw "getrlimit" 0 dres rlim))))
-              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-              (let*
-                ((rp ptr (i64->ptr rlim)) ($x2 cur (load i64 rp 0) mx (load i64 rp 8)))
-                (if (== cur 9223372036854775807) (store i64 rp 0 -1))
-                (if (== mx 9223372036854775807) (store i64 rp 8 -1)))
-              (ret 0))))
-        (portable (ret (sys getrlimit res rlim)))))
+    (parse-s "rt_pal_sys_getrlimit" (($x7 res rlim)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_getrlimit\" (($x7 res rlim)) i64 (impl (apple ($x9 (dres (call
+        \"rt_pal_map_rlimit_res\" res)) (if (< dres 0) (ret -22)) ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"getrlimit\" 0 dres rlim)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (let* ((rp
+        ptr (i64->ptr rlim)) ($x2 cur (load i64 rp 0) mx (load i64 rp 8))) (if (== cur
+        9223372036854775807) (store i64 rp 0 -1)) (if (== mx 9223372036854775807) (store i64 rp 8 -1)))
+        (ret 0)))) (portable (ret (sys getrlimit res rlim)))))")
     (parse-s "rt_pal_sys_prlimit64" (($x7 pid res newlim oldlim)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_prlimit64\" (($x7 pid res newlim oldlim)) i64 (impl (apple ($x12 pid (ret -38))
       ($x9 (dres (call \"rt_pal_map_rlimit_res\" res)) (if (< dres 0) (ret -22))
@@ -1947,201 +1536,100 @@
 (def- xa-air-rt-pal-lib-exit-trim-routines ()
   (append (xa-air-rt-pal-lib-drop-idle-routines)
   '(
-    (routine "rt_lib_exit_maybe_trim_slow" ()
-      ->
-      ()
-      (attrs noguard)
-      (impl
-        (windows (ret))
-        (wasm32 (ret))
-        (portable
-          (let*
-            (($x2 tc (tc-load base) hp (hp-get) ns (tc-load nursery-start) ne (tc-load nursery-end) os (tc-load old-start) oe (tc-load old-end) ob (tc-load old-bump) as (and (tc-load old-alt-start) -2) ae (tc-load old-alt-end) m48 281474976710655 u_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- hp ns) 0) u_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0) u_los (load i64 (i64->ptr (+ tc 69992)) 0) u_ten (if (u> u_old (- m48 u_los)) m48 (+ u_old u_los)) f_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0) f_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0) f_alt (if (and (!= as 0) (u> ae as)) (- ae as) 0) nsz_cur (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) base_thr (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608) 8388608 nsz_cur)) idle_raw (load i64 (i64->ptr (+ tc 73800)) 0) idle0 (and idle_raw m48) idle_live (if (u< u_ten idle0) u_ten idle0) thr0 (if (u> idle_live 140737488355327) m48 (shl idle_live 1)) thr (if (u> thr0 base_thr) thr0 base_thr) delta_ten (if (u> u_ten idle_live) (- u_ten idle_live) 0))
-              (ad0 b1 (== (tc-load arena-depth) 0))
-              (need_gc b1 (and ad0 (or (u> u_nur thr) (u> delta_ten thr))))
-              ($x2 pool_b 0 nf 8388608 nf_loc 8388608))
-            (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 (or u_ten (and idle_raw -281474976710656))))
-            (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
-            (impl (apple (progn ($x10 nf 2097152 nf_loc 4194304))))
-            (let*
-              ((ep i64 (if (u> nsz_cur nf_loc) (or (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) 4611686018427387904) (+ (tc-load gc-major-cnt) 1)))
-                (loc_trim b1
-                  (and ad0 (!= ep ($x6 (+ tc 70136) 0)) (or (u> f_old 4194304) (u> f_alt 4194304) (u> f_nur nf_loc)))))
-              ($x11 (and (not need_gc) (not loc_trim))
-                (if (u> pool_b 0) (impl (linux-kernel (call "rt_w1s_slab_pool_op" 2 0 0))))
-                (if ad0 (store i64 (i64->ptr (+ tc 70136)) 0 ep))
-                (ret)))
-            ($x11 need_gc (tc-store is-major 1)
-              (call-void "rt_gc_run")
-              ($x8
-                (l1 (tc-load gc-bytes-live) l2 (load i64 (i64->ptr (+ tc 69992)) 0))
-                (store i64 (i64->ptr (+ tc 73800))
-                  0
-                  (if (u> l1 (- m48 l2)) m48 (+ l1 l2)))))
-            ($x8
-              (_n
-                (call "rt_lib_trim_tc_unused" tc (hp-get) 2097152 nf)
-                ns2
-                (tc-load nursery-start)
-                ne2
-                (tc-load nursery-end)
-                nsz2
-                (if (and (!= ns2 0) (u> ne2 ns2)) (- ne2 ns2) 0)
-                ep2
-                (if (u> nsz2 nf_loc)
-                  (or (+ (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) 4611686018427387904)
-                  (+ (tc-load gc-major-cnt) 1)))
-              (impl
-                (apple
-                  (let
-                    ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
-                    (if (and (!= rlo 0) (u>= rlo (hp-get)) (u< rlo (hl-get))) (hl-set rlo)))))
-              (store i64 (i64->ptr (+ tc 70136)) 0 ep2)
-              (ret))))))
-    (routine "rt_lib_exit_maybe_trim" ()
-      ->
-      ()
-      (attrs noguard)
-      (impl
-        (windows (ret))
-        (wasm32 (ret))
-        (portable
-          ($x8
-            (tc (tc-load base)
-              ep
-              (+ (tc-load gc-major-cnt) 1)
-              pool_b
-              0
-              ns
-              (tc-load nursery-start)
-              nsz
-              (- (tc-load nursery-end) ns)
-              u_nur
-              (- (hp-get) ns)
-              u_old
-              (- (tc-load old-bump) (tc-load old-start))
-              nf_loc
-              8388608)
-            (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
-            (impl (apple (set! nf_loc 4194304)))
-            (if
-              (and (== ep ($x6 (+ tc 70136) 0))
-                (== (load i64 (i64->ptr (+ tc 69704)) 0) 0)
-                (== pool_b 0)
-                (u<= nsz nf_loc)
-                (u<= u_nur 4194304)
-                (u<= u_old 4194304))
-              (ret))
-            (tailcall "rt_lib_exit_maybe_trim_slow"))))))))
+    (parse-s "rt_lib_exit_maybe_trim_slow" () () (attrs noguard)
+      "(routine \"rt_lib_exit_maybe_trim_slow\" () -> () (attrs noguard) (impl (windows (ret)) (wasm32
+        (ret)) (portable (let* (($x2 tc (tc-load base) hp (hp-get) ns (tc-load nursery-start) ne (tc-load
+        nursery-end) os (tc-load old-start) oe (tc-load old-end) ob (tc-load old-bump) as (and (tc-load
+        old-alt-start) -2) ae (tc-load old-alt-end) m48 281474976710655 u_nur (if (and (!= ns 0) (u>= hp
+        ns) (u<= hp ne)) (- hp ns) 0) u_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0) u_los
+        (load i64 (i64->ptr (+ tc 69992)) 0) u_ten (if (u> u_old (- m48 u_los)) m48 (+ u_old u_los)) f_nur
+        (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0) f_old (if (and (!= os 0) (u>= ob os) (u<=
+        ob oe)) (- oe ob) 0) f_alt (if (and (!= as 0) (u> ae as)) (- ae as) 0) nsz_cur (if (and (!= ns 0)
+        (u> ne ns)) (- ne ns) 0) base_thr (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608)
+        8388608 nsz_cur)) idle_raw (load i64 (i64->ptr (+ tc 73800)) 0) idle0 (and idle_raw m48) idle_live
+        (if (u< u_ten idle0) u_ten idle0) thr0 (if (u> idle_live 140737488355327) m48 (shl idle_live 1))
+        thr (if (u> thr0 base_thr) thr0 base_thr) delta_ten (if (u> u_ten idle_live) (- u_ten idle_live)
+        0)) (ad0 b1 (== (tc-load arena-depth) 0)) (need_gc b1 (and ad0 (or (u> u_nur thr) (u> delta_ten
+        thr)))) ($x2 pool_b 0 nf 8388608 nf_loc 8388608)) (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc
+        73800)) 0 (or u_ten (and idle_raw -281474976710656)))) (impl (linux-kernel (set! pool_b (load-acq
+        i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 16)))) (impl (apple (progn ($x10 nf 2097152 nf_loc
+        4194304)))) (let* ((ep i64 (if (u> nsz_cur nf_loc) (or (+ (+ (tc-load gc-minor-cnt) (tc-load
+        gc-major-cnt)) 1) 4611686018427387904) (+ (tc-load gc-major-cnt) 1))) (loc_trim b1 (and ad0 (!= ep
+        ($x6 (+ tc 70136) 0)) (or (u> f_old 4194304) (u> f_alt 4194304) (u> f_nur nf_loc))))) ($x11 (and
+        (not need_gc) (not loc_trim)) (if (u> pool_b 0) (impl (linux-kernel (call \"rt_w1s_slab_pool_op\" 2
+        0 0)))) (if ad0 (store i64 (i64->ptr (+ tc 70136)) 0 ep)) (ret))) ($x11 need_gc (tc-store is-major
+        1) (call-void \"rt_gc_run\") ($x8 (l1 (tc-load gc-bytes-live) l2 (load i64 (i64->ptr (+ tc 69992))
+        0)) (store i64 (i64->ptr (+ tc 73800)) 0 (if (u> l1 (- m48 l2)) m48 (+ l1 l2))))) ($x8 (_n (call
+        \"rt_lib_trim_tc_unused\" tc (hp-get) 2097152 nf) ns2 (tc-load nursery-start) ne2 (tc-load
+        nursery-end) nsz2 (if (and (!= ns2 0) (u> ne2 ns2)) (- ne2 ns2) 0) ep2 (if (u> nsz2 nf_loc) (or (+
+        (+ (tc-load gc-minor-cnt) (tc-load gc-major-cnt)) 1) 4611686018427387904) (+ (tc-load
+        gc-major-cnt) 1))) (impl (apple (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))) (if (and (!=
+        rlo 0) (u>= rlo (hp-get)) (u< rlo (hl-get))) (hl-set rlo))))) (store i64 (i64->ptr (+ tc 70136)) 0
+        ep2) (ret))))))")
+    (parse-s "rt_lib_exit_maybe_trim" () () (attrs noguard)
+      "(routine \"rt_lib_exit_maybe_trim\" () -> () (attrs noguard) (impl (windows (ret)) (wasm32 (ret))
+        (portable ($x8 (tc (tc-load base) ep (+ (tc-load gc-major-cnt) 1) pool_b 0 ns (tc-load
+        nursery-start) nsz (- (tc-load nursery-end) ns) u_nur (- (hp-get) ns) u_old (- (tc-load old-bump)
+        (tc-load old-start)) nf_loc 8388608) (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr
+        (sym-addr \"rt_slab_pool\")) 16)))) (impl (apple (set! nf_loc 4194304))) (if (and (== ep ($x6 (+ tc
+        70136) 0)) (== (load i64 (i64->ptr (+ tc 69704)) 0) 0) (== pool_b 0) (u<= nsz nf_loc) (u<= u_nur
+        4194304) (u<= u_old 4194304)) (ret)) (tailcall \"rt_lib_exit_maybe_trim_slow\")))))"))))
 
 ;; No-TC shallow Tier-0 FFI fast-path helpers (return sentinel 15 to bail cleanly to general trampoline).
 (def- xa-air-rt-pal-lib-fast-routines ()
   '(
-    (routine "rt_lib_ffi_find_byte" ((pv val) (ov val) (ev val) (cv val))
-      ->
-      (val)
-      (attrs noguard no-tc)
-      ($x9
-        (wp (val->i64 pv) wo (val->i64 ov) we (val->i64 ev) wc (val->i64 cv))
-        ($x14 (or (!= (and (or (or wp wo) (or we wc)) 7) 0) (<= wp 0) (< wo 0) (< we wo) (u> we 2147483648) (u> wc 2040)) (i64->val 15))
-        (let
-          ((sp ptr (i64->ptr (shr wp 3))) ($x2 pos (shr wo 3) slen (shr we 3) target (shr wc 3)))
-          ($x14 (> (- slen pos) 1024) (i64->val 15))
-          (impl
-            (x86-64
-              (if (<= (+ pos 16) slen)
-                (let
-                  ((vt (vec i8 16) (vbcast (vec i8 16) target)))
-                  (while (<= (+ pos 32) slen)
-                    (let*
-                      ((v0 (vec i8 16) (veq (vload (vec i8 16) sp pos) vt)) (v1 (vec i8 16) (veq (vload (vec i8 16) sp (+ pos 16)) vt)))
-                      (if (!= (vmask (vor v0 v1)) 0)
-                        (let ((ma i64 (vmask v0))) (if (!= ma 0) (ret (fix-word (shl (+ pos (ctz ma)) 3))) (ret (fix-word (shl (+ (+ pos 16) (ctz (vmask v1))) 3)))))))
-                    (set! pos (+ pos 32)))
-                  (if (<= (+ pos 16) slen) ($x9 (m (vmask (veq (vload (vec i8 16) sp pos) vt))) (if (!= m 0) (ret (fix-word (shl (+ pos (ctz m)) 3)))) (set! pos (+ pos 16)))))))
-            (portable (progn)))
-          (while (< pos slen) (if (== (zext i64 (load i8 sp pos)) target) (ret (fix-word (shl pos 3)))) (set! pos (+ pos 1)))
-          (ret (i64->val -8)))))
-    (routine "rt_lib_ffi_crc32c" ((pv val) (nv val))
-      ->
-      (val)
-      (attrs noguard no-tc)
-      ($x9 (wp (val->i64 pv) wn (val->i64 nv))
-        ($x14 (or (!= (and (or wp wn) 7) 0) (<= wp 0) (u> wn 2147483648)) (i64->val 15))
-        ($x9 (c (call "rt_crc32c_raw" 0 (shr wp 3) (shr wn 3))) (ret (fix-word (shl (and c 4294967295) 3))))))
-    (routine "rt_lib_ffi_memeq"
-      ((p1v val) (o1v val) (p2v val) (o2v val) (nv val))
-      ->
-      (val)
-      (attrs noguard no-tc)
-      ($x9
-        (wp1 (val->i64 p1v) wo1 (val->i64 o1v) wp2 (val->i64 p2v) wo2 (val->i64 o2v) wn (val->i64 nv))
-        ($x14 (or (!= (and (or (or wp1 wo1) (or wp2 (or wo2 wn))) 7) 0) (<= wp1 0) (<= wp2 0) (<= wo1 (- 0 wp1)) (<= wo2 (- 0 wp2)) (u> wn 2147483648)) (i64->val 15))
-        ($x8
-          (n (shr wn 3) a1 (+ (shr wp1 3) (sar wo1 3)) a2 (+ (shr wp2 3) (sar wo2 3)))
-          (if (or (== n 0) (== a1 a2)) (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0)))
-          ($x14 (> n 1024) (i64->val 15))
-          (let
-            ((p1 ptr (i64->ptr a1)) (p2 ptr (i64->ptr a2)) (i i64 0))
-            (impl (x86-64 (while (<= (+ i 16) n) (if (!= (vmask (veq (vload (vec i8 16) p1 i) (vload (vec i8 16) p2 i))) 65535) (ret (nil))) (set! i (+ i 16)))) (portable (progn)))
-            (while (<= (+ i 8) n) (if (!= (load i64 p1 i) (load i64 p2 i)) (ret (nil))) (set! i (+ i 8)))
-            (while (< i n) (if (!= (zext i64 (load i8 p1 i)) (zext i64 (load i8 p2 i))) (ret (nil))) (set! i (+ i 1)))
-            (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0))))))
-    (routine "rt_lib_ffi_memcpy" ((dstv val) (srcv val) (nv val))
-      ->
-      (val)
-      (attrs noguard no-tc)
-      ($x9
-        (wd (val->i64 dstv) ws (val->i64 srcv) wn (val->i64 nv))
-        ($x14 (or (!= (and (or (or wd ws) wn) 7) 0) (<= wd 0) (<= ws 0) (u> wn 8192)) (i64->val 15))
-        ($x9 (d (shr wd 3) s (shr ws 3) n (shr wn 3))
-          (if (== n 0) (ret nv))
-          (let
-            ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
-            (if (u<= n 64)
-              (progn
-                (if (u<= n 8)
-                  (if (u>= n 4)
-                    (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret nv))
-                    (if (u>= n 2)
-                      (let ((a0 i16 (load i16 sp 0)) (a1 i16 (load i16 sp (- n 2)))) (store i16 dp 0 a0) (store i16 dp (- n 2) a1) (ret nv))
-                      (progn (store i8 dp 0 (load i8 sp 0)) (ret nv)))))
-                (if (u<= n 16) ($x9 (b0 (load i64 sp 0) b1 (load i64 sp (- n 8))) ($x3 dp 0 b0 (- n 8) b1) (ret nv)))
-                (if (u<= n 32)
-                  (impl
-                    (x86-64
-                      (let
-                        ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16))))
-                        (vstore (vec i8 16) dp 0 v0)
-                        (vstore (vec i8 16) dp (- n 16) v1)
-                        (ret nv)))
-                    (portable (progn (memcpy dp sp n) (ret nv)))))
-                (impl
-                  (x86-64
-                    (let
-                      ((v0 (vec i8 16) (vload (vec i8 16) sp 0))
-                        (v1 (vec i8 16) (vload (vec i8 16) sp 16))
-                        (v2 (vec i8 16) (vload (vec i8 16) sp (- n 32)))
-                        (v3 (vec i8 16) (vload (vec i8 16) sp (- n 16))))
-                      (vstore (vec i8 16) dp 0 v0)
-                      (vstore (vec i8 16) dp 16 v1)
-                      (vstore (vec i8 16) dp (- n 32) v2)
-                      (vstore (vec i8 16) dp (- n 16) v3)
-                      (ret nv)))
-                  (portable (progn (memcpy dp sp n) (ret nv))))))
-            (let ((i i64 0))
-              (impl
-                (x86-64
-                  (while (<= (+ i 32) n)
-                    (let ((v0 (vec i8 16) (vload (vec i8 16) sp i)) (v1 (vec i8 16) (vload (vec i8 16) sp (+ i 16)))) (vstore (vec i8 16) dp i v0) (vstore (vec i8 16) dp (+ i 16) v1))
-                    (set! i (+ i 32)))
-                  (if (< i n)
-                    (let
-                      ((t0 (vec i8 16) (vload (vec i8 16) sp (- n 32))) (t1 (vec i8 16) (vload (vec i8 16) sp (- n 16))))
-                      (vstore (vec i8 16) dp (- n 32) t0)
-                      (vstore (vec i8 16) dp (- n 16) t1))))
-                (portable (memcpy dp sp n)))
-              (ret nv))))))
+    (parse-s "rt_lib_ffi_find_byte" ((pv val) (ov val) (ev val) (cv val)) (val) (attrs noguard no-tc)
+      "(routine \"rt_lib_ffi_find_byte\" ((pv val) (ov val) (ev val) (cv val)) -> (val) (attrs noguard
+        no-tc) ($x9 (wp (val->i64 pv) wo (val->i64 ov) we (val->i64 ev) wc (val->i64 cv)) ($x14 (or (!=
+        (and (or (or wp wo) (or we wc)) 7) 0) (<= wp 0) (< wo 0) (< we wo) (u> we 2147483648) (u> wc
+        2040)) (i64->val 15)) (let ((sp ptr (i64->ptr (shr wp 3))) ($x2 pos (shr wo 3) slen (shr we 3)
+        target (shr wc 3))) ($x14 (> (- slen pos) 1024) (i64->val 15)) (impl (x86-64 (if (<= (+ pos 16)
+        slen) (let ((vt (vec i8 16) (vbcast (vec i8 16) target))) (while (<= (+ pos 32) slen) (let* ((v0
+        (vec i8 16) (veq (vload (vec i8 16) sp pos) vt)) (v1 (vec i8 16) (veq (vload (vec i8 16) sp (+ pos
+        16)) vt))) (if (!= (vmask (vor v0 v1)) 0) (let ((ma i64 (vmask v0))) (if (!= ma 0) (ret (fix-word
+        (shl (+ pos (ctz ma)) 3))) (ret (fix-word (shl (+ (+ pos 16) (ctz (vmask v1))) 3))))))) (set! pos
+        (+ pos 32))) (if (<= (+ pos 16) slen) ($x9 (m (vmask (veq (vload (vec i8 16) sp pos) vt))) (if (!=
+        m 0) (ret (fix-word (shl (+ pos (ctz m)) 3)))) (set! pos (+ pos 16))))))) (portable (progn)))
+        (while (< pos slen) (if (== (zext i64 (load i8 sp pos)) target) (ret (fix-word (shl pos 3))))
+        (set! pos (+ pos 1))) (ret (i64->val -8)))))")
+    (parse-s "rt_lib_ffi_crc32c" ((pv val) (nv val)) (val) (attrs noguard no-tc)
+      "(routine \"rt_lib_ffi_crc32c\" ((pv val) (nv val)) -> (val) (attrs noguard no-tc) ($x9 (wp (val->i64
+        pv) wn (val->i64 nv)) ($x14 (or (!= (and (or wp wn) 7) 0) (<= wp 0) (u> wn 2147483648)) (i64->val
+        15)) ($x9 (c (call \"rt_crc32c_raw\" 0 (shr wp 3) (shr wn 3))) (ret (fix-word (shl (and c
+        4294967295) 3))))))")
+    (parse-s "rt_lib_ffi_memeq" ((p1v val) (o1v val) (p2v val) (o2v val) (nv val)) (val) (attrs noguard no-tc)
+      "(routine \"rt_lib_ffi_memeq\" ((p1v val) (o1v val) (p2v val) (o2v val) (nv val)) -> (val) (attrs
+        noguard no-tc) ($x9 (wp1 (val->i64 p1v) wo1 (val->i64 o1v) wp2 (val->i64 p2v) wo2 (val->i64 o2v)
+        wn (val->i64 nv)) ($x14 (or (!= (and (or (or wp1 wo1) (or wp2 (or wo2 wn))) 7) 0) (<= wp1 0) (<=
+        wp2 0) (<= wo1 (- 0 wp1)) (<= wo2 (- 0 wp2)) (u> wn 2147483648)) (i64->val 15)) ($x8 (n (shr wn 3)
+        a1 (+ (shr wp1 3) (sar wo1 3)) a2 (+ (shr wp2 3) (sar wo2 3))) (if (or (== n 0) (== a1 a2)) (ret
+        (load val (i64->ptr (sym-addr \"rt_val_t\")) 0))) ($x14 (> n 1024) (i64->val 15)) (let ((p1 ptr
+        (i64->ptr a1)) (p2 ptr (i64->ptr a2)) (i i64 0)) (impl (x86-64 (while (<= (+ i 16) n) (if (!=
+        (vmask (veq (vload (vec i8 16) p1 i) (vload (vec i8 16) p2 i))) 65535) (ret (nil))) (set! i (+ i
+        16)))) (portable (progn))) (while (<= (+ i 8) n) (if (!= (load i64 p1 i) (load i64 p2 i)) (ret
+        (nil))) (set! i (+ i 8))) (while (< i n) (if (!= (zext i64 (load i8 p1 i)) (zext i64 (load i8 p2
+        i))) (ret (nil))) (set! i (+ i 1))) (ret (load val (i64->ptr (sym-addr \"rt_val_t\")) 0))))))")
+    (parse-s "rt_lib_ffi_memcpy" ((dstv val) (srcv val) (nv val)) (val) (attrs noguard no-tc)
+      "(routine \"rt_lib_ffi_memcpy\" ((dstv val) (srcv val) (nv val)) -> (val) (attrs noguard no-tc) ($x9
+        (wd (val->i64 dstv) ws (val->i64 srcv) wn (val->i64 nv)) ($x14 (or (!= (and (or (or wd ws) wn) 7)
+        0) (<= wd 0) (<= ws 0) (u> wn 8192)) (i64->val 15)) ($x9 (d (shr wd 3) s (shr ws 3) n (shr wn 3))
+        (if (== n 0) (ret nv)) (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s))) (if (u<= n 64) (progn
+        (if (u<= n 8) (if (u>= n 4) (let ((a0 i32 (load i32 sp 0)) (a1 i32 (load i32 sp (- n 4)))) (store
+        i32 dp 0 a0) (store i32 dp (- n 4) a1) (ret nv)) (if (u>= n 2) (let ((a0 i16 (load i16 sp 0)) (a1
+        i16 (load i16 sp (- n 2)))) (store i16 dp 0 a0) (store i16 dp (- n 2) a1) (ret nv)) (progn (store
+        i8 dp 0 (load i8 sp 0)) (ret nv))))) (if (u<= n 16) ($x9 (b0 (load i64 sp 0) b1 (load i64 sp (- n
+        8))) ($x3 dp 0 b0 (- n 8) b1) (ret nv))) (if (u<= n 32) (impl (x86-64 (let ((v0 (vec i8 16) (vload
+        (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp 0 v0)
+        (vstore (vec i8 16) dp (- n 16) v1) (ret nv))) (portable (progn (memcpy dp sp n) (ret nv)))))
+        (impl (x86-64 (let ((v0 (vec i8 16) (vload (vec i8 16) sp 0)) (v1 (vec i8 16) (vload (vec i8 16)
+        sp 16)) (v2 (vec i8 16) (vload (vec i8 16) sp (- n 32))) (v3 (vec i8 16) (vload (vec i8 16) sp (-
+        n 16)))) (vstore (vec i8 16) dp 0 v0) (vstore (vec i8 16) dp 16 v1) (vstore (vec i8 16) dp (- n
+        32) v2) (vstore (vec i8 16) dp (- n 16) v3) (ret nv))) (portable (progn (memcpy dp sp n) (ret
+        nv)))))) (let ((i i64 0)) (impl (x86-64 (while (<= (+ i 32) n) (let ((v0 (vec i8 16) (vload (vec
+        i8 16) sp i)) (v1 (vec i8 16) (vload (vec i8 16) sp (+ i 16)))) (vstore (vec i8 16) dp i v0)
+        (vstore (vec i8 16) dp (+ i 16) v1)) (set! i (+ i 32))) (if (< i n) (let ((t0 (vec i8 16) (vload
+        (vec i8 16) sp (- n 32))) (t1 (vec i8 16) (vload (vec i8 16) sp (- n 16)))) (vstore (vec i8 16) dp
+        (- n 32) t0) (vstore (vec i8 16) dp (- n 16) t1)))) (portable (memcpy dp sp n))) (ret nv))))))")
     (parse-s "rt_lib_ffi_memset" ((dstv val) (bv val) (nv val)) (val) (attrs noguard no-tc)
       "(routine \"rt_lib_ffi_memset\" ((dstv val) (bv val) (nv val)) -> (val) (attrs noguard no-tc) ($x9
       (wd (val->i64 dstv) wb (val->i64 bv) wn (val->i64 nv))
