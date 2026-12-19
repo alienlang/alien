@@ -175,22 +175,21 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
       var smax: Swift.Int64 = (vn.kind == 9) ? (oldList?.maxScroll ?? 0) : (matchedOld?.maxScroll ?? 0)
       var sjump: Swift.UInt32 = (vn.kind == 9) ? (oldList?.jumpSeq ?? 0) : (matchedOld?.jumpSeq ?? 0)
       var kids: [" app-name "Runtime.WireTree] = []; kids.reserveCapacity(node.kids.count)
-      if !fullReset, let mo = matchedOld, !mo.children.isEmpty {
-        var buckets: [_IdentKey: [" app-name "Runtime.WireTree]] = [:]
-        var heads: [_IdentKey: Swift.Int] = [:]
-        buckets.reserveCapacity(mo.children.count)
-        for oc in mo.children { buckets[Self.identKey(oc.vnode, oc.effKey), default: []].append(oc) }
-        for cl in node.kids {
-          let cv = cl.vn; let k = Self.identKey(cv, cv.key); var mk: " app-name "Runtime.WireTree? = nil
-          if let arr = buckets[k] {
-            let h = heads[k] ?? 0
-            if h < arr.count { mk = arr[h]; heads[k] = h + 1 }
+      if !fullReset, !node.kids.isEmpty, let mo = matchedOld, !mo.children.isEmpty {
+        let oldCh = mo.children; let oc = oldCh.count
+        if oc <= 64 {
+          var used: Swift.UInt64 = 0
+          for cl in node.kids {
+            let cv = cl.vn; let k = Self.identKey(cv, cv.key); var mk: " app-name "Runtime.WireTree? = nil
+            for j in 0..<oc { let b = Swift.UInt64(1) &<< j; if (used & b) == 0 && Self.identKey(oldCh[j].vnode, oldCh[j].effKey) == k { used |= b; mk = oldCh[j]; break } }
+            kids.append(try buildSub(cl, mk, cv.key, allowPrep))
           }
-          kids.append(try buildSub(cl, mk, cv.key, allowPrep))
+        } else {
+          var buckets: [_IdentKey: " app-name "Runtime.WireTree] = [:]; buckets.reserveCapacity(oc)
+          for c in oldCh { let k = Self.identKey(c.vnode, c.effKey); if buckets[k] == nil { buckets[k] = c } }
+          for cl in node.kids { let cv = cl.vn; kids.append(try buildSub(cl, buckets.removeValue(forKey: Self.identKey(cv, cv.key)), cv.key, allowPrep)) }
         }
-      } else {
-        for cl in node.kids { kids.append(try buildSub(cl, nil, cl.vn.key, allowPrep)) }
-      }
+      } else { for cl in node.kids { kids.append(try buildSub(cl, nil, cl.vn.key, allowPrep)) } }
       var rowKids: [" app-name "Runtime.WireTree] = []
       if allowPrep && vn.kind == 9, let pl = prepared[vn.listId] {
         sy = pl.clamped; smax = pl.maxSc; sjump = pl.jseq
@@ -198,24 +197,16 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
         if fullReset { sgen = 0 } else if bumped { sgen += 1 }
         if !pl.rows.isEmpty {
           rowKids.reserveCapacity(pl.rows.count)
-          var rBuckets: [_IdentKey: [" app-name "Runtime.WireTree]] = [:]
-          var rHeads: [_IdentKey: Swift.Int] = [:]
-          if !fullReset, let mo = matchedOld, !mo.rowChildren.isEmpty {
-            rBuckets.reserveCapacity(mo.rowChildren.count)
-            for orc in mo.rowChildren { rBuckets[Self.identKey(orc.vnode, orc.effKey), default: []].append(orc) }
-          }
+          let oldRw: [" app-name "Runtime.WireTree] = (!fullReset ? matchedOld?.rowChildren : nil) ?? []
+          let rc = oldRw.count; var usedR: Swift.UInt64 = 0; var rBuckets: [_IdentKey: " app-name "Runtime.WireTree] = [:]
+          if rc > 64 { rBuckets.reserveCapacity(rc); for orc in oldRw { let k = Self.identKey(orc.vnode, orc.effKey); if rBuckets[k] == nil { rBuckets[k] = orc } } }
           let ih = Swift.Int64(pl.itemH)
           for (off, rvn) in pl.rows.enumerated() {
             let q = Swift.Int64(off) * ih
             if q < 0 || q > 536870911 { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errOverflow) }
             let r = pl.firstIdx + Swift.Int64(off); var mrw: " app-name "Runtime.WireTree? = nil
-            if !rBuckets.isEmpty {
-              let k = Self.identKey(rvn, r)
-              if let arr = rBuckets[k] {
-                let h = rHeads[k] ?? 0
-                if h < arr.count { mrw = arr[h]; rHeads[k] = h + 1 }
-              }
-            }
+            if rc > 64 { mrw = rBuckets.removeValue(forKey: Self.identKey(rvn, r)) }
+            else if rc > 0 { let k = Self.identKey(rvn, r); for j in 0..<rc { let b = Swift.UInt64(1) &<< j; if (usedR & b) == 0 && Self.identKey(oldRw[j].vnode, oldRw[j].effKey) == k { usedR |= b; mrw = oldRw[j]; break } } }
             rowKids.append(try buildSub(try " app-name "Runtime.layoutRoot(rvn, pl.w, pl.itemH, curVp.scale), mrw, r, false))
           }
         }
@@ -273,7 +264,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     }
     var nextVp = vp
     nextVp.w = wQ4; nextVp.h = hQ4; nextVp.scale = scQ4; nextVp.safeTop = stQ4; nextVp.safeBot = sbQ4
-    if hooks.profile != 0 { nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4 }
+    nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4
     if !mounted && nextViewEpoch >= " app-name "Runtime.rolloverLimit { return }
     do {
       let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)

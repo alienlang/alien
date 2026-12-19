@@ -389,7 +389,7 @@
             job = queue.removeFirst()\n          }\n          var v: Any? = null; var err: Throwable? = null
           try { v = job.block() } catch (t: Throwable) { err = t }\n          synchronized(job) {
             job.resultVal = v; job.resultErr = err; job.done = true\n            (job as Object).notifyAll()\n          }\n        }\n      }
-      worker = Thread(null, run, threadName, 8L * 1024L * 1024L)\n      worker.isDaemon = true\n      worker.start()\n    }\n\n    @Suppress(\"UNCHECKED_CAST\")
+      worker = Thread(null, run, threadName, 8L * 1024L * 1024L)\n      worker.isDaemon = true\n      worker.start()\n    }\n\n    @kotlin.Suppress(\"UNCHECKED_CAST\")
     public fun <T> runSync(block: () -> T): T {\n      if (Thread.currentThread() === worker) return block()\n      val job = TurnJob { block() }
       synchronized(lock) {\n        if (closed) throw AlienTrap(AmStatus.ERR_UNAVAILABLE)\n        queue.addLast(job)\n        (lock as Object).notifyAll()\n      }
       synchronized(job) {\n        while (!job.done) { (job as Object).wait() }\n        val err = job.resultErr\n        if (err != null) throw err
@@ -649,7 +649,20 @@
         if (vn.lazyTotal > 0L && !hasRenderRow) throw AlienTrap(AmStatus.ERR_NO_ROW_RENDERER)\n        val rows = java.util.ArrayList<AlienVNode>()
         if (renderRowFn != null && lw.endIdx > lw.firstIdx) {\n          var r = lw.firstIdx\n          while (r < lw.endIdx) {
             rows.add(renderRowFn.invoke(vn.listId, r))\n            r += 1L\n          }\n        }\n        out[vn.listId] = PreparedList(lw, rows)\n      }
-      return out\n    }\n\n    fun buildNode(lay: LayNode, old: WireNode?, effKeyOverride: Long?): WireNode {\n      val vn = lay.vn
+      return out\n    }\n
+    private class WireKey(val k: Int, val key: Long, val aux: Long, val nk: ByteArray?) {
+      override fun equals(other: Any?): Boolean = other is WireKey && k == other.k && key == other.key && aux == other.aux &&
+        (if (nk == null) other.nk == null else (other.nk != null && nk.contentEquals(other.nk)))
+      override fun hashCode(): Int { val h = 31 * (31 * k + key.hashCode()) + aux.hashCode(); return if (nk != null) 31 * h + nk.contentHashCode() else h }
+    }
+    private fun keyOf(k: Int, key: Long, fid: Long, lid: Long, nk: ByteArray?): WireKey = WireKey(k, key, if (k == 6) fid else if (k == 9) lid else 0L, if (k == 12) nk else null)
+    private fun indexOld(pool: List<WireNode>?): HashMap<WireKey, WireNode>? {
+      if (pool == null || pool.size <= 64) return null
+      val m = HashMap<WireKey, WireNode>(pool.size * 2); for (oc in pool) m.putIfAbsent(keyOf(oc.kind, oc.effectiveKey, oc.fieldId, oc.listId, oc.nativeKind), oc); return m
+    }
+    private fun scanOld(pool: List<WireNode>, used: Long, k: Int, key: Long, fid: Long, lid: Long, nk: ByteArray?): Int {
+      for (j in pool.indices) if ((used and (1L shl j)) == 0L && wireIdentEq(pool[j], k, key, fid, lid, nk)) return j; return -1
+    }\n    fun buildNode(lay: LayNode, old: WireNode?, effKeyOverride: Long?): WireNode {\n      val vn = lay.vn
       val effKey = effKeyOverride ?: vn.key\n      val wid: Long = if (!fullReset && old != null) old.wireId else {
         if (nextId >= ROLLOVER_LIMIT) throw AlienTrap(AmStatus.ERR_EPOCH_EXHAUSTED)\n        val id = nextId; nextId += 1L; id\n      }
       var lhr = if (!fullReset && old != null) old.lastHostRev else 0L
@@ -657,23 +670,25 @@
       var sgen = if (fullReset) 0L else (oldList?.scrollGen ?: 0L)\n      var sseq = if (fullReset) 0L else (oldList?.lastSampleSeq ?: 0L)
       var sy = if (vn.kind == 9) (oldList?.scrollY ?: 0L) else (old?.scrollY ?: 0L)
       var smax = if (vn.kind == 9) (oldList?.maxScroll ?: 0L) else (old?.maxScroll ?: 0L)
-      var sjump = if (vn.kind == 9) (oldList?.jumpSeq ?: 0L) else (old?.jumpSeq ?: 0L)\n      var svel = 0
-      if (vn.kind == 9) stagedScrolls[vn.listId]?.let { sy = it.scrollY; sseq = it.sampleSeq; svel = it.velocity }\n      else if (vn.kind == 8) {
+      var sjump = if (vn.kind == 9) (oldList?.jumpSeq ?: 0L) else (old?.jumpSeq ?: 0L)
+      if (vn.kind == 9) stagedScrolls[vn.listId]?.let { sy = it.scrollY; sseq = it.sampleSeq }\n      else if (vn.kind == 8) {
         if (old != null) stagedSvs[old.wireId]?.let { sy = it }\n        smax = kotlin.math.max(0L, lay.contentH - lay.h.toLong())
         if (vn.jumpSeq > sjump) { sy = vn.jumpTargetQ4.coerceIn(0L, smax); sjump = vn.jumpSeq } else { sy = sy.coerceIn(0L, smax) }\n      }
-      val matched = HashSet<Long>()\n      fun findOld(pool: List<WireNode>?, k: Int, key: Long, fid: Long, lid: Long, nk: ByteArray?): WireNode? {
-        if (pool == null) return null\n        for (oc in pool) {\n          if (oc.wireId in matched) continue
-          if (wireIdentEq(oc, k, key, fid, lid, nk)) { matched.add(oc.wireId); return oc }\n        }\n        return null\n      }
-      val baseCh = java.util.ArrayList<WireNode>(lay.kids.size)\n      for (cl in lay.kids) {\n        val cv = cl.vn
-        val oc = findOld(old?.children, cv.kind, cv.key, cv.fieldId, cv.listId, vnodeNativeKind(cv))\n        baseCh.add(buildNode(cl, oc, null))\n      }
+      val rawCh = old?.children; val oldListCh = if (lay.kids.isNotEmpty() && rawCh != null && rawCh.isNotEmpty()) rawCh else null
+      val oldCh = indexOld(oldListCh); var usedCh = 0L; val baseCh = java.util.ArrayList<WireNode>(lay.kids.size)\n      for (cl in lay.kids) {\n        val cv = cl.vn; val nk = vnodeNativeKind(cv)
+        val oc = if (oldCh != null) oldCh.remove(keyOf(cv.kind, cv.key, cv.fieldId, cv.listId, nk))
+          else if (oldListCh != null) { val j = scanOld(oldListCh, usedCh, cv.kind, cv.key, cv.fieldId, cv.listId, nk); if (j >= 0) { usedCh = usedCh or (1L shl j); oldListCh[j] } else null } else null
+        baseCh.add(buildNode(cl, oc, null))\n      }
       val rowCh = java.util.ArrayList<WireNode>()\n      if (vn.kind == 9) {\n        val pl = preparedLists[vn.listId]\n        if (pl != null) {
-          val lw = pl.lw\n          sy = lw.clampedScroll; smax = lw.maxScroll; sjump = lw.stagedJumpSeq\n          val remount = (oldList != null) && (old == null)
-          val bumped = lw.genBumped || remount || sseq >= ROLLOVER_LIMIT\n          if (fullReset) { sgen = 0L; sseq = 0L }
-          else if (bumped) { sgen += 1L; sseq = 0L }\n          for (off in pl.rows.indices) {\n            layCheckQ4(off.toLong() * vn.lazyItemHQ4.toLong())
-            val r = lw.firstIdx + off.toLong()\n            val rvn = pl.rows[off]
-            val oc = findOld(old?.rowChildren, rvn.kind, r, rvn.fieldId, rvn.listId, vnodeNativeKind(rvn))
-            val rlay = layoutRoot(rvn, lay.w, vn.lazyItemHQ4, vp.scale)\n            rowCh.add(buildNode(rlay, oc, r))\n          }\n        }\n      }
-      val wn = WireNode(wid, vn, effKey, vnodeNativeKind(vn), lhr, sgen, sseq, sy, smax, sjump, baseCh, rowCh)\n      byId[wid] = wn\n      return wn\n    }\n
+          val lw = pl.lw; sy = lw.clampedScroll; smax = lw.maxScroll; sjump = lw.stagedJumpSeq
+          val bumped = lw.genBumped || ((oldList != null) && (old == null)) || sseq >= ROLLOVER_LIMIT\n          if (fullReset) { sgen = 0L; sseq = 0L } else if (bumped) { sgen += 1L; sseq = 0L }
+          val rawRw = old?.rowChildren; val oldListRw = if (pl.rows.isNotEmpty() && rawRw != null && rawRw.isNotEmpty()) rawRw else null
+          val oldRw = indexOld(oldListRw); var usedRw = 0L\n          for (off in pl.rows.indices) {\n            layCheckQ4(off.toLong() * vn.lazyItemHQ4.toLong())
+            val r = lw.firstIdx + off.toLong(); val rvn = pl.rows[off]; val nk = vnodeNativeKind(rvn)
+            val oc = if (oldRw != null) oldRw.remove(keyOf(rvn.kind, r, rvn.fieldId, rvn.listId, nk))
+              else if (oldListRw != null) { val j = scanOld(oldListRw, usedRw, rvn.kind, r, rvn.fieldId, rvn.listId, nk); if (j >= 0) { usedRw = usedRw or (1L shl j); oldListRw[j] } else null } else null
+            rowCh.add(buildNode(layoutRoot(rvn, lay.w, vn.lazyItemHQ4, vp.scale), oc, r))\n          }\n        }\n      }
+      val wn = WireNode(wid, vn, effKey, vnodeNativeKind(vn), lhr, sgen, sseq, sy, smax, sjump, baseCh, rowCh)\n      byId[wid] = wn; return wn\n    }\n
     fun reconcile(vt: ValidatedViewTree, oldTree: WireTree?): WireTree {\n      val mainOld = if (oldTree?.mainRoot != null && vt.mainRoot != null &&
         wireIdentEq(oldTree.mainRoot, vt.mainRoot.kind, vt.mainRoot.key, vt.mainRoot.fieldId, vt.mainRoot.listId, vnodeNativeKind(vt.mainRoot))) {
         oldTree.mainRoot\n      } else null\n      val mainRect = rootAvailRect(vp, profile, 0)

@@ -794,7 +794,7 @@
   ;; Convert hyphen/underscore-delimited MIR name into PascalCase or camelCase.
   (def- ident-loop ((s str) (i i64) (n i64) (cap-next bool) (first bool)
                     (acc (list str))) -> str
-    (if (fx>= i n) (let ((out (bytes-concat (reverse acc)))) (if (fx= (len out) 0) "v" out))
+    (if (fx>= i n) (let ((out (bytes-concat (reverse acc)))) (if (fx= (len out) 0) (if cap-next "V" "v") out))
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 45) (fx= b 95) (fx= b 47) (fx= b 46))
@@ -807,7 +807,7 @@
              (ident-loop s (fx+ i 1) n nil nil (cons (bytes-byte b) acc))))
           ((fx= b 63) (ident-loop s (fx+ i 1) n t nil (cons "Q" acc)))
           ((fx= b 33) (ident-loop s (fx+ i 1) n t nil (cons "Bang" acc)))
-          (t (ident-loop s (fx+ i 1) n t nil (cons (cat "x" (str b)) acc)))))))
+          (t (ident-loop s (fx+ i 1) n t nil (cons (cat (if cap-next "X" "x") (str b)) acc)))))))
   ;; Convert a MIR name to a deterministic PascalCase identifier.
   (def to-pascal-ident ((s str)) -> str (ident-loop s 0 (len s) t t nil))
   ;; Convert a MIR name to a deterministic camelCase identifier.
