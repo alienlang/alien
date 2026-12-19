@@ -1,6 +1,7 @@
 ;;; Zstandard literal sections and Huffman trees (RFC 8878, Sections 3.1.1.3.1 and 4.2).
 (module zstd_huff
-  (export Huff no-huff read-huff warm-huff literals literals-budget literals-u8-budget)
+  (export Huff no-huff read-huff warm-huff literals literals-budget literals-u8-budget
+          parse-literals-hdr decode-literals-into)
   (import compress_bytes :as b)
   (import zstd_fse :as f)
 
@@ -272,11 +273,10 @@
             (,ncur (fx- c1# (fx+ w2# (fxand (fxshr e3# 16) 15)))))
        ,body))
 
-  ;; 4-way interleaved 5-lookup/refill (20 bytes/iter, max 55 + 7 = 62 <= 64 bits) X1 decoder using sentinel-bit i64-ctz:
-  ;; overlaps 4 independent L1 loads every step with direct byte stores at oa+k (no accumulator regs).
-  (defmacro decode-quad-x1-5 (source table sh out left ap cp dp ep oa nap ncp ndp nep nout body)
+  ;; 4-way interleaved 4-lookup/refill (16 bytes/iter, max 44 + 7 = 51 <= 64 bits) X1 decoder using sentinel-bit i64-ctz
+  ;; and 4x u8-vec-set-u32 (replaces 20 byte stores with 4 dword stores -> <80 blocks, BMI2 shlx/shrx enabled!).
+  (defmacro decode-quad-x1-4 (source table sh out left ap cp dp ep oa nap ncp ndp nep nout body)
     `(let* ((sh# (u64 ,sh))
-            (oc# (fx+ ,oa ,left)) (od# (fx+ oc# ,left)) (oe# (fx+ od# ,left))
             (pA# (fxshr (fx- ,ap 57) 3)) (pC# (fxshr (fx- ,cp 57) 3))
             (pD# (fxshr (fx- ,dp 57) 3)) (pE# (fxshr (fx- ,ep 57) 3))
             (bA0# (u64-shl (u64-or (bytes-u64-at ,source pA#) 1) (u64-and (u64- 0 (u64 ,ap)) 7)))
@@ -285,53 +285,47 @@
             (bE0# (u64-shl (u64-or (bytes-u64-at ,source pE#) 1) (u64-and (u64- 0 (u64 ,ep)) 7)))
             ;; Step 0
             (kA0# (u64-and (u64-shr bA0# sh#) 2047)) (eA0# (i32-vec-ref ,table (if (fixnump kA0#) kA0# 0)))
-            (bA1# (u64-shl bA0# (u64 (fxand eA0# 15)))) ((o01# !u8-vec) (u8-vec-set ,out ,oa (fxshr eA0# 4)))
+            (bA1# (u64-shl bA0# (u64 (fxand eA0# 15)))) (wA0# (fxshr eA0# 4))
             (kC0# (u64-and (u64-shr bC0# sh#) 2047)) (eC0# (i32-vec-ref ,table (if (fixnump kC0#) kC0# 0)))
-            (bC1# (u64-shl bC0# (u64 (fxand eC0# 15)))) ((o02# !u8-vec) (u8-vec-set o01# oc# (fxshr eC0# 4)))
+            (bC1# (u64-shl bC0# (u64 (fxand eC0# 15)))) (wC0# (fxshr eC0# 4))
             (kD0# (u64-and (u64-shr bD0# sh#) 2047)) (eD0# (i32-vec-ref ,table (if (fixnump kD0#) kD0# 0)))
-            (bD1# (u64-shl bD0# (u64 (fxand eD0# 15)))) ((o03# !u8-vec) (u8-vec-set o02# od# (fxshr eD0# 4)))
+            (bD1# (u64-shl bD0# (u64 (fxand eD0# 15)))) (wD0# (fxshr eD0# 4))
             (kE0# (u64-and (u64-shr bE0# sh#) 2047)) (eE0# (i32-vec-ref ,table (if (fixnump kE0#) kE0# 0)))
-            (bE1# (u64-shl bE0# (u64 (fxand eE0# 15)))) ((o04# !u8-vec) (u8-vec-set o03# oe# (fxshr eE0# 4)))
+            (bE1# (u64-shl bE0# (u64 (fxand eE0# 15)))) (wE0# (fxshr eE0# 4))
             ;; Step 1
             (kA1# (u64-and (u64-shr bA1# sh#) 2047)) (eA1# (i32-vec-ref ,table (if (fixnump kA1#) kA1# 0)))
-            (bA2# (u64-shl bA1# (u64 (fxand eA1# 15)))) ((o11# !u8-vec) (u8-vec-set o04# (fx+ ,oa 1) (fxshr eA1# 4)))
+            (bA2# (u64-shl bA1# (u64 (fxand eA1# 15)))) (wA1# (fxor wA0# (fxshl (fxshr eA1# 4) 8)))
             (kC1# (u64-and (u64-shr bC1# sh#) 2047)) (eC1# (i32-vec-ref ,table (if (fixnump kC1#) kC1# 0)))
-            (bC2# (u64-shl bC1# (u64 (fxand eC1# 15)))) ((o12# !u8-vec) (u8-vec-set o11# (fx+ oc# 1) (fxshr eC1# 4)))
+            (bC2# (u64-shl bC1# (u64 (fxand eC1# 15)))) (wC1# (fxor wC0# (fxshl (fxshr eC1# 4) 8)))
             (kD1# (u64-and (u64-shr bD1# sh#) 2047)) (eD1# (i32-vec-ref ,table (if (fixnump kD1#) kD1# 0)))
-            (bD2# (u64-shl bD1# (u64 (fxand eD1# 15)))) ((o13# !u8-vec) (u8-vec-set o12# (fx+ od# 1) (fxshr eD1# 4)))
+            (bD2# (u64-shl bD1# (u64 (fxand eD1# 15)))) (wD1# (fxor wD0# (fxshl (fxshr eD1# 4) 8)))
             (kE1# (u64-and (u64-shr bE1# sh#) 2047)) (eE1# (i32-vec-ref ,table (if (fixnump kE1#) kE1# 0)))
-            (bE2# (u64-shl bE1# (u64 (fxand eE1# 15)))) ((o14# !u8-vec) (u8-vec-set o13# (fx+ oe# 1) (fxshr eE1# 4)))
+            (bE2# (u64-shl bE1# (u64 (fxand eE1# 15)))) (wE1# (fxor wE0# (fxshl (fxshr eE1# 4) 8)))
             ;; Step 2
             (kA2# (u64-and (u64-shr bA2# sh#) 2047)) (eA2# (i32-vec-ref ,table (if (fixnump kA2#) kA2# 0)))
-            (bA3# (u64-shl bA2# (u64 (fxand eA2# 15)))) ((o21# !u8-vec) (u8-vec-set o14# (fx+ ,oa 2) (fxshr eA2# 4)))
+            (bA3# (u64-shl bA2# (u64 (fxand eA2# 15)))) (wA2# (fxor wA1# (fxshl (fxshr eA2# 4) 16)))
             (kC2# (u64-and (u64-shr bC2# sh#) 2047)) (eC2# (i32-vec-ref ,table (if (fixnump kC2#) kC2# 0)))
-            (bC3# (u64-shl bC2# (u64 (fxand eC2# 15)))) ((o22# !u8-vec) (u8-vec-set o21# (fx+ oc# 2) (fxshr eC2# 4)))
+            (bC3# (u64-shl bC2# (u64 (fxand eC2# 15)))) (wC2# (fxor wC1# (fxshl (fxshr eC2# 4) 16)))
             (kD2# (u64-and (u64-shr bD2# sh#) 2047)) (eD2# (i32-vec-ref ,table (if (fixnump kD2#) kD2# 0)))
-            (bD3# (u64-shl bD2# (u64 (fxand eD2# 15)))) ((o23# !u8-vec) (u8-vec-set o22# (fx+ od# 2) (fxshr eD2# 4)))
+            (bD3# (u64-shl bD2# (u64 (fxand eD2# 15)))) (wD2# (fxor wD1# (fxshl (fxshr eD2# 4) 16)))
             (kE2# (u64-and (u64-shr bE2# sh#) 2047)) (eE2# (i32-vec-ref ,table (if (fixnump kE2#) kE2# 0)))
-            (bE3# (u64-shl bE2# (u64 (fxand eE2# 15)))) ((o24# !u8-vec) (u8-vec-set o23# (fx+ oe# 2) (fxshr eE2# 4)))
-            ;; Step 3
+            (bE3# (u64-shl bE2# (u64 (fxand eE2# 15)))) (wE2# (fxor wE1# (fxshl (fxshr eE2# 4) 16)))
+            ;; Step 3 + late oc/od/oe + 4x u32 stores + sentinel ctz cursor update
             (kA3# (u64-and (u64-shr bA3# sh#) 2047)) (eA3# (i32-vec-ref ,table (if (fixnump kA3#) kA3# 0)))
-            (bA4# (u64-shl bA3# (u64 (fxand eA3# 15)))) ((o31# !u8-vec) (u8-vec-set o24# (fx+ ,oa 3) (fxshr eA3# 4)))
+            (bA4# (u64-shl bA3# (u64 (fxand eA3# 15)))) ((o1# !u8-vec) (u8-vec-set-u32 ,out ,oa (fxor wA2# (fxshl (fxshr eA3# 4) 24))))
+            (oc# (fx+ ,oa ,left))
             (kC3# (u64-and (u64-shr bC3# sh#) 2047)) (eC3# (i32-vec-ref ,table (if (fixnump kC3#) kC3# 0)))
-            (bC4# (u64-shl bC3# (u64 (fxand eC3# 15)))) ((o32# !u8-vec) (u8-vec-set o31# (fx+ oc# 3) (fxshr eC3# 4)))
+            (bC4# (u64-shl bC3# (u64 (fxand eC3# 15)))) ((o2# !u8-vec) (u8-vec-set-u32 o1# oc# (fxor wC2# (fxshl (fxshr eC3# 4) 24))))
+            (od# (fx+ oc# ,left))
             (kD3# (u64-and (u64-shr bD3# sh#) 2047)) (eD3# (i32-vec-ref ,table (if (fixnump kD3#) kD3# 0)))
-            (bD4# (u64-shl bD3# (u64 (fxand eD3# 15)))) ((o33# !u8-vec) (u8-vec-set o32# (fx+ od# 3) (fxshr eD3# 4)))
+            (bD4# (u64-shl bD3# (u64 (fxand eD3# 15)))) ((o3# !u8-vec) (u8-vec-set-u32 o2# od# (fxor wD2# (fxshl (fxshr eD3# 4) 24))))
+            (oe# (fx+ od# ,left))
             (kE3# (u64-and (u64-shr bE3# sh#) 2047)) (eE3# (i32-vec-ref ,table (if (fixnump kE3#) kE3# 0)))
-            (bE4# (u64-shl bE3# (u64 (fxand eE3# 15)))) ((o34# !u8-vec) (u8-vec-set o33# (fx+ oe# 3) (fxshr eE3# 4)))
-            ;; Step 4 + sentinel ctz cursor update
-            (kA4# (u64-and (u64-shr bA4# sh#) 2047)) (eA4# (i32-vec-ref ,table (if (fixnump kA4#) kA4# 0)))
-            (bA5# (u64-shl bA4# (u64 (fxand eA4# 15)))) ((o41# !u8-vec) (u8-vec-set o34# (fx+ ,oa 4) (fxshr eA4# 4)))
-            (kC4# (u64-and (u64-shr bC4# sh#) 2047)) (eC4# (i32-vec-ref ,table (if (fixnump kC4#) kC4# 0)))
-            (bC5# (u64-shl bC4# (u64 (fxand eC4# 15)))) ((o42# !u8-vec) (u8-vec-set o41# (fx+ oc# 4) (fxshr eC4# 4)))
-            (kD4# (u64-and (u64-shr bD4# sh#) 2047)) (eD4# (i32-vec-ref ,table (if (fixnump kD4#) kD4# 0)))
-            (bD5# (u64-shl bD4# (u64 (fxand eD4# 15)))) ((o43# !u8-vec) (u8-vec-set o42# (fx+ od# 4) (fxshr eD4# 4)))
-            (kE4# (u64-and (u64-shr bE4# sh#) 2047)) (eE4# (i32-vec-ref ,table (if (fixnump kE4#) kE4# 0)))
-            (bE5# (u64-shl bE4# (u64 (fxand eE4# 15)))) ((,nout !u8-vec) (u8-vec-set o43# (fx+ oe# 4) (fxshr eE4# 4)))
-            (,nap (fx- (fxshl (fx+ pA# 8) 3) (i64-ctz bA5#)))
-            (,ncp (fx- (fxshl (fx+ pC# 8) 3) (i64-ctz bC5#)))
-            (,ndp (fx- (fxshl (fx+ pD# 8) 3) (i64-ctz bD5#)))
-            (,nep (fx- (fxshl (fx+ pE# 8) 3) (i64-ctz bE5#))))
+            (bE4# (u64-shl bE3# (u64 (fxand eE3# 15)))) ((,nout !u8-vec) (u8-vec-set-u32 o3# oe# (fxor wE2# (fxshl (fxshr eE3# 4) 24))))
+            (,nap (fx- (fxshl (fx+ pA# 8) 3) (i64-ctz bA4#)))
+            (,ncp (fx- (fxshl (fx+ pC# 8) 3) (i64-ctz bC4#)))
+            (,ndp (fx- (fxshl (fx+ pD# 8) 3) (i64-ctz bD4#)))
+            (,nep (fx- (fxshl (fx+ pE# 8) 3) (i64-ctz bE4#))))
        ,body))
 
   ;; Register-lean 1-lane X1 decoder: accumulates 4-byte word in unboxed u64 and updates cur incrementally so e0..e2
@@ -434,47 +428,50 @@
         (u8-x1-one s end floor64 c1 tab sh depth mask (fx+ pos 4) limit o1))
       (u8-res-refill s end (fx- floor64 64) cur depth mask tab (fx- limit pos) pos out)))
 
-  ;; Finishes all four independent stream tails directly into the single pre-allocated !u8-vec, returning (ok, u8-vec)
-  ;; with >= 32 bytes of readable slack past total (zero bytes-from-tvec copy!).
-  ;; When last == 0 (n = 6 or 9), verify the 4th stream carries no extra payload bits before its marker.
+  ;; Ensures an affine literal scratch buffer has at least `need` bytes, reusing it in-place whenever large enough.
+  (def- ensure-lit-buf ((buf !u8-vec) (need i64)) -> !u8-vec
+    (if (fx>= (u8-vec-len buf) need) buf (u8-vec-make need 0)))
+
+  ;; Finishes all four independent stream tails directly into the single pre-allocated !u8-vec, returning !u8-vec
+  ;; (len == 0 on error, else len == u0 >= total + 64). When last == 0, verifies the 4th stream has no extra bits.
   (def- quad4-tails-u8 ((s str) (tab2 (i32-vec 2048)) (qe QuadEnd)
                         (ap i64) (cp i64) (dp i64) (ep i64)
-                        (oa i64) (oc i64) (od i64) (oe i64) (out !u8-vec)) -> (values bool u8-vec)
+                        (oa i64) (oc i64) (od i64) (oe i64) (out !u8-vec)) -> !u8-vec
     (let* ((left (quadend-left qe)) (last (quadend-last qe)) (total (fx+ (fx* left 3) last))
            (depth (quadend-depth qe)) (mask (quadend-mask qe)) (orig (quadend-orig qe))
            (a (quadend-a qe)) (c (quadend-c qe)) (d (quadend-d qe)) (e (quadend-e qe)) (end (quadend-end qe))
            (u0 (u8-vec-len out))
            ((o1 !u8-vec) (u8-x2-one s c (fx+ (fxshl a 3) 64) ap tab2 depth mask orig oa left out)))
-      (if (not (fx= (u8-vec-len o1) u0)) (values nil (u8-vec-make 0 0))
+      (if (not (fx= (u8-vec-len o1) u0)) (u8-vec-make 0 0)
         (let (((o2 !u8-vec) (u8-x2-one s d (fx+ (fxshl c 3) 64) cp tab2 depth mask orig oc (fxshl left 1) o1)))
-          (if (not (fx= (u8-vec-len o2) u0)) (values nil (u8-vec-make 0 0))
+          (if (not (fx= (u8-vec-len o2) u0)) (u8-vec-make 0 0)
             (let (((o3 !u8-vec) (u8-x2-one s e (fx+ (fxshl d 3) 64) dp tab2 depth mask orig od (fx* left 3) o2)))
               (cond
-                ((not (fx= (u8-vec-len o3) u0)) (values nil (u8-vec-make 0 0)))
+                ((not (fx= (u8-vec-len o3) u0)) (u8-vec-make 0 0))
                 ((fx= last 0)
-                 (if (fx= ep (fxshl e 3)) (values t o3) (values nil (u8-vec-make 0 0))))
+                 (if (fx= ep (fxshl e 3)) o3 (u8-vec-make 0 0)))
                 (t
                  (let (((o4 !u8-vec) (u8-x2-one s end (fx+ (fxshl e 3) 64) ep tab2 depth mask orig oe total o3)))
-                   (if (fx= (u8-vec-len o4) u0) (values t o4) (values nil (u8-vec-make 0 0))))))))))))
+                   (if (fx= (u8-vec-len o4) u0) o4 (u8-vec-make 0 0)))))))))))
 
-  ;; Finishes all four X1 stream tails directly into out !u8-vec (zero build-tab2!).
-  (def- quad4-x1-tails-u8 ((s str) (qe QuadEnd) (ap i64) (cp i64) (dp i64) (ep i64) (oa i64) (out !u8-vec)) -> (values bool u8-vec)
+  ;; Finishes all four X1 stream tails directly into out !u8-vec (zero build-tab2!, len == 0 on error).
+  (def- quad4-x1-tails-u8 ((s str) (qe QuadEnd) (ap i64) (cp i64) (dp i64) (ep i64) (oa i64) (out !u8-vec)) -> !u8-vec
     (let* ((left (quadend-left qe)) (last (quadend-last qe)) (total (fx+ (fx* left 3) last))
            (depth (quadend-depth qe)) (mask (quadend-mask qe)) (orig (quadend-orig qe)) (sh (fx- 64 depth))
            (a (quadend-a qe)) (c (quadend-c qe)) (d (quadend-d qe)) (e (quadend-e qe)) (end (quadend-end qe))
            (u0 (u8-vec-len out))
            ((o1 !u8-vec) (u8-x1-one s c (fx+ (fxshl a 3) 64) ap orig sh depth mask oa left out)))
-      (if (not (fx= (u8-vec-len o1) u0)) (values nil (u8-vec-make 0 0))
+      (if (not (fx= (u8-vec-len o1) u0)) (u8-vec-make 0 0)
         (let (((o2 !u8-vec) (u8-x1-one s d (fx+ (fxshl c 3) 64) cp orig sh depth mask (fx+ oa left) (fxshl left 1) o1)))
-          (if (not (fx= (u8-vec-len o2) u0)) (values nil (u8-vec-make 0 0))
+          (if (not (fx= (u8-vec-len o2) u0)) (u8-vec-make 0 0)
             (let (((o3 !u8-vec) (u8-x1-one s e (fx+ (fxshl d 3) 64) dp orig sh depth mask (fx+ oa (fxshl left 1)) (fx* left 3) o2)))
               (cond
-                ((not (fx= (u8-vec-len o3) u0)) (values nil (u8-vec-make 0 0)))
+                ((not (fx= (u8-vec-len o3) u0)) (u8-vec-make 0 0))
                 ((fx= last 0)
-                 (if (fx= ep (fxshl e 3)) (values t o3) (values nil (u8-vec-make 0 0))))
+                 (if (fx= ep (fxshl e 3)) o3 (u8-vec-make 0 0)))
                 (t
                  (let (((o4 !u8-vec) (u8-x1-one s end (fx+ (fxshl e 3) 64) ep orig sh depth mask (fx+ oa (fx* left 3)) total o3)))
-                   (if (fx= (u8-vec-len o4) u0) (values t o4) (values nil (u8-vec-make 0 0))))))))))))
+                   (if (fx= (u8-vec-len o4) u0) o4 (u8-vec-make 0 0)))))))))))
 
   ;; Stores all 8 paused 4-stream cursors into the 32-byte trailer at the end of out so quad4-x2 stays 100% leaf.
   (def- quad4-exit ((out !u8-vec) (ap i64) (cp i64) (dp i64) (ep i64) (oac i64) (ode i64)) -> !u8-vec
@@ -497,28 +494,29 @@
            ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx- u 8) ep)))
       (u8-vec-set-u32 o4 (fx- u 4) oa)))
 
-  ;; Tail-recursive, zero-build-tab2 4-stream X1 Huffman decoder (20 bytes/iter, 1 shared oa cursor).
+  ;; Tail-recursive, zero-build-tab2 4-stream X1 Huffman decoder (16 bytes/iter via 4x u32 stores, 1 shared oa cursor).
   (def- quad4-x1 ((s str) (tab i32-vec) (sh i64) (left i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64) (oa i64) (olim i64) (out !u8-vec)) -> !u8-vec
     (if (and (fx<= oa olim)
              (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxshr ac64 30))
              (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxshr de64 30)))
-      (decode-quad-x1-5 s tab sh out left ap cp dp ep oa ap1 cp1 dp1 ep1 o4
-        (quad4-x1 s tab sh left ac64 de64 ap1 cp1 dp1 ep1 (fx+ oa 5) olim o4))
+      (decode-quad-x1-4 s tab sh out left ap cp dp ep oa ap1 cp1 dp1 ep1 o4
+        (quad4-x1 s tab sh left ac64 de64 ap1 cp1 dp1 ep1 (fx+ oa 4) olim o4))
       (quad4-x1-exit out ap cp dp ep oa)))
 
-  ;; Launches leaf quad4-x1 into one flat !u8-vec (+ 64 bytes slack/trailer) with 1-time dominating entry guards.
+  ;; Launches leaf quad4-x1 into reusable !u8-vec (+ 64 bytes slack/trailer) with 1-time dominating entry guards.
   (def- quad4-x1-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
                            (ap i64) (cp i64) (dp i64) (ep i64)
-                           (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64)) -> (values bool u8-vec)
+                           (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64) (buf0 !u8-vec)) -> !u8-vec
     (let* ((total (fx+ (fx* left 3) last))
            (qe (make-quadend a c d e end left last depth mask orig))
            (ac64 (fxor (fx+ (fxshl a 3) 64) (fxshl (fx+ (fxshl c 3) 64) 30)))
            (de64 (fxor (fx+ (fxshl d 3) 64) (fxshl (fx+ (fxshl e 3) 64) 30)))
-           (olim (fx- (b/min-size left last) 5))
+           (olim (fx- (b/min-size left last) 4))
            (slim (fxshl (len s) 3))
-           ((buf !u8-vec) (u8-vec-make (fx+ total 64) 0)))
-      (if (or (fx< olim 0) (fx< left 0) (fx< ap 64) (fx< cp 64) (fx< dp 64) (fx< ep 64)
+           ((buf !u8-vec) (ensure-lit-buf buf0 (fx+ total 64))))
+      (if (or (fx< olim 0) (fx< left 0) (fx> left 16777216) (fx< ap 64) (fx< cp 64) (fx< dp 64) (fx< ep 64)
+              (fx>= e 134217720)
               (fx> ap slim) (fx> cp slim) (fx> dp slim) (fx> ep slim)
               (fx> (fx+ olim (fx* left 3)) (fx- (u8-vec-len buf) 64)))
         (quad4-x1-tails-u8 s qe ap cp dp ep 0 buf)
@@ -548,10 +546,10 @@
                     (fxor oa1 (fxshl oc1 20)) (fxor od1 (fxshl oe1 20)) o4))
         (quad4-exit out ap cp dp ep oac ode))))
 
-  ;; Launches leaf quad4-x2 into one flat !u8-vec (+ 64 bytes slack/trailer) with 1-time IPA-visible entry guards.
+  ;; Launches leaf quad4-x2 into reusable !u8-vec (+ 64 bytes slack/trailer) with 1-time IPA-visible entry guards.
   (def- quad4-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
                         (ap i64) (cp i64) (dp i64) (ep i64) (tab2 (i32-vec 2048))
-                        (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64)) -> (values bool u8-vec)
+                        (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64) (buf0 !u8-vec)) -> !u8-vec
     (let* ((total (fx+ (fx* left 3) last))
            (se (fx- total 10))
            (qe (make-quadend a c d e end left last depth mask orig))
@@ -559,9 +557,10 @@
            (de64 (fxor (fx+ (fxshl d 3) 64) (fxshl (fx+ (fxshl e 3) 64) 30)))
            (oac0 (fxshl left 20))
            (ode0 (fxor (fxshl left 1) (fxshl (fx* left 3) 20))))
-      (let (((buf !u8-vec) (u8-vec-make (fx+ total 64) 0))
+      (let (((buf !u8-vec) (ensure-lit-buf buf0 (fx+ total 64)))
             (slim (fxshl (len s) 3)))
-        (if (or (fx< left 10) (fx< last 10) (fx< se 0)
+        (if (or (fx< left 10) (fx> left 16777216) (fx< last 10) (fx> last 67108864)
+                (fx< se 0) (fx> se 134217728) (fx>= e 134217720)
                 (fx< ap 64) (fx< cp 64) (fx< dp 64) (fx< ep 64)
                 (fx> ap slim) (fx> cp slim) (fx> dp slim) (fx> ep slim)
                 (fx> (fx* left 3) total)
@@ -579,113 +578,122 @@
                  (oe1 (u8-vec-u32-at o0 (fx- u 4))))
             (quad4-tails-u8 s tab2 qe ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 o0))))))
 
-  ;; Decodes four short streams directly into one padded !u8-vec (n + 32 bytes) using pre-validated cursors.
+  ;; Decodes four short streams directly into reusable padded !u8-vec (>= n + 64 bytes, len == 0 on error).
   (def- small-four-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
                        (ap i64) (cp i64) (dp i64) (ep i64)
-                       (depth i64) (mask i64) (tab i32-vec) (k i64) (last i64) (n i64)) -> (values bool u8-vec)
-    (let* ((u0 (fx+ n 32))
-           ((o1 !u8-vec) (u8-res-refill s c (fxshl a 3) ap depth mask tab k 0 (u8-vec-make u0 0))))
-      (if (not (fx= (u8-vec-len o1) u0)) (values nil (u8-vec-make 0 0))
+                       (depth i64) (mask i64) (tab i32-vec) (k i64) (last i64) (n i64) (buf0 !u8-vec)) -> !u8-vec
+    (let* (((buf !u8-vec) (ensure-lit-buf buf0 (fx+ n 64)))
+           (u0 (u8-vec-len buf))
+           ((o1 !u8-vec) (u8-res-refill s c (fxshl a 3) ap depth mask tab k 0 buf)))
+      (if (not (fx= (u8-vec-len o1) u0)) (u8-vec-make 0 0)
         (let (((o2 !u8-vec) (u8-res-refill s d (fxshl c 3) cp depth mask tab k k o1)))
-          (if (not (fx= (u8-vec-len o2) u0)) (values nil (u8-vec-make 0 0))
+          (if (not (fx= (u8-vec-len o2) u0)) (u8-vec-make 0 0)
             (let (((o3 !u8-vec) (u8-res-refill s e (fxshl d 3) dp depth mask tab k (fxshl k 1) o2)))
               (cond
-                ((not (fx= (u8-vec-len o3) u0)) (values nil (u8-vec-make 0 0)))
+                ((not (fx= (u8-vec-len o3) u0)) (u8-vec-make 0 0))
                 ((fx= last 0)
-                 (if (fx= ep (fxshl e 3)) (values t o3) (values nil (u8-vec-make 0 0))))
+                 (if (fx= ep (fxshl e 3)) o3 (u8-vec-make 0 0)))
                 (t
                  (let (((o4 !u8-vec) (u8-res-refill s end (fxshl e 3) ep depth mask tab last (fx* k 3) o3)))
-                   (if (fx= (u8-vec-len o4) u0) (values t o4) (values nil (u8-vec-make 0 0))))))))))))
+                   (if (fx= (u8-vec-len o4) u0) o4 (u8-vec-make 0 0)))))))))))
 
-  ;; Decodes a single-stream Huffman literal section directly into a padded u8-vec (len >= n + 32).
-  ;; Uses X2 when tab2 is cached or n >= 8192, else fast leaf X1 with zero build-tab2.
-  (def- huff-stream-u8 ((s str) (p i64) (end i64) (tree Huff) (n i64) (reuse bool)) -> (values bool u8-vec Huff)
+  ;; Decodes a single-stream Huffman literal section directly into reusable padded !u8-vec (len == 0 on error).
+  (def- huff-stream-u8 ((s str) (p i64) (end i64) (tree Huff) (n i64) (buf0 !u8-vec)) -> !u8-vec
     (let ((cur (f/reverse-end s p end)))
-      (cond ((fx< cur 0) (values nil (u8-vec-make 0 0) tree))
-            ((fx= n 0) (values (fx= cur (fxshl p 3)) (u8-vec-make 32 0) tree))
-            ((fx< (fx- cur (fxshl p 3)) n) (values nil (u8-vec-make 0 0) tree))
+      (cond ((fx< cur 0) (u8-vec-make 0 0))
+            ((fx= n 0) (if (fx= cur (fxshl p 3)) (ensure-lit-buf buf0 64) (u8-vec-make 0 0)))
+            ((fx< (fx- cur (fxshl p 3)) n) (u8-vec-make 0 0))
             (t (let* ((depth (huff-depth tree)) (mask (fx- (fxshl 1 depth) 1))
-                      (tab (huff-tab tree)) (cached (huff-tab2 tree)) (u0 (fx+ n 32))
-                      (want-x2 (or (not (null cached)) (fx>= n 8192))))
-                 (if (not want-x2)
-                   (let (((o0 !u8-vec) (u8-x1-one s end (fx+ (fxshl p 3) 64) cur tab (fx- 64 depth) depth mask 0 n (u8-vec-make u0 0))))
-                     (if (fx= (u8-vec-len o0) u0) (values t o0 tree) (values nil (u8-vec-make 0 0) tree)))
-                   (let* ((tab2 (if (not (null cached)) cached (build-tab2 tab (fx- 11 depth) 0 (i32-vec-make 2048 0))))
-                          (tree2 (if (not (null cached)) tree (make-huff depth tab tab2)))
-                          ((o0 !u8-vec) (u8-x2-one s end (fx+ (fxshl p 3) 64) cur tab2 depth mask tab 0 n (u8-vec-make u0 0))))
-                     (if (fx= (u8-vec-len o0) u0) (values t o0 tree2) (values nil (u8-vec-make 0 0) tree2)))))))))
+                      (tab (huff-tab tree)) (tab2 (huff-tab2 tree))
+                      ((buf !u8-vec) (ensure-lit-buf buf0 (fx+ n 64)))
+                      (u0 (u8-vec-len buf))
+                      ((o0 !u8-vec) (if (null tab2)
+                                      (u8-x1-one s end (fx+ (fxshl p 3) 64) cur tab (fx- 64 depth) depth mask 0 n buf)
+                                      (u8-x2-one s end (fx+ (fxshl p 3) 64) cur tab2 depth mask tab 0 n buf))))
+                 (if (fx= (u8-vec-len o0) u0) o0 (u8-vec-make 0 0)))))))
 
-  ;; Decodes four independent streams directly into one padded u8-vec (len >= n + 32, zero bytes-from-tvec copy).
-  ;; Adaptively selects X1 (zero build-tab2) for fresh small literal blocks (< 8192 B) and X2 when amortized.
-  (def- four-streams-u8 ((s str) (p i64) (end i64) (tree Huff) (n i64) (reuse bool)) -> (values bool u8-vec Huff)
-    (if (or (fx< n 6) (fx> (fx+ p 6) end)) (values nil (u8-vec-make 0 0) tree)
+  ;; Decodes four independent streams directly into reusable padded !u8-vec (len == 0 on error).
+  (def- four-streams-u8 ((s str) (p i64) (end i64) (tree Huff) (n i64) (buf0 !u8-vec)) -> !u8-vec
+    (if (or (fx< n 6) (fx> (fx+ p 6) end)) (u8-vec-make 0 0)
       (let* ((a (fx+ p 6)) (c (fx+ a (bytes-u16-at s p))) (d (fx+ c (bytes-u16-at s (fx+ p 2))))
              (e (fx+ d (bytes-u16-at s (fx+ p 4)))) (k (fxshr (fx+ n 3) 2)) (last (fx- n (fx* k 3))))
-        (if (or (fx< last 0) (fx>= e end)) (values nil (u8-vec-make 0 0) tree)
+        (if (or (fx< last 0) (fx>= e end)) (u8-vec-make 0 0)
           (let ((ap (f/reverse-end s a c)) (cp (f/reverse-end s c d))
                 (dp (f/reverse-end s d e)) (ep (f/reverse-end s e end)))
             (if (or (fx< ap 0) (fx< cp 0) (fx< dp 0) (fx< ep 0)
                     (fx< (fx- ap (fxshl a 3)) k) (fx< (fx- cp (fxshl c 3)) k)
                     (fx< (fx- dp (fxshl d 3)) k) (fx< (fx- ep (fxshl e 3)) last))
-              (values nil (u8-vec-make 0 0) tree)
+              (u8-vec-make 0 0)
               (let* ((depth (huff-depth tree)) (size (fxshl 1 depth)) (mask (fx- size 1))
-                     (tab (huff-tab tree)) (cached (huff-tab2 tree))
-                     (want-x2 (or (not (null cached)) (fx>= n 8192))))
+                     (tab (huff-tab tree)) (tab2 (huff-tab2 tree)))
                 (cond
                   ((fx>= end 134217720)
-                   (bind ((ok bool) (decoded u8-vec)) (small-four-u8 s a c d e end ap cp dp ep depth mask tab k last n)
-                     (values ok decoded tree)))
-                  ((not want-x2)
+                   (small-four-u8 s a c d e end ap cp dp ep depth mask tab k last n buf0))
+                  ((null tab2)
                    (if (fx< n 48)
-                     (bind ((ok bool) (decoded u8-vec)) (small-four-u8 s a c d e end ap cp dp ep depth mask tab k last n)
-                       (values ok decoded tree))
-                     (bind ((ok bool) (decoded u8-vec)) (quad4-x1-start-u8 s a c d e end ap cp dp ep depth mask tab k last)
-                       (values ok decoded tree))))
+                     (small-four-u8 s a c d e end ap cp dp ep depth mask tab k last n buf0)
+                     (quad4-x1-start-u8 s a c d e end ap cp dp ep depth mask tab k last buf0)))
                   (t
-                   (let* ((tab2 (if (not (null cached)) cached (build-tab2 tab (fx- 11 depth) 0 (i32-vec-make 2048 0))))
-                          (tree2 (if (not (null cached)) tree (make-huff depth tab tab2))))
-                     (bind ((ok bool) (decoded u8-vec)) (quad4-start-u8 s a c d e end ap cp dp ep tab2 depth mask tab k last)
-                       (values ok decoded tree2))))))))))))
+                   (quad4-start-u8 s a c d e end ap cp dp ep tab2 depth mask tab k last buf0))))))))))
 
-  ;; Copies n bytes from string s[q..q+n) into a fresh padded u8-vec of length n + 32 (zero-alloc for short spans).
-  (def- raw-to-u8 ((s str) (q i64) (n i64) (dst !u8-vec) (i i64)) -> u8-vec
+  ;; Copies n bytes from string s[q..q+n) into reusable padded !u8-vec (zero-alloc for short spans).
+  (def- raw-to-u8 ((s str) (q i64) (n i64) (dst !u8-vec) (i i64)) -> !u8-vec
     (cond
       ((fx>= (fx- n i) 64) (u8-vec-copy-str dst i (sub s (fx+ q i) (fx+ q n))))
       ((fx<= (fx+ i 4) n) (raw-to-u8 s q n (u8-vec-set-u32 dst i (bytes-u32-at s (fx+ q i))) (fx+ i 4)))
       ((fx< i n) (raw-to-u8 s q n (u8-vec-set dst i (byte s (fx+ q i))) (fx+ i 1)))
       (t dst)))
 
-  ;; Zero-copy literals decoder returning a padded u8-vec (len >= n + 32) directly for inline u8-vec-copy sequence execution.
+  ;; Parses literal header and (if kind == 2) Huffman tree + adaptive X2 tab2 warmup without touching the literal buffer.
+  ;; Returns (err, kind, fmt, data-start, next-pos, lit-len, tree); negative next-pos signals max-out limit exceeded.
+  (def parse-literals-hdr ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 i64 i64 i64 i64 Huff)
+    (if (or (fx< p 0) (fx>= p end) (fx> end (len s)))
+      (values "zstd: missing literals header" 0 0 p p 0 prev)
+      (let* ((x (byte s p)) (kind (fxand x 3)) (fmt (fxand (fxshr x 2) 3)) (raw (fx< kind 2))
+             (hs (cond (raw (cond ((fx= fmt 1) 2) ((fx= fmt 3) 3) (t 1))) ((fx< fmt 2) 3) (t (fx+ fmt 2))))
+             (q (fx+ p hs)))
+        (if (fx> q end)
+          (values "zstd: truncated literals header" 0 0 p p 0 prev)
+          (let* ((h (b/le s p hs))
+                 (bits (cond ((fx< fmt 2) 10) ((fx= fmt 2) 14) (t 18)))
+                 (n (if raw (fxshr h (if (fx= hs 1) 3 4)) (fxand (fxshr h 4) (fx- (fxshl 1 bits) 1))))
+                 (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits))))
+                 (r (fx+ q k)))
+            (cond ((or (fx> n max) (fx> n 67108864)) (values msg 0 0 p -1 0 prev))
+                  ((fx> r end) (values "zstd: truncated literals" 0 0 p p 0 prev))
+                  ((fx< kind 2) (values "" kind fmt q r n prev))
+                  (t (bind ((tree Huff) (start i64)) (if (fx= kind 2) (read-huff s q r) (values prev q))
+                       (if (or (fx< start 0) (fx= (huff-depth tree) 0))
+                         (values "zstd: invalid Huffman tree" 0 0 p p 0 prev)
+                         (let* ((cached (huff-tab2 tree))
+                                (want-x2 (and (null cached) (fx>= n 8192) (or (fx= fmt 0) (fx< r 134217720))))
+                                (tree2 (if want-x2
+                                         (make-huff (huff-depth tree) (huff-tab tree)
+                                           (build-tab2 (huff-tab tree) (fx- 11 (huff-depth tree)) 0 (i32-vec-make 2048 0)))
+                                         tree)))
+                           (values "" kind fmt start r n tree2)))))))))))
+
+  ;; Decodes parsed literals directly into caller-owned reusable affine !u8-vec (returns len == 0 on Huffman error).
+  (def decode-literals-into ((s str) (kind i64) (fmt i64) (start i64) (r i64) (n i64) (tree Huff) (buf !u8-vec)) -> !u8-vec
+    (cond ((fx= kind 0) (raw-to-u8 s start n (ensure-lit-buf buf (fx+ n 64)) 0))
+          ((fx= kind 1) (u8-vec-fill (ensure-lit-buf buf (fx+ n 64)) 0 n (byte s start)))
+          ((fx= fmt 0) (huff-stream-u8 s start r tree n buf))
+          (t (four-streams-u8 s start r tree n buf))))
+
+  ;; Zero-copy literals decoder returning a fresh padded u8-vec (len >= n + 64) directly for legacy callers.
   (def literals-u8-budget ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff u8-vec i64)
-    (let ((empty (u8-vec-make 0 0)))
-      (if (or (fx< p 0) (fx>= p end) (fx> end (len s)))
-        (values "zstd: missing literals header" p prev empty 0)
-        (let* ((x (byte s p)) (kind (fxand x 3)) (fmt (fxand (fxshr x 2) 3)) (raw (fx< kind 2))
-               (hs (cond (raw (cond ((fx= fmt 1) 2) ((fx= fmt 3) 3) (t 1))) ((fx< fmt 2) 3) (t (fx+ fmt 2))))
-               (q (fx+ p hs)))
-          (if (fx> q end)
-            (values "zstd: truncated literals header" p prev empty 0)
-            (let* ((h (b/le s p hs))
-                   (bits (cond ((fx< fmt 2) 10) ((fx= fmt 2) 14) (t 18)))
-                   (n (if raw (fxshr h (if (fx= hs 1) 3 4)) (fxand (fxshr h 4) (fx- (fxshl 1 bits) 1))))
-                   (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits))))
-                   (r (fx+ q k)))
-              (cond ((or (fx> n max) (fx> n 67108864)) (values msg -1 prev empty 0))
-                    ((fx> r end) (values "zstd: truncated literals" p prev empty 0))
-                    ((fx= kind 0) (values "" r prev (raw-to-u8 s q n (u8-vec-make (fx+ n 32) 0) 0) n))
-                    ((fx= kind 1) (values "" r prev (u8-vec-fill (u8-vec-make (fx+ n 32) 0) 0 n (byte s q)) n))
-                    (t (bind ((tree Huff) (start i64)) (if (fx= kind 2) (read-huff s q r) (values prev q))
-                         (if (or (fx< start 0) (fx= (huff-depth tree) 0)) (values "zstd: invalid Huffman tree" p prev empty 0)
-                           (bind ((ok bool) (decoded u8-vec) (tree2 Huff))
-                             (if (fx= fmt 0) (huff-stream-u8 s start r tree n (fx= kind 3))
-                               (four-streams-u8 s start r tree n (fx= kind 3)))
-                             (if ok (values "" r tree2 decoded n)
-                               (values "zstd: invalid Huffman literals" p prev empty 0)))))))))))))
+    (bind ((err str) (kind i64) (fmt i64) (start i64) (r i64) (n i64) (tree Huff))
+          (parse-literals-hdr s p end prev max msg)
+      (if (or (fx< r 0) (fx> (len err) 0)) (values err r tree (u8-vec-make 0 0) 0)
+        (let (((decoded !u8-vec) (decode-literals-into s kind fmt start r n tree (u8-vec-make 0 0))))
+          (if (fx= (u8-vec-len decoded) 0)
+            (values "zstd: invalid Huffman literals" p prev (u8-vec-make 0 0) 0)
+            (values "" r tree decoded n))))))
 
   ;; Return literals or a nonempty error; a negative position specifically signals a size limit.
   (def literals-budget ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
     (bind ((err str) (r i64) (tree Huff) (u u8-vec) (n i64)) (literals-u8-budget s p end prev max msg)
-      (if (fx> (len err) 0) (values err r tree "" 0 0)
+      (if (or (fx< r 0) (fx> (len err) 0)) (values err r tree "" 0 0)
         (values "" r tree (if (fx= n 0) "" (bytes-from-tvec u 0 n)) 0 n))))
 
   ;; Preserve the legacy error position; only budget-aware callers use the limit sentinel.

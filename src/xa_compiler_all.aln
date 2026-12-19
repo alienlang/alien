@@ -47320,6 +47320,29 @@
          (nargs (if (and ks ki kj) (cons (list 'imm-sym "rt_str_range_to_sym_raw") (cdr args)) args)))
     (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) nargs facts src attrs) st0)))
 
+;; True when `idx-op` is defined by `h.fx.and` or `l.and` with a constant mask `m` satisfying `0 <= m < vlen`.
+(def- xa-air-h2l-mask-inb-p (idx-op (vlen i64) valtbl blocks) -> bool
+  (if (not (eq (xa-air-v-op-tag idx-op) 'var)) nil
+    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 idx-op) valtbl)))
+      (if (or (null ve) (not (or (equal (str (nth 5 ve)) "h.fx.and") (equal (str (nth 5 ve)) "l.and")))) nil
+        (let* ((b (nth 3 ve)) (i (nth 4 ve))
+               (ins (if (and (fx>= b 0) (fx< b (vec-len blocks)) (fx>= i 0) (fx< i (vec-len (xa-air-blk-insts (vec-ref blocks b)))))
+                      (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks b)) i) nil))
+               (as (if (null ins) nil (xa-air-inst-args ins))))
+          (if (not (fx= (xa-list-len as) 2)) nil
+            (let* ((f0 (if (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (cons t (xa-air-v-op-arg1 (nth 0 as))) (xa-air-h2l-const-fixnum (nth 0 as) valtbl blocks)))
+                   (f1 (if (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (cons t (xa-air-v-op-arg1 (nth 1 as))) (xa-air-h2l-const-fixnum (nth 1 as) valtbl blocks)))
+                   (c0 (if (pairp f0) (cdr f0) nil))
+                   (c1 (if (pairp f1) (cdr f1) nil)))
+              (or (and (xa-air-s3-fixnum-p c0) (fx>= c0 0) (fx< c0 vlen))
+                  (and (xa-air-s3-fixnum-p c1) (fx>= c1 0) (fx< c1 vlen))))))))))
+
+;; True when `idx-op` is statically proven in `[0, vlen)` for a static subtag-104 `vec` literal.
+(def- xa-air-h2l-cvi-inb-p (idx-op ck (vlen i64) valtbl blocks) -> bool
+  (or (and (not (null ck)) (fx< ck vlen))
+      (and (fx>= vlen 256) (xa-air-h2l-str-byte-idx-p idx-op valtbl))
+      (xa-air-h2l-mask-inb-p idx-op vlen valtbl blocks)))
+
 ;;; xa_air_lower_h2l_ops.aln
 ;;; Legalize AIR-H instructions with container, runtime call and floating-point fast paths.
 
@@ -49562,9 +49585,7 @@
          ;; slot directly (`v[-1]` of a length-4 vector is `v[3]`).
          (ck (if (null ck0) (xa-air-h2l-vs-negk dst st0) ck0))
          (nn (xa-air-h2l-idx-nonneg-p (nth 1 args) ck valtbl))
-         (cvi-inb (and (not (null cvi))
-                       (or (and (not (null ck)) (fx< ck (car cvi)))
-                           (and (xa-air-h2l-str-byte-idx-p (nth 1 args) valtbl) (fx>= (car cvi) 256)))))
+         (cvi-inb (and (not (null cvi)) (xa-air-h2l-cvi-inb-p (nth 1 args) ck (car cvi) valtbl blocks)))
          (cvi-fix (and (not (null cvi)) (cdr cvi))))
     (xa-air-h2l-emit-vec-ref (nth 0 args) (nth 1 args) is-i64 kfix1 nn kvn kv ck cvi-inb cvi-fix dst st0)))
 
@@ -49713,9 +49734,7 @@
       (kv
        (let* ((cvi (xa-air-h2l-const-vec-info a0 valtbl blocks st0))
               (kvn1 (or kvn (not (null cvi))))
-              (cvi-inb (and (not (null cvi))
-                            (or (and (not (null ck)) (fx< ck (car cvi)))
-                                (and (xa-air-h2l-str-byte-idx-p a1 valtbl) (fx>= (car cvi) 256)))))
+              (cvi-inb (and (not (null cvi)) (xa-air-h2l-cvi-inb-p a1 ck (car cvi) valtbl blocks)))
               (cvi-fix (and (not (null cvi)) (cdr cvi))))
          (xa-air-h2l-emit-vec-ref a0 a1 nil kf2 (xa-air-h2l-idx-nonneg-p a1 ck valtbl) kvn1 t ck cvi-inb cvi-fix dst st0)))
       ((and (not (xa-air-h2l-st-sz-p st0)) (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var) (not (null dst))
@@ -218799,10 +218818,6 @@ KJ U2 ^ !KJ0 xA8w
        (not (equal callee "rt_w1d_vec_writable"))
        (not (equal callee "rt_w1d_hash_seed"))
        (not (equal callee "rt_w1d_strbuf_writable"))
-       (not (equal callee "rt_w1f_u8_copy_fast"))
-       (not (equal callee "rt_w1d_u8_move"))
-       (not (equal callee "rt_x64_u8_copy_fast"))
-       (not (equal callee "rt_x64_u8_copy_avx512"))
        (not (equal callee "rt_b_equal"))
        (not (equal callee "rt_equal_bool"))
        (not (equal callee "rt_b_map_get"))

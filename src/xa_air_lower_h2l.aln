@@ -2932,3 +2932,26 @@
                  (xa-air-h2l-op-known-fix-p oa2 valtbl blocks) (xa-air-h2l-op-known-fix-p a2 valtbl blocks)))
          (nargs (if (and ks ki kj) (cons (list 'imm-sym "rt_str_range_to_sym_raw") (cdr args)) args)))
     (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) nargs facts src attrs) st0)))
+
+;; True when `idx-op` is defined by `h.fx.and` or `l.and` with a constant mask `m` satisfying `0 <= m < vlen`.
+(def- xa-air-h2l-mask-inb-p (idx-op (vlen i64) valtbl blocks) -> bool
+  (if (not (eq (xa-air-v-op-tag idx-op) 'var)) nil
+    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 idx-op) valtbl)))
+      (if (or (null ve) (not (or (equal (str (nth 5 ve)) "h.fx.and") (equal (str (nth 5 ve)) "l.and")))) nil
+        (let* ((b (nth 3 ve)) (i (nth 4 ve))
+               (ins (if (and (fx>= b 0) (fx< b (vec-len blocks)) (fx>= i 0) (fx< i (vec-len (xa-air-blk-insts (vec-ref blocks b)))))
+                      (xa-air-v-inst-at (xa-air-blk-insts (vec-ref blocks b)) i) nil))
+               (as (if (null ins) nil (xa-air-inst-args ins))))
+          (if (not (fx= (xa-list-len as) 2)) nil
+            (let* ((f0 (if (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (cons t (xa-air-v-op-arg1 (nth 0 as))) (xa-air-h2l-const-fixnum (nth 0 as) valtbl blocks)))
+                   (f1 (if (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (cons t (xa-air-v-op-arg1 (nth 1 as))) (xa-air-h2l-const-fixnum (nth 1 as) valtbl blocks)))
+                   (c0 (if (pairp f0) (cdr f0) nil))
+                   (c1 (if (pairp f1) (cdr f1) nil)))
+              (or (and (xa-air-s3-fixnum-p c0) (fx>= c0 0) (fx< c0 vlen))
+                  (and (xa-air-s3-fixnum-p c1) (fx>= c1 0) (fx< c1 vlen))))))))))
+
+;; True when `idx-op` is statically proven in `[0, vlen)` for a static subtag-104 `vec` literal.
+(def- xa-air-h2l-cvi-inb-p (idx-op ck (vlen i64) valtbl blocks) -> bool
+  (or (and (not (null ck)) (fx< ck vlen))
+      (and (fx>= vlen 256) (xa-air-h2l-str-byte-idx-p idx-op valtbl))
+      (xa-air-h2l-mask-inb-p idx-op vlen valtbl blocks)))
