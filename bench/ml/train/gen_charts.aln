@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/train/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator
 ;;; for AlienTrain-GPU dual-arch results (bench/ml/train/results_h100.json & results.json).
-;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;; Generates 6 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;;   - ml-train-h100-fp8-{light,dark}.svg
 ;;;   - ml-train-h100-{light,dark}.svg
 ;;;   - ml-train-a100-{light,dark}.svg
 ;;; Usage: ./build/alien-run --lib-dir lib bench/ml/train/gen_charts.aln [--root <dir>] [--check]
@@ -184,20 +185,27 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let* ((pa (parse-args (cdr (sys-argv)) "." nil))
          (root (nth 0 pa)) (chk (nth 1 pa))
+         (r-fp8 (j/decode (read-file (sh/path-join root "bench/ml/train/results_h100_fp8.json"))))
          (r-h100 (j/decode (read-file (sh/path-join root "bench/ml/train/results_h100.json"))))
          (r-a100 (j/decode (read-file (sh/path-join root "bench/ml/train/results.json"))))
+         (d-fp8 (if (car r-fp8) (cdr r-fp8) (error "parse h100 fp8 failed")))
          (d-h100 (if (car r-h100) (cdr r-h100) (error "parse h100 failed")))
          (d-a100 (if (car r-a100) (cdr r-a100) (error "parse a100 failed")))
          (out-dir (sh/path-join root "docs/assets/bench"))
-         (h-title "AlienTrain-GPU H100 (sm_90a): 5/5 #1 vs PyTorch")
+         (f-title "AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs torchao")
+         (f-sub "Native E4M3/E5M2, ABBA/BAAB vs PyTorch 2.17 + torchao Float8 (higher = better)")
+         (f-foot "Source: bench/ml/train/results_h100_fp8.json | 77/77 Lean 4 proofs | 114/114 0-spill")
+         (h-title "AlienTrain-GPU H100 BF16 (sm_90a): 5/5 #1 vs PyTorch")
          (h-sub "BF16+FP32 master, ABBA/BAAB vs PyTorch 2.17 + torch.compile (higher = better)")
          (h-foot "Source: bench/ml/train/results_h100.json | 63/63 Lean 4 proofs | 92/92 0-spill kernels")
          (a-title "AlienTrain-GPU A100 (sm_80): Training & RL vs PyTorch")
          (a-sub "BF16+FP32 master, ABBA/BAAB vs PyTorch 2.16 + torch.compile (higher = better)")
          (a-foot "Source: bench/ml/train/results.json | up to 62.7x faster cold start & -14.91 GiB VRAM"))
+    (emit-one (sh/path-join out-dir "ml-train-h100-fp8-light.svg") (build-card d-fp8 f-title f-sub f-foot nil) chk)
+    (emit-one (sh/path-join out-dir "ml-train-h100-fp8-dark.svg") (build-card d-fp8 f-title f-sub f-foot t) chk)
     (emit-one (sh/path-join out-dir "ml-train-h100-light.svg") (build-card d-h100 h-title h-sub h-foot nil) chk)
     (emit-one (sh/path-join out-dir "ml-train-h100-dark.svg") (build-card d-h100 h-title h-sub h-foot t) chk)
     (emit-one (sh/path-join out-dir "ml-train-a100-light.svg") (build-card d-a100 a-title a-sub a-foot nil) chk)
     (emit-one (sh/path-join out-dir "ml-train-a100-dark.svg") (build-card d-a100 a-title a-sub a-foot t) chk)
-    (print (if chk "[OK] all 4 AlienTrain-GPU SVG charts are up to date" "[OK] wrote 4 AlienTrain-GPU SVG charts"))
+    (print (if chk "[OK] all 6 AlienTrain-GPU SVG charts are up to date" "[OK] wrote 6 AlienTrain-GPU SVG charts"))
     0))
