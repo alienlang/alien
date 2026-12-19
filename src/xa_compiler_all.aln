@@ -223214,8 +223214,9 @@ HJ U2 ^ !HJ0 xA8w
                    (tail (if (or (not (null bks)) (cdr hr)) rest nil)))
               (cons (xa-append-fast pre-pro (xa-append-fast (car hr) (xa-append-fast s-ir tail))) (cdr r2)))))))))
 
-;; Scan `xs` ensuring no syscall/rep/indirect/TLS-stack ops and only `fn-lbl`, fatal traps, or (when `any-user-p`) direct non-`rt_` user callees.
-(def- xa-be-x64-crf-self-nogc-scan (xs (fn-lbl str) (any-user-p bool)) -> bool
+;; Scan `xs` ensuring no syscall/rep/indirect/TLS-stack ops and only `fn-lbl`, fatal traps, or (when `any-user-p` and
+;; trap-free) direct non-`rt_` user callees (never allowing a non-self user call alongside a fatal trap).
+(def- xa-be-x64-crf-self-nogc-scan (xs (fn-lbl str) (any-user-p bool) (has-other-p bool) (has-trap-p bool)) -> bool
   (if (null xs) t
     (let* ((ins (car xs)) (op (car ins)))
       (cond
@@ -223227,12 +223228,15 @@ HJ U2 ^ !HJ0 xA8w
           nil)
         ((fx= op 9)
           (let ((tgt (nth 1 ins)))
-            (if (and (stringp tgt)
-                     (or (equal tgt fn-lbl) (xa-be-x64-crf-nhr-fatal-trap-p tgt)
-                         (and any-user-p (not (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))))))
-              (xa-be-x64-crf-self-nogc-scan (cdr xs) fn-lbl any-user-p)
-              nil)))
-        (t (xa-be-x64-crf-self-nogc-scan (cdr xs) fn-lbl any-user-p))))))
+            (cond
+              ((not (stringp tgt)) nil)
+              ((equal tgt fn-lbl) (xa-be-x64-crf-self-nogc-scan (cdr xs) fn-lbl any-user-p has-other-p has-trap-p))
+              ((xa-be-x64-crf-nhr-fatal-trap-p tgt)
+               (if has-other-p nil (xa-be-x64-crf-self-nogc-scan (cdr xs) fn-lbl any-user-p has-other-p t)))
+              ((and any-user-p (not has-trap-p) (not (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))))
+               (xa-be-x64-crf-self-nogc-scan (cdr xs) fn-lbl any-user-p t has-trap-p))
+              (t nil))))
+        (t (xa-be-x64-crf-self-nogc-scan (cdr xs) fn-lbl any-user-p has-other-p has-trap-p))))))
 
 ;; Reachability walk checking that `want-epi` (`t` = post-prologue body, `nil` = pre-prologue shrink-wrap prefix)
 ;; reaches ONLY matching exits (matched epilogues iff `want-epi`, bare `(21)` iff `not want-epi`), never calls `(9 ...)`
@@ -223286,12 +223290,13 @@ HJ U2 ^ !HJ0 xA8w
         ((equal (car xs) '(18 5)) (let ((pm (xa-be-x64-crf-match-pro xs))) (if (null pm) nil (cdr pm))))
         (t (xa-be-x64-crf-after-pro (cdr xs)))))
 
-;; True when `air-fn` is `-O2` (`loop-opt`) with zero alloc/move/hp/sync/noreturn effects and zero capabilities (`nogc` pure/rw tree).
+;; True when `air-fn` is `-O2` (`loop-opt`) with computed zero alloc/move/hp/trap/div/sync/noreturn effects and zero caps.
 (def xa-be-x64-crf-nogc-fn-p (air-fn) -> bool
   (if (null air-fn) nil
     (let ((effs (xa-air-fn-effects air-fn)) (caps (xa-air-fn-caps air-fn)) (at (xa-air-fn-attrs air-fn)))
-      (and (numberp effs) (fx= (fxand effs 412) 0) (numberp caps) (fx= caps 0)
+      (and (numberp effs) (fx= (fxand effs 508) 0) (numberp caps) (fx= caps 0)
            (xa-air-v-has-attr-p at "loop-opt")
+           (not (xa-air-v-has-attr-p at "unfixed-eff"))
            (not (xa-air-v-has-attr-p at "ffi-export"))
            (not (xa-air-ra-blocks-have-handler-p (xa-air-fn-blocks air-fn) 0 (xa-air-v-nblks (xa-air-fn-blocks air-fn))))))))
 
@@ -223300,7 +223305,7 @@ HJ U2 ^ !HJ0 xA8w
   (let ((any-user-p (xa-be-x64-crf-nogc-fn-p air-fn)))
     (and (not has-trap-jmp) (fx= (fxand used-cs 12288) 0) (not (xa-be-x64-crf-has-heap-p saves))
          (pairp ir) (fx= (car (car ir)) 0) (stringp (nth 1 (car ir)))
-         (xa-be-x64-crf-self-nogc-scan ir (nth 1 (car ir)) any-user-p)
+         (xa-be-x64-crf-self-nogc-scan ir (nth 1 (car ir)) any-user-p nil nil)
          (let ((after (xa-be-x64-crf-after-pro ir)) (tails (xa-be-x64-pp-lbl-tails ir (map))))
            (and (not (null after)) (xa-be-x64-crf-exits-wl ir nil (map) tails saves nil 2048)
                 (xa-be-x64-crf-exits-wl after nil (map) tails saves t 2048))))))
@@ -458915,11 +458920,22 @@ HJ U2 ^ !HJ0 xA8w
       (xa-air-m4b-par-fused-lower-loop (cdr hfuncs) data-kinds bclo-tbl
         jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx meta1 (cons afn4 acc)))))
 
+;; Compile one AIR-L function in a fused parallel M4b worker (where whole-module `xa-air-l-fix-effects-opts` did not run),
+;; tagging `"unfixed-eff"` so backend passes like `xa-be-x64-crf-nogc-fn-p` fail closed instead of trusting `effects = 0`.
+(def- xa-air-m4b-compile-fused-fn (fn fn-lbl-map data-map mod target nogc-fns nhr-ctx)
+  (let* ((at (xa-air-fn-attrs fn))
+         (ufn (if (xa-air-v-has-attr-p at "unfixed-eff")
+                fn
+                (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                  (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
+                  (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (cons "unfixed-eff" at)))))
+    (xa-be-x64-compile-fn-with-facts-nhr ufn fn-lbl-map data-map mod nil nil target nil nogc-fns nhr-ctx)))
+
 ;; Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts.
 (def- xa-air-m4b-par-fused-be-loop (lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)
   (if (null lfuncs)
     (list mod sst sdefs)
-    (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car lfuncs) fn-lbl-map data-map mod nil nil target nil nogc-fns nhr-ctx)))
+    (let ((res (xa-air-m4b-compile-fused-fn (car lfuncs) fn-lbl-map data-map mod target nogc-fns nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -458953,7 +458969,7 @@ HJ U2 ^ !HJ0 xA8w
     (list mod sst sdefs t bclo-seen bclo-acc rt-acc nil)
     (let* ((afn3 (xa-air-m4b-lower-opt-jit-one (car hfuncs) data-kinds kd-ctx))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
-           (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
+           (res (xa-air-m4b-compile-fused-fn afn4 fn-lbl-map data-map mod target ptw-nogc nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -459001,7 +459017,7 @@ HJ U2 ^ !HJ0 xA8w
                   (cons rt-seen rt-acc)
                   (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
             (afn4b (if (and (not jit-p) (not jit1) (not (null kd-ctx)) (null (xa-cmod-sandbox-p mod))) (xa-air-opt-no-sb2-fn afn4) afn4))
-            (res (xa-be-x64-compile-fn-with-facts-nhr afn4b fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
+            (res (xa-air-m4b-compile-fused-fn afn4b fn-lbl-map data-map mod target ptw-nogc nhr-ctx)))
        (if (xa-air-err-p res)
          (error (cdr res))
          (let* ((payload (cdr res))
