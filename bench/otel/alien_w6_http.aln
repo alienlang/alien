@@ -47,6 +47,7 @@
 ;; Handle GET /bench with explicit method/path routing, W3C traceparent extraction, SERVER span, and 3 HTTP attributes.
 (def- handle-bench ((base-resp http/HttpResp) (not-found-resp http/HttpResp)
                     (base-hdrs (map str (or str (list str))))
+                    (http-attrs any)
                     (body str) (req http/HttpReq)) -> http/HttpResp !trace
   (cond
     ((not (and (equal (get req ':method) "GET") (equal (get req ':path) "/bench")))
@@ -61,10 +62,7 @@
                         ((res/Err _) ""))
                       "")))
        (otel-with-ctx in-ctx ts0 ""
-         (with-span-kind 2 "GET /bench"
-           (list (otel-kv-str "http.request.method" "GET")
-                 (otel-kv-str "url.path" "/bench")
-                 (otel-kv-i64 "http.response.status_code" 200))
+         (with-span-kind 2 "GET /bench" http-attrs
            (match (oct/otel-ctx-to-traceparent (otel-ctx-get))
              ((res/Ok out-tp)
               (http/acr-http-response 200 (put base-hdrs "traceparent" out-tp) body))
@@ -84,6 +82,9 @@
          (base-resp (http/acr-http-json 200 body))
          (not-found-resp (http/acr-http-json 404 "{\"error\":\"not_found\"}"))
          (base-hdrs (map "content-type" "application/json; charset=utf-8"))
+         (http-attrs (list (otel-kv-str "http.request.method" "GET")
+                           (otel-kv-str "url.path" "/bench")
+                           (otel-kv-i64 "http.response.status_code" 200)))
          (_otel (if (and (otel-enabled-p) (not (equal mode "off")))
                   (let ((me (self)))
                     (spawn otel-bg-actor (list me mode))
@@ -91,7 +92,7 @@
                   nil))
          (srv (http/acr-http-start port
                 (lambda ((req http/HttpReq)) -> http/HttpResp
-                  (handle-bench base-resp not-found-resp base-hdrs body req))
+                  (handle-bench base-resp not-found-resp base-hdrs http-attrs body req))
                 (map ':max-keep-alive-requests 100000 ':acceptors 4 ':reuseport t))))
     (if (null srv)
       (progn (print "FAIL: acr-http-start failed") 1)
