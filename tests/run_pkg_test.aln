@@ -5101,7 +5101,14 @@
             "--bin" (sh/path-join tmp-dir "trees_core")) nil nil)
     (run-modes repo-dir alien "trees --strict-types --caps none" "tests/trees_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "trees" "tests/trees_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "trees" "tests/trees_test.aln")
+    (run-modes repo-dir alien "swiss_map --strict-types --caps none" "tests/swiss_map_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED swiss_map" (all-modes))
+    (run-marker-check repo-dir "swiss_map -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/swiss_map_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "swiss_map" "tests/swiss_map_test.aln")))
 
 ;; Runs tests/binfmt_oracle_test.aln in one mode, passing [SKIP] through uncounted when host binutils is absent.
 (def run-binfmt-oracle-mode ((repo-dir str) (alien str) (mode sym) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
