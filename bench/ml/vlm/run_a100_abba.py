@@ -40,6 +40,10 @@ def parse_alien_bench(output: str) -> dict:
             res["W6_B16"] = {"name": "SigLIP B=16", "lat_ms": float(m6_16.group(1)), "img_s": float(m6_16.group(2))}
     if len(res) != 7:
         raise RuntimeError(f"Expected 7 AlienVLM benchmark rows (W1..W4, W5, W6_B1, W6_B16), parsed {sorted(res.keys())}")
+    for wk, row in res.items():
+        for fld, val in row.items():
+            if isinstance(val, (int, float)) and (not math.isfinite(val) or val <= 0.0):
+                raise RuntimeError(f"Invalid nonpositive/nonfinite AlienVLM metric {wk}.{fld}={val}")
     return res
 
 
@@ -74,7 +78,10 @@ def run_pt_rivals(qwen_dir: str, siglip_dir: str) -> dict:
                 torch.cuda.synchronize()
                 t1 = time.perf_counter()
                 if it >= 0:
-                    ts.append((t1 - t0) * 1000.0)
+                    dt = (t1 - t0) * 1000.0
+                    if not math.isfinite(dt) or dt <= 0.0:
+                        raise RuntimeError(f"PyTorch {tag} {key} invalid wall-clock sample: {dt}")
+                    ts.append(dt)
             m = statistics.median(ts)
             out[tag][key] = {"lat_ms": round(m, 3), "img_s": round(B * 1000.0 / m, 2)}
     del s_mod, s_comp
@@ -103,7 +110,10 @@ def run_pt_rivals(qwen_dir: str, siglip_dir: str) -> dict:
         ev1.record()
         torch.cuda.synchronize()
         if it >= 0:
-            ts.append(ev0.elapsed_time(ev1))
+            dt5 = float(ev0.elapsed_time(ev1))
+            if not math.isfinite(dt5) or dt5 <= 0.0:
+                raise RuntimeError(f"PyTorch W5 invalid CUDA event time: {dt5}")
+            ts.append(dt5)
     m5 = statistics.median(ts)
     out["pt_sdpa"]["W5"] = {"lat_ms": round(m5, 3), "img_s": round(8000.0 / m5, 2)}
 
@@ -124,10 +134,10 @@ def run_pt_rivals(qwen_dir: str, siglip_dir: str) -> dict:
         for it in range(-2, 5):
             ev0.record()
             with torch.no_grad():
-                g1 = q_mod.generate(**inp, max_new_tokens=1, do_sample=False)
+                g1 = q_mod.generate(**inp, max_new_tokens=1, do_sample=False, repetition_penalty=1.0, temperature=None, top_p=None, top_k=None)
             ev1.record()
             with torch.no_grad():
-                g64 = q_mod.generate(**inp, max_new_tokens=64, min_new_tokens=64, do_sample=False)
+                g64 = q_mod.generate(**inp, max_new_tokens=64, min_new_tokens=64, do_sample=False, repetition_penalty=1.0, temperature=None, top_p=None, top_k=None)
             ev2.record()
             torch.cuda.synchronize()
             n1 = int(g1.shape[1]) - in_len

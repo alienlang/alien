@@ -82,6 +82,7 @@ static inline int vlm_run_prefill(VlmEngine *eng, const VlmPrefillRequest *req, 
     }
 
     auto fail_drain = [&](int frc) -> int {
+        if (frc == VLM_ERR_CUDA) eng->poisoned = 1u;
         int drc = vlm_drain_stream(eng, err, "prefill_abort");
         if (drc != VLM_OK) return drc;
         vlm_set_err(err, frc, VLM_DMA_DRAINED, "prefill aborted");
@@ -165,9 +166,13 @@ static inline int vlm_run_prefill(VlmEngine *eng, const VlmPrefillRequest *req, 
         if (rc != VLM_OK) return rc;
     }
 
-    uint32_t active_pages = 0u;
-    for (uint32_t b = 0; b < B; ++b)
-        if (slots[b]->num_pages > active_pages) active_pages = slots[b]->num_pages;
+    uint32_t active_pages = 0u, row_need[VLM_QWEN_MAX_BATCH_CAP] = {0};
+    for (uint32_t b = 0; b < B; ++b) {
+        uint32_t np = (slots[b]->seq_len + req->rows[b].seq_len + 15u) / 16u;
+        if (np > slots[b]->num_pages) np = slots[b]->num_pages;
+        row_need[b] = np;
+        if (np > active_pages) active_pages = np;
+    }
     uint8_t *st_p = (uint8_t *)eng->h_stage;
     size_t o_ct = 0, b_ct = sizeof(h_ctrl);
     size_t o_p3 = o_ct + ((b_ct + 15u) & ~15u), b_p3 = pos_3d.size() * 4u;
@@ -178,8 +183,8 @@ static inline int vlm_run_prefill(VlmEngine *eng, const VlmPrefillRequest *req, 
     if (b_pt) {
         memset(st_p + o_pt, 0, b_pt);
         for (uint32_t b = 0; b < B; ++b)
-            if (slots[b]->num_pages)
-                memcpy(st_p + o_pt + (size_t)b * active_pages * 4u, slots[b]->page_ids, slots[b]->num_pages * 4u);
+            if (row_need[b])
+                memcpy(st_p + o_pt + (size_t)b * active_pages * 4u, slots[b]->page_ids, row_need[b] * 4u);
     }
     if (num_pairs) memcpy(st_p + o_sc, scatter_pairs.data(), b_sc);
     if (cudaMemcpyAsync(eng->d_ctrl, st_p + o_ct, b_ct, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||

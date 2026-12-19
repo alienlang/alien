@@ -89,7 +89,9 @@ int main(void) {
     EXPECT_EQ("reject_rgb_gt_64m", vlm_validate_config(&bad), 0);
     bad = q0; bad.llm_head_dim = 64u;
     EXPECT_EQ("reject_head_dim_64", vlm_validate_config(&bad), 0);
+    bad = q0; bad.window_size = 56u;
+    EXPECT_EQ("reject_window_size_56", vlm_validate_config(&bad), 0);
 
-    printf("[OK] AlienVLM live C11 conformance: 41/41 checks PASSED (vlm_arena_manifest.h == Lean 4 == Pure Alien)\n");
+    printf("[OK] AlienVLM live C11 conformance: 42/42 checks PASSED (vlm_arena_manifest.h == Lean 4 == Pure Alien)\n");
     return 0;
 }
