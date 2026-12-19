@@ -69,6 +69,8 @@ Pure Alien (zero Python) managing 230 outputs: 12 combined SVGs, 214 responsive 
 
 ---
 
+- **Official Benchmarked Languages:** **C** (`gcc`/`clang -O3`), **C++**, **Rust**, **Go**, **[Rattle](https://github.com/anthropics/rattle)** (`-O3 --whole-program --no-fallback` including proved AVX2/AVX-512 builds; [`bench/rattle/`](../bench/rattle/README.md)), **OCaml**, **Erlang/BEAM**, **Node.js V8 / Bun**, and **Python / NumPy / SciPy / PyTorch**.
+
 ## 2. Compile Time
 
 Cold build latency across all 7 languages for the full macro-free Mini-Alien core (see [Section 7](#7-token-efficiency-code--binary-footprint) for per-language LOC and token counts). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
@@ -227,6 +229,29 @@ Best round time (median of 5 runs on a 192-vCPU AMD EPYC Genoa KVM guest) reache
   - **Speedup:** 5.2x
 
 </details>
+
+### 3.1 Alien vs. Rattle (`anthropics/rattle`) Head-to-Head Scorecard
+
+Full methodology, per-row hardware counters, and disassembly-grounded root causes: **[`bench/rattle/README.md`](../bench/rattle/README.md)** · **[`bench/rattle/results.json`](../bench/rattle/results.json)** (Alien `-O2` vs [`anthropics/rattle`](https://github.com/anthropics/rattle) `-O3 --whole-program --no-fallback` including proved AVX2/AVX-512 `verdict` builds on pinned AMD EPYC 9654 Genoa).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/rattle-awfy-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/rattle-awfy-light.svg"><img src="assets/bench/rattle-awfy-light.svg" alt="Alien vs Rattle: AWFY 14/14 (1.231x Faster Geomean)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/rattle-toolchain-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/rattle-toolchain-light.svg"><img src="assets/bench/rattle-toolchain-light.svg" alt="Alien vs Rattle: Toolchain, Binary Size, Self-Compile and Core Systems" width="390"></picture>
+</p>
+
+- **Current Canonical Tally (`63` canonical rows across 5 categories; `soc` sweep-or-ceiling policy):** **23 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **38 `Active WIP (optimization in progress)`**.
+- **Category 1: AWFY 14/14 (`9 #1`, `5 Active WIP`, `1.231x` faster geomean vs Rattle best):**
+  - **Wins (`#1 vs Rattle`):** `Storage` (**4.46x**), `Mandelbrot` (**3.38x**), `Permute` (**2.07x**), `NBody` (**1.43x**), `Towers` (**1.43x**), `Sieve` (**1.42x**), `Richards` (**1.18x**), `Queens` (**1.05x**), `DeltaBlue` (**1.05x**).
+  - **Trailing (`Active WIP (optimization in progress)` until `soc`):** `List` (`1.120x`), `Bounce` (`1.245x`), `CD` (`1.253x`), `Havlak` (`1.678x`), `Json` (`2.202x`).
+- **Category 2: Alien Mesh Ray Tracer (`3/3 = 100% #1 vs Rattle and C`):** `bvh_torus_1t` (`45.57` vs `45.83 ms`), `mesh_render_640x480_1t` (**1.14x**), `mesh_render_640x480_8t` (**1.23x**, `7.60x` 8-core scaling).
+- **Category 3: 10 Core Systems & Stdlib Micros (`4 #1`, `1 Tie`, `6 Active WIP`):**
+  - **Wins & Tie:** `sha256_2m` (**4.61x**), `vec_i32` (**3.09x**), `json_xlang` (**1.17x**), `sexp_audit` (**1.10x**); `int_loop` (`Tie`, `1.004x`).
+  - **Trailing (`Active WIP (optimization in progress)` until `soc`):** `vec_f64_scalar` (`1.199x`), `text_i64` (`1.205x`), `vec_f64_simd` (`1.292x`), `fib42` (`1.734x`), `hashmap_u64` (`2.589x` flat / `10.15x` idiomatic `!map`), `sort_i64` (`5.888x` vs `sort_unstable`).
+- **Category 4: Rattle Flagship Examples (`0/25 #1`, `25 Active WIP (optimization in progress)` until `soc`):**
+  - `exprc` (`2` rows `Active WIP`: `eval` `1.520x`, `compile` `1.646x`), `rounding` (`1` row `Active WIP`: `6.897x`), `zlib` (`18` rows `Active WIP`: `1.106x-14.890x` vs AVX-512 `rattle_asm`; Alien uses **3.1x-6.1x** lower peak RSS and beats system `c_libz` on 12/18 rows), and `ray_tracer` (`4` rows `Active WIP`: `stairs`/`town` 1T & 8T `6.772x-10.977x` vs 8-wide AVX2 ray-packet BVH8).
+- **Category 5: Compiler, Binary Size, Startup & Self-Compile (`7 #1`, `1 Tie`, `2 Active WIP`):**
+  - **Wins & Tie:** Stripped `empty`/`hello` binaries (**5.52x** / **6.86x** smaller: `9.8` / `9.9 KB` vs `54.3` / `67.8 KB`), cold release compile `hello` (**3.51x-3.84x** faster) & `fib42` (**4.39x** faster), Stage-3 self-compile fixed point (**16.1 s** 1T vs **48.0 s** 24T = **2.98x** faster; **3.22x** smaller compiler binary), `startup_hello` (`1.40` vs `1.52 ms`), and `startup_empty` (`Tie`, `1.012x`).
+  - **Trailing (`Active WIP (optimization in progress)` until `soc`):** `compile_json_xlang` (`2.241x`) and `compile_awfy_all14` (`18.904x` 1T / `56.126x` 8T across 14 separate binaries).
 
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
 
