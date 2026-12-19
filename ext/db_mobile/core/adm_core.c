@@ -320,6 +320,7 @@ struct AdmShell {
     /* R1 direct per-thread handle ops (used when native engine is linked instead of serve_loop). */
     bool use_r1_direct;
     bool direct_caller_mode;
+    int32_t cached_profile_level;
     _Atomic bool mmap_enabled;
     pthread_t owner_tid;
     int64_t (*r1_open)(void);
@@ -2129,12 +2130,59 @@ static int32_t shell_call_seal(AdmShell *sh, AdmSealCallFn fn, void *arg, int64_
     return ADM_OK;
 }
 
-/* Execute one ADMQ message on an engine handle and read the full ADMR response into an allocated buffer. */
+/* Execute one ADMQ message on an engine handle and read the full ADMR response into an allocated buffer.
+ * In R1 direct mode uses single-call ADM_CMD_EXEC_READ into a 4 KiB buffer (1 FFI call instead of 2, enabling
+ * the zero-64KiB-copy OP-OPEN-SELECT fast path) with automatic resize + ADM_CMD_READ on short-buffer replies. */
 static int32_t engine_exec_and_read_alloc(AdmShell *sh, int64_t engine_handle,
                                           const uint8_t *req, size_t req_len,
                                           uint8_t **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0u;
+    if (sh->use_r1_direct && sh->r1_exec_into != NULL) {
+        size_t cap = 4096u;
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (buf == NULL) {
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
+        int64_t got = 0;
+        int32_t st = shell_call_r1(sh, ADM_CMD_EXEC_READ, engine_handle, (void *)(uintptr_t)req,
+                                   (int64_t)req_len, buf, (int64_t)cap, false, &got);
+        if (st != ADM_OK) {
+            free(buf);
+            return st;
+        }
+        if (got < -ADM_ABI_SHORT_BUF_BIAS) {
+            uint64_t mag = (uint64_t)(-(got + 1)) + 1u;
+            uint64_t need64 = (mag > (uint64_t)ADM_ABI_SHORT_BUF_BIAS) ? (mag - (uint64_t)ADM_ABI_SHORT_BUF_BIAS) : 0u;
+            if (need64 == 0u || need64 > ADM_ADMR_MAX_BYTES) {
+                free(buf);
+                return ADM_ERR_BAD_RECORD;
+            }
+            uint8_t *nbuf = (uint8_t *)realloc(buf, (size_t)need64);
+            if (nbuf == NULL) {
+                free(buf);
+                return ADM_ERR_CAPACITY_EXCEEDED;
+            }
+            buf = nbuf;
+            got = 0;
+            st = shell_call_cmd(sh, ADM_CMD_READ, engine_handle, buf, (int64_t)need64, false, &got);
+            if (st != ADM_OK) {
+                free(buf);
+                return st;
+            }
+        }
+        if (got < 0) {
+            free(buf);
+            return map_abi_error(got);
+        }
+        if (got < 16 || got > (int64_t)ADM_ADMR_MAX_BYTES) {
+            free(buf);
+            return ADM_ERR_BAD_RECORD;
+        }
+        *out_buf = buf;
+        *out_len = (size_t)got;
+        return ADM_OK;
+    }
     int64_t rlen = 0;
     int32_t st = shell_call_cmd(sh, ADM_CMD_EXEC, engine_handle, (void *)(uintptr_t)req,
                                 (int64_t)req_len, false, &rlen);
@@ -2375,9 +2423,18 @@ static int32_t shell_create_internal(const AdmConfig *cfg, const AdmEngineOps *o
         atomic_init(&sh->r1_req, 0u);
         atomic_init(&sh->r1_rep, 0u);
         atomic_init(&sh->r1_dead, 0u);
+        sh->cached_profile_level = (sh->ops.profile_level != NULL) ? (int32_t)sh->ops.profile_level() : -1;
+        /* Pre-warm direct-caller thread context once at shell creation so the first adm_db_open avoids TC mmap latency. */
+        if (sh->r1_open != NULL && sh->r1_close != NULL) {
+            int64_t warm_h = sh->r1_open();
+            if (warm_h > 0) {
+                (void)sh->r1_close(warm_h);
+            }
+        }
         sh->thread_running = true;
         sh->thread_started = true;
     } else if (sh->use_r1_direct || sh->ops.serve_loop != NULL) {
+        sh->cached_profile_level = (sh->ops.profile_level != NULL) ? (int32_t)sh->ops.profile_level() : -1;
         atomic_init(&sh->r1_req, 0u);
         atomic_init(&sh->r1_rep, 0u);
         atomic_init(&sh->r1_dead, 0u);
@@ -3560,7 +3617,9 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     }
     db->engine_handle = eh;
     db->vec_api_supported = false;
-    if (shell->ops.profile_level != NULL && shell->ops.profile_level() >= 3) {
+    int32_t prof_lvl = (shell->cached_profile_level >= 0) ? shell->cached_profile_level
+                     : ((shell->ops.profile_level != NULL) ? (int32_t)shell->ops.profile_level() : -1);
+    if (prof_lvl >= 3) {
         if (shell->use_r1_direct && shell->r1_vec_bind_inc != NULL) {
             ExtVecBindArg barg;
             barg.engine_handle = eh;
@@ -4351,6 +4410,28 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 /* VA cap full / ENOMEM / register table full: fall back transparently to bounded chunked load. */
             }
         }
+        uint8_t small_buf[4096];
+        bool fbuf_is_stack = false;
+        uint8_t *fbuf = NULL;
+        size_t got = 0u;
+        /* Fast single-open bounded read for small plaintext open files (genesis.adms, small log-N.adml):
+         * skips redundant fstatat, malloc, and LRU cache insertion while enforcing exact max_raw bounds. */
+        if (!db->sealed && !have_fsz) {
+            AdmStatus sst = adm_store_handle_read_small_ro(h, req_files[i], max_raw,
+                                                           small_buf, sizeof(small_buf), &fsz, &got);
+            if (sst == ADM_OK) {
+                have_fsz = true;
+                fbuf = small_buf;
+                fbuf_is_stack = true;
+            } else if (sst == ADM_ERR_CAPACITY_EXCEEDED) {
+                have_fsz = true; /* exact fsz > 4096 already known from fstat; fall through to chunk/heap path */
+            } else if (sst == ADM_ERR_BUSY) {
+                /* Fault hook armed: fall through to standard stat + LRU read path. */
+            } else {
+                st = (int32_t)sst;
+                goto fail_open;
+            }
+        }
         if (!have_fsz) {
             st = (int32_t)adm_store_handle_file_size(h, req_files[i], &fsz);
             if (st != ADM_OK || fsz > max_raw) {
@@ -4360,7 +4441,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         }
         /* Bounded <= 1 MiB OP-LOAD-CHUNK path for plaintext segments and unsealed WAL logs > 1 MiB
          * (supports segments up to 67,113,060 B and logs up to 16 MiB without whole-file C allocation). */
-        if (!db->sealed && fsz > ADM_LOAD_CHUNK_BYTES) {
+        if (!db->sealed && fbuf == NULL && fsz > ADM_LOAD_CHUNK_BYTES) {
             uint8_t *cbuf = (uint8_t *)malloc(ADM_LOAD_CHUNK_BYTES);
             if (cbuf == NULL) {
                 st = ADM_ERR_CAPACITY_EXCEEDED;
@@ -4369,9 +4450,9 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
             uint64_t off = 0u;
             while (off < fsz) {
                 size_t want = (size_t)((fsz - off > ADM_LOAD_CHUNK_BYTES) ? ADM_LOAD_CHUNK_BYTES : (fsz - off));
-                size_t got = 0u;
-                st = (int32_t)adm_store_handle_read_file(h, req_files[i], off, cbuf, want, &got);
-                if (st != ADM_OK || got == 0u) {
+                size_t cgot = 0u;
+                st = (int32_t)adm_store_handle_read_file(h, req_files[i], off, cbuf, want, &cgot);
+                if (st != ADM_OK || cgot == 0u) {
                     free(cbuf);
                     st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
                     goto fail_open;
@@ -4382,7 +4463,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 mv_put_str(&body, req_files[i]);
                 mv_put_int(&body, (int64_t)off);
                 mv_put_int(&body, (int64_t)fsz);
-                mv_put_bytes(&body, cbuf, got);
+                mv_put_bytes(&body, cbuf, cgot);
                 mv_put_bool(&body, false);
                 st = engine_send_op(shell, eh, ADM_OP_LOAD_CHUNK, &body, &resp, &rlen, &cur);
                 if (st != ADM_OK) {
@@ -4391,15 +4472,15 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 }
                 free(resp);
                 resp = NULL;
-                off += (uint64_t)got;
+                off += (uint64_t)cgot;
             }
             free(cbuf);
             any_non_inline = true;
             continue;
         }
-        uint8_t *fbuf = NULL;
-        size_t got = 0u;
-        if (db->sealed && fk == 0) {
+        if (fbuf != NULL) {
+            /* Already read into small_buf via adm_store_handle_read_small_ro. */
+        } else if (db->sealed && fk == 0) {
             int64_t skind = seal_lookup_seg_kind(db, req_files[i]);
             if (skind == 0) {
                 st = ADM_ERR_CORRUPT;
@@ -4450,14 +4531,19 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 continue;
             }
         } else {
-            fbuf = (uint8_t *)malloc((size_t)(fsz > 0u ? fsz : 1u));
-            if (fbuf == NULL) {
-                st = ADM_ERR_CAPACITY_EXCEEDED;
-                goto fail_open;
+            if (!db->sealed && fsz <= sizeof(small_buf)) {
+                fbuf = small_buf;
+                fbuf_is_stack = true;
+            } else {
+                fbuf = (uint8_t *)malloc((size_t)(fsz > 0u ? fsz : 1u));
+                if (fbuf == NULL) {
+                    st = ADM_ERR_CAPACITY_EXCEEDED;
+                    goto fail_open;
+                }
             }
             st = (int32_t)adm_store_handle_read_file(h, req_files[i], 0u, fbuf, (size_t)fsz, &got);
             if (st != ADM_OK) {
-                free(fbuf);
+                if (!fbuf_is_stack) free(fbuf);
                 goto fail_open;
             }
             if (db->sealed) {
@@ -4559,21 +4645,23 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
             free(fbuf);
             continue;
         }
+        bool do_fin = (i + 1u == req_cnt);
         body.len = 0u;
         body.oom = false;
         mv_put_list(&body, 4u);
         mv_put_int(&body, fk);
         mv_put_str(&body, req_files[i]);
         mv_put_bytes(&body, fbuf, got);
-        mv_put_bool(&body, (!any_non_inline && (i + 1u == req_cnt)));
+        mv_put_bool(&body, do_fin);
         if (db->sealed) adm_seal_wipe_bytes(fbuf, got);
-        free(fbuf);
+        if (!fbuf_is_stack) free(fbuf);
 
         st = engine_send_op(shell, eh, ADM_OP_LOAD, &body, &resp, &rlen, &cur);
         if (st != ADM_OK) {
             goto fail_open;
         }
-        if (!any_non_inline && (i + 1u == req_cnt)) {
+        if (do_fin) {
+            any_non_inline = false;
             uint32_t lcnt = 0u;
             int64_t flsn = 0;
             if (mv_rd_list(&cur, &lcnt) && lcnt >= 1u && mv_rd_int(&cur, &flsn) && flsn >= 0) {
@@ -5415,13 +5503,17 @@ static int32_t engine_exec_and_read_scratch(AdmDbHandle *db, const uint8_t *req,
     *out_len = 0u;
     AdmShell *sh = db->shell;
     if (sh->use_r1_direct) {
-        if (db->scratch_cap < 8192u) {
-            uint8_t *nbuf = (uint8_t *)realloc(db->scratch_buf, 8192u);
+        size_t want_cap = 8192u;
+        if (req_len > want_cap && req_len <= ADM_ADMR_MAX_BYTES) {
+            want_cap = req_len;
+        }
+        if (db->scratch_cap < want_cap) {
+            uint8_t *nbuf = (uint8_t *)realloc(db->scratch_buf, want_cap);
             if (nbuf == NULL) {
                 return ADM_ERR_CAPACITY_EXCEEDED;
             }
             db->scratch_buf = nbuf;
-            db->scratch_cap = 8192u;
+            db->scratch_cap = want_cap;
         }
         int64_t got = 0;
         int32_t st = shell_call_r1(sh, ADM_CMD_EXEC_READ, db->engine_handle,

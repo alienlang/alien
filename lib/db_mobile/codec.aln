@@ -15,6 +15,7 @@
     push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
     admw-encode admw-decode adml-write-frame-encode adml-write-frame-parts
+    ADMW-VERSION ops-admw-size push-ops-validated!
     admm-encode admm-decode
     adrs-encode adrs-decode
     mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
@@ -34,7 +35,7 @@
   (def- ADSC-VERSION () -> i64 1)
 
   ;; Write-batch frame payload format version (ADMW v1).
-  (def- ADMW-VERSION () -> i64 1)
+  (def ADMW-VERSION () -> i64 1)
 
   ;; Migrate frame payload format version (ADMM v1).
   (def- ADMM-VERSION () -> i64 1)
@@ -618,8 +619,12 @@
                   ((dbt/DbBytes b) (fx+ 5 (len b))))))
         (vals-enc-size vs (fx+ i 1) n bool-sz (fx+ acc sz)))))
 
+  ;; Push already-validated WriteOps directly into sb as canonical ADMW v1 op records (100% tail-recursive).
+  (def push-ops-validated! ((sb !strbuf) (ops (list WriteOp))) -> !strbuf
+    (push-ops! sb ops))
+
   ;; Exact ADMW payload byte size of already-validated WriteOps (100% tail-recursive).
-  (def- ops-admw-size ((ops (list WriteOp)) (acc i64)) -> i64
+  (def ops-admw-size ((ops (list WriteOp)) (acc i64)) -> i64
     (if (null ops)
       acc
       (let ((add (match (car ops)
@@ -1095,14 +1100,38 @@
   (def- push-mv-vals-pack! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-mv-vals-pack! (push-mv-val-pack! sb (vec-ref vs i)) vs (fx+ i 1) n)))
 
-  ;; Push one DbRow as ADMR Mv wire bytes into sb.
-  (def- push-row-mv-pack! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
-    (let* ((vs (dbt/dbrow-vals r)) (nc (vec-len vs))
-           ((s1 !strbuf) (strbuf-push-u32! sb 519))
+  ;; Push one DbRow as ADMR Mv wire bytes into sb using generic value encoding.
+  (def- push-row-mv-pack-gen! ((sb !strbuf) (r dbt/DbRow) (vs (vec dbt/DbVal)) (nc i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-u32! sb 519))
            ((s2 !strbuf) (strbuf-push-u16! s1 768))
            ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
            ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s3 7) nc)))
       (push-mv-vals-pack! s4 vs 0 nc)))
+
+  ;; Push one DbRow as ADMR Mv wire bytes into sb, with fast 3-col (int, int, str) specialization.
+  (def- push-row-mv-pack! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
+    (let* ((vs (dbt/dbrow-vals r)) (nc (vec-len vs)))
+      (if (not (fx= nc 3))
+        (push-row-mv-pack-gen! sb r vs nc)
+        (match (vec-ref vs 0)
+          ((dbt/DbInt v0)
+           (match (vec-ref vs 1)
+             ((dbt/DbInt v1)
+              (match (vec-ref vs 2)
+                ((dbt/DbText v2)
+                 (let* (((s1 !strbuf) (strbuf-push-u32! sb 519))
+                        ((s2 !strbuf) (strbuf-push-u16! s1 768))
+                        ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
+                        ((s4 !strbuf) (strbuf-push-u32! s3 775))
+                        ((s5 !strbuf) (strbuf-push-u16! s4 768))
+                        ((s6 !strbuf) (strbuf-push-u64! s5 v0))
+                        ((s7 !strbuf) (strbuf-push-u56! s6 (fxor 3 (fxshl (fxand v1 281474976710655) 8))))
+                        ((s8 !strbuf) (strbuf-push-u56! s7 (fxor (fxor (fxand (fxshr v1 48) 65535) 327680)
+                                                                 (fxshl (len v2) 24)))))
+                   (strbuf-push-str! s8 v2)))
+                (_ (push-row-mv-pack-gen! sb r vs nc))))
+             (_ (push-row-mv-pack-gen! sb r vs nc))))
+          (_ (push-row-mv-pack-gen! sb r vs nc))))))
 
   ;; Single-pass checked chunk packer: packs slots i..63 into sb while tracking live count and <= 64 KiB cap.
   ;; Returns (cnt . packed-or-nil) as a single pair (eliminates _rmv closure overhead on wasm32/x64/a64).

@@ -14,7 +14,8 @@
     mv-ok-resp mv-err-resp
     fast-decode-get-req fast-decode-write-req-vcache
     encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-range-body-checked
-    encode-delta-range-body encode-write-ok-resp encode-write-ok-resp-parts
+    encode-delta-range-body encode-write-ok-resp encode-write-ok-resp-parts encode-write-ok-resp-direct
+    WriteEmitSpec make-writeemitspec write-ok-resp-total emit-write-ok-spec
     i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
     dbval-to-mv mv-to-dbval mv-to-dbrow dbrows-to-mv
     mv-to-mobile-tables
@@ -771,6 +772,67 @@
   ;; Zero-copy OP-WRITE ADMR encoder accepting split ADML prefix `raw0` + u32 trailer `fcrc` (eliminates 85 KiB copy).
   (def encode-write-ok-resp-parts ((lsn i64) (raw0 str) (fcrc i64) (fbp bool) (tids (list i64))) -> str
     (enc-wok (fx+ lsn 0) raw0 t (fx+ fcrc 0) fbp tids))
+
+  ;; Single-buffer fused ADML(ADMW)+ADMR OP-WRITE OK response encoder: eliminates intermediate 85 KiB raw0 allocation.
+  (def encode-write-ok-resp-direct ((salt str) (lsn i64) (ops (list cd/WriteOp)) (plen i64)
+                                    (fbp bool) (tids (list i64))) -> str
+    (let* ((ntids (len tids)) (flen (fx+ plen 24))
+           (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
+      (cond
+        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
+         (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) "adms: error"))
+        ((fx> total (pr/ADMR-MAX-BYTES))
+         (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
+        (t
+         (let* (((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
+                (h16 (strbuf-to-str sbh))
+                (hcrc (crc32c-str (crc32c-str 0 salt 0 8) h16 0 16))
+                ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-byte!
+                                (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32!
+                                  (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) "ADMR") (pr/ADMP-VERSION))
+                                  total) (STATUS-OK)) 7) 4) 3) lsn) 6) flen))
+                ((s1 !strbuf) (strbuf-push-u32!
+                                (strbuf-push-u32!
+                                  (strbuf-push-str!
+                                    (strbuf-push-u32! (strbuf-push-str! s0 h16) hcrc)
+                                    "ADMW")
+                                  (cd/ADMW-VERSION))
+                                (len ops)))
+                ((s2 !strbuf) (cd/push-ops-validated! s1 ops))
+                ;; Compute fcrc over ADMW payload [55..55+plen) and incremental ADMR CRC32C (avoids extra 85 KiB copy).
+                (pre (strbuf-to-str s2))
+                (pre-len (fx+ 55 plen))
+                (fcrc (crc32c-str hcrc pre 55 plen))
+                (tlen (fx+ 6 (fx* ntids 9)))
+                (tail (strbuf-to-str
+                        (push-i64-list-mv!
+                          (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new tlen) (if fbp 2 1)) 7) ntids)
+                          tids)))
+                (c0 (crc32c-str 0 pre 0 pre-len))
+                (c1 (crc32c-str c0 (bytes-u32 fcrc) 0 4))
+                (crc (crc32c-str c1 tail 0 tlen))
+                ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! s2 fcrc) tail) crc)))
+           (strbuf-to-str s3))))))
+
+  ;; Deferred OP-WRITE OK response specification so native R1 encodes the ADML+ADMR buffer inside with-arena (0 GC!).
+  (struct WriteEmitSpec
+    (salt str)
+    (lsn i64)
+    (ops (list cd/WriteOp))
+    (plen i64)
+    (fbp bool)
+    (tids (list i64)))
+
+  ;; Exact byte length of an OP-WRITE OK ADMR response (or -1 if limits exceeded).
+  (def write-ok-resp-total ((plen i64) (tids (list i64))) -> i64
+    (let* ((ntids (len tids))
+           (total (fx+ 45 (fx+ (fx+ plen 24) (fx* ntids 9)))))
+      (if (or (fx> ntids (pr/ADMP-MAX-LIST-ITEMS)) (fx> total (pr/ADMR-MAX-BYTES))) -1 total)))
+
+  ;; Encode a WriteEmitSpec into a canonical ADMR OP-WRITE OK response (safe inside with-arena!).
+  (def emit-write-ok-spec ((sp WriteEmitSpec)) -> str
+    (encode-write-ok-resp-direct (writeemitspec-salt sp) (writeemitspec-lsn sp) (writeemitspec-ops sp)
+                                 (writeemitspec-plen sp) (writeemitspec-fbp sp) (writeemitspec-tids sp)))
 
   ;; Encode raw OP-GET Mv body [found-bool, row-or-null] without ADMR envelope or CRC (for in-process R1 API).
   (def encode-get-body ((r0 (? dbt/DbRow))) -> str
