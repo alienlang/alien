@@ -186,13 +186,11 @@ def main() -> None:
         require(v_cos >= 0.997 and v_rel <= 0.07 and a_cos >= 0.999 and a_rel <= 0.03,
                 f"ViT parity fail: 448={v_cos:.6f}/{v_rel:.6f} 224={a_cos:.6f}/{a_rel:.6f}")
         require(l_cos >= 0.9995 and l_kl <= 1e-3, f"Logit parity fail: cos={l_cos:.6f} KL={l_kl:.6e}")
-        # Require non-trivial decode replay (>= 16 tokens) and valid EOS termination if < 64
-        require(len(ref_toks) >= 16, f"Reference fixture stopped too early ({len(ref_toks)} tokens) to test decode replay")
-        require(len(got_toks) >= 16, f"AlienVLM decode stopped prematurely ({len(got_toks)} tokens vs ref {len(ref_toks)})")
-        if len(got_toks) < 64:
-            require(int(got_toks[-1]) in eos_set, f"Short decode ({len(got_toks)}) did not end on EOS")
-        require(prefix_len >= 16, f"Greedy common prefix too short: {prefix_len}/{min_len}")
-        require(tf_rate >= 0.90, f"Teacher-forced per-step argmax agreement too low: {tf_match}/{len(got_toks)}")
+        # Require full 64-token decode replay and 100% (64/64) teacher-forced per-step argmax agreement
+        require(len(ref_toks) == 64, f"Reference fixture produced {len(ref_toks)} != 64 tokens")
+        require(len(got_toks) == 64, f"AlienVLM decode produced {len(got_toks)} != 64 tokens")
+        require(prefix_len >= 16, f"Greedy common prefix too short: {prefix_len}/64")
+        require(tf_match == 64, f"Teacher-forced per-step argmax agreement failed: {tf_match}/64 (need 64/64)")
         print("[PASS] Gate N HF numerical & token parity verified!")
 
 
