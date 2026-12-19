@@ -247,6 +247,13 @@
        (cons '("rt_cli_emit_result" . "rt_cli_emit_result_nopair") a1))
       (t a1))))
 
+;; True when any quote entry in `quos` qualifies for the lazy static-quote DAG (short-circuits on first match).
+(def- xa-qs-any-static-p (quos)
+  (cond
+    ((null quos) nil)
+    ((xa-qs-static-p (cdr (car quos))) t)
+    (t (xa-qs-any-static-p (cdr quos)))))
+
 ;; Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
 (def xa-air-rt-compact-elf-alts-ext (u-refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p)
   (let* ((u-both (xa-append-fast u-refs u-all))
@@ -301,7 +308,9 @@
          (ubits (xa-air-rt-diet-scan-bits u-both 0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                          (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))))
-         (no-qs (or (null cmod) (null (xa-qs-static-quos (xa-cmod-xcmquos cmod) nil))))
+         (no-qs (and (not (null cmod))
+                     (not (xa-air-rt-in-list-p "rt_w2s_qs_pf_kick" u-both))
+                     (not (xa-qs-any-static-p (xa-cmod-xcmquos cmod)))))
          (scalar-p (and (not par-p) (not try-p) (not clo-p) (not arena-p) no-consts
                         (fx= (fxand ubits 16383) 0) (fx= (fxand ubits 16384) 0)
                         (xa-air-rt-cli-min-u-refs-ok-p u-both)))

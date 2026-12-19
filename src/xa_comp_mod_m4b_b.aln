@@ -128,8 +128,25 @@
 (def- xa-air-m4b-select-rt-tmpl (index u-refs roots bclo-tbl prep compact-p)
   (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p
     (if compact-p (xa-air-rt-standalone-jit-alts) nil) t))
+;; Prepend worker chunks' `symord`, `bigord`, and `quos` onto accumulators for read-only RT alias selection.
+(def- xa-air-m4b-overlay-chunk-lits (chunks idx n symord bigord quos)
+  (if (fx>= idx n)
+    (list symord bigord quos)
+    (let ((pch (at chunks idx)))
+      (xa-air-m4b-overlay-chunk-lits chunks (fx+ idx 1) n
+        (xa-rev-prepend (nth 6 pch) symord)
+        (xa-rev-prepend (nth 8 pch) bigord)
+        (xa-rev-prepend (nth 9 pch) quos)))))
+;; Overlay worker chunks' literals (`user-res-vec` + `top-cres`) onto `cmod` for read-only RT selection before chunk merge.
+(def- xa-air-m4b-cmod-for-rt-select (cmod chunks top-cres)
+  (let* ((s0 (if (null top-cres) (xa-cmod-xcmsymord cmod) (xa-rev-prepend (nth 6 top-cres) (xa-cmod-xcmsymord cmod))))
+         (b0 (if (null top-cres) (xa-cmod-xcmbigord cmod) (xa-rev-prepend (nth 8 top-cres) (xa-cmod-xcmbigord cmod))))
+         (q0 (if (null top-cres) (xa-cmod-xcmquos cmod) (xa-rev-prepend (nth 9 top-cres) (xa-cmod-xcmquos cmod))))
+         (ov (xa-air-m4b-overlay-chunk-lits chunks 0 (vec-len chunks) s0 b0 q0)))
+    (xa-cmod-upd cmod :symord (nth 0 ov) :bigord (nth 1 ov) :quos (nth 2 ov))))
 ;; `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces.
-(def- xa-air-m4b-stage2-rt-prep-tbl (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p bclo-tbl0)
+;; `cmod-sel` supplies the complete literal/quote view for RT selection while `cmod0b` receives emitted RT literals.
+(def- xa-air-m4b-stage2-rt-prep-tbl (u-refs cmod0b cmod-sel uses-jit-p bclo-refs0 has-quos-p jit-note-p prep compact-p bclo-tbl0)
   (let* ((bclo-tbl (if (null bclo-tbl0) (xa-air-rt-bclo-table) bclo-tbl0))
          (idx-only (and (pairp prep) (eq (car prep) 'idx)))
          (prep1 (if idx-only nil prep))
@@ -137,7 +154,7 @@
          (index (cond (idx-only (cdr prep))
                       ((null prep) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (xa-cmod-o2-p cmod0b)))
                       (t (at prep 5))))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep1 compact-p))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod-sel uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep1 compact-p))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
@@ -289,7 +306,7 @@
          (q-roots (if (or uses-jit-p (null lmod))
                     nil
                     (xa-air-m4b-mod-init-roots lfuncs (xa-air-mod-data lmod)))))
-    (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b uses-jit-p bclo-refs0 q-roots jit-note-p nil t bclo-tbl)))
+    (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod0b cmod0b uses-jit-p bclo-refs0 q-roots jit-note-p nil t bclo-tbl)))
 ;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
 ;; compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
 (def xa-air-m4b-stage2-rt-opts (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p)
@@ -968,7 +985,8 @@
             (xa-air-m4b-finish-unified-jit cmodp top-fn u-tasks-j top-task-j k-user id0 nil))
           (let* ((jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                  (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                 (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 uses-jit-p bclo-refs0 qs-roots jit-note-p nil t bclo-tbl))
+                 (cmod-sel (if uses-jit-p cmod-rt0 (xa-air-m4b-cmod-for-rt-select cmod-rt0 user-res-vec top-cres)))
+                 (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 cmod-sel uses-jit-p bclo-refs0 qs-roots jit-note-p nil t bclo-tbl))
                  (cmod0d (nth 0 s2))
                  (sst2 (nth 1 s2))
                  (bclo-refs (nth 2 s2))
@@ -1410,7 +1428,8 @@
                       (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                       ;; Keep RT label IDs strictly disjoint from all user + top worker IDs
                       (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 (* (+ k-user 3) 10000000))))
-                      (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 uses-jit-p bclo-refs0 qs-roots jit-note-p
+                      (cmod-sel (if uses-jit-p cmod-rt0 (xa-air-m4b-cmod-for-rt-select cmod-rt0 user-res-vec top-cres)))
+                      (s2 (xa-air-m4b-stage2-rt-prep-tbl u-refs cmod-rt0 cmod-sel uses-jit-p bclo-refs0 qs-roots jit-note-p
                             (if (null tmpl-idx) nil (cons 'idx tmpl-idx)) t bclo-tbl))
                       (cmod0d (nth 0 s2))
                       (sst2 (nth 1 s2))
