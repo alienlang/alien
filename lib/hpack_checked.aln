@@ -1,0 +1,307 @@
+;;; Pure, checked RFC 7541 HPACK prefix-integer & dynamic-table transition codec and
+;;; RFC 9113 HTTP/2 9-byte frame header & payload-span validator/emitter (`--caps none --strict-types`).
+;;; Opt-in zero-GC `!u8-vec` Lean-extracted leaf primitives (distinct from the `str`-based full
+;;; decoders `lib/hpack.aln` and `lib/http2_frame.aln`, while matching their wire validity semantics 100%).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0):
+;;; mechanically Lean-4.36.0-extracted validators paired with true-O(N) affine `!u8-vec` writers.
+(module hpack_checked
+  (export HpackIntRes hpackintres-p hpackintres-val hpackintres-next
+          H2FrameHdr h2framehdr-p h2framehdr-length h2framehdr-ftype h2framehdr-flags
+          h2framehdr-stream-id h2framehdr-next
+          H2SpanRes h2spanres-p h2spanres-start h2spanres-span-len h2spanres-err
+          HpackDynStep hpackdynstep-p hpackdynstep-ok hpackdynstep-cur-size hpackdynstep-n-updates
+          hpack-prefix-mask hpack-int-size hpack-write-int hpack-read-int
+          hpack-step-dyn-update hpack-step-dyn-state hpack-dyn-can-emit-header?
+          h2-valid-max-frame-size? h2-write-frame-hdr h2-read-frame-hdr
+          h2-unpad-span h2-validate-frame-payload h2-emit-frame-hdr-checked)
+  (import result :as res)
+
+  ;; Decoded RFC 7541 prefix integer and next byte offset (`next < 0`: -1 eof/bad-arg, -2 overflow/overlong).
+  (data HpackIntRes
+    (HpackIntRes (val i64) (next i64)))
+
+  ;; Decoded RFC 9113 9-byte HTTP/2 frame header (`next < 0`: -1 eof, -2 bad max_frame_size, -3 length > max).
+  (data H2FrameHdr
+    (H2FrameHdr (length i64) (ftype i64) (flags i64) (stream-id i64) (next i64)))
+
+  ;; Validated unpadded HTTP/2 frame payload span (`err = 0` valid; `1` PROTOCOL_ERROR; `6` FRAME_SIZE_ERROR).
+  (data H2SpanRes
+    (H2SpanRes (start i64) (span-len i64) (err i64)))
+
+  ;; Atomic RFC 7541 Section 4.2 dynamic-table size-update state (unchanged `cur-size`/`n-updates` on rejection).
+  (data HpackDynStep
+    (HpackDynStep (ok bool) (cur-size i64) (n-updates i64)))
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; ==========================================================================
+  ;; 1. RFC 7541 Section 5.1 HPACK Prefix Integer (`N in 1..8`, u32 cap)
+  ;; ==========================================================================
+
+  ;; Return `2^n - 1` for valid prefix width `n` in `1..8`, or `0` otherwise.
+  (def hpack-prefix-mask ((n i64)) -> i64
+    (cond
+      ((= n 1) 1)
+      ((= n 2) 3)
+      ((= n 3) 7)
+      ((= n 4) 15)
+      ((= n 5) 31)
+      ((= n 6) 63)
+      ((= n 7) 127)
+      ((= n 8) 255)
+      (t 0)))
+
+  ;; Exact RFC 7541 wire byte length (1..6) for `n in 1..8` and `0 <= v <= 2^32 - 1`, or `0` when invalid.
+  (def hpack-int-size ((n i64) (v i64)) -> i64
+    (let ((mask (hpack-prefix-mask n)))
+      (cond
+        ((or (= mask 0) (< v 0) (> v 4294967295)) 0)
+        ((< v mask) 1)
+        (t
+         (let ((rem (- v mask)))
+           (cond
+             ((< rem 128) 2)
+             ((< rem 16384) 3)
+             ((< rem 2097152) 4)
+             ((< rem 268435456) 5)
+             (t 6)))))))
+
+  ;; Write `cnt` base-128 continuation octets of `rem` in-place into affine `!u8-vec` at `wp`.
+  (def- write-int-cont ((out !u8-vec) (wp i64) (rem i64) (cnt i64)) -> !u8-vec
+    (requires (>= cnt 0))
+    (decreases cnt)
+    (if (<= cnt 0)
+      out
+      (let* ((lo (mod rem 128))
+             (b (if (= cnt 1) lo (+ lo 128))))
+        (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+          (write-int-cont (u8-vec-set out wp b) (+ wp 1) (/ rem 128) (- cnt 1))
+          out))))
+
+  ;; Encode RFC 7541 prefix integer `(prefix-bits, n, v)` in-place into affine `!u8-vec` at `wp`.
+  (def hpack-write-int ((out !u8-vec) (wp i64) (prefix-bits i64) (n i64) (v i64)) -> !u8-vec
+    (let* ((mask (hpack-prefix-mask n))
+           (hi-mod (+ mask 1))
+           (sz (hpack-int-size n v)))
+      (if (or (< hi-mod 2) (< sz 1) (< wp 0) (> sz (- (u8-vec-len out) wp)))
+        out
+        (let* ((pb (if (< prefix-bits 0) 0 (mod prefix-bits 256)))
+               (hi (* (/ pb hi-mod) hi-mod)))
+          (if (< v mask)
+            (put-u8 out wp (+ hi v))
+            (write-int-cont (put-u8 out wp (+ hi mask)) (+ wp 1) (- v mask) (- sz 1)))))))
+
+  ;; Tail-recursive HPACK continuation reader (`step` in 0..4, `mult` = 128^step); fails closed on >u32 or >5 cont bytes.
+  (def- hpack-read-int-cont ((buf u8-vec) (pos i64) (end i64) (step i64) (mult i64) (acc i64)) -> HpackIntRes
+    (requires (and (>= step 0) (<= step 5)))
+    (decreases (- 5 step))
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      (HpackIntRes 0 -1)
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((>= step 4)
+           (if (or (>= b 128) (> b 15))
+             (HpackIntRes 0 -2)
+             (let ((val (+ acc (* b 268435456))))
+               (if (> val 4294967295)
+                 (HpackIntRes 0 -2)
+                 (HpackIntRes val (+ pos 1))))))
+          ((< b 128) (HpackIntRes (+ acc (* b mult)) (+ pos 1)))
+          (t
+           (hpack-read-int-cont buf (+ pos 1) end (+ step 1) (* mult 128) (+ acc (* (- b 128) mult))))))))
+
+  ;; Decode RFC 7541 `n`-bit prefix integer from `buf[pos..end)`; returns `next < 0` on truncation or overflow.
+  (def hpack-read-int ((buf u8-vec) (pos i64) (end i64) (n i64)) -> HpackIntRes
+    (let* ((mask (hpack-prefix-mask n))
+           (hi-mod (+ mask 1))
+           (blen (u8-vec-len buf)))
+      (if (or (< hi-mod 2) (< pos 0) (< end 0) (> end blen) (>= pos end))
+        (HpackIntRes 0 -1)
+        (let ((v (mod (get-u8 buf pos) hi-mod)))
+          (if (< v mask)
+            (HpackIntRes v (+ pos 1))
+            (hpack-read-int-cont buf (+ pos 1) end 0 1 mask))))))
+
+  ;; ==========================================================================
+  ;; 2. RFC 7541 Section 4.2 & 6.3 HPACK Dynamic-Table Size-Update Guard
+  ;; ==========================================================================
+
+  ;; Validate one HPACK dynamic-table size update: rejects after header fields or outside RFC u32 `[0, max-allowed]`.
+  (def hpack-step-dyn-update ((seen-hdr bool) (max-allowed i64) (new-size i64)) -> i64
+    (if (or seen-hdr (< max-allowed 0) (> max-allowed 4294967295) (< new-size 0) (> new-size max-allowed))
+      -1
+      new-size))
+
+  ;; Atomic RFC 7541 Section 4.2 transition (<= 2 updates before header fields; 2nd update must be >= 1st min size).
+  (def hpack-step-dyn-state ((seen-hdr bool) (n-updates i64) (cur-size i64)
+                             (max-allowed i64) (new-size i64)) -> HpackDynStep
+    (if (and (>= n-updates 0) (< n-updates 2)
+             (>= cur-size 0) (<= cur-size 4294967295)
+             (or (= n-updates 0) (>= new-size cur-size))
+             (>= (hpack-step-dyn-update seen-hdr max-allowed new-size) 0))
+      (HpackDynStep t new-size (+ n-updates 1))
+      (HpackDynStep nil cur-size n-updates)))
+
+  ;; True when a non-update HPACK header field may follow: rejects while an acknowledged shrink (`cur-size > max-allowed`) is unsignaled.
+  (def hpack-dyn-can-emit-header? ((cur-size i64) (max-allowed i64)) -> bool
+    (and (>= cur-size 0) (>= max-allowed 0) (<= max-allowed 4294967295) (<= cur-size max-allowed)))
+
+  ;; ==========================================================================
+  ;; 3. RFC 9113 HTTP/2 9-Byte Frame Header, Padding & Payload-Size Validator
+  ;; ==========================================================================
+
+  ;; True when `mfs` lies in the legal RFC 9113 SETTINGS_MAX_FRAME_SIZE range [16384, 16777215].
+  (def h2-valid-max-frame-size? ((mfs i64)) -> bool
+    (and (>= mfs 16384) (<= mfs 16777215)))
+
+  ;; Write a 9-byte RFC 9113 HTTP/2 frame header in-place into affine `!u8-vec` at `wp`, rejecting `stream-id > 2^31 - 1`.
+  (def h2-write-frame-hdr ((out !u8-vec) (wp i64) (plen i64) (ftype i64) (flags i64)
+                           (stream-id i64) (max-frame-size i64)) -> !u8-vec
+    (if (or (not (h2-valid-max-frame-size? max-frame-size))
+            (< plen 0) (> plen max-frame-size)
+            (< ftype 0) (> ftype 255)
+            (< flags 0) (> flags 255)
+            (< stream-id 0) (> stream-id 2147483647)
+            (< wp 0) (< (- (u8-vec-len out) wp) 9))
+      out
+      (let* (((o0 !u8-vec) (put-u8 out wp (/ plen 65536)))
+             ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ plen 256) 256)))
+             ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod plen 256)))
+             ((o3 !u8-vec) (put-u8 o2 (+ wp 3) ftype))
+             ((o4 !u8-vec) (put-u8 o3 (+ wp 4) flags))
+             ((o5 !u8-vec) (put-u8 o4 (+ wp 5) (/ stream-id 16777216)))
+             ((o6 !u8-vec) (put-u8 o5 (+ wp 6) (mod (/ stream-id 65536) 256)))
+             ((o7 !u8-vec) (put-u8 o6 (+ wp 7) (mod (/ stream-id 256) 256))))
+        (put-u8 o7 (+ wp 8) (mod stream-id 256)))))
+
+  ;; Decode a 9-byte RFC 9113 HTTP/2 frame header from `buf[pos..end)` (ignoring R-bit and enforcing `max-frame-size`).
+  (def h2-read-frame-hdr ((buf u8-vec) (pos i64) (end i64) (max-frame-size i64)) -> H2FrameHdr
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((not (h2-valid-max-frame-size? max-frame-size))
+         (H2FrameHdr 0 0 0 0 -2))
+        ((or (< pos 0) (< end 0) (> end n) (< (- end pos) 9))
+         (H2FrameHdr 0 0 0 0 -1))
+        (t
+         (let* ((b0 (get-u8 buf pos))
+                (b1 (get-u8 buf (+ pos 1)))
+                (b2 (get-u8 buf (+ pos 2)))
+                (b3 (get-u8 buf (+ pos 3)))
+                (b4 (get-u8 buf (+ pos 4)))
+                (b5 (get-u8 buf (+ pos 5)))
+                (b6 (get-u8 buf (+ pos 6)))
+                (b7 (get-u8 buf (+ pos 7)))
+                (b8 (get-u8 buf (+ pos 8)))
+                (plen (+ (+ (* b0 65536) (* b1 256)) b2))
+                (sid (+ (+ (+ (* (mod b5 128) 16777216) (* b6 65536)) (* b7 256)) b8)))
+           (if (> plen max-frame-size)
+             (H2FrameHdr plen b3 b4 sid -3)
+             (H2FrameHdr plen b3 b4 sid (+ pos 9))))))))
+
+  ;; Validate optional RFC 9113 padding + fixed leading header (`hdr-extra`) and return unpadded payload slice bounds.
+  (def h2-unpad-span ((buf u8-vec) (pos i64) (plen i64) (flags i64) (hdr-extra i64)) -> H2SpanRes
+    (let ((n (u8-vec-len buf)))
+      (if (or (< pos 0) (< plen 0) (> pos n) (> plen (- n pos)) (< flags 0) (> flags 255) (< hdr-extra 0))
+        (H2SpanRes -1 0 6)
+        (let* ((padded (= (mod (/ flags 8) 2) 1))
+               (hdr (+ (if padded 1 0) hdr-extra)))
+          (cond
+            ((< plen hdr) (H2SpanRes -1 0 6))
+            ((not padded) (H2SpanRes (+ pos hdr-extra) (- plen hdr-extra) 0))
+            (t
+             (let ((pad-len (get-u8 buf pos)))
+               (if (> (+ hdr pad-len) plen)
+                 (H2SpanRes -1 0 1)
+                 (H2SpanRes (+ pos hdr) (- (- plen hdr) pad-len) 0)))))))))
+
+  ;; Read big-endian 31-bit integer (R-bit cleared) at `buf[pos..pos+4)` for WINDOW_UPDATE non-zero validation.
+  (def- read-be31 ((buf u8-vec) (pos i64)) -> i64
+    (if (and (>= pos 0) (<= 4 (- (u8-vec-len buf) pos)))
+      (let ((b0 (get-u8 buf pos))
+            (b1 (get-u8 buf (+ pos 1)))
+            (b2 (get-u8 buf (+ pos 2)))
+            (b3 (get-u8 buf (+ pos 3))))
+        (+ (+ (+ (* (mod b0 128) 16777216) (* b1 65536)) (* b2 256)) b3))
+      0))
+
+  ;; Validate RFC 9113 stream-ID, padding, and exact frame-size rules across all 10 frame types (`0..9` + extensions).
+  (def h2-validate-frame-payload ((buf u8-vec) (pos i64) (plen i64) (ftype i64) (flags i64) (stream-id i64)) -> H2SpanRes
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< pos 0) (< plen 0) (> pos n) (> plen (- n pos))
+             (< ftype 0) (> ftype 255) (< flags 0) (> flags 255) (< stream-id 0) (> stream-id 2147483647))
+         (H2SpanRes -1 0 6))
+        ((= ftype 0)
+         (if (= stream-id 0) (H2SpanRes -1 0 1) (h2-unpad-span buf pos plen flags 0)))
+        ((= ftype 1)
+         (if (= stream-id 0)
+           (H2SpanRes -1 0 1)
+           (h2-unpad-span buf pos plen flags (if (= (mod (/ flags 32) 2) 1) 5 0))))
+        ((= ftype 2)
+         (cond
+           ((= stream-id 0) (H2SpanRes -1 0 1))
+           ((= plen 5) (H2SpanRes pos 5 0))
+           (t (H2SpanRes -1 0 6))))
+        ((= ftype 3)
+         (cond
+           ((= stream-id 0) (H2SpanRes -1 0 1))
+           ((= plen 4) (H2SpanRes pos 4 0))
+           (t (H2SpanRes -1 0 6))))
+        ((= ftype 4)
+         (cond
+           ((not (= stream-id 0)) (H2SpanRes -1 0 1))
+           ((= (mod flags 2) 1)
+            (if (= plen 0) (H2SpanRes pos 0 0) (H2SpanRes -1 0 6)))
+           ((= (mod plen 6) 0) (H2SpanRes pos plen 0))
+           (t (H2SpanRes -1 0 6))))
+        ((= ftype 5)
+         (if (= stream-id 0)
+           (H2SpanRes -1 0 1)
+           (match (h2-unpad-span buf pos plen flags 4)
+             ((H2SpanRes s0 l0 e0)
+               (let ((s (+ s0 0))
+                     (l (+ l0 0))
+                     (e (+ e0 0)))
+                 (cond
+                   ((not (= e 0)) (H2SpanRes s l e))
+                   ((= (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos)) 0)
+                    (H2SpanRes -1 0 1))
+                   (t (H2SpanRes s l 0))))))))
+        ((= ftype 6)
+         (cond
+           ((not (= stream-id 0)) (H2SpanRes -1 0 1))
+           ((= plen 8) (H2SpanRes pos 8 0))
+           (t (H2SpanRes -1 0 6))))
+        ((= ftype 7)
+         (cond
+           ((not (= stream-id 0)) (H2SpanRes -1 0 1))
+           ((< plen 8) (H2SpanRes -1 0 6))
+           (t (H2SpanRes (+ pos 8) (- plen 8) 0))))
+        ((= ftype 8)
+         (cond
+           ((not (= plen 4)) (H2SpanRes -1 0 6))
+           ((= (read-be31 buf pos) 0) (H2SpanRes -1 0 1))
+           (t (H2SpanRes pos 4 0))))
+        ((= ftype 9)
+         (if (= stream-id 0) (H2SpanRes -1 0 1) (H2SpanRes pos plen 0)))
+        (t (H2SpanRes pos plen 0)))))
+
+  ;; Public Result-returning 9-byte HTTP/2 frame header emitter failing closed on out-of-range inputs (`stream-id > 2^31 - 1`).
+  (def h2-emit-frame-hdr-checked ((plen i64) (ftype i64) (flags i64) (stream-id i64)
+                                  (max-frame-size i64)) -> (res/Result u8-vec str)
+    (if (or (not (h2-valid-max-frame-size? max-frame-size))
+            (< plen 0) (> plen max-frame-size)
+            (< ftype 0) (> ftype 255)
+            (< flags 0) (> flags 255)
+            (< stream-id 0) (> stream-id 2147483647))
+      (res/Err "hpack_checked: invalid HTTP/2 frame header fields")
+      (res/Ok (h2-write-frame-hdr (u8-vec-make 9 0) 0 plen ftype flags stream-id max-frame-size)))))

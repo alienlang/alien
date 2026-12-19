@@ -1,0 +1,343 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the Checked Wire Codecs Lean 4 proof suite.
+;;; Reads the shared root manifest bench/verify/wire_checked/wire_roots.txt, positive-control
+;;; checks unmutated WireCheckedProof.lean first, then injects 35 strictly non-equivalent
+;;; planted faults directly into temp copies of lib/wasm_checked.aln and lib/hpack_checked.aln,
+;;; re-extracts WireCheckedExtracted via build/alien + build/alien-lean, verifies every mutated
+;;; extraction compiles cleanly, and asserts Lean rejects the SPECIFIC pinned target theorem in
+;;; bench/verify/wire_checked/WireCheckedProof.lean with a genuine proof error.
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/wire_checked/wire_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed end line of a theorem definition inside proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed [start . end] line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; Parse optional `--lean <path>` CLI argument, falling back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Parse optional `--jobs <N>` CLI argument (default 6, clamped to 1..12).
+(def- parse-jobs-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 6)
+    ((and (equal (car args) "--jobs") (pairp (cdr args)))
+     (let ((j (int (cadr args)))) (cond ((fx< j 1) 1) ((fx> j 12) 12) (t j))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Build AlienPrelude.olean + unmutated WireCheckedExtracted.olean and verify WireCheckedProof.lean passes.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "WireCheckedExtracted.olean")
+                                  "bench/verify/wire_checked/WireCheckedExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated WireCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Mutant catalog: 35 strictly non-equivalent planted faults across lib/wasm_checked.aln & lib/hpack_checked.aln.
+(def- wire-mutants () -> (list (list str))
+  (list
+    (list "M01_wasm_leb_sz_128" "wasm_checked.aln" "wasm_leb_u32_size_bounds"
+          "((< v 128) 1)" "((<= v 128) 1)")
+    (list "M02_wasm_leb_sz_u32cap" "wasm_checked.aln" "wasm_leb_u32_size_bounds"
+          "((<= v 4294967295) 5)" "((<= v 4294967296) 5)")
+    (list "M03_wasm_leb_write_sz_guard" "wasm_checked.aln" "wasm_leb_u32_roundtrip"
+          "(if (and (>= sz 1) (>= wp 0) (<= sz (- (u8-vec-len out) wp)))\n        (write-leb-digits out wp v sz)"
+          "(if (and (>= sz 2) (>= wp 0) (<= sz (- (u8-vec-len out) wp)))\n        (write-leb-digits out wp v sz)")
+    (list "M04_wasm_leb_5th_hi_bits" "wasm_checked.aln" "wasm_leb_u32_rejects_overlong"
+          "((> b 15) (WasmLebRes 0 -3))" "((> b 31) (WasmLebRes 0 -3))")
+    (list "M05_wasm_leb_6byte_accept" "wasm_checked.aln" "wasm_leb_u32_rejects_overlong"
+          "((>= b 128) (WasmLebRes 0 -2))\n             ((> b 15)"
+          "((>= b 128) (WasmLebRes (+ acc (* b 268435456)) (+ pos 1)))\n             ((> b 15)")
+    (list "M06_wasm_s32_5th_guard" "wasm_checked.aln" "wasm_leb_s32_rejects_bad_5th"
+          "((and (>= b 8) (< b 120)) (WasmLebRes 0 -3))"
+          "((and (>= b 16) (< b 120)) (WasmLebRes 0 -3))")
+    (list "M07_wasm_s32_neg_sign_ext" "wasm_checked.aln" "wasm_leb_s32_roundtrip"
+          "(WasmLebRes (if (< b 64) acc2 (- acc2 (* mult 128))) (+ pos 1))"
+          "(WasmLebRes (if (< b 65) acc2 (- acc2 (* mult 128))) (+ pos 1))")
+    (list "M08_wasm_hdr_emit_magic" "wasm_checked.aln" "wasm_header_valid_iff"
+          "((o1 !u8-vec) (put-u8 o0 (+ wp 1) 97))" "((o1 !u8-vec) (put-u8 o0 (+ wp 1) 98))")
+    (list "M09_wasm_hdr_valid_ver" "wasm_checked.aln" "wasm_header_valid_iff"
+          "(= (get-u8 buf 4) 1)" "(= (get-u8 buf 4) 2)")
+    (list "M10_wasm_sec_mvp_datacount" "wasm_checked.aln" "wasm_section_order_monotone"
+          "(12 (if mvp -1 11))" "(12 11)")
+    (list "M11_wasm_sec_dup_noncustom" "wasm_checked.aln" "wasm_section_order_monotone"
+          "((and (> rk 0) (<= rk prev-rank)) -2)" "((and (> rk 0) (< rk prev-rank)) -2)")
+    (list "M12_wasm_sec_rank_swap_10_11" "wasm_checked.aln" "wasm_section_order_monotone"
+          "(10 12) (11 13)" "(10 13) (11 12)")
+    (list "M13_wasm_sec_next_pos_end" "wasm_checked.aln" "wasm_section_order_monotone"
+          "(let ((nxt (+ q sz)))" "(let ((nxt end))")
+    (list "M14_wasm_sec_next_pos_q" "wasm_checked.aln" "wasm_section_order_monotone"
+          "(let ((nxt (+ q sz)))" "(let ((nxt q))")
+    (list "M15_wasm_sec_custom_name_skip" "wasm_checked.aln" "wasm_section_order_monotone"
+          "(if (and (= id 0) (not (wasm-custom-name-valid? buf q nxt))) -3 nxt)" "(if nil -3 nxt)")
+    (list "M16_wasm_emit_copy_offset" "wasm_checked.aln" "wasm_emit_module_valid"
+          "(copy-u8-span o2 (+ (+ wp 1) lsz) src sp plen)" "(copy-u8-span o2 (+ wp lsz) src sp plen)")
+    (list "M17_hpack_int_sz_inline" "hpack_checked.aln" "hpack_int_size_bounds"
+          "((< v mask) 1)" "((<= v mask) 1)")
+    (list "M18_hpack_int_sz_u32cap" "hpack_checked.aln" "hpack_int_size_bounds"
+          "((or (= mask 0) (< v 0) (> v 4294967295)) 0)" "((or (= mask 0) (< v 0) (> v 4294967296)) 0)")
+    (list "M19_hpack_write_cont_rem" "hpack_checked.aln" "hpack_int_roundtrip"
+          "(write-int-cont (put-u8 out wp (+ hi mask)) (+ wp 1) (- v mask) (- sz 1))"
+          "(write-int-cont (put-u8 out wp (+ hi mask)) (+ wp 1) (- v (+ mask 1)) (- sz 1))")
+    (list "M20_hpack_write_prefix_clobber" "hpack_checked.aln" "hpack_int_roundtrip"
+          "(hi (* (/ pb hi-mod) hi-mod))" "(hi 0)")
+    (list "M21_hpack_read_step_limit" "hpack_checked.aln" "hpack_int_overflow_rejected"
+          "((>= step 4)\n           (if (or (>= b 128) (> b 15))"
+          "((>= step 5)\n           (if (or (>= b 128) (> b 15))")
+    (list "M22_hpack_read_u32_ovf" "hpack_checked.aln" "hpack_int_overflow_rejected"
+          "(if (> val 4294967295)" "(if (> val 4294967296)")
+    (list "M23_h2_hdr_write_plen_hi" "hpack_checked.aln" "h2_frame_hdr_roundtrip"
+          "(put-u8 out wp (/ plen 65536))" "(put-u8 out wp (/ plen 32768))")
+    (list "M24_h2_hdr_sid_u31_cap" "hpack_checked.aln" "h2_frame_hdr_rejects_invalid"
+          "(< stream-id 0) (> stream-id 2147483647)\n            (< wp 0)"
+          "(< stream-id 0) (> stream-id 4294967295)\n            (< wp 0)")
+    (list "M25_h2_hdr_read_rbit_leak" "hpack_checked.aln" "h2_frame_hdr_rejects_invalid"
+          "(sid (+ (+ (+ (* (mod b5 128) 16777216)"
+          "(sid (+ (+ (+ (* b5 16777216)")
+    (list "M26_h2_hdr_min_mfs" "hpack_checked.aln" "h2_frame_hdr_rejects_invalid"
+          "(and (>= mfs 16384) (<= mfs 16777215))" "(and (>= mfs 8192) (<= mfs 16777215))")
+    (list "M27_h2_pad_underflow" "hpack_checked.aln" "h2_pad_bounds_safe"
+          "(if (> (+ hdr pad-len) plen)" "(if (> (+ hdr pad-len) (+ plen 1))")
+    (list "M28_h2_window_update_zero" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "((= (read-be31 buf pos) 0) (H2SpanRes -1 0 1))"
+          "((= (read-be31 buf pos) -1) (H2SpanRes -1 0 1))")
+    (list "M29_h2_push_promise_zero" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "((= (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos)) 0)\n                    (H2SpanRes -1 0 1))"
+          "((= (read-be31 buf (if (= (mod (/ flags 8) 2) 1) (+ pos 1) pos)) -1)\n                    (H2SpanRes -1 0 1))")
+    (list "M30_h2_data_skip_unpad" "hpack_checked.aln" "h2_validate_frame_payload_sound"
+          "(if (= stream-id 0) (H2SpanRes -1 0 1) (h2-unpad-span buf pos plen flags 0))"
+          "(if (= stream-id 0) (H2SpanRes -1 0 1) (H2SpanRes pos plen 0))")
+    (list "M31_hpack_dyn_post_hdr" "hpack_checked.aln" "hpack_dyn_update_invariant"
+          "(if (or seen-hdr (< max-allowed 0)" "(if (or nil (< max-allowed 0)")
+    (list "M32_hpack_dyn_max_two" "hpack_checked.aln" "hpack_dyn_update_invariant"
+          "(if (and (>= n-updates 0) (< n-updates 2)" "(if (and (>= n-updates 0) (< n-updates 3)")
+    (list "M33_hpack_dyn_shrink_bug" "hpack_checked.aln" "hpack_dyn_update_invariant"
+          "(>= cur-size 0) (<= cur-size 4294967295)" "(>= cur-size 0) (<= cur-size max-allowed)")
+    (list "M34_hpack_dyn_ascending_bug" "hpack_checked.aln" "hpack_dyn_update_invariant"
+          "(or (= n-updates 0) (>= new-size cur-size))" "(or (= n-updates 0) t)")
+    (list "M35_hpack_dyn_pending_shrink" "hpack_checked.aln" "hpack_dyn_update_invariant"
+          "(and (>= cur-size 0) (>= max-allowed 0) (<= max-allowed 4294967295) (<= cur-size max-allowed))"
+          "(and (>= cur-size 0) (>= max-allowed 0) (<= max-allowed 4294967295) t)")))
+
+;; Prepare one mutant scratch workspace (copy libs, inject unique fault, write extraction entry).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean"))
+         (entry (sh/path-join mdir "WireCheckedExtracted.entry.aln")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)
+                  (copy-lib-files (list "result.aln" "wasm_checked.aln" "hpack_checked.aln") mlib)
+                  (sh/write-atomic entry "(import wasm_checked)\n(import hpack_checked)\n" 420)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+;; Prepare all mutant scratch directories, returning failure count.
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mdir "WireCheckedExtracted.entry.aln"))
+           (expanded (sh/path-join mdir "WireCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "WireCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "WireCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "WireCheckedExtracted"
+                                     "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 180)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0.
+(def- check-all-rc0 ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0 phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0 phase-name (cdr rs))))))))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned target theorem span.
+(def- check-proof-kills ((proof-file str) (plines (list str)) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span plines 1 (cat "theorem " target-thm)))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills proof-file plines (cdr ms) (cdr rs))))))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (wire-mutants))
+         (plines (s/split-lines (sh/read-file-or proof-file ""))))
+    (sh/with-temp-dir "wire-mutants"
+      (lambda ((dir str))
+        (let ((base-dir (sh/path-join dir "base")))
+          (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+            1
+            (let ((f-prep (prep-all-mutants dir ms)))
+              (if (fx> f-prep 0)
+                f-prep
+                (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                       (f-exp (check-all-rc0 "expand" r-exp)))
+                  (if (fx> f-exp 0)
+                    f-exp
+                    (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                           (f-ext (check-all-rc0 "alien-lean extract" r-ext)))
+                      (if (fx> f-ext 0)
+                        f-ext
+                        (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                               (f-oln (check-all-rc0 "compile mutated WireCheckedExtracted" r-oln)))
+                          (if (fx> f-oln 0)
+                            f-oln
+                            (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                              (check-proof-kills proof-file plines ms r-prf))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (lean-bin (parse-lean-arg args))
+         (jobs (parse-jobs-arg args))
+         (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+         (mraw (sh/read-file-or "bench/verify/wire_checked/wire_roots.txt" ""))
+         (roots (if (fx> (len mraw) 0) (find-manifest-roots (s/split-lines mraw) "WireCheckedExtracted") ""))
+         (proof-file "bench/verify/wire_checked/WireCheckedProof.lean"))
+    (cond
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] wire mutants: build/alien not found") 1))
+      ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] wire mutants: build/alien-lean not found") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] wire mutants: missing WireCheckedExtracted in wire_roots.txt") 1))
+      ((not (fx= (at r-ver 0) 0)) (progn (print-err (cat "[FAIL] wire mutants: lean not usable: " (at r-ver 2))) 1))
+      (else
+       (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+         (if (fx= fails 0)
+           (progn (print (cat "[PASS] all " (str (length (wire-mutants))) "/" (str (length (wire-mutants)))
+                              " target-pinned real-production wire mutants KILLED on " (s/trim (at r-ver 1))))
+                  0)
+           1))))))
