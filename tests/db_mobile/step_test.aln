@@ -10,6 +10,7 @@
 (import db_mobile.proto :as pr)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
+(import db_mobile.codec :as cd)
 (import db_mobile.admit :as ad)
 (import db_mobile.engine :as en)
 (import db_mobile.registers :as rg)
@@ -1370,7 +1371,29 @@
     (and (chk "patch-row-vals 256-col x 2048 patches matches last-write-wins" ok-r)
          (chk "patch-row-vals rejects OOB column index" bad-r))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..17.
+;; Verify single-buffer encode-write-ok-resp-direct matches encode-write-ok-resp-parts byte-for-byte.
+(def- test-direct-write-ok-resp-parity () -> bool
+  (let* ((salt "SALT8901")
+         (r1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 42) (dbt/DbText "alpha-record"))))
+         (r2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt -99) (dbt/DbText "beta-record-xyz"))))
+         (ops (list (cd/OpPut 1 r1) (cd/OpPut 1 r2)))
+         (plen (cd/ops-admw-size ops 12))
+         (parts (match (cd/adml-write-frame-parts salt 7 ops 16777216)
+                  ((res/Ok p) p)
+                  ((res/Err _) (cons "" 0))))
+         (ref-t (sc/encode-write-ok-resp-parts 7 (car parts) (cdr parts) t (list 1)))
+         (dir-t (sc/encode-write-ok-resp-direct salt 7 ops plen t (list 1)))
+         (ref-f (sc/encode-write-ok-resp-parts 7 (car parts) (cdr parts) nil (list 1 2)))
+         (dir-f (sc/encode-write-ok-resp-direct salt 7 ops plen nil (list 1 2)))
+         (spec-t (sc/emit-write-ok-spec (sc/make-writeemitspec salt 7 ops plen t (list 1)))))
+    (and (chk "direct write-ok-resp matches parts byte-for-byte (fbp=t)" (equal dir-t ref-t))
+         (chk "direct write-ok-resp matches parts byte-for-byte (fbp=nil)" (equal dir-f ref-f))
+         (chk "emit-write-ok-spec matches direct byte-for-byte" (equal spec-t ref-t))
+         (chk "write-ok-resp-total equals exact encoded length"
+              (and (fx= (sc/write-ok-resp-total plen (list 1)) (len dir-t))
+                   (fx= (sc/write-ok-resp-total plen (list 1 2)) (len dir-f)))))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..18.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -1390,4 +1413,5 @@
     ((not (test-sync-heap-clamp-accounting)) 15)
     ((not (test-ckpt-read-chunk-i61-wrap)) 16)
     ((not (test-patch-row-vals-linear)) 17)
+    ((not (test-direct-write-ok-resp-parity)) 18)
     (t 0)))
