@@ -5,6 +5,7 @@
 
 (import touch.aot_native_common :as nc)
 (import touch.aot_native_features :as nf)
+(import touch.aot_direct_native :as dn)
 (import touch.codec :as codec)
 (import result :as res)
 (import touch.aot_c11 :as c11)
@@ -4196,6 +4197,168 @@
          (_ (check-wave2-r3-probes d swiftc kotlinc java-bin)))
     0))
 
+;; Find ProjectFile content by exact path.
+(def- find-proj-exact ((fs (list np/ProjectFile)) (path str)) -> str
+  (cond ((null fs) "") ((equal (np/projectfile-path (car fs)) path) (np/projectfile-content (car fs)))
+        (t (find-proj-exact (cdr fs) path))))
+
+;; Find ProjectFile content by path suffix.
+(def- find-proj-suffix ((fs (list np/ProjectFile)) (suf str)) -> str
+  (cond ((null fs) "") ((s/ends-with (np/projectfile-path (car fs)) suf) (np/projectfile-content (car fs)))
+        (t (find-proj-suffix (cdr fs) suf))))
+
+;; Convert KotlinFile list to ProjectFile list.
+(def- kt-to-pfiles ((xs (list kt/KotlinFile)) (acc (list np/ProjectFile))) -> (list np/ProjectFile)
+  (if (null xs) (reverse acc)
+    (kt-to-pfiles (cdr xs) (cons (np/make-projectfile (kt/kotlinfile-path (car xs)) (kt/kotlinfile-content (car xs))) acc))))
+
+;; Assert every negative direct-native case fails closed across both Swift and Kotlin emitters.
+(def- check-w3-neg-cases ((xs (list str)) (i i64)) -> bool
+  (if (null xs) t
+    (let* ((src (car xs))
+           (sw-r (dn/aot-compile-swift-direct-eject src (nc/make-swiftemitopts "Neg" t nil 2 63)))
+           (kt-r (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "Neg" "com.w3.neg" t nil 2 63))))
+           (kt-u (find-kt-content kt-r "NegUi.kt")))
+      (need (and (null sw-r) (not (str-contains? kt-u "public fun NegDirectView()")))
+            (cat "wave3 neg case " (str i) " must fail closed"))
+      (check-w3-neg-cases (cdr xs) (+ i 1)))))
+
+;; Verify Wave-3 direct-native lowering: PulseFeed + multi-widget Dash live Kotlin & Swift 6 execution + 10 fail-closed negatives.
+(def- check-wave3-direct-native ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pf-src (read-file "examples/touch/pulse_feed.aln"))
+         (ap-src (read-file "examples/alienpic/alienpic.aln"))
+         (pf-sw-dir0 (dn/aot-compile-swift-direct-eject pf-src (nc/make-swiftemitopts "PulseFeed" t nil 2 63)))
+         (pf-sw-dir (if (null pf-sw-dir0) "" pf-sw-dir0))
+         (_ (need (and (not (null pf-sw-dir0))
+                       (str-contains? pf-sw-dir "public struct PulseFeedDirectView: View")
+                       (str-contains? pf-sw-dir "public typealias PulseFeedRootView = PulseFeedDirectView")
+                       (not (str-contains? pf-sw-dir "public final class PulseFeedStore:"))
+                       (not (str-contains? pf-sw-dir "PulseFeedRuntime")))
+                  "wave3: PulseFeed Swift standalone direct-native eject"))
+         (pf-sw-proj (np/proj-ok-files (np/emit-swift-project "PulseFeed" pf-sw-dir t nil t)))
+         (pf-app-sw (find-proj-exact pf-sw-proj "Sources/PulseFeed/PulseFeedApp.swift"))
+         (_ (need (and (str-contains? pf-app-sw "PulseFeedDirectView()")
+                       (not (str-contains? pf-app-sw "PulseFeedStore(")))
+                  "wave3: PulseFeedApp.swift mounts DirectView without Store"))
+         (pf-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src pf-src (nc/make-kotlinemitopts "PulseFeed" "com.w3.pf" t nil 2 63))))
+         (pf-ui (find-kt-content pf-kt "PulseFeedUi.kt"))
+         (pf-kern (find-kt-content pf-kt "PulseFeedKernel.kt"))
+         (_ (need (and (str-contains? pf-ui "public fun PulseFeedDirectView()")
+                       (str-contains? pf-ui "PulseFeedKernel.directStr(0)")
+                       (str-contains? pf-kern "private fun directStrHex(i: Int)")
+                       (str-contains? pf-kern "@Volatile private var _strPool:"))
+                  "wave3: PulseFeed Kotlin DirectView & lazy Kernel"))
+         (pf-pfiles (kt-to-pfiles pf-kt nil))
+         (pf-kt-proj (np/proj-ok-files (np/emit-kotlin-project "PulseFeed" "com.w3.pf" pf-pfiles t nil t)))
+         (pf-act-kt (find-proj-suffix pf-kt-proj "/MainActivity.kt"))
+         (_ (need (and (str-contains? pf-act-kt "PulseFeedDirectView()")
+                       (str-contains? pf-act-kt "WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()"))
+                  "wave3: PulseFeed MainActivity mounts DirectView with SDK 35 platform WindowInsets"))
+         ;; 2. General-purpose multi-widget pure-display Dashboard app compiled & executed live on BOTH JVM 21 and Swift 6!
+         (dash-src (cat "(struct State (cnt i64) (show bool) (title str))\n"
+                        "(def- fmt-row ((p str) (i i64)) -> str (str-cat p (int->str (+ i 1))))\n"
+                        "(def init () -> State (make-State 3 t \"Dash\"))\n"
+                        "(def update ((s State) (ev Event)) (cons s nil))\n"
+                        "(def view ((s State))\n"
+                        "  (v-vstack 1 (default-style) (vec\n"
+                        "    (v-hstack 2 (default-style) (vec\n"
+                        "      (v-text 10 (default-style) (State-title s))\n"
+                        "      (v-spacer 11 (default-style))))\n"
+                        "    (v-lazy-list 3 (default-style) 7 (State-cnt s) 640 2 2 0 0 5))))\n"
+                        "(def render-row ((s State) (lid i64) (idx i64))\n"
+                        "  (if (State-show s)\n"
+                        "    (v-text idx (default-style) (fmt-row \"Item \" idx))\n"
+                        "    (v-text idx (default-style) \"Off\")))\n"))
+         (dash-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src dash-src (nc/make-kotlinemitopts "Dash" "com.w3.dash" t nil 2 63))))
+         (dash-ui (find-kt-content dash-kt "DashUi.kt"))
+         (di (str-find-idx dash-ui "private data class DashDirectState" 0))
+         (_ (need (> di 0) "wave3: Dash Kotlin emitted DirectView"))
+         (dd (cat d "/w3_dash"))
+         (_ (run-ok (list "mkdir" "-p" (cat dd "/src")) "mkdir w3_dash"))
+         (dash-non-ui (write-kt-except (cat dd "/src") dash-kt "DashUi.kt"))
+         (_ (write-file (cat dd "/src/DashDirectHarness.kt")
+                        (cat "package com.w3.dash\n"
+                             "annotation class Composable\n"
+                             "fun <T> remember(c: () -> T): T = c()\n"
+                             "val Int.dp: Float get() = this.toFloat()\n"
+                             "val Int.sp: Float get() = this.toFloat()\n"
+                             "object Modifier { fun fillMaxSize() = this; fun fillMaxWidth() = this; fun height(v: Float) = this; fun width(v: Float) = this }\n"
+                             "val rendered = mutableListOf<String>()\n"
+                             "class LazyScope { fun items(count: Int, key: (Int) -> Any, itemContent: (Int) -> Unit) { for (i in 0 until count) { key(i); itemContent(i) } } }\n"
+                             "fun LazyColumn(modifier: Modifier = Modifier, content: LazyScope.() -> Unit) { LazyScope().content() }\n"
+                             "fun Box(modifier: Modifier = Modifier, contentAlignment: Any = Unit, content: () -> Unit) { content() }\n"
+                             "fun Text(text: String, modifier: Modifier = Modifier, fontSize: Float = 14f) { rendered.add(text) }\n"
+                             (sub dash-ui di (len dash-ui)) "\n"
+                             "fun main() {\n"
+                             "  check(DashKernel.DEFAULT_UPDATE === DashKernel.DEFAULT_UPDATE)\n"
+                             "  check(DashKernel.directStr(0) == DashKernel.STR_POOL[0].toUtf8String())\n"
+                             "  DashDirectView()\n"
+                             "  check(rendered == listOf(\"Dash\", \"Item 1\", \"Item 2\", \"Item 3\")) { \"got=$rendered\" }\n"
+                             "}\n")))
+         (_ (write-file (cat dd "/src/ComposeStubs.kt")
+                        (cat "package androidx.compose.foundation.layout\n"
+                             "fun Column(modifier: Any = Unit, content: () -> Unit) { content() }\n"
+                             "fun Row(modifier: Any = Unit, content: () -> Unit) { content() }\n"
+                             "fun Spacer(modifier: Any = Unit) {}\n")))
+         (_ (write-file (cat dd "/src/AlignStubs.kt")
+                        "package androidx.compose.ui\nobject Alignment { val CenterStart = Unit }\n"))
+         (djar (cat dd "/dash.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" djar
+                                  (cat dd "/src/DashDirectHarness.kt") (cat dd "/src/ComposeStubs.kt") (cat dd "/src/AlignStubs.kt"))
+                            dash-non-ui) "kotlinc wave3 Dash DirectView"))
+         (_ (run-ok (list java-bin "-jar" djar) "run wave3 Dash DirectView on JVM 21"))
+         (dash-sw0 (dn/aot-compile-swift-direct-eject dash-src (nc/make-swiftemitopts "Dash" t nil 2 63)))
+         (dash-sw (if (null dash-sw0) "" dash-sw0))
+         (_ (need (and (not (null dash-sw0)) (str-contains? dash-sw "public struct DashDirectView: View"))
+                  "wave3: Dash Swift standalone direct-native eject"))
+         (s-start (str-find-idx dash-sw "public struct DashDirectState" 0))
+         (s-end (str-find-idx dash-sw "#endif" s-start))
+         (_ (write-file (cat dd "/dash_sw.swift")
+                        (cat "nonisolated(unsafe) var swOut: [String] = []\n"
+                             "public protocol View { associatedtype Body: View; @MainActor var body: Self.Body { get } }\n"
+                             "public struct NeverView: View { public var body: NeverView { self } }\n"
+                             "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() }; public static func buildEither(first: any View) -> NeverView { NeverView() }; public static func buildEither(second: any View) -> NeverView { NeverView() } }\n"
+                             "public enum FontStyle { case system(size: Double) }\n"
+                             "public enum Align { case leading }\n"
+                             "public struct Text: View { public init(_ s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct Spacer: View { public init() {}; public var body: NeverView { NeverView() } }\n"
+                             "public struct EmptyView: View { public init() {}; public var body: NeverView { NeverView() } }\n"
+                             "public struct VStack: View { public init(spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct HStack: View { public init(spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct ScrollView: View { public init(@VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct LazyVStack: View { public init(spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct ForEach: View { public init(_ r: Range<Int>, id: KeyPath<Int, Int>, @VB content: (Int) -> NeverView) { for i in r { _ = content(i) } }; public var body: NeverView { NeverView() } }\n"
+                             "public struct Group: View { public init(@VB content: () -> NeverView) { _ = content() }; public func frame(maxWidth: Double = 0, minHeight: Double = 0, maxHeight: Double = 0, alignment: Align = .leading) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
+                             (sub dash-sw s-start s-end) "\n"
+                             "@main struct DashSwMain { @MainActor static func main() { _ = DashDirectView().body; precondition(swOut == [\"Dash\", \"Item 1\", \"Item 2\", \"Item 3\"]) } }\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat dd "/dash_sw.swift") "-o" (cat dd "/dash_sw_bin")) "swiftc wave3 Dash DirectView"))
+         (_ (run-ok (list (cat dd "/dash_sw_bin")) "run wave3 Dash DirectView on Linux"))
+         ;; 3. Fail-closed negative direct-native eligibility tests (10 cases must ALL fall back cleanly!)
+         (_ (need (null (dn/aot-compile-swift-direct-eject ap-src (nc/make-swiftemitopts "AlienPic" t nil 2 63)))
+                  "wave3 neg: AlienPic interactive must fail closed"))
+         (neg-cases
+           (list
+             ;; listId == 0
+             "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 0 (State-n s) 640 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; itemHQ4 == 32 (> 256 viewport rows -> errViewportRows)
+             "(struct State (n i64))\n(def init () -> State (make-State 500))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 32 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; overscan 40 + 40 = 80 > 64
+             "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 640 40 40 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; negative total
+             "(struct State (n i64))\n(def init () -> State (make-State -1))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 640 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; nonzero initialIdx
+             "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 640 2 2 1 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; potential i59 overflow
+             "(struct State (n i64))\n(def init () -> State (make-State 288230376151711743))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (+ (State-n s) 1))))\n"
+             ;; duplicate sibling keys
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-text 9 (default-style) \"a\") (v-text 9 (default-style) \"b\"))))\n"
+             ;; recursive helper
+             "(struct State (n i64))\n(def- rec ((x i64)) -> i64 (if (= x 0) 0 (rec (- x 1))))\n(def init () -> State (make-State (rec 3)))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (State-n s))))\n"
+             ;; non-default align style
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 1 0 0 1 -1 0 255 0) (vec (v-text 2 (default-style) \"a\"))))\n"))
+         (_ (check-w3-neg-cases neg-cases 0)))
+    0))
+
 ;; Verify whole-program MirFeatures dead-runtime & dead-UI tree-shaking across PulseFeed, AlienPic compact, and full AlienPic.
 (def- check-dead-runtime-shaking ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((d (cat work-dir "/shake_reg"))
@@ -4275,8 +4438,9 @@
          (_ (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/pf.swift") "-o" (cat d "/pf.o")) "swiftc shaken PulseFeed"))
          (_ (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/ap.swift") "-o" (cat d "/ap.o")) "swiftc shaken AlienPic compact"))
          (_ (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/apf.swift") "-o" (cat d "/apf.o")) "swiftc shaken AlienPic full"))
-         (_ (check-shaking-soundness-probes d swiftc kotlinc java-bin)))
-    (print "[PASS] dead-runtime shaking: PulseFeed/AlienPic(compact+full) + shadowing/ScrollView-only/M2 custom-hook probes OK")
+         (_ (check-shaking-soundness-probes d swiftc kotlinc java-bin))
+         (_ (check-wave3-direct-native d swiftc kotlinc java-bin)))
+    (print "[PASS] dead-runtime shaking: PulseFeed/AlienPic(compact+full) + shadowing/ScrollView-only/M2 custom-hook + Wave-3 direct-native probes OK")
     0))
 
 ;; Run checked-in Swift 6 Store + Layout + Kotlin FlexBox/MaxRep/UI/HugeView regression tests.

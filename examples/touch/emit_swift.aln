@@ -3,6 +3,7 @@
 ;;; codegen and atomic eject CLI driver.
 
 (import touch.aot_native_common :as nc)
+(import touch.aot_direct_native :as dn)
 (import touch.aot_swift :as sw)
 (import touch.native_project :as np)
 (import sh :as sh)
@@ -172,8 +173,14 @@
           ((not (sh/file-p src-path))
            (progn (print-err (cat "emit_swift: source not found: " src-path)) 1))
           (t
-           (let* ((emit-opts (nc/make-swiftemitopts app-name (not headless) headless prof pol))
-                  (res (sw/aot-compile-swift-src (read-file src-path) emit-opts)))
+           (let* ((src-txt (read-file src-path))
+                  (emit-opts (nc/make-swiftemitopts app-name (not headless) headless prof pol))
+                  (direct-sw (if (and (equal mode "eject") (not headless) release)
+                               (dn/aot-compile-swift-direct-eject src-txt emit-opts)
+                               nil))
+                  (res (if (not (null direct-sw))
+                         (sw/SwiftOk direct-sw)
+                         (sw/aot-compile-swift-src src-txt emit-opts))))
              (match res
                ((sw/SwiftErr code msg)
                 (progn (print-err (cat "emit_swift error (" (str code) "): " msg)) 1))
