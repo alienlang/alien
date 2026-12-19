@@ -3746,7 +3746,13 @@
          "examples/wasm_embedded/crc8_frame.aln" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept")
     (vec "PowerBudgetExtracted" 'extracted "bench/verify/interlock/PowerBudgetExtracted.lean"
          "examples/wasm_embedded/power_budget.aln" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit")
-    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)))
+    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)
+    (vec "X64Syntax" 'proof "bench/verify/tv/x86/X64Syntax.lean" nil nil)
+    (vec "X64Decode" 'proof "bench/verify/tv/x86/X64Decode.lean" nil nil)
+    (vec "X64Encode" 'proof "bench/verify/tv/x86/X64Encode.lean" nil nil)
+    (vec "X64Sem" 'proof "bench/verify/tv/x86/X64Sem.lean" nil nil)
+    (vec "X64Elf" 'proof "bench/verify/tv/x86/X64Elf.lean" nil nil)
+    (vec "X64Mir" 'proof "bench/verify/tv/x86/X64Mir.lean" nil nil)))
 
 (def- rv-os-whole-v4-access-roots () -> str ()
   (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
