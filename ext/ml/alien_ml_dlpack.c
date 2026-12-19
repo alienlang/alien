@@ -984,6 +984,11 @@ RT_FFI_API int32_t alien_ml_dlpack_set_stream(RtFfiState *handle, uint64_t cu_st
     if (st->cu.is_capturing) {
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE cannot switch stream during capture"));
     }
+    if (st->cu.async_dma_pending && !rt_cuda_drain_async_dma(st)) {
+        return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_UNSUPPORTED,
+                                  "%s failed to drain pending async DMA before stream switch",
+                                  st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CAPTURE"));
+    }
     CUstream target = NULL;
     CUstream next_saved = st->dlpack_saved_stream;
     bool next_active = st->dlpack_stream_active;

@@ -156,9 +156,10 @@ static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
         return;
     }
     bool cap_blocked = st != NULL && (st->cu.is_capturing || st->cu.capture_stuck);
+    bool dma_unconfirmed = st != NULL && st->is_cuda && st->cu.async_dma_pending && !rt_cuda_drain_async_dma(st);
     CUresult (*fn_free_host)(void *) = NULL;
     if (st != NULL && st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL &&
-        !g_ffi_bind_failed && !cap_blocked) {
+        !g_ffi_bind_failed && !cap_blocked && !dma_unconfirmed) {
         rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free_host);
     }
     size_t keep = 0;
@@ -170,7 +171,7 @@ static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
         if (g_ffi_pinned[i].is_cu_host) {
             if (fn_free_host != NULL) {
                 (void)fn_free_host(g_ffi_pinned[i].ptr);
-            } else if (cap_blocked) {
+            } else if (cap_blocked || dma_unconfirmed) {
                 (void)rt_cublas_defer_stuck_handle(g_ffi_pinned[i].ptr);
             }
         } else {
@@ -1350,9 +1351,9 @@ static int32_t ffi_copy_out(RtState *st, RtSlot *s, void *dst, size_t nbytes) {
             return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyDtoH_v2 failed");
         }
     } else if (s->is_mmap) {
-        if (!ffi_host_copy_guarded(FFI_COPY_BYTES, dst, s->host_ptr, nbytes)) return ffi_mmap_fault(false);
+        if (!ffi_host_copy_guarded(FFI_MOVE_BYTES, dst, s->host_ptr, nbytes)) return ffi_mmap_fault(false);
     } else {
-        memcpy(dst, s->host_ptr, nbytes);
+        memmove(dst, s->host_ptr, nbytes);
     }
     return RT_FFI_OK;
 }
@@ -1422,6 +1423,128 @@ RT_FFI_API int32_t alien_ml_ffi_write(RtFfiState *handle, uint64_t h, const void
 
 RT_FFI_API int32_t alien_ml_ffi_upload_direct(RtFfiState *handle, uint64_t h, const void *host_ptr, uint64_t nbytes) {
     return alien_ml_ffi_write(handle, h, host_ptr, nbytes);
+}
+
+/* Orders st->cu.stream after any pending async plan replay using zero-host-stall cuStreamWaitEvent when
+ * the plan ran on st->cu.stream, falling back to host join on cross-stream or unavailable event wait. */
+static bool ffi_order_async_plans_on_stream(RtState *st) {
+    if (!st || !st->plan_async_maybe) return true;
+    for (int i = 0; i < RT_MAX_PLANS; ++i) {
+        RtCompiledPlan *pl = st->plans[i];
+        if (pl && pl->cg_async_pending) {
+            if (!rt_plan_async_wait_stream(st, pl, st->cu.stream)) return false;
+        }
+    }
+    return true;
+}
+
+/* Async FFI DMA requires single-stream ownership on the session's primary compute stream so
+ * alien_ml_ffi_cuda_sync() and tensor/pinned teardown always account for in-flight transfers. */
+static bool ffi_async_dma_stream_ok(const RtState *st) {
+    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
+    return !st->dlpack_stream_active && !st->has_user_streams && !st->cu.aux_forked &&
+           (!ss || st->cu.stream == ss->default_stream);
+}
+
+RT_FFI_API int32_t alien_ml_ffi_upload_async(RtFfiState *handle, uint64_t h, const void *host_ptr, uint64_t nbytes) {
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    RtSlot *s = NULL;
+    rc = ffi_write_validate_locked(st, h, host_ptr, nbytes, &s);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (s->is_cuda) {
+        int cap_st = rt_cuda_capture_state(st);
+        if (cap_st > 0) {
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_UPLOAD));
+        }
+        if (cap_st < 0) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamIsCapturing failed"));
+        }
+        if (!ffi_async_dma_stream_ok(st)) {
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED,
+                                      "ERR_UNSUPPORTED upload_async requires the default single compute stream (no user, aux, or adopted DLPack stream)"));
+        }
+        if (nbytes == 0) return ffi_leave(RT_FFI_OK);
+        if (st->cu.cuMemcpyHtoDAsync_v2 != NULL) {
+            if (!ffi_order_async_plans_on_stream(st)) {
+                return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan ordering failed before upload_async"));
+            }
+            ht_dense_invalidate(st);
+            if (st->cu.cuMemcpyHtoDAsync_v2(s->dev_ptr, host_ptr, (size_t)nbytes, st->cu.stream) != CUDA_SUCCESS) {
+                return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyHtoDAsync_v2 failed"));
+            }
+            st->cu.async_dma_pending = true;
+            st->cu.async_dma_stream = st->cu.stream;
+            return ffi_leave(RT_FFI_OK);
+        }
+        /* Sync fallback (cuMemcpyHtoD_v2 uses the legacy default stream): join plans + drain active stream first,
+         * then synchronize legacy stream 0 after copy so pageable H2D has completed before nonblocking compute reads it. */
+        if (!ffi_join_async_if_pending(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync failed before upload fallback"));
+        }
+        rc = ffi_write_slot_locked(st, s, host_ptr, nbytes);
+        if (rc == RT_FFI_OK && st->cu.cuStreamSynchronize != NULL &&
+            st->cu.cuStreamSynchronize(NULL) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED legacy stream sync failed after upload fallback"));
+        }
+        return ffi_leave(rc);
+    }
+    if (nbytes == 0) return ffi_leave(RT_FFI_OK);
+    return ffi_leave(ffi_write_slot_locked(st, s, host_ptr, nbytes));
+}
+
+RT_FFI_API int32_t alien_ml_ffi_download_async(RtFfiState *handle, uint64_t h, void *dst, uint64_t dst_cap,
+                                               uint64_t *out_nbytes) {
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    if (out_nbytes) *out_nbytes = 0;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    RtSlot *s = rt_lookup_handle(st, h);
+    if (!s) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle"));
+    if (out_nbytes) *out_nbytes = (uint64_t)s->nbytes;
+    if ((uint64_t)s->nbytes > dst_cap) {
+        return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE tensor of %zu bytes exceeds dst_cap", s->nbytes));
+    }
+    if (dst == NULL && s->nbytes > 0) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL dst"));
+    if (s->is_cuda) {
+        int cap_st = rt_cuda_capture_state(st);
+        if (cap_st > 0) {
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD));
+        }
+        if (cap_st < 0) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamIsCapturing failed"));
+        }
+        if (!ffi_async_dma_stream_ok(st)) {
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED,
+                                      "ERR_UNSUPPORTED download_async requires the default single compute stream (no user, aux, or adopted DLPack stream)"));
+        }
+        if (s->nbytes == 0) return ffi_leave(RT_FFI_OK);
+        if (st->cu.cuMemcpyDtoHAsync_v2 != NULL) {
+            if (!ffi_order_async_plans_on_stream(st)) {
+                return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan ordering failed before download_async"));
+            }
+            /* Stream-ordered non-blocking D2H on st->cu.stream (zero host cuStreamSynchronize stall). */
+            if (st->cu.cuMemcpyDtoHAsync_v2(dst, s->dev_ptr, s->nbytes, st->cu.stream) != CUDA_SUCCESS) {
+                return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyDtoHAsync_v2 failed"));
+            }
+            st->cu.async_dma_pending = true;
+            st->cu.async_dma_stream = st->cu.stream;
+            return ffi_leave(RT_FFI_OK);
+        }
+        if (!ffi_join_async_if_pending(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync before download fallback failed"));
+        }
+    }
+    if (s->nbytes == 0) return ffi_leave(RT_FFI_OK);
+    return ffi_leave(ffi_copy_out(st, s, dst, s->nbytes));
 }
 
 RT_FFI_API int32_t alien_ml_ffi_download(RtFfiState *handle, uint64_t h, void *dst, uint64_t dst_cap, uint64_t *out_nbytes) {
@@ -1663,7 +1786,12 @@ RT_FFI_API int32_t alien_ml_ffi_free(RtFfiState *handle, uint64_t h) {
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     /* Same order as the FREE verb in handle_line. */
     if (rt_dyn_emb_try_free(st, h)) return ffi_leave(RT_FFI_OK);
-    if (!rt_lookup_handle(st, h)) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle"));
+    RtSlot *fs = rt_lookup_handle(st, h);
+    if (!fs) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle"));
+    if (fs->is_cuda && st->cu.async_dma_pending && rt_cuda_async_dma_capture_state(st) > 0) {
+        return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED,
+                                  "ERR_CAPTURE free cannot drain pending async DMA while stream capture is active"));
+    }
     if (!ffi_join_async_if_pending(st)) {
         return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before free"));
     }
@@ -1837,10 +1965,16 @@ RT_FFI_API int32_t alien_ml_ffi_cuda_sync(RtFfiState *handle) {
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     if (st->is_cuda) {
-        if (st->cu.is_capturing) {
+        int cap_st = rt_cuda_capture_state(st);
+        int dma_cap = rt_cuda_async_dma_capture_state(st);
+        if (cap_st > 0 || dma_cap > 0) {
             return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE sync is not allowed during CUDA Graph capture"));
         }
-        if (!rt_plan_join_async_all(st) || !rt_streams_drain_all(st, false)) {
+        if (cap_st < 0 || dma_cap < 0) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamIsCapturing failed"));
+        }
+        if (!rt_plan_join_async_all(st) || !rt_cuda_drain_async_dma(st) || !rt_streams_drain_all(st, false)) {
             return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_CUDA,
                                       "%s CUDA stream synchronization failed",
                                       st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA"));
@@ -2639,6 +2773,11 @@ RT_FFI_API int32_t alien_ml_ffi_pinned_free(RtFfiState *handle, void *ptr) {
                         ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_free not allowed during capture"));
                 }
                 if (st->is_cuda && st->cu.loaded) {
+                    if (!rt_cuda_drain_async_dma(st)) {
+                        return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_UNSUPPORTED,
+                                                  "%s failed to drain pending async DMA before pinned_free",
+                                                  st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CAPTURE"));
+                    }
                     (void)rt_plan_join_async_all(st);
                     (void)rt_cuda_sync(st);
                 }
