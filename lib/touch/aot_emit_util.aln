@@ -1,0 +1,198 @@
+;;; lib/touch/aot_emit_util.aln -- Shared pure template helpers for AlienTouch
+;;; Swift and Kotlin native AOT code generators.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+(module touch.aot_emit_util
+  (export swift-to-q4 swift-scroll-mount-ext swift-scroll-jump-core
+          swift-enqueue-tail swift-simple-dispatch kt-scroll-mount-pair
+          kt-scroll-jump-methods kt-slide-spec)
+
+  ;; Build a string of n ASCII spaces in O(n).
+  (def- spaces-sb ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb)
+      (spaces-sb (fx- n 1) (strbuf-push-byte! sb 32))))
+
+  ;; Return a string of n spaces for exact parameterized template alignment.
+  (def- spaces ((n i64)) -> str
+    (spaces-sb n (strbuf-new (if (fx> n 0) n 1))))
+
+  ;; Emit the SwiftUI Layout toQ4 helper (1-line or 2-line guard form).
+  (def swift-to-q4 ((compact bool)) -> str
+    (cat "  private static func toQ4(_ pt: CGFloat) -> Swift.Int64 {\n"
+         (if compact
+           "    let d = Swift.Double(pt); guard d.isFinite && d > 0 else { return 0 }\n"
+           "    let d = Swift.Double(pt)\n    guard d.isFinite && d > 0 else { return 0 }\n")
+         "    let s = Foundation.floor(d * 16.0 + 0.5)\n"
+         "    return (!s.isFinite || s >= 536870911.0) ? 536870911 : Swift.Int64(s)\n  }\n"))
+
+  ;; Emit parameterized Swift Store mount/jump tracking extension for Lazy or ScrollView.
+  (def swift-scroll-mount-ext ((app-name str) (kind-name str) (id-var str) (short str)
+                               (rep-field str) (live-cond str)) -> str
+    (let ((sp-m (spaces (fx+ 26 (len kind-name))))
+          (sp-b (spaces (fx+ 24 (len kind-name))))
+          (mg-guard "      guard mountGen != 0 && mountGen < self.nextMountGenId && mountGen >= self.minMountGenForEpoch else { return }\n"))
+      (cat "\nextension " app-name "Store {\n  public func mark" kind-name "Mounted(" id-var
+           ": Swift.UInt32, mountGen: Swift.UInt64,\n" sp-m
+           "expectedMountEpoch: Swift.UInt64? = nil) {\n    enqueueAction {\n" mg-guard
+           "      if let em = expectedMountEpoch, em != self.snapshot.mountEpoch { return }\n      guard "
+           live-cond " else { return }\n      if mountGen <= (self.highestRetired" short "Gen[" id-var
+           "] ?? 0) { return }\n      if let cur = self.active" short "MountGen[" id-var
+           "], mountGen < cur { return }\n      if mountGen > self.maxMountGenSeen { self.maxMountGenSeen = mountGen }\n      self.active"
+           short "MountGen[" id-var "] = mountGen\n      self.observed" short "MountGen.removeValue(forKey: "
+           id-var ")\n      self." rep-field ".removeValue(forKey: " id-var ")\n      self.stale" short
+           "JumpQ4s.removeValue(forKey: " id-var ")\n    }\n  }\n\n  public func shouldApply" kind-name
+           "Jump(" id-var ": Swift.UInt32, jumpSeq: Swift.UInt32) -> Swift.Bool {\n    jumpSeq > (lastApplied"
+           short "JumpSeq[" id-var "] ?? 0)\n  }\n\n  @discardableResult\n  public func begin" kind-name
+           "Jump(" id-var ": Swift.UInt32, targetQ4: Swift.Int64, jumpSeq: Swift.UInt32,\n" sp-b
+           "mountGen: Swift.UInt64, maxScrollQ4: Swift.Int64? = nil,\n" sp-b
+           "isMount: Swift.Bool = false, expectedMountEpoch: Swift.UInt64? = nil,\n" sp-b
+           "onPerform: (@MainActor () -> Void)? = nil) -> Swift.Bool {\n    var accepted = false\n    enqueueAction {\n"
+           mg-guard "      if let em = expectedMountEpoch, em != self.snapshot.mountEpoch { return }\n      guard "
+           live-cond " else { return }\n      if mountGen <= (self.highestRetired" short "Gen[" id-var
+           "] ?? 0) { return }\n      if !isMount && jumpSeq > 0 && jumpSeq <= (self.lastApplied" short
+           "JumpSeq[" id-var "] ?? 0) { return }\n      if isMount {\n        if let cur = self.active" short
+           "MountGen[" id-var "], mountGen < cur { return }\n      } else {\n        guard self.active" short
+           "MountGen[" id-var "] == mountGen else { return }\n      }\n"
+           "      if mountGen > self.maxMountGenSeen { self.maxMountGenSeen = mountGen }\n"
+           "      let tgt = Swift.max(0, targetQ4)\n"
+           "      let exp = Swift.max(0, maxScrollQ4.map { Swift.min(tgt, Swift.max(0, $0)) } ?? tgt)\n"
+           "      let jid = self.nextJumpId; self.nextJumpId += 1\n      if isMount {\n        self.active"
+           short "MountGen[" id-var "] = mountGen\n        self.observed" short
+           "MountGen.removeValue(forKey: " id-var ")\n        self." rep-field ".removeValue(forKey: " id-var
+           ")\n        self.stale" short "JumpQ4s.removeValue(forKey: " id-var ")\n        if exp == 0 {\n          self.pending"
+           short "Jump.removeValue(forKey: " id-var ")\n          if jumpSeq > (self.lastApplied" short
+           "JumpSeq[" id-var "] ?? 0) { self.lastApplied" short "JumpSeq[" id-var
+           "] = jumpSeq }\n          return\n        }\n        self.pending" short "Jump[" id-var
+           "] = PendingJump(jumpId: jid, targetQ4: tgt, expectedQ4: exp, prevOriginQ4: 0, jumpSeq: jumpSeq, mountGen: mountGen)\n"
+           "      } else {\n        let prevPj = self.pending" short "Jump[" id-var
+           "]\n        if prevPj == nil, self.observed" short "MountGen[" id-var
+           "] == mountGen,\n           let cur = self." rep-field "[" id-var
+           "], cur == exp {\n          if jumpSeq > (self.lastApplied" short "JumpSeq[" id-var
+           "] ?? 0) { self.lastApplied" short "JumpSeq[" id-var
+           "] = jumpSeq }\n          return\n        }\n        if var st = self.stale" short "JumpQ4s["
+           id-var "] {\n          st.removeAll { $0.q4 == exp }\n          if st.isEmpty { self.stale" short
+           "JumpQ4s.removeValue(forKey: " id-var ") } else { self.stale" short "JumpQ4s[" id-var
+           "] = st }\n        }\n        if let pp = prevPj, pp.expectedQ4 != exp {\n          var st = self.stale"
+           short "JumpQ4s[" id-var "] ?? []\n          st.append(StaleJumpEntry(jumpId: pp.jumpId, mountGen: pp.mountGen, q4: pp.expectedQ4))\n"
+           "          if st.count > 16 { st.removeFirst() }\n          self.stale" short "JumpQ4s[" id-var
+           "] = st\n        }\n        let orig: Swift.Int64? = (prevPj?.prevOriginQ4 ?? self." rep-field "["
+           id-var "]).flatMap { $0 != exp ? $0 : nil }\n        self.pending" short "Jump[" id-var
+           "] = PendingJump(jumpId: jid, targetQ4: tgt, expectedQ4: exp, prevOriginQ4: orig, jumpSeq: jumpSeq, mountGen: mountGen)\n"
+           "      }\n      accepted = true\n      onPerform?()\n      Task { @MainActor [weak weakSelf = self] in\n"
+           "        try? await Task.sleep(nanoseconds: 150_000_000)\n        guard let self = weakSelf else { return }\n"
+           "        self.enqueueAction {\n          if let pj = self.pending" short "Jump[" id-var
+           "], pj.jumpId == jid {\n            self.pending" short "Jump.removeValue(forKey: " id-var
+           ")\n            if pj.jumpSeq > (self.lastApplied" short "JumpSeq[" id-var
+           "] ?? 0) { self.lastApplied" short "JumpSeq[" id-var "] = pj.jumpSeq }\n          }\n        }\n"
+           "        try? await Task.sleep(nanoseconds: 200_000_000)\n        guard let self2 = weakSelf else { return }\n"
+           "        self2.enqueueAction {\n          if var st = self2.stale" short "JumpQ4s[" id-var
+           "] {\n            st.removeAll { $0.jumpId == jid }\n            if st.isEmpty { self2.stale"
+           short "JumpQ4s.removeValue(forKey: " id-var ") } else { self2.stale" short "JumpQ4s[" id-var
+           "] = st }\n          }\n        }\n      }\n    }\n    return accepted\n  }\n\n  public func cancel"
+           kind-name "Jump(" id-var ": Swift.UInt32, mountGen: Swift.UInt64) {\n    enqueueAction {\n" mg-guard
+           "      if " live-cond " {\n        if mountGen > self.maxMountGenSeen { self.maxMountGenSeen = mountGen }\n"
+           "        let prev = self.highestRetired" short "Gen[" id-var "] ?? 0\n        if mountGen > prev { self.highestRetired"
+           short "Gen[" id-var "] = mountGen }\n      }\n      if self.pending" short "Jump[" id-var
+           "]?.mountGen == mountGen { self.pending" short "Jump.removeValue(forKey: " id-var
+           ") }\n      if var st = self.stale" short "JumpQ4s[" id-var
+           "] {\n        st.removeAll { $0.mountGen == mountGen }\n        if st.isEmpty { self.stale" short
+           "JumpQ4s.removeValue(forKey: " id-var ") } else { self.stale" short "JumpQ4s[" id-var
+           "] = st }\n      }\n      if self.active" short "MountGen[" id-var "] == mountGen { self.active"
+           short "MountGen.removeValue(forKey: " id-var ") }\n      if self.observed" short "MountGen[" id-var
+           "] == mountGen { self.observed" short "MountGen.removeValue(forKey: " id-var ") }\n    }\n  }\n}\n")))
+
+  ;; Emit the shared jump-settling and applyRecords tail for Swift reportLazyScroll / reportScrollView.
+  (def swift-scroll-jump-core ((app-name str) (id-var str) (short str) (rep-field str)
+                               (pre-apply str) (target-id str) (arg2-expr str)
+                               (arg4-expr str) (aux-expr str) (post-ok str)) -> str
+    (cat "      if let ej = expectedJumpSeq, ej != wt.jumpSeq { return }\n      if wt.jumpSeq > (self.lastApplied"
+         short "JumpSeq[" id-var "] ?? 0) && self.pending" short "Jump[" id-var
+         "] == nil { return }\n      if let mg = mountGen {\n        guard mg != 0 && mg >= self.minMountGenForEpoch,\n              let active = self.active"
+         short "MountGen[" id-var "], mg == active else { return }\n      }\n      let clamped = Swift.max(0, offsetQ4)\n"
+         "      var clearPending = false\n      if let pj = self.pending" short "Jump[" id-var
+         "] {\n        if let mg = mountGen, mg != pj.mountGen { return }\n        let dNew = Swift.abs(clamped - pj.expectedQ4)\n        let closerToStale = (self.stale"
+         short "JumpQ4s[" id-var "] ?? []).contains { Swift.abs(clamped - $0.q4) <= dNew }\n"
+         "        if dNew <= 32 && !closerToStale {\n          self.pending" short "Jump.removeValue(forKey: "
+         id-var ")\n          if pj.jumpSeq > (self.lastApplied" short "JumpSeq[" id-var
+         "] ?? 0) { self.lastApplied" short "JumpSeq[" id-var "] = pj.jumpSeq }\n          self." rep-field "["
+         id-var "] = clamped; self.observed" short "MountGen[" id-var "] = pj.mountGen; return\n        }\n"
+         "        if let orig = pj.prevOriginQ4, clamped == orig { return }\n        if let st = self.stale"
+         short "JumpQ4s[" id-var "],\n           st.contains(where: { Swift.abs($0.q4 - clamped) <= 32 }) { return }\n"
+         "        clearPending = true\n      } else if let st = self.stale" short "JumpQ4s[" id-var
+         "] {\n        let curRef = self." rep-field "[" id-var
+         "]\n        if st.contains(where: { let dS = Swift.abs($0.q4 - clamped); return dS <= 32 && (curRef == nil || dS <= Swift.abs(curRef! - clamped)) }) { return }\n      }\n"
+         "      if let mg = mountGen ?? self.active" short "MountGen[" id-var "] { self.observed" short
+         "MountGen[" id-var "] = mg }\n      if let prev = self." rep-field "[" id-var "], prev == clamped { return }\n"
+         pre-apply "      let ve = self.snapshot.viewEpoch\n      let rc = self.applyRecords([" app-name
+         "Runtime.AmEvRec(kind: 6, targetNodeId: " target-id ", handlerId: handlerId,\n        timestampMs: 0, arg0: clamped, arg1: 0, arg1U: 0, arg2: "
+         arg2-expr ",\n        arg3U: ve, arg4U: " arg4-expr ", auxSeq: " aux-expr ", strBytes: [])], flags: 0, bumpMount: false)\n      if rc == "
+         app-name "Runtime.AmStatus.ok {\n        if clearPending {\n          if let pj = self.pending" short
+         "Jump.removeValue(forKey: " id-var "), pj.jumpSeq > (self.lastApplied" short "JumpSeq[" id-var
+         "] ?? 0) {\n            self.lastApplied" short "JumpSeq[" id-var "] = pj.jumpSeq\n          }\n        }\n        self.stale"
+         short "JumpQ4s.removeValue(forKey: " id-var ")\n        self." rep-field "[" id-var "] = clamped\n" post-ok))
+
+  ;; Emit the shared trailing arguments of Swift Store enqueueEvent calls.
+  (def swift-enqueue-tail ((rev-expr str) (extra str)) -> str
+    (cat "      receipt: nil, expectedRev: " rev-expr
+         ", expectedCodeEpoch: expectedCodeEpoch ?? snapshot.codeEpoch,\n"
+         "      expectedMountEpoch: expectedMountEpoch ?? snapshot.mountEpoch,\n"
+         "      rowInstanceId: rowInstanceId, expectedBindInc: binc" extra ")\n"))
+
+  ;; Emit a simple Swift Store dispatch*(wireId, handlerId, ...) method forwarding one AmEvRec.
+  (def swift-simple-dispatch ((app-name str) (fn-name str) (kind-str str) (arg0-str str)) -> str
+    (let ((sp (spaces (fx+ 15 (len fn-name)))))
+      (cat "  public func " fn-name "(wireId: Swift.UInt32, handlerId: Swift.UInt32, viewEpoch: Swift.UInt32? = nil,\n"
+           sp "expectedRev: Swift.UInt64? = nil, expectedCodeEpoch: Swift.UInt32? = nil,\n"
+           sp "rowInstanceId: Swift.UInt64? = nil, expectedBindInc: Swift.UInt64? = nil,\n"
+           sp "expectedMountEpoch: Swift.UInt64? = nil) {\n    guard wireId != 0 else { return }\n"
+           "    let ve = viewEpoch ?? snapshot.viewEpoch\n"
+           "    let binc = expectedBindInc ?? (rowInstanceId.flatMap { rowMounts[$0]?.nodeBindInc[wireId] } ?? baseBindInc[wireId])\n"
+           "    enqueueEvent(" app-name "Runtime.AmEvRec(kind: " kind-str ", targetNodeId: wireId, handlerId: handlerId,\n"
+           "      timestampMs: 0, arg0: " arg0-str ", arg1: 0, arg1U: 0, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),\n"
+           (swift-enqueue-tail "expectedRev" "") "  }\n")))
+
+  ;; Emit paired Kotlin mark*Mounted or seed*RestoreQ4 methods for Lazy or ScrollView.
+  (def kt-scroll-mount-pair ((fn-pfx str) (id-var str) (extra-param str) (live-cond str)
+                             (short str) (extra-body str)) -> str
+    (cat "  public fun " fn-pfx "(" id-var ": Long, " extra-param
+         "expectedMountEpoch: Long, mountGen: Long) {\n    enqueueDrain {\n"
+         "      if (expectedMountEpoch != mountEpoch || mountGen <= 0L || mountGen >= nextScrollMountGenId || mountGen < minScrollMountGen) return@enqueueDrain\n"
+         "      if (!" live-cond ") return@enqueueDrain\n      if (mountGen <= (highestRetired" short "Gen["
+         id-var "] ?: 0L) || mountGen < (active" short "MountGen[" id-var
+         "] ?: 0L)) return@enqueueDrain\n      if (mountGen > maxScrollMountGenSeen) maxScrollMountGenSeen = mountGen\n      active"
+         short "MountGen[" id-var "] = mountGen\n" extra-body "    }\n  }\n"))
+
+  ;; Emit Kotlin shouldApply/begin/complete/abort/retire scroll-jump methods for Lazy or ScrollView.
+  (def kt-scroll-jump-methods ((kind-name str) (id-var str) (short str) (sup-field str)
+                               (last-field str) (live-cond str)) -> str
+    (let ((jg (cat "      if (expectedMountEpoch != mountEpoch || mountGen < minScrollMountGen || active"
+                   short "MountGen[" id-var "] != mountGen) return@enqueueDrain\n")))
+      (cat "\n  public fun shouldApply" kind-name "Jump(" id-var ": Long, jumpSeq: Long): Boolean = jumpSeq > (lastApplied"
+           short "JumpSeq[" id-var "] ?: 0L)\n\n  public fun begin" kind-name "Jump(" id-var
+           ": Long, targetQ4: Long, jumpSeq: Long, expectedMountEpoch: Long, mountGen: Long) {\n    enqueueDrain {\n"
+           jg "      pending" short "Jump[" id-var "] = PendingJump(targetQ4.coerceAtLeast(0L), jumpSeq, mountGen)\n    }\n  }\n\n"
+           "  public fun complete" kind-name "Jump(" id-var
+           ": Long, settledQ4: Long, jumpSeq: Long, expectedMountEpoch: Long, mountGen: Long) {\n    enqueueDrain {\n"
+           jg "      val p = pending" short "Jump[" id-var "]\n      if (p == null || p.mountGen != mountGen || p.jumpSeq != jumpSeq) return@enqueueDrain\n      pending"
+           short "Jump.remove(" id-var ")\n      val cl = settledQ4.coerceAtLeast(0L)\n      " sup-field "[" id-var
+           "] = cl; " last-field "[" id-var "] = cl\n      if (jumpSeq > (lastApplied" short "JumpSeq[" id-var
+           "] ?: 0L)) lastApplied" short "JumpSeq[" id-var "] = jumpSeq\n    }\n  }\n\n  public fun abort"
+           kind-name "Jump(" id-var ": Long, jumpSeq: Long, mountGen: Long) {\n    enqueueDrain {\n      val p = pending"
+           short "Jump[" id-var "]\n      if (p != null && p.mountGen == mountGen && p.jumpSeq == jumpSeq) {\n        pending"
+           short "Jump.remove(" id-var ")\n        if (jumpSeq > (lastApplied" short "JumpSeq[" id-var
+           "] ?: 0L)) lastApplied" short "JumpSeq[" id-var "] = jumpSeq\n      }\n    }\n  }\n\n  public fun retire"
+           kind-name "Mount(" id-var ": Long, mountGen: Long) {\n    enqueueDrain {\n"
+           "      if (mountGen <= 0L || mountGen >= nextScrollMountGenId || mountGen < minScrollMountGen) return@enqueueDrain\n      if ("
+           live-cond ") {\n        if (mountGen > maxScrollMountGenSeen) maxScrollMountGenSeen = mountGen\n        if (mountGen > (highestRetired"
+           short "Gen[" id-var "] ?: 0L)) highestRetired" short "Gen[" id-var "] = mountGen\n      }\n      if (pending"
+           short "Jump[" id-var "]?.mountGen == mountGen) pending" short "Jump.remove(" id-var
+           ")\n      if (active" short "MountGen[" id-var "] == mountGen) active" short "MountGen.remove(" id-var
+           ")\n    }\n  }\n")))
+
+  ;; Emit Kotlin SlideIntSpec or SlideFloatSpec easing function sharing the exact curve mapping.
+  (def kt-slide-spec ((app-name str) (fn-sfx str) (ret-ty str)) -> str
+    (cat "\nprivate fun " app-name "Slide" fn-sfx "Spec(durMs: Int, curve: Int): FiniteAnimationSpec<" ret-ty "> {\n"
+         "  val d = if (durMs > 0) durMs.coerceIn(50, 10000) else 260\n  return when (curve) {\n"
+         "    0 -> tween(d, easing = LinearEasing)\n"
+         "    2 -> spring(dampingRatio = 0.92f, stiffness = " app-name "SpringStiffness(d, 0.92f))\n"
+         "    3 -> spring(dampingRatio = 0.65f, stiffness = " app-name "SpringStiffness(d, 0.65f))\n"
+         "    else -> tween(d, easing = FastOutSlowInEasing)\n  }\n}\n")))
