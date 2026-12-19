@@ -394,7 +394,7 @@
     ;; Anonymous mmap over linear memory: first fit (lowest address) on the address-ordered 4 KiB free list, else bump
     ;; the break. munmap can lower the break, so reused pages below the old memory size are re-zeroed (zl <= 0: none).
     (routine "rt_wasm_sys_mmap" ((addr i64) (len i64) (prot i64) (flags i64) (fd i64) (off i64)) -> (i64)
-      (attrs noguard)
+      (attrs noguard wasm-unchecked)
       (if (!= fd -1) (ret -19))
       (if (<= len 0) (ret -22))
       (if (u> len 1073741824) (ret -12))
@@ -425,7 +425,7 @@
     ;; munmap returns the 4 KiB-aligned range to the address-ordered free list through rt_wasm_fl_put. A range outside
     ;; [rt_wasm_mmap_base, break) is -EINVAL; one overlapping a free block (a repeated release) is ignored.
     (routine "rt_wasm_sys_munmap" ((addr i64) (len i64)) -> (i64)
-      (attrs noguard)
+      (attrs noguard wasm-unchecked)
       (let ((bc i64 (sym-addr "rt_wasm_mm_brk"))
             (end i64 (+ addr (and (+ len 4095) -4096))))
         (if (or (<= len 0) (!= (and addr 4095) 0) (< addr (sym-addr "rt_wasm_mmap_base"))
@@ -436,7 +436,7 @@
     ;; adjacent free block on either side, so free memory never fragments; with a break cell bc, a merged block that
     ;; ends at the break goes back to it. A range overlapping a free block is ignored. Always returns 0.
     (routine "rt_wasm_fl_put" ((head i64) (h i64) (end i64) (bc i64)) -> (i64)
-      (attrs noguard)
+      (attrs noguard wasm-unchecked)
       (let* ((pp i64 head)
              (p i64 head)
              (c i64 (load i64 (i64->ptr head) 0))
@@ -675,7 +675,7 @@
 ;; `try_msg`, `leaf_cold`, `gc_scan_fp`, or any future routine) fail closed as GC safepoints.
 (def xa-be-wasm-rt-nogc-p (nm)
   (or (xa-set-has nm
-        " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_byte_tab rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_take rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_brk_grow rt_wasm_gc_free_probe rt_wasm_gc_unfwd rt_wasm_gc_wsz rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_write_all ")
+        " rt_wasm_alloc_fill rt_wasm_bad_try_trap rt_wasm_bswap64 rt_wasm_byte_tab rt_wasm_chk_adt rt_wasm_chk_i64 rt_wasm_chk_int rt_wasm_chk_pair rt_wasm_chk_struct rt_wasm_chk_sub rt_wasm_chk_tag2 rt_wasm_chk_tag_msg rt_wasm_clock_ns rt_wasm_error_str rt_wasm_ffi_alloc rt_wasm_ffi_free rt_wasm_ffi_grow rt_wasm_ffi_take rt_wasm_fl_put rt_wasm_gc_alloc_raw rt_wasm_gc_grow_top rt_wasm_gc_trim_hi rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return rt_wasm_host_write rt_wasm_intern_hit rt_wasm_match_adt2 rt_wasm_memory_grow rt_wasm_memory_size rt_wasm_mulh rt_wasm_nan_push rt_wasm_nan_vis rt_wasm_oob_trap rt_wasm_pair_lt rt_wasm_print_nl_fd rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_qs_unpack rt_wasm_reenter_pop rt_wasm_reenter_push rt_wasm_reset_state rt_wasm_restore_state rt_wasm_sget_any rt_wasm_sget_i64 rt_wasm_sget_int rt_wasm_sget_pair rt_wasm_sget_sub rt_wasm_sget_tag2 rt_wasm_shadow_avail rt_wasm_stack_trap rt_wasm_sym_hash rt_wasm_sync_memlim rt_wasm_sys_clock_gettime rt_wasm_sys_exit rt_wasm_sys_exit_group rt_wasm_sys_mmap rt_wasm_sys_munmap rt_wasm_sys_read rt_wasm_sys_write rt_wasm_umulh rt_wasm_vref0 rt_wasm_wall_ns rt_wasm_random_u64 rt_wasm_write_all ")
       (equal nm "rt_rem_slot")
       (xa-be-a64-rt-nogc-p nm)))
 
@@ -1877,12 +1877,10 @@
                (sz i64 (+ (and (+ n 15) -16) 16))
                (end i64 (+ h sz))
                (extent i64 (load i64 (i64->ptr (sym-addr "rt_wasm_ffi_extent")) 0)))
-          ;; Extents are newest/highest first. Never read a candidate header outside its extent,
-          ;; including managed mmap ranges between extents and the extent headers themselves.
-          (while (and (!= extent 0) (u< h (+ extent 16)))
+          ;; Walk all linked extents to find the owning [extent+16, extent->end) span.
+          (while (and (!= extent 0) (or (u< h (+ extent 16)) (u> end (load i64 (i64->ptr extent) 8))))
             (set! extent (load i64 (i64->ptr extent) 0)))
           (if (== extent 0) (ret))
-          (if (u> end (load i64 (i64->ptr extent) 8)) (ret))
           (if (!= (load i64 (i64->ptr h) 8) (or sz 1)) (ret))
           (let ((r i64 (call "rt_wasm_fl_put" (sym-addr "rt_wasm_ffi_free_head") h end 0)))
             (ret)))))

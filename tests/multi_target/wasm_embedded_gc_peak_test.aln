@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/wasm_embedded_gc_peak_test.aln -- Verifies `--wasm-embedded` peak linear-memory
-;;; bounds under heavy GC churn, large dead-buffer turnover, and the pass-2 large-alloc retry path
-;;; (`live_o + extra_need > new_sz`), ensuring all workloads stay well below an 8 MiB (128-page) cap.
+;;; bounds under heavy GC churn, large dead-buffer turnover, and the zero-alloc Jonkers mark-compact fallback,
+;;; ensuring all workloads stay well below an 8 MiB (128-page) cap and monotone under any page cap.
 
 (import sh :as sh)
 (import str :as s)
@@ -71,7 +71,7 @@
       "  (let ((keep (i32-vec-make 131072 7)))"
       "    (if (fx= (step keep 6 0) 70) 0 1)))") "\n"))
 
-;; Workload 3: live 1 MiB vector + 1 MiB alloc (copy_sz >= 1 MiB) exercises pass-2 retry (`maj_req = -extra_need`).
+;; Workload 3: live 1 MiB vector + 1 MiB alloc (copy_sz >= 1 MiB) exercises in-place compaction fallback.
 (def- live-pass2-src () -> str
   (string-join
     (list
@@ -226,6 +226,169 @@
                 has-node)))
     (if (and (fx= a1 0) (fx= a2 0) (fx= a3 0) (fx= a4 0) (fx= a5 0) (fx= a6 0) (fx= a7 0) (fx= a8 0) (fx= a9 0) (fx= a10 0) (fx= a11 0)) 0 1)))
 
+;; Monotone linear-memory cap sweeps (`-O2`/`-O1`, patched & imported memory) plus hostile Jonkers compaction
+;; regressions (pinned FFI, colliding weak symbols, wide reverse chains, exact-fit remset, and GC stats).
+(def- run-monotone-regressions ((has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((repro-src
+           (string-join
+             (list "(def- mk ((d i64) (k i64)) -> any"
+                   "  (if (fx= d 0) (vec-make (fx+ (fxmod k 7) 1) nil)"
+                   "    (vec (mk (fx- d 1) (fx+ k 1)) (mk (fx- d 1) (fx+ k 2)) (mk (fx- d 1) (fx+ k 3)) (mk (fx- d 1) (fx+ k 5)))))"
+                   "(def- cnt ((t any) (d i64)) -> i64"
+                   "  (if (fx= d 0) 1 (fx+ 1 (fx+ (cnt (vec-ref t 0) (fx- d 1)) (fx+ (cnt (vec-ref t 1) (fx- d 1)) (fx+ (cnt (vec-ref t 2) (fx- d 1)) (cnt (vec-ref t 3) (fx- d 1))))))))"
+                   "(def- loop ((i i64) (n i64) (d i64) (keep any) (tot i64)) -> i64"
+                   "  (if (fx>= i n) (fx+ tot (cnt keep d))"
+                   "    (let ((t (mk d i))) (loop (fx+ i 1) n d t (fx+ tot (cnt t d))))))"
+                   "(def- runme ((n i64) (d i64)) -> i64 (loop 0 n d (mk d 0) 0))"
+                   "(export-c \"repro\" runme ((n i32) (d i32)) -> i64)") "\n"))
+         (repro-js
+           (string-join
+             (list "const fs=require('fs');const raw=fs.readFileSync(process.argv[2]);"
+                   "function ru(b,o){let v=0,s=0,x;do{x=b[o++];v|=(x&0x7f)<<s;s+=7;}while(x&0x80);return[v,o];}"
+                   "function wu(v){const a=[];do{let b=v&0x7f;v>>>=7;if(v)b|=0x80;a.push(b);}while(v);return Buffer.from(a);}"
+                   "function pm(b,cap){let o=8;const ps=[b.subarray(0,8)];while(o<b.length){const id=b[o++],[sz,s0]=ru(b,o),s1=s0+sz;if(id===5){let p=s0,[c,p1]=ru(b,p);p=p1;const fl=b[p++],[ini]=ru(b,p);if(ini>cap)return null;const ns=Buffer.concat([wu(c),Buffer.from([1]),wu(ini),wu(cap)]);ps.push(Buffer.from([5]),wu(ns.length),ns);}else ps.push(b.subarray(o-1,s1));o=s1;}return Buffer.concat(ps);}"
+                   "function le(ex){const p=ex.alien_last_error()>>>0;if(!p)return'';const m=new Uint8Array(ex.memory.buffer);let e=p;while(m[e])e++;return Buffer.from(m.subarray(p,e)).toString('utf8');}"
+                   "let fp=null;for(let p=5;p<=45;p++){const b=pm(raw,p);if(!b)continue;let ok=false,ex=null;"
+                   "try{ex=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;ex.alien_lib_init();const r=Number(ex.repro(40,6));if(r!==223901){console.error('WRONG_RES '+r+' at '+p);process.exit(1);}ok=true;}catch(err){const msg=ex?le(ex):'';if(!msg.includes('Out of memory')){console.error('UNEXPECTED_TRAP at '+p+': '+msg+' / '+err);process.exit(1);}}"
+                   "if(ok){if(fp===null)fp=p;}else if(fp!==null){console.error('NON_MONO at '+p+' after '+fp);process.exit(1);}}"
+                   "if(fp===null||fp>12){console.error('BAD_FLOOR '+fp);process.exit(1);}console.log('firstPass='+fp+' monotone=45');") "\n"))
+         (repro-imp-js
+           (string-join
+             (list "const fs=require('fs');const mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));"
+                   "function le(ex,mem){const p=ex.alien_last_error()>>>0;if(!p)return'';const m=new Uint8Array(mem.buffer);let e=p;while(m[e])e++;return Buffer.from(m.subarray(p,e)).toString('utf8');}"
+                   "let fp=null;for(let p=5;p<=45;p++){let ok=false,ex=null,mem=null;"
+                   "try{mem=new WebAssembly.Memory({initial:2,maximum:p});ex=new WebAssembly.Instance(mod,{env:{memory:mem}}).exports;ex.alien_lib_init();const r=Number(ex.repro(40,6));if(r!==223901){console.error('WRONG_RES_IMP '+r+' at '+p);process.exit(1);}ok=true;}catch(err){const msg=ex?le(ex,mem):'';if(!msg.includes('Out of memory')){console.error('UNEXPECTED_TRAP_IMP at '+p+': '+msg+' / '+err);process.exit(1);}}"
+                   "if(ok){if(fp===null)fp=p;}else if(fp!==null){console.error('NON_MONO_IMP at '+p+' after '+fp);process.exit(1);}}"
+                   "if(fp===null||fp>12){console.error('BAD_FLOOR_IMP '+fp);process.exit(1);}console.log('firstPass='+fp+' monotone=45');") "\n"))
+         (hostile-src
+           (string-join
+             (list "(def- mk-tree ((d i64) (k i64)) -> any"
+                   "  (if (fx= d 0) (vec-make (fx+ (fxmod k 7) 1) (cat \"s\" (str k)))"
+                   "    (vec (mk-tree (fx- d 1) (fx+ k 1)) (mk-tree (fx- d 1) (fx+ k 2)) (mk-tree (fx- d 1) (fx+ k 3)) (mk-tree (fx- d 1) (fx+ k 5)))))"
+                   "(def- mk-rl ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-rl (fx- n 1) (cons n acc))))"
+                   "(def- chk-l ((xs any) (i i64) (n i64)) -> bool (if (fx> i n) (null xs) (and (pairp xs) (fx= (car xs) i) (chk-l (cdr xs) (fx+ i 1) n))))"
+                   "(def- mk-syms ((i i64) (n i64) (keep any)) -> any"
+                   "  (if (fx>= i n) keep (let ((s (sym (cat \"hsym_\" (str i))))) (mk-syms (fx+ i 1) n (if (fx= (fxmod i 4) 0) (cons (cons i s) keep) keep)))))"
+                   "(def- chk-syms ((xs any)) -> bool (if (null xs) t (let* ((e (car xs)) (i (car e)) (s (cdr e))) (and (eq s (sym (cat \"hsym_\" (str i)))) (chk-syms (cdr xs))))))"
+                   "(def- mk-wide ((i i64) (n i64) (v (vec any))) -> (vec any) (if (fx>= i n) v (mk-wide (fx+ i 1) n (vec-set v i (cons (cat \"w\" (str i)) (vec i (fx+ i 1)))))))"
+                   "(def- chk-wide ((i i64) (n i64) (v (vec any))) -> bool"
+                   "  (if (fx>= i n) t (let* ((p (vec-ref v i)) (iv (cdr p))) (and (equal (car p) (cat \"w\" (str i))) (fx= (vec-ref iv 0) i) (fx= (vec-ref iv 1) (fx+ i 1)) (chk-wide (fx+ i 1) n v)))))"
+                   "(def- mk-map ((i i64) (n i64) (m (map str i64))) -> (map str i64) (if (fx>= i n) m (mk-map (fx+ i 1) n (put m (cat \"k\" (str i)) (fx* i 3)))))"
+                   "(def- chk-map ((i i64) (n i64) (m (map str i64))) -> bool (if (fx>= i n) t (and (fx= (get m (cat \"k\" (str i))) (fx* i 3)) (chk-map (fx+ i 1) n m))))"
+                   "(def- mk-clo ((tag str) (base i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ (fx+ base (len tag)) x)))"
+                   "(def- churn ((r i64) (d i64) (acc i64)) -> i64 (if (fx<= r 0) acc (let ((t (mk-tree d r))) (churn (fx- r 1) d (fx+ acc (len (vec-ref t 0)))))))"
+                   "(def setup-all () -> i64 (!ffi !try)"
+                   "  (let* ((_t0 (xa-try (lambda () (error \"warm-try\")))) (ls (mk-rl 1000 nil)) (syms (mk-syms 0 600 nil))"
+                   "         (wide (mk-wide 0 260 (vec-make 260 nil))) (mp (mk-map 0 80 (map))) (sl (slice \"0123456789abcdefghijklmnopqrstuvwxyz\" 5 25))"
+                   "         (sb (strbuf-push-str! (strbuf-new 32) \"hello-compact-sb\")) (u8 (u8-vec-set (u8-vec-make 256 3) 200 99))"
+                   "         (i32v (i32-vec-set (i32-vec-make 64 11) 60 777)) (f64v (f64-vec-set (f64-vec-make 32 1.5) 10 42.25)) (clo (mk-clo \"closure-payload\" 100)))"
+                   "    (ffi-state-set (vec ls syms wide mp sl sb u8 i32v f64v clo 3.14159 'static-keep)) 1))"
+                   "(def stress-run ((rounds i64) (depth i64)) -> i64 (!ffi !try)"
+                   "  (let* ((c1 (churn rounds depth 0)) (nsyms (mk-syms 600 850 nil))"
+                   "         (ar (with-arena (let ((av (vec-make 64 (cons 1 2)))) (fx+ (len av) (churn 4 (fx- depth 1) 0)))))"
+                   "         (tr (xa-try (lambda () (error \"post-compact-try\")))) (st (ffi-state-get))"
+                   "         (ls (vec-ref st 0)) (syms (vec-ref st 1)) (wide (vec-ref st 2)) (mp (vec-ref st 3))"
+                   "         (sl (vec-ref st 4)) (sb (vec-ref st 5)) (u8 (vec-ref st 6)) (i32v (vec-ref st 7))"
+                   "         (f64v (vec-ref st 8)) (clo (vec-ref st 9)) (f (vec-ref st 10)) (sk (vec-ref st 11)))"
+                   "    (if (and (fx> c1 0) (fx> ar 0) (eq (vec-ref tr 0) 'err) (chk-l ls 1 1000) (chk-syms syms) (chk-syms nsyms)"
+                   "             (chk-wide 0 260 wide) (chk-map 0 80 mp) (equal (slice-to-string sl) \"56789abcdefghijklmno\")"
+                   "             (equal (strbuf-to-str sb) \"hello-compact-sb\") (fx= (u8-vec-ref u8 200) 99) (fx= (i32-vec-ref i32v 60) 777)"
+                   "             (f64= (f64-vec-ref f64v 10) 42.25) (fx= (funcall clo 7) 122) (f64= f 3.14159) (eq sk 'static-keep)) 42 -1)))"
+                   "(def boom ((n i64)) -> i64 (if (pairp (mk-rl n nil)) 1 0))"
+                   "(export-c \"setup_all\" setup-all () -> i64) (export-c \"stress_run\" stress-run ((rounds i32) (depth i32)) -> i64) (export-c \"boom\" boom ((n i32)) -> i64)") "\n"))
+         (hostile-js
+           (string-join
+             (list "const fs=require('fs');const raw=fs.readFileSync(process.argv[2]);"
+                   "function ru(b,o){let v=0,s=0,x;do{x=b[o++];v|=(x&0x7f)<<s;s+=7;}while(x&0x80);return[v,o];}"
+                   "function wu(v){const a=[];do{let b=v&0x7f;v>>>=7;if(v)b|=0x80;a.push(b);}while(v);return Buffer.from(a);}"
+                   "function pm(b,cap){let o=8;const ps=[b.subarray(0,8)];while(o<b.length){const id=b[o++],[sz,s0]=ru(b,o),s1=s0+sz;if(id===5){let p=s0,[c,p1]=ru(b,p);p=p1;const fl=b[p++],[ini]=ru(b,p);if(ini>cap)return null;const ns=Buffer.concat([wu(c),Buffer.from([1]),wu(ini),wu(cap)]);ps.push(Buffer.from([5]),wu(ns.length),ns);}else ps.push(b.subarray(o-1,s1));o=s1;}return Buffer.concat(ps);}"
+                   "function le(ex){const p=ex.alien_last_error()>>>0;if(!p)return'';const m=new Uint8Array(ex.memory.buffer);let e=p;while(m[e])e++;return Buffer.from(m.subarray(p,e)).toString('utf8');}"
+                   "function fillPin(ex,ptr,len,seed){const m=new Uint8Array(ex.memory.buffer);for(let i=0;i<len;i++)m[ptr+i]=(i*31+seed)&255;}"
+                   "function chkPin(ex,ptr,len,seed){const m=new Uint8Array(ex.memory.buffer);for(let i=0;i<len;i++)if(m[ptr+i]!==((i*31+seed)&255))return false;return true;}"
+                   "let fp=null;for(let p=9;p<=36;p++){const b=pm(raw,p);if(!b)continue;let ok=false,corrupt=false,ex=null;"
+                   "try{ex=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;ex.alien_lib_init();"
+                   "if(ex.setup_all()!==1n){corrupt=true;}else{"
+                   "const p1=ex.alien_wasm_alloc(12000);if(p1){fillPin(ex,p1,12000,7);const r0=ex.stress_run(4,5);if(r0!==42n||!chkPin(ex,p1,12000,7))corrupt=true;else{"
+                   "const p2=ex.alien_wasm_alloc(20000);if(p2){fillPin(ex,p2,20000,19);const r1=ex.stress_run(14,5);if(r1!==42n||!chkPin(ex,p1,12000,7)||!chkPin(ex,p2,20000,19))corrupt=true;else{"
+                   "let tr=false;try{ex.boom(200000);}catch(_){tr=le(ex).includes('Out of memory');}if(!tr)corrupt=true;else{ex.alien_wasm_reset();"
+                   "if(!chkPin(ex,p1,12000,7)||!chkPin(ex,p2,20000,19))corrupt=true;else{const r2=ex.stress_run(6,5);if(r2===42n&&chkPin(ex,p1,12000,7)&&chkPin(ex,p2,20000,19))ok=true;else corrupt=true;}}}}}}}}catch(err){const msg=ex?le(ex):'';if(!msg.includes('Out of memory'))corrupt=true;}"
+                   "if(corrupt){console.error('CORRUPT at '+p);process.exit(1);}"
+                   "if(ok){if(fp===null)fp=p;}else if(fp!==null){console.error('NON_MONO_HOSTILE at '+p+' after '+fp);process.exit(1);}}"
+                   "if(fp===null||fp>20){console.error('BAD_HOSTILE_FLOOR '+fp);process.exit(1);}console.log('firstPass='+fp+' monotone=36');") "\n"))
+         (pin-audit-src
+           (string-join
+             (list "(def- mk-list ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))"
+                   "(def- mk-vec32 ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-vec32 (fx- n 1) (vec 'sym-pin acc))))"
+                   "(def- fill-nonleaf ((v (vec any)) (i i64) (k i64)) -> (vec any)"
+                   "  (if (fx>= i 160) v (fill-nonleaf (vec-set v i (cons (fx+ i k) nil)) (fx+ i 1) k)))"
+                   "(def- rev-chain ((k i64) (n i64) (prev any)) -> any"
+                   "  (if (fx>= k n) prev (rev-chain (fx+ k 1) n (vec-set (fill-nonleaf (vec-make 161 nil) 0 k) 160 prev))))"
+                   "(def- chk-chain ((c any) (n i64) (acc i64)) -> i64"
+                   "  (if (null c) acc (if (fx= (car (vec-ref c 0)) (fx- (fx- n 1) acc)) (chk-chain (vec-ref c 160) n (fx+ acc 1)) -999)))"
+                   "(def setup-old ((k i64)) -> i64 (!ffi)"
+                   "  (if (fx<= k 0) 1 (progn (ffi-state-set (vec (u8-vec-make 65000 1) (ffi-state-get))) (setup-old (fx- k 1)))))"
+                   "(def grow-cons ((n i64)) -> i64 (!ffi)"
+                   "  (let ((xs (mk-list n (ffi-state-get)))) (ffi-state-set xs) (if (pairp xs) (car xs) 0)))"
+                   "(def churn-dead ((n i64) (r i64)) -> i64 (if (fx<= r 0) 0 (progn (mk-list n nil) (churn-dead n (fx- r 1)))))"
+                   "(def alloc-u8 ((n i64)) -> i64 (u8-vec-len (u8-vec-make n 7)))"
+                   "(def alloc-cons ((x i64)) -> i64 (!ffi) (let ((p (cons x (ffi-state-get)))) (ffi-state-set p) (car p)))"
+                   "(def fill-nur ((n i64)) -> i64 (!ffi) (let ((xs (mk-vec32 n (ffi-state-get)))) (ffi-state-set xs) (len xs)))"
+                   "(def wide-chain ((n i64)) -> i64 (!ffi)"
+                   "  (let ((c (rev-chain 0 n nil))) (ffi-state-set c) (chk-chain (ffi-state-get) n 0)))"
+                   "(export-c \"setup_old\" setup-old ((k i32)) -> i64)"
+                   "(export-c \"grow_cons\" grow-cons ((n i32)) -> i64)"
+                   "(export-c \"churn_dead\" churn-dead ((n i32) (r i32)) -> i64)"
+                   "(export-c \"alloc_u8\" alloc-u8 ((n i32)) -> i64)"
+                   "(export-c \"alloc_cons\" alloc-cons ((x i32)) -> i64)"
+                   "(export-c \"fill_nur\" fill-nur ((n i32)) -> i64)"
+                   "(export-c \"wide_chain\" wide-chain ((n i32)) -> i64)") "\n"))
+         (remset-src
+           (string-join
+             (list "(def big-vec ((n i64)) -> i64 (let ((v (vec-make n (cons 1 2)))) (car (vec-ref v 0))))"
+                   "(export-c \"big_vec\" big-vec ((n i32)) -> i64)") "\n"))
+         (remset-js
+           (string-join
+             (list "const fs=require('fs');const raw=fs.readFileSync(process.argv[2]);"
+                   "function ru(b,o){let v=0,s=0,x;do{x=b[o++];v|=(x&0x7f)<<s;s+=7;}while(x&0x80);return[v,o];}"
+                   "function wu(v){const a=[];do{let b=v&0x7f;v>>>=7;if(v)b|=0x80;a.push(b);}while(v);return Buffer.from(a);}"
+                   "function pm(b,cap){let o=8;const ps=[b.subarray(0,8)];while(o<b.length){const id=b[o++],[sz,s0]=ru(b,o),s1=s0+sz;if(id===5){let p=s0,[c,p1]=ru(b,p);p=p1;const fl=b[p++],[ini]=ru(b,p);if(ini>cap)return null;const ns=Buffer.concat([wu(c),Buffer.from([1]),wu(ini),wu(cap)]);ps.push(Buffer.from([5]),wu(ns.length),ns);}else ps.push(b.subarray(o-1,s1));o=s1;}return Buffer.concat(ps);}"
+                   "function le(ex){const p=ex.alien_last_error()>>>0;if(!p)return'';const m=new Uint8Array(ex.memory.buffer);let e=p;while(m[e])e++;return Buffer.from(m.subarray(p,e)).toString('utf8');}"
+                   "let fp=null;for(let p=3;p<=20;p++){const b=pm(raw,p);if(!b)continue;let ok=false,ex=null;"
+                   "try{ex=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;ex.alien_lib_init();if(ex.big_vec(32254)!==1n){console.error('BAD_BV at '+p);process.exit(1);}ok=true;}catch(e){if(!(ex&&le(ex).includes('Out of memory'))){console.error('UNEXP_BV at '+p,e);process.exit(1);}}"
+                   "if(ok){if(fp===null)fp=p;}else if(fp!==null){console.error('NON_MONO_REMSET at '+p+' after '+fp);process.exit(1);}}"
+                   "if(fp===null||fp>6){console.error('BAD_BV_FLOOR '+fp);process.exit(1);}console.log('firstPass='+fp+' monotone=20');") "\n"))
+         (pin-audit-js
+           (string-join
+             (list "const fs=require('fs');const raw=fs.readFileSync(process.argv[2]);"
+                   "function ru(b,o){let v=0,s=0,x;do{x=b[o++];v|=(x&0x7f)<<s;s+=7;}while(x&0x80);return[v,o];}"
+                   "function wu(v){const a=[];do{let b=v&0x7f;v>>>=7;if(v)b|=0x80;a.push(b);}while(v);return Buffer.from(a);}"
+                   "function pm(b,cap){let o=8;const ps=[b.subarray(0,8)];while(o<b.length){const id=b[o++],[sz,s0]=ru(b,o),s1=s0+sz;if(id===5){let p=s0,[c,p1]=ru(b,p);p=p1;const fl=b[p++],[ini]=ru(b,p);if(ini>cap)return null;const ns=Buffer.concat([wu(c),Buffer.from([1]),wu(ini),wu(cap)]);ps.push(Buffer.from([5]),wu(ns.length),ns);}else ps.push(b.subarray(o-1,s1));o=s1;}return Buffer.concat(ps);}"
+                   "const mod=new WebAssembly.Module(raw);"
+                   "// 1. Pinned FFI above old-gen + 65KiB u8-vec & >2MiB cons growth must NOT false-OOM"
+                   "{const ex=new WebAssembly.Instance(mod,{}).exports;ex.alien_lib_init();ex.grow_cons(1000);const p=ex.alien_wasm_alloc(16);if(!p)process.exit(1);if(ex.alloc_u8(65536)!==65536n)process.exit(1);ex.grow_cons(60000);ex.grow_cons(60000);}"
+                   "// 2. Old-gen pinned below FFI while nursery sits at brk above FFI (o_atb=0,n_atb=1) + 256KiB alloc (uncapped & tight cap)"
+                   "{const ex=new WebAssembly.Instance(mod,{}).exports;ex.alien_lib_init();ex.grow_cons(2000);ex.churn_dead(500,20);const p=ex.alien_wasm_alloc(16);if(!p)process.exit(1);for(let i=0;i<60;i++)ex.churn_dead(500,5);if(ex.alloc_u8(262144)!==262144n)process.exit(1);}"
+                   "{const b=pm(raw,18);const ex=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;ex.alien_lib_init();ex.grow_cons(2000);ex.churn_dead(500,20);const p=ex.alien_wasm_alloc(16);if(!p)process.exit(1);for(let i=0;i<60;i++)ex.churn_dead(500,5);if(ex.alloc_u8(81920)!==81920n)process.exit(1);}"
+                   "// 3. Quoted symbol pin + >2MiB old-gen + 100% live 32-byte vec nursery must NOT false-OOM"
+                   "{const ex=new WebAssembly.Instance(mod,{}).exports;ex.alien_lib_init();ex.setup_old(31);for(let i=0;i<6;i++)if(ex.fill_nur(512)!==2n)process.exit(1);}"
+                   "// 4. Adversarial wide reverse non-leaf chain (~19.5k live nodes) under tight cap + strict GC-stress stats check"
+                   "{const b=pm(raw,28);const ex=new WebAssembly.Instance(new WebAssembly.Module(b),{}).exports;ex.alien_lib_init();const sp=ex.alien_wasm_alloc(64);if(ex.wide_chain(120)!==120n)process.exit(1);"
+                   "ex.alien_gc_stats(sp);const dv=new DataView(ex.memory.buffer);const alloc1=dv.getBigUint64(sp,true),live1=dv.getBigUint64(sp+8,true),gc1=dv.getBigUint64(sp+24,true)+dv.getBigUint64(sp+32,true);"
+                   "if(live1===0n||alloc1<live1){console.error('BAD_STATS',live1,alloc1);process.exit(1);}"
+                   "ex.alien_wasm_gc_stress(1);if(ex.alloc_cons(42)!==42n)process.exit(1);ex.alien_gc_stats(sp);const dv2=new DataView(ex.memory.buffer);const alloc2=dv2.getBigUint64(sp,true),live2=dv2.getBigUint64(sp+8,true),gc2=dv2.getBigUint64(sp+24,true)+dv2.getBigUint64(sp+32,true);"
+                   "if(gc2<=gc1||live2>live1+24n||alloc2!==alloc1+24n){console.error('STATS_DRIFT',{live1,live2,alloc1,alloc2,gc1,gc2});process.exit(1);}}"
+                   "console.log('PIN_AUDIT_OK');") "\n"))
+         (m1 (run-audit-case "monotone_repro_o2" "-O2" repro-src (list "--lib" "--wasm-embedded") repro-js has-node))
+         (m2 (run-audit-case "monotone_repro_o1" "-O1" repro-src (list "--lib" "--wasm-embedded") repro-js has-node))
+         (m3 (run-audit-case "monotone_repro_import" "-O2" repro-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") repro-imp-js has-node))
+         (m3b (run-audit-case "monotone_repro_import_o1" "-O1" repro-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") repro-imp-js has-node))
+         (m4 (run-audit-case "monotone_hostile_o2" "-O2" hostile-src (list "--lib" "--wasm-embedded") hostile-js has-node))
+         (m5 (run-audit-case "monotone_hostile_o1" "-O1" hostile-src (list "--lib" "--wasm-embedded") hostile-js has-node))
+         (m6 (run-audit-case "monotone_pin_audit" "-O2" pin-audit-src (list "--lib" "--wasm-embedded") pin-audit-js has-node))
+         (m7 (run-audit-case "monotone_remset_exact" "-O2" remset-src (list "--lib" "--wasm-embedded") remset-js has-node)))
+    (if (and (fx= m1 0) (fx= m2 0) (fx= m3 0) (fx= m3b 0) (fx= m4 0) (fx= m5 0) (fx= m6 0) (fx= m7 0)) 0 1)))
+
+;; Run all embedded Wasm32 peak-memory, audit, and monotone heap-cap regression gates.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
          (r1 (run-peak-case "dead_churn" (dead-churn-src) 64 has-node))
@@ -233,7 +396,8 @@
          (r3 (run-peak-case "live_pass2" (live-pass2-src) 112 has-node))
          (r4 (run-peak-case "tree_churn" (tree-churn-src) 48 has-node))
          (r5 (run-peak-case "deltablue_alt" (deltablue-alt-src) 44 has-node))
-         (r6 (run-audit-regressions has-node)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0))
+         (r6 (run-audit-regressions has-node))
+         (r7 (run-monotone-regressions has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))
