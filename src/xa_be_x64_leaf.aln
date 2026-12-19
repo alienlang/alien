@@ -1088,7 +1088,7 @@
         (xa-be-x64-wide-unlowered-blks blocks 0 (vec-len blocks) valtbl vmap loc-map))))
 
 ;; Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
-(def- xa-be-x64-wide-unlowered-blks (blocks (b i64) (nb i64) valtbl vmap loc-map)
+(def xa-be-x64-wide-unlowered-blks (blocks (b i64) (nb i64) valtbl vmap loc-map)
   (cond
     ((fx>= b nb) nil)
     ((xa-be-x64-wide-unlowered-insts (xa-air-blk-insts (vec-ref blocks b)) 0 valtbl vmap loc-map) t)

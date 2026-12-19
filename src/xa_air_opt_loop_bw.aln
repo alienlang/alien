@@ -880,16 +880,18 @@
 ;; Next head check after the blocks of RPO list `rpo`: the first non-cold site block not listed in `failed` (block
 ;; names) whose plan exists. Returns `(plan . failed)`, the failed set extended with every head tried in vain.
 (def- xa-air-opt-bw-find (rpo cx failed (budget i64))
-  (if (or (null rpo) (fx<= budget 0))
-    (cons nil failed)
-    (let* ((b (car rpo))
-           (nm (xa-air-blk-name (xa-air-opt-bw-blk b cx)))
-           (try (and (not (has failed nm)) (not (xa-air-opt-bw-cold-p b cx)) (not (null (xa-air-opt-bw-site b cx)))))
-           (pl (if try (xa-air-opt-bw-plan b cx) nil)))
-      (cond
-        ((not (null pl)) (cons pl failed))
-        (try (xa-air-opt-bw-find (cdr rpo) cx (put failed nm t) (fx- budget 1)))
-        (t (xa-air-opt-bw-find (cdr rpo) cx failed budget))))))
+  (cond
+    ((null rpo) (cons nil failed))
+    ((fx<= budget 0) (cons 'budget failed))
+    (t
+     (let* ((b (car rpo))
+            (nm (xa-air-blk-name (xa-air-opt-bw-blk b cx)))
+            (try (and (not (has failed nm)) (not (xa-air-opt-bw-cold-p b cx)) (not (null (xa-air-opt-bw-site b cx)))))
+            (pl (if try (xa-air-opt-bw-plan b cx) nil)))
+       (cond
+         ((not (null pl)) (cons pl failed))
+         (try (xa-air-opt-bw-find (cdr rpo) cx (put failed nm t) (fx- budget 1)))
+         (t (xa-air-opt-bw-find (cdr rpo) cx failed budget)))))))
 ;; True when no key in map `m` starts with `pfx` (O(|m|) unordered `map-fold`, zero `map-keys` sort).
 (def xa-air-opt-bw-pfx-free-m (m (pfx str)) -> bool
   (map-fold (lambda (ok k _v) (if (and ok (string-eq-at (if (stringp k) k (str k)) 0 pfx)) nil ok)) t m))
@@ -1153,25 +1155,9 @@
 ;; Rounds of xa-air-opt-bw-fn from round `n` while the block count stays within `cap`: each versions the region of the
 ;; first head in RPO (skipping the blocks named in `failed`) whose plan saves a compare. `fresh` is nil in round 0 and
 ;; computed there (xa-air-opt-bw-pick-pfx); `cx0` is the context of `fn` when a recheck already computed it, else nil.
-(def- xa-air-opt-bw-rounds (fn (n i64) (cap i64) failed fresh cx0)
-  (if (or (fx>= n 24) (fx> (vec-len (xa-air-fn-blocks fn)) cap))
-    fn
-    (let* ((cx (if (null cx0) (xa-air-opt-bw-cx fn) cx0))
-           (fr (xa-air-opt-bw-find (vec-ref cx 4) cx failed 256))
-           (fr0 (cond
-                  ((or (null (car fr)) (fx> n 0)) fresh)
-                  (t (and (xa-air-opt-bw-pfx-free-m (vec-ref cx 1) "bw")
-                          (xa-air-opt-bw-pfx-free-m (vec-ref cx 2) "bw"))))))
-      (if (null (car fr))
-        fn
-        (let* ((pl (car fr))
-               (ar (xa-air-opt-bw-apply fn cx pl n fr0))
-               (zc (vec-ref pl 8))
-               (cx2 (if (null zc) nil (xa-air-opt-bw-cx (car ar)))))
-          (if (or (null zc) (xa-air-opt-bw-zcheck-blks (car zc) (cdr zc) cx2))
-            (xa-air-opt-bw-rounds (car ar) (fx+ n 1) cap (xa-obj-x64-str-set (cdr ar) (cdr fr)) fr0 cx2)
-            (xa-air-opt-bw-rounds fn (fx+ n 1) cap
-              (put (cdr fr) (xa-air-blk-name (xa-air-opt-bw-blk (vec-ref pl 0) cx)) t) fr0 cx)))))))
+;; Bounds-check window coalescing rounds & public entry (relocated single core `xa-air-opt-bw-fn-on` lives in `src/xa_opt_notes.aln`).
+(def xa-air-opt-bw-fn (fn)
+  (xa-air-opt-bw-fn-on fn nil))
 ;; Cleanup of a versioned function: xa-air-opt-l-fn-core without its known-bits, dominator-propagation and guard
 ;; positioning passes, which already ran on the code the copies came from. Strength reduction, jump threading,
 ;; block-parameter elimination with jump merging, GVN, diamond fusion, pruning, DCE and allocation coalescing merge
@@ -1214,17 +1200,7 @@
                       (xa-air-opt-licm-var-p (car as))
                       (xa-air-opt-bw-ult-def-p (xa-air-blk-insts blk) (fx- (vec-len (xa-air-blk-insts blk)) 1) (nth 1 (car as))))))
        (xa-air-opt-bw-has-checks-p blocks (fx+ b 1) (if hit (fx- k 1) k))))))
-;; Straight-line bounds-check window coalescing of one `loop-opt` AIR-L function (see the section notes). A function
-;; with exception handlers, under 3 or over 3000 blocks, or fewer than two bounds-check shaped branches is returned
-;; unchanged, a versioned one after xa-air-opt-bw-tidy.
-(def xa-air-opt-bw-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
-    (if (or (fx< nb 3) (fx> nb 3000) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-opt-bw-has-checks-p blocks 0 2))
-            (xa-air-opt-has-handler-p blocks 0 nb))
-      fn
-      (let ((r (xa-air-opt-bw-rounds fn 0 (fx+ (fx* nb 4) 256) (map) nil nil)))
-        (if (eq r fn) fn (xa-air-opt-bw-tidy r))))))
+;; Entry point moved above (`xa-air-opt-bw-fn` forwards to `xa-air-opt-bw-fn-on`).
 
 ;;; ============================================================================
 ;;; 2. Self-Test

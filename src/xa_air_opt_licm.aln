@@ -625,7 +625,9 @@
          (li (xa-air-opt-licm-loop-info-dom h hm preds-m rn rpo idom bm blocks blkidx valtbl))
          (pre (nth 2 li)))
     (if (null pre)
-      gs
+      (if (fx> (vec-len gs) 7)
+        (xa-on-licm-gs-add gs (xa-on-ev-n (vec-ref gs 7) "licm" "info" "no_preheader" (xa-air-blk-name (vec-ref blocks h)) "" nil))
+        gs)
       (let* ((cstr-cx (xa-air-opt-licm-cstr-ctx pre (nth 1 li) preds-m blocks bm))
              (vl-ok (xa-air-opt-licm-vl-ok-p (nth 1 li) bm (and (fx> (vec-len gs) 6) (vec-ref gs 6))))
              (wmask (if (or (nth 4 li) (nth 6 li) (not (nth 5 li))) -1 (xa-air-licm-wmask-blks (nth 1 li) bm blocks valtbl 0)))
@@ -634,12 +636,14 @@
              (st (xa-air-opt-licm-sel-blks (nth 1 li) h bm blocks cx (list nil (map) (map) (map))))
              (kept (xa-air-opt-licm-keep (nth 0 st) (map) nil (nth 2 st))))
         (if (null kept)
-          gs
+          (if (and (fx> (vec-len gs) 7) (not (nth 5 li)))
+            (xa-on-licm-gs-add gs (xa-on-ev-n (vec-ref gs 7) "licm" "info" "summary_unsafe" (xa-air-blk-name (vec-ref blocks h)) "" nil))
+            gs)
           (let* ((dd (xa-air-opt-licm-dedupe kept (map) (map) (map) nil))
                  (nomv (and (fx> (vec-len gs) 5) (vec-ref gs 5) (not (vec-ref cx 11))))
                  (late1 (if nomv (xa-air-opt-licm-drop-vl-late (nth 0 dd) (nth 3 st) (vec-ref cx 3) cx) (nth 3 st))))
             (xa-air-opt-licm-commit pre (nth 1 li) dd (xa-air-opt-licm-optional (nth 0 dd) (nth 2 st) late1) bm cx
-              gs)))))))
+              gs (xa-air-blk-name (vec-ref blocks h)))))))))
 ;; Removes immutable vector/string length loads and disjoint-subtag packed-vec loads from `late` in call-free `sv-nomv` loops.
 (def- xa-air-opt-licm-drop-vl-late (insts late valtbl cx)
   (if (or (null insts) (fx= (map-len late) 0)) late
@@ -672,22 +676,34 @@
 ;; with the optional names `opt`): drops the moved instructions and their merged duplicates from the body, appends
 ;; the moved ones to the preheader (or records them for the new entry preheader), points their def-block overrides at
 ;; it and records the merges.
-(def- xa-air-opt-licm-commit (pre bids dd opt bm cx gs)
+(def- xa-air-opt-licm-commit (pre bids dd opt bm cx gs stem)
   (let* ((groups (nth 2 dd))
+         (on-p (fx> (vec-len gs) 7))
          (opt1 (xa-air-opt-licm-trim-opt (nth 0 dd) groups (nth 1 dd) opt bids bm cx))
-         (us (xa-air-opt-licm-budget (nth 0 dd) groups (nth 1 dd) opt1 bids bm cx)))
+         (br (xa-air-opt-licm-budget-on (nth 0 dd) groups (nth 1 dd) opt1 bids bm cx (if on-p (vec-ref gs 7) nil) stem (if on-p (vec-ref gs 8) nil)))
+         (us (if on-p (car br) br))
+         (ev1 (if on-p (xa-on-licm-commit-ev (vec-ref gs 7) stem us (cdr br)) nil))
+         (gs1 (if on-p (xa-on-licm-gs-set-ev gs ev1) gs)))
     (if (null us)
-      gs
+      gs1
       (let* ((names (xa-air-opt-licm-dst-names us groups nil))
              (bm1 (xa-air-opt-licm-drop-blks bids bm (xa-obj-x64-str-set names (map))))
-             (merged (xa-air-opt-licm-merge-kept us groups (vec-ref gs 4)))
-             (cnt (fx+ (vec-ref gs 3) (xa-list-len names))))
+             (merged (xa-air-opt-licm-merge-kept us groups (vec-ref gs1 4)))
+             (cnt (fx+ (vec-ref gs1 3) (xa-list-len names)))
+             (sv (if (fx> (vec-len gs1) 5) (vec-ref gs1 5) nil))
+             (rc (if (fx> (vec-len gs1) 6) (vec-ref gs1 6) nil)))
         (if (eq pre 'entry)
-          (vec bm1 (vec-ref gs 1) us cnt merged (if (fx> (vec-len gs) 5) (vec-ref gs 5) nil))
+          (if on-p
+            (vec bm1 (vec-ref gs1 1) us cnt merged sv rc (vec-ref gs1 7) ev1)
+            (vec bm1 (vec-ref gs1 1) us cnt merged sv rc))
           (let ((pv (get bm1 pre)))
-            (vec (put bm1 pre (xa-air-opt-licm-append-pre pv (vec-ref (vec-ref cx 4) pre) us))
-                 (xa-air-sroa-clo-alias-ps names pre (vec-ref gs 1))
-                 (vec-ref gs 2) cnt merged (if (fx> (vec-len gs) 5) (vec-ref gs 5) nil))))))))
+            (if on-p
+              (vec (put bm1 pre (xa-air-opt-licm-append-pre pv (vec-ref (vec-ref cx 4) pre) us))
+                   (xa-air-sroa-clo-alias-ps names pre (vec-ref gs1 1))
+                   (vec-ref gs1 2) cnt merged sv rc (vec-ref gs1 7) ev1)
+              (vec (put bm1 pre (xa-air-opt-licm-append-pre pv (vec-ref (vec-ref cx 4) pre) us))
+                   (xa-air-sroa-clo-alias-ps names pre (vec-ref gs1 1))
+                   (vec-ref gs1 2) cnt merged sv rc))))))))
 ;; Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
 (def- xa-air-opt-licm-loops (hdrs hm preds-m rn rpo idom blocks blkidx valtbl gs)
   (if (null hdrs)
@@ -738,8 +754,8 @@
   (if (fx< i 0)
     acc
     (xa-air-opt-licm-vec-to-list v (fx- i 1) (cons (vec-ref v i) acc))))
-;; Full analysis and rewrite of a multi-block function known to contain a retreating edge.
-(def- xa-air-opt-licm-run (fn blocks blkidx valtbl)
+;; Full LICM analysis and rewrite of a multi-block function with optional opt-notes (`on-p`).
+(def- xa-air-opt-licm-run-on (fn blocks blkidx valtbl on-p)
   (let* ((nb (vec-len blocks))
          (pri (xa-air-opt-blks-pri-iv blocks blkidx))
          (preds-m (nth 0 pri))
@@ -747,38 +763,49 @@
          (idom (nth 2 pri))
          (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
     (if (fx= (map-len hm) 0)
-      fn
+      (xa-on-ret fn nil on-p)
       (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
-             (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl
-                   (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map)
-                     (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv") (xa-air-opt-fn-raw-call-p fn)))))
+             (sv (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))
+             (rc (xa-air-opt-fn-raw-call-p fn))
+             (gs0 (if on-p
+                    (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc (xa-air-fn-name fn) nil)
+                    (vec (xa-air-opt-licm-bm-init blocks 0 nb (map)) (map) nil 0 (map) sv rc)))
+             (gs (xa-air-opt-licm-loops (xa-air-opt-licm-headers rpo hm nil) hm preds-m rn rpo idom blocks blkidx valtbl gs0))
+             (ev (if on-p (vec-ref gs 8) nil)))
         (if (fx= (vec-ref gs 3) 0)
-          fn
+          (xa-on-ret fn ev on-p)
           (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (vec-ref gs 0) nil))
                  (blks2 (if (null (vec-ref gs 2)) blks (xa-air-opt-licm-entry-pre blks (vec-ref gs 2) blkidx valtbl)))
                  (bv (xa-air-list-to-vec blks2))
-                 (merged (vec-ref gs 4)))
-            (xa-air-opt-rebuild-fn fn
-              (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))))))
-;; Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
+                 (merged (vec-ref gs 4))
+                 (out (xa-air-opt-rebuild-fn fn
+                        (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))
+            (xa-on-ret out ev on-p)))))))
+
+;; Zero-alloc scan for `h.case` across blocks `b..nb-1`.
 (def xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
   (cond
     ((fx>= b nb) nil)
     ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-insts-has-hcase-p is 0 (vec-len is))) t)
     (t (xa-air-opt-licm-blks-hcase-p blocks (fx+ b 1) nb))))
-;; Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
-;; Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
-(def xa-air-opt-licm-fn (fn)
+
+;; Public AIR-L LICM entry point with optional opt-notes (`on-p`).
+(def xa-air-opt-licm-fn-on (fn on-p)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0))
          (blkidx (xa-air-fn-blkidx fn)))
     (cond
-      ((fx<= nb 1) fn)
-      ((null blkidx) fn)
-      ((not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) fn)
-      ((xa-air-opt-has-handler-p blocks 0 nb) fn)
-      ((xa-air-opt-licm-blks-hcase-p blocks 0 nb) fn)
-      (t (xa-air-opt-licm-run fn blocks blkidx (xa-air-fn-valtbl fn))))))
+      ((or (fx<= nb 1) (null blkidx) (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)))
+       (xa-on-ret fn nil on-p))
+      ((xa-air-opt-has-handler-p blocks 0 nb)
+       (xa-on-ret fn (if on-p (list (xa-on-ev-n (xa-air-fn-name fn) "licm" "info" "has_handler" "entry" "" nil)) nil) on-p))
+      ((xa-air-opt-licm-blks-hcase-p blocks 0 nb)
+       (xa-on-ret fn (if on-p (list (xa-on-ev-n (xa-air-fn-name fn) "licm" "info" "has_hcase" "entry" "" nil)) nil) on-p))
+      (t (xa-air-opt-licm-run-on fn blocks blkidx (xa-air-fn-valtbl fn) on-p)))))
+
+;; Public AIR-L LICM entry point (wrapper over `xa-air-opt-licm-fn-on`).
+(def xa-air-opt-licm-fn (fn)
+  (xa-air-opt-licm-fn-on fn nil))
 ;; Block id list `[i, n)` in descending construction order (reversed back to ascending).
 (def xa-air-opt-licm-iota ((i i64) (n i64) acc)
   (if (fx>= i n)
@@ -1054,19 +1081,14 @@
            (drop (or (has idx i) (xa-air-opt-licm-uses-dropped-p ins dropped))))
       (xa-air-opt-licm-drop-idx (cdr us) (fx+ i 1) idx
         (if drop (put dropped (nth 0 (car (xa-air-inst-dsts ins))) t) dropped) (if drop acc (cons ins acc))))))
-;; Register-pressure budget over the merged hoist list `us`: the loop's peak GP and FP pressure with `us` and its
-;; duplicates moved out (xa-air-opt-licm-pressure) is compared with the caps, and for each register over a cap the
-;; latest optional move (`opt`: a new-kind length load or a constant moved on its own) of that class whose value the
-;; loop reads stays in the loop instead (each one moved back frees a register around the whole cycle), together with
-;; every later move reading it. The other moves always happen: an invariant chain moved out saves its work on every
-;; iteration even when its result is spilled (one reload per use). Loops over the size bound
-;; (xa-air-opt-licm-small-p) drop every optional move without measuring: their pressure is high and one saved load
-;; is little next to their body. Returns the instructions to move, in order.
-(def- xa-air-opt-licm-budget (us groups subst opt bids bm cx)
+;; Register-pressure budget over merged hoist list `us` with optional opt-notes (`fname` non-nil).
+(def- xa-air-opt-licm-budget-on (us groups subst opt bids bm cx fname stem ev)
   (cond
-    ((or (null us) (fx= (map-len opt) 0)) us)
-    ((not (xa-air-opt-licm-small-hot-p bids bm (vec-ref cx 4) 0 0)) (xa-air-opt-licm-drop-opt us opt (map) nil))
-    (t (xa-air-opt-licm-budget-measure us groups subst opt bids bm cx))))
+    ((or (null us) (fx= (map-len opt) 0)) (if fname (cons us ev) us))
+    ((not (xa-air-opt-licm-small-hot-p bids bm (vec-ref cx 4) 0 0))
+     (let ((out (xa-air-opt-licm-drop-opt us opt (map) nil)))
+       (if fname (cons out (xa-on-licm-oversize-notes fname stem us opt ev)) out)))
+    (t (xa-air-opt-licm-budget-measure-on us groups subst opt bids bm cx fname stem ev))))
 ;; The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents.
 (def- xa-air-opt-licm-drop-opt (us opt dropped acc)
   (if (null us)
@@ -1079,11 +1101,13 @@
                                (equal (xa-air-v-op-arg1 (nth 2 as)) 6)))))
            (drop (or (and (has opt dn) (not slen-p)) (xa-air-opt-licm-uses-dropped-p ins dropped))))
       (xa-air-opt-licm-drop-opt (cdr us) opt (if drop (put dropped dn t) dropped) (if drop acc (cons ins acc))))))
-;; Measuring half of xa-air-opt-licm-budget for a small loop.
-(def- xa-air-opt-licm-budget-measure (us groups subst opt bids bm (cx vec))
-  (let* ((us0 (if (and (vec-ref cx 5) (fx> (xa-air-opt-licm-cnt-opt-dconst us opt (map)) 2))
-                (xa-air-opt-licm-drop-opt-dconst us opt (map) nil)
-                us))
+;; Measuring half of `xa-air-opt-licm-budget-on` for a small loop, distinguishing non-const `reg_pressure_cap` from `hot_call_const_dropped`.
+(def- xa-air-opt-licm-budget-measure-on (us groups subst opt bids bm (cx vec) fname stem ev)
+  (let* ((drop-dc (and (vec-ref cx 5) (fx> (xa-air-opt-licm-cnt-opt-dconst us opt (map)) 2)))
+         (us0 (if drop-dc (xa-air-opt-licm-drop-opt-dconst us opt (map) nil) us))
+         (ev0 (if (and fname drop-dc)
+                (cons (xa-on-ev-n fname "licm" "info" "hot_call_const_dropped" stem "dconst_gt2" nil) ev)
+                ev))
          (valtbl (vec-ref cx 3))
          (msub (xa-air-opt-licm-merge-subst subst (vec-ref cx 8)))
          (hs (xa-obj-x64-str-set (xa-air-opt-licm-dst-names us0 groups nil) (map)))
@@ -1091,13 +1115,15 @@
          (gpx (fx- (car pk) (xa-air-opt-licm-gp-cap)))
          (fpx (fx- (cdr pk) (xa-air-opt-licm-fp-cap))))
     (if (and (fx<= gpx 0) (fx<= fpx 0))
-      us0
+      (if fname (cons us0 ev0) us0)
       (let* ((need (xa-air-opt-licm-loop-reads bids bm hs msub (vec-ref cx 4) (map)))
              (rev (reverse us0))
              (top (fx- (xa-list-len us0) 1))
              (vi (xa-air-opt-licm-victims rev top 'fp fpx opt need valtbl
-                   (xa-air-opt-licm-victims rev top 'gp gpx opt need valtbl (map)))))
-        (if (fx= (map-len vi) 0) us0 (xa-air-opt-licm-drop-idx us0 0 vi (map) nil))))))
+                   (xa-air-opt-licm-victims rev top 'gp gpx opt need valtbl (map))))
+             (out (if (fx= (map-len vi) 0) us0 (xa-air-opt-licm-drop-idx us0 0 vi (map) nil)))
+             (ev1 (if (and fname (fx> (map-len vi) 0)) (xa-on-licm-drop-notes fname stem us0 0 vi gpx fpx ev0) ev0)))
+        (if fname (cons out ev1) out)))))
 ;; Names read (resolved through `msub`) by the staying instructions and terminators of the non-cold body blocks.
 (def- xa-air-opt-licm-loop-reads (bids bm hs msub blocks acc)
   (if (null bids)

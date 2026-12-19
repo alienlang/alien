@@ -137,7 +137,7 @@
     "xa_comp_mod_mir.aln"
     "xa_comp_mod_tramp.aln"
     "xa_comp_mod_m4b.aln" "xa_comp_mod_m4b_b.aln"
-    "xa_comp_mod_obj.aln" "xa_comp_mod_lib_rt.aln" "xa_comp_mod_freestanding.aln"
+    "xa_comp_mod_obj.aln" "xa_comp_mod_lib_rt.aln" "xa_comp_mod_freestanding.aln" "xa_opt_notes.aln"
     "xa_comp_modscope.aln"
     "xa_comp_word.aln"
     "xa_comp_aead_x64.aln" "xa_comp_aead_simd_x64.aln"
@@ -291,6 +291,8 @@
   (cond
     ((get opts "help")
      (xac-print-help))
+    ((not (null (xac-on-conflict-err opts)))
+     (xac-err-opts opts "cli" (xac-on-conflict-err opts) 1 t0))
     ((and (xac-freestanding-target-p opts) (not (get opts "lean")))
      (xac-dispatch-freestanding opts self-dir t0))
     ((and (get opts "native") (null (get opts "verify")) (null (get opts "verify-native")))

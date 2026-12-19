@@ -474,19 +474,37 @@
             (cons t (cons dir path))
             (progn (xac-rm-temp-dir dir) (cons nil "cannot write temporary source"))))))))
 
+;; Run the native pure macro expander, optionally writing 0-based input-form ordinals to `ords-p` via `-- --opt-notes-ords`.
+(def- xac-macro-run-ex ((runner any) (entry str) (path str) (ords-p any)) -> any !exec
+  (let ((tail (if (stringp ords-p) (list "--raw" "--" "--opt-notes-ords" ords-p) (list "--raw"))))
+    (sys-exec (append (car runner) (append (list (cdr runner) "--call" entry "--aln-file-arg" path) tail)) "")))
+
 ;; Run the native pure macro expander, preserving the subprocess's status and diagnostics.
 (def- xac-macro-run ((runner any) (entry str) (path str)) -> any !exec
-  (sys-exec (append (car runner) (list (cdr runner) "--call" entry "--aln-file-arg" path "--raw")) ""))
+  (xac-macro-run-ex runner entry path nil))
+
+;; Expand the exact bytes used as the cache key, optionally returning `(list rc stdout stderr ords-txt)` when `need-ords`.
+(def- xac-macro-run-snapshot-ex ((runner any) (entry str) (src str) (need-ords bool)) -> any (!fs !exec !try)
+  (let ((st (xac-stage-source src)))
+    (if (not (car st))
+      (list 1 "" (cdr st) nil)
+      (let* ((pair (cdr st))
+             (odir-r (if need-ords (xac-mktemp-dir "xa_cli_mord") (cons t nil)))
+             (ords-p (if (and need-ords (car odir-r)) (xac-path-join (cdr odir-r) "ords.txt") nil))
+             (r (xa-try (lambda () (xac-macro-run-ex runner entry (cdr pair) ords-p))))
+             (otxt (if (and (stringp ords-p) (eq (at r 0) 'ok) (fx= (nth 0 (at r 1)) 0))
+                     (let ((rd (xa-try (lambda () (read-file ords-p)))))
+                       (if (and (eq (at rd 0) 'ok) (stringp (at rd 1))) (at rd 1) nil))
+                     nil)))
+        (if (and need-ords (car odir-r)) (xac-rm-temp-dir (cdr odir-r)) nil)
+        (xac-cleanup-source-stage pair)
+        (if (eq (at r 0) 'ok)
+          (let ((ex (at r 1))) (if need-ords (list (nth 0 ex) (nth 1 ex) (nth 2 ex) otxt) ex))
+          (list 1 "" (format-sexp (at r 1)) nil))))))
 
 ;; Expand the exact bytes used as the cache key, not an input path that may have changed.
 (def- xac-macro-run-snapshot ((runner any) (entry str) (src str)) -> any (!fs !exec !try)
-  (let ((st (xac-stage-source src)))
-    (if (car st)
-      (let* ((pair (cdr st))
-             (r (xa-try (lambda () (xac-macro-run runner entry (cdr pair))))))
-        (xac-cleanup-source-stage pair)
-        (if (eq (at r 0) 'ok) (at r 1) (list 1 "" (format-sexp (at r 1)))))
-      (list 1 "" (cdr st)))))
+  (xac-macro-run-snapshot-ex runner entry src nil))
 
 ;; Collect exported macro names of a module from its `(export ...)` headers and local macro set `mset`.
 (def- xac-t2-exported-macs ((hdrs (list any)) (mset xac-StrSet) (acc xac-StrList)) -> xac-StrList
@@ -618,24 +636,39 @@
     (let ((r (xac-parse-lisp src)))
       (and (car r) (xac-t2-flat-priv-scan (cdr r) nil nil nil (map))))))
 
+;; Cache reusable expansions and origin-independent input-form ordinals (`prog-ord`); rebinds ordinals live per build!
+(def- xac-macro-program-ex ((runner any) (ctx any) (path str) (src str) (required bool) (need-ords bool)) -> any (!fs !exec !try)
+  (if (null ctx)
+    (xac-macro-run-snapshot-ex runner "xa-expand-program-source" src need-ords)
+    (let* ((entry (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog" src)))
+           (ord-entry (if need-ords (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog-ord" src)) nil))
+           (hit (xac-macro-read entry))
+           (ord-hit (if (and (stringp hit) (stringp ord-entry)) (xac-macro-read ord-entry) nil)))
+      (cond
+        ((and (stringp hit) (or (not need-ords) (stringp ord-hit)))
+         (if need-ords (list 0 hit "" ord-hit) (list 0 hit "")))
+        ((and (stringp hit) need-ords)
+         (let ((ro (xac-macro-run-snapshot-ex runner "xa-expand-program-source-cacheable" src t)))
+           (if (and (fx= (nth 0 ro) 0) (stringp (nth 3 ro)))
+             (progn (xac-macro-publish ctx ord-entry (nth 3 ro)) (list 0 hit "" (nth 3 ro)))
+             (list 1 "" "opt-notes: failed computing Tier-2 macro origin ordinals" nil))))
+        (t
+         (let* ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "prog-skip" src)))
+                (r (cond
+                     ((equal (xac-macro-read skip) "skip") (list 1 "" "" nil))
+                     ((and (not required) (xac-macro-prog-flat-priv-nocache-p src)) (list 1 "" "" nil))
+                     (t (xac-macro-run-snapshot-ex runner "xa-expand-program-source-cacheable" src need-ords)))))
+           (cond
+             ((and (fx= (nth 0 r) 0) (not (string-eq-at (nth 1 r) 0 ";; xa-nocache:")))
+              (xac-macro-publish ctx entry (nth 1 r))
+              (if (and need-ords (stringp ord-entry) (stringp (nth 3 r))) (xac-macro-publish ctx ord-entry (nth 3 r)) nil)
+              r)
+             (t (if (fx= (nth 0 r) 0) (xac-macro-publish ctx skip "skip") nil)
+                (if required (xac-macro-run-snapshot-ex runner "xa-expand-program-source" src need-ords) (list 1 "" "" nil))))))))))
+
 ;; Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 (def- xac-macro-program ((runner any) (ctx any) (path str) (src str) (required bool)) -> any (!fs !exec !try)
-  (if (null ctx)
-    (xac-macro-run runner "xa-expand-program-source" path)
-    (let* ((entry (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog" src)))
-           (hit (xac-macro-read entry)))
-      (if (stringp hit)
-        (list 0 hit "")
-        (let* ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "prog-skip" src)))
-               (r (cond
-                    ((equal (xac-macro-read skip) "skip") (list 1 "" ""))
-                    ((and (not required) (xac-macro-prog-flat-priv-nocache-p src)) (list 1 "" ""))
-                    (t (xac-macro-run-snapshot runner "xa-expand-program-source-cacheable" src)))))
-          (cond
-            ((and (fx= (nth 0 r) 0) (not (string-eq-at (nth 1 r) 0 ";; xa-nocache:")))
-             (xac-macro-publish ctx entry (nth 1 r)) r)
-            (t (if (fx= (nth 0 r) 0) (xac-macro-publish ctx skip "skip") nil)
-               (if required (xac-macro-run-snapshot runner "xa-expand-program-source" src) (list 1 "" "")))))))))
+  (xac-macro-program-ex runner ctx path src required nil))
 
 ;; Release the staging snapshot of an expansion. It never points at a cache entry.
 (def xac-cleanup-mac ((mpair any)) -> nil (!fs !exec !try)
@@ -658,16 +691,19 @@
 
 ;; For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
 (def- xac-expand-macro-input ((opts xac-Opts) (runner any) (src-path str) (src str) (bundle any) (required bool)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((ctx (if bundle (at (car bundle) 1) (xac-macro-context opts (cdr runner)))))
+  (let ((ctx (if bundle (at (car bundle) 1) (xac-macro-context opts (cdr runner))))
+        (need-ords (xac-on-active-p opts)))
     (if (or ctx required)
-      (let ((r (xac-macro-program runner ctx src-path src required)))
+      (let ((r (xac-macro-program-ex runner ctx src-path src required need-ords)))
         (cond
           ((fx= (nth 0 r) 0)
            (if (and (not required) (xac-expanded-has-defmacro-p (nth 1 r)))
              (cons 'direct src-path)
              (xac-let-ok-with (e (if required (cons 'err e) (cons 'direct src-path)))
                ((stage (xac-stage-source (nth 1 r))))
-               (cons 'expanded stage))))
+               (if (and need-ords (fx> (len r) 3) (stringp (nth 3 r)))
+                 (cons 'expanded-ords (cons stage (nth 3 r)))
+                 (cons 'expanded stage)))))
           (required
            (cons 'err (xac-pick-err-msg (nth 1 r) (nth 2 r) "macro expansion failed")))
           (t (cons 'direct src-path))))
@@ -1744,6 +1780,7 @@
                                     (xac-module-output-alias-p (get opts "link-staticlib") pairs)
                                     (xac-module-output-alias-p (get opts "emit-header") pairs)
                                     (xac-module-output-alias-p (get opts "emit-modulemap") pairs)
+                                    (xac-module-output-alias-p (get opts "opt-notes-out") pairs)
                                     (and (or (get opts "expand-macros") (get opts "emit-air") (get opts "emit-air-l"))
                                          (xac-module-output-alias-p (get opts "lean-out") pairs)))
                               (cons 'err "output aliases an imported source")
@@ -2798,7 +2835,7 @@
          (out-m (xac-macro-modules-waves runner ctx non-entry amb (map) (map) (map) (map))))
     (xac-mac-collect-ordered 0 (len non-entry) out-m entry-item nil)))
 
-;; Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src)`.
+;; Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src parts)`.
 (def- xac-finish-bundle-macros ((opts xac-Opts) (self-dir str) (runner any) (pre-comp any) (resolved (list any)) (pairs (list xac-StrPair))) -> vec (!fs !exec !try)
   (let* ((mac-runner (if (and (xac-macro-cache-enabled-p opts) (xac-macro-pairs-p pairs))
                        (if runner runner
@@ -2810,13 +2847,16 @@
          (parts (if amb (xac-macro-modules-loop mac-runner ctx resolved amb) pairs))
          (src (xac-concat-pair-contents-loop parts nil))
          (entry-txt (cdr (car (reverse pairs)))))
-    (vec ctx mac-runner entry-txt src)))
+    (vec ctx mac-runner entry-txt src parts)))
 
 ;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
 ;; `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
 ;; (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
+;; Reuses immutable `_on-snap-resolved` when `--opt-notes` snapshotted inputs at session start (zero second disk read!).
 (def- xac-prepare-bundle-src-opt ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool) (keep-direct-src bool)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((dres (xac-resolve-entry-deps-info-mc opts entry-path lib-ok pre-mc)))
+  (let ((dres (if (pairp (get opts "_on-snap-resolved"))
+                (cons 'mods (get opts "_on-snap-resolved"))
+                (xac-resolve-entry-deps-info-mc opts entry-path lib-ok pre-mc))))
     (cond
       ((eq (car dres) 'err) dres)
       ((eq (car dres) 'direct)
@@ -2826,13 +2866,13 @@
          (t (cons 'direct entry-path))))
       (t
        (let* ((resolved (cdr dres))
-              (pairs (xac-dep-source-pairs resolved nil)))
+              (pairs (or (get opts "_on-snap-pairs") (xac-dep-source-pairs resolved nil))))
          (if (not stage-p)
            (cons 'raw (vec resolved pairs (xac-concat-pair-contents-loop pairs nil)))
            (let ((mv (xac-finish-bundle-macros opts self-dir runner pre-comp resolved pairs)))
              (xac-let-ok-with (e (cons 'err e))
                ((stage (xac-stage-source (at mv 3))))
-               (cons 'bundled (cons (vec stage (at mv 0) (at mv 1) (at mv 2)) (cdr stage)))))))))))
+               (cons 'bundled (cons (vec stage (at mv 0) (at mv 1) (at mv 2) (at mv 4)) (cdr stage)))))))))))
 
 ;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
 ;; and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).

@@ -35,7 +35,7 @@
     (t (bytes-byte c))))
 
 ;; Scan a `|...|` bar-quoted symbol starting right after `|`, returning `(vec next-i next-ln next-ls text)` or nil on EOF.
-(def- xac-wu-read-bar ((s str) (i i64) (n i64) (ln i64) (ls i64) (acc xac-StrList)) -> any
+(def xac-wu-read-bar ((s str) (i i64) (n i64) (ln i64) (ls i64) (acc xac-StrList)) -> any
   (if (fx>= i n)
     nil
     (let ((c (at s i)))
@@ -132,49 +132,59 @@
         (t
          (xac-wu-attach (vec 'list (xac-wu-fix-dots ritems nil) ln col s0 (fx+ i 1)) (cdr open) tops))))))
 
-;; Explicit-stack spanned S-expression reader matching `xa-std-parse-lisp` (shebang, `#(...)`, `|...|`, dotted pairs).
-(def- xac-wu-parse-loop ((s str) (i i64) (n i64) (ln i64) (ls i64) (open (list vec)) (tops (list vec))) -> (list vec)
+;; Explicit-stack spanned S-expression reader matching `xa-std-parse-lisp`, optionally capturing `;` comment spans.
+;; When `cmts-p` is nil, returns `(list vec)` of forms; when `cmts-p` is t, returns `(cons forms comments-in-order)`.
+(def- xac-wu-parse-loop-cmts ((s str) (i i64) (n i64) (ln i64) (ls i64) (open (list vec)) (tops (list vec)) (cmts-p bool) (cmts (list vec))) -> any
   (if (fx>= i n)
-    (if (null open) (xac-wu-fix-dots tops nil) nil)
+    (let ((fs (if (null open) (xac-wu-fix-dots tops nil) nil)))
+      (if cmts-p (if (null open) (cons fs (reverse cmts)) nil) fs))
     (let ((c (at s i)))
       (cond
         ((and (fx= i 0) (fx= c 35) (fx< 1 n) (fx= (at s 1) 33))
          (let ((nl (string-find s "\n" 0)))
-           (if (fx< nl 0) nil
-             (xac-wu-parse-loop s (fx+ nl 1) n 2 (fx+ nl 1) open tops))))
-        ((fx= c 10) (xac-wu-parse-loop s (fx+ i 1) n (fx+ ln 1) (fx+ i 1) open tops))
-        ((or (fx= c 32) (fx= c 9) (fx= c 13)) (xac-wu-parse-loop s (fx+ i 1) n ln ls open tops))
+           (if (fx< nl 0) (if cmts-p (cons nil nil) nil)
+             (xac-wu-parse-loop-cmts s (fx+ nl 1) n 2 (fx+ nl 1) open tops cmts-p cmts))))
+        ((fx= c 10) (xac-wu-parse-loop-cmts s (fx+ i 1) n (fx+ ln 1) (fx+ i 1) open tops cmts-p cmts))
+        ((or (fx= c 32) (fx= c 9) (fx= c 13)) (xac-wu-parse-loop-cmts s (fx+ i 1) n ln ls open tops cmts-p cmts))
         ((fx= c 59)
-         (let ((nl (string-find s "\n" i)))
-           (if (fx< nl 0) (if (null open) (xac-wu-fix-dots tops nil) nil)
-             (xac-wu-parse-loop s (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) open tops))))
+         (let* ((nl (string-find s "\n" i))
+                (e0 (if (fx< nl 0) n nl))
+                ;; Strip a single trailing CR strictly at a CRLF (`\r\n`) boundary so LF and CRLF match identically.
+                (e (if (and (fx>= nl 0) (fx> e0 i) (fx= (at s (fx- e0 1)) 13)) (fx- e0 1) e0))
+                (cmts1 (if cmts-p
+                         (cons (vec 'cmt (sub s i e) ln (fx+ (fx- i ls) 1) i e (null open) (if (pairp open) (at (car open) 4) -1)) cmts)
+                         cmts)))
+           (if (fx< nl 0)
+             (let ((fs (if (null open) (xac-wu-fix-dots tops nil) nil)))
+               (if cmts-p (if (null open) (cons fs (reverse cmts1)) nil) fs))
+             (xac-wu-parse-loop-cmts s (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) open tops cmts-p cmts1))))
         ((fx= c 40)
-         (xac-wu-parse-loop s (fx+ i 1) n ln ls (cons (vec 'list nil ln (fx+ (fx- i ls) 1) i) open) tops))
+         (xac-wu-parse-loop-cmts s (fx+ i 1) n ln ls (cons (vec 'list nil ln (fx+ (fx- i ls) 1) i) open) tops cmts-p cmts))
         ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
-         (xac-wu-parse-loop s (fx+ i 2) n ln ls (cons (vec 'vec nil ln (fx+ (fx- i ls) 1) i) open) tops))
+         (xac-wu-parse-loop-cmts s (fx+ i 2) n ln ls (cons (vec 'vec nil ln (fx+ (fx- i ls) 1) i) open) tops cmts-p cmts))
         ((fx= c 41)
          (let ((at-r (xac-wu-close-paren i open tops)))
-           (if (null at-r) nil (xac-wu-parse-loop s (fx+ i 1) n ln ls (car at-r) (cdr at-r)))))
+           (if (null at-r) nil (xac-wu-parse-loop-cmts s (fx+ i 1) n ln ls (car at-r) (cdr at-r) cmts-p cmts))))
         ((fx= c 39)
-         (xac-wu-parse-loop s (fx+ i 1) n ln ls (cons (vec 'pfx 'quote ln (fx+ (fx- i ls) 1) i) open) tops))
+         (xac-wu-parse-loop-cmts s (fx+ i 1) n ln ls (cons (vec 'pfx 'quote ln (fx+ (fx- i ls) 1) i) open) tops cmts-p cmts))
         ((fx= c 96)
-         (xac-wu-parse-loop s (fx+ i 1) n ln ls (cons (vec 'pfx 'qq ln (fx+ (fx- i ls) 1) i) open) tops))
+         (xac-wu-parse-loop-cmts s (fx+ i 1) n ln ls (cons (vec 'pfx 'qq ln (fx+ (fx- i ls) 1) i) open) tops cmts-p cmts))
         ((fx= c 44)
          (let ((sp (and (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))))
-           (xac-wu-parse-loop s (fx+ i (if sp 2 1)) n ln ls
-             (cons (vec 'pfx (if sp 'unqs 'unq) ln (fx+ (fx- i ls) 1) i) open) tops)))
+           (xac-wu-parse-loop-cmts s (fx+ i (if sp 2 1)) n ln ls
+             (cons (vec 'pfx (if sp 'unqs 'unq) ln (fx+ (fx- i ls) 1) i) open) tops cmts-p cmts)))
         ((fx= c 34)
          (let ((r (xac-wu-skip-str s (fx+ i 1) n ln ls)))
            (if (null r)
              nil
              (let ((at-r (xac-wu-attach (vec 'str "" ln (fx+ (fx- i ls) 1) i (at r 0)) open tops)))
-               (xac-wu-parse-loop s (at r 0) n (at r 1) (at r 2) (car at-r) (cdr at-r))))))
+               (xac-wu-parse-loop-cmts s (at r 0) n (at r 1) (at r 2) (car at-r) (cdr at-r) cmts-p cmts)))))
         ((fx= c 124)
          (let ((r (xac-wu-read-bar s (fx+ i 1) n ln ls nil)))
            (if (null r)
              nil
              (let ((at-r (xac-wu-attach (vec 'bsym (at r 3) ln (fx+ (fx- i ls) 1) i (at r 0)) open tops)))
-               (xac-wu-parse-loop s (at r 0) n (at r 1) (at r 2) (car at-r) (cdr at-r))))))
+               (xac-wu-parse-loop-cmts s (at r 0) n (at r 1) (at r 2) (car at-r) (cdr at-r) cmts-p cmts)))))
         (t
          (let* ((e (xac-wu-tok-end s (fx+ i 1) n))
                 (tok (sub s i e))
@@ -184,7 +194,15 @@
                         ((xac-wu-num-tok-p tok) 'num)
                         (t 'sym)))
                 (at-r (xac-wu-attach (vec kind tok ln (fx+ (fx- i ls) 1) i e) open tops)))
-           (xac-wu-parse-loop s e n ln ls (car at-r) (cdr at-r))))))))
+           (xac-wu-parse-loop-cmts s e n ln ls (car at-r) (cdr at-r) cmts-p cmts)))))))
+
+;; Scan Alien source text `s` returning top-level definition records (wrapper over `xac-wu-parse-loop-cmts`).
+(def- xac-wu-parse-loop ((s str) (i i64) (n i64) (ln i64) (ls i64) (open (list vec)) (tops (list vec))) -> (list vec)
+  (xac-wu-parse-loop-cmts s i n ln ls open tops nil nil))
+
+;; Scan source `s` returning `(cons top-forms comment-spans)` or nil on syntax error (`--opt-notes` `@opt-hot` lexer).
+(def xac-wu-scan-with-comments ((s str)) -> any
+  (xac-wu-parse-loop-cmts s 0 (len s) 1 0 nil nil t nil))
 
 ;; Push paired `(cons span-elem real-elem)` entries for a proper list, returning updated worklist or nil on mismatch.
 (def- xac-wu-pair-list ((ses (list vec)) (r any) (stk list)) -> any
