@@ -2283,6 +2283,20 @@
       (xaire-st-check "72b.simd_vsad_nonsym_16" m-sad16 "main" nil 500 nil 'done "(values 1019 2040)")
       (xaire-st-check "72c.simd_vsad_32_64" m-sad64 "main" nil 500 nil 'done "(values 1200 2032)"))))
 
+;; Verifies inline AIR-L `l.load` at offset 3 on host-represented `strbuf` values (empty and populated).
+(def- xaire-tests-28-strbuf-len ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m "(air-module m (func main () -> (i64 val) (block entry ()
+          (= (z val) (h.const (i 0)))
+          (= (sb0 val) (call.rt (sym rt_b_strbuf_new) z))
+          (= (n0 i64) (l.load (type i64) sb0 (i 3)))
+          (= (s val) (h.const (str \"hello\")))
+          (= (sb1 val) (call.rt (sym rt_fbip_strbuf_push_str) sb0 s))
+          (= (n1 i64) (l.load (type i64) sb1 (i 3)))
+          (= (sh i64) (l.shl n1 (i 3)))
+          (= (fw val) (l.fix.word sh))
+          (ret n0 fw))))"))
+    (xaire-st-check "73.strbuf_len_load_off3" m "main" nil 500 nil 'done "(values 0 5)" acc)))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2314,6 +2328,7 @@
     (xaire-tests-25-harden)
     (xaire-tests-26-str-eq)
     (xaire-tests-27-u8-simd)
+    (xaire-tests-28-strbuf-len)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
