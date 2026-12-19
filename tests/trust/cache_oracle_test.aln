@@ -1,0 +1,662 @@
+;;; Wave 2 Cache-Oracle Regression & Replay Test Suite (`tests/trust/cache_oracle_test.aln`).
+;;; Verifies curated E0..E14 + E6a/E6b/E6c invalidation + XAO9 + E13 compfp + CLI routes
+;;; (macro Tier-1/2, --mod-cache .mc1/.mc2/.mc3 + cross-mode parity, all 4 --auto-xao witnesses
+;;; including default-root LF and relative XDG fallback), invalid mode rejection, real positive
+;;; and negative hex-safe `repro.json --replay --exact`, and 18-module ~5.5 MiB (asserted >= 4 MiB floor) parallel XPL2.
+
+(import trust_verdict :as tv)
+
+;; Execute `/bin/sh -c <script> _ <args...>` cleanly.
+(def- cot-sh ((script str) (args (list str))) -> list !exec
+  (sys-exec (append (list "/bin/sh" "-c" script "_") args) ""))
+
+;; Strip trailing ASCII whitespace from `s`.
+(def- cot-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (at s (fx- n 1)) 10) (fx= (at s (fx- n 1)) 13) (fx= (at s (fx- n 1)) 32)))
+      (cot-trim (sub s 0 (fx- n 1)))
+      s)))
+
+;; Test 1: Curated E0..E14 + CLI routes + 12 seeded multi-edit cases + fail-closed invalid `--mode` + seeded `--mode macro` non-empty check.
+(def- cot-test-curated-and-seeded ((root str) (run-bin str)) -> bool (!io !exec)
+  (let* ((ex-bad (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                             (cat root "/tools/scripts/alien_cache_oracle.aln")
+                             "--mode" "bogus" "--skip-curated") ""))
+         (ex-empty (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                               (cat root "/tools/scripts/alien_cache_oracle.aln")
+                               "--mode" "macro" "--skip-curated" "--cases" "0") ""))
+         (ex-mac (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                             (cat root "/tools/scripts/alien_cache_oracle.aln")
+                             "--mode" "macro" "--skip-curated" "--cases" "2" "--edits" "1") ""))
+         (ex (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                         (cat root "/tools/scripts/alien_cache_oracle.aln")
+                         "--seed" "2026" "--cases" "6" "--edits" "3"
+                         "--mode" "all" "--opt" "both" "--workers" "1") "")))
+    (cond
+      ((fx= (car ex-bad) 0)
+       (progn (print-err "[FAIL] cache_oracle_test: invalid --mode bogus exited 0!") nil))
+      ((fx= (car ex-empty) 0)
+       (progn (print-err "[FAIL] cache_oracle_test: --skip-curated --cases 0 exited 0!") nil))
+      ((not (fx= (car ex-mac) 0))
+       (progn (print-err (cat "[FAIL] cache_oracle_test: seeded --mode macro failed: " (nth 1 ex-mac) " " (nth 2 ex-mac))) nil))
+      ((fx= (car ex) 0)
+       (progn (print "[PASS] cache_oracle_test: curated E0..E14 + XAO9 + E13 + E6a/b/c + CLI + 6 seeded cases + seeded macro + invalid/empty rejects") t))
+      (t
+       (progn (print-err (cat "[FAIL] cache_oracle_test curated/seeded: " (nth 1 ex) "\n" (nth 2 ex))) nil)))))
+
+;; Capture `dev:ino:size:mtime:ctime:mode` stat fingerprint of `path`.
+(def- cot-stat-fp ((path str)) -> str !exec
+  (let ((ex (sys-exec (list "/usr/bin/stat" "-c" "%d:%i:%s:%Y:%Z:%f" "--" path) "")))
+    (if (fx= (car ex) 0) (cot-trim (nth 1 ex)) "")))
+
+;; Find the index of the last `'/'` in `s[0..i]`, or `-1` if absent.
+(def- cot-last-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (cot-last-slash s (fx- i 1)))))
+
+;; Parse newline-separated trace lines into exact `"<layer> <status> <norm-key>"` event list matching `aco-parse-trace-lines`.
+(def- cot-parse-trace ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl0 (string-find s "\n" i))
+           (en (if (fx< nl0 0) n nl0))
+           (line (sub s i en))
+           (sp1 (string-find line " " 0))
+           (sp2 (if (fx>= sp1 0) (string-find line " " (fx+ sp1 1)) -1))
+           (nxt (if (fx< nl0 0) n (fx+ nl0 1))))
+      (cot-parse-trace s nxt n
+        (if (fx> sp2 sp1)
+          (let* ((pfx (sub line 0 (fx+ sp2 1)))
+                 (rk (cot-trim (sub line (fx+ sp2 1) (len line))))
+                 (sl (cot-last-slash rk (fx- (len rk) 1)))
+                 (nk (if (fx>= sl 0) (sub rk (fx+ sl 1) (len rk)) rk)))
+            (cons (cat pfx nk) acc))
+          acc)))))
+
+;; Alpha-normalize 64-hex keys in trace event list against `(kmap, next-id)` matching `aco-alpha-norm-events`.
+(def- cot-alpha-norm ((evs (list str)) (kmap (map str str)) (next-id i64) (acc (list str))) -> (vec any)
+  (if (null evs)
+    (vec (reverse acc) kmap next-id)
+    (let* ((ev (car evs))
+           (sp1 (string-find ev " " 0))
+           (sp2 (if (fx>= sp1 0) (string-find ev " " (fx+ sp1 1)) -1))
+           (pfx (if (fx> sp2 sp1) (sub ev 0 (fx+ sp2 1)) ""))
+           (key (if (fx> sp2 sp1) (sub ev (fx+ sp2 1) (len ev)) ev)))
+      (if (tv/tv-hex64-p key)
+        (if (has kmap key)
+          (cot-alpha-norm (cdr evs) kmap next-id (cons (cat pfx (get kmap key)) acc))
+          (let ((tag (cat "#" (str next-id))))
+            (cot-alpha-norm (cdr evs) (put kmap key tag) (fx+ next-id 1) (cons (cat pfx tag) acc))))
+        (cot-alpha-norm (cdr evs) kmap next-id (cons ev acc))))))
+
+;; Encode one typed build observation `(cls rc bsha rsha)` as canonical JSON object.
+(def- cot-obs-obj ((cls str) (rc i64) (bsha str) (rsha str)) -> any
+  (cons 'obj (list (cons "bin_sha" bsha) (cons "class" cls) (cons "rc" rc) (cons "run_sha" rsha))))
+
+;; Build a canonical `repro.json` object with exact step, run_argv, per-step warm observations (`step_obs`),
+;; cold observation (`cold_obs`), failing oracle/category, per-step warm traces, cold trace, and recorded digests.
+(def- cot-make-repro-obj ((csha str) (cstat str) (lsha str) (asha str) (fname str)
+                          (main-src str) (st0 (list str)) (st1 (list str)) (ctrace-arr (list str))
+                          (step-n i64) (rargv (list str)) (ob0 any) (ob1 any) (cob any)
+                          (exp-out str) (exp-orac str) (exp-cat str)) -> any
+  (let ((init-m1 "(module m1 (export f) (def f ((x i64)) -> i64 (fx+ x 1)))\n")
+        (edit-m1 "(module m1 (export f) (def f ((x i64)) -> i64 (fx+ x 2)))\n"))
+    (cons 'obj
+      (list
+        (cons "case" 0)
+        (cons "cli_sha256" asha)
+        (cons "cold_obs" cob)
+        (cons "cold_trace" (cons 'arr ctrace-arr))
+        (cons "compiler_sha256" csha)
+        (cons "compiler_stat" cstat)
+        (cons "edits"
+          (cons 'arr
+            (list
+              (cons 'obj
+                (list (cons "content_hex" "")
+                      (cons "name" "")
+                      (cons "op" "e0_noop")
+                      (cons "opt_level" "O1")
+                      (cons "target" "x86-64-linux")
+                      (cons "touch_same_mtime" 'false)))
+              (cons 'obj
+                (list (cons "content_hex" (tv/tv-bytes-to-hex edit-m1))
+                      (cons "name" fname)
+                      (cons "op" "e1_body")
+                      (cons "opt_level" "O1")
+                      (cons "target" "x86-64-linux")
+                      (cons "touch_same_mtime" 'true))))))
+        (cons "expected_class" "")
+        (cons "expected_cold_rc" (tv/tv-obj-get cob "rc"))
+        (cons "expected_cold_run_sha" (tv/tv-obj-get cob "run_sha"))
+        (cons "expected_mismatch_category" exp-cat)
+        (cons "expected_oracle" exp-orac)
+        (cons "expected_outcome" exp-out)
+        (cons "expected_warm_rc" (tv/tv-obj-get ob1 "rc"))
+        (cons "expected_warm_run_sha" (tv/tv-obj-get ob1 "run_sha"))
+        (cons "initial_sources"
+          (cons 'arr
+            (list
+              (cons 'obj (list (cons "content_hex" (tv/tv-bytes-to-hex init-m1)) (cons "name" "m1.aln")))
+              (cons 'obj (list (cons "content_hex" (tv/tv-bytes-to-hex main-src)) (cons "name" "main.aln"))))))
+        (cons "linker_sha256" lsha)
+        (cons "manifest_files" (cons 'arr (list "m1.aln" "main.aln")))
+        (cons "mode" "xao")
+        (cons "opt_level" "O1")
+        (cons "reason" "replay test")
+        (cons "run_argv" (cons 'arr rargv))
+        (cons "schema" "alien-cache-oracle-repro/v1")
+        (cons "seed" 7)
+        (cons "step" step-n)
+        (cons "step_obs" (cons 'arr (list ob0 ob1)))
+        (cons "step_traces" (cons 'arr (list (cons 'arr st0) (cons 'arr st1))))
+        (cons "target" "x86-64-linux")
+        (cons "workers" 1)))))
+
+;; Test 2: Positive hex-safe multi-step `--replay --exact` round-trip capturing real per-step warm+cold traces and
+;; semantic run outcome digests, plus fail-closed rejects for semantic outcome drift (43 vs 44), tool-drift,
+;; partial/out-of-order traces, bogus step/run_argv, traversal, `--repeat 0`, `--edits 0`, and empty `{}`.
+(def- cot-test-replay-preflight ((root str) (run-bin str) (tdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((comp (cat root "/build/alien-compiler"))
+         (lnk (cat root "/build/alien-link"))
+         (cli (cat root "/build/alien"))
+         (csha (cdr (tv/tv-sha256-file comp)))
+         (lsha (cdr (tv/tv-sha256-file lnk)))
+         (asha (cdr (tv/tv-sha256-file cli)))
+         (cstat (cot-stat-fp comp))
+         (main-41 "(import m1)\n(def main () -> i64 (m1/f 41))\n")
+         (main-42 "(import m1)\n(def main () -> i64 (m1/f 42))\n")
+         ;; Capture REAL exact per-step warm traces, cold trace, and semantic run SHA under the same clean env as `aco-replay-once`.
+         (cap (cat tdir "/cap"))
+         (_mc (cot-sh "umask 077 && mkdir -p -m 0700 \"$1/home\" \"$1/xdg_cache\" \"$1/xdg_cfg\" \"$1/derived\" \"$1/tmp\" \"$1/p\" \"$1/w\" \"$1/c\"" (list cap)))
+         (_wm1 (write-file (cat cap "/p/m1.aln") "(module m1 (export f) (def f ((x i64)) -> i64 (fx+ x 1)))\n"))
+         (_wmn (write-file (cat cap "/p/main.aln") main-41))
+         (_wmf (write-file (cat cap "/p/manifest.txt") (cat cap "/p/m1.aln\n" cap "/p/main.aln\n")))
+         (cbase (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" (cat "HOME=" cap "/home")
+                      (cat "XDG_CACHE_HOME=" cap "/xdg_cache") (cat "XDG_CONFIG_HOME=" cap "/xdg_cfg")
+                      (cat "ALIEN_DERIVED_CACHE=" cap "/derived") (cat "TMPDIR=" cap "/tmp")
+                      "ALIEN_MACRO_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"))
+         (_r0 (sys-exec (append cbase (list (cat "ALIEN_CACHE_TRACE=" cap "/w0.tr")
+                              lnk "--manifest" (cat cap "/p/manifest.txt") "--compiler" comp
+                              "--cache-dir" (cat cap "/w") "--out-elf" (cat cap "/ow0") "--target" "x86-64-linux" "--workers" "1")) ""))
+         (_cpref (cot-sh "cp -p \"$1\" \"$2\"" (list (cat cap "/p/m1.aln") (cat cap "/ref_mt"))))
+         (_wm2 (write-file (cat cap "/p/m1.aln") "(module m1 (export f) (def f ((x i64)) -> i64 (fx+ x 2)))\n"))
+         (_tmt (sys-exec (list "/usr/bin/touch" "-r" (cat cap "/ref_mt") (cat cap "/p/m1.aln")) ""))
+         (_r1 (sys-exec (append cbase (list (cat "ALIEN_CACHE_TRACE=" cap "/w1.tr")
+                              lnk "--manifest" (cat cap "/p/manifest.txt") "--compiler" comp
+                              "--cache-dir" (cat cap "/w") "--out-elf" (cat cap "/ow1") "--target" "x86-64-linux" "--workers" "1")) ""))
+         (_rc (sys-exec (append cbase (list (cat "ALIEN_CACHE_TRACE=" cap "/c.tr")
+                              lnk "--manifest" (cat cap "/p/manifest.txt") "--compiler" comp
+                              "--cache-dir" (cat cap "/c") "--out-elf" (cat cap "/oc1") "--target" "x86-64-linux" "--workers" "1")) ""))
+         (e0 (sys-exec (list "/usr/bin/timeout" "5" (cat cap "/ow0") "--call" "main") ""))
+         (ew (sys-exec (list "/usr/bin/timeout" "5" (cat cap "/ow1") "--call" "main") ""))
+         (ec (sys-exec (list "/usr/bin/timeout" "5" (cat cap "/oc1") "--call" "main") ""))
+         (b0-sha (cdr (tv/tv-sha256-file (cat cap "/ow0"))))
+         (bw-sha (cdr (tv/tv-sha256-file (cat cap "/ow1"))))
+         (bc-sha (cdr (tv/tv-sha256-file (cat cap "/oc1"))))
+         (r0-sha (tv/tv-sha256-bytes (cat (str (car e0)) "\0" (nth 1 e0) "\0" (nth 2 e0))))
+         (w-rsha (tv/tv-sha256-bytes (cat (str (car ew)) "\0" (nth 1 ew) "\0" (nth 2 ew))))
+         (c-rsha (tv/tv-sha256-bytes (cat (str (car ec)) "\0" (nth 1 ec) "\0" (nth 2 ec))))
+         (ob0 (cot-obs-obj "OK" 0 b0-sha r0-sha))
+         (ob1 (cot-obs-obj "OK" 0 bw-sha w-rsha))
+         (cob (cot-obs-obj "OK" 0 bc-sha c-rsha))
+         (w0-s (read-file (cat cap "/w0.tr")))
+         (w1-s (read-file (cat cap "/w1.tr")))
+         (ctr-s (read-file (cat cap "/c.tr")))
+         (st0-r (cot-alpha-norm (cot-parse-trace w0-s 0 (len w0-s) nil) (map) 0 nil))
+         (st1-r (cot-alpha-norm (cot-parse-trace w1-s 0 (len w1-s) nil) (at st0-r 1) (at st0-r 2) nil))
+         (ctr-r (cot-alpha-norm (cot-parse-trace ctr-s 0 (len ctr-s) nil) (at st1-r 1) (at st1-r 2) nil))
+         (st0 (at st0-r 0))
+         (st1 (at st1-r 0))
+         (ctr (at ctr-r 0))
+         (rp-ok (cat tdir "/repro_ok.json"))
+         (rp-sem (cat tdir "/repro_semdrift.json"))
+         (rp-drift (cat tdir "/repro_drift.json"))
+         (rp-tr (cat tdir "/repro_badtrace.json"))
+         (rp-part (cat tdir "/repro_parttrace.json"))
+         (rp-step (cat tdir "/repro_badstep.json"))
+         (rp-argv (cat tdir "/repro_badargv.json"))
+         (rp-trav (cat tdir "/repro_trav.json"))
+         (rp-empty (cat tdir "/repro_empty.json"))
+         (enc-ok (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "m1.aln" main-41 st0 st1 ctr 1 (list "--call" "main") ob0 ob1 cob "pass" "none" "none")))
+         ;; Semantic drift probe: change main to return 44 instead of 43 while keeping compile RCs and trace prefixes identical!
+         (enc-sem (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "m1.aln" main-42 st0 st1 ctr 1 (list "--call" "main") ob0 ob1 cob "pass" "none" "none")))
+         (enc-drift (tv/tv-cjson-encode (cot-make-repro-obj "0000000000000000000000000000000000000000000000000000000000000000" cstat lsha asha "m1.aln" main-41 st0 st1 ctr 1 (list "--call" "main") ob0 ob1 cob "pass" "none" "none")))
+         (enc-tr (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "m1.aln" main-41 st0 (list "nonexistent_trace_event ") ctr 1 (list "--call" "main") ob0 ob1 cob "pass" "none" "none")))
+         (enc-part (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "m1.aln" main-41 (list "xpl2 miss ") st1 ctr 1 (list "--call" "main") ob0 ob1 cob "pass" "none" "none")))
+         (enc-step (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "m1.aln" main-41 st0 st1 ctr 999 (list "--call" "main") ob0 ob1 cob "pass" "none" "none")))
+         (enc-argv (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "m1.aln" main-41 st0 st1 ctr 1 (list "unused") ob0 ob1 cob "pass" "none" "none")))
+         (enc-trav (tv/tv-cjson-encode (cot-make-repro-obj csha cstat lsha asha "../escape.aln" main-41 st0 st1 ctr 1 (list "--call" "main") ob0 ob1 cob "pass" "none" "none"))))
+    (if (not (and (car enc-ok) (car enc-sem) (car enc-drift) (car enc-tr) (car enc-part) (car enc-step) (car enc-argv) (car enc-trav)))
+      (progn (print-err "[FAIL] cache_oracle_test: canonical JSON encoding of repro.json failed!") nil)
+      (progn
+        (write-file rp-ok (cdr enc-ok))
+        (write-file rp-sem (cdr enc-sem))
+        (write-file rp-drift (cdr enc-drift))
+        (write-file rp-tr (cdr enc-tr))
+        (write-file rp-part (cdr enc-part))
+        (write-file rp-step (cdr enc-step))
+        (write-file rp-argv (cdr enc-argv))
+        (write-file rp-trav (cdr enc-trav))
+        (write-file rp-empty "{}\n")
+        (let* ((ex-ok (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                  (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                  "--replay" rp-ok "--exact") ""))
+               (ex-sem (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                   (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                   "--replay" rp-sem "--exact") ""))
+               (ex-drift (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                     (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                     "--replay" rp-drift "--exact") ""))
+               (ex-tr (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                  (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                  "--replay" rp-tr "--exact") ""))
+               (ex-part (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                    (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                    "--replay" rp-part "--exact") ""))
+               (ex-step (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                    (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                    "--replay" rp-step "--exact") ""))
+               (ex-argv (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                    (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                    "--replay" rp-argv "--exact") ""))
+               (ex-trav (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                    (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                    "--replay" rp-trav "--exact") ""))
+               (ex-empty (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                     (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                     "--replay" rp-empty "--best-effort" "--repeat" "0") ""))
+               (ex-e0 (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                                  (cat root "/tools/scripts/alien_cache_oracle.aln")
+                                  "--mode" "xao" "--skip-curated" "--cases" "1" "--edits" "0") "")))
+          (cond
+            ((not (fx= (car ex-ok) 0))
+             (progn (print-err (cat "[FAIL] cache_oracle_test: positive --replay --exact failed: " (nth 1 ex-ok) " " (nth 2 ex-ok))) nil))
+            ((fx= (car ex-sem) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted semantic outcome drift (43 vs 44)!") nil))
+            ((fx= (car ex-drift) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted mismatched compiler SHA-256!") nil))
+            ((fx= (car ex-tr) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted missing trace event!") nil))
+            ((fx= (car ex-part) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted partial trace prefix!") nil))
+            ((fx= (car ex-step) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted inconsistent step: 999!") nil))
+            ((fx= (car ex-argv) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted unused run_argv!") nil))
+            ((fx= (car ex-trav) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted ../escape.aln path traversal!") nil))
+            ((fx= (car ex-empty) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --best-effort --repeat 0 on {} exited 0!") nil))
+            ((fx= (car ex-e0) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --skip-curated --cases 1 --edits 0 exited 0!") nil))
+            (t
+             (cot-test-failure-replay root run-bin tdir csha cstat asha))))))))
+
+;; Test 2b (R2-H03): Verify exact failure reproduction with a controlled wrapper linker!
+;; 1. Warm EXPECTED_REJECT:type (rc=1) vs cold EXPECTED_REJECT:export (rc=1) -> --replay --exact exits 0 AND prints
+;;    "REPRODUCED recorded mismatch identically".
+;; 2. Flipping wrapper control file so warm emits EXPECTED_REJECT:cap (same rc=1, same empty run_sha, same trace!) ->
+;;    --replay --exact MUST EXIT 1 (rejecting class/category drift)!
+(def- cot-test-failure-replay ((root str) (run-bin str) (tdir str) (csha str) (cstat str) (asha str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((froot (cat tdir "/froot"))
+         (fbld (cat froot "/build"))
+         (flnk (cat fbld "/alien-link"))
+         (ctl (cat froot "/mode.txt"))
+         (_mk (cot-sh "umask 077 && mkdir -p -m 0700 \"$1\"" (list fbld)))
+         (_s1 (cot-sh "ln -sf \"$1/build/alien-compiler\" \"$2/alien-compiler\" && ln -sf \"$1/build/alien\" \"$2/alien\"" (list root fbld)))
+         (_wl (write-file flnk
+                (cat "#!/bin/sh\n"
+                     "cdir=\"\"; prev=\"\"\n"
+                     "for a in \"$@\"; do if [ \"$prev\" = \"--cache-dir\" ]; then cdir=\"$a\"; fi; prev=\"$a\"; done\n"
+                     "if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+                     "m=\"$(cat \"" ctl "\" 2>/dev/null || echo type)\"\n"
+                     "case \"$cdir\" in\n"
+                     "  */cold) echo 'Unbound variable: foo' >&2; exit 1 ;;\n"
+                     "  *) if [ \"$m\" = \"cap\" ]; then echo 'Capability error: requires !io' >&2; else echo 'Type error: expected i64' >&2; fi; exit 1 ;;\n"
+                     "esac\n")))
+         (_ch (sys-exec (list "/usr/bin/chmod" "700" flnk) ""))
+         (flsha (cdr (tv/tv-sha256-file flnk)))
+         (fcstat (cot-stat-fp (cat fbld "/alien-compiler")))
+         (tr (list "xpl2 miss _sigs_v8.bin"))
+         (ob-t (cot-obs-obj "EXPECTED_REJECT:type" 1 "" ""))
+         (ob-e (cot-obs-obj "EXPECTED_REJECT:export" 1 "" ""))
+         (rp-m (cat froot "/repro_mismatch.json"))
+         (enc-m (tv/tv-cjson-encode
+                  (cot-make-repro-obj csha fcstat flsha asha "m1.aln" "(import m1)\n(def main () -> i64 (m1/f 41))\n"
+                    tr tr tr 1 (list "--call" "main") ob-t ob-t ob-e
+                    "mismatch" "oracle1" "class_mismatch:EXPECTED_REJECT:type_vs_EXPECTED_REJECT:export"))))
+    (if (null (car enc-m))
+      (progn (print-err "[FAIL] cache_oracle_test: failed encoding mismatch repro.json") nil)
+      (progn
+        (write-file rp-m (cdr enc-m))
+        (write-file ctl "type")
+        (let* ((ex-match (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --replay \"$4\" --exact"
+                           (list froot run-bin root rp-m)))
+               (_flip (write-file ctl "cap"))
+               (ex-diff (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --replay \"$4\" --exact"
+                          (list froot run-bin root rp-m))))
+          (cond
+            ((not (and (fx= (car ex-match) 0)
+                       (fx>= (string-find (nth 1 ex-match) "REPRODUCED recorded mismatch identically" 0) 0)))
+             (progn (print-err (cat "[FAIL] cache_oracle_test: matching failure replay failed or lost REPRODUCED msg: rc="
+                                    (str (car ex-match)) " out=" (nth 1 ex-match) " err=" (nth 2 ex-match))) nil))
+            ((fx= (car ex-diff) 0)
+             (progn (print-err "[FAIL] cache_oracle_test: --replay --exact accepted cap-vs-export failure as type-vs-export with equal RCs/traces!") nil))
+            (t
+             (cot-test-writer-to-replay root run-bin tdir))))))))
+
+;; Write controlled `alien-link` wrapper for `cot-test-writer-to-replay` covering all writer->replayer modes.
+(def- cot-write-wlnk-wrapper ((root str) (wlnk str) (wctl str) (slp-elf str) (ok-elf str) (segv-elf str) (e200-elf str)) -> any (!fs !exec)
+  (progn
+    (write-file wlnk
+      (cat "#!/bin/sh\n"
+           "cdir=\"\"; out=\"\"; prev=\"\"\n"
+           "for a in \"$@\"; do\n"
+           "  if [ \"$prev\" = \"--cache-dir\" ]; then cdir=\"$a\"; fi\n"
+           "  if [ \"$prev\" = \"--out-elf\" ]; then out=\"$a\"; fi\n"
+           "  prev=\"$a\"\n"
+           "done\n"
+           "m=\"$(cat \"" wctl "\" 2>/dev/null || echo step0)\"\n"
+           "case \"$m\" in\n"
+           "  step0)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    echo 'Type error: expected i64' >&2; exit 1 ;;\n"
+           "  emptytr)\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) echo 'Unbound variable: foo' >&2; exit 1 ;;\n"
+           "      *) echo 'Type error: expected i64' >&2; exit 1 ;;\n"
+           "    esac ;;\n"
+           "  maltr)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'truncated\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) echo 'Unbound variable: foo' >&2; exit 1 ;;\n"
+           "      *) echo 'Type error: expected i64' >&2; exit 1 ;;\n"
+           "    esac ;;\n"
+           "  maltr2)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'invalid expired /tmp/\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) echo 'Unbound variable: foo' >&2; exit 1 ;;\n"
+           "      *) echo 'Type error: expected i64' >&2; exit 1 ;;\n"
+           "    esac ;;\n"
+           "  rc125)\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) echo 'Unbound variable: foo' >&2; exit 1 ;;\n"
+           "      *) echo 'timeout wrapper failure' >&2; exit 125 ;;\n"
+           "    esac ;;\n"
+           "  rt124)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    cp \"" slp-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "  rt124_diff)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) cp \"" ok-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "      *) cp \"" slp-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "    esac ;;\n"
+           "  rtsegv)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    cp \"" segv-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "  rtsegv_diff)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) cp \"" ok-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "      *) cp \"" segv-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "    esac ;;\n"
+           "  rtexit200_diff)\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'xpl2 miss _sigs_v8.bin\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    case \"$cdir\" in\n"
+           "      */cold) cp \"" ok-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "      *) cp \"" e200-elf "\" \"$out\" && chmod 700 \"$out\" && exit 0 ;;\n"
+           "    esac ;;\n"
+           "  curmal)\n"
+           "    \"" root "/build/alien-link\" \"$@\" || exit $?\n"
+           "    if [ -n \"$ALIEN_CACHE_TRACE\" ]; then printf 'invalid expired /tmp/\\n' >> \"$ALIEN_CACHE_TRACE\"; fi\n"
+           "    exit 0 ;;\n"
+           "  curmal_e3)\n"
+           "    \"" root "/build/alien-link\" \"$@\" || exit $?\n"
+           "    case \"$ALIEN_CACHE_TRACE\" in\n"
+           "      */tr_e3_layout.log) printf 'xpl2 hit bad\\rkey\\n' >> \"$ALIEN_CACHE_TRACE\" ;;\n"
+           "    esac\n"
+           "    exit 0 ;;\n"
+           "  curmal_e3_cr)\n"
+           "    \"" root "/build/alien-link\" \"$@\" || exit $?\n"
+           "    case \"$ALIEN_CACHE_TRACE\" in\n"
+           "      */tr_e3_layout.log) printf 'xpl2 hit validKey\\r\\n' >> \"$ALIEN_CACHE_TRACE\" ;;\n"
+           "    esac\n"
+           "    exit 0 ;;\n"
+           "  curmal_e3_ltab)\n"
+           "    \"" root "/build/alien-link\" \"$@\" || exit $?\n"
+           "    case \"$ALIEN_CACHE_TRACE\" in\n"
+           "      */tr_e3_layout.log) printf 'xpl2 hit \\tvalidKey\\n' >> \"$ALIEN_CACHE_TRACE\" ;;\n"
+           "    esac\n"
+           "    exit 0 ;;\n"
+           "  curmal_e3_ttab)\n"
+           "    \"" root "/build/alien-link\" \"$@\" || exit $?\n"
+           "    case \"$ALIEN_CACHE_TRACE\" in\n"
+           "      */tr_e3_layout.log) printf 'xpl2 hit validKey\\t\\n' >> \"$ALIEN_CACHE_TRACE\" ;;\n"
+           "    esac\n"
+           "    exit 0 ;;\n"
+           "  curmal_e3_nolf)\n"
+           "    \"" root "/build/alien-link\" \"$@\" || exit $?\n"
+           "    case \"$ALIEN_CACHE_TRACE\" in\n"
+           "      */tr_e3_layout.log) printf 'xpl2 hit validKey' >> \"$ALIEN_CACHE_TRACE\" ;;\n"
+           "    esac\n"
+           "    exit 0 ;;\n"
+           "esac\n"))
+    (sys-exec (list "/usr/bin/chmod" "700" wlnk) "")))
+
+;; Round 12/13 edge regressions:
+;; 1. Ordinary high exit status (`exit(200)`) on differing ELFs classifies as `oracle2` / `byte_identity_mismatch`.
+;; 2. Isolated E0 malformed tail fails specifically on malformed trace.
+;; 3. Isolated E3 (`wants = nil`) malformed tails with embedded CR (`bad\rkey`), trailing CR (`validKey\r`),
+;;    leading TAB (`\tvalidKey`), and trailing TAB (`validKey\t`) ALL fail closed BEFORE any trimming!
+(def- cot-test-r12-oracle-edges ((root str) (run-bin str) (wroot str) (wctl str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((k8 (cat wroot "/keep_rtexit200"))
+         (_mk (cot-sh "umask 077 && mkdir -p -m 0700 \"$1\"" (list k8)))
+         (_m1 (write-file wctl "rtexit200_diff"))
+         (w-e200 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 14 --keep-failures \"$4\""
+                   (list wroot run-bin root k8)))
+         (rp8-rd (tv/tv-read-reg-once (cat k8 "/repro_14_c0_e0/repro.json") 16384))
+         (rp8-dec (if (not (null (car rp8-rd))) (tv/tv-cjson-decode-file (cdr rp8-rd)) (cons nil nil)))
+         (e200-ok (and (not (fx= (car w-e200) 0)) (not (null (car rp8-dec)))
+                       (equal (tv/tv-obj-get (cdr rp8-dec) "expected_oracle") "oracle2")
+                       (equal (tv/tv-obj-get (cdr rp8-dec) "expected_mismatch_category") "byte_identity_mismatch")
+                       (fx< (string-find (cat (nth 1 w-e200) (nth 2 w-e200)) "RUNTIME SIGNAL MISMATCH" 0) 0)))
+         (_m2 (write-file wctl "curmal"))
+         (w-cm (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --cases 0"
+                 (list wroot run-bin root)))
+         (cm-comb (cat (nth 1 w-cm) "\n" (nth 2 w-cm)))
+         (cm-ok (and (not (fx= (car w-cm) 0))
+                     (fx>= (string-find cm-comb "e0_cold: trace parity mismatch: malformed cache trace file" 0) 0)))
+         (_m3 (write-file wctl "curmal_e3"))
+         (w-e3 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --cases 0"
+                 (list wroot run-bin root)))
+         (e3-comb (cat (nth 1 w-e3) "\n" (nth 2 w-e3)))
+         (e3-ok (and (not (fx= (car w-e3) 0))
+                     (fx>= (string-find e3-comb "e3_layout: trace parity mismatch: malformed cache trace file" 0) 0)))
+         (_m4 (write-file wctl "curmal_e3_cr"))
+         (w-cr (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --cases 0"
+                 (list wroot run-bin root)))
+         (cr-comb (cat (nth 1 w-cr) "\n" (nth 2 w-cr)))
+         (cr-ok (and (not (fx= (car w-cr) 0))
+                     (fx>= (string-find cr-comb "e3_layout: trace parity mismatch: malformed cache trace file" 0) 0)))
+         (_m5 (write-file wctl "curmal_e3_ltab"))
+         (w-lt (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --cases 0"
+                 (list wroot run-bin root)))
+         (lt-comb (cat (nth 1 w-lt) "\n" (nth 2 w-lt)))
+         (lt-ok (and (not (fx= (car w-lt) 0))
+                     (fx>= (string-find lt-comb "e3_layout: trace parity mismatch: malformed cache trace file" 0) 0)))
+         (_m6 (write-file wctl "curmal_e3_ttab"))
+         (w-tt (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --cases 0"
+                 (list wroot run-bin root)))
+         (tt-comb (cat (nth 1 w-tt) "\n" (nth 2 w-tt)))
+         (tt-ok (and (not (fx= (car w-tt) 0))
+                     (fx>= (string-find tt-comb "e3_layout: trace parity mismatch: malformed cache trace file" 0) 0)))
+         (_m7 (write-file wctl "curmal_e3_nolf"))
+         (w-nl (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --cases 0"
+                 (list wroot run-bin root)))
+         (nl-comb (cat (nth 1 w-nl) "\n" (nth 2 w-nl)))
+         (nl-ok (and (not (fx= (car w-nl) 0))
+                     (fx>= (string-find nl-comb "e3_layout: trace parity mismatch: malformed cache trace file" 0) 0))))
+    (cond
+      ((not e200-ok)
+       (progn (print-err (cat "[FAIL] cache_oracle_test: ordinary exit(200) on differing ELFs was misclassified as signal or did not produce oracle2! out=" (nth 1 w-e200) " err=" (nth 2 w-e200))) nil))
+      ((not cm-ok)
+       (progn (print-err (cat "[FAIL] cache_oracle_test: isolated E0 malformed tail did not fail with exact malformed-trace diagnostic! out=" cm-comb)) nil))
+      ((not (and e3-ok cr-ok lt-ok tt-ok nl-ok))
+       (progn (print-err (cat "[FAIL] cache_oracle_test: E3 (wants=nil) malformed CR/TAB/no-LF boundary tail bypassed validation! e3=" (if e3-ok "ok" "FAIL") " cr=" (if cr-ok "ok" "FAIL") " ltab=" (if lt-ok "ok" "FAIL") " ttab=" (if tt-ok "ok" "FAIL") " nolf=" (if nl-ok "ok" "FAIL"))) nil))
+      (t t))))
+
+;; Test 2c: Actual writer-to-replayer end-to-end tests exercising all 12 paths (step0 OK, empty traces, malformed
+;; curated E0 & E3 wants=nil embedded-CR + replay traces, RC 125 wrapper infra, RT 124 same+diff infra,
+;; one-sided SIGSEGV same+diff Oracle 3, and ordinary exit(200) differing-ELF Oracle 2).
+(def- cot-test-writer-to-replay ((root str) (run-bin str) (tdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((wroot (cat tdir "/wroot"))
+         (wbld (cat wroot "/build"))
+         (wlnk (cat wbld "/alien-link"))
+         (wctl (cat wroot "/wmode.txt"))
+         (slp-src (cat wroot "/slp.aln"))
+         (slp-elf (cat wroot "/slp_bin"))
+         (ok-src (cat wroot "/ok.aln"))
+         (ok-elf (cat wroot "/ok_bin"))
+         (segv-src (cat wroot "/segv.aln"))
+         (segv-elf (cat wroot "/segv_bin"))
+         (e200-src (cat wroot "/e200.aln"))
+         (e200-elf (cat wroot "/e200_bin"))
+         (segv-flag (cat wroot "/segv_once.flag"))
+         (k1 (cat wroot "/keep_step0"))
+         (k2 (cat wroot "/keep_emptytr"))
+         (k3 (cat wroot "/keep_rc125"))
+         (k4 (cat wroot "/keep_rt124"))
+         (k5 (cat wroot "/keep_rt124_diff"))
+         (k6 (cat wroot "/keep_rtsegv"))
+         (k7 (cat wroot "/keep_rtsegv_diff"))
+         (_mk (cot-sh "umask 077 && mkdir -p -m 0700 \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" \"$8\"" (list wbld k1 k2 k3 k4 k5 k6 k7)))
+         (_s1 (cot-sh "ln -sf \"$1/build/alien-compiler\" \"$2/alien-compiler\" && ln -sf \"$1/build/alien\" \"$2/alien\"" (list root wbld)))
+         (_ws (write-file slp-src "(def main () -> i64 !exec (progn (sys-exec (list \"/bin/sleep\" \"7\") \"\") 0))\n"))
+         (_wo (write-file ok-src "(def main () -> i64 0)\n"))
+         (_wg (write-file segv-src
+                (cat "(def main () -> i64 (!fs !exec) (progn (sys-exec (list \"/bin/sh\" \"-c\" \"if [ -f '" segv-flag "' ]; then rm -f '" segv-flag "'; kill -11 $PPID; fi\") \"\") 0))\n")))
+         (_w2 (write-file e200-src "(def xa-cli-main () -> i64 200)\n"))
+         (bslp (cot-sh "\"$1/build/alien\" --file \"$2\" --compiler \"$1/build/alien-compiler\" --bin \"$3\" >/dev/null 2>&1" (list root slp-src slp-elf)))
+         (bok (cot-sh "\"$1/build/alien\" --file \"$2\" --compiler \"$1/build/alien-compiler\" --bin \"$3\" >/dev/null 2>&1" (list root ok-src ok-elf)))
+         (bsegv (cot-sh "\"$1/build/alien\" --file \"$2\" --compiler \"$1/build/alien-compiler\" --bin \"$3\" >/dev/null 2>&1" (list root segv-src segv-elf)))
+         (be200 (cot-sh "\"$1/build/alien\" --file \"$2\" --compiler \"$1/build/alien-compiler\" --bin \"$3\" >/dev/null 2>&1" (list root e200-src e200-elf)))
+         (_wl (cot-write-wlnk-wrapper root wlnk wctl slp-elf ok-elf segv-elf e200-elf))
+         ;; Path 1: Step-0 expected OK (`oracle1_curated`) writer -> --replay --exact
+         (_m1 (write-file wctl "step0"))
+         (w1 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 7 --keep-failures \"$4\""
+               (list wroot run-bin root k1)))
+         (rp1 (cat k1 "/repro_7_c0_e0/repro.json"))
+         (rep1 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --replay \"$4\" --exact"
+                 (list wroot run-bin root rp1)))
+         ;; Path 2: Pre-trace early-reject mismatch with empty trace arrays [] -> writer -> --replay --exact
+         (_m2 (write-file wctl "emptytr"))
+         (w2 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 8 --keep-failures \"$4\""
+               (list wroot run-bin root k2)))
+         (rp2 (cat k2 "/repro_8_c0_e0/repro.json"))
+         (rep2 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --replay \"$4\" --exact"
+                 (list wroot run-bin root rp2)))
+         ;; Path 7a & 7b: Malformed 1-token trace AND invalid-layer/status/empty-key trace MUST fail closed!
+         (_m5 (write-file wctl "maltr"))
+         (rep-mal (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --replay \"$4\" --exact"
+                    (list wroot run-bin root rp2)))
+         (_m5b (write-file wctl "maltr2"))
+         (rep-mal2 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --replay \"$4\" --exact"
+                     (list wroot run-bin root rp2)))
+         ;; Path 3: Warm RC 125 wrapper failure -> classified INFRA_ERROR, ZERO repro.json written!
+         (_m3 (write-file wctl "rc125"))
+         (w3 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 9 --keep-failures \"$4\""
+               (list wroot run-bin root k3)))
+         (rp3-abs (null (car (tv/tv-read-reg-once (cat k3 "/repro_9_c0_e0/repro.json") 1024))))
+         ;; Path 4: Identical runtime timeout (RC 124 on both byte-identical ELFs) -> classified infra, ZERO repro.json written!
+         (_m4 (write-file wctl "rt124"))
+         (w4 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 10 --keep-failures \"$4\""
+               (list wroot run-bin root k4)))
+         (rp4-abs (null (car (tv/tv-read-reg-once (cat k4 "/repro_10_c0_e0/repro.json") 1024))))
+         ;; Path 5: Asymmetric runtime timeout (warm RC 124 vs cold RC 0, differing ELF bytes) -> classified infra, ZERO repro.json!
+         (_m6 (write-file wctl "rt124_diff"))
+         (w5 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 11 --keep-failures \"$4\""
+               (list wroot run-bin root k5)))
+         (rp5-abs (null (car (tv/tv-read-reg-once (cat k5 "/repro_11_c0_e0/repro.json") 1024))))
+         ;; Path 6: One-sided fatal signal death (byte-identical ELF, warm SIGSEGV vs cold RC 0) -> Oracle 3 repro.json!
+         (_m7f (write-file segv-flag "1"))
+         (_m7 (write-file wctl "rtsegv"))
+         (w6 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 12 --keep-failures \"$4\""
+               (list wroot run-bin root k6)))
+         (rp6-rd (tv/tv-read-reg-once (cat k6 "/repro_12_c0_e0/repro.json") 16384))
+         (rp6-pres (and (not (null (car rp6-rd)))
+                        (fx>= (string-find (cdr rp6-rd) "\"expected_oracle\":\"oracle3\"" 0) 0)
+                        (fx>= (string-find (cdr rp6-rd) "\"expected_mismatch_category\":\"runtime_parity_mismatch\"" 0) 0)))
+         ;; Path 7: One-sided fatal signal death with DIFFERING ELF bytes (warm SIGSEGV vs cold ok-elf RC 0) -> Oracle 3 repro.json preserving both digests!
+         (_m8f (write-file segv-flag "1"))
+         (_m8 (write-file wctl "rtsegv_diff"))
+         (w7 (cot-sh "cd \"$1\" && exec \"$2\" --lib-dir \"$3/tools/scripts\" \"$3/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --cases 1 --edits 1 --seed 13 --keep-failures \"$4\""
+               (list wroot run-bin root k7)))
+         (rp7-rd (tv/tv-read-reg-once (cat k7 "/repro_13_c0_e0/repro.json") 16384))
+         (rp7-dec (if (not (null (car rp7-rd))) (tv/tv-cjson-decode-file (cdr rp7-rd)) (cons nil nil)))
+         (rp7-pres (and (not (null (car rp7-dec)))
+                        (equal (tv/tv-obj-get (cdr rp7-dec) "expected_oracle") "oracle3")
+                        (equal (tv/tv-obj-get (cdr rp7-dec) "expected_mismatch_category") "runtime_parity_mismatch")
+                        (let* ((sobs (cdr (tv/tv-arr-items (tv/tv-obj-get (cdr rp7-dec) "step_obs"))))
+                               (wsha (if (pairp sobs) (tv/tv-obj-get (car sobs) "bin_sha") ""))
+                               (csha (tv/tv-obj-get (tv/tv-obj-get (cdr rp7-dec) "cold_obs") "bin_sha")))
+                          (and (stringp wsha) (stringp csha) (fx> (len wsha) 0) (not (equal wsha csha)))))))
+    (cond
+      ((or (not (fx= (car bslp) 0)) (not (fx= (car bok) 0)) (not (fx= (car bsegv) 0)) (not (fx= (car be200) 0)))
+       (progn (print-err "[FAIL] cache_oracle_test: failed to build helper ELFs for rt124/rtsegv/e200 checks") nil))
+      ((or (fx= (car w1) 0) (not (fx= (car rep1) 0))
+           (fx< (string-find (nth 1 rep1) "REPRODUCED recorded mismatch identically" 0) 0))
+       (progn (print-err (cat "[FAIL] cache_oracle_test: step-0 OK writer->replay failed: w1=" (str (car w1)) " rep1=" (str (car rep1)))) nil))
+      ((or (fx= (car w2) 0) (not (fx= (car rep2) 0))
+           (fx< (string-find (nth 1 rep2) "REPRODUCED recorded mismatch identically" 0) 0))
+       (progn (print-err (cat "[FAIL] cache_oracle_test: empty-trace writer->replay failed: w2=" (str (car w2)) " rep2=" (str (car rep2)))) nil))
+      ((or (fx= (car rep-mal) 0) (fx= (car rep-mal2) 0))
+       (progn (print-err "[FAIL] cache_oracle_test: malformed non-empty trace line was accepted by exact replay!") nil))
+      ((or (fx= (car w3) 0) (not rp3-abs))
+       (progn (print-err "[FAIL] cache_oracle_test: RC 125 wrapper failure wrote repro.json or passed!") nil))
+      ((or (fx= (car w4) 0) (not rp4-abs))
+       (progn (print-err "[FAIL] cache_oracle_test: identical RC 124 runtime timeout wrote repro.json or passed!") nil))
+      ((or (fx= (car w5) 0) (not rp5-abs))
+       (progn (print-err "[FAIL] cache_oracle_test: asymmetric RC 124 runtime timeout wrote repro.json or passed!") nil))
+      ((or (fx= (car w6) 0) (not rp6-pres))
+       (progn (print-err "[FAIL] cache_oracle_test: one-sided SIGSEGV (same bytes) failed to write oracle3 repro.json!") nil))
+      ((or (fx= (car w7) 0) (not rp7-pres))
+       (progn (print-err "[FAIL] cache_oracle_test: one-sided SIGSEGV (diff bytes) failed to write oracle3 repro.json preserving both digests!") nil))
+      ((not (cot-test-r12-oracle-edges root run-bin wroot wctl)) nil)
+      (t
+       (progn (print "[PASS] cache_oracle_test: positive exact replay + writer->replayer (step0 OK, empty [], malformed-trace E0/E3-wants-nil/CR+replay reject, RC125/RT124 infra, SIGSEGV same+diff oracle3, exit200 oracle2) + diff-failure/drift/semdrift/partial/step/argv/traversal/empty/edits-0 OK") t)))))
+
+;; Test 3: Dedicated 18-module ~5.5 MiB (asserted >= 4 MiB floor) --workers 2 parallel-XPL2 threshold gate.
+(def- cot-test-parallel-xpl2 ((root str) (run-bin str)) -> bool (!io !exec)
+  (let ((ex (sys-exec (list run-bin "--lib-dir" (cat root "/tools/scripts")
+                        (cat root "/tools/scripts/alien_cache_oracle.aln")
+                        "--parallel-xpl2-only") "")))
+    (if (fx= (car ex) 0)
+      (progn (print (cat "[PASS] cache_oracle_test: " (cot-trim (nth 1 ex)))) t)
+      (progn (print-err (cat "[FAIL] cache_oracle_test parallel-XPL2: " (nth 1 ex) "\n" (nth 2 ex))) nil))))
+
+;; Parse optional `--skip-parallel-xpl2` flag (used when run_trust_gates schedules parallel-XPL2 in an isolated barrier phase).
+(def- cot-has-flag ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil) ((equal (car args) f) t) (t (cot-has-flag (cdr args) f))))
+
+;; Main entrypoint for `cache_oracle_test.aln` (supports `--skip-parallel-xpl2` and `--only-parallel-xpl2`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sys-getcwd))
+         (args (cdr (sys-argv)))
+         (skip-par (cot-has-flag args "--skip-parallel-xpl2"))
+         (only-par (cot-has-flag args "--only-parallel-xpl2"))
+         (run-bin (cat root "/build/alien-run"))
+         (ex-mk (cot-sh "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_cot.XXXXXXXX" nil))
+         (tdir (if (fx= (car ex-mk) 0) (cot-trim (nth 1 ex-mk)) "")))
+    (if (fx= (len tdir) 0)
+      (progn (print-err "[FAIL] cache_oracle_test: cannot create temp dir") 1)
+      (let* ((ok
+               (if only-par
+                 (cot-test-parallel-xpl2 root run-bin)
+                 (let* ((ok1 (cot-test-curated-and-seeded root run-bin))
+                        (ok2 (if ok1 (cot-test-replay-preflight root run-bin tdir) nil)))
+                   (cond ((not ok2) nil) (skip-par t) (t (cot-test-parallel-xpl2 root run-bin))))))
+             (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+        (if ok
+          (progn (print "ALL cache_oracle_test CHECKS PASSED") 0)
+          1)))))

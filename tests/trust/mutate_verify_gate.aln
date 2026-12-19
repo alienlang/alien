@@ -1,0 +1,145 @@
+;;; Layer A Planted-Fault Mutation Gate (`tools/verify/`: alien-verify + build/alien --verify-native --verdict-out).
+;;; Enforces exact planned == executed == killed (must-kill) and planned == executed == accepted (positive twins),
+;;; exact first rejecting substage/semantic reason tags, and no-write-on-fail on both absent and preexisting stems.
+
+(import trust_verdict :as tv)
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- mvg-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (mvg-tlo s 0 n)) (hi (mvg-thi s lo n))) (sub s lo hi)))
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- mvg-ws ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+;; Scan forward past leading ASCII whitespace.
+(def- mvg-tlo ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (mvg-ws (at s i))) (mvg-tlo s (fx+ i 1) n) i))
+;; Scan backward past trailing ASCII whitespace.
+(def- mvg-thi ((s str) (lo i64) (hi i64)) -> i64 (if (and (fx> hi lo) (mvg-ws (at s (fx- hi 1)))) (mvg-thi s lo (fx- hi 1)) hi))
+;; True when `h` contains substring `n`.
+(def- mvg-contains ((h str) (n str)) -> bool (or (fx= (len n) 0) (fx>= (string-find h n 0) 0)))
+
+;; Run `build/alien` inside clean `env -i` with `ALIEN_POOL_MAX_WORKERS=1`.
+(def- mvg-run-cli ((root str) (args (list str))) -> list !exec
+  (sys-exec (append (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C" "ALIEN_POOL_MAX_WORKERS=1"
+                          (cat root "/build/alien"))
+                    args) ""))
+
+;; State vector: #(mk-planned mk-exec mk-killed pt-planned pt-exec pt-accepted fails)
+(def- mvg-must-kill ((st (vec i64)) (root str) (tdir str) (id str) (src str) (reason str) (want-substr str)
+                     (extra-args (list str))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((f (cat tdir "/" id ".aln"))
+         (_w (write-file f src))
+         ;; Test BOTH absent stem AND preexisting stem (verifying no-write-on-fail!)
+         (stem-abs (cat tdir "/" id "_abs"))
+         (stem-pre (cat tdir "/" id "_pre"))
+         (pre-ax "SENTINEL_AXIOMS\n")
+         (pre-tcb "SENTINEL_TCB\n")
+         (_w1 (write-file (cat stem-pre ".verdict.axioms") pre-ax))
+         (_w2 (write-file (cat stem-pre ".verdict.tcb") pre-tcb))
+         (r1 (mvg-run-cli root (append (list "--verify-native" "--file" f "--verdict-out" stem-abs) extra-args)))
+         (r2 (mvg-run-cli root (append (list "--verify-native" "--file" f "--verdict-out" stem-pre) extra-args)))
+         (comb (cat (nth 1 r1) "\n" (nth 2 r1)))
+         (no-abs (and (not (car (tv/tv-read-reg-once (cat stem-abs ".verdict.axioms") 1024)))
+                      (not (car (tv/tv-read-reg-once (cat stem-abs ".verdict.tcb") 1024)))))
+         (pre-untouched (and (equal (read-file (cat stem-pre ".verdict.axioms")) pre-ax)
+                             (equal (read-file (cat stem-pre ".verdict.tcb")) pre-tcb)))
+         (killed (and (not (fx= (car r1) 0)) (not (fx= (car r2) 0))
+                      (not (mvg-contains comb "parse error"))
+                      (not (mvg-contains comb "unknown option"))
+                      (mvg-contains comb want-substr)
+                      no-abs pre-untouched)))
+    (if killed
+      (progn
+        (print (cat "  [KILL] " id " (" reason ")"))
+        (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (fx+ (at st 2) 1) (at st 3) (at st 4) (at st 5) (at st 6)))
+      (progn
+        (print-err (cat "  [SURVIVED/WRONG-REASON] " id " (" reason "): rc=" (str (car r1)) " out=" (mvg-trim comb)))
+        (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (at st 2) (at st 3) (at st 4) (at st 5) (fx+ (at st 6) 1))))))
+
+;; Assert positive twin passes native verification and optionally matches expected sidecar substring.
+(def- mvg-must-accept ((st (vec i64)) (root str) (tdir str) (id str) (src str) (extra-args (list str))
+                       (want-tcb-substr str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((f (cat tdir "/" id ".aln"))
+         (_w (write-file f src))
+         (stem (cat tdir "/" id "_ok"))
+         (r (mvg-run-cli root (append (list "--verify-native" "--file" f "--verdict-out" stem) extra-args)))
+         (tcb-r (tv/tv-read-reg-once (cat stem ".verdict.tcb") 1048576))
+         (ok (and (fx= (car r) 0) (car tcb-r) (mvg-contains (cdr tcb-r) want-tcb-substr))))
+    (if ok
+      (progn
+        (print (cat "  [ACCEPT-TWIN] " id))
+        (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) (fx+ (at st 4) 1) (fx+ (at st 5) 1) (at st 6)))
+      (progn
+        (print-err (cat "  [REJECTED-TWIN] " id ": rc=" (str (car r)) " out=" (mvg-trim (cat (nth 1 r) " " (nth 2 r)))))
+        (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) (fx+ (at st 4) 1) (at st 5) (fx+ (at st 6) 1))))))
+
+;; Main CLI entrypoint for `tests/trust/mutate_verify_gate.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sys-getcwd))
+         (ex-mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_mvg.XXXXXXXX") ""))
+         (tdir (if (fx= (car ex-mk) 0) (mvg-trim (nth 1 ex-mk)) "")))
+    (if (fx= (len tdir) 0)
+      (progn (print-err "[FAIL] mutate_verify_gate: cannot create temp dir") 1)
+      (let* ((st (vec 0 0 0 0 0 0 0))
+             ;; Must-kill 1: arithmetic boundary body fault (postcondition)
+             (st (mvg-must-kill st root tdir "mk_arith_body"
+                   "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (>= result 1)) (- x 1))\n(def main () -> i64 (f 0))\n"
+                   "postcondition" "ensures" nil))
+             ;; Must-kill 2: branch swap with disagreeing arms (postcondition)
+             (st (mvg-must-kill st root tdir "mk_branch_swap"
+                   "(def f ((x i64)) -> i64 (requires (and (>= x -50) (<= x 50))) (ensures (>= result 0)) (if (>= x 0) (- 0 x) x))\n(def main () -> i64 (f 5))\n"
+                   "postcondition" "ensures" nil))
+             ;; Must-kill 3: strengthened ensures (postcondition)
+             (st (mvg-must-kill st root tdir "mk_strong_ens"
+                   "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (> result 10)) (+ x 1))\n(def main () -> i64 (f 5))\n"
+                   "postcondition" "ensures" nil))
+             ;; Must-kill 4: weakened requires exposing div0 (div0_bounds)
+             (st (mvg-must-kill st root tdir "mk_weak_req_div0"
+                   "(def f ((x i64) (d i64)) -> i64 (requires (and (>= x 0) (<= x 100) (>= d 0) (<= d 10))) (ensures (>= result 0)) (/ x d))\n(def main () -> i64 (f 10 2))\n"
+                   "div0_bounds" "divisor != 0" nil))
+             ;; Must-kill 5: weakened requires exposing OOB vector index (div0_bounds)
+             (st (mvg-must-kill st root tdir "mk_weak_req_oob"
+                   "(def f ((v i64-vec) (i i64)) -> i64 (requires (and (>= i -1) (< i (i64-vec-len v)))) (i64-vec-ref v i))\n(def main () -> i64 (f (i64-vec-make 4 7) 0))\n"
+                   "div0_bounds" "i64-vec-ref index" nil))
+             ;; Must-kill 6: non-decreasing decreases measure (termination)
+             (st (mvg-must-kill st root tdir "mk_term_nondec"
+                   "(def f ((n i64)) -> i64 (requires (and (>= n 0) (<= n 100))) (decreases n) (ensures (>= result 0)) (if (<= n 0) 0 (f n)))\n(def main () -> i64 (f 5))\n"
+                   "termination" "decreases" nil))
+             ;; Must-kill 7: !io purity escape (purity)
+             (st (mvg-must-kill st root tdir "mk_purity_io"
+                   "(def f ((x i64)) -> i64 !io (requires (and (>= x 0) (<= x 100))) (ensures (>= result 0)) (print x) x)\n(def main () -> i64 !io (f 5))\n"
+                   "purity" "Capability" nil))
+             ;; Must-kill 8: Bounded CLI --verify-native --opt --opt-bin <wrapper> equivalence mutant!
+             ;; Both source (+ x 1) and opt (+ x 2) pass standalone --verify-native, failing strictly at native_equiv / equiv_mismatch!
+             (eq-src "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (>= result 0)) (+ x 1))\n(def main () -> i64 (f 5))\n")
+             (eq-opt-src "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (>= result 0)) (+ x 2))\n(def main () -> i64 (f 5))\n")
+             (eq-wrap (cat tdir "/wrap_opt_equiv.sh"))
+             (_ww (write-file eq-wrap
+                    (cat "#!/bin/sh\n"
+                         "\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                         "out=\"\"; prev=\"\"\n"
+                         "for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                         "if [ -n \"$out\" ]; then sed -i 's/(+ x 1)/(+ x 2)/g' \"$out\"; fi\n")))
+             (_chw (sys-exec (list "/usr/bin/chmod" "0755" eq-wrap) ""))
+             ;; Pre-check BOTH standalone source and mutated opt pass --verify-native independently!
+             (st (mvg-must-accept st root tdir "pt_equiv_orig_standalone" eq-src nil "\"verdict\":\"PASS\""))
+             (st (mvg-must-accept st root tdir "pt_equiv_opt_standalone" eq-opt-src nil "\"verdict\":\"PASS\""))
+             (st (mvg-must-kill st root tdir "mk_opt_equiv_mismatch" eq-src
+                   "equiv_mismatch" "could not prove opt equivalence in f" (list "--opt" "--opt-bin" eq-wrap)))
+             ;; Positive twin 3: weakened ensures
+             (st (mvg-must-accept st root tdir "pt_weak_ens"
+                   "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (>= result -10)) (+ x 1))\n(def main () -> i64 (f 5))\n"
+                   nil "\"verdict\":\"PASS\""))
+             ;; Positive twin 4: strengthened requires + valid equivalence-preserving --opt rewrite
+             (st (mvg-must-accept st root tdir "pt_strong_req_opt"
+                   "(def f ((x i64)) -> i64 (requires (and (>= x 10) (<= x 50))) (ensures (= result x)) (+ x 0))\n(def main () -> i64 (f 20))\n"
+                   (list "--opt") "\"opt_certified\":true"))
+             ;; Positive twin 5: 0-contract native positive (scope: no_declared_obligations)
+             (st (mvg-must-accept st root tdir "pt_zero_contracts"
+                   "(def f ((x i64)) -> i64 x)\n(def main () -> i64 (f 5))\n"
+                   nil "\"scope\":\"no_declared_obligations\""))
+             (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+        (print (cat "MUTATE_VERIFY_GATE: must_kill=" (str (at st 2)) "/" (str (at st 0))
+                    " (exec=" (str (at st 1)) ") positive_twins=" (str (at st 5)) "/" (str (at st 3))
+                    " (exec=" (str (at st 4)) ") fail=" (str (at st 6))))
+        (if (and (fx= (at st 6) 0) (fx> (at st 0) 0) (fx= (at st 1) (at st 0)) (fx= (at st 2) (at st 0))
+                 (fx> (at st 3) 0) (fx= (at st 4) (at st 3)) (fx= (at st 5) (at st 3)))
+          0 1)))))

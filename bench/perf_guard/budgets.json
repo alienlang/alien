@@ -225,6 +225,14 @@
       "to": 30250000,
       "reason": "Yariv 2026-12-21 01:42Z compiler self-size re-baseline: measured 30,240,971 B (+2.51% vs 29,500,000 B) after general-purpose compiler/SIMD/vectorization passes; zero copy-pasta (Phase 0 PASS, all src/*.aln <= 3,000 LOC), zero compile/runtime regression; 30,250,000 B gives clean +2% tolerance_bp headroom to 30,855,000 B",
       "approver": "Yariv Sadan (2026-12-21 01:42Z)"
+    },
+    {
+      "metric": "size.tools.loc",
+      "old": 510260,
+      "new": 529979,
+      "to": 529979,
+      "reason": "H6 Pure-Alien trust oracle, verdict sidecars, cache soundness oracle, and Lean 4.36.0 --json NDJSON classifier (+10,960 .aln LOC in tools/ over origin/main cdc0e47bc6, 0 non-.aln LOC, 0 src/lib/emitted-binary diff; origin/main base itself sits at 519,019 over the 510,260 budget; anchored exactly at measured 529,979)",
+      "approver": "rattle-trust-h6 (pending maintainer review)"
     }
   ],
   "goals": {
@@ -643,7 +651,7 @@
     "size.symbolic_lisp_o2_x64.text": 236022,
     "size.tests.loc": 1618374,
     "size.tests_non_aln.loc": 98324,
-    "size.tools.loc": 510260,
+    "size.tools.loc": 529979,
     "size.tools_non_aln.loc": 18780
   },
   "profiles": [

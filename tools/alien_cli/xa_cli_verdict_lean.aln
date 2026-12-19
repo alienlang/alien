@@ -1,0 +1,826 @@
+;;; xa_cli_verdict_lean.aln -- Closed-world Lean 4.36.0 `--json` (`SerialMessage` NDJSON)
+;;; parser, schema validator, and semantic vs infrastructure failure classifier.
+;;;
+;;; Every line emitted by `lean -DwarningAsError=true --json` is validated as a
+;;; strict 9-key RFC 8259 `SerialMessage` JSON object anchored to the audited `.lean`
+;;; file, rejecting truncated output, missing trailing LF, non-JSON lines, invalid
+;;; UTF-8/escapes, duplicate/extra/missing keys, silent messages, warnings, and all
+;;; runtime/resource/I/O/import/kernel-infra failures fail-closed as `lean_infra:`.
+
+;; ============================================================================
+;; Section 1: Strict RFC 8259 + RFC 3629 UTF-8 JSON Primitives for SerialMessage
+;; ============================================================================
+
+;; Skip horizontal JSON whitespace (` ` or `\t`) inside a single NDJSON line.
+(def- xac-v-lean-jws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((c (at s i))) (or (fx= c 32) (fx= c 9))))
+    (xac-v-lean-jws s (fx+ i 1) n)
+    i))
+
+;; Find the next LF (`\n`, byte 10) at or after `i` in `s` (NEVER stopping on bare CR `\r`).
+(def- xac-v-lean-find-lf ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (at s i) 10) i)
+    (t (xac-v-lean-find-lf s (fx+ i 1) n))))
+
+;; Return the byte length (`2`, `3`, or `4`) of a valid non-ASCII RFC 3629 UTF-8
+;; sequence at `i` in `s`, or `-1` on invalid, overlong, surrogate, or truncated bytes.
+(def- xac-v-lean-utf8-step ((s str) (i i64) (n i64)) -> i64
+  (let ((b0 (at s i)))
+    (cond
+      ((and (fx>= b0 194) (fx<= b0 223))
+       (if (and (fx< (fx+ i 1) n)
+                (let ((b1 (at s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 191))))
+         2 -1))
+      ((and (fx>= b0 224) (fx<= b0 239))
+       (if (fx< (fx+ i 2) n)
+         (let ((b1 (at s (fx+ i 1))) (b2 (at s (fx+ i 2))))
+           (if (and (fx>= b1 128) (fx<= b1 191) (fx>= b2 128) (fx<= b2 191)
+                    (not (and (fx= b0 224) (fx< b1 160)))
+                    (not (and (fx= b0 237) (fx>= b1 160))))
+             3 -1))
+         -1))
+      ((and (fx>= b0 240) (fx<= b0 244))
+       (if (fx< (fx+ i 3) n)
+         (let ((b1 (at s (fx+ i 1))) (b2 (at s (fx+ i 2))) (b3 (at s (fx+ i 3))))
+           (if (and (fx>= b1 128) (fx<= b1 191) (fx>= b2 128) (fx<= b2 191)
+                    (fx>= b3 128) (fx<= b3 191)
+                    (not (and (fx= b0 240) (fx< b1 144)))
+                    (not (and (fx= b0 244) (fx>= b1 144))))
+             4 -1))
+         -1))
+      (t -1))))
+
+;; Parse one ASCII hexadecimal digit to `0..15`, or `-1` if invalid.
+(def- xac-v-lean-hex1 ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t -1)))
+
+;; Parse exactly 4 hex digits at `i` into `0..65535`, or `-1` on invalid/short input.
+(def- xac-v-lean-hex4 ((s str) (i i64) (n i64)) -> i64
+  (if (fx> (fx+ i 4) n)
+    -1
+    (let ((d0 (xac-v-lean-hex1 (at s i)))
+          (d1 (xac-v-lean-hex1 (at s (fx+ i 1))))
+          (d2 (xac-v-lean-hex1 (at s (fx+ i 2))))
+          (d3 (xac-v-lean-hex1 (at s (fx+ i 3)))))
+      (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
+        -1
+        (fx+ (fx* d0 4096) (fx+ (fx* d1 256) (fx+ (fx* d2 16) d3)))))))
+
+;; Encode a valid non-NUL Unicode scalar value (`1..0x10FFFF`, non-surrogate) as UTF-8.
+(def- xac-v-lean-cp-utf8 ((cp i64)) -> str
+  (cond
+    ((fx<= cp 127) (bytes-byte cp))
+    ((fx<= cp 2047)
+     (cat (bytes-byte (fx+ 192 (fx/ cp 64)))
+          (bytes-byte (fx+ 128 (fxand cp 63)))))
+    ((fx<= cp 65535)
+     (cat (bytes-byte (fx+ 224 (fx/ cp 4096)))
+          (bytes-byte (fx+ 128 (fxand (fx/ cp 64) 63)))
+          (bytes-byte (fx+ 128 (fxand cp 63)))))
+    (t
+     (cat (bytes-byte (fx+ 240 (fx/ cp 262144)))
+          (bytes-byte (fx+ 128 (fxand (fx/ cp 4096) 63)))
+          (bytes-byte (fx+ 128 (fxand (fx/ cp 64) 63)))
+          (bytes-byte (fx+ 128 (fxand cp 63)))))))
+
+;; Decode a `\uXXXX` escape (with mandatory surrogate-pair completion and NUL rejection).
+;; Returns `(cons t (cons utf8-str next-i))` or `(cons nil err)`.
+(def- xac-v-lean-jstr-u ((s str) (i i64) (n i64)) -> (pair bool any)
+  (let ((u1 (xac-v-lean-hex4 s i n)))
+    (cond
+      ((fx< u1 0) (cons nil "invalid \\uXXXX escape in Lean JSON string"))
+      ((fx= u1 0) (cons nil "NUL \\u0000 escape in Lean JSON string"))
+      ((and (fx>= u1 56320) (fx<= u1 57343))
+       (cons nil "lone low UTF-16 surrogate in Lean JSON string"))
+      ((and (fx>= u1 55296) (fx<= u1 56319))
+       (if (and (fx<= (fx+ i 10) n) (fx= (at s (fx+ i 4)) 92) (fx= (at s (fx+ i 5)) 117))
+         (let ((u2 (xac-v-lean-hex4 s (fx+ i 6) n)))
+           (if (and (fx>= u2 56320) (fx<= u2 57343))
+             (let ((cp (fx+ 65536 (fx+ (fx* (fx- u1 55296) 1024) (fx- u2 56320)))))
+               (cons t (cons (xac-v-lean-cp-utf8 cp) (fx+ i 10))))
+             (cons nil "invalid low UTF-16 surrogate in Lean JSON string")))
+         (cons nil "lone high UTF-16 surrogate in Lean JSON string")))
+      (t (cons t (cons (xac-v-lean-cp-utf8 u1) (fx+ i 4)))))))
+
+;; Decode an RFC 8259 JSON string starting at `i` (immediately after opening `"`).
+;; Rejects unescaped control bytes `< 0x20`, invalid UTF-8, NUL escapes, and lone surrogates.
+(def- xac-v-lean-jstr-go ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (pair bool any)
+  (if (fx>= i n)
+    (cons nil "unterminated Lean JSON string")
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 34)
+         (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+           (cons t (cons (bytes-concat (reverse acc1)) (fx+ i 1)))))
+        ((fx= c 92)
+         (if (fx>= (fx+ i 1) n)
+           (cons nil "dangling escape in Lean JSON string")
+           (let ((e (at s (fx+ i 1)))
+                 (acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+             (cond
+               ((fx= e 34) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons "\"" acc1)))
+               ((fx= e 92) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons "\\" acc1)))
+               ((fx= e 47) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons "/" acc1)))
+               ((fx= e 98) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons (bytes-byte 8) acc1)))
+               ((fx= e 102) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons (bytes-byte 12) acc1)))
+               ((fx= e 110) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons "\n" acc1)))
+               ((fx= e 114) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons (bytes-byte 13) acc1)))
+               ((fx= e 116) (xac-v-lean-jstr-go s (fx+ i 2) n (fx+ i 2) (cons "\t" acc1)))
+               ((fx= e 117)
+                (let ((ur (xac-v-lean-jstr-u s (fx+ i 2) n)))
+                  (if (null (car ur))
+                    ur
+                    (let ((nxt (cdr (cdr ur))))
+                      (xac-v-lean-jstr-go s nxt n nxt (cons (car (cdr ur)) acc1))))))
+               (t (cons nil "invalid escape sequence in Lean JSON string"))))))
+        ((fx< c 32) (cons nil "unescaped control byte in Lean JSON string"))
+        ((fx>= c 128)
+         (let ((st (xac-v-lean-utf8-step s i n)))
+           (if (fx< st 0)
+             (cons nil "invalid UTF-8 sequence in Lean JSON string")
+             (xac-v-lean-jstr-go s (fx+ i st) n seg acc))))
+        (t (xac-v-lean-jstr-go s (fx+ i 1) n seg acc))))))
+
+;; Parse a quoted JSON string starting at `i` (which must point at `"`).
+(def- xac-v-lean-jstr ((s str) (i i64) (n i64)) -> (pair bool any)
+  (if (or (fx>= i n) (not (fx= (at s i) 34)))
+    (cons nil "expected JSON string")
+    (xac-v-lean-jstr-go s (fx+ i 1) n (fx+ i 1) nil)))
+
+;; Accumulate decimal digits of a non-negative integer bounded by safe 53-bit range.
+(def- xac-v-lean-juint-digits ((s str) (i i64) (n i64) (acc i64)) -> (pair bool any)
+  (if (or (fx>= i n) (not (and (fx>= (at s i) 48) (fx<= (at s i) 57))))
+    (cons t (cons acc i))
+    (let ((acc1 (+ (* acc 10) (fx- (at s i) 48))))
+      (if (> acc1 9007199254740991)
+        (cons nil "Lean JSON integer exceeds safe range")
+        (xac-v-lean-juint-digits s (fx+ i 1) n acc1)))))
+
+;; Parse a strict JSON unsigned integer (`0` or `[1-9][0-9]*`, no leading zeros or sign).
+(def- xac-v-lean-juint ((s str) (i i64) (n i64)) -> (pair bool any)
+  (if (fx>= i n)
+    (cons nil "expected unsigned integer in Lean JSON")
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 48)
+         (if (and (fx< (fx+ i 1) n) (fx>= (at s (fx+ i 1)) 48) (fx<= (at s (fx+ i 1)) 57))
+           (cons nil "leading zero in Lean JSON integer")
+           (cons t (cons 0 (fx+ i 1)))))
+        ((and (fx>= c 49) (fx<= c 57))
+         (xac-v-lean-juint-digits s (fx+ i 1) n (fx- c 48)))
+        (t (cons nil "invalid unsigned integer in Lean JSON"))))))
+
+;; Parse a JSON boolean literal (`true` or `false`) at `i`.
+(def- xac-v-lean-jbool ((s str) (i i64) (n i64)) -> (pair bool any)
+  (cond
+    ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "true"))
+     (cons t (cons t (fx+ i 4))))
+    ((and (fx<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "false"))
+     (cons t (cons nil (fx+ i 5))))
+    (t (cons nil "expected JSON boolean"))))
+
+;; Parse the key/value entries of an exact 2-key Lean `Position` object (`line`, `column`).
+(def- xac-v-lean-jpos-loop ((s str) (i i64) (n i64) (seen (map str bool))
+                            (ln i64) (col i64)) -> (pair bool any)
+  (let* ((i0 (xac-v-lean-jws s i n))
+         (kr (xac-v-lean-jstr s i0 n)))
+    (if (null (car kr))
+      kr
+      (let* ((k (car (cdr kr)))
+             (j (xac-v-lean-jws s (cdr (cdr kr)) n)))
+        (cond
+          ((has seen k) (cons nil (cat "duplicate key in Lean Position JSON: " k)))
+          ((not (or (equal k "line") (equal k "column")))
+           (cons nil (cat "unexpected key in Lean Position JSON: " k)))
+          ((or (fx>= j n) (not (fx= (at s j) 58)))
+           (cons nil "expected ':' in Lean Position JSON"))
+          (t
+           (let ((vr (xac-v-lean-juint s (xac-v-lean-jws s (fx+ j 1) n) n)))
+             (if (null (car vr))
+               vr
+               (let* ((v (car (cdr vr)))
+                      (m (xac-v-lean-jws s (cdr (cdr vr)) n))
+                      (seen1 (put seen k t))
+                      (ln1 (if (equal k "line") v ln))
+                      (col1 (if (equal k "column") v col)))
+                 (cond
+                   ((fx>= m n) (cons nil "unterminated Lean Position JSON"))
+                   ((fx= (at s m) 125)
+                    (cond
+                      ((not (fx= (len seen1) 2))
+                       (cons nil "incomplete Lean Position JSON (missing line/column)"))
+                      ((fx< ln1 1)
+                       (cons nil "invalid Lean Position line < 1"))
+                      (t (cons t (cons (cons ln1 col1) (fx+ m 1))))))
+                   ((fx= (at s m) 44)
+                    (xac-v-lean-jpos-loop s (fx+ m 1) n seen1 ln1 col1))
+                   (t (cons nil "expected ',' or '}' in Lean Position JSON"))))))))))))
+
+;; Parse a Lean `Position` JSON object `{"column": <u64>, "line": <u64 >= 1>}`.
+(def- xac-v-lean-jpos ((s str) (i i64) (n i64)) -> (pair bool any)
+  (if (or (fx>= i n) (not (fx= (at s i) 123)))
+    (cons nil "expected Lean Position JSON object")
+    (xac-v-lean-jpos-loop s (fx+ i 1) n (map) -1 -1)))
+
+;; Parse the value for one named key of a Lean `SerialMessage` JSON object.
+;; State `st` is `#(fileName pos endPos severity kind caption data isSilent keepFullRange)`.
+(def- xac-v-lean-jmsg-field ((k str) (s str) (i i64) (n i64) (st vec)) -> (pair bool any)
+  (cond
+    ((equal k "fileName")
+     (let ((r (xac-v-lean-jstr s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (car (cdr r)) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8))
+                       (cdr (cdr r)))))))
+    ((equal k "pos")
+     (let ((r (xac-v-lean-jpos s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (at st 0) (car (cdr r)) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8))
+                       (cdr (cdr r)))))))
+    ((equal k "endPos")
+     (if (and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "null"))
+       (cons t (cons (vec (at st 0) (at st 1) nil (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8))
+                     (fx+ i 4)))
+       (let ((r (xac-v-lean-jpos s i n)))
+         (if (null (car r)) r
+           (cons t (cons (vec (at st 0) (at st 1) (car (cdr r)) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8))
+                         (cdr (cdr r))))))))
+    ((equal k "severity")
+     (let ((r (xac-v-lean-jstr s i n)))
+       (if (null (car r)) r
+         (let ((sv (car (cdr r))))
+           (if (or (equal sv "error") (equal sv "warning") (equal sv "information"))
+             (cons t (cons (vec (at st 0) (at st 1) (at st 2) sv (at st 4) (at st 5) (at st 6) (at st 7) (at st 8))
+                           (cdr (cdr r))))
+             (cons nil (cat "invalid severity in Lean SerialMessage JSON: " sv)))))))
+    ((equal k "kind")
+     (let ((r (xac-v-lean-jstr s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (at st 0) (at st 1) (at st 2) (at st 3) (car (cdr r)) (at st 5) (at st 6) (at st 7) (at st 8))
+                       (cdr (cdr r)))))))
+    ((equal k "caption")
+     (let ((r (xac-v-lean-jstr s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (car (cdr r)) (at st 6) (at st 7) (at st 8))
+                       (cdr (cdr r)))))))
+    ((equal k "data")
+     (let ((r (xac-v-lean-jstr s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (car (cdr r)) (at st 7) (at st 8))
+                       (cdr (cdr r)))))))
+    ((equal k "isSilent")
+     (let ((r (xac-v-lean-jbool s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (car (cdr r)) (at st 8))
+                       (cdr (cdr r)))))))
+    ((equal k "keepFullRange")
+     (let ((r (xac-v-lean-jbool s i n)))
+       (if (null (car r)) r
+         (cons t (cons (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (car (cdr r)))
+                       (cdr (cdr r)))))))
+    (t (cons nil (cat "unexpected field in Lean SerialMessage JSON: " k)))))
+
+;; Parse all 9 fields of a Lean `SerialMessage` JSON object, rejecting duplicates and extras.
+(def- xac-v-lean-jmsg-loop ((s str) (i i64) (n i64) (seen (map str bool)) (st vec)) -> (pair bool any)
+  (let* ((i0 (xac-v-lean-jws s i n))
+         (kr (xac-v-lean-jstr s i0 n)))
+    (if (null (car kr))
+      kr
+      (let* ((k (car (cdr kr)))
+             (j (xac-v-lean-jws s (cdr (cdr kr)) n)))
+        (cond
+          ((has seen k) (cons nil (cat "duplicate key in Lean SerialMessage JSON: " k)))
+          ((or (fx>= j n) (not (fx= (at s j) 58)))
+           (cons nil "expected ':' in Lean SerialMessage JSON"))
+          (t
+           (let ((fr (xac-v-lean-jmsg-field k s (xac-v-lean-jws s (fx+ j 1) n) n st)))
+             (if (null (car fr))
+               fr
+               (let* ((st1 (car (cdr fr)))
+                      (m (xac-v-lean-jws s (cdr (cdr fr)) n))
+                      (seen1 (put seen k t)))
+                 (cond
+                   ((fx>= m n) (cons nil "unterminated Lean SerialMessage JSON"))
+                   ((fx= (at s m) 125)
+                    (cond
+                      ((not (fx= (fx+ m 1) n))
+                       (cons nil "trailing bytes after Lean SerialMessage JSON"))
+                      ((not (fx= (len seen1) 9))
+                       (cons nil "incomplete Lean SerialMessage JSON (expected 9 keys)"))
+                      (t (cons t st1))))
+                   ((fx= (at s m) 44)
+                    (xac-v-lean-jmsg-loop s (fx+ m 1) n seen1 st1))
+                   (t (cons nil "expected ',' or '}' in Lean SerialMessage JSON"))))))))))))
+
+;; Parse and schema-validate one NDJSON line as a Lean 4.36.0 `SerialMessage` for `lean-file`.
+(def- xac-v-lean-parse-jmsg ((line str) (lean-file str)) -> (pair bool any)
+  (let ((n (len line)))
+    (if (or (fx< n 2) (not (fx= (at line 0) 123)) (not (fx= (at line (fx- n 1)) 125)))
+      (cons nil (cat "non-JSON line in Lean stdout: " line))
+      (let ((r (xac-v-lean-jmsg-loop line 1 n (map) (vec "" nil nil "" "" "" "" nil nil))))
+        (if (null (car r))
+          r
+          (let* ((st (cdr r))
+                 (fn (at st 0))
+                 (pos (at st 1))
+                 (epos (at st 2))
+                 (kind (at st 4))
+                 (cap (at st 5))
+                 (silent (at st 7)))
+            (cond
+              ((not (equal fn lean-file))
+               (cons nil (cat "Lean SerialMessage fileName mismatch: " fn)))
+              (silent
+               (cons nil "unexpected isSilent=true Lean SerialMessage"))
+              ((not (equal cap ""))
+               (cons nil (cat "unexpected non-empty caption in Lean SerialMessage: " cap)))
+              ((fx= (len kind) 0)
+               (cons nil "empty kind in Lean SerialMessage"))
+              ((and (pairp epos)
+                    (or (< (car epos) (car pos))
+                        (and (= (car epos) (car pos)) (< (cdr epos) (cdr pos)))))
+               (cons nil "invalid Lean SerialMessage endPos < pos"))
+              (t (cons t st)))))))))
+
+;; ============================================================================
+;; Section 2: Closed-World Semantic vs Infrastructure Classification
+;; ============================================================================
+
+;; True when `s` is a valid non-empty dot-separated ASCII Lean identifier path (`[A-Za-z0-9_.]` with no empty segments).
+(def- xac-v-lean-ident-path-loop ((s str) (i i64) (n i64) (seg-len i64)) -> bool
+  (if (fx>= i n)
+    (fx> seg-len 0)
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 46) (and (fx> seg-len 0) (xac-v-lean-ident-path-loop s (fx+ i 1) n 0)))
+        ((or (and (fx>= c 65) (fx<= c 90))
+             (and (fx>= c 97) (fx<= c 122))
+             (and (fx>= c 48) (fx<= c 57))
+             (fx= c 95))
+         (xac-v-lean-ident-path-loop s (fx+ i 1) n (fx+ seg-len 1)))
+        (t nil)))))
+
+;; True when `s` is a valid non-empty dot-separated ASCII Lean identifier path.
+(def- xac-v-lean-ident-path-p ((s str)) -> bool
+  (and (fx> (len s) 0) (xac-v-lean-ident-path-loop s 0 (len s) 0)))
+
+;; Validate comma-separated Lean axiom names inside `[ ... ]` (allowing line wraps,
+;; forbidding empty list, trailing comma, empty dot segments, and non-identifier tokens).
+(def- xac-v-lean-ax-list-loop ((s str) (i i64) (n i64) (seg-len i64) (in-tok bool)
+                               (cnt i64) (need-tok bool)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 93)
+         (and (fx= (fx+ i 1) n) (not need-tok)
+              (if in-tok (fx> seg-len 0) (fx> cnt 0))))
+        ((or (fx= c 32) (fx= c 9) (fx= c 10))
+         (if in-tok
+           (and (fx> seg-len 0) (xac-v-lean-ax-list-loop s (fx+ i 1) n 0 nil (fx+ cnt 1) nil))
+           (xac-v-lean-ax-list-loop s (fx+ i 1) n 0 nil cnt need-tok)))
+        ((fx= c 44)
+         (and (not need-tok)
+              (if in-tok (fx> seg-len 0) (fx> cnt 0))
+              (xac-v-lean-ax-list-loop s (fx+ i 1) n 0 nil (if in-tok (fx+ cnt 1) cnt) t)))
+        ((fx= c 46)
+         (and in-tok (fx> seg-len 0)
+              (xac-v-lean-ax-list-loop s (fx+ i 1) n 0 t cnt nil)))
+        ((or (and (fx>= c 65) (fx<= c 90))
+             (and (fx>= c 97) (fx<= c 122))
+             (and (fx>= c 48) (fx<= c 57))
+             (fx= c 95))
+         (if (and (not in-tok) (not need-tok) (fx> cnt 0))
+           nil
+           (xac-v-lean-ax-list-loop s (fx+ i 1) n (fx+ seg-len 1) t cnt nil)))
+        (t nil)))))
+
+;; True when `data` of a `severity: "information"` message is a strict `#print axioms` report.
+(def- xac-v-lean-axiom-info-p ((data str)) -> bool
+  (let ((n (len data)))
+    (if (or (fx< n 5) (not (fx= (at data 0) 39)))
+      nil
+      (let ((q (xac-str-find-from data "'" 1)))
+        (if (or (fx<= q 1) (not (xac-v-lean-ident-path-p (sub data 1 q))))
+          nil
+          (let ((rest (sub data (fx+ q 1) n)))
+            (cond
+              ((equal rest " does not depend on any axioms") t)
+              ((xac-str-starts-with-p rest " depends on axioms: [")
+               (xac-v-lean-ax-list-loop rest 21 (len rest) 0 nil 0 t))
+              (t nil))))))))
+
+;; Advance `i` past all leading `"nested."` tactic-tag prefixes in `O(N)` with zero intermediate slices.
+(def- xac-v-lean-strip-nested-at ((k str) (i i64) (n i64)) -> i64
+  (if (and (fx<= (fx+ i 7) n) (string-eq-at k i "nested."))
+    (xac-v-lean-strip-nested-at k (fx+ i 7) n)
+    i))
+
+;; Strip any leading `"nested."` tactic-tag prefixes (`Lean/Message.lean:561`) in `O(N)` with at most one slice.
+(def- xac-v-lean-strip-nested ((k str)) -> str
+  (let* ((n (len k))
+         (i (xac-v-lean-strip-nested-at k 0 n)))
+    (if (fx= i 0) k (sub k i n))))
+
+;; True when stripped `kind` is an explicit Lean runtime/resource/trace infrastructure tag.
+(def- xac-v-lean-infra-kind-p ((k str)) -> bool
+  (or (equal k "runtime.maxHeartbeats")
+      (equal k "runtime.maxRecDepth")
+      (xac-str-starts-with-p k "runtime.")
+      (equal k "trace")
+      (xac-str-starts-with-p k "trace.")))
+
+;; True when `head` (line 1 of `data`) matches a Lean/OS/libc/kernel infrastructure, resource,
+;; I/O, import, olean, timeout, recursion-depth, maxErrors, panic, or runtime error template.
+;; Uses anchored prefixes and multi-word OS/C++ phrases so user identifiers like `panicCounter` never collide.
+(def- xac-v-lean-infra-head-p ((head str)) -> bool
+  (or (xac-str-starts-with-p head "(deterministic) timeout")
+      (xac-str-starts-with-p head "maximum recursion depth")
+      (xac-str-starts-with-p head "maximum number of errors")
+      (xac-str-starts-with-p head "(kernel) deterministic timeout")
+      (xac-str-starts-with-p head "(kernel) excessive memory")
+      (xac-str-starts-with-p head "(kernel) deep recursion")
+      (xac-str-starts-with-p head "(kernel) interrupted")
+      (xac-str-starts-with-p head "`simp` failed: maximum number of steps exceeded")
+      (xac-str-starts-with-p head "`dsimp` failed: maximum number of steps exceeded")
+      (xac-str-starts-with-p head "tactic exceeded heartbeat limit")
+      (xac-str-starts-with-p head "Backtrack exceeded the recursion limit")
+      (xac-str-starts-with-p head "unknown module prefix")
+      (xac-str-starts-with-p head "object file '")
+      (xac-str-starts-with-p head "object file \"")
+      (xac-str-starts-with-p head "failed to load header from")
+      (xac-str-starts-with-p head "failed to read file")
+      (xac-str-starts-with-p head "failed to write file")
+      (xac-str-starts-with-p head "failed to open file")
+      (xac-str-starts-with-p head "failed to create thread")
+      (xac-str-starts-with-p head "failed to create process")
+      (xac-str-starts-with-p head "failed to create directory")
+      (xac-str-starts-with-p head "failed to allocate")
+      (xac-str-starts-with-p head "failed to spawn")
+      (xac-str-starts-with-p head "file not found")
+      (xac-str-starts-with-p head "bad import")
+      (xac-str-starts-with-p head "invalid olean")
+      (xac-str-starts-with-p head "incompatible header")
+      (xac-str-starts-with-p head "interrupted")
+      (xac-str-starts-with-p head "Interrupted")
+      (xac-str-starts-with-p head "PANIC")
+      (xac-str-starts-with-p head "INTERNAL PANIC")
+      (xac-str-starts-with-p head "Panic:")
+      (xac-str-starts-with-p head "panic:")
+      (xac-str-starts-with-p head "Fatal error")
+      (xac-str-starts-with-p head "fatal error")
+      (xac-str-starts-with-p head "Killed")
+      (xac-str-starts-with-p head "Aborted")
+      (xac-str-starts-with-p head "Bus error")
+      (xac-str-starts-with-p head "Segmentation fault")
+      (xac-str-starts-with-p head "internal error")
+      (xac-str-starts-with-p head "unreachable")
+      (xac-str-starts-with-p head "pthread_create")
+      (xac-str-contains-p head "PANIC at ")
+      (xac-str-contains-p head "INTERNAL PANIC")
+      (xac-str-contains-p head "out of memory")
+      (xac-str-contains-p head "Out of memory")
+      (xac-str-contains-p head "std::bad_alloc")
+      (xac-str-contains-p head "std::runtime_error")
+      (xac-str-contains-p head "std::system_error")
+      (xac-str-contains-p head "terminate called")
+      (xac-str-contains-p head "libc++abi")
+      (xac-str-contains-p head "stack overflow")
+      (xac-str-contains-p head "failed to create thread")
+      (xac-str-contains-p head "pthread_create:")
+      (xac-str-contains-p head "pthread_create failed")
+      (xac-str-contains-p head "error while loading shared libraries")
+      (xac-str-contains-p head "maximum recursion depth")
+      (xac-str-contains-p head "deterministic timeout")
+      (xac-str-contains-p head "excessive memory")
+      (xac-str-contains-p head "maximum number of errors")
+      (xac-str-contains-p head "No space left on device")
+      (xac-str-contains-p head "Input/output error")
+      (xac-str-contains-p head "Remote I/O error")
+      (xac-str-contains-p head "RFS specific error")
+      (xac-str-contains-p head "Too many open files")
+      (xac-str-contains-p head "Disk quota exceeded")
+      (xac-str-contains-p head "Read-only file system")
+      (xac-str-contains-p head "Broken pipe")
+      (xac-str-contains-p head "Stale file handle")
+      (xac-str-contains-p head "Bad file descriptor")
+      (xac-str-contains-p head "Resource temporarily unavailable")
+      (xac-str-contains-p head "Device or resource busy")
+      (xac-str-contains-p head "Interrupted system call")
+      (xac-str-contains-p head "Connection timed out")
+      (xac-str-contains-p head "Connection reset by peer")
+      (xac-str-contains-p head "File too large")
+      (xac-str-contains-p head "Not enough space")
+      (xac-str-contains-p head "write failed")
+      (xac-str-contains-p head "read failed")
+      (xac-str-contains-p head "open failed")
+      (xac-str-contains-p head "(errno")
+      (xac-str-contains-p head "errno ")
+      (xac-str-contains-p head "errno=")
+      (xac-str-contains-p head "timer expired")
+      (xac-str-contains-p head "Timer expired")
+      (xac-str-contains-p head "timed out")
+      (xac-str-contains-p head "Timed out")
+      (xac-str-contains-p head "internal error")
+      (xac-str-contains-p head "segmentation fault")
+      (xac-str-contains-p head "Segmentation fault")
+      (xac-str-contains-p head "Bus error")
+      (xac-str-contains-p head "Cannot allocate")
+      (xac-str-contains-p head "Permission denied")
+      (xac-str-contains-p head "No such file")))
+
+;; True when trimmed line `ln` begins with an anchored Lean 4.36.0 runtime-limit, solver-threshold,
+;; kernel-resource, panic, or (for non-`[issue]` lines) exact OS/loader I/O infrastructure prefix.
+;; `[issue] `-tagged `grind` lines are checked strictly against runtime/solver-threshold/panic rules so
+;; ordinary `grind` issues such as `[issue] failed to create E-match local theorem for` stay semantic.
+(def- xac-v-lean-body-infra-line-p ((ln str)) -> bool
+  (let* ((is-issue (xac-str-starts-with-p ln "[issue] "))
+         (body (if is-issue (sub ln 8 (len ln)) ln)))
+    (or (xac-str-starts-with-p body "(deterministic) timeout")
+        (xac-str-starts-with-p body "maximum recursion depth")
+        (xac-str-starts-with-p body "maximum number of errors")
+        (xac-str-starts-with-p body "(kernel) deterministic timeout")
+        (xac-str-starts-with-p body "(kernel) deep recursion")
+        (xac-str-starts-with-p body "(kernel) excessive memory")
+        (xac-str-starts-with-p body "(kernel) interrupted")
+        (xac-str-starts-with-p body "`simp` failed: maximum number of steps exceeded")
+        (xac-str-starts-with-p body "`dsimp` failed: maximum number of steps exceeded")
+        (xac-str-starts-with-p body "tactic exceeded heartbeat limit")
+        (xac-str-starts-with-p body "Backtrack exceeded the recursion limit")
+        (and (xac-str-starts-with-p body "ring polynomial degree ")
+             (xac-str-contains-p body " exceeds threshold"))
+        (and (xac-str-starts-with-p body "polynomial with ")
+             (xac-str-contains-p body " exceeds threshold"))
+        (and (xac-str-starts-with-p body "polynomial of degree ")
+             (xac-str-contains-p body " exceeds threshold"))
+        (and (xac-str-starts-with-p body "exponent ")
+             (xac-str-contains-p body " exceeds threshold"))
+        (xac-str-starts-with-p body "skipping `mbtc`, maximum number of splits has been reached")
+        (xac-str-starts-with-p body "INTERNAL PANIC")
+        (xac-str-starts-with-p body "PANIC at ")
+        (and (not is-issue)
+             (or (xac-str-starts-with-p body "[limits] Thresholds reached")
+                 (xac-str-starts-with-p body "[limit] ")
+                 (xac-str-starts-with-p body "unknown module prefix")
+                 (xac-str-starts-with-p body "object file '")
+                 (xac-str-starts-with-p body "object file \"")
+                 (xac-str-starts-with-p body "failed to load header from")
+                 (xac-str-starts-with-p body "failed to read file")
+                 (xac-str-starts-with-p body "failed to write file")
+                 (xac-str-starts-with-p body "failed to open file")
+                 (xac-str-starts-with-p body "failed to create thread")
+                 (xac-str-starts-with-p body "failed to create process")
+                 (xac-str-starts-with-p body "failed to create directory")
+                 (xac-str-starts-with-p body "failed to allocate")
+                 (xac-str-starts-with-p body "failed to spawn")
+                 (xac-str-starts-with-p body "file not found")
+                 (xac-str-starts-with-p body "bad import")
+                 (xac-str-starts-with-p body "invalid olean")
+                 (xac-str-starts-with-p body "incompatible header"))))))
+
+;; Scan every LF-delimited line of `data` for anchored runtime-limit / solver-threshold / infra lines.
+;; Returns the first matching trimmed line, or `nil` when all lines are clean.
+(def- xac-v-lean-find-body-infra ((data str) (i i64) (n i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let* ((nl (xac-v-lean-find-lf data i n))
+           (ln (xac-trim (sub data i nl)))
+           (nxt (if (fx< nl n) (fx+ nl 1) n)))
+      (if (xac-v-lean-body-infra-line-p ln)
+        ln
+        (xac-v-lean-find-body-infra data nxt n)))))
+
+;; True when `data` contains an LF-delimited line whose trimmed text equals `want`.
+(def- xac-v-lean-has-trimmed-line-p ((data str) (i i64) (n i64) (want str)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((nl (xac-v-lean-find-lf data i n))
+           (ln (xac-trim (sub data i nl)))
+           (nxt (if (fx< nl n) (fx+ nl 1) n)))
+      (if (equal ln want)
+        t
+        (xac-v-lean-has-trimmed-line-p data nxt n want)))))
+
+;; Exact closed-world allowlist of Lean 4.36.0 registered non-bounded-search `lean.*._namedError` kinds.
+;; `lean.synthInstanceFailed._namedError` is intentionally excluded (indeterminate under `synthInstance.maxSize`).
+(def- xac-v-lean-named-err-kind-p ((k str)) -> bool
+  (or (equal k "lean.ctorResultingTypeMismatch._namedError")
+      (equal k "lean.dependsOnNoncomputable._namedError")
+      (equal k "lean.inductionWithNoAlts._namedError")
+      (equal k "lean.inductiveParamMismatch._namedError")
+      (equal k "lean.inductiveParamMissing._namedError")
+      (equal k "lean.inferBinderTypeFailed._namedError")
+      (equal k "lean.inferDefTypeFailed._namedError")
+      (equal k "lean.invalidDottedIdent._namedError")
+      (equal k "lean.invalidField._namedError")
+      (equal k "lean.projNonPropFromProp._namedError")
+      (equal k "lean.propRecLargeElim._namedError")
+      (equal k "lean.redundantMatchAlt._namedError")
+      (equal k "lean.unknownIdentifier._namedError")))
+
+;; Exact closed-world allowlist of Lean 4.36.0 `[anonymous]` semantic error headlines
+;; (checked on line 1 of `SerialMessage.data` only; zero expression-grammar scraping).
+(def- xac-v-lean-sem-anon-head-p ((head str)) -> bool
+  (or (equal head "unsolved goals")
+      (equal head "Type mismatch") (equal head "type mismatch")
+      (equal head "Application type mismatch: The argument")
+      (equal head "Application type mismatch: The last")
+      (equal head "Application type mismatch")
+      (equal head "Function expected at") (equal head "function expected at")
+      (equal head "omega could not prove the goal:") (xac-str-starts-with-p head "omega could not prove")
+      (xac-str-starts-with-p head "Tactic `") (xac-str-starts-with-p head "tactic '")
+      (xac-str-starts-with-p head "The rfl tactic failed")
+      (equal head "Missing cases:") (equal head "missing cases:")
+      (equal head "Expected type must not contain free variables")
+      (equal head "Expected type must not contain metavariables")
+      (xac-str-starts-with-p head "typeclass instance problem is stuck")
+      (xac-str-starts-with-p head "could not synthesize default value for parameter")
+      (xac-str-starts-with-p head "don't know how to synthesize")
+      (xac-str-starts-with-p head "Unknown identifier ") (xac-str-starts-with-p head "unknown identifier")
+      (xac-str-starts-with-p head "unknown constant") (xac-str-starts-with-p head "Unknown constant")
+      (xac-str-starts-with-p head "unknown tactic") (xac-str-starts-with-p head "Unknown tactic")
+      (xac-str-starts-with-p head "unknown field") (xac-str-starts-with-p head "unknown namespace")
+      (xac-str-starts-with-p head "unknown declaration") (xac-str-starts-with-p head "unknown free variable")
+      (xac-str-starts-with-p head "declaration uses 'sorry'")
+      (xac-str-starts-with-p head "declaration uses `sorry`")
+      (xac-str-starts-with-p head "declaration has metavariables")
+      (xac-str-starts-with-p head "declaration has free variables")
+      (xac-str-starts-with-p head "fail to show termination")
+      (xac-str-starts-with-p head "failed to prove")
+      (xac-str-starts-with-p head "could not prove") (xac-str-starts-with-p head "cannot prove")
+      (xac-str-starts-with-p head "structural recursion")
+      (xac-str-starts-with-p head "unexpected token") (equal head "unexpected end of input")
+      (xac-str-starts-with-p head "expected token") (xac-str-starts-with-p head "expected command")
+      (xac-str-starts-with-p head "expected '") (xac-str-starts-with-p head "expected `")
+      (xac-str-starts-with-p head "expected type") (xac-str-starts-with-p head "expected term")
+      (xac-str-starts-with-p head "expected binder") (xac-str-starts-with-p head "expected tactic")
+      (xac-str-starts-with-p head "expected structure") (xac-str-starts-with-p head "expected inductive")
+      (xac-str-starts-with-p head "expected function")
+      (xac-str-starts-with-p head "invalid field") (xac-str-starts-with-p head "invalid occurrence")
+      (xac-str-starts-with-p head "invalid pattern") (xac-str-starts-with-p head "invalid argument")
+      (xac-str-starts-with-p head "invalid projection") (xac-str-starts-with-p head "invalid constructor")
+      (xac-str-starts-with-p head "invalid dotted identifier") (xac-str-starts-with-p head "invalid alternative")
+      (xac-str-starts-with-p head "invalid match")
+      (equal head "(kernel) application type mismatch")
+      (equal head "(kernel) function expected")
+      (equal head "(kernel) type expected")
+      (equal head "(kernel) type mismatch at")
+      (equal head "(kernel) invalid projection")
+      (equal head "(kernel) declaration type mismatch")
+      (xac-str-starts-with-p head "(kernel) declaration type mismatch, '")
+      (xac-str-starts-with-p head "(kernel) unknown constant '")
+      (xac-str-starts-with-p head "(kernel) constant has already been declared '")
+      (xac-str-starts-with-p head "(kernel) declaration has metavariables '")
+      (xac-str-starts-with-p head "(kernel) declaration has free variables '")
+      (xac-str-starts-with-p head "(kernel) let-declaration type mismatch '")
+      (xac-str-starts-with-p head "(kernel) type of theorem '")
+      (xac-str-starts-with-p head "(kernel) type of theorem `")
+      (xac-str-starts-with-p head "type of theorem '")
+      (xac-str-starts-with-p head "type of theorem `")
+      (equal head "Not a definitional equality: the left-hand side")
+      (xac-str-starts-with-p head "redundant alternative")
+      (xac-str-starts-with-p head "non-exhaustive")
+      (xac-str-starts-with-p head "dependent elimination failed")
+      (xac-str-starts-with-p head "no goals to be solved") (xac-str-starts-with-p head "No goals to be solved")
+      (xac-str-starts-with-p head "linarith failed")
+      (xac-str-starts-with-p head "unused variable") (xac-str-starts-with-p head "unused tactic")
+      (xac-str-starts-with-p head "Variable name `")
+      (xac-str-starts-with-p head "this tactic is never executed")
+      (xac-str-starts-with-p head "`main` function must have type")
+      (xac-str-starts-with-p head "has already been declared")
+      (and (fx> (len head) 26) (fx= (at head 0) 96) (xac-str-ends-with-p head " has already been declared"))
+      (xac-str-starts-with-p head "redefinition of ")))
+
+;; Classify a schema-validated `severity: "error"` `SerialMessage` as semantic vs infra.
+;; Returns `(cons t head)` on verified semantic error, or `(cons nil reason)` on infra.
+(def- xac-v-lean-sem-error ((raw-kind str) (data str)) -> (pair bool str)
+  (let* ((k (xac-v-lean-strip-nested raw-kind))
+         (dn (len data))
+         (nl (xac-v-lean-find-lf data 0 dn))
+         (head (xac-trim (sub data 0 nl)))
+         (binf (xac-v-lean-find-body-infra data 0 dn)))
+    (cond
+      ((fx= (len head) 0) (cons nil "empty Lean error message data"))
+      ((xac-v-lean-infra-kind-p k) (cons nil (cat "Lean runtime/infra diagnostic kind: " raw-kind)))
+      ((xac-v-lean-infra-head-p head) (cons nil (cat "Lean infrastructure diagnostic: " head)))
+      ((stringp binf) (cons nil (cat "Lean runtime/resource limit diagnostic: " binf)))
+      ((equal k "Tactic.unsolvedGoals")
+       (if (or (equal head "unsolved goals") (xac-str-starts-with-p head "unsolved goals "))
+         (cons t head)
+         (cons nil (cat "unexpected headline for Tactic.unsolvedGoals: " head))))
+      ((equal k "hasSorry")
+       (if (xac-str-starts-with-p head "declaration uses ")
+         (cons t head)
+         (cons nil (cat "unexpected headline for hasSorry: " head))))
+      ((equal k "Elab.synthPlaceholder")
+       (if (xac-str-starts-with-p head "don't know how to synthesize")
+         (cons t head)
+         (cons nil (cat "unexpected headline for Elab.synthPlaceholder: " head))))
+      ((equal k "noncomputable")
+       (if (xac-str-contains-p head "noncomputable")
+         (cons t head)
+         (cons nil (cat "unexpected headline for noncomputable: " head))))
+      ((equal k "lean.synthInstanceFailed._namedError")
+       (cons nil (cat "Lean bounded typeclass-search failure (indeterminate under synthInstance.maxSize): " head)))
+      ((xac-v-lean-named-err-kind-p k) (cons t head))
+      ((and (xac-str-starts-with-p k "linter.") (xac-v-lean-ident-path-p k)) (cons t head))
+      ((equal k "[anonymous]")
+       (cond
+         ((or (equal head "`grind` failed") (equal head "grind failed"))
+          (if (xac-v-lean-has-trimmed-line-p data 0 dn "[grind] Goal diagnostics")
+            (cons t head)
+            (cons nil "diagnostic-free grind failure (indeterminate without [grind] Goal diagnostics)")))
+         ((xac-str-starts-with-p head "`simp` made no progress")
+          (cons nil (cat "Lean simplifier non-progress (indeterminate under synthInstance.maxSize): " head)))
+         ((xac-v-lean-sem-anon-head-p head) (cons t head))
+         (t (cons nil (cat "unrecognized Lean error headline: " head)))))
+      (t (cons nil (cat "unrecognized Lean diagnostic kind: " raw-kind))))))
+
+;; ============================================================================
+;; Section 3: Top-Level `rc == 0` Info Extractor & `rc == 1` Semantic Classifier
+;; ============================================================================
+
+;; Loop over NDJSON lines on `rc == 0`, validating every record as a `severity: "information"`
+;; `SerialMessage` for `lean-file` and collecting their `data` strings for axiom auditing.
+(def- xac-v-extract-lean-json-info-go ((txt str) (i i64) (n i64) (lean-file str)
+                                       (acc (list str))) -> (pair bool str)
+  (if (fx>= i n)
+    (cons t (bytes-concat (reverse acc)))
+    (let* ((nl (xac-v-lean-find-lf txt i n))
+           (line (sub txt i nl))
+           (nxt (fx+ nl 1))
+           (mr (xac-v-lean-parse-jmsg line lean-file)))
+      (if (null (car mr))
+        (cons nil (cdr mr))
+        (let* ((st (cdr mr))
+               (sev (at st 3))
+               (kind (at st 4))
+               (data (at st 6)))
+          (cond
+            ((not (equal sev "information"))
+             (cons nil (cat "unexpected severity on rc=0: " sev)))
+            ((not (equal kind "[anonymous]"))
+             (cons nil (cat "unexpected info kind on rc=0: " kind)))
+            ((not (xac-v-lean-axiom-info-p data))
+             (cons nil (cat "unexpected information diagnostic on rc=0: " data)))
+            (t (xac-v-extract-lean-json-info-go txt nxt n lean-file
+                 (cons "\n" (cons data acc))))))))))
+
+;; Extract `#print axioms` text from strict `lean --json` stdout on `rc == 0`.
+(def xac-v-extract-lean-json-info ((txt str) (lean-file str)) -> (pair bool str)
+  (let ((n (len txt)))
+    (cond
+      ((fx= n 0) (cons t ""))
+      ((not (fx= (at txt (fx- n 1)) 10))
+       (cons nil "truncated Lean JSON output (missing trailing newline)"))
+      (t (xac-v-extract-lean-json-info-go txt 0 n lean-file nil)))))
+
+;; Loop over NDJSON lines on `rc == 1`, requiring every line to be a schema-valid
+;; `SerialMessage` for `lean-file`, every `"information"` record to be a strict `#print axioms`
+;; report, every `"error"` record to pass closed-world semantic classification, zero warnings,
+;; and at least one verified semantic error.
+(def- xac-v-classify-lean-json-go ((txt str) (i i64) (n i64) (lean-file str)
+                                   (first-err str)) -> (pair bool str)
+  (if (fx>= i n)
+    (if (fx> (len first-err) 0)
+      (cons t first-err)
+      (cons nil "Lean exited 1 without semantic error diagnostic"))
+    (let* ((nl (xac-v-lean-find-lf txt i n))
+           (line (sub txt i nl))
+           (nxt (fx+ nl 1))
+           (mr (xac-v-lean-parse-jmsg line lean-file)))
+      (if (null (car mr))
+        (cons nil (cdr mr))
+        (let* ((st (cdr mr))
+               (pos (at st 1))
+               (sev (at st 3))
+               (kind (at st 4))
+               (data (at st 6)))
+          (cond
+            ((equal sev "information")
+             (if (and (equal kind "[anonymous]") (xac-v-lean-axiom-info-p data))
+               (xac-v-classify-lean-json-go txt nxt n lean-file first-err)
+               (cons nil (cat "unexpected information diagnostic on rc=1: " data))))
+            ((equal sev "error")
+             (let ((er (xac-v-lean-sem-error kind data)))
+               (if (null (car er))
+                 er
+                 (let ((fe1 (if (fx> (len first-err) 0)
+                              first-err
+                              (cat lean-file ":" (str (car pos)) ":" (str (cdr pos)) ": error: " (cdr er)))))
+                   (xac-v-classify-lean-json-go txt nxt n lean-file fe1)))))
+            (t (cons nil (cat "unexpected warning diagnostic under -DwarningAsError=true: " data)))))))))
+
+;; Top-level closed-world classifier for `lean -DwarningAsError=true --json` stdout on `rc == 1`.
+(def xac-v-classify-lean-json-stdout ((txt str) (lean-file str)) -> (pair bool str)
+  (let ((n (len txt)))
+    (cond
+      ((fx= n 0) (cons nil "empty Lean JSON output on rc=1"))
+      ((not (fx= (at txt (fx- n 1)) 10))
+       (cons nil "truncated Lean JSON output (missing trailing newline)"))
+      (t (xac-v-classify-lean-json-go txt 0 n lean-file "")))))

@@ -1,0 +1,233 @@
+;;; Layer C Planted-Fault Mutation Gate (`tools/ir_verify/`: build/alien-ir-verify over LIVE compiler-emitted
+;;; AIR-L, x86-64 MIR, AArch64 MIR, --ct-check, --image, and closed packed --verify-elf-mir).
+;;; Enforces exact planned == executed == killed (must-kill) and planned == executed == accepted (positive twins),
+;;; asserting EVERY mutant fails with its EXACT targeted verifier policy diagnostic (never generic or parse errors).
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- mig-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (mig-tlo s 0 n)) (hi (mig-thi s lo n))) (sub s lo hi)))
+
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- mig-ws ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Scan forward past leading ASCII whitespace.
+(def- mig-tlo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (mig-ws (at s i))) (mig-tlo s (fx+ i 1) n) i))
+
+;; Scan backward past trailing ASCII whitespace.
+(def- mig-thi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (mig-ws (at s (fx- hi 1)))) (mig-thi s lo (fx- hi 1)) hi))
+
+;; True when `h` contains substring `n`.
+(def- mig-contains ((h str) (n str)) -> bool (or (fx= (len n) 0) (fx>= (string-find h n 0) 0)))
+
+;; Execute `build/alien-ir-verify` with `args`.
+(def- mig-run-irv ((root str) (args (list str))) -> list !exec
+  (sys-exec (append (list (cat root "/build/alien-ir-verify")) args) ""))
+
+;; Assert a must-kill mutant fails non-zero with exact policy diagnostic `want-sub` (never parse/usage error).
+;; State: `#(mk-plan mk-exec mk-kill pt-plan pt-exec pt-acc fails)`.
+(def- mig-kill-check ((st (vec i64)) (id str) (res list) (want-sub str)) -> (vec i64) !io
+  (let* ((comb (cat (nth 1 res) "\n" (nth 2 res)))
+         (ok (and (not (fx= (car res) 0))
+                  (not (mig-contains comb "parse error"))
+                  (not (mig-contains comb "Unclosed"))
+                  (not (mig-contains comb "unknown option"))
+                  (mig-contains comb want-sub))))
+    (if ok
+      (progn (print (cat "  [KILL] " id))
+             (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (fx+ (at st 2) 1) (at st 3) (at st 4) (at st 5) (at st 6)))
+      (progn (print-err (cat "  [SURVIVED/WRONG-DIAG] " id " (want '" want-sub "'): rc=" (str (car res)) " out=" (mig-trim comb)))
+             (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (at st 2) (at st 3) (at st 4) (at st 5) (fx+ (at st 6) 1))))))
+
+;; Assert a positive twin passes with rc == 0.
+(def- mig-accept-check ((st (vec i64)) (id str) (res list)) -> (vec i64) !io
+  (if (fx= (car res) 0)
+    (progn (print (cat "  [ACCEPT-TWIN] " id))
+           (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) (fx+ (at st 4) 1) (fx+ (at st 5) 1) (at st 6)))
+    (progn (print-err (cat "  [REJECTED-TWIN] " id ": rc=" (str (car res)) " out=" (mig-trim (cat (nth 1 res) " " (nth 2 res)))))
+           (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) (fx+ (at st 4) 1) (at st 5) (fx+ (at st 6) 1)))))
+
+;; Replace first occurrence of `old` with `rep` in `s`.
+(def- mig-replace-first ((s str) (old str) (rep str)) -> str
+  (let ((pos (string-find s old 0)))
+    (if (fx< pos 0) s
+      (cat (sub s 0 pos) rep (sub s (fx+ pos (len old)) (len s))))))
+
+;; Flip 1 byte in a binary file at byte offset `off`.
+(def- mig-flip-byte ((src str) (dst str) (off i64)) -> nil (!fs !fs-ro)
+  (let* ((bs (read-file src))
+         (b (at bs off))
+         (nb (fxxor b 1))
+         (out (cat (sub bs 0 off) (bytes-byte nb) (sub bs (fx+ off 1) (len bs)))))
+    (write-file dst out)))
+
+;; Constant-time taint, linked ELF64 + MIR image binding, and closed packed ELF binding gates.
+(def- mig-test-ct-and-image ((st (vec i64)) (root str) (tdir str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((comp (cat root "/build/alien-compiler"))
+         ;; 1. Constant-time taint policy (--ct-check --ct-level both) with exact taint-class diagnostics
+         (ct-ok-p (cat tdir "/ct_ok.aln"))
+         (_w1 (write-file ct-ok-p "(def ct-fn ((k i64) (y i64)) -> i64 (fx+ (fxxor k y) 1))\n(def main () -> i64 (ct-fn 3 4))\n"))
+         (ct-br-p (cat tdir "/ct_br.aln"))
+         (_w2 (write-file ct-br-p "(def ct-fn ((k i64) (y i64)) -> i64 (if (fx> k 0) (fx+ y 1) (fx+ y 2)))\n(def main () -> i64 (ct-fn 3 4))\n"))
+         (ct-mem-p (cat tdir "/ct_mem.aln"))
+         (_w3 (write-file ct-mem-p "(def ct-fn ((k i64) (v i64-vec)) -> i64 (i64-vec-ref v (fxand k 3)))\n(def main () -> i64 (ct-fn 1 (i64-vec-make 4 7)))\n"))
+         (ct-div-p (cat tdir "/ct_div.aln"))
+         (_w4 (write-file ct-div-p "(def ct-fn ((k i64) (y i64)) -> i64 (/ y (fxor k 1)))\n(def main () -> i64 (ct-fn 3 10))\n"))
+         (st (mig-accept-check st "pt_ct_clean" (mig-run-irv root (list "--file" ct-ok-p "--ct-check" "ct-fn:0x" "--ct-level" "both"))))
+         (st (mig-kill-check st "mk_ct_secret_branch" (mig-run-irv root (list "--file" ct-br-p "--ct-check" "ct-fn:0x" "--ct-level" "both")) "class: secret branch"))
+         (st (mig-kill-check st "mk_ct_secret_mem" (mig-run-irv root (list "--file" ct-mem-p "--ct-check" "ct-fn:0x" "--ct-level" "both")) "class: secret memory index"))
+         (st (mig-kill-check st "mk_ct_secret_idiv" (mig-run-irv root (list "--file" ct-div-p "--ct-check" "ct-fn:0x" "--ct-level" "both")) "class: secret division"))
+         ;; 2. Linked ELF64 + MIR image binding (--image <exe> --air-file <dump>)
+         (img-bin (cat tdir "/img.bin"))
+         (img-sexp (cat tdir "/img.sexp"))
+         (_di (sys-exec (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" ct-ok-p
+                              "--args" (cat "(\"" img-bin "\" \"" img-sexp "\" nil)")) ""))
+         (st (mig-accept-check st "pt_image_baseline" (mig-run-irv root (list "--image" img-bin "--air-file" img-sexp))))
+         (img-tam (cat tdir "/img_tam.bin"))
+         (_ft (mig-flip-byte img-bin img-tam 4200))
+         (st (mig-kill-check st "mk_image_text_tamper" (mig-run-irv root (list "--image" img-tam "--air-file" img-sexp)) "do not match"))
+         (img-s-bad (cat tdir "/img_bad.sexp"))
+         (_wb (write-file img-s-bad (mig-replace-first (read-file img-sexp) "(user \"xfn_1\" " "(user \"xfn_1\" \"tampered\" 0 ")))
+         (st (mig-kill-check st "mk_image_meta_corrupt" (mig-run-irv root (list "--image" img-bin "--air-file" img-s-bad)) "invalid item bounds or hash"))
+         ;; 3. Closed packed ELF binding (--verify-elf-mir <elf> --air-file <mir>), incl. jump-table tamper witness
+         (c-code (cat tdir "/packed_code.aln"))
+         (c-data (cat tdir "/packed_data.aln"))
+         (c-elf (cat tdir "/packed.elf"))
+         (c-mir (cat tdir "/packed_mir.sexp"))
+         (_wpc (write-file c-code
+                 (cat "(0 \"_start\")\n"
+                      "(0 \"xfn_leaf\")\n"
+                      "(4 1 0)\n(15 10 \"xjtbl_leaf\")\n(44 11 10 1)\n(60 11)\n"
+                      "(0 \"xjta_leaf\")\n(4 0 7)\n(21)\n")))
+         (_wpd (write-file c-data "(0 \"xjtbl_leaf\")\n(47 \"xjta_leaf\")\n"))
+         (_pe (sys-exec (list comp "--call" "xa-emit-elf-packed" "--aln-file-arg" c-code "--aln-file-arg" c-data "--args" "(0)" "--out-elf" c-elf) ""))
+         (_wpm (write-file c-mir
+                 (cat "(xa-air-mir-dump \"packed\" nil nil "
+                      "((\"xfn_leaf\" 0 0 t "
+                      "((0 \"xfn_leaf\") (4 1 0) (15 10 \"xjtbl_leaf\") (44 11 10 1) (60 11) (0 \"xjta_leaf\") (4 0 7) (21)) "
+                      "((\"xjtbl_leaf\" \"xjta_leaf\")))))\n")))
+         (st (mig-accept-check st "pt_packed_elf_mir_baseline" (mig-run-irv root (list "--verify-elf-mir" c-elf "--air-file" c-mir))))
+         (c-elf-t1 (cat tdir "/packed_t1.elf"))
+         (_ft1 (mig-flip-byte c-elf c-elf-t1 192))
+         (st (mig-kill-check st "mk_packed_text_tamper" (mig-run-irv root (list "--verify-elf-mir" c-elf-t1 "--air-file" c-mir)) "ELF text differs from re-encoded MIR"))
+         (c-elf-t2 (cat tdir "/packed_t2.elf"))
+         (_ft2 (mig-flip-byte c-elf c-elf-t2 24))
+         (st (mig-kill-check st "mk_packed_ehdr_tamper" (mig-run-irv root (list "--verify-elf-mir" c-elf-t2 "--air-file" c-mir)) "unsupported ELF layout"))
+         (c-elf-t3 (cat tdir "/packed_t3.elf"))
+         (_ft3 (mig-flip-byte c-elf c-elf-t3 (fx- (len (read-file c-elf)) 8)))
+         (st (mig-kill-check st "mk_packed_jtab_tamper" (mig-run-irv root (list "--verify-elf-mir" c-elf-t3 "--air-file" c-mir)) "ELF jump-table data differs from the MIR manifest")))
+    st))
+
+;; AIR-L (incl. Rule P1), x86-64 MIR (incl. float GC-root overlap), and AArch64 MIR gates on live dumps.
+(def- mig-test-ir-dumps ((st (vec i64)) (root str) (tdir str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((comp (cat root "/build/alien-compiler"))
+         (src-p (cat tdir "/prog.aln"))
+         (_ws (write-file src-p
+                (cat "(def work ((n i64) (xs (list i64))) -> i64\n"
+                     "  (if (fx<= n 0) (len xs) (work (fx- n 1) (cons n xs))))\n"
+                     "(def main () -> i64 (work 3 nil))\n")))
+         (airl-p (cat tdir "/airl.sexp"))
+         (m4b-p (cat tdir "/m4b.sexp"))
+         (a64-p (cat tdir "/a64.sexp"))
+         (_d1 (sys-exec (list comp "--call" "xa-dump-air-mir-to" "--aln-file-arg" src-p "--arg" airl-p) ""))
+         (_d2 (sys-exec (list comp "--call" "xa-dump-air-m4b-mir-to" "--aln-file-arg" src-p "--arg" m4b-p) ""))
+         (_d3 (sys-exec (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src-p "--arg" a64-p) ""))
+         (st (mig-accept-check st "pt_airl_baseline" (mig-run-irv root (list "--air-file" airl-p))))
+         (st (mig-accept-check st "pt_m4b_baseline" (mig-run-irv root (list "--air-file" m4b-p))))
+         (st (mig-accept-check st "pt_a64_baseline" (mig-run-irv root (list "--arch" "aarch64" "--air-file" a64-p))))
+         ;; AIR-L / SSA / Rule P1 mutations with exact diagnostics
+         (airl-raw (read-file airl-p))
+         (m-unk (cat tdir "/airl_unk.sexp"))
+         (_m1 (write-file m-unk (mig-replace-first airl-raw "(h.const " "(h.bogus99 ")))
+         (st (mig-kill-check st "mk_airl_unknown_op" (mig-run-irv root (list "--air-file" m-unk)) "unknown AIR op"))
+         (m-undef (cat tdir "/airl_undef.sexp"))
+         (_m2 (write-file m-undef (mig-replace-first airl-raw "(ret " "(ret %v_undef_999999 ")))
+         (st (mig-kill-check st "mk_airl_undef_ssa" (mig-run-irv root (list "--air-file" m-undef)) "use of undefined SSA value"))
+         (m-term (cat tdir "/airl_term.sexp"))
+         (_m3 (write-file m-term (mig-replace-first airl-raw " (ret " " (nop) (h.const (i 0)")))
+         (st (mig-kill-check st "mk_airl_bad_term" (mig-run-irv root (list "--air-file" m-term)) "block does not end in a valid terminator"))
+         ;; AIR-L Rule P1 derived ptr live across safepointing call.rt
+         (m-p1 (cat tdir "/airl_p1.sexp"))
+         (_mp1 (write-file m-p1
+                 (cat "(air-module m\n"
+                      "  (func f ((x val)) -> (val)\n"
+                      "    (block entry ((x val))\n"
+                      "      (= (p ptr) (l.addr x))\n"
+                      "      (= (r val) (call.rt (sym rt_b_cons) x x))\n"
+                      "      (= (w i64) (l.load (type i64) p (i 0)))\n"
+                      "      (ret r))))\n")))
+         (st (mig-kill-check st "mk_airl_rule_p1" (mig-run-irv root (list "--air-file" m-p1)) "Rule P1 violation: derived ptr"))
+         ;; AIR-L duplicate SSA definition & block-parameter arity mismatch
+         (m-dup (cat tdir "/airl_dup_ssa.sexp"))
+         (_mdup (write-file m-dup
+                  (cat "(air-module m\n"
+                       "  (func f ((x val)) -> (val)\n"
+                       "    (block entry ((x val))\n"
+                       "      (= (v1 val) (h.const (i 1)))\n"
+                       "      (= (v1 val) (h.const (i 2)))\n"
+                       "      (ret v1))))\n")))
+         (st (mig-kill-check st "mk_airl_dup_ssa" (mig-run-irv root (list "--air-file" m-dup)) "duplicate SSA definition of 'v1'"))
+         (m-arity (cat tdir "/airl_blk_arity.sexp"))
+         (_mar (write-file m-arity
+                 (cat "(air-module m\n"
+                      "  (func f ((x val)) -> (val)\n"
+                      "    (block entry ((x val))\n"
+                      "      (jump target x x))\n"
+                      "    (block target ((a val))\n"
+                      "      (ret a))))\n")))
+         (st (mig-kill-check st "mk_airl_block_arity" (mig-run-irv root (list "--air-file" m-arity)) "block arg arity mismatch to 'target' (got 2, want 1)"))
+         ;; x86-64 MIR GC-frame (raw int + actual nslots shrinkage), float/SIMD GC overlap, stack-guard, callee-saved, & opcode mutations + positive twin
+         (m4b-raw (read-file m4b-p))
+         (m-badop (cat tdir "/m4b_badop.sexp"))
+         (_m4 (write-file m-badop (mig-replace-first m4b-raw "(21)" "(999 0 0)\n(21)")))
+         (st (mig-kill-check st "mk_m4b_bad_mir_op" (mig-run-irv root (list "--air-file" m-badop)) "malformed IR instruction"))
+         (m-nslots (cat tdir "/m4b_nslots.sexp"))
+         (_m4b (write-file m-nslots (mig-replace-first m4b-raw "(3 5 -16 7)" "(3 5 -16 0)")))
+         (st (mig-kill-check st "mk_m4b_raw_int_gc_slot" (mig-run-irv root (list "--air-file" m-nslots)) "R1 violation: raw/uninit value live in GC-root slot"))
+         (ns-src-p (cat tdir "/nslots_src.aln"))
+         (ns-m4b-p (cat tdir "/nslots_m4b.sexp"))
+         (_wns (write-file ns-src-p "(def mk ((x i64)) -> (list i64) (cons x (cons (fx+ x 1) (cons (fx+ x 2) nil))))\n(def main () -> i64 (car (mk 7)))\n"))
+         (_dns (sys-exec (list comp "--call" "xa-dump-air-m4b-mir-to" "--aln-file-arg" ns-src-p "--arg" ns-m4b-p) ""))
+         (m-shrunk (cat tdir "/m4b_shrunk_nslots.sexp"))
+         (_m4s (write-file m-shrunk (mig-replace-first (read-file ns-m4b-p) "(20 4)" "(20 0)")))
+         (st (mig-kill-check st "mk_m4b_shrunk_nslots" (mig-run-irv root (list "--air-file" m-shrunk)) "read of a GC slot never written or left unscanned across a GC call"))
+         (m-flov (cat tdir "/m4b_flov.sexp"))
+         (_m4f (write-file m-flov (mig-replace-first m4b-raw "(3 5 -16 7)" "(3 5 -16 7) (92 0 7) (96 5 -16 0)")))
+         (st (mig-kill-check st "mk_m4b_float_gc_overlap" (mig-run-irv root (list "--air-file" m-flov)) "R2 violation"))
+         (m-guard (cat tdir "/m4b_guard.sexp"))
+         (_m4c (write-file m-guard (mig-replace-first m4b-raw "(5 \"be\" \"rt_sb_stack_err\")" "(1 0 0)")))
+         (st (mig-kill-check st "mk_m4b_dropped_stack_guard" (mig-run-irv root (list "--air-file" m-guard)) "missing entry stack guard"))
+         (m-clob (cat tdir "/m4b_clob.sexp"))
+         (_m5 (write-file m-clob (mig-replace-first m4b-raw "(21)" "(4 3 7)\n(21)")))
+         (st (mig-kill-check st "mk_m4b_clobber_callee_saved" (mig-run-irv root (list "--air-file" m-clob)) "R3/R4 violation: write to unsaved callee-saved reg"))
+         (m-twin (cat tdir "/m4b_twin.sexp"))
+         (_m6 (write-file m-twin (mig-replace-first m4b-raw "(21)" "(1 0 0)\n(21)")))
+         (st (mig-accept-check st "pt_m4b_benign_reg_move" (mig-run-irv root (list "--air-file" m-twin))))
+         ;; AArch64 MIR mutations with exact diagnostics
+         (a64-raw (read-file a64-p))
+         (a-badop (cat tdir "/a64_badop.sexp"))
+         (_a1 (write-file a-badop (mig-replace-first a64-raw "(ret)" "(bogus-a64-op) (ret)")))
+         (st (mig-kill-check st "mk_a64_invalid_op" (mig-run-irv root (list "--arch" "aarch64" "--air-file" a-badop)) "unknown or disallowed AArch64 opcode"))
+         (a-badbr (cat tdir "/a64_badbr.sexp"))
+         (_a2 (write-file a-badbr (mig-replace-first a64-raw "(ret)" "(b \"__no_such_lbl_999\") (ret)")))
+         (st (mig-kill-check st "mk_a64_bad_branch" (mig-run-irv root (list "--arch" "aarch64" "--air-file" a-badbr)) "forbidden cross-unit call/jump to non-exported label")))
+    st))
+
+;; Main entrypoint for `mutate_ir_verify_gate.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sys-getcwd))
+         (ex-mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_mig.XXXXXXXX") ""))
+         (tdir (if (fx= (car ex-mk) 0) (mig-trim (nth 1 ex-mk)) "")))
+    (if (fx= (len tdir) 0)
+      (progn (print-err "[FAIL] mutate_ir_verify_gate: cannot create temp dir") 1)
+      (let* ((st (vec 0 0 0 0 0 0 0))
+             (st (mig-test-ir-dumps st root tdir))
+             (st (mig-test-ct-and-image st root tdir))
+             (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+        (print (cat "MUTATE_IR_VERIFY_GATE: must_kill=" (str (at st 2)) "/" (str (at st 0))
+                    " (exec=" (str (at st 1)) ") positive_twins=" (str (at st 5)) "/" (str (at st 3))
+                    " (exec=" (str (at st 4)) ") fail=" (str (at st 6))))
+        (if (and (fx= (at st 6) 0) (fx> (at st 0) 0) (fx= (at st 1) (at st 0)) (fx= (at st 2) (at st 0))
+                 (fx> (at st 3) 0) (fx= (at st 4) (at st 3)) (fx= (at st 5) (at st 3)))
+          0 1)))))

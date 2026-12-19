@@ -1,0 +1,960 @@
+;;; xa_cli_verdict.aln -- Verdict sidecar raw-argv guard, single-capture bundler,
+;;; pruner obligation-identity checker, TCB closure collector, and two-file publisher.
+;;; Concatenated right after tools/scripts/trust_verdict.aln in Makefile CLI_MODULES.
+
+(import trust_verdict :as tv)
+
+;; ============================================================================
+;; Section 1: Raw CLI Flag Enforcement Pre-Normalization (--verdict-out ONLY)
+;; ============================================================================
+
+;; True when CLI option `a` unconditionally consumes the immediately following argv token as its operand.
+(def- xac-raw-takes-operand-p ((a str)) -> bool
+  (or (not (null (xac-str-flag-key a)))
+      (not (null (xac-uint-flag-key a)))
+      (equal a "--setup-git-diff")
+      (equal a "--caps") (equal a "--runtime") (equal a "--diag-format")
+      (equal a "--warn") (equal a "--acr-workers") (equal a "--target")
+      (equal a "--wasm-min-pages") (equal a "--wasm-max-pages") (equal a "--wasm-stack-size")
+      (equal a "--lib-prefix") (equal a "--lib-tc") (equal a "--rt-from")
+      (equal a "--android-api") (equal a "--minos") (equal a "--sdk-version")
+      (equal a "--link-lib") (equal a "--link-dir") (equal a "--debug-prefix-map")
+      (equal a "--quoted-def") (equal a "--source") (equal a "--gc-size")
+      (equal a "--gc-max-heap") (equal a "--lean-out") (equal a "--out")
+      (equal a "--render-out") (equal a "--render")
+      (equal a "--opt-notes-out") (equal a "--opt-notes-fn") (equal a "--opt-notes-pass")))
+
+;; True when CLI option `a` consumes the next argv token ONLY if it does not begin with `-` (matching `xac-take-mod-cache` / `xac-take-assemble`).
+(def- xac-raw-opt-operand-p ((a str)) -> bool
+  (or (equal a "--mod-cache") (equal a "--assemble")))
+
+;; True when raw argv contains `--verdict-out` in an option slot (respecting mandatory and optional operand flags and stopping at `--`).
+(def xac-raw-has-verdict-out-p ((args xac-StrList)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--") nil)
+    ((equal (car args) "--verdict-out") t)
+    ((xac-raw-takes-operand-p (car args))
+     (if (null (cdr args)) nil (xac-raw-has-verdict-out-p (cdr (cdr args)))))
+    ((xac-raw-opt-operand-p (car args))
+     (if (and (not (null (cdr args))) (not (xac-starts-with-dash (car (cdr args)))))
+       (xac-raw-has-verdict-out-p (cdr (cdr args)))
+       (xac-raw-has-verdict-out-p (cdr args))))
+    (t (xac-raw-has-verdict-out-p (cdr args)))))
+
+;; Validate stem path syntax for --verdict-out (non-empty, printable ASCII, no trailing '/', no control chars).
+(def- xac-verdict-stem-syntax-ok-p ((stem str)) -> bool
+  (let ((n (len stem)))
+    (and (fx> n 0) (fx<= n 4096)
+         (not (fx= (at stem (fx- n 1)) 47))
+         (xac-verdict-printable-ascii-loop stem 0 n))))
+
+;; Verify every byte in `s[i..n)` is printable ASCII (`0x20..0x7E`).
+(def- xac-verdict-printable-ascii-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (at s i)))
+      (if (and (fx>= c 32) (fx<= c 126))
+        (xac-verdict-printable-ascii-loop s (fx+ i 1) n)
+        nil))))
+
+;; Walk raw argv strictly enforcing canonical spellings, rejecting legacy aliases,
+;; duplicates, conflicting -O1/-O2, and non-verify/output flags whenever --verdict-out is present.
+(def- xac-verdict-raw-loop ((args xac-StrList) (seen (map str bool))) -> (xac-Result any)
+  (if (null args)
+    (cons t seen)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "--verify") (equal a "--verify-native") (equal a "--native")
+             (equal a "-O1") (equal a "-O2") (equal a "--strict-types")
+             (equal a "--opt") (equal a "--opt-stats") (equal a "--no-macro-cache")
+             (equal a "--json"))
+         (if (has seen a)
+           (cons nil (cat "--verdict-out rejects duplicate flag: " a))
+           (xac-verdict-raw-loop rest (put seen a t))))
+        ((or (equal a "--file") (equal a "--lib-dir") (equal a "--verdict-out")
+             (equal a "--compiler") (equal a "--opt-bin") (equal a "--lean-bin")
+             (equal a "--verify-bin"))
+         (cond
+           ((has seen a) (cons nil (cat "--verdict-out rejects duplicate flag: " a)))
+           ((null rest) (cons nil (cat "missing value for " a)))
+           ((and (equal a "--verdict-out") (not (xac-verdict-stem-syntax-ok-p (car rest))))
+            (cons nil (cat "invalid --verdict-out stem: " (car rest))))
+           (t (xac-verdict-raw-loop (cdr rest) (put seen a t)))))
+        ((equal a "--caps")
+         (cond
+           ((has seen a) (cons nil "--verdict-out rejects duplicate flag: --caps"))
+           ((null rest) (cons nil "missing value for --caps"))
+           ((not (equal (car rest) "none")) (cons nil "--verdict-out requires --caps none"))
+           (t (xac-verdict-raw-loop (cdr rest) (put seen a t)))))
+        ((equal a "--target")
+         (cond
+           ((has seen a) (cons nil "--verdict-out rejects duplicate flag: --target"))
+           ((null rest) (cons nil "missing value for --target"))
+           ((not (or (equal (car rest) "x86-64-linux") (equal (car rest) "x86_64-linux")))
+            (cons nil (cat "--verdict-out rejects unsupported or legacy --target spelling: " (car rest))))
+           (t (xac-verdict-raw-loop (cdr rest) (put seen a t)))))
+        (t (cons nil (cat "--verdict-out rejects flag or legacy alias: " a)))))))
+
+;; Pre-normalization raw-argv gate called in xa-cli-main ONLY when --verdict-out is present.
+(def xac-verdict-check-raw-argv ((args xac-StrList)) -> (xac-Result any)
+  (if (not (xac-raw-has-verdict-out-p args))
+    (cons t nil)
+    (xac-let-ok ((seen (xac-verdict-raw-loop args (map))))
+      (let* ((has-v (has seen "--verify"))
+             (has-vn (has seen "--verify-native"))
+             (has-nat (has seen "--native"))
+             (is-nat (or has-vn has-nat)))
+        (cond
+          ((not (or has-v has-vn))
+           (cons nil "--verdict-out is only valid with --verify or --verify-native"))
+          ((not (has seen "--file"))
+           (cons nil "--verdict-out requires --file <path>"))
+          ((and (has seen "-O1") (has seen "-O2"))
+           (cons nil "--verdict-out rejects conflicting -O1 and -O2"))
+          ((and (not (has seen "--opt")) (or (has seen "--opt-bin") (has seen "--opt-stats")))
+           (cons nil "--verdict-out: --opt-bin and --opt-stats require --opt"))
+          ((and is-nat (has seen "--lean-bin"))
+           (cons nil "--verdict-out: --lean-bin cannot be used in --verify-native mode"))
+          ((and (not is-nat) (has seen "--verify-bin"))
+           (cons nil "--verdict-out: --verify-bin cannot be used in --verify mode"))
+          (t (cons t seen)))))))
+
+;; ============================================================================
+;; Section 2: Single-Capture Non-Blocking Regular-File Bundler & Import Closure
+;; ============================================================================
+
+;; Collect sorted `(module M ...)` names declared in parsed forms of one file.
+(def- xac-verdict-collect-decl-mods ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms))
+    (tv/tv-msort-strings acc)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+        (xac-verdict-collect-decl-mods (cdr forms) (cons (string-downcase (str (cadr f))) acc))
+        (xac-verdict-collect-decl-mods (cdr forms) acc)))))
+
+;; Deduplicate an already-sorted string list in O(N).
+(def- xac-verdict-dedup-sorted ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp acc) (equal (car xs) (car acc))) (xac-verdict-dedup-sorted (cdr xs) acc))
+    (t (xac-verdict-dedup-sorted (cdr xs) (cons (car xs) acc)))))
+
+;; True when every module name in `ms` satisfies the resolver-matched module grammar.
+(def- xac-verdict-all-mod-names-ok-p ((ms (list str))) -> bool
+  (cond
+    ((null ms) t)
+    ((not (tv/tv-mod-name-p (car ms))) nil)
+    (t (xac-verdict-all-mod-names-ok-p (cdr ms)))))
+
+;; Single-capture DFS over transitive imports using `tv/tv-read-reg-once` (ZERO re-reads, ZERO mod-cache).
+;; Each completed record in `ordered-rev` is `#(mname path bytes sha256 decl-mods)`.
+(def- xac-verdict-dfs-imports ((stack any) (visiting (map str bool)) (visited (map str bool))
+                               (cnt i64) (ordered-rev (list vec)) (entry-dir str) (lib-dir any)
+                               (entry-r any) (lib-r any)) -> (xac-Result any) (!fs !fs-ro !try)
+  (if (null stack)
+    (cons t (reverse ordered-rev))
+    (let ((fr (car stack)) (rem (cdr stack)))
+      (if (eq (car fr) 'finish)
+        (let ((mn (cadr fr)) (rec (nth 2 fr)))
+          (xac-verdict-dfs-imports rem (del visiting mn) (put visited mn t) cnt
+            (cons rec ordered-rev) entry-dir lib-dir entry-r lib-r))
+        (let ((mname (cadr fr)) (depth (nth 2 fr)))
+          (cond
+            ((has visited mname)
+             (xac-verdict-dfs-imports rem visiting visited cnt ordered-rev entry-dir lib-dir entry-r lib-r))
+            ((has visiting mname)
+             (cons nil (cat "Module error: circular import detected: " mname)))
+            ((fx> depth 64)
+             (cons nil "Module error: import recursion depth exceeds limit (64)"))
+            ((fx>= cnt 256)
+             (cons nil "Module error: resolved module count exceeds limit (256)"))
+            ((not (tv/tv-mod-name-p mname))
+             (cons nil (cat "Module error: invalid module name: " mname)))
+            (t
+             (xac-let-err-with (e (cons nil e))
+               ((mpath (xac-find-mod-file-prepped mname entry-r lib-r entry-dir lib-dir)))
+               (xac-let-ok ((mtxt (tv/tv-read-reg-once mpath 67108864)))
+                 (xac-let-ok ((info (xac-scan-file-imports mpath mtxt)))
+                   (xac-let-ok ((forms (xac-parse-lisp mtxt)))
+                     (let* ((inlines (at info 0))
+                            (imps (at info 1))
+                            (dmods (xac-verdict-dedup-sorted (xac-verdict-collect-decl-mods forms nil) nil)))
+                       (cond
+                         ((not (has inlines mname))
+                          (cons nil (cat "Module error: file " mpath " must declare (module " mname " ...)")))
+                         ((not (xac-verdict-all-mod-names-ok-p dmods))
+                          (cons nil (cat "Module error: invalid declared module name in " mpath)))
+                         ((xac-str-list-contains-p imps mname)
+                          (cons nil (cat "Module error: circular import detected: " mname " -> " mname)))
+                         (t
+                          (let* ((ext-imps (xac-filter-ext-imports-loop imps inlines nil))
+                                 (rec (vec mname mpath mtxt (tv/tv-sha256-bytes mtxt) dmods))
+                                 (st1 (cons (list 'finish mname rec) rem))
+                                 (st2 (xac-verdict-push-frames (reverse ext-imps) (fx+ depth 1) st1)))
+                            (xac-verdict-dfs-imports st2 (put visiting mname t) visited (fx+ cnt 1)
+                              ordered-rev entry-dir lib-dir entry-r lib-r))))))))))))))))
+
+;; Push DFS import frames for module list `imps` onto work stack `st`.
+(def- xac-verdict-push-frames ((imps xac-StrList) (depth i64) (st any)) -> any
+  (if (null imps) st
+    (xac-verdict-push-frames (cdr imps) depth (cons (list 'visit (car imps) depth) st))))
+
+;; Strip leading `#!...` shebang line if present so bundled entry/import files never place `#!` mid-stream.
+(def- xac-v-strip-shebang ((s str)) -> str
+  (if (and (fx>= (len s) 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (string-find s "\n" 0)))
+      (if (fx< nl 0) "" (sub s (fx+ nl 1) (len s))))
+    s))
+
+;; Concatenate imported records and entry source text in dependency order with shebangs stripped.
+(def- xac-verdict-concat-recs ((recs (list vec)) (entry-txt str) (acc (list str))) -> str
+  (if (null recs)
+    (bytes-concat (reverse (cons "\n" (cons (xac-v-strip-shebang entry-txt) acc))))
+    (xac-verdict-concat-recs (cdr recs) entry-txt
+      (cons "\n" (cons (xac-v-strip-shebang (at (car recs) 2)) acc)))))
+
+;; Map each declared module name in imported records `recs` to its requested import module key.
+(def- xac-verdict-recs-lib-map ((recs (list vec)) (acc (map str str))) -> (map str str)
+  (if (null recs)
+    acc
+    (xac-verdict-recs-lib-map (cdr recs)
+      (xac-verdict-put-mods (at (car recs) 4) (at (car recs) 0) acc))))
+
+;; Insert `(dmod -> req-mod)` entries into map `acc`.
+(def- xac-verdict-put-mods ((dmods (list str)) (req-mod str) (acc (map str str))) -> (map str str)
+  (if (null dmods) acc
+    (xac-verdict-put-mods (cdr dmods) req-mod (put acc (car dmods) req-mod))))
+
+;; Convert a list of string keys into a HAMT string set.
+(def- xac-verdict-keys-to-set ((ks (list str)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null ks) acc (xac-verdict-keys-to-set (cdr ks) (put acc (car ks) t))))
+
+;; Single-capture regular-file read of `entry-path` and its entire transitive import closure.
+;; Returns `(cons t #(entry-sha bundled-txt imp-recs lib-mod-to-req lib-set consumed-paths))`.
+(def xac-verdict-capture-bundle ((opts xac-Opts) (entry-path str)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (let ((lib-err (xac-validate-lib-dir opts)))
+    (if (not (null lib-err))
+      (cons nil lib-err)
+      (xac-let-ok ((src (tv/tv-read-reg-once entry-path 67108864)))
+        (let ((entry-sha (tv/tv-sha256-bytes src)))
+          (if (not (xac-src-may-have-import-code-p src))
+            (cons t (vec entry-sha src nil (map) (map) (list entry-path)))
+            (xac-let-ok ((info (xac-scan-file-imports entry-path src)))
+              (let* ((inlines (at info 0))
+                     (imps (at info 1))
+                     (ext-imps (xac-filter-ext-imports-loop imps inlines nil)))
+                (if (null ext-imps)
+                  (cons t (vec entry-sha src nil (map) (map) (list entry-path)))
+                  (let* ((entry-dir (xac-dirname entry-path))
+                         (lib-dir (get opts "lib-dir"))
+                         (entry-r (xac-prep-mod-root entry-dir))
+                         (lib-r (xac-prep-mod-root lib-dir))
+                         (init-st (xac-verdict-push-frames (reverse ext-imps) 1 nil)))
+                    (xac-let-ok ((recs (xac-verdict-dfs-imports init-st (map) (map) 0 nil
+                                         entry-dir lib-dir entry-r lib-r)))
+                      (let* ((btxt (xac-verdict-concat-recs recs src nil))
+                             (m2r (xac-verdict-recs-lib-map recs (map)))
+                             (lset (xac-verdict-keys-to-set (map-keys m2r) (map)))
+                             (paths (cons entry-path (xac-verdict-rec-paths recs nil))))
+                        (cons t (vec entry-sha btxt recs m2r lset paths))))))))))))))
+
+;; Collect concrete filesystem paths of all imported records for publication preflight.
+(def- xac-verdict-rec-paths ((recs (list vec)) (acc (list str))) -> (list str)
+  (if (null recs) (reverse acc)
+    (xac-verdict-rec-paths (cdr recs) (cons (at (car recs) 1) acc))))
+
+;; ============================================================================
+;; Section 3: Exact Pruner Obligation-Identity Check & Qualified Prune Counts
+;; ============================================================================
+
+;; True when symbol is one of all four ordinary definition heads (`def`, `def-`, `defun`, `defun-local`).
+(def xac-v-def-head-p ((hd any)) -> bool
+  (or (eq hd 'def) (eq hd 'def-) (eq hd 'defun) (eq hd 'defun-local)))
+
+;; Lowercase qualified name of an ordinary definition form (plain or polymorphic header), or nil.
+(def- xac-v-def-name ((f any) (cur-mod any)) -> any
+  (if (and (pairp f) (xac-v-def-head-p (car f)) (pairp (cdr f)))
+    (let* ((hdr (cadr f))
+           (raw (cond
+                  ((and (symbolp hdr) (not (null hdr))) (string-downcase (str hdr)))
+                  ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))))
+                  (t nil))))
+      (cond
+        ((null raw) nil)
+        ((and (stringp cur-mod) (fx< (string-find raw "/" 0) 0))
+         (cat cur-mod "/" raw))
+        (t raw)))
+    nil))
+
+;; True when an ordinary definition header is constrained generic (`(f (a T) ...)` or `(f a ... :where ...)`).
+(def- xac-v-constrained-gen-p ((f any)) -> bool
+  (and (pairp f) (xac-v-def-head-p (car f)) (pairp (cdr f)) (pairp (cadr f))
+       (xac-v-hdr-has-constraint-p (cdr (cadr f)))))
+
+;; True when polymorphic def header tail contains a `:where` clause or `(var Trait)` constraint.
+(def- xac-v-hdr-has-constraint-p ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (equal (string-downcase (str (car xs))) ":where")) t)
+    ((pairp (car xs)) t)
+    (t (xac-v-hdr-has-constraint-p (cdr xs)))))
+
+;; True when an impl form is parameterized: `(impl ((a B) ...) (T pat...) ...)` or `(impl (a ...) (T pat...) ...)`.
+(def xac-v-param-impl-p ((f any)) -> bool
+  (tv/tv-param-impl-p f))
+
+;; Lowercase qualified trait name inside `(trait ...)` or `(impl ...)` head.
+(def- xac-v-qual-sym ((s any) (cur-mod any)) -> str
+  (let ((low (string-downcase (str s))))
+    (if (and (stringp cur-mod) (fx< (string-find low "/" 0) 0))
+      (cat cur-mod "/" low)
+      low)))
+
+;; Extract leading `(ensures ...)` or inline return refinement on a def/trait-method form in lexical module `cur-mod`,
+;; respecting `res-tp` when `result` is bound as an enclosing trait/impl/def type parameter.
+(def- xac-v-form-has-ens-p ((f any) (is-trait-spec bool) (cur-mod any) (lex-env vec) (tps any)) -> bool
+  (cond
+    (is-trait-spec
+     (let* ((rest (if (and (pairp f) (pairp (cdr f))) (cddr f) nil))
+            (has-ret (and (pairp rest) (xac-arrow-sym-p (car rest)) (pairp (cdr rest))))
+            (rt (if has-ret (cadr rest) nil))
+            (body (if has-ret (cddr rest) rest))
+            (res-tp (tv/tv-str-in-list-p "result" tps)))
+       (or (xac-v-has-ens-clause-p body)
+           (and has-ret
+                (or (tv/tv-ret-has-refinement-tp-p rt cur-mod lex-env res-tp)
+                    (tv/tv-alias-is-refined-tp-p rt cur-mod lex-env tps))))))
+    ((and (pairp f) (xac-v-def-head-p (car f)) (fx>= (xac-proper-list-len-loop f 0) 4))
+     (let* ((after (cdr (cddr f)))
+            (has-ret (and (pairp after) (xac-arrow-sym-p (car after)) (pairp (cdr after))))
+            (rt (if has-ret (cadr after) nil))
+            (body (xac-skip-cap-spec (if has-ret (cddr after) after)))
+            (rtp (or (tv/tv-str-in-list-p "result" tps) (xac-hdr-result-tparam-p (cadr f)))))
+       (or (xac-split-contracts-has-ens-p body nil)
+           (and has-ret
+                (or (tv/tv-ret-has-refinement-tp-p rt cur-mod lex-env rtp)
+                    (tv/tv-alias-is-refined-tp-p rt cur-mod lex-env tps))))))
+    (t nil)))
+
+;; True when leading contract clauses contain an `(ensures ...)` postcondition.
+(def- xac-v-has-ens-clause-p ((xs any)) -> bool
+  (if (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs))))
+    (let ((hd (string-downcase (str (car (car xs))))))
+      (cond
+        ((equal hd "ensures") t)
+        ((or (equal hd "requires") (equal hd "decreases")) (xac-v-has-ens-clause-p (cdr xs)))
+        (t nil)))
+    nil))
+
+;; Check whether leading contract clauses contain any `requires`, `ensures`, or `decreases` form.
+(def- xac-v-has-any-clause-p ((xs any)) -> bool
+  (if (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs))))
+    (let ((hd (string-downcase (str (car (car xs))))))
+      (or (equal hd "ensures") (equal hd "requires") (equal hd "decreases")))
+    nil))
+
+;; Check whether any parameter in `params` carries a 3-element `(x ty pred)` refinement, inline refinement type, or unshadowed refined alias in `cur-mod`.
+(def- xac-v-params-refined-p ((params any) (cur-mod any) (lex-env vec) (res-tp bool) (tps any)) -> bool
+  (tv/tv-params-refined-tp-p params cur-mod lex-env lex-env res-tp tps))
+
+;; Qualify method name `mlow` with trait `tlow`'s module prefix when `tlow` is module-scoped (`m/trait` -> `m/method`).
+(def- xac-v-trait-mod-qual ((tlow str) (mlow str)) -> str
+  (let ((sl (string-find tlow "/" 0)))
+    (if (and (fx> sl 0) (fx< (string-find mlow "/" 0) 0))
+      (cat (sub tlow 0 (fx+ sl 1)) mlow)
+      mlow)))
+
+;; Check whether a def or trait-method form in lexical module `cur-mod` declares ANY contract (requires, ensures, decreases, refined param/return).
+(def- xac-v-form-has-any-contract-p ((f any) (is-trait-spec bool) (cur-mod any) (lex-env vec) (tps any)) -> bool
+  (cond
+    ((xac-v-form-has-ens-p f is-trait-spec cur-mod lex-env tps) t)
+    (is-trait-spec
+     (let* ((params (if (and (pairp f) (pairp (cdr f))) (cadr f) nil))
+            (rest (if (and (pairp f) (pairp (cdr f))) (cddr f) nil))
+            (has-ret (and (pairp rest) (xac-arrow-sym-p (car rest)) (pairp (cdr rest))))
+            (body (if has-ret (cddr rest) rest))
+            (res-tp (tv/tv-str-in-list-p "result" tps)))
+       (or (xac-v-params-refined-p params cur-mod lex-env res-tp tps) (xac-v-has-any-clause-p body))))
+    ((and (pairp f) (xac-v-def-head-p (car f)) (fx>= (xac-proper-list-len-loop f 0) 4))
+     (let* ((params (nth 2 f))
+            (after (cdr (cddr f)))
+            (body (if (and (pairp after) (xac-arrow-sym-p (car after)) (pairp (cdr after)))
+                    (xac-skip-cap-spec (cddr after))
+                    (xac-skip-cap-spec after)))
+            (rtp (or (tv/tv-str-in-list-p "result" tps) (xac-hdr-result-tparam-p (cadr f)))))
+       (or (xac-v-params-refined-p params cur-mod lex-env rtp tps)
+           (and (pairp body) (pairp (cdr body)) (xac-v-has-any-clause-p body)))))
+    (t nil)))
+
+;; Scan a trait body for contracted method specs (`"trait:<tlow>:<mlow>"`).
+(def- xac-v-scan-trait-obs ((ms any) (cur-mod any) (tlow str) (lex-env vec) (tps any) (st vec)) -> vec
+  (if (not (pairp ms))
+    st
+    (let ((m (car ms)))
+      (cond
+        ((not (pairp m)) (xac-v-scan-trait-obs (cdr ms) cur-mod tlow lex-env tps st))
+        ((and (symbolp (car m)) (or (equal (string-downcase (str (car m))) ":super")
+                                    (equal (string-downcase (str (car m))) ":type")))
+         (xac-v-scan-trait-obs (cdr ms) cur-mod tlow lex-env tps st))
+        ((and (symbolp (car m)) (xac-v-def-head-p (car m)) (pairp (cdr m)) (symbolp (cadr m)))
+         (let* ((mlow (xac-v-trait-mod-qual tlow (string-downcase (str (cadr m)))))
+                (id (cat "trait:" tlow ":" mlow))
+                (has-ens (xac-v-form-has-ens-p m nil cur-mod lex-env tps))
+                (has-any (or has-ens (xac-v-form-has-any-contract-p m nil cur-mod lex-env tps)))
+                (st1
+                  (cond
+                    (has-ens (xac-v-ob-add st id 'contract nil))
+                    (has-any (xac-v-decl-contract-add st id nil))
+                    (t st))))
+           (xac-v-scan-trait-obs (cdr ms) cur-mod tlow lex-env tps st1)))
+        ((and (symbolp (car m)) (not (null (car m))))
+         (let* ((mlow (xac-v-trait-mod-qual tlow (string-downcase (str (car m)))))
+                (id (cat "trait:" tlow ":" mlow))
+                (has-ens (xac-v-form-has-ens-p m t cur-mod lex-env tps))
+                (has-any (or has-ens (xac-v-form-has-any-contract-p m t cur-mod lex-env tps)))
+                (st1
+                  (cond
+                    (has-ens (xac-v-ob-add st id 'contract nil))
+                    (has-any (xac-v-decl-contract-add st id nil))
+                    (t st))))
+           (xac-v-scan-trait-obs (cdr ms) cur-mod tlow lex-env tps st1)))
+        (t (xac-v-scan-trait-obs (cdr ms) cur-mod tlow lex-env tps st))))))
+
+;; Scan an impl body for contracted impl methods (`"impl:..."` or `"pimpl:..."`), also recording all parameterized
+;; impl `(tlow, mlow)` pairs so inherited trait contracts unconditionally set `has-nonrt` (TR-37).
+(def- xac-v-scan-impl-obs ((ms any) (cur-mod any) (is-param bool) (tlow str) (ty-sexp str) (lex-env vec) (tps any) (st vec)) -> vec
+  (if (not (pairp ms))
+    st
+    (let ((m (car ms)))
+      (if (and (pairp m) (xac-v-def-head-p (car m)) (pairp (cdr m)) (symbolp (cadr m)))
+        (let* ((mlow (xac-v-trait-mod-qual tlow (string-downcase (str (cadr m)))))
+               (id (cat (if is-param "pimpl:" "impl:") tlow ":" ty-sexp ":" mlow))
+               (st0 (if is-param (xac-v-add-pimpl-tm st (cat "trait:" tlow ":" mlow)) st))
+               (has-ens (xac-v-form-has-ens-p m nil cur-mod lex-env tps))
+               (has-any (or has-ens (xac-v-form-has-any-contract-p m nil cur-mod lex-env tps)))
+               (st1
+                 (cond
+                   (has-ens (xac-v-ob-add st0 id 'contract is-param))
+                   (has-any (xac-v-decl-contract-add st0 id is-param))
+                   (t st0))))
+          (xac-v-scan-impl-obs (cdr ms) cur-mod is-param tlow ty-sexp lex-env tps st1))
+        (xac-v-scan-impl-obs (cdr ms) cur-mod is-param tlow ty-sexp lex-env tps st)))))
+
+;; Accumulator state `st`:
+;; `#(ob-ids contracts-cnt laws-cnt user-thms-cnt has-nonrt has-tg decl-contract-ids pimpl-trait-ids)`.
+(def- xac-v-ob-add ((st vec) (id str) (kind sym) (nonrt bool)) -> vec
+  (let* ((ids (at st 0))
+         (dcs (at st 6))
+         (is-new (not (has ids id)))
+         (ids1 (put ids id t))
+         (is-new-dc (and (eq kind 'contract) (not (has dcs id))))
+         (dcs1 (if (eq kind 'contract) (put dcs id t) dcs))
+         (c1 (if is-new-dc (fx+ (at st 1) 1) (at st 1)))
+         (l1 (if (and is-new (eq kind 'law)) (fx+ (at st 2) 1) (at st 2)))
+         (u1 (if (and is-new (eq kind 'user)) (fx+ (at st 3) 1) (at st 3)))
+         (nr1 (or (at st 4) nonrt))
+         (tg1 (or (at st 5) nonrt)))
+    (vec ids1 c1 l1 u1 nr1 tg1 dcs1 (at st 7))))
+
+;; Record a `requires`/refined-param-only source contract declaration (not emitted as a Lean `_spec` theorem).
+(def- xac-v-decl-contract-add ((st vec) (id str) (nonrt bool)) -> vec
+  (let* ((dcs (at st 6))
+         (is-new-dc (not (has dcs id)))
+         (dcs1 (put dcs id t))
+         (c1 (if is-new-dc (fx+ (at st 1) 1) (at st 1)))
+         (nr1 (or (at st 4) nonrt))
+         (tg1 (or (at st 5) nonrt)))
+    (vec (at st 0) c1 (at st 2) (at st 3) nr1 tg1 dcs1 (at st 7))))
+
+;; Record a trait method ID implemented by a parameterized `impl` for TR-37 inherited-contract detection.
+(def- xac-v-add-pimpl-tm ((st vec) (tid str)) -> vec
+  (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) t (at st 6) (cons tid (at st 7))))
+
+;; Check whether any trait method ID in `tids` appears in `m1` or `m2`.
+(def- xac-v-any-in-maps-p ((tids (list str)) (m1 (map str bool)) (m2 (map str bool))) -> bool
+  (cond
+    ((null tids) nil)
+    ((or (has m1 (car tids)) (has m2 (car tids))) t)
+    (t (xac-v-any-in-maps-p (cdr tids) m1 m2))))
+
+;; Mark obligation scan state `st` as declaring at least one trait, impl, or constrained generic.
+(def- xac-v-mark-tg ((st vec)) -> vec
+  (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) t (at st 6) (at st 7)))
+
+;; Walk forms extracting exact scope-qualified obligation IDs and counts across all 4 def heads + trait/impl/law/user.
+(def- xac-v-collect-obs-loop ((forms any) (cur-mod any) (lex-env vec) (st vec)) -> vec
+  (if (not (pairp forms))
+    st
+    (let ((f (car forms)) (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+         (let* ((mname (string-downcase (str (cadr f))))
+                (st1 (xac-v-collect-obs-loop (cddr f) mname lex-env st)))
+           (xac-v-collect-obs-loop rem cur-mod lex-env st1)))
+        ((xac-is-law-form-p f)
+         (let* ((is-user (eq (car f) 'verify-theorem))
+                (nm (xac-v-qual-sym (cadr f) cur-mod))
+                (id (cat (if is-user "user:" "law:") nm)))
+           (xac-v-collect-obs-loop rem cur-mod lex-env
+             (xac-v-ob-add st id (if is-user 'user 'law) nil))))
+        ((and (pairp f) (eq (car f) 'trait) (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+         (let* ((tlow (xac-v-qual-sym (car (cadr f)) cur-mod))
+                (tps (tv/tv-hdr-tparams (cadr f)))
+                (st1 (xac-v-scan-trait-obs (cddr f) cur-mod tlow lex-env tps (xac-v-mark-tg st))))
+           (xac-v-collect-obs-loop rem cur-mod lex-env st1)))
+        ((and (pairp f) (eq (car f) 'impl) (pairp (cdr f)))
+         (let* ((is-p (xac-v-param-impl-p f))
+                (tps (tv/tv-pimpl-tparams f))
+                (hdr (if is-p (nth 2 f) (cadr f)))
+                (body (if is-p (cdr (cddr f)) (cddr f)))
+                (st1 (if (and (pairp hdr) (symbolp (car hdr)))
+                       (let* ((tlow (tv/tv-resolve-trait (car hdr) cur-mod lex-env))
+                              (tsexp (string-downcase (format-sexp (cdr hdr)))))
+                         (xac-v-scan-impl-obs body cur-mod is-p tlow tsexp lex-env tps (xac-v-mark-tg st)))
+                       st)))
+           (xac-v-collect-obs-loop rem cur-mod lex-env st1)))
+        ((and (pairp f) (xac-v-def-head-p (car f)))
+         (let* ((nm (xac-v-def-name f cur-mod))
+                (is-cg (xac-v-constrained-gen-p f))
+                (has-ens (and (stringp nm) (xac-v-form-has-ens-p f nil cur-mod lex-env nil)))
+                (has-any (and (stringp nm) (or has-ens (xac-v-form-has-any-contract-p f nil cur-mod lex-env nil))))
+                (st1 (cond
+                       (has-ens (xac-v-ob-add st (cat "def:" nm) 'contract is-cg))
+                       (has-any (xac-v-decl-contract-add st (cat "def:" nm) is-cg))
+                       (t st))))
+           (xac-v-collect-obs-loop rem cur-mod lex-env st1)))
+        (t (xac-v-collect-obs-loop rem cur-mod lex-env st))))))
+
+;; Extract complete obligation summary `#(ob-ids contracts laws user-thms has-nonrt has-tg decl-contract-ids)` from parsed forms.
+(def xac-v-extract-obligations ((forms (list any))) -> vec
+  (let* ((lex-env (tv/tv-build-lex-env forms))
+         (st (xac-v-collect-obs-loop forms nil lex-env (vec (map) 0 0 0 nil nil (map) nil)))
+         (has-nr (or (at st 4) (xac-v-any-in-maps-p (at st 7) (at st 0) (at st 6)))))
+    (vec (at st 0) (at st 1) (at st 2) (at st 3) has-nr (at st 5) (at st 6))))
+
+;; Collect exact multiset/map of qualified `(module, name)` ordinary definitions in parsed forms.
+(def- xac-v-collect-def-ids ((forms any) (cur-mod any) (acc (map str i64))) -> (map str i64)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+         (let ((mname (string-downcase (str (cadr f)))))
+           (xac-v-collect-def-ids (cdr forms) cur-mod
+             (xac-v-collect-def-ids (cddr f) mname acc))))
+        ((and (pairp f) (xac-v-def-head-p (car f)))
+         (let ((nm (xac-v-def-name f cur-mod)))
+           (xac-v-collect-def-ids (cdr forms) cur-mod
+             (if (stringp nm) (put acc nm (fx+ (get-or acc nm 0) 1)) acc))))
+        (t (xac-v-collect-def-ids (cdr forms) cur-mod acc))))))
+
+;; Check exact set equality between two string-set maps.
+(def xac-v-str-sets-eq-p ((a (map str bool)) (b (map str bool))) -> bool
+  (and (fx= (len a) (len b)) (xac-v-keys-subset-p (map-keys a) b)))
+
+;; True when every key in `ks` is present in HAMT set `b`.
+(def- xac-v-keys-subset-p ((ks (list str)) (b (map str bool))) -> bool
+  (cond ((null ks) t) ((not (has b (car ks))) nil) (t (xac-v-keys-subset-p (cdr ks) b))))
+
+;; Compute `(cons pruned-entry-defs map-req-mod-to-pruned-count)` from unpruned vs pruned qualified def counts.
+(def- xac-v-diff-pruned-defs ((ks (list str)) (u-map (map str i64)) (p-map (map str i64))
+                              (m2r (map str str)) (pe i64) (pi-map (map str i64))) -> (pair i64 (map str i64))
+  (if (null ks)
+    (cons pe pi-map)
+    (let* ((k (car ks))
+           (uc (get-or u-map k 0))
+           (pc (get-or p-map k 0))
+           (diff (if (fx> uc pc) (fx- uc pc) 0)))
+      (if (fx= diff 0)
+        (xac-v-diff-pruned-defs (cdr ks) u-map p-map m2r pe pi-map)
+        (let* ((sl (string-find k "/" 0))
+               (mname (if (fx> sl 0) (sub k 0 sl) nil))
+               (req (if (and (stringp mname) (has m2r mname)) (get m2r mname) nil)))
+          (if (stringp req)
+            (xac-v-diff-pruned-defs (cdr ks) u-map p-map m2r pe
+              (put pi-map req (fx+ (get-or pi-map req 0) diff)))
+            (xac-v-diff-pruned-defs (cdr ks) u-map p-map m2r (fx+ pe diff) pi-map)))))))
+
+;; Sum integer values for keys `ks` in map `m`.
+(def- xac-v-sum-map-vals ((ks (list str)) (m (map str i64)) (acc i64)) -> i64
+  (if (null ks) acc (xac-v-sum-map-vals (cdr ks) m (fx+ acc (get m (car ks))))))
+
+;; Prune `src-path` for verification, assert `unpruned_obligation_ids == pruned_obligation_ids`
+;; (`prune_check` / `prune_dropped_obligation`), and return `#(checker-path checker-sha unpruned-obs pruned-entry pruned-imp pi-map)`.
+(def xac-verdict-prune-and-check ((src-path str) (libs xac-StrSet) (m2r (map str str))
+                                  (dir str) (tag str)) -> (xac-Result any) (!fs !fs-ro !try)
+  (xac-let-ok ((src-bytes (tv/tv-read-reg-once src-path 67108864)))
+    (xac-let-ok-with (e (cons nil (cat "parse error in " src-path ": " e)))
+      ((uforms (xac-parse-lisp src-bytes)))
+      (let* ((uobs (xac-v-extract-obligations uforms))
+             (pr (xac-prune-verify-forms uforms libs))
+             (pforms (car pr))
+             (dropped (cdr pr)))
+        (if (fx= dropped 0)
+          (cons t (vec src-path (tv/tv-sha256-bytes src-bytes) uobs 0 0 (map)))
+          (let* ((pobs (xac-v-extract-obligations pforms))
+                 (text (format-program pforms))
+                 (dest (xac-path-join dir (cat tag "_pruned.aln"))))
+            (cond
+              ((or (not (xac-v-str-sets-eq-p (at uobs 0) (at pobs 0)))
+                   (not (xac-v-str-sets-eq-p (at uobs 6) (at pobs 6))))
+               (cons nil "prune_check:prune_dropped_obligation: pruner altered declared obligation IDs"))
+              (t
+               (xac-let-ok ((rt (xac-parse-lisp text)))
+                 (if (not (equal rt pforms))
+                   (cons nil "prune_check: pruned verification source changed a kept form")
+                   (let* ((_w (write-file dest text))
+                          (udefs (xac-v-collect-def-ids uforms nil (map)))
+                          (pdefs (xac-v-collect-def-ids pforms nil (map)))
+                          (dr (xac-v-diff-pruned-defs (map-keys udefs) udefs pdefs m2r 0 (map)))
+                          (pe (car dr))
+                          (pim (cdr dr))
+                          (pi (xac-v-sum-map-vals (map-keys pim) pim 0)))
+                     (cons t (vec dest (tv/tv-sha256-bytes text) uobs pe pi pim)))))))))))))
+
+;; ============================================================================
+;; Section 4: Lean Prefix Vetting, Shared-Lib/Init-Olean Hashing & TCB Collector
+;; ============================================================================
+
+;; Parse `lean_version` and `lean_commit` from `lean --version` output, failing closed if unparseable.
+(def xac-v-parse-lean-version ((txt str)) -> (xac-Result any)
+  (let ((vp (xac-str-find-from txt "version " 0)))
+    (if (fx< vp 0)
+      (cons nil "cannot parse Lean version from lean --version")
+      (let* ((vs (fx+ vp 8))
+             (ve (xac-v-scan-until-sep txt vs (len txt)))
+             (ver (sub txt vs ve))
+             (cp (xac-str-find-from txt "commit " ve))
+             (com (if (fx>= cp 0)
+                    (let* ((cs (fx+ cp 7))
+                           (ce (xac-v-scan-until-sep txt cs (len txt)))
+                           (cand (sub txt cs ce)))
+                      (if (tv/tv-hex40-p cand) cand nil))
+                    nil)))
+        (if (tv/tv-semver-p ver)
+          (cons t (cons ver com))
+          (cons nil (cat "invalid Lean version token: " ver)))))))
+
+;; Advance index `i` until ASCII whitespace, comma, or `)`.
+(def- xac-v-scan-until-sep ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((c (at s i)))
+      (if (or (fx= c 44) (fx= c 41) (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9))
+        i
+        (xac-v-scan-until-sep s (fx+ i 1) n)))))
+
+;; Check whether `p` is equal to or strictly inside `prefix/`.
+(def- xac-v-within-prefix-p ((p str) (prefix str)) -> bool
+  (or (equal p prefix)
+      (and (fx> (len p) (len prefix))
+           (equal (sub p 0 (len prefix)) prefix)
+           (fx= (at p (len prefix)) 47))))
+
+;; Hash a list of `(rel . full)` entries under `root`: regular files as `"F <rel> <sha>\n"`,
+;; symlinks as `"L <rel> <target>\n"` (failing closed on any symlink escaping `root`).
+(def- xac-v-hash-tree-entries ((root str) (entries (list (pair str str))) (acc (list str))) -> (xac-Result str) (!fs !fs-ro !try)
+  (if (null entries)
+    (cons t (tv/tv-sha256-bytes (bytes-concat (reverse acc))))
+    (let* ((rel (car (car entries)))
+           (full (cdr (car entries)))
+           (rl (xa-try (lambda () (sys-readlink full))))
+           (tgt (if (and (vecp rl) (eq (at rl 0) 'ok)) (at rl 1) nil)))
+      (if (stringp tgt)
+        (let ((rp (xac-realpath full)))
+          (if (and (stringp rp) (xac-v-within-prefix-p rp root))
+            (xac-v-hash-tree-entries root (cdr entries) (cons (cat "L " rel " " tgt "\n") acc))
+            (cons nil (cat "Lean toolchain symlink escapes prefix: " full " -> " tgt))))
+        (xac-let-ok ((sha (tv/tv-sha256-file full)))
+          (xac-v-hash-tree-entries root (cdr entries) (cons (cat "F " rel " " sha "\n") acc)))))))
+
+;; Sort comparator ordering `(rel . full)` tree entries ascending by relative path.
+(def- xac-v-entry-lt ((a any) (b any)) -> bool (tv/tv-str-lt (car a) (car b)))
+
+;; True when filename `name` ends with `.so` or contains `.so.`.
+(def- xac-v-is-so-name-p ((name str)) -> bool
+  (or (xac-str-ends-with-p name ".so") (fx>= (xac-str-find-from name ".so." 0) 0)))
+
+;; Collect shared-library entries (`*.so*`) under `<prefix>/<subd>`.
+(def- xac-v-collect-dir-so ((prefix str) (subd str) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+  (let* ((dir (xac-path-join prefix subd))
+         (rr (xa-try (lambda () (sys-readdir dir)))))
+    (if (not (and (vecp rr) (eq (at rr 0) 'ok)))
+      acc
+      (xac-v-filter-so (at rr 1) subd dir acc))))
+
+;; Filter directory entries matching `*.so` / `*.so.*` into `(rel . full)` pairs.
+(def- xac-v-filter-so ((names (list str)) (subd str) (dir str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null names) acc
+    (let ((nm (car names)))
+      (xac-v-filter-so (cdr names) subd dir
+        (if (xac-v-is-so-name-p nm) (cons (cons (cat subd "/" nm) (xac-path-join dir nm)) acc) acc)))))
+
+;; True when filename `name` is an Init `.olean*` or `.ir*` artifact.
+(def- xac-v-want-init-p ((name str)) -> bool
+  (or (fx>= (xac-str-find-from name ".olean" 0) 0) (fx>= (xac-str-find-from name ".ir" 0) 0)))
+
+;; Recursively walk `dir` (`rel-dir` relative to `prefix`) collecting Init `.olean*` / `.ir*` files.
+(def- xac-v-walk-init-dir ((prefix str) (rel-dir str) (dir str) (depth i64) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+  (if (fx> depth 16)
+    acc
+    (let ((rr (xa-try (lambda () (sys-readdir dir)))))
+      (if (not (and (vecp rr) (eq (at rr 0) 'ok)))
+        acc
+        (xac-v-walk-init-items prefix rel-dir dir depth (at rr 1) acc)))))
+
+;; Recursively traverse `Init/` directory entries collecting `.olean*` and `.ir*` files.
+(def- xac-v-walk-init-items ((prefix str) (rel-dir str) (dir str) (depth i64) (names (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+  (if (null names) acc
+    (let* ((nm (car names))
+           (full (xac-path-join dir nm))
+           (rel (cat rel-dir "/" nm)))
+      (cond
+        ((or (equal nm ".") (equal nm ".."))
+         (xac-v-walk-init-items prefix rel-dir dir depth (cdr names) acc))
+        ((and (not (xac-symlink-p full)) (xac-dir-p full))
+         (xac-v-walk-init-items prefix rel-dir dir depth (cdr names)
+           (xac-v-walk-init-dir prefix rel full (fx+ depth 1) acc)))
+        ((xac-v-want-init-p nm)
+         (xac-v-walk-init-items prefix rel-dir dir depth (cdr names) (cons (cons rel full) acc)))
+        (t (xac-v-walk-init-items prefix rel-dir dir depth (cdr names) acc))))))
+
+;; Collect Init.olean* / Init.ir* at lib/lean/ top level plus Init/**/*.olean* / Init/**/*.ir*.
+(def- xac-v-collect-init-entries ((prefix str)) -> (list (pair str str)) (!fs-ro !try)
+  (let* ((base (xac-path-join prefix "lib/lean"))
+         (rr (xa-try (lambda () (sys-readdir base))))
+         (top (if (and (vecp rr) (eq (at rr 0) 'ok))
+                (xac-v-filter-top-init (at rr 1) base nil)
+                nil))
+         (sub-dir (xac-path-join base "Init"))
+         (sub-all (if (and (not (xac-symlink-p sub-dir)) (xac-dir-p sub-dir))
+                    (xac-v-walk-init-dir prefix "lib/lean/Init" sub-dir 0 top)
+                    top)))
+    (car (tv/tv-msort-with-key sub-all xac-v-entry-lt))))
+
+;; Filter top-level `lib/lean/` entries for `Init.olean*` and `Init.ir*`.
+(def- xac-v-filter-top-init ((names (list str)) (base str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null names) acc
+    (let ((nm (car names)))
+      (xac-v-filter-top-init (cdr names) base
+        (if (or (xac-str-starts-with-p nm "Init.olean") (xac-str-starts-with-p nm "Init.ir"))
+          (cons (cons (cat "lib/lean/" nm) (xac-path-join base nm)) acc)
+          acc)))))
+
+;; Collect full file paths from `(rel . full)` tree entries for publication preflight.
+(def- xac-v-entry-paths ((ents (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null ents) acc (xac-v-entry-paths (cdr ents) (cons (cdr (car ents)) acc))))
+
+;; Resolve vetted real Lean installation via `lean --print-prefix`, parse version/commit, and hash closure.
+;; Returns `(cons t #(lean-real real-prefix lean-ver lean-com bin-sha so-sha init-sha lean-consumed-paths))`.
+(def xac-verdict-resolve-lean ((lean-probe str)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (let* ((ex-p (sys-exec (list lean-probe "--print-prefix") ""))
+         (raw-pfx (if (fx= (car ex-p) 0) (xac-trim (nth 1 ex-p)) "")))
+    (if (fx= (len raw-pfx) 0)
+      (cons nil "lean --print-prefix failed")
+      (let* ((real-pfx (xac-realpath raw-pfx))
+             (lean-real (if (stringp real-pfx) (xac-path-join real-pfx "bin/lean") nil)))
+        (if (or (null lean-real) (not (xac-regular-file-p lean-real)))
+          (cons nil (cat "resolved Lean binary missing under prefix: " raw-pfx))
+          ;; Vet lean-real ownership/permissions via xac-sh-trust-fns (`chk_hit`).
+          (let* ((vet-sh (cat (xac-sh-trust-fns) "; chk_hit \"$1\""))
+                 (ex-v (sys-exec (list "/bin/sh" "-c" vet-sh "_" lean-real) "")))
+            (if (not (fx= (car ex-v) 0))
+              (cons nil (cat "resolved Lean binary failed trust check: " lean-real))
+              (let* ((ex-ver (sys-exec (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C" lean-real "--version") "")))
+                (if (not (fx= (car ex-ver) 0))
+                  (cons nil "lean --version failed")
+                  (xac-let-ok ((vc (xac-v-parse-lean-version (cat (nth 1 ex-ver) "\n" (nth 2 ex-ver))))
+                               (bin-sha (tv/tv-sha256-file lean-real)))
+                    (let* ((so0 (xac-v-collect-dir-so real-pfx "lib" nil))
+                           (so1 (xac-v-collect-dir-so real-pfx "lib/lean" so0))
+                           (so-sorted (car (tv/tv-msort-with-key so1 xac-v-entry-lt)))
+                           (init-sorted (xac-v-collect-init-entries real-pfx))
+                           (lpaths (cons lean-real (xac-v-entry-paths so-sorted (xac-v-entry-paths init-sorted nil)))))
+                      (xac-let-ok ((so-sha (xac-v-hash-tree-entries real-pfx so-sorted nil))
+                                   (init-sha (xac-v-hash-tree-entries real-pfx init-sorted nil)))
+                        (cons t (vec lean-real real-pfx (car vc) (cdr vc) bin-sha so-sha init-sha lpaths))))))))))))))
+
+;; Hash `<opt-dir>/alien_opt_rules.olean*` + `.ir*` deterministically for `tcb["alien-opt-rules-olean"]`.
+(def xac-v-hash-opt-rules-olean ((opt-dir str)) -> (xac-Result str) (!fs !fs-ro !try)
+  (let ((rr (xa-try (lambda () (sys-readdir opt-dir)))))
+    (if (not (and (vecp rr) (eq (at rr 0) 'ok)))
+      (cons nil "cannot read opt staging directory for alien_opt_rules.olean")
+      (let* ((ents (xac-v-filter-opt-olean (at rr 1) opt-dir nil))
+             (sorted (car (tv/tv-msort-with-key ents xac-v-entry-lt))))
+        (if (null sorted)
+          (cons nil "alien_opt_rules.olean not produced in opt staging directory")
+          (xac-v-hash-tree-entries opt-dir sorted nil))))))
+
+;; Filter `<opt-dir>` entries for `alien_opt_rules.olean*` and `alien_opt_rules.ir*`.
+(def- xac-v-filter-opt-olean ((names (list str)) (dir str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null names) acc
+    (let ((nm (car names)))
+      (xac-v-filter-opt-olean (cdr names) dir
+        (if (or (xac-str-starts-with-p nm "alien_opt_rules.olean")
+                (xac-str-starts-with-p nm "alien_opt_rules.ir"))
+          (cons (cons nm (xac-path-join dir nm)) acc)
+          acc)))))
+
+;; Check whether tool `path` resolves directly beside `real-self-dir` AND is a static PT_INTERP-free ET_EXEC ELF64.
+(def xac-v-sibling-static-elf-p ((path str) (real-self-dir str)) -> bool (!fs !fs-ro !try)
+  (let ((rp (xac-realpath path)))
+    (and (stringp rp)
+         (equal (xac-dirname rp) real-self-dir)
+         (tv/tv-static-elf64-p rp))))
+
+;; ============================================================================
+;; Section 5: Host-Safe Two-File Publication Protocol (<stem>.verdict.{axioms,tcb})
+;; ============================================================================
+
+;; Return `(cons t (dev-ino-str))` for existing path, `(cons 'enoent nil)` on confirmed ENOENT, or `(cons nil err)`.
+(def- xac-v-dev-ino ((path str)) -> (pair any any) (!fs-ro !exec !try)
+  (let* ((sr (xa-try (lambda () (sys-lstat path)))))
+    (cond
+      ((and (vecp sr) (eq (at sr 0) 'ok) (null (at sr 1)))
+       (cons 'enoent nil))
+      ((and (vecp sr) (eq (at sr 0) 'ok))
+       (let ((ex (sys-exec (list "/usr/bin/stat" "-Lc" "%d:%i" "--" path) "")))
+         (if (fx= (car ex) 0)
+           (cons t (xac-trim (nth 1 ex)))
+           (cons nil (cat "stat failed on " path)))))
+      (t (cons nil (cat "cannot access destination path (permission or stat error): " path))))))
+
+;; Parse newline-delimited `dev:ino` lines from batched `stat -Lc %d:%i` into a lookup map.
+(def- xac-v-parse-di-lines ((s str) (i i64) (n i64) (dm (map str bool))) -> (map str bool)
+  (if (fx>= i n)
+    dm
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx< nl 0) n nl))
+           (ln (xac-trim (sub s i end)))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (xac-v-parse-di-lines s nxt n (if (fx> (len ln) 0) (put dm ln t) dm)))))
+
+;; Collect canonical paths (fail-closed if any consumed path cannot resolve) and optional batched `(dev, ino)` map.
+(def- xac-v-collect-consumed-canon ((paths (list str)) (cm (map str bool)) (rpaths (list str))) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (null paths)
+    (cons t (cons cm (reverse rpaths)))
+    (let* ((p (car paths))
+           (rp (xac-realpath p)))
+      (if (not (stringp rp))
+        (cons nil (cat "publication preflight failed: cannot resolve consumed path " p))
+        (xac-v-collect-consumed-canon (cdr paths) (put cm rp t) (cons rp rpaths))))))
+
+;; Batch-stat `rpaths` in chunks of 128 via `/usr/bin/stat -Lc %d:%i -- ...`, failing closed on any error.
+(def- xac-v-take-n ((xs (list str)) (k i64) (acc (list str))) -> (pair (list str) (list str))
+  (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs)
+    (xac-v-take-n (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Batch-stat canonical consumed paths in chunks of 128 via `/usr/bin/stat -Lc %d:%i`, failing closed on errors.
+(def- xac-v-batch-stat-di ((rpaths (list str)) (dm (map str bool))) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (null rpaths)
+    (cons t dm)
+    (let* ((sp (xac-v-take-n rpaths 128 nil))
+           (chunk (car sp))
+           (ex (sys-exec (append (list "/usr/bin/stat" "-Lc" "%d:%i" "--") chunk) "")))
+      (if (not (fx= (car ex) 0))
+        (cons nil (cat "publication preflight stat failed on consumed TCB/input path: " (xac-trim (nth 2 ex))))
+        (xac-v-batch-stat-di (cdr sp) (xac-v-parse-di-lines (nth 1 ex) 0 (len (nth 1 ex)) dm))))))
+
+;; Verify destination `dest` is absent (confirmed ENOENT) or a plain regular file (never symlink/dir/special),
+;; not inside `real-pfx`, and does not alias any consumed path by canonical path or `(dev, ino)`.
+;; Returns `(cons t (cons canon-path dev-ino-or-nil))`.
+(def- xac-v-check-dest ((dest str) (real-pfx any) (consumed-canon (map str bool)) (consumed-di (map str bool))) -> (xac-Result any) (!fs-ro !exec !try)
+  (let* ((dir (xac-dirname dest))
+         (rdir (xac-realpath dir)))
+    (cond
+      ((or (null rdir) (not (xac-dir-p rdir)))
+       (cons nil (cat "parent directory does not exist or is inaccessible: " dir)))
+      ((xac-symlink-p dest)
+       (cons nil (cat "refusing symlink destination: " dest)))
+      (t
+       (let ((canon (xac-path-join rdir (tv/tv-base-name dest)))
+             (di (xac-v-dev-ino dest)))
+         (cond
+           ((and (stringp real-pfx) (xac-v-within-prefix-p canon real-pfx))
+            (cons nil (cat "refusing destination inside Lean toolchain prefix: " dest)))
+           ((has consumed-canon canon)
+            (cons nil (cat "destination aliases a consumed input or TCB file: " dest)))
+           ((eq (car di) 'enoent) (cons t (cons canon nil)))
+           ((null (car di)) (cons nil (cdr di)))
+           ((not (xac-regular-file-p dest))
+            (cons nil (cat "destination exists and is not a regular file: " dest)))
+           ((has consumed-di (cdr di))
+            (cons nil (cat "destination hardlink aliases a consumed input or TCB file: " dest)))
+           (t (cons t (cons canon (cdr di))))))))))
+
+;; Looping `fd-pwrite` advancing offset until every byte is written (fail-closed on <= 0).
+(def- xac-v-pwrite-all ((fd i64) (data str) (off i64) (n i64)) -> (xac-Result any) (!fs !try)
+  (if (fx>= off n)
+    (cons t nil)
+    (let* ((chunk (if (fx= off 0) data (sub data off n)))
+           (w (fd-pwrite fd chunk off)))
+      (if (fx<= w 0)
+        (cons nil (cat "fd-pwrite failed (rc=" (str w) ")"))
+        (xac-v-pwrite-all fd data (+ off w) n)))))
+
+;; Write `data` safely into `stage-dir/name` using O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW (78), mode 0600,
+;; verify SHA-256 on open fd, fdatasync, close, chmod 0644.
+(def- xac-v-write-staged ((stage-dir str) (name str) (data str) (want-sha str)) -> (xac-Result str) (!fs !fs-ro !exec !try)
+  (let* ((p (xac-path-join stage-dir name))
+         (fd (fd-open p 78 384)))
+    (if (fx< fd 0)
+      (cons nil (cat "cannot create staged sidecar " p " (errno " (str (fx- 0 fd)) ")"))
+      (let ((wr (xac-v-pwrite-all fd data 0 (len data))))
+        (if (null (car wr))
+          (progn (fd-close fd) wr)
+          (let ((hr (tv/tv-sha256-fd fd)))
+            (if (or (null (car hr)) (not (equal (cdr hr) want-sha)))
+              (progn (fd-close fd) (cons nil "staged sidecar SHA-256 readback mismatch"))
+              (let ((sr (fd-fdatasync fd)))
+                (fd-close fd)
+                (if (fx< sr 0)
+                  (cons nil "fd-fdatasync failed on staged sidecar")
+                  (let ((ex-ch (sys-exec (list "/usr/bin/chmod" "0644" "--" p) "")))
+                    (if (fx= (car ex-ch) 0)
+                      (cons t p)
+                      (cons nil "chmod 0644 failed on staged sidecar"))))))))))))
+
+;; Host-safe two-file publication: preflight -> umask-safe 0700 + UID staging on dirname(stem)
+;; -> O_EXCL write + readback SHA-256 + fdatasync -> rename P_ax first, P_tcb second (no rollback unlink).
+(def xac-verdict-publish ((stem str) (ax-bytes str) (tcb-bytes str) (consumed (list str)) (real-pfx any)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (let* ((p-ax (cat stem ".verdict.axioms"))
+         (p-tcb (cat stem ".verdict.tcb"))
+         (ex-ax (not (eq (car (xac-v-dev-ino p-ax)) 'enoent)))
+         (ex-tcb (not (eq (car (xac-v-dev-ino p-tcb)) 'enoent))))
+    (xac-let-ok ((cc (xac-v-collect-consumed-canon consumed (map) nil))
+                 (dm (if (or ex-ax ex-tcb) (xac-v-batch-stat-di (cdr cc) (map)) (cons t (map))))
+                 (r-ax (xac-v-check-dest p-ax real-pfx (car cc) dm))
+                 (r-tcb (xac-v-check-dest p-tcb real-pfx (car cc) dm)))
+      (let ((c-ax (car r-ax)) (di-ax (cdr r-ax))
+            (c-tcb (car r-tcb)) (di-tcb (cdr r-tcb)))
+        (cond
+          ((equal c-ax c-tcb)
+           (cons nil "verdict axioms and tcb destinations alias"))
+          ((and (stringp di-ax) (stringp di-tcb) (equal di-ax di-tcb))
+           (cons nil "verdict axioms and tcb destinations are hardlinked to the same inode"))
+          (t
+           (let* ((pdir (xac-realpath (xac-dirname p-ax)))
+                  (tmpl (xac-path-join pdir ".alien_verdict.XXXXXXXX"))
+                  (mk-sh (cat (xac-sh-trust-fns) "; umask 077 && d=$(/usr/bin/mktemp -d \"$1\") || exit 1; if /usr/bin/chmod 0700 -- \"$d\" && chk \"$d\"; then printf '%s' \"$d\"; else /bin/rmdir -- \"$d\" 2>/dev/null || /usr/bin/rm -rf -- \"$d\" 2>/dev/null || true; exit 1; fi"))
+                  (ex-mk (sys-exec (list "/bin/sh" "-c" mk-sh "_" tmpl) ""))
+                  (sdir (if (fx= (car ex-mk) 0) (xac-trim (nth 1 ex-mk)) "")))
+             (if (or (fx= (len sdir) 0) (not (xac-dir-p sdir)))
+               (cons nil (cat "cannot create private 0700 staging dir in " pdir))
+               (let ((lst (xac-try-lstat sdir)))
+                 (if (or (null lst) (not (fx= (fxand (nth 2 lst) 511) 448)))
+                   (progn (xac-rm-temp-dir sdir) (cons nil "staging dir failed 0700 mode verification"))
+                   (let ((wax (xac-v-write-staged sdir "axioms" ax-bytes (tv/tv-sha256-bytes ax-bytes)))
+                         (wtcb (xac-v-write-staged sdir "tcb" tcb-bytes (tv/tv-sha256-bytes tcb-bytes))))
+                     (cond
+                       ((null (car wax)) (progn (xac-rm-temp-dir sdir) wax))
+                       ((null (car wtcb)) (progn (xac-rm-temp-dir sdir) wtcb))
+                       (t
+                        (let ((r1 (xa-try (lambda () (sys-rename (cdr wax) p-ax)))))
+                          (if (not (and (vecp r1) (eq (at r1 0) 'ok)))
+                            (progn (xac-rm-temp-dir sdir) (cons nil (cat "rename failed for " p-ax)))
+                            (let ((r2 (xa-try (lambda () (sys-rename (cdr wtcb) p-tcb)))))
+                              (xac-rm-temp-dir sdir)
+                              (if (and (vecp r2) (eq (at r2 0) 'ok))
+                                (cons t (cons p-ax p-tcb))
+                                ;; Deliberately do NOT unlink shared p-ax on second rename failure.
+                                (cons nil (cat "rename failed for commit marker " p-tcb)))))))))))))))))))

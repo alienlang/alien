@@ -1,0 +1,926 @@
+;;; Standalone trust-verdict sidecar auditor (Modes 1, 2, 3a, 3b, and --schema-only).
+;;; Usage: alien-run --lib-dir lib tools/scripts/verify_verdict_sidecars.aln --stem <stem> ...
+
+(import trust_verdict :as tv)
+
+;; ============================================================================
+;; Section 1: Small Path, Env, S-expr, and Process Helpers
+;; ============================================================================
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- vvs-trim ((s str)) -> str
+  (let* ((n (len s))
+         (lo (vvs-trim-lo s 0 n))
+         (hi (vvs-trim-hi s lo n)))
+    (sub s lo hi)))
+
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- vvs-ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Scan forward past leading ASCII whitespace in `s`.
+(def- vvs-trim-lo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (vvs-ws-p (at s i))) (vvs-trim-lo s (fx+ i 1) n) i))
+
+;; Scan backward past trailing ASCII whitespace in `s`.
+(def- vvs-trim-hi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (vvs-ws-p (at s (fx- hi 1)))) (vvs-trim-hi s lo (fx- hi 1)) hi))
+
+;; Find index of final `/` in `s`, or -1.
+(def- vvs-last-slash ((s str) (i i64) (n i64) (last i64)) -> i64
+  (if (fx>= i n) last (vvs-last-slash s (fx+ i 1) n (if (fx= (at s i) 47) i last))))
+
+;; Return parent directory path of `p`.
+(def- vvs-dirname ((p str)) -> str
+  (let ((sl (vvs-last-slash p 0 (len p) -1)))
+    (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub p 0 sl)))))
+
+;; Join directory path `a` and relative component `b`.
+(def- vvs-path-join ((a str) (b str)) -> str
+  (cond
+    ((fx= (len a) 0) b)
+    ((equal a "/") (cat "/" b))
+    ((fx= (at a (fx- (len a) 1)) 47) (cat a b))
+    (t (cat a "/" b))))
+
+;; Resolve canonical absolute path of `p` via `/usr/bin/readlink -f`, or nil.
+(def- vvs-realpath ((p str)) -> any (!fs-ro !exec !try)
+  (let ((ex (sys-exec (list "/usr/bin/readlink" "-f" "--" p) "")))
+    (if (fx= (car ex) 0)
+      (let ((r (vvs-trim (nth 1 ex))))
+        (if (fx> (len r) 0) r nil))
+      nil)))
+
+;; Invoke `sys-lstat` safely returning stat list or nil.
+(def- vvs-lstat ((p str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat p)))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil)))
+
+;; True when `p` exists and is a directory.
+(def- vvs-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat p)))))
+    (and (vecp r) (eq (at r 0) 'ok) (not (null (at r 1))) (not (null (nth 3 (at r 1)))))))
+
+;; True when `p` exists and is a regular file.
+(def- vvs-reg-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat p)))))
+    (and (vecp r) (eq (at r 0) 'ok) (not (null (at r 1)))
+         (fx= (fxand (nth 2 (at r 1)) 61440) 32768))))
+
+;; True when `p` is a symbolic link.
+(def- vvs-symlink-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (vvs-lstat p)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; Read environment variable `name` directly from `/proc/self/environ` without forking.
+(def- vvs-getenv ((name str)) -> any (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
+      nil
+      (vvs-proc-env-find (at pr 1) 0 (len (at pr 1)) name (len name)))))
+
+;; Scan NUL-delimited `/proc/self/environ` buffer for `name=value`.
+(def- vvs-proc-env-find ((buf str) (pos i64) (n i64) (name str) (nlen i64)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen nlen) (fx= (at buf (fx+ pos nlen)) 61)
+               (equal (sub buf pos (fx+ pos nlen)) name))
+        (sub buf (fx+ pos (fx+ nlen 1)) end)
+        (vvs-proc-env-find buf (fx+ end 1) n name nlen)))))
+
+;; ============================================================================
+;; Section 2: Transitive Import Closure Re-Resolution (Mode 1)
+;; ============================================================================
+
+;; Split dotted module name `s` into path segments on `.`.
+(def- vvs-split-dots ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s seg n) acc)))
+    ((fx= (at s i) 46) (vvs-split-dots s (fx+ i 1) n (fx+ i 1) (cons (sub s seg i) acc)))
+    (t (vvs-split-dots s (fx+ i 1) n seg acc))))
+
+;; Probe dotted module segments under `root` refusing any symlink segment (matching xa_cli_bundle.aln).
+(def- vvs-probe-segs ((cur str) (segs (list str))) -> (pair sym any) (!fs-ro !try)
+  (if (null segs)
+    (cons 'missing nil)
+    (let* ((last-p (null (cdr segs)))
+           (next-p (vvs-path-join cur (if last-p (cat (car segs) ".aln") (car segs))))
+           (st (vvs-lstat next-p)))
+      (cond
+        ((null st) (cons 'missing nil))
+        ((fx= (fxand (nth 2 st) 61440) 40960)
+         (cons 'sec (cat "refusing symlinked module path: " next-p)))
+        (last-p
+         (if (fx= (fxand (nth 2 st) 61440) 32768)
+           (cons 'ok next-p)
+           (cons 'sec (cat "module path is not a regular file: " next-p))))
+        ((null (nth 3 st)) (cons 'missing nil))
+        (t (vvs-probe-segs next-p (cdr segs)))))))
+
+;; Locate module file for `mname` checking adjacent `entry-dir` before `--lib-dir`.
+(def- vvs-find-mod-file ((mname str) (entry-dir str) (lib-dir any)) -> (pair bool str) (!fs-ro !try)
+  (if (not (tv/tv-mod-name-p mname))
+    (cons nil (cat "invalid module name: " mname))
+    (let* ((segs (vvs-split-dots mname 0 (len mname) 0 nil))
+           (r1 (vvs-probe-segs entry-dir segs)))
+      (cond
+        ((eq (car r1) 'ok) (cons t (cdr r1)))
+        ((eq (car r1) 'sec) (cons nil (cdr r1)))
+        ((stringp lib-dir)
+         (let ((r2 (vvs-probe-segs lib-dir segs)))
+           (cond
+             ((eq (car r2) 'ok) (cons t (cdr r2)))
+             ((eq (car r2) 'sec) (cons nil (cdr r2)))
+             (t (cons nil (cat "module '" mname "' not found in " entry-dir " or " lib-dir))))))
+        (t (cons nil (cat "module '" mname "' not found in " entry-dir)))))))
+
+;; Collect inline `(module M ...)` declarations and `(import M ...)` requests from parsed forms.
+(def- vvs-scan-forms ((forms any) (inlines (map str bool)) (imps (list str)) (seen (map str bool))) -> vec
+  (if (not (pairp forms))
+    (vec inlines (reverse imps))
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+         (let* ((mn (string-downcase (str (cadr f))))
+                (sub (vvs-scan-mod-imports (cddr f) mn imps seen)))
+           (vvs-scan-forms (cdr forms) (put inlines mn t) (car sub) (cdr sub))))
+        ((and (pairp f) (eq (car f) 'import) (pairp (cdr f)) (symbolp (cadr f)))
+         (let ((nm (string-downcase (str (cadr f)))))
+           (if (has seen nm)
+             (vvs-scan-forms (cdr forms) inlines imps seen)
+             (vvs-scan-forms (cdr forms) inlines (cons nm imps) (put seen nm t)))))
+        (t (vvs-scan-forms (cdr forms) inlines imps seen))))))
+
+;; Scan `(import ...)` forms inside a `(module ...)` body.
+(def- vvs-scan-mod-imports ((forms any) (cur str) (imps (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
+  (if (not (pairp forms))
+    (cons imps seen)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'import) (pairp (cdr f)) (symbolp (cadr f)))
+        (let ((nm (string-downcase (str (cadr f)))))
+          (if (or (equal nm cur) (has seen nm))
+            (vvs-scan-mod-imports (cdr forms) cur imps seen)
+            (vvs-scan-mod-imports (cdr forms) cur (cons nm imps) (put seen nm t))))
+        (vvs-scan-mod-imports (cdr forms) cur imps seen)))))
+
+;; Filter imported module names excluding inline-declared modules.
+(def- vvs-filter-ext ((imps (list str)) (inlines (map str bool)) (acc (list str))) -> (list str)
+  (if (null imps) (reverse acc)
+    (vvs-filter-ext (cdr imps) inlines
+      (if (has inlines (car imps)) acc (cons (car imps) acc)))))
+
+;; Check whether `path` is a regular file executable by the current user via kernel eaccess (`[ -x ]`).
+(def- vvs-exec-p ((path str)) -> bool (!fs-ro !exec !try)
+  (let ((st (xa-try (lambda () (sys-stat path)))))
+    (and (vecp st) (eq (at st 0) 'ok) (pairp (at st 1))
+         (fx= (fxand (nth 2 (at st 1)) 61440) 32768)
+         (not (fx= (fxand (nth 2 (at st 1)) 73) 0))
+         (fx= (car (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))))
+
+;; Verify sibling helper `path` is a canonical non-symlink regular executable inside `sdir`.
+(def- vvs-sibling-exec-p ((path str) (sdir str)) -> bool (!fs-ro !exec !try)
+  (and (not (vvs-symlink-p path))
+       (vvs-exec-p path)
+       (let ((rp (vvs-realpath path)))
+         (and (stringp rp) (equal (vvs-dirname rp) sdir)))))
+
+;; Strip leading `#!...` shebang line if present before `parse-lisp`.
+(def- vvs-strip-shebang ((s str)) -> str
+  (if (and (fx>= (len s) 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (string-find s "\n" 0)))
+      (if (fx>= nl 0) (sub s (fx+ nl 1) (len s)) ""))
+    s))
+
+;; True when symbol `h` is one of Alien's four ordinary definition heads.
+(def- vvs-def-head-p ((h any)) -> bool
+  (and (symbolp h) (or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local))))
+
+;; True when `f` is a constrained generic `(def (g (a T) ...) ...)` or `(def (g a :where ...) ...)` form.
+(def- vvs-cgen-p ((f any)) -> bool
+  (and (pairp f) (vvs-def-head-p (car f)) (pairp (cdr f)) (pairp (cadr f))
+       (let ((tail (cdr (cadr f))))
+         (vvs-cgen-tail-p tail))))
+
+;; Check whether generic header tail contains a `:where` clause or a `(v Trait ...)` bound binder.
+(def- vvs-cgen-tail-p ((xs any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (equal (string-downcase (str (car xs))) ":where")) t)
+    ((and (pairp (car xs)) (symbolp (car (car xs))) (pairp (cdr (car xs)))) t)
+    (t (vvs-cgen-tail-p (cdr xs)))))
+
+;; Qualify symbol `sym` with `cur-mod` when `cur-mod` is non-nil and `sym` has no `'/'`.
+(def- vvs-qual-sym ((sym any) (cur-mod any)) -> str
+  (let ((low (string-downcase (str sym))))
+    (if (and (stringp cur-mod) (fx> (len cur-mod) 0) (fx< (string-find low "/" 0) 0))
+      (cat cur-mod "/" low)
+      low)))
+
+;; Scan parsed forms for contracted trait methods, contracted constrained generics, and parameterized impls.
+;; Uses shared `tv/tv-param-impl-p`, `tv/tv-resolve-trait`, and `tv/tv-form-has-contract-p` with export-aware `lex-env`.
+(def- vvs-scan-nonrt-forms ((forms any) (cur-mod any) (lex-env vec)
+                            (has-nr bool) (ct (map str bool)) (pt (list str))) -> (vec any)
+  (if (not (pairp forms))
+    (vec has-nr ct pt)
+    (let ((f (car forms)) (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+         (let ((s (vvs-scan-nonrt-forms (cddr f) (string-downcase (str (cadr f))) lex-env has-nr ct pt)))
+           (vvs-scan-nonrt-forms rem cur-mod lex-env (at s 0) (at s 1) (at s 2))))
+        ((and (pairp f) (eq (car f) 'trait) (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+         (let ((tq (vvs-qual-sym (car (cadr f)) cur-mod))
+               (tps (tv/tv-hdr-tparams (cadr f))))
+           (vvs-scan-nonrt-forms rem cur-mod lex-env has-nr (vvs-scan-trait-ct (cddr f) cur-mod tq lex-env tps ct) pt)))
+        ((tv/tv-param-impl-p f)
+         (let* ((tq (tv/tv-resolve-trait (car (nth 2 f)) cur-mod lex-env))
+                (tps (tv/tv-pimpl-tparams f))
+                (s (vvs-scan-pimpl-body (cdr (cddr f)) cur-mod tq lex-env tps has-nr pt)))
+           (vvs-scan-nonrt-forms rem cur-mod lex-env (car s) ct (cdr s))))
+        ((and (vvs-cgen-p f) (tv/tv-form-has-contract-tp-p f nil cur-mod lex-env lex-env nil))
+         (vvs-scan-nonrt-forms rem cur-mod lex-env t ct pt))
+        (t (vvs-scan-nonrt-forms rem cur-mod lex-env has-nr ct pt))))))
+
+;; Collect contracted trait method keys `"tqual:mbase"` from a trait body.
+(def- vvs-scan-trait-ct ((ms any) (cur-mod any) (tq str) (lex-env vec) (tps any) (ct (map str bool))) -> (map str bool)
+  (if (not (pairp ms))
+    ct
+    (let ((m (car ms)))
+      (cond
+        ((not (and (pairp m) (symbolp (car m)))) (vvs-scan-trait-ct (cdr ms) cur-mod tq lex-env tps ct))
+        ((and (vvs-def-head-p (car m)) (pairp (cdr m)) (symbolp (cadr m)))
+         (vvs-scan-trait-ct (cdr ms) cur-mod tq lex-env tps
+           (if (tv/tv-form-has-contract-tp-p m nil cur-mod lex-env lex-env tps)
+             (put ct (cat tq ":" (tv/tv-base-name (string-downcase (str (cadr m))))) t)
+             ct)))
+        ((not (fx= (at (str (car m)) 0) 58))
+         (vvs-scan-trait-ct (cdr ms) cur-mod tq lex-env tps
+           (if (tv/tv-form-has-contract-tp-p m t cur-mod lex-env lex-env tps)
+             (put ct (cat tq ":" (tv/tv-base-name (string-downcase (str (car m))))) t)
+             ct)))
+        (t (vvs-scan-trait-ct (cdr ms) cur-mod tq lex-env tps ct))))))
+
+;; Record parameterized impl method keys `"tqual:mbase"` and detect locally contracted parameterized impl methods.
+(def- vvs-scan-pimpl-body ((ms any) (cur-mod any) (tq str) (lex-env vec) (tps any)
+                           (has-nr bool) (pt (list str))) -> (pair bool (list str))
+  (if (not (pairp ms))
+    (cons has-nr pt)
+    (let ((m (car ms)))
+      (if (and (pairp m) (vvs-def-head-p (car m)) (pairp (cdr m)) (symbolp (cadr m)))
+        (let ((k (cat tq ":" (tv/tv-base-name (string-downcase (str (cadr m)))))))
+          (vvs-scan-pimpl-body (cdr ms) cur-mod tq lex-env tps (or has-nr (tv/tv-form-has-contract-tp-p m nil cur-mod lex-env lex-env tps)) (cons k pt)))
+        (vvs-scan-pimpl-body (cdr ms) cur-mod tq lex-env tps has-nr pt)))))
+
+;; True when any parameterized impl method key in `pt` inherits a contract from `ct`.
+(def- vvs-any-key-in-p ((pt (list str)) (ct (map str bool))) -> bool
+  (cond ((null pt) nil) ((has ct (car pt)) t) (t (vvs-any-key-in-p (cdr pt) ct))))
+
+;; Merge all entry and imported parsed forms into one flat list for shared lexical environment construction.
+(def- vvs-all-bundle-forms ((ks (list str)) (live-map (map str vec)) (acc any)) -> any
+  (if (null ks)
+    acc
+    (vvs-all-bundle-forms (cdr ks) live-map (append (at (get live-map (car ks)) 3) acc))))
+
+;; Scan all imported files' parsed forms alongside the entry forms to recompute exact `has-nonrt`.
+(def- vvs-bundle-has-nonrt-p ((entry-forms any) (live-map (map str vec)) (lex-env vec)) -> bool
+  (let* ((ks (map-keys live-map))
+         (s0 (vvs-scan-nonrt-forms entry-forms nil lex-env nil (map) nil))
+         (s1 (vvs-scan-imp-nonrt ks live-map lex-env s0)))
+    (or (at s1 0) (vvs-any-key-in-p (at s1 2) (at s1 1)))))
+
+;; Fold `vvs-scan-nonrt-forms` over every imported module's parsed forms in `live-map`.
+(def- vvs-scan-imp-nonrt ((ks (list str)) (live-map (map str vec)) (lex-env vec) (st (vec any))) -> (vec any)
+  (if (null ks)
+    st
+    (vvs-scan-imp-nonrt (cdr ks) live-map lex-env
+      (vvs-scan-nonrt-forms (at (get live-map (car ks)) 3) nil lex-env (at st 0) (at st 1) (at st 2)))))
+
+;; Depth-first transitive import closure with cycle rejection, depth <= 64, count <= 256, and declared-module check.
+(def- vvs-dfs-one ((mname str) (visiting (map str bool)) (visited (map str bool)) (depth i64)
+                   (entry-dir str) (lib-dir any) (res (map str vec))) -> (pair bool any) (!fs !fs-ro !try)
+  (cond
+    ((has visiting mname) (cons nil (cat "cyclic module import detected: " mname)))
+    ((has visited mname) (cons t (cons visited res)))
+    ((fx> depth 64) (cons nil (cat "import depth exceeds 64 at module: " mname)))
+    ((fx>= (len res) 256) (cons nil "transitive import count exceeds 256"))
+    (t
+     (let ((fr (vvs-find-mod-file mname entry-dir lib-dir)))
+       (if (null (car fr))
+         fr
+         (let ((rd (tv/tv-read-reg-once (cdr fr) 67108864)))
+           (if (null (car rd))
+             rd
+             (let* ((mtxt (cdr rd))
+                    (pr (xa-try (lambda () (parse-lisp (vvs-strip-shebang mtxt))))))
+               (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
+                 (cons nil (cat "parse error in imported file " (cdr fr)))
+                 (let* ((sc (vvs-scan-forms (at pr 1) (map) nil (map)))
+                        (inlines (at sc 0))
+                        (dmods (tv/tv-msort-strings (map-keys inlines)))
+                        (ext (vvs-filter-ext (at sc 1) inlines nil))
+                        (rec (vec mname (tv/tv-sha256-bytes mtxt) dmods (at pr 1))))
+                   (if (not (has inlines mname))
+                     (cons nil (cat "imported file does not declare requested module " mname ": " (cdr fr)))
+                     (let ((subr (vvs-dfs-list ext (put visiting mname t) visited (fx+ depth 1)
+                                   entry-dir lib-dir (put res mname rec))))
+                       (if (null (car subr))
+                         subr
+                         (cons t (cons (put (car (cdr subr)) mname t) (cdr (cdr subr)))))))))))))))))
+
+;; Traverse a list of module names under `vvs-dfs-one`.
+(def- vvs-dfs-list ((ms (list str)) (visiting (map str bool)) (visited (map str bool)) (depth i64)
+                    (entry-dir str) (lib-dir any) (res (map str vec))) -> (pair bool any) (!fs !fs-ro !try)
+  (if (null ms)
+    (cons t (cons visited res))
+    (let ((r1 (vvs-dfs-one (car ms) visiting visited depth entry-dir lib-dir res)))
+      (if (null (car r1))
+        r1
+        (vvs-dfs-list (cdr ms) visiting (car (cdr r1)) depth entry-dir lib-dir (cdr (cdr r1)))))))
+
+;; Verify Mode 1 transitive import closure AND exact source-recomputed `excluded_claims` (catching stripped
+;; `non_runtime_generic_instantiation_completeness` claims when `--source` is supplied).
+(def- vvs-check-imports ((src-path str) (src-bytes str) (lib-dir any) (tcb-obj any)) -> (pair bool str) (!fs !fs-ro !try)
+  (let ((pr (xa-try (lambda () (parse-lisp (vvs-strip-shebang src-bytes))))))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
+      (cons nil (cat "parse error in source file " src-path))
+      (let* ((sc (vvs-scan-forms (at pr 1) (map) nil (map)))
+             (ext (vvs-filter-ext (at sc 1) (at sc 0) nil))
+             (cr (vvs-dfs-list ext (map) (map) 0 (vvs-dirname src-path) lib-dir (map))))
+        (if (null (car cr))
+          cr
+          (let* ((live-map (cdr (cdr cr)))
+                 (imps (cdr (tv/tv-arr-items (tv/tv-obj-get tcb-obj "imported_sources")))))
+            (if (not (fx= (len live-map) (vvs-list-len imps 0)))
+              (cons nil (cat "imported_sources count mismatch: sidecar=" (str (vvs-list-len imps 0))
+                             " live=" (str (len live-map))))
+              (let ((mr (vvs-match-imps-loop imps live-map)))
+                (if (null (car mr))
+                  mr
+                  (let* ((mode (tv/tv-obj-get tcb-obj "mode"))
+                         (cl (tv/tv-obj-get tcb-obj "claims"))
+                         (optb (eq (tv/tv-obj-get cl "opt_certified") 'true))
+                         (pe (tv/tv-obj-get cl "pruned_entry_defs"))
+                         (pi (tv/tv-obj-get cl "pruned_imported_defs"))
+                         (has-ovrs (not (null (cdr (tv/tv-arr-items (tv/tv-obj-get tcb-obj "tool_overrides"))))))
+                         (comp (tv/tv-obj-get tcb-obj "tcb_closure_completeness"))
+                         (all-forms (vvs-all-bundle-forms (map-keys live-map) live-map (at pr 1)))
+                         (has-mac (tv/tv-forms-has-defmacro-p all-forms))
+                         (lex-env (tv/tv-build-lex-env all-forms))
+                         (has-nr (or (vvs-bundle-has-nonrt-p (at pr 1) live-map lex-env)
+                                     (and has-mac (equal mode "verify"))))
+                         (want-excl (tv/tv-expected-excluded-claims mode optb pe pi has-nr has-ovrs comp))
+                         (got-excl (cdr (tv/tv-arr-items (tv/tv-obj-get tcb-obj "excluded_claims"))))
+                         (has-obs (tv/tv-forms-has-obligations-p all-forms nil lex-env lex-env))
+                         (want-scope (cond
+                                       ((not has-obs) "no_declared_obligations")
+                                       ((> (+ pe pi) 0) "obligations_pruned")
+                                       (t "obligations_unpruned")))
+                         (got-scope (tv/tv-obj-get tcb-obj "scope")))
+                    (cond
+                      ((not (equal got-excl want-excl))
+                       (cons nil "excluded_claims does not match source-recomputed v1 claim set"))
+                      ((and (not has-mac) (not (equal got-scope want-scope)))
+                       (cons nil (cat "scope does not match source-recomputed declared obligations (got "
+                                      (str got-scope) ", expected " want-scope ")")))
+                      (t (cons t "ok")))))))))))))
+
+;; Tail-recursive length helper over lists.
+(def- vvs-list-len ((xs any) (acc i64)) -> i64
+  (if (pairp xs) (vvs-list-len (cdr xs) (fx+ acc 1)) acc))
+
+;; Assert every `imported_sources[]` entry matches the live disk file SHA-256 and `declared_modules`.
+(def- vvs-match-imps-loop ((imps any) (live-map (map str vec))) -> (pair bool str)
+  (if (null imps)
+    (cons t "ok")
+    (let* ((it (car imps))
+           (m (tv/tv-obj-get it "module"))
+           (sha (tv/tv-obj-get it "sha256"))
+           (dmods (cdr (tv/tv-arr-items (tv/tv-obj-get it "declared_modules")))))
+      (cond
+        ((not (has live-map m))
+         (cons nil (cat "imported_sources entry missing on disk: " m)))
+        ((not (equal sha (at (get live-map m) 1)))
+         (cons nil (cat "imported_sources SHA-256 mismatch for module: " m)))
+        ((not (equal dmods (at (get live-map m) 2)))
+         (cons nil (cat "imported_sources declared_modules mismatch for module: " m)))
+        (t (vvs-match-imps-loop (cdr imps) live-map))))))
+
+;; ============================================================================
+;; Section 3: TCB Manifest Loading & Live On-Disk Pre-Exec Closure (Modes 2 & 3b)
+;; ============================================================================
+
+;; Load expected TCB manifest (`{"alien-cli": "<sha>", ...}` OR a `.verdict.tcb` file carrying `"tcb": [...]`).
+(def- vvs-load-tcb-manifest ((path str)) -> (pair bool any) (!fs !fs-ro !try)
+  (let ((rd (tv/tv-read-reg-once path 1048576)))
+    (if (null (car rd))
+      rd
+      (let ((dec (tv/tv-manifest-json-decode-file (cdr rd))))
+        (if (null (car dec))
+          (cons nil (cat "expect-tcb manifest JSON error: " (cdr dec)))
+          (let ((obj (cdr dec)))
+            (cond
+              ((not (and (pairp obj) (eq (car obj) 'obj)))
+               (cons nil "expect-tcb manifest must be a JSON object"))
+              ((tv/tv-obj-has obj "tcb")
+               (let ((tr (tv/tv-arr-items (tv/tv-obj-get obj "tcb"))))
+                 (if (null (car tr))
+                   (cons nil "expect-tcb manifest has non-array tcb field")
+                   (vvs-manifest-from-tcb-arr (cdr tr) (map)))))
+              (t (vvs-manifest-from-flat (cdr obj) (map))))))))))
+
+;; Extract id -> sha256 map from canonical `tcb[]` array, rejecting duplicate IDs and invalid digests.
+(def- vvs-manifest-from-tcb-arr ((xs any) (acc (map str str))) -> (pair bool any)
+  (if (null xs)
+    (cons t acc)
+    (let* ((it (car xs))
+           (id (tv/tv-obj-get it "id"))
+           (sha (tv/tv-obj-get it "sha256")))
+      (cond
+        ((not (and (stringp id) (not (null (tv/tv-tcb-role-for-id id))) (tv/tv-hex64-p sha)))
+         (cons nil "expect-tcb manifest contains invalid tcb[] entry"))
+        ((has acc id)
+         (cons nil (cat "expect-tcb manifest contains duplicate tcb[] id: " id)))
+        (t (vvs-manifest-from-tcb-arr (cdr xs) (put acc id sha)))))))
+
+;; Extract id -> sha256 map from flat manifest object, rejecting unknown keys, invalid digests, and duplicates.
+(def- vvs-manifest-from-flat ((kvs any) (acc (map str str))) -> (pair bool any)
+  (if (null kvs)
+    (cons t acc)
+    (let ((k (car (car kvs))) (v (cdr (car kvs))))
+      (cond
+        ((equal k "schema") (vvs-manifest-from-flat (cdr kvs) acc))
+        ((has acc k) (cons nil (cat "expect-tcb manifest contains duplicate key: " k)))
+        ((and (not (null (tv/tv-tcb-role-for-id k))) (tv/tv-hex64-p v))
+         (vvs-manifest-from-flat (cdr kvs) (put acc k v)))
+        (t (cons nil (cat "expect-tcb manifest contains unknown or invalid key: " k)))))))
+
+;; Build a lookup set from a list of expected TCB IDs.
+(def- vvs-ids-to-set ((ids (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ids) acc (vvs-ids-to-set (cdr ids) (put acc (car ids) t))))
+
+;; Verify `exp-map` contains ZERO extra unexpected pins outside `allow-set`.
+(def- vvs-check-no-extra-pins ((ks (list str)) (allow-set (map str bool)) (label str)) -> (pair bool str)
+  (cond
+    ((null ks) (cons t "ok"))
+    ((has allow-set (car ks))
+     (vvs-check-no-extra-pins (cdr ks) allow-set label))
+    (t
+     (cons nil (cat label ": expect-tcb manifest contains unexpected extra pin " (car ks))))))
+
+;; Compare every required ID in `want-ids` between `got-map` and `exp-map` AND reject extra unexpected pins in `exp-map`.
+(def- vvs-check-tcb-map-eq-loop ((want-ids (list str)) (got-map (map str str)) (exp-map (map str str)) (label str)) -> (pair bool str)
+  (if (null want-ids)
+    (cons t "ok")
+    (let ((id (car want-ids)))
+      (cond
+        ((not (has exp-map id))
+         (cons nil (cat label ": expect-tcb manifest missing required entry " id)))
+        ((not (has got-map id))
+         (cons nil (cat label ": missing digest for " id)))
+        ((not (equal (get got-map id) (get exp-map id)))
+         (cons nil (cat label ": SHA-256 mismatch for " id " (got " (get got-map id) ", expected " (get exp-map id) ")")))
+        (t (vvs-check-tcb-map-eq-loop (cdr want-ids) got-map exp-map label))))))
+
+;; Enforce exact pin-set equality between `got-map` and `exp-map` (`extra-ok-id` permits post-exec `.olean` during pre-exec).
+(def- vvs-check-tcb-map-eq ((want-ids (list str)) (got-map (map str str)) (exp-map (map str str))
+                            (extra-ok-id any) (label str)) -> (pair bool str)
+  (let* ((allow0 (vvs-ids-to-set want-ids (map)))
+         (allow1 (if (stringp extra-ok-id) (put allow0 extra-ok-id t) allow0))
+         (er (vvs-check-no-extra-pins (map-keys exp-map) allow1 label)))
+    (if (null (car er))
+      er
+      (vvs-check-tcb-map-eq-loop want-ids got-map exp-map label))))
+
+;; Hash Lean shared libs and Init oleans directly from `real-pfx` for Mode 3b pre-exec live verification.
+(def- vvs-within-pfx-p ((p str) (pfx str)) -> bool
+  (or (equal p pfx)
+      (and (fx> (len p) (len pfx)) (equal (sub p 0 (len pfx)) pfx) (fx= (at p (len pfx)) 47))))
+
+;; Hash sorted regular files and in-prefix symlinks deterministically into one tree digest.
+(def- vvs-hash-entries ((root str) (ents (list (pair str str))) (acc (list str))) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (if (null ents)
+    (cons t (tv/tv-sha256-bytes (bytes-concat (reverse acc))))
+    (let* ((rel (car (car ents)))
+           (full (cdr (car ents)))
+           (rl (xa-try (lambda () (sys-readlink full))))
+           (tgt (if (and (vecp rl) (eq (at rl 0) 'ok)) (at rl 1) nil)))
+      (if (stringp tgt)
+        (let ((rp (vvs-realpath full)))
+          (if (and (stringp rp) (vvs-within-pfx-p rp root))
+            (vvs-hash-entries root (cdr ents) (cons (cat "L " rel " " tgt "\n") acc))
+            (cons nil (cat "symlink escapes lean prefix: " full))))
+        (let ((hr (tv/tv-sha256-file full)))
+          (if (null (car hr)) hr
+            (vvs-hash-entries root (cdr ents) (cons (cat "F " rel " " (cdr hr) "\n") acc))))))))
+
+;; Sort comparator ordering `(rel . full)` entries ascending by relative path.
+(def- vvs-entry-lt ((a any) (b any)) -> bool (tv/tv-str-lt (car a) (car b)))
+;; True when string `s` ends with suffix `suf`.
+(def- vvs-ends-with ((s str) (suf str)) -> bool
+  (and (fx>= (len s) (len suf)) (equal (sub s (fx- (len s) (len suf)) (len s)) suf)))
+;; True when string `s` starts with prefix `pfx`.
+(def- vvs-starts-with ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+;; Collect `*.so*` entries from `<pfx>/<subd>`.
+(def- vvs-dir-so ((pfx str) (subd str) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+  (let* ((dir (vvs-path-join pfx subd))
+         (rr (xa-try (lambda () (sys-readdir dir)))))
+    (if (not (and (vecp rr) (eq (at rr 0) 'ok))) acc
+      (vvs-filter-so (at rr 1) subd dir acc))))
+
+;; Filter directory entries matching `*.so` or `*.so.*`.
+(def- vvs-filter-so ((ns (list str)) (subd str) (dir str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null ns) acc
+    (let ((nm (car ns)))
+      (vvs-filter-so (cdr ns) subd dir
+        (if (or (vvs-ends-with nm ".so") (fx>= (string-find nm ".so." 0) 0))
+          (cons (cons (cat subd "/" nm) (vvs-path-join dir nm)) acc) acc)))))
+
+;; Recursively traverse `<pfx>/lib/lean/Init` collecting `.olean*` and `.ir*` files.
+(def- vvs-walk-init ((pfx str) (rel-dir str) (dir str) (depth i64) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+  (if (fx> depth 16) acc
+    (let ((rr (xa-try (lambda () (sys-readdir dir)))))
+      (if (not (and (vecp rr) (eq (at rr 0) 'ok))) acc
+        (vvs-walk-init-ns pfx rel-dir dir depth (at rr 1) acc)))))
+
+;; Iterate directory entries inside `vvs-walk-init`.
+(def- vvs-walk-init-ns ((pfx str) (rel-dir str) (dir str) (depth i64) (ns (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+  (if (null ns) acc
+    (let* ((nm (car ns)) (full (vvs-path-join dir nm)) (rel (cat rel-dir "/" nm)))
+      (cond
+        ((or (equal nm ".") (equal nm "..")) (vvs-walk-init-ns pfx rel-dir dir depth (cdr ns) acc))
+        ((and (not (vvs-symlink-p full)) (vvs-dir-p full))
+         (vvs-walk-init-ns pfx rel-dir dir depth (cdr ns) (vvs-walk-init pfx rel full (fx+ depth 1) acc)))
+        ((or (fx>= (string-find nm ".olean" 0) 0) (fx>= (string-find nm ".ir" 0) 0))
+         (vvs-walk-init-ns pfx rel-dir dir depth (cdr ns) (cons (cons rel full) acc)))
+        (t (vvs-walk-init-ns pfx rel-dir dir depth (cdr ns) acc))))))
+
+;; Collect and sort all `Init.olean*`, `Init.ir*`, and `Init/**/*.olean*|.ir*` entries.
+(def- vvs-collect-init ((pfx str)) -> (list (pair str str)) (!fs-ro !try)
+  (let* ((base (vvs-path-join pfx "lib/lean"))
+         (rr (xa-try (lambda () (sys-readdir base))))
+         (top (if (and (vecp rr) (eq (at rr 0) 'ok)) (vvs-filter-top-init (at rr 1) base nil) nil))
+         (subd (vvs-path-join base "Init"))
+         (all (if (and (not (vvs-symlink-p subd)) (vvs-dir-p subd))
+                (vvs-walk-init pfx "lib/lean/Init" subd 0 top) top)))
+    (car (tv/tv-msort-with-key all vvs-entry-lt))))
+
+;; Filter top-level `lib/lean/` filenames for `Init.olean*` and `Init.ir*`.
+(def- vvs-filter-top-init ((ns (list str)) (base str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null ns) acc
+    (let ((nm (car ns)))
+      (vvs-filter-top-init (cdr ns) base
+        (if (or (vvs-starts-with nm "Init.olean") (vvs-starts-with nm "Init.ir"))
+          (cons (cons (cat "lib/lean/" nm) (vvs-path-join base nm)) acc) acc)))))
+
+;; Resolve raw `alien_opt_rules.lean` using exact two-candidate order of `xac-resolve-opt-rules-lean`.
+(def- vvs-resolve-opt-rules ((real-self-dir str)) -> any (!fs-ro !try)
+  (let ((c1 (vvs-path-join real-self-dir "../bench/verify/alien_opt_rules.lean"))
+        (c2 (vvs-path-join real-self-dir "bench/verify/alien_opt_rules.lean")))
+    (cond ((vvs-reg-p c1) c1) ((vvs-reg-p c2) c2) (t nil))))
+
+;; Pre-exec Mode 3b live on-disk check of every mode-specific helper, Lean closure, and raw opt rules BEFORE launching real_exe.
+(def- vvs-precheck-live-tcb ((real-exe str) (mode str) (opt-cert bool) (lean-pfx any) (exp-map (map str str))) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (let* ((sdir (vvs-dirname real-exe))
+         (comp (vvs-path-join sdir "alien-compiler"))
+         (optb (vvs-path-join sdir "alien-opt"))
+         (lbin (vvs-path-join sdir "alien-lean"))
+         (vbin (vvs-path-join sdir "alien-verify")))
+    (cond
+      ((not (and (tv/tv-static-elf64-p real-exe) (tv/tv-static-elf64-p comp)))
+       (cons nil "Mode 3b pre-exec: alien-cli or sibling alien-compiler missing or not static ET_EXEC ELF64"))
+      ((and opt-cert (not (tv/tv-static-elf64-p optb)))
+       (cons nil "Mode 3b pre-exec: sibling alien-opt missing or not static ET_EXEC ELF64"))
+      ((and (equal mode "verify") (not (tv/tv-static-elf64-p lbin)))
+       (cons nil "Mode 3b pre-exec: sibling alien-lean missing or not static ET_EXEC ELF64"))
+      ((and (equal mode "verify-native") (not (tv/tv-static-elf64-p vbin)))
+       (cons nil "Mode 3b pre-exec: sibling alien-verify missing or not static ET_EXEC ELF64"))
+      (t
+       (let ((h-cli (tv/tv-sha256-file real-exe))
+             (h-comp (tv/tv-sha256-file comp)))
+         (cond
+           ((or (null (car h-cli)) (null (car h-comp))) (cons nil "Mode 3b pre-exec: cannot hash alien-cli/alien-compiler"))
+           (t
+            (let* ((m0 (put (put (map) "alien-cli" (cdr h-cli)) "alien-compiler" (cdr h-comp)))
+                   (w0 (list "alien-cli" "alien-compiler")))
+              (vvs-precheck-mode-rest sdir mode opt-cert lean-pfx optb lbin vbin m0 w0 exp-map)))))))))
+
+;; Verify mode-specific live helper binaries, Lean installation closure, and raw opt rules pre-exec.
+(def- vvs-precheck-mode-rest ((sdir str) (mode str) (opt-cert bool) (lean-pfx any) (optb str)
+                              (lbin str) (vbin str) (m0 (map str str)) (w0 (list str))
+                              (exp-map (map str str))) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (let* ((r-opt (if opt-cert (tv/tv-sha256-file optb) (cons t ""))))
+    (if (null (car r-opt))
+      (cons nil "Mode 3b pre-exec: cannot hash sibling alien-opt")
+      (let ((m1 (if opt-cert (put m0 "alien-opt" (cdr r-opt)) m0))
+            (w1 (if opt-cert (cons "alien-opt" w0) w0)))
+        (if (equal mode "verify-native")
+          (let ((rv (tv/tv-sha256-file vbin)))
+            (if (null (car rv)) (cons nil "Mode 3b pre-exec: cannot hash sibling alien-verify")
+              (vvs-check-tcb-map-eq (cons "alien-verify" w1) (put m1 "alien-verify" (cdr rv)) exp-map nil "Mode 3b pre-exec")))
+          ;; Lean mode pre-exec: alien-lean, lean-bin, lean-shared-libs, lean-init-oleans, [+ alien-opt-rules-lean]
+          (let* ((rlb (tv/tv-sha256-file lbin))
+                 (rpfx (if (stringp lean-pfx) (vvs-realpath lean-pfx) nil))
+                 (lreal (if (stringp rpfx) (vvs-path-join rpfx "bin/lean") nil)))
+            (cond
+              ((null (car rlb)) (cons nil "Mode 3b pre-exec: cannot hash sibling alien-lean"))
+              ((or (null rpfx) (not (vvs-exec-p lreal)))
+               (cons nil "Mode 3b pre-exec: --lean-prefix missing valid executable bin/lean"))
+              (t
+               (let* ((rb (tv/tv-sha256-file lreal))
+                      (so-ents (car (tv/tv-msort-with-key (vvs-dir-so rpfx "lib/lean" (vvs-dir-so rpfx "lib" nil)) vvs-entry-lt)))
+                      (rs (vvs-hash-entries rpfx so-ents nil))
+                      (ri (vvs-hash-entries rpfx (vvs-collect-init rpfx) nil)))
+                 (cond
+                   ((or (null (car rb)) (null (car rs)) (null (car ri)))
+                    (cons nil "Mode 3b pre-exec: failed hashing live Lean installation closure"))
+                   (t
+                    (let ((m2 (put (put (put (put m1 "alien-lean" (cdr rlb))
+                                             "lean-bin" (cdr rb))
+                                        "lean-shared-libs" (cdr rs))
+                                   "lean-init-oleans" (cdr ri)))
+                          (w2 (append (list "alien-lean" "lean-bin" "lean-shared-libs" "lean-init-oleans") w1)))
+                      (cond
+                        ((not opt-cert)
+                         (vvs-check-tcb-map-eq w2 m2 exp-map nil "Mode 3b pre-exec"))
+                        ((not (has exp-map "alien-opt-rules-olean"))
+                         (cons nil "Mode 3b pre-exec: expected TCB manifest missing required alien-opt-rules-olean pin"))
+                        (t
+                         (let ((rules-p (vvs-resolve-opt-rules sdir)))
+                           (if (null rules-p)
+                             (cons nil "Mode 3b pre-exec: alien_opt_rules.lean not found")
+                             (let ((rr (tv/tv-sha256-file rules-p)))
+                               (if (null (car rr))
+                                 (cons nil "Mode 3b pre-exec: cannot hash raw alien_opt_rules.lean")
+                                 (vvs-check-tcb-map-eq (cons "alien-opt-rules-lean" w2)
+                                   (put m2 "alien-opt-rules-lean" (cdr rr)) exp-map
+                                   "alien-opt-rules-olean" "Mode 3b pre-exec")))))))))))))))))))
+
+;; ============================================================================
+;; Section 4: Mode 3a / 3b Reverification Driver & CLI Entrypoint
+;; ============================================================================
+
+;; Run `real-exe` cleanly under `env -i` (forwarding validated ALIEN_VERIFY_LEAN_JOBS / ALIEN_POOL_MAX_WORKERS /
+;; ALIEN_VERIFY_TIMEOUT_SECS) into a private temp stem and assert exact byte-for-byte equality with BOTH sidecars.
+(def- vvs-run-reverify ((opts (map str any)) (ax-bytes str) (tcb-bytes str) (ax-obj any) (tcb-obj any)
+                        (exp-map any)) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (let* ((mode (tv/tv-obj-get tcb-obj "mode"))
+         (opt-cert (eq (tv/tv-obj-get ax-obj "opt_certified") 'true))
+         (opt-lvl (tv/tv-obj-get tcb-obj "opt_level"))
+         (strict-p (eq (tv/tv-obj-get tcb-obj "strict_types") 'true))
+         (ovrs (cdr (tv/tv-arr-items (tv/tv-obj-get tcb-obj "tool_overrides"))))
+         (alien-bin (get-or opts "alien-bin" nil))
+         (lean-pfx (get-or opts "lean-prefix" nil))
+         (exp-mode (get-or opts "expect-mode" nil))
+         (exp-opt (get-or opts "expect-opt" nil))
+         (exp-no-opt (get-or opts "expect-no-opt" nil))
+         (exp-opt-lvl (get-or opts "expect-opt-level" nil))
+         (exp-strict (get-or opts "expect-strict-types" nil))
+         (exp-no-strict (get-or opts "expect-no-strict-types" nil))
+         (real-exe (if (stringp alien-bin) (vvs-realpath alien-bin) nil)))
+    (cond
+      ((not (null ovrs))
+       (cons nil "Mode 3 rejects sidecar carrying non-empty tool_overrides"))
+      ((and (stringp exp-mode) (not (equal mode exp-mode)))
+       (cons nil (cat "Mode 3 mode mismatch: sidecar=" mode " expected=" exp-mode)))
+      ((and exp-opt exp-no-opt)
+       (cons nil "Mode 3 conflicting --expect-opt and --expect-no-opt"))
+      ((and exp-opt (not opt-cert))
+       (cons nil "Mode 3 expected --opt certified sidecar"))
+      ((and exp-no-opt opt-cert)
+       (cons nil "Mode 3 expected non---opt sidecar"))
+      ((and (stringp exp-opt-lvl) (not (equal opt-lvl exp-opt-lvl)))
+       (cons nil (cat "Mode 3 opt_level mismatch: sidecar=" opt-lvl " expected=" exp-opt-lvl)))
+      ((and exp-strict exp-no-strict)
+       (cons nil "Mode 3 conflicting --expect-strict-types and --expect-no-strict-types"))
+      ((and exp-strict (not strict-p))
+       (cons nil "Mode 3 expected --strict-types sidecar"))
+      ((and exp-no-strict strict-p)
+       (cons nil "Mode 3 expected non---strict-types sidecar"))
+      ((or (null real-exe) (not (vvs-exec-p real-exe)))
+       (cons nil "Mode 3 requires valid executable --alien-bin <path>"))
+      ((and (equal mode "verify")
+            (not (and (stringp lean-pfx)
+                      (let ((rpfx (vvs-realpath lean-pfx)))
+                        (and (stringp rpfx) (vvs-exec-p (vvs-path-join rpfx "bin/lean")))))))
+       (cons nil "Mode 3 on Lean mode requires valid --lean-prefix <dir> containing executable bin/lean"))
+      (t
+       (let ((sdir (vvs-dirname real-exe)))
+         ;; Canonical non-symlink executable sibling-only helper check (matches xac-find-tool resolution).
+         (cond
+           ((not (vvs-sibling-exec-p (vvs-path-join sdir "alien-compiler") sdir))
+            (cons nil "Mode 3: missing canonical executable sibling alien-compiler beside realpath(--alien-bin)"))
+           ((and opt-cert (not (vvs-sibling-exec-p (vvs-path-join sdir "alien-opt") sdir)))
+            (cons nil "Mode 3: missing canonical executable sibling alien-opt beside realpath(--alien-bin)"))
+           ((and (equal mode "verify") (not (vvs-sibling-exec-p (vvs-path-join sdir "alien-lean") sdir)))
+            (cons nil "Mode 3: missing canonical executable sibling alien-lean beside realpath(--alien-bin)"))
+           ((and (equal mode "verify-native") (not (vvs-sibling-exec-p (vvs-path-join sdir "alien-verify") sdir)))
+            (cons nil "Mode 3: missing canonical executable sibling alien-verify beside realpath(--alien-bin)"))
+           (t
+            (let ((pre (if (null exp-map) (cons t "ok")
+                         (vvs-precheck-live-tcb real-exe mode opt-cert lean-pfx exp-map))))
+              (if (null (car pre))
+                pre
+                (vvs-exec-reverify opts real-exe mode opt-cert opt-lvl strict-p lean-pfx ax-bytes tcb-bytes exp-map))))))))))
+
+;; Execute `real-exe` under clean `env -i` and assert byte-for-byte sidecar reproduction and Mode 3b post-exec pins.
+(def- vvs-exec-reverify ((opts (map str any)) (real-exe str) (mode str) (opt-cert bool) (opt-lvl str)
+                         (strict-p bool) (lean-pfx any) (ax-bytes str) (tcb-bytes str)
+                         (exp-map any)) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (let* ((ex-mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_reverify.XXXXXXXX") ""))
+         (tdir (if (fx= (car ex-mk) 0) (vvs-trim (nth 1 ex-mk)) "")))
+    (if (fx= (len tdir) 0)
+      (cons nil "Mode 3: failed to create private temp directory")
+      (let* ((rpfx (if (and (equal mode "verify") (stringp lean-pfx)) (vvs-realpath lean-pfx) nil))
+             (path-env (if (stringp rpfx) (cat "PATH=" (vvs-path-join rpfx "bin") ":/usr/bin:/bin") "PATH=/usr/bin:/bin"))
+             (lj (vvs-getenv "ALIEN_VERIFY_LEAN_JOBS"))
+             (pw (vvs-getenv "ALIEN_POOL_MAX_WORKERS"))
+             (ts (vvs-getenv "ALIEN_VERIFY_TIMEOUT_SECS"))
+             (env0 (list "/usr/bin/env" "-i" path-env "LC_ALL=C"))
+             (env1 (if (equal lj "1") (append env0 (list "ALIEN_VERIFY_LEAN_JOBS=1")) env0))
+             (env2 (if (equal pw "1") (append env1 (list "ALIEN_POOL_MAX_WORKERS=1")) env1))
+             (env3 (if (and (stringp ts) (fx> (len ts) 0)) (append env2 (list (cat "ALIEN_VERIFY_TIMEOUT_SECS=" ts))) env2))
+             (tmp-stem (vvs-path-join tdir "replay"))
+             (lib-dir (get-or opts "lib-dir" nil))
+             (cmd0 (list real-exe (if (equal mode "verify") "--verify" "--verify-native")
+                         "--file" (get opts "source") "--verdict-out" tmp-stem opt-lvl))
+             (cmd1 (if opt-cert (append cmd0 (list "--opt")) cmd0))
+             (cmd2 (if strict-p (append cmd1 (list "--strict-types")) cmd1))
+             (cmd3 (if (stringp lib-dir) (append cmd2 (list "--lib-dir" lib-dir)) cmd2))
+             (ex (sys-exec (append env3 cmd3) ""))
+             (r-ax (tv/tv-read-reg-once (cat tmp-stem ".verdict.axioms") 16777216))
+             (r-tcb (tv/tv-read-reg-once (cat tmp-stem ".verdict.tcb") 16777216))
+             (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+        (cond
+          ((not (fx= (car ex) 0))
+           (cons nil (cat "Mode 3 replay failed (rc=" (str (car ex)) "): " (vvs-trim (cat (nth 1 ex) " " (nth 2 ex))))))
+          ((or (null (car r-ax)) (null (car r-tcb)))
+           (cons nil "Mode 3 replay did not produce both sidecars"))
+          ((not (and (equal (cdr r-ax) ax-bytes) (equal (cdr r-tcb) tcb-bytes)))
+           (cons nil "Mode 3 replay mismatch: replayed sidecars differ byte-for-byte from submitted sidecars"))
+          ((null exp-map) (cons t "reproduction_under_caller_resolved_toolchain"))
+          (t
+           ;; Mode 3b post-exec check: validate replayed sidecars + canonical_layout + full exp-map (incl. .olean).
+           (let ((vr (tv/tv-validate-sidecars (cdr r-ax) (cdr r-tcb))))
+             (if (null (car vr))
+               vr
+               (let* ((rtcb (at (cdr vr) 1))
+                      (rtmap (at (cdr vr) 2))
+                      (comp (tv/tv-obj-get rtcb "tcb_closure_completeness"))
+                      (wids (tv/tv-expected-tcb-ids mode opt-cert)))
+                 (cond
+                   ((not (equal comp "canonical_layout"))
+                    (cons nil (cat "Mode 3b post-exec requires canonical_layout, got " (str comp))))
+                   (t
+                    (let ((cm (vvs-check-tcb-map-eq wids rtmap exp-map nil "Mode 3b post-exec")))
+                      (if (car cm) (cons t "independently_pinned_provenance") cm)))))))))))))
+
+;; ============================================================================
+;; Section 5: CLI Parsing & Top-Level Audit Orchestration
+;; ============================================================================
+
+;; Parse CLI flags for `verify_verdict_sidecars.aln`, rejecting `--artifact` and unknown options.
+(def- vvs-parse-args ((args (list str)) (opts (map str any))) -> (pair bool any)
+  (if (null args)
+    (cons t opts)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (vvs-parse-args rest (put opts "help" t)))
+        ((or (equal a "--reverify") (equal a "--expect-opt") (equal a "--expect-no-opt")
+             (equal a "--expect-strict-types") (equal a "--expect-no-strict-types")
+             (equal a "--allow-partial-tcb") (equal a "--allow-tool-overrides")
+             (equal a "--schema-only") (equal a "--json"))
+         (vvs-parse-args rest (put opts (sub a 2 (len a)) t)))
+        ((equal a "--artifact")
+         (cons nil "--artifact is unsupported on Wave 1 non-publishing sidecars (binary_binding == none)"))
+        ((or (equal a "--stem") (equal a "--source") (equal a "--lib-dir")
+             (equal a "--expect-tcb") (equal a "--alien-bin") (equal a "--lean-prefix")
+             (equal a "--expect-mode") (equal a "--expect-opt-level") (equal a "--require-lean-ver"))
+         (if (null rest)
+           (cons nil (cat "missing value for " a))
+           (vvs-parse-args (cdr rest) (put opts (sub a 2 (len a)) (car rest)))))
+        (t (cons nil (cat "unknown argument: " a)))))))
+
+;; Emit structured text or canonical JSON audit result and return exit code (0/1).
+(def- vvs-emit-res ((opts (map str any)) (ok bool) (tier str) (msg str)) -> i64 !io
+  (let ((js (get-or opts "json" nil)))
+    (cond
+      (js
+       (let* ((obj (cons 'obj (list (cons "message" msg) (cons "ok" (if ok 'true 'false)) (cons "tier" tier))))
+              (enc (tv/tv-cjson-encode obj)))
+         (print (if (car enc) (sub (cdr enc) 0 (fx- (len (cdr enc)) 1)) "{\"ok\":false}"))))
+      (ok (print (cat "[PASS] verify_verdict_sidecars (" tier "): " msg)))
+      (t (print-err (cat "[FAIL] verify_verdict_sidecars (" tier "): " msg))))
+    (if ok 0 1)))
+
+;; Validate CLI options, load and decode both sidecars, verify schema/equations, and dispatch Modes 1-3b.
+(def- vvs-run-audit ((opts (map str any))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((stem (get-or opts "stem" nil))
+         (source (get-or opts "source" nil))
+         (schema-only (get-or opts "schema-only" nil))
+         (reverify (get-or opts "reverify" nil))
+         (expect-tcb (get-or opts "expect-tcb" nil))
+         (allow-part (get-or opts "allow-partial-tcb" nil))
+         (allow-ovr (get-or opts "allow-tool-overrides" nil))
+         (req-lver (get-or opts "require-lean-ver" nil)))
+    (cond
+      ((not (stringp stem)) (vvs-emit-res opts nil "cli" "missing required --stem <stem>"))
+      ((and schema-only (or (stringp source) (stringp expect-tcb) reverify))
+       (vvs-emit-res opts nil "cli" "--schema-only cannot be combined with --source, --expect-tcb, or --reverify"))
+      ((and (not schema-only) (not (stringp source)))
+       (vvs-emit-res opts nil "cli" "missing required --source <src.aln> (or pass --schema-only)"))
+      ((and (not reverify)
+            (or (stringp (get-or opts "expect-mode" nil))
+                (get-or opts "expect-opt" nil)
+                (get-or opts "expect-no-opt" nil)
+                (stringp (get-or opts "expect-opt-level" nil))
+                (get-or opts "expect-strict-types" nil)
+                (get-or opts "expect-no-strict-types" nil)
+                (stringp (get-or opts "alien-bin" nil))
+                (stringp (get-or opts "lean-prefix" nil))))
+       (vvs-emit-res opts nil "cli" "Mode 3 replay flags (--expect-mode/--expect-opt/--expect-no-opt/--expect-opt-level/--expect-strict-types/--expect-no-strict-types/--alien-bin/--lean-prefix) require --reverify"))
+      ((and reverify (stringp expect-tcb) (or allow-part allow-ovr))
+       (vvs-emit-res opts nil "mode3b" "Mode 3b (--reverify --expect-tcb) forbids --allow-partial-tcb and --allow-tool-overrides"))
+      (t
+       (let ((r-ax (tv/tv-read-reg-once (cat stem ".verdict.axioms") 16777216))
+             (r-tcb (tv/tv-read-reg-once (cat stem ".verdict.tcb") 16777216)))
+         (cond
+           ((null (car r-ax)) (vvs-emit-res opts nil "io" (cdr r-ax)))
+           ((null (car r-tcb)) (vvs-emit-res opts nil "io" (cdr r-tcb)))
+           (t
+            (let ((vr (tv/tv-validate-sidecars (cdr r-ax) (cdr r-tcb))))
+              (if (null (car vr))
+                (vvs-emit-res opts nil "schema" (cdr vr))
+                (let* ((ax-obj (at (cdr vr) 0))
+                       (tcb-obj (at (cdr vr) 1))
+                       (tcb-map (at (cdr vr) 2))
+                       (lver (tv/tv-obj-get ax-obj "lean_version")))
+                  (cond
+                    ((and (stringp req-lver) (not (and (stringp lver) (equal lver req-lver))))
+                     (vvs-emit-res opts nil "schema" (cat "required lean_version " req-lver ", got " (str lver))))
+                    (schema-only (vvs-emit-res opts t "schema-only" "valid canonical sidecars"))
+                    (t (vvs-run-modes opts (cdr r-ax) (cdr r-tcb) ax-obj tcb-obj tcb-map)))))))))))))
+
+;; Execute Mode 1 source/import audit and dispatch Mode 2 reported check or Mode 3a/3b reverification.
+(def- vvs-run-modes ((opts (map str any)) (ax-bytes str) (tcb-bytes str) (ax-obj any)
+                     (tcb-obj any) (tcb-map (map str str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((source (get opts "source"))
+         (lib-dir (get-or opts "lib-dir" nil))
+         (reverify (get-or opts "reverify" nil))
+         (expect-tcb (get-or opts "expect-tcb" nil))
+         (allow-part (get-or opts "allow-partial-tcb" nil))
+         (allow-ovr (get-or opts "allow-tool-overrides" nil))
+         (rs (tv/tv-read-reg-once source 67108864)))
+    (cond
+      ((null (car rs)) (vvs-emit-res opts nil "mode1" (cdr rs)))
+      ((not (equal (tv/tv-sha256-bytes (cdr rs)) (tv/tv-obj-get ax-obj "entry_source_sha256")))
+       (vvs-emit-res opts nil "mode1" "entry_source_sha256 does not match --source file bytes"))
+      (t
+       (let ((ir (vvs-check-imports source (cdr rs) lib-dir tcb-obj)))
+         (cond
+           ((null (car ir)) (vvs-emit-res opts nil "mode1" (cdr ir)))
+           ((and (not reverify) (not (stringp expect-tcb)))
+            (vvs-emit-res opts t "mode1" "integrity and transitive source/import closure verified"))
+           ((not reverify)
+            ;; Mode 2: reported-manifest comparison ONLY (conditional on trusting the submitted sidecar).
+            (let ((mr (vvs-load-tcb-manifest expect-tcb))
+                  (comp (tv/tv-obj-get tcb-obj "tcb_closure_completeness"))
+                  (ovrs (cdr (tv/tv-arr-items (tv/tv-obj-get tcb-obj "tool_overrides"))))
+                  (mode (tv/tv-obj-get tcb-obj "mode"))
+                  (optb (eq (tv/tv-obj-get ax-obj "opt_certified") 'true)))
+              (cond
+                ((null (car mr)) (vvs-emit-res opts nil "mode2" (cdr mr)))
+                ((and (not allow-part) (not (equal comp "canonical_layout")))
+                 (vvs-emit-res opts nil "mode2" (cat "Mode 2 requires canonical_layout, got " comp)))
+                ((and (not allow-ovr) (not (null ovrs)))
+                 (vvs-emit-res opts nil "mode2" "Mode 2 rejects non-empty tool_overrides"))
+                (t
+                 (let ((cm (vvs-check-tcb-map-eq (tv/tv-expected-tcb-ids mode optb) tcb-map (cdr mr) nil "Mode 2")))
+                   (if (car cm)
+                     (vvs-emit-res opts t "mode2" "submitted self-reported tcb[] matches manifest (conditional)")
+                     (vvs-emit-res opts nil "mode2" (cdr cm))))))))
+           (t
+            ;; Mode 3a or Mode 3b
+            (let ((mr (if (stringp expect-tcb) (vvs-load-tcb-manifest expect-tcb) (cons t nil))))
+              (if (null (car mr))
+                (vvs-emit-res opts nil "mode3b" (cdr mr))
+                (let ((rr (vvs-run-reverify opts ax-bytes tcb-bytes ax-obj tcb-obj (cdr mr))))
+                  (if (car rr)
+                    (vvs-emit-res opts t (if (stringp expect-tcb) "mode3b" "mode3a") (cdr rr))
+                    (vvs-emit-res opts nil (if (stringp expect-tcb) "mode3b" "mode3a") (cdr rr)))))))))))))
+
+;; Main CLI entrypoint for `tools/scripts/verify_verdict_sidecars.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv)))
+         (pr (vvs-parse-args args (map))))
+    (cond
+      ((null (car pr))
+       (progn (print-err (cat "verify_verdict_sidecars: " (cdr pr))) 1))
+      ((get-or (cdr pr) "help" nil)
+       (progn
+         (print "Usage: verify_verdict_sidecars.aln --stem <stem> --source <src.aln> [--lib-dir <dir>] [--expect-tcb <manifest.json>] [--reverify --alien-bin <path> [--lean-prefix <dir>] [--expect-mode verify|verify-native] [--expect-opt] [--expect-opt-level -O1|-O2] [--expect-strict-types]] [--require-lean-ver <ver>] [--allow-partial-tcb] [--allow-tool-overrides] [--schema-only] [--json]")
+         0))
+      (t (vvs-run-audit (cdr pr))))))

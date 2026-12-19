@@ -100,37 +100,37 @@
      (let ((n (len s)))
        (xac-may-have-defmacro-loop s (xac-skip-shebang s n) n t)))))
 
-;; Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
-(def- xac-macro-cache-enabled-p ((opts xac-Opts)) -> bool (!fs-ro !exec !try)
+;; Check CLI and environment bypasses using a pre-read `/proc/self/environ` buffer (zero syscalls when `eb` is provided).
+(def- xac-macro-cache-enabled-eb-p ((opts xac-Opts) (eb any)) -> bool (!fs-ro !exec !try)
   (if (get opts "no-macro-cache")
     nil
-    (let ((eb (xac-read-proc-env)))
-      (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1"))
-           (not (equal (xac-env-in-buf eb "ALIEN_NO_MACRO_CACHE") "1"))
-           (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
-           (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1"))))))
+    (and (not (equal (xac-env-in-buf eb "NO_CACHE") "1"))
+         (not (equal (xac-env-in-buf eb "ALIEN_NO_MACRO_CACHE") "1"))
+         (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
+         (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1")))))
 
-;; Treat an empty override as unset so cache directory precedence is unambiguous.
-(def- xac-macro-cache-env ((name str)) -> any (!fs-ro !exec !try)
-  (let ((value (xac-getenv name)))
+;; Check the CLI and environment bypasses using a single /proc/self/environ read before looking at the cache filesystem.
+(def- xac-macro-cache-enabled-p ((opts xac-Opts)) -> bool (!fs-ro !exec !try)
+  (if (get opts "no-macro-cache") nil (xac-macro-cache-enabled-eb-p opts (xac-read-proc-env))))
+
+;; Treat an empty override as unset so cache directory precedence is unambiguous (reading from pre-read buffer `eb`).
+(def- xac-macro-cache-env-eb ((eb any) (name str)) -> any (!fs-ro !exec !try)
+  (let ((value (xac-env-in-buf eb name)))
     (if (and value (fx> (len value) 0)) value nil)))
 
-;; Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates.
-;; Explicit overrides return at most one candidate (no silent fallback on an unsafe/relative override).
-;; Default discovery prefers `$HOME/.cache/alien-macros`, falling back to `$HOME/.alien-macros` and
-;; `$XDG_RUNTIME_DIR/alien-macros` when `$HOME/.cache` is group/world-writable (e.g., mode 2775).
-(def- xac-macro-cache-roots () -> (list any) (!fs-ro !exec !try)
-  (let ((direct (xac-macro-cache-env "ALIEN_MACRO_CACHE")))
+;; Build the ordered list of `(abs-path . make-parent)` macro-cache directory candidates from pre-read env buffer `eb`.
+(def- xac-macro-cache-roots-eb ((eb any)) -> (list any) (!fs-ro !exec !try)
+  (let ((direct (xac-macro-cache-env-eb eb "ALIEN_MACRO_CACHE")))
     (if direct
       (if (xac-abs-path-p direct) (list (cons direct nil)) nil)
-      (let ((derived (xac-macro-cache-env "ALIEN_DERIVED_CACHE")))
+      (let ((derived (xac-macro-cache-env-eb eb "ALIEN_DERIVED_CACHE")))
         (if derived
           (if (xac-abs-path-p derived) (list (cons (xac-path-join derived "macros") t)) nil)
-          (let ((xdg (xac-macro-cache-env "XDG_CACHE_HOME")))
+          (let ((xdg (xac-macro-cache-env-eb eb "XDG_CACHE_HOME")))
             (if (xac-abs-path-p xdg)
               (list (cons (xac-path-join xdg "alien-macros") nil))
-              (let* ((home (xac-macro-cache-env "HOME"))
-                     (rt (xac-macro-cache-env "XDG_RUNTIME_DIR"))
+              (let* ((home (xac-macro-cache-env-eb eb "HOME"))
+                     (rt (xac-macro-cache-env-eb eb "XDG_RUNTIME_DIR"))
                      (c2 (if (xac-abs-path-p rt) (list (cons (xac-path-join rt "alien-macros") nil)) nil))
                      (c1 (if (xac-abs-path-p home)
                            (cons (cons (xac-path-join home ".cache/alien-macros") t)
@@ -202,10 +202,10 @@
                     nil)))
       (if ready ready (xac-macro-try-roots (cdr roots))))))
 
-;; Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
-(def- xac-macro-cache-dir ((opts xac-Opts)) -> any (!fs-ro !exec !try)
-  (if (and (xac-macro-cache-enabled-p opts) (xac-macro-cache-dac-p))
-    (xac-macro-try-roots (xac-macro-cache-roots))
+;; Return a private, searchable cache directory or nil using pre-read env buffer `eb`.
+(def- xac-macro-cache-dir-eb ((opts xac-Opts) (eb any)) -> any (!fs-ro !exec !try)
+  (if (and (xac-macro-cache-enabled-eb-p opts eb) (xac-macro-cache-dac-p))
+    (xac-macro-try-roots (xac-macro-cache-roots-eb eb))
     nil))
 
 ;; Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
@@ -339,9 +339,9 @@
   (xac-macro-compiler-digest-fp dir path size nil))
 
 ;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`),
-;; optionally reusing a pre-verified `#(real-path stat-tuple digest)` record to avoid a second `/usr/bin/stat` fork.
-(def- xac-macro-context-with ((opts xac-Opts) (compiler str) (pre-comp any)) -> any (!fs !exec !try)
-  (let* ((dir (xac-macro-cache-dir opts))
+;; reusing a single pre-read `/proc/self/environ` buffer `eb` and optional pre-verified `#(real-path stat-tuple digest)` record.
+(def- xac-macro-context-with-eb ((opts xac-Opts) (compiler str) (pre-comp any) (eb any)) -> any (!fs !exec !try)
+  (let* ((dir (xac-macro-cache-dir-eb opts eb))
          (reuse (and dir pre-comp (stringp (at pre-comp 0)) (stringp (at pre-comp 2))
                      (equal (at pre-comp 1) (xac-try-stat (at pre-comp 0)))))
          (path (cond ((null dir) nil) (reuse (at pre-comp 0)) (t (xac-realpath compiler))))
@@ -353,22 +353,24 @@
                    (t nil)))
          (mode (if (get opts "acr") "acr" "stock")))
     (if (and digest (equal st (xac-try-stat path)))
-      (cons dir (format-sexp (list path st digest mode)))
+      (let* ((trace-p (xac-read-cache-trace-from-buf eb))
+             (lim (xac-macro-wave-limit-from-buf eb)))
+        (vec dir (format-sexp (list path st digest mode)) trace-p lim))
       nil)))
 
 ;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
 ;; Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
 (def- xac-macro-context ((opts xac-Opts) (compiler str)) -> any (!fs !exec !try)
-  (xac-macro-context-with opts compiler nil))
+  (xac-macro-context-with-eb opts compiler nil (xac-read-proc-env)))
 
 ;; Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 (def- xac-macro-key ((ctx any) (kind str) (src str)) -> str
   (xac-macro-digest (cat (if (equal kind "prog") "alien-macro-cache-v7\n" "alien-macro-cache-v5\n")
-                         kind "\n" (cdr ctx) "\n" src)))
+                         kind "\n" (at ctx 1) "\n" src)))
 
 ;; Give an entry's payload and sidecar the same basename.
 (def- xac-macro-entry ((ctx any) (kind str) (key str)) -> str
-  (xac-path-join (car ctx) (cat kind "_" key)))
+  (xac-path-join (at ctx 0) (cat kind "_" key)))
 
 ;; Verify a private regular payload and its exact digest; return bytes, never an unchecked path.
 (def- xac-macro-read ((entry str)) -> any (!fs-ro !try)
@@ -431,7 +433,7 @@
 (def- xac-macro-publish ((ctx any) (entry str) (body str)) -> nil (!fs !try)
   (let ((id (if (fx<= (len body) 33554432) (xac-read-proc-uuid) nil)))
     (if id
-      (let* ((dir (car ctx))
+      (let* ((dir (at ctx 0))
              (tmp (xac-path-join dir (cat ".tmp." id)))
              (s (cat tmp ".sha256"))
              (p (cat tmp ".aln"))
@@ -636,35 +638,66 @@
     (let ((r (xac-parse-lisp src)))
       (and (car r) (xac-t2-flat-priv-scan (cdr r) nil nil nil (map))))))
 
+;; Extract `ALIEN_CACHE_TRACE` from an already-read `/proc/self/environ` buffer (zero syscalls).
+(def xac-read-cache-trace-from-buf ((buf any)) -> any
+  (if (stringp buf)
+    (let ((hit (xac-proc-env-find-loop buf 0 (len buf) "ALIEN_CACHE_TRACE" 17)))
+      (if (and (not (null hit)) (fx> (len (cdr hit)) 0)) (cdr hit) nil))
+    nil))
+
+;; Read `ALIEN_CACHE_TRACE` ONCE when no existing env buffer is in hand (returns trace path string or nil).
+(def xac-read-cache-trace-env () -> any (!fs-ro !try)
+  (xac-read-cache-trace-from-buf (xac-read-proc-env)))
+
+;; Opt-in production consumer trace hook for the incremental-cache soundness oracle (0 I/O when `trace-p` is nil).
+(def xac-cache-trace ((trace-p any) (layer str) (status str) (key str)) -> nil (!fs !fs-ro !try)
+  (if (and (stringp trace-p) (fx> (len trace-p) 0))
+    (let ((fd (fd-open trace-p 38 384)))
+      (if (fx>= fd 0)
+        (progn
+          (xa-try (lambda () (fd-write-append fd (cat layer " " status " " key "\n"))))
+          (fd-close fd)
+          nil)
+        nil))
+    nil))
+
 ;; Cache reusable expansions and origin-independent input-form ordinals (`prog-ord`); rebinds ordinals live per build!
 (def- xac-macro-program-ex ((runner any) (ctx any) (path str) (src str) (required bool) (need-ords bool)) -> any (!fs !exec !try)
   (if (null ctx)
     (xac-macro-run-snapshot-ex runner "xa-expand-program-source" src need-ords)
-    (let* ((entry (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog" src)))
+    (let* ((k (xac-macro-key ctx "prog" src))
+           (entry (xac-macro-entry ctx "prog" k))
            (ord-entry (if need-ords (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog-ord" src)) nil))
            (hit (xac-macro-read entry))
-           (ord-hit (if (and (stringp hit) (stringp ord-entry)) (xac-macro-read ord-entry) nil)))
+           (ord-hit (if (and (stringp hit) (stringp ord-entry)) (xac-macro-read ord-entry) nil))
+           (tp (at ctx 2)))
       (cond
         ((and (stringp hit) (or (not need-ords) (stringp ord-hit)))
-         (if need-ords (list 0 hit "" ord-hit) (list 0 hit "")))
+         (progn
+           (xac-cache-trace tp "macro_t2" "hit" k)
+           (if need-ords (list 0 hit "" ord-hit) (list 0 hit ""))))
         ((and (stringp hit) need-ords)
          (let ((ro (xac-macro-run-snapshot-ex runner "xa-expand-program-source-cacheable" src t)))
            (if (and (fx= (nth 0 ro) 0) (stringp (nth 3 ro)))
-             (progn (xac-macro-publish ctx ord-entry (nth 3 ro)) (list 0 hit "" (nth 3 ro)))
+             (progn (xac-macro-publish ctx ord-entry (nth 3 ro))
+                    (xac-cache-trace tp "macro_t2" "hit" k)
+                    (list 0 hit "" (nth 3 ro)))
              (list 1 "" "opt-notes: failed computing Tier-2 macro origin ordinals" nil))))
         (t
-         (let* ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "prog-skip" src)))
-                (r (cond
-                     ((equal (xac-macro-read skip) "skip") (list 1 "" "" nil))
-                     ((and (not required) (xac-macro-prog-flat-priv-nocache-p src)) (list 1 "" "" nil))
-                     (t (xac-macro-run-snapshot-ex runner "xa-expand-program-source-cacheable" src need-ords)))))
-           (cond
-             ((and (fx= (nth 0 r) 0) (not (string-eq-at (nth 1 r) 0 ";; xa-nocache:")))
-              (xac-macro-publish ctx entry (nth 1 r))
-              (if (and need-ords (stringp ord-entry) (stringp (nth 3 r))) (xac-macro-publish ctx ord-entry (nth 3 r)) nil)
-              r)
-             (t (if (fx= (nth 0 r) 0) (xac-macro-publish ctx skip "skip") nil)
-                (if required (xac-macro-run-snapshot-ex runner "xa-expand-program-source" src need-ords) (list 1 "" "" nil))))))))))
+         (progn
+           (xac-cache-trace tp "macro_t2" "miss" k)
+           (let* ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "prog-skip" src)))
+                  (r (cond
+                       ((equal (xac-macro-read skip) "skip") (list 1 "" "" nil))
+                       ((and (not required) (xac-macro-prog-flat-priv-nocache-p src)) (list 1 "" "" nil))
+                       (t (xac-macro-run-snapshot-ex runner "xa-expand-program-source-cacheable" src need-ords)))))
+             (cond
+               ((and (fx= (nth 0 r) 0) (not (string-eq-at (nth 1 r) 0 ";; xa-nocache:")))
+                (xac-macro-publish ctx entry (nth 1 r))
+                (if (and need-ords (stringp ord-entry) (stringp (nth 3 r))) (xac-macro-publish ctx ord-entry (nth 3 r)) nil)
+                r)
+               (t (if (fx= (nth 0 r) 0) (xac-macro-publish ctx skip "skip") nil)
+                  (if required (xac-macro-run-snapshot-ex runner "xa-expand-program-source" src need-ords) (list 1 "" "" nil)))))))))))
 
 ;; Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 (def- xac-macro-program ((runner any) (ctx any) (path str) (src str) (required bool)) -> any (!fs !exec !try)
@@ -1440,19 +1473,19 @@
        (not (equal (xac-env-in-buf eb "ALIEN_NO_DERIVED_CACHE") "1"))
        (not (equal (xac-env-in-buf eb "ALIEN_SCRIPT_NO_CACHE") "1"))))
 
-;; Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
-(def- xac-mc-default-roots () -> (list any) (!fs-ro !exec !try)
-  (let ((direct (xac-macro-cache-env "ALIEN_MOD_CACHE")))
+;; Build private user-owned candidate roots for bare `--mod-cache` from pre-read env buffer `eb` (never world-shared `/tmp`).
+(def- xac-mc-default-roots-eb ((eb any)) -> (list any) (!fs-ro !exec !try)
+  (let ((direct (xac-macro-cache-env-eb eb "ALIEN_MOD_CACHE")))
     (if direct
       (if (xac-abs-path-p direct) (list (cons direct nil)) nil)
-      (let ((derived (xac-macro-cache-env "ALIEN_DERIVED_CACHE")))
+      (let ((derived (xac-macro-cache-env-eb eb "ALIEN_DERIVED_CACHE")))
         (if derived
           (if (xac-abs-path-p derived) (list (cons (xac-path-join derived "modcache") t)) nil)
-          (let ((xdg (xac-macro-cache-env "XDG_CACHE_HOME")))
+          (let ((xdg (xac-macro-cache-env-eb eb "XDG_CACHE_HOME")))
             (if (xac-abs-path-p xdg)
               (list (cons (xac-path-join xdg "alien-modcache") nil))
-              (let* ((home (xac-macro-cache-env "HOME"))
-                     (rt (xac-macro-cache-env "XDG_RUNTIME_DIR"))
+              (let* ((home (xac-macro-cache-env-eb eb "HOME"))
+                     (rt (xac-macro-cache-env-eb eb "XDG_RUNTIME_DIR"))
                      (c2 (if (xac-abs-path-p rt) (list (cons (xac-path-join rt "alien-modcache") nil)) nil)))
                 (if (xac-abs-path-p home)
                   (cons (cons (xac-path-join home ".cache/alien-modcache") t)
@@ -1483,32 +1516,37 @@
         (cons (cat "/" (string-join (cdr cln) "/")) (cdr cln))
         nil))))
 
-;; Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
-;; Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
-(def xac-mc-resolve-dir-checked ((opts xac-Opts)) -> (xac-Tagged any) (!fs !exec !try)
+;; Resolve and strictly validate `--mod-cache` using one env read, returning `(vec tag val eb)`.
+(def xac-mc-resolve-dir-checked-eb ((opts xac-Opts)) -> (vec any) (!fs !exec !try)
   (let* ((opt-v (get opts "mod-cache"))
          (eb (xac-read-proc-env)))
     (cond
       ((not (stringp opt-v))
        (let ((env-v (xac-env-in-buf eb "ALIEN_MOD_CACHE")))
          (if (or (null env-v) (fx= (len env-v) 0) (not (xac-abs-path-p env-v)) (not (xac-mc-enabled-buf-p eb)))
-           (cons 'off nil)
+           (vec 'off nil eb)
            (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (list (cons env-v nil))) nil)))
-             (if (stringp ready) (cons 'ok ready) (cons 'off nil))))))
-      ((not (xac-mc-enabled-buf-p eb)) (cons 'off nil))
+             (if (stringp ready) (vec 'ok ready eb) (vec 'off nil eb))))))
+      ((not (xac-mc-enabled-buf-p eb)) (vec 'off nil eb))
       ((fx> (len opt-v) 0)
        (if (not (car (xac-mc-clean-segs (xac-split-path-segs opt-v) nil)))
-         (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (--mod-cache path must not contain '..')"))
+         (vec 'err (cat "unsafe --mod-cache directory: " opt-v " (--mod-cache path must not contain '..')") eb)
          (let ((norm (if (xac-macro-cache-dac-p) (xac-mc-norm-abs opt-v) nil)))
            (if (null norm)
-             (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))
+             (vec 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)") eb)
              (let ((ready (xac-macro-ensure-dir (car norm) (cdr norm) nil)))
                (if (stringp ready)
-                 (cons 'ok ready)
-                 (cons 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)"))))))))
+                 (vec 'ok ready eb)
+                 (vec 'err (cat "unsafe --mod-cache directory: " opt-v " (must be a private mode-0700 non-symlink directory)") eb)))))))
       (t
-       (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (xac-mc-default-roots)) nil)))
-         (if (stringp ready) (cons 'ok ready) (cons 'off nil)))))))
+       (let ((ready (if (xac-macro-cache-dac-p) (xac-macro-try-roots (xac-mc-default-roots-eb eb)) nil)))
+         (if (stringp ready) (vec 'ok ready eb) (vec 'off nil eb)))))))
+
+;; Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks using one env read.
+;; Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
+(def xac-mc-resolve-dir-checked ((opts xac-Opts)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((r (xac-mc-resolve-dir-checked-eb opts)))
+    (cons (at r 0) (at r 1))))
 
 ;; Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
 ;; Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
@@ -1563,14 +1601,16 @@
 
 ;; Build a Layer-1 `--mod-cache` metadata context keyed on the CLI self-exe digest, propagating unsafe explicit dir errors.
 (def- xac-mc-meta-context ((opts xac-Opts)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((dr (xac-mc-resolve-dir-checked opts)))
+  (let ((dr (xac-mc-resolve-dir-checked-eb opts)))
     (cond
-      ((eq (car dr) 'err) dr)
-      ((not (eq (car dr) 'ok)) (cons 'off nil))
+      ((eq (at dr 0) 'err) (cons 'err (at dr 1)))
+      ((not (eq (at dr 0) 'ok)) (cons 'off nil))
       (t
-       (let* ((dir (cdr dr))
+       (let* ((dir (at dr 1))
               (sfp (xac-mc-self-fp dir)))
-         (if (stringp sfp) (cons 'ok (cons dir sfp)) (cons 'off nil)))))))
+         (if (stringp sfp)
+           (cons 'ok (vec dir sfp (xac-read-cache-trace-from-buf (at dr 2))))
+           (cons 'off nil)))))))
 
 ;; Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
 (def- xac-mc-prune-files ((names xac-StrList) (acc xac-StrList)) -> xac-StrList
@@ -1647,20 +1687,25 @@
           (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
 
 ;; Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid.
-(def- xac-mc-scan-file-imports ((mc-ctx any) (path str) (txt str)) -> (xac-Result any) (!fs !try)
+(def- xac-mc-scan-file-imports ((mc-ctx any) (path str) (txt str)) -> (xac-Result any) (!fs !exec !try)
   (if (null mc-ctx)
     (xac-scan-file-imports path txt)
-    (let* ((key (xac-macro-digest (cat "ALNMC1-META\n" (cdr mc-ctx) "\n" (str (len txt)) "\n" txt)))
-           (cpath (xac-path-join (car mc-ctx) (cat "mod_" key ".mc1")))
+    (let* ((mc-dir (if (vecp mc-ctx) (at mc-ctx 0) (car mc-ctx)))
+           (mc-sfp (if (vecp mc-ctx) (at mc-ctx 1) (cdr mc-ctx)))
+           (tp (if (vecp mc-ctx) (at mc-ctx 2) nil))
+           (key (xac-macro-digest (cat "ALNMC1-META\n" mc-sfp "\n" (str (len txt)) "\n" txt)))
+           (cpath (xac-path-join mc-dir (cat "mod_" key ".mc1")))
            (hit (xac-mc-read-meta cpath key)))
       (if (not (null hit))
-        (cons t hit)
-        (let ((res (xac-scan-file-imports path txt)))
-          (if (car res)
-            (let ((info (cdr res)))
-              (xac-mc-write-meta (car mc-ctx) cpath key (at info 0) (at info 1) (at info 2))
-              res)
-            res))))))
+        (progn (xac-cache-trace tp "mc1" "hit" key) (cons t hit))
+        (progn
+          (xac-cache-trace tp "mc1" "miss" key)
+          (let ((res (xac-scan-file-imports path txt)))
+            (if (car res)
+              (let ((info (cdr res)))
+                (xac-mc-write-meta mc-dir cpath key (at info 0) (at info 1) (at info 2))
+                res)
+              res)))))))
 
 ;; Scan an Alien source file for inline module names, external imports, and single-module flag using the zero-AST fast scanner,
 ;; falling back to full `xac-parse-lisp` on malformed syntax, nested modules, or `|...|` heads.
@@ -2698,17 +2743,24 @@
       (xac-cleanup-source-stage in-sf)
       (cons (at job 0) (xac-macro-finish-mod-run ctx src (at part 1) (at job 3) (at job 4) (list rc out err))))))
 
-;; Run a wave of Tier-1 cache misses in parallel batches of up to 8 workers, returning `idx -> expanded-src` map.
-(def- xac-macro-run-wave ((runner any) (ctx any) (jobs (list vec)) (res-m (map i64 str))) -> (map i64 str) (!fs !exec !try)
+;; Extract `ALIEN_MACRO_JOBS` cap (1..8, default 8) from an existing env buffer with zero syscalls.
+(def- xac-macro-wave-limit-from-buf ((eb any)) -> i64
+  (let* ((hit (if (stringp eb) (xac-proc-env-find-loop eb 0 (len eb) "ALIEN_MACRO_JOBS" 16) nil))
+         (raw (if (not (null hit)) (cdr hit) nil))
+         (v (if (and (stringp raw) (fx> (len raw) 0)) (xac-parse-uint raw) nil)))
+    (if (and (not (null v)) (>= v 1) (<= v 8)) v 8)))
+
+;; Run a wave of Tier-1 cache misses in parallel batches of up to pre-resolved `lim` workers (zero env re-reads).
+(def- xac-macro-run-wave ((runner any) (ctx any) (jobs (list vec)) (res-m (map i64 str)) (lim i64)) -> (map i64 str) (!fs !exec !try)
   (cond
     ((null jobs) res-m)
-    ((or (null (cdr jobs)) (not (null (car runner))))
+    ((or (fx<= lim 1) (null (cdr jobs)) (not (null (car runner))))
      (let ((one (xac-macro-wait-one runner ctx (cons 'seq (car jobs)))))
-       (xac-macro-run-wave runner ctx (cdr jobs) (put res-m (car one) (cdr one)))))
+       (xac-macro-run-wave runner ctx (cdr jobs) (put res-m (car one) (cdr one)) lim)))
     (t
-     (let* ((sp (xac-macro-spawn-batch (cdr runner) jobs 8 nil))
+     (let* ((sp (xac-macro-spawn-batch (cdr runner) jobs lim nil))
             (res2 (xac-macro-wait-batch runner ctx (reverse (car sp)) res-m)))
-       (xac-macro-run-wave runner ctx (cdr sp) res2)))))
+       (xac-macro-run-wave runner ctx (cdr sp) res2 lim)))))
 
 ;; Drain a spawned batch of Tier-1 jobs into `res-m`.
 (def- xac-macro-wait-batch ((runner any) (ctx any) (items (list any)) (res-m (map i64 str))) -> (map i64 str) (!fs !exec !try)
@@ -2762,24 +2814,29 @@
               (if conflict
                 (let ((st (xac-mac-record-done idx part src t (at amb 1) out-m clean-deps conflict-deps done-set)))
                   (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))
-                (let* ((entry (if input (xac-macro-entry ctx "mod" (xac-macro-key ctx "mod" input)) nil))
+                (let* ((mkey (if input (xac-macro-key ctx "mod" input) ""))
+                       (entry (if input (xac-macro-entry ctx "mod" mkey) nil))
                        (hit (if entry (xac-macro-read entry) nil)))
                   (if (stringp hit)
-                    (let ((st (xac-mac-record-done idx part hit nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-                      (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))
-                    (let ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "skip" (if input input src)))))
-                      (cond
-                        ((equal (xac-macro-read skip) "skip")
-                         (let ((st (xac-mac-record-done idx part src nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-                           (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later)))
-                        ((or (null input) (xac-macro-not-private-forms-p src (vec-get-or part 4 nil)))
-                         (progn
-                           (xac-macro-publish ctx skip "skip")
+                    (progn
+                      (xac-cache-trace (at ctx 2) "macro_t1" "hit" mkey)
+                      (let ((st (xac-mac-record-done idx part hit nil (at amb 1) out-m clean-deps conflict-deps done-set)))
+                        (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later)))
+                    (progn
+                      (if entry (xac-cache-trace (at ctx 2) "macro_t1" "miss" mkey) nil)
+                      (let ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "skip" (if input input src)))))
+                        (cond
+                          ((equal (xac-macro-read skip) "skip")
                            (let ((st (xac-mac-record-done idx part src nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-                             (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))))
-                        (t
-                         (xac-mac-wave-step ctx (cdr rem) amb out-m clean-deps conflict-deps done-set
-                           (cons (vec idx part input entry skip) jobs) later))))))))))))))
+                             (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later)))
+                          ((or (null input) (xac-macro-not-private-forms-p src (vec-get-or part 4 nil)))
+                           (progn
+                             (xac-macro-publish ctx skip "skip")
+                             (let ((st (xac-mac-record-done idx part src nil (at amb 1) out-m clean-deps conflict-deps done-set)))
+                               (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))))
+                          (t
+                           (xac-mac-wave-step ctx (cdr rem) amb out-m clean-deps conflict-deps done-set
+                             (cons (vec idx part input entry skip) jobs) later)))))))))))))))
 
 ;; Commit completed parallel wave job outputs into `(vec out-m clean-deps conflict-deps done-set)`.
 (def- xac-mac-commit-wave ((jobs (list vec)) (res-m (map i64 str)) (amb-typs xac-StrSet) (out-m (map i64 xac-StrPair)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (done-set xac-StrSet)) -> vec
@@ -2810,7 +2867,7 @@
         (if (or (null later) (fx= (len later) (len rem)))
           (xac-mac-fill-raw later (at ws 0))
           (xac-macro-modules-waves runner ctx later amb (at ws 0) (at ws 1) (at ws 2) (at ws 3)))
-        (let* ((res-m (xac-macro-run-wave runner ctx jobs (map)))
+        (let* ((res-m (xac-macro-run-wave runner ctx jobs (map) (at ctx 3)))
                (st (xac-mac-commit-wave jobs res-m (at amb 1) (at ws 0) (at ws 1) (at ws 2) (at ws 3))))
           (xac-macro-modules-waves runner ctx later amb (at st 0) (at st 1) (at st 2) (at st 3)))))))
 
@@ -2835,25 +2892,31 @@
          (out-m (xac-macro-modules-waves runner ctx non-entry amb (map) (map) (map) (map))))
     (xac-mac-collect-ordered 0 (len non-entry) out-m entry-item nil)))
 
-;; Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src parts)`.
-(def- xac-finish-bundle-macros ((opts xac-Opts) (self-dir str) (runner any) (pre-comp any) (resolved (list any)) (pairs (list xac-StrPair))) -> vec (!fs !exec !try)
-  (let* ((mac-runner (if (and (xac-macro-cache-enabled-p opts) (xac-macro-pairs-p pairs))
+;; Run Tier-1 private-macro pre-expansion over `resolved` bundle records reusing pre-read env buffer `eb`,
+;; returning `#(ctx mac-runner entry-txt work-src parts)`.
+(def- xac-finish-bundle-macros-eb ((opts xac-Opts) (self-dir str) (runner any) (pre-comp any)
+                                   (resolved (list any)) (pairs (list xac-StrPair)) (eb any)) -> vec (!fs !exec !try)
+  (let* ((mac-runner (if (and (xac-macro-cache-enabled-eb-p opts eb) (xac-macro-pairs-p pairs))
                        (if runner runner
                          (let ((r (xac-resolve-compiler opts self-dir)))
                            (if (car r) (cons nil (cdr r)) nil)))
                        nil))
-         (ctx (if mac-runner (xac-macro-context-with opts (cdr mac-runner) pre-comp) nil))
+         (ctx (if mac-runner (xac-macro-context-with-eb opts (cdr mac-runner) pre-comp eb) nil))
          (amb (if ctx (xac-macro-ambient-scope resolved (map) (map) (map)) nil))
          (parts (if amb (xac-macro-modules-loop mac-runner ctx resolved amb) pairs))
          (src (xac-concat-pair-contents-loop parts nil))
          (entry-txt (cdr (car (reverse pairs)))))
     (vec ctx mac-runner entry-txt src parts)))
 
-;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-;; `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
-;; (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
+;; Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src parts)`.
+(def- xac-finish-bundle-macros ((opts xac-Opts) (self-dir str) (runner any) (pre-comp any) (resolved (list any)) (pairs (list xac-StrPair))) -> vec (!fs !exec !try)
+  (xac-finish-bundle-macros-eb opts self-dir runner pre-comp resolved pairs (xac-read-proc-env)))
+
+;; Materialize imports reusing pre-read env buffer `eb`, optional precomputed `--mod-cache` meta context `pre-mc`,
+;; precomputed compiler fingerprint `pre-comp`, `stage-p`, and `keep-direct-src`.
 ;; Reuses immutable `_on-snap-resolved` when `--opt-notes` snapshotted inputs at session start (zero second disk read!).
-(def- xac-prepare-bundle-src-opt ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool) (keep-direct-src bool)) -> (xac-Tagged any) (!fs !exec !try)
+(def- xac-prepare-bundle-src-opt-eb ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any)
+                                     (pre-mc any) (pre-comp any) (stage-p bool) (keep-direct-src bool) (eb any)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((dres (if (pairp (get opts "_on-snap-resolved"))
                 (cons 'mods (get opts "_on-snap-resolved"))
                 (xac-resolve-entry-deps-info-mc opts entry-path lib-ok pre-mc))))
@@ -2869,10 +2932,16 @@
               (pairs (or (get opts "_on-snap-pairs") (xac-dep-source-pairs resolved nil))))
          (if (not stage-p)
            (cons 'raw (vec resolved pairs (xac-concat-pair-contents-loop pairs nil)))
-           (let ((mv (xac-finish-bundle-macros opts self-dir runner pre-comp resolved pairs)))
+           (let ((mv (xac-finish-bundle-macros-eb opts self-dir runner pre-comp resolved pairs eb)))
              (xac-let-ok-with (e (cons 'err e))
                ((stage (xac-stage-source (at mv 3))))
                (cons 'bundled (cons (vec stage (at mv 0) (at mv 1) (at mv 2) (at mv 4)) (cdr stage)))))))))))
+
+;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
+;; `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))`), and `keep-direct-src`
+;; (when true, returns `('direct-fast . (entry-path . src))` for standalone files so callers avoid re-reading `entry-path`).
+(def- xac-prepare-bundle-src-opt ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool) (keep-direct-src bool)) -> (xac-Tagged any) (!fs !exec !try)
+  (xac-prepare-bundle-src-opt-eb opts entry-path lib-ok self-dir runner pre-mc pre-comp stage-p keep-direct-src (xac-read-proc-env)))
 
 ;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
 ;; and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).

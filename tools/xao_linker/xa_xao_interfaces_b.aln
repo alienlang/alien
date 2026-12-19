@@ -425,7 +425,7 @@
           (t (values hdr-h16 t)))))))
 
 ;; Probe HMAC-authenticated .xif interface files (using header-key to skip body-only edits and keeping hit bytes) and enqueue 'iface' jobs for misses.
-(def xal-xif-collect-loop-with (orig-paths paths hashes sizes idx comp-key cache-dir compiler-bin secret src-map jobs-rev out-rev otel-p) (!fs-ro !try)
+(def xal-xif-collect-loop-with (orig-paths paths hashes sizes idx comp-key cache-dir compiler-bin secret src-map jobs-rev out-rev otel-p trace-p) (!fs !fs-ro !try)
   (if (null paths)
     (values (reverse jobs-rev) (reverse out-rev))
     (let* ((p (car paths))
@@ -434,13 +434,17 @@
            (src (or cached-src (xal-read-matching-source p h16))))
       (bind (xif-key may-if) (xal-iface-header-key src h16)
         (if (and (not (null src)) (not may-if))
-          (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons nil out-rev) otel-p)
+          (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons nil out-rev) otel-p trace-p)
           (let* ((xp (xal-xif-path cache-dir comp-key xif-key))
                  (txt (xal-read-authentic secret xp)))
             (if txt
-              (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons (cons 'hit txt) out-rev) otel-p)
-              (let ((job (vec 'iface compiler-bin p nil (vec cache-dir idx h16 (car orig-paths) otel-p) xp (car sizes) secret)))
-                (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map (cons job jobs-rev) (cons (cons 'miss xp) out-rev) otel-p)))))))))
+              (progn
+                (xal-cache-trace trace-p "xif1" "hit" xif-key)
+                (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map jobs-rev (cons (cons 'hit txt) out-rev) otel-p trace-p))
+              (progn
+                (xal-cache-trace trace-p "xif1" "miss" xif-key)
+                (let ((job (vec 'iface compiler-bin p nil (vec cache-dir idx h16 (car orig-paths) otel-p) xp (car sizes) secret)))
+                  (xal-xif-collect-loop-with (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (fx+ idx 1) comp-key cache-dir compiler-bin secret src-map (cons job jobs-rev) (cons (cons 'miss xp) out-rev) otel-p trace-p))))))))))
 
 ;; Authenticate and parse every unit's .xif interface file (reusing already-authenticated hit bytes) into an index->interface map.
 (def xal-xif-load-all (xps secret idx acc) (!fs-ro !try)

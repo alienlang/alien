@@ -1,0 +1,14 @@
+tools/alien_cli/xa_cli_core.aln
+tools/alien_cli/xa_cli_freestanding.aln
+tools/alien_cli/xa_cli_warn_unreach.aln
+tools/alien_cli/xa_cli_opt_notes.aln
+tools/alien_cli/xa_cli_daemon_jit.aln
+tools/alien_cli/xa_cli_compile.aln
+tools/alien_cli/xa_cli_compile_b.aln
+tools/alien_cli/xa_cli_bundle.aln
+tools/alien_cli/xa_cli_verify.aln
+tools/scripts/trust_verdict.aln
+tools/alien_cli/xa_cli_verdict.aln
+tools/alien_cli/xa_cli_verdict_lean.aln
+tools/alien_cli/xa_cli_verdict_b.aln
+tools/xa_cli.aln

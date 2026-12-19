@@ -266,18 +266,20 @@
            (acc1 (if first-p acc (cons "\n" acc))))
       (read-modules-acc (cdr mods) nil (cons body acc1)))))
 
-;; Return the alien CLI modules in Makefile CLI_MODULES order for isolated compilation.
-(def cli-modules ()
-  (list "tools/alien_cli/xa_cli_core.aln"
-        "tools/alien_cli/xa_cli_freestanding.aln"
-        "tools/alien_cli/xa_cli_warn_unreach.aln"
-        "tools/alien_cli/xa_cli_opt_notes.aln"
-        "tools/alien_cli/xa_cli_daemon_jit.aln"
-        "tools/alien_cli/xa_cli_compile.aln"
-        "tools/alien_cli/xa_cli_compile_b.aln"
-        "tools/alien_cli/xa_cli_bundle.aln"
-        "tools/alien_cli/xa_cli_verify.aln"
-        "tools/xa_cli.aln"))
+;; Split non-empty lines from manifest text `s[i..n)` into an ordered list of paths.
+(def cli-manifest-lines (s i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx>= nl 0) nl n))
+           (ln (sub s i end))
+           (nxt (if (fx>= nl 0) (fx+ nl 1) n)))
+      (cli-manifest-lines s nxt n (if (fx> (len ln) 0) (cons ln acc) acc)))))
+
+;; Return the alien CLI modules in shared `tools/alien_cli/cli_modules.manifest` order for isolated compilation.
+(def cli-modules () !fs-ro
+  (let ((raw (read-file "tools/alien_cli/cli_modules.manifest")))
+    (cli-manifest-lines raw 0 (len raw) nil)))
 
 ;; Assemble CLI modules into out-path with a guaranteed trailing newline.
 (def assemble-cli (out-path) !fs

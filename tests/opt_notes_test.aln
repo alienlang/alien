@@ -4,6 +4,33 @@
 
 (import sjson :as j)
 
+;; Read non-empty trimmed lines from a manifest file into a list of paths.
+(def- on-manifest-lines ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx>= nl 0) nl n))
+           (ln (sub s i end))
+           (nxt (if (fx>= nl 0) (fx+ nl 1) n)))
+      (on-manifest-lines s nxt n (if (fx> (len ln) 0) (cons ln acc) acc)))))
+
+;; Concatenate all CLI modules from `tools/alien_cli/cli_modules.manifest`, stripping `(def xa-cli-main ...)` from the final driver.
+(def- on-cli-prefix-loop ((mods (list str)) (acc (list str))) -> str (!fs-ro)
+  (if (null mods)
+    (bytes-concat (reverse acc))
+    (let* ((p (car mods))
+           (body (read-file p))
+           (chunk (if (equal p "tools/xa_cli.aln")
+                    (let ((mi (string-find body "(def xa-cli-main" 0)))
+                      (if (fx> mi 0) (sub body 0 mi) body))
+                    body)))
+      (on-cli-prefix-loop (cdr mods) (cons "\n" (cons chunk acc))))))
+
+;; Assemble the shared CLI prefix from `tools/alien_cli/cli_modules.manifest` for in-process unit probes.
+(def- on-cli-prefix () -> str (!fs-ro)
+  (let ((raw (read-file "tools/alien_cli/cli_modules.manifest")))
+    (on-cli-prefix-loop (on-manifest-lines raw 0 (len raw) nil) nil)))
+
 ;; Abort the test suite with a formatted failure message.
 (def- on-fail ((msg str)) -> i64 !io
   (error (cat "[FAIL] opt_notes_test: " msg)))
@@ -650,14 +677,7 @@
                 "printf '#!/bin/sh\\necho \"diagnostic: PROGRAM:ld then PROJECT:ld (not an Apple linker)\"\\nexit 0\\n' > '" p-ds "/not-apple' && "
                 "printf '#!/bin/sh\\necho \"@(#)PROGRAM:ld  PROJECT:ld64-900\"\\nexit 0\\n' > '" p-ds "/ok-apple' && "
                 "chmod +x '" p-ds "/not-apple' '" p-ds "/ok-apple'"))
-    (let* ((cli-drv (read-file "tools/xa_cli.aln"))
-           (mi (string-find cli-drv "(def xa-cli-main" 0))
-           (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
-      (write-file u-src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n" u-code)))
+    (write-file u-src (cat (on-cli-prefix) u-code))
     (write-file s-acr "(def sum-loop ((n i64) (i i64) (acc i64)) -> i64 (if (fx>= i n) acc (sum-loop n (fx+ i 1) (fx+ acc i))))\n(def main () -> i64 (sum-loop 100 0 0))\n")
     (let* ((r-u    (on-exec (list "./build/alien-run" u-src)))
            (r-sapi (on-exec (list "./build/alien" "--file" "examples/web/starter_api.aln" "--lib-dir" "lib" "-O2" "--check-only" "--opt-notes" "--json")))
@@ -946,13 +966,7 @@
            "(def- pstep ((v !i64-vec) (i i64)) -> !i64-vec (i64-vec-set v i (fx+ i 1)))\n"
            "(def pdriver ((v !i64-vec)) -> !i64-vec (pstep (pstep v 0) 1))\n"
            "(def main () -> i64 0)\n"))
-    (let* ((cli-drv (read-file "tools/xa_cli.aln")) (mi (string-find cli-drv "(def xa-cli-main" 0))
-           (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
-      (write-file u13 (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
-                           (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
-                           (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                           (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
-                           (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n" u-body)))
+    (write-file u13 (cat (on-cli-prefix) u-body))
     (let* ((ru  (on-exec (list "./build/alien-run" u13)))
            (r1a (on-exec (list "./build/alien" "--file" (cat d13 "/h1/ok.aln") "-O2" "--link-dir" (cat d13 "/h1/lib") "--link-lib" "wrap" "--link-exe" (cat d13 "/h1/app1") "--opt-notes-out" (cat d13 "/h1/report.json") "--json")))
            (r1b (on-exec (list "./build/alien" "--file" (cat d13 "/h1/gate.aln") "-O2" "--link-dir" (cat d13 "/h1/lib") "--link-lib" "wrap" "--link-exe" (cat d13 "/h1/app2") "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--opt-notes-out" (cat d13 "/h1/report.json") "--json")))
@@ -1202,16 +1216,10 @@
     (write-file p-man (cat "src/xa_compiler_all.aln\n" p-src "\n"))
     (let* ((rc (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" p-man "--out-elf" p-bin)))
            (rr (if (fx= (nth 0 rc) 0) (on-exec (list p-bin "--call" "xa-l1t-run")) rc))
-           (v-src (cat d14 "/v_l2.aln"))
-           (cli-drv (read-file "tools/xa_cli.aln")) (mi (string-find cli-drv "(def xa-cli-main" 0))
-           (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
+           (v-src (cat d14 "/v_l2.aln")))
       (on-assert (fx= (nth 0 rc) 0) (cat "Layer-1 probe compile failed: " (nth 2 rc)))
       (on-assert (fx= (nth 0 rr) 0) (cat "Layer-1 probe run failed: " (nth 1 rr) " " (nth 2 rr)))
-      (write-file v-src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
-                             (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n"
+      (write-file v-src (cat (on-cli-prefix)
                              "(def- same-u-ep-p ((us list) (ep i64)) -> bool (cond ((null us) t) ((not (fx= (at (car us) 2) ep)) nil) (t (same-u-ep-p (cdr us) ep))))\n"
                              "(def- eval-cnt ((fr vec) (nm str)) -> i64 (let ((e (xac-on-eval-report fr (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list nm)) nil (map)))) (if (car e) (at (cdr e) 10) -1)))\n"
                              "(def xa-cli-main () -> i64 (!io !fs !try)\n"

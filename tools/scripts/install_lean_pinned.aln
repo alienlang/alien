@@ -1,0 +1,273 @@
+#!/usr/bin/env alien-run
+;; Pure-Alien checksum-pinned Lean 4 toolchain installer/verifier honoring `ALIEN_LEAN_TOOLCHAIN`.
+;; Keeps `tools/scripts/setup-deps.sh` untouched (`size.tools_non_aln.loc` delta = 0).
+
+(import trust_verdict :as tv)
+
+;; Pinned `elan` release version.
+(def- ilp-elan-ver () -> str "v3.1.1")
+
+;; Pinned `elan` x86-64 release tarball SHA-256.
+(def- ilp-sha-x86-64 () -> str "4f084c99b3cd2cda057f690792541f679aa3f43f695941dc3a6874895f78e87e")
+
+;; Pinned `elan` AArch64 release tarball SHA-256.
+(def- ilp-sha-aarch64 () -> str "85a362a8ad8fcff0bd61a14f0f68cb309ae464213313ad3422d4ffc0c3f34080")
+
+;; Trim trailing CR/LF/space/tab bytes from `s`.
+(def- ilp-rtrim ((s str) (n i64)) -> str
+  (if (and (fx> n 0)
+           (let ((c (at s (fx- n 1)))) (or (fx= c 10) (fx= c 13) (fx= c 32) (fx= c 9))))
+    (ilp-rtrim s (fx- n 1))
+    (sub s 0 n)))
+
+;; Extract first line of `s`.
+(def- ilp-first-line ((s str)) -> str
+  (let ((nl (string-find s "\n" 0)))
+    (ilp-rtrim (if (fx>= nl 0) (sub s 0 nl) s) (if (fx>= nl 0) nl (len s)))))
+
+;; Extract exact Lean release token after `"version "` up to `,` or whitespace.
+(def- ilp-parse-lean-ver ((out str)) -> str
+  (let* ((l0 (ilp-first-line out))
+         (p (string-find l0 "version " 0)))
+    (if (fx< p 0)
+      ""
+      (ilp-tok-end l0 (fx+ p 8) (fx+ p 8) (len l0)))))
+
+;; Scan token end up to `,`, space, tab, CR, or LF.
+(def- ilp-tok-end ((s str) (start i64) (i i64) (n i64)) -> str
+  (if (or (fx>= i n)
+          (let ((c (at s i))) (or (fx= c 44) (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+    (sub s start i)
+    (ilp-tok-end s start (fx+ i 1) n)))
+
+;; True when `s[i..n)` contains only safe ASCII identifier/component characters `[0-9A-Za-z._-]`.
+(def- ilp-safe-chars-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 97) (fx<= c 122)) (fx= c 46) (fx= c 95) (fx= c 45))
+        (ilp-safe-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; True when `s[start..end)` is a non-empty safe single path segment (no `/`, no leading `.`, no `..`).
+(def- ilp-seg-ok-p ((s str) (start i64) (end i64)) -> bool
+  (and (fx> end start)
+       (not (fx= (at s start) 46))
+       (fx< (string-find (sub s start end) ".." 0) 0)
+       (ilp-safe-chars-p s start end)))
+
+;; Advance `i` past consecutive ASCII digits `[0-9]` in `s[i..n)`.
+(def- ilp-digits-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57))
+    (ilp-digits-end s (fx+ i 1) n)
+    i))
+
+;; Advance `i` past a strict SemVer numeric identifier (`0` OR `[1-9][0-9]*`); returns end index or `-1` on leading zero / empty.
+(def- ilp-num-id-end ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((or (fx>= i n) (fx< (at s i) 48) (fx> (at s i) 57)) -1)
+    ((fx= (at s i) 48)
+     (if (and (fx< (fx+ i 1) n) (fx>= (at s (fx+ i 1)) 48) (fx<= (at s (fx+ i 1)) 57))
+       -1
+       (fx+ i 1)))
+    (t (ilp-digits-end s (fx+ i 1) n))))
+
+;; Validate SemVer 2.0.0 prerelease identifiers `<id>(.<id>)*` (`[0-9A-Za-z-]+`, no empty segments, no numeric leading zeros).
+(def- ilp-pre-ok-p ((s str) (i i64) (n i64) (seg-len i64) (all-dig bool) (lead-zero bool)) -> bool
+  (if (fx>= i n)
+    (and (fx> seg-len 0) (not (and all-dig lead-zero (fx> seg-len 1))))
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 46)
+         (if (and (fx> seg-len 0) (not (and all-dig lead-zero (fx> seg-len 1))))
+           (ilp-pre-ok-p s (fx+ i 1) n 0 t nil)
+           nil))
+        ((and (fx>= c 48) (fx<= c 57))
+         (ilp-pre-ok-p s (fx+ i 1) n (fx+ seg-len 1) all-dig (if (fx= seg-len 0) (fx= c 48) lead-zero)))
+        ((or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 45))
+         (ilp-pre-ok-p s (fx+ i 1) n (fx+ seg-len 1) nil nil))
+        (t nil)))))
+
+;; True when `ver` strictly matches SemVer 2.0.0 `<major>.<minor>.<patch>` (no leading zeros) with optional `-<prerelease>`.
+(def- ilp-semver-ok-p ((ver str)) -> bool
+  (let* ((n (len ver))
+         (e1 (ilp-num-id-end ver 0 n)))
+    (if (or (fx< e1 0) (fx>= e1 n) (not (fx= (at ver e1) 46)))
+      nil
+      (let ((e2 (ilp-num-id-end ver (fx+ e1 1) n)))
+        (if (or (fx< e2 0) (fx>= e2 n) (not (fx= (at ver e2) 46)))
+          nil
+          (let ((e3 (ilp-num-id-end ver (fx+ e2 1) n)))
+            (cond
+              ((fx< e3 0) nil)
+              ((fx= e3 n) t)
+              ((and (fx= (at ver e3) 45) (fx< (fx+ e3 1) n))
+               (ilp-pre-ok-p ver (fx+ e3 1) n 0 t nil))
+              (t nil))))))))
+
+;; Extract validated pinned version token from strict `<owner>/<repo>:v<major>.<minor>.<patch>[-<pre>]` (returns `""` otherwise).
+(def- ilp-want-ver ((tc str)) -> str
+  (let* ((n (len tc))
+         (p (string-find tc ":v" 0))
+         (sl (string-find tc "/" 0)))
+    (if (and (fx> sl 0) (fx> p (fx+ sl 1)) (fx< (fx+ p 2) n)
+             (ilp-seg-ok-p tc 0 sl)
+             (ilp-seg-ok-p tc (fx+ sl 1) p))
+      (let ((ver (sub tc (fx+ p 2) n)))
+        (if (ilp-semver-ok-p ver) ver ""))
+      "")))
+
+;; True when `path` is an executable file.
+(def- ilp-exec-p ((path str)) -> bool (!io !exec !try)
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))
+
+;; Check whether executable `bin` exists and reports the exact non-empty expected `want` version token.
+(def- ilp-bin-matches-p ((bin str) (want str)) -> bool (!io !exec !try)
+  (if (or (equal want "") (not (ilp-exec-p bin)))
+    nil
+    (let* ((r (sys-exec (list bin "--version") ""))
+           (got (if (fx= (car r) 0) (ilp-parse-lean-ver (nth 1 r)) "")))
+      (and (fx= (car r) 0) (fx> (len got) 0) (equal got want)))))
+
+;; Symlink `src` into `dst`.
+(def- ilp-link-bin ((src str) (dst str)) -> bool (!io !exec !try)
+  (fx= (car (sys-exec (list "/usr/bin/ln" "-sf" "--" src dst) "")) 0))
+
+;; Determine host architecture string (`x86_64` or `aarch64`, or `""` on unsupported host).
+(def- ilp-host-arch () -> str (!io !exec !try)
+  (let* ((r (sys-exec (list "/usr/bin/uname" "-m") ""))
+         (m (if (fx= (car r) 0) (ilp-first-line (nth 1 r)) "")))
+    (cond
+      ((or (equal m "x86_64") (equal m "amd64")) "x86_64")
+      ((or (equal m "aarch64") (equal m "arm64")) "aarch64")
+      (t ""))))
+
+;; Download and verify SHA-256-pinned `elan` release tarball, run `elan-init`, and return success.
+(def- ilp-install-elan ((tc str) (elan-bin str) (local-bin str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((arch (ilp-host-arch))
+         (sha (cond ((equal arch "x86_64") (ilp-sha-x86-64))
+                    ((equal arch "aarch64") (ilp-sha-aarch64))
+                    (t ""))))
+    (if (equal sha "")
+      (progn (print (cat "[ERR] Unsupported host architecture for pinned elan: " arch "\n")) nil)
+      (let* ((fname (cat "elan-" arch "-unknown-linux-gnu.tar.gz"))
+             (url (cat "https://github.com/leanprover/elan/releases/download/" (ilp-elan-ver) "/" fname))
+             (mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_lean_pin.XXXXXXXX") ""))
+             (tmp (if (fx= (car mk) 0) (ilp-first-line (nth 1 mk)) "")))
+        (if (equal tmp "")
+          (progn (print "[ERR] mktemp failed\n") nil)
+          (let* ((tgz (cat tmp "/" fname))
+                 (st (cat tmp "/elan_stage"))
+                 (_m (sys-exec (list "/usr/bin/mkdir" "-p" "--" st) ""))
+                 (dl (sys-exec (list "/usr/bin/curl" "-fsSL" "--retry" "3" "-o" tgz url) ""))
+                 (h (if (fx= (car dl) 0) (tv/tv-sha256-file tgz) (cons nil "curl failed")))
+                 (ok-sha (and (fx= (car dl) 0) (car h) (equal (cdr h) sha)))
+                 (ex (if ok-sha (sys-exec (list "/usr/bin/tar" "--no-same-owner" "-xzf" tgz "-C" st) "") (list 1 "" "")))
+                 (init (if (fx= (car ex) 0)
+                         (sys-exec (list (cat st "/elan-init") "-y" "--default-toolchain" tc "--no-modify-path") "")
+                         (list 1 "" "")))
+                 (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tmp) "")))
+            (cond
+              ((not (fx= (car dl) 0)) (print (cat "[ERR] Failed to download " url "\n")) nil)
+              ((not ok-sha) (print (cat "[ERR] SHA-256 mismatch for " fname ": want " sha " got " (cdr h) "\n")) nil)
+              ((not (fx= (car ex) 0)) (print "[ERR] Failed to extract elan tarball\n") nil)
+              ((not (fx= (car init) 0)) (print (cat "[ERR] elan-init failed: " (nth 2 init) "\n")) nil)
+              (t (ilp-link-bin (cat elan-bin "/lean") (cat local-bin "/lean"))))))))))
+
+;; Read environment variable `name` directly from `/proc/self/environ` without forking.
+(def- ilp-getenv ((name str)) -> any (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
+      nil
+      (ilp-proc-env-find (at pr 1) 0 (len (at pr 1)) name (len name)))))
+
+;; Scan NUL-delimited `/proc/self/environ` buffer for `name=value`.
+(def- ilp-proc-env-find ((buf str) (pos i64) (n i64) (name str) (nlen i64)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen nlen) (fx= (at buf (fx+ pos nlen)) 61)
+               (equal (sub buf pos (fx+ pos nlen)) name))
+        (sub buf (fx+ pos (fx+ nlen 1)) end)
+        (ilp-proc-env-find buf (fx+ end 1) n name nlen)))))
+
+;; Map elan toolchain spec `leanprover/lean4:v4.36.0` to elan directory name `leanprover--lean4---v4.36.0`.
+(def- ilp-tc-dirname ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (apply cat (reverse acc))
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 47) (ilp-tc-dirname s (fx+ i 1) n (cons "--" acc)))
+        ((fx= c 58) (ilp-tc-dirname s (fx+ i 1) n (cons "---" acc)))
+        (t (ilp-tc-dirname s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+;; Ensure Lean 4 matching `tc` is installed and symlinked into `local-bin/lean`.
+(def- ilp-ensure-lean ((tc str) (check-only bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((home0 (ilp-getenv "HOME"))
+         (home (if (stringp home0) home0 ""))
+         (ehome0 (ilp-getenv "ELAN_HOME"))
+         (ehome (if (and (stringp ehome0) (fx> (len ehome0) 0)) ehome0 (cat home "/.elan")))
+         (elan-bin (cat ehome "/bin"))
+         (tc-bin (cat ehome "/toolchains/" (ilp-tc-dirname tc 0 (len tc) nil) "/bin/lean"))
+         (local-bin (cat home "/.local/bin"))
+         (lean4-bin (cat home "/.local/lean4/bin"))
+         (want (ilp-want-ver tc))
+         (target (cat local-bin "/lean")))
+    (cond
+      ((equal home "") (print "[ERR] HOME is unset\n") 1)
+      ((equal want "")
+       (print (cat "[ERR] invalid pinned Lean toolchain (expected '<owner>/<repo>:v<semver>'): " tc "\n"))
+       1)
+      (check-only
+       (let* ((cand (cond
+                      ((ilp-bin-matches-p target want) target)
+                      ((ilp-bin-matches-p tc-bin want) tc-bin)
+                      ((ilp-bin-matches-p (cat elan-bin "/lean") want) (cat elan-bin "/lean"))
+                      ((ilp-bin-matches-p (cat lean4-bin "/lean") want) (cat lean4-bin "/lean"))
+                      (t ""))))
+         (if (fx> (len cand) 0)
+           (let ((v (sys-exec (list cand "--version") "")))
+             (print (cat "[OK] Lean 4 verified (" cand "): " (ilp-first-line (nth 1 v)) "\n"))
+             0)
+           (progn (print (cat "[MISSING] Lean 4 matching " tc " not found\n")) 1))))
+      (t
+       (let* ((_mk (sys-exec (list "/usr/bin/mkdir" "-p" "--" local-bin) ""))
+              (ok
+                (cond
+                  ((ilp-bin-matches-p target want) t)
+                  ((ilp-bin-matches-p tc-bin want) (ilp-link-bin tc-bin target))
+                  ((ilp-exec-p (cat elan-bin "/elan"))
+                   (let* ((r1 (sys-exec (list (cat elan-bin "/elan") "toolchain" "install" tc) ""))
+                          (r2 (if (fx= (car r1) 0) (sys-exec (list (cat elan-bin "/elan") "default" tc) "") r1)))
+                     (and (fx= (car r2) 0) (ilp-link-bin (cat elan-bin "/lean") target))))
+                  ((ilp-bin-matches-p (cat lean4-bin "/lean") want)
+                   (ilp-link-bin (cat lean4-bin "/lean") target))
+                  (t (ilp-install-elan tc elan-bin local-bin)))))
+         (if (and ok (ilp-bin-matches-p target want))
+           (let ((v (sys-exec (list target "--version") "")))
+             (print (cat "[PASS] Lean 4 (" tc ") verified: " (ilp-first-line (nth 1 v)) "\n"))
+             0)
+           (progn (print (cat "[FAIL] Lean 4 (" tc ") installation/verification failed.\n")) 1)))))))
+
+;; CLI argument parser: supports `--check` and `--toolchain <tc>` (default `$ALIEN_LEAN_TOOLCHAIN` or `leanprover/lean4:v4.36.0`).
+(def- ilp-parse-args ((args (list str)) (check-only bool) (tc str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((null args) (ilp-ensure-lean tc check-only))
+    ((equal (car args) "--check") (ilp-parse-args (cdr args) t tc))
+    ((and (equal (car args) "--toolchain") (pairp (cdr args)))
+     (ilp-parse-args (cddr args) check-only (cadr args)))
+    ((or (equal (car args) "-h") (equal (car args) "--help"))
+     (print "Usage: tools/scripts/install_lean_pinned.aln [--check] [--toolchain <leanprover/lean4:vX.Y.Z>]\n")
+     0)
+    (t (print (cat "install_lean_pinned.aln: unknown argument: " (car args) "\n")) 2)))
+
+;; Main entrypoint for `alien-run`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-tc (ilp-getenv "ALIEN_LEAN_TOOLCHAIN"))
+         (tc (if (and (stringp env-tc) (fx> (len env-tc) 0)) env-tc "leanprover/lean4:v4.36.0"))
+         (av (sys-argv))
+         (args (if (null av) nil (cdr av))))
+    (ilp-parse-args args nil tc)))

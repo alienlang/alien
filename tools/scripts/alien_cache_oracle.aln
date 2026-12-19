@@ -1,0 +1,1825 @@
+;;; Seeded Incremental-Cache Differential Soundness Oracle (Deliverable 1).
+;;; Clean-room architecture inspired by anthropics/rattle (Anthropic PBC, Apache-2.0).
+;;; Verifies alien-link (XAO7/8/9, XIF1, XSG8, XPL2 serial+par, .xpu/.xmp/.xmq/.xme,
+;;; _compfp_*) and build/alien (macro Tier-1/2, --mod-cache .mc1/.mc2/.mc3, --auto-xao)
+;;; against cold builds across E0..E14 with Oracles 1-4 and fail-closed repro.json replay.
+
+(import trust_verdict :as tv)
+
+;; ============================================================================
+;; Section 1: 60-bit Fixnum Xorshift PRNG, Hex Codec & Clean-Env Helpers
+;; ============================================================================
+
+;; Deterministic 60-bit fixnum xorshift PRNG step (non-zero state in [1, 2^60 - 1]).
+(def- aco-rng-next ((s i64)) -> i64
+  (let* ((m 1152921504606846975)
+         (x0 (if (fx= (fxand s m) 0) 987654321 (fxand s m)))
+         (x1 (fxand (fxxor x0 (fxshl x0 13)) m))
+         (x2 (fxand (fxxor x1 (fxshr x1 17)) m))
+         (x3 (fxand (fxxor x2 (fxshl x2 5)) m)))
+    (if (fx= x3 0) 1 x3)))
+
+;; Sample uniform-ish integer in `[0, m)` paired with next PRNG state.
+(def- aco-rng-mod ((s i64) (m i64)) -> (pair i64 i64)
+  (let ((n (aco-rng-next s)))
+    (cons (fxmod (fxshr n 8) m) n)))
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- aco-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (aco-tlo s 0 n)) (hi (aco-thi s lo n))) (sub s lo hi)))
+
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- aco-ws ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Scan forward past leading ASCII whitespace.
+(def- aco-tlo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (aco-ws (at s i))) (aco-tlo s (fx+ i 1) n) i))
+
+;; Scan backward past trailing ASCII whitespace.
+(def- aco-thi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (aco-ws (at s (fx- hi 1)))) (aco-thi s lo (fx- hi 1)) hi))
+
+;; True when `hay` contains substring `needle`.
+(def- aco-contains ((hay str) (needle str)) -> bool
+  (or (fx= (len needle) 0) (fx>= (string-find hay needle 0) 0)))
+
+;; Decode one ASCII lowercase hex nibble or return -1 if invalid.
+(def- aco-hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+    ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+    (t -1)))
+
+;; Decode even-length hex string into raw bytes in strict O(N) via affine `!strbuf`.
+(def- aco-hex-to-bytes ((h str)) -> (pair bool str)
+  (let ((n (len h)))
+    (if (not (fx= (fxmod n 2) 0))
+      (cons nil "odd-length hex string in repro.json")
+      (aco-hex-dec-loop h 0 n (strbuf-new (fxshr n 1))))))
+
+;; Tail-recursive O(N) hex decoder pushing decoded bytes into affine `!strbuf`.
+(def- aco-hex-dec-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
+  (if (fx>= i n)
+    (cons t (strbuf-to-str sb))
+    (let ((hi (aco-hex-nib (at h i)))
+          (lo (aco-hex-nib (at h (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0))
+        (cons nil "invalid hex byte in repro.json")
+        (aco-hex-dec-loop h (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+;; Validate safe single-component filename (`^[A-Za-z0-9._-]+$`, rejecting `/`, `..`, control chars).
+(def- aco-safe-rel-name-p ((nm any)) -> bool
+  (and (stringp nm) (fx> (len nm) 0) (fx<= (len nm) 128)
+       (not (equal nm ".")) (not (equal nm ".."))
+       (aco-safe-name-loop nm 0 (len nm))))
+
+;; Scan filename bytes enforcing `[A-Za-z0-9._-]`.
+(def- aco-safe-name-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 97) (fx<= c 122)) (fx= c 46) (fx= c 95) (fx= c 45))
+        (aco-safe-name-loop s (fx+ i 1) n)
+        nil))))
+
+;; Execute `/bin/sh -c <script> _ <args...>` cleanly.
+(def- aco-exec-sh ((script str) (args (list str))) -> list !exec
+  (sys-exec (append (list "/bin/sh" "-c" script "_") args) ""))
+
+;; Capture deterministic `dev:ino:size:mtime:ctime:mode` stat fingerprint for exact replay preflight.
+(def- aco-stat-fp ((path str)) -> str !exec
+  (let ((ex (sys-exec (list "/usr/bin/stat" "-c" "%d:%i:%s:%Y:%Z:%f" "--" path) "")))
+    (if (fx= (car ex) 0) (aco-trim (nth 1 ex)) "")))
+
+;; Compute SHA-256 hex digest of a regular file, or `""` on error.
+(def- aco-file-sha ((path str)) -> str (!fs !fs-ro !try)
+  (let ((r (tv/tv-sha256-file path))) (if (car r) (cdr r) "")))
+
+;; Run build command inside clean `env -i` allowlist with optional CWD and timeout.
+(def- aco-run-clean ((env-kvs (list str)) (cwd any) (tsecs str) (argv (list str))) -> list !exec
+  (let* ((base (append (list "/usr/bin/timeout" tsecs "/usr/bin/env" "-i") (append env-kvs argv))))
+    (if (and (stringp cwd) (fx> (len cwd) 0))
+      (aco-exec-sh "cd -- \"$1\" && shift && exec \"$@\"" (cons cwd base))
+      (sys-exec base ""))))
+
+;; Build allowlisted environment variable list for one isolated case directory.
+(def- aco-base-env ((cdir str) (extra (list str))) -> (list str)
+  (append (list "PATH=/usr/bin:/bin"
+                (cat "HOME=" cdir "/home")
+                (cat "XDG_CACHE_HOME=" cdir "/xdg_cache")
+                (cat "XDG_CONFIG_HOME=" cdir "/xdg_cfg")
+                (cat "ALIEN_DERIVED_CACHE=" cdir "/derived")
+                (cat "TMPDIR=" cdir "/tmp")
+                "ALIEN_MACRO_JOBS=1"
+                "ALIEN_POOL_MAX_WORKERS=1")
+          extra))
+
+;; ============================================================================
+;; Section 2: Route-Specific Outcome Classification & Soundness Oracles 1-4
+;; ============================================================================
+
+;; Classify process exit `(rc out err)` per Section 2.3:
+;; Negative signal rc, timeout 124, wrapper/exec failure 125..127, signal >= 128, or usage/missing-bin -> "INFRA_ERROR".
+(def- aco-classify-run ((rc i64) (out str) (err str) (out-file str)) -> str (!fs-ro !try)
+  (let ((comb (cat out "\n" err)))
+    (cond
+      ((or (fx< rc 0) (fx>= rc 124)) "INFRA_ERROR")
+      ((or (aco-contains comb "unknown option") (aco-contains comb "unknown argument")
+           (aco-contains comb "missing value for") (aco-contains comb "No such file or directory")
+           (aco-contains comb "Permission denied") (aco-contains comb "usage:"))
+       "INFRA_ERROR")
+      ((fx= rc 0)
+       (let ((st (xa-try (lambda () (sys-stat out-file)))))
+         (if (and (vecp st) (eq (at st 0) 'ok) (not (null (at st 1))) (> (nth 0 (at st 1)) 0))
+           "OK"
+           "INFRA_ERROR")))
+      ((or (aco-contains comb "Truncated") (aco-contains comb "Invalid XSG8")
+           (aco-contains comb "Invalid _plan_v2") (aco-contains comb "HMAC")
+           (aco-contains comb "corrupt") (aco-contains comb "Corrupt"))
+       "CACHE_CORRUPT_REJECT")
+      ((or (aco-contains comb "Type error") (aco-contains comb "type mismatch")
+           (aco-contains comb "Arity mismatch") (aco-contains comb "expects ")
+           (aco-contains comb "Refinement") (aco-contains comb "Unique")
+           (aco-contains comb "Borrow") (aco-contains comb "field"))
+       "EXPECTED_REJECT:type")
+      ((or (aco-contains comb "Unbound variable") (aco-contains comb "Unknown exported")
+           (aco-contains comb "not exported") (aco-contains comb "Module error")
+           (aco-contains comb "undefined"))
+       "EXPECTED_REJECT:export")
+      ((or (aco-contains comb "Capability error") (aco-contains comb "requires !"))
+       "EXPECTED_REJECT:cap")
+      ((or (aco-contains comb "parse error") (aco-contains comb "Syntax error")
+           (aco-contains comb "Unclosed"))
+       "EXPECTED_REJECT:syntax")
+      (t "EXPECTED_REJECT:other"))))
+
+;; Oracle 3: Execute host ELF64 binary with pinned argv `<out_elf> --call main` under 5s timeout.
+;; Asserts 0 <= rc < 124 and non-empty stdout. Returns `(cons ok #(rc stdout stderr))`.
+(def- aco-run-elf-main ((elf-path str)) -> (pair bool vec) !exec
+  (let* ((ex (sys-exec (list "/usr/bin/timeout" "5" elf-path "--call" "main") ""))
+         (rc (car ex))
+         (out (nth 1 ex))
+         (err (nth 2 ex)))
+    (if (and (fx>= rc 0) (fx< rc 124) (fx> (len out) 0))
+      (cons t (vec rc out err))
+      (cons nil (vec rc out err)))))
+
+;; True when validated trace event list `evs` contains an event beginning with `prefix` (e.g., `"xpl2_serial hit "`).
+(def- aco-events-has-prefix-p ((evs (list str)) (prefix str)) -> bool
+  (if (null evs)
+    nil
+    (let ((e (car evs)) (pl (len prefix)))
+      (if (and (fx>= (len e) pl) (equal (sub e 0 pl) prefix))
+        t
+        (aco-events-has-prefix-p (cdr evs) prefix)))))
+
+;; Strictly validate the ENTIRE trace file via `aco-read-trace-events-checked`, then check whether any validated
+;; event begins with `prefix` (malformed layers, statuses, or empty normalized keys fail closed even on curated paths).
+(def- aco-trace-has-p ((trace-file str) (prefix str)) -> bool (!fs !fs-ro !try)
+  (let ((pr (aco-read-trace-events-checked trace-file)))
+    (if (null (car pr)) nil (aco-events-has-prefix-p (cdr pr) prefix))))
+
+;; Compute SHA-256 semantic outcome digest from a single `aco-run-elf-main` result `#(rc stdout stderr)`.
+(def- aco-run-res-sha ((v vec)) -> str
+  (tv/tv-sha256-bytes (cat (str (at v 0)) "\0" (at v 1) "\0" (at v 2))))
+
+;; Build canonical typed observation `#(class rc bin-sha run-sha)` together with its single runtime execution result
+;; `(cons obs run-res)` so each artifact ELF is executed AT MOST ONCE (never once for hashing and again for comparison).
+(def- aco-make-build-obs-with-run ((res list) (out-file str) (run-host bool)) -> (pair vec any) (!fs !fs-ro !exec !try)
+  (let* ((rc (car res))
+         (cls (aco-classify-run rc (nth 1 res) (nth 2 res) out-file))
+         (bsha (if (equal cls "OK") (aco-file-sha out-file) ""))
+         (run-r (if (and (equal cls "OK") run-host (fx> (len bsha) 0)) (aco-run-elf-main out-file) nil))
+         (rsha (if (not (null run-r)) (aco-run-res-sha (cdr run-r)) "")))
+    (cons (vec cls rc bsha rsha) run-r)))
+
+;; Build canonical typed observation vector `#(class rc bin-sha run-sha)` for one build invocation.
+(def- aco-make-build-obs ((res list) (out-file str) (run-host bool)) -> (vec any) (!fs !fs-ro !exec !try)
+  (car (aco-make-build-obs-with-run res out-file run-host)))
+
+;; Encode one typed build observation `#(class rc bin-sha run-sha)` as canonical JSON object.
+(def- aco-obs-to-cjson ((ob vec)) -> any
+  (cons 'obj
+    (list (cons "bin_sha" (at ob 2))
+          (cons "class" (at ob 0))
+          (cons "rc" (at ob 1))
+          (cons "run_sha" (at ob 3)))))
+
+;; Encode list of per-step typed build observations as canonical JSON array.
+(def- aco-step-obs-to-cjson ((obs (list vec)) (acc (list any))) -> any
+  (if (null obs)
+    (cons 'arr (reverse acc))
+    (aco-step-obs-to-cjson (cdr obs) (cons (aco-obs-to-cjson (car obs)) acc))))
+
+;; Decode one typed build observation JSON object into `(cons t #(class rc bin-sha run-sha))` or `(cons nil nil)`.
+(def- aco-decode-obs ((node any)) -> (pair bool any)
+  (let ((cls (tv/tv-obj-get node "class"))
+        (rc (tv/tv-obj-get node "rc"))
+        (bsha (tv/tv-obj-get node "bin_sha"))
+        (rsha (tv/tv-obj-get node "run_sha")))
+    (if (and (stringp cls) (numberp rc) (stringp bsha) (stringp rsha))
+      (cons t (vec cls rc bsha rsha))
+      (cons nil nil))))
+
+;; Decode canonical JSON `step_obs` array into `(cons t list-of-obs-vecs)` or `(cons nil nil)`.
+(def- aco-decode-step-obs ((node any) (acc (list vec))) -> (pair bool (list vec))
+  (let ((top (tv/tv-arr-items node)))
+    (if (null (car top))
+      (cons nil nil)
+      (aco-decode-step-obs-loop (cdr top) acc))))
+
+;; Helper decoding each observation element of `step_obs`.
+(def- aco-decode-step-obs-loop ((xs (list any)) (acc (list vec))) -> (pair bool (list vec))
+  (if (null xs)
+    (cons t (reverse acc))
+    (let ((d (aco-decode-obs (car xs))))
+      (if (null (car d))
+        (cons nil nil)
+        (aco-decode-step-obs-loop (cdr xs) (cons (cdr d) acc))))))
+
+;; True when a runtime exit code represents an infrastructure timeout or launcher error (`124..127`: timeout/wrapper/ENOEXEC/ENOENT),
+;; strictly distinct from fatal process signals (`< 0` as `-SIG` from `sys-exec`, e.g., SIGSEGV -11).
+(def- aco-rt-infra-rc-p ((rc i64)) -> bool
+  (and (fx>= rc 124) (fx<= rc 127)))
+
+;; True when runtime exit status represents a fatal signal death (`-SIG` from `sys-exec`, e.g., -11 for SIGSEGV).
+;; Ordinary exit codes `0..255` (including `>= 128` like `exit(200)`) are NOT signals because `/usr/bin/timeout`
+;; propagates child signal death by re-raising the signal so `sys-exec` always decodes `WIFSIGNALED` as `< 0`.
+(def- aco-rt-signal-rc-p ((rc i64)) -> bool
+  (fx< rc 0))
+
+;; Core Oracle 1/2/3 comparison over pre-captured `(obs . run-res)` pairs so an ELF reused across two comparisons
+;; (e.g., Witness 3c `b3rel`) is executed at most once. Checks build AND runtime timeout/launcher infra (`124..127`)
+;; BEFORE Oracle 2 byte-identity so flaky timeouts never produce compiler mismatch manifests, while one-sided fatal
+;; signal deaths (`< 0`) are ALWAYS classified as Oracle 3 `runtime_parity_mismatch` across BOTH matching
+;; and differing ELF byte geometries (preserving both SHA-256 digests in the diagnostic and `repro.json`).
+(def- aco-check-pair-with-obs ((w-res list) (c-res list) (wpr pair) (cpr pair)
+                               (exp-class any) (run-host bool)) -> (vec any)
+  (let* ((wob (car wpr))
+         (cob (car cpr))
+         (rw (cdr wpr))
+         (rc (cdr cpr))
+         (wc (at wob 0))
+         (cc (at cob 0)))
+    (cond
+      ((or (equal wc "INFRA_ERROR") (equal cc "INFRA_ERROR"))
+       (vec nil "infra" (cat "infra:" wc "_vs_" cc)
+            (cat "Oracle 1 INFRA_ERROR: warm=" wc " (rc=" (str (car w-res)) " " (aco-trim (cat (nth 1 w-res) " " (nth 2 w-res)))
+                 ") cold=" cc " (rc=" (str (car c-res)) " " (aco-trim (cat (nth 1 c-res) " " (nth 2 c-res))) ")")
+            wob cob ""))
+      ((not (equal wc cc))
+       (vec nil "oracle1" (cat "class_mismatch:" wc "_vs_" cc)
+            (cat "Oracle 1 SOUNDNESS MISMATCH: warm=" wc " cold=" cc)
+            wob cob ""))
+      ((and (stringp exp-class) (not (equal wc exp-class)))
+       (vec nil "oracle1_curated" (cat "curated_mismatch:" wc "_vs_" exp-class)
+            (cat "Oracle 1 CURATED EXPECTATION MISMATCH: got=" wc " expected=" exp-class)
+            wob cob ""))
+      ((not (equal wc "OK"))
+       (vec t "none" "none" "ok" wob cob ""))
+      ((and run-host (or (null rw) (null rc)))
+       (vec nil "infra" "infra:runtime_not_executed" "Oracle 3 INFRA_ERROR: missing runtime observation" wob cob ""))
+      ((and run-host (or (aco-rt-infra-rc-p (at (cdr rw) 0)) (aco-rt-infra-rc-p (at (cdr rc) 0))))
+       (let ((w-rrc (at (cdr rw) 0))
+             (c-rrc (at (cdr rc) 0)))
+         (vec nil "infra" (cat "infra:runtime_rc_" (str w-rrc) "_vs_" (str c-rrc))
+              (cat "Oracle 3 INFRA_ERROR (runtime timeout/launcher): warm_rc=" (str w-rrc)
+                   " cold_rc=" (str c-rrc))
+              wob cob "")))
+      ((and run-host
+            (or (aco-rt-signal-rc-p (at (cdr rw) 0)) (aco-rt-signal-rc-p (at (cdr rc) 0)))
+            (not (equal (cdr rw) (cdr rc))))
+       (let ((w-rrc (at (cdr rw) 0))
+             (c-rrc (at (cdr rc) 0))
+             (ws (at wob 2))
+             (cs (at cob 2)))
+         (vec nil "oracle3" "runtime_parity_mismatch"
+              (cat "Oracle 3 RUNTIME SIGNAL MISMATCH: warm_rc=" (str w-rrc) " cold_rc=" (str c-rrc)
+                   " warm_sha=" ws " cold_sha=" cs)
+              wob cob "")))
+      (t
+       (let ((ws (at wob 2))
+             (cs (at cob 2)))
+         (cond
+           ((or (fx= (len ws) 0) (not (equal ws cs)))
+            (vec nil "oracle2" "byte_identity_mismatch"
+                 (cat "Oracle 2 BYTE-IDENTITY MISMATCH: warm_sha=" ws " cold_sha=" cs)
+                 wob cob ""))
+           ((not run-host) (vec t "none" "none" "ok" wob cob ""))
+           (t
+            (let ((w-rrc (at (cdr rw) 0))
+                  (c-rrc (at (cdr rc) 0)))
+              (cond
+                ((not (equal (cdr rw) (cdr rc)))
+                 (vec nil "oracle3" "runtime_parity_mismatch"
+                      (cat "Oracle 3 RUNTIME PARITY MISMATCH: warm_rc=" (str w-rrc) " cold_rc=" (str c-rrc)
+                           " warm=" (at (cdr rw) 1) " cold=" (at (cdr rc) 1))
+                      wob cob ""))
+                ((or (null (car rw)) (null (car rc)))
+                 (vec nil "oracle3" "runtime_exec_failed"
+                      (cat "Oracle 3 RUNTIME FAILED or empty stdout: warm_rc=" (str w-rrc)
+                           " cold_rc=" (str c-rrc))
+                      wob cob ""))
+                (t (vec t "none" "none" "ok" wob cob (at (cdr rw) 1))))))))))))
+
+;; Verify Oracles 1, 2, and 3 on a matched warm vs cold pair with typed observations, failing oracle, and mismatch category.
+(def- aco-check-pair-typed ((w-res list) (c-res list) (w-out str) (c-out str)
+                            (exp-class any) (run-host bool)) -> (vec any) (!fs !fs-ro !exec !try)
+  (let* ((wpr (aco-make-build-obs-with-run w-res w-out run-host))
+         (cpr (aco-make-build-obs-with-run c-res c-out run-host)))
+    (aco-check-pair-with-obs w-res c-res wpr cpr exp-class run-host)))
+
+;; Legacy pair adapter over `aco-check-pair-with-obs`.
+(def- aco-check-pair-obs ((w-res list) (c-res list) (wpr pair) (cpr pair)
+                          (exp-class any) (run-host bool)) -> (pair bool any)
+  (let ((r (aco-check-pair-with-obs w-res c-res wpr cpr exp-class run-host)))
+    (if (at r 0)
+      (cons t (vec (at (at r 4) 0) (at (at r 4) 2) (at r 6)))
+      (cons nil (at r 3)))))
+
+;; Verify Oracles 1, 2, and 3 on a matched warm vs cold pair (legacy pair adapter over `aco-check-pair-typed`).
+(def- aco-check-pair ((w-res list) (c-res list) (w-out str) (c-out str)
+                      (exp-class any) (run-host bool)) -> (pair bool any) (!fs !fs-ro !exec !try)
+  (let ((r (aco-check-pair-typed w-res c-res w-out c-out exp-class run-host)))
+    (if (at r 0)
+      (cons t (vec (at (at r 4) 0) (at (at r 4) 2) (at r 6)))
+      (cons nil (at r 3)))))
+
+;; Check whether any `.xao2` file inside `dir` begins with 4-byte magic string `magic` (e.g. `"XAO9"`).
+(def- aco-dir-has-xao-magic-p ((dir str) (magic str)) -> bool (!fs !fs-ro !try)
+  (let ((rr (xa-try (lambda () (sys-readdir dir)))))
+    (if (not (and (vecp rr) (eq (at rr 0) 'ok)))
+      nil
+      (aco-scan-xao-magic-loop dir (at rr 1) magic))))
+
+;; Scan directory entries for a `.xao2` regular file starting with 4-byte `magic` via O(1) 4-byte `fd-pread`.
+(def- aco-scan-xao-magic-loop ((dir str) (ns (list str)) (magic str)) -> bool (!fs !fs-ro !try)
+  (if (null ns)
+    nil
+    (let ((nm (car ns)))
+      (if (and (fx> (len nm) 5) (equal (sub nm (fx- (len nm) 5) (len nm)) ".xao2"))
+        (let ((fd (fd-open (cat dir "/" nm) 384 0)))
+          (if (fx< fd 0)
+            (aco-scan-xao-magic-loop dir (cdr ns) magic)
+            (let* ((hr (xa-try (lambda () (fd-pread fd (len magic) 0))))
+                   (hit (and (vecp hr) (eq (at hr 0) 'ok) (equal (at hr 1) magic))))
+              (fd-close fd)
+              (if hit t (aco-scan-xao-magic-loop dir (cdr ns) magic)))))
+        (aco-scan-xao-magic-loop dir (cdr ns) magic)))))
+
+;; ============================================================================
+;; Section 3: Versioned Hex-Safe repro.json Writer & Fail-Closed --replay Engine
+;; ============================================================================
+
+;; Convert `(name . raw-bytes)` source pairs to canonical JSON array with hex-encoded `content_hex`.
+(def- aco-pairs-to-hex-cjson ((ps (list (pair str str))) (acc any)) -> any
+  (if (null ps)
+    (cons 'arr (reverse acc))
+    (aco-pairs-to-hex-cjson (cdr ps)
+      (cons (cons 'obj (list (cons "content_hex" (tv/tv-bytes-to-hex (cdr (car ps))))
+                             (cons "name" (car (car ps)))))
+            acc))))
+
+;; Convert step history records `#(name raw-bytes op-tag touch-same-mtime target opt-level)` into canonical JSON array.
+(def- aco-edits-to-cjson ((es (list vec)) (acc any)) -> any
+  (if (null es)
+    (cons 'arr (reverse acc))
+    (let ((e (car es)))
+      (aco-edits-to-cjson (cdr es)
+        (cons (cons 'obj (list (cons "content_hex" (tv/tv-bytes-to-hex (at e 1)))
+                               (cons "name" (at e 0))
+                               (cons "op" (at e 2))
+                               (cons "opt_level" (at e 5))
+                               (cons "target" (at e 4))
+                               (cons "touch_same_mtime" (if (at e 3) 'true 'false))))
+              acc)))))
+
+;; Normalize the 3rd key token on a trace line so temp-directory prefixes are stripped while preserving module/hash identity.
+(def- aco-norm-trace-key ((k str)) -> str
+  (let* ((n (len k))
+         (sl (aco-last-slash k (fx- n 1))))
+    (if (fx>= sl 0) (sub k (fx+ sl 1) n) k)))
+
+;; Find the index of the last `'/'` in `s[0..i]`, or `-1` if absent.
+(def- aco-last-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (aco-last-slash s (fx- i 1)))))
+
+;; True when string `s` is a non-empty ASCII trace token (`[A-Za-z0-9_.-]+`).
+(def- aco-trace-tok-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    (t
+     (let ((c (at s i)))
+       (if (or (and (fx>= c 48) (fx<= c 57))
+               (and (fx>= c 65) (fx<= c 90))
+               (and (fx>= c 97) (fx<= c 122))
+               (fx= c 95) (fx= c 45) (fx= c 46))
+         (aco-trace-tok-p s (fx+ i 1) n)
+         nil)))))
+
+;; True when `lay` is one of the exact closed cache-trace layers emitted by `alien-link` and `alien`.
+(def- aco-trace-layer-p ((lay str)) -> bool
+  (or (equal lay "xme") (equal lay "xpu") (equal lay "xmq_filtered") (equal lay "xmp")
+      (equal lay "xmq_full") (equal lay "xao_obj") (equal lay "compfp") (equal lay "xsg8")
+      (equal lay "xpl2") (equal lay "xpl2_par") (equal lay "xpl2_serial") (equal lay "xif1")
+      (equal lay "macro_t2") (equal lay "mc1") (equal lay "macro_t1") (equal lay "mc3")
+      (equal lay "auto_xao_fallback") (equal lay "auto_xao_bundle") (equal lay "auto_xao_direct")))
+
+;; True when raw path/key `s` contains only printable non-whitespace ASCII bytes (`33..126`, rejecting CR/LF/TAB/space/control/non-ASCII).
+(def- aco-trace-raw-key-ok-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    (t
+     (let ((c (at s i)))
+       (if (and (fx>= c 33) (fx<= c 126))
+         (aco-trace-raw-key-ok-p s (fx+ i 1) n)
+         nil)))))
+
+;; Strict trace line parser: preserves truly empty files (`(cons t nil)`) and rejects ANY malformed
+;; non-empty record BEFORE trimming or normalization (missing trailing LF on any non-empty record,
+;; blank lines, missing fields, leading/trailing spaces/TAB/CR, unknown layer, status other than `hit`/`miss`,
+;; control/whitespace bytes in original raw key, or normalized key failing `[A-Za-z0-9_.-]+` / `.` / `..`).
+(def- aco-parse-trace-lines-checked ((s str) (i i64) (n i64) (acc (list str))) -> (pair bool (list str))
+  (if (fx>= i n)
+    (cons t (reverse acc))
+    (let ((nl0 (string-find s "\n" i)))
+      (if (fx< nl0 0)
+        (cons nil nil)
+        (let* ((line (sub s i nl0))
+               (nxt (fx+ nl0 1)))
+          (if (fx= (len line) 0)
+            (cons nil nil)
+            (let* ((sp1 (string-find line " " 0))
+                   (sp2 (if (fx> sp1 0) (string-find line " " (fx+ sp1 1)) -1)))
+              (if (not (fx> sp2 (fx+ sp1 1)))
+                (cons nil nil)
+                (let* ((lay (sub line 0 sp1))
+                       (st (sub line (fx+ sp1 1) sp2))
+                       (raw-k (sub line (fx+ sp2 1) (len line)))
+                       (nk (aco-norm-trace-key raw-k)))
+                  (if (and (aco-trace-layer-p lay)
+                           (or (equal st "hit") (equal st "miss"))
+                           (aco-trace-raw-key-ok-p raw-k 0 (len raw-k))
+                           (aco-trace-tok-p nk 0 (len nk))
+                           (not (equal nk ".")) (not (equal nk "..")))
+                    (aco-parse-trace-lines-checked s nxt n
+                      (cons (cat lay " " st " " nk) acc))
+                    (cons nil nil)))))))))))
+
+;; Read trace file `trf`, strictly distinguishing a valid initialized (possibly empty) trace file `(cons t evs)`
+;; from a missing, unreadable, or malformed trace file `(cons nil nil)`.
+(def- aco-read-trace-events-checked ((trf str)) -> (pair bool (list str)) (!fs !fs-ro !try)
+  (let ((rd (tv/tv-read-reg-once trf 16777216)))
+    (if (null (car rd))
+      (cons nil nil)
+      (aco-parse-trace-lines-checked (cdr rd) 0 (len (cdr rd)) nil))))
+
+;; Legacy helper returning parsed trace lines (or `nil` when absent/malformed).
+(def- aco-read-trace-events ((trf str)) -> (list str) (!fs !fs-ro !try)
+  (let ((r (aco-read-trace-events-checked trf)))
+    (if (car r) (cdr r) nil)))
+
+;; Alpha-normalize a list of per-step trace event lists so 64-hex path-salted cache keys map deterministically
+;; to first-appearance IDs (`#0`, `#1`, ...) across all steps, preserving exact relational key identity while staying
+;; independent of random `/tmp/alien_aco.*` temp directory paths.
+(def- aco-alpha-norm-step-traces ((sts (list (list str))) (kmap (map str str)) (next-id i64)
+                                  (acc (list (list str)))) -> (vec any)
+  (if (null sts)
+    (vec (reverse acc) kmap next-id)
+    (let ((r (aco-alpha-norm-events (car sts) kmap next-id nil)))
+      (aco-alpha-norm-step-traces (cdr sts) (at r 1) (at r 2) (cons (at r 0) acc)))))
+
+;; Alpha-normalize one flat list of `"<layer> <status> <norm-key>"` strings against `(kmap, next-id)`.
+(def- aco-alpha-norm-events ((evs (list str)) (kmap (map str str)) (next-id i64) (acc (list str))) -> (vec any)
+  (if (null evs)
+    (vec (reverse acc) kmap next-id)
+    (let* ((ev (car evs))
+           (sp1 (string-find ev " " 0))
+           (sp2 (if (fx>= sp1 0) (string-find ev " " (fx+ sp1 1)) -1))
+           (pfx (if (fx> sp2 sp1) (sub ev 0 (fx+ sp2 1)) ""))
+           (key (if (fx> sp2 sp1) (sub ev (fx+ sp2 1) (len ev)) ev)))
+      (if (tv/tv-hex64-p key)
+        (if (has kmap key)
+          (aco-alpha-norm-events (cdr evs) kmap next-id (cons (cat pfx (get kmap key)) acc))
+          (let ((tag (cat "#" (str next-id))))
+            (aco-alpha-norm-events (cdr evs) (put kmap key tag) (fx+ next-id 1) (cons (cat pfx tag) acc))))
+        (aco-alpha-norm-events (cdr evs) kmap next-id (cons ev acc))))))
+
+;; Convert a list of per-step trace event lists into canonical JSON `arr` of `arr`s.
+(def- aco-step-traces-to-cjson ((sts (list (list str))) (acc (list any))) -> any
+  (if (null sts)
+    (cons 'arr (reverse acc))
+    (aco-step-traces-to-cjson (cdr sts) (cons (cons 'arr (car sts)) acc))))
+
+;; Decode canonical JSON `step_traces` (`arr` of `arr` of strings) into `(cons ok list-of-lists)`.
+(def- aco-decode-step-traces ((node any) (acc (list (list str)))) -> (pair bool (list (list str)))
+  (let ((top (tv/tv-arr-items node)))
+    (if (null (car top))
+      (cons nil nil)
+      (aco-decode-step-traces-loop (cdr top) acc))))
+
+;; Helper loop decoding each inner step trace array.
+(def- aco-decode-step-traces-loop ((xs (list any)) (acc (list (list str)))) -> (pair bool (list (list str)))
+  (if (null xs)
+    (cons t (reverse acc))
+    (let ((it (tv/tv-arr-items (car xs))))
+      (if (null (car it))
+        (cons nil nil)
+        (aco-decode-step-traces-loop (cdr xs) (cons (cdr it) acc))))))
+
+;; Write a self-contained, hex-safe `repro.json` carrying initial sources, manifest filenames, full ordered per-step
+;; history (with per-step target/opt_level and no-op steps), typed per-step warm observations (`step_obs`), typed final
+;; cold observation (`cold_obs`), explicit failing oracle & mismatch category, per-step alpha-normalized warm traces,
+;; and exact ordered alpha-normalized cold trace.
+(def- aco-write-repro ((keep-dir str) (seed i64) (case-idx i64) (step i64) (mode str)
+                       (target str) (opt-flag str) (workers i64) (comp-bin str)
+                       (link-bin str) (cli-bin str) (init-sources (list (pair str str)))
+                       (man-files (list str)) (edits (list vec))
+                       (step-traces (list (list str))) (cold-trace-events (list str))
+                       (step-obs (list vec)) (cold-ob vec) (exp-cls any)
+                       (exp-outcome str) (exp-oracle str) (exp-cat str)
+                       (reason str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((rdir (cat keep-dir "/repro_" (str seed) "_c" (str case-idx) "_e" (str step)))
+         (_mk (aco-exec-sh "umask 077 && mkdir -p -m 0700 \"$1\"" (list rdir)))
+         (clean-reason (aco-sanitize-ascii reason))
+         (final-wob (car (reverse step-obs)))
+         (exp-cls-s (if (stringp exp-cls) exp-cls ""))
+         (obj (cons 'obj
+                (list
+                  (cons "case" case-idx)
+                  (cons "cli_sha256" (aco-file-sha cli-bin))
+                  (cons "cold_obs" (aco-obs-to-cjson cold-ob))
+                  (cons "cold_trace" (cons 'arr cold-trace-events))
+                  (cons "compiler_sha256" (aco-file-sha comp-bin))
+                  (cons "compiler_stat" (aco-stat-fp comp-bin))
+                  (cons "edits" (aco-edits-to-cjson edits nil))
+                  (cons "expected_class" exp-cls-s)
+                  (cons "expected_cold_rc" (at cold-ob 1))
+                  (cons "expected_cold_run_sha" (at cold-ob 3))
+                  (cons "expected_mismatch_category" exp-cat)
+                  (cons "expected_oracle" exp-oracle)
+                  (cons "expected_outcome" exp-outcome)
+                  (cons "expected_warm_rc" (at final-wob 1))
+                  (cons "expected_warm_run_sha" (at final-wob 3))
+                  (cons "initial_sources" (aco-pairs-to-hex-cjson init-sources nil))
+                  (cons "linker_sha256" (aco-file-sha link-bin))
+                  (cons "manifest_files" (cons 'arr man-files))
+                  (cons "mode" mode)
+                  (cons "opt_level" opt-flag)
+                  (cons "reason" clean-reason)
+                  (cons "run_argv" (cons 'arr (list "--call" "main")))
+                  (cons "schema" "alien-cache-oracle-repro/v1")
+                  (cons "seed" seed)
+                  (cons "step" step)
+                  (cons "step_obs" (aco-step-obs-to-cjson step-obs nil))
+                  (cons "step_traces" (aco-step-traces-to-cjson step-traces nil))
+                  (cons "target" target)
+                  (cons "workers" workers))))
+         (enc (tv/tv-cjson-encode obj))
+         (rp (cat rdir "/repro.json")))
+    (if (null (car enc))
+      (progn (print-err (cat "[ERROR] repro.json encode failed: " (cdr enc))) (cons nil (cdr enc)))
+      (let ((wr (xa-try (lambda () (write-file rp (cdr enc))))))
+        (if (and (vecp wr) (eq (at wr 0) 'ok))
+          (cons t rp)
+          (cons nil (cat "failed writing repro.json: " rp)))))))
+
+;; Replace non-printable ASCII bytes in diagnostic strings with spaces in strict O(N) via affine `!strbuf`.
+(def- aco-sanitize-ascii ((s str)) -> str
+  (aco-sanitize-loop s 0 (len s) (strbuf-new (len s))))
+
+;; Push printable ASCII bytes `[0x20, 0x7E]` into affine `!strbuf`, mapping other bytes to space (32).
+(def- aco-sanitize-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (at s i)))
+      (aco-sanitize-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= c 32) (fx<= c 126)) c 32))))))
+
+;; Replay a saved repro.json: rejects `--repeat <= 0`, validates complete schema/manifest even in `--best-effort`,
+;; and under `--exact` enforces tool SHA-256, compiler stat tuple, and exact ordered trace parity.
+(def- aco-replay-manifest ((root str) (repro-path str) (exact bool) (repeat-n i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (fx<= repeat-n 0)
+    (progn (print-err "[FAIL] replay: --repeat must be >= 1") 1)
+    (let ((rd (tv/tv-read-reg-once repro-path 16777216)))
+      (if (null (car rd))
+        (progn (print-err (cat "[FAIL] replay: " (cdr rd))) 1)
+        (let ((dec (tv/tv-cjson-decode-file (cdr rd))))
+          (if (null (car dec))
+            (progn (print-err (cat "[FAIL] replay JSON: " (cdr dec))) 1)
+            (let* ((obj (cdr dec))
+                   (comp-bin (cat root "/build/alien-compiler"))
+                   (link-bin (cat root "/build/alien-link"))
+                   (cli-bin (cat root "/build/alien"))
+                   (csha (aco-file-sha comp-bin))
+                   (lsha (aco-file-sha link-bin))
+                   (asha (aco-file-sha cli-bin))
+                   (cstat (aco-stat-fp comp-bin))
+                   (schema-ok (equal (tv/tv-obj-get obj "schema") "alien-cache-oracle-repro/v1"))
+                   (ok-exact
+                     (and schema-ok
+                          (equal (tv/tv-obj-get obj "compiler_sha256") csha)
+                          (equal (tv/tv-obj-get obj "linker_sha256") lsha)
+                          (equal (tv/tv-obj-get obj "cli_sha256") asha)
+                          (equal (tv/tv-obj-get obj "compiler_stat") cstat))))
+              (cond
+                ((not schema-ok)
+                 (progn (print-err "[FAIL] replay: missing or unsupported repro.json schema (expected alien-cache-oracle-repro/v1)") 1))
+                ((and exact (not ok-exact))
+                 (progn
+                   (print-err "[FAIL] replay --exact preflight failed closed: tool SHA-256 or compiler stat tuple changed (use --best-effort --repeat <N>)")
+                   1))
+                (t
+                 (let ((rr (aco-replay-loop root obj exact (if exact 1 repeat-n) "ok")))
+                   (if (car rr)
+                     (progn (print (cat "[PASS] replay (" (if exact "exact" "best-effort") "): " (cdr rr) " (" repro-path ")")) 0)
+                     (progn (print-err (cat "[FAIL] replay failed: " (cdr rr))) 1))))))))))))
+
+;; Execute one or more replay iterations replaying initial sources, warm edit history, cold final build, and trace parity,
+;; preserving the exact reproduction verdict message (`REPRODUCED recorded mismatch identically` vs `differential pass reproduced identically`).
+(def- aco-replay-loop ((root str) (obj any) (exact bool) (rem i64) (last-msg str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (if (fx<= rem 0)
+    (cons t last-msg)
+    (let* ((ex-mk (aco-exec-sh "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_aco_rep.XXXXXXXX" nil))
+           (tdir (if (fx= (car ex-mk) 0) (aco-trim (nth 1 ex-mk)) "")))
+      (if (fx= (len tdir) 0)
+        (cons nil "cannot create temp replay dir")
+        (let ((res (aco-replay-once root tdir obj exact)))
+          (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")
+          (if (car res) (aco-replay-loop root obj exact (fx- rem 1) (cdr res)) res))))))
+
+;; Materialize confined hex-decoded initial sources into `pdir`, rejecting any unsafe path component.
+(def- aco-materialize-srcs ((srcs any) (pdir str)) -> (pair bool str) (!fs !try)
+  (if (null srcs)
+    (cons t "ok")
+    (let* ((it (car srcs))
+           (nm (tv/tv-obj-get it "name"))
+           (hx (tv/tv-obj-get it "content_hex")))
+      (cond
+        ((not (aco-safe-rel-name-p nm))
+         (cons nil (cat "unsafe filename in repro.json: " (str nm))))
+        ((not (stringp hx))
+         (cons nil (cat "missing content_hex in repro.json for " nm)))
+        (t
+         (let ((dec (aco-hex-to-bytes hx)))
+           (if (null (car dec))
+             dec
+             (progn
+               (write-file (cat pdir "/" nm) (cdr dec))
+               (aco-materialize-srcs (cdr srcs) pdir)))))))))
+
+;; Validate every filename in `manifest_files` is confined to `pdir` before writing `manifest.txt`.
+(def- aco-validate-man-files ((fs any)) -> bool
+  (cond ((null fs) t) ((not (aco-safe-rel-name-p (car fs))) nil) (t (aco-validate-man-files (cdr fs)))))
+
+;; Check every required trace prefix in `wants` against already-validated trace events `evs`.
+(def- aco-check-trace-prefixes-loop ((wants any) (evs (list str))) -> (pair bool str)
+  (cond
+    ((null wants) (cons t "ok"))
+    ((and (stringp (car wants)) (aco-events-has-prefix-p evs (car wants)))
+     (aco-check-trace-prefixes-loop (cdr wants) evs))
+    (t
+     (cons nil (cat "trace parity mismatch: missing '" (str (car wants)) "'")))))
+
+;; Always validate the entire trace file ONCE via `aco-read-trace-events-checked` (even when `wants` is `nil`,
+;; so steps like E3/E4 with no required prefixes NEVER bypass malformed-trace rejection), then verify every prefix in `wants`.
+(def- aco-check-trace-prefixes ((wants any) (trf str)) -> (pair bool str) (!fs !fs-ro !try)
+  (let ((pr (aco-read-trace-events-checked trf)))
+    (if (null (car pr))
+      (cons nil "trace parity mismatch: malformed cache trace file")
+      (aco-check-trace-prefixes-loop wants (cdr pr)))))
+
+;; Tail-recursive list length helper.
+(def- aco-list-len ((xs any) (acc i64)) -> i64
+  (if (pairp xs) (aco-list-len (cdr xs) (fx+ acc 1)) acc))
+
+;; Verify exact full ordered alpha-normalized trace sequence (equal length, exact element-by-element equality;
+;; legitimately allows empty `[]` when both recorded and replayed builds exited before emitting cache trace events).
+(def- aco-check-exact-trace ((label str) (wants any) (actual (list str))) -> (pair bool str)
+  (if (equal actual wants)
+    (cons t "ok")
+    (cons nil (cat "replay --exact " label " trace mismatch: expected=" (format-sexp wants)
+                   " actual=" (format-sexp actual)))))
+
+;; Build alien-link flags for one step using step-local target/opt_level (falling back to manifest defaults).
+(def- aco-step-flags ((ed any) (def-tgt str) (def-opt str) (wk i64)) -> (vec any)
+  (let* ((stgt0 (tv/tv-obj-get ed "target"))
+         (sopt0 (tv/tv-obj-get ed "opt_level"))
+         (stgt (if (and (stringp stgt0) (fx> (len stgt0) 0)) stgt0 def-tgt))
+         (sopt (if (and (stringp sopt0) (fx> (len sopt0) 0)) sopt0 def-opt))
+         (f0 (list "--target" stgt "--workers" (str wk)))
+         (fl (if (equal sopt "O2") (cons "-O2" f0) f0)))
+    (vec stgt sopt fl)))
+
+;; Apply one step's file mutation (if `name` is non-empty) respecting `touch_same_mtime`.
+(def- aco-apply-one-edit ((ed any) (tdir str) (pdir str) (idx i64)) -> (pair bool str) (!fs !fs-ro !exec !try)
+  (let* ((nm (tv/tv-obj-get ed "name"))
+         (hx (tv/tv-obj-get ed "content_hex"))
+         (tm (eq (tv/tv-obj-get ed "touch_same_mtime") 'true)))
+    (cond
+      ((and (stringp nm) (fx= (len nm) 0)) (cons t "noop"))
+      ((not (aco-safe-rel-name-p nm)) (cons nil (cat "unsafe edit filename in repro.json: " (str nm))))
+      ((not (stringp hx)) (cons nil (cat "missing edit content_hex for " nm)))
+      (t
+       (let ((dec (aco-hex-to-bytes hx)))
+         (if (null (car dec))
+           dec
+           (let* ((fpath (cat pdir "/" nm))
+                  (ref (cat tdir "/ref_mt_" (str idx)))
+                  (_cp (if tm (aco-exec-sh "cp -p \"$1\" \"$2\"" (list fpath ref)) nil))
+                  (_wr (write-file fpath (cdr dec)))
+                  (_tm (if tm (sys-exec (list "/usr/bin/touch" "-r" ref fpath) "") nil)))
+             (cons t "ok"))))))))
+
+;; Replay ordered steps `0..N-2` warm (recording EVERY step's typed build observation AND trace list), then replay
+;; final step `N-1` warm vs fresh cold using the persisted `exp-cls` (`"OK"` / `"EXPECTED_REJECT"` / `nil`) and return:
+;; `#(infra-ok-bool outcome-str oracle-str category-str msg step-obs-list cold-ob step-traces-list)`.
+(def- aco-replay-steps ((edits any) (tdir str) (pdir str) (lnk str) (man str) (comp str)
+                        (env-c (list str)) (ctrf str) (def-tgt str) (def-opt str) (exp-cls any)
+                        (wk i64) (idx i64) (tr-acc (list (list str)))
+                        (obs-acc (list vec))) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (if (null edits)
+    (vec nil "error" "infra" "empty_edits" "repro.json requires at least one step in edits[]" nil (vec "" -1 "" "") nil)
+    (let* ((ed (car edits))
+           (rest (cdr edits))
+           (ap (aco-apply-one-edit ed tdir pdir idx)))
+      (if (null (car ap))
+        (vec nil "error" "infra" "edit_apply" (cdr ap) nil (vec "" -1 "" "") nil)
+        (let* ((sf (aco-step-flags ed def-tgt def-opt wk))
+               (stgt (at sf 0))
+               (flags (at sf 2))
+               (run-host (equal stgt "x86-64-linux"))
+               (strf (cat tdir "/step_tr_" (str idx) ".log"))
+               (_init-st (write-file strf ""))
+               (env-s (aco-base-env tdir (list (cat "ALIEN_CACHE_TRACE=" strf)))))
+          (if (null rest)
+            ;; Final step N-1: single warm build vs single fresh cold build with full typed observations + oracle/category
+            (let* ((_init-ct (write-file ctrf ""))
+                   (ow (cat tdir "/out_w_final"))
+                   (oc (cat tdir "/out_c_final"))
+                   (rw (aco-run-clean env-s nil "90"
+                         (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat tdir "/warm") "--out-elf" ow) flags)))
+                   (rc (aco-run-clean env-c nil "90"
+                         (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat tdir "/cold") "--out-elf" oc) flags)))
+                   (tr-r (aco-read-trace-events-checked strf))
+                   (chk (aco-check-pair-typed rw rc ow oc exp-cls run-host))
+                   (ok-p (at chk 0))
+                   (orac (at chk 1))
+                   (catg (at chk 2))
+                   (rsn (at chk 3))
+                   (wob (at chk 4))
+                   (cob (at chk 5))
+                   (sts (reverse (cons (cdr tr-r) tr-acc)))
+                   (sobs (reverse (cons wob obs-acc))))
+              (cond
+                ((null (car tr-r))
+                 (vec nil "error" "infra" "trace_unreadable" (cat "replay step trace missing/unreadable: " strf) sobs cob sts))
+                ((equal orac "infra")
+                 (vec nil "error" "infra" catg rsn sobs cob sts))
+                (t (vec t (if ok-p "pass" "mismatch") orac catg rsn sobs cob sts))))
+            (let* ((ow (cat tdir "/warm_step_" (str idx)))
+                   (r (aco-run-clean env-s nil "90"
+                        (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat tdir "/warm") "--out-elf" ow) flags)))
+                   (tr-r (aco-read-trace-events-checked strf))
+                   (opr (aco-make-build-obs-with-run r ow run-host))
+                   (ob (car opr))
+                   (run-r (cdr opr))
+                   (run-infra (and (not (null run-r))
+                                   (let ((rrc (at (cdr run-r) 0))) (or (fx< rrc 0) (fx>= rrc 124))))))
+              (cond
+                ((null (car tr-r))
+                 (vec nil "error" "infra" "trace_unreadable" (cat "replay warm edit step trace missing/unreadable/malformed: " strf) nil (vec "" -1 "" "") nil))
+                ((or (equal (at ob 0) "INFRA_ERROR") run-infra)
+                 (vec nil "error" "infra" "warm_step_infra"
+                      (cat "replay warm edit step " (str idx) " hit INFRA_ERROR") nil (vec "" -1 "" "") nil))
+                (t
+                 (aco-replay-steps rest tdir pdir lnk man comp env-c ctrf def-tgt def-opt exp-cls wk
+                   (fx+ idx 1) (cons (cdr tr-r) tr-acc) (cons ob obs-acc)))))))))))
+
+;; Execute one full replay cycle: validate schema/step/argv/typed-observations, materialize initial sources, replay
+;; steps 0..N-1 with per-step flags and persisted `expected_class`, and under `--exact` assert exact per-step warm typed
+;; observations (`class`, `rc`, `bin_sha`, `run_sha`), exact cold typed observation, failing oracle, mismatch category,
+;; alpha-normalized per-step warm traces, exact cold trace (including valid empty `[]`), AND recorded outcome ("pass" vs "mismatch").
+(def- aco-replay-once ((root str) (tdir str) (obj any) (exact bool)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((_prep (aco-exec-sh "umask 077 && mkdir -p -m 0700 \"$1/home\" \"$1/xdg_cache\" \"$1/xdg_cfg\" \"$1/derived\" \"$1/tmp\" \"$1/proj\" \"$1/warm\" \"$1/cold\"" (list tdir)))
+         (pdir (cat tdir "/proj"))
+         (srcs-r (tv/tv-arr-items (tv/tv-obj-get obj "initial_sources")))
+         (man-r (tv/tv-arr-items (tv/tv-obj-get obj "manifest_files")))
+         (eds-r (tv/tv-arr-items (tv/tv-obj-get obj "edits")))
+         (sts-r (aco-decode-step-traces (tv/tv-obj-get obj "step_traces") nil))
+         (ctrs-r (tv/tv-arr-items (tv/tv-obj-get obj "cold_trace")))
+         (sobs-r (aco-decode-step-obs (tv/tv-obj-get obj "step_obs") nil))
+         (cob-r (aco-decode-obs (tv/tv-obj-get obj "cold_obs")))
+         (argv-r (tv/tv-arr-items (tv/tv-obj-get obj "run_argv")))
+         (step (tv/tv-obj-get obj "step"))
+         (exp-cls-raw (tv/tv-obj-get obj "expected_class"))
+         (exp-cls (if (and (stringp exp-cls-raw) (fx> (len exp-cls-raw) 0)) exp-cls-raw nil))
+         (exp-out (tv/tv-obj-get obj "expected_outcome"))
+         (exp-orac (tv/tv-obj-get obj "expected_oracle"))
+         (exp-cat (tv/tv-obj-get obj "expected_mismatch_category"))
+         (tgt (tv/tv-obj-get obj "target"))
+         (opt-l (tv/tv-obj-get obj "opt_level"))
+         (wk (tv/tv-obj-get obj "workers"))
+         (mode (tv/tv-obj-get obj "mode"))
+         (n-eds (if (car eds-r) (aco-list-len (cdr eds-r) 0) 0)))
+    (cond
+      ((not (and (car srcs-r) (car man-r) (car eds-r) (car sts-r) (car argv-r)
+                 (not (null (cdr srcs-r))) (not (null (cdr man-r))) (fx> n-eds 0)
+                 (stringp tgt) (stringp opt-l) (numberp wk) (equal mode "xao")
+                 (or (null exp-cls-raw) (equal exp-cls-raw "") (equal exp-cls-raw "OK") (equal exp-cls-raw "EXPECTED_REJECT"))
+                 (or (equal exp-out "pass") (equal exp-out "mismatch"))))
+       (cons nil "repro.json missing required fields or unsupported replay mode/outcome"))
+      ((and exact (not (and (numberp step) (fx= step (fx- n-eds 1)))))
+       (cons nil (cat "replay --exact step mismatch: step=" (str step) " edits_len=" (str n-eds))))
+      ((and exact (not (fx= (aco-list-len (cdr sts-r) 0) n-eds)))
+       (cons nil (cat "replay --exact step_traces length mismatch: traces=" (str (aco-list-len (cdr sts-r) 0)) " edits=" (str n-eds))))
+      ((and exact (not (and (car sobs-r) (fx= (aco-list-len (cdr sobs-r) 0) n-eds) (car cob-r)
+                            (stringp exp-cls-raw) (stringp exp-orac) (not (equal exp-orac "infra")) (stringp exp-cat))))
+       (cons nil "replay --exact requires step_obs[0..N-1], cold_obs, expected_class, non-infra expected_oracle, and expected_mismatch_category"))
+      ((and exact (not (equal (cdr argv-r) (list "--call" "main"))))
+       (cons nil (cat "replay --exact unsupported/inconsistent run_argv: " (format-sexp (cdr argv-r)))))
+      ((and exact (not (car ctrs-r)))
+       (cons nil "replay --exact requires cold_trace array"))
+      ((not (aco-validate-man-files (cdr man-r)))
+       (cons nil "repro.json manifest_files contains unsafe path"))
+      (t
+       (let ((mr (aco-materialize-srcs (cdr srcs-r) pdir)))
+         (if (null (car mr))
+           mr
+           (let* ((man (cat pdir "/manifest.txt"))
+                  (_wm (aco-write-manifest man pdir (cdr man-r)))
+                  (ctrf (cat tdir "/replay_cold_trace.log"))
+                  (env-c (aco-base-env tdir (list (cat "ALIEN_CACHE_TRACE=" ctrf))))
+                  (comp (cat root "/build/alien-compiler"))
+                  (lnk (cat root "/build/alien-link"))
+                  (res (aco-replay-steps (cdr eds-r) tdir pdir lnk man comp env-c ctrf tgt opt-l exp-cls wk 0 nil nil))
+                  (ctr-r (aco-read-trace-events-checked ctrf))
+                  (na-w (aco-alpha-norm-step-traces (at res 7) (map) 0 nil))
+                  (na-c (aco-alpha-norm-events (cdr ctr-r) (at na-w 1) (at na-w 2) nil)))
+             (cond
+               ((null (at res 0)) (cons nil (at res 4)))
+               ((null (car ctr-r)) (cons nil (cat "replay cold trace missing/unreadable: " ctrf)))
+               ((not exact)
+                (if (and (equal (at res 1) exp-out)
+                         (or (not (stringp exp-orac)) (equal (at res 2) exp-orac))
+                         (or (not (stringp exp-cat)) (equal (at res 3) exp-cat)))
+                  (cons t (if (equal exp-out "mismatch") "REPRODUCED recorded mismatch" "differential pass verified"))
+                  (cons nil (cat "replay outcome mismatch: got=" (at res 1) "/" (at res 2) "/" (at res 3)
+                                 " expected=" exp-out "/" (str exp-orac) "/" (str exp-cat) " (" (at res 4) ")"))))
+               ((not (equal (at res 1) exp-out))
+                (cons nil (cat "replay --exact outcome mismatch: got=" (at res 1) " expected=" exp-out " (" (at res 4) ")")))
+               ((not (and (equal (at res 2) exp-orac) (equal (at res 3) exp-cat)))
+                (cons nil (cat "replay --exact oracle/category mismatch: got=" (at res 2) "/" (at res 3)
+                               " expected=" exp-orac "/" exp-cat)))
+               ((not (equal (at res 5) (cdr sobs-r)))
+                (cons nil (cat "replay --exact per-step warm observations mismatch: expected=" (format-sexp (cdr sobs-r))
+                               " actual=" (format-sexp (at res 5)))))
+               ((not (equal (at res 6) (cdr cob-r)))
+                (cons nil (cat "replay --exact cold observation mismatch: expected=" (format-sexp (cdr cob-r))
+                               " actual=" (format-sexp (at res 6)))))
+               ((not (equal (at na-w 0) (cdr sts-r)))
+                (cons nil (cat "replay --exact per-step warm trace mismatch: expected=" (format-sexp (cdr sts-r))
+                               " actual=" (format-sexp (at na-w 0)))))
+               (t
+                (let ((ct (aco-check-exact-trace "cold" (cdr ctrs-r) (at na-c 0))))
+                  (if (null (car ct))
+                    ct
+                    (cons t (if (equal exp-out "mismatch")
+                              "REPRODUCED recorded mismatch identically"
+                              "differential pass reproduced identically")))))))))))))
+
+;; ============================================================================
+;; Section 4: Curated High-Value Route & Edit Suites (E0..E14 + All 4 Auto-XAO
+;;            Witnesses + E6a/E6b/E6c Invalidation + Parallel XPL2 + .mc2)
+;; ============================================================================
+
+;; Create private 0700 isolated subdirectories for one oracle case.
+(def- aco-mk-case-dirs ((cdir str)) -> nil !exec
+  (progn
+    (aco-exec-sh "umask 077 && mkdir -p -m 0700 \"$1\" \"$1/home\" \"$1/xdg_cache\" \"$1/xdg_cfg\" \"$1/derived\" \"$1/tmp\" \"$1/proj\" \"$1/lib\" \"$1/warm\" \"$1/cold\"" (list cdir))
+    nil))
+
+;; Wipe and recreate private 0700 directory `d`.
+(def- aco-clear-dir ((d str)) -> nil !exec
+  (progn (aco-exec-sh "umask 077 && rm -rf -- \"$1\" && mkdir -p -m 0700 \"$1\"" (list d)) nil))
+
+;; Write manifest file listing absolute paths inside `pdir`.
+(def- aco-write-manifest ((man-path str) (pdir str) (files (list str))) -> nil !fs
+  (write-file man-path (aco-join-man pdir files nil)))
+
+;; Join manifest relative filenames into newline-delimited absolute paths.
+(def- aco-join-man ((pdir str) (files (list str)) (acc (list str))) -> str
+  (if (null files) (bytes-concat (reverse acc))
+    (aco-join-man pdir (cdr files) (cons "\n" (cons (cat pdir "/" (car files)) acc)))))
+
+;; Dedicated 18-module >= 4.5 MiB --workers 2 parallel-XPL2 threshold gate (Oracle 4: xpl2 miss -> xpl2_par hit).
+(def- aco-run-parallel-xpl2 ((root str) (tdir str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cdir (cat tdir "/par_xpl2"))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (files (aco-gen-big-modules pdir 0 18 nil))
+         (_me (write-file (cat pdir "/entry.aln") (aco-gen-big-entry 0 18 nil)))
+         (all-f (append files (list "entry.aln")))
+         (man (cat pdir "/manifest.txt"))
+         (_wm (aco-write-manifest man pdir all-f))
+         (comp (cat root "/build/alien-compiler"))
+         (lnk (cat root "/build/alien-link"))
+         (tr-c (cat cdir "/tr_cold.log"))
+         (tr-w (cat cdir "/tr_warm.log"))
+         (out-w1 (cat cdir "/w1"))
+         (out-w2 (cat cdir "/w2"))
+         (out-c (cat cdir "/c1"))
+         (r-cold (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr-c))) nil "120"
+                   (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat cdir "/cold") "--out-elf" out-c "--target" "x86-64-linux" "--workers" "2")))
+         (r-w1 (aco-run-clean (aco-base-env cdir nil) nil "120"
+                 (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat cdir "/warm") "--out-elf" out-w1 "--target" "x86-64-linux" "--workers" "2")))
+         (r-w2 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr-w))) nil "120"
+                 (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat cdir "/warm") "--out-elf" out-w2 "--target" "x86-64-linux" "--workers" "2")))
+         (chk (aco-check-pair r-w2 r-cold out-w2 out-c "OK" t))
+         (tot-sz (aco-sum-xao2-bytes (cat cdir "/warm")))
+         (ok-miss (aco-trace-has-p tr-c "xpl2 miss "))
+         (ok-par (aco-trace-has-p tr-w "xpl2_par hit ")))
+    (cond
+      ((null (car chk)) chk)
+      ((< tot-sz 4194304) (cons nil (cat "parallel-XPL2 total .xao2 bytes < 4 MiB: " (str tot-sz))))
+      ((not ok-miss) (cons nil "parallel-XPL2 cold build did not emit 'xpl2 miss'"))
+      ((not ok-par) (cons nil "parallel-XPL2 warm --workers 2 build did not emit 'xpl2_par hit'"))
+      (t (cons t (cat "18 modules, " (str tot-sz) " B .xao2, xpl2 miss -> xpl2_par hit, byte-identical"))))))
+
+;; Sum total byte sizes of all `.xao2` files inside `dir`.
+(def- aco-sum-xao2-bytes ((dir str)) -> i64 !exec
+  (let ((ex (aco-exec-sh "tot=0; for f in \"$1\"/*.xao2; do [ -f \"$f\" ] && s=$(stat -c %s \"$f\") && tot=$((tot + s)); done; printf '%s' \"$tot\"" (list dir))))
+    (if (fx= (car ex) 0) (int (aco-trim (nth 1 ex))) 0)))
+
+;; Repeat string `s` `n` times in linear time.
+(def- aco-rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (aco-rep-str s (fx- n 1) (cons s acc))))
+
+;; Generate 18 large payload modules (~256 KiB each, total >= 4.5 MiB .xao2) for parallel-XPL2 threshold testing.
+(def- aco-gen-big-modules ((pdir str) (i i64) (n i64) (acc (list str))) -> (list str) !fs
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((fn (cat "big" (str i) ".aln"))
+           (mn (cat "big" (str i)))
+           (rnm (cat "run" (str i)))
+           (blob (aco-rep-str "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" 3072 nil))
+           (body (cat "(module " mn "\n  (export " rnm ")\n"
+                      "  (def payload () -> str \"" blob "\")\n"
+                      "  (def " rnm " ((x i64)) -> i64 (fx+ x (len (payload)))))\n")))
+      (write-file (cat pdir "/" fn) body)
+      (aco-gen-big-modules pdir (fx+ i 1) n (cons fn acc)))))
+
+;; Generate entry module importing all `n` large modules.
+(def- aco-gen-big-entry ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (cat (bytes-concat (reverse acc))
+         "(def main () -> i64 (fx+ (big0/run0 1) (fx+ (big9/run9 2) (big17/run17 3))))\n")
+    (aco-gen-big-entry (fx+ i 1) n (cons (cat "(import big" (str i) ")\n") acc))))
+
+;; Execute one warm+cold XAO differential step and verify required consumer trace prefixes.
+(def- aco-xao-step ((cdir str) (lnk str) (man str) (comp str) (wcache str) (ccache str) (workers str)
+                    (tag str) (extra-flags (list str)) (exp-cls any) (run-host bool) (want-trs (list str))) -> (pair bool any) (!io !fs !fs-ro !exec !try)
+  (let* ((_cc (aco-clear-dir ccache))
+         (trf (cat cdir "/tr_" tag ".log"))
+         (_rmt (xa-try (lambda () (sys-unlink trf))))
+         (_itrf (write-file trf ""))
+         (env-w (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" trf))))
+         (env-c (aco-base-env cdir nil))
+         (ow (cat cdir "/out_w_" tag))
+         (oc (cat cdir "/out_c_" tag))
+         (argv-w (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" wcache "--out-elf" ow "--workers" workers) extra-flags))
+         (argv-c (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" ccache "--out-elf" oc "--workers" workers) extra-flags))
+         (rw (aco-run-clean env-w nil "90" argv-w))
+         (rc (aco-run-clean env-c nil "90" argv-c))
+         (chk (aco-check-pair rw rc ow oc exp-cls run-host)))
+    (if (null (car chk))
+      (cons nil (cat tag ": " (cdr chk)))
+      (let ((tr-ok (aco-check-trace-prefixes want-trs trf)))
+        (if (car tr-ok) chk (cons nil (cat tag ": " (cdr tr-ok))))))))
+
+;; Curated XAO suite part 1: E0, E1 (+ semantic change), E2 (sig/export add+remove), E3 (struct layout),
+;; E4 (trait/impl edit), E5 (effect/cap change), and E12 (same-length touch -r).
+(def- aco-run-xao-curated ((root str) (tdir str) (workers str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cdir (cat tdir "/xao_cur"))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (comp (cat root "/build/alien-compiler"))
+         (lnk (cat root "/build/alien-link"))
+         (wcache (cat cdir "/warm"))
+         (ccache (cat cdir "/cold"))
+         (man (cat pdir "/manifest.txt"))
+         (_w1 (write-file (cat pdir "/m_a.aln")
+                (cat "(module m_a (export Pt make-Pt Pt-x add-a Sizer size-of)\n"
+                     "  (struct Pt (x i64) (y i64))\n"
+                     "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                     "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 1)))\n"
+                     "  (def add-a ((n i64)) -> i64 (fx+ n 10)))\n")))
+         (_w2 (write-file (cat pdir "/m_b.aln")
+                (cat "(module m_b (export use-b)\n"
+                     "  (import m_a)\n"
+                     "  (def use-b ((n i64)) -> i64 (fx+ (m_a/add-a n) (m_a/Pt-x (m_a/make-Pt n 2)))))\n")))
+         (_w3 (write-file (cat pdir "/main.aln")
+                (cat "(import m_a)\n(import m_b)\n"
+                     "(def main () -> i64 (fx+ (m_b/use-b 5) (m_a/size-of 3)))\n")))
+         (_wm (aco-write-manifest man pdir (list "m_a.aln" "m_b.aln" "main.aln")))
+         (s0 (aco-xao-step cdir lnk man comp wcache ccache workers "e0_cold" (list "--target" "x86-64-linux") "OK" t (list "xpl2 miss " "xif1 miss " "xao_obj miss ")))
+         (s0w (if (car s0) (aco-xao-step cdir lnk man comp wcache ccache workers "e0_warm" (list "--target" "x86-64-linux") "OK" t (list "xpl2_serial hit ")) s0)))
+    (if (null (car s0w))
+      s0w
+      ;; E1: body-only edit preserving signature + semantic-change control
+      (let* ((out0 (at (cdr s0w) 2))
+             (_e1 (write-file (cat pdir "/m_a.aln")
+                    (cat "(module m_a (export Pt make-Pt Pt-x add-a Sizer size-of)\n"
+                         "  (struct Pt (x i64) (y i64))\n"
+                         "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                         "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 1)))\n"
+                         "  (def add-a ((n i64)) -> i64 (fx+ n 20)))\n")))
+             (s1 (aco-xao-step cdir lnk man comp wcache ccache workers "e1_body" (list "--target" "x86-64-linux") "OK" t (list "xsg8 hit " "xif1 hit " "xao_obj hit "))))
+        (cond
+          ((null (car s1)) s1)
+          ((equal (at (cdr s1) 2) out0) (cons nil "E1 semantic-change control failed: stdout unchanged"))
+          (t
+           ;; E2: type & refinement signature edit (parameter refinement + str parameter helper)
+           (let* ((_e2a (write-file (cat pdir "/m_a.aln")
+                          (cat "(module m_a (export Pt make-Pt Pt-x add-a add-b moved-fn Sizer size-of)\n"
+                               "  (struct Pt (x i64) (y i64))\n"
+                               "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                               "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 1)))\n"
+                               "  (def add-a ((n (i64 v (>= v 0)))) -> i64 (fx+ n 23))\n"
+                               "  (def add-b ((s str)) -> i64 (fx+ (len s) 5))\n"
+                               "  (def moved-fn ((n i64)) -> i64 (fx+ n 2)))\n")))
+                  (_e2b (write-file (cat pdir "/m_b.aln")
+                          (cat "(module m_b (export use-b)\n"
+                               "  (import m_a)\n"
+                               "  (def use-b ((n i64)) -> i64 (fx+ (m_a/add-a n) (fx+ (m_a/add-b \"ok\") (fx+ (m_a/moved-fn n) (m_a/Pt-x (m_a/make-Pt n 2)))))))\n")))
+                  (s2 (aco-xao-step cdir lnk man comp wcache ccache workers "e2_sig" (list "--target" "x86-64-linux") "OK" t (list "xif1 miss ")))
+                  ;; E3: struct field reorder/add (layout change)
+                  (_e3a (write-file (cat pdir "/m_a.aln")
+                          (cat "(module m_a (export Pt make-Pt Pt-x add-a add-b moved-fn Sizer size-of)\n"
+                               "  (struct Pt (z i64) (x i64) (y i64))\n"
+                               "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                               "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 1)))\n"
+                               "  (def add-a ((n (i64 v (>= v 0)))) -> i64 (fx+ n 23))\n"
+                               "  (def add-b ((s str)) -> i64 (fx+ (len s) 5))\n"
+                               "  (def moved-fn ((n i64)) -> i64 (fx+ n 2)))\n")))
+                  (_e3b (write-file (cat pdir "/m_b.aln")
+                          (cat "(module m_b (export use-b)\n"
+                               "  (import m_a)\n"
+                               "  (def use-b ((n i64)) -> i64 (fx+ (m_a/add-a n) (fx+ (m_a/add-b \"ok\") (fx+ (m_a/moved-fn n) (m_a/Pt-x (m_a/make-Pt 9 n 2)))))))\n")))
+                  (s3 (if (car s2) (aco-xao-step cdir lnk man comp wcache ccache workers "e3_layout" (list "--target" "x86-64-linux") "OK" t nil) s2))
+                  ;; E4: trait/impl edit changing impl behavior
+                  (_e4 (write-file (cat pdir "/m_a.aln")
+                         (cat "(module m_a (export Pt make-Pt Pt-x add-a add-b moved-fn Sizer size-of)\n"
+                              "  (struct Pt (z i64) (x i64) (y i64))\n"
+                              "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                              "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 7)))\n"
+                              "  (def add-a ((n (i64 v (>= v 0)))) -> i64 (fx+ n 23))\n"
+                              "  (def add-b ((s str)) -> i64 (fx+ (len s) 5))\n"
+                              "  (def moved-fn ((n i64)) -> i64 (fx+ n 2)))\n")))
+                  (s4 (if (car s3) (aco-xao-step cdir lnk man comp wcache ccache workers "e4_trait" (list "--target" "x86-64-linux") "OK" t nil) s3)))
+             (cond
+               ((null (car s2)) s2)
+               ((equal (at (cdr s2) 2) (at (cdr s1) 2)) (cons nil "E2 semantic-change control failed"))
+               ((null (car s3)) s3)
+               ((null (car s4)) s4)
+               ((equal (at (cdr s4) 2) (at (cdr s3) 2)) (cons nil "E4 trait edit served stale impl!"))
+               (t (aco-run-xao-curated-part2 root cdir pdir lnk man comp wcache ccache workers (at (cdr s4) 2)))))))))))
+
+;; Curated XAO suite part 2: E5 (effect/purity edit), E7 (cap toggle + module add/delete), E8+E9 (move exported fn
+;; from m_a to m_b + comment/ws), and E12 (same-length touch -r).
+(def- aco-run-xao-curated-part2 ((root str) (cdir str) (pdir str) (lnk str) (man str) (comp str)
+                                 (wcache str) (ccache str) (workers str) (prev-out str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* (;; E5: effect/purity edit (adding !io effect to m_a/add-b rejected by pure caller m_b/use-b)
+         (saved-a (read-file (cat pdir "/m_a.aln")))
+         (saved-b (read-file (cat pdir "/m_b.aln")))
+         (_e5a (write-file (cat pdir "/m_a.aln")
+                 (cat "(module m_a (export Pt make-Pt Pt-x add-a add-b moved-fn Sizer size-of)\n"
+                      "  (struct Pt (z i64) (x i64) (y i64))\n"
+                      "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                      "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 7)))\n"
+                      "  (def add-a ((n (i64 v (>= v 0)))) -> i64 (fx+ n 23))\n"
+                      "  (def add-b ((s str)) -> i64 !io (print \"e5\") (fx+ (len s) 5))\n"
+                      "  (def moved-fn ((n i64)) -> i64 (fx+ n 2)))\n")))
+         (s5a (aco-xao-step cdir lnk man comp wcache ccache workers "e5_eff_rej" (list "--target" "x86-64-linux") "EXPECTED_REJECT:cap" nil nil))
+         ;; E7a: capability toggle -- grant !io to caller + main (now compiles & runs), then revert to pure
+         (_e7c1 (write-file (cat pdir "/m_b.aln")
+                  (cat "(module m_b (export use-b)\n"
+                       "  (import m_a)\n"
+                       "  (def use-b ((n i64)) -> i64 !io (fx+ (m_a/add-a n) (fx+ (m_a/add-b \"ok\") (fx+ (m_a/moved-fn n) (m_a/Pt-x (m_a/make-Pt 9 n 2)))))))\n")))
+         (_e7c2 (write-file (cat pdir "/main.aln")
+                  "(import m_a)\n(import m_b)\n(def main () -> i64 !io (fx+ (m_b/use-b 5) (m_a/size-of 3)))\n"))
+         (s7cap (if (car s5a) (aco-xao-step cdir lnk man comp wcache ccache workers "e7_cap_on" (list "--target" "x86-64-linux") "OK" t nil) s5a))
+         (_e5r1 (write-file (cat pdir "/m_a.aln") saved-a))
+         (_e5r2 (write-file (cat pdir "/m_b.aln") saved-b))
+         ;; E7b: module add (`m_c.aln`) -> manifest rewrite -> module delete -> manifest revert
+         (_e7a (write-file (cat pdir "/m_c.aln") "(module m_c (export bonus) (def bonus () -> i64 11))\n"))
+         (_e7m (write-file (cat pdir "/main.aln")
+                 "(import m_a)\n(import m_b)\n(import m_c)\n(def main () -> i64 (fx+ (m_b/use-b 5) (fx+ (m_a/size-of 3) (m_c/bonus))))\n"))
+         (_e7w (aco-write-manifest man pdir (list "m_a.aln" "m_b.aln" "m_c.aln" "main.aln")))
+         (s7a (if (car s7cap) (aco-xao-step cdir lnk man comp wcache ccache workers "e7_add" (list "--target" "x86-64-linux") "OK" t nil) s7cap))
+         (_e7d (xa-try (lambda () (sys-unlink (cat pdir "/m_c.aln")))))
+         (_e7m2 (write-file (cat pdir "/main.aln")
+                  "(import m_a)\n(import m_b)\n(def main () -> i64 (fx+ (m_b/use-b 5) (m_a/size-of 3)))\n"))
+         (_e7w2 (aco-write-manifest man pdir (list "m_a.aln" "m_b.aln" "main.aln")))
+         (s7b (if (car s7a) (aco-xao-step cdir lnk man comp wcache ccache workers "e7_del" (list "--target" "x86-64-linux") "OK" t nil) s7a))
+         ;; E8+E9: move exported function `moved-fn` from m_a to m_b + comment/whitespace edit
+         (_e9a (write-file (cat pdir "/m_a.aln")
+                 (cat ";; E9: moved-fn relocated to m_b\n"
+                      "(module m_a (export Pt make-Pt Pt-x add-a add-b Sizer size-of)\n"
+                      "  (struct Pt (z i64) (x i64) (y i64))\n"
+                      "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                      "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 7)))\n"
+                      "  (def add-a ((n (i64 v (>= v 0)))) -> i64 (fx+ n 23))\n"
+                      "  (def add-b ((s str)) -> i64 (fx+ (len s) 5)))\n")))
+         (e9-b (cat ";; E8+E9 moved-fn + extra export\n"
+                    "(module m_b (export use-b use-b2 moved-fn)\n"
+                    "  (import m_a)\n"
+                    "  (def moved-fn ((n i64)) -> i64 (fx+ n 4))\n"
+                    "  (def use-b ((n i64)) -> i64 (fx+ (m_a/add-a n) (fx+ (m_a/add-b \"ok\") (fx+ (moved-fn n) (m_a/Pt-x (m_a/make-Pt 9 n 2))))))\n"
+                    "  (def use-b2 ((n i64)) -> i64 (fx+ (use-b n) 1)))\n"))
+         (_e9b (write-file (cat pdir "/m_b.aln") e9-b))
+         (s8 (if (car s7b) (aco-xao-step cdir lnk man comp wcache ccache workers "e8_e9_move" (list "--target" "x86-64-linux") "OK" t nil) s7b))
+         ;; E12: same-byte-length edit with touch -r preserving mtime (23 -> 33)
+         (ref-f (cat cdir "/ref_mt"))
+         (_cp (aco-exec-sh "cp -p \"$1\" \"$2\"" (list (cat pdir "/m_a.aln") ref-f)))
+         (_e12 (write-file (cat pdir "/m_a.aln")
+                 (cat ";; E9: moved-fn relocated to m_b\n"
+                      "(module m_a (export Pt make-Pt Pt-x add-a add-b Sizer size-of)\n"
+                      "  (struct Pt (z i64) (x i64) (y i64))\n"
+                      "  (trait (Sizer a) (size-of ((v a)) -> i64))\n"
+                      "  (impl (Sizer i64) (def size-of ((v i64)) -> i64 (fx+ v 7)))\n"
+                      "  (def add-a ((n (i64 v (>= v 0)))) -> i64 (fx+ n 33))\n"
+                      "  (def add-b ((s str)) -> i64 (fx+ (len s) 5)))\n")))
+         (_tm (sys-exec (list "/usr/bin/touch" "-r" ref-f (cat pdir "/m_a.aln")) ""))
+         (s12 (if (car s8) (aco-xao-step cdir lnk man comp wcache ccache workers "e12_touch" (list "--target" "x86-64-linux") "OK" t nil) s8)))
+    (cond
+      ((null (car s5a)) s5a)
+      ((null (car s7cap)) s7cap)
+      ((null (car s7a)) s7a)
+      ((equal (at (cdr s7a) 2) prev-out) (cons nil "E7 add module semantic-change control failed"))
+      ((null (car s7b)) s7b)
+      ((not (equal (at (cdr s7b) 2) prev-out)) (cons nil "E7 delete module did not restore original output"))
+      ((null (car s8)) s8)
+      ((equal (at (cdr s8) 2) (at (cdr s7b) 2)) (cons nil "E9 moved export semantic-change control failed"))
+      ((null (car s12)) s12)
+      ((equal (at (cdr s12) 2) (at (cdr s8) 2)) (cons nil "E12 touch -r same-length edit served stale cache!"))
+      (t (aco-run-xao-curated-part3 root cdir pdir lnk man comp wcache ccache workers e9-b)))))
+
+;; Curated XAO suite part 3: E10 (error+revert), E11 (O2/strict/otel+XAO9/aarch64), E13 (byte-different compiler swap),
+;; E14 (corrupt recovery + 2-process concurrent race), and E6a/E6b/E6c macro paths + invalidation.
+(def- aco-run-xao-curated-part3 ((root str) (cdir str) (pdir str) (lnk str) (man str) (comp str)
+                                 (wcache str) (ccache str) (workers str) (saved-b str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* (;; E10: deliberate error -> exact revert
+         (_ebad (write-file (cat pdir "/m_b.aln")
+                  "(module m_b (export use-b) (import m_a) (def use-b ((n i64)) -> i64 (m_a/nonexistent n)))\n"))
+         (s10a (aco-xao-step cdir lnk man comp wcache ccache workers "e10_err" (list "--target" "x86-64-linux") "EXPECTED_REJECT:export" nil nil))
+         (_erev (write-file (cat pdir "/m_b.aln") saved-b))
+         (s10b (if (car s10a) (aco-xao-step cdir lnk man comp wcache ccache workers "e10_rev" (list "--target" "x86-64-linux") "OK" t nil) s10a))
+         ;; E11: flag/target toggles against ONE shared warm cache (-O2, --strict-types, --otel [XAO9], aarch64-linux)
+         (s11a (if (car s10b) (aco-xao-step cdir lnk man comp wcache ccache workers "e11_o2" (list "--target" "x86-64-linux" "-O2") "OK" t nil) s10b))
+         (s11b (if (car s11a) (aco-xao-step cdir lnk man comp wcache ccache workers "e11_strict" (list "--target" "x86-64-linux" "--strict-types") "OK" t nil) s11a))
+         (s11c (if (car s11b) (aco-xao-step cdir lnk man comp wcache ccache workers "e11_otel" (list "--target" "x86-64-linux" "--otel") "OK" t nil) s11b))
+         (has-xao9 (if (car s11c) (aco-dir-has-xao-magic-p wcache "XAO9") nil))
+         (s11d (if (and (car s11c) has-xao9) (aco-xao-step cdir lnk man comp wcache ccache workers "e11_a64" (list "--target" "aarch64-linux") "OK" nil nil) s11c))
+         ;; E13: byte-different compiler copy -> assert compfp miss, xao_obj miss, then compfp hit on second run
+         (comp2 (cat cdir "/compiler_copy2"))
+         (_cp2 (aco-exec-sh "cp \"$1\" \"$2\" && printf '\\0' >> \"$2\" && chmod 0755 \"$2\"" (list comp comp2)))
+         (s13a (if (and (car s11d) has-xao9)
+                 (aco-xao-step cdir lnk man comp2 wcache ccache workers "e13_swap1" (list "--target" "x86-64-linux") "OK" t (list "compfp miss " "xao_obj miss "))
+                 s11d))
+         (s13b (if (car s13a)
+                 (aco-xao-step cdir lnk man comp2 wcache ccache workers "e13_swap2" (list "--target" "x86-64-linux") "OK" t (list "compfp hit " "xpl2_serial hit "))
+                 s13a))
+         ;; E14: truncate _plan_v2.bin + _sigs_v8.bin + one .xao2 -> clean recovery + concurrent 2-process race
+         (_cor (aco-exec-sh "printf 'BAD' > \"$1/_plan_v2.bin\"; printf 'BAD' > \"$1/_sigs_v8.bin\"; for f in \"$1\"/m_a_*.xao2; do [ -f \"$f\" ] && printf 'BAD' > \"$f\" && break; done" (list wcache)))
+         (s14a (if (car s13b) (aco-xao-step cdir lnk man comp wcache ccache workers "e14_corrupt" (list "--target" "x86-64-linux") "OK" t nil) s13b)))
+    (cond
+      ((null (car s11c)) s11c)
+      ((not has-xao9) (cons nil "E11 --otel did not emit XAO9 magic bytes in cached .xao2 artifact"))
+      ((null (car s14a)) s14a)
+      (t
+       (let* ((ref-sha (at (cdr s14a) 1))
+              (ref-out (at (cdr s14a) 2))
+              (r-sh
+                (cat "env -i PATH=/usr/bin:/bin HOME=\"$1/home\" XDG_CACHE_HOME=\"$1/xdg_cache\" XDG_CONFIG_HOME=\"$1/xdg_cfg\" ALIEN_DERIVED_CACHE=\"$1/derived\" TMPDIR=\"$1/tmp\" ALIEN_POOL_MAX_WORKERS=1 "
+                     "\"$2\" --manifest \"$3\" --compiler \"$4\" --cache-dir \"$5\" --out-elf \"$1/race1\" --target x86-64-linux --workers 1 & p1=$!; "
+                     "env -i PATH=/usr/bin:/bin HOME=\"$1/home\" XDG_CACHE_HOME=\"$1/xdg_cache\" XDG_CONFIG_HOME=\"$1/xdg_cfg\" ALIEN_DERIVED_CACHE=\"$1/derived\" TMPDIR=\"$1/tmp\" ALIEN_POOL_MAX_WORKERS=1 "
+                     "\"$2\" --manifest \"$3\" --compiler \"$4\" --cache-dir \"$5\" --out-elf \"$1/race2\" --target x86-64-linux --workers 1 & p2=$!; "
+                     "wait $p1; r1=$?; wait $p2; r2=$?; [ $r1 -eq 0 ] && [ $r2 -eq 0 ]"))
+              (er (aco-exec-sh r-sh (list cdir lnk man comp wcache)))
+              (run1 (if (fx= (car er) 0) (sys-exec (list (cat cdir "/race1") "--call" "main") "") (list 1 "" "")))
+              (run2 (if (fx= (car er) 0) (sys-exec (list (cat cdir "/race2") "--call" "main") "") (list 1 "" ""))))
+         (cond
+           ((not (fx= (car er) 0)) (cons nil "E14 concurrent 2-process warm race failed"))
+           ((or (not (equal (aco-file-sha (cat cdir "/race1")) ref-sha))
+                (not (equal (aco-file-sha (cat cdir "/race2")) ref-sha)))
+            (cons nil "E14 concurrent race output SHA-256 != cold reference"))
+           ((or (not (fx= (car run1) 0)) (not (fx= (car run2) 0))
+                (not (equal (nth 1 run1) ref-out)) (not (equal (nth 1 run2) ref-out)))
+            (cons nil "E14 concurrent race runtime exit/stdout != cold reference"))
+           (t (aco-run-e6-macro-paths root cdir))))))))
+
+;; E6a (.xpu slice), E6b (xmpq2 filtered memo), and E6c (xmpq1 full memo) consumer traces + macro/helper edit invalidation.
+(def- aco-run-e6-macro-paths ((root str) (tdir str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((comp (cat root "/build/alien-compiler"))
+         (lnk (cat root "/build/alien-link"))
+         ;; E6a: ordinary exported defmacro -> xpu/xmp/xme hit, THEN edit macro body -> invalidation + output change
+         (da (cat tdir "/e6a"))
+         (_da (aco-mk-case-dirs da))
+         (_a1 (write-file (cat da "/proj/mac.aln") "(module mac (export add1m) (defmacro add1m (x) (list 'fx+ x 1)))\n"))
+         (_a2 (write-file (cat da "/proj/use.aln") "(import mac)\n(def main () -> i64 (mac/add1m 41))\n"))
+         (_am (aco-write-manifest (cat da "/proj/m.txt") (cat da "/proj") (list "mac.aln" "use.aln")))
+         (r-a1 (aco-run-clean (aco-base-env da nil) nil "60"
+                 (list lnk "--manifest" (cat da "/proj/m.txt") "--compiler" comp "--cache-dir" (cat da "/warm") "--out-elf" (cat da "/w1") "--target" "x86-64-linux" "--workers" "1")))
+         (_rmp (xa-try (lambda () (sys-unlink (cat da "/warm/_plan_v2.bin")))))
+         (tr-a (cat da "/tr_a.log"))
+         (r-a2 (aco-run-clean (aco-base-env da (list (cat "ALIEN_CACHE_TRACE=" tr-a))) nil "60"
+                 (list lnk "--manifest" (cat da "/proj/m.txt") "--compiler" comp "--cache-dir" (cat da "/warm") "--out-elf" (cat da "/w2") "--target" "x86-64-linux" "--workers" "1")))
+         (r-ac (aco-run-clean (aco-base-env da nil) nil "60"
+                 (list lnk "--manifest" (cat da "/proj/m.txt") "--compiler" comp "--cache-dir" (cat da "/cold") "--out-elf" (cat da "/c1") "--target" "x86-64-linux" "--workers" "1")))
+         (chka (aco-check-pair r-a2 r-ac (cat da "/w2") (cat da "/c1") "OK" t))
+         ;; E6a invalidation: edit macro body (+1 -> +9) and assert stdout changes & matches cold
+         (_a1e (write-file (cat da "/proj/mac.aln") "(module mac (export add1m) (defmacro add1m (x) (list 'fx+ x 9)))\n"))
+         (sa-inv (if (car chka) (aco-xao-step da lnk (cat da "/proj/m.txt") comp (cat da "/warm") (cat da "/cold") "1" "e6a_inv" (list "--target" "x86-64-linux") "OK" t (list "xpu miss " "xme miss ")) chka)))
+    (cond
+      ((or (not (fx= (car r-a1) 0)) (null (car chka))) (cons nil (cat "E6a (.xpu) failed: " (str (cdr chka)))))
+      ((not (and (aco-trace-has-p tr-a "xpu hit ") (aco-trace-has-p tr-a "xmp hit ") (aco-trace-has-p tr-a "xme hit ")))
+       (cons nil "E6a did not hit xpu + xmp + xme consumer traces"))
+      ((null (car sa-inv)) sa-inv)
+      ((equal (at (cdr sa-inv) 2) (at (cdr chka) 2)) (cons nil "E6a macro body edit served stale cache!"))
+      (t (aco-run-e6bc-macro-paths root tdir)))))
+
+;; E6b (xmpq2 filtered memo + helper edit invalidation) and E6c (xmpq1 full memo + macro-generator edit invalidation).
+(def- aco-run-e6bc-macro-paths ((root str) (tdir str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((comp (cat root "/build/alien-compiler"))
+         (lnk (cat root "/build/alien-link"))
+         ;; E6b: exported defmacro calling cross-unit helper h -> xmq_filtered hit, THEN edit h -> invalidation
+         (db (cat tdir "/e6b"))
+         (_db (aco-mk-case-dirs db))
+         (_b1 (write-file (cat db "/proj/hlp.aln") "(module hlp (export mk) (def mk (x) (list 'fx+ x 10)))\n"))
+         (_b2 (write-file (cat db "/proj/mac.aln") "(module mac (export m1) (import hlp) (defmacro m1 (x) (hlp/mk x)))\n"))
+         (_b3 (write-file (cat db "/proj/use.aln") "(import mac)\n(def main () -> i64 (mac/m1 5))\n"))
+         (_bm (aco-write-manifest (cat db "/proj/m.txt") (cat db "/proj") (list "hlp.aln" "mac.aln" "use.aln")))
+         (r-b1 (aco-run-clean (aco-base-env db nil) nil "60"
+                 (list lnk "--manifest" (cat db "/proj/m.txt") "--compiler" comp "--cache-dir" (cat db "/warm") "--out-elf" (cat db "/w1") "--target" "x86-64-linux" "--workers" "1")))
+         (_b3b (write-file (cat db "/proj/use.aln") "(import mac)\n(def main () -> i64 (mac/m1 6))\n"))
+         (tr-b (cat db "/tr_b.log"))
+         (r-b2 (aco-run-clean (aco-base-env db (list (cat "ALIEN_CACHE_TRACE=" tr-b))) nil "60"
+                 (list lnk "--manifest" (cat db "/proj/m.txt") "--compiler" comp "--cache-dir" (cat db "/warm") "--out-elf" (cat db "/w2") "--target" "x86-64-linux" "--workers" "1")))
+         (r-bc (aco-run-clean (aco-base-env db nil) nil "60"
+                 (list lnk "--manifest" (cat db "/proj/m.txt") "--compiler" comp "--cache-dir" (cat db "/cold") "--out-elf" (cat db "/c1") "--target" "x86-64-linux" "--workers" "1")))
+         (chkb (aco-check-pair r-b2 r-bc (cat db "/w2") (cat db "/c1") "OK" t))
+         (_b1e (write-file (cat db "/proj/hlp.aln") "(module hlp (export mk) (def mk (x) (list 'fx+ x 25)))\n"))
+         (sb-inv (if (car chkb) (aco-xao-step db lnk (cat db "/proj/m.txt") comp (cat db "/warm") (cat db "/cold") "1" "e6b_inv" (list "--target" "x86-64-linux") "OK" t (list "xmq_filtered miss ")) chkb)))
+    (cond
+      ((or (not (fx= (car r-b1) 0)) (null (car chkb))) (cons nil (cat "E6b (xmpq2) failed: " (str (cdr chkb)))))
+      ((not (aco-trace-has-p tr-b "xmq_filtered hit ")) (cons nil "E6b did not hit xmq_filtered consumer trace"))
+      ((null (car sb-inv)) sb-inv)
+      ((equal (at (cdr sb-inv) 2) (at (cdr chkb) 2)) (cons nil "E6b helper edit served stale cache!"))
+      (t
+       ;; E6c: macro-generating defmacro -> xmq_full hit, THEN edit generator -> invalidation
+       (let* ((dc (cat tdir "/e6c"))
+              (_dc (aco-mk-case-dirs dc))
+              (_c1 (write-file (cat dc "/proj/mgen.aln")
+                     "(module mgen (export def-adder) (defmacro def-adder (nm k) (list 'defmacro nm '(x) (list 'list ''fx+ 'x k))))\n"))
+              (_c2 (write-file (cat dc "/proj/use.aln")
+                     "(import mgen)\n(mgen/def-adder add7 7)\n(def main () -> i64 (add7 35))\n"))
+              (_cm (aco-write-manifest (cat dc "/proj/m.txt") (cat dc "/proj") (list "mgen.aln" "use.aln")))
+              (r-c1 (aco-run-clean (aco-base-env dc nil) nil "60"
+                      (list lnk "--manifest" (cat dc "/proj/m.txt") "--compiler" comp "--cache-dir" (cat dc "/warm") "--out-elf" (cat dc "/w1") "--target" "x86-64-linux" "--workers" "1")))
+              (_rmpc (xa-try (lambda () (sys-unlink (cat dc "/warm/_plan_v2.bin")))))
+              (tr-c (cat dc "/tr_c.log"))
+              (r-c2 (aco-run-clean (aco-base-env dc (list (cat "ALIEN_CACHE_TRACE=" tr-c))) nil "60"
+                      (list lnk "--manifest" (cat dc "/proj/m.txt") "--compiler" comp "--cache-dir" (cat dc "/warm") "--out-elf" (cat dc "/w2") "--target" "x86-64-linux" "--workers" "1")))
+              (r-cc (aco-run-clean (aco-base-env dc nil) nil "60"
+                      (list lnk "--manifest" (cat dc "/proj/m.txt") "--compiler" comp "--cache-dir" (cat dc "/cold") "--out-elf" (cat dc "/c1") "--target" "x86-64-linux" "--workers" "1")))
+              (chkc (aco-check-pair r-c2 r-cc (cat dc "/w2") (cat dc "/c1") "OK" t))
+              (_c1e (write-file (cat dc "/proj/mgen.aln")
+                      "(module mgen (export def-adder) (defmacro def-adder (nm k) (list 'defmacro nm '(x) (list 'list ''fx+ 'x (fx+ k 3)))))\n"))
+              (sc-inv (if (car chkc) (aco-xao-step dc lnk (cat dc "/proj/m.txt") comp (cat dc "/warm") (cat dc "/cold") "1" "e6c_inv" (list "--target" "x86-64-linux") "OK" t (list "xmq_full miss ")) chkc)))
+         (cond
+           ((or (not (fx= (car r-c1) 0)) (null (car chkc))) (cons nil (cat "E6c (xmpq1) failed: " (str (cdr chkc)))))
+           ((not (aco-trace-has-p tr-c "xmq_full hit ")) (cons nil "E6c did not hit xmq_full consumer trace"))
+           ((null (car sc-inv)) sc-inv)
+           ((equal (at (cdr sc-inv) 2) (at (cdr chkc) 2)) (cons nil "E6c macrogen edit served stale cache!"))
+           (t (cons t "XAO E0..E14 + XAO9 + E13 compfp + E6a/E6b/E6c invalidation + race + recovery OK"))))))))
+
+;; Curated CLI macro route: Tier-1 (`macro_t1 miss -> hit`) & Tier-2 (`macro_t2 miss -> hit`) vs cold `--no-macro-cache`.
+(def- aco-run-cli-macro ((root str) (tdir str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cli (cat root "/build/alien"))
+         (comp (cat root "/build/alien-compiler"))
+         (cdir (cat tdir "/cli_macro"))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (_w1 (write-file (cat pdir "/pmac.aln")
+                (cat "(module pmac (export f)\n"
+                     "  (defmacro dblm (x) (list 'fx+ x x))\n"
+                     "  (def f ((n i64)) -> i64 (dblm n)))\n")))
+         (_w2 (write-file (cat pdir "/entry.aln")
+                "(import pmac)\n(def main () -> i64 (fx+ (pmac/f 20) 2))\n"))
+         (_w3 (write-file (cat pdir "/entry_t2.aln")
+                "(import pmac)\n(defmacro inc1 (x) (list 'fx+ x 1))\n(def main () -> i64 (inc1 (pmac/f 20)))\n"))
+         (mcache (cat cdir "/macro_c"))
+         (_mm (aco-exec-sh "umask 077 && mkdir -p -m 0700 \"$1\"" (list mcache)))
+         (tr-m1 (cat cdir "/tr_m1.log"))
+         (tr-m2 (cat cdir "/tr_m2.log"))
+         (tr-t2a (cat cdir "/tr_t2a.log"))
+         (tr-t2b (cat cdir "/tr_t2b.log"))
+         (rm1 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_MACRO_CACHE=" mcache) (cat "ALIEN_CACHE_TRACE=" tr-m1))) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--bin" (cat cdir "/mw1"))))
+         (rm2 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_MACRO_CACHE=" mcache) (cat "ALIEN_CACHE_TRACE=" tr-m2))) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--bin" (cat cdir "/mw2"))))
+         (rmc (aco-run-clean (aco-base-env cdir (list "NO_CACHE=1")) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--no-macro-cache" "--bin" (cat cdir "/mc0"))))
+         (rt2a (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_MACRO_CACHE=" mcache) (cat "ALIEN_CACHE_TRACE=" tr-t2a))) nil "60"
+                 (list cli "--file" (cat pdir "/entry_t2.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--bin" (cat cdir "/mt2a"))))
+         (rt2b (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_MACRO_CACHE=" mcache) (cat "ALIEN_CACHE_TRACE=" tr-t2b))) nil "60"
+                 (list cli "--file" (cat pdir "/entry_t2.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--bin" (cat cdir "/mt2b"))))
+         (rt2c (aco-run-clean (aco-base-env cdir (list "NO_CACHE=1")) nil "60"
+                 (list cli "--file" (cat pdir "/entry_t2.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--no-macro-cache" "--bin" (cat cdir "/mt2c"))))
+         (chkm (aco-check-pair rm2 rmc (cat cdir "/mw2") (cat cdir "/mc0") "OK" t))
+         (chkt2 (aco-check-pair rt2b rt2c (cat cdir "/mt2b") (cat cdir "/mt2c") "OK" t)))
+    (cond
+      ((or (not (fx= (car rm1) 0)) (null (car chkm)) (not (fx= (car rt2a) 0)) (null (car chkt2)))
+       (cons nil (cat "macro route failed: " (str (cdr chkm)) " / " (str (cdr chkt2)))))
+      ((not (and (aco-trace-has-p tr-m1 "macro_t1 miss ") (aco-trace-has-p tr-m2 "macro_t1 hit ")
+                 (aco-trace-has-p tr-t2a "macro_t2 miss ") (aco-trace-has-p tr-t2b "macro_t2 hit ")))
+       (cons nil "macro route missing Tier-1/Tier-2 miss->hit consumer traces"))
+      (t (cons t "CLI macro Tier-1/Tier-2 OK")))))
+
+;; Curated CLI mod-cache route: .mc1 + .mc3 + .mc2 (--out-obj corruption recovery) + cross-mode XAO vs CLI parity.
+(def- aco-run-cli-modcache ((root str) (tdir str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cli (cat root "/build/alien"))
+         (comp (cat root "/build/alien-compiler"))
+         (lnk (cat root "/build/alien-link"))
+         (cdir (cat tdir "/cli_mc"))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (_w1 (write-file (cat pdir "/pmac.aln") "(module pmac (export f) (def f ((n i64)) -> i64 (fx+ n n)))\n"))
+         (_w2 (write-file (cat pdir "/entry.aln") "(import pmac)\n(def main () -> i64 (fx+ (pmac/f 20) 2))\n"))
+         (mcd (cat cdir "/mc_dir"))
+         (tr-mc1 (cat cdir "/tr_mc1.log"))
+         (tr-mc2 (cat cdir "/tr_mc2.log"))
+         (r1 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr-mc1))) nil "60"
+               (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--mod-cache" mcd "--no-macro-cache" "--bin" (cat cdir "/mcb1"))))
+         (r2 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr-mc2))) nil "60"
+               (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--mod-cache" mcd "--no-macro-cache" "--bin" (cat cdir "/mcb2"))))
+         (rmc (aco-run-clean (aco-base-env cdir (list "NO_CACHE=1")) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--no-macro-cache" "--bin" (cat cdir "/mc0"))))
+         (chkmc (aco-check-pair r2 rmc (cat cdir "/mcb2") (cat cdir "/mc0") "OK" t))
+         (ro1 (aco-run-clean (aco-base-env cdir nil) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--mod-cache" mcd "--no-macro-cache" "--out-obj" (cat cdir "/o1.o"))))
+         (has-mc2 (fx= (car (aco-exec-sh "ls \"$1\"/*.mc2 >/dev/null 2>&1" (list mcd))) 0))
+         (_cor2 (aco-exec-sh "for f in \"$1\"/*.mc2; do [ -f \"$f\" ] && printf 'CORRUPT' > \"$f\"; done" (list mcd)))
+         (ro2 (aco-run-clean (aco-base-env cdir nil) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--mod-cache" mcd "--no-macro-cache" "--out-obj" (cat cdir "/o2.o"))))
+         (roc (aco-run-clean (aco-base-env cdir (list "NO_CACHE=1")) nil "60"
+                (list cli "--file" (cat pdir "/entry.aln") "--compiler" comp "--lib-dir" (cat cdir "/lib") "--no-macro-cache" "--out-obj" (cat cdir "/oc.o"))))
+         (chko (aco-check-pair ro2 roc (cat cdir "/o2.o") (cat cdir "/oc.o") "OK" nil))
+         ;; Cross-mode parity: compile the exact same 2-module project via alien-link and verify identical runtime stdout
+         (man (cat pdir "/cm_man.txt"))
+         (_wm (aco-write-manifest man pdir (list "pmac.aln" "entry.aln")))
+         (rx (aco-run-clean (aco-base-env cdir nil) nil "60"
+               (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat cdir "/xao_cm") "--out-elf" (cat cdir "/xao_bin") "--target" "x86-64-linux" "--workers" "1")))
+         (r-xrun (if (fx= (car rx) 0) (aco-run-elf-main (cat cdir "/xao_bin")) (cons nil (vec 1 "" "")))))
+    (cond
+      ((or (not (fx= (car r1) 0)) (null (car chkmc))) (cons nil (cat "mod-cache .mc1/.mc3 failed: " (str (cdr chkmc)))))
+      ((not (and (aco-trace-has-p tr-mc1 "mc1 miss ") (aco-trace-has-p tr-mc2 "mc1 hit ")
+                 (aco-trace-has-p tr-mc1 "mc3 miss ") (aco-trace-has-p tr-mc2 "mc3 hit ")))
+       (cons nil "mod-cache missing mc1/mc3 miss->hit consumer traces"))
+      ((or (not (fx= (car ro1) 0)) (not has-mc2) (null (car chko)))
+       (cons nil (cat "mod-cache .mc2 (--out-obj + corruption recovery) failed: has_mc2=" (str has-mc2))))
+      ((or (null (car r-xrun)) (not (equal (at (cdr r-xrun) 1) (at (cdr chkmc) 2))))
+       (cons nil "cross-mode XAO vs CLI mod-cache runtime parity mismatch"))
+      (t (cons t "CLI mod-cache (.mc1/.mc2/.mc3) + cross-mode XAO parity OK")))))
+
+;; True when trace file `trf` records a real consumer XPL2 cache hit (`xpl2_serial hit ` or `xpl2_par hit `).
+(def- aco-trace-xpl2-hit-p ((trf str)) -> bool (!fs !fs-ro !try)
+  (or (aco-trace-has-p trf "xpl2_serial hit ") (aco-trace-has-p trf "xpl2_par hit ")))
+
+;; All 4 --auto-xao witnesses verifying BOTH route markers AND real cache-consumer `xpl2 miss` -> `xpl2_serial/par hit` reuse:
+;; (1) explicit --xao-cache cold miss -> warm hit, (2) default <entry_dir>/.alien_xao_cache cold miss -> warm hit,
+;; (3) LF-CWD cached-bundle (explicit, default-root LF fix, AND relative XDG_CACHE_HOME fallback) cold miss -> warm hit,
+;; (4) brc == -2 fallback route selection + parity against fresh NO_CACHE cold build.
+(def- aco-run-auto-xao-witnesses ((root str) (tdir str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cli (cat root "/build/alien"))
+         (comp (cat root "/build/alien-compiler"))
+         (cdir (cat tdir "/axao"))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (_w1 (write-file (cat pdir "/a.aln") "(module a (export v) (def v () -> i64 40))\n"))
+         (_w2 (write-file (cat pdir "/e.aln") "(import a)\n(def main () -> i64 (fx+ (a/v) 2))\n"))
+         ;; Witness 1: explicit --xao-cache (cold miss xc1 -> warm hit xc1 vs cold fresh cache)
+         (tr1c (cat cdir "/tr1c.log"))
+         (tr1 (cat cdir "/tr1.log"))
+         (r1a (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr1c))) nil "60"
+                (list cli "--file" (cat pdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc1") "--bin" (cat cdir "/b1a"))))
+         (r1w (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr1))) nil "60"
+                (list cli "--file" (cat pdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc1") "--bin" (cat cdir "/b1w"))))
+         (r1c (aco-run-clean (aco-base-env cdir nil) nil "60"
+                (list cli "--file" (cat pdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc1_cold") "--bin" (cat cdir "/b1c"))))
+         (chk1 (aco-check-pair r1w r1c (cat cdir "/b1w") (cat cdir "/b1c") "OK" t))
+         ;; Witness 2: default <entry_dir>/.alien_xao_cache (cold miss -> warm hit vs cold fresh after atomic move)
+         (tr2c (cat cdir "/tr2c.log"))
+         (tr2 (cat cdir "/tr2.log"))
+         (r2p (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr2c))) nil "60"
+                (list cli "--file" (cat pdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b2p"))))
+         (r2w (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr2))) nil "60"
+                (list cli "--file" (cat pdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b2w"))))
+         (mv1 (aco-exec-sh "test -d \"$1/.alien_xao_cache\" && mv \"$1/.alien_xao_cache\" \"$2/saved_warm\"" (list pdir cdir)))
+         (r2c (if (fx= (car mv1) 0)
+                (aco-run-clean (aco-base-env cdir nil) nil "60"
+                  (list cli "--file" (cat pdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b2c")))
+                (list 1 "" "mv failed")))
+         (_mv2 (aco-exec-sh "rm -rf \"$1/.alien_xao_cache\" && [ -d \"$2/saved_warm\" ] && mv \"$2/saved_warm\" \"$1/.alien_xao_cache\"" (list pdir cdir)))
+         (chk2 (if (fx= (car mv1) 0) (aco-check-pair r2w r2c (cat cdir "/b2w") (cat cdir "/b2c") "OK" t) (cons nil "default auto-xao cold reset mv failed")))
+         ;; Witness 3: LF-CWD cached-bundle (3a explicit, 3b default-root, 3c relative XDG_CACHE_HOME!) each asserting cold xpl2 miss -> warm xpl2_serial hit
+         (lf-dir (cat cdir "/tmp/dir\nwrap"))
+         (_mlf (aco-exec-sh "mkdir -p \"$1\"" (list lf-dir)))
+         (_wlf1 (write-file (cat lf-dir "/a.aln") "(module a (export v) (def v () -> i64 40))\n"))
+         (_wlf2 (write-file (cat lf-dir "/e.aln") "(import a)\n(def main () -> i64 (fx+ (a/v) 2))\n"))
+         (tr3ac (cat cdir "/tr3ac.log"))
+         (tr3a (cat cdir "/tr3a.log"))
+         (tr3bc (cat cdir "/tr3bc.log"))
+         (tr3b (cat cdir "/tr3b.log"))
+         (r3a0 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr3ac))) lf-dir "60"
+                 (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc_lf") "--bin" (cat cdir "/b3a0"))))
+         (r3aw (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr3a))) lf-dir "60"
+                 (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc_lf") "--bin" (cat cdir "/b3aw"))))
+         (r3ac (aco-run-clean (aco-base-env cdir nil) lf-dir "60"
+                 (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc_lf_cold") "--bin" (cat cdir "/b3ac"))))
+         (chk3a (aco-check-pair r3aw r3ac (cat cdir "/b3aw") (cat cdir "/b3ac") "OK" t))
+         (r3b0 (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr3bc))) lf-dir "60"
+                 (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b3b0"))))
+         (r3bw (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr3b))) lf-dir "60"
+                 (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b3bw"))))
+         (_mxc (aco-exec-sh "umask 077 && mkdir -p -m 0700 \"$1/xdg_cache_cold\"" (list cdir)))
+         (r3bc (aco-run-clean (list "PATH=/usr/bin:/bin" (cat "HOME=" cdir "/home") (cat "XDG_CACHE_HOME=" cdir "/xdg_cache_cold")
+                                    (cat "XDG_CONFIG_HOME=" cdir "/xdg_cfg") (cat "ALIEN_DERIVED_CACHE=" cdir "/derived")
+                                    (cat "TMPDIR=" cdir "/tmp") "ALIEN_MACRO_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1") lf-dir "60"
+                 (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b3bc"))))
+         ;; Witness 3c: relative XDG_CACHE_HOME (with TMPDIR unset) inside LF-CWD falls back to private UID-scoped /tmp;
+         ;; use a fresh unique constant per invocation so cold run guarantees `xpl2 miss` and warm rerun guarantees `xpl2_serial hit`!
+         (lf-rel (cat cdir "/tmp/dir\nrel"))
+         (_mlfr (aco-exec-sh "mkdir -p \"$1\"" (list lf-rel)))
+         (uh (tv/tv-sha256-bytes tdir))
+         (uval (fx+ 1000 (fx+ (fx* (at uh 0) 256) (fx+ (fx* (at uh 1) 16) (at uh 2)))))
+         (_wlfr1 (write-file (cat lf-rel "/a.aln") (cat "(module a (export v) (def v () -> i64 " (str uval) "))\n")))
+         (_wlfr2 (write-file (cat lf-rel "/e.aln") "(import a)\n(def main () -> i64 (fx+ (a/v) 2))\n"))
+         (tr3relc (cat cdir "/tr3relc.log"))
+         (tr3rel (cat cdir "/tr3rel.log"))
+         (env3rel-base (list "PATH=/usr/bin:/bin" (cat "HOME=" cdir "/home") "XDG_CACHE_HOME=rel_cache"
+                             "ALIEN_MACRO_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"))
+         (r3rel0 (aco-run-clean (cons (cat "ALIEN_CACHE_TRACE=" tr3relc) env3rel-base) lf-rel "60"
+                   (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b3rel0"))))
+         (r3rel (aco-run-clean (cons (cat "ALIEN_CACHE_TRACE=" tr3rel) env3rel-base) lf-rel "60"
+                  (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--bin" (cat cdir "/b3rel"))))
+         (r3rel-cold (aco-run-clean (aco-base-env cdir nil) lf-rel "60"
+                       (list cli "--file" "e.aln" "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc_rel_cold") "--bin" (cat cdir "/b3rel_nc"))))
+         (chk3b (aco-check-pair r3bw r3bc (cat cdir "/b3bw") (cat cdir "/b3bc") "OK" t))
+         (obs3rel (aco-make-build-obs-with-run r3rel (cat cdir "/b3rel") t))
+         (obs3rel0 (aco-make-build-obs-with-run r3rel0 (cat cdir "/b3rel0") t))
+         (obs3relc (aco-make-build-obs-with-run r3rel-cold (cat cdir "/b3rel_nc") t))
+         (chk3r-self (aco-check-pair-obs r3rel r3rel0 obs3rel obs3rel0 "OK" t))
+         (chk3r (aco-check-pair-obs r3rel r3rel-cold obs3rel obs3relc "OK" t))
+         ;; Witness 4: brc == -2 fallback route selection ("defined in a separately compiled unit") + parity vs fresh NO_CACHE build
+         (fbdir (cat cdir "/fb"))
+         (_mfb (aco-exec-sh "mkdir -p \"$1\"" (list fbdir)))
+         (_wfb1 (write-file (cat fbdir "/idmod.aln") "(module idmod (export idf) (def (idf a) ((x a)) -> a x))\n"))
+         (_wfb2 (write-file (cat fbdir "/e.aln")
+                  (cat "(import idmod)\n"
+                       "(def eff ((x i64)) -> i64 !io (fx+ x 1))\n"
+                       "(def main () -> i64 (!io !dyn) (let ((g (idmod/idf eff))) (funcall g 1)))\n")))
+         (tr4 (cat cdir "/tr4.log"))
+         (r4-route (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" tr4))) nil "60"
+                     (list cli "--file" (cat fbdir "/e.aln") "--compiler" comp "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc_fb") "--bin" (cat cdir "/b4w"))))
+         (r4c (aco-run-clean (aco-base-env cdir (list "NO_CACHE=1")) nil "60"
+                (list cli "--file" (cat fbdir "/e.aln") "--compiler" comp "--bin" (cat cdir "/b4c"))))
+         (chk4 (aco-check-pair r4-route r4c (cat cdir "/b4w") (cat cdir "/b4c") "OK" t)))
+    (cond
+      ((or (not (fx= (car r1a) 0)) (null (car chk1))
+           (not (aco-trace-has-p tr1c "xpl2 miss ")) (not (aco-trace-xpl2-hit-p tr1))
+           (not (aco-trace-has-p tr1 "auto_xao_direct hit ")))
+       (cons nil "auto-xao witness 1 (explicit --xao-cache cold xpl2 miss -> warm xpl2 hit) failed"))
+      ((or (not (fx= (car r2p) 0)) (null (car chk2))
+           (not (aco-trace-has-p tr2c "xpl2 miss ")) (not (aco-trace-xpl2-hit-p tr2))
+           (not (aco-trace-has-p tr2 "auto_xao_direct hit ")))
+       (cons nil (cat "auto-xao witness 2 (default root cold xpl2 miss -> warm xpl2 hit) failed: " (str (cdr chk2)))))
+      ((or (not (fx= (car r3a0) 0)) (not (fx= (car r3b0) 0)) (not (fx= (car r3rel0) 0))
+           (null (car chk3a)) (null (car chk3b)) (null (car chk3r-self)) (null (car chk3r))
+           (not (aco-trace-has-p tr3ac "auto_xao_bundle hit ")) (not (aco-trace-has-p tr3ac "xpl2 miss "))
+           (not (aco-trace-has-p tr3a "auto_xao_bundle hit ")) (not (aco-trace-xpl2-hit-p tr3a))
+           (not (aco-trace-has-p tr3bc "auto_xao_bundle hit ")) (not (aco-trace-has-p tr3bc "xpl2 miss "))
+           (not (aco-trace-has-p tr3b "auto_xao_bundle hit ")) (not (aco-trace-xpl2-hit-p tr3b))
+           (not (aco-trace-has-p tr3relc "auto_xao_bundle hit ")) (not (aco-trace-has-p tr3relc "xpl2 miss "))
+           (not (aco-trace-has-p tr3rel "auto_xao_bundle hit ")) (not (aco-trace-xpl2-hit-p tr3rel)))
+       (cons nil "auto-xao witness 3 (LF-CWD explicit/default/relative-XDG cold xpl2 miss -> warm xpl2 hit) failed"))
+      ((or (null (car chk4)) (not (aco-trace-has-p tr4 "auto_xao_fallback hit ")))
+       (cons nil (cat "auto-xao witness 4 (brc == -2 fallback route selection + NO_CACHE parity) failed: " (str (cdr chk4)))))
+      (t (cons t "CLI all 4 auto-xao witnesses (real xpl2 miss->hit reuse on explicit/default/LF/rel-XDG + fallback route parity) OK")))))
+
+;; ============================================================================
+;; Section 5: Seeded Randomized Multi-File Edit Fuzzer (`--cases N --edits K`)
+;; ============================================================================
+
+;; Synthesize one deterministic module variant parameterized by `(v1, v2, use-struct)`.
+(def- aco-gen-case-mod ((mname str) (v1 i64) (v2 i64) (use-struct bool)) -> str
+  (if use-struct
+    (cat "(module " mname " (export Box make-Box Box-v calc)\n"
+         "  (struct Box (v i64) (w i64))\n"
+         "  (def calc ((x i64)) -> i64 (fx+ (Box-v (make-Box (fx+ x " (str v1) ") " (str v2) ")) " (str v2) ")))\n")
+    (cat "(module " mname " (export calc)\n"
+         "  (def calc ((x i64)) -> i64 (fx+ (fx* x " (str (fx+ (fxmod v1 5) 1)) ") " (str v2) ")))\n")))
+
+;; Run one seeded multi-edit case across `edits` random edits recording full hex-safe replay history on failure.
+(def- aco-run-fuzz-case ((root str) (tdir str) (seed i64) (cidx i64) (edits i64) (opt-mode str)
+                         (target str) (workers str) (keep-dir any)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cdir (cat tdir "/case_" (str cidx)))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (s1 (aco-rng-next (+ seed (* cidx 10007))))
+         (p1 (aco-rng-mod s1 50))
+         (p2 (aco-rng-mod (cdr p1) 50))
+         (u1-init (aco-gen-case-mod "u1" (car p1) (car p2) t))
+         (u2-init "(module u2 (export step) (import u1) (def step ((x i64)) -> i64 (fx+ (u1/calc x) 3)))\n")
+         (mn-init "(import u2)\n(def main () -> i64 (u2/step 7))\n")
+         (_w1 (write-file (cat pdir "/u1.aln") u1-init))
+         (_w2 (write-file (cat pdir "/u2.aln") u2-init))
+         (_w3 (write-file (cat pdir "/main.aln") mn-init))
+         (man (cat pdir "/manifest.txt"))
+         (mfiles (list "u1.aln" "u2.aln" "main.aln"))
+         (_wm (aco-write-manifest man pdir mfiles))
+         (init-srcs (list (cons "u1.aln" u1-init) (cons "u2.aln" u2-init) (cons "main.aln" mn-init))))
+    (aco-fuzz-edit-loop root cdir pdir man mfiles init-srcs nil nil nil seed cidx 0 edits (cdr p2) opt-mode target workers keep-dir)))
+
+;; Step through randomized edits comparing warm vs cold builds and saving exact per-step replay history on mismatch.
+(def- aco-fuzz-edit-loop ((root str) (cdir str) (pdir str) (man str) (mfiles (list str))
+                          (init-srcs (list (pair str str))) (hist-rev (list vec)) (tr-rev (list (list str)))
+                          (obs-rev (list vec)) (seed i64) (cidx i64) (step i64) (max-steps i64) (rng i64)
+                          (opt-mode str) (target str) (workers str) (keep-dir any)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (if (fx>= step max-steps)
+    (cons t "ok")
+    (let* ((ro (aco-rng-mod rng 8))
+           (op (if (fx= step 0) 0 (car ro)))
+           (rv (aco-rng-mod (cdr ro) 97))
+           (val (fx+ (car rv) 1))
+           (rng2 (cdr rv))
+           (comp (cat root "/build/alien-compiler"))
+           (lnk (cat root "/build/alien-link"))
+           (use-o2 (or (equal opt-mode "O2") (and (equal opt-mode "both") (fx= (fxmod step 2) 1))))
+           (eff-tgt (if (and (fx= op 7) (equal target "x86-64-linux")) "aarch64-linux" target))
+           (run-host (equal eff-tgt "x86-64-linux"))
+           (opt-str (if use-o2 "O2" "O1"))
+           (ed-rec
+             (cond
+               ((fx= op 0) (vec "" "" "e0_noop" nil eff-tgt opt-str))
+               ((fx= op 1)
+                (let ((txt (aco-gen-case-mod "u1" val (fx+ val 2) t)))
+                  (write-file (cat pdir "/u1.aln") txt) (vec "u1.aln" txt "e1_struct" nil eff-tgt opt-str)))
+               ((fx= op 2)
+                (let ((txt (aco-gen-case-mod "u1" val (fx+ val 5) nil)))
+                  (write-file (cat pdir "/u1.aln") txt) (vec "u1.aln" txt "e2_plain" nil eff-tgt opt-str)))
+               ((fx= op 3)
+                (let ((txt (cat "(module u2 (export step) (import u1) (def step ((x i64)) -> i64 (fx+ (u1/calc x) " (str val) ")))\n")))
+                  (write-file (cat pdir "/u2.aln") txt) (vec "u2.aln" txt "e1_u2" nil eff-tgt opt-str)))
+               ((fx= op 4)
+                (let ((txt "(module u2 (export step) (import u1) (def step ((x i64)) -> i64 (u1/missing x)))\n"))
+                  (write-file (cat pdir "/u2.aln") txt) (vec "u2.aln" txt "e10_err" nil eff-tgt opt-str)))
+               ((fx= op 5)
+                (let ((txt "(module u2 (export step) (import u1) (def step ((x i64)) -> i64 (fx+ (u1/calc x) 3)))\n"))
+                  (write-file (cat pdir "/u2.aln") txt) (vec "u2.aln" txt "e10_rev" nil eff-tgt opt-str)))
+               ((fx= op 6)
+                (let ((ref (cat cdir "/ref_e12"))
+                      (txt (cat "(import u2)\n(def main () -> i64 (u2/step " (str (fx+ 10 (fxmod val 80))) "))\n")))
+                  (aco-exec-sh "cp -p \"$1\" \"$2\"" (list (cat pdir "/main.aln") ref))
+                  (write-file (cat pdir "/main.aln") txt)
+                  (sys-exec (list "/usr/bin/touch" "-r" ref (cat pdir "/main.aln")) "")
+                  (vec "main.aln" txt "e12_touch" t eff-tgt opt-str)))
+               (t (vec "" "" "e11_tgt_toggle" nil eff-tgt opt-str))))
+           (hist1 (cons ed-rec hist-rev))
+           (_cc (aco-clear-dir (cat cdir "/cold")))
+           (ow (cat cdir "/ow_" (str step)))
+           (oc (cat cdir "/oc_" (str step)))
+           (trf (cat cdir "/warm_step_trace_" (str step) ".log"))
+           (ctrf (cat cdir "/cold_trace.log"))
+           (_init-trf (write-file trf ""))
+           (_init-ctrf (write-file ctrf ""))
+           (flags0 (list "--target" eff-tgt "--workers" workers))
+           (flags (if use-o2 (cons "-O2" flags0) flags0))
+           (rw (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" trf))) nil "60"
+                 (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat cdir "/warm") "--out-elf" ow) flags)))
+           (rc (aco-run-clean (aco-base-env cdir (list (cat "ALIEN_CACHE_TRACE=" ctrf))) nil "60"
+                 (append (list lnk "--manifest" man "--compiler" comp "--cache-dir" (cat cdir "/cold") "--out-elf" oc) flags)))
+           (wtr-r (aco-read-trace-events-checked trf))
+           (ctr-r (aco-read-trace-events-checked ctrf))
+           (tr1 (cons (cdr wtr-r) tr-rev))
+           (exp-cls (if (fx= step 0) "OK" nil))
+           (chk (aco-check-pair-typed rw rc ow oc exp-cls run-host))
+           (obs1 (cons (at chk 4) obs-rev)))
+      (cond
+        ((or (null (car wtr-r)) (null (car ctr-r)))
+         (cons nil (cat "seed=" (str seed) " case=" (str cidx) " step=" (str step) ": trace file missing/unreadable")))
+        ((null (at chk 0))
+         (progn
+           (if (and (stringp keep-dir) (not (equal (at chk 1) "infra")))
+             (let* ((na-w (aco-alpha-norm-step-traces (reverse tr1) (map) 0 nil))
+                    (na-c (aco-alpha-norm-events (cdr ctr-r) (at na-w 1) (at na-w 2) nil)))
+               (aco-write-repro keep-dir seed cidx step "xao" eff-tgt opt-str (int workers)
+                 comp lnk (cat root "/build/alien") init-srcs mfiles (reverse hist1)
+                 (at na-w 0) (at na-c 0) (reverse obs1) (at chk 5) exp-cls
+                 "mismatch" (at chk 1) (at chk 2) (at chk 3)))
+             (cons t ""))
+           (cons nil (cat "seed=" (str seed) " case=" (str cidx) " step=" (str step) " op=" (str op) ": " (at chk 3)))))
+        (t
+         (aco-fuzz-edit-loop root cdir pdir man mfiles init-srcs hist1 tr1 obs1 seed cidx (fx+ step 1) max-steps rng2 opt-mode target workers keep-dir))))))
+
+;; Execute one seeded CLI differential case (for `--mode macro|mod-cache|auto-xao --cases N`).
+(def- aco-run-cli-fuzz-case ((root str) (tdir str) (mode str) (seed i64) (cidx i64) (edits i64)
+                             (opt-m str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((cdir (cat tdir "/clifz_" (str cidx)))
+         (_d (aco-mk-case-dirs cdir))
+         (pdir (cat cdir "/proj"))
+         (cli (cat root "/build/alien"))
+         (comp (cat root "/build/alien-compiler"))
+         (s0 (aco-rng-next (+ seed (* cidx 13001))))
+         (m-flag (cond ((equal mode "mod-cache") (list "--mod-cache" (cat cdir "/mc")))
+                       ((equal mode "auto-xao") (list "--auto-xao" "--workers" "1" "--xao-cache" (cat cdir "/xc")))
+                       (t nil))))
+    (aco-cli-fuzz-loop cdir pdir cli comp mode m-flag 0 edits s0 opt-m)))
+
+;; Step through seeded edits on CLI cache routes comparing warm cache vs cold `NO_CACHE=1`.
+(def- aco-cli-fuzz-loop ((cdir str) (pdir str) (cli str) (comp str) (mode str) (m-flag (list str))
+                         (step i64) (max-steps i64) (rng i64) (opt-m str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (if (fx>= step max-steps)
+    (cons t "ok")
+    (let* ((rv (aco-rng-mod rng 97))
+           (val (fx+ (car rv) 1))
+           (use-o2 (or (equal opt-m "O2") (and (equal opt-m "both") (fx= (fxmod step 2) 1))))
+           (_w1 (write-file (cat pdir "/cm.aln")
+                  (cat "(module cm (export add-k)\n"
+                       "  (defmacro add-k (x) `(fx+ ,x " (str val) ")))\n")))
+           (_w2 (write-file (cat pdir "/ce.aln")
+                  (cat "(import cm)\n(def main () -> i64 (cm/add-k " (str (fx+ step 10)) "))\n")))
+           (ow (cat cdir "/cw_" (str step)))
+           (oc (cat cdir "/cc_" (str step)))
+           (oflag (if use-o2 (list "-O2") nil))
+           (ew (if (equal mode "macro")
+                 (aco-base-env cdir (list (cat "ALIEN_MACRO_CACHE=" cdir "/mac")))
+                 (aco-base-env cdir nil)))
+           (xc-cold (cat cdir "/xc_cold"))
+           (_cc-xc (if (equal mode "auto-xao") (aco-clear-dir xc-cold) 0))
+           (c-flag (if (equal mode "auto-xao") (list "--auto-xao" "--workers" "1" "--xao-cache" xc-cold) nil))
+           (rw (aco-run-clean ew nil "60"
+                 (append (list cli "--file" (cat pdir "/ce.aln") "--compiler" comp "--bin" ow) (append m-flag oflag))))
+           (rc (aco-run-clean (aco-base-env cdir (list "NO_CACHE=1")) nil "60"
+                 (append (list cli "--file" (cat pdir "/ce.aln") "--compiler" comp "--bin" oc "--no-macro-cache") (append c-flag oflag))))
+           (chk (aco-check-pair rw rc ow oc "OK" t)))
+      (if (null (car chk))
+        (cons nil (cat "cli-fuzz(" mode ") step=" (str step) ": " (cdr chk)))
+        (aco-cli-fuzz-loop cdir pdir cli comp mode m-flag (fx+ step 1) max-steps (cdr rv) opt-m)))))
+
+;; Execute seeded CLI differential cases `[i, end)` for `--mode macro|mod-cache|auto-xao`.
+(def- aco-run-cli-cases-loop ((root str) (tdir str) (mode str) (seed i64) (i i64) (end i64)
+                              (edits i64) (opt-m str) (ok-cnt i64)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (if (fx>= i end)
+    (cons t (cat (str ok-cnt) " seeded CLI (" mode ") multi-edit cases passed"))
+    (let ((r (aco-run-cli-fuzz-case root tdir mode seed i edits opt-m)))
+      (if (null (car r))
+        r
+        (aco-run-cli-cases-loop root tdir mode seed (fx+ i 1) end edits opt-m (fx+ ok-cnt 1))))))
+
+;; ============================================================================
+;; Section 6: Strict CLI Argument Parsing & Mode-Checked Main Driver
+;; ============================================================================
+
+;; Parse CLI arguments into an options map, rejecting unknown flags or missing values.
+(def- aco-parse-args ((args (list str)) (opts (map str any))) -> (pair bool any)
+  (if (null args)
+    (cons t opts)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (aco-parse-args rest (put opts "help" t)))
+        ((or (equal a "--exact") (equal a "--best-effort") (equal a "--parallel-xpl2-only") (equal a "--skip-curated"))
+         (aco-parse-args rest (put opts (sub a 2 (len a)) t)))
+        ((or (equal a "--seed") (equal a "--cases") (equal a "--case") (equal a "--edits")
+             (equal a "--mode") (equal a "--opt") (equal a "--workers") (equal a "--target")
+             (equal a "--replay") (equal a "--repeat") (equal a "--keep-failures"))
+         (if (null rest)
+           (cons nil (cat "missing value for " a))
+           (aco-parse-args (cdr rest) (put opts (sub a 2 (len a)) (car rest)))))
+        (t (cons nil (cat "unknown argument: " a)))))))
+
+;; Validate `--mode`, `--opt`, and `--target` values fail-closed before executing any work.
+(def- aco-validate-opts ((mode str) (opt-m str) (tgt str)) -> any
+  (cond
+    ((not (or (equal mode "all") (equal mode "xao") (equal mode "macro")
+              (equal mode "mod-cache") (equal mode "auto-xao")))
+     (cat "invalid --mode: " mode " (expected xao|macro|mod-cache|auto-xao|all)"))
+    ((not (or (equal opt-m "O1") (equal opt-m "O2") (equal opt-m "both")))
+     (cat "invalid --opt: " opt-m " (expected O1|O2|both)"))
+    ((not (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
+     (cat "invalid --target: " tgt " (expected x86-64-linux|aarch64-linux)"))
+    (t nil)))
+
+;; Execute seeded differential cases `[i, end)`.
+(def- aco-run-cases-loop ((root str) (tdir str) (seed i64) (i i64) (end i64) (edits i64)
+                          (opt-m str) (tgt str) (wk str) (keep any) (ok-cnt i64)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (if (fx>= i end)
+    (cons t (cat (str ok-cnt) " seeded multi-edit cases passed"))
+    (let ((r (aco-run-fuzz-case root tdir seed i edits opt-m tgt wk keep)))
+      (if (null (car r))
+        r
+        (aco-run-cases-loop root tdir seed (fx+ i 1) end edits opt-m tgt wk keep (fx+ ok-cnt 1))))))
+
+;; Dispatch requested CLI route subset (`macro`, `mod-cache`, `auto-xao`, or `all`).
+(def- aco-run-selected-cli ((root str) (tdir str) (mode str)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((rm (if (or (equal mode "all") (equal mode "macro")) (aco-run-cli-macro root tdir) (cons t "skipped")))
+         (rmc (if (and (car rm) (or (equal mode "all") (equal mode "mod-cache"))) (aco-run-cli-modcache root tdir) rm))
+         (rax (if (and (car rmc) (or (equal mode "all") (equal mode "auto-xao"))) (aco-run-auto-xao-witnesses root tdir) rmc)))
+    (if (car rax)
+      (cons t (cat "macro=" (cdr rm) " | mod-cache=" (cdr rmc) " | auto-xao=" (cdr rax)))
+      rax)))
+
+;; CLI entrypoint for the incremental-cache differential soundness oracle.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv)))
+         (pr (aco-parse-args args (map))))
+    (cond
+      ((null (car pr)) (progn (print-err (cat "alien_cache_oracle: " (cdr pr))) 1))
+      ((get-or (cdr pr) "help" nil)
+       (progn (print "Usage: alien_cache_oracle.aln [--seed N] [--cases N] [--case IDX] [--edits K] [--mode xao|macro|mod-cache|auto-xao|all] [--opt O1|O2|both] [--workers W] [--target x86-64-linux|aarch64-linux] [--parallel-xpl2-only] [--replay repro.json [--exact|--best-effort] [--repeat N]] [--keep-failures DIR]") 0))
+      (t
+       (let* ((opts (cdr pr))
+              (root (sys-getcwd))
+              (replay (get-or opts "replay" nil)))
+         (if (stringp replay)
+           (if (and (get-or opts "exact" nil) (get-or opts "best-effort" nil))
+             (progn (print-err "alien_cache_oracle: --exact and --best-effort are mutually exclusive") 1)
+             (aco-replay-manifest root replay (not (get-or opts "best-effort" nil))
+               (int (get-or opts "repeat" "1"))))
+           (let* ((mode (get-or opts "mode" "all"))
+                  (opt-m (get-or opts "opt" "both"))
+                  (tgt (get-or opts "target" "x86-64-linux"))
+                  (verr (aco-validate-opts mode opt-m tgt)))
+             (if (not (null verr))
+               (progn (print-err (cat "alien_cache_oracle: " verr)) 1)
+               (let* ((ex-mk (aco-exec-sh "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_aco.XXXXXXXX" nil))
+                      (tdir (if (fx= (car ex-mk) 0) (aco-trim (nth 1 ex-mk)) "")))
+                 (if (fx= (len tdir) 0)
+                   (progn (print-err "[FAIL] alien_cache_oracle: cannot create temp dir") 1)
+                   (let* ((seed (int (get-or opts "seed" "1337")))
+                          (cases (int (get-or opts "cases" "6")))
+                          (only-c (get-or opts "case" nil))
+                          (edits (int (get-or opts "edits" "5")))
+                          (wk (get-or opts "workers" "1"))
+                          (keep (get-or opts "keep-failures" nil))
+                          (par-only (get-or opts "parallel-xpl2-only" nil))
+                          (skip-cur (get-or opts "skip-curated" nil))
+                          (start-c (if (stringp only-c) (int only-c) 0))
+                          (end-c (if (stringp only-c) (fx+ start-c 1) cases))
+                          (rc
+                            (cond
+                              ((and skip-cur (not par-only) (fx<= end-c start-c))
+                               (progn (print-err "[FAIL] alien_cache_oracle: --skip-curated requires --cases >= 1 (empty sweep rejected)") 1))
+                              ((and (not par-only) (fx> end-c start-c) (fx<= edits 0))
+                               (progn (print-err "[FAIL] alien_cache_oracle: seeded differential sweep requires --edits >= 1 (0-edit no-op rejected)") 1))
+                              (par-only
+                               (let ((r (aco-run-parallel-xpl2 root tdir)))
+                                 (if (car r) (progn (print (cat "[PASS] parallel-XPL2: " (cdr r))) 0)
+                                   (progn (print-err (cat "[FAIL] parallel-XPL2: " (cdr r))) 1))))
+                              (t
+                               (let* ((r-xao (if (and (not skip-cur) (or (equal mode "all") (equal mode "xao")))
+                                               (aco-run-xao-curated root tdir wk)
+                                               (cons t "skipped")))
+                                      (r-cli
+                                        (cond
+                                          ((and (not skip-cur) (car r-xao) (not (equal mode "xao")))
+                                           (aco-run-selected-cli root tdir mode))
+                                          ((car r-xao) (cons t "skipped"))
+                                          (t r-xao)))
+                                      (r-fz
+                                        (cond
+                                          ((null (car r-cli)) r-cli)
+                                          ((fx<= end-c start-c) (cons t "0 cases"))
+                                          ((equal mode "xao")
+                                           (aco-run-cases-loop root tdir seed start-c end-c edits opt-m tgt wk keep 0))
+                                          ((equal mode "all")
+                                           (let ((rx (aco-run-cases-loop root tdir seed start-c end-c edits opt-m tgt wk keep 0)))
+                                             (if (null (car rx))
+                                               rx
+                                               (let ((rm (aco-run-cli-cases-loop root tdir "macro" seed start-c (if (fx> end-c (fx+ start-c 2)) (fx+ start-c 2) end-c) edits opt-m 0)))
+                                                 (if (null (car rm)) rm (cons t (cat (cdr rx) " + " (cdr rm))))))))
+                                          (t
+                                           (aco-run-cli-cases-loop root tdir mode seed start-c end-c edits opt-m 0)))))
+                                 (if (car r-fz)
+                                   (progn
+                                     (print (cat "[PASS] XAO curated: " (cdr r-xao)))
+                                     (print (cat "[PASS] CLI routes: " (cdr r-cli)))
+                                     (print (cat "[PASS] Seeded differential fuzzing (seed=" (str seed) "): " (cdr r-fz)))
+                                     0)
+                                   (progn (print-err (cat "[FAIL] alien_cache_oracle: " (cdr r-fz))) 1))))))
+                          (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+                     rc)))))))))))

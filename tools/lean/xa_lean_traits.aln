@@ -1188,8 +1188,97 @@
          (xal-t9c-rebuild (cdr forms) ilow (cdr ginst) (xal-rev-append (car ginst) acc)))
         (t (xal-t9c-rebuild (cdr forms) ilow ginst (cons (car forms) acc)))))))
 
-;; Drives the whole lowering once a trait construct is present in the program.
-(def- xal-t9c-run ((forms0 any)) -> xal-ResPair
+;; Index member forms `(def <mlow> ...)` of an impl body into a HAMT map keyed by lowercase name for O(1) lookup.
+(def- xal-t9c-index-impl-mems ((ms any) (acc (map str any))) -> (map str any)
+  (if (not (pairp ms))
+    acc
+    (let ((m (car ms)))
+      (xal-t9c-index-impl-mems (cdr ms)
+        (if (and (pairp m) (xal-t15c-def-head-p (car m)) (pairp (cdr m)) (symbolp (cadr m)))
+          (put acc (string-downcase (str (cadr m))) m)
+          acc)))))
+
+;; Index generated parameterized-impl instances into a HAMT set keyed by `(tlow:hty)` for O(1) membership checks.
+(def- xal-t9c-inst-key-set ((insts (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null insts)
+    acc
+    (let ((f (car insts)))
+      (xal-t9c-inst-key-set (cdr insts)
+        (if (and (pairp f) (pairp (cdr f)) (pairp (cadr f)) (pairp (cdr (cadr f))))
+          (let ((hdr (cadr f)))
+            (put acc (cat (string-downcase (str (car hdr))) ":" (string-downcase (format-sexp (nth 1 hdr)))) t))
+          acc)))))
+
+;; Find the parameterized impl pattern matching `(tlow, cty)` in `pimpls`, or nil.
+(def- xal-t9c-find-pimpl-pat ((ps (list any)) (tlow str) (cty any)) -> any
+  (cond
+    ((null ps) nil)
+    ((and (equal (at (car ps) 0) tlow)
+          (car (xal-t9c-match-pat (at (car ps) 2) cty (xal-t9c-pimpl-tvs (at (car ps) 1) (map)) (map))))
+     (list (at (car ps) 2)))
+    (t (xal-t9c-find-pimpl-pat (cdr ps) tlow cty))))
+
+;; Record T9C obligation-origin entries for all methods of one concrete or monomorphized impl form in O(M).
+(def- xal-t9c-ob-impl-methods ((ms (list any)) (tlow str) (ctys str) (hty any) (pat any) (mem-map (map str any)) (acc (map str any))) -> (map str any)
+  (if (null ms)
+    acc
+    (let* ((tm (car ms))
+           (mlow (string-downcase (str (at tm 0))))
+           (nm (string-downcase (str (xal-t9c-impl-name tlow ctys mlow))))
+           (tr-ens (or (xal-t15-has-ens-clause-p (at tm 3))
+                       (and (pairp (at tm 2)) (symbolp (car (at tm 2))) (pairp (cdr (at tm 2))) (pairp (cadr (at tm 2))))))
+           (own (get-or mem-map mlow nil))
+           (own-ens (and (not (null own)) (xal-t15-tail-has-ens-p (cdr (cddr own))))))
+      (xal-t9c-ob-impl-methods (cdr ms) tlow ctys hty pat mem-map
+        (put acc nm (vec "t9c" 'impl tlow mlow (list hty) pat tr-ens own-ens))))))
+
+;; Record T9C obligation-origin entries across all concrete and monomorphized impl forms using O(1) lookups.
+(def- xal-t9c-ob-impls ((forms any) (traits (map str any)) (mts (map str bool)) (inst-set (map str bool)) (pimpls (list any)) (acc (map str any))) -> (map str any)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (if (and (eq (xal-t9c-kind f) 'impl) (not (xal-t9c-param-impl-p f)))
+        (let* ((hdr (cadr f))
+               (tlow (string-downcase (str (car hdr))))
+               (hty (nth 1 hdr))
+               (cty (xal-t9c-ty-of hty (map) mts))
+               (ctys (cond ((symbolp hty) (string-downcase (str hty))) ((null cty) (format-sexp hty)) (t (xal-t9c-ty-key cty))))
+               (trec (get-or traits tlow nil))
+               (ikey (cat tlow ":" (string-downcase (format-sexp hty))))
+               (pat (if (has inst-set ikey) (xal-t9c-find-pimpl-pat pimpls tlow cty) nil))
+               (mem-map (if (null trec) (map) (xal-t9c-index-impl-mems (cddr f) (map))))
+               (acc1 (if (null trec) acc (xal-t9c-ob-impl-methods (at trec 2) tlow ctys hty pat mem-map acc))))
+          (xal-t9c-ob-impls (cdr forms) traits mts inst-set pimpls acc1))
+        (xal-t9c-ob-impls (cdr forms) traits mts inst-set pimpls acc)))))
+
+;; Extract lowercased constrained variable names from a T9C generic constraint list.
+(def- xal-t9c-cvar-names ((cs (list any)) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc)
+    (xal-t9c-cvar-names (cdr cs) (cons (string-downcase (str (car (car cs)))) acc))))
+
+;; Record T9C obligation-origin entries for all combinations of one constrained generic.
+(def- xal-t9c-ob-gen-combos ((g (vec any)) (cvars (list str)) (combos (list any)) (acc (map str any))) -> (map str any)
+  (if (null combos)
+    acc
+    (let* ((combo (car combos))
+           (nm (string-downcase (xal-t9c-inst-name (at g 1) combo "")))
+           (bm (xal-t9c-build-sub (at g 2) combo (map))))
+      (xal-t9c-ob-gen-combos g cvars (cdr combos)
+        (put acc nm (vec "t9c" 'gen (string-downcase (str (at g 1))) cvars bm))))))
+
+;; Record T9C obligation-origin entries across all constrained generics.
+(def- xal-t9c-ob-gens ((gs (list any)) (impls (map str bool)) (cands (list str)) (acc (map str any))) -> (map str any)
+  (if (null gs)
+    acc
+    (let* ((g (car gs))
+           (lr (xal-t9c-cand-lists (at g 2) impls cands nil))
+           (acc1 (if (car lr)
+                   (xal-t9c-ob-gen-combos g (xal-t9c-cvar-names (at g 2) nil) (xal-t9c-prod (cdr lr)) acc)
+                   acc)))
+      (xal-t9c-ob-gens (cdr gs) impls cands acc1))))
+
+;; Drives the whole lowering once a trait construct is present in the program, returning `(cons t (cons forms ob-meta))`.
+(def- xal-t9c-run-ex ((forms0 any)) -> xal-ResPair
   (xal-let-ok ((decls (xal-t9c-decl-names forms0 (map))))
    (xal-let-ok ((tr (xal-t9c-collect-traits forms0 (map) (map) decls)))
     (let ((traits (car tr))
@@ -1230,9 +1319,12 @@
                                       (xal-t9c-macro-or-progn-defines-p forms "functionp"))))
                            (ctx (vec owners traits (at cr 0) (at cr 2)
                                      (xal-t9c-defret-sops (map-keys sops) sops (xal-t9c-defret out mts (map)))
-                                     (map) 'rw mts psigs tsigs (map) can-fold-fn)))
+                                     (map) 'rw mts psigs tsigs (map) can-fold-fn))
+                           (obm (xal-t9c-ob-gens (at cr 3) (at cr 0) cands
+                                  (xal-t9c-ob-impls forms traits mts (xal-t9c-inst-key-set insts (map)) pimpls (map)))))
                       (xal-let-ok ((_c (xal-t9c-check-generics (at cr 3) ctx)))
-                        (xal-t9c-resolve-forms out ctx nil))))))))))))))))))))
+                        (xal-let-ok ((res (xal-t9c-resolve-forms out ctx nil)))
+                          (cons t (cons res obm))))))))))))))))))))))
 
 ;; True when the program declares a module, where thread pre-expansion must not run before flattening.
 (def- xal-t9c-has-module-p ((forms any)) -> bool
@@ -1243,20 +1335,25 @@
 
 ;; Wave-T9C pipeline entry point: guards the reserved `__xat_` namespace, rejects any unflattened module form
 ;; still carrying trait constructs, and monomorphizes traits, impls and constrained generics (module-scoped ones
-;; included, through the flattener) into ordinary concrete defuns.
-(def xal-t9c-desugar ((forms any)) -> xal-ResPair
+;; included, through the flattener) into ordinary concrete defuns, returning `(cons t (cons forms ob-meta))`.
+(def xal-t9c-desugar-ex ((forms any)) -> xal-ResPair
   (let ((hit (xal-t9c-reserved-hit (list forms))))
     (if (not (null hit))
       (cons nil (cat "Trait error: symbol " hit " uses the reserved __xat_ namespace"))
       (xal-let-ok ((_m (xal-t9c-check-modules forms nil)))
         (cond
-          ((not (xal-t9c-any-p forms)) (cons t forms))
+          ((not (xal-t9c-any-p forms)) (cons t (cons forms (map))))
           ;; Pre-expanding `->>` inside a module body would lose the module's binder scope, so a program
           ;; that declares a module keeps the pipeline's own expansion order.
-          ((xal-t9c-has-module-p forms) (xal-t9c-run forms))
+          ((xal-t9c-has-module-p forms) (xal-t9c-run-ex forms))
           (t
            (xal-let-ok ((xforms (xal-expand-thread-forms forms)))
-             (xal-t9c-run xforms))))))))
+             (xal-t9c-run-ex xforms))))))))
+
+;; Wave-T9C pipeline entry point (legacy wrapper returning `(cons t forms)`).
+(def xal-t9c-desugar ((forms any)) -> xal-ResPair
+  (let ((r (xal-t9c-desugar-ex forms)))
+    (if (car r) (cons t (car (cdr r))) r)))
 
 ;;; ============================================================================
 ;;; Section 7: Lean 4 Binary Resolution & Live Kernel Self-Test (--self-test)

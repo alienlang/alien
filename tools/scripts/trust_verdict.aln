@@ -1,0 +1,2799 @@
+;;; Consolidated zero-dependency pure-Alien trust-verdict sidecar library.
+;;; Shared via flat CLI_MODULES concatenation (before xa_cli_verdict.aln) and
+;;; standard `(import trust_verdict :as tv)` in verify_verdict_sidecars.aln.
+;;; Zero `(import ...)` dependencies; every function <= 150 LOC; O(N)/O(N log N).
+
+(module trust_verdict
+  (export
+    ;; Sorting & byte/hex helpers
+    tv-str-lt tv-msort-strings tv-msort-strings-ops tv-msort-with-key
+    tv-bytes-to-hex tv-sha256-bytes tv-sha256-fd tv-sha256-file
+    ;; Descriptor-path rejection, REGONLY single-capture, static ELF64 validator
+    tv-desc-path-p tv-reject-desc-path-p tv-read-reg-once tv-static-elf64-p
+    ;; Embedded validated Lean 4.36.0 profile table
+    tv-embedded-lean-profiles tv-lean-profile-match-p
+    ;; Strictly unique alien-canonical-json/v1 encoder & decoder
+    tv-cjson-encode tv-cjson-encode-ops tv-cjson-decode-file
+    tv-manifest-json-decode-file
+    tv-obj-get tv-obj-has tv-arr-items
+    ;; Resolver-matched wire grammars & fixed TCB id -> role mapping
+    tv-hex64-p tv-hex40-p tv-semver-p tv-thm-name-p tv-ax-ident-p
+    tv-mod-name-p tv-tcb-role-for-id tv-expected-tcb-ids tv-expected-excluded-claims
+    ;; Exact ported Lean & compiler naming/ordering closures
+    tv-lean-ident tv-zenc tv-base-name tv-t9c-ty-key tv-t15-tkey
+    tv-t15-cs-vars tv-air-ty-comp
+    ;; Shared refinement/contract, lexical import resolver & type-arity classifiers (CLI + sidecar auditor parity)
+    tv-builtin-ctor-p tv-param-impl-p tv-build-lex-env tv-resolve-trait
+    tv-collect-type-arities tv-collect-refined-aliases tv-alias-is-refined-p tv-alias-is-refined-tp-p
+    tv-hdr-tparams tv-pimpl-tparams tv-str-in-list-p tv-hdr-has-result-tp-p tv-pimpl-has-result-tp-p
+    tv-inline-refinement-p tv-inline-refinement-in-p tv-ret-has-refinement-p tv-ret-has-refinement-in-p
+    tv-ret-has-refinement-tp-p tv-params-refined-p tv-params-refined-tp-p
+    tv-form-has-contract-p tv-form-has-contract-tp-p tv-forms-has-obligations-p tv-forms-has-defmacro-p
+    ;; Linear bounded-continuation #print axioms transcript parser
+    tv-parse-axiom-transcript tv-allowed-axiom-p
+    ;; Complete sidecar schema & cross-file equation validator
+    tv-validate-sidecars tv-phase-rank)
+
+  ;; ===========================================================================
+  ;; Section 1: String Comparison, Bottom-Up Merge Sort, Hex & Streaming SHA-256
+  ;; ===========================================================================
+
+  ;; Lexicographic unsigned byte comparison `a < b` on ASCII/UTF-8 byte strings.
+  (def tv-str-lt ((a str) (b str)) -> bool
+    (tv-str-lt-loop a b 0 (len a) (len b)))
+
+  ;; Byte-by-byte tail loop comparing strings `a` and `b` from index `i`.
+  (def- tv-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i nb) nil)
+      ((fx>= i na) t)
+      ((fx< (at a i) (at b i)) t)
+      ((fx> (at a i) (at b i)) nil)
+      (t (tv-str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Tail-recursive length helper over proper or dotted lists.
+  (def- tv-list-len-loop ((xs any) (acc i64)) -> i64
+    (if (pairp xs) (tv-list-len-loop (cdr xs) (fx+ acc 1)) acc))
+
+  ;; True when `xs` is a nil-terminated proper list.
+  (def- tv-proper-list-p ((xs any)) -> bool
+    (cond ((null xs) t) ((pairp xs) (tv-proper-list-p (cdr xs))) (t nil)))
+
+  ;; Merge two sorted lists under key comparator `lt-fn`, returning `(cons merged ops)`.
+  (def- tv-merge-lists ((a any) (b any) (lt-fn any) (ops i64) (acc any)) -> (pair any i64)
+    (cond
+      ((null a) (cons (tv-rev-append acc b) ops))
+      ((null b) (cons (tv-rev-append acc a) ops))
+      ((funcall lt-fn (car b) (car a))
+       (tv-merge-lists a (cdr b) lt-fn (fx+ ops 1) (cons (car b) acc)))
+      (t
+       (tv-merge-lists (cdr a) b lt-fn (fx+ ops 1) (cons (car a) acc)))))
+
+  ;; Reverse `rev` onto the front of `tail` in O(|rev|).
+  (def- tv-rev-append ((rev any) (tail any)) -> any
+    (if (null rev) tail (tv-rev-append (cdr rev) (cons (car rev) tail))))
+
+  ;; Wrap each element of `xs` into a singleton sorted run for bottom-up merge sort.
+  (def- tv-wrap-runs ((xs any) (acc any)) -> any
+    (if (null xs) (reverse acc) (tv-wrap-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; One bottom-up pairwise merge pass over sorted runs.
+  (def- tv-merge-pass ((runs any) (lt-fn any) (ops i64) (acc any)) -> (pair any i64)
+    (cond
+      ((null runs) (cons (reverse acc) ops))
+      ((null (cdr runs)) (cons (reverse (cons (car runs) acc)) ops))
+      (t
+       (let ((m (tv-merge-lists (car runs) (cadr runs) lt-fn ops nil)))
+         (tv-merge-pass (cddr runs) lt-fn (cdr m) (cons (car m) acc))))))
+
+  ;; Repeatedly merge adjacent runs until one sorted list remains, returning `(sorted . ops)`.
+  (def- tv-msort-runs ((runs any) (lt-fn any) (ops i64)) -> (pair any i64)
+    (cond
+      ((null runs) (cons nil ops))
+      ((null (cdr runs)) (cons (car runs) ops))
+      (t
+       (let ((p (tv-merge-pass runs lt-fn ops nil)))
+         (tv-msort-runs (car p) lt-fn (cdr p))))))
+
+  ;; O(N log N) bottom-up merge sort using comparator `lt-fn`; returns `(cons sorted ops)`.
+  (def tv-msort-with-key ((xs any) (lt-fn any)) -> (pair any i64)
+    (tv-msort-runs (tv-wrap-runs xs nil) lt-fn 0))
+
+  ;; Sort strings ascending in O(N log N) and return `(sorted . work-ops)`.
+  (def tv-msort-strings-ops ((xs (list str))) -> (pair (list str) i64)
+    (tv-msort-with-key xs tv-str-lt))
+
+  ;; Sort a list of strings strictly ascending in O(N log N).
+  (def tv-msort-strings ((xs (list str))) -> (list str)
+    (car (tv-msort-strings-ops xs)))
+
+  ;; Convert a 4-bit nibble `[0, 15]` to its lowercase ASCII hex character.
+  (def- tv-hex-digit ((v i64)) -> str
+    (sub "0123456789abcdef" v (fx+ v 1)))
+
+  ;; Encode arbitrary raw bytes into a lowercase hex string in O(N).
+  (def tv-bytes-to-hex ((bs str)) -> str
+    (tv-hex-loop bs 0 (len bs) nil))
+
+  ;; Tail-recursive hex nibble accumulator over byte string `bs`.
+  (def- tv-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (at bs i)))
+        (tv-hex-loop bs (fx+ i 1) n
+          (cons (tv-hex-digit (fxand b 15)) (cons (tv-hex-digit (fxshr b 4)) acc))))))
+
+  ;; Standard SHA-256 initial 32-byte state (big-endian H0..H7).
+  (def- tv-sha256-iv () -> str
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! sb 1779033703))
+           ((sb !strbuf) (strbuf-push-u32! sb 3144134277))
+           ((sb !strbuf) (strbuf-push-u32! sb 1013904242))
+           ((sb !strbuf) (strbuf-push-u32! sb 2773480762))
+           ((sb !strbuf) (strbuf-push-u32! sb 1359893119))
+           ((sb !strbuf) (strbuf-push-u32! sb 2600822924))
+           ((sb !strbuf) (strbuf-push-u32! sb 528734635)))
+      (strbuf-to-str (strbuf-push-u32! sb 1541459225))))
+
+  ;; In-memory SHA-256 hex digest using hardware-accelerated `bytes-sha256-slice`.
+  (def tv-sha256-bytes ((bs str)) -> str
+    (tv-bytes-to-hex (bytes-sha256-slice "" bs 0 (len bs))))
+
+  ;; Absorb one chunk into streaming `(vec mid buf total-bytes)` state (O(1) live state).
+  (def- tv-sha-absorb ((st (vec any)) (chunk str)) -> (vec any)
+    (let* ((n (len chunk))
+           (mid (at st 0))
+           (buf (at st 1))
+           (tot (at st 2))
+           (bl (len buf))
+           (ntot (+ tot n)))
+      (cond
+        ((fx= n 0) st)
+        ((fx< (fx+ bl n) 64)
+         (vec mid (cat buf chunk) ntot))
+        ((fx= bl 0)
+         (let* ((full (fxand n -64))
+                (mid1 (bytes-sha256-compress mid (if (fx= full n) chunk (sub chunk 0 full))))
+                (tail (if (fx= full n) "" (sub chunk full n))))
+           (vec mid1 tail ntot)))
+        (t
+         (let* ((need (fx- 64 bl))
+                (mid1 (bytes-sha256-compress mid (cat buf (sub chunk 0 need))))
+                (rem (fx- n need))
+                (full (fxand rem -64))
+                (mid2 (if (fx> full 0)
+                        (bytes-sha256-compress mid1 (sub chunk need (fx+ need full)))
+                        mid1))
+                (toff (fx+ need full))
+                (tail (if (fx< toff n) (sub chunk toff n) "")))
+           (vec mid2 tail ntot))))))
+
+  ;; Stream-hash an open regular file descriptor in 64 KiB `fd-pread` chunks (O(1) memory).
+  (def- tv-sha256-fd-loop ((fd i64) (off i64) (st (vec any))) -> (pair bool str) (!fs-ro !try)
+    (let ((rd (xa-try (lambda () (fd-pread fd 65536 off)))))
+      (cond
+        ((not (and (vecp rd) (eq (at rd 0) 'ok)))
+         (cons nil "fd-pread failed during streaming SHA-256"))
+        (t
+         (let* ((chunk (at rd 1))
+                (n (len chunk)))
+           (if (fx= n 0)
+             (let* ((buf (at st 1))
+                    (pfx (- (at st 2) (len buf)))
+                    (raw (bytes-sha256-from-midstate (at st 0) "" buf pfx 32)))
+               (cons t (tv-bytes-to-hex raw)))
+             (tv-sha256-fd-loop fd (+ off n) (tv-sha-absorb st chunk))))))))
+
+  ;; Stream-hash open file descriptor `fd` from offset 0 in 64 KiB chunks via `fd-pread`.
+  (def tv-sha256-fd ((fd i64)) -> (pair bool str) (!fs-ro !try)
+    (tv-sha256-fd-loop fd 0 (vec (tv-sha256-iv) "" 0)))
+
+  ;; Stream-hash a regular file path safely (rejecting standard descriptor paths + REGONLY open).
+  (def tv-sha256-file ((path str)) -> (pair bool str) (!fs !fs-ro !try)
+    (if (tv-reject-desc-path-p path)
+      (cons nil (cat "refusing descriptor path: " path))
+      (let ((fd (fd-open path 384 0)))
+        (if (fx< fd 0)
+          (cons nil (cat "cannot open regular file: " path " (errno " (str (fx- 0 fd)) ")"))
+          (let ((r (tv-sha256-fd fd)))
+            (fd-close fd)
+            r)))))
+
+  ;; ===========================================================================
+  ;; Section 2: Standard Linux Descriptor-Path Rejection, REGONLY Single-Capture,
+  ;;            and Static PT_INTERP-free ET_EXEC ELF64 Header Validator
+  ;; ===========================================================================
+
+  ;; True when string `s` starts with prefix `pfx`.
+  (def- tv-has-prefix ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; Split path string `s` on `/` into non-empty components.
+  (def- tv-split-slash ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      ((fx= (at s i) 47)
+       (tv-split-slash s (fx+ i 1) n (fx+ i 1)
+         (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+      (t (tv-split-slash s (fx+ i 1) n seg acc))))
+
+  ;; Join normalized path components with leading `/`.
+  (def- tv-join-comps ((cs (list str)) (acc (list str))) -> str
+    (if (null cs)
+      (if (null acc) "/" (bytes-concat (reverse acc)))
+      (tv-join-comps (cdr cs) (cons (car cs) (cons "/" acc)))))
+
+  ;; Check whether a normalized absolute path matches standard Linux descriptor families:
+  ;; /dev/stdin, /dev/stdout, /dev/stderr, /dev/fd/*, /proc/<any>/fd/*, /proc/<any>/task/<any>/fd/*.
+  (def tv-desc-path-p ((p str)) -> bool
+    (if (or (equal p "-") (equal p "/dev/stdin") (equal p "/dev/stdout") (equal p "/dev/stderr"))
+      t
+      (let ((cs (tv-split-slash p 0 (len p) 0 nil)))
+        (cond
+          ((null cs) nil)
+          ((and (equal (car cs) "dev") (pairp (cdr cs)))
+           (let ((c1 (cadr cs)))
+             (or (and (null (cddr cs)) (or (equal c1 "stdin") (equal c1 "stdout") (equal c1 "stderr")))
+                 (and (equal c1 "fd") (pairp (cddr cs))))))
+          ((and (equal (car cs) "proc") (pairp (cdr cs)) (pairp (cddr cs)))
+           (let ((c2 (nth 2 cs))
+                 (r3 (cdr (cddr cs))))
+             (or (and (equal c2 "fd") (pairp r3))
+                 (and (equal c2 "task") (pairp r3) (pairp (cdr r3))
+                      (equal (cadr r3) "fd") (pairp (cddr r3))))))
+          (t nil)))))
+
+  ;; Normalize raw path `p` against `base-abs` lexically (collapsing `.` and `..` without touching filesystem).
+  (def- tv-lex-norm ((base-abs str) (p str)) -> str
+    (let* ((abs0 (if (and (fx> (len p) 0) (fx= (at p 0) 47)) p (cat base-abs "/" p)))
+           (cs (tv-split-slash abs0 0 (len abs0) 0 nil)))
+      (tv-join-comps (tv-lex-collapse cs nil) nil)))
+
+  ;; Collapse `.` and `..` path components lexically against an absolute stack.
+  (def- tv-lex-collapse ((cs (list str)) (stk (list str))) -> (list str)
+    (cond
+      ((null cs) (reverse stk))
+      ((equal (car cs) ".") (tv-lex-collapse (cdr cs) stk))
+      ((equal (car cs) "..") (tv-lex-collapse (cdr cs) (if (null stk) nil (cdr stk))))
+      (t (tv-lex-collapse (cdr cs) (cons (car cs) stk)))))
+
+  ;; Walk path components including the leaf via `sys-readlink` (max depth 40), checking EVERY
+  ;; walked prefix AND EVERY raw symlink target BEFORE following any standard Linux descriptor path.
+  (def- tv-walk-desc-check ((cur-abs str) (rem (list str)) (depth i64)) -> bool (!fs-ro !try)
+    (cond
+      ((fx> depth 40) t)
+      ((tv-desc-path-p cur-abs) t)
+      ((null rem) nil)
+      (t
+       (let ((c (car rem))
+             (rest (cdr rem)))
+         (cond
+           ((equal c ".") (tv-walk-desc-check cur-abs rest depth))
+           ((equal c "..")
+            (let* ((cs (tv-split-slash cur-abs 0 (len cur-abs) 0 nil))
+                   (parent (tv-join-comps (tv-drop-last cs nil) nil)))
+              (tv-walk-desc-check parent rest depth)))
+           (t
+            (let ((next (if (equal cur-abs "/") (cat "/" c) (cat cur-abs "/" c))))
+              (if (tv-desc-path-p next)
+                t
+                (let* ((rl (xa-try (lambda () (sys-readlink next))))
+                       (tgt (if (and (vecp rl) (eq (at rl 0) 'ok)) (at rl 1) nil)))
+                  (cond
+                    ((or (null tgt) (not (stringp tgt)))
+                     (tv-walk-desc-check next rest depth))
+                    ((or (tv-desc-path-p tgt) (tv-desc-path-p (tv-lex-norm cur-abs tgt)))
+                     t)
+                    (t
+                     (let* ((tcs (tv-split-slash tgt 0 (len tgt) 0 nil))
+                            (base (if (and (fx> (len tgt) 0) (fx= (at tgt 0) 47)) "/" cur-abs)))
+                       (tv-walk-desc-check base (tv-append tcs rest) (fx+ depth 1))))))))))))))
+
+  ;; Return all elements of list `xs` except the final element.
+  (def- tv-drop-last ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) (reverse acc))
+      (t (tv-drop-last (cdr xs) (cons (car xs) acc)))))
+
+  ;; Append list `b` to list `a` without stack growth.
+  (def- tv-append ((a any) (b any)) -> any
+    (tv-rev-append (reverse a) b))
+
+  ;; True when `path` (or any intermediate/leaf symlink hop) targets a forbidden standard Linux descriptor path
+  ;; or exceeds max symlink depth 40.
+  (def tv-reject-desc-path-p ((path str)) -> bool (!fs-ro !try)
+    (cond
+      ((or (fx= (len path) 0) (equal path "-")) t)
+      ((tv-desc-path-p path) t)
+      (t
+       (let* ((cwdr (xa-try (lambda () (sys-getcwd))))
+              (cwd (if (and (vecp cwdr) (eq (at cwdr 0) 'ok) (stringp (at cwdr 1))) (at cwdr 1) "/"))
+              (is-abs (fx= (at path 0) 47))
+              (base (if is-abs "/" cwd))
+              (comps (tv-split-slash path 0 (len path) 0 nil)))
+         (if (tv-desc-path-p (tv-lex-norm cwd path))
+           t
+           (tv-walk-desc-check base comps 0))))))
+
+  ;; Read all bytes from an open regular fd via `fd-size` + looping `fd-pread` (capped at `max-bytes`).
+  (def- tv-pread-all-loop ((fd i64) (off i64) (max-bytes i64) (acc (list str))) -> (pair bool str) (!fs-ro !try)
+    (let ((rd (xa-try (lambda () (fd-pread fd 65536 off)))))
+      (cond
+        ((not (and (vecp rd) (eq (at rd 0) 'ok)))
+         (cons nil "fd-pread failed"))
+        (t
+         (let* ((chunk (at rd 1))
+                (n (len chunk)))
+           (cond
+             ((fx= n 0) (cons t (bytes-concat (reverse acc))))
+             ((> (+ off n) max-bytes) (cons nil "regular file exceeds size limit"))
+             (t (tv-pread-all-loop fd (+ off n) max-bytes (cons chunk acc)))))))))
+
+  ;; Single-capture non-blocking regular-file read (rejects standard descriptor paths & FIFOs/pipes/dirs).
+  (def tv-read-reg-once ((path str) (max-bytes i64)) -> (pair bool str) (!fs !fs-ro !try)
+    (if (tv-reject-desc-path-p path)
+      (cons nil (cat "refusing standard descriptor path: " path))
+      (let ((fd (fd-open path 384 0)))
+        (if (fx< fd 0)
+          (cons nil (cat "cannot open regular file " path " (errno " (str (fx- 0 fd)) ")"))
+          (let ((sz (fd-size fd)))
+            (if (or (< sz 0) (> sz max-bytes))
+              (progn (fd-close fd) (cons nil (cat "regular file size invalid or exceeds cap: " path)))
+              (let ((r (tv-pread-all-loop fd 0 max-bytes nil)))
+                (fd-close fd)
+                r)))))))
+
+  ;; Read little-endian unsigned 16/32/64-bit integer from byte string `s` at `off`.
+  (def- tv-u16-le ((s str) (off i64)) -> i64
+    (fxor (at s off) (fxshl (at s (fx+ off 1)) 8)))
+
+  ;; Read unsigned little-endian 32-bit integer at byte offset `off` in `s`.
+  (def- tv-u32-le ((s str) (off i64)) -> i64
+    (fxor (tv-u16-le s off) (fxshl (tv-u16-le s (fx+ off 2)) 16)))
+
+  ;; Scan ELF64 program headers verifying >= 1 PT_LOAD (1) and ZERO PT_INTERP (3) / PT_DYNAMIC (2).
+  (def- tv-scan-elf-phdrs ((ph str) (i i64) (cnt i64) (phent i64) (has-load bool)) -> bool
+    (if (fx>= i cnt)
+      has-load
+      (let* ((off (fx* i phent))
+             (ptype (tv-u32-le ph off)))
+        (cond
+          ((or (fx= ptype 2) (fx= ptype 3)) nil)
+          ((fx= ptype 1) (tv-scan-elf-phdrs ph (fx+ i 1) cnt phent t))
+          (t (tv-scan-elf-phdrs ph (fx+ i 1) cnt phent has-load))))))
+
+  ;; Verify `path` is a static PT_INTERP-free x86-64 ET_EXEC ELF64 executable (catches script/dynamic/foreign-arch wrappers).
+  (def tv-static-elf64-p ((path str)) -> bool (!fs !fs-ro !try)
+    (if (tv-reject-desc-path-p path)
+      nil
+      (let ((fd (fd-open path 384 0)))
+        (if (fx< fd 0)
+          nil
+          (let* ((hr (xa-try (lambda () (fd-pread fd 64 0))))
+                 (ok
+                   (if (not (and (vecp hr) (eq (at hr 0) 'ok) (fx= (len (at hr 1)) 64)))
+                     nil
+                     (let ((h (at hr 1)))
+                       (if (not (and (fx= (at h 0) 127) (fx= (at h 1) 69) (fx= (at h 2) 76) (fx= (at h 3) 70)
+                                     (fx= (at h 4) 2) (fx= (at h 5) 1) (fx= (tv-u16-le h 16) 2)
+                                     (fx= (tv-u16-le h 18) 62)))
+                         nil
+                         (let* ((phoff-lo (tv-u32-le h 32))
+                                (phoff-hi (tv-u32-le h 36))
+                                (phent (tv-u16-le h 54))
+                                (phnum (tv-u16-le h 56)))
+                           (if (not (and (fx= phoff-hi 0) (fx>= phoff-lo 64)
+                                         (fx= phent 56) (fx> phnum 0) (fx<= phnum 64)))
+                             nil
+                             (let* ((psz (fx* phnum phent))
+                                    (pr (xa-try (lambda () (fd-pread fd psz phoff-lo)))))
+                               (and (vecp pr) (eq (at pr 0) 'ok) (fx= (len (at pr 1)) psz)
+                                    (tv-scan-elf-phdrs (at pr 1) 0 phnum phent nil))))))))))
+            (fd-close fd)
+            ok)))))
+
+  ;; ===========================================================================
+  ;; Section 3: Embedded Immutable Validated Lean 4.36.0 Profile Table
+  ;; ===========================================================================
+
+  ;; Each entry: #(target lean_version lean_commit lean_bin_sha256 lean_shared_libs_sha256 lean_init_oleans_sha256).
+  (def tv-embedded-lean-profiles () -> (list (vec str))
+    (list
+      (vec "x86-64-linux"
+           "4.36.0"
+           "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+           "db7f559d05795e7af52e42bc966c90240a39dcb9712161c54c97afa546e20c00"
+           "aafa3d5a841944b77b88482538466a349dd789c8cbcb35742e22d146e669d520"
+           "9b35970639d54d694075d9eb02f5e34213fee928c1704c3942484579cce92bb9")))
+
+  ;; Scan embedded validated Lean 4.36.0 profiles for an exact target/version/commit/digest match.
+  (def- tv-profile-match-loop ((ps (list (vec str))) (tgt str) (lver str) (lcom any) (bsha str) (ssha str) (isha str)) -> bool
+    (if (null ps)
+      nil
+      (let ((p (car ps)))
+        (if (and (equal (at p 0) tgt)
+                 (equal (at p 1) lver)
+                 (stringp lcom) (equal (at p 2) lcom)
+                 (equal (at p 3) bsha)
+                 (equal (at p 4) ssha)
+                 (equal (at p 5) isha))
+          t
+          (tv-profile-match-loop (cdr ps) tgt lver lcom bsha ssha isha)))))
+
+  ;; True iff `(tgt, lver, lcom, bsha, ssha, isha)` matches an embedded validated Lean profile.
+  (def tv-lean-profile-match-p ((tgt str) (lver str) (lcom any) (bsha str) (ssha str) (isha str)) -> bool
+    (tv-profile-match-loop (tv-embedded-lean-profiles) tgt lver lcom bsha ssha isha))
+
+  ;; ===========================================================================
+  ;; Section 4: Strictly Unique Canonical JSON (`alien-canonical-json/v1`)
+  ;; ===========================================================================
+
+  ;; Validate a canonical JSON object key (`allow-dash` permits `-` strictly in external TCB manifests).
+  (def- tv-cjson-key-ok-loop ((s str) (i i64) (n i64) (allow-dash bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (at s i)))
+        (if (or (and (fx>= c 97) (fx<= c 122))
+                (and (fx> i 0)
+                     (or (and (fx>= c 48) (fx<= c 57))
+                         (fx= c 95)
+                         (and allow-dash (fx= c 45)))))
+          (tv-cjson-key-ok-loop s (fx+ i 1) n allow-dash)
+          nil))))
+
+  ;; Check whether `s` is a valid sidecar canonical JSON object key (`^[a-z][a-z0-9_]*$`).
+  (def- tv-cjson-key-ok-p ((s str)) -> bool
+    (and (stringp s) (fx> (len s) 0) (fx<= (len s) 128) (tv-cjson-key-ok-loop s 0 (len s) nil)))
+
+  ;; Check whether `s` is a valid external TCB manifest JSON object key (`^[a-z][a-z0-9_-]*$`).
+  (def- tv-manifest-key-ok-p ((s str)) -> bool
+    (and (stringp s) (fx> (len s) 0) (fx<= (len s) 128) (tv-cjson-key-ok-loop s 0 (len s) t)))
+
+  ;; Encode printable-ASCII string (`0x20..0x7E`), escaping ONLY `"` and `\`.
+  (def- tv-cjson-enc-str-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (pair bool any)
+    (if (fx>= i n)
+      (let ((acc1 (if (fx< seg n) (cons (sub s seg n) acc) acc)))
+        (cons t (cons "\"" acc1)))
+      (let ((c (at s i)))
+        (cond
+          ((or (fx< c 32) (fx> c 126))
+           (cons nil "non-printable-ASCII byte forbidden in alien-canonical-json/v1 string"))
+          ((or (fx= c 34) (fx= c 92))
+           (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                 (esc (if (fx= c 34) "\\\"" "\\\\")))
+             (tv-cjson-enc-str-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1))))
+          (t (tv-cjson-enc-str-loop s (fx+ i 1) n seg acc))))))
+
+  ;; Sort comparator ordering canonical JSON `(key . val)` pairs ascending by key.
+  (def- tv-cjson-enc-pair-lt ((a any) (b any)) -> bool
+    (tv-str-lt (car a) (car b)))
+
+  ;; Serialize canonical JSON array items with zero insignificant whitespace.
+  (def- tv-cjson-enc-arr ((xs any) (first bool) (depth i64) (ops i64) (acc (list str))) -> (pair bool any)
+    (if (null xs)
+      (cons t (cons (cons "]" acc) ops))
+      (let* ((acc1 (if first acc (cons "," acc)))
+             (r (tv-cjson-enc-val (car xs) (fx+ depth 1) ops acc1)))
+        (if (null (car r))
+          r
+          (tv-cjson-enc-arr (cdr xs) nil depth (cdr (cdr r)) (car (cdr r)))))))
+
+  ;; Serialize sorted canonical JSON object entries while rejecting duplicate or invalid keys.
+  (def- tv-cjson-enc-obj-items ((xs any) (prev any) (first bool) (depth i64) (ops i64) (acc (list str))) -> (pair bool any)
+    (if (null xs)
+      (cons t (cons (cons "}" acc) ops))
+      (let* ((kv (car xs))
+             (k (car kv)))
+        (cond
+          ((not (tv-cjson-key-ok-p k))
+           (cons nil (cat "invalid canonical JSON key: " (str k))))
+          ((and (not (null prev)) (not (tv-str-lt prev k)))
+           (cons nil (cat "duplicate or unsorted canonical JSON key: " k)))
+          (t
+           (let* ((acc1 (if first acc (cons "," acc)))
+                  (acc2 (cons ":" (cons "\"" (cons k (cons "\"" acc1)))))
+                  (r (tv-cjson-enc-val (cdr kv) (fx+ depth 1) (fx+ ops 1) acc2)))
+             (if (null (car r))
+               r
+               (tv-cjson-enc-obj-items (cdr xs) k nil depth (cdr (cdr r)) (car (cdr r))))))))))
+
+  ;; Serialize one canonical JSON value (object, array, string, int, bool, null) with depth cap 64.
+  (def- tv-cjson-enc-val ((v any) (depth i64) (ops i64) (acc (list str))) -> (pair bool any)
+    (cond
+      ((fx> depth 64) (cons nil "canonical JSON nesting depth exceeds 64"))
+      ((null v) (cons t (cons (cons "null" acc) (fx+ ops 1))))
+      ((eq v 'true) (cons t (cons (cons "true" acc) (fx+ ops 1))))
+      ((eq v 'false) (cons t (cons (cons "false" acc) (fx+ ops 1))))
+      ((numberp v)
+       (if (or (> v 9007199254740991) (< v -9007199254740991))
+         (cons nil "canonical JSON integer outside safe 53-bit range")
+         (cons t (cons (cons (str v) acc) (fx+ ops 1)))))
+      ((stringp v)
+       (let ((sr (tv-cjson-enc-str-loop v 0 (len v) 0 (cons "\"" acc))))
+         (if (null (car sr)) sr (cons t (cons (cdr sr) (fx+ ops 1))))))
+      ((and (pairp v) (eq (car v) 'arr))
+       (tv-cjson-enc-arr (cdr v) t depth (fx+ ops 1) (cons "[" acc)))
+      ((and (pairp v) (eq (car v) 'obj))
+       (let ((s (tv-msort-with-key (cdr v) tv-cjson-enc-pair-lt)))
+         (tv-cjson-enc-obj-items (car s) nil t depth (+ ops (cdr s) 1) (cons "{" acc))))
+      (t (cons nil "unsupported value in canonical JSON encoder"))))
+
+  ;; Encode canonical JSON with trailing LF (`0x0A`) and return `(cons t (cons bytes ops))`.
+  (def tv-cjson-encode-ops ((v any)) -> (pair bool any)
+    (let ((r (tv-cjson-enc-val v 0 0 nil)))
+      (if (null (car r))
+        r
+        (let ((txt (bytes-concat (reverse (cons "\n" (car (cdr r)))))))
+          (cons t (vec txt (cdr (cdr r))))))))
+
+  ;; Encode `v` as strictly unique `alien-canonical-json/v1` bytes terminated by a single LF.
+  (def tv-cjson-encode ((v any)) -> (pair bool str)
+    (let ((r (tv-cjson-encode-ops v)))
+      (if (car r) (cons t (at (cdr r) 0)) r)))
+
+  ;; Decode unique canonical JSON string starting at `i` (pointing at `"`).
+  ;; Strictly forbids all escapes except `\"` and `\\` (rejecting `\/`, `\uXXXX`, `\n`, etc.).
+  (def- tv-cjson-dec-str ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> (pair bool any)
+    (if (fx>= i n)
+      (cons nil "unterminated canonical JSON string")
+      (let ((c (at s i)))
+        (cond
+          ((fx= c 34)
+           (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+             (cons t (cons (bytes-concat (reverse acc1)) (fx+ i 1)))))
+          ((fx= c 92)
+           (if (fx>= (fx+ i 1) n)
+             (cons nil "dangling escape in canonical JSON string")
+             (let ((e (at s (fx+ i 1))))
+               (if (or (fx= e 34) (fx= e 92))
+                 (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+                   (tv-cjson-dec-str s (fx+ i 2) n (fx+ i 2)
+                     (cons (if (fx= e 34) "\"" "\\") acc1)))
+                 (cons nil "forbidden optional escape sequence in alien-canonical-json/v1")))))
+          ((or (fx< c 32) (fx> c 126))
+           (cons nil "non-printable-ASCII byte in canonical JSON string"))
+          (t (tv-cjson-dec-str s (fx+ i 1) n seg acc))))))
+
+  ;; Parse decimal digits of a canonical JSON integer within safe 53-bit range.
+  (def- tv-cjson-dec-digits ((s str) (i i64) (n i64) (acc i64)) -> (pair bool any)
+    (if (or (fx>= i n) (not (and (fx>= (at s i) 48) (fx<= (at s i) 57))))
+      (cons t (cons acc i))
+      (let ((acc1 (+ (* acc 10) (fx- (at s i) 48))))
+        (if (> acc1 9007199254740991)
+          (cons nil "canonical JSON integer exceeds safe 53-bit range")
+          (tv-cjson-dec-digits s (fx+ i 1) n acc1)))))
+
+  ;; Unique integer grammar: `^(0|-?[1-9][0-9]*)$` (rejects -0, +0, 00, 01, decimals, exponents).
+  (def- tv-cjson-dec-int ((s str) (i i64) (n i64)) -> (pair bool any)
+    (let* ((neg (and (fx< i n) (fx= (at s i) 45)))
+           (j (if neg (fx+ i 1) i)))
+      (cond
+        ((fx>= j n) (cons nil "invalid canonical JSON number"))
+        ((fx= (at s j) 48)
+         (cond
+           (neg (cons nil "forbidden -0 in alien-canonical-json/v1"))
+           ((and (fx< (fx+ j 1) n)
+                 (let ((c1 (at s (fx+ j 1))))
+                   (or (and (fx>= c1 48) (fx<= c1 57)) (fx= c1 46) (fx= c1 101) (fx= c1 69))))
+            (cons nil "non-canonical number spelling in alien-canonical-json/v1"))
+           (t (cons t (cons 0 (fx+ j 1))))))
+        ((and (fx>= (at s j) 49) (fx<= (at s j) 57))
+         (let ((dr (tv-cjson-dec-digits s j n 0)))
+           (if (null (car dr))
+             dr
+             (let ((v (car (cdr dr)))
+                   (end (cdr (cdr dr))))
+               (if (and (fx< end n)
+                        (let ((ce (at s end))) (or (fx= ce 46) (fx= ce 101) (fx= ce 69))))
+                 (cons nil "float/exponent forbidden in alien-canonical-json/v1")
+                 (cons t (cons (if neg (- 0 v) v) end)))))))
+        (t (cons nil "invalid canonical JSON number")))))
+
+  ;; Decode a strict canonical JSON array with zero whitespace.
+  (def- tv-cjson-dec-arr ((s str) (i i64) (n i64) (depth i64) (acc any)) -> (pair bool any)
+    (cond
+      ((fx>= i n) (cons nil "unterminated canonical JSON array"))
+      ((and (null acc) (fx= (at s i) 93))
+       (cons t (cons (cons 'arr nil) (fx+ i 1))))
+      (t
+       (let ((vr (tv-cjson-dec-val s i n (fx+ depth 1))))
+         (if (null (car vr))
+           vr
+           (let ((v (car (cdr vr)))
+                 (j (cdr (cdr vr))))
+             (cond
+               ((fx>= j n) (cons nil "unterminated canonical JSON array"))
+               ((fx= (at s j) 93) (cons t (cons (cons 'arr (reverse (cons v acc))) (fx+ j 1))))
+               ((fx= (at s j) 44) (tv-cjson-dec-arr s (fx+ j 1) n depth (cons v acc)))
+               (t (cons nil "expected ',' or ']' in canonical JSON array")))))))))
+
+  ;; Decode a strict canonical JSON object enforcing ascending unique `[a-z][a-z0-9_]*` keys.
+  (def- tv-cjson-dec-obj ((s str) (i i64) (n i64) (depth i64) (prev any) (acc any)) -> (pair bool any)
+    (cond
+      ((fx>= i n) (cons nil "unterminated canonical JSON object"))
+      ((and (null acc) (fx= (at s i) 125))
+       (cons t (cons (cons 'obj nil) (fx+ i 1))))
+      ((not (fx= (at s i) 34))
+       (cons nil "expected quoted key in canonical JSON object"))
+      (t
+       (let ((kr (tv-cjson-dec-str s (fx+ i 1) n (fx+ i 1) nil)))
+         (if (null (car kr))
+           kr
+           (let ((k (car (cdr kr)))
+                 (j (cdr (cdr kr))))
+             (cond
+               ((not (tv-cjson-key-ok-p k))
+                (cons nil (cat "invalid canonical JSON object key: " k)))
+               ((and (not (null prev)) (not (tv-str-lt prev k)))
+                (cons nil (cat "duplicate or out-of-order canonical JSON key: " k)))
+               ((or (fx>= j n) (not (fx= (at s j) 58)))
+                (cons nil "expected ':' after canonical JSON key"))
+               (t
+                (let ((vr (tv-cjson-dec-val s (fx+ j 1) n (fx+ depth 1))))
+                  (if (null (car vr))
+                    vr
+                    (let* ((v (car (cdr vr)))
+                           (m (cdr (cdr vr)))
+                           (acc1 (cons (cons k v) acc)))
+                      (cond
+                        ((fx>= m n) (cons nil "unterminated canonical JSON object"))
+                        ((fx= (at s m) 125) (cons t (cons (cons 'obj (reverse acc1)) (fx+ m 1))))
+                        ((fx= (at s m) 44) (tv-cjson-dec-obj s (fx+ m 1) n depth k acc1))
+                        (t (cons nil "expected ',' or '}' in canonical JSON object"))))))))))))))
+
+  ;; Decode one strict `alien-canonical-json/v1` value with nesting depth cap 64.
+  (def- tv-cjson-dec-val ((s str) (i i64) (n i64) (depth i64)) -> (pair bool any)
+    (cond
+      ((fx> depth 64) (cons nil "canonical JSON nesting depth exceeds 64"))
+      ((fx>= i n) (cons nil "unexpected end of canonical JSON"))
+      (t
+       (let ((c (at s i)))
+         (cond
+           ((fx= c 123) (tv-cjson-dec-obj s (fx+ i 1) n depth nil nil))
+           ((fx= c 91) (tv-cjson-dec-arr s (fx+ i 1) n depth nil))
+           ((fx= c 34) (tv-cjson-dec-str s (fx+ i 1) n (fx+ i 1) nil))
+           ((or (fx= c 45) (and (fx>= c 48) (fx<= c 57))) (tv-cjson-dec-int s i n))
+           ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "true"))
+            (cons t (cons 'true (fx+ i 4))))
+           ((and (fx<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "false"))
+            (cons t (cons 'false (fx+ i 5))))
+           ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "null"))
+            (cons t (cons nil (fx+ i 4))))
+           (t (cons nil "unexpected token or whitespace in alien-canonical-json/v1")))))))
+
+  ;; Decode an entire `alien-canonical-json/v1` file body (must end with exactly one trailing LF 0x0A).
+  (def tv-cjson-decode-file ((bs str)) -> (pair bool any)
+    (let ((n (len bs)))
+      (cond
+        ((or (fx< n 2) (not (fx= (at bs (fx- n 1)) 10)))
+         (cons nil "alien-canonical-json/v1 file must end with a single trailing LF (0x0A)"))
+        (t
+         (let ((r (tv-cjson-dec-val bs 0 (fx- n 1) 0)))
+           (cond
+             ((null (car r)) r)
+             ((fx= (cdr (cdr r)) (fx- n 1)) (cons t (car (cdr r))))
+             (t (cons nil "trailing bytes after canonical JSON root value"))))))))
+
+  ;; Skip ASCII JSON whitespace (` `, `\t`, `\r`, `\n`) for external `--expect-tcb` manifests.
+  (def- tv-mjson-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (at s i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+      (tv-mjson-skip-ws s (fx+ i 1) n)
+      i))
+
+  ;; Decode a JSON array inside an external `--expect-tcb` manifest.
+  (def- tv-mjson-dec-arr ((s str) (i i64) (n i64) (depth i64) (acc any)) -> (pair bool any)
+    (let ((i0 (tv-mjson-skip-ws s i n)))
+      (cond
+        ((fx>= i0 n) (cons nil "unterminated manifest JSON array"))
+        ((and (null acc) (fx= (at s i0) 93))
+         (cons t (cons (cons 'arr nil) (fx+ i0 1))))
+        (t
+         (let ((vr (tv-mjson-dec-val s i0 n (fx+ depth 1))))
+           (if (null (car vr))
+             vr
+             (let* ((v (car (cdr vr)))
+                    (j (tv-mjson-skip-ws s (cdr (cdr vr)) n)))
+               (cond
+                 ((fx>= j n) (cons nil "unterminated manifest JSON array"))
+                 ((fx= (at s j) 93) (cons t (cons (cons 'arr (reverse (cons v acc))) (fx+ j 1))))
+                 ((fx= (at s j) 44) (tv-mjson-dec-arr s (fx+ j 1) n depth (cons v acc)))
+                 (t (cons nil "expected ',' or ']' in manifest JSON array"))))))))))
+
+  ;; Decode a JSON object inside an external `--expect-tcb` manifest, allowing hyphenated IDs and rejecting duplicate keys.
+  (def- tv-mjson-dec-obj ((s str) (i i64) (n i64) (depth i64) (seen (map str bool)) (acc any)) -> (pair bool any)
+    (let ((i0 (tv-mjson-skip-ws s i n)))
+      (cond
+        ((fx>= i0 n) (cons nil "unterminated manifest JSON object"))
+        ((and (null acc) (fx= (at s i0) 125))
+         (cons t (cons (cons 'obj nil) (fx+ i0 1))))
+        ((not (fx= (at s i0) 34))
+         (cons nil "expected quoted key in manifest JSON object"))
+        (t
+         (let ((kr (tv-cjson-dec-str s (fx+ i0 1) n (fx+ i0 1) nil)))
+           (if (null (car kr))
+             kr
+             (let* ((k (car (cdr kr)))
+                    (j (tv-mjson-skip-ws s (cdr (cdr kr)) n)))
+               (cond
+                 ((not (tv-manifest-key-ok-p k))
+                  (cons nil (cat "invalid manifest JSON object key: " k)))
+                 ((has seen k)
+                  (cons nil (cat "duplicate manifest JSON object key: " k)))
+                 ((or (fx>= j n) (not (fx= (at s j) 58)))
+                  (cons nil "expected ':' after manifest JSON key"))
+                 (t
+                  (let ((vr (tv-mjson-dec-val s (fx+ j 1) n (fx+ depth 1))))
+                    (if (null (car vr))
+                      vr
+                      (let* ((v (car (cdr vr)))
+                             (m (tv-mjson-skip-ws s (cdr (cdr vr)) n))
+                             (acc1 (cons (cons k v) acc)))
+                        (cond
+                          ((fx>= m n) (cons nil "unterminated manifest JSON object"))
+                          ((fx= (at s m) 125) (cons t (cons (cons 'obj (reverse acc1)) (fx+ m 1))))
+                          ((fx= (at s m) 44) (tv-mjson-dec-obj s (fx+ m 1) n depth (put seen k t) acc1))
+                          (t (cons nil "expected ',' or '}' in manifest JSON object")))))))))))))))
+
+  ;; Decode a JSON value inside an external `--expect-tcb` manifest.
+  (def- tv-mjson-dec-val ((s str) (i i64) (n i64) (depth i64)) -> (pair bool any)
+    (let ((i0 (tv-mjson-skip-ws s i n)))
+      (cond
+        ((fx> depth 64) (cons nil "manifest JSON nesting depth exceeds 64"))
+        ((fx>= i0 n) (cons nil "unexpected end of manifest JSON"))
+        (t
+         (let ((c (at s i0)))
+           (cond
+             ((fx= c 123) (tv-mjson-dec-obj s (fx+ i0 1) n depth (map) nil))
+             ((fx= c 91) (tv-mjson-dec-arr s (fx+ i0 1) n depth nil))
+             ((fx= c 34) (tv-cjson-dec-str s (fx+ i0 1) n (fx+ i0 1) nil))
+             ((or (fx= c 45) (and (fx>= c 48) (fx<= c 57))) (tv-cjson-dec-int s i0 n))
+             ((and (fx<= (fx+ i0 4) n) (equal (sub s i0 (fx+ i0 4)) "true"))
+              (cons t (cons 'true (fx+ i0 4))))
+             ((and (fx<= (fx+ i0 5) n) (equal (sub s i0 (fx+ i0 5)) "false"))
+              (cons t (cons 'false (fx+ i0 5))))
+             ((and (fx<= (fx+ i0 4) n) (equal (sub s i0 (fx+ i0 4)) "null"))
+              (cons t (cons nil (fx+ i0 4))))
+             (t (cons nil "unexpected token in manifest JSON"))))))))
+
+  ;; Decode an external `--expect-tcb` manifest JSON file (supports flat hyphenated IDs and canonical `tcb[]`, rejects duplicate keys).
+  (def tv-manifest-json-decode-file ((bs str)) -> (pair bool any)
+    (let* ((n (len bs))
+           (r (tv-mjson-dec-val bs 0 n 0)))
+      (cond
+        ((null (car r)) r)
+        ((fx= (tv-mjson-skip-ws bs (cdr (cdr r)) n) n) (cons t (car (cdr r))))
+        (t (cons nil "trailing bytes after manifest JSON root value")))))
+
+  ;; Object & array accessors on decoded canonical JSON values.
+  (def- tv-assoc-find ((kvs any) (k str)) -> any
+    (cond
+      ((null kvs) nil)
+      ((equal (car (car kvs)) k) (car kvs))
+      (t (tv-assoc-find (cdr kvs) k))))
+
+  ;; True when decoded canonical JSON object `obj` contains key `k`.
+  (def tv-obj-has ((obj any) (k str)) -> bool
+    (and (pairp obj) (eq (car obj) 'obj) (not (null (tv-assoc-find (cdr obj) k)))))
+
+  ;; Look up key `k` in decoded canonical JSON object `obj`, or nil if absent.
+  (def tv-obj-get ((obj any) (k str)) -> any
+    (if (and (pairp obj) (eq (car obj) 'obj))
+      (let ((p (tv-assoc-find (cdr obj) k)))
+        (if (null p) nil (cdr p)))
+      nil))
+
+  ;; Unwrap decoded canonical JSON array `('arr . items)` into `(cons t items)` or `(cons nil nil)`.
+  (def tv-arr-items ((v any)) -> (pair bool any)
+    (if (and (pairp v) (eq (car v) 'arr)) (cons t (cdr v)) (cons nil nil)))
+
+  ;; ===========================================================================
+  ;; Section 5: Resolver-Matched Wire Grammars & Fixed TCB id -> role Table
+  ;; ===========================================================================
+
+  ;; Check that all bytes in `[i, n)` of `s` are lowercase ASCII hex `[0-9a-f]`.
+  (def- tv-lower-hex-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (at s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+          (tv-lower-hex-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True when `s` is a 64-character lowercase SHA-256 hex digest.
+  (def tv-hex64-p ((s any)) -> bool
+    (and (stringp s) (fx= (len s) 64) (tv-lower-hex-loop s 0 64)))
+
+  ;; True when `s` is a 40-character lowercase git commit hex digest.
+  (def tv-hex40-p ((s any)) -> bool
+    (and (stringp s) (fx= (len s) 40) (tv-lower-hex-loop s 0 40)))
+
+  ;; True when byte `c` is an ASCII decimal digit `[0-9]`.
+  (def- tv-digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; True when byte `c` is an ASCII letter `[A-Za-z]`.
+  (def- tv-alpha-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; Advance index `i` past consecutive ASCII decimal digits in `s`.
+  (def- tv-scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (tv-digit-p (at s i))) (tv-scan-digits s (fx+ i 1) n) i))
+
+  ;; Validate optional prerelease suffix characters `[A-Za-z0-9._-]` of a semver string.
+  (def- tv-semver-suf-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (at s i)))
+        (if (or (tv-alpha-p c) (tv-digit-p c) (fx= c 46) (fx= c 95) (fx= c 45))
+          (tv-semver-suf-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; `^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$`
+  (def tv-semver-p ((s any)) -> bool
+    (if (not (and (stringp s) (fx>= (len s) 5) (fx<= (len s) 64)))
+      nil
+      (let* ((n (len s))
+             (i1 (tv-scan-digits s 0 n)))
+        (if (or (fx= i1 0) (fx>= i1 n) (not (fx= (at s i1) 46)))
+          nil
+          (let ((i2 (tv-scan-digits s (fx+ i1 1) n)))
+            (if (or (fx= i2 (fx+ i1 1)) (fx>= i2 n) (not (fx= (at s i2) 46)))
+              nil
+              (let ((i3 (tv-scan-digits s (fx+ i2 1) n)))
+                (cond
+                  ((fx= i3 (fx+ i2 1)) nil)
+                  ((fx= i3 n) t)
+                  ((and (fx= (at s i3) 45) (fx< (fx+ i3 1) n))
+                   (tv-semver-suf-loop s (fx+ i3 1) n))
+                  (t nil)))))))))
+
+  ;; True when byte `c` is a valid leading identifier character `[A-Za-z_]`.
+  (def- tv-ident-lead-p ((c i64)) -> bool (or (tv-alpha-p c) (fx= c 95)))
+  ;; Validate remaining characters `[A-Za-z0-9_']` of a Lean theorem segment.
+  (def- tv-thm-part-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((c (at s i)))
+        (if (or (tv-alpha-p c) (tv-digit-p c) (fx= c 95) (fx= c 39))
+          (tv-thm-part-loop s (fx+ i 1) end)
+          nil))))
+
+  ;; Find first occurrence of byte `b` in `s` starting at `i`, or -1.
+  (def- tv-find-byte ((s str) (i i64) (n i64) (b i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (at s i) b) i) (t (tv-find-byte s (fx+ i 1) n b))))
+
+  ;; `^[A-Za-z_][A-Za-z0-9_']*\.[A-Za-z_][A-Za-z0-9_']*$` (1..256 B)
+  (def tv-thm-name-p ((s any)) -> bool
+    (if (not (and (stringp s) (fx>= (len s) 3) (fx<= (len s) 256)))
+      nil
+      (let* ((n (len s))
+             (dot (tv-find-byte s 0 n 46)))
+        (and (fx> dot 0) (fx< (fx+ dot 1) n)
+             (tv-ident-lead-p (at s 0)) (tv-thm-part-loop s 1 dot)
+             (tv-ident-lead-p (at s (fx+ dot 1))) (tv-thm-part-loop s (fx+ dot 2) n)))))
+
+  ;; Validate characters `[A-Za-z0-9_.]` of a Lean axiom identifier.
+  (def- tv-ax-ident-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (at s i)))
+        (if (or (tv-alpha-p c) (tv-digit-p c) (fx= c 95) (fx= c 46))
+          (tv-ax-ident-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; `^[A-Za-z_][A-Za-z0-9_.]*$` (1..128 B)
+  (def tv-ax-ident-p ((s any)) -> bool
+    (and (stringp s) (fx>= (len s) 1) (fx<= (len s) 128)
+         (tv-ident-lead-p (at s 0)) (tv-ax-ident-loop s 1 (len s))))
+
+  ;; Validate characters `[A-Za-z0-9_-]` inside one dotted module-name segment.
+  (def- tv-mod-seg-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((c (at s i)))
+        (if (or (tv-alpha-p c) (tv-digit-p c) (fx= c 95) (fx= c 45))
+          (tv-mod-seg-loop s (fx+ i 1) end)
+          nil))))
+
+  ;; Validate 1..8 dot-separated resolver-matched module-name segments.
+  (def- tv-mod-segs-loop ((s str) (i i64) (n i64) (segs i64)) -> bool
+    (if (fx>= segs 8)
+      nil
+      (let* ((dot (tv-find-byte s i n 46))
+             (end (if (fx< dot 0) n dot)))
+        (cond
+          ((fx<= end i) nil)
+          ((not (and (tv-ident-lead-p (at s i)) (tv-mod-seg-loop s (fx+ i 1) end))) nil)
+          ((fx< dot 0) t)
+          ((fx= (fx+ dot 1) n) nil)
+          (t (tv-mod-segs-loop s (fx+ dot 1) n (fx+ segs 1)))))))
+
+  ;; Exact compiler/resolver module grammar: 1..64 B, 1..8 segments, `^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$`.
+  (def tv-mod-name-p ((s any)) -> bool
+    (and (stringp s) (fx>= (len s) 1) (fx<= (len s) 64) (tv-mod-segs-loop s 0 (len s) 0)))
+
+  ;; Fixed 10-entry `tcb[].id -> tcb[].role` mapping (returns nil on unknown id).
+  (def tv-tcb-role-for-id ((id str)) -> any
+    (cond
+      ((equal id "alien-cli") "cli_driver")
+      ((equal id "alien-compiler") "compiler")
+      ((equal id "alien-lean") "lean_extractor")
+      ((equal id "lean-bin") "lean_kernel_bin")
+      ((equal id "lean-shared-libs") "lean_kernel_libs")
+      ((equal id "lean-init-oleans") "lean_init_prelude")
+      ((equal id "alien-opt") "optimizer")
+      ((equal id "alien-opt-rules-lean") "opt_rules_source")
+      ((equal id "alien-opt-rules-olean") "opt_rules_olean")
+      ((equal id "alien-verify") "native_verifier")
+      (t nil)))
+
+  ;; Exact sorted list of required TCB IDs for `(mode, opt-certified)`.
+  (def tv-expected-tcb-ids ((mode str) (opt-cert bool)) -> (list str)
+    (cond
+      ((and (equal mode "verify") (not opt-cert))
+       (list "alien-cli" "alien-compiler" "alien-lean" "lean-bin" "lean-init-oleans" "lean-shared-libs"))
+      ((and (equal mode "verify") opt-cert)
+       (list "alien-cli" "alien-compiler" "alien-lean" "alien-opt"
+             "alien-opt-rules-lean" "alien-opt-rules-olean"
+             "lean-bin" "lean-init-oleans" "lean-shared-libs"))
+      ((and (equal mode "verify-native") (not opt-cert))
+       (list "alien-cli" "alien-compiler" "alien-verify"))
+      ((and (equal mode "verify-native") opt-cert)
+       (list "alien-cli" "alien-compiler" "alien-opt" "alien-verify"))
+      (t nil)))
+
+  ;; ===========================================================================
+  ;; Section 6: Exact Ported Lean & Compiler Naming / Ordering Closures
+  ;; ===========================================================================
+
+  ;; True when identifier `s` is a Lean 4 keyword requiring `_` suffix escaping.
+  (def- tv-lean-kw-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (or (fx< n 2) (fx> n 13))
+        nil
+        (case (at s 0)
+          (97 (or (equal s "abbrev") (equal s "axiom") (equal s "at") (equal s "as") (equal s "admit")))
+          (98 (equal s "by"))
+          (99 (or (equal s "class") (equal s "calc") (equal s "casesOn")))
+          (100 (or (equal s "def") (equal s "do") (equal s "deriving")))
+          (101 (or (equal s "end") (equal s "else") (equal s "example") (equal s "extends") (equal s "exists") (equal s "export")))
+          (102 (or (equal s "fun") (equal s "for") (equal s "from") (equal s "fuel") (equal s "false") (equal s "forall")))
+          (104 (or (equal s "have") (equal s "hiding")))
+          (105 (or (equal s "if") (equal s "in") (equal s "import") (equal s "inductive") (equal s "instance") (equal s "is")))
+          (108 (or (equal s "let") (equal s "lemma")))
+          (109 (or (equal s "match") (equal s "mutual") (equal s "macro")))
+          (110 (or (equal s "namespace") (equal s "noncomputable") (equal s "noConfusion")))
+          (111 (or (equal s "open") (equal s "opaque") (equal s "of")))
+          (112 (or (equal s "partial") (equal s "private") (equal s "protected") (equal s "prop")))
+          (114 (or (equal s "return") (equal s "rec") (equal s "renaming")))
+          (115 (or (equal s "structure") (equal s "section") (equal s "show") (equal s "syntax") (equal s "set_option") (equal s "sorry") (equal s "sorryAx")))
+          (116 (or (equal s "then") (equal s "theorem") (equal s "try") (equal s "true") (equal s "type") (equal s "to")))
+          (117 (or (equal s "universe") (equal s "using")))
+          (118 (equal s "variable"))
+          (119 (or (equal s "with") (equal s "where")))
+          (else nil)))))
+
+  ;; True when byte `c` is ASCII alphanumeric `[A-Za-z0-9]`.
+  (def- tv-is-ident-byte ((c i64)) -> bool
+    (or (tv-alpha-p c) (tv-digit-p c) (fx= c 95)))
+
+  ;; Exact port of `xal-san-char` mapping Alien punctuation to Lean identifier escapes.
+  (def- tv-san-char ((c i64)) -> str
+    (cond
+      ((or (fx= c 45) (fx= c 46) (fx= c 47)) "_")
+      ((fx= c 63) "_p")
+      ((fx= c 33) "_bang")
+      ((fx= c 43) "_plus")
+      ((fx= c 42) "_star")
+      ((fx= c 61) "_eq")
+      ((fx= c 60) "_lt")
+      ((fx= c 62) "_gt")
+      (t (cat "_c" (str c) "_"))))
+
+  ;; Linear-time character sanitizer loop used by `tv-lean-ident`.
+  (def- tv-san-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (if (and (null acc) (fx= seg 0)) s
+        (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc))))
+      (let ((c (at s i)))
+        (if (tv-is-ident-byte c)
+          (tv-san-loop s (fx+ i 1) n seg acc)
+          (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+            (tv-san-loop s (fx+ i 1) n (fx+ i 1) (cons (tv-san-char c) acc1)))))))
+
+  ;; Exact port of `xal-lean-ident` (`tools/lean/xa_lean_prelude.aln:1241-1262`).
+  (def tv-lean-ident ((sym-or-str any)) -> str
+    (let* ((raw (if (symbolp sym-or-str) (str sym-or-str) sym-or-str))
+           (san (tv-san-loop raw 0 (len raw) 0 nil))
+           (san1 (if (fx= (len san) 0) "v_empty" san))
+           (c0 (at san1 0))
+           (san2 (if (tv-digit-p c0) (cat "v_" san1) san1))
+           (san3 (if (fx= (at san2 0) 95)
+                   (if (or (tv-has-prefix san2 "__xal_") (tv-has-prefix san2 "_xa_result")
+                           (tv-has-prefix san2 "_h_req") (equal san2 "_h") (equal san2 "_"))
+                     (cat "u" san2)
+                     san2)
+                   san2)))
+      (if (tv-lean-kw-p san3) (cat san3 "_v") san3)))
+
+  ;; Exact port of `xal-t9c-zenc` / `xal-t15c-zenc` / `xa-tr-zenc`.
+  (def- tv-zenc-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (if (and (null acc) (fx= seg 0)) s
+        (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc))))
+      (let ((c (at s i)))
+        (if (and (not (fx= c 122))
+                 (or (and (fx>= c 97) (fx<= c 122)) (tv-digit-p c)))
+          (tv-zenc-loop s (fx+ i 1) n seg acc)
+          (let* ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+                 (esc (if (fx= c 122) "zz"
+                        (cat "z" (tv-hex-digit (fxshr c 4)) (tv-hex-digit (fxand c 15))))))
+            (tv-zenc-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1)))))))
+
+  ;; Exact port of `xal-t9c-zenc`/`xal-t15c-zenc` (`[a-y0-9]` kept, `z->zz`, else `z<hh>`).
+  (def tv-zenc ((s str)) -> str
+    (tv-zenc-loop (string-downcase s) 0 (len s) 0 nil))
+
+  ;; Unqualified base name after final `/` (`xa-tr-base-name`).
+  (def- tv-last-slash ((s str) (i i64) (n i64) (last i64)) -> i64
+    (if (fx>= i n) last
+      (tv-last-slash s (fx+ i 1) n (if (fx= (at s i) 47) i last))))
+
+  ;; Extract the unqualified leaf segment after the final `/` in `s`.
+  (def tv-base-name ((s str)) -> str
+    (let ((sl (tv-last-slash s 0 (len s) -1)))
+      (if (fx< sl 0) s (sub s (fx+ sl 1) (len s)))))
+
+  ;; Emit T9C type-key chunks for list elements `xs` separated by `" "` into `acc` in O(|tree|).
+  (def- tv-t9c-ty-key-list-emit ((xs any) (first bool) (acc (list str))) -> (list str)
+    (if (not (pairp xs))
+      acc
+      (let ((a1 (if first acc (cons " " acc))))
+        (tv-t9c-ty-key-list-emit (cdr xs) nil (tv-t9c-ty-key-emit (car xs) a1)))))
+
+  ;; Emit T9C type-key chunks for `ty` into `acc` in one O(|tree|) pass without per-level string copying.
+  (def- tv-t9c-ty-key-emit ((ty any) (acc (list str))) -> (list str)
+    (cond
+      ((stringp ty) (cons (string-downcase ty) acc))
+      ((and (symbolp ty) (not (null ty))) (cons (string-downcase (str ty)) acc))
+      ((and (pairp ty) (tv-proper-list-p ty))
+       (cons ")" (tv-t9c-ty-key-list-emit ty t (cons "(" acc))))
+      (t acc)))
+
+  ;; Exact O(|tree|) single-concatenation port of `xal-t9c-ty-key` (`tools/lean/xa_lean_traits.aln:296-306`).
+  (def tv-t9c-ty-key ((ty any)) -> str
+    (bytes-concat (reverse (tv-t9c-ty-key-emit ty nil))))
+
+  ;; Exact port of `xal-t15-tkey` (`tools/lean/xa_lean_t15.aln:441`) for T15 ASTs.
+  (def tv-t15-tkey ((ty any)) -> str
+    (string-downcase (format-sexp ty)))
+
+  ;; Build a HAMT string membership set from `xs` in O(|xs|).
+  (def- tv-str-list-to-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (tv-str-list-to-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Collect constrained type variables referenced inside type AST `ty` in traversal order via O(1) HAMT sets.
+  ;; Returns `(cons acc seen)` where `acc` preserves first-seen order (reversed, matching `xal-t15-vars-in`).
+  (def- tv-t15-vars-in-st ((ty any) (vset (map str bool)) (acc (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
+    (cond
+      ((and (symbolp ty) (not (null ty)))
+       (let ((s (string-downcase (str ty))))
+         (if (and (has vset s) (not (has seen s)))
+           (cons (cons s acc) (put seen s t))
+           (cons acc seen))))
+      ((pairp ty)
+       (let ((st1 (tv-t15-vars-in-st (car ty) vset acc seen)))
+         (tv-t15-vars-in-st (cdr ty) vset (car st1) (cdr st1))))
+      (t (cons acc seen))))
+
+  ;; Loop helper for `tv-t15-cs-vars` threading O(1) HAMT `vset` and `seen`.
+  (def- tv-t15-cs-vars-loop ((cs any) (vset (map str bool)) (acc (list str)) (seen (map str bool))) -> (list str)
+    (if (not (pairp cs))
+      acc
+      (let ((st1 (tv-t15-vars-in-st (cdr (car cs)) vset acc seen)))
+        (tv-t15-cs-vars-loop (cdr cs) vset (car st1) (cdr st1)))))
+
+  ;; Exact O(|cs| + |vars|) port of `xal-t15-cs-vars` computing Lean's T15 constraint-traversal variable order.
+  (def tv-t15-cs-vars ((cs any) (vars (list str)) (acc (list str))) -> (list str)
+    (tv-t15-cs-vars-loop cs (tv-str-list-to-set vars (map)) acc (tv-str-list-to-set acc (map))))
+
+  ;; Full dependency-closure port of `xa-tr-ty-comp` (`src/xa_comp_traits.aln:76-88,216-262,286-325`
+  ;; + `xa-rec-sort-raw` `src/xa_comp_rec.aln:550-574` + `xa-tr-struct-ref-p`).
+  (def- tv-sym-is-p ((x any) (name str)) -> bool
+    (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) name)))
+
+  ;; True when `ty` is a structural `(rec ...)` type AST.
+  (def- tv-rec-type-p ((ty any)) -> bool
+    (and (pairp ty) (or (tv-sym-is-p (car ty) "record") (tv-sym-is-p (car ty) "!record"))))
+
+  ;; True when `ty` is a `(struct Name)` reference AST.
+  (def- tv-struct-ref-p ((ty any)) -> bool
+    (and (pairp ty) (tv-sym-is-p (car ty) "struct")
+         (pairp (cdr ty)) (null (cddr ty)) (symbolp (cadr ty)) (not (null (cadr ty)))))
+
+  ;; Extract canonical lowercase base type name for scalar/named trait parameter types.
+  (def- tv-tr-tyname ((ty any)) -> any
+    (cond
+      ((null ty) nil)
+      ((symbolp ty) (string-downcase (str ty)))
+      ((tv-struct-ref-p ty) (string-downcase (str (cadr ty))))
+      (t nil)))
+
+  ;; Unwrap `(struct Name)` nodes recursively inside a type AST.
+  (def- tv-tr-unstruct ((ty any)) -> any
+    (cond
+      ((not (pairp ty)) ty)
+      ((tv-struct-ref-p ty) (cadr ty))
+      (t (tv-tr-unstruct-list ty nil))))
+
+  ;; Map `tv-tr-unstruct` over a list of type AST nodes.
+  (def- tv-tr-unstruct-list ((xs any) (acc any)) -> any
+    (cond
+      ((null xs) (reverse acc))
+      ((not (pairp xs)) (tv-rev-append acc xs))
+      (t (tv-tr-unstruct-list (cdr xs) (cons (tv-tr-unstruct (car xs)) acc)))))
+
+  ;; Canonical field-sorted spelling of raw record types inside a type AST (`xa-rec-sort-raw`).
+  (def- tv-rec-field-lt ((a any) (b any)) -> bool
+    (tv-str-lt (string-downcase (str (car a))) (string-downcase (str (car b)))))
+
+  ;; Split a `(rec ...)` body into fixed fields and optional open row tail.
+  (def- tv-rec-split-body ((fs any) (facc any) (open-tail any)) -> (pair any any)
+    (cond
+      ((not (pairp fs)) (cons (reverse facc) open-tail))
+      ((tv-sym-is-p (car fs) "&open") (cons (reverse facc) fs))
+      (t (tv-rec-split-body (cdr fs) (cons (car fs) facc) open-tail))))
+
+  ;; Recursively canonicalize field types in a sorted record field list.
+  (def- tv-rec-sort-fields ((fs any) (acc any)) -> any
+    (if (null fs)
+      (reverse acc)
+      (let ((f (car fs)))
+        (cond
+          ((and (pairp f) (fx= (tv-list-len-loop f 0) 2))
+           (tv-rec-sort-fields (cdr fs) (cons (list (car f) (tv-rec-sort-raw (cadr f))) acc)))
+          ((and (pairp f) (fx= (tv-list-len-loop f 0) 3))
+           (tv-rec-sort-fields (cdr fs) (cons (list (car f) (cadr f) (tv-rec-sort-raw (nth 2 f))) acc)))
+          (t (tv-rec-sort-fields (cdr fs) (cons f acc)))))))
+
+  ;; Canonicalize record field order recursively inside type AST `ty`.
+  (def- tv-rec-sort-raw ((ty any)) -> any
+    (cond
+      ((tv-rec-type-p ty)
+       (let* ((sp (tv-rec-split-body (cdr ty) nil nil))
+              (sfs (car (tv-msort-with-key (car sp) tv-rec-field-lt)))
+              (rfs (tv-rec-sort-fields sfs nil)))
+         (cons (car ty) (tv-append rfs (cdr sp)))))
+      ((and (pairp ty) (tv-proper-list-p ty) (not (tv-sym-is-p (car ty) "quote")))
+       (tv-rec-sort-list ty nil))
+      (t ty)))
+
+  ;; Map `tv-rec-sort-raw` over a type argument list.
+  (def- tv-rec-sort-list ((xs any) (acc any)) -> any
+    (if (null xs) (reverse acc) (tv-rec-sort-list (cdr xs) (cons (tv-rec-sort-raw (car xs)) acc))))
+
+  ;; Emit one compound type argument component for `tv-air-ty-comp` into `acc` in O(|tree|).
+  (def- tv-air-ty-arg-emit ((x any) (acc (list str))) -> (list str)
+    (let ((r (tv-air-ty-comp-emit x acc)))
+      (cond
+        ((pairp r) (cdr r))
+        ((null x) (cons (tv-zenc "()") acc))
+        (t (cons (tv-zenc (format-sexp x)) acc)))))
+
+  ;; Emit `_`-separated compound AIR type-argument chunks into `acc` in O(|tree|); returns `(cons t acc)` or `nil`.
+  (def- tv-air-ty-args-emit ((xs any) (acc (list str))) -> any
+    (cond
+      ((null xs) (cons t acc))
+      ((not (pairp xs)) nil)
+      (t (tv-air-ty-args-emit (cdr xs) (tv-air-ty-arg-emit (car xs) (cons "_" acc))))))
+
+  ;; Emit compiler AIR component chunks for normalized type AST `ty` into `acc` in one O(|tree|) pass.
+  (def- tv-air-ty-comp-emit ((ty any) (acc (list str))) -> any
+    (let ((nm (tv-tr-tyname ty)))
+      (cond
+        ((not (null nm)) (cons t (cons (tv-zenc nm) acc)))
+        ((and (tv-rec-type-p ty) (null (cdr ty))) (cons t (cons (tv-zenc (string-downcase (str (car ty)))) acc)))
+        ((and (pairp ty) (tv-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))) (pairp (cdr ty)))
+         (tv-air-ty-args-emit (cdr ty) (cons (tv-zenc (str (car ty))) acc)))
+        (t nil))))
+
+  ;; Exact O(|tree|) single-concatenation port of `xa-tr-ty-comp` (`src/xa_comp_traits.aln:286-325`).
+  (def tv-air-ty-comp ((ty any)) -> any
+    (let ((r (tv-air-ty-comp-emit (tv-tr-unstruct (tv-rec-sort-raw ty)) nil)))
+      (if (pairp r) (bytes-concat (reverse (cdr r))) nil)))
+
+  ;; ===========================================================================
+  ;; Section 7: Linear O(B) Bounded-Continuation `#print axioms` Parser
+  ;; ===========================================================================
+
+  ;; True iff `ax` is one of the three trusted Lean 4 kernel axioms (`propext`, `Classical.choice`, `Quot.sound`).
+  (def tv-allowed-axiom-p ((ax str)) -> bool
+    (or (equal ax "propext") (equal ax "Classical.choice") (equal ax "Quot.sound")))
+
+  ;; True when byte `c` is ASCII whitespace.
+  (def- tv-ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Strip leading and trailing ASCII whitespace from `s`.
+  (def- tv-trim ((s str)) -> str
+    (let* ((n (len s))
+           (lo (tv-trim-lo s 0 n))
+           (hi (tv-trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Scan forward past leading ASCII whitespace in `s`.
+  (def- tv-trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (tv-ws-p (at s i))) (tv-trim-lo s (fx+ i 1) n) i))
+
+  ;; Scan backward past trailing ASCII whitespace in `s`.
+  (def- tv-trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (tv-ws-p (at s (fx- hi 1)))) (tv-trim-hi s lo (fx- hi 1)) hi))
+
+  ;; Zero-allocation substring search delegating directly to builtin `string-find`.
+  (def- tv-str-find-from ((s str) (pat str) (start i64)) -> i64
+    (if (fx= (len pat) 0) -1 (string-find s pat start)))
+
+  ;; Find next LF byte (`0x0A`) in `s` at or after `i`, or `n`.
+  (def- tv-find-nl ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (at s i) 10) i) (t (tv-find-nl s (fx+ i 1) n))))
+
+  ;; True if any byte in `s[i..n)` is ASCII whitespace.
+  (def- tv-has-ws-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((tv-ws-p (at s i)) t) (t (tv-has-ws-p s (fx+ i 1) n))))
+
+  ;; True if `line` is a non-empty indented continuation line of a wrapped axiom report.
+  (def- tv-cont-line-p ((line str)) -> bool
+    (and (fx> (len line) 0)
+         (or (fx= (at line 0) 32) (fx= (at line 0) 9))
+         (fx> (len (tv-trim line)) 0)))
+
+  ;; Collect bounded continuation lines (<= 16 lines, <= 4096 bytes) from `[` through `]`.
+  (def- tv-collect-ax-body ((txt str) (seg str) (pos i64) (n i64) (rem i64) (bytes i64) (tname str) (ops i64) (acc (list str))) -> (pair bool any)
+    (let ((lb (tv-str-find-from seg "[" 0))
+          (rb (tv-str-find-from seg "]" 0))
+          (bytes1 (fx+ bytes (len seg))))
+      (cond
+        ((fx> bytes1 4096) (cons nil (cat "axiom report exceeds 4096-byte cap in " tname)))
+        ((fx>= lb 0) (cons nil (cat "malformed Lean axiom report: nested '[' in " tname)))
+        ((fx>= rb 0)
+         (if (not (fx= (fx+ rb 1) (len seg)))
+           (cons nil (cat "malformed Lean axiom report: trailing text after ']' in " tname))
+           (cons t (vec (bytes-concat (reverse (cons (sub seg 0 rb) acc))) pos (fx+ ops 1)))))
+        ((fx<= rem 0) (cons nil (cat "malformed Lean axiom report: >16 continuation lines in " tname)))
+        ((fx>= pos n) (cons nil (cat "malformed Lean axiom report: unclosed '[' in " tname)))
+        (t
+         (let* ((nl2 (tv-find-nl txt pos n))
+                (raw-cln (sub txt pos nl2))
+                (cln (if (and (fx> (len raw-cln) 0) (fx= (at raw-cln (fx- (len raw-cln) 1)) 13))
+                       (sub raw-cln 0 (fx- (len raw-cln) 1))
+                       raw-cln))
+                (nxt2 (if (fx< nl2 n) (fx+ nl2 1) n)))
+           (if (not (tv-cont-line-p cln))
+             (cons nil (cat "malformed Lean axiom report: unclosed '[' in " tname))
+             (tv-collect-ax-body txt cln nxt2 n (fx- rem 1) bytes1 tname (fx+ ops 1)
+               (cons "\n" (cons seg acc)))))))))
+
+  ;; Parse comma-separated allowlisted axioms into a sorted deduplicated list.
+  (def- tv-split-axioms ((s str) (i i64) (n i64) (tname str) (ops i64) (acc (list str))) -> (pair bool any)
+    (if (fx> i n)
+      (if (null acc)
+        (cons nil (cat "malformed Lean axiom report: empty axiom list in " tname))
+        (cons t (cons (tv-uniq-sorted (tv-msort-strings acc) nil) ops)))
+      (let* ((comma (tv-str-find-from s "," i))
+             (end (if (fx< comma 0) n comma))
+             (item (tv-trim (sub s i end)))
+             (nxt (if (fx< comma 0) (fx+ n 1) (fx+ comma 1))))
+        (cond
+          ((fx= (len item) 0) (cons nil (cat "malformed Lean axiom report: empty axiom entry in " tname)))
+          ((tv-has-ws-p item 0 (len item)) (cons nil (cat "malformed Lean axiom report: missing comma in " tname)))
+          ((not (tv-ax-ident-p item)) (cons nil (cat "malformed Lean axiom identifier in " tname ": " item)))
+          ((not (tv-allowed-axiom-p item)) (cons nil (cat "forbidden Lean axiom in " tname ": " item)))
+          (t (tv-split-axioms s nxt n tname (fx+ ops 1) (cons item acc)))))))
+
+  ;; Deduplicate an already-sorted string list in O(N).
+  (def- tv-uniq-sorted ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (pairp acc) (equal (car xs) (car acc))) (tv-uniq-sorted (cdr xs) acc))
+      (t (tv-uniq-sorted (cdr xs) (cons (car xs) acc)))))
+
+  ;; Linear O(B) single-pass parser over Lean `#print axioms` output.
+  ;; Caps: <= 16 MiB, <= 65,536 theorems, <= 16 continuation lines, <= 4096 B/entry.
+  ;; Returns `(cons t (vec map-thm-to-axioms ops))` or `(cons nil err-msg)`.
+  (def- tv-parse-ax-loop ((txt str) (i i64) (n i64) (cnt i64) (ops i64) (res (map str (list str)))) -> (pair bool any)
+    (if (fx>= i n)
+      (cons t (vec res ops))
+      (let* ((nl (tv-find-nl txt i n))
+             (raw-line (sub txt i nl))
+             (line (if (and (fx> (len raw-line) 0) (fx= (at raw-line (fx- (len raw-line) 1)) 13))
+                     (sub raw-line 0 (fx- (len raw-line) 1))
+                     raw-line))
+             (nxt (if (fx< nl n) (fx+ nl 1) n))
+             (ops1 (fx+ ops 1)))
+        (cond
+          ((fx= (len (tv-trim line)) 0)
+           (tv-parse-ax-loop txt nxt n cnt ops1 res))
+          ((fx>= cnt 65536)
+           (cons nil "Lean axiom transcript exceeds 65,536 theorem cap"))
+          ((or (fx>= (tv-str-find-from line "sorryAx" 0) 0)
+               (fx>= (tv-str-find-from line "uses 'sorry'" 0) 0)
+               (fx>= (tv-str-find-from line "warning:" 0) 0))
+           (cons nil (cat "Lean axiom transcript contains warning or sorry: " line)))
+          (t
+           (let ((dep-pos (tv-str-find-from line "' depends on axioms: [" 0))
+                 (noax-pos (tv-str-find-from line "' does not depend on any axioms" 0)))
+             (cond
+               ((fx>= dep-pos 0)
+                (let ((tname (if (and (fx> dep-pos 1) (fx= (at line 0) 39) (fx= (at line dep-pos) 39))
+                               (sub line 1 dep-pos) nil)))
+                  (cond
+                    ((or (null tname) (not (tv-thm-name-p tname)))
+                     (cons nil (cat "malformed Lean theorem name in axiom report: " line)))
+                    ((has res tname)
+                     (cons nil (cat "duplicate Lean #print axioms report for " tname)))
+                    (t
+                     (let ((col (tv-collect-ax-body txt (sub line (fx+ dep-pos 22) (len line))
+                                  nxt n 16 0 tname ops1 nil)))
+                       (if (null (car col))
+                         col
+                         (let* ((bv (cdr col))
+                                (sr (tv-split-axioms (at bv 0) 0 (len (at bv 0)) tname (at bv 2) nil)))
+                           (if (null (car sr))
+                             sr
+                             (tv-parse-ax-loop txt (at bv 1) n (fx+ cnt 1) (cdr (cdr sr))
+                               (put res tname (car (cdr sr))))))))))))
+               ((fx>= noax-pos 0)
+                (let ((tname (if (and (fx> noax-pos 1) (fx= (at line 0) 39)
+                                      (fx= (at line noax-pos) 39) (fx= (fx+ noax-pos 31) (len line)))
+                               (sub line 1 noax-pos) nil)))
+                  (cond
+                    ((or (null tname) (not (tv-thm-name-p tname)))
+                     (cons nil (cat "malformed Lean theorem name in axiom report: " line)))
+                    ((has res tname)
+                     (cons nil (cat "duplicate Lean #print axioms report for " tname)))
+                    (t (tv-parse-ax-loop txt nxt n (fx+ cnt 1) ops1 (put res tname nil))))))
+               (t (cons nil (cat "malformed Lean axiom report line: " line))))))))))
+
+  ;; Parse bounded Lean `#print axioms` output (`<= 16 MiB`, `<= 65,536` theorems) in one linear pass.
+  (def tv-parse-axiom-transcript ((txt str)) -> (pair bool any)
+    (if (> (len txt) 16777216)
+      (cons nil "Lean axiom transcript exceeds 16 MiB cap")
+      (tv-parse-ax-loop txt 0 (len txt) 0 0 (map))))
+
+  ;; ===========================================================================
+  ;; Section 8: Sidecar Schema & Cross-File Audit Equation Validator
+  ;; ===========================================================================
+
+  ;; Return canonical phase ordering rank (`opt_rules < opt_cert < opt_equiv < opt < orig`).
+  (def tv-phase-rank ((ph str)) -> i64
+    (cond
+      ((equal ph "opt_rules") 0)
+      ((equal ph "opt_cert") 1)
+      ((equal ph "opt_equiv") 2)
+      ((equal ph "opt") 3)
+      ((equal ph "orig") 4)
+      (t -1)))
+
+  ;; Return the exact required ordered phase sequence for `(mode, opt-cert)`.
+  (def- tv-expected-phases ((mode str) (opt-cert bool)) -> (list str)
+    (cond
+      ((and (equal mode "verify") (not opt-cert)) (list "orig"))
+      ((and (equal mode "verify") opt-cert) (list "opt_rules" "opt_cert" "opt" "orig"))
+      ((and (equal mode "verify-native") (not opt-cert)) (list "orig"))
+      ((and (equal mode "verify-native") opt-cert) (list "opt_equiv" "opt" "orig"))
+      (t nil)))
+
+  ;; True when decoded canonical JSON value `v` is symbol `'true` or `'false`.
+  (def- tv-bool-p ((v any)) -> bool (or (eq v 'true) (eq v 'false)))
+  ;; Convert decoded canonical JSON boolean symbol (`'true`/`'false`) to Alien `bool`.
+  (def- tv-bool-val ((v any)) -> bool (eq v 'true))
+  ;; True when `v` is a non-negative integer.
+  (def- tv-nonneg-int-p ((v any)) -> bool (and (numberp v) (>= v 0)))
+  ;; True when `v` is nil (JSON null) or a valid 64-hex SHA-256 string.
+  (def- tv-opt-hex64-p ((v any)) -> bool (or (null v) (tv-hex64-p v)))
+
+  ;; True when decoded canonical JSON object `obj` has the exact sorted key list `want`.
+  (def- tv-exact-keys-p ((obj any) (want (list str))) -> bool
+    (and (pairp obj) (eq (car obj) 'obj) (tv-keys-eq-loop (cdr obj) want)))
+
+  ;; Compare canonical JSON object alist keys element-for-element against `want`.
+  (def- tv-keys-eq-loop ((kvs any) (want (list str))) -> bool
+    (cond
+      ((and (null kvs) (null want)) t)
+      ((or (null kvs) (null want)) nil)
+      ((equal (car (car kvs)) (car want)) (tv-keys-eq-loop (cdr kvs) (cdr want)))
+      (t nil)))
+
+  ;; Validate every element of string list `xs` satisfies `pred` and optional strict ascending order.
+  (def- tv-str-list-ok ((xs any) (pred any) (strict-asc bool) (prev any)) -> bool
+    (cond
+      ((null xs) t)
+      ((not (and (stringp (car xs)) (funcall pred (car xs)))) nil)
+      ((and strict-asc (not (null prev)) (not (tv-str-lt prev (car xs)))) nil)
+      (t (tv-str-list-ok (cdr xs) pred strict-asc (car xs)))))
+
+  ;; Validate all required fields, nullability, and hash grammars of one `phases[]` entry.
+  (def- tv-val-phase-item ((p any) (want-ph str) (backend str)) -> (pair bool any)
+    (let ((want-keys (list "checker_input_sha256" "expected_theorems" "lean_checked_sha256"
+                           "lean_generated_sha256" "native_equiv_certs" "native_kernel_certs"
+                           "native_vcs" "orig_snapshot_sha256" "phase" "pruned_entry_defs"
+                           "pruned_imported_defs" "purity_compile_check_sha256"
+                           "purity_input_sha256" "reported_theorems" "snapshot_sha256")))
+      (if (not (tv-exact-keys-p p want-keys))
+        (cons nil (cat "phase object keys mismatch for " want-ph))
+        (let ((ph (tv-obj-get p "phase"))
+              (chk (tv-obj-get p "checker_input_sha256"))
+              (et (tv-obj-get p "expected_theorems"))
+              (rt (tv-obj-get p "reported_theorems"))
+              (lc (tv-obj-get p "lean_checked_sha256"))
+              (lg (tv-obj-get p "lean_generated_sha256"))
+              (nec (tv-obj-get p "native_equiv_certs"))
+              (nkc (tv-obj-get p "native_kernel_certs"))
+              (nvcs (tv-obj-get p "native_vcs"))
+              (osnap (tv-obj-get p "orig_snapshot_sha256"))
+              (pe (tv-obj-get p "pruned_entry_defs"))
+              (pi (tv-obj-get p "pruned_imported_defs"))
+              (pcc (tv-obj-get p "purity_compile_check_sha256"))
+              (pin (tv-obj-get p "purity_input_sha256"))
+              (snap (tv-obj-get p "snapshot_sha256"))
+              (is-lean (equal backend "lean4"))
+              (is-chk-ph (or (equal want-ph "orig") (equal want-ph "opt")))
+              (is-pair-ph (or (equal want-ph "opt_cert") (equal want-ph "opt_equiv"))))
+          (cond
+            ((not (and (stringp ph) (equal ph want-ph))) (cons nil "phase order/name mismatch"))
+            ((not (and (tv-nonneg-int-p et) (tv-nonneg-int-p rt) (= et rt)
+                       (tv-nonneg-int-p nec) (tv-nonneg-int-p nkc) (tv-nonneg-int-p nvcs)
+                       (tv-nonneg-int-p pe) (tv-nonneg-int-p pi)))
+             (cons nil (cat "invalid phase integer field in " ph)))
+            ((and (not is-lean) (not (and (= et 0) (null lc) (null lg))))
+             (cons nil (cat "non-lean phase carries lean fields in " ph)))
+            ((and is-lean (not (and (tv-hex64-p lc) (tv-hex64-p lg) (= nec 0) (= nkc 0) (= nvcs 0))))
+             (cons nil (cat "lean phase missing lean hashes or has native counters in " ph)))
+            ((and (not is-lean) (equal ph "opt_equiv") (not (= nkc 0)))
+             (cons nil "opt_equiv must have native_kernel_certs == 0"))
+            ((and (not (equal ph "opt_equiv")) (not (= nec 0)))
+             (cons nil (cat "non-opt_equiv phase has nonzero native_equiv_certs in " ph)))
+            ((and is-chk-ph (not (and (tv-hex64-p chk) (tv-hex64-p snap) (tv-hex64-p pcc) (tv-hex64-p pin) (null osnap))))
+             (cons nil (cat "checker phase missing required hashes in " ph)))
+            ((and is-pair-ph (not (and (null chk) (tv-hex64-p snap) (tv-hex64-p osnap) (null pcc) (null pin) (= pe 0) (= pi 0))))
+             (cons nil (cat "pair phase field invariant violated in " ph)))
+            ((and (equal ph "opt_rules") (not (and (null chk) (null snap) (null osnap) (null pcc) (null pin) (= pe 0) (= pi 0))))
+             (cons nil "opt_rules phase field invariant violated"))
+            (t (cons t p)))))))
+
+  ;; Validate `phases[]` matches the exact expected phase sequence and return `phase -> obj` map.
+  (def- tv-val-phases-loop ((ps any) (wants (list str)) (backend str) (pmap (map str any))) -> (pair bool any)
+    (cond
+      ((and (null ps) (null wants)) (cons t pmap))
+      ((or (null ps) (null wants)) (cons nil "phases count mismatch for (mode, opt_certified)"))
+      (t
+       (let ((r (tv-val-phase-item (car ps) (car wants) backend)))
+         (if (null (car r)) r
+           (tv-val-phases-loop (cdr ps) (cdr wants) backend (put pmap (car wants) (cdr r))))))))
+
+  ;; True when theorem `kind` is one of the 6 allowed v1 enum strings.
+  (def- tv-thm-kind-ok ((k any)) -> bool
+    (and (stringp k)
+         (or (equal k "opt_rules") (equal k "opt_cert") (equal k "prelude")
+             (equal k "spec") (equal k "law") (equal k "user"))))
+
+  ;; Canonical strict comparator `(phase_rank, name, kind)` for `theorems[]`.
+  (def- tv-thm-lt ((p1 str) (n1 str) (k1 str) (p2 str) (n2 str) (k2 str)) -> bool
+    (let ((r1 (tv-phase-rank p1)) (r2 (tv-phase-rank p2)))
+      (cond
+        ((fx< r1 r2) t)
+        ((fx> r1 r2) nil)
+        ((tv-str-lt n1 n2) t)
+        ((tv-str-lt n2 n1) nil)
+        (t (tv-str-lt k1 k2)))))
+
+  ;; Enforce strict phase-to-kind mapping on `theorems[]` entries.
+  (def- tv-phase-kind-ok-p ((ph str) (kind str)) -> bool
+    (cond
+      ((equal ph "opt_rules") (equal kind "opt_rules"))
+      ((equal ph "opt_cert") (equal kind "opt_cert"))
+      ((or (equal ph "orig") (equal ph "opt"))
+       (or (equal kind "prelude") (equal kind "spec") (equal kind "law") (equal kind "user")))
+      (t nil)))
+
+  ;; Validate `theorems[]` sorting, uniqueness, phase-to-kind mapping, allowlisted axioms, and per-phase/kind counters.
+  ;; Returns `(cons t #(tot-thms ph-counts ax-set orig-spec orig-law orig-user))`.
+  (def- tv-val-theorems-loop ((ts any) (prev any) (seen (map str bool)) (ph-cnt (map str i64))
+                              (ax-set (map str bool)) (tot i64) (os i64) (ol i64) (ou i64)
+                              (pmap (map str any))) -> (pair bool any)
+    (if (null ts)
+      (cons t (vec tot ph-cnt ax-set os ol ou))
+      (let ((t0 (car ts)))
+        (if (not (tv-exact-keys-p t0 (list "axioms" "kind" "name" "phase")))
+          (cons nil "theorem object keys mismatch")
+          (let* ((axr (tv-arr-items (tv-obj-get t0 "axioms")))
+                 (kind (tv-obj-get t0 "kind"))
+                 (name (tv-obj-get t0 "name"))
+                 (ph (tv-obj-get t0 "phase"))
+                 (pkey (if (and (stringp ph) (stringp name)) (cat ph ":" name) "")))
+            (cond
+              ((not (and (car axr) (tv-thm-kind-ok kind) (tv-thm-name-p name)
+                         (stringp ph) (has pmap ph) (tv-phase-kind-ok-p ph kind)))
+               (cons nil "invalid theorem entry fields or phase-to-kind mismatch"))
+              ((not (tv-str-list-ok (cdr axr) tv-allowed-axiom-p t nil))
+               (cons nil (cat "disallowed, unsorted, or duplicate axiom in theorem " name)))
+              ((has seen pkey) (cons nil (cat "duplicate (phase, name) theorem: " pkey)))
+              ((and (not (null prev))
+                    (not (tv-thm-lt (at prev 0) (at prev 1) (at prev 2) ph name kind)))
+               (cons nil (cat "theorems[] not canonically sorted at " name)))
+              (t
+               (let ((ax1 (tv-add-strs-to-set (cdr axr) ax-set))
+                     (c1 (put ph-cnt ph (fx+ (get-or ph-cnt ph 0) 1)))
+                     (is-orig (equal ph "orig")))
+                 (tv-val-theorems-loop (cdr ts) (vec ph name kind) (put seen pkey t) c1 ax1
+                   (fx+ tot 1)
+                   (if (and is-orig (equal kind "spec")) (fx+ os 1) os)
+                   (if (and is-orig (equal kind "law")) (fx+ ol 1) ol)
+                   (if (and is-orig (equal kind "user")) (fx+ ou 1) ou)
+                   pmap)))))))))
+
+  ;; Insert all strings in `xs` into HAMT set `s`.
+  (def- tv-add-strs-to-set ((xs (list str)) (s (map str bool))) -> (map str bool)
+    (if (null xs) s (tv-add-strs-to-set (cdr xs) (put s (car xs) t))))
+
+  ;; Verify each phase's `reported_theorems` equals its actual count in `theorems[]`.
+  (def- tv-check-ph-thm-counts ((phs (list str)) (pmap (map str any)) (ph-cnt (map str i64))) -> bool
+    (if (null phs) t
+      (let* ((ph (car phs))
+             (p (get pmap ph)))
+        (if (= (tv-obj-get p "reported_theorems") (get-or ph-cnt ph 0))
+          (tv-check-ph-thm-counts (cdr phs) pmap ph-cnt)
+          nil))))
+
+  ;; Validate `tcb[]` matches exact sorted `(mode, opt_cert)` IDs, fixed roles, and 64-hex SHA-256s.
+  (def- tv-val-tcb-loop ((xs any) (want-ids (list str)) (tmap (map str str))) -> (pair bool any)
+    (cond
+      ((and (null xs) (null want-ids)) (cons t tmap))
+      ((or (null xs) (null want-ids)) (cons nil "tcb[] entries do not match required (mode, opt_certified) set"))
+      (t
+       (let ((it (car xs)) (wid (car want-ids)))
+         (if (not (tv-exact-keys-p it (list "id" "role" "sha256")))
+           (cons nil "tcb[] entry keys mismatch")
+           (let ((id (tv-obj-get it "id"))
+                 (role (tv-obj-get it "role"))
+                 (sha (tv-obj-get it "sha256")))
+             (cond
+               ((not (and (stringp id) (equal id wid)))
+                (cons nil (cat "tcb[] id mismatch/unsorted: expected " wid)))
+               ((not (and (stringp role) (equal role (tv-tcb-role-for-id id))))
+                (cons nil (cat "tcb[] role mismatch for " id)))
+               ((not (tv-hex64-p sha))
+                (cons nil (cat "tcb[] invalid sha256 for " id)))
+               (t (tv-val-tcb-loop (cdr xs) (cdr want-ids) (put tmap id sha))))))))))
+
+  ;; Validate `imported_sources[]` sorting, resolver-matched module grammars, and pruned counts.
+  (def- tv-val-imp-loop ((xs any) (prev any) (psum i64)) -> (pair bool any)
+    (if (null xs)
+      (cons t psum)
+      (let ((it (car xs)))
+        (if (not (tv-exact-keys-p it (list "declared_modules" "module" "pruned" "pruned_def_count" "sha256")))
+          (cons nil "imported_sources[] entry keys mismatch")
+          (let* ((dmr (tv-arr-items (tv-obj-get it "declared_modules")))
+                 (m (tv-obj-get it "module"))
+                 (pr (tv-obj-get it "pruned"))
+                 (pc (tv-obj-get it "pruned_def_count"))
+                 (sha (tv-obj-get it "sha256")))
+            (cond
+              ((not (and (car dmr) (tv-str-list-ok (cdr dmr) tv-mod-name-p t nil)
+                         (tv-mod-name-p m) (tv-bool-p pr) (tv-nonneg-int-p pc) (tv-hex64-p sha)))
+               (cons nil "imported_sources[] field grammar violation"))
+              ((and (not (null prev)) (not (tv-str-lt prev m)))
+               (cons nil "imported_sources[] not sorted/unique by module"))
+              ((not (eq (tv-bool-val pr) (> pc 0)))
+               (cons nil "imported_sources[] pruned flag disagrees with pruned_def_count"))
+              (t (tv-val-imp-loop (cdr xs) m (+ psum pc)))))))))
+
+  ;; Sum integer field `field` across all phases in `phs`.
+  (def- tv-sum-phase-field ((phs (list str)) (pmap (map str any)) (field str) (acc i64)) -> i64
+    (if (null phs) acc
+      (tv-sum-phase-field (cdr phs) pmap field (+ acc (tv-obj-get (get pmap (car phs)) field)))))
+
+  ;; Validate all schema invariants and cross-phase equations inside `.verdict.axioms`.
+  (def- tv-val-axioms-doc ((ax any)) -> (pair bool any)
+    (let ((want-keys (list "allowed_axioms" "axiom_summary" "backend" "entry_source_sha256"
+                           "lean_commit" "lean_version" "mode" "opt_certified" "phases"
+                           "schema" "sorry_count" "theorems" "unexpected_axioms"
+                           "verdict" "verified_snapshot_sha256")))
+      (if (not (tv-exact-keys-p ax want-keys))
+        (cons nil "axioms sidecar top-level keys mismatch")
+        (let* ((aa (tv-arr-items (tv-obj-get ax "allowed_axioms")))
+               (as (tv-arr-items (tv-obj-get ax "axiom_summary")))
+               (bk (tv-obj-get ax "backend"))
+               (esha (tv-obj-get ax "entry_source_sha256"))
+               (lcom (tv-obj-get ax "lean_commit"))
+               (lver (tv-obj-get ax "lean_version"))
+               (mode (tv-obj-get ax "mode"))
+               (optc (tv-obj-get ax "opt_certified"))
+               (phr (tv-arr-items (tv-obj-get ax "phases")))
+               (sch (tv-obj-get ax "schema"))
+               (sc (tv-obj-get ax "sorry_count"))
+               (thr (tv-arr-items (tv-obj-get ax "theorems")))
+               (ua (tv-arr-items (tv-obj-get ax "unexpected_axioms")))
+               (vd (tv-obj-get ax "verdict"))
+               (vsha (tv-obj-get ax "verified_snapshot_sha256")))
+          (cond
+            ((not (and (stringp sch) (equal sch "alien-verdict-axioms/v1"))) (cons nil "bad axioms schema"))
+            ((not (and (stringp vd) (equal vd "PASS"))) (cons nil "axioms verdict must be PASS"))
+            ((not (and (numberp sc) (= sc 0) (car ua) (null (cdr ua)))) (cons nil "sorry_count or unexpected_axioms non-zero"))
+            ((not (and (car aa) (equal (cdr aa) (list "Classical.choice" "Quot.sound" "propext"))))
+             (cons nil "allowed_axioms must equal exact canonical 3-axiom list"))
+            ((not (and (stringp mode) (or (equal mode "verify") (equal mode "verify-native"))))
+             (cons nil "mode must be verify or verify-native (verify-compile rejected in Wave 1)"))
+            ((not (tv-bool-p optc)) (cons nil "opt_certified must be boolean"))
+            ((not (and (stringp bk) (equal bk (if (equal mode "verify") "lean4" "alien-verify"))))
+             (cons nil "backend disagrees with mode"))
+            ((and (equal bk "lean4") (not (and (tv-semver-p lver) (or (null lcom) (tv-hex40-p lcom)))))
+             (cons nil "invalid lean_version or lean_commit"))
+            ((and (equal bk "alien-verify") (not (and (null lver) (null lcom))))
+             (cons nil "alien-verify must have null lean_version and lean_commit"))
+            ((not (and (tv-hex64-p esha) (tv-hex64-p vsha) (car phr) (car thr) (car as)))
+             (cons nil "invalid axioms top-level hashes or arrays"))
+            (t
+             (let* ((optb (tv-bool-val optc))
+                    (want-phs (tv-expected-phases mode optb))
+                    (pmr (tv-val-phases-loop (cdr phr) want-phs bk (map))))
+               (if (null (car pmr))
+                 pmr
+                 (let* ((pmap (cdr pmr))
+                        (orig-p (get pmap "orig"))
+                        (tr (tv-val-theorems-loop (cdr thr) nil (map) (map) (map) 0 0 0 0 pmap)))
+                   (if (null (car tr))
+                     tr
+                     (let* ((tv (cdr tr))
+                            (ax-keys (tv-msort-strings (map-keys (at tv 2)))))
+                       (cond
+                         ((not (equal (tv-obj-get orig-p "snapshot_sha256") vsha))
+                          (cons nil "verified_snapshot_sha256 != phases[orig].snapshot_sha256"))
+                         ((and optb (not (equal (tv-obj-get (get pmap (if (equal mode "verify") "opt_cert" "opt_equiv")) "orig_snapshot_sha256") vsha)))
+                          (cons nil "pair phase orig_snapshot_sha256 != phases[orig].snapshot_sha256"))
+                         ((and optb (not (equal (tv-obj-get (get pmap (if (equal mode "verify") "opt_cert" "opt_equiv")) "snapshot_sha256")
+                                                (tv-obj-get (get pmap "opt") "snapshot_sha256"))))
+                          (cons nil "pair phase snapshot_sha256 != phases[opt].snapshot_sha256"))
+                         ((not (tv-check-ph-thm-counts want-phs pmap (at tv 1)))
+                          (cons nil "per-phase reported_theorems != actual theorems[] count"))
+                         ((not (equal (cdr as) ax-keys))
+                          (cons nil "axiom_summary != sorted deduplicated union of theorems[].axioms"))
+                         (t (cons t (vec pmap tv want-phs)))))))))))))))
+
+  ;; Validate BOTH canonical JSON sidecars and all cross-file equations.
+  ;; Returns `(cons t (vec ax-obj tcb-obj tcb-map))` or `(cons nil err-msg)`.
+  (def tv-validate-sidecars ((ax-bytes str) (tcb-bytes str)) -> (pair bool any)
+    (let ((axd (tv-cjson-decode-file ax-bytes))
+          (tcbd (tv-cjson-decode-file tcb-bytes)))
+      (cond
+        ((null (car axd)) (cons nil (cat "axioms sidecar: " (cdr axd))))
+        ((null (car tcbd)) (cons nil (cat "tcb sidecar: " (cdr tcbd))))
+        (t
+         (let* ((ax (cdr axd))
+                (tcb (cdr tcbd))
+                (axr (tv-val-axioms-doc ax)))
+           (if (null (car axr))
+             axr
+             (tv-val-tcb-against-ax ax (cdr axr) tcb (tv-sha256-bytes ax-bytes))))))))
+
+  ;; Validate that a `tool_overrides` entry is an allowed override CLI flag for `(mode, optb)`.
+  (def- tv-tool-override-ok-p ((flag any) (mode str) (optb bool)) -> bool
+    (and (stringp flag)
+         (or (equal flag "--compiler")
+             (and optb (equal flag "--opt-bin"))
+             (and (equal mode "verify") (equal flag "--lean-bin"))
+             (and (equal mode "verify-native") (equal flag "--verify-bin")))))
+
+  ;; Compute the exact sorted mandatory `excluded_claims` list for the given sidecar parameters.
+  (def tv-expected-excluded-claims ((mode str) (optb bool) (pe i64) (pi i64) (has-nonrt bool)
+                                    (has-ovrs bool) (comp str)) -> (list str)
+    (let* ((xs (list "compiler_backend_codegen"
+                     "hardware_cpu_execution"
+                     "host_os_kernel"
+                     "posix_host_userland_env_sh_mktemp_chmod"
+                     "system_libc_and_dynamic_loader"
+                     "unpinned_alien_helper_identity"))
+           (xs (if (equal mode "verify")
+                 (cons "extractor_proposition_semantic_translation" xs) xs))
+           (xs (if (and (equal mode "verify") optb)
+                 (cons "opt_cert_expr_ast_translation_binding" xs) xs))
+           (xs (if (> pe 0) (cons "pruned_entry_unused_helpers" xs) xs))
+           (xs (if (> pi 0) (cons "pruned_imported_library_helpers" xs) xs))
+           (xs (if (and (equal mode "verify") has-nonrt)
+                 (cons "non_runtime_generic_instantiation_completeness" xs) xs))
+           (xs (if has-ovrs (cons "override_tool_delegation_unhashed" xs) xs))
+           (xs (if (not (equal comp "canonical_layout"))
+                 (cons "unvalidated_toolchain_closure" xs) xs)))
+      (tv-msort-strings xs)))
+
+  ;; Validate the TCB sidecar header, arrays, and cross-file equations against the decoded axioms sidecar.
+  (def- tv-val-tcb-against-ax ((ax any) (axv (vec any)) (tcb any) (ax-sha str)) -> (pair bool any)
+    (let ((want-keys (list "artifact" "claims" "entry_source_sha256" "excluded_claims"
+                           "imported_sources" "mode" "opt_level" "schema" "scope"
+                           "strict_types" "target" "tcb" "tcb_closure_completeness"
+                           "tool_overrides" "tv_scope" "verdict"
+                           "verified_snapshot_sha256" "verifier")))
+      (if (not (tv-exact-keys-p tcb want-keys))
+        (cons nil "tcb sidecar top-level keys mismatch")
+        (let* ((pmap (at axv 0))
+               (tv (at axv 1))
+               (wphs (at axv 2))
+               (mode (tv-obj-get ax "mode"))
+               (optb (tv-bool-val (tv-obj-get ax "opt_certified")))
+               (art (tv-obj-get tcb "artifact"))
+               (cl (tv-obj-get tcb "claims"))
+               (ver (tv-obj-get tcb "verifier"))
+               (excl (tv-arr-items (tv-obj-get tcb "excluded_claims")))
+               (imps (tv-arr-items (tv-obj-get tcb "imported_sources")))
+               (tcbr (tv-arr-items (tv-obj-get tcb "tcb")))
+               (tovr (tv-arr-items (tv-obj-get tcb "tool_overrides")))
+               (comp (tv-obj-get tcb "tcb_closure_completeness")))
+          (cond
+            ((not (and (stringp (tv-obj-get tcb "schema")) (equal (tv-obj-get tcb "schema") "alien-verdict-tcb/v1")))
+             (cons nil "bad tcb schema"))
+            ((not (and (stringp (tv-obj-get tcb "verdict")) (equal (tv-obj-get tcb "verdict") "PASS")))
+             (cons nil "tcb verdict must be PASS"))
+            ((not (and (equal (tv-obj-get tcb "mode") mode)
+                       (equal (tv-obj-get tcb "entry_source_sha256") (tv-obj-get ax "entry_source_sha256"))
+                       (equal (tv-obj-get tcb "verified_snapshot_sha256") (tv-obj-get ax "verified_snapshot_sha256"))
+                       (or (equal (tv-obj-get tcb "opt_level") "-O1") (equal (tv-obj-get tcb "opt_level") "-O2"))
+                       (tv-bool-p (tv-obj-get tcb "strict_types"))
+                       (equal (tv-obj-get tcb "target") "x86-64-linux")
+                       (null (tv-obj-get tcb "tv_scope"))))
+             (cons nil "tcb header fields disagree with axioms sidecar"))
+            ((not (and (car excl) (car imps) (car tcbr) (car tovr)
+                       (or (equal comp "canonical_layout") (equal comp "partial_override") (equal comp "partial_unvalidated"))))
+             (cons nil "invalid tcb arrays or tcb_closure_completeness"))
+            ((not (tv-str-list-ok (cdr excl) tv-ax-ident-p t nil))
+             (cons nil "excluded_claims must be sorted unique identifiers"))
+            ((not (tv-str-list-ok (cdr tovr) (lambda (s) (tv-tool-override-ok-p s mode optb)) t nil))
+             (cons nil "tool_overrides contains invalid or unsorted override flag"))
+            ((and (not (null (cdr tovr))) (not (equal comp "partial_override")))
+             (cons nil "non-empty tool_overrides requires partial_override completeness"))
+            ((and (null (cdr tovr)) (equal comp "partial_override"))
+             (cons nil "empty tool_overrides cannot be partial_override"))
+            (t
+             (let ((tmapr (tv-val-tcb-loop (cdr tcbr) (tv-expected-tcb-ids mode optb) (map)))
+                   (impr (tv-val-imp-loop (cdr imps) nil 0)))
+               (cond
+                 ((null (car tmapr)) tmapr)
+                 ((null (car impr)) impr)
+                 (t (tv-val-tcb-sections ax tcb art cl ver pmap tv wphs (cdr tmapr) (cdr impr)
+                      (cdr excl) (not (null (cdr tovr))) comp ax-sha))))))))))
+
+  ;; Validate `artifact`, `verifier`, `claims`, exact `excluded_claims`, and `scope` equations.
+  (def- tv-val-tcb-sections ((ax any) (tcb any) (art any) (cl any) (ver any) (pmap (map str any))
+                             (tv (vec any)) (wphs (list str)) (tmap (map str str)) (imp-psum i64)
+                             (excl (list str)) (has-ovrs bool) (comp str) (ax-sha str)) -> (pair bool any)
+    (let* ((mode (tv-obj-get ax "mode"))
+           (optb (tv-bool-val (tv-obj-get ax "opt_certified")))
+           (orig-p (get pmap "orig"))
+           (opt-p (if optb (get pmap "opt") nil))
+           (art-ok
+             (and (tv-exact-keys-p art (list "axioms_sidecar_sha256" "binary_binding" "kind"
+                                             "opt_purity_compile_check_sha256" "published"
+                                             "purity_compile_check_sha256" "sha256"))
+                  (equal (tv-obj-get art "axioms_sidecar_sha256") ax-sha)
+                  (equal (tv-obj-get art "binary_binding") "none")
+                  (equal (tv-obj-get art "kind") "source")
+                  (eq (tv-obj-get art "published") 'false)
+                  (null (tv-obj-get art "sha256"))
+                  (equal (tv-obj-get art "purity_compile_check_sha256")
+                         (tv-obj-get orig-p "purity_compile_check_sha256"))
+                  (if optb
+                    (equal (tv-obj-get art "opt_purity_compile_check_sha256")
+                           (tv-obj-get opt-p "purity_compile_check_sha256"))
+                    (null (tv-obj-get art "opt_purity_compile_check_sha256")))))
+           (ver-ok
+             (and (tv-exact-keys-p ver (list "backend" "lean_commit" "lean_version"))
+                  (equal (tv-obj-get ver "backend") (tv-obj-get ax "backend"))
+                  (equal (tv-obj-get ver "lean_commit") (tv-obj-get ax "lean_commit"))
+                  (equal (tv-obj-get ver "lean_version") (tv-obj-get ax "lean_version"))))
+           (cl-keys (list "audited_theorems" "caps" "contracts" "law_theorems" "laws"
+                          "native_kernel_certs" "native_vcs" "opt_certified" "opt_equiv_certs"
+                          "opt_rewrites" "pruned_entry_defs" "pruned_imported_defs" "pure"
+                          "sorry_count" "spec_theorems" "unexpected_axioms"
+                          "user_theorem_proofs" "user_theorems"))
+           (pe-sum (tv-sum-phase-field wphs pmap "pruned_entry_defs" 0))
+           (pi-sum (tv-sum-phase-field wphs pmap "pruned_imported_defs" 0))
+           (nkc-sum (tv-sum-phase-field wphs pmap "native_kernel_certs" 0))
+           (nvcs-sum (tv-sum-phase-field wphs pmap "native_vcs" 0))
+           (nec-val (if (and (equal mode "verify-native") optb)
+                      (tv-obj-get (get pmap "opt_equiv") "native_equiv_certs") 0))
+           (excl-no-nr (tv-expected-excluded-claims mode optb pe-sum pi-sum nil has-ovrs comp))
+           (excl-wi-nr (tv-expected-excluded-claims mode optb pe-sum pi-sum t has-ovrs comp)))
+      (cond
+        ((not art-ok) (cons nil "artifact section cross-file equation failed"))
+        ((not ver-ok) (cons nil "verifier section disagrees with axioms sidecar"))
+        ((not (tv-exact-keys-p cl cl-keys)) (cons nil "claims section keys mismatch"))
+        ((and (equal mode "verify") optb
+              (not (equal (tv-obj-get (get pmap "opt_rules") "lean_generated_sha256")
+                          (get tmap "alien-opt-rules-lean"))))
+         (cons nil "opt_rules.lean_generated_sha256 != tcb[alien-opt-rules-lean]"))
+        ((not (and (= (tv-obj-get cl "audited_theorems") (at tv 0))
+                   (equal (tv-obj-get cl "caps") "none")
+                   (tv-nonneg-int-p (tv-obj-get cl "contracts"))
+                   (tv-nonneg-int-p (tv-obj-get cl "laws"))
+                   (tv-nonneg-int-p (tv-obj-get cl "user_theorems"))
+                   (tv-nonneg-int-p (tv-obj-get cl "opt_rewrites"))
+                   (= (tv-obj-get cl "spec_theorems") (at tv 3))
+                   (= (tv-obj-get cl "law_theorems") (at tv 4))
+                   (= (tv-obj-get cl "user_theorem_proofs") (at tv 5))
+                   (= (tv-obj-get cl "native_kernel_certs") nkc-sum)
+                   (= (tv-obj-get cl "native_vcs") nvcs-sum)
+                   (= (tv-obj-get cl "opt_equiv_certs") nec-val)
+                   (eq (tv-bool-val (tv-obj-get cl "opt_certified")) optb)
+                   (or optb (= (tv-obj-get cl "opt_rewrites") 0))
+                   (= (tv-obj-get cl "pruned_entry_defs") pe-sum)
+                   (= (tv-obj-get cl "pruned_imported_defs") pi-sum)
+                   (= pi-sum imp-psum)
+                   (eq (tv-obj-get cl "pure") 'true)
+                   (= (tv-obj-get cl "sorry_count") 0)
+                   (= (tv-obj-get cl "unexpected_axioms") 0)))
+         (cons nil "claims section aggregate equation failed"))
+        ((not (or (equal excl excl-no-nr)
+                  (and (equal mode "verify") (equal excl excl-wi-nr))))
+         (cons nil "excluded_claims does not match exact required v1 set"))
+        (t
+         (let* ((tot-ob (+ (tv-obj-get cl "contracts") (+ (tv-obj-get cl "laws") (tv-obj-get cl "user_theorems"))))
+                (want-scope (cond
+                              ((= tot-ob 0) "no_declared_obligations")
+                              ((> (+ pe-sum pi-sum) 0) "obligations_pruned")
+                              (t "obligations_unpruned"))))
+           (if (equal (tv-obj-get tcb "scope") want-scope)
+             (cons t (vec ax tcb tmap))
+             (cons nil (cat "scope mismatch: expected " want-scope))))))))
+
+  ;; ===========================================================================
+  ;; Section 8: Shared Contract, Inline-Refinement & Type-Arity Classifiers
+  ;; ===========================================================================
+
+  ;; True when `hd` (lowercased) names a built-in compound type constructor (never an inline refinement base).
+  (def tv-builtin-ctor-p ((hd str)) -> bool
+    (or (equal hd "fn") (equal hd "values") (equal hd "struct") (equal hd "tuple")
+        (equal hd "record") (equal hd "!record") (equal hd "or") (equal hd "and")
+        (equal hd "list") (equal hd "vec") (equal hd "pvec") (equal hd "!vec")
+        (equal hd "!pvec") (equal hd "pair") (equal hd "map") (equal hd "!map")
+        (equal hd "set") (equal hd "option") (equal hd "result") (equal hd "chan")
+        (equal hd "pid") (equal hd "future") (equal hd "?") (equal hd "array")
+        (equal hd "slice") (equal hd "box") (equal hd "ref") (equal hd "mut")
+        (equal hd "ptr")))
+
+  ;; True when `hd` is a unary built-in container type whose 2-element `(C T)` form is a type unless `T` is a predicate.
+  (def- tv-unary-container-p ((hd str)) -> bool
+    (or (equal hd "list") (equal hd "vec") (equal hd "pvec") (equal hd "!vec")
+        (equal hd "!pvec") (equal hd "option") (equal hd "set") (equal hd "chan")
+        (equal hd "future") (equal hd "array") (equal hd "slice") (equal hd "box")
+        (equal hd "ref") (equal hd "mut") (equal hd "ptr")))
+
+  ;; True when pair `p0` starts with a standard Alien boolean/comparison predicate operator.
+  (def- tv-pred-head-p ((p0 any)) -> bool
+    (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))
+         (let ((h (string-downcase (str (car p0)))))
+           (or (equal h "=") (equal h "!=") (equal h "<") (equal h "<=")
+               (equal h ">") (equal h ">=") (equal h "fx=") (equal h "fx<")
+               (equal h "fx<=") (equal h "fx>") (equal h "fx>=")
+               (equal h "and") (equal h "or") (equal h "not") (equal h "=>")
+               (equal h "implies") (equal h "in") (equal h "null")
+               (equal h "pairp") (equal h "intp") (equal h "boolp") (equal h "strp")))))
+
+  ;; True when S-expression `e` contains the `result` symbol anywhere inside it.
+  (def- tv-mentions-result-p ((e any)) -> bool
+    (cond
+      ((and (symbolp e) (not (null e))) (equal (string-downcase (str e)) "result"))
+      ((pairp e) (or (tv-mentions-result-p (car e)) (tv-mentions-result-p (cdr e))))
+      (t nil)))
+
+  ;; True when an `impl` form is parameterized: `(impl ((a B) ...) (T pat...) ...)` or `(impl (a ...) (T pat...) ...)`.
+  ;; Excludes concrete multi-method `(impl (T i64) (def m1 ...) (def m2 ...))` and `(:type ...)` bodies.
+  (def tv-param-impl-p ((f any)) -> bool
+    (and (pairp f) (eq (car f) 'impl) (pairp (cdr f)) (pairp (cddr f))
+         (pairp (cadr f)) (pairp (nth 2 f))
+         (let ((h3 (car (nth 2 f))))
+           (and (symbolp h3)
+                (not (or (eq h3 'def) (eq h3 'def-) (eq h3 'defun) (eq h3 'defun-local)))
+                (not (equal (string-downcase (str h3)) ":type"))))))
+
+  ;; True when `x` is a 12-slot `tv-lex-env` vector
+  ;; `#(tdecl rdecl trdecl mexp as-map unq-only open-imps any-exp rmemo exp-by-sym open-rank open-cache)`.
+  (def- tv-lex-env-p ((x any)) -> bool
+    (and (vecp x) (fx= (len x) 12)))
+
+  ;; Convert a list of symbol AST nodes into a lowercase HAMT set.
+  (def- tv-syms-to-set ((xs any) (acc (map str bool))) -> (map str bool)
+    (cond
+      ((not (pairp xs)) acc)
+      ((and (symbolp (car xs)) (not (null (car xs))))
+       (tv-syms-to-set (cdr xs) (put acc (string-downcase (str (car xs))) t)))
+      (t (tv-syms-to-set (cdr xs) acc))))
+
+  ;; Record lowercased symbols from `(export s1 s2 ...)` into `mexp[cur-mod]` in O(|syms|).
+  (def- tv-record-exports-loop ((xs any) (mset (map str bool))) -> (map str bool)
+    (cond
+      ((not (pairp xs)) mset)
+      ((and (symbolp (car xs)) (not (null (car xs))))
+       (tv-record-exports-loop (cdr xs) (put mset (string-downcase (str (car xs))) t)))
+      (t (tv-record-exports-loop (cdr xs) mset))))
+
+  ;; Record `(export ...)` symbols for `cur-mod` in O(|syms|).
+  (def- tv-record-exports ((xs any) (cur-mod str) (mexp (map str (map str bool)))) -> (map str (map str bool))
+    (if (not (fx> (len cur-mod) 0))
+      mexp
+      (put mexp cur-mod (tv-record-exports-loop xs (get-or mexp cur-mod (map))))))
+
+  ;; Record one `(import tm [:as al] [:only (...)])` directive in `cur-mod` in O(1 + |onlys|) (strict O(AST)).
+  ;; Merges repeated qualified imports of the same `(cur-mod, apfx, tm)` into ONE `#(tm unrestricted oset)` record
+  ;; matching `src/xa_comp_mac_hygiene.aln:571-579` (O(1) qualified lookup, zero list growth on repeated `:only ()`).
+  (def- tv-record-import ((f any) (cur-mod str) (as-map (map str vec))
+                          (unq-only (map str (list str))) (open-imps (map str (list str)))) -> (vec any)
+    (if (not (and (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))))
+      (vec as-map unq-only open-imps)
+      (let* ((tm (string-downcase (str (cadr f))))
+             (parsed (tv-parse-imp-opts (cddr f) nil nil nil))
+             (al (at parsed 0))
+             (onlys (at parsed 1))
+             (hason (at parsed 2))
+             (apfx (if (stringp al) al tm))
+             (unr (not (and (stringp al) hason)))
+             (ak (cat cur-mod "\t" apfx))
+             (prev (get-or as-map ak nil))
+             (qrec
+               (cond
+                 ((and (vecp prev) (equal (at prev 0) tm))
+                  (if (or (at prev 1) unr)
+                    (vec tm t (map))
+                    (vec tm nil (tv-syms-to-set onlys (at prev 2)))))
+                 (unr (vec tm t (map)))
+                 (t (vec tm nil (tv-syms-to-set onlys (map))))))
+             (as1 (put as-map ak qrec)))
+        (cond
+          ((stringp al) (vec as1 unq-only open-imps))
+          (hason (vec as1 (tv-record-unq-only onlys cur-mod tm unq-only) open-imps))
+          (t (vec as1 unq-only (put open-imps cur-mod (cons tm (get-or open-imps cur-mod nil)))))))))
+
+  ;; Bind `:only` symbol names into `unq-only["cur-mod\tsym"] -> (tm ...)` in O(|onlys|).
+  (def- tv-record-unq-only ((xs any) (cur-mod str) (tm str) (acc (map str (list str)))) -> (map str (list str))
+    (cond
+      ((not (pairp xs)) acc)
+      ((and (symbolp (car xs)) (not (null (car xs))))
+       (let ((k (cat cur-mod "\t" (string-downcase (str (car xs))))))
+         (tv-record-unq-only (cdr xs) cur-mod tm (put acc k (cons tm (get-or acc k nil))))))
+      (t (tv-record-unq-only (cdr xs) cur-mod tm acc))))
+
+  ;; Extract the lexical declared type symbol from a type/nominal header (`Name` or `(Name a ...)`).
+  (def- tv-decl-hdr-name ((hdr any)) -> any
+    (cond
+      ((and (symbolp hdr) (not (null hdr))) (string-downcase (str hdr)))
+      ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))))
+      (t nil)))
+
+  ;; Single O(AST) pass indexing declarations (`tdecl`, `rdecl`, `trdecl`), per-module `(export ...)` sets (`mexp`),
+  ;; merged O(1) qualified aliases (`as-map`), `:only` bindings (`unq-only`), and raw open-import lists (`open-imps`).
+  (def- tv-scan-lex-env ((forms any) (cur-mod str) (st vec)) -> vec
+    (if (not (pairp forms))
+      st
+      (let ((f (car forms)) (rem (cdr forms)))
+        (cond
+          ((not (pairp f)) (tv-scan-lex-env rem cur-mod st))
+          ((and (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+           (tv-scan-lex-env rem cur-mod (tv-scan-lex-env (cddr f) (string-downcase (str (cadr f))) st)))
+          ((and (eq (car f) 'export) (pairp (cdr f)))
+           (tv-scan-lex-env rem cur-mod
+             (vec (at st 0) (at st 1) (at st 2) (tv-record-exports (cdr f) cur-mod (at st 3))
+                  (at st 4) (at st 5) (at st 6))))
+          ((eq (car f) 'import)
+           (let ((ir (tv-record-import f cur-mod (at st 4) (at st 5) (at st 6))))
+             (tv-scan-lex-env rem cur-mod
+               (vec (at st 0) (at st 1) (at st 2) (at st 3) (at ir 0) (at ir 1) (at ir 2)))))
+          ((and (symbolp (car f)) (pairp (cdr f)))
+           (let ((h (string-downcase (str (car f)))))
+             (cond
+               ((or (equal h "type") (equal h "newtype"))
+                (let* ((hdr (cadr f))
+                       (raw (tv-decl-hdr-name hdr))
+                       (ar (if (pairp hdr) (fx- (tv-list-len-loop hdr 0) 1) 0))
+                       (rhs (if (and (symbolp hdr) (pairp (cddr f))) (nth 2 f) nil)))
+                  (if (stringp raw)
+                    (let ((qual (if (and (fx> (len cur-mod) 0) (fx< (string-find raw "/" 0) 0))
+                                  (cat cur-mod "/" raw) raw)))
+                      (tv-scan-lex-env rem cur-mod
+                        (vec (put (at st 0) qual ar) (put (at st 1) qual (cons cur-mod rhs))
+                             (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))
+                    (tv-scan-lex-env rem cur-mod st))))
+               ((or (equal h "struct") (equal h "defstruct") (equal h "enum") (equal h "record")
+                    (equal h "union") (equal h "data"))
+                (let* ((hdr (cadr f))
+                       (raw (tv-decl-hdr-name hdr))
+                       (ar (if (pairp hdr) (fx- (tv-list-len-loop hdr 0) 1) 0)))
+                  (if (stringp raw)
+                    (let ((qual (if (and (fx> (len cur-mod) 0) (fx< (string-find raw "/" 0) 0))
+                                  (cat cur-mod "/" raw) raw)))
+                      (tv-scan-lex-env rem cur-mod
+                        (vec (put (at st 0) qual ar) (put (at st 1) qual (cons cur-mod nil))
+                             (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))
+                    (tv-scan-lex-env rem cur-mod st))))
+               ((or (equal h "trait") (equal h "class"))
+                (let ((raw (tv-decl-hdr-name (cadr f))))
+                  (if (stringp raw)
+                    (let ((qual (if (and (fx> (len cur-mod) 0) (fx< (string-find raw "/" 0) 0))
+                                  (cat cur-mod "/" raw) raw)))
+                      (tv-scan-lex-env rem cur-mod
+                        (vec (at st 0) (put (at st 1) qual (cons cur-mod nil))
+                             (if (equal h "trait") (put (at st 2) qual qual) (at st 2))
+                             (at st 3) (at st 4) (at st 5) (at st 6))))
+                    (tv-scan-lex-env rem cur-mod st))))
+               (t (tv-scan-lex-env rem cur-mod st)))))
+          (t (tv-scan-lex-env rem cur-mod st))))))
+
+  ;; Search imported target modules `tms` for an exported declaration matching `base` in `kind-map`.
+  (def- tv-lex-match-mods ((tms (list str)) (base str) (mexp (map str (map str bool))) (kind-map (map str any))) -> any
+    (if (null tms)
+      nil
+      (let* ((tm (car tms))
+             (ex (get-or mexp tm nil))
+             (cand (cat tm "/" base)))
+        (if (and (not (null ex)) (has ex base) (has kind-map cand))
+          cand
+          (tv-lex-match-mods (cdr tms) base mexp kind-map)))))
+
+  ;; Collapse every `unq-only["cm\tsym"] -> (tm ...)` into ONE O(1) `#(win0 win1 win2)` vector in O(total :only tokens).
+  (def- tv-collapse-unq-only ((ks (list str)) (uraw (map str (list str))) (mexp (map str (map str bool)))
+                              (tdecl (map str i64)) (rdecl (map str any)) (trdecl (map str str))
+                              (acc (map str vec))) -> (map str vec)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (tb (string-find k "\t" 0))
+             (base (sub k (fx+ tb 1) (len k)))
+             (tms (get uraw k))
+             (w0 (tv-lex-match-mods tms base mexp tdecl))
+             (w1 (tv-lex-match-mods tms base mexp rdecl))
+             (w2 (tv-lex-match-mods tms base mexp trdecl)))
+        (tv-collapse-unq-only (cdr ks) uraw mexp tdecl rdecl trdecl (put acc k (vec w0 w1 w2))))))
+
+  ;; Add every string in `xs` to HAMT set `acc` in O(|xs|).
+  (def- tv-add-str-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (tv-add-str-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Collect the set of all module names actually open-imported by at least one consumer in O(total open imports).
+  (def- tv-collect-open-targets ((cms (list str)) (raw-open (map str (list str))) (acc (map str bool))) -> (map str bool)
+    (if (null cms) acc (tv-collect-open-targets (cdr cms) raw-open (tv-add-str-set (get raw-open (car cms)) acc))))
+
+  ;; Index ONLY symbols that are exported by an ACTUALLY OPEN-IMPORTED module (`tm in otgt`) AND declared in `rdecl`,
+  ;; producing `#(m-has-exp decl-ebys decl-any-exp)` in strictly O(|rdecl|).
+  (def- tv-index-decl-exports ((ks (list str)) (mexp (map str (map str bool))) (otgt (map str bool))
+                               (mde (map str bool)) (ebys (map str (pair i64 (list str))))
+                               (aexp (map str bool))) -> (vec any)
+    (if (null ks)
+      (vec mde ebys aexp)
+      (let* ((k (car ks))
+             (sl (string-find k "/" 0)))
+        (if (fx<= sl 0)
+          (tv-index-decl-exports (cdr ks) mexp otgt mde ebys aexp)
+          (let* ((tm (sub k 0 sl))
+                 (sym (sub k (fx+ sl 1) (len k)))
+                 (ex (if (has otgt tm) (get-or mexp tm nil) nil)))
+            (if (and (not (null ex)) (has ex sym))
+              (let ((pe (get-or ebys sym (cons 0 nil))))
+                (tv-index-decl-exports (cdr ks) mexp otgt (put mde tm t)
+                  (put ebys sym (cons (fx+ (car pe) 1) (cons tm (cdr pe)))) (put aexp sym t)))
+              (tv-index-decl-exports (cdr ks) mexp otgt mde ebys aexp)))))))
+
+  ;; Join strings with `\t` in O(total bytes) to form canonical profile/order signatures.
+  (def- tv-join-tab ((xs (list str)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (tv-join-tab (cdr xs) (if (null acc) (list (car xs)) (cons (car xs) (cons "\t" acc))))))
+
+  ;; Join integers with `,` in O(total digits) to form canonical ascending exporter-class-set keys.
+  (def- tv-join-ints ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (let ((s (str (car xs))))
+        (tv-join-ints (cdr xs) (if (null acc) (list s) (cons s (cons "," acc)))))))
+
+  ;; Add every integer in `xs` to HAMT set `acc` in O(|xs|).
+  (def- tv-add-int-set ((xs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null xs) acc (tv-add-int-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Record one heavy symbol's global ID + 3-bit `(tdecl, rdecl, trdecl)` kind bitmask on each exporting module `tm`,
+  ;; also recording `(cons sym km)` in `mhexp[tm]` in the same single O(E_heavy) pass.
+  (def- tv-heavy-tag-mods ((emods (list str)) (sym str) (hid i64) (tdecl (map str i64)) (rdecl (map str any))
+                           (trdecl (map str str)) (mhids (map str (list str)))
+                           (mhexp (map str (list (pair str i64))))) -> (pair (map str (list str)) (map str (list (pair str i64))))
+    (if (null emods)
+      (cons mhids mhexp)
+      (let* ((tm (car emods))
+             (cand (cat tm "/" sym))
+             (km (fx+ (if (has tdecl cand) 1 0) (fx+ (if (has rdecl cand) 2 0) (if (has trdecl cand) 4 0))))
+             (tag (cat (str hid) ":" (str km))))
+        (tv-heavy-tag-mods (cdr emods) sym hid tdecl rdecl trdecl
+          (put mhids tm (cons tag (get-or mhids tm nil)))
+          (put mhexp tm (cons (cons sym km) (get-or mhexp tm nil)))))))
+
+  ;; Collect heavy colliding symbols (`|exporters(sym)| > 8`) and build exact per-module heavy export profiles
+  ;; in strictly O(E) (returning `#(hsym mhids mhexp)`).
+  (def- tv-collect-heavy-mods ((ks (list str)) (ebys (map str (pair i64 (list str)))) (hid i64)
+                               (tdecl (map str i64)) (rdecl (map str any)) (trdecl (map str str))
+                               (hsym (map str bool)) (mhids (map str (list str)))
+                               (mhexp (map str (list (pair str i64))))) -> (vec any)
+    (if (null ks)
+      (vec hsym mhids mhexp)
+      (let* ((sym (car ks))
+             (pe (get ebys sym)))
+        (if (fx> (car pe) 8)
+          (let ((tr (tv-heavy-tag-mods (cdr pe) sym hid tdecl rdecl trdecl mhids mhexp)))
+            (tv-collect-heavy-mods (cdr ks) ebys (fx+ hid 1) tdecl rdecl trdecl
+              (put hsym sym t) (car tr) (cdr tr)))
+          (tv-collect-heavy-mods (cdr ks) ebys hid tdecl rdecl trdecl hsym mhids mhexp)))))
+
+  ;; Intern each module's heavy export profile ONCE into compact integer class ID `meid[tm] -> cid` (`0..C-1`) in O(E_heavy),
+  ;; also returning `reps` (one `(cons cid tm)` representative per class in strictly descending `cid` order `C-1..0`).
+  (def- tv-finalize-esigs ((tms (list str)) (mhids (map str (list str))) (s2id (map str i64))
+                           (next-id i64) (meid (map str i64))
+                           (reps (list (pair i64 str)))) -> (pair (map str i64) (list (pair i64 str)))
+    (if (null tms)
+      (cons meid reps)
+      (let* ((tm (car tms))
+             (sig (tv-join-tab (get mhids tm) nil))
+             (ex (get-or s2id sig -1)))
+        (if (fx>= ex 0)
+          (tv-finalize-esigs (cdr tms) mhids s2id next-id (put meid tm ex) reps)
+          (tv-finalize-esigs (cdr tms) mhids (put s2id sig next-id) (fx+ next-id 1)
+            (put meid tm next-id) (cons (cons next-id tm) reps))))))
+
+  ;; Accumulate one representative class `cid`'s heavy `(sym . km)` exports into per-kind ascending class-ID lists.
+  (def- tv-add-rep-cids ((cid i64) (xs (list (pair str i64))) (c0 (map str (list i64)))
+                         (c1 (map str (list i64))) (c2 (map str (list i64)))) -> (vec any)
+    (if (null xs)
+      (vec c0 c1 c2)
+      (let* ((e (car xs)) (sym (car e)) (km (cdr e))
+             (n0 (if (fx= (fxand km 1) 1) (put c0 sym (cons cid (get-or c0 sym nil))) c0))
+             (n1 (if (fx= (fxand km 2) 2) (put c1 sym (cons cid (get-or c1 sym nil))) c1))
+             (n2 (if (fx= (fxand km 4) 4) (put c2 sym (cons cid (get-or c2 sym nil))) c2)))
+        (tv-add-rep-cids cid (cdr xs) n0 n1 n2))))
+
+  ;; Walk class representatives in descending `cid` order (`C-1..0`) so every `(sym, kind)` class-ID list is automatically
+  ;; strictly ascending and duplicate-free in O(E_heavy) without sorting or dedup maps.
+  (def- tv-build-kind-cids ((reps (list (pair i64 str))) (mhexp (map str (list (pair str i64))))
+                            (c0 (map str (list i64))) (c1 (map str (list i64)))
+                            (c2 (map str (list i64)))) -> (vec any)
+    (if (null reps)
+      (vec c0 c1 c2)
+      (let* ((r (car reps))
+             (nxt (tv-add-rep-cids (car r) (get mhexp (cdr r)) c0 c1 c2)))
+        (tv-build-kind-cids (cdr reps) mhexp (at nxt 0) (at nxt 1) (at nxt 2)))))
+
+  ;; Intern one `(sym, kind)` ascending `cids` list: returns `#(esid entry es2id next-es es-meta)` where `esid` is
+  ;; `-1` when `n-cl <= 8` (`entry` is `nil` or `(cons n-cl cids)`) or compact `i64` `>= 0` (`entry` = `esid`).
+  (def- tv-intern-cids ((cids (list i64)) (es2id (map str i64)) (next-es i64)
+                        (es-meta (map i64 vec))) -> (vec any)
+    (let ((n-cl (len cids)))
+      (cond
+        ((fx= n-cl 0) (vec -1 nil es2id next-es es-meta))
+        ((fx<= n-cl 8) (vec -1 (cons n-cl cids) es2id next-es es-meta))
+        (t
+         (let* ((key (tv-join-ints cids nil))
+                (ex (get-or es2id key -1)))
+           (if (fx>= ex 0)
+             (vec ex ex es2id next-es es-meta)
+             (vec next-es next-es (put es2id key next-es) (fx+ next-es 1)
+               (put es-meta next-es (vec n-cl cids (tv-add-int-set cids (map)))))))))))
+
+  ;; Build `#(esym es-meta chsym)` across all heavy symbols in strictly O(E_heavy), interning shared exporter-class sets
+  ;; (`n-cl > 8`) into compact integer `esid`s so symbols with identical exporter profiles share one cache entry per `oid`.
+  (def- tv-build-esets ((ks (list str)) (c0 (map str (list i64))) (c1 (map str (list i64)))
+                        (c2 (map str (list i64))) (es2id (map str i64)) (next-es i64)
+                        (es-meta (map i64 vec)) (esym (map str vec))
+                        (chsym (map str (list i64)))) -> (vec any)
+    (if (null ks)
+      (vec esym es-meta chsym)
+      (let* ((sym (car ks))
+             (r0 (tv-intern-cids (get-or c0 sym nil) es2id next-es es-meta))
+             (id0 (at r0 0)) (e0 (at r0 1))
+             (r1 (tv-intern-cids (get-or c1 sym nil) (at r0 2) (at r0 3) (at r0 4)))
+             (id1 (at r1 0)) (e1 (at r1 1))
+             (r2 (tv-intern-cids (get-or c2 sym nil) (at r1 2) (at r1 3) (at r1 4)))
+             (id2 (at r2 0)) (e2 (at r2 1))
+             (l0 (if (fx>= id0 0) (list id0) nil))
+             (l1 (if (and (fx>= id1 0) (not (fx= id1 id0))) (cons id1 l0) l0))
+             (l2 (if (and (fx>= id2 0) (not (fx= id2 id0)) (not (fx= id2 id1))) (cons id2 l1) l1))
+             (ch1 (if (null l2) chsym (put chsym sym l2))))
+        (tv-build-esets (cdr ks) c0 c1 c2 (at r2 2) (at r2 3) (at r2 4)
+          (put esym sym (vec e0 e1 e2)) ch1))))
+
+  ;; Assign ascending integer ranks `0..k-1` to deduplicated open-imported modules (oldest -> newest).
+  (def- tv-assign-open-ranks ((asc (list str)) (rk i64) (rm (map str i64))) -> (map str i64)
+    (if (null asc) rm (tv-assign-open-ranks (cdr asc) (fx+ rk 1) (put rm (car asc) rk))))
+
+  ;; Normalize one consumer's newest-first open imports in O(|open|): builds ascending rank map `rm` over all
+  ;; exporting open imports AND extracts `hnf` (`(list (pair i64 str))` of `(cid . tm)`, newest-first, deduplicated by
+  ;; integer `meid[tm]`) plus canonical `osig`.
+  (def- tv-norm-open-list ((tms (list str)) (mde (map str bool)) (meid (map str i64))
+                           (seen (map str bool)) (kept (list str)) (hseen (map i64 bool))
+                           (hrev (list (pair i64 str))) (hnrev (list str)) (hlen i64)) -> (vec any)
+    (if (null tms)
+      (let* ((rm (tv-assign-open-ranks kept 0 (map)))
+             (hnf (reverse hrev))
+             (osig (if (fx> hlen 0) (tv-join-tab (reverse hnrev) nil) "")))
+        (vec rm hnf hlen osig))
+      (let ((tm (car tms)))
+        (if (or (has seen tm) (not (has mde tm)))
+          (tv-norm-open-list (cdr tms) mde meid seen kept hseen hrev hnrev hlen)
+          (let ((eid (get-or meid tm -1)))
+            (if (and (fx>= eid 0) (not (has hseen eid)))
+              (tv-norm-open-list (cdr tms) mde meid (put seen tm t) (cons tm kept)
+                (put hseen eid t) (cons (cons eid tm) hrev) (cons tm hnrev) (fx+ hlen 1))
+              (tv-norm-open-list (cdr tms) mde meid (put seen tm t) (cons tm kept) hseen hrev hnrev hlen)))))))
+
+  ;; Build newest-first class rank map `cmap[cid] -> (cons desc-rank newest-tm)` over deduplicated `hnf` in O(hlen).
+  (def- tv-build-cmap ((hnf (list (pair i64 str))) (rk i64) (cm (map i64 (pair i64 str)))) -> (map i64 (pair i64 str))
+    (if (null hnf)
+      cm
+      (let ((e (car hnf)))
+        (tv-build-cmap (cdr hnf) (fx- rk 1) (put cm (car e) (cons rk (cdr e)))))))
+
+  ;; Normalize all consumers' open imports into `#(ork coid hlists)` in strictly O(I), interning each distinct `osig`
+  ;; ONCE into compact integer `oid` and storing `#(hlen hnf cmap)` per distinct `oid`.
+  (def- tv-normalize-all-opens ((cms (list str)) (raw-open (map str (list str))) (mde (map str bool))
+                                (meid (map str i64)) (ork (map str (map str i64))) (coid (map str i64))
+                                (o2id (map str i64)) (next-oid i64)
+                                (hlists (map i64 vec))) -> (vec any)
+    (if (null cms)
+      (vec ork coid hlists)
+      (let* ((cm (car cms))
+             (r (tv-norm-open-list (get raw-open cm) mde meid (map) nil (map) nil nil 0))
+             (rm (at r 0))
+             (hnf (at r 1))
+             (hlen (at r 2))
+             (osig (at r 3))
+             (ork1 (if (fx> (len rm) 0) (put ork cm rm) ork)))
+        (if (fx> hlen 0)
+          (let ((ex (get-or o2id osig -1)))
+            (if (fx>= ex 0)
+              (tv-normalize-all-opens (cdr cms) raw-open mde meid ork1 (put coid cm ex) o2id next-oid hlists)
+              (let ((cmap (tv-build-cmap hnf hlen (map))))
+                (tv-normalize-all-opens (cdr cms) raw-open mde meid ork1 (put coid cm next-oid)
+                  (put o2id osig next-oid) (fx+ next-oid 1)
+                  (put hlists next-oid (vec hlen hnf cmap))))))
+          (tv-normalize-all-opens (cdr cms) raw-open mde meid ork1 coid o2id next-oid hlists)))))
+
+  ;; Add unseen `esid`s from a 1..3-element list into per-`oid` query accumulator `(cons qset qlist)`.
+  (def- tv-add-qesids ((eids (list i64)) (qset (map i64 bool)) (qlist (list i64))) -> (pair (map i64 bool) (list i64))
+    (if (null eids)
+      (cons qset qlist)
+      (let ((eid (car eids)))
+        (if (has qset eid)
+          (tv-add-qesids (cdr eids) qset qlist)
+          (tv-add-qesids (cdr eids) (put qset eid t) (cons eid qlist))))))
+
+  ;; Collect distinct cache-eligible exporter-class-set IDs (`esid`) per consumer's integer `oid` in one O(AST) walk.
+  (def- tv-collect-hq-stack ((stack (list any)) (chsym (map str (list i64))) (qset (map i64 bool))
+                             (qlist (list i64))) -> (pair (map i64 bool) (list i64))
+    (if (null stack)
+      (cons qset qlist)
+      (let ((cur (car stack)) (rest (cdr stack)))
+        (cond
+          ((pairp cur) (tv-collect-hq-stack (cons (car cur) (cons (cdr cur) rest)) chsym qset qlist))
+          ((and (symbolp cur) (not (null cur)))
+           (let* ((low (string-downcase (str cur)))
+                  (eids (if (fx< (string-find low "/" 0) 0) (get-or chsym low nil) nil)))
+             (if (null eids)
+               (tv-collect-hq-stack rest chsym qset qlist)
+               (let ((nxt (tv-add-qesids eids qset qlist)))
+                 (tv-collect-hq-stack rest chsym (car nxt) (cdr nxt))))))
+          (t (tv-collect-hq-stack rest chsym qset qlist))))))
+
+  ;; Walk top-level + module bodies merging cache-eligible `esid` queries by shared integer `oid` (only when `hlen > 8`).
+  (def- tv-collect-heavy-queries ((forms any) (cm str) (coid (map str i64)) (hlists (map i64 vec))
+                                  (chsym (map str (list i64)))
+                                  (hqmap (map i64 (pair (map i64 bool) (list i64))))) -> (map i64 (pair (map i64 bool) (list i64)))
+    (if (not (pairp forms))
+      hqmap
+      (let ((f (car forms)) (rem (cdr forms)))
+        (cond
+          ((not (pairp f)) (tv-collect-heavy-queries rem cm coid hlists chsym hqmap))
+          ((and (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+           (tv-collect-heavy-queries rem cm coid hlists chsym
+             (tv-collect-heavy-queries (cddr f) (string-downcase (str (cadr f))) coid hlists chsym hqmap)))
+          ((or (eq (car f) 'export) (eq (car f) 'import))
+           (tv-collect-heavy-queries rem cm coid hlists chsym hqmap))
+          (t
+           (let ((oid (get-or coid cm -1)))
+             (if (or (fx< oid 0) (fx<= (at (get hlists oid) 0) 8))
+               (tv-collect-heavy-queries rem cm coid hlists chsym hqmap)
+               (let* ((prev (get-or hqmap oid (cons (map) nil)))
+                      (nxt (tv-collect-hq-stack (list f) chsym (car prev) (cdr prev))))
+                 (tv-collect-heavy-queries rem cm coid hlists chsym (put hqmap oid nxt))))))))))
+
+  ;; Search reverse-indexed exporting modules `emods` for the highest-rank open import in `rmap` matching `base` in `kind-map`.
+  (def- tv-lex-match-exporters ((emods (list str)) (base str) (rmap (map str i64))
+                                (kind-map (map str any)) (best-rk i64) (best-cand any)) -> any
+    (if (null emods)
+      best-cand
+      (let* ((tm (car emods))
+             (rk (get-or rmap tm -1)))
+        (if (and (fx> rk best-rk) (has kind-map (cat tm "/" base)))
+          (tv-lex-match-exporters (cdr emods) base rmap kind-map rk (cat tm "/" base))
+          (tv-lex-match-exporters (cdr emods) base rmap kind-map best-rk best-cand)))))
+
+  ;; Search exact kind-filtered exporting profile classes `cids` against consumer's newest-first `cmap` in O(|cids|),
+  ;; returning the winning module name `str` (zero string allocations inside the loop).
+  (def- tv-lex-match-cids ((cids (list i64)) (cmap (map i64 (pair i64 str)))
+                           (best-rk i64) (best-tm any)) -> any
+    (if (null cids)
+      best-tm
+      (let ((hit (get-or cmap (car cids) nil)))
+        (if (and (pairp hit) (fx> (car hit) best-rk))
+          (tv-lex-match-cids (cdr cids) cmap (car hit) (cdr hit))
+          (tv-lex-match-cids (cdr cids) cmap best-rk best-tm)))))
+
+  ;; Resolve interned exporter-class-set `em = #(n-cl cids cid-set)` over `hnf` (`(list (pair i64 str))`):
+  ;; probes newest-first hits up to `budget` via O(1) integer set `cid-set` (zero string concat), then chooses `min(rem-h, n-cl)`.
+  (def- tv-lex-match-esid ((hnf (list (pair i64 str))) (rem-h i64) (em vec)
+                           (cmap (map i64 (pair i64 str))) (budget i64)) -> any
+    (cond
+      ((null hnf) nil)
+      ((and (fx<= budget 0) (fx< (at em 0) rem-h))
+       (tv-lex-match-cids (at em 1) cmap -1 nil))
+      (t
+       (let ((e (car hnf)))
+         (if (has (at em 2) (car e))
+           (cdr e)
+           (tv-lex-match-esid (cdr hnf) (fx- rem-h 1) em cmap (fx- budget 1)))))))
+
+  ;; Populate shared `(oid, esid)` heavy cache `hc` (O(1)-byte keys, winning module name values) for one `oid`'s `esid`s.
+  (def- tv-precache-oid-esids ((oid-s str) (eids (list i64)) (hnf (list (pair i64 str))) (hlen i64)
+                               (cmap (map i64 (pair i64 str))) (es-meta (map i64 vec))
+                               (hc (map str str))) -> (map str str)
+    (if (null eids)
+      hc
+      (let* ((eid (car eids))
+             (win (tv-lex-match-esid hnf hlen (get es-meta eid) cmap 8))
+             (hc1 (put hc (cat oid-s "\t" (str eid)) (if (stringp win) win ""))))
+        (tv-precache-oid-esids oid-s (cdr eids) hnf hlen cmap es-meta hc1))))
+
+  ;; Pre-cache heavy queries across all distinct `(oid, esid)` pairs having both `hlen > 8` and `n-cl > 8`.
+  (def- tv-build-heavy-cache ((oids (list i64)) (hqmap (map i64 (pair (map i64 bool) (list i64))))
+                              (hlists (map i64 vec)) (es-meta (map i64 vec))
+                              (hc (map str str))) -> (map str str)
+    (if (null oids)
+      hc
+      (let* ((oid (car oids))
+             (hl (get hlists oid))
+             (eids (cdr (get hqmap oid)))
+             (hc1 (tv-precache-oid-esids (str oid) eids (at hl 1) (at hl 0) (at hl 2) es-meta hc)))
+        (tv-build-heavy-cache (cdr oids) hqmap hlists es-meta hc1))))
+
+  ;; Export-aware lexical name resolver matching `src/xa_comp_mac_hygiene.aln:571-665`.
+  ;; Strictly O(1) for ALL qualified aliases, ALL `:only` imports, ALL unique/low-collision (`ec <= 8`) open imports,
+  ;; ALL low-profile-class heavy imports (`n-cl <= 8` or `hlen <= 8`), and ALL cached `(oid, esid)` heavy collisions.
+  (def- tv-lex-resolve ((env vec) (cur-mod any) (sym str) (kind-id i64)) -> any
+    (let* ((cm (if (stringp cur-mod) cur-mod ""))
+           (low (string-downcase sym))
+           (kind-map (at env kind-id))
+           (sl (string-find low "/" 0))
+           (mexp (at env 3)))
+      (if (fx>= sl 0)
+        (let* ((pfx (sub low 0 sl))
+               (base (sub low (fx+ sl 1) (len low)))
+               (arec (get-or (at env 4) (cat cm "\t" pfx) nil)))
+          (cond
+            ((vecp arec)
+             (let* ((tm (at arec 0))
+                    (ex (get-or mexp tm nil))
+                    (cand (cat tm "/" base)))
+               (if (and (not (null ex)) (has ex base) (or (at arec 1) (has (at arec 2) base)) (has kind-map cand))
+                 cand
+                 nil)))
+            ((and (fx> (len cm) 0) (equal pfx cm)) (if (has kind-map low) low nil))
+            (t
+             (let ((ex (get-or mexp pfx nil)))
+               (if (and (not (null ex)) (has ex base) (has kind-map low)) low nil)))))
+        (let ((loc (if (fx> (len cm) 0) (cat cm "/" low) "")))
+          (cond
+            ((and (fx> (len cm) 0) (has kind-map loc)) loc)
+            (t
+             (let* ((uvec (get-or (at env 5) (cat cm "\t" low) nil))
+                    (h1 (if (vecp uvec) (at uvec kind-id) nil)))
+               (if (stringp h1)
+                 h1
+                 (let* ((e-ent (get-or (at env 9) low nil))
+                        (rmap (if (null e-ent) nil (get-or (at env 10) cm nil)))
+                        (h2
+                          (if (null rmap)
+                            nil
+                            (let ((ec (car e-ent)) (emods (cdr e-ent)))
+                              (cond
+                                ((fx= ec 1)
+                                 (let* ((tm (car emods)) (cand (cat tm "/" low)))
+                                   (if (and (has rmap tm) (has kind-map cand)) cand nil)))
+                                ((fx<= ec 8)
+                                 (tv-lex-match-exporters emods low rmap kind-map -1 nil))
+                                (t
+                                 (let ((oid (get-or (at env 6) cm -1)))
+                                   (if (fx< oid 0)
+                                     nil
+                                     (let* ((hp (at env 11))
+                                            (hl (get-or (at hp 0) oid nil))
+                                            (ev (get-or (at hp 2) low nil))
+                                            (ke (if (vecp ev) (at ev kind-id) nil)))
+                                       (cond
+                                         ((or (null hl) (null ke)) nil)
+                                         ((pairp ke)
+                                          (let ((tm (tv-lex-match-cids (cdr ke) (at hl 2) -1 nil)))
+                                            (if (stringp tm) (cat tm "/" low) nil)))
+                                         ((fx<= (at hl 0) 8)
+                                          (let ((tm (tv-lex-match-esid (at hl 1) (at hl 0) (get (at hp 3) ke) (at hl 2) 8)))
+                                            (if (stringp tm) (cat tm "/" low) nil)))
+                                         (t
+                                          (let ((ch (get-or (at hp 1) (cat (str oid) "\t" (str ke)) nil)))
+                                            (if (stringp ch)
+                                              (if (fx> (len ch) 0) (cat ch "/" low) nil)
+                                              (let ((tm (tv-lex-match-esid (at hl 1) (at hl 0) (get (at hp 3) ke) (at hl 2) 8)))
+                                                (if (stringp tm) (cat tm "/" low) nil)))))))))))))))
+                   (cond
+                     ((stringp h2) h2)
+                     ((has kind-map low) low)
+                     (t nil)))))))))))
+
+  ;; Look up declared constructor arity for `ts` inside lexical module `cur-mod`.
+  ;; Accepts either an O(N) `tv-lex-env` vector (preferred) or a legacy `(map str i64)`.
+  (def- tv-tmap-arity ((ts str) (cur-mod any) (tmap any)) -> i64
+    (cond
+      ((tv-lex-env-p tmap)
+       (let ((k (tv-lex-resolve tmap cur-mod ts 0)))
+         (if (stringp k) (get (at tmap 0) k) -1)))
+      ((and (stringp cur-mod) (fx> (len cur-mod) 0) (has tmap (cat cur-mod "/" ts)))
+       (get tmap (cat cur-mod "/" ts)))
+      (t (get-or tmap ts -1))))
+
+  ;; True when `ty` has Alien's 3-element inline refinement shape `(Base binder pred ...)` inside lexical module `cur-mod`
+  ;; (excluding built-in constructors and lexically declared or exported imported generic constructors).
+  (def tv-inline-refinement-in-p ((ty any) (cur-mod any) (tmap any)) -> bool
+    (and (pairp ty) (tv-proper-list-p ty) (fx>= (tv-list-len-loop ty 0) 3)
+         (symbolp (car ty)) (not (null (car ty)))
+         (let* ((hd (string-downcase (str (car ty))))
+                (hb (tv-base-name hd))
+                (ar (tv-tmap-arity hd cur-mod tmap)))
+           (and (not (tv-builtin-ctor-p hd))
+                (not (tv-builtin-ctor-p hb))
+                (not (fx> ar 0))))
+         (symbolp (cadr ty)) (not (null (cadr ty)))
+         (not (fx= (at (str (cadr ty)) 0) 58))
+         (pairp (nth 2 ty))))
+
+  ;; True when `ty` has Alien's 3-element inline refinement shape `(Base binder pred ...)` (top-level wrapper).
+  (def tv-inline-refinement-p ((ty any) (tmap any)) -> bool
+    (tv-inline-refinement-in-p ty "" tmap))
+
+  ;; True when string `s` is a member of `xs` (O(1) on `(map str bool)` binder sets, linear fallback on lists).
+  (def tv-str-in-list-p ((s str) (xs any)) -> bool
+    (cond
+      ((mapp xs) (has xs s))
+      ((not (pairp xs)) nil)
+      ((equal s (car xs)) t)
+      (t (tv-str-in-list-p s (cdr xs)))))
+
+  ;; Collect downcased type-parameter names from `(tp ...)` into an O(1) `(map str bool)` binder set.
+  (def- tv-collect-sym-tparams ((xs any) (acc (map str bool))) -> (map str bool)
+    (cond
+      ((not (pairp xs)) acc)
+      ((and (symbolp (car xs)) (not (null (car xs))))
+       (let ((s (string-downcase (str (car xs)))))
+         (if (and (fx> (len s) 0) (fx= (at s 0) 58))
+           acc
+           (tv-collect-sym-tparams (cdr xs) (put acc s t)))))
+      ((and (pairp (car xs)) (symbolp (car (car xs))) (not (null (car (car xs)))))
+       (tv-collect-sym-tparams (cdr xs) (put acc (string-downcase (str (car (car xs)))) t)))
+      (t (tv-collect-sym-tparams (cdr xs) acc))))
+
+  ;; Collect downcased type-parameter names bound by a trait or generic `def` header `(Name tp ...)` as a `(map str bool)` set.
+  (def tv-hdr-tparams ((hdr any)) -> (map str bool)
+    (if (pairp hdr) (tv-collect-sym-tparams (cdr hdr) (map)) (map)))
+
+  ;; Collect downcased type-parameter names bound by a parameterized `(impl (tp ...) ...)` as a `(map str bool)` set.
+  (def tv-pimpl-tparams ((f any)) -> (map str bool)
+    (if (tv-param-impl-p f) (tv-collect-sym-tparams (cadr f) (map)) (map)))
+
+  ;; True when a trait or generic `def` header `(Name tp ...)` binds a type parameter spelled `result`.
+  (def tv-hdr-has-result-tp-p ((hdr any)) -> bool
+    (tv-str-in-list-p "result" (tv-hdr-tparams hdr)))
+
+  ;; True when a parameterized `(impl (tp ...) ...)` binds a type parameter spelled `result`.
+  (def tv-pimpl-has-result-tp-p ((f any)) -> bool
+    (tv-str-in-list-p "result" (tv-pimpl-tparams f)))
+
+  ;; True when return/parameter type `rawret` carries an inline 2-element `(Base pred)` or 3-element `(Base v pred)`
+  ;; refinement in `cur-mod`, respecting `res-is-tp` (when `result` is bound as an enclosing type parameter).
+  (def tv-ret-has-refinement-tp-p ((rawret any) (cur-mod any) (tmap any) (res-is-tp bool)) -> bool
+    (cond
+      ((tv-inline-refinement-in-p rawret cur-mod tmap) t)
+      ((and (pairp rawret) (tv-proper-list-p rawret) (fx= (tv-list-len-loop rawret 0) 2))
+       (let* ((t0 (car rawret))
+              (p0 (cadr rawret))
+              (ment (and (not res-is-tp) (tv-mentions-result-p p0))))
+         (cond
+           ((not (pairp p0)) nil)
+           ((not (symbolp t0)) t)
+           (t
+            (let* ((ts (string-downcase (str t0)))
+                   (ar (tv-tmap-arity ts cur-mod tmap)))
+              (cond
+                ((or (equal ts "values") (equal ts "fn") (equal ts "struct")
+                     (equal ts "record") (equal ts "!record") (equal ts "?")
+                     (equal ts "tuple") (equal ts "or") (equal ts "pid"))
+                 nil)
+                ((fx> ar 0) ment)
+                ((tv-unary-container-p ts) (or ment (tv-pred-head-p p0)))
+                (t t)))))))
+      (t nil)))
+
+  ;; True when return/parameter type `rawret` carries an inline 2-element `(Base pred)` or 3-element `(Base v pred)` refinement in `cur-mod`.
+  (def tv-ret-has-refinement-in-p ((rawret any) (cur-mod any) (tmap any)) -> bool
+    (tv-ret-has-refinement-tp-p rawret cur-mod tmap nil))
+
+  ;; True when return/parameter type `rawret` carries an inline refinement (top-level wrapper).
+  (def tv-ret-has-refinement-p ((rawret any) (tmap any)) -> bool
+    (tv-ret-has-refinement-in-p rawret "" tmap))
+
+  ;; Parse `:as <alias>` and `:only (<sym> ...)` clauses of an `(import m ...)` directive into `#(alias onlys has-only)`.
+  (def- tv-parse-imp-opts ((opts any) (alias any) (onlys (list any)) (has-only bool)) -> (vec any)
+    (if (not (pairp opts))
+      (vec alias onlys has-only)
+      (let ((kw (car opts)))
+        (if (and (symbolp kw) (pairp (cdr opts)))
+          (let ((ks (string-downcase (str kw))))
+            (cond
+              ((equal ks ":as")
+               (let ((al (if (symbolp (cadr opts)) (string-downcase (str (cadr opts))) alias)))
+                 (tv-parse-imp-opts (cddr opts) al onlys has-only)))
+              ((equal ks ":only")
+               (let ((ol (if (tv-proper-list-p (cadr opts)) (cadr opts) onlys)))
+                 (tv-parse-imp-opts (cddr opts) alias ol t)))
+              (t (vec alias onlys has-only))))
+          (vec alias onlys has-only)))))
+
+  ;; Memoized cycle-safe check whether canonical declared type `nm` resolves to a refined type under export-aware `env`
+  ;; (uses slot-11 pre-cached `rcache` in O(1) across BOTH constructor-arity and alias-target lookups).
+  (def- tv-alias-refined-memo ((nm str) (env vec) (vis (map str bool)) (memo (map str bool))) -> (pair bool (map str bool))
+    (let ((defs (at env 1)))
+      (cond
+        ((has memo nm) (cons (get memo nm) memo))
+        ((or (has vis nm) (not (has defs nm))) (cons nil memo))
+        (t
+         (let* ((ent (get defs nm))
+                (owner (car ent))
+                (rhs (cdr ent)))
+           (cond
+             ((null rhs) (cons nil (put memo nm nil)))
+             ((tv-ret-has-refinement-in-p rhs owner env) (cons t (put memo nm t)))
+             ((and (symbolp rhs) (not (null rhs)))
+              (let ((nxt (tv-lex-resolve env owner (str rhs) 1)))
+                (if (not (stringp nxt))
+                  (cons nil (put memo nm nil))
+                  (let ((res (tv-alias-refined-memo nxt env (put vis nm t) memo)))
+                    (cons (car res) (put (cdr res) nm (car res)))))))
+             (t (cons nil (put memo nm nil)))))))))
+
+  ;; Populate memoized refined-alias truth map over all declared keys in O(N) total hops.
+  (def- tv-resolve-refined-aliases ((ks (list str)) (env vec) (memo (map str bool))) -> (map str bool)
+    (if (null ks)
+      memo
+      (let ((res (tv-alias-refined-memo (car ks) env (map) memo)))
+        (tv-resolve-refined-aliases (cdr ks) env (cdr res)))))
+
+  ;; Build complete export-aware lexical environment
+  ;; `#(tdecl rdecl trdecl mexp as-map ucol cosig any-exp rmemo exp-by-sym open-rank hpack)`:
+  ;; Strictly O(E + I) preprocessing with zero membership materialization; O(1) resolution for all qualified aliases,
+  ;; `:only` imports, low-collision (`ec <= 8`) open imports, and `osig`-shared `esig`-deduplicated heavy collisions.
+  (def tv-build-lex-env ((forms any)) -> vec
+    (let* ((st0 (vec (map) (map) (map) (map) (map) (map) (map)))
+           (st1 (tv-scan-lex-env forms "" st0))
+           (tdecl (at st1 0))
+           (rdecl (at st1 1))
+           (trdecl (at st1 2))
+           (mexp (at st1 3))
+           (as-map (at st1 4))
+           (ucol (tv-collapse-unq-only (map-keys (at st1 5)) (at st1 5) mexp tdecl rdecl trdecl (map)))
+           (raw-open (at st1 6))
+           (otgt (tv-collect-open-targets (map-keys raw-open) raw-open (map)))
+           (dix (tv-index-decl-exports (map-keys rdecl) mexp otgt (map) (map) (map)))
+           (mde (at dix 0))
+           (ebys (at dix 1))
+           (aexp (at dix 2))
+           (hcol (tv-collect-heavy-mods (map-keys ebys) ebys 0 tdecl rdecl trdecl (map) (map) (map)))
+           (hsym0 (at hcol 0))
+           (mhids (at hcol 1))
+           (mhexp (at hcol 2))
+           (fep (if (fx> (len mhids) 0) (tv-finalize-esigs (map-keys mhids) mhids (map) 0 (map) nil) (cons (map) nil)))
+           (meid (car fep))
+           (reps (cdr fep))
+           (kc (if (null reps) (vec (map) (map) (map)) (tv-build-kind-cids reps mhexp (map) (map) (map))))
+           (esb (if (fx> (len hsym0) 0)
+                  (tv-build-esets (map-keys hsym0) (at kc 0) (at kc 1) (at kc 2) (map) 0 (map) (map) (map))
+                  (vec (map) (map) (map))))
+           (esym (at esb 0))
+           (es-meta (at esb 1))
+           (chsym (at esb 2))
+           (nop (tv-normalize-all-opens (map-keys raw-open) raw-open mde meid (map) (map) (map) 0 (map)))
+           (ork (at nop 0))
+           (coid (at nop 1))
+           (hlists (at nop 2))
+           (hc (if (and (fx> (len chsym) 0) (fx> (len hlists) 0))
+                 (let ((hqm (tv-collect-heavy-queries forms "" coid hlists chsym (map))))
+                   (tv-build-heavy-cache (map-keys hqm) hqm hlists es-meta (map)))
+                 (map)))
+           (hpack (vec hlists hc esym es-meta))
+           (st2 (vec tdecl rdecl trdecl mexp as-map ucol coid aexp (map) ebys ork hpack))
+           (rmemo (tv-resolve-refined-aliases (map-keys rdecl) st2 (map))))
+      (vec tdecl rdecl trdecl mexp as-map ucol coid aexp rmemo ebys ork hpack)))
+
+  ;; Resolve a trait symbol `sym` inside lexical module `cur-mod` through export-aware `env` (handling `:as`, `:only`,
+  ;; open imports, local shadowing, and top-level/stdlib traits).
+  (def tv-resolve-trait ((sym any) (cur-mod any) (env any)) -> str
+    (let ((low (string-downcase (str sym))))
+      (if (tv-lex-env-p env)
+        (let ((hit (tv-lex-resolve env cur-mod low 2)))
+          (if (stringp hit) hit low))
+        low)))
+
+  ;; Collect export-aware lexical type arities as an O(AST) `tv-lex-env` (zero quadratic import fan-out).
+  (def tv-collect-type-arities ((forms any) (acc any)) -> vec
+    (tv-build-lex-env forms))
+
+  ;; Collect export-aware lexical refined aliases as an O(AST) `tv-lex-env` (zero quadratic import fan-out).
+  (def tv-collect-refined-aliases ((forms any) (tmap any)) -> vec
+    (if (tv-lex-env-p tmap) tmap (tv-build-lex-env forms)))
+
+  ;; True when type symbol `ty` referenced in lexical module `cur-mod` (nil or "" for top-level) names a refined alias in `ra`.
+  ;; Accepts either an O(N) `tv-lex-env` vector (export-aware) or a legacy `(map str bool)`.
+  (def tv-alias-is-refined-p ((ty any) (cur-mod any) (ra any)) -> bool
+    (if (and (symbolp ty) (not (null ty)))
+      (let ((nm (string-downcase (str ty))))
+        (cond
+          ((tv-lex-env-p ra)
+           (let ((k (tv-lex-resolve ra cur-mod nm 1)))
+             (if (stringp k) (get-or (at ra 8) k nil) nil)))
+          ((and (stringp cur-mod) (fx> (len cur-mod) 0) (has ra (cat cur-mod "/" nm)))
+           (get ra (cat cur-mod "/" nm)))
+          (t (get-or ra nm nil))))
+      nil))
+
+  ;; True when type symbol `ty` in `cur-mod` names a refined alias in `ra`, respecting shadowed trait/pimpl type parameters `tps`.
+  (def tv-alias-is-refined-tp-p ((ty any) (cur-mod any) (ra any) (tps any)) -> bool
+    (if (and (symbolp ty) (not (null ty)) (tv-str-in-list-p (string-downcase (str ty)) tps))
+      nil
+      (tv-alias-is-refined-p ty cur-mod ra)))
+
+  ;; Skip an optional leading capability spec `(![cap ...])` or `!cap` between return type and contract clauses.
+  (def- tv-skip-cap-spec ((xs any)) -> any
+    (if (not (pairp xs))
+      xs
+      (let ((h (car xs)))
+        (cond
+          ((and (symbolp h) (not (null h)) (fx= (at (str h) 0) 33)) (tv-skip-cap-spec (cdr xs)))
+          ((and (pairp h) (symbolp (car h)) (not (null (car h))) (fx= (at (str (car h)) 0) 33))
+           (tv-skip-cap-spec (cdr xs)))
+          (t xs)))))
+
+  ;; True when leading contract clauses contain any `requires`, `ensures`, or `decreases` form.
+  (def- tv-has-clause-p ((xs any)) -> bool
+    (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs)))
+         (let ((hd (string-downcase (str (car (car xs))))))
+           (or (equal hd "ensures") (equal hd "requires") (equal hd "decreases")))))
+
+  ;; True when parameter list contains a 3-element `(x ty pred)`, inline refinement, or unshadowed refined type alias
+  ;; in `cur-mod`, respecting `res-is-tp` (for `result` type param) and shadowed trait/pimpl type parameters `tps`.
+  (def tv-params-refined-tp-p ((params any) (cur-mod any) (tmap any) (ra any) (res-is-tp bool) (tps any)) -> bool
+    (if (not (pairp params))
+      nil
+      (let ((p (car params)))
+        (if (and (pairp p) (pairp (cdr p))
+                 (or (and (pairp (cddr p)) (null (cdr (cddr p))) (pairp (nth 2 p)))
+                     (let ((ty (cadr p)))
+                       (or (tv-ret-has-refinement-tp-p ty cur-mod tmap res-is-tp)
+                           (tv-alias-is-refined-tp-p ty cur-mod ra tps)))))
+          t
+          (tv-params-refined-tp-p (cdr params) cur-mod tmap ra res-is-tp tps)))))
+
+  ;; True when parameter list contains a 3-element `(x ty pred)`, inline refinement, or refined type alias in `cur-mod`.
+  (def tv-params-refined-p ((params any) (cur-mod any) (tmap any) (ra any)) -> bool
+    (tv-params-refined-tp-p params cur-mod tmap ra nil nil))
+
+  ;; True when a `def`/`defun` or trait method form in lexical module `cur-mod` declares any contract
+  ;; (requires/ensures/decreases, refined param, or refined return), respecting shadowed trait/pimpl type parameters `tps`.
+  (def tv-form-has-contract-tp-p ((f any) (is-trait bool) (cur-mod any) (tmap any) (ra any) (tps any)) -> bool
+    (cond
+      ((not (pairp f)) nil)
+      (is-trait
+       (let* ((ps (if (pairp (cdr f)) (cadr f) nil))
+              (rest (if (pairp (cdr f)) (cddr f) nil))
+              (has-ret (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
+              (rt (if has-ret (cadr rest) nil))
+              (body (tv-skip-cap-spec (if has-ret (cddr rest) rest)))
+              (res-tp (tv-str-in-list-p "result" tps)))
+         (or (tv-params-refined-tp-p ps cur-mod tmap ra res-tp tps)
+             (and has-ret (or (tv-ret-has-refinement-tp-p rt cur-mod tmap res-tp)
+                              (tv-alias-is-refined-tp-p rt cur-mod ra tps)))
+             (tv-has-clause-p body))))
+      ((and (symbolp (car f))
+            (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'defun) (eq (car f) 'defun-local))
+            (fx>= (tv-list-len-loop f 0) 4))
+       (let* ((res-tp (or (tv-str-in-list-p "result" tps) (tv-hdr-has-result-tp-p (cadr f))))
+              (ps (nth 2 f))
+              (after (cdr (cddr f)))
+              (has-ret (and (pairp after) (symbolp (car after)) (equal (str (car after)) "->") (pairp (cdr after))))
+              (rt (if has-ret (cadr after) nil))
+              (body (tv-skip-cap-spec (if has-ret (cddr after) after))))
+         (or (tv-params-refined-tp-p ps cur-mod tmap ra res-tp tps)
+             (and has-ret (or (tv-ret-has-refinement-tp-p rt cur-mod tmap res-tp)
+                              (tv-alias-is-refined-tp-p rt cur-mod ra tps)))
+             (and (pairp body) (pairp (cdr body)) (tv-has-clause-p body)))))
+      (t nil)))
+
+  ;; True when a `def`/`defun` or trait method form in lexical module `cur-mod` declares any contract.
+  (def tv-form-has-contract-p ((f any) (is-trait bool) (cur-mod any) (tmap any) (ra any)) -> bool
+    (tv-form-has-contract-tp-p f is-trait cur-mod tmap ra nil))
+
+  ;; Scan trait body clauses for any declared method contract in lexical module `cur-mod` under trait type params `tps`.
+  (def- tv-trait-body-has-contract-p ((ms any) (cur-mod any) (tmap any) (ra any) (tps any)) -> bool
+    (if (not (pairp ms))
+      nil
+      (let ((m (car ms)))
+        (cond
+          ((not (pairp m)) (tv-trait-body-has-contract-p (cdr ms) cur-mod tmap ra tps))
+          ((and (symbolp (car m))
+                (or (equal (string-downcase (str (car m))) ":super")
+                    (equal (string-downcase (str (car m))) ":type")))
+           (tv-trait-body-has-contract-p (cdr ms) cur-mod tmap ra tps))
+          ((and (symbolp (car m))
+                (or (eq (car m) 'def) (eq (car m) 'def-) (eq (car m) 'defun) (eq (car m) 'defun-local)))
+           (or (tv-form-has-contract-tp-p m nil cur-mod tmap ra tps)
+               (tv-trait-body-has-contract-p (cdr ms) cur-mod tmap ra tps)))
+          ((and (symbolp (car m)) (not (null (car m))))
+           (or (tv-form-has-contract-tp-p m t cur-mod tmap ra tps)
+               (tv-trait-body-has-contract-p (cdr ms) cur-mod tmap ra tps)))
+          (t (tv-trait-body-has-contract-p (cdr ms) cur-mod tmap ra tps))))))
+
+  ;; Scan impl body clauses for any declared method contract in lexical module `cur-mod` under impl type params `tps`.
+  (def- tv-impl-body-has-contract-p ((ms any) (cur-mod any) (tmap any) (ra any) (tps any)) -> bool
+    (if (not (pairp ms))
+      nil
+      (let ((m (car ms)))
+        (if (and (pairp m) (symbolp (car m))
+                 (or (eq (car m) 'def) (eq (car m) 'def-) (eq (car m) 'defun) (eq (car m) 'defun-local))
+                 (tv-form-has-contract-tp-p m nil cur-mod tmap ra tps))
+          t
+          (tv-impl-body-has-contract-p (cdr ms) cur-mod tmap ra tps)))))
+
+  ;; True when any form (or nested `(module ...)`, `(trait ...)`, `(impl ...)`) declares at least one
+  ;; contract (`requires`/`ensures`/`decreases`/refined param or return), `law`, `bidi-law`, or `verify-theorem`.
+  (def tv-forms-has-obligations-p ((forms any) (cur-mod any) (tmap any) (ra any)) -> bool
+    (if (not (pairp forms))
+      nil
+      (let ((f (car forms)) (rem (cdr forms)))
+        (cond
+          ((not (pairp f)) (tv-forms-has-obligations-p rem cur-mod tmap ra))
+          ((and (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+           (or (tv-forms-has-obligations-p (cddr f) (string-downcase (str (cadr f))) tmap ra)
+               (tv-forms-has-obligations-p rem cur-mod tmap ra)))
+          ((and (symbolp (car f))
+                (or (eq (car f) 'law) (eq (car f) 'bidi-law) (eq (car f) 'verify-theorem)))
+           t)
+          ((and (eq (car f) 'trait) (pairp (cdr f)) (pairp (cadr f)))
+           (or (tv-trait-body-has-contract-p (cddr f) cur-mod tmap ra (tv-hdr-tparams (cadr f)))
+               (tv-forms-has-obligations-p rem cur-mod tmap ra)))
+          ((and (eq (car f) 'impl) (pairp (cdr f)))
+           (let ((body (if (tv-param-impl-p f) (cdr (cddr f)) (cddr f)))
+                 (tps (tv-pimpl-tparams f)))
+             (or (tv-impl-body-has-contract-p body cur-mod tmap ra tps)
+                 (tv-forms-has-obligations-p rem cur-mod tmap ra))))
+          ((tv-form-has-contract-tp-p f nil cur-mod tmap ra nil) t)
+          (t (tv-forms-has-obligations-p rem cur-mod tmap ra))))))
+
+  ;; True when any form (or nested `(module ...)` body) declares a `defmacro`.
+  (def tv-forms-has-defmacro-p ((forms any)) -> bool
+    (if (not (pairp forms))
+      nil
+      (let ((f (car forms)))
+        (cond
+          ((and (pairp f) (eq (car f) 'defmacro)) t)
+          ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (pairp (cddr f))
+                (tv-forms-has-defmacro-p (cddr f)))
+           t)
+          (t (tv-forms-has-defmacro-p (cdr forms))))))))

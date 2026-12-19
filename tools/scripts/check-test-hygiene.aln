@@ -732,7 +732,7 @@
                      1)
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
-                       "verify-domains" "verify-os" "verify-os-extract" "verify-alien-s-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile" "verify-zstd")))
+                       "verify-domains" "verify-os" "verify-os-extract" "verify-alien-s-extract" "verify-alienboot" "verify-alienhal" "verify-os-ui" "verify-audio-rt" "verify-ml-mobile" "verify-zstd" "test-trust-gates-lean")))
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
@@ -1026,6 +1026,7 @@
              (mvc-r (read-aln-code (sh/path-join root "tests/mvc/run_mvc_tests.aln")))
              (art-r (read-aln-code (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
              (media-r (read-aln-code (sh/path-join root "tests/media/run_media_tests.aln")))
+             (trust-r (read-aln-code (sh/path-join root "tests/trust/run_trust_gates.aln")))
              (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/compiler_concat_test.aln"))
                         (cat (read-aln-code (sh/path-join root "tests/multi_target/phase2b_apple_test.aln"))
                              (read-aln-code (sh/path-join root "tests/multi_target/embedded_perf_lib_test.aln")))))
@@ -1036,7 +1037,11 @@
              (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
              (f5a (check-wired-list "tests/audio_rt" (dir-matching (sh/path-join root "tests/audio_rt") "_test.aln") art-r f5))
              (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
-             (f5m (fx+ f5b (check-mlm-manifest root)))
+             (f5t (check-wired-list "tests/trust"
+                    (append (dir-matching (sh/path-join root "tests/trust") "_test.aln")
+                            (dir-matching (sh/path-join root "tests/trust") "_gate.aln"))
+                    trust-r f5b))
+             (f5m (fx+ f5t (check-mlm-manifest root)))
              (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
              (f7 (check-all-lean-wiring root mk-code f6))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))

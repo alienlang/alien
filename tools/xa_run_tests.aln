@@ -282,13 +282,13 @@
   (list (list "jobs" 'str "-j" nil "Max parallel jobs (1..9999; default auto 1..8)")
         (list "gc-size" 'str nil nil "Runtime GC nursery size in bytes (ELF _start flag)")
         (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")
-        (list "fast" 'flag nil nil "Run the default AlienWeb suite (web only)")
-        (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")))
+        (list "fast" 'flag nil nil "Run the default fast suite (web or trust)")
+        (list "full" 'flag nil nil "Include long fuzz and DST suites (web or trust)")))
 
 ;; Format the concise usage string plus cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
-    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n"
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|trust|examples|verify|all|fuzz|summary-selftest]\n\n"
          (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
 
 ;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -466,6 +466,7 @@
   (or (equal cmd "deps")
       (equal cmd "test")
       (equal cmd "web")
+      (equal cmd "trust")
       (equal cmd "examples")
       (equal cmd "verify")
       (equal cmd "all")
@@ -2448,6 +2449,26 @@
       (let ((st (xrt-do-test-body (xrt-new-state nil) cfg jobs "" "")))
         (car (xrt-summary st))))))
 
+;; Execute the trust-hardening gate suite and return `(vec rc stdout stderr)`.
+(def- xrt-exec-trust (cfg jobs opts) (!io !fs-ro !exec)
+  (let* ((repo (get cfg "repo"))
+         (runner (sh/path-join repo "build/alien-run"))
+         (script "tests/trust/run_trust_gates.aln")
+         (args (append (list "--lib-dir" "tools/scripts" script "--jobs" (str (xrt-cap16 jobs)))
+                       (if (get opts "full") (list "--full") (list "--fast"))
+                       (if (get opts "require-lean") (list "--require-lean") nil))))
+    (if (not (and (sh/file-p runner) (sh/exec-p runner)))
+      (vec 1 "" "[FAIL] trust: build/alien-run not found or not executable\n")
+      (xrt-exec-in-repo repo (get cfg "need-cd")
+        (list (cons "PATH" (get cfg "script-path"))) (cons runner args)))))
+
+;; Delegate the trust-hardening gate suite (`tests/trust/run_trust_gates.aln`).
+(def- xrt-cmd-trust (cfg jobs opts) (!io !fs-ro !exec)
+  (let ((r (xrt-exec-trust cfg jobs opts)))
+    (xrt-write-stdout (at r 1))
+    (xrt-write-stderr (at r 2))
+    (at r 0)))
+
 ;; Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
 (def- xrt-cmd-web (cfg jobs opts) (!io !fs-ro !exec)
   (let* ((repo (get cfg "repo"))
@@ -2486,8 +2507,10 @@
              (st2 (if (null (sh/find-lean))
                     (xrt-record-step st1 "verify-alien-s-extract" "" 0
                       "[SKIP] verify-alien-s-extract: lean not found\n" "")
-                    (xrt-run-serial-step st1 as-job))))
-        (car (xrt-summary st2))))))
+                    (xrt-run-serial-step st1 as-job)))
+             (tr (xrt-exec-trust cfg 4 (put (map) "require-lean" t)))
+             (st3 (xrt-record-step st2 "trust-gates" (cat (at tr 1) (at tr 2)) (at tr 0) "" "")))
+        (car (xrt-summary st3))))))
 
 ;; Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
 ;; gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
@@ -2520,10 +2543,12 @@
                  (st4 (if (null (sh/find-lean))
                         (xrt-record-step st3 "verify-alien-s-extract" "" 0
                           "[SKIP] verify-alien-s-extract: lean not found\n" "")
-                        (xrt-run-serial-step st3 as-job))))
+                        (xrt-run-serial-step st3 as-job)))
+                 (tr (xrt-exec-trust cfg jobs (put (map) "require-lean" t)))
+                 (st5 (xrt-record-step st4 "trust-gates" (cat (at tr 1) (at tr 2)) (at tr 0) "" "")))
             (progn
               (sh/rm-rf vdir)
-              (car (xrt-summary st4)))))))))
+              (car (xrt-summary st5)))))))))
 
 ;; Run the `fuzz` command: deps preflight, alien-fuzz --self-test --lean-oracle --ir-verify, and summary.
 (def xrt-cmd-fuzz (cfg jobs) (!io !fs !exec !try)
@@ -2903,8 +2928,9 @@
                                (let ((jobs (cdr jobs-res)))
                                  (cond
                                    ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
+                                   ((equal cmd "trust") (xrt-cmd-trust cfg jobs opts))
                                    ((or (get opts "fast") (get opts "full"))
-                                    (progn (print-err "ERROR: --fast and --full are only supported by web") 2))
+                                    (progn (print-err "ERROR: --fast and --full are only supported by web and trust") 2))
                                    ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
                                    ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
                                    ((equal cmd "test") (xrt-cmd-test cfg jobs))

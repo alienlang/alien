@@ -431,7 +431,7 @@
 
 ;; Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
 ;; header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
-(def xal-xme-collect-loop-ex ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) hdr-ctx (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list) (need-hdr bool)) (!fs-ro !try)
+(def xal-xme-collect-loop-ex ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) hdr-ctx (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list) (need-hdr bool) (trace-p any)) (!fs !fs-ro !try)
   (if (null fstats)
     (values (reverse jobs-rev) (reverse entries-rev) need-hdr)
     (let* ((fs (car fstats))
@@ -442,24 +442,26 @@
            (src-sha (car src-shas))
            (src (car srcs)))
       (if (not (xal-unit-needs-mexp-p src pmset))
-        (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons nil fs) entries-rev) need-hdr)
+        (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons nil fs) entries-rev) need-hdr trace-p)
         (bind (u-types-sha u-mods-sha) (xal-unit-narrow-pre-shas src pre-parts)
           (let* ((use-hdr (and (not (null hdr-ctx)) (not (xal-unit-uses-pre-macros-p src (at hdr-ctx 2)))))
                  (eff-mac-sha (if use-hdr "nomac" (at pre-parts 3)))
                  (eff-pre-path (if use-hdr (at hdr-ctx 0) pre-path))
                  (eff-pre-sha (if use-hdr (at hdr-ctx 1) pre-sha))
                  (xp (xal-xme-path-narrow cache-dir comp-key idx src-sha u-types-sha eff-mac-sha u-mods-sha))
-                 (need (and (not (has queued xp)) (not (xal-authentic-p secret xp))))
+                 (auth-hit (xal-authentic-p secret xp))
+                 (_tr (xal-cache-trace trace-p "xme" (if auth-hit "hit" "miss") xp))
+                 (need (and (not (has queued xp)) (not auth-hit)))
                  (queued2 (if need (put queued xp t) queued))
                  (jobs2 (if need
                           (cons (vec 'mexp compiler-bin p eff-pre-path (vec cache-dir idx h16 src-sha eff-pre-sha comp-key) xp sz secret) jobs-rev)
                           jobs-rev)))
-            (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons t xp) entries-rev) (or need-hdr (and need use-hdr)))))))))
+            (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons t xp) entries-rev) (or need-hdr (and need use-hdr)) trace-p)))))))
 
 ;; Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
-(def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
+(def xal-xme-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) pmset (pre-path str) (pre-sha str) (pre-parts vec) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs !fs-ro !try)
   (bind (jobs entries _nh)
-      (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts nil comp-key cache-dir compiler-bin secret queued jobs-rev entries-rev nil)
+      (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts nil comp-key cache-dir compiler-bin secret queued jobs-rev entries-rev nil nil)
     (values jobs entries)))
 
 ;; Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
@@ -557,7 +559,7 @@
                     (t (cat "Failed writing prelude slice for " src-path))))))))))))
 
 ;; Probe cached per-unit `.xpu` slices and queue parallel `'upre` jobs for misses.
-(def xal-upre-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list)) (!fs-ro !try)
+(def xal-upre-collect-loop ((fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (queued xal-StrSet) (jobs-rev xal-VecList) (entries-rev list) (trace-p any)) (!fs !fs-ro !try)
   (if (null fstats)
     (values (reverse jobs-rev) (reverse entries-rev))
     (let* ((fs (car fstats))
@@ -570,11 +572,15 @@
            (xp (xal-upre-path cache-dir comp-key idx src-sha (xal-may-have-defmacro-p src)))
            (hit (xal-read-authentic secret xp)))
       (if hit
-        (xal-upre-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons 'hit hit) entries-rev))
-        (let* ((need (not (has queued xp)))
-               (queued2 (if need (put queued xp t) queued))
-               (jobs2 (if need (cons (vec 'upre compiler-bin p nil (vec cache-dir idx h16 src-sha) xp sz secret) jobs-rev) jobs-rev)))
-          (xal-upre-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons 'miss xp) entries-rev)))))))
+        (progn
+          (xal-cache-trace trace-p "xpu" "hit" xp)
+          (xal-upre-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons 'hit hit) entries-rev) trace-p))
+        (progn
+          (xal-cache-trace trace-p "xpu" "miss" xp)
+          (let* ((need (not (has queued xp)))
+                 (queued2 (if need (put queued xp t) queued))
+                 (jobs2 (if need (cons (vec 'upre compiler-bin p nil (vec cache-dir idx h16 src-sha) xp sz secret) jobs-rev) jobs-rev)))
+            (xal-upre-collect-loop (cdr fstats) (cdr src-shas) (cdr srcs) comp-key cache-dir compiler-bin secret queued2 jobs2 (cons (cons 'miss xp) entries-rev) trace-p)))))))
 
 ;; Merge `(name arity)` type pairs into `tmap` (last definition wins, matching `xa-xao-prescan-types`).
 (def xal-upre-merge-types (ts tmap)
@@ -1035,12 +1041,13 @@
        (cons "" fsrcs-rev) kparts-rev))))
 
 ;; Extract or reuse the filtered macro prelude memo over relevant subset `rset`, then splice full `.xpu` types/mods headers.
-(def- xal-prepare-macro-fstats-filtered ((rset (map i64 bool)) (all-types list) (all-mods list) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
+(def- xal-prepare-macro-fstats-filtered ((rset (map i64 bool)) (all-types list) (all-mods list) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str) (trace-p any)) (!io !fs !exec !actors !try)
   (let* ((fi (xal-pre-filter-inputs srcs src-shas 0 rset nil nil))
          (fsrcs (car fi))
          (memo-path (xal-path-join cache-dir
                       (cat "xmq_" (xal-sha256-multi-hex (cons comp-key (cons "xmpq2" (cons (str (xal-list-len srcs)) (cdr fi))))) ".xmq")))
          (memo (xal-read-authentic secret memo-path)))
+    (xal-cache-trace trace-p "xmq_filtered" (if (not (null memo)) "hit" "miss") memo-path)
     (bind (raw-pre perr)
       (if (not (null memo))
         (values memo nil)
@@ -1053,24 +1060,24 @@
       (cond
         (perr (values nil nil "" (map) (map) perr))
         ((fx= (len raw-pre) 0)
-         (xal-macro-fstats-from-prelude "" user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+         (xal-macro-fstats-from-prelude "" user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p))
         (t
          (let ((items-txt (xal-pre-strip-hdrs raw-pre 0 (len raw-pre))))
            (cond
              ((null items-txt)
-              (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+              (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p))
              ((fx= (len items-txt) 0)
-              (xal-macro-fstats-from-prelude "" user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+              (xal-macro-fstats-from-prelude "" user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p))
              (t
               (let* ((t-hdr (if (null all-types) "" (cat (format-sexp (list 'xao-pre-types all-types)) "\n")))
                      (m-hdr (if (null all-mods) "" (cat (format-sexp (list 'xao-pre-mods all-mods)) "\n")))
                      (pre-txt (bytes-concat (list t-hdr m-hdr items-txt))))
-                (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))))))))))
+                (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p))))))))))
 
 ;; When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
 ;; filtered or whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
 ;; and expand affected units in parallel (.xme).
-(def xal-prepare-macro-fstats-with (user-paths fstats src-map comp-key cache-dir compiler-bin secret nw) (!io !fs !exec !actors !try)
+(def xal-prepare-macro-fstats-with (user-paths fstats src-map comp-key cache-dir compiler-bin secret nw trace-p) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop-with fstats src-map)
     (cond
       (herr (values nil nil nil "" (map) (map) herr))
@@ -1080,12 +1087,12 @@
          (if cerr
            (values nil nil nil "" (map) (map) cerr)
            (let ((ts (str (sys-time-ns))))
-             (bind (ujobs uentries) (xal-upre-collect-loop fstats src-shas srcs comp-key cache-dir compiler-bin secret (map) nil nil)
+             (bind (ujobs uentries) (xal-upre-collect-loop fstats src-shas srcs comp-key cache-dir compiler-bin secret (map) nil nil trace-p)
                (let ((uerr (xal-run-compile-jobs ujobs nw)))
                  (cond
                    ((and uerr (equal uerr "__xal_upre_unsupported__"))
                     (bind (eff-p eff-f pre-txt xme-m xme-i err)
-                        (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
+                        (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p)
                       (values eff-p eff-f (if (fx= (len pre-txt) 0) src-map nil) pre-txt xme-m xme-i err)))
                    (uerr (values nil nil nil "" (map) (map) uerr))
                    (t
@@ -1097,7 +1104,7 @@
                          (values user-paths fstats src-map "" (map) (map) nil))
                         ((or (eq ust 'ok) (eq ust 'priv-only))
                          (bind (eff-p eff-f pt xme-m xme-i err)
-                             (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
+                             (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p)
                            (values eff-p eff-f nil pt xme-m xme-i err)))
                         (t
                          (let* ((seed (if uinfo (xal-pre-seed-active srcs (at uinfo 0) 0 (map) (map) nil) nil))
@@ -1105,8 +1112,8 @@
                            (bind (eff-p eff-f pt xme-m xme-i err)
                                (if rset
                                  (xal-prepare-macro-fstats-filtered rset (at uinfo 1) (at uinfo 2)
-                                   user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
-                                 (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+                                   user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p)
+                                 (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p))
                              (values eff-p eff-f (if (fx= (len pt) 0) src-map nil) pt xme-m xme-i err)))))))))))))))))
 
 ;; Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the
@@ -1159,13 +1166,15 @@
                   (t (values (at rd 1) nil)))))))))))
 
 ;; Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel, using narrow per-unit keys.
-(def xal-macro-fstats-from-prelude ((pre-txt str) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
+(def xal-macro-fstats-from-prelude ((pre-txt str) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str) (trace-p any)) (!io !fs !exec !actors !try)
   (if (fx= (len pre-txt) 0)
     (values user-paths fstats "" (map) (map) nil)
     (let* ((pre-sha (xal-sha256-multi-hex (list comp-key "xmac2" pre-txt)))
            (pre-path (xal-path-join cache-dir (cat "xmp_" pre-sha ".xmp")))
            (existing-pre (xal-read-authentic secret pre-path))
-           (pre-res (if (and (not (null existing-pre)) (equal existing-pre pre-txt))
+           (pre-hit (and (not (null existing-pre)) (equal existing-pre pre-txt)))
+           (_trp (xal-cache-trace trace-p "xmp" (if pre-hit "hit" "miss") pre-sha))
+           (pre-res (if pre-hit
                       (vec 'ok t)
                       (xa-try (lambda () (xal-atomic-write-auth-ts secret pre-txt pre-path 420 "xmp" ts))))))
       (cond
@@ -1185,7 +1194,7 @@
                                   (hpath (xal-path-join cache-dir (cat "xmp_" hsha ".xmp"))))
                              (vec hpath hsha (at hinfo 1) htxt)))))
            (bind (jobs entries need-hdr)
-               (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret (map) nil nil nil)
+               (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret (map) nil nil nil trace-p)
              (let* ((hres (if (and need-hdr (not (null hdr-ctx)))
                             (let* ((hpath (at hdr-ctx 0))
                                    (htxt (at hdr-ctx 3))
@@ -1208,27 +1217,28 @@
                           (values eff-paths eff-fstats pre-txt xme-m xme-i nil)))))))))))))))
 
 ;; Fallback whole-manifest prelude extraction (used only when a unit has cross-unit macro helpers/generators).
-(def xal-prepare-macro-fstats-full ((user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
+(def xal-prepare-macro-fstats-full ((user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str) (trace-p any)) (!io !fs !exec !actors !try)
   (let* ((memo-path (xal-prelude-memo-path cache-dir comp-key src-shas))
          (memo (xal-read-authentic secret memo-path)))
+    (xal-cache-trace trace-p "xmq_full" (if (not (null memo)) "hit" "miss") memo-path)
     (if (not (null memo))
-      (xal-macro-fstats-from-prelude memo user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
+      (xal-macro-fstats-from-prelude memo user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p)
       (bind (pre-txt perr) (xal-extract-macro-prelude srcs compiler-bin cache-dir ts)
         (if perr
           (values nil nil "" (map) (map) perr)
           (let ((mw (xa-try (lambda () (xal-atomic-write-auth-ts secret pre-txt memo-path 420 "xmq" ts)))))
             (if (and (eq (at mw 0) 'ok) (at mw 1)) nil (xal-cleanup-atomic-tmps memo-path "xmq" ts))
-            (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)))))))
+            (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts trace-p)))))))
 
 ;; When any manifest file has a defmacro, extract (or reuse per-unit slices) shared macro prelude (.xmp) and expand only
 ;; affected units in parallel (.xme).
 (def xal-prepare-macro-fstats ((user-paths xal-StrList) (fstats xal-VecList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64)) (!io !fs !exec !actors !try)
   (bind (eff-p eff-f _sm pre-txt xme-m xme-i err)
-      (xal-prepare-macro-fstats-with user-paths fstats nil comp-key cache-dir compiler-bin secret nw)
+      (xal-prepare-macro-fstats-with user-paths fstats nil comp-key cache-dir compiler-bin secret nw nil)
     (values eff-p eff-f pre-txt xme-m xme-i err)))
 
 ;; Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
-(def xal-plan-user-objs (orig-paths paths hashes sizes sums idx compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag used-ids x2paths-rev jobs-rev uhits umisses raws-map) (!fs-ro !try)
+(def xal-plan-user-objs (orig-paths paths hashes sizes sums idx compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag used-ids x2paths-rev jobs-rev uhits umisses raws-map trace-p) (!fs !fs-ro !try)
   (if (null paths)
     (vec (reverse x2paths-rev) (reverse jobs-rev) uhits umisses raws-map)
     (let* ((orig-path (car orig-paths))
@@ -1266,31 +1276,33 @@
            (stem (xal-safe-stem raw-stem (cat "eng" (str idx))))
            (x2path (xal-path-join cache-dir (cat stem "_" key16 ".xao2")))
            (raw-hit (xal-read-authentic secret x2path)))
+      (xal-cache-trace trace-p "xao_obj" (if raw-hit "hit" "miss") key16)
       (if raw-hit
         (xal-plan-user-objs
           (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (cdr sums) (fx+ idx 1)
           compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag nused
-          (cons x2path x2paths-rev) jobs-rev (fx+ uhits 1) umisses (put raws-map x2path raw-hit))
+          (cons x2path x2paths-rev) jobs-rev (fx+ uhits 1) umisses (put raws-map x2path raw-hit) trace-p)
         (let* ((tc-mode (if (pairp tgt-tag) (cdr tgt-tag) ""))
                (real-tgt (if (pairp tgt-tag) (car tgt-tag) tgt-tag))
                (job (vec 'user compiler-bin src-path obj-id (vec stem ext-bytes cache-dir idx src-h16 orig-path real-tgt tc-mode) x2path src-sz secret)))
           (xal-plan-user-objs
             (cdr orig-paths) (cdr paths) (cdr hashes) (cdr sizes) (cdr sums) (fx+ idx 1)
             compiler-bin compiler-key cache-dir secret gmap umap cmap mod-sig-map global-decls-h16 ictx tgt-tag nused
-            (cons x2path x2paths-rev) (cons job jobs-rev) uhits (fx+ umisses 1) raws-map))))))
+            (cons x2path x2paths-rev) (cons job jobs-rev) uhits (fx+ umisses 1) raws-map trace-p))))))
 
 ;; Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context, returning hit raw bytes in raws-map.
-(def xal-plan-all-objs (orig-paths paths hashes sizes sums cfg raws-map) (!fs-ro !try)
+(def xal-plan-all-objs (orig-paths paths hashes sizes sums cfg raws-map) (!fs !fs-ro !try)
   (let* ((gmap (at cfg 3))
          (umap (at cfg 4))
          (cmap (at cfg 5))
          (tgt-tag (vec-get-or cfg 8 nil))
+         (trace-p (vec-get-or cfg 9 nil))
          (mod-sig-map (xal-build-mod-sig-map sums gmap umap cmap))
          (gdecls (xal-collect-global-decls-h16 sums nil nil))
          (r (xal-plan-user-objs
               orig-paths paths hashes sizes sums 0
               (at cfg 0) (at cfg 1) (at cfg 2) (at cfg 6) gmap umap cmap mod-sig-map gdecls (at cfg 7) tgt-tag
-              (map) nil nil 0 0 raws-map)))
+              (map) nil nil 0 0 raws-map trace-p)))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))
 
 ;; Convert nanoseconds to rounded tenths of a millisecond for build timing summaries.

@@ -844,7 +844,7 @@
     (if (or (null (car m)) (not (xal-t15-all-bound vars (cdr m))) (not (xal-t15-bounds-ok (at pi 1) (cdr m) gt)))
       nil
       (vec (at pi 0) tuple (xal-t15-subst-defs (map-keys (at pi 3)) (at pi 3) (cdr m) (map))
-           (xal-t15-subst-binds (map-keys (at pi 4)) (at pi 4) (cdr m) (map)) 'param))))
+           (xal-t15-subst-binds (map-keys (at pi 4)) (at pi 4) (cdr m) (map)) 'param (at pi 2)))))
 
 ;; True when every variable is bound.
 (def- xal-t15-all-bound (vars bm) -> bool
@@ -1627,20 +1627,160 @@
       (xal-t15-tw-def nd gt))))
 
 ;; Emit every method of one instance as a monomorphic def.
-(def- xal-t15-emit-inst (inst gt acc)
+(def- xal-t15-emit-inst (inst gt tmap acc)
   (let ((tr (get (at gt 0) (at inst 0))))
-    (xal-t15-emit-methods (at tr 3) tr inst gt acc)))
+    (xal-t15-emit-methods (at tr 3) tr inst gt tmap acc)))
+
+;; Parameter name symbol of either a typed `(x T ...)` or untyped `x` parameter spec.
+(def- xal-t15-param-sym (p)
+  (cond
+    ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (car p))
+    ((and (symbolp p) (not (null p))) p)
+    (t nil)))
+
+;; Build positional parameter rename map from trait method params onto impl method params.
+(def- xal-t15-contract-sub (tps ips sub)
+  (if (or (not (pairp tps)) (not (pairp ips)))
+    sub
+    (let ((ts (xal-t15-param-sym (car tps)))
+          (is (xal-t15-param-sym (car ips))))
+      (xal-t15-contract-sub (cdr tps) (cdr ips)
+        (if (and (not (null ts)) (not (null is)))
+          (put sub (string-downcase (str ts)) is)
+          sub)))))
+
+;; Collect lowercased target parameter names of an impl method for capture-avoiding contract substitution.
+(def- xal-t15-contract-targets (ips acc)
+  (if (not (pairp ips))
+    acc
+    (let ((is (xal-t15-param-sym (car ips))))
+      (xal-t15-contract-targets (cdr ips)
+        (if (not (null is)) (put acc (string-downcase (str is)) t) acc)))))
+
+;; Copy a binding map with lowercased string keys for `xal-t9c-sc-list` type-annotation substitution.
+(def- xal-t15-lower-bm (ks bm acc)
+  (if (null ks) acc
+    (xal-t15-lower-bm (cdr ks) bm (put acc (string-downcase (car ks)) (get bm (car ks))))))
+
+;; Extract leading `(requires ...)` / `(ensures ...)` clauses from a method body tail,
+;; skipping any interleaved `(decreases ...)` termination clause without stopping traversal
+;; (preserving the implementing method's own termination measure while inheriting every `requires`/`ensures`).
+(def- xal-t15-leading-contracts (xs acc)
+  (if (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs))))
+    (let ((h (string-downcase (str (car (car xs))))))
+      (cond
+        ((or (equal h "requires") (equal h "ensures"))
+         (xal-t15-leading-contracts (cdr xs) (cons (car xs) acc)))
+        ((equal h "decreases")
+         (xal-t15-leading-contracts (cdr xs) acc))
+        (t (reverse acc))))
+    (reverse acc)))
+
+;; Extend symbol-keyed `tmap` with string type-parameter names from `(at tr 1)` (preserving symbol lookup parity).
+(def- xal-t15-tmap-with-str-tparams (tmap tps)
+  (if (null tps)
+    tmap
+    (let* ((s (car tps))
+           (t1 (put tmap (sym s) 0)))
+      (xal-t15-tmap-with-str-tparams (put t1 (sym (string-downcase s)) 0) (cdr tps)))))
+
+;; True when string type-parameter list `tps` declares a type parameter spelled `result` (case-insensitive).
+(def- xal-t15-has-res-tp-p (tps) -> bool
+  (cond
+    ((null tps) nil)
+    ((equal (string-downcase (str (car tps))) "result") t)
+    (t (xal-t15-has-res-tp-p (cdr tps)))))
+
+;; True when a `def` header `(name tp ...)` declares a type parameter spelled `result` (including `(result Trait)`).
+(def- xal-t15-hdr-has-res-tp-p (hdr) -> bool
+  (if (not (pairp hdr))
+    nil
+    (xal-t15-sym-list-res-p (cdr hdr))))
+
+;; Scan parameter list for a bare or constrained type parameter spelled `result`.
+(def- xal-t15-sym-list-res-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (equal (string-downcase (str (car xs))) "result")) t)
+    ((and (pairp (car xs)) (symbolp (car (car xs))) (equal (string-downcase (str (car (car xs)))) "result")) t)
+    (t (xal-t15-sym-list-res-p (cdr xs)))))
+
+;; Extract the inline return refinement predicate from a def/method tail (`-> (Base pred)` or `-> (Base v pred ...)`),
+;; or nil. Guards 3+-element forms with `xal-t12-refine-form-p` and 2-element forms with `xal-split-ret-refinement-in`
+;; under symbol-keyed `tmap` and `res-is-tp` so built-in/user generics and type params named `result` are never misread.
+(def- xal-t15-ret-ref-pred (tail tmap res-is-tp)
+  (let* ((sp (xal-t15-split-tail tail))
+         (pre (car sp))
+         (rt (if (and (pairp pre) (xal-arrow-sym-p (car pre)) (pairp (cdr pre))) (cadr pre) nil)))
+    (cond
+      ((null rt) nil)
+      ((xal-t12-refine-form-p rt tmap)
+       (let ((ps (xal-t15-subst-sym-list (cddr rt) (cadr rt) 'result)))
+         (if (null (cdr ps)) (car ps) (cons 'and ps))))
+      (t (cdr (xal-split-ret-refinement-in rt tmap nil res-is-tp))))))
+
+;; Collect implicit `(requires pred)` clauses from inline-refined trait method parameters `(x T pred)`.
+(def- xal-t15-param-ref-reqs (ps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xal-t15-param-ref-reqs (cdr ps)
+        (if (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 3) (pairp (nth 2 p)))
+          (cons (list 'requires (nth 2 p)) acc)
+          acc)))))
+
+;; True when a leading contract list or return type carries an `ensures` postcondition or inline return refinement
+;; under `tmap` and `res-is-tp` (matching `xal-t15-merge-trait-contracts`).
+(def- xal-t15-tail-has-ens-in-p (tail tmap res-is-tp) -> bool
+  (let* ((sp (xal-t15-split-tail tail))
+         (cs (xal-t15-leading-contracts (cdr sp) nil)))
+    (or (not (null (xal-t15-ret-ref-pred tail tmap res-is-tp)))
+        (xal-t15-has-ens-clause-p cs))))
+
+;; True when a leading contract list or return type carries an `ensures` postcondition or inline return refinement.
+(def- xal-t15-tail-has-ens-p (tail) -> bool
+  (xal-t15-tail-has-ens-in-p tail nil nil))
+
+;; True when a list of leading contract clauses contains any `(ensures ...)` clause.
+(def- xal-t15-has-ens-clause-p (cs) -> bool
+  (cond
+    ((null cs) nil)
+    ((equal (string-downcase (str (car (car cs)))) "ensures") t)
+    (t (xal-t15-has-ens-clause-p (cdr cs)))))
+
+;; Splice inherited trait `(requires ...)` / `(ensures ...)` clauses PLUS lowered inline parameter/return
+;; refinements (renamed capture-avoidingly to `own`'s params and substituted with the instance's trait + associated
+;; type bindings) before `own`'s local contracts and body.
+(def- xal-t15-merge-trait-contracts (m own tr inst tmap)
+  (let* ((tr-tmap (xal-t15-tmap-with-str-tparams tmap (at tr 1)))
+         (tr-res (xal-t15-has-res-tp-p (at tr 1)))
+         (preqs (xal-t15-param-ref-reqs (at m 1) nil))
+         (rpred (xal-t15-ret-ref-pred (at m 3) tr-tmap tr-res))
+         (rens (if (null rpred) nil (list (list 'ensures rpred))))
+         (tcs0 (xal-append-fast preqs
+                 (xal-append-fast rens (xal-t15-leading-contracts (cdr (xal-t15-split-tail (at m 3))) nil)))))
+    (if (null tcs0)
+      own
+      (let* ((tbm (xal-t15-bind-assocs (map-keys (at tr 2)) inst (xal-t15-zip-map (at tr 1) (at inst 1) (map))))
+             (tsub (xal-t15-lower-bm (map-keys tbm) tbm (map)))
+             (psub (xal-t15-contract-sub (at m 1) (nth 2 own) (map)))
+             (targets (xal-t15-contract-targets (nth 2 own) (map)))
+             (tcs (car (xal-t9c-sc-list tcs0 psub tsub targets 0 nil)))
+             (sp (xal-t15-split-tail (cdr (cddr own)))))
+        (xal-append-fast (list (car own) (cadr own) (nth 2 own))
+          (xal-append-fast (car sp) (xal-append-fast tcs (cdr sp))))))))
 
 ;; Loop of xal-t15-emit-inst over the trait's methods (impl definitions first, then defaults).
-(def- xal-t15-emit-methods (ms tr inst gt acc)
+(def- xal-t15-emit-methods (ms tr inst gt tmap acc)
   (if (null ms)
     (vec t acc nil nil)
     (let* ((m (car ms))
            (own (get-or (at inst 2) (at m 0) nil))
            (bm (xal-t15-bind-assocs (map-keys (at tr 2)) inst (if (null own) (xal-t15-zip-map (at tr 1) (at inst 1) (map)) (map))))
-           (d (xal-t15-subst-def (if (null own) (at m 4) own) bm))
+           (d0 (if (null own) (at m 4) (xal-t15-merge-trait-contracts m own tr inst tmap)))
+           (d (xal-t15-subst-def d0 bm))
            (r (xal-t15-finish-def (cons (car d) (cons (xal-t15-impl-name (at tr 0) (at inst 1) (at m 0)) (cddr d))) gt)))
-      (if (null (at r 0)) r (xal-t15-emit-methods (cdr ms) tr inst gt (cons (at r 1) acc))))))
+      (if (null (at r 0)) r (xal-t15-emit-methods (cdr ms) tr inst gt tmap (cons (at r 1) acc))))))
 
 ;; Map each bare associated type name to the instance's binding.
 (def- xal-t15-bind-assocs (as inst bm)
@@ -1702,21 +1842,21 @@
       (if (null (at r 0)) r (xal-t15-emit-all (cdr forms) gt (xal-rev-append (at r 1) acc))))))
 
 ;; Emit every Wave-T15 instance method and generic instance.
-(def- xal-t15-emit-generated (gt)
-  (let ((r (xal-t15-emit-insts-of (map-keys (at gt 2)) gt nil)))
+(def- xal-t15-emit-generated (gt tmap)
+  (let ((r (xal-t15-emit-insts-of (map-keys (at gt 2)) gt tmap nil)))
     (if (null (at r 0)) r (xal-t15-emit-gens-of (map-keys (at gt 4)) gt (at r 1)))))
 
 ;; Instances of every trait.
-(def- xal-t15-emit-insts-of (tns gt acc)
+(def- xal-t15-emit-insts-of (tns gt tmap acc)
   (if (null tns) (vec t acc nil nil)
-    (let ((r (xal-t15-emit-inst-list (get (at gt 2) (car tns)) gt acc)))
-      (if (null (at r 0)) r (xal-t15-emit-insts-of (cdr tns) gt (at r 1))))))
+    (let ((r (xal-t15-emit-inst-list (get (at gt 2) (car tns)) gt tmap acc)))
+      (if (null (at r 0)) r (xal-t15-emit-insts-of (cdr tns) gt tmap (at r 1))))))
 
 ;; Instances of one trait.
-(def- xal-t15-emit-inst-list (is gt acc)
+(def- xal-t15-emit-inst-list (is gt tmap acc)
   (if (null is) (vec t acc nil nil)
-    (let ((r (xal-t15-emit-inst (car is) gt acc)))
-      (if (null (at r 0)) r (xal-t15-emit-inst-list (cdr is) gt (at r 1))))))
+    (let ((r (xal-t15-emit-inst (car is) gt tmap acc)))
+      (if (null (at r 0)) r (xal-t15-emit-inst-list (cdr is) gt tmap (at r 1))))))
 
 ;; Instances of every generic.
 (def- xal-t15-emit-gens-of (gns gt acc)
@@ -1931,21 +2071,79 @@
         ((and (eq (at (car is) 4) 'param) (car (xal-t15-match-list (at pi 2) (at (car is) 1) (xal-t15-map-car (at pi 1)) (map) (map)))) t)
         (t (xal-t15-some-inst-of pi (cdr is)))))
 
-;; One emission round over the current universe; a missing instance a parameterized impl can supply triggers
-;; another round (bounded).
+;; Collect obligation-origin metadata for every emitted T15 impl method of one instance.
+(def- xal-t15-ob-methods (ms tr inst tmap acc)
+  (if (null ms)
+    acc
+    (let* ((m (car ms))
+           (own (get-or (at inst 2) (at m 0) nil))
+           (nm (string-downcase (str (xal-t15-impl-name (at tr 0) (at inst 1) (at m 0)))))
+           (tr-tmap (xal-t15-tmap-with-str-tparams tmap (at tr 1)))
+           (tr-res (xal-t15-has-res-tp-p (at tr 1)))
+           (tr-ens (xal-t15-tail-has-ens-in-p (at m 3) tr-tmap tr-res))
+           (own-ens (and (not (null own))
+                         (xal-t15-tail-has-ens-in-p (cdr (cddr own)) tmap (xal-t15-hdr-has-res-tp-p (cadr own)))))
+           (pat (if (and (eq (at inst 4) 'param) (fx> (len inst) 5)) (at inst 5) nil)))
+      (xal-t15-ob-methods (cdr ms) tr inst tmap
+        (put acc nm (vec "t15" 'impl (at tr 0) (at m 0) (at inst 1) pat tr-ens own-ens))))))
+
+;; Collect obligation-origin metadata for all instances of one T15 trait.
+(def- xal-t15-ob-inst-list (is tr tmap acc)
+  (if (null is) acc
+    (xal-t15-ob-inst-list (cdr is) tr tmap (xal-t15-ob-methods (at tr 3) tr (car is) tmap acc))))
+
+;; Collect obligation-origin metadata across all T15 traits.
+(def- xal-t15-ob-traits (tns gt tmap acc)
+  (if (null tns) acc
+    (xal-t15-ob-traits (cdr tns) gt tmap
+      (xal-t15-ob-inst-list (get-or (at gt 2) (car tns) nil) (get (at gt 0) (car tns)) tmap acc))))
+
+;; Collect obligation-origin metadata for all solutions of one T15 constrained generic.
+(def- xal-t15-ob-gen-sols (gr sols acc)
+  (if (null sols)
+    acc
+    (let* ((sol (car sols))
+           (tuple (xal-t15-sol-tuple sol (at gr 2)))
+           (nm (string-downcase (str (xal-t15-gen-inst-name (at gr 0) tuple)))))
+      (xal-t15-ob-gen-sols gr (cdr sols) (put acc nm (vec "t15" 'gen (at gr 0) (at gr 2) sol))))))
+
+;; Collect obligation-origin metadata across all T15 constrained generics.
+(def- xal-t15-ob-gens (gns gt acc)
+  (if (null gns) acc
+    (let ((gr (get (at gt 4) (car gns))))
+      (xal-t15-ob-gens (cdr gns) gt (xal-t15-ob-gen-sols gr (at gr 5) acc)))))
+
+;; Collect top-level `struct`/`defstruct`/`data` AND `(type ...)` alias arities (including generic aliases) into `tmap`.
+(def- xal-t15-collect-tmap (forms tmap)
+  (if (null forms)
+    tmap
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (not (null (car f)))
+               (let ((hn (string-downcase (str (car f)))))
+                 (or (equal hn "type") (equal hn "struct") (equal hn "defstruct") (equal hn "data")))
+               (fx>= (xal-proper-list-len f) 2))
+        (let ((hdr (xal-parse-type-header (cadr f))))
+          (xal-t15-collect-tmap (cdr forms)
+            (if (null hdr) tmap (put tmap (at hdr 0) (xal-tmap-entry-from-params (at hdr 1))))))
+        (xal-t15-collect-tmap (cdr forms) tmap)))))
+
+;; One emission round over the current universe; returns `(cons t (cons forms ob-meta))` on success.
 (def- xal-t15-rounds (forms gt (n i64))
   (xal-let-ok ((_o (xal-t15-chk-overlap (map-keys (at gt 0)) gt))
                (_i (xal-t15-chk-all-insts (map-keys (at gt 2)) gt))
                (gens (xal-t15-collect-gens forms gt (map)))
                (_a (if (fx= n 0) (xat9-audit-t15-gens forms gens) (cons t nil))))
     (let* ((gt2 (xal-t15-gt (at gt 0) (at gt 1) (at gt 2) (at gt 3) gens (at gt 5) (at gt 6) (at gt 7)))
+           (tmap (xal-t15-collect-tmap forms (map)))
            (r (xal-t15-emit-all forms gt2 nil))
-           (g (if (at r 0) (xal-t15-emit-generated gt2) r)))
+           (g (if (at r 0) (xal-t15-emit-generated gt2 tmap) r)))
       (cond
         ((and (at r 0) (at g 0))
          (xal-let-ok ((_u (xal-t15-chk-pimpl-used (map-keys (at gt 3)) gt2))
                       (_d (xal-t15-chk-default-used (map-keys (at gt 0)) gt2)))
-           (cons t (xal-append-fast (at r 1) (reverse (at g 1))))))
+           (let ((obm (xal-t15-ob-gens (map-keys (at gt2 4)) gt2
+                        (xal-t15-ob-traits (map-keys (at gt2 0)) gt2 tmap (map)))))
+             (cons t (cons (xal-append-fast (at r 1) (reverse (at g 1))) obm)))))
         ((and (not (null (at g 3))) (fx< n 8) (not (null (xal-t15-serve-need (at g 3) gt))))
          (xal-t15-rounds forms (xal-t15-add-inst (xal-t15-serve-need (at g 3) gt) gt) (fx+ n 1)))
         (t (cons nil (at g 1)))))))
@@ -1999,11 +2197,10 @@
          (xal-t15-alias-targets (cdr forms) aliases tnames))))
     (t (xal-t15-alias-targets (cdr forms) aliases tnames))))
 
-;; Wave-T15 trait pass: collect traits and impls, build the instance universe, monomorphize every method and
-;; constrained generic, and rewrite every call site; programs without Wave-T15 trait forms pass through untouched.
-(def xal-t15-traits (forms)
+;; Wave-T15 trait pass returning `(cons t (cons forms ob-meta))`.
+(def xal-t15-traits-ex (forms)
   (if (not (xal-t15-traits-present-p forms))
-    (cons t forms)
+    (cons t (cons forms (map)))
     (xal-let-ok ((_a (xal-t15-alias-targets forms (xal-t15-alias-names forms (map)) (xal-t15-trait-names forms (map))))
                  (g1 (xal-t15-collect-traits forms (xal-t15-gt (map) (map) (map) (map) (map) (map) (map) (map)))))
       (let ((g2 (xal-t15-collect-legacy forms g1)))
@@ -2012,6 +2209,11 @@
                                  (xal-t15-collect-psigs forms g3 (map))))
                  (g5 (xal-t15-instantiate (map-keys (at g4 3)) (xal-t15-demand forms nil) g4)))
             (xal-t15-rounds forms g5 0)))))))
+
+;; Wave-T15 trait pass (legacy wrapper returning `(cons t forms)`).
+(def xal-t15-traits (forms)
+  (let ((r (xal-t15-traits-ex forms)))
+    (if (car r) (cons t (car (cdr r))) r)))
 
 ;; True for a generated record shape type name: `__xal_rec_` followed only by lowercase hex digits and `_`, so the
 ;; Lean predicate name spliced from it can never carry other Lean text.
@@ -2549,5 +2751,6 @@
       ((not (null rr)) (cons nil (cat "Reserved extractor name is not allowed in source: " (str rr))))
       ((not (null (xal-t15-rec-impl-err forms))) (cons nil (xal-t15-rec-impl-err forms)))
       (t
-       (xal-let-ok ((tf (xal-t15-traits forms)))
-         (xal-t15-records tf))))))
+       (xal-let-ok ((tf (xal-t15-traits-ex forms)))
+         (xal-let-ok ((rr (xal-t15-records (car tf))))
+           (cons t (vec (at rr 0) (at rr 1) (at rr 2) (cdr tf)))))))))

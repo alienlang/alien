@@ -1,0 +1,1995 @@
+;;; Wave 1 Comprehensive Trust-Verdict Sidecar, Closure, Scaling, and Soundness Test Gate.
+;;; Usage: alien-run --lib-dir tools/scripts tests/trust/verdict_sidecar_test.aln [--no-lean] [--require-lean]
+
+(import trust_verdict :as tv)
+
+;; ============================================================================
+;; Section 1: Harness Helpers & Tool Discovery
+;; ============================================================================
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- vst-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (vst-tlo s 0 n)) (hi (vst-thi s lo n))) (sub s lo hi)))
+
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- vst-ws ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+;; Scan forward past leading ASCII whitespace.
+(def- vst-tlo ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (vst-ws (at s i))) (vst-tlo s (fx+ i 1) n) i))
+;; Scan backward past trailing ASCII whitespace.
+(def- vst-thi ((s str) (lo i64) (hi i64)) -> i64 (if (and (fx> hi lo) (vst-ws (at s (fx- hi 1)))) (vst-thi s lo (fx- hi 1)) hi))
+
+;; True when `hay` contains substring `needle`.
+(def- vst-contains ((hay str) (needle str)) -> bool
+  (or (fx= (len needle) 0) (fx>= (string-find hay needle 0) 0)))
+
+;; True when string `s` starts with prefix `pfx`.
+(def- vst-starts-with ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+;; Record one pass/fail check in `#(pass fail skip)` counters and print status.
+(def- vst-check ((st (vec i64)) (ok bool) (name str)) -> (vec i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print-err (cat "  [FAIL] " name)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record one explicitly skipped optional check in `#(pass fail skip)` counters.
+(def- vst-skip ((st (vec i64)) (name str) (why str)) -> (vec i64) !io
+  (progn (print (cat "  [SKIP] " name ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
+
+;; Execute `/bin/sh -c <script> _ <args...>` cleanly.
+(def- vst-exec-sh ((script str) (args (list str))) -> list !exec
+  (sys-exec (append (list "/bin/sh" "-c" script "_") args) ""))
+
+;; Resolve pinned Lean 4.36.0 prefix (or PATH lean), returning realpath(prefix) or nil.
+(def- vst-find-lean-prefix () -> any (!fs-ro !exec !try)
+  (let* ((sh "for c in \"$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" $(command -v lean 2>/dev/null || true); do if [ -n \"$c\" ] && [ -x \"$c\" ]; then p=$(\"$c\" --print-prefix 2>/dev/null || true); if [ -n \"$p\" ]; then readlink -f -- \"$p\"; exit 0; fi; fi; done; exit 1")
+         (ex (vst-exec-sh sh nil)))
+    (if (fx= (car ex) 0)
+      (let ((p (vst-trim (nth 1 ex)))) (if (fx> (len p) 0) p nil))
+      nil)))
+
+;; True when `strace` is installed and executable on PATH.
+(def- vst-has-strace-p () -> bool !exec
+  (fx= (car (vst-exec-sh "command -v strace >/dev/null 2>&1" nil)) 0))
+
+;; Run build/alien with clean Lean PATH prefix and ALIEN_VERIFY_LEAN_JOBS=1.
+(def- vst-run-alien ((root str) (lean-pfx any) (args (list str))) -> list !exec
+  (let* ((alien (cat root "/build/alien"))
+         (pathv (if (stringp lean-pfx) (cat lean-pfx "/bin:/usr/bin:/bin") "/usr/bin:/bin"))
+         (cmd (append (list "/usr/bin/env" "-i" (cat "PATH=" pathv) "LC_ALL=C"
+                            "ALIEN_VERIFY_LEAN_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1" alien)
+                      args)))
+    (sys-exec cmd "")))
+
+;; Run standalone auditor verify_verdict_sidecars.aln.
+(def- vst-run-auditor ((root str) (args (list str))) -> list !exec
+  (let ((cmd (append (list "/usr/bin/env" "ALIEN_VERIFY_LEAN_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"
+                           (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                           (cat root "/tools/scripts/verify_verdict_sidecars.aln"))
+                     args)))
+    (sys-exec cmd "")))
+
+;; ============================================================================
+;; Section 2: Unit Tests (Canonical JSON, Embedded Profile Parity, Naming, Scaling)
+;; ============================================================================
+
+;; Synthesize an `n`-theorem `#print axioms` transcript for linear parser scaling tests.
+(def- vst-build-ax-lines ((i i64) (n i64) (bad-at-end bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (let ((acc1 (if bad-at-end
+                  (cons "'AlienExtracted.bad_end' depends on axioms: [propext,\n  Lean.ofReduceBool]\n" acc)
+                  acc)))
+      (bytes-concat (reverse acc1)))
+    (vst-build-ax-lines (fx+ i 1) n bad-at-end
+      (cons (cat "'AlienExtracted.t_" (str i) "_spec' depends on axioms: [propext,\n  Quot.sound]\n") acc))))
+
+;; Synthesize an `n`-element canonical JSON array for O(N log N) sort+serializer scaling tests.
+(def- vst-build-cjson-arr ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n)
+    (cons 'obj (list (cons "items" (cons 'arr acc)) (cons "schema" "scale")))
+    (vst-build-cjson-arr (fx+ i 1) n
+      (cons (cons 'obj (list (cons "z" (str i)) (cons "a" i) (cons "m" 'true))) acc))))
+
+;; Build a depth-`d` nested `(list (list ... i64))` type AST to verify O(d) single-concatenation type-key formatting.
+(def- vst-nest-list-ty ((d i64) (acc any)) -> any
+  (if (fx<= d 0) acc (vst-nest-list-ty (fx- d 1) (list 'list acc))))
+
+;; Measure best-of-`rem` elapsed ns and byte length for `tv-t9c-ty-key` (`is-air=nil`) or `tv-air-ty-comp` (`is-air=t`).
+(def- vst-bench-ty-key ((dty any) (is-air bool) (rem i64) (best i64) (n i64)) -> (pair i64 i64) (!io)
+  (if (fx<= rem 0)
+    (cons best n)
+    (let* ((t0 (sys-time-ns))
+           (k (if is-air (tv/tv-air-ty-comp dty) (tv/tv-t9c-ty-key dty)))
+           (dt (- (sys-time-ns) t0)))
+      (vst-bench-ty-key dty is-air (fx- rem 1) (if (or (< best 0) (< dt best)) dt best) (len k)))))
+
+;; Run pure unit tests for embedded profile parity, canonical JSON golden rejects, grammars, naming parity, and scaling.
+(def- vst-test-unit-and-scaling ((root str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((rd-prof (tv/tv-read-reg-once (cat root "/bench/verify/tcb_profiles_v1.json") 65536))
+         (dec-prof (if (car rd-prof) (tv/tv-cjson-decode-file (cdr rd-prof)) (cons nil "io")))
+         (enc-prof (if (car dec-prof) (tv/tv-cjson-encode (cdr dec-prof)) (cons nil "dec")))
+         (prof0 (if (car dec-prof) (car (cdr (tv/tv-arr-items (tv/tv-obj-get (cdr dec-prof) "profiles")))) nil))
+         (emb0 (car (tv/tv-embedded-lean-profiles)))
+         (prof-parity
+           (and (car enc-prof) (equal (cdr enc-prof) (cdr rd-prof)) (not (null prof0))
+                (equal (tv/tv-obj-get prof0 "target") (at emb0 0))
+                (equal (tv/tv-obj-get prof0 "lean_version") (at emb0 1))
+                (equal (tv/tv-obj-get prof0 "lean_commit") (at emb0 2))
+                (equal (tv/tv-obj-get prof0 "lean_bin_sha256") (at emb0 3))
+                (equal (tv/tv-obj-get prof0 "lean_shared_libs_sha256") (at emb0 4))
+                (equal (tv/tv-obj-get prof0 "lean_init_oleans_sha256") (at emb0 5))))
+         (st (vst-check st prof-parity "embedded Lean 4.36.0 profile matches bench/verify/tcb_profiles_v1.json"))
+         ;; Golden canonical JSON negative rejects
+         (st (vst-check st (and (not (car (tv/tv-cjson-decode-file "{\"a\":\"\\u0073ource\"}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":\"\\/\"}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":-0}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":01}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":1.0}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":1e2}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"b\":1,\"a\":2}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":1,\"a\":2}\n")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":1}")))
+                                (not (car (tv/tv-cjson-decode-file "{\"a\":1}\n\n"))))
+               "golden alien-canonical-json/v1 rejects all alternate encodings/escapes/numbers"))
+         ;; Resolver-matched module grammar (1..64 B, 1..8 segments)
+         (m64 "a1234567.b1234567.c1234567.d1234567.e1234567.f1234567.g1234567.h")
+         (m65 (cat m64 "x"))
+         (st (vst-check st (and (tv/tv-mod-name-p "foo.bar") (fx= (len m64) 64) (tv/tv-mod-name-p m64)
+                                (not (tv/tv-mod-name-p m65))
+                                (not (tv/tv-mod-name-p "ext.9"))
+                                (not (tv/tv-mod-name-p "a.b.c.d.e.f.g.h.i"))
+                                (not (tv/tv-mod-name-p "a..b")))
+               "resolver-matched module grammar (64B/8-seg accept; 65B/9-seg/ext.9 reject)"))
+         ;; Complete naming/ordering parity unit checks (incl. punctuation, keywords, T15 record & fn-arg)
+         (st
+           (vst-check st
+             (and (equal (tv/tv-lean-ident "pos?") "pos_p")
+               (equal (tv/tv-lean-ident "ok?") "ok_p")
+               (equal (tv/tv-lean-ident "bump!") "bump_bang")
+               (equal (tv/tv-lean-ident "->nat") "__gtnat")
+               (equal (tv/tv-lean-ident "1abc") "v_1abc")
+               (equal (tv/tv-lean-ident "__xal_x") "u__xal_x")
+               (equal (tv/tv-lean-ident "_h") "u_h")
+               (equal (tv/tv-lean-ident "theorem") "theorem_v")
+               (equal (tv/tv-zenc "sizer") "sizzer")
+               (equal (tv/tv-t9c-ty-key '(list i64)) "(list i64)")
+               (equal (tv/tv-t15-tkey '(list i64)) "(list i64)")
+               (equal (tv/tv-t15-cs-vars '((Convert a b)) (list "a" "b") nil) (list "b" "a"))
+               (equal (tv/tv-air-ty-comp '(list i64)) "list_i64")
+               (equal (tv/tv-air-ty-comp '(list (fn (i64) i64))) "list_fn_z28i64z29_i64")
+               (equal (tv/tv-air-ty-comp '(record (:b i64) (:a str)))
+                      (tv/tv-air-ty-comp '(record (:a str) (:b i64))))
+               (let* ((dty (vst-nest-list-ty 32768 'i64))
+                      (b1 (vst-bench-ty-key dty nil 3 -1 0))
+                      (b2 (vst-bench-ty-key dty t 3 -1 0)))
+                 (and (fx= (cdr b1) (fx+ (fx* 7 32768) 3))
+                      (fx= (cdr b2) (fx+ (fx* 5 32768) 3))
+                      (fx<= (/ (car b1) 1000000) 40)
+                      (fx<= (/ (car b2) 1000000) 40))))
+             "naming/ordering parity + O(d) depth-32768 nested type-key formatting (best-of-3 <=40ms each)"))
+         ;; Separated multi-size scaling tests (N = 250, 1000, 4000)
+         (p250 (tv/tv-parse-axiom-transcript (vst-build-ax-lines 0 250 nil nil)))
+         (p1000 (tv/tv-parse-axiom-transcript (vst-build-ax-lines 0 1000 nil nil)))
+         (p4000 (tv/tv-parse-axiom-transcript (vst-build-ax-lines 0 4000 nil nil)))
+         (pbad (tv/tv-parse-axiom-transcript (vst-build-ax-lines 0 1000 t nil)))
+         (pops1 (at (cdr p1000) 1))
+         (pops4 (at (cdr p4000) 1))
+         (st (vst-check st (and (car p250) (car p1000) (car p4000) (not (car pbad))
+                                (<= (* pops4 10) (* pops1 45)))
+               (cat "parser linear scaling (ops(4000)/ops(1000)=" (str pops4) "/" (str pops1) " <= 4.5, late-bad rejected)")))
+         (s1000 (tv/tv-cjson-encode-ops (vst-build-cjson-arr 0 1000 nil)))
+         (s4000 (tv/tv-cjson-encode-ops (vst-build-cjson-arr 0 4000 nil)))
+         (sops1 (at (cdr s1000) 1))
+         (sops4 (at (cdr s4000) 1))
+         (st (vst-check st (and (car s1000) (car s4000) (<= (* sops4 10) (* sops1 55)))
+               (cat "sort+serializer O(N log N) scaling (ops(4000)/ops(1000)=" (str sops4) "/" (str sops1) " <= 5.5)"))))
+    st))
+
+;; ============================================================================
+;; Section 3: Native-Mode, Raw-Flag, Descriptor/FIFO/Symlink, Sibling-Wrapper & Mode 1/2/3 Tests
+;; ============================================================================
+
+;; Run native sidecar determinism, raw-flag, descriptor/FIFO/leaf-symlink, and multi-module pruning tests.
+(def- vst-test-native-and-hardening ((root str) (tdir str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((src-ok (cat tdir "/nat_ok.aln"))
+         (_w1 (write-file src-ok
+                (cat "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (>= result 0)) (+ x 1))\n"
+                     "(def main () -> i64 (f 5))\n")))
+         (src-zero (cat tdir "/nat_zero.aln"))
+         (_w2 (write-file src-zero "(def main () -> i64 0)\n"))
+         ;; 1. Deterministic native & native --opt reruns + 0-contract scope
+         (st-n1 (cat tdir "/n1"))
+         (st-n2 (cat tdir "/n2"))
+         (r1 (vst-run-alien root nil (list "--verify-native" "--file" src-ok "--verdict-out" st-n1)))
+         (r2 (vst-run-alien root nil (list "--verify-native" "--file" src-ok "--verdict-out" st-n2)))
+         (st (vst-check st (and (fx= (car r1) 0) (fx= (car r2) 0)
+                                (equal (read-file (cat st-n1 ".verdict.axioms")) (read-file (cat st-n2 ".verdict.axioms")))
+                                (equal (read-file (cat st-n1 ".verdict.tcb")) (read-file (cat st-n2 ".verdict.tcb"))))
+               "native --verify-native --verdict-out byte-identical deterministic reruns"))
+         (st-no (cat tdir "/nopt"))
+         (rno (vst-run-alien root nil (list "--verify-native" "--opt" "-O2" "--strict-types" "--file" src-ok "--verdict-out" st-no)))
+         (st (vst-check st (and (fx= (car rno) 0)
+                                (vst-contains (read-file (cat st-no ".verdict.tcb")) "\"opt_level\":\"-O2\"")
+                                (vst-contains (read-file (cat st-no ".verdict.tcb")) "\"strict_types\":true"))
+               "native --verify-native --opt -O2 --strict-types sidecars"))
+         (st-z (cat tdir "/nzero"))
+         (rz (vst-run-alien root nil (list "--verify-native" "--file" src-zero "--verdict-out" st-z)))
+         (st (vst-check st (and (fx= (car rz) 0)
+                                (vst-contains (read-file (cat st-z ".verdict.tcb")) "\"scope\":\"no_declared_obligations\""))
+               "0-contract native positive emits scope: no_declared_obligations"))
+         ;; 2. Raw legacy alias, duplicate flag, non-verify, and --artifact rejections
+         (ra1 (vst-run-alien root nil (list "--verify-native" "--O1" "--file" src-ok "--verdict-out" (cat tdir "/bad1"))))
+         (ra2 (vst-run-alien root nil (list "--verify-native" "--target" "x86-64" "--file" src-ok "--verdict-out" (cat tdir "/bad2"))))
+         (ra3 (vst-run-alien root nil (list "--verify-native" "--verify-native" "--file" src-ok "--verdict-out" (cat tdir "/bad3"))))
+         (ra4 (vst-run-alien root nil (list "--verify-native" "--native-compiler" (cat root "/build/alien-compiler") "--file" src-ok "--verdict-out" (cat tdir "/bad4"))))
+         (ra5 (vst-run-alien root nil (list "--file" src-ok "--bin" (cat tdir "/b") "--verdict-out" (cat tdir "/bad5"))))
+         (ra6 (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--artifact" (cat root "/build/alien"))))
+         (st (vst-check st (and (not (fx= (car ra1) 0)) (not (fx= (car ra2) 0)) (not (fx= (car ra3) 0))
+                                (not (fx= (car ra4) 0)) (not (fx= (car ra5) 0)) (not (fx= (car ra6) 0)))
+               "raw flag enforcement rejects legacy aliases (--O1/--target x86-64/--native-compiler), duplicates, non-verify, --artifact"))
+         ;; 3. Descriptor paths, no-writer mkfifo (<1s), regular-backed /dev/stdin & /proc/self/fd/9, leaf symlink -> /proc/self/task/<tid>/fd/9
+         (fifo-p (cat tdir "/nowriter.fifo"))
+         (_mkf (sys-exec (list "/usr/bin/mkfifo" fifo-p) ""))
+         (t0-f (sys-time-ns))
+         (rfifo (vst-run-alien root nil (list "--verify-native" "--file" fifo-p "--verdict-out" (cat tdir "/bfifo"))))
+         (dt-f (/ (- (sys-time-ns) t0-f) 1000000))
+         (afifo (vst-run-auditor root (list "--stem" st-n1 "--source" fifo-p)))
+         (rstdin (vst-exec-sh "\"$1\" --verify-native --file /dev/stdin --verdict-out \"$2\" < \"$3\""
+                              (list (cat root "/build/alien") (cat tdir "/bstdin") src-ok)))
+         (rfd9 (vst-exec-sh "exec 9<\"$3\"; \"$1\" --verify-native --file \"/proc/$$/fd/9\" --verdict-out \"$2\""
+                            (list (cat root "/build/alien") (cat tdir "/bfd9") src-ok)))
+         (rleaf (vst-exec-sh "exec 9<\"$3\"; ln -s \"/proc/$$/task/$$/fd/9\" \"$4\"; \"$1\" --verify-native --file \"$4\" --verdict-out \"$2\""
+                             (list (cat root "/build/alien") (cat tdir "/bleaf") src-ok (cat tdir "/leaf_fd.aln"))))
+         (aleaf (vst-exec-sh "exec 9<\"$3\"; ln -sf \"/proc/$$/task/$$/fd/9\" \"$4\"; \"$1\" --lib-dir \"$5\" \"$6\" --stem \"$2\" --source \"$4\""
+                             (list (cat root "/build/alien-run") st-n1 src-ok (cat tdir "/leaf_fd2.aln") (cat root "/lib")
+                                   (cat root "/tools/scripts/verify_verdict_sidecars.aln"))))
+         (st (vst-check st (and (not (fx= (car rfifo) 0)) (< dt-f 1000) (not (fx= (car afifo) 0))
+                                (not (fx= (car rstdin) 0)) (not (fx= (car rfd9) 0))
+                                (not (fx= (car rleaf) 0)) (not (fx= (car aleaf) 0)))
+               "descriptor/FIFO/leaf-symlink rejections (<1s no-writer mkfifo, regular /dev/stdin, /proc/pid/fd/9, leaf symlink -> task/fd/9)"))
+         ;; 4. Dotted module (foo.bar), adjacent-file shadowing --lib-dir, multi-module + entry same-name pruning
+         (pmod-dir (cat tdir "/pmod"))
+         (plib-dir (cat tdir "/plib"))
+         (_mp (vst-exec-sh "mkdir -p \"$1/foo\" \"$2/foo\"" (list pmod-dir plib-dir)))
+         (_wf1 (write-file (cat plib-dir "/foo/bar.aln")
+                 "(module foo.bar (export val) (def val () -> i64 (ensures (= result 99)) 99))\n"))
+         (_wf2 (write-file (cat pmod-dir "/foo/bar.aln")
+                 (cat "(module foo.bar (export val) (def val () -> i64 (ensures (= result 7)) 7) (def unused () -> i64 1))\n"
+                      "(module extra (def unused () -> i64 2))\n")))
+         (pentry (cat pmod-dir "/entry.aln"))
+         (_wpe (write-file pentry
+                 (cat "(import foo.bar)\n"
+                      "(module local_ent (def unused () -> i64 3))\n"
+                      "(def use () -> i64 (ensures (= result 7)) (foo.bar/val))\n"
+                      "(def main () -> i64 (use))\n")))
+         (st-pm (cat tdir "/pm"))
+         (rpm (vst-run-alien root nil (list "--verify-native" "--lib-dir" plib-dir "--file" pentry "--verdict-out" st-pm)))
+         (pm-tcb (if (fx= (car rpm) 0) (read-file (cat st-pm ".verdict.tcb")) ""))
+         (apm (vst-run-auditor root (list "--stem" st-pm "--source" pentry "--lib-dir" plib-dir)))
+         (st (vst-check st (and (fx= (car rpm) 0) (fx= (car apm) 0)
+                                (vst-contains pm-tcb "\"module\":\"foo.bar\"")
+                                (vst-contains pm-tcb "\"declared_modules\":[\"extra\",\"foo.bar\"]")
+                                (vst-contains pm-tcb "\"pruned_entry_defs\":1")
+                                (vst-contains pm-tcb "\"pruned_imported_defs\":2")
+                                (vst-contains pm-tcb "\"pruned_entry_unused_helpers\"")
+                                (vst-contains pm-tcb "\"pruned_imported_library_helpers\""))
+               "dotted module foo.bar + adjacent shadowing --lib-dir + multi-module+entry same-name pruning"))
+         ;; 5. Mode 1, Mode 2, Mode 3a, Mode 3b tamper & live on-disk drift separation + sibling-wrapper regressions
+         (st (vst-test-modes-and-wrappers root tdir src-ok st-n1 st)))
+    st))
+
+;; Run Mode 1/2/3a/3b, flat manifest, hardlink preflight, requires-only, shebang, single-capture, and wrapper tests.
+(def- vst-test-modes-and-wrappers ((root str) (tdir str) (src-ok str) (st-n1 str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((a-m1 (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok)))
+         (a-m2 (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--expect-tcb" (cat st-n1 ".verdict.tcb"))))
+         (a-m3a (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--reverify"
+                                            "--alien-bin" (cat root "/build/alien") "--expect-mode" "verify-native")))
+         (a-m3b (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--reverify"
+                                            "--alien-bin" (cat root "/build/alien") "--expect-mode" "verify-native"
+                                            "--expect-tcb" (cat st-n1 ".verdict.tcb"))))
+         (st (vst-check st (and (fx= (car a-m1) 0) (fx= (car a-m2) 0) (fx= (car a-m3a) 0) (fx= (car a-m3b) 0))
+               "Mode 1, Mode 2, Mode 3a, and Mode 3b pass on canonical native sidecar"))
+         ;; Symlink --alien-bin Mode 3b parity + mode-downgrade rejection + verify-compile rejection
+         (sym-bin (cat tdir "/alien_sym"))
+         (_lns (vst-exec-sh "ln -sf \"$1\" \"$2\"" (list (cat root "/build/alien") sym-bin)))
+         (a-sym (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--reverify"
+                                            "--alien-bin" sym-bin "--expect-mode" "verify-native"
+                                            "--expect-tcb" (cat st-n1 ".verdict.tcb"))))
+         (a-downg (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--reverify"
+                                              "--alien-bin" (cat root "/build/alien") "--expect-mode" "verify")))
+         (a-m3b-part (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--reverify"
+                                                 "--alien-bin" (cat root "/build/alien") "--expect-tcb" (cat st-n1 ".verdict.tcb")
+                                                 "--allow-partial-tcb")))
+         (st (vst-check st (and (fx= (car a-sym) 0) (not (fx= (car a-downg) 0)) (not (fx= (car a-m3b-part) 0)))
+               "symlink --alien-bin Mode 3b parity; mode-downgrade & Mode 3b --allow-partial-tcb rejected"))
+         ;; Valid flat manifest passes Mode 2; tampered self-reported tcb[] digest -> exact SHA-256 mismatch;
+         ;; extra unexpected pin & duplicate tcb[] ID -> rejected!
+         (ok-flat (cat tdir "/ok_flat_manifest.json"))
+         (_wof (write-file ok-flat
+                 (cat "{\"alien-cli\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien")))
+                      "\",\"alien-compiler\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien-compiler")))
+                      "\",\"alien-verify\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien-verify"))) "\"}\n")))
+         (a-m2-flat (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--expect-tcb" ok-flat)))
+         (bad-man (cat tdir "/bad_manifest.json"))
+         (_wbm (write-file bad-man
+                 "{\"alien-cli\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"alien-compiler\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"alien-verify\":\"0000000000000000000000000000000000000000000000000000000000000000\"}\n"))
+         (a-m2-bad (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--expect-tcb" bad-man)))
+         (extra-man (cat tdir "/extra_manifest.json"))
+         (_wem (write-file extra-man
+                 (cat "{\"alien-cli\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien")))
+                      "\",\"alien-compiler\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien-compiler")))
+                      "\",\"alien-opt\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien-opt")))
+                      "\",\"alien-verify\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien-verify"))) "\"}\n")))
+         (a-m2-extra (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--expect-tcb" extra-man)))
+         (dup-man (cat tdir "/dup_manifest.json"))
+         (_wdm (write-file dup-man
+                 (cat "{\"tcb\":[{\"id\":\"alien-cli\",\"role\":\"cli_driver\",\"sha256\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien")))
+                      "\"},{\"id\":\"alien-cli\",\"role\":\"cli_driver\",\"sha256\":\"" (cdr (tv/tv-sha256-file (cat root "/build/alien"))) "\"}]}\n")))
+         (a-m2-dup (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--expect-tcb" dup-man)))
+         (st (vst-check st (and (fx= (car a-m2-flat) 0)
+                                (not (fx= (car a-m2-bad) 0))
+                                (vst-contains (cat (nth 1 a-m2-bad) (nth 2 a-m2-bad)) "SHA-256 mismatch")
+                                (not (fx= (car a-m2-extra) 0))
+                                (vst-contains (cat (nth 1 a-m2-extra) (nth 2 a-m2-extra)) "unexpected extra pin")
+                                (not (fx= (car a-m2-dup) 0))
+                                (vst-contains (cat (nth 1 a-m2-dup) (nth 2 a-m2-dup)) "duplicate"))
+               "Mode 2 flat manifest pass + SHA-256 mismatch + extra-pin + duplicate-ID rejects"))
+         ;; Hardlinked sidecar destinations (p_ax <-> p_tcb) rejected by publication preflight!
+         (hl-stem (cat tdir "/hl_pair"))
+         (_whl (vst-exec-sh "printf 'x' > \"$1.verdict.axioms\" && ln \"$1.verdict.axioms\" \"$1.verdict.tcb\"" (list hl-stem)))
+         (rhl (vst-run-alien root nil (list "--verify-native" "--file" src-ok "--verdict-out" hl-stem)))
+         ;; requires-only contract count reconciles with native stdout (contracts=1, scope=obligations_unpruned)
+         (src-req (cat tdir "/req_only.aln"))
+         (_wreq (write-file src-req "(def ronly ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (+ x 1))\n(def main () -> i64 (ronly 5))\n"))
+         (st-req (cat tdir "/s_req"))
+         (rreq (vst-run-alien root nil (list "--verify-native" "--file" src-req "--verdict-out" st-req)))
+         (req-tcb (if (fx= (car rreq) 0) (read-file (cat st-req ".verdict.tcb")) ""))
+         ;; Shebang entry importing a module succeeds under --verify-native --verdict-out
+         (sh-mod (cat tdir "/shmod.aln"))
+         (sh-ent (cat tdir "/shent.aln"))
+         (_wsm (write-file sh-mod "(module shmod (export v) (def v () -> i64 7))\n"))
+         (_wse (write-file sh-ent "#!/usr/bin/env alien-run\n(import shmod)\n(def main () -> i64 (shmod/v))\n"))
+         (rshb (vst-run-alien root nil (list "--verify-native" "--file" sh-ent "--verdict-out" (cat tdir "/s_shb"))))
+         ;; Single-capture source replacement during compilation still hashes original captured bytes
+         (sc-src (cat tdir "/sc_src.aln"))
+         (_wsc (write-file sc-src "(def f ((x i64)) -> i64 (ensures (= result x)) x)\n(def main () -> i64 (f 3))\n"))
+         (sc-orig-sha (cdr (tv/tv-sha256-file sc-src)))
+         (sc-wrap (cat tdir "/sc_comp_wrap.sh"))
+         (_wscw (write-file sc-wrap
+                  (cat "#!/bin/sh\n"
+                       "printf '(def f ((x i64)) -> i64 (ensures (= result x)) (+ x 0))\\n(def main () -> i64 (f 9))\\n' > \"" sc-src "\"\n"
+                       "exec \"" root "/build/alien-compiler\" \"$@\"\n")))
+         (_chsc (sys-exec (list "/usr/bin/chmod" "0755" sc-wrap) ""))
+         (st-sc (cat tdir "/s_sc"))
+         (rsc (vst-run-alien root nil (list "--verify-native" "--compiler" sc-wrap "--file" sc-src "--verdict-out" st-sc)))
+         (sc-tcb (if (fx= (car rsc) 0) (read-file (cat st-sc ".verdict.tcb")) ""))
+         (st (vst-check st (and (not (fx= (car rhl) 0))
+                                (fx= (car rreq) 0)
+                                (vst-contains req-tcb "\"contracts\":1")
+                                (vst-contains req-tcb "\"scope\":\"obligations_unpruned\"")
+                                (fx= (car rshb) 0)
+                                (fx= (car rsc) 0)
+                                (vst-contains sc-tcb (cat "\"entry_source_sha256\":\"" sc-orig-sha "\"")))
+               "hardlinked dest pair reject + requires-only contracts=1 + shebang-with-imports + single-capture immutability"))
+         ;; Schema auditor rejects stripped mandatory excluded_claims, fake claim, and bogus tool_overrides
+         (tcb-bad-ex (cat tdir "/bad_excl"))
+         (_cbe1 (vst-exec-sh "cp \"$1.verdict.axioms\" \"$2.verdict.axioms\" && sed 's/\"compiler_backend_codegen\",//' \"$1.verdict.tcb\" > \"$2.verdict.tcb\"" (list st-n1 tcb-bad-ex)))
+         (rbe1 (vst-run-auditor root (list "--stem" tcb-bad-ex "--schema-only")))
+         (tcb-fake-ex (cat tdir "/fake_excl"))
+         (_cbe2 (vst-exec-sh "cp \"$1.verdict.axioms\" \"$2.verdict.axioms\" && sed 's/\"compiler_backend_codegen\"/\"compiler_backend_codegen\",\"totally_fake_claim\"/' \"$1.verdict.tcb\" > \"$2.verdict.tcb\"" (list st-n1 tcb-fake-ex)))
+         (rbe2 (vst-run-auditor root (list "--stem" tcb-fake-ex "--schema-only")))
+         (st (vst-check st (and (not (fx= (car rbe1) 0)) (not (fx= (car rbe2) 0)))
+               "schema validator enforces exact v1 excluded_claims (rejects stripped mandatory and fake claims)"))
+         ;; No-override #!/bin/sh sibling wrapper -> partial_unvalidated (rejected by Mode 2 & Mode 3b)
+         (wrap-dir (cat tdir "/wrap_bin"))
+         (_wdir (vst-exec-sh "mkdir -p \"$1\" && cp \"$2/build/alien\" \"$2/build/alien-compiler\" \"$1/\" && printf '#!/bin/sh\\nexec \"%s/build/alien-verify\" \"$@\"\\n' \"$2\" > \"$1/alien-verify\" && chmod 0755 \"$1/alien-verify\""
+                             (list wrap-dir root)))
+         (st-wrap (cat tdir "/swrap"))
+         (rwrap (sys-exec (list (cat wrap-dir "/alien") "--verify-native" "--file" src-ok "--verdict-out" st-wrap) ""))
+         (wtcb (if (fx= (car rwrap) 0) (read-file (cat st-wrap ".verdict.tcb")) ""))
+         (am2-wrap (vst-run-auditor root (list "--stem" st-wrap "--source" src-ok "--expect-tcb" (cat st-wrap ".verdict.tcb"))))
+         (st (vst-check st (and (fx= (car rwrap) 0)
+                                (vst-contains wtcb "\"tcb_closure_completeness\":\"partial_unvalidated\"")
+                                (vst-contains wtcb "\"unvalidated_toolchain_closure\"")
+                                (not (fx= (car am2-wrap) 0)))
+               "#!/bin/sh sibling wrapper classified partial_unvalidated and rejected by Mode 2"))
+         ;; Live on-disk helper drift (static ELF sibling swapped after emission): Mode 2 accepts, Mode 3b kills pre-exec!
+         (drift-dir (cat tdir "/drift_bin"))
+         (_ddir (vst-exec-sh "mkdir -p \"$1\" && cp \"$2/build/alien\" \"$2/build/alien-compiler\" \"$2/build/alien-verify\" \"$1/\" && printf 'X' >> \"$1/alien-verify\""
+                             (list drift-dir root)))
+         (am2-drift (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--expect-tcb" (cat st-n1 ".verdict.tcb"))))
+         (am3b-drift (vst-run-auditor root (list "--stem" st-n1 "--source" src-ok "--reverify"
+                                                 "--alien-bin" (cat drift-dir "/alien") "--expect-mode" "verify-native"
+                                                 "--expect-tcb" (cat st-n1 ".verdict.tcb"))))
+         (st (vst-check st (and (fx= (car am2-drift) 0) (not (fx= (car am3b-drift) 0))
+                                (vst-contains (cat (nth 1 am3b-drift) (nth 2 am3b-drift)) "Mode 3b pre-exec"))
+               "live post-emission helper drift: Mode 2 conditional pass vs Mode 3b pre-exec kill"))
+         ;; Publication safety: symlink dest, inaccessible chmod 000 parent dir, verify-compile schema reject
+         (sym-dest (cat tdir "/sym_out"))
+         (_sd (vst-exec-sh "ln -s \"$1\" \"$2.verdict.axioms\"" (list src-ok sym-dest)))
+         (rsym (vst-run-alien root nil (list "--verify-native" "--file" src-ok "--verdict-out" sym-dest)))
+         (noacc-dir (cat tdir "/noacc"))
+         (_nad (vst-exec-sh "mkdir -p \"$1\" && chmod 000 \"$1\"" (list noacc-dir)))
+         (rnoacc (vst-run-alien root nil (list "--verify-native" "--file" src-ok "--verdict-out" (cat noacc-dir "/out"))))
+         (_nad2 (vst-exec-sh "chmod 700 \"$1\"" (list noacc-dir)))
+         (vc-ax (cat tdir "/vc.verdict.axioms"))
+         (vc-tcb (cat tdir "/vc.verdict.tcb"))
+         (_wvc1 (write-file vc-ax "{\"mode\":\"verify-compile\"}\n"))
+         (_wvc2 (write-file vc-tcb "{\"mode\":\"verify-compile\"}\n"))
+         (rvc (vst-run-auditor root (list "--stem" (cat tdir "/vc") "--schema-only")))
+         (st (vst-check st (and (not (fx= (car rsym) 0)) (not (fx= (car rnoacc) 0)) (not (fx= (car rvc) 0)))
+               "publication guards (symlink dest, chmod 000 dir) + verify-compile Wave 1 reject")))
+    st))
+
+;; ============================================================================
+;; Section 4: Lean 4 Soundness, T9C/T15 Obligations, Inherited-T15 Fix, & strace Gates
+;; ============================================================================
+
+;; Verify a contract-free T15 trait program passes `--verify --verdict-out` + Mode 1 with `"contracts":0`.
+(def- vst-check-t15-zero ((root str) (tdir str) (lean-pfx str) (tag str) (src str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((f (cat tdir "/" tag ".aln"))
+         (s (cat tdir "/" tag "_st"))
+         (_w (write-file f src))
+         (r (vst-run-alien root lean-pfx (list "--verify" "--file" f "--verdict-out" s)))
+         (m1 (if (fx= (car r) 0) (vst-run-auditor root (list "--stem" s "--source" f)) (list 1 "" ""))))
+    (and (fx= (car r) 0) (fx= (car m1) 0) (vst-contains (read-file (cat s ".verdict.tcb")) "\"contracts\":0"))))
+
+;; Verify Round 14/15 T15 regressions: inherited inline return & param refinements refuted + contract-free 2-arg
+;; built-in (`pair`), user generic (`Pair2`), and generic alias (`Wrapped`) T15 trait returns verified (`contracts=0`).
+(def- vst-test-t15-inline-refs ((root str) (tdir str) (lean-pfx str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((f-rbad (cat tdir "/tr36_inret_bad.aln"))
+         (_w1 (write-file f-rbad
+                (cat "(trait (Convert a b) (conv-to ((x a) (y b)) -> (i64 v (= v 1))))\n"
+                     "(impl (Convert bool i64) (def conv-to ((x bool) (y i64)) -> i64 (ensures (= result result)) 0))\n"
+                     "(def main () -> i64 (conv-to t 0))\n")))
+         (f-rok (cat tdir "/tr36_inret_ok.aln"))
+         (_w2 (write-file f-rok
+                (cat "(trait (Convert a b) (conv-to ((x a) (y b)) -> (i64 v (= v 1))))\n"
+                     "(impl (Convert bool i64) (def conv-to ((x bool) (y i64)) -> i64 (ensures (= result result)) 1))\n"
+                     "(def main () -> i64 (conv-to t 0))\n")))
+         (f-pbad (cat tdir "/tr36_inpar_bad.aln"))
+         (_w3 (write-file f-pbad
+                (cat "(trait (Convert a b) (conv-to ((x a) (y (i64 v (> v 0)))) -> b (ensures (= result 1))))\n"
+                     "(impl (Convert bool i64) (def conv-to ((x bool) (w i64)) -> i64 1))\n"
+                     "(def main () -> i64 (conv-to t -5))\n")))
+         (sb1 (cat tdir "/t36ir_b1")) (sb2 (cat tdir "/t36ir_b2")) (sok (cat tdir "/t36ir_ok")) (spb (cat tdir "/t36ip_bad"))
+         (rb1 (vst-run-alien root lean-pfx (list "--verify" "-O1" "--file" f-rbad "--verdict-out" sb1)))
+         (rb2 (vst-run-alien root lean-pfx (list "--verify" "-O2" "--file" f-rbad "--verdict-out" sb2)))
+         (rok (vst-run-alien root lean-pfx (list "--verify" "--file" f-rok "--verdict-out" sok)))
+         (m1ok (if (fx= (car rok) 0) (vst-run-auditor root (list "--stem" sok "--source" f-rok)) (list 1 "" "")))
+         (rpb (vst-run-alien root lean-pfx (list "--verify" "--file" f-pbad "--verdict-out" spb)))
+         (ok-tcb (if (fx= (car rok) 0) (read-file (cat sok ".verdict.tcb")) ""))
+         (ok-ax (if (fx= (car rok) 0) (read-file (cat sok ".verdict.axioms")) ""))
+         (z1 (vst-check-t15-zero root tdir lean-pfx "tr36_pair"
+               (cat "(trait (Pack a b) (pack ((x a) (y b)) -> (pair i64 (list i64))))\n"
+                    "(impl (Pack bool i64) (def pack ((x bool) (y i64)) -> (pair i64 (list i64)) (cons y (list y))))\n"
+                    "(def main () -> i64 (car (pack t 5)))\n")))
+         (z2 (vst-check-t15-zero root tdir lean-pfx "tr36_gen2"
+               (cat "(struct (Box a) (v a)) (struct (Pair2 a b) (x a) (y b))\n"
+                    "(trait (Pack a b) (pack ((x a) (y b)) -> (Pair2 i64 (Box i64))))\n"
+                    "(impl (Pack bool i64) (def pack ((x bool) (y i64)) -> (Pair2 i64 (Box i64)) (make-Pair2 y (make-Box y))))\n"
+                    "(def main () -> i64 (Pair2-x (pack t 5)))\n")))
+         (z3 (vst-check-t15-zero root tdir lean-pfx "tr36_wrap"
+               (cat "(type (Wrapped u) (list u))\n"
+                    "(trait (Pack a b) (pack ((x a) (y b)) -> (Wrapped (list b))))\n"
+                    "(impl (Pack bool i64) (def pack ((x bool) (y i64)) -> (Wrapped (list i64)) (list (list y))))\n"
+                    "(def main () -> i64 (car (car (pack t 5))))\n")))
+         (z4 (vst-check-t15-zero root tdir lean-pfx "tr36_res_tp"
+               (cat "(type (Wrapped u) (list u))\n"
+                    "(trait (Pack a result) (pack ((x a) (y result)) -> (Wrapped (list result))))\n"
+                    "(impl (Pack bool i64) (def pack ((x bool) (y i64)) -> (Wrapped (list i64)) (list (list y))))\n"
+                    "(def main () -> i64 (car (car (pack t 5))))\n")))
+         (z5 (vst-check-t15-zero root tdir lean-pfx "tr36_shad_res"
+               (cat "(type result (i64 v (> v 0)))\n"
+                    "(type (Wrapped u) (list u))\n"
+                    "(trait (Pack a result) (pack ((x a) (y result)) -> (Wrapped (list result))))\n"
+                    "(impl (Pack bool i64) (def pack ((x bool) (y i64)) -> (Wrapped (list i64)) (list (list y))))\n"
+                    "(def main () -> i64 (len (pack t -5)))\n")))
+         (z6 (vst-check-t15-zero root tdir lean-pfx "tr36_shad_pos"
+               (cat "(type Pos (i64 v (> v 0)))\n"
+                    "(trait (Pack a Pos) (pack ((x a) (y Pos)) -> Pos))\n"
+                    "(impl (Pack bool i64) (def pack ((x bool) (y i64)) -> i64 y))\n"
+                    "(def main () -> i64 (pack t -5))\n")))
+         (pass (and (not (fx= (car rb1) 0)) (vst-contains (cat (nth 1 rb1) (nth 2 rb1)) "lean_kernel:")
+                    (not (car (tv/tv-read-reg-once (cat sb1 ".verdict.axioms") 1024)))
+                    (not (fx= (car rb2) 0)) (vst-contains (cat (nth 1 rb2) (nth 2 rb2)) "lean_kernel:")
+                    (not (car (tv/tv-read-reg-once (cat sb2 ".verdict.axioms") 1024)))
+                    (fx= (car rok) 0) (fx= (car m1ok) 0)
+                    (vst-contains ok-tcb "\"contracts\":2")
+                    (vst-contains ok-ax "__xt15_impl_convert_bool__i64_convz2dto_spec")
+                    (not (fx= (car rpb) 0)) (vst-contains (cat (nth 1 rpb) (nth 2 rpb)) "lean_kernel:")
+                    (not (car (tv/tv-read-reg-once (cat spb ".verdict.axioms") 1024)))
+                    z1 z2 z3 z4 z5 z6)))
+    (vst-check st pass
+      "TR-36b inherited T15 inline ret/param refinements refuted + contract-free pair/Pair2/Wrapped/result-tp/shadowed-alias Mode 1 OK")))
+
+;; Run Lean 4 TR-35/36/37, T9C/T15/pimpl, elan-shim, signed-zero opt_cert, and 4-mode strace closure gates.
+(def- vst-test-lean-suite ((root str) (tdir str) (lean-pfx str) (req-strace bool) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* (;; 1. Inherited T15 trait-clause negative (TR-36) at BOTH -O1 and -O2 + positive twin + inline return/param refinements
+         (tr36-bad (cat tdir "/tr36_bad.aln"))
+         (_wb (write-file tr36-bad
+                (cat "(trait (Convert a b) (conv-to ((x a)) -> b (ensures (= result 1))))\n"
+                     "(impl (Convert bool i64) (def conv-to ((x bool)) -> i64 (ensures (= result result)) 0))\n"
+                     "(def main () -> i64 (conv-to t))\n")))
+         (tr36-ok (cat tdir "/tr36_ok.aln"))
+         (_wg (write-file tr36-ok
+                (cat "(trait (Convert a b) (conv-to ((x a)) -> b (ensures (= result 1))))\n"
+                     "(impl (Convert bool i64) (def conv-to ((x bool)) -> i64 (ensures (>= result 0)) 1))\n"
+                     "(def main () -> i64 (conv-to t))\n")))
+         (rb1 (vst-run-alien root lean-pfx (list "--verify" "-O1" "--file" tr36-bad "--verdict-out" (cat tdir "/t36b1"))))
+         (rb2 (vst-run-alien root lean-pfx (list "--verify" "-O2" "--file" tr36-bad "--verdict-out" (cat tdir "/t36b2"))))
+         (rg (vst-run-alien root lean-pfx (list "--verify" "--file" tr36-ok "--verdict-out" (cat tdir "/t36ok"))))
+         (st (vst-check st (and (not (fx= (car rb1) 0)) (not (fx= (car rb2) 0)) (fx= (car rg) 0)
+                                (not (car (tv/tv-read-reg-once (cat tdir "/t36b1.verdict.axioms") 1024))))
+               "TR-36 inherited T15 trait-clause negative refuted at -O1 & -O2 (0 sidecar written); positive passes"))
+         (st (vst-test-t15-inline-refs root tdir lean-pfx st))
+         ;; 2. Full T9C/T15/generic/pimpl/partial/0-var/defun/defun-local/keyword/141B-long-name positive
+         (f-all (cat tdir "/t15_all.aln"))
+         (_wall (write-file f-all
+                  (cat "(module m (export Convert conv-to)\n"
+                       "  (trait (Convert a b) (conv-to ((x a)) -> b))\n"
+                       "  (impl (Convert bool i64) (def conv-to ((x bool)) -> i64 (if x 1 0)))\n"
+                       "  (impl (Convert i64 i64) (def conv-to ((x i64)) -> i64 (if (>= x 0) x 0))))\n"
+                       "(import m)\n"
+                       "(trait (Sizer a) (size-of ((x a)) -> i64 (ensures (>= result 0))))\n"
+                       "(impl (Sizer i64) (def size-of ((x i64)) -> i64 1))\n"
+                       "(impl (Sizer str) (def size-of ((x str)) -> i64 2))\n"
+                       "(impl ((a Sizer)) (Sizer (list a)) (def size-of ((xs (list a))) -> i64 (ensures (>= result 0)) 3))\n"
+                       "(def use-sz ((xs (list i64))) -> i64 (size-of xs))\n"
+                       "(def (to2 a b :where (m/Convert a b)) ((x a) (d b)) -> b (ensures (= result result)) (m/conv-to x))\n"
+                       "(def (part a b :where (m/Convert a i64)) ((x a) (ys (list b))) -> i64 (ensures (>= result 0)) (m/conv-to x))\n"
+                       "(def (fz :where (m/Convert i64 i64)) ((x i64)) -> i64 (ensures (>= result 0)) (m/conv-to x))\n"
+                       "(def (theorem (a Sizer)) ((x a)) -> i64 (ensures (>= result 0)) (size-of x))\n"
+                       "(defun ok? ((x i64)) -> i64 (ensures (>= result 0)) (if (>= x 0) x 0))\n"
+                       "(defun-local loc-inc ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n"
+                       "(def law-alpha ((x i64)) -> i64 (ensures (= result x)) x)\n"
+                       "(law beta-spec (x) (+ x 0) x)\n"
+                       "(def long_wrapped_axioms_theorem_name_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ((x i64)) -> i64 (ensures (>= result 0)) (if (>= x 0) x 0))\n"
+                       "(def main () -> i64 (+ (use-sz (list 1)) (+ (to2 t 0) (+ (part 5 (list \"s\")) (+ (fz 1) (+ (theorem 1) (+ (ok? 1) (+ (loc-inc 1) (+ (law-alpha 1) (long_wrapped_axioms_theorem_name_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1))))))))))\n")))
+         (st-all (cat tdir "/s_all"))
+         (rall (vst-run-alien root lean-pfx (list "--verify" "--file" f-all "--verdict-out" st-all)))
+         (all-tcb (if (fx= (car rall) 0) (read-file (cat st-all ".verdict.tcb")) ""))
+         (all-ax (if (fx= (car rall) 0) (read-file (cat st-all ".verdict.axioms")) ""))
+         (st (vst-check st (and (fx= (car rall) 0)
+                                (vst-contains all-tcb "\"tcb_closure_completeness\":\"canonical_layout\"")
+                                (vst-contains all-tcb "\"non_runtime_generic_instantiation_completeness\"")
+                                (vst-contains all-ax "AlienExtracted.to2__xt15_i64__bool_spec")
+                                (vst-contains all-ax "AlienExtracted.part__xt15_i64_spec")
+                                (vst-contains all-ax "AlienExtracted.fz__xt15_unit_spec")
+                                (vst-contains all-ax "AlienExtracted.theorem__xat_i64_spec")
+                                (vst-contains all-ax "AlienExtracted.__xat_impl_sizzer_z28listz20i64z29_sizzez2dof_spec")
+                                (vst-contains all-ax "\"kind\":\"spec\",\"name\":\"AlienExtracted.law_alpha_spec\"")
+                                (vst-contains all-ax "\"kind\":\"law\",\"name\":\"AlienExtracted.law_beta_spec\""))
+               "full T9C/T15/pimpl/to2/part/fz/keyword/defun/defun-local/141B-wrapped/kind-disambig positive"))
+         ;; 3. Inherited-only parameterized impl (NO local ensures on impl, NO constrained generic functions) -> TR-37!
+         (f-pimpl (cat tdir "/pimpl_only.aln"))
+         (_wpi (write-file f-pimpl
+                 (cat "(trait (Sizer a) (size-of ((x a)) -> i64 (ensures (>= result 0))))\n"
+                      "(impl (Sizer i64) (def size-of ((x i64)) -> i64 1))\n"
+                      "(impl (Sizer str) (def size-of ((x str)) -> i64 2))\n"
+                      "(impl ((a Sizer)) (Sizer (list a)) (def size-of ((xs (list a))) -> i64 3))\n"
+                      "(def use-sz ((xs (list i64))) -> i64 (size-of xs))\n"
+                      "(def main () -> i64 (use-sz (list 1)))\n")))
+         (st-pi (cat tdir "/s_pi"))
+         (rpi (vst-run-alien root lean-pfx (list "--verify" "--file" f-pimpl "--verdict-out" st-pi)))
+         ;; Also test elan-style shim symlink in temp PATH dir resolves to real Lean 4.36.0 prefix + canonical_layout
+         (shim-dir (cat tdir "/elan_shim"))
+         (_wsh (vst-exec-sh "mkdir -p \"$1\" && printf '#!/bin/sh\\nexec \"%s/bin/lean\" \"$@\"\\n' \"$2\" > \"$1/lean\" && chmod 0755 \"$1/lean\""
+                 (list shim-dir lean-pfx)))
+         (st-shim (cat tdir "/s_shim"))
+         (rshim (sys-exec (list "/usr/bin/env" "-i" (cat "PATH=" shim-dir ":/usr/bin:/bin") "LC_ALL=C"
+                                "ALIEN_VERIFY_LEAN_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"
+                                (cat root "/build/alien") "--verify" "--file" f-pimpl "--verdict-out" st-shim) ""))
+         (st (vst-check st (and (fx= (car rpi) 0)
+                                (vst-contains (read-file (cat st-pi ".verdict.tcb"))
+                                              "\"non_runtime_generic_instantiation_completeness\"")
+                                (fx= (car rshim) 0)
+                                (equal (read-file (cat st-pi ".verdict.tcb")) (read-file (cat st-shim ".verdict.tcb"))))
+               "TR-37 inherited-only parameterized impl exclusion + elan-shim prefix resolution parity"))
+         ;; 4. Swapped-binding row negative via controlled --lean-bin wrapper (a=i64,b=bool vs to2__xt15_i64__bool_spec)
+         (wrap-swap (cat tdir "/wrap_swap_lean.sh"))
+         (_wws (write-file wrap-swap
+                 (cat "#!/bin/sh\n"
+                      "\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                      "ob=\"\"; prev=\"\"\n"
+                      "for a in \"$@\"; do if [ \"$prev\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; prev=\"$a\"; done\n"
+                      "if [ -n \"$ob\" ]; then sed -i 's/((\"a\" \"bool\") (\"b\" \"i64\"))/((\"a\" \"i64\") (\"b\" \"bool\"))/g' \"$ob\"; fi\n")))
+         (_chs (sys-exec (list "/usr/bin/chmod" "0755" wrap-swap) ""))
+         (rswap (vst-run-alien root lean-pfx (list "--verify" "--lean-bin" wrap-swap "--file" f-all "--verdict-out" (cat tdir "/s_swap"))))
+         (st (vst-check st (not (fx= (car rswap) 0)) "TR-35 swapped-binding row mutant (a=i64,b=bool) killed 100%"))
+         ;; 5. --verify --opt + signed-zero -0.0 vs 0.0 pruned-helper edit mutant + Mode 3b pinned provenance
+         (f-fh (cat tdir "/fhelper.aln"))
+         (_wfh (write-file f-fh
+                 "(module fhelper (export okv) (def okv () -> i64 1) (def unused-f ((x f64)) -> f64 (+ x 0.0)))\n"))
+         (f-opt (cat tdir "/opt_pos.aln"))
+         (_wopt (write-file f-opt
+                  (cat "(import fhelper)\n"
+                       "(def f ((x i64)) -> i64 (ensures (= result x)) (+ x 0))\n"
+                       "(def main () -> i64 (+ (f 5) (fhelper/okv)))\n")))
+         (st-opt (cat tdir "/s_opt"))
+         (ropt (vst-run-alien root lean-pfx (list "--verify" "--opt" "--file" f-opt "--verdict-out" st-opt)))
+         (am3b-opt (vst-run-auditor root (list "--stem" st-opt "--source" f-opt "--reverify"
+                                               "--alien-bin" (cat root "/build/alien")
+                                               "--lean-prefix" lean-pfx "--expect-mode" "verify" "--expect-opt"
+                                               "--expect-tcb" (cat st-opt ".verdict.tcb"))))
+         (st (vst-check st (and (fx= (car ropt) 0) (fx= (car am3b-opt) 0))
+               "--verify --opt --verdict-out + Mode 3b pinned provenance (incl. opt_rules .olean)"))
+         ;; Signed-zero -0.0 vs 0.0 uncertified edit mutant via --opt-bin wrapper
+         (wrap-sz (cat tdir "/wrap_opt_sz.sh"))
+         (_wsz (write-file wrap-sz
+                 (cat "#!/bin/sh\n"
+                      "\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                      "out=\"\"; prev=\"\"\n"
+                      "for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                      "if [ -n \"$out\" ]; then sed -i 's/0\\.0/-0.0/g' \"$out\"; fi\n")))
+         (_chsz (sys-exec (list "/usr/bin/chmod" "0755" wrap-sz) ""))
+         (rsz (vst-run-alien root lean-pfx (list "--verify" "--opt" "--opt-bin" wrap-sz "--file" f-opt "--verdict-out" (cat tdir "/s_sz"))))
+         (st (vst-check st (and (not (fx= (car rsz) 0))
+                                (vst-contains (cat (nth 1 rsz) (nth 2 rsz)) "opt_cert_uncertified_edit"))
+               "signed-zero -0.0 vs 0.0 pruned-helper edit killed at opt_cert_uncertified_edit"))
+         ;; 5b + 6: Module-scoped traits, contract-free type parity, Mode 1/2 parity, and split strace closure gates
+         (st (vst-test-lean-suite-b root tdir lean-pfx f-opt req-strace st)))
+    st))
+
+;; Part B of Lean 4 verdict suite: module-scoped T9C/T15 traits, contract-free type parity, Mode 1/2 parity,
+;; macro-generated pimpls, literal flag operands, and per-PID kernel-resolved strace closure gates.
+(def- vst-test-lean-suite-b ((root str) (tdir str) (lean-pfx str) (f-opt str) (req-strace bool) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((f-mt (cat tdir "/mod_traits.aln"))
+         (_wmt (write-file f-mt
+                 (cat "(module sm (export Sizer size-of)\n"
+                      "  (trait (Sizer a) (size-of ((x a)) -> i64 (ensures (>= result 0))))\n"
+                      "  (impl (Sizer i64) (def size-of ((x i64)) -> i64 1)))\n"
+                      "(module m (export Convert conv-to)\n"
+                      "  (trait (Convert a b) (conv-to ((x a)) -> b (ensures (>= result 0))))\n"
+                      "  (impl (Convert bool i64) (def conv-to ((x bool)) -> i64 (if x 1 0))))\n"
+                      "(import sm)\n(import m)\n"
+                      "(impl ((a Sizer)) (Sizer (list a)) (def size-of ((xs (list a))) -> i64 0))\n"
+                      "(def c-val () -> i64 (conv-to t))\n"
+                      "(def main () -> i64 (+ (size-of 1) (c-val)))\n")))
+         (st-mt (cat tdir "/s_mt"))
+         (rmt (vst-run-alien root lean-pfx (list "--verify" "--file" f-mt "--verdict-out" st-mt)))
+         (mt-tcb (if (fx= (car rmt) 0) (read-file (cat st-mt ".verdict.tcb")) ""))
+         (amt1 (if (fx= (car rmt) 0) (vst-run-auditor root (list "--stem" st-mt "--source" f-mt)) (list 1 "" "")))
+         (st (vst-check st (and (fx= (car rmt) 0) (fx= (car amt1) 0)
+                                (vst-contains mt-tcb "non_runtime_generic_instantiation_completeness"))
+               "module-scoped T9C/T15 contracted traits + imported-trait pimpl pass & emit non_runtime claim"))
+         ;; Strip non_runtime_generic_instantiation_completeness and verify Mode 1 AND Mode 2 reject with --source!
+         (st-mt-strip (cat tdir "/s_mt_strip"))
+         (_wst1 (write-file (cat st-mt-strip ".verdict.axioms") (if (fx= (car rmt) 0) (read-file (cat st-mt ".verdict.axioms")) "")))
+         (_wst2 (write-file (cat st-mt-strip ".verdict.tcb")
+                  (let ((p (string-find mt-tcb ",\"non_runtime_generic_instantiation_completeness\"" 0)))
+                    (if (fx>= p 0) (cat (sub mt-tcb 0 p) (sub mt-tcb (fx+ p 48) (len mt-tcb))) mt-tcb))))
+         (amt-s1 (vst-run-auditor root (list "--stem" st-mt-strip "--source" f-mt)))
+         (amt-s2 (vst-run-auditor root (list "--stem" st-mt-strip "--source" f-mt "--expect-tcb" (cat st-mt ".verdict.tcb"))))
+         (st (vst-check st (and (not (fx= (car amt-s1) 0)) (not (fx= (car amt-s2) 0)))
+               "stripped non_runtime_generic_instantiation_completeness rejected by Mode 1 & Mode 2 with --source"))
+         ;; Contract-free (fn (i64) i64) and (pair i64 (list i64)) parameters report contracts=0 in BOTH --verify and --verify-native
+         (f-fn (cat tdir "/fn_param.aln"))
+         (_wfn (write-file f-fn
+                 (cat "(def use-fn ((f (fn (i64) i64)) (x i64)) -> i64 x)\n"
+                      "(def use-p ((p (pair i64 (list i64)))) -> i64 0)\n"
+                      "(def main () -> i64 (use-p (cons 1 nil)))\n")))
+         (st-fnl (cat tdir "/s_fnl"))
+         (st-fnn (cat tdir "/s_fnn"))
+         (rfnl (vst-run-alien root lean-pfx (list "--verify" "--file" f-fn "--verdict-out" st-fnl)))
+         (rfnn (vst-run-alien root nil (list "--verify-native" "--file" f-fn "--verdict-out" st-fnn)))
+         (tcb-fnl (if (fx= (car rfnl) 0) (read-file (cat st-fnl ".verdict.tcb")) ""))
+         (tcb-fnn (if (fx= (car rfnn) 0) (read-file (cat st-fnn ".verdict.tcb")) ""))
+         (st (vst-check st (and (fx= (car rfnl) 0) (fx= (car rfnn) 0)
+                                (vst-contains tcb-fnl "\"contracts\":0")
+                                (vst-contains tcb-fnn "\"contracts\":0")
+                                (vst-contains tcb-fnl "\"scope\":\"no_declared_obligations\"")
+                                (vst-contains tcb-fnn "\"scope\":\"no_declared_obligations\""))
+               "contract-free (fn (i64) i64) and (pair i64 (list i64)) report contracts=0 in both --verify and --verify-native"))
+         ;; Mode 1/2 parity on inline return refinement constrained generic & uncontracted (map str (list i64)) generic
+         (f-rref (cat tdir "/rref_cgen.aln"))
+         (_wrr (write-file f-rref
+                 (cat "(trait (Sizer a) (size-of ((x a)) -> i64))\n"
+                      "(impl (Sizer i64) (def size-of ((x i64)) -> i64 1))\n"
+                      "(def (g (a Sizer)) ((x a)) -> (i64 (>= result 0)) (size-of x))\n"
+                      "(def main () -> i64 (g 5))\n")))
+         (st-rr (cat tdir "/s_rr"))
+         (rrr (vst-run-alien root lean-pfx (list "--verify" "--file" f-rref "--verdict-out" st-rr)))
+         (rr-tcb (if (fx= (car rrr) 0) (read-file (cat st-rr ".verdict.tcb")) ""))
+         (arr1 (if (fx= (car rrr) 0) (vst-run-auditor root (list "--stem" st-rr "--source" f-rref)) (list 1 "" "")))
+         (st-rrs (cat tdir "/s_rr_strip"))
+         (_wrs1 (write-file (cat st-rrs ".verdict.axioms") (if (fx= (car rrr) 0) (read-file (cat st-rr ".verdict.axioms")) "")))
+         (_wrs2 (write-file (cat st-rrs ".verdict.tcb")
+                  (let ((p (string-find rr-tcb ",\"non_runtime_generic_instantiation_completeness\"" 0)))
+                    (if (fx>= p 0) (cat (sub rr-tcb 0 p) (sub rr-tcb (fx+ p 48) (len rr-tcb))) rr-tcb))))
+         (arrs (vst-run-auditor root (list "--stem" st-rrs "--source" f-rref)))
+         (f-mgen (cat tdir "/map_cgen.aln"))
+         (_wmg (write-file f-mgen
+                 (cat "(trait (Sizer a) (size-of ((x a)) -> i64))\n"
+                      "(impl (Sizer i64) (def size-of ((x i64)) -> i64 1))\n"
+                      "(def (g (a Sizer)) ((x a) (m (map str (list i64)))) -> i64 (size-of x))\n"
+                      "(def main () -> i64 (g 5 (map)))\n")))
+         (st-mg (cat tdir "/s_mg"))
+         (rmg (vst-run-alien root lean-pfx (list "--verify" "--file" f-mgen "--verdict-out" st-mg)))
+         (mg-tcb (if (fx= (car rmg) 0) (read-file (cat st-mg ".verdict.tcb")) ""))
+         (amg1 (if (fx= (car rmg) 0) (vst-run-auditor root (list "--stem" st-mg "--source" f-mgen)) (list 1 "" "")))
+         (st (vst-check st (and (fx= (car rrr) 0) (fx= (car arr1) 0)
+                                (vst-contains rr-tcb "non_runtime_generic_instantiation_completeness")
+                                (not (fx= (car arrs) 0))
+                                (fx= (car rmg) 0) (fx= (car amg1) 0)
+                                (vst-contains mg-tcb "\"contracts\":0")
+                                (not (vst-contains mg-tcb "non_runtime_generic_instantiation_completeness")))
+               "Mode 1/2 parity on inline return refinement generic (-> (i64 (>= result 0))) and uncontracted (map str (list i64)) generic"))
+         (st (vst-test-lean-suite-c root tdir lean-pfx f-opt req-strace st)))
+    st))
+
+;; Run tail Lean & auditor regression checks: contract-free nested-list trait return, literal/--mod-cache raw argv,
+;; lexical/shadowing alias scoping (R2-M03), Mode 1/2 `--expect-*` rejection (R6-M05), macro pimpl strip rejection, and strace gates.
+(def- vst-test-lean-suite-c ((root str) (tdir str) (lean-pfx str) (f-opt str) (req-strace bool) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* (;; Contract-free trait method returning `(list (list i64))` + literal `--file --verdict-out` operand + defmacro pimpl Mode 1
+         (f-tll (cat tdir "/trait_ll.aln"))
+         (_wtll (write-file f-tll
+                  (cat "(trait (Wrap a) (wrap ((x a)) -> (list (list i64))))\n"
+                       "(impl (Wrap i64) (def wrap ((x i64)) -> (list (list i64)) (list (list x))))\n"
+                       "(def main () -> i64 (len (wrap 1)))\n")))
+         (st-tll (cat tdir "/s_tll"))
+         (rtll (vst-run-alien root lean-pfx (list "--verify" "--file" f-tll "--verdict-out" st-tll)))
+         (tll-tcb (if (fx= (car rtll) 0) (read-file (cat st-tll ".verdict.tcb")) ""))
+         (f-lit-dir (cat tdir "/lit_flag"))
+         (_mlit (sys-exec (list "/bin/mkdir" "-p" f-lit-dir) ""))
+         (_wlit (write-file (cat f-lit-dir "/--verdict-out") "(def main () -> i64 3)\n"))
+         (rlit (sys-exec (list "/bin/sh" "-c" "cd \"$1\" && \"$2\" --file --verdict-out --bin \"$3\""
+                               "_" f-lit-dir (cat root "/build/alien") (cat f-lit-dir "/out_bin")) ""))
+         ;; Optional `--mod-cache` before `--verdict-out` must NOT hide `--verdict-out` from raw legacy-flag rejection (`--O1`)!
+         (f-mco (cat tdir "/min_mco.aln"))
+         (_wmco (write-file f-mco "(def main () -> i64 3)\n"))
+         (rmco (vst-run-alien root lean-pfx (list "--mod-cache" "--verdict-out" (cat tdir "/s_mco") "--verify" "--file" f-mco "--O1")))
+         ;; Lexical module-scoped alias resolution (`m/R` refined, `n/R` plain `i64`, `S = R` in each, `Outer = n/S`)
+         ;; AND R2-M03 shadowing: refined top-level `R` shadowed by unrefined module-local `n/R` + `n/S = R` -> `contracts=0`!
+         (lex-forms (parse-lisp "(type R (i64 (>= self 0))) (module m (type R (i64 (> x 0))) (type S R)) (module n (type R i64) (type S R)) (type Outer n/S)"))
+         (lex-ra (tv/tv-collect-refined-aliases lex-forms (map)))
+         (lex-ok (and (tv/tv-alias-is-refined-p 'r "" lex-ra)
+                      (tv/tv-alias-is-refined-p 'r "m" lex-ra)
+                      (tv/tv-alias-is-refined-p 's "m" lex-ra)
+                      (not (tv/tv-alias-is-refined-p 'r "n" lex-ra))
+                      (not (tv/tv-alias-is-refined-p 's "n" lex-ra))
+                      (not (tv/tv-alias-is-refined-p 'outer "" lex-ra))))
+         ;; End-to-end R2-M03 shadowing test through BOTH CLI emitter (--verify-native --verdict-out) AND Mode 1 auditor!
+         (f-shd (cat tdir "/alias_shadow.aln"))
+         (_wshd (write-file f-shd "(type R (i64 n (>= n 0)))\n(module n (export f) (type R i64) (type S R) (def f ((x R) (y S)) -> R x))\n(import n)\n(def main () -> i64 (n/f 1 2))\n"))
+         (st-shd (cat tdir "/s_shd"))
+         (rshd (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-shd "--verdict-out" st-shd)))
+         (ashd (if (fx= (car rshd) 0) (vst-run-auditor root (list "--stem" st-shd "--source" f-shd)) (list 1 "" "")))
+         (shd-ok (and (fx= (car rshd) 0) (fx= (car ashd) 0)
+                      (vst-contains (read-file (cat st-shd ".verdict.tcb")) "\"scope\":\"no_declared_obligations\"")))
+         ;; R7-M02: module-local nominal `(struct R ...)` MUST shadow top-level refined `(type R (i64 n (>= n 0)))`
+         ;; across BOTH `--verify` (Lean) AND `--verify-native` AND Mode 1 auditor (asserting contracts=0 on both)!
+         (f-nsh (cat tdir "/struct_shadow.aln"))
+         (_wnsh (write-file f-nsh "(type R (i64 n (>= n 0)))\n(module n (export f mk) (struct R (x i64)) (def mk ((v i64)) -> R (make-R v)) (def f ((r R)) -> i64 (if (> (R-x r) 0) 1 0)))\n(import n)\n(def main () -> i64 (n/f (n/mk 1)))\n"))
+         (st-nsh-l (cat tdir "/s_nsh_l"))
+         (st-nsh-n (cat tdir "/s_nsh_n"))
+         (rnsh-l (vst-run-alien root lean-pfx (list "--verify" "--file" f-nsh "--verdict-out" st-nsh-l)))
+         (rnsh-n (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-nsh "--verdict-out" st-nsh-n)))
+         (ansh-l (if (fx= (car rnsh-l) 0) (vst-run-auditor root (list "--stem" st-nsh-l "--source" f-nsh)) (list 1 "" "")))
+         (ansh-n (if (fx= (car rnsh-n) 0) (vst-run-auditor root (list "--stem" st-nsh-n "--source" f-nsh)) (list 1 "" "")))
+         (nsh-ok (and (fx= (car rnsh-l) 0) (fx= (car ansh-l) 0)
+                      (vst-contains (read-file (cat st-nsh-l ".verdict.tcb")) "\"contracts\":0")
+                      (vst-contains (read-file (cat st-nsh-l ".verdict.tcb")) "\"scope\":\"no_declared_obligations\"")
+                      (fx= (car rnsh-n) 0) (fx= (car ansh-n) 0)
+                      (vst-contains (read-file (cat st-nsh-n ".verdict.tcb")) "\"contracts\":0")
+                      (vst-contains (read-file (cat st-nsh-n ".verdict.tcb")) "\"scope\":\"no_declared_obligations\"")))
+         ;; R6-M05: Mode 1 and Mode 2 MUST reject incompatible `--expect-mode` / `--expect-opt` / `--expect-opt-level` without `--reverify`!
+         (r-m1-em (vst-run-auditor root (list "--stem" st-shd "--source" f-shd "--expect-mode" "verify")))
+         (r-m1-eo (vst-run-auditor root (list "--stem" st-shd "--source" f-shd "--expect-opt")))
+         (r-m1-ol (vst-run-auditor root (list "--stem" st-shd "--source" f-shd "--expect-opt-level" "-O2")))
+         (r-m2-em (vst-run-auditor root (list "--stem" st-shd "--source" f-shd "--expect-tcb" (cat st-shd ".verdict.tcb") "--expect-mode" "verify")))
+         (m12-exp-rej (and (not (fx= (car r-m1-em) 0)) (not (fx= (car r-m1-eo) 0))
+                           (not (fx= (car r-m1-ol) 0)) (not (fx= (car r-m2-em) 0))))
+         ;; Macro-generated pimpl: genuine passes Mode 1, AND stripping `non_runtime_generic_instantiation_completeness`
+         ;; from a copy of `.verdict.tcb` MUST be rejected by BOTH Mode 1 and Mode 2!
+         (f-mac (cat tdir "/mac_pimpl.aln"))
+         (_wmac (write-file f-mac
+                  (cat "(trait (Sizer a) (size-of ((x a)) -> i64 (ensures (>= result 0))))\n"
+                       "(impl (Sizer i64) (def size-of ((x i64)) -> i64 (ensures (>= result 1)) 1))\n"
+                       "(defmacro mk-pimpl () '(impl ((a Sizer)) (Sizer (list a)) (def size-of ((xs (list a))) -> i64 3)))\n"
+                       "(mk-pimpl)\n"
+                       "(def main () -> i64 (size-of 1))\n")))
+         (st-mac (cat tdir "/s_mac"))
+         (rmac (vst-run-alien root lean-pfx (list "--verify" "--file" f-mac "--verdict-out" st-mac)))
+         (amac (if (fx= (car rmac) 0) (vst-run-auditor root (list "--stem" st-mac "--source" f-mac)) (list 1 "" "")))
+         (st-mac-str (cat tdir "/s_mac_strip"))
+         (_cp-ms (if (fx= (car rmac) 0)
+                   (progn
+                     (write-file (cat st-mac-str ".verdict.axioms") (read-file (cat st-mac ".verdict.axioms")))
+                     (sys-exec (list "/bin/sh" "-c"
+                                 "sed 's/,\"non_runtime_generic_instantiation_completeness\"//' \"$1\" > \"$2\""
+                                 "_" (cat st-mac ".verdict.tcb") (cat st-mac-str ".verdict.tcb")) ""))
+                   nil))
+         (amac-m1-rej (if (fx= (car rmac) 0) (vst-run-auditor root (list "--stem" st-mac-str "--source" f-mac)) (list 0 "" "")))
+         (amac-m2-rej (if (fx= (car rmac) 0)
+                        (vst-run-auditor root (list "--stem" st-mac-str "--source" f-mac "--expect-tcb" (cat st-mac ".verdict.tcb")))
+                        (list 0 "" "")))
+         (st (vst-check st (and (fx= (car rtll) 0) (vst-contains tll-tcb "\"contracts\":0")
+                                (fx= (car rlit) 0)
+                                (not (fx= (car rmco) 0))
+                                lex-ok shd-ok nsh-ok m12-exp-rej
+                                (fx= (car rmac) 0) (fx= (car amac) 0)
+                                (not (fx= (car amac-m1-rej) 0)) (not (fx= (car amac-m2-rej) 0)))
+               "trait -> (list (list i64)) contracts=0 + literal/--mod-cache flag + lexical/nominal shadow + Mode1/2 --expect-* reject + macro pimpl strip reject"))
+         ;; 5c. Round 8 import-alias / generic-arity / T15 decreases-before-ensures regressions (R8-H1/H01/H02)
+         (st (vst-test-r8-regressions root tdir lean-pfx st))
+         ;; 5d. Round 9 export-filtered import resolution, O(N) fanout, concrete 2-method impl, & :as trait impl regressions
+         (st (vst-test-r9-regressions root tdir lean-pfx st))
+         (st (vst-test-r10-regressions root tdir lean-pfx st))
+         ;; 6. Two strace closure gates (Gate 1: Lean-PID consumed reads; Gate 2: Whole-pipeline execve/execveat + exact staged reads)
+         (st (vst-test-strace-gates root tdir lean-pfx f-opt req-strace st)))
+    st))
+
+;; Round 8 regressions: (1) module-imported 2-arg generic `pj2` & constrained generic `pi3` (`--verify --opt` + Mode 1),
+;; (2) unqualified `(import a)` and `:as` import-alias refined `R` (`imp_ra`, `imp_as`, canonical parity, local shadowing),
+;; (3) T15 trait method with `(decreases ...)` before `(ensures ...)` across bare `--verify`, `--verify --verdict-out`,
+;; and `--verify-native --verdict-out` (fail-closed native inherited-trait rejection).
+(def- vst-test-r8-regressions ((root str) (tdir str) (lean-pfx str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* (;; 1. pj2: module b imports a with 2-arg generic (Pair2 i64 (Box i64)) -> contracts=0, scope=no_declared_obligations
+         (f-pj2 (cat tdir "/r8_pj2.aln"))
+         (_wpj2 (write-file f-pj2
+                  (cat "(module a (export Box make-Box Box-v Pair2 make-Pair2 Pair2-x Pair2-y)\n"
+                       "  (struct (Box x) (v x)) (struct (Pair2 x y) (x x) (y y)))\n"
+                       "(module b (import a) (export f mk) (type MyP (Pair2 i64 (Box i64)))\n"
+                       "  (def mk () -> i64 (Pair2-x (f (make-Pair2 1 (make-Box 2)))))\n"
+                       "  (def f ((p MyP)) -> MyP p))\n"
+                       "(import b) (def main () -> i64 (b/mk))\n")))
+         (s-pj2l (cat tdir "/s_r8_pj2l"))
+         (s-pj2n (cat tdir "/s_r8_pj2n"))
+         (r-pj2l (vst-run-alien root lean-pfx (list "--verify" "--file" f-pj2 "--verdict-out" s-pj2l)))
+         (r-pj2n (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-pj2 "--verdict-out" s-pj2n)))
+         (a-pj2l (if (fx= (car r-pj2l) 0) (vst-run-auditor root (list "--stem" s-pj2l "--source" f-pj2)) (list 1 "" "")))
+         (a-pj2n (if (fx= (car r-pj2n) 0) (vst-run-auditor root (list "--stem" s-pj2n "--source" f-pj2)) (list 1 "" "")))
+         (pj2-ok (and (fx= (car r-pj2l) 0) (fx= (car a-pj2l) 0) (fx= (car r-pj2n) 0) (fx= (car a-pj2n) 0)
+                      (vst-contains (read-file (cat s-pj2l ".verdict.tcb")) "\"contracts\":0")
+                      (vst-contains (read-file (cat s-pj2n ".verdict.tcb")) "\"contracts\":0")
+                      (vst-contains (read-file (cat s-pj2n ".verdict.tcb")) "\"scope\":\"no_declared_obligations\"")))
+         ;; 2. pi3: constrained generic with imported (Pair2 i64 (Box i64)) under --verify --opt + Mode 1
+         (f-pi3 (cat tdir "/r8_pi3.aln"))
+         (_wpi3 (write-file f-pi3
+                  (cat "(module a (export Box make-Box Box-v Pair2 make-Pair2 Pair2-x Pair2-y)\n"
+                       "  (struct (Box x) (v x)) (struct (Pair2 x y) (x x) (y y)))\n"
+                       "(module b (import a) (export Tr idp runb)\n"
+                       "  (trait (Tr x) (tid ((v x)) -> i64))\n"
+                       "  (impl (Tr i64) (def tid ((v i64)) -> i64 v))\n"
+                       "  (def (idp (u Tr)) ((v u) (p (Pair2 i64 (Box i64)))) -> (Pair2 i64 (Box i64)) p)\n"
+                       "  (def runb () -> i64 (Pair2-x (idp 1 (make-Pair2 1 (make-Box 2))))))\n"
+                       "(import b) (def main () -> i64 (b/runb))\n")))
+         (s-pi3 (cat tdir "/s_r8_pi3"))
+         (r-pi3 (vst-run-alien root lean-pfx (list "--verify" "--opt" "--file" f-pi3 "--verdict-out" s-pi3)))
+         (a-pi3 (if (fx= (car r-pi3) 0) (vst-run-auditor root (list "--stem" s-pi3 "--source" f-pi3)) (list 1 "" "")))
+         (pi3-ok (and (fx= (car r-pi3) 0) (fx= (car a-pi3) 0)
+                      (vst-contains (read-file (cat s-pi3 ".verdict.tcb")) "\"contracts\":0")
+                      (vst-contains (read-file (cat s-pi3 ".verdict.tcb")) "\"scope\":\"no_declared_obligations\"")))
+         ;; 3. imp_ra + imp_as + canonical a/R parity + local_shadows_imp + requires-only Mode 1 scope parity
+         (f-ira (cat tdir "/r8_imp_ra.aln"))
+         (_wira (write-file f-ira
+                  "(module a (export R) (type R (i64 n (>= n 0))))\n(module b (import a) (export f) (def f ((x R)) -> R x))\n(import b)\n(def main () -> i64 (b/f 5))\n"))
+         (f-ias (cat tdir "/r8_imp_as.aln"))
+         (_wias (write-file f-ias
+                  "(module a (export R) (type R (i64 n (>= n 0))))\n(import a :as ns)\n(def f ((x ns/R)) -> ns/R x)\n(def main () -> i64 (f 5))\n"))
+         (f-ican (cat tdir "/r8_imp_can.aln"))
+         (_wican (write-file f-ican
+                   "(module a (export R) (type R (i64 n (>= n 0))))\n(import a)\n(def f ((x a/R)) -> a/R x)\n(def main () -> i64 (f 5))\n"))
+         (f-lsh (cat tdir "/r8_lsh.aln"))
+         (_wlsh (write-file f-lsh
+                  "(module a (export R) (type R (i64 n (>= n 0))))\n(module b (import a :as ns) (export f mk) (struct R (v i64)) (def mk ((v i64)) -> R (make-R v)) (def f ((r R)) -> i64 (if (> (R-v r) 0) 1 0)))\n(import b)\n(def main () -> i64 (b/f (b/mk 1)))\n"))
+         (f-reqo (cat tdir "/r8_reqo.aln"))
+         (_wreqo (write-file f-reqo
+                   "(def req-only ((x i64)) -> i64 (requires (>= x 0)) x)\n(def main () -> i64 (req-only 5))\n"))
+         (s-iral (cat tdir "/s_r8_iral")) (s-iran (cat tdir "/s_r8_iran"))
+         (s-iasl (cat tdir "/s_r8_iasl")) (s-iasn (cat tdir "/s_r8_iasn"))
+         (s-ican (cat tdir "/s_r8_ican")) (s-lshn (cat tdir "/s_r8_lshn")) (s-reqo (cat tdir "/s_r8_reqo"))
+         (r-iral (vst-run-alien root lean-pfx (list "--verify" "--file" f-ira "--verdict-out" s-iral)))
+         (r-iran (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-ira "--verdict-out" s-iran)))
+         (r-iasl (vst-run-alien root lean-pfx (list "--verify" "--file" f-ias "--verdict-out" s-iasl)))
+         (r-iasn (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-ias "--verdict-out" s-iasn)))
+         (r-ican (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-ican "--verdict-out" s-ican)))
+         (r-lshn (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-lsh "--verdict-out" s-lshn)))
+         (r-reqo (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-reqo "--verdict-out" s-reqo)))
+         (a-iral (if (fx= (car r-iral) 0) (vst-run-auditor root (list "--stem" s-iral "--source" f-ira)) (list 1 "" "")))
+         (a-iran (if (fx= (car r-iran) 0) (vst-run-auditor root (list "--stem" s-iran "--source" f-ira)) (list 1 "" "")))
+         (a-iasl (if (fx= (car r-iasl) 0) (vst-run-auditor root (list "--stem" s-iasl "--source" f-ias)) (list 1 "" "")))
+         (a-iasn (if (fx= (car r-iasn) 0) (vst-run-auditor root (list "--stem" s-iasn "--source" f-ias)) (list 1 "" "")))
+         (a-ican (if (fx= (car r-ican) 0) (vst-run-auditor root (list "--stem" s-ican "--source" f-ican)) (list 1 "" "")))
+         (a-lshn (if (fx= (car r-lshn) 0) (vst-run-auditor root (list "--stem" s-lshn "--source" f-lsh)) (list 1 "" "")))
+         (a-reqo (if (fx= (car r-reqo) 0) (vst-run-auditor root (list "--stem" s-reqo "--source" f-reqo)) (list 1 "" "")))
+         (imp-ok (and (fx= (car r-iral) 0) (fx= (car a-iral) 0) (fx= (car r-iran) 0) (fx= (car a-iran) 0)
+                      (fx= (car r-iasl) 0) (fx= (car a-iasl) 0) (fx= (car r-iasn) 0) (fx= (car a-iasn) 0)
+                      (fx= (car r-ican) 0) (fx= (car a-ican) 0) (fx= (car r-lshn) 0) (fx= (car a-lshn) 0)
+                      (fx= (car r-reqo) 0) (fx= (car a-reqo) 0)
+                      (vst-contains (read-file (cat s-iral ".verdict.tcb")) "\"contracts\":1")
+                      (vst-contains (read-file (cat s-iran ".verdict.tcb")) "\"contracts\":1")
+                      (vst-contains (read-file (cat s-iasl ".verdict.tcb")) "\"contracts\":1")
+                      (vst-contains (read-file (cat s-iasn ".verdict.tcb")) "\"contracts\":1")
+                      (vst-contains (read-file (cat s-ican ".verdict.tcb")) "\"contracts\":1")
+                      (vst-contains (read-file (cat s-iasn ".verdict.tcb")) "\"scope\":\"obligations_unpruned\"")
+                      (vst-contains (read-file (cat s-lshn ".verdict.tcb")) "\"contracts\":0")
+                      (vst-contains (read-file (cat s-lshn ".verdict.tcb")) "\"scope\":\"no_declared_obligations\"")
+                      (vst-contains (read-file (cat s-reqo ".verdict.tcb")) "\"contracts\":1")
+                      (vst-contains (read-file (cat s-reqo ".verdict.tcb")) "\"scope\":\"obligations_unpruned\"")))
+         ;; 4. R8-H02: T15 (decreases ...) before (ensures ...) inherited postcondition good (with impl's own decreases) / bad twins
+         (f-dbad (cat tdir "/r8_t15_dec_bad.aln"))
+         (_wdb (write-file f-dbad
+                 (cat "(trait (Convert a b) (conv-to ((x a)) -> b (decreases 1) (ensures (= result 1))))\n"
+                      "(impl (Convert bool i64) (def conv-to ((x bool)) -> i64 0))\n"
+                      "(def f ((x bool)) -> i64 (conv-to x))\n(def main () -> i64 (f t))\n")))
+         (f-dgood (cat tdir "/r8_t15_dec_good.aln"))
+         (_wdg (write-file f-dgood
+                 (cat "(trait (Convert a b) (conv-to ((x a)) -> b (decreases 1) (ensures (= result 1))))\n"
+                      "(impl (Convert bool i64) (def conv-to ((x bool)) -> i64 (decreases 2) 1))\n"
+                      "(def f ((x bool)) -> i64 (conv-to x))\n(def main () -> i64 (f t))\n")))
+         (s-dg (cat tdir "/s_r8_dgood"))
+         (r-db-bare (vst-run-alien root lean-pfx (list "--verify" "--file" f-dbad)))
+         (r-db-side (vst-run-alien root lean-pfx (list "--verify" "--file" f-dbad "--verdict-out" (cat tdir "/s_r8_dbad"))))
+         (r-db-nat (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-dbad "--verdict-out" (cat tdir "/s_r8_dbad_n"))))
+         (r-dg-bare (vst-run-alien root lean-pfx (list "--verify" "--file" f-dgood)))
+         (r-dg-side (vst-run-alien root lean-pfx (list "--verify" "--file" f-dgood "--verdict-out" s-dg)))
+         (a-dg-side (if (fx= (car r-dg-side) 0) (vst-run-auditor root (list "--stem" s-dg "--source" f-dgood)) (list 1 "" "")))
+         (r-dg-nat (vst-run-alien root lean-pfx (list "--verify-native" "--file" f-dgood "--verdict-out" (cat tdir "/s_r8_dgood_n"))))
+         (t15-ok (and (not (fx= (car r-db-bare) 0)) (not (fx= (car r-db-side) 0)) (not (fx= (car r-db-nat) 0))
+                      (fx= (car r-dg-bare) 0) (fx= (car r-dg-side) 0) (fx= (car a-dg-side) 0)
+                      (vst-contains (read-file (cat s-dg ".verdict.tcb")) "\"contracts\":2")
+                      (vst-contains (read-file (cat s-dg ".verdict.tcb")) "\"spec_theorems\":1")
+                      (not (fx= (car r-dg-nat) 0)))))
+    (vst-check st (and pj2-ok pi3-ok imp-ok t15-ok)
+      "R8 import-arity (pj2/pi3), import-alias (imp_ra/imp_as/local-shadow), & T15 decreases-before-ensures (bare/Lean/native fail-closed)")))
+
+;; Build synthetic O(N) import fan-out AST: module `m` exports 1 type + declares `n` private types,
+;; and `n` modules import `m` with `:only ()`. Total entries across `tv-build-lex-env` maps stay O(N).
+(def- vst-mk-fanout-privs ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) acc
+    (vst-mk-fanout-privs (fx+ i 1) n (cons (list 'type (sym (cat "p" (str i))) 'i64) acc))))
+
+;; Build `n` modules each importing `m` with empty `:only ()` for the O(N) import fan-out test.
+(def- vst-mk-fanout-imps ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) acc
+    (vst-mk-fanout-imps (fx+ i 1) n
+      (cons (list 'module (sym (cat "u" (str i))) (list 'import 'm (sym ":only") nil)) acc))))
+
+;; Round 9 regressions:
+;; (1) Private unexported module type `S` does NOT shadow top-level refined `S` (both `--verify` and `--verify-native` + Mode 1),
+;;     flipped private refined `R` does NOT inject phantom obligations, and exported `R` DOES shadow top-level refined `R`.
+;; (2) Concrete 2-method `(impl (MyTr i64) (def m1 ...) (def m2 ... (ensures ...)))` passes `--verify` + Mode 1 without false nonrt claim.
+;; (3) `:as` aliased T15 trait `(import a :as ns)` + `(impl (ns/Convert bool i64) ...)` passes `--verify --verdict-out` + Mode 1.
+;; (4) `tv-build-lex-env` is strictly O(N) under `N=40` fan-out `(import m :only ())` against `N=40` private types.
+(def- vst-test-r9-regressions ((root str) (tdir str) (lean-pfx str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* (;; 1a. Unexported private S in a vs top-level refined S -> contracts=1, obligations_unpruned (Lean + Native + Mode 1)
+         (f-ps (cat tdir "/r9_priv_s.aln"))
+         (_wps (write-file f-ps
+                 (cat "(type S (i64 n (>= n 0)))\n"
+                      "(module a (export foo) (type S i64) (def foo () -> i64 0))\n"
+                      "(module b (import a) (export f) (def f ((x S)) -> S x))\n"
+                      "(import b)\n(def main () -> i64 (b/f 5))\n")))
+         (s-psl (cat tdir "/r9_ps_l"))
+         (s-psn (cat tdir "/r9_ps_n"))
+         (r-psl (vst-run-alien root lean-pfx (list "--verify" "--file" f-ps "--verdict-out" s-psl)))
+         (m-psl (vst-run-auditor root (list "--stem" s-psl "--source" f-ps)))
+         (r-psn (vst-run-alien root nil (list "--verify-native" "--file" f-ps "--verdict-out" s-psn)))
+         (m-psn (vst-run-auditor root (list "--stem" s-psn "--source" f-ps)))
+         (t-psl (if (fx= (car r-psl) 0) (read-file (cat s-psl ".verdict.tcb")) ""))
+         (t-psn (if (fx= (car r-psn) 0) (read-file (cat s-psn ".verdict.tcb")) ""))
+         ;; 1b. Flipped: private refined R in a vs top-level unrefined R -> contracts=0, no_declared_obligations
+         (f-pf (cat tdir "/r9_priv_flip.aln"))
+         (_wpf (write-file f-pf
+                 (cat "(type R i64)\n"
+                      "(module a (export foo) (type R (i64 n (>= n 0))) (def foo () -> i64 0))\n"
+                      "(module b (import a) (export f) (def f ((x R)) -> R x))\n"
+                      "(import b)\n(def main () -> i64 (b/f 5))\n")))
+         (s-pfn (cat tdir "/r9_pf_n"))
+         (r-pfn (vst-run-alien root nil (list "--verify-native" "--file" f-pf "--verdict-out" s-pfn)))
+         (m-pfn (vst-run-auditor root (list "--stem" s-pfn "--source" f-pf)))
+         (t-pfn (if (fx= (car r-pfn) 0) (read-file (cat s-pfn ".verdict.tcb")) ""))
+         ;; 1c. Exported unrefined R in a DOES shadow top-level refined R -> contracts=0, no_declared_obligations
+         (f-er (cat tdir "/r9_exp_r.aln"))
+         (_wer (write-file f-er
+                 (cat "(type R (i64 n (>= n 0)))\n"
+                      "(module a (export foo R) (type R i64) (def foo () -> i64 0))\n"
+                      "(module b (import a) (export f) (def f ((x R)) -> R x))\n"
+                      "(import b)\n(def main () -> i64 (b/f 5))\n")))
+         (s-erl (cat tdir "/r9_er_l"))
+         (r-erl (vst-run-alien root lean-pfx (list "--verify" "--file" f-er "--verdict-out" s-erl)))
+         (m-erl (vst-run-auditor root (list "--stem" s-erl "--source" f-er)))
+         (t-erl (if (fx= (car r-erl) 0) (read-file (cat s-erl ".verdict.tcb")) ""))
+         ;; 2. Concrete 2-method impl with contract on 2nd method -> Mode 1 PASS without non_runtime claim
+         (f-c2 (cat tdir "/r9_conc2.aln"))
+         (_wc2 (write-file f-c2
+                 (cat "(trait (MyTr x) (m1 ((b x)) -> i64) (m2 ((b x)) -> i64))\n"
+                      "(impl (MyTr i64) (def m1 ((b i64)) -> i64 b) (def m2 ((b i64)) -> i64 (ensures (= result 2)) 2))\n"
+                      "(def main () -> i64 (+ (m1 1) (m2 1)))\n")))
+         (s-c2 (cat tdir "/r9_c2"))
+         (r-c2 (vst-run-alien root lean-pfx (list "--verify" "--file" f-c2 "--verdict-out" s-c2)))
+         (m-c2 (vst-run-auditor root (list "--stem" s-c2 "--source" f-c2)))
+         (t-c2 (if (fx= (car r-c2) 0) (read-file (cat s-c2 ".verdict.tcb")) ""))
+         ;; 3. `:as` aliased multi-param T15 trait impl `(import a :as ns)` + `(impl (ns/Convert bool i64) ...)`
+         (f-as (cat tdir "/r9_as_trait.aln"))
+         (_was (write-file f-as
+                 (cat "(module a (export Convert conv-to)\n"
+                      "  (trait (Convert a b) (conv-to ((x a)) -> b (ensures (= result 1)))))\n"
+                      "(import a :as ns)\n"
+                      "(impl (ns/Convert bool i64) (def conv-to ((x bool)) -> i64 1))\n"
+                      "(def main () -> i64 (ns/conv-to t))\n")))
+         (s-as (cat tdir "/r9_as"))
+         (r-as (vst-run-alien root lean-pfx (list "--verify" "--file" f-as "--verdict-out" s-as)))
+         (m-as (vst-run-auditor root (list "--stem" s-as "--source" f-as)))
+         ;; 4. O(N) fan-out scaling: N=40 private types + N=40 `:only ()` importers -> total entries << N^2 (<= 200)
+         (m-form (cons 'module (cons 'm (cons (list 'export 'pubt) (cons (list 'type 'pubt 'i64) (vst-mk-fanout-privs 0 40 nil))))))
+         (fan-forms (cons m-form (vst-mk-fanout-imps 0 40 nil)))
+         (fan-env (tv/tv-build-lex-env fan-forms))
+         (fan-sz (+ (len (at fan-env 0)) (len (at fan-env 1)) (len (at fan-env 4)) (len (at fan-env 5)) (len (at fan-env 6))))
+         (priv-ok (and (fx= (car r-psl) 0) (fx= (car m-psl) 0) (fx= (car r-psn) 0) (fx= (car m-psn) 0)
+                       (vst-contains t-psl "\"contracts\":1") (vst-contains t-psl "\"scope\":\"obligations_pruned\"")
+                       (vst-contains t-psn "\"contracts\":1") (vst-contains t-psn "\"scope\":\"obligations_pruned\"")
+                       (fx= (car r-pfn) 0) (fx= (car m-pfn) 0)
+                       (vst-contains t-pfn "\"contracts\":0") (vst-contains t-pfn "\"scope\":\"no_declared_obligations\"")
+                       (fx= (car r-erl) 0) (fx= (car m-erl) 0)
+                       (vst-contains t-erl "\"contracts\":0") (vst-contains t-erl "\"scope\":\"no_declared_obligations\"")))
+         (c2-ok (and (fx= (car r-c2) 0) (fx= (car m-c2) 0)
+                     (not (vst-contains t-c2 "non_runtime_generic_instantiation_completeness"))))
+         (as-ok (and (fx= (car r-as) 0) (fx= (car m-as) 0)))
+         (fan-ok (fx<= fan-sz 200)))
+    (vst-check st (and priv-ok c2-ok as-ok fan-ok)
+      "R9 export-filtered imports (priv_s/flip/exp_r), concrete 2-method impl Mode 1, :as T15 trait impl, & O(N) fanout")))
+
+;; Build N distinct exporting modules `(module m_i (export t_i) (type t_i (i64 x (> x 0))))` for open-import scaling.
+(def- vst-mk-open-mods ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    acc
+    (let ((ms (sym (cat "om" (str i))))
+          (ts (sym (cat "ot" (str i)))))
+      (vst-mk-open-mods (fx+ i 1) n
+        (cons (list 'module ms (list 'export ts) (list 'type ts (list 'i64 'x (list '> 'x 0)))) acc)))))
+
+;; Build `(import om_i)` + `(type oa_i ot_i)` pairs inside a single consumer module for O(N) open-import scaling.
+(def- vst-mk-open-consumer-body ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    acc
+    (let ((ms (sym (cat "om" (str i))))
+          (ts (sym (cat "ot" (str i))))
+          (as (sym (cat "oa" (str i)))))
+      (vst-mk-open-consumer-body (fx+ i 1) n
+        (cons (list 'import ms) (cons (list 'type as ts) acc))))))
+
+;; Count refined aliases resolved true for `consumer/oa_0..oa_{n-1}` in `env`.
+(def- vst-count-open-refined ((i i64) (n i64) (env vec) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((ok (get-or (at env 8) (cat "cons/oa" (str i)) nil)))
+      (vst-count-open-refined (fx+ i 1) n env (if ok (fx+ acc 1) acc)))))
+
+;; Build Sol M2 disjoint-overlap fixture of size `n`: top-level `(type (common a) (list a))`, `n` unrelated exporters
+;; of `common` (`ex_0..ex_{n-1}`), `n` non-exporting open-imported modules (`op_0..op_{n-1}`), and consumer `cons`
+;; with `n` open imports + `n` `(common i64)` aliases/uses (worst-case disjoint overlap).
+(def- vst-mk-overlap-exporters ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n)
+    acc
+    (vst-mk-overlap-exporters (fx+ i 1) n
+      (cons (list 'module (sym (cat "ex_" (str i))) (list 'export 'common) (list 'type 'common 'i64))
+            (cons (list 'module (sym (cat "op_" (str i))) (list 'export (sym (cat "u_" (str i))))
+                        (list 'type (sym (cat "u_" (str i))) 'i64))
+                  acc)))))
+
+;; Build consumer body with `n` open imports of `op_i` and `n` type aliases using `(common i64)`.
+(def- vst-mk-overlap-consumer ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n)
+    acc
+    (vst-mk-overlap-consumer (fx+ i 1) n
+      (cons (list 'import (sym (cat "op_" (str i))))
+            (cons (list 'type (sym (cat "ca_" (str i))) (list 'common 'i64))
+                  acc)))))
+
+;; Build `n` distinct parameterized types `(type (t_i a) (list a))` + `(export t_i)` in module `m`,
+;; and consumer `c` with 1 unrestricted `(import m :as a)` + `n` empty `(import m :as a :only ())` + `n` distinct uses.
+(def- vst-mk-qual-mod ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n)
+    acc
+    (let ((s (sym (cat "t_" (str i)))))
+      (vst-mk-qual-mod (fx+ i 1) n
+        (cons (list 'export s) (cons (list 'type (list s 'a) (list 'list 'a)) acc))))))
+
+;; Build consumer `c` body with 1 unrestricted `:as a` import, `n` empty `:as a :only ()` imports, and `n` qualified uses.
+(def- vst-mk-qual-cons ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n)
+    (cons (list 'import 'm ':as 'a) acc)
+    (let ((qs (sym (cat "a/t_" (str i)))))
+      (vst-mk-qual-cons (fx+ i 1) n
+        (cons (list 'import 'm ':as 'a ':only nil)
+              (cons (list 'type (sym (cat "ca_" (str i))) (list qs (list 'list 'i64))) acc))))))
+
+;; Verify all `n` distinct qualified `(a/t_i (list i64))` genuinely hit `tv-tmap-arity` (arity 1 -> non-refinement!).
+(def- vst-scan-qual-uses ((i i64) (n i64) (env vec) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((qs (sym (cat "a/t_" (str i))))
+           (r1 (tv/tv-ret-has-refinement-in-p (list qs (list 'list 'i64)) "c" env)))
+      (vst-scan-qual-uses (fx+ i 1) n env (if (not r1) (fx+ acc 1) acc)))))
+
+;; Measure `#(ok env-ms scan-ms)` for Sol R12 qualified-import distinct-key fixture of size `n`.
+(def- vst-bench-qual ((n i64)) -> (vec any) !io
+  (let* ((forms (list (cons 'module (cons 'm (vst-mk-qual-mod 0 n nil)))
+                      (cons 'module (cons 'c (vst-mk-qual-cons 0 n nil)))))
+         (t0 (sys-time-ns))
+         (env (tv/tv-build-lex-env forms))
+         (env-ms (/ (- (sys-time-ns) t0) 1000000))
+         (t1 (sys-time-ns))
+         (hits (vst-scan-qual-uses 0 n env 0))
+         (scan-ms (/ (- (sys-time-ns) t1) 1000000)))
+    (vec (and (fx= hits n)
+              (tv/tv-ret-has-refinement-in-p (list 'i64 (list '> 'result 0)) "c" env))
+         env-ms scan-ms)))
+
+;; Build `n` consumers × `n` open imports (`op_0..op_{n-1}`) × `n` distinct uses (`s_0..s_{n-1}`) with `n` unrelated
+;; exporters (`ex_0..ex_{n-1}`) each exporting all `s_0..s_{n-1}` (Sol R12 cubic-vs-linear open-import probe).
+(def- vst-mk-mo-ex-body ((j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n) acc
+    (let ((s (sym (cat "s_" (str j)))))
+      (vst-mk-mo-ex-body (fx+ j 1) n (cons (list 'export s) (cons (list 'type (list s 'a) (list 'list 'a)) acc))))))
+
+;; Build one consumer body open-importing `op_0..op_{n-1}` and referencing `s_0..s_{n-1}`.
+(def- vst-mk-mo-c-body ((j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n) acc
+    (vst-mk-mo-c-body (fx+ j 1) n
+      (cons (list 'import (sym (cat "op_" (str j))))
+            (cons (list 'type (sym (cat "u_" (str j))) (list (sym (cat "s_" (str j))) (list 'list 'i64))) acc)))))
+
+;; Assemble all `ex_i`, `op_i`, and `c_i` modules for the multi-consumer distinct-key open-import benchmark.
+(def- vst-mk-mo-all ((i i64) (n i64) (eb any) (cb any) (acc any)) -> any
+  (if (fx>= i n) acc
+    (vst-mk-mo-all (fx+ i 1) n eb cb
+      (cons (cons 'module (cons (sym (cat "ex_" (str i))) eb))
+            (cons (list 'module (sym (cat "op_" (str i))) (list 'export (sym (cat "p_" (str i))))
+                        (list 'type (sym (cat "p_" (str i))) 'i64))
+                  (cons (cons 'module (cons (sym (cat "c_" (str i))) cb)) acc))))))
+
+;; Measure `#(ok env-ms)` for multi-consumer distinct-key open-import fixture of dimension `n`.
+(def- vst-bench-multi-open ((n i64)) -> (vec any) !io
+  (let* ((eb (vst-mk-mo-ex-body 0 n nil))
+         (cb (vst-mk-mo-c-body 0 n nil))
+         (forms (vst-mk-mo-all 0 n eb cb nil))
+         (t0 (sys-time-ns))
+         (env (tv/tv-build-lex-env forms))
+         (env-ms (/ (- (sys-time-ns) t0) 1000000)))
+    (vec (tv/tv-ret-has-refinement-in-p (list 's_0 (list 'list 'i64)) "c_0" env) env-ms)))
+
+;; Build Sol R13 rotated-order fixture: `n` providers `op_i` each exporting `n` distinct types `f_i_j`,
+;; `n` consumers `c_i` open-importing `{op_0..op_{n-1}}` in cyclically rotated order `op_i..op_{i-1}`, and
+;; `n` unrelated exporters `ex_i` exporting `s_0..s_{n-1}` (verifies order-independent O(M log M) membership sharing!).
+(def- vst-mk-rot-op ((i i64) (j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n) acc
+    (let ((s (sym (cat "f_" (str i) "_" (str j)))))
+      (vst-mk-rot-op i (fx+ j 1) n (cons (list 'export s) (cons (list 'type s 'i64) acc))))))
+
+;; Build consumer `c_i` body open-importing `op_i..op_{i-1}` in cyclically rotated order and referencing `s_0..s_{n-1}`.
+(def- vst-mk-rot-cons ((i i64) (j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n) acc
+    (let ((k (if (fx< (fx+ i j) n) (fx+ i j) (fx- (fx+ i j) n))))
+      (vst-mk-rot-cons i (fx+ j 1) n
+        (cons (list 'import (sym (cat "op_" (str k))))
+              (cons (list 'type (sym (cat "u_" (str j))) (list (sym (cat "s_" (str j))) (list 'list 'i64))) acc))))))
+
+;; Assemble all `ex_i`, `op_i`, and rotated `c_i` modules for the order-independent membership benchmark.
+(def- vst-mk-rot-all ((i i64) (n i64) (eb any) (acc any)) -> any
+  (if (fx>= i n) acc
+    (vst-mk-rot-all (fx+ i 1) n eb
+      (cons (cons 'module (cons (sym (cat "ex_" (str i))) eb))
+            (cons (cons 'module (cons (sym (cat "op_" (str i))) (vst-mk-rot-op i 0 n nil)))
+                  (cons (cons 'module (cons (sym (cat "c_" (str i))) (vst-mk-rot-cons i 0 n nil))) acc))))))
+
+;; Measure `#(ok env-ms)` for rotated-order membership fixture of dimension `n` + rotated collision precedence check.
+(def- vst-bench-rot-open ((n i64)) -> (vec any) !io
+  (let* ((eb (vst-mk-mo-ex-body 0 n nil))
+         (forms (vst-mk-rot-all 0 n eb nil))
+         (t0 (sys-time-ns))
+         (env (tv/tv-build-lex-env forms))
+         (env-ms (/ (- (sys-time-ns) t0) 1000000))
+         ;; Rotated collision accuracy: c0 imports m1 then m2 -> m2 wins (refined); c1 imports m2 then m1 -> m1 wins (unrefined).
+         (cforms (list '(module m1 (export k) (type k i64))
+                       '(module m2 (export k) (type k (i64 v (> v 0))))
+                       '(module c0 (import m1) (import m2) (type r0 k))
+                       '(module c1 (import m2) (import m1) (type r1 k))))
+         (cenv (tv/tv-build-lex-env cforms))
+         (col-ok (and (tv/tv-alias-is-refined-p 'k "c0" cenv)
+                      (not (tv/tv-alias-is-refined-p 'k "c1" cenv)))))
+    (vec (and col-ok (tv/tv-ret-has-refinement-in-p (list 's_0 (list 'list 'i64)) "c_0" env)) env-ms)))
+
+;; Build one consumer `c_i` importing every `op_k` (`k != i`) and querying `s_0..s_{n-1}` (Sol R14 `near-wide` probe).
+(def- vst-mk-nw-cons ((i i64) (j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n) acc
+    (let ((a1 (cons (list 'type (sym (cat "q_" (str j))) (sym (cat "s_" (str j)))) acc)))
+      (vst-mk-nw-cons i (fx+ j 1) n (if (fx= j i) a1 (cons (list 'import (sym (cat "op_" (str j)))) a1))))))
+
+;; Assemble Sol R14 `near-wide` fixture: `n` unimported exporters `ex_i`, `n` providers `op_i`, `n` distinct-set consumers `c_i`.
+(def- vst-mk-nw-all ((i i64) (n i64) (eb any) (acc any)) -> any
+  (if (fx>= i n) acc
+    (vst-mk-nw-all (fx+ i 1) n eb
+      (cons (cons 'module (cons (sym (cat "ex_" (str i))) eb))
+            (cons (cons 'module (cons (sym (cat "op_" (str i))) (vst-mk-rot-op i 0 n nil)))
+                  (cons (cons 'module (cons (sym (cat "c_" (str i))) (vst-mk-nw-cons i 0 n nil))) acc))))))
+
+;; Build same-set 2-exporter collision fixture: `n` providers `op_i` each exporting `s_i` (refined) & `s_{(i+1)%n}` (plain),
+;; and `n` consumers `c_i` importing all `op_k` in cyclic order so every `s_j` has exactly 2 in-set exporters (`O(2)` local scan!).
+(def- vst-mk-col-op ((i i64) (n i64)) -> any
+  (let* ((s0 (sym (cat "s_" (str i))))
+         (nxt (if (fx< (fx+ i 1) n) (fx+ i 1) 0))
+         (s1 (sym (cat "s_" (str nxt)))))
+    (list 'module (sym (cat "op_" (str i))) (list 'export s0 s1)
+          (list 'type s0 (list 'i64 'v (list '> 'v 0))) (list 'type s1 'i64))))
+
+;; Assemble all `op_i` and `c_i` modules for the same-set 2-exporter collision benchmark.
+(def- vst-mk-col-all ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) acc
+    (vst-mk-col-all (fx+ i 1) n
+      (cons (vst-mk-col-op i n)
+            (cons (cons 'module (cons (sym (cat "c_" (str i))) (vst-mk-rot-cons i 0 n nil))) acc)))))
+
+;; Build Sol R15 `near-wide-2` global-query-inflator body referencing all `n*n` symbols `f_i_j` from unrelated `u_all`.
+(def- vst-mk-nw2-unrel ((i i64) (j i64) (n i64) (acc any)) -> any
+  (cond
+    ((fx>= i n) (list 'module 'u_all '(import op_0) (list 'def 'g '() '-> 'i64 (cons 'list acc))))
+    ((fx>= j n) (vst-mk-nw2-unrel (fx+ i 1) 0 n acc))
+    (t (vst-mk-nw2-unrel i (fx+ j 1) n (cons (sym (cat "f_" (str i) "_" (str j))) acc)))))
+
+;; Build one dense-collision provider `op_i` exporting ALL `n` colliding names `s_0..s_{n-1}` (alternating refined/plain).
+(def- vst-mk-dcol-op ((i i64) (j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n)
+    (cons 'module (cons (sym (cat "op_" (str i))) acc))
+    (let* ((s (sym (cat "s_" (str j))))
+           (rhs (if (fx= (mod (fx+ i j) 2) 0) (list 'i64 'v (list '> 'v 0)) 'i64)))
+      (vst-mk-dcol-op i (fx+ j 1) n (cons (list 'export s) (cons (list 'type s rhs) acc))))))
+
+;; Assemble Sol R15 rotated dense-collision fixture (`n` providers all exporting `s_0..s_{n-1}`, `n` rotated consumers).
+(def- vst-mk-dcol-all ((i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) acc
+    (vst-mk-dcol-all (fx+ i 1) n
+      (cons (vst-mk-dcol-op i 0 n nil)
+            (cons (cons 'module (cons (sym (cat "c_" (str i))) (vst-mk-rot-cons i 0 n nil))) acc)))))
+
+;; Build one Sol R16 late-hit identical-profile provider `p_i` exporting `n` refined aliases `s_0..s_{n-1}`.
+(def- vst-mk-lh-prov ((i i64) (j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n)
+    (cons 'module (cons (sym (cat "lp_" (str i))) acc))
+    (let ((s (sym (cat "ls_" (str j)))))
+      (vst-mk-lh-prov i (fx+ j 1) n (cons (list 'export s) (cons (list 'type s (list 'i64 'v (list '> 'v 0))) acc))))))
+
+;; Build 8 ballast providers for `lx_i` + open-import them from ballast consumer so `ec(lx_i) = 9 > 8` (truly heavy!).
+(def- vst-mk-lh-bal ((i i64) (b i64) (acc any) (bimps any)) -> (pair any any)
+  (if (fx>= b 8) (cons acc bimps)
+    (let ((x (sym (cat "lx_" (str i))))
+          (bm (sym (cat "lb_" (str i) "_" (str b)))))
+      (vst-mk-lh-bal i (fx+ b 1)
+        (cons (list 'module bm (list 'export x) (list 'type x 'i64)) acc)
+        (cons (list 'import bm) bimps)))))
+
+;; Build Sol R16/R18 late-hit consumer body importing `n-1` distractors (all except `k`) and querying all `ls_0..ls_{n-1}`.
+(def- vst-mk-lh-cbody ((k i64) (j i64) (n i64) (acc any)) -> any
+  (if (fx>= j n) acc
+    (let* ((a1 (if (fx= j k) acc (cons (list 'import (sym (cat "ld_" (str j)))) acc)))
+           (s (sym (cat "ls_" (str j)))))
+      (vst-mk-lh-cbody k (fx+ j 1) n (cons (list 'def (sym (cat "lf_" (str j))) (list (list 'z s)) '-> 'i64 'z) a1)))))
+
+;; Assemble Sol R16/R18 late-hit fixture: `distinct-provs == nil` gives `hlen=n, n-cl=1`; `t` gives `hlen=n, n-cl=n` (`esid`-interned).
+(def- vst-mk-lh-all ((i i64) (n i64) (distinct-provs bool) (acc any) (bimps any)) -> any
+  (if (fx>= i n)
+    (cons (cons 'module (cons 'lc_ballast bimps)) acc)
+    (let* ((x (sym (cat "lx_" (str i))))
+           (p0 (vst-mk-lh-prov i 0 n (if distinct-provs (list (list 'export x) (list 'type x 'i64)) nil)))
+           (a1 (cons p0 acc))
+           (bp (vst-mk-lh-bal i 0 a1 bimps))
+           (a2 (cons (list 'module (sym (cat "ld_" (str i))) (list 'export x) (list 'type x 'i64)) (car bp)))
+           (cb (cons (list 'import (sym (cat "lp_" (str i)))) (reverse (vst-mk-lh-cbody i 0 n nil)))))
+      (vst-mk-lh-all (fx+ i 1) n distinct-provs (cons (cons 'module (cons (sym (cat "lc_" (str i))) cb)) a2) (cdr bp)))))
+
+;; Measure `#(ok nw2-ms col-ms dcol-ms lh-ms lh2-ms)` for Sol R14..R18 `near-wide-2`, `collision`, `dense-col`, `lh` (`hlen=n,n-cl=1`), & `lh2` (`hlen=n-cl=n`).
+(def- vst-bench-nw-col ((n i64)) -> (vec any) !io
+  (let* ((eb (vst-mk-mo-ex-body 0 n nil))
+         (nwf (cons (vst-mk-nw2-unrel 0 0 n nil) (vst-mk-nw-all 0 n eb nil)))
+         (t0 (sys-time-ns))
+         (nwe (tv/tv-build-lex-env nwf))
+         (nw-ms (/ (- (sys-time-ns) t0) 1000000))
+         (cf (vst-mk-col-all 0 n nil))
+         (t1 (sys-time-ns))
+         (ce (tv/tv-build-lex-env cf))
+         (col-ms (/ (- (sys-time-ns) t1) 1000000))
+         (dcf (vst-mk-dcol-all 0 n nil))
+         (t2 (sys-time-ns))
+         (dce (tv/tv-build-lex-env dcf))
+         (dcol-ms (/ (- (sys-time-ns) t2) 1000000))
+         (lhf (vst-mk-lh-all 0 n nil nil nil))
+         (t3 (sys-time-ns))
+         (lhe (tv/tv-build-lex-env lhf))
+         (lh-ms (/ (- (sys-time-ns) t3) 1000000))
+         (lh2f (vst-mk-lh-all 0 n t nil nil))
+         (t4 (sys-time-ns))
+         (lh2e (tv/tv-build-lex-env lh2f))
+         (lh2-ms (/ (- (sys-time-ns) t4) 1000000))
+         (lh-hl (at (get (at (at lhe 11) 0) (get (at lhe 6) "lc_0")) 0))
+         (lh2-hl (at (get (at (at lh2e 11) 0) (get (at lh2e 6) "lc_0")) 0))
+         (lh-e1 (at (get (at (at lhe 11) 2) "ls_0") 1))
+         (lh2-e1 (at (get (at (at lh2e 11) 2) "ls_0") 1))
+         (lh-ncl-ok (and (pairp lh-e1) (fx= (car lh-e1) 1)))
+         (lh2-ncl-ok (and (integerp lh2-e1)
+                          (fx= (at (get (at (at lh2e 11) 3) lh2-e1) 0) n)
+                          (fx>= (len (at (at lh2e 11) 1)) n)))
+         (ok (and (not (tv/tv-alias-is-refined-p 's_0 "c_0" nwe))
+                  (tv/tv-alias-is-refined-p 's_0 "c_0" ce)
+                  (not (tv/tv-alias-is-refined-p 's_0 "c_1" ce))
+                  (tv/tv-alias-is-refined-p 's_0 "c_0" dce)
+                  (not (tv/tv-alias-is-refined-p 's_1 "c_0" dce))
+                  (not (tv/tv-alias-is-refined-p 's_0 "c_1" dce))
+                  (tv/tv-alias-is-refined-p 's_1 "c_1" dce)
+                  (fx= lh-hl n) (fx= lh2-hl n) lh-ncl-ok lh2-ncl-ok
+                  (tv/tv-alias-is-refined-p 'ls_0 "lc_0" lhe)
+                  (tv/tv-alias-is-refined-p (sym (cat "ls_" (str (fx- n 1)))) (cat "lc_" (str (fx- n 1))) lhe)
+                  (not (tv/tv-alias-is-refined-p 'lx_1 "lc_0" lhe))
+                  (tv/tv-alias-is-refined-p 'ls_0 "lc_0" lh2e)
+                  (tv/tv-alias-is-refined-p (sym (cat "ls_" (str (fx- n 1)))) (cat "lc_" (str (fx- n 1))) lh2e)
+                  (not (tv/tv-alias-is-refined-p 'lx_1 "lc_0" lh2e)))))
+    (vec ok nw-ms col-ms dcol-ms lh-ms lh2-ms)))
+
+;; Run `n` separate contract/refinement + alias lookups of `(common (list i64))` (pair 2nd elem -> genuinely calls `tv-tmap-arity`!).
+(def- vst-scan-overlap-uses ((i i64) (n i64) (env vec) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((r1 (tv/tv-ret-has-refinement-in-p (list 'common (list 'list 'i64)) "cons" env))
+          (r2 (tv/tv-alias-is-refined-p 'common "cons" env)))
+      (vst-scan-overlap-uses (fx+ i 1) n env (if (and (not r1) (not r2)) (fx+ acc 1) acc)))))
+
+;; Measure `#(ok env-ms scan-ms)` for disjoint-overlap fixture of size `n`.
+(def- vst-bench-overlap ((n i64)) -> (vec any) !io
+  (let* ((cbody (vst-mk-overlap-consumer 0 n nil))
+         (forms (cons (list 'type (list 'common 'a) (list 'list 'a))
+                      (cons (cons 'module (cons 'cons cbody))
+                            (vst-mk-overlap-exporters 0 n nil))))
+         (t0 (sys-time-ns))
+         (env (tv/tv-build-lex-env forms))
+         (env-ms (/ (- (sys-time-ns) t0) 1000000))
+         (t1 (sys-time-ns))
+         (hits (vst-scan-overlap-uses 0 n env 0))
+         (scan-ms (/ (- (sys-time-ns) t1) 1000000)))
+    (vec (fx= hits n) env-ms scan-ms)))
+
+;; Round 10/12/13 regressions: kw-param twins, O(N) qualified/open-import/multi-consumer scaling, & Mode 3b .olean pin.
+(def- vst-test-r10-regressions ((root str) (tdir str) (lean-pfx str) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* (;; 1. Parameter-name positive twins (`prefix`, `syntax`, `notation`, `initialize`, `unsafe`, `extern`)
+         (f-kw (cat tdir "/r10_kw_params.aln"))
+         (_wkw (write-file f-kw
+                 (cat "(def inc ((prefix i64) (syntax i64) (notation i64) (initialize i64) (unsafe i64) (extern i64)) -> i64\n"
+                      "  (ensures (= result (+ prefix 1)))\n"
+                      "  (+ prefix 1))\n"
+                      "(def main () -> i64 (inc 1 2 3 4 5 6))\n")))
+         (s-kw (cat tdir "/r10_kw"))
+         (r-kw (vst-run-alien root lean-pfx (list "--verify" "--file" f-kw "--verdict-out" s-kw)))
+         (m-kw (vst-run-auditor root (list "--stem" s-kw "--source" f-kw)))
+         (kw-ok (and (fx= (car r-kw) 0) (fx= (car m-kw) 0)))
+         ;; 2. O(N) distinct-export + distinct-key qualified (`:only ()`) + multi-consumer open + disjoint-overlap scaling
+         (cbody (vst-mk-open-consumer-body 0 512 nil))
+         (oforms (cons (cons 'module (cons 'cons cbody)) (vst-mk-open-mods 0 512 nil)))
+         (t0 (sys-time-ns))
+         (oenv (tv/tv-build-lex-env oforms))
+         (dt-ms (/ (- (sys-time-ns) t0) 1000000))
+         (oref (vst-count-open-refined 0 512 oenv 0))
+         (ov512 (vst-bench-overlap 512))
+         (ov2048 (vst-bench-overlap 2048))
+         (q512 (vst-bench-qual 512))
+         (q2048 (vst-bench-qual 2048))
+         (mo64 (vst-bench-multi-open 64))
+         (mo128 (vst-bench-multi-open 128))
+         (rot64 (vst-bench-rot-open 64))
+         (rot128 (vst-bench-rot-open 128))
+         (nwc64 (vst-bench-nw-col 64))
+         (nwc128 (vst-bench-nw-col 128))
+         (ov-ok (and (at ov512 0) (at ov2048 0) (at q512 0) (at q2048 0)
+                     (at mo64 0) (at mo128 0) (at rot64 0) (at rot128 0)
+                     (at nwc64 0) (at nwc128 0)
+                     (fx<= (at ov2048 1) 250) (fx<= (at ov2048 2) 150)
+                     (fx<= (at q2048 1) 150) (fx<= (at q2048 2) 100) (fx<= (at q2048 1) (fx+ 30 (fx* 8 (at q512 1))))
+                     (fx<= (at mo128 1) 200) (fx<= (at mo128 1) (fx+ 30 (fx* 8 (at mo64 1))))
+                     (fx<= (at rot128 1) 300) (fx<= (at rot128 1) (fx+ 40 (fx* 8 (at rot64 1))))
+                     (fx<= (at nwc128 1) 250) (fx<= (at nwc128 1) (fx+ 40 (fx* 8 (at nwc64 1))))
+                     (fx<= (at nwc128 2) 250) (fx<= (at nwc128 2) (fx+ 40 (fx* 8 (at nwc64 2))))
+                     (fx<= (at nwc128 3) 250) (fx<= (at nwc128 3) (fx+ 40 (fx* 8 (at nwc64 3))))
+                     (fx<= (at nwc128 4) 250) (fx<= (at nwc128 4) (fx+ 40 (fx* 8 (at nwc64 4))))
+                     (fx<= (at nwc128 5) 250) (fx<= (at nwc128 5) (fx+ 40 (fx* 8 (at nwc64 5))))))
+         (open-ok (and (fx= oref 512) (fx<= dt-ms 250) ov-ok))
+         ;; 3. Sol L1: optimized Mode 3b fails closed PRE-EXEC when `alien-opt-rules-olean` pin is absent!
+         (f-op (cat tdir "/r10_opt_pin.aln"))
+         (_wop (write-file f-op "(def f ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n(def main () -> i64 (f 5))\n"))
+         (s-op (cat tdir "/r10_op"))
+         (r-op (vst-run-alien root lean-pfx (list "--verify" "--opt" "--file" f-op "--verdict-out" s-op)))
+         (tcb-dec (if (fx= (car r-op) 0) (tv/tv-cjson-decode-file (read-file (cat s-op ".verdict.tcb"))) (cons nil nil)))
+         (pin-f (cat tdir "/r10_no_olean.json"))
+         (pin-written
+           (if (car tcb-dec)
+             (let* ((ts (cdr (tv/tv-arr-items (tv/tv-obj-get (cdr tcb-dec) "tcb"))))
+                    (body (vst-tcb-flat-drop-id ts "alien-opt-rules-olean" "")))
+               (if (fx> (len body) 0) (progn (write-file pin-f (cat "{" body "}\n")) t) nil))
+             nil))
+         (m3b-no (if pin-written
+                   (vst-run-auditor root (list "--stem" s-op "--source" f-op "--reverify"
+                                               "--alien-bin" (cat root "/build/alien")
+                                               "--lean-prefix" lean-pfx "--expect-tcb" pin-f))
+                   (list 0 "" "")))
+         (pin-ok (and pin-written (not (fx= (car m3b-no) 0))
+                      (vst-contains (cat (nth 1 m3b-no) (nth 2 m3b-no)) "Mode 3b pre-exec: expected TCB manifest missing required alien-opt-rules-olean pin"))))
+    (vst-check st (and kw-ok open-ok pin-ok)
+      (cat "R10/R17 kw-param twins, O(N) scaling (d512=" (str dt-ms) "ms, q2048=" (str (at q2048 1))
+           "ms+" (str (at q2048 2)) "ms, mo128=" (str (at mo128 1)) "ms, rot128=" (str (at rot128 1))
+           "ms, nw2_128=" (str (at nwc128 1)) "ms, col128=" (str (at nwc128 2))
+           "ms, dcol128=" (str (at nwc128 3)) "ms, lh128=" (str (at nwc128 4)) "ms, lh2_128=" (str (at nwc128 5)) "ms, ov2048=" (str (at ov2048 1)) "ms), & Mode 3b .olean pin"))))
+
+;; Build flat JSON manifest key-value entries from `tcb[]` excluding `drop-id`.
+(def- vst-tcb-flat-drop-id ((ts any) (drop-id str) (acc str)) -> str
+  (if (null ts)
+    acc
+    (let* ((e (car ts))
+           (id (tv/tv-obj-get e "id"))
+           (sh (tv/tv-obj-get e "sha256")))
+      (vst-tcb-flat-drop-id (cdr ts) drop-id
+        (if (equal id drop-id)
+          acc
+          (cat acc (if (fx> (len acc) 0) "," "") "\"" id "\":\"" sh "\""))))))
+
+;; Check whether `s` starts with `pfx`.
+(def- vst-starts-p ((s str) (pfx str)) -> bool
+  (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+;; Check whether `s` ends with `suf`.
+(def- vst-ends-p ((s str) (suf str)) -> bool
+  (and (fx>= (len s) (len suf)) (equal (sub s (fx- (len s) (len suf)) (len s)) suf)))
+
+;; Check whether resolved `rexe` is strictly in the exact per-mode TCB + POSIX allowlist (zero wildcards).
+(def- vst-execve-allowed-p ((rexe str) (root str) (pfx str) (mode str) (opt-p bool)) -> bool
+  (or (equal rexe (cat root "/build/alien"))
+    (equal rexe (cat root "/build/alien-compiler"))
+    (and (equal mode "lean") (or (equal rexe (cat root "/build/alien-lean")) (equal rexe (cat pfx "/bin/lean"))))
+    (and (equal mode "native") (equal rexe (cat root "/build/alien-verify")))
+    (and opt-p (equal rexe (cat root "/build/alien-opt")))
+    (equal rexe "/bin/sh")
+    (equal rexe "/usr/bin/sh")
+    (equal rexe "/bin/dash")
+    (equal rexe "/usr/bin/dash")
+    (equal rexe "/bin/bash")
+    (equal rexe "/usr/bin/bash")
+    (equal rexe "/bin/env")
+    (equal rexe "/usr/bin/env")
+    (equal rexe "/bin/timeout")
+    (equal rexe "/usr/bin/timeout")
+    (equal rexe "/bin/mktemp")
+    (equal rexe "/usr/bin/mktemp")
+    (equal rexe "/bin/chmod")
+    (equal rexe "/usr/bin/chmod")
+    (equal rexe "/bin/rm")
+    (equal rexe "/usr/bin/rm")
+    (equal rexe "/bin/stat")
+    (equal rexe "/usr/bin/stat")
+    (equal rexe "/bin/readlink")
+    (equal rexe "/usr/bin/readlink")
+    (equal rexe "/bin/realpath")
+    (equal rexe "/usr/bin/realpath")
+    (equal rexe "/bin/mv")
+    (equal rexe "/usr/bin/mv")
+    (equal rexe "/bin/cp")
+    (equal rexe "/usr/bin/cp")
+    (equal rexe "/bin/uname")
+    (equal rexe "/usr/bin/uname")
+    (equal rexe "/bin/ls")
+    (equal rexe "/usr/bin/ls")
+    (equal rexe "/bin/id")
+    (equal rexe "/usr/bin/id")
+    (equal rexe "/bin/getent")
+    (equal rexe "/usr/bin/getent")))
+
+;; Check whether a readable open under `pfx` is strictly covered by lean-bin, *.so*, or Init*.olean*/.ir*.
+(def- vst-lean-open-ok-p ((rp str) (pfx str)) -> bool
+  (or (equal rp (cat pfx "/bin/lean"))
+      (and (or (vst-starts-p rp (cat pfx "/lib/")) (vst-starts-p rp (cat pfx "/lib/lean/")))
+           (or (vst-ends-p rp ".so") (vst-contains rp ".so.")))
+      (and (vst-starts-p rp (cat pfx "/lib/lean/Init"))
+           (or (vst-contains rp ".olean") (vst-contains rp ".ir")))))
+
+;; Extract leading PID string from a `strace -f` line, or `""`.
+(def- vst-line-pid ((ln str)) -> str
+  (let ((sp (string-find ln " " 0)))
+    (if (fx> sp 0) (sub ln 0 sp) "")))
+
+;; Extract basename (part after last `'/'`) of path `p`.
+(def- vst-basename ((p str)) -> str
+  (let ((i (vst-last-slash p (fx- (len p) 1))))
+    (if (fx< i 0) p (sub p (fx+ i 1) (len p)))))
+
+;; Find last `'/'` byte in `s` walking backwards from `i`.
+(def- vst-last-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (vst-last-slash s (fx- i 1)))))
+
+;; True when `bn` is an exact known Lean-phase staged proof/rules file for `opt-p` (rejects unrecorded staged files).
+(def- vst-lean-stage-base-ok-p ((bn str) (opt-p bool)) -> bool
+  (or (equal bn "verify_orig_audit.lean")
+      (and opt-p
+           (or (equal bn "verify_opt_audit.lean")
+               (equal bn "opt_cert_audit.lean")
+               (equal bn "opt_cert.lean")
+               (equal bn "opt_rules_audit.lean")
+               (equal bn "alien_opt_rules.lean")
+               (vst-starts-p bn "alien_opt_rules.olean")
+               (vst-starts-p bn "alien_opt_rules.ir")
+               (equal bn "alien_opt_rules.ilean")))))
+
+;; True when `bn` is an exact known CLI/verifier phase staging file (rejects unrecorded staging reads).
+(def- vst-cli-stage-base-ok-p ((bn str) (opt-p bool)) -> bool
+  (or (vst-lean-stage-base-ok-p bn opt-p)
+      (equal bn "source.aln") (equal bn "bundled_raw.aln")
+      (equal bn "orig_pruned.aln") (equal bn "lean_orig_pruned.aln") (equal bn "nat_orig_pruned.aln")
+      (equal bn "verify_orig.lean")
+      (equal bn "obligations_orig.sexp") (equal bn "lean_orig.out") (equal bn "lean_orig.out.err")
+      (equal bn "verify_bin_orig") (equal bn "verify_native_bin_orig")
+      (and opt-p
+           (or (equal bn "opt.aln") (equal bn "opt_snap.aln") (equal bn "opt_pruned.aln")
+               (equal bn "lean_opt_pruned.aln") (equal bn "nat_opt_pruned.aln")
+               (equal bn "verify_opt.lean") (equal bn "obligations_opt.sexp") (equal bn "lean_opt.out") (equal bn "lean_opt.out.err")
+               (equal bn "verify_bin_opt") (equal bn "verify_native_bin_opt")
+               (equal bn "opt_cert_audit.out") (equal bn "opt_cert_audit.out.err")
+               (equal bn "opt_rules_audit.out") (equal bn "opt_rules_audit.out.err")
+               (equal bn "opt_rules_build.out") (equal bn "opt_rules_build.out.err")))
+      (vst-ends-p bn ".verdict.axioms") (vst-ends-p bn ".verdict.tcb")))
+
+;; Return parent directory of path `p` (without trailing slash).
+(def- vst-dirname ((p str)) -> str
+  (let ((sl (vst-last-slash p (fx- (len p) 1))))
+    (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub p 0 sl)))))
+
+;; True when `dir` is an exact staging directory created by the traced process (`sdirs` map).
+(def- vst-in-stage-dirs-p ((rp str) (sdirs (map str bool))) -> bool
+  (has sdirs (vst-dirname rp)))
+
+;; Check whether a readable open inside a `bin/lean` PID outside `pfx` is strictly inside a traced staging dir with
+;; an exact allowed phase basename, or an allowed OS library/runtime path.
+(def- vst-lean-pid-nonpfx-ok-p ((rp str) (root str) (sdirs (map str bool)) (opt-p bool)) -> bool
+  (or (and (vst-in-stage-dirs-p rp sdirs) (vst-lean-stage-base-ok-p (vst-basename rp) opt-p))
+      (and opt-p (equal rp (cat root "/bench/verify/alien_opt_rules.lean")))
+      (vst-starts-p rp "/etc/ld.so.") (equal rp "/etc/localtime") (vst-starts-p rp "/usr/share/zoneinfo/")
+      (vst-starts-p rp "/lib/") (vst-starts-p rp "/lib64/")
+      (vst-starts-p rp "/usr/lib/") (vst-starts-p rp "/usr/lib64/")
+      (vst-starts-p rp "/usr/share/locale/")
+      (vst-starts-p rp "/proc/") (equal rp "/dev/null") (equal rp "/dev/urandom")
+      (vst-starts-p rp "/sys/devices/system/cpu/")
+      (equal rp "/sys/kernel/mm/transparent_hugepage/enabled")))
+
+;; Check whether a readable open in a non-Lean CLI/helper PID outside `pfx` is strictly an exact input,
+;; exact traced staging file, exact output sidecar, tool binary, or OS runtime path.
+(def- vst-other-open-ok-p ((rp str) (root str) (src-file str) (imp-file str) (out-stem str)
+                           (sdirs (map str bool)) (opt-p bool)) -> bool
+  (or (equal rp src-file)
+      (and (fx> (len imp-file) 0) (equal rp imp-file))
+      (and (fx> (len out-stem) 0)
+           (or (equal rp (cat out-stem ".verdict.axioms")) (equal rp (cat out-stem ".verdict.tcb"))
+               (vst-starts-p rp (cat out-stem ".verdict."))))
+      (and (vst-in-stage-dirs-p rp sdirs) (vst-cli-stage-base-ok-p (vst-basename rp) opt-p))
+      (vst-starts-p rp (cat root "/build/"))
+      (and opt-p (equal rp (cat root "/bench/verify/alien_opt_rules.lean")))
+      (vst-starts-p rp "/etc/ld.so.") (equal rp "/etc/localtime") (vst-starts-p rp "/usr/share/zoneinfo/") (equal rp "/etc/passwd")
+      (equal rp "/etc/group") (equal rp "/etc/nsswitch.conf")
+      (vst-starts-p rp "/lib/") (vst-starts-p rp "/lib64/")
+      (vst-starts-p rp "/usr/lib/") (vst-starts-p rp "/usr/lib64/")
+      (vst-starts-p rp "/usr/share/locale/") (vst-starts-p rp "/usr/bin/") (vst-starts-p rp "/bin/")
+      (vst-starts-p rp "/proc/")
+      (equal rp "/dev/null") (equal rp "/dev/urandom")
+      (vst-starts-p rp "/sys/devices/system/cpu/")
+      (equal rp "/sys/kernel/mm/transparent_hugepage/enabled")))
+
+;; Resolve canonical realpath with HAMT memoization so each unique execve target is resolved at most once.
+(def- vst-memo-rp ((fp str) (memo (map str str))) -> (pair str (map str str)) !exec
+  (if (has memo fp)
+    (cons (get memo fp) memo)
+    (let* ((ex (sys-exec (list "/usr/bin/readlink" "-f" "--" fp) ""))
+           (rp (if (fx= (car ex) 0) (vst-trim (nth 1 ex)) fp)))
+      (cons rp (put memo fp rp)))))
+
+;; Scan a C-escaped double-quoted string starting AFTER opening `"` at index `i`, returning index AFTER closing `"` (or `-1`).
+(def- vst-skip-cstr ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (at s i) 92) (if (fx< (fx+ i 1) n) (vst-skip-cstr s (fx+ i 2) n) -1))
+    ((fx= (at s i) 34) (fx+ i 1))
+    (t (vst-skip-cstr s (fx+ i 1) n))))
+
+;; Find the matching closing `)` for the syscall argument list starting at `i` (just after `(`),
+;; respecting double-quoted C strings, strace `-y` `<...>` FD annotations (where strace escapes literal `<`/`>`
+;; as `\074`/`\76` while keeping literal `(`/`)/,` inside `<...>`), and nested `()`/`{}`/`[]`.
+(def- vst-find-args-end ((s str) (i i64) (n i64) (dp i64) (in-ang bool)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (at s i)))
+      (cond
+        (in-ang
+         (cond
+           ((fx= c 92) (if (fx< (fx+ i 1) n) (vst-find-args-end s (fx+ i 2) n dp t) -1))
+           ((fx= c 62) (vst-find-args-end s (fx+ i 1) n dp nil))
+           (t (vst-find-args-end s (fx+ i 1) n dp t))))
+        ((fx= c 60) (vst-find-args-end s (fx+ i 1) n dp t))
+        ((fx= c 34)
+         (let ((e (vst-skip-cstr s (fx+ i 1) n)))
+           (if (fx< e 0) -1 (vst-find-args-end s e n dp nil))))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (vst-find-args-end s (fx+ i 1) n (fx+ dp 1) nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (and (fx= c 41) (fx= dp 0)) i (vst-find-args-end s (fx+ i 1) n (if (fx> dp 0) (fx- dp 1) 0) nil)))
+        (t (vst-find-args-end s (fx+ i 1) n dp nil))))))
+
+;; Split syscall `args-str` at top-level commas (outside C strings, `-y` `<...>` FD annotations, and nested `()`/`{}`/`[]`).
+(def- vst-split-args-loop ((s str) (i i64) (st i64) (n i64) (dp i64) (in-ang bool) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (cons (vst-trim (sub s st n)) acc))
+    (let ((c (at s i)))
+      (cond
+        (in-ang
+         (cond
+           ((fx= c 92)
+            (if (fx< (fx+ i 1) n)
+              (vst-split-args-loop s (fx+ i 2) st n dp t acc)
+              (reverse (cons (vst-trim (sub s st n)) acc))))
+           ((fx= c 62) (vst-split-args-loop s (fx+ i 1) st n dp nil acc))
+           (t (vst-split-args-loop s (fx+ i 1) st n dp t acc))))
+        ((fx= c 60) (vst-split-args-loop s (fx+ i 1) st n dp t acc))
+        ((fx= c 34)
+         (let ((e (vst-skip-cstr s (fx+ i 1) n)))
+           (if (fx< e 0) (reverse (cons (vst-trim (sub s st n)) acc))
+             (vst-split-args-loop s e st n dp nil acc))))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (vst-split-args-loop s (fx+ i 1) st n (fx+ dp 1) nil acc))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (vst-split-args-loop s (fx+ i 1) st n (if (fx> dp 0) (fx- dp 1) 0) nil acc))
+        ((and (fx= c 44) (fx= dp 0))
+         (vst-split-args-loop s (fx+ i 1) (fx+ i 1) n dp nil (cons (vst-trim (sub s st i)) acc)))
+        (t (vst-split-args-loop s (fx+ i 1) st n dp nil acc))))))
+
+;; Skip ASCII spaces starting at `i`.
+(def- vst-skip-sp ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (at s i) 32)) (vst-skip-sp s (fx+ i 1) n) i))
+
+;; Scan `[A-Za-z0-9_]` identifier end starting at `i`.
+(def- vst-scan-sysc-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((c (at s i)))
+             (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
+                 (and (fx>= c 48) (fx<= c 57)) (fx= c 95))))
+    (vst-scan-sysc-end s (fx+ i 1) n)
+    i))
+
+;; Extract strace `-y` path strictly from the return-value suffix `ret-str` (e.g. `3</path/to/file>` -> `/path/to/file`),
+;; so `<...>` inside a quoted pathname argument can NEVER spoof the return path!
+(def- vst-extract-ret-y-path ((ret-str str)) -> str
+  (let* ((lt (string-find ret-str "<" 0))
+         (gt (if (fx>= lt 0) (string-find ret-str ">" (fx+ lt 1)) -1)))
+    (if (and (fx>= lt 0) (fx> gt lt))
+      (sub ret-str (fx+ lt 1) gt)
+      "")))
+
+;; Parse a completed stitched strace record into `#(ok-sym syscall args-list ret-str)` where `ok-sym` is:
+;; `'ok` (valid syscall record), `'ignore` (`+++`/`---` signal/exit line), or `'malformed` (corrupt tracked record).
+(def- vst-parse-strace-rec ((ln str)) -> (vec any)
+  (let* ((n (len ln))
+         (i0 (vst-skip-sp ln 0 n))
+         (i1 (vst-scan-digits ln i0 n))
+         (i2 (vst-skip-sp ln i1 n)))
+    (cond
+      ((fx>= i2 n) (vec 'ignore "" nil ""))
+      ((or (vst-starts-p (sub ln i2 n) "+++") (vst-starts-p (sub ln i2 n) "---"))
+       (vec 'ignore "" nil ""))
+      (t
+       (let* ((se (vst-scan-sysc-end ln i2 n))
+              (sc (sub ln i2 se)))
+         (if (not (and (fx> se i2) (fx< se n) (fx= (at ln se) 40)))
+           (vec 'malformed sc nil "")
+           (let ((ae (vst-find-args-end ln (fx+ se 1) n 0 nil)))
+             (if (fx< ae 0)
+               (vec 'malformed sc nil "")
+               (let* ((args-s (sub ln (fx+ se 1) ae))
+                      (after (vst-trim (sub ln (fx+ ae 1) n))))
+                 (if (not (vst-starts-p after "= "))
+                   (vec 'malformed sc nil "")
+                   (vec 'ok sc (vst-split-args-loop args-s 0 0 (len args-s) 0 nil nil)
+                        (vst-trim (sub after 2 (len after))))))))))))))
+
+;; Scan decimal digits starting at `i`.
+(def- vst-scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57)) (vst-scan-digits s (fx+ i 1) n) i))
+
+;; Extract C-quoted string payload from a single parsed argument token (e.g. `"/tmp/foo"` -> `"/tmp/foo"`).
+(def- vst-unquote-arg ((tok str)) -> str
+  (let ((q1 (string-find tok "\"" 0)))
+    (if (fx< q1 0)
+      ""
+      (let ((e (vst-skip-cstr tok (fx+ q1 1) (len tok))))
+        (if (fx> e (fx+ q1 1)) (sub tok (fx+ q1 1) (fx- e 1)) "")))))
+
+;; True when parsed `open`/`openat`/`openat2` flags token grants read access (checked STRICTLY on the flags token,
+;; NEVER on the pathname or return string, so `/tmp/O_WRONLY/secret` opened `O_RDONLY` is ALWAYS audited!).
+(def- vst-flags-may-read-p ((flags str)) -> bool
+  (and (not (vst-contains flags "O_DIRECTORY"))
+       (not (vst-contains flags "O_WRONLY"))
+       (not (and (vst-contains flags "O_CREAT") (vst-contains flags "O_EXCL")))))
+
+;; True when `sc` is one of the 7 tracked syscalls (`execve`, `execveat`, `open`, `openat`, `openat2`, `mkdir`, `mkdirat`).
+(def- vst-tracked-sc-p ((sc str)) -> bool
+  (or (equal sc "execve") (equal sc "execveat") (equal sc "open") (equal sc "openat")
+      (equal sc "openat2") (equal sc "mkdir") (equal sc "mkdirat")))
+
+;; Parse an `<unfinished ...>` line (returning `(cons t (cons sc prefix))` ONLY when `<unfinished ...>` is at end of line
+;; OUTSIDE double-quoted strings, so a pathname containing `"<unfinished ...>"` is NOT treated as unfinished!).
+(def- vst-split-unfinished ((ln str)) -> (pair bool any)
+  (let* ((n (len ln))
+         (suf "<unfinished ...>")
+         (slen (len suf)))
+    (if (not (and (fx>= n slen) (equal (sub ln (fx- n slen) n) suf)))
+      (cons nil nil)
+      (let* ((i0 (vst-skip-sp ln 0 n))
+             (i1 (vst-scan-digits ln i0 n))
+             (i2 (vst-skip-sp ln i1 n))
+             (se (vst-scan-sysc-end ln i2 n))
+             (sc (sub ln i2 se)))
+        (cons t (cons sc (sub ln 0 (fx- n slen))))))))
+
+;; Parse a `<... <syscall> resumed>` line, returning `(cons t (cons sc tail))` or `(cons nil nil)`.
+(def- vst-split-resumed ((ln str)) -> (pair bool any)
+  (let* ((n (len ln))
+         (i0 (vst-skip-sp ln 0 n))
+         (i1 (vst-scan-digits ln i0 n))
+         (i2 (vst-skip-sp ln i1 n)))
+    (if (not (vst-starts-p (sub ln i2 n) "<... "))
+      (cons nil nil)
+      (let* ((s0 (fx+ i2 5))
+             (se (vst-scan-sysc-end ln s0 n))
+             (sc (sub ln s0 se))
+             (rpos (string-find ln " resumed>" se)))
+        (if (and (fx> se s0) (fx= rpos se))
+          (cons t (cons sc (sub ln (fx+ rpos 9) n)))
+          (cons nil nil))))))
+
+;; Single-pass O(L) per-PID Pure-Alien strace auditor over `strace -f -y` logs (`execve,execveat,open,openat,openat2,mkdir,mkdirat`).
+;; Tokenizes syscall name, positional arguments (respecting C strings), flags token, and return value independently;
+;; stitches `<unfinished ...>` / `<... <sc> resumed>` strictly by `(TID, syscall)` failing closed on mismatch or EOF leftovers!
+(def- vst-audit-strace-loop ((txt str) (i i64) (n i64) (root str) (pfx str) (src-file str) (imp-file str) (out-stem str)
+                             (mode str) (opt-p bool) (memo (map str str)) (pids (map str bool)) (sdirs (map str bool))
+                             (pend (map str any)) (nexec i64) (nopen i64) (nlean-pid i64)) -> (pair bool str) !exec
+  (if (fx>= i n)
+    (cond
+      ((not (null (map-keys pend)))
+       (cons nil (cat "UNTERMINATED_UNFINISHED_SYSCALL_AT_EOF:" (car (map-keys pend)))))
+      ((or (fx= nexec 0) (fx= nopen 0))
+       (cons nil (cat "empty strace: nexec=" (str nexec) " nopen=" (str nopen))))
+      ((and (equal mode "lean") (fx= nlean-pid 0))
+       (cons nil "zero Lean-PID prefix opens observed (cannot be satisfied by CLI hashing)"))
+      (t (cons t (cat "execs=" (str nexec) " opens=" (str nopen) " lean_pid_opens=" (str nlean-pid)))))
+    (let* ((nl0 (string-find txt "\n" i))
+           (end (if (fx< nl0 0) n nl0))
+           (raw-ln (sub txt i end))
+           (nxt (if (fx< nl0 0) n (fx+ nl0 1)))
+           (pid (vst-line-pid raw-ln))
+           (uf (vst-split-unfinished raw-ln))
+           (rs (if (car uf) (cons nil nil) (vst-split-resumed raw-ln))))
+      (cond
+        ((car uf)
+         (if (has pend pid)
+           (cons nil (cat "DUPLICATE_UNFINISHED_SYSCALL:" pid ":" (car (cdr uf))))
+           (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs
+             (put pend pid (cdr uf)) nexec nopen nlean-pid)))
+        ((and (car rs) (or (not (has pend pid)) (not (equal (car (get pend pid)) (car (cdr rs))))))
+         (cons nil (cat "MISMATCHED_OR_ORPHAN_RESUMED_SYSCALL:" pid ":" (car (cdr rs)))))
+        (t
+         (let* ((ln (if (car rs) (cat (cdr (get pend pid)) (cdr (cdr rs))) raw-ln))
+                (pend1 (if (car rs) (del pend pid) pend))
+                (pr (vst-parse-strace-rec ln))
+                (kind (at pr 0))
+                (sc (at pr 1))
+                (args (at pr 2))
+                (ret (at pr 3)))
+           (cond
+             ((and (not (car rs)) (has pend pid) (not (eq kind 'ignore)))
+              (cons nil (cat "COMPLETE_SYSCALL_WHILE_UNFINISHED_PENDING:" pid ":" sc)))
+             ((eq kind 'ignore)
+              (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec nopen nlean-pid))
+             ((eq kind 'malformed)
+              (cons nil (cat "MALFORMED_STRACE_RECORD:" ln)))
+             ((vst-starts-p ret "-1 ")
+              (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec nopen nlean-pid))
+             ((or (equal sc "mkdir") (equal sc "mkdirat"))
+              (let ((dp
+                      (cond
+                        ((equal sc "mkdir")
+                         (if (pairp args) (vst-unquote-arg (car args)) ""))
+                        ((and (pairp args) (pairp (cdr args)))
+                         (vst-unquote-arg (cadr args)))
+                        (t ""))))
+                (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids
+                  (if (and (equal ret "0")
+                           (or (vst-starts-p dp "/tmp/xa_verdict_") (vst-starts-p dp "/tmp/xa_cli_opt.")
+                               (vst-starts-p dp "/tmp/alien_opt_")))
+                    (put sdirs dp t) sdirs)
+                  pend1 nexec nopen nlean-pid)))
+             ((or (equal sc "execve") (equal sc "execveat"))
+              (if (not (equal ret "0"))
+                (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec nopen nlean-pid)
+                (let* ((fp
+                         (cond
+                           ((equal sc "execve")
+                            (if (pairp args) (vst-unquote-arg (car args)) ""))
+                           ((and (pairp args) (pairp (cdr args)))
+                            (vst-unquote-arg (cadr args)))
+                           (t "")))
+                       (mr (vst-memo-rp fp memo))
+                       (rexe (car mr))
+                       (is-lean (equal rexe (cat pfx "/bin/lean"))))
+                  (if (or (fx= (len fp) 0) (not (vst-execve-allowed-p rexe root pfx mode opt-p)))
+                    (cons nil (cat "UNALLOWED_EXECVE:" rexe))
+                    (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p (cdr mr)
+                      (put pids pid is-lean) sdirs pend1 (fx+ nexec 1) nopen nlean-pid)))))
+             ((or (equal sc "open") (equal sc "openat") (equal sc "openat2"))
+              (let ((flags
+                      (cond
+                        ((equal sc "open")
+                         (if (and (pairp args) (pairp (cdr args))) (cadr args) ""))
+                        ((and (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+                         (nth 2 args))
+                        (t ""))))
+                (if (not (vst-flags-may-read-p flags))
+                  (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec nopen nlean-pid)
+                  (let ((rp (vst-extract-ret-y-path ret)))
+                    (if (fx= (len rp) 0)
+                      (cons nil (cat "UNRESOLVED_READ_OPEN:" ln))
+                      (let ((is-lpid (get-or pids pid nil)))
+                        (cond
+                          ((vst-starts-p rp (cat pfx "/"))
+                           (if (vst-lean-open-ok-p rp pfx)
+                             (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec (fx+ nopen 1)
+                               (if is-lpid (fx+ nlean-pid 1) nlean-pid))
+                             (cons nil (cat "UNCOVERED_LEAN_OPEN:" rp))))
+                          (is-lpid
+                           (if (vst-lean-pid-nonpfx-ok-p rp root sdirs opt-p)
+                             (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec (fx+ nopen 1) nlean-pid)
+                             (cons nil (cat "UNALLOWED_LEAN_PID_OPEN:" rp))))
+                          ((vst-other-open-ok-p rp root src-file imp-file out-stem sdirs opt-p)
+                           (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec (fx+ nopen 1) nlean-pid))
+                          (t (cons nil (cat "UNALLOWED_OPEN:" rp))))))))))
+             ((vst-tracked-sc-p sc)
+              (cons nil (cat "UNHANDLED_TRACKED_SYSCALL:" ln)))
+             (t (vst-audit-strace-loop txt nxt n root pfx src-file imp-file out-stem mode opt-p memo pids sdirs pend1 nexec nopen nlean-pid)))))))))
+
+;; Run 10 synthetic negative self-tests (unrecorded read, foreign staging dir, O_RDWR|O_CREAT, dangling unfinished,
+;; split resumed open, O_WRONLY/=-1/unfinished path spoofs, duplicate unfinished on same TID, and complete syscall while unfinished)
+;; plus a real strace `-y` positive run from a working directory containing parentheses (`dir(1)a`).
+(def- vst-test-strace-synthetics ((root str) (tdir str) (lean-pfx str) (f-opt str) (f-imp str) (f-nopt str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((syn-base (cat "100 mkdir(\"/tmp/xa_verdict_own\", 0700) = 0\n"
+                        "100 execve(\"" lean-pfx "/bin/lean\", [\"lean\"], 0) = 0\n"
+                        "100 openat(AT_FDCWD, \"" lean-pfx "/lib/lean/Init.olean\", O_RDONLY) = 3<" lean-pfx "/lib/lean/Init.olean>\n"))
+         (syn-unrec (cat syn-base "100 openat(AT_FDCWD, \"/tmp/xa_verdict_own/unrecorded_evil.lean\", O_RDONLY) = 4</tmp/xa_verdict_own/unrecorded_evil.lean>\n"))
+         (syn-foreign (cat syn-base "100 openat(AT_FDCWD, \"/tmp/xa_verdict_foreign/verify_orig_audit.lean\", O_RDONLY) = 4</tmp/xa_verdict_foreign/verify_orig_audit.lean>\n"))
+         (syn-ordwr (cat syn-base "100 openat(AT_FDCWD, \"/tmp/uncaptured.txt\", O_RDWR|O_CREAT, 0600) = 4</tmp/uncaptured.txt>\n"))
+         (syn-dang (cat syn-base "100 openat(AT_FDCWD, \"/tmp/dangling.txt\", O_RDONLY <unfinished ...>\n"))
+         (syn-split (cat syn-base "100 openat(AT_FDCWD, \"/etc/shadow\", O_RDONLY <unfinished ...>\n"
+                         "100 <... openat resumed>) = 4</etc/shadow>\n"))
+         (syn-owpath (cat syn-base "100 openat(AT_FDCWD, \"/tmp/O_WRONLY/secret\", O_RDONLY) = 4</tmp/O_WRONLY/secret>\n"))
+         (syn-neg1p (cat syn-base "100 openat(AT_FDCWD, \"/tmp/= -1 ENOENT/secret\", O_RDONLY) = 4</tmp/= -1 ENOENT/secret>\n"))
+         (syn-unfp (cat syn-base "100 openat(AT_FDCWD, \"/tmp/<unfinished ...>/secret\", O_RDONLY) = 4</tmp/<unfinished ...>/secret>\n"))
+         ;; R2-H06: duplicate unfinished syscall on same TID MUST fail closed (never overwrite first pending record)!
+         (syn-dupuf (cat syn-base
+                         "100 openat(AT_FDCWD, \"/etc/shadow\", O_RDONLY <unfinished ...>\n"
+                         "100 openat(AT_FDCWD, \"" lean-pfx "/lib/lean/Init.olean\", O_RDONLY <unfinished ...>\n"
+                         "100 <... openat resumed>) = 4<" lean-pfx "/lib/lean/Init.olean>\n"))
+         ;; R2-H06: complete syscall on TID with an unfinished pending syscall MUST fail closed!
+         (syn-comp (cat syn-base
+                        "100 openat(AT_FDCWD, \"/etc/shadow\", O_RDONLY <unfinished ...>\n"
+                        "100 openat(AT_FDCWD, \"" lean-pfx "/lib/lean/Init.olean\", O_RDONLY) = 4<" lean-pfx "/lib/lean/Init.olean>\n"
+                        "100 <... openat resumed>) = 5</etc/shadow>\n"))
+         (neg-u (vst-audit-strace-loop syn-unrec 0 (len syn-unrec) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-f (vst-audit-strace-loop syn-foreign 0 (len syn-foreign) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-r (vst-audit-strace-loop syn-ordwr 0 (len syn-ordwr) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-d (vst-audit-strace-loop syn-dang 0 (len syn-dang) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-s (vst-audit-strace-loop syn-split 0 (len syn-split) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-ow (vst-audit-strace-loop syn-owpath 0 (len syn-owpath) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-n1 (vst-audit-strace-loop syn-neg1p 0 (len syn-neg1p) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-uf (vst-audit-strace-loop syn-unfp 0 (len syn-unfp) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-du (vst-audit-strace-loop syn-dupuf 0 (len syn-dupuf) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         (neg-cp (vst-audit-strace-loop syn-comp 0 (len syn-comp) root lean-pfx f-opt f-imp "" "lean" nil (map) (map) (map) (map) 0 0 0))
+         ;; Real strace 6.12 `-y` positive with `(` in decoded `AT_FDCWD</tmp/.../dir(1)a>` directory annotation!
+         (pdir (cat tdir "/dir(1)a"))
+         (_mp (sys-exec (list "/bin/mkdir" "-p" pdir) ""))
+         (lp (cat tdir "/strace_paren.log"))
+         (sp (sys-exec (list "/bin/sh" "-c"
+                             "cd \"$1\" && exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C ALIEN_POOL_MAX_WORKERS=1 strace -f -y -e trace=execve,execveat,open,openat,openat2,mkdir,mkdirat -o \"$2\" \"$3\" --verify-native --file \"$4\" --verdict-out \"$5\""
+                             "_" pdir lp (cat root "/build/alien") f-nopt (cat tdir "/str_par")) ""))
+         (tp (if (fx= (car sp) 0) (read-file lp) ""))
+         (cp (if (fx= (car sp) 0)
+               (vst-audit-strace-loop tp 0 (len tp) root lean-pfx f-nopt "" (cat tdir "/str_par") "native" nil (map) (map) (map) (map) 0 0 0)
+               (cons nil "paren strace failed"))))
+    (and (null (car neg-u)) (null (car neg-f)) (null (car neg-r)) (null (car neg-d)) (null (car neg-s))
+         (null (car neg-ow)) (null (car neg-n1)) (null (car neg-uf)) (null (car neg-du)) (null (car neg-cp))
+         (car cp))))
+
+;; Run the two split strace closure gates across ALL FOUR invocations (--verify, --verify --opt,
+;; --verify-native, --verify-native --opt) PLUS 10 synthetic rejects and real `(paren)` `-y` annotation positive.
+(def- vst-test-strace-gates ((root str) (tdir str) (lean-pfx str) (f-opt str) (req-strace bool) (st (vec i64))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (if (not (vst-has-strace-p))
+    (if req-strace
+      (vst-check st nil "strace closure gates 1 & 2 (--require-strace: strace not found)")
+      (vst-skip st "strace closure gates 1 & 2" "strace not found"))
+    (let* ((l1 (cat tdir "/strace_v.log"))
+           (l2 (cat tdir "/strace_vopt.log"))
+           (l3 (cat tdir "/strace_n.log"))
+           (l4 (cat tdir "/strace_nopt.log"))
+           (f-imp (cat tdir "/fhelper.aln"))
+           (f-nopt (cat tdir "/nopt_strace.aln"))
+           (_wn (write-file f-nopt "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result x)) (+ x 0))\n(def main () -> i64 (f 5))\n"))
+           (s1 (sys-exec (list "/usr/bin/env" "-i" (cat "PATH=" lean-pfx "/bin:/usr/bin:/bin") "LC_ALL=C"
+                               "ALIEN_VERIFY_LEAN_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"
+                               "strace" "-f" "-y" "-e" "trace=execve,execveat,open,openat,openat2,mkdir,mkdirat" "-o" l1
+                               (cat root "/build/alien") "--verify" "--file" f-opt "--verdict-out" (cat tdir "/str_v")) ""))
+           (s2 (sys-exec (list "/usr/bin/env" "-i" (cat "PATH=" lean-pfx "/bin:/usr/bin:/bin") "LC_ALL=C"
+                               "ALIEN_VERIFY_LEAN_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"
+                               "strace" "-f" "-y" "-e" "trace=execve,execveat,open,openat,openat2,mkdir,mkdirat" "-o" l2
+                               (cat root "/build/alien") "--verify" "--opt" "--file" f-opt "--verdict-out" (cat tdir "/str_vopt")) ""))
+           (s3 (sys-exec (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C"
+                               "ALIEN_POOL_MAX_WORKERS=1"
+                               "strace" "-f" "-y" "-e" "trace=execve,execveat,open,openat,openat2,mkdir,mkdirat" "-o" l3
+                               (cat root "/build/alien") "--verify-native" "--file" f-nopt "--verdict-out" (cat tdir "/str_n")) ""))
+           (s4 (sys-exec (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C"
+                               "ALIEN_POOL_MAX_WORKERS=1"
+                               "strace" "-f" "-y" "-e" "trace=execve,execveat,open,openat,openat2,mkdir,mkdirat" "-o" l4
+                               (cat root "/build/alien") "--verify-native" "--opt" "--file" f-nopt "--verdict-out" (cat tdir "/str_nopt")) ""))
+           (t1 (if (fx= (car s1) 0) (read-file l1) ""))
+           (t2 (if (fx= (car s2) 0) (read-file l2) ""))
+           (t3 (if (fx= (car s3) 0) (read-file l3) ""))
+           (t4 (if (fx= (car s4) 0) (read-file l4) ""))
+           (c1 (if (fx= (car s1) 0) (vst-audit-strace-loop t1 0 (len t1) root lean-pfx f-opt f-imp (cat tdir "/str_v") "lean" nil (map) (map) (map) (map) 0 0 0) (cons nil "s1 failed")))
+           (c2 (if (fx= (car s2) 0) (vst-audit-strace-loop t2 0 (len t2) root lean-pfx f-opt f-imp (cat tdir "/str_vopt") "lean" t (map) (map) (map) (map) 0 0 0) (cons nil "s2 failed")))
+           (c3 (if (fx= (car s3) 0) (vst-audit-strace-loop t3 0 (len t3) root lean-pfx f-nopt "" (cat tdir "/str_n") "native" nil (map) (map) (map) (map) 0 0 0) (cons nil "s3 failed")))
+           (c4 (if (fx= (car s4) 0) (vst-audit-strace-loop t4 0 (len t4) root lean-pfx f-nopt "" (cat tdir "/str_nopt") "native" t (map) (map) (map) (map) 0 0 0) (cons nil "s4 failed")))
+           (syn-ok (vst-test-strace-synthetics root tdir lean-pfx f-opt f-imp f-nopt))
+           (ax-vopt (if (fx= (car s2) 0) (read-file (cat tdir "/str_vopt.verdict.axioms")) ""))
+           (ax-nopt (if (fx= (car s4) 0) (read-file (cat tdir "/str_nopt.verdict.axioms")) ""))
+           (all-ok (and (car c1) (car c2) (car c3) (car c4) syn-ok
+                        (vst-contains ax-vopt "\"phase\":\"opt_rules\"")
+                        (vst-contains ax-vopt "\"phase\":\"opt_cert\"")
+                        (vst-contains ax-nopt "\"phase\":\"opt_equiv\"")
+                        (vst-contains ax-nopt "\"purity_compile_check_sha256\":\""))))
+      (if (not all-ok)
+        (print-err (cat "  strace audit details: v=" (cdr c1) " vopt=" (cdr c2) " n=" (cdr c3) " nopt=" (cdr c4)
+                        " syn=" (str syn-ok)))
+        nil)
+      (vst-check st all-ok
+        "strace closure Gates 1 & 2 across all 4 modes + 10 synthetic rejects (incl. dup-unfinished/comp-while-unfinished) + real paren -y positive"))))
+
+;; ============================================================================
+;; Section 5: CLI Entrypoint
+;; ============================================================================
+
+;; Return true if `flag` appears in CLI argument list `args`.
+(def- vst-has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (vst-has-flag (cdr args) flag))))
+
+;; Main CLI entrypoint for `tests/trust/verdict_sidecar_test.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv)))
+         (no-lean (vst-has-flag args "--no-lean"))
+         (req-lean (vst-has-flag args "--require-lean"))
+         (req-strace (vst-has-flag args "--require-strace"))
+         (root (sys-getcwd))
+         (ex-mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_vst.XXXXXXXX") ""))
+         (tdir (if (fx= (car ex-mk) 0) (vst-trim (nth 1 ex-mk)) "")))
+    (if (fx= (len tdir) 0)
+      (progn (print-err "[FAIL] verdict_sidecar_test: cannot create temp dir") 1)
+      (let* ((st0 (vec 0 0 0))
+             (st1 (vst-test-unit-and-scaling root st0))
+             (st2 (vst-test-native-and-hardening root tdir st1))
+             (lean-pfx (if no-lean nil (vst-find-lean-prefix)))
+             (st3
+               (cond
+                 (no-lean (vst-skip st2 "Lean 4 verdict suite" "--no-lean requested"))
+                 ((null lean-pfx)
+                  (if req-lean
+                    (vst-check st2 nil "Lean 4 verdict suite (--require-lean: lean not found)")
+                    (vst-skip st2 "Lean 4 verdict suite" "lean not found")))
+                 (t (vst-test-lean-suite root tdir lean-pfx req-strace st2))))
+             (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+        (print (cat "VERDICT_SIDECAR_TEST: pass=" (str (at st3 0))
+                    " fail=" (str (at st3 1)) " skip=" (str (at st3 2))))
+        (if (fx= (at st3 1) 0) 0 1)))))

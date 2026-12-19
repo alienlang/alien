@@ -747,40 +747,199 @@
 (def- xal-roots-mark (names acc)
   (if (null names) acc (xal-roots-mark (cdr names) (put acc (car names) t))))
 
+;; Lowercase-canonical S-expression string for a type AST or list of type ASTs.
+(def- xal-ob-sexp-low (x) -> str (string-downcase (format-sexp x)))
+
+;; Merge keys of map `src` into map `dst`.
+(def- xal-ob-merge-map (ks src dst)
+  (if (null ks) dst (xal-ob-merge-map (cdr ks) src (put dst (car ks) (get src (car ks))))))
+
+;; Insert string `s` into a sorted deduplicated string list.
+(def- xal-ob-ins-str ((s str) (xs (list str))) -> (list str)
+  (cond
+    ((null xs) (list s))
+    ((equal s (car xs)) xs)
+    ((xal-t15-str-lt s (car xs) 0) (cons s xs))
+    (t (cons (car xs) (xal-ob-ins-str s (cdr xs))))))
+
+;; Merge two sorted `(var-str ty-str)` binding lists ascending by `var-str` in O(N).
+(def- xal-ob-merge-binds (a b acc)
+  (cond
+    ((null a) (xal-ob-rev-append acc b))
+    ((null b) (xal-ob-rev-append acc a))
+    ((xal-t15-str-lt (car (car b)) (car (car a)) 0)
+     (xal-ob-merge-binds a (cdr b) (cons (car b) acc)))
+    (t (xal-ob-merge-binds (cdr a) b (cons (car a) acc)))))
+
+;; Merge adjacent pairs of sorted binding runs in one bottom-up pass.
+(def- xal-ob-merge-binds-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xal-ob-merge-binds-pass (cddr runs) (cons (xal-ob-merge-binds (car runs) (cadr runs) nil) acc)))))
+
+;; Repeatedly merge binding runs until at most one sorted list remains (`O(K log K)`).
+(def- xal-ob-merge-binds-all (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xal-ob-merge-binds-all (xal-ob-merge-binds-pass runs nil)))))
+
+;; Collect deduplicated singleton binding runs strictly over constrained vars `cvars` in `O(K)` using HAMT `seen`.
+(def- xal-ob-gen-binds-runs (cvars bm seen acc)
+  (if (null cvars)
+    (reverse acc)
+    (let* ((v (car cvars))
+           (vlow (string-downcase v))
+           (ty (if (has bm v) (get bm v) (get-or bm vlow nil))))
+      (if (or (null ty) (has seen vlow))
+        (xal-ob-gen-binds-runs (cdr cvars) bm seen acc)
+        (xal-ob-gen-binds-runs (cdr cvars) bm (put seen vlow t)
+          (cons (list (list vlow (xal-ob-sexp-low ty))) acc))))))
+
+;; Map a list of type ASTs to their canonical lowercased type-AST strings.
+(def- xal-ob-tys-strs (tys acc)
+  (if (null tys) (reverse acc)
+    (xal-ob-tys-strs (cdr tys) (cons (xal-ob-sexp-low (car tys)) acc))))
+
+;; Build sorted deduplicated parameter-keyed binding list `((var ty) ...)` strictly over constrained vars `cvars` in `O(K log K)`.
+(def- xal-ob-gen-binds (cvars bm acc)
+  (xal-ob-merge-binds-all (xal-ob-gen-binds-runs cvars bm (map) acc)))
+
+;; Build one structured obligation row `(ob kind lean-thm (src-ids...) family type-bindings)` for a contracted defun.
+(def- xal-ob-row-defun (d obm)
+  (let* ((nm (at d 0))
+         (nm-low (string-downcase (str nm)))
+         (thm (cat (xal-lean-ident nm) "_spec"))
+         (m (get-or obm nm-low nil)))
+    (cond
+      ((null m)
+       (list 'ob "spec" thm (list (cat "def:" nm-low)) "plain" nil))
+      ((eq (at m 1) 'impl)
+       (let* ((fam (at m 0))
+              (tlow (at m 2))
+              (mlow (at m 3))
+              (tys (at m 4))
+              (pat (at m 5))
+              (tr-ens (at m 6))
+              (own-ens (at m 7))
+              (tid (cat "trait:" tlow ":" mlow))
+              (iid (if (null pat)
+                     (cat "impl:" tlow ":" (xal-ob-sexp-low tys) ":" mlow)
+                     (cat "pimpl:" tlow ":" (xal-ob-sexp-low pat) ":" mlow)))
+              (s0 (if tr-ens (xal-ob-ins-str tid nil) nil))
+              (s1 (if own-ens (xal-ob-ins-str iid s0) s0))
+              (sids (if (null s1) (list tid) s1)))
+         (list 'ob "spec" thm sids fam (xal-ob-tys-strs tys nil))))
+      (t
+       (let* ((fam (at m 0))
+              (glow (at m 2))
+              (cvars (at m 3))
+              (bm (at m 4)))
+         (list 'ob "spec" thm (list (cat "def:" glow)) fam (xal-ob-gen-binds cvars bm nil)))))))
+
+;; Collect obligation rows from all contracted defuns.
+(def- xal-ob-rows-defuns (defuns obm acc)
+  (if (null defuns)
+    acc
+    (let ((d (car defuns)))
+      (xal-ob-rows-defuns (cdr defuns) obm
+        (if (null (at d 7)) acc (cons (xal-ob-row-defun d obm) acc))))))
+
+;; Collect obligation rows from all law/bidi-law/verify-theorem declarations.
+(def- xal-ob-rows-laws (laws acc)
+  (if (null laws)
+    acc
+    (let* ((lw (car laws))
+           (hd (car lw))
+           (nm (nth 1 lw))
+           (nm-low (string-downcase (str nm)))
+           (thm (cat "law_" (xal-lean-ident nm)))
+           (is-user (eq hd 'verify-theorem))
+           (kind (if is-user "user" "law"))
+           (sid (cat (if is-user "user:" "law:") nm-low)))
+      (xal-ob-rows-laws (cdr laws) (cons (list 'ob kind thm (list sid) "plain" nil) acc)))))
+
+;; Reverse-append helper for O(N log N) obligation-row merge sort.
+(def- xal-ob-rev-append (xs acc)
+  (if (null xs) acc (xal-ob-rev-append (cdr xs) (cons (car xs) acc))))
+
+;; Merge two sorted obligation-row lists ascending by Lean theorem name.
+(def- xal-ob-merge (a b acc)
+  (cond
+    ((null a) (xal-ob-rev-append acc b))
+    ((null b) (xal-ob-rev-append acc a))
+    ((xal-t15-str-lt (nth 2 (car b)) (nth 2 (car a)) 0)
+     (xal-ob-merge a (cdr b) (cons (car b) acc)))
+    (t (xal-ob-merge (cdr a) b (cons (car a) acc)))))
+
+;; Merge adjacent pairs of sorted obligation-row runs in one bottom-up pass.
+(def- xal-ob-merge-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xal-ob-merge-pass (cddr runs) (cons (xal-ob-merge (car runs) (cadr runs) nil) acc)))))
+
+;; Repeatedly merge runs until at most one sorted list remains.
+(def- xal-ob-merge-all (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xal-ob-merge-all (xal-ob-merge-pass runs nil)))))
+
+;; Wrap each obligation row in a singleton sorted run for bottom-up merge sort.
+(def- xal-ob-wrap-runs (rows acc)
+  (if (null rows) (reverse acc) (xal-ob-wrap-runs (cdr rows) (cons (list (car rows)) acc))))
+
+;; Sort obligation rows ascending by Lean theorem name in O(N log N).
+(def- xal-ob-sort-rows (rows)
+  (xal-ob-merge-all (xal-ob-wrap-runs rows nil)))
+
+;; Render sorted obligation rows as one canonical S-expression per line.
+(def- xal-ob-render-rows (rows acc)
+  (if (null rows)
+    (bytes-concat (reverse acc))
+    (xal-ob-render-rows (cdr rows) (cons "\n" (cons (format-sexp (car rows)) acc)))))
+
+;; Build the complete `--obligations-out` S-expression manifest string for emitted theorems.
+(def xal-emit-obligations-sexp (defuns laws obm) -> str
+  (let* ((r1 (xal-ob-rows-defuns defuns obm nil))
+         (r2 (xal-ob-rows-laws laws r1)))
+    (xal-ob-render-rows (xal-ob-sort-rows r2) nil)))
+
+;; Fail-5 helper for `xal-translate-program-roots-ob`.
+(def- xal-fail-mv5 (msg) (values nil msg 0 0 ""))
+
 ;; End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 (def xal-translate-program-opts (forms0 mod-name use-pre)
   (xal-translate-program-roots forms0 mod-name use-pre nil))
 
-;; Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
-;; before the purity audit, so only the named definitions and their callees must have a Lean model.
-(def xal-translate-program-roots (forms0 mod-name use-pre roots)
-  (xal-translate-program-roots-opts forms0 mod-name use-pre roots nil))
-
-;; Pipeline core with `aval-partial-vecs` option for law-free partial-correctness AVal extraction of `i64`/`i32`/`u8` make/ref/set ops.
-(def xal-translate-program-roots-opts (forms0 mod-name use-pre roots aval-partial-vecs)
-  (xal-let-ok-or xal-fail-mv4
-      ((_internal (cond
-                    ((xal-has-sym-loop (list forms0) '__xat_match_field)
-                     (cons nil "Type error: reserved ADT field marker"))
-                    ((not (null (xal-t15-find-sym (list forms0) "__xal_t18_")))
-                     (cons nil "Reserved extractor name is not allowed in source: __xal_t18_"))
-                    (t (cons t nil))))
-       (t21af (xal-t21a-desugar forms0))
-       (rf0 (xal-t21-refine-desugar t21af))
-       (t18f (xal-t18a-desugar (xal-mv-box-forms rf0)))
-       (nforms (if (xal-mnorm-needed-p t18f nil) (xal-mnorm-eval t18f nil) (cons t t18f)))
-       ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
-       ;; an ordinary top-level `m/ord` declaration.  The raw pre-check keeps a hand-written qualified trait
-       ;; or method name rejected, since only the flattener may introduce a `/`.
-       (_pc (xal-t9c-precheck-raw nforms))
-       (mforms (xal-expand-modules nforms))
-       (t21f (xal-t21-dyn-desugar mforms nforms roots))
-       (t18bf (xal-t18b-desugar t21f roots))
-       (t15 (xal-t15-desugar t18bf))
-       (tforms (xal-t9c-desugar (at t15 0)))
-       (forms1 (xal-expand-thread-forms tforms))
-       (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
-       (pinfo (xal-verify-purity-and-parse forms)))
+;; Pipeline core with optional structured obligation-row manifest output and `aval-partial-vecs` option
+;; for law-free partial-correctness AVal extraction of `i64`/`i32`/`u8` make/ref/set ops.
+(def xal-translate-program-roots-ob (forms0 mod-name use-pre roots want-ob aval-partial-vecs)
+  (xal-let-ok-or xal-fail-mv5
+    ((_internal (cond
+                  ((xal-has-sym-loop (list forms0) '__xat_match_field)
+                   (cons nil "Type error: reserved ADT field marker"))
+                  ((not (null (xal-t15-find-sym (list forms0) "__xal_t18_")))
+                   (cons nil "Reserved extractor name is not allowed in source: __xal_t18_"))
+                  (t (cons t nil))))
+     (t21af (xal-t21a-desugar forms0))
+     (rf0 (xal-t21-refine-desugar t21af))
+     (t18f (xal-t18a-desugar (xal-mv-box-forms rf0)))
+     (nforms (if (xal-mnorm-needed-p t18f nil) (xal-mnorm-eval t18f nil) (cons t t18f)))
+     (_pc (xal-t9c-precheck-raw nforms))
+     ;; Wave-T11: modules are flattened FIRST, so a module-scoped trait or impl reaches the trait pass as
+     ;; an ordinary top-level `m/ord` declaration. The raw pre-check keeps a hand-written qualified trait
+     ;; or method name rejected, since only the flattener may introduce a `/`.
+     (mforms (xal-expand-modules nforms))
+     (t21f (xal-t21-dyn-desugar mforms nforms roots))
+     (t18bf (xal-t18b-desugar t21f roots))
+     (t15 (xal-t15-desugar t18bf))
+     (t9c (xal-t9c-desugar-ex (at t15 0)))
+     (forms1 (xal-expand-thread-forms (car t9c)))
+     (forms (if (null roots) (cons t forms1) (xal-roots-prune forms1 roots)))
+     (pinfo (xal-verify-purity-and-parse forms)))
     (let ((parsed (cdr pinfo)))
       (bind (defuns tdecls0 laws def-map tenv00 top-other)
         (xal-collect-parsed-loop parsed nil nil nil nil (map) (map) (map) (map) (map))
@@ -788,12 +947,31 @@
           (let* ((tenv (xal-tenv-with-rmap tenv0 (at t15 2)))
                  (vres (with-arena (xal-translate-validate-opts tdecls defuns laws top-other tenv aval-partial-vecs))))
             (if (null (car vres))
-              (values nil (cdr vres) 0 0)
-             (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
-              (if (null (car t14))
-                (values nil (cdr t14) 0 0)
-              (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre (at t15 1))))
-                (values (at r 0) (at r 1) (at r 2) (at r 3))))))))))))
+              (values nil (cdr vres) 0 0 "")
+              (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
+                (if (null (car t14))
+                  (values nil (cdr t14) 0 0 "")
+                  (let ((r (xal-translate-emit-opts mod-name defuns (cdr vres) laws def-map tenv use-pre (at t15 1))))
+                    (if (null (at r 0))
+                      (values nil (at r 1) 0 0 "")
+                      (let ((ob-txt
+                              (if want-ob
+                                (->> (if (fx> (len t15) 3) (at t15 3) (map))
+                                  (xal-ob-merge-map (map-keys (cdr t9c))
+                                    (cdr t9c))
+                                  (xal-emit-obligations-sexp defuns laws))
+                                "")))
+                        (values (at r 0) (at r 1) (at r 2) (at r 3) ob-txt)))))))))))))
+
+;; Pipeline core with `aval-partial-vecs` option for law-free partial-correctness AVal extraction of `i64`/`i32`/`u8` make/ref/set ops.
+(def xal-translate-program-roots-opts (forms0 mod-name use-pre roots aval-partial-vecs)
+  (bind (ok res dcnt lcnt _ob) (xal-translate-program-roots-ob forms0 mod-name use-pre roots nil aval-partial-vecs)
+    (values ok res dcnt lcnt)))
+
+;; Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
+;; before the purity audit, so only the named definitions and their callees must have a Lean model.
+(def xal-translate-program-roots (forms0 mod-name use-pre roots)
+  (xal-translate-program-roots-opts forms0 mod-name use-pre roots nil))
 
 ;; End-to-end AST-to-Lean 4 pipeline: module expansion, `->>` desugaring, purity/soundness audits, and standalone emission.
 (def xal-translate-program (forms0 mod-name)

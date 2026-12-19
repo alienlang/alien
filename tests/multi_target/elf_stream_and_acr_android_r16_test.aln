@@ -271,20 +271,20 @@
         (chk st4 (and ok-x ok-a)
              "readelf -h -S -s -r validates 40 MiB / 60k+ sym+reloc synthetic x86-64 and aarch64 ELF .o")))))
 
-;; Resolve or assemble the concatenated CLI source unit for multi-MB ELF object checks.
+;; Concatenate module paths listed in `mods` separated by newlines.
+(def- concat-cli-mods ((mods (list str)) (first-p bool) (acc (list str))) -> str (!fs-ro)
+  (if (null mods)
+    (bytes-concat (reverse acc))
+    (let* ((ln (s/trim (car mods)))
+           (acc1 (if (fx= (len ln) 0) acc (cons (read-file ln) (if first-p acc (cons "\n" acc))))))
+      (concat-cli-mods (cdr mods) (if (fx= (len ln) 0) first-p nil) acc1))))
+
+;; Resolve or assemble the concatenated CLI source unit from shared `tools/alien_cli/cli_modules.manifest`.
 (def- ensure-cli-all-src ((tdir str)) -> str (!fs)
   (if (sh/file-p "build/xa_cli_all.aln")
     "build/xa_cli_all.aln"
     (let* ((out (sh/path-join tdir "xa_cli_all.aln"))
-           (src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
-                     (read-file "tools/alien_cli/xa_cli_verify.aln") "\n"
-                     (read-file "tools/xa_cli.aln")))
+           (src (concat-cli-mods (s/split-lines (read-file "tools/alien_cli/cli_modules.manifest")) t nil))
            (_w (write-file out src)))
       out)))
 

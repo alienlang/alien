@@ -1,0 +1,1163 @@
+;;; Layer B Planted-Fault Mutation Gate (`tools/lean/`: alien-lean + build/alien --verify --verdict-out
+;;; + bench/verify/run_verify.aln --verify-acr-file + tools/scripts/verify_verdict_sidecars.aln).
+;;; Supports `--no-lean` and `--require-lean`. Enforces exact planned == executed == killed / accepted,
+;;; exact substage + reason diagnostics, and BOTH absent and preexisting sidecar preservation on failure.
+
+(import trust_verdict :as tv)
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- mlg-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (mlg-tlo s 0 n)) (hi (mlg-thi s lo n))) (sub s lo hi)))
+
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- mlg-ws ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Scan forward past leading ASCII whitespace.
+(def- mlg-tlo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (mlg-ws (at s i))) (mlg-tlo s (fx+ i 1) n) i))
+
+;; Scan backward past trailing ASCII whitespace.
+(def- mlg-thi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (mlg-ws (at s (fx- hi 1)))) (mlg-thi s lo (fx- hi 1)) hi))
+
+;; True when `h` contains substring `n`.
+(def- mlg-contains ((h str) (n str)) -> bool (or (fx= (len n) 0) (fx>= (string-find h n 0) 0)))
+
+;; Return true if `f` appears in CLI flag list `args`.
+(def- mlg-has-flag ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil) ((equal (car args) f) t) (t (mlg-has-flag (cdr args) f))))
+
+;; Discover pinned Lean 4.36.0 toolchain prefix (or fallback `lean` on PATH).
+(def- mlg-find-lean-prefix () -> any (!fs-ro !exec !try)
+  (let* ((sh "for c in \"$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" $(command -v lean 2>/dev/null || true); do if [ -n \"$c\" ] && [ -x \"$c\" ]; then p=$(\"$c\" --print-prefix 2>/dev/null || true); if [ -n \"$p\" ]; then readlink -f -- \"$p\"; exit 0; fi; fi; done; exit 1")
+         (ex (sys-exec (list "/bin/sh" "-c" sh) "")))
+    (if (fx= (car ex) 0)
+      (let ((p (mlg-trim (nth 1 ex)))) (if (fx> (len p) 0) p nil))
+      nil)))
+
+;; Run `build/alien` inside clean `env -i` with pinned Lean prefix and `ALIEN_VERIFY_LEAN_JOBS=1`,
+;; merging stdout and stderr in true kernel arrival order (`2>&1`) so cross-stream diagnostic ordering is preserved!
+(def- mlg-run-cli ((root str) (lpfx str) (args (list str))) -> list !exec
+  (sys-exec (append (list "/usr/bin/env" "-i" (cat "PATH=" lpfx "/bin:/usr/bin:/bin") "LC_ALL=C"
+                          "ALIEN_VERIFY_LEAN_JOBS=1" "ALIEN_POOL_MAX_WORKERS=1"
+                          "/bin/sh" "-c" "exec \"$@\" 2>&1" "_"
+                          (cat root "/build/alien"))
+                    args) ""))
+
+;; Return parent directory of path `p`, or `"."` when `p` has no `'/'`.
+(def- mlg-dirname ((p str)) -> str
+  (let ((sl (mlg-last-slash p (fx- (len p) 1))))
+    (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub p 0 sl)))))
+
+;; Return basename (part after last `'/'`) of path `p`.
+(def- mlg-basename ((p str)) -> str
+  (let ((sl (mlg-last-slash p (fx- (len p) 1))))
+    (if (fx< sl 0) p (sub p (fx+ sl 1) (len p)))))
+
+;; Scan backwards for the last `'/'` byte in `s`.
+(def- mlg-last-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (mlg-last-slash s (fx- i 1)))))
+
+;; Errno-preserving absence check (true IFF `lstat(path)` genuinely fails with kernel `ENOENT` under an existing
+;; directory): validates `len(path) < 4096`, `1 <= len(leaf) <= 255`, parent `sys-lstat` is `S_IFDIR`, and then
+;; probes `sys-lstat(path)` directly! Because `rt_b_sys_lstat` maps only `ENOENT`/`ENOTDIR`/`ENAMETOOLONG` to `nil`
+;; and raises on `EACCES`/`EPERM`/`ELOOP`/`EIO`, validating path/leaf bounds + parent `S_IFDIR` before `sys-lstat(path)`
+;; accepts ONLY confirmed `ENOENT` (rejecting mode-0400 `EACCES` parents, 256B `ENAMETOOLONG` spoofs, existing files, and broken symlinks).
+(def- mlg-absent-p ((path str)) -> bool (!fs-ro !try)
+  (let ((leaf (mlg-basename path))
+        (par (mlg-dirname path)))
+    (if (or (fx= (len path) 0) (fx>= (len path) 4096) (fx= (len leaf) 0) (fx> (len leaf) 255)
+            (equal leaf ".") (equal leaf ".."))
+      nil
+      (let ((pr (xa-try (lambda () (sys-lstat par)))))
+        (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))
+                      (fx= (fxand (nth 2 (at pr 1)) 61440) 16384)))
+          nil
+          (let ((lr (xa-try (lambda () (sys-lstat path)))))
+            (and (vecp lr) (eq (at lr 0) 'ok) (null (at lr 1)))))))))
+
+;; True when exit code `rc` is a clean verifier rejection (`0 < rc < 124`, excluding `124` timeout, `125` infra, `126..255` exec/signal).
+(def- mlg-clean-reject-rc-p ((rc i64)) -> bool (and (fx> rc 0) (fx< rc 124)))
+
+;; True when line `l` starts at column 0 with prefix `pfx`.
+(def- mlg-starts-with-p ((l str) (pfx str)) -> bool
+  (and (fx>= (len l) (len pfx)) (equal (sub l 0 (len pfx)) pfx)))
+
+;; Scan `comb` from offset `i` for the FIRST genuine column-0 `xa_cli: error:` line, failing closed (returning `""`)
+;; if any fatal infrastructure line precedes it or if no column-0 `xa_cli: error:` line exists (no bare fallback!).
+(def- mlg-primary-diag-loop ((comb str) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    ""
+    (let* ((nl0 (string-find comb "\n" i))
+           (en (if (fx< nl0 0) n nl0))
+           (line (sub comb i en))
+           (nxt (if (fx< nl0 0) n (fx+ nl0 1))))
+      (cond
+        ((mlg-starts-with-p line "xa_cli: error:") line)
+        ((or (mlg-contains line "fatal:") (mlg-contains line "command not found")
+             (mlg-contains line "Segmentation fault") (mlg-contains line "Permission denied")
+             (mlg-contains line "error while loading"))
+         "")
+        (t (mlg-primary-diag-loop comb nxt n))))))
+
+;; Extract the first column-0 `xa_cli: error:` primary diagnostic line from `comb` (returns `""` if preceded by fatal infra or absent).
+(def- mlg-primary-diag-line ((comb str)) -> str
+  (mlg-primary-diag-loop comb 0 (len comb)))
+
+;; Capture `(dev, ino)` identity of `path` via `/usr/bin/stat -c '%d:%i'` so sentinel replacement is detected even with identical bytes.
+(def- mlg-file-id ((path str)) -> str !exec
+  (let ((ex (sys-exec (list "/usr/bin/stat" "-c" "%d:%i" "--" path) "")))
+    (if (fx= (car ex) 0) (mlg-trim (nth 1 ex)) "")))
+
+;; True when primary diagnostic line `diag` contains a Lean infrastructure/resource/thread failure rather than a semantic kill.
+(def- mlg-infra-diag-p ((diag str)) -> bool
+  (or (mlg-contains diag "lean_infra:")
+      (mlg-contains diag "failed to create thread")
+      (mlg-contains diag "Resource temporarily unavailable")
+      (mlg-contains diag "No space left on device")
+      (mlg-contains diag "out of memory")
+      (mlg-contains diag "bad_alloc")
+      (mlg-contains diag "Cannot allocate memory")
+      (mlg-contains diag "cannot allocate memory")))
+
+;; Parse the EXACT outer `<stage>` and `<body>` from primary diagnostic line `"xa_cli: error: <stage>: <body>"`.
+;; Returns `(cons stage body)`, or `(cons "" "")` when malformed (never inspects nested tool text as the stage tag).
+(def- mlg-diag-stage-and-body ((diag str)) -> (pair str str)
+  (if (not (mlg-starts-with-p diag "xa_cli: error: "))
+    (cons "" "")
+    (let ((col (string-find diag ":" 15)))
+      (if (fx<= col 15)
+        (cons "" "")
+        (cons (sub diag 15 col) (sub diag (fx+ col 1) (len diag)))))))
+
+;; True when `diag` has the EXACT expected outer stage `reason` AND `want-sub` in its stage body (never crediting infra or wrong stage).
+(def- mlg-diag-matches-p ((reason str) (want-sub str) (diag str)) -> bool
+  (let* ((sb (mlg-diag-stage-and-body diag))
+         (stage (car sb))
+         (body (cdr sb)))
+    (and (not (mlg-infra-diag-p diag))
+         (fx> (len stage) 0)
+         (not (equal stage "lean_infra"))
+         (equal stage reason)
+         (mlg-contains body want-sub))))
+
+;; Assert a must-kill mutant fails with clean non-timeout/non-infra rc (`1..123`) and exact outer stage `reason` + `want-sub`
+;; in the PRIMARY diagnostic line (never an infrastructure error or wrong stage) on BOTH absent-stem and preexisting-stem runs.
+;; State: `#(mk-plan mk-exec mk-kill pt-plan pt-exec pt-acc fails)`.
+(def- mlg-must-kill ((st (vec i64)) (root str) (lpfx str) (tdir str) (id str) (src str) (reason str)
+                     (want-sub str) (extra (list str))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((f (cat tdir "/" id ".aln"))
+         (_w (write-file f src))
+         (stem-abs (cat tdir "/" id "_abs"))
+         (r1 (mlg-run-cli root lpfx (append (list "--verify" "--file" f "--verdict-out" stem-abs) extra)))
+         (comb1 (nth 1 r1))
+         (diag1 (mlg-primary-diag-line comb1))
+         (no-abs (and (mlg-absent-p (cat stem-abs ".verdict.axioms"))
+                      (mlg-absent-p (cat stem-abs ".verdict.tcb"))))
+         (stem-pre (cat tdir "/" id "_pre"))
+         (pa (cat stem-pre ".verdict.axioms"))
+         (pt (cat stem-pre ".verdict.tcb"))
+         (_wp1 (write-file pa "SENTINEL_A\n"))
+         (_wp2 (write-file pt "SENTINEL_T\n"))
+         (id-a0 (mlg-file-id pa))
+         (id-t0 (mlg-file-id pt))
+         (r2 (mlg-run-cli root lpfx (append (list "--verify" "--file" f "--verdict-out" stem-pre) extra)))
+         (comb2 (nth 1 r2))
+         (diag2 (mlg-primary-diag-line comb2))
+         (pre-ok (and (mlg-clean-reject-rc-p (car r2))
+                      (mlg-diag-matches-p reason want-sub diag2)
+                      (fx> (len id-a0) 0) (equal (mlg-file-id pa) id-a0)
+                      (fx> (len id-t0) 0) (equal (mlg-file-id pt) id-t0)
+                      (equal (read-file pa) "SENTINEL_A\n")
+                      (equal (read-file pt) "SENTINEL_T\n")))
+         (killed (and (mlg-clean-reject-rc-p (car r1))
+                      (mlg-diag-matches-p reason want-sub diag1)
+                      no-abs pre-ok)))
+    (if killed
+      (progn (print (cat "  [KILL] " id " (" reason ")"))
+             (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (fx+ (at st 2) 1) (at st 3) (at st 4) (at st 5) (at st 6)))
+      (progn (print-err (cat "  [SURVIVED] " id " (" reason ", want '" want-sub "'): rc1=" (str (car r1))
+                             " rc2=" (str (car r2)) " diag1=" diag1))
+             (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (at st 2) (at st 3) (at st 4) (at st 5) (fx+ (at st 6) 1))))))
+
+;; Assert a positive twin passes with rc == 0 and produces valid sidecars.
+(def- mlg-must-accept ((st (vec i64)) (root str) (lpfx str) (tdir str) (id str) (src str) (extra (list str))) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((f (cat tdir "/" id ".aln"))
+         (_w (write-file f src))
+         (stem (cat tdir "/" id "_ok"))
+         (r (mlg-run-cli root lpfx (append (list "--verify" "--file" f "--verdict-out" stem) extra)))
+         (ok (and (fx= (car r) 0) (car (tv/tv-read-reg-once (cat stem ".verdict.tcb") 1048576)))))
+    (if ok
+      (progn (print (cat "  [ACCEPT-TWIN] " id))
+             (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) (fx+ (at st 4) 1) (fx+ (at st 5) 1) (at st 6)))
+      (progn (print-err (cat "  [REJECTED-TWIN] " id ": rc=" (str (car r)) " out=" (mlg-trim (cat (nth 1 r) " " (nth 2 r)))))
+             (vec (at st 0) (at st 1) (at st 2) (fx+ (at st 3) 1) (fx+ (at st 4) 1) (at st 5) (fx+ (at st 6) 1))))))
+
+;; Record one non-CLI unit or auditor must-kill check in the accounting vector.
+(def- mlg-rec-kill ((st (vec i64)) (id str) (ok bool) (detail str)) -> (vec i64) !io
+  (if ok
+    (progn (print (cat "  [KILL] " id " (" detail ")"))
+           (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (fx+ (at st 2) 1) (at st 3) (at st 4) (at st 5) (at st 6)))
+    (progn (print-err (cat "  [SURVIVED] " id " (" detail ")"))
+           (vec (fx+ (at st 0) 1) (fx+ (at st 1) 1) (at st 2) (at st 3) (at st 4) (at st 5) (fx+ (at st 6) 1)))))
+
+;; Build a controlled `--lean-bin` wrapper injecting `inject-line` before `end AlienExtracted`.
+(def- mlg-make-lean-wrapper ((root str) (tdir str) (name str) (inject-line str)) -> str (!fs !exec)
+  (let* ((wp (cat tdir "/w_" name ".sh")))
+    (write-file wp
+      (cat "#!/bin/sh\n"
+           "\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+           "out=\"\"; prev=\"\"\n"
+           "for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+           "if [ -n \"$out\" ]; then sed -i 's|^end AlienExtracted|" inject-line "\\nend AlienExtracted|' \"$out\"; fi\n"))
+    (sys-exec (list "/usr/bin/chmod" "0755" wp) "")
+    wp))
+
+;; Build a controlled `--lean-bin` wrapper inserting literal `inject-text` (from file, zero sed-escape distortion) before `end AlienExtracted`.
+(def- mlg-make-lean-wrapper-file ((root str) (tdir str) (name str) (inject-text str)) -> str (!fs !exec)
+  (let* ((pf (cat tdir "/inj_" name ".lean"))
+         (wp (cat tdir "/w_" name ".sh")))
+    (write-file pf inject-text)
+    (write-file wp
+      (cat "#!/bin/sh\n"
+           "\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+           "out=\"\"; prev=\"\"\n"
+           "for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+           "if [ -n \"$out\" ]; then\n"
+           "  awk -v pf=\"" pf "\" '/^end AlienExtracted/{while((getline l < pf)>0) print l; close(pf)} {print}' \"$out\" > \"$out.tmp\" && mv \"$out.tmp\" \"$out\"\n"
+           "fi\n"))
+    (sys-exec (list "/usr/bin/chmod" "0755" wp) "")
+    wp))
+
+;; Test scanner/proof-escape mutants (column-0, indented, inline block-comment, raw/interp string escapes, ident#cmd,
+;; out-of-profile command allowlist, obligations, associated types, duplicate AIR, and opt_cert).
+(def- mlg-test-escapes ((st (vec i64)) (root str) (lpfx str) (tdir str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((base-src "(def inc ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n(def main () -> i64 (inc 5))\n")
+         ;; Core proof-escape keywords (exact construct diagnostics)
+         (st (mlg-must-kill st root lpfx tdir "esc_sorry" base-src "scanner" "sorry"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "sorry" "theorem bad : False := by sorry"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_admit" base-src "scanner" "admit"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "admit" "theorem bad : False := by admit"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_axiom" base-src "scanner" "axiom"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "axiom" "axiom evil : False"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_opaque" base-src "scanner" "opaque"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "opaque" "opaque bad_op : Int := 0"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_native_decide" base-src "scanner" "native_decide"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "ndec" "theorem bad : True := by native_decide"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_reduce_bool" base-src "scanner" "ofReduceBool"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "rbool" "def bad_rb := Lean.ofReduceBool"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_trust_comp" base-src "scanner" "trustCompiler"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "tcomp" "def bad_tc := Lean.trustCompiler"))))
+         ;; Column-0 AND indented/comment/string/raw-string/interp-string/ident#cmd/out-of-profile allowlist escapes
+         (st (mlg-must-kill st root lpfx tdir "esc_max_hb" base-src "scanner" "disallowed set_option"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "hb" "set_option maxHeartbeats 999999"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_indented_max_hb" base-src "scanner" "disallowed set_option"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "ihb" "  set_option maxHeartbeats 999999"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_bcomm_max_hb" base-src "scanner" "disallowed set_option"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "bhb" "/- -/ set_option maxHeartbeats 888888"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_str_bcomm_escape" base-src "scanner" "disallowed set_option"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "shb" "def h_s : String := \"/-\"\\nset_option maxHeartbeats 777777"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_raw_no_hash" base-src "scanner" "disallowed Lean raw string"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "rawnh" "def pwnRaw := r\"\\\"\n#eval 1 + 1 -- \"\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_raw_extra_hash" base-src "scanner" "disallowed Lean raw string"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "rawxh" "def raw_a : String := r#\"x\"##guard true\nset_option maxHeartbeats 999999\ndef raw_b : String := r#\"y\"#\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_interp_set_option" base-src "scanner" "disallowed Lean interpolated string"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "interp" "def bad_interp : String := s!\"{set_option maxHeartbeats 999999 in (1 : Nat)}\"\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_multibyte_char_quote" base-src "scanner" "disallowed or non-ASCII Lean character literal"
+               (list "--lean-bin"
+                     (mlg-make-lean-wrapper-file root tdir "mbchar"
+                       (cat "def pwnC := Prod.mk '"
+                            (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 206) 177))
+                            "' '\"'\n#eval 1 + 1 -- \"\n")))))
+         (st (mlg-must-kill st root lpfx tdir "esc_guillemet_quote" base-src "scanner" "disallowed Lean guillemet"
+               (list "--lean-bin"
+                     (mlg-make-lean-wrapper-file root tdir "guill"
+                       (cat "def "
+                            (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 171))
+                            "pwnG\""
+                            (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 187))
+                            " : Nat := 1\n#eval 1 + 1 -- \"\n")))))
+         (st (mlg-must-kill st root lpfx tdir "esc_bracket_prime_quote" base-src "scanner" "disallowed prime/character-literal seam"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "bprime" "def reviewElem : Nat := [1, 2, 3][0]' '\"'\naxiom reviewAxiom : False\n-- \"\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_doc_comment_desync" base-src "scanner" "disallowed Lean #-command: #eval"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "doccom" "/--/ \" -/ def pwnDoc : Nat := 1\n#eval 1 + 1 -- \"\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_nested_doc_skiptc" base-src "scanner" "disallowed set_option"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "ndoc" "/- /--/ -/ set_option debug.skipKernelTC true -- -/\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_indented_assert_not_exists" base-src "scanner" "disallowed Lean command/modifier: assert_not_exists"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "indane" "def r5Control : Nat := 0\n  assert_not_exists r5Absent\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_bind_arrow_eval_desync" base-src "scanner" "disallowed embedded Lean #-command"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "baeval" "def pwnDo : Id Int := do let x <--(1 : Int); pure x #eval 1 + 1\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_bind_arrow_axiom_desync" base-src "scanner" "disallowed Lean command/modifier: axiom"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "baax" "def pwnDo2 : Id Int := do let x <--(1 : Int); pure x axiom fake_ax : False\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_subtype_slash_desync" base-src "scanner" "disallowed Lean command/modifier: notation"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "subsl" "def pwnSub : {x : Int //-x = 0} := ⟨0, rfl⟩ notation \"pwnN2\" => (2 : Nat) -- -/\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_or_slash_desync" base-src "scanner" "disallowed Lean command/modifier: notation"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "orsl" "def pwnOr : Prop := True \\/-1 = (0 : Int) notation \"pwnN3\" => (3 : Nat) -- -/\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_and_slash_desync" base-src "scanner" "out-of-profile top-level Lean command: macro"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "andsl" "def pwnAnd : Prop := True /\\/- \" -/ True\nmacro \"pwnM1\" : command => `(def q : Nat := 1)\n-- \"\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_shl_dash_desync" base-src "scanner" "out-of-profile top-level Lean command: macro"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "shlda" "def pwnShl : Nat := 1 <<<-- \"\n  2\nmacro \"pwnM2\" : command => `(def q : Nat := 1)\n-- \"\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_raw_metaprog_comment" base-src "scanner" "raw scanner: disallowed Lean metaprogramming token: macro"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "rawmac" "-- macro pwn_hidden_comment\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_raw_native_decide_comment" base-src "scanner" "raw scanner: disallowed Lean metaprogramming token: native_decide"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "rawnd" "-- unsafe def x := by native_decide\n"))))
+         (st (mlg-must-accept st root lpfx tdir "pt_lean_ascii_and_shl" base-src
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "okandshl" "def okAnd : Prop := True /\\ True\ndef okShl : Nat := 1 <<< 2\n"))))
+         (st (mlg-must-accept st root lpfx tdir "pt_lean_kw_param_names"
+               "(def kw_inc ((prefix i64) (syntax i64) (notation i64) (initialize i64) (unsafe i64) (extern i64)) -> i64 (ensures (= result (+ prefix 1))) (+ prefix 1))\n(def main () -> i64 (kw_inc 1 2 3 4 5 6))\n"
+               nil))
+         (st (mlg-must-accept st root lpfx tdir "pt_lean_nested_comm_clean" base-src
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "okcomm" "/- /--/\n  /- -/\n-/\n-- harmless plain comment without directives\n"))))
+         (st (mlg-must-accept st root lpfx tdir "pt_lean_myset_option"
+               "(def myset_option ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result (+ x 1))) (+ x 1))\n(def main () -> i64 (myset_option 5))\n"
+               nil))
+         (st (mlg-must-kill st root lpfx tdir "esc_indented_include" base-src "scanner" "out-of-profile top-level Lean command: include"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "indinc" "variable (n : Nat)\n  include n\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_dot_native_decide" base-src "scanner" "forbidden construct (native_decide)"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "dotnd" "theorem dot_nd : 2 + 2 = 4 := by .native_decide\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_ident_hash_eval" base-src "scanner" "disallowed embedded Lean #-command"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "idhash" "def pwnD : Nat := Nat.zero#eval 1 + 1\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_out_of_profile_example" base-src "scanner" "out-of-profile top-level Lean command: example"
+               (list "--lean-bin" (mlg-make-lean-wrapper-file root tdir "example" "example : True := trivial\n"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_import" base-src "scanner" "out-of-profile top-level Lean command: import"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "imp" "  import Init"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_indented_eval" base-src "scanner" "disallowed embedded Lean #-command"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "eval" "  #eval 1 + 1"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_indented_macro" base-src "scanner" "out-of-profile top-level Lean command: macro"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "mac" "  macro \"evil_m\" : term => `(1)"))))
+         (st (mlg-must-kill st root lpfx tdir "esc_indented_priv" base-src "scanner" "disallowed private theorem"
+               (list "--lean-bin" (mlg-make-lean-wrapper root tdir "priv" "  private theorem sneak : True := trivial"))))
+         ;; Obligation manifest, associated-type equality, & structural AIR duplicate mutants
+         (st (mlg-test-obligation-mutants st root lpfx tdir base-src))
+         ;; --verify --opt certificate mutants: missing cert, module-nested missing cert, collision mismatch, bad ns, sorry
+         (st (mlg-test-opt-cert-mutants st root lpfx tdir)))
+    st))
+
+;; Test obligation-inventory mutants: wrong theorem name, wrong-edge swap, wrong-type, unsatisfied generic bound, omitted runtime AIR.
+(def- mlg-test-obligation-mutants ((st (vec i64)) (root str) (lpfx str) (tdir str) (base-src str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((wp-ren (cat tdir "/w_rename.sh"))
+         (_wr (write-file wp-ren
+                (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                     "out=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--out\" ]; then out=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$out\" ]; then sed -i 's/inc_spec/other_spec/g' \"$out\"; fi\n")))
+         (_cr (sys-exec (list "/usr/bin/chmod" "0755" wp-ren) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_wrong_thm_name" base-src "obligations" "theorem set"
+               (list "--lean-bin" wp-ren)))
+         ;; Two-impl trait + constrained generic fixture for wrong-edge, wrong-type, unsat-bound, and omitted-AIR mutants
+         (tr-src (cat "(trait (Sizer a) (size-of ((x a)) -> i64 (ensures (>= result 0))))\n"
+                      "(impl (Sizer i64) (def size-of ((x i64)) -> i64 (ensures (>= result 1)) 1))\n"
+                      "(impl (Sizer str) (def size-of ((x str)) -> i64 (ensures (>= result 2)) 2))\n"
+                      "(def (g (a Sizer)) ((x a)) -> i64 (ensures (>= result 0)) (size-of x))\n"
+                      "(def main () -> i64 (+ (size-of 1) (+ (size-of \"a\") (g 1))))\n"))
+         ;; Wrong-edge swap: swap impl:sizer:(i64):size-of and impl:sizer:(str):size-of in --obligations-out
+         (wp-edge (cat tdir "/w_edge.sh"))
+         (_we (write-file wp-edge
+                (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                     "ob=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$ob\" ]; then sed -i 's/impl:sizer:(i64):size-of/TMP_I64/g; s/impl:sizer:(str):size-of/impl:sizer:(i64):size-of/g; s/TMP_I64/impl:sizer:(str):size-of/g' \"$ob\"; fi\n")))
+         (_ce (sys-exec (list "/usr/bin/chmod" "0755" wp-edge) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_wrong_edge" tr-src "obligations" "source_qual_ids mismatch"
+               (list "--lean-bin" wp-edge)))
+         ;; Wrong-type row: change type-bindings ("i64") -> ("str") on __xat_impl_sizzer_i64_sizzez2dof_spec
+         (wp-ty (cat tdir "/w_wtype.sh"))
+         (_wt (write-file wp-ty
+                (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                     "ob=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$ob\" ]; then sed -i '/__xat_impl_sizzer_i64_sizzez2dof_spec/s/\"t9c\" (\"i64\")/\"t9c\" (\"str\")/' \"$ob\"; fi\n")))
+         (_ct (sys-exec (list "/usr/bin/chmod" "0755" wp-ty) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_wrong_type" tr-src "obligations" "mismatch"
+               (list "--lean-bin" wp-ty)))
+         ;; Unsatisfied generic bound: inject g__xat_f64_spec (no impl (Sizer f64))
+         (wp-ub (cat tdir "/w_ubound.sh"))
+         (_wub (write-file wp-ub
+                 (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                      "ob=\"\"; out=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; if [ \"$p\" = \"--out\" ]; then out=\"$a\"; fi; p=\"$a\"; done\n"
+                      "if [ -n \"$ob\" ] && [ -n \"$out\" ]; then\n"
+                      "  printf '(ob \"spec\" \"g__xat_f64_spec\" (\"def:g\") \"t9c\" ((\"a\" \"f64\")))\\n' >> \"$ob\"\n"
+                      "  sed -i 's|^end AlienExtracted|theorem g__xat_f64_spec : True := trivial\\nend AlienExtracted|' \"$out\"\n"
+                      "fi\n")))
+         (_cub (sys-exec (list "/usr/bin/chmod" "0755" wp-ub) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_unsat_bound" tr-src "obligations" "do not satisfy declared trait bounds"
+               (list "--lean-bin" wp-ub)))
+         ;; Omitted runtime instantiation (drop g__xat_i64_spec row + theorem while keeping g__xat_str_spec so def:g is still covered!)
+         (tr-air (cat "(trait (Sizer a) (size-of ((x a)) -> i64 (ensures (>= result 0))))\n"
+                      "(impl (Sizer i64) (def size-of ((x i64)) -> i64 1))\n"
+                      "(impl (Sizer str) (def size-of ((x str)) -> i64 2))\n"
+                      "(def (g (a Sizer)) ((x a)) -> i64 (ensures (>= result 0)) (size-of x))\n"
+                      "(def main () -> i64 (g 1))\n"))
+         (wp-air (cat tdir "/w_omit_air.sh"))
+         (_wa (write-file wp-air
+                (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                     "ob=\"\"; out=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; if [ \"$p\" = \"--out\" ]; then out=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$ob\" ] && [ -n \"$out\" ]; then\n"
+                     "  sed -i '/g__xat_i64_spec/d' \"$ob\"\n"
+                     "  sed -i '/^theorem g__xat_i64_spec/,/^#print axioms/d' \"$out\"\n"
+                     "fi\n")))
+         (_ca (sys-exec (list "/usr/bin/chmod" "0755" wp-air) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_omitted_runtime_air" tr-air "obligations" "runtime AIR symbol missing verified Lean obligation row"
+               (list "--lean-bin" wp-air)))
+         ;; Wrong associated-type equality binding: Seq with Elem i64 = i64 and Elem bool = bool, constrained (= (Elem a) i64)
+         ;; must reject an injected bool spec row + theorem.
+         (as-src (cat "(trait (Seq a) (:type Elem) (first-elem ((x a)) -> Elem))\n"
+                      "(impl (Seq i64) (:type Elem i64) (def first-elem ((x i64)) -> i64 x))\n"
+                      "(impl (Seq bool) (:type Elem bool) (def first-elem ((x bool)) -> bool x))\n"
+                      "(def (g a :where (Seq a) (= (Elem a) i64)) ((x a)) -> i64 (ensures (= result result)) (first-elem x))\n"
+                      "(def main () -> i64 (g 1))\n"))
+         (wp-as (cat tdir "/w_assoc.sh"))
+         (_was (write-file wp-as
+                 (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                      "ob=\"\"; out=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; if [ \"$p\" = \"--out\" ]; then out=\"$a\"; fi; p=\"$a\"; done\n"
+                      "if [ -n \"$ob\" ] && [ -n \"$out\" ]; then\n"
+                      "  printf '(ob \"spec\" \"g__xt15_bool_spec\" (\"def:g\") \"t15\" ((\"a\" \"bool\")))\\n' >> \"$ob\"\n"
+                      "  sed -i 's|^end AlienExtracted|theorem g__xt15_bool_spec : True := trivial\\n#print axioms g__xt15_bool_spec\\nend AlienExtracted|' \"$out\"\n"
+                      "fi\n")))
+         (_cas (sys-exec (list "/usr/bin/chmod" "0755" wp-as) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_wrong_assoc_type" as-src "obligations" "do not satisfy declared trait bounds"
+               (list "--lean-bin" wp-as)))
+         ;; Duplicate actual (func ...) definition in xa-emit-air-text output rejected structurally
+         (wp-dup (cat tdir "/w_dup_air.sh"))
+         (_wdup (write-file wp-dup
+                  (cat "#!/bin/sh\n"
+                       "is_air=0; for a in \"$@\"; do [ \"$a\" = \"xa-emit-air-text\" ] && is_air=1; done\n"
+                       "if [ \"$is_air\" -eq 1 ]; then\n"
+                       "  out=$(\"" root "/build/alien-compiler\" \"$@\") || exit $?\n"
+                       "  printf '%s\\n' \"$out\" | awk 'index($0, \"(func main \")>0{print \"  (func main () -> (val) (block entry () (ret (h.const (i 0)))))\"} {print}'\n"
+                       "  exit 0\n"
+                       "fi\n"
+                       "exec \"" root "/build/alien-compiler\" \"$@\"\n")))
+         (_cdup (sys-exec (list "/usr/bin/chmod" "0755" wp-dup) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_dup_air_def" tr-air "obligations" "duplicate AIR function definition"
+               (list "--compiler" wp-dup)))
+         ;; Mixed shorthand + `:where` generic header `(g (a Mark) :where (Seq a) (= (Elem a) i64))`:
+         ;; Mark exists ONLY for i64 while Seq(Elem=i64) holds for both i64 and bool; forged bool specialization row MUST be killed
+         ;; specifically by trait-bound satisfaction (`generic type-bindings do not satisfy declared trait bounds`)!
+         (mix-src (cat "(trait (Mark a) (:type Marker) (mk-v ((x a)) -> i64))\n"
+                       "(impl (Mark i64) (:type Marker i64) (def mk-v ((x i64)) -> i64 1))\n"
+                       "(trait (Seq a) (:type Elem) (first-e ((x a)) -> (Elem a)))\n"
+                       "(impl (Seq i64) (:type Elem i64) (def first-e ((x i64)) -> i64 x))\n"
+                       "(impl (Seq bool) (:type Elem i64) (def first-e ((x bool)) -> i64 0))\n"
+                       "(def (g (a Mark) :where (Seq a) (= (Elem a) i64)) ((x a)) -> i64 (ensures (>= result 0)) (mk-v x))\n"
+                       "(def main () -> i64 (g 5))\n"))
+         (wp-mix (cat tdir "/w_mix_hdr.sh"))
+         (_wmix (write-file wp-mix
+                  (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                       "out=\"\"; ob=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--out\" ]; then out=\"$a\"; fi; if [ \"$p\" = \"--obligations-out\" ]; then ob=\"$a\"; fi; p=\"$a\"; done\n"
+                       "if [ -n \"$ob\" ] && [ -n \"$out\" ]; then\n"
+                       "  printf '(ob \"spec\" \"g__xt15_bool_spec\" (\"def:g\") \"t15\" ((\"a\" \"bool\")))\\n' >> \"$ob\"\n"
+                       "  sed -i 's|^end AlienExtracted|theorem g__xt15_bool_spec : True := trivial\\n#print axioms g__xt15_bool_spec\\nend AlienExtracted|' \"$out\"\n"
+                       "fi\n")))
+         (_cmix (sys-exec (list "/usr/bin/chmod" "0755" wp-mix) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_mixed_where_shorthand" mix-src "obligations" "generic type-bindings do not satisfy declared trait bounds"
+               (list "--lean-bin" wp-mix))))
+    st))
+
+;; Test --verify --opt certificate mutants: missing cert, module-nested missing cert, collision mismatch, bad ns, sorry.
+(def- mlg-test-opt-cert-mutants ((st (vec i64)) (root str) (lpfx str) (tdir str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((opt-src "(def f ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result x)) (fx+ x 0))\n(def main () -> i64 (f 5))\n")
+         (wp-miss (cat tdir "/w_opt_miss.sh"))
+         (_wm (write-file wp-miss
+                (cat "#!/bin/sh\n\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                     "c=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--emit-lean-proof\" ]; then c=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$c\" ]; then sed -i '/^theorem opt_f_sound/,/^#print axioms opt_f_sound/d' \"$c\"; fi\n")))
+         (_cm (sys-exec (list "/usr/bin/chmod" "0755" wp-miss) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_opt_missing_thm" opt-src "opt_cert_missing_thm" "opt_cert.lean"
+               (list "--opt" "--opt-bin" wp-miss)))
+         ;; Module-nested missing optimizer certificate
+         (mod-opt-src "(module mm (export h) (def h ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result x)) (fx+ x 0)))\n(import mm)\n(def main () -> i64 (mm/h 5))\n")
+         (wp-mmiss (cat tdir "/w_opt_mmiss.sh"))
+         (_wmm (write-file wp-mmiss
+                 (cat "#!/bin/sh\n\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                      "c=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--emit-lean-proof\" ]; then c=\"$a\"; fi; p=\"$a\"; done\n"
+                      "if [ -n \"$c\" ]; then sed -i '/^theorem opt_h_sound/,/^#print axioms opt_h_sound/d' \"$c\"; fi\n")))
+         (_cmm (sys-exec (list "/usr/bin/chmod" "0755" wp-mmiss) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_opt_mod_missing_thm" mod-opt-src "opt_cert_missing_thm" "opt_cert.lean"
+               (list "--opt" "--opt-bin" wp-mmiss)))
+         ;; Collision mismatch: a-b and a_b both rewritten; drop opt_a_b_sound_1
+         (col-src (cat "(def a-b ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result x)) (fx+ x 0))\n"
+                       "(def a_b ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result x)) (fx+ x 0))\n"
+                       "(def main () -> i64 (+ (a-b 3) (a_b 4)))\n"))
+         (wp-col (cat tdir "/w_opt_col.sh"))
+         (_wcl (write-file wp-col
+                 (cat "#!/bin/sh\n\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                      "c=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--emit-lean-proof\" ]; then c=\"$a\"; fi; p=\"$a\"; done\n"
+                      "if [ -n \"$c\" ]; then sed -i 's/opt_a_b_sound_1/opt_a_b_sound_99/g' \"$c\"; fi\n")))
+         (_ccl (sys-exec (list "/usr/bin/chmod" "0755" wp-col) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_opt_collision_mismatch" col-src "opt_cert_collision_mismatch" "disagree with lockstep expectation"
+               (list "--opt" "--opt-bin" wp-col)))
+         ;; Bad namespace & injected sorry
+         (wp-ns (cat tdir "/w_opt_ns.sh"))
+         (_wn (write-file wp-ns
+                (cat "#!/bin/sh\n\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                     "c=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--emit-lean-proof\" ]; then c=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$c\" ]; then sed -i 's/AlienOptCert/EvilCert/g' \"$c\"; fi\n")))
+         (_cn (sys-exec (list "/usr/bin/chmod" "0755" wp-ns) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_opt_bad_ns" opt-src "opt_cert_bad_namespace" "unexpected opt_cert namespace"
+               (list "--opt" "--opt-bin" wp-ns)))
+         (wp-sor (cat tdir "/w_opt_sorry.sh"))
+         (_ws (write-file wp-sor
+                (cat "#!/bin/sh\n\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                     "c=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--emit-lean-proof\" ]; then c=\"$a\"; fi; p=\"$a\"; done\n"
+                     "if [ -n \"$c\" ]; then sed -i 's|end AlienOptCert|theorem bad : False := by sorry\\nend AlienOptCert|' \"$c\"; fi\n")))
+         (_cs (sys-exec (list "/usr/bin/chmod" "0755" wp-sor) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_opt_sorry" opt-src "opt_cert_sorry" "forbidden token (sorry)"
+               (list "--opt" "--opt-bin" wp-sor)))
+         ;; R2-H01: Indented out-of-profile `abbrev` in optimizer certificate (col-0 AND 2-space indented after a def!)
+         (wp-iab (cat tdir "/w_opt_ind_abbrev.sh"))
+         (_wiab (write-file wp-iab
+                  (cat "#!/bin/sh\n\"" root "/build/alien-opt\" \"$@\" || exit $?\n"
+                       "c=\"\"; p=\"\"; for a in \"$@\"; do if [ \"$p\" = \"--emit-lean-proof\" ]; then c=\"$a\"; fi; p=\"$a\"; done\n"
+                       "if [ -n \"$c\" ]; then printf '\\ndef r6Def : Nat := 0\\n  abbrev r6Alias : Nat := 0\\n' >> \"$c\"; fi\n")))
+         (_ciab (sys-exec (list "/usr/bin/chmod" "0755" wp-iab) ""))
+         (st (mlg-must-kill st root lpfx tdir "esc_opt_indented_abbrev" opt-src "scanner" "out-of-profile Lean command for mode: abbrev"
+               (list "--opt" "--opt-bin" wp-iab)))
+         ;; AlienOptRules command-profile injection: copy build/{alien,alien-compiler,alien-opt,alien-lean} + poisoned bench/verify/alien_opt_rules.lean
+         (or-root (cat tdir "/opt_rules_inj"))
+         (_ori (sys-exec (list "/bin/sh" "-c"
+                               "mkdir -p \"$1/build\" \"$1/bench/verify\" && cp \"$2/build/alien\" \"$2/build/alien-compiler\" \"$2/build/alien-opt\" \"$2/build/alien-lean\" \"$1/build/\" && cp \"$2/bench/verify/alien_opt_rules.lean\" \"$1/bench/verify/\" && printf '\\n  set_option maxHeartbeats 999999\\n' >> \"$1/bench/verify/alien_opt_rules.lean\""
+                               "_" or-root root) ""))
+         (st (mlg-must-kill st or-root lpfx tdir "esc_opt_rules_profile" opt-src "scanner" "out-of-profile top-level Lean command: set_option"
+               (list "--opt"))))
+    st))
+
+;; Test transcript parser negatives (duplicate/extra/wrapped-forbidden), run_verify --verify-acr-file,
+;; mode-downgrade, AND coordinated deleted-theorem tamper (Mode 1 accepts -> Mode 3a kills!).
+(def- mlg-test-run-verify-and-coord ((st (vec i64)) (root str) (lpfx str) (tdir str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* (;; 1. Transcript parser unit must-kills (duplicate, wrapped forbidden axiom, malformed unclosed bracket)
+         (r-dup (tv/tv-parse-axiom-transcript "'M.t1' depends on axioms: [propext]\n'M.t1' depends on axioms: [propext]\n"))
+         (r-wforb (tv/tv-parse-axiom-transcript "'M.t1' depends on axioms: [propext,\n  Lean.ofReduceBool]\n"))
+         (r-uncl (tv/tv-parse-axiom-transcript "'M.t1' depends on axioms: [propext\n"))
+         (st (mlg-rec-kill st "tx_dup_theorem" (and (null (car r-dup)) (mlg-contains (cdr r-dup) "duplicate")) "duplicate theorem rejected"))
+         (st (mlg-rec-kill st "tx_wrapped_forbidden" (and (null (car r-wforb)) (mlg-contains (cdr r-wforb) "forbidden Lean axiom")) "wrapped forbidden axiom rejected"))
+         (st (mlg-rec-kill st "tx_malformed_unclosed" (and (null (car r-uncl)) (mlg-contains (cdr r-uncl) "unclosed")) "unclosed bracket rejected"))
+         ;; 1b. Harness absence & ordered-stream self-tests (R2-H05: 256B ENAMETOOLONG spoof, mode-0400 EACCES parent, and real mixed-FD fatal-before-cli rejected)
+         (long-bad (cat tdir "/No such file or directory"
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+         (d0400 (cat tdir "/no_search_0400"))
+         (_m0400 (sys-exec (list "/bin/mkdir" "-p" d0400) ""))
+         (_c0400 (sys-exec (list "/usr/bin/chmod" "0400" d0400) ""))
+         (eacces-ok (not (mlg-absent-p (cat d0400 "/missing_leaf"))))
+         (_r0400 (sys-exec (list "/usr/bin/chmod" "0700" d0400) ""))
+         ;; Use exact mlg-run-cli shell wrapper pattern (`exec "$@" 2>&1`) on a real stderr-first -> stdout-second helper!
+         (mix-sh (cat tdir "/mix_fd.sh"))
+         (_wmix (write-file mix-sh "#!/bin/sh\nprintf 'fatal: boom\\n' >&2\nprintf 'xa_cli: error: scanner: sorry\\n'\nexit 1\n"))
+         (_cmix (sys-exec (list "/usr/bin/chmod" "0755" mix-sh) ""))
+         (r-mix (sys-exec (list "/bin/sh" "-c" "exec \"$@\" 2>&1" "_" mix-sh) ""))
+         (mix-ok (and (not (fx= (car r-mix) 0)) (equal (mlg-primary-diag-line (nth 1 r-mix)) "")))
+         (st (mlg-rec-kill st "harness_enametoolong_spoof" (not (mlg-absent-p long-bad)) "256B No-such-file basename not misclassified as ENOENT"))
+         (st (mlg-rec-kill st "harness_eacces_0400_parent" eacces-ok "mode-0400 read-without-search parent EACCES not misclassified as ENOENT"))
+         (st (mlg-rec-kill st "harness_fatal_before_diag" mix-ok "real mixed-FD stderr fatal before stdout xa_cli: error blocks primary diag"))
+         ;; 1c. Lean infrastructure failure (`failed to create thread` rc=1) MUST be classified `lean_infra:` (never `lean_kernel:` or semantic kill)!
+         (fpfx (cat tdir "/fake_lean_infra"))
+         (_mkfp (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1/bin\" \"$1/lib/lean\"" "_" fpfx) ""))
+         (_wf (write-file (cat fpfx "/bin/lean")
+                (cat "#!/bin/sh\n"
+                     "for a in \"$@\"; do\n"
+                     "  if [ \"$a\" = \"--version\" ]; then exec \"" lpfx "/bin/lean\" --version; fi\n"
+                     "  if [ \"$a\" = \"--print-prefix\" ]; then printf '%s\\n' \"" fpfx "\"; exit 0; fi\n"
+                     "done\n"
+                     "printf 'failed to create thread\\n' >&2; exit 1\n")))
+         (_cf (sys-exec (list "/usr/bin/chmod" "0755" (cat fpfx "/bin/lean")) ""))
+         (f-inf (cat tdir "/inf_ctrl.aln"))
+         (_winf (write-file f-inf "(def inc ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n(def main () -> i64 (inc 5))\n"))
+         (r-inf (mlg-run-cli root fpfx (list "--verify" "--file" f-inf "--verdict-out" (cat tdir "/inf_st"))))
+         (d-inf (mlg-primary-diag-line (nth 1 r-inf)))
+         (st (mlg-rec-kill st "harness_lean_infra_not_kill"
+               (and (not (fx= (car r-inf) 0))
+                    (mlg-contains d-inf "lean_infra:")
+                    (not (mlg-contains d-inf "lean_kernel:"))
+                    (mlg-infra-diag-p d-inf)
+                    (mlg-infra-diag-p "xa_cli: error: lean_kernel: Lean 4 failed (rc=1): failed to create thread"))
+               "Lean thread-create/OOM infra error classified lean_infra (never semantic lean_kernel kill)"))
+         ;; 1d. Mixed infrastructure/semantic output and unrecognized rc=1 MUST be rejected by `mlg-must-kill` itself!
+         (st (mlg-test-mixed-infra-reject st root lpfx tdir))
+         ;; 2. run_verify.aln --verify-acr-file on mutated Lean file with sorry (assert exact sorry diagnostic)
+         (bad-lean (cat tdir "/MutAcr.lean"))
+         (_wb (write-file bad-lean "namespace MutAcr\ntheorem bad : 1 = 2 := by sorry\n#print axioms MutAcr.bad\nend MutAcr\n"))
+         (r-rv (sys-exec (list "/usr/bin/env" "ALIEN_VERIFY_LEAN_JOBS=1"
+                               (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                               (cat root "/bench/verify/run_verify.aln")
+                               "--verify-acr-file" bad-lean "--lean" (cat lpfx "/bin/lean")) ""))
+         (rv-comb (cat (nth 1 r-rv) "\n" (nth 2 r-rv)))
+         (st (mlg-rec-kill st "run_verify_acr_sorry"
+               (and (not (fx= (car r-rv) 0)) (or (mlg-contains rv-comb "sorry") (mlg-contains rv-comb "FAIL")))
+               "run_verify --verify-acr-file kills sorry"))
+         ;; 3. Coordinated mode-downgrade: Mode 1 accepts native; Mode 3a kills against --expect-mode verify
+         (f-c (cat tdir "/coord.aln"))
+         (_wc (write-file f-c "(def inc ((x i64)) -> i64 (requires (and (>= x 0) (<= x 100))) (ensures (= result (+ x 1))) (+ x 1))\n(def main () -> i64 (inc 5))\n"))
+         (st-cn (cat tdir "/coord_nat"))
+         (rn (mlg-run-cli root lpfx (list "--verify-native" "--file" f-c "--verdict-out" st-cn)))
+         (m1-cn (sys-exec (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                (cat root "/tools/scripts/verify_verdict_sidecars.aln")
+                                "--stem" st-cn "--source" f-c) ""))
+         (m3a-cn (sys-exec (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                 (cat root "/tools/scripts/verify_verdict_sidecars.aln")
+                                 "--stem" st-cn "--source" f-c "--reverify"
+                                 "--alien-bin" (cat root "/build/alien") "--lean-prefix" lpfx
+                                 "--expect-mode" "verify") ""))
+         (st (mlg-rec-kill st "coord_mode_downgrade"
+               (and (fx= (car rn) 0) (fx= (car m1-cn) 0) (not (fx= (car m3a-cn) 0))
+                    (mlg-contains (cat (nth 1 m3a-cn) (nth 2 m3a-cn)) "Mode 3 mode mismatch"))
+               "Mode 1 accepts native; Mode 3a kills against --expect-mode verify"))
+         ;; 4. Coordinated deleted-theorem tamper with refreshed counts & axioms_sidecar_sha256: Mode 1 accepts, Mode 3a kills!
+         (st-cl (cat tdir "/coord_lean"))
+         (rl (mlg-run-cli root lpfx (list "--verify" "--file" f-c "--verdict-out" st-cl)))
+         (st-tam (cat tdir "/coord_tam"))
+         (tam-ok
+           (if (fx= (car rl) 0)
+             (let* ((ax-dec (tv/tv-cjson-decode-file (read-file (cat st-cl ".verdict.axioms"))))
+                    (tcb-dec (tv/tv-cjson-decode-file (read-file (cat st-cl ".verdict.tcb")))))
+               (if (and (car ax-dec) (car tcb-dec))
+                 (let* ((ax0 (cdr ax-dec))
+                        (tcb0 (cdr tcb-dec))
+                        ;; Delete inc_spec from theorems[], decrement orig expected/reported & audited/spec counts, refresh hash
+                        (thms0 (cdr (tv/tv-arr-items (tv/tv-obj-get ax0 "theorems"))))
+                        (thms1 (mlg-drop-thm thms0 "AlienExtracted.inc_spec" nil))
+                        (n1 (mlg-list-len thms1 0))
+                        (phs0 (cdr (tv/tv-arr-items (tv/tv-obj-get ax0 "phases"))))
+                        (ph0 (car phs0))
+                        (ph1 (mlg-obj-put (mlg-obj-put ph0 "expected_theorems" n1) "reported_theorems" n1))
+                        (ax1 (mlg-obj-put (mlg-obj-put ax0 "phases" (cons 'arr (list ph1))) "theorems" (cons 'arr thms1)))
+                        (enc-ax (tv/tv-cjson-encode ax1)))
+                   (if (car enc-ax)
+                     (let* ((new-ax-sha (tv/tv-sha256-bytes (cdr enc-ax)))
+                            (art1 (mlg-obj-put (tv/tv-obj-get tcb0 "artifact") "axioms_sidecar_sha256" new-ax-sha))
+                            (cl1 (mlg-obj-put (mlg-obj-put (tv/tv-obj-get tcb0 "claims") "audited_theorems" n1) "spec_theorems" 0))
+                            (tcb1 (mlg-obj-put (mlg-obj-put tcb0 "artifact" art1) "claims" cl1))
+                            (enc-tcb (tv/tv-cjson-encode tcb1)))
+                       (if (car enc-tcb)
+                         (progn
+                           (write-file (cat st-tam ".verdict.axioms") (cdr enc-ax))
+                           (write-file (cat st-tam ".verdict.tcb") (cdr enc-tcb))
+                           t)
+                         nil))
+                     nil))
+                 nil))
+             nil))
+         (m1-tam (if tam-ok (sys-exec (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                            (cat root "/tools/scripts/verify_verdict_sidecars.aln")
+                                            "--stem" st-tam "--source" f-c) "") (list 1 "" "")))
+         (m3-tam (if tam-ok (sys-exec (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                            (cat root "/tools/scripts/verify_verdict_sidecars.aln")
+                                            "--stem" st-tam "--source" f-c "--reverify"
+                                            "--alien-bin" (cat root "/build/alien") "--lean-prefix" lpfx
+                                            "--expect-mode" "verify") "") (list 0 "" "")))
+         (st (mlg-rec-kill st "coord_deleted_thm_refreshed_hashes"
+               (and tam-ok (fx= (car m1-tam) 0) (not (fx= (car m3-tam) 0))
+                    (mlg-contains (cat (nth 1 m3-tam) (nth 2 m3-tam)) "differ byte-for-byte"))
+               "deleted theorem + refreshed counts/hashes: Mode 1 accepts, Mode 3a kills")))
+    st))
+
+;; Build a controlled fake Lean prefix whose `bin/lean` handles `--version`/`--print-prefix` cleanly and executes `body-sh`.
+(def- mlg-make-fake-lean-pfx ((lpfx str) (tdir str) (tag str) (body-sh str)) -> str (!fs !exec)
+  (let* ((fpfx (cat tdir "/fake_lean_" tag)))
+    (sys-exec (list "/bin/sh" "-c" "mkdir -p \"$1/bin\" \"$1/lib/lean\"" "_" fpfx) "")
+    (write-file (cat fpfx "/bin/lean")
+      (cat "#!/bin/sh\n"
+           "for a in \"$@\"; do\n"
+           "  if [ \"$a\" = \"--version\" ]; then exec \"" lpfx "/bin/lean\" --version; fi\n"
+           "  if [ \"$a\" = \"--print-prefix\" ]; then printf '%s\\n' \"" fpfx "\"; exit 0; fi\n"
+           "done\n"
+           "lf=\"\"; for a in \"$@\"; do lf=\"$a\"; done\n"
+           body-sh "\n"))
+    (sys-exec (list "/usr/bin/chmod" "0755" (cat fpfx "/bin/lean")) "")
+    fpfx))
+
+;; Independently verify one negative attribution probe across ALL 5 invariants (never passing on exit 0 or setup drift):
+;; (1) clean non-zero CLI exit (`1..123`), (2) EXACT outer stage `want-stage`, (3) `want-sub` in stage body,
+;; (4) absent sidecars stay absent AND preexisting sentinels keep identical `(dev, ino)` + bytes, AND
+;; (5) invoking real `mlg-must-kill` expecting `"lean_kernel"` refuses kill credit (`mk-kill == 0, fails == 1`).
+(def- mlg-assert-neg-probe ((root str) (lpfx str) (tdir str) (tag str) (src str)
+                            (want-stage str) (want-sub str) (mk-want str) (extra (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((f (cat tdir "/np_" tag ".aln"))
+         (_wf (write-file f src))
+         (st-a (cat tdir "/np_" tag "_abs"))
+         (r1 (mlg-run-cli root lpfx (append (list "--verify" "--file" f "--verdict-out" st-a) extra)))
+         (d1 (mlg-primary-diag-line (nth 1 r1)))
+         (sb1 (mlg-diag-stage-and-body d1))
+         (abs-ok (and (mlg-clean-reject-rc-p (car r1))
+                      (equal (car sb1) want-stage)
+                      (mlg-contains (cdr sb1) want-sub)
+                      (mlg-absent-p (cat st-a ".verdict.axioms"))
+                      (mlg-absent-p (cat st-a ".verdict.tcb"))))
+         (st-p (cat tdir "/np_" tag "_pre"))
+         (pa (cat st-p ".verdict.axioms"))
+         (pt (cat st-p ".verdict.tcb"))
+         (_wp1 (write-file pa "SENT_A\n"))
+         (_wp2 (write-file pt "SENT_T\n"))
+         (ia0 (mlg-file-id pa))
+         (it0 (mlg-file-id pt))
+         (r2 (mlg-run-cli root lpfx (append (list "--verify" "--file" f "--verdict-out" st-p) extra)))
+         (d2 (mlg-primary-diag-line (nth 1 r2)))
+         (sb2 (mlg-diag-stage-and-body d2))
+         (pre-ok (and (mlg-clean-reject-rc-p (car r2))
+                      (equal (car sb2) want-stage)
+                      (mlg-contains (cdr sb2) want-sub)
+                      (fx> (len ia0) 0) (equal (mlg-file-id pa) ia0)
+                      (fx> (len it0) 0) (equal (mlg-file-id pt) it0)
+                      (equal (read-file pa) "SENT_A\n")
+                      (equal (read-file pt) "SENT_T\n")))
+         (s (mlg-must-kill (vec 0 0 0 0 0 0 0) root lpfx tdir (cat "h1_" tag) src "lean_kernel" mk-want extra))
+         (mk-ok (and (fx= (at s 2) 0) (fx= (at s 6) 1))))
+    (and abs-ok pre-ok mk-ok)))
+
+
+;; Helper: single-quote escape a string for POSIX `/bin/sh` (`'` -> `'\''`).
+(def- mlg-sh-sq ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (mlg-sh-sq s (fx+ i 1) n (cons (if (fx= c 39) "'\\''" (sub s i (fx+ i 1))) acc)))))
+
+;; Helper: emit a shell command that prints one valid `SerialMessage` JSON line for `$lf` with given severity, kind, and JSON-escaped data.
+(def- mlg-json-line-sh ((sev str) (kind str) (jdata str)) -> str
+  (cat "printf '{\"caption\":\"\",\"data\":\"%s\",\"endPos\":{\"column\":8,\"line\":1},\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"%s\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"%s\"}\\n' '"
+       (mlg-sh-sq jdata 0 (len jdata) nil) "' \"$lf\" '"
+       (mlg-sh-sq kind 0 (len kind) nil) "' '"
+       (mlg-sh-sq sev 0 (len sev) nil) "'"))
+
+;; Verify Lean `--json` NDJSON framing & encoding rejections (plain text, empty stdout, missing LF,
+;; truncated JSON, trailing bytes, blank line, mixed raw infra, invalid UTF-8, lone surrogate, NUL escape,
+;; and rc=1 whitespace/infra stderr).
+(def- mlg-test-lean-json-framing ((root str) (lpfx str) (tdir str) (ctrl-src str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ok-line (mlg-json-line-sh "error" "Tactic.unsolvedGoals" "unsolved goals\\n\\u22a2 False"))
+         (p-plain (mlg-make-fake-lean-pfx lpfx tdir "plain_txt"
+                    "printf '%s:1:1: error: unsolved goals\\n\\342\\212\\242 False\\n' \"$lf\"; exit 1"))
+         (p-empty (mlg-make-fake-lean-pfx lpfx tdir "empty_rc1" "exit 1"))
+         (p-nolf (mlg-make-fake-lean-pfx lpfx tdir "no_lf"
+                   "printf '{\"caption\":\"\",\"data\":\"unsolved goals\\\\nFalse\",\"endPos\":null,\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}' \"$lf\"; exit 1"))
+         (p-trunc (mlg-make-fake-lean-pfx lpfx tdir "trunc_json"
+                    "printf '{\"caption\":\"\",\"data\":\"Type mismatch\\n' \"$lf\"; exit 1"))
+         (p-trail (mlg-make-fake-lean-pfx lpfx tdir "trail_bytes"
+                    (cat ok-line " | sed 's/$/ trailing/'; exit 1")))
+         (p-blank (mlg-make-fake-lean-pfx lpfx tdir "blank_line"
+                    (cat ok-line "; printf '\\n'; " ok-line "; exit 1")))
+         (p-mix (mlg-make-fake-lean-pfx lpfx tdir "mix_raw"
+                  (cat ok-line "; printf 'failed to create thread\\n'; exit 1")))
+         (p-utf8 (mlg-make-fake-lean-pfx lpfx tdir "bad_utf8"
+                   "printf '{\"caption\":\"\",\"data\":\"unsolved goals\\\\n\\377\",\"endPos\":null,\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-surr (mlg-make-fake-lean-pfx lpfx tdir "lone_surr"
+                   (cat (mlg-json-line-sh "error" "Tactic.unsolvedGoals" "unsolved goals\\n\\uD800") "; exit 1")))
+         (p-nul (mlg-make-fake-lean-pfx lpfx tdir "nul_esc"
+                  (cat (mlg-json-line-sh "error" "Tactic.unsolvedGoals" "unsolved goals\\n\\u0000") "; exit 1")))
+         (p-err1 (mlg-make-fake-lean-pfx lpfx tdir "ws_err1"
+                   (cat ok-line "; printf ' \\n' >&2; exit 1")))
+         (p-merr (mlg-make-fake-lean-pfx lpfx tdir "mix_err"
+                   (cat ok-line "; printf 'No space left on device\\n' >&2; exit 1")))
+         (p-cr1 (mlg-make-fake-lean-pfx lpfx tdir "bare_cr_rc1"
+                  (cat ok-line " | tr -d '\\n'; printf '\\r'; " ok-line "; exit 1")))
+         (ok1 (mlg-assert-neg-probe root p-plain tdir "plain_txt" ctrl-src "lean_infra" "non-JSON line" "unsolved goals" nil))
+         (ok2 (mlg-assert-neg-probe root p-empty tdir "empty_rc1" ctrl-src "lean_infra" "empty Lean JSON output" "unsolved goals" nil))
+         (ok3 (mlg-assert-neg-probe root p-nolf tdir "no_lf" ctrl-src "lean_infra" "missing trailing newline" "unsolved goals" nil))
+         (ok4 (mlg-assert-neg-probe root p-trunc tdir "trunc_json" ctrl-src "lean_infra" "non-JSON line" "Type mismatch" nil))
+         (ok5 (mlg-assert-neg-probe root p-trail tdir "trail_bytes" ctrl-src "lean_infra" "non-JSON line" "unsolved goals" nil))
+         (ok6 (mlg-assert-neg-probe root p-blank tdir "blank_line" ctrl-src "lean_infra" "non-JSON line" "unsolved goals" nil))
+         (ok7 (mlg-assert-neg-probe root p-mix tdir "mix_raw" ctrl-src "lean_infra" "non-JSON line" "unsolved goals" nil))
+         (ok8 (mlg-assert-neg-probe root p-utf8 tdir "bad_utf8" ctrl-src "lean_infra" "invalid UTF-8" "unsolved goals" nil))
+         (ok9 (mlg-assert-neg-probe root p-surr tdir "lone_surr" ctrl-src "lean_infra" "lone high UTF-16 surrogate" "unsolved goals" nil))
+         (ok10 (mlg-assert-neg-probe root p-nul tdir "nul_esc" ctrl-src "lean_infra" "NUL \\u0000" "unsolved goals" nil))
+         (ok11 (mlg-assert-neg-probe root p-err1 tdir "ws_err1" ctrl-src "lean_infra" "non-empty whitespace stderr" "unsolved goals" nil))
+         (ok12 (mlg-assert-neg-probe root p-merr tdir "mix_err" ctrl-src "lean_infra" "No space left on device" "unsolved goals" nil))
+         (ok13 (mlg-assert-neg-probe root p-cr1 tdir "bare_cr_rc1" ctrl-src "lean_infra" "trailing bytes after Lean SerialMessage JSON" "unsolved goals" nil)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13)))
+
+;; Verify Lean `--json` `SerialMessage` 9-key closed schema & in-band infra rejections (duplicate/extra/missing keys,
+;; wrong fileName, isSilent=true, non-empty caption, pos.line=0, endPos<pos, info-only rc=1, warning on rc=1,
+;; malformed info axiom list, runtime.maxHeartbeats, nested.runtime.maxRecDepth, mixed semantic+maxHeartbeats,
+;; unrecognized `(kernel) invalid anything`, `(kernel) deterministic timeout`, and `maxErrors` exit).
+(def- mlg-test-lean-json-schema ((root str) (lpfx str) (tdir str) (ctrl-src str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ok-line (mlg-json-line-sh "error" "Tactic.unsolvedGoals" "unsolved goals\\n\\u22a2 False"))
+         (p-dup (mlg-make-fake-lean-pfx lpfx tdir "dup_key"
+                  "printf '{\"caption\":\"\",\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":null,\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-ext (mlg-make-fake-lean-pfx lpfx tdir "extra_key"
+                  "printf '{\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":null,\"extra\":1,\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-mis (mlg-make-fake-lean-pfx lpfx tdir "miss_key"
+                  "printf '{\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":null,\"fileName\":\"%s\",\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-fn (mlg-make-fake-lean-pfx lpfx tdir "wrong_fn"
+                 "printf '{\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":null,\"fileName\":\"/tmp/other.lean\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n'; exit 1"))
+         (p-sil (mlg-make-fake-lean-pfx lpfx tdir "silent_t"
+                  "printf '{\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":null,\"fileName\":\"%s\",\"isSilent\":true,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-cap (mlg-make-fake-lean-pfx lpfx tdir "bad_cap"
+                  "printf '{\"caption\":\"x\",\"data\":\"unsolved goals\",\"endPos\":null,\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-l0 (mlg-make-fake-lean-pfx lpfx tdir "line_zero"
+                 "printf '{\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":null,\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":0,\"line\":0},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-ep (mlg-make-fake-lean-pfx lpfx tdir "endpos_lt"
+                 "printf '{\"caption\":\"\",\"data\":\"unsolved goals\",\"endPos\":{\"column\":2,\"line\":1},\"fileName\":\"%s\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"Tactic.unsolvedGoals\",\"pos\":{\"column\":5,\"line\":1},\"severity\":\"error\"}\\n' \"$lf\"; exit 1"))
+         (p-ino (mlg-make-fake-lean-pfx lpfx tdir "info_only"
+                  (cat (mlg-json-line-sh "information" "[anonymous]" "'AlienExtracted.inc_spec' does not depend on any axioms") "; exit 1")))
+         (p-wrn (mlg-make-fake-lean-pfx lpfx tdir "warn_rc1"
+                  (cat (mlg-json-line-sh "warning" "linter.unusedVariables" "Variable name `x` is not explicitly referenced.") "; exit 1")))
+         (p-bax (mlg-make-fake-lean-pfx lpfx tdir "bad_ax_info"
+                  (cat (mlg-json-line-sh "information" "[anonymous]" "'AlienExtracted.inc_spec' depends on axioms: [Classical..choice]") "; " ok-line "; exit 1")))
+         (p-hb (mlg-make-fake-lean-pfx lpfx tdir "max_hb"
+                 (cat (mlg-json-line-sh "error" "runtime.maxHeartbeats" "(deterministic) timeout at elaborator") "; exit 1")))
+         (p-nrec (mlg-make-fake-lean-pfx lpfx tdir "nested_rec"
+                   (cat (mlg-json-line-sh "error" "nested.runtime.maxRecDepth" "maximum recursion depth has been reached") "; exit 1")))
+         (p-mhb (mlg-make-fake-lean-pfx lpfx tdir "mix_sem_hb"
+                  (cat ok-line "; " (mlg-json-line-sh "error" "runtime.maxHeartbeats" "(deterministic) timeout") "; exit 1")))
+         (p-kinv (mlg-make-fake-lean-pfx lpfx tdir "ker_inv_bogus"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "(kernel) invalid anything") "; exit 1")))
+         (p-kto (mlg-make-fake-lean-pfx lpfx tdir "ker_timeout"
+                  (cat (mlg-json-line-sh "error" "[anonymous]" "(kernel) deterministic timeout") "; exit 1")))
+         (p-merr (mlg-make-fake-lean-pfx lpfx tdir "max_errs"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "maximum number of errors (100; from option `maxErrors`) reached, exiting") "; exit 1")))
+         (p-spof (mlg-make-fake-lean-pfx lpfx tdir "spoof_named"
+                   (cat (mlg-json-line-sh "error" "lean.unknownIdentifier._namedError" "failed to create thread") "; exit 1")))
+         (p-lnos (mlg-make-fake-lean-pfx lpfx tdir "linter_enospc"
+                   (cat (mlg-json-line-sh "error" "linter.unusedVariables" "No space left on device") "; exit 1")))
+         (p-synh (mlg-make-fake-lean-pfx lpfx tdir "synth_max_hb"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "failed to synthesize\\n  Loop 0\\n(deterministic) timeout at `typeclass`, maximum number of heartbeats (1) has been reached") "; exit 1")))
+         (p-grrd (mlg-make-fake-lean-pfx lpfx tdir "grind_issue_rec"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "`grind` failed\\ncase grind\\n[grind] Issues\\n  [issue] maximum recursion depth has been reached") "; exit 1")))
+         (p-grlm (mlg-make-fake-lean-pfx lpfx tdir "grind_limits"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "`grind` failed\\ncase grind\\n[grind] Goal diagnostics\\n  [limits] Thresholds reached\\n    [limit] maximum number of case-splits has been reached, threshold: `(splits := 0)`") "; exit 1")))
+         (p-rdeg (mlg-make-fake-lean-pfx lpfx tdir "grind_ring_deg"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "`grind` failed\\ncase grind\\n[grind] Issues\\n  [issue] ring polynomial degree 1025 exceeds threshold `(ringMaxDegree := 1025)`") "; exit 1")))
+         (p-synf (mlg-make-fake-lean-pfx lpfx tdir "synth_named_inf"
+                   (cat (mlg-json-line-sh "error" "lean.synthInstanceFailed._namedError" "failed to synthesize instance of type class\\n  Step 130") "; exit 1")))
+         (p-syna (mlg-make-fake-lean-pfx lpfx tdir "synth_anon_inf"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "failed to synthesize\\n  Step 130") "; exit 1")))
+         (p-simpm (mlg-make-fake-lean-pfx lpfx tdir "simp_max_steps"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "`simp` failed: maximum number of steps exceeded") "; exit 1")))
+         (p-grq (mlg-make-fake-lean-pfx lpfx tdir "grind_quiet"
+                  (cat (mlg-json-line-sh "error" "[anonymous]" "`grind` failed\\ncase grind.1\\n\\u22a2 False") "; exit 1")))
+         (p-smpnp (mlg-make-fake-lean-pfx lpfx tdir "simp_no_prog"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "`simp` made no progress") "; exit 1")))
+         (ok1 (mlg-assert-neg-probe root p-dup tdir "dup_key" ctrl-src "lean_infra" "duplicate key" "unsolved goals" nil))
+         (ok2 (mlg-assert-neg-probe root p-ext tdir "extra_key" ctrl-src "lean_infra" "unexpected field" "unsolved goals" nil))
+         (ok3 (mlg-assert-neg-probe root p-mis tdir "miss_key" ctrl-src "lean_infra" "expected 9 keys" "unsolved goals" nil))
+         (ok4 (mlg-assert-neg-probe root p-fn tdir "wrong_fn" ctrl-src "lean_infra" "fileName mismatch" "unsolved goals" nil))
+         (ok5 (mlg-assert-neg-probe root p-sil tdir "silent_t" ctrl-src "lean_infra" "isSilent=true" "unsolved goals" nil))
+         (ok6 (mlg-assert-neg-probe root p-cap tdir "bad_cap" ctrl-src "lean_infra" "non-empty caption" "unsolved goals" nil))
+         (ok7 (mlg-assert-neg-probe root p-l0 tdir "line_zero" ctrl-src "lean_infra" "line < 1" "unsolved goals" nil))
+         (ok8 (mlg-assert-neg-probe root p-ep tdir "endpos_lt" ctrl-src "lean_infra" "endPos < pos" "unsolved goals" nil))
+         (ok9 (mlg-assert-neg-probe root p-ino tdir "info_only" ctrl-src "lean_infra" "without semantic error" "unsolved goals" nil))
+         (ok10 (mlg-assert-neg-probe root p-wrn tdir "warn_rc1" ctrl-src "lean_infra" "unexpected warning" "Variable name" nil))
+         (ok11 (mlg-assert-neg-probe root p-bax tdir "bad_ax_info" ctrl-src "lean_infra" "unexpected information diagnostic" "unsolved goals" nil))
+         (ok12 (mlg-assert-neg-probe root p-hb tdir "max_hb" ctrl-src "lean_infra" "runtime/infra diagnostic kind" "timeout" nil))
+         (ok13 (mlg-assert-neg-probe root p-nrec tdir "nested_rec" ctrl-src "lean_infra" "runtime/infra diagnostic kind" "recursion" nil))
+         (ok14 (mlg-assert-neg-probe root p-mhb tdir "mix_sem_hb" ctrl-src "lean_infra" "runtime/infra diagnostic kind" "unsolved goals" nil))
+         (ok15 (mlg-assert-neg-probe root p-kinv tdir "ker_inv_bogus" ctrl-src "lean_infra" "unrecognized Lean error headline" "(kernel) invalid" nil))
+         (ok16 (mlg-assert-neg-probe root p-kto tdir "ker_timeout" ctrl-src "lean_infra" "infrastructure diagnostic" "(kernel) deterministic timeout" nil))
+         (ok17 (mlg-assert-neg-probe root p-merr tdir "max_errs" ctrl-src "lean_infra" "infrastructure diagnostic" "maximum number of errors" nil))
+         (ok18 (mlg-assert-neg-probe root p-spof tdir "spoof_named" ctrl-src "lean_infra" "infrastructure diagnostic" "failed to create thread" nil))
+         (ok19 (mlg-assert-neg-probe root p-lnos tdir "linter_enospc" ctrl-src "lean_infra" "No space left on device" "No space left on device" nil))
+         (ok20 (mlg-assert-neg-probe root p-synh tdir "synth_max_hb" ctrl-src "lean_infra" "runtime/resource limit diagnostic" "failed to synthesize" nil))
+         (ok21 (mlg-assert-neg-probe root p-grrd tdir "grind_issue_rec" ctrl-src "lean_infra" "runtime/resource limit diagnostic" "grind" nil))
+         (ok22 (mlg-assert-neg-probe root p-grlm tdir "grind_limits" ctrl-src "lean_infra" "runtime/resource limit diagnostic" "grind" nil))
+         (ok23 (mlg-assert-neg-probe root p-rdeg tdir "grind_ring_deg" ctrl-src "lean_infra" "ring polynomial degree 1025 exceeds threshold" "grind" nil))
+         (ok24 (mlg-assert-neg-probe root p-synf tdir "synth_named_inf" ctrl-src "lean_infra" "indeterminate under synthInstance.maxSize" "failed to synthesize" nil))
+         (ok25 (mlg-assert-neg-probe root p-syna tdir "synth_anon_inf" ctrl-src "lean_infra" "unrecognized Lean error headline" "failed to synthesize" nil))
+         (ok26 (mlg-assert-neg-probe root p-simpm tdir "simp_max_steps" ctrl-src "lean_infra" "maximum number of steps exceeded" "simp" nil))
+         (ok27 (mlg-assert-neg-probe root p-grq tdir "grind_quiet" ctrl-src "lean_infra" "diagnostic-free grind failure" "grind" nil))
+         (ok28 (mlg-assert-neg-probe root p-smpnp tdir "simp_no_prog" ctrl-src "lean_infra" "indeterminate under synthInstance.maxSize" "simp" nil)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15 ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24 ok25 ok26 ok27 ok28)))
+
+;; Verify positive semantic `lean_kernel:` classification across real Lean 4.36.0 `--json` shapes:
+;; `Function expected at ... \n\nNote: ... .zero`, `omega` with `let h : ∀ (m : Nat), m = m := ⋯;`,
+;; `grind` with quoted `"timer expired"`, `grind` with `[issue] failed to create E-match local theorem for`,
+;; `(kernel) function expected`, `(kernel) application type mismatch`, `Missing cases:`,
+;; `linter.unusedVariables`, `#print axioms` + error, `panicCounter`, `type of theorem`, `has already been declared`,
+;; `Not a definitional equality`, AND live Lean 4.36.0 `Application type mismatch` and `Function expected at ... .zero`.
+(def- mlg-test-lean-json-positive ((root str) (lpfx str) (tdir str) (ctrl-src str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p-fndot (mlg-make-fake-lean-pfx lpfx tdir "fn_dot_ok"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "Function expected at\\n  1\\nbut this term has type\\n  Nat\\n\\nNote: Expected a function because this term is being applied to the argument\\n  .zero") "; exit 1")))
+         (p-omlet (mlg-make-fake-lean-pfx lpfx tdir "om_let_ok"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "omega could not prove the goal:\\na possible counterexample may satisfy the constraints\\n  a \\u2265 0\\nwhere\\n a := \\u2191(let h : \\u2200 (m : Nat), m = m := \\u22ef;\\n  f n)") "; exit 1")))
+         (p-grtim (mlg-make-fake-lean-pfx lpfx tdir "gr_timer_ok"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "`grind` failed\\ncase grind\\ns : String\\n\\u22a2 s = \\\"timer expired\\\"\\n[grind] Goal diagnostics\\n  [facts] Asserted facts") "; exit 1")))
+         (p-kfn (mlg-make-fake-lean-pfx lpfx tdir "k_fn_ok"
+                  (cat (mlg-json-line-sh "error" "[anonymous]" "(kernel) function expected\\n  Nat.zero Nat.zero") "; exit 1")))
+         (p-kapp (mlg-make-fake-lean-pfx lpfx tdir "k_app_ok"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "(kernel) application type mismatch\\n  Nat.succ true\\nargument has type\\n  Bool\\nbut function has type\\n  Nat \\u2192 Nat") "; exit 1")))
+         (p-mc (mlg-make-fake-lean-pfx lpfx tdir "mc_ok"
+                 (cat (mlg-json-line-sh "error" "[anonymous]" "Missing cases:\\n(List.cons _ _)") "; exit 1")))
+         (p-em1 (mlg-make-fake-lean-pfx lpfx tdir "gr_ematch_ok"
+                  (cat (mlg-json-line-sh "error" "[anonymous]" "`grind` failed\\ncase grind\\n[grind] Goal diagnostics\\n  [facts] Asserted facts\\n[grind] Issues\\n  [issue] failed to create E-match local theorem for\\n        \\u2200 (x y : Nat), x = y") "; exit 1")))
+         (p-lnt (mlg-make-fake-lean-pfx lpfx tdir "lnt_ok"
+                  (cat (mlg-json-line-sh "error" "linter.unusedVariables" "Variable name `y` is not explicitly referenced.") "; exit 1")))
+         (p-axerr (mlg-make-fake-lean-pfx lpfx tdir "ax_err_ok"
+                    (cat (mlg-json-line-sh "information" "[anonymous]" "'AlienExtracted.inc_spec' depends on axioms: [propext, Quot.sound]") "; "
+                         (mlg-json-line-sh "error" "Tactic.unsolvedGoals" "unsolved goals\\n\\u22a2 False") "; exit 1")))
+         (p-panid (mlg-make-fake-lean-pfx lpfx tdir "panic_id_ok"
+                    (cat (mlg-json-line-sh "error" "lean.unknownIdentifier._namedError" "Unknown identifier `panicCounter`") "; exit 1")))
+         (p-notpr (mlg-make-fake-lean-pfx lpfx tdir "notprop_ok"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "type of theorem `t` is not a proposition\\n  Nat") "; exit 1")))
+         (p-dupd (mlg-make-fake-lean-pfx lpfx tdir "dupdef_ok"
+                   (cat (mlg-json-line-sh "error" "[anonymous]" "`a` has already been declared") "; exit 1")))
+         (p-defeq (mlg-make-fake-lean-pfx lpfx tdir "defeq_ok"
+                    (cat (mlg-json-line-sh "error" "[anonymous]" "Not a definitional equality: the left-hand side\\n  foo\\nis not definitionally equal to the right-hand side\\n  1") "; exit 1")))
+         ;; Live Lean 4.36.0 `Application type mismatch` and `Function expected at ... .zero` via controlled `--lean-bin` wrappers!
+         (w-app (cat tdir "/w_app_mismatch.sh"))
+         (_wa (write-file w-app
+                (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                     "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                     "printf '\\nnamespace AlienExtracted\\ndef appWitness : Nat := Nat.succ True\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwa (sys-exec (list "/usr/bin/chmod" "0755" w-app) ""))
+         (w-fnd (cat tdir "/w_fn_dot.sh"))
+         (_wf (write-file w-fnd
+                (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                     "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                     "printf '\\nnamespace AlienExtracted\\ndef fnDotWitness : Nat := (1 : Nat) .zero\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwf (sys-exec (list "/usr/bin/chmod" "0755" w-fnd) ""))
+         (s1 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-fndot tdir "h1_fn_dot_ok" ctrl-src "lean_kernel" "Function expected at" nil))
+         (s2 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-omlet tdir "h1_om_let_ok" ctrl-src "lean_kernel" "omega could not prove" nil))
+         (s3 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-grtim tdir "h1_gr_timer_ok" ctrl-src "lean_kernel" "grind" nil))
+         (s4 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-kfn tdir "h1_k_fn_ok" ctrl-src "lean_kernel" "(kernel) function expected" nil))
+         (s5 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-kapp tdir "h1_k_app_ok" ctrl-src "lean_kernel" "(kernel) application type mismatch" nil))
+         (s6 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-mc tdir "h1_mc_ok" ctrl-src "lean_kernel" "Missing cases:" nil))
+         (s7 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-em1 tdir "h1_gr_ematch_ok" ctrl-src "lean_kernel" "grind" nil))
+         (s8 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-lnt tdir "h1_lnt_ok" ctrl-src "lean_kernel" "Variable name" nil))
+         (s9 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-axerr tdir "h1_ax_err_ok" ctrl-src "lean_kernel" "unsolved goals" nil))
+         (s10 (if (fx= (car cwa) 0)
+                (mlg-must-kill (vec 0 0 0 0 0 0 0) root lpfx tdir "h1_real_app_tm" ctrl-src
+                  "lean_kernel" "Application type mismatch" (list "--lean-bin" w-app))
+                (vec 0 0 0 0 0 0 1)))
+         (s11 (if (fx= (car cwf) 0)
+                (mlg-must-kill (vec 0 0 0 0 0 0 0) root lpfx tdir "h1_real_fn_dot" ctrl-src
+                  "lean_kernel" "Function expected at" (list "--lean-bin" w-fnd))
+                (vec 0 0 0 0 0 0 1)))
+         (s12 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-panid tdir "h1_panic_id_ok" ctrl-src "lean_kernel" "panicCounter" nil))
+         (s13 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-notpr tdir "h1_notprop_ok" ctrl-src "lean_kernel" "type of theorem" nil))
+         (s14 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-dupd tdir "h1_dupdef_ok" ctrl-src "lean_kernel" "has already been declared" nil))
+         (s15 (mlg-must-kill (vec 0 0 0 0 0 0 0) root p-defeq tdir "h1_defeq_ok" ctrl-src "lean_kernel" "Not a definitional equality" nil)))
+    (and (fx= (at s1 2) 1) (fx= (at s1 6) 0) (fx= (at s2 2) 1) (fx= (at s2 6) 0)
+         (fx= (at s3 2) 1) (fx= (at s3 6) 0) (fx= (at s4 2) 1) (fx= (at s4 6) 0)
+         (fx= (at s5 2) 1) (fx= (at s5 6) 0) (fx= (at s6 2) 1) (fx= (at s6 6) 0)
+         (fx= (at s7 2) 1) (fx= (at s7 6) 0) (fx= (at s8 2) 1) (fx= (at s8 6) 0)
+         (fx= (at s9 2) 1) (fx= (at s9 6) 0) (fx= (at s10 2) 1) (fx= (at s10 6) 0)
+         (fx= (at s11 2) 1) (fx= (at s11 6) 0) (fx= (at s12 2) 1) (fx= (at s12 6) 0)
+         (fx= (at s13 2) 1) (fx= (at s13 6) 0) (fx= (at s14 2) 1) (fx= (at s14 6) 0)
+         (fx= (at s15 2) 1) (fx= (at s15 6) 0))))
+
+;; Live Lean 4.36.0 end-to-end bounded-search fail/pass probes through the real CLI:
+;; (1) `grind` `ringMaxDegree` cutoff fails closed as `lean_infra:` at default limit while raising only
+;;     `ringMaxDegree := 2048` on the identical goal passes `[VERIFIED]` and publishes both sidecars;
+;; (2) 130-step typeclass chain hitting default `synthInstance.maxSize` fails closed as `lean_infra:`
+;;     with zero sidecars published.
+(def- mlg-test-lean-live-limits ((root str) (lpfx str) (tdir str) (ctrl-src str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((w-rfail (cat tdir "/w_ringdeg_fail.sh"))
+         (_wrf (write-file w-rfail
+                 (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                      "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                      "printf '\\nnamespace AlienExtracted\\ndef rd4 (x y : Int) (h : x ^ 1025 + y = 0) : Nat :=\\n  have _ : x ^ 1026 + x * y = 0 := by grind\\n  0\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwrf (sys-exec (list "/usr/bin/chmod" "0755" w-rfail) ""))
+         (w-rpass (cat tdir "/w_ringdeg_pass.sh"))
+         (_wrp (write-file w-rpass
+                 (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                      "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                      "printf '\\nnamespace AlienExtracted\\ndef rd4 (x y : Int) (h : x ^ 1025 + y = 0) : Nat :=\\n  have _ : x ^ 1026 + x * y = 0 := by grind (ringMaxDegree := 2048)\\n  0\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwrp (sys-exec (list "/usr/bin/chmod" "0755" w-rpass) ""))
+         (w-msf (cat tdir "/w_maxsize_fail.sh"))
+         (_wmf (write-file w-msf
+                 (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                      "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                      "printf '\\nnamespace AlienExtracted\\nclass Step (n : Nat) where val : Nat\\ninstance : Step 0 where val := 0\\ninstance [Step n] : Step (n + 1) where val := 0\\ndef ms : Nat := (inferInstance : Step 130).val\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwmf (sys-exec (list "/usr/bin/chmod" "0755" w-msf) ""))
+         (w-rqf (cat tdir "/w_ringdeg_qfail.sh"))
+         (_wrqf (write-file w-rqf
+                  (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                       "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                       "printf '\\nnamespace AlienExtracted\\ndef rd4q (x y : Int) (h : x ^ 1025 + y = 0) : Nat :=\\n  have _ : x ^ 1026 + x * y = 0 := by grind (verbose := false)\\n  0\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwrqf (sys-exec (list "/usr/bin/chmod" "0755" w-rqf) ""))
+         (w-rqp (cat tdir "/w_ringdeg_qpass.sh"))
+         (_wrqp (write-file w-rqp
+                  (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                       "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                       "printf '\\nnamespace AlienExtracted\\ndef rd4q (x y : Int) (h : x ^ 1025 + y = 0) : Nat :=\\n  have _ : x ^ 1026 + x * y = 0 := by grind (verbose := false) (ringMaxDegree := 2048)\\n  0\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwrqp (sys-exec (list "/usr/bin/chmod" "0755" w-rqp) ""))
+         (w-sms (cat tdir "/w_simp_ms.sh"))
+         (_wsms (write-file w-sms
+                  (cat "#!/bin/sh\n\"" root "/build/alien-lean\" \"$@\" || exit $?\n"
+                       "out=\"\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--out\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n"
+                       "printf '\\nnamespace AlienExtracted\\nclass Step (n : Nat) where val : Nat\\ninstance : Step 0 where val := 0\\ninstance [Step n] : Step (n + 1) where val := 0\\ndef sm (n : Nat) : Nat :=\\n  have step_zero_add : ∀ [Step 130] (k : Nat), 0 + k = k := @fun _ k => Nat.zero_add k\\n  have _ : 0 + n = n := by simp only [step_zero_add]\\n  0\\nend AlienExtracted\\n' >> \"$out\"\n")))
+         (cwsms (sys-exec (list "/usr/bin/chmod" "0755" w-sms) ""))
+         (ok-rf (and (fx= (car cwrf) 0)
+                     (mlg-assert-neg-probe root lpfx tdir "live_ringdeg_fail" ctrl-src
+                       "lean_infra" "ring polynomial degree 1025 exceeds threshold" "grind"
+                       (list "--lean-bin" w-rfail))))
+         (f-rp (cat tdir "/live_ringdeg_pass.aln"))
+         (_frp (write-file f-rp ctrl-src))
+         (st-rp (cat tdir "/live_ringdeg_pass_st"))
+         (r-rp (if (fx= (car cwrp) 0)
+                 (mlg-run-cli root lpfx (list "--verify" "--file" f-rp "--lean-bin" w-rpass "--verdict-out" st-rp))
+                 (list 1 "")))
+         (ok-rp (and (fx= (car r-rp) 0)
+                     (mlg-contains (nth 1 r-rp) "[VERIFIED]")
+                     (not (mlg-absent-p (cat st-rp ".verdict.axioms")))
+                     (not (mlg-absent-p (cat st-rp ".verdict.tcb")))))
+         (ok-ms (and (fx= (car cwmf) 0)
+                     (mlg-assert-neg-probe root lpfx tdir "live_maxsize_fail" ctrl-src
+                       "lean_infra" "indeterminate under synthInstance.maxSize" "failed to synthesize"
+                       (list "--lean-bin" w-msf))))
+         (ok-rqf (and (fx= (car cwrqf) 0)
+                      (mlg-assert-neg-probe root lpfx tdir "live_grind_quiet_fail" ctrl-src
+                        "lean_infra" "diagnostic-free grind failure" "grind"
+                        (list "--lean-bin" w-rqf))))
+         (st-rqp (cat tdir "/live_grind_quiet_pass_st"))
+         (r-rqp (if (fx= (car cwrqp) 0)
+                  (mlg-run-cli root lpfx (list "--verify" "--file" f-rp "--lean-bin" w-rqp "--verdict-out" st-rqp))
+                  (list 1 "")))
+         (ok-rqp (and (fx= (car r-rqp) 0)
+                      (mlg-contains (nth 1 r-rqp) "[VERIFIED]")
+                      (not (mlg-absent-p (cat st-rqp ".verdict.axioms")))
+                      (not (mlg-absent-p (cat st-rqp ".verdict.tcb")))))
+         (ok-sms (and (fx= (car cwsms) 0)
+                      (mlg-assert-neg-probe root lpfx tdir "live_simp_ms_fail" ctrl-src
+                        "lean_infra" "indeterminate under synthInstance.maxSize" "simp"
+                        (list "--lean-bin" w-sms)))))
+    (and ok-rf ok-rp ok-ms ok-rqf ok-rqp ok-sms)))
+
+;; Verify exact failure attribution + `mlg-must-kill` refusal across all 30 Lean `--json` framing/schema/infra
+;; negative probes, rc=0 non-JSON / error-JSON / whitespace-stderr guards, real missing-Init `lean --json`,
+;; wrong outer stage spoof, PLUS all 12 positive `lean_kernel:` checks (including live Lean 4.36.0 T15 precond,
+;; `Application type mismatch`, and `Function expected at ... .zero`).
+(def- mlg-test-mixed-infra-reject ((st (vec i64)) (root str) (lpfx str) (tdir str)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((ctrl-src "(def inc ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 1))\n(def main () -> i64 (inc 5))\n")
+         ;; Real Lean 4.36.0 executable + shared libs WITHOUT Init.olean -> check copy setup exit code == 0!
+         (p-noinit (cat tdir "/real_lean_no_init"))
+         (mkni (sys-exec (list "/bin/sh" "-c"
+                           "mkdir -p \"$1/bin\" \"$1/lib/lean\" && cp --reflink=auto \"$2/bin/lean\" \"$1/bin/lean\" && cp --reflink=auto \"$2/lib/lean/\"*.so \"$1/lib/lean/\""
+                           "_" p-noinit lpfx) ""))
+         (ni-setup-ok (fx= (car mkni) 0))
+         ;; Controlled extractor failing BEFORE Lean with spoofed `lean_kernel:` inside extractor output!
+         (w-spoof (cat tdir "/w_spoof_ext.sh"))
+         (_wsp (write-file w-spoof "#!/bin/sh\nprintf 'lean_kernel: Lean 4 failed (rc=1): error: unsolved goals\\n' >&2\nexit 1\n"))
+         (csp (sys-exec (list "/usr/bin/chmod" "0755" w-spoof) ""))
+         ;; rc=0 guards: whitespace stderr, plain-text non-JSON stdout, and error-severity JSON on rc=0!
+         (p-ws0 (mlg-make-fake-lean-pfx lpfx tdir "ws_err0"
+                  (cat "printf ' \\n' >&2; exec \"" lpfx "/bin/lean\" \"$@\"")))
+         (p-nj0 (mlg-make-fake-lean-pfx lpfx tdir "nonjson_rc0"
+                  "printf \"'AlienExtracted.inc_spec' does not depend on any axioms\\n\"; exit 0"))
+         (p-ej0 (mlg-make-fake-lean-pfx lpfx tdir "errjson_rc0"
+                  (cat (mlg-json-line-sh "error" "Tactic.unsolvedGoals" "unsolved goals") "; exit 0")))
+         (p-cr0 (mlg-make-fake-lean-pfx lpfx tdir "bare_cr_rc0"
+                  (cat (mlg-json-line-sh "information" "[anonymous]" "'AlienExtracted.inc_spec' does not depend on any axioms")
+                       " | tr -d '\\n'; printf '\\r'; "
+                       (mlg-json-line-sh "information" "[anonymous]" "'AlienExtracted.inc_spec' does not depend on any axioms")
+                       "; exit 0")))
+         (f-rc0 (cat tdir "/h1_rc0.aln"))
+         (_w0 (write-file f-rc0 ctrl-src))
+         (st-ws0 (cat tdir "/h1_ws0_st"))
+         (r-ws0 (mlg-run-cli root p-ws0 (list "--verify" "--file" f-rc0 "--verdict-out" st-ws0)))
+         (sb-ws0 (mlg-diag-stage-and-body (mlg-primary-diag-line (nth 1 r-ws0))))
+         (ws0-ok (and (mlg-clean-reject-rc-p (car r-ws0))
+                      (equal (car sb-ws0) "lean_infra")
+                      (mlg-contains (cdr sb-ws0) "exited 0 with non-empty stderr")
+                      (mlg-absent-p (cat st-ws0 ".verdict.axioms"))
+                      (mlg-absent-p (cat st-ws0 ".verdict.tcb"))))
+         (st-nj0 (cat tdir "/h1_nj0_st"))
+         (r-nj0 (mlg-run-cli root p-nj0 (list "--verify" "--file" f-rc0 "--verdict-out" st-nj0)))
+         (sb-nj0 (mlg-diag-stage-and-body (mlg-primary-diag-line (nth 1 r-nj0))))
+         (nj0-ok (and (mlg-clean-reject-rc-p (car r-nj0))
+                      (equal (car sb-nj0) "lean_infra")
+                      (mlg-contains (cdr sb-nj0) "invalid JSON stdout")
+                      (mlg-absent-p (cat st-nj0 ".verdict.axioms"))
+                      (mlg-absent-p (cat st-nj0 ".verdict.tcb"))))
+         (st-ej0 (cat tdir "/h1_ej0_st"))
+         (r-ej0 (mlg-run-cli root p-ej0 (list "--verify" "--file" f-rc0 "--verdict-out" st-ej0)))
+         (sb-ej0 (mlg-diag-stage-and-body (mlg-primary-diag-line (nth 1 r-ej0))))
+         (ej0-ok (and (mlg-clean-reject-rc-p (car r-ej0))
+                      (equal (car sb-ej0) "lean_infra")
+                      (mlg-contains (cdr sb-ej0) "unexpected severity on rc=0")
+                      (mlg-absent-p (cat st-ej0 ".verdict.axioms"))
+                      (mlg-absent-p (cat st-ej0 ".verdict.tcb"))))
+         (st-cr0 (cat tdir "/h1_cr0_st"))
+         (r-cr0 (mlg-run-cli root p-cr0 (list "--verify" "--file" f-rc0 "--verdict-out" st-cr0)))
+         (sb-cr0 (mlg-diag-stage-and-body (mlg-primary-diag-line (nth 1 r-cr0))))
+         (cr0-ok (and (mlg-clean-reject-rc-p (car r-cr0))
+                      (equal (car sb-cr0) "lean_infra")
+                      (mlg-contains (cdr sb-cr0) "trailing bytes after Lean SerialMessage JSON")
+                      (mlg-absent-p (cat st-cr0 ".verdict.axioms"))
+                      (mlg-absent-p (cat st-cr0 ".verdict.tcb"))))
+         (ok-ni (and ni-setup-ok
+                     (mlg-assert-neg-probe root p-noinit tdir "real_noinit" ctrl-src
+                       "lean_infra" "unknown module prefix 'Init'" "Init" nil)))
+         (ok-ws (and (fx= (car csp) 0)
+                     (mlg-assert-neg-probe root lpfx tdir "wrong_stage" ctrl-src
+                       "extractor" "lean_kernel:" "unsolved goals" (list "--lean-bin" w-spoof))))
+         ;; Real Lean 4.36.0 T15 caller violating an impl precondition MUST classify as semantic `lean_kernel:`!
+         (t15-pre-src (cat "(trait (Convert a b) (conv-to ((x a)) -> b (ensures (= result 1))))\n"
+                           "(impl (Convert bool i64) (def conv-to ((x bool)) -> i64 (requires (not x)) (if x 0 1)))\n"
+                           "(def main () -> i64 (conv-to t))\n"))
+         (st-t15 (mlg-must-kill (vec 0 0 0 0 0 0 0) root lpfx tdir "h1_t15_precond" t15-pre-src
+                   "lean_kernel" "could not synthesize default value for parameter" nil))
+         (t15-ok (and (fx= (at st-t15 2) 1) (fx= (at st-t15 6) 0)))
+         (fr-ok (mlg-test-lean-json-framing root lpfx tdir ctrl-src))
+         (sc-ok (mlg-test-lean-json-schema root lpfx tdir ctrl-src))
+         (pos-ok (mlg-test-lean-json-positive root lpfx tdir ctrl-src))
+         (lim-ok (mlg-test-lean-live-limits root lpfx tdir ctrl-src))
+         (ok (and ws0-ok nj0-ok ej0-ok cr0-ok ok-ni ok-ws t15-ok fr-ok sc-ok pos-ok lim-ok)))
+    (mlg-rec-kill st "harness_mixed_infra_rejected_by_must_kill" ok
+      "verifies Lean --json SerialMessage NDJSON framing/schema/UTF-8/infra/bounded-search rejections (52 probes incl. bare CR on rc=0/1, synthInstance.maxSize & heartbeat cutoffs, live ringMaxDegree verbose & quiet fail/pass pairs, live simp maxSize cutoff, grind [issue]/[limits], simp maxSteps, linter ENOSPC, real no-Init & rc=0 guards) + 16 semantic lean_kernel positives incl. grind [issue] E-match, panicCounter, type of theorem, already declared, Not a definitional equality, and live Lean 4.36.0 T15/AppTypeMismatch/Function expected .zero")))
+
+;; Remove theorem named `drop-nm` from canonical JSON theorem list `ts`.
+(def- mlg-drop-thm ((ts any) (drop-nm str) (acc any)) -> any
+  (if (null ts) (reverse acc)
+    (mlg-drop-thm (cdr ts) drop-nm
+      (if (equal (tv/tv-obj-get (car ts) "name") drop-nm) acc (cons (car ts) acc)))))
+
+;; Compute list length tail-recursively.
+(def- mlg-list-len ((xs any) (acc i64)) -> i64
+  (if (pairp xs) (mlg-list-len (cdr xs) (fx+ acc 1)) acc))
+
+;; Replace key `k` with value `v` in a decoded canonical JSON object `('obj . kvs)`.
+(def- mlg-obj-put ((obj any) (k str) (v any)) -> any
+  (cons 'obj (mlg-kvs-put (cdr obj) k v nil)))
+
+;; Tail-recursive key replacement over canonical JSON object alist.
+(def- mlg-kvs-put ((kvs any) (k str) (v any) (acc any)) -> any
+  (if (null kvs) (reverse acc)
+    (let ((p (car kvs)))
+      (mlg-kvs-put (cdr kvs) k v (cons (if (equal (car p) k) (cons k v) p) acc)))))
+
+;; Main entrypoint for `mutate_lean_gate.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv)))
+         (no-lean (mlg-has-flag args "--no-lean"))
+         (req-lean (mlg-has-flag args "--require-lean"))
+         (lpfx (if no-lean nil (mlg-find-lean-prefix))))
+    (cond
+      (no-lean
+       (progn (print "  [SKIP] mutate_lean_gate: --no-lean requested") 0))
+      ((null lpfx)
+       (if req-lean
+         (progn (print-err "  [FAIL] mutate_lean_gate: lean not found (--require-lean)") 1)
+         (progn (print "  [SKIP] mutate_lean_gate: lean not found") 0)))
+      (t
+       (let* ((root (sys-getcwd))
+              (ex-mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_mlg.XXXXXXXX") ""))
+              (tdir (if (fx= (car ex-mk) 0) (mlg-trim (nth 1 ex-mk)) "")))
+         (if (fx= (len tdir) 0)
+           (progn (print-err "[FAIL] mutate_lean_gate: cannot create temp dir") 1)
+           (let* ((st (vec 0 0 0 0 0 0 0))
+                  ;; Source-level Lean kernel mutants (require exact semantic Lean proof refutation, never infra/thread failure)
+                  (st (mlg-must-kill st root lpfx tdir "mk_lean_body"
+                        "(def f ((x i64)) -> i64 (ensures (= result (+ x 1))) (+ x 2))\n(def main () -> i64 (f 5))\n"
+                        "lean_kernel" "error: unsolved goals" nil))
+                  (st (mlg-must-kill st root lpfx tdir "mk_lean_strong_ens"
+                        "(def f ((x i64)) -> i64 (requires (>= x 0)) (ensures (> result 10)) (+ x 1))\n(def main () -> i64 (f 5))\n"
+                        "lean_kernel" "error: unsolved goals" nil))
+                  (st (mlg-must-kill st root lpfx tdir "mk_lean_law_bad"
+                        "(law bad-add (x) (+ x 1) (+ x 2))\n(def main () -> i64 0)\n"
+                        "lean_kernel" "error: unsolved goals" nil))
+                  (st (mlg-must-kill st root lpfx tdir "mk_lean_collision"
+                        "(def law-example ((x i64)) -> i64 (ensures (= result x)) x)\n(law example-spec (x) (+ x 0) x)\n(def main () -> i64 (law-example 1))\n"
+                        "extractor" "collision" nil))
+                  ;; Positive twins
+                  (st (mlg-must-accept st root lpfx tdir "pt_lean_weak_ens"
+                        "(def f ((x i64)) -> i64 (requires (>= x 0)) (ensures (>= result 0)) (+ x 1))\n(def main () -> i64 (f 5))\n" nil))
+                  (st (mlg-must-accept st root lpfx tdir "pt_lean_minimal"
+                        "(def main () -> i64 0)\n" nil))
+                  ;; Proof escapes, indented/comment/string scanner escapes, obligation mutants, opt_cert mutants, run_verify, coordinated tamper
+                  (st (mlg-test-escapes st root lpfx tdir))
+                  (st (mlg-test-run-verify-and-coord st root lpfx tdir))
+                  (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+             (print (cat "MUTATE_LEAN_GATE: must_kill=" (str (at st 2)) "/" (str (at st 0))
+                         " (exec=" (str (at st 1)) ") positive_twins=" (str (at st 5)) "/" (str (at st 3))
+                         " (exec=" (str (at st 4)) ") fail=" (str (at st 6))))
+             (if (and (fx= (at st 6) 0) (fx> (at st 0) 0) (fx= (at st 1) (at st 0)) (fx= (at st 2) (at st 0))
+                      (fx> (at st 3) 0) (fx= (at st 4) (at st 3)) (fx= (at st 5) (at st 3)))
+               0 1))))))))

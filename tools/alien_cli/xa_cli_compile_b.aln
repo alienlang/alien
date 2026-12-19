@@ -243,61 +243,171 @@
     (if (null (car dep-att))
       (xac-err-opts eff-opts0 "compile" (cdr dep-att) 1 t0)
       (let* ((eff-opts (cdr dep-att))
-             (mc-res (xac-mc-resolve-dir-checked eff-opts)))
-    (if (eq (car mc-res) 'err)
-      (xac-err-opts eff-opts "compile" (cdr mc-res) 1 t0)
-      (let* ((mc-dir (if (eq (car mc-res) 'ok) (cdr mc-res) nil))
-             (fps (if (stringp mc-dir) (xac-mc-dual-fps mc-dir compiler) nil))
-             (comp-rec (if fps (at fps 0) nil))
-             (comp-fp (if comp-rec (at comp-rec 2) nil))
-             (self-fp (if fps (at fps 1) nil))
-             (pre-mc (if (and (stringp mc-dir) (stringp self-fp))
-                       (cons 'ok (cons mc-dir self-fp))
-                       (cons 'off nil)))
-             (art-elig (and (stringp self-fp) (stringp comp-fp) (xac-mc-art-eligible-p eff-opts)))
-             (bres (xac-prepare-bundle-src-opt eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not art-elig) t)))
-        (cond
-          ((eq (car bres) 'err)
-           (xac-err-opts eff-opts "compile" (cdr bres) 1 t0))
-          ((or (eq (car bres) 'raw) (eq (car bres) 'direct-src))
-           (let* ((is-dir (eq (car bres) 'direct-src))
-                  (raw-src (if is-dir (cdr (cdr bres)) (at (cdr bres) 2)))
-                  (art-key (xac-mc-art-key eff-opts mc-dir self-fp comp-fp self-dir raw-src))
-                  (art-path (if (stringp art-key) (xac-path-join mc-dir (cat "art_" art-key ".mc3")) nil))
-                  (art-hit (if (stringp art-path) (xac-mc-art-read art-path art-key) nil)))
-             (if (stringp art-hit)
-               (xac-mc-publish-hit eff-opts art-hit nil t0)
-               (let* ((mv (if is-dir nil
-                            (let ((rv (cdr bres)))
-                              (xac-finish-bundle-macros eff-opts self-dir (cons nil compiler) comp-rec (at rv 0) (at rv 1)))))
-                      (eff-opts2 (if mv (xac-on-update-post-t1-origs eff-opts (at mv 4)) eff-opts))
-                      (work-src (if is-dir raw-src (at mv 3)))
-                      (st-res (if (or (not is-dir) (stringp art-key)) (xac-stage-source work-src) (cons t nil))))
-                 (if (not (car st-res))
-                   (xac-err-opts eff-opts2 "compile" (cdr st-res) 1 t0)
-                   (let* ((st-pair (cdr st-res))
-                          (bpair (if is-dir nil
-                                   (cons (vec st-pair (at mv 0) (at mv 1) (at mv 2)) (cdr st-pair))))
-                          (direct-stage (if is-dir st-pair nil))
-                          (eff-work-path (if st-pair (cdr st-pair) (car (cdr bres)))))
-                     (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp art-key art-path
-                       eff-work-path bpair direct-stage (if is-dir raw-src work-src))))))))
-          ((eq (car bres) 'direct-fast)
-           (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
-             (car (cdr bres)) nil nil (cdr (cdr bres))))
-          (t
-           (let* ((is-b (eq (car bres) 'bundled))
-                  (bpair (if is-b (cdr bres) nil))
-                  (eff-opts2 (if (and is-b (fx> (len (car bpair)) 4))
-                               (xac-on-update-post-t1-origs eff-opts (at (car bpair) 4))
-                               eff-opts))
-                  (work-path (if is-b (cdr bpair) (cdr bres))))
-             (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp nil nil
-               work-path bpair nil nil))))))))))
+             (mc-res (xac-mc-resolve-dir-checked-eb eff-opts)))
+        (if (eq (at mc-res 0) 'err)
+          (xac-err-opts eff-opts "compile" (at mc-res 1) 1 t0)
+          (let* ((mc-dir (if (eq (at mc-res 0) 'ok) (at mc-res 1) nil))
+                 (eb (at mc-res 2))
+                 (tp (xac-read-cache-trace-from-buf eb))
+                 (fps (if (stringp mc-dir) (xac-mc-dual-fps mc-dir compiler) nil))
+                 (comp-rec (if fps (at fps 0) nil))
+                 (comp-fp (if comp-rec (at comp-rec 2) nil))
+                 (self-fp (if fps (at fps 1) nil))
+                 (pre-mc (if (and (stringp mc-dir) (stringp self-fp))
+                           (cons 'ok (vec mc-dir self-fp tp))
+                           (cons 'off nil)))
+                 (art-elig (and (stringp self-fp) (stringp comp-fp) (xac-mc-art-eligible-p eff-opts)))
+                 (bres (xac-prepare-bundle-src-opt-eb eff-opts file-p lib-ok self-dir (cons nil compiler) pre-mc comp-rec (not art-elig) t eb)))
+            (cond
+              ((eq (car bres) 'err)
+               (xac-err-opts eff-opts "compile" (cdr bres) 1 t0))
+              ((or (eq (car bres) 'raw) (eq (car bres) 'direct-src))
+               (let* ((is-dir (eq (car bres) 'direct-src))
+                      (raw-src (if is-dir (cdr (cdr bres)) (at (cdr bres) 2)))
+                      (art-key (xac-mc-art-key eff-opts mc-dir self-fp comp-fp self-dir raw-src))
+                      (art-path (if (stringp art-key) (xac-path-join mc-dir (cat "art_" art-key ".mc3")) nil))
+                      (art-hit (if (stringp art-path) (xac-mc-art-read art-path art-key) nil)))
+                 (if (stringp art-hit)
+                   (progn (xac-cache-trace tp "mc3" "hit" art-key) (xac-mc-publish-hit eff-opts art-hit nil t0))
+                   (let* ((_trm (if (stringp art-key) (xac-cache-trace tp "mc3" "miss" art-key) nil))
+                          (mv (if is-dir nil
+                                (let ((rv (cdr bres)))
+                                  (xac-finish-bundle-macros-eb eff-opts self-dir (cons nil compiler) comp-rec (at rv 0) (at rv 1) eb))))
+                          (eff-opts2 (if mv (xac-on-update-post-t1-origs eff-opts (at mv 4)) eff-opts))
+                          (work-src (if is-dir raw-src (at mv 3)))
+                          (st-res (if (or (not is-dir) (stringp art-key)) (xac-stage-source work-src) (cons t nil))))
+                     (if (not (car st-res))
+                       (xac-err-opts eff-opts2 "compile" (cdr st-res) 1 t0)
+                       (let* ((st-pair (cdr st-res))
+                              (bpair (if is-dir nil
+                                       (cons (vec st-pair (at mv 0) (at mv 1) (at mv 2)) (cdr st-pair))))
+                              (direct-stage (if is-dir st-pair nil))
+                              (eff-work-path (if st-pair (cdr st-pair) (car (cdr bres)))))
+                         (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp art-key art-path
+                           eff-work-path bpair direct-stage (if is-dir raw-src work-src))))))))
+              ((eq (car bres) 'direct-fast)
+               (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
+                 (car (cdr bres)) nil nil (cdr (cdr bres))))
+              (t
+               (let* ((is-b (eq (car bres) 'bundled))
+                      (bpair (if is-b (cdr bres) nil))
+                      (eff-opts2 (if (and is-b (fx> (len (car bpair)) 4))
+                                   (xac-on-update-post-t1-origs eff-opts (at (car bpair) 4))
+                                   eff-opts))
+                      (work-path (if is-b (cdr bpair) (cdr bres))))
+                 (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp nil nil
+                   work-path bpair nil nil))))))))))
+
+;; Read current numeric UID from `/proc/self/status` without forking (returns digits string or "0").
+(def- xac-proc-uid-str () -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+      (let* ((s (at r 1))
+             (hit (string-find s "\nUid:\t" 0)))
+        (if (fx< hit 0)
+          "0"
+          (let* ((st (fx+ hit 6))
+                 (en (xac-scan-digits-end s st (len s))))
+            (if (fx> en st) (sub s st en) "0"))))
+      "0")))
+
+;; Scan consecutive ASCII decimal digits starting at `i` in `s`, returning the end offset.
+(def- xac-scan-digits-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (at s i) 48) (fx<= (at s i) 57))
+    (xac-scan-digits-end s (fx+ i 1) n)
+    i))
+
+;; Return the canonical absolute path for `cand` (resolving any symlinked existing ancestor and joining validated
+;; nonexistent tail segments), or nil if unsafe or control-character-contaminated.
+(def- xac-canon-abs-cache-root ((cand any)) -> any (!fs-ro !exec !try)
+  (if (not (and (stringp cand) (fx> (len cand) 0) (fx= (at cand 0) 47)
+                (not (xac-has-bad-path-ctrl-p cand))))
+    nil
+    (let ((rp (xac-realpath cand)))
+      (if (and (stringp rp) (fx> (len rp) 0) (fx= (at rp 0) 47) (not (xac-has-bad-path-ctrl-p rp)))
+        rp
+        (let* ((segs (xac-split-path-segs cand))
+               (cln (xac-mc-clean-segs segs nil)))
+          (if (not (and (car cln) (pairp (cdr cln))))
+            nil
+            (let* ((norm (cat "/" (string-join (cdr cln) "/")))
+                   (at-r (xac-safe-ancestor-and-tail norm nil 16)))
+              (if (null at-r)
+                nil
+                (let* ((anc (car at-r))
+                       (tail (cdr at-r))
+                       (joined (cond
+                                 ((null tail) anc)
+                                 ((equal anc "/") (cat "/" (string-join tail "/")))
+                                 (t (cat anc "/" (string-join tail "/"))))))
+                  (if (and (fx> (len joined) 0) (fx= (at joined 0) 47)
+                           (not (xac-has-bad-path-ctrl-p joined)))
+                    joined
+                    nil))))))))))
+
+;; Return the trailing path component after the last `'/'` in `p`.
+(def- xac-path-tail ((p str)) -> str
+  (let ((sl (xac-last-slash-loop p (fx- (len p) 1))))
+    (if (fx< sl 0) p (sub p (fx+ sl 1) (len p)))))
+
+;; Walk backwards from `i` in `s` returning the index of the last `'/'` byte, or -1.
+(def- xac-last-slash-loop ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (xac-last-slash-loop s (fx- i 1)))))
+
+;; Walk up at most `rem` parent directories until `xac-realpath` succeeds on an existing ancestor,
+;; returning `(cons canonical-ancestor tail-segments-in-order)` or nil.
+(def- xac-safe-ancestor-and-tail ((p str) (tail xac-StrList) (rem i64)) -> any (!fs-ro !exec !try)
+  (let ((rp (xac-realpath p)))
+    (cond
+      ((and (stringp rp) (fx> (len rp) 0) (fx= (at rp 0) 47) (not (xac-has-bad-path-ctrl-p rp)))
+       (cons rp tail))
+      ((or (fx<= rem 0) (equal p "/")) nil)
+      (t
+       (let ((par (xac-dirname p))
+             (bn (xac-path-tail p)))
+         (if (or (equal par p) (fx= (len bn) 0))
+           nil
+           (xac-safe-ancestor-and-tail par (cons bn tail) (fx- rem 1))))))))
+
+;; Ensure a private UID-scoped `0700` non-symlink fallback parent directory under `/tmp`, failing closed (nil) if unsafe.
+;; Tries `/tmp/alien_xao_u<uid>` then reusable `/tmp/alien_xao_u<uid>_lf` before falling back to `mktemp -d`.
+(def- xac-private-tmp-xao-root () -> any (!fs !fs-ro !exec !try)
+  (let* ((uid (xac-proc-uid-str))
+         (base1 (cat "/tmp/alien_xao_u" uid))
+         (base2 (cat "/tmp/alien_xao_u" uid "_lf"))
+         (sh (cat (xac-sh-trust-fns)
+                  "; umask 077; for cand in \"$1\" \"$2\"; do"
+                  " if [ ! -e \"$cand\" ] && [ ! -L \"$cand\" ]; then mkdir -m 700 -- \"$cand\" 2>/dev/null || true; fi;"
+                  " if [ ! -L \"$cand\" ] && [ -d \"$cand\" ] && [ -O \"$cand\" ] && chk \"$cand\"; then chmod 0700 -- \"$cand\" && printf '%s' \"$cand\"; exit 0; fi;"
+                  " done"
+                  "; d=$(mktemp -d /tmp/alien_xao_lf.XXXXXXXX 2>/dev/null) || exit 1"
+                  "; [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ -O \"$d\" ] && chmod 0700 -- \"$d\" && chk \"$d\" && printf '%s' \"$d\""))
+         (ex (sys-exec (list "/bin/sh" "-c" sh "_" base1 base2) ""))
+         (out (if (fx= (car ex) 0) (nth 1 ex) "")))
+    (if (and (stringp out) (fx> (len out) 1) (fx= (at out 0) 47) (not (xac-has-bad-path-ctrl-p out)))
+      out
+      nil)))
+
+;; Choose a canonical LF/CR-free default `--auto-xao` cache directory using pre-read env buffer `eb`.
+(def- xac-default-auto-xao-dir-eb ((file-p str) (eb any)) -> any (!fs !fs-ro !exec !try)
+  (let* ((d0 (xac-dirname file-p))
+         (rd (or (xac-realpath d0) d0)))
+    (if (or (fx>= (string-find rd "\n" 0) 0) (fx>= (string-find rd "\r" 0) 0))
+      (let* ((xc (xac-canon-abs-cache-root (xac-env-in-buf eb "XDG_CACHE_HOME")))
+             (td (xac-canon-abs-cache-root (xac-env-in-buf eb "TMPDIR")))
+             (base (cond
+                     ((stringp xc) xc)
+                     ((stringp td) td)
+                     (t (xac-private-tmp-xao-root)))))
+        (if (stringp base)
+          (xac-path-join base (cat "alien_xao_lf_" (sub (xac-macro-digest rd) 0 16)))
+          nil))
+      (xac-path-join d0 ".alien_xao_cache"))))
 
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
   (let* ((want-xao (or (not (null (get opts "xao-cache"))) (not (null (get opts "auto-xao")))))
+         (xao-eb (if want-xao (xac-read-proc-env) nil))
          (acr-fp (and (get opts "acr")
                       (not want-xao)
                       (null (get opts "acr-coop"))
@@ -310,31 +420,51 @@
          (opts0 (if acr-fp
                   (put opts "acr-fastpath" t)
                   opts))
-         (eff-opts (if (and (get opts0 "auto-xao") (null (get opts0 "xao-cache")))
-                     (put opts0 "xao-cache" (xac-path-join (xac-dirname file-p) ".alien_xao_cache"))
+         (auto-dir (if (and (get opts0 "auto-xao") (null (get opts0 "xao-cache")))
+                     (xac-default-auto-xao-dir-eb file-p xao-eb)
+                     nil))
+         (auto-err (and (get opts0 "auto-xao") (null (get opts0 "xao-cache")) (null auto-dir)))
+         (eff-opts (if (stringp auto-dir)
+                     (put opts0 "xao-cache" auto-dir)
                      opts0))
          (xao-dir (get eff-opts "xao-cache"))
          (use-xao (and (not (null xao-dir)) (null (get eff-opts "opt")))))
-    (if use-xao
-      (let ((sec-err (xac-unsupported-xao-flags-err eff-opts (if (get eff-opts "auto-xao") "--auto-xao" "--xao-cache"))))
-        (if (not (null sec-err))
-          (xac-err-opts eff-opts "compile" sec-err 1 t0)
-          (let ((dres (xac-resolve-entry-deps-ex eff-opts file-p lib-ok)))
-            (cond
-              ((eq (car dres) 'err)
-               (xac-err-opts eff-opts "compile" (cdr dres) 1 t0))
-              ((eq (car dres) 'direct)
-               (let ((abs-f (or (xac-realpath file-p) file-p)))
-                 (xac-do-compile-with (put (put eff-opts "xao-files" (list abs-f)) "xao-nan-fallback" t) compiler self-dir t0)))
-              (t
-               (let ((xpaths (xac-xao-pair-paths-loop (cdr dres) nil)))
-                 (if (not (null xpaths))
-                   (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" xpaths) "xao-nan-fallback" t) compiler self-dir t0)
-                   (let ((bsrc (xac-concat-pair-contents-loop (cdr dres) nil)))
-                     (xac-let-ok-with (e (xac-err-opts eff-opts "compile" e 1 t0))
-                       ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
-                       (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0))))))))))
-      (xac-do-compile-bundled eff-opts file-p compiler self-dir t0 lib-ok))))
+    (cond
+      (auto-err
+       (xac-err-opts eff-opts "compile" "unable to create a private safe --auto-xao cache directory" 1 t0))
+      (use-xao
+       (let ((tp (xac-read-cache-trace-from-buf xao-eb))
+             (sec-err (xac-unsupported-xao-flags-err eff-opts (if (get eff-opts "auto-xao") "--auto-xao" "--xao-cache"))))
+         (if (not (null sec-err))
+           (xac-err-opts eff-opts "compile" sec-err 1 t0)
+           (let ((dres (xac-resolve-entry-deps-ex eff-opts file-p lib-ok)))
+             (cond
+               ((eq (car dres) 'err)
+                (xac-err-opts eff-opts "compile" (cdr dres) 1 t0))
+               ((eq (car dres) 'direct)
+                (let ((abs-f (or (xac-realpath file-p) file-p)))
+                  (if (or (fx>= (string-find abs-f "\n" 0) 0) (fx>= (string-find abs-f "\r" 0) 0))
+                    (xac-let-ok-with (e (xac-err-opts eff-opts "compile" e 1 t0))
+                      ((bsrc (xac-try-read-file file-p))
+                       (cached (xac-ensure-bundle-cached xao-dir bsrc)))
+                      (xac-cache-trace tp "auto_xao_bundle" "hit" cached)
+                      (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0))
+                    (progn
+                      (xac-cache-trace tp "auto_xao_direct" "hit" abs-f)
+                      (xac-do-compile-with (put (put eff-opts "xao-files" (list abs-f)) "xao-nan-fallback" t) compiler self-dir t0)))))
+               (t
+                (let ((xpaths (xac-xao-pair-paths-loop (cdr dres) nil)))
+                  (if (not (null xpaths))
+                    (progn
+                      (xac-cache-trace tp "auto_xao_direct" "hit" (car xpaths))
+                      (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" xpaths) "xao-nan-fallback" t) compiler self-dir t0))
+                    (let ((bsrc (xac-concat-pair-contents-loop (cdr dres) nil)))
+                      (xac-let-ok-with (e (xac-err-opts eff-opts "compile" e 1 t0))
+                        ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
+                        (xac-cache-trace tp "auto_xao_bundle" "hit" cached)
+                        (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0)))))))))))
+      (t
+       (xac-do-compile-bundled eff-opts file-p compiler self-dir t0 lib-ok)))))
 
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
@@ -934,7 +1064,12 @@
     (equal tok "implemented_by")
     (equal tok "extern")
     (equal tok "partial")
-    (equal tok "native_decide")))
+    (equal tok "native_decide")
+    (equal tok "ofReduceBool")
+    (equal tok "ofReduceNat")
+    (equal tok "reduceBool")
+    (equal tok "reduceNat")
+    (equal tok "trustCompiler")))
 
 ;; Scan Lean 4 output lines for any case-insensitive 'warning:' diagnostic.
 (def xac-has-lean-warning-loop ((text str) (i i64) (n i64)) -> bool

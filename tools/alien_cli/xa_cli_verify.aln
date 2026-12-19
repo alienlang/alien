@@ -1755,6 +1755,10 @@
   (xac-let-ok ((reported (xac-scan-axiom-lines full-k 0 (len full-k) (map))))
     (xac-check-all-thms-reported mod-name thm-names reported)))
 
+;; Return `("-j1")` when `ALIEN_VERIFY_LEAN_JOBS=1` is set so bare `alien --verify` honors the thread cap too.
+(def- xac-lean-j-args () -> (list str) (!fs-ro !exec !try)
+  (if (equal (xac-getenv "ALIEN_VERIFY_LEAN_JOBS") "1") (list "-j1") nil))
+
 ;; Kernel-check alien_opt_rules.lean and the emitted AlienOptCert Lean certificate with zero sorry/warnings/forbidden axioms.
 (def xac-verify-opt-cert ((lean-exe str) (opt-dir str) (self-dir str) (expected-rw i64)) -> (xac-Result any) (!fs-ro !exec !try)
   (let ((cert-path (xac-path-join opt-dir "opt_cert.lean")))
@@ -1795,7 +1799,7 @@
                    (t
                     (let* ((rules-dir (xac-dirname rules-path))
                            (olean-path (xac-path-join opt-dir "alien_opt_rules.olean"))
-                           (ex-r (sys-exec (list lean-exe "-R" rules-dir "-o" olean-path rules-path) ""))
+                           (ex-r (sys-exec (cons lean-exe (append (xac-lean-j-args) (list "-R" rules-dir "-o" olean-path rules-path))) ""))
                            (rc-r (nth 0 ex-r))
                            (out-r (nth 1 ex-r))
                            (err-r (nth 2 ex-r))
@@ -1813,7 +1817,8 @@
                         (t
                          (xac-let-ok-with (e (cons nil (cat "alien_opt_rules.lean axiom check failed: " e)))
                            ((_rules (xac-verify-axioms-output full-r rules-mod rules-thms)))
-                           (let* ((ex-c (sys-exec (list "/usr/bin/env" (cat "LEAN_PATH=" opt-dir) lean-exe cert-path) ""))
+                           (let* ((ex-c (sys-exec (append (list "/usr/bin/env" (cat "LEAN_PATH=" opt-dir) lean-exe)
+                                                          (append (xac-lean-j-args) (list cert-path))) ""))
                                   (rc-c (nth 0 ex-c))
                                   (out-c (nth 1 ex-c))
                                   (err-c (nth 2 ex-c))
@@ -1912,7 +1917,7 @@
                (let ((ax-cmds (xac-build-print-axioms-loop mod-name thm-names nil)))
                  (write-file tmp-lean (cat lean-txt "\n" ax-cmds)))
                nil)
-             (let* ((ex-k (sys-exec (list lean-exe tmp-lean) ""))
+             (let* ((ex-k (sys-exec (cons lean-exe (append (xac-lean-j-args) (list tmp-lean))) ""))
                     (rc-k (nth 0 ex-k))
                     (out-k (nth 1 ex-k))
                     (err-k (nth 2 ex-k)))
@@ -2144,7 +2149,8 @@
 ;; Whitelist option keys permitted alongside --verify-native.
 (def xac-verify-native-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "verify-native") (equal k "verify") (equal k "native")
-      (equal k "file") (equal k "orig-file")
+      (equal k "file") (equal k "orig-file") (equal k "verdict-out")
+      (equal k "target") (equal k "target-set")
       (equal k "caps")
       (equal k "opt") (equal k "opt-bin") (equal k "opt-stats")
       (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir") (equal k "no-macro-cache")
@@ -2161,6 +2167,8 @@
      "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program")
     ((get opts "opt-laws")
      "--verify-native requires built-in optimizer laws")
+    ((xac-non-x64-target-p opts)
+     (cat "--verify-native does not support --target " (get opts "target")))
     ((not (null (get opts "manifest")))
      "--verify-native does not support --aln-manifest (use --file <path>)")
     ((and (not (null (get opts "caps"))) (not (equal (get opts "caps") "none")))
@@ -2182,6 +2190,8 @@
        (xac-err-opts opts "verify-native" conf-err 1 t0))
       ((null file-p)
        (xac-err-opts opts "verify-native" "--verify-native requires --file <path>" 1 t0))
+      ((not (null (get opts "verdict-out")))
+       (xac-do-verify-native-verdict opts self-dir t0))
       ((not (xac-regular-file-p file-p))
        (xac-err-opts opts "verify-native" (cat "input file not found: " file-p) 1 t0))
       (t
@@ -2216,6 +2226,8 @@
        (xac-err-opts opts "verify" "--verify does not support --aln-manifest (use --file <path>)" 1 t0))
       ((null file-p)
        (xac-err-opts opts "verify" "--verify requires --file <path>" 1 t0))
+      ((not (null (get opts "verdict-out")))
+       (xac-do-verify-verdict opts self-dir t0))
       ((not (xac-regular-file-p file-p))
        (xac-err-opts opts "verify" (cat "input file not found: " file-p) 1 t0))
       ((xac-non-x64-target-p opts)

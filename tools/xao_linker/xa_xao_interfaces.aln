@@ -899,20 +899,26 @@
            (values ok inc-std paths parallel-work)))))))
 
 ;; Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification in parallel.
-(def xal-try-load-plan-par (key plan-path mkey cache-dir workers) (!fs-ro !actors !try)
+(def xal-try-load-plan-par-ex (key plan-path mkey cache-dir workers trace-p) (!fs !fs-ro !actors !try)
   (let ((buf (xal-read-authentic key plan-path)))
     (if (null buf)
-      (values nil nil nil nil)
+      (progn (xal-cache-trace trace-p "xpl2" "miss" mkey) (values nil nil nil nil))
       (bind (ok inc-std paths parallel-work) (xal-plan-paths buf mkey cache-dir workers)
         (if (not ok)
-          (values nil nil nil nil)
+          (progn (xal-cache-trace trace-p "xpl2" "miss" mkey) (values nil nil nil nil))
           (bind (raws authentic) (xal-read-plan-objects-par key paths workers parallel-work)
             (if authentic
-              (values t inc-std paths raws)
-              (values nil nil nil nil))))))))
+              (progn
+                (xal-cache-trace trace-p (if (and parallel-work (fx> workers 1) (fx>= (xal-list-len paths) 16)) "xpl2_par" "xpl2_serial") "hit" mkey)
+                (values t inc-std paths raws))
+              (progn (xal-cache-trace trace-p "xpl2" "miss" mkey) (values nil nil nil nil)))))))))
+
+;; Authenticate `_plan_v2.bin` and load its `.xao2` objects across up to `workers` actors (with default non-tracing path).
+(def xal-try-load-plan-par (key plan-path mkey cache-dir workers) (!fs !fs-ro !actors !try)
+  (xal-try-load-plan-par-ex key plan-path mkey cache-dir workers nil))
 
 ;; Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification.
-(def xal-try-load-plan ((key str) (plan-path str) (mkey str) (cache-dir str)) (!fs-ro !try)
+(def xal-try-load-plan ((key str) (plan-path str) (mkey str) (cache-dir str)) (!fs !fs-ro !try)
   (let ((buf (xal-read-authentic key plan-path)))
     (if (null buf)
       (values nil nil nil nil)

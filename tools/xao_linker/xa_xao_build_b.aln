@@ -691,7 +691,7 @@
 
 ;; Resolve the compiler's 32-byte raw SHA-256 digest via an HMAC-authenticated sidecar keyed by `(canon-path, stat-fp)`
 ;; to avoid re-reading and hashing the 32 MiB compiler binary on warm links; returns `(values raw-sha bytes-or-nil err)`.
-(def- xal-resolve-comp-sha ((cache-dir str) (secret str) (compiler-bin str) (comp-r any) (comp-sfp any)) (!io !fs !try)
+(def- xal-resolve-comp-sha ((cache-dir str) (secret str) (compiler-bin str) (comp-r any) (comp-sfp any) (trace-p any)) (!io !fs !try)
   (let* ((comp-st0 (if (stringp comp-r) (xal-stat-quiet comp-r) nil))
          (can-fp (and (stringp comp-r) (stringp comp-sfp) (not (null comp-st0))))
          (fp-path (if can-fp
@@ -699,15 +699,17 @@
                     nil))
          (hit (if fp-path (xal-read-authentic secret fp-path) nil)))
     (if (and (stringp hit) (fx= (len hit) 32) (equal comp-st0 (xal-stat-quiet comp-r)))
-      (values hit nil nil)
-      (let ((bytes (xal-read-input compiler-bin)))
+      (progn (xal-cache-trace trace-p "compfp" "hit" (or fp-path "")) (values hit nil nil))
+      (progn
+        (if fp-path (xal-cache-trace trace-p "compfp" "miss" fp-path) nil)
+        (let ((bytes (xal-read-input compiler-bin)))
         (if (null bytes)
           (values nil nil (cat "Cannot read native compiler: " compiler-bin))
           (let ((raw-sha (sha256 bytes)))
             (if (and fp-path (equal comp-st0 (xal-stat-quiet comp-r)))
               (let ((_w (xa-try (lambda () (xal-atomic-write-auth secret raw-sha fp-path 384 "cfp"))))) nil)
               nil)
-            (values raw-sha bytes nil)))))))
+            (values raw-sha bytes nil))))))))
 
 ;; Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
 (def xal-rt-acr-key ((target str) (comp-key str) comp-bytes-or-sha) -> str
@@ -764,22 +766,24 @@
                              ((eq pstat 'bad-out)
                               (values nil "Cannot stage XAO output under an untrusted or inaccessible directory"))
                              ((eq pstat 'ok)
-                              (bind (raw-sha bytes rerr) (xal-resolve-comp-sha pdir sec compiler-bin comp-r comp-sfp)
-                                (if rerr
-                                  (xal-fail-staged sinfo rerr)
-                                  (let* ((key (xal-compiler-cache-key-sha ntgt tcm raw-sha))
-                                         (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil))
-                                         (need-bytes (or (not (or (equal ntgt "x86_64-linux") (equal ntgt "aarch64-linux")))
-                                                         (xal-dbg-mode-p tcm)))
-                                         (eff-bytes (if (and need-bytes (null bytes)) (xal-read-input compiler-bin) bytes)))
-                                    (if (and need-bytes (null eff-bytes))
-                                      (xal-fail-staged sinfo (cat "Cannot read native compiler: " compiler-bin))
-                                      (xal-build-manifest-private
-                                        manifest-path out-elf
-                                        (vec nil key compiler-bin sec ntgt kp sdir eff-bytes sinfo upaths tcm raw-sha)
-                                        pdir wb-pair))))))
+                              (let ((trace-p (xal-read-trace-env)))
+                                (bind (raw-sha bytes rerr) (xal-resolve-comp-sha pdir sec compiler-bin comp-r comp-sfp trace-p)
+                                  (if rerr
+                                    (xal-fail-staged sinfo rerr)
+                                    (let* ((key (xal-compiler-cache-key-sha ntgt tcm raw-sha))
+                                           (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil))
+                                           (need-bytes (or (not (or (equal ntgt "x86_64-linux") (equal ntgt "aarch64-linux")))
+                                                           (xal-dbg-mode-p tcm)))
+                                           (eff-bytes (if (and need-bytes (null bytes)) (xal-read-input compiler-bin) bytes)))
+                                      (if (and need-bytes (null eff-bytes))
+                                        (xal-fail-staged sinfo (cat "Cannot read native compiler: " compiler-bin))
+                                        (xal-build-manifest-private
+                                          manifest-path out-elf
+                                          (vec nil key compiler-bin sec ntgt kp sdir eff-bytes sinfo upaths tcm raw-sha trace-p)
+                                          pdir wb-pair)))))))
                              (t
-                              (let ((bytes (xal-read-input compiler-bin)))
+                              (let ((bytes (xal-read-input compiler-bin))
+                                    (trace-p (xal-read-trace-env)))
                                 (if (null bytes)
                                   (values nil (cat "Cannot read native compiler: " compiler-bin))
                                   (let ((private-dir (xal-prepare-cache-dir cache-dir)))
@@ -792,7 +796,7 @@
                                                  (key (xal-compiler-cache-key-sha ntgt tcm raw-sha)))
                                             (xal-build-manifest-private
                                               manifest-path out-elf
-                                              (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm raw-sha)
+                                              (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm raw-sha trace-p)
                                               private-dir wb-pair)))))))))))))))))))))))))
 
 ;; Top-level incremental manifest builder defaulting to normal typechecking.
@@ -814,14 +818,14 @@
 ;; Execute the full incremental cache-miss pipeline: macro expansion, XSG8 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
 (def xal-incr-pipeline (user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
                         manifest-path out-elf compiler-bin comp-key compiler-label
-                        secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode) (!io !fs !exec !actors !try)
+                        secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode trace-p) (!io !fs !exec !actors !try)
   (xal-let-chain (xal-pipe-fail)
       ((n-user (xal-list-len user-paths))
        ;; Full incremental path: cross-file macro expansion + _sigs_v8.bin + parallel scan + parallel compile
        (bind-ok (eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners mac-err)
-         (xal-prepare-macro-fstats-with user-paths fstats src-map comp-key cache-dir compiler-bin secret nw))
+         (xal-prepare-macro-fstats-with user-paths fstats src-map comp-key cache-dir compiler-bin secret nw trace-p))
        (sig-cache-path (xal-path-join cache-dir (xal-sig-file-name-for target)))
-       (sig-cache0 (xal-load-sig-cache secret sig-cache-path))
+       (sig-cache0 (xal-load-sig-cache-ex secret sig-cache-path trace-p))
        (bind (hashes sizes hit-map misses) (xal-prep-all-sources user-paths eff-fstats sig-cache0))
        (miss-map (xal-run-scan-misses-with misses nw eff-src-map))
        (changed (xal-first-missing-scan misses miss-map))
@@ -844,7 +848,7 @@
        (base-jobs (if rt-seq-job (cons rt-seq-job bj0) bj0))
        (otel-if-p (fx>= (string-find tc-mode "+otel" 0) 0))
        (bind (xif-jobs xif-xps)
-         (xal-xif-collect-loop-with user-paths eff-paths hashes sizes 0 comp-key cache-dir compiler-bin secret eff-src-map nil nil otel-if-p))
+         (xal-xif-collect-loop-with user-paths eff-paths hashes sizes 0 comp-key cache-dir compiler-bin secret eff-src-map nil nil otel-if-p trace-p))
        (fail-if (xal-run-compile-jobs (append base-jobs xif-jobs) nw))
        ;; Load stdlib (reusing already-authenticated bytes on hit) and XIF1 interfaces
        (std-raw (if (and include-stdlib (null std-raw0)) (xal-read-authentic secret std-x2) std-raw0))
@@ -891,7 +895,7 @@
        (bind (user-x2s comp-jobs uhits umisses raws-map)
          (xal-plan-all-objs
            user-paths eff-paths hashes sizes sums
-           (vec compiler-bin comp-key cache-dir gmap umap2 cmap2 secret ictx (cons target tc-mode))
+           (vec compiler-bin comp-key cache-dir gmap umap2 cmap2 secret ictx (cons target tc-mode) trace-p)
            raws0))
        (fail-if (xal-run-compile-jobs comp-jobs nw))
        (all-x2s (cons rt-x2 (if include-stdlib (cons std-x2 user-x2s) user-x2s)))
@@ -912,7 +916,7 @@
 ;; and probe the exact compiler snapshot before enabling verified jobs.
 (def xal-run-miss-build (user-paths fstats src-map mkey plan-path manifest-path out-elf
                          compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                         cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
+                         cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode trace-p) (!io !fs !exec !actors !try)
   (cond
     ((and is-a64 (not (equal (xal-acr-mode-of tc-mode) "")))
      (xal-fail-staged stage-info "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"))
@@ -921,12 +925,12 @@
     (t
      (xal-run-miss-build-checked user-paths fstats src-map mkey plan-path manifest-path out-elf
        compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))))
+       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode trace-p))))
 
 ;; Execute the object pipeline with the accepted compiler and save the authenticated plan.
 (def- xal-run-miss-build-checked (user-paths fstats src-map mkey plan-path manifest-path out-elf
                                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
+                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode trace-p) (!io !fs !exec !actors !try)
   (let* ((acr-p (not (equal (xal-acr-mode-of tc-mode) "")))
          (otel-p (fx>= (string-find tc-mode "+otel" 0) 0))
          (rt-x2 (if acr-p
@@ -963,7 +967,7 @@
          (pres (xal-t21a-run-pipe (lambda () (xal-incr-pipeline
                  user-paths fstats src-map rt-x2 rt-hit rt-raw rt-seq-job
                  manifest-path out-elf compiler-bin comp-key compiler-label
-                 secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode))))
+                 secret target is-a64 cache-dir nw bss-size t-scan0 tc-mode trace-p))))
          (rt-err (xal-join-rt-actor rt-pid))
          (pipe-err (at pres 4)))
     (cond
@@ -1026,12 +1030,12 @@
 ;; Materialize the in-memory compiler bytes into a persistent content-addressed cache snapshot (or staging fallback) on plan miss, then run the build.
 (def xal-run-miss-with-compiler (user-paths fstats src-map mkey plan-path manifest-path out-elf
                                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha) (!io !fs !exec !actors !try)
+                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha trace-p) (!io !fs !exec !actors !try)
   (cond
     ((not (null compiler-bin))
      (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
        compiler-bin (or comp-raw-sha comp-bytes) comp-key compiler-label secret target is-a64
-       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))
+       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode trace-p))
     ((and (null comp-bytes) (null comp-raw-sha))
      (xal-fail-staged stage-info "Cannot write the native compiler snapshot"))
     (t
@@ -1040,7 +1044,7 @@
        (if cached-snap
          (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
            cached-snap (or comp-raw-sha eff-bytes) comp-key compiler-label secret target is-a64
-           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
+           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode trace-p)
          (let* ((bytes0 (or eff-bytes (xal-read-input compiler-label)))
                 ;; Never run a compiler whose bytes differ from the digest the cache key was derived from.
                 (bytes (if (and (stringp bytes0) (stringp comp-raw-sha) (fx= (len comp-raw-sha) 32)
@@ -1058,7 +1062,7 @@
                      (bind (stats build-err)
                          (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
                            snapshot (or comp-raw-sha bytes) comp-key compiler-label secret target is-a64
-                           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
+                           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode trace-p)
                        (xal-rm-temp-dir dir)
                        (values stats build-err))
                      (progn
@@ -1083,6 +1087,7 @@
          (pre-upaths (vec-get-or compiler 9 nil))
          (tc-mode (vec-get-or compiler 10 ""))
          (comp-raw-sha (vec-get-or compiler 11 nil))
+         (trace-p (vec-get-or compiler 12 nil))
          (target (xal-norm-target (if (or (null raw-target) (equal raw-target "")) "x86_64-linux" raw-target)))
          (is-a64 (equal target "aarch64-linux")))
     (cond
@@ -1120,7 +1125,7 @@
             (n-user (xal-list-len user-paths))
             (mkey (xal-manifest-key comp-key fstats))
             ;; Fast path: manifest-level content-verified plan cache hit!
-            (bind (plan-ok p-inc-std p-x2s p-raws) (xal-try-load-plan-par secret plan-path mkey cache-dir nw)))
+            (bind (plan-ok p-inc-std p-x2s p-raws) (xal-try-load-plan-par-ex secret plan-path mkey cache-dir nw trace-p)))
          (if plan-ok
            (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
                   (n-all (xal-list-len p-x2s))
@@ -1134,7 +1139,7 @@
                (xal-run-miss-with-compiler
                  user-paths fstats src-map mkey plan-path manifest-path out-elf
                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha)))))))))
+                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha trace-p)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Wave-T14: cross-unit constrained generic templates and template-instance COMDAT folding

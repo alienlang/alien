@@ -479,6 +479,10 @@
     ((> cpus verify-jobs) (if (> (- cpus verify-jobs) 4) 4 (- cpus verify-jobs)))
     (t 1)))
 
+;; Apply ALIEN_VERIFY_LEAN_JOBS=1 cap over rv-selftest-jobs for bounded single-job verification runs.
+(def- rv-effective-selftest-jobs ((cpus i64) (verify-jobs i64)) -> i64 (!io !exec)
+  (if (equal (sh/getenv "ALIEN_VERIFY_LEAN_JOBS") "1") 1 (rv-selftest-jobs cpus verify-jobs)))
+
 ;; Detect positive step timeout in seconds from VERIFY_STEP_TIMEOUT (default 3600).
 (def rv-detect-step-timeout (env-map)
   (let* ((raw (if (has env-map "VERIFY_STEP_TIMEOUT") (get env-map "VERIFY_STEP_TIMEOUT") nil))
@@ -6582,7 +6586,7 @@
                        "end BinderPatMod\n"))
          (w0 (rv-try-write-file mod-p mod-src))
          (c0 (if (car w0)
-               (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" "-R" bdir "-o" oln-p mod-p) "")
+               (sh/exec-timeout 60 env-p (rv-lean-argv (list lean-bin "-DwarningAsError=true" "-R" bdir "-o" oln-p mod-p)) "")
                (vec 1 "" "")))
          (e-ok (cat "def areaSum (d n_src n_dst : Int) : Nat → Int\n"
                     "  | 0 => d\n"
@@ -6604,13 +6608,13 @@
          (_w2 (if (eq (car r-ba) 'ok) (rv-try-write-file p-ba (cat hdr (cdr r-ba) "end _ContractCheck\n")) (cons nil "")))
          (_w3 (if (eq (car r-bt) 'ok) (rv-try-write-file p-bt (cat hdr (cdr r-bt) "end _ContractCheck\n")) (cons nil "")))
          (k-ok (if (and (fx= (at c0 0) 0) (eq (car r-ok) 'ok))
-                 (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" p-ok) "")
+                 (sh/exec-timeout 60 env-p (rv-lean-argv (list lean-bin "-DwarningAsError=true" p-ok)) "")
                  (vec 1 "" "")))
          (k-ba (if (and (fx= (at c0 0) 0) (eq (car r-ba) 'ok))
-                 (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" p-ba) "")
+                 (sh/exec-timeout 60 env-p (rv-lean-argv (list lean-bin "-DwarningAsError=true" p-ba)) "")
                  (vec 0 "" "")))
          (k-bt (if (and (fx= (at c0 0) 0) (eq (car r-bt) 'ok))
-                 (sh/exec-timeout 60 env-p (list lean-bin "-DwarningAsError=true" p-bt) "")
+                 (sh/exec-timeout 60 env-p (rv-lean-argv (list lean-bin "-DwarningAsError=true" p-bt)) "")
                  (vec 0 "" "")))
          (ok (rv-st-check ok (fx= (at c0 0) 0) "BinderPatMod.lean must compile cleanly"))
          (ok (rv-st-check ok (fx= (at k-ok 0) 0) "clean-scope check must accept matching explicit-binder pattern-def"))
@@ -6799,6 +6803,30 @@
                "unbalanced def block must fail closed returning nil")))
     ok))
 
+;; Self-test assertions for rv-lean-argv-with-cap (-j stripping, fail-closed option allowlist, and cap-off preservation).
+(def- rv-st-check-lean-argv ((ok bool)) -> bool (!io)
+  (let* ((ok (rv-st-check ok (equal (rv-lean-argv-with-cap (list "/bin/lean" "-j" "4" "-DwarningAsError=true" "-j8" "-qj2" "--thr=2" "--threads=3" "-oj2" "foo.lean") t)
+                                    (list "/bin/lean" "-j1" "-DwarningAsError=true" "-q" "-oj2" "foo.lean"))
+               "rv-lean-argv must strip -j, clustered -qj2, --thr=2, and --threads=3 while keeping -oj2 before inserting a single -j1"))
+         (ok (rv-st-check ok (equal (car (rv-lean-argv-with-cap (list "/bin/lean" "--mem=100" "foo.lean") t))
+                                    "/nonexistent/disallowed-lean-option")
+               "rv-lean-argv must fail closed on non-canonical abbreviated long option"))
+         (ok (rv-st-check ok (and (equal (car (rv-lean-argv-with-cap (list "/bin/lean" "--run" "Run.lean" "-qj2") t))
+                                         "/nonexistent/disallowed-lean-option")
+                                  (equal (car (rv-lean-argv-with-cap (list "/bin/lean" "--run=Run.lean") t))
+                                         "/nonexistent/disallowed-lean-option"))
+               "rv-lean-argv must fail closed on --run interpreter option"))
+         (ok (rv-st-check ok (equal (rv-lean-argv-with-cap (list "/bin/lean" "-j" "4" "foo.lean") nil)
+                                    (list "/bin/lean" "-j" "4" "foo.lean"))
+               "rv-lean-argv must preserve argv when cap is off")))
+    (rv-st-check ok
+      (and (rv-lean-cmd-p (list "/usr/local/bin/lean-4.36" "-j" "4" "foo.lean"))
+           (rv-lean-cmd-p (list "/tmp/custom-prover" "-j" "4" "foo.lean"))
+           (not (rv-lean-cmd-p (list "/usr/local/bin/lean-4.36" "--version")))
+           (not (rv-lean-cmd-p (list "/tmp/build/alien-lean" "--file" "a.aln" "--out" "a.lean")))
+           (not (rv-lean-cmd-p (list "/tmp/build/alien" "--call" "xa-dump-air-lean-to" "--arg" "a.lean"))))
+      "rv-lean-cmd-p must detect Lean invocations regardless of binary basename without matching Alien tools")))
+
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
 (def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
   (let ((tdir (sh/mktemp-dir "verify-selftest")))
@@ -6825,7 +6853,7 @@
              (o4 (cdr h4))
              (o5 (cdr h5))
              (o6 (cdr h6))
-             (ok t)
+             (ok (rv-st-check-lean-argv t))
              (ok (rv-st-check ok (and (fx= (car h1) 0) (s/starts-with o1 "[PASS] WORKLOAD 5 ") (s/contains o1 "0 checks skipped"))
                    "clean run must be plain PASS"))
              (ok (rv-st-check ok (and (fx= (car h2) 0) (s/contains o2 "[PASS-WITH-SKIPS]") (s/contains o2 "1 skipped check(s): objdump"))
@@ -8502,9 +8530,9 @@
                  (if (not (car wr))
                    (cons 'err (cat "failed to write " wf ": " (cdr wr)))
                    (rv-t21-phase-b (cdr fs) xmap lean-bin tmp-dir step-timeout
-                     (cons (vec (cat "t21tw:" tw) (list lean-bin (sh/path-join tmp-dir (cat tw ".lean"))) nil nil step-timeout)
-                       (cons (vec (cat "t21wit:" n) (list lean-bin wf) nil nil step-timeout)
-                         (cons (vec (cat "t21neg:" n) (list lean-bin lf) nil nil step-timeout) acc)))))))))))))
+                     (cons (vec (cat "t21tw:" tw) (list lean-bin (sh/path-join tmp-dir (cat tw ".lean"))) nil nil step-timeout t)
+                       (cons (vec (cat "t21wit:" n) (list lean-bin wf) nil nil step-timeout t)
+                         (cons (vec (cat "t21neg:" n) (list lean-bin lf) nil nil step-timeout t) acc)))))))))))))
 
 ;; Check one fixture's three Lean results.
 (def rv-t21-check-one (f rmap tmp-dir) (!fs !try)
@@ -8713,10 +8741,152 @@
     (cat prefix ":" old-lp)
     prefix))
 
-;; Execute one DAG job spec #(id argv env-pairs cwd timeout-secs) inside a worker actor, returning #(id rc out err ms).
-(def rv-dag-exec-one (spec) (!io !fs-ro !exec)
+;; True when byte `c` is a Lean 4.36.0 boolean short option (`h`/`v`/`V`/`g`/`q`).
+(def- rv-lean-short-bool-opt-p ((c i64)) -> bool
+  (or (fx= c 104) (fx= c 118) (fx= c 86) (fx= c 103) (fx= c 113)))
+
+;; True when byte `c` is a Lean 4.36.0 value-taking short option other than `-j` (`o`/`i`/`c`/`b`/`R`/`t`/`M`/`T`/`s`/`E`/`D`).
+(def- rv-lean-short-val-opt-p ((c i64)) -> bool
+  (or (fx= c 111) (fx= c 105) (fx= c 99) (fx= c 98) (fx= c 82) (fx= c 116)
+      (fx= c 77) (fx= c 84) (fx= c 115) (fx= c 69) (fx= c 68)))
+
+;; True when long option name `nm` (before optional `=`) is `--threads` or any unique Lean 4.36.0 `getopt_long` prefix (`--th`..`--threads`).
+(def- rv-lean-threads-long-p ((nm str)) -> bool
+  (or (equal nm "--th") (equal nm "--thr") (equal nm "--thre")
+      (equal nm "--threa") (equal nm "--thread") (equal nm "--threads")))
+
+;; True when `nm` is a canonical Lean 4.36.0 boolean long option.
+(def- rv-lean-long-bool-p ((nm str)) -> bool
+  (or (equal nm "--help") (equal nm "--features") (equal nm "--version")
+      (equal nm "--short-version") (equal nm "--githash") (equal nm "--stdin")
+      (equal nm "--quiet") (equal nm "--server") (equal nm "--worker")
+      (equal nm "--json") (equal nm "--deps") (equal nm "--src-deps")
+      (equal nm "--print-prefix") (equal nm "--print-libdir")
+      (equal nm "--profile") (equal nm "--stats")))
+
+;; True when `nm` is a canonical Lean 4.36.0 value-taking long option allowed for proof checking
+;; (explicitly excluding `--threads` and `--run`, whose interpreter boundary is disallowed in proof runners).
+(def- rv-lean-long-val-p ((nm str)) -> bool
+  (or (equal nm "--o") (equal nm "--i") (equal nm "--c")
+      (equal nm "--bc") (equal nm "--root") (equal nm "--trust")
+      (equal nm "--memory") (equal nm "--timeout") (equal nm "--tstack")
+      (equal nm "--plugin") (equal nm "--load-dynlib") (equal nm "--setup")
+      (equal nm "--error") (equal nm "--incr-save") (equal nm "--incr-load")
+      (equal nm "--incr-header-save")))
+
+;; O(L) short-option cluster scanner (tracks only index `i` and slices `(sub a 0 i)` at most once when `j` is found).
+;; Returns `#(mode val)`: `'none` (keep `a` unchanged), `'none-next` (keep `a` + next), `'strip-here` (keep prefix),
+;; `'strip-next` (keep prefix, drop next), or `'bad` (unknown short flag -> fail closed).
+(def- rv-scan-short-cluster ((a str) (i i64) (n i64)) -> vec
+  (if (fx>= i n)
+    (vec 'none a)
+    (let ((c (at a i)))
+      (cond
+        ((fx= c 106)
+         (vec (if (fx= (fx+ i 1) n) 'strip-next 'strip-here) (if (fx> i 1) (sub a 0 i) "")))
+        ((rv-lean-short-val-opt-p c)
+         (vec (if (fx= (fx+ i 1) n) 'none-next 'none) a))
+        ((rv-lean-short-bool-opt-p c)
+         (rv-scan-short-cluster a (fx+ i 1) n))
+        (t (vec 'bad a))))))
+
+;; Strip `-j`, clustered `-<bools>j...`, and `--th`..`--threads` from Lean args in strict O(N) time while enforcing
+;; Lean 4.36.0's closed canonical option vocabulary before `--`. Returns `(cons t cleaned-args)` or `(cons nil bad-arg)`.
+(def- rv-strip-lean-j-args (args acc)
+  (if (null args)
+    (cons t (reverse acc))
+    (let ((a (car args)) (rem (cdr args)))
+      (cond
+        ((equal a "--")
+         (cons t (append (reverse acc) args)))
+        ((and (stringp a) (fx>= (len a) 2) (fx= (at a 0) 45) (fx= (at a 1) 45))
+         (let* ((eq-i (string-find a "=" 2))
+                (nm (if (fx>= eq-i 0) (sub a 0 eq-i) a)))
+           (cond
+             ((rv-lean-threads-long-p nm)
+              (rv-strip-lean-j-args (if (and (fx< eq-i 0) (pairp rem)) (cdr rem) rem) acc))
+             ((and (fx< eq-i 0) (rv-lean-long-bool-p nm))
+              (rv-strip-lean-j-args rem (cons a acc)))
+             ((rv-lean-long-val-p nm)
+              (if (and (fx< eq-i 0) (pairp rem))
+                (rv-strip-lean-j-args (cdr rem) (cons (car rem) (cons a acc)))
+                (rv-strip-lean-j-args rem (cons a acc))))
+             (t (cons nil a)))))
+        ((and (stringp a) (fx>= (len a) 2) (fx= (at a 0) 45))
+         (let* ((sc (rv-scan-short-cluster a 1 (len a)))
+                (m (at sc 0))
+                (kept (at sc 1)))
+           (cond
+             ((eq m 'bad) (cons nil a))
+             ((eq m 'strip-next)
+              (rv-strip-lean-j-args (if (null rem) nil (cdr rem))
+                (if (fx> (len kept) 1) (cons kept acc) acc)))
+             ((eq m 'strip-here)
+              (rv-strip-lean-j-args rem
+                (if (fx> (len kept) 1) (cons kept acc) acc)))
+             ((eq m 'none-next)
+              (if (null rem)
+                (cons t (reverse (cons a acc)))
+                (rv-strip-lean-j-args (cdr rem) (cons (car rem) (cons a acc)))))
+             (t (rv-strip-lean-j-args rem (cons a acc))))))
+        (t
+         (rv-strip-lean-j-args rem (cons a acc)))))))
+
+;; Pure helper normalizing a Lean argv when single-thread cap `cap1` is active:
+;; strips existing `-j` / clustered `-*j` / `--th`..`--threads`, enforces Lean 4.36.0's closed canonical option
+;; vocabulary (failing closed on unknown/abbreviated flags), and inserts a single `-j1` right after `lean-bin`.
+(def rv-lean-argv-with-cap (argv cap1)
+  (if (or (null cap1) (null argv))
+    argv
+    (let ((r (rv-strip-lean-j-args (cdr argv) nil)))
+      (if (car r)
+        (cons (car argv) (cons "-j1" (cdr r)))
+        (list "/nonexistent/disallowed-lean-option" (cdr r))))))
+
+;; Centralize Lean 4 argv normalization: under ALIEN_VERIFY_LEAN_JOBS=1, strip any
+;; existing `-j <n>` / `-j<n>` flags and pass a single `-j1` to prevent thread fanout.
+(def rv-lean-argv (argv) (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_VERIFY_LEAN_JOBS")))
+    (rv-lean-argv-with-cap argv (and (stringp v) (equal v "1")))))
+
+;; True when `xs` has a final string element ending in `.lean` and contains no Alien tool dispatch flags (`--call`/`--out`/`--self-test`).
+(def- rv-argv-lean-file-p ((xs any) (last-s str)) -> bool
+  (cond
+    ((null xs) (s/ends-with last-s ".lean"))
+    ((and (stringp (car xs))
+          (or (equal (car xs) "--call") (equal (car xs) "--out") (equal (car xs) "--self-test")))
+     nil)
+    (t (rv-argv-lean-file-p (cdr xs) (if (stringp (car xs)) (car xs) "")))))
+
+;; True when `base` is `"lean"` or a versioned/suffixed Lean binary name (`lean-*`, `lean_*`, `lean.*`).
+(def- rv-lean-basename-p ((base str)) -> bool
+  (or (equal base "lean")
+      (and (fx> (len base) 4)
+           (s/starts-with base "lean")
+           (let ((c (at base 4)))
+             (or (fx= c 45) (fx= c 95) (fx= c 46))))))
+
+;; True when `argv` launches a Lean binary (by versioned/canonical basename OR `.lean` target on a non-Alien command)
+;; and is not a `--version` probe.
+(def- rv-lean-cmd-p (argv) -> bool
+  (if (or (not (pairp argv)) (not (stringp (car argv)))
+          (and (pairp (cdr argv)) (equal (cadr argv) "--version")))
+    nil
+    (let ((base (sh/basename (car argv))))
+      (cond
+        ((rv-lean-basename-p base) t)
+        ((or (equal base "alien") (equal base "alien-lean") (equal base "alien-opt")
+             (equal base "alien-ir-verify") (equal base "alien-run") (equal base "alien-verify")
+             (equal base "run_verify.aln") (equal base "sh") (equal base "bash") (equal base "env"))
+         nil)
+        (t (rv-argv-lean-file-p (cdr argv) ""))))))
+
+;; Execute one DAG job spec #(id argv env-pairs cwd timeout-secs [is-lean]) inside a worker actor, returning #(id rc out err ms).
+(def rv-dag-exec-one (spec) (!io !fs-ro !exec !try)
   (let* ((id (at spec 0))
-         (argv (at spec 1))
+         (argv0 (at spec 1))
+         (is-lean (or (and (fx> (len spec) 5) (at spec 5)) (rv-lean-cmd-p argv0)))
+         (argv (if is-lean (rv-lean-argv argv0) argv0))
          (env-pairs (at spec 2))
          (dir (at spec 3))
          (tsecs (at spec 4))
@@ -9012,36 +9182,36 @@
                                                      (hj (at lth 0))
                                                      (mj (at lth 1))
                                                      (sj (at lth 2))
-                                                     (st-jobs (rv-selftest-jobs cpus verify-jobs))
+                                                     (st-jobs (rv-effective-selftest-jobs cpus verify-jobs))
                                                      (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
                                                      (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
                                                      (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
                                                      ;; Dispatch the longest independent kernel checks first, reading ONLY private snapshots.
                                                      (heavy-first (list
-                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" hj (get snap-map "macro_proofs")) nil nil step-timeout)
-                                                                    (vec "suite:security_invariants" (list lean-bin "-j" hj (get snap-map "security_invariants")) nil nil step-timeout)))
+                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" hj (get snap-map "macro_proofs")) nil nil step-timeout t)
+                                                                    (vec "suite:security_invariants" (list lean-bin "-j" hj (get snap-map "security_invariants")) nil nil step-timeout t)))
                                                      (w1-core (list
-                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout)
-                                                                (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout)
-                                                                (vec "extracted" (list lean-bin "-j" hj "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) nil nil step-timeout)
-                                                                (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" snap-dir "-o" opt-rules-olean (get snap-map "opt_rules")) nil nil step-timeout)
-                                                                (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (get snap-map "gc_hamt_proofs")) nil nil step-timeout)
+                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout t)
+                                                                (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout t)
+                                                                (vec "extracted" (list lean-bin "-j" hj "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) nil nil step-timeout t)
+                                                                (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" snap-dir "-o" opt-rules-olean (get snap-map "opt_rules")) nil nil step-timeout t)
+                                                                (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (get snap-map "gc_hamt_proofs")) nil nil step-timeout t)
                                                                 (vec "ir_o1_prep" (list compiler "--call" "xa-dump-air-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
                                                                 (vec "ir_o2_prep" (list compiler "--call" "xa-dump-air-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
                                                                 (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
-                                                                (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout)
+                                                                (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout t)
                                                                 (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
                                                                 (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
-                                                                (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "t15_record_neg_missing.lean")) nil nil step-timeout)
-                                                                (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "t15_record_neg_extra.lean")) nil nil step-timeout)
-                                                                (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "t15_record_neg_dupkey.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_record_port_zero" (list lean-bin (sh/path-join verify-dir "t18_neg_record_port_zero.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_open_extra_absent" (list lean-bin (sh/path-join verify-dir "t18_neg_open_extra_absent.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_list_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_list_bad_elem.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout)
-(vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "t18a_neg_closed_skip.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "t18a_neg_fix61_bigint.lean")) nil nil step-timeout)
-                                                                (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout)
+                                                                (vec "neg:t15_record_neg_missing" (list lean-bin (sh/path-join verify-dir "t15_record_neg_missing.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t15_record_neg_extra" (list lean-bin (sh/path-join verify-dir "t15_record_neg_extra.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t15_record_neg_dupkey" (list lean-bin (sh/path-join verify-dir "t15_record_neg_dupkey.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18_neg_record_port_zero" (list lean-bin (sh/path-join verify-dir "t18_neg_record_port_zero.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18_neg_open_extra_absent" (list lean-bin (sh/path-join verify-dir "t18_neg_open_extra_absent.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18_neg_list_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_list_bad_elem.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18_neg_vec_set_bad_elem" (list lean-bin (sh/path-join verify-dir "t18_neg_vec_set_bad_elem.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18a_neg_closed_skip" (list lean-bin (sh/path-join verify-dir "t18a_neg_closed_skip.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18a_neg_fix61_bigint" (list lean-bin (sh/path-join verify-dir "t18a_neg_fix61_bigint.lean")) nil nil step-timeout t)
+                                                                (vec "neg:t18a_neg_trap_default" (list lean-bin (sh/path-join verify-dir "t18a_neg_trap_default.lean")) nil nil step-timeout t)
                                                                 (vec "neg:t18b_forged_pure_io_neg"
                                                                      (list alien-lean "--file" (sh/path-join verify-dir "t18b_forged_pure_io_neg.aln")
                                                                            "--out" (sh/path-join tmp-dir "t18b_forged_pure_io_neg.lean")
@@ -9057,13 +9227,13 @@
                                                      (init-specs (append heavy-first (append w1-cfg mac-specs)))
                                                      (wait-entries (list
                                                                      (vec (list "suite:compiler_proofs" "ir_o1_prep")
-                                                                          (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout))
+                                                                          (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout t))
                                                                      (vec (list "suite:compiler_proofs" "ir_o2_prep")
-                                                                          (vec "live_ir_o2" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o2-lean) lp-ir nil step-timeout))
+                                                                          (vec "live_ir_o2" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o2-lean) lp-ir nil step-timeout t))
                                                                      (vec (list "extracted")
-                                                                          (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap snap-dir step-timeout))
+                                                                          (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap snap-dir step-timeout t))
                                                                      (vec (list "suite:opt_rules" "oc_prep")
-                                                                          (vec "opt_cert" (list lean-bin "-j" sj oc-lean) lp-ir nil step-timeout))))
+                                                                          (vec "opt_cert" (list lean-bin "-j" sj oc-lean) lp-ir nil step-timeout t))))
                                                      (rmap (rv-run-dag verify-jobs init-specs wait-entries))
                                                      (st-r (if (null lean-st-log) (get rmap "selftest") nil))
                                                      (vtc-r (get rmap "vtc")))
@@ -11677,7 +11847,7 @@
                           (wr (rv-try-write-file chk-path src)))
                      (if (not (car wr))
                        (cons 'err (cat label ": failed to write _ContractCheck.lean: " (cdr wr)))
-                       (let* ((res (sh/exec-timeout tsecs env-pairs (list lean-bin "-DwarningAsError=true" chk-path) ""))
+                       (let* ((res (sh/exec-timeout tsecs env-pairs (rv-lean-argv (list lean-bin "-DwarningAsError=true" chk-path)) ""))
                               (out (cat (at res 1) (at res 2))))
                          (cond
                            ((not (fx= (at res 0) 0))
@@ -12938,9 +13108,9 @@
          (wr (rv-try-write-file src raw)))
     (if (not (car wr))
       (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
-      (let* ((lcmd (if (rv-alien-s-mod-p mod)
+      (let* ((lcmd (rv-lean-argv (if (rv-alien-s-mod-p mod)
                      (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
-                     (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src)))
+                     (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src))))
              (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
              (out (cat (at res 1) (at res 2)))
              (chk (rv-check-acr-lean-output out (at res 0) label audited)))
@@ -13134,7 +13304,7 @@
                        (let* ((tsecs (rv-detect-acr-timeout))
                               (mod-stem (if (s/ends-with label ".lean") (sub label 0 (fx- (len label) 5)) ""))
                               (as-p (rv-alien-s-mod-p mod-stem))
-                              (lean-cmd (cond
+                              (lean-cmd (rv-lean-argv (cond
                                           ((and (null olean-path) as-p)
                                            (list lean-bin "--tstack=8192" "-DwarningAsError=true" snap-path))
                                           ((null olean-path)
@@ -13142,7 +13312,7 @@
                                           (as-p
                                            (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path))
                                           (t
-                                           (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path))))
+                                           (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean-path snap-path)))))
                               (res (sh/exec-timeout tsecs (cdr prep) lean-cmd ""))
                               (out (cat (at res 1) (at res 2)))
                               (chk (rv-check-acr-lean-output out (at res 0) label expected-aud))
@@ -13230,9 +13400,9 @@
                  (wr (rv-try-write-file src snap-bytes)))
             (if (not (car wr))
               (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
-              (let* ((lcmd (if emit-olean
+              (let* ((lcmd (rv-lean-argv (if emit-olean
                              (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
-                             (list lean-bin "--tstack=8192" "-DwarningAsError=true" src)))
+                             (list lean-bin "--tstack=8192" "-DwarningAsError=true" src))))
                      (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
                      (out (cat (at res 1) (at res 2)))
                      (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))

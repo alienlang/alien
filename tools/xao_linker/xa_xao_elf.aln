@@ -724,11 +724,42 @@
            buf b1 n (fx- rem 1)
            (put cmap p (vec sz mt h16 hstd tbin cbin ibin dbin ubin cpbin pbin bbin))))))))
 
-;; Authenticate via HMAC-SHA256 and decode the XSG8 signature cache, returning an empty map on miss.
-(def xal-load-sig-cache ((key str) (cache-path str)) -> xal-VecMap (!fs-ro !try)
+;; Opt-in production consumer trace hook for the incremental-cache soundness oracle (0 I/O when unset).
+(def- xal-trace-env-find ((buf str) (pos i64) (n i64)) -> any
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen 18) (string-eq-at buf pos "ALIEN_CACHE_TRACE="))
+        (sub buf (fx+ pos 18) end)
+        (xal-trace-env-find buf (fx+ end 1) n)))))
+
+;; Read `ALIEN_CACHE_TRACE` ONCE per linker invocation (returns trace path string or nil; 0 I/O on hot probes).
+(def xal-read-trace-env () -> any (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (and (vecp pr) (eq (at pr 0) 'ok))
+      (let ((p (xal-trace-env-find (at pr 1) 0 (len (at pr 1)))))
+        (if (and (stringp p) (fx> (len p) 0)) p nil))
+      nil)))
+
+;; Opt-in production consumer trace hook for the incremental-cache soundness oracle (0 I/O when `trace-p` is nil).
+(def xal-cache-trace ((trace-p any) (layer str) (status str) (key str)) -> nil (!fs !fs-ro !try)
+  (if (and (stringp trace-p) (fx> (len trace-p) 0))
+    (let ((fd (fd-open trace-p 38 384)))
+      (if (fx>= fd 0)
+        (progn
+          (xa-try (lambda () (fd-write-append fd (cat layer " " status " " key "\n"))))
+          (fd-close fd)
+          nil)
+        nil))
+    nil))
+
+;; Authenticate via HMAC-SHA256 and decode the XSG8 signature cache with pre-resolved `trace-p`, returning an empty map on miss.
+(def xal-load-sig-cache-ex ((key str) (cache-path str) (trace-p any)) -> xal-VecMap (!fs !fs-ro !try)
   (let ((buf (xal-read-authentic key cache-path)))
     (cond
-      ((null buf) (map))
+      ((null buf) (progn (xal-cache-trace trace-p "xsg8" "miss" cache-path) (map)))
       ((fx< (len buf) 8) (error "Truncated XSG8 sig cache header"))
       ((not (string-eq-at buf 0 "XSG8"))
        (error "Invalid XSG8 sig cache header"))
@@ -736,10 +767,14 @@
        (let ((cnt (xal-read-u32-at buf 4)))
          (if (or (fx< cnt 0) (fx> cnt 1000000))
            (error "Invalid XSG8 sig cache entry count")
-           ;; An authentic cache written by an older scanner layout (before the Wave-T18 borrow field) no longer
-           ;; frames: ignore it and rescan, exactly as for a stale entry hash.
            (let ((r (xa-try (lambda () (xal-dec-sig-entries buf 8 (len buf) cnt (map))))))
-             (if (eq (at r 0) 'ok) (at r 1) (map)))))))))
+             (if (eq (at r 0) 'ok)
+               (progn (xal-cache-trace trace-p "xsg8" "hit" cache-path) (at r 1))
+               (progn (xal-cache-trace trace-p "xsg8" "miss" cache-path) (map))))))))))
+
+;; Authenticate via HMAC-SHA256 and decode the XSG8 signature cache, returning an empty map on miss.
+(def xal-load-sig-cache ((key str) (cache-path str)) -> xal-VecMap (!fs !fs-ro !try)
+  (xal-load-sig-cache-ex key cache-path nil))
 
 ;;; Format externs alist
 ;; Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.

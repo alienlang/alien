@@ -1,0 +1,2517 @@
+;;; xa_cli_verdict_b.aln -- Hardened Lean runner, command/option profile validator,
+;;; full-row obligation-inventory & AIR cross-check, O(k) lockstep opt_cert audit,
+;;; canonical JSON sidecar assembly, and --verdict-out verify/verify-native drivers.
+
+;; ============================================================================
+;; Section 1: Writer-Bounded Direct Lean Runner & Exact Command/Option Profile
+;; ============================================================================
+
+;; Validate ALIEN_VERIFY_TIMEOUT_SECS (default 300, range 1..86400).
+(def- xac-v-timeout-secs () -> str (!fs-ro !exec !try)
+  (let* ((raw (xac-getenv "ALIEN_VERIFY_TIMEOUT_SECS"))
+         (v (if (and (stringp raw) (fx> (len raw) 0)) (xac-parse-uint raw) nil)))
+    (if (and (not (null v)) (>= v 1) (<= v 86400)) (str v) "300")))
+
+;; True when ALIEN_VERIFY_LEAN_JOBS=1 requests single-thread Lean execution (-j1).
+(def- xac-v-lean-jobs1-p () -> bool (!fs-ro !exec !try)
+  (equal (xac-getenv "ALIEN_VERIFY_LEAN_JOBS") "1"))
+
+;; Invoke `lean-real` directly with `-DwarningAsError=true --json` (plus optional `-j1`, NEVER `-Dpp.width`),
+;; `ulimit -f 32768` (16 MiB hard write cap), clean `env -i PATH=/usr/bin:/bin LC_ALL=C`, separating
+;; stdout (`out-file`, strict `SerialMessage` NDJSON) and stderr (`<out-file>.err`, strict 0-byte requirement)
+;; so OS/runtime/infra/truncation errors NEVER publish sidecars or default to `lean_kernel:`.
+(def xac-v-run-lean ((lean-real str) (lean-file str) (out-file str) (extra-args xac-StrList)
+                     (lean-path-opt any)) -> (xac-Result str) (!fs !fs-ro !exec !try)
+  (let* ((tsecs (xac-v-timeout-secs))
+         (jargs (if (xac-v-lean-jobs1-p) (list "-j1") nil))
+         (err-file (cat out-file ".err"))
+         (env-cmd (if (stringp lean-path-opt)
+                    (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C" (cat "LEAN_PATH=" lean-path-opt))
+                    (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C")))
+         (full-cmd (append (list "/usr/bin/timeout" tsecs)
+                     (append env-cmd
+                       (append (list lean-real "-DwarningAsError=true" "--json")
+                         (append jargs (append extra-args (list lean-file)))))))
+         (sh-argv (append (list "/bin/sh" "-c"
+                            "out=\"$1\"; err=\"$2\"; shift 2; ulimit -f 32768 || exit 1; exec \"$@\" >\"$out\" 2>\"$err\""
+                            "_" out-file err-file)
+                          full-cmd))
+         (ex (sys-exec sh-argv ""))
+         (rc (car ex))
+         (st (xac-try-lstat out-file))
+         (ste (xac-try-lstat err-file)))
+    (cond
+      ((or (null st) (null ste)) (cons nil "lean_infra: Lean did not produce output logs"))
+      ((or (> (nth 0 st) 16777216) (> (nth 0 ste) 16777216))
+       (cons nil "lean_infra: Lean output exceeded 16 MiB cap"))
+      (t
+       (xac-let-ok ((txt (tv/tv-read-reg-once out-file 16777216))
+                    (etxt (tv/tv-read-reg-once err-file 16777216)))
+         (cond
+           ((and (fx= rc 0) (fx= (len etxt) 0))
+            (let ((info (xac-v-extract-lean-json-info txt lean-file)))
+              (if (car info)
+                info
+                (cons nil (cat "lean_infra: Lean 4 exited 0 with invalid JSON stdout: " (cdr info))))))
+           ((fx= rc 0)
+            (cons nil (cat "lean_infra: Lean 4 exited 0 with non-empty stderr: "
+                           (xac-pick-lean-err-msg "" etxt "non-empty whitespace stderr"))))
+           ((not (fx= rc 1))
+            (cons nil (cat "lean_infra: Lean 4 infrastructure failure (rc=" (str rc) "): "
+                           (xac-pick-lean-err-msg txt etxt "Lean 4 infrastructure failure"))))
+           ((fx> (len etxt) 0)
+            (cons nil (cat "lean_infra: Lean 4 stderr infrastructure failure (rc=1): "
+                           (xac-pick-lean-err-msg "" etxt "non-empty whitespace stderr"))))
+           (t
+            (let ((cls (xac-v-classify-lean-json-stdout txt lean-file)))
+              (if (car cls)
+                (cons nil (cat "lean_kernel: Lean 4 failed (rc=1): " (cdr cls)))
+                (cons nil (cat "lean_infra: Lean 4 non-semantic failure (rc=1): " (cdr cls))))))))))))
+
+;; Strip existing `#print axioms` lines from Lean source, then append one canonical
+;; `#print axioms <Mod>.<thm>` line per theorem in `thms` (sorted).
+(def- xac-v-strip-print-axioms-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((nl (xac-find-nl s i n))
+           (line (sub s i nl))
+           (nxt (if (fx< nl n) (fx+ nl 1) n))
+           (tr (xac-trim line))
+           (skip (xac-str-starts-with-p tr "#print axioms")))
+      (xac-v-strip-print-axioms-loop s nxt n
+        (if skip acc (cons (if (fx< nl n) "\n" "") (cons line acc)))))))
+
+;; Build canonical `#print axioms <Mod>.<thm>` lines for sorted theorem names.
+(def- xac-v-append-print-axioms-loop ((mod-name str) (thms xac-StrList) (acc (list str))) -> str
+  (if (null thms)
+    (bytes-concat (reverse acc))
+    (xac-v-append-print-axioms-loop mod-name (cdr thms)
+      (cons (cat "#print axioms " mod-name "." (car thms) "\n") acc))))
+
+;; Strip existing `#print axioms` lines and append exactly one per expected theorem.
+(def xac-v-normalize-lean-axioms ((raw-txt str) (mod-name str) (thms xac-StrList)) -> str
+  (let* ((stripped (xac-v-strip-print-axioms-loop raw-txt 0 (len raw-txt) nil))
+         (sthm (tv/tv-msort-strings thms))
+         (cmds (xac-v-append-print-axioms-loop mod-name sthm nil)))
+    (if (fx= (len cmds) 0)
+      stripped
+      (cat stripped (if (and (fx> (len stripped) 0) (not (fx= (at stripped (fx- (len stripped) 1)) 10))) "\n" "") cmds))))
+
+;; Allowlisted extractor-emitted `private theorem` names in AlienExtracted.
+(def- xac-v-allowed-priv-thm-p ((nm str)) -> bool
+  (or (equal nm "aFxWrap_bound_lo")
+      (equal nm "aFxWrap_bound_hi")
+      (equal nm "aFxWrap_idem")
+      (xac-str-starts-with-p nm "__xal_vlen_")
+      (xac-str-starts-with-p nm "__xal_inv_")))
+
+;; Check whether byte `c` is an ASCII space or tab.
+(def- xac-v-hws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+
+;; Check whether byte `c` is any ASCII whitespace (` `, `\t`, `\r`, `\n`).
+(def- xac-v-anyws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Check whether byte `c` can start/continue a Lean identifier token (including `#`).
+(def- xac-v-tok-char-p ((c i64)) -> bool
+  (or (xac-lean-ident-char-p c) (fx= c 46)))
+
+;; Skip horizontal spaces/tabs and inline nested `/- ... -/` comments.
+;; Returns `(cons next-idx error-or-nil)`.
+(def- xac-v-skip-ws-comm ((s str) (i i64) (n i64) (cross-nl bool)) -> (pair i64 any)
+  (cond
+    ((fx>= i n) (cons i nil))
+    ((if cross-nl (xac-v-anyws-p (at s i)) (xac-v-hws-p (at s i)))
+     (xac-v-skip-ws-comm s (fx+ i 1) n cross-nl))
+    ((and (fx= (at s i) 47) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 45))
+     (let* ((step (if (and (fx< (fx+ i 2) n)
+                           (or (fx= (at s (fx+ i 2)) 45) (fx= (at s (fx+ i 2)) 33)))
+                    3 2))
+            (r (xac-v-skip-bcomment s (fx+ i step) n 1)))
+       (if (not (null (cdr r))) r (xac-v-skip-ws-comm s (car r) n cross-nl))))
+    (t (cons i nil))))
+
+;; Skip a nested `/- ... -/` block comment (tracking depth, failing closed on EOF).
+;; Matches Lean 4's `finishCommentBlock` exactly: inside a comment body, nested `/-` ALWAYS consumes 2 bytes
+;; (only the top-level doc-comment openers `/--` and `/-!` consume 3 bytes).
+(def- xac-v-skip-bcomment ((s str) (i i64) (n i64) (d i64)) -> (pair i64 any)
+  (cond
+    ((fx= d 0) (cons i nil))
+    ((fx>= i n) (cons i "scanner: unterminated Lean block comment '/-'"))
+    ((and (fx= (at s i) 47) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 45))
+     (xac-v-skip-bcomment s (fx+ i 2) n (fx+ d 1)))
+    ((and (fx= (at s i) 45) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 47))
+     (xac-v-skip-bcomment s (fx+ i 2) n (fx- d 1)))
+    (t (xac-v-skip-bcomment s (fx+ i 1) n d))))
+
+;; Strict allowlist lexer-independent raw `#` guard: rejects EVERY `#[A-Za-z]` token (covering both Lean 4.36.0
+;; and any future unpinned Lean `#`-commands) EXCEPT exact col-0 `#print axioms `. Runs in strictly O(N) time
+;; with zero comment-exemption desyncs (e.g. `<-- ... #eval`) and zero quadratic backward line scans.
+(def- xac-v-raw-hash-loop ((s str) (i i64) (n i64)) -> (xac-Result any)
+  (let ((p (string-find s "#" i)))
+    (cond
+      ((fx< p 0) (cons t nil))
+      ((and (fx< (fx+ p 1) n)
+            (let ((c1 (at s (fx+ p 1))))
+              (or (and (fx>= c1 65) (fx<= c1 90)) (and (fx>= c1 97) (fx<= c1 122)))))
+       (let* ((at-c0 (or (fx= p 0) (fx= (at s (fx- p 1)) 10)))
+              (is-pa (and (fx<= (fx+ p 14) n) (equal (sub s p (fx+ p 14)) "#print axioms "))))
+         (if (and at-c0 is-pa)
+           (xac-v-raw-hash-loop s (fx+ p 14) n)
+           (let* ((en (xac-v-scan-ident-end s (fx+ p 1) n))
+                  (en2 (if (and (fx< en n) (fx= (at s en) 33)) (fx+ en 1) en)))
+             (cons nil (cat "scanner: disallowed raw Lean directive " (sub s p en2) " at offset " (str p)))))))
+      (t (xac-v-raw-hash-loop s (fx+ p 1) n)))))
+
+;; True when `tok` matched at `[p, p + tlen)` sits on clean Lean identifier boundaries (not embedded inside an identifier like `myset_option`).
+(def- xac-v-raw-word-bound-p ((s str) (p i64) (tlen i64) (n i64)) -> bool
+  (let ((e (fx+ p tlen)))
+    (and (or (fx= p 0) (not (xac-lean-ident-char-p (at s (fx- p 1)))))
+         (or (fx>= e n) (not (xac-lean-ident-char-p (at s e)))))))
+
+;; Find the first word-bounded occurrence of `tok` in `s` from offset `i` (or `-1` if absent).
+(def- xac-v-raw-word-find ((s str) (tok str) (i i64) (n i64)) -> i64
+  (let ((p (string-find s tok i)))
+    (cond
+      ((fx< p 0) -1)
+      ((xac-v-raw-word-bound-p s p (len tok) n) p)
+      (t (xac-v-raw-word-find s tok (fx+ p 1) n)))))
+
+;; Belt-and-braces word-bounded raw check that every standalone `set_option` token is one of the exact allowlisted col-0 lines
+;; (allowing valid emitted identifiers like `myset_option` while blocking hidden/comment-desynced `set_option` commands in O(N)).
+(def- xac-v-raw-setopt-loop ((s str) (i i64) (n i64)) -> (xac-Result any)
+  (let ((p (xac-v-raw-word-find s "set_option" i n)))
+    (if (fx< p 0)
+      (cons t nil)
+      (let* ((at-c0 (or (fx= p 0) (fx= (at s (fx- p 1)) 10)))
+             (nl (xac-find-nl s p n))
+             (line (if at-c0 (xac-trim (sub s p nl)) "")))
+        (if (and at-c0
+                 (or (equal line "set_option linter.unusedVariables false")
+                     (equal line "set_option linter.unusedSectionVars false")
+                     (equal line "set_option linter.unusedSimpArgs false in")))
+          (xac-v-raw-setopt-loop s (if (fx< nl n) (fx+ nl 1) n) n)
+          (cons nil (cat "scanner: disallowed raw set_option at offset " (str p))))))))
+
+;; Belt-and-braces word-bounded raw check that every standalone `macro` token is strictly forbidden except
+;; the exact col-0 line `macro "opt_guard" : tactic =>` in `opt-rules` mode (lexer-independent defense-in-depth).
+(def- xac-v-raw-macro-loop ((s str) (i i64) (n i64) (mode sym)) -> (xac-Result any)
+  (let ((p (xac-v-raw-word-find s "macro" i n)))
+    (if (fx< p 0)
+      (cons t nil)
+      (let* ((at-c0 (or (fx= p 0) (fx= (at s (fx- p 1)) 10)))
+             (nl (xac-find-nl s p n))
+             (line (if at-c0 (xac-trim (sub s p nl)) "")))
+        (if (and (eq mode 'opt-rules) at-c0 (equal line "macro \"opt_guard\" : tactic =>"))
+          (xac-v-raw-macro-loop s (if (fx< nl n) (fx+ nl 1) n) n mode)
+          (cons nil (cat "scanner: raw scanner: disallowed Lean metaprogramming token: macro at offset " (str p))))))))
+
+;; Scan `s[i..n)` for any lexer-independent raw word-bounded forbidden metaprogramming token in `toks`.
+(def- xac-v-raw-forb-list ((s str) (i i64) (n i64) (toks (list str))) -> (xac-Result any)
+  (if (null toks)
+    (cons t nil)
+    (let* ((tok (car toks))
+           (p (xac-v-raw-word-find s tok i n)))
+      (if (fx>= p 0)
+        (cons nil (cat "scanner: raw scanner: disallowed Lean metaprogramming token: " tok " at offset " (str p)))
+        (xac-v-raw-forb-list s i n (cdr toks))))))
+
+;; True when byte `c` belongs to the strict safe `/-- Alien type: ... -/` doc-comment payload charset
+;; `[A-Za-z0-9_ :()>,.-]` (zero `/`, `"`, `'`, `\`, `#`, `;`, `@`, brackets, or newlines).
+(def- xac-v-alien-type-doc-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 95) (fx= c 32) (fx= c 58)
+      (fx= c 40) (fx= c 41) (fx= c 62)
+      (fx= c 44) (fx= c 46) (fx= c 45)))
+
+;; Verify every byte in `line[i..end)` is in the strict `Alien type:` charset with zero `--` sequences.
+(def- xac-v-alien-type-doc-body-p ((line str) (i i64) (end i64) (prev-dash bool)) -> bool
+  (if (fx>= i end)
+    t
+    (let ((c (at line i)))
+      (cond
+        ((not (xac-v-alien-type-doc-byte-p c)) nil)
+        ((and prev-dash (fx= c 45)) nil)
+        (t (xac-v-alien-type-doc-body-p line (fx+ i 1) end (fx= c 45)))))))
+
+;; True ONLY when `line` is an exact column-0 single-line `/-- Alien type: <safe payload> -/` doc comment.
+;; In all three Lean lexer states (normal, nested block comment, string literal) this line cannot execute code.
+(def- xac-v-alien-type-doc-safe-p ((line str)) -> bool
+  (let ((ln (len line)))
+    (and (fx>= ln 20)
+         (equal (sub line 0 16) "/-- Alien type: ")
+         (equal (sub line (fx- ln 3) ln) " -/")
+         (xac-v-alien-type-doc-body-p line 16 (fx- ln 3) nil))))
+
+;; Single linear O(N) pass blanking ONLY exact safe column-0 `/-- Alien type: ... -/` lines before raw safety scanning
+;; so valid Alien parameter names (`prefix`, `syntax`, `notation`, `initialize`, `unsafe`, `extern`) never false-positive.
+(def- xac-v-blank-alien-type-docs-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((nl (xac-find-nl s i n))
+           (line (sub s i nl))
+           (nxt (if (fx< nl n) (fx+ nl 1) n))
+           (keep (if (xac-v-alien-type-doc-safe-p line) "" line))
+           (acc1 (cons keep acc))
+           (acc2 (if (fx< nl n) (cons "\n" acc1) acc1)))
+      (xac-v-blank-alien-type-docs-loop s nxt n acc2))))
+
+;; Combined lexer-independent raw safety net rejecting word-bounded kernel-bypass tokens (`skipKernelTC`,
+;; `Lean.ofReduceBool`, `Lean.trustCompiler`, `debug.proofAsSorry`, `warn.sorry`), raw Lean `#`-commands,
+;; non-allowlisted `set_option` directives, and raw metaprogramming/unsafe-exec tokens (`macro`, `syntax`,
+;; `elab`, `notation`, `native_decide`, `implemented_by`, `unsafe`, `extern`, `unsafeBaseIO`, etc.).
+(def- xac-v-raw-safety-guard ((s str) (i i64) (n i64) (mode sym)) -> (xac-Result any)
+  (let* ((rs-txt (xac-v-blank-alien-type-docs-loop s i n nil))
+         (rn (len rs-txt)))
+    (cond
+      ((fx>= (xac-v-raw-word-find rs-txt "skipKernelTC" 0 rn) 0) (cons nil "scanner: disallowed raw skipKernelTC token"))
+      ((fx>= (xac-v-raw-word-find rs-txt "Lean.ofReduceBool" 0 rn) 0) (cons nil "scanner: disallowed raw Lean.ofReduceBool token"))
+      ((fx>= (xac-v-raw-word-find rs-txt "Lean.trustCompiler" 0 rn) 0) (cons nil "scanner: disallowed raw Lean.trustCompiler token"))
+      ((fx>= (xac-v-raw-word-find rs-txt "debug.proofAsSorry" 0 rn) 0) (cons nil "scanner: disallowed raw debug.proofAsSorry token"))
+      ((fx>= (xac-v-raw-word-find rs-txt "warn.sorry" 0 rn) 0) (cons nil "scanner: disallowed raw warn.sorry token"))
+      (t
+       (let ((rh (xac-v-raw-hash-loop rs-txt 0 rn)))
+         (if (null (car rh))
+           rh
+           (let ((rs (xac-v-raw-setopt-loop rs-txt 0 rn)))
+             (if (null (car rs))
+               rs
+               (let ((rm (xac-v-raw-macro-loop rs-txt 0 rn mode)))
+                 (if (null (car rm))
+                   rm
+                   (xac-v-raw-forb-list rs-txt 0 rn
+                     (list "macro_rules" "syntax" "elab" "elab_rules" "notation"
+                           "infix" "infixl" "infixr" "prefix" "postfix"
+                           "initialize" "run_cmd" "run_elab" "run_meta"
+                           "Lean.Syntax" "Lean.Parser" "Lean.Elab" "Lean.Meta"
+                           "native_decide" "implemented_by" "unsafe" "extern"
+                           "unsafeBaseIO" "unsafeIO" "unsafeEIO"))))))))))))
+
+;; Skip a double-quoted Lean string literal (handling `\\` and `\"`, failing closed on EOF).
+(def- xac-v-skip-string ((s str) (i i64) (n i64)) -> (pair i64 any)
+  (cond
+    ((fx>= i n) (cons i "scanner: unterminated Lean string literal"))
+    ((fx= (at s i) 92)
+     (if (fx>= (fx+ i 1) n)
+       (cons n "scanner: dangling escape in Lean string literal")
+       (xac-v-skip-string s (fx+ i 2) n)))
+    ((fx= (at s i) 34) (cons (fx+ i 1) nil))
+    (t (xac-v-skip-string s (fx+ i 1) n))))
+
+;; True when byte `c` may legally precede a Lean ASCII character literal `'...'` (rejects `]'`, `×'`, `g'"'` seams).
+(def- xac-v-char-lit-pre-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)
+      (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44)
+      (fx= c 61) (fx= c 58) (fx= c 60) (fx= c 62)
+      (fx= c 33) (fx= c 124)))
+
+;; Scan a strict ASCII-only character literal `'c'` or standard escape (`\n`/`\t`/`\r`/`\\`/`\'`/`\"`), rejecting multi-byte or malformed literals.
+(def- xac-v-skip-ascii-char ((s str) (i i64) (n i64)) -> (pair i64 any)
+  (if (and (fx> i 0) (not (xac-v-char-lit-pre-p (at s (fx- i 1)))))
+    (cons i "scanner: disallowed prime/character-literal seam")
+    (let ((nxt (cond
+                 ((and (fx< (fx+ i 2) n)
+                       (let ((b (at s (fx+ i 1))))
+                         (and (fx>= b 32) (fx<= b 126) (not (fx= b 39)) (not (fx= b 92))))
+                       (fx= (at s (fx+ i 2)) 39))
+                  (fx+ i 3))
+                 ((and (fx< (fx+ i 3) n) (fx= (at s (fx+ i 1)) 92)
+                       (let ((b (at s (fx+ i 2))))
+                         (or (fx= b 110) (fx= b 116) (fx= b 114) (fx= b 92) (fx= b 39) (fx= b 34)))
+                       (fx= (at s (fx+ i 3)) 39))
+                  (fx+ i 4))
+                 (t -1))))
+      (cond
+        ((fx< nxt 0) (cons i "scanner: disallowed or non-ASCII Lean character literal"))
+        ((and (fx< nxt n) (or (fx= (at s nxt) 34) (fx= (at s nxt) 39)))
+         (cons nxt "scanner: disallowed quote adjacent to character literal"))
+        (t (cons nxt nil))))))
+
+;; Forbidden Lean soundness/kernel-bypass tokens rejected EVEN after a projection dot (e.g. `.native_decide`, `Lean.ofReduceBool`).
+(def- xac-v-forb-even-proj-p ((tok str)) -> bool
+  (or (equal tok "sorry") (equal tok "sorryAx") (equal tok "admit")
+      (equal tok "native_decide") (equal tok "ofReduceBool") (equal tok "ofReduceNat")
+      (equal tok "reduceBool") (equal tok "reduceNat") (equal tok "trustCompiler")
+      (equal tok "skipKernelTC") (equal tok "maxHeartbeats") (equal tok "maxRecDepth")
+      (equal tok "implemented_by") (equal tok "lcProof") (equal tok "lcUnreachable")))
+
+;; Scan the end of a Lean token identifier starting at `i`.
+(def- xac-v-scan-ident-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xac-lean-ident-char-p (at s i)))
+    (xac-v-scan-ident-end s (fx+ i 1) n)
+    i))
+
+;; Extract rest-of-line directive text after a keyword, stripping trailing `--` comments and whitespace.
+(def- xac-v-rest-of-line-clean ((s str) (i i64) (n i64)) -> (pair str i64)
+  (let* ((nl (xac-find-nl s i n))
+         (raw (sub s i nl))
+         (cm (string-find raw "--" 0))
+         (cut (if (fx>= cm 0) (sub raw 0 cm) raw)))
+    (cons (xac-trim cut) (if (fx< nl n) (fx+ nl 1) n))))
+
+;; Forbidden-anywhere Lean metaprogramming/unsoundness/out-of-profile command keywords (rejected at any indentation/depth).
+(def- xac-v-forb-cmd-p ((tok str)) -> bool
+  (or (equal tok "example") (equal tok "lemma") (equal tok "section")
+      (equal tok "include") (equal tok "omit") (equal tok "seal") (equal tok "unseal")
+      (equal tok "universe") (equal tok "universes") (equal tok "export")
+      (equal tok "prelude") (equal tok "init_quot") (equal tok "protected")
+      (equal tok "noncomputable") (equal tok "add_decl_doc") (equal tok "check_failure")
+      (equal tok "guard_msgs") (equal tok "register_option") (equal tok "run_cmd")
+      (equal tok "run_meta") (equal tok "run_elab") (equal tok "elab")
+      (equal tok "elab_rules") (equal tok "syntax") (equal tok "declare_syntax_cat")
+      (equal tok "initialize") (equal tok "builtin_initialize") (equal tok "unsafe")
+      (equal tok "partial") (equal tok "opaque") (equal tok "axiom")
+      (equal tok "implemented_by") (equal tok "extern") (equal tok "local")
+      (equal tok "scoped") (equal tok "attribute") (equal tok "macro_rules")
+      (equal tok "register_simp_attr") (equal tok "declare_aesop_rule_sets")
+      (equal tok "gen_injective_theorems") (equal tok "recommended_spelling")
+      (equal tok "simproc") (equal tok "dsimproc") (equal tok "simproc_decl") (equal tok "dsimproc_decl")
+      (equal tok "builtin_simproc") (equal tok "builtin_dsimproc")
+      (equal tok "builtin_simproc_decl") (equal tok "builtin_dsimproc_decl")
+      (equal tok "command_elab") (equal tok "term_elab") (equal tok "tactic_elab")
+      (equal tok "macro_export") (equal tok "open_scoped") (equal tok "export_syntax")
+      (equal tok "register_label_attr") (equal tok "register_builtin_option")
+      (equal tok "declare_config_elab") (equal tok "declare_command_config_elab")
+      (equal tok "declare_tactic_config_elab") (equal tok "declare_simp_like_tactic")
+      (equal tok "check_tactic") (equal tok "guard_target") (equal tok "guard_hyp")
+      (equal tok "assert_not_exists") (equal tok "assert_not_imported")
+      (equal tok "binder_predicate") (equal tok "builtin_cbv_simproc")
+      (equal tok "builtin_cbv_simproc_decl") (equal tok "builtin_grind_propagator")
+      (equal tok "cbv_simproc") (equal tok "cbv_simproc_decl") (equal tok "coinductive")
+      (equal tok "declare_bitwise_int_theorems") (equal tok "declare_bitwise_uint_theorems")
+      (equal tok "declare_command_config_elab_legacy") (equal tok "declare_config_elab_legacy")
+      (equal tok "declare_core_config_elab") (equal tok "declare_decidable_int_quantifiers")
+      (equal tok "declare_decidable_uint_quantifiers") (equal tok "declare_eval_bin")
+      (equal tok "declare_eval_bin_bitwise") (equal tok "declare_eval_bin_bool_pred")
+      (equal tok "declare_int_theorems") (equal tok "declare_sint_simprocs")
+      (equal tok "declare_term_config_elab") (equal tok "declare_uint_simprocs")
+      (equal tok "declare_uint_theorems") (equal tok "def_eval_config_item")
+      (equal tok "deprecated_module") (equal tok "deprecated_syntax")
+      (equal tok "docs_to_verso") (equal tok "elab_stx_quot")
+      (equal tok "grind_annotated") (equal tok "grind_pattern") (equal tok "grind_propagator")
+      (equal tok "init_grind_norm") (equal tok "meta") (equal tok "nonrec")
+      (equal tok "norm_cast_add_elim") (equal tok "public") (equal tok "recall")
+      (equal tok "register_error_explanation") (equal tok "register_grind_attr")
+      (equal tok "register_sym_dsimp") (equal tok "register_sym_simp")
+      (equal tok "register_sym_simp_attr") (equal tok "register_tactic_tag")
+      (equal tok "register_try") (equal tok "reprove") (equal tok "reset_grind_attrs")
+      (equal tok "set_library_suggestions") (equal tok "show_panel_widgets")
+      (equal tok "simproc_pattern") (equal tok "cbv_simproc_pattern")
+      (equal tok "builtin_simproc_pattern") (equal tok "builtin_cbv_simproc_pattern")
+      (equal tok "tactic_extension") (equal tok "test_extern") (equal tok "unif_hint")
+      (equal tok "unlock_limits") (equal tok "with_weak_namespace")
+      (equal tok "dbg_trace") (equal tok "notation") (equal tok "infix")
+      (equal tok "infixl") (equal tok "infixr") (equal tok "prefix") (equal tok "postfix")
+      (equal tok "sorry") (equal tok "sorryAx") (equal tok "admit")
+      (equal tok "native_decide") (equal tok "ofReduceBool") (equal tok "ofReduceNat")
+      (equal tok "reduceBool") (equal tok "reduceNat") (equal tok "trustCompiler")
+      (equal tok "maxHeartbeats") (equal tok "maxRecDepth")))
+
+;; Union of all Lean command keywords allowed in ANY of the three modes; when encountered outside the active
+;; mode's allowlist (even indented after a declaration or inside a block), the scanner rejects it immediately!
+(def- xac-v-any-top-cmd-p ((tok str)) -> bool
+  (or (equal tok "import") (equal tok "open") (equal tok "set_option")
+      (equal tok "namespace") (equal tok "end") (equal tok "def")
+      (equal tok "theorem") (equal tok "abbrev") (equal tok "inductive")
+      (equal tok "structure") (equal tok "class") (equal tok "instance")
+      (equal tok "mutual") (equal tok "variable") (equal tok "private")
+      (equal tok "macro") (equal tok "deriving") (equal tok "termination_by")
+      (equal tok "decreasing_by")))
+
+;; Exact per-module top-level command allowlist for column-0 depth-0 statement starters (fail-closed).
+(def- xac-v-allowed-top-cmd-p ((mode sym) (tok str)) -> bool
+  (cond
+    ((eq mode 'opt-cert)
+     (or (equal tok "import") (equal tok "open") (equal tok "set_option")
+         (equal tok "namespace") (equal tok "end") (equal tok "def") (equal tok "theorem")))
+    ((eq mode 'opt-rules)
+     (or (equal tok "namespace") (equal tok "end") (equal tok "abbrev")
+         (equal tok "inductive") (equal tok "structure") (equal tok "class")
+         (equal tok "instance") (equal tok "def") (equal tok "theorem")
+         (equal tok "private") (equal tok "macro") (equal tok "deriving")))
+    (t
+     (or (equal tok "namespace") (equal tok "end") (equal tok "inductive")
+         (equal tok "structure") (equal tok "abbrev") (equal tok "class")
+         (equal tok "instance") (equal tok "def") (equal tok "theorem")
+         (equal tok "mutual") (equal tok "variable") (equal tok "set_option")
+         (equal tok "private") (equal tok "deriving") (equal tok "termination_by")
+         (equal tok "decreasing_by")))))
+
+;; Validate a Lean `@[...]` attribute annotation strictly against the per-module allowlist.
+(def- xac-v-check-attr ((s str) (i i64) (n i64) (mode sym)) -> (pair i64 any)
+  (let ((cb (string-find s "]" (fx+ i 2))))
+    (if (fx< cb 0)
+      (cons n "scanner: unterminated Lean @[...] attribute")
+      (let ((inner (xac-trim (sub s (fx+ i 2) cb))))
+        (if (and (not (eq mode 'opt-cert))
+                 (or (equal inner "simp") (equal inner "simp, grind =")))
+          (cons (fx+ cb 1) nil)
+          (cons (fx+ cb 1) (cat "scanner: disallowed Lean attribute: @[" inner "]")))))))
+
+;; Validate a Lean `open` directive (allowed ONLY for `open AlienOptRules` in opt_cert).
+(def- xac-v-check-open ((s str) (after i64) (n i64) (mode sym)) -> (pair i64 any)
+  (let ((sk (xac-v-skip-ws-comm s after n nil)))
+    (if (not (null (cdr sk)))
+      sk
+      (let* ((rl (xac-v-rest-of-line-clean s (car sk) n))
+             (arg (car rl)))
+        (if (and (eq mode 'opt-cert) (equal arg "AlienOptRules"))
+          (cons (cdr rl) nil)
+          (cons (cdr rl) (cat "scanner: disallowed open directive: open " arg)))))))
+
+;; Validate a Lean `set_option` directive outside comments/strings against the exact allowlist.
+(def- xac-v-check-set-option ((s str) (after i64) (n i64) (mode sym)) -> (pair i64 any)
+  (let* ((sk (xac-v-skip-ws-comm s after n nil)))
+    (if (not (null (cdr sk)))
+      sk
+      (let* ((rl (xac-v-rest-of-line-clean s (car sk) n))
+             (arg (car rl)))
+        (if (and (not (eq mode 'opt-rules))
+                 (or (equal arg "linter.unusedVariables false")
+                     (equal arg "linter.unusedSectionVars false")
+                     (equal arg "linter.unusedSimpArgs false in")))
+          (cons (cdr rl) nil)
+          (cons (cdr rl) (cat "scanner: disallowed set_option directive: set_option " arg)))))))
+
+;; Validate a Lean `import` directive outside comments/strings (allowed ONLY for `import alien_opt_rules` in opt_cert).
+(def- xac-v-check-import ((s str) (after i64) (n i64) (mode sym)) -> (pair i64 any)
+  (let* ((sk (xac-v-skip-ws-comm s after n nil)))
+    (if (not (null (cdr sk)))
+      sk
+      (let* ((rl (xac-v-rest-of-line-clean s (car sk) n))
+             (arg (car rl)))
+        (if (and (eq mode 'opt-cert) (equal arg "alien_opt_rules"))
+          (cons (cdr rl) nil)
+          (cons (cdr rl) (cat "scanner: disallowed import directive: import " arg)))))))
+
+;; Validate a Lean `private` modifier outside comments/strings against the exact mode-specific theorem allowlist.
+(def- xac-v-check-private ((s str) (after i64) (n i64) (mode sym)) -> (pair i64 any)
+  (let ((sk1 (xac-v-skip-ws-comm s after n t)))
+    (if (not (null (cdr sk1)))
+      sk1
+      (let* ((j1 (car sk1))
+             (e1 (xac-v-scan-ident-end s j1 n))
+             (kw (sub s j1 e1)))
+        (if (not (equal kw "theorem"))
+          (cons e1 (cat "scanner: disallowed private declaration: private " kw))
+          (let ((sk2 (xac-v-skip-ws-comm s e1 n t)))
+            (if (not (null (cdr sk2)))
+              sk2
+              (let* ((j2 (car sk2))
+                     (e2 (xac-v-scan-ident-end s j2 n))
+                     (nm (sub s j2 e2)))
+                (cond
+                  ((fx= (len nm) 0) (cons e2 "scanner: malformed private theorem name"))
+                  ((eq mode 'opt-rules) (cons e2 nil))
+                  ((and (eq mode 'extracted) (xac-v-allowed-priv-thm-p nm)) (cons e2 nil))
+                  (t (cons e2 (cat "scanner: disallowed private theorem: " nm))))))))))))
+
+;; Validate a Lean `#...` command outside comments/strings (ONLY standalone `#print axioms <ident>` is permitted).
+(def- xac-v-check-hash-cmd ((s str) (i i64) (n i64)) -> (pair i64 any)
+  (let* ((e1 (xac-v-scan-ident-end s (fx+ i 1) n))
+         (cmd (sub s i e1)))
+    (if (not (equal cmd "#print"))
+      (cons e1 (cat "scanner: disallowed Lean #-command: " cmd))
+      (let ((sk1 (xac-v-skip-ws-comm s e1 n nil)))
+        (if (not (null (cdr sk1)))
+          sk1
+          (let* ((j1 (car sk1))
+                 (e2 (xac-v-scan-ident-end s j1 n))
+                 (subc (sub s j1 e2)))
+            (if (equal subc "axioms")
+              (cons e2 nil)
+              (cons e2 (cat "scanner: disallowed #print directive: #print " subc)))))))))
+
+;; Validate a Lean `macro` command (strictly forbidden except exact `macro "opt_guard" : tactic =>` in opt_rules).
+(def- xac-v-check-macro ((s str) (after i64) (n i64) (mode sym)) -> (pair i64 any)
+  (let ((sk (xac-v-skip-ws-comm s after n nil)))
+    (if (not (null (cdr sk)))
+      sk
+      (let* ((rl (xac-v-rest-of-line-clean s (car sk) n))
+             (arg (car rl)))
+        (if (and (eq mode 'opt-rules) (equal arg "\"opt_guard\" : tactic =>"))
+          (cons (cdr rl) nil)
+          (cons (cdr rl) (cat "scanner: disallowed Lean macro command: macro " arg)))))))
+
+;; True when byte `c` is an ASCII digit `0..9`.
+(def- xac-v-digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+;; True when `#` at index `i` is a valid BitVec width suffix (preceded by numeric literal, followed by decimal digit).
+(def- xac-v-bitvec-hash-p ((s str) (i i64) (n i64) (prev-num bool)) -> bool
+  (and prev-num (fx< (fx+ i 1) n) (xac-v-digit-p (at s (fx+ i 1)))))
+
+;; Scan the end of a numeric literal (`0x...`, `0b...`, `0o...`, or decimal digits) starting at `i`.
+(def- xac-v-scan-num-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((c (at s i)))
+             (or (xac-v-digit-p c) (fx= c 95)
+                 (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))
+                 (fx= c 120) (fx= c 88) (fx= c 111) (fx= c 79))))
+    (xac-v-scan-num-end s (fx+ i 1) n)
+    i))
+
+;; True when top-level command `tok` is a single-line header command after which the next line (even indented) starts a new command.
+(def- xac-v-top-single-line-cmd-p ((tok str)) -> bool
+  (or (equal tok "namespace") (equal tok "end") (equal tok "variable")
+      (equal tok "import") (equal tok "open") (equal tok "set_option")))
+
+;; Validate a scanned identifier/keyword token against per-module allowlist and command/modifier grammars.
+(def- xac-v-scan-ident-step ((s str) (i i64) (en i64) (n i64) (mode sym) (at-bol bool)
+                             (col0 bool) (top-stmt bool) (depth i64)) -> (xac-Result any)
+  (let* ((tok (sub s i en))
+         (is-proj (and (fx> i 0) (fx= (at s (fx- i 1)) 46)))
+         (need-top (and at-bol (fx= depth 0) (or col0 top-stmt)))
+         (next-ts (if need-top (xac-v-top-single-line-cmd-p tok) top-stmt)))
+    (cond
+      ((and (fx< en n) (fx= (at s en) 34))
+       (cons nil (cat "scanner: disallowed identifier adjacent to string literal: " tok)))
+      ((and (fx> en i) (fx= (at s (fx- en 1)) 39) (fx< en n) (fx= (at s en) 39))
+       (cons nil (cat "scanner: disallowed prime adjacent to quote: " tok)))
+      ((xac-v-forb-even-proj-p tok)
+       (cons nil (cat "scanner: disallowed Lean unsoundness token: " tok)))
+      (is-proj (xac-v-scan-lean-st s en n mode nil nil top-stmt depth nil))
+      ((and need-top (not (xac-v-allowed-top-cmd-p mode tok)))
+       (cons nil (cat "scanner: out-of-profile top-level Lean command: " tok)))
+      ((and (xac-v-any-top-cmd-p tok) (not (xac-v-allowed-top-cmd-p mode tok)))
+       (cons nil (cat "scanner: out-of-profile Lean command for mode: " tok)))
+      ((xac-v-forb-cmd-p tok)
+       (cons nil (cat "scanner: disallowed Lean command/modifier: " tok)))
+      ((equal tok "set_option")
+       (let ((r (xac-v-check-set-option s en n mode)))
+         (if (not (null (cdr r))) (cons nil (cdr r))
+           (xac-v-scan-lean-st s (car r) n mode t t t depth nil))))
+      ((equal tok "import")
+       (let ((r (xac-v-check-import s en n mode)))
+         (if (not (null (cdr r))) (cons nil (cdr r))
+           (xac-v-scan-lean-st s (car r) n mode t t t depth nil))))
+      ((equal tok "open")
+       (let ((r (xac-v-check-open s en n mode)))
+         (if (not (null (cdr r))) (cons nil (cdr r))
+           (xac-v-scan-lean-st s (car r) n mode t t t depth nil))))
+      ((equal tok "private")
+       (let ((r (xac-v-check-private s en n mode)))
+         (if (not (null (cdr r))) (cons nil (cdr r))
+           (xac-v-scan-lean-st s (car r) n mode nil nil nil depth nil))))
+      ((equal tok "macro")
+       (let ((r (xac-v-check-macro s en n mode)))
+         (if (not (null (cdr r))) (cons nil (cdr r))
+           (xac-v-scan-lean-st s (car r) n mode t t nil depth nil))))
+      (t (xac-v-scan-lean-st s en n mode nil nil next-ts depth nil)))))
+
+;; Match longest multi-character Lean 4.36.0 ASCII symbol token starting with `<` (`60`) in O(1).
+(def- xac-v-match-lt-tok ((s str) (i i64) (rem i64)) -> i64
+  (cond
+    ((and (fx>= rem 5)
+          (let ((t5 (sub s i (fx+ i 5))))
+            (or (equal t5 "<...*") (equal t5 "<...<") (equal t5 "<...="))))
+     5)
+    ((and (fx>= rem 4)
+          (let ((t4 (sub s i (fx+ i 4))))
+            (or (equal t4 "<&&>") (equal t4 "<...") (equal t4 "<:+:") (equal t4 "<||>"))))
+     4)
+    ((and (fx>= rem 3)
+          (let ((t3 (sub s i (fx+ i 3))))
+            (or (equal t3 "<$>") (equal t3 "<&>") (equal t3 "<*>") (equal t3 "<+:")
+                (equal t3 "<->") (equal t3 "<:+") (equal t3 "<;>") (equal t3 "<<<")
+                (equal t3 "<=<") (equal t3 "<|>"))))
+     3)
+    ((and (fx>= rem 2)
+          (let ((t2 (sub s i (fx+ i 2))))
+            (or (equal t2 "<*") (equal t2 "<-") (equal t2 "<=") (equal t2 "<|"))))
+     2)
+    (t 0)))
+
+;; Match longest multi-character Lean 4.36.0 ASCII symbol token at `s[i..n)` across the complete 79-token
+;; Lean 4.36.0 `Parser.parserExtension` ASCII symbol table (dispatched on byte 0 in O(1); comments `--`/`/-`,
+;; `@[`, `#[`, and delimiter openers are handled prior to reaching this branch).
+(def- xac-v-match-lean-sym-tok ((s str) (i i64) (n i64)) -> i64
+  (let ((c (at s i))
+        (rem (fx- n i)))
+    (cond
+      ((fx= c 60) (xac-v-match-lt-tok s i rem))
+      ((fx= c 33)
+       (cond ((and (fx>= rem 3) (equal (sub s i (fx+ i 3)) "!~>")) 3)
+             ((and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "!=")) 2) (t 0)))
+      ((fx= c 38)
+       (cond ((and (fx>= rem 3) (equal (sub s i (fx+ i 3)) "&&&")) 3)
+             ((and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "&&")) 2) (t 0)))
+      ((fx= c 42)
+       (cond ((and (fx>= rem 5) (let ((t5 (sub s i (fx+ i 5)))) (or (equal t5 "*...*") (equal t5 "*...<") (equal t5 "*...=")))) 5)
+             ((and (fx>= rem 4) (equal (sub s i (fx+ i 4)) "*...")) 4)
+             ((and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "*>")) 2) (t 0)))
+      ((fx= c 43) (if (and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "++")) 2 0))
+      ((fx= c 44)
+       (cond ((and (fx>= rem 4) (let ((t4 (sub s i (fx+ i 4)))) (or (equal t4 ",*,?") (equal t4 ",+,?")))) 4)
+             ((and (fx>= rem 2) (let ((t2 (sub s i (fx+ i 2)))) (or (equal t2 ",*") (equal t2 ",+")))) 2) (t 0)))
+      ((fx= c 45) (if (and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "->")) 2 0))
+      ((fx= c 46)
+       (cond ((and (fx>= rem 4) (let ((t4 (sub s i (fx+ i 4)))) (or (equal t4 "...*") (equal t4 "...<") (equal t4 "...=")))) 4)
+             ((and (fx>= rem 3) (equal (sub s i (fx+ i 3)) "...")) 3)
+             ((and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "..")) 2) (t 0)))
+      ((fx= c 47)
+       (if (and (fx>= rem 2) (let ((t2 (sub s i (fx+ i 2)))) (or (equal t2 "//") (equal t2 "/\\")))) 2 0))
+      ((fx= c 58)
+       (cond ((and (fx>= rem 3) (equal (sub s i (fx+ i 3)) ":=~")) 3)
+             ((and (fx>= rem 2) (let ((t2 (sub s i (fx+ i 2)))) (or (equal t2 "::") (equal t2 ":=") (equal t2 ":~")))) 2) (t 0)))
+      ((fx= c 59) (if (and (fx>= rem 2) (equal (sub s i (fx+ i 2)) ";*")) 2 0))
+      ((fx= c 61)
+       (cond ((and (fx>= rem 3) (let ((t3 (sub s i (fx+ i 3)))) (or (equal t3 "=/=") (equal t3 "=<<") (equal t3 "=?=")))) 3)
+             ((and (fx>= rem 2) (let ((t2 (sub s i (fx+ i 2)))) (or (equal t2 "==") (equal t2 "=>") (equal t2 "=~")))) 2) (t 0)))
+      ((fx= c 62)
+       (cond ((and (fx>= rem 3) (let ((t3 (sub s i (fx+ i 3)))) (or (equal t3 ">=>") (equal t3 ">>=") (equal t3 ">>>")))) 3)
+             ((and (fx>= rem 2) (let ((t2 (sub s i (fx+ i 2)))) (or (equal t2 ">=") (equal t2 ">>")))) 2) (t 0)))
+      ((fx= c 64) (if (and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "@&")) 2 0))
+      ((fx= c 92) (if (and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "\\/")) 2 0))
+      ((fx= c 94)
+       (cond ((and (fx>= rem 3) (equal (sub s i (fx+ i 3)) "^^^")) 3)
+             ((and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "^^")) 2) (t 0)))
+      ((fx= c 124)
+       (cond ((and (fx>= rem 3) (let ((t3 (sub s i (fx+ i 3)))) (or (equal t3 "|>.") (equal t3 "|||")))) 3)
+             ((and (fx>= rem 2) (let ((t2 (sub s i (fx+ i 2)))) (or (equal t2 "|*") (equal t2 "|>") (equal t2 "||")))) 2) (t 0)))
+      ((fx= c 126)
+       (cond ((and (fx>= rem 3) (equal (sub s i (fx+ i 3)) "~~~")) 3)
+             ((and (fx>= rem 2) (equal (sub s i (fx+ i 2)) "~>")) 2) (t 0)))
+      (t 0))))
+
+;; Full fail-closed stateful Lean 4 lexer and command/attribute/option profile scanner across all three modules.
+;; Checks `--` and `/-` comments FIRST (matching Lean 4.36.0 `whitespace`), then longest-match symbol tokens,
+;; rejects exotic Lean lexer constructs never emitted by Alien (guillemets `«...»`, raw strings `r"..."`/`r#...`,
+;; interpolated strings `!"..."`, non-ASCII/malformed character literals, and prime/quote seams), handles 3-byte
+;; `/--` and `/-!` doc-comment openers, and enforces indentation-independent top-level command allowlists.
+(def- xac-v-scan-lean-st ((s str) (i i64) (n i64) (mode sym) (at-bol bool) (col0 bool)
+                          (top-stmt bool) (depth i64) (prev-num bool)) -> (xac-Result any)
+  (if (fx>= i n)
+    (cons t nil)
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 10) (xac-v-scan-lean-st s (fx+ i 1) n mode t t top-stmt depth nil))
+        ((or (fx= c 32) (fx= c 9) (fx= c 13))
+         (xac-v-scan-lean-st s (fx+ i 1) n mode at-bol (if (fx= c 13) col0 nil) top-stmt depth nil))
+        ;; Line comment `-- ... \n` (checked BEFORE symbol tokens, matching Lean 4.36.0 `whitespace`)
+        ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 45))
+         (let ((nl (xac-find-nl s (fx+ i 2) n)))
+           (xac-v-scan-lean-st s (if (fx< nl n) (fx+ nl 1) n) n mode t t top-stmt depth nil)))
+        ;; Nested block / doc comment `/-`, `/--`, `/-! ... -/` (3-byte step for `/--` and `/-!` prevents `/--/` desync)
+        ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 45))
+         (let* ((step (if (and (fx< (fx+ i 2) n)
+                               (or (fx= (at s (fx+ i 2)) 45) (fx= (at s (fx+ i 2)) 33)))
+                        3 2))
+                (r (xac-v-skip-bcomment s (fx+ i step) n 1)))
+           (if (not (null (cdr r))) (cons nil (cdr r))
+             (xac-v-scan-lean-st s (car r) n mode at-bol nil top-stmt depth nil))))
+        ;; Reject guillemet identifiers `«` (`0xC2 0xAB`) and `»` (`0xC2 0xBB`) outright outside strings/comments.
+        ((and (fx= c 194) (fx< (fx+ i 1) n) (or (fx= (at s (fx+ i 1)) 171) (fx= (at s (fx+ i 1)) 187)))
+         (cons nil (cat "scanner: disallowed Lean guillemet identifier at offset " (str i))))
+        ;; `@[...]` attribute annotation (begins a declaration, clearing `top-stmt`)
+        ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 91))
+         (let ((r (xac-v-check-attr s i n mode)))
+           (if (not (null (cdr r))) (cons nil (cdr r))
+             (xac-v-scan-lean-st s (car r) n mode nil nil nil depth nil))))
+        ;; Reject all interpolated strings `!"..."` (`s!"..."`, `m!"..."`, `f!"..."`, custom `x!"..."`) outright.
+        ((and (fx= c 33) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 34))
+         (cons nil (cat "scanner: disallowed Lean interpolated string literal at offset " (str i))))
+        ;; Reject all raw strings `r"..."` and `r#*"..."#*` at token start outright.
+        ((and (fx= c 114) (fx< (fx+ i 1) n)
+              (or (fx= i 0) (not (xac-lean-ident-char-p (at s (fx- i 1)))))
+              (or (fx= (at s (fx+ i 1)) 34) (fx= (at s (fx+ i 1)) 35)))
+         (cons nil (cat "scanner: disallowed Lean raw string literal at offset " (str i))))
+        ;; Plain double-quoted string literal `"..."`
+        ((fx= c 34)
+         (let ((r (xac-v-skip-string s (fx+ i 1) n)))
+           (if (not (null (cdr r))) (cons nil (cdr r))
+             (xac-v-scan-lean-st s (car r) n mode nil nil top-stmt depth nil))))
+        ;; Strict ASCII-only character literal `'c'` or standard escape; fails closed on `'α'`, `'«'`, `]'`, `×'`, unclosed `'`.
+        ((fx= c 39)
+         (let ((r (xac-v-skip-ascii-char s i n)))
+           (if (not (null (cdr r))) (cons nil (cdr r))
+             (xac-v-scan-lean-st s (car r) n mode nil nil top-stmt depth nil))))
+        ;; Delimiter tracking
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (xac-v-scan-lean-st s (fx+ i 1) n mode nil nil top-stmt (fx+ depth 1) nil))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (xac-v-scan-lean-st s (fx+ i 1) n mode nil nil top-stmt (if (fx> depth 0) (fx- depth 1) 0) nil))
+        ;; `#`: BitVec literal suffix ONLY after numeric literal + followed by digit; `#"` rejected; `#<alpha>` must be `#print axioms`
+        ((fx= c 35)
+         (cond
+           ((xac-v-bitvec-hash-p s i n prev-num)
+            (xac-v-scan-lean-st s (xac-v-scan-num-end s (fx+ i 1) n) n mode nil nil top-stmt depth nil))
+           ((and (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 34))
+            (cons nil (cat "scanner: disallowed Lean #\" token at offset " (str i))))
+           ((and (fx< (fx+ i 1) n)
+                 (let ((c1 (at s (fx+ i 1))))
+                   (or (and (fx>= c1 65) (fx<= c1 90)) (and (fx>= c1 97) (fx<= c1 122)))))
+            (if (or (fx> depth 0) (not col0)
+                    (and (fx> i 0) (xac-lean-ident-char-p (at s (fx- i 1)))))
+              (cons nil (cat "scanner: disallowed embedded Lean #-command at offset " (str i)))
+              (let ((r (xac-v-check-hash-cmd s i n)))
+                (if (not (null (cdr r))) (cons nil (cdr r))
+                  (xac-v-scan-lean-st s (car r) n mode nil nil t depth nil)))))
+           (t (xac-v-scan-lean-st s (fx+ i 1) n mode nil nil top-stmt depth nil))))
+        ;; Numeric literal (sets `prev-num = t` for BitVec `0x55#8`)
+        ((xac-v-digit-p c)
+         (xac-v-scan-lean-st s (xac-v-scan-num-end s i n) n mode nil nil top-stmt depth t))
+        ;; Identifier / keyword token
+        ((xac-lean-ident-char-p c)
+         (xac-v-scan-ident-step s i (xac-v-scan-ident-end s i n) n mode at-bol col0 top-stmt depth))
+        (t
+         (let ((st-len (xac-v-match-lean-sym-tok s i n)))
+           (xac-v-scan-lean-st s (fx+ i (if (fx> st-len 0) st-len 1)) n mode nil nil top-stmt depth nil)))))))
+
+;; Entrypoint for the fail-closed Lean 4 command/attribute/option profile scanner across all three modules.
+;; Runs the full stateful lexer/grammar scanner first (exercising exact lexer diagnostics), followed by the
+;; lexer-independent raw safety guard (rejecting kernel-bypass tokens, raw `#`-commands, `set_option`, and metaprogramming).
+(def- xac-v-scan-lean-profile ((s str) (i i64) (n i64) (mode sym)) -> (xac-Result any)
+  (let ((st (xac-v-scan-lean-st s i n mode t t t 0 nil)))
+    (if (null (car st))
+      st
+      (xac-v-raw-safety-guard s i n mode))))
+
+;; ============================================================================
+;; Section 2: Full-Row Obligation-Inventory & Compiler AIR Cross-Check
+;; ============================================================================
+
+;; Normalize a trait symbol `sym` in module `cur-mod`, resolving `:as`, `:only`, and open imports via export-aware `lex-env`.
+(def- xac-v-norm-trait ((sym any) (cur-mod any) (lex-env any)) -> str
+  (tv/tv-resolve-trait sym cur-mod lex-env))
+
+;; Extract parameter-variable set and prerequisite bounds from a parameterized impl binder list `((a B) ...)` or `(a ...)`.
+(def- xac-v-parse-pimpl-binders ((bs any) (cur-mod any) (lex-env any)
+                                 (tvars (map str bool)) (bounds (list any))) -> (pair (map str bool) (list any))
+  (if (not (pairp bs))
+    (cons tvars (reverse bounds))
+    (let ((b (car bs)))
+      (cond
+        ((and (symbolp b) (not (null b)))
+         (xac-v-parse-pimpl-binders (cdr bs) cur-mod lex-env (put tvars (string-downcase (str b)) t) bounds))
+        ((and (pairp b) (symbolp (car b)) (not (null (car b))))
+         (let* ((vn (string-downcase (str (car b))))
+                (bs1 (xac-v-pimpl-var-bounds vn (cdr b) cur-mod lex-env bounds)))
+           (xac-v-parse-pimpl-binders (cdr bs) cur-mod lex-env (put tvars vn t) bs1)))
+        (t (xac-v-parse-pimpl-binders (cdr bs) cur-mod lex-env tvars bounds))))))
+
+;; Extract `(trait-qual tvar)` prerequisite bounds from one parameterized impl binder.
+(def- xac-v-pimpl-var-bounds ((vn str) (ts any) (cur-mod any) (lex-env any) (acc (list any))) -> (list any)
+  (if (not (pairp ts))
+    acc
+    (let ((tr (car ts)))
+      (xac-v-pimpl-var-bounds vn (cdr ts) cur-mod lex-env
+        (if (and (symbolp tr) (not (null tr)))
+          (cons (list (xac-v-norm-trait tr cur-mod lex-env) (sym vn)) acc)
+          acc)))))
+
+;; Collect associated `:type` names declared in a trait body into `assocs` (`assoc-low -> trait-low`).
+(def- xac-v-collect-trait-assocs ((ms any) (tlow str) (assocs (map str str))) -> (map str str)
+  (if (not (pairp ms))
+    assocs
+    (let ((m (car ms)))
+      (if (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) ":type")
+               (pairp (cdr m)) (symbolp (cadr m)))
+        (let* ((anm (string-downcase (str (cadr m))))
+               (qanm (xac-v-trait-mod-qual tlow anm)))
+          (xac-v-collect-trait-assocs (cdr ms) tlow (put (put assocs anm tlow) qanm tlow)))
+        (xac-v-collect-trait-assocs (cdr ms) tlow assocs)))))
+
+;; Collect `(:type Assoc Ty)` associated-type bindings from an impl body into `abinds` (`assoc-low -> ty-ast`).
+(def- xac-v-collect-impl-abinds ((ms any) (tlow str) (abinds (map str any))) -> (map str any)
+  (if (not (pairp ms))
+    abinds
+    (let ((m (car ms)))
+      (if (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) ":type")
+               (pairp (cdr m)) (symbolp (cadr m)) (pairp (cddr m)))
+        (let* ((anm (string-downcase (str (cadr m))))
+               (qanm (xac-v-trait-mod-qual tlow anm))
+               (rhs (if (and (symbolp (nth 2 m)) (equal (str (nth 2 m)) "=") (pairp (cdr (cddr m))))
+                      (nth 3 m)
+                      (nth 2 m))))
+          (xac-v-collect-impl-abinds (cdr ms) tlow (put (put abinds anm rhs) qanm rhs)))
+        (xac-v-collect-impl-abinds (cdr ms) tlow abinds)))))
+
+;; Pass 1: collect trait families (`tfam`), unqualified base-name aliases (`talias`), and associated-type map (`assocs`).
+(def- xac-v-scan-traits-pass ((forms any) (cur-mod any) (tfam (map str str)) (talias (map str str))
+                              (assocs (map str str))) -> (vec any)
+  (if (not (pairp forms))
+    (vec tfam talias assocs)
+    (let ((f (car forms)) (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+         (let ((sub (xac-v-scan-traits-pass (cddr f) (string-downcase (str (cadr f))) tfam talias assocs)))
+           (xac-v-scan-traits-pass rem cur-mod (at sub 0) (at sub 1) (at sub 2))))
+        ((and (pairp f) (eq (car f) 'trait) (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+         (let* ((hdr (cadr f))
+                (tlow (xac-v-qual-sym (car hdr) cur-mod))
+                (base (string-downcase (str (car hdr))))
+                (is-t15 (or (fx> (xac-proper-list-len-loop (cdr hdr) 0) 1)
+                            (xac-v-trait-has-assoc-p (cddr f))))
+                (ta1 (if (has talias base) (put talias base "") (put talias base tlow)))
+                (as1 (xac-v-collect-trait-assocs (cddr f) tlow assocs)))
+           (xac-v-scan-traits-pass rem cur-mod (put tfam tlow (if is-t15 "t15" "t9c")) ta1 as1)))
+        (t (xac-v-scan-traits-pass rem cur-mod tfam talias assocs))))))
+
+;; Reverse-append helper for structural discrimination-tree candidate accumulation.
+(def- xac-v-rev-append ((xs (list vec)) (acc (list vec))) -> (list vec)
+  (if (null xs) acc (xac-v-rev-append (cdr xs) (cons (car xs) acc))))
+
+;; Insert parameterized impl record `rec` into structural discrimination-tree node `#(exact-map wild-node entries)`
+;; walking worklist `wl` of remaining type AST subterms. Concrete constructors `(Ctor a1..ak)` key on `"ctor\0k"`
+;; pushing `a1..ak` onto `wl`; 0-arity atoms key on `"atom\00"`; pattern type variables branch into `wild-node`.
+;; Ensures `O(size(pat))` insert and `O(visited_trie_nodes + matched_candidates)` lookup across arbitrary nesting depth
+;; (traversing both exact-head and wildcard branches and enumerating matched candidates).
+(def- xac-v-dt-insert ((nd any) (wl any) (tvars (map str bool)) (rec vec)) -> vec
+  (let* ((em (if (null nd) (map) (at nd 0)))
+         (wn (if (null nd) nil (at nd 1)))
+         (es (if (null nd) nil (at nd 2))))
+    (if (not (pairp wl))
+      (vec em wn (cons rec es))
+      (let ((cur (car wl)) (rest (cdr wl)))
+        (cond
+          ((and (symbolp cur) (not (null cur)))
+           (let ((nm (string-downcase (str cur))))
+             (if (and (not (null tvars)) (has tvars nm))
+               (vec em (xac-v-dt-insert wn rest tvars rec) es)
+               (let ((k (cat nm "\00")))
+                 (vec (put em k (xac-v-dt-insert (get-or em k nil) rest tvars rec)) wn es)))))
+          ((and (pairp cur) (symbolp (car cur)) (not (null (car cur))))
+           (let* ((args (cdr cur))
+                  (k (cat (string-downcase (str (car cur))) "\0" (str (xac-proper-list-len-loop args 0)))))
+             (vec (put em k (xac-v-dt-insert (get-or em k nil) (append args rest) tvars rec)) wn es)))
+          (t (vec em (xac-v-dt-insert wn rest tvars rec) es)))))))
+
+;; Query structural discrimination tree `nd` for all parameterized impl records potentially unifiable with worklist `wl`.
+;; Traverses both wildcard branches (skipping `cur` in O(1)) and exact constructor/atom branches in O(size(query)).
+(def- xac-v-dt-query ((nd any) (wl any) (acc (list vec))) -> (list vec)
+  (cond
+    ((null nd) acc)
+    ((not (pairp wl)) (xac-v-rev-append (at nd 2) acc))
+    (t
+     (let* ((cur (car wl))
+            (rest (cdr wl))
+            (acc1 (xac-v-dt-query (at nd 1) rest acc)))
+       (cond
+         ((and (symbolp cur) (not (null cur)))
+          (xac-v-dt-query (get-or (at nd 0) (cat (string-downcase (str cur)) "\00") nil) rest acc1))
+         ((and (pairp cur) (symbolp (car cur)) (not (null (car cur))))
+          (let* ((args (cdr cur))
+                 (k (cat (string-downcase (str (car cur))) "\0" (str (xac-proper-list-len-loop args 0)))))
+            (xac-v-dt-query (get-or (at nd 0) k nil) (append args rest) acc1)))
+         (t acc1))))))
+
+;; Insert a parameterized impl record `rec` into per-trait structural discrimination tree map `pimpls`.
+(def- xac-v-pimpl-put ((pimpls (map str any)) (tr str) (pats any) (tvars (map str bool)) (rec vec)) -> (map str any)
+  (put pimpls tr (xac-v-dt-insert (get-or pimpls tr nil) pats tvars rec)))
+
+;; Retrieve candidate parameterized impls for `(tlow, tnorm, ty-asts)` via structural discrimination tree in
+;; `O(visited_trie_nodes + matched_candidates)` (visiting exact-head and wildcard branches).
+(def- xac-v-pimpl-cands ((pimpls (map str any)) (tlow str) (tnorm str) (ty-asts any)) -> (list vec)
+  (let ((rt
+          (cond
+            ((has pimpls tnorm) (get pimpls tnorm))
+            ((has pimpls tlow) (get pimpls tlow))
+            (t nil))))
+    (xac-v-dt-query rt ty-asts nil)))
+
+;; Pass 2: collect constrained generics (`gens`), concrete impls (`cimpls`: `"tlow:tysexp" -> abinds-map`),
+;; and per-trait structural discrimination trees (`pimpls`: `tlow -> trie of #(tvars pats bounds pat-sexp tlow-raw abinds)`).
+(def- xac-v-scan-src-decls-pass ((forms any) (cur-mod any) (tfam (map str str)) (lex-env any)
+                                 (assocs (map str str)) (gens (map str vec)) (cimpls (map str any))
+                                 (pimpls (map str any))) -> (vec any)
+  (if (not (pairp forms))
+    (vec tfam gens cimpls pimpls lex-env assocs)
+    (let ((f (car forms)) (rem (cdr forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (symbolp (cadr f)) (pairp (cddr f)))
+         (let ((sub (xac-v-scan-src-decls-pass (cddr f) (string-downcase (str (cadr f))) tfam lex-env assocs gens cimpls pimpls)))
+           (xac-v-scan-src-decls-pass rem cur-mod tfam lex-env assocs (at sub 1) (at sub 2) (at sub 3))))
+        ((and (pairp f) (eq (car f) 'impl) (pairp (cdr f)))
+         (let* ((is-p (xac-v-param-impl-p f))
+                (hdr (if is-p (nth 2 f) (cadr f)))
+                (body (if is-p (cdr (cddr f)) (cddr f))))
+           (if (and (pairp hdr) (symbolp (car hdr)))
+             (let* ((tlow-raw (xac-v-qual-sym (car hdr) cur-mod))
+                    (tlow (xac-v-norm-trait (car hdr) cur-mod lex-env))
+                    (tsexp (string-downcase (format-sexp (cdr hdr))))
+                    (abinds (xac-v-collect-impl-abinds body tlow (map))))
+               (if is-p
+                 (let* ((pb (xac-v-parse-pimpl-binders (cadr f) cur-mod lex-env (map) nil))
+                        (rec (vec (car pb) (cdr hdr) (cdr pb) tsexp tlow-raw abinds))
+                        (p1 (xac-v-pimpl-put pimpls tlow (cdr hdr) (car pb) rec))
+                        (p2 (if (equal tlow tlow-raw) p1 (xac-v-pimpl-put p1 tlow-raw (cdr hdr) (car pb) rec))))
+                   (xac-v-scan-src-decls-pass rem cur-mod tfam lex-env assocs gens cimpls p2))
+                 (let* ((k1 (cat tlow ":" tsexp))
+                        (k2 (cat tlow-raw ":" tsexp))
+                        (c1 (put (put cimpls k1 abinds) k2 abinds)))
+                   (xac-v-scan-src-decls-pass rem cur-mod tfam lex-env assocs gens c1 pimpls))))
+             (xac-v-scan-src-decls-pass rem cur-mod tfam lex-env assocs gens cimpls pimpls))))
+        ((and (pairp f) (xac-v-def-head-p (car f)) (xac-v-constrained-gen-p f))
+         (let* ((hdr (cadr f))
+                (glow (xac-v-qual-sym (car hdr) cur-mod))
+                (gi (xac-v-parse-gen-hdr (cdr hdr) cur-mod tfam lex-env)))
+           (xac-v-scan-src-decls-pass rem cur-mod tfam lex-env assocs (put gens glow gi) cimpls pimpls)))
+        (t (xac-v-scan-src-decls-pass rem cur-mod tfam lex-env assocs gens cimpls pimpls))))))
+
+;; Scan parsed `*_pruned.aln` forms into indexed declarations `#(tfam gens cimpls pimpls lex-env assocs)`.
+(def- xac-v-scan-src-decls ((forms any)) -> (vec any)
+  (let* ((tp (xac-v-scan-traits-pass forms nil (map) (map) (map)))
+         (tfam (at tp 0))
+         (lex-env (tv/tv-build-lex-env forms))
+         (assocs (at tp 2)))
+    (xac-v-scan-src-decls-pass forms nil tfam lex-env assocs (map) (map) (map))))
+
+;; True when a trait body declares an associated `:type` member (T15 trait).
+(def- xac-v-trait-has-assoc-p ((ms any)) -> bool
+  (cond
+    ((not (pairp ms)) nil)
+    ((and (pairp (car ms)) (symbolp (car (car ms))) (equal (string-downcase (str (car (car ms)))) ":type")) t)
+    (t (xac-v-trait-has-assoc-p (cdr ms)))))
+
+;; Extract normalized `(tlow arg-ast ...)` constraint list from `:where` clauses or T9C `(a T1 T2)` binders.
+(def- xac-v-t9c-extract-cs ((xs any) (cur-mod any) (lex-env any) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    (reverse acc)
+    (let ((x (car xs)))
+      (if (and (pairp x) (symbolp (car x)) (not (null (car x))))
+        (xac-v-t9c-extract-cs (cdr xs) cur-mod lex-env
+          (xac-v-t9c-var-cs (car x) (cdr x) cur-mod lex-env acc))
+        (xac-v-t9c-extract-cs (cdr xs) cur-mod lex-env acc)))))
+
+;; Extract `(trait-qual var)` constraints from one T9C `(a T1 T2)` binder.
+(def- xac-v-t9c-var-cs ((vsym any) (ts any) (cur-mod any) (lex-env any) (acc (list any))) -> (list any)
+  (if (not (pairp ts))
+    acc
+    (let ((tr (car ts)))
+      (xac-v-t9c-var-cs vsym (cdr ts) cur-mod lex-env
+        (if (and (symbolp tr) (not (null tr)))
+          (cons (list (xac-v-norm-trait tr cur-mod lex-env) vsym) acc)
+          acc)))))
+
+;; Extract normalized `(trait-qual arg ...)` AND `(= lhs rhs)` constraints from a `:where` clause list.
+(def- xac-v-where-extract-cs ((cs any) (cur-mod any) (lex-env any) (acc (list any))) -> (list any)
+  (if (not (pairp cs))
+    (reverse acc)
+    (let ((c (car cs)))
+      (cond
+        ((and (pairp c) (symbolp (car c)) (equal (string-downcase (str (car c))) "=")
+              (pairp (cdr c)) (pairp (cddr c)) (null (cdr (cddr c))))
+         (xac-v-where-extract-cs (cdr cs) cur-mod lex-env (cons (list '= (cadr c) (nth 2 c)) acc)))
+        ((and (pairp c) (symbolp (car c)))
+         (xac-v-where-extract-cs (cdr cs) cur-mod lex-env
+           (cons (cons (xac-v-norm-trait (car c) cur-mod lex-env) (cdr c)) acc)))
+        (t (xac-v-where-extract-cs (cdr cs) cur-mod lex-env acc))))))
+
+;; Convert pre-`:where` shorthand `(a T1 T2)` binders into raw `(T1 a) (T2 a)` constraint forms matching `xal-t15-pre-vars`.
+(def- xac-v-pre-shorthand-raw ((ps any) (acc (list any))) -> (list any)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xac-v-pre-shorthand-raw (cdr ps)
+        (if (and (pairp p) (symbolp (car p)) (pairp (cdr p)))
+          (xac-v-pre-shorthand-one (car p) (cdr p) acc)
+          acc)))))
+
+;; Push `(tr vsym)` raw constraint forms for one shorthand binder `(vsym tr ...)`.
+(def- xac-v-pre-shorthand-one ((vsym any) (trs any) (acc (list any))) -> (list any)
+  (if (not (pairp trs))
+    acc
+    (xac-v-pre-shorthand-one vsym (cdr trs)
+      (if (and (symbolp (car trs)) (not (null (car trs))))
+        (cons (list (car trs) vsym) acc)
+        acc))))
+
+;; Parse constrained generic header tail into `#(fam hdr-cvars lean-cvars cs-list)`.
+;; Handles pure T9C `((a T) ...)`, pure `:where`, AND mixed `(a Mark) :where (Seq a) (= (Elem a) i64)` headers
+;; matching `xal-t15-pre-vars` + `:where` concatenation identically.
+(def- xac-v-parse-gen-hdr ((tail any) (cur-mod any) (tfam (map str str)) (lex-env any)) -> vec
+  (let ((wp (xac-v-split-where tail nil)))
+    (if (not (null (cdr wp)))
+      (let* ((alltp (xac-v-hdr-tvars (car wp) nil))
+             (sh-raw (xac-v-pre-shorthand-raw (car wp) nil))
+             (all-cs (append sh-raw (cdr wp)))
+             (t15-cvars (tv/tv-t15-cs-vars all-cs alltp nil))
+             (hdr-cvars (xac-v-filter-in alltp t15-cvars nil))
+             (is-t15 (xac-v-cs-any-t15-p all-cs cur-mod tfam lex-env))
+             (norm-cs (xac-v-where-extract-cs all-cs cur-mod lex-env nil)))
+        (vec (if is-t15 "t15" "t9c") hdr-cvars (if is-t15 t15-cvars hdr-cvars) norm-cs))
+      (let* ((sh-raw (xac-v-pre-shorthand-raw tail nil))
+             (is-t15 (xac-v-cs-any-t15-p sh-raw cur-mod tfam lex-env))
+             (cvars (xac-v-t9c-hdr-cvars tail nil))
+             (norm-cs (xac-v-t9c-extract-cs tail cur-mod lex-env nil)))
+        (vec (if is-t15 "t15" "t9c") cvars cvars norm-cs)))))
+
+;; Split a generic header tail at `:where` into `(pre-params . where-constraints)`.
+(def- xac-v-split-where ((xs any) (pre any)) -> (pair any any)
+  (cond
+    ((not (pairp xs)) (cons (reverse pre) nil))
+    ((and (symbolp (car xs)) (equal (string-downcase (str (car xs))) ":where"))
+     (cons (reverse pre) (cdr xs)))
+    (t (xac-v-split-where (cdr xs) (cons (car xs) pre)))))
+
+;; Collect lowercased type-parameter variable names declared before `:where`.
+(def- xac-v-hdr-tvars ((xs any) (acc (list str))) -> (list str)
+  (if (not (pairp xs)) (reverse acc)
+    (let ((x (car xs)))
+      (xac-v-hdr-tvars (cdr xs)
+        (cond
+          ((and (symbolp x) (not (null x)) (not (xac-bang-sym-p x)))
+           (cons (string-downcase (str x)) acc))
+          ((and (pairp x) (symbolp (car x)) (not (null (car x))))
+           (cons (string-downcase (str (car x))) acc))
+          (t acc))))))
+
+;; Collect lowercased constrained type-parameter variable names from T9C `(a T)` binders.
+(def- xac-v-t9c-hdr-cvars ((xs any) (acc (list str))) -> (list str)
+  (if (not (pairp xs)) (reverse acc)
+    (let ((x (car xs)))
+      (xac-v-t9c-hdr-cvars (cdr xs)
+        (if (and (pairp x) (symbolp (car x)) (not (null (car x))))
+          (cons (string-downcase (str (car x))) acc)
+          acc)))))
+
+;; Filter `xs` to keep only elements present in HAMT set `kset`, preserving `xs` order in O(|xs|).
+(def- xac-v-filter-in-set ((xs (list str)) (kset (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (xac-v-filter-in-set (cdr xs) kset
+      (if (has kset (car xs)) (cons (car xs) acc) acc))))
+
+;; Filter `xs` to keep only elements present in `keep`, preserving `xs` order in O(|xs| + |keep|).
+(def- xac-v-filter-in ((xs (list str)) (keep (list str)) (acc (list str))) -> (list str)
+  (xac-v-filter-in-set xs (xac-v-add-list-set keep (map)) acc))
+
+;; True when any `:where` constraint targets a multi-param or associated-type T15 trait.
+(def- xac-v-cs-any-t15-p ((cs any) (cur-mod any) (tfam (map str str)) (lex-env any)) -> bool
+  (cond
+    ((not (pairp cs)) nil)
+    ((and (pairp (car cs)) (symbolp (car (car cs))))
+     (let* ((c (car cs))
+            (tn (string-downcase (str (car c))))
+            (qtn (xac-v-norm-trait (car c) cur-mod lex-env)))
+       (if (or (equal tn "=") (fx> (xac-proper-list-len-loop (cdr c) 0) 1)
+               (equal (get-or tfam tn "") "t15") (equal (get-or tfam qtn "") "t15"))
+         t
+         (xac-v-cs-any-t15-p (cdr cs) cur-mod tfam lex-env))))
+    (t (xac-v-cs-any-t15-p (cdr cs) cur-mod tfam lex-env))))
+
+;; Parse a type AST string (like `"(list i64)"` or `"i64"`) back to its S-expression AST.
+(def- xac-v-parse-ty-ast ((s str)) -> (xac-Result any)
+  (xac-let-ok ((fs (xac-parse-lisp s)))
+    (if (and (pairp fs) (null (cdr fs))) (cons t (car fs)) (cons nil (cat "bad type AST: " s)))))
+
+;; Parse a list of canonical type-AST strings into S-expression AST nodes.
+(def- xac-v-parse-ty-list ((ss any) (acc (list any))) -> (xac-Result any)
+  (cond
+    ((null ss) (cons t (reverse acc)))
+    ((not (stringp (car ss)))
+     (cons nil "non-string type AST in obligations row"))
+    (t
+     (xac-let-ok ((a (xac-v-parse-ty-ast (car ss))))
+       (xac-v-parse-ty-list (cdr ss) (cons a acc))))))
+
+;; Parse parameter-keyed `((var ty-str) ...)` bindings into a HAMT map rejecting duplicates.
+(def- xac-v-parse-bind-map ((bs any) (bm (map str any))) -> (xac-Result any)
+  (if (null bs)
+    (cons t bm)
+    (let ((b (car bs)))
+      (cond
+        ((not (and (pairp b) (stringp (car b)) (pairp (cdr b)) (stringp (cadr b)) (null (cddr b))))
+         (cons nil "malformed (var ty) binding in obligations row"))
+        ((has bm (car b))
+         (cons nil (cat "duplicate type parameter in obligations row: " (car b))))
+        (t
+         (xac-let-ok ((a (xac-v-parse-ty-ast (cadr b))))
+           (xac-v-parse-bind-map (cdr bs) (put bm (car b) a))))))))
+
+;; Project `bm` into an ordered list of type ASTs matching variable sequence `vars`.
+(def- xac-v-ordered-tys ((vars (list str)) (bm (map str any)) (acc (list any))) -> (xac-Result any)
+  (cond
+    ((null vars) (cons t (reverse acc)))
+    ((not (has bm (car vars)))
+     (cons nil (cat "missing type binding for parameter " (car vars))))
+    (t (xac-v-ordered-tys (cdr vars) bm (cons (get bm (car vars)) acc)))))
+
+;; Map string-producing closure `fn` over `xs` tail-recursively.
+(def- xac-v-map-str ((xs any) (fn any) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (xac-v-map-str (cdr xs) fn (cons (funcall fn (car xs)) acc))))
+
+;; Join string list `xs` with separator `sep` in O(N).
+(def- xac-v-join-str ((xs (list str)) (sep str) (acc (list str))) -> str
+  (cond
+    ((null xs) (bytes-concat (reverse acc)))
+    ((null acc) (xac-v-join-str (cdr xs) sep (cons (car xs) acc)))
+    (t (xac-v-join-str (cdr xs) sep (cons (car xs) (cons sep acc))))))
+
+;; Parse `"trait:<tlow>:<mlow>"` or `"[p]impl:<tlow>:<tysexp>:<mlow>"` preserving `tysexp`.
+(def- xac-v-split-ob-id ((sid str)) -> any
+  (let ((c1 (string-find sid ":" 0)))
+    (if (fx< c1 0) nil
+      (let* ((k (sub sid 0 c1))
+             (r1 (sub sid (fx+ c1 1) (len sid))))
+        (cond
+          ((equal k "trait")
+           (let ((c2 (string-find r1 ":" 0)))
+             (if (fx< c2 0) nil (vec 'trait (sub r1 0 c2) (sub r1 (fx+ c2 1) (len r1)) ""))))
+          ((or (equal k "impl") (equal k "pimpl"))
+           (let* ((c2 (string-find r1 ":" 0))
+                  (lastc (xac-v-last-colon r1 0 (len r1) -1)))
+             (if (or (fx< c2 0) (fx<= lastc c2)) nil
+               (vec (if (equal k "pimpl") 'pimpl 'impl)
+                    (sub r1 0 c2)
+                    (sub r1 (fx+ lastc 1) (len r1))
+                    (sub r1 (fx+ c2 1) lastc)))))
+          ((or (equal k "def") (equal k "law") (equal k "user"))
+           (vec 'plain k r1 ""))
+          (t nil))))))
+
+;; Find the index of the final `:` byte in `s`, or -1.
+(def- xac-v-last-colon ((s str) (i i64) (n i64) (last i64)) -> i64
+  (if (fx>= i n) last (xac-v-last-colon s (fx+ i 1) n (if (fx= (at s i) 58) i last))))
+
+;; Substitute type-variable bindings `bm` into a type AST.
+(def- xac-v-subst-ty ((ast any) (bm (map str any))) -> any
+  (cond
+    ((symbolp ast)
+     (let ((k (string-downcase (str ast))))
+       (if (has bm k) (get bm k) ast)))
+    ((pairp ast) (cons (xac-v-subst-ty (car ast) bm) (xac-v-subst-ty (cdr ast) bm)))
+    (t ast)))
+
+;; Structural pattern unification of a parameterized impl pattern `pat` against concrete type AST `ty`.
+;; Returns `(cons t env)` or `(cons nil nil)`.
+(def- xac-v-match-pat ((pat any) (ty any) (tvars (map str bool)) (env (map str any))) -> (pair bool (map str any))
+  (cond
+    ((and (symbolp pat) (has tvars (string-downcase (str pat))))
+     (let ((k (string-downcase (str pat))))
+       (if (has env k)
+         (if (equal (string-downcase (format-sexp (get env k))) (string-downcase (format-sexp ty)))
+           (cons t env)
+           (cons nil env))
+         (cons t (put env k ty)))))
+    ((and (pairp pat) (pairp ty))
+     (let ((r1 (xac-v-match-pat (car pat) (car ty) tvars env)))
+       (if (null (car r1)) r1 (xac-v-match-pat (cdr pat) (cdr ty) tvars (cdr r1)))))
+    ((and (null pat) (null ty)) (cons t env))
+    ((and (symbolp pat) (symbolp ty))
+     (if (equal (string-downcase (str pat)) (string-downcase (str ty))) (cons t env) (cons nil env)))
+    ((equal pat ty) (cons t env))
+    (t (cons nil env))))
+
+;; Check whether concrete trait instantiation `(tlow, ty-asts)` is satisfied by a declared concrete or
+;; parameterized impl in `decls` (recursively checking parameterized impl prerequisite bounds up to depth 8).
+(def- xac-v-impl-satisfied-p ((tlow str) (ty-asts any) (decls vec) (depth i64)) -> bool
+  (if (fx> depth 8)
+    nil
+    (let* ((cimpls (at decls 2))
+           (pimpls (at decls 3))
+           (lex-env (at decls 4))
+           (tnorm (tv/tv-resolve-trait tlow "" lex-env))
+           (tsexp (string-downcase (format-sexp ty-asts))))
+      (cond
+        ((or (has cimpls (cat tlow ":" tsexp)) (has cimpls (cat tnorm ":" tsexp))) t)
+        (t (xac-v-pimpls-match-p (xac-v-pimpl-cands pimpls tlow tnorm ty-asts) ty-asts decls depth))))))
+
+;; Check whether concrete `ty-asts` unifies with any parameterized impl and satisfies its bounds.
+(def- xac-v-pimpls-match-p ((ps (list vec)) (ty-asts any) (decls vec) (depth i64)) -> bool
+  (if (null ps)
+    nil
+    (let* ((rec (car ps))
+           (mr (xac-v-match-pat (at rec 1) ty-asts (at rec 0) (map))))
+      (if (and (car mr) (xac-v-all-bounds-sat-p (at rec 2) (cdr mr) decls (fx+ depth 1)))
+        t
+        (xac-v-pimpls-match-p (cdr ps) ty-asts decls depth)))))
+
+;; Look up associated-type binding `anm` on concrete/parameterized impls for trait `tlow` at `ty-asts`.
+;; Returns `(cons t resolved-ty)` or `(cons nil nil)`.
+(def- xac-v-lookup-assoc ((tlow str) (ty-asts any) (anm str) (decls vec) (depth i64)) -> (pair bool any)
+  (if (fx> depth 8)
+    (cons nil nil)
+    (let* ((cimpls (at decls 2))
+           (pimpls (at decls 3))
+           (lex-env (at decls 4))
+           (tnorm (tv/tv-resolve-trait tlow "" lex-env))
+           (tsexp (string-downcase (format-sexp ty-asts)))
+           (k1 (cat tlow ":" tsexp))
+           (k2 (cat tnorm ":" tsexp))
+           (cab (cond ((has cimpls k1) (get cimpls k1))
+                      ((has cimpls k2) (get cimpls k2))
+                      (t nil))))
+      (cond
+        ((and (not (null cab)) (has cab anm)) (cons t (get cab anm)))
+        (t (xac-v-lookup-assoc-pimpls (xac-v-pimpl-cands pimpls tlow tnorm ty-asts) ty-asts anm decls depth))))))
+
+;; Search matching parameterized impls for associated-type binding `anm`, instantiating with matched type variables.
+(def- xac-v-lookup-assoc-pimpls ((ps (list vec)) (ty-asts any) (anm str) (decls vec) (depth i64)) -> (pair bool any)
+  (if (null ps)
+    (cons nil nil)
+    (let* ((rec (car ps))
+           (mr (xac-v-match-pat (at rec 1) ty-asts (at rec 0) (map))))
+      (if (and (car mr) (has (at rec 5) anm) (xac-v-all-bounds-sat-p (at rec 2) (cdr mr) decls (fx+ depth 1)))
+        (cons t (xac-v-subst-ty (get (at rec 5) anm) (cdr mr)))
+        (xac-v-lookup-assoc-pimpls (cdr ps) ty-asts anm decls depth)))))
+
+;; Normalize associated-type projections `(Assoc arg ...)` recursively up to `depth <= 8`.
+(def- xac-v-norm-assoc-ty ((ty any) (decls vec) (depth i64)) -> (pair bool any)
+  (cond
+    ((fx> depth 8) (cons nil nil))
+    ((not (pairp ty)) (cons t ty))
+    (t
+     (let* ((assocs (at decls 5))
+            (hd (car ty))
+            (anm (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) "")))
+       (if (and (fx> (len anm) 0) (has assocs anm))
+         (let ((na (xac-v-norm-assoc-list (cdr ty) decls (fx+ depth 1) nil)))
+           (if (not (car na))
+             (cons nil nil)
+             (let ((lu (xac-v-lookup-assoc (get assocs anm) (cdr na) anm decls (fx+ depth 1))))
+               (if (car lu)
+                 (xac-v-norm-assoc-ty (cdr lu) decls (fx+ depth 1))
+                 (cons nil nil)))))
+         (let ((na (xac-v-norm-assoc-list (cdr ty) decls depth nil)))
+           (if (car na) (cons t (cons hd (cdr na))) (cons nil nil))))))))
+
+;; Normalize a list of type ASTs via `xac-v-norm-assoc-ty`.
+(def- xac-v-norm-assoc-list ((xs any) (decls vec) (depth i64) (acc (list any))) -> (pair bool any)
+  (if (not (pairp xs))
+    (cons t (reverse acc))
+    (let ((r (xac-v-norm-assoc-ty (car xs) decls depth)))
+      (if (car r) (xac-v-norm-assoc-list (cdr xs) decls depth (cons (cdr r) acc)) (cons nil nil)))))
+
+;; Verify every declared trait constraint AND associated-type equality (`= lhs rhs`) in `cs` holds under `bm`.
+(def- xac-v-all-bounds-sat-p ((cs (list any)) (bm (map str any)) (decls vec) (depth i64)) -> bool
+  (if (null cs)
+    t
+    (let ((c (car cs)))
+      (if (eq (car c) '=)
+        (let* ((nl (xac-v-norm-assoc-ty (xac-v-subst-ty (cadr c) bm) decls depth))
+               (nr (xac-v-norm-assoc-ty (xac-v-subst-ty (nth 2 c) bm) decls depth)))
+          (if (and (car nl) (car nr) (equal (tv/tv-t15-tkey (cdr nl)) (tv/tv-t15-tkey (cdr nr))))
+            (xac-v-all-bounds-sat-p (cdr cs) bm decls depth)
+            nil))
+        (let* ((tr (car c))
+               (args (xac-v-subst-ty (cdr c) bm)))
+          (if (xac-v-impl-satisfied-p tr args decls depth)
+            (xac-v-all-bounds-sat-p (cdr cs) bm decls depth)
+            nil))))))
+
+;; Derive the exact sorted expected `source_qual_ids` list for a trait+impl row `(tlow, ty-asts, mlow)`
+;; against `unpruned-ids` and `decls` (catching wrong-edge swaps, wrong-type swaps, and dropped inherited clauses).
+(def- xac-v-expected-impl-sids ((tlow str) (ty-asts any) (mlow str) (unpruned-ids (map str bool)) (decls vec)) -> (list str)
+  (let* ((lex-env (at decls 4))
+         (tnorm (tv/tv-resolve-trait tlow "" lex-env))
+         (pimpls (at decls 3))
+         (tsexp (string-downcase (format-sexp ty-asts)))
+         (tr1 (cat "trait:" tlow ":" mlow))
+         (tr2 (cat "trait:" tnorm ":" mlow))
+         (im1 (cat "impl:" tlow ":" tsexp ":" mlow))
+         (im2 (cat "impl:" tnorm ":" tsexp ":" mlow))
+         (acc0 nil)
+         (acc1 (cond ((has unpruned-ids tr1) (cons tr1 acc0))
+                     ((has unpruned-ids tr2) (cons tr2 acc0))
+                     (t acc0)))
+         (acc2 (cond ((has unpruned-ids im1) (cons im1 acc1))
+                     ((has unpruned-ids im2) (cons im2 acc1))
+                     (t acc1)))
+         (acc3 (xac-v-collect-matching-pimpl-sids (xac-v-pimpl-cands pimpls tlow tnorm ty-asts) ty-asts tlow tnorm mlow unpruned-ids decls acc2)))
+    (tv/tv-msort-strings (xac-v-dedup-strs acc3 (map) nil))))
+
+;; Collect expected `pimpl:` source IDs from all parameterized impls matching `(tlow, ty-asts)`.
+(def- xac-v-collect-matching-pimpl-sids ((ps (list vec)) (ty-asts any) (tlow str) (tnorm str) (mlow str)
+                                         (unpruned-ids (map str bool)) (decls vec) (acc (list str))) -> (list str)
+  (if (null ps)
+    acc
+    (let* ((rec (car ps))
+           (mr (xac-v-match-pat (at rec 1) ty-asts (at rec 0) (map))))
+      (if (and (car mr) (xac-v-all-bounds-sat-p (at rec 2) (cdr mr) decls 1))
+        (let* ((psexp (at rec 3))
+               (traw (at rec 4))
+               (p1 (cat "pimpl:" traw ":" psexp ":" mlow))
+               (p2 (cat "pimpl:" tlow ":" psexp ":" mlow))
+               (p3 (cat "pimpl:" tnorm ":" psexp ":" mlow))
+               (acc1 (cond
+                       ((has unpruned-ids p1) (cons p1 acc))
+                       ((has unpruned-ids p2) (cons p2 acc))
+                       ((has unpruned-ids p3) (cons p3 acc))
+                       (t acc))))
+          (xac-v-collect-matching-pimpl-sids (cdr ps) ty-asts tlow tnorm mlow unpruned-ids decls acc1))
+        (xac-v-collect-matching-pimpl-sids (cdr ps) ty-asts tlow tnorm mlow unpruned-ids decls acc)))))
+
+;; Deduplicate string list `xs` preserving first-seen order via HAMT set `seen`.
+(def- xac-v-dedup-strs ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)))
+      (if (has seen x) (xac-v-dedup-strs (cdr xs) seen acc)
+        (xac-v-dedup-strs (cdr xs) (put seen x t) (cons x acc))))))
+
+;; Verify one `--obligations-out` row independently against indexed source declarations, exact bounds,
+;; exact inherited/local `source_qual_ids`, and derive its AIR symbol (or nil).
+;; Returns `(cons t #(kind lean-thm src-ids air-sym-or-nil))`.
+(def- xac-v-verify-ob-row ((row any) (unpruned-ids (map str bool)) (decls vec)) -> (xac-Result any)
+  (if (not (and (pairp row) (fx= (xac-proper-list-len-loop row 0) 6) (eq (car row) 'ob)
+                (stringp (nth 1 row)) (stringp (nth 2 row)) (pairp (nth 3 row)) (stringp (nth 4 row))))
+    (cons nil "obligations: malformed row in --obligations-out")
+    (let* ((kind (nth 1 row))
+           (lthm (nth 2 row))
+           (sids (nth 3 row))
+           (fam (nth 4 row))
+           (tbind (nth 5 row))
+           (tfam (at decls 0))
+           (gens (at decls 1))
+           (talias (at decls 4)))
+      (cond
+        ((not (xac-v-all-sids-in-p sids unpruned-ids))
+         (cons nil (cat "obligations: row references undeclared source ID for " lthm)))
+        ((equal fam "plain")
+         (if (or (not (null (cdr sids))) (not (null tbind)))
+           (cons nil (cat "obligations: invalid plain row shape for " lthm))
+           (let ((sp (xac-v-split-ob-id (car sids))))
+             (if (or (null sp) (not (eq (at sp 0) 'plain)))
+               (cons nil (cat "obligations: plain row has non-plain ID for " lthm))
+               (let* ((sk (at sp 1))
+                      (raw (at sp 2))
+                      (want-thm (if (equal sk "def")
+                                  (cat (tv/tv-lean-ident raw) "_spec")
+                                  (cat "law_" (tv/tv-lean-ident raw))))
+                      (want-kind (cond ((equal sk "def") "spec") ((equal sk "law") "law") (t "user"))))
+                 (if (and (equal kind want-kind) (equal lthm want-thm))
+                   (cons t (vec kind lthm sids nil))
+                   (cons nil (cat "obligations: plain row name/kind mismatch: got " lthm " expected " want-thm))))))))
+        ((or (equal fam "t9c") (equal fam "t15"))
+         (let ((sp0 (xac-v-split-ob-id (car sids))))
+           (cond
+             ((null sp0) (cons nil (cat "obligations: unparseable source ID in " lthm)))
+             ((and (eq (at sp0 0) 'plain) (equal (at sp0 1) "def"))
+              ;; Constrained generic row: verify family, exact binding arity/keys, trait bounds, and exact Lean/AIR names.
+              (let ((glow (at sp0 2)))
+                (if (or (not (null (cdr sids))) (not (has gens glow)))
+                  (cons nil (cat "obligations: invalid generic row for " lthm))
+                  (let* ((gi (get gens glow))
+                         (decl-fam (at gi 0))
+                         (hdr-cvars (at gi 1))
+                         (lean-cvars (at gi 2))
+                         (decl-cs (at gi 3)))
+                    (if (not (equal fam decl-fam))
+                      (cons nil (cat "obligations: generic family mismatch for " lthm " (got " fam ", expected " decl-fam ")"))
+                      (xac-let-ok ((bm (xac-v-parse-bind-map tbind (map))))
+                        (cond
+                          ((not (fx= (len bm) (len hdr-cvars)))
+                           (cons nil (cat "obligations: generic binding arity mismatch for " lthm)))
+                          ((not (xac-v-all-bounds-sat-p decl-cs bm decls 0))
+                           (cons nil (cat "obligations: generic type-bindings do not satisfy declared trait bounds for " lthm)))
+                          (t
+                           (xac-let-ok
+                             ((hdr-tys (xac-v-ordered-tys hdr-cvars bm nil))
+                              (lean-tys (xac-v-ordered-tys lean-cvars bm nil)))
+                             (let* ((want-lean
+                                      (cond
+                                        ((equal fam "t9c")
+                                         (cat (tv/tv-lean-ident
+                                                (cat glow "__xat_"
+                                                     (xac-v-join-str (xac-v-map-str lean-tys (lambda (x) (tv/tv-zenc (tv/tv-t9c-ty-key x))) nil) "_" nil)))
+                                              "_spec"))
+                                        ((null lean-tys)
+                                         (cat (tv/tv-lean-ident (cat glow "__xt15_unit")) "_spec"))
+                                        (t
+                                         (cat (tv/tv-lean-ident
+                                                (cat glow "__xt15_"
+                                                     (xac-v-join-str (xac-v-map-str lean-tys (lambda (x) (tv/tv-zenc (tv/tv-t15-tkey x))) nil) "__" nil)))
+                                              "_spec"))))
+                                    (air-sym
+                                      (if (null hdr-tys)
+                                        glow
+                                        (cat glow "__xat_"
+                                             (xac-v-join-str (xac-v-map-str hdr-tys tv/tv-air-ty-comp nil) "_" nil)))))
+                               (if (and (equal kind "spec") (equal lthm want-lean))
+                                 (cons t (vec kind lthm sids air-sym))
+                                 (cons nil (cat "obligations: generic theorem name mismatch: got " lthm " expected " want-lean)))))))))))))
+             (t
+              ;; Trait+impl method row: verify declared impl/pimpl match, exact sorted inherited+local sids, family, and Lean/AIR names.
+              (let* ((tlow (at sp0 1))
+                     (mlow (at sp0 2))
+                     (tnorm (tv/tv-resolve-trait tlow "" talias)))
+                (if (not (xac-v-sids-same-tm-p sids tlow mlow))
+                  (cons nil (cat "obligations: mismatched trait/impl source IDs in " lthm))
+                  (xac-let-ok ((ty-asts (xac-v-parse-ty-list tbind nil)))
+                    (let* ((want-sids (xac-v-expected-impl-sids tlow ty-asts mlow unpruned-ids decls))
+                           (want-lean
+                             (if (equal fam "t9c")
+                               (if (not (fx= (xac-proper-list-len-loop ty-asts 0) 1))
+                                 ""
+                                 (cat (tv/tv-lean-ident
+                                        (cat "__xat_impl_" (tv/tv-zenc tlow) "_"
+                                             (tv/tv-zenc (tv/tv-t9c-ty-key (car ty-asts))) "_"
+                                             (tv/tv-zenc (tv/tv-base-name mlow))))
+                                      "_spec"))
+                               (cat (tv/tv-lean-ident
+                                      (cat "__xt15_impl_" (tv/tv-zenc tlow) "_"
+                                           (xac-v-join-str (xac-v-map-str ty-asts (lambda (x) (tv/tv-zenc (tv/tv-t15-tkey x))) nil) "__" nil)
+                                           "_" (tv/tv-zenc mlow)))
+                                    "_spec")))
+                           (air-sym
+                             (cat "__xat_impl_" (tv/tv-zenc tlow) "_"
+                                  (xac-v-join-str (xac-v-map-str ty-asts tv/tv-air-ty-comp nil) "__" nil)
+                                  "_" (tv/tv-zenc (tv/tv-base-name mlow)))))
+                      (cond
+                        ((not (xac-v-impl-satisfied-p tlow ty-asts decls 0))
+                         (cons nil (cat "obligations: undeclared trait impl instance for " lthm)))
+                        ((not (equal sids want-sids))
+                         (cons nil (cat "obligations: trait/impl source_qual_ids mismatch for " lthm
+                                        " (got " (format-sexp sids) ", expected " (format-sexp want-sids) ")")))
+                        ((not (and (equal kind "spec") (equal lthm want-lean)
+                                   (or (not (or (has tfam tlow) (has tfam tnorm)))
+                                       (equal (get-or tfam tlow (get-or tfam tnorm "")) fam))))
+                         (cons nil (cat "obligations: trait/impl theorem mismatch: got " lthm " expected " want-lean)))
+                        (t (cons t (vec kind lthm sids air-sym))))))))))))
+        (t (cons nil (cat "obligations: unknown family " fam)))))))
+
+;; True when every source ID in `sids` belongs to `unpruned_obligation_ids`.
+(def- xac-v-all-sids-in-p ((sids any) (s (map str bool))) -> bool
+  (cond ((null sids) t) ((not (and (stringp (car sids)) (has s (car sids)))) nil)
+        (t (xac-v-all-sids-in-p (cdr sids) s))))
+
+;; True when all IDs in `sids` refer to the same `(tlow, mlow)` trait/method pair.
+(def- xac-v-sids-same-tm-p ((sids any) (tlow str) (mlow str)) -> bool
+  (if (null sids) t
+    (let ((sp (xac-v-split-ob-id (car sids))))
+      (and (not (null sp)) (not (eq (at sp 0) 'plain))
+           (equal (at sp 1) tlow) (equal (at sp 2) mlow)
+           (xac-v-sids-same-tm-p (cdr sids) tlow mlow)))))
+
+;; Run `alien-compiler --call xa-emit-air-text --aln-file-arg <pruned_runtime.aln> --args '("none" nil <o2>)' --raw`,
+;; structurally parse the emitted `(air-module ...)` S-expression, reject duplicate `(func <sym> ...)` definitions,
+;; and collect runtime function names excluding `*__xat__chk*` and `__air_lam_*`.
+(def- xac-v-collect-air-funcs ((opts xac-Opts) (compiler str) (pruned-path str) (dir str)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (xac-let-ok ((rt-pair (xac-verify-runtime-source pruned-path dir)))
+    (let* ((rt-src (car rt-pair))
+           (o2-s (if (get opts "o2") "t" "nil"))
+           (args-s (cat "(\"none\" nil " o2-s ")"))
+           (cmd0 (list compiler "--call" "xa-emit-air-text" "--aln-file-arg" rt-src "--args" args-s "--raw"))
+           (cmd (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
+           (ex (sys-exec cmd ""))
+           (rc (car ex))
+           (out (nth 1 ex)))
+      (if (not (fx= rc 0))
+        (cons nil (cat "obligations: xa-emit-air-text failed: " (xac-pick-err-msg out (nth 2 ex) "AIR emission failed")))
+        (xac-let-ok-with (e (cons nil (cat "obligations: malformed AIR S-expression: " e)))
+          ((forms (xac-parse-lisp out)))
+          (if (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (symbolp (car (car forms)))
+                   (equal (string-downcase (str (car (car forms)))) "air-module") (pairp (cdr (car forms))))
+            (xac-v-extract-air-funcs-forms (cddr (car forms)) (map) (map))
+            (cons nil "obligations: expected single (air-module ...) S-expression from xa-emit-air-text")))))))
+
+;; Walk structural `(func <sym> ...)` definitions inside `(air-module ...)`, rejecting duplicates globally.
+(def- xac-v-extract-air-funcs-forms ((forms any) (seen (map str bool)) (acc (map str bool))) -> (xac-Result any)
+  (cond
+    ((null forms) (cons t acc))
+    ((not (pairp forms)) (cons nil "obligations: improper AIR form list"))
+    (t
+     (let ((f (car forms)))
+       (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "func")
+                (pairp (cdr f)) (symbolp (cadr f)))
+         (let* ((nm (string-downcase (str (cadr f))))
+                (skip (or (fx= (len nm) 0)
+                          (fx>= (xac-str-find-from nm "__xat__chk" 0) 0)
+                          (xac-str-starts-with-p nm "__air_lam_"))))
+           (if (has seen nm)
+             (cons nil (cat "obligations: duplicate AIR function definition: " nm))
+             (xac-v-extract-air-funcs-forms (cdr forms) (put seen nm t) (if skip acc (put acc nm t)))))
+         (xac-v-extract-air-funcs-forms (cdr forms) seen acc))))))
+
+;; O(1) check whether an AIR symbol belongs to a contracted trait/impl or contracted constrained generic in `unpruned-ids`.
+;; Because `tv-zenc` never emits `_`, `__xat_impl_<ztlow>_<ty>_<zmlow>` splits deterministically at first `_` after prefix and last `_`.
+(def- xac-v-last-uscore ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 95) i) (t (xac-v-last-uscore s (fx- i 1)))))
+
+;; O(1) predicate testing whether AIR symbol `sym-s` belongs to a contracted trait/impl or generic.
+(def- xac-v-air-sym-needs-row-p ((sym-s str) (c-impl-set (map str bool)) (c-gen-names (map str bool)) (c-gen-0var (map str bool))) -> bool
+  (cond
+    ((has c-gen-0var sym-s) t)
+    ((xac-str-starts-with-p sym-s "__xat_impl_")
+     (let* ((u1 (string-find sym-s "_" 11))
+            (u2 (xac-v-last-uscore sym-s (fx- (len sym-s) 1))))
+       (and (fx> u1 11) (fx> u2 u1)
+            (has c-impl-set (cat (sub sym-s 11 u1) ":" (sub sym-s (fx+ u2 1) (len sym-s)))))))
+    (t
+     (let ((pos (xac-str-find-from sym-s "__xat_" 0)))
+       (and (fx> pos 0) (has c-gen-names (sub sym-s 0 pos)))))))
+
+;; Build O(1) HAMT filter sets for contracted impls, constrained generics, and 0-var generics.
+(def- xac-v-build-contracted-air-filters ((ids (list str)) (gens (map str vec))
+                                          (iset (map str bool)) (gnames (map str bool)) (g0 (map str bool))) -> vec
+  (if (null ids)
+    (vec iset gnames g0)
+    (let ((sp (xac-v-split-ob-id (car ids))))
+      (cond
+        ((null sp) (xac-v-build-contracted-air-filters (cdr ids) gens iset gnames g0))
+        ((and (eq (at sp 0) 'plain) (equal (at sp 1) "def") (has gens (at sp 2)))
+         (let* ((glow (at sp 2))
+                (gi (get gens glow))
+                (is0 (null (at gi 1))))
+           (xac-v-build-contracted-air-filters (cdr ids) gens iset
+             (put gnames glow t) (if is0 (put g0 glow t) g0))))
+        ((not (eq (at sp 0) 'plain))
+         (let* ((tlow (at sp 1)) (mlow (at sp 2))
+                (key (cat (tv/tv-zenc tlow) ":" (tv/tv-zenc (tv/tv-base-name mlow)))))
+           (xac-v-build-contracted-air-filters (cdr ids) gens (put iset key t) gnames g0)))
+        (t (xac-v-build-contracted-air-filters (cdr ids) gens iset gnames g0))))))
+
+;; Full-row obligation-inventory & AIR cross-check returning `(cons t kind-map)` (`thm-name -> "spec"|"law"|"user"`).
+(def xac-v-check-obligations ((opts xac-Opts) (compiler str) (pruned-path str) (ob-path str)
+                              (dir str) (unpruned-obs vec) (pub-thms xac-StrList)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (xac-let-ok ((ob-txt (tv/tv-read-reg-once ob-path 16777216))
+               (p-txt (tv/tv-read-reg-once pruned-path 67108864)))
+    (xac-let-ok-with (e (cons nil (cat "obligations: parse error: " e)))
+      ((rows (xac-parse-lisp ob-txt))
+       (pforms (xac-parse-lisp p-txt)))
+      (let* ((unpruned-ids (at unpruned-obs 0))
+             (has-tg (at unpruned-obs 5))
+             (decls (xac-v-scan-src-decls pforms)))
+        (xac-let-ok ((vr (xac-v-verify-rows-loop rows unpruned-ids decls (map) (map) (map))))
+          (let* ((kmap (at vr 0))
+                 (cov (at vr 1))
+                 (air-verified (at vr 2))
+                 (nonpre (xac-v-non-prelude-set pub-thms (map))))
+            (cond
+              ((not (xac-v-str-sets-eq-p cov unpruned-ids))
+               (cons nil "obligations: --obligations-out does not cover every declared source obligation ID"))
+              ((not (xac-v-str-sets-eq-p (xac-v-map-keys-set (map-keys kmap) (map)) nonpre))
+               (cons nil "obligations: --obligations-out theorem set != declared non-prelude public Lean theorems"))
+              ((not has-tg) (cons t kmap))
+              (t
+               (xac-let-ok ((air-funcs (xac-v-collect-air-funcs opts compiler pruned-path dir)))
+                 (let* ((flt (xac-v-build-contracted-air-filters (map-keys unpruned-ids) (at decls 1) (map) (map) (map)))
+                        (miss (xac-v-find-uncovered-air (map-keys air-funcs) flt air-verified)))
+                   (if (null miss)
+                     (cons t kmap)
+                     (cons nil (cat "obligations: runtime AIR symbol missing verified Lean obligation row: " miss)))))))))))))
+
+;; Verify every row in `--obligations-out` and enforce unique theorem names and 1-to-1 AIR symbols.
+(def- xac-v-verify-rows-loop ((rows any) (uids (map str bool)) (decls vec)
+                              (kmap (map str str)) (cov (map str bool)) (air-ok (map str bool))) -> (xac-Result any)
+  (if (null rows)
+    (cons t (vec kmap cov air-ok))
+    (xac-let-ok ((r (xac-v-verify-ob-row (car rows) uids decls)))
+      (let ((k (at r 0)) (lthm (at r 1)) (sids (at r 2)) (asym (at r 3)))
+        (cond
+          ((has kmap lthm)
+           (cons nil (cat "obligations: duplicate row for theorem " lthm)))
+          ((and (stringp asym) (has air-ok asym))
+           (cons nil (cat "obligations: duplicate AIR symbol mapping for " asym " (theorem " lthm ")")))
+          (t
+           (xac-v-verify-rows-loop (cdr rows) uids decls
+             (put kmap lthm k)
+             (xac-v-add-list-set sids cov)
+             (if (stringp asym) (put air-ok asym t) air-ok))))))))
+
+;; Insert all strings in `xs` into HAMT set `s`.
+(def- xac-v-add-list-set ((xs any) (s (map str bool))) -> (map str bool)
+  (if (null xs) s (xac-v-add-list-set (cdr xs) (put s (car xs) t))))
+
+;; Filter public Lean theorem names excluding allowlisted prelude theorems.
+(def- xac-v-non-prelude-set ((thms xac-StrList) (acc (map str bool))) -> (map str bool)
+  (if (null thms) acc
+    (let ((nm (car thms)))
+      (xac-v-non-prelude-set (cdr thms) (if (xac-prelude-thm-p nm) acc (put acc nm t))))))
+
+;; Convert a key list into a HAMT string set.
+(def- xac-v-map-keys-set ((ks (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null ks) acc (xac-v-map-keys-set (cdr ks) (put acc (car ks) t))))
+
+;; Return the first contracted runtime AIR symbol lacking a verified Lean obligation row, or nil.
+(def- xac-v-find-uncovered-air ((syms (list str)) (flt vec) (air-ok (map str bool))) -> any
+  (cond
+    ((null syms) nil)
+    ((and (xac-v-air-sym-needs-row-p (car syms) (at flt 0) (at flt 1) (at flt 2))
+          (not (has air-ok (car syms))))
+     (car syms))
+    (t (xac-v-find-uncovered-air (cdr syms) flt air-ok))))
+
+;; ============================================================================
+;; Section 3: Literal-Exact O(k) Lockstep Optimizer Certificate Audit
+;; ============================================================================
+
+;; Literal-representation equality distinguishing float signed zero (-0.0 != 0.0) and types.
+(def xac-v-lit-equal-p ((a any) (b any)) -> bool
+  (cond
+    ((and (pairp a) (pairp b)) (and (xac-v-lit-equal-p (car a) (car b)) (xac-v-lit-equal-p (cdr a) (cdr b))))
+    ((and (f64p a) (f64p b)) (= (f64->bits a) (f64->bits b)))
+    ((or (f64p a) (f64p b)) nil)
+    ((and (vecp a) (vecp b))
+     (and (fx= (len a) (len b)) (xac-v-lit-vec-eq a b 0 (len a))))
+    ((or (vecp a) (vecp b)) nil)
+    (t (equal a b))))
+
+;; Elementwise literal-representation equality over vectors (preserving float signed-zero bits).
+(def- xac-v-lit-vec-eq ((a vec) (b vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (xac-v-lit-equal-p (at a i) (at b i))) nil) (t (xac-v-lit-vec-eq a b (fx+ i 1) n))))
+
+;; Exact port of `xao-lean-ident` (`tools/opt/xa_opt_lean.aln:20-88`) for lockstep `opt_<id>_sound[_N]` derivation.
+(def- xac-v-opt-kw-p ((s str)) -> bool
+  (or (equal s "def") (equal s "end") (equal s "if") (equal s "then")
+      (equal s "else") (equal s "match") (equal s "with") (equal s "let")
+      (equal s "in") (equal s "do") (equal s "fun") (equal s "by")
+      (equal s "where") (equal s "import") (equal s "namespace") (equal s "theorem")
+      (equal s "lemma") (equal s "inductive") (equal s "structure") (equal s "class")
+      (equal s "instance") (equal s "return") (equal s "for") (equal s "partial")
+      (equal s "mutual") (equal s "open") (equal s "variable") (equal s "section")
+      (equal s "private") (equal s "protected") (equal s "abbrev") (equal s "axiom")
+      (equal s "opaque") (equal s "example") (equal s "have") (equal s "show")
+      (equal s "from") (equal s "calc") (equal s "try") (equal s "deriving")
+      (equal s "extends") (equal s "true") (equal s "false") (equal s "type")
+      (equal s "prop") (equal s "at") (equal s "of") (equal s "to")
+      (equal s "is") (equal s "as") (equal s "noncomputable") (equal s "forall")
+      (equal s "exists") (equal s "sorry") (equal s "admit") (equal s "sorryAx")
+      (equal s "unsafe") (equal s "extern") (equal s "implemented_by")
+      (equal s "native_decide")))
+
+;; Exact port of `xao-lean-ident` character sanitizer for optimizer certificate theorem names.
+(def- xac-v-opt-san-char ((c i64)) -> str
+  (cond
+    ((fx= c 45) "_") ((fx= c 63) "_p") ((fx= c 33) "_bang") ((fx= c 43) "_plus")
+    ((fx= c 42) "_star") ((fx= c 47) "_slash") ((fx= c 61) "_eq")
+    ((fx= c 60) "_lt") ((fx= c 62) "_gt") (t (cat "_c" (str c) "_"))))
+
+;; Tail-recursive sanitizer loop for `xac-v-opt-lean-ident`.
+(def- xac-v-opt-san-loop ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (if (and (null acc) (fx= seg 0)) s
+      (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc))))
+    (let ((c (at s i)))
+      (if (xac-lean-ident-char-p c)
+        (xac-v-opt-san-loop s (fx+ i 1) n seg acc)
+        (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+          (xac-v-opt-san-loop s (fx+ i 1) n (fx+ i 1) (cons (xac-v-opt-san-char c) acc1)))))))
+
+;; Exact port of `xao-lean-ident` deriving `opt_<ident>_sound` base names.
+(def xac-v-opt-lean-ident ((sym-or-str any)) -> str
+  (let* ((raw (if (symbolp sym-or-str) (str sym-or-str) sym-or-str))
+         (san (xac-v-opt-san-loop raw 0 (len raw) 0 nil))
+         (san1 (if (fx= (len san) 0) "v_empty" san))
+         (c0 (at san1 0))
+         (san2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "v_" san1) san1))
+         (san3 (if (or (xac-str-starts-with-p san2 "_lv_") (xac-str-starts-with-p san2 "_hlv_")
+                       (xac-str-starts-with-p san2 "_xa_"))
+                 (cat "u" san2) san2)))
+    (if (xac-v-opt-kw-p san3) (cat san3 "_v") san3)))
+
+;; Split an ordinary def form `(def* hdr params [-> ret] [!cap] [contracts...] body...)` into `(cons prefix body)`.
+(def- xac-v-split-def-prefix ((f any)) -> (pair any any)
+  (let* ((head3 (list (car f) (cadr f) (nth 2 f)))
+         (tail0 (cdr (cddr f)))
+         (has-ret (and (pairp tail0) (xac-arrow-sym-p (car tail0)) (pairp (cdr tail0))))
+         (ret-p (if has-ret (list (car tail0) (cadr tail0)) nil))
+         (tail1 (if has-ret (cddr tail0) tail0))
+         (has-cap (and (pairp tail1) (xac-cap-form-p (car tail1)) (pairp (cdr tail1))))
+         (cap-p (if has-cap (list (car tail1)) nil))
+         (tail2 (if has-cap (cdr tail1) tail1))
+         (csp (xac-v-split-lead-contracts tail2 nil)))
+    (cons (append head3 (append ret-p (append cap-p (car csp)))) (cdr csp))))
+
+;; Split leading `requires`/`ensures`/`decreases` contract clauses from a def body.
+(def- xac-v-split-lead-contracts ((xs any) (acc any)) -> (pair any any)
+  (if (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs)))
+           (let ((h (string-downcase (str (car (car xs))))))
+             (or (equal h "requires") (equal h "ensures") (equal h "decreases"))))
+    (xac-v-split-lead-contracts (cdr xs) (cons (car xs) acc))
+    (cons (reverse acc) xs)))
+
+;; O(1) amortized suffix allocator mirroring `xao-pick-unique-thm-name-loop`.
+(def- xac-v-pick-opt-thm ((base str) (seen (map str bool)) (nxt (map str i64))) -> vec
+  (let ((idx (get-or nxt base 0)))
+    (xac-v-pick-opt-thm-loop base idx seen nxt)))
+
+;; O(1) amortized suffix allocator probing `base_N` from `next-suffix` cursor.
+(def- xac-v-pick-opt-thm-loop ((base str) (idx i64) (seen (map str bool)) (nxt (map str i64))) -> vec
+  (let ((cand (if (fx= idx 0) base (cat base "_" (str idx)))))
+    (if (has seen cand)
+      (xac-v-pick-opt-thm-loop base (fx+ idx 1) seen nxt)
+      (vec cand (put seen cand t) (put nxt base (fx+ idx 1))))))
+
+;; Lockstep AST walk across top-level, `(module ...)`, and `(impl ...)` blocks for all 4 def heads.
+;; State `st` = `#(seen-thms next-map expected-list)`.
+(def- xac-v-lockstep-forms ((a any) (b any) (st vec)) -> (xac-Result any)
+  (cond
+    ((and (null a) (null b)) (cons t st))
+    ((or (null a) (null b) (not (pairp a)) (not (pairp b)))
+     (cons nil "opt_cert_uncertified_edit: form list length changed between orig and opt snapshots"))
+    (t
+     (xac-let-ok ((st1 (xac-v-lockstep-one (car a) (car b) st)))
+       (xac-v-lockstep-forms (cdr a) (cdr b) st1)))))
+
+;; Verify one lockstep form pair `(fa, fb)` across top-level, module, impl, and def heads.
+(def- xac-v-lockstep-one ((fa any) (fb any) (st vec)) -> (xac-Result any)
+  (cond
+    ((xac-v-lit-equal-p fa fb) (cons t st))
+    ((and (pairp fa) (pairp fb) (eq (car fa) 'module) (eq (car fb) 'module)
+          (pairp (cdr fa)) (pairp (cdr fb)) (xac-v-lit-equal-p (cadr fa) (cadr fb)))
+     (xac-v-lockstep-forms (cddr fa) (cddr fb) st))
+    ((and (pairp fa) (pairp fb) (eq (car fa) 'impl) (eq (car fb) 'impl)
+          (eq (xac-v-param-impl-p fa) (xac-v-param-impl-p fb)))
+     (let* ((is-p (xac-v-param-impl-p fa))
+            (ha (if is-p (list (cadr fa) (nth 2 fa)) (list (cadr fa))))
+            (hb (if is-p (list (cadr fb) (nth 2 fb)) (list (cadr fb))))
+            (ba (if is-p (cdr (cddr fa)) (cddr fa)))
+            (bb (if is-p (cdr (cddr fb)) (cddr fb))))
+       (if (xac-v-lit-equal-p ha hb)
+         (xac-v-lockstep-forms ba bb st)
+         (cons nil "opt_cert_uncertified_edit: impl header mutated in opt snapshot"))))
+    ((and (pairp fa) (pairp fb) (xac-v-def-head-p (car fa)) (eq (car fa) (car fb))
+          (fx>= (xac-proper-list-len-loop fa 0) 4) (fx>= (xac-proper-list-len-loop fb 0) 4))
+     (let ((sa (xac-v-split-def-prefix fa))
+           (sb (xac-v-split-def-prefix fb)))
+       (if (not (xac-v-lit-equal-p (car sa) (car sb)))
+         (cons nil "opt_cert_uncertified_edit: def header/signature/contracts mutated in opt snapshot")
+         (let* ((hdr (cadr fa))
+                (fname (if (pairp hdr) (car hdr) hdr))
+                (base (cat "opt_" (xac-v-opt-lean-ident fname) "_sound"))
+                (pk (xac-v-pick-opt-thm base (at st 0) (at st 1))))
+           (cons t (vec (at pk 1) (at pk 2) (cons (at pk 0) (at st 2))))))))
+    (t (cons nil "opt_cert_uncertified_edit: non-def top-level form mutated in opt snapshot"))))
+
+;; Verify `opt_cert.lean` public theorems equal `{"opt_cert_laws_certified", "opt_cert_steps_certified"} UNION lockstep_sound_thms`.
+(def xac-v-check-opt-cert-lockstep ((orig-src str) (opt-src str) (cert-thms xac-StrList) (expected-rw i64)) -> (xac-Result any)
+  (xac-let-ok-with (e (cons nil (cat "opt_cert_uncertified_edit: parse failed: " e)))
+    ((oa (xac-parse-lisp orig-src))
+     (ob (xac-parse-lisp opt-src)))
+    (let* ((init-seen (put (put (map) "opt_cert_laws_certified" t) "opt_cert_steps_certified" t)))
+      (xac-let-ok ((st (xac-v-lockstep-forms oa ob (vec init-seen (map) nil))))
+        (let* ((sound-list (reverse (at st 2)))
+               (want-list (cons "opt_cert_laws_certified" (cons "opt_cert_steps_certified" sound-list)))
+               (want-set (xac-v-add-list-set want-list (map)))
+               (got-set (xac-v-add-list-set cert-thms (map))))
+          (cond
+            ((not (fx= (xac-proper-list-len-loop sound-list 0) expected-rw))
+             (cons nil (cat "opt_cert_uncertified_edit: lockstep changed defs ("
+                            (str (xac-proper-list-len-loop sound-list 0))
+                            ") != alien-opt rewritten=" (str expected-rw))))
+            ((not (xac-v-str-sets-eq-p want-set got-set))
+             (if (fx= (len want-set) (len got-set))
+               (cons nil "opt_cert_collision_mismatch: opt_cert.lean theorem names disagree with lockstep expectation")
+               (cons nil "opt_cert_missing_thm: opt_cert.lean missing required soundness theorem")))
+            (t (cons t want-list))))))))
+
+;; ============================================================================
+;; Section 4: Canonical JSON Sidecar Assembly & Top-Level --verdict-out Drivers
+;; ============================================================================
+
+;; Wrap a list of strings as a canonical JSON array value.
+(def- xac-v-cjson-str-arr ((xs (list str))) -> any
+  (cons 'arr (tv/tv-msort-strings xs)))
+
+;; Convert Alien `bool` to canonical JSON boolean symbol (`'true` or `'false`).
+(def- xac-v-cjson-bool ((b bool)) -> any (if b 'true 'false))
+
+;; Construct a canonical JSON object for one `phases[]` entry.
+(def- xac-v-build-phase-cjson ((ph str) (snap any) (osnap any) (chk any) (pin any) (pcc any)
+                               (lg any) (lc any) (et i64) (rt i64) (nvcs i64) (nkc i64) (nec i64)
+                               (pe i64) (pi i64)) -> any
+  (cons 'obj
+    (list
+      (cons "checker_input_sha256" chk)
+      (cons "expected_theorems" et)
+      (cons "lean_checked_sha256" lc)
+      (cons "lean_generated_sha256" lg)
+      (cons "native_equiv_certs" nec)
+      (cons "native_kernel_certs" nkc)
+      (cons "native_vcs" nvcs)
+      (cons "orig_snapshot_sha256" osnap)
+      (cons "phase" ph)
+      (cons "pruned_entry_defs" pe)
+      (cons "pruned_imported_defs" pi)
+      (cons "purity_compile_check_sha256" pcc)
+      (cons "purity_input_sha256" pin)
+      (cons "reported_theorems" rt)
+      (cons "snapshot_sha256" snap))))
+
+;; Convert parsed `#print axioms` map (`Mod.thm -> sorted axioms`) + kind-map into theorem entries
+;; `#(phase full-name kind axioms-list)`.
+(def- xac-v-collect-phase-thms ((ph str) (mod-name str) (exp-thms xac-StrList) (ax-map (map str (list str)))
+                                (kmap (map str str)) (default-kind str) (acc (list vec))) -> (xac-Result any)
+  (if (null exp-thms)
+    (cons t acc)
+    (let* ((t0 (car exp-thms))
+           (full (cat mod-name "." t0)))
+      (if (not (has ax-map full))
+        (cons nil (cat "axiom_audit: missing #print axioms report for " full))
+        (let ((kind (cond
+                      ((has kmap t0) (get kmap t0))
+                      ((and (or (equal ph "orig") (equal ph "opt")) (xac-prelude-thm-p t0)) "prelude")
+                      (t default-kind))))
+          (xac-v-collect-phase-thms ph mod-name (cdr exp-thms) ax-map kmap default-kind
+            (cons (vec ph full kind (get ax-map full)) acc)))))))
+
+;; Canonical sort comparator `(phase_rank, name, kind)` for theorem audit records.
+(def- xac-v-thm-rec-lt ((a vec) (b vec)) -> bool
+  (let ((r1 (tv/tv-phase-rank (at a 0))) (r2 (tv/tv-phase-rank (at b 0))))
+    (cond
+      ((fx< r1 r2) t)
+      ((fx> r1 r2) nil)
+      ((tv/tv-str-lt (at a 1) (at b 1)) t)
+      ((tv/tv-str-lt (at b 1) (at a 1)) nil)
+      (t (tv/tv-str-lt (at a 2) (at b 2))))))
+
+;; Convert sorted theorem audit records into the `theorems[]` canonical JSON array.
+(def- xac-v-thms-to-cjson ((recs (list vec)) (acc any)) -> any
+  (if (null recs)
+    (cons 'arr (reverse acc))
+    (let ((r (car recs)))
+      (xac-v-thms-to-cjson (cdr recs)
+        (cons (cons 'obj (list (cons "axioms" (cons 'arr (at r 3)))
+                               (cons "kind" (at r 2))
+                               (cons "name" (at r 1))
+                               (cons "phase" (at r 0))))
+              acc)))))
+
+;; Compute sorted deduplicated union of axioms across all theorem records.
+(def- xac-v-union-axioms ((recs (list vec)) (s (map str bool))) -> (list str)
+  (if (null recs)
+    (tv/tv-msort-strings (map-keys s))
+    (xac-v-union-axioms (cdr recs) (xac-v-add-list-set (at (car recs) 3) s))))
+
+;; Count orig-phase theorems matching `kind` (`spec`, `law`, or `user`).
+(def- xac-v-count-orig-kind ((recs (list vec)) (k str) (acc i64)) -> i64
+  (if (null recs) acc
+    (let ((r (car recs)))
+      (xac-v-count-orig-kind (cdr recs) k
+        (if (and (equal (at r 0) "orig") (equal (at r 2) k)) (fx+ acc 1) acc)))))
+
+;; Sum per-module pruned-definition counts across `orig` and `opt` phases.
+(def- xac-v-merge-pi-maps ((ks (list str)) (src (map str i64)) (dst (map str i64))) -> (map str i64)
+  (if (null ks) dst
+    (let ((k (car ks)))
+      (xac-v-merge-pi-maps (cdr ks) src (put dst k (fx+ (get-or dst k 0) (get src k)))))))
+
+;; Sort comparator ordering imported source records ascending by requested module name.
+(def- xac-v-imp-rec-lt ((a vec) (b vec)) -> bool (tv/tv-str-lt (at a 0) (at b 0)))
+
+;; Convert sorted imported source records and pruned counts into `imported_sources[]` JSON.
+(def- xac-v-imps-to-cjson ((recs (list vec)) (pi-map (map str i64)) (acc any)) -> any
+  (if (null recs)
+    (cons 'arr (reverse acc))
+    (let* ((r (car recs))
+           (m (at r 0))
+           (pc (get-or pi-map m 0)))
+      (xac-v-imps-to-cjson (cdr recs) pi-map
+        (cons (cons 'obj (list (cons "declared_modules" (cons 'arr (at r 4)))
+                               (cons "module" m)
+                               (cons "pruned" (xac-v-cjson-bool (fx> pc 0)))
+                               (cons "pruned_def_count" pc)
+                               (cons "sha256" (at r 3))))
+              acc)))))
+
+;; Convert `tcb-map` into sorted `tcb[]` JSON entries using the fixed `id -> role` table.
+(def- xac-v-tcb-entries-cjson ((tmap (map str str)) (ids (list str)) (acc any)) -> any
+  (if (null ids)
+    (cons 'arr (reverse acc))
+    (let ((id (car ids)))
+      (xac-v-tcb-entries-cjson tmap (cdr ids)
+        (cons (cons 'obj (list (cons "id" id)
+                               (cons "role" (tv/tv-tcb-role-for-id id))
+                               (cons "sha256" (get tmap id))))
+              acc)))))
+
+;; Return sorted list of active CLI tool-override flags (`--compiler`, `--opt-bin`, etc.).
+(def- xac-v-collect-overrides ((opts xac-Opts)) -> (list str)
+  (let* ((l0 nil)
+         (l1 (if (not (null (get opts "compiler"))) (cons "--compiler" l0) l0))
+         (l2 (if (not (null (get opts "lean-bin"))) (cons "--lean-bin" l1) l1))
+         (l3 (if (not (null (get opts "opt-bin"))) (cons "--opt-bin" l2) l2))
+         (l4 (if (not (null (get opts "verify-bin"))) (cons "--verify-bin" l3) l3)))
+    (tv/tv-msort-strings l4)))
+
+;; Build excluded_claims canonically per Section 3.2 (including unconditional non-runtime generic/pimpl trigger).
+(def- xac-v-build-excluded ((mode str) (opt-cert bool) (pe i64) (pi i64) (has-nonrt bool)
+                            (ovrs (list str)) (comp str)) -> (list str)
+  (let* ((e0 (list "compiler_backend_codegen" "hardware_cpu_execution" "host_os_kernel"
+                   "posix_host_userland_env_sh_mktemp_chmod" "system_libc_and_dynamic_loader"
+                   "unpinned_alien_helper_identity"))
+         (e1 (if (equal mode "verify") (cons "extractor_proposition_semantic_translation" e0) e0))
+         (e2 (if (and (equal mode "verify") opt-cert) (cons "opt_cert_expr_ast_translation_binding" e1) e1))
+         (e3 (if (fx> pe 0) (cons "pruned_entry_unused_helpers" e2) e2))
+         (e4 (if (fx> pi 0) (cons "pruned_imported_library_helpers" e3) e3))
+         (e5 (if (and (equal mode "verify") has-nonrt)
+               (cons "non_runtime_generic_instantiation_completeness" e4) e4))
+         (e6 (if (not (null ovrs)) (cons "override_tool_delegation_unhashed" e5) e5))
+         (e7 (if (not (equal comp "canonical_layout")) (cons "unvalidated_toolchain_closure" e6) e6)))
+    (tv/tv-msort-strings e7)))
+
+;; Execute one Lean verification phase (`"orig"` or `"opt"`):
+;; pure compile -> prune+identity check -> alien-lean + --obligations-out -> scanner/profile
+;; -> full-row obligation + AIR cross-check -> normalize #print axioms -> writer-bounded Lean -> parse axioms.
+;; Returns `(cons t #(phase-cjson thm-recs pi-map pruned-entry pruned-imp orig-obs pcc-sha lean-lines))`.
+(def- xac-v-run-lean-phase ((opts xac-Opts) (compiler str) (lean-bin str) (lean-real str)
+                            (snap-path str) (snap-sha str) (libs xac-StrSet) (m2r (map str str))
+                            (dir str) (ph str)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (xac-let-ok ((rt-pair (xac-verify-runtime-source snap-path dir)))
+    (let ((rt-src (car rt-pair)))
+      (xac-let-ok ((pin-sha (if (equal rt-src snap-path) (cons t snap-sha) (tv/tv-sha256-file rt-src))))
+        (let* ((tmp-bin (xac-path-join dir (cat "verify_bin_" ph)))
+               (opts-pure (del (put (put opts "caps" "none") "file" rt-src) "manifest"))
+               (_ (xac-safe-unlink tmp-bin))
+               (ex-p (xac-run-elf-compile opts-pure compiler tmp-bin)))
+          (if (or (not (fx= (car ex-p) 0)) (not (xac-regular-file-p tmp-bin)))
+            (cons nil (cat "purity_compile: " (xac-pick-err-msg (cadr ex-p) (nth 2 ex-p) "pure compilation failed")))
+            (xac-let-ok ((pcc-sha (tv/tv-sha256-file tmp-bin))
+                         (pr (xac-verdict-prune-and-check snap-path libs m2r dir (cat "lean_" ph))))
+              (let* ((chk-path (at pr 0))
+                     (chk-sha (at pr 1))
+                     (uobs (at pr 2))
+                     (pe (at pr 3))
+                     (pi (at pr 4))
+                     (pim (at pr 5))
+                     (tmp-lean (xac-path-join dir (cat "verify_" ph ".lean")))
+                     (ob-path (xac-path-join dir (cat "obligations_" ph ".sexp")))
+                     (lcmd (if (xac-v-lean-jobs1-p)
+                             (list lean-bin "--file" chk-path "--out" tmp-lean "--obligations-out" ob-path "--jobs" "1" "--stats")
+                             (list lean-bin "--file" chk-path "--out" tmp-lean "--obligations-out" ob-path "--stats")))
+                     (ex-g (sys-exec lcmd "")))
+                (if (or (not (fx= (car ex-g) 0)) (not (xac-regular-file-p tmp-lean)) (not (xac-regular-file-p ob-path)))
+                  (cons nil (cat "extractor: " (xac-pick-err-msg (nth 1 ex-g) (nth 2 ex-g) "alien-lean failed")))
+                  (xac-let-ok ((gen-txt (tv/tv-read-reg-once tmp-lean 67108864)))
+                    (let* ((toks (xac-lean-scan-tokens gen-txt))
+                           (pub-thms (at toks 1))
+                           (forb (at toks 2))
+                           (mod-name (at toks 3))
+                           (lean-lines (xac-count-lines gen-txt)))
+                      (cond
+                        ((not (null forb))
+                         (cons nil (cat "scanner: Lean proof contains forbidden construct (" (car forb) ")")))
+                        ((not (equal mod-name "AlienExtracted"))
+                         (cons nil (cat "scanner: unexpected Lean namespace: " mod-name)))
+                        (t
+                         (xac-let-ok ((_prof (xac-v-scan-lean-profile gen-txt 0 (len gen-txt) 'extracted))
+                                      (kmap (xac-v-check-obligations opts compiler chk-path ob-path dir uobs pub-thms)))
+                           (let* ((gen-sha (tv/tv-sha256-bytes gen-txt))
+                                  (norm-txt (xac-v-normalize-lean-axioms gen-txt mod-name pub-thms))
+                                  (chk-lean-sha (tv/tv-sha256-bytes norm-txt))
+                                  (chk-lean-path (xac-path-join dir (cat "verify_" ph "_audit.lean")))
+                                  (_w (write-file chk-lean-path norm-txt))
+                                  (out-log (xac-path-join dir (cat "lean_" ph ".out"))))
+                             (xac-let-ok ((lout (xac-v-run-lean lean-real chk-lean-path out-log nil nil))
+                                          (axp (tv/tv-parse-axiom-transcript lout)))
+                               (let ((ax-map (at axp 0)))
+                                 (if (not (fx= (len ax-map) (xac-proper-list-len-loop pub-thms 0)))
+                                   (cons nil "axiom_audit: Lean #print axioms report count != expected theorems")
+                                   (xac-let-ok ((trecs (xac-v-collect-phase-thms ph mod-name pub-thms ax-map kmap "prelude" nil)))
+                                     (let* ((nt (xac-proper-list-len-loop pub-thms 0))
+                                            (ph-cj (xac-v-build-phase-cjson ph snap-sha nil chk-sha pin-sha pcc-sha
+                                                     gen-sha chk-lean-sha nt nt 0 0 0 pe pi)))
+                                       (cons t (vec ph-cj trecs pim pe pi uobs pcc-sha lean-lines (len kmap)))))))))))))))))))))))
+
+;; Execute `opt_rules` and `opt_cert` Lean phases for `--verify --opt --verdict-out`:
+;; copies raw `alien_opt_rules.lean` unmodified into `opt-dir`, compiles `.olean`, audits axioms on a
+;; separate `opt_rules_audit.lean`, and lockstep-verifies `opt_cert.lean`.
+;; Returns `(cons t #(rules-ph-cj cert-ph-cj all-trecs rules-raw-sha olean-sha rules-path))`.
+(def- xac-v-run-opt-lean-phases ((lean-real str) (opt-dir str) (self-dir str)
+                                 (orig-txt str) (orig-sha str) (opt-txt str) (opt-sha str)
+                                 (expected-rw i64)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (let ((cert-path (xac-path-join opt-dir "opt_cert.lean"))
+        (rules-src-path (xac-resolve-opt-rules-lean self-dir)))
+    (cond
+      ((not (xac-regular-file-p cert-path))
+       (cons nil "opt_cert_missing_thm: alien-opt did not emit opt_cert.lean"))
+      ((null rules-src-path)
+       (cons nil "scanner: bench/verify/alien_opt_rules.lean not found"))
+      (t
+       (xac-let-ok ((cert-raw (tv/tv-read-reg-once cert-path 67108864))
+                    (rules-raw (tv/tv-read-reg-once rules-src-path 67108864)))
+         (let* ((ctoks (xac-lean-scan-tokens cert-raw))
+                (cthms (at ctoks 1))
+                (cforb (at ctoks 2))
+                (cmod (at ctoks 3))
+                (rtoks (xac-lean-scan-tokens rules-raw))
+                (rthms (at rtoks 1))
+                (rforb (at rtoks 2))
+                (rmod (at rtoks 3)))
+           (cond
+             ((not (null cforb))
+              (cons nil (cat (if (equal (car cforb) "sorry") "opt_cert_sorry" "scanner")
+                             ": opt_cert.lean contains forbidden token (" (car cforb) ")")))
+             ((not (equal cmod "AlienOptCert"))
+              (cons nil (cat "opt_cert_bad_namespace: unexpected opt_cert namespace: " cmod)))
+             ((not (null rforb))
+              (cons nil (cat "scanner: alien_opt_rules.lean contains forbidden token (" (car rforb) ")")))
+             ((or (not (equal rmod "AlienOptRules")) (null rthms))
+              (cons nil "scanner: alien_opt_rules.lean missing AlienOptRules theorems"))
+             (t
+              (xac-let-ok ((_rprof (xac-v-scan-lean-profile rules-raw 0 (len rules-raw) 'opt-rules))
+                           (_cprof (xac-v-scan-lean-profile cert-raw 0 (len cert-raw) 'opt-cert))
+                           (want-cthms (xac-v-check-opt-cert-lockstep orig-txt opt-txt cthms expected-rw)))
+                (let* ((rules-copy (xac-path-join opt-dir "alien_opt_rules.lean"))
+                       (olean-path (xac-path-join opt-dir "alien_opt_rules.olean"))
+                       (_wr (write-file rules-copy rules-raw))
+                       (rules-raw-sha (tv/tv-sha256-bytes rules-raw))
+                       (out-ro (xac-path-join opt-dir "opt_rules_build.out")))
+                  (xac-let-ok ((_rb (xac-v-run-lean lean-real rules-copy out-ro (list "-R" opt-dir "-o" olean-path) nil))
+                               (olean-sha (xac-v-hash-opt-rules-olean opt-dir)))
+                    (let* ((raud-txt (xac-v-normalize-lean-axioms rules-raw rmod rthms))
+                           (raud-sha (tv/tv-sha256-bytes raud-txt))
+                           (raud-path (xac-path-join opt-dir "opt_rules_audit.lean"))
+                           (_wra (write-file raud-path raud-txt))
+                           (out-ra (xac-path-join opt-dir "opt_rules_audit.out"))
+                           (caud-txt (xac-v-normalize-lean-axioms cert-raw cmod want-cthms))
+                           (caud-sha (tv/tv-sha256-bytes caud-txt))
+                           (caud-path (xac-path-join opt-dir "opt_cert_audit.lean"))
+                           (_wca (write-file caud-path caud-txt))
+                           (out-ca (xac-path-join opt-dir "opt_cert_audit.out")))
+                      (xac-let-ok ((r-out (xac-v-run-lean lean-real raud-path out-ra nil nil))
+                                   (rax (tv/tv-parse-axiom-transcript r-out))
+                                   (c-out (xac-v-run-lean lean-real caud-path out-ca nil opt-dir))
+                                   (cax (tv/tv-parse-axiom-transcript c-out)))
+                        (let ((rmap (at rax 0)) (cmap (at cax 0))
+                              (nr (xac-proper-list-len-loop rthms 0))
+                              (nc (xac-proper-list-len-loop want-cthms 0)))
+                          (cond
+                            ((not (fx= (len rmap) nr))
+                             (cons nil "axiom_audit: alien_opt_rules.lean axiom count mismatch"))
+                            ((not (fx= (len cmap) nc))
+                             (cons nil "axiom_audit: opt_cert.lean axiom count mismatch"))
+                            (t
+                             (xac-let-ok ((rrecs (xac-v-collect-phase-thms "opt_rules" rmod rthms rmap (map) "opt_rules" nil))
+                                          (crecs (xac-v-collect-phase-thms "opt_cert" cmod want-cthms cmap (map) "opt_cert" rrecs)))
+                               (let ((rph (xac-v-build-phase-cjson "opt_rules" nil nil nil nil nil
+                                            rules-raw-sha raud-sha nr nr 0 0 0 0 0))
+                                     (cph (xac-v-build-phase-cjson "opt_cert" opt-sha orig-sha nil nil nil
+                                            (tv/tv-sha256-bytes cert-raw) caud-sha nc nc 0 0 0 0 0)))
+                                 (cons t (vec rph cph crecs rules-raw-sha olean-sha rules-src-path
+                                              (list rules-copy olean-path) nc))))))))))))))))))))
+
+;; Assemble canonical JSON bytes for BOTH `.verdict.axioms` and `.verdict.tcb`, self-validate with
+;; `tv/tv-validate-sidecars`, and publish via host-safe two-file commit.
+(def- xac-v-emit-and-publish ((opts xac-Opts) (stem str) (mode str) (backend str)
+                              (entry-sha str) (snap-sha str) (opt-cert bool) (opt-rw i64)
+                              (lver any) (lcom any) (phases-list any) (all-trecs (list vec))
+                              (orig-obs vec) (imp-recs (list vec)) (pi-map (map str i64))
+                              (pe-tot i64) (pi-tot i64) (nkc-tot i64) (nvcs-tot i64) (nec-val i64)
+                              (pcc-orig str) (pcc-opt any) (tcb-map (map str str))
+                              (comp-cls str) (ovrs (list str)) (consumed (list str)) (real-pfx any)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (let* ((sorted-trecs (car (tv/tv-msort-with-key all-trecs xac-v-thm-rec-lt)))
+         (ax-sum (xac-v-union-axioms sorted-trecs (map)))
+         (ax-obj (cons 'obj
+                   (list
+                     (cons "allowed_axioms" (cons 'arr (list "Classical.choice" "Quot.sound" "propext")))
+                     (cons "axiom_summary" (cons 'arr ax-sum))
+                     (cons "backend" backend)
+                     (cons "entry_source_sha256" entry-sha)
+                     (cons "lean_commit" lcom)
+                     (cons "lean_version" lver)
+                     (cons "mode" mode)
+                     (cons "opt_certified" (xac-v-cjson-bool opt-cert))
+                     (cons "phases" (cons 'arr phases-list))
+                     (cons "schema" "alien-verdict-axioms/v1")
+                     (cons "sorry_count" 0)
+                     (cons "theorems" (xac-v-thms-to-cjson sorted-trecs nil))
+                     (cons "unexpected_axioms" (cons 'arr nil))
+                     (cons "verdict" "PASS")
+                     (cons "verified_snapshot_sha256" snap-sha)))))
+    (xac-let-ok ((ax-bytes (tv/tv-cjson-encode ax-obj)))
+      (let* ((ax-sha (tv/tv-sha256-bytes ax-bytes))
+             (contracts (at orig-obs 1))
+             (laws (at orig-obs 2))
+             (users (at orig-obs 3))
+             (has-nonrt (at orig-obs 4))
+             (tot-ob (+ contracts (+ laws users)))
+             (scope (cond
+                      ((= tot-ob 0) "no_declared_obligations")
+                      ((> (+ pe-tot pi-tot) 0) "obligations_pruned")
+                      (t "obligations_unpruned")))
+             (excl (xac-v-build-excluded mode opt-cert pe-tot pi-tot has-nonrt ovrs comp-cls))
+             (sorted-imps (car (tv/tv-msort-with-key imp-recs xac-v-imp-rec-lt)))
+             (tcb-ids (tv/tv-expected-tcb-ids mode opt-cert))
+             (tcb-obj (cons 'obj
+                        (list
+                          (cons "artifact"
+                            (cons 'obj (list
+                              (cons "axioms_sidecar_sha256" ax-sha)
+                              (cons "binary_binding" "none")
+                              (cons "kind" "source")
+                              (cons "opt_purity_compile_check_sha256" pcc-opt)
+                              (cons "published" 'false)
+                              (cons "purity_compile_check_sha256" pcc-orig)
+                              (cons "sha256" nil))))
+                          (cons "claims"
+                            (cons 'obj (list
+                              (cons "audited_theorems" (xac-proper-list-len-loop sorted-trecs 0))
+                              (cons "caps" "none")
+                              (cons "contracts" contracts)
+                              (cons "law_theorems" (xac-v-count-orig-kind sorted-trecs "law" 0))
+                              (cons "laws" laws)
+                              (cons "native_kernel_certs" nkc-tot)
+                              (cons "native_vcs" nvcs-tot)
+                              (cons "opt_certified" (xac-v-cjson-bool opt-cert))
+                              (cons "opt_equiv_certs" nec-val)
+                              (cons "opt_rewrites" opt-rw)
+                              (cons "pruned_entry_defs" pe-tot)
+                              (cons "pruned_imported_defs" pi-tot)
+                              (cons "pure" 'true)
+                              (cons "sorry_count" 0)
+                              (cons "spec_theorems" (xac-v-count-orig-kind sorted-trecs "spec" 0))
+                              (cons "unexpected_axioms" 0)
+                              (cons "user_theorem_proofs" (xac-v-count-orig-kind sorted-trecs "user" 0))
+                              (cons "user_theorems" users))))
+                          (cons "entry_source_sha256" entry-sha)
+                          (cons "excluded_claims" (cons 'arr excl))
+                          (cons "imported_sources" (xac-v-imps-to-cjson sorted-imps pi-map nil))
+                          (cons "mode" mode)
+                          (cons "opt_level" (if (get opts "o2") "-O2" "-O1"))
+                          (cons "schema" "alien-verdict-tcb/v1")
+                          (cons "scope" scope)
+                          (cons "strict_types" (xac-v-cjson-bool (not (null (get opts "strict-types")))))
+                          (cons "target" "x86-64-linux")
+                          (cons "tcb" (xac-v-tcb-entries-cjson tcb-map tcb-ids nil))
+                          (cons "tcb_closure_completeness" comp-cls)
+                          (cons "tool_overrides" (cons 'arr ovrs))
+                          (cons "tv_scope" nil)
+                          (cons "verdict" "PASS")
+                          (cons "verified_snapshot_sha256" snap-sha)
+                          (cons "verifier"
+                            (cons 'obj (list
+                              (cons "backend" backend)
+                              (cons "lean_commit" lcom)
+                              (cons "lean_version" lver))))))))
+        (xac-let-ok ((tcb-bytes (tv/tv-cjson-encode tcb-obj))
+                     (_self-ok (tv/tv-validate-sidecars ax-bytes tcb-bytes)))
+          (xac-verdict-publish stem ax-bytes tcb-bytes consumed real-pfx))))))
+
+;; Compute `tcb_closure_completeness` honestly: `"partial_override"` if overrides non-empty,
+;; `"canonical_layout"` ONLY if sibling-only static PT_INTERP-free ET_EXEC ELF64 helpers AND
+;; (on lean4 mode) embedded validated Lean 4.36.0 profile digest match, else `"partial_unvalidated"`.
+(def- xac-v-classify-layout ((ovrs (list str)) (real-self-dir str) (helpers (list str))
+                             (is-lean bool) (lver any) (lcom any) (bsha any) (ssha any) (isha any)) -> str (!fs !fs-ro !try)
+  (cond
+    ((not (null ovrs)) "partial_override")
+    ((and (xac-v-all-sibling-static-p helpers real-self-dir)
+          (or (not is-lean)
+              (tv/tv-lean-profile-match-p "x86-64-linux" lver lcom bsha ssha isha)))
+     "canonical_layout")
+    (t "partial_unvalidated")))
+
+;; True when every helper binary in `ps` is a sibling static PT_INTERP-free x86-64 ET_EXEC ELF64.
+(def- xac-v-all-sibling-static-p ((ps (list str)) (real-self-dir str)) -> bool (!fs !fs-ro !try)
+  (cond
+    ((null ps) t)
+    ((not (xac-v-sibling-static-elf-p (car ps) real-self-dir)) nil)
+    (t (xac-v-all-sibling-static-p (cdr ps) real-self-dir))))
+
+;; Macro-expand bundled text with macro caches disabled (`--no-macro-cache`, ignoring `$ALIEN_MACRO_CACHE`),
+;; returning `(cons t snapshot-bytes)`.
+(def- xac-v-prepare-snapshot-bytes ((opts xac-Opts) (self-dir str) (bundled-txt str) (td str)) -> (xac-Result str) (!fs !fs-ro !exec !try)
+  (let* ((raw-p (xac-path-join td "bundled_raw.aln"))
+         (_w (write-file raw-p bundled-txt))
+         (opts-nc (put opts "no-macro-cache" t)))
+    (xac-let-tagged (e (cons nil e))
+      'expanded exp-p mpair (xac-maybe-expand-macros opts-nc self-dir raw-p nil)
+      (let ((r (tv/tv-read-reg-once exp-p 67108864)))
+        (xac-cleanup-mac mpair)
+        r))))
+
+;; Resolve real path of running `alien` binary via `/proc/self/exe`.
+(def- xac-v-real-self-exe ((self-dir str)) -> (xac-Result str) (!fs-ro !try)
+  (let ((p (sys-readlink "/proc/self/exe")))
+    (if (and (stringp p) (xac-abs-path-p p) (xac-regular-file-p p))
+      (cons t p)
+      (let ((rp (xac-realpath self-dir)))
+        (if (and (stringp rp) (xac-regular-file-p rp))
+          (cons t rp)
+          (cons nil "cannot resolve real path of alien-cli binary"))))))
+
+;; Top-level `--verify --verdict-out <stem>` hardened pipeline.
+(def xac-do-verify-verdict ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((file-p (get opts "file"))
+         (stem (get opts "verdict-out"))
+         (opt-cert (not (null (get opts "opt")))))
+    (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+      ((cap (xac-verdict-capture-bundle opts file-p))
+       (self-exe (xac-v-real-self-exe self-dir))
+       (compiler (xac-resolve-compiler opts self-dir))
+       (lean-bin (xac-resolve-lean-bin opts self-dir))
+       (td (xac-mktemp-dir "xa_verdict_lean")))
+      (let ((lean-probe (xac-probe-lean-exe)))
+        (if (null lean-probe)
+          (progn (xac-rm-temp-dir td)
+                 (xac-err-opts opts "verify" "Lean 4 binary not found on PATH or $HOME/.local/lean4/bin/lean" 1 t0))
+          (let ((rc (xac-v-run-lean-verdict-in opts self-dir self-exe compiler lean-bin lean-probe cap stem opt-cert td t0)))
+            (xac-rm-temp-dir td)
+            rc))))))
+
+;; True when raw unexpanded bundled text `txt` declares any `defmacro` (conservatively requiring
+;; `non_runtime_generic_instantiation_completeness` in `--verify` mode identically to Mode 1/2 auditor).
+(def- xac-v-raw-has-defmacro-p ((txt str)) -> bool (!try)
+  (let* ((n (len txt))
+         (st (xac-skip-shebang txt n))
+         (pr (xa-try (lambda () (parse-lisp (if (fx> st 0) (sub txt st n) txt))))))
+    (if (eq (at pr 0) 'ok) (tv/tv-forms-has-defmacro-p (at pr 1)) nil)))
+
+;; Set `has-nonrt = t` on obligation summary vector `obs` when `flag` is true.
+(def- xac-v-obs-with-nonrt ((obs vec) (flag bool)) -> vec
+  (if (or (not flag) (at obs 4))
+    obs
+    (vec (at obs 0) (at obs 1) (at obs 2) (at obs 3) t (at obs 5) (at obs 6))))
+
+;; Execute the full Lean 4 `--verify [--opt] --verdict-out` pipeline inside private temp dir `td`.
+(def- xac-v-run-lean-verdict-in ((opts xac-Opts) (self-dir str) (self-exe str) (compiler str)
+                                 (lean-bin str) (lean-probe str) (cap vec) (stem str)
+                                 (opt-cert bool) (td str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+    ((linfo (xac-verdict-resolve-lean lean-probe))
+     (cli-sha (tv/tv-sha256-file self-exe))
+     (comp-sha (tv/tv-sha256-file compiler))
+     (lbin-sha (tv/tv-sha256-file lean-bin))
+     (snap-bytes (xac-v-prepare-snapshot-bytes opts self-dir (at cap 1) td)))
+    (let* ((source (xac-path-join td "source.aln"))
+           (_ws (write-file source snap-bytes))
+           (snap-sha (tv/tv-sha256-bytes snap-bytes))
+           (has-mac (xac-v-raw-has-defmacro-p (at cap 1)))
+           (lean-real (at linfo 0))
+           (lver (at linfo 2))
+           (lcom (at linfo 3))
+           (tmap0 (put (put (put (put (put (put (map) "alien-cli" cli-sha)
+                                           "alien-compiler" comp-sha)
+                                      "alien-lean" lbin-sha)
+                                 "lean-bin" (at linfo 4))
+                            "lean-shared-libs" (at linfo 5))
+                       "lean-init-oleans" (at linfo 6)))
+           (real-self-dir (xac-dirname self-exe))
+           (ovrs (xac-v-collect-overrides opts))
+           (base-helpers (list self-exe compiler lean-bin))
+           (real-pfx (at linfo 1))
+           (base-consumed (append (at cap 5) (append (list self-exe compiler lean-bin) (at linfo 7)))))
+      (if (not opt-cert)
+        (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+          ((orig-r (xac-v-run-lean-phase opts compiler lean-bin lean-real source snap-sha
+                                         (at cap 4) (at cap 3) td "orig")))
+          (let ((comp-cls (xac-v-classify-layout ovrs real-self-dir base-helpers t
+                            lver lcom (at linfo 4) (at linfo 5) (at linfo 6))))
+            (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+              ((_pub (xac-v-emit-and-publish opts stem "verify" "lean4"
+                       (at cap 0) snap-sha nil 0 lver lcom
+                       (list (at orig-r 0)) (at orig-r 1)
+                       (xac-v-obs-with-nonrt (at orig-r 5) has-mac) (at cap 2)
+                       (at orig-r 2) (at orig-r 3) (at orig-r 4) 0 0 0
+                       (at orig-r 6) nil tmap0 comp-cls ovrs base-consumed real-pfx)))
+              (xac-emit-verify-ok opts (xac-orig-label opts "file") source
+                (at (at orig-r 5) 1) (at orig-r 8) 0 (at orig-r 7) t0))))
+        (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+          ((opt-bin (xac-resolve-opt-bin opts self-dir))
+           (opt-bin-sha (tv/tv-sha256-file opt-bin))
+           (opt-info (xac-run-opt-for-verify opts self-dir source)))
+          (let* ((opt-pair (at opt-info 0))
+                 (opt-dir (car opt-pair))
+                 (opt-rw (at opt-info 1))
+                 (opt-snap-r (tv/tv-read-reg-once (cdr opt-pair) 67108864))
+                 (opt-snap-p (xac-path-join opt-dir "opt_snap.aln")))
+            (if (null (car opt-snap-r))
+              (progn (xac-cleanup-opt-pair opt-pair) (xac-err-opts opts "verify" (cdr opt-snap-r) 1 t0))
+              (let* ((opt-bytes (cdr opt-snap-r))
+                     (_ws2 (write-file opt-snap-p opt-bytes))
+                     (_un (xac-safe-unlink (cdr opt-pair)))
+                     (opt-sha (tv/tv-sha256-bytes opt-bytes))
+                     (rc
+                       (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+                         ((opt-cert-r (xac-v-run-opt-lean-phases lean-real opt-dir self-dir
+                                        snap-bytes snap-sha opt-bytes opt-sha opt-rw))
+                          (opt-r (xac-v-run-lean-phase opts compiler lean-bin lean-real opt-snap-p opt-sha
+                                   (at cap 4) (at cap 3) td "opt"))
+                          (orig-r (xac-v-run-lean-phase opts compiler lean-bin lean-real source snap-sha
+                                    (at cap 4) (at cap 3) td "orig")))
+                         (let* ((tmap1 (put (put (put tmap0 "alien-opt" opt-bin-sha)
+                                                 "alien-opt-rules-lean" (at opt-cert-r 3))
+                                            "alien-opt-rules-olean" (at opt-cert-r 4)))
+                                (comp-cls (xac-v-classify-layout ovrs real-self-dir
+                                            (cons opt-bin base-helpers) t
+                                            lver lcom (at linfo 4) (at linfo 5) (at linfo 6)))
+                                (all-trecs (append (at opt-cert-r 2) (append (at opt-r 1) (at orig-r 1))))
+                                (pi-map (xac-v-merge-pi-maps (map-keys (at opt-r 2)) (at opt-r 2) (at orig-r 2)))
+                                (pe-tot (fx+ (at orig-r 3) (at opt-r 3)))
+                                (pi-tot (fx+ (at orig-r 4) (at opt-r 4)))
+                                (consumed (append base-consumed (append (list opt-bin (at opt-cert-r 5)) (at opt-cert-r 6)))))
+                           (xac-let-ok-with (e (xac-err-opts opts "verify" e 1 t0))
+                             ((_pub (xac-v-emit-and-publish opts stem "verify" "lean4"
+                                      (at cap 0) snap-sha t opt-rw lver lcom
+                                      (list (at opt-cert-r 0) (at opt-cert-r 1) (at opt-r 0) (at orig-r 0))
+                                      all-trecs (xac-v-obs-with-nonrt (at orig-r 5) has-mac) (at cap 2)
+                                      pi-map pe-tot pi-tot 0 0 0
+                                      (at orig-r 6) (at opt-r 6) tmap1 comp-cls ovrs consumed real-pfx)))
+                             (xac-emit-verify-ok opts (xac-orig-label opts "file") source
+                               (at (at orig-r 5) 1) (at orig-r 8)
+                               (at opt-cert-r 7) (at orig-r 7) t0))))))
+                (xac-cleanup-opt-pair opt-pair)
+                rc))))))))
+
+;; True when any declared obligation/contract key in `ks` has `"trait:"` prefix (inherited trait method contract).
+(def- xac-v-keys-have-trait-p ((ks (list str))) -> bool
+  (cond
+    ((null ks) nil)
+    ((and (fx>= (len (car ks)) 6) (equal (sub (car ks) 0 6) "trait:")) t)
+    (t (xac-v-keys-have-trait-p (cdr ks)))))
+
+;; Run one native verification phase (`"orig"` or `"opt"`) for `--verify-native --verdict-out`.
+;; Returns `(cons t #(phase-cjson pi-map pruned-entry pruned-imp orig-obs pcc-sha specs laws vcs certs))`.
+(def- xac-v-run-native-phase ((opts xac-Opts) (compiler str) (verify-bin str)
+                              (snap-path str) (snap-sha str) (libs xac-StrSet) (m2r (map str str))
+                              (dir str) (ph str) (contracts-min i64) (laws-min i64)) -> (xac-Result any) (!fs !fs-ro !exec !try)
+  (xac-let-ok ((rt-pair (xac-verify-runtime-source snap-path dir)))
+    (let ((rt-src (car rt-pair)))
+      (xac-let-ok ((pin-sha (if (equal rt-src snap-path) (cons t snap-sha) (tv/tv-sha256-file rt-src))))
+        (let* ((tmp-bin (xac-path-join dir (cat "verify_native_bin_" ph)))
+               (opts-pure (del (put (put opts "caps" "none") "file" rt-src) "manifest"))
+               (_ (xac-safe-unlink tmp-bin))
+               (ex-p (xac-run-elf-compile opts-pure compiler tmp-bin)))
+          (if (or (not (fx= (car ex-p) 0)) (not (xac-regular-file-p tmp-bin)))
+            (cons nil (cat "purity_compile: " (xac-pick-err-msg (cadr ex-p) (nth 2 ex-p) "pure compilation failed")))
+            (xac-let-ok ((pcc-sha (tv/tv-sha256-file tmp-bin))
+                         (pr (xac-verdict-prune-and-check snap-path libs m2r dir (cat "native_" ph))))
+              (let* ((chk-path (at pr 0))
+                     (chk-sha (at pr 1))
+                     (uobs (at pr 2))
+                     (pe (at pr 3))
+                     (pi (at pr 4))
+                     (pim (at pr 5))
+                     (has-trait-c (or (xac-v-keys-have-trait-p (map-keys (at uobs 0)))
+                                      (xac-v-keys-have-trait-p (map-keys (at uobs 6)))))
+                     (need-specs (if (> (at uobs 1) contracts-min) (at uobs 1) contracts-min))
+                     (decl-laws (+ (at uobs 2) (at uobs 3)))
+                     (need-laws (if (> decl-laws laws-min) decl-laws laws-min))
+                     (ex-v (sys-exec (list verify-bin "--file" chk-path "--stats") ""))
+                     (rc-v (car ex-v))
+                     (comb (cat (nth 1 ex-v) "\n" (nth 2 ex-v))))
+                (cond
+                  (has-trait-c
+                   (cons nil "native verifier does not verify inherited trait method contracts; use --verify (Lean 4 backend)"))
+                  ((not (fx= rc-v 0))
+                   (cons nil (xac-pick-err-msg (nth 1 ex-v) (nth 2 ex-v) "alien-verify failed")))
+                  (t
+                   (let ((specs (xac-extract-stat-uint comb "specs="))
+                         (laws (xac-extract-stat-uint comb "laws="))
+                         (vcs (xac-extract-stat-uint comb "vcs="))
+                         (certs (xac-extract-stat-uint comb "kernel_certs=")))
+                     (cond
+                       ((or (null specs) (null laws) (null vcs) (null certs))
+                        (cons nil "alien-verify did not emit verifiable stats"))
+                       ((< specs need-specs)
+                        (cons nil (cat "native verifier spec count (" (str specs) ") < declared contracts (" (str need-specs) ")")))
+                       ((< laws need-laws)
+                        (cons nil (cat "native verifier law count (" (str laws) ") < declared laws (" (str need-laws) ")")))
+                       (t
+                        (let ((ph-cj (xac-v-build-phase-cjson ph snap-sha nil chk-sha pin-sha pcc-sha
+                                       nil nil 0 0 vcs certs 0 pe pi)))
+                          (cons t (vec ph-cj pim pe pi uobs pcc-sha specs laws vcs certs))))))))))))))))
+
+;; Top-level `--verify-native --verdict-out <stem>` hardened pipeline (with single-capture opt.aln -> opt_snap.aln).
+(def xac-do-verify-native-verdict ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((file-p (get opts "file"))
+         (stem (get opts "verdict-out"))
+         (opt-cert (not (null (get opts "opt")))))
+    (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+      ((cap (xac-verdict-capture-bundle opts file-p))
+       (self-exe (xac-v-real-self-exe self-dir))
+       (compiler (xac-resolve-compiler opts self-dir))
+       (verify-bin (xac-resolve-verify-bin opts self-dir))
+       (td (xac-mktemp-dir "xa_verdict_nat")))
+      (let ((rc (xac-v-run-native-verdict-in opts self-dir self-exe compiler verify-bin cap stem opt-cert td t0)))
+        (xac-rm-temp-dir td)
+        rc))))
+
+;; Execute the full native `--verify-native [--opt] --verdict-out` pipeline inside private temp dir `td`.
+(def- xac-v-run-native-verdict-in ((opts xac-Opts) (self-dir str) (self-exe str) (compiler str)
+                                   (verify-bin str) (cap vec) (stem str) (opt-cert bool)
+                                   (td str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+    ((cli-sha (tv/tv-sha256-file self-exe))
+     (comp-sha (tv/tv-sha256-file compiler))
+     (vbin-sha (tv/tv-sha256-file verify-bin))
+     (snap-bytes (xac-v-prepare-snapshot-bytes opts self-dir (at cap 1) td)))
+    (let* ((source (xac-path-join td "source.aln"))
+           (_ws (write-file source snap-bytes))
+           (snap-sha (tv/tv-sha256-bytes snap-bytes))
+           (tmap0 (put (put (put (map) "alien-cli" cli-sha) "alien-compiler" comp-sha) "alien-verify" vbin-sha))
+           (real-self-dir (xac-dirname self-exe))
+           (ovrs (xac-v-collect-overrides opts))
+           (base-helpers (list self-exe compiler verify-bin))
+           (base-consumed (append (at cap 5) base-helpers)))
+      (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+        ((counts (xac-count-native-specs-and-laws-file source))
+         (orig-r (xac-v-run-native-phase opts compiler verify-bin source snap-sha
+                                         (at cap 4) (at cap 3) td "orig" (car counts) (cdr counts))))
+        (if (not opt-cert)
+          (let ((comp-cls (xac-v-classify-layout ovrs real-self-dir base-helpers nil nil nil nil nil nil)))
+            (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+              ((_pub (xac-v-emit-and-publish opts stem "verify-native" "alien-verify"
+                       (at cap 0) snap-sha nil 0 nil nil
+                       (list (at orig-r 0)) nil (at orig-r 4) (at cap 2)
+                       (at orig-r 1) (at orig-r 2) (at orig-r 3)
+                       (at orig-r 9) (at orig-r 8) 0
+                       (at orig-r 5) nil tmap0 comp-cls ovrs base-consumed nil)))
+              (xac-emit-verify-native-ok opts (xac-orig-label opts "file") source
+                (at (at orig-r 4) 1) (at orig-r 6) (at orig-r 7) (at orig-r 8) (at orig-r 9) 0 0 t0)))
+          (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+            ((opt-bin (xac-resolve-opt-bin opts self-dir))
+             (opt-bin-sha (tv/tv-sha256-file opt-bin))
+             (opt-dir (xac-mktemp-dir "xa_verdict_optn")))
+            (let* ((tmp-opt (xac-path-join opt-dir "opt.aln"))
+                   (snap-opt (xac-path-join opt-dir "opt_snap.aln"))
+                   (ex-o (sys-exec (list opt-bin "--file" source "--out" tmp-opt "--stats" "--equiv-orig") ""))
+                   (rc (xac-v-finish-native-opt opts compiler verify-bin opt-bin opt-bin-sha
+                         source snap-sha tmp-opt snap-opt ex-o counts orig-r cap stem
+                         tmap0 ovrs real-self-dir base-helpers base-consumed td t0)))
+              (xac-rm-temp-dir opt-dir)
+              rc)))))))
+
+;; Single-capture `opt.aln -> opt_snap.aln`, prove native equivalence, verify `opt`, and publish sidecars.
+(def- xac-v-finish-native-opt ((opts xac-Opts) (compiler str) (verify-bin str) (opt-bin str) (opt-bin-sha str)
+                               (source str) (snap-sha str) (tmp-opt str) (snap-opt str) (ex-o list)
+                               (counts any) (orig-r vec) (cap vec) (stem str) (tmap0 (map str str))
+                               (ovrs (list str)) (real-self-dir str) (base-helpers (list str))
+                               (base-consumed (list str)) (td str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((rc-o (nth 0 ex-o)) (out-o (nth 1 ex-o)) (err-o (nth 2 ex-o))
+         (comb-o (cat out-o "\n" err-o))
+         (rw (xac-extract-stat-uint-last comb-o "rewritten="))
+         (vf (xac-extract-stat-uint-last comb-o "verified=")))
+    (cond
+      ((or (not (fx= rc-o 0)) (not (xac-regular-file-p tmp-opt)) (xac-symlink-p tmp-opt))
+       (xac-err-opts opts "verify-native" (xac-pick-err-msg out-o err-o "alien-opt optimization failed") 1 t0))
+      ((or (null rw) (null vf) (not (= rw vf)))
+       (xac-err-opts opts "verify-native" "alien-opt rewrite verification failed" 1 t0))
+      (t
+       ;; Single-capture opt.aln -> opt_snap.aln via REGONLY read, then unlink opt.aln.
+       (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+         ((opt-bytes (tv/tv-read-reg-once tmp-opt 67108864)))
+         (let* ((_ws (write-file snap-opt opt-bytes))
+                (_un (xac-safe-unlink tmp-opt))
+                (opt-sha (tv/tv-sha256-bytes opt-bytes))
+                (ex-eq (sys-exec (list verify-bin "--equiv-orig" source "--file" snap-opt "--stats") ""))
+                (rc-eq (nth 0 ex-eq))
+                (comb-eq (cat (nth 1 ex-eq) "\n" (nth 2 ex-eq)))
+                (eq-rw (xac-extract-stat-uint-last comb-eq "rewritten="))
+                (eq-vcs (xac-extract-stat-uint-last comb-eq "vcs="))
+                (eq-certs (xac-extract-stat-uint-last comb-eq "kernel_certs=")))
+           (cond
+             ((or (not (fx= rc-eq 0)) (null eq-rw) (null eq-certs))
+              (xac-err-opts opts "verify-native"
+                (cat "native_equiv:equiv_mismatch: "
+                     (xac-pick-err-msg (nth 1 ex-eq) (nth 2 ex-eq) "alien-verify optimizer equivalence proof failed"))
+                1 t0))
+             ((not (= rw eq-rw))
+              (xac-err-opts opts "verify-native" "native_equiv:equiv_mismatch: rewrite count mismatch" 1 t0))
+             ((and (fx> eq-rw 0) (fx= eq-certs 0))
+              (xac-err-opts opts "verify-native" "native_equiv:equiv_mismatch: 0 kernel certs for rewritten defuns" 1 t0))
+             (t
+              (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+                ((opt-r (xac-v-run-native-phase opts compiler verify-bin snap-opt opt-sha
+                                                (at cap 4) (at cap 3) td "opt" (car counts) (cdr counts))))
+                (let* ((eq-v (if (null eq-vcs) 0 eq-vcs))
+                       (eq-ph (xac-v-build-phase-cjson "opt_equiv" opt-sha snap-sha nil nil nil
+                                nil nil 0 0 eq-v 0 eq-certs 0 0))
+                       (tmap1 (put tmap0 "alien-opt" opt-bin-sha))
+                       (comp-cls (xac-v-classify-layout ovrs real-self-dir (cons opt-bin base-helpers)
+                                   nil nil nil nil nil nil))
+                       (pi-map (xac-v-merge-pi-maps (map-keys (at opt-r 1)) (at opt-r 1) (at orig-r 1)))
+                       (pe-tot (fx+ (at orig-r 2) (at opt-r 2)))
+                       (pi-tot (fx+ (at orig-r 3) (at opt-r 3)))
+                       (nkc-tot (fx+ (at orig-r 9) (at opt-r 9)))
+                       (nvcs-tot (+ eq-v (+ (at orig-r 8) (at opt-r 8))))
+                       (consumed (cons opt-bin base-consumed)))
+                  (xac-let-ok-with (e (xac-err-opts opts "verify-native" e 1 t0))
+                    ((_pub (xac-v-emit-and-publish opts stem "verify-native" "alien-verify"
+                             (at cap 0) snap-sha t eq-rw nil nil
+                             (list eq-ph (at opt-r 0) (at orig-r 0)) nil (at orig-r 4) (at cap 2)
+                             pi-map pe-tot pi-tot nkc-tot nvcs-tot eq-certs
+                             (at orig-r 5) (at opt-r 5) tmap1 comp-cls ovrs consumed nil)))
+                    (xac-emit-verify-native-ok opts (xac-orig-label opts "file") source
+                      (at (at orig-r 4) 1) (at orig-r 6) (at orig-r 7) nvcs-tot nkc-tot eq-rw eq-certs t0))))))))))))

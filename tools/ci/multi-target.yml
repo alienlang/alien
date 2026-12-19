@@ -496,6 +496,7 @@ jobs:
         run: |
           build/alien-test --only 0 --dir src
           make air-m2-selftest
+          make test-trust-gates-fast
           make examples
           make check-test-hygiene
           make check-lean-extraction
@@ -1055,6 +1056,55 @@ jobs:
           make check-lean-extraction VERIFY_JOBS=4
           UPDATE_BENCH_DOCS=0 make verify VERIFY_JOBS=4
 
+  linux-trust-lean:
+    name: Linux x86-64 Lean 4.36.0 trust-hardening gate
+    runs-on: ubuntu-24.04
+    needs: [changes, bootstrap-and-crossbuild]
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential curl strace zstd
+
+      - name: Cache Lean 4.36.0 toolchain
+        id: cache-lean
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: ~/.elan
+          key: elan-lean-4.36.0-linux-x64
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack Linux x86-64 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --zstd -m -xf linux-x64-build.tar.zst
+
+      - name: Install Lean 4.36.0 via Pure-Alien checksum-pinned install_lean_pinned.aln
+        run: |
+          set -eu
+          export PATH="$PWD/build:$HOME/.local/bin:$HOME/.elan/bin:$PATH"
+          ALIEN_LEAN_TOOLCHAIN="leanprover/lean4:v4.36.0" ./tools/scripts/install_lean_pinned.aln
+          lean --version
+          rm -f linux-x64-build.tar.zst
+
+      - name: Run pinned Lean 4.36.0 trust-hardening gate
+        run: |
+          set -eu
+          export PATH="$PWD/build:$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin:$HOME/.elan/bin:$PATH"
+          make test-trust-gates-lean TRUST_GATE_EXTRA_ARGS=--require-strace
+
   ci-summary:
     name: Multi-Target CI Summary & Warm == Cold Provenance Gate
     runs-on: ubuntu-24.04
@@ -1069,6 +1119,7 @@ jobs:
       - linux-acr-a64
       - linux-aarch64
       - macos-arm64
+      - linux-trust-lean
     if: always()
     timeout-minutes: 5
     steps:
@@ -1116,7 +1167,8 @@ jobs:
             "linux-acr:${{ needs.linux-acr.result }}" \
             "linux-acr-a64:${{ needs.linux-acr-a64.result }}" \
             "linux-aarch64:${{ needs.linux-aarch64.result }}" \
-            "macos-arm64:${{ needs.macos-arm64.result }}"; do
+            "macos-arm64:${{ needs.macos-arm64.result }}" \
+            "linux-trust-lean:${{ needs.linux-trust-lean.result }}"; do
             echo "$pair"
             res="${pair##*:}"
             if [ "$res" != "success" ]; then

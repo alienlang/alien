@@ -1847,6 +1847,7 @@
     ((equal a "--daemon-dir") "daemon-dir")
     ((equal a "--eval-fast") "eval-fast")
     ((equal a "--verify-bin") "verify-bin")
+    ((equal a "--verdict-out") "verdict-out")
     ((equal a "--trace") "trace")
     ((or (equal a "--bin") (equal a "--out-elf")) "bin")
     ((equal a "--out-obj") "out-obj")

@@ -1,0 +1,427 @@
+;;; Unified Trust-Hardening Gate Runner (`tests/trust/run_trust_gates.aln`).
+;;; Orchestrates verdict-sidecars, cache-oracle (with isolated 18-module ~5.5 MiB / asserted >= 4 MiB floor
+;;; --workers 2 parallel-XPL2 barrier phase), mutate-verify, mutate-lean, and mutate-ir-verify under strict
+;;; child fanout caps (ALIEN_POOL_MAX_WORKERS=1, ALIEN_MACRO_JOBS=1, ALIEN_VERIFY_LEAN_JOBS=1),
+;;; live nested `-j1` Lean argv verification, 4 GiB memory cap on `--full` multi-seed/multi-route sweep,
+;;; and fail-closed O(P) /proc parent-to-children indexed sampled process/thread peak assertions.
+;;;
+;;; Usage: alien-run --lib-dir tools/scripts tests/trust/run_trust_gates.aln [--fast|--full] [--no-lean|--require-lean] [--require-strace] [--jobs N]
+
+;; Strip leading and trailing ASCII whitespace from `s`.
+(def- rtg-trim ((s str)) -> str
+  (let* ((n (len s)) (lo (rtg-tlo s 0 n)) (hi (rtg-thi s lo n))) (sub s lo hi)))
+
+;; True when byte `c` is ASCII space, tab, LF, or CR.
+(def- rtg-ws ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Scan forward past leading ASCII whitespace.
+(def- rtg-tlo ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (rtg-ws (at s i))) (rtg-tlo s (fx+ i 1) n) i))
+
+;; Scan backward past trailing ASCII whitespace.
+(def- rtg-thi ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (rtg-ws (at s (fx- hi 1)))) (rtg-thi s lo (fx- hi 1)) hi))
+
+;; Parse CLI flags into an options map, rejecting unknown flags or out-of-range `--jobs`.
+(def- rtg-parse-args ((args (list str)) (opts (map str any))) -> (pair bool any)
+  (if (null args)
+    (cons t opts)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (rtg-parse-args rest (put opts "help" t)))
+        ((or (equal a "--fast") (equal a "--full") (equal a "--no-lean") (equal a "--require-lean") (equal a "--require-strace"))
+         (rtg-parse-args rest (put opts (sub a 2 (len a)) t)))
+        ((equal a "--jobs")
+         (if (null rest) (cons nil "missing value for --jobs")
+           (let ((j (int (car rest))))
+             (if (and (fx>= j 1) (fx<= j 16))
+               (rtg-parse-args (cdr rest) (put opts "jobs" j))
+               (cons nil (cat "invalid --jobs (expected 1..16): " (car rest)))))))
+        (t (cons nil (cat "unknown argument: " a)))))))
+
+;; Return the larger of two 64-bit fixnums.
+(def- rtg-max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Build the fail-closed O(P) process/thread tree sampler snippet (split out to keep every function <= 150 LOC).
+;; Explicitly checks `ps` and AWK exit codes, excludes ONLY the sampler's own `ps` PID (and its direct wrapper
+;; subshell if distinct from `root`) by PID identity rather than process name so workload `awk`/`ps` subtrees are
+;; preserved intact, asserts the runner PID is visible, tracks per-phase sample counts (`SAMP_*`), and fails closed.
+(def- rtg-build-sampler-sh () -> str
+  (cat
+    "PEAK_P=0; PEAK_T=0; PEAK_P_INFO=\"none\"; PEAK_T_INFO=\"none\"; PHASE=\"init\"; RUNNING=\"\"\n"
+    "SAMPLE_ERR=0; SAMP_J1=0; SAMP_PRE=0; SAMP_POOL=0; SAMP_SER=0; SAMP_PAR=0; SAMP_FULL=0\n"
+    "sample_tree() {\n"
+    "  me=$$\n"
+    "  ps_out=$(sh -c 'printf \"SAMP_PID=%s\\n\" \"$$\"; exec ps -eo pid=,ppid=,nlwp=,comm=' 2>/dev/null) || { SAMPLE_ERR=1; return 1; }\n"
+    "  [ -n \"$ps_out\" ] || { SAMPLE_ERR=1; return 1; }\n"
+    "  out=$(printf '%s\\n' \"$ps_out\" | awk -v root=\"$me\" '\n"
+    "    NR == 1 && substr($0, 1, 9) == \"SAMP_PID=\" { samp = substr($0, 10); next }\n"
+    "    NF >= 4 { seen_all[$1]=1; pp[$1]=$2; th[$1]=$3; cm[$1]=$4; cnt[$2]++; child[$2, cnt[$2]]=$1 }\n"
+    "    END {\n"
+    "      if (!(root in seen_all) || samp == \"\") { print \"ERR\"; exit 1 }\n"
+    "      ex[samp]=1\n"
+    "      if ((samp in pp) && pp[samp] != root && pp[samp] != \"\") ex[pp[samp]]=1\n"
+    "      q[1]=root; qh=1; qt=1; seen[root]=1; p=0; t=0; nn=0\n"
+    "      while (qh <= qt) {\n"
+    "        cur=q[qh++]; n=cnt[cur]+0\n"
+    "        for (i=1; i<=n; i++) {\n"
+    "          pid=child[cur, i]\n"
+    "          if (!(pid in seen) && !(pid in ex)) {\n"
+    "            seen[pid]=1; q[++qt]=pid; p++; lw=(pid in th ? th[pid] : 1); t += lw\n"
+    "            nodes[++nn] = cm[pid] \"(\" lw \")\"\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "      printf \"OK %d %d \", p, t\n"
+    "      for (i=1; i<=nn; i++) printf \"%s%s\", (i>1 ? \",\" : \"\"), nodes[i]\n"
+    "    }\n"
+    "  ') || { SAMPLE_ERR=1; return 1; }\n"
+    "  case \"$out\" in\n"
+    "    OK\\ *)\n"
+    "      r0=${out#OK }; cp=${r0%% *}; r1=${r0#* }; ct=${r1%% *}; ctree=${r1#* }\n"
+    "      case \"$PHASE\" in\n"
+    "        j1_argv_probe) SAMP_J1=$((SAMP_J1 + 1)) ;;\n"
+    "        precompile) SAMP_PRE=$((SAMP_PRE + 1)) ;;\n"
+    "        weighted_pool) SAMP_POOL=$((SAMP_POOL + 1)) ;;\n"
+    "        cache_oracle_serial) SAMP_SER=$((SAMP_SER + 1)) ;;\n"
+    "        cache_oracle_par_xpl2) SAMP_PAR=$((SAMP_PAR + 1)) ;;\n"
+    "        cache_oracle_full) SAMP_FULL=$((SAMP_FULL + 1)) ;;\n"
+    "      esac\n"
+    "      if [ \"$cp\" -gt \"$PEAK_P\" ] 2>/dev/null; then PEAK_P=$cp; PEAK_P_INFO=\"phase=$PHASE active=$RUNNING tree=[$ctree]\"; fi\n"
+    "      if [ \"$ct\" -gt \"$PEAK_T\" ] 2>/dev/null; then PEAK_T=$ct; PEAK_T_INFO=\"phase=$PHASE active=$RUNNING tree=[$ctree]\"; fi\n"
+    "      ;;\n"
+    "    *) SAMPLE_ERR=1; return 1 ;;\n"
+    "  esac\n"
+    "}\n"))
+
+;; Build the AWK nested-Lean argv validator script (split out to keep every function <= 150 LOC).
+;; Parses strace framing strictly outside quoted strings, enforces unique matching unfinished/resumed records,
+;; and validates Lean 4.36.0's closed canonical option grammar (rejecting `--threads`, `--thr=2`, `-qj2`, unknown flags, and `...`).
+(def- rtg-build-j1-awk-sh () -> str
+  (cat
+    "  cat <<'AWK_EOF' > \"$TDIR/j1/check.awk\"\n"
+    "function in_quote_at(s, lim,   i,c,inq,esc) {\n"
+    "  inq=0; esc=0\n"
+    "  for (i=1; i<=lim; i++) {\n"
+    "    c=substr(s,i,1)\n"
+    "    if (inq) { if (esc) esc=0; else if (c==\"\\\\\") esc=1; else if (c==\"\\\"\") inq=0 }\n"
+    "    else if (c==\"\\\"\") inq=1\n"
+    "  }\n"
+    "  return inq\n"
+    "}\n"
+    "function parse_argv(rec, out,   p,i,L,c,na,tok,esc,closed) {\n"
+    "  na=0; closed=0\n"
+    "  if (!match(rec, /execve\\(\"([^\"]|\\\\.)*\",[[:space:]]*\\[/)) return -1\n"
+    "  p=RSTART+RLENGTH-1; L=length(rec); i=p+1\n"
+    "  while (i<=L) {\n"
+    "    c=substr(rec,i,1)\n"
+    "    if (c==\"]\") { closed=1; break }\n"
+    "    if (c==\"\\\"\") {\n"
+    "      i++; tok=\"\"; esc=0\n"
+    "      while (i<=L) {\n"
+    "        c=substr(rec,i,1)\n"
+    "        if (esc) { tok=tok c; esc=0 }\n"
+    "        else if (c==\"\\\\\") { esc=1 }\n"
+    "        else if (c==\"\\\"\") { i++; break }\n"
+    "        else { tok=tok c }\n"
+    "        i++\n"
+    "      }\n"
+    "      if (esc) return -1\n"
+    "      out[++na]=tok\n"
+    "    } else if (c==\" \" || c==\",\") { i++ }\n"
+    "    else { return -1 }\n"
+    "  }\n"
+    "  return closed ? na : -1\n"
+    "}\n"
+    "function is_long_bool(a) {\n"
+    "  return (a==\"--help\" || a==\"--features\" || a==\"--version\" || a==\"--short-version\" || a==\"--githash\" || a==\"--stdin\" || a==\"--quiet\" || a==\"--server\" || a==\"--worker\" || a==\"--json\" || a==\"--deps\" || a==\"--src-deps\" || a==\"--print-prefix\" || a==\"--print-libdir\" || a==\"--profile\" || a==\"--stats\")\n"
+    "}\n"
+    "function is_long_val(nm) {\n"
+    "  return (nm==\"--o\" || nm==\"--i\" || nm==\"--c\" || nm==\"--bc\" || nm==\"--root\" || nm==\"--trust\" || nm==\"--memory\" || nm==\"--timeout\" || nm==\"--tstack\" || nm==\"--plugin\" || nm==\"--load-dynlib\" || nm==\"--setup\" || nm==\"--error\" || nm==\"--incr-save\" || nm==\"--incr-load\" || nm==\"--incr-header-save\")\n"
+    "}\n"
+    "function check(rec,   av,na,k,a,is_probe,j1_cnt,bad_thr,end_opt,eq,nm,ci,ch) {\n"
+    "  if (match(rec, /^[0-9]+[[:space:]]+execve\\(\"([^\"]|\\\\.)*\\/bin\\/lean\",/) && rec ~ / = 0$/) {\n"
+    "    na=parse_argv(rec, av)\n"
+    "    if (na < 1) { n++; print \"BAD:TRUNCATED_OR_MALFORMED_ARGV:\" rec > \"/dev/stderr\"; return }\n"
+    "    is_probe=0; j1_cnt=0; bad_thr=0; end_opt=0\n"
+    "    for (k=2; k<=na; k++) {\n"
+    "      a=av[k]\n"
+    "      if (end_opt) continue\n"
+    "      if (a==\"--\") { end_opt=1; continue }\n"
+    "      if (a==\"--version\" || a==\"--print-prefix\") { is_probe=1; continue }\n"
+    "      if (a==\"-j1\") { j1_cnt++; continue }\n"
+    "      if (substr(a,1,2)==\"--\") {\n"
+    "        eq=index(a, \"=\")\n"
+    "        nm=(eq > 0 ? substr(a, 1, eq-1) : a)\n"
+    "        if (eq==0 && is_long_bool(nm)) { }\n"
+    "        else if (is_long_val(nm)) { if (eq==0 && k<na) k++ }\n"
+    "        else { bad_thr++ }\n"
+    "      } else if (substr(a,1,1)==\"-\" && length(a)>=2) {\n"
+    "        for (ci=2; ci<=length(a); ci++) {\n"
+    "          ch=substr(a,ci,1)\n"
+    "          if (ch==\"j\") { bad_thr++; break }\n"
+    "          else if (index(\"hvVgq\", ch) > 0) { }\n"
+    "          else if (index(\"oicbRtMTsED\", ch) > 0) { if (ci==length(a) && k<na) k++; break }\n"
+    "          else { bad_thr++; break }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    if (!is_probe) {\n"
+    "      n++\n"
+    "      if (j1_cnt != 1 || bad_thr != 0) print \"BAD:\" rec > \"/dev/stderr\"\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "{\n"
+    "  tid=$1\n"
+    "  if (match($0, /^[0-9]+[[:space:]]+\\+\\+\\+|^[0-9]+[[:space:]]+---/)) next\n"
+    "  if (match($0, /^[0-9]+[[:space:]]+<\\.\\.\\.[[:space:]]+[A-Za-z0-9_]+[[:space:]]+resumed>/)) {\n"
+    "    if (!(tid in pend)) { print \"BAD:ORPHAN_RESUMED:\" $0 > \"/dev/stderr\"; next }\n"
+    "    rsc=substr($0, RSTART, RLENGTH); sub(/^[0-9]+[[:space:]]+<\\.\\.\\.[[:space:]]+/, \"\", rsc); sub(/[[:space:]]+resumed>$/, \"\", rsc)\n"
+    "    if (pend_sc[tid] != rsc) { print \"BAD:SYSCALL_MISMATCH:\" pend_sc[tid] \"!=\" rsc \":\" $0 > \"/dev/stderr\"; next }\n"
+    "    full=pend[tid] substr($0, RSTART+RLENGTH); delete pend[tid]; delete pend_sc[tid]; check(full); next\n"
+    "  }\n"
+    "  if (match($0, /[[:space:]]<unfinished \\.\\.\\.>[[:space:]]*$/) && !in_quote_at($0, RSTART-1)) {\n"
+    "    u_pos=RSTART\n"
+    "    if (tid in pend) { print \"BAD:DUP_UNFINISHED:\" $0 > \"/dev/stderr\"; next }\n"
+    "    sc=\"\"\n"
+    "    if (match($0, /^[0-9]+[[:space:]]+[A-Za-z0-9_]+\\(/)) { sc=substr($0, 1, RLENGTH-1); sub(/^[0-9]+[[:space:]]+/, \"\", sc) }\n"
+    "    if (sc == \"\") { print \"BAD:UNPARSED_UNFINISHED:\" $0 > \"/dev/stderr\"; next }\n"
+    "    pend[tid]=substr($0, 1, u_pos-1); pend_sc[tid]=sc; next\n"
+    "  }\n"
+    "  if (tid in pend) { print \"BAD:COMPLETE_WHILE_UNFINISHED:\" $0 > \"/dev/stderr\"; delete pend[tid]; delete pend_sc[tid] }\n"
+    "  check($0)\n"
+    "}\n"
+    "END {\n"
+    "  for (k in pend) { if (pend[k] ~ /execve\\(\"([^\"]|\\\\.)*\\/bin\\/lean\",/) print \"UNFINISHED:\" pend[k] > \"/dev/stderr\" }\n"
+    "  print n+0\n"
+    "}\n"
+    "AWK_EOF\n"))
+
+;; Build the per-caller live `strace` nested Lean `-j1` verification shell snippet (sampled under `j1_argv_probe`).
+;; Audits ONLY completed `execve(".../bin/lean", ...) = 0` calls across ALL FOUR callers (`run_verify.aln`,
+;; `build/alien --verify`, Mode 3a, Mode 3b). Under `--require-lean` alone, missing `strace` skips cleanly
+;; (honoring local Lean-only policy); under `--require-strace` (dedicated CI `linux-trust-lean`), missing `strace` fails closed.
+(def- rtg-build-j1-probe-sh ((lean-flag str) (req-strace bool)) -> str
+  (if (equal lean-flag "--no-lean")
+    "J1_OK=1; J1_RAN=0\n"
+    (cat
+      "J1_OK=1; J1_RAN=0\n"
+      "mkdir -p \"$TDIR/j1\"\n"
+      "REAL_LEAN=\"\"\n"
+      "for _lc in \"$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" \"$(command -v lean 2>/dev/null || true)\"; do\n"
+      "  if [ -n \"$_lc\" ] && [ -x \"$_lc\" ]; then REAL_LEAN=\"$_lc\"; break; fi\n"
+      "done\n"
+      "REAL_PFX=\"\"\n"
+      "if [ -n \"$REAL_LEAN\" ] && [ -x \"$REAL_LEAN\" ]; then REAL_PFX=\"$(readlink -f -- \"$(\"$REAL_LEAN\" --print-prefix 2>/dev/null || true)\" 2>/dev/null || true)\"; fi\n"
+      "printf 'namespace J1Check\\ntheorem t : True := trivial\\n#print axioms J1Check.t\\nend J1Check\\n' > \"$TDIR/j1/J1Check.lean\"\n"
+      "printf '(def main () -> i64 0)\\n' > \"$TDIR/j1/m.aln\"\n"
+      "if [ -z \"$REAL_PFX\" ] || [ ! -x \"$REAL_PFX/bin/lean\" ]; then\n"
+      (if (equal lean-flag "--require-lean")
+        "  echo '[FAIL] nested Lean argv probe failed: pinned Lean unavailable under --require-lean' >&2; J1_OK=0\n"
+        "  echo '[SKIP] nested Lean argv strace probe (lean unavailable)'\n")
+      "elif ! command -v strace >/dev/null 2>&1; then\n"
+      (if req-strace
+        "  echo '[FAIL] nested Lean argv strace probe failed: strace unavailable under --require-strace' >&2; J1_OK=0\n"
+        "  echo '[SKIP] nested Lean argv strace probe (strace unavailable; pass --require-strace in CI)'\n")
+      "else\n"
+      "  J1_RAN=1; PHASE=\"j1_argv_probe\"; RUNNING=\"j1_strace\"\n"
+      "  (\n"
+      "    _r1=0; PATH=\"$REAL_PFX/bin:/usr/bin:/bin\" strace -f -s 512 -e trace=execve -o \"$TDIR/j1/s1.log\" \"$RUN\" --lib-dir \"$ROOT/lib\" \"$ROOT/bench/verify/run_verify.aln\" --verify-acr-file \"$TDIR/j1/J1Check.lean\" >/dev/null 2>&1 || _r1=$?\n"
+      "    _r2b=0; PATH=\"$REAL_PFX/bin:/usr/bin:/bin\" strace -f -s 512 -e trace=execve -o \"$TDIR/j1/s2b.log\" \"$ROOT/build/alien\" --verify --file \"$TDIR/j1/m.aln\" >/dev/null 2>&1 || _r2b=$?\n"
+      "    _r2=0; PATH=\"$REAL_PFX/bin:/usr/bin:/bin\" strace -f -s 512 -e trace=execve -o \"$TDIR/j1/s2.log\" \"$ROOT/build/alien\" --verify --file \"$TDIR/j1/m.aln\" --verdict-out \"$TDIR/j1/st\" >/dev/null 2>&1 || _r2=$?\n"
+      "    _r3=0; PATH=\"$REAL_PFX/bin:/usr/bin:/bin\" strace -f -s 512 -e trace=execve -o \"$TDIR/j1/s3.log\" \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/verify_verdict_sidecars.aln\" --stem \"$TDIR/j1/st\" --source \"$TDIR/j1/m.aln\" --reverify --alien-bin \"$ROOT/build/alien\" --lean-prefix \"$REAL_PFX\" >/dev/null 2>&1 || _r3=$?\n"
+      "    _r4=0; PATH=\"$REAL_PFX/bin:/usr/bin:/bin\" strace -f -s 512 -e trace=execve -o \"$TDIR/j1/s4.log\" \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/verify_verdict_sidecars.aln\" --stem \"$TDIR/j1/st\" --source \"$TDIR/j1/m.aln\" --reverify --alien-bin \"$ROOT/build/alien\" --lean-prefix \"$REAL_PFX\" --expect-tcb \"$TDIR/j1/st.verdict.tcb\" >/dev/null 2>&1 || _r4=$?\n"
+      "    printf '%s %s %s %s %s\\n' \"$_r1\" \"$_r2b\" \"$_r2\" \"$_r3\" \"$_r4\" > \"$TDIR/j1/rcs\"\n"
+      "  ) &\n"
+      "  j1pid=$!; while kill -0 \"$j1pid\" 2>/dev/null; do sample_tree; sleep 0.25; done\n"
+      "  wait \"$j1pid\" || true; RUNNING=\"\"\n"
+      "  read J1_RC1 J1_RC2B J1_RC2 J1_RC3 J1_RC4 < \"$TDIR/j1/rcs\" 2>/dev/null || { J1_RC1=1; J1_RC2B=1; J1_RC2=1; J1_RC3=1; J1_RC4=1; }\n"
+      "  J1_TOT=0; J1_BAD=\"\"; J1_MISS=\"\"\n"
+      (rtg-build-j1-awk-sh)
+      "  # Self-test decoded argv validator against `--threads=2`, `--thr=2`, `-qj2`, `--run`, `[..., ...]`, quoted `resumed>`, and mismatched-syscall resume!\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"--threads=2\", \"t.lean\"], 0) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg1.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg1.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_THREADS2\"; fi\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"--thr=2\", \"t.lean\"], 0) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg1b.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg1b.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_THR2\"; fi\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"-qj2\", \"t.lean\"], 0) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg2.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg2.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_CLUSTER_QJ2\"; fi\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"--run\", \"Run.lean\", \"-qj2\"], 0) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg2b.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg2b.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_RUN_OPT\"; fi\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", ...], 0) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg3.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg3.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_TRUNCATED\"; fi\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"a.lean\"], 0) = 0\\n999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"-R\", \"/tmp/dir_resumed>_root\", \"-qj2\", \"b.lean\"], 0) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg4.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg4.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_QUOTED_RESUMED\"; fi\n"
+      "  printf '999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"a.lean\"], 0) = 0\\n999 execve(\"/usr/bin/lean\", [\"lean\", \"-j1\", \"b.lean\"], 0 <unfinished ...>\\n999 <... close resumed>) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg5.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg5.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_SYSCALL_MISMATCH\"; fi\n"
+      "  _ps_n=$(printf '101 execve(\"/p/bin/lean\", [\"lean\", \"-j1\", \"A.lean\"], 0x0 <unfinished ...>\\n101 <... execve resumed>) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" 2>\"$TDIR/j1/self_pos_split.bad\")\n"
+      "  if [ \"$_ps_n\" != \"1\" ] || [ -s \"$TDIR/j1/self_pos_split.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_SPLIT_POS($_ps_n)\"; fi\n"
+      "  printf '100 execve(\"/p/bin/lean\", [\"lean\", \"-j1\", \"A.lean\"], 0x0) = 0\\n101 execve(\"/p/bin/lean\", [\"lean\", \"-j2\", \"A.lean\"], 0x0 <unfinished ...>\\n101 <... execve resumed>) = 0\\n' | awk -f \"$TDIR/j1/check.awk\" >/dev/null 2>\"$TDIR/j1/self_neg_split.bad\"\n"
+      "  if [ ! -s \"$TDIR/j1/self_neg_split.bad\" ]; then J1_BAD=\"$J1_BAD SELF_TEST_MISSED_SPLIT_J2\"; fi\n"
+      "  for _sf in s1.log s2b.log s2.log s3.log s4.log; do\n"
+      "    _cnt=$(awk -f \"$TDIR/j1/check.awk\" \"$TDIR/j1/$_sf\" 2>\"$TDIR/j1/$_sf.bad\")\n"
+      "    J1_TOT=$((J1_TOT + _cnt))\n"
+      "    [ \"$_cnt\" -ge 1 ] || J1_MISS=\"$J1_MISS $_sf\"\n"
+      "    if [ -s \"$TDIR/j1/$_sf.bad\" ]; then J1_BAD=\"$J1_BAD $(cat \"$TDIR/j1/$_sf.bad\")\"; fi\n"
+      "  done\n"
+      "  if [ \"$J1_RC1\" -ne 0 ] || [ \"$J1_RC2B\" -ne 0 ] || [ \"$J1_RC2\" -ne 0 ] || [ \"$J1_RC3\" -ne 0 ] || [ \"$J1_RC4\" -ne 0 ] || [ -n \"$J1_MISS\" ] || [ -n \"$J1_BAD\" ]; then\n"
+      "    echo \"[FAIL] nested Lean argv -j1 check failed (rc=$J1_RC1/$J1_RC2B/$J1_RC2/$J1_RC3/$J1_RC4 tot=$J1_TOT miss=$J1_MISS bad=$J1_BAD)\" >&2\n"
+      "    J1_OK=0\n"
+      "  else\n"
+      "    echo \"[PASS] nested Lean argv verified across $J1_TOT direct completed /bin/lean execves (1+ per caller: run_verify + bare alien --verify + sidecar --verify + Mode 3a + Mode 3b): strictly one -j1 each\"\n"
+      "  fi\n"
+      "fi\n")))
+
+;; Build a clean shell launcher that executes all non-barrier trust suites bounded to `jobs` concurrent
+;; slots under explicit fanout caps while sampling live /proc descendant process and thread totals in O(P)
+;; using a parent-to-children index, runs the isolated parallel-XPL2 barrier phase alone, and enforces 4 GiB
+;; on the `--full` multi-seed/multi-route cache sweep.
+(def- rtg-build-runner-script ((root str) (jobs i64) (lean-flag str) (req-strace bool) (full-p bool)) -> str
+  (let ((max-n (rtg-max2 jobs 2))
+        (vst-extra (cat (if (fx> (len lean-flag) 0) (cat " " lean-flag) "")
+                        (if req-strace " --require-strace" ""))))
+    (cat
+      "set -u\n"
+      "ROOT=\"$1\"\n"
+      "TDIR=\"$2\"\n"
+      "JOBS=" (str jobs) "\n"
+      "MAX_PROCS=" (str (fx+ (fx* 4 max-n) 4)) "\n"
+      "MAX_THREADS=" (str (fx+ (fx* 6 max-n) 8)) "\n"
+      "export ALIEN_POOL_MAX_WORKERS=1\n"
+      "export ALIEN_MACRO_JOBS=1\n"
+      "export ALIEN_VERIFY_LEAN_JOBS=1\n"
+      "RUN=\"$ROOT/build/alien-run\"\n"
+      "LIB=\"$ROOT/tools/scripts\"\n"
+      (rtg-build-sampler-sh)
+      "NAMES=\"verdict_sidecar mutate_verify mutate_ir_verify mutate_lean\"\n"
+      "mkdir -p \"$TDIR/bin\"\n"
+      (rtg-build-j1-probe-sh lean-flag req-strace)
+      "# Pre-compile the 5 trust runners once into $TDIR/bin (sampled under precompile phase).\n"
+      "PHASE=\"precompile\"\n"
+      "(set -e\n"
+      " \"$ROOT/build/alien\" --file \"$ROOT/tests/trust/verdict_sidecar_test.aln\" --lib-dir \"$LIB\" --bin \"$TDIR/bin/verdict_sidecar\" >/dev/null\n"
+      " \"$ROOT/build/alien\" --file \"$ROOT/tests/trust/mutate_verify_gate.aln\" --lib-dir \"$LIB\" --bin \"$TDIR/bin/mutate_verify\" >/dev/null\n"
+      " \"$ROOT/build/alien\" --file \"$ROOT/tests/trust/mutate_ir_verify_gate.aln\" --lib-dir \"$LIB\" --bin \"$TDIR/bin/mutate_ir_verify\" >/dev/null\n"
+      " \"$ROOT/build/alien\" --file \"$ROOT/tests/trust/mutate_lean_gate.aln\" --lib-dir \"$LIB\" --bin \"$TDIR/bin/mutate_lean\" >/dev/null\n"
+      " \"$ROOT/build/alien\" --file \"$ROOT/tests/trust/cache_oracle_test.aln\" --lib-dir \"$LIB\" --bin \"$TDIR/bin/cache_oracle\" >/dev/null) &\n"
+      "ppid=$!; while kill -0 \"$ppid\" 2>/dev/null; do sample_tree; sleep 0.25; done\n"
+      "wait \"$ppid\" || exit 1\n"
+      "RUNNING=\"\"; ACTIVE_W=0; PHASE=\"weighted_pool\"\n"
+      "reap_active() {\n"
+      "  NEW_R=\"\"; ACTIVE_W=0\n"
+      "  for _item in $RUNNING; do\n"
+      "    _rnm=${_item%%:*}; _rest=${_item#*:}; _rpid=${_rest%%:*}; _rw=${_rest#*:}\n"
+      "    if [ -f \"$TDIR/$_rnm.rc\" ]; then wait \"$_rpid\" 2>/dev/null || true\n"
+      "    else NEW_R=\"$NEW_R $_rnm:$_rpid:$_rw\"; ACTIVE_W=$((ACTIVE_W + _rw)); fi\n"
+      "  done\n"
+      "  RUNNING=\"$NEW_R\"\n"
+      "}\n"
+      "# Weighted slot admission: heavy Lean+strace suites carry weight 2 (clamped to JOBS), light native suites weight 1,\n"
+      "# so two 6-thread Lean+strace suites never collide under --jobs 2 while light suites overlap cleanly.\n"
+      "launch() {\n"
+      "  _lw=\"$1\"; _lnm=\"$2\"; shift 2\n"
+      "  [ \"$_lw\" -gt \"$JOBS\" ] && _lw=$JOBS\n"
+      "  while [ \"$((ACTIVE_W + _lw))\" -gt \"$JOBS\" ]; do sample_tree; sleep 0.25; reap_active; done\n"
+      "  (\"$@\" >\"$TDIR/$_lnm.log\" 2>&1; printf '%s' \"$?\" >\"$TDIR/$_lnm.rc\") &\n"
+      "  RUNNING=\"$RUNNING $_lnm:$!:$_lw\"; ACTIVE_W=$((ACTIVE_W + _lw))\n"
+      "}\n"
+      "launch 2 verdict_sidecar \"$TDIR/bin/verdict_sidecar\"" vst-extra "\n"
+      "launch 1 mutate_verify \"$TDIR/bin/mutate_verify\"\n"
+      "launch 1 mutate_ir_verify \"$TDIR/bin/mutate_ir_verify\"\n"
+      "launch 2 mutate_lean \"$TDIR/bin/mutate_lean\""
+      (if (fx> (len lean-flag) 0) (cat " " lean-flag) "") "\n"
+      "while [ \"$ACTIVE_W\" -gt 0 ]; do sample_tree; sleep 0.25; reap_active; done\n"
+      "PHASE=\"cache_oracle_serial\"\n"
+      "\"$TDIR/bin/cache_oracle\" --skip-parallel-xpl2 >\"$TDIR/cache_oracle.log\" 2>&1 &\n"
+      "cpid=$!; while kill -0 \"$cpid\" 2>/dev/null; do sample_tree; sleep 0.25; done\n"
+      "crc=0; wait \"$cpid\" || crc=$?; printf '%s' \"$crc\" >\"$TDIR/cache_oracle.rc\"\n"
+      "PHASE=\"cache_oracle_par_xpl2\"\n"
+      "\"$TDIR/bin/cache_oracle\" --only-parallel-xpl2 >\"$TDIR/cache_oracle_par_xpl2.log\" 2>&1 &\n"
+      "bpid=$!; while kill -0 \"$bpid\" 2>/dev/null; do sample_tree; sleep 0.25; done\n"
+      "brc=0; wait \"$bpid\" || brc=$?; printf '%s' \"$brc\" >\"$TDIR/cache_oracle_par_xpl2.rc\"\n"
+      (if full-p
+        (cat
+          "PHASE=\"cache_oracle_full\"\n"
+          "(trap '[ -f \"$TDIR/cache_oracle_full.rc\" ] || printf 1 >\"$TDIR/cache_oracle_full.rc\"' EXIT\n"
+          " _frc=0\n"
+          " run_sweep() {\n"
+          "   \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --seed 9001 --cases 100 --edits 4 --opt both --workers 1 && \\\n"
+          "   \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --seed 9002 --cases 100 --edits 4 --opt both --workers 1 && \\\n"
+          "   \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode macro --skip-curated --seed 9003 --cases 10 --edits 3 --opt both && \\\n"
+          "   \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode mod-cache --skip-curated --seed 9004 --cases 10 --edits 3 --opt both && \\\n"
+          "   \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode auto-xao --skip-curated --seed 9005 --cases 10 --edits 3 --opt both\n"
+          " }\n"
+          " if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope -p MemoryMax=4G true >/dev/null 2>&1; then\n"
+          "   systemd-run --user --scope -p MemoryMax=4G /bin/sh -c '\n"
+          "     RUN=\"$1\"; LIB=\"$2\"; ROOT=\"$3\"\n"
+          "     \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --seed 9001 --cases 100 --edits 4 --opt both --workers 1 && \\\n"
+          "     \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode xao --skip-curated --seed 9002 --cases 100 --edits 4 --opt both --workers 1 && \\\n"
+          "     \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode macro --skip-curated --seed 9003 --cases 10 --edits 3 --opt both && \\\n"
+          "     \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode mod-cache --skip-curated --seed 9004 --cases 10 --edits 3 --opt both && \\\n"
+          "     \"$RUN\" --lib-dir \"$LIB\" \"$ROOT/tools/scripts/alien_cache_oracle.aln\" --mode auto-xao --skip-curated --seed 9005 --cases 10 --edits 3 --opt both\n"
+          "   ' _ \"$RUN\" \"$LIB\" \"$ROOT\" || _frc=$?\n"
+          " elif ulimit -v 4194304 2>/dev/null; then\n"
+          "   run_sweep || _frc=$?\n"
+          " else\n"
+          "   echo '[FAIL] run_trust_gates --full: neither systemd-run MemoryMax=4G nor ulimit -v 4G is available' >&2; _frc=1\n"
+          " fi >\"$TDIR/cache_oracle_full.log\" 2>&1\n"
+          " printf '%s' \"$_frc\" >\"$TDIR/cache_oracle_full.rc\") &\n"
+          "fpid=$!; while [ ! -f \"$TDIR/cache_oracle_full.rc\" ]; do sample_tree; sleep 0.5; done; wait \"$fpid\" 2>/dev/null || true\n"
+          "NAMES=\"$NAMES cache_oracle cache_oracle_par_xpl2 cache_oracle_full\"\n")
+        "NAMES=\"$NAMES cache_oracle cache_oracle_par_xpl2\"\n")
+      "FAIL=0; [ \"$J1_OK\" -eq 1 ] || FAIL=1\n"
+      "for nm in $NAMES; do\n"
+      "  rc=$(cat \"$TDIR/$nm.rc\" 2>/dev/null || echo 1)\n"
+      "  echo \"=== TRUST GATE: $nm (rc=$rc) ===\"; cat \"$TDIR/$nm.log\" 2>/dev/null || true\n"
+      "  [ \"$rc\" -eq 0 ] || FAIL=1\n"
+      "done\n"
+      "echo \"TRUST_GATES_FANOUT: jobs=$JOBS sampled_peak_procs=$PEAK_P (cap=$MAX_PROCS) sampled_peak_threads=$PEAK_T (cap=$MAX_THREADS) samples=j1:$SAMP_J1,pre:$SAMP_PRE,pool:$SAMP_POOL,ser:$SAMP_SER,par:$SAMP_PAR,full:$SAMP_FULL\"\n"
+      "echo \"TRUST_GATES_PEAK_PROCS: $PEAK_P_INFO\"\n"
+      "echo \"TRUST_GATES_PEAK_THREADS: $PEAK_T_INFO\"\n"
+      "if [ \"$SAMPLE_ERR\" -ne 0 ] || [ \"$PEAK_P\" -lt 1 ] || [ \"$PEAK_T\" -lt 1 ] || { [ \"$J1_RAN\" -eq 1 ] && [ \"$SAMP_J1\" -lt 1 ]; } || [ \"$SAMP_PRE\" -lt 1 ] || [ \"$SAMP_POOL\" -lt 1 ] || [ \"$SAMP_SER\" -lt 1 ] || [ \"$SAMP_PAR\" -lt 1 ]"
+      (if full-p " || [ \"$SAMP_FULL\" -lt 1 ]" "")
+      "; then echo \"[FAIL] process sampler failed or missed a covered phase (err=$SAMPLE_ERR)\" >&2; FAIL=1; fi\n"
+      "if [ \"$PEAK_P\" -gt \"$MAX_PROCS\" ] || [ \"$PEAK_T\" -gt \"$MAX_THREADS\" ]; then echo \"[FAIL] fanout cap exceeded\" >&2; FAIL=1; fi\n"
+      "exit $FAIL\n")))
+
+;; Main entrypoint for `run_trust_gates.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) nil (cdr argv)))
+         (pr (rtg-parse-args args (map))))
+    (cond
+      ((null (car pr)) (progn (print-err (cat "run_trust_gates: " (cdr pr))) 1))
+      ((get-or (cdr pr) "help" nil)
+       (progn (print "Usage: run_trust_gates.aln [--fast|--full] [--no-lean|--require-lean] [--require-strace] [--jobs N]") 0))
+      (t
+       (let* ((opts (cdr pr))
+              (root (sys-getcwd))
+              (no-lean (get-or opts "no-lean" nil))
+              (req-lean (get-or opts "require-lean" nil))
+              (req-strace (get-or opts "require-strace" nil))
+              (fast-p (get-or opts "fast" nil))
+              (full-p (get-or opts "full" nil))
+              (jobs (get-or opts "jobs" 4))
+              (lean-flag (cond (no-lean "--no-lean") (req-lean "--require-lean") (t ""))))
+         (cond
+           ((and fast-p full-p)
+            (progn (print-err "run_trust_gates: --fast and --full are mutually exclusive") 1))
+           ((and no-lean req-lean)
+            (progn (print-err "run_trust_gates: --no-lean and --require-lean are mutually exclusive") 1))
+           ((and no-lean req-strace)
+            (progn (print-err "run_trust_gates: --no-lean and --require-strace are mutually exclusive") 1))
+           (t
+            (let* ((ex-mk (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d /tmp/alien_rtg.XXXXXXXX") ""))
+                   (tdir (if (fx= (car ex-mk) 0) (rtg-trim (nth 1 ex-mk)) "")))
+              (if (fx= (len tdir) 0)
+                (progn (print-err "[FAIL] run_trust_gates: cannot create temp dir") 1)
+                (let* ((t0 (sys-time-ns))
+                       (sh (rtg-build-runner-script root jobs lean-flag (not (null req-strace)) (not (null full-p))))
+                       (ex (sys-exec (list "/bin/sh" "-c" sh "_" root tdir) ""))
+                       (ms (/ (- (sys-time-ns) t0) 1000000))
+                       (_rm (sys-exec (list "/usr/bin/rm" "-rf" "--" tdir) "")))
+                  (print (nth 1 ex))
+                  (if (fx> (len (nth 2 ex)) 0) (print-err (nth 2 ex)) nil)
+                  (print (cat "RUN_TRUST_GATES (" (if full-p "full" "fast") ", jobs=" (str jobs)
+                              "): " (if (fx= (car ex) 0) "PASS" "FAIL") " in " (str ms) " ms"))
+                  (if (fx= (car ex) 0) 0 1)))))))))))

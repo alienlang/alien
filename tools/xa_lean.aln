@@ -12,6 +12,27 @@
         (let ((n (int raw))) (if (fx> n 0) n 1))
         1))))
 
+;; Check once per self-test invocation whether `ALIEN_VERIFY_LEAN_JOBS=1` is set in `/proc/self/environ`.
+(def xal-lean-jobs1-env-p () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+         (let* ((buf (at r 1)) (n (len buf)))
+           (xal-env-eq1-loop buf 0 n "ALIEN_VERIFY_LEAN_JOBS=1" 24)))))
+
+;; Scan NUL-delimited `/proc/self/environ` entries for an exact `KEY=VAL` match.
+(def- xal-env-eq1-loop ((buf str) (i i64) (n i64) (pat str) (np i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((z (xal-find-nul buf i n))
+           (entry-len (fx- z i)))
+      (if (and (fx= entry-len np) (string-eq-at buf i pat))
+        t
+        (xal-env-eq1-loop buf (fx+ z 1) n pat np)))))
+
+;; Find the next NUL byte offset at or after `i` in `buf`.
+(def- xal-find-nul ((buf str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (byte buf i) 0) i) (t (xal-find-nul buf (fx+ i 1) n))))
+
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
   (let* ((t0 (sys-time-ns))
@@ -19,11 +40,12 @@
          (lean-bin (xal-resolve-lean explicit)))
     (if (and (not (null explicit)) (null lean-bin))
       (xal-err (cat "explicit --lean binary not found or not executable: " (str explicit)))
-      (let* ((cpus (if (null lean-bin) 1 (xal-st-cpus)))
+      (let* ((jobs1 (xal-lean-jobs1-env-p))
+             (cpus (if (or jobs1 (null lean-bin)) 1 (xal-st-cpus)))
              (cap (if (fx>= cpus 48) 16 8))
-             (njobs (xal-min2 cpus (xal-min2 cap (get-or opts "jobs" 12))))
-             ;; Keep the previous aggregate budget (8 x 3) when adding more processes.
-             (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
+             (njobs (if jobs1 1 (xal-min2 cpus (xal-min2 cap (get-or opts "jobs" 12)))))
+             ;; Keep the previous aggregate budget (8 x 3) when adding more processes; strictly 1 when ALIEN_VERIFY_LEAN_JOBS=1.
+             (threads (if jobs1 1 (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs))))
              (pre-ok (and (xal-st-prelude-opaque) (xal-st-t18c-lean-erasure) (xal-st-mv-boxing)))
              (res (if pre-ok (xal-run-self-test-suites lean-bin tmp-dir njobs threads) (cons nil 0)))
              (as-res (if pre-ok (xal-st-run-alien-s lean-bin tmp-dir) (cons nil 0)))
@@ -63,6 +85,7 @@
     (print "Usage: alien-lean [options]")
     (print "  --file <in.aln>                  Input source file to translate")
     (print "  --out <out.lean>                 Output Lean 4 file path (default: stdout)")
+    (print "  --obligations-out <out.sexp>     Output structured obligation-theorem manifest")
     (print "  --module <Name>                  Lean 4 namespace name (default: AlienExtracted / AlienSExtracted)")
     (print "  --roots <a,b,...>                Extract only these definitions and their callees")
     (print "  --emit-prelude                   Emit standalone shared prelude module")
@@ -137,6 +160,7 @@
         ((or (equal a "--help") (equal a "-h")) (xal-parse-args-loop rest (put opts "help" t)))
         ((equal a "--file") (xal-take-str a rest opts "file"))
         ((equal a "--out") (xal-take-str a rest opts "out"))
+        ((equal a "--obligations-out") (xal-take-str a rest opts "obligations-out"))
         ((equal a "--module")
          (if (null rest)
            (cons nil "missing value for --module")
@@ -557,7 +581,10 @@
 (def xal-run-extract-file ((opts (map str any))) -> i64 (!io !fs !exec !try)
   (let* ((in-path (get-or opts "file" nil))
          (out-path (get-or opts "out" nil))
-         (oerr (if (null in-path) nil (xal-validate-out-path out-path (list in-path)))))
+         (ob-path (get-or opts "obligations-out" nil))
+         (oerr (if (null in-path) nil (xal-validate-out-path out-path (list in-path))))
+         (oberr (if (or (null in-path) (null ob-path)) nil
+                  (xal-validate-out-path ob-path (if (null out-path) (list in-path) (list in-path out-path))))))
     (cond
       ((null in-path)
        (xal-err "missing --file <in.aln> (or pass --self-test / --help)"))
@@ -565,6 +592,8 @@
        (xal-err (cat "input file not found: " in-path)))
       ((not (null oerr))
        (xal-err oerr))
+      ((not (null oberr))
+       (xal-err oberr))
       (t
        (let* ((t0 (sys-time-ns))
               (roots-s (get-or opts "roots" nil))
@@ -583,22 +612,29 @@
                      (want-stats (get-or opts "stats" nil)))
                  (if (not (xal-as-valid-lean-mod-p mod-name))
                    (xal-err (cat "invalid Lean --module name: " mod-name))
-                   (bind (ok res dcnt lcnt)
-                     (xal-translate-program-roots-opts (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
-                       (if (get opts "import-prelude") 'open nil) roots (get opts "aval-partial-vecs"))
+                   (bind (ok res dcnt lcnt ob-txt)
+                     (xal-translate-program-roots-ob (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                       (if (get opts "import-prelude") 'open nil) roots (not (null ob-path))
+                       (get opts "aval-partial-vecs"))
                      (if (null ok)
                        (xal-err res)
                        (let* ((ms (xal-ms-since t0))
-                              (st-line (xal-format-stats dcnt t lcnt ms)))
-                         (if (not (null out-path))
-                           (let ((werr (xal-safe-write-out out-path res (list in-path))))
-                             (if (not (null werr))
-                               (xal-err werr)
-                               (progn (if want-stats (print st-line) nil) 0)))
-                           (progn
-                             (xal-write-stdout res)
-                             (if want-stats (xal-write-stderr (cat st-line "\n")) nil)
-                             0)))))))))))))))
+                              (st-line (xal-format-stats dcnt t lcnt ms))
+                              (ob-werr (if (null ob-path) nil
+                                         (xal-safe-write-out ob-path ob-txt
+                                           (if (null out-path) (list in-path) (list in-path out-path))))))
+                         (cond
+                           ((not (null ob-werr)) (xal-err ob-werr))
+                           ((not (null out-path))
+                            (let ((werr (xal-safe-write-out out-path res (list in-path))))
+                              (if (not (null werr))
+                                (xal-err werr)
+                                (progn (if want-stats (print st-line) nil) 0))))
+                           (t
+                            (progn
+                              (xal-write-stdout res)
+                              (if want-stats (xal-write-stderr (cat st-line "\n")) nil)
+                              0))))))))))))))))
 
 ;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout, rejecting conflicting extraction flags.
 (def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs !exec !try)

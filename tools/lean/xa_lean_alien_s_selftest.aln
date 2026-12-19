@@ -379,9 +379,10 @@
     "#print axioms st_cap_bitvec\n"
     "#print axioms st_mixed_mmio_isa_order\n"))
 
-;; Runs Lean 4 with `-DwarningAsError=true` in private `tmp-dir` with isolated `LEAN_PATH`.
-(def xal-as-run-lean-strict ((lean-bin str) (tmp-dir str) (path str) (use-lp bool) (out-olean (? str))) -> (list any) !exec
-  (let* ((args (list lean-bin "-DwarningAsError=true" (cat "--root=" tmp-dir)))
+;; Runs Lean 4 with `-DwarningAsError=true` in private `tmp-dir` with isolated `LEAN_PATH` (honoring `ALIEN_VERIFY_LEAN_JOBS=1`).
+(def xal-as-run-lean-strict ((lean-bin str) (tmp-dir str) (path str) (use-lp bool) (out-olean (? str))) -> (list any) (!fs-ro !exec !try)
+  (let* ((jargs (if (xal-lean-jobs1-env-p) (list "-j1") nil))
+         (args (append (list lean-bin "-DwarningAsError=true" (cat "--root=" tmp-dir)) jargs))
          (cmd (append args (if (null out-olean) (list path) (list "-o" out-olean path))))
          (lp (if use-lp tmp-dir "")))
     (sys-exec (append (list "/bin/sh" "-c"

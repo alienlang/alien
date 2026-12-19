@@ -849,12 +849,12 @@
                   (xao-build-param-cert-envs (cdr params) allow-big (put seen-lids lid t)
                     (cons bstr binders) (put vmap ps vexpr) (put pmap ps pk)))))))))))
 
-;; Disambiguate colliding Lean 4 theorem names by appending a numeric suffix.
-(def xao-pick-unique-thm-name-loop ((base str) (idx i64) (seen xao-str-set)) -> str
+;; Disambiguate colliding Lean 4 theorem names in O(1) amortized time using a per-base next-suffix map.
+(def xao-pick-unique-thm-name-loop ((base str) (idx i64) (seen xao-str-set)) -> (values str i64)
   (let ((cand (if (fx= idx 0) base (cat base "_" (str idx)))))
     (if (has seen cand)
       (xao-pick-unique-thm-name-loop base (fx+ idx 1) seen)
-      cand)))
+      (values cand (fx+ idx 1)))))
 
 ;; Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena under `tctx`.
 (def- xao-emit-defun-cert-body-ctx ((tname str) (bstr str) e-orig e-opt pc (vmap xao-sym-str-map) (pmap xao-sym-any-map) (psh xao-shadow-set) (piv xao-sym-any-map) (law-map xao-law-map) tctx) -> str
@@ -869,7 +869,7 @@
                "#print axioms " tname "\n\n"))))))
 
 ;; Emit one complete Lean 4 soundness theorem and #print axioms check for a rewritten defun.
-(def xao-emit-defun-cert ((rec vec) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set)) -> (values str xao-str-set)
+(def xao-emit-defun-cert ((rec vec) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set) (next-map (map str i64))) -> (values str xao-str-set (map str i64))
   (let ((fname (at rec 0))
         (params (at rec 1))
         (allow-big (at rec 2))
@@ -886,29 +886,30 @@
           (not (xao-list-len-eq-fast orig-body 1))
           (not (xao-list-len-eq-fast opt-body 1))
           (not (xao-list-len-eq-fast body-certs 1)))
-      (values "" seen-thms)
+      (values "" seen-thms next-map)
       (bind (pok binders vmap pmap) (xao-build-param-cert-envs params allow-big (map) nil (map) (map))
         (if (null pok)
-          (values "" seen-thms)
+          (values "" seen-thms next-map)
           (let ((e-orig (car orig-body))
                 (e-opt (car opt-body))
                 (pc (car body-certs)))
             (if (or (equal e-orig e-opt)
                     (not (xao-cert-pcert-ok-p-ctx e-orig e-opt pc vmap psh piv law-map bmap tctx)))
-              (values "" seen-thms)
-              (let* ((base-thm (cat "opt_" (xao-lean-ident fname) "_sound"))
-                     (tname (xao-pick-unique-thm-name-loop base-thm 0 seen-thms))
-                     (bstr (if (null binders) "" (cat " " (xao-join binders " ")))))
-                (values
-                  (xao-emit-defun-cert-body-ctx tname bstr e-orig e-opt pc vmap pmap psh piv law-map tctx)
-                  (put seen-thms tname t))))))))))
+              (values "" seen-thms next-map)
+              (let ((base-thm (cat "opt_" (xao-lean-ident fname) "_sound")))
+                (bind (tname next-idx) (xao-pick-unique-thm-name-loop base-thm (get-or next-map base-thm 0) seen-thms)
+                  (let ((bstr (if (null binders) "" (cat " " (xao-join binders " ")))))
+                    (values
+                      (xao-emit-defun-cert-body-ctx tname bstr e-orig e-opt pc vmap pmap psh piv law-map tctx)
+                      (put seen-thms tname t)
+                      (put next-map base-thm next-idx))))))))))))
 
 ;; Emit Lean 4 soundness theorems for all certified defun records in a program.
-(def xao-emit-defun-certs-loop ((crecs (list vec)) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set) (acc xao-str-list)) -> str
+(def xao-emit-defun-certs-loop ((crecs (list vec)) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set) (next-map (map str i64)) (acc xao-str-list)) -> str
   (if (null crecs)
     (bytes-concat (reverse acc))
-    (bind (txt seen2) (xao-emit-defun-cert (car crecs) law-map bmap seen-thms)
-      (xao-emit-defun-certs-loop (cdr crecs) law-map bmap seen2
+    (bind (txt seen2 next2) (xao-emit-defun-cert (car crecs) law-map bmap seen-thms next-map)
+      (xao-emit-defun-certs-loop (cdr crecs) law-map bmap seen2 next2
         (if (fx= (len txt) 0) acc (cons txt acc))))))
 
 ;; Format a list of strings as a Lean 4 list literal for the usedLaws / usedSteps manifest.
@@ -923,7 +924,7 @@
          (bmap (xao-builtin-law-names-map)))
     (bind (used-laws used-steps) (xao-collect-crecs-rules crecs nil nil)
       (let* ((init-seen (put (put (map) "opt_cert_laws_certified" t) "opt_cert_steps_certified" t))
-             (thms-txt (xao-emit-defun-certs-loop crecs law-map bmap init-seen nil)))
+             (thms-txt (xao-emit-defun-certs-loop crecs law-map bmap init-seen (map) nil)))
         (bytes-concat
           (list
             "-- Mechanically generated proof-carrying optimization certificate by alien-opt\n"
