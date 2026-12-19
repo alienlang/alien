@@ -1,5 +1,6 @@
 #include "alien_train_cuda.h"
 #include "at_arena_manifest.h"
+#include "at_train_guards.h"
 #include "at_flash_attn.cuh"
 #include "at_kernels.cuh"
 #include "at_engine_gemm.cuh"
@@ -811,23 +812,30 @@ int32_t at_engine_destroy(AtEngine *eng) {
     if (!eng) return AT_ERR_INVALID_ARG;
     {
         DeviceGuard dg(eng->cfg.device_id);
-        if (eng->s_h2d) cudaStreamSynchronize(eng->s_h2d);
-        if (eng->s_compute) cudaStreamSynchronize(eng->s_compute);
-        destroy_graphs(eng);
-        for (int s = 0; s < 2; ++s) {
-            if (eng->ev_h2d_done[s]) cudaEventDestroy(eng->ev_h2d_done[s]);
-            if (eng->ev_slot_free[s]) cudaEventDestroy(eng->ev_slot_free[s]);
-            if (eng->ev_optim_done[s]) cudaEventDestroy(eng->ev_optim_done[s]);
-            if (eng->pinned_in[s]) cudaFreeHost(eng->pinned_in[s]);
-            if (eng->pinned_out[s]) cudaFreeHost(eng->pinned_out[s]);
-            if (eng->pinned_opt_sc[s]) cudaFreeHost(eng->pinned_opt_sc[s]);
+        const int was_poisoned = (eng->poisoned.load() != 0) ? 1 : 0;
+        const int h2d_ok = (!dg.ok) ? 0 : ((!eng->s_h2d || cudaStreamSynchronize(eng->s_h2d) == cudaSuccess) ? 1 : 0);
+        const int comp_ok = (!dg.ok) ? 0 : ((!eng->s_compute || cudaStreamSynchronize(eng->s_compute) == cudaSuccess) ? 1 : 0);
+        if (at_engine_destroy_sync_ok(dg.ok ? 1 : 0, was_poisoned, h2d_ok, comp_ok)) {
+            destroy_graphs(eng);
+            for (int s = 0; s < 2; ++s) {
+                if (eng->ev_h2d_done[s]) cudaEventDestroy(eng->ev_h2d_done[s]);
+                if (eng->ev_slot_free[s]) cudaEventDestroy(eng->ev_slot_free[s]);
+                if (eng->ev_optim_done[s]) cudaEventDestroy(eng->ev_optim_done[s]);
+                if (eng->pinned_in[s]) cudaFreeHost(eng->pinned_in[s]);
+                if (eng->pinned_out[s]) cudaFreeHost(eng->pinned_out[s]);
+                if (eng->pinned_opt_sc[s]) cudaFreeHost(eng->pinned_opt_sc[s]);
+            }
+            if (eng->ev_step_start) cudaEventDestroy(eng->ev_step_start);
+            if (eng->ev_step_end) cudaEventDestroy(eng->ev_step_end);
+            if (eng->s_h2d) cudaStreamDestroy(eng->s_h2d);
+            if (eng->s_compute) cudaStreamDestroy(eng->s_compute);
+            eng->lt.destroy();
+            if (eng->slab) cudaFree(eng->slab);
+        } else {
+            /* Quarantine pinned host staging, device slab, workspace, and streams when either
+             * stream sync fails or the engine is poisoned to prevent async GPU DMA UAF. */
+            eng->poisoned.store(1);
         }
-        if (eng->ev_step_start) cudaEventDestroy(eng->ev_step_start);
-        if (eng->ev_step_end) cudaEventDestroy(eng->ev_step_end);
-        if (eng->s_h2d) cudaStreamDestroy(eng->s_h2d);
-        if (eng->s_compute) cudaStreamDestroy(eng->s_compute);
-        eng->lt.destroy();
-        if (eng->slab) cudaFree(eng->slab);
     }
     delete eng;
     return AT_OK;

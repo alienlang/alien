@@ -1578,6 +1578,73 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size
 }
 #endif
 
+typedef struct {
+    void *dst;
+    const void *src;
+    size_t nbytes;
+    CUstream stream;
+} MockDeferredCopy;
+
+static MockDeferredCopy *g_deferred_copies = NULL;
+static size_t g_deferred_len = 0;
+static size_t g_deferred_cap = 0;
+
+static int mock_defer_async_dma_enabled(void) {
+    const char *e = getenv("ALIEN_ML_MOCK_CUDA_DEFER_ASYNC_DMA");
+    return e && e[0] != '\0' && strcmp(e, "0") != 0;
+}
+
+static CUresult mock_defer_copy_push(void *dst, const void *src, size_t nbytes, CUstream stream) {
+    if (g_deferred_len == g_deferred_cap) {
+        size_t ncap = g_deferred_cap ? g_deferred_cap * 2u : 16u;
+        MockDeferredCopy *nb = (MockDeferredCopy *)realloc(g_deferred_copies, ncap * sizeof(*nb));
+        if (!nb) return CUDA_ERROR_OUT_OF_MEMORY;
+        g_deferred_copies = nb;
+        g_deferred_cap = ncap;
+    }
+    g_deferred_copies[g_deferred_len].dst = dst;
+    g_deferred_copies[g_deferred_len].src = src;
+    g_deferred_copies[g_deferred_len].nbytes = nbytes;
+    g_deferred_copies[g_deferred_len].stream = stream;
+    g_deferred_len++;
+    return CUDA_SUCCESS;
+}
+
+static void mock_defer_copy_flush(CUstream stream) {
+    size_t keep = 0;
+    for (size_t i = 0; i < g_deferred_len; ++i) {
+        if (stream == NULL || g_deferred_copies[i].stream == stream) {
+            memcpy(g_deferred_copies[i].dst, g_deferred_copies[i].src, g_deferred_copies[i].nbytes);
+        } else {
+            g_deferred_copies[keep++] = g_deferred_copies[i];
+        }
+    }
+    g_deferred_len = keep;
+    if (g_deferred_len == 0 && g_deferred_copies != NULL) {
+        free(g_deferred_copies);
+        g_deferred_copies = NULL;
+        g_deferred_cap = 0;
+    }
+}
+
+/* Models real CUDA cuStreamDestroy semantics: destroying a stream returns immediately while
+ * queued async copies remain pending until a later device-wide sync (NULL stream) or exit.
+ * Clearing the stream tag prevents accidental matching against a future recycled CUstream address. */
+static void mock_defer_copy_orphan_stream(CUstream stream) {
+    for (size_t i = 0; i < g_deferred_len; ++i) {
+        if (g_deferred_copies[i].stream == stream) {
+            g_deferred_copies[i].stream = NULL;
+        }
+    }
+}
+
+__attribute__((destructor))
+static void mock_defer_copy_atexit_flush(void) {
+    if (g_deferred_len > 0) {
+        mock_defer_copy_flush(NULL);
+    }
+}
+
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount, CUstream hStream) {
     mock_log_call("cuMemcpyHtoDAsync_v2");
     if (ByteCount == 0) {
@@ -1595,6 +1662,9 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t
         n.nbytes = ByteCount;
         return mock_record(&n);
     }
+    if (mock_defer_async_dma_enabled()) {
+        return mock_defer_copy_push((void *)(uintptr_t)dstDevice, srcHost, ByteCount, hStream);
+    }
     memcpy((void *)(uintptr_t)dstDevice, srcHost, ByteCount);
     return CUDA_SUCCESS;
 }
@@ -1607,6 +1677,9 @@ CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteC
     }
     if (!dstHost || srcDevice == 0) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (mock_defer_async_dma_enabled()) {
+        return mock_defer_copy_push(dstHost, (const void *)(uintptr_t)srcDevice, ByteCount, hStream);
     }
     memcpy(dstHost, (const void *)(uintptr_t)srcDevice, ByteCount);
     return CUDA_SUCCESS;
@@ -1950,8 +2023,11 @@ CUresult cuStreamSynchronize(CUstream hStream) {
     }
     /* NULL is the legacy default stream. Mock work completes synchronously, so draining it only
      * needs the capture rule: legacy-stream work is invalid while a blocking stream captures. */
-    if (!hStream) return mock_legacy_conflict() ? mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_IMPLICIT)
-                                               : CUDA_SUCCESS;
+    if (!hStream) {
+        if (mock_legacy_conflict()) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_IMPLICIT);
+        if (g_deferred_len > 0) mock_defer_copy_flush(NULL);
+        return CUDA_SUCCESS;
+    }
     /* The driver forbids synchronizing a stream in capture mode, and it invalidates the capture. */
     if (mock_capturing(hStream)) return mock_capture_violation(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
     /* ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER=N lets the first N synchronizations
@@ -1963,6 +2039,7 @@ CUresult cuStreamSynchronize(CUstream hStream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     syncs_ok++;
+    if (g_deferred_len > 0) mock_defer_copy_flush(hStream);
     return CUDA_SUCCESS;
 }
 
@@ -1971,6 +2048,7 @@ CUresult cuStreamDestroy_v2(CUstream hStream) {
     if (!hStream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    if (g_deferred_len > 0) mock_defer_copy_orphan_stream(hStream);
     if (hStream == g_capture_stream && g_capture) {
         /* Destroying a capturing stream abandons (and frees) the partial graph. */
         free(g_capture->nodes);
