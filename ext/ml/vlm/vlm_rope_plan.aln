@@ -78,7 +78,8 @@
 
   ;; Exact binary32 video temporal M-RoPE index matching C11/CUDA `vlm_plan_row_mrope`.
   (def video-pos-t-f32 ((cur-axis i64) (t i64) (tps i64) (spgt f64) (max-rope i64)) -> i64
-    (if (or (fx< cur-axis 0) (fx>= cur-axis max-rope) (fx< t 0) (f64< spgt 0.0) (f64= spgt 0.0))
+    (if (or (fx< cur-axis 0) (fx>= cur-axis max-rope)
+            (fx< t 0) (fx<= tps 0))
       -1
       (let* ((rem (fx- (fx- max-rope 1) cur-axis))
              (spgt32 (round-f64-to-f32 spgt))

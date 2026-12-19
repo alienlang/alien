@@ -15,8 +15,10 @@
   (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
   (def align-up-256 ((n i64)) -> i64
-    (if (fx<= n 0) 0
-      (fx* (fx/ (fx+ n 255) 256) 256)))
+    (cond
+      ((fx<= n 0) 0)
+      ((fx> n 1152921504606846720) -1)
+      (else (fx* (fx/ (fx+ n 255) 256) 256))))
 
   (struct VlmPlan
     (valid i64)
@@ -44,7 +46,9 @@
       1 0))
 
   (def plan-qwen7b ((prec i64)) -> VlmPlan
-    (let* ((hv 1280) (iv 3424) (hl 3584) (il 18944) (kvl 512) (hm 5120)
+    (if (or (fx< prec 0) (fx> prec 2))
+      (make-vlmplan 0 0 0 0 0 0 0 0)
+      (let* ((hv 1280) (iv 3424) (hl 3584) (il 18944) (kvl 512) (hm 5120)
            (np 16384) (mv 4096) (sp 8192) (bm 8) (v 152064) (mib 1048576)
            (vb (fx+ (align-up-256 (fx* hv 2))
                (fx+ (align-up-256 (fx* (fx* 3 hv) (fx* hv 2)))
@@ -142,7 +146,7 @@
            (w-llm-out (if (fx= prec 1) 0 w-llm0))
            (slab (fx+ w-base (fx+ kv (fx+ a-persist (fx+ a-work fp8-ex)))))
            (ws (fx* 64 mib)))
-      (make-vlmplan 1 w-vit-out w-llm-out kv a-persist a-work slab (fx+ slab ws))))
+        (make-vlmplan 1 w-vit-out w-llm-out kv a-persist a-work slab (fx+ slab ws)))))
 
   (def plan-siglip384 () -> VlmPlan
     (let* ((h 1152) (i 4304) (n (fx* 16 729)) (hp 1280) (mib 1048576)
@@ -216,22 +220,21 @@
   ;; Normative IEEE-754 binary64 smart_resize matching transformers 5.27.1 bit-for-bit.
   (def- smart-resize-pair ((h i64) (w i64) (min-px i64) (max-px i64) (want-h i64)) -> i64
     (if (or (fx<= h 0) (fx<= w 0) (fx<= min-px 0) (fx< max-px min-px)
-            (fx> (max-i64 h w) (fx* 200 (min-i64 h w))))
+            (fx>= (fx/ (fx- (max-i64 h w) 1) 200) (min-i64 h w)))
       -1
       (let* ((fac 28)
              (hb0 (fx* (round-half-even-div h fac) fac))
              (wb0 (fx* (round-half-even-div w fac) fac))
              (hf (f64 h))
              (wf (f64 w))
-             (area-f (f64* (f64 hb0) (f64 wb0)))
              (ff 28.0))
         (cond
-          ((f64< (f64 max-px) area-f)
+          ((and (fx> hb0 0) (fx> wb0 (fx/ max-px hb0)))
            (let* ((beta (f64sqrt (f64/ (f64* hf wf) (f64 max-px))))
                   (hb (max-i64 fac (fx* (f64-floor-pos (f64/ (f64/ hf beta) ff)) fac)))
                   (wb (max-i64 fac (fx* (f64-floor-pos (f64/ (f64/ wf beta) ff)) fac))))
              (if (fx= want-h 1) hb wb)))
-          ((f64< area-f (f64 min-px))
+          ((or (fx= hb0 0) (fx= wb0 0) (fx<= wb0 (fx/ (fx- min-px 1) hb0)))
            (let* ((beta (f64sqrt (f64/ (f64 min-px) (f64* hf wf))))
                   (hb (fx* (f64-ceil-pos (f64/ (f64* hf beta) ff)) fac))
                   (wb (fx* (f64-ceil-pos (f64/ (f64* wf beta) ff)) fac)))

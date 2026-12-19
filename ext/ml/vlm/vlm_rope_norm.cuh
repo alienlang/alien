@@ -19,7 +19,7 @@ __device__ __forceinline__ float vlm_block_sum(float v) {
     if (lane == 0) sm[wid] = v;
     __syncthreads();
     int nw = (blockDim.x + 31) >> 5;
-    v = (threadIdx.x < nw) ? sm[threadIdx.x] : 0.0f;
+    v = ((int)threadIdx.x < nw) ? sm[threadIdx.x] : 0.0f;
     if (wid == 0) v = vlm_warp_sum(v);
     __shared__ float total;
     if (threadIdx.x == 0) total = v;
