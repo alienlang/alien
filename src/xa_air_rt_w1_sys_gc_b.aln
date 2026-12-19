@@ -2040,7 +2040,8 @@
         (ret))
       (if (!= (call "rt_w1s_promote_init_prefix") 0)
         (progn
-          (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1) (call-void "rt_w1s_prefault_nursery")
+          (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 (if (!= (call "rt_w1s_compile_run_p") 0) 2 1))
+          (call-void "rt_w1s_prefault_nursery")
           (ret)))
       (let* ((tc i64 (tc-load base))
              (ns i64 (tc-load nursery-start))
@@ -2156,7 +2157,7 @@
                 (set! bp (+ bp 8)))
               (if (== has_heap_sym 0)
                 (call-void "rt_w2p_sym_young_clear")))))
-        (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)))
+        (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 (if (!= (call "rt_w1s_compile_run_p") 0) 2 1))))
    ))
 
 ;; Part 16 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 6 routines.

@@ -1108,7 +1108,7 @@
          (st9 (xa-air-h2l-open-blk sblk nil (list "cold") st8))
          (svr (xa-air-h2l-ef3 "val" "call.rt" (list 'imm-sym "rt_b_bytes_skip_ws") s-op i-op st9))
          (st10 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car svr) src) (cdr svr))))
-    (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st10)))
+    (xa-air-h2l-open-blk jblk (list (list dst "val" (list "fix"))) nil st10)))
 
 ;; Inline empty-root fast path for h.map.get when map kind is known and key is statically known non-symbol.
 (def- xa-air-h2l-emit-map-get-raw (m-op k-op dst st)
