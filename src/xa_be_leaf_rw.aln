@@ -130,7 +130,9 @@
 (def- xa-be-leaf-rw-sar-g-inst-ok-p (ins nm a)
   (let ((o (xa-be-leaf-rw-op ins)))
     (or (and (or (equal o "l.sar") (equal o "l.shr"))
-             (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg ins 0) nm) (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg ins 1) a))
+             (xa-be-leaf-rw-var-p (xa-be-leaf-rw-arg ins 0) nm)
+             (let ((k (xa-be-leaf-rw-arg ins 1)))
+               (and (pairp k) (eq (car k) 'imm-i) (numberp (nth 1 k)) (not (f64p (nth 1 k))) (>= (nth 1 k) a) (<= (nth 1 k) 63))))
         (and (xa-set-has o " l.add l.sub l.and l.or l.xor ") (equal (xa-be-leaf-rw-dty ins) "i64"))
         (xa-be-leaf-iv-cmp-op-p o))))
 ;; Update `(usm . sb)` for every `(var nm)` in operand list `os`:
