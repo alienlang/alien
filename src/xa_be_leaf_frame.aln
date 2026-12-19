@@ -2802,7 +2802,7 @@
                                  (list (xa-air-mk-i0 "v.zeroupper" nil)
                                        (xa-air-mk-i2 cex "b1" "l.lt" (xa-air-vop exi) (xa-air-vop p1)))
                                  (xa-air-mk-br cex tail-ref (xa-air-bref0 vret)) nil)
-                               (xa-air-mk-blkl vret nil nil (xa-air-mk-term "ret" (list (xa-air-vop p1)) nil nil) nil))
+                               (xa-air-mk-blkl vret nil nil (xa-air-mkt1 "ret" (xa-air-vop p1) nil nil) nil))
                          (list (xa-air-mk-blkl vex nil (list (xa-air-mk-i0 "v.zeroupper" nil)) (xa-air-mk-jmp tail-ref) nil))))
                (vblks (xa-append-fast (cons b-chk b-chk1-l)
                         (xa-append-fast b-chk2-l

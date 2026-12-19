@@ -26,10 +26,10 @@
 
 ;; Compact register-argument AArch64 IR builders (thread-last `acc` for `->>`, zero static-quote `.bss` overhead).
 (def- xa-a64-c1 (a acc) (cons (list a) acc))
-(def- xa-a64-c2 (a b acc) (cons (list a b) acc))
-(def- xa-a64-c3 (a b c acc) (cons (list a b c) acc))
-(def- xa-a64-c4 (a b c d acc) (cons (list a b c d) acc))
-(def- xa-a64-c5 (a b c d e acc) (cons (list a b c d e) acc))
+(def- xa-a64-c2 (a b acc) (xa-cl2 a b acc))
+(def- xa-a64-c3 (a b c acc) (xa-cl3 a b c acc))
+(def- xa-a64-c4 (a b c d acc) (xa-cl4 a b c d acc))
+(def- xa-a64-c5 (a b c d e acc) (xa-cl5 a b c d e acc))
 
 ;; Emit `dst = SubWord(src)` for a 32-bit word: broadcast it to all four columns so ShiftRows is the identity, then
 ;; AESE against the zero key in v6 (clobbers v7).
@@ -42,19 +42,19 @@
 (def- xa-a64ae-store-words (acc regs off)
   (if (null regs)
     acc
-    (xa-a64ae-store-words (cons (list 'str-w (car regs) 31 off) acc) (cdr regs) (+ off 4))))
+    (xa-a64ae-store-words (xa-cl4 'str-w (car regs) 31 off acc) (cdr regs) (+ off 4))))
 
 ;; Load 32-bit words from `[base + off]` into registers `regs`.
 (def- xa-a64ae-load-words (acc regs base off)
   (if (null regs)
     acc
-    (xa-a64ae-load-words (cons (list 'ldr-w (car regs) base off) acc) (cdr regs) base (+ off 4))))
+    (xa-a64ae-load-words (xa-cl4 'ldr-w (car regs) base off acc) (cdr regs) base (+ off 4))))
 
 ;; Apply the FIPS 197 prefix chain `w[0] ^= t; w[i] ^= w[i-1]` over registers `regs`.
 (def- xa-a64ae-chain (acc prev regs)
   (if (null regs)
     acc
-    (xa-a64ae-chain (cons (list 'eor-r (car regs) (car regs) prev) acc) (car regs) (cdr regs))))
+    (xa-a64ae-chain (xa-cl4 'eor-r (car regs) (car regs) prev acc) (car regs) (cdr regs))))
 
 ;; Emit one expansion step: `t` = SubWord(`src`) (rotated with rcon when `rcon` > 0), chain over `regs`, store at
 ;; `[sp + off]` (uses x9, x10).
@@ -84,12 +84,12 @@
 (def- xa-a64ae-load-keys (acc i nr)
   (if (> i nr)
     acc
-    (xa-a64ae-load-keys (cons (list 'ldr-q (+ 16 i) 31 (* 16 i)) acc) (+ i 1) nr)))
+    (xa-a64ae-load-keys (xa-cl4 'ldr-q (+ 16 i) 31 (* 16 i) acc) (+ i 1) nr)))
 
 ;; Expand the AES key at `[x11]` (`nr` = 10: 16 bytes, 14: 32 bytes) into `[sp + 0..]` and v16..v(16 + nr).
 ;; Clobbers x1..x10, v6 and v7.
 (def- xa-a64ae-expand (acc nr)
-  (let ((a0 (cons (list 'v-movi0 6) acc)))
+  (let ((a0 (xa-cl2 'v-movi0 6 acc)))
     (xa-a64ae-load-keys
       (if (= nr 14)
         (xa-a64ae-exp256-loop
@@ -106,8 +106,8 @@
 ;; Apply AES rounds r..nr to block register `b` (AESE + AESMC pairs, final AESE + EOR with rk[nr]).
 (def- xa-a64ae-enc1-loop (acc b r nr)
   (if (= r (- nr 1))
-    (cons (list 'v-eor b b (+ 16 nr)) (cons (list 'v-aese b (+ 16 r)) acc))
-    (xa-a64ae-enc1-loop (cons (list 'v-aesmc b b) (cons (list 'v-aese b (+ 16 r)) acc)) b (+ r 1) nr)))
+    (xa-cl4 'v-eor b b (+ 16 nr) (xa-cl3 'v-aese b (+ 16 r) acc))
+    (xa-a64ae-enc1-loop (xa-cl3 'v-aesmc b b (xa-cl3 'v-aese b (+ 16 r) acc)) b (+ r 1) nr)))
 
 ;; Encrypt block register `b` in place with `nr` rounds.
 (def- xa-a64ae-enc1 (acc b nr)
@@ -118,7 +118,7 @@
   (if (= b 4) acc
     (xa-a64ae-round4
       (cons (if (= r (- nr 1)) (list 'v-eor b b (+ 16 nr)) (list 'v-aesmc b b))
-        (cons (list 'v-aese b (+ 16 r)) acc))
+        (xa-cl3 'v-aese b (+ 16 r) acc))
       r nr (+ b 1))))
 
 ;; Emit rounds in [r, end) of the four independent counter blocks.
@@ -133,7 +133,7 @@
 
 ;; Emit one carry-less product, initializing or XORing into its accumulator. v31 is the temporary for accumulation.
 (def- xa-a64ae-product (acc op dst a h first)
-  (if first (cons (list op dst a h) acc)
+  (if first (xa-cl4 op dst a h acc)
     (->> acc (xa-a64-c4 op 31 a h) (xa-a64-c4 'v-eor dst dst 31))))
 
 ;; Accumulate a Karatsuba product in v4/v5/v6. The cross term is reconstructed once after all products are summed.
@@ -166,7 +166,7 @@
   (let ((a0 (if (> nr 0) (xa-a64ae-round4 acc i nr 0) acc)))
     (if (= i 4) (xa-a64ae-reduce a0 8)
       (let* ((a1 (->> a0 (xa-a64-c4 'ldr-q 7 ptr (* 16 i)) (xa-a64-c3 'v-rbit 7 7)))
-             (a2 (if (= i 0) (cons (list 'v-eor 7 7 8) a1) a1)))
+             (a2 (if (= i 0) (xa-cl4 'v-eor 7 7 8 a1) a1)))
         (xa-a64ae-hash4 (xa-a64ae-mul a2 7 (- 14 i) (= i 0)) ptr (+ i 1) nr)))))
 
 ;; Copy `cnt` (1..15) bytes from `[src]` into the zeroed `[sp + 240]` block and load it into v0. The up-counting
@@ -194,7 +194,7 @@
          (a2 (->> (xa-a64ae-hash1 a1)
                (xa-a64-c2 'b (cat p "1")) (xa-a64-c2 'lbl (cat p "r"))
                (xa-a64-c3 'cbz len (cat p "d")))))
-    (cons (list 'lbl (cat p "d")) (xa-a64ae-hash1 (xa-a64ae-partial a2 (cat p "c") ptr len)))))
+    (xa-cl2 'lbl (cat p "d") (xa-a64ae-hash1 (xa-a64ae-partial a2 (cat p "c") ptr len)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 4. AES-GCM leaves (rt_aead_aes128_gcm_hw / rt_aead_aes256_gcm_hw)
@@ -212,13 +212,13 @@
 (def- xa-a64ae-load-keys-base (acc base off i nr)
   (if (> i nr)
     acc
-    (xa-a64ae-load-keys-base (cons (list 'ldr-q (+ 16 i) base (+ off (* 16 i))) acc) base off (+ i 1) nr)))
+    (xa-a64ae-load-keys-base (xa-cl4 'ldr-q (+ 16 i) base (+ off (* 16 i)) acc) base off (+ i 1) nr)))
 
 ;; Store round keys v(16 + i)..v(16 + nr) into `[base + off + 16*i]`.
 (def- xa-a64ae-store-keys-base (acc base off i nr)
   (if (> i nr)
     acc
-    (xa-a64ae-store-keys-base (cons (list 'str-q (+ 16 i) base (+ off (* 16 i))) acc) base off (+ i 1) nr)))
+    (xa-a64ae-store-keys-base (xa-cl4 'str-q (+ 16 i) base (+ off (* 16 i)) acc) base off (+ i 1) nr)))
 
 ;; Emit the leaf prologue: frame, d8..d15 saves, ctx in x15.
 ;; Supports expanded schedule cache via ctx[88]=cep, ctx[96]=cmode (2=HIT: load rk[0..nr] & H^1..H^4 from cep;
@@ -234,12 +234,12 @@
                (xa-a64-c4 'ldr-q 11 11 304) (xa-a64-c4 'ldr-q 12 11 320) (xa-a64-c4 'ldr-q 13 11 336)
                (xa-a64-c4 'ldr-q 14 11 352) (xa-a64-c2 'b (cat p "_kdone")) (xa-a64-c2 'lbl (cat p "_kexp"))
                (xa-a64-c4 'ldr-x 11 15 0)))
-         (a2 (->> (xa-a64ae-enc1 (cons (list 'v-movi0 0) (xa-a64ae-expand a1 nr)) 0 nr)
+         (a2 (->> (xa-a64ae-enc1 (xa-cl2 'v-movi0 0 (xa-a64ae-expand a1 nr)) 0 nr)
                (xa-a64-c3 'v-rbit 11 0)
                (xa-a64-c3 'v-mov 0 11)))
          (a3 (xa-a64ae-reduce (xa-a64ae-mul a2 0 11 t) 12))
-         (a4 (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 12) a3) 0 11 t) 13))
-         (a5 (->> (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 13) a4) 0 11 t) 14)
+         (a4 (xa-a64ae-reduce (xa-a64ae-mul (xa-cl3 'v-mov 0 12 a3) 0 11 t) 13))
+         (a5 (->> (xa-a64ae-reduce (xa-a64ae-mul (xa-cl3 'v-mov 0 13 a4) 0 11 t) 14)
                (xa-a64-c4 'ldr-x 11 15 88) (xa-a64-c4 'ldr-x 12 15 96)
                (xa-a64-c4 'tst-bm 12 0 0) (xa-a64-c3 'bcond "eq" (cat p "_kdone"))))
          (a6 (->> (xa-a64ae-store-keys-base a5 11 64 0 nr)
@@ -272,7 +272,7 @@
 ;; Emit GCM setup: J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
 ;; Round keys v16..v(16+nr), H^1..H^4 (v11..v14), and G (v15) are already populated by xa-a64ae-gcm-prologue.
 (def- xa-a64ae-gcm-setup (acc nr p)
-  (let ((a4 (cons (list 'v-mov 0 9) (xa-a64ae-gcm-j0 acc p))))
+  (let ((a4 (xa-cl3 'v-mov 0 9 (xa-a64ae-gcm-j0 acc p))))
     (->> (xa-a64ae-enc1 a4 0 nr)
       (xa-a64-c4 'str-q 0 31 256) (xa-a64-c3 'v-rev32 9 9) (xa-a64-c2 'v-movi0 10) (xa-a64-c4 'movz 12 1 0)
       (xa-a64-c4 'v-ins-s 10 12 3) (xa-a64-c2 'v-movi0 8) (xa-a64-c4 'ldr-x 3 15 16) (xa-a64-c4 'ldr-x 4 15 24)
@@ -299,11 +299,11 @@
                (xa-a64-c3 'mov-rr 12 7) (xa-a64-c4 'movz 13 0 0) (xa-a64-c2 'lbl (cat p "_b4"))
                (xa-a64-c3 'cmp-i 11 64)
                (xa-a64-c3 'bcond "lo" (cat p "_drain"))))
-         (a1 (cons (list 'cbnz 13 (cat p "_stitched")) (xa-a64ae-ctr4-blocks a0 0)))
+         (a1 (xa-cl3 'cbnz 13 (cat p "_stitched") (xa-a64ae-ctr4-blocks a0 0)))
          (a2 (->> (xa-a64ae-enc4 a1 0 5 nr)
                (xa-a64-c2 'b (cat p "_aes_rest"))
                (xa-a64-c2 'lbl (cat p "_stitched"))))
-         (a3 (cons (list 'lbl (cat p "_aes_rest")) (xa-a64ae-hash4 a2 13 0 nr)))
+         (a3 (xa-cl2 'lbl (cat p "_aes_rest") (xa-a64ae-hash4 a2 13 0 nr)))
          (a4 (->> (xa-a64ae-ctr4-store (xa-a64ae-enc4 a3 5 nr nr))
                (xa-a64-c3 'cbnz 9 (cat p "_next4")) (xa-a64-c3 'mov-rr 13 12) (xa-a64-c2 'lbl (cat p "_next4"))
                (xa-a64-c4 'add-i 10 10 64) (xa-a64-c4 'add-i 12 12 64) (xa-a64-c4 'sub-i 11 11 64)
@@ -320,7 +320,7 @@
                (xa-a64-c4 'ldr-q 4 10 0) (xa-a64-c4 'v-eor 0 0 4) (xa-a64-c4 'str-q 0 12 0)
                (xa-a64-c4 'add-i 10 10 16) (xa-a64-c4 'add-i 12 12 16) (xa-a64-c4 'sub-i 11 11 16)
                (xa-a64-c3 'cbnz 9 (cat p "_b1")))))
-    (cons (list 'b (cat p "_b1")) (xa-a64ae-hash1 a4))))
+    (xa-cl2 'b (cat p "_b1") (xa-a64ae-hash1 a4))))
 
 ;; Emit the 0..15 byte CTR tail plus optional zero-copy 1-byte TLS 1.3 trailer (`ctx[104] = 256 | ict`, seal only).
 ;; Keystream lives at `[sp + 240]` and zero-padded ciphertext copy at `[sp + 272]`. Up-counting index
@@ -376,11 +376,11 @@
 ;; Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 (def- xa-a64ae-gcm-ir (lbl nr p)
   (let* ((a0 (xa-a64ae-gcm-setup (xa-a64ae-gcm-prologue (list (list 'lbl lbl)) nr p) nr p))
-         (a1 (cons (list 'cbz 9 (cat p "_ctr")) (xa-a64ae-hash-buf a0 (cat p "_aad") 3 4)))
+         (a1 (xa-cl3 'cbz 9 (cat p "_ctr") (xa-a64ae-hash-buf a0 (cat p "_aad") 3 4)))
          (a2 (->> a1
                (xa-a64-c3 'mov-rr 10 5)
                (xa-a64-c3 'mov-rr 11 6)))
-         (a3 (cons (list 'b (cat p "_len")) (xa-a64ae-hash-buf a2 (cat p "_auth") 10 11)))
+         (a3 (xa-cl2 'b (cat p "_len") (xa-a64ae-hash-buf a2 (cat p "_auth") 10 11)))
          (a4 (xa-a64ae-gcm-ctr-tail (xa-a64ae-gcm-ctr-bulk a3 nr p) nr p)))
     (reverse (xa-a64ae-gcm-final a4 p))))
 
@@ -404,11 +404,11 @@
 
 ;; Emit zero stores of v0 over `[sp + off, n)` in 16-byte steps.
 (def- xa-a64ae-wipe-frame (acc off n)
-  (if (>= off n) acc (xa-a64ae-wipe-frame (cons (list 'str-q 0 31 off) acc) (+ off 16) n)))
+  (if (>= off n) acc (xa-a64ae-wipe-frame (xa-cl4 'str-q 0 31 off acc) (+ off 16) n)))
 
 ;; Clear scalar registers that held key schedule words, limbs, or tag differences.
 (def- xa-a64ae-zero-gprs (regs acc)
-  (if (null regs) acc (xa-a64ae-zero-gprs (cdr regs) (cons (list 'movz (car regs) 0 0) acc))))
+  (if (null regs) acc (xa-a64ae-zero-gprs (cdr regs) (xa-cl4 'movz (car regs) 0 0 acc))))
 
 ;; Apply ARMv8 AES decryption rounds r down to 1 on block register `b` (forward round keys in v16..v(16+nr), scratch v7).
 (def- xa-a64ae-dec1-loop (acc b r)
@@ -640,7 +640,7 @@
   (if (> off (len s))
     acc
     (xa-a64ae-stack-str
-      (cons (list 'str-w 12 31 off) (xa-be-a64-emit-imm64-onto 12 (xa-a64ae-str-u32 s off) acc))
+      (xa-cl4 'str-w 12 31 off (xa-be-a64-emit-imm64-onto 12 (xa-a64ae-str-u32 s off) acc))
       s
       (+ off 4))))
 
@@ -662,20 +662,20 @@
 ;; Emit `x = rotl(x, n)` on 4 lanes through the temporary `t` (rotate by 16 is one REV32 on halfwords).
 (def- xa-a64cc-rot (acc x t n)
   (if (= n 16)
-    (cons (list 'v-rev32-h x x) acc)
+    (xa-cl3 'v-rev32-h x x acc)
     (->> acc (xa-a64-c4 'v-shl-s4 t x n) (xa-a64-c4 'v-sri-s4 t x (- 32 n)) (xa-a64-c3 'v-mov x t))))
 
 ;; Emit `w[x] += w[y]` (4 lanes) for every quarter round in `qs`.
 (def- xa-a64cc-adds (acc qs x y)
   (if (null qs)
     acc
-    (xa-a64cc-adds (cons (list 'v-add 's4 (nth x (car qs)) (nth x (car qs)) (nth y (car qs))) acc) (cdr qs) x y)))
+    (xa-a64cc-adds (xa-cl5 'v-add 's4 (nth x (car qs)) (nth x (car qs)) (nth y (car qs)) acc) (cdr qs) x y)))
 
 ;; Emit `w[z] ^= w[x]` for every quarter round in `qs`.
 (def- xa-a64cc-eors (acc qs z x)
   (if (null qs)
     acc
-    (xa-a64cc-eors (cons (list 'v-eor (nth z (car qs)) (nth z (car qs)) (nth x (car qs))) acc) (cdr qs) z x)))
+    (xa-a64cc-eors (xa-cl4 'v-eor (nth z (car qs)) (nth z (car qs)) (nth x (car qs)) acc) (cdr qs) z x)))
 
 ;; Rotate word `z` of every quarter round in `qs` by `n`, each through its own temporary from v`t`.
 (def- xa-a64cc-rots (acc qs z n t)
@@ -706,7 +706,7 @@
 (def- xa-a64cc-splat-words (acc base i n off)
   (if (>= i n)
     acc
-    (xa-a64cc-splat-words (xa-a64cc-splat (cons (list 'ldr-w 9 base (* 4 i)) acc) (+ off (* 16 i)))
+    (xa-a64cc-splat-words (xa-a64cc-splat (xa-cl4 'ldr-w 9 base (* 4 i) acc) (+ off (* 16 i)))
       base (+ i 1) n off)))
 
 ;; Emit the sigma constant splats into frame slots 0..3.
@@ -718,14 +718,14 @@
 ;; Emit the initial state splats, with block counters 0..3 (x15 = ctx).
 (def- xa-a64cc-setup (acc)
   (let* ((a0 (xa-a64cc-sigma acc '(1634760805 857760878 2036477234 1797285236) 0))
-         (a1 (xa-a64cc-splat-words (cons (list 'ldr-x 10 15 0) a0) 10 0 8 64))
+         (a1 (xa-a64cc-splat-words (xa-cl4 'ldr-x 10 15 0 a0) 10 0 8 64))
          (a2 (->> a1
                (xa-a64-c4 'movz 9 0 0) (xa-a64-c4 'v-dup-gpr 's4 16 9)
                (xa-a64-c4 'movz 10 1 0) (xa-a64-c4 'v-ins-s 16 10 1)
                (xa-a64-c4 'movz 10 2 0) (xa-a64-c4 'v-ins-s 16 10 2)
                (xa-a64-c4 'movz 10 3 0) (xa-a64-c4 'v-ins-s 16 10 3)
                (xa-a64-c4 'str-q 16 31 192))))
-    (xa-a64cc-splat-words (cons (list 'ldr-x 10 15 8) a2) 10 0 3 208)))
+    (xa-a64cc-splat-words (xa-cl4 'ldr-x 10 15 8 a2) 10 0 3 208)))
 
 ;; Load two starting words at a time, or add them back to the corresponding round results.
 (def- xa-a64cc-words (acc i add)
@@ -736,7 +736,7 @@
         (->> acc
           (xa-a64-c5 'ldp-q-off 16 17 31 i) (xa-a64-c5 'v-add 's4 i i 16)
           (xa-a64-c5 'v-add 's4 (+ i 1) (+ i 1) 17))
-        (cons (list 'ldp-q-off i (+ i 1) 31 i) acc))
+        (xa-cl5 'ldp-q-off i (+ i 1) 31 i acc))
       (+ i 2) add)))
 
 ;; Transpose words 4g..4g+3 into group g of each of the four consecutive keystream blocks.
@@ -753,7 +753,7 @@
 ;; Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
 ;; returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
 (def- xa-a64cc-batch (acc p)
-  (let* ((a0 (xa-a64cc-words (cons (list 'lbl (cat p "_batch")) acc) 0 nil))
+  (let* ((a0 (xa-a64cc-words (xa-cl2 'lbl (cat p "_batch") acc) 0 nil))
          (a1 (xa-a64cc-dround (->> a0 (xa-a64-c4 'movz 14 10 0) (xa-a64-c2 'lbl (cat p "_round")))))
          (a2 (xa-a64cc-words (->> a1 (xa-a64-c4 'sub-i 14 14 1) (xa-a64-c3 'cbnz 14 (cat p "_round"))) 0 t))
          (a3 (->> (xa-a64cc-out-group (xa-a64cc-out-group (xa-a64cc-out-group (xa-a64cc-out-group a2 0) 1) 2) 3)
@@ -761,7 +761,7 @@
                (xa-a64-c5 'v-add 's4 17 17 16) (xa-a64-c4 'str-q 17 31 192)
                (xa-a64-c4 'movz 3 256 0))))
     (if (equal p ".La_cd")
-      (cons (list 'b ".La_cd_chunk") a3)
+      (xa-cl2 'b ".La_cd_chunk" a3)
       (->> a3 (xa-a64-c3 'cmp-i 4 3) (xa-a64-c3 'bcond "eq" ".La_cc_otk") (xa-a64-c2 'b ".La_cc_chunk")))))
 
 ;; Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
@@ -868,8 +868,8 @@
 ;; Wipe starting words and keystream two vectors at a time with zero in v0.
 (def- xa-a64cc-wipe-pairs (acc i)
   (if (>= i 32)
-    (cons (list 'str-q 0 31 528) (cons (list 'str-q 0 31 512) acc))
-    (xa-a64cc-wipe-pairs (cons (list 'stp-q-off 0 0 31 i) acc) (+ i 2))))
+    (xa-cl4 'str-q 0 31 528 (xa-cl4 'str-q 0 31 512 acc))
+    (xa-a64cc-wipe-pairs (xa-cl5 'stp-q-off 0 0 31 i acc) (+ i 2))))
 
 ;; Emit the fused leaf with one NEON round loop, one Poly1305 block body and a shared wipe epilogue.
 (def- xa-a64cc-ir (lbl)
@@ -883,7 +883,7 @@
          (a2 (xa-a64cc-phase (xa-a64cc-tail (xa-a64cc-chunks a1))))
          (a3 (xa-a64cc-open-end (xa-a64cc-tag (xa-a64cc-poly-block a2))))
          (wiped (xa-a64cc-wipe-pairs
-                  (xa-a64ae-wipe-all-vregs (cons (list 'lbl ".La_cc_exit") a3))
+                  (xa-a64ae-wipe-all-vregs (xa-cl2 'lbl ".La_cc_exit" a3))
                   0))
          (a4 (->> wiped
                (xa-a64-c4 'add-i 31 31 544) (xa-a64-c5 'ldp-d-off 8 9 31 0) (xa-a64-c5 'ldp-d-off 10 11 31 2)
@@ -973,7 +973,7 @@
 
 ;; Wipe 512-byte frame `[sp + 0..511]` two Q-vectors at a time using zero `v0`.
 (def- xa-a64ccx-wipe512 (acc i)
-  (if (>= i 32) acc (xa-a64ccx-wipe512 (cons (list 'stp-q-off 0 0 31 i) acc) (+ i 2))))
+  (if (>= i 32) acc (xa-a64ccx-wipe512 (xa-cl5 'stp-q-off 0 0 31 i acc) (+ i 2))))
 
 ;; Emit the 4-block NEON path (`len >= 256 B`) of `rt_aead_chacha20_xor_hw`.
 (def- xa-a64ccx-bulk4 (acc)
@@ -1068,8 +1068,8 @@
                (xa-a64-c5 'v-ext 5 5 5 8) (xa-a64-c5 'v-ext 7 i1 i2 8)
                (xa-a64-c5 'v-add 'd2 i3 i3 5)))
          (a1 (if su (->> a0 (xa-a64-c5 'v-ext 5 w3 w4 8) (xa-a64-c3 'v-sha512su0 w0 w1)) a0))
-         (a2 (cons (list 'v-sha512h i3 6 7) a1))
-         (a3 (if su (cons (list 'v-sha512su1 w0 w2 5) a2) a2)))
+         (a2 (xa-cl4 'v-sha512h i3 6 7 a1))
+         (a3 (if su (xa-cl4 'v-sha512su1 w0 w2 5 a2) a2)))
     (->> a3
       (xa-a64-c5 'v-add 'd2 i4 i1 i3)
       (xa-a64-c4 'v-sha512h2 i3 i1 i0))))
@@ -1087,7 +1087,7 @@
 
 ;; Emit `movi vN.2d, #0` for each register in `regs`.
 (def- xa-a64ae-zero-vregs (acc regs)
-  (if (null regs) acc (xa-a64ae-zero-vregs (cons (list 'v-movi0 (car regs)) acc) (cdr regs))))
+  (if (null regs) acc (xa-a64ae-zero-vregs (xa-cl2 'v-movi0 (car regs) acc) (cdr regs))))
 
 ;; Emit `rt_sha512_blocks_hw` at label `lbl`; the scratch vector registers are zeroed before return.
 (def- xa-a64ae-sha512-ir (lbl)
@@ -1113,13 +1113,13 @@
 (def- xa-a64ae-cap-flags (caps ret-lbl acc)
   (if (null caps) acc
     (xa-a64ae-cap-flags (cdr caps) ret-lbl
-      (cons (list 'movz 0 (nth 1 (car caps)) 0) (cons (list 'tbz 11 (caar caps) ret-lbl) acc)))))
+      (xa-cl4 'movz 0 (nth 1 (car caps)) 0 (xa-cl4 'tbz 11 (caar caps) ret-lbl acc)))))
 
 ;; Emit a Linux feature probe with an exact environment override.
 ;; Standalone executables (`rt_cli_envp` != 0) walk envp and auxv; `--lib` builds (`rt_cli_envp` == 0) decode a
 ;; caller-supplied `(AT_HWCAP << 1) | 1` word in x0 (x0 == 0 returns 1 portable).
 (def- xa-a64ae-cap-probe (lbl env caps)
-  (let* ((a0 (xa-a64ae-stack-str (cons (list 'sub-i 31 31 32) (list (list 'lbl lbl))) env 0))
+  (let* ((a0 (xa-a64ae-stack-str (xa-cl4 'sub-i 31 31 32 (list (list 'lbl lbl))) env 0))
          (p (cat ".La_" lbl))
          (env-lbl (cat p "_env")) (cmp-lbl (cat p "_cmp"))
          (aux-lbl (cat p "_aux")) (cap-lbl (cat p "_cap")) (ret-lbl (cat p "_ret")))
@@ -1148,7 +1148,7 @@
 ;; Load or store the 25 lanes as individual 64-bit words, without reaching past the 200-byte state.
 (def- xa-a64kk-lanes (acc op i)
   (if (= i 25) acc
-    (xa-a64kk-lanes (cons (list op i 0 (* 8 i)) acc) op (+ i 1))))
+    (xa-a64kk-lanes (xa-cl4 op i 0 (* 8 i) acc) op (+ i 1))))
 
 ;; Compute all five original column parities before changing any state lane.
 (def- xa-a64kk-parity (acc x)
@@ -1163,12 +1163,12 @@
 ;; XOR theta's column adjustment into each of the five lanes of the column.
 (def- xa-a64kk-xor-column (acc i)
   (if (>= i 25) acc
-    (xa-a64kk-xor-column (cons (list 'v-eor i i 30) acc) (+ i 5))))
+    (xa-a64kk-xor-column (xa-cl4 'v-eor i i 30 acc) (+ i 5))))
 
 ;; Apply theta to each column with D[x] = C[x-1] ^ rotl(C[x+1], 1).
 (def- xa-a64kk-theta (acc x)
   (if (= x 5) acc
-    (let ((a0 (cons (list 'v-rax1 30 (+ 25 (mod (+ x 4) 5)) (+ 25 (mod (+ x 1) 5))) acc)))
+    (let ((a0 (xa-cl4 'v-rax1 30 (+ 25 (mod (+ x 4) 5)) (+ 25 (mod (+ x 1) 5)) acc)))
       (xa-a64kk-theta (xa-a64kk-xor-column a0 x) (+ x 1)))))
 
 ;; Walk the single 24-lane pi cycle backwards, so the source still holds its original value. Lane 0 is fixed;
@@ -1177,7 +1177,7 @@
   (let* ((y (mod dst 5))
          (x (mod (+ 75 (* 3 (- (fx/ (- dst y) 5) (* 3 y)))) 5))
          (src (+ x (* 5 y)))
-         (a0 (cons (list 'v-xar dst (if (= src 1) 30 src) 31 (- 64 (nth src rho))) acc)))
+         (a0 (xa-cl5 'v-xar dst (if (= src 1) 30 src) 31 (- 64 (nth src rho)) acc)))
     (if (= src 1) a0 (xa-a64kk-rhopi a0 src rho))))
 
 ;; Update chi one row at a time, saving its first two lanes for the wraparound operands.
@@ -1187,7 +1187,7 @@
            (a0 (if (= x 0) (->> acc (xa-a64-c3 'v-mov 25 i) (xa-a64-c3 'v-mov 26 (+ i 1))) acc))
            (b1 (if (= x 4) 25 (+ i 1)))
            (b2 (cond ((= x 3) 25) ((= x 4) 26) (t (+ i 2)))))
-      (xa-a64kk-chi (cons (list 'v-bcax i i b2 b1) a0) (+ i 1)))))
+      (xa-a64kk-chi (xa-cl5 'v-bcax i i b2 b1 a0) (+ i 1)))))
 
 ;; Emit a constant-time 24-round Keccak permutation for rt_keccak1x_hw(stp, round-constants).
 (def- xa-a64kk-ir (lbl)
@@ -1197,7 +1197,7 @@
          (a1 (->> (xa-a64kk-lanes a0 'ldr-d 0)
                (xa-a64-c4 'movz 2 24 0) (xa-a64-c2 'v-movi0 31)
                (xa-a64-c2 'lbl ".La_keccak_round")))
-         (a2 (cons (list 'v-mov 30 1) (xa-a64kk-theta (xa-a64kk-parity a1 0) 0)))
+         (a2 (xa-cl3 'v-mov 30 1 (xa-a64kk-theta (xa-a64kk-parity a1 0) 0)))
          (a3 (->> (xa-a64kk-chi (xa-a64kk-rhopi a2 1 (xa-air-rt-w1d-kk-rho)) 0)
                (xa-a64-c4 'ldr-d 30 1 0) (xa-a64-c4 'v-eor 0 0 30) (xa-a64-c4 'add-i 1 1 8) (xa-a64-c4 'sub-i 2 2 1)
                (xa-a64-c3 'cbnz 2 ".La_keccak_round"))))
@@ -1231,7 +1231,7 @@
     (->> acc
       (xa-a64-c4 'v-shl-d2 d src 3)
       (xa-a64-c5 'v-sshr 'd2 d d (+ sh 3)))
-    (cons (list 'v-sshr 'd2 d src sh) acc)))
+    (xa-cl5 'v-sshr 'd2 d src sh acc)))
 
 ;; Emit Montgomery reduction using q in v21.2s and the low-word inverse in v22.2s.
 (def- xa-a64pq-mont (d src kem wrap acc)
@@ -1244,9 +1244,8 @@
 
 ;; Broadcast a nonnegative 32-bit constant through x12.
 (def- xa-a64pq-const (arr vd n acc)
-  (let ((a0 (cons (list 'movz 12 (fxand n 65535) 0) acc)))
-    (cons (list 'v-dup-gpr arr vd 12)
-      (if (> n 65535) (cons (list 'movk 12 (fxshr n 16) 1) a0) a0))))
+  (let ((a0 (xa-cl4 'movz 12 (fxand n 65535) 0 acc)))
+    (xa-cl4 'v-dup-gpr arr vd 12 (if (> n 65535) (xa-cl4 'movk 12 (fxshr n 16) 1 a0) a0))))
 
 ;; Set up the modulus, Montgomery inverse and rounded reduction constants.
 (def- xa-a64pq-constants (kem acc)
@@ -1259,7 +1258,7 @@
 
 ;; Emit ML-DSA reduce32 or ML-KEM Barrett on d. Wrapped reduce32 is used by pqmul.
 (def- xa-a64pq-reduce (d kem wrap acc)
-  (let* ((a0 (if kem (xa-a64pq-mul 19 d 24 acc) (cons (list 'v-mov 19 d) acc)))
+  (let* ((a0 (if kem (xa-a64pq-mul 19 d 24 acc) (xa-cl3 'v-mov 19 d acc)))
          (a1 (->> a0
                (xa-a64-c5 'v-add 'd2 19 19 23)
                (xa-a64pq-shift 19 19 (if kem 26 23) wrap)
@@ -1368,7 +1367,7 @@
 
 ;; Emit one NTT mode and share register clearing and return across all four modes.
 (def- xa-a64pq-ntt-mode (p kem inv acc)
-  (let* ((a0 (xa-a64pq-constants kem (cons (list 'lbl p) acc)))
+  (let* ((a0 (xa-a64pq-constants kem (xa-cl2 'lbl p acc)))
          (a1 (if kem (xa-a64pq-const 'd2 24 20159 a0) a0)))
     (->> a1
       (xa-a64pq-ntt-layers p kem inv)

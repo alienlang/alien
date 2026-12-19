@@ -584,10 +584,6 @@
               (cons txt o-all)))
           nil)))))
 
-;; Module-preserving source of `forms0` equal (up to gensym numbering) to its flattened reference expansion `ref`, or nil.
-(def- xa-mpp-source (forms0 ref) (!try !jit)
-  (xa-mpp-source-ex forms0 ref nil))
-
 ;; The private `(name . owning-module)` a lowercase name resolves to in `privmap`, or nil. An impl helper
 ;; `__xat_impl_*` is as private as the trait it implements, and a specialization or check copy
 ;; `<mod>/<fn>__xat_<suffix>` as its template `<mod>/<fn>`, so a macro synthesizing such a name reaches nothing

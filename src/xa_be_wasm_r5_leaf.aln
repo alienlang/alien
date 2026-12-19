@@ -1692,7 +1692,7 @@
     (reverse acc)
     (let ((w (get cnt i)))
       (xa-be-wasm-rf-ents (cdr ls) (fx+ i 1) cnt
-        (if (null w) acc (cons (list (fx- 0 w) i (car ls)) acc))))))
+        (if (null w) acc (xa-cl3 (fx- 0 w) i (car ls) acc))))))
 
 ;; Re-key `(neg-w idx vt)` entries by `(vt-rank * 1000000 - w) * 65536 + idx` for grouped descending-frequency ordering.
 (def- xa-be-wasm-rf-bytype (es acc)
@@ -2511,8 +2511,8 @@
               (nub (xa-be-wasm-kb-ub nop ub))
               (nle (and (not (null nub)) (<= nub 256)))
               (a0 (xa-air-inst-attrs ins))
-              (a1 (if nt0 (cons (list "wasm-n-tag0" t) a0) a0))
-              (a2 (if nle (cons (list "wasm-n-le256" t) a1) a1)))
+              (a1 (if nt0 (xa-cl2 "wasm-n-tag0" t a0) a0))
+              (a2 (if nle (xa-cl2 "wasm-n-le256" t a1) a1)))
          (cons (if (or nt0 nle)
                  (xa-air-mk-inst ds (xa-air-inst-op ins) as (xa-air-inst-facts ins) (xa-air-inst-src ins) a2)
                  ins)
@@ -2566,7 +2566,7 @@
                               (put umul dn (list (xa-air-v-op-arg1 xop) m 0)) umul))
                        (ins1 (if u32p
                                (xa-air-mk-inst ds (xa-air-inst-op ins) as (xa-air-inst-facts ins)
-                                 (xa-air-inst-src ins) (cons (list "wasm-u32" t) (xa-air-inst-attrs ins)))
+                                 (xa-air-inst-src ins) (xa-cl2 "wasm-u32" t (xa-air-inst-attrs ins)))
                                ins)))
                   (cons ins1 (vec ub1 tag0 um1 uprod))))))
            ((fx= (xa-list-len as) 2)

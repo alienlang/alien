@@ -2350,8 +2350,7 @@
         (xa-air-exrem-clone (cdr ubks) ins-shl nil dn vt tk1 (put sink-m u (cons i1 old-s))
           (put csub-m u (put old-c dn (list 'var ns))))
         (let* ((nv (xa-air-opt-loop-fresh-blk (cat "_exfw_" dn "_") "" u vt tk1)) (tk2 (put tk1 nv t))
-               (i2 (xa-air-mk-inst (list (list nv "val")) "l.fix.word" (list (list 'var ns))
-                     (xa-air-inst-facts ins-fw) (xa-air-inst-src ins-fw) (xa-air-inst-attrs ins-fw))))
+               (i2 (xa-air-mki1 (list (list nv "val")) "l.fix.word" (list 'var ns) (xa-air-inst-facts ins-fw) (xa-air-inst-src ins-fw) (xa-air-inst-attrs ins-fw))))
           (xa-air-exrem-clone (cdr ubks) ins-shl ins-fw dn vt tk2 (put sink-m u (cons i2 (cons i1 old-s)))
             (put csub-m u (put old-c dn (list 'var nv)))))))))
 
