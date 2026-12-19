@@ -482,11 +482,11 @@
 ;; in `[0, 67108863]`, or a var `v` proven `< C_e` on `pred -> b` (via `xa-air-r17sf-edge-ult-lim`), with >= 1 non-self edge.
 ;; Return `-1` on unproven or unrecognized edge, `-2` if all refs to `tbnm` in `ops` were self-copies, or `hi > 0`.
 ;; Starts with `best = -3` ("not yet seen") so any listed predecessor with no recognized ref to `tbnm` fails closed (`-1`).
-(def- xa-air-r19nn-edge-lim ((p i64) (tb i64) (tbnm str) (j i64) (pnm str) (blks vec) bi def-m m idom (nb i64)) -> i64
+(def- xa-air-r19nn-edge-lim ((p i64) (tb i64) (tbnm str) (j i64) (pnm str) (blks vec) bi vt def-m m idom (nb i64)) -> i64
   (let* ((tm (xa-air-blk-term (vec-ref blks p))) (tas (if (null tm) nil (xa-air-term-args tm))))
-    (xa-air-r19nn-ops-lim tas p tb tbnm j pnm blks bi def-m m idom nb -3)))
+    (xa-air-r19nn-ops-lim tas p tb tbnm j pnm blks bi vt def-m m idom nb -3)))
 
-(def- xa-air-r19nn-ops-lim (ops (p i64) (tb i64) (tbnm str) (j i64) (pnm str) (blks vec) bi def-m m idom (nb i64) (best i64)) -> i64
+(def- xa-air-r19nn-ops-lim (ops (p i64) (tb i64) (tbnm str) (j i64) (pnm str) (blks vec) bi vt def-m m idom (nb i64) (best i64)) -> i64
   (if (null ops) (if (fx= best -3) -1 best)
     (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
       (cond
@@ -500,50 +500,50 @@
                                 (fx>= (xa-air-v-op-arg1 op) 0) (fx< (xa-air-v-op-arg1 op) 67108864))
                            (fx+ (xa-air-v-op-arg1 op) 1))
                           ((eq ot 'var)
-                           (xa-air-r17sf-edge-ult-lim p tb (xa-air-v-op-arg1 op) blks bi def-m m idom nb))
+                           (xa-air-r17sf-edge-ult-lim p tb (xa-air-v-op-arg1 op) pnm blks bi vt def-m m idom nb))
                           (t -1))))
                (cond
                  ((fx= el -1) -1)
                  ((fx= el -2)
-                  (xa-air-r19nn-ops-lim (cdr ops) p tb tbnm j pnm blks bi def-m m idom nb (if (fx= best -3) -2 best)))
-                 (t (xa-air-r19nn-ops-lim (cdr ops) p tb tbnm j pnm blks bi def-m m idom nb (if (fx> el best) el best))))))))
+                  (xa-air-r19nn-ops-lim (cdr ops) p tb tbnm j pnm blks bi vt def-m m idom nb (if (fx= best -3) -2 best)))
+                 (t (xa-air-r19nn-ops-lim (cdr ops) p tb tbnm j pnm blks bi vt def-m m idom nb (if (fx> el best) el best))))))))
         ((eq tg 'sw-arm)
-         (xa-air-r19nn-ops-lim (cons (nth 2 a) (cdr ops)) p tb tbnm j pnm blks bi def-m m idom nb best))
-        (t (xa-air-r19nn-ops-lim (cdr ops) p tb tbnm j pnm blks bi def-m m idom nb best))))))
+         (xa-air-r19nn-ops-lim (cons (nth 2 a) (cdr ops)) p tb tbnm j pnm blks bi vt def-m m idom nb best))
+        (t (xa-air-r19nn-ops-lim (cdr ops) p tb tbnm j pnm blks bi vt def-m m idom nb best))))))
 
-(def- xa-air-r19nn-preds-lim (ps (tb i64) (tbnm str) (j i64) (pnm str) (blks vec) bi def-m m idom (nb i64) (hi i64)) -> i64
+(def- xa-air-r19nn-preds-lim (ps (tb i64) (tbnm str) (j i64) (pnm str) (blks vec) bi vt def-m m idom (nb i64) (hi i64)) -> i64
   (if (null ps) hi
-    (let ((el (xa-air-r19nn-edge-lim (car ps) tb tbnm j pnm blks bi def-m m idom nb)))
+    (let ((el (xa-air-r19nn-edge-lim (car ps) tb tbnm j pnm blks bi vt def-m m idom nb)))
       (cond
         ((fx= el -1) -1)
-        ((fx= el -2) (xa-air-r19nn-preds-lim (cdr ps) tb tbnm j pnm blks bi def-m m idom nb hi))
-        (t (xa-air-r19nn-preds-lim (cdr ps) tb tbnm j pnm blks bi def-m m idom nb (if (fx> el hi) el hi)))))))
+        ((fx= el -2) (xa-air-r19nn-preds-lim (cdr ps) tb tbnm j pnm blks bi vt def-m m idom nb hi))
+        (t (xa-air-r19nn-preds-lim (cdr ps) tb tbnm j pnm blks bi vt def-m m idom nb (if (fx> el hi) el hi)))))))
 
-(def- xa-air-r19nn-ps (ps (j i64) (b i64) (bnm str) preds (blks vec) bi def-m idom (nb i64) m chg)
+(def- xa-air-r19nn-ps (ps (j i64) (b i64) (bnm str) preds (blks vec) bi vt def-m idom (nb i64) m chg)
   (if (null ps) (cons m chg)
     (let* ((p (car ps)) (pnm (xa-air-v-param-name p)) (pty (str (xa-air-v-param-type p))))
       (if (or (not (equal pty "i64")) (has m pnm))
-        (xa-air-r19nn-ps (cdr ps) (fx+ j 1) b bnm preds blks bi def-m idom nb m chg)
-        (let ((hl (xa-air-r19nn-preds-lim preds b bnm j pnm blks bi def-m m idom nb -2)))
+        (xa-air-r19nn-ps (cdr ps) (fx+ j 1) b bnm preds blks bi vt def-m idom nb m chg)
+        (let ((hl (xa-air-r19nn-preds-lim preds b bnm j pnm blks bi vt def-m m idom nb -2)))
           (if (fx> hl 0)
-            (xa-air-r19nn-ps (cdr ps) (fx+ j 1) b bnm preds blks bi def-m idom nb
+            (xa-air-r19nn-ps (cdr ps) (fx+ j 1) b bnm preds blks bi vt def-m idom nb
               (put m pnm (cons (cons b hl) (get m pnm))) t)
-            (xa-air-r19nn-ps (cdr ps) (fx+ j 1) b bnm preds blks bi def-m idom nb m chg)))))))
+            (xa-air-r19nn-ps (cdr ps) (fx+ j 1) b bnm preds blks bi vt def-m idom nb m chg)))))))
 
-(def- xa-air-r19nn-blks ((blks vec) (b i64) (nb i64) bi preds-m def-m idom it m chg)
+(def- xa-air-r19nn-blks ((blks vec) (b i64) (nb i64) bi vt preds-m def-m idom it m chg)
   (if (fx>= b nb) (cons m chg)
     (let* ((blk (vec-ref blks b)) (bnm (str (xa-air-blk-name blk))) (ps (xa-air-blk-params blk))
            (pr (get preds-m b)))
       (if (or (fx= b 0) (null ps) (null pr) (has it bnm) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
-        (xa-air-r19nn-blks blks (fx+ b 1) nb bi preds-m def-m idom it m chg)
-        (let ((r (xa-air-r19nn-ps ps 0 b bnm pr blks bi def-m idom nb m chg)))
-          (xa-air-r19nn-blks blks (fx+ b 1) nb bi preds-m def-m idom it (car r) (cdr r)))))))
+        (xa-air-r19nn-blks blks (fx+ b 1) nb bi vt preds-m def-m idom it m chg)
+        (let ((r (xa-air-r19nn-ps ps 0 b bnm pr blks bi vt def-m idom nb m chg)))
+          (xa-air-r19nn-blks blks (fx+ b 1) nb bi vt preds-m def-m idom it (car r) (cdr r)))))))
 
-(def xa-air-r19-nn-bparams ((blks vec) (nb i64) bi preds-m def-m idom m (rem i64))
+(def xa-air-r19-nn-bparams ((blks vec) (nb i64) bi vt preds-m def-m idom m (rem i64))
   (if (fx<= rem 0) m
     (let* ((it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
-           (r (xa-air-r19nn-blks blks 1 nb bi preds-m def-m idom it m nil)))
-      (if (cdr r) (xa-air-r19-nn-bparams blks nb bi preds-m def-m idom (car r) (fx- rem 1)) (car r)))))
+           (r (xa-air-r19nn-blks blks 1 nb bi vt preds-m def-m idom it m nil)))
+      (if (cdr r) (xa-air-r19-nn-bparams blks nb bi vt preds-m def-m idom (car r) (fx- rem 1)) (car r)))))
 
 ;; Public entry: drop duplicate BCE-free loop clones left behind when post-IPA dominator propagation clears the fallback loop.
 (def xa-air-opt-r3-drop-dup-bce-fn (fn)
@@ -944,7 +944,7 @@
         (let* ((def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
                (uc-m (xa-air-opt-count-uses-blks blks 0 nb (map)))
                (nn0 (xa-air-r17sf-scan-nn blks 0 nb bi preds-m def-m (xa-air-r17sf-param-nn (xa-air-fn-params fn) (map))))
-               (nn-m (xa-air-r17sf-scan-nn-joins blks 0 nb bi preds-m def-m idom nn0))
+               (nn-m (xa-air-r17sf-scan-nn-joins blks 0 nb bi vt preds-m def-m idom nn0))
                (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
                (hit (xa-air-r19sb-scan blks 0 nb preds-m vt bi uc-m def-m nn-m idom it 0)))
           (if (null hit) fn

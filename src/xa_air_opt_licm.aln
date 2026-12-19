@@ -28,11 +28,9 @@
 ;;; used in the loop occupies a register around the whole cycle, so optional moves stay in the loop (last first)
 ;;; while the peak of simultaneously live GP or FP values in the loop would exceed what the allocator holds without
 ;;; spilling. Every other move happens regardless, since a moved chain saves its work even when its result spills.
-
 ;;; ============================================================================
 ;;; 0. Opcode Classification & Small Helpers
 ;;; ============================================================================
-
 ;; Normalizes an AIR opcode (string or symbol) to its string spelling.
 (def xa-air-opt-licm-opstr (op)
   (if (stringp op) op (str op)))
@@ -128,11 +126,9 @@
 (def xa-air-opt-licm-fresh-blk (pfx (n i64) blkidx)
   (let ((cand (cat pfx (number-to-string n)))) (if (has blkidx cand)
       (xa-air-opt-licm-fresh-blk pfx (fx+ n 1) blkidx) cand)))
-
 ;;; ============================================================================
 ;;; 1. Non-Pointer Definitions & Loop Prefilter
 ;;; ============================================================================
-
 ;; True when an instruction defines a word that is never a heap pointer: `l.fix.word`, or `h.const` of an integer
 ;; or nil immediate.
 (def xa-air-opt-licm-nonptr-def-p (op args)
@@ -159,11 +155,9 @@
       (if (and (not (null tm))
                (xa-air-opt-licm-ops-retreat-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) b blkidx))
         t (xa-air-opt-licm-has-retreat-p blocks (fx+ b 1) nb blkidx)))))
-
 ;;; ============================================================================
 ;;; 2. Natural Loop Discovery (Backedges, Bodies, Preheaders)
 ;;; ============================================================================
-
 ;; Adds the backedges `b -> s` (s dominates b) of one block to the header -> latches map.
 (def- xa-air-opt-licm-be-succs (ss b idom hm)
   (cond ((null ss) hm)
@@ -205,11 +199,9 @@
     ((null ps) acc)
     ((has body (car ps)) (xa-air-opt-licm-outside-preds (cdr ps) body acc))
     (t (xa-air-opt-licm-outside-preds (cdr ps) body (cons (car ps) acc)))))
-
 ;;; ============================================================================
 ;;; 3. Loop Summary & Invariant Header Parameters
 ;;; ============================================================================
-
 ;; Folds one opcode into a loop summary `(sp mem bar call)`: safepoint/alloc, memory write/call/volatile, region
 ;; barrier, and any call (including the safepoint-free raw C calls, which still clobber every caller-saved register).
 ;; A three-element summary (the counted-loop pass's) reads its missing `call` slot as nil.
@@ -304,11 +296,9 @@
                              (xa-air-opt-licm-facts-at-pre-p (nth 2 p) (nth 1 x) pre blocks blkidx preds-m idom valtbl))))))
       (xa-air-opt-licm-inv-params (cdr params) (fx+ k 1) latch-args pre-args entry-p pre blocks blkidx preds-m idom valtbl
         (if ok (put ps pn x) ps)))))
-
 ;;; ============================================================================
 ;;; 4. Candidate Selection
 ;;; ============================================================================
-
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 ;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
 ;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
@@ -536,11 +526,9 @@
         (xa-air-opt-licm-keep (cdr sel-rev)
           (xa-air-opt-licm-add-fact-uses (xa-air-inst-facts ins) (xa-air-opt-licm-add-uses args need))
           (cons ins acc) want)))))
-
 ;;; ============================================================================
 ;;; 5. Applying One Loop: Removal, Preheader Append & Def-Block Updates
 ;;; ============================================================================
-
 ;; Copies the instructions of a block whose single destination is not in the hoisted set.
 (def xa-air-opt-licm-drop-insts (insts (i i64) (n i64) hs acc changed)
   (if (fx>= i n)
@@ -591,11 +579,9 @@
     (t
      (let ((term (xa-air-blk-term (vec-ref blocks pre))))
        (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "jump"))))))
-
 ;;; ============================================================================
 ;;; 6. Driver: Loops Inner-First, Entry Preheader Creation & Rebuild
 ;;; ============================================================================
-
 ;; True when any instruction in list `xs` references SSA var `vn`.
 (def- xa-air-opt-licm-list-uses-p (xs vn)
   (cond
@@ -811,11 +797,9 @@
   (if (fx>= i n)
     (reverse acc)
     (xa-air-opt-licm-iota (fx+ i 1) n (cons i acc))))
-
 ;;; ============================================================================
 ;;; 6b. Hoisted-Duplicate Merging & Register-Pressure Budget
 ;;; ============================================================================
-
 ;; Merge key of a hoisted instruction: opcode, preheader operands (GVN fragments, xa-air-opt-gvn-arith-key), result
 ;; type, facts and attributes; nil (never merged) when an operand is neither a variable nor a plain immediate.
 (def- xa-air-opt-licm-dd-key (ins)
@@ -1150,7 +1134,6 @@
   (if (fx= (map-len subst) 0)
     merged
     (xa-air-r2m-merge-map (map-keys subst) subst merged)))
-
 ;;; ============================================================================
 ;;; 6c. Cold-Path f64 Box Sinking (xa-air-opt-licm-sink-fn)
 ;;; ============================================================================
@@ -1176,7 +1159,6 @@
 ;;; handler blocks, `h.case`, catch or arena regions, a `young` fact, or a `ptr` value read outside its defining block
 ;;; (rule P1) are left alone. Allocation-coalescing marks of the changed blocks are recomputed
 ;;; (xa-air-opt-l-coalesce-blk), and a rewrite is kept only if SSA dominance still holds (xa-air-opt-loop-fn-ok-p).
-
 ;; True when an operand is `(var name)`.
 (def xa-air-opt-licm-sink-var-is-p (op name)
   (and (eq (xa-air-v-op-tag op) 'var) (equal (xa-air-v-op-arg1 op) name)))
@@ -1633,11 +1615,9 @@
     (if (or (null st) (null (nth 0 st)) (nth 1 st) (xa-air-opt-has-handler-p blocks 0 nb))
       fn
       (xa-air-opt-licm-sink-run fn blocks nb (reverse (nth 0 st)) (nth 2 st)))))
-
 ;;; ============================================================================
 ;;; 7. Self-Test (xa-air-opt-licm-selftest, wired into xa-air-opt-selftest)
 ;;; ============================================================================
-
 ;; Function record named `fname` in an AIR module, or nil.
 (def xa-air-opt-licm-st-find-fn (mod fname)
   (xa-air-rt-find-fn (xa-air-mod-funcs mod) fname))
@@ -1763,7 +1743,6 @@
                        (bm0 (xa-air-opt-l-sbpos-redir-preds ps b hnm blocks out-m blkidx info (map)))
                        (merged (xa-air-opt-h-merge-blks blocks 0 nb bm0 nil)))
                   (xa-air-opt-l-append-blks merged 0 nb (list b-phdr b-psb b-trp b-pex) nil))))))))))
-
 ;;; ============================================================================
 ;;; 9. Normalized-Index Domination (Dominating Bounds-Check & Negative-Wrap CSE)
 ;;; ============================================================================
@@ -1771,7 +1750,6 @@
 ;;; in-bounds index `f(idx, ln) = (if (l.ult idx ln) idx (if (l.ult (+ idx ln) ln) (+ idx ln) trap))`,
 ;;; any dominated vector read diamond or vector write fast+ptw_neg pair on the exact same `(idx, ln)`
 ;;; (and proven in-range value for i32 writes) reuses `jidx` directly with zero duplicate check.
-
 ;; Return `(idx . ln)` when variable `cn` is defined as `(l.ult (var idx) (var ln))`, else nil.
 (def- xa-air-ni-ult-pair (cn valtbl blocks)
   (let ((site (xa-air-opt-licm-site cn valtbl blocks)))
@@ -1786,7 +1764,6 @@
 (def- xa-air-ni-def-add-in-p (v a b blk)
   (let* ((insts (xa-air-blk-insts blk)) (n (vec-len insts)))
     (xa-air-ni-def-add-loop insts 0 n v a b)))
-
 (def- xa-air-ni-def-add-loop ((insts vec) (i i64) (n i64) v a b)
   (if (fx>= i n) nil
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
@@ -1929,7 +1906,6 @@
 (def- xa-air-ni-fast-store (blk idx valtbl blocks)
   (let ((insts (xa-air-blk-insts blk)) (ak (xa-air-ni-addk idx valtbl blocks)))
     (xa-air-ni-fast-store-loop insts 0 (vec-len insts) idx ak nil)))
-
 (def- xa-air-ni-fast-store-loop ((insts vec) (i i64) (n i64) idx ak found)
   (if (fx>= i n) found
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
@@ -1970,7 +1946,6 @@
 (def- xa-air-ni-blk-pure-p (blk)
   (let ((insts (xa-air-blk-insts blk)))
     (xa-air-ni-blk-pure-loop insts 0 (vec-len insts))))
-
 (def- xa-air-ni-blk-pure-loop ((insts vec) (i i64) (n i64))
   (if (fx>= i n) t
     (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
@@ -2069,7 +2044,6 @@
          (nins (xa-air-mk-inst nil "l.storex" nas (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
          (ninsts (xa-air-list-to-vec (xa-air-ni-vec-set-list insts 0 (vec-len insts) si nins nil))))
     (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
-
 (def- xa-air-ni-vec-set-list ((v vec) (i i64) (n i64) (si i64) nv acc)
   (if (fx>= i n) (reverse acc)
     (xa-air-ni-vec-set-list v (fx+ i 1) n si nv (cons (if (fx= i si) nv (vec-ref v i)) acc))))
@@ -2285,7 +2259,6 @@
         (put acc (str (xa-air-fn-name fn)) (xa-air-r18-callees-blks blks 0 (vec-len blks) (map) nil))))))
 (def xa-air-r18-calls-any-p (cs m)
   (cond ((null cs) nil) ((has m (car cs)) t) (t (xa-air-r18-calls-any-p (cdr cs) m))))
-
 (def xa-air-opt-l-norm-idx-fn (fn)
   (let* ((attrs (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx< nb 4)
@@ -2340,7 +2313,6 @@
 ;; ============================================================================
 ;; Swing 219: General-Purpose Loop-Invariant Guard Unswitching (`xa-air-r8-unswitch-loop-fn`)
 ;; ============================================================================
-
 ;; True when operand `o` is a constant or SSA var defined outside `dset` (strictly dominating `h`).
 (def xa-air-r8us-inv-op-p (o dset (h i64) (cx vec)) -> bool
   (let ((tg (xa-air-v-op-tag o)))
@@ -2802,31 +2774,24 @@
           (xa-air-r8-lpres-pass (cdr cur) all (if ok (put lpres nm t) lpres) (or chg ok) rem))))))
 ;; Collect arg-0 length-preserving functions across `fns` (up to 3 fixpoint rounds).
 (def xa-air-r8-collect-h-lpres (fns) (xa-air-r8-lpres-pass fns fns (map) nil 3))
-
 ;; ============================================================================
 ;; Index-Set Loop Splitting Latch & Threshold Matchers (companion of `xa_air_opt_sroa.aln`)
 ;; ============================================================================
-
 ;; Return the index of header param `nm` among `hps`, or -1.
 ;; Shared compact AIR operand match predicates (reused across `licm`, `sroa`, and `loop_bw` to keep compiler `.text` tight).
 (def xa-air-op-var-eq-p (op nm) -> bool
   (and (eq (xa-air-v-op-tag op) 'var) (equal (xa-air-v-op-arg1 op) nm)))
-
 (def xa-air-op-imm-rng-p (op lo hi) -> bool
   (and (eq (xa-air-v-op-tag op) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 op))
        (>= (xa-air-v-op-arg1 op) lo) (<= (xa-air-v-op-arg1 op) hi)))
-
 (def xa-air-op-bref0-p (op) -> bool
   (and (eq (xa-air-v-op-tag op) 'blk-ref) (null (nth 2 op))))
-
 (def xa-air-op-tystr-p (op ty) -> bool
   (and (eq (xa-air-v-op-tag op) 'imm-type) (equal (str (xa-air-v-op-arg1 op)) ty)))
-
 ;; True when `ins` has opcode `op`, exact argument count `arity`, zero facts, and zero attributes.
 (def xa-air-inst-clean-p (ins (op str) (arity i64)) -> bool
   (and (equal (str (xa-air-inst-op ins)) op) (null (xa-air-inst-facts ins))
        (null (xa-air-inst-attrs ins)) (fx= (xa-list-len (xa-air-inst-args ins)) arity)))
-
 ;; Return index of header param named `nm` in `hps`, or -1.
 (def xa-air-r2bs-param-idx (hps (nm str) (idx i64)) -> i64
   (cond

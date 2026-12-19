@@ -2766,7 +2766,7 @@
       (xa-air-m4b-l-op-mask-insts insts (fx+ i 1) n (fxor m bit)))))
 
 ;; Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).
-(def- xa-air-m4b-l-scan-mask-loop ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
+(def xa-air-m4b-l-scan-mask-loop ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
   (if (or (fx>= b nb) (fx= m 511)) m
     (let* ((blk (vec-ref blocks b)) (ba (xa-air-blk-attrs blk))
            (m1 (if (or (xa-air-v-has-attr-p ba "cold") (xa-air-v-has-attr-p ba "pwf-cold")) (fxor m 1) m))
