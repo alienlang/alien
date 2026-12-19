@@ -37,7 +37,7 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
   - Suite 2 HTTP/1.1 12-header zero-alloc response span parser (`alien_os_net_http1_span_parse` vs `c_llhttp`, compact `<= 8,449 B` / `vl <= 4,095 B` packed spans with exact fallback to the unpacked RFC 9110 reference parser on special headers).
   - Suite 2 HTTP/2 12-header HPACK Huffman + 16 KiB DATA codec (`alien_os_net_h2` vs `c_nghttp2`, poisoning and verifying decoded output bytes every iteration plus full 16 KiB comparison).
   - Suite 3 TLS 1.3 16 KiB record seal-only (`alien_os_net_tls_native_record_16k_seal` vs `c_openssl3_bio_record_16k_seal_only`).
-  - Suite 3 TLS 1.3 16 KiB bidirectional seal+open (`alien_os_net_tls_native_record_16k_seal_open` vs `c_openssl3_bio_record_16k_write_read`).
+  - Suite 3 TLS 1.3 16 KiB record seal + open (`alien_os_net_tls_native_record_16k_seal_open` vs `c_openssl3_bio_record_16k_write_read`).
   - Suite 3 QUIC v1 1-RTT 1,200 B payload packet protection (`alien_os_net_quic_1rtt_1200b_seal_open` vs `c_openssl3_quic_1rtt`, live `--verify-vec` exact token parity asserted by `run_bench.aln` directly through the timed epoch-key seal + TX/RX HP unmask + open path on full 1,229 B protected packet SHA-256 `181222408e9e15679334a858d9abad121a32e1ac01bc554e103f7cec39ed41bd`, wire header `4353525633534349440cea148c`, and GCM tag `3b0d9d9a19d0f8be21ed45712b4b491c`, OpenSSL `3.5.9` verified via `pkg-config`).
 - **Standalone unmatched scopes (`role = "standalone-*"`, unranked reference comparisons):**
   - Suite 2 HTTP/3 (`alien_os_net_h3` vs `c_ls_qpack`, both `standalone-codec`): Alien emits static non-Huffman QPACK literals (`h3_qpack_static_non_huffman`) while `ls-qpack` uses Huffman + encoder history (`h3_qpack_huffman_history`).
@@ -52,86 +52,81 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 
 - **1a. IPv4/TCP Userspace Ring on Dual-Stack Stacks (`userspace-ring`, `ranked-userspace`, `ok_iters = 2000/2000`, 3-round median):**
   - **Alien `os_net_native_dualstack` + `os_net_tcp_srv` (zero-alloc affine wire-packet ring, live authority refresh, non-fragmented IPv4 src/dst IP + ports + RFC 5961 + RX payload copy + full 40 B IPv4+TCP ACK):**
-    - 64 B segment: **3.94M seg/s** (p50 `0.180 us`, p95 `0.220 us`, p99 `0.231 us`, `240.4 MiB/s`)
-    - 1,220 B segment: **3.99M seg/s** (p50 `0.200 us`, p95 `0.240 us`, p99 `0.251 us`, **`4,647.8 MiB/s`**)
-  - **C11 `lwIP 2.2.0` (`NO_SYS=1`, custom `pbuf` + RX payload copy + immediate `tcp_ack_now`, `tx_pkts = 5301`, `-O3 -march=native -DNDEBUG`, stripped `134.8 KiB`):**
-    - 64 B segment: `3.06M seg/s` (p50 `0.271 us`, p99 `0.361 us`, `186.8 MiB/s`)
-    - 1,220 B segment: `2.80M seg/s` (p50 `0.321 us`, p99 `0.451 us`, `3,253.0 MiB/s`)
-  - **Rust `smoltcp 0.12.0` (`set_ack_delay(None)`, `tx_pkts = 5301`, `-C opt-level=3 -C target-cpu=native`, stripped `414.4 KiB`):**
-    - 64 B segment: `2.51M seg/s` (p50 `0.321 us`, p99 `0.511 us`, `153.2 MiB/s`)
-    - 1,220 B segment: `2.32M seg/s` (p50 `0.371 us`, p99 `0.441 us`, `2,695.8 MiB/s`)
-  - **Ratio (#1 vs `lwIP 2.2.0` and `smoltcp 0.12.0`):** Alien beats `lwIP 2.2.0` by **1.29x / 1.43x** and beats `smoltcp 0.12.0` by **1.57x / 1.72x**.
-- **1b. Provenance Loopback Ring (`in-broker-loopback`, `ranked-loopback`, identical `key56` steady-state fast path + payload copy, `ok_iters = 2000/2000`):**
-  - **Alien `os_net_loopback` (`loopback-ring-step-fast!` + payload copy):**
-    - 64 B payload: `8.01M msg/s` (p50 `0.070 us`, p95 `0.081 us`, p99 `0.090 us`, `489.0 MiB/s`)
-    - 1,220 B payload: **7.98M msg/s** (p50 `0.080 us`, p95 `0.090 us`, p99 `0.110 us`, **`9,282.7 MiB/s`**)
-  - **C11 `-O3 -march=native` (`c_loopback_ring.c`, matched `key56` fast path, stripped `14.7 KiB`):**
-    - 64 B payload: `11.84M msg/s` (p50 `0.040 us`, p99 `0.051 us`, `722.7 MiB/s`)
-    - 1,220 B payload: `10.98M msg/s` (p50 `0.050 us`, p99 `0.051 us`, `12,775.4 MiB/s`)
-  - **Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`, matched `key56` fast path, stripped `367.0 KiB`):**
-    - 64 B payload: `10.02M msg/s` (p50 `0.050 us`, p99 `0.061 us`, `611.8 MiB/s`)
-    - 1,220 B payload: `7.41M msg/s` (p50 `0.070 us`, p99 `0.110 us`, `8,619.4 MiB/s`)
-  - **Comparison (WIP vs C11):** Alien beats Rust `-O3` on 1,220 B (**1.08x**) and trails C11 `-O3` (`0.68x / 0.73x`, WIP) and Rust `-O3` on 64 B (`0.80x`, WIP).
+    - 64 B segment: **8.99M seg/s** (p50 `0.080 us`, p95 `0.081 us`, p99 `0.081 us`, `548.6 MiB/s`)
+    - 1,220 B segment: **8.00M seg/s** (p50 `0.090 us`, p95 `0.091 us`, p99 `0.091 us`, **`9,303.4 MiB/s`**)
+  - Optional comparators `c_lwip_ring` (`lwIP`) and `rust_smoltcp_ring` (`smoltcp`): `[SKIP]` (`unavailable`)
+- **1b. Provenance Loopback Ring (`in-broker-loopback`, `ranked-loopback`, identical general `key56` + `qb + plen <= 65536` steady-state fast path + payload copy across Alien, C11, and Rust, `ok_iters = 20000/20000` = 2,000 batches x 10 ops):**
+  - **Alien `os_net_loopback` (`loopback-ring-step-req!` + payload copy):**
+    - 64 B payload: `79.61M msg/s` (p50 `0.009 us`, p95 `0.009 us`, p99 `0.009 us`, `4,858.9 MiB/s`)
+    - 1,220 B payload: `43.14M msg/s` (p50 `0.020 us`, p95 `0.020 us`, p99 `0.021 us`, `50,192.2 MiB/s`)
+  - **C11 `-O3 -march=native` (`c_loopback_ring.c`, matched general fast path, stripped `14.7 KiB`):**
+    - 64 B payload: `96.48M msg/s` (p50 `0.007 us`, p99 `0.007 us`, `5,888.5 MiB/s`)
+    - 1,220 B payload: `46.80M msg/s` (p50 `0.018 us`, p99 `0.019 us`, `54,449.0 MiB/s`)
+  - **Rust `-O3 -C target-cpu=native` (`rust_loopback_ring.rs`, matched general fast path, stripped `368.8 KiB`):**
+    - 64 B payload: `66.40M msg/s` (p50 `0.011 us`, p99 `0.012 us`, `4,052.9 MiB/s`)
+    - 1,220 B payload: `45.75M msg/s` (p50 `0.018 us`, p99 `0.018 us`, `53,226.6 MiB/s`)
+  - **Comparison (Active WIP vs C11):** Alien beats Rust `-O3` on 64 B (**1.20x**) and trails C11 `-O3` (`0.83x / 0.92x`, `Active WIP (optimization in progress)`) and Rust `-O3` on 1,220 B (`0.94x`, `Active WIP (optimization in progress)`).
 - **1c. OS-Kernel IPv6 `::1` Socket Reference (`os-kernel-socket`, `standalone-process-only`, C `-O3 -march=native`):**
-  - 64 B round-trip: `96.4k ops/s` (p50 `9.505 us`, p99 `27.942 us`, `11.8 MiB/s`)
-  - 1,220 B round-trip: `91.9k ops/s` (p50 `10.065 us`, p99 `27.942 us`, `213.9 MiB/s`)
+  - 64 B round-trip: `212.5k ops/s` (p50 `4.376 us`, p99 `7.181 us`, `25.9 MiB/s`)
+  - 1,220 B round-trip: `202.4k ops/s` (p50 `4.627 us`, p99 `7.762 us`, `471.0 MiB/s`)
 
 ### Suite 2: Pure HTTP/1.1, HTTP/2 & HTTP/3/QPACK Codecs (`in-memory-codec`)
 
 - **HTTP/1.1 12-Header Request Build + Response Parse (`ranked-codec`, matched 1-to-1 allocating codec, pre-parsed URL):**
-  - **Alien `os_net_http1_codec`:** **267.7k ops/s** (p50 `3.41 us`, `ok_iters = 2000/2000`)
-  - **Go `net/http` (`-ldflags="-s -w"`):** `79.0k ops/s`
-  - **Ratio (#1 vs Go `net/http`):** Alien is **3.39x faster** than Go `net/http`.
+  - **Alien `os_net_http1_codec`:** **417.6k ops/s** (p50 `2.303 us`, `ok_iters = 2000/2000`)
+  - **Go `net/http` (`-ldflags="-s -w"`):** `120.5k ops/s` (p50 `6.460 us`)
+  - **Ratio (#1 vs Go `net/http`):** Alien is **3.47x faster** than Go `net/http`.
 - **HTTP/1.1 12-Header Zero-Alloc Response Span Parser (`ranked-codec`, matched 1-to-1 response parse + 12-header span extraction):**
-  - **Alien `os_net_http1_codec` (`os-net-http1-codec-parse-spans-packed!`, `-O2`, `zero_alloc_swar_simd_spans`, `rfc9110_strict`):** **`2.93M ops/s`** (`ok_iters = 2000/2000`)
-  - **C11 `llhttp` v9.2.1 (`-O3 -march=native -DNDEBUG`, `llhttp_execute`):** `2.01M ops/s` (stripped `66.7 KiB`)
-  - **Ratio (#1 vs C11 `llhttp`):** Alien is **1.46x faster** than C11 `llhttp`.
+  - **Alien `os_net_http1_codec` (`os-net-http1-codec-parse-spans-packed!`, `-O2`, `zero_alloc_swar_simd_spans`, `rfc9110_strict`):** **`3.80M ops/s`** (p50 `0.221 us`, `ok_iters = 2000/2000`)
+  - **C11 `llhttp` v9.2.1 (`-O3 -march=native -DNDEBUG`, `llhttp_execute`):** `2.95M ops/s` (p50 `0.300 us`, stripped `66.7 KiB`)
+  - **Ratio (#1 vs C11 `llhttp`):** Alien is **1.29x faster** than C11 `llhttp`.
 - **HTTP/2 12-Header HPACK Huffman + 16 KiB DATA Frame (`ranked-codec`, matched RFC 7541 Appendix B Huffman encode + decode + poisoned payload verify):**
-  - **Alien `os_net_h2` + `os_net_h2_huff` (`-O2`, `h2_hpack_huffman`, `rfc9113_strict`):** **`205.6k ops/s`** (`ok_iters = 2000/2000`)
-  - **C11 `nghttp2` v1.64.0 (`-O3 -march=native -DNDEBUG`, compiled directly from HPACK C sources, `h2_hpack_huffman`):** `205.7k ops/s` (stripped `75.5 KiB`)
+  - **Alien `os_net_h2` + `os_net_h2_huff` (`-O2`, `h2_hpack_huffman`, `rfc9113_strict`):** **`350.1k ops/s`** (p50 `2.765 us`, `5,470.9 MiB/s`, `ok_iters = 2000/2000`)
+  - **C11 `nghttp2` v1.64.0 (`-O3 -march=native -DNDEBUG`, compiled directly from HPACK C sources, `h2_hpack_huffman`):** `295.8k ops/s` (p50 `3.245 us`, `4,621.3 MiB/s`, stripped `75.5 KiB`)
+  - **Ratio (#1 vs C11 `nghttp2`):** Alien is **1.18x faster (+18.4%)** than C11 `nghttp2`.
 - **HTTP/3 Static QPACK + 16 KiB DATA Frame (`standalone-codec`, unranked reference comparison: static non-Huffman vs Huffman + encoder history):**
-  - **Alien `os_net_h3` (`-O2`, `h3_qpack_static_non_huffman`):** `196.8k ops/s` (p50 `4.997 us`, p95 `6.470 us`, p99 `17.666 us`, `3,074.5 MiB/s`)
-  - **C11 `ls-qpack` v2.6.1 (`-O3 -march=native -DNDEBUG`, `h3_qpack_huffman_history`):** `138.3k ops/s` (p50 `6.911 us`, p95 `7.300 us`, p99 `22.664 us`, `2,160.3 MiB/s`, stripped `854.8 KiB`)
+  - **Alien `os_net_h3` (`-O2`, `h3_qpack_static_non_huffman`):** `460.7k ops/s` (p50 `2.053 us`, p95 `2.304 us`, p99 `4.357 us`, `7,198.5 MiB/s`)
+  - **C11 `ls-qpack` v2.6.1 (`-O3 -march=native -DNDEBUG`, `h3_qpack_huffman_history`):** `406.0k ops/s` (p50 `2.374 us`, p95 `2.443 us`, p99 `2.694 us`, `6,344.5 MiB/s`, stripped `854.8 KiB`)
 - Optional unfetched Rust/Go comparators `rust_httparse`, `rust_h2`, `go_x_net_http2`, and `rust_h3`: `[SKIP]` (`unavailable`)
 
 ### Suite 3: Live Native TLS 1.3 & QUIC v1 (`in-memory-bio`, Transparent Attribution)
 
 - **Matched 16 KiB Record Seal-Only (`ranked-tls-record-seal`, unidirectional encrypt-only, `TLS_AES_128_GCM_SHA256`):**
-  - **Alien `os_net_tls_native` + `acr_tls_sansio` (`tls-v2-seal-tx-checked`):** **`7648.5 MiB/s`** (`ok_iters = 2000/2000`)
-  - **C OpenSSL 3.5.9 BIO `record_16k_seal_only` (`SSL_write` only; raw BIO drain outside timer):** `4764.5 MiB/s`
-  - **Ratio (#1 vs OpenSSL 3.5.9):** Alien is **1.61x faster (+60.5%)** than OpenSSL 3.5.9 BIO.
-  - **`tls-v2-seal-tx-checked` wrapper overhead (no-op AEAD provider):** p50 `0.080 us` (`10.79M ops/s`, `168,646.4 MiB/s`)
-- **Matched 16 KiB Bidirectional Record Seal+Open (`ranked-tls-record-rw`, encrypt + decrypt, bit-exact plaintext verified outside timer):**
-  - **Alien `os_net_tls_native` + `acr_tls_sansio` (`seal-app` + `open-app`):** `2184.7 MiB/s` (`139.8k ops/s`, p50 **`6.540 us`**, p95 `8.324 us`, p99 `24.718 us`, `ok_iters = 2000/2000`)
-  - **C OpenSSL 3.5.9 BIO `record_16k_write_read` (`SSL_write` + `SSL_read` + `memcmp` verify):** `2224.8 MiB/s` (`142.4k ops/s`, p50 `7.301 us`, p95 `7.782 us`, p99 `18.407 us`)
-  - **Comparison (WIP):** Faster p50 (`6.540` vs `7.301 us`); summed-operation throughput is `0.98x` of OpenSSL 3.5.9 BIO (WIP).
+  - **Alien `os_net_tls_native` + `acr_tls_sansio` (`tls-v2-seal-tx-checked`):** **`13757.8 MiB/s`** (`880.5k ops/s`, p50 `1.091 us`, `ok_iters = 2000/2000`)
+  - **C OpenSSL 3.5.9 BIO `record_16k_seal_only` (`SSL_write` only; raw BIO drain outside timer):** `8776.7 MiB/s` (`561.7k ops/s`, p50 `1.752 us`)
+  - **Ratio (#1 vs OpenSSL 3.5.9):** Alien is **1.57x faster (+56.8%)** than OpenSSL 3.5.9 BIO.
+  - **`tls-v2-seal-tx-checked` wrapper overhead (no-op AEAD provider):** p50 `0.050 us` (`20.39M ops/s`, `318,533.0 MiB/s`)
+- **Matched 16 KiB Record Seal + Open (`ranked-tls-record-rw`, encrypt + decrypt, bit-exact plaintext verified outside timer):**
+  - **Alien `os_net_tls_native` + `acr_tls_sansio` (`seal-app` + `open-app`):** **`7111.2 MiB/s`** (`455.1k ops/s`, p50 **`2.103 us`**, p95 `2.223 us`, p99 `7.461 us`, `ok_iters = 2000/2000`)
+  - **C OpenSSL 3.5.9 BIO `record_16k_write_read` (`SSL_write` + `SSL_read` + `memcmp` verify):** `4423.7 MiB/s` (`283.1k ops/s`, p50 `3.485 us`, p95 `3.535 us`, p99 `3.576 us`)
+  - **Ratio (#1 vs OpenSSL 3.5.9):** Alien is **1.61x faster (+60.8%)** than OpenSSL 3.5.9 BIO.
 - **Matched Live QUIC v1 1-RTT 1,200 B Payload Seal + Advancing PN + AES-128-ECB HP Apply/Remove + Open (`ranked-quic-1rtt`, live exact-token full-packet SHA-256 + RX HP unmask `--verify-vec` parity asserted):**
-  - **Alien `os_net_quic_v1` + `acr_quic_sansio` (`qso-epoch-seal-1rtt-into` + `qso-epoch-hp-mask!` + `qso-epoch-open-1rtt-into!`):** **`1661.6 MiB/s`** (`ok_iters = 2000/2000`, **#1 vs OpenSSL 3.5.9 EVP**)
+  - **Alien `os_net_quic_v1` + `acr_quic_sansio` (`qso-epoch-seal-1rtt-into` + `qso-epoch-hp-mask!` + `qso-epoch-open-1rtt-into!`):** **`2393.3 MiB/s`** (`2.09M ops/s`, p50 `0.470 us`, `ok_iters = 2000/2000`, **1.14x faster / #1 vs OpenSSL 3.5.9 EVP** `2090.9 MiB/s` / `1.83M ops/s`)
 - **Standalone Alien TLS 1.3 Handshakes (`standalone-tls-handshake`, PIN-verified, unranked):**
-  - **Alien `client_full_plus_server_flight_build_pin` (`X25519MLKEM768`):** `802 ops/s` (p50 `1.2091 ms` / `1,209.1 us`, p95 `1.6863 ms`, p99 `1.8664 ms`, `ok_iters = 200/200`)
-  - **Alien `client_only_pin_verified` (`X25519MLKEM768`):** `1,074 ops/s` (p50 `0.9241 ms` / `924.1 us`, p95 `1.0798 ms`, p99 `1.1694 ms`, `ok_iters = 1000/1000`)
+  - **Alien `client_full_plus_server_flight_build_pin` (`X25519MLKEM768`):** `2,864 ops/s` (p50 `0.3474 ms` / `347.4 us`, p95 `0.3646 ms`, p99 `0.3975 ms`, `ok_iters = 200/200`)
+  - **Alien `client_only_pin_verified` (`X25519MLKEM768`):** `4,600 ops/s` (p50 `0.2152 ms` / `215.2 us`, p95 `0.2290 ms`, p99 `0.2551 ms`, `ok_iters = 1000/1000`)
 - **Standalone OpenSSL 3.5.9 BIO Two-Sided Handshakes (`standalone-tls-handshake`, Ed25519 X.509 `SSL_VERIFY_PEER`, unranked):**
-  - Classical `X25519`: `1,246 ops/s` (p50 `0.6902 ms`, p95 `1.0764 ms`, p99 `1.1033 ms`)
-  - Hybrid PQ `X25519MLKEM768`: `876 ops/s` (p50 `1.0269 ms`, p95 `1.6652 ms`, p99 `1.8652 ms`)
+  - Classical `X25519`: `2,194 ops/s` (p50 `0.4312 ms`, p95 `0.6254 ms`, p99 `0.6476 ms`)
+  - Hybrid PQ `X25519MLKEM768`: `1,645 ops/s` (p50 `0.6027 ms`, p95 `0.6376 ms`, p99 `0.7323 ms`)
 - Optional comparators `c_mbedtls_bio` (`mbedTLS`) and `rust_rustls_bio` (`rustls`): `[SKIP]` (`unavailable`)
 
 ### Suite 4: Whole-Process Memory (Uniform `smaps_probe` `Rss`/`Pss`) & Stripped Sizes
 
 - **Userspace-Ring Native Profiles (`io_boundary = "userspace-ring"`, all `exit_code = 0`, `strip_noop = true`):**
-  - **`T1-TLS-Live`** (`ranked-userspace-pin-tls`, qualified via `tls-sans-io-port-v2-live-p`): `Pss = 3,588 KiB`
-  - **`T1-TLS`** (`stub_overhead_only`, non-ranked diagnostic): `Pss = 884 KiB`
-  - **`T1-TLS-CA`** (`standalone-userspace-ca-interval`, CA + Roughtime whole-interval): `Pss = 3,608 KiB`
-  - **`T2-native-dualstack`** (`ranked-userspace-plain`, IPv4/IPv6 + TCP server + loopback): `Pss = 944 KiB`
-  - **`T2-native-tls-http`** (`ranked-userspace-tls-http`, TLS 1.3 + HTTP/1.1 + HTTP/2 without DoH/WS): `Pss = 3,804 KiB`
-  - **`T2-native-tls`** (`standalone-userspace-full`, TLS 1.3 + H1/H2 + DoH/DoT + WS/ALNR): `Pss = 3,160 KiB`
-  - **`T2-quic-h3`** (`standalone-userspace-quic-h3`, QUIC v1 + HTTP/3 + live `acr_quic_sansio` `QuicCryptoPort` + AOSN1 v6): stripped `5.27 MiB`
+  - **`T1-TLS-Live`** (`ranked-userspace-pin-tls`, qualified via `tls-sans-io-port-v2-live-p`): `Pss = 3,592 KiB`
+  - **`T1-TLS`** (`stub_overhead_only`, non-ranked diagnostic): `Pss = 936 KiB`
+  - **`T1-TLS-CA`** (`standalone-userspace-ca-interval`, CA + Roughtime whole-interval): `Pss = 3,604 KiB`
+  - **`T2-native-dualstack`** (`ranked-userspace-plain`, IPv4/IPv6 + TCP server + loopback): `Pss = 976 KiB`
+  - **`T2-native-tls-http`** (`ranked-userspace-tls-http`, TLS 1.3 + HTTP/1.1 + HTTP/2 without DoH/WS): `Pss = 3,832 KiB`
+  - **`T2-native-tls`** (`standalone-userspace-full`, TLS 1.3 + H1/H2 + DoH/DoT + WS/ALNR): `Pss = 3,148 KiB`
+  - **`T2-quic-h3`** (`standalone-userspace-quic-h3`, QUIC v1 + HTTP/3 + live `acr_quic_sansio` `QuicCryptoPort` + AOSN1 v6): stripped `5.32 MiB`, `Pss = 6,436 KiB`
   - Optional comparators `c_lwip_mbedtls_pin` and `rust_smoltcp_rustls_pin`: `[SKIP]` (`unavailable`)
 - **OS-Kernel-Socket Processes (`io_boundary = "os-kernel-socket"`, `role = "standalone-process-only"`, uniform `smaps_probe`):**
-  - **`T2-host-v2`** (`boot_selftest_exit`): `Pss = 4,948 KiB`
-  - **Go `net/http` codec** (`post_benchmark_exit`, no TLS/sockets): stripped `3.82 MiB`, `Pss = 9,394 KiB`
-  - **C OpenSSL 3.5.9 BIO** (`post_benchmark_exit`, dynamic `libssl`/`libcrypto`): `Pss = 4,924 KiB`
-  - **C Linux IPv6 loopback socket** (`post_benchmark_exit`): stripped `14.9 KiB`, `Pss = 194 KiB`
+  - **`T2-host-v2`** (`boot_selftest_exit`): `Pss = 5,152 KiB`
+  - **Go `net/http` codec** (`post_benchmark_exit`, no TLS/sockets): stripped `3.82 MiB`, `Pss = 9,623 KiB`
+  - **C OpenSSL 3.5.9 BIO** (`post_benchmark_exit`, dynamic `libssl`/`libcrypto`): `Pss = 3,947 KiB`
+  - **C Linux IPv6 loopback socket** (`post_benchmark_exit`): stripped `14.9 KiB`, `Pss = 197 KiB`
   - Optional comparators `c_libcurl_openssl` and `rust_reqwest_rustls`: `[SKIP]` (`unavailable`)
 - **Wasm32 + JS Bridge Bundles (`io_boundary = "wasm-fetch-bridge"`, `--wasm-strip --wasm-compact --wasm-no-eh`):**
-  - **`T3-Wasm-prod`:** `364,055 B` `.wasm` + `web_net_bridge.mjs` = **`151,643 B` gzip**
-  - **`T3-Wasm-browser-v2`:** `344,355 B` `.wasm` + `web_net_bridge.mjs` = **`142,566 B` gzip**
+  - **`T3-Wasm-prod`:** `366,262 B` `.wasm` + `web_net_bridge.mjs` = **`152,609 B` gzip**
+  - **`T3-Wasm-browser-v2`:** `342,678 B` `.wasm` + `web_net_bridge.mjs` = **`142,328 B` gzip**

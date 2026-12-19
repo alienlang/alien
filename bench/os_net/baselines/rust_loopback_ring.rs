@@ -122,26 +122,31 @@ fn run_size(plen: usize) -> (f64, f64, f64, f64, f64) {
         black_box(&dst[..plen]);
     }
     dst.fill(0);
-    const ITERS: usize = 2000;
-    let mut samps = [0u64; ITERS];
+    const BATCHES: usize = 2000;
+    const INNER: usize = 10;
+    const ITERS: usize = BATCHES * INNER;
+    let mut samps = [0u64; BATCHES];
     let t0 = Instant::now();
-    for (idx, s) in samps.iter_mut().enumerate() {
-        req = black_box(req);
-        dst[0] = src[0] ^ 0xff;
+    for s in samps.iter_mut() {
         let a = Instant::now();
-        assert!(lb_ring_step_fast(black_box(&mut v), req[0], plen, req[1]));
-        dst[..plen].copy_from_slice(&src[..plen]);
-        black_box(&dst[..plen]);
+        for _ in 0..INNER {
+            req = black_box(req);
+            dst[0] = src[0] ^ 0xff;
+            assert!(lb_ring_step_fast(black_box(&mut v), req[0], plen, req[1]));
+            dst[..plen].copy_from_slice(&src[..plen]);
+            black_box(&dst[..plen]);
+            assert!(dst[0] == src[0] && dst[plen - 1] == src[plen - 1]);
+        }
         *s = a.elapsed().as_nanos() as u64;
-        assert!(dst[0] == src[0] && dst[plen - 1] == src[plen - 1]);
-        if idx == ITERS - 1 { assert_eq!(&dst[..plen], &src[..plen]); }
     }
-    assert_eq!(v.delivered_bytes, (3000 * plen) as i64);
+    assert_eq!(&dst[..plen], &src[..plen]);
+    assert_eq!(v.delivered_bytes, ((1000 + ITERS) * plen) as i64);
     let tot_s = t0.elapsed().as_secs_f64().max(1e-7);
     samps.sort_unstable();
-    let p50 = samps[(ITERS * 50) / 100] as f64 / 1000.0;
-    let p95 = samps[(ITERS * 95) / 100] as f64 / 1000.0;
-    let p99 = samps[(ITERS * 99) / 100] as f64 / 1000.0;
+    let div_us = 1000.0 * INNER as f64;
+    let p50 = samps[(BATCHES * 50) / 100] as f64 / div_us;
+    let p95 = samps[(BATCHES * 95) / 100] as f64 / div_us;
+    let p99 = samps[(BATCHES * 99) / 100] as f64 / div_us;
     let ops = ITERS as f64 / tot_s;
     let mib = (ITERS as f64 * plen as f64) / (1048576.0 * tot_s);
     (p50, p95, p99, ops, mib)
@@ -155,7 +160,7 @@ fn main() {
     let (p50_64, p95_64, p99_64, ops_64, mib_64) = run_size(64);
     let (p50_1220, p95_1220, p99_1220, ops_1220, mib_1220) = run_size(1220);
     println!(
-        "{{\"suite1b_loopback\":{{\"seg64\":{{\"iters\":2000,\"ok_iters\":2000,\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"ops_per_sec\":{:.3},\"mib_per_sec\":{:.3}}},\"seg1220\":{{\"iters\":2000,\"ok_iters\":2000,\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"ops_per_sec\":{:.3},\"mib_per_sec\":{:.3}}}}}}}",
+        "{{\"suite1b_loopback\":{{\"seg64\":{{\"iters\":20000,\"ok_iters\":20000,\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"ops_per_sec\":{:.3},\"mib_per_sec\":{:.3}}},\"seg1220\":{{\"iters\":20000,\"ok_iters\":20000,\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"ops_per_sec\":{:.3},\"mib_per_sec\":{:.3}}}}}}}",
         p50_64, p95_64, p99_64, ops_64, mib_64,
         p50_1220, p95_1220, p99_1220, ops_1220, mib_1220
     );

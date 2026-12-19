@@ -18,21 +18,21 @@
       "metrics": {
         "seg1220": {
           "iters": 2000,
-          "mib_per_sec": 6845.747,
+          "mib_per_sec": 9303.433,
           "ok_iters": 2000,
-          "ops_per_sec": 5883841.207,
-          "p50_us": 0.13,
-          "p95_us": 0.191,
-          "p99_us": 0.22
+          "ops_per_sec": 7996193.812,
+          "p50_us": 0.09,
+          "p95_us": 0.091,
+          "p99_us": 0.091
         },
         "seg64": {
           "iters": 2000,
-          "mib_per_sec": 516.005,
+          "mib_per_sec": 548.591,
           "ok_iters": 2000,
-          "ops_per_sec": 8454228.805,
+          "ops_per_sec": 8988117.708,
           "p50_us": 0.08,
-          "p95_us": 0.091,
-          "p99_us": 0.091
+          "p95_us": 0.081,
+          "p99_us": 0.081
         }
       },
       "role": "ranked-userspace",
@@ -102,22 +102,22 @@
       "io_boundary": "in-broker-loopback",
       "metrics": {
         "seg1220": {
-          "iters": 2000,
-          "mib_per_sec": 15428.861,
-          "ok_iters": 2000,
-          "ops_per_sec": 13260928.663,
-          "p50_us": 0.04,
-          "p95_us": 0.05,
-          "p99_us": 0.051
+          "iters": 20000,
+          "mib_per_sec": 50192.194,
+          "ok_iters": 20000,
+          "ops_per_sec": 43139614.893,
+          "p50_us": 0.02,
+          "p95_us": 0.02,
+          "p99_us": 0.021
         },
         "seg64": {
-          "iters": 2000,
-          "mib_per_sec": 721.388,
-          "ok_iters": 2000,
-          "ops_per_sec": 11819213.313,
-          "p50_us": 0.04,
-          "p95_us": 0.051,
-          "p99_us": 0.061
+          "iters": 20000,
+          "mib_per_sec": 4858.887,
+          "ok_iters": 20000,
+          "ops_per_sec": 79608010.158,
+          "p50_us": 0.009,
+          "p95_us": 0.009,
+          "p99_us": 0.009
         }
       },
       "role": "ranked-loopback",
@@ -137,22 +137,22 @@
       "io_boundary": "in-broker-loopback",
       "metrics": {
         "seg1220": {
-          "iters": 2000,
-          "mib_per_sec": 15371.683,
-          "ok_iters": 2000,
-          "ops_per_sec": 13211784.912,
-          "p50_us": 0.04,
-          "p95_us": 0.05,
-          "p99_us": 0.05
+          "iters": 20000,
+          "mib_per_sec": 54449.005,
+          "ok_iters": 20000,
+          "ops_per_sec": 46798294.67,
+          "p50_us": 0.018,
+          "p95_us": 0.019,
+          "p99_us": 0.019
         },
         "seg64": {
-          "iters": 2000,
-          "mib_per_sec": 847.899,
-          "ok_iters": 2000,
-          "ops_per_sec": 13891975.995,
-          "p50_us": 0.03,
-          "p95_us": 0.04,
-          "p99_us": 0.041
+          "iters": 20000,
+          "mib_per_sec": 5888.469,
+          "ok_iters": 20000,
+          "ops_per_sec": 96476671.941,
+          "p50_us": 0.007,
+          "p95_us": 0.007,
+          "p99_us": 0.007
         },
         "stripped_bytes": 15048
       },
@@ -173,24 +173,24 @@
       "io_boundary": "in-broker-loopback",
       "metrics": {
         "seg1220": {
-          "iters": 2000,
-          "mib_per_sec": 14635.002,
-          "ok_iters": 2000,
-          "ops_per_sec": 12578616.352,
-          "p50_us": 0.04,
-          "p95_us": 0.05,
-          "p99_us": 0.051
+          "iters": 20000,
+          "mib_per_sec": 53226.589,
+          "ok_iters": 20000,
+          "ops_per_sec": 45747642.281,
+          "p50_us": 0.018,
+          "p95_us": 0.018,
+          "p99_us": 0.018
         },
         "seg64": {
-          "iters": 2000,
-          "mib_per_sec": 673.588,
-          "ok_iters": 2000,
-          "ops_per_sec": 11036065.863,
-          "p50_us": 0.04,
-          "p95_us": 0.051,
-          "p99_us": 0.061
+          "iters": 20000,
+          "mib_per_sec": 4052.88,
+          "ok_iters": 20000,
+          "ops_per_sec": 66402385.174,
+          "p50_us": 0.011,
+          "p95_us": 0.012,
+          "p99_us": 0.012
         },
-        "stripped_bytes": 382392
+        "stripped_bytes": 377672
       },
       "role": "ranked-loopback",
       "status": "ok"
@@ -207,18 +207,18 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "seg1220": {
-          "mib_per_sec": 276.941,
-          "ops_per_sec": 119013.8,
-          "p50_us": 8.254,
-          "p95_us": 11.477,
-          "p99_us": 18.518
+          "mib_per_sec": 470.999,
+          "ops_per_sec": 202409.0,
+          "p50_us": 4.627,
+          "p95_us": 5.829,
+          "p99_us": 7.762
         },
         "seg64": {
-          "mib_per_sec": 15.415,
-          "ops_per_sec": 126276.9,
-          "p50_us": 7.791,
-          "p95_us": 11.047,
-          "p99_us": 18.958
+          "mib_per_sec": 25.941,
+          "ops_per_sec": 212507.5,
+          "p50_us": 4.376,
+          "p95_us": 5.648,
+          "p99_us": 7.181
         },
         "stripped_bytes": 15272
       },
@@ -241,10 +241,10 @@
       "metrics": {
         "iters": 2000,
         "ok_iters": 2000,
-        "ops_per_sec": 267670.646,
-        "p50_us": 2.864,
-        "p95_us": 4.947,
-        "p99_us": 12.308
+        "ops_per_sec": 417649.274,
+        "p50_us": 2.303,
+        "p95_us": 2.334,
+        "p99_us": 2.414
       },
       "role": "ranked-codec",
       "status": "ok"
@@ -261,10 +261,10 @@
       ],
       "io_boundary": "in-memory-codec",
       "metrics": {
-        "ops_per_sec": 79007.0,
-        "p50_us": 10.976,
-        "p95_us": 22.053,
-        "p99_us": 46.31,
+        "ops_per_sec": 120480.2,
+        "p50_us": 6.46,
+        "p95_us": 13.1,
+        "p99_us": 22.754,
         "stripped_bytes": 4002055
       },
       "role": "ranked-codec",
@@ -284,10 +284,10 @@
       "metrics": {
         "iters": 2000,
         "ok_iters": 2000,
-        "ops_per_sec": 2927211.948,
-        "p50_us": 0.251,
-        "p95_us": 0.421,
-        "p99_us": 0.441
+        "ops_per_sec": 3799781.893,
+        "p50_us": 0.221,
+        "p95_us": 0.231,
+        "p99_us": 0.231
       },
       "role": "ranked-codec",
       "status": "ok"
@@ -307,10 +307,10 @@
       "metrics": {
         "iters": 2000,
         "ok_iters": 2000,
-        "ops_per_sec": 2005273.87,
-        "p50_us": 0.361,
-        "p95_us": 0.671,
-        "p99_us": 0.732,
+        "ops_per_sec": 2951489.322,
+        "p50_us": 0.3,
+        "p95_us": 0.301,
+        "p99_us": 0.551,
         "stripped_bytes": 68296
       },
       "role": "ranked-codec",
@@ -330,12 +330,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 3212.868,
+        "mib_per_sec": 5470.879,
         "ok_iters": 2000,
-        "ops_per_sec": 205623.536,
-        "p50_us": 3.916,
-        "p95_us": 6.259,
-        "p99_us": 12.739
+        "ops_per_sec": 350136.256,
+        "p50_us": 2.765,
+        "p95_us": 2.805,
+        "p99_us": 3.987
       },
       "role": "ranked-codec",
       "status": "ok"
@@ -355,12 +355,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 3214.268,
+        "mib_per_sec": 4621.345,
         "ok_iters": 2000,
-        "ops_per_sec": 205713.148,
-        "p50_us": 3.896,
-        "p95_us": 5.879,
-        "p99_us": 12.66,
+        "ops_per_sec": 295766.108,
+        "p50_us": 3.245,
+        "p95_us": 3.334,
+        "p99_us": 4.917,
         "stripped_bytes": 77272
       },
       "role": "ranked-codec",
@@ -379,12 +379,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 4140.37,
+        "mib_per_sec": 7198.452,
         "ok_iters": 2000,
-        "ops_per_sec": 264983.667,
-        "p50_us": 2.974,
-        "p95_us": 4.768,
-        "p99_us": 12.228
+        "ops_per_sec": 460700.943,
+        "p50_us": 2.053,
+        "p95_us": 2.304,
+        "p99_us": 4.357
       },
       "role": "standalone-codec",
       "status": "ok"
@@ -403,12 +403,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 4769.37,
+        "mib_per_sec": 6344.49,
         "ok_iters": 2000,
-        "ops_per_sec": 305239.683,
-        "p50_us": 3.095,
-        "p95_us": 3.234,
-        "p99_us": 5.278,
+        "ops_per_sec": 406047.344,
+        "p50_us": 2.374,
+        "p95_us": 2.443,
+        "p99_us": 2.694,
         "stripped_bytes": 875280
       },
       "role": "standalone-codec",
@@ -520,13 +520,13 @@
         "iters": 1000,
         "kex": "X25519MLKEM768",
         "ok_iters": 1000,
-        "ops_per_sec": 3229.531,
-        "p50_ms": 0.3091,
-        "p50_us": 309.118,
-        "p95_ms": 0.3716,
-        "p95_us": 371.552,
-        "p99_ms": 0.3843,
-        "p99_us": 384.303,
+        "ops_per_sec": 4599.527,
+        "p50_ms": 0.2152,
+        "p50_us": 215.186,
+        "p95_ms": 0.229,
+        "p95_us": 229.047,
+        "p99_ms": 0.2551,
+        "p99_us": 255.126,
         "qualification_gate": "tls-sans-io-port-v2-live-p",
         "scope": "client_only_pin_verified"
       },
@@ -554,13 +554,13 @@
         "iters": 200,
         "kex": "X25519MLKEM768",
         "ok_iters": 200,
-        "ops_per_sec": 2027.044,
-        "p50_ms": 0.4936,
-        "p50_us": 493.638,
-        "p95_ms": 0.5643,
-        "p95_us": 564.255,
-        "p99_ms": 0.5833,
-        "p99_us": 583.332,
+        "ops_per_sec": 2864.178,
+        "p50_ms": 0.3474,
+        "p50_us": 347.415,
+        "p95_ms": 0.3646,
+        "p95_us": 364.621,
+        "p99_ms": 0.3974,
+        "p99_us": 397.45,
         "qualification_gate": "tls-sans-io-port-v2-live-p",
         "scope": "client_full_plus_server_flight_build_pin"
       },
@@ -582,20 +582,20 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 7648.486,
+        "mib_per_sec": 13757.786,
         "ok_iters": 2000,
-        "ops_per_sec": 489503.096,
-        "p50_us": 1.983,
-        "p95_us": 2.203,
-        "p99_us": 6.119,
+        "ops_per_sec": 880498.327,
+        "p50_us": 1.091,
+        "p95_us": 1.172,
+        "p99_us": 2.283,
         "wrapper_only_noop_aead": {
           "iters": 2000,
-          "mib_per_sec": 329478.001,
+          "mib_per_sec": 318533.015,
           "ok_iters": 2000,
-          "ops_per_sec": 21086592.09,
+          "ops_per_sec": 20386112.98,
           "p50_us": 0.05,
           "p95_us": 0.051,
-          "p99_us": 0.06
+          "p99_us": 0.051
         }
       },
       "role": "ranked-tls-record-seal",
@@ -604,7 +604,7 @@
     {
       "exercised_features": [
         "tls13_aes128gcm",
-        "16k_bidirectional_seal_open",
+        "16k_record_seal_open",
         "tls_v2_seal_tx_checked",
         "open_app_bit_exact_verified"
       ],
@@ -616,12 +616,12 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 3755.974,
+        "mib_per_sec": 7111.249,
         "ok_iters": 2000,
-        "ops_per_sec": 240382.304,
-        "p50_us": 3.996,
-        "p95_us": 4.427,
-        "p99_us": 15.383
+        "ops_per_sec": 455119.94,
+        "p50_us": 2.103,
+        "p95_us": 2.223,
+        "p99_us": 7.461
       },
       "role": "ranked-tls-record-rw",
       "status": "ok"
@@ -644,12 +644,12 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 1661.563,
+        "mib_per_sec": 2393.345,
         "ok_iters": 2000,
-        "ops_per_sec": 1451896.14,
-        "p50_us": 0.641,
-        "p95_us": 0.811,
-        "p99_us": 0.901,
+        "ops_per_sec": 2091337.055,
+        "p50_us": 0.47,
+        "p95_us": 0.471,
+        "p99_us": 0.491,
         "verify_pkt_sha256": "181222408e9e15679334a858d9abad121a32e1ac01bc554e103f7cec39ed41bd",
         "verify_tag": "3b0d9d9a19d0f8be21ed45712b4b491c",
         "verify_wire_hdr": "4353525633534349440cea148c"
@@ -676,13 +676,13 @@
         "byte_exact_parity_verified": true,
         "checksum_u64": "4101508507405510595",
         "iters": 2000,
-        "mib_per_sec": 1412.406,
+        "mib_per_sec": 2090.873,
         "ok_iters": 2000,
         "openssl_version": "3.5.9",
-        "ops_per_sec": 1234179.363,
-        "p50_us": 0.661,
-        "p95_us": 1.021,
-        "p99_us": 1.112,
+        "ops_per_sec": 1827032.962,
+        "p50_us": 0.54,
+        "p95_us": 0.561,
+        "p99_us": 0.65,
         "stripped_bytes": 19296
       },
       "role": "ranked-quic-1rtt",
@@ -705,25 +705,25 @@
         "handshake_x25519": {
           "iters": 1000,
           "ok_iters": 1000,
-          "ops_per_sec": 1358.7,
-          "p50_ms": 0.7401,
-          "p50_us": 740.13,
-          "p95_ms": 0.8042,
-          "p95_us": 804.237,
-          "p99_ms": 0.8382,
-          "p99_us": 838.188,
+          "ops_per_sec": 2193.7,
+          "p50_ms": 0.4312,
+          "p50_us": 431.192,
+          "p95_ms": 0.6254,
+          "p95_us": 625.426,
+          "p99_ms": 0.6476,
+          "p99_us": 647.558,
           "warmup": 200
         },
         "handshake_x25519mlkem768": {
           "iters": 1000,
           "ok_iters": 1000,
-          "ops_per_sec": 998.0,
-          "p50_ms": 0.9977,
-          "p50_us": 997.741,
-          "p95_ms": 1.0633,
-          "p95_us": 1063.279,
-          "p99_ms": 1.1416,
-          "p99_us": 1141.639,
+          "ops_per_sec": 1644.7,
+          "p50_ms": 0.6027,
+          "p50_us": 602.731,
+          "p95_ms": 0.6376,
+          "p95_us": 637.623,
+          "p99_ms": 0.7323,
+          "p99_us": 732.286,
           "supported": true,
           "warmup": 200
         },
@@ -747,12 +747,12 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 4764.49,
+        "mib_per_sec": 8776.69,
         "ok_iters": 2000,
-        "ops_per_sec": 304927.1,
-        "p50_us": 3.345,
-        "p95_us": 3.695,
-        "p99_us": 4.047,
+        "ops_per_sec": 561708.0,
+        "p50_us": 1.752,
+        "p95_us": 1.803,
+        "p99_us": 1.903,
         "warmup": 200
       },
       "role": "ranked-tls-record-seal",
@@ -761,7 +761,7 @@
     {
       "exercised_features": [
         "tls13_aes128gcm",
-        "16k_bidirectional_write_read",
+        "16k_record_write_read",
         "plaintext_memcmp_verified",
         "gcc_O3_march_native"
       ],
@@ -772,12 +772,12 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 2404.83,
+        "mib_per_sec": 4423.66,
         "ok_iters": 2000,
-        "ops_per_sec": 153909.4,
-        "p50_us": 5.709,
-        "p95_us": 7.361,
-        "p99_us": 15.564,
+        "ops_per_sec": 283114.4,
+        "p50_us": 3.485,
+        "p95_us": 3.535,
+        "p99_us": 3.576,
         "warmup": 200
       },
       "role": "ranked-tls-record-rw",
@@ -844,14 +844,14 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 1408,
-        "pss_kb": 3588,
+        "pss_kb": 3592,
         "qualification_note": "Qualified via tls-sans-io-port-v2-live-p (acr_tls_sansio passing tls-sans-io-port-self-test-p; distinct from legacy v1 tls-sans-io-port-live-p)",
-        "rss_kb": 3588,
+        "rss_kb": 3592,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 2263248,
-        "unstripped_bytes": 2263248
+        "stripped_bytes": 2258904,
+        "unstripped_bytes": 2258904
       },
       "role": "ranked-userspace-pin-tls",
       "status": "ok"
@@ -869,14 +869,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 248,
-        "pss_kb": 884,
-        "rss_kb": 884,
+        "gc_anon_rw_kb": 260,
+        "pss_kb": 936,
+        "rss_kb": 936,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 610320,
-        "unstripped_bytes": 610320
+        "stripped_bytes": 653928,
+        "unstripped_bytes": 653928
       },
       "role": "stub_overhead_only",
       "status": "ok"
@@ -895,14 +895,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1388,
-        "pss_kb": 3608,
-        "rss_kb": 3608,
+        "gc_anon_rw_kb": 1396,
+        "pss_kb": 3604,
+        "rss_kb": 3604,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 2297112,
-        "unstripped_bytes": 2297112
+        "stripped_bytes": 2284576,
+        "unstripped_bytes": 2284576
       },
       "role": "standalone-userspace-ca-interval",
       "status": "ok"
@@ -921,14 +921,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 236,
-        "pss_kb": 944,
-        "rss_kb": 948,
+        "gc_anon_rw_kb": 260,
+        "pss_kb": 976,
+        "rss_kb": 980,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 690064,
-        "unstripped_bytes": 690064
+        "stripped_bytes": 694328,
+        "unstripped_bytes": 694328
       },
       "role": "ranked-userspace-plain",
       "status": "ok"
@@ -947,14 +947,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1268,
-        "pss_kb": 3804,
-        "rss_kb": 3804,
+        "gc_anon_rw_kb": 1288,
+        "pss_kb": 3832,
+        "rss_kb": 3832,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 2650928,
-        "unstripped_bytes": 2650928
+        "stripped_bytes": 2647520,
+        "unstripped_bytes": 2647520
       },
       "role": "ranked-userspace-tls-http",
       "status": "ok"
@@ -974,14 +974,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 880,
-        "pss_kb": 3160,
-        "rss_kb": 3160,
+        "gc_anon_rw_kb": 868,
+        "pss_kb": 3148,
+        "rss_kb": 3148,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 2366456,
-        "unstripped_bytes": 2366456
+        "stripped_bytes": 2355272,
+        "unstripped_bytes": 2355272
       },
       "role": "standalone-userspace-full",
       "status": "ok"
@@ -1001,13 +1001,13 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 1080,
-        "pss_kb": 6248,
-        "rss_kb": 6252,
+        "pss_kb": 6436,
+        "rss_kb": 6440,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 5527704,
-        "unstripped_bytes": 5527704
+        "stripped_bytes": 5574472,
+        "unstripped_bytes": 5574472
       },
       "role": "standalone-userspace-quic-h3",
       "status": "ok"
@@ -1026,13 +1026,13 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 564,
-        "pss_kb": 4948,
-        "rss_kb": 4948,
+        "pss_kb": 5152,
+        "rss_kb": 5152,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 5017304,
-        "unstripped_bytes": 5017304,
+        "stripped_bytes": 5063720,
+        "unstripped_bytes": 5063720,
         "workload_state": "boot_selftest_exit"
       },
       "role": "standalone-process-only",
@@ -1050,8 +1050,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 176,
-        "pss_kb": 9394,
-        "rss_kb": 10988,
+        "pss_kb": 9623,
+        "rss_kb": 11236,
         "smaps_probe_status": "ok",
         "stripped_bytes": 4002055,
         "workload_state": "post_benchmark_exit"
@@ -1070,8 +1070,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 56,
-        "pss_kb": 4924,
-        "rss_kb": 8676,
+        "pss_kb": 3947,
+        "rss_kb": 8648,
         "smaps_probe_status": "ok",
         "stripped_bytes": 23600,
         "workload_state": "post_benchmark_exit"
@@ -1090,8 +1090,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 52,
-        "pss_kb": 194,
-        "rss_kb": 1940,
+        "pss_kb": 197,
+        "rss_kb": 1944,
         "smaps_probe_status": "ok",
         "stripped_bytes": 15272,
         "workload_state": "post_benchmark_exit"
@@ -1113,10 +1113,10 @@
       "metrics": {
         "bridge_gzip_bytes": 9348,
         "bridge_raw_bytes": 38563,
-        "bundle_total_gzip_bytes": 151643,
-        "bundle_total_raw_bytes": 402618,
-        "wasm_gzip_bytes": 142295,
-        "wasm_raw_bytes": 364055
+        "bundle_total_gzip_bytes": 152609,
+        "bundle_total_raw_bytes": 404825,
+        "wasm_gzip_bytes": 143261,
+        "wasm_raw_bytes": 366262
       },
       "role": "standalone-wasm-bundle",
       "status": "ok"
@@ -1136,10 +1136,10 @@
       "metrics": {
         "bridge_gzip_bytes": 9348,
         "bridge_raw_bytes": 38563,
-        "bundle_total_gzip_bytes": 142566,
-        "bundle_total_raw_bytes": 382918,
-        "wasm_gzip_bytes": 133218,
-        "wasm_raw_bytes": 344355
+        "bundle_total_gzip_bytes": 142328,
+        "bundle_total_raw_bytes": 381241,
+        "wasm_gzip_bytes": 132980,
+        "wasm_raw_bytes": 342678
       },
       "role": "standalone-wasm-bundle",
       "status": "ok"
