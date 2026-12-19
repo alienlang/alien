@@ -3,38 +3,10 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32 + Native ARM64 clean.
 
 (module browser.web_v18_paint
-  (export V18-TILE-SZ V18-MAX-TILES V18-MAX-REACH-PX
-          TileCmdV18 make-tilecmdv18 tilecmdv18-p
-          tilecmdv18-kind tilecmdv18-x0 tilecmdv18-y0 tilecmdv18-x1 tilecmdv18-y1
-          tilecmdv18-rgba tilecmdv18-aux0 tilecmdv18-aux1 tilecmdv18-reach
-          TileSlotV18 make-tileslotv18 tileslotv18-p
-          tileslotv18-valid tileslotv18-doc-gen tileslotv18-dpr-q4 tileslotv18-dark
-          tileslotv18-reach tileslotv18-deps
-          TileGridV18 make-tilegridv18 tilegridv18-p
-          tilegridv18-cols tilegridv18-rows tilegridv18-bw tilegridv18-bh
-          tilegridv18-slots
-          ScrollPlanV18 make-scrollplanv18 scrollplanv18-p
-          scrollplanv18-reuse scrollplanv18-src-y0 scrollplanv18-dst-y0
-          scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1
-          PaintRRectV18 make-paintrrectv18 paintrrectv18-p paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h
-          paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl
-          v18-norm-radii-p v18-point-in-rrect-p-q16?
-          v18-composed-reach
-          v18-tile-grid-new
-          v18-tile-grid-clear
-          v18-tile-count
-          v18-tile-row-bytes
-          v18-tile-list-eq?
-          v18-tile-hit?
-          v18-tile-store
-          v18-tile-collect-deps
-          v18-shift-rows-down!
-          v18-viewport-input-rect
-          v18-scroll-shift-plan
-          v18-fill-span-rgba!
-          v18-blend-span-rgba!)
+  (export V18-TILE-SZ V18-MAX-TILES V18-MAX-REACH-PX TileCmdV18 make-tilecmdv18 TileSlotV18 TileGridV18 ScrollPlanV18 scrollplanv18-reuse scrollplanv18-src-y0 scrollplanv18-dst-y0 scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1 PaintRRectV18 make-paintrrectv18 paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl v18-norm-radii-p v18-point-in-rrect-p-q16? v18-composed-reach v18-tile-grid-new v18-tile-grid-clear v18-tile-count v18-tile-row-bytes v18-tile-hit? v18-tile-store v18-tile-collect-deps v18-shift-rows-down! v18-viewport-input-rect v18-scroll-shift-plan v18-fill-span-rgba! v18-blend-span-rgba!)
 
   (import browser.verify_sec_v18 :as vs18)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
 
   (def V18-TILE-SZ () -> i64 256)
@@ -80,15 +52,15 @@
   (def v18-tile-count ((bw i64) (bh i64)) -> i64
     (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw 2560) (fx> bh 1600))
       0
-      (let ((cols (fx/ (fx+ bw 255) 256))
-            (rows (fx/ (fx+ bh 255) 256)))
+      (let ((cols (lim/lim-fxd (fx+ bw 255) 256))
+            (rows (lim/lim-fxd (fx+ bh 255) 256)))
         (fx* cols rows))))
 
   (def v18-tile-grid-new ((bw i64) (bh i64)) -> TileGridV18
     (let* ((w (_cu/clampi bw 0 2560))
            (h (_cu/clampi bh 0 1600))
-           (cols (if (fx> w 0) (fx/ (fx+ w 255) 256) 0))
-           (rows (if (fx> h 0) (fx/ (fx+ h 255) 256) 0))
+           (cols (if (fx> w 0) (lim/lim-fxd (fx+ w 255) 256) 0))
+           (rows (if (fx> h 0) (lim/lim-fxd (fx+ h 255) 256) 0))
            (cnt (_cu/imin (fx* cols rows) (V18-MAX-TILES))))
       (make-tilegridv18 cols rows w h (vec-make cnt (empty-slot)))))
 
@@ -114,7 +86,7 @@
          (fx= (tilecmdv18-reach a) (tilecmdv18-reach b))))
 
   ;; Exact ordered dependency-list equality (zero hash-collision false tile reuse).
-  (def v18-tile-list-eq? ((xs (list TileCmdV18)) (ys (list TileCmdV18))) -> bool
+  (def- v18-tile-list-eq? ((xs (list TileCmdV18)) (ys (list TileCmdV18))) -> bool
     (cond
       ((and (null xs) (null ys)) t)
       ((or (null xs) (null ys)) nil)
@@ -192,7 +164,7 @@
           (make-scrollplanv18 nil 0 0 0 0 bh)
           (let* ((num (fx* dcss dpr-q4))
                  (rem (fxand num 15))
-                 (dy (fx/ num 16))
+                 (dy (lim/lim-fxd num 16))
                  (ady (_cu/iabs dy)))
             (if (or (not (fx= rem 0)) (fx<= ady 0) (fx>= ady bh))
               (make-scrollplanv18 nil 0 0 0 0 bh)
@@ -244,9 +216,9 @@
             (fill-span-1! b1 end4 end px))))))
 
   (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
-    (let* ((dr (fx/ (fx+ (fx+ (fx* sr sa) (fx* (at buf off) inv)) 127) 255))
-           (dg (fx/ (fx+ (fx+ (fx* sg sa) (fx* (at buf (fx+ off 1)) inv)) 127) 255))
-           (db (fx/ (fx+ (fx+ (fx* sb sa) (fx* (at buf (fx+ off 2)) inv)) 127) 255)))
+    (let* ((dr (lim/lim-fxd (fx+ (fx+ (fx* sr sa) (fx* (at buf off) inv)) 127) 255))
+           (dg (lim/lim-fxd (fx+ (fx+ (fx* sg sa) (fx* (at buf (fx+ off 1)) inv)) 127) 255))
+           (db (lim/lim-fxd (fx+ (fx+ (fx* sb sa) (fx* (at buf (fx+ off 2)) inv)) 127) 255)))
       (u8-vec-set-u32 buf off (pack-le-rgba dr dg db 255))))
 
   (def- blend-span-go! ((buf !u8-vec) (off i64) (end i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
@@ -279,7 +251,7 @@
 
   (def- pair-factor-q16 ((dim i64) (a i64) (b i64)) -> i64
     (let ((sum (fx+ a b)))
-      (cond ((fx<= dim 0) 0) ((fx<= sum dim) 65536) (t (fx/ (fxshl dim 16) sum)))))
+      (cond ((fx<= dim 0) 0) ((fx<= sum dim) 65536) (t (lim/lim-fxd (fxshl dim 16) sum)))))
 
   (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
     (let* ((w (_cu/clampi bw 0 1000000000)) (h (_cu/clampi bh 0 1000000000))
@@ -330,7 +302,7 @@
   (def v18-shift-rows-down! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec
     (if (or (fx<= rem 0) (fx<= stride 0) (fx< sy 0) (fx< dy 0))
       buf
-      (let ((max-rows (fx/ (u8-vec-len buf) stride)))
+      (let ((max-rows (lim/lim-fxd (u8-vec-len buf) stride)))
         (if (or (fx> rem max-rows) (fx> sy (fx- max-rows rem)) (fx> dy (fx- max-rows rem)))
           buf
           (shift-rows-down-go! buf stride sy dy rem))))))

@@ -6,12 +6,7 @@
 ;;; descriptors from raw HTML, and verifies stylesheet bytes against byte caps and W3C SRI sha256.
 
 (module browser.subresource
-  (export SubKind SUB-IMAGE SUB-STYLE SUB-FONT
-          SubPlan make-subplan subplan-p subplan-kind subplan-url subplan-asset-id
-          SubReport make-subreport subreport-p subreport-allowed subreport-blocked
-          subresource-plan-urls subresource-ingest-image
-          sri-sha256-b64 sri-token-valid? sri-verify-bytes subresource-ingest-image-sri
-          subresource-plan-html subresource-verify-css-sri)
+  (export SubKind SUB-IMAGE SUB-STYLE SUB-FONT SubPlan subplan-url SubReport subreport-allowed subreport-blocked subresource-plan-urls subresource-ingest-image sri-sha256-b64 sri-token-valid? sri-verify-bytes subresource-ingest-image-sri subresource-plan-html subresource-verify-css-sri)
 
   (import result :as res)
   (import common_util :as _cu)

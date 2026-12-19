@@ -7,27 +7,7 @@
 ;;; and bounds-checked `dom=101` input routing verified against Contract #88 (`sec-os-desktop-v18-ok`).
 
 (module browser.os_browser_v18
-  (export V18-DESKTOP-V2-ENABLED
-          V18-DOM-BROWSER V18-DOM-COMPOSITOR V18-DOM-INPUT V18-DOM-SHELL V18-DOM-CLIPBOARD
-          V18-SHM-MAX-BYTES V18-CLIP-MAX-BYTES
-          DesktopShmV18 desktopshmv18-p
-          desktopshmv18-handle-id desktopshmv18-owner-dom desktopshmv18-epoch
-          desktopshmv18-w desktopshmv18-h desktopshmv18-bytes desktopshmv18-revoked
-          DesktopInputV18 make-desktopinputv18 desktopinputv18-p
-          desktopinputv18-kind desktopinputv18-x desktopinputv18-y desktopinputv18-key-code desktopinputv18-text
-          DesktopWinV18 desktopwinv18-p
-          desktopwinv18-enabled desktopwinv18-vw desktopwinv18-vh
-          desktopwinv18-shm desktopwinv18-last-gesture-id desktopwinv18-title
-          desktopwinv18-tab-nr desktopwinv18-tab-im desktopwinv18-nav-token desktopwinv18-doc-gen desktopwinv18-drained
-          v18-desktop-init
-          v18-desktop-bind-tab
-          v18-desktop-drain-tab
-          v18-desktop-present-shm-ctx
-          v18-desktop-release-shm
-          v18-desktop-revoke-shm
-          v18-desktop-route-input
-          v18-desktop-clipboard-write
-          v18-desktop-clipboard-read)
+  (export V18-DESKTOP-V2-ENABLED V18-DOM-BROWSER V18-DOM-COMPOSITOR V18-DOM-INPUT V18-DOM-SHELL V18-DOM-CLIPBOARD V18-SHM-MAX-BYTES V18-CLIP-MAX-BYTES DesktopShmV18 desktopshmv18-owner-dom desktopshmv18-epoch DesktopInputV18 make-desktopinputv18 desktopinputv18-x desktopinputv18-y DesktopWinV18 desktopwinv18-shm desktopwinv18-title v18-desktop-init v18-desktop-drain-tab v18-desktop-present-shm-ctx v18-desktop-release-shm v18-desktop-revoke-shm v18-desktop-route-input v18-desktop-clipboard-write v18-desktop-clipboard-read)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -111,7 +91,7 @@
            (res/Ok (make-desktopwinv18 t vw vh shm 0 (sanitize-title title) 0 0 1 1 nil)))))))
 
   ;; Bind live tab isolation flags (`tab-nr`, `tab-im`), `nav-token`, and `doc-gen` onto a Desktop V2 window.
-  (def v18-desktop-bind-tab ((win DesktopWinV18) (tab-nr i64) (tab-im i64) (nav-token i64) (doc-gen i64)) -> DesktopWinV18
+  (def- v18-desktop-bind-tab ((win DesktopWinV18) (tab-nr i64) (tab-im i64) (nav-token i64) (doc-gen i64)) -> DesktopWinV18
     (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
       (desktopwinv18-shm win) (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
       tab-nr tab-im nav-token doc-gen (desktopwinv18-drained win)))

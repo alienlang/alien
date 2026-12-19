@@ -61,7 +61,7 @@
     AmlDoc make-amldoc amldoc-p
     amldoc-version amldoc-meta amldoc-caps amldoc-styles amldoc-root amldoc-actn amldoc-declared-tier)
 
-  (import browser.limits :as lim)
+  (import browser.limits :as lim) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Document-flow node kinds (0..34).
   (def NK-PAGE () -> i64 0)
@@ -200,10 +200,10 @@
   ;; Zero-alloc lookup of closed node kind ID (0..50) from ASCII tag name via packed table, or -1.
   (def node-kind-from-name ((name str)) -> i64
     (cond
-      ((equal name "p") 13)
-      ((equal name "box") 40)
-      ((equal name "h3") 9)
-      ((equal name "span") 14)
+      ((se? name "p") 13)
+      ((se? name "box") 40)
+      ((se? name "h3") 9)
+      ((se? name "span") 14)
       (t
        (lim/tbl-u8
          ";h1=07;h2=08;btn=43;vstack=36;hstack=37;grid=39;page=00;text=34;li=22;link=31;img=32;section=01;header=02;footer=03;nav=04;article=05;aside=06;h4=10;h5=11;h6=12;strong=15;em=16;code=17;pre=18;blockquote=19;ul=20;ol=21;table=23;thead=24;tbody=25;tr=26;th=27;td=28;hr=29;br=30;svg=33;flow=35;zstack=38;scroll=41;lazy-list=42;input=44;toggle=45;select=46;embed=47;bind-text=48;if-view=49;for-each=50;"

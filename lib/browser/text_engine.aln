@@ -4,15 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Composes unicode, ttf, and browser.paint.
 
 (module browser.text_engine
-  (export BidiRun make-bidirun bidirun-p
-          bidirun-start bidirun-end bidirun-text bidirun-rtl
-          WrappedLine make-wrappedline wrappedline-p
-          wrappedline-start wrappedline-end wrappedline-text wrappedline-width-q4 wrappedline-rtl
-          text-grapheme-bounds text-caret-clamp text-caret-left text-caret-right
-          text-delete-prev-grapheme text-word-at-offset
-          text-cp-is-rtl? text-base-dir-rtl? text-bidi-runs text-bidi-visual-runs
-          text-measure-unicode-q4 text-wrap-unicode-q4
-          text-selection-rects text-selection-cmds)
+  (export BidiRun make-bidirun bidirun-p bidirun-start bidirun-end WrappedLine make-wrappedline text-caret-clamp text-caret-left text-caret-right text-delete-prev-grapheme text-word-at-offset text-base-dir-rtl? text-bidi-runs text-wrap-unicode-q4 text-selection-rects text-selection-cmds)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -60,7 +52,7 @@
         (fallback-bounds-go s nxt n (cons i acc)))))
 
   ;; Return strictly ascending grapheme cluster boundary byte offsets [0, ..., len(s)].
-  (def text-grapheme-bounds ((s str)) -> (list i64)
+  (def- text-grapheme-bounds ((s str)) -> (list i64)
     (if (fx= (len s) 0)
       (list 0)
       (match (uc/grapheme-bounds s)
@@ -150,7 +142,7 @@
 
   ;; True if Unicode scalar is strongly right-to-left (Hebrew, Arabic, Syriac, Thaana, Arabic Presentation Forms, RTL marks).
   ;; Strictly excludes U+FE00..FE6F (variation selectors, combining half marks, CJK small forms)!
-  (def text-cp-is-rtl? ((cp i64)) -> bool
+  (def- text-cp-is-rtl? ((cp i64)) -> bool
     (and (not (cp-is-nsm? cp))
          (or (and (fx>= cp 1424) (fx<= cp 2303))
              (and (fx>= cp 64285) (fx<= cp 65023))
@@ -223,7 +215,7 @@
           (bidi-runs-go s 0 n base-rtl 0 base-rtl nil nil)))))
 
   ;; Return runs in visual left-to-right painting order (reverses logical order for RTL paragraphs).
-  (def text-bidi-visual-runs ((s str)) -> (list BidiRun)
+  (def- text-bidi-visual-runs ((s str)) -> (list BidiRun)
     (let ((runs (text-bidi-runs s)))
       (if (text-base-dir-rtl? s) (reverse runs) runs)))
 
@@ -232,7 +224,7 @@
   ;; ===========================================================================
 
   ;; Clamp font size & display columns BEFORE multiplying to prevent 61-bit fixnum wrap!
-  (def text-measure-unicode-q4 ((s str) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> i64
+  (def- text-measure-unicode-q4 ((s str) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> i64
     (let ((sz (cond ((fx<= font-sz-q4 0) 256) ((fx> font-sz-q4 4096) 4096) (t font-sz-q4))))
       (if (null font)
         (let* ((c0 (uc/display-width s))

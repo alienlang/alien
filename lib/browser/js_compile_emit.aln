@@ -10,7 +10,7 @@
           OP-LOOP-ADD1 OP-DOM-VAR OP-LOADI-DECL
           UNDEF-SENTINEL safe-int? compile-to-raw)
 
-  (import browser.limits :as lim)
+  (import browser.limits :as lim) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Flat 4-word-per-instruction bytecode opcodes: `[op, dst, a, b]`.
   (def OP-LOADI () -> i64 1)
@@ -116,13 +116,13 @@
              (let* ((e (scan-id s (fx+ i 1) n))
                     (nm (sub s i e)))
                ;; Bail on overlong/forbidden/dynamic identifiers so js_vm produces exact SyntaxError/SecurityError or dynamic semantics.
-               (if (or (fx> (fx- e i) 4096) (equal nm "eval") (equal nm "Function") (equal nm "innerHTML")
-                       (equal nm "outerHTML") (equal nm "insertAdjacentHTML") (equal nm "write")
-                       (equal nm "__proto__") (equal nm "constructor") (equal nm "prototype")
-                       (equal nm "function") (equal nm "try") (equal nm "catch") (equal nm "fetch")
-                       (equal nm "classList") (equal nm "addEventListener") (equal nm "querySelector")
-                       (equal nm "querySelectorAll") (equal nm "console") (equal nm "true") (equal nm "false")
-                       (equal nm "null") (equal nm "undefined") (equal nm "const"))
+               (if (or (fx> (fx- e i) 4096) (se? nm "eval") (se? nm "Function") (se? nm "innerHTML")
+                       (se? nm "outerHTML") (se? nm "insertAdjacentHTML") (se? nm "write")
+                       (se? nm "__proto__") (se? nm "constructor") (se? nm "prototype")
+                       (se? nm "function") (se? nm "try") (se? nm "catch") (se? nm "fetch")
+                       (se? nm "classList") (se? nm "addEventListener") (se? nm "querySelector")
+                       (se? nm "querySelectorAll") (se? nm "console") (se? nm "true") (se? nm "false")
+                       (se? nm "null") (se? nm "undefined") (se? nm "const"))
                  nil
                  (lex-loop s e n (cons (make-jtok (TK-ID) nm 0) acc)))))
             ((dig? c)
@@ -234,7 +234,7 @@
       (let ((tk (cur-tok st)))
         (cond
           ((or (tok-sym? tk "+") (tok-sym? tk "-"))
-           (let* ((is-add (equal (jtok-s tk) "+"))
+           (let* ((is-add (se? (jtok-s tk) "+"))
                   (st1 (adv st))
                   (ntk (cur-tok st1)))
              (if (and (fx= (jtok-kind ntk) (TK-INT)) (not (tok-sym? (cur-tok (adv st1)) "*")))
@@ -258,12 +258,12 @@
              (tk (cur-tok st1)))
         (if (and (cstate-ok st1) (fx= (jtok-kind tk) (TK-SYM)))
           (let ((op (cond
-                      ((equal (jtok-s tk) "<") (OP-LT))
-                      ((equal (jtok-s tk) "<=") (OP-LE))
-                      ((equal (jtok-s tk) ">") (OP-GT))
-                      ((equal (jtok-s tk) ">=") (OP-GE))
-                      ((or (equal (jtok-s tk) "==") (equal (jtok-s tk) "===")) (OP-EQ))
-                      ((or (equal (jtok-s tk) "!=") (equal (jtok-s tk) "!==")) (OP-NE))
+                      ((se? (jtok-s tk) "<") (OP-LT))
+                      ((se? (jtok-s tk) "<=") (OP-LE))
+                      ((se? (jtok-s tk) ">") (OP-GT))
+                      ((se? (jtok-s tk) ">=") (OP-GE))
+                      ((or (se? (jtok-s tk) "==") (se? (jtok-s tk) "===")) (OP-EQ))
+                      ((or (se? (jtok-s tk) "!=") (se? (jtok-s tk) "!==")) (OP-NE))
                       (t 0))))
             (if (fx= op 0)
               st1

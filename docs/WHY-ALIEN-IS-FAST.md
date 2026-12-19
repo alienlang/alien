@@ -57,7 +57,7 @@ Alien compiles itself and user programs through a single modular self-hosted com
 - **Mechanically enforced zero-bloat closures:**
   - Hello World carries **0** crypto symbols (`HELLO_WORLD_CRYPTO_SYMS=0`).
   - Wired AlienOS builds carry **0** wireless modules.
-  - Cold AlienBrowser Wasm32 (**360.0 KiB** gz9) carries **0/52** banned JS, media, PDF, or studio modules.
+  - Cold AlienBrowser Wasm32 (**308.3 KiB** gz9) carries **0/52** banned JS, media, PDF, or studio modules.
   - Default binaries pay **0** ACR scheduler or preemption poll overhead unless `--acr` is requested.
 - **No runtime interop bridges:**
   - Alien-ML executes natively in compiled Alien plus C11/CUDA with zero Python, GIL, or PyTorch runtime bridge.
@@ -379,7 +379,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienBrowser ([`ALIEN-BROWSER-GUIDE.md`](ALIEN-BROWSER-GUIDE.md))
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
-  - Cold boot fetches only `alien_browser_web.wasm` (**360.0 KiB** gz9 / `898.8 KiB` raw, `0` imports, `0` polymorphic runtime fns, `0` JS/media/PDF bloat; dedicated 64 MiB zero-HTML5 `imgdec` sandbox **275.4 KiB** gz9).
+  - Cold boot fetches only `alien_browser_web.wasm` (**308.3 KiB** gz9 / `754.1 KiB` raw, `0` imports, `0` polymorphic runtime fns, `0` JS/media/PDF bloat; dedicated 64 MiB zero-HTML5 `imgdec` sandbox **274.0 KiB** gz9).
   - Fused `.amlb` decode+audit (**35 us**) with macro-generated slicing-by-16 CRC-32; deterministic Q4 (`1/16 px`) layout with **1 us** incremental `AMLP1` patches.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**70 ns**).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**

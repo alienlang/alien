@@ -5,24 +5,7 @@
 ;;; and browser.verify_sec (one-shot clipboard grant enforcement).
 
 (module browser.widgets
-  (export FormField make-formfield formfield-p
-          formfield-node-id formfield-kind formfield-value formfield-checked
-          formfield-options formfield-selected-idx formfield-max-len
-          FK-INPUT FK-TEXTAREA FK-CHECKBOX FK-SELECT
-          TextSelection make-textselection textselection-p
-          textselection-node-id textselection-start textselection-end textselection-text
-          WidgetState make-widgetstate widgetstate-p
-          widgetstate-focused-id widgetstate-caret-pos widgetstate-caret-on
-          widgetstate-fields widgetstate-scroll-y widgetstate-selection
-          widgetstate-dark-mode widgetstate-clip-grant-active
-          widget-state-new widget-set-dark-mode widget-active-palette
-          widget-register-field widget-focus widget-blur
-          widget-key-char widget-key-backspace widget-key-move
-          widget-toggle-checkbox widget-cycle-select
-          widget-scroll-container widget-get-scroll-y
-          widget-select-start widget-select-extend widget-selected-text
-          widget-grant-clipboard widget-copy-selection
-          widget-emit-overlay-cmds)
+  (export FormField make-formfield formfield-p formfield-value formfield-checked FK-INPUT FK-TEXTAREA FK-CHECKBOX FK-SELECT TextSelection WidgetState widgetstate-caret-pos widgetstate-fields widget-state-new widget-register-field widget-focus widget-key-char widget-key-move widget-toggle-checkbox widget-cycle-select widget-scroll-container widget-get-scroll-y widget-select-start widget-select-extend widget-grant-clipboard widget-copy-selection widget-emit-overlay-cmds)
 
   (import result :as res)
   (import browser.layout :as lay)
@@ -68,13 +51,13 @@
     (make-widgetstate -1 0 t (map) (map) nil dark-mode nil))
 
   ;; Toggle prefers-color-scheme dark/light mode.
-  (def widget-set-dark-mode ((ws WidgetState) (dark bool)) -> WidgetState
+  (def- widget-set-dark-mode ((ws WidgetState) (dark bool)) -> WidgetState
     (make-widgetstate (widgetstate-focused-id ws) (widgetstate-caret-pos ws) (widgetstate-caret-on ws)
       (widgetstate-fields ws) (widgetstate-scroll-y ws) (widgetstate-selection ws) dark
       (widgetstate-clip-grant-active ws)))
 
   ;; Resolve active ThemePalette for prefers-color-scheme.
-  (def widget-active-palette ((ws WidgetState)) -> ga/ThemePalette
+  (def- widget-active-palette ((ws WidgetState)) -> ga/ThemePalette
     (if (widgetstate-dark-mode ws) (ga/theme-dark) (ga/theme-light)))
 
   ;; Register or replace a bounded form control (clamps max-len to [1, 65536]).
@@ -95,7 +78,7 @@
         (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws))))
 
   ;; Clear focus from any active form control.
-  (def widget-blur ((ws WidgetState)) -> WidgetState
+  (def- widget-blur ((ws WidgetState)) -> WidgetState
     (make-widgetstate -1 0 nil (widgetstate-fields ws) (widgetstate-scroll-y ws) (widgetstate-selection ws)
       (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws)))
 
@@ -115,14 +98,14 @@
             (let* ((cp0 (widgetstate-caret-pos ws))
                    (cp (cond ((fx< cp0 0) 0) ((fx> cp0 n) n) (t cp0)))
                    (cs (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) ch)))
-                   (nv (cat (sub v 0 cp) cs (sub v cp n)))
+                   (nv (cat (cat (sub v 0 cp) cs) (sub v cp n)))
                    (ff1 (make-formfield fid k nv (formfield-checked ff) (formfield-options ff)
                           (formfield-selected-idx ff) (formfield-max-len ff))))
               (make-widgetstate fid (fx+ cp 1) t (put fs fid ff1) (widgetstate-scroll-y ws)
                 (widgetstate-selection ws) (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws))))))))
 
   ;; Delete one byte immediately before the caret in the focused input/textarea.
-  (def widget-key-backspace ((ws WidgetState)) -> WidgetState
+  (def- widget-key-backspace ((ws WidgetState)) -> WidgetState
     (let* ((fid (widgetstate-focused-id ws))
            (fs (widgetstate-fields ws)))
       (if (or (fx< fid 0) (not (has fs fid)))
@@ -228,7 +211,7 @@
             (widgetstate-dark-mode ws) (widgetstate-clip-grant-active ws))))))
 
   ;; Extract currently highlighted text slice (empty when no selection or collapsed).
-  (def widget-selected-text ((ws WidgetState)) -> str
+  (def- widget-selected-text ((ws WidgetState)) -> str
     (let ((sel (widgetstate-selection ws)))
       (if (null sel)
         ""

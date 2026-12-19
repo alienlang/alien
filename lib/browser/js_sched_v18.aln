@@ -5,28 +5,7 @@
 ;;; bounded `delay-ms <= 86,400,000`, and strict queue caps (`128` microtasks, `64` timers, `16` rAF, `16` observers).
 
 (module browser.js_sched_v18
-  (export V18-NAV-FUEL-BUDGET V18-TURN-FUEL-COST V18-MAX-DELAY-MS
-          V18-MAX-MICROTASKS V18-MAX-TIMERS V18-MAX-RAF V18-MAX-DRAIN-STEPS
-          V18-MAX-TASK-BYTES V18-MAX-QUEUED-BYTES
-          TimerTaskV18 make-timertaskv18 timertaskv18-p timertaskv18-id timertaskv18-due-ms
-          timertaskv18-interval-ms timertaskv18-src timertaskv18-canceled timertaskv18-nesting
-          timertaskv18-nav-seq timertaskv18-realm-inc
-          EventLoopV18 make-eventloopv18 eventloopv18-p
-          eventloopv18-now-ms eventloopv18-next-id eventloopv18-steps-used
-          eventloopv18-nav-fuel-used eventloopv18-terminated eventloopv18-nesting-depth
-          eventloopv18-micros eventloopv18-timers eventloopv18-rafs
-          eventloopv18-observers eventloopv18-storage eventloopv18-logs
-          eventloopv18-nav-seq eventloopv18-realm-inc eventloopv18-realm-gen eventloopv18-queued-bytes
-          v18-sched-new v18-sched-new-bound
-          v18-sched-enqueue-micro
-          v18-sched-set-timeout
-          v18-sched-clear-timer
-          v18-sched-enqueue-raf
-          v18-sched-add-observer
-          v18-sched-notify-mutation v18-sched-notify-mutation-in
-          v18-sched-advance-ms
-          v18-sched-eval v18-sched-eval-fenced
-          v18-sched-drain v18-sched-drain-fenced)
+  (export V18-NAV-FUEL-BUDGET V18-TURN-FUEL-COST V18-MAX-DELAY-MS V18-MAX-MICROTASKS V18-MAX-TIMERS V18-MAX-RAF V18-MAX-DRAIN-STEPS V18-MAX-TASK-BYTES V18-MAX-QUEUED-BYTES TimerTaskV18 timertaskv18-due-ms EventLoopV18 make-eventloopv18 eventloopv18-now-ms eventloopv18-next-id eventloopv18-steps-used eventloopv18-nav-fuel-used eventloopv18-terminated eventloopv18-nesting-depth eventloopv18-timers eventloopv18-observers eventloopv18-storage eventloopv18-queued-bytes v18-sched-new v18-sched-new-bound v18-sched-enqueue-micro v18-sched-set-timeout v18-sched-clear-timer v18-sched-enqueue-raf v18-sched-add-observer v18-sched-notify-mutation v18-sched-advance-ms v18-sched-eval v18-sched-drain v18-sched-drain-fenced)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -183,25 +162,25 @@
   ;; Active HTML5 timer nesting depth.
   (def eventloopv18-nesting-depth ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ v _ _ _ _ _ _ _ _ _ _ _ _) v)))
   ;; Pending microtask sources in FIFO order.
-  (def eventloopv18-micros ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ q _ _ _ _ _ _ _ _ _ _ _) (sq-to-list q))))
+  (def- eventloopv18-micros ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ q _ _ _ _ _ _ _ _ _ _ _) (sq-to-list q))))
   ;; Active scheduled timers in ascending registration ID order.
   (def eventloopv18-timers ((ev EventLoopV18)) -> (list TimerTaskV18)
     (match ev ((EvLoop18 _ _ _ _ _ _ _ ta _ _ _ _ _ _ _ _ _ _)
                (if (fx= (len ta) 0) nil (collect-timers-ord ta (map-keys ta) nil)))))
   ;; Pending rAF callback sources in FIFO order.
-  (def eventloopv18-rafs ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ q _ _ _ _ _ _ _ _) (sq-to-list q))))
+  (def- eventloopv18-rafs ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ q _ _ _ _ _ _ _ _) (sq-to-list q))))
   ;; Registered MutationObservers in registration order.
   (def eventloopv18-observers ((ev EventLoopV18)) -> (list d18/MutObsV18) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ v _ _ _ _ _ _ _) v)))
   ;; Origin-isolated storage handle bound to this event loop.
   (def eventloopv18-storage ((ev EventLoopV18)) -> d18/StorageIsoV18 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _ _ _) v)))
   ;; Retained event loop log lines.
-  (def eventloopv18-logs ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _ _) v)))
+  (def- eventloopv18-logs ((ev EventLoopV18)) -> (list str) (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _ _) v)))
   ;; Bound navigation sequence fence.
-  (def eventloopv18-nav-seq ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _) v)))
+  (def- eventloopv18-nav-seq ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _ _) v)))
   ;; Bound realm incarnation fence.
-  (def eventloopv18-realm-inc ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _) v)))
+  (def- eventloopv18-realm-inc ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _ _) v)))
   ;; Bound realm generation fence.
-  (def eventloopv18-realm-gen ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _) v)))
+  (def- eventloopv18-realm-gen ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v _) v)))
   ;; Total queued task bytes across microtasks, timers, rAFs, and observer records.
   (def eventloopv18-queued-bytes ((ev EventLoopV18)) -> i64 (match ev ((EvLoop18 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ v) v)))
 
@@ -387,7 +366,7 @@
         (notify-obs-go (cdr obs) rec anc rec-bytes (if admit (fx+ qb rec-bytes) qb)
           (cons (if admit (d18/v18-mut-push-record o rec) o) acc)))))
 
-  (def v18-sched-notify-mutation-in ((ev EventLoopV18) (kind str) (target str) (ancestors (list str))
+  (def- v18-sched-notify-mutation-in ((ev EventLoopV18) (kind str) (target str) (ancestors (list str))
                                      (attr str) (old-val str)) -> EventLoopV18
     (let ((rbytes (fx+ (fx+ (len kind) (len target)) (fx+ (len attr) (len old-val)))))
       (if (or (eventloopv18-terminated ev) (fx> rbytes (V18-MAX-TASK-BYTES)))
@@ -617,7 +596,7 @@
         ((res/Ok pr) (v18-sched-drain (car pr) (cdr pr) cl run-raf?)))))
 
   ;; Navigation/incarnation/generation-fenced eval+drain (fails closed and clears queues on any mismatch).
-  (def v18-sched-eval-fenced ((ev EventLoopV18) (src str) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool)
+  (def- v18-sched-eval-fenced ((ev EventLoopV18) (src str) (realm vm/JsRealm) (lims lim/BrowserLimits) (run-raf? bool)
                               (exp-nav i64) (exp-inc i64) (exp-gen i64))
       -> (res/Result (pair EventLoopV18 vm/JsRealm) (pair EventLoopV18 str))
     (if (or (not (fx= (eventloopv18-nav-seq ev) exp-nav))

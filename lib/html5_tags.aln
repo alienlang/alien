@@ -1,12 +1,7 @@
 ;;; HTML element name table: interned tag ids, ASCII case-insensitive slice lookup, names, parser categories and the
 ;;; SVG/MathML case adjustments the HTML serializer applies to foreign elements and attributes.
 (module html5_tags
-  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name
-          html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case
-          html-tag-fast-cat html-tag-close-len html-tag-close-word
-          html-fast-cat-table html-close-len-table html-close-words-table html-close-u64-table
-          html-close-u64-slash html-close-mask-tid html-close-mask-tid7 html-tag-fast-ht
-          html-fp-start-plan html-fp-end-plan)
+  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case html-fast-cat-table html-close-len-table html-close-words-table html-close-u64-table html-close-u64-slash html-close-mask-tid html-close-mask-tid7 html-tag-fast-ht html-fp-start-plan html-fp-end-plan)
 
   ;; Lists every element name the tree builder, serializer, sanitizer or selector engine names directly; ids are the
   ;; 1-based positions in this list and 0 means an unknown (interned) name.
@@ -109,101 +104,94 @@
   (def html-tag-props ((id int)) -> i64
     (html-tag-props-i64 (if (fixnump id) id 0)))
 
-  ;; Expands to a case over ids returning each known name.
-  (defmacro make-name-case (id)
-    (let ((go (lambda (self xs i acc)
-                (if (null xs) (reverse acc)
-                  (self self (cdr xs) (+ i 1) (cons (list (list i) (symbol-to-string (car xs))) acc))))))
-      (append (list 'case id) (append (go go (tag-list) 1 nil) (list (list 'else ""))))))
+  ;; Compiles all known tag names into ONE compact static byte blob:
+  ;;   [0..288)    : 144 u16 LE offsets mapping tag id (0..143) -> record offset
+  ;;   [288..1312) : 512-slot open-addressed u16 LE hash table (load 28%, 1-probe O(1) lookup)
+  ;;   [1312..)    : packed records `[len:1B, id:1B, name:len B]`.
+  (defmacro make-tag-pack ()
+    (let* ((u16b (lambda (v) (bytes-concat (list (bytes-byte (mod v 256)) (bytes-byte (/ v 256))))))
+           (add-id (lambda (self xs i acc)
+                     (if (null xs) (reverse acc)
+                       (self self (cdr xs) (+ i 1) (cons (cons (symbol-to-string (car xs)) i) acc)))))
+           (items (add-id add-id (tag-list) 1 nil))
+           (ntags (length items))
+           (hdr-sz (+ (* (+ ntags 1) 2) 1024))
+           (thash (lambda (nm)
+                    (let* ((ln (len nm)) (c0 (byte nm 0)) (c1 (if (> ln 1) (byte nm 1) 0)) (cl (byte nm (- ln 1))))
+                      (mod (+ (* c0 17) (* c1 31) (* cl 7) (* ln 13)) 512))))
+           (ht-get (lambda (self xs k) (cond ((null xs) 0) ((= (car (car xs)) k) (cdr (car xs))) (t (self self (cdr xs) k)))))
+           (ht-ins (lambda (self ht h off)
+                     (if (= (ht-get ht-get ht h) 0) (cons (cons h off) ht) (self self ht (mod (+ h 1) 512) off))))
+           (build (lambda (self xs off recs idmap ht)
+                    (if (null xs) (cons (reverse recs) (cons idmap ht))
+                      (let* ((nm (car (car xs))) (id (cdr (car xs))) (ln (len nm))
+                             (r (bytes-concat (list (bytes-byte ln) (bytes-byte id) nm))))
+                        (self self (cdr xs) (+ off (+ 2 ln)) (cons r recs) (cons (cons id off) idmap)
+                              (ht-ins ht-ins ht (thash nm) off))))))
+           (res (build build items hdr-sz nil nil nil))
+           (recs (car res)) (idmap (car (cdr res))) (ht (cdr (cdr res)))
+           (emit-tbl (lambda (self tbl i hi acc)
+                       (if (> i hi) (reverse acc)
+                         (self self tbl (+ i 1) hi (cons (u16b (ht-get ht-get tbl i)) acc))))))
+      (bytes-concat (append (emit-tbl emit-tbl idmap 0 ntags nil) (append (emit-tbl emit-tbl ht 0 511 nil) recs)))))
+
+  ;; Static compact tag table (id->offset index + 512-slot hash table + packed records).
+  (def- tag-pack-table () -> str
+    (make-tag-pack))
 
   ;; Returns the name of a known tag id, or "" for 0 and interned ids.
   (def html-tag-name ((id int)) -> str
-    (let ((i (if (fixnump id) id 0))) (make-name-case i)))
+    (let ((i (if (fixnump id) id 0)))
+      (if (or (fx<= i 0) (fx>= i (tag-count))) ""
+        (let* ((tb (tag-pack-table)) (o (bytes-u16-at tb (fxshl i 1))))
+          (sub tb (fx+ o 2) (fx+ (fx+ o 2) (byte tb o)))))))
 
   ;; Lowercases one ASCII byte.
   (def- lc ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
 
-  ;; Compares s[a+k..a+e) with lowercase w[k..e) ignoring ASCII case.
-  (def- ci-eq? ((s str) (a i64) (w str) (k i64) (e i64)) -> bool
+  ;; Compares s[a+k..a+e) with lowercase tb[t0+k..t0+e) ignoring ASCII case.
+  (def- ci-eq-tb? ((s str) (a i64) (tb str) (t0 i64) (k i64) (e i64)) -> bool
     (or (fx>= k e)
-        (and (fx= (lc (byte s (fx+ a k))) (byte w k)) (ci-eq? s a w (fx+ k 1) e))))
+        (and (fx= (lc (byte s (fx+ a k))) (byte tb (fx+ t0 k))) (ci-eq-tb? s a tb t0 (fx+ k 1) e))))
 
-  ;; Expands to a dense length-dispatched jump table using single-word case-folded comparisons:
-  ;; len 1-4 match in one word load+OR, len 5-7 match first 4 bytes + 1-3 inline tail bytes, len 8-14 match first 4 + ci-eq?.
-  (defmacro make-lookup (s a b)
-    (let* ((u16 (lambda (nm o) (+ (byte nm o) (* (byte nm (+ o 1)) 256))))
-           (u24 (lambda (nm o) (+ (u16 nm o) (* (byte nm (+ o 2)) 65536))))
-           (u32 (lambda (nm o) (+ (u24 nm o) (* (byte nm (+ o 3)) 16777216))))
-           (ins (lambda (self grp k item)
-                  (cond ((null grp) (list (list k (list item))))
-                        ((= (car (car grp)) k) (cons (list k (cons item (car (cdr (car grp))))) (cdr grp)))
-                        (t (cons (car grp) (self self (cdr grp) k item))))))
-           (by-len (lambda (self xs i acc)
-                     (if (null xs) acc
-                       (let ((nm (symbol-to-string (car xs))))
-                         (self self (cdr xs) (+ i 1) (ins ins acc (len nm) (cons nm i)))))))
-           (tail-chk (lambda (nm ln)
-                       (cond
-                         ((<= ln 4) t)
-                         ((= ln 5) (list 'fx= (list 'fxor (list 'byte s (list 'fx+ a 4)) 32) (byte nm 4)))
-                         ((= ln 6) (list 'fx= (list 'fxor (list 'bytes-u16-at s (list 'fx+ a 4)) 8224) (u16 nm 4)))
-                         ((= ln 7) (list 'fx= (list 'fxor (list 'fxor (list 'bytes-u16-at s (list 'fx+ a 4))
-                                                                (list 'fxshl (list 'byte s (list 'fx+ a 6)) 16)) 2105376)
-                                         (u24 nm 4)))
-                         (t (list 'ci-eq? s a nm 4 ln)))))
-           (chain (lambda (self cands ln)
-                    (if (null cands) 0
-                      (let ((c (tail-chk (car (car cands)) ln)))
-                        (if (eq c t) (cdr (car cands)) (list 'if c (cdr (car cands)) (self self (cdr cands) ln)))))))
-           (u32-arms (lambda (self cands acc)
-                       (if (null cands) acc
-                         (self self (cdr cands) (ins ins acc (u32 (car (car cands)) 0) (car cands))))))
-           (u32-case (lambda (self grp ln acc)
-                       (if (null grp) (append (list 'case (list 'fxor (list 'bytes-u32-at s a) 538976288))
-                                              (append (reverse acc) (list (list 'else 0))))
-                         (self self (cdr grp) ln
-                               (cons (list (list (car (car grp))) (chain chain (car (cdr (car grp))) ln)) acc)))))
-           (len1-arms (lambda (self xs acc)
-                        (if (null xs) (append (list 'case (list 'fxor (list 'byte s a) 32))
-                                              (append (reverse acc) (list (list 'else 0))))
-                          (self self (cdr xs) (cons (list (list (byte (car (car xs)) 0)) (cdr (car xs))) acc)))))
-           (len2-h (lambda (self xs acc)
-                     (if (null xs) (append (list 'case (list 'fxshr 'w--2 8)) (append (reverse acc) (list (list 'else 0))))
-                       (let ((nm (car (car xs))) (id (cdr (car xs))))
-                         (if (not (= (byte nm 0) 104)) (self self (cdr xs) acc)
-                           (let ((c1 (byte nm 1)))
-                             (self self (cdr xs)
-                                   (cons (list (if (and (>= c1 97) (<= c1 122)) (list c1 (- c1 32)) (list c1)) id) acc))))))))
-           (len2-o (lambda (self xs acc)
-                     (if (null xs) (append (list 'case (list 'fxor 'w--2 8224)) (append (reverse acc) (list (list 'else 0))))
-                       (let ((nm (car (car xs))) (id (cdr (car xs))))
-                         (if (= (byte nm 0) 104) (self self (cdr xs) acc)
-                           (self self (cdr xs) (cons (list (list (u16 nm 0)) id) acc)))))))
-           (len3-arms (lambda (self xs acc)
-                        (if (null xs) (append (list 'case (list 'fxor (list 'fxor (list 'bytes-u16-at s a)
-                                                                            (list 'fxshl (list 'byte s (list 'fx+ a 2)) 16))
-                                                                2105376))
-                                              (append (reverse acc) (list (list 'else 0))))
-                          (self self (cdr xs) (cons (list (list (u24 (car (car xs)) 0)) (cdr (car xs))) acc)))))
-           (len-body (lambda (ln xs)
-                       (cond
-                         ((= ln 1) (len1-arms len1-arms xs nil))
-                         ((= ln 2) (list 'let (list (list 'w--2 (list 'bytes-u16-at s a)))
-                                         (list 'if (list 'fx= (list 'fxand 'w--2 223) 72)
-                                               (len2-h len2-h xs nil) (len2-o len2-o xs nil))))
-                         ((= ln 3) (len3-arms len3-arms xs nil))
-                         (t (u32-case u32-case (u32-arms u32-arms xs nil) ln nil)))))
-           (all-arms (lambda (self grp acc)
-                       (if (null grp) (append (list 'case (list 'fx- b a)) (append (reverse acc) (list (list 'else 0))))
-                         (let ((ln (car (car grp))) (xs (car (cdr (car grp)))))
-                           (self self (cdr grp) (cons (list (list ln) (len-body ln xs)) acc)))))))
-      (all-arms all-arms (by-len by-len (tag-list) 1 nil) nil)))
+  ;; Fast word-wide ASCII CI compare of `s[a..a+ln)` against lowercase tag `tb[t0..t0+ln)` (100% exact for all 256 bytes, incl. `h1..h6` & `annotation-xml`).
+  (def- tag-eq? ((s str) (a i64) (tb str) (t0 i64) (ln i64)) -> bool
+    (cond
+      ((fx= ln 1) (fx= (fxor (byte s a) 32) (byte tb t0)))
+      ((fx= ln 2)
+       (if (fx= (byte tb t0) 104)
+         (and (fx= (fxor (byte s a) 32) 104) (fx= (lc (byte s (fx+ a 1))) (byte tb (fx+ t0 1))))
+         (fx= (fxor (bytes-u16-at s a) 8224) (bytes-u16-at tb t0))))
+      ((fx= ln 3)
+       (and (fx= (fxor (bytes-u16-at s a) 8224) (bytes-u16-at tb t0))
+            (fx= (fxor (byte s (fx+ a 2)) 32) (byte tb (fx+ t0 2)))))
+      ((not (fx= (fxor (bytes-u32-at s a) 538976288) (bytes-u32-at tb t0))) nil)
+      ((fx= ln 4) t)
+      ((fx= ln 5) (fx= (fxor (byte s (fx+ a 4)) 32) (byte tb (fx+ t0 4))))
+      ((fx= ln 6) (fx= (fxor (bytes-u16-at s (fx+ a 4)) 8224) (bytes-u16-at tb (fx+ t0 4))))
+      ((fx= ln 7)
+       (and (fx= (fxor (bytes-u16-at s (fx+ a 4)) 8224) (bytes-u16-at tb (fx+ t0 4)))
+            (fx= (fxor (byte s (fx+ a 6)) 32) (byte tb (fx+ t0 6)))))
+      (t (ci-eq-tb? s a tb t0 4 ln))))
+
+  ;; Linear-probe lookup in 512-slot tag hash table starting at `h`.
+  (def- tag-ht-probe ((tb str) (ht-base i64) (h i64) (s str) (a i64) (ln i64)) -> i64
+    (let ((o (bytes-u16-at tb (fx+ ht-base (fxshl h 1)))))
+      (cond
+        ((fx= o 0) 0)
+        ((and (fx= (byte tb o) ln) (tag-eq? s a tb (fx+ o 2) ln)) (byte tb (fx+ o 1)))
+        (t (tag-ht-probe tb ht-base (fxand (fx+ h 1) 511) s a ln)))))
 
   ;; Fast i64-typed lookup of the element name s[a..b) ASCII case-insensitively, or 0 when not in the table.
   (def html-tag-id-i64 ((s str) (i i64) (j i64)) -> i64
-    (if (or (fx< i 0) (fx< j 0) (fx> j (len s)) (fx< (fx- j i) 1) (fx> (fx- j i) 14)) 0
-      (make-lookup s i j)))
+    (let ((ln (fx- j i)))
+      (if (or (fx< i 0) (fx< j 0) (fx> j (len s)) (fx< ln 1) (fx> ln 14)) 0
+        (let* ((c0 (fxor (byte s i) 32))
+               (c1 (if (fx> ln 1) (fxor (byte s (fx+ i 1)) 32) 0))
+               (cl (fxor (byte s (fx- j 1)) 32))
+               (h (fxand (fx+ (fx* c0 17) (fx+ (fx* c1 31) (fx+ (fx* cl 7) (fx* ln 13)))) 511)))
+          (tag-ht-probe (tag-pack-table) (fxshl (tag-count) 1) h s i ln)))))
 
   ;; Returns the id of the element name s[a..b) compared ASCII case-insensitively, or 0 when it is not in the table.
   (def html-tag-id ((s str) (a int) (b int)) -> i64
@@ -255,7 +243,7 @@
     (make-fast-cats))
 
   ;; Returns the fast-path category code of known tag id i (0 for unknown or bailout tags).
-  (def html-tag-fast-cat ((i i64)) -> i64
+  (def- html-tag-fast-cat ((i i64)) -> i64
     (if (and (fx> i 0) (fx< i (len (html-fast-cat-table)))) (byte (html-fast-cat-table) i) 0))
 
   ;; Builds the static 1-byte-per-tag name-length table at expansion time.
@@ -270,7 +258,7 @@
     (make-close-lens))
 
   ;; Returns the byte length of known tag id i, or 0 for unknown ids.
-  (def html-tag-close-len ((i i64)) -> i64
+  (def- html-tag-close-len ((i i64)) -> i64
     (if (and (fx> i 0) (fx< i (len (html-close-len-table)))) (byte (html-close-len-table) i) 0))
 
   ;; Builds the static 7-byte-per-tag closing-match table: "<name>>" padded with NUL for len<=6, or first 7 bytes of name for len==7.
@@ -411,7 +399,7 @@
   (def html-tag-fast-ht () -> str (make-tag-fast-ht))
 
   ;; Returns the packed 56-bit closing-tag match word for known tag id i (0 for len > 7 or unknown).
-  (def html-tag-close-word ((i i64)) -> i64
+  (def- html-tag-close-word ((i i64)) -> i64
     (let ((off (fx* i 7)))
       (if (and (fx> i 0) (fx<= (fx+ off 7) (len (html-close-words-table)))) (bytes-u56-at (html-close-words-table) off) 0)))
 

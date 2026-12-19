@@ -4,10 +4,7 @@
 ;;; without ever exposing plaintext secrets to untrusted page JS.
 
 (module browser.webauthn_v18_autofill
-  (export v18-blind-autofill
-          v18-autofill-store-empty
-          v18-autofill-wipe-on-nav
-          v18-autofill-copy-allowed?)
+  (export v18-autofill-store-empty v18-autofill-wipe-on-nav v18-autofill-copy-allowed?)
 
   (import result :as res)
   (import os_vault_abi :as abi)
@@ -24,7 +21,7 @@
   (def v18-autofill-copy-allowed? ((val str) (is-pwd bool)) -> bool
     (bv17/vlt-v17-store-copy-allowed-p val is-pwd))
 
-  (def v18-blind-autofill ((b vb/VaultBroker) (pwd-st bv17/VaultV17PwdStore)
+  (def- v18-blind-autofill ((b vb/VaultBroker) (pwd-st bv17/VaultV17PwdStore)
                            (lease-id i64) (caller-dom i64)
                            (bctx vbr/VaultBrowserCtx) (live-bctx vbr/VaultBrowserCtx)
                            (req bv17/VaultV17AutofillReq) (live-req bv17/VaultV17AutofillReq)

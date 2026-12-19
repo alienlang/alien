@@ -2,18 +2,7 @@
 ;;; AML ComputedStyle & css_selector helpers). 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.css_parse
-  (export CssDecl make-cssdecl cssdecl-p cssdecl-prop cssdecl-val cssdecl-important
-          CssRule make-cssrule cssrule-p cssrule-selector cssrule-specificity cssrule-decls cssrule-order
-          CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index
-          CompiledRule make-compiledrule compiledrule-rule compiledrule-sel
-          css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-specificity-of
-          css-color-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var
-          css-rule-bucket-key css-index-rules css-cascade-decls-for-html-node css-cascade-decls-for-elem
-          css-compile-sheet-selectors css-wrap-sheet-rules
-          css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node
-          css-match-html-node css-apply-rules-decls
-          css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8
-          css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls)
+  (export CssDecl make-cssdecl cssdecl-p cssdecl-prop cssdecl-val cssdecl-important CssRule make-cssrule cssrule-p cssrule-selector cssrule-specificity cssrule-decls cssrule-order CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index CompiledRule compiledrule-rule css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-specificity-of css-color-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var css-rule-bucket-key css-index-rules css-cascade-decls-for-elem css-compile-sheet-selectors css-wrap-sheet-rules css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node css-match-html-node css-apply-rules-decls css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -22,7 +11,7 @@
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
   (import browser.aml_style :as st)
-  (import browser.css_core :as cc)
+  (import browser.css_core :as cc) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (type CssDecl cc/CssDecl)
   (type CssRule cc/CssRule)
@@ -191,16 +180,16 @@
         ((fx= id 13) (let ((c (css-color-rgba v))) (if (fx< c 0) cs (st/style-with-bg cs c))))
         ((fx= id 14) (let ((c (css-color-rgba v))) (if (fx< c 0) cs (st/style-with-fg cs c))))
         ((fx= id 15)
-         (toggle-twf-bit cs 4 (or (equal (bytes-ascii-downcase v) "bold") (fx>= (fx/ (css-milli v) 1000) 600))))
+         (toggle-twf-bit cs 4 (or (se? (bytes-ascii-downcase v) "bold") (fx>= (fx/ (css-milli v) 1000) 600))))
         ((fx= id 16)
-         (let ((lv (bytes-ascii-downcase v))) (toggle-twf-bit cs 8 (or (equal lv "wrap") (equal lv "wrap-reverse")))))
+         (let ((lv (bytes-ascii-downcase v))) (toggle-twf-bit cs 8 (or (se? lv "wrap") (se? lv "wrap-reverse")))))
         ((fx= id 17)
          (let ((lv (bytes-ascii-downcase v)))
            (cond
-             ((or (equal lv "scroll") (equal lv "auto") (equal lv "hidden")) (toggle-twf-bit cs 16 t))
-             ((equal lv "visible") (toggle-twf-bit cs 16 nil))
+             ((or (se? lv "scroll") (se? lv "auto") (se? lv "hidden")) (toggle-twf-bit cs 16 t))
+             ((se? lv "visible") (toggle-twf-bit cs 16 nil))
              (t cs))))
-        ((fx= id 18) (toggle-twf-bit cs 32 (equal (bytes-ascii-downcase v) "sticky")))
+        ((fx= id 18) (toggle-twf-bit cs 32 (se? (bytes-ascii-downcase v) "sticky")))
         ((fx= id 19) (let ((q (parse-css-len-q4 v))) (if (fx>= q 0) (style-with-margin-t cs q) cs)))
         ((fx= id 20) (let ((q (parse-css-len-q4 v))) (if (fx>= q 0) (style-with-margin-l cs q) cs)))
         ((and (fx>= (len p) 11) (fx= (byte p 0) 112) (fx>= (side-idx p "padding-") 0))
@@ -219,8 +208,8 @@
         (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
           (apply-decls-body (cdr ds) vars cs disp-none)
           (let ((v (resolve-css-var (cssdecl-val d) vars 0)))
-            (if (equal p "display")
-              (apply-decls-body (cdr ds) vars cs (equal (bytes-ascii-downcase v) "none"))
+            (if (se? p "display")
+              (apply-decls-body (cdr ds) vars cs (se? (bytes-ascii-downcase v) "none"))
               (apply-decls-body (cdr ds) vars (apply-one-decl cs p v) disp-none)))))))
 
   ;; Apply resolved CSS declarations onto ComputedStyle + display-none flag (computes custom properties once in O(k)).
@@ -297,7 +286,7 @@
   ;; --- Forgiving real-world CSS value helpers (colors, lengths, box shorthands, grid templates, cascade) ---
 
 
-  (def css-cascade-decls-for-html-node ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
+  (def- css-cascade-decls-for-html-node ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                                         (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
     (if (null crs)
       (if (null inline-decls)

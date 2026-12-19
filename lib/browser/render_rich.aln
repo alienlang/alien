@@ -8,19 +8,7 @@
 ;;;   3. Inline runs, tables, and z-layers clamp geometry/counts deterministically in Q4/px integers.
 
 (module browser.render_rich
-  (export svg-render-to-bitmap
-          Canvas2DCmd C2Clear C2FillRect C2StrokeRect C2FillCircle C2Line C2LinearGrad C2BoxShadow C2Text
-          canvas2d-render-to-bitmap
-          InlineSpan make-inlinespan inlinespan-p
-          inlinespan-text inlinespan-rgba inlinespan-bg-rgba inlinespan-size-q4
-          inlinespan-underline inlinespan-link-idx
-          layout-inline-runs
-          TableSpec make-tablespec tablespec-p
-          tablespec-headers tablespec-rows tablespec-header-bg tablespec-row-bg
-          tablespec-alt-bg tablespec-border-rgba tablespec-fg-rgba
-          layout-table-cmds
-          ZLayer make-zlayer zlayer-p zlayer-z-index zlayer-cmds
-          compose-z-layers)
+  (export svg-render-to-bitmap Canvas2DCmd C2Clear C2FillRect C2StrokeRect C2FillCircle C2Line C2LinearGrad C2BoxShadow C2Text canvas2d-render-to-bitmap InlineSpan make-inlinespan layout-inline-runs TableSpec make-tablespec layout-table-cmds ZLayer make-zlayer compose-z-layers)
 
   (import result :as res)
   (import raster :as r)

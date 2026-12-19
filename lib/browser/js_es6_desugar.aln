@@ -9,7 +9,7 @@
           v18-es6-desugar)
 
   (import result :as res)
-  (import common_util :as _cu)
+  (import common_util :as _cu) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def V18-ES6-MAX-IN () -> i64 65536)
   (def V18-ES6-MAX-OUT () -> i64 131072)
@@ -117,9 +117,9 @@
                     (pd (prev-non-ws s (fx- st 1)))
                     (kw (sub s st (fx+ p 1))))
                (and (not (and (fx>= pd 0) (fx= (byte s pd) 46)))
-                    (or (equal kw "return") (equal kw "case") (equal kw "throw") (equal kw "in")
-                        (equal kw "of") (equal kw "typeof") (equal kw "void") (equal kw "delete")
-                        (equal kw "new") (equal kw "else")))))
+                    (or (se? kw "return") (se? kw "case") (se? kw "throw") (se? kw "in")
+                        (se? kw "of") (se? kw "typeof") (se? kw "void") (se? kw "delete")
+                        (se? kw "new") (se? kw "else")))))
             (t nil))))))
 
   ;; Skip nested backtick template literal starting at byte `i` (one past opening backtick), honoring escapes and `${...}`.
@@ -343,7 +343,7 @@
                    (id (sub s i ie))
                    (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (byte s p) 46)))))
               (cond
-                ((and (not prev-dot) (equal id "function"))
+                ((and (not prev-dot) (se? id "function"))
                  ;; Skip nested ordinary `function [name](...) { ... }` which binds its own `this`/`arguments` (fail-closed on malformed).
                  (let* ((p0 (skip-ws s ie n))
                         (p1 (if (and (fx< p0 n) (ident-start? (byte s p0))) (skip-ws s (ident-end s p0 n) n) p0))
@@ -351,12 +351,12 @@
                         (p2 (if (fx>= p2-raw 0) (skip-ws s p2-raw n) -1))
                         (rb (if (and (fx>= p2 0) (fx< p2 n) (fx= (byte s p2) 123)) (find-block-close s (fx+ p2 1) n 1) -1)))
                    (if (fx< rb 0) t (body-uses-lexical-this-d? s (fx+ rb 1) n dep))))
-                ((and (not prev-dot) (or (equal id "this") (equal id "arguments") (equal id "super"))) t)
-                ((and (not prev-dot) (equal id "new"))
+                ((and (not prev-dot) (or (se? id "this") (se? id "arguments") (se? id "super"))) t)
+                ((and (not prev-dot) (se? id "new"))
                  (let ((p0 (skip-ws s ie n)))
                    (if (and (fx< p0 n) (fx= (byte s p0) 46))
                      (let* ((p1 (skip-ws s (fx+ p0 1) n)) (p2 (ident-end s p1 n)))
-                       (if (equal (sub s p1 p2) "target") t (body-uses-lexical-this-d? s p2 n dep)))
+                       (if (se? (sub s p1 p2) "target") t (body-uses-lexical-this-d? s p2 n dep)))
                      (body-uses-lexical-this-d? s ie n dep))))
                 (t (body-uses-lexical-this-d? s ie n dep)))))
            (t (body-uses-lexical-this-d? s (fx+ i 1) n dep)))))))
@@ -402,7 +402,7 @@
             (let* ((ie (ident-end s i n))
                    (id (sub s i ie))
                    (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (byte s p) 46)))))
-              (if (and (not prev-dot) (equal id "function")) t (body-has-closure-d? s ie n dep))))
+              (if (and (not prev-dot) (se? id "function")) t (body-has-closure-d? s ie n dep))))
            (t (body-has-closure-d? s (fx+ i 1) n dep)))))))
 
   (def- body-has-closure? ((s str) (i i64) (n i64)) -> bool
@@ -420,8 +420,8 @@
   (def- fresh-for-temps ((v18s (map str bool)) (dep i64) (idx i64) (salt i64)) -> (? (pair str str))
     (if (fx>= salt 64)
       nil
-      (let* ((base (if (fx= dep 0) (str idx) (cat (str dep) "_" (str idx))))
-             (sfx (if (fx= salt 0) base (cat base "_u" (str salt))))
+      (let* ((base (if (fx= dep 0) (str idx) (cat (cat (str dep) "_") (str idx))))
+             (sfx (if (fx= salt 0) base (cat (cat base "_u") (str salt))))
              (av (cat "__v18a" sfx))
              (iv (cat "__v18i" sfx)))
         (if (and (not (has v18s av)) (not (has v18s iv)))
@@ -439,7 +439,7 @@
              (match (desugar-pass v18s (sub s (fx+ b0 1) rb) (fx+ dep 2) cap)
                ((res/Err _) (cons -1 ""))
                ((res/Ok body-js)
-                (cons (fx+ rb 1) (cat "function(" params ") {" body-js "}")))))))
+                (cons (fx+ rb 1) (cat (cat (cat (cat "function(" params) ") {") body-js) "}")))))))
         (t
          (let ((eend (find-arrow-expr-end s b0 n 0 0 0 0 nil)))
            (if (body-uses-lexical-this? s b0 eend)
@@ -447,7 +447,7 @@
              (match (desugar-pass v18s (sub s b0 eend) (fx+ dep 2) cap)
                ((res/Err _) (cons -1 ""))
                ((res/Ok body-js)
-                (cons eend (cat "function(" params "){return " body-js ";}"))))))))))
+                (cons eend (cat (cat (cat (cat "function(" params) "){return ") body-js) ";}"))))))))))
 
   ;; Match closing `}` of a block starting at `i` (one past `{`), honoring strings, regexes, templates, and comments.
   (def- find-block-close ((s str) (i i64) (n i64) (dep i64)) -> i64
@@ -569,7 +569,7 @@
           (let* ((k0 (skip-ws s (fx+ p0 1) n))
                  (k1 (ident-end s k0 n))
                  (kw (sub s k0 k1)))
-            (if (not (or (equal kw "const") (equal kw "let") (equal kw "var")))
+            (if (not (or (se? kw "const") (se? kw "let") (se? kw "var")))
               (cons -1 "")
               (let* ((v0 (skip-ws s k1 n))
                      (v1 (ident-end s v0 n))
@@ -588,7 +588,7 @@
                     (cond
                       ((fx< rb 0) (cons -1 ""))
                       ;; Refuse lexical `const`/`let` for-of BEFORE recursing into `desugar-pass` (blocks O(2^D) blowup).
-                      ((and (or (equal kw "const") (equal kw "let")) has-clos) (cons -1 ""))
+                      ((and (or (se? kw "const") (se? kw "let")) has-clos) (cons -1 ""))
                       ;; O(1) top-level separator/unbalanced-closer check replacing O(N) `find-arrow-expr-end` scan.
                       ((not (fx= (u8-vec-ref (forindex-psep fi) p0) 0)) (cons -1 ""))
                       (t
@@ -598,7 +598,7 @@
                           (match (desugar-pass v18s (sub s (fx+ lb 1) rb) (fx+ dep 3) cap)
                             ((res/Err e) (cons -2 e))
                             ((res/Ok body-js)
-                             (if (and (or (equal kw "const") (equal kw "let"))
+                             (if (and (or (se? kw "const") (se? kw "let"))
                                       (body-has-closure? body-js 0 (len body-js)))
                                (cons -1 "")
                                (let ((tmps (fresh-for-temps v18s dep idx 0)))
@@ -607,7 +607,7 @@
                                    (let ((av (car tmps))
                                          (iv (cdr tmps)))
                                      (cons (fx+ rb 1)
-                                           (cat "{var " av "=(" arr-expr ");for(var " iv "=0;" iv "<" av ".length;" iv "=" iv "+1){var " vn "=" av "[" iv "];" body-js "}}")))))))))))))))))))))
+                                           (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{var " av) "=(") arr-expr) ");for(var ") iv) "=0;") iv) "<") av) ".length;") iv) "=") iv) "+1){var ") vn) "=") av) "[") iv) "];") body-js) "}}")))))))))))))))))))))
 
   (def- scan-go ((v18s (map str bool)) (fi (? ForIndex)) (s str) (i i64) (n i64) (dep i64) (cap i64) (for-id i64) (sb !strbuf)) -> (res/Result str str)
     (cond
@@ -645,7 +645,7 @@
                        (out (at r 1))
                        (wrap? (at r 2)))
                   (scan-go v18s fi s nxt-i n dep cap for-id
-                    (strbuf-push-str! sb (if wrap? (cat "(" out ")") out)))))))
+                    (strbuf-push-str! sb (if wrap? (cat (cat "(" out) ")") out)))))))
            ;; Parenthesized arrow `(a, b) => ...`
            ((fx= b 40)
             (let* ((rp (match-arrow-params s (fx+ i 1) n))
@@ -668,7 +668,7 @@
               (let* ((ie (ident-end s i n))
                      (ar (skip-hws s ie n))
                      (id (sub s i ie)))
-                (if (and (at-arrow? s ar n) (not (equal id "return")) (not (equal id "case")))
+                (if (and (at-arrow? s ar n) (not (se? id "return")) (not (se? id "case")))
                   (let ((r (emit-arrow v18s s id (fx+ ar 2) n dep cap)))
                     (if (fx< (car r) 0) (res/Err "invalid single-arg arrow body")
                       (scan-go v18s fi s (car r) n dep cap for-id (strbuf-push-str! sb (cdr r)))))
