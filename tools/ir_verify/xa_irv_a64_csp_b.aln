@@ -511,6 +511,7 @@
                ((and (not air-p) (xav-a64-csp-sp-push-p ins)) 0)
                ((xav-a64-csp-far-x16-save-p v j) 0)
                ((xav-a64-csp-arena-uw-push-p v j) 0)
+               ((xav-a64-csp-otel-uw-push-p v j) 0)
                (t gm0)))
          (fm (if frame-p 0 (xav-a64-csp-fp-reads ins)))
          (g (xav-a64-csp-first-clob st gm 0 31 0))

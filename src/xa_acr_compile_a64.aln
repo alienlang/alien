@@ -801,9 +801,14 @@
                   (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
                   (u-refs1 (xa-acr-drop-stash-refs (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0) nil))
                   (asm-refs (xa-acr-rt-stock-asm-refs))
+                  (otel-p (xa-cmod-otel-p cmod0b))
+                  (rt-tgt (xa-air-rt-target-with-otel "aarch64" otel-p))
                   (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
-                  (extra-roots (xa-append-fast u-refs (xa-be-a64-extra-roots cmod0c bclo-flbls nil)))
-                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts "aarch64" nil extra-roots nil))
+                  (extra-roots0 (xa-append-fast u-refs (xa-be-a64-extra-roots cmod0c bclo-flbls nil)))
+                  (extra-roots (if otel-p
+                                 (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") extra-roots0)
+                                 extra-roots0))
+                  (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts rt-tgt nil extra-roots nil))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (cdr rt-pr))
                   (bclo-refs3 (xa-be-a64-merge-bclos bclo-refs2 (xa-air-rt-collect-bclo-refs rt-mod cmod0c)))
@@ -834,7 +839,7 @@
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
-                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir) t nil nil nil) jit-stubs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir-otel otel-p) t nil nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk
@@ -847,7 +852,7 @@
                             (xa-append-fast u-chunks (cons init-chunk top-chunks)))))))
                   ;; Convert ACR static .data and user .data to AArch64 data forms and link ELF64.
                   ;; Patch acr_max_frame unconditionally (fails closed if runtime .data is missing or malformed).
-                  (rt-data (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod0b)) nil))
+                  (rt-data (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil rt-tgt nil))
                   (data-split (xa-acr-uring-split-data data-norm))
                   (acr-data (cons (list 'align8)
                               (xa-be-a64-x86data-to-a64-loop

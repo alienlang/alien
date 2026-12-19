@@ -1563,7 +1563,7 @@
     ("h.arena.enter" always (add (call "rt_arena_enter")) (remove))
     ("h.arena.exit" one-value (add (call "rt_arena_exit")) (remove))
     ("h.arena.exit" multi-value (add (call "rt_arena_exit_mv")) (remove))
-    ("h.catch.enter" always (add (call "rt_err_catch_depth")) (remove))
+    ("h.catch.enter" always (add (call "rt_err_catch_depth") (call "rt_otel_catch_unwind")) (remove))
     ("call.rt" rt-in-nursery-1x1 (add) (remove (call "rt_w1d_in_nursery")))
     ("call.rt" rt-vec-writable-1x1 (add (call "rt_x64_wr_slow")) (remove (call "rt_w1d_vec_writable")))
     ("call.rt" rt-hash-seed-0x1 (add) (remove (call "rt_w1d_hash_seed")))
@@ -1611,7 +1611,7 @@
 
 ;; RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 (def xav-x64-lower-edge-data-syms () -> list
-  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_avx512vl_dq" "rt_hash_seed"))
+  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_avx512vl_dq" "rt_hash_seed" "rt_otel_bss"))
 
 ;; True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 (def- xav-x64-edge-ok-p (e) -> bool
