@@ -1400,6 +1400,8 @@
         ((105 113 127 128 129 164 165 166 174 250 252 259 273 274 275 387) 1)
         ((210 211) (let ((k (nth 6 ins))) (cond ((or (not (numberp k)) (< k 0) (> k 7)) 0) ((fx>= k 4) 2) ((fx>= k 2) 1) (t 0))))
         (else 0)))))
+;; True when x86-64 MIR instruction `ins` requires an AVX2 or AVX-512 feature guard.
+(def- xa-be-x64-leaf-avx2-ins-p (ins) (fx> (xa-be-x64-leaf-simd-tier ins) 0))
 ;; Fast scan: true when `xs` contains any VEX/AVX2 or EVEX/AVX-512 instruction.
 (def- xa-be-x64-leaf-has-avx2-p (xs)
   (cond ((null xs) nil) ((fx> (xa-be-x64-leaf-simd-tier (car xs)) 0) t) (t (xa-be-x64-leaf-has-avx2-p (cdr xs)))))
