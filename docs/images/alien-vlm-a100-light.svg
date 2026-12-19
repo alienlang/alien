@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 358 623" width="358" height="623">
+<rect width="358" height="623" rx="10" fill="#ffffff"/>
+<text x="12" y="26" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#1f2328">AlienVLM on A100-SXM4-80GB (BF16)</text>
+<text x="12" y="46" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" fill="#59636e">Serving measurements vs vLLM 0.35 &amp; PT 2.11</text>
+<line x1="12" y1="58" x2="346" y2="58" stroke="#eaeef2" stroke-width="1"/>
+<text x="12" y="84" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">W1 448x448 TTFT (ms, lower better)</text>
+<rect x="12" y="92" width="63" height="15" rx="3" fill="#1a7f37"/>
+<text x="82" y="104" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">AlienVLM 42.8</text>
+<rect x="12" y="115" width="139" height="15" rx="3" fill="#0969da"/>
+<text x="158" y="127" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">vLLM 94.2</text>
+<rect x="12" y="138" width="186" height="15" rx="3" fill="#8c959f"/>
+<text x="205" y="150" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT SDPA 125.8</text>
+<text x="12" y="179" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">W1 448x448 E2E (ms, lower better)</text>
+<rect x="12" y="187" width="41" height="15" rx="3" fill="#1a7f37"/>
+<text x="60" y="199" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">AlienVLM 653.9</text>
+<rect x="12" y="210" width="47" height="15" rx="3" fill="#0969da"/>
+<text x="66" y="222" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">vLLM 757.4</text>
+<rect x="12" y="233" width="186" height="15" rx="3" fill="#8c959f"/>
+<text x="205" y="245" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT SDPA 2976.0</text>
+<text x="12" y="274" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">W3 1024x1536 TTFT (ms, lower better)</text>
+<rect x="12" y="282" width="85" height="15" rx="3" fill="#1a7f37"/>
+<text x="104" y="294" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">AlienVLM 239.7</text>
+<rect x="12" y="305" width="106" height="15" rx="3" fill="#0969da"/>
+<text x="125" y="317" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">vLLM 297.0</text>
+<rect x="12" y="328" width="186" height="15" rx="3" fill="#8c959f"/>
+<text x="205" y="340" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT SDPA 521.4</text>
+<text x="12" y="369" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">W5 Qwen B=8 ViT (img/s, higher)</text>
+<rect x="12" y="377" width="186" height="15" rx="3" fill="#1a7f37"/>
+<text x="205" y="389" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">AlienVLM 124.1</text>
+<rect x="12" y="400" width="36" height="15" rx="3" fill="#8c959f"/>
+<text x="55" y="412" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT SDPA 23.9</text>
+<text x="12" y="441" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">W6 SigLIP B=1 (img/s, higher)</text>
+<rect x="12" y="449" width="186" height="15" rx="3" fill="#1a7f37"/>
+<text x="205" y="461" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">AlienVLM 159.5</text>
+<rect x="12" y="472" width="124" height="15" rx="3" fill="#0969da"/>
+<text x="143" y="484" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT comp 106.2</text>
+<rect x="12" y="495" width="63" height="15" rx="3" fill="#8c959f"/>
+<text x="82" y="507" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT SDPA 54.1</text>
+<text x="12" y="536" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">W6 SigLIP B=16 (img/s, higher)</text>
+<rect x="12" y="544" width="186" height="15" rx="3" fill="#1a7f37"/>
+<text x="205" y="556" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">AlienVLM 233.7</text>
+<rect x="12" y="567" width="182" height="15" rx="3" fill="#0969da"/>
+<text x="201" y="579" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT comp 229.2</text>
+<rect x="12" y="590" width="154" height="15" rx="3" fill="#8c959f"/>
+<text x="173" y="602" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">PT SDPA 192.9</text>
+</svg>
