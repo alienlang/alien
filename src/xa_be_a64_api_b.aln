@@ -2242,18 +2242,21 @@
 ;; after every dual-width `lv-avx2` arm is legalized into paired 2x128-bit NEON ops (xa-be-a64-neon-w256-fn, falling back
 ;; to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 (def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on)
-  (let* ((air-fn0 (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-fmls-combine (xa-air-l-r1w-fn (xa-be-a64-neon-w256-fn air-fn00)))))
+  (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+         (wr (xa-be-a64-neon-w256-fn-on air-fn00 on-p))
+         (air-fn0 (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-fmls-combine (xa-air-l-r1w-fn (xa-on-v wr on-p)))))
          (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp air-fn target fn-lbl-map nhr-m csp-on) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
-         (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target))))
-    (if (null fn1)
-      (list air-fn mir0 ra0)
-      (let* ((mir1 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp fn1 target fn-lbl-map nhr-m csp-on) fn1 ipra-m))
-             (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
-        (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
+         (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target)))
+         (res (if (null fn1)
+                (list air-fn mir0 ra0)
+                (let* ((mir1 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp fn1 target fn-lbl-map nhr-m csp-on) fn1 ipra-m))
+                       (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
+                  (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
+    (if on-p (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-on-e wr on-p)) res)))
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 (def- xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
@@ -2329,6 +2332,7 @@
          (ipra-lbl-m (if (null ipra) nil (vec-ref ipra 2)))
          (rm (xa-be-a64-ra-remat-nhr-ipra air-l-fn0b fast-ra-p check-p target fn-lbl-map
                (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m (xa-be-a64-csp-mode-ok-p cmod fast-ra-p fn-lbl-map)))
+         (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
@@ -2430,8 +2434,12 @@
                         (cat fname (cat ": " (xa-be-a64-join-errs (cdr chk))))))
           (xa-air-ok
             (xa-be-a64-ev-payload ev-p (car dfin) (cdr dfin)
-              (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
-                (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil))
+              (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p))))
+                (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                  (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)
+                  on-ev)
+                (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                  (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)))
               (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post
@@ -2479,7 +2487,7 @@
 (def xa-be-a64-cmod-chunk-init (mod base-id)
   (let* ((v (cdr (cdr (cdr mod))))
          (nv (put (put (put (put (put (put (put v 5 nil) 7 nil) 9 nil) 11 nil) 12 nil) 13 nil) 23 (xa-dws-dbg-worker (at v 23) base-id))))
-    (cons nil (cons nil (cons base-id nv)))))
+    (xa-on-cmod-worker-clear (cons nil (cons nil (cons base-id nv))))))
 
 ;; Write merged symbol/string/bigint/quote/data intern tables and advanced id counter back into `cmod`.
 (def xa-be-a64-cmod-merge-final (mod new-id syms symord strs strord bigs bigord quos data)

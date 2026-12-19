@@ -2517,45 +2517,119 @@
                                            (no-map nil)
                                            (t (xa-air-opt-lv-s-try fn fx lp iv))))))))))))))))))))))))
 
-;; Tries vectorization on the headers `hdrs` (inner loops first): returns `(fn done real-p)` or nil.
-(def- xa-air-opt-lv-try-hdrs (hdrs fn (fx vec) done)
-  (if (null hdrs) nil
-    (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (bi (vec-ref fx 1)) (key (cat "vec:" hn))
+;; Tries vectorization on the headers `hdrs` (inner loops first) with optional opt-notes (`on-p`): returns `(fn done real-p ev)` or `(nil ev)`.
+(def- xa-air-opt-lv-try-hdrs-on (hdrs fn (fx vec) done on-p ev)
+  (if (null hdrs)
+    (if on-p (list nil done nil ev) nil)
+    (let* ((h (car hdrs))
+           (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h)))
+           (bi (vec-ref fx 1))
+           (key (cat "vec:" hn))
+           (fname (xa-air-fn-name fn))
+           (vk (xa-on-loop-ver-key hn))
+           (rk (list 'lv fname (car vk) (cdr vk)))
            (skip (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0")) (has bi (cat hn "_vec0"))))
            (lp (if skip nil (xa-air-opt-loop-rec-n h fx 48)))
            (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
       (cond
-        (skip (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
-        ((and (null iv) (not (null lp))) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
-        ((and (not (null lp)) (eq (vec-ref lp 4) 'entry)) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
+        (skip (xa-air-opt-lv-try-hdrs-on (cdr hdrs) fn fx (put done key t) on-p ev))
+        ((and (null iv) (not (null lp)))
+         (xa-air-opt-lv-try-hdrs-on (cdr hdrs) fn fx (put done key t) on-p
+           (if on-p (cons (xa-on-ev-n fname "loop_vec" "info" "non_canonical_iv" hn "" nil) ev) ev)))
+        ((and (not (null lp)) (eq (vec-ref lp 4) 'entry))
+         (list (xa-air-opt-loop-canon-entry fn fx) done nil ev))
         (t
-         (let ((r (if (null lp) (xa-air-opt-lv-u-try fn fx h) (xa-air-opt-lv-try-loop fn fx lp iv))))
+         (let* ((ur (if (null lp) (xa-air-opt-lv-u-try-on fn fx h on-p) (xa-on-ret (xa-air-opt-lv-try-loop fn fx lp iv) nil on-p)))
+                (r (xa-on-v ur on-p))
+                (uev (xa-on-e ur on-p)))
            (cond
-             ((eq r 'entry) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
-             ((or (null r) (not (xa-air-opt-loop-fn-ok-p (car r))))
-              (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
-             (t (list (car r) (xa-air-opt-lv-done-vhs (put done key t) (if (pairp (cdr r)) (cdr r) (list (cdr r)))) t)))))))))
+             ((eq r 'entry) (list (xa-air-opt-loop-canon-entry fn fx) done nil ev))
+             ((null r)
+              (let ((ev1 (cond
+                           ((not on-p) nil)
+                           ((and (null lp) (not (null uev))) (xa-on-cat ev (xa-on-slp-drop-wide-ev uev nil)))
+                           ((null lp)
+                            (let* ((hb (vec-ref (vec-ref fx 0) h)) (his (xa-air-blk-insts hb))
+                                   (pure-p (xa-air-opt-loop-pure-insts-p his 0 (vec-len his))))
+                              (cons (xa-on-ev-n fname "loop_vec" "info" (if pure-p "loop_shape_unrecognized" "non_pure_header") hn "" nil) ev)))
+                           (t (cons (xa-on-ev-n fname "loop_vec" "info" "unsupported_body_pattern" hn "" nil) ev)))))
+                (xa-air-opt-lv-try-hdrs-on (cdr hdrs) fn fx (put done key t) on-p ev1)))
+             ((not (xa-air-opt-loop-fn-ok-p (car r)))
+              ;; Terminal post-SSA verify rejection: emit ONLY loop_vec fallback (suppress SLP notes for this rolled-back attempt).
+              (xa-air-opt-lv-try-hdrs-on (cdr hdrs) fn fx (put done key t) on-p
+                (if on-p (cons (xa-on-ev-n fname "loop_vec" "fallback" "post_ssa_verify_rejected" hn "" rk) ev) ev)))
+             (t
+              (let* ((st-p (and on-p (pairp uev) (eq (car uev) 'scalar-trace)))
+                     (ev-ok
+                       (cond
+                         ((not on-p) nil)
+                         (st-p
+                          (xa-on-cat ev (xa-on-slp-scalar-ev (cdr uev) nil)))
+                         ;; Emit R(rk) BEFORE this step's uev so narrower committed SIMD retires prior failures without retiring its own wide_arm_* fallback!
+                         (t (xa-on-cat (cons (xa-on-ev-r rk) ev) uev)))))
+                (list (car r) (xa-air-opt-lv-done-vhs (put done key t) (if (pairp (cdr r)) (cdr r) (list (cdr r)))) t ev-ok))))))))))
 
-;; `done` with the vectorization, strength-reduction and unrolling keys of every new vector header name of `vhs` set,
-;; so later phases leave the vector loops (both arms of a dual-width rewrite) alone.
+;; Witness whether any remaining unvisited header in `hdrs` would still commit SIMD (excluding scalar 2-latch traces!) when `left == 0`.
+(def- xa-on-lv-budget-witness (hdrs fn fx done)
+  (if (null hdrs)
+    nil
+    (let* ((h (car hdrs)) (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h))) (bi (vec-ref fx 1)) (key (cat "vec:" hn))
+           (skip (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0")) (has bi (cat hn "_lve0")) (has bi (cat hn "_vec0"))))
+           (lp (if skip nil (xa-air-opt-loop-rec-n h fx 48)))
+           (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx)))
+           (r (cond
+                ((or skip (and (null iv) (not (null lp)))) nil)
+                ((and (not (null lp)) (eq (vec-ref lp 4) 'entry)) nil)
+                ((null lp) (xa-air-opt-lv-u-try-on fn fx h 'simd-only))
+                (t (xa-air-opt-lv-try-loop fn fx lp iv)))))
+      (if (and (pairp r) (xa-air-opt-loop-fn-ok-p (car r)))
+        hn
+        (xa-on-lv-budget-witness (cdr hdrs) fn fx done)))))
+
+;; `done` with vectorization/LSR/unrolling keys set for every new vector header in `vhs`.
 (def- xa-air-opt-lv-done-vhs (done vhs)
   (if (null vhs) done
     (xa-air-opt-lv-done-vhs
       (put (put (put done (cat "vec:" (car vhs)) t) (cat "lsr:" (car vhs)) t) (cat "unroll:" (car vhs)) t) (cdr vhs))))
 
-;; Runs loop `f64` box unboxing once, then SIMD auto-vectorization (reusing cached `fx` when unchanged).
-(def xa-air-opt-loop-vec-phase-c (fn0 done0 (cnt i64) (left i64) cache)
+;; Runs loop `f64` box unboxing + SIMD auto-vectorization (reusing cached `fx` when unchanged) with optional opt-notes (`on-p`).
+;; Returns `(fn done cnt cache)` when `not on-p`, or `(fn done cnt cache ev)` when `on-p`.
+(def xa-air-opt-loop-vec-phase-c-on (fn0 done0 (cnt i64) (left i64) cache on-p ev)
   (let* ((ub-p (not (has done0 "ubx")))
          (fn1 (if ub-p (xa-air-opt-lv-unbox-f64-fn fn0 8) fn0))
          (fn (if (eq fn1 fn0) fn0 (xa-air-opt-l-fn-core fn1)))
          (cnt1 (if (eq fn1 fn0) cnt (fx+ cnt 1)))
          (done (if ub-p (put done0 "ubx" t) done0))
-         (fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil
-               (xa-air-opt-loop-fcx-c fn (if (eq fn fn0) cache nil)))))
-    (if (null fx) (list fn done cnt1 (if (and (pairp cache) (eq (car cache) fn)) cache nil))
-      (let ((r (xa-air-opt-lv-try-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
-        (if (null r) (list fn done cnt1 (cons fn fx))
-          (xa-air-opt-loop-vec-phase-c (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1) nil))))))
+         (nb (vec-len (xa-air-fn-blocks fn)))
+         (c0 (if (and (pairp cache) (eq (car cache) fn)) cache nil)))
+    (cond
+      ((fx> nb 600)
+       (let ((ev1 (if on-p (cons (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "info" "block_count_limit" "entry" (cat "blocks=" (str nb)) nil) ev) nil)))
+         (if on-p (list fn done cnt1 c0 ev1) (list fn done cnt1 c0))))
+      ((fx<= left 0)
+       (let* ((ev1 (if (not on-p)
+                     nil
+                     (let* ((fx (xa-air-opt-loop-fcx-c fn (if (eq fn fn0) cache nil)))
+                            (hdrs (if (null fx) nil (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil)))
+                            (whn (if (null hdrs) nil (xa-on-lv-budget-witness hdrs fn fx done))))
+                       (if (stringp whn)
+                         (let ((vk (xa-on-loop-ver-key whn)))
+                           (cons (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "fallback" "phase_budget_exhausted" whn ""
+                                   (list 'lv (xa-air-fn-name fn) (car vk) (cdr vk))) ev))
+                         (cons (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "info" "phase_budget_cap_reached" "entry" "" nil) ev))))))
+         (if on-p (list fn done cnt1 c0 ev1) (list fn done cnt1 c0))))
+      (t
+       (let ((fx (xa-air-opt-loop-fcx-c fn (if (eq fn fn0) cache nil))))
+         (if (null fx)
+           (if on-p (list fn done cnt1 c0 ev) (list fn done cnt1 c0))
+           (let ((r (xa-air-opt-lv-try-hdrs-on (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done on-p ev)))
+             (if (or (null r) (null (nth 0 r)))
+               (if on-p (list fn done cnt1 (cons fn fx) (if (pairp r) (nth 3 r) ev)) (list fn done cnt1 (cons fn fx)))
+               (xa-air-opt-loop-vec-phase-c-on (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1) nil on-p (nth 3 r))))))))))
+
+;; Runs loop `f64` box unboxing + SIMD auto-vectorization with cached `fx` (wrapper over `xa-air-opt-loop-vec-phase-c-on`).
+(def xa-air-opt-loop-vec-phase-c (fn0 done0 (cnt i64) (left i64) cache)
+  (xa-air-opt-loop-vec-phase-c-on fn0 done0 cnt left cache nil nil))
 
 ;; Public 4-arg entry point for `xa-air-opt-loop-vec-phase-c`.
 (def xa-air-opt-loop-vec-phase (fn0 done0 (cnt i64) (left i64))

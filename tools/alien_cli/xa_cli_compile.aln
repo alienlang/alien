@@ -39,7 +39,9 @@
                        (cat ",\"target\":" (xac-json-str (get opts "target")))
                        ""))
            (wjson (get opts "warn-json"))
-           (warn-fld (if (stringp wjson) (cat ",\"warnings\":" wjson) "")))
+           (warn-fld (if (stringp wjson) (cat ",\"warnings\":" wjson) ""))
+           (onjson (get opts "_on-json"))
+           (on-fld (if (stringp onjson) (cat ",\"opt_notes\":" onjson) "")))
       (print
         (bytes-concat
           (list
@@ -49,6 +51,7 @@
             ",\"backend\":" (xac-json-str backend)
             tgt-json
             warn-fld
+            on-fld
             ",\"ms\":" ms
             "}"))))
     (progn
@@ -405,9 +408,32 @@
            (r2 (xac-realpath user-fp)))
        (and (stringp r1) (stringp r2) (equal r1 r2))))))
 
-;; Render caret snippet and optional "did you mean" hint by searching the user's original source file `fp`.
-(def- xac-enrich-diag-from-user ((fp any) (base str) (err str)) -> str (!fs-ro !try)
-  (let ((src (xac-diag-read-src fp)))
+;; Find the immutable snapshot path matching `path` in `_on-snap-prog-pairs` (each entry `(snap-path . orig-path)`), or nil.
+(def- xac-diag-snap-path ((pairs list) (path str)) -> any
+  (if (null pairs)
+    nil
+    (let ((p (car pairs)))
+      (if (and (pairp p) (or (equal (cdr p) path) (equal (car p) path)))
+        (car p)
+        (xac-diag-snap-path (cdr pairs) path)))))
+
+;; Read diagnostic snippet source bytes: in notes mode ALWAYS use captured snapshot bytes (NEVER reopen original user input!).
+(def- xac-diag-read-src-opts ((opts xac-Opts) (disp any)) -> any (!fs-ro !try)
+  (if (not (xac-on-active-p opts))
+    (xac-diag-read-src disp)
+    (let ((ufp (xac-orig-label opts "file"))
+          (sfp (get opts "file"))
+          (es (get opts "_on-entry-src")))
+      (cond
+        ((and (stringp es) (fx<= (len es) 2097152) (or (equal disp ufp) (equal disp sfp))) es)
+        ((stringp disp)
+         (let ((sp (xac-diag-snap-path (or (get opts "_on-snap-prog-pairs") nil) disp)))
+           (if (stringp sp) (xac-diag-read-src sp) nil)))
+        (t nil)))))
+
+;; Render caret snippet and optional "did you mean" hint using captured snapshot bytes (notes mode) or user source `fp`.
+(def- xac-enrich-diag-from-user ((opts xac-Opts) (fp any) (base str) (err str)) -> str (!fs-ro !try)
+  (let ((src (xac-diag-read-src-opts opts fp)))
     (if (or (null src) (not (stringp fp)) (xac-diag-temp-path-p fp))
       err
       (let* ((ub (xac-diag-ident-after err "Unbound variable: "))
@@ -429,23 +455,26 @@
           (cat base snip hint))))))
 
 ;; Append a source-line caret snippet and optional "did you mean" hint to `err` while preserving `err` intact.
-;; Always uses the original user `--file` path (`orig-file`) and never renders internal temp/expanded files.
+;; Always displays `orig-file` and in notes mode reads strictly from the immutable snapshot (never reopening user input).
 (def- xac-enrich-diag ((opts xac-Opts) (err str)) -> str (!fs-ro !exec !try)
   (if (or (xac-diag-plain-p opts) (fx= (len err) 0))
     err
     (let* ((base (if (fx= (at err (fx- (len err) 1)) 10) err (cat err "\n")))
            (user-fp (xac-orig-label opts "file"))
-           (sp (xac-diag-parse-span err 0)))
-      (if (and (not (null sp)) (xac-diag-span-user-p (at sp 0) user-fp))
+           (sp (xac-diag-parse-span err 0))
+           (sp-ok (and (not (null sp))
+                       (or (xac-diag-span-user-p (at sp 0) user-fp)
+                           (and (xac-on-active-p opts) (equal (at sp 0) (get opts "file")))))))
+      (if sp-ok
         (let* ((disp (if (and (stringp user-fp) (not (xac-diag-temp-path-p user-fp))) user-fp (at sp 0)))
-               (src (xac-diag-read-src disp))
+               (src (xac-diag-read-src-opts opts disp))
                (ltxt (if src (xac-diag-line-loop src 0 (len src) 1 (at sp 1)) nil)))
           (if ltxt (cat base (xac-diag-render-span disp (at sp 1) (at sp 2) 0 ltxt)) err))
-        (xac-enrich-diag-from-user user-fp base err)))))
+        (xac-enrich-diag-from-user opts user-fp base err)))))
 
 ;; Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints).
 (def xac-emit-build-fail ((opts xac-Opts) (out str) (err str) (rc i64) (fallback str) (t0 i64)) -> i64 (!io !fs !exec !try)
-  (let ((nrc (xac-norm-rc rc)))
+  (let ((nrc (if (xac-on-active-p opts) 1 (xac-norm-rc rc))))
     (if (get opts "json")
       (xac-emit-json-err "compile" (xac-pick-err-msg out err fallback) nrc t0)
       (progn
@@ -791,14 +820,17 @@
 ;; the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
 (def xac-debug-parts ((opts xac-Opts) (compiler str)) -> (list any) (!fs !exec !try)
   (let* ((cwd (or (xac-current-dir) "/"))
-         (man (get opts "manifest"))
+         (man (or (get opts "_on-dup-manifest") (get opts "manifest")))
+         (snap-prog (get opts "_on-snap-prog"))
          (entry (xac-caller-path cwd (or (xac-orig-label opts "file") man "")))
-         (prog (if man
-                 (let ((mr (xac-try-read-file man)))
-                   (if (car mr) (xac-abs-paths cwd (xac-manifest-dup-paths (cdr mr) 0 (xac-dirname man) nil) nil) nil))
-                 (cons entry (xac-debug-import-paths opts cwd entry))))
-         (rt (xac-debug-rt-sources cwd compiler (not (null (get opts "acr"))))))
-    (list cwd prog (cdr rt) (xac-debug-maps (get opts "debug-prefix-map-rev") nil) (car rt))))
+         (prog (cond
+                 ((pairp snap-prog) snap-prog)
+                 (man (let ((mr (xac-try-read-file man)))
+                        (if (car mr) (xac-abs-paths cwd (xac-manifest-dup-paths (cdr mr) 0 (xac-dirname man) nil) nil) nil)))
+                 (t (cons entry (xac-debug-import-paths opts cwd entry)))))
+         (rt (xac-debug-rt-sources cwd compiler (not (null (get opts "acr")))))
+         (umaps (xac-debug-maps (get opts "debug-prefix-map-rev") nil)))
+    (list cwd prog (cdr rt) umaps (car rt))))
 
 ;; Alien list literal of `(old . new)` string pairs.
 (def xac-lisp-pair-list ((ps any) (acc xac-StrList)) -> str
@@ -878,9 +910,17 @@
            (verify-ir (get opts "verify-ir"))
            (fpc (get opts "fp-contract"))
            (otel-f (if (get opts "otel") (list "--otel") nil))
-           (extra (append (if verify-ir (list "--verify-ir") nil) (if lse-f (list lse-f) nil)
-                          (append (if dp-f (list dp-f) nil)
-                                  (append (if (null fpc) nil (list (cat "--fp-contract=" fpc))) otel-f))))
+           (on-raw (get opts "_on-raw"))
+           (on-orig (get opts "_on-origins"))
+           (on-dbg (get opts "_on-dbg-map"))
+           (on-f (append (if (stringp on-raw) (list "--opt-notes-raw" on-raw) nil)
+                         (append (if (stringp on-orig) (list "--opt-notes-origins" on-orig) nil)
+                                 (if (stringp on-dbg) (list "--opt-notes-debug-map" on-dbg) nil))))
+           (extra (append (if verify-ir (list "--verify-ir") nil)
+                          (append (if lse-f (list lse-f) nil)
+                                  (append (if dp-f (list dp-f) nil)
+                                          (append (if (null fpc) nil (list (cat "--fp-contract=" fpc)))
+                                                  (append otel-f on-f))))))
            (tail (if extra (append tail1 (cons "--" extra)) tail1))
            (cmd (cond
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
@@ -1166,7 +1206,20 @@
           (cons nil (cat "failed applying --gc-max-heap to ELF64 output: " (str (at tr 1)))))))))
 
 ;; Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
+;; When `--opt-notes` is active, runs Phase A/post-compile validation and gate check strictly BEFORE publishing `--bin`.
 (def xac-build-elf-as ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
+  (if (not (xac-on-active-p opts))
+    (xac-build-elf-as-core opts compiler bin-path bname t0 emit-ok)
+    (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+      ((on-dir (xac-mktemp-dir "xa_cli_on"))
+       (opts1 (xac-on-pre-compile opts compiler (or (get opts "_self-dir") ".") nil nil on-dir)))
+      (let ((rc (xac-build-elf-as-core opts1 compiler bin-path bname t0 emit-ok)))
+        (xac-on-cleanup-sidecars opts1)
+        (xac-rm-temp-dir on-dir)
+        rc))))
+
+;; Build ELF binary `bin-path` from `opts` with optional `--opt-notes` capture and reporting.
+(def- xac-build-elf-as-core ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (let* ((ex (xac-run-elf-compile (if (get opts "debug-info") (put opts "debug-spec" (xac-debug-spec opts compiler)) opts)
                compiler bin-path))
          (rc (nth 0 ex))
@@ -1191,7 +1244,26 @@
                  (pr (if (and (car pr0) (xac-pos-uint-str gcmh-s)) (xac-patch-elf-max-heap bin-path gcmh-s) pr0)))
             (if (null (car pr))
               (xac-err-opts opts "compile" (cdr pr) 1 t0)
-              (xac-finish-build-sized opts bin-path bname err t0 emit-ok (nth 0 st)))))))))
+              (let ((onr (xac-on-post-compile opts (xac-on-expected-route opts bname) nil t0)))
+                (cond
+                  ((eq (car onr) 'gate)
+                   (xac-safe-unlink bin-path)
+                   (cdr onr))
+                  ((eq (car onr) 'err)
+                   (xac-safe-unlink bin-path)
+                   (xac-err-opts opts "opt-notes" (cdr onr) 1 t0))
+                  (t
+                   (let ((o2 (cdr onr)))
+                     (if (get o2 "check-only")
+                       (progn
+                         (if (and (get o2 "json") (stringp (get o2 "_on-json")))
+                           (let ((src (or (get o2 "orig-file") (get o2 "orig-manifest") (get o2 "file") (get o2 "manifest") ""))
+                                 (ms (xac-format-ms (- (sys-time-ns) t0))))
+                             (print (cat "{\"ok\":true,\"stage\":\"check\",\"file\":" (xac-json-str src)
+                                         ",\"opt_notes\":" (get o2 "_on-json") ",\"ms\":" ms "}")))
+                           nil)
+                         0)
+                       (xac-finish-build-sized o2 bin-path bname err t0 emit-ok (nth 0 st))))))))))))))
 
 ;; Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label.
 (def xac-build-elf ((opts xac-Opts) (compiler str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
@@ -1214,7 +1286,8 @@
        (not (equal (get opts "fp-contract") "fast"))
        (null (get opts "otel"))
        (null (get opts "profile"))
-       (null (get opts "debug-info"))))
+       (null (get opts "debug-info"))
+       (not (xac-on-active-p opts))))
 
 ;; Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
 (def xac-current-dir () -> any (!fs-ro !try)
@@ -1360,9 +1433,13 @@
          (r1f (xac-push-opt-flag r1 "--freestanding" (get opts "freestanding")))
          (r2 (xac-push-opt-kv r1f "--lib-prefix" (get opts "lib-prefix")))
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
-         (r2b (xac-push-opt-kv r2a "--emit-header" (get opts "emit-header")))
-         (r2c (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
-         (r2s (xac-push-opt-flag r2c "--strict-c-abi" (get opts "strict-c-abi")))
+         (r2b0 (xac-push-opt-kv r2a "--emit-header" (get opts "emit-header")))
+         (r2b (xac-push-opt-kv r2b0 "--emit-header-out" (get opts "_on-hdr-stage")))
+         (r2c0 (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
+         (r2c (xac-push-opt-kv r2c0 "--emit-modulemap-out" (get opts "_on-mm-stage")))
+         (r2n0 (xac-push-opt-kv r2c "--opt-notes-raw" (get opts "_on-raw")))
+         (r2n (xac-push-opt-kv r2n0 "--opt-notes-origins" (get opts "_on-origins")))
+         (r2s (xac-push-opt-flag r2n "--strict-c-abi" (get opts "strict-c-abi")))
          (lse-f (if (xac-any-a64-target-p opts) (xac-a64-lse-flag opts) nil))
          (dp-f (if (xac-any-a64-target-p opts) (xac-a64-dotprod-flag opts) nil))
          (r2d0 (if (not (null lse-f)) (cons lse-f r2s) r2s))
@@ -1394,8 +1471,13 @@
          (r1f (xac-push-opt-flag r1r "--freestanding" (get opts "freestanding")))
          (r1t (xac-push-opt-kv r1f "--lib-tc" (get opts "lib-tc")))
          (r2 (xac-push-opt-kv r1t "--lib-prefix" (get opts "lib-prefix")))
-         (r3a (xac-push-opt-kv r2 "--emit-header" (get opts "emit-header")))
-         (r3 (xac-push-opt-kv r3a "--emit-modulemap" (get opts "emit-modulemap")))
+         (r3a0 (xac-push-opt-kv r2 "--emit-header" (get opts "emit-header")))
+         (r3a (xac-push-opt-kv r3a0 "--emit-header-out" (get opts "_on-hdr-stage")))
+         (r3b (xac-push-opt-kv r3a "--emit-modulemap" (get opts "emit-modulemap")))
+         (r3c (xac-push-opt-kv r3b "--emit-modulemap-out" (get opts "_on-mm-stage")))
+         (r3d (xac-push-opt-kv r3c "--opt-notes-raw" (get opts "_on-raw")))
+         (r3e (xac-push-opt-kv r3d "--opt-notes-origins" (get opts "_on-origins")))
+         (r3 (xac-push-opt-kv r3e "--opt-notes-debug-map" (get opts "_on-dbg-map")))
          (r4 (xac-push-opt-kv r3 "--minos" (get opts "minos")))
          (r5 (xac-push-opt-kv r4 "--sdk-version" (get opts "sdk-version")))
          (r5a (xac-push-opt-kv r5 "--gc-size" (get opts "gc-size")))
@@ -1759,9 +1841,10 @@
                       (tmp-link nil)
                       (t t))))
       (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-        ((tmp-dir (xac-build-staging-dir dest)))
-        (let* ((staged-obj (xac-path-join tmp-dir (xac-staged-obj-name opts)))
-               (cmd (xac-obj-compile-argv (if (get opts "debug-info") (put opts "debug-parts" (xac-debug-parts opts compiler)) opts)
+        ((tmp-dir (xac-build-staging-dir dest))
+         (opts1 (xac-on-pre-compile opts compiler (or (get opts "_self-dir") ".") link-tool dsymutil-tool tmp-dir)))
+        (let* ((staged-obj (xac-path-join tmp-dir (xac-staged-obj-name opts1)))
+               (cmd (xac-obj-compile-argv (if (get opts1 "debug-info") (put opts1 "debug-parts" (xac-debug-parts opts1 compiler)) opts1)
                       compiler staged-obj))
                (ex (sys-exec cmd ""))
                (rc (nth 0 ex))
@@ -1769,62 +1852,111 @@
                (err (nth 2 ex)))
           (cond
             ((not (fx= rc 0))
+             (xac-on-cleanup-sidecars opts1)
              (xac-rm-temp-dir tmp-dir)
-             (xac-emit-build-fail opts out err rc "compiler failed" t0))
+             (xac-emit-build-fail opts1 out err rc "compiler failed" t0))
             ((not (xac-regular-file-p staged-obj))
+             (xac-on-cleanup-sidecars opts1)
              (xac-rm-temp-dir tmp-dir)
-             (if (get opts "json")
+             (if (get opts1 "json")
                (xac-emit-json-err "compile" (xac-pick-err-msg out err "compiler produced no object output") 1 t0)
                (progn
                  (xac-forward-io out err)
                  (xac-err "compiler produced no object output"))))
             ((not (null out-obj))
-             (let ((pub-ok (sys-rename staged-obj out-obj)))
-               (xac-rm-temp-dir tmp-dir)
-               (if (not pub-ok)
-                 (xac-err-opts opts "compile" (cat "could not publish output: " out-obj) 1 t0)
-                 (progn
-                   (if emit-ok (xac-emit-build-ok opts out-obj "obj" err t0) nil)
-                   0))))
-            (t
-             (let* ((staged-link (xac-path-join tmp-dir "out_linked"))
-                    (lcmd (xac-build-host-link-argv opts link-tool staged-obj staged-link))
-                    (_echo (xac-echo-cross-link-cmd opts lcmd))
-                    (lex (sys-exec lcmd ""))
-                    (lrc (nth 0 lex))
-                    (lout (nth 1 lex))
-                    (lerr (nth 2 lex))
-                    (bname (cond
-                             ((not (null link-static)) "link-staticlib")
-                             ((not (null link-shared)) "link-shared")
-                             (t "link-exe")))
-                    (need-dsym (not (null dsymutil-tool))))
-               (if (not need-dsym) (xac-safe-unlink staged-obj) nil)
+             (let ((onr (xac-on-post-compile opts1 (xac-on-expected-route opts1 "obj") nil t0)))
                (cond
-                 ((not (fx= lrc 0))
-                  (if need-dsym (xac-safe-unlink staged-obj) nil)
+                 ((eq (car onr) 'gate)
+                  (xac-on-cleanup-sidecars opts1)
                   (xac-rm-temp-dir tmp-dir)
-                  (xac-emit-build-fail opts lout lerr lrc (cat bname " failed") t0))
-                 ((not (xac-regular-file-p staged-link))
-                  (if need-dsym (xac-safe-unlink staged-obj) nil)
+                  (cdr onr))
+                 ((eq (car onr) 'err)
+                  (xac-on-cleanup-sidecars opts1)
                   (xac-rm-temp-dir tmp-dir)
-                  (if (get opts "json")
-                    (xac-emit-json-err "compile" (xac-pick-err-msg lout lerr (cat bname " produced no output")) 1 t0)
-                    (progn
-                      (xac-forward-io lout lerr)
-                      (xac-err (cat bname " produced no output")))))
-                 ((not (sys-rename staged-link dest))
-                  (if need-dsym (xac-safe-unlink staged-obj) nil)
-                  (xac-rm-temp-dir tmp-dir)
-                  (xac-err-opts opts "compile" (cat "could not publish output: " dest) 1 t0))
-                 (need-dsym
-                  (xac-finish-apple-dsym opts dsymutil-tool dest staged-obj tmp-dir emit-ok will-run tmp-link bname lerr t0))
+                  (xac-err-opts opts1 "opt-notes" (cdr onr) 1 t0))
                  (t
-                  (xac-rm-temp-dir tmp-dir)
-                  (if emit-ok (xac-emit-build-ok opts dest bname lerr t0) nil)
-                  (if will-run
-                    (xac-run-built opts dest tmp-link bname t0)
-                    0)))))))))))
+                  (let ((pub-ok (sys-rename staged-obj out-obj)))
+                    (xac-rm-temp-dir tmp-dir)
+                    (if (not pub-ok)
+                      (xac-err-opts (cdr onr) "compile" (cat "could not publish output: " out-obj) 1 t0)
+                      (progn
+                        (if emit-ok (xac-emit-build-ok (cdr onr) out-obj "obj" err t0) nil)
+                        0)))))))
+            (t
+             (xac-do-compile-obj-link opts1 link-tool dsymutil-tool dest staged-obj tmp-dir emit-ok will-run tmp-link t0))))))))
+
+;; Host-link half of `xac-do-compile-obj-at` (with Phase B `-Xlinker` depfile check before publication or exit-2 report).
+(def- xac-do-compile-obj-link ((opts xac-Opts) (link-tool str) (dsymutil-tool any) (dest str) (staged-obj str) (tmp-dir str)
+                               (emit-ok bool) (will-run bool) (tmp-link bool) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((link-static (get opts "link-staticlib"))
+         (link-shared (get opts "link-shared"))
+         (staged-link (xac-path-join tmp-dir "out_linked"))
+         (lcmd0 (xac-build-host-link-argv opts link-tool staged-obj staged-link))
+         (dep-r (if (xac-on-active-p opts)
+                  (xac-on-attach-link-depfile opts link-tool lcmd0 tmp-dir)
+                  (cons t (cons lcmd0 nil))))
+         (bname (cond ((not (null link-static)) "link-staticlib")
+                      ((not (null link-shared)) "link-shared")
+                      (t "link-exe")))
+         (need-dsym (not (null dsymutil-tool))))
+    (if (null (car dep-r))
+      (progn
+        (xac-on-cleanup-sidecars opts)
+        (xac-safe-unlink staged-obj)
+        (xac-rm-temp-dir tmp-dir)
+        (xac-err-opts opts "opt-notes" (cdr dep-r) 1 t0))
+      (let* ((lcmd (car (cdr dep-r)))
+             (dep-p (cdr (cdr dep-r)))
+             (_echo (xac-echo-cross-link-cmd opts lcmd))
+             (lex (sys-exec lcmd ""))
+             (lrc (nth 0 lex)) (lout (nth 1 lex)) (lerr (nth 2 lex)))
+        (cond
+          ((not (fx= lrc 0))
+           (xac-on-cleanup-sidecars opts)
+           (xac-safe-unlink staged-obj)
+           (xac-rm-temp-dir tmp-dir)
+           (xac-emit-build-fail opts lout lerr lrc (cat bname " failed") t0))
+          ((not (xac-regular-file-p staged-link))
+           (xac-on-cleanup-sidecars opts)
+           (xac-safe-unlink staged-obj)
+           (xac-rm-temp-dir tmp-dir)
+           (if (get opts "json")
+             (xac-emit-json-err "compile" (xac-pick-err-msg lout lerr (cat bname " produced no output")) 1 t0)
+             (progn (xac-forward-io lout lerr) (xac-err (cat bname " produced no output")))))
+          (t
+           (let* ((extra-r (cond
+                             ((or (not (xac-on-active-p opts)) (null dep-p)) (cons t nil))
+                             ((xac-apple-target-p opts) (xac-on-parse-apple-depinfo dep-p staged-obj))
+                             (t (xac-on-parse-gnu-depfile dep-p staged-link staged-obj)))))
+             (if (not need-dsym) (xac-safe-unlink staged-obj) nil)
+             (if (null (car extra-r))
+               (progn
+                 (xac-on-cleanup-sidecars opts)
+                 (if need-dsym (xac-safe-unlink staged-obj) nil)
+                 (xac-rm-temp-dir tmp-dir)
+                 (xac-err-opts opts "opt-notes" (cdr extra-r) 1 t0))
+               (let ((onr (xac-on-post-compile opts (xac-on-expected-route opts bname) (cdr extra-r) t0)))
+                 (cond
+                   ((eq (car onr) 'gate)
+                    (xac-on-cleanup-sidecars opts)
+                    (if need-dsym (xac-safe-unlink staged-obj) nil)
+                    (xac-rm-temp-dir tmp-dir)
+                    (cdr onr))
+                   ((eq (car onr) 'err)
+                    (xac-on-cleanup-sidecars opts)
+                    (if need-dsym (xac-safe-unlink staged-obj) nil)
+                    (xac-rm-temp-dir tmp-dir)
+                    (xac-err-opts opts "opt-notes" (cdr onr) 1 t0))
+                   ((not (sys-rename staged-link dest))
+                    (if need-dsym (xac-safe-unlink staged-obj) nil)
+                    (xac-rm-temp-dir tmp-dir)
+                    (xac-err-opts (cdr onr) "compile" (cat "could not publish output: " dest) 1 t0))
+                   (need-dsym
+                    (xac-finish-apple-dsym (cdr onr) dsymutil-tool dest staged-obj tmp-dir emit-ok will-run tmp-link bname lerr t0))
+                   (t
+                    (xac-rm-temp-dir tmp-dir)
+                    (if emit-ok (xac-emit-build-ok (cdr onr) dest bname lerr t0) nil)
+                    (if will-run (xac-run-built (cdr onr) dest tmp-link bname t0) 0))))))))))))
 
 ;; Allocate staging for a build: returns (cons t (vec tmp-dir staged-file)) or (cons nil err).
 (def- xac-alloc-build-stage ((opts xac-Opts) (destination any) (xao-destination any)) -> (xac-Result any) (!fs !exec !try)
@@ -1842,7 +1974,8 @@
        (if (car dr) (cons t (vec (cdr dr) nil)) dr)))))
 
 ;; Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
-(def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+(def xac-do-compile-with ((opts0 xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (let ((opts (put opts0 "_self-dir" self-dir)))
   (cond
     ((xac-freestanding-target-p opts)
      (xac-dispatch-freestanding opts self-dir t0))
@@ -1906,11 +2039,12 @@
                 ((and (not (null staged-file)) (not (fx= brc 0)))
                  (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
                 (t nil))
-              (if (and (fx= rc 0) (get opts "check-only")) (xac-emit-check-ok opts t0) rc)))))))))
+              (if (and (fx= rc 0) (get opts "check-only") (not (and (get opts "json") (xac-on-active-p opts))))
+                (xac-emit-check-ok opts t0) rc))))))))))
 
 ;; Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
 (def- xac-emit-check-ok ((opts xac-Opts) (t0 i64)) -> i64 !io
-  (let ((src (or (get opts "orig-file") (get opts "file") (get opts "manifest") ""))
+  (let ((src (or (get opts "orig-file") (get opts "orig-manifest") (get opts "file") (get opts "manifest") ""))
         (ms (xac-format-ms (- (sys-time-ns) t0))))
     (progn
       (if (get opts "json")

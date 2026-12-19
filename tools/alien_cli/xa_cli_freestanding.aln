@@ -408,7 +408,7 @@
            (nrc (xac-norm-rc rc)))
       (if (fx= rc 0)
         (cons t 0)
-        (let ((frc (if (fx= nrc 0) 1 nrc)))
+        (let ((frc (if (or (fx= nrc 0) (xac-on-active-p opts)) 1 nrc)))
           (cons nil
             (if (get opts "json")
               (xac-emit-json-err "verify-ir" (xac-pick-err-msg out err "alien-ir-verify failed") frc t0)

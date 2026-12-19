@@ -2512,12 +2512,14 @@
 ;; target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
 ;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
 ;; one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
-(def- xa-air-opt-loop-phases (fn)
+;; Loop optimization phases with optional opt-notes (`on-p`): returns `(fn count ev)` when `on-p`, else `(fn count)`.
+(def xa-air-opt-loop-phases-on (fn on-p)
   (let* ((sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size"))
          (fx0 (xa-air-opt-loop-fcx fn)))
     (if sz-p
-      (if (null fx0) (list fn 0)
-        (let ((p2 (xa-air-opt-loop-phase-c 'lsr fn (map) 0 3 (cons fn fx0)))) (list (nth 0 p2) (nth 2 p2))))
+      (if (null fx0) (if on-p (list fn 0 nil) (list fn 0))
+        (let ((p2 (xa-air-opt-loop-phase-c 'lsr fn (map) 0 3 (cons fn fx0))))
+          (if on-p (list (nth 0 p2) (nth 2 p2) nil) (list (nth 0 p2) (nth 2 p2)))))
       (let* ((f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
              (p1 (xa-air-opt-loop-phase-c 'bce f0 (map) 0 6 (if (eq f0 fn) (cons fn fx0) nil)))
              (f1a (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
@@ -2538,8 +2540,13 @@
                     (list f1u done1u cnt1u (if (eq f1 (nth 0 p1)) (nth 3 p1) nil))))
              (cp-d (fx> (nth 2 pcp) cnt1u))
              (f1c (if cp-d (xa-air-opt-l-fn-core (nth 0 pcp)) (nth 0 pcp)))
-             (pv (if no-vec (list f1c (nth 1 pcp) (nth 2 pcp) (if cp-d nil (nth 3 pcp)))
-                   (xa-air-opt-loop-vec-phase-all f1c (nth 1 pcp) (nth 2 pcp) 4 (if cp-d nil (nth 3 pcp)))))
+             (pv (if no-vec
+                   (if on-p
+                     (list f1c (nth 1 pcp) (nth 2 pcp) (if cp-d nil (nth 3 pcp))
+                       (list (xa-on-ev-n (xa-air-fn-name f1c) "loop_vec" "info" "no_loop_vec_attr" "entry" "" nil)))
+                     (list f1c (nth 1 pcp) (nth 2 pcp) (if cp-d nil (nth 3 pcp))))
+                   (xa-air-opt-loop-vec-phase-all-c-on f1c (nth 1 pcp) (nth 2 pcp) 4 (if cp-d nil (nth 3 pcp)) on-p)))
+             (evv (if on-p (nth 4 pv) nil))
              (vd (fx> (nth 2 pv) (nth 2 pcp)))
              (f2 (if vd (xa-air-opt-l-fn-core (nth 0 pv)) (nth 0 pv)))
              (pm (if vd (list f2 (nth 1 pv) (nth 2 pv) nil) (xa-air-opt-loop-phase-c 'mbce f2 (nth 1 pv) (nth 2 pv) 6 (nth 3 pv))))
@@ -2554,25 +2561,43 @@
              (f5 (nth 0 p2))
              (no-unroll (xa-air-opt-licm-tag-p (xa-air-fn-attrs f5) "wasm-compact"))
              (p3 (if no-unroll p2 (xa-air-opt-loop-phase-c 'unroll f5 (nth 1 p2) (nth 2 p2) 6 (nth 3 p2)))))
-        (list (nth 0 p3) (nth 2 p3))))))
-;; Public AIR-L loop pass: loop BCE versioning, IV strength reduction and selective unrolling on `loop-opt`
-;; functions, followed by the AIR-L core cleanup and LICM. Returns the input function unchanged when nothing applies.
-(def xa-air-opt-loop-fn (fn)
+        (if on-p (list (nth 0 p3) (nth 2 p3) evv) (list (nth 0 p3) (nth 2 p3)))))))
+
+;; Loop optimization phases (wrapper over `xa-air-opt-loop-phases-on`).
+(def xa-air-opt-loop-phases (fn)
+  (xa-air-opt-loop-phases-on fn nil))
+
+;; Public AIR-L loop pass with optional opt-notes (`on-p`).
+(def xa-air-opt-loop-fn-on (fn on-p)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0))
          (blkidx (xa-air-fn-blkidx fn))
          (sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size")))
     (cond
-      ((or (fx<= nb 1) (fx> nb (if sz-p 80 1024)) (null blkidx)) fn)
-      ((not (xa-air-opt-loop-enabled-p fn)) fn)
-      ((not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) fn)
-      ((xa-air-opt-has-handler-p blocks 0 nb) fn)
-      ((xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks) fn)
+      ((or (fx<= nb 1) (null blkidx) (not (xa-air-opt-loop-enabled-p fn))
+           (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
+           (xa-air-opt-has-handler-p blocks 0 nb)
+           (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
+       (xa-on-ret fn nil on-p))
+      ((fx> nb (if sz-p 80 1024))
+       (xa-on-ret fn (if on-p (list (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "info" "block_count_limit" "entry" (cat "blocks=" (str nb)) nil)) nil) on-p))
       (t
-       (let* ((r (if (fx> nb 600) (list fn 0) (xa-air-opt-loop-phases fn)))
-              (f1 (if (fx= (nth 1 r) 0) fn (xa-word-loop-post-opt (nth 0 r))))
+       (let* ((r (if (fx> nb 600)
+                   (if on-p (list fn 0 (list (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "info" "block_count_limit" "entry" (cat "blocks=" (str nb)) nil))) (list fn 0))
+                   (xa-air-opt-loop-phases-on fn on-p)))
+              (ev0 (if on-p (nth 2 r) nil))
+              (rp1 (if (fx= (nth 1 r) 0) (xa-on-ret fn nil on-p) (xa-word-loop-post-opt-on (nth 0 r) on-p)))
+              (f1 (xa-on-v rp1 on-p))
+              (ev1 (xa-on-cat ev0 (xa-on-e rp1 on-p)))
               (f2 (if sz-p f1 (xa-air-opt-r3-ml-loop-fn f1))))
-         (if (eq f2 f1) f1 (xa-word-loop-post-opt f2)))))))
+         (if (eq f2 f1)
+           (xa-on-ret f1 ev1 on-p)
+           (let ((rp2 (xa-word-loop-post-opt-on f2 on-p)))
+             (xa-on-ret (xa-on-v rp2 on-p) (xa-on-cat ev1 (xa-on-e rp2 on-p)) on-p))))))))
+
+;; Public AIR-L loop pass (wrapper over `xa-air-opt-loop-fn-on`).
+(def xa-air-opt-loop-fn (fn)
+  (xa-air-opt-loop-fn-on fn nil))
 ;; Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).
 (def- xa-air-opt-lv-mmt-unwrap-inv (op (lp vec) (fx vec) (d i64))
   (if (or (fx>= d 8) (not (xa-air-opt-licm-var-p op)))

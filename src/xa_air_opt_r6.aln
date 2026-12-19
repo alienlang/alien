@@ -742,24 +742,8 @@
            (ref-m (xa-air-r7m-ref-fns fns dref)))
       (xa-air-r7m-dead-wrappers fns wr-m ref-m (map)))))
 
-;; Module-wide R5/R9/R10 post-pass pipeline honoring `mod-data` symbol escapes and references.
-(def xa-air-opt-r5-post-mod-data (fns mod-data)
-  (let* ((dref (if (null mod-data) (map) (xa-air-ipa2-scan-data mod-data (map)))) (ptw-m0 (xa-air-r3-ptw-twins-map fns))
-         (bad-in (if (fx= (map-len ptw-m0) 0) (map) (cdr (xa-air-r3lp-scan-c-fns fns (map) dref))))
-         (fns0 (xa-air-opt-r16-inl-leaf-pwf-fns-ex fns ptw-m0 bad-in)) (ptw-m (if (eq fns0 fns) ptw-m0 (xa-air-r3-ptw-twins-map fns0)))
-         (bad0 (if (and (eq fns0 fns) (fx> (map-len ptw-m0) 0)) bad-in (cdr (xa-air-r3lp-scan-c-fns fns0 (map) dref))))
-         (lp-m (xa-air-r18lp-collect fns0 ptw-m bad0 (map) (xa-list-len fns0)))
-         (ref0 (if (fx= (map-len ptw-m) 0) nil (xa-air-r7m-ref-fns fns0 dref)))
-         (dead-m (if (fx= (map-len ptw-m) 0) (map)
-                   (xa-air-r7m-dead-wrappers fns0 (xa-air-r7m-ptw-wrappers (map-keys ptw-m) ptw-m (map)) ref0 (map))))
-         (f1a (if (fx= (map-len lp-m) 0) fns0 (xa-air-r6m-rounds-data fns0 ptw-m lp-m dead-m dref 4))) (ptw-1 (if (eq f1a fns0) ptw-m (xa-air-r3-ptw-twins-map f1a)))
-         (f1 (if (eq f1a fns0) f1a (xa-air-opt-r16-inl-leaf-pwf-fns f1a ptw-1)))
-         (same1 (and (eq f1a fns0) (eq f1 f1a)))
-         (bad1 (if same1 bad0 (cdr (xa-air-r3lp-scan-c-fns f1 (map) dref))))
-         (f2 (xa-air-opt-r18-prop-arg-len-fns-ex f1 (if (eq f1 f1a) ptw-1 (xa-air-r3-ptw-twins-map f1)) lp-m dead-m dref bad1 (if same1 ref0 nil))))
-    (xa-air-opt-mod-slf-fns
-      (xa-air-opt-rec-guard-peel-fns
-        (xa-air-opt-r18-post-r10-len-data (xa-air-opt-r10-post-mod-fns (xa-air-opt-r17-ret-param-fns f2) nil) mod-data)))))
+;; Module-wide R5/R9/R10 post-pass pipeline honoring `mod-data` symbol escapes and references (single implementation in `xa_opt_notes.aln`).
+(def xa-air-opt-r5-post-mod-data (fns mod-data) (xa-air-opt-r5-post-mod-data-on fns mod-data nil))
 
 ;; ============================================================================
 ;; R10-2: Non-loop-header `val` merge-block-param unboxing (`xa-air-opt-r10-unbox-fix-mparam-fn`)

@@ -475,7 +475,7 @@
         (t (error (cat "FFI error: extern-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym)))))))))
 ;; Return true when object-CLI flag `a` consumes a following value argument after `--`.
 (def xa-ffi-cli-obj-val-flag-p (a)
-  (xa-set-has a " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-modulemap --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "))
+  (xa-set-has a " --target --out-obj --gc-size --lib-prefix --lib-tc --emit-header --emit-header-out --emit-modulemap --emit-modulemap-out --opt-notes-raw --opt-notes-origins --opt-notes-debug-map --opt-notes-ords --minos --sdk-version --caps --file --aln-manifest --mod-cache --mod-cache-comp-fp --wasm-min-pages --wasm-max-pages --wasm-stack-size --debug-comp-dir --debug-src --debug-rt --debug-rt-root --debug-map "))
 ;; Scan delimited post-`--` object-CLI argv for `--strict-c-abi`, skipping values of value-taking object flags.
 (def- xa-ffi-cli-strict-c-abi-after-dd-p (argv)
   (if (not (pairp argv))
