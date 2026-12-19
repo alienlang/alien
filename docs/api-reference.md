@@ -3331,9 +3331,9 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 
 ### `deflate` ([`lib/deflate.aln`](../lib/deflate.aln))
 
-Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean).
+Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean). Decoded output length is strictly bounded by `max-out` (`<= 64 MiB`, default `16 MiB`); `-into!` entrypoints bound their `!u8-vec` allocation to `lim + 328 B`, while streaming string decoders accumulate into a `!strbuf` seeded `<= max(32, lim)` (32 B runtime `strbuf-new` minimum floor) that grows by power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end streams) up to `max(32, < 2 * lim)` capacity during streaming.
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L942):**
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1927):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).
