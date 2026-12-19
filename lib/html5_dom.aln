@@ -5,7 +5,7 @@
 ;;; src >= 0 indexes the document string table.
 (module html5_dom
   (export rg fo md tt acount mem-new alloc nd-kind nd-ns nd-tag nd-get nd-set node-new text-ref-new
-    attr-nsrc attr-vsrc attr-pack-src attr-na attr-nb attr-va attr-vb attr-pack-span text1-a text1-b
+    attr-nsrc attr-vsrc attr-pack-src attr-na attr-nb attr-va attr-vb attr-pack-span text1-src text1-a text1-b
     ref-str ref-len ref-byte ref-eq-lit? ref-ci-eq-lit? refs-equal? attr-find attr-value-str
     tattr-value tattr-is-ci? tattr-dup? tattr-names-map write-tattrs
     stack-top stack-at push-open pop-open stack-index remove-from-stack stack-insert-at stack-replace
@@ -16,7 +16,7 @@
     special? set-reg reg ws-only? first-non-ws text-append-piece node-magic set-redo redo-at set-use insert-ws-runs
     fp-resize-i64 fp-fill-neg1 fp-flush-lasts
     fp-put-ord fp-put-attr fp-ret2 fp-ret3 fp-put-attr-ret2 fp-put-attr-ret3 fp-slow-ret fp-put-plain-text fp-cold-text
-    fp-nonbody-text)
+    fp-nonbody-text fp-build-tidx)
   (import html5_tags :as tg)
   (import html5_tok :as tok)
 
@@ -128,13 +128,17 @@
   (defmacro attr-vb (m r)
     `(fxshr (at ,m (fx+ ,r 2)) 28))
 
-  ;; Reads the start offset of a single-piece text node (header bit 64 set; packed a|(b<<28) in field x).
-  (defmacro text1-a (m n)
-    `(fxand (at ,m (fx+ ,n 5)) 268435455))
+  ;; Reads the source index of a compact 5-word single-piece text node (header bit 128 set -> pool 2, else doc -1).
+  (defmacro text1-src (m n)
+    `(if (fx= (fxand (at ,m ,n) 128) 128) 2 -1))
 
-  ;; Reads the end offset of a single-piece text node (header bit 64 set; packed a|(b<<28) in field x).
+  ;; Reads the start offset of a compact 5-word single-piece text node (header bit 64 set; packed a|(b<<28) in word 1).
+  (defmacro text1-a (m n)
+    `(fxand (at ,m (fx+ ,n 1)) 268435455))
+
+  ;; Reads the end offset of a compact 5-word single-piece text node (header bit 64 set; packed a|(b<<28) in word 1).
   (defmacro text1-b (m n)
-    `(fxshr (at ,m (fx+ ,n 5)) 28))
+    `(fxshr (at ,m (fx+ ,n 1)) 28))
 
   ;; Base of every node record's first word (plus kind, namespace and flags in the low 10 bits). It is negative and
   ;; far below -1024 while every other arena word is at least -2 (class Bloom words are non-negative), so a header
@@ -876,11 +880,11 @@
            ((m2 !i64-vec) (if (fx< lst 0) (nd-set m1 par first node) (nd-set m1 lst next node))))
       (nd-set m2 par last node)))
 
-  ;; Promotes a compact 7-word single-piece fast-path text node (header bit 64 set: tag=src, x=a|(b<<28)) by splicing a
-  ;; fresh 14-word piece-list text node in its place and invalidating the superseded header, leaving tx2 in tmp0.
+  ;; Promotes a compact 5-word single-piece fast-path text node (header bit 64 set: bit 128=src2, word1=a|(b<<28)) by
+  ;; splicing a fresh 14-word piece-list text node in its place and invalidating the superseded header, leaving tx2 in tmp0.
   (def- promote-text ((m !i64-vec) (tx i64)) -> !i64-vec
     (if (fx= (fxand (at m tx) 64) 0) (set-reg m tmp0 tx)
-      (let* ((osrc (at m (fx+ tx 1))) (par (at m (fx+ tx 2))) (nx (at m (fx+ tx 3))) (pv (at m (fx+ tx 4)))
+      (let* ((osrc (text1-src m tx)) (par (at m (fx+ tx 2))) (nx (at m (fx+ tx 3))) (pv (at m (fx+ tx 4)))
              (oa (text1-a m tx)) (ob (text1-b m tx))
              ((m1 !i64-vec) (alloc m 14)) (tx2 (reg m1 tmp0)))
         (if (fx= tx2 (trash)) m1
@@ -1161,23 +1165,21 @@
   (def fp-slow-ret ((m !i64-vec) (nx i64) (cc1 i64) (ht i64) (st1 i64) (cls i64)) -> !i64-vec
     (set-reg (set-reg (set-reg (set-reg (set-reg m tmp0 nx) tmp1 cc1) tmp2 ht) ra st1) res cls))
 
-  ;; Writes one compact 7-word plain-text node and updates cur.last directly (zero close-tag FBIP flush!).
-  (def fp-put-plain-text ((m !i64-vec) (hc i64) (clast i64) (a i64) (b i64) (idx0 i64)) -> !i64-vec
+  ;; Writes one compact 5-word plain-text node.
+  (def fp-put-plain-text ((m !i64-vec) (hc i64) (clast i64) (a i64) (b i64) (_idx0 i64)) -> !i64-vec
     (let* ((h (fxand hc 33554431)) (cur (fxshr hc 25))
            (lnk (if (fx< clast 0) (fx+ cur 8) (fx+ clast 3))))
-      (put (put (put (put (put (put (put m h (fx+ (node-magic) 66)) (fx+ h 2) cur)
-                               (fx+ h 4) clast) (fx+ h 5) (attr-pack-span a b)) (fx+ h 6) idx0)
-           (fx+ cur 9) h) lnk h)))
+      (put (put (put (put (put m h (fx+ (node-magic) 66)) (fx+ h 1) (attr-pack-span a b))
+                     (fx+ h 2) cur) (fx+ h 4) clast) lnk h)))
 
-  ;; Writes one compact 7-word text node for non-body whitespace or entity-decoded text runs, updating cur.last directly.
-  (def fp-cold-text ((m !i64-vec) (hc i64) (clast i64) (ab i64) (nodes i64)) -> !i64-vec
+  ;; Writes one compact 5-word text node for non-body whitespace or entity-decoded text runs.
+  (def fp-cold-text ((m !i64-vec) (hc i64) (clast i64) (ab i64) (_nodes i64)) -> !i64-vec
     (let* ((h (fxand hc 33554431)) (cur (fxshr hc 25))
            (a (fxand ab 33554431)) (b (fxand (fxshr ab 25) 33554431))
-           (src (if (fx>= ab 1125899906842624) 2 -1))
+           (hdr (fx+ (node-magic) (if (fx>= ab 1125899906842624) 194 66)))
            (lnk (if (fx< clast 0) (fx+ cur 8) (fx+ clast 3))))
-      (put (put (put (put (put (put (put (put m h (fx+ (node-magic) 66)) (fx+ h 1) src) (fx+ h 2) cur)
-                                    (fx+ h 4) clast) (fx+ h 5) (attr-pack-span a b)) (fx+ h 6) nodes)
-           (fx+ cur 9) h) lnk h)))
+      (put (put (put (put (put m h hdr) (fx+ h 1) (attr-pack-span a b))
+                     (fx+ h 2) cur) (fx+ h 4) clast) lnk h)))
 
   ;; Cold out-of-line handler for non-body whitespace text (<0.1% of tokens, non-acyclic keeps it OUT of fp-loop!).
   (def fp-nonbody-text ((m !i64-vec) (s str) (pos i64) (lt i64) (hc i64) (clast i64) (nodes i64) (st i64) (ln2 i64)) -> !i64-vec
@@ -1188,6 +1190,22 @@
           ((and (or (fx= mode 3) (fx= mode 5) (and (or (fx= mode 8) (fx= mode 12) (fx= mode 13)) (tok/tok-table-flush-at? s lt (len s))))
                 (fx< st 4503599627370496) (tok/tok-ws-only? s pos lt) (fx<= (fx+ h 14) (len m)) (fx<= nodes ln2) (fx< h 16777000))
            (let* ((cur (fxshr hc 25)) (lnk (if (fx< clast 0) (fx+ cur 8) (fx+ clast 3))))
-             (set-reg (put (put (put (put (put (put (put m h (fx+ (node-magic) 66)) (fx+ h 6) nodes) (fx+ h 2) cur)
-                                            (fx+ h 4) clast) (fx+ h 5) (attr-pack-span pos lt)) (fx+ cur 9) h) lnk h) tmp0 1)))
-          (t (set-reg m tmp0 -1)))))))
+             (set-reg (put (put (put (put (put m h (fx+ (node-magic) 66)) (fx+ h 1) (attr-pack-span pos lt))
+                                     (fx+ h 2) cur) (fx+ h 4) clast) lnk h) tmp0 1)))
+          (t (set-reg m tmp0 -1))))))
+
+  ;; Fills reverse per-tag index over ord[k..ok): slots 0..159 hold last (ei+1), 160+ei holds prev (ei+1).
+  (def- build-tidx-loop ((ord i64-vec) (k i64) (ok i64) (ei i64) (tidx !i32-vec)) -> !i32-vec
+    (if (fx>= k ok) tidx
+      (let ((tid (fxand (at ord k) 1048575)))
+        (if (and (fx> tid 0) (fx< tid 160))
+          (let* ((prev (i32-vec-ref tidx tid))
+                 ((t1 !i32-vec) (i32-vec-set (i32-vec-set tidx (fx+ 160 ei) prev) tid (fx+ ei 1))))
+            (build-tidx-loop ord (fx+ k 3) ok (fx+ ei 1) t1))
+          (build-tidx-loop ord (fx+ k 3) ok (fx+ ei 1) tidx)))))
+
+  ;; Builds compact i32-vec reverse per-tag index for known HTML tags 1..159 from document-order vector ord[0..ok).
+  (def fp-build-tidx ((ord i64-vec) (ok i64)) -> i32-vec
+    (let ((n (fx/ ok 3)))
+      (if (fx<= n 0) (i32-vec-make 0 0)
+        (build-tidx-loop ord 0 ok 0 (i32-vec-make (fx+ 160 n) 0))))))

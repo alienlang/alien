@@ -2,7 +2,6 @@
 (module trees_gbdt
   (import result :as res)
   (import stats_num :as n)
-  (import stats_sample :as s)
   (import ml.math_pure :as math)
   (import trees_num :as tnum)
   (import trees_bins :as bins)
@@ -32,9 +31,9 @@
     (if binary (softplus (if (f64= y 1.0) (f64- 0.0 raw) raw))
       (let ((d (f64- raw y))) (f64* d d))))
 
-  ;; Computes initial mean loss before the first tree is considered.
+  ;; Sums initial loss before the first tree is considered.
   (def- baseline-loss ((y f64-vec) (bias f64) (binary bool) (i i64) (size i64) (sum f64)) -> f64
-    (if (fx= i size) (f64/ sum (f64 size))
+    (if (fx= i size) sum
       (baseline-loss y bias binary (fx+ i 1) size (f64+ sum (loss bias (f64-vec-ref y i) binary)))))
 
   ;; Builds an identity row-index vector once for reuse across every tree in the ensemble (param 0 enables __pwf).
@@ -69,26 +68,27 @@
               (s0 (f64+ sum (f64* d0 d0))) (s1 (f64+ s0 (f64* d1 d1)))
               (s2 (f64+ s1 (f64* d2 d2))) (s3 (f64+ s2 (f64* d3 d3))))
          (trial-loss-reg y raw delta rate (fx+ i 4) size s3)))
-      ((fx= i size) (f64/ sum (f64 size)))
+      ((fx= i size) sum)
       (t (let ((d (f64- (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))) (f64-vec-ref y i))))
            (trial-loss-reg y raw delta rate (fx+ i 1) size (f64+ sum (f64* d d)))))))
 
-  ;; Reduces mean binary log-loss for one candidate shrinkage factor without allocating (borrows raw).
+  ;; Sums binary log-loss for one candidate shrinkage factor without allocating (borrows raw).
   (def- trial-loss-bin ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64)
                         (i i64) (size i64) (sum f64)) -> f64
-    (if (fx= i size) (f64/ sum (f64 size))
+    (if (fx= i size) sum
       (let* ((v (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))))
              (s (f64+ sum (softplus (if (f64= (f64-vec-ref y i) 1.0) (f64- 0.0 v) v)))))
         (trial-loss-bin y raw delta rate (fx+ i 1) size s))))
 
   ;; Backtracks to an actual decrease in unregularized training loss; zero means convergence (borrows raw).
   (def- shrink ((y f64-vec) (raw &f64-vec) (delta f64-vec) (rate f64) (binary bool)
-                (prev f64) (left i64)) -> (pair f64 f64)
+                (prev f64) (left i64) (fn0 f64)) -> (pair f64 f64)
     (if (fx= left 0) (cons 0.0 prev)
-      (let ((q (if binary (trial-loss-bin y raw delta rate 0 (f64-vec-len y) 0.0)
-                 (trial-loss-reg y raw delta rate 0 (f64-vec-len y) 0.0))))
+      (let* ((n0 (f64-vec-len y))
+             (q (f64/ (if binary (trial-loss-bin y raw delta rate 0 n0 0.0)
+                        (trial-loss-reg y raw delta rate 0 n0 0.0)) fn0)))
         (if (and (n/finite? q) (f64< q prev)) (cons rate q)
-          (shrink y raw delta (f64* 0.5 rate) binary prev (fx- left 1))))))
+          (shrink y raw delta (f64* 0.5 rate) binary prev (fx- left 1) fn0)))))
 
   ;; Scales leaf slots of a preorder value vector by rate once at acceptance time (param 0 enables __pwf).
   (def- scale-preorder ((out !f64-vec) (splits i32-vec) (vals f64-vec) (rate f64) (i i64) (n0 i64)) -> f64-vec
@@ -161,7 +161,7 @@
                       (let ((g (grad-reg (f64-vec-make size 0.0) y raw 0 size)))
                         (hist/build-tree-reg bs g root-ids size dim opts (f64-vec-make size 0.0)))))
              (bt (car built)) (d (cdr built))
-             (p (shrink y raw d (hist/gbdtoptions-rate opts) binary (car losses) 24))
+             (p (shrink y raw d (hist/gbdtoptions-rate opts) binary (car losses) 24 (f64 (f64-vec-len y))))
              (rate (car p)))
         (if (f64= rate 0.0) (finish trees bias dim binary losses)
           (boost (update-raw raw d rate 0 size) y bs root-ids bias dim opts binary (fx- left 1)
@@ -182,19 +182,32 @@
         (f64> rate 0.0) (not (f64> rate 1.0)) (n/finite? l) (not (f64< l 0.0)) (f64< l 1e140)
         (n/finite? g) (not (f64< g 0.0)) (f64< g 1e280))))
 
+  ;; Accumulates the one-pass Welford mean, matching stats_sample/mean without pulling stats_sample.
+  (def- y-mean-loop ((xs f64-vec) (i i64) (size i64) (mu f64)) -> f64
+    (if (fx>= i size) mu
+      (let* ((x (f64-vec-ref xs i)) (k (f64 (fx+ i 1))) (d (f64- x mu))
+             (next (if (n/finite? d) (f64+ mu (f64/ d k))
+                     (f64+ (f64* mu (f64- 1.0 (f64/ 1.0 k))) (f64/ x k)))))
+        (y-mean-loop xs (fx+ i 1) size next))))
+
+  ;; Returns the one-pass mean of y, rejecting empty or non-finite samples.
+  (def- y-mean ((xs f64-vec)) -> (res/Result f64 str)
+    (if (fx= (f64-vec-len xs) 0) (res/Err "mean: empty sample")
+      (n/finite-result (y-mean-loop xs 1 (f64-vec-len xs) (f64-vec-ref xs 0)))))
+
   ;; Starts regression at the mean and binary classification at the clipped log odds.
   (def- fit ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions) (binary bool)) -> (res/Result GBDT str)
     (if (not (and (n/matrix-shape? x size dim) (fx<= (f64-vec-len x) 16000000) (fx<= dim 4096)
                   (fx= size (f64-vec-len y)) (tnum/valid-coordinates? x)
                   (if binary (labels? y 0 size) (tnum/valid-coordinates? y)) (options? o size)))
       (res/Err "gbdt-fit: invalid data shape, responses or options")
-      (match (s/mean y)
+      (match (y-mean y)
         ((res/Err e) (res/Err e))
         ((res/Ok mu)
          (let* ((p (if binary (n/max-f 1e-12 (n/min-f (f64- 1.0 1e-12) mu)) mu))
                 (bias (if binary (math/log (f64/ p (f64- 1.0 p))) p))
                 ((raw !f64-vec) (f64-vec-make size bias))
-                (loss0 (baseline-loss y bias binary 0 size 0.0)))
+                (loss0 (f64/ (baseline-loss y bias binary 0 size 0.0) (f64 size))))
            (if (n/finite? loss0)
              (let ((rids (make-root-ids (i32-vec-make size 0) 0 size)))
                (res/Ok (boost raw y (bins/bin-matrix x size dim) rids bias dim o binary (hist/gbdtoptions-trees o) nil (list loss0))))
@@ -220,45 +233,68 @@
                    (f64-vec-ref ,cv (fx+ ,vb _i)))
            2 1))))
 
-  ;; Single-tree tail scorer for depth-6 flat ensemble tables.
-  (def- eval-row-d6-1 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (end i64) (acc f64)) -> f64
-    (if (fx>= fb end) acc
-      (let* ((vb (fxshl fb 1))
-             (a1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb))) (f64-vec-ref cv vb)) 2 1))
-             (a2 (fstep cf cv x off fb vb a1)) (a3 (fstep cf cv x off fb vb a2))
-             (a4 (fstep cf cv x off fb vb a3)) (a5 (fstep cf cv x off fb vb a4))
-             (a6 (fstep cf cv x off fb vb a5)))
-        (eval-row-d6-1 cf cv x off (fx+ fb 64) end (f64+ acc (f64-vec-ref cv (fx+ vb a6)))))))
+  ;; Evaluates one depth-6 tree for one row using hoisted root feature f0 and threshold th0.
+  (defmacro eval1-d6 (cf cv x off fb vb f0 th0)
+    `(let* ((_a1 (if (f64> (f64-vec-ref ,x (fx+ ,off ,f0)) ,th0) 2 1))
+            (_a2 (fstep ,cf ,cv ,x ,off ,fb ,vb _a1))
+            (_a3 (fstep ,cf ,cv ,x ,off ,fb ,vb _a2))
+            (_a4 (fstep ,cf ,cv ,x ,off ,fb ,vb _a3))
+            (_a5 (fstep ,cf ,cv ,x ,off ,fb ,vb _a4))
+            (_a6 (fstep ,cf ,cv ,x ,off ,fb ,vb _a5)))
+       (f64-vec-ref ,cv (fx+ ,vb _a6))))
 
-  ;; 6-GPR zero-spill 4-tree interleaved depth-6 scorer hiding serial 6-level pointer-chase latency across 4 trees
-  ;; while preserving exact left-to-right tree addition order ((((acc + l0) + l1) + l2) + l3).
-  (def- eval-row-d6-4 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (end4 i64) (acc f64)) -> f64
-    (if (fx>= fb end4) acc
-      (let* ((fb1 (fx+ fb 64)) (fb2 (fx+ fb 128)) (fb3 (fx+ fb 192))
-             (vb0 (fxshl fb 1)) (vb1 (fx+ vb0 128)) (vb2 (fx+ vb0 256)) (vb3 (fx+ vb0 384))
-             (a1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb))) (f64-vec-ref cv vb0)) 2 1))
-             (b1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb1))) (f64-vec-ref cv vb1)) 2 1))
-             (c1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb2))) (f64-vec-ref cv vb2)) 2 1))
-             (d1 (if (f64> (f64-vec-ref x (fx+ off (i32-vec-ref cf fb3))) (f64-vec-ref cv vb3)) 2 1))
-             (a2 (fstep cf cv x off fb vb0 a1)) (b2 (fstep cf cv x off fb1 vb1 b1))
-             (c2 (fstep cf cv x off fb2 vb2 c1)) (d2 (fstep cf cv x off fb3 vb3 d1))
-             (a3 (fstep cf cv x off fb vb0 a2)) (b3 (fstep cf cv x off fb1 vb1 b2))
-             (c3 (fstep cf cv x off fb2 vb2 c2)) (d3 (fstep cf cv x off fb3 vb3 d2))
-             (a4 (fstep cf cv x off fb vb0 a3)) (b4 (fstep cf cv x off fb1 vb1 b3))
-             (c4 (fstep cf cv x off fb2 vb2 c3)) (d4 (fstep cf cv x off fb3 vb3 d3))
-             (a5 (fstep cf cv x off fb vb0 a4)) (b5 (fstep cf cv x off fb1 vb1 b4))
-             (c5 (fstep cf cv x off fb2 vb2 c4)) (d5 (fstep cf cv x off fb3 vb3 d4))
-             (a6 (fstep cf cv x off fb vb0 a5)) (b6 (fstep cf cv x off fb1 vb1 b5))
-             (c6 (fstep cf cv x off fb2 vb2 c5)) (d6 (fstep cf cv x off fb3 vb3 d5))
-             (s1 (f64+ acc (f64-vec-ref cv (fx+ vb0 a6))))
-             (s2 (f64+ s1 (f64-vec-ref cv (fx+ vb1 b6))))
-             (s3 (f64+ s2 (f64-vec-ref cv (fx+ vb2 c6)))))
-        (eval-row-d6-4 cf cv x off (fx+ fb 256) end4 (f64+ s3 (f64-vec-ref cv (fx+ vb3 d6)))))))
+  ;; Zero-TLS-spill 6-GPR + 1-XMM 4-row-interleaved depth-6 scorer for one L1-hot tree (1.28 KB) over rows [i, end).
+  ;; meta = (fb << 26) | (f0 << 13) | dim; ie = (i << 24) | end.
+  (def- score-tree-d6 ((out !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (meta i64) (ie i64) (th0 f64)) -> !f64-vec
+    (let ((i (fxshr ie 24)) (end (fxand ie 16777215))
+          (fb (fxshr meta 26)) (f0 (fxand (fxshr meta 13) 8191)) (dim (fxand meta 8191)))
+      (cond
+        ((fx<= (fx+ i 4) end)
+         (let* ((vb (fxshl fb 1))
+                (o0 (fx* i dim)) (o1 (fx+ o0 dim)) (o2 (fx+ o1 dim)) (o3 (fx+ o2 dim))
+                (a1 (if (f64> (f64-vec-ref x (fx+ o0 f0)) th0) 2 1))
+                (b1 (if (f64> (f64-vec-ref x (fx+ o1 f0)) th0) 2 1))
+                (c1 (if (f64> (f64-vec-ref x (fx+ o2 f0)) th0) 2 1))
+                (d1 (if (f64> (f64-vec-ref x (fx+ o3 f0)) th0) 2 1))
+                (a2 (fstep cf cv x o0 fb vb a1)) (b2 (fstep cf cv x o1 fb vb b1))
+                (c2 (fstep cf cv x o2 fb vb c1)) (d2 (fstep cf cv x o3 fb vb d1))
+                (a3 (fstep cf cv x o0 fb vb a2)) (b3 (fstep cf cv x o1 fb vb b2))
+                (c3 (fstep cf cv x o2 fb vb c2)) (d3 (fstep cf cv x o3 fb vb d2))
+                (a4 (fstep cf cv x o0 fb vb a3)) (b4 (fstep cf cv x o1 fb vb b3))
+                (c4 (fstep cf cv x o2 fb vb c3)) (d4 (fstep cf cv x o3 fb vb d3))
+                (a5 (fstep cf cv x o0 fb vb a4)) (b5 (fstep cf cv x o1 fb vb b4))
+                (c5 (fstep cf cv x o2 fb vb c4)) (d5 (fstep cf cv x o3 fb vb d4))
+                (a6 (fstep cf cv x o0 fb vb a5)) (b6 (fstep cf cv x o1 fb vb b5))
+                (c6 (fstep cf cv x o2 fb vb c5)) (d6 (fstep cf cv x o3 fb vb d5))
+                (p0 (f64+ (f64-vec-ref out i) (f64-vec-ref cv (fx+ vb a6))))
+                (p1 (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref cv (fx+ vb b6))))
+                (p2 (f64+ (f64-vec-ref out (fx+ i 2)) (f64-vec-ref cv (fx+ vb c6))))
+                (p3 (f64+ (f64-vec-ref out (fx+ i 3)) (f64-vec-ref cv (fx+ vb d6))))
+                ((w0 !f64-vec) (f64-vec-set out i p0))
+                ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
+                ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2)))
+           (score-tree-d6 (f64-vec-set w2 (fx+ i 3) p3) cf cv x meta (fx+ ie (fxshl 4 24)) th0)))
+        ((fx>= i end) out)
+        (t (let* ((vb (fxshl fb 1))
+                  (p0 (f64+ (f64-vec-ref out i) (eval1-d6 cf cv x (fx* i dim) fb vb f0 th0))))
+             (score-tree-d6 (f64-vec-set out i p0) cf cv x meta (fx+ ie (fxshl 1 24)) th0))))))
 
-  ;; Evaluates all depth-6 trees for one row via 4-tree interleaved loop + scalar tail (exact left-to-right sum).
-  (def- eval-row-d6 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (end4 i64) (end i64) (bias f64)) -> f64
-    (let ((s (eval-row-d6-4 cf cv x off 0 end4 bias)))
-      (if (fx>= end4 end) s (eval-row-d6-1 cf cv x off end4 end s))))
+  ;; Scores all depth-6 trees in exact fit order over one L1-hot tile of rows [r0, r1).
+  (def- score-tile-d6 ((out !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec)
+                       (fb i64) (end i64) (dim i64) (ie i64)) -> !f64-vec
+    (if (fx>= fb end) out
+      (let* ((f0 (i32-vec-ref cf fb)) (th0 (f64-vec-ref cv (fxshl fb 1)))
+             (meta (fxor (fxshl fb 26) (fxor (fxshl f0 13) dim)))
+             ((o1 !f64-vec) (score-tree-d6 out cf cv x meta ie th0)))
+        (score-tile-d6 o1 cf cv x (fx+ fb 64) end dim ie))))
+
+  ;; Scores all rows in L1-hot 256-row tiles across all depth-6 trees (1.28 KB tree + 2 KB tile stay 100% L1d hot).
+  (def- predict-d6 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (i i64) (size i64)) -> !f64-vec
+    (if (fx>= i size) v
+      (let* ((end (i32-vec-len cf))
+             (r1 (if (fx< (fx+ i 256) size) (fx+ i 256) size))
+             ((v1 !f64-vec) (score-tile-d6 v cf cv x 0 end dim (fxor (fxshl i 24) r1))))
+        (predict-d6 v1 cf cv x dim r1 size))))
 
   ;; 6-parameter zero-spill inner loop scoring one L1-hot row across all depth-5 trees in exact fit order.
   (def- eval-row-d5 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (acc f64)) -> f64
@@ -277,24 +313,6 @@
              (a2 (fstep cf cv x off fb vb a1)) (a3 (fstep cf cv x off fb vb a2))
              (a4 (fstep cf cv x off fb vb a3)))
         (eval-row-d4 cf cv x off (fx+ fb 16) (f64+ acc (f64-vec-ref cv (fx+ vb a4)))))))
-
-  ;; Scores every row once across all depth-6 trees with 4-wide fused output writes (param 0 enables __pwf).
-  (def- predict-d6 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
-    (let* ((end (i32-vec-len cf)) (end4 (fxand end -256)))
-      (cond
-        ((fx<= (fx+ i 4) size)
-         (let* ((o0 (fx* i dim))
-                (p0 (eval-row-d6 cf cv x o0 end4 end bias))
-                (p1 (eval-row-d6 cf cv x (fx+ o0 dim) end4 end bias))
-                (p2 (eval-row-d6 cf cv x (fx+ o0 (fx* dim 2)) end4 end bias))
-                (p3 (eval-row-d6 cf cv x (fx+ o0 (fx* dim 3)) end4 end bias))
-                ((w0 !f64-vec) (f64-vec-set v i p0))
-                ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) p1))
-                ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) p2))
-                ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) p3)))
-           (predict-d6 w3 cf cv x dim bias (fx+ i 4) size)))
-        ((fx= i size) v)
-        (t (predict-d6 (f64-vec-set v i (eval-row-d6 cf cv x (fx* i dim) end4 end bias)) cf cv x dim bias (fx+ i 1) size)))))
 
   ;; Scores every row once across all depth-5 trees with 4-wide fused output writes (param 0 enables __pwf).
   (def- predict-d5 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
@@ -363,7 +381,7 @@
         (let* ((ed (gbdt-edepth model)) (bias (gbdt-bias model))
                ((raw !f64-vec)
                 (cond
-                  ((fx= ed 6) (predict-d6 (f64-vec-make size 0.0) (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size))
+                  ((fx= ed 6) (predict-d6 (f64-vec-make size bias) (gbdt-efeats model) (gbdt-evals model) x dim 0 size))
                   ((fx= ed 5) (predict-d5 (f64-vec-make size 0.0) (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size))
                   ((fx= ed 4) (predict-d4 (f64-vec-make size 0.0) (gbdt-efeats model) (gbdt-evals model) x dim bias 0 size))
                   (t (score-trees (f64-vec-make size bias) (gbdt-trees model) x size dim))))
