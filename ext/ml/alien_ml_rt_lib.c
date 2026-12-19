@@ -14804,10 +14804,9 @@ static void st_lv_gemv_and_q4_vnni_parity(void) {
     }
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
     /* Verify rt_ls_q4g32_quant_a_vnni rejects NaN (both halves), tiny subnormals without overflow,
-     * and yields exact 0.0f dot products against all-0x88 (zero) weights under FE_UPWARD. */
+     * and yields bit-identical quantization and VNNI dots across all 4 MXCSR rounding modes. */
     {
-        float a[128], out[4], sw[16];
-        uint8_t qw[4 * 64];
+        float a[128];
         int8_t qe[64], qo[64];
         float da[4];
         int32_t gsum8[4];
@@ -14823,17 +14822,50 @@ static void st_lv_gemv_and_q4_vnni_parity(void) {
         a[0] = 1e-40f;
         st_check(!rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
                  "q4g32_quant_a_vnni rejects subnormal amax without overflow");
-        memset(a, 0, sizeof(a));
-        a[0] = 3.0f;
-        memset(qw, 0x88, sizeof(qw));
-        for (int i = 0; i < 16; ++i) sw[i] = 1.0f;
+        /* Verify bit-identical quantization and VNNI dot products across all 4 MXCSR rounding modes
+         * (including the half-way {3.0f, 1.5f} case at k=128 and k=256 and zero-weight 0x88 cancellation). */
+        const int rms[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+        const int64_t ks[2] = {128, 256};
         int saved_rm = fegetround();
-        fesetround(FE_UPWARD);
-        bool ok_up = rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8);
-        rt_ls_q4g32_vnni(qe, qo, da, gsum8, qw, sw, out, 128, 0, 4);
-        fesetround(saved_rm);
-        st_check(ok_up && qe[0] == 127 && gsum8[0] == 8 * 127 && out[0] == 0.0f && out[3] == 0.0f,
-                 "q4g32_quant_a_vnni rounds to nearest and clamps before gsum8 under FE_UPWARD");
+        for (int ki = 0; ki < 2; ++ki) {
+            const int64_t kv = ks[ki];
+            const int64_t ng = kv / 32;
+            float ah[256], out0[4], out1[4], sw2[32], da_ref[8], da_cur[8];
+            uint8_t qw0[4 * 128], qw1[4 * 128];
+            int8_t qe_ref[128], qo_ref[128], qe_cur[128], qo_cur[128];
+            int32_t gs_ref[8], gs_cur[8];
+            memset(ah, 0, sizeof(ah));
+            ah[0] = 3.0f; ah[1] = 1.5f;
+            memset(qw0, 0x88, sizeof(qw0));
+            memset(qw1, 0x88, sizeof(qw1));
+            qw1[0] = 0x98; /* +1 on odd lane 1, 0 on even lane 0 */
+            for (int i = 0; i < 32; ++i) sw2[i] = 1.0f;
+            float out1_ref = 0.0f;
+            for (int ri = 0; ri < 4; ++ri) {
+                fesetround(rms[ri]);
+                bool ok = rt_ls_q4g32_quant_a_vnni(ah, kv, qe_cur, qo_cur, da_cur, gs_cur);
+                rt_ls_q4g32_vnni(qe_cur, qo_cur, da_cur, gs_cur, qw0, sw2, out0, kv, 0, 4);
+                rt_ls_q4g32_vnni(qe_cur, qo_cur, da_cur, gs_cur, qw1, sw2, out1, kv, 0, 4);
+                fesetround(saved_rm);
+                st_check(ok && qe_cur[0] == 127 && qo_cur[0] == 64 && gs_cur[0] == 8 * (127 + 64)
+                         && out0[0] == 0.0f && out0[3] == 0.0f,
+                         "q4g32_quant_a_vnni invariant across MXCSR rounding modes");
+                if (ri == 0) {
+                    memcpy(qe_ref, qe_cur, (size_t)(kv / 2));
+                    memcpy(qo_ref, qo_cur, (size_t)(kv / 2));
+                    memcpy(da_ref, da_cur, (size_t)ng * sizeof(float));
+                    memcpy(gs_ref, gs_cur, (size_t)ng * sizeof(int32_t));
+                    out1_ref = out1[0];
+                } else {
+                    st_check(memcmp(qe_ref, qe_cur, (size_t)(kv / 2)) == 0
+                             && memcmp(qo_ref, qo_cur, (size_t)(kv / 2)) == 0
+                             && memcmp(da_ref, da_cur, (size_t)ng * sizeof(float)) == 0
+                             && memcmp(gs_ref, gs_cur, (size_t)ng * sizeof(int32_t)) == 0
+                             && memcmp(&out1_ref, &out1[0], sizeof(float)) == 0,
+                             "q4g32_quant_a_vnni bit-identical across all 4 MXCSR rounding modes");
+                }
+            }
+        }
     }
 #endif
 }
