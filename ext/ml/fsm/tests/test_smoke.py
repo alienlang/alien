@@ -308,6 +308,113 @@ num ::= [0-9]+
         assert lib.alien_fsm_accept_token(mmem.ctypes.data, tid) == 0
     assert lib.alien_fsm_is_terminated(mmem.ctypes.data) == 1
     print("S5_sql_cfg (Pushdown EBNF SQL CFG): PASS!")
+
+    # 5. Regression: sp == 512 (MAX_STACK_DEPTH) must not wrap to 0 via 511 mask
+    msz512 = lib.alien_fsm_matcher_size_bytes(512)
+    assert 0 < msz512 <= 16777215
+    _mr512, mmem512 = alloc_aligned(msz512)
+
+    # 5a. Deep nesting to sp == 512: EOS must be rejected (-2 ERR_ILLEGAL) and matcher not terminated
+    g512a_ebnf = b'root ::= "(" root ")" | "a"\n'
+    gsz512a = lib.alien_fsm_compile_ebnf(vmem.ctypes.data, g512a_ebnf, len(g512a_ebnf), 0, None, 0)
+    assert gsz512a > 0
+    _gr512a, gmem512a = alloc_aligned(gsz512a)
+    assert lib.alien_fsm_compile_ebnf(vmem.ctypes.data, g512a_ebnf, len(g512a_ebnf), 0, gmem512a.ctypes.data, gsz512a) == gsz512a
+    assert lib.alien_fsm_matcher_init(mmem512.ctypes.data, msz512, vmem.ctypes.data, gmem512a.ctypes.data, gsz512a, 512) == 0
+    tok_lp = ord("(")
+    tok_rp = ord(")")
+    tok_lb = ord("[")
+    tok_a = ord("a")
+    tok_b = ord("b")
+    for _ in range(511):
+        assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_lp) == 0
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_a) == 0
+    assert lib.alien_fsm_fill_bitmask(mmem512.ctypes.data, mask.ctypes.data, W64) == 0
+    assert check_bit(mask, eos_id) == 0, "EOS bit must be 0 at sp==512"
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, eos_id) == -2, "EOS must return ERR_ILLEGAL at sp==512"
+    assert lib.alien_fsm_is_terminated(mmem512.ctypes.data) == 0
+
+    # 5b. sp == 512 rollback must preserve eof_ok (EOS bit stays 0 after pop + rollback)
+    g512b_ebnf = b'root ::= "(" root ")" root? | "[" root | "a"\n'
+    gsz512b = lib.alien_fsm_compile_ebnf(vmem.ctypes.data, g512b_ebnf, len(g512b_ebnf), 0, None, 0)
+    assert gsz512b > 0
+    _gr512b, gmem512b = alloc_aligned(gsz512b)
+    assert lib.alien_fsm_compile_ebnf(vmem.ctypes.data, g512b_ebnf, len(g512b_ebnf), 0, gmem512b.ctypes.data, gsz512b) == gsz512b
+    assert lib.alien_fsm_matcher_init(mmem512.ctypes.data, msz512, vmem.ctypes.data, gmem512b.ctypes.data, gsz512b, 512) == 0
+    for _ in range(510):
+        assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_lb) == 0
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_lp) == 0
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_a) == 0
+    mask_before = np.zeros(W64, dtype=np.uint64)
+    assert lib.alien_fsm_fill_bitmask(mmem512.ctypes.data, mask_before.ctypes.data, W64) == 0
+    assert check_bit(mask_before, eos_id) == 0
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_rp) == 0
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_lb) == 0
+    assert lib.alien_fsm_rollback(mmem512.ctypes.data, 2) == 0
+    mask_after = np.zeros(W64, dtype=np.uint64)
+    assert lib.alien_fsm_fill_bitmask(mmem512.ctypes.data, mask_after.ctypes.data, W64) == 0
+    assert np.array_equal(mask_before, mask_after), "rollback from sp==512 corrupted bitmask/eof_ok"
+    assert check_bit(mask_after, eos_id) == 0
+    print("sp == 512 EOS rejection & rollback eof_ok preservation: PASS!")
+
+    # 6. Regression: oversized GrammarMem / VocabMem offsets fail closed (no 28-/29-bit truncation)
+    assert lib.alien_fsm_vocab_size_bytes(V, 268435456) == -1
+    bad_g = gmem512a.copy()
+    _bg_raw, bad_g_al = alloc_aligned(len(bad_g))
+    bad_g_al[:] = bad_g
+    bad_g_i64 = bad_g_al.view(np.int64)
+    # GH_TOTAL_BYTES = offset 16 (index 2) > 536870911
+    orig_tot = int(bad_g_i64[2])
+    bad_g_i64[2] = 536870912
+    assert lib.alien_fsm_validate_grammar(vmem.ctypes.data, bad_g_al.ctypes.data, 600 * 1024 * 1024) == -6
+    assert lib.alien_fsm_matcher_init(mmem512.ctypes.data, msz512, vmem.ctypes.data, bad_g_al.ctypes.data, 600 * 1024 * 1024, 128) == -6
+    bad_g_i64[2] = orig_tot
+    # GH_LEN_DENSE_POOL = offset 200 (index 25) > 268435455
+    orig_dn = int(bad_g_i64[25])
+    bad_g_i64[25] = 268435456
+    assert lib.alien_fsm_validate_grammar(vmem.ctypes.data, bad_g_al.ctypes.data, 600 * 1024 * 1024) == -6
+    bad_g_i64[25] = orig_dn
+    # GH_LEN_SPARSE_POOL = offset 192 (index 24) > 16777215
+    orig_sp = int(bad_g_i64[24])
+    bad_g_i64[24] = 16777216
+    assert lib.alien_fsm_validate_grammar(vmem.ctypes.data, bad_g_al.ctypes.data, 600 * 1024 * 1024) == -6
+    bad_g_i64[24] = orig_sp
+    # VH_TOTAL_BYTES = offset 16 (index 2) > 536870911
+    _bv_raw, bad_v_al = alloc_aligned(len(vmem))
+    bad_v_al[:] = vmem
+    bad_v_i64 = bad_v_al.view(np.int64)
+    bad_v_i64[2] = 536870912
+    assert lib.alien_fsm_validate_grammar(bad_v_al.ctypes.data, gmem512a.ctypes.data, gsz512a) < 0
+    assert lib.alien_fsm_matcher_init(mmem512.ctypes.data, msz512, bad_v_al.ctypes.data, gmem512a.ctypes.data, gsz512a, 128) < 0
+    print("Oversized GrammarMem / VocabMem offset fail-closed checks: PASS!")
+
+    # 7. Regression: O(1) eof_ok in deep-stack draft-tree DFS (sp=511 + 255 EOS children, both emit_masks=0 and 1)
+    gdeep_ebnf = b'root ::= "a" root | "b"\n'
+    gsz_d = lib.alien_fsm_compile_ebnf(vmem.ctypes.data, gdeep_ebnf, len(gdeep_ebnf), 0, None, 0)
+    assert gsz_d > 0
+    _gr_d, gmem_d = alloc_aligned(gsz_d)
+    assert lib.alien_fsm_compile_ebnf(vmem.ctypes.data, gdeep_ebnf, len(gdeep_ebnf), 0, gmem_d.ctypes.data, gsz_d) == gsz_d
+    assert lib.alien_fsm_matcher_init(mmem512.ctypes.data, msz512, vmem.ctypes.data, gmem_d.ctypes.data, gsz_d, 512) == 0
+    for _ in range(511):
+        assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_a) == 0
+    n_deep = 256
+    par_d = np.zeros(n_deep, dtype=np.int32)
+    par_d[0] = -1
+    tok_d = np.full(n_deep, eos_id, dtype=np.int32)
+    tok_d[0] = tok_b
+    leg0 = np.zeros(n_deep, dtype=np.uint8)
+    leg1 = np.zeros(n_deep, dtype=np.uint8)
+    masks_d = np.zeros((n_deep, W64), dtype=np.uint64)
+    assert lib.alien_fsm_verify_draft_tree(mmem512.ctypes.data, n_deep, par_d.ctypes.data, tok_d.ctypes.data, 0, leg0.ctypes.data, None, 0) == 0
+    assert lib.alien_fsm_verify_draft_tree(mmem512.ctypes.data, n_deep, par_d.ctypes.data, tok_d.ctypes.data, 1, leg1.ctypes.data, masks_d.ctypes.data, n_deep * W64) == 0
+    assert np.all(leg0 == 1) and np.all(leg1 == 1), "deep-stack EOS tree legality mismatch"
+    assert check_bit(masks_d[0], eos_id) == 1, "node 0 ('b') must allow EOS"
+    assert np.all(masks_d[1:] == 0), "EOS child nodes must emit all-zero bitmasks"
+    # Verify matcher state & eof_ok are untouched after verify_draft_tree
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, tok_b) == 0
+    assert lib.alien_fsm_accept_token(mmem512.ctypes.data, eos_id) == 0
+    assert lib.alien_fsm_is_terminated(mmem512.ctypes.data) == 1
+    print("Deep-stack O(1) eof_ok draft-tree DFS (sp=511, 255 EOS children, emit_masks=0/1): PASS!")
     print("ALL END-TO-END SMOKE TESTS PASSED 100%!")
 
 

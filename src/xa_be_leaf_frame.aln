@@ -809,7 +809,7 @@
 (def- xa-be-x64-leaf-rbp-off (ins lea-p neg-p)
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
-      ((and (or (equal op 2) (equal op 95) (equal op 388) (and lea-p (equal op 14))) (equal (nth 2 ins) 5) (numberp (nth 3 ins))
+      ((and (or (equal op 2) (equal op 95) (equal op 342) (equal op 388) (and lea-p (equal op 14))) (equal (nth 2 ins) 5) (numberp (nth 3 ins))
             (or (not neg-p) (fx< (nth 3 ins) 0)))
        (nth 3 ins))
       ((and (or (equal op 3) (equal op 96) (equal op 142)) (equal (nth 1 ins) 5) (numberp (nth 2 ins))

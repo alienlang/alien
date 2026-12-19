@@ -309,12 +309,12 @@
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
       ((not (numberp op)) nil)
-      ((and (xa-be-x64-leaf-in-p op '(2 38 95 114 135 143 245 261 388)) (equal (nth 2 ins) 5)) (cons 'load (nth 3 ins)))
-      ((and (xa-be-x64-leaf-in-p op '(3 39 96 115 136 142 144)) (equal (nth 1 ins) 5)) (cons 'store (nth 2 ins)))
-      ((and (xa-be-x64-leaf-in-p op '(14 40 42 44 120 148 187 196 197 246 247))
+      ((and (xa-be-x64-leaf-in-p op '(2 38 95 114 127 135 143 245 261 339 342 388)) (equal (nth 2 ins) 5)) (cons 'load (nth 3 ins)))
+      ((and (xa-be-x64-leaf-in-p op '(3 39 96 115 128 136 142 144 340)) (equal (nth 1 ins) 5)) (cons 'store (nth 2 ins)))
+      ((and (xa-be-x64-leaf-in-p op '(14 40 42 44 120 148 187 196 197 210 246 247))
             (or (equal (nth 2 ins) 5) (and (fx> (xa-list-len ins) 3) (not (fx= op 14)) (equal (nth 3 ins) 5))))
        (cons 'bad 0))
-      ((and (xa-be-x64-leaf-in-p op '(41 43 45 188 248 389)) (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5))) (cons 'bad 0))
+      ((and (xa-be-x64-leaf-in-p op '(41 43 45 188 211 248 389)) (or (equal (nth 1 ins) 5) (equal (nth 2 ins) 5))) (cons 'bad 0))
       (t nil))))
 
 ;; Classify an AArch64 instruction touching x29 (29) as a memory base: `('load . disp)`, `('store . disp)`,
@@ -491,7 +491,7 @@
          (if (and (numberp (cdr rm)) (xa-be-leaf-priv-slot-p (cdr rm) flo fhi)
                   (or (and (or (fx= op 2) (fx= op 388)) (not (xa-be-leaf-x64-fp-sp-p (nth 1 ins))))
                       (and (fx= op 3) (not (xa-be-leaf-x64-fp-sp-p (nth 3 ins))))
-                      (and (fx= op 95) (xa-be-leaf-stk-fpr-ok-p (nth 1 ins) "x86-64" win64-p))
+                      (and (or (fx= op 95) (fx= op 342)) (xa-be-leaf-stk-fpr-ok-p (nth 1 ins) "x86-64" win64-p))
                       (and (fx= op 96) (xa-be-leaf-stk-fpr-ok-p (nth 3 ins) "x86-64" win64-p))
                       (fx= op 142)))
            0 'bad)))
