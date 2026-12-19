@@ -1,0 +1,61 @@
+;;; train_ffi.aln -- Typed In-Process C-ABI FFI Bindings to libalien_train_cuda.a
+;;; Uses token-bound exclusive-lease staging with c-ptr + ffi-write-bytes (zero c-str NUL traps).
+
+(module train_ffi
+  (export at-create-preset at-destroy
+          at-init-weights
+          at-window-acquire at-window-abort
+          at-window-buf-ptr at-window-buf-cap
+          at-write-staging-bytes
+          at-commit-window at-step-synthetic
+          at-sync at-last-metric at-vram-stat)
+
+  (extern-c c-create-preset "at_ffi_create_preset"
+            ((preset i64) (mode i64) (b i64) (seq-len i64) (k i64)
+             (lora-r i64) (ckpt-mode i64) (use-graph i64) (det i64)) -> i64)
+  (extern-c c-destroy "at_ffi_destroy" ((h i64)) -> i64)
+  (extern-c c-init-weights "at_ffi_init_weights" ((h i64) (seed i64)) -> i64)
+  (extern-c c-win-acquire "at_ffi_window_acquire" ((h i64)) -> i64)
+  (extern-c c-win-abort "at_ffi_window_abort" ((h i64) (tok i64)) -> i64)
+  (extern-c c-win-buf-ptr "at_ffi_window_buf_ptr" ((h i64) (tok i64) (field i64)) -> c-ptr)
+  (extern-c c-win-buf-cap "at_ffi_window_buf_cap" ((h i64) (field i64)) -> i64)
+  (extern-c c-win-commit "at_ffi_commit_window"
+            ((h i64) (tok i64) (num-tokens i64) (lr f64) (sync-after i64)) -> i64)
+  (extern-c c-step-synth "at_ffi_step_synthetic"
+            ((h i64) (step-idx i64) (lr f64) (sync-after i64)) -> i64)
+  (extern-c c-sync "at_ffi_sync" ((h i64)) -> i64)
+  (extern-c c-last-metric "at_ffi_last_metric" ((h i64) (field i64)) -> f64)
+  (extern-c c-vram-stat "at_ffi_vram_stat" ((h i64) (field i64)) -> i64)
+
+  (def at-create-preset
+    ((preset i64) (mode i64) (b i64) (seq-len i64) (k i64)
+     (lora-r i64) (ckpt-mode i64) (use-graph i64) (det i64)) -> i64 !ffi
+    (c-create-preset preset mode b seq-len k lora-r ckpt-mode use-graph det))
+
+  (def at-destroy ((h i64)) -> i64 !ffi (c-destroy h))
+  (def at-init-weights ((h i64) (seed i64)) -> i64 !ffi (c-init-weights h seed))
+  (def at-window-acquire ((h i64)) -> i64 !ffi (c-win-acquire h))
+  (def at-window-abort ((h i64) (tok i64)) -> i64 !ffi (c-win-abort h tok))
+  (def at-window-buf-ptr ((h i64) (tok i64) (field i64)) -> i64 !ffi (c-win-buf-ptr h tok field))
+  (def at-window-buf-cap ((h i64) (field i64)) -> i64 !ffi (c-win-buf-cap h field))
+
+  ;; Bounds-checked bulk binary copy into lease-held host staging buffer (handles interior NUL bytes).
+  (def at-write-staging-bytes ((h i64) (tok i64) (field i64) (payload str)) -> i64 !ffi
+    (let* ((ptr (c-win-buf-ptr h tok field))
+           (cap (c-win-buf-cap h field))
+           (n (len payload)))
+      (cond
+        ((fx= ptr 0) -1)
+        ((fx> n cap) -4)
+        ((fx= n 0) 0)
+        (t (progn (ffi-write-bytes ptr n payload) n)))))
+
+  (def at-commit-window ((h i64) (tok i64) (num-tokens i64) (lr f64) (sync-after i64)) -> i64 !ffi
+    (c-win-commit h tok num-tokens lr sync-after))
+
+  (def at-step-synthetic ((h i64) (step-idx i64) (lr f64) (sync-after i64)) -> i64 !ffi
+    (c-step-synth h step-idx lr sync-after))
+
+  (def at-sync ((h i64)) -> i64 !ffi (c-sync h))
+  (def at-last-metric ((h i64) (field i64)) -> f64 !ffi (c-last-metric h field))
+  (def at-vram-stat ((h i64) (field i64)) -> i64 !ffi (c-vram-stat h field)))

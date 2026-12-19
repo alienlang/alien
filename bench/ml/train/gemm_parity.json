@@ -1,0 +1,48 @@
+{
+  "torch_version": "2.16.0+cu132",
+  "cuda_version": "13.2",
+  "gpu": "NVIDIA PG509-210",
+  "pytorch_cublaslt": [
+    "<cuda13-lib>/libcublasLt.so.13"
+  ],
+  "alien_cublaslt": "<cuda13-lib>/libcublasLt.so.13",
+  "same_cublaslt_file": true,
+  "shapes": {
+    "W1_MLP_dW": {
+      "M": 8192,
+      "N": 2048,
+      "K": 8192,
+      "ms_bf16": 1.1157,
+      "tflops_bf16": 246.37,
+      "bf16_vs_fp32_max_err": 0.9948,
+      "fp32_beta1_max_err": 0.0
+    },
+    "W1_LMHead_C1024": {
+      "M": 128256,
+      "N": 2048,
+      "K": 1024,
+      "ms_bf16": 2.3864,
+      "tflops_bf16": 225.42,
+      "bf16_vs_fp32_max_err": 0.2494,
+      "fp32_beta1_max_err": 0.0
+    },
+    "W3_8B_MLP": {
+      "M": 14336,
+      "N": 4096,
+      "K": 8192,
+      "ms_bf16": 3.9381,
+      "tflops_bf16": 244.3,
+      "bf16_vs_fp32_max_err": 0.9752,
+      "fp32_beta1_max_err": 0.0
+    },
+    "W3_LoRA_r16": {
+      "M": 4096,
+      "N": 16,
+      "K": 8192,
+      "ms_bf16": 0.057,
+      "tflops_bf16": 18.82,
+      "bf16_vs_fp32_max_err": 0.499,
+      "fp32_beta1_max_err": 0.0
+    }
+  }
+}
