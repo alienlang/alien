@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 342" width="390" height="342" role="img" aria-label="AlienTouch Kit Pay-For-What-You-Import Wasm32 Sizes and AMDP v1 Reload">
+  <title>AlienTouch Kit Pay-For-What-You-Import Wasm32 Sizes and AMDP v1 Reload</title>
+  <desc>Wasm32 AOT size ladder from 0 B core delta to 49.1 KiB full 8-fragment showcase plus 0.130 ms AMDP v1 compiler delta.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2" y="2" width="382" height="338" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16" y="30" font-size="16.5" font-weight="700" fill="#f0f6fc">Pay-For-What-You-Import Wasm32</text>
+  <text x="16" y="50" font-size="13.0" fill="#94a3b8">App .aot.wasm raw (gz9) + 0 B core bloat</text>
+  <text x="16" y="78" font-size="14.2" font-weight="700" fill="#f0f6fc">Non-importing Core App</text>
+  <text x="370" y="78" text-anchor="end" font-size="14.0" font-weight="700" fill="#2dd4bf">0 B delta</text>
+  <rect x="16" y="86" width="354" height="10" rx="5" fill="#21262d"/>
+  <rect x="16" y="86" width="8" height="10" rx="5" fill="#2dd4bf"/>
+  <text x="16" y="122" font-size="14.2" font-weight="700" fill="#f0f6fc">Theme-only (tk_theme)</text>
+  <text x="370" y="122" text-anchor="end" font-size="14.0" font-weight="700" fill="#2dd4bf">3.2 KiB (1.8 gz9)</text>
+  <rect x="16" y="130" width="354" height="10" rx="5" fill="#21262d"/>
+  <rect x="16" y="130" width="24" height="10" rx="5" fill="#2dd4bf"/>
+  <text x="16" y="166" font-size="14.2" font-weight="700" fill="#f0f6fc">Nav + Forms + List</text>
+  <text x="370" y="166" text-anchor="end" font-size="14.0" font-weight="700" fill="#60a5fa">8.7 KiB (4.0 gz9)</text>
+  <rect x="16" y="174" width="354" height="10" rx="5" fill="#21262d"/>
+  <rect x="16" y="174" width="64" height="10" rx="5" fill="#60a5fa"/>
+  <text x="16" y="210" font-size="14.2" font-weight="700" fill="#f0f6fc">Full 8-Frag Showcase</text>
+  <text x="370" y="210" text-anchor="end" font-size="14.0" font-weight="700" fill="#c084fc">49.1 KiB (18.0 gz9)</text>
+  <rect x="16" y="218" width="354" height="10" rx="5" fill="#21262d"/>
+  <rect x="16" y="218" width="354" height="10" rx="5" fill="#c084fc"/>
+  <rect x="16" y="256" width="354" height="72" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="26" y="279" font-size="14.2" font-weight="700" fill="#f0f6fc">AMDP v1 Live Reload (9-mod showcase)</text>
+  <text x="26" y="300" font-size="14.0" font-weight="700" fill="#2dd4bf">0.130 ms delta (337 B) = 39.9x faster</text>
+  <text x="26" y="319" font-size="13.0" fill="#94a3b8">vs 5.21 ms cold compile; 1.28 ms host apply</text>
+</svg>
