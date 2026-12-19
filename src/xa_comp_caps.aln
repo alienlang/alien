@@ -593,7 +593,7 @@
     (t (xa-fncap-any-in-list-p (cdr evs) target-list))))
 
 ;; Classifies higher-order builtins (`spawn`=0, `xa-try`=1, `pmap`=2, `funcall`/`apply`=3, `pmap-vec`=4,
-;; `pfold`=5, `__xa_future`=6, `__xa_par_run`=7), stripping `__xa_b_` builtin aliases.
+;; `pfold`=5, `__xa_future`=6, `__xa_par_run`=7, `otel-spawn-child`=8), stripping `__xa_b_` builtin aliases.
 (def xa-fncap-ho-kind (hn0)
   (let ((hn (xa-bi-name hn0)))
     (if (fx< (len hn) 4)
@@ -603,14 +603,19 @@
         (97 (if (equal hn "apply") 3 nil))
         (102 (if (equal hn "funcall") 3 nil))
         (109 (if (equal hn "map-fold") 3 nil))
-        (111 (if (equal hn "otel-spawn-child") 0 nil))
+        (111 (if (equal hn "otel-spawn-child") 8 nil))
         (112 (cond ((equal hn "pmap") 2) ((equal hn "pmap-vec") 4) ((equal hn "pfold") 5) (t nil)))
         (115 (if (equal hn "spawn") 0 nil))
         (120 (if (equal hn "xa-try") 1 nil))
         (else nil)))))
 
-;; Returns the capability required directly by a higher-order op (`"actors"` for `spawn`/`pmap`, `"try"` for `xa-try`).
-(def xa-fncap-ho-req (kind) (cond ((or (equal kind 0) (equal kind 2)) "actors") ((equal kind 1) "try") (t nil)))
+;; Returns the capability required directly by a higher-order op (`"actors"`, `"trace+actors"`, or `"try"`).
+(def xa-fncap-ho-req (kind)
+  (cond
+    ((or (equal kind 0) (equal kind 2)) "actors")
+    ((equal kind 8) "trace+actors")
+    ((equal kind 1) "try")
+    (t nil)))
 
 ;; Recognizes an inline `(lambda ...)` argument so higher-order calls can analyze its body directly.
 (def xa-fncap-is-inline-lam-p (x) (and (pairp x) (symbolp (car x)) (equal (str (car x)) "lambda") (pairp (cdr x))))
@@ -1067,7 +1072,7 @@
                         (xa-fncap-scan-loop (cdr pr) funs (car pr) effctx))))
                   (xa-fncap-scan-loop s1 funs (xa-fncap-st-ind st) effctx))
                 (let* ((hk (xa-fncap-ho-kind hn))
-                       (cbt (if (or (equal hk 0) (equal hk 3)) (xa-fncap-cb-target args bnd funs (nth 0 effctx)) nil)))
+                       (cbt (if (or (equal hk 0) (equal hk 8) (equal hk 3)) (xa-fncap-cb-target args bnd funs (nth 0 effctx)) nil)))
                   (cond
                     ((not (null cbt))
                      (xa-fncap-scan-ho-cb (xa-bi-name hn) cbt args bnd rem funs (xa-fncap-st-cap st (xa-fncap-ho-req hk)) effctx))
@@ -1449,9 +1454,13 @@
                (with-arena
                 (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs (xa-fncap-st-uniq st) effctx))
                (otel-with-sync-op
-                (if (and (null (xa-sb-has-p "otel-with-sync-op" bnd)) (pairp args) (pairp (car args)))
+                (if (and (null (xa-sb-has-p "otel-with-sync-op" bnd))
+                         (null (xa-sb-has-p "otel-with-sync-op" funs))
+                         (not (xa-extern-c-p "otel-with-sync-op" (nth 0 effctx)))
+                         (pairp args) (pairp (car args)) (pairp (cdr (car args)))
+                         (null (cdr (cdr (car args)))) (symbolp (car (car args))))
                   (let* ((bs (car args))
-                         (tnm (if (symbolp (car bs)) (str (car bs)) ""))
+                         (tnm (str (car bs)))
                          (nbnd (if (fx> (len tnm) 0) (xa-avl-put tnm t bnd) bnd))
                          (s1 (cons (cons (nth 1 bs) (xa-fncap-noret bnd effctx))
                                    (xa-fncap-push-seq nbnd rem (cdr args) effctx))))
@@ -2407,7 +2416,7 @@
                                        (nsh (xa-sym-set-add-list (nth 1 lh) sh)))
                                   (xa-fncap-param-ind-loop (xa-push-exprs-with nsh s1 (nth 4 lh)) pmap pset funs info globs stypes pidxs)))
                                (t 'bad)))))
-                        ((or (equal hk 0) (equal hk 1))
+                        ((or (equal hk 0) (equal hk 8) (equal hk 1))
                          (if (null (pairp args))
                            'bad
                            (let ((t0 (car args))
