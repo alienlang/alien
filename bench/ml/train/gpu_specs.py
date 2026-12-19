@@ -36,6 +36,19 @@ def resolve_bf16_peak_tflops(gpu_name: str, sm_arch: str = "") -> float | None:
     return None
 
 
+def resolve_fp8_peak_tflops(gpu_name: str, sm_arch: str = "", bf16_peak: float | None = None) -> float | None:
+    """Return dense (non-sparse) FP8 Tensor Core peak TFLOPS for FP8-capable Hopper/Blackwell GPUs, else None."""
+    bf16 = bf16_peak if bf16_peak is not None else resolve_bf16_peak_tflops(gpu_name, sm_arch)
+    if bf16 is None:
+        return None
+    if sm_arch in ("sm_90a", "sm_90", "sm_100a", "sm_100"):
+        return round(2.0 * float(bf16), 1)
+    name = (gpu_name or "").upper()
+    if any(k in name for k in ("H100", "H200", "GH200", "H800", "B200", "GB200")) and "MIG" not in name:
+        return round(2.0 * float(bf16), 1)
+    return None
+
+
 def _cc_to_sm_arch(cc_str: str) -> str:
     if not cc_str or "." not in cc_str:
         return "unknown"
@@ -180,6 +193,7 @@ def detect_gpu_spec(peak_override: float | None = None) -> dict:
         if peak_override is not None
         else resolve_bf16_peak_tflops(gpu_name, sm_arch)
     )
+    peak_fp8_tflops = resolve_fp8_peak_tflops(gpu_name, sm_arch, bf16_peak=peak_tflops)
     return {
         "gpu_name": gpu_name,
         "gpu_uuid": gpu_uuid or "unknown",
@@ -187,4 +201,5 @@ def detect_gpu_spec(peak_override: float | None = None) -> dict:
         "sm_arch": sm_arch,
         "total_vram_gib": total_vram_gib,
         "peak_bf16_tflops": peak_tflops,
+        "peak_fp8_tflops": peak_fp8_tflops,
     }

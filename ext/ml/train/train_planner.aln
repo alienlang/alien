@@ -23,9 +23,13 @@
           trainplan-off-out0 trainplan-sz-out0
           trainplan-off-out1 trainplan-sz-out1
           trainplan-off-work trainplan-sz-work
+          trainplan-off-w-fp8 trainplan-sz-w-fp8
+          trainplan-off-w-fp8-t trainplan-sz-w-fp8-t
+          trainplan-off-fp8-scales trainplan-sz-fp8-scales
+          trainplan-off-fp8-work trainplan-sz-fp8-work
           trainplan-layer-work-bytes trainplan-head-work-bytes
           trainplan-total-bytes trainplan-admission-bytes
-          plan-training-arena preset-1b preset-3b preset-8b)
+          plan-training-arena plan-training-arena-fp8 preset-1b preset-3b preset-8b)
 
   (def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -86,13 +90,17 @@
     (off-out0 i64) (sz-out0 i64)
     (off-out1 i64) (sz-out1 i64)
     (off-work i64) (sz-work i64)
+    (off-w-fp8 i64) (sz-w-fp8 i64)
+    (off-w-fp8-t i64) (sz-w-fp8-t i64)
+    (off-fp8-scales i64) (sz-fp8-scales i64)
+    (off-fp8-work i64) (sz-fp8-work i64)
     (layer-work-bytes i64)
     (head-work-bytes i64)
     (total-bytes i64)
     (admission-bytes i64))
 
   (def- err-plan ((msg str)) -> TrainPlan
-    (make-trainplan 0 msg 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+    (make-trainplan 0 msg 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
 
   ;; Per-layer 2D weight element count (128-element padded per tensor).
   (def- layer-base-2d-padded ((d ModelDims)) -> i64
@@ -167,10 +175,10 @@
                0)))
       (fx+ base-23 (fx+ lora-5 qk-4))))
 
-  ;; Compute canonical static arena plan with pre-multiplication overflow bounds.
-  (def plan-training-arena
+  ;; Compute canonical static arena plan with optional Hopper FP8 static regions.
+  (def plan-training-arena-fp8
     ((d ModelDims) (mode i64) (batch i64) (seq-len i64) (chunk-rows i64)
-     (lora-r i64) (ckpt-mode i64) (vram-budget i64)) -> TrainPlan
+     (lora-r i64) (ckpt-mode i64) (vram-budget i64) (use-fp8 i64)) -> TrainPlan
     (let* ((l (modeldims-l d))
            (h (modeldims-h d))
            (iw (modeldims-i d))
@@ -190,12 +198,18 @@
          (err-plan "invalid head counts"))
         ((or (fx< mode 0) (fx> mode 2))
          (err-plan "invalid mode"))
+        ((and (fx!= use-fp8 0) (fx!= use-fp8 1))
+         (err-plan "use_fp8 must be 0 or 1"))
         ;; Explicit pre-multiplication domain guards prevent 61-bit fixnum wraparound
         ((or (fx<= batch 0) (fx> batch 65535) (fx<= seq-len 0) (fx> seq-len 131072)
              (fx< chunk-rows 0) (fx> chunk-rows 4096))
          (err-plan "invalid batch, seq_len, or chunk_rows"))
         ((fx> (fx* batch seq-len) 1048576)
          (err-plan "B * T exceeds maximum supported token window"))
+        ((and (fx= use-fp8 1)
+              (or (fx!= (fxmod h 16) 0) (fx!= (fxmod iw 16) 0)
+                  (fx!= (fxmod (fx* batch seq-len) 16) 0)))
+         (err-plan "FP8 requires H, I, and B*T multiples of 16"))
         ((and (fx!= mode 0) (not (or (fx= lora-r 8) (fx= lora-r 16) (fx= lora-r 32) (fx= lora-r 64))))
          (err-plan "LoRA/GRPO requires lora_r in {8, 16, 32, 64}"))
         ((and (fx= mode 0) (fx!= lora-r 0))
@@ -272,6 +286,19 @@
                          (align-up-256 (fx* (fx* c-eff v-pad) 2)))
                     (align-up-256 (fx* (fx* c-eff v-pad) 2))))
                 (sz-work (if (fx> layer-w head-w) layer-w head-w))
+                ;; Optional Hopper FP8 regions (zero-sized when use-fp8 == 0)
+                (fp8-layer
+                  (if (fx= use-fp8 1)
+                    (fx+ (fx+ (align-up-256 (fx* qkv-dim h)) (align-up-256 (fx* h q-dim)))
+                         (fx+ (align-up-256 (fx* (fx* 2 iw) h)) (align-up-256 (fx* h iw))))
+                    0))
+                (sz-w-fp8 (if (fx= use-fp8 1) (align-up-256 (fx* l fp8-layer)) 0))
+                (sz-w-fp8-t sz-w-fp8)
+                (sz-fp8-scales (if (fx= use-fp8 1) (align-up-256 (fx* (fx+ (fx* 8 l) 64) 4)) 0))
+                (fp8-max-d (max-i64 h (max-i64 qkv-dim (fx* 2 iw))))
+                (fp8-act-buf (if (fx= use-fp8 1) (align-up-256 (fx* m fp8-max-d)) 0))
+                (fp8-nbufs (if (fx= mode 0) 3 1))
+                (sz-fp8-work (if (fx= use-fp8 1) (align-up-256 (fx* fp8-nbufs fp8-act-buf)) 0))
                 ;; Monotonic region carving
                 (o0 0)
                 (o1 (fx+ o0 sz-w-base))
@@ -286,7 +313,11 @@
                 (o10 (fx+ o9 sz-in))
                 (o11 (fx+ o10 sz-out))
                 (o12 (fx+ o11 sz-out))
-                (total (fx+ o12 sz-work))
+                (o13 (fx+ o12 sz-work))
+                (o14 (fx+ o13 sz-w-fp8))
+                (o15 (fx+ o14 sz-w-fp8-t))
+                (o16 (fx+ o15 sz-fp8-scales))
+                (total (fx+ o16 sz-fp8-work))
                 (admit (fx+ total 33554432)))
            (if (and (fx> vram-budget 0) (fx> admit vram-budget))
              (err-plan "planned admission bytes exceed vram_budget_bytes")
@@ -295,4 +326,11 @@
                o0 sz-w-base o1 sz-w-bf16 o2 sz-w-master o3 sz-grad
                o4 sz-adam-m o5 sz-adam-v o6 sz-ckpt o7 sz-persist
                o8 sz-in o9 sz-in o10 sz-out o11 sz-out o12 sz-work
-               layer-w head-w total admit))))))))
+               o13 sz-w-fp8 o14 sz-w-fp8-t o15 sz-fp8-scales o16 sz-fp8-work
+               layer-w head-w total admit)))))))
+
+  ;; Default BF16 arena planner (calls plan-training-arena-fp8 with use-fp8 = 0).
+  (def plan-training-arena
+    ((d ModelDims) (mode i64) (batch i64) (seq-len i64) (chunk-rows i64)
+     (lora-r i64) (ckpt-mode i64) (vram-budget i64)) -> TrainPlan
+    (plan-training-arena-fp8 d mode batch seq-len chunk-rows lora-r ckpt-mode vram-budget 0)))

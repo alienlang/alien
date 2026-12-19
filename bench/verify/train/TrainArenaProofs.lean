@@ -94,7 +94,7 @@ theorem aligned_add {a b : Nat} (ha : a % 256 = 0) (hb : b % 256 = 0) :
 /-! ## 2. Interval Disjointness and Best-Fit Lifetime Coloring -/
 
 structure PlacedBlock where
-  blockId  : Nat
+  blkId    : Nat
   defT     : Nat
   lastUseT : Nat
   off      : Nat
@@ -277,7 +277,7 @@ theorem insertSorted_preserves_disjoint (x : PlacedBlock) (ps : List PlacedBlock
       · exact ih hrest_d (fun b hb => hx b (List.mem_cons_of_mem a hb))
 
 structure TensorCand where
-  blockId  : Nat
+  blkId    : Nat
   defT     : Nat
   lastUseT : Nat
   rawBytes : Nat
@@ -289,7 +289,7 @@ def buildArena : List TensorCand → List PlacedBlock
     let placed := buildArena rest
     let sz := blockBytes256 c.rawBytes
     let off := scanGap c.defT c.lastUseT sz 0 placed
-    insertSorted { blockId := c.blockId, defT := c.defT, lastUseT := c.lastUseT, off := off, sz := sz } placed
+    insertSorted { blkId := c.blkId, defT := c.defT, lastUseT := c.lastUseT, off := off, sz := sz } placed
 
 def arenaPeakBytes (ps : List PlacedBlock) : Nat :=
   ps.foldl (fun acc b => if b.off + b.sz > acc then b.off + b.sz else acc) 0
@@ -329,7 +329,7 @@ theorem buildArena_sound (cands : List TensorCand) :
     let ps := buildArena rest
     let sz := blockBytes256 c.rawBytes
     let off := scanGap c.defT c.lastUseT sz 0 ps
-    let blk : PlacedBlock := { blockId := c.blockId, defT := c.defT, lastUseT := c.lastUseT, off := off, sz := sz }
+    let blk : PlacedBlock := { blkId := c.blkId, defT := c.defT, lastUseT := c.lastUseT, off := off, sz := sz }
     have hps_aligned : ∀ b ∈ ps, b.off % 256 = 0 ∧ b.sz % 256 = 0 :=
       fun b hb => ⟨(hprops b hb).1, (hprops b hb).2.1⟩
     have hoff_mod : off % 256 = 0 :=
@@ -442,5 +442,46 @@ theorem extent_mul_u64_no_overflow (a b : Nat) (ha : a ≤ 2 ^ 32 - 1) (hb : b �
 theorem arena_u64_no_overflow (off sz totalBytes vramLimit : Nat)
     (hblk : off + sz ≤ totalBytes) (hbud : totalBytes ≤ vramLimit) (hlim : vramLimit < 2 ^ 64) :
     off + sz < 2 ^ 64 := by omega
+
+/-! ## 5. Optional Hopper FP8 Static Region Extension Proofs -/
+
+/-- Appending 4 zero-sized FP8 regions when `use_fp8 = 0` leaves `carveEnd` byte-identical. -/
+theorem carveEnd_append (base : Nat) (xs ys : List Nat) :
+    carveEnd base (xs ++ ys) = carveEnd (carveEnd base xs) ys := by
+  induction xs generalizing base with
+  | nil => rfl
+  | cons x rest ih => exact ih (base + alignUp256 x)
+
+theorem carveEnd_fp8_disabled_identity (base : Nat) (baseRegions : List Nat) :
+    carveEnd base (baseRegions ++ [0, 0, 0, 0]) = carveEnd base baseRegions := by
+  rw [carveEnd_append]; rfl
+
+/-- When `use_fp8 = 1`, all 17 top-level regions (13 base + 4 FP8) are pairwise byte-disjoint,
+    256B-aligned, and contained within `[0, total_slab_bytes]`. -/
+theorem carveRegions_fp8_extension_sound (baseRegions : List Nat)
+    (wFp8 wFp8T fp8Scales fp8Work : Nat) :
+    let allRegions := baseRegions ++ [wFp8, wFp8T, fp8Scales, fp8Work]
+    RegionsPairwiseDisjoint (carveRegions 0 allRegions) ∧
+    (∀ p ∈ carveRegions 0 allRegions, p.1 % 256 = 0 ∧ p.2 % 256 = 0) ∧
+    (∀ p ∈ carveRegions 0 allRegions, 0 ≤ p.1 ∧ p.1 + p.2 ≤ carveEnd 0 allRegions) := by
+  intro allRegions
+  exact ⟨carveRegions_disjoint 0 allRegions,
+         carveRegions_aligned 0 allRegions (by decide),
+         carveRegions_contained 0 allRegions⟩
+
+/-- FP8 weight and transposed weight slabs share identical per-layer stride `fp8LayerStride`
+    and equal total byte sizes `L * fp8LayerStride`, each divisible by 256. -/
+theorem fp8_weight_pair_aligned (L qkvH hQ twoIH hI : Nat) :
+    let stride := alignUp256 qkvH + alignUp256 hQ + alignUp256 twoIH + alignUp256 hI
+    (L * stride) % 256 = 0 ∧ alignUp256 (L * stride) = L * stride := by
+  intro stride
+  have h1 := alignUp256_mod qkvH
+  have h2 := alignUp256_mod hQ
+  have h3 := alignUp256_mod twoIH
+  have h4 := alignUp256_mod hI
+  have hs : stride % 256 = 0 := by omega
+  have hmul : (L * stride) % 256 = 0 := by
+    rw [Nat.mul_mod, hs]; simp
+  exact ⟨hmul, alignUp256_of_aligned hmul⟩
 
 end AlienTrain.Arena

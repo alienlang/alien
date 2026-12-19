@@ -64,7 +64,9 @@ def main():
     if pt_libs and alien_lib and os.path.exists(pt_libs[0]) and os.path.exists(alien_lib):
         same_inode = os.path.samefile(pt_libs[0], alien_lib)
     if args.alien_bin and not same_inode:
-        raise RuntimeError(f"libcublasLt mismatch: pytorch={pt_libs} vs alien={alien_lib}")
+        pt_names = [os.path.basename(p) for p in pt_libs]
+        al_name = os.path.basename(alien_lib) if alien_lib else ""
+        raise RuntimeError(f"libcublasLt mismatch: pytorch={pt_names} vs alien={al_name}")
 
     from gpu_specs import detect_gpu_spec
     gpu_spec = detect_gpu_spec()
@@ -74,8 +76,8 @@ def main():
         "gpu": torch.cuda.get_device_name(0),
         "sm_arch": gpu_spec["sm_arch"],
         "peak_bf16_tflops": gpu_spec["peak_bf16_tflops"],
-        "pytorch_cublaslt": pt_libs,
-        "alien_cublaslt": alien_lib,
+        "pytorch_cublaslt": [os.path.basename(p) for p in pt_libs],
+        "alien_cublaslt": os.path.basename(alien_lib) if alien_lib else "",
         "same_cublaslt_file": same_inode,
         "shapes": {},
     }
