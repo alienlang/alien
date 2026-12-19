@@ -1280,6 +1280,7 @@
         (if hit (put acc (car (car (vec-ref (vec-ref insv 0) 1))) t) acc)))))
 
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
+;; Tail-recursive `br` -> `l.select` if-conversion loop (up to `rem` rounds), returning `(changed-p . fn)`.
 (def- xa-air-opt-br-select-loop (fn0 (blocks vec) bidx taken (rem i64) any-chg)
   (let ((nb (vec-len blocks)))
     (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks bidx 0 nb)))
@@ -1294,6 +1295,14 @@
             (xa-air-opt-br-select-loop fn0 (nth 0 cd) (nth 1 cd) (vec-ref res 2) (fx- rem 1) t))
           (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0)))))))
 
+;; Pre-GVN `-O1` `br -> l.select` + `r12` unbox pass returning `(list changed-p blks blkidx valtbl)`.
+(def xa-air-opt-l-pre-brs (fn (blks vec) bidx valtbl)
+  (let ((brs (xa-air-opt-br-select-loop fn blks bidx (cons (xa-air-fn-params fn) valtbl) 8 nil)))
+    (if (not (car brs))
+      (list nil blks bidx valtbl)
+      (let ((f1 (xa-air-opt-r12-unbox-fix-sel-fn (cdr brs))))
+        (list t (xa-air-fn-blocks f1) (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1))))))
+
 ;; Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to
 ;; `cmovcc`/`csel`/`select`.
 (def xa-air-opt-br-select-fn (fn)
@@ -1303,12 +1312,15 @@
          (r1 (xa-air-opt-br-select-loop fn0 (xa-air-fn-blocks fn0) (xa-air-fn-blkidx fn0) nil 8 nil)))
     (if (not (car r1)) (cdr r1)
       (let* ((f1 (cdr r1)) (f2 (xa-air-opt-r12-unbox-fix-sel-fn f1))
+             (o2-or-w (or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)))
              (f3 (cond
                    ((not (eq f2 f1)) f2)
-                   ((or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)) (xa-air-opt-l-fn-core f2))
-                   (t (xa-air-opt-l-gvn-tidy f2))))
-             (r2 (xa-air-opt-br-select-loop f3 (xa-air-fn-blocks f3) (xa-air-fn-blkidx f3) nil 2 nil)))
-        (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))
+                   (o2-or-w (xa-air-opt-l-fn-core f2))
+                   (t (xa-air-opt-l-gvn-tidy f2)))))
+        (if (and (not o2-or-w) (eq f3 f1))
+          f3
+          (let ((r2 (xa-air-opt-br-select-loop f3 (xa-air-fn-blocks f3) (xa-air-fn-blkidx f3) nil 2 nil)))
+            (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))))
 
 ;;; ============================================================================
 ;;; Proven-Writable Fast Twins (`xa-air-ptw-*`): Module-Wide FBIP Guard Hoisting

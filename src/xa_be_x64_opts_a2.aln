@@ -2002,6 +2002,19 @@
     (let ((lbl (car ks)))
       (xa-be-x64-dcl-refs (cdr ks) keep-m (put (del ref-m lbl) (cdr (get keep-m lbl)) t)))))
 
+;; Zero-alloc pre-check: true iff `xs` contains at least one `(1 r s); (0 L); <sib-load(r)>` candidate.
+(def- xa-be-x64-dcl-has-cand-p (xs) -> bool
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (r1 (cdr xs)))
+      (if (and (fx= (car ins) 1) (pairp r1) (fx= (car (car r1)) 0) (pairp (cdr r1))
+               (let ((r (nth 1 ins)) (s (nth 2 ins)))
+                 (and (not (fx= r s)) (not (fx= r 4)) (not (fx= r 5)) (not (fx= s 4)) (not (fx= s 5))
+                      (xa-be-x64-peep-local-lbl-p (cadr (car r1)))
+                      (xa-be-x64-dcl-sib-load-p (cadr r1) r))))
+        t
+        (xa-be-x64-dcl-has-cand-p r1)))))
+
 ;; Duplicate a single hot-path SIB load into 1..2 cold stub return edges so hot `(1 r s); (0 L); ld(r)` fuses to `ld(s)`.
 ;; Zero-alloc linear prescan: true when `xs` has any `(1 r s); (0 L); <sib-load>` candidate for `xa-be-x64-lv-dup-cold-load`.
 (def- xa-be-x64-dcl-has-cand-p (xs cold-first) -> bool
