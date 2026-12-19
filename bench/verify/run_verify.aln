@@ -3563,9 +3563,36 @@
                "--import-prelude" "--module" "AlienOS.ExtractedAlienFsS2"))
     (vec "AlienFsS2Proofs" 'proof "bench/verify/alien_s/AlienFsS2Proofs.lean" nil nil)))
 
-;; Appends the Alien-S suite to the crypto/OS bridge registry.
+;; Translation Validation Lean 4 proof modules (bench/verify/tv/*.lean, Init-only, 0 sorry, 0 custom axioms).
+(def rv-tv-modules ()
+  (list
+    (vec "TvSemantics" 'proof "bench/verify/tv/TvSemantics.lean" nil nil)
+    (vec "TvStage1" 'proof "bench/verify/tv/TvStage1.lean" nil nil)
+    (vec "TvStage2" 'proof "bench/verify/tv/TvStage2.lean" nil nil)
+    (vec "TvWasmDecode" 'proof "bench/verify/tv/TvWasmDecode.lean" nil nil)
+    (vec "TvStage3Wasm" 'proof "bench/verify/tv/TvStage3Wasm.lean" nil nil)
+    (vec "TvCompose" 'proof "bench/verify/tv/TvCompose.lean" nil nil)
+    (vec "TvMutantsNeg" 'proof "bench/verify/tv/TvMutantsNeg.lean" nil nil)))
+
+;; Exact Init-only import allowlist per Translation Validation module (closes C-16).
+(def rv-tv-allowed-imports (label)
+  (cond
+    ((equal label "TvSemantics.lean") (list "Init"))
+    ((equal label "TvStage1.lean") (list "Init" "TvSemantics"))
+    ((equal label "TvStage2.lean") (list "Init" "TvSemantics"))
+    ((equal label "TvWasmDecode.lean") (list "Init" "TvSemantics"))
+    ((equal label "TvStage3Wasm.lean") (list "Init" "TvSemantics" "TvWasmDecode"))
+    ((equal label "TvCompose.lean")
+     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm"))
+    ((equal label "TvMutantsNeg.lean")
+     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+    ((equal label "TvCert.lean")
+     (list "Init" "TvSemantics" "TvStage1" "TvStage2" "TvWasmDecode" "TvStage3Wasm" "TvCompose"))
+    (t nil)))
+
+;; Appends the Alien-S and Translation Validation suites to the crypto/OS bridge registry.
 (def rv-crypto-modules ()
-  (append (rv-crypto-modules-core) (rv-alien-s-suite)))
+  (append (rv-crypto-modules-core) (append (rv-alien-s-suite) (rv-tv-modules))))
 
 (def rv-crypto-modules-core ()
   (list
@@ -9144,6 +9171,7 @@
                  (mc (cond
                        ((or (not (eq (car cov) 'ok)) scan-mode) cov)
                        ((or (not (null (rv-contract-relpath label)))
+                            (not (null (rv-tv-allowed-imports label)))
                             (equal label "MediaProofs.lean")
                             (equal label "TouchExtractedProof.lean")
                             (equal label "TouchKitExtractedProof.lean")
@@ -10447,6 +10475,22 @@
           (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
          ((null (member "ExtractedAlienFsS2" imps))
           (cons 'err (cat label ": missing mandatory 'import ExtractedAlienFsS2'")))
+         (t (cons 'ok nil)))))
+    ((not (null (rv-tv-allowed-imports label)))
+     (let* ((imps (rv-lean-file-imports raw))
+            (allowed (rv-tv-allowed-imports label))
+            (bad (rv-first-disallowed-import imps allowed)))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-TV Init-only allowlist")))
+         ((equal label "TvCert.lean")
+          (let* ((clean (rv-strip-lean-comments-and-strings raw))
+                 (norm (rv-collapse-ws clean 0 (len clean) nil (strbuf-new (len clean))))
+                 (ok-goal (or (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.x64Abi :=") 0)
+                              (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod AlienTV.a64Abi :=") 0)
+                              (fx>= (s/index-of norm "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=") 0))))
+            (if ok-goal (cons 'ok nil)
+              (cons 'err "TvCert.lean: stripped Lean 4.36.0 code missing exact fully-qualified theorem tv_cert_main soundness goal"))))
          (t (cons 'ok nil)))))
     ((or (s/starts-with label "OsWhole") (s/starts-with label "AlienOsWholeSystem"))
      (let* ((imps (rv-lean-file-imports raw)) (allowed (rv-alienfs-allowed-imports label))
@@ -11927,6 +11971,38 @@
              "EJ6_two_phase_promotion_unaffected_equiv_and_genesis_disjoint"
              "EJ7_physical_wipe_non_forgery"
              "EJ8_constructive_non_vacuity_and_refutation_witnesses")))
+    ((equal label "TvSemantics.lean")
+     (rv-prefix-names "AlienTV."
+       (list "NatMap.find?_insert" "evalAirFn_mono" "airBehav_det" "obsRel_excludes_ub"
+             "obsRel_trap_kind_eq" "obsRel_ret_not_diverge" "obsRel_diverge_not_ret"
+             "obsRefines_trans" "legal_sched_exists" "checkExclusive_iff"
+             "wasm_div_s_min_neg1_traps" "evalSym_normUn" "evalSym_normBin" "evalAirInsts_sym_eq")))
+    ((equal label "TvStage1.lean")
+     (rv-prefix-names "AlienTV." (list "checkStage1Mod_eval_eq" "checkStage1Mod_sound")))
+    ((equal label "TvStage2.lean")
+     (rv-prefix-names "AlienTV."
+       (list "checkStage2Mod_eval_eq" "checkStage2Mod_sound" "checkNativeTcWrite_rejects_65480"
+             "checkNativeTcWrite_rejects_header" "checkParCopy_kills_swap_clobber" "checkParCopy_kills_live_clobber")))
+    ((equal label "TvWasmDecode.lean")
+     (rv-prefix-names "AlienTV."
+       (list "m33a_malformed_skipped_body_rejected" "m33b_rejected_by_decoder" "m33c_rejected_by_decoder")))
+    ((equal label "TvStage3Wasm.lean")
+     (rv-prefix-names "AlienTV."
+       (list "checkWasmMod_eval_eq" "checkWasmMod_sound" "checkWasmUserTcWrite_rejects_4096_compact"
+             "checkWasmUserTcWrite_rejects_header" "checkWasmUserTcWrite_rejects_65480"
+             "checkWasmPrologueFill_rejects_oversized")))
+    ((equal label "TvCompose.lean")
+     (rv-prefix-names "AlienTV."
+       (list "source_to_mir_sound" "source_to_wasm_sound" "source_to_wasm_export_refines")))
+    ((equal label "TvMutantsNeg.lean")
+     (rv-prefix-names "AlienTV."
+       (list "closed_native_pipeline_refines" "closed_wasm_pipeline_refines"
+             "m1_const_fold_bug_universal" "m2_shr_sign_bug_universal" "m3_bce_unsound_universal"
+             "m4_tag_check_dropped_universal" "m5_cse_clobber_universal" "m6_fbip_alias_universal"
+             "m10_wrong_branch_pol_universal" "m12b_direct_call_escape_universal"
+             "m13_flag_clobber_universal" "m16_parcopy_swap_clobber_universal"
+             "m19a_wasm_shr_sign_universal" "m25_wasm_export_ret0_universal")))
+    ((equal label "TvCert.lean") (list "tv_cert_main"))
     ((equal label "OsWholeSystemObligations.lean") (rv-os-whole-obligations-required))
     ((equal label "AlienOsWholeSystemCert.lean") (rv-os-whole-cert-required))
     ((not (null (rv-alien-s-pins-for label)))

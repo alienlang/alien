@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm
+.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -472,7 +472,7 @@ build/alien-compiler-selftest: build/xa_compiler_selftest_all.aln $(compiler-pre
 endif
 
 # Build the native Alien tools (ordered LPT for optimal `make -j` scheduling).
-tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc build/alien-pkg
+tools: build/alien-test build/alien build/alien-tv build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner build/alien-mvc build/alien-pkg
 
 build/xa_cli_all.aln: $(CLI_MODULES) Makefile | build
 	@set -eu; tmp=$$(mktemp build/.xa_cli_all.XXXXXX); \
@@ -715,6 +715,16 @@ PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/s
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
+
+# Native compiled Translation Validation (`--verify-compile`) driver tool.
+TV_CLI_SRCS := tools/tv/alien_tv_driver.aln tools/tv/tv_snap_conv.aln tools/tv/tv_native_bind.aln \
+	tools/tv/tv_wasm_validate.aln \
+	tools/tv/tv_witness_s1.aln tools/tv/tv_witness_s2.aln tools/tv/tv_witness_s3.aln \
+	lib/str.aln lib/sh.aln lib/result.aln lib/crypto.aln lib/crypto_hash.aln \
+	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_ecc_vm.aln
+build/alien-tv: $(TV_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
+	@$(call cached-tool,alien-tv,$(TV_CLI_SRCS) build/alien Makefile,\
+		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --no-macro-cache --lib-dir lib --compiler "$(COMPILER)" --file "$<" --bin "$$staging/tool")
 
 # Keep the generation rule available to native and cold bootstrap builds.
 # An explicit assembly request also checks a newer, independently edited aggregate.
@@ -1297,6 +1307,53 @@ verify-acr: build/alien-compiler build/alien build/alien-run
 	ls bench/verify/acr/*.lean >/dev/null 2>&1 || { echo "ERROR: no bench/verify/acr/*.lean files found" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	printf '%s\n' bench/verify/acr/*.lean | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-acr] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
+
+# Resolve a verified Lean 4.36.0 executable without letting $HOME/.local/bin override a caller's pinned PATH.
+define TV_LEAN_RESOLVE_SH
+ORIG_PATH="$$PATH"; \
+LEAN_EXE=""; \
+if [ -n "$${LEAN:-}" ] && [ -x "$${LEAN}" ]; then LEAN_EXE="$${LEAN}"; fi; \
+if [ -z "$$LEAN_EXE" ]; then \
+	_cand="$$(PATH="$$ORIG_PATH" command -v lean 2>/dev/null || true)"; \
+	if [ -n "$$_cand" ] && "$$_cand" --version 2>/dev/null | grep -Eq 'version 4\.36\.0(,|[[:space:]]|$$)'; then LEAN_EXE="$$_cand"; fi; \
+fi; \
+if [ -z "$$LEAN_EXE" ]; then \
+	for _c in "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" "$$HOME/.local/lean4/bin/lean" "$$HOME/.elan/bin/lean" "$$HOME/.local/bin/lean"; do \
+		if [ -x "$$_c" ] && "$$_c" --version 2>/dev/null | grep -Eq 'version 4\.36\.0(,|[[:space:]]|$$)'; then LEAN_EXE="$$_c"; break; fi; \
+	done; \
+fi; \
+[ -n "$$LEAN_EXE" ] || { echo "ERROR: Lean 4.36.0 not found (pass LEAN=/path/to/lean or put Lean 4.36.0 on PATH)" >&2; exit 1; }; \
+"$$LEAN_EXE" --version | grep -Eq 'version 4\.36\.0(,|[[:space:]]|$$)' || { echo "ERROR: TV gate requires exact Lean 4.36.0 (got: $$($$LEAN_EXE --version))" >&2; exit 1; }; \
+PATH="$$(dirname "$$LEAN_EXE"):$(CURDIR)/build:$$ORIG_PATH:$$HOME/bin:$$HOME/.local/bin"; \
+export TV_LEAN="$$LEAN_EXE"
+endef
+
+# Verify all Lean 4 Translation Validation proofs in bench/verify/tv/*.lean (Init-only, 0 sorry,
+# zero custom axioms, zero native_decide, exact module allowlist, isolated LEAN_PATH, 100% #print axioms).
+verify-tv: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); $(TV_LEAN_RESOLVE_SH); \
+	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
+	for f in \
+		bench/verify/tv/TvSemantics.lean \
+		bench/verify/tv/TvStage1.lean \
+		bench/verify/tv/TvStage2.lean \
+		bench/verify/tv/TvWasmDecode.lean \
+		bench/verify/tv/TvStage3Wasm.lean \
+		bench/verify/tv/TvCompose.lean \
+		bench/verify/tv/TvMutantsNeg.lean; do \
+		[ -f "$$f" ] || { echo "ERROR: missing $$f" >&2; exit 1; }; \
+		echo "[verify-tv] $$f"; \
+		./bench/verify/run_verify.aln --lean "$$LEAN_EXE" --verify-acr-file "$$f" || { echo "ERROR: proof gate rejected $$f" >&2; exit 1; }; \
+	done
+
+# Run Alien Translation Validation suites (CLI/security matrix, 58-vector differential fidelity, Gate A+B negatives, Pilot Groups 1-4).
+# Standalone `make test-tv` is strictly fail-closed on Lean 4.36.0, GNU binutils, qemu-aarch64, and Node.js.
+test-tv: build/alien-compiler build/alien build/alien-tv build/alien-ir-verify build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); $(TV_LEAN_RESOLVE_SH); \
+	build/alien-run --lib-dir lib tests/tv/tv_suite_test.aln; \
+	build/alien-run --lib-dir lib tests/tv/tv_diff_fidelity_test.aln; \
+	build/alien-run --lib-dir lib tests/tv/run_tv_negatives.aln; \
+	build/alien-run --lib-dir lib tests/tv/run_tv_pilots.aln
 
 # Verify the six Init-only AlienMVC safety models with the same proof gate as verify-acr and verify-ml, and the
 # extracted privacy chain: AlienPicPrivacyCert.lean is re-emitted from alienpic_privacy.aln by a driver built from a
@@ -2205,7 +2262,16 @@ check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync check-diffusion
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
+	@set -eu; _miss=""; \
+	for _t in as ld objdump qemu-aarch64 node; do \
+		PATH="$$PATH:$$HOME/bin:/usr/local/bin" command -v "$$_t" >/dev/null 2>&1 || _miss="$$_miss $$_t"; \
+	done; \
+	if [ -z "$$_miss" ]; then \
+		UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory test-tv; \
+	else \
+		echo "[SKIP] check: skipping test-tv runtime-oracle matrix (missing optional tool(s):$$_miss); verify-tv Lean proof gate ran above"; \
+	fi
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
@@ -2349,7 +2415,7 @@ verify-vlm: build/alien-compiler build/alien build/alien-run
 	fi
 
 
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm
+verify: all verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

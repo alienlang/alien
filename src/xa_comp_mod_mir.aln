@@ -1689,16 +1689,31 @@
         (xa-m4b-ir-top-labels (cdr ir) kind (put seen (nth 1 ins) t) (cons (cons (nth 1 ins) kind) acc))
         (xa-m4b-ir-top-labels (cdr ir) kind seen acc)))))
 
-;; Tail-recursively insert `x` into ascending `start-va` list `sorted`, prepending reversed prefix `pre`.
-(def- xa-m4b-ins-item (x sorted pre)
+;; Merge two ascending `start-va` lists preserving legacy later-before-earlier tie order (`<`), 100% tail-recursive.
+(def- xa-m4b-merge-items (a b acc)
   (cond
-    ((null sorted) (xa-rev-prepend pre (list x)))
-    ((fx<= (nth 2 x) (nth 2 (car sorted))) (xa-rev-prepend pre (cons x sorted)))
-    (t (xa-m4b-ins-item x (cdr sorted) (cons (car sorted) pre)))))
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx< (nth 2 (car a)) (nth 2 (car b))) (xa-m4b-merge-items (cdr a) b (cons (car a) acc)))
+    (t (xa-m4b-merge-items a (cdr b) (cons (car b) acc)))))
 
-;; Sort a list of `(name kind start-va extra)` entries by ascending `start-va`.
-(def- xa-m4b-sort-items (xs acc)
-  (if (null xs) acc (xa-m4b-sort-items (cdr xs) (xa-m4b-ins-item (car xs) acc nil))))
+;; Wrap items as singleton runs (tail-recursive) and merge adjacent run pairs (tail-recursive).
+(def- xa-m4b-msort-runs (xs acc)
+  (if (null xs) (reverse acc) (xa-m4b-msort-runs (cdr xs) (cons (list (car xs)) acc))))
+
+(def- xa-m4b-msort-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-m4b-msort-pass (cdr (cdr runs))
+         (cons (xa-m4b-merge-items (car runs) (car (cdr runs)) nil) acc)))))
+
+(def- xa-m4b-msort-loop (runs)
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-m4b-msort-loop (xa-m4b-msort-pass runs nil)))))
+
+;; Sort `(name kind start-va extra)` entries by ascending `start-va` in O(K log K), tie-order-preserving, tail-recursive.
+(def- xa-m4b-sort-items (xs _acc)
+  (xa-m4b-msort-loop (xa-m4b-msort-runs xs nil)))
 
 ;; 32-bit unsigned right-rotate of `x` by `n` bits.
 (def- xa-m4b-rotr32 (x n)
@@ -1820,11 +1835,15 @@
                    ((fx= b1 233) (if same-p nil 'tail))
                    ((and (fx= b2 15) (fx>= b1 128) (fx<= b1 143)) (if same-p nil 'cjmp))
                    (t 'addr))))
-        (if (null kd)
-          em
-          (let* ((cur (get em snm))
-                 (ek (cons kd tnm)))
-            (if (member ek cur) em (put em snm (cons ek cur)))))))))
+        (if (null kd) em (xa-m4b-add-edge-fast em snm kd tnm))))))
+
+;; O(1) indexed-map edge insert preserving exact insertion order for `xa-m4b-fmt-items`.
+(def- xa-m4b-add-edge-fast (em snm kd tnm)
+  (let* ((ent (get em snm))
+         (sm (if (pairp ent) (car ent) (map)))
+         (ls (if (pairp ent) (cdr ent) nil))
+         (kstr (xa-cat3 (str kd) ":" tnm)))
+    (if (has sm kstr) em (put em snm (cons (put sm kstr t) (cons (cons kd tnm) ls))))))
 
 ;; Walk a chunk vector's relocation list `(idx . (lbl . next-off))` and record code edges in `em`.
 (def- xa-m4b-chunk-edges-loop (rels cvbase elf vbase items-v nitems tbl em)
@@ -1920,11 +1939,7 @@
                    ((eq kd 'tail) (if same-p nil 'tail))
                    ((eq kd 'cjmp) (if same-p nil 'cjmp))
                    (t 'addr))))
-        (if (null k1)
-          em
-          (let* ((cur (get em snm))
-                 (ek (cons k1 tnm)))
-            (if (member ek cur) em (put em snm (cons ek cur)))))))))
+        (if (null k1) em (xa-m4b-add-edge-fast em snm k1 tnm))))))
 
 ;; Walk normalized MIR instructions of user item `snm` and record all code edges (including backward calls) in `em`.
 (def- xa-m4b-user-ir-edges (snm insts items-v nitems tbl em)
@@ -1969,8 +1984,7 @@
     (let* ((it (car items)) (nm (nth 0 it)) (kd (nth 1 it)) (fo (fx- (nth 2 it) vbase)) (fe (fx- (nth 3 it) vbase)))
       (xa-m4b-collect-rt-self-calls (cdr items) elf vbase
         (if (and (eq kd 'rt) (xa-m4b-rt-has-self-call-p elf fo fo fe))
-          (let ((cur (get em nm)) (ek (cons 'call nm)))
-            (if (member ek cur) em (put em nm (cons ek cur))))
+          (xa-m4b-add-edge-fast em nm 'call nm)
           em)))))
 
 ;; Format `(edges (kind "callee") ...)` for one item.
@@ -2012,7 +2026,8 @@
     (let* ((it (car items))
            (nm (nth 0 it)) (kd (nth 1 it)) (st (nth 2 it)) (en (nth 3 it))
            (ex (nth 4 it)) (sh (nth 5 it))
-           (es (xa-m4b-fmt-edges (reverse (get edges-m nm)) (list " (edges")))
+           (ee (get edges-m nm))
+           (es (xa-m4b-fmt-edges (reverse (if (pairp ee) (cdr ee) nil)) (list " (edges")))
            (line
              (cond
                ((eq kd 'stub)
@@ -2730,3 +2745,132 @@
                     (let ((pf (xa-air-opt-h-def-proven-fact op args))) (if (null pf) nil (xa-air-opt-h-mv-pick-fact-pub (list pf)))))
                    (t nil))))))))
       (t nil))))
+
+;;; ============================================================================
+;;; Translation Validation (`--verify-compile`) On-Path Snapshot Hooks
+;;; ============================================================================
+
+;; Internal TV bundle directory from `--verify-ir-tv-dir <dir>` after `--` (zero `/proc/self/environ` probes!).
+(def- xa-tv-argv-dir (av)
+  (cond ((not (pairp av)) nil)
+        ((and (equal (car av) "--verify-ir-tv-dir") (pairp (cdr av)) (stringp (car (cdr av))) (fx> (len (car (cdr av))) 0)) (car (cdr av)))
+        (t (xa-tv-argv-dir (cdr av)))))
+(def xa-tv-dump-dir () (!io !try) (xa-tv-argv-dir (xa-cli-argv-after-dd)))
+(def xa-tv-write (rel txt) (!fs !io !try)
+  (let ((d (xa-tv-dump-dir))) (if (null d) nil (progn (write-file (xa-cat3 d "/" rel) txt) nil))))
+(def xa-tv-hmod-ref-str (cmod top-fn attr)
+  (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
+         (hm0 (if (xa-air-err-p lr) nil (cdr lr)))
+         (hm (cond ((null hm0) nil) ((stringp attr) (xa-obj-add-fn-attr-mod hm0 attr)) (t hm0))))
+    (if (null hm) nil (xa-air-print-mod hm))))
+(def xa-tv-dump-hmod-ref (cmod top-fn attr) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (let ((s (xa-tv-hmod-ref-str cmod top-fn attr))) (if (null s) nil (xa-tv-write "tv_hmod_src.sexp" s)))))
+(def- xa-tv-fmt-flm (ks flm acc)
+  (if (null ks) (xa-join-rev (cons ")" acc))
+    (let* ((k (car ks)) (v (get flm k)))
+      (xa-tv-fmt-flm (cdr ks) flm
+        (if (and (stringp k) (pairp v) (stringp (nth 0 v)))
+          (cons (xa-cat5 " (\"" (xa-json-esc-str k) "\" \"" (xa-json-esc-str (nth 0 v)) "\")") acc) acc)))))
+(def xa-tv-dump-lmod (lmod fn-lbl-map top-fn arch-str) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (progn
+      (xa-tv-write "tv_lmod.sexp" (xa-air-print-mod lmod))
+      (xa-tv-write "tv_meta.sexp"
+        (xa-cat5 "(tv-meta-v1 (arch \"" arch-str "\") (top-fn \"" (xa-json-esc-str (if (stringp top-fn) top-fn ""))
+          (xa-cat3 "\") " (xa-tv-fmt-flm (map-keys fn-lbl-map) fn-lbl-map (list "(fn-lbl-map")) ")\n"))))))
+(def- xa-tv-fmt-symtab (ks tbl acc)
+  (if (null ks) (xa-join-rev (cons ")" acc))
+    (let* ((k (car ks)) (v (get tbl k)))
+      (xa-tv-fmt-symtab (cdr ks) tbl
+        (if (and (stringp k) (numberp v)) (cons (xa-cat5 " (\"" (xa-json-esc-str k) "\" " (str v) ")") acc) acc)))))
+(def- xa-tv-x64-compact-irs (irs acc)
+  (if (null irs) acc
+    (let* ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts (car irs))))
+           (flbl (if (and (pairp ninsts) (pairp (car ninsts)) (fx= (car (car ninsts)) 0) (stringp (nth 1 (car ninsts)))) (nth 1 (car ninsts)) "")))
+      (xa-tv-x64-compact-irs (cdr irs) (if (equal flbl "") acc (put acc flbl ninsts))))))
+(def- xa-tv-concat-irs (irs acc)
+  (if (null irs) (reverse acc) (xa-tv-concat-irs (cdr irs) (xa-rev-prepend (car irs) acc))))
+
+(def xa-tv-dump-x64-img (res) (!fs !io !try)
+  (let ((d (xa-tv-dump-dir)))
+    (if (null d) nil
+      (let* ((elf-b (at res 1)) (hmod (at res 2)) (lmod (at res 3)) (user-irs (at res 4)) (flm (at res 5))
+             (modf (at res 6)) (top-fn (at res 7)) (pre-init (at res 8)) (parts (at res 9)) (rtdata (at res 10))
+             (udata (at res 11)) (s2 (at res 12)) (bclo-f (at res 13)) (jit-s (at res 14)) (sstf (at res 15))
+             (o2-p (at res 16)) (lfuncs (xa-air-mod-funcs lmod)) (tbl3 (at parts 1))
+             (jtbl-m (xa-m4b-jtbls-to-map (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata modf) nil nil (map) nil) (map)))
+             (smir (xa-m4b-fmt-lfuncs-mir lfuncs flm (xa-tv-x64-compact-irs user-irs (map)) jtbl-m (xa-cmod-xcmdata modf) (cons "(\n" nil)))
+             (init-quos (reverse (xa-cmod-xcmquos pre-init)))
+             (init-args (list (xa-cmod-xcmid pre-init) top-fn (not (null (xa-cmod-xcmtops pre-init)))
+                          (reverse (xa-cmod-xcmsymord pre-init)) (reverse (xa-cmod-xcmbigord pre-init))
+                          (if (null init-quos) nil (reverse (xa-cmod-xcmstrord pre-init))) init-quos))
+             (raw-it (xa-m4b-img-collect-items (nth 6 s2) (nth 7 s2) (nth 5 s2) lfuncs flm (xa-be-x64-fpx-user-table)
+                       tbl3 (fx+ 4194304 (at parts 2))))
+             (core-r (xa-air-rt-compact-core-roots))
+             (ctx (vec 'rt-air-ctx elf-b tbl3 (at parts 2) (at parts 3) (at parts 4) (at parts 5) bclo-f jit-s rtdata udata 0
+                    raw-it core-r (xa-air-m4b-tmpl-err-roots core-r nil) nil (nth 2 sstf) user-irs init-args)))
+        (xa-tv-dump-lmod lmod flm top-fn "x86-64")
+        (xa-tv-write "tv_x64_rt_air.sexp"
+          (xa-cat5 (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2-p " \"air-m4b-o2\"" " \"air-m4b\"") "\n" (xa-air-print-mod hmod))
+            "\n" (xa-air-print-mod lmod) "\n" (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n")))
+        (xa-tv-write "tv_x64_data.sexp" (format-sexp (list 'tv-x64-data-v1 (list 'udata udata) (list 'rtdata rtdata))))
+        (xa-emit-raw-ir-gas-to (xa-tv-concat-irs user-irs nil) (cat d "/tv_x64_user.s"))
+        (xa-tv-write "tv_x64_img.sexp"
+          (xa-cat5 "(tv-x64-img-v1 (codeend " (str (at parts 2)) ") (dataoff " (str (at parts 3))
+            (xa-cat5 ") (datasz " (str (at parts 4)) ") (dmemsz " (str (at parts 5))
+              (xa-cat3 ") " (xa-tv-fmt-symtab (map-keys tbl3) tbl3 (list "(symtab")) ")\n"))))))))
+
+(def xa-tv-finish-x64-res (res) (!fs !io !try)
+  (cond
+    ((and (vecp res) (eq (at res 0) 'tv-x64-pkg))
+     (let ((inner (at res 1)) (hsrc (at res 2)))
+       (if (stringp hsrc) (xa-tv-write "tv_hmod_src.sexp" hsrc) nil)
+       (xa-tv-dump-x64-img inner)
+       (at inner 1)))
+    ((and (vecp res) (eq (at res 0) 'tv-x64-res)) (progn (xa-tv-dump-x64-img res) (at res 1)))
+    (t res)))
+
+(def xa-tv-dump-a64-irs (lmod entries) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (xa-tv-write "tv_a64_mir.sexp"
+      (xa-cat5 "(xa-air-a64-mir-dump \"a64\" nil\n" (xa-air-print-mod lmod) "\n(\n"
+        (xa-join-rev (cons "))\n" (reverse entries))) ""))))
+
+(def xa-tv-finish-a64-res (res) (!fs !io !try)
+  (if (and (vecp res) (eq (at res 0) 'tv-a64-res))
+    (progn (xa-tv-dump-lmod (at res 2) (at res 3) (at res 4) "aarch64")
+           (xa-tv-dump-a64-irs (at res 2) (at res 5))
+           (at res 1))
+    res))
+
+(def- xa-tv-map-alist (ks m acc)
+  (if (null ks) (reverse acc) (xa-tv-map-alist (cdr ks) m (cons (list (car ks) (get m (car ks))) acc))))
+
+(def xa-tv-dump-wasm-meta (ufns mc6 gcomp segs amap ffi-base ffi-limit mmap-base init-pages max-pages top-fn exps lib-p lib-pfx fn-nms t-fns r-exps dbg shake-p) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (let* ((wd (get mc6 "tv-wasm-data")) (d-all (if (pairp wd) (car wd) nil)) (d-al (if (pairp wd) (cdr wd) (map)))
+           (gs0 (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
+           (gremap (if (or (not shake-p) (and (not (null dbg)) (fx> (xa-obj-wasm-len gs0) 128)))
+                     (map) (xa-obj-wasm-pp-gremap gs0 t-fns r-exps)))
+           (use-le (xa-be-wasm-uses-leaf-err-p mc6))
+           (cm (get mc6 "cmod")) (nogc (get mc6 "mcu-nogc")) (promo-m (get mc6 "promo-m"))
+           (ovf-sid (if (and use-le (null nogc) (not (null cm))) (xa-sb-get-val (xa-be-wasm-msg-i64ovf-raw) (xa-cmod-xcmstrs cm)) nil))
+           (pfx-sid (if (not (null ovf-sid)) (xa-sb-get-val "LispError: " (xa-cmod-xcmstrs cm)) nil))
+           (reuse-p (and (not (null ovf-sid)) (not (null pfx-sid)))))
+      (xa-tv-write "tv_wasm_meta.sexp"
+        (format-sexp
+          (list 'tv-wasm-meta-v1 (list 'arch "wasm32") (list 'top-fn (if (stringp top-fn) top-fn "")) (list 'lib-p (not (null lib-p))) (list 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
+            (list 'use-le use-le) (list 'reuse-p reuse-p) (list 'ovf-sym (if reuse-p (xa-obj-sym "xstr_" ovf-sid cm) "rt_wasm_msg_i64ovf")) (list 'pfx-sym (if reuse-p (xa-obj-sym "xstr_" pfx-sid cm) "")) (list 'ovf-raw-len (if reuse-p (fx+ (len (xa-be-wasm-msg-i64ovf-raw)) 1) 0))
+            (list 'tc-size (if (not (null (get mc6 "compact-tc"))) 4096 65536)) (list 'shadow-lo (xa-be-wasm-shadow-lo-mc mc6)) (list 'shadow-hi (xa-be-wasm-shadow-hi mc6)) (list 'outbuf (xa-be-wasm-outbuf mc6)) (list 'outbuf-cap (xa-be-wasm-outbuf-cap mc6))
+            (list 'lasterr (xa-be-wasm-lasterr mc6)) (list 'scratch (xa-be-wasm-scratch mc6)) (list 'data-base (xa-be-wasm-data-base mc6)) (list 'ffi-base ffi-base) (list 'ffi-limit ffi-limit) (list 'mmap-base mmap-base) (list 'init-pages init-pages) (list 'max-pages max-pages)
+            (list 'n-ufns (xa-list-len ufns)) (list 'n-exps (xa-list-len exps)) (list 'n-segs (xa-list-len segs)) (list 'n-globals (xa-list-len (nth 0 gcomp))) (list 'gremap (xa-tv-map-alist (map-keys gremap) gremap nil))
+            (list 'exports (nth 2 gcomp)) (list 'exps exps) (list 'fn-names fn-nms) (list 'amap (xa-tv-map-alist (map-keys amap) amap nil)) (list 'daliases (xa-tv-map-alist (map-keys d-al) d-al nil)) (list 'data-all d-all) (list 'promo-keys (if (mapp promo-m) (map-keys promo-m) nil))))))))
+
+(def xa-tv-finish-wasm-res (res) (!fs !io !try)
+  (if (and (vecp res) (eq (at res 0) 'tv-wasm-res))
+    (progn
+      (xa-tv-dump-wasm-meta (at res 2) (at res 3) (at res 4) (at res 5) (at res 6) (at res 7) (at res 8) (at res 9)
+        (at res 10) (at res 11) (at res 12) (at res 13) (at res 14) (at res 15) (at res 16) (at res 17) (at res 18) (at res 19) (at res 20))
+      (at res 1))
+    res))

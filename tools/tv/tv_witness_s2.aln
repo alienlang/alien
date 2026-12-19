@@ -1,0 +1,22 @@
+;;; tools/tv/tv_witness_s2.aln -- Untrusted-Data Stage 2 Witness Synthesizer (O(N) line scanner!)
+
+(module tv_witness_s2
+  (import str :as s)
+  (export synth-stage2-witness)
+
+  (def- scan-fn-lines ((lns (list str)) (acc (list str))) -> (list str)
+    (if (null lns) (reverse acc)
+      (let* ((ln (s/trim (car lns))) (n (len ln)))
+        (scan-fn-lines (cdr lns)
+          (if (and (fx> n 7) (equal (sub ln 0 6) "(func "))
+            (let* ((rest (sub ln 6 n)) (sp (s/index-of rest " ")))
+              (if (fx> sp 0) (cons (sub rest 0 sp) acc) acc))
+            acc)))))
+
+  (def- fmt-frames ((fns (list str)) (acc (list str))) -> (list str)
+    (if (null fns) (reverse acc) (fmt-frames (cdr fns) (cons (cat "(\"" (car fns) "\" frameless)") acc))))
+
+  (def synth-stage2-witness ((lmod-txt str) (arch str)) -> str
+    (let* ((fns (scan-fn-lines (s/split-lines lmod-txt) nil))
+           (ents (fmt-frames fns nil)))
+      (cat "(tv-wit-v1 (stage 2) (arch \"" arch "\") (frames (" (string-join ents " ") ")))\n"))))

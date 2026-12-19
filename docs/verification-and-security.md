@@ -495,10 +495,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **246** Lean 4 proof files prove **10,940 public / 14,194 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **253** Lean 4 proof files prove **11,074 public / 14,515 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
-- **Runtime, ML, crypto, MVC, Zstd, Checked Codec Emitter & TV x86-64:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-tv-x86`
+- **Runtime, TV, ML, crypto, MVC, Zstd, Checked Codec Emitter & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-tv-x86`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU & AlienVLM:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
@@ -751,7 +751,13 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 18
   - **Total Theorems:** 47
   - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from [`lib/codec_emit.aln`](../lib/codec_emit.aln) via [`check-codec-extraction.aln`](../bench/verify/codec/check-codec-extraction.aln), Init-only Lean 4.36.0 proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), standalone multi-token exact size & 67,107,129-byte bound (`extracted_lz4_size_exact_and_bounded`), periodic overlapping match equivalence, extension-byte continuation non-zero lemma, 61-bit fixnum no-wrap (`aval_check_lit_span_no_wrap`), independent RFC 8878 Section 3.1.1.5 distance & atomic Zstd `ZstdSeqStep` repeat-offset and block-cap bounds (`extracted_zstd_resolve_dist_rfc8878`, `extracted_zstd_atomic_step_rfc8878`), and bad-token rejection (`extracted_bad_tokens_rejected`), 100% `#print axioms`-audited, plus Gate 8a `-O1`/`-O2 --strict-types` adversarial fuzzing, 64 KiB/1 MiB/8 MiB linear O(N) zero-copy affine `!u8-vec` literal-only & match-plan GC allocation verification, and 15/15 constructively refuted non-equivalent semantic mutant kills `M1..M15` plus runtime dual-oracle `M4` wraparound check via [`test-codec-mutants.aln`](../bench/verify/codec/test-codec-mutants.aln); inspired by the heuristic-planner vs verified-emitter architecture of `anthropics/rattle`; see [Vector Tails, Alias-Guarded Promotion & Checked Codec Emitters](ALIEN-VEC-TAILS-ALIAS-DESIGN.md))
-- **Alien TV Stage-3 x86-64 Subset Semantics & Packed ELF64 Model (`bench/verify/tv/`):**
+- **Translation Validation (`--verify-compile`, `bench/verify/tv/`):**
+  - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvCompose`, `TvMutantsNeg`)
+  - **Files:** 7
+  - **Public Theorems:** 134
+  - **Total Theorems:** 321
+  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR and AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, and 12 universal whole-checker mutant impossibility proofs; `0 sorry`, `0 native_decide`, 134/134 `#print axioms` audited; see [Translation Validation](TRANSLATION-VALIDATION.md) and [Translation Validation Design](ALIEN-TV-DESIGN.md))
+- **Alien TV Stage-3 x86-64 Subset Semantics & Packed ELF64 Model (`bench/verify/tv/x86/`):**
   - **Directory / Files:** [`bench/verify/tv/x86/`](../bench/verify/tv/x86/) (`X64Syntax`, `X64Decode`, `X64Encode`, `X64Sem`, `X64Elf`, `X64Mir`)
   - **Files:** 6
   - **Public Theorems:** 67
@@ -771,9 +777,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-diffusion` (also run by `make verify` and `make check`; Init-only Lean 4.37.1 proofs covering FlowMatchEuler shifted sigma monotonicity, DDIM leading bounds, diffusers-exact DPM-Solver++ 2M linspace bounds and terminal-first order-1 safety, FLUX 2x2 latent pack/unpack bijections, DiT patchify/unpatchify bijections, 3-axis RoPE validity, CFG batch disjointness, 256-byte slab alignment, pairwise phase-overlap disjointness, and concrete VAE mid-block QKV launch-extent bounds; `0 sorry`, 23/23 `#print axioms` audited; see [AlienDiffusion](ALIEN-DIFFUSION.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **246**
-  - **Public Theorems:** **10,940**
-  - **Total Theorems:** **14,194**
+  - **Files:** **253**
+  - **Public Theorems:** **11,074**
+  - **Total Theorems:** **14,515**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

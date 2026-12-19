@@ -911,6 +911,22 @@
         (t opts)))
     opts))
 
+(def- xac-has-tv-flag-p (xs)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") nil)
+    ((or (equal (car xs) "--verify-compile")
+         (equal (car xs) "--tv-emit-cert")
+         (equal (car xs) "--verify-compile-fn")
+         (equal (car xs) "--verify-compile-stage")
+         (equal (car xs) "--tv-lean")
+         (equal (car xs) "--tv-lean-sha256")
+         (equal (car xs) "--tv-timeout")
+         (equal (car xs) "--tv-no-cache")) t)
+    ((xac-opt-takes-val-p (car xs))
+     (if (pairp (cdr xs)) (xac-has-tv-flag-p (cdr (cdr xs))) nil))
+    (t (xac-has-tv-flag-p (cdr xs)))))
+
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (let* ((t0 (sys-time-ns))
@@ -925,6 +941,15 @@
            (xac-ux-rpc-worker (cadr args) ms (equal (list-head-or (cdr (cdr (cdr args))) nil) "pipe"))
            1)))
       ((null args) (xac-err "no arguments given (use --help for usage)"))
+      ((xac-has-tv-flag-p args)
+       (let* ((dir (xac-real-self-dir argv0))
+              (tv-bin (xac-path-join dir "alien-tv")))
+         (if (null (sys-stat tv-bin))
+           (progn (print-err (cat "ERROR: alien-tv binary not found at " tv-bin " (run make tools)")) 3)
+           (let ((res (sys-exec (cons tv-bin args) "")))
+             (if (> (len (at res 1)) 0) (xac-write-stdout (at res 1)) nil)
+             (if (> (len (at res 2)) 0) (print-err (at res 2)) nil)
+             (at res 0)))))
       (t
        (xac-let-ok-with (e (if (xac-list-contains-p args "--json")
                              (xac-emit-json-err "cli" e 1 t0)
@@ -935,6 +960,8 @@
                 (ir-err (xac-verify-ir-conflict-err opts0))
                 (pre-err
                  (cond
+                   ((get opts0 "verify-compile")
+                    (cons "tv-cli" "--verify-compile must be handled by alien-tv"))
                    ((get opts0 "help") nil)
                    ((and (get opts0 "lean") (get opts0 "alien-s"))
                     (xac-lean-alien-s-pre-err opts0))
@@ -984,7 +1011,7 @@
                     (xac-mt-conflict-err opts0))
                    (t nil))))
            (if (not (null pre-err))
-             (xac-err-opts opts0 (car pre-err) (cdr pre-err) 1 t0)
+             (xac-err-opts opts0 (car pre-err) (cdr pre-err) (if (equal (car pre-err) "tv-cli") 2 1) t0)
              (let* ((opts1 (xac-apply-lse-env opts0))
                     (mres (xac-mat-keys (if (get opts1 "fmt-in-place")
                                           (list "file-arg" "aln-file-arg" "jit-aln")
