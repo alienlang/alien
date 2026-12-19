@@ -1,0 +1,706 @@
+;;; tools/scripts/perf_guard/bloat.aln -- Repo-wide component anti-bloat scanners for Perf-Guard v3.
+;;; Measures downward-only LOC/byte budgets across lib/ subsystems, tools/, tests/, ext/* components,
+;;; and the ext/ml/alien_ml_rt.c single-TU local #include footprint without invoking Python or gcc.
+
+(module perf_guard.bloat
+  (export ext-source-p classify-lib-subsys sum-lib-subsystems
+          collect-includes safe-rel-include-p strip-dot-slash
+          scan-ext-ml-tu-bytes scan-dir-source-stats scan-tests-loc
+          collect-repo-bloat)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import perf_guard.catalog :as pgc)
+  (import perf_guard.formats :as pgf)
+
+  ;; ===========================================================================
+  ;; lib/ subsystem classifier (O(N) single pass over already-scanned lib_recs)
+  ;; ===========================================================================
+
+  ;; Maps a relative path under lib/ (e.g. "ml/foo.aln", "os_net.aln") to its subsystem metric id, or "".
+  (def classify-lib-subsys ((rel str)) -> str
+    (cond
+      ((s/starts-with rel "ml/") "size.lib_ml.loc")
+      ((or (s/starts-with rel "os/") (s/starts-with rel "os_") (equal rel "os.aln")) "size.lib_os.loc")
+      ((s/starts-with rel "audio_rt/") "size.lib_audio_rt.loc")
+      ((s/starts-with rel "browser/") "size.lib_browser.loc")
+      ((s/starts-with rel "dw/") "size.lib_dw.loc")
+      ((or (s/starts-with rel "touch/") (s/starts-with rel "touch_kit/")) "size.lib_touch.loc")
+      ((s/starts-with rel "db_mobile/") "size.lib_db_mobile.loc")
+      ((s/starts-with rel "db/") "size.lib_db.loc")
+      ((s/starts-with rel "mvc/") "size.lib_mvc.loc")
+      ((s/starts-with rel "web/") "size.lib_web.loc")
+      ((or (s/starts-with rel "crypto/") (s/starts-with rel "crypto_") (equal rel "crypto.aln")) "size.lib_crypto.loc")
+      ((s/starts-with rel "ml_mobile/") "size.lib_ml_mobile.loc")
+      (t "")))
+
+  ;; Initializes a zeroed map keyed by every metric id in ids.
+  (def- zero-count-map ((ids (list str)) (acc any)) -> any
+    (if (null ids) acc (zero-count-map (cdr ids) (put acc (car ids) 0))))
+
+  ;; Accumulates #(name lines rel) lib records into a map of subsystem metric id -> total LOC.
+  (def- sum-lib-subsys-loop ((recs (list any)) (acc any)) -> any
+    (if (null recs)
+      acc
+      (let* ((r (car recs))
+             (rel (if (fx>= (len r) 3) (at r 2) (at r 0)))
+             (k (classify-lib-subsys rel)))
+        (sum-lib-subsys-loop (cdr recs)
+                             (if (equal k "") acc (put acc k (fx+ (or (get acc k) 0) (at r 1))))))))
+
+  ;; Computes per-subsystem LOC totals across all 12 lib/ subsystems from check-file-caps lib_recs.
+  (def sum-lib-subsystems ((recs (list any))) -> any
+    (sum-lib-subsys-loop recs (zero-count-map (pgc/lib-subsystem-ids) (map))))
+
+  ;; ===========================================================================
+  ;; Fail-closed lstat & source directory scanning (prunes build/.git/__pycache__)
+  ;; ===========================================================================
+
+  ;; True when any path component in p exceeds NAME_MAX (255).
+  (def- path-too-long-loop ((p str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((sl (bytes-find-byte-in p i n 47))
+             (e (if (fx< sl 0) n sl)))
+        (cond
+          ((fx> (fx- e i) 255) t)
+          ((fx< sl 0) nil)
+          (t (path-too-long-loop p (fx+ sl 1) n))))))
+
+  ;; True when path p exceeds PATH_MAX (4096) or has any component exceeding NAME_MAX (255).
+  (def- path-too-long-p ((p str)) -> bool
+    (or (fx>= (len p) 4096) (path-too-long-loop p 0 (len p))))
+
+  ;; Calls sys-lstat on an already length-validated path, returning #('ok st) | #('missing nil) | #('err msg).
+  (def- lstat-checked ((p str)) -> (vec any) (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+      (cond
+        ((not (eq (at tr 0) 'ok)) (vec 'err (cat "lstat error on " p ": " (str (at tr 1)))))
+        ((null (at tr 1)) (vec 'missing nil))
+        (t (vec 'ok (at tr 1))))))
+
+  ;; Calls sys-lstat distinguishing success (#('ok st)), absence (#('missing nil)), and OS/path-length errors (#('err msg)).
+  ;; Guards PATH_MAX/NAME_MAX explicitly because sys-lstat collapses ENAMETOOLONG/ENOTDIR to nil.
+  (def- lstat-raw ((p str)) -> (vec any) (!fs-ro !try)
+    (if (path-too-long-p p)
+      (vec 'err (cat "path exceeds PATH_MAX/NAME_MAX: " p))
+      (lstat-checked p)))
+
+  ;; Reads a verified regular file under a quiescent-checkout assumption: rejects non-regular/symlink/FIFO via
+  ;; pre-read lstat and re-verifies full sys-lstat tuple equality (size, mtime, mode, is-dir) + byte count after read.
+  (def- read-verified-reg ((p str) (st any)) -> (vec any) (!fs-ro !try)
+    (if (not (pgf/lstat-reg-p st))
+      (vec nil "" (cat "not a regular file: " p))
+      (let ((tr (xa-try (lambda () -> str (read-file p)))))
+        (if (not (eq (at tr 0) 'ok))
+          (vec nil "" (cat "cannot read " p))
+          (let* ((raw (at tr 1))
+                 (r2 (lstat-raw p)))
+            (if (and (eq (at r2 0) 'ok) (pgf/lstat-reg-p (at r2 1))
+                     (equal st (at r2 1)) (fx= (len raw) (car (at r2 1))))
+              (vec t raw "")
+              (vec nil "" (cat "file changed during scan: " p))))))))
+
+  ;; True when str p ends with any suffix in sfxs.
+  (def- has-any-sfx-p ((p str) (sfxs (list str))) -> bool
+    (cond
+      ((null sfxs) nil)
+      ((s/ends-with p (car sfxs)) t)
+      (t (has-any-sfx-p p (cdr sfxs)))))
+
+  ;; Source-file extension allowlist for ext/* trees (covers native, GPU/CUDA/Metal, mobile, web/ESM/HTML/CSS, and Alien).
+  (def ext-source-p ((path str)) -> bool
+    (has-any-sfx-p path
+                   (list ".aln" ".c" ".h" ".cu" ".cuh" ".cpp" ".cc" ".hpp" ".metal"
+                         ".m" ".mm" ".swift" ".java" ".kt"
+                         ".js" ".mjs" ".cjs" ".ts" ".mts" ".cts" ".html" ".css"
+                         ".S" ".s" ".py" ".sh")))
+
+  ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ dirs; returns #(ok_bool paths err_msg).
+  ;; Includes all `-type l` symlinks (even suffixless directory symlinks) so lstat validation fails closed on every link/FIFO.
+  (def- find-pruned-files ((dir str) (aln-only bool)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((st (lstat-raw dir)))
+      (if (not (and (eq (at st 0) 'ok) (pgf/lstat-dir-p (at st 1))))
+        (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
+        (let* ((darg (pgf/find-dir-arg dir))
+               (argv (if aln-only
+                       (list "find" "-P" darg "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git"
+                             "-o" "-name" "__pycache__" ")" "-prune" ")" "-o"
+                             "(" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" "*.aln" ")" ")" "-print0" ")")
+                       (list "find" "-P" darg "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git"
+                             "-o" "-name" "__pycache__" ")" "-prune" ")" "-o"
+                             "(" "-not" "-type" "d" "-print0" ")")))
+               (r (sh/exec-cmd argv "")))
+          (if (fx= (at r 0) 0)
+            (vec t (pgf/split-nul (at r 1) 0 nil) "")
+            (vec nil nil (cat "find failed on " dir " (rc=" (str (at r 0)) "): " (s/trim (at r 2)))))))))
+
+  ;; Reads enumerated entries via lstat-raw + read-verified-reg; always rejects symlinks/non-regular entries even before extension filtering.
+  (def- scan-paths-loc-bytes ((paths (list str)) (filter-ext bool) (loc i64) (byt i64)) -> (vec any) (!fs-ro !try)
+    (if (null paths)
+      (vec t loc byt "")
+      (let* ((p (car paths))
+             (lr (lstat-raw p)))
+        (cond
+          ((not (eq (at lr 0) 'ok))
+           (vec nil -1 -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "missing during scan: " p))))
+          ((not (pgf/lstat-reg-p (at lr 1)))
+           (vec nil -1 -1 (cat "not a regular file: " p)))
+          ((and filter-ext (not (ext-source-p p)))
+           (scan-paths-loc-bytes (cdr paths) filter-ext loc byt))
+          (t
+           (let ((rr (read-verified-reg p (at lr 1))))
+             (if (at rr 0)
+               (let ((raw (at rr 1)))
+                 (scan-paths-loc-bytes (cdr paths) filter-ext
+                                       (fx+ loc (pgf/count-lines raw 0 0)) (fx+ byt (len raw))))
+               (vec nil -1 -1 (at rr 2)))))))))
+
+  ;; Scans a source directory (pruning build/.git/__pycache__); returns #(ok_bool loc bytes err_msg).
+  (def scan-dir-source-stats ((dir str) (aln-only bool)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((fr (find-pruned-files dir aln-only)))
+      (if (at fr 0)
+        (scan-paths-loc-bytes (at fr 1) (not aln-only) 0 0)
+        (vec nil -1 -1 (at fr 2)))))
+
+  ;; Sums #(ok_bool loc bytes err_msg) across multiple component directories; fails closed on first error.
+  (def- sum-dirs-stats ((dirs (list str)) (aln-only bool) (loc i64) (byt i64)) -> (vec any) (!io !fs-ro !exec !try)
+    (if (null dirs)
+      (vec t loc byt "")
+      (let ((r (scan-dir-source-stats (car dirs) aln-only)))
+        (if (at r 0)
+          (sum-dirs-stats (cdr dirs) aln-only (fx+ loc (at r 1)) (fx+ byt (at r 2)))
+          r))))
+
+  ;; Scans total .aln LOC under root/tests (pruning build/.git); returns #(ok_bool loc err_msg).
+  (def scan-tests-loc ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((r (scan-dir-source-stats (cat root "/tests") t)))
+      (vec (at r 0) (at r 1) (at r 3))))
+
+  ;; ===========================================================================
+  ;; Streaming O(N) ISO C11 Phase 1+2+3 `#include "..."` extractor
+  ;; ===========================================================================
+
+  ;; Advances index i past repeated leading "./" prefixes in O(N), then slices once.
+  (def- strip-dot-slash-idx ((p str) (i i64) (n i64)) -> i64
+    (if (and (fx<= (fx+ i 2) n) (fx= (at p i) 46) (fx= (at p (fx+ i 1)) 47))
+      (strip-dot-slash-idx p (fx+ i 2) n)
+      i))
+
+  ;; Strips repeated leading "./" prefixes from p in strictly linear O(N) time (single slice).
+  (def strip-dot-slash ((p str)) -> str
+    (let* ((n (len p))
+           (i (strip-dot-slash-idx p 0 n)))
+      (if (fx= i 0) p (sub p i n))))
+
+  ;; True when include path is strictly relative within the component dir (rejects empty, /, \, .., /./, and //).
+  (def safe-rel-include-p ((inc str)) -> bool
+    (let ((p (strip-dot-slash inc)))
+      (and (not (equal p ""))
+           (not (s/starts-with p "/"))
+           (not (s/ends-with p "/"))
+           (not (s/contains p "\\"))
+           (not (s/contains p "//"))
+           (not (equal p "."))
+           (not (s/ends-with p "/."))
+           (not (s/contains p "/./"))
+           (not (equal p ".."))
+           (not (s/starts-with p "../"))
+           (not (s/ends-with p "/.."))
+           (not (s/contains p "/../")))))
+
+  ;; True when byte b is a C/C++ identifier character ([A-Za-z0-9_$] or UTF-8 byte >= 128).
+  (def- ident-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95)
+        (fx= b 36)
+        (fx>= b 128)))
+
+  ;; True when byte b is an ASCII decimal digit [0-9].
+  (def- digit-byte-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when byte b is C11 horizontal whitespace (space, tab, VT, FF) after Phase-1 line-ending normalization.
+  (def- hws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 11) (fx= b 12)))
+
+  ;; Maps the third byte of an ISO C11 5.2.1.1 trigraph (`??x`) to its translated ASCII byte, or -1 if not a trigraph.
+  (def- trigraph-byte ((b i64)) -> i64
+    (cond
+      ((fx= b 61) 35)
+      ((fx= b 40) 91)
+      ((fx= b 47) 92)
+      ((fx= b 41) 93)
+      ((fx= b 39) 94)
+      ((fx= b 60) 123)
+      ((fx= b 33) 124)
+      ((fx= b 62) 125)
+      ((fx= b 45) 126)
+      (t -1)))
+
+  ;; True when txt[i..n) contains any `??` sequence that could start a C11 trigraph.
+  (def- has-qmark-pair-p ((txt str) (i i64) (n i64)) -> bool
+    (let ((p (bytes-find-byte-in txt i n 63)))
+      (cond
+        ((fx< p 0) nil)
+        ((and (fx< (fx+ p 1) n) (fx= (at txt (fx+ p 1)) 63)) t)
+        (t (has-qmark-pair-p txt (fx+ p 1) n)))))
+
+  ;; ISO C11 Translation Phase 1 loop: normalizes CRLF/CR to LF and translates all 9 trigraphs in strictly O(N) time.
+  (def- c11-phase1-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at txt i)))
+        (cond
+          ((fx= b 13)
+           (let ((nxt (if (and (fx< (fx+ i 1) n) (fx= (at txt (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1))))
+             (c11-phase1-loop txt nxt n (strbuf-push-byte! sb 10))))
+          ((and (fx= b 63) (fx<= (fx+ i 3) n) (fx= (at txt (fx+ i 1)) 63))
+           (let ((tb (trigraph-byte (at txt (fx+ i 2)))))
+             (if (fx>= tb 0)
+               (c11-phase1-loop txt (fx+ i 3) n (strbuf-push-byte! sb tb))
+               (c11-phase1-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))
+          (t (c11-phase1-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Applies ISO C11 Translation Phase 1 (UTF-8 BOM strip, CRLF/CR -> LF, all 9 trigraphs); zero-copy fast path when unneeded.
+  (def- c11-phase1 ((txt str)) -> str
+    (let* ((n (len txt))
+           (bom-p (and (fx>= n 3) (fx= (at txt 0) 239) (fx= (at txt 1) 187) (fx= (at txt 2) 191)))
+           (start (if bom-p 3 0)))
+      (if (and (not bom-p)
+               (fx< (bytes-find-byte-in txt 0 n 13) 0)
+               (not (has-qmark-pair-p txt 0 n)))
+        txt
+        (c11-phase1-loop txt start n (strbuf-new (fx- n start))))))
+
+  ;; Skips zero or more C11 Phase-2 physical line splices (`\<LF>`) at index i (after Phase-1 normalization).
+  (def- skip-splice ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (at txt i) 92) (fx= (at txt (fx+ i 1)) 10))
+      (skip-splice txt (fx+ i 2) n)
+      i))
+
+  ;; Skips a `/* ... */` block comment starting right after `/*` (honoring `*\n/` splices); returns index past `*/` or -1 on EOF.
+  (def- skip-block-comment ((txt str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((p (bytes-find-byte-in txt i n 42)))
+        (if (fx< p 0)
+          -1
+          (let ((j (skip-splice txt (fx+ p 1) n)))
+            (if (and (fx< j n) (fx= (at txt j) 47))
+              (fx+ j 1)
+              (skip-block-comment txt (fx+ p 1) n)))))))
+
+  ;; Skips a `//` line comment starting right after `//` (honoring `\<LF>` splices); returns index after final `\n` or n.
+  (def- skip-line-comment ((txt str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((nl (bytes-find-byte-in txt i n 10)))
+        (cond
+          ((fx< nl 0) n)
+          ((and (fx> nl i) (fx= (at txt (fx- nl 1)) 92)) (skip-line-comment txt (fx+ nl 1) n))
+          (t (fx+ nl 1))))))
+
+  ;; Skips C11 preprocessor horizontal whitespace, physical line splices, and `/* ... */` comments (even multi-line);
+  ;; returns next index, or -1 if an unterminated `/*` block comment reaches EOF.
+  (def- skip-pp-ws ((txt str) (i i64) (n i64)) -> i64
+    (let ((j (skip-splice txt i n)))
+      (if (fx>= j n)
+        n
+        (let ((b (at txt j)))
+          (cond
+            ((hws-byte-p b) (skip-pp-ws txt (fx+ j 1) n))
+            ((fx= b 47)
+             (let ((k (skip-splice txt (fx+ j 1) n)))
+               (if (and (fx< k n) (fx= (at txt k) 42))
+                 (let ((e (skip-block-comment txt (fx+ k 1) n)))
+                   (if (fx< e 0) -1 (skip-pp-ws txt e n)))
+                 j)))
+            (t j))))))
+
+  ;; Skips a quoted literal (`"` or `'`) starting right after opening quote; applies Phase-2 splices before Phase-3 escapes.
+  (def- skip-c-quoted ((txt str) (i i64) (n i64) (delim i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (at txt i)))
+        (cond
+          ((fx= b delim) (fx+ i 1))
+          ((fx= b 10) i)
+          ((fx= b 92)
+           (let ((j (skip-splice txt i n)))
+             (if (fx> j i)
+               (skip-c-quoted txt j n delim)
+               (let ((k (skip-splice txt (fx+ i 1) n)))
+                 (skip-c-quoted txt (if (fx< k n) (fx+ k 1) n) n delim)))))
+          (t (skip-c-quoted txt (fx+ i 1) n delim))))))
+
+  ;; Consumes a strict ISO C11 preprocessing number starting after its initial digit (honoring splices and exponents; no `'` separator).
+  (def- consume-pp-number ((txt str) (i i64) (n i64)) -> i64
+    (let ((j (skip-splice txt i n)))
+      (if (fx>= j n)
+        n
+        (let ((b (at txt j)))
+          (cond
+            ((or (fx= b 101) (fx= b 69) (fx= b 112) (fx= b 80))
+             (let ((k (skip-splice txt (fx+ j 1) n)))
+               (if (and (fx< k n) (or (fx= (at txt k) 43) (fx= (at txt k) 45)))
+                 (consume-pp-number txt (fx+ k 1) n)
+                 (consume-pp-number txt (fx+ j 1) n))))
+            ((or (ident-byte-p b) (fx= b 46))
+             (consume-pp-number txt (fx+ j 1) n))
+            (t j))))))
+
+  ;; True when byte b is an ASCII hex digit [0-9A-Fa-f].
+  (def- hex-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 70))
+        (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Matches exactly k splice-normalized ASCII hex digits starting at i; returns index past last digit or -1.
+  (def- skip-hex-n ((txt str) (i i64) (n i64) (k i64)) -> i64
+    (if (fx<= k 0)
+      i
+      (let ((j (skip-splice txt i n)))
+        (if (and (fx< j n) (hex-byte-p (at txt j)))
+          (skip-hex-n txt (fx+ j 1) n (fx- k 1))
+          -1))))
+
+  ;; If logical position i starts an ISO C11 universal character name (`\uXXXX` or `\UXXXXXXXX`, honoring splices),
+  ;; returns index past the UCN, else -1.
+  (def- ucn-at-p ((txt str) (i i64) (n i64)) -> i64
+    (let ((j (skip-splice txt i n)))
+      (if (and (fx< j n) (fx= (at txt j) 92))
+        (let ((k (skip-splice txt (fx+ j 1) n)))
+          (cond
+            ((and (fx< k n) (fx= (at txt k) 117)) (skip-hex-n txt (fx+ k 1) n 4))
+            ((and (fx< k n) (fx= (at txt k) 85)) (skip-hex-n txt (fx+ k 1) n 8))
+            (t -1)))
+        -1)))
+
+  ;; Consumes a full splice-aware C11 identifier token (including `\uXXXX`/`\UXXXXXXXX` UCNs); returns index after token.
+  (def- consume-ident ((txt str) (i i64) (n i64)) -> i64
+    (let ((j (skip-splice txt i n)))
+      (if (and (fx< j n) (ident-byte-p (at txt j)))
+        (consume-ident txt (fx+ j 1) n)
+        (let ((u (ucn-at-p txt j n)))
+          (if (fx>= u 0) (consume-ident txt u n) j)))))
+
+  ;; Matches literal ASCII word kw at logical position i (skipping embedded `\<LF>` splices and checking identifier/UCN boundary);
+  ;; returns next index or -1.
+  (def- match-pp-word ((txt str) (i i64) (n i64) (kw str) (k i64) (kl i64)) -> i64
+    (let ((j (skip-splice txt i n)))
+      (cond
+        ((fx>= k kl)
+         (if (or (and (fx< j n) (ident-byte-p (at txt j))) (fx>= (ucn-at-p txt j n) 0)) -1 j))
+        ((and (fx< j n) (fx= (at txt j) (at kw k)))
+         (match-pp-word txt (fx+ j 1) n kw (fx+ k 1) kl))
+        (t -1))))
+
+  ;; Verifies only whitespace and closed comments remain before EOL/EOF after a `#include` header delimiter;
+  ;; returns #(ok_bool next_i err_msg), failing closed on unterminated block comments or trailing tokens.
+  (def- check-pp-eol ((txt str) (i i64) (n i64)) -> (vec any)
+    (let ((j (skip-pp-ws txt i n)))
+      (cond
+        ((fx< j 0) (vec nil n "unterminated block comment after #include directive"))
+        ((fx>= j n) (vec t j ""))
+        ((fx= (at txt j) 10) (vec t j ""))
+        ((fx= (at txt j) 47)
+         (let ((k (skip-splice txt (fx+ j 1) n)))
+           (if (and (fx< k n) (fx= (at txt k) 47))
+             (vec t j "")
+             (vec nil j "unexpected trailing tokens after #include directive"))))
+        (t (vec nil j "unexpected trailing tokens after #include directive")))))
+
+  ;; Reads a quoted `#include "..."` header name starting after opening `"`, stitching any `\<LF>` splices;
+  ;; returns #('inc header next_i) or #('err msg next_i) on empty, unterminated, or trailing-token directives.
+  (def- read-pp-header ((txt str) (i i64) (n i64) (sb !strbuf)) -> (vec any)
+    (let ((j (skip-splice txt i n)))
+      (if (fx>= j n)
+        (vec 'err "unterminated #include \"...\" directive" n)
+        (let ((b (at txt j)))
+          (cond
+            ((fx= b 34)
+             (let ((hdr (strbuf-to-str sb)))
+               (if (equal hdr "")
+                 (vec 'err "empty #include \"\" directive" (fx+ j 1))
+                 (let ((er (check-pp-eol txt (fx+ j 1) n)))
+                   (if (at er 0) (vec 'inc hdr (at er 1)) (vec 'err (at er 2) (at er 1)))))))
+            ((fx= b 10) (vec 'err "unterminated #include \"...\" directive" j))
+            (t (read-pp-header txt (fx+ j 1) n (strbuf-push-byte! sb b))))))))
+
+  ;; Consumes an ISO C11 `#include <...>` header-name token starting after `<` (honoring splices; fails closed on empty/unclosed/trailing tokens).
+  (def- skip-angle-header ((txt str) (i i64) (n i64) (any-p bool)) -> (vec any)
+    (let ((j (skip-splice txt i n)))
+      (if (fx>= j n)
+        (vec 'err "unterminated #include <...> directive" n)
+        (let ((b (at txt j)))
+          (cond
+            ((fx= b 62)
+             (if (not any-p)
+               (vec 'err "empty #include <> directive" (fx+ j 1))
+               (let ((er (check-pp-eol txt (fx+ j 1) n)))
+                 (if (at er 0) (vec 'none "" (at er 1)) (vec 'err (at er 2) (at er 1))))))
+            ((fx= b 10) (vec 'err "unterminated #include <...> directive" j))
+            (t (skip-angle-header txt (fx+ j 1) n t)))))))
+
+  ;; Parses `include <...>` / `include "..."` starting right after `#` or `%:` at index i;
+  ;; returns #('inc header next_i) | #('none "" next_i) | #('err msg next_i) (fails closed on computed, empty, unclosed, or trailing-token operands).
+  (def- parse-pp-include ((txt str) (i i64) (n i64)) -> (vec any)
+    (let ((i1 (skip-pp-ws txt i n)))
+      (if (fx< i1 0)
+        (vec 'err "unterminated block comment in preprocessor directive" n)
+        (let ((i2 (match-pp-word txt i1 n "include" 0 7)))
+          (if (fx< i2 0)
+            (vec 'none "" i1)
+            (let ((i3 (skip-pp-ws txt i2 n)))
+              (cond
+                ((fx< i3 0) (vec 'err "unterminated block comment in #include directive" n))
+                ((and (fx< i3 n) (fx= (at txt i3) 34))
+                 (read-pp-header txt (fx+ i3 1) n (strbuf-new 64)))
+                ((and (fx< i3 n) (fx= (at txt i3) 60))
+                 (skip-angle-header txt (fx+ i3 1) n nil))
+                (t (vec 'err "unsupported computed or malformed #include operand" i3)))))))))
+
+  ;; Streaming O(N) C11 Phase 2+3 scanner in non-BOL state (operates on Phase-1 normalized text).
+  (def- scan-non-bol ((txt str) (i i64) (n i64) (acc (list str))) -> (vec any)
+    (if (fx>= i n)
+      (vec t (reverse acc) "")
+      (let ((b (at txt i)))
+        (cond
+          ((fx= b 10) (scan-bol txt (fx+ i 1) n acc))
+          ((fx= b 92)
+           (let ((j (skip-splice txt i n)))
+             (scan-non-bol txt (if (fx> j i) j (fx+ i 1)) n acc)))
+          ((or (fx= b 34) (fx= b 39))
+           (scan-non-bol txt (skip-c-quoted txt (fx+ i 1) n b) n acc))
+          ((digit-byte-p b)
+           (scan-non-bol txt (consume-pp-number txt (fx+ i 1) n) n acc))
+          ((ident-byte-p b)
+           (scan-non-bol txt (consume-ident txt (fx+ i 1) n) n acc))
+          ((fx= b 47)
+           (let ((j (skip-splice txt (fx+ i 1) n)))
+             (cond
+               ((and (fx< j n) (fx= (at txt j) 47))
+                (scan-bol txt (skip-line-comment txt (fx+ j 1) n) n acc))
+               ((and (fx< j n) (fx= (at txt j) 42))
+                (let ((e (skip-block-comment txt (fx+ j 1) n)))
+                  (if (fx< e 0)
+                    (vec nil nil "unterminated block comment")
+                    (scan-non-bol txt e n acc))))
+               (t (scan-non-bol txt (fx+ i 1) n acc)))))
+          (t (scan-non-bol txt (fx+ i 1) n acc))))))
+
+  ;; Dispatches result of parse-pp-include: fails closed on 'err, records 'inc, else continues in scan-non-bol.
+  (def- handle-pp-include ((txt str) (pr (vec any)) (n i64) (acc (list str))) -> (vec any)
+    (cond
+      ((eq (at pr 0) 'err) (vec nil nil (at pr 1)))
+      ((eq (at pr 0) 'inc) (scan-non-bol txt (at pr 2) n (cons (at pr 1) acc)))
+      (t (scan-non-bol txt (at pr 2) n acc))))
+
+  ;; Streaming O(N) C11 Phase 2+3 scanner at beginning-of-logical-line (recognizes `#` and `%:` after Phase-1 trigraphs).
+  (def- scan-bol ((txt str) (i i64) (n i64) (acc (list str))) -> (vec any)
+    (let ((j (skip-pp-ws txt i n)))
+      (cond
+        ((fx< j 0) (vec nil nil "unterminated block comment"))
+        ((fx>= j n) (vec t (reverse acc) ""))
+        (t
+         (let ((b (at txt j)))
+           (cond
+             ((fx= b 10) (scan-bol txt (fx+ j 1) n acc))
+             ((fx= b 47)
+              (let ((k (skip-splice txt (fx+ j 1) n)))
+                (if (and (fx< k n) (fx= (at txt k) 47))
+                  (scan-bol txt (skip-line-comment txt (fx+ k 1) n) n acc)
+                  (scan-non-bol txt j n acc))))
+             ((fx= b 35)
+              (handle-pp-include txt (parse-pp-include txt (fx+ j 1) n) n acc))
+             ((fx= b 37)
+              (let ((k (skip-splice txt (fx+ j 1) n)))
+                (if (and (fx< k n) (fx= (at txt k) 58))
+                  (handle-pp-include txt (parse-pp-include txt (fx+ k 1) n) n acc)
+                  (scan-non-bol txt j n acc))))
+             (t (scan-non-bol txt j n acc))))))))
+
+  ;; Extracts all local `#include "..."` targets from ISO C11 source txt in strictly O(N) time (Phases 1, 2, and 3).
+  ;; Returns #(ok_bool includes_list err_msg); fails closed on computed (`#include MACRO`) or unterminated `#include`.
+  (def collect-includes ((txt str)) -> (vec any)
+    (let ((p1 (c11-phase1 txt)))
+      (scan-bol p1 0 (len p1) nil)))
+
+  ;; ===========================================================================
+  ;; ext/ml/alien_ml_rt.c transitive local #include TU byte scanner (O(N), fail-closed)
+  ;; ===========================================================================
+
+  ;; Explicit allowlist of external CUDA SDK headers referenced via quoted `#include` in ext/ml/.
+  (def- allowed-ext-include-p ((norm str)) -> bool
+    (equal norm "crt/host_defines.h"))
+
+  ;; Pre-validates the entire ml-dir tree in one O(N) openat/fstatat kernel walk (`find -P`): fails closed immediately
+  ;; on any unreadable subdir (EACCES) or any symlink (dir/file/broken/loop) or special file (FIFO/socket/device).
+  (def- verify-ml-tree-clean ((ml-dir str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((darg (pgf/find-dir-arg ml-dir))
+           (argv (list "find" "-P" darg "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-not" "-type" "f" ")" ")" "-print0"))
+           (r (sh/exec-env (list (cons "LC_ALL" "C")) argv "")))
+      (cond
+        ((not (fx= (at r 0) 0))
+         (vec nil (cat "ext/ml TU tree scan failed (rc=" (str (at r 0)) "): " (s/trim (at r 2)))))
+        ((fx> (len (at r 1)) 0)
+         (let ((bad (pgf/split-nul (at r 1) 0 nil)))
+           (vec nil (cat "ext/ml TU tree contains symlink or non-regular file (not a regular file): "
+                         (if (pairp bad) (car bad) ml-dir)))))
+        (t (vec t "")))))
+
+  ;; Distinguishes true ENOENT from ENOTDIR (regular file used as parent dir) in a single O(L) statx call.
+  ;; Returns #('missing nil) only on verified ENOENT, else #('err msg).
+  (def- verify-enoent ((cand str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((r (sh/exec-env (list (cons "LC_ALL" "C")) (list "stat" "--" cand) ""))
+           (err (s/trim (at r 2))))
+      (cond
+        ((fx= (at r 0) 0) (vec 'err (cat "file appeared during scan: " cand)))
+        ((s/ends-with err ": No such file or directory") (vec 'missing nil))
+        (t (vec 'err (cat "ext/ml TU path lookup error on " cand ": " err))))))
+
+  ;; Resolves norm strictly under verified base in O(L) bytes (after verify-ml-tree-clean proved zero symlinks/specials
+  ;; anywhere under ml-dir): 1 path-length check + 1 lstat + 1 O(L) ENOENT-vs-ENOTDIR check on miss; zero O(d^2) prefix loops.
+  (def- probe-local-target ((base str) (norm str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((cand (cat base "/" norm)))
+      (if (path-too-long-p cand)
+        (vec 'err (cat "path exceeds PATH_MAX/NAME_MAX: " cand))
+        (let ((lr (lstat-checked cand)))
+          (cond
+            ((eq (at lr 0) 'err) lr)
+            ((eq (at lr 0) 'missing) (verify-enoent cand))
+            ((not (pgf/lstat-reg-p (at lr 1)))
+             (vec 'err (cat "ext/ml TU #include target is not a regular file: " cand)))
+            (t (vec 'ok cand)))))))
+
+  ;; Resolves one normalized include path against cur-dir first, then ml-dir; fails closed on OS errors,
+  ;; ENOTDIR regular-file parents, symlinks, FIFOs, PATH_MAX overflow, or any missing header outside the SDK allowlist.
+  (def- resolve-one-include ((norm str) (cur-dir str) (ml-dir str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let ((r1 (probe-local-target cur-dir norm)))
+      (cond
+        ((eq (at r1 0) 'ok) r1)
+        ((eq (at r1 0) 'err) r1)
+        ((equal cur-dir ml-dir)
+         (if (allowed-ext-include-p norm)
+           (vec 'skip nil)
+           (vec 'err (cat "ext/ml TU missing local #include: " norm))))
+        (t
+         (let ((r2 (probe-local-target ml-dir norm)))
+           (cond
+             ((eq (at r2 0) 'ok) r2)
+             ((eq (at r2 0) 'err) r2)
+             ((allowed-ext-include-p norm) (vec 'skip nil))
+             (t (vec 'err (cat "ext/ml TU missing local #include: " norm)))))))))
+
+  ;; Enqueues resolved local #include targets; returns #(ok_bool work_list err_msg).
+  (def- resolve-includes ((incs (list str)) (cur-dir str) (ml-dir str) (vis any) (work (list str))) -> (vec any) (!io !fs-ro !exec !try)
+    (if (null incs)
+      (vec t work "")
+      (let ((raw (car incs)))
+        (if (not (safe-rel-include-p raw))
+          (vec nil nil (cat "unsafe local #include path in ext/ml TU: " raw))
+          (let* ((norm (strip-dot-slash raw))
+                 (res (resolve-one-include norm cur-dir ml-dir)))
+            (cond
+              ((eq (at res 0) 'err) (vec nil nil (at res 1)))
+              ((eq (at res 0) 'skip) (resolve-includes (cdr incs) cur-dir ml-dir vis work))
+              ((get vis (at res 1)) (resolve-includes (cdr incs) cur-dir ml-dir vis work))
+              (t (resolve-includes (cdr incs) cur-dir ml-dir vis (cons (at res 1) work)))))))))
+
+  ;; Iterative DFS summing verified byte lengths of every transitively included local file under ml-dir.
+  (def- tu-dfs ((work (list str)) (ml-dir str) (vis any) (acc i64)) -> (vec any) (!io !fs-ro !exec !try)
+    (if (null work)
+      (vec t acc "")
+      (let ((p (car work)))
+        (if (get vis p)
+          (tu-dfs (cdr work) ml-dir vis acc)
+          (let ((lr (lstat-raw p)))
+            (if (not (eq (at lr 0) 'ok))
+              (vec nil -1 (if (eq (at lr 0) 'err) (at lr 1) (cat "ext/ml TU file missing: " p)))
+              (let ((rr (read-verified-reg p (at lr 1))))
+                (if (not (at rr 0))
+                  (vec nil -1 (at rr 2))
+                  (let* ((raw (at rr 1))
+                         (vis1 (put vis p t))
+                         (inc-r (collect-includes raw)))
+                    (if (not (at inc-r 0))
+                      (vec nil -1 (cat (at inc-r 2) " in " p))
+                      (let ((res (resolve-includes (at inc-r 1) (sh/dirname p) ml-dir vis1 (cdr work))))
+                        (if (at res 0)
+                          (tu-dfs (at res 1) ml-dir vis1 (fx+ acc (len raw)))
+                          (vec nil -1 (at res 2))))))))))))))
+
+  ;; Measures total source bytes of root/ext/ml/alien_ml_rt.c + all transitively local-included files under ext/ml/.
+  ;; Returns #(ok_bool bytes err_msg); validates ext/ before statting ext/ml/ and verifies ml-dir is symlink/special-free in O(N).
+  (def scan-ext-ml-tu-bytes ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((ext-dir (cat root "/ext"))
+           (se (lstat-raw ext-dir)))
+      (if (not (and (eq (at se 0) 'ok) (pgf/lstat-dir-p (at se 1))))
+        (vec nil -1 (cat "size.ext_ml.tu_bytes: directory missing, unreadable, or symlink: " ext-dir))
+        (let* ((ml-dir (cat ext-dir "/ml"))
+               (sm (lstat-raw ml-dir)))
+          (if (not (and (eq (at sm 0) 'ok) (pgf/lstat-dir-p (at sm 1))))
+            (vec nil -1 (cat "size.ext_ml.tu_bytes: directory missing, unreadable, or symlink: " ml-dir))
+            (let ((tc (verify-ml-tree-clean ml-dir)))
+              (if (not (at tc 0))
+                (vec nil -1 (cat "size.ext_ml.tu_bytes: " (at tc 1)))
+                (tu-dfs (list (cat ml-dir "/alien_ml_rt.c")) ml-dir (map) 0))))))))
+
+  ;; ===========================================================================
+  ;; Unified repo-wide component bloat collector
+  ;; ===========================================================================
+
+  ;; Records positive metric id -> val into map m when ok and val > 0, else prepends err to errs.
+  (def- record-pos-stat ((ok bool) (id str) (val i64) (err str) (m any) (errs (list str))) -> (vec any)
+    (cond
+      ((and ok (fx> val 0)) (vec (put m id val) errs))
+      ((not ok) (vec m (cons (cat id ": " err) errs)))
+      (t (vec m (cons (cat id ": no matching source files found") errs)))))
+
+  ;; Validates all 12 lib/ subsystem totals are > 0 so renamed/removed subsystems fail closed instead of dropping to 0.
+  (def- record-lib-subsystems ((ks (list str)) (sub-m any) (m any) (errs (list str))) -> (vec any)
+    (if (null ks)
+      (vec m errs)
+      (let* ((k (car ks))
+             (v (or (get sub-m k) 0))
+             (r (record-pos-stat t k v "" m errs)))
+        (record-lib-subsystems (cdr ks) sub-m (at r 0) (at r 1)))))
+
+  ;; Scans all ext/* metrics after root/ext has been verified as a real non-symlink directory via lstat-raw.
+  (def- collect-ext-bloat ((root str) (m0 any) (e0 (list str))) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((ext-dir (cat root "/ext"))
+           (se (lstat-raw ext-dir)))
+      (if (not (and (eq (at se 0) 'ok) (pgf/lstat-dir-p (at se 1))))
+        (vec m0 (cons (cat "ext: directory missing, unreadable, or symlink: " ext-dir) e0))
+        (let* ((rt-tu (scan-ext-ml-tu-bytes root))
+               (r2 (record-pos-stat (at rt-tu 0) "size.ext_ml.tu_bytes" (at rt-tu 1) (at rt-tu 2) m0 e0))
+               (rt-ml (scan-dir-source-stats (cat ext-dir "/ml") nil))
+               (r3a (record-pos-stat (at rt-ml 0) "info.ext_ml.loc" (at rt-ml 1) (at rt-ml 3) (at r2 0) (at r2 1)))
+               (r3 (record-pos-stat (at rt-ml 0) "info.ext_ml.bytes" (at rt-ml 2) (at rt-ml 3) (at r3a 0) (at r3a 1)))
+               (rt-tch (sum-dirs-stats (list (cat ext-dir "/touch") (cat ext-dir "/touch_kit")) nil 0 0))
+               (r4 (record-pos-stat (at rt-tch 0) "size.ext_touch.loc" (at rt-tch 1) (at rt-tch 3) (at r3 0) (at r3 1)))
+               (rt-dbm (scan-dir-source-stats (cat ext-dir "/db_mobile") nil))
+               (r5 (record-pos-stat (at rt-dbm 0) "size.ext_db_mobile.loc" (at rt-dbm 1) (at rt-dbm 3) (at r4 0) (at r4 1)))
+               (rt-mlm (scan-dir-source-stats (cat ext-dir "/ml_mobile") nil))
+               (r6 (record-pos-stat (at rt-mlm 0) "size.ext_ml_mobile.loc" (at rt-mlm 1) (at rt-mlm 3) (at r5 0) (at r5 1)))
+               (rt-oth (sum-dirs-stats (list (cat ext-dir "/audio_rt") (cat ext-dir "/media_mobile") (cat ext-dir "/game"))
+                                       nil 0 0)))
+          (record-pos-stat (at rt-oth 0) "size.ext_other.loc" (at rt-oth 1) (at rt-oth 3) (at r6 0) (at r6 1))))))
+
+  ;; Collects all 19 hard repo-wide component size metrics plus 2 info.ext_ml.{loc,bytes} metrics.
+  ;; Returns #(samples_map errs_list). Reuses tools_loc and lib_recs from check-file-caps with zero extra I/O on lib/tools.
+  (def collect-repo-bloat ((root str) (tools-loc i64) (lib-recs (list any))) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((r-lib (if (pairp lib-recs)
+                    (record-lib-subsystems (pgc/lib-subsystem-ids) (sum-lib-subsystems lib-recs) (map) nil)
+                    (vec (map) nil)))
+           (r-tools (cond
+                      ((fx> tools-loc 0) (vec (put (at r-lib 0) "size.tools.loc" tools-loc) (at r-lib 1)))
+                      ((fx< tools-loc 0) r-lib)
+                      (t (vec (at r-lib 0) (cons "size.tools.loc: no tools/*.aln files found" (at r-lib 1))))))
+           (rt-tests (scan-tests-loc root))
+           (r1 (record-pos-stat (at rt-tests 0) "size.tests.loc" (at rt-tests 1) (at rt-tests 2) (at r-tools 0) (at r-tools 1)))
+           (r-ext (collect-ext-bloat root (at r1 0) (at r1 1))))
+      (vec (at r-ext 0) (reverse (at r-ext 1))))))

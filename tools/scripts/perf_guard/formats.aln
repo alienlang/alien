@@ -12,7 +12,8 @@
           wasm-valid-p wasm-breakdown
           emit-valid-p output-valid-p
           codec-leak-syms check-codec-shake-leaks
-          check-file-caps scan-aln-paths sum-shard-bytes rt-templates-bytes disasm-bad-count)
+          check-file-caps scan-aln-paths sum-shard-bytes rt-templates-bytes disasm-bad-count
+          split-nul find-dir-arg try-lstat lstat-reg-p lstat-dir-p)
 
   (import sh :as sh)
   (import str :as s)
@@ -840,7 +841,7 @@
   ;; ===========================================================================
 
   ;; Splits NUL-delimited find -print0 output into a list of non-empty paths.
-  (def- split-nul ((out str) (i i64) (acc (list str))) -> (list str)
+  (def split-nul ((out str) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len out))
       (reverse acc)
       (let ((p (bytes-find-byte out i 0)))
@@ -849,61 +850,70 @@
           (split-nul out (fx+ p 1) (if (fx> p i) (cons (sub out i p) acc) acc))))))
 
   ;; Formats dir so find never interprets a leading '-' as an option.
-  (def- find-dir-arg ((dir str)) -> str
+  (def find-dir-arg ((dir str)) -> str
     (if (or (s/starts-with dir "/") (s/starts-with dir "./")) dir (cat "./" dir)))
 
   ;; Runs sys-lstat under xa-try (never follows symlinks; returns nil on ENOENT/EACCES/ELOOP instead of raising).
-  (def- try-lstat ((p str)) -> any (!fs-ro !try)
+  (def try-lstat ((p str)) -> any (!fs-ro !try)
     (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
       (if (eq (at tr 0) 'ok) (at tr 1) nil)))
 
   ;; True when sys-lstat result st describes a regular file (S_IFREG).
-  (def- lstat-reg-p ((st any)) -> bool
+  (def lstat-reg-p ((st any)) -> bool
     (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768)))
 
   ;; True when sys-lstat result st describes a directory (S_IFDIR).
-  (def- lstat-dir-p ((st any)) -> bool
+  (def lstat-dir-p ((st any)) -> bool
     (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384)))
 
-  ;; Enumerates regular files under dir via `find -P ... -print0`, returning #(ok_bool paths err_msg).
-  ;; Uses one caught sys-lstat (rejects missing/symlink/ELOOP/EACCES without raising) and fails closed on non-zero find rc.
+  ;; Enumerates non-directory entries matching glob (plus any `-type l` symlink, even suffixless directory symlinks)
+  ;; under dir via `find -P ... -print0`, returning #(ok_bool paths err_msg) so symlinks and FIFOs fail closed.
   (def- find-regular-paths ((dir str) (maxdepth i64) (glob str)) -> (vec any) (!io !fs-ro !exec !try)
     (if (not (lstat-dir-p (try-lstat dir)))
       (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
       (let* ((darg (find-dir-arg dir))
              (argv (if (fx> maxdepth 0)
-                     (list "find" "-P" darg "-maxdepth" (str maxdepth) "-type" "f" "-name" glob "-print0")
-                     (list "find" "-P" darg "-type" "f" "-name" glob "-print0")))
+                     (list "find" "-P" darg "-maxdepth" (str maxdepth)
+                           "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")
+                     (list "find" "-P" darg
+                           "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")))
              (r (sh/exec-cmd argv "")))
         (if (fx= (at r 0) 0)
           (vec t (split-nul (at r 1) 0 nil) "")
           (vec nil nil (cat "find failed on " dir " (rc=" (str (at r 0)) "): " (s/trim (at r 2))))))))
 
-  ;; Reads each enumerated regular .aln path and counts lines; returns #(ok_bool recs err_msg).
-  ;; Skips generated-src-p only for direct children of root-dir. Assumes a quiescent checkout during the scan
-  ;; (not concurrently modified by a writer): Alien has no descriptor-relative openat/O_NOFOLLOW/O_NONBLOCK
-  ;; primitive (see lib/fs_safe.aln), so try-lstat rejects non-regular/symlink/FIFO entries before read-file
-  ;; and re-verifies S_IFREG and byte length after read-file.
+  ;; Strips root-dir + "/" prefix from path p, falling back to basename when p is outside root-dir.
+  (def- rel-under-root ((p str) (root-dir str) (base str)) -> str
+    (let ((pfx (cat root-dir "/")))
+      (if (s/starts-with p pfx) (sub p (len pfx) (len p)) base)))
+
+  ;; Reads each enumerated regular .aln path and counts lines; returns #(ok_bool recs err_msg) where each rec is #(name lines rel).
+  ;; Validates S_IFREG via try-lstat before skipping generated-src-p so symlinks/FIFOs named like generated artifacts fail closed.
+  ;; Assumes a quiescent checkout during the scan (not concurrently modified by a writer): Alien has no descriptor-relative
+  ;; openat/O_NOFOLLOW/O_NONBLOCK primitive (see lib/fs_safe.aln), so try-lstat rejects non-regular/symlink/FIFO entries before
+  ;; read-file and re-verifies S_IFREG and byte length after read-file.
   (def scan-aln-paths ((paths (list str)) (root-dir str) (skip-gen bool) (acc (list any))) -> (vec any) (!fs-ro !try)
     (if (null paths)
       (vec t acc "")
       (let* ((p (car paths))
              (n (sh/basename p))
-             (top-p (equal (sh/dirname p) root-dir)))
-        (if (and skip-gen top-p (generated-src-p n))
-          (scan-aln-paths (cdr paths) root-dir skip-gen acc)
-          (let ((st (try-lstat p)))
-            (if (not (lstat-reg-p st))
-              (vec nil nil (cat "not a regular file: " p))
-              (let ((tr (xa-try (lambda () -> str (read-file p)))))
-                (if (not (eq (at tr 0) 'ok))
-                  (vec nil nil (cat "cannot read " p))
-                  (let ((st2 (try-lstat p)))
-                    (if (and (lstat-reg-p st2) (fx= (len (at tr 1)) (car st2)))
-                      (scan-aln-paths (cdr paths) root-dir skip-gen (cons (vec n (count-lines (at tr 1) 0 0)) acc))
-                      (vec nil nil (cat "file changed during scan: " p))))))))))))
+             (top-p (equal (sh/dirname p) root-dir))
+             (st (try-lstat p)))
+        (cond
+          ((not (lstat-reg-p st)) (vec nil nil (cat "not a regular file: " p)))
+          ((and skip-gen top-p (generated-src-p n))
+           (scan-aln-paths (cdr paths) root-dir skip-gen acc))
+          (t
+           (let ((tr (xa-try (lambda () -> str (read-file p)))))
+             (if (not (eq (at tr 0) 'ok))
+               (vec nil nil (cat "cannot read " p))
+               (let ((st2 (try-lstat p)))
+                 (if (and (lstat-reg-p st2) (fx= (len (at tr 1)) (car st2)))
+                   (scan-aln-paths (cdr paths) root-dir skip-gen
+                                   (cons (vec n (count-lines (at tr 1) 0 0) (rel-under-root p root-dir n)) acc))
+                   (vec nil nil (cat "file changed during scan: " p)))))))))))
 
-  ;; Recursively collects #(name lines) for regular .aln files under dir; returns #(ok_bool recs err_msg).
+  ;; Recursively collects #(name lines rel) for regular .aln files under dir; returns #(ok_bool recs err_msg).
   (def- scan-aln-locs ((dir str) (skip-gen bool)) -> (vec any) (!io !fs-ro !exec !try)
     (let ((fr (find-regular-paths dir 0 "*.aln")))
       (if (at fr 0)
@@ -1000,9 +1010,14 @@
         (sum-shard-bytes (rt-tmpl-shard-paths sdir (rt-tmpl-shard-names) nil)))))
 
   ;; Checks src/ (3000), lib/ (2000), and tools/ (3000) file caps; returns
-  ;; #(src_loc src_over src_max lib_loc lib_over tools_over near_notes scan_errs) with -1 on failed trees.
+  ;; #(src_loc src_over src_max lib_loc lib_over tools_over near_notes scan_errs tools_loc lib_recs) with -1 on failed trees.
   (def check-file-caps ((root str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((sr (scan-aln-locs (cat root "/src") t))
+    (let* ((gen-all (cat root "/src/xa_compiler_all.aln"))
+           (gen-st (try-lstat gen-all))
+           (sr0 (scan-aln-locs (cat root "/src") t))
+           (sr (if (and (pairp gen-st) (not (lstat-reg-p gen-st)))
+                 (vec nil nil (cat "not a regular file: " gen-all))
+                 sr0))
            (lr (scan-aln-locs (cat root "/lib") nil))
            (tr (scan-aln-locs (cat root "/tools") nil))
            (ss (if (at sr 0) (summarize-locs (at sr 1) 3000 0 0 0) (vec -1 -1 -1)))
@@ -1014,7 +1029,8 @@
            (e0 (if (at tr 0) nil (list (cat "tools/ scan failed: " (at tr 2)))))
            (e1 (if (at lr 0) e0 (cons (cat "size.lib.loc: " (at lr 2)) e0)))
            (errs (if (at sr 0) e1 (cons (cat "size.src.loc: " (at sr 2)) e1))))
-      (vec (at ss 0) (at ss 1) (at ss 2) (at ls 0) (at ls 1) (at ts 1) notes errs)))
+      (vec (at ss 0) (at ss 1) (at ss 2) (at ls 0) (at ls 1) (at ts 1) notes errs
+           (at ts 0) (if (at lr 0) (at lr 1) nil))))
 
   ;; ===========================================================================
   ;; x86-64 disassembly hygiene check

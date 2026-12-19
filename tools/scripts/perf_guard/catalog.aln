@@ -9,6 +9,7 @@
           run-mode run-env run-base emit-out subst-args build-opt
           leaf-calls browser-web-ceiling src-file-cap lib-file-cap tools-file-cap
           all-size-ids all-host-ids expected-metrics frozen-workloads abs-limit-defaults
+          lib-subsystem-ids ext-component-ids repo-bloat-size-ids
           multi-worker-env-p mw-ok-p
           find-build compile-ids run-ids keep-strs member-str)
 
@@ -558,18 +559,35 @@
   (def- size-matrix-ids ((ids (list str)) (sfxs (list str)) (acc (list str))) -> (list str)
     (if (null ids) acc (size-matrix-ids (cdr ids) sfxs (push-size-sfxs (car ids) sfxs acc))))
 
+  ;; Twelve major lib/ subsystem LOC budget ids partitioned in one pass from check-file-caps lib_recs.
+  (def lib-subsystem-ids () -> (list str)
+    (list "size.lib_ml.loc" "size.lib_os.loc" "size.lib_audio_rt.loc"
+          "size.lib_browser.loc" "size.lib_dw.loc" "size.lib_touch.loc"
+          "size.lib_db_mobile.loc" "size.lib_db.loc" "size.lib_mvc.loc"
+          "size.lib_web.loc" "size.lib_crypto.loc" "size.lib_ml_mobile.loc"))
+
+  ;; Seven non-lib repo component anti-bloat budget ids (ext/ml single-TU bytes, ext/*, tools/, tests/).
+  (def ext-component-ids () -> (list str)
+    (list "size.ext_ml.tu_bytes" "size.ext_touch.loc" "size.ext_db_mobile.loc"
+          "size.ext_ml_mobile.loc" "size.ext_other.loc" "size.tools.loc" "size.tests.loc"))
+
+  ;; All 19 repo-wide component anti-bloat size budget ids registered in Perf-Guard.
+  (def repo-bloat-size-ids () -> (list str)
+    (append (ext-component-ids) (lib-subsystem-ids)))
+
   ;; Every host-independent metric id in the catalog (sizes, sections, and zero-budget invariants).
   (def all-size-ids () -> (list str)
-    (let* ((base (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
-                       "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
-                       "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
-                       "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes"
-                       "size.app_alienpic_wasm.bytes" "size.app_alienpic_swift.bytes" "size.app_alienpic_kotlin.bytes"
-                       "invariant.elf_wx_segments" "invariant.elf_exec_stack" "invariant.elf_dynamic"
-                       "invariant.elf_unreadable" "invariant.disasm_bad" "invariant.src_files_over_cap"
-                       "invariant.lib_files_over_cap" "invariant.tools_files_over_cap"
-                       "invariant.browser_web_over_1mib" "invariant.codec_shake_leaks"
-                       "invariant.stage2_fixed_point"))
+    (let* ((base (append (repo-bloat-size-ids)
+                         (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
+                               "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
+                               "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
+                               "size.alienpic_a64_aot.bytes" "size.app_alienpic_ambc.bytes"
+                               "size.app_alienpic_wasm.bytes" "size.app_alienpic_swift.bytes" "size.app_alienpic_kotlin.bytes"
+                               "invariant.elf_wx_segments" "invariant.elf_exec_stack" "invariant.elf_dynamic"
+                               "invariant.elf_unreadable" "invariant.disasm_bad" "invariant.src_files_over_cap"
+                               "invariant.lib_files_over_cap" "invariant.tools_files_over_cap"
+                               "invariant.browser_web_over_1mib" "invariant.codec_shake_leaks"
+                               "invariant.stage2_fixed_point")))
            (a1 (size-matrix-ids (sized-outputs) (list ".bytes") base))
            (a2 (size-matrix-ids (segment-outputs) (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") a1))
            (a3 (size-matrix-ids (macho-outputs) (list ".text" ".const" ".data" ".data_const") a2))
@@ -672,13 +690,14 @@
 
   ;; Expected static size, format-section, gzip, RSS, and invariant metric ids for this run.
   (def- static-expected ((cfg any) (cids (list str))) -> (list str)
-    (let* ((base (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
-                       "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
-                       "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
-                       "invariant.elf_wx_segments" "invariant.elf_exec_stack"
-                       "invariant.elf_dynamic" "invariant.elf_unreadable"
-                       "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
-                       "invariant.tools_files_over_cap"))
+    (let* ((base (append (repo-bloat-size-ids)
+                         (list "size.compiler.bytes" "size.compiler.text" "size.compiler.rodata"
+                               "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
+                               "size.src.loc" "size.lib.loc" "size.rt_templates.bytes"
+                               "invariant.elf_wx_segments" "invariant.elf_exec_stack"
+                               "invariant.elf_dynamic" "invariant.elf_unreadable"
+                               "invariant.src_files_over_cap" "invariant.lib_files_over_cap"
+                               "invariant.tools_files_over_cap")))
            (s1 (size-matrix-ids (keep-strs (sized-outputs) cids nil) (list ".bytes") base))
            (s2 (size-matrix-ids (keep-strs (segment-outputs) cids nil)
                                 (list ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages") s1))
@@ -711,7 +730,11 @@
   (def mw-ok-p ((cfg any)) -> bool
     (let* ((cs (get cfg "cpus"))
            (ps (get cfg "phys-cpus"))
-           (mw (if (and (pairp cs) (fx>= (len cs) 4)) cs (if (pairp ps) ps nil))))
+           (mw
+             (cond
+               ((and (pairp cs) (fx>= (len cs) 4)) cs)
+               ((pairp ps) ps)
+               (t nil))))
       (fx>= (len mw) 4)))
 
   ;; Filters runtime runs to exclude multi-worker ACR entries when fewer than 4 physical cores exist.
