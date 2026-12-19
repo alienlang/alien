@@ -352,7 +352,7 @@
                (equal lbl "rt_w1d_strbuf_writable") (equal lbl "rt_w1d_hash_seed")
                (equal lbl "rt_w1d_u64_to_val") (equal lbl "rt_w1d_i64_to_val")
                (equal lbl "rt_w1d_val_to_low_u64") (equal lbl "rt_w1d_u8_vec_make_uninit")
-               (equal lbl "rt_w1f_u8_copy_fast")))
+               (equal lbl "rt_w1f_u8_copy_fast") (equal lbl "rt_w1d_u8_move")))
       (120 (or (equal lbl "rt_x64_wr_slow") (equal lbl "rt_x64_u8_copy_fast") (equal lbl "rt_x64_sys_time_ns")))
       (else nil))))
 
@@ -1129,7 +1129,7 @@
     ((or (equal tgt "rt_slice_chk") (equal tgt "rt_str_range_to_str") (equal tgt "rt_str_range_to_sym")
          (equal tgt "rt_str_range_to_sym_raw")
          (equal tgt "rt_crc32c_hw") (equal tgt "rt_sha256_blocks_shani") (equal tgt "rt_sha1_blocks_shani")
-         (equal tgt "rt_w1f_u8_copy_fast") (equal tgt "rt_x64_u8_copy_fast"))
+         (equal tgt "rt_w1f_u8_copy_fast") (equal tgt "rt_w1d_u8_move") (equal tgt "rt_x64_u8_copy_fast"))
      3)
     ((or (equal tgt "rt_map_get_str_range") (equal tgt "rt_str_range_eq") (equal tgt "rt_clone_thread")) 4)
     (t 6)))
