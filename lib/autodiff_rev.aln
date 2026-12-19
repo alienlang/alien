@@ -809,6 +809,10 @@
   (def ad-hvp ((f fwd/HyperFn) (x f64-vec) (v f64-vec) (limits r/AdLimits)) -> (res/Result f64-vec str)
     (fwd/ad-hvp f x v limits))
 
+  ;; Narrows a fixnum-safe u64 result (< 2^60) to i64 so tag0 elides the overflow check (fails closed to -1).
+  (defmacro tbuf-u64->fx (x)
+    `(let ((uf--x ,x)) (if (fixnump uf--x) uf--x -1)))
+
   ;; === Flat Preallocated Reusable Branchless SoA Wengert Tape (zero per-op allocation) ===
   ;; Compact layout:
   ;;   meta (!i64-vec, len = cap): meta[id] = a | (b << 25), where unused operands point to sink slot cap.
@@ -1258,13 +1262,12 @@
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
 
-  ;; Macro: 2nd-step fused lookahead at `p2` (caller guarantees p2 >= inputs -> zero p2>=inputs check!).
-  ;; Fuses add->add->scatter, add->chain->scatter, chain->chain->sub/add, and scatter->add->chain (3 nodes/iter!).
+  ;; Macro: 2nd-step fused lookahead at `p2` (caller guarantees p2 >= inputs -> zero p2>=inputs check!; unboxed u64 meta load).
   (defmacro tbuf-lookahead2! (buf meta p2 cap inputs aoff d2)
     `(let* (((b2# !f64-vec) ,buf) (d2# ,d2)
-            (m3# (i64-vec-ref ,meta ,p2))
-            (ri3# (fxshr m3# 25))
-            (li3# (fxand m3# 33554431))
+            (m3# (u64 (i64-vec-ref ,meta ,p2)))
+            (ri3# (tbuf-u64->fx (u64-shr m3# 25)))
+            (li3# (tbuf-u64->fx (u64-and m3# 33554431)))
             (p3# (fx- ,p2 1)))
        (cond
          ((fx= ri3# ,cap)
@@ -1290,16 +1293,15 @@
               (t (tbuf-sweep-loop b2# ,meta ,p2 ,cap ,inputs d2#)))))
          (t (tbuf-sweep-loop b2# ,meta ,p2 ,cap ,inputs d2#)))))
 
-  ;; Macro: 1st-step fused lookahead at `prev` (caller guarantees prev > inputs, so p2 >= inputs too!), chaining into
-  ;; tbuf-lookahead2! on unary-chain continuations only (3 nodes/iter); zero? keeps base's 0.0 + adj rounding of -0.0.
+  ;; Macro: 1st-step fused lookahead at `prev` (caller guarantees prev > inputs, so p2 >= inputs too!; zero? keeps 0.0 + adj -0.0 rounding).
   (defmacro tbuf-unary-lookahead! (buf meta prev cap inputs aoff d1 zero?)
     (let ((d2-expr (if zero?
                      `(f64+ 0.0 (f64-vec-ref b# (fx+ ,aoff ,prev)))
                      `(f64+ d1# (f64-vec-ref b# (fx+ ,aoff ,prev))))))
       `(let* (((b# !f64-vec) ,buf) (d1# ,d1)
-              (m2# (i64-vec-ref ,meta ,prev))
-              (ri2# (fxshr m2# 25))
-              (li2# (fxand m2# 33554431))
+              (m2# (u64 (i64-vec-ref ,meta ,prev)))
+              (ri2# (tbuf-u64->fx (u64-shr m2# 25)))
+              (li2# (tbuf-u64->fx (u64-and m2# 33554431)))
               (p2# (fx- ,prev 1)))
          (cond
            ((fx= ri2# ,cap)
@@ -1327,16 +1329,16 @@
                 (t (tbuf-sweep-loop b# ,meta ,prev ,cap ,inputs d1#)))))
            (t (tbuf-sweep-loop b# ,meta ,prev ,cap ,inputs d1#))))))
 
-  ;; Cold 1-node-at-a-time tail for the final 1-2 nodes (i <= inputs + 1); lets main loop assume prev > inputs unconditionally.
+  ;; Cold 1-node-at-a-time tail for the final 1-2 nodes (i <= inputs + 1); unboxed u64 meta load rejects forged meta.
   (def- tbuf-sweep-tail ((buf !f64-vec) (meta &i64-vec) (i i64) (cap i64) (inputs i64) (aoff i64) (carry f64)) -> !f64-vec
     (if (fx< i inputs)
       (let ((ai (fx+ aoff i)))
         (if (f64= carry 0.0) buf (f64-vec-set buf ai (f64+ (f64-vec-ref buf ai) carry))))
       (let* ((d (f64+ carry (f64-vec-ref buf (fx+ aoff i))))
              (prev (fx- i 1))
-             (m (i64-vec-ref meta i))
-             (li (fxand m 33554431))
-             (ri (fxshr m 25)))
+             (m (u64 (i64-vec-ref meta i)))
+             (li (tbuf-u64->fx (u64-and m 33554431)))
+             (ri (tbuf-u64->fx (u64-shr m 25))))
         (cond
           ((fx= ri cap)
            (cond
@@ -1383,9 +1385,9 @@
         (tbuf-sweep-tail buf meta i cap inputs aoff carry)
         (let* ((d (f64+ carry (f64-vec-ref buf (fx+ aoff i))))
                (prev (fx- i 1))
-               (m (i64-vec-ref meta i))
-               (li (fxand m 33554431))
-               (ri (fxshr m 25)))
+               (m (u64 (i64-vec-ref meta i)))
+               (li (tbuf-u64->fx (u64-and m 33554431)))
+               (ri (tbuf-u64->fx (u64-shr m 25))))
           (cond
             ((not (fx= ri cap))
              (cond
