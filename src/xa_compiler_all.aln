@@ -14249,6 +14249,11 @@
               (xa-obj-wasm-pp-grew-funcs funcs (cdr plan) nil)
               (xa-obj-wasm-pp-grew-exps exports (cdr plan) nil))))))
 
+;; Post-shaking old->new global map (TV dumper only; ordinary builds use `xa-obj-wasm-pp-globals` unchanged).
+(def xa-obj-wasm-pp-gremap (globals funcs exports)
+  (let ((u (xa-obj-wasm-pp-guse-exps exports (xa-obj-wasm-pp-guse-funcs funcs (map)))))
+    (if (fx= (map-len u) (xa-obj-wasm-len globals)) (map) (cdr (xa-obj-wasm-pp-type-plan globals u 0 0 (map) nil)))))
+
 ;;; ============================================================================
 ;;; 6. Self-test fixture
 ;;; ============================================================================
@@ -287601,12 +287606,20 @@ KJ U2 ^ !KJ0 xA8w
                   (xa-be-a64-cli-dotprod-p)))
          (cmod (if on-p (xa-on-cmod-enable cmod0) cmod0)))
     (xa-be-a64-build-elf-from-cmod cmod prof)))
-;; Build AArch64 ELF from AIR with optional `--opt-notes-raw` capture.
+;; Build AArch64 ELF from AIR with optional `--opt-notes-raw` and `--verify-ir-tv-dir` capture.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
-  (let ((on-p (xa-on-cli-raw-path)))
-    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
-      (xa-be-a64-build-elf-from-air-opts-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p)))
-      (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))
+  (let* ((on-p (xa-on-cli-raw-path))
+         (_tv (if (and (xa-cli-verify-ir-p) (xa-tv-dump-dir))
+                (let ((cm0 (xa-be-a64-cmod-with-tgt
+                             (xa-be-a64-cmod-with-dotprod
+                               (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure nil contracts trace-fn t)
+                                 (xa-be-a64-cli-lse-p))
+                               (xa-be-a64-cli-dotprod-p)))))
+                  (xa-tv-dump-hmod-ref cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0) "tgt-a64"))
+                nil))
+         (core-res (xa-be-a64-build-elf-from-air-opts-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p))))
+         (res (xa-tv-finish-a64-res core-res)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path) res (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))
 
 ;; Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 ;; fused parallel pipeline for >=64 definitions.
@@ -287701,13 +287714,17 @@ KJ U2 ^ !KJ0 xA8w
                        (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0p) top-fn nil)))
              (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
              (u-nhr (xa-be-a64-user-nhr-fns (car f-sp) cmod0p))
-             (u-res (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr))
+             (tv-on (and verify-ir (not (null (xa-tv-dump-dir)))))
+             (u-res (if tv-on
+                      (xa-be-a64-compile-mod-tv (car f-sp) fn-lbl-map data-map cmod0p u-nhr)
+                      (xa-be-a64-compile-mod-packed-par-nhr (car f-sp) fn-lbl-map data-map cmod0p nil verify-ir u-nhr)))
              (u-pl (if (xa-air-err-p u-res) (error (cdr u-res)) (cdr u-res)))
              (u-chunks (nth 0 u-pl))
              (cmod0c1 (nth 1 u-pl))
-             (t-res (if (null (cdr f-sp))
-                      (xa-air-ok (list nil cmod0c1))
-                      (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir u-nhr)))
+             (t-res (cond
+                      ((null (cdr f-sp)) (xa-air-ok (list nil cmod0c1 nil)))
+                      (tv-on (xa-be-a64-compile-mod-tv (cdr f-sp) fn-lbl-map data-map cmod0c1 u-nhr))
+                      (t (xa-be-a64-compile-mod-packed-par-nhr (cdr f-sp) fn-lbl-map data-map cmod0c1 nil verify-ir u-nhr))))
              (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
              (top-chunks (nth 0 t-pl))
              (cmod0c (nth 1 t-pl))
@@ -287720,9 +287737,10 @@ KJ U2 ^ !KJ0 xA8w
              (cli-main-p (xa-air-m4b-main-export-p cmod0c))
              (er-pr (xa-be-a64-extra-roots-compact cmod0c refs bclo-refs0 bclo-flbls uses-jit-p cli-main-p))
              (rt-pr (xa-be-a64-elf-rt-plan-ext uses-jit-p refs (cdr er-pr) (car er-pr) bclo-refs0 cmod0c cli-main-p
-                      (xa-air-m4b-daemon-export-p cmod0c))))
-        (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map
-          (not (xa-be-a64-fns-has-mv-p lfuncs)))))))
+                      (xa-air-m4b-daemon-export-p cmod0c)))
+             (elf-out (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map
+                        (not (xa-be-a64-fns-has-mv-p lfuncs)))))
+        (if tv-on (vec 'tv-a64-res elf-out lmod fn-lbl-map top-fn (xa-append-fast (nth 2 u-pl) (nth 2 t-pl))) elf-out)))))
 
 ;; Default-option AArch64 AIR ELF64 build (no profiling, contracts, or tracing).
 (def xa-be-a64-build-elf-from-air (forms caps-str shk pure o2) (!jit !io !fs !try)
@@ -294380,6 +294398,60 @@ KJ U2 ^ !KJ0 xA8w
             (xa-append-fast cbigord bigord)
             (xa-append-fast cquos quos)
             (xa-append-fast cdata data)))))))
+;; Pure passive pre-qs-guard TV capture loop for AArch64 (`ev-p = nil`, bit-identical chunks to packed loop).
+(def- xa-be-a64-compile-fns-tv-loop (funcs fn-lbl-map data-map cmod target sst sv-m nhr tv-acc)
+  (if (null funcs)
+    (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst) cmod (reverse tv-acc)))
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn fn-lbl-map data-map cmod nil t target sv-m nhr)))
+      (if (xa-air-err-p res) res
+        (let* ((pl (cdr res)) (ir0 (nth 0 pl)) (cmod1 (nth 1 pl)) (meta (nth 2 pl))
+               (fn-ir (xa-be-a64-qs-guard-fn-ir ir0 cmod1 cmod))
+               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata cmod1) old-data nil (map) nil))
+               (ent (xa-cat5 (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 meta)) " ")
+                      (str (nth 2 meta)) (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+                      (xa-dump-air-a64-insts ir0) (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+          (xa-be-a64-compile-fns-tv-loop (cdr funcs) fn-lbl-map data-map cmod1 target
+            (xa-be-a64-stream-add-fn-ir fn-ir 0 sst) sv-m nhr (cons ent tv-acc)))))))
+
+(def- xa-be-a64-tv-fmt-os (irs acc)
+  (if (null irs) (reverse acc)
+    (let* ((ir (car irs)) (flbl (if (and (pairp ir) (pairp (car ir)) (eq (car (car ir)) 'lbl)) (nth 1 (car ir)) "")))
+      (xa-be-a64-tv-fmt-os (cdr irs) (cons (xa-cat5 "(" (xa-ir-sexp-esc flbl) " 0 0 nil\n" (xa-dump-air-a64-insts ir) " nil)\n") acc)))))
+(def- xa-be-a64-tv-compile-unit (funcs fn-lbl-map data-map cmod sv-m nhr pfx)
+  (if (and (xa-cmod-opt-size-p cmod) (null (xa-cmod-xcmdbg cmod)) (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "opt-size"))
+    (let ((r0 (xa-be-a64-compile-fns-os-ir-loop funcs fn-lbl-map data-map cmod nil t (xa-air-ra-target-a64) sv-m nhr nil (map))))
+      (if (xa-air-err-p r0) r0
+        (let* ((pl (cdr r0)) (ep (xa-be-a64-outline-epilogues-pair (nth 0 pl) nil (nth 2 pl) pfx))
+               (sst1 (xa-be-a64-stream-irs-loop (nth 0 ep) (xa-be-a64-stream-new 0 nil)))
+               (sst2 (if (null (nth 2 ep)) sst1 (xa-be-a64-stream-add-fn-ir (nth 2 ep) 0 sst1))))
+          (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl) (xa-be-a64-tv-fmt-os (nth 0 ep) nil))))))
+    (xa-be-a64-compile-fns-tv-loop funcs fn-lbl-map data-map cmod (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr nil)))
+(def- xa-be-a64-par-compile-tv-chunk (task)
+  (let* ((m0 (xa-be-a64-cmod-chunk-init (nth 2 task) (nth 0 task))) (sv-m (if (fx> (xa-list-len task) 7) (nth 7 task) nil)) (nhr (if (fx> (xa-list-len task) 8) (nth 8 task) nil)))
+    (xa-be-a64-tv-compile-unit (nth 1 task) (nth 3 task) (nth 4 task) m0 sv-m nhr (cat "__xa_a64_epi_w" (cat (str (nth 0 task)) "_")))))
+(def- xa-be-a64-par-collect-tv (res-vec idx n acc)
+  (if (fx>= idx n) (reverse acc) (xa-be-a64-par-collect-tv res-vec (fx+ idx 1) n (xa-rev-prepend (nth 2 (cdr (at res-vec idx))) acc))))
+
+;; Compile AArch64 functions with passive pre-qs-guard MIR capture matching `packed-par-nhr` bit-for-bit (`<32` & `>=32`).
+(def xa-be-a64-compile-mod-tv (funcs fn-lbl-map data-map cmod nhr)
+  (let ((nfuncs (xa-list-len funcs)) (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
+    (if (or (< nfuncs 32) (not (null (xa-cmod-sandbox-p cmod))))
+      (let* ((pfx (if (pairp funcs) (cat "__xa_a64_epi_" (cat (xa-be-a64-fn-lbl (xa-air-fn-name (car funcs)) fn-lbl-map) "_")) "__xa_a64_epi_"))
+             (r (xa-be-a64-tv-compile-unit funcs fn-lbl-map data-map cmod sv-m nhr pfx)))
+        (if (xa-air-err-p r) r (xa-air-ok (list (list (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r))))))
+      (let* ((nw 8) (q (/ nfuncs nw)) (rem (mod nfuncs nw)) (id0 (xa-cmod-xcmid cmod)) (step 10000000)
+             (tasks (xa-be-a64-par-tasks-add-nhr
+                      (xa-be-a64-par-split-tasks-sv funcs 0 nw q rem id0 step (xa-on-cmod-worker-clear cmod) fn-lbl-map data-map nil t sv-m nil)
+                      0 nw nhr))
+             (rv (pmap-vec xa-be-a64-par-compile-tv-chunk tasks))
+             (mr (xa-be-a64-par-merge-packed-res rv 0 nw cmod (+ id0 (* (+ nw 1) step)) nil
+                   (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod) (xa-cmod-xcmstrs cmod) (xa-cmod-xcmstrord cmod)
+                   (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod) (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))))
+        (if (xa-air-err-p mr) mr (xa-air-ok (list (nth 0 (cdr mr)) (nth 1 (cdr mr)) (xa-be-a64-par-collect-tv rv 0 nw nil))))))))
+
 ;; Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 (def xa-be-a64-compile-mod-packed-par (funcs fn-lbl-map data-map cmod fast-ra-p check-p)
   (xa-be-a64-compile-mod-packed-par-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p nil))
@@ -298505,7 +298577,7 @@ KJ U2 ^ !KJ0 xA8w
          (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
          (root-fidxs (if shake-p exp-fidxs
                        (xa-append-fast exp-fidxs (xa-be-wasm-iota-from (cdr r0) (fx- (cdr r1) (cdr r0)) nil))))
-         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3i))
+         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3i (eq check-p 'tv)))
          (segs (nth 0 dl)) (amap (nth 1 dl)) (ffi-base (nth 2 dl)) (ffi-limit (nth 3 dl))
          (mmap-base (nth 4 dl)) (mc4 (nth 5 dl)) (live-seen (nth 6 dl))
          (_vstubs (xa-be-wasm-verify-live-stubs stub-specs live-seen mc4))
@@ -298525,10 +298597,10 @@ KJ U2 ^ !KJ0 xA8w
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (shk (xa-be-wasm-shake-dispatch (nth 0 fin) nimp shk-roots exp-fidxs all-nms dbg mc6))
-         (out-bytes (xa-be-wasm-emit-shaken-bin imp-r shk exports0 tslots segs init-pages max-pages imp-mem
-                      ffi-base ffi-limit nimp (cdr r0) (cdr r1) all-nms dbg cmod shake-p mc6)))
-    (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
-    (xa-on-ret out-bytes (if on-p (get (cdr cu) "__on_ev") nil) on-p)))
+         (out-bytes (xa-be-wasm-emit-shaken-bin-tv imp-r shk exports0 tslots segs init-pages max-pages imp-mem
+                      ffi-base ffi-limit nimp (cdr r0) (cdr r1) all-nms dbg cmod shake-p mc6 (eq check-p 'tv))))
+    (xa-be-wasm-finish-tv out-bytes ufns mc6 segs amap ffi-base ffi-limit mmap-base init-pages max-pages
+      top-fn exps lib-p lib-pfx dbg shake-p check-p on-p cu)))
 
 ;; Encoder import entries with interned type indices.
 (def- xa-be-wasm-import-types (imps mc acc)
@@ -305081,7 +305153,7 @@ KJ U2 ^ !KJ0 xA8w
   (map-fold (lambda (m lbl canon) (let ((a (get amap canon))) (if (null a) m (put m lbl a)))) amap aliases))
 ;; Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
 ;; Emits canonical sorted strings/closures, deduplicates immutable blobs, and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
-(def xa-be-wasm-layout-data-shaken (pre-recs nimp export-fidxs bclo-refs mc3)
+(def xa-be-wasm-layout-data-shaken (pre-recs nimp export-fidxs bclo-refs mc3 tv-p)
   (let* ((mod (get mc3 "cmod"))
          (oob-fidx (xa-be-wasm-fidx "rt_wasm_oob_trap" mc3))
          (sr (xa-be-wasm-scan-recs pre-recs nimp oob-fidx (map) (map) (map)))
@@ -305133,7 +305205,7 @@ KJ U2 ^ !KJ0 xA8w
                  (xa-be-wasm-mput "rt_wasm_ffi_limit" ffi-limit)))
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3b nil))
          (segs (xa-be-wasm-segments (reverse (car p2)) base)))
-    (list segs amap ffi-base ffi-limit mmap-base (cdr p2) live-seen)))
+    (list segs amap ffi-base ffi-limit mmap-base (if (null tv-p) (cdr p2) (put (cdr p2) "tv-wasm-data" (cons data-all daliases))) live-seen)))
 
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
@@ -313488,13 +313560,14 @@ KJ U2 ^ !KJ0 xA8w
     mc3))
 
 ;; Build the final shaken Wasm binary bytes, omitting unused Table sections and implicit closure/tag types.
-(def xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
+(def xa-be-wasm-emit-shaken-bin-tv (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6 tv-p) (!fs-ro !try)
   (let* ((shk-fns (nth 0 shk)) (remap (nth 1 shk)) (dbg-rows (nth 2 shk)) (dbg-lmaps (nth 3 shk)) (name-remap (nth 4 shk))
          (nthunk (get mc6 "nthunk")) (has-tbl (or (fx> nthunk 0) (xa-obj-wasm-funcs-use-table-p shk-fns)))
          (has-tags (not (xa-be-wasm-o mc6 "no-eh")))
          (types (xa-obj-wasm-pp-types-opts (reverse (get mc6 "typelist")) (car imp-r) shk-fns (or has-tbl has-tags) has-tags))
-         (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6
-                  (nth 2 types) (xa-be-wasm-remap-exports exports0 remap nil) dbg shake-p))
+         (r-exps (xa-be-wasm-remap-exports exports0 remap nil))
+         (fn-nms (xa-be-wasm-keep-names all-nms 0 name-remap nil))
+         (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6 (nth 2 types) r-exps dbg shake-p))
          (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 1 gcomp))
                      (cons 'table (if has-tbl (list (fx+ nthunk 1) (fx+ nthunk 1)) nil))
                      (cons 'memory (if imp-mem nil (list init-pages max-pages)))
@@ -313503,10 +313576,23 @@ KJ U2 ^ !KJ0 xA8w
                      (cons 'globals (nth 0 gcomp)) (cons 'exports (nth 2 gcomp)) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
-                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 name-remap nil)))
+                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil fn-nms))
                      (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
-                                      r0-end r1-end name-remap dbg cmod (get mc6 "dbg-vmaps"))))))
-    (xa-obj-wasm-emit spec)))
+                                      r0-end r1-end name-remap dbg cmod (get mc6 "dbg-vmaps")))))
+         (bs (xa-obj-wasm-emit spec)))
+    (if tv-p (vec 'tv-wasm-bin bs gcomp (nth 2 types) r-exps fn-nms) bs)))
+
+(def xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
+  (xa-be-wasm-emit-shaken-bin-tv imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6 nil))
+
+(def xa-be-wasm-finish-tv (raw-out ufns mc6 segs amap ffi-base ffi-limit mmap-base init-pages max-pages top-fn exps lib-p lib-pfx dbg shake-p check-p on-p cu) (!fs-ro !try)
+  (let* ((tv-p (and (vecp raw-out) (eq (at raw-out 0) 'tv-wasm-bin)))
+         (out-bytes (if tv-p (at raw-out 1) raw-out)))
+    (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
+    (if tv-p
+      (vec 'tv-wasm-res out-bytes ufns mc6 (at raw-out 2) segs amap ffi-base ffi-limit mmap-base init-pages max-pages
+        top-fn exps lib-p lib-pfx (at raw-out 5) (at raw-out 3) (at raw-out 4) dbg shake-p)
+      (xa-on-ret out-bytes (if on-p (get (cdr cu) "__on_ev") nil) on-p))))
 
 ;; Seed reachable-only mem-scan directly from generated export/main records `gens`.
 (def- xa-be-wasm-recs-gen-seed (gens refs calls ml-p mem-p)
@@ -459101,16 +459187,31 @@ KJ U2 ^ !KJ0 xA8w
         (xa-m4b-ir-top-labels (cdr ir) kind (put seen (nth 1 ins) t) (cons (cons (nth 1 ins) kind) acc))
         (xa-m4b-ir-top-labels (cdr ir) kind seen acc)))))
 
-;; Tail-recursively insert `x` into ascending `start-va` list `sorted`, prepending reversed prefix `pre`.
-(def- xa-m4b-ins-item (x sorted pre)
+;; Merge two ascending `start-va` lists preserving legacy later-before-earlier tie order (`<`), 100% tail-recursive.
+(def- xa-m4b-merge-items (a b acc)
   (cond
-    ((null sorted) (xa-rev-prepend pre (list x)))
-    ((fx<= (nth 2 x) (nth 2 (car sorted))) (xa-rev-prepend pre (cons x sorted)))
-    (t (xa-m4b-ins-item x (cdr sorted) (cons (car sorted) pre)))))
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx< (nth 2 (car a)) (nth 2 (car b))) (xa-m4b-merge-items (cdr a) b (cons (car a) acc)))
+    (t (xa-m4b-merge-items a (cdr b) (cons (car b) acc)))))
 
-;; Sort a list of `(name kind start-va extra)` entries by ascending `start-va`.
-(def- xa-m4b-sort-items (xs acc)
-  (if (null xs) acc (xa-m4b-sort-items (cdr xs) (xa-m4b-ins-item (car xs) acc nil))))
+;; Wrap items as singleton runs (tail-recursive) and merge adjacent run pairs (tail-recursive).
+(def- xa-m4b-msort-runs (xs acc)
+  (if (null xs) (reverse acc) (xa-m4b-msort-runs (cdr xs) (cons (list (car xs)) acc))))
+
+(def- xa-m4b-msort-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-m4b-msort-pass (cdr (cdr runs))
+         (cons (xa-m4b-merge-items (car runs) (car (cdr runs)) nil) acc)))))
+
+(def- xa-m4b-msort-loop (runs)
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-m4b-msort-loop (xa-m4b-msort-pass runs nil)))))
+
+;; Sort `(name kind start-va extra)` entries by ascending `start-va` in O(K log K), tie-order-preserving, tail-recursive.
+(def- xa-m4b-sort-items (xs _acc)
+  (xa-m4b-msort-loop (xa-m4b-msort-runs xs nil)))
 
 ;; 32-bit unsigned right-rotate of `x` by `n` bits.
 (def- xa-m4b-rotr32 (x n)
@@ -459232,11 +459333,15 @@ KJ U2 ^ !KJ0 xA8w
                    ((fx= b1 233) (if same-p nil 'tail))
                    ((and (fx= b2 15) (fx>= b1 128) (fx<= b1 143)) (if same-p nil 'cjmp))
                    (t 'addr))))
-        (if (null kd)
-          em
-          (let* ((cur (get em snm))
-                 (ek (cons kd tnm)))
-            (if (member ek cur) em (put em snm (cons ek cur)))))))))
+        (if (null kd) em (xa-m4b-add-edge-fast em snm kd tnm))))))
+
+;; O(1) indexed-map edge insert preserving exact insertion order for `xa-m4b-fmt-items`.
+(def- xa-m4b-add-edge-fast (em snm kd tnm)
+  (let* ((ent (get em snm))
+         (sm (if (pairp ent) (car ent) (map)))
+         (ls (if (pairp ent) (cdr ent) nil))
+         (kstr (xa-cat3 (str kd) ":" tnm)))
+    (if (has sm kstr) em (put em snm (cons (put sm kstr t) (cons (cons kd tnm) ls))))))
 
 ;; Walk a chunk vector's relocation list `(idx . (lbl . next-off))` and record code edges in `em`.
 (def- xa-m4b-chunk-edges-loop (rels cvbase elf vbase items-v nitems tbl em)
@@ -459332,11 +459437,7 @@ KJ U2 ^ !KJ0 xA8w
                    ((eq kd 'tail) (if same-p nil 'tail))
                    ((eq kd 'cjmp) (if same-p nil 'cjmp))
                    (t 'addr))))
-        (if (null k1)
-          em
-          (let* ((cur (get em snm))
-                 (ek (cons k1 tnm)))
-            (if (member ek cur) em (put em snm (cons ek cur)))))))))
+        (if (null k1) em (xa-m4b-add-edge-fast em snm k1 tnm))))))
 
 ;; Walk normalized MIR instructions of user item `snm` and record all code edges (including backward calls) in `em`.
 (def- xa-m4b-user-ir-edges (snm insts items-v nitems tbl em)
@@ -459381,8 +459482,7 @@ KJ U2 ^ !KJ0 xA8w
     (let* ((it (car items)) (nm (nth 0 it)) (kd (nth 1 it)) (fo (fx- (nth 2 it) vbase)) (fe (fx- (nth 3 it) vbase)))
       (xa-m4b-collect-rt-self-calls (cdr items) elf vbase
         (if (and (eq kd 'rt) (xa-m4b-rt-has-self-call-p elf fo fo fe))
-          (let ((cur (get em nm)) (ek (cons 'call nm)))
-            (if (member ek cur) em (put em nm (cons ek cur))))
+          (xa-m4b-add-edge-fast em nm 'call nm)
           em)))))
 
 ;; Format `(edges (kind "callee") ...)` for one item.
@@ -459424,7 +459524,8 @@ KJ U2 ^ !KJ0 xA8w
     (let* ((it (car items))
            (nm (nth 0 it)) (kd (nth 1 it)) (st (nth 2 it)) (en (nth 3 it))
            (ex (nth 4 it)) (sh (nth 5 it))
-           (es (xa-m4b-fmt-edges (reverse (get edges-m nm)) (list " (edges")))
+           (ee (get edges-m nm))
+           (es (xa-m4b-fmt-edges (reverse (if (pairp ee) (cdr ee) nil)) (list " (edges")))
            (line
              (cond
                ((eq kd 'stub)
@@ -460142,6 +460243,135 @@ KJ U2 ^ !KJ0 xA8w
                     (let ((pf (xa-air-opt-h-def-proven-fact op args))) (if (null pf) nil (xa-air-opt-h-mv-pick-fact-pub (list pf)))))
                    (t nil))))))))
       (t nil))))
+
+;;; ============================================================================
+;;; Translation Validation (`--verify-compile`) On-Path Snapshot Hooks
+;;; ============================================================================
+
+;; Internal TV bundle directory from `--verify-ir-tv-dir <dir>` after `--` (zero `/proc/self/environ` probes!).
+(def- xa-tv-argv-dir (av)
+  (cond ((not (pairp av)) nil)
+        ((and (equal (car av) "--verify-ir-tv-dir") (pairp (cdr av)) (stringp (car (cdr av))) (fx> (len (car (cdr av))) 0)) (car (cdr av)))
+        (t (xa-tv-argv-dir (cdr av)))))
+(def xa-tv-dump-dir () (!io !try) (xa-tv-argv-dir (xa-cli-argv-after-dd)))
+(def xa-tv-write (rel txt) (!fs !io !try)
+  (let ((d (xa-tv-dump-dir))) (if (null d) nil (progn (write-file (xa-cat3 d "/" rel) txt) nil))))
+(def xa-tv-hmod-ref-str (cmod top-fn attr)
+  (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
+         (hm0 (if (xa-air-err-p lr) nil (cdr lr)))
+         (hm (cond ((null hm0) nil) ((stringp attr) (xa-obj-add-fn-attr-mod hm0 attr)) (t hm0))))
+    (if (null hm) nil (xa-air-print-mod hm))))
+(def xa-tv-dump-hmod-ref (cmod top-fn attr) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (let ((s (xa-tv-hmod-ref-str cmod top-fn attr))) (if (null s) nil (xa-tv-write "tv_hmod_src.sexp" s)))))
+(def- xa-tv-fmt-flm (ks flm acc)
+  (if (null ks) (xa-join-rev (cons ")" acc))
+    (let* ((k (car ks)) (v (get flm k)))
+      (xa-tv-fmt-flm (cdr ks) flm
+        (if (and (stringp k) (pairp v) (stringp (nth 0 v)))
+          (cons (xa-cat5 " (\"" (xa-json-esc-str k) "\" \"" (xa-json-esc-str (nth 0 v)) "\")") acc) acc)))))
+(def xa-tv-dump-lmod (lmod fn-lbl-map top-fn arch-str) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (progn
+      (xa-tv-write "tv_lmod.sexp" (xa-air-print-mod lmod))
+      (xa-tv-write "tv_meta.sexp"
+        (xa-cat5 "(tv-meta-v1 (arch \"" arch-str "\") (top-fn \"" (xa-json-esc-str (if (stringp top-fn) top-fn ""))
+          (xa-cat3 "\") " (xa-tv-fmt-flm (map-keys fn-lbl-map) fn-lbl-map (list "(fn-lbl-map")) ")\n"))))))
+(def- xa-tv-fmt-symtab (ks tbl acc)
+  (if (null ks) (xa-join-rev (cons ")" acc))
+    (let* ((k (car ks)) (v (get tbl k)))
+      (xa-tv-fmt-symtab (cdr ks) tbl
+        (if (and (stringp k) (numberp v)) (cons (xa-cat5 " (\"" (xa-json-esc-str k) "\" " (str v) ")") acc) acc)))))
+(def- xa-tv-x64-compact-irs (irs acc)
+  (if (null irs) acc
+    (let* ((ninsts (xa-x64-compact-tc-stores (xa-norm-insts (car irs))))
+           (flbl (if (and (pairp ninsts) (pairp (car ninsts)) (fx= (car (car ninsts)) 0) (stringp (nth 1 (car ninsts)))) (nth 1 (car ninsts)) "")))
+      (xa-tv-x64-compact-irs (cdr irs) (if (equal flbl "") acc (put acc flbl ninsts))))))
+(def- xa-tv-concat-irs (irs acc)
+  (if (null irs) (reverse acc) (xa-tv-concat-irs (cdr irs) (xa-rev-prepend (car irs) acc))))
+
+(def xa-tv-dump-x64-img (res) (!fs !io !try)
+  (let ((d (xa-tv-dump-dir)))
+    (if (null d) nil
+      (let* ((elf-b (at res 1)) (hmod (at res 2)) (lmod (at res 3)) (user-irs (at res 4)) (flm (at res 5))
+             (modf (at res 6)) (top-fn (at res 7)) (pre-init (at res 8)) (parts (at res 9)) (rtdata (at res 10))
+             (udata (at res 11)) (s2 (at res 12)) (bclo-f (at res 13)) (jit-s (at res 14)) (sstf (at res 15))
+             (o2-p (at res 16)) (lfuncs (xa-air-mod-funcs lmod)) (tbl3 (at parts 1))
+             (jtbl-m (xa-m4b-jtbls-to-map (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata modf) nil nil (map) nil) (map)))
+             (smir (xa-m4b-fmt-lfuncs-mir lfuncs flm (xa-tv-x64-compact-irs user-irs (map)) jtbl-m (xa-cmod-xcmdata modf) (cons "(\n" nil)))
+             (init-quos (reverse (xa-cmod-xcmquos pre-init)))
+             (init-args (list (xa-cmod-xcmid pre-init) top-fn (not (null (xa-cmod-xcmtops pre-init)))
+                          (reverse (xa-cmod-xcmsymord pre-init)) (reverse (xa-cmod-xcmbigord pre-init))
+                          (if (null init-quos) nil (reverse (xa-cmod-xcmstrord pre-init))) init-quos))
+             (raw-it (xa-m4b-img-collect-items (nth 6 s2) (nth 7 s2) (nth 5 s2) lfuncs flm (xa-be-x64-fpx-user-table)
+                       tbl3 (fx+ 4194304 (at parts 2))))
+             (core-r (xa-air-rt-compact-core-roots))
+             (ctx (vec 'rt-air-ctx elf-b tbl3 (at parts 2) (at parts 3) (at parts 4) (at parts 5) bclo-f jit-s rtdata udata 0
+                    raw-it core-r (xa-air-m4b-tmpl-err-roots core-r nil) nil (nth 2 sstf) user-irs init-args)))
+        (xa-tv-dump-lmod lmod flm top-fn "x86-64")
+        (xa-tv-write "tv_x64_rt_air.sexp"
+          (xa-cat5 (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2-p " \"air-m4b-o2\"" " \"air-m4b\"") "\n" (xa-air-print-mod hmod))
+            "\n" (xa-air-print-mod lmod) "\n" (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n")))
+        (xa-tv-write "tv_x64_data.sexp" (format-sexp (list 'tv-x64-data-v1 (list 'udata udata) (list 'rtdata rtdata))))
+        (xa-emit-raw-ir-gas-to (xa-tv-concat-irs user-irs nil) (cat d "/tv_x64_user.s"))
+        (xa-tv-write "tv_x64_img.sexp"
+          (xa-cat5 "(tv-x64-img-v1 (codeend " (str (at parts 2)) ") (dataoff " (str (at parts 3))
+            (xa-cat5 ") (datasz " (str (at parts 4)) ") (dmemsz " (str (at parts 5))
+              (xa-cat3 ") " (xa-tv-fmt-symtab (map-keys tbl3) tbl3 (list "(symtab")) ")\n"))))))))
+
+(def xa-tv-finish-x64-res (res) (!fs !io !try)
+  (cond
+    ((and (vecp res) (eq (at res 0) 'tv-x64-pkg))
+     (let ((inner (at res 1)) (hsrc (at res 2)))
+       (if (stringp hsrc) (xa-tv-write "tv_hmod_src.sexp" hsrc) nil)
+       (xa-tv-dump-x64-img inner)
+       (at inner 1)))
+    ((and (vecp res) (eq (at res 0) 'tv-x64-res)) (progn (xa-tv-dump-x64-img res) (at res 1)))
+    (t res)))
+
+(def xa-tv-dump-a64-irs (lmod entries) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (xa-tv-write "tv_a64_mir.sexp"
+      (xa-cat5 "(xa-air-a64-mir-dump \"a64\" nil\n" (xa-air-print-mod lmod) "\n(\n"
+        (xa-join-rev (cons "))\n" (reverse entries))) ""))))
+
+(def xa-tv-finish-a64-res (res) (!fs !io !try)
+  (if (and (vecp res) (eq (at res 0) 'tv-a64-res))
+    (progn (xa-tv-dump-lmod (at res 2) (at res 3) (at res 4) "aarch64")
+           (xa-tv-dump-a64-irs (at res 2) (at res 5))
+           (at res 1))
+    res))
+
+(def- xa-tv-map-alist (ks m acc)
+  (if (null ks) (reverse acc) (xa-tv-map-alist (cdr ks) m (cons (list (car ks) (get m (car ks))) acc))))
+
+(def xa-tv-dump-wasm-meta (ufns mc6 gcomp segs amap ffi-base ffi-limit mmap-base init-pages max-pages top-fn exps lib-p lib-pfx fn-nms t-fns r-exps dbg shake-p) (!fs !io !try)
+  (if (null (xa-tv-dump-dir)) nil
+    (let* ((wd (get mc6 "tv-wasm-data")) (d-all (if (pairp wd) (car wd) nil)) (d-al (if (pairp wd) (cdr wd) (map)))
+           (gs0 (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
+           (gremap (if (or (not shake-p) (and (not (null dbg)) (fx> (xa-obj-wasm-len gs0) 128)))
+                     (map) (xa-obj-wasm-pp-gremap gs0 t-fns r-exps)))
+           (use-le (xa-be-wasm-uses-leaf-err-p mc6))
+           (cm (get mc6 "cmod")) (nogc (get mc6 "mcu-nogc")) (promo-m (get mc6 "promo-m"))
+           (ovf-sid (if (and use-le (null nogc) (not (null cm))) (xa-sb-get-val (xa-be-wasm-msg-i64ovf-raw) (xa-cmod-xcmstrs cm)) nil))
+           (pfx-sid (if (not (null ovf-sid)) (xa-sb-get-val "LispError: " (xa-cmod-xcmstrs cm)) nil))
+           (reuse-p (and (not (null ovf-sid)) (not (null pfx-sid)))))
+      (xa-tv-write "tv_wasm_meta.sexp"
+        (format-sexp
+          (list 'tv-wasm-meta-v1 (list 'arch "wasm32") (list 'top-fn (if (stringp top-fn) top-fn "")) (list 'lib-p (not (null lib-p))) (list 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
+            (list 'use-le use-le) (list 'reuse-p reuse-p) (list 'ovf-sym (if reuse-p (xa-obj-sym "xstr_" ovf-sid cm) "rt_wasm_msg_i64ovf")) (list 'pfx-sym (if reuse-p (xa-obj-sym "xstr_" pfx-sid cm) "")) (list 'ovf-raw-len (if reuse-p (fx+ (len (xa-be-wasm-msg-i64ovf-raw)) 1) 0))
+            (list 'tc-size (if (not (null (get mc6 "compact-tc"))) 4096 65536)) (list 'shadow-lo (xa-be-wasm-shadow-lo-mc mc6)) (list 'shadow-hi (xa-be-wasm-shadow-hi mc6)) (list 'outbuf (xa-be-wasm-outbuf mc6)) (list 'outbuf-cap (xa-be-wasm-outbuf-cap mc6))
+            (list 'lasterr (xa-be-wasm-lasterr mc6)) (list 'scratch (xa-be-wasm-scratch mc6)) (list 'data-base (xa-be-wasm-data-base mc6)) (list 'ffi-base ffi-base) (list 'ffi-limit ffi-limit) (list 'mmap-base mmap-base) (list 'init-pages init-pages) (list 'max-pages max-pages)
+            (list 'n-ufns (xa-list-len ufns)) (list 'n-exps (xa-list-len exps)) (list 'n-segs (xa-list-len segs)) (list 'n-globals (xa-list-len (nth 0 gcomp))) (list 'gremap (xa-tv-map-alist (map-keys gremap) gremap nil))
+            (list 'exports (nth 2 gcomp)) (list 'exps exps) (list 'fn-names fn-nms) (list 'amap (xa-tv-map-alist (map-keys amap) amap nil)) (list 'daliases (xa-tv-map-alist (map-keys d-al) d-al nil)) (list 'data-all d-all) (list 'promo-keys (if (mapp promo-m) (map-keys promo-m) nil))))))))
+
+(def xa-tv-finish-wasm-res (res) (!fs !io !try)
+  (if (and (vecp res) (eq (at res 0) 'tv-wasm-res))
+    (progn
+      (xa-tv-dump-wasm-meta (at res 2) (at res 3) (at res 4) (at res 5) (at res 6) (at res 7) (at res 8) (at res 9)
+        (at res 10) (at res 11) (at res 12) (at res 13) (at res 14) (at res 15) (at res 16) (at res 17) (at res 18) (at res 19) (at res 20))
+      (at res 1))
+    res))
 
 ;;; xa_comp_mod_tramp.aln -- M4b x86-64 startup, CLI, closure, try/unwind, concurrency/sandbox and SHA-NI
 ;;; trampoline IR builders (split from src/xa_comp_mod.aln, Wave R4a; `alien -g` maps these frames here)
@@ -464787,10 +465017,8 @@ KJ U2 ^ !KJ0 xA8w
                              (if (xa-cmod-o2-p cmod0b) 8192 0)))))
          (sst1a (xa-stream-add-ir tramp-ir 4194304
                   (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil)))
-         (sst1 (if uses-jit-p
-                 (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
-                 (let ((stubs (xa-air-m4b-nonjit-stubs-ir rt-kept)))
-                   (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))))
+         (stub-ir (if uses-jit-p (xa-air-m4b-jit-compat-ir) (xa-air-m4b-nonjit-stubs-ir rt-kept)))
+         (sst1 (if (null stub-ir) sst1a (xa-stream-add-ir stub-ir 4194304 sst1a)))
          (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) (if uses-jit-p nil bclo-tbl)
                 rt-data rt-fn-lbl-map nil cmod0b sst1 index))
          (cmod0d (nth 0 rpr))
@@ -464815,7 +465043,7 @@ KJ U2 ^ !KJ0 xA8w
                                         (xa-lbl-put "xa_bss_base" t (nth 1 sst2)))))
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map (xa-be-x64-fpx-user-table)) def-lbls nil))
                      nil)))
-    (list cmod0d sst2 bclo-refs jit-syms cli-main-p rt-kept)))
+    (list cmod0d sst2 bclo-refs jit-syms cli-main-p rt-kept tramp-ir stub-ir)))
 ;; Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1.
 (def xa-air-m4b-par-vhl-chunk (task)
   (let* ((base-did (nth 0 task))
@@ -464972,24 +465200,31 @@ KJ U2 ^ !KJ0 xA8w
          (mod1c (if on-p (xa-on-cmod-enable mod1c0) mod1c0))
          (mres0 (at hd 1)))
     (xa-air-m4b-elf-from-prep mod1c mres0 o2 prof)))
-;; Build x86-64 M4b ELF with profiling and optional `--opt-notes-raw` capture.
+;; Build x86-64 M4b ELF with profiling and optional `--opt-notes-raw` / `--verify-ir-tv-dir` capture.
 (def xa-compile-air-m4b-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
-  (let ((on-p (xa-on-cli-raw-path)))
-    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
-      (xa-compile-air-m4b-elf-full-prof-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p)))
-      (xa-on-opt-str o2) "x86-64-linux" "m4b")))
+  (let* ((on-p (xa-on-cli-raw-path))
+         (core-res (xa-compile-air-m4b-elf-full-prof-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p))))
+         (res (xa-tv-finish-x64-res core-res)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path) res (xa-on-opt-str o2) "x86-64-linux" "m4b")))
 ;; Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
 (def xa-air-m4b-elf-from-prep (mod1c mres0 o2 prof) (!jit !io !fs-ro !try)
   (let ((mod (xa-xao-cmod-fp-contract mod1c)))
     (if (xa-cli-verify-ir-p)
-      (xa-air-m4b-verified-cmod-elf (xa-air-prep-cmod-canon-tail mod mres0 o2) prof)
+      (let* ((tv-p (not (null (xa-tv-dump-dir))))
+             (hsrc (if tv-p
+                     (let* ((mod-o1 (xa-cmod-set-o2 mod (cons nil (cdr (xa-cmod-xcmo2 mod)))))
+                            (cm0 (xa-air-prep-cmod-canon-tail mod-o1 mres0 nil)))
+                       (xa-tv-hmod-ref-str cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0) nil))
+                     nil))
+             (vres (xa-air-m4b-verified-cmod-elf (xa-air-prep-cmod-canon-tail mod mres0 o2) prof tv-p)))
+        (if (and tv-p (vecp vres) (eq (at vres 0) 'tv-x64-res)) (vec 'tv-x64-pkg vres hsrc) vres))
       (let ((r (xa-try (lambda () (xa-air-m4b-overlap-elf mod mres0 o2 prof)))))
         (if (equal (at r 0) 'ok)
           (at r 1)
           (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail-exact mod mres0 o2) prof))))))
 ;; Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 ;; sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
-(def- xa-air-m4b-verified-cmod-elf (cmod prof) (!jit !try)
+(def- xa-air-m4b-verified-cmod-elf (cmod prof tv-p) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (o2 (xa-cmod-o2-p cmod))
          (no-inl (xa-air-m4b-no-inline-p cmod prof))
@@ -464998,6 +465233,7 @@ KJ U2 ^ !KJ0 xA8w
          (o1-opt-p (and (not o2) can-opt
                         (fx<= (fx+ (xa-list-len (xa-cmod-xcmfunord cmod)) (xa-list-len (xa-cmod-xcmtops cmod))) 4096)
                         (not (xa-air-m4b-pre-jit-p cmod))))
+         (vir (if tv-p 'tv t))
          (plan (cond
                  (inline-p (xa-air-m4b-inline-plan cmod))
                  (o1-opt-p (xa-air-m4b-o1-inline-plan cmod))
@@ -465006,15 +465242,15 @@ KJ U2 ^ !KJ0 xA8w
       ((and inline-p (fx> (map-len plan) 0))
        (let ((pk (xa-air-m4b-o2-inline-pick cmod plan top-fn)))
          (xa-air-m4b-finish-hmod-ir (nth 0 pk) top-fn nil nil t
-           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) t)))
+           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) vir)))
       ((and o1-opt-p (or (fx> (map-len plan) 0) (xa-air-m4b-o1-has-rmv-p cmod)))
        (let ((pk (xa-air-m4b-o1-opt-pick cmod plan top-fn)))
          (xa-air-m4b-finish-hmod-ir (nth 0 pk) top-fn nil nil t
-           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) t)))
+           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) vir)))
       (t
        (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
               (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
-         (xa-air-m4b-finish-hmod-ir cmod top-fn prof inline-p no-inl hmod t))))))
+         (xa-air-m4b-finish-hmod-ir cmod top-fn prof inline-p no-inl hmod vir))))))
 ;; Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 ;; precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
 ;; more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
@@ -466262,8 +466498,12 @@ KJ U2 ^ !KJ0 xA8w
          (fn-lbl-map-s3 (if (and (not (xa-cmod-out-obj-p cmod0d)) (not (xa-cmod-lib-mode-p cmod0d)))
                           (put fn-lbl-map-s3b 'xa-jtbl-u32-p t)
                           fn-lbl-map-s3b))
+         (tv-p (eq verify-ir 'tv))
+         (ipr3 (if verify-ir
+                 (xa-air-m4b-stage3-verified-irs (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)
+                 nil))
          (ipr (if verify-ir
-                (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)
+                (cons (nth 0 ipr3) (nth 1 ipr3))
                 (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)))
          (modf (car ipr))
          (sstf (cdr ipr))
@@ -466271,8 +466511,13 @@ KJ U2 ^ !KJ0 xA8w
                         bclo-refs
                         (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
          (udata (xa-build-user-data-pooled modf))
-         (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl)))
-    (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
+         (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl))
+         (note-desc (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))
+    (if (and tv-p (null (xa-cmod-xcmdbg modf)))
+      (let ((parts (xa-stream-finish-elf-parts sstf rtdata udata 0 note-desc)))
+        (vec 'tv-x64-res (xa-chunks-to-bytes (cdr (at parts 0))) hmod lmod (nth 2 ipr3) fn-lbl-map modf top-fn
+          (nth 3 ipr3) parts rtdata udata s2 bclo-refs-f jit-syms sstf (xa-cmod-o2-p cmod0)))
+      (xa-dwarf-finish-elf modf sstf rtdata udata note-desc))))
 ;; Emit checked functions and top-level initialization in the same order as the stock ELF path.
 ;; Compile user AIR-L functions with the verified single-threaded IR pipeline, returning `(list modf sstf user-irs pre-init)`.
 (def- xa-air-m4b-stage3-verified-irs (funcs fn-lbl-map data-map cmod top-fn sst)
@@ -469757,9 +470002,11 @@ KJ U2 ^ !KJ0 xA8w
       nil)))
 ;; Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
 ;; Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
+(def- xa-obj-has-arg-p (av tok)
+  (if (not (pairp av)) nil (if (equal (car av) tok) t (xa-obj-has-arg-p (cdr av) tok))))
+
 (def xa-cli-verify-ir-p () (!io !try)
-  (let ((av (xa-cli-argv-after-dd)))
-    (and (pairp av) (equal (car av) "--verify-ir"))))
+  (xa-obj-has-arg-p (xa-cli-argv-after-dd) "--verify-ir"))
 ;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
 (def- xa-obj-split-lines-loop (s i n cur acc)
   (if (fx>= i n)
@@ -469860,6 +470107,7 @@ KJ U2 ^ !KJ0 xA8w
           ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
           ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
           ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
+          ((equal a "--verify-ir-tv-dir") (if (pairp rest) (xa-obj-cli-parse (cdr rest) opts) (error "--verify-ir-tv-dir requires a dir")))
           ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off"))
            (xa-obj-cli-parse rest (put opts "fp-contract" (sub a 14 (len a)))))
           ((equal a "--otel") (xa-obj-cli-parse rest (put opts "otel" t)))
@@ -475358,14 +475606,29 @@ KJ U2 ^ !KJ0 xA8w
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          (fr (xa-be-a64-obj-try-fused-on forms td lib-p (or has-hdr has-mm) pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p))
          (fused-p (and (pairp fr) (eq (car fr) 'ok)))
+         (tv-wasm-p (and check-p (xa-tgt-wasm-p td) (not (null (xa-tv-dump-dir)))))
+         (_tvh (if tv-wasm-p
+                 (let* ((mt0 (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
+                        (cm0 (xa-xao-cmod-fp-contract-mode
+                               (xa-air-prep-cmod-mt-otel forms caps-str shk nil contracts tc-mode mt0 allow-stash (xa-cli-otel-p))
+                               fp-contract))
+                        (lr0 (xa-obj-lower-cmod-par cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0)))
+                        (hm0 (if (xa-air-err-p lr0) nil (cdr lr0)))
+                        (hm1 (if (and (not (null hm0)) (xa-obj-wasm-compact-p td))
+                               (xa-obj-add-fn-attr-mod hm0 "wasm-compact") hm0))
+                        (hm2 (if (null hm1) nil (xa-obj-add-fn-attr-mod hm1 "tgt-wasm"))))
+                   (if (null hm2) nil (xa-tv-write "tv_hmod_src.sexp" (xa-air-print-mod hm2))))
+                 nil))
          (prep (if fused-p nil
                  (xa-obj-prep-lmod-fpc-pre-on forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract
                    (if (and (pairp fr) (eq (car fr) 'cmod)) (cdr fr) nil) on-p)))
+         (_tvl (if (and tv-wasm-p (not (null prep))) (xa-tv-dump-lmod (nth 1 prep) (nth 3 prep) (nth 2 prep) "wasm32") nil))
          (ffi (if (and has-hdr (not (null prep))) (cons (nth 5 prep) (nth 6 prep)) nil))
          (fs-p (and (not (null prep)) (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding")))
          (has-eb (and (xa-ffi-tgt-has-eb-host-p td) (not fs-p)))
          (_verify (if (and check-p (not (null prep))) (xa-air-m4b-verify-user (nth 1 prep)) t))
-         (fin (if fused-p (cdr fr) (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk)))
+         (fin0 (if fused-p (cdr fr) (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes (if tv-wasm-p 'tv check-p) shk)))
+         (fin (xa-tv-finish-wasm-res fin0))
          (obj-bytes (cond ((and on-p (not fused-p)) (car fin)) ((and on-p fused-p) (nth 0 fin)) (t fin)))
          (be-ev (cond ((and on-p (not fused-p)) (cdr fin)) ((and on-p fused-p) (nth 2 fin)) (t nil)))
          (mid-ev (if (and on-p (not fused-p)) (nth 7 prep) nil))

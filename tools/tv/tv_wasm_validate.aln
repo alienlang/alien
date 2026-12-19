@@ -1,0 +1,771 @@
+;;; tools/tv/tv_wasm_validate.aln -- Pure-Alien Whole-Module Wasm32 Binary Structural + Type Validator
+;;; Validates exact candidate `.wasm` bytes across Sections 0..13 AND full linear-time O(I)
+;;; operand-stack / control-frame / index type validation across ALL Section 10 bodies
+;;; (including skipped runtime bodies, killing M33a/M33b/M33c and stack/type-invalid bodies!).
+
+(module tv_wasm_validate
+  (import str :as s)
+  (export validate-wasm-binary)
+
+  ;; O(N) bulk list-to-vector conversion via `(apply vec xs)` (eliminates O(N^2) `vec-push` copies! Kills Panel C R13-M2!).
+  (def- to-vec ((xs (list any))) -> any (apply vec xs))
+
+  ;; Read canonical 5-byte ULEB32 from `bs` at `pos < lim`; returns `(val . next-pos)` or nil.
+  (def- rd-uleb32-aux ((bs str) (pos i64) (lim i64) (sh i64) (acc i64) (rem i64)) -> any
+    (if (or (fx<= rem 0) (fx>= pos lim))
+      nil
+      (let* ((b (byte bs pos)) (lo (fxand b 127)) (acc1 (fxor acc (fxshl lo sh))))
+        (if (fx= (fxand b 128) 0)
+          (if (and (fx= sh 28) (fx>= lo 16)) nil (cons acc1 (fx+ pos 1)))
+          (if (fx>= sh 28) nil (rd-uleb32-aux bs (fx+ pos 1) lim (fx+ sh 7) acc1 (fx- rem 1)))))))
+
+  (def- rd-uleb32 ((bs str) (pos i64) (lim i64)) -> any (rd-uleb32-aux bs pos lim 0 0 5))
+
+  ;; Read canonical SLEB (5-byte for s32, 10-byte for s64); returns `(val . next-pos)` or nil.
+  (def- rd-sleb-aux ((bs str) (pos i64) (lim i64) (sh i64) (acc i64) (rem i64) (max-sh i64)) -> any
+    (if (or (fx<= rem 0) (fx>= pos lim))
+      nil
+      (let* ((b (byte bs pos)) (lo (fxand b 127)) (acc1 (fxor acc (fxshl lo sh))))
+        (if (fx= (fxand b 128) 0)
+          (if (fx= sh max-sh)
+            (let ((ok (if (fx= max-sh 28) (or (fx< lo 8) (fx>= lo 120)) (or (fx= lo 0) (fx= lo 127)))))
+              (if ok (cons acc1 (fx+ pos 1)) nil))
+            (cons (if (and (not (fx= (fxand b 64) 0)) (fx< (fx+ sh 7) 63))
+                    (fx- acc1 (fxshl 1 (fx+ sh 7))) acc1)
+                  (fx+ pos 1)))
+          (if (fx>= sh max-sh) nil (rd-sleb-aux bs (fx+ pos 1) lim (fx+ sh 7) acc1 (fx- rem 1) max-sh))))))
+
+  (def- rd-sleb32 ((bs str) (pos i64) (lim i64)) -> any (rd-sleb-aux bs pos lim 0 0 5 28))
+  (def- rd-sleb64 ((bs str) (pos i64) (lim i64)) -> any (rd-sleb-aux bs pos lim 0 0 10 63))
+
+  (def- valid-vt-p ((b i64)) -> bool
+    (or (fx= b 127) (fx= b 126) (fx= b 125) (fx= b 124) (fx= b 123) (fx= b 112) (fx= b 111)))
+
+  (def- sec-rank ((sid i64)) -> i64
+    (cond ((fx= sid 1) 1) ((fx= sid 2) 2) ((fx= sid 3) 3) ((fx= sid 4) 4) ((fx= sid 5) 5)
+          ((fx= sid 13) 6) ((fx= sid 6) 7) ((fx= sid 7) 8) ((fx= sid 8) 9) ((fx= sid 9) 10)
+          ((fx= sid 12) 11) ((fx= sid 10) 12) ((fx= sid 11) 13) (t -1)))
+
+  (def- read-vts ((bs str) (pos i64) (lim i64) (cnt i64) (acc (list i64))) -> any
+    (cond
+      ((fx<= cnt 0) (cons (reverse acc) pos))
+      ((or (fx>= pos lim) (not (valid-vt-p (byte bs pos)))) nil)
+      (t (read-vts bs (fx+ pos 1) lim (fx- cnt 1) (cons (byte bs pos) acc)))))
+
+  ;; Parse Section 1 (Type): returns vector of `(params-list . rets-list)` or nil.
+  (def- parse-types-loop ((bs str) (pos i64) (lim i64) (cnt i64) (acc (list any))) -> any
+    (cond
+      ((fx<= cnt 0) (if (fx= pos lim) (to-vec (reverse acc)) nil))
+      ((or (fx>= pos lim) (not (fx= (byte bs pos) 96))) nil)
+      (t (let ((p1 (rd-uleb32 bs (fx+ pos 1) lim)))
+           (if (null p1) nil
+             (let ((ps (read-vts bs (cdr p1) lim (car p1) nil)))
+               (if (null ps) nil
+                 (let ((p2 (rd-uleb32 bs (cdr ps) lim)))
+                   (if (null p2) nil
+                     (let ((rs (read-vts bs (cdr p2) lim (car p2) nil)))
+                       (if (null rs) nil
+                         (parse-types-loop bs (cdr rs) lim (fx- cnt 1) (cons (cons (car ps) (car rs)) acc)))))))))))))
+
+  ;; Parse `cnt` ulebs bounded by `max-v` (if >= 0); returns `(vec . end-pos)` or nil.
+  (def- parse-uleb-vec ((bs str) (pos i64) (lim i64) (cnt i64) (max-v i64) (acc (list i64))) -> any
+    (if (fx<= cnt 0) (cons (to-vec (reverse acc)) pos)
+      (let ((p1 (rd-uleb32 bs pos lim)))
+        (if (or (null p1) (and (fx>= max-v 0) (fx>= (car p1) max-v))) nil
+          (parse-uleb-vec bs (cdr p1) lim (fx- cnt 1) max-v (cons (car p1) acc))))))
+
+  (def- parse-const-expr ((bs str) (pos i64) (lim i64)) -> any
+    (if (fx>= pos lim) nil
+      (let ((op (byte bs pos)))
+        (cond
+          ((fx= op 65)
+           (let ((r (rd-sleb32 bs (fx+ pos 1) lim)))
+             (if (and (pairp r) (fx< (cdr r) lim) (fx= (byte bs (cdr r)) 11)) (cons (cons 127 (car r)) (fx+ (cdr r) 1)) nil)))
+          ((fx= op 66)
+           (let ((r (rd-sleb64 bs (fx+ pos 1) lim)))
+             (if (and (pairp r) (fx< (cdr r) lim) (fx= (byte bs (cdr r)) 11)) (cons (cons 126 (car r)) (fx+ (cdr r) 1)) nil)))
+          ((fx= op 67)
+           (if (and (fx< (fx+ pos 5) lim) (fx= (byte bs (fx+ pos 5)) 11)) (cons (cons 125 0) (fx+ pos 6)) nil))
+          ((fx= op 68)
+           (if (and (fx< (fx+ pos 9) lim) (fx= (byte bs (fx+ pos 9)) 11)) (cons (cons 124 0) (fx+ pos 10)) nil))
+          (t nil)))))
+
+  ;; Parse Section 6 (Global): returns vector of `(vt . mut)` or nil.
+  (def- parse-globals-loop ((bs str) (pos i64) (lim i64) (cnt i64) (acc (list any))) -> any
+    (cond
+      ((fx<= cnt 0) (if (fx= pos lim) (to-vec (reverse acc)) nil))
+      ((fx> (fx+ pos 2) lim) nil)
+      (t (let ((vt (byte bs pos)) (mu (byte bs (fx+ pos 1))))
+           (if (or (not (valid-vt-p vt)) (fx> mu 1)) nil
+             (let ((ce (parse-const-expr bs (fx+ pos 2) lim)))
+               (if (or (null ce) (not (fx= (car (car ce)) vt))) nil
+                 (parse-globals-loop bs (cdr ce) lim (fx- cnt 1) (cons (cons vt mu) acc)))))))))
+
+  ;; Parse Section 13 (Tag): returns vector of tag type indices or nil.
+  (def- parse-tags-loop ((bs str) (pos i64) (lim i64) (cnt i64) (ntypes i64) (acc (list i64))) -> any
+    (cond
+      ((fx<= cnt 0) (if (fx= pos lim) (to-vec (reverse acc)) nil))
+      ((or (fx>= pos lim) (not (fx= (byte bs pos) 0))) nil)
+      (t (let ((p1 (rd-uleb32 bs (fx+ pos 1) lim)))
+           (if (or (null p1) (fx>= (car p1) ntypes)) nil
+             (parse-tags-loop bs (cdr p1) lim (fx- cnt 1) ntypes (cons (car p1) acc)))))))
+
+  ;; Parse Section 7 (Export): enforce unique export names + valid indices!
+  (def- parse-exports-loop ((bs str) (pos i64) (lim i64) (cnt i64) (nfns i64) (nglobs i64) (nmems i64) (ntabs i64) (seen (map str bool))) -> bool
+    (if (fx<= cnt 0) (fx= pos lim)
+      (let ((nl (rd-uleb32 bs pos lim)))
+        (if (or (null nl) (fx> (fx+ (cdr nl) (car nl)) lim)) nil
+          (let* ((nm (sub bs (cdr nl) (fx+ (cdr nl) (car nl))))
+                 (p1 (fx+ (cdr nl) (car nl))))
+            (if (or (fx>= p1 lim) (has seen nm)) nil
+              (let ((kd (byte bs p1)) (iv (rd-uleb32 bs (fx+ p1 1) lim)))
+                (if (or (null iv) (fx> kd 3)) nil
+                  (let ((ok (cond ((fx= kd 0) (fx< (car iv) nfns))
+                                  ((fx= kd 1) (fx< (car iv) ntabs))
+                                  ((fx= kd 2) (fx< (car iv) nmems))
+                                  ((fx= kd 3) (fx< (car iv) nglobs))
+                                  (t nil))))
+                    (if ok (parse-exports-loop bs (cdr iv) lim (fx- cnt 1) nfns nglobs nmems ntabs (put seen nm t)) nil))))))))))
+
+  (def- parse-elems ((bs str) (pos i64) (lim i64) (cnt i64) (tlim i64) (nfns i64)) -> bool
+    (if (fx<= cnt 0) (fx= pos lim)
+      (let ((fl (rd-uleb32 bs pos lim)))
+        (if (or (null fl) (not (fx= (car fl) 0))) nil
+          (let ((ce (parse-const-expr bs (cdr fl) lim)))
+            (if (or (null ce) (not (fx= (car (car ce)) 127)) (fx< (cdr (car ce)) 0)) nil
+              (let ((nc (rd-uleb32 bs (cdr ce) lim)))
+                (if (or (null nc) (fx> (fx+ (cdr (car ce)) (car nc)) tlim)) nil
+                  (let ((p2 (parse-uleb-vec bs (cdr nc) lim (car nc) nfns nil)))
+                    (if (null p2) nil (parse-elems bs (cdr p2) lim (fx- cnt 1) tlim nfns)))))))))))
+
+  (def- parse-datas ((bs str) (pos i64) (lim i64) (cnt i64) (mbytes i64)) -> bool
+    (if (fx<= cnt 0) (fx= pos lim)
+      (let ((fl (rd-uleb32 bs pos lim)))
+        (if (or (null fl) (not (fx= (car fl) 0))) nil
+          (let ((ce (parse-const-expr bs (cdr fl) lim)))
+            (if (or (null ce) (not (fx= (car (car ce)) 127)) (fx< (cdr (car ce)) 0)) nil
+              (let ((dl (rd-uleb32 bs (cdr ce) lim)))
+                (if (or (null dl) (fx> (fx+ (cdr dl) (car dl)) lim) (fx> (fx+ (cdr (car ce)) (car dl)) mbytes)) nil
+                  (parse-datas bs (fx+ (cdr dl) (car dl)) lim (fx- cnt 1) mbytes)))))))))
+
+  ;; ============================================================================
+  ;; Full Linear-Time O(I) Operand-Stack & Control-Frame Type Validator!
+  ;; ValType encoding: -1=unknown(polymorphic), 127=i32, 126=i64, 125=f32, 124=f64, 123=v128, 112=funcref, 111=externref
+  ;; CtrlFrame: (list label-types end-types height unreachable-p is-try-p)
+  ;; ============================================================================
+
+  (def- vt-compat ((got i64) (want i64)) -> bool
+    (or (fx= got -1) (fx= want -1) (fx= got want)))
+
+  ;; Pop one value of expected type `want` (respecting frame height & polymorphic `unreachable-p`)!
+  ;; Returns `(popped-vt . new-stk)` or nil on type/underflow error.
+  (def- pop-vt ((stk (list i64)) (slen i64) (fr any) (want i64)) -> any
+    (let ((h (nth 2 fr)) (unr (nth 3 fr)))
+      (if (fx<= slen h)
+        (if unr (cons (cons want stk) slen) nil)
+        (let ((top (car stk)))
+          (if (vt-compat top want) (cons (cons top (cdr stk)) (fx- slen 1)) nil)))))
+
+  ;; Pop a reversed list of expected types (last param popped first!); returns `(new-stk . new-slen)` or nil.
+  (def- pop-vts-rev ((stk (list i64)) (slen i64) (fr any) (rtypes (list i64))) -> any
+    (if (null rtypes) (cons stk slen)
+      (let ((r (pop-vt stk slen fr (car rtypes))))
+        (if (null r) nil (pop-vts-rev (cdr (car r)) (cdr r) fr (cdr rtypes))))))
+
+  (def- pop-vts ((stk (list i64)) (slen i64) (fr any) (types (list i64))) -> any
+    (pop-vts-rev stk slen fr (reverse types)))
+
+  (def- push-vts ((stk (list i64)) (slen i64) (types (list i64))) -> any
+    (if (null types) (cons stk slen) (push-vts (cons (car types) stk) (fx+ slen 1) (cdr types))))
+
+  (def- drop-to-height ((stk (list i64)) (slen i64) (h i64)) -> any
+    (if (fx<= slen h) (cons stk slen) (drop-to-height (cdr stk) (fx- slen 1) h)))
+
+  (def- ctrl-at ((ctrls (map i64 any)) (clen i64) (d i64)) -> any
+    (get ctrls (fx- (fx- clen 1) d)))
+
+  ;; Mark top control frame polymorphic-unreachable and truncate stack to frame height (preserving lbl-sig-id at idx 6!).
+  (def- set-unr ((stk (list i64)) (slen i64) (ctrls (map i64 any)) (clen i64)) -> any
+    (let* ((top-i (fx- clen 1)) (fr (get ctrls top-i)) (h (nth 2 fr))
+           (d (drop-to-height stk slen h))
+           (fr2 (list (nth 0 fr) (nth 1 fr) h t (nth 4 fr) (nth 5 fr) (nth 6 fr))))
+      (list (car d) (cdr d) (put ctrls top-i fr2))))
+
+  ;; Canonical O(L) byte-string key for a Wasm valtype list (`[]` -> "", `[0x7f]` -> "\x7f", etc.) for O(1) sig interning!
+  (def- vts-key-loop ((xs (list i64)) (sb any)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (vts-key-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  (def- intern-vts ((xs (list i64)) (im (map str i64)) (nxt i64)) -> any
+    (cond
+      ((null xs) (list 0 im nxt))
+      ((null (cdr xs))
+       (let ((t0 (car xs)))
+         (list (cond ((fx= t0 127) 1) ((fx= t0 126) 2) ((fx= t0 125) 3) ((fx= t0 124) 4)
+                     ((fx= t0 123) 5) ((fx= t0 112) 6) ((fx= t0 111) 7) (t 0))
+               im nxt)))
+      (t (let ((k (vts-key-loop xs (strbuf-new 8))))
+           (if (has im k) (list (get im k) im nxt)
+             (list nxt (put im k nxt) (fx+ nxt 1)))))))
+
+  (def- build-type-sig-ids-loop ((types any) (i i64) (n i64) (im (map str i64)) (nxt i64)
+                                 (pacc (list i64)) (racc (list i64))) -> any
+    (if (fx>= i n) (cons (to-vec (reverse pacc)) (to-vec (reverse racc)))
+      (let* ((sig (at types i))
+             (rp (intern-vts (car sig) im nxt))
+             (rr (intern-vts (cdr sig) (nth 1 rp) (nth 2 rp))))
+        (build-type-sig-ids-loop types (fx+ i 1) n (nth 1 rr) (nth 2 rr)
+                                 (cons (nth 0 rp) pacc) (cons (nth 0 rr) racc)))))
+
+  (def- build-type-sig-ids ((types any)) -> any
+    (build-type-sig-ids-loop types 0 (len types) (map) 8 nil nil))
+
+  ;; Resolve Wasm blocktype `bt` into `(list params rets param-sig-id ret-sig-id)` or nil (O(1)!).
+  (def- block-sig-ids ((bt i64) (types any) (psigs any) (rsigs any)) -> any
+    (cond
+      ((fx= bt -64) (list nil nil 0 0))
+      ((fx= bt -1) (list nil (list 127) 0 1))
+      ((fx= bt -2) (list nil (list 126) 0 2))
+      ((fx= bt -3) (list nil (list 125) 0 3))
+      ((fx= bt -4) (list nil (list 124) 0 4))
+      ((fx= bt -5) (list nil (list 123) 0 5))
+      ((fx= bt -16) (list nil (list 112) 0 6))
+      ((fx= bt -17) (list nil (list 111) 0 7))
+      ((and (fx>= bt 0) (fx< bt (len types)))
+       (let ((s (at types bt))) (list (car s) (cdr s) (at psigs bt) (at rsigs bt))))
+      (t nil)))
+
+  ;; Exact Wasm 2.0 SIMD128 reserved/undefined sub-opcodes in 0x00..0xff (all > 255 also rejected!).
+  (def- simd-reserved-p ((subop i64)) -> bool
+    (or (fx> subop 255)
+        (fx= subop 154) (fx= subop 162) (fx= subop 165) (fx= subop 166)
+        (fx= subop 175) (fx= subop 176) (fx= subop 178) (fx= subop 179) (fx= subop 180) (fx= subop 187)
+        (fx= subop 194) (fx= subop 197) (fx= subop 198)
+        (fx= subop 207) (fx= subop 208) (fx= subop 210) (fx= subop 211) (fx= subop 212)
+        (fx= subop 226) (fx= subop 238)))
+
+  ;; Look up numeric/conversion opcode `(pop-list . push-list)` for opcodes `0x45..0xc4` (`69..196`).
+  (def- scalar-op-sig ((op i64)) -> any
+    (cond
+      ((fx= op 69) (cons (list 127) (list 127)))
+      ((and (fx>= op 70) (fx<= op 79)) (cons (list 127 127) (list 127)))
+      ((fx= op 80) (cons (list 126) (list 127)))
+      ((and (fx>= op 81) (fx<= op 90)) (cons (list 126 126) (list 127)))
+      ((and (fx>= op 91) (fx<= op 96)) (cons (list 125 125) (list 127)))
+      ((and (fx>= op 97) (fx<= op 102)) (cons (list 124 124) (list 127)))
+      ((and (fx>= op 103) (fx<= op 105)) (cons (list 127) (list 127)))
+      ((and (fx>= op 106) (fx<= op 120)) (cons (list 127 127) (list 127)))
+      ((and (fx>= op 121) (fx<= op 123)) (cons (list 126) (list 126)))
+      ((and (fx>= op 124) (fx<= op 138)) (cons (list 126 126) (list 126)))
+      ((and (fx>= op 139) (fx<= op 145)) (cons (list 125) (list 125)))
+      ((and (fx>= op 146) (fx<= op 152)) (cons (list 125 125) (list 125)))
+      ((and (fx>= op 153) (fx<= op 159)) (cons (list 124) (list 124)))
+      ((and (fx>= op 160) (fx<= op 166)) (cons (list 124 124) (list 124)))
+      ((fx= op 167) (cons (list 126) (list 127)))
+      ((or (fx= op 168) (fx= op 169)) (cons (list 125) (list 127)))
+      ((or (fx= op 170) (fx= op 171)) (cons (list 124) (list 127)))
+      ((or (fx= op 172) (fx= op 173)) (cons (list 127) (list 126)))
+      ((or (fx= op 174) (fx= op 175)) (cons (list 125) (list 126)))
+      ((or (fx= op 176) (fx= op 177)) (cons (list 124) (list 126)))
+      ((or (fx= op 178) (fx= op 179)) (cons (list 127) (list 125)))
+      ((or (fx= op 180) (fx= op 181)) (cons (list 126) (list 125)))
+      ((fx= op 182) (cons (list 124) (list 125)))
+      ((or (fx= op 183) (fx= op 184)) (cons (list 127) (list 124)))
+      ((or (fx= op 185) (fx= op 186)) (cons (list 126) (list 124)))
+      ((fx= op 187) (cons (list 125) (list 124)))
+      ((fx= op 188) (cons (list 125) (list 127)))
+      ((fx= op 189) (cons (list 124) (list 126)))
+      ((fx= op 190) (cons (list 127) (list 125)))
+      ((fx= op 191) (cons (list 126) (list 124)))
+      ((or (fx= op 192) (fx= op 193)) (cons (list 127) (list 127)))
+      ((and (fx>= op 194) (fx<= op 196)) (cons (list 126) (list 126)))
+      (t nil)))
+
+  ;; Memory load result type & max-align (`op` in `40..53`) and store value type (`op` in `54..62`).
+  (def- load-op-info ((op i64)) -> any
+    (cond
+      ((fx= op 40) (cons 127 2)) ((fx= op 41) (cons 126 3)) ((fx= op 42) (cons 125 2)) ((fx= op 43) (cons 124 3))
+      ((or (fx= op 44) (fx= op 45)) (cons 127 0)) ((or (fx= op 46) (fx= op 47)) (cons 127 1))
+      ((or (fx= op 48) (fx= op 49)) (cons 126 0)) ((or (fx= op 50) (fx= op 51)) (cons 126 1))
+      ((or (fx= op 52) (fx= op 53)) (cons 126 2)) (t nil)))
+
+  (def- store-op-info ((op i64)) -> any
+    (cond
+      ((fx= op 54) (cons 127 2)) ((fx= op 55) (cons 126 3)) ((fx= op 56) (cons 125 2)) ((fx= op 57) (cons 124 3))
+      ((fx= op 58) (cons 127 0)) ((fx= op 59) (cons 127 1)) ((fx= op 60) (cons 126 0))
+      ((fx= op 61) (cons 126 1)) ((fx= op 62) (cons 126 2)) (t nil)))
+
+  (def- simd-max-align ((subop i64)) -> i64
+    (cond
+      ((or (fx= subop 0) (fx= subop 11)) 4)
+      ((and (fx>= subop 1) (fx<= subop 6)) 3)
+      ((fx= subop 7) 0) ((fx= subop 8) 1) ((fx= subop 9) 2) ((fx= subop 10) 3)
+      ((or (fx= subop 84) (fx= subop 88)) 0) ((or (fx= subop 85) (fx= subop 89)) 1)
+      ((or (fx= subop 86) (fx= subop 90)) 2) ((or (fx= subop 87) (fx= subop 91)) 3)
+      ((fx= subop 92) 2) ((fx= subop 93) 3) (t 4)))
+
+  (def- simd-max-lane ((subop i64)) -> i64
+    (cond
+      ((or (fx= subop 21) (fx= subop 22) (fx= subop 23) (fx= subop 84) (fx= subop 88)) 16)
+      ((or (fx= subop 24) (fx= subop 25) (fx= subop 26) (fx= subop 85) (fx= subop 89)) 8)
+      ((or (fx= subop 27) (fx= subop 28) (fx= subop 31) (fx= subop 32) (fx= subop 86) (fx= subop 90)) 4)
+      ((or (fx= subop 29) (fx= subop 30) (fx= subop 33) (fx= subop 34) (fx= subop 87) (fx= subop 91)) 2)
+      (t 0)))
+
+  (def- check-shuffle-lanes ((bs str) (p i64) (i i64)) -> bool
+    (if (fx>= i 16) t (if (fx< (byte bs (fx+ p i)) 32) (check-shuffle-lanes bs p (fx+ i 1)) nil)))
+
+  ;; SIMD128 (0xfd) immediate + exact alignment/lane bounds + stack signature `(next-pos pop-types push-types)` or nil!
+  (def- simd-op-step ((bs str) (subop i64) (p i64) (lim i64) (nmems i64)) -> any
+    (cond
+      ((fx<= subop 10)
+       (if (fx<= nmems 0) nil
+         (let ((a (rd-uleb32 bs p lim)))
+           (if (or (null a) (fx> (car a) (simd-max-align subop))) nil
+             (let ((o (rd-uleb32 bs (cdr a) lim)))
+               (if (null o) nil (list (cdr o) (list 127) (list 123))))))))
+      ((fx= subop 11)
+       (if (fx<= nmems 0) nil
+         (let ((a (rd-uleb32 bs p lim)))
+           (if (or (null a) (fx> (car a) 4)) nil
+             (let ((o (rd-uleb32 bs (cdr a) lim)))
+               (if (null o) nil (list (cdr o) (list 127 123) nil)))))))
+      ((fx= subop 12) (if (fx<= (fx+ p 16) lim) (list (fx+ p 16) nil (list 123)) nil))
+      ((fx= subop 13)
+       (if (and (fx<= (fx+ p 16) lim) (check-shuffle-lanes bs p 0))
+         (list (fx+ p 16) (list 123 123) (list 123)) nil))
+      ((fx= subop 14) (list p (list 123 123) (list 123)))
+      ((and (fx>= subop 15) (fx<= subop 17)) (list p (list 127) (list 123)))
+      ((fx= subop 18) (list p (list 126) (list 123)))
+      ((fx= subop 19) (list p (list 125) (list 123)))
+      ((fx= subop 20) (list p (list 124) (list 123)))
+      ((or (fx= subop 21) (fx= subop 22) (fx= subop 24) (fx= subop 25) (fx= subop 27))
+       (if (and (fx< p lim) (fx< (byte bs p) (simd-max-lane subop))) (list (fx+ p 1) (list 123) (list 127)) nil))
+      ((or (fx= subop 23) (fx= subop 26) (fx= subop 28))
+       (if (and (fx< p lim) (fx< (byte bs p) (simd-max-lane subop))) (list (fx+ p 1) (list 123 127) (list 123)) nil))
+      ((fx= subop 29) (if (and (fx< p lim) (fx< (byte bs p) 2)) (list (fx+ p 1) (list 123) (list 126)) nil))
+      ((fx= subop 30) (if (and (fx< p lim) (fx< (byte bs p) 2)) (list (fx+ p 1) (list 123 126) (list 123)) nil))
+      ((fx= subop 31) (if (and (fx< p lim) (fx< (byte bs p) 4)) (list (fx+ p 1) (list 123) (list 125)) nil))
+      ((fx= subop 32) (if (and (fx< p lim) (fx< (byte bs p) 4)) (list (fx+ p 1) (list 123 125) (list 123)) nil))
+      ((fx= subop 33) (if (and (fx< p lim) (fx< (byte bs p) 2)) (list (fx+ p 1) (list 123) (list 124)) nil))
+      ((fx= subop 34) (if (and (fx< p lim) (fx< (byte bs p) 2)) (list (fx+ p 1) (list 123 124) (list 123)) nil))
+      ((and (fx>= subop 84) (fx<= subop 91))
+       (if (fx<= nmems 0) nil
+         (let ((a (rd-uleb32 bs p lim)))
+           (if (or (null a) (fx> (car a) (simd-max-align subop))) nil
+             (let ((o (rd-uleb32 bs (cdr a) lim)))
+               (if (or (null o) (fx>= (cdr o) lim) (fx>= (byte bs (cdr o)) (simd-max-lane subop))) nil
+                 (if (fx<= subop 87) (list (fx+ (cdr o) 1) (list 127 123) (list 123))
+                   (list (fx+ (cdr o) 1) (list 127 123) nil))))))))
+      ((or (fx= subop 92) (fx= subop 93))
+       (if (fx<= nmems 0) nil
+         (let ((a (rd-uleb32 bs p lim)))
+           (if (or (null a) (fx> (car a) (simd-max-align subop))) nil
+             (let ((o (rd-uleb32 bs (cdr a) lim))) (if (null o) nil (list (cdr o) (list 127) (list 123))))))))
+      ((or (fx= subop 83) (fx= subop 99) (fx= subop 100) (fx= subop 131) (fx= subop 132)
+           (fx= subop 163) (fx= subop 164) (fx= subop 195) (fx= subop 196))
+       (list p (list 123) (list 127)))
+      ((fx= subop 82) (list p (list 123 123 123) (list 123)))
+      ((or (fx= subop 107) (fx= subop 108) (fx= subop 109) (fx= subop 139) (fx= subop 140) (fx= subop 141)
+           (fx= subop 171) (fx= subop 172) (fx= subop 173) (fx= subop 203) (fx= subop 204) (fx= subop 205))
+       (list p (list 123 127) (list 123)))
+      ((or (fx= subop 77) (fx= subop 94) (fx= subop 95) (fx= subop 96) (fx= subop 97) (fx= subop 98)
+           (fx= subop 103) (fx= subop 104) (fx= subop 105) (fx= subop 106) (fx= subop 116) (fx= subop 117)
+           (fx= subop 122) (fx= subop 124) (fx= subop 125) (fx= subop 126) (fx= subop 127)
+           (fx= subop 128) (fx= subop 129) (fx= subop 135) (fx= subop 136) (fx= subop 137) (fx= subop 138)
+           (fx= subop 148) (fx= subop 160) (fx= subop 161) (fx= subop 167) (fx= subop 168) (fx= subop 169) (fx= subop 170)
+           (fx= subop 192) (fx= subop 193) (fx= subop 199) (fx= subop 200) (fx= subop 201) (fx= subop 202)
+           (fx= subop 224) (fx= subop 225) (fx= subop 227) (fx= subop 236) (fx= subop 237) (fx= subop 239)
+           (fx= subop 248) (fx= subop 249) (fx= subop 250) (fx= subop 251) (fx= subop 252) (fx= subop 253) (fx= subop 254) (fx= subop 255))
+       (list p (list 123) (list 123)))
+      ((simd-reserved-p subop) nil)
+      ((fx<= subop 255) (list p (list 123 123) (list 123)))
+      (t nil)))
+
+  ;; Helper: check `br_table` labels all match the default label's interned `lbl-sig-id` in strict O(K) (zero A factor!).
+  (def- check-br-table ((bs str) (pos i64) (lim i64) (cnt i64) (ctrls (map i64 any)) (clen i64) (stk (list i64)) (slen i64) (fr any)) -> any
+    (let ((p1 (parse-uleb-vec bs pos lim cnt clen nil)))
+      (if (null p1) nil
+        (let* ((lvec (car p1)) (df (rd-uleb32 bs (cdr p1) lim)))
+          (if (or (null df) (fx>= (car df) clen)) nil
+            (let* ((dfr (ctrl-at ctrls clen (car df))) (dlts (nth 0 dfr)) (dsig (nth 6 dfr)))
+              (if (and (check-br-lbls-loop lvec 0 (len lvec) ctrls clen dsig)
+                       (not (null (pop-vts stk slen fr dlts))))
+                (cdr df) nil)))))))
+
+  (def- check-br-lbls-loop ((lvec any) (i i64) (n i64) (ctrls (map i64 any)) (clen i64) (want-sig i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((d (at lvec i)) (fr (ctrl-at ctrls clen d)))
+        (if (fx= (nth 6 fr) want-sig) (check-br-lbls-loop lvec (fx+ i 1) n ctrls clen want-sig) nil))))
+
+  ;; Step one control-flow Wasm instruction (`op <= 25`) in O(1) using indexed control map `ctrls`!
+  (def- step-wasm-ctrl ((bs str) (op i64) (p i64) (lim i64) (env any)
+                        (stk (list i64)) (slen i64) (ctrls (map i64 any)) (clen i64)) -> any
+    (let* ((top-i (fx- clen 1)) (fr (get ctrls top-i)) (types (nth 0 env)) (ftypes (nth 1 env)) (tags (nth 3 env))
+           (ntabs (nth 5 env)) (fn-rets (nth 8 env)) (psigs (nth 9 env)) (rsigs (nth 10 env)))
+      (cond
+        ((fx= op 0) (let ((u (set-unr stk slen ctrls clen))) (list p (nth 0 u) (nth 1 u) (nth 2 u) clen)))
+        ((fx= op 1) (list p stk slen ctrls clen))
+        ((or (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6))
+         (let ((r (rd-sleb32 bs p lim)))
+           (if (null r) nil
+             (let ((sig (block-sig-ids (car r) types psigs rsigs)))
+               (if (null sig) nil
+                 (let* ((ps (nth 0 sig)) (rs (nth 1 sig)) (psid (nth 2 sig)) (rsid (nth 3 sig))
+                        (s0 (if (fx= op 4) (pop-vt stk slen fr 127) (cons (cons 0 stk) slen))))
+                   (if (null s0) nil
+                     (let* ((stk1 (if (fx= op 4) (cdr (car s0)) stk)) (sl1 (if (fx= op 4) (cdr s0) slen))
+                            (s1 (pop-vts stk1 sl1 fr ps)))
+                       (if (null s1) nil
+                         (let* ((h (cdr s1)) (s2 (push-vts (car s1) h ps))
+                                (lbl (if (fx= op 3) ps rs)) (lsig (if (fx= op 3) psid rsid))
+                                (nfr (list lbl rs h nil (if (fx= op 6) 1 (if (fx= op 4) 2 0)) ps lsig)))
+                           (list (cdr r) (car s2) (cdr s2) (put ctrls clen nfr) (fx+ clen 1))))))))))))
+        ((fx= op 5)
+         (if (or (fx< clen 2) (not (fx= (nth 4 fr) 2))) nil
+           (let ((s1 (pop-vts stk slen fr (nth 1 fr))))
+             (if (or (null s1) (not (fx= (cdr s1) (nth 2 fr)))) nil
+               (let* ((ps (nth 5 fr)) (s2 (push-vts (car s1) (cdr s1) ps))
+                      (nfr (list (nth 0 fr) (nth 1 fr) (nth 2 fr) nil 0 ps (nth 6 fr))))
+                 (list p (car s2) (cdr s2) (put ctrls top-i nfr) clen))))))
+        ((or (fx= op 7) (fx= op 25))
+         (if (or (fx< clen 2) (not (fx= (nth 4 fr) 1))) nil
+           (let ((s1 (pop-vts stk slen fr (nth 1 fr))))
+             (if (or (null s1) (not (fx= (cdr s1) (nth 2 fr)))) nil
+               (if (fx= op 25)
+                 (list p (car s1) (cdr s1) (put ctrls top-i (list (nth 0 fr) (nth 1 fr) (nth 2 fr) nil 3 nil (nth 6 fr))) clen)
+                 (let ((ti (rd-uleb32 bs p lim)))
+                   (if (or (null ti) (fx>= (car ti) (len tags))) nil
+                     (let* ((tsig (at types (at tags (car ti)))) (s2 (push-vts (car s1) (cdr s1) (car tsig))))
+                       (list (cdr ti) (car s2) (cdr s2) (put ctrls top-i (list (nth 0 fr) (nth 1 fr) (nth 2 fr) nil 1 nil (nth 6 fr))) clen)))))))))
+        ((fx= op 24)
+         (if (or (fx< clen 2) (not (fx= (nth 4 fr) 1))) nil
+           (let ((d (rd-uleb32 bs p lim)))
+             (if (or (null d) (fx>= (car d) (fx- clen 1))) nil
+               (let ((s1 (pop-vts stk slen fr (nth 1 fr))))
+                 (if (or (null s1) (not (fx= (cdr s1) (nth 2 fr)))) nil
+                   (let ((s2 (push-vts (car s1) (cdr s1) (nth 1 fr))))
+                     (list (cdr d) (car s2) (cdr s2) ctrls (fx- clen 1)))))))))
+        ((fx= op 11)
+         (let ((s1 (pop-vts stk slen fr (nth 1 fr))))
+           (if (or (null s1) (not (fx= (cdr s1) (nth 2 fr)))
+                   (and (fx= (nth 4 fr) 2) (not (equal (nth 5 fr) (nth 1 fr))))) nil
+             (let ((s2 (push-vts (car s1) (cdr s1) (nth 1 fr))))
+               (list p (car s2) (cdr s2) ctrls (fx- clen 1))))))
+        ((fx= op 8)
+         (let ((ti (rd-uleb32 bs p lim)))
+           (if (or (null ti) (fx>= (car ti) (len tags))) nil
+             (let ((s1 (pop-vts stk slen fr (car (at types (at tags (car ti)))))))
+               (if (null s1) nil (let ((u (set-unr (car s1) (cdr s1) ctrls clen))) (list (cdr ti) (nth 0 u) (nth 1 u) (nth 2 u) clen)))))))
+        ((fx= op 9)
+         (let ((d (rd-uleb32 bs p lim)))
+           (if (or (null d) (fx>= (car d) clen)) nil
+             (let ((u (set-unr stk slen ctrls clen))) (list (cdr d) (nth 0 u) (nth 1 u) (nth 2 u) clen)))))
+        ((fx= op 12)
+         (let ((d (rd-uleb32 bs p lim)))
+           (if (or (null d) (fx>= (car d) clen)) nil
+             (let ((s1 (pop-vts stk slen fr (nth 0 (ctrl-at ctrls clen (car d))))))
+               (if (null s1) nil (let ((u (set-unr (car s1) (cdr s1) ctrls clen))) (list (cdr d) (nth 0 u) (nth 1 u) (nth 2 u) clen)))))))
+        ((fx= op 13)
+         (let ((d (rd-uleb32 bs p lim)))
+           (if (or (null d) (fx>= (car d) clen)) nil
+             (let ((sc (pop-vt stk slen fr 127)))
+               (if (null sc) nil
+                 (let* ((lts (nth 0 (ctrl-at ctrls clen (car d)))) (s1 (pop-vts (cdr (car sc)) (cdr sc) fr lts)))
+                   (if (null s1) nil (let ((s2 (push-vts (car s1) (cdr s1) lts))) (list (cdr d) (car s2) (cdr s2) ctrls clen)))))))))
+        ((fx= op 14)
+         (let ((sc (pop-vt stk slen fr 127)))
+           (if (null sc) nil
+             (let ((nc (rd-uleb32 bs p lim)))
+               (if (null nc) nil
+                 (let ((np (check-br-table bs (cdr nc) lim (car nc) ctrls clen (cdr (car sc)) (cdr sc) fr)))
+                   (if (null np) nil (let ((u (set-unr (cdr (car sc)) (cdr sc) ctrls clen))) (list np (nth 0 u) (nth 1 u) (nth 2 u) clen)))))))))
+        ((fx= op 15)
+         (let ((s1 (pop-vts stk slen fr fn-rets)))
+           (if (null s1) nil (let ((u (set-unr (car s1) (cdr s1) ctrls clen))) (list p (nth 0 u) (nth 1 u) (nth 2 u) clen)))))
+        ((or (fx= op 16) (fx= op 18))
+         (let ((fi (rd-uleb32 bs p lim)))
+           (if (or (null fi) (fx>= (car fi) (len ftypes))) nil
+             (let* ((sig (at types (at ftypes (car fi)))) (s1 (pop-vts stk slen fr (car sig))))
+               (if (null s1) nil
+                 (if (fx= op 16) (let ((s2 (push-vts (car s1) (cdr s1) (cdr sig)))) (list (cdr fi) (car s2) (cdr s2) ctrls clen))
+                   (if (not (equal (cdr sig) fn-rets)) nil
+                     (let ((u (set-unr (car s1) (cdr s1) ctrls clen))) (list (cdr fi) (nth 0 u) (nth 1 u) (nth 2 u) clen)))))))))
+        ((or (fx= op 17) (fx= op 19))
+         (let ((ti (rd-uleb32 bs p lim)))
+           (if (or (null ti) (fx>= (car ti) (len types))) nil
+             (let ((tb (rd-uleb32 bs (cdr ti) lim)))
+               (if (or (null tb) (fx>= (car tb) ntabs)) nil
+                 (let ((sc (pop-vt stk slen fr 127)))
+                   (if (null sc) nil
+                     (let* ((sig (at types (car ti))) (s1 (pop-vts (cdr (car sc)) (cdr sc) fr (car sig))))
+                       (if (null s1) nil
+                         (if (fx= op 17) (let ((s2 (push-vts (car s1) (cdr s1) (cdr sig)))) (list (cdr tb) (car s2) (cdr s2) ctrls clen))
+                           (if (not (equal (cdr sig) fn-rets)) nil
+                             (let ((u (set-unr (car s1) (cdr s1) ctrls clen))) (list (cdr tb) (nth 0 u) (nth 1 u) (nth 2 u) clen)))))))))))))
+        (t nil))))
+
+  ;; Step one value/memory/numeric/bulk-mem/SIMD Wasm instruction (`op >= 26`); returns `(list next-pos stk slen)` or nil.
+  (def- step-wasm-val ((bs str) (op i64) (p i64) (lim i64) (env any)
+                       (stk (list i64)) (slen i64) (fr any)) -> any
+    (let ((globs (nth 2 env)) (nmems (nth 4 env)) (ndatas (nth 6 env)) (locs (nth 7 env)))
+      (cond
+        ((fx= op 26)
+         (let ((r (pop-vt stk slen fr -1))) (if (null r) nil (list p (cdr (car r)) (cdr r)))))
+        ((or (fx= op 27) (fx= op 28))
+         (let ((res-t (if (fx= op 27) (cons -1 p)
+                        (let ((nc (rd-uleb32 bs p lim)))
+                          (if (or (null nc) (not (fx= (car nc) 1)) (fx>= (cdr nc) lim) (not (valid-vt-p (byte bs (cdr nc)))))
+                            nil (cons (byte bs (cdr nc)) (fx+ (cdr nc) 1)))))))
+           (if (null res-t) nil
+             (let ((sc (pop-vt stk slen fr 127)))
+               (if (null sc) nil
+                 (let ((s2 (pop-vt (cdr (car sc)) (cdr sc) fr (car res-t))))
+                   (if (null s2) nil
+                     (let* ((t2 (car (car s2))) (want1 (if (fx= (car res-t) -1) t2 (car res-t)))
+                            (s1 (pop-vt (cdr (car s2)) (cdr s2) fr want1)))
+                       (if (null s1) nil
+                         (let ((out-t (if (fx= (car res-t) -1) (if (fx= t2 -1) (car (car s1)) t2) (car res-t))))
+                           (list (cdr res-t) (cons out-t (cdr (car s1))) (fx+ (cdr s1) 1))))))))))))
+        ((fx= op 32)
+         (let ((li (rd-uleb32 bs p lim)))
+           (if (or (null li) (fx>= (car li) (len locs))) nil (list (cdr li) (cons (at locs (car li)) stk) (fx+ slen 1)))))
+        ((or (fx= op 33) (fx= op 34))
+         (let ((li (rd-uleb32 bs p lim)))
+           (if (or (null li) (fx>= (car li) (len locs))) nil
+             (let* ((vt (at locs (car li))) (r (pop-vt stk slen fr vt)))
+               (if (null r) nil
+                 (if (fx= op 33) (list (cdr li) (cdr (car r)) (cdr r))
+                   (list (cdr li) (cons vt (cdr (car r))) (fx+ (cdr r) 1))))))))
+        ((fx= op 35)
+         (let ((gi (rd-uleb32 bs p lim)))
+           (if (or (null gi) (fx>= (car gi) (len globs))) nil (list (cdr gi) (cons (car (at globs (car gi))) stk) (fx+ slen 1)))))
+        ((fx= op 36)
+         (let ((gi (rd-uleb32 bs p lim)))
+           (if (or (null gi) (fx>= (car gi) (len globs))) nil
+             (let ((g (at globs (car gi))))
+               (if (not (fx= (cdr g) 1)) nil
+                 (let ((r (pop-vt stk slen fr (car g)))) (if (null r) nil (list (cdr gi) (cdr (car r)) (cdr r)))))))))
+        ((and (fx>= op 40) (fx<= op 53))
+         (if (fx<= nmems 0) nil
+           (let ((info (load-op-info op)) (a (rd-uleb32 bs p lim)))
+             (if (or (null info) (null a) (fx> (car a) (cdr info))) nil
+               (let ((o (rd-uleb32 bs (cdr a) lim)))
+                 (if (null o) nil
+                   (let ((r (pop-vt stk slen fr 127)))
+                     (if (null r) nil (list (cdr o) (cons (car info) (cdr (car r))) (fx+ (cdr r) 1))))))))))
+        ((and (fx>= op 54) (fx<= op 62))
+         (if (fx<= nmems 0) nil
+           (let ((info (store-op-info op)) (a (rd-uleb32 bs p lim)))
+             (if (or (null info) (null a) (fx> (car a) (cdr info))) nil
+               (let ((o (rd-uleb32 bs (cdr a) lim)))
+                 (if (null o) nil
+                   (let ((s1 (pop-vts stk slen fr (list 127 (car info)))))
+                     (if (null s1) nil (list (cdr o) (car s1) (cdr s1))))))))))
+        ((fx= op 63)
+         (if (and (fx> nmems 0) (fx< p lim) (fx= (byte bs p) 0)) (list (fx+ p 1) (cons 127 stk) (fx+ slen 1)) nil))
+        ((fx= op 64)
+         (if (and (fx> nmems 0) (fx< p lim) (fx= (byte bs p) 0))
+           (let ((r (pop-vt stk slen fr 127))) (if (null r) nil (list (fx+ p 1) (cons 127 (cdr (car r))) (fx+ (cdr r) 1)))) nil))
+        ((fx= op 65) (let ((r (rd-sleb32 bs p lim))) (if (null r) nil (list (cdr r) (cons 127 stk) (fx+ slen 1)))))
+        ((fx= op 66) (let ((r (rd-sleb64 bs p lim))) (if (null r) nil (list (cdr r) (cons 126 stk) (fx+ slen 1)))))
+        ((fx= op 67) (if (fx<= (fx+ p 4) lim) (list (fx+ p 4) (cons 125 stk) (fx+ slen 1)) nil))
+        ((fx= op 68) (if (fx<= (fx+ p 8) lim) (list (fx+ p 8) (cons 124 stk) (fx+ slen 1)) nil))
+        ((and (fx>= op 69) (fx<= op 196))
+         (let ((sig (scalar-op-sig op)))
+           (if (null sig) nil
+             (let ((s1 (pop-vts stk slen fr (car sig))))
+               (if (null s1) nil (let ((s2 (push-vts (car s1) (cdr s1) (cdr sig)))) (list p (car s2) (cdr s2))))))))
+        ((fx= op 252)
+         (let ((so (rd-uleb32 bs p lim)))
+           (if (null so) nil
+             (let ((subop (car so)) (p1 (cdr so)))
+               (cond
+                 ((fx<= subop 7)
+                  (let* ((in-t (if (or (fx= subop 0) (fx= subop 1) (fx= subop 4) (fx= subop 5)) 125 124))
+                         (out-t (if (fx<= subop 3) 127 126)) (r (pop-vt stk slen fr in-t)))
+                    (if (null r) nil (list p1 (cons out-t (cdr (car r))) (fx+ (cdr r) 1)))))
+                 ((fx= subop 8)
+                  (if (fx<= nmems 0) nil
+                    (let ((di (rd-uleb32 bs p1 lim)))
+                      (if (or (null di) (fx>= (car di) ndatas) (fx>= (cdr di) lim) (not (fx= (byte bs (cdr di)) 0))) nil
+                        (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list (fx+ (cdr di) 1) (car s1) (cdr s1))))))))
+                 ((fx= subop 9)
+                  (let ((di (rd-uleb32 bs p1 lim))) (if (or (null di) (fx>= (car di) ndatas)) nil (list (cdr di) stk slen))))
+                 ((fx= subop 10)
+                  (if (and (fx> nmems 0) (fx<= (fx+ p1 2) lim) (fx= (byte bs p1) 0) (fx= (byte bs (fx+ p1 1)) 0))
+                    (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list (fx+ p1 2) (car s1) (cdr s1)))) nil))
+                 ((fx= subop 11)
+                  (if (and (fx> nmems 0) (fx<= (fx+ p1 1) lim) (fx= (byte bs p1) 0))
+                    (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list (fx+ p1 1) (car s1) (cdr s1)))) nil))
+                 (t nil))))))
+        ((fx= op 253)
+         (let ((so (rd-uleb32 bs p lim)))
+           (if (null so) nil
+             (let ((st (simd-op-step bs (car so) (cdr so) lim nmems)))
+               (if (null st) nil
+                 (let ((s1 (pop-vts stk slen fr (nth 1 st))))
+                   (if (null s1) nil (let ((s2 (push-vts (car s1) (cdr s1) (nth 2 st)))) (list (nth 0 st) (car s2) (cdr s2))))))))))
+        (t nil))))
+
+  ;; Main linear-time O(I) typed Wasm32 instruction stream loop!
+  (def- check-typed-insts ((bs str) (pos i64) (lim i64) (env any)
+                           (stk (list i64)) (slen i64) (ctrls (map i64 any)) (clen i64)) -> bool
+    (cond
+      ((fx= pos lim) (fx= clen 0))
+      ((or (fx> pos lim) (fx<= clen 0)) nil)
+      (t
+       (let ((op (byte bs pos)) (p (fx+ pos 1)))
+         (if (fx<= op 25)
+           (let ((st (step-wasm-ctrl bs op p lim env stk slen ctrls clen)))
+             (if (null st) nil (check-typed-insts bs (nth 0 st) lim env (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st))))
+           (let ((st (step-wasm-val bs op p lim env stk slen (get ctrls (fx- clen 1)))))
+             (if (null st) nil (check-typed-insts bs (nth 0 st) lim env (nth 1 st) (nth 2 st) ctrls clen))))))))
+
+  (def- push-rep ((n i64) (v i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (push-rep (fx- n 1) v (cons v acc))))
+
+  (def- parse-locals-loop ((bs str) (pos i64) (lim i64) (ndecl i64) (tot i64) (acc (list i64))) -> any
+    (if (fx<= ndecl 0) (cons (to-vec (reverse acc)) pos)
+      (let ((c (rd-uleb32 bs pos lim)))
+        (if (or (null c) (fx>= (cdr c) lim) (fx> (fx+ tot (car c)) 50000) (not (valid-vt-p (byte bs (cdr c))))) nil
+          (parse-locals-loop bs (fx+ (cdr c) 1) lim (fx- ndecl 1) (fx+ tot (car c)) (push-rep (car c) (byte bs (cdr c)) acc))))))
+
+  ;; Validate ALL Section 10 bodies with full operand-stack & index type checking (O(1) interned label sig IDs!).
+  (def- parse-codes-typed-loop ((bs str) (pos i64) (lim i64) (idx i64) (cnt i64)
+                                (types any) (psigs any) (rsigs any) (ftypes any) (globs any) (tags any)
+                                (nmems i64) (ntabs i64) (ndatas i64)) -> bool
+    (if (fx>= idx cnt) (fx= pos lim)
+      (let ((bl (rd-uleb32 bs pos lim)))
+        (if (or (null bl) (fx<= (car bl) 0) (fx> (fx+ (cdr bl) (car bl)) lim) (fx>= idx (len ftypes))) nil
+          (let* ((bstart (cdr bl)) (bend (fx+ bstart (car bl))) (nd (rd-uleb32 bs bstart bend))
+                 (ti (at ftypes idx)) (sig (at types ti)) (ps (car sig)) (rs (cdr sig)) (rsid (at rsigs ti)))
+            (if (null nd) nil
+              (let ((lp (parse-locals-loop bs (cdr nd) bend (car nd) 0 (reverse ps))))
+                (if (null lp) nil
+                  (let* ((env (list types ftypes globs tags nmems ntabs ndatas (car lp) rs psigs rsigs))
+                         (fr0 (list rs rs 0 nil 0 ps rsid)))
+                    (if (not (check-typed-insts bs (cdr lp) bend env nil 0 (put (map) 0 fr0) 1)) nil
+                      (parse-codes-typed-loop bs bend lim (fx+ idx 1) cnt types psigs rsigs ftypes globs tags nmems ntabs ndatas)))))))))))
+
+  (def- parse-codes-typed ((bs str) (pos i64) (lim i64) (idx i64) (cnt i64)
+                           (types any) (ftypes any) (globs any) (tags any) (nmems i64) (ntabs i64) (ndatas i64)) -> bool
+    (let ((sids (build-type-sig-ids types)))
+      (parse-codes-typed-loop bs pos lim idx cnt types (car sids) (cdr sids) ftypes globs tags nmems ntabs ndatas)))
+
+  ;; Walk Sections 0..13 enforcing canonical ordering, zero imports, absent Start, DataCount == datas, & full typed bodies.
+  (def- walk-secs ((bs str) (pos i64) (n i64) (prev i64) (types any) (ftypes any) (tlim i64) (ntabs i64)
+                   (mpages i64) (nmems i64) (globs any) (tags any) (ncodes i64) (dc i64) (ndatas i64)) -> any
+    (cond
+      ((fx= pos n)
+       (cond
+         ((not (fx= (len ftypes) ncodes)) (cons nil "Wasm Section 3/10 function/code count mismatch (M33c)"))
+         ((and (fx>= dc 0) (not (fx= dc ndatas))) (cons nil "Wasm Section 12/11 DataCount mismatch"))
+         (t (cons t "ok"))))
+      ((fx> pos n) (cons nil "Wasm section overrun"))
+      (t
+       (let ((sid (byte bs pos)) (sl (rd-uleb32 bs (fx+ pos 1) n)))
+         (if (or (null sl) (fx> (fx+ (cdr sl) (car sl)) n))
+           (cons nil "truncated Wasm section")
+           (let ((sstart (cdr sl)) (send (fx+ (cdr sl) (car sl))))
+             (if (fx= sid 0)
+               (walk-secs bs send n prev types ftypes tlim ntabs mpages nmems globs tags ncodes dc ndatas)
+               (let ((rk (sec-rank sid)))
+                 (if (or (fx< rk 0) (fx<= rk prev))
+                   (cons nil (cat "invalid/out-of-order Wasm section id=" (str sid)))
+                   (cond
+                     ((fx= sid 1)
+                      (let* ((c (rd-uleb32 bs sstart send))
+                             (tv (if (pairp c) (parse-types-loop bs (cdr c) send (car c) nil) nil)))
+                        (if (not (null tv))
+                          (walk-secs bs send n rk tv ftypes tlim ntabs mpages nmems globs tags ncodes dc ndatas)
+                          (cons nil "malformed Wasm Section 1 (Type)"))))
+                     ((fx= sid 2)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (if (and (pairp c) (fx= (car c) 0) (fx= (cdr c) send))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tags ncodes dc ndatas)
+                          (cons nil "Wasm Section 2 (Import) must be empty in v1"))))
+                     ((fx= sid 3)
+                      (let* ((c (rd-uleb32 bs sstart send))
+                             (fv (if (pairp c) (parse-uleb-vec bs (cdr c) send (car c) (len types) nil) nil)))
+                        (if (and (pairp fv) (fx= (cdr fv) send))
+                          (walk-secs bs send n rk types (car fv) tlim ntabs mpages nmems globs tags ncodes dc ndatas)
+                          (cons nil "malformed Wasm Section 3 (Function)"))))
+                     ((fx= sid 4)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (cond
+                          ((and (pairp c) (fx= (car c) 0) (fx= (cdr c) send))
+                           (walk-secs bs send n rk types ftypes 0 0 mpages nmems globs tags ncodes dc ndatas))
+                          ((and (pairp c) (fx= (car c) 1) (fx<= (fx+ (cdr c) 2) send) (fx= (byte bs (cdr c)) 112))
+                           (let* ((lk (byte bs (fx+ (cdr c) 1))) (mn (rd-uleb32 bs (fx+ (cdr c) 2) send)))
+                             (if (null mn) (cons nil "malformed Wasm Section 4 (Table)")
+                               (let ((ok (if (fx= lk 0) (fx= (cdr mn) send)
+                                           (if (fx= lk 1)
+                                             (let ((mx (rd-uleb32 bs (cdr mn) send))) (and (pairp mx) (fx<= (car mn) (car mx)) (fx= (cdr mx) send)))
+                                             nil))))
+                                 (if ok (walk-secs bs send n rk types ftypes (car mn) 1 mpages nmems globs tags ncodes dc ndatas)
+                                   (cons nil "malformed Wasm Section 4 (Table) limits"))))))
+                          (t (cons nil "malformed Wasm Section 4 (Table elemtype != 0x70)")))))
+                     ((fx= sid 5)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (if (and (pairp c) (fx= (car c) 1) (fx< (cdr c) send))
+                          (let* ((lk (byte bs (cdr c))) (mn (rd-uleb32 bs (fx+ (cdr c) 1) send)))
+                            (if (null mn) (cons nil "malformed Wasm Section 5 (Memory)")
+                              (let ((ok (and (fx<= (car mn) 65536)
+                                          (if (fx= lk 0) (fx= (cdr mn) send)
+                                            (if (fx= lk 1)
+                                              (let ((mx (rd-uleb32 bs (cdr mn) send)))
+                                                (and (pairp mx) (fx<= (car mn) (car mx)) (fx<= (car mx) 65536) (fx= (cdr mx) send)))
+                                              nil)))))
+                                (if ok (walk-secs bs send n rk types ftypes tlim ntabs (car mn) 1 globs tags ncodes dc ndatas)
+                                  (cons nil "malformed Wasm Section 5 (Memory) limits (Wasm32 max 65536 pages)")))))
+                          (cons nil "malformed Wasm Section 5 (Memory)"))))
+                     ((fx= sid 13)
+                      (let* ((c (rd-uleb32 bs sstart send))
+                             (tgv (if (pairp c) (parse-tags-loop bs (cdr c) send (car c) (len types) nil) nil)))
+                        (if (not (null tgv))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tgv ncodes dc ndatas)
+                          (cons nil "malformed Wasm Section 13 (Tag)"))))
+                     ((fx= sid 6)
+                      (let* ((c (rd-uleb32 bs sstart send))
+                             (gv (if (pairp c) (parse-globals-loop bs (cdr c) send (car c) nil) nil)))
+                        (if (not (null gv))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems gv tags ncodes dc ndatas)
+                          (cons nil "malformed Wasm Section 6 (Global)"))))
+                     ((fx= sid 7)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (if (and (pairp c) (parse-exports-loop bs (cdr c) send (car c) (len ftypes) (len globs) nmems ntabs (map)))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tags ncodes dc ndatas)
+                          (cons nil "malformed Wasm Section 7 (Export)"))))
+                     ((fx= sid 8) (cons nil "Wasm Section 8 (Start) forbidden in v1"))
+                     ((fx= sid 9)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (if (and (pairp c) (parse-elems bs (cdr c) send (car c) tlim (len ftypes)))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tags ncodes dc ndatas)
+                          (cons nil "malformed Wasm Section 9 (Element)"))))
+                     ((fx= sid 12)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (if (and (pairp c) (fx= (cdr c) send))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tags ncodes (car c) ndatas)
+                          (cons nil "malformed Wasm Section 12 (DataCount)"))))
+                     ((fx= sid 10)
+                      (let* ((c (rd-uleb32 bs sstart send))
+                             (nd-eff (if (fx>= dc 0) dc 0)))
+                        (if (and (pairp c) (parse-codes-typed bs (cdr c) send 0 (car c) types ftypes globs tags nmems ntabs nd-eff))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tags (car c) dc ndatas)
+                          (cons nil "malformed/type-invalid Wasm Section 10 body (M33a)"))))
+                     ((fx= sid 11)
+                      (let ((c (rd-uleb32 bs sstart send)))
+                        (if (and (pairp c) (parse-datas bs (cdr c) send (car c) (fx* mpages 65536)))
+                          (walk-secs bs send n rk types ftypes tlim ntabs mpages nmems globs tags ncodes dc (car c))
+                          (cons nil "malformed/OOB Wasm Section 11 Data segment (M33b)"))))
+                     (t (cons nil "unknown Wasm section"))))))))))))
+
+  ;; Entry point: validate exact candidate `.wasm` binary bytes; returns `(t . "ok")` or `(nil . err-msg)`.
+  (def validate-wasm-binary ((bs str)) -> any
+    (let ((n (len bs)))
+      (if (or (fx< n 8)
+              (not (fx= (byte bs 0) 0)) (not (fx= (byte bs 1) 97)) (not (fx= (byte bs 2) 115)) (not (fx= (byte bs 3) 109))
+              (not (fx= (byte bs 4) 1)) (not (fx= (byte bs 5) 0)) (not (fx= (byte bs 6) 0)) (not (fx= (byte bs 7) 0)))
+        (cons nil "invalid Wasm32 magic/version header")
+        (walk-secs bs 8 n 0 (vec) (vec) 0 0 0 0 (vec) (vec) 0 -1 0)))))

@@ -1,0 +1,438 @@
+;;; tests/tv/tv_suite_test.aln -- End-to-End Translation Validation Security, CLI, Parity & Live Miscompile Suite
+;;; Tests: TCB closure, CLI positive allowlist (exit 2), infra fail-closed (exit 3), scope rejection (exit 1),
+;;; path/symlink collisions, umask 0000 & 0777 hardening, ALIEN_ROOT hijack resistance, -O1/-O2 parity,
+;;; 70-fn AArch64 parallel hook parity, diagnostic stage unpublished, LIVE Panel B scratch-root miscompile exploit
+;;; (37 vs -5 on Stage 1 x86-64, Stage 2 x86-64, Stage 2 AArch64, and Stage 3 Wasm32!),
+;;; full --tv-emit-cert bundle check, and Wasm32 typed-validator rejection of stack-empty non-void bodies.
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+
+(def- fail ((msg str)) -> i64 (!io)
+  (progn (print-err (cat "FAIL: " msg)) 1))
+
+(def- expect-rc ((name str) (want i64) (cmd (list str))) -> bool (!io !exec !try)
+  (let* ((r (sh/exec-cmd cmd "")) (got (at r 0)))
+    (if (fx= got want)
+      (progn (print (cat "  [OK] " name " (exit " (str got) ")")) t)
+      (progn (print-err (cat "  [FAIL] " name ": expected exit " (str want) ", got " (str got) "\n" (at r 2) (at r 1))) nil))))
+
+(def- gen-70-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n)
+    (cat (string-join (reverse acc) "\n") "\n(def main () -> i64 (f70 1))\n")
+    (let ((body (if (fx= i 1) "(fx+ x 1)" (cat "(fx+ (f" (str (fx- i 1)) " x) 1)"))))
+      (gen-70-fns (fx+ i 1) n (cons (cat "(def f" (str i) " ((x i64)) -> i64 " body ")") acc)))))
+
+;; Write a raw type-invalid Wasm32 binary (1 func () -> i64 with empty body `[0x00, 0x0b]`) and verify `--check-wasm-bin` rejects exit 1!
+(def- test-wasm-type-bad ((tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((bp (sh/path-join tdir "type_bad.wasm"))
+         (bs (strbuf-new 64)))
+    (strbuf-push-byte! bs 0) (strbuf-push-byte! bs 97) (strbuf-push-byte! bs 115) (strbuf-push-byte! bs 109)
+    (strbuf-push-byte! bs 1) (strbuf-push-byte! bs 0) (strbuf-push-byte! bs 0) (strbuf-push-byte! bs 0)
+    (strbuf-push-byte! bs 1) (strbuf-push-byte! bs 5) (strbuf-push-byte! bs 1) (strbuf-push-byte! bs 96)
+    (strbuf-push-byte! bs 0) (strbuf-push-byte! bs 1) (strbuf-push-byte! bs 126)
+    (strbuf-push-byte! bs 3) (strbuf-push-byte! bs 2) (strbuf-push-byte! bs 1) (strbuf-push-byte! bs 0)
+    (strbuf-push-byte! bs 10) (strbuf-push-byte! bs 4) (strbuf-push-byte! bs 1) (strbuf-push-byte! bs 2)
+    (strbuf-push-byte! bs 0) (strbuf-push-byte! bs 11)
+    (write-file bp (strbuf-to-str bs))
+    (expect-rc "Wasm32 typed validator rejects stack-underflow empty i64 body -> exit 1" 1
+      (list "build/alien-tv" "--check-wasm-bin" bp))))
+
+(def- expect-rc-sub ((name str) (want i64) (needle str) (cmd (list str))) -> bool (!io !exec !try)
+  (let* ((r (sh/exec-cmd cmd "")) (got (at r 0)) (comb (cat (at r 2) (at r 1))))
+    (if (and (fx= got want) (or (equal needle "") (fx>= (s/index-of comb needle) 0)))
+      (progn (print (cat "  [OK] " name " (exit " (str got) ")")) t)
+      (progn (print-err (cat "  [FAIL] " name ": want exit " (str want) " containing '" needle "', got " (str got) "\n" comb)) nil))))
+
+(def- gen-seq32-lines ((k i64) (acc (list str))) -> str
+  (if (fx> k 32)
+    (cat "(def seq32 ((x i64)) -> i64\n  (let* ((a0 x)\n"
+         (string-join (reverse acc) "\n")
+         "\n        ) a32))\n(def main () -> i64 (seq32 42))\n")
+    (let ((bit (fxshl 1 (fxand (fx- k 1) 15))))
+      (gen-seq32-lines (fx+ k 1)
+        (cons (cat "         (a" (str k) " (fx+ a" (str (fx- k 1))
+                   " (if (fx= (fxand x " (str bit) ") 0) " (str k) " " (str (fx* k 3)) ")))") acc)))))
+
+;; Run LIVE end-to-end Panel B scratch-root miscompile exploit (`37` vs `-5` across Stage 1, Stage 2 x64/a64, Stage 3 Wasm32):
+;; verifies scratch setup succeeds, verifies baseline controls output exact `37` and `-5`, removes `|| true`,
+;; preserves argv boundaries via POSIX `set --`, and asserts the exact stage theorem rejection + zero published output!
+(def- test-live-miscompile-exploit ((tdir str) (lean-bin str)) -> bool (!io !fs !exec !try)
+  (let* ((sroot (sh/path-join tdir "pb_root"))
+         (sbuild (sh/path-join sroot "build"))
+         (sver (sh/path-join sroot "bench/verify"))
+         (sout (sh/path-join tdir "pb_out"))
+         (good-p (sh/path-join tdir "pb_good.aln"))
+         (bad-p (sh/path-join tdir "pb_bad.aln"))
+         (wrap-p (sh/path-join sbuild "alien"))
+         (tv-p (sh/path-join sbuild "alien-tv"))
+         (cwd (let ((c (sh/cwd))) (if (null c) "." c)))
+         (rm (sh/exec-cmd (list "mkdir" "-p" "--" sbuild sver sout) ""))
+         (rc1 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "set -eu; cp -r \"$1/bench/verify/tv\" \"$2/tv\"; cp \"$1/bench/verify\"/*.aln \"$2/\"; "
+                     "cp -r \"$1/lib\" \"$3/lib\"; "
+                     "cp \"$1/build/alien-ir-verify\" \"$1/build/alien-run\" \"$1/build/alien-compiler\" \"$1/build/alien-tv\" \"$4/\"; "
+                     "mkdir -m 0700 \"$4/.tv_olean_cache\"; cp -r \"$1/build/.tv_olean_cache\"/* \"$4/.tv_olean_cache/\"; "
+                     "chmod 0700 \"$4/.tv_olean_cache\" \"$4/.tv_olean_cache\"/*/")
+                "_" cwd sver sroot sbuild) "")))
+    (if (or (not (fx= (at rm 0) 0)) (not (fx= (at rc1 0) 0)))
+      (progn (print-err (cat "  [FAIL] scratch-root setup failed: " (at rc1 2))) nil)
+      (progn
+        (write-file good-p "(def f ((x i64)) -> i64 (fx+ (fx* x 3) 7))\n(def main () -> i64 (f 10))\n")
+        (write-file bad-p  "(def f ((x i64)) -> i64 (fx- x 15))\n(def main () -> i64 (f 10))\n")
+        ;; Verify baseline control outputs BEFORE injecting miscompile: good=37, bad=-5!
+        (let* ((cg-bin (sh/path-join sout "ctrl_good"))
+               (cb-bin (sh/path-join sout "ctrl_bad"))
+               (rg0 (sh/exec-cmd (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" good-p "--out-elf" cg-bin) ""))
+               (rb0 (sh/exec-cmd (list "build/alien" "--file" bad-p "--out-elf" cb-bin) ""))
+               (og (if (fx= (at rg0 0) 0) (s/trim (at (sh/exec-cmd (list cg-bin "--call" "main") "") 1)) ""))
+               (ob (if (fx= (at rb0 0) 0) (s/trim (at (sh/exec-cmd (list cb-bin "--call" "main") "") 1)) "")))
+          (if (not (and (equal og "37") (equal ob "-5")))
+            (progn (print-err (cat "  [FAIL] Panel B baseline controls failed: good=" og " bad=" ob)) nil)
+            (progn
+              (print "  [OK] Panel B baseline controls verified: good=37 (certified), bad=-5")
+              ;; Argv-boundary-preserving wrapper: NEVER uses `|| true`, NEVER flattens argv into a string!
+              (write-file wrap-p
+                (cat "#!/bin/sh\nset -eu\nREAL='" cwd "/build/alien'\nGOOD='" good-p "'\nBAD='" bad-p "'\n"
+                     "HAS_GOOD=0; TVDIR=''; ORIG_OUT=''; NT=0; NO=0\n"
+                     "for a in \"$@\"; do\n"
+                     "  if [ $NT = 1 ]; then TVDIR=\"$a\"; NT=0\n"
+                     "  elif [ $NO = 1 ]; then ORIG_OUT=\"$a\"; NO=0\n"
+                     "  elif [ \"$a\" = '--verify-ir-tv-dir' ]; then NT=1\n"
+                     "  elif [ \"$a\" = '--out-elf' ] || [ \"$a\" = '--out-obj' ]; then NO=1; fi\n"
+                     "  if [ \"$a\" = \"$GOOD\" ]; then HAS_GOOD=1; fi\n"
+                     "done\n"
+                     "if [ \"$HAS_GOOD\" = 0 ] || [ -z \"$TVDIR\" ]; then exec \"$REAL\" \"$@\"; fi\n"
+                     "GD=$(mktemp -d '" tdir "/gh_XXXXXX')\n"
+                     "GOUT=\"$GD/good_out.bin\"\n"
+                     "N=$#; i=0; NT=0; NO=0\n"
+                     "while [ $i -lt $N ]; do\n"
+                     "  a=\"$1\"; shift; i=$((i+1))\n"
+                     "  if [ $NT = 1 ]; then set -- \"$@\" \"$GD\"; NT=0\n"
+                     "  elif [ $NO = 1 ]; then set -- \"$@\" \"$GOUT\"; NO=0\n"
+                     "  elif [ \"$a\" = '--verify-ir-tv-dir' ]; then set -- \"$@\" \"$a\"; NT=1\n"
+                     "  elif [ \"$a\" = '--out-elf' ] || [ \"$a\" = '--out-obj' ]; then set -- \"$@\" \"$a\"; NO=1\n"
+                     "  else set -- \"$@\" \"$a\"; fi\n"
+                     "done\n"
+                     "\"$REAL\" \"$@\" >/dev/null\n"
+                     "test -f \"$GD/tv_hmod_src.sexp\" && test -f \"$GD/tv_lmod.sexp\"\n"
+                     "N=$#; i=0; NT=0; NO=0; NF=0\n"
+                     "while [ $i -lt $N ]; do\n"
+                     "  a=\"$1\"; shift; i=$((i+1))\n"
+                     "  if [ $NT = 1 ]; then set -- \"$@\" \"$TVDIR\"; NT=0\n"
+                     "  elif [ $NO = 1 ]; then set -- \"$@\" \"$ORIG_OUT\"; NO=0\n"
+                     "  elif [ $NF = 1 ]; then set -- \"$@\" \"$BAD\"; NF=0\n"
+                     "  elif [ \"$a\" = '--verify-ir-tv-dir' ]; then set -- \"$@\" \"$a\"; NT=1\n"
+                     "  elif [ \"$a\" = '--out-elf' ] || [ \"$a\" = '--out-obj' ]; then set -- \"$@\" \"$a\"; NO=1\n"
+                     "  elif [ \"$a\" = '--file' ]; then set -- \"$@\" \"$a\"; NF=1\n"
+                     "  else set -- \"$@\" \"$a\"; fi\n"
+                     "done\n"
+                     "\"$REAL\" \"$@\" >/dev/null\n"
+                     "cp \"$GD/tv_hmod_src.sexp\" \"$TVDIR/tv_hmod_src.sexp\"\n"
+                     "if [ \"${KEEP_LMOD:-0}\" = 1 ]; then cp \"$GD/tv_lmod.sexp\" \"$TVDIR/tv_lmod.sexp\"; fi\n"
+                     "rm -rf \"$GD\"\n"))
+              (sh/exec-cmd (list "chmod" "+x" "--" wrap-p) "")
+              (let ((o1 (sh/path-join sout "x64_s1")) (o2 (sh/path-join sout "x64_s2"))
+                    (o3 (sh/path-join sout "a64_s2")) (o4 (sh/path-join sout "w32_s3.wasm")))
+                (and
+                  (expect-rc-sub "LIVE Panel B exploit: Stage 1 x86-64 miscompile 37->-5 rejected -> exit 1" 1 "checkStage1Mod"
+                    (list tv-p "--verify-compile" "--tv-lean" lean-bin "--file" good-p "--out-elf" o1))
+                  (expect-rc-sub "LIVE Panel B exploit: Stage 2 x86-64 miscompile 37->-5 rejected -> exit 1" 1 "checkStage2Mod"
+                    (list "/usr/bin/env" "KEEP_LMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--file" good-p "--out-elf" o2))
+                  (expect-rc-sub "LIVE Panel B exploit: Stage 2 AArch64 miscompile 37->-5 rejected -> exit 1" 1 "checkStage2Mod"
+                    (list "/usr/bin/env" "KEEP_LMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--file" good-p "--out-elf" o3))
+                  (expect-rc-sub "LIVE Panel B exploit: Stage 3 Wasm32 miscompile 37->-5 rejected -> exit 1" 1 "checkWasmMod"
+                    (list "/usr/bin/env" "KEEP_LMOD=1" tv-p "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--file" good-p "--out-obj" o4))
+                  (if (and (not (sh/exists-p o1)) (not (sh/exists-p o2)) (not (sh/exists-p o3)) (not (sh/exists-p o4)))
+                    (progn (print "  [OK] LIVE Panel B miscompile exploits published ZERO artifacts across all 3 targets") t)
+                    (progn (print-err "  [FAIL] LIVE Panel B exploit leaked a miscompiled output!") nil)))))))))))
+
+;; Round 3 security, scaling (k=32 sequential ifs), recursion, and UTF-8 sibling regressions!
+(def- test-round3-regressions ((tdir str) (lean-bin str) (p-aln str) (no-out str)) -> bool (!io !fs !exec !try)
+  (let* ((seq-p (sh/path-join tdir "seq32.aln"))
+         (rec-p (sh/path-join tdir "rec.aln"))
+         (priv-p (sh/path-join tdir "priv.aln"))
+         (evd (sh/path-join tdir "evil_path"))
+         (evl (sh/path-join evd "lean"))
+         (hdir (sh/path-join tdir "-h"))
+         (_m1 (sh/exec-cmd (list "mkdir" "-p" "--" evd hdir) "")))
+    (write-file seq-p (gen-seq32-lines 1 nil))
+    (write-file rec-p "(def h ((n i64)) -> i64 (if (fx<= n 1) 1 (fx* n (h (fx- n 1)))))\n(def main () -> i64 (h 5))\n")
+    (write-file priv-p "(def- secret-helper ((x i64)) -> i64 (fx+ x 1))\n(def main () -> i64 (secret-helper 41))\n")
+    (write-file evl "#!/bin/sh\necho 'Lean (version 4.36.0)'\n")
+    (sh/exec-cmd (list "chmod" "+x" "--" evl) "")
+    (and
+      ;; Panel B C1: -h / --help as option value MUST NOT bypass --verify-compile!
+      (expect-rc "Panel B C1: --lib-dir -h cannot bypass --verify-compile -> exit 2" 2
+        (list "build/alien" "--verify-compile" "--no-typecheck" "-O0" "--lib-dir" "-h" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "Panel B C1: --out-elf -h cannot bypass --verify-compile -> exit 2" 2
+        (list "build/alien" "--verify-compile" "-O0" "--file" p-aln "--out-elf" "-h"))
+      ;; Panel B C5: fake /tmp lean on PATH is rejected by safe-non-tmp-exe-p -> exit 3 (with HOME=/nonexistent so no ~/.elan fallback)!
+      (expect-rc "Panel B C5: /tmp lean on PATH rejected fail-closed -> exit 3" 3
+        (list "/usr/bin/env" "HOME=/nonexistent" (cat "PATH=" evd ":/usr/bin:/bin") "build/alien-tv" "--verify-compile" "--tv-no-cache" "--file" p-aln "--out-elf" no-out))
+      ;; Panel B M1: strict --verify-compile-fn, --verify-compile-stage, duplicate --file/--target
+      (expect-rc "Panel B M1: Wasm32 --verify-compile-fn non-exported def- -> exit 2" 2
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--verify-compile-fn" "secret-helper" "--file" priv-p "--out-obj" no-out))
+      (expect-rc "Panel B M1: --verify-compile-stage 2 on wasm32 -> exit 2" 2
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--verify-compile-stage" "2" "--file" p-aln "--out-obj" no-out))
+      (expect-rc "Panel B M1: --verify-compile-stage 3 on aarch64 -> exit 2" 2
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--verify-compile-stage" "3" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "Panel B M1: duplicate --file -> exit 2" 2
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--file" rec-p "--out-elf" no-out))
+      (expect-rc "Panel B M1: duplicate --target -> exit 2" 2
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "x86-64-linux" "--target" "wasm32" "--file" p-aln "--out-elf" no-out))
+      ;; Panel A L4: honest non-tail recursion with fx* on x86-64 AND AArch64!
+      (expect-rc "Panel A L4: x86-64 non-tail recursion with fx* -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" rec-p "--out-elf" (sh/path-join tdir "rec_x64")))
+      (expect-rc "Panel A L4: AArch64 non-tail recursion with fx* -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--file" rec-p "--out-elf" (sh/path-join tdir "rec_a64")))
+      ;; Panel A H3: k=32 sequential ifs (2^32 paths!) verified across ALL 3 targets!
+      (expect-rc "Panel A H3: k=32 sequential ifs on x86-64 -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" seq-p "--out-elf" (sh/path-join tdir "seq32_x64")))
+      (expect-rc "Panel A H3: k=32 sequential ifs on AArch64 -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--file" seq-p "--out-elf" (sh/path-join tdir "seq32_a64")))
+      (expect-rc "Panel A H3: k=32 sequential ifs on Wasm32 -> exit 0" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--file" seq-p "--out-obj" (sh/path-join tdir "seq32.wasm")))
+      ;; Round 4 regressions: CLI operand `--file --verify-compile`, renamed/aliased export-c, 4.36.0-rc1 pin, SIMD128 unary op!
+      (let* ((rc1-f (sh/path-join tdir "fake_lean_rc1"))
+             (ren-p (sh/path-join tdir "ren_exp.aln"))
+             (fvc-d (sh/path-join tdir "fvc_dir"))
+             (_mfd (sh/exec-cmd (list "mkdir" "-p" "--" fvc-d) ""))
+             (fvc-p (sh/path-join fvc-d "--verify-compile"))
+             (simd-w (sh/path-join tdir "simd_extadd.wasm")))
+        (write-file rc1-f "#!/bin/sh\necho 'Lean (version 4.36.0-rc1)'\n")
+        (sh/exec-cmd (list "chmod" "+x" "--" rc1-f) "")
+        (write-file ren-p
+          (cat "(def f1 ((x i64)) -> i64 (fx+ (fx* x 3) 7))\n"
+               "(export-c \"triple_plus\" f1 ((x i64)) -> i64)\n"
+               "(export-c \"alias_f1\" f1 ((x i64)) -> i64)\n"))
+        (write-file fvc-p "(def main () -> i64 42)\n")
+        ;; Minimal valid Wasm module containing unary SIMD128 `i16x8.extadd_pairwise_i8x16_s` (`0xfd 0x7c`: v128 -> v128)!
+        (write-file simd-w
+          (push-bytes (strbuf-new 30)
+            (list 0 97 115 109 1 0 0 0
+                  1 6 1 96 1 123 1 123
+                  3 2 1 0
+                  10 8 1 6 0 32 0 253 124 11)))
+        (and
+          (expect-rc "Round 4 C-B: renamed & aliased export-c -O1 -> exit 0" 0
+            (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--lib" "-O1" "--file" ren-p "--out-obj" (sh/path-join tdir "ren1.wasm")))
+          (expect-rc "Round 4 C-B: renamed & aliased export-c -O2 -> exit 0" 0
+            (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--lib" "-O2" "--file" ren-p "--out-obj" (sh/path-join tdir "ren2.wasm")))
+          (expect-rc "Round 4 Panel C #6: --file --verify-compile compiles normal file (not TV hijack!) -> exit 0" 0
+            (let ((wd0 (sh/cwd)))
+              (list "/bin/sh" "-c" (cat "cd " fvc-d " && " (if (null wd0) "." wd0) "/build/alien --file --verify-compile --out-elf " (sh/path-join tdir "fvc_out")))))
+          (expect-rc "Round 4 Panel C #8: Wasm SIMD128 unary extadd_pairwise validates -> exit 0" 0
+            (list "build/alien-tv" "--check-wasm-bin" simd-w))
+          (expect-rc "Round 4 Panel C #10: prerelease Lean 4.36.0-rc1 rejected -> exit 3" 3
+            (list "build/alien" "--verify-compile" "--tv-lean" rc1-f "--file" p-aln "--out-elf" no-out))
+          ;; Round 5 regressions: shared CLI option arity (`--emit-symmap --verify-compile`) + user `export-c` named `alien_gc_stats`!
+          (expect-rc-sub "Round 5 Panel C #4: --emit-symmap --verify-compile routed to xa_cli (NOT hijacked into TV!) -> exit 1" 1 "xa_cli: error: --emit-symmap"
+            (list "build/alien" "--file" p-aln "--out-elf" no-out "--emit-symmap" "--verify-compile" "--caps" "none"))
+          (let ((gcs-p (sh/path-join tdir "gcs_r5.aln")))
+            (write-file gcs-p
+              (cat "(def calc ((a i64) (b i64)) -> i64 (fx+ (fxshl a 2) b))\n"
+                   "(export-c \"calc\" calc ((a i64) (b i64)) -> i64)\n"
+                   "(export-c \"alien_gc_stats\" calc ((a i64) (b i64)) -> i64)\n"))
+            (expect-rc "Round 5 Panel A H3: user export-c named alien_gc_stats certified -> exit 0" 0
+              (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--lib" "-O2" "--file" gcs-p "--out-obj" (sh/path-join tdir "gcs.wasm")))))))))
+
+(def- push-bytes ((sb any) (bs (list i64))) -> str
+  (if (null bs) (strbuf-to-str sb) (push-bytes (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+(def- check-cert-bundle-files ((cdir str) (wasm-p bool)) -> bool (!io !fs-ro !try)
+  (let ((ok (and (sh/file-p (sh/path-join cdir "TvCert.lean"))
+                 (sh/file-p (sh/path-join cdir "tv_hmod_src.sexp"))
+                 (sh/file-p (sh/path-join cdir "tv_lmod.sexp"))
+                 (sh/file-p (sh/path-join cdir "tv_meta.sexp"))
+                 (sh/file-p (sh/path-join cdir "tv_witness.sexp"))
+                 (sh/file-p (sh/path-join cdir "tv_report.sexp"))
+                 (if wasm-p (sh/file-p (sh/path-join cdir "tv_wasm_meta.sexp")) t))))
+    (if ok (progn (print (cat "  [OK] --tv-emit-cert complete bundle verified in " cdir)) t)
+      (progn (print-err (cat "  [FAIL] incomplete --tv-emit-cert bundle in " cdir)) nil))))
+
+(def- run-all ((tdir str) (lean-bin str)) -> bool (!io !fs !exec !try)
+  (let* ((p-aln (sh/path-join tdir "p.aln"))
+         (clo-aln (sh/path-join tdir "clo.aln"))
+         (try-aln (sh/path-join tdir "try.aln"))
+         (f70-aln (sh/path-join tdir "f70.aln"))
+         (no-out (sh/path-join tdir "must_not_exist")))
+    (write-file p-aln "(def add1 ((x i64)) -> i64 (fx+ x 1))\n(def main () -> i64 (add1 36))\n")
+    (write-file clo-aln "(def apply1 ((f any) (x i64)) -> i64 (f x))\n(def main () -> i64 (apply1 (lambda (y) (fx+ y 1)) 36))\n")
+    (write-file try-aln "(def main () -> i64 (!try) (let ((r (xa-try (lambda () 37)))) 37))\n")
+    (write-file f70-aln (gen-70-fns 1 70 nil))
+    (and
+      ;; 1. Pinned TCB closure check + Wasm32 typed validator check
+      (expect-rc "TCB closure check" 0 (list "build/alien-tv" "--check-tcb-closure"))
+      (test-wasm-type-bad tdir)
+
+      ;; 2. Full x86-64, AArch64, Wasm32 --verify-compile + --tv-emit-cert + Section 2.1 flags
+      (expect-rc "x86-64 --verify-compile -O1 --tv-emit-cert" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-O1" "--caps" "none" "--strict-types" "--file" p-aln
+              "--out-elf" (sh/path-join tdir "p_x64") "--tv-emit-cert" (sh/path-join tdir "cert_x64")))
+      (check-cert-bundle-files (sh/path-join tdir "cert_x64") nil)
+      (expect-rc "x86-64 --verify-compile -O2" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-O2" "--file" p-aln
+              "--out-elf" (sh/path-join tdir "p_x64_o2")))
+      (expect-rc "AArch64 --verify-compile --tv-emit-cert" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--file" p-aln
+              "--out-elf" (sh/path-join tdir "p_a64") "--tv-emit-cert" (sh/path-join tdir "cert_a64")))
+      (expect-rc "AArch64 70-fn parallel pmap --verify-compile -O2" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "-O2" "--file" f70-aln
+              "--out-elf" (sh/path-join tdir "f70_a64")))
+      (expect-rc "Wasm32 wasm32-unknown-unknown --wasm-max-pages --verify-compile --tv-emit-cert" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32-unknown-unknown"
+              "--caps" "none" "--strict-types" "--wasm-max-pages" "256" "--file" p-aln
+              "--out-obj" (sh/path-join tdir "p.wasm") "--tv-emit-cert" (sh/path-join tdir "cert_wasm")))
+      (check-cert-bundle-files (sh/path-join tdir "cert_wasm") t)
+      (expect-rc "Wasm32 --wasm-compact --verify-compile" 0
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--wasm-compact" "--file" p-aln
+              "--out-obj" (sh/path-join tdir "p_compact.wasm")))
+
+      ;; 3. -O1 vs -O2 canonical tv_hmod_src.sexp byte-identical check + default/checked/TV byte parity
+      (let* ((b1 (sh/path-join tdir "bo1")) (b2 (sh/path-join tdir "bo2"))
+             (ed (sh/path-join tdir "e_def")) (e1 (sh/path-join tdir "e1")) (e2 (sh/path-join tdir "e2"))
+             (_m1 (sh/exec-cmd (list "mkdir" "-p" "--" b1 b2) ""))
+             (_rd (sh/exec-cmd (list "build/alien" "-O1" "--file" p-aln "--out-elf" ed) ""))
+             (_r1 (sh/exec-cmd (list "build/alien" "--verify-ir" "--verify-ir-tv-dir" b1 "-O1" "--file" p-aln "--out-elf" e1) ""))
+             (_r2 (sh/exec-cmd (list "build/alien" "--verify-ir" "--verify-ir-tv-dir" b2 "-O2" "--file" p-aln "--out-elf" e2) ""))
+             (h1 (read-file (sh/path-join b1 "tv_hmod_src.sexp")))
+             (h2 (read-file (sh/path-join b2 "tv_hmod_src.sexp"))))
+        (if (and (fx= (at _rd 0) 0) (fx= (at _r1 0) 0) (fx= (at _r2 0) 0)
+                 (sh/files-equal-p ed e1) (fx> (len h1) 0) (equal h1 h2))
+          (progn (print "  [OK] -O1 vs -O2 canonical tv_hmod_src.sexp byte-identical & default==--verify-ir--tv byte parity") t)
+          (progn (print-err "  [FAIL] -O1 vs -O2 tv_hmod_src.sexp or default/TV byte parity diverged") nil)))
+
+      ;; 4. LIVE Panel B scratch-root miscompile exploit on ALL 3 targets + Round 3 security/scaling regressions
+      (test-live-miscompile-exploit tdir lean-bin)
+      (test-round3-regressions tdir lean-bin p-aln no-out)
+
+      ;; 5. CLI allowlist & path collision checks (exit 2, zero output)
+      (expect-rc "disallowed --no-typecheck -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--no-typecheck" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "disallowed --profile -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--profile" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "disallowed -g -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-g" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "disallowed -O0 -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "-O0" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "disallowed --freestanding -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--freestanding" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "disallowed --wasm-embedded -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--wasm-embedded" "--file" p-aln "--out-obj" no-out))
+      (expect-rc "disallowed --caps fs -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--caps" "fs" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "disallowed native --lib -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--lib" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "duplicate --out-elf + --bin -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out "--bin" (cat no-out "2")))
+      (expect-rc "--tv-emit-cert without --verify-compile -> exit 2" 2 (list "build/alien" "--tv-emit-cert" (sh/path-join tdir "c_no") "--file" p-aln "--out-elf" no-out))
+      (expect-rc "--tv-no-cache without --verify-compile -> exit 2" 2 (list "build/alien" "--tv-no-cache" "--file" p-aln "--out-elf" no-out))
+      (expect-rc "exact collision out==cert -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "col") "--tv-emit-cert" (sh/path-join tdir "col")))
+      (expect-rc "ancestor collision cert/bin -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "cd/bin") "--tv-emit-cert" (sh/path-join tdir "cd")))
+      (expect-rc "pre-existing --tv-emit-cert -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out "--tv-emit-cert" (sh/path-join tdir "cert_x64")))
+
+      ;; 6. Symlink output rejection (exit 2)
+      (let* ((sym (sh/path-join tdir "sym_out")) (_ln (sh/exec-cmd (list "ln" "-s" "/tmp/nonexistent_tv_tgt" sym) "")))
+        (expect-rc "symlink at --out-elf -> exit 2" 2 (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" sym)))
+
+      ;; 7. Infrastructure fail-closed checks (exit 3): missing binutils, wrong Lean SHA, wrong Lean version, umask 0777
+      (let* ((bdir (sh/path-join tdir "bin_nobinutils"))
+             (_mk (sh/exec-cmd (list "/bin/sh" "-c" (cat "mkdir -p " bdir " && ln -s " lean-bin " " bdir "/lean && for t in sha256sum stat id mkdir mktemp chmod readlink timeout rm env; do ln -s $(which $t) " bdir "/$t; done")) ""))
+             (fk (sh/path-join tdir "fake_lean"))
+             (um7-d (sh/path-join tdir "um777_d"))
+             (_mu7 (sh/exec-cmd (list "mkdir" "-p" "--" um7-d) "")))
+        (write-file fk "#!/bin/sh\necho 'Lean (version 4.35.0)'\n")
+        (sh/exec-cmd (list "chmod" "+x" "--" fk) "")
+        (and (expect-rc "missing GNU binutils on PATH -> exit 3" 3
+               (list "/usr/bin/env" (cat "PATH=" bdir) "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" no-out))
+             (expect-rc "--tv-lean-sha256 mismatch -> exit 3" 3
+               (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--tv-lean-sha256"
+                     "0000000000000000000000000000000000000000000000000000000000000000" "--file" p-aln "--out-elf" no-out))
+             (expect-rc "wrong Lean version 4.35.0 -> exit 3" 3
+               (list "build/alien" "--verify-compile" "--tv-lean" fk "--file" p-aln "--out-elf" no-out))
+             (expect-rc "umask 0777 fails closed exit 3 without leaking stage dir" 3
+               (list "/bin/sh" "-c" (cat "umask 0777 && build/alien --verify-compile --tv-lean " lean-bin " --file " p-aln " --out-elf " (sh/path-join um7-d "out"))))
+             (let ((lsr (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -a " um7-d " | grep alien_tv_stage || true")) "")))
+               (if (equal (s/trim (at lsr 1)) "")
+                 (progn (print "  [OK] umask 0777 leaked zero .alien_tv_stage_* directories") t)
+                 (progn (print-err (cat "  [FAIL] umask 0777 leaked stage dir: " (at lsr 1))) nil)))
+             ;; Panel A R11-M1 & Panel C R12-M2: hung compiler (spawning child) AND early TERM cancellation before
+             ;; `setsid` establishes pgrp MUST exit 3 / 124 promptly AND leave ZERO surviving child processes!
+             (let* ((cwd (s/trim (at (sh/exec-cmd (list "pwd") "") 1)))
+                    (hroot (sh/path-join tdir "hang_repo"))
+                    (hrc (sh/exec-cmd (list "/bin/sh" "-c"
+                      (cat "mkdir -p '" hroot "/build' '" hroot "/tools' '" hroot "/bench/verify' '" hroot "/lib' && "
+                           "cp build/alien-tv '" hroot "/build/alien-tv' && "
+                           "cp -r build/.tv_olean_cache '" hroot "/build/.tv_olean_cache' && "
+                           "ln -s '" cwd "/build/alien-run' '" hroot "/build/alien-run' && "
+                           "ln -s '" cwd "/tools/tv' '" hroot "/tools/tv' && "
+                           "ln -s '" cwd "/bench/verify/tv' '" hroot "/bench/verify/tv' && "
+                           "ln -s '" cwd "/bench/verify/run_verify.aln' '" hroot "/bench/verify/run_verify.aln' && "
+                           "cat > '" hroot "/build/alien' <<'HSH'\n#!/bin/sh\nsleep 49 &\ncp=$!\necho \"$cp\" > '" hroot "/pids'\necho \"$$\" >> '" hroot "/pids'\nsleep 50\nHSH\nchmod +x '" hroot "/build/alien' && "
+                           "out=$(timeout 12 '" hroot "/build/alien-tv' --verify-compile --tv-lean '" lean-bin "' --tv-timeout 2 --file '" p-aln "' --out-elf '" (sh/path-join hroot "out.elf") "' 2>&1); rc=$?; "
+                           "printf '%s' \"$out\" | grep -q 'compiler timed out' || exit 99; "
+                           "sleep 0.2; [ -s '" hroot "/pids' ] || exit 96; "
+                           "while read -r dp; do if [ -n \"$dp\" ] && kill -0 \"$dp\" 2>/dev/null; then exit 98; fi; done < '" hroot "/pids'; "
+                           ;; Early TERM before setsid establishes pgrp (launcher delay): exercises the REAL production
+                           ;; `nb/exec-compiler-isolated` from `tools/tv/tv_native_bind.aln` (ZERO copied wrapper!)
+                           ;; with `timeout=1` (delivering SIGTERM while delayed `setsid` is still sleeping 2s)!
+                           "fdir='" hroot "/early'; mkdir -p \"$fdir\"; "
+                           "cp '" cwd "/tools/tv/tv_native_bind.aln' '" cwd "/tools/tv/tv_wasm_validate.aln' \"$fdir/\"; "
+                           "cat > \"$fdir/setsid\" <<'ESH'\n#!/bin/sh\ntrap '' TERM\nsleep 2\nexec /usr/bin/setsid \"$@\"\nESH\nchmod +x \"$fdir/setsid\"; "
+                           "cat > \"$fdir/mark.sh\" <<'MSH'\n#!/bin/sh\ntouch '" hroot "/early/RAN'\nMSH\nchmod +x \"$fdir/mark.sh\"; "
+                           "cat > \"$fdir/probe.aln\" <<'PALN'\n(import tv_native_bind :as nb)\n(def xa-cli-main () -> i64 (!io !fs !exec !try)\n  (let ((r (nb/exec-compiler-isolated 1 \"" hroot "/early/c.log\" (list \"" hroot "/early/mark.sh\"))))\n    (at r 0)))\nPALN\n"
+                           "PATH=\"$fdir:$PATH\" build/alien-run --lib-dir lib \"$fdir/probe.aln\"; wrc=$?; sleep 1.5; "
+                           "if [ \"$wrc\" != \"124\" ] || [ -e \"$fdir/RAN\" ]; then exit 97; fi; "
+                           "exit $rc")) "")))
+               (if (fx= (at hrc 0) 3)
+                 (progn (print "  [OK] Panel A R11-M1 & Panel C R12-M2: hung compiler + child reaped (0 survivors) & early pre-setsid TERM killed launcher -> exit 3") t)
+                 (progn (print-err (cat "  [FAIL] hung/early-cancel compiler test returned rc=" (str (at hrc 0)) " (expected 3, 98=survivor, 97=early-cancel race)")) nil)))))
+
+      ;; 8. ALIEN_ROOT env hijack ignored + diagnostic stage != all unpublished + umask 0000 permission check
+      (let* ((fkroot (sh/path-join tdir "fake_root"))
+             (_mr (sh/exec-cmd (list "mkdir" "-p" "--" (sh/path-join fkroot "bench/verify/tv")) ""))
+             (diag-out (sh/path-join tdir "diag_unpublished"))
+             (um-out (sh/path-join tdir "um_x64"))
+             (um-cert (sh/path-join tdir "um_cert")))
+        (and (expect-rc "ALIEN_ROOT hijack ignored -> exit 0" 0
+               (list "/usr/bin/env" (cat "ALIEN_ROOT=" fkroot) "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" p-aln "--out-elf" (sh/path-join tdir "hj_x64")))
+             (expect-rc "diagnostic stage 1 -> exit 0, unpublished" 0
+               (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--verify-compile-stage" "1" "--file" p-aln "--out-elf" diag-out))
+             (if (not (sh/file-p diag-out))
+               (progn (print "  [OK] diagnostic stage did not publish output") t)
+               (progn (print-err "  [FAIL] diagnostic stage illegally published output") nil))
+             (expect-rc "umask 0000 enforces 0700 cert & 0755 ELF" 0
+               (list "/bin/sh" "-c" (cat "umask 0000 && build/alien --verify-compile --tv-lean " lean-bin " --file " p-aln " --out-elf " um-out " --tv-emit-cert " um-cert)))
+             (let ((st-c (sys-lstat um-cert)) (st-e (sys-lstat um-out)))
+               (if (and (pairp st-c) (fx= (fxand (nth 2 st-c) 511) 448)
+                        (pairp st-e) (fx= (fxand (nth 2 st-e) 511) 493))
+                 (progn (print "  [OK] umask 0000: cert_dir=0700, ELF=0755") t)
+                 (progn (print-err "  [FAIL] umask 0000 permission drift") nil)))))
+
+      ;; 9. Scope rejections (closure & xa-try -> exit 1, zero output)
+      (expect-rc "direct-only rejects closure/call.clo -> exit 1" 1
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" clo-aln "--out-elf" no-out))
+      (expect-rc "direct-only rejects xa-try -> exit 1" 1
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--file" try-aln "--out-elf" no-out))
+
+      ;; 10. Confirm rejected runs NEVER published `no-out`
+      (if (not (sh/file-p no-out))
+        (progn (print "  [OK] rejected runs left zero output artifact") t)
+        (progn (print-err "  [FAIL] rejected run leaked output artifact!") nil)))))
+
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs) nil
+    (let* ((d (car dirs)) (cand (if (equal d "") cmd (sh/path-join d cmd))) (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand (find-on-path-loop (cdr dirs) cmd)))))
+
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH"))) (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-char p ":") cmd))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((env-l (sh/getenv "TV_LEAN"))
+         (lean-bin (cond ((and (not (null env-l)) (not (equal env-l ""))) env-l)
+                         ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+                         (t (sh/find-lean)))))
+    (if (null lean-bin)
+      (fail "Lean 4.36.0 not found on PATH")
+      (let* ((rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/tv_suite_XXXXXX") ""))
+             (tdir (s/trim (at rt 1))))
+        (if (or (not (fx= (at rt 0) 0)) (equal tdir ""))
+          (fail "failed to create temp test dir")
+          (let ((ok (run-all tdir lean-bin)))
+            (sh/rm-rf tdir)
+            (if ok (progn (print "[PASS] tv_suite_test: all TV security/CLI/live-exploit/parity checks passed!") 0) 1)))))))
