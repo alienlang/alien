@@ -520,6 +520,7 @@
 ;; entry-reachability walk of `caller` establishing an exact bijection; returns bail-block set `bset` or `'fail`.
 (def xa-be-leaf-sp-verify (caller f recs)
   (not (eq (xa-be-leaf-sp-verify-ex caller f recs nil) 'fail)))
+;; Verify spliced `f` against `caller`, `recs`, and callee bail sets `bsets`; returns bail-block map or `'fail`.
 (def- xa-be-leaf-sp-verify-ex (caller f recs bsets)
   (let* ((hdr-ok (and (equal (str (xa-air-fn-name f)) (str (xa-air-fn-name caller)))
                       (equal (xa-air-fn-params f) (xa-air-fn-params caller))
@@ -560,6 +561,7 @@
 ;; Verify that every splice-cut bail block in `bset` has `ro-touched == false` from entry of call-free function `f`.
 (def- xa-be-leaf-sp-bset-ro-ok-p (f bidx bset)
   (xa-be-leaf-sp-bset-ro-ks (map-keys bset) bidx (xa-be-leaf-sp-fn-ro-tch f (map))))
+;; Confirm every bail-block name in `ks` maps to a block in `bidx` absent from the touched set `rtch`.
 (def- xa-be-leaf-sp-bset-ro-ks (ks bidx rtch)
   (cond ((null ks) t)
         ((and (has bidx (car ks)) (not (has rtch (get bidx (car ks)))))
@@ -759,6 +761,7 @@
          (bidx (xa-be-leaf-iv-cfg-names blks 0 nb (map)))
          (sd (if (eq bidx 'fail) (cons (map) nil) (xa-be-leaf-sp-rtch-seed blks 0 nb bidx rpm (map) nil))))
     (if (eq bidx 'fail) (map) (xa-be-leaf-sp-rtch-bfs blks bidx (cdr sd) (car sd)))))
+;; Seed the RO-touched BFS worklist with successors of blocks containing non-RO-PRE instructions.
 (def- xa-be-leaf-sp-rtch-seed (blks b nb bidx rpm tm wl)
   (if (fx>= b nb) (cons tm wl)
     (let* ((blk (xa-air-v-blk-at blks b)) (is (xa-air-blk-insts blk)))
@@ -766,10 +769,12 @@
         (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm tm wl)
         (let ((st (xa-be-leaf-sp-rtch-enq (xa-be-leaf-iv-term-refs (xa-air-blk-term blk)) bidx tm wl)))
           (xa-be-leaf-sp-rtch-seed blks (fx+ b 1) nb bidx rpm (car st) (cdr st)))))))
+;; Forward BFS marking every block reachable from a state-mutating instruction in `tm`.
 (def- xa-be-leaf-sp-rtch-bfs (blks bidx wl tm)
   (if (null wl) tm
     (let ((st (xa-be-leaf-sp-rtch-enq (xa-be-leaf-iv-term-refs (xa-air-blk-term (xa-air-v-blk-at blks (car wl)))) bidx tm (cdr wl))))
       (xa-be-leaf-sp-rtch-bfs blks bidx (cdr st) (car st)))))
+;; Enqueue unseen successor block indices from terminator refs `rs` into `(tm . wl)`.
 (def- xa-be-leaf-sp-rtch-enq (rs bidx tm wl)
   (if (null rs) (cons tm wl)
     (let ((nm (nth 1 (car rs))))
@@ -781,6 +786,7 @@
 ;; non-RO-pure callee) of `fn` under bailout map `bails`.
 (def- xa-be-leaf-sp-breach (fn bidx bails bm im rm rpm)
   (xa-be-leaf-sp-breach-wl (xa-air-fn-blocks fn) bidx bails bm im rm rpm (list 0) (put (map) 0 t) (map) nil nil 0 0 nil))
+;; Worklist loop for `xa-be-leaf-sp-breach`, accumulating surviving blocks, sites, `may-ret`, size, and `has-work`.
 (def- xa-be-leaf-sp-breach-wl (blks bidx bails bm im rm rpm wl seen rblks ss mr nb ni hw)
   (if (null wl) (list rblks (reverse ss) mr nb ni hw)
     (let* ((bi (car wl)) (blk (xa-air-v-blk-at blks bi)) (bn (xa-air-blk-name blk)) (is (xa-air-blk-insts blk))
@@ -808,6 +814,7 @@
                 (if (eq enq 'fail) 'fail
                   (xa-be-leaf-sp-breach-wl blks bidx bails bm im rm rpm (car enq) (cdr enq) (put rblks bi 'full)
                     ss1 mr nb1 ni1 hw1)))))))))))
+;; Scan instructions `is[i..n)` of block `bn`, stopping early with `'cut` at bailed or non-returning calls.
 (def- xa-be-leaf-sp-breach-is (bn is i n cord bails bm im rm rpm ss nb ni hw)
   (if (fx>= i n) (list 'full n ss nb ni nil hw)
     (let* ((ins (xa-air-v-inst-at is i)) (op (str (xa-air-inst-op ins))))
@@ -829,6 +836,7 @@
 (def- xa-be-leaf-sp-bclose-sites (fn bidx rblks rtch rpm badm hbm bm im)
   (xa-be-leaf-sp-bclose-blks (xa-air-fn-blocks fn) 0 (xa-air-v-nblks (xa-air-fn-blocks fn))
     rblks rtch rpm badm hbm bm im (map) nil))
+;; Walk reachable blocks `blks[b..nb)` to force-bail ineligible RO-PRE sites and gather shrink candidates.
 (def- xa-be-leaf-sp-bclose-blks (blks b nb rblks rtch rpm badm hbm bm im bails cands)
   (cond
     ((fx>= b nb) (cons bails cands))
@@ -840,7 +848,7 @@
             (ir (xa-be-leaf-sp-bclose-is bn is 0 lim 0 ro0 cold-p rpm badm hbm bm im bails cands)))
        (cond
          ((eq ir 'fail) 'fail)
-         ((eq (nth 0 ir) 'cut)
+         ((or (eq (nth 0 ir) 'cut) (not (eq st 'full)))
           (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im (nth 1 ir) (nth 2 ir)))
          (t
           (let* ((ro1 (nth 0 ir)) (b1 (nth 1 ir)) (c1 (nth 2 ir))
@@ -857,6 +865,7 @@
                    (let* ((w (fx+ (fx* (get bm cn) 8) (get im cn)))
                           (c2 (if (and ro1 (not (fx= b 0))) (cons (list (cons bn -1) (if cold-p (fx+ w 65536) w)) c1) c1)))
                      (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im b1 c2)))))))))))))
+;; Scan instructions `is[i..lim)` tracking read-only prefix state `ro`, cutting bad RO-PRE calls or failing.
 (def- xa-be-leaf-sp-bclose-is (bn is i lim cord ro cold-p rpm badm hbm bm im bails cands)
   (if (fx>= i lim) (list ro bails cands)
     (let* ((ins (xa-air-v-inst-at is i)) (op (str (xa-air-inst-op ins))))
@@ -901,6 +910,7 @@
 ;; tailcall target is `ro-pure`.
 (def- xa-be-leaf-sp-fn-ro-pure-p (fn rblks bails rpm)
   (xa-be-leaf-sp-fn-ro-pure-blks (xa-air-fn-blocks fn) 0 (xa-air-v-nblks (xa-air-fn-blocks fn)) rblks bails rpm))
+;; Check every surviving block in `blks[b..nb)` is read-only pure under `rpm` and `bails`.
 (def- xa-be-leaf-sp-fn-ro-pure-blks (blks b nb rblks bails rpm)
   (cond
     ((fx>= b nb) t)
@@ -947,6 +957,7 @@
          (fr0 (if (and (pairp rrets) (null (cdr rrets))) (xa-be-leaf-sp-mk-frame rnm root-fn) 'fail)))
     (if (eq fr0 'fail) 'fail
       (xa-be-leaf-sp-bdfs (list fr0) fm1 rc re (put (map) rnm t) (map) (map) (map) (map) (map) (map) (map) (map) (map) nil max-b max-i))))
+;; Explicit-stack post-order DFS over helper call graph collecting topological order and bail maps.
 (def- xa-be-leaf-sp-bdfs (stk fm rc re grey done badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)
   (if (null stk)
     (list (reverse topo) badm bails-m rblks-m)
@@ -965,6 +976,7 @@
          (xa-be-leaf-sp-bdfs-inst stk fr rest blks work seen rblks sites mr cb ci fm rc re grey done badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i))
         (t
          (xa-be-leaf-sp-bdfs-term stk fr rest blks work seen rblks sites mr cb fm rc re grey done badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i))))))
+;; Instruction step of `xa-be-leaf-sp-bdfs`: recurse into unseen callees or cut at bad/non-returning calls.
 (def- xa-be-leaf-sp-bdfs-inst (stk fr rest blks work seen rblks sites mr cb ci fm rc re grey done badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)
   (let* ((is (xa-air-blk-insts (xa-air-v-blk-at blks cb))) (n (xa-air-v-ninsts is)))
     (if (fx>= ci n)
@@ -992,6 +1004,7 @@
               (t
                (xa-be-leaf-sp-bdfs (cons (xa-be-leaf-sp-fr-set fr work seen rblks sites mr cb (fx+ ci 1)) rest)
                  fm rc re grey done badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)))))))))
+;; Terminator step of `xa-be-leaf-sp-bdfs`: handle tailcalls, returns, and CFG successor enqueueing.
 (def- xa-be-leaf-sp-bdfs-term (stk fr rest blks work seen rblks sites mr cb fm rc re grey done badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)
   (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks cb))) (op (str (xa-air-term-op tm))))
     (cond
@@ -1034,6 +1047,7 @@
         (if (or (has badm rnm) (null topo)) nil
           (let ((smap (xa-be-leaf-sp-btopo-loop topo bails-m rblks-m fm (xa-be-leaf-sp-all-names topo fm nil) 0 (map) (map))))
             (if (eq smap 'fail) nil (get smap rnm))))))))
+;; Inline helpers in topological order `topo`, storing verified spliced functions and bail sets in `smap`/`bsets`.
 (def- xa-be-leaf-sp-btopo-loop (topo bails-m rblks-m fm used k smap bsets)
   (if (null topo)
     smap
@@ -2110,6 +2124,7 @@
   (if (fx>= b nb) m
     (xa-be-leaf-vm-p2i bs (fx+ b 1) nb
       (xa-be-leaf-vm-p2i-is (xa-air-blk-insts (vec-ref bs b)) 0 (vec-len (xa-air-blk-insts (vec-ref bs b))) m))))
+;; Record `l.i64.to.ptr` destination-to-source variable mappings across instructions `is[i..n)`.
 (def- xa-be-leaf-vm-p2i-is (is i n m)
   (if (fx>= i n) m
     (let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
@@ -2121,6 +2136,7 @@
 (def- xa-be-leaf-vm-pcnt (bs b nb m)
   (if (fx>= b nb) m
     (xa-be-leaf-vm-pcnt bs (fx+ b 1) nb (xa-be-leaf-vm-pcnt-rs (xa-be-leaf-iv-term-refs (xa-air-blk-term (vec-ref bs b))) m))))
+;; Increment incoming edge counts in `m` for every target block name in terminator refs `rs`.
 (def- xa-be-leaf-vm-pcnt-rs (rs m)
   (if (null rs) m
     (let ((nm (nth 1 (car rs)))) (xa-be-leaf-vm-pcnt-rs (cdr rs) (put m nm (fx+ (if (has m nm) (get m nm) 0) 1))))))
@@ -2131,9 +2147,11 @@
     (let* ((blk (vec-ref bs b)) (is (xa-air-blk-insts blk))
            (m1 (xa-be-leaf-vm-ucnt-is is 0 (vec-len is) m)))
       (xa-be-leaf-vm-ucnt bs (fx+ b 1) nb (xa-be-leaf-vm-ucnt-ops (xa-air-term-args (xa-air-blk-term blk)) nil m1)))))
+;; Tally SSA operand uses across instructions `is[i..n)` into count map `m`.
 (def- xa-be-leaf-vm-ucnt-is (is i n m)
   (if (fx>= i n) m
     (xa-be-leaf-vm-ucnt-is is (fx+ i 1) n (xa-be-leaf-vm-ucnt-ops (xa-air-inst-args (vec-ref is i)) nil m))))
+;; Tail-recursive operand walker updating SSA use counts in `m` across nested `blk-ref`/`sw-arm` args.
 (def- xa-be-leaf-vm-ucnt-ops (os stk m)
   (cond
     ((null os) (if (null stk) m (xa-be-leaf-vm-ucnt-ops (car stk) (cdr stk) m)))
@@ -2244,6 +2262,7 @@
                       (xa-air-term-src tm) (xa-air-term-attrs tm))
                     (xa-air-blk-attrs blk))))
               acc)))))
+;; Redirect terminator `blk-ref` and `sw-arm` jumps targeting loop header `hn` to vector check block `vchk`.
 (def- xa-be-leaf-vm-rw-ops (os hn vchk acc)
   (if (null os) (reverse acc)
     (let ((o (car os)))
@@ -2418,6 +2437,7 @@
           (not (xa-be-leaf-fn-has-op-p lfn '("l.storex"))))
     lfn
     (xa-be-leaf-vm-loop lfn (map) 0)))
+;; Iteratively discover and vectorize up to 16 scalar byte/u64 memory fill or copy loops in `lfn`.
 (def- xa-be-leaf-vm-loop (lfn done k)
   (if (fx>= k 16) lfn
     (let* ((f0 (if (and (mapp (xa-air-fn-blkidx lfn)) (mapp (xa-air-fn-valtbl lfn))) lfn
@@ -2430,6 +2450,7 @@
                (m (xa-be-leaf-vm-find f0 bs bidx pcnt ucnt p2i done 1 nb)))
           (if (null m) lfn
             (xa-be-leaf-vm-loop (xa-be-leaf-vm-apply f0 bs bidx p2i m k) (put done (nth 0 m) t) (fx+ k 1))))))))
+;; Find the first unvisited block in `bs[b..nb)` matching a vectorizable fill or copy loop pattern.
 (def- xa-be-leaf-vm-find (lfn bs bidx pcnt ucnt p2i done b nb)
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref bs b)) (hn (xa-air-blk-name blk))
