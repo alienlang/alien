@@ -150,3 +150,9 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 - **Lead every top-level pillar guide with value and live benchmarks:** Place the headline benchmark summary and responsive Light/Dark SVG charts (plus showcase GIFs or real UI screenshots where applicable) prominently near the top of every top-level guide, never buried at line 800+.
 - **Keep top-level guides developer-oriented:** Focus the core guide on quickstart commands, copy-pasteable `.aln` API examples, practical architecture, and deployment workflows.
 - **Delegate low-level technical specs to dedicated appendix pages (`docs/<PILLAR>-INTERNALS.md`):** Move binary wire formats, VM opcodes, low-level ABI/reconciler state machines, and exhaustive proof checklists into a companion `docs/<PILLAR>-INTERNALS.md` appendix with clear bidirectional links so zero detail is lost while keeping top-level guides crisp and scannable.
+
+## `README.md` Single-Owner & Anti-Bloat Policy
+
+- **Single owner:** Route all `README.md` content edits and new sections through the documentation owner (`alien docs`) so `README.md` maintains one cohesive voice and tight visual budget (excluding mechanical `update-bench-docs` `<!-- BENCH:* -->` marker refreshes).
+- **1-bullet cap per new addition:** Every new benchmark suite, language comparison, or feature highlight earns at most **1 concise bullet** in `README.md`, linking to `docs/benchmarks.md`, `bench/<suite>/README.md`, or the owning pillar guide for full details.
+- **Actively trim as you add:** Whenever adding a new highlight to `README.md`, condense older verbose bullets so overall length stays tight and scannable.
