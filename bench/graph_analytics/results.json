@@ -1,61 +1,61 @@
 {
-  "cpu": "64",
-  "cpu8": "64-71",
+  "cpu": "40",
+  "cpu8": "40,116,4,36,48,74,90,12",
   "c_asan_ubsan_lsan": "pass",
-  "uptime_start": "00:15:06 up 10 days,  6:19,  4 users,  load average: 15.62, 12.91, 13.83",
-  "uptime_end": "00:15:57 up 10 days,  6:20,  4 users,  load average: 19.80, 15.23, 14.62",
+  "uptime_start": "12:37:23 up 14 days, 18:41,  4 users,  load average: 16.84, 45.11, 83.48",
+  "uptime_end": "12:38:15 up 14 days, 18:42,  4 users,  load average: 12.79, 39.61, 79.59",
   "tool_versions": {
     "alien": "-O2 --strict-types",
     "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
     "c_sanitizer": "clang version 21.1.0",
-    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)",
     "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
-    "python": "Python 3.12"
+    "python": "Python 3.12.15"
   },
   "workloads": {
     "PageRank": {
       "checksum": "119405192",
       "median_ms": {
-        "Alien": 51.16,
-        "C": 74.28,
-        "Rust": 81.69,
-        "Go": 125.22,
-        "Node": 142.40,
-        "Python": 7271.91
+        "Alien": 36.33,
+        "C": 73.72,
+        "Rust": 81.85,
+        "Go": 125.52,
+        "Node": 143.29,
+        "Python": 7692.9
       }
     },
     "Brandes 1c": {
       "checksum": "477162851",
       "median_ms": {
-        "Alien": 74.10,
-        "C": 100.07,
-        "Rust": 109.27,
-        "Go": 123.76,
-        "Node": 144.18,
-        "Python": 1616.46
+        "Alien": 75.05,
+        "C": 100.17,
+        "Rust": 109.78,
+        "Go": 123.79,
+        "Node": 142.95,
+        "Python": 1609.75
       }
     },
     "Brandes 8c": {
       "checksum": "477162851",
       "median_ms": {
-        "Alien": 20.68,
-        "C": 33.68,
-        "Rust": 42.81,
-        "Go": 42.31,
-        "Node": 59.99,
-        "Python": 493.24
+        "Alien": 20.97,
+        "C": 33.92,
+        "Rust": 44.91,
+        "Go": 45.78,
+        "Node": 57.96,
+        "Python": 643.69
       }
     },
     "Triangles + k-core + Louvain": {
       "checksum": "1248811520",
       "median_ms": {
-        "Alien": 29.09,
-        "C": 33.91,
-        "Rust": 37.50,
-        "Go": 42.13,
-        "Node": 65.49,
-        "Python": 1463.98
+        "Alien": 28.06,
+        "C": 31.51,
+        "Rust": 36.7,
+        "Go": 42.8,
+        "Node": 67.13,
+        "Python": 1413.16
       }
     }
   }
