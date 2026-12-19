@@ -2078,7 +2078,9 @@
     (xrt-mk-job 'temp-cmd "par-fused-qs-gc64k" ""
       (vec repo need-cd "pfqsgc" (xrt-aln-script repo "tests/compiler/par_fused_qs_gc64k_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "opt-notes" ""
-      (vec repo need-cd "optnotes" (xrt-aln-script repo "tests/opt_notes_test.aln" nil) env-s))))
+      (vec repo need-cd "optnotes" (xrt-aln-script repo "tests/opt_notes_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "opt-notes-hot-kernels" ""
+      (vec repo need-cd "optnoteshk" (xrt-aln-script repo "tests/opt_notes_hot_kernels_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.

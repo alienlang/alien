@@ -59,17 +59,20 @@
   (or (xa-air-pwf-ro-op-p op) (equal op "l.store") (equal op "l.storex") (equal op "v.store")))
 
 ;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a strictly
-;; zero-alloc, zero-GC, zero-fuel read-only runtime helper (`rt_b_i64_vec_ref` can box a BigInt via `rt_w1d_i64_to_val`
-;; when `|v| >= 2^60` and `rt_b_f64_vec_ref`/`rt_b_f32_vec_ref` box via `rt_f64_box`, so all three may trigger GC and stay excluded).
+;; zero-alloc, zero-GC read-only runtime helper (fuel charged only under sandbox == 2, never while a proof is live;
+;; `rt_b_i64_vec_ref` can box a BigInt via `rt_w1d_i64_to_val` when `|v| >= 2^60` and `rt_b_f64_vec_ref`/`rt_b_f32_vec_ref`
+;; box via `rt_f64_box`, so all three may trigger GC and stay excluded).
 (def xa-air-pwf-safe-inst-p (ins)
   (let ((op (xa-air-pwf-op ins))) (if (equal op "call.rt")
       (let ((rtn (xa-air-v-callee-name (xa-air-inst-args ins))) (na (xa-list-len (xa-air-inst-args ins))))
         (or (and (fx= na 1) (equal rtn "rt_w1d_hash_seed"))
             (and (fx= na 2)
-                 (xa-set-has rtn " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_f64_to_f32_bits rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
+                 (xa-set-has rtn " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_f64_to_f32_bits rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))
             (and (fx= na 3)
-                 (xa-set-has rtn " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "))
-            (and (fx= na 4) (or (equal rtn "rt_w1f_u8_copy_fast") (equal rtn "rt_w1d_u8_move") (equal rtn "rt_b_u8_vec_eq16_mask")))))
+                 (xa-set-has rtn " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_non_ascii "))
+            (and (fx= na 4)
+                 (xa-set-has rtn " rt_w1f_u8_copy_fast rt_w1d_u8_move rt_b_u8_vec_eq16_mask rt_b_bytes_find_byte rt_b_string_eq_at "))
+            (and (fx= na 5) (equal rtn "rt_b_bytes_find_byte_in"))))
       (xa-air-pwf-safe-op-p op))))
 
 ;; Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
@@ -329,7 +332,7 @@
 (def- xa-air-pwf-safe-inst-ro-p (ins ro-fns)
   (let ((op (xa-air-pwf-op ins)))
     (cond
-      ((and (equal op "call") (not (null ro-fns)))
+      ((and (or (equal op "call") (equal op "call.u")) (not (null ro-fns)))
        (let ((args (xa-air-inst-args ins)))
          (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
               (has ro-fns (str (xa-air-v-op-arg1 (car args)))))))
