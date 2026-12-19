@@ -169,7 +169,7 @@
       ((PRe _) nil)
       (_ t)))
 
-  ;; Verifies every byte of s[i..n) has bad[b] == 0, checking 4 independent bytes per iteration.
+  ;; Verifies every byte of s[i..n) has bad[b] == 0, checking 4 bytes per step via OR-reduction.
   (def- run-class ((bad str) (s str) (i i64) (n i64)) -> bool
     (cond
       ((fx<= (fx+ i 4) n)
@@ -178,8 +178,9 @@
                 0)
          (run-class bad s (fx+ i 4) n)
          nil))
-      ((fx< i n) (if (fx= (byte bad (byte s i)) 0) (run-class bad s (fx+ i 1) n) nil))
-      (t t)))
+      ((fx>= i n) t)
+      ((fx= (byte bad (byte s i)) 0) (run-class bad s (fx+ i 1) n))
+      (t nil)))
 
   ;; Checks s[i..n) against per-position 256-byte validity rows ok[off..] (0 = valid, 1 = invalid), 4 bytes per step.
   (def- run-fixed ((ok str) (s str) (i i64) (n i64) (off i64)) -> bool

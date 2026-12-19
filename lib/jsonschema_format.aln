@@ -186,12 +186,16 @@
             (idn (idn-hostname? dom))
             (t (hostname? dom)))))))
 
+  ;; Forward SIMD scan finding the last "@" in s[i, end), returning found when no later "@" exists.
+  (def- last-at-from ((s str) (i i64) (end i64) (found i64)) -> i64
+    (if (fx>= i end)
+      found
+      (let ((p (bytes-find-byte s i 64)))
+        (if (or (fx< p 0) (fx>= p end)) found (last-at-from s (fx+ p 1) end p)))))
+
   ;; Index of the last "@" at or before i, or -1.
   (def- last-at ((s str) (i i64)) -> i64
-    (cond
-      ((fx< i 0) -1)
-      ((fx= (byte s i) 64) i)
-      (t (last-at s (fx- i 1)))))
+    (if (fx< i 0) -1 (last-at-from s 0 (fx+ i 1) -1)))
 
   ;; Local part s[0, at): a quoted string, or atoms separated by single dots.
   (def- local-part? ((s str) (at i64) (idn bool)) -> bool
