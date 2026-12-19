@@ -130414,7 +130414,7 @@ BJ U2 ^ !BJ0 xA8w
         (if (null sp) fn (xa-air-lv-fs-apply fn sp))))))
 ;; Combined SIMD vectorization phase: runs `xa-air-opt-loop-vec-phase` plus 2-wide `f64` early-exit search vectorization.
 (def xa-air-opt-loop-vec-phase-all (fn done cnt lim cache)
-  (let ((pv0 (xa-air-opt-loop-vec-phase fn done cnt lim cache)))
+  (let ((pv0 (xa-air-opt-loop-vec-phase-c fn done cnt lim cache)))
     (if (xa-air-opt-licm-tag-p (xa-air-fn-attrs (nth 0 pv0)) "acr-preempt")
       pv0
       (let ((fs (xa-air-opt-lv-f64-search-fn (nth 0 pv0))))
@@ -157711,8 +157711,8 @@ BJ U2 ^ !BJ0 xA8w
     (xa-air-opt-lv-done-vhs
       (put (put (put done (cat "vec:" (car vhs)) t) (cat "lsr:" (car vhs)) t) (cat "unroll:" (car vhs)) t) (cdr vhs))))
 
-;; Runs loop `f64` box unboxing once, then SIMD auto-vectorization until no candidate remains or `left` is spent.
-(def xa-air-opt-loop-vec-phase (fn0 done0 (cnt i64) (left i64) cache)
+;; Runs loop `f64` box unboxing once, then SIMD auto-vectorization (reusing cached `fx` when unchanged).
+(def xa-air-opt-loop-vec-phase-c (fn0 done0 (cnt i64) (left i64) cache)
   (let* ((ub-p (not (has done0 "ubx")))
          (fn1 (if ub-p (xa-air-opt-lv-unbox-f64-fn fn0 8) fn0))
          (fn (if (eq fn1 fn0) fn0 (xa-air-opt-l-fn-core fn1)))
@@ -157723,7 +157723,11 @@ BJ U2 ^ !BJ0 xA8w
     (if (null fx) (list fn done cnt1 (if (and (pairp cache) (eq (car cache) fn)) cache nil))
       (let ((r (xa-air-opt-lv-try-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
         (if (null r) (list fn done cnt1 (cons fn fx))
-          (xa-air-opt-loop-vec-phase (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1) nil))))))
+          (xa-air-opt-loop-vec-phase-c (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1) nil))))))
+
+;; Public 4-arg entry point for `xa-air-opt-loop-vec-phase-c`.
+(def xa-air-opt-loop-vec-phase (fn0 done0 (cnt i64) (left i64))
+  (xa-air-opt-loop-vec-phase-c fn0 done0 cnt left nil))
 
 ;;; ============================================================================
 ;;; 7. Self-Test Fixtures (checked by xa-air-opt-loop-selftest)

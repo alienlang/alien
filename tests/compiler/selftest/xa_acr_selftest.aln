@@ -1444,3 +1444,55 @@
             (cat "acr-a64-selftest ok ("
                  (str (xa-list-len opt-fns)) " aarch64 routines, "
                  (str (xa-list-len (xa-acr-man-asm-roots man))) " asm roots, CFG + frame-guard verified)")))))))
+
+;; Gate 6a positive ACR revocation CLI helper: parses an AIR-L file containing Mode RMW cell-prom functions,
+;; verifies reachable `lv-wdisp`/`lv-wfh`/`lv-cp-fh` BEFORE revocation, then invokes `xa-air-opt-loop-unforce-fn`
+;; and asserts zero `lv-wfh` blocks remain and the revoked IR still verifies cleanly.
+(def xa-h4-acr-revoke-cli () (!io !fs-ro)
+  (let* ((args (sys-argv))
+         (path (if (pairp args) (car (reverse args)) ""))
+         (forms (xa-std-parse-lisp (read-file path)))
+         (items (if (and (pairp forms) (pairp (car forms))) (cdr (cdr (car forms))) nil)))
+    (xa-h4-acr-revoke-items items 0)))
+
+;; Strip reserved `(closed-world ...)` entries from `(attrs ...)` when re-parsing `--emit-air-l` output.
+(def- xa-h4-strip-cw-attrs (xs acc)
+  (cond ((null xs) (reverse acc))
+        ((equal (xa-air-ident-str (car xs)) "closed-world")
+         (xa-h4-strip-cw-attrs (cdr xs) acc))
+        (t (xa-h4-strip-cw-attrs (cdr xs) (cons (car xs) acc)))))
+
+;; Strip `(closed-world ...)` from a `(func ...)` form's `(attrs ...)` clause if present.
+(def- xa-h4-strip-cw-fn (xs acc)
+  (cond ((null xs) (reverse acc))
+        ((and (pairp (car xs)) (equal (xa-air-ident-str (car (car xs))) "attrs"))
+         (xa-h4-strip-cw-fn (cdr xs) (cons (cons (car (car xs)) (xa-h4-strip-cw-attrs (cdr (car xs)) nil)) acc)))
+        (t (xa-h4-strip-cw-fn (cdr xs) (cons (car xs) acc)))))
+
+;; Scan raw `(func ...)` S-expressions for Mode RMW `lv-wfh`+`lv-cp-fh`+`lv-wdisp` functions and test direct ACR revocation.
+(def- xa-h4-acr-revoke-items (items (hit i64)) (!io)
+  (if (null items)
+    (if (fx> hit 0)
+      (progn (print (cat "ACR_REVOKE_OK:" (str hit))) 0)
+      (error "h4-acr-revoke: no Mode RMW cell-prom lv-wfh function found"))
+    (let* ((it (car items))
+           (is-fn (and (pairp it) (equal (xa-air-ident-str (car it)) "func")))
+           (pr (if is-fn (xa-air-parse-func (xa-h4-strip-cw-fn it nil)) nil)))
+      (cond
+        ((not is-fn) (xa-h4-acr-revoke-items (cdr items) hit))
+        ((xa-air-err-p pr) (error (cat "h4-acr-revoke parse-func error: " (str (cdr pr)))))
+        (t
+         (let* ((fn (cdr pr))
+                (blks (xa-air-fn-blocks fn))
+                (nb (if (vecp blks) (vec-len blks) 0)))
+           (if (and (xa-air-opt-loop-attr-any-p blks 0 nb "lv-wfh")
+                    (xa-air-opt-loop-attr-any-p blks 0 nb "lv-cp-fh")
+                    (xa-air-opt-loop-attr-any-p blks 0 nb "lv-wdisp"))
+             (let* ((rev (xa-air-opt-loop-unforce-fn fn))
+                    (rblks (xa-air-fn-blocks rev))
+                    (rnb (vec-len rblks)))
+               (if (or (xa-air-opt-loop-attr-any-p rblks 0 rnb "lv-wfh")
+                       (not (xa-air-opt-loop-fn-ok-p rev)))
+                 (error (cat "h4-acr-revoke: revocation failed on " (str (xa-air-fn-name fn))))
+                 (xa-h4-acr-revoke-items (cdr items) (fx+ hit 1))))
+             (xa-h4-acr-revoke-items (cdr items) hit))))))))
