@@ -113,7 +113,7 @@ static inline int vlm_validate_config(const VlmModelConfig *c) {
     if (c->family == VLM_FAMILY_QWEN25_VL) {
         if (!c->vit_depth || c->vit_depth > 32u || !c->llm_layers || c->llm_layers > 36u) return 0;
         if (c->vit_hidden != 1280u || c->vit_heads != 16u || c->vit_head_dim != 80u) return 0;
-        if (c->patch_size != 14u || c->spatial_merge != 2u || c->temporal_patch != 2u) return 0;
+        if (c->patch_size != 14u || c->spatial_merge != 2u || c->temporal_patch != 2u || c->window_size != 112u) return 0;
         if (c->vit_inter < 8u || c->vit_inter > c->vit_inter_pad || (c->vit_inter_pad & 7u) != 0u || c->vit_inter_pad > 16384u) return 0;
         if (c->llm_head_dim != 128u || !c->llm_kv_heads || c->llm_kv_heads > 16u) return 0;
         if (!c->llm_heads || c->llm_heads > 64u || (c->llm_heads % c->llm_kv_heads) != 0u) return 0;

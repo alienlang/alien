@@ -45,17 +45,20 @@ k_vlm_flash_varlen_bf16(const __nv_bfloat16 *__restrict__ Q,
                         const __nv_bfloat16 *__restrict__ V,
                         __nv_bfloat16 *__restrict__ O,
                         const int32_t *__restrict__ cu_seqlens,
-                        int num_seqs, int n_h, int n_kv, float scale, int causal) {
+                        int num_seqs, int n_h, int n_kv, float scale, int causal,
+                        const uint32_t *__restrict__ tile_map = nullptr) {
     constexpr int BR = 128; /* 8 warps = 256 threads: 2x reuse of sK/sV per CTA! */
     constexpr int BC = 64;
     constexpr int K_TILES = DH / 16;
     constexpr int O_N8    = DH / 8;
     constexpr int DH8     = DH / 8;
 
-    int seq_id = blockIdx.z, head = blockIdx.y;
+    int seq_id = tile_map ? (int)(tile_map[blockIdx.x] >> 16) : (int)blockIdx.z;
+    int q_tile = tile_map ? (int)(tile_map[blockIdx.x] & 0xFFFFu) : (int)blockIdx.x;
+    int head = blockIdx.y;
     if (seq_id >= num_seqs || head >= n_h) return;
     int seq_start = cu_seqlens[seq_id], seq_end = cu_seqlens[seq_id + 1];
-    int q_tile_start = seq_start + (int)blockIdx.x * BR;
+    int q_tile_start = seq_start + q_tile * BR;
     if (q_tile_start >= seq_end) return;
 
     int kv_head = head / (n_h / n_kv);
@@ -297,16 +300,17 @@ static inline void vlm_launch_flash_varlen(const __nv_bfloat16 *Q, const __nv_bf
                                            const __nv_bfloat16 *V, __nv_bfloat16 *O,
                                            const int32_t *cu_seqlens, int num_seqs, int max_seqlen,
                                            int n_h, int n_kv, int Dh, float scale, int causal,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, const uint32_t *tile_map = nullptr,
+                                           int num_tiles = 0) {
     int q_tiles = (max_seqlen + 127) / 128;
-    if (q_tiles <= 0 || num_seqs <= 0) return;
-    dim3 grid(q_tiles, n_h, num_seqs);
+    if ((tile_map ? num_tiles : q_tiles) <= 0 || num_seqs <= 0) return;
+    dim3 grid = tile_map ? dim3(num_tiles, n_h, 1) : dim3(q_tiles, n_h, num_seqs);
     if (Dh == 80) {
         k_vlm_flash_varlen_bf16<80, 88, 2><<<grid, 256, 0, stream>>>(
-            Q, K, V, O, cu_seqlens, num_seqs, n_h, n_kv, scale, causal);
+            Q, K, V, O, cu_seqlens, num_seqs, n_h, n_kv, scale, causal, tile_map);
     } else {
         k_vlm_flash_varlen_bf16<128, 136, 1><<<grid, 256, 0, stream>>>(
-            Q, K, V, O, cu_seqlens, num_seqs, n_h, n_kv, scale, causal);
+            Q, K, V, O, cu_seqlens, num_seqs, n_h, n_kv, scale, causal, tile_map);
     }
 }
 
