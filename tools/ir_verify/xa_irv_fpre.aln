@@ -2912,3 +2912,88 @@
     (let* ((c (car cs))
            (e (xav-fp-u-expect (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c))))
       (if (equal e "") (xav-fp-u-run-cases (cdr cs)) e))))
+
+;; Six strict-only negative pins for 50-bit MV `clo-oc` lanes `x1..x7` (`arity-oc-pack` `gb=254`, `oc-ataken-mask`
+;; `ng1`, `arity-oc-effect` `gp5` lane 4 & `gp3` lanes 5..7, `ind-nt5` bit 1, and all three `nt5-1` consumers).
+(def xav-a64-neg-sa-ind-pub-z ((s64 str)) -> list
+  (let* ((err0 "forbidden store through static code/data label address x0")
+         (err1 "forbidden store through static code/data label address x1")
+         (err6 "forbidden store through static code/data label address x6")
+         (mvk (lambda ((nm str) (k i64)) -> list
+                (list nm
+                  (append (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'mov-rr k 0) '(movz 0 7 0))
+                    (append
+                      (case k
+                        (4 '((movz 1 7 0) (movz 2 7 0) (movz 3 7 0)))
+                        (6 '((movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0)))
+                        (else nil))
+                      (list (list 'movz 16 (fx+ k 1) 0) '(str-x 16 28 216) '(ldr-x 16 29 0)
+                        '(str-x 16 28 224) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))))
+         (mk-sum (lambda ((nm str) (gnm str) (k i64)) -> list
+                   (list nm t
+                     (xav-a64-v2-sa-mv-dump
+                       (list (funcall mvk gnm k)
+                         (list "xfn_w"
+                           (list '(lbl "xfn_w") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                             '(mov-rr 9 0) '(and-bm 17 9 0 2) '(cmp-i 17 4) '(bcond "ne" ".Le")
+                             '(ldur-x 17 9 12) '(cmp-i 17 1) '(bcond "ne" ".Le")
+                             '(mov-rr 0 1) '(movz 1 7 0) '(movz 2 7 0) '(movz 3 7 0) '(movz 4 7 0) '(movz 5 7 0) '(movz 6 7 0) '(movz 7 7 0)
+                             '(str-x 31 28 224) '(ldur-x 16 9 4) '(blr 16) '(ldp-off 17 16 28 27) '(cmp-r 16 29) '(movz 16 7 0)
+                             (list 'ccmp-i 17 k 4 "eq") (list 'csel 0 k 16 "gt") '(str-x 31 28 224) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                             '(lbl ".Le") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                         (list "xfn_d"
+                           (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                             (list 'adr-lbl 0 gnm) '(movz 1 1 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                             '(adr-lbl-add 1 "xstr_0" 2) '(bl "xfn_w") '(movz 5 7 0) '(str-x 5 0 0)
+                             '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err0)))
+         (mv1 (funcall mvk "xfn_mv1" 1))
+         (d-mv-t5 '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224) (bl "xfn_w")
+                    (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (str-x 31 28 224)
+                    (and-bm 2 1 0 2) (cmp-i 2 5) (bcond "ne" ".Le") (movz 5 7 0) (str-x 5 1 0)
+                    (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (w-t5-pre '((lbl "xfn_w") (adr-lbl-add 9 "xclo_mv1" 4) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                     (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le") (adr-lbl-add 0 "xstr_0" 5)
+                     (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0))))
+    (list
+      (list "a64-neg-sa-pin-arity-oc-mv-x6" t
+        (xav-a64-v2-sa-mv-dump
+          (list (funcall mvk "xfn_mv6" 6)
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (adr-lbl 0 "xfn_mv6") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (mov-rr 9 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
+                (adr-lbl-add 0 "xstr_0" 2) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                (str-x 31 28 224) (ldur-x 16 9 4) (blr 16) (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                (ccmp-i 17 6 4 "eq") (csel 6 6 16 "gt") (str-x 31 28 224) (movz 5 7 0) (str-x 5 6 0)
+                (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err6)
+      (funcall mk-sum "a64-neg-sa-pin-arity-oc-mv-x4-sum" "xfn_mv4" 4)
+      (funcall mk-sum "a64-neg-sa-pin-arity-oc-mv-x6-sum" "xfn_mv6" 6)
+      (list "a64-neg-sa-pin-arity-oc-mv-nt5-blr" t
+        (xav-a64-v2-sa-mv-dump
+          (list mv1
+            (list "xfn_w"
+              '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (adr-lbl-add 9 "xclo_mv1" 4) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
+                (adr-lbl-add 0 "xstr_0" 5) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                (str-x 31 28 224) (ldur-x 16 9 4) (blr 16) (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                (ccmp-i 17 1 4 "eq") (csel 0 1 16 "gt") (str-x 31 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+            (list "xfn_d"
+              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_w") (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Le")
+                (movz 5 7 0) (str-x 5 0 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err0)
+      (list "a64-neg-sa-pin-arity-oc-mv-nt5-br" t
+        (xav-a64-v2-sa-mv-dump (list mv1 (list "xfn_w" (append w-t5-pre '((ldur-x 16 9 4) (br 16) (lbl ".Le") (movz 0 7 0) (ret)))) (list "xfn_d" d-mv-t5))) err1)
+      (list "a64-neg-sa-pin-arity-oc-mv-nt5-tg" t
+        (xav-a64-v2-sa-mv-dump (list mv1 (list "xfn_w" (append w-t5-pre '((ldur-x 10 9 4) (movz 11 0 0) (b "rt_tail_guard") (lbl ".Le") (movz 0 7 0) (ret)))) (list "xfn_d" d-mv-t5))) err1))))
+
+;; Clear provenance and mark `nt5` on `r` (and any `so[394]` `mov-rr` copy alias `r2`) when `r == k < 4096`.
+(def xav-a64-sa-eq-clear-pair ((st vec) (r i64)) -> vec
+  (let* ((so (at st 15)) (av (if (and (not (null so)) (has so 394)) (get so 394) -1))
+         (r2 (cond ((fx< av 0) -1) ((fx= r (fxshr av 5)) (fxand av 31)) ((fx= r (fxand av 31)) (fxshr av 5)) (t -1)))
+         (clr1 (lambda ((s vec) (rg i64)) -> vec
+                 (if (or (fx< rg 0) (and (fx= (xav-a64-p-get rg (at s 0) (at s 1) (at s 2) (at s 3) (at s 4) (at s 5)) 0)
+                                         (xav-a64-tcm-nt5-p (at s 10) rg))) s
+                   (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set rg 0 (at s 0) (at s 1) (at s 2) (at s 3) (at s 4) (at s 5))
+                     (vec q0 q1 q2 q3 q4 q5 (at s 6) (at s 7) (at s 8) (at s 9) (xav-a64-tcm-set-nt5 (at s 10) rg t)
+                       (at s 11) (at s 12) (at s 13) (at s 14) (at s 15) (at s 16)))))))
+    (funcall clr1 (funcall clr1 st r) r2)))

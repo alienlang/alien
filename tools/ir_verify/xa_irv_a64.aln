@@ -485,17 +485,18 @@
          (xav-amir-rt-tramp-code-lbl-p lbl))
      (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of code or jump-table label: " lbl))
     ((or (xav-amir-rt-reserved-lbl-p lbl)
-         (and (xav-str-starts-with-p lbl "rt_") (not (xav-str-starts-with-p lbl "rt_val_"))))
+         (and (xav-str-starts-with-p lbl "rt_")
+              (not (equal lbl "rt_val_t")) (not (equal lbl "rt_val_empty_str"))))
      (cat fn-name "@" (str idx) ": forbidden adr-ldr-x of runtime cell: " lbl))
     (t "")))
 
 ;; True when `adr-ldr-x` label `lbl` names a cell holding a tagged Alien value (module global `xglb_*`, interned symbol
-;; `xsym_*`, quoted constant `xq_*`, bignum `xbig_*`, runtime constant `rt_val_*`), not raw constant-pool bits.
+;; `xsym_*`, quoted constant `xq_*`, bignum `xbig_*`, runtime constant `rt_val_t`/`rt_val_empty_str`), not raw bits.
 (def- xav-a64-value-cell-lbl-p (lbl) -> bool
   (and (stringp lbl)
        (or (xav-str-starts-with-p lbl "xglb_") (xav-str-starts-with-p lbl "xsym_")
            (xav-str-starts-with-p lbl "xq_") (xav-str-starts-with-p lbl "xbig_")
-           (xav-str-starts-with-p lbl "rt_val_"))))
+           (equal lbl "rt_val_t") (equal lbl "rt_val_empty_str"))))
 
 ;; Return the bitmask of GPRs `0..30` written by `ins` (excluding `sp=31`, including `stp-pre`/`ldp-post` base
 ;; writeback and `bl`/`blr` caller-saved `x0..x17` + `x30`).
@@ -1758,8 +1759,13 @@
             (fxor sa0 (fxshl hi0 30)))
            (t
             (let* ((rm (xav-a64-gpr-val-read-mask ins))
-                   (nlo (if (fx= (fxand rm sa) 0) sa0 (fxor sa0 w30)))
-                   (nhi (if (fx= (fxand rm hi) 0) hi0 (fxor hi0 w30))))
+                   (rh (not (fx= (fxand rm hi) 0)))
+                   (tp (and rh
+                            (or (eq op 'mov-rr) (eq op 'csel) (eq op 'add-i12) (eq op 'sub-i12)
+                                (and (or (eq op 'add-i) (eq op 'sub-i) (eq op 'adds-i) (eq op 'subs-i))
+                                     (fixnump (xav-i3 ins)) (fx= (fxand (xav-i3 ins) 7) 0)))))
+                   (nlo (if (or (not (fx= (fxand rm sa) 0)) (and rh (not tp))) (fxor sa0 w30) sa0))
+                   (nhi (if tp (fxor hi0 w30) hi0)))
               (fxor nlo (fxshl nhi 30))))))))))
 
 ;; True when `op` moves or converts an FP/SIMD register into a GPR.
@@ -2022,7 +2028,7 @@
                                                  (at st 13)
                                                  (xav-a64-step-consts ins (at st 13) wmask fn-entries strict-p fn-name
                                                    (has (at (at ctx 9) 7) fn-name) (at (at ctx 9) 9))))
-                                     (nconsts1 (if (not (has nconsts0 101)) nconsts0
+                                     (nconsts1 (if (not (or (has nconsts0 101) (has nconsts0 105))) nconsts0
                                                  (xav-a64-inval-disc-consts nconsts0 ins st wmask nsp)))
                                      (hwm (xav-a64-hp-wmask ins wmask))
                                      (nhp-pre (xav-a64-step-hp-pre ins (at st 8) (at st 13) (at st 6) (at st 7) hwm))
@@ -2047,7 +2053,7 @@
                                     ((fx= (fxand wmask 2147483647) 0) (values (at st 11) (at st 12) (at st 22)))
                                     (pure-alu (values (fxand (at st 11) keep) (fxand (at st 12) keep) (fxand (at st 22) keep)))
                                     (t (xav-a64-step-clo ins st wmask nconsts1)))
-                                  (let ((csa (if is-call (xav-a64-call-sa-pack ins st ctx) 0)))
+                                  (let ((csa (if is-call (xav-a64-call-sa-pack ins st ctx idx) 0)))
                                     (bind (neslots ntcf)
                                       (if (and nonst-gpr (fx= nsp (at st 0)))
                                         (values (at st 23) (at st 24))
@@ -2787,17 +2793,20 @@
                                 (if (and (not (null t2-pm)) (has t2-pm fn-name))
                                   (fxand 255 (fxxor (get t2-pm fn-name) 255))
                                   0)))
-                         (est0 (if env-p
-                                 (xav-a64-st-set-bit (xav-a64-st-set-bit (xav-a64-entry-st) 11 (xav-bit 9))
-                                   30 288230376151711744)
-                                 (xav-a64-entry-st)))
+                         (est0a (if env-p
+                                  (xav-a64-st-set-bit (xav-a64-st-set-bit (xav-a64-entry-st) 11 (xav-bit 9))
+                                    30 288230376151711744)
+                                  (xav-a64-entry-st)))
+                         (est0 (xav-a64-est-with-pubs est0a
+                                 (if (fx>= (vec-len (at ctx 9)) 15) (get-or (at (at ctx 9) 14) fn-name nil) nil)))
                          (in-map (put (map) 0 (xav-a64-st-set-bit est0 33 ecd)))
                          (mv-en (if (pairp cfg) (has (at (at ctx 4) 2) fn-name) (xav-a64-fn-reads-mv-p imap 0 n)))
                          (mv-wr (if (pairp cfg) (has (at (at ctx 4) 0) fn-name) t)))
                     (bind (ok msg)
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                         fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
-                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv))
+                        (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv
+                             (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))))
                       (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
                         (values ok1 msg1 n)))))))))))))
 
@@ -2960,3 +2969,23 @@
                   (cat "file=" lbl
                        " a64-o1(air_fns=" (str af1) ",mir_fns=" (str mf1) ",mir_insts=" (str mi1) ")"
                        " a64-o2(air_fns=" (str af2) ",mir_fns=" (str mf2) ",mir_insts=" (str mi2) ")"))))))))))
+
+;; True when `imap[i]` is the middle load `(ldr-x r1 r0 0)` of the compiler's 3-instruction catch-record pop
+;; `(ldr-x r0 28 208) (ldr-x r1 r0 0) (str-x r1 28 208)`.
+(def xav-a64-sa-tco-cpop-p ((imap vec) (i i64) (e i64)) -> bool
+  (and (fx> i 0) (fx< (fx+ i 1) e)
+       (let ((ins (at imap i)) (prev (at imap (fx- i 1))) (nxt (at imap (fx+ i 1))))
+         (and (eq (car ins) 'ldr-x) (equal (xav-i3 ins) 0) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+              (equal prev (list 'ldr-x (xav-i2 ins) 28 208))
+              (equal nxt (list 'str-x (xav-i1 ins) 28 208))))))
+
+;; Return the 30-bit GPR dest mask written by load `ins` over private TC pointer slots `[208, 216)` or `[224, 232)`.
+(def xav-a64-sa-tco-priv-mask ((ins list) (op sym) (lo i64) (hi i64)) -> i64
+  (let ((ov-p (lambda ((a i64) (b i64)) -> bool
+                (or (and (fx< a 216) (fx> b 208)) (and (fx< a 232) (fx> b 224))))))
+    (if (or (eq op 'ldp-off) (eq op 'ldp-post))
+      (let ((r1 (xav-i1 ins)) (r2 (xav-i2 ins)))
+        (fxor (if (and (funcall ov-p lo (fx+ lo 8)) (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0)
+          (if (and (funcall ov-p (fx+ lo 8) hi) (fixnump r2) (fx>= r2 0) (fx< r2 30)) (xav-bit r2) 0)))
+      (let ((r1 (xav-i1 ins)))
+        (if (and (funcall ov-p lo hi) (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0)))))
