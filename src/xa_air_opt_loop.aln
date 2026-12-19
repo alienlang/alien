@@ -2523,10 +2523,9 @@
              (f1 (if (eq f1b f1a) f1a (xa-air-opt-l-fn-core f1b)))
              (attrs1 (xa-air-fn-attrs f1))
              (no-vec (xa-air-opt-licm-tag-p attrs1 "no-loop-vec"))
-             (cp-ok (and (not (or sz-p no-vec
-                                  (xa-air-opt-licm-tag-p attrs1 "wasm-compact")
-                                  (xa-air-opt-licm-tag-p attrs1 "acr-preempt")))
-                         (xa-air-opt-cp-has-pvec-mem-p f1)))
+             (cp-ok (and (not no-vec) (xa-air-opt-cp-has-pvec-mem-p f1)
+                         (not (xa-air-opt-licm-tag-p attrs1 "wasm-compact"))
+                         (not (xa-air-opt-licm-tag-p attrs1 "acr-preempt"))))
              (f1u0 (if (and cp-ok (not (has (nth 1 p1) "ubx"))) (xa-air-opt-lv-unbox-f64-fn f1 8) f1))
              (ubx-d (not (eq f1u0 f1)))
              (f1u (if ubx-d (xa-air-opt-l-fn-core f1u0) f1))
