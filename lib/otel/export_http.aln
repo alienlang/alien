@@ -13,6 +13,8 @@
     otelhttpopts-headers otelhttpopts-timeout-ms otelhttpopts-max-retries
     otelhttpopts-retry-base-ms otelhttpopts-use-gzip otelhttpopts-pinned-pub
     otel-http-signal-path otel-http-parse-url otel-http-retryable-status-p
+    otel-http-rem-ms-ceil otel-http-clamp-retry-base-ms otel-http-next-backoff-ms
+    otel-http-parse-retry-after-ms
     otel-http-prepare-headers otel-http-prepare-body
     otel-http-opts-from-config otel-http-opts-from-config-pinned otel-http-export
     otel-http-sync-provider-start otel-http-batch-processor-start)
@@ -49,6 +51,12 @@
     (retry-base-ms i64)
     (use-gzip bool)
     (pinned-pub str))
+
+  ;; Classified outcome of one OTLP/HTTP POST attempt (carrying optional clamped Retry-After ms on retryable status).
+  (data HttpClass
+    (HcOk)
+    (HcFail (msg str))
+    (HcRetry (msg str) (ra-ms i64)))
 
   ;; Map an OTLP signal name ("traces", "metrics", "logs") to its canonical v1.3.2 HTTP path.
   (def otel-http-signal-path ((signal str)) -> (res/Result str str)
@@ -114,7 +122,7 @@
              (let ((h (sub auth 1 rb))
                    (after (fx+ rb 1)))
                (cond
-                 ((not (ipv6-chars-p h 0 (len h)))
+                 ((or (fx< (bytes-find-byte h 0 58) 0) (not (ipv6-chars-p h 0 (len h))))
                   (res/Err "invalid-ipv6-host"))
                  ((fx= after n) (res/Ok (cons h dflt-port)))
                  ((and (fx< (fx+ after 1) n) (fx= (byte auth after) 58))
@@ -159,12 +167,21 @@
         (cons rest "")
         (cons (sub rest 0 cut) (sub rest cut (len rest))))))
 
+  ;; True iff default-path is empty or a clean origin-form path starting with '/' (no CTL/SP/'#'/'?').
+  (def- valid-default-path-p ((dp str)) -> bool
+    (let ((n (len dp)))
+      (or (fx= n 0)
+          (and (fx= (byte dp 0) 47)
+               (url-clean-loop dp 0 n)
+               (fx< (bytes-find-byte dp 0 63) 0)))))
+
   ;; Parse a case-insensitive http:// or https:// OTLP endpoint URL and optional default signal path.
   (def otel-http-parse-url ((url str) (default-path str)) -> (res/Result OtelHttpTarget str)
     (let* ((u (wt/trim-ows url))
            (n (len u)))
       (cond
-        ((or (fx= n 0) (not (url-clean-loop u 0 n))) (res/Err "invalid-otlp-url"))
+        ((or (fx= n 0) (not (url-clean-loop u 0 n)) (not (valid-default-path-p default-path)))
+         (res/Err "invalid-otlp-url"))
         ((and (fx>= n 7) (equal (wt/ascii-lower (sub u 0 7)) "http://"))
          (let ((ap (split-auth-path (sub u 7 n))))
            (match (parse-authority (car ap) 80)
@@ -252,8 +269,36 @@
   (def- backoff-sleep ((ms i64)) -> bool !actors
     (if (fx<= ms 0) t (recv-match ((:after ms) t))))
 
+  ;; Compare 19-digit ASCII decimal string s against "9223372036854775807" (INT64_MAX), returning t iff s > INT64_MAX.
+  (def- dec19-gt-i64max ((s str) (lim str) (i i64)) -> bool
+    (if (fx>= i 19)
+      nil
+      (let ((a (byte s i)) (b (byte lim i)))
+        (cond
+          ((fx> a b) t)
+          ((fx< a b) nil)
+          (t (dec19-gt-i64max s lim (fx+ i 1)))))))
+
+  ;; Scan ASCII digits in s[i..n), failing closed on non-digits or 19-digit values > INT64_MAX.
+  (def- check-dec-u63-loop ((s str) (i i64) (n i64) (nz bool)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (if (and (fx= n 19) (dec19-gt-i64max s "9223372036854775807" 0))
+        (res/Err "otlp-http-malformed-response")
+        (res/Ok nz))
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          (res/Err "otlp-http-malformed-response")
+          (check-dec-u63-loop s (fx+ i 1) n (or nz (fx> b 48)))))))
+
+  ;; Validate a non-negative proto3 int64 decimal string [0, 9223372036854775807] -> (Ok nonzero-p).
+  (def- check-dec-u63-str ((s str)) -> (res/Result bool str)
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx> n 19))
+        (res/Err "otlp-http-malformed-response")
+        (check-dec-u63-loop s 0 n nil))))
+
   ;; Strictly validate one JSON partialSuccess rejection counter: null/absent -> Ok nil, 0/"0" -> Ok nil,
-  ;; positive int/digit-string -> Ok t, empty string/non-numeric/negative/other type -> Err malformed.
+  ;; positive int64/digit-string <= INT64_MAX -> Ok t, negative/float/overflow/bad string/other -> Err malformed.
   (def- (json-check-count a) ((v a)) -> (res/Result bool str)
     (cond
       ((or (null v) (j/json-null-p v)) (res/Ok nil))
@@ -262,82 +307,125 @@
          ((fx< v 0) (res/Err "otlp-http-malformed-response"))
          ((fx= v 0) (res/Ok nil))
          (t (res/Ok t))))
-      ((stringp v)
-       (let ((n (wt/parse-nonneg-i64-strict v)))
-         (cond
-           ((null n) (res/Err "otlp-http-malformed-response"))
-           ((fx= n 0) (res/Ok nil))
-           (t (res/Ok t)))))
+      ((and (numberp v) (not (f64p v))) (check-dec-u63-str (str v)))
+      ((stringp v) (check-dec-u63-str v))
       (t (res/Err "otlp-http-malformed-response"))))
 
   ;; Inspect one optional rejection field in partialSuccess map ps, failing closed on malformed or non-zero values.
-  (def- (check-json-ps-field a) ((ps (map str a)) (k str)) -> (pair sym str)
+  (def- (check-json-ps-field a) ((ps (map str a)) (k str)) -> HttpClass
     (if (not (has ps k))
-      (cons 'ok "")
+      (HcOk)
       (match (json-check-count (get ps k))
-        ((res/Err e) (cons 'fail e))
-        ((res/Ok nz) (if nz (cons 'fail "otlp-http-partial-rejected") (cons 'ok ""))))))
+        ((res/Err e) (HcFail e))
+        ((res/Ok nz) (if nz (HcFail "otlp-http-partial-rejected") (HcOk))))))
 
-  ;; Validate an OTLP/HTTP JSON 2xx response body: only exact empty "" is skipped; whitespace-only fails closed.
-  (def- check-json-2xx-body ((bd str)) -> (pair sym str)
+  ;; Validate optional errorMessage/error_message field in partialSuccess (must be null or string when present).
+  (def- (check-json-ps-errmsg a) ((ps (map str a)) (k str)) -> HttpClass
+    (if (not (has ps k))
+      (HcOk)
+      (let ((v (get ps k)))
+        (if (or (null v) (j/json-null-p v) (stringp v))
+          (HcOk)
+          (HcFail "otlp-http-malformed-response")))))
+
+  ;; Validate all camelCase and snake_case rejection/error fields inside a JSON partialSuccess object.
+  (def- (check-json-ps-keys a) ((ps (map str a)) (ks (list str))) -> HttpClass
+    (if (null ks)
+      (let ((e1 (check-json-ps-errmsg ps "errorMessage")))
+        (match e1 ((HcOk) (check-json-ps-errmsg ps "error_message")) (_ e1)))
+      (let ((r (check-json-ps-field ps (car ks))))
+        (match r ((HcOk) (check-json-ps-keys ps (cdr ks))) (_ r)))))
+
+  ;; Validate one optional partialSuccess/partial_success entry on the top-level JSON response object.
+  (def- (check-json-ps-obj a) ((obj (map str a)) (k str)) -> HttpClass
+    (if (not (has obj k))
+      (HcOk)
+      (let ((ps (get obj k)))
+        (cond
+          ((or (null ps) (j/json-null-p ps)) (HcOk))
+          ((not (mapp ps)) (HcFail "otlp-http-malformed-response"))
+          (t (check-json-ps-keys ps
+               (list "rejectedSpans" "rejected_spans"
+                     "rejectedDataPoints" "rejected_data_points"
+                     "rejectedLogRecords" "rejected_log_records")))))))
+
+  ;; Validate an OTLP/HTTP JSON 2xx response body: only exact empty "" is skipped; checks camelCase & snake_case.
+  (def- check-json-2xx-body ((bd str)) -> HttpClass
     (if (fx= (len bd) 0)
-      (cons 'ok "")
+      (HcOk)
       (let ((dec (j/decode bd)))
         (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
-          (cons 'fail "otlp-http-malformed-response")
-          (let ((obj (cdr dec)))
-            (if (not (has obj "partialSuccess"))
-              (cons 'ok "")
-              (let ((ps (get obj "partialSuccess")))
-                (cond
-                  ((or (null ps) (j/json-null-p ps)) (cons 'ok ""))
-                  ((not (mapp ps)) (cons 'fail "otlp-http-malformed-response"))
-                  (t
-                   (let ((r1 (check-json-ps-field ps "rejectedSpans")))
-                     (if (not (eq (car r1) 'ok))
-                       r1
-                       (let ((r2 (check-json-ps-field ps "rejectedDataPoints")))
-                         (if (not (eq (car r2) 'ok))
-                           r2
-                           (check-json-ps-field ps "rejectedLogRecords"))))))))))))))
+          (HcFail "otlp-http-malformed-response")
+          (let* ((obj (cdr dec))
+                 (r1 (check-json-ps-obj obj "partialSuccess")))
+            (match r1 ((HcOk) (check-json-ps-obj obj "partial_success")) (_ r1)))))))
+
+  ;; True iff s[i..n) is non-empty and consists solely of ASCII decimal digits.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      (fx> n 0)
+      (let ((b (byte s i)))
+        (and (fx>= b 48) (fx<= b 57) (all-digits-p s (fx+ i 1) n)))))
+
+  ;; Parse an optional integer Retry-After seconds string safely clamped into [0, 60000] ms (zero overflow).
+  (def otel-http-parse-retry-after-ms ((raw str)) -> i64
+    (let ((s (wt/trim-ows raw)))
+      (if (not (all-digits-p s 0 (len s)))
+        0
+        (let ((sec (wt/parse-nonneg-i64-strict s)))
+          (cond
+            ((null sec) 60000)
+            ((fx>= sec 60) 60000)
+            (t (fx* sec 1000)))))))
+
+  ;; Extract and parse an optional integer Retry-After header from HttpClientResp clamped into [0, 60000] ms.
+  (def- parse-retry-after-ms ((resp http/HttpClientResp)) -> i64
+    (let ((hs (get resp ':headers)))
+      (if (not (has hs "retry-after"))
+        0
+        (let* ((raw0 (get hs "retry-after"))
+               (raw (cond ((stringp raw0) raw0) ((and (pairp raw0) (stringp (car raw0))) (car raw0)) (t ""))))
+          (otel-http-parse-retry-after-ms raw)))))
 
   ;; Classify a received HttpClientResp: 2xx validates Protobuf/JSON PartialSuccess; 429/502/503/504 retries; 4xx fails.
-  (def- classify-http-resp ((resp (? http/HttpClientResp)) (is-pb bool)) -> (pair sym str)
+  (def- classify-http-resp ((resp (? http/HttpClientResp)) (is-pb bool)) -> HttpClass
     (if (null resp)
-      (cons 'retry "otlp-http-connect-failed")
+      (HcRetry "otlp-http-connect-failed" 0)
       (let ((st (get resp ':status))
             (bd (get resp ':body)))
         (cond
           ((and (fx>= st 200) (fx< st 300))
            (if is-pb
              (if (fx= (len bd) 0)
-               (cons 'ok "")
+               (HcOk)
                (match (pw/otel-pb-decode-partial-success bd)
-                 ((res/Err _) (cons 'fail "otlp-http-malformed-response"))
+                 ((res/Err _) (HcFail "otlp-http-malformed-response"))
                  ((res/Ok ps)
                   (if (pw/otel-u64-nonzero-p (pw/otelpartialsuccess-rejected ps))
-                    (cons 'fail "otlp-http-partial-rejected")
-                    (cons 'ok "")))))
+                    (HcFail "otlp-http-partial-rejected")
+                    (HcOk)))))
              (check-json-2xx-body bd)))
-          ((otel-http-retryable-status-p st) (cons 'retry (cat "otlp-http-retryable-" (str st))))
-          (t (cons 'fail (cat "otlp-http-status-" (str st))))))))
+          ((otel-http-retryable-status-p st)
+           (HcRetry (cat "otlp-http-retryable-" (str st))
+             (if (or (fx= st 429) (fx= st 503)) (parse-retry-after-ms resp) 0)))
+          (t (HcFail (cat "otlp-http-status-" (str st))))))))
 
-  ;; Execute one HTTP or pinned-HTTPS POST attempt inside xa-try and return a classified ('ok/'retry/'fail . msg) pair.
+  ;; Execute one HTTP or pinned-HTTPS POST attempt inside xa-try and return a classified HttpClass outcome.
   (def- http-post-once ((tgt OtelHttpTarget) (hdrs (map str str)) (body str) (tmo-ms i64)
-                        (pinned-pub str) (is-pb bool)) -> (pair sym str) (!io !fs-ro !try)
+                        (pinned-pub str) (is-pb bool)) -> HttpClass (!io !fs-ro !try)
     (if (otelhttptarget-tls-p tgt)
       (let ((tr (xa-try (lambda ()
                           (classify-http-resp
                             (http/acr-https-fetch-pinned (otelhttptarget-host tgt) (otelhttptarget-port tgt)
                               "POST" (otelhttptarget-path tgt) hdrs body pinned-pub tmo-ms)
                             is-pb)))))
-        (if (eq (at tr 0) 'ok) (at tr 1) (cons 'retry "otlp-https-transport-error")))
+        (if (eq (at tr 0) 'ok) (at tr 1) (HcRetry "otlp-https-transport-error" 0)))
       (let ((tr (xa-try (lambda ()
                           (classify-http-resp
                             (http/acr-http-request (otelhttptarget-host tgt) (otelhttptarget-port tgt)
                               "POST" (otelhttptarget-path tgt) hdrs body tmo-ms)
                             is-pb)))))
-        (if (eq (at tr 0) 'ok) (at tr 1) (cons 'retry "otlp-http-transport-error")))))
+        (if (eq (at tr 0) 'ok) (at tr 1) (HcRetry "otlp-http-transport-error" 0)))))
 
   ;; Compute overflow-safe monotonic deadline-ns for an HTTP export bounded by <= 600,000 ms.
   (def- http-deadline-ns ((tmo-ms i64)) -> i64 !io
@@ -347,29 +435,56 @@
            (max-i61 1152921504606846975))
       (if (fx> delta (fx- max-i61 now)) max-i61 (fx+ now delta))))
 
-  ;; Remaining whole milliseconds until deadline-ns (0 when expired).
-  (def- rem-deadline-ms ((deadline-ns i64)) -> i64 !io
-    (let ((diff (fx- deadline-ns (sys-time-ns))))
-      (if (fx<= diff 0) 0 (let ((ms (fx/ diff 1000000))) (if (fx> ms 0) ms 1)))))
+  ;; Convert remaining nanoseconds into ceiling-rounded whole milliseconds clamped to [0, 600000].
+  (def otel-http-rem-ms-ceil ((diff-ns i64)) -> i64
+    (if (fx<= diff-ns 0)
+      0
+      (let ((ms (fx/ (fx+ diff-ns 999999) 1000000)))
+        (if (fx> ms 600000) 600000 ms))))
 
-  ;; Bounded exponential-backoff retry loop governed by ONE end-to-end deadline-ns across all attempts.
+  ;; Clamp retry-base-ms into [1, 60000] (non-positive defaults to 50 ms) to prevent overflow.
+  (def otel-http-clamp-retry-base-ms ((b0 i64)) -> i64
+    (cond
+      ((fx<= b0 0) 50)
+      ((fx> b0 60000) 60000)
+      (t b0)))
+
+  ;; Compute the next exponential backoff delay in ms, clamped overflow-safely into [0, 60000].
+  (def otel-http-next-backoff-ms ((delay-ms i64)) -> i64
+    (cond
+      ((fx<= delay-ms 0) 0)
+      ((fx>= delay-ms 30000) 60000)
+      (t (fx* delay-ms 2))))
+
+  ;; Remaining whole milliseconds until deadline-ns (ceiling-rounded so socket timeouts reach deadline; 0 when expired).
+  (def- rem-deadline-ms ((deadline-ns i64)) -> i64 !io
+    (otel-http-rem-ms-ceil (fx- deadline-ns (sys-time-ns))))
+
+  ;; Bounded exponential-backoff retry loop governed by ONE end-to-end deadline-ns with overflow-safe clamping.
+  ;; Fails fast when a server Retry-After equals or exceeds the remaining budget instead of sleeping out the deadline.
   (def- export-retry-loop ((tgt OtelHttpTarget) (hdrs (map str str)) (body str) (deadline-ns i64)
                            (pinned str) (is-pb bool) (rem i64) (delay-ms i64)) -> (res/Result bool str) (!io !fs-ro !actors !try)
     (let ((rem-ms (rem-deadline-ms deadline-ns)))
       (if (fx<= rem-ms 0)
         (res/Err "otlp-http-timeout")
-        (let ((cl (http-post-once tgt hdrs body rem-ms pinned is-pb)))
-          (cond
-            ((fx>= (sys-time-ns) deadline-ns) (res/Err "otlp-http-timeout"))
-            ((eq (car cl) 'ok) (res/Ok t))
-            ((and (eq (car cl) 'retry) (fx> rem 0))
-             (let ((rem2 (rem-deadline-ms deadline-ns)))
-               (if (fx<= rem2 0)
-                 (res/Err "otlp-http-timeout")
-                 (let ((slp (if (fx< delay-ms rem2) delay-ms rem2)))
-                   (backoff-sleep slp)
-                   (export-retry-loop tgt hdrs body deadline-ns pinned is-pb (fx- rem 1) (fx* delay-ms 2))))))
-            (t (res/Err (cdr cl))))))))
+        (match (http-post-once tgt hdrs body rem-ms pinned is-pb)
+          ((HcOk) (res/Ok t))
+          ((HcFail msg) (res/Err msg))
+          ((HcRetry msg ra-ms)
+            (cond
+              ((fx>= (sys-time-ns) deadline-ns) (res/Err "otlp-http-timeout"))
+              ((fx<= rem 0) (res/Err msg))
+              (t
+               (let ((rem2 (rem-deadline-ms deadline-ns)))
+                 (cond
+                   ((fx<= rem2 0) (res/Err "otlp-http-timeout"))
+                   ((fx>= ra-ms rem2) (res/Err msg))
+                   (t
+                    (let* ((want (if (fx> ra-ms delay-ms) ra-ms delay-ms))
+                           (slp (if (fx< want rem2) want rem2))
+                           (nd (otel-http-next-backoff-ms delay-ms)))
+                      (backoff-sleep slp)
+                      (export-retry-loop tgt hdrs body deadline-ns pinned is-pb (fx- rem 1) nd))))))))))))
 
   ;; Export one encoded OTLP payload via HTTP/1.1 (or pinned TLS 1.3) with anti-smuggling checks and end-to-end deadline.
   (def otel-http-export ((opts OtelHttpOpts) (payload str)) -> (res/Result bool str) (!io !fs-ro !actors !try)
@@ -388,7 +503,7 @@
                       (dl (http-deadline-ns (otelhttpopts-timeout-ms opts)))
                       (r0 (otelhttpopts-max-retries opts))
                       (rem (cond ((fx< r0 0) 0) ((fx> r0 5) 5) (t r0)))
-                      (d0 (let ((b0 (otelhttpopts-retry-base-ms opts))) (if (fx> b0 0) b0 50))))
+                      (d0 (otel-http-clamp-retry-base-ms (otelhttpopts-retry-base-ms opts))))
                  (export-retry-loop tgt hdrs body dl (otelhttpopts-pinned-pub opts)
                    (equal ct (OTEL-CT-PROTOBUF)) rem d0))))))))))
 
