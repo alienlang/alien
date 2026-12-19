@@ -2652,14 +2652,15 @@
        (xa-be-x64-chk-reg-p (nth 1 ins))
        (xa-be-x64-chk-reg-p (nth 2 ins))
        (case op
-         ((249 250 251 252 264 268 269 273 277 362) (xa-be-x64-chk-reg-p (nth 3 ins)))
+         ((249 250 251 252 264 268 269 273 277 387) (xa-be-x64-chk-reg-p (nth 3 ins)))
          ((253 254 255 265 274 275) (and (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255)))
-         (257 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (or (fx= (nth 4 ins) 0) (fx= (nth 4 ins) 1))))
-         (258 (and (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (or (fx= (nth 3 ins) 0) (fx= (nth 3 ins) 1))))
+         (257 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (or (= (nth 4 ins) 0) (= (nth 4 ins) 1))))
+         (258 (and (numberp (nth 3 ins)) (or (= (nth 3 ins) 0) (= (nth 3 ins) 1))))
          (270 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (>= (nth 4 ins) 0) (<= (nth 4 ins) 31)))
          (276 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (numberp (nth 4 ins)) (not (f64p (nth 4 ins))) (>= (nth 4 ins) 0) (<= (nth 4 ins) 255)))
          (278 (and (xa-be-x64-chk-reg-p (nth 3 ins)) (xa-be-x64-chk-reg-p (nth 4 ins))))
-         (else t))))
+         ((256 259 260 271 272) t)
+         (else nil))))
 
 ;;; ============================================================================
 ;;; 8h. General-purpose 4-Lane Parallel Stripe AVX2 Analyzer (Mode 5P & Mode 5H)

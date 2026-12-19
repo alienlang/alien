@@ -2290,7 +2290,7 @@
 ;;; ============================================================================
 
 ;; Validate that an IR register operand is an integer hardware register index in 0..15.
-(def xa-be-x64-chk-reg-p (r) (and (numberp r) (fx>= r 0) (fx<= r 15)))
+(def xa-be-x64-chk-reg-p (r) (and (numberp r) (>= r 0) (<= r 15)))
 
 ;; Validate that a condition code string is a legal x86-64 jcc/setcc/cmovcc mnemonic.
 (def- xa-be-x64-chk-cc-p (cc)
@@ -2307,7 +2307,7 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 391) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        ((or (< op 0) (> op 391) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (cons (cat "opcode out of range 0..391 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
@@ -2339,8 +2339,8 @@
            (cons (cat "invalid reg-imm32 operand at #" (str idx)) errs)))
         ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 137) (fx= op 183) (fx= op 285) (fx= op 286))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins))
-                  (fx>= (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 1 0))
-                  (fx<= (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 31 63)))
+                  (>= (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 1 0))
+                  (<= (nth 2 ins) (if (or (fx= op 137) (fx= op 285) (fx= op 286)) 31 63)))
            errs
            (cons (cat "invalid shift/rot imm operand at #" (str idx)) errs)))
         ((or (fx= op 15) (fx= op 16) (fx= op 180))
@@ -2407,20 +2407,22 @@
                   (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (xa-be-x64-i32-fits (nth 3 ins)))
            errs (cons (cat "invalid cmp-rm operand at #" (str idx)) errs)))
     ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 171 288 291 294 306 309 326 339 342 344 373 391)
-     (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins))) errs
+     (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
+              (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins))) errs
        (cons (cat "invalid mem load operand at #" (str idx)) errs)))
     (390 (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins))
                   (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins))) errs
        (cons (cat "invalid cmp-mi32 operand at #" (str idx)) errs)))
     ((3 39 72 73 74 96 98 115 136 144 107 122 128 151 292 307 327 340)
-     (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins))) errs
+     (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins))
+              (xa-be-x64-chk-reg-p (nth 3 ins))) errs
        (cons (cat "invalid mem store operand at #" (str idx)) errs)))
     (140 (if (and (xa-be-x64-chk-cc-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))) errs (cons (cat "invalid setcc operand at #" (str idx)) errs)))
     (141 (if (xa-be-x64-chk-reg-p (nth 1 ins)) errs (cons (cat "invalid movzx-rb operand at #" (str idx)) errs)))
     (142 (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins))
                   (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins))) errs (cons (cat "invalid mov-mi64 operand at #" (str idx)) errs)))
     (145 (let ((wty (nth 1 ins)))
-           (if (and (numberp wty) (or (fx= wty 8) (fx= wty 16) (fx= wty 32))
+           (if (and (numberp wty) (or (= wty 8) (= wty 16) (= wty 32))
                     (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
              errs (cons (cat "invalid movsx-rr operand at #" (str idx)) errs))))
     ((148 287) (let ((sc (nth 4 ins)) (dp (nth 5 ins)))
@@ -2428,7 +2430,7 @@
              ((not (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins))))
               (cons (cat "invalid lea-sib reg at #" (str idx)) errs))
              ((fx= (nth 3 ins) 4) (cons (cat "illegal rsp lea-sib index at #" (str idx)) errs))
-             ((not (and (numberp sc) (fx>= sc 0) (fx<= sc 3) (numberp dp) (xa-be-x64-i32-fits dp)))
+             ((not (and (numberp sc) (>= sc 0) (<= sc 3) (numberp dp) (xa-be-x64-i32-fits dp)))
               (cons (cat "invalid lea-sib scale/disp at #" (str idx)) errs))
              (t errs))))
     (150 (if (and (numberp (nth 1 ins)) (xa-be-x64-i32-fits (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins)))
@@ -2490,16 +2492,16 @@
     nil
     (case (car ins)
       ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171 291 294 306 309 326 339 342 344 373 388 391)
-       (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0)))
+       (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (< (nth 3 ins) 0)))
       ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 151 292 307 327 340 390)
-       (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)))
-      (148 (and (equal (nth 2 ins) 5) (numberp (nth 5 ins)) (fx< (nth 5 ins) 0)))
+       (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (< (nth 2 ins) 0)))
+      (148 (and (equal (nth 2 ins) 5) (numberp (nth 5 ins)) (< (nth 5 ins) 0)))
       ((40 42 44 187 196 197 210 120 246 247)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
-         (and (equal (nth 2 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
+         (and (equal (nth 2 ins) 5) (pairp t4) (numberp (car t4)) (< (car t4) 0))))
       ((41 43 45 188 190 211 248 389)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
-         (and (equal (nth 1 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
+         (and (equal (nth 1 ins) 5) (pairp t4) (numberp (car t4)) (< (car t4) 0))))
       (else nil))))
 
 ;; Scan an emitted IR list for any negative `[rbp - k]` access to trigger 2-pass frameless fallback.
@@ -2517,7 +2519,7 @@
        (or (and (<= min-frame 4096) (equal (nth 1 xs) (list 22 4 11))
                 (equal (nth 2 xs) (list 5 "be" "rt_sb_stack_err")))
            (and (equal (nth 1 xs) (list 28 11 11))
-                (pairp (nth 2 xs)) (fx= (car (nth 2 xs)) 5) (equal (nth 1 (nth 2 xs)) "e")
+                (pairp (nth 2 xs)) (equal (car (nth 2 xs)) 5) (equal (nth 1 (nth 2 xs)) "e")
                 (pairp (cdr (cdr (cdr xs))))
                 (let ((lok (nth 2 (nth 2 xs)))
                       (r3 (cdr (cdr (cdr xs)))))
@@ -2525,7 +2527,7 @@
                            (equal (nth 1 r3) (list 0 lok)))
                       (and (pairp (cdr r3)) (pairp (cdr (cdr r3)))
                            (pairp (cdr (cdr (cdr r3)))) (pairp (cdr (cdr (cdr (cdr r3)))))
-                           (pairp (car r3)) (fx= (car (car r3)) 11) (equal (nth 1 (car r3)) 11)
+                           (pairp (car r3)) (equal (car (car r3)) 11) (equal (nth 1 (car r3)) 11)
                            (let ((imm (nth 2 (car r3))))
                              (and (numberp imm) (not (f64p imm)) (> imm 4096) (>= imm min-frame)))
                            (equal (nth 1 r3) (list 5 "b" "rt_sb_stack_err"))
@@ -2539,7 +2541,7 @@
   (if (null xs)
     (list has-guard has-push-rbp has-mov-rbp push-i-val defined-lbls ref-lbls errs uses-neg-rbp)
     (let* ((ins (car xs))
-           (op (if (pairp ins) (car ins) -1))
+           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 391)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
            (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
            (hpr (or has-push-rbp (equal ins (list 18 5))))
@@ -2586,7 +2588,7 @@
            (e2 (if counted-p
                  (cond
                    ((not (and has-push has-mov)) (cons "counted frame missing push rbp; mov rbp, rsp" e1b))
-                   ((or (null push-i-val) (fx< push-i-val n-gc-slots))
+                   ((or (not (numberp push-i-val)) (< push-i-val n-gc-slots))
                     (cons "counted frame push-i header smaller than n-gc-slots" e1b))
                    (t e1b))
                  e1b))

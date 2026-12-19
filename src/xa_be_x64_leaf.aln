@@ -275,9 +275,9 @@
 ;; rax/rcx/rdx/r8..r11 (rdi and rsi are callee-saved on Win64 and strictly forbidden there).
 (def- xa-be-x64-leaf-reg-ok-p-win (r win64-p)
   (and (numberp r)
-       (or (and (fx>= r 0) (fx<= r 2))
-           (and (not win64-p) (or (fx= r 6) (fx= r 7)))
-           (and (fx>= r 8) (fx<= r 11)))))
+       (or (and (>= r 0) (<= r 2))
+           (and (not win64-p) (or (= r 6) (= r 7)))
+           (and (>= r 8) (<= r 11)))))
 
 ;; Report whether r is a SysV caller-saved scratch GPR.
 (def xa-be-x64-leaf-reg-ok-p (r)
@@ -285,7 +285,7 @@
 
 ;; Report whether x is a caller-saved XMM register: xmm0..xmm15 on SysV, xmm0..xmm5 only on Win64 (xmm6..15 nonvol).
 (def xa-be-x64-leaf-xmm-ok-p (x win64-p)
-  (and (numberp x) (fx>= x 0) (fx<= x (if win64-p 5 15))))
+  (and (numberp x) (>= x 0) (<= x (if win64-p 5 15))))
 
 ;; Check one clone instruction: register-only integer or scalar SSE2 ops over ABI-volatile GPRs/XMMs, the RIP-relative
 ;; load of rt_val_t, align16 padding, ret, and branches to clone labels (keys of lm). Any store, memory load, push/pop,
@@ -293,7 +293,7 @@
 (def- xa-be-x64-leaf-mins-ok-p-opts (ins lm win64-p)
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
-      ((not (numberp op)) nil)
+      ((not (xa-be-x64-leaf-i32-p op)) nil)
       ((or (fx= op 0) (fx= op 21) (fx= op 51) (fx= op 191) (fx= op 267)) t)
       ((or (fx= op 5) (fx= op 6)) (and (stringp (nth 1 ins)) (has lm (nth 2 ins))))
       ((or (fx= op 7) (fx= op 8)) (has lm (nth 1 ins)))
@@ -329,11 +329,12 @@
 ;; undefined (OF after a multi-bit shift, SF/ZF/PF after imul, all but ZF after bsf/bsr) or unaffected (shift by a
 ;; masked count of 0, any shift by cl, rotates' SF/ZF/PF) is not defined and may still hold its earlier value.
 (def xa-be-x64-leaf-flags-def (ins)
-  (let ((op (car ins)))
+  (let ((op (if (pairp ins) (car ins) nil)))
     (cond
+      ((not (xa-be-x64-leaf-i32-p op)) nil)
       ((xa-be-x64-leaf-in-p op '(10 11 12 13 22 23 24 25 26 27 28 31 32 33 61 69 91 163 266 279 280 281 282)) (xa-be-x64-leaf-all-flags))
       ((fx= op 263) '("cf" "of" "sf" "af" "pf"))
-      ((and (xa-be-x64-leaf-in-p op '(34 35 36 285 286)) (numberp (nth 2 ins)))
+      ((and (xa-be-x64-leaf-in-p op '(34 35 36 285 286)) (xa-be-x64-leaf-i32-p (nth 2 ins)))
        (let ((c (fxand (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 31 63))))
          (cond
            ((fx= c 0) nil)
@@ -341,7 +342,7 @@
            (t '("cf" "pf" "zf" "sf")))))
       ((xa-be-x64-leaf-in-p op '(37 77 283 284)) '("cf" "of"))
       ((xa-be-x64-leaf-in-p op '(78 139)) '("zf"))
-      ((and (or (equal op 137) (equal op 183)) (numberp (nth 2 ins)))
+      ((and (or (equal op 137) (equal op 183)) (xa-be-x64-leaf-i32-p (nth 2 ins)))
        (let ((c (fxand (nth 2 ins) (if (equal op 137) 31 63))))
          (cond
            ((fx= c 0) nil)
