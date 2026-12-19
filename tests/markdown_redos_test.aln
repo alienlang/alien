@@ -44,6 +44,28 @@
     ((car xs) (all-true (cdr xs)))
     (t nil)))
 
+;; Builds n distinct short fenced code blocks with distinct bodies and no HTML specials (tests bounded body+line1 HTML scan).
+(def- mk-clean-fences ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-clean-fences (fx+ i 1) n
+      (strbuf-push-str! sb (cat "```\nline" (str i) "\nbody line " (str i) " of code without html specials\n```\n\n")))))
+
+;; Builds n distinct tilde fenced code blocks with non-empty lang tags and distinct bodies (tests bounded lang-tag HTML scan).
+(def- mk-lang-fences ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-lang-fences (fx+ i 1) n
+      (strbuf-push-str! sb (cat "~~~lang" (str i) "\nx" (str i) "\nbody " (str i) "\n~~~\n\n")))))
+
+;; Builds n distinct >=100B leading-code paragraphs with no " [" and periodic heading hits (tests bounded clause scan).
+(def- mk-lead-code-paras ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if (fx= (fxand i 7) 0)
+                           (strbuf-push-str! sb "## sec: repeated heading suffix resets bc\n\n## sec: repeated heading suffix resets bc\n\n")
+                           sb))
+           ((s2 !strbuf) (strbuf-push-str! s1
+                           (cat "Lead `c" (str i) "` a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a.\n\n"))))
+      (mk-lead-code-paras (fx+ i 1) n s2))))
+
 ;; Runs all adversarial linear-time checks and returns "MD_REDOS_OK" when every case passes within budget.
 (def main () -> str !io
   (let* ((s-stars (cat "x " (rep "*" 10000)))
@@ -69,6 +91,10 @@
          (s-h2-table (cat "|" (rep "a|" 10000) "\n|" (rep "-|" 10000) "\n" (rep "x\n" 20000)))
          (s-h3-delim (rep "*_" 2396744))
          (s-m4-bq (cat (rep "> " 63) "a\n" (rep "x\n" 1000000)))
+         (s-clean-fences (mk-clean-fences 0 8000 (strbuf-new 600000)))
+         (s-lang-fences (mk-lang-fences 0 8000 (strbuf-new 320000)))
+         (s-lead-paras (mk-lead-code-paras 0 8000 (strbuf-new 1050000)))
+         (opts-16m (md/make-mdopts 16777216 64 16777216 nil nil))
          (results
            (list
              (timed "10000 * literal run" (lambda () -> bool (r/ok-p (md/md-to-html s-stars))) t 20000)
@@ -92,5 +118,8 @@
              (timed-reps "HIGH-1 116KB reused ctrl ref URL" (lambda () -> bool (r/ok-p (md/md-to-html s-h1-116k))) t 3 100000)
              (timed-reps "HIGH-2 80KB 10k-col x 20k-row table bomb" (lambda () -> bool (r/err-p (md/md-to-html s-h2-table))) t 3 50000)
              (timed-reps "HIGH-3 4.79MB *_ x 2396744 delim cap" (lambda () -> bool (r/err-p (md/md-to-html s-h3-delim))) t 2 300000)
-             (timed-reps "MEDIUM 2MB 63-deep bq x 1M lazy lines" (lambda () -> bool (r/ok-p (md/md-to-html s-m4-bq))) t 2 1500000))))
+             (timed-reps "MEDIUM 2MB 63-deep bq x 1M lazy lines" (lambda () -> bool (r/ok-p (md/md-to-html s-m4-bq))) t 2 1500000)
+             (timed-reps "8000 clean fenced blocks (bounded HTML scan)" (lambda () -> bool (r/ok-p (md/md-to-html-opts s-clean-fences opts-16m))) t 3 10000)
+             (timed-reps "8000 tilde lang-tag fences (bounded lang HTML scan)" (lambda () -> bool (r/ok-p (md/md-to-html-opts s-lang-fences opts-16m))) t 3 10000)
+             (timed-reps "8000 lead-code paras without brackets (bounded clause scan)" (lambda () -> bool (r/ok-p (md/md-to-html-opts s-lead-paras opts-16m))) t 3 20000))))
     (if (all-true results) "MD_REDOS_OK" "MD_REDOS_FAIL")))

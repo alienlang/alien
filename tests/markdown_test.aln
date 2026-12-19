@@ -957,6 +957,74 @@
         (cat "<p><a href=\"/url\" title=\"" t50 "\n" t50 "\n" t50 "\">a</a></p>\n")
         "152-byte 3-line indented multiline title accepted"))))
 
+;; Verifies cached bullet lists bail on blank/ws lines without dropping control lines, and fenced code escapes byte 0 of line 2.
+(def- t-list-backref-ws-blank () -> bool
+  (let* ((p-sp "- alpha\n- beta\n\n \n- gamma\n")
+         (p-tb "- alpha\n- beta\n\n\t\n- gamma\n")
+         (p-nl "- alpha\n- beta\n\n\n- gamma\n")
+         (p-ctrl (cat "- alpha\n- beta\n\n" (bytes-byte 1) "\n"))
+         (pfx "- alpha\n- beta\n\nParagraph\n\n")
+         (pfx-html "<ul>\n<li>alpha</li>\n<li>beta</li>\n</ul>\n<p>Paragraph</p>\n")
+         (h-sp-alone (ok-html (md/md-to-html p-sp) "sp alone"))
+         (h-sp-full (ok-html (md/md-to-html (cat pfx p-sp)) "sp backref"))
+         (h-tb-alone (ok-html (md/md-to-html p-tb) "tab alone"))
+         (h-tb-full (ok-html (md/md-to-html (cat pfx p-tb)) "tab backref"))
+         (h-nl-alone (ok-html (md/md-to-html p-nl) "nl alone"))
+         (h-nl-full (ok-html (md/md-to-html (cat pfx p-nl)) "nl backref"))
+         (h-ctrl-alone (ok-html (md/md-to-html p-ctrl) "ctrl alone"))
+         (h-ctrl-full (ok-html (md/md-to-html (cat pfx p-ctrl)) "ctrl backref"))
+         (fence-src "```rust\nfn f(a: &[u8]) -> Result<Vec<usize>, &str> {\n    let ok = a < b && c > d && e < f;\n}\n```\n\n```rust\nfn g(a: &[u8]) -> Result<Vec<usize>, &str> {\n    let ok = a < b && c > d && e < f;\n}\n```\n")
+         (fence-xss "```\nline1\n<script>alert(1)</script>\n```\n\n```\nline2\n<script>alert(1)</script>\n```\n")
+         (clause-esc "Lead `code0` has enough leading text before an escaped \\[link](https://example.com) and then a real [site](https://example.org) end.\n\n"))
+    (and
+      (check (equal h-sp-full (cat pfx-html h-sp-alone)) "list backref space-blank loose parity")
+      (check (equal h-tb-full (cat pfx-html h-tb-alone)) "list backref tab-blank loose parity")
+      (check (equal h-nl-full (cat pfx-html h-nl-alone)) "list backref empty-line loose parity")
+      (check (equal h-ctrl-full (cat pfx-html h-ctrl-alone)) "list backref control-char line preserved")
+      (check (equal (ok-html (md/md-to-html fence-src) "fence html esc")
+                    (cat "<pre><code class=\"language-rust\">fn f(a: &amp;[u8]) -&gt; Result&lt;Vec&lt;usize&gt;, &amp;str&gt; {\n"
+                         "    let ok = a &lt; b &amp;&amp; c &gt; d &amp;&amp; e &lt; f;\n}\n</code></pre>\n"
+                         "<pre><code class=\"language-rust\">fn g(a: &amp;[u8]) -&gt; Result&lt;Vec&lt;usize&gt;, &amp;str&gt; {\n"
+                         "    let ok = a &lt; b &amp;&amp; c &gt; d &amp;&amp; e &lt; f;\n}\n</code></pre>\n"))
+             "fenced code bounded HTML escaping parity")
+      (check (equal (ok-html (md/md-to-html fence-xss) "fence xss line2")
+                    (cat "<pre><code>line1\n&lt;script&gt;alert(1)&lt;/script&gt;\n</code></pre>\n"
+                         "<pre><code>line2\n&lt;script&gt;alert(1)&lt;/script&gt;\n</code></pre>\n"))
+             "fenced code line-2 byte-0 HTML special escaped")
+      (check (equal (ok-html (md/md-to-html clause-esc) "clause escaped bracket")
+                    "<p>Lead <code>code0</code> has enough leading text before an escaped [link](https://example.com) and then a real <a href=\"https://example.org\">site</a> end.</p>\n")
+             "para clause space-bracket boundary parity"))))
+
+;; Verifies fenced code escaper cursor, shared-body cache hits, escaped info strings, paragraph lead-code clauses, and inline code escaping.
+(def- t-fence-clause-escaper-edges () -> bool
+  (let ((body "let shared_body = alpha + beta + gamma + delta;\n"))
+    (and
+      (check-html-parity "```\n<first\n```\n"
+        "<pre><code>&lt;first\n</code></pre>\n"
+        "fenced code line-1 byte-0 special escaped")
+      (check-html-parity "```\nclean\n```\n\n```\n<second\n```\n"
+        "<pre><code>clean\n</code></pre>\n<pre><code>&lt;second\n</code></pre>\n"
+        "fenced code cached cursor hits next fence byte-0")
+      (check-html-parity (cat "```rust\nfirst_a\n" body "```\n\n```rust\nfirst_b\n" body "```\n")
+        (cat "<pre><code class=\"language-rust\">first_a\n" body "</code></pre>\n"
+             "<pre><code class=\"language-rust\">first_b\n" body "</code></pre>\n")
+        "fenced code 48B shared body cache hit exact")
+      (check-html-parity (cat "~~~a<b\nx\n" body "~~~\n\n~~~rust\ny\n" body "~~~\n")
+        (cat "<pre><code class=\"language-a&lt;b\">x\n" body "</code></pre>\n"
+             "<pre><code class=\"language-rust\">y\n" body "</code></pre>\n")
+        "fenced code escaped info string skips body cache put")
+      (check-html-parity
+        "Lead `a<b` has enough plain text before a link [site](https://example.org) and trailing words to exceed one hundred bytes.\n\n"
+        "<p>Lead <code>a&lt;b</code> has enough plain text before a link <a href=\"https://example.org\">site</a> and trailing words to exceed one hundred bytes.</p>\n"
+        "para clause dirty lead code span escaped")
+      (check-html-parity
+        "Lead `clean` has enough plain text before an unclosed [bracket without any closing marker or escape in this paragraph.\n\n"
+        "<p>Lead <code>clean</code> has enough plain text before an unclosed [bracket without any closing marker or escape in this paragraph.</p>\n"
+        "para clause clean lead code span unclosed bracket")
+      (check-html-parity "`a<bc`"
+        "<p><code>a&lt;bc</code></p>\n"
+        "inline code preserves byte after escaped special"))))
+
 ;; Entry point: runs all CommonMark + GFM regression checks.
 (def main () -> str
   (if (and (test-autolink-nesting)
@@ -981,6 +1049,8 @@
            (t-autolink-fast-path-regressions)
            (t-safe-simple-url-cap)
            (t-multiline-ref-defs)
-           (t-multiline-ref-defs-interrupts))
+           (t-multiline-ref-defs-interrupts)
+           (t-list-backref-ws-blank)
+           (t-fence-clause-escaper-edges))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))
