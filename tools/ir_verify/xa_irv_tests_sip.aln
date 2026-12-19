@@ -2416,7 +2416,7 @@
         (append (xav-a64-neg-r672-sip-cases)
           (append (xav-a64-neg-sa-oc-cases)
             (append (xav-a64-neg-sa-oc-bcs-cases)
-              (append (xav-a64-neg-sa-oc-xzr-cs-cases) (xav-a64-neg-sa-oc-mut-cases)))))))))
+              (append (xav-a64-neg-sa-oc-xzr-cs-cases) (append (xav-a64-neg-sa-oc-mut-cases) (xav-a64-neg-sa-ind-pub-cases))))))))))
 
 ;; Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
 (def xav-a64-neg-r536-cases ((ltm-sink list)) -> list
@@ -2994,4 +2994,4 @@
                                          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
               (list "xfn_ucs_g" 0 32 t '((lbl "xfn_ucs_g") (cmp-i 0 100) (bcond "cs" ".Lge")
                                          (movz 5 7 0) (stur-x 5 0 0) (lbl ".Lge") (movz 0 7 0) (ret)))))))
-    (append (xav-a64-bce-pos-cases) (xav-a64-pos-sa-oc-cases))))
+    (append (xav-a64-bce-pos-cases) (append (xav-a64-pos-sa-oc-cases) (xav-a64-pos-sa-ind-pub-cases)))))
