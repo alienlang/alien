@@ -2,6 +2,7 @@
 #ifndef ALIEN_VLM_SAFETENSORS_CUH
 #define ALIEN_VLM_SAFETENSORS_CUH
 
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,8 +29,15 @@ static inline int vlm_check_bf16_finite(const uint16_t *p, size_t n) {
     return 1;
 }
 static inline int vlm_pread_exact(int fd, void *buf, size_t n, uint64_t off) {
+    if (n == 0u) return 1;
+    if (!buf) return 0;
     uint8_t *dst = (uint8_t *)buf; size_t done = 0;
-    while (done < n) { ssize_t r = pread(fd, dst + done, n - done, (off_t)(off + done)); if (r <= 0) return 0; done += (size_t)r; }
+    while (done < n) {
+        ssize_t r = pread(fd, dst + done, n - done, (off_t)(off + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        done += (size_t)r;
+    }
     return 1;
 }
 struct VlmStEntry { std::string shard_path; uint32_t dtype; uint64_t data_off, byte_len; std::vector<uint64_t> shape; };
@@ -59,6 +67,7 @@ static inline int vlm_parse_safetensors_hdr(const std::string &path, int fd, uin
     size_t i = 0; vlm_skip_ws(hdr, i);
     if (i >= hdr.size() || hdr[i++] != '{') return fail(VLM_ERR_IO, "malformed safetensors header root");
     std::vector<std::pair<uint64_t, uint64_t>> spans;
+    std::unordered_map<std::string, VlmStEntry> local_entries;
     std::unordered_set<std::string> top_seen;
     bool root_closed = false;
     vlm_skip_ws(hdr, i);
@@ -122,7 +131,7 @@ static inline int vlm_parse_safetensors_hdr(const std::string &path, int fd, uin
                 return fail(VLM_ERR_INVALID_ARG, "tensor shape/dtype byte length mismatch");
             if (out.count(key)) return fail(VLM_ERR_INVALID_ARG, "duplicate tensor across shards");
             spans.emplace_back(o0, o1);
-            e.data_off = data_base + o0; e.byte_len = o1 - o0; out.emplace(key, std::move(e));
+            e.data_off = data_base + o0; e.byte_len = o1 - o0; local_entries.emplace(key, std::move(e));
         }
         vlm_skip_ws(hdr, i); if (i >= hdr.size()) return fail(VLM_ERR_IO, "unterminated header root");
         if (hdr[i] == '}') { ++i; root_closed = true; } else if (hdr[i++] != ',') return fail(VLM_ERR_IO, "expected ',' in root");
@@ -136,6 +145,7 @@ static inline int vlm_parse_safetensors_hdr(const std::string &path, int fd, uin
         cursor = sp.second;
     }
     if (cursor != payload_sz) return fail(VLM_ERR_INVALID_ARG, "unindexed trailing payload bytes");
+    for (auto &kv : local_entries) out.emplace(kv.first, std::move(kv.second));
     return VLM_OK;
 }
 
@@ -147,10 +157,11 @@ static inline int vlm_check_exact_shape(const std::vector<uint64_t> &got, std::i
 
 static inline int vlm_upload_tensor_bf16(VlmEngine *eng, int fd, const VlmStEntry &e,
                                          __nv_bfloat16 *dst_gpu, std::initializer_list<uint64_t> expect_shape, VlmError *err) {
-    uint64_t expected_elems = 1ULL;
+    uint64_t expected_elems = 1ULL, expect_bytes = 0ULL;
     for (uint64_t d : expect_shape) if (!vlm_mul_u64(expected_elems, d, &expected_elems)) return VLM_ERR_INVALID_ARG;
     uint64_t elem_sz = (e.dtype == 0u) ? 2ULL : (e.dtype == 1u) ? 4ULL : 0ULL;
-    if (elem_sz == 0ULL || e.byte_len != expected_elems * elem_sz || !vlm_check_exact_shape(e.shape, expect_shape)) {
+    if (elem_sz == 0ULL || !vlm_mul_u64(expected_elems, elem_sz, &expect_bytes) ||
+        e.byte_len != expect_bytes || !vlm_check_exact_shape(e.shape, expect_shape)) {
         vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "tensor byte/dtype/shape mismatch"); return VLM_ERR_INVALID_ARG;
     }
     uint64_t max_chunk_elems = (e.dtype == 0u) ? (32ULL << 20) : (8ULL << 20);
@@ -184,13 +195,20 @@ static inline int vlm_upload_padded_2d(VlmEngine *eng, int fd, const VlmStEntry 
                                        __nv_bfloat16 *dst_gpu, uint64_t rows, uint64_t src_cols,
                                        uint64_t dst_cols, std::initializer_list<uint64_t> expect_shape, VlmError *err) {
     uint64_t elem_sz = (e.dtype == 0u) ? 2ULL : (e.dtype == 1u) ? 4ULL : 0ULL;
-    if (elem_sz == 0ULL || e.byte_len != rows * src_cols * elem_sz || !vlm_check_exact_shape(e.shape, expect_shape)) {
+    uint64_t expect_bytes = 0ULL, src_row_bytes = 0ULL, dst_row_bytes = 0ULL;
+    if (elem_sz == 0ULL || !rows || !src_cols || dst_cols < src_cols ||
+        !vlm_mul_u64(src_cols, elem_sz, &src_row_bytes) || !vlm_mul_u64(dst_cols, 2ULL, &dst_row_bytes) ||
+        !vlm_mul_u64(rows, src_row_bytes, &expect_bytes) ||
+        e.byte_len != expect_bytes || !vlm_check_exact_shape(e.shape, expect_shape)) {
         vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "padded tensor byte/dtype/shape mismatch"); return VLM_ERR_INVALID_ARG;
     }
     uint8_t *slot0 = (uint8_t *)eng->h_stage;
     uint16_t *slot1 = (uint16_t *)(slot0 + (32ULL << 20));
-    uint64_t max_rows = std::min<uint64_t>(rows, (32ULL << 20) / (src_cols * elem_sz));
-    max_rows = std::min<uint64_t>(max_rows, (16ULL << 20) / (dst_cols * 2ULL));
+    uint64_t max_rows = std::min<uint64_t>(rows, (32ULL << 20) / src_row_bytes);
+    max_rows = std::min<uint64_t>(max_rows, (16ULL << 20) / dst_row_bytes);
+    if (max_rows == 0ULL) {
+        vlm_set_err(err, VLM_ERR_BOUNDS, VLM_DMA_DRAINED, "padded tensor row exceeds staging slot"); return VLM_ERR_BOUNDS;
+    }
     for (uint64_t rdone = 0; rdone < rows; ) {
         uint64_t rcnt = std::min(max_rows, rows - rdone);
         if (!vlm_pread_exact(fd, slot0, (size_t)(rcnt * src_cols * elem_sz), e.data_off + rdone * src_cols * elem_sz)) {
@@ -231,7 +249,7 @@ static inline int vlm_parse_generation_config(const std::string &dir, VlmEngine 
     int rok = vlm_pread_exact(fd, &s[0], (size_t)st.st_size, 0); close(fd);
     if (!rok) return fail(VLM_ERR_IO, "failed to read generation_config.json");
     if (!vlm_valid_utf8(s)) return fail(VLM_ERR_INVALID_ARG, "invalid UTF-8 in generation_config.json");
-    eng->num_eos_ids = 0u; eng->pad_id = -1;
+    uint32_t loc_num_eos = 0u; int32_t loc_eos[8] = {0}; int32_t loc_pad = -1;
     std::unordered_set<std::string> seen;
     bool closed = false;
     size_t i = 0; vlm_skip_ws(s, i);
@@ -247,24 +265,27 @@ static inline int vlm_parse_generation_config(const std::string &dir, VlmEngine 
                 ++i; vlm_skip_ws(s, i); bool arr_ok = false;
                 if (i < s.size() && s[i] == ']') { ++i; arr_ok = true; }
                 while (!arr_ok && i < s.size()) {
-                    uint64_t id = 0; if (!vlm_parse_json_u64(s, i, id) || id >= eng->cfg.vocab_size || eng->num_eos_ids >= 8u) return fail(VLM_ERR_INVALID_ARG, "bad eos_token_id");
-                    eng->eos_ids[eng->num_eos_ids++] = (int32_t)id; vlm_skip_ws(s, i); if (i >= s.size()) return fail(VLM_ERR_INVALID_ARG, "unterminated eos array");
+                    uint64_t id = 0; if (!vlm_parse_json_u64(s, i, id) || id >= eng->cfg.vocab_size || loc_num_eos >= 8u) return fail(VLM_ERR_INVALID_ARG, "bad eos_token_id");
+                    loc_eos[loc_num_eos++] = (int32_t)id; vlm_skip_ws(s, i); if (i >= s.size()) return fail(VLM_ERR_INVALID_ARG, "unterminated eos array");
                     if (s[i] == ']') { ++i; arr_ok = true; } else if (s[i++] != ',') return fail(VLM_ERR_INVALID_ARG, "expected ',' in eos array");
                 }
                 if (!arr_ok) return fail(VLM_ERR_INVALID_ARG, "malformed eos_token_id array");
             } else {
                 uint64_t id = 0; if (!vlm_parse_json_u64(s, i, id) || id >= eng->cfg.vocab_size) return fail(VLM_ERR_INVALID_ARG, "bad eos_token_id");
-                eng->eos_ids[eng->num_eos_ids++] = (int32_t)id;
+                loc_eos[loc_num_eos++] = (int32_t)id;
             }
         } else if (k == "pad_token_id") {
             uint64_t id = 0; if (!vlm_parse_json_u64(s, i, id) || id >= eng->cfg.vocab_size) return fail(VLM_ERR_INVALID_ARG, "bad pad_token_id");
-            eng->pad_id = (int32_t)id;
+            loc_pad = (int32_t)id;
         } else if (!vlm_skip_json_val(s, i)) return fail(VLM_ERR_INVALID_ARG, "malformed value in generation_config.json");
         vlm_skip_ws(s, i); if (i >= s.size()) return fail(VLM_ERR_INVALID_ARG, "unterminated generation_config.json");
         if (s[i] == '}') { ++i; closed = true; } else if (s[i++] != ',') return fail(VLM_ERR_INVALID_ARG, "expected ',' in generation_config.json");
     }
     vlm_skip_ws(s, i);
-    if (!closed || i != s.size() || eng->num_eos_ids == 0u || eng->pad_id < 0) return fail(VLM_ERR_INVALID_ARG, "generation_config.json incomplete");
+    if (!closed || i != s.size() || loc_num_eos == 0u || loc_pad < 0) return fail(VLM_ERR_INVALID_ARG, "generation_config.json incomplete");
+    eng->num_eos_ids = loc_num_eos;
+    memcpy(eng->eos_ids, loc_eos, sizeof(loc_eos));
+    eng->pad_id = loc_pad;
     return VLM_OK;
 }
 

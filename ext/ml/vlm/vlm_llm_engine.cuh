@@ -58,7 +58,7 @@ static inline int vlm_run_prefill(VlmEngine *eng, const VlmPrefillRequest *req, 
         if (!req->vis_override_manifest) return VLM_ERR_INVALID_ARG;
         snap_man = *req->vis_override_manifest;
         man = &snap_man;
-        if (man->num_media > VLM_QWEN_MAX_MEDIA_CAP) return VLM_ERR_BOUNDS;
+        if (man->num_media > eng->cfg.max_media_items || man->num_media > VLM_QWEN_MAX_MEDIA_CAP) return VLM_ERR_BOUNDS;
         uint64_t row_bytes = (uint64_t)eng->cfg.llm_hidden * 2ULL;
         if (man->total_vis_tokens > req->vis_override->capacity_bytes / row_bytes) return VLM_ERR_BOUNDS;
         uint64_t vb = (uint64_t)man->total_vis_tokens * row_bytes;
@@ -72,6 +72,7 @@ static inline int vlm_run_prefill(VlmEngine *eng, const VlmPrefillRequest *req, 
         if (req->vis_override->mem_domain == VLM_MEM_DEVICE) vis_dev = (const __nv_bfloat16 *)req->vis_override->ptr;
         else if (vb > (uint64_t)eng->cfg.max_vis * row_bytes) return VLM_ERR_BOUNDS;
     } else {
+        if (req->vis_override_manifest) return VLM_ERR_INVALID_ARG;
         int any_media = 0;
         for (uint32_t b = 0; b < B; ++b) if (req->rows[b].media_count) any_media = 1;
         if (any_media) {

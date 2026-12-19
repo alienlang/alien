@@ -120,7 +120,7 @@ static inline int vlm_validate_config(const VlmModelConfig *c) {
         if ((c->llm_heads / c->llm_kv_heads) > 8u) return 0;
         if (c->llm_hidden != c->llm_heads * 128u) return 0;
         if (c->llm_inter < 8u || (c->llm_inter & 7u) != 0u || c->llm_inter > 65536u) return 0;
-        if (c->vocab_size < 16u || (c->vocab_size & 7u) != 0u || c->vocab_size > 262136u) return 0;
+        if (c->vocab_size < 16u || (c->vocab_size & 7u) != 0u || c->vocab_size > 262136u || c->tie_word_emb > 1u) return 0;
         if (c->page_size != 16u || !c->max_pages || c->max_pages > VLM_QWEN_MAX_PAGES_CAP) return 0;
         if (!c->max_batch || c->max_batch > VLM_QWEN_MAX_BATCH_CAP) return 0;
         if (!c->max_media_items || c->max_media_items > VLM_QWEN_MAX_MEDIA_CAP) return 0;
@@ -130,6 +130,7 @@ static inline int vlm_validate_config(const VlmModelConfig *c) {
         if (!c->max_gen || c->max_gen > VLM_QWEN_MAX_GEN_CAP) return 0;
         if (!c->max_rope_pos || c->max_rope_pos > VLM_QWEN_MAX_ROPE_CAP) return 0;
         if (!c->max_grid_side || c->max_grid_side > VLM_QWEN_MAX_GRID_CAP) return 0;
+        if (!c->min_pixels || c->max_pixels < c->min_pixels) return 0;
         return (c->vit_mlp_chunk == 4096u && c->llm_mlp_chunk == 2048u);
     }
     if (c->family == VLM_FAMILY_SIGLIP) {
@@ -139,6 +140,7 @@ static inline int vlm_validate_config(const VlmModelConfig *c) {
                c->max_batch >= 1u && c->max_batch <= VLM_SIGLIP_MAX_BATCH_CAP &&
                c->max_media_items >= 1u && c->max_media_items <= c->max_batch &&
                c->max_patches == c->max_batch * VLM_SIGLIP_PATCHES_IMG &&
+               c->min_pixels >= 1u && c->max_pixels >= c->min_pixels &&
                c->max_horiz_bytes >= 3u * 384u && c->max_resized_bytes >= 3u * 384u * 384u * c->max_batch;
     }
     return 0;
