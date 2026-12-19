@@ -476,7 +476,7 @@
         ((7 8) (if (and (not (null lbl-to-bid)) (not (null (get lbl-to-bid (nth 1 ins))))) 0 4039))
         ((9 59) 4039)
         ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247 56 61 62
-          69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 261 266 271 272 383 384 385 386)
+          69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 261 266 271 272 383 384 385 386 392)
          (fxshl 1 (nth 1 ins)))
         ((76 140 145) (fxshl 1 (nth 2 ins)))
         ((72 73) (fxshl 1 (nth 3 ins)))
@@ -561,7 +561,7 @@
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m)))
       ((2 14 38 77 135 143 245 261 288 388)
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (nth 3 ins)))
-      ((384 385 386)
+      ((384 385 386 392)
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (xa-air-ra-chk-cls (nth 2 ins) remap-m) (xa-air-ra-chk-cls (nth 3 ins) remap-m)))
       ((3 39 72 73 74 136 144)
        (list op (xa-air-ra-chk-cls (nth 1 ins) remap-m) (nth 2 ins) (xa-air-ra-chk-cls (nth 3 ins) remap-m)))

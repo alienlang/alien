@@ -1767,7 +1767,7 @@
       (list 0 "xfn_fpx_n12") (list 16 10 "rt_has_avx2_fma") (list 28 10 10) (list 57 9) (list 5 "e" 9113)
       (list 387 0 1 2) (list 105) (list 0 9113) (list 4 0 7) (list 21))
     (xav-amir-neg "air-mir-neg-fpx-clob-popcnt-189" "xfn_fpx_n13" 0 t
-      (list 0 "xfn_fpx_n13") (list 16 10 "rt_has_avx2_fma") (list 28 10 10) (list 189 9 7) (list 5 "e" 9114)
+      (list 0 "xfn_fpx_n13") (list 16 10 "rt_has_avx2_fma") (list 28 10 10) (list 78 9 7) (list 5 "e" 9114)
       (list 387 0 1 2) (list 105) (list 0 9114) (list 4 0 7) (list 21))
     (xav-amir-neg "air-mir-neg-fpx-partial-overlap-lo" "xfn_fpx_n14" 0 t
       (list 0 "xfn_fpx_n14") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 40)

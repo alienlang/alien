@@ -220,3 +220,58 @@ theorem quad4_u32_pair_exact (b0 b1 b2 b3 : Nat) (n1 n2 : Bool)
 theorem extracted_bits_at_zero_returns_zero (fuel : Nat) (bs : List UInt8) (endv bit : Int)
     (he : -aFxHalf ≤ endv ∧ endv < aFxHalf) (hb : -aFxHalf ≤ bit ∧ bit < aFxHalf) :
     zstd_fse_bits_at fuel (AVal.str bs) (AVal.int endv) (AVal.int bit) (AVal.int 0) = AVal.int 0
+
+theorem pack_len_1280_exact (width base bl ew : Nat)
+    (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
+    let code : Int := ((bl * 32 + ew : Nat) : Int)
+    let packed := zstd_fse_pack_len_1280_typed (width : Int) (base : Int) code
+    0 ≤ packed ∧ packed < 2 ^ 40 ∧
+    packed.toNat % 32 = width + ew ∧
+    (packed.toNat / 2 ^ 5) % 16 = width ∧
+    (packed.toNat / 2 ^ 9) % 32 = ew ∧
+    (packed.toNat / 2 ^ 14) % 512 = base ∧
+    (packed.toNat / 2 ^ 23) = bl
+
+theorem extracted_len_code_1280_lut_exact :
+    (∀ c : Fin 36,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (c.val : Int))) ∧
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
+        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 512 + rfcLitBase c.val * 8388608 : Nat) : Int)) ∧
+    (∀ c : Fin 53,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (c.val : Int))) ∧
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
+        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 512 + rfcMatchBase c.val * 8388608 : Nat) : Int))
+
+theorem extracted_default_lut_1280_exact :
+    (∀ i : Fin 64,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 0)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int (i.val : Int)) =
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_literal_code (zstd_fse_fse_symbol raw))) ∧
+    (∀ i : Fin 32,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 1)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((i.val + 64 : Nat) : Int)) =
+        zstd_fse_pack_off_1280 (zstd_fse_fse_symbol raw) (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)) ∧
+    (∀ i : Fin 64,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 2)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((i.val + 128 : Nat) : Int)) =
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_match_code (zstd_fse_fse_symbol raw)))
+
+theorem extracted_decorate_entry_1280_exact :
+    (∀ s : Fin 36,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 0) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (s.val : Int)))) ∧
+    (∀ s : Fin 32,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 1) =
+        zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) ∧
+      zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) =
+        AVal.int ((s.val + 2 ^ (s.val + 18) : Nat) : Int)) ∧
+    (∀ s : Fin 53,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 2) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (s.val : Int)))) ∧
+    zstd_fse_decorate_entry_1280 (AVal.int 36) (AVal.int 0) = AVal.int 0 ∧
+    zstd_fse_decorate_entry_1280 (AVal.int 32) (AVal.int 1) = AVal.int 0 ∧
+    zstd_fse_decorate_entry_1280 (AVal.int 53) (AVal.int 2) = AVal.int 0
