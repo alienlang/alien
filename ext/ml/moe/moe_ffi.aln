@@ -1,0 +1,250 @@
+;;; ./ext/ml/moe/moe_ffi.aln
+;;; Typed in-process C11 ABI FFI bindings to libalien_moe.so (zero Python, zero IPC).
+
+(module moe_ffi
+  (export
+    AMOE_OK AMOE_ERR_INVALID_ARG AMOE_ERR_OOM AMOE_ERR_CUDA
+    AMOE_ERR_UNSUPPORTED_ARCH AMOE_ERR_MISALIGNED AMOE_ERR_NOT_READY
+    AMOE_ERR_DEVICE_MISMATCH AMOE_ERR_POISONED
+    AMOE_DTYPE_BF16 AMOE_DTYPE_FP8_E4M3 AMOE_DTYPE_FP8_W8A16 AMOE_DTYPE_W4A16
+    AMOE_FP8_SCALE_PER_CHANNEL AMOE_FP8_SCALE_BLOCK_128
+    AMOE_ROUTER_SOFTMAX AMOE_ROUTER_SIGMOID_GROUP
+    AMOE_DISPATCH_SM90_GU AMOE_DISPATCH_SM90_DOWN AMOE_DISPATCH_SM90_DOWN_2WG
+    moe-alloc-buf moe-free-buf moe-write-i32-le moe-write-u64-le
+    moe-write-f32-bits-le moe-read-i32-le moe-read-u64-le
+    moe-cuda-malloc moe-cuda-memset moe-cuda-free moe-cuda-sync
+    moe-workspace-bytes moe-w4t-bytes moe-create moe-set-weights
+    moe-forward moe-forward-routed moe-query-fault moe-last-dispatch-flags
+    moe-gate-dispatch moe-pack-w4 moe-destroy)
+
+  ;; Status code 0: operation succeeded.
+  (def AMOE_OK () -> i64 0)
+
+  ;; Status code 1: invalid argument, bad span, overlap, or capturing-stream misuse.
+  (def AMOE_ERR_INVALID_ARG () -> i64 1)
+
+  ;; Status code 2: host or device allocation failure.
+  (def AMOE_ERR_OOM () -> i64 2)
+
+  ;; Status code 3: recoverable CUDA runtime/driver error.
+  (def AMOE_ERR_CUDA () -> i64 3)
+
+  ;; Status code 4: GPU compute capability below sm_80.
+  (def AMOE_ERR_UNSUPPORTED_ARCH () -> i64 4)
+
+  ;; Status code 5: pointer fails ABI alignment requirement.
+  (def AMOE_ERR_MISALIGNED () -> i64 5)
+
+  ;; Status code 6: weights not bound or engine mode mismatch.
+  (def AMOE_ERR_NOT_READY () -> i64 6)
+
+  ;; Status code 7: caller CUDA device/context does not match bound primary context.
+  (def AMOE_ERR_DEVICE_MISMATCH () -> i64 7)
+
+  ;; Status code 8: unrecoverable shared-stream fault quarantined the engine.
+  (def AMOE_ERR_POISONED () -> i64 8)
+
+  ;; Dtype 0: BF16 weights and BF16 activations.
+  (def AMOE_DTYPE_BF16 () -> i64 0)
+
+  ;; Dtype 1: FP8 E4M3 W8A8 weights and dynamic per-token FP8 activations.
+  (def AMOE_DTYPE_FP8_E4M3 () -> i64 1)
+
+  ;; Dtype 2: FP8 E4M3 weights with BF16 activations (W8A16).
+  (def AMOE_DTYPE_FP8_W8A16 () -> i64 2)
+
+  ;; Dtype 3: packed W4T INT4 weights with BF16 activations (W4A16).
+  (def AMOE_DTYPE_W4A16 () -> i64 3)
+
+  ;; FP8 scaling mode 0: per-channel FP32 weight scales (also required 0 for non-FP8).
+  (def AMOE_FP8_SCALE_PER_CHANNEL () -> i64 0)
+
+  ;; FP8 scaling mode 1: 128x128 blockwise FP32 weight scales.
+  (def AMOE_FP8_SCALE_BLOCK_128 () -> i64 1)
+
+  ;; Router mode 0: standard Top-K softmax router.
+  (def AMOE_ROUTER_SOFTMAX () -> i64 0)
+
+  ;; Router mode 1: DeepSeek-V3/R1 sigmoid + optional expert-group Top-K router.
+  (def AMOE_ROUTER_SIGMOID_GROUP () -> i64 1)
+
+  ;; Dispatch flag bit 0: native sm_90a Hopper TMA+WGMMA Gate+Up kernel executed.
+  (def AMOE_DISPATCH_SM90_GU () -> i64 1)
+
+  ;; Dispatch flag bit 1: native sm_90a Hopper TMA+WGMMA Down kernel executed.
+  (def AMOE_DISPATCH_SM90_DOWN () -> i64 2)
+
+  ;; Dispatch flag bit 2: native sm_90a Hopper 2-WG BN=256 Down kernel executed.
+  (def AMOE_DISPATCH_SM90_DOWN_2WG () -> i64 4)
+
+  ;; C / CUDA runtime helpers for typed FFI smoke execution.
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-cuda-malloc "cudaMalloc" ((out-ptr c-ptr) (n u64)) -> i32)
+  (extern-c c-cuda-memset "cudaMemset" ((ptr c-ptr) (v i32) (n u64)) -> i32)
+  (extern-c c-cuda-free "cudaFree" ((ptr c-ptr)) -> i32)
+  (extern-c c-cuda-sync "cudaStreamSynchronize" ((stream c-ptr)) -> i32)
+
+  ;; C11 ABI bindings (exact parameter order matching ext/ml/moe/alien_moe_cuda.h).
+  (extern-c c-workspace-bytes "alien_moe_workspace_bytes"
+            ((cfg c-ptr) (out-bytes c-ptr)) -> i32)
+  (extern-c c-w4t-bytes "alien_moe_w4t_bytes"
+            ((num-experts i32) (out-features i32) (in-features i32)
+             (out-w-bytes c-ptr) (out-s-bytes c-ptr)) -> i32)
+  (extern-c c-create "alien_moe_create"
+            ((cfg c-ptr) (ext-ws c-ptr) (ws-bytes u64) (out-eng c-ptr)) -> i32)
+  (extern-c c-set-weights "alien_moe_set_weights"
+            ((eng c-ptr) (weights c-ptr)) -> i32)
+  (extern-c c-last-dispatch-flags "alien_moe_last_dispatch_flags"
+            ((eng c-ptr) (out-flags c-ptr)) -> i32)
+  (extern-c c-forward "alien_moe_forward"
+            ((eng c-ptr) (x c-ptr) (x-bytes u64) (logits c-ptr) (logits-bytes u64)
+             (logits-is-bf16 i32) (y c-ptr) (y-bytes u64) (num-tokens i32) (stream c-ptr)) -> i32)
+  (extern-c c-forward-routed "alien_moe_forward_routed"
+            ((eng c-ptr) (x c-ptr) (x-bytes u64) (topk-idx c-ptr) (topk-idx-bytes u64)
+             (topk-w c-ptr) (topk-w-bytes u64) (y c-ptr) (y-bytes u64)
+             (num-tokens i32) (stream c-ptr)) -> i32)
+  (extern-c c-query-fault "alien_moe_query_fault"
+            ((eng c-ptr) (out-fault c-ptr) (stream c-ptr)) -> i32)
+  (extern-c c-gate-dispatch-args "alien_moe_gate_dispatch_args"
+            ((eng c-ptr) (args c-ptr) (stream c-ptr)) -> i32)
+  (extern-c c-pack-w4 "alien_moe_pack_w4"
+            ((raw-int4 c-ptr) (raw-int4-bytes u64)
+             (raw-scales c-ptr) (raw-scales-bytes u64)
+             (out-w4t c-ptr) (out-w4t-bytes u64)
+             (out-scales c-ptr) (out-scales-bytes u64)
+             (num-experts i32) (out-features i32) (in-features i32) (stream c-ptr)) -> i32)
+  (extern-c c-destroy "alien_moe_destroy" ((eng c-ptr)) -> void)
+
+  ;; Allocate a host scratch buffer of n bytes via libc malloc.
+  (def moe-alloc-buf ((n i64)) -> i64 !ffi (c-malloc n))
+
+  ;; Free a host scratch buffer previously returned by moe-alloc-buf.
+  (def moe-free-buf ((p i64)) -> bool !ffi
+    (progn (if (fx= p 0) nil (c-free p)) t))
+
+  ;; Write a little-endian 32-bit integer at byte offset off in dst.
+  (def moe-write-i32-le ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (let ((s (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxand v 4294967295)))))
+      (ffi-write-bytes (fx+ dst off) 4 s)))
+
+  ;; Write raw IEEE-754 float32 bits in little-endian order at byte offset off.
+  (def moe-write-f32-bits-le ((dst i64) (off i64) (bits i64)) -> i64 !ffi
+    (moe-write-i32-le dst off bits))
+
+  ;; Write a little-endian 64-bit unsigned integer at byte offset off in dst.
+  (def moe-write-u64-le ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i64 dst off v) 0))
+
+  ;; Read a little-endian 32-bit unsigned integer from byte offset off in src.
+  (def moe-read-i32-le ((src i64) (off i64)) -> i64 !ffi
+    (let* ((b0 (ffi-read-u8 src off))
+           (b1 (ffi-read-u8 src (fx+ off 1)))
+           (b2 (ffi-read-u8 src (fx+ off 2)))
+           (b3 (ffi-read-u8 src (fx+ off 3))))
+      (fx+ b0 (fx+ (fx* b1 256) (fx+ (fx* b2 65536) (fx* b3 16777216))))))
+
+  ;; Read a little-endian 64-bit integer from byte offset off in src.
+  (def moe-read-u64-le ((src i64) (off i64)) -> i64 !ffi
+    (ffi-read-i64 src off))
+
+  ;; Allocate n bytes of CUDA device memory; returns (cuda_rc . dev_ptr).
+  (def moe-cuda-malloc ((n i64)) -> (pair i64 i64) !ffi
+    (let ((cell (c-malloc 8)))
+      (if (fx= cell 0) (cons -1 0)
+        (let* ((rc (c-cuda-malloc cell n))
+               (ptr (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
+          (c-free cell)
+          (cons rc ptr)))))
+
+  ;; Fill n bytes of CUDA device memory at ptr with byte value val.
+  (def moe-cuda-memset ((ptr i64) (val i64) (n i64)) -> i64 !ffi
+    (c-cuda-memset ptr val n))
+
+  ;; Free a CUDA device pointer if non-null.
+  (def moe-cuda-free ((ptr i64)) -> i64 !ffi
+    (if (fx= ptr 0) 0 (c-cuda-free ptr)))
+
+  ;; Synchronize a CUDA stream handle (0 for default stream).
+  (def moe-cuda-sync ((stream i64)) -> i64 !ffi
+    (c-cuda-sync stream))
+
+  ;; Query required 256B-aligned workspace bytes; returns (status . bytes).
+  (def moe-workspace-bytes ((cfg-ptr i64)) -> (pair i64 i64) !ffi
+    (let ((out (c-malloc 8)))
+      (if (fx= out 0) (cons (AMOE_ERR_OOM) 0)
+        (let* ((rc (c-workspace-bytes cfg-ptr out))
+               (nb (if (fx= rc 0) (ffi-read-i64 out 0) 0)))
+          (c-free out)
+          (cons rc nb)))))
+
+  ;; Query packed W4T weight and scale byte sizes; returns (status . (w_bytes . s_bytes)).
+  (def moe-w4t-bytes ((e i64) (n i64) (k i64)) -> (pair i64 (pair i64 i64)) !ffi
+    (let ((wb (c-malloc 8)) (sb (c-malloc 8)))
+      (if (or (fx= wb 0) (fx= sb 0))
+        (progn
+          (if (fx= wb 0) nil (c-free wb))
+          (if (fx= sb 0) nil (c-free sb))
+          (cons (AMOE_ERR_OOM) (cons 0 0)))
+        (let* ((rc (c-w4t-bytes e n k wb sb))
+               (w (if (fx= rc 0) (ffi-read-i64 wb 0) 0))
+               (s (if (fx= rc 0) (ffi-read-i64 sb 0) 0)))
+          (c-free wb)
+          (c-free sb)
+          (cons rc (cons w s))))))
+
+  ;; Create an AlienMoE engine bound to cfg-ptr; returns (status . engine_handle).
+  (def moe-create ((cfg-ptr i64) (ext-ws i64) (ws-bytes i64)) -> (pair i64 i64) !ffi
+    (let ((cell (c-malloc 8)))
+      (if (fx= cell 0) (cons (AMOE_ERR_OOM) 0)
+        (let* ((rc (c-create cfg-ptr ext-ws ws-bytes cell))
+               (eng (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
+          (c-free cell)
+          (cons rc eng)))))
+
+  ;; Bind caller-owned device weight spans to engine handle eng.
+  (def moe-set-weights ((eng i64) (weights-ptr i64)) -> i64 !ffi
+    (c-set-weights eng weights-ptr))
+
+  ;; Query native sm_90a Hopper dispatch bitmask from last forward; returns (status . flags).
+  (def moe-last-dispatch-flags ((eng i64)) -> (pair i64 i64) !ffi
+    (let ((out (c-malloc 4)))
+      (if (fx= out 0) (cons (AMOE_ERR_OOM) 0)
+        (let* ((rc (c-last-dispatch-flags eng out))
+               (fl (if (fx= rc 0) (moe-read-i32-le out 0) 0)))
+          (c-free out)
+          (cons rc fl)))))
+
+  ;; Launch fused Router + Dispatch + Grouped-GEMM + Combine forward pass.
+  (def moe-forward ((eng i64) (x i64) (xb i64) (logits i64) (lb i64)
+                    (bf16 i64) (y i64) (yb i64) (num-tokens i64) (stream i64)) -> i64 !ffi
+    (c-forward eng x xb logits lb bf16 y yb num-tokens stream))
+
+  ;; Launch pre-routed Dispatch + Grouped-GEMM + Combine forward pass.
+  (def moe-forward-routed ((eng i64) (x i64) (xb i64) (tidx i64) (tib i64)
+                           (tw i64) (twb i64) (y i64) (yb i64) (num-tokens i64)
+                           (stream i64)) -> i64 !ffi
+    (c-forward-routed eng x xb tidx tib tw twb y yb num-tokens stream))
+
+  ;; Synchronize stream and query/clear sticky device fault flag; returns (status . fault).
+  (def moe-query-fault ((eng i64) (stream i64)) -> (pair i64 i64) !ffi
+    (let ((out (c-malloc 4)))
+      (if (fx= out 0) (cons (AMOE_ERR_OOM) 0)
+        (let* ((rc (c-query-fault eng out stream))
+               (fl (if (fx= rc 0) (moe-read-i32-le out 0) 0)))
+          (c-free out)
+          (cons rc fl)))))
+
+  ;; Launch standalone Router + Zero-Atomic Dispatch + Permute via AlienMoeGateDispatchArgs.
+  (def moe-gate-dispatch ((eng i64) (args-ptr i64) (stream i64)) -> i64 !ffi
+    (c-gate-dispatch-args eng args-ptr stream))
+
+  ;; Pack raw INT4 weights and FP32 group scales into W4T layout on stream.
+  (def moe-pack-w4 ((ri i64) (rib i64) (rs i64) (rsb i64)
+                    (ow i64) (owb i64) (os i64) (osb i64)
+                    (e i64) (n i64) (k i64) (stream i64)) -> i64 !ffi
+    (c-pack-w4 ri rib rs rsb ow owb os osb e n k stream))
+
+  ;; Destroy an AlienMoE engine handle and release owned CUDA resources.
+  (def moe-destroy ((eng i64)) -> bool !ffi
+    (progn (if (fx= eng 0) nil (c-destroy eng)) t)))
