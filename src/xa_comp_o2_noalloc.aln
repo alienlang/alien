@@ -2468,10 +2468,10 @@
                (and (xa-air-rgp-iv-no-dm-p iv 0 (vec-len iv) gdefs) (xa-air-rgp-ops-no-dm-p tas gdefs)
                     (or (fx= b 0) (xa-air-rgp-targs-disjoint-p (if (null tm) nil (xa-air-r2eq-targs tas bi nil)) gset rec-id))))
              (xa-air-rgp-closed-p blocks (fx+ b 1) nb bi gset rec-id base-nm rec-nm gdefs)))))
-;; True when call attributes carry only ABI metadata safe for RGP call peeling.
+;; True when call attributes carry only legacy-ABI metadata safe for RGP call peeling.
 (def- xa-air-rgp-call-attrs-ok (attrs) -> bool
   (or (null attrs)
-      (and (pairp (car attrs)) (or (equal (str (car (car attrs))) "abi") (equal (str (car (car attrs))) "mv-exact"))
+      (and (pairp (car attrs)) (equal (str (car (car attrs))) "mv-exact")
            (xa-air-rgp-call-attrs-ok (cdr attrs)))))
 ;; Count eligible direct self-calls in `iv` matching arity `np` and return type `rty`.
 (def- xa-air-rgp-count-iv ((iv vec) (i i64) (n i64) fname (np i64) rty (cnt i64)) -> i64
@@ -2524,8 +2524,9 @@
       (let* ((at (xa-air-fn-attrs fn)) (fname (str (xa-air-fn-name fn))) (rgp-nm (cat fname "__rgp")) (rets (xa-air-fn-rets fn))
              (ps (xa-air-fn-params fn)))
         (if (or (null ps) (not (fx= (xa-list-len rets) 1)) (xa-air-ptw-cold-wrap-p fn) (has fn-names rgp-nm)
+                (xa-air-ptw-forbid-attr-p fn)
                 (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
-                (xa-air-v-has-attr-p at "wproof-body") (xa-air-v-has-attr-p at "noinline") (xa-air-v-has-attr-p at "entry")
+                (xa-air-v-has-attr-p at "noinline") (xa-air-v-has-attr-p at "entry")
                 (xa-air-v-has-attr-p at "ffi-export") (xa-air-v-has-attr-p at "var-results") (xa-air-v-has-attr-p at "ptw-wrap")
                 (not (xa-air-rgp-has2-u blocks 1 nb nil 0 0 fname 0)) (not (xa-air-r4-no-reg-p blocks 0 nb))
                 (not (xa-air-rgp-clean-fn-p blocks 0 nb 0)))
