@@ -414,16 +414,693 @@ async function splitMediaDecodeAndPaintE2e() {
     const unclosedItems = extractInlineMediaViaImgdecWasm(I, `<img src="${dataUri}"`, 24);
     assert.equal(unclosedItems.length, 0, "imgdec must drop unclosed <img tag at EOF");
 
-    // Deep nested DOM (64 nested divs, default BrowserLimits max_depth) must render without Stack overflow under --wasm-no-tail-call.
-    const deepHtml = "<!doctype html><html><body>" + "<div>".repeat(64) + "ok" + "</div>".repeat(64) + "</body></html>";
-    const deepPx = W.withStrings(["https://v12.example.com/", deepHtml], (u, h) =>
-      W.callRawBytes("browser_render_web_rgba", [...u, ...h, 128n, 128n, 16n, 0n, 0n], W.frame, fbCap, fbCap));
-    assert.ok(deepPx && deepPx.length === fbCap, "64-deep nested DOM must render cleanly under --wasm-no-tail-call");
+    // Deep nested DOM up to full BrowserLimits max_depth=64 across plain blocks, mixed text/span content,
+    // nested row-flex (auto/fixed/align-items:center/flex-wrap/OOF), nested grid, nested tables, nested <details>,
+    // nested inline <span>, nested floats, and alternating container mixes must render without trapping under
+    // --wasm-no-tail-call AND positively paint the innermost 40x40 green (#008000) box in both Cold Web & Full Wasm!
+    const F = new AlienWasm(fullCand.inst.exports);
+    const deepInner = "<div style='width:40px;height:40px;background:#008000'></div>";
+    const mkDeep = (n, open, close) =>
+      `<!doctype html><html><body style='margin:0;background:#fff'>${open.repeat(n)}${deepInner}${close.repeat(n)}</body></html>`;
+    const deepCases = [
+      ["59-div", mkDeep(59, "<div>", "</div>"), 1500],
+      ["61-div-max-depth", mkDeep(61, "<div>", "</div>"), 1500],
+      ["61-div-multi-sib", mkDeep(61, "<div><div></div>", "</div>"), 1500],
+      ["24-mixed-text", mkDeep(24, "<div>x", "</div>"), 1500],
+      ["61-mixed-text", mkDeep(61, "<div>x", "</div>"), 1500],
+      ["61-mixed-span", mkDeep(61, "<div><span>x</span>", "</div>"), 1500],
+      ["36-row-flex", mkDeep(36, "<div style='display:flex;width:80px'>", "</div>"), 1500],
+      ["61-row-flex", mkDeep(61, "<div style='display:flex;width:80px'>", "</div>"), 1500],
+      ["61-row-flex-auto", mkDeep(61, "<div style='display:flex'>", "</div>"), 600],
+      ["61-row-flex-center", mkDeep(61, "<div style='display:flex;width:80px;align-items:center'>", "</div>"), 1500],
+      ["61-row-flex-wrap", mkDeep(61, "<div style='display:flex;width:80px;flex-wrap:wrap'>", "</div>"), 1500],
+      ["61-row-flex-oof", `<!doctype html><html><body style='margin:0;background:#fff'>${"<div style='display:flex;width:80px;position:relative'>".repeat(61)}${deepInner}<div style='position:absolute;top:0;left:0;width:1px;height:1px'></div>${"</div>".repeat(61)}</body></html>`, 1500],
+      ["36-grid", mkDeep(36, "<div style='display:grid;grid-template-columns:1fr'>", "</div>"), 1500],
+      ["61-grid", mkDeep(61, "<div style='display:grid;grid-template-columns:1fr'>", "</div>"), 1500],
+      ["15x4-table", mkDeep(15, "<table style='margin:0;width:80px'><tr><td style='padding:0'>", "</td></tr></table>"), 1500],
+      ["55-details-open", mkDeep(55, "<details open style='margin:0;padding:0;border:0'><summary>s</summary>", "</details>"), 1500],
+      ["61-inline-span", `<!doctype html><html><body style='margin:0;background:#fff'><div style='font-size:14px'>${"<span>".repeat(61)}ok${"</span>".repeat(61)}</div>${deepInner}</body></html>`, 1500],
+      ["61-float-hrun", mkDeep(61, "<div><div style='float:left;width:2px;height:1px'></div>", "</div>"), 1500, 128],
+      ["18-float-pair-auto", mkDeep(18, "<div style='float:left;width:2px'>F</div><div style='margin-left:2px'>", "</div><div style='height:1px'></div>"), 1500, 560],
+      ["30-float-pair-auto", mkDeep(30, "<div style='float:left;width:2px'>F</div><div style='margin-left:2px'>", "</div><div style='height:1px'></div>"), 1500, 560],
+      ["18-float-pair-wrap", mkDeep(18, "<div style='float:left;width:2px'>F</div><div style='margin-left:2px'><span>long-float-pair-wrap-probe-0123456789-abcdef</span>", "</div><div style='height:1px'></div>"), 1500, 560],
+      ["18-float-aself-center", mkDeep(18, "<div style='float:left;width:2px;align-self:center'>F</div><div style='margin-left:2px;align-self:center'>", "</div><div style='height:1px'></div>"), 1500, 560],
+      ["20x3-alt-mix", mkDeep(20, "<div>x<div style='display:flex;width:120px'><div style='display:grid;width:100px;grid-template-columns:1fr'>", "</div></div></div>"), 1500],
+    ];
+    const countGreenPx = (buf) => {
+      let n = 0;
+      for (let i = 0; i < buf.length; i += 4) if (buf[i] === 0 && buf[i + 1] === 128 && buf[i + 2] === 0) n++;
+      return n;
+    };
+    const flpCursorHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='float:left;width:40px'><div style='height:80px;background:#0000ff'></div></div>" +
+      "<div style='margin-left:40px;height:20px;background:#008000'></div>" +
+      "<div style='margin-left:40px;height:20px;background:#ff0000'></div>" +
+      "<div style='clear:both;height:20px;background:#800080'></div></body></html>";
+    const flpRtlHtml = flpCursorHtml.replace("<body ", "<body dir='rtl' ");
+    const flpPctSideHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='float:left;width:50%;height:40px;background:#0000ff'></div>" +
+      "<div style='display:inline-block;width:50%;height:40px;background:#008000'></div>" +
+      "<div style='height:10px;background:#ff0000'></div></body></html>";
+    const flpPctWrapHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='float:left;width:60%;height:20px;background:#0000ff'></div>" +
+      "<div style='display:inline-block;width:90px;height:20px;background:#008000'></div>" +
+      "<div style='height:10px;background:#ff0000'></div></body></html>";
+    const flpWrapNoOverwriteHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='float:left;width:60px'><div style='height:40px;background:#0000ff'></div></div>" +
+      "<div style='margin-left:60px'><span>alpha beta gamma delta epsilon zeta eta theta iota kappa lambda</span>" +
+      "<div style='width:40px;height:20px;background:#008000'></div></div>" +
+      "<div style='height:20px;background:#ff0000'></div>" +
+      "<div style='clear:both;height:20px;background:#800080'></div></body></html>";
+    const flpPadCbWrapHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px'>" +
+      "<div style='float:left;width:55%;padding:6px;height:30px;background:#0000ff'></div>" +
+      "<div style='display:inline-block;width:45%;height:30px;background:#008000'></div>" +
+      "<div style='height:20px;background:#ff0000'></div></div></body></html>";
+    const flpPadCbPxHtml = flpPadCbWrapHtml.replace("width:55%", "width:110px").replace("width:45%", "width:90px");
+    const flpPadBbSideHtml = flpPadCbWrapHtml.replace("float:left;", "float:left;box-sizing:border-box;");
+    const flpPadBothWrapHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px'>" +
+      "<div style='float:left;width:60%;padding:6px;height:20px;background:#0000ff'></div>" +
+      "<div style='display:inline-block;width:45%;padding:6px;height:20px;background:#008000'></div></div></body></html>";
+    const flpPctArHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px'>" +
+      "<div style='float:left;width:40%;aspect-ratio:1;background:#0000ff'>A</div>" +
+      "<div style='display:inline-block;width:50%;aspect-ratio:1;background:#008000'>B<br>C</div>" +
+      "<div style='height:20px;background:#ff0000'></div></div></body></html>";
+    const flpPctArPxHtml = flpPctArHtml.replace("width:40%", "width:80px").replace("width:50%", "width:100px");
+    const flexPctArHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:center;width:200px'>" +
+      "<div style='width:40%;aspect-ratio:1;background:#0000ff'>A</div>" +
+      "<div style='width:50%;aspect-ratio:1;background:#008000'>B<br>C</div></div>" +
+      "<div style='height:20px;background:#ff0000'></div></body></html>";
+    const flexPctArPxHtml = flexPctArHtml.replace("width:40%", "width:80px").replace("width:50%", "width:100px");
+    const flpPadMaxwFitHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px'>" +
+      "<div style='float:left;width:55%;max-width:98px;padding:6px;height:30px;background:#0000ff'></div>" +
+      "<div style='display:inline-block;width:90px;height:30px;background:#008000'></div></div></body></html>";
+    const flpPadMaxwFitPxHtml = flpPadMaxwFitHtml.replace("width:55%;max-width:98px", "width:98px");
+    const flpAr100Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px'>" +
+      "<div style='float:left;width:100%;aspect-ratio:1;background:#0000ff'>A</div>" +
+      "<div style='display:inline-block;width:40px;height:20px;background:#008000'></div></div></body></html>";
+    const flpAr100PxHtml = flpAr100Html.replace("width:100%", "width:200px");
+    const flexAr100Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:center;width:200px'>" +
+      "<div style='width:100%;aspect-ratio:1;background:#0000ff'>A</div></div></body></html>";
+    const flexAr100PxHtml = flexAr100Html.replace("width:100%", "width:200px");
+    const flexPctMaxwArHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:40%;max-width:50%;aspect-ratio:1;background:#0000ff'>A</div>" +
+      "<div style='width:30%;min-width:60%;height:20px;background:#008000'></div></div></body></html>";
+    const flexPctMaxwArPxHtml = flexPctMaxwArHtml.replace("width:40%;max-width:50%", "width:80px;max-width:100px").replace("width:30%;min-width:60%", "width:60px;min-width:120px");
+    const flexGrowMaxwPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:20%;flex-grow:1;max-width:50%;height:30px;background:#0000ff'></div>" +
+      "<div style='width:40px;height:30px;background:#ff0000'></div></div></body></html>";
+    const flexGrowMaxwPctPxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:100px;height:30px;background:#0000ff'></div>" +
+      "<div style='width:40px;height:30px;background:#ff0000'></div></div></body></html>";
+    const flexGrowRedistHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='flex-grow:1;max-width:25%;height:30px;background:#0000ff'></div>" +
+      "<div style='flex-grow:1;height:30px;background:#008000'></div></div></body></html>";
+    const flexGrowRedistPxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:50px;height:30px;background:#0000ff'></div>" +
+      "<div style='width:150px;height:30px;background:#008000'></div></div></body></html>";
+    const flexAutoMinwPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='min-width:60%;height:30px;background:#0000ff'></div></div></body></html>";
+    const flexAutoMinwPctPxHtml = flexAutoMinwPctHtml.replace("min-width:60%", "width:120px");
+    const fltAutoMinwPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px'>" +
+      "<div style='float:left;min-width:40%;height:30px;background:#0000ff'></div></div></body></html>";
+    const fltAutoMinwPctPxHtml = fltAutoMinwPctHtml.replace("min-width:40%", "width:80px");
+    const cyclicArHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-flow:column wrap;width:max-content;height:100px;background:#008000'>" +
+      "<div style='width:100%;aspect-ratio:1/1;min-height:0px'><div style='float:left;width:50px;height:50px'></div><div style='float:left;width:50px;height:50px'></div></div></div></body></html>";
+    const nestedFlexArHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px;background:#008000'>" +
+      "<div style='display:flex;aspect-ratio:4'><div style='display:flex;aspect-ratio:1'><div><div style='height:100%;aspect-ratio:2'></div></div></div></div></div></body></html>";
+    const gridArSquareHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:absolute;background:#ff0000;width:100px;height:100px;z-index:-1'></div>" +
+      "<div style='display:grid;width:100px;aspect-ratio:1/1'><div style='background:#008000'></div></div></body></html>";
+    const flexShrinkMinHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='flex-basis:80%;min-width:60%;height:30px;background:#0000ff'></div><div style='flex-basis:80%;height:30px;background:#ff0000'></div></div></body></html>";
+    const flexShrinkMinPxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:120px;height:30px;background:#0000ff'></div><div style='width:80px;height:30px;background:#ff0000'></div></div></body></html>";
+    const flexGrowCap10Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='flex-grow:1;max-width:10px;height:30px;background:#0000ff'></div><div style='flex-grow:1;height:30px;background:#008000'></div></div></body></html>";
+    const flexGrowCap10PxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:10px;height:30px;background:#0000ff'></div><div style='width:190px;height:30px;background:#008000'></div></div></body></html>";
+    const flexGrowSub1Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='flex-grow:0.25;height:30px;background:#0000ff'></div><div style='flex-grow:0.25;height:30px;background:#008000'></div></div></body></html>";
+    const flexGrowSub1PxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:50px;height:30px;background:#0000ff'></div><div style='width:50px;height:30px;background:#008000'></div></div></body></html>";
+    const gridArW50Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;aspect-ratio:1/1'>" +
+      "<div style='width:50%;height:30px;background:#0000ff'></div></div></body></html>";
+    const gridArAiStartHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;aspect-ratio:1/1;align-items:start'>" +
+      "<div style='background:#0000ff'>hi</div></div></body></html>";
+    const arSmooth402Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:402px'>" +
+      "<div style='aspect-ratio:2;background:#0000ff'>hi</div></div></body></html>";
+    const flexBaseMinHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='flex-basis:10px;min-width:100px;flex-grow:0.25;height:30px;background:#0000ff'></div><div style='flex-basis:10px;flex-grow:0.25;height:30px;background:#008000'></div></div></body></html>";
+    const flexBaseMinPxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='width:100px;height:30px;background:#0000ff'></div><div style='width:55px;height:30px;background:#008000'></div></div></body></html>";
+    const flexShrink12Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:150px'>" +
+      "<div style='width:120px;flex-shrink:1;height:30px;background:#0000ff'></div><div style='width:120px;flex-shrink:2;height:30px;background:#ff0000'></div></div></body></html>";
+    const flexShrink12PxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:150px'>" +
+      "<div style='width:90px;height:30px;background:#0000ff'></div><div style='width:60px;height:30px;background:#ff0000'></div></div></body></html>";
+    const flexGrow007Html = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='background:#ff0000;height:50px;width:100px'><div style='display:flex;width:190px'><div style='background:#008000;height:50px;flex-grow:0.1;width:90px'></div></div></div>" +
+      "<div style='background:#ff0000;height:50px;width:100px'><div style='display:flex;width:190px'><div style='background:#008000;height:50px;flex-grow:0.05;width:45px'></div><div style='background:#008000;height:50px;flex-grow:0.05;width:45px'></div></div></div></body></html>";
+    const gridMaxH402Html = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:grid;width:402px;aspect-ratio:2;max-height:60px'><div style='background:#0000ff'></div></div><div style='height:10px;background:#ff0000'></div></body></html>";
+    const gridNormalArHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:grid;width:100px;aspect-ratio:1/1'><div style='width:50px;aspect-ratio:1/1;background:#0000ff'></div></div></body></html>";
+    const maxcDefwPcthHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:max-content'>" +
+      "<div style='width:200px;aspect-ratio:2;background:#008000'><div style='height:50%;background:#0000ff'>hi</div></div></div></body></html>";
+    const flexShrinkPadHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:160px'>" +
+      "<div style='width:100px;padding-left:40px;min-width:0;height:20px;background:#0000ff'></div><div style='width:100px;min-width:0;height:20px;background:#ff0000'></div></div></body></html>";
+    const flexShrinkPadPxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:160px'>" +
+      "<div style='width:100px;height:20px;background:#0000ff'></div><div style='width:60px;height:20px;background:#ff0000'></div></div></body></html>";
+    const flexShrinkMarHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:160px'>" +
+      "<div style='width:100px;margin-left:40px;min-width:0;height:20px;background:#0000ff'></div><div style='width:100px;min-width:0;height:20px;background:#ff0000'></div></div></body></html>";
+    const flexAutoMarHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'>" +
+      "<div style='flex:0 0 120px;width:20px;margin-left:auto;height:20px;background:#008000'></div></div></body></html>";
+    const flexNoShrinkOvHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px'>" +
+      "<div style='flex:0 0 140px;height:20px;background:#008000'></div></div></body></html>";
+    const gridGtrStretchArHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:grid;grid-template-rows:100px;align-items:stretch'><div style='width:50px;aspect-ratio:1/4;background:#0000ff'></div></div></body></html>";
+    const gridAselfNormalHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:grid;grid-template-rows:100px;align-items:stretch'><div style='width:50px;aspect-ratio:1;align-self:normal;background:#0000ff'></div></div></body></html>";
+    const gridH100StretchHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:grid;height:100px;align-items:stretch'><div style='width:50px;aspect-ratio:1;background:#0000ff'></div></div></body></html>";
+    const maxcBboxCbhHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:max-content'>" +
+      "<div style='width:200px;aspect-ratio:2;box-sizing:border-box;padding:20px;background:#008000'><div style='height:50%;background:#0000ff'></div></div></div></body></html>";
+    const gridBboxArHtml = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:grid;width:200px;aspect-ratio:2;box-sizing:border-box;padding:20px;background:#008000'><div style='background:#0000ff'></div></div><div style='height:20px;background:#ff0000'></div></body></html>";
+    const flexWideClampHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:1200px'>" +
+      "<div style='flex:1;height:20px;background:#0000ff'></div><div style='flex:1;height:20px;background:#ff0000'></div></div></body></html>";
+    const flexWideClampBlkHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:1200px'><div style='display:flex'>" +
+      "<div style='flex:1;height:20px;background:#0000ff'></div><div style='flex:1;height:20px;background:#ff0000'></div></div></div></body></html>";
+    const gtrBlockNoopHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='grid-template-rows:100px;width:80px;background:#ff0000'>" +
+      "<div style='height:20px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>";
+    const gtrResetNoneHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:100px;grid-template-rows:none'>" +
+      "<div style='height:20px;width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>";
+    const gtrZeroPxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;height:100px;align-items:stretch;grid-template-rows:0px'>" +
+      "<div style='width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>";
+    const gtrPctGridHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;height:200px;grid-template-rows:50%'>" +
+      "<div style='width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>";
+    const gtrItemPctH50Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:100px'>" +
+      "<div style='height:50%;width:50px;background:#008000'></div></div><div style='height:15px;background:#0000ff'></div></body></html>";
+    const gtrOvItemHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:40px'>" +
+      "<div style='height:60px;width:50px;background:#008000'></div></div><div style='height:15px;width:10px;margin-left:70px;background:#0000ff'></div></body></html>";
+    const gtrStretchOvHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:40px;align-items:stretch'>" +
+      "<div style='width:50px;background:#008000'><div style='width:10px;height:60px;background:#ff0000'></div></div></div><div style='height:15px;width:10px;margin-left:70px;background:#0000ff'></div></body></html>";
+    const flexAselfNormalHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;align-items:stretch'>" +
+      "<div style='width:50px;align-self:normal;background:#008000'></div><div style='width:50px;height:100px;background:#ff0000'></div></div></body></html>";
+    const flexBboxNegBaseHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px'>" +
+      "<div style='flex:1 1 0px;min-width:0;box-sizing:border-box;padding-left:20px;height:20px;background:#ff0000'></div>" +
+      "<div style='flex:1 1 0px;min-width:0;height:20px;background:#0000ff'></div></div></body></html>";
+    const floatRule7Html = "<!doctype html><html><body style='margin:0;background:#fff'><div style='float:left;width:500px;height:80px'>" +
+      "<div style='margin-left:100px'><div style='float:left;width:425px;height:10px;background:#0000ff'></div></div></div></body></html>";
+    const floatRule7RefHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='float:left;width:500px;height:80px'>" +
+      "<div style='margin-left:100px'><div style='width:425px;height:10px;background:#0000ff'></div></div></div></body></html>";
+    const gtrInvalidKeepHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:80px;grid-template-rows:40px garbage'>" +
+      "<div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>";
+    const gtrFracPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;height:200px;grid-template-rows:12.5%'>" +
+      "<div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>";
+    const gtrCalcPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;height:200px;grid-template-rows:calc(50% - 10px)'>" +
+      "<div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>";
+    const gtrNestedPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:200px'>" +
+      "<div style='display:grid;width:100px;height:50%;grid-template-rows:50%'><div style='width:50px;height:50%;background:#008000'></div></div>" +
+      "<div style='height:8px;width:8px;background:#0000ff'></div></div></body></html>";
+    const gridAbs015Html = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='position:relative;display:grid;width:200px;height:200px;grid-template-columns:100px 100px;grid-template-rows:100px 100px'>" +
+      "<div style='grid-column:1/2;grid-row:1/2'><div style='position:absolute;grid-column:1/2;grid-row:1/3;width:100%;height:50%;background:#008000'></div></div></div></body></html>";
+    const gridDefItemOvHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:100px'>" +
+      "<div style='width:50px;height:50%;background:#008000'><div style='width:10px;height:60px;background:#ff0000'></div></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>";
+    const gridDefContOvHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;height:40px;grid-template-rows:100px;background:#ff0000'>" +
+      "<div style='width:50px;height:20px;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>";
+    const gridOvfAutoClipHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:40px;overflow:auto'>" +
+      "<div style='width:50px;background:#008000'><div style='width:10px;height:60px;background:#ff0000'></div></div></div><div style='height:8px;width:8px;margin-left:60px;background:#0000ff'></div></body></html>";
+    const flexDefNormalOneHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px'>" +
+      "<div style='width:50px;align-self:normal;background:#008000'></div></div></body></html>";
+    const flexDefStretchOneHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px'>" +
+      "<div style='width:50px;align-self:stretch;background:#008000'></div></div></body></html>";
+    const gridStretchNoArWHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:150px;grid-template-rows:50px;align-items:stretch'>" +
+      "<div style='aspect-ratio:1;background:#008000'></div></div><div style='height:8px;width:8px;background:#0000ff'></div></body></html>";
+    const floatIgnoresFlexHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:400px'>" +
+      "<div style='width:100px;float:left;height:20px;flex:0 0 200px;background:#008000'></div></div></body></html>";
+    const gtrFnBadList = ["40px minmax(garbage)", "40px repeat(garbage)", "40px repeat(1, 20px))", "40px minmax(20px, 30px)(garbage)",
+      "40px [x,y]", "40px [123]", "40px [span]", "40px [auto]", "40px [-1a]", "40px repeat(auto-fit, 1fr)", "40px repeat(auto-fill, auto)",
+      "repeat(auto-fit, 40px) 1fr", "40px repeat(auto-fill, 40px) repeat(auto-fit, 40px)", "40px -0.0001fr", "40px 1.fr", "[a] [b] 40px",
+      "[\\61 uto] 40px", "[\\73 pan] 40px", "[\\69 nitial] 40px", "[revert-layer] 40px", "40px calc(10px)(20px)"];
+    const gtrFnGoodList = [["minmax(30px, 30px)", 30], ["repeat(1, 30px)", 30], ["repeat(+1, 30px)", 30], ["repeat(01, 30px)", 30],
+      ["repeat(1, [a] 30px [b])", 30], ["minmax(50px, 10px)", 50], ["[top] 30px [end]", 30], ["[foo\\,bar] 30px", 30], ["[\\31 foo] 30px", 30],
+      ["[span\\|auto] 30px", 30], ["[auto\\|initial] 30px", 30], ["fit-content(30px)", 20]];
+    const absDefMinHHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative'><div style='height:100px'>" +
+      "<div style='position:absolute;bottom:0;left:0;width:50px;height:50%;min-height:60px;background:#008000'></div></div></div></body></html>";
+    const absDefNestedChildHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative'><div style='height:100px'>" +
+      "<div style='position:absolute;top:0;left:0;width:50px;height:50%'><div style='height:50%;background:#008000'></div></div></div></div></body></html>";
+    const absDefClipHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative'><div style='height:100px'>" +
+      "<div style='position:absolute;top:0;left:0;width:50px;height:50%;overflow:hidden'><div style='width:50px;height:60px;background:#008000'></div></div></div></div></body></html>";
+    const absDefTransHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:120px'>" +
+      "<div style='transform:translate(40px,20px)'><div style='height:24px'></div><div style='position:absolute;bottom:0;right:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>";
+    const absDefCrossCbHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:100px'>" +
+      "<div style='position:absolute;top:0;left:0;width:50px;height:50%;z-index:1;background:#ff0000'></div>" +
+      "<div style='position:relative;height:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#008000'></div></div></div></body></html>";
+    const absGridRowOriginHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px'>" +
+      "<div style='position:absolute;grid-row:1/2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absGridAreaShortHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'>" +
+      "<div style='position:absolute;grid-area:1 / 1 / 2 / 2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absGridAreaLongHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'>" +
+      "<div style='position:absolute;grid-row-start:1;grid-column-start:1;grid-row-end:2;grid-column-end:2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absGridAreaNegHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'>" +
+      "<div style='position:absolute;grid-area:1 / 1 / 2 / -1;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absGridAreaRevHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:80px'>" +
+      "<div style='position:absolute;grid-area:2 / 2 / 1 / 1;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absGridAutoEndHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px'>" +
+      "<div style='position:absolute;grid-row:auto / 2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const flexWrapAcNormalHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;align-content:start;align-content:bogus;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;background:#ff0000'></div><div style='width:50px;background:#008000'></div></div></body></html>";
+    const flexWrapAcCenterHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;align-content:start;align-content:safe center;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;background:#008000'></div></div></body></html>";
+    const flexWrapAcEndHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;align-content:flex-end;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;background:#008000'></div></div></body></html>";
+    const flexSelfStartHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;align-items:center;align-items:self-start;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;background:#008000'></div></div></body></html>";
+    const flexNestedCenterHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:center;width:100px;height:100px'>" +
+      "<div style='display:flex;align-items:center;width:100px;height:100px'><div style='display:flex;flex-wrap:wrap;align-content:center;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;background:#008000'></div></div></div></div></body></html>";
+    const flexNestedAuto8Html = "<!doctype html><html><body style='margin:0;background:#fff'>" +
+      "<div style='display:flex;align-items:center'>".repeat(8) +
+      "<div style='display:flex;flex-wrap:wrap;align-content:center;width:100px;height:100px'><div style='width:50px;background:#008000'><div style='height:20px'></div></div></div>" +
+      "</div>".repeat(8) + "</body></html>";
+    const flexSafeAiOvHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:20px'></div><div style='display:flex;width:100px;height:40px;align-items:start;align-items:safe center'><div style='width:50px;height:60px;background:#008000'></div></div></body></html>";
+    const flexSafeAcOvHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:20px'></div><div style='display:flex;flex-wrap:wrap;width:100px;height:40px;align-content:start;align-content:safe center'><div style='width:50px;height:60px;background:#008000'></div></div></body></html>";
+    const absGridZeroRowHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:0px'><div style='position:absolute;grid-row:1/2;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absGridCol2NegHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding:10px;grid-template-rows:40px;grid-template-columns:30px 50px'><div style='position:absolute;grid-area:1/2/2/-1;top:0;left:0;width:50%;height:50%;background:#008000'></div></div></body></html>";
+    const absFlexOofOrderHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:flex;width:100px;height:100px'><div style='position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#008000'><a href='/green' style='display:block;width:50px;height:50px'>G</a></div><div style='position:relative;width:50px;height:50px'><div style='position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#ff0000'><a href='/red' style='display:block;width:50px;height:50px'>R</a></div></div></div></body></html>";
+    const absGridOofOrderHtml = absFlexOofOrderHtml.replace("display:flex", "display:grid");
+    const trIdentCbHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:180px;height:150px;padding:16px 0 0 20px;box-sizing:border-box'><div style='width:60px;transform:translate(0px,0px)'><div style='height:24px'></div><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>";
+    const trFixedCbHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:180px;height:150px;padding:16px 0 0 20px;box-sizing:border-box'><div style='width:60px;transform:translate(40px,20px)'><div style='height:24px'></div><div style='position:fixed;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>";
+    const trScaleOriginHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:180px;height:150px;padding:16px 0 0 20px;box-sizing:border-box'><div style='width:60px;transform:scale(0.5)'><div style='height:24px'></div><div style='position:absolute;left:0;top:0;width:20px;height:100%;background:#008000'></div></div></div></body></html>";
+    const absStaticInGridHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:200px;grid-template-rows:40px'>" +
+      "<div style='height:20px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></div></body></html>";
+    const absGridAreaRowHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:200px;padding:20px;grid-template-rows:200px'>" +
+      "<div style='grid-row:1/2'><div style='position:absolute;grid-row:1/2;width:50px;height:50%;background:#008000'></div></div></div></body></html>";
+    const absAutoRelBlockHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative'>" +
+      "<div style='height:20px'><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></div></body></html>";
+    const absRootIcbHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:20px'>" +
+      "<div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absNestedPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:200px;grid-template-rows:40px'>" +
+      "<div><div style='position:absolute;top:0;left:0;width:60px;height:50%'><div style='width:50px;height:50%;background:#008000'></div></div></div></div></body></html>";
+    const absPadBoxHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;height:100px;padding-top:20px'>" +
+      "<div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></body></html>";
+    const absAutoGridTrackHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:grid;width:100px;grid-template-rows:200px'>" +
+      "<div><div style='position:absolute;top:0;left:0;width:50px;height:50%;background:#008000'></div></div></div></body></html>";
+    const flexNowrapOvStretchHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px'>" +
+      "<div style='width:50px;height:150px;background:#ff0000'></div><div style='width:50px;align-self:stretch;background:#008000'></div></div></body></html>";
+    const flexNowrapOvDefaultHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px'>" +
+      "<div style='width:50px;height:150px;background:#ff0000'></div><div style='width:50px;background:#008000'></div></div></body></html>";
+    const flexWrapOneLineHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;width:100px;height:100px'>" +
+      "<div style='width:50px;background:#008000'></div></div></body></html>";
+    const flexWrapAcStartHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;align-content:start;align-items:stretch;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;background:#ff0000'></div><div style='width:50px;background:#008000'></div></div></body></html>";
+    const flexWrapStretchPctHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;flex-wrap:wrap;width:100px;height:100px'>" +
+      "<div style='width:50px'><div style='width:50px;height:50%;background:#008000'></div></div></div></body></html>";
+    const flexCrossAutoMarginHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px'>" +
+      "<div style='width:50px;height:20px;margin-top:auto;background:#008000'></div></div></body></html>";
+    const flexRelCoverHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px;background:#008000'>" +
+      "<div style='align-self:stretch;width:100px;height:50px;background:#ff0000'></div></div><div style='position:relative;top:-100px;width:100px;height:50px;background:#008000'></div></body></html>";
+    const flexStretchPctChildHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px;height:100px'>" +
+      "<div style='width:50px'><div style='width:50px;height:50%;background:#008000'></div></div></div></body></html>";
+    const gridScrollRealHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'>" +
+      "<div><div style='width:50px;height:40px;background:#ff0000'></div><div style='width:50px;height:20px;background:#0000ff'></div></div></div></body></html>";
+    const gridScrollUndecHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'>" +
+      "<div><div style='height:80px'><div style='width:50px;height:20px;background:#ff0000'></div></div></div></div></body></html>";
+    const gridScrollUndecClipHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'>" +
+      "<div><div style='height:20px;overflow:hidden'><div style='height:80px'><div style='width:50px;height:20px;background:#ff0000'></div></div></div></div></div></body></html>";
+    const gridScrollClippedHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'>" +
+      "<div style='height:40px;overflow:hidden'><div style='width:50px;height:40px;background:#ff0000'></div><div style='width:50px;height:60px;background:#0000ff'></div></div></div></body></html>";
+    const gridScrollFitHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'>" +
+      "<div style='height:40px;overflow:hidden'><div style='width:50px;height:40px;background:#ff0000'></div></div></div></body></html>";
+    const gridScrollFixedHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;overflow:auto;grid-template-rows:40px'>" +
+      "<div><div style='width:50px;height:40px;background:#008000'></div><div style='position:fixed;top:90px;left:0;width:50px;height:20px;background:#ff0000'></div></div></div></body></html>";
+    const pxRgbW = (buf, w, x, y) => { const o = (y * w + x) * 4; return [buf[o], buf[o + 1], buf[o + 2]]; };
+    const pxRgb = (buf, x, y) => pxRgbW(buf, 128, x, y);
+    const colorBounds = (buf, w, h, r, g, b) => {
+      let count = 0, minX = w, maxX = -1, minY = h, maxY = -1;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        if (buf[o] === r && buf[o + 1] === g && buf[o + 2] === b) {
+          count++;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      return { count, minX, maxX, minY, maxY, bw: count ? maxX - minX + 1 : 0, bh: count ? maxY - minY + 1 : 0 };
+    };
+    for (const [label, inst, fn] of [
+      ["web.wasm", W, "browser_render_web_rgba"],
+      ["full.wasm", F, "browser_render_web_rgba"],
+    ]) {
+      for (const [tag, html, minGreen, vw0] of deepCases) {
+        const vw = vw0 || 128;
+        const cap = vw * 128 * 4;
+        const t0 = performance.now();
+        let px = inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+          inst.callRawBytes(fn, [...u, ...h, BigInt(vw), 128n, 16n, 0n, 0n], inst.frame, cap, cap));
+        const dt = performance.now() - t0;
+        assert.ok(px && px.length === cap, `${label} ${tag} must render cleanly under --wasm-no-tail-call`);
+        assert.ok(dt < 2000, `${label} ${tag} layout must stay linear/bounded (took ${dt.toFixed(1)}ms)`);
+        const meta = inst.callJson("browser_web_meta_json", [], 4096);
+        const ch = (meta && meta.content_h) ? Number(meta.content_h) : 128;
+        if (ch > 128) {
+          const sy = BigInt(Math.max(0, ch - 128));
+          px = inst.callRawBytes("browser_web_scroll_rgba", [sy, BigInt(vw), 128n, 16n], inst.frame, cap, cap);
+          assert.ok(px && px.length === cap, `${label} ${tag} scroll to innermost box must succeed`);
+        }
+        const g = countGreenPx(px);
+        assert.ok(g >= minGreen, `${label} ${tag} innermost box must paint >=${minGreen} green px (got ${g}, ch=${ch})`);
+      }
+      for (const [sub, html] of [["ltr", flpCursorHtml], ["rtl", flpRtlHtml]]) {
+        const flpPx = inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+          inst.callRawBytes(fn, [...u, ...h, 128n, 128n, 16n, 0n, 0n], inst.frame, fbCap, fbCap));
+        assert.deepEqual(pxRgb(flpPx, 10, 40), [0, 0, 255], `${label} ${sub} physical float:left paints blue at (10,40)`);
+        assert.deepEqual(pxRgb(flpPx, 60, 10), [0, 128, 0], `${label} ${sub} paired beside block paints green at (60,10)`);
+        assert.deepEqual(pxRgb(flpPx, 60, 30), [255, 0, 0], `${label} ${sub} flow cursor resumes beside tall float at (60,30)`);
+        assert.deepEqual(pxRgb(flpPx, 60, 60), [255, 255, 255], `${label} ${sub} gap below red beside tall float stays white`);
+        assert.deepEqual(pxRgb(flpPx, 10, 90), [128, 0, 128], `${label} ${sub} clear:both honors float exclusion bottom at (10,90)`);
+      }
+      // Percentage-width float pair must resolve width:% once against container (not twice against slot width) in both side-by-side & wrapped modes.
+      const pctSidePx = inst.withStrings(["https://v12.example.com/", flpPctSideHtml], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 128n, 128n, 16n, 0n, 0n], inst.frame, fbCap, fbCap));
+      assert.deepEqual(pxRgb(pctSidePx, 50, 20), [0, 0, 255], `${label} 50% float:left must reach x=50 (64px wide, not double-applied 32px)`);
+      assert.deepEqual(pxRgb(pctSidePx, 110, 20), [0, 128, 0], `${label} 50% inline-block beside float must reach x=110 (64px wide)`);
+      const pctWrapPx = inst.withStrings(["https://v12.example.com/", flpPctWrapHtml], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 128n, 128n, 16n, 0n, 0n], inst.frame, fbCap, fbCap));
+      assert.deepEqual(pxRgb(pctWrapPx, 65, 10), [0, 0, 255], `${label} wrapped 60% float:left must reach x=65 (76px wide, not 46px)`);
+      assert.deepEqual(pxRgb(pctWrapPx, 70, 30), [0, 128, 0], `${label} wrapped 90px inline-block paints on line 2 at (70,30)`);
+      // Wrapped width-sensitive auto-height float pair: following sibling must resume at painted bottom without overwriting panel content.
+      const wrapCap = 160 * 320 * 4;
+      const wrapPx = inst.withStrings(["https://v12.example.com/", flpWrapNoOverwriteHtml], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 160n, 320n, 16n, 0n, 0n], inst.frame, wrapCap, wrapCap));
+      const gB = colorBounds(wrapPx, 160, 320, 0, 128, 0);
+      const rB = colorBounds(wrapPx, 160, 320, 255, 0, 0);
+      const pB = colorBounds(wrapPx, 160, 320, 128, 0, 128);
+      assert.equal(gB.count, 800, `${label} wrapped float-pair green 40x20 marker must keep all 800 px un-overwritten (got ${gB.count})`);
+      assert.ok(rB.count >= 160 * 20 && rB.minY > gB.maxY, `${label} red successor must start below green marker (rMin=${rB.minY}, gMax=${gB.maxY})`);
+      assert.ok(pB.count >= 160 * 20 && pB.minY > rB.maxY, `${label} purple clear:both must start below red successor (pMin=${pB.minY}, rMax=${rB.maxY})`);
+      // Content-box vs border-box percentage padding + percentage aspect-ratio in float pairs and flex rows.
+      const cap200 = 200 * 160 * 4;
+      const r200 = (html) => Buffer.from(inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 200n, 160n, 16n, 0n, 0n], inst.frame, cap200, cap200)));
+      const cbPx = r200(flpPadCbWrapHtml);
+      assert.ok(cbPx.equals(r200(flpPadCbPxHtml)), `${label} content-box 55%+12px pad float pair must match 110px+12px px control`);
+      const cbB = colorBounds(cbPx, 200, 160, 0, 0, 255), cbG = colorBounds(cbPx, 200, 160, 0, 128, 0);
+      assert.equal(cbB.bw, 122, `${label} content-box 55% + 12px pad must paint 122px wide (got ${cbB.bw})`);
+      assert.ok(cbG.minY > cbB.maxY, `${label} 45% inline-block must wrap below 122px float (gMin=${cbG.minY}, bMax=${cbB.maxY})`);
+      const bbPx = r200(flpPadBbSideHtml);
+      const bbB = colorBounds(bbPx, 200, 160, 0, 0, 255), bbG = colorBounds(bbPx, 200, 160, 0, 128, 0);
+      assert.equal(bbB.bw, 110, `${label} border-box 55% + 12px pad must paint 110px wide (got ${bbB.bw})`);
+      assert.equal(bbG.minY, 0, `${label} border-box 55% + 45% must stay side by side`);
+      assert.equal(bbG.minX, 110, `${label} border-box 45% inline-block must start at x=110`);
+      const bwPx = r200(flpPadBothWrapHtml);
+      const bwB = colorBounds(bwPx, 200, 160, 0, 0, 255), bwG = colorBounds(bwPx, 200, 160, 0, 128, 0);
+      assert.equal(bwB.bw, 132, `${label} wrapped 60%+12px pad float must paint 132px wide (got ${bwB.bw})`);
+      assert.equal(bwG.bw, 102, `${label} wrapped 45%+12px pad inline-block must paint 102px wide (got ${bwG.bw})`);
+      assert.ok(bwG.minY > bwB.maxY, `${label} wrapped padded pair must stay on 2 lines`);
+      const arPx = r200(flpPctArHtml);
+      assert.ok(arPx.equals(r200(flpPctArPxHtml)), `${label} float-pair % aspect-ratio:1 must match pixel-width control`);
+      const arB = colorBounds(arPx, 200, 160, 0, 0, 255), arG = colorBounds(arPx, 200, 160, 0, 128, 0), arR = colorBounds(arPx, 200, 160, 255, 0, 0);
+      assert.deepEqual([arB.bw, arB.bh, arG.bw, arG.bh, arR.minY], [80, 80, 100, 100, 100], `${label} 40%/50% aspect-ratio:1 float pair must paint 80x80 & 100x100 with red at y=100`);
+      const farPx = r200(flexPctArHtml);
+      assert.ok(farPx.equals(r200(flexPctArPxHtml)), `${label} flex align-items:center % aspect-ratio:1 must match pixel-width control`);
+      const farB = colorBounds(farPx, 200, 160, 0, 0, 255), farG = colorBounds(farPx, 200, 160, 0, 128, 0), farR = colorBounds(farPx, 200, 160, 255, 0, 0);
+      assert.deepEqual([farB.bw, farB.bh, farB.minY, farG.bh, farR.minY], [80, 80, 10, 100, 100], `${label} flex center 40%/50% aspect-ratio:1 must center 80x80 at y=10 beside 100x100`);
+      // Padded % float clamped by max-width stays on one line; 100% non-empty aspect-ratio:1 & % min/max-width resolve vs container.
+      const mxFitPx = r200(flpPadMaxwFitHtml);
+      assert.ok(mxFitPx.equals(r200(flpPadMaxwFitPxHtml)), `${label} padded 55% float with max-width:98px must match 98px control`);
+      const mxB = colorBounds(mxFitPx, 200, 160, 0, 0, 255), mxG = colorBounds(mxFitPx, 200, 160, 0, 128, 0);
+      assert.deepEqual([mxB.bw, mxG.minX, mxG.minY], [110, 110, 0], `${label} max-width:98px + 12px pad float (110px) must keep 90px inline-block at (110,0)`);
+      const cap240 = 200 * 240 * 4;
+      const r240 = (html) => Buffer.from(inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 200n, 240n, 16n, 0n, 0n], inst.frame, cap240, cap240)));
+      for (const [sub, html, pxHtml] of [["float-pair", flpAr100Html, flpAr100PxHtml], ["flex-center", flexAr100Html, flexAr100PxHtml]]) {
+        const a100 = r240(html);
+        assert.ok(a100.equals(r240(pxHtml)), `${label} ${sub} non-empty width:100% aspect-ratio:1 must match 200px control`);
+        const a100B = colorBounds(a100, 200, 240, 0, 0, 255);
+        assert.deepEqual([a100B.bw, a100B.bh], [200, 200], `${label} ${sub} width:100% aspect-ratio:1 must paint 200x200`);
+      }
+      const pmPx = r200(flexPctMaxwArHtml);
+      assert.ok(pmPx.equals(r200(flexPctMaxwArPxHtml)), `${label} flex % max-width/min-width must resolve against container width`);
+      const pmB = colorBounds(pmPx, 200, 160, 0, 0, 255), pmG = colorBounds(pmPx, 200, 160, 0, 128, 0);
+      assert.deepEqual([pmB.bw, pmB.bh, pmG.bw], [80, 80, 120], `${label} 40%/max-width:50% aspect-ratio:1 paints 80x80 & 30%/min-width:60% paints 120px`);
+      const gmPx = r200(flexGrowMaxwPctHtml);
+      assert.ok(gmPx.equals(r200(flexGrowMaxwPctPxHtml)), `${label} capped flex-grow:1 item and sibling must match 100px+40px control byte-for-byte`);
+      const gmB = colorBounds(gmPx, 200, 160, 0, 0, 255), gmR = colorBounds(gmPx, 200, 160, 255, 0, 0);
+      assert.deepEqual([gmB.bw, gmR.minX, gmR.bw], [100, 100, 40], `${label} 50%-capped flex-grow item must place 40px sibling at x=100`);
+      const grPx = r200(flexGrowRedistHtml);
+      assert.ok(grPx.equals(r200(flexGrowRedistPxHtml)), `${label} two growing flex siblings must redistribute freed space to 50px+150px`);
+      const grB = colorBounds(grPx, 200, 160, 0, 0, 255), grG = colorBounds(grPx, 200, 160, 0, 128, 0);
+      assert.deepEqual([grB.bw, grG.minX, grG.bw], [50, 50, 150], `${label} capped grower (50px) must redistribute 150px to uncapped sibling`);
+      const amPx = r200(flexAutoMinwPctHtml);
+      assert.ok(amPx.equals(r200(flexAutoMinwPctPxHtml)), `${label} auto-width flex item min-width:60% must match 120px control`);
+      assert.equal(colorBounds(amPx, 200, 160, 0, 0, 255).bw, 120, `${label} auto-width flex min-width:60% must paint 120px`);
+      const fmPx = r200(fltAutoMinwPctHtml);
+      assert.ok(fmPx.equals(r200(fltAutoMinwPctPxHtml)), `${label} auto-width float min-width:40% must match 80px control`);
+      assert.equal(colorBounds(fmPx, 200, 160, 0, 0, 255).bw, 80, `${label} auto-width float min-width:40% must paint 80px`);
+      const cycG = colorBounds(r240(cyclicArHtml), 200, 240, 0, 128, 0);
+      assert.equal(cycG.bh, 100, `${label} cyclic width:100% aspect-ratio inside width:max-content must keep height 100px (got ${cycG.bh})`);
+      const nfaG = colorBounds(r200(nestedFlexArHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([nfaG.bw, nfaG.bh], [200, 50], `${label} nested display:flex aspect-ratio:4 must paint 200x50 green strip`);
+      const garPx = r200(gridArSquareHtml);
+      const garG = colorBounds(garPx, 200, 160, 0, 128, 0), garR = colorBounds(garPx, 200, 160, 255, 0, 0);
+      assert.deepEqual([garG.bw, garG.bh, garR.count], [100, 100, 0], `${label} grid aspect-ratio:1/1 child must stretch to 100x100 green with 0 red px`);
+      const shmPx = r200(flexShrinkMinHtml);
+      assert.ok(shmPx.equals(r200(flexShrinkMinPxHtml)), `${label} flex-shrink with min-width:60% must allocate 120px+80px`);
+      const gc10Px = r200(flexGrowCap10Html);
+      assert.ok(gc10Px.equals(r200(flexGrowCap10PxHtml)), `${label} flex-grow max-width:10px below 16px floor must allocate 10px+190px`);
+      const gs1Px = r200(flexGrowSub1Html);
+      assert.ok(gs1Px.equals(r200(flexGrowSub1PxHtml)), `${label} flex-grow factors summing to 0.5 (<1) must allocate 50px+50px`);
+      const gw50 = colorBounds(r200(gridArW50Html), 200, 160, 0, 0, 255);
+      assert.deepEqual([gw50.bw, gw50.bh], [50, 30], `${label} width:50% height:30px item in 100px aspect-ratio grid must paint 50x30`);
+      const gaiS = colorBounds(r200(gridArAiStartHtml), 200, 160, 0, 0, 255);
+      assert.ok(gaiS.bw === 100 && gaiS.bh > 0 && gaiS.bh < 50, `${label} align-items:start item in 100px aspect-ratio grid must not stretch to 100px (got ${gaiS.bh})`);
+      const cap420 = 420 * 240 * 4;
+      const ar402Px = Buffer.from(inst.withStrings(["https://v12.example.com/", arSmooth402Html], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 420n, 240n, 16n, 0n, 0n], inst.frame, cap420, cap420)));
+      const ar402B = colorBounds(ar402Px, 420, 240, 0, 0, 255);
+      assert.deepEqual([ar402B.bw, ar402B.bh], [402, 201], `${label} auto-width aspect-ratio:2 at 402px must paint 402x201 smoothly without 400px discontinuity`);
+      assert.ok(r200(flexBaseMinHtml).equals(r200(flexBaseMinPxHtml)), `${label} flex-basis:10px with min-width:100px & 0.25 grow must allocate 100px+55px`);
+      assert.ok(r200(flexShrink12Html).equals(r200(flexShrink12PxHtml)), `${label} weighted flex-shrink 1:2 on two 120px items in 150px must allocate 90px+60px`);
+      const fg7Px = r200(flexGrow007Html);
+      const fg7G = colorBounds(fg7Px, 200, 160, 0, 128, 0), fg7R = colorBounds(fg7Px, 200, 160, 255, 0, 0);
+      assert.deepEqual([fg7G.bw, fg7G.bh, fg7R.count], [100, 100, 0], `${label} flex-grow-007 190px flex inside 100px container must cover 100x100 green with 0 red px`);
+      const gm402Px = Buffer.from(inst.withStrings(["https://v12.example.com/", gridMaxH402Html], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 420n, 240n, 16n, 0n, 0n], inst.frame, cap420, cap420)));
+      const gmhB = colorBounds(gm402Px, 420, 240, 0, 0, 255), gmhR = colorBounds(gm402Px, 420, 240, 255, 0, 0);
+      assert.deepEqual([gmhB.bw, gmhB.bh, gmhR.minY], [402, 60, 60], `${label} single-row grid aspect-ratio:2;max-height:60px must clamp stretch to 402x60 above sibling at y=60`);
+      const gnaB = colorBounds(r200(gridNormalArHtml), 200, 160, 0, 0, 255);
+      assert.deepEqual([gnaB.bw, gnaB.bh], [50, 50], `${label} default align-items:normal must not stretch 50px aspect-ratio:1/1 grid item beyond 50x50`);
+      const mdpPx = r200(maxcDefwPcthHtml);
+      const mdpG = colorBounds(mdpPx, 200, 160, 0, 128, 0), mdpB = colorBounds(mdpPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([mdpG.bw, mdpG.maxY + 1, mdpB.bw, mdpB.bh], [200, 100, 200, 50], `${label} definite 200px 2:1 box inside width:max-content must resolve height:50% descendant to 50px`);
+      assert.ok(r200(flexShrinkPadHtml).equals(r200(flexShrinkPadPxHtml)), `${label} flex-shrink must weight inner content bases (100px+60px with 40px padding-left)`);
+      const fsmPx = r200(flexShrinkMarHtml);
+      const fsmB = colorBounds(fsmPx, 200, 160, 0, 0, 255), fsmR = colorBounds(fsmPx, 200, 160, 255, 0, 0);
+      assert.deepEqual([fsmB.minX, fsmB.bw, fsmR.minX, fsmR.bw], [40, 60, 100, 60], `${label} flex-shrink with 40px margin-left must paint 60px@40 + 60px@100`);
+      const famG = colorBounds(r200(flexAutoMarHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([famG.minX, famG.bw], [80, 120], `${label} flex:0 0 120px;width:20px;margin-left:auto must paint 120px at x=80`);
+      const fnoG = colorBounds(r200(flexNoShrinkOvHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fnoG.minX, fnoG.bw], [0, 140], `${label} flex:0 0 140px in 100px row must preserve 140px overflow`);
+      const gsaB = colorBounds(r200(gridGtrStretchArHtml), 200, 160, 0, 0, 255);
+      assert.deepEqual([gsaB.bw, gsaB.bh], [50, 100], `${label} explicit align-items:stretch in 100px grid row must size aspect-ratio:1/4 item to 50x100`);
+      const ganB = colorBounds(r200(gridAselfNormalHtml), 200, 160, 0, 0, 255);
+      assert.deepEqual([ganB.bw, ganB.bh], [50, 50], `${label} explicit align-self:normal must override align-items:stretch on aspect-ratio item (50x50)`);
+      const ghsB = colorBounds(r200(gridH100StretchHtml), 200, 160, 0, 0, 255);
+      assert.deepEqual([ghsB.bw, ghsB.bh], [50, 100], `${label} explicit height:100px grid with align-items:stretch must stretch 50px ratio item to 50x100`);
+      const mbcPx = r200(maxcBboxCbhHtml);
+      const mbcG = colorBounds(mbcPx, 200, 160, 0, 128, 0), mbcB = colorBounds(mbcPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([mbcG.bw, mbcG.bh, mbcB.bw, mbcB.bh], [200, 100, 160, 30], `${label} border-box 200px 2:1 pad 20px parent must resolve height:50% child to 30px`);
+      const gbaPx = r200(gridBboxArHtml);
+      const gbaB = colorBounds(gbaPx, 200, 160, 0, 0, 255), gbaR = colorBounds(gbaPx, 200, 160, 255, 0, 0);
+      assert.deepEqual([gbaB.bw, gbaB.bh, gbaR.minY], [160, 60, 100], `${label} border-box 200px 2:1 pad 20px grid must stretch item to 60px with sibling at y=100`);
+      const cap400 = 400 * 60 * 4;
+      const r400 = (html) => Buffer.from(inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 400n, 60n, 16n, 0n, 0n], inst.frame, cap400, cap400)));
+      const fwcPx = r400(flexWideClampHtml);
+      assert.ok(fwcPx.equals(r400(flexWideClampBlkHtml)), `${label} width:1200px flex container at 400px viewport must clamp identically to block wrapper (200+200)`);
+      const fwcB = colorBounds(fwcPx, 400, 60, 0, 0, 255), fwcR = colorBounds(fwcPx, 400, 60, 255, 0, 0);
+      assert.deepEqual([fwcB.minX, fwcB.bw, fwcR.minX, fwcR.bw], [0, 200, 200, 200], `${label} width:1200px flex row at 400px viewport must fit inside 400px`);
+      const gbnPx = r200(gtrBlockNoopHtml);
+      const gbnR = colorBounds(gbnPx, 200, 160, 255, 0, 0), gbnB = colorBounds(gbnPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gbnR.count, gbnB.minY], [0, 20], `${label} grid-template-rows on display:block must not inflate block height`);
+      const grnB = colorBounds(r200(gtrResetNoneHtml), 200, 160, 0, 0, 255);
+      assert.equal(grnB.minY, 20, `${label} grid-template-rows:none must reset prior fixed track`);
+      const gzpPx = r200(gtrZeroPxHtml);
+      const gzpG = colorBounds(gzpPx, 200, 160, 0, 128, 0), gzpB = colorBounds(gzpPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gzpG.count, gzpB.minY], [0, 100], `${label} grid-template-rows:0px must paint 0 green px above sibling at y=100`);
+      const gpgPx = r240(gtrPctGridHtml);
+      const gpgG = colorBounds(gpgPx, 200, 240, 0, 128, 0), gpgB = colorBounds(gpgPx, 200, 240, 0, 0, 255);
+      assert.deepEqual([gpgG.bw, gpgG.bh, gpgB.minY], [50, 100, 200], `${label} grid-template-rows:50% on 200px grid must resolve to 100px not viewport`);
+      const gipPx = r200(gtrItemPctH50Html);
+      const gipG = colorBounds(gipPx, 200, 160, 0, 128, 0), gipB = colorBounds(gipPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gipG.bw, gipG.bh, gipB.minY], [50, 50, 100], `${label} height:50% inside 100px grid row must paint 50x50 above sibling at y=100`);
+      const goiPx = r200(gtrOvItemHtml);
+      const goiG = colorBounds(goiPx, 200, 160, 0, 128, 0), goiB = colorBounds(goiPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([goiG.bw, goiG.bh, goiB.minY], [50, 60, 40], `${label} 60px item in 40px grid row must overflow while sibling stays at y=40`);
+      const gsoPx = r200(gtrStretchOvHtml);
+      const gsoR = colorBounds(gsoPx, 200, 160, 255, 0, 0), gsoG = colorBounds(gsoPx, 200, 160, 0, 128, 0), gsoB = colorBounds(gsoPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gsoR.bh, gsoG.bh, gsoB.minY], [60, 40, 40], `${label} stretched item in 40px grid row must keep 40px used height with 60px overflowing child`);
+      const fanG = colorBounds(r200(flexAselfNormalHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fanG.bw, fanG.bh], [50, 100], `${label} align-self:normal in flex row must stretch to 50x100`);
+      const fbnPx = r200(flexBboxNegBaseHtml);
+      const fbnR = colorBounds(fbnPx, 200, 160, 255, 0, 0), fbnB = colorBounds(fbnPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([fbnR.bw, fbnB.minX, fbnB.bw], [50, 50, 50], `${label} border-box flex-basis:0px with 20px padding must split 50/50`);
+      const cap600 = 600 * 100 * 4;
+      const r600 = (html) => Buffer.from(inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+        inst.callRawBytes(fn, [...u, ...h, 600n, 100n, 16n, 0n, 0n], inst.frame, cap600, cap600)));
+      const fr7Px = r600(floatRule7Html);
+      assert.ok(fr7Px.equals(r600(floatRule7RefHtml)), `${label} lone 425px float in 400px parent with viewport room must match 425px block reference`);
+      assert.equal(colorBounds(fr7Px, 600, 100, 0, 0, 255).bw, 425, `${label} lone 425px float must paint 425px wide`);
+      const gikPx = r200(gtrInvalidKeepHtml);
+      const gikG = colorBounds(gikPx, 200, 160, 0, 128, 0), gikB = colorBounds(gikPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gikG.bh, gikB.minY], [80, 80], `${label} invalid grid-template-rows suffix must preserve prior 80px track`);
+      const gfpPx = r240(gtrFracPctHtml);
+      const gfpG = colorBounds(gfpPx, 200, 240, 0, 128, 0), gfpB = colorBounds(gfpPx, 200, 240, 0, 0, 255);
+      assert.deepEqual([gfpG.bh, gfpB.minY], [25, 200], `${label} grid-template-rows:12.5% in 200px grid must resolve to exact 25px`);
+      const gcpPx = r240(gtrCalcPctHtml);
+      const gcpG = colorBounds(gcpPx, 200, 240, 0, 128, 0), gcpB = colorBounds(gcpPx, 200, 240, 0, 0, 255);
+      assert.deepEqual([gcpG.bh, gcpB.minY], [90, 200], `${label} grid-template-rows:calc(50% - 10px) in 200px grid must resolve to 90px`);
+      const gnpPx = r240(gtrNestedPctHtml);
+      const gnpG = colorBounds(gnpPx, 200, 240, 0, 128, 0), gnpB = colorBounds(gnpPx, 200, 240, 0, 0, 255);
+      assert.deepEqual([gnpG.bh, gnpB.minY], [25, 100], `${label} height:50% grid with 50% row and 50% item inside 200px parent must paint 25px item and sibling at y=100`);
+      const ga15G = colorBounds(r240(gridAbs015Html), 200, 240, 0, 128, 0);
+      assert.deepEqual([ga15G.bw, ga15G.bh], [100, 100], `${label} positioned-grid-descendant-containing-block-015 must paint 100x100 green square`);
+      const gdiPx = r200(gridDefItemOvHtml);
+      const gdiG = colorBounds(gdiPx, 200, 160, 0, 128, 0), gdiR = colorBounds(gdiPx, 200, 160, 255, 0, 0), gdiB = colorBounds(gdiPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gdiG.bh, gdiR.bh, gdiB.minY], [50, 60, 100], `${label} height:50% grid item in 100px track must stay 50px tall with 60px overflowing child`);
+      const gdcPx = r200(gridDefContOvHtml);
+      const gdcR = colorBounds(gdcPx, 200, 160, 255, 0, 0), gdcB = colorBounds(gdcPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gdcR.bh, gdcB.minY], [40, 40], `${label} height:40px grid with 100px track must keep 40px box height and place sibling at y=40`);
+      const goaPx = r200(gridOvfAutoClipHtml);
+      const goaR = colorBounds(goaPx, 200, 160, 255, 0, 0), goaB = colorBounds(goaPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([goaR.bh, goaB.minY], [40, 40], `${label} overflow:auto on 40px fixed-track grid must clip 60px descendant at 40px`);
+      const fdnPx = r200(flexDefNormalOneHtml);
+      assert.ok(fdnPx.equals(r200(flexDefStretchOneHtml)), `${label} single-item height:100px flex align-self:normal must match align-self:stretch`);
+      const fdnG = colorBounds(fdnPx, 200, 160, 0, 128, 0);
+      assert.deepEqual([fdnG.bw, fdnG.bh], [50, 100], `${label} single-item height:100px flex align-self:normal must stretch to 50x100`);
+      const gsnPx = r200(gridStretchNoArWHtml);
+      const gsnG = colorBounds(gsnPx, 200, 160, 0, 128, 0), gsnB = colorBounds(gsnPx, 200, 160, 0, 0, 255);
+      assert.deepEqual([gsnG.bw, gsnG.bh, gsnB.minY], [150, 50, 50], `${label} stretched aspect-ratio:1 grid item in 150x50 cell must stay 150x50`);
+      const fifG = colorBounds(r600(floatIgnoresFlexHtml), 600, 100, 0, 128, 0);
+      assert.deepEqual([fifG.bw, fifG.bh], [100, 20], `${label} lone float with flex:0 0 200px must honor width:100px`);
+      for (const bad of gtrFnBadList) {
+        const h = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:80px;grid-template-rows:${bad}'><div style='width:50px;background:#008000'></div></div><div style='height:8px;width:8px;margin-left:80px;background:#0000ff'></div></body></html>`;
+        const px = r200(h);
+        const g = colorBounds(px, 200, 160, 0, 128, 0), b = colorBounds(px, 200, 160, 0, 0, 255);
+        assert.deepEqual([g.bh, b.minY], [80, 80], `${label} malformed grid-template-rows '${bad}' must preserve prior 80px track`);
+      }
+      for (const [good, expY] of gtrFnGoodList) {
+        const h = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:80px;grid-template-rows:${good}'><div style='width:50px;height:20px;background:#008000'></div></div><div style='height:8px;width:8px;margin-left:80px;background:#0000ff'></div></body></html>`;
+        const b = colorBounds(r200(h), 200, 160, 0, 0, 255);
+        assert.equal(b.minY, expY, `${label} valid grid-template-rows '${good}' must place sibling at y=${expY}`);
+      }
+      assert.equal(colorBounds(r240(absStaticInGridHtml), 200, 240, 0, 128, 0).bh, 100, `${label} abs height:50% inside static 20px item must use 200px positioned grid CB`);
+      assert.equal(colorBounds(r240(absGridAreaRowHtml), 200, 240, 0, 128, 0).bh, 100, `${label} abs grid-row:1/2 height:50% in padded 200px grid must use 200px track CB (100px, not 120px)`);
+      assert.equal(colorBounds(r240(absAutoRelBlockHtml), 200, 240, 0, 128, 0).bh, 10, `${label} abs height:50% inside auto-height position:relative (20px child) must resolve to 10px`);
+      assert.equal(colorBounds(r240(absRootIcbHtml), 200, 240, 0, 128, 0).bh, 120, `${label} abs height:50% with no positioned ancestor must resolve against 240px ICB (120px)`);
+      assert.equal(colorBounds(r240(absNestedPctHtml), 200, 240, 0, 128, 0).bh, 50, `${label} height:50% grandchild inside abs 50% (100px) must resolve to 50px`);
+      assert.equal(colorBounds(r240(absPadBoxHtml), 200, 240, 0, 128, 0).bh, 60, `${label} direct abs height:50% must resolve against 120px padding box`);
+      assert.equal(colorBounds(r240(absAutoGridTrackHtml), 200, 240, 0, 128, 0).bh, 100, `${label} abs height:50% inside auto-height grid with 200px track must resolve to 100px`);
+      for (const [tag, html] of [["stretch", flexNowrapOvStretchHtml], ["default-normal", flexNowrapOvDefaultHtml]]) {
+        const px = r200(html);
+        const r = colorBounds(px, 200, 160, 255, 0, 0), g = colorBounds(px, 200, 160, 0, 128, 0);
+        assert.deepEqual([r.bh, g.bw, g.bh], [150, 50, 100], `${label} nowrap 100px flex ${tag} with 150px sibling must paint green 50x100`);
+      }
+      const fwlG = colorBounds(r200(flexWrapOneLineHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fwlG.bw, fwlG.bh], [50, 100], `${label} 1-line flex-wrap:wrap height:100px must stretch empty item to 50x100`);
+      const fwaG = colorBounds(r200(flexWrapAcStartHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fwaG.bw, fwaG.bh], [50, 20], `${label} 1-line flex-wrap:wrap align-content:start must keep line height 20px`);
+      const fwpG = colorBounds(r200(flexWrapStretchPctHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fwpG.bw, fwpG.bh], [50, 50], `${label} height:50% inside stretched 1-line wrapped flex item must resolve to 50x50`);
+      const fcmG = colorBounds(r200(flexCrossAutoMarginHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fcmG.minY, fcmG.bh], [80, 20], `${label} margin-top:auto in 100px flex row must push 20px item to y=80`);
+      const frcPx = r200(flexRelCoverHtml);
+      assert.equal(colorBounds(frcPx, 200, 160, 255, 0, 0).count, 0, `${label} position:relative top:-100px cover must paint over red flex items`);
+      assert.equal(colorBounds(frcPx, 200, 160, 0, 128, 0).count, 10000, `${label} position:relative cover must yield solid 100x100 green`);
+      const fspG = colorBounds(r200(flexStretchPctChildHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fspG.bw, fspG.bh], [50, 50], `${label} height:50% inside stretched nowrap flex item must resolve to 50x50`);
+      const admG = colorBounds(r200(absDefMinHHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([admG.minY, admG.bh], [40, 60], `${label} deferred abs bottom:0 height:50% min-height:60px must resolve to 60px at y=40`);
+      assert.equal(colorBounds(r200(absDefNestedChildHtml), 200, 160, 0, 128, 0).bh, 25, `${label} nested height:50% child inside deferred transparent abs height:50% must resolve to 25px`);
+      assert.equal(colorBounds(r200(absDefClipHtml), 200, 160, 0, 128, 0).bh, 50, `${label} deferred abs height:50% overflow:hidden must clip 60px child at 50px`);
+      const adtG = colorBounds(r200(absDefTransHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([adtG.minX, adtG.minY, adtG.bw, adtG.bh], [140, 34, 20, 10], `${label} deferred abs bottom:0 inside translated static ancestor must be translated to (140,34)`);
+      const adcPx = r200(absDefCrossCbHtml);
+      assert.equal(colorBounds(adcPx, 200, 160, 255, 0, 0).count, 0, `${label} later equal-z abs in inner CB must cover earlier deferred abs in outer CB`);
+      assert.equal(colorBounds(adcPx, 200, 160, 0, 128, 0).count, 2500, `${label} cross-CB DOM paint order must leave 50x50 green visible`);
+      const agrG = colorBounds(r200(absGridRowOriginHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([agrG.minX, agrG.minY, agrG.bw, agrG.bh], [0, 10, 50, 20], `${label} padded grid abs grid-row:1/2 top:0 must anchor at row y=10 with height 20px`);
+      const agsBuf = r200(absGridAreaShortHtml);
+      assert.ok(agsBuf.equals(r200(absGridAreaLongHtml)), `${label} grid-area:1/1/2/2 must match the four grid-row/column longhands`);
+      assert.ok(agsBuf.equals(r200(absGridAreaNegHtml)), `${label} grid-area:1/1/2/-1 in 1-col grid must match 1/1/2/2`);
+      assert.ok(agsBuf.equals(r200(absGridAreaRevHtml)), `${label} reversed grid-area:2/2/1/1 must normalize to 1/1/2/2`);
+      const agsG = colorBounds(agsBuf, 200, 160, 0, 128, 0);
+      assert.deepEqual([agsG.minX, agsG.minY, agsG.bw, agsG.bh], [10, 10, 50, 20], `${label} padded grid abs grid-area:1/1/2/2 top:0 left:0 must paint at (10,10) 50x20`);
+      const ageG = colorBounds(r200(absGridAutoEndHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([ageG.minY, ageG.bh], [0, 25], `${label} grid-row:auto/2 in padded 40px-row grid must span 50px (50% = 25px)`);
+      const fwnG = colorBounds(r200(flexWrapAcNormalHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([fwnG.bw, fwnG.bh], [50, 20], `${label} wrap align-content:start + bogus cascade with default align-items:normal must stretch empty item to 50x20`);
+      assert.equal(colorBounds(r200(flexWrapAcCenterHtml), 200, 160, 0, 128, 0).minY, 40, `${label} wrap align-content:safe center must place lone 20px item at y=40`);
+      assert.equal(colorBounds(r200(flexWrapAcEndHtml), 200, 160, 0, 128, 0).minY, 80, `${label} wrap align-content:flex-end must place lone 20px item at y=80`);
+      assert.equal(colorBounds(r200(flexSelfStartHtml), 200, 160, 0, 128, 0).minY, 0, `${label} align-items:self-start must override prior align-items:center to y=0`);
+      assert.equal(colorBounds(r200(flexNestedCenterHtml), 200, 160, 0, 128, 0).minY, 40, `${label} align-content:center nested inside two centered definite flex wrappers must stay at y=40`);
+      assert.equal(colorBounds(r200(flexNestedAuto8Html), 200, 160, 0, 128, 0).minY, 40, `${label} align-content:center nested inside 8 auto-height align-items:center flex wrappers must stay at y=40`);
+      assert.equal(colorBounds(r200(flexSafeAiOvHtml), 200, 160, 0, 128, 0).minY, 20, `${label} align-items:safe center on overflow must fall back to start y=20`);
+      assert.equal(colorBounds(r200(flexSafeAcOvHtml), 200, 160, 0, 128, 0).minY, 20, `${label} align-content:safe center on overflow must fall back to start y=20`);
+      assert.equal(colorBounds(r200(absGridZeroRowHtml), 200, 160, 0, 128, 0).count, 0, `${label} grid-template-rows:0px abs 1/2 height:50% must resolve to 0px`);
+      const agcG = colorBounds(r200(absGridCol2NegHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([agcG.minX, agcG.minY, agcG.bw, agcG.bh], [40, 10, 25, 20], `${label} multi-col grid abs grid-area:1/2/2/-1 width:50% must paint at (40,10) 25x20`);
+      for (const [kTag, kHtml] of [["flex", absFlexOofOrderHtml], ["grid", absGridOofOrderHtml]]) {
+        const kPx = r200(kHtml);
+        assert.equal(colorBounds(kPx, 200, 160, 0, 128, 0).count, 0, `${label} ${kTag} earlier OOF green must be covered by later equal-z red`);
+        if (label === "web.wasm") {
+          const mO = inst.callJson("browser_web_meta_json", [], 4096);
+          const cO = inst.callJson("browser_web_click_dev_json", [BigInt(mO.frame_id), 5n, 5n], 4096);
+          const hO = inst.callJson("browser_web_hover_dev_json", [BigInt(mO.frame_id), 5n, 5n], 4096);
+          assert.ok(cO.nav_url.endsWith("/red") && hO.href.endsWith("/red"), `${label} ${kTag} live click & hover must resolve later /red link`);
+        }
+      }
+      const triG = colorBounds(r200(trIdentCbHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([triG.minX, triG.minY, triG.bw, triG.bh], [60, 30, 20, 10], `${label} identity translate(0px,0px) must still establish CB at (60,30)`);
+      const trfG = colorBounds(r200(trFixedCbHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([trfG.minX, trfG.minY, trfG.bw, trfG.bh], [100, 50, 20, 10], `${label} position:fixed inside translate(40px,20px) must bind to transformed CB at (100,50)`);
+      const trsG = colorBounds(r200(trScaleOriginHtml), 200, 160, 0, 128, 0);
+      assert.deepEqual([trsG.minX, trsG.minY, trsG.bw, trsG.bh], [35, 22, 10, 12], `${label} scale(0.5) must scale abs descendant about parent origin to (35,22) 10x12`);
+      assert.ok(r200(gridScrollClippedHtml).equals(r200(gridScrollFitHtml)), `${label} clipped inner overflow:hidden must not paint phantom outer scrollbar`);
+      if (label === "web.wasm") {
+        const scReal0 = r200(gridScrollRealHtml);
+        const mReal = inst.callJson("browser_web_meta_json", [], 4096);
+        const scReal1 = Buffer.from(inst.callRawBytes("browser_web_scroll_at_dev_rgba", [BigInt(mReal.frame_id), 10n, 10n, 0n, 80n, 200n, 160n, 16n, 0n], inst.frame, cap200, cap200));
+        assert.equal(colorBounds(scReal0, 200, 160, 0, 0, 255).count, 0, "web.wasm real overflow must clip blue initially");
+        assert.deepEqual([colorBounds(scReal1, 200, 160, 0, 0, 255).minY, colorBounds(scReal1, 200, 160, 0, 0, 255).bh], [20, 20], "web.wasm real overflow scroll must reveal exact bottom 20px blue");
+        const scUnd0 = r200(gridScrollUndecHtml);
+        const mUnd = inst.callJson("browser_web_meta_json", [], 4096);
+        const scUnd1 = Buffer.from(inst.callRawBytes("browser_web_scroll_at_dev_rgba", [BigInt(mUnd.frame_id), 10n, 10n, 0n, 80n, 200n, 160n, 16n, 0n], inst.frame, cap200, cap200));
+        assert.equal(colorBounds(scUnd0, 200, 160, 255, 0, 0).count, 1000, "web.wasm undecorated 80px box red child must paint initially");
+        assert.equal(colorBounds(scUnd1, 200, 160, 255, 0, 0).count, 0, "web.wasm undecorated 80px overflow scroll must scroll top 20px red out of view");
+        for (const [stag, html] of [["clipped", gridScrollClippedHtml], ["fixed", gridScrollFixedHtml], ["undec-clipped", gridScrollUndecClipHtml]]) {
+          const b0 = r200(html);
+          const ms = inst.callJson("browser_web_meta_json", [], 4096);
+          const b1 = Buffer.from(inst.callRawBytes("browser_web_scroll_at_dev_rgba", [BigInt(ms.frame_id), 10n, 10n, 0n, 80n, 200n, 160n, 16n, 0n], inst.frame, cap200, cap200));
+          assert.ok(b0.equals(b1), `web.wasm ${stag} descendant must not create phantom scroll`);
+        }
+      }
+      for (const [tag, html] of [
+        ["64-div", "<!doctype html><html><body>" + "<div>".repeat(64) + "ok" + "</div>".repeat(64) + "</body></html>"],
+        ["65-flex-mixed", mkDeep(65, "<div style='display:flex'>x", "</div>")],
+      ]) {
+        const pxOver = inst.withStrings(["https://v12.example.com/", html], (u, h) =>
+          inst.callRawBytes(fn, [...u, ...h, 128n, 128n, 16n, 0n, 0n], inst.frame, fbCap, fbCap));
+        assert.ok(pxOver && pxOver.length === fbCap, `${label} ${tag} over-depth DOM must not trap`);
+      }
+    }
 
     // Regression: tail-recursive findings-to-json in media.wasm and full.wasm must serialize many security findings in O(1) Wasm32 stack.
     const manyImgs = Array.from({ length: 80 }, (_, k) => `(img :src "http://127.0.0.1/${k}.png")`).join(" ");
     const manyFindingsAml = `(aml 1 (head (title "ManyFindings") (caps none)) (view (page ${manyImgs})))`;
-    const F = new AlienWasm(fullCand.inst.exports);
     for (const [label, inst] of [["media.wasm", M], ["full.wasm", F]]) {
       const auditTxt = inst.withStrings([manyFindingsAml], (s) =>
         inst.callJson("browser_audit_aml_json", [...s], 65536));
@@ -988,7 +1665,7 @@ async function v17ShellGuards() {
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), false, "consumed one-shot click token cannot replay");
   const h = mod.homeHtml();
   assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V18 home must remain 100% script/SVG-free");
-  assert.ok(h.includes("378 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
+  assert.ok(h.includes("360.0 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
   // Live Wasm E2E for scroll->tap, find->scroll (highlights stay), and find->form-edit (content_rev bumps, highlights hidden).
   const webPath = process.env.ALIEN_WEB_WASM || "";
   if (webPath && fs.existsSync(webPath)) {
@@ -1158,6 +1835,7 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
     const stObj = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, stN)));
     assert.equal(stObj.version, "18.0");
     assert.equal(stObj.lean4_theorems, 850);
+    assert.equal(stObj.security_assertions, 1729);
     assert.equal(stObj.imgdec_sandbox_64m, true);
     const alloc = (s) => { const bs = TE.encode(s); const p = we.alien_wasm_alloc(bs.length || 1); new Uint8Array(we.memory.buffer, p, bs.length).set(bs); return [p, BigInt(bs.length)]; };
     const u = alloc("https://v18.example/");
@@ -1202,6 +1880,1113 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
     const hSvg = alloc("<!doctype html><html><body><svg width='24' height='24'><rect width='24' height='24' fill='#0ea5e9'/></svg></body></html>");
     assert.equal(Number(we.browser_render_web_rgba(...u, ...hSvg, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
     assert.equal(Number(we.browser_web_has_inline_media()), 1, "SVG page triggers lazy imgdec load");
+    // Scrolled fixed & stuck-sticky inputs over a normal-flow textarea must report outer kind="input" & doc-coord info.y=160 in BOTH devClick & legacy click!
+    const hFxOverTa = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:150px'></div><textarea name='bg' style='width:120px;height:80px'></textarea><div style='position:fixed;top:60px;left:0;width:120px;height:40px'><input name='fx' style='width:120px;height:40px'></div><div style='height:400px'></div></body></html>";
+    const hStOverTa = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:80px'></div><div style='position:sticky;top:60px;width:120px;height:40px'><input name='st' style='width:120px;height:40px'></div><div style='height:30px'></div><textarea name='bg' style='width:120px;height:80px'></textarea><div style='height:400px'></div></body></html>";
+    for (const hSrc of [hFxOverTa, hStOverTa]) {
+      const hPtr = alloc(hSrc);
+      assert.equal(Number(we.browser_render_web_rgba(...u, ...hPtr, 200n, 200n, 16n, 100n, 0n, fb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const fm = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_meta_json(jp, 8192n)))));
+      const dc = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(fm.frame_id), 30n, 75n, jp, 8192n)))));
+      const lc = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_json(30n, 75n, 100n, jp, 8192n)))));
+      assert.equal(dc.kind, "input"); assert.equal(dc.info.kind, "input"); assert.equal(dc.info.y, 160);
+      assert.equal(lc.kind, "input"); assert.equal(lc.info.kind, "input"); assert.equal(lc.info.y, 160);
+    }
+    // Scrolled <select> inside overflow:auto (both with a preceding select and alone) reports exact changed ctl & new value!
+    const hTwoSel = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:160px;height:80px;overflow:auto'><select name='s1'><option value='a1'>A1</option><option value='a2'>A2</option></select><div style='height:130px'></div><select name='s2'><option value='b1'>B1</option><option value='b2'>B2</option></select><div style='height:80px'></div></div></body></html>";
+    const hOneSel = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:160px;height:80px;overflow:auto'><div style='height:172px'></div><select name='s2'><option value='b1'>B1</option><option value='b2'>B2</option></select><div style='height:80px'></div></div></body></html>";
+    for (const hSrc of [hTwoSel, hOneSel]) {
+      const hPtr = alloc(hSrc);
+      assert.equal(Number(we.browser_render_web_rgba(...u, ...hPtr, 200n, 120n, 16n, 0n, 0n, fb, BigInt(200 * 120 * 4))), 200 * 120 * 4);
+      const fm0 = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_meta_json(jp, 8192n)))));
+      assert.equal(Number(we.browser_web_scroll_at_dev_rgba(BigInt(fm0.frame_id), 80n, 40n, 0n, 172n, 200n, 120n, 16n, 0n, fb, BigInt(200 * 120 * 4))), 200 * 120 * 4);
+      const fm1 = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_meta_json(jp, 8192n)))));
+      const sc = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(fm1.frame_id), 10n, 10n, jp, 8192n)))));
+      assert.equal(sc.changed, true);
+      assert.equal(sc.kind, "select");
+      assert.equal(sc.info.kind, "select");
+      assert.equal(sc.info.ctl, sc.hit_id.replace(/^__select:/, ""), "info.ctl must match exact changed select hit_id");
+      assert.equal(sc.info.value, "b2", "info.value must reflect newly cycled option");
+      assert.ok(sc.info.y <= 10 && sc.info.y + sc.info.h > 10, `presented [y, y+h) must cover clicked y=10, got ${sc.info.y}..${sc.info.y + sc.info.h}`);
+    }
+    // DPR 2 scrolled <select> under half-transparent fixed gradient: (100,110) occluded, (101,110) cycles select with ZERO CSS-integer re-hit-test!
+    const hSelGrad = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:40px'></div><div style='width:160px;height:80px;overflow:auto'><div style='height:172px'></div><select name='s2' style='width:120px;height:40px'><option value='b1'>B1</option><option value='b2'>B2</option></select><div style='height:80px'></div></div><div style='position:fixed;top:40px;left:0;width:100px;height:40px;background:linear-gradient(to right,#0000ff 0%,#0000ff 50%,transparent 50%,transparent 100%)'></div></body></html>";
+    const fb2 = we.alien_wasm_alloc(400 * 360 * 4);
+    const sgPtr = alloc(hSelGrad);
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...sgPtr, 200n, 180n, 32n, 0n, 0n, fb2, BigInt(400 * 360 * 4))), 400 * 360 * 4);
+    const sgM0 = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_meta_json(jp, 8192n)))));
+    assert.equal(Number(we.browser_web_scroll_at_dev_rgba(BigInt(sgM0.frame_id), 240n, 120n, 0n, 172n, 200n, 180n, 32n, 0n, fb2, BigInt(400 * 360 * 4))), 400 * 360 * 4);
+    const sgM1 = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_meta_json(jp, 8192n)))));
+    const sgBl = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(sgM1.frame_id), 100n, 110n, jp, 8192n)))));
+    assert.equal(sgBl.changed, false); assert.equal(sgBl.kind, "none");
+    const sgHv = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_hover_dev_json(BigInt(sgM1.frame_id), 101n, 110n, jp, 8192n)))));
+    assert.equal(sgHv.interactive, true);
+    const sgEx = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(sgM1.frame_id), 101n, 110n, jp, 8192n)))));
+    assert.equal(sgEx.changed, true, "DPR 2 (101,110) exposed scrolled select must cycle");
+    assert.equal(sgEx.kind, "select");
+    assert.equal(sgEx.info.kind, "select");
+    assert.equal(sgEx.info.ctl, sgEx.hit_id.replace(/^__select:/, ""));
+    assert.equal(sgEx.info.value, "b2");
+    // Warm-cache font-metrics parity: devClick MUST relayout with metrics atlases (`m0/m1/m2`), matching legacy click width & repainted hit edge at DPR 1 & 2!
+    const fSans = fs.readFileSync("examples/alien_browser/web/fonts/sans.ttf");
+    const fBold = fs.readFileSync("examples/alien_browser/web/fonts/bold.ttf");
+    const fMono = fs.readFileSync("examples/alien_browser/web/fonts/mono.ttf");
+    const hAcc = "<!doctype html><html><body style='margin:0;background:#fff'><details><summary>éééééééééééééééé</summary><p>Body</p></details></body></html>";
+    for (const dq of [16n, 32n]) {
+      const sc = Number(dq) / 16;
+      const mkInst = () => {
+        const inst = new WebAssembly.Instance(wm, {}).exports;
+        const jp0 = inst.alien_wasm_alloc(8192), fb0 = inst.alien_wasm_alloc(200 * sc * 120 * sc * 4);
+        const putB = (buf) => { const p = inst.alien_wasm_alloc(buf.length); new Uint8Array(inst.memory.buffer, p, buf.length).set(buf); return [p, BigInt(buf.length)]; };
+        const putS = (s) => putB(new TextEncoder().encode(s));
+        assert.equal(Number(inst.browser_load_font(0n, ...putB(fSans))), 0);
+        assert.equal(Number(inst.browser_load_font(1n, ...putB(fBold))), 0);
+        assert.equal(Number(inst.browser_load_font(2n, ...putB(fMono))), 0);
+        const u0 = putS("https://example.com/acc"), h0 = putS(hAcc);
+        assert.equal(Number(inst.browser_render_web_rgba(...u0, ...h0, 200n, 120n, dq, 0n, 0n, fb0, BigInt(200 * sc * 120 * sc * 4))), 200 * sc * 120 * sc * 4);
+        const meta = () => JSON.parse(TD.decode(new Uint8Array(inst.memory.buffer, jp0, Number(inst.browser_web_meta_json(jp0, 8192n)))));
+        const repaint = () => assert.equal(Number(inst.browser_web_scroll_rgba(0n, 200n, 120n, dq, fb0, BigInt(200 * sc * 120 * sc * 4))), 200 * sc * 120 * sc * 4);
+        return { inst, jp0, meta, repaint };
+      };
+      const dI = mkInst(), lI = mkInst();
+      const fid0 = BigInt(dI.meta().frame_id);
+      const dc = JSON.parse(TD.decode(new Uint8Array(dI.inst.memory.buffer, dI.jp0, Number(dI.inst.browser_web_click_dev_json(fid0, BigInt(8 * sc), BigInt(20 * sc), dI.jp0, 8192n)))));
+      const lc = JSON.parse(TD.decode(new Uint8Array(lI.inst.memory.buffer, lI.jp0, Number(lI.inst.browser_web_click_json(8n, 20n, 0n, lI.jp0, 8192n)))));
+      assert.equal(dc.changed, true); assert.equal(lc.changed, true);
+      assert.equal(dc.info.w, lc.info.w, `devClick relayout width must match legacy metrics-atlas width at dq=${dq}`);
+      dI.repaint(); lI.repaint();
+      const edgeX = BigInt(dc.info.w * sc), edgeY = BigInt(20 * sc);
+      const dh = JSON.parse(TD.decode(new Uint8Array(dI.inst.memory.buffer, dI.jp0, Number(dI.inst.browser_web_hover_dev_json(BigInt(dI.meta().frame_id), edgeX, edgeY, dI.jp0, 8192n)))));
+      const lh = JSON.parse(TD.decode(new Uint8Array(lI.inst.memory.buffer, lI.jp0, Number(lI.inst.browser_web_hover_dev_json(BigInt(lI.meta().frame_id), edgeX, edgeY, lI.jp0, 8192n)))));
+      assert.equal(dh.interactive, false, `repainted devClick edge pixel must not expand at dq=${dq}`);
+      assert.equal(dh.interactive, lh.interactive);
+    }
+    // Deferred bottom-anchored abs descendant reachability at max scroll: `content_h == 433` and all 25 rows painted at max scroll!
+    const hBotDesc = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:100px'><div style='position:absolute;bottom:-100px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div><div style='height:80px'></div></div></body></html>";
+    const bdInst = new WebAssembly.Instance(wm, {}).exports;
+    const bdJp = bdInst.alien_wasm_alloc(8192), bdFb = bdInst.alien_wasm_alloc(200 * 200 * 4);
+    const bdPut = (s) => { const b = new TextEncoder().encode(s), p = bdInst.alien_wasm_alloc(b.length); new Uint8Array(bdInst.memory.buffer, p, b.length).set(b); return [p, BigInt(b.length)]; };
+    assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/bd"), ...bdPut(hBotDesc), 200n, 200n, 16n, 0n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+    const bdMeta = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_meta_json(bdJp, 8192n)))));
+    assert.equal(bdMeta.content_h, 433, "deferred bottom descendant must extend content_h to 433");
+    assert.equal(Number(bdInst.browser_web_scroll_rgba(BigInt(bdMeta.content_h - 200), 200n, 200n, 16n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+    const bdPx = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 200 * 4);
+    let greenRows = 0;
+    for (let y = 0; y < 200; y++) { const o = (y * 200 + 10) * 4; if (bdPx[o] === 0 && bdPx[o + 1] === 128 && bdPx[o + 2] === 0) greenRows++; }
+    assert.equal(greenRows, 25, "all 25 rows of deferred-bottom descendant must be visible at max scroll");
+    // Equal-range transparent doubly-nested clip-escaping abs grandchild (both outer-blue & outer-transparent) must paint all 25 rows at max scroll!
+    for (const [bg, vh] of [["background:#0000ff", 200], ["", 100]]) {
+      const hEq = `<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:100px'><div style='position:absolute;bottom:-100px;left:0;width:40px;height:30px;${bg}'><div style='position:absolute;top:0;left:0;width:40px;height:30px'><div style='overflow:hidden;height:30px'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div><div style='height:80px'></div></div></body></html>`;
+      const nBytes = 200 * vh * 4;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/eq"), ...bdPut(hEq), 200n, BigInt(vh), 16n, 0n, 0n, bdFb, BigInt(nBytes))), nBytes);
+      const eqM = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_meta_json(bdJp, 8192n)))));
+      assert.equal(eqM.content_h, 433, `equal-range transparent abs grandchild content_h must be 433 (bg=${bg})`);
+      assert.equal(Number(bdInst.browser_web_scroll_rgba(BigInt(eqM.content_h - vh), 200n, BigInt(vh), 16n, bdFb, BigInt(nBytes))), nBytes);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, nBytes);
+      let gRows = 0;
+      for (let y = 0; y < vh; y++) { const o = (y * 200 + 10) * 4; if (px[o] === 0 && px[o + 1] === 128 && px[o + 2] === 0) gRows++; }
+      assert.equal(gRows, 25, `equal-range transparent abs grandchild must paint all 25 rows at max scroll (bg=${bg})`);
+    }
+    // Narrow (<16px) flex OOF children: 10px centered -> x=45..54, 8px flex-end -> x=92..99!
+    for (const [jc, w, x0] of [["center", 10, 45], ["flex-end", 8, 92]]) {
+      const hFlx = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;justify-content:${jc};width:100px'><div style='position:absolute;width:${w}px;height:10px;background:#008000'></div></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/fn"), ...bdPut(hFlx), 200n, 100n, 16n, 0n, 0n, bdFb, BigInt(200 * 100 * 4))), 200 * 100 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 100 * 4);
+      const isG = (x) => { const o = (5 * 200 + x) * 4; return px[o] === 0 && px[o + 1] === 128 && px[o + 2] === 0; };
+      assert.equal(isG(x0 - 1), false); assert.equal(isG(x0), true); assert.equal(isG(x0 + w - 1), true); assert.equal(isG(x0 + w), false);
+    }
+    // Narrow `position:fixed;margin:auto` in flex row: no double auto-margin centering (10px center -> 45..54, 8px flex-end -> 92..99)!
+    for (const [jc, w, x0] of [["center", 10, 45], ["flex-end", 8, 92]]) {
+      const hFx = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;justify-content:${jc};width:100px'><div style='position:fixed;margin:auto;width:${w}px;height:10px;background:#008000'></div></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/fxm"), ...bdPut(hFx), 200n, 100n, 16n, 0n, 0n, bdFb, BigInt(200 * 100 * 4))), 200 * 100 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 100 * 4);
+      const isG = (x) => { const o = (5 * 200 + x) * 4; return px[o] === 0 && px[o + 1] === 128 && px[o + 2] === 0; };
+      assert.equal(isG(x0 - 1), false); assert.equal(isG(x0), true); assert.equal(isG(x0 + w - 1), true); assert.equal(isG(x0 + w), false);
+    }
+    // Zero-dy deferred bottom (spacer before subtree) AND explicit top:150px under static overflow:hidden must preserve content_h=433 & 25 green rows at max scroll!
+    for (const anc of ["bottom:-100px", "top:150px"]) {
+      const hZ = `<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:100px'><div style='height:80px'></div><div style='position:absolute;${anc};left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:0;left:0;width:40px;height:30px'><div style='overflow:hidden;height:30px'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/z0"), ...bdPut(hZ), 200n, 200n, 16n, 0n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const zm = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_meta_json(bdJp, 8192n)))));
+      assert.equal(zm.content_h, 433, `escaped abs (${anc}) must keep content_h=433`);
+      assert.equal(Number(bdInst.browser_web_scroll_rgba(BigInt(zm.content_h - 200), 200n, 200n, 16n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 200 * 4);
+      let gRows = 0;
+      for (let y = 0; y < 200; y++) { const o = (y * 200 + 10) * 4; if (px[o] === 0 && px[o + 1] === 128 && px[o + 2] === 0) gRows++; }
+      assert.equal(gRows, 25, `escaped abs (${anc}) must paint all 25 green rows at max scroll`);
+    }
+    // Static overflow:auto containing an escaping abs parent (top:150px) + nested abs child (top:250px): content_h=433 & 25 green rows at max scroll!
+    const hNa = "<!doctype html><html><body style='margin:0;background:#fff'><div style='width:120px;height:60px;overflow:auto'><div style='position:absolute;top:150px;left:0;width:40px;height:30px;background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></body></html>";
+    assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/naov"), ...bdPut(hNa), 200n, 200n, 16n, 0n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+    const naM = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_meta_json(bdJp, 8192n)))));
+    assert.equal(naM.content_h, 433, "static overflow:auto -> escaping abs parent -> nested abs child must keep content_h=433");
+    assert.equal(Number(bdInst.browser_web_scroll_rgba(BigInt(naM.content_h - 200), 200n, 200n, 16n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+    const naPx = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 200 * 4);
+    let naRows = 0;
+    for (let y = 0; y < 200; y++) { const o = (y * 200 + 10) * 4; if (naPx[o] === 0 && naPx[o + 1] === 128 && naPx[o + 2] === 0) naRows++; }
+    assert.equal(naRows, 25, "nested abs descendant inside static overflow:auto must paint all 25 rows at max scroll");
+    // Active static overflow:hidden AND active static overflow:auto (with 100px in-flow content activating clip) must paint all 25 green rows, while inner overflow:hidden on abs parent must clip (0 rows, content_h=200)!
+    for (const [wrap, ov, extra, innerOv, wantH, wantRows] of [
+      ["", "hidden", "", "", 433, 25],
+      ["position:relative", "auto", "<div style='height:100px'></div>", "", 433, 25],
+      ["", "auto", "<div style='height:100px'></div>", "", 433, 25],
+      ["", "hidden", "", "overflow:hidden;", 200, 0],
+    ]) {
+      const hAct = `<!doctype html><html><body style='margin:0;background:#fff'><div style='${wrap}'><div style='width:120px;height:60px;overflow:${ov}'>${extra}<div style='position:absolute;top:150px;left:0;width:40px;height:30px;${innerOv}background:#0000ff'><div style='position:absolute;top:250px;left:0;width:40px;height:25px;background:#008000'></div></div></div></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.com/act"), ...bdPut(hAct), 200n, 200n, 16n, 0n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const actM = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_meta_json(bdJp, 8192n)))));
+      assert.equal(actM.content_h, wantH, `active clip (${ov}/${innerOv}) content_h must be ${wantH}`);
+      assert.equal(Number(bdInst.browser_web_scroll_rgba(BigInt(Math.max(0, actM.content_h - 200)), 200n, 200n, 16n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 200 * 4);
+      let rows = 0;
+      for (let y = 0; y < 200; y++) { const o = (y * 200 + 10) * 4; if (px[o] === 0 && px[o + 1] === 128 && px[o + 2] === 0) rows++; }
+      assert.equal(rows, wantRows, `active clip (${ov}/${innerOv}) must paint ${wantRows} green rows`);
+    }
+    // Round 54 pins in Cold Web Wasm32: (1) order-modified flex + irrelevant abspos sibling paint/hover/click;
+    // (2) single-pass flex static-Y abspos (immediate & deferred); (3) nowrap flex:1 1 50% shrink;
+    // (4) justify-content:safe center fitting abspos; (5) malformed transform no CB; (6) transformed overflow:hidden clip.
+    {
+      const hOrd = "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:flex;width:120px;height:100px'><div style='position:relative;order:2;width:0;height:100px'><a href='https://example.test/green' style='display:block;position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#008000;color:#008000'>G</a></div><div style='position:relative;order:1;width:0;height:100px'><a href='https://example.test/red' style='display:block;position:absolute;top:0;left:0;width:50px;height:50px;z-index:1;background:#ff0000;color:#ff0000'>R</a></div><div style='position:absolute;top:80px;left:80px;width:1px;height:1px'></div></div></body></html>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.test/ord"), ...bdPut(hOrd), 200n, 120n, 16n, 0n, 0n, bdFb, BigInt(200 * 120 * 4))), 200 * 120 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 120 * 4);
+      const o25 = (25 * 200 + 25) * 4;
+      assert.ok(px[o25] === 0 && px[o25 + 1] === 128 && px[o25 + 2] === 0, "order-modified flex + irrelevant OOF must paint green");
+      const fid = BigInt(JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_meta_json(bdJp, 8192n))))).frame_id);
+      const hv = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_hover_dev_json(fid, 4n, 4n, bdJp, 8192n)))));
+      assert.equal(hv.href, "https://example.test/green", "hover must hit order:2 green link");
+      const cl = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_click_dev_json(fid, 4n, 4n, bdJp, 8192n)))));
+      assert.equal(cl.nav_url, "https://example.test/green", "click must hit order:2 green link");
+    }
+    for (const [tag, html, gx0, gy0, gw, gh] of [
+      ["static-y-def", "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:100px'><div style='display:flex;height:100px;align-items:center'><div style='width:50px;height:20px'><div style='position:absolute;left:0;width:50px;height:20px;min-height:20%;background:#008000'></div></div></div></div></body></html>", 0, 40, 50, 20],
+      ["safe-center-abs", "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;display:flex;width:100px;justify-content:safe center'><div style='position:absolute;top:0;width:50px;height:20px;background:#008000'></div></div></body></html>", 25, 0, 50, 20],
+      ["bad-transform", "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:scale(1px)'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>", 168, 166, 20, 10],
+      ["tr-clip-trans", "<!doctype html><html><body style='margin:0;background:#fff'><div style='margin:16px 0 0 20px;width:60px;height:24px;overflow:hidden;transform:translate(40px,20px)'><div style='position:absolute;left:40px;top:0;width:50px;height:24px;background:#008000'></div></div></body></html>", 100, 36, 20, 24],
+      ["tr-clip-scale", "<!doctype html><html><body style='margin:0;background:#fff'><div style='margin:16px 0 0 20px;width:60px;height:24px;overflow:hidden;transform:scale(0.5)'><div style='position:absolute;left:40px;top:0;width:50px;height:24px;background:#008000'></div></div></body></html>", 55, 22, 10, 12],
+      ["tr-em-valid", "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:translate(1em)'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>", 76, 30, 20, 10],
+      ["tr-calc-scale", "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:scale(calc(1 + 0))'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>", 60, 30, 20, 10],
+      ["tr-calc-rot", "<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:188px;height:176px'><div style='margin:16px 0 0 20px;width:60px;height:24px;transform:rotate(calc(0deg + 0deg))'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000'></div></div></div></body></html>", 60, 30, 20, 10],
+    ]) {
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.test/" + tag), ...bdPut(html), 200n, 200n, 16n, 0n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 200 * 4);
+      let cnt = 0, mnX = 999, mnY = 999, mxX = -1, mxY = -1;
+      for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) {
+        const o = (y * 200 + x) * 4;
+        if (px[o] === 0 && px[o + 1] === 128 && px[o + 2] === 0) { cnt++; if (x < mnX) mnX = x; if (y < mnY) mnY = y; if (x > mxX) mxX = x; if (y > mxY) mxY = y; }
+      }
+      assert.deepEqual([mnX, mnY, mxX - mnX + 1, mxY - mnY + 1, cnt], [gx0, gy0, gw, gh, gw * gh], `Cold Web R54/R56 pin ${tag} exact green box`);
+    }
+    // R56 Cold Web pins: extreme Flex order (200002 vs 200001) + overlapping Grid order + clipped hover_info
+    for (const [label, html, hx, hy] of [
+      ["flex-ext-ord", "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;position:relative;width:200px;height:100px'><div style='order:200002;width:50px;height:50px'><a href='https://example.test/green' style='position:absolute;left:10px;top:10px;width:60px;height:60px;background:#008000;color:#008000'>GGGG</a></div><div style='order:200001;width:50px;height:50px'><a href='https://example.test/red' style='position:absolute;left:10px;top:10px;width:60px;height:60px;background:#ff0000;color:#ff0000'>RRRR</a></div><div style='position:absolute;left:190px;top:90px;width:1px;height:1px'></div></div></body></html>", 15, 15],
+      ["grid-ord", "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:60px 60px;position:relative;width:200px;height:100px'><a href='https://example.test/green' style='order:2;position:relative;left:-60px;display:block;width:60px;height:60px;background:#008000;color:#008000'>GGGG</a><a href='https://example.test/red' style='order:1;display:block;width:60px;height:60px;background:#ff0000;color:#ff0000'>RRRR</a></div></body></html>", 10, 10],
+    ]) {
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://example.test/" + label), ...bdPut(html), 200n, 100n, 16n, 0n, 0n, bdFb, BigInt(200 * 100 * 4))), 200 * 100 * 4);
+      const hv = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_hover_info_json(BigInt(hx), BigInt(hy), bdJp, 8192n)))));
+      assert.equal(hv.href, "https://example.test/green", `Cold Web R56 ${label} hover`);
+    }
+    // R57/R58/R59 Cold Web pins: exact absolute coords (never vacuously "none"=="none") for em, affine, piecewise, fractional % lists, and Grid auto-repeat siblings
+    const r57Tr = (tv, fs, bw = 60) => {
+      const h = `<!doctype html><html><body style="margin:0;background:#fff"><div style="position:relative;width:188px;height:176px"><div style="font-size:${fs};margin:16px 0 0 20px;width:${bw}px;height:24px;transform:${tv}"><div style="position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000"></div></div></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://r57.test/tr"), ...bdPut(h), 200n, 200n, 16n, 0n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 200 * 200 * 4);
+      for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) {
+        const i = (y * 200 + x) * 4;
+        if (px[i] < 20 && px[i + 1] > 100 && px[i + 2] < 20) return `${x},${y}`;
+      }
+      return "none";
+    };
+    assert.equal(r57Tr("translate(calc(50% + 5px))", "16px"), "95,30", "Cold Web calc(50%+5px) == x=95");
+    assert.equal(r57Tr("translate(1em)", "32px"), "92,30", "Cold Web translate(1em)@32px == x=92");
+    assert.equal(r57Tr("translate(calc(min(50%, 20px) + 5px))", "16px"), "85,30", "Cold Web min(50%,20px)+5px == x=85");
+    assert.equal(r57Tr("translate(calc(max(50%, 40px) - 5px))", "16px"), "95,30", "Cold Web max(50%,40px)-5px == x=95");
+    assert.equal(r57Tr("translate(max(10px, 50%))", "16px"), "90,30", "Cold Web max(10px,50%) == x=90");
+    assert.equal(r57Tr("translate(clamp(10px, 50%, 20px))", "16px"), "80,30", "Cold Web clamp(10px,50%,20px) == x=80");
+    assert.equal(r57Tr("translate(50%) translate(50%)", "16px", 61), "122,30", "Cold Web 61px 2x translate(50%) == x=122");
+    assert.equal(r57Tr(Array(16).fill("translate(1%)").join(" "), "16px", 61), "70,30", "Cold Web 61px 16x translate(1%) == x=70");
+    const r59GtrH = (gtr2) => {
+      const h = `<!doctype html><html><body style="margin:0;background:#fff"><div style="display:grid;width:60px;background:#008000;grid-template-rows:17px;grid-template-rows:${gtr2}"><div style="height:5px"></div></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://r59.test/gtr"), ...bdPut(h), 100n, 80n, 16n, 0n, 0n, bdFb, BigInt(100 * 80 * 4))), 100 * 80 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 100 * 80 * 4);
+      let mnY = 999, mxY = -1;
+      for (let y = 0; y < 80; y++) for (let x = 0; x < 100; x++) { const i = (y * 100 + x) * 4; if (px[i] === 0 && px[i + 1] === 128 && px[i + 2] === 0) { if (y < mnY) mnY = y; if (y > mxY) mxY = y; } }
+      return mxY >= mnY ? mxY - mnY + 1 : 0;
+    };
+    assert.equal(r59GtrH("repeat(2, 18px) repeat(auto-fill, 16px)"), 52, "Cold Web Grid fixed-repeat+auto-fill renders 52px");
+    assert.equal(r59GtrH("repeat(2, 18px) repeat(auto-fill, minmax(16px, 1fr))"), 52, "Cold Web Grid fixed-repeat+auto-fill minmax renders 52px");
+    assert.equal(r59GtrH("repeat(2, 1fr) repeat(auto-fill, 16px)"), 17, "Cold Web Grid flexible-repeat+auto-fill rejected");
+    assert.equal(r57Tr(Array(10).fill("translate(10%)").join(" "), "16px", 61), "122,30", "Cold Web 10x translate(10%) on 61px box == x=122");
+    assert.equal(r57Tr(Array(10).fill("translate(calc(min(10%, 40px)))").join(" "), "16px", 61), "122,30", "Cold Web 10x translate(calc(min(10%,40px))) on 61px == x=122");
+    const r60Tr25X = (tv) => {
+      const html = `<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:25px;width:25px;height:10px;background:#008000;transform:${tv}'></div></body></html>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://v18.example/r60t"), ...bdPut(html), 100n, 40n, 16n, 0n, 0n, bdFb, BigInt(100 * 40 * 4))), 100 * 40 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, 100 * 40 * 4);
+      for (let x = 0; x < 100; x++) { const i = (5 * 100 + x) * 4; if (px[i] === 0 && px[i + 1] === 128 && px[i + 2] === 0) return x; }
+      return -1;
+    };
+    assert.equal(r60Tr25X("translate(-6.1035%) translate(-6.1035%)"), 22, "Cold Web -6.1035% on 25px avoids -99999 sentinel");
+    assert.equal(r60Tr25X("translate(-6.1036%) translate(-6.1036%)"), 22, "Cold Web -6.1036% on 25px matches -6.1035%");
+    const r60Tr900X = (tv) => {
+      const html = `<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:350px;width:900px;height:10px;background:#008000;transform:${tv}'></div></body></html>`;
+      const fb9 = bdInst.alien_wasm_alloc(1280 * 40 * 4);
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://v18.example/r60b"), ...bdPut(html), 1280n, 40n, 16n, 0n, 0n, fb9, BigInt(1280 * 40 * 4))), 1280 * 40 * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, fb9, 1280 * 40 * 4);
+      let gx = -1;
+      for (let x = 0; x < 1280; x++) { const i = (5 * 1280 + x) * 4; if (px[i] === 0 && px[i + 1] === 128 && px[i + 2] === 0) { gx = x; break; } }
+      bdInst.alien_wasm_free(fb9, 1280 * 40 * 4);
+      return gx;
+    };
+    assert.equal(r60Tr900X("translateX(-33.3333%)"), 51, "Cold Web single-op translateX(-33.3333%) on 900px uses exact border-box path");
+    assert.equal(r60Tr900X("translateX(-33.3333%) translateX(0px)"), 51, "Cold Web multi-op translateX(-33.3333%) matches single-op");
+    assert.equal(r60Tr900X("translateX(calc(-100% / 3))"), 50, "Cold Web translateX(calc(-100%/3)) on 900px == x=50");
+    const r61Box = (html, w, h, rgb) => {
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://v18.example/r61"), ...bdPut(html), BigInt(w), BigInt(h), 16n, 0n, 0n, bdFb, BigInt(w * h * 4))), w * h * 4);
+      const px = new Uint8Array(bdInst.memory.buffer, bdFb, w * h * 4);
+      let x0 = w, y0 = h, x1 = -1, y1 = -1;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        if (px[i] === rgb[0] && px[i + 1] === rgb[1] && px[i + 2] === rgb[2]) { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; }
+      }
+      return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+    };
+    const r61Tr64 = (tv) => r61Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:10px;width:64px;height:20px;background:#008000;transform:${tv}'></div></body></html>`, 120, 40, [0, 128, 0]).x;
+    assert.equal(r61Tr64("translate(0.501%) translate(0.501%) translate(0.5605%)"), 11, "Cold Web exact p8 3-term % sum == +1px");
+    assert.equal(r61Tr64("translate(-0.501%) translate(-0.501%) translate(-0.5605%)"), 9, "Cold Web exact p8 negated 3-term % sum == -1px");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:17px;grid-auto-rows:9px'><div style='background:#008000'></div><div style='background:#0000ff'></div></div></body></html>", 120, 40, [0, 0, 255]), { x: 0, y: 17, w: 100, h: 9 }, "Cold Web explicit gtr 17px not overridden by gar 9px");
+    const r61SpanHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:17px 23px;row-gap:4px'><div style='grid-row:span 2;background:#008000'></div><div style='height:10px;background:#0000ff'></div></div></body></html>";
+    assert.equal(r61Box(r61SpanHtml, 120, 80, [0, 128, 0]).h, 44, "Cold Web grid-row: span 2 stretches to 44px");
+    assert.equal(r61Box(r61SpanHtml, 120, 80, [0, 0, 255]).y, 48, "Cold Web grid-row: span 2 reserves cells so sibling starts at y=48");
+    const r61KeepHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:20px 30px 40px'><div style='grid-row:1 / span 2;background:#0000ff'></div></div><div style='width:100px;height:10px;background:#008000'></div></body></html>";
+    assert.equal(r61Box(r61KeepHtml, 120, 140, [0, 0, 255]).h, 50, "Cold Web 20/30/40 1/span 2 item == 50px");
+    assert.equal(r61Box(r61KeepHtml, 120, 140, [0, 128, 0]).y, 90, "Cold Web 20/30/40 1/span 2 preserves all 90px explicit tracks");
+    assert.ok(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:200px;grid-template-columns:repeat(auto-fill, 10px) ${"repeat(1, ".repeat(150)}10px${")".repeat(150)}'><div style='height:10px;background:#008000'></div></div></body></html>`, 200, 30, [0, 128, 0]), "Cold Web depth-150 nested repeat() does not trap");
+    assert.equal(r61Box("<!doctype html><html><head><style>@media (min-width=a|max-width: 9999px) { div { background: #008000 } } @media (device-hover: hover) { div { background: #008000 } }</style></head><body style='margin:0;background:#fff'><div style='width:20px;height:20px'></div></body></html>", 60, 40, [0, 128, 0]), null, "Cold Web rejects kw-code injection and device-hover");
+    assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:auto;grid-auto-rows:50px'><div style='height:9px;background:#008000'></div><div style='background:#0000ff'></div></div><div style='height:10px;background:#ff0000'></div></body></html>", 120, 120, [255, 0, 0]).y, 59, "Cold Web explicit auto row not overridden by grid-auto-rows");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px'><div style='height:20px;background:#008000'></div><div style='grid-column:1;grid-row:1 / 3;height:50px;background:#0000ff'></div></div></body></html>", 200, 80, [0, 128, 0]), { x: 100, y: 0, w: 100, h: 20 }, "Cold Web §8.5 definite span reserves cell before earlier auto item");
+    assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:20px auto;row-gap:4px'><div style='grid-column:1;grid-row:1 / span 2;background:#0000ff'></div><div style='grid-column:2;grid-row:2;height:30px;background:#008000'></div></div></body></html>", 200, 80, [0, 0, 255]).h, 54, "Cold Web span over fixed+auto row stretches to 54px");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px'><div style='grid-row:-2;background:#008000'></div></div></body></html>", 120, 100, [0, 128, 0]), { x: 0, y: 50, w: 100, h: 40 }, "Cold Web grid-row:-2 resolves to last explicit track");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px;grid-template-areas:\"top\" \"bottom\"'><div style='grid-area:bottom;background:#008000'></div></div></body></html>", 120, 80, [0, 128, 0]), { x: 0, y: 20, w: 100, h: 30 }, "Cold Web named grid-area preserves row placement");
+    assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px;height:20px;background:#008000;transform:translateX(2500%) translateX(-2490%)'></div></body></html>", 200, 40, [0, 128, 0]).x, 20, "Cold Web clamps translate list only after final sum");
+    const r63M1a = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>";
+    const r63M1b = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div></body></html>";
+    assert.deepEqual(r61Box(r63M1a, 220, 140, [0, 128, 0]), r61Box(r63M1b, 220, 140, [0, 128, 0]), "Cold Web §12.5 spanning rows are DOM-order independent");
+    assert.equal(r61Box(r63M1a, 220, 140, [0, 128, 0]).y, 90, "Cold Web §12.5 spanning rows equalize to y=90");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:20px auto;row-gap:4px'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2;background:#0000ff'></div></div></body></html>", 220, 80, [0, 0, 255]), { x: 100, y: 24, w: 100, h: 36 }, "Cold Web single-row sibling stretches in span-grown auto row");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 100, y: 0, w: 80, h: 20 }, "Cold Web row-locked item creates implicit column via grid-auto-columns");
+    assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px;grid-auto-rows:10px;row-gap:4px'><div style='grid-row:-5;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>", 120, 140, [0, 128, 0]).y, 112, "Cold Web grid-row:-5 creates leading implicit row");
+    assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px;grid-auto-rows:10px;row-gap:4px'><div style='grid-row:span 2 / 1;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>", 120, 140, [0, 128, 0]).y, 126, "Cold Web grid-row:span 2 / 1 creates two leading implicit rows");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:[first] 20px [middle] 30px [last]'><div style='grid-row:middle / last;background:#0000ff'></div></div></body></html>", 120, 80, [0, 0, 255]), { x: 0, y: 20, w: 100, h: 30 }, "Cold Web named row lines resolve middle / last");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;grid-column:span 2;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 280, 40, [255, 0, 0]), { x: 0, y: 0, w: 180, h: 20 }, "Cold Web row-locked auto-column span 2 spans explicit + implicit column");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-column:span 2;background:#ff0000'></div></div></body></html>", 220, 40, [255, 0, 0]), { x: 0, y: 0, w: 180, h: 20 }, "Cold Web auto-placed auto-column span 2 spans 180px");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:200px;grid-template-columns:1fr;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 120, y: 0, w: 80, h: 20 }, "Cold Web implicit column participates in 1fr sizing (120/80)");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style=\"display:grid;grid-template:[first] 'top' 20px [middle] 'bottom' 30px [last] / 100px\"><div style='grid-row:middle / last;background:#0000ff'></div></div></body></html>", 120, 80, [0, 0, 255]), { x: 0, y: 20, w: 100, h: 30 }, "Cold Web quoted grid-template preserves row sizes and named lines");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto'><div style='height:20px;background:#ff0000'></div><div style='background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 100, y: 0, w: 100, h: 20 }, "Cold Web empty sibling stretches in ordinary monotonic auto row");
+    assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto'><div style='background:#0000ff'></div><div style='height:20px;background:#ff0000'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 0, y: 0, w: 100, h: 20 }, "Cold Web empty sibling stretches first in swapped DOM order");
+    {
+      const f3p = "<div style='display:flex'><div style='height:1px'></div><div style='flex:1'>".repeat(3), f3s = "</div></div>".repeat(3);
+      const f3a = `<!doctype html><html><body style='margin:0;background:#fff'>${f3p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div>${f3s}</body></html>`;
+      const f3b = `<!doctype html><html><body style='margin:0;background:#fff'>${f3p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div>${f3s}</body></html>`;
+      assert.equal(r61Box(f3a, 280, 140, [0, 128, 0]).y, 90, "Cold Web §12.5 spanning rows hold inside 3 nested flex rows (AB)");
+      assert.equal(r61Box(f3b, 280, 140, [0, 128, 0]).y, 90, "Cold Web §12.5 spanning rows hold inside 3 nested flex rows (BA)");
+      const g4p = "<div style='display:grid;grid-template-columns:10px 1fr'><div style='grid-row:1 / span 2;height:1px'></div><div>".repeat(4), g4s = "</div></div>".repeat(4);
+      const g4a = `<!doctype html><html><body style='margin:0;background:#fff'>${g4p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div>${g4s}</body></html>`;
+      const g4b = `<!doctype html><html><body style='margin:0;background:#fff'>${g4p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div>${g4s}</body></html>`;
+      assert.equal(r61Box(g4a, 240, 140, [0, 0, 255]).y, 30, "Cold Web G4 4-level measuring grid keeps span y=30 (AB)");
+      assert.equal(r61Box(g4b, 240, 140, [0, 0, 255]).y, 30, "Cold Web G4 4-level measuring grid keeps span y=30 (BA)");
+      const g4nm1 = `<!doctype html><html><body style='margin:0;background:#fff'>${g4p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto 20px 30px'><div style='height:100px;background:#008000'></div><div style='background:#ff0000'></div><div style='grid-row:2 / span 2;background:#0000ff'></div></div>${g4s}</body></html>`;
+      assert.equal(r61Box(g4nm1, 240, 160, [0, 0, 255]).h, 50, "Cold Web G4 fixed multi-row span after auto row keeps exact h=50");
+      assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-columns:100px;grid-template-rows:20px;column-gap:10px;grid-auto-columns:1fr'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 160, 40, [255, 0, 0]), { x: 0, y: 0, w: 100, h: 20 }, "Cold Web implicit 1fr + gap never shrinks fixed explicit column");
+      assert.deepEqual(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:200px;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:0.5fr'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 100, y: 0, w: 50, h: 20 }, "Cold Web implicit 0.5fr honors §12.7.1 max(1fr, sum) -> 50px");
+      const m20 = "<main>" + "<div style='height:3px;background:#ccc'></div>".repeat(20) + "</main>";
+      const r66NavS = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='background:#ff0000'><div style='height:15px;background:#00ff00'></div><div style='height:15px;background:#ffff00'></div></aside>${m20}</div></body></html>`;
+      assert.deepEqual(r61Box(r66NavS, 160, 80, [255, 255, 0]), { x: 0, y: 15, w: 80, h: 15 }, "Cold Web short-sibling stretch must never stretch aside children");
+      assert.deepEqual(r61Box(r66NavS, 160, 80, [255, 0, 0]), { x: 0, y: 30, w: 80, h: 30 }, "Cold Web short-sibling aside background must still reach y=60");
+      const m150 = "<main>" + "<div style='height:1px;background:#ccc'></div>".repeat(130) + "</main>";
+      const r66Nav = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='background:#ff0000'><div style='height:20px;background:#00ff00'></div><div style='height:20px;background:#ffff00'></div></aside>${m150}</div></body></html>`;
+      assert.deepEqual(r61Box(r66Nav, 160, 150, [255, 255, 0]), { x: 0, y: 20, w: 80, h: 20 }, "Cold Web giant-sibling stretch must never stretch aside children");
+      assert.deepEqual(r61Box(r66Nav, 160, 150, [255, 0, 0]), { x: 0, y: 40, w: 80, h: 90 }, "Cold Web giant-sibling aside background must still reach y=130");
+      const r66Mh140 = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='min-height:140px;background:#ff0000'></aside>${m150}</div><div style='height:10px;background:#00ff00'></div></body></html>`;
+      assert.equal(r61Box(r66Mh140, 160, 160, [255, 0, 0]).h, 140, "Cold Web min-height:140px aside must not double to 280px");
+      assert.equal(r61Box(r66Mh140, 160, 160, [0, 255, 0]).y, 140, "Cold Web footer below min-height:140px aside must sit cleanly at y=140");
+      assert.equal(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='max-height:60px;background:#ff0000'></aside>${m150}</div></body></html>`, 160, 150, [255, 0, 0]).h, 60, "Cold Web max-height:60px aside must clamp stretch at 60px");
+      assert.equal(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='margin-top:10px;border-top:4px solid #00ff00;background:#ff0000'></aside>${m150}</div></body></html>`, 160, 150, [0, 255, 0]).y, 10, "Cold Web margin-top border-top must stay at y=10");
+      assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:60px 60px;grid-template-rows:20px auto'><div style='grid-row:2;grid-column:1;background:#ff0000'></div><div style='grid-row:1;grid-column:1;height:20px;background:#00ff00'></div><div style='grid-row:2;grid-column:2;height:60px;background:#0000ff'></div></div></body></html>", 160, 100, [255, 0, 0]).h, 60, "Cold Web non-consecutive auto-row items past fixed row must still stretch");
+      assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-auto-columns:80px;grid-auto-columns:0fr'><div style='grid-row:1;height:20px;background:#ff0000'></div><div style='grid-row:1;height:20px;background:#0000ff'></div></div></body></html>", 160, 40, [0, 0, 255]), null, "Cold Web grid-auto-columns:0fr must resolve to 0px");
+      const d4o = "<div style='display:grid;grid-template-columns:4px 1fr'><div style='height:40px;background:#0000ff'></div><div style='overflow:hidden'>".repeat(4), d4c = "</div></div>".repeat(4);
+      assert.equal(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'>${d4o}<div style='height:50%;background:#00ff00'></div>${d4c}</body></html>`, 160, 60, [0, 255, 0]).h, 20, "Cold Web depth-4 overflow:hidden grid must preserve 50%-height child (20px)");
+      assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><div style='display:flex;flex-direction:column;justify-content:flex-end;background:#ff0000'><div style='height:30px;background:#00ff00'></div></div><div style='height:150px'></div></div></body></html>", 160, 160, [0, 255, 0]).y, 120, "Cold Web stretched flex-direction:column flex-end must place child at y=120");
+      assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:stretch'><div style='width:80px;display:flex;flex-direction:column;justify-content:center;background:#ff0000'><div style='height:30px;background:#00ff00'></div></div><div style='width:80px;height:150px'></div></div></body></html>", 160, 160, [0, 255, 0]).y, 60, "Cold Web stretched flex-direction:column center must place child at y=60");
+      const rp4o = "<div style='display:flex'><div style='position:relative;flex:1'>".repeat(4), rp4c = "</div><div style='width:10px;flex:none;height:150px'></div></div>".repeat(4);
+      assert.equal(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'>${rp4o}<div style='display:flex'><div style='width:30px;height:80px'></div><div style='width:40px;background:#0000ff;transform:translateX(60px)'></div></div>${rp4c}</body></html>`, 160, 100, [0, 0, 255]).x, 90, "Cold Web depth-4 stretched transform:translateX(60px) must stay transformed");
+      assert.equal(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'>${rp4o}<div style='display:flex'><div style='width:30px;height:80px'></div><div style='width:40px;background:#0000ff;position:relative'><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div></div>${rp4c}</body></html>`, 160, 100, [255, 0, 0]).y, 70, "Cold Web depth-4 stretched position:relative bottom:0 abspos must land at y=70");
+      const wf4k = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:stretch'>${"<div style='width:1px;flex-shrink:0;background:#ff0000'></div>".repeat(4000)}<div style='width:1px;height:80px;flex-shrink:0;background:#00ff00'></div></div></body></html>`;
+      const twf = performance.now();
+      assert.equal(r61Box(wf4k, 160, 100, [255, 0, 0]).h, 80, "Cold Web 4,000-item wide flex line must stretch to h=80");
+      assert.ok(performance.now() - twf < 2000, "Cold Web 4,000-item wide flex line must stay O(N) linear (<2s)");
+      // R68 Cold Web pins (fresh Wasm instance so earlier 4k/20k test allocs do not pollute heap)
+      const r68Inst = new WebAssembly.Instance(wm, {}).exports;
+      const r68Fb = r68Inst.alien_wasm_alloc(200 * 240 * 4);
+      const r68Box = (html, w, h, rgb) => {
+        const ub = TE.encode("https://v18.example/r68"), hb = TE.encode(html);
+        const up = r68Inst.alien_wasm_alloc(ub.length), hp = r68Inst.alien_wasm_alloc(hb.length);
+        new Uint8Array(r68Inst.memory.buffer, up, ub.length).set(ub);
+        new Uint8Array(r68Inst.memory.buffer, hp, hb.length).set(hb);
+        assert.equal(Number(r68Inst.browser_render_web_rgba(up, BigInt(ub.length), hp, BigInt(hb.length), BigInt(w), BigInt(h), 16n, 0n, 0n, r68Fb, BigInt(w * h * 4))), w * h * 4);
+        r68Inst.alien_wasm_free(up, ub.length); r68Inst.alien_wasm_free(hp, hb.length);
+        const px = new Uint8Array(r68Inst.memory.buffer, r68Fb, w * h * 4);
+        let x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (px[i] === rgb[0] && px[i + 1] === rgb[1] && px[i + 2] === rgb[2]) { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; }
+        }
+        return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+      };
+      // R68 Cold Web pins: batched O(N) KRowFix scale(1,0.5) scaling, 767/768 threshold stability, equal-z DOM paint order, KFinish negative-h0, visible wide transform/flex rows, and 1k-div bottom:0
+      const scRow = (n) => `<!doctype html><html><body style='margin:0;background:#fff'>${"<div></div>".repeat(2 * n)}<div style='display:flex;width:160px'>${"<div style='width:1px;flex-shrink:0;background:#ff0000;transform:scale(1,0.5)'></div>".repeat(n)}<div style='width:1px;height:80px;flex-shrink:0;background:#0000ff'></div></div></body></html>`;
+      const tSc1 = performance.now();
+      assert.deepEqual(r68Box(scRow(1000), 160, 100, [255, 0, 0]), { x: 0, y: 20, w: 160, h: 40 }, "Cold Web batched KRowFix 1k scale(1,0.5) flex row exact");
+      const dtSc1 = performance.now() - tSc1;
+      const tSc2 = performance.now();
+      assert.deepEqual(r68Box(scRow(2000), 160, 100, [255, 0, 0]), { x: 0, y: 20, w: 160, h: 40 }, "Cold Web batched KRowFix 2k scale(1,0.5) flex row exact");
+      const dtSc2 = performance.now() - tSc2;
+      assert.ok(dtSc2 < Math.max(1500, dtSc1 * 3.5), `Cold Web KRowFix 2k/1k scaling must stay linear (1k=${dtSc1.toFixed(1)}ms 2k=${dtSc2.toFixed(1)}ms)`);
+      const ztr = "<div style='width:0;flex-shrink:0;transform:translateX(5px)'></div>";
+      for (const k of [767, 768]) {
+        assert.deepEqual(r68Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px'><div style='width:20px;flex-shrink:0;background:#ff0000;transform:translateX(5px)'></div>${ztr.repeat(k)}<div style='width:40px;height:80px;flex-shrink:0;background:#0000ff'></div></div></body></html>`, 100, 100, [255, 0, 0]), { x: 5, y: 0, w: 20, h: 80 }, `Cold Web translateX red box stays 80px across ${k} siblings`);
+        assert.deepEqual(r68Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:100px'><div style='width:20px;flex-shrink:0;position:relative'><div style='position:absolute;bottom:0;left:0;width:20px;height:10px;background:#ff0000'></div></div>${ztr.repeat(k)}<div style='width:40px;height:80px;flex-shrink:0;background:#0000ff'></div></div></body></html>`, 100, 100, [255, 0, 0]), { x: 0, y: 70, w: 20, h: 10 }, `Cold Web bottom:0 red child stays at y=70 across ${k} siblings`);
+      }
+      for (const [wrap, rh] of [["display:flex", "40px"], ["display:grid;grid-template-columns:50px 50px", "50%"]]) {
+        const hEz = `<!doctype html><html><body style='margin:0;background:#fff'><div style='${wrap}'><div style='width:50px;position:relative'><div style='position:absolute;left:0;top:0;width:40px;height:${rh};z-index:1;background:#ff0000'></div></div><div style='width:50px;height:80px;position:relative'><div style='position:absolute;left:-50px;top:0;width:40px;height:40px;z-index:1;background:#0000ff'></div></div></div></body></html>`;
+        assert.equal(r61Box(hEz, 100, 100, [255, 0, 0]), null, `Cold Web equal-z later blue must cover earlier red (${wrap})`);
+        assert.deepEqual(r61Box(hEz, 100, 100, [0, 0, 255]), { x: 0, y: 0, w: 40, h: 40 }, `Cold Web equal-z blue wins (${wrap})`);
+      }
+      assert.equal(r61Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='height:100px'></div><div style='position:relative;display:flex;flex-direction:column;justify-content:flex-end;min-height:100px;background:#0000ff'><div style='margin-top:-50px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div></body></html>", 200, 220, [0, 255, 0]).y, 180, "Cold Web KFinish negative-h0 keeps flex-end child at y=180");
+      assert.deepEqual(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:stretch'><div style='width:40px;flex-shrink:0;transform:translateX(10px);background:#0000ff'></div>${"<div style='width:1px;flex-shrink:0;transform:translateX(1px);background:#ff0000'></div>".repeat(2000)}<div style='width:1px;height:80px;flex-shrink:0;background:#00ff00'></div></div></body></html>`, 160, 100, [0, 0, 255]), { x: 10, y: 0, w: 31, h: 80 }, "Cold Web wide 2k transformed row keeps left visible blue box painted");
+      const tFl4k = performance.now();
+      assert.equal(r61Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:stretch'>${"<div style='width:1px;flex-shrink:0;display:flex;background:#ff0000'><div></div></div>".repeat(4000)}<div style='width:1px;height:80px;flex-shrink:0;background:#00ff00'></div></div></body></html>`, 160, 100, [255, 0, 0]).h, 80, "Cold Web 4k display:flex relayout row stretches cleanly without OOM");
+      assert.ok(performance.now() - tFl4k < 2500, "Cold Web 4k display:flex relayout row stays linear (<2.5s)");
+      // R69 pins: leading SVG + short rows, outer-CB bpin, auto-height Flex %-abspos, 12-deep nested Grid icbh, 512 AbsLayer cap crossing (dedicated fresh instance + sized FB)
+      const r69Inst = new WebAssembly.Instance(wm, {}).exports;
+      const r69Fb = r69Inst.alien_wasm_alloc(800 * 320 * 4);
+      const r69Box = (html, w, h, rgb) => {
+        const ub = TE.encode("https://v18.example/r69"), hb = TE.encode(html);
+        const up = r69Inst.alien_wasm_alloc(ub.length), hp = r69Inst.alien_wasm_alloc(hb.length);
+        new Uint8Array(r69Inst.memory.buffer, up, ub.length).set(ub);
+        new Uint8Array(r69Inst.memory.buffer, hp, hb.length).set(hb);
+        assert.equal(Number(r69Inst.browser_render_web_rgba(up, BigInt(ub.length), hp, BigInt(hb.length), BigInt(w), BigInt(h), 16n, 0n, 0n, r69Fb, BigInt(w * h * 4))), w * h * 4);
+        r69Inst.alien_wasm_free(up, ub.length); r69Inst.alien_wasm_free(hp, hb.length);
+        const px = new Uint8Array(r69Inst.memory.buffer, r69Fb, w * h * 4);
+        let x0 = w, y0 = h, x1 = -1, y1 = -1;
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          if (px[i] === rgb[0] && px[i + 1] === rgb[1] && px[i + 2] === rgb[2]) { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; }
+        }
+        return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+      };
+      const tSvg2k = performance.now();
+      assert.equal(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><svg width='10' height='10'><rect width='10' height='10' fill='#00ff00'/></svg><div style='display:grid;grid-template-columns:100px 100px'>${"<div style='display:flex'>a</div><div style='height:30px'></div>".repeat(2000)}</div></body></html>`, 120, 100, [0, 0, 255]), null);
+      assert.ok(performance.now() - tSvg2k < 1500, "Cold Web leading SVG + 2k short KRowFix rows stays linear (<1.5s)");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;height:200px;width:300px;background:#ccc'><div style='display:flex;width:200px'><div style='width:100px;background:#ff0'><div style='height:20px'></div><div style='position:absolute;bottom:0;left:0;width:40px;height:20px;background:#0000ff'></div></div><div style='width:100px;height:100px;background:#f00'></div></div></div></body></html>", 300, 280, [0, 0, 255]), { x: 0, y: 180, w: 40, h: 20 }, "Cold Web outer-CB bottom:0 badge stays at y=180");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex'><div style='width:50px;position:relative;background:#0000ff'>x<div style='position:absolute;top:0;left:0;width:10px;height:50%;background:#00ff00'></div></div><div style='width:50px;height:100px'></div></div></body></html>", 120, 120, [0, 255, 0]), { x: 0, y: 0, w: 10, h: 50 }, "Cold Web auto-height Flex height:50% abspos resolves to 50px");
+      let hM6 = "<div style='height:50%;background:#00ff00'></div>";
+      for (let i = 0; i < 12; i++) hM6 = `<div style='display:grid;grid-template-columns:1fr 4px'><div style='overflow:hidden'><div style='height:0px'></div>${hM6}</div><div style='height:${40 + i * 10}px'></div></div>`;
+      assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'>${hM6}</body></html>`, 800, 100, [0, 255, 0]), { x: 0, y: 0, w: 752, h: 20 }, "Cold Web 12-deep nested Grid wrappers preserve 752x20 green band");
+      const hM7 = `<!doctype html><html><body style='margin:0;background:#fff'>${"<div style='position:absolute;top:0;left:700px;width:1px;height:1px;background:#eee'></div>".repeat(511)}<div style='display:grid;grid-template-columns:100px 100px'><div style='display:flex;flex-direction:column;justify-content:flex-end;position:relative;background:#ccc'><div style='height:20px'></div><div style='position:absolute;top:10px;left:0;width:20px;height:10px;background:#ff0000'></div><div style='position:absolute;top:10px;left:30px;width:20px;height:10px;background:#0000ff'></div></div><div style='height:300px'></div></div></body></html>`;
+      assert.deepEqual(r69Box(hM7, 800, 320, [0, 0, 255]), { x: 30, y: 10, w: 20, h: 10 }, "Cold Web 513th abspos top:10px stays at y=10");
+      // R70 pins: viewport ICB bottom:0 (Flex/Grid), float/inline-block %-height in stretched Grid, position:fixed under transformed Grid/Flex
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='height:200px;width:300px;background:#ccc'><div style='display:flex;width:200px'><div style='width:100px;background:#ff0'><div style='height:20px'></div><div style='position:absolute;bottom:0;left:0;width:40px;height:20px;background:#0000ff'></div></div><div style='width:100px;height:100px;background:#f00'></div></div></div></body></html>", 300, 200, [0, 0, 255]), { x: 0, y: 180, w: 40, h: 20 }, "Cold Web viewport-ICB bottom:0 badge in Flex lands at y=180");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='height:200px;width:300px;background:#ccc'><div style='display:grid;grid-template-columns:100px 100px;width:200px'><div style='width:100px;background:#ff0'><div style='height:20px'></div><div style='position:absolute;bottom:0;left:0;width:40px;height:20px;background:#0000ff'></div></div><div style='width:100px;height:100px;background:#f00'></div></div></div></body></html>", 300, 200, [0, 0, 255]), { x: 0, y: 180, w: 40, h: 20 }, "Cold Web viewport-ICB bottom:0 badge in Grid lands at y=180");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:150px 150px;width:300px'><div style='background:#eee'><div style='float:left;width:40px;height:50%;background:#0000ff'></div><div style='float:left;width:40px;height:50%;background:#00ff00'></div></div><div style='height:200px;background:#ccc'></div></div></body></html>", 300, 220, [0, 0, 255]), { x: 0, y: 0, w: 40, h: 100 }, "Cold Web float %-height children stretch in Grid auto row");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px'><div style='background:#eee'><span style='display:inline-block;width:10px;height:50%;background:#0000ff'></span></div><div style='height:100px'></div></div></body></html>", 200, 120, [0, 0, 255]), { x: 0, y: 0, w: 10, h: 50 }, "Cold Web inline-block %-height child stretches in Grid auto row");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:150px 150px;width:300px'><div style='transform:translateX(10px);background:#eee'><div style='position:relative;height:20px;background:#ddd'><div style='position:fixed;top:0;left:0;width:20px;height:50%;background:#0000ff'></div></div></div><div style='height:200px;background:#ccc'></div></div></body></html>", 300, 220, [0, 0, 255]), { x: 10, y: 0, w: 20, h: 100 }, "Cold Web position:fixed inside pos:relative under transformed stretched Grid resolves 50%");
+      // R71 pins: depth-13 translateY fallback (no fixnum overflow), true budget-exhausted scale(1,0.5)+flex-end+bottom:0, and 4k pin-only O(N) sweep
+      let hTr13 = "<div style='height:30%;background:#ff0000'></div>";
+      for (let i = 0; i < 13; i++) hTr13 = `<div style='display:grid;grid-template-columns:1fr 1fr'><div style='transform:translateY(-2%);background:#0000ff'>${hTr13}</div><div style='height:${40 + i * 10}px'></div></div>`;
+      assert.ok(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'>${hTr13}</body></html>`, 300, 200, [0, 0, 255]).h > 0, "Cold Web depth-13 translateY Grid renders without trap");
+      let br7 = "<div style='height:50%'></div>";
+      for (let i = 0; i < 7; i++) br7 = `<div style='display:grid;grid-template-columns:1fr 10px'><div><div style='height:1%'></div>${br7}</div><div style='height:${30 + i * 10}px'></div></div>`;
+      const tgtSc2 = "<div style='display:flex'><div style='width:40px;position:relative;display:flex;flex-direction:column;justify-content:flex-end;transform:scale(1,0.5);background:#0000ff'><div style='width:20px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='width:40px;height:80px'></div></div>";
+      const r71Sc2 = (html, sy) => {
+        const u8 = TE.encode("https://r71.test/"), h8 = TE.encode(html);
+        const up = r69Inst.alien_wasm_alloc(u8.length), hp = r69Inst.alien_wasm_alloc(h8.length);
+        new Uint8Array(r69Inst.memory.buffer, up, u8.length).set(u8);
+        new Uint8Array(r69Inst.memory.buffer, hp, h8.length).set(h8);
+        const rc = Number(r69Inst.browser_render_web_rgba(up, BigInt(u8.length), hp, BigInt(h8.length), 300n, 200n, 16n, BigInt(sy), 0n, r69Fb, 240000n));
+        r69Inst.alien_wasm_free(hp); r69Inst.alien_wasm_free(up);
+        assert.equal(rc, 240000);
+        const px = new Uint8Array(r69Inst.memory.buffer, r69Fb, 240000);
+        const colY = (rgb) => { let y0 = 1e9, y1 = -1; for (let y = 0; y < 200; y++) for (let x = 0; x < 300; x++) { const k = (y * 300 + x) * 4; if (px[k] === rgb[0] && px[k + 1] === rgb[1] && px[k + 2] === rgb[2]) { if (y < y0) y0 = y; if (y > y1) y1 = y; } } return [y0 + sy, y1 - y0 + 1]; };
+        return { b: colY([0, 0, 255]), g: colY([0, 255, 0]), r: colY([255, 0, 0]) };
+      };
+      const preSc2 = r71Sc2(`<!doctype html><html><body style='margin:0;background:#fff'>${br7.repeat(16)}${tgtSc2}</body></html>`, 1440);
+      const pstSc2 = r71Sc2(`<!doctype html><html><body style='margin:0;background:#fff'>${tgtSc2}${br7.repeat(16)}</body></html>`, 0);
+      assert.deepEqual(preSc2, { b: [1460, 40], g: [1490, 10], r: [1495, 5] }, "Cold Web budget-exhausted scale(1,0.5)+flex-end+bottom:0 matches exact geometry");
+      assert.deepEqual(pstSc2, { b: [20, 40], g: [50, 10], r: [55, 5] }, "Cold Web non-exhausted scale(1,0.5)+flex-end+bottom:0 control matches");
+      const h4kPins = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px'><div style='position:relative;display:flex;flex-direction:column;justify-content:flex-end'><div style='height:20px;background:#00ff00'></div>${"<div style='position:absolute;bottom:0;left:0;width:1px;height:1px;background:#111'></div>".repeat(4000)}<div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='height:300px'></div></div></body></html>`;
+      assert.deepEqual(r69Box(h4kPins, 220, 320, [255, 0, 0]), { x: 0, y: 290, w: 10, h: 10 }, "Cold Web 4k bottom:0 pins in stretched Flex column keep red badge at y=290");
+      assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:300px'><div style='transform:translateX(10px);width:150px;background:#eee'><div style='height:20px;background:#ddd'></div><div style='position:fixed;top:50%;left:0;width:20px;height:20px;background:#0000ff'></div></div><div style='width:150px;height:200px;background:#ccc'></div></div></body></html>", 300, 220, [0, 0, 255]), { x: 10, y: 100, w: 20, h: 20 }, "Cold Web direct position:fixed top:50% under transformed stretched Flex lands at y=100");
+      // R72 pins: >524k px unbounded RowMop (655,368px), pixel-exact odd-83px overflow:hidden scale(1,0.5) fallback, 513th deferred bottom:0 pin before flow child, and laminar nested fixed-inside-abs pin
+      {
+        const hOp = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:flex-end'><div style='width:100px'>${"<div style='height:65536px'></div>".repeat(10)}</div><div style='width:100px;position:relative;background:#0000ff'><input value='x'><div style='overflow:hidden;height:20px'><div style='height:10px;background:#ff0000'></div></div><div style='position:sticky;top:0;height:5px;background:#cccccc'></div></div></div></body></html>`;
+        const u8 = TE.encode("https://r72.test/op"), h8 = TE.encode(hOp);
+        const up = r69Inst.alien_wasm_alloc(u8.length), hp = r69Inst.alien_wasm_alloc(h8.length);
+        new Uint8Array(r69Inst.memory.buffer, up, u8.length).set(u8); new Uint8Array(r69Inst.memory.buffer, hp, h8.length).set(h8);
+        assert.equal(Number(r69Inst.browser_render_web_rgba(up, BigInt(u8.length), hp, BigInt(h8.length), 300n, 200n, 16n, 655250n, 0n, r69Fb, 240000n)), 240000);
+        r69Inst.alien_wasm_free(hp); r69Inst.alien_wasm_free(up);
+        const px = new Uint8Array(r69Inst.memory.buffer, r69Fb, 240000);
+        let redPx = 0, stkPx = 0;
+        for (let i = 0; i < 240000; i += 4) { if (px[i] === 255 && px[i + 1] === 0 && px[i + 2] === 0) redPx++; else if (px[i] === 204 && px[i + 1] === 204 && px[i + 2] === 204) stkPx++; }
+        assert.equal(redPx, 1000, "Cold Web 655,368px row must keep overflow:hidden clip aligned (1000 red px)");
+        assert.equal(stkPx, 500, "Cold Web 655,368px row must keep sticky bar aligned (500 grey px)");
+        const tgt83 = "<div style='display:flex'><div style='width:40px;position:relative;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;transform:scale(1,0.5);background:#0000ff'><div style='width:20px;height:20px;background:#00ff00'></div><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div></div><div style='width:40px;height:83px'></div></div>";
+        const grab83 = (html, sy) => {
+          const ub = TE.encode("https://r72.test/83"), hb = TE.encode(html);
+          const p0 = r69Inst.alien_wasm_alloc(ub.length), p1 = r69Inst.alien_wasm_alloc(hb.length);
+          new Uint8Array(r69Inst.memory.buffer, p0, ub.length).set(ub); new Uint8Array(r69Inst.memory.buffer, p1, hb.length).set(hb);
+          assert.equal(Number(r69Inst.browser_render_web_rgba(p0, BigInt(ub.length), p1, BigInt(hb.length), 300n, 200n, 16n, BigInt(sy), 0n, r69Fb, 240000n)), 240000);
+          r69Inst.alien_wasm_free(p1); r69Inst.alien_wasm_free(p0);
+          return new Uint8Array(r69Inst.memory.buffer, r69Fb, 240000).slice();
+        };
+        const fbPre83 = grab83(`<!doctype html><html><body style='margin:0;background:#fff'>${br7.repeat(16)}${tgt83}</body></html>`, 1440);
+        const fbPst83 = grab83(`<!doctype html><html><body style='margin:0;background:#fff'>${tgt83}${br7.repeat(16)}</body></html>`, 0);
+        assert.equal(Buffer.compare(fbPre83, fbPst83), 0, "Cold Web odd-83px overflow:hidden scale(1,0.5) PRE vs POST must be framebuffer byte-identical");
+        const h513 = `<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;width:200px'><div style='position:relative;display:flex;flex-direction:column;justify-content:flex-end;width:100px'>${"<div style='position:absolute;bottom:0;left:0;width:1px;height:1px;background:#111'></div>".repeat(512)}<div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff0000'></div><div style='height:20px;width:20px;background:#00ff00'></div></div><div style='width:100px;height:300px'></div></div></body></html>`;
+        assert.deepEqual(r69Box(h513, 220, 320, [255, 0, 0]), { x: 0, y: 290, w: 10, h: 10 }, "Cold Web 513th deferred bottom:0 pin before 20px flow child must land at y=290");
+        const hNf = "<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='display:flex;width:200px'><div style='position:relative;width:100px;background:#0000ff'><div style='height:20px;width:20px;background:#ffff00'></div><div style='position:absolute;bottom:0;left:0;width:60px;height:40px;background:#00ff00'><div style='position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff0000'></div></div></div><div style='width:100px;height:200px'></div></div></div></body></html>";
+        assert.deepEqual(r69Box(hNf, 300, 320, [255, 0, 0]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web fixed top:10px inside bottom:0 abs child must stay pinned at y=10");
+        // R73 pins: flex-row <hr> translateY(50%) (+11px), stretched-item fixed->abs bottom:0 depth collision under overflow:hidden, and fixed inside deferred abs under auto-height transformed block
+        const hrC = r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:flex-end'><div style='width:20px;height:41px'></div><hr style='margin:0;width:75px;height:23px;background:#00ff00;border:0'></div></body></html>", 200, 100, [0, 255, 0]);
+        const hrT = r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:flex-end'><div style='width:20px;height:41px'></div><hr style='margin:0;width:75px;height:23px;background:#00ff00;border:0;transform:translateY(50%)'></div></body></html>", 200, 100, [0, 255, 0]);
+        assert.equal(hrT.y - hrC.y, 11, "Cold Web flex-row <hr height:23px translateY(50%)> must shift +11px vs untransformed control");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='display:flex;width:200px'><div style='position:relative;overflow:hidden;width:100px;background:#0000ff'><div style='height:20px;width:20px'></div><div style='position:fixed;top:10px;left:0;width:40px;height:40px;background:#ff0000'><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff00ff'></div></div></div><div style='width:100px;height:200px'></div></div></div></body></html>", 300, 300, [255, 0, 255]), { x: 10, y: 40, w: 10, h: 10 }, "Cold Web fixed->abs bottom:0 inside stretched overflow:hidden item must stay at y=40");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(9px);width:60px;background:#ff0000'><div style='height:53px'></div><div style='position:absolute;bottom:7px;left:11px;width:15px;height:19px;background:#0000ff'><div style='position:fixed;bottom:0;left:250px;width:5px;height:5px;background:#111111'></div></div></div></body></html>", 300, 100, [17, 17, 17]), { x: 259, y: 48, w: 5, h: 5 }, "Cold Web fixed inside deferred abs under auto-height transformed block must render at (259,48)");
+        // R74 Cold Web pins: norm-fixed-tr clip escape (paint + hover + non-poisoned overflow:auto), T/F clip preservation, O(N) 8192 overlapping Grid items, and strict RFC 8259 JSON whitespace (0x0c rejected)
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>", 300, 320, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web norm-fixed-tr must escape intervening positioned overflow:hidden");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(15n, 15n, 0n, r69Fb, 512n))))).href, "https://ok/", "Cold Web escaped fixed link must remain hoverable");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;overflow:auto;width:100px;height:20px;background:#0000ff'><div style='height:10px'></div><a href='https://ok/' style='display:block;position:fixed;top:200px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>", 300, 320, [255, 0, 255]), { x: 10, y: 200, w: 20, h: 20 }, "Cold Web escaped fixed child must not poison overflow:auto scrollport");
+        assert.equal(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);overflow:hidden;width:100px;height:20px'><div style='position:relative;overflow:hidden;height:20px'><a href='https://ok/' style='display:block;position:fixed;top:50px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>", 300, 320, [255, 0, 255]), null, "Cold Web transformed CB overflow:hidden must still clip fixed child");
+        const r74Put = (s) => { const b = TE.encode(s); const p = r69Inst.alien_wasm_alloc(b.length); new Uint8Array(r69Inst.memory.buffer, p, b.length).set(b); return [p, BigInt(b.length)]; };
+        const [ffp0, ffl0] = r74Put('{\f"q":"x"}');
+        assert.equal(Number(r69Inst.browser_web_stage_form_restore_json(BigInt(r69Inst.browser_web_dom_tree_rev()), ffp0, ffl0)), -1, "Cold Web stage_form_restore_json must reject 0x0c form feed");
+        r69Inst.alien_wasm_free(ffp0);
+        for (const badEnv of ['\f{"ok":true,"text":{},"style":{},"attrs":{},"classes":{},"removed":[],"appended":[],"logs":[],"title":""}', '{"ok":true,"text":{},"style":{},"attrs":{},"classes":{},"removed":[],"appended":[],"logs":[],"title":""}\f']) {
+          const [ep, el] = r74Put(badEnv);
+          const n = Number(r69Inst.browser_web_apply_js_state_json(ep, el, r69Fb, 1024n));
+          r69Inst.alien_wasm_free(ep);
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, n))).ok, false, "Cold Web apply_js_state_json must reject 0x0c form feed");
+        }
+        const t8k = performance.now();
+        assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:20px;align-items:start'>${"<div style='grid-area:1/1;width:10px;height:10px;background:#ff00ff'></div>".repeat(8192)}</div></body></html>`, 100, 100, [255, 0, 255]), { x: 0, y: 0, w: 10, h: 10 }, "Cold Web 8192 overlapping non-stretch Grid items must render exact 10x10 box");
+        assert.ok(performance.now() - t8k < 2500, "Cold Web 8192 overlapping non-stretch Grid items must stay linear (<2.5s)");
+        // R75 Cold Web pins: 511/512 AbsLayer cap boundary clip-escape + T/F controls, equal-span zero-deco A->F ord<=? tie-break (paint, hover, z-order, overflow:auto, content_h, inner scroll)
+        const s511 = "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>".repeat(511);
+        const s512 = s511 + "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>";
+        for (const [tag, sibs] of [["511", s511], ["512", s512]]) {
+          assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${sibs}<div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, `Cold Web ${tag}-abs sibling norm-fixed-tr must escape intervening overflow:hidden`);
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(15n, 15n, 0n, r69Fb, 512n))))).href, "https://ok/", `Cold Web ${tag}-abs sibling escaped link must stay hoverable`);
+        }
+        assert.equal(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);overflow:hidden;width:300px;height:50px'>${s512}<div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:100px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>`, 300, 300, [255, 0, 255]), null, "Cold Web 512-abs T overflow:hidden must still clip fixed child");
+        assert.equal(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s512}<div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><div style='position:fixed;top:10px;left:0;width:20px;height:20px;overflow:hidden;background:#00ff00'><div style='margin-top:40px;width:20px;height:20px;background:#ff00ff'></div></div></div></div></body></html>`, 300, 300, [255, 0, 255]), null, "Cold Web 512-abs F overflow:hidden must still clip own child");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px'><div style='position:relative;overflow:hidden;width:120px;height:40px;background:#0000ff'><div style='position:absolute;top:4px;left:4px;overflow:hidden;height:20px'><a href='https://ok/' style='display:block;position:fixed;top:50px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></div></body></html>", 300, 300, [255, 0, 255]), { x: 10, y: 50, w: 20, h: 20 }, "Cold Web zero-deco A wrapping norm-fixed-tr F must not clip F");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(15n, 55n, 0n, r69Fb, 512n))))).href, "https://ok/", "Cold Web zero-deco A->F link must remain hoverable");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;width:120px;height:120px'><div style='position:absolute;z-index:1;top:0;left:0'><a href='https://f/' style='display:block;position:fixed;z-index:10;top:10px;left:10px;width:20px;height:20px;background:#ff00ff'>F</a></div><a href='https://b/' style='display:block;position:absolute;z-index:5;top:10px;left:10px;width:20px;height:20px;background:#00ff00'>B</a></div></div></body></html>", 300, 300, [0, 255, 0]), { x: 20, y: 10, w: 20, h: 20 }, "Cold Web A(z:1)->F(z:10) stays isolated inside A's stacking context below B(z:5)");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(25n, 15n, 0n, r69Fb, 512n))))).href, "https://b/", "Cold Web A(z:1)->F(z:10) hover resolves to B(z:5)");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;width:120px;height:120px'><div style='position:absolute;top:0;left:0'><a href='https://f/' style='display:block;position:fixed;z-index:10;top:10px;left:10px;width:20px;height:20px;background:#ff00ff'>F</a></div><a href='https://b/' style='display:block;position:absolute;z-index:5;top:10px;left:10px;width:20px;height:20px;background:#00ff00'>B</a></div></div></body></html>", 300, 300, [255, 0, 255]), { x: 20, y: 10, w: 20, h: 20 }, "Cold Web A(z:auto)->F(z:10) paints above B(z:5)");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(25n, 15n, 0n, r69Fb, 512n))))).href, "https://f/", "Cold Web A(z:auto)->F(z:10) hover resolves to F");
+        assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s512}<a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a><div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div></div></body></html>`, 300, 300, [0, 255, 0]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web 512-abs outer then rel->inner keeps later inner on top");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(15n, 15n, 0n, r69Fb, 512n))))).href, "https://inner/", "Cold Web 512-abs outer then rel->inner hover resolves to inner");
+        assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s512}<div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div><a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a></div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web 512-abs rel->inner then outer keeps later outer on top");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(15n, 15n, 0n, r69Fb, 512n))))).href, "https://outer/", "Cold Web 512-abs rel->inner then outer hover resolves to outer");
+        assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s511}<div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'><div style='position:absolute;top:0;left:0;width:1px;height:1px'></div>X</a></div></div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web 511-abs + fixed link with abs child still escapes overflow:hidden");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(15n, 15n, 0n, r69Fb, 512n))))).href, "https://ok/", "Cold Web 511-abs + fixed link with abs child remains hoverable");
+        assert.equal(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);overflow:auto;width:200px;height:50px'><div style='position:absolute;overflow:hidden;width:100px;height:20px'><div style='position:fixed;top:200px;left:10px;width:20px;height:20px;background:#ff00ff'></div></div></div></body></html>", 300, 300, [255, 0, 255]), null, "Cold Web T(overflow:auto)->zero-deco A->F must retain T scrollport clip");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:280px;height:280px'><div style='position:relative;overflow:scroll;width:120px;height:80px;background:#0000ff'><div style='height:300px'><div style='height:20px;background:#00ff00'></div></div><div style='position:absolute;top:0;left:0'><div style='position:fixed;top:150px;left:20px;width:30px;height:30px;background:#ff0000'></div></div></div></div></body></html>", 300, 300, [255, 0, 0]), { x: 30, y: 150, w: 30, h: 30 }, "Cold Web scroll-R zero-deco A->F renders fixed red at (30,150)");
+        {
+          const mn = Number(r69Inst.browser_web_meta_json(r69Fb, 8192n));
+          const fid = BigInt(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, mn))).frame_id);
+          assert.equal(Number(r69Inst.browser_web_scroll_at_dev_rgba(fid, 40n, 40n, 0n, 15n, 300n, 300n, 16n, 0n, r69Fb, BigInt(300 * 300 * 4))), 300 * 300 * 4);
+          const px = new Uint8Array(r69Inst.memory.buffer, r69Fb, 300 * 300 * 4);
+          let rx0 = 999, ry0 = 999, gy1 = -1;
+          for (let y = 0; y < 300; y++) for (let x = 0; x < 300; x++) {
+            const k = (y * 300 + x) * 4;
+            if (px[k] === 255 && px[k + 1] === 0 && px[k + 2] === 0) { if (x < rx0) rx0 = x; if (y < ry0) ry0 = y; }
+            if (px[k] === 0 && px[k + 1] === 255 && px[k + 2] === 0 && y > gy1) gy1 = y;
+          }
+          assert.equal(rx0, 30); assert.equal(ry0, 150, "Cold Web scrolling R must not move escaped fixed child inside transparent A");
+          assert.equal(gy1, 4, "Cold Web scrolling R by 15px must scroll R's green child to y<=4");
+        }
+        // R77 Cold Web pins: Appendix E bg/body split, 4095 interleaved/contiguous cap-boundary + dev-px hover/click (ok:true, not stale), comment media & O(N) clipped hover
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;z-index:1;width:100px;height:40px'><div style='position:absolute;z-index:-1;top:0;left:0;width:100px;height:40px;background:#ff00ff'></div><a href='https://buy/' style='display:block;width:100px;height:40px;background:#00ff00'>Buy</a></div></body></html>", 300, 300, [0, 255, 0]), { x: 0, y: 0, w: 100, h: 40 }, "Cold Web pos:rel z:1 + z:-1 bg leaves foreground link visible");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(20n, 20n, 0n, r69Fb, 512n))))).href, "https://buy/", "Cold Web pos:rel z:1 + z:-1 bg foreground link hoverable");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:100px;height:60px;background:#ff0000'><a href='https://f/' style='display:block;position:absolute;z-index:-1;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>F</a></div></body></html>", 300, 300, [255, 0, 255]), { x: 20, y: 10, w: 40, h: 40 }, "Cold Web decorated transform SC paints z:-1 link above own red background");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(22n, 16n, 0n, r69Fb, 512n))))).href, "https://f/", "Cold Web decorated transform SC z:-1 link hoverable");
+        assert.equal(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;width:100px;height:60px;background:#ff0000'><a href='https://f/' style='display:block;position:absolute;z-index:-1;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>F</a></div></body></html>", 300, 300, [255, 0, 255]), null, "Cold Web untransformed pos:rel control hides z:-1 link behind red background");
+        assert.deepEqual(r69Box("<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;z-index:-1;width:100px;height:60px;background:#0000ff'><a href='https://sale/' style='display:block;position:absolute;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>S</a></div></body></html>", 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 40, h: 40 }, "Cold Web pos:rel z:-1 with blue bg keeps abs child link visible");
+        assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(12n, 16n, 0n, r69Fb, 512n))))).href, "https://sale/", "Cold Web pos:rel z:-1 abs child link hoverable");
+        assert.deepEqual(r69Box("<!doctype html><html><head><style>@media only/**/screen { .m { background:#00ff00 } }</style></head><body style='margin:0;background:#fff'><div class='m' style='width:20px;height:20px'></div></body></html>", 300, 300, [0, 255, 0]), { x: 0, y: 0, w: 20, h: 20 }, "Cold Web comment-separated @media only/**/screen activates rule");
+        {
+          const fmix = "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div><div style='width:1px;height:1px;margin-top:-1px;background:#222'></div>".repeat(4095);
+          const o77 = "<a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a>";
+          const i77 = "<div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div>";
+          assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);height:300px'>${fmix}${o77}${i77}</div></body></html>`, 300, 300, [0, 255, 0]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web 4095 interleaved fillers outer->inner keeps inner on top");
+          const mn1 = Number(r69Inst.browser_web_meta_json(r69Fb, 8192n));
+          const m1 = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, mn1)));
+          assert.equal(m1.frame_complete, true, "Cold Web 4095 interleaved frame must be complete (PresentedBoxV17 cap=65536)");
+          const hd1 = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_dev_json(BigInt(m1.frame_id), 15n, 15n, r69Fb, 512n)))));
+          assert.equal(hd1.ok, true); assert.equal(hd1.href, "https://inner/", "Cold Web 4095 interleaved dev-px hover resolves inner without stale rejection");
+          const cd1 = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_click_dev_json(BigInt(m1.frame_id), 15n, 15n, r69Fb, 1024n)))));
+          assert.equal(cd1.ok, true); assert.equal(cd1.nav_url, "https://inner/", "Cold Web 4095 interleaved dev-px click resolves inner");
+          assert.deepEqual(r69Box(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);height:300px'>${fmix}${i77}${o77}</div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Cold Web 4095 interleaved fillers inner->outer keeps outer on top");
+          const mn2 = Number(r69Inst.browser_web_meta_json(r69Fb, 8192n));
+          const m2 = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, mn2)));
+          const hd2 = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_dev_json(BigInt(m2.frame_id), 15n, 15n, r69Fb, 512n)))));
+          assert.equal(hd2.ok, true); assert.equal(hd2.href, "https://outer/", "Cold Web 4095 interleaved reversed dev-px hover resolves outer");
+          // O(N) clipped-candidate hover-info at 4096 candidates + 4096 interleaved layers (<150ms)
+          const cand = "<div style='width:10px;height:5px;margin-left:25px;margin-bottom:-5px;background:#eee'></div>".repeat(4096);
+          r69Box(`<!doctype html><html><body style='margin:0;background:#fff'>${fmix}<div style='height:80px;width:20px;overflow:hidden'>${cand}</div></body></html>`, 300, 300, [255, 0, 0]);
+          const tH = performance.now();
+          r69Inst.browser_web_hover_info_json(28n, 2n, r69Fb, 512n);
+          assert.ok(performance.now() - tH < 150, "Cold Web 4096 clipped candidates + 4096 interleaved layers hover-info must stay O(N) (<150ms)");
+          // R78/R79 Cold Web pins: painted >4096 overflow (links + non-interactive text hover), viewport-fixed SC, stuck sticky z-order + 32-bit z, nested fixed & flow scrollbars, pseudo specificity, DefAbs & cousin/own-opacity/static-z
+          const fz2 = "<div style='position:absolute;left:240px;top:0;width:1px;height:1px;z-index:2;background:#111'></div>".repeat(4095);
+          assert.deepEqual(r69Box(`<!doctype html><body style='margin:0;background:#fff'>${fz2}<a href='https://high/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:10;background:#00ff00'>H</a><a href='https://low/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:1;background:#ff00ff'>L</a></body>`, 300, 60, [0, 255, 0]), { x: 0, y: 10, w: 20, h: 20 }, "Cold Web 4095 painted z:2 fillers + z:10 vs z:1 keeps z:10 on top");
+          const mH = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_meta_json(r69Fb, 8192n)))));
+          assert.equal(mH.frame_complete, true);
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_click_dev_json(BigInt(mH.frame_id), 5n, 15n, r69Fb, 1024n))))).nav_url, "https://high/");
+          const fesc = "<div style='position:absolute;left:240px;top:0;width:1px;height:1px;background:#111'></div>".repeat(4096);
+          assert.deepEqual(r69Box(`<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;width:300px;height:60px'><div style='width:10px;height:30px;overflow:hidden'>${fesc}<a href='https://escape/' style='display:block;position:absolute;left:30px;top:10px;width:20px;height:20px;background:#ff00ff'>E</a></div></div></body>`, 300, 60, [255, 0, 255]), { x: 30, y: 10, w: 20, h: 20 }, "Cold Web 4096 painted escaping fillers + escaping link stays visible");
+          const mE = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_meta_json(r69Fb, 8192n)))));
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_click_dev_json(BigInt(mE.frame_id), 35n, 15n, r69Fb, 1024n))))).nav_url, "https://escape/");
+          // R79 Cold Web non-interactive text hover past 4096 painted fillers
+          r69Box(`<!doctype html><body style='margin:0;background:#fff'><div style='position:relative'><div style='overflow:hidden;width:10px;height:30px'>${fesc}</div><div style='position:absolute;left:30px;top:10px;z-index:2;width:100px;height:40px;background:#ff00ff;color:#1f2937'>HELLO</div></div></body>`, 300, 100, [255, 0, 255]);
+          const hvOvf = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_info_json(35n, 22n, r69Fb, 512n)))));
+          assert.equal(hvOvf.kind, "text", "Cold Web legacy hover reports text past 4096 overflowed layers");
+          assert.equal(hvOvf.cursor, "text", "Cold Web legacy hover reports text cursor past 4096 overflowed layers");
+          // R79 Cold Web stuck sticky z-order (z:100 over rel z:1 & ESPN 32-bit z:1000045 > 1000000) + nested fixed & flow scrollbars
+          const r79Px = (html, w, h, sy, px, py) => {
+            const ub = TE.encode("https://v18.example/r79"), hb = TE.encode(html);
+            const up = r69Inst.alien_wasm_alloc(ub.length), hp = r69Inst.alien_wasm_alloc(hb.length);
+            new Uint8Array(r69Inst.memory.buffer, up, ub.length).set(ub);
+            new Uint8Array(r69Inst.memory.buffer, hp, hb.length).set(hb);
+            assert.equal(Number(r69Inst.browser_render_web_rgba(up, BigInt(ub.length), hp, BigInt(hb.length), BigInt(w), BigInt(h), 16n, BigInt(sy), 0n, r69Fb, BigInt(w * h * 4))), w * h * 4);
+            r69Inst.alien_wasm_free(up, ub.length); r69Inst.alien_wasm_free(hp, hb.length);
+            const buf = new Uint8Array(r69Inst.memory.buffer, r69Fb, w * h * 4), o = (py * w + px) * 4;
+            return [buf[o], buf[o + 1], buf[o + 2]];
+          };
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;z-index:100;width:200px;height:50px;background:#00ff00'><a href='https://nav/' style='display:block;height:50px'>NAV</a></div><div style='position:relative;z-index:1;width:200px;height:300px;background:#ff0000'><a href='https://card/' style='display:block;height:300px'>CARD</a></div></body>", 200, 200, 100, 20, 20), [0, 255, 0], "Cold Web stuck sticky z:100 stays above pos:rel z:1");
+          const mS1 = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_meta_json(r69Fb, 8192n)))));
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_dev_json(BigInt(mS1.frame_id), 20n, 20n, r69Fb, 512n))))).href, "https://nav/");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;height:1200px;background:#fff'><div style='position:sticky;top:0;z-index:1000045;width:200px;height:50px;background:#00ff00'><a href='https://espn/' style='display:block;height:50px'>ESPN</a></div><div style='position:relative;z-index:1000000;width:200px;height:400px;background:#ff0000'>M</div></body>", 200, 200, 200, 10, 10), [0, 255, 0], "Cold Web 32-bit z-index 1000045 beats 1000000");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;height:800px;background:#fff'><div style='position:fixed;left:0;top:100px;width:120px;height:60px;z-index:1;background:#ff0000'><div style='position:fixed;left:15px;top:40px;width:80px;height:45px;z-index:3;overflow:auto;background:#0000ff'><div style='height:180px'>X</div></div></div></body>", 200, 200, 200, 91, 49), [0x33, 0x33, 0xb1], "Cold Web nested fixed scrollport draws inner thumb");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:auto;width:80px;height:50px;background:#0000ff'><div style='height:200px'>C</div></div><div style='position:fixed;top:0;left:0;width:80px;height:30px;z-index:3;background:#00ff00'>M</div></body>", 200, 200, 0, 76, 7), [0, 255, 0], "Cold Web flow scrollbar does not bleed over higher fixed overlay");
+          // R80 Cold Web pins: sticky z:auto SC, exact scrollbar owner-lid, legacy hover occlusion + scrolled fixed/sticky text, invalid pseudo content, nested sticky & WPT bg-initial/neg-pcb
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:200px;height:60px'><a href='https://nav/' style='display:block;position:absolute;top:0;left:0;width:200px;height:60px;z-index:100;background:#ff0000'>nav</a></div><div style='position:fixed;top:0;left:0;width:200px;height:60px;z-index:1;background:#00ff00'><a href='https://card/' style='display:block;height:60px'>card</a></div></body>", 220, 120, 0, 190, 20), [0, 255, 0], "Cold Web sticky z:auto isolates z:100 child under fixed z:1");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:200px;height:50px'><div style='position:relative;z-index:-1;width:200px;height:50px;background:#0000ff'>N</div></div><div style='width:200px;height:400px;background:#00ff00'>F</div></body>", 220, 120, 100, 20, 20), [0, 0, 255], "Cold Web sticky z:auto keeps z:-1 child above normal flow");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:auto;width:80px;height:50px;background:#0000ff'><div style='position:relative;z-index:5;width:20px;height:200px'>C</div></div><div style='position:fixed;top:0;left:0;width:80px;height:30px;z-index:3;background:#00ff00'>M</div></body>", 100, 80, 0, 76, 7), [0, 255, 0], "Cold Web flow scrollport with z:5 child stays under fixed z:3");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='height:10px'>B</div><div style='position:relative;z-index:-1;overflow:auto;width:80px;height:50px'><div style='height:200px;background:#0000ff'>C</div></div><div style='margin-top:-50px;width:80px;height:50px;background:#00ff00'>F</div></body>", 100, 80, 0, 76, 20), [0, 255, 0], "Cold Web z:-1 no-bg scrollport stays behind normal flow");
+          r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='position:absolute;top:0;left:0;width:100px;height:40px;z-index:2;background:#00ff00'></div><div style='position:absolute;top:0;left:0;width:100px;height:40px;z-index:1;background:#ff00ff'>HELLO</div></body>", 200, 100, 0, 5, 12);
+          assert.notEqual(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_info_json(5n, 12n, r69Fb, 512n))))).kind, "text", "Cold Web legacy hover does not report occluded text");
+          r79Px("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:fixed;top:0;left:0;width:100px;height:40px'>HELLO</div></body>", 200, 100, 100, 5, 12);
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_info_json(5n, 112n, r69Fb, 512n))))).kind, "text", "Cold Web legacy hover finds scrolled fixed text");
+          r79Px("<!doctype html><style>#x::before{content:potato!important;content:'A'}</style><body style='margin:0;background:#fff'><div id='x'></div></body>", 80, 40, 0, 4, 8);
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_info_json(4n, 8n, r69Fb, 512n))))).kind, "text", "Cold Web invalid pseudo content does not block valid content");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='height:100px'></div><div style='position:sticky;top:60px;height:100px;background:#ff0000'><div style='position:sticky;top:0px;height:40px;background:#00ff00'></div></div></body>", 120, 200, 300, 20, 75), [0, 255, 0], "Cold Web nested sticky inherits outer sticky offset");
+          assert.deepEqual(r79Px("<!doctype html><html style='background:green;overflow:hidden'><body style='margin:0'><div style='position:absolute;top:0;left:0;width:100%;height:100%;background:red;background-color:initial'></div></body></html>", 100, 100, 0, 50, 50), [0, 128, 0], "Cold Web background-color:initial resets to transparent");
+          // R81 Cold Web pins: bg-image reset keeps solid/transparent bg, vertical abs auto-margin negative free space, table max-height floor, col-flex shrink & grid justify-stretch aspect-ratio
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='width:80px;height:40px;background-image:linear-gradient(red,blue);background-image:initial'></div></body>", 100, 60, 0, 10, 10), [255, 255, 255], "Cold Web background-image:initial clears gradient");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red,blue);background-image:unset'></div></body>", 100, 60, 0, 10, 10), [0, 255, 0], "Cold Web background-image:unset restores solid background-color");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;top:40px;width:80px;height:40px'><div style='position:absolute;top:0;bottom:0;margin-top:auto;margin-bottom:auto;width:80px;height:100px;background:red'></div></div></body>", 100, 160, 0, 10, 20), [255, 0, 0], "Cold Web vertical abs auto margins split negative free space");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><table style='margin:0;border-spacing:0;max-height:0;border:1px solid black;background:#008000;padding:5px'><tr><td style='padding:0'><div style='width:5px;height:5px'></div></td></tr></table></body>", 100, 60, 0, 8, 8), [0, 128, 0], "Cold Web max-height:0 table preserves intrinsic height");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='position:absolute;background:#008000;width:100px;height:100px;z-index:1'></div><div style='display:flex;flex-direction:column;height:100px;width:100px;background:#008000'><div style='height:30px;width:100px;background:#ff0000;flex:none'></div><div style='display:flex;flex-direction:column;justify-content:flex-end;height:100%;background:#ff0000'><div style='height:30px;width:100px;background:#ff0000;flex:none'></div></div></div></body>", 120, 160, 0, 50, 115), [255, 255, 255], "Cold Web nested column flex shrinks to 100px container");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='position:absolute;background:#ff0000;width:100px;height:100px;z-index:-1'></div><div style='display:grid;grid-template-columns:100px;grid-template-rows:50px'><div style='height:50px;aspect-ratio:1/2;justify-self:stretch;background:#008000'></div></div><div style='display:grid;grid-template-columns:100px;grid-template-rows:50px;justify-items:stretch'><div style='height:50px;aspect-ratio:1/2;justify-self:auto;background:#008000'></div></div></body>", 120, 120, 0, 75, 75), [0, 128, 0], "Cold Web grid justify-stretch overrides preferred aspect-ratio width");
+          // R82 Cold Web pins: escaped abspos SC children keep env-esc, gradient widgets/inline/canvas, col-flex §9.7 freeze/partial/neg-margin, and linear active-offset scroll_rgba
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:hidden;height:40px;width:120px'><div style='position:absolute;top:0;left:0;width:100px;height:100px;background:#ff0000'><a href='https://menu/' style='display:block;position:relative;z-index:1;width:100px;height:40px;padding-top:60px;background:#00ff00'>ITEM</a></div></div></body>", 140, 120, 0, 20, 70), [0, 255, 0], "Cold Web pos:rel z:1 child inside escaped abspos paints past outer overflow:hidden");
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_hover_json(20n, 70n, 0n, r69Fb, 512n))))).href, "https://menu/", "Cold Web pos:rel z:1 link inside escaped abspos hit-tests past outer overflow:hidden");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:hidden;height:40px;width:120px'><div style='position:absolute;top:0;left:0;width:100px;height:70px;overflow:hidden;background:#ff0000'><div style='position:relative;z-index:1;width:100px;height:100px;background:#00ff00'></div></div></div></body>", 140, 120, 0, 20, 85), [255, 255, 255], "Cold Web inner overflow:hidden on abspos still clips pos:rel z:1 child");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><button style='background:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:120px;height:40px'>Go</button></body>", 160, 60, 0, 10, 10), [79, 70, 229], "Cold Web gradient button shorthand preserves first stop");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><button style='background-image:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:120px;height:40px'>Go</button></body>", 160, 60, 0, 10, 10), [79, 70, 229], "Cold Web gradient button background-image overrides UA grey");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><input type='submit' value='Go' style='background-image:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:100px;height:40px'></body>", 160, 60, 0, 10, 10), [79, 70, 229], "Cold Web gradient submit input preserves first stop");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><span style='background:linear-gradient(#ff0000,#0000ff);color:#fff;font-size:20px'>XXXX</span></body>", 160, 60, 0, 10, 10), [255, 0, 0], "Cold Web inline span gradient preserves first stop");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><a href='https://x/' style='background-image:linear-gradient(#112233,#445566);color:#fff;font-size:20px'>XXXX</a></body>", 160, 60, 0, 10, 10), [17, 34, 51], "Cold Web inline anchor background-image gradient preserves first stop");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:80px;min-height:70px;background:#ff0000'></div><div style='height:80px;min-height:0;background:#00ff00'></div></div></body>", 120, 140, 0, 50, 105), [255, 255, 255], "Cold Web col-flex §9.7 freeze-and-redistribute gives 70/30px");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:80px;min-height:0;flex-shrink:0.25;background:#ff0000'></div><div style='height:80px;min-height:0;flex-shrink:0.25;background:#00ff00'></div></div></body>", 120, 150, 0, 50, 125), [0, 255, 0], "Cold Web col-flex §9.7 partial shrink sum<1 gives 65/65px");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:60px;min-height:0;background:#ff0000'></div><div style='height:60px;min-height:0;margin-top:-20px;background:#00ff00'></div></div></body>", 120, 130, 0, 50, 95), [0, 255, 0], "Cold Web col-flex §9.7 signed negative margin fits without shrink");
+          // R83 Cold Web pins: Bootstrap/px bg-image gradient, cross-property keywords, Porter-Duff two-alpha parity, MQ4 decimals/ratios, col-flex zero-basis & flex-basis:0px
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><a style='display:inline-block;width:80px;height:40px;color:#fff;background-image:linear-gradient(to bottom,#337ab7 0,#265a88 100%)'>X</a></body>", 120, 60, 0, 5, 0), [51, 122, 183], "Cold Web Bootstrap background-image gradient start");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='width:80px;height:40px;background-color:#eeeeee;background-image:linear-gradient(90deg,rgba(255,255,255,0) 0,rgba(255,255,255,.2) 20%)'></div></body>", 120, 60, 0, 0, 10), [238, 238, 238], "Cold Web transparent-start gradient preserves background-color at start");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='width:80px;height:40px;background-color:#ff0000;background-color:none'></div></body>", 120, 60, 0, 10, 10), [255, 0, 0], "Cold Web invalid background-color:none ignored");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><button style='display:block;width:80px;height:40px;padding:0;border:0;border-radius:0;background-color:rgba(0,0,255,.25);background-image:linear-gradient(rgba(255,0,0,.25),rgba(255,0,0,.25))'></button></body>", 120, 60, 0, 10, 10), [207, 143, 191], "Cold Web Porter-Duff two-alpha gradient button matches div");
+          assert.deepEqual(r79Px("<!doctype html><style>#s{background:red}@media (max-width: 37.5000000000em){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 600, 400, 0, 10, 10), [0, 255, 0], "Cold Web MQ4 >12-char decimal matches");
+          assert.deepEqual(r79Px("<!doctype html><style>#s{background:red}@media (aspect-ratio: 20000000 / 10000000){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 200, 200, 0, 10, 10), [255, 0, 0], "Cold Web MQ4 large aspect-ratio does not saturate to 1:1");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:60px;width:100px'><div style='height:0;min-height:0;flex-shrink:1;background:lime'></div><div style='height:80px;min-height:0;flex-shrink:.25;background:red'></div></div></body>", 120, 100, 0, 10, 65), [255, 255, 255], "Cold Web col-flex zero-basis positive flex-shrink contributes to sum");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='flex-basis:0px;height:200px;overflow:hidden;background:red'></div><div style='height:150px;min-height:0;background:lime'></div></div></body>", 120, 140, 0, 10, 105), [255, 255, 255], "Cold Web col-flex flex-basis:0px overrides explicit height");
+          // R84/R85 Cold Web pins: strict gradient layer/prelude/angle/calc/url/currentColor/unitless-0, MQ4 grammar/units/calc, block <select>, and wheel solid-under-grad & box-shadow UID separation
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:fake-gradient(red,blue)'></div></body>", 100, 60, 0, 20, 20), [0, 255, 0], "Cold Web invalid fake-gradient preserves lime");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red 30deg,blue)'></div></body>", 100, 60, 0, 20, 20), [0, 255, 0], "Cold Web angle stop on linear-gradient preserves lime");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red,blue),garbage'></div></body>", 100, 60, 0, 20, 20), [0, 255, 0], "Cold Web trailing garbage layer preserves lime");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:url(\"linear-gradient(red,blue)\")'></div></body>", 100, 60, 0, 20, 20), [0, 255, 0], "Cold Web gradient inside url() string is not painted");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background:#0f0 linear-gradient(transparent 0,#00f 100%)'></div></body>", 100, 60, 0, 20, 0), [0, 255, 0], "Cold Web background shorthand color shows at transparent 0 start");
+          assert.ok(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background:#0f0 linear-gradient(transparent 0,#00f 100%)'></div></body>", 100, 60, 0, 20, 39)[2] > 240, "Cold Web unitless 0 stop paints blue end");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;color:#ffa500;background-color:lime;background-image:linear-gradient(currentColor,blue)'></div></body>", 100, 60, 0, 20, 0), [255, 165, 0], "Cold Web currentColor stop resolves to computed color");
+          assert.deepEqual(r79Px("<!doctype html><style>#s{background:red}@media (min-width: 800.5px){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 800, 200, 0, 10, 10), [255, 0, 0], "Cold Web MQ4 min-width:800.5px does not match 800px");
+          assert.deepEqual(r79Px("<!doctype html><style>#s{background:red}@media (width: calc(800px + .000001px)){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 800, 200, 0, 10, 10), [255, 0, 0], "Cold Web MQ4 exact calc(800px + .000001px) rejects 800px");
+          assert.deepEqual(r79Px("<!doctype html><style>#s{background:red}@media (width: 2e2px) and (aspect-ratio >= 1 / 1){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 200, 200, 0, 10, 10), [0, 255, 0], "Cold Web MQ4 scientific 2e2px and aspect-ratio >= 1/1 match");
+          assert.deepEqual(r79Px("<!doctype html><style>#s{background:red}@media only (width), not only print, not(monochrome), not (width > 900px) and (height > 1000px){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 800, 200, 0, 10, 10), [255, 0, 0], "Cold Web MQ4 invalid modifiers/fn-token/not-and fail closed");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><select style='display:block;margin:8px;background-color:#ff0;border:3px solid #00f;width:200px;height:40px;box-shadow:4px 4px 0 #f0f'><option>Italy</option></select></body>", 300, 100, 0, 50, 9), [0, 0, 255], "Cold Web block select paints outer border");
+          assert.deepEqual(r79Px("<!doctype html><body style='margin:0;background:#fff'><select style='display:block;margin:8px;background-color:#ff0;border:3px solid #00f;width:200px;height:40px;box-shadow:4px 4px 0 #f0f'><option>Italy</option></select></body>", 300, 100, 0, 180, 28), [255, 255, 0], "Cold Web block select paints border-box background");
+          {
+            const mkSp = (N) => {
+              let s = "";
+              for (let i = 0; i < N; i++) {
+                const top = i === N - 1;
+                s += `<div style='position:absolute;top:0;left:0;width:80px;height:40px;overflow:scroll;${top ? "z-index:2" : ""}'>${top ? "<div style='height:24px;background:#ff0000'></div><div style='height:60px;background:#00ff00'></div>" : "<div style='height:80px;background:#0000ff'></div>"}</div>`;
+              }
+              return `<!doctype html><body style='margin:0;height:200px'>${s}</body>`;
+            };
+            const actSamples = { 16: [], 32: [], 64: [] };
+            for (let rd = 0; rd < 4; rd++) {
+              for (const N of [16, 32, 64]) {
+                const ub = TE.encode(`https://r82.test/act/${N}/${rd}`), hb = TE.encode(mkSp(N));
+                const up = r69Inst.alien_wasm_alloc(ub.length), hp = r69Inst.alien_wasm_alloc(hb.length);
+                new Uint8Array(r69Inst.memory.buffer, up, ub.length).set(ub);
+                new Uint8Array(r69Inst.memory.buffer, hp, hb.length).set(hb);
+                assert.equal(Number(r69Inst.browser_render_web_rgba(up, BigInt(ub.length), hp, BigInt(hb.length), 96n, 64n, 16n, 0n, 0n, r69Fb, BigInt(96 * 64 * 4))), 96 * 64 * 4);
+                const mj = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_meta_json(r69Fb, 8192n)))));
+                assert.equal(mj.frame_complete, true);
+                assert.equal(Number(r69Inst.browser_web_scroll_at_rgba(BigInt(mj.frame_id), 10n, 10n, 0n, 24n, 96n, 64n, 16n, 0n, r69Fb, BigInt(96 * 64 * 4))), 96 * 64 * 4);
+                const pA = Array.from(new Uint8Array(r69Inst.memory.buffer, r69Fb + (10 * 96 + 10) * 4, 3));
+                assert.deepEqual(pA, [0, 255, 0], `Cold Web active inner scroll N=${N} turns (10,10) lime`);
+                for (let k = 0; k < 6; k++) r69Inst.browser_web_scroll_rgba(BigInt((k & 1) * 10), 96n, 64n, 16n, r69Fb, BigInt(96 * 64 * 4));
+                for (let k = 0; k < 16; k++) {
+                  const t0 = performance.now();
+                  r69Inst.browser_web_scroll_rgba(BigInt((k & 1) * 10), 96n, 64n, 16n, r69Fb, BigInt(96 * 64 * 4));
+                  actSamples[N].push(performance.now() - t0);
+                }
+                r69Inst.browser_web_scroll_rgba(0n, 96n, 64n, 16n, r69Fb, BigInt(96 * 64 * 4));
+                assert.deepEqual(Array.from(new Uint8Array(r69Inst.memory.buffer, r69Fb + (10 * 96 + 10) * 4, 3)), [0, 255, 0], `Cold Web active inner scroll N=${N} preserves lime across root repaints`);
+              }
+            }
+            const med = (xs) => { xs.sort((a, b) => a - b); return xs[xs.length >> 1]; };
+            const r64_32 = med(actSamples[64]) / med(actSamples[32]);
+            assert.ok(r64_32 < 2.25, `Cold Web active-offset scroll_rgba must stay linear (64/32=${r64_32.toFixed(2)}x)`);
+          }
+          assert.deepEqual(r69Box("<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;z-index:1'><a href='https://fixed/' style='display:block;position:fixed;left:0;top:10px;width:20px;height:20px;z-index:10;background:#ff00ff'>F</a></div><a href='https://abs/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:5;background:#00ff00'>A</a></body>", 100, 100, [0, 255, 0]), { x: 0, y: 10, w: 20, h: 20 }, "Cold Web viewport-fixed z:10 inside pos:rel z:1 stays below root pos:abs z:5");
+          const mF = JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_meta_json(r69Fb, 8192n)))));
+          assert.equal(JSON.parse(TD.decode(new Uint8Array(r69Inst.memory.buffer, r69Fb, Number(r69Inst.browser_web_click_dev_json(BigInt(mF.frame_id), 5n, 15n, r69Fb, 1024n))))).nav_url, "https://abs/");
+          assert.deepEqual(r69Box("<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;width:200px;min-height:100px'><div style='position:absolute;bottom:0;left:0;width:100px;height:100px;background:#0000ff'><a href='https://b/' style='display:block;width:100px;height:100px'>B</a></div><div style='position:absolute;top:0;left:0;width:100px;height:100px;background:#00ff00'><a href='https://a2/' style='display:block;width:100px;height:100px'>A2</a></div></div></body>", 200, 120, [0, 255, 0]), { x: 0, y: 0, w: 100, h: 100 }, "Cold Web DefAbs bottom:0 preserves DOM order below later top:0");
+          assert.deepEqual(r69Box("<!doctype html><body style='margin:0;background:#fff'><a href='https://menu/' style='display:block;position:absolute;left:0;top:0;width:40px;height:40px;background:#00ff00'>M</a><div style='width:100px;height:100px;background:#ff0000'><div style='position:absolute;left:60px;top:0;width:20px;height:20px;background:#0000ff'></div></div></body>", 120, 120, [0, 255, 0]), { x: 0, y: 0, w: 40, h: 40 }, "Cold Web cousin abs Menu is not merged into later block");
+          assert.deepEqual(r69Box("<!doctype html><body style='margin:0;background:#ff0000'><div style='background:#ff0000;width:100px;height:100px'><a href='https://ok/' style='display:block;width:50px;height:50px;transform:translateX(0);z-index:-1;background:#00ff00'>OK</a></div></body>", 100, 100, [0, 255, 0]), { x: 0, y: 0, w: 50, h: 50 }, "Cold Web static transform ignores z-index:-1");
+          assert.deepEqual(r69Box(`<!doctype html><body style='margin:0;background:#fff'>${fmix}<div style='position:relative;z-index:0;width:60px;height:60px;background:#ff0000'><a href='https://kid/' style='display:block;position:absolute;left:0;top:0;width:60px;height:60px;background:#00ff00'>K</a></div></body>`, 300, 80, [0, 255, 0]), { x: 0, y: 0, w: 60, h: 60 }, "Cold Web 4095 interleaved fillers + SC parent keeps abs child visible");
+        }
+      }
+    }
+    {
+      const h20k = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;row-gap:2px'>" + "<div style='height:1px;background:#f00'></div>".repeat(20000) + "</div></body></html>";
+      const t0 = performance.now();
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://v18.example/20k"), ...bdPut(h20k), 200n, 100n, 16n, 0n, 0n, bdFb, BigInt(200 * 100 * 4))), 200 * 100 * 4);
+      assert.ok(performance.now() - t0 < 2500, "Cold Web 20k-item auto-flow grid must stay linear (<2.5s)");
+    }
+    const hFxLink = "<!doctype html><html><body style='margin:0;height:1200px'><div style='position:fixed;left:0;top:0;width:200px;height:40px;background:#008000'><a href='https://v18.example/fixed' style='display:block;width:200px;height:40px'>Fixed</a></div><div style='height:300px'></div><a href='https://v18.example/under' style='display:block;width:200px;height:40px'>Under</a></body></html>";
+    {
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://v18.example/fxl"), ...bdPut(hFxLink), 200n, 200n, 16n, 300n, 0n, bdFb, BigInt(200 * 200 * 4))), 200 * 200 * 4);
+      const hv = JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(bdInst.browser_web_hover_info_json(10n, 310n, bdJp, 8192n)))));
+      assert.equal(hv.href, "https://v18.example/fixed", "Cold Web scrolled fixed-link hover_info must match click");
+    }
+    // R95 Cold Web pin: <select> canonical submission across bogus/direct-submit/click-cycle + indeterminate <progress> indicator
+    {
+      const selH = "<!doctype html><body><form action='https://t.local/go'><select name='choice'><option value='x' selected>X</option><option value='y'>Y</option><option value='z'>Z</option></select><button type='submit'>Go</button></form></body>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/"), ...bdPut(selH), 300n, 120n, 16n, 0n, 0n, bdFb, BigInt(300 * 120 * 4))), 300 * 120 * 4);
+      const cwRd = (n) => JSON.parse(TD.decode(new Uint8Array(bdInst.memory.buffer, bdJp, Number(n))));
+      const sF1 = cwRd(bdInst.browser_web_focus_next_json(-1n, 1n, bdJp, 8192n));
+      const sF2 = cwRd(bdInst.browser_web_focus_next_json(0n, 1n, bdJp, 8192n));
+      const cwSet = (id, v, sub) => cwRd(bdInst.browser_web_set_input_json(...bdPut(id), ...bdPut(v), BigInt(sub), bdJp, 8192n));
+      cwSet(sF1.ctl, "bogus", 0);
+      assert.equal(cwSet(sF2.ctl, "", 1).url, "https://t.local/go?choice=x", "Cold Web bogus+button must submit canonical default");
+      assert.equal(cwSet(sF1.ctl, "y", 1).url, "https://t.local/go?choice=y", "Cold Web direct select submit=1 must submit updated option");
+      assert.equal(cwSet(sF1.ctl, "bogus", 1).url, "https://t.local/go?choice=x", "Cold Web direct select bogus submit=1 must submit canonical default");
+      cwSet(sF1.ctl, "y", 0);
+      assert.equal(Number(bdInst.browser_web_scroll_rgba(0n, 300n, 120n, 16n, bdFb, BigInt(300 * 120 * 4))), 300 * 120 * 4);
+      bdInst.browser_web_click_json(30n, 20n, 0n, bdJp, 8192n);
+      assert.equal(cwSet(sF2.ctl, "", 1).url, "https://t.local/go?choice=z", "Cold Web y+click must submit z");
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/p1"), ...bdPut("<!doctype html><body style='margin:0;background:#fff'><progress></progress></body>"), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+      const pInd = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/p0"), ...bdPut("<!doctype html><body style='margin:0;background:#fff'><progress value='0' max='100'></progress></body>"), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+      const pZero = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+      let pDiff = 0; for (let i = 0; i < pInd.length; i += 4) if (pInd[i] !== pZero[i] || pInd[i+1] !== pZero[i+1] || pInd[i+2] !== pZero[i+2]) pDiff++;
+      assert.equal(pDiff, 568, "Cold Web indeterminate <progress> must paint 568 indicator pixels");
+      // R96/R97 Cold Web pins (Sol M6/M4/M2, Opus L1/L2/M1): present empty/whitespace/oversized-max <progress> stay determinate zero (including value='1'/'5'), valid whitespace-padded rgb() works directly & via var(), 2000 Bootstrap flex cards stay styled, non-var rgb() spends 0 vb, and genuine vb exhaustion never rebinds child scope
+      for (const attr of ["value=''", "value=' '", "value='invalid'", "value='0' max='1000000000000000000000000'", "value='1' max='1000000000000000000000000'", "value='5' max='1000000000000000000000000'"]) {
+        assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/pd"), ...bdPut(`<!doctype html><body style='margin:0;background:#fff'><progress ${attr}></progress></body>`), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+        const pDet = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+        assert.equal(Buffer.compare(Buffer.from(pDet), Buffer.from(pZero)), 0, `Cold Web <progress ${attr}> must match determinate 0`);
+      }
+      const sp300 = " ".repeat(300);
+      for (const [tag, ch] of [
+        ["dir", `<!doctype html><style>body{margin:0;background:#fff}div{width:40px;height:40px;color:#0000ff;color:rgb(0,${sp300}128,0);background:currentcolor}</style><div></div>`],
+        ["var", `<!doctype html><style>body{margin:0;background:#fff}:root{--sp:${sp300}}div{width:40px;height:40px;color:#0000ff;color:rgb(0,var(--sp) 128,0);background:currentcolor}</style><div></div>`],
+      ]) {
+        assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/c" + tag), ...bdPut(ch), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+        const cPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+        const cOff = (20 * 60 + 20) * 4;
+        assert.deepEqual([cPx[cOff], cPx[cOff + 1], cPx[cOff + 2]], [0, 128, 0], `Cold Web whitespace-padded rgb() (${tag}) must parse green`);
+      }
+      const bsCard = "--c1:var(--bg);--c2:var(--bd);--c3:var(--fg);--c4:var(--bg);--c5:var(--bd);--c6:var(--fg);background:var(--c1);color:var(--c3);height:4px";
+      const bsH = `<!doctype html><style>body{margin:0}:root{--bg:#00aa44;--bd:#222;--fg:#111}.row{display:flex;flex-wrap:wrap}.col-3{flex:0 0 auto;width:25%}.card{${bsCard}}</style><div class='row'>${"<div class='col-3'><div class='card'></div></div>".repeat(2000)}</div><div class='card' style='position:fixed;top:0;left:0;width:20px;height:20px'></div>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/bs"), ...bdPut(bsH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const bsPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      const bsOff = (10 * 60 + 10) * 4;
+      assert.deepEqual([bsPx[bsOff], bsPx[bsOff + 1], bsPx[bsOff + 2]], [0, 170, 68], "Cold Web 2000 Bootstrap flex cards must remain styled through card #2000");
+      const twH = `<!doctype html><style>body{margin:0}i{--tw-ring-color:rgb(59 130 246 / 0.5)}.p{--b:6;--a:var(--b)}.c{--b:2;position:absolute;top:0;left:0;width:40px;height:40px;background:#0f0;z-index:var(--a)}.r{position:absolute;top:0;left:0;width:40px;height:40px;background:#f00;z-index:3}</style>${"<i></i>".repeat(8000)}<div class='p'><div class='c'></div><div class='r'></div></div>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/tw"), ...bdPut(twH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const twPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      const twOff = (10 * 60 + 10) * 4;
+      assert.deepEqual([twPx[twOff], twPx[twOff + 1], twPx[twOff + 2]], [0, 255, 0], "Cold Web 8k Tailwind rgb() elements must not exhaust vb");
+      const exH = `<!doctype html><style>body{margin:0}.f{--x:${"a".repeat(2500)};--y:var(--x)}.p{--b:5;--a:var(--b)}.c{--b:2;position:absolute;top:0;left:0;width:40px;height:40px;background:#0f0;z-index:var(--a)}.r{position:absolute;top:0;left:0;width:40px;height:40px;background:#f00;z-index:3}</style>${"<div class='f'></div>".repeat(1000)}<div class='p'><div class='c'></div><div class='r'></div></div>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/ex"), ...bdPut(exH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const exPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.deepEqual([exPx[twOff], exPx[twOff + 1], exPx[twOff + 2]], [0, 255, 0], "Cold Web 1k sibling 2.5 KB var() elements share via vc and preserve parent-scope --a=5 > 3 without child-scope rebinding");
+      // R98 Cold Web pins: exact IEEE-754 <progress> boundaries, multi-layer background & Bootstrap 4.6 .custom-select color, 65-track grid prefix + CSS escape boundary, and 2500 realistic Bootstrap 5.3 .col-auto cards with max-width:100%
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/p50"), ...bdPut("<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='1'></progress></body>"), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+      const pHalf = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+      for (const mx of ["1e-324", "1.797693139e308"]) {
+        assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/pm"), ...bdPut(`<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='${mx}'></progress></body>`), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+        const pGot = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+        assert.equal(Buffer.compare(Buffer.from(pGot), Buffer.from(pHalf)), 0, `Cold Web <progress max=${mx}> must default to 1.0 (50%)`);
+      }
+      const r98Bg = `<!doctype html><style>body{margin:0;background:#6c757d}.s{width:40px;height:40px;background:url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 5'%3E%3Cpath/%3E%3C/svg%3E") no-repeat right .75rem center/8px 10px, url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath/%3E%3C/svg%3E") #12ab34 no-repeat center right 1.75rem/calc(.75em + .375rem) calc(.75em + .375rem)}</style><div class='s'></div>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/bg46"), ...bdPut(r98Bg), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const bg46Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.deepEqual([bg46Px[bsOff], bg46Px[bsOff + 1], bg46Px[bsOff + 2]], [0x12, 0xab, 0x34], "Cold Web multi-layer Bootstrap 4.6 background must keep final-layer color");
+      const bs53Card = "<div class='col-auto'><div class='card'><div class='h'>H</div><div class='b'><a class='btn'>G</a></div></div></div>";
+      const bs53H = `<!doctype html><style>body{margin:0}:root{--bg:#00aa44;--bd:#d2d2d2;--pr:#0d6efd;--wh:#fff;--sp:1rem;--rd:6px;--cb:#f8f9fa;--cl:#212529;--bp:8px;--bb:#0d6efd;--bg2:#6c757d}.row{display:flex;flex-wrap:wrap}.row>*{max-width:100%}.col-auto{flex:0 0 auto}.card{--c1:var(--bg);--c2:var(--bd);--c3:var(--cb);--c4:var(--cl);--c5:var(--rd);--c6:var(--sp);--c7:var(--wh);--c8:var(--pr);--c9:var(--bp);--c10:var(--bb);--c11:var(--bg2);background:var(--c1);border:1px solid var(--c2);height:4px}.btn{--b1:var(--pr);--b2:var(--wh);background:var(--b1);color:var(--b2)}</style><div class='row'>${bs53Card.repeat(2500)}</div><div class='card' style='position:fixed;top:0;left:0;width:20px;height:20px'></div>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/bs53"), ...bdPut(bs53H), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const bs53Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.deepEqual([bs53Px[bsOff], bs53Px[bsOff + 1], bs53Px[bsOff + 2]], [0, 170, 68], "Cold Web 2500 realistic Bootstrap 5.3 .col-auto cards with max-width:100% must stay styled");
+      // R99 Cold Web pins: zero-copy StyleMemo resists 60x16KB OOM bomb, >512 B background-image: url(...) clears gradient, 4009 B box-shadow matches short shadow pixel-for-pixel, and <progress> exact subnormal midpoint rounds to 100%
+      const oomH = `<!doctype html><style>:root{--big:${"a".repeat(16000)}}.c{${Array.from({length:40},(_,i)=>`--a${i}:var(--big)`).join(";")}}</style>${"<div class=c></div>".repeat(300)}`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/oom"), ...bdPut(oomH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const bgiClrH = `<!doctype html><body style="margin:0;background:#fff"><div style="width:40px;height:40px;background-image:linear-gradient(#ff0000,#ff0000);background-image:url('data:image/svg+xml,${"a".repeat(600)}')"></div></body>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/bgic"), ...bdPut(bgiClrH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const bgicPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.deepEqual([bgicPx[bsOff], bgicPx[bsOff + 1], bgicPx[bsOff + 2]], [255, 255, 255], "Cold Web >512 B background-image: url(...) must clear earlier gradient");
+      const shS = `<!doctype html><style>body{margin:0;background:#fff}:root{--sh:0 6px 0 #ff0000}.b{margin:10px;width:40px;height:40px;background:#fff;box-shadow:var(--sh)}</style><div class=b>x</div>`;
+      const shL = `<!doctype html><style>body{margin:0;background:#fff}:root{--sh:0${" ".repeat(3990)}6px 0 #ff0000}.b{margin:10px;width:40px;height:40px;background:#fff;box-shadow:var(--sh)}</style><div class=b>x</div>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/shs"), ...bdPut(shS), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const shSPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/shl"), ...bdPut(shL), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const shLPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.equal(Buffer.compare(Buffer.from(shSPx), Buffer.from(shLPx)), 0, "Cold Web 4009 B box-shadow via var() must match short box-shadow pixel-for-pixel");
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/p100"), ...bdPut("<!doctype html><body style='margin:0;background:#fff'><progress value='1' max='1'></progress></body>"), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+      const pFull = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/pmid"), ...bdPut("<!doctype html><body style='margin:0;background:#fff'><progress value='0.5' max='2.47032822920623272088284396435e-324'></progress></body>"), 200n, 40n, 16n, 0n, 0n, bdFb, BigInt(200 * 40 * 4))), 200 * 40 * 4);
+      const pMid = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 200 * 40 * 4));
+      assert.equal(Buffer.compare(Buffer.from(pMid), Buffer.from(pFull)), 0, "Cold Web <progress> positive subnormal midpoint max must paint 100%");
+      // R101 Cold Web pins: full-buffer 0-px diff on square & rounded zero-geometry inset/outset shadows (no legacy gray halo), cross-scope StyleMemo var() isolation, rem/currentcolor box-shadow rendering, malformed unquoted url preservation, and O(L) scanner speed
+      const sq0H = "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee'></div></body>";
+      const ins0H = "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee;box-shadow:inset 0 0 0 0 #ff0000'></div></body>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/sq0"), ...bdPut(sq0H), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const sq0Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/ins0"), ...bdPut(ins0H), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const ins0Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.equal(Buffer.compare(Buffer.from(sq0Px), Buffer.from(ins0Px)), 0, "Cold Web square inset 0 0 0 0 #f00 must have exact 0-px full-buffer diff");
+      const rd0H = "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee;border-radius:10px'></div></body>";
+      const rd1H = "<!doctype html><body style='margin:0;background:#fff'><div style='width:44px;height:40px;background:#eeeeee;border-radius:10px;box-shadow:inset 0 0 0 0 #ff0000'></div></body>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/rd0"), ...bdPut(rd0H), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const rd0Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/rd1"), ...bdPut(rd1H), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const rd1Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.equal(Buffer.compare(Buffer.from(rd0Px), Buffer.from(rd1Px)), 0, "Cold Web rounded inset 0 0 0 0 #f00 must have exact 0-px full-buffer diff");
+      const smIsoH = "<!doctype html><style>body{margin:0}.c{width:40px;height:20px;color:var(--x);background:linear-gradient(var(--a),var(--b))}</style><div class=c style='--x:#111;--a:#ff0000;--b:#ff0000'></div><div class=c style='--x:#222;--a:#00ff00;--b:#00ff00'></div>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/smiso"), ...bdPut(smIsoH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const smPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.deepEqual([smPx[(10 * 60 + 10) * 4], smPx[(10 * 60 + 10) * 4 + 1]], [255, 0], "Cold Web div1 multi-var gradient must be red");
+      assert.deepEqual([smPx[(30 * 60 + 10) * 4], smPx[(30 * 60 + 10) * 4 + 1]], [0, 255], "Cold Web div2 multi-var gradient must be green (zero cross-scope leak)");
+      const remShH = "<!doctype html><body style='margin:0;background:#fff'><div style='margin:16px;width:30px;height:30px;background:#eee;color:#0000ff;box-shadow:0 0 0 3px currentcolor'></div></body>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/ccsh"), ...bdPut(remShH), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const ccPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.ok(ccPx[(25 * 80 + 14) * 4 + 2] === 255 && ccPx[(25 * 80 + 14) * 4] < 200, "Cold Web currentcolor box-shadow must paint blue shadow outside box");
+      const badUrlH = `<!doctype html><body style="margin:0;background:#fff"><div style="width:40px;height:40px;background-image:linear-gradient(#ff0000,#ff0000);background-image:url(data:image/svg+xml,${"a".repeat(600)} trailing)"></div></body>`;
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/badu"), ...bdPut(badUrlH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      const baduPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 60 * 60 * 4));
+      assert.deepEqual([baduPx[bsOff], baduPx[bsOff + 1], baduPx[bsOff + 2]], [255, 0, 0], "Cold Web malformed unquoted url(...) must preserve prior red gradient");
+      const linBgH = `<!doctype html><style>:root{--g:url(${"''".repeat(1500)}${"a".repeat(8000)})}div{background:var(--g) #00ff00;height:1px}</style>${"<div></div>".repeat(100)}`;
+      const tLin0 = performance.now();
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/linbg"), ...bdPut(linBgH), 60n, 60n, 16n, 0n, 0n, bdFb, BigInt(60 * 60 * 4))), 60 * 60 * 4);
+      assert.ok(performance.now() - tLin0 < 500, "Cold Web O(L) background quote/paren scanner must stay linear");
+      // R102 Cold Web pins: injective shadow cache key, root font-size rem in box-shadow, zero-halo transparent outset shadow
+      const k1A = "<!doctype html><style>body{margin:0;background:#fff}div{margin:8px;width:24px;height:24px;background:#eee}</style><div style='font-size:16px;box-shadow:20:0 0 0 4px #ff0000'></div><div style='font-size:20px;box-shadow:0 0 0 4px #ff0000'></div>";
+      const k1B = "<!doctype html><style>body{margin:0;background:#fff}div{margin:8px;width:24px;height:24px;background:#eee}</style><div style='font-size:16px'></div><div style='font-size:20px;box-shadow:0 0 0 4px #ff0000'></div>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/k1a"), ...bdPut(k1A), 80n, 100n, 16n, 0n, 0n, bdFb, BigInt(80 * 100 * 4))), 80 * 100 * 4);
+      const k1aPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 100 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/k1b"), ...bdPut(k1B), 80n, 100n, 16n, 0n, 0n, bdFb, BigInt(80 * 100 * 4))), 80 * 100 * 4);
+      const k1bPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 100 * 4));
+      assert.equal(Buffer.compare(Buffer.from(k1aPx), Buffer.from(k1bPx)), 0, "Cold Web shadow cache key must be strictly injective across font sizes");
+      const r24A = "<!doctype html><style>html{font-size:24px}body{margin:0;background:#fff}div{margin:16px;width:24px;height:24px;background:#eee;box-shadow:0 0 0 .25rem #0000ff}</style><div></div>";
+      const r24B = "<!doctype html><style>html{font-size:24px}body{margin:0;background:#fff}div{margin:16px;width:24px;height:24px;background:#eee;box-shadow:0 0 0 6px #0000ff}</style><div></div>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/r24a"), ...bdPut(r24A), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const r24aPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/r24b"), ...bdPut(r24B), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const r24bPx = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.equal(Buffer.compare(Buffer.from(r24aPx), Buffer.from(r24bPx)), 0, "Cold Web box-shadow rem must track computed root font-size");
+      const tr0 = "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee}</style><div></div>";
+      const tr1 = "<!doctype html><style>body{margin:0;background:#fff}div{margin:16px;width:30px;height:30px;background:#eee;color:transparent;box-shadow:10px 5px 16px currentcolor}</style><div></div>";
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/tr0"), ...bdPut(tr0), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const tr0Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.equal(Number(bdInst.browser_render_web_rgba(...bdPut("https://t.local/tr1"), ...bdPut(tr1), 80n, 80n, 16n, 0n, 0n, bdFb, BigInt(80 * 80 * 4))), 80 * 80 * 4);
+      const tr1Px = new Uint8Array(bdInst.memory.buffer.slice(bdFb, bdFb + 80 * 80 * 4));
+      assert.equal(Buffer.compare(Buffer.from(tr0Px), Buffer.from(tr1Px)), 0, "Cold Web transparent currentcolor outset box-shadow must have exact 0-px diff");
+    }
+  }
+
+  const fullPath = process.env.ALIEN_FULL_WASM || "";
+  if (fullPath && fs.existsSync(fullPath)) {
+    const fw = new AlienWasm(new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(fullPath)), {}).exports);
+    const hFxOverTa = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:150px'></div><textarea name='bg' style='width:120px;height:80px'></textarea><div style='position:fixed;top:60px;left:0;width:120px;height:40px'><input name='fx' style='width:120px;height:40px'></div><div style='height:400px'></div></body></html>";
+    const hStOverTa = "<!doctype html><html><body style='margin:0;background:#fff'><div style='height:80px'></div><div style='position:sticky;top:60px;width:120px;height:40px'><input name='st' style='width:120px;height:40px'></div><div style='height:30px'></div><textarea name='bg' style='width:120px;height:80px'></textarea><div style='height:400px'></div></body></html>";
+    for (const hSrc of [hFxOverTa, hStOverTa]) {
+      fw.withStrings(["https://v18.example/", hSrc], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, 200, 200, 16, 100, 0], fw.frame, 200 * 200 * 4, false));
+      const lc = fw.callJson("browser_web_click_json", [30, 75, 100]);
+      assert.equal(lc.kind, "input", "Full profile outer kind must match foreground fixed/sticky input");
+      assert.equal(lc.info.kind, "input");
+      assert.equal(lc.info.y, 160);
+      const hv = fw.callJson("browser_web_hover_info_json", [30, 175]);
+      assert.equal(hv.kind, "input", "Full profile scrolled fixed/sticky hover_info must match foreground input");
+    }
+    // R56 Full Wasm pin: browser_web_hover_info_json honors transformed overflow:hidden clip
+    const hClip = "<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:20px;margin-top:10px;width:60px;height:40px;overflow:hidden;position:relative;transform:translate(40px,20px)'><a href='https://v18.example/green' style='position:absolute;left:40px;top:0;width:40px;height:40px;background:#008000;color:#008000'>GGGGGGGG</a></div></body></html>";
+    fw.withStrings(["https://v18.example/", hClip], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, 200, 100, 16, 0, 0], fw.frame, 200 * 100 * 4, false));
+    assert.equal(fw.callJson("browser_web_hover_info_json", [103, 39]).href, "https://v18.example/green", "Full clipped hover inside");
+    const hOut = fw.callJson("browser_web_hover_info_json", [124, 39]);
+    assert.equal(hOut.href, "", "Full clipped hover outside must not expose href");
+    assert.equal(hOut.kind, "none", "Full clipped hover outside must return kind=none");
+    // R58/R59 Full Wasm pins: piecewise min()/max()/clamp() + fractional % list composition + Grid fixed-repeat+auto-fill
+    const fullTr = (tv, bw = 60) => {
+      const h = `<!doctype html><html><body style="margin:0;background:#fff"><div style="position:relative;width:188px;height:176px"><div style="margin:16px 0 0 20px;width:${bw}px;height:24px;transform:${tv}"><div style="position:absolute;right:0;bottom:0;width:20px;height:10px;background:#008000"></div></div></div></body></html>`;
+      fw.withStrings(["https://r58.test/tr", h], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, 200, 200, 16, 0, 0], fw.frame, 200 * 200 * 4, false));
+      const px = new Uint8Array(fw.e.memory.buffer, fw.frame.ptr, 200 * 200 * 4);
+      for (let y = 0; y < 200; y++) for (let x = 0; x < 200; x++) {
+        const i = (y * 200 + x) * 4;
+        if (px[i] < 20 && px[i + 1] > 100 && px[i + 2] < 20) return `${x},${y}`;
+      }
+      return "none";
+    };
+    assert.equal(fullTr("translate(calc(min(50%, 20px) + 5px))"), "85,30", "Full Wasm min(50%,20px)+5px == x=85");
+    assert.equal(fullTr("translate(calc(max(50%, 40px) - 5px))"), "95,30", "Full Wasm max(50%,40px)-5px == x=95");
+    assert.equal(fullTr("translate(max(10px, 50%))"), "90,30", "Full Wasm max(10px,50%) == x=90");
+    assert.equal(fullTr("translate(50%) translate(50%)", 61), "122,30", "Full Wasm 61px 2x translate(50%) == x=122");
+    assert.equal(fullTr(Array(16).fill("translate(1%)").join(" "), 61), "70,30", "Full Wasm 61px 16x translate(1%) == x=70");
+    const fullGtrH = (gtr2) => {
+      const h = `<!doctype html><html><body style="margin:0;background:#fff"><div style="display:grid;width:60px;background:#008000;grid-template-rows:17px;grid-template-rows:${gtr2}"><div style="height:5px"></div></div></body></html>`;
+      fw.withStrings(["https://r59.test/gtr", h], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, 100, 80, 16, 0, 0], fw.frame, 100 * 80 * 4, false));
+      const px = new Uint8Array(fw.e.memory.buffer, fw.frame.ptr, 100 * 80 * 4);
+      let mnY = 999, mxY = -1;
+      for (let y = 0; y < 80; y++) for (let x = 0; x < 100; x++) { const i = (y * 100 + x) * 4; if (px[i] === 0 && px[i + 1] === 128 && px[i + 2] === 0) { if (y < mnY) mnY = y; if (y > mxY) mxY = y; } }
+      return mxY >= mnY ? mxY - mnY + 1 : 0;
+    };
+    assert.equal(fullGtrH("repeat(2, 18px) repeat(auto-fill, 16px)"), 52, "Full Wasm Grid fixed-repeat+auto-fill renders 52px");
+    assert.equal(fullGtrH("repeat(2, 18px) repeat(auto-fill, minmax(16px, 1fr))"), 52, "Full Wasm Grid fixed-repeat+auto-fill minmax renders 52px");
+    assert.equal(fullGtrH("repeat(2, 1fr) repeat(auto-fill, 16px)"), 17, "Full Wasm Grid flexible-repeat+auto-fill rejected");
+    assert.equal(fullTr(Array(10).fill("translate(10%)").join(" "), 61), "122,30", "Full Wasm 10x translate(10%) on 61px == x=122");
+    assert.equal(fullTr(Array(10).fill("translate(calc(min(10%, 40px)))").join(" "), 61), "122,30", "Full Wasm 10x translate(calc(min(10%,40px))) on 61px == x=122");
+    const fullTr25X = (tv) => {
+      const html = `<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:25px;width:25px;height:10px;background:#008000;transform:${tv}'></div></body></html>`;
+      fw.withStrings(["https://v18.example/r60t", html], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, 100, 40, 16, 0, 0], fw.frame, 100 * 40 * 4, false));
+      const px = new Uint8Array(fw.e.memory.buffer, fw.frame.ptr, 100 * 40 * 4);
+      for (let x = 0; x < 100; x++) { const i = (5 * 100 + x) * 4; if (px[i] === 0 && px[i + 1] === 128 && px[i + 2] === 0) return x; }
+      return -1;
+    };
+    assert.equal(fullTr25X("translate(-6.1035%) translate(-6.1035%)"), 22, "Full Wasm -6.1035% on 25px avoids -99999 sentinel");
+    assert.equal(fullTr25X("translate(-6.1036%) translate(-6.1036%)"), 22, "Full Wasm -6.1036% on 25px matches -6.1035%");
+    const fullTr900X = (tv) => {
+      const html = `<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:350px;width:900px;height:10px;background:#008000;transform:${tv}'></div></body></html>`;
+      fw.withStrings(["https://v18.example/r60b", html], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, 1280, 40, 16, 0, 0], fw.frame, 1280 * 40 * 4, false));
+      const px = new Uint8Array(fw.e.memory.buffer, fw.frame.ptr, 1280 * 40 * 4);
+      for (let x = 0; x < 1280; x++) { const i = (5 * 1280 + x) * 4; if (px[i] === 0 && px[i + 1] === 128 && px[i + 2] === 0) return x; }
+      return -1;
+    };
+    assert.equal(fullTr900X("translateX(-33.3333%)"), 51, "Full Wasm single-op translateX(-33.3333%) on 900px uses exact border-box path");
+    assert.equal(fullTr900X("translateX(-33.3333%) translateX(0px)"), 51, "Full Wasm multi-op translateX(-33.3333%) matches single-op");
+    assert.equal(fullTr900X("translateX(calc(-100% / 3))"), 50, "Full Wasm translateX(calc(-100%/3)) on 900px == x=50");
+    const fullBox = (html, w, h, rgb) => {
+      fw.withStrings(["https://v18.example/r61", html], (u, b) => fw.call("browser_render_web_rgba", [...u, ...b, w, h, 16, 0, 0], fw.frame, w * h * 4, false));
+      const px = new Uint8Array(fw.e.memory.buffer, fw.frame.ptr, w * h * 4);
+      let x0 = w, y0 = h, x1 = -1, y1 = -1;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        if (px[i] === rgb[0] && px[i + 1] === rgb[1] && px[i + 2] === rgb[2]) { if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; }
+      }
+      return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+    };
+    const fullTr64 = (tv) => fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='margin-left:10px;width:64px;height:20px;background:#008000;transform:${tv}'></div></body></html>`, 120, 40, [0, 128, 0]).x;
+    assert.equal(fullTr64("translate(0.501%) translate(0.501%) translate(0.5605%)"), 11, "Full Wasm exact p8 3-term % sum == +1px");
+    assert.equal(fullTr64("translate(-0.501%) translate(-0.501%) translate(-0.5605%)"), 9, "Full Wasm exact p8 negated 3-term % sum == -1px");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:17px;grid-auto-rows:9px'><div style='background:#008000'></div><div style='background:#0000ff'></div></div></body></html>", 120, 40, [0, 0, 255]), { x: 0, y: 17, w: 100, h: 9 }, "Full Wasm explicit gtr 17px not overridden by gar 9px");
+    const fullSpanHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:17px 23px;row-gap:4px'><div style='grid-row:span 2;background:#008000'></div><div style='height:10px;background:#0000ff'></div></div></body></html>";
+    assert.equal(fullBox(fullSpanHtml, 120, 80, [0, 128, 0]).h, 44, "Full Wasm grid-row: span 2 stretches to 44px");
+    assert.equal(fullBox(fullSpanHtml, 120, 80, [0, 0, 255]).y, 48, "Full Wasm grid-row: span 2 reserves cells so sibling starts at y=48");
+    const fullKeepHtml = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-rows:20px 30px 40px'><div style='grid-row:1 / span 2;background:#0000ff'></div></div><div style='width:100px;height:10px;background:#008000'></div></body></html>";
+    assert.equal(fullBox(fullKeepHtml, 120, 140, [0, 0, 255]).h, 50, "Full Wasm 20/30/40 1/span 2 item == 50px");
+    assert.equal(fullBox(fullKeepHtml, 120, 140, [0, 128, 0]).y, 90, "Full Wasm 20/30/40 1/span 2 preserves all 90px explicit tracks");
+    assert.ok(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:200px;grid-template-columns:repeat(auto-fill, 10px) ${"repeat(1, ".repeat(150)}10px${")".repeat(150)}'><div style='height:10px;background:#008000'></div></div></body></html>`, 200, 30, [0, 128, 0]), "Full Wasm depth-150 nested repeat() does not trap");
+    assert.equal(fullBox("<!doctype html><html><head><style>@media (min-width=a|max-width: 9999px) { div { background: #008000 } } @media (device-hover: hover) { div { background: #008000 } }</style></head><body style='margin:0;background:#fff'><div style='width:20px;height:20px'></div></body></html>", 60, 40, [0, 128, 0]), null, "Full Wasm rejects kw-code injection and device-hover");
+    assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:auto;grid-auto-rows:50px'><div style='height:9px;background:#008000'></div><div style='background:#0000ff'></div></div><div style='height:10px;background:#ff0000'></div></body></html>", 120, 120, [255, 0, 0]).y, 59, "Full Wasm explicit auto row not overridden by grid-auto-rows");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px'><div style='height:20px;background:#008000'></div><div style='grid-column:1;grid-row:1 / 3;height:50px;background:#0000ff'></div></div></body></html>", 200, 80, [0, 128, 0]), { x: 100, y: 0, w: 100, h: 20 }, "Full Wasm §8.5 definite span reserves cell before earlier auto item");
+    assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:20px auto;row-gap:4px'><div style='grid-column:1;grid-row:1 / span 2;background:#0000ff'></div><div style='grid-column:2;grid-row:2;height:30px;background:#008000'></div></div></body></html>", 200, 80, [0, 0, 255]).h, 54, "Full Wasm span over fixed+auto row stretches to 54px");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px'><div style='grid-row:-2;background:#008000'></div></div></body></html>", 120, 100, [0, 128, 0]), { x: 0, y: 50, w: 100, h: 40 }, "Full Wasm grid-row:-2 resolves to last explicit track");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px;grid-template-areas:\"top\" \"bottom\"'><div style='grid-area:bottom;background:#008000'></div></div></body></html>", 120, 80, [0, 128, 0]), { x: 0, y: 20, w: 100, h: 30 }, "Full Wasm named grid-area preserves row placement");
+    assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='width:200px;height:20px;background:#008000;transform:translateX(2500%) translateX(-2490%)'></div></body></html>", 200, 40, [0, 128, 0]).x, 20, "Full Wasm clamps translate list only after final sum");
+    const fullM1a = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>";
+    const fullM1b = "<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div></body></html>";
+    assert.deepEqual(fullBox(fullM1a, 220, 140, [0, 128, 0]), fullBox(fullM1b, 220, 140, [0, 128, 0]), "Full Wasm §12.5 spanning rows are DOM-order independent");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:20px auto;row-gap:4px'><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div><div style='grid-column:2;grid-row:2;background:#0000ff'></div></div></body></html>", 220, 80, [0, 0, 255]), { x: 100, y: 24, w: 100, h: 36 }, "Full Wasm single-row sibling stretches in span-grown auto row");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 100, y: 0, w: 80, h: 20 }, "Full Wasm row-locked item creates implicit column via grid-auto-columns");
+    assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px 30px 40px;grid-auto-rows:10px;row-gap:4px'><div style='grid-row:-5;background:#0000ff'></div></div><div style='height:5px;background:#008000'></div></body></html>", 120, 140, [0, 128, 0]).y, 112, "Full Wasm grid-row:-5 creates leading implicit row");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:[first] 20px [middle] 30px [last]'><div style='grid-row:middle / last;background:#0000ff'></div></div></body></html>", 120, 80, [0, 0, 255]), { x: 0, y: 20, w: 100, h: 30 }, "Full Wasm named row lines resolve middle / last");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;grid-column:span 2;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 280, 40, [255, 0, 0]), { x: 0, y: 0, w: 180, h: 20 }, "Full Wasm row-locked auto-column span 2 spans 180px");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-column:span 2;background:#ff0000'></div></div></body></html>", 220, 40, [255, 0, 0]), { x: 0, y: 0, w: 180, h: 20 }, "Full Wasm auto-placed auto-column span 2 spans 180px");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:200px;grid-template-columns:1fr;grid-template-rows:20px;grid-auto-columns:80px'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 120, y: 0, w: 80, h: 20 }, "Full Wasm implicit column participates in 1fr sizing (120/80)");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style=\"display:grid;grid-template:[first] 'top' 20px [middle] 'bottom' 30px [last] / 100px\"><div style='grid-row:middle / last;background:#0000ff'></div></div></body></html>", 120, 80, [0, 0, 255]), { x: 0, y: 20, w: 100, h: 30 }, "Full Wasm quoted grid-template preserves row sizes and named lines");
+    assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto'><div style='height:20px;background:#ff0000'></div><div style='background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 100, y: 0, w: 100, h: 20 }, "Full Wasm empty sibling stretches in ordinary monotonic auto row");
+    {
+      const f3p = "<div style='display:flex'><div style='height:1px'></div><div style='flex:1'>".repeat(3), f3s = "</div></div>".repeat(3);
+      const f3b = `<!doctype html><html><body style='margin:0;background:#fff'>${f3p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div>${f3s}</body></html>`;
+      assert.equal(fullBox(f3b, 280, 140, [0, 128, 0]).y, 90, "Full Wasm §12.5 spanning rows hold inside 3 nested flex rows");
+      const g4p = "<div style='display:grid;grid-template-columns:10px 1fr'><div style='grid-row:1 / span 2;height:1px'></div><div>".repeat(4), g4s = "</div></div>".repeat(4);
+      const g4b = `<!doctype html><html><body style='margin:0;background:#fff'>${g4p}<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:auto auto auto'><div style='grid-column:2;grid-row:2 / span 2;height:60px;background:#0000ff'></div><div style='grid-column:1;grid-row:1 / span 2;height:60px;background:#ff0000'></div></div><div style='height:5px;background:#008000'></div>${g4s}</body></html>`;
+      assert.equal(fullBox(g4b, 280, 140, [0, 0, 255]).y, 30, "Full Wasm G4 4-level measuring grid keeps span y=30");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:100px;grid-template-columns:100px;grid-template-rows:20px;column-gap:10px;grid-auto-columns:1fr'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 160, 40, [255, 0, 0]), { x: 0, y: 0, w: 100, h: 20 }, "Full Wasm implicit 1fr + gap never shrinks fixed explicit column");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;width:200px;grid-template-columns:100px;grid-template-rows:20px;grid-auto-columns:0.5fr'><div style='grid-row:1;background:#ff0000'></div><div style='grid-row:1;background:#0000ff'></div></div></body></html>", 220, 40, [0, 0, 255]), { x: 100, y: 0, w: 50, h: 20 }, "Full Wasm implicit 0.5fr honors §12.7.1 max(1fr, sum) -> 50px");
+      const m150f = "<main>" + "<div style='height:1px;background:#ccc'></div>".repeat(130) + "</main>";
+      assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='background:#ff0000'><div style='height:20px;background:#00ff00'></div><div style='height:20px;background:#ffff00'></div></aside>${m150f}</div></body></html>`, 160, 150, [255, 255, 0]), { x: 0, y: 20, w: 80, h: 20 }, "Full Wasm giant-sibling stretch must never stretch aside children");
+      assert.equal(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:80px 1fr'><aside style='max-height:60px;background:#ff0000'></aside>${m150f}</div></body></html>`, 160, 150, [255, 0, 0]).h, 60, "Full Wasm max-height:60px aside must clamp stretch at 60px");
+      // R73 Full Wasm pins: <hr translateY(50%)>, stretched overflow:hidden fixed->abs bottom:0, and fixed inside deferred abs
+      assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:flex-end'><div style='width:20px;height:41px'></div><hr style='margin:0;width:75px;height:23px;background:#00ff00;border:0;transform:translateY(50%)'></div></body></html>", 200, 100, [0, 255, 0]).y - fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='display:flex;align-items:flex-end'><div style='width:20px;height:41px'></div><hr style='margin:0;width:75px;height:23px;background:#00ff00;border:0'></div></body></html>", 200, 100, [0, 255, 0]).y, 11, "Full Wasm flex-row <hr translateY(50%)> shifts +11px");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='display:flex;width:200px'><div style='position:relative;overflow:hidden;width:100px;background:#0000ff'><div style='height:20px;width:20px'></div><div style='position:fixed;top:10px;left:0;width:40px;height:40px;background:#ff0000'><div style='position:absolute;bottom:0;left:0;width:10px;height:10px;background:#ff00ff'></div></div></div><div style='width:100px;height:200px'></div></div></div></body></html>", 300, 300, [255, 0, 255]), { x: 10, y: 40, w: 10, h: 10 }, "Full Wasm fixed->abs bottom:0 inside stretched overflow:hidden stays at y=40");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(9px);width:60px;background:#ff0000'><div style='height:53px'></div><div style='position:absolute;bottom:7px;left:11px;width:15px;height:19px;background:#0000ff'><div style='position:fixed;bottom:0;left:250px;width:5px;height:5px;background:#111111'></div></div></div></body></html>", 300, 100, [17, 17, 17]), { x: 259, y: 48, w: 5, h: 5 }, "Full Wasm fixed inside deferred abs renders at (259,48)");
+      // R74 Full Wasm pins: norm-fixed-tr clip escape & O(N) 8192 overlapping non-stretch Grid items
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>", 300, 320, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Full Wasm norm-fixed-tr escapes intervening positioned overflow:hidden");
+      assert.equal(fw.callJson("browser_web_hover_json", [15, 15, 0]).href, "https://ok/", "Full Wasm escaped fixed link hover matches");
+      assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);overflow:hidden;width:100px;height:20px'><div style='position:relative;overflow:hidden;height:20px'><a href='https://ok/' style='display:block;position:fixed;top:50px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>", 300, 320, [255, 0, 255]), null, "Full Wasm transformed CB overflow:hidden still clips fixed child");
+      assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='display:grid;grid-template-columns:20px;align-items:start'>${"<div style='grid-area:1/1;width:10px;height:10px;background:#ff00ff'></div>".repeat(8192)}</div></body></html>`, 100, 100, [255, 0, 255]), { x: 0, y: 0, w: 10, h: 10 }, "Full Wasm 8192 overlapping non-stretch Grid items render exact 10x10 box");
+      // R75 Full Wasm pins: 512-abs boundary clip-escape + zero-deco A->F ord<=? tie-break
+      const s512f = "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div>".repeat(512);
+      assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s512f}<div style='height:80px'></div><div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Full Wasm 512-abs norm-fixed-tr escapes intervening overflow:hidden");
+      assert.equal(fw.callJson("browser_web_hover_json", [15, 15, 0]).href, "https://ok/", "Full Wasm 512-abs escaped fixed link hover matches");
+      assert.equal(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);overflow:hidden;width:300px;height:50px'>${s512f}<div style='position:relative;overflow:hidden;width:100px;height:20px;background:#0000ff'><a href='https://ok/' style='display:block;position:fixed;top:100px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></body></html>`, 300, 300, [255, 0, 255]), null, "Full Wasm 512-abs T overflow:hidden still clips fixed child");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px'><div style='position:relative;overflow:hidden;width:120px;height:40px;background:#0000ff'><div style='position:absolute;top:4px;left:4px;overflow:hidden;height:20px'><a href='https://ok/' style='display:block;position:fixed;top:50px;left:0;width:20px;height:20px;background:#ff00ff'>X</a></div></div></div></body></html>", 300, 300, [255, 0, 255]), { x: 10, y: 50, w: 20, h: 20 }, "Full Wasm zero-deco A->F escapes intervening overflow:hidden");
+      assert.equal(fw.callJson("browser_web_hover_json", [15, 55, 0]).href, "https://ok/", "Full Wasm zero-deco A->F hover matches");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;width:120px;height:120px'><div style='position:absolute;z-index:1;top:0;left:0'><a href='https://f/' style='display:block;position:fixed;z-index:10;top:10px;left:10px;width:20px;height:20px;background:#ff00ff'>F</a></div><a href='https://b/' style='display:block;position:absolute;z-index:5;top:10px;left:10px;width:20px;height:20px;background:#00ff00'>B</a></div></div></body></html>", 300, 300, [0, 255, 0]), { x: 20, y: 10, w: 20, h: 20 }, "Full Wasm A(z:1)->F(z:10) stays isolated inside A's stacking context below B(z:5)");
+      assert.equal(fw.callJson("browser_web_hover_json", [25, 15, 0]).href, "https://b/", "Full Wasm A(z:1)->F(z:10) hover resolves to B(z:5)");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'><div style='position:relative;width:120px;height:120px'><div style='position:absolute;top:0;left:0'><a href='https://f/' style='display:block;position:fixed;z-index:10;top:10px;left:10px;width:20px;height:20px;background:#ff00ff'>F</a></div><a href='https://b/' style='display:block;position:absolute;z-index:5;top:10px;left:10px;width:20px;height:20px;background:#00ff00'>B</a></div></div></body></html>", 300, 300, [255, 0, 255]), { x: 20, y: 10, w: 20, h: 20 }, "Full Wasm A(z:auto)->F(z:10) paints above B(z:5)");
+      assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s512f}<a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a><div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div></div></body></html>`, 300, 300, [0, 255, 0]), { x: 10, y: 10, w: 20, h: 20 }, "Full Wasm 512-abs outer then rel->inner keeps later inner on top");
+      assert.equal(fw.callJson("browser_web_hover_json", [15, 15, 0]).href, "https://inner/", "Full Wasm 512-abs outer then rel->inner hover resolves to inner");
+      assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:300px;height:300px'>${s512f}<div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div><a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a></div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Full Wasm 512-abs rel->inner then outer keeps later outer on top");
+      assert.equal(fw.callJson("browser_web_hover_json", [15, 15, 0]).href, "https://outer/", "Full Wasm 512-abs rel->inner then outer hover resolves to outer");
+      assert.equal(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);overflow:auto;width:200px;height:50px'><div style='position:absolute;overflow:hidden;width:100px;height:20px'><div style='position:fixed;top:200px;left:10px;width:20px;height:20px;background:#ff00ff'></div></div></div></body></html>", 300, 300, [255, 0, 255]), null, "Full Wasm T(overflow:auto)->zero-deco A->F keeps T scrollport clip");
+      // R77 Full Wasm pins: Appendix E bg/body split, 4095 interleaved cap-boundary, comment media & O(N) clipped hover
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;z-index:1;width:100px;height:40px'><div style='position:absolute;z-index:-1;top:0;left:0;width:100px;height:40px;background:#ff00ff'></div><a href='https://buy/' style='display:block;width:100px;height:40px;background:#00ff00'>Buy</a></div></body></html>", 300, 300, [0, 255, 0]), { x: 0, y: 0, w: 100, h: 40 }, "Full Wasm pos:rel z:1 + z:-1 bg leaves foreground link visible");
+      assert.equal(fw.callJson("browser_web_hover_json", [20, 20, 0]).href, "https://buy/", "Full Wasm pos:rel z:1 + z:-1 bg foreground link hoverable");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);width:100px;height:60px;background:#ff0000'><a href='https://f/' style='display:block;position:absolute;z-index:-1;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>F</a></div></body></html>", 300, 300, [255, 0, 255]), { x: 20, y: 10, w: 40, h: 40 }, "Full Wasm decorated transform SC paints z:-1 link above own red background");
+      assert.equal(fw.callJson("browser_web_hover_json", [22, 16, 0]).href, "https://f/", "Full Wasm decorated transform SC z:-1 link hoverable");
+      assert.deepEqual(fullBox("<!doctype html><html><body style='margin:0;background:#fff'><div style='position:relative;z-index:-1;width:100px;height:60px;background:#0000ff'><a href='https://sale/' style='display:block;position:absolute;top:10px;left:10px;width:40px;height:40px;background:#ff00ff'>S</a></div></body></html>", 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 40, h: 40 }, "Full Wasm pos:rel z:-1 with blue bg keeps abs child link visible");
+      assert.equal(fw.callJson("browser_web_hover_json", [12, 16, 0]).href, "https://sale/", "Full Wasm pos:rel z:-1 abs child link hoverable");
+      {
+        const fmixF = "<div style='position:absolute;top:0;left:240px;width:1px;height:1px;background:#111'></div><div style='width:1px;height:1px;margin-top:-1px;background:#222'></div>".repeat(4095);
+        const o77 = "<a href='https://outer/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#ff00ff'>O</a>";
+        const i77 = "<div style='position:relative'><a href='https://inner/' style='display:block;position:absolute;top:10px;left:0;width:20px;height:20px;background:#00ff00'>I</a></div>";
+        assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);height:300px'>${fmixF}${o77}${i77}</div></body></html>`, 300, 300, [0, 255, 0]), { x: 10, y: 10, w: 20, h: 20 }, "Full Wasm 4095 interleaved fillers outer->inner keeps inner on top");
+        assert.equal(fw.callJson("browser_web_hover_json", [15, 15, 0]).href, "https://inner/", "Full Wasm 4095 interleaved outer->inner hover resolves inner");
+        assert.deepEqual(fullBox(`<!doctype html><html><body style='margin:0;background:#fff'><div style='transform:translateX(10px);height:300px'>${fmixF}${i77}${o77}</div></body></html>`, 300, 300, [255, 0, 255]), { x: 10, y: 10, w: 20, h: 20 }, "Full Wasm 4095 interleaved fillers inner->outer keeps outer on top");
+        assert.equal(fw.callJson("browser_web_hover_json", [15, 15, 0]).href, "https://outer/", "Full Wasm 4095 interleaved inner->outer hover resolves outer");
+        const candF = "<div style='width:10px;height:5px;margin-left:25px;margin-bottom:-5px;background:#eee'></div>".repeat(4096);
+        fullBox(`<!doctype html><html><body style='margin:0;background:#fff'>${fmixF}<div style='height:80px;width:20px;overflow:hidden'>${candF}</div></body></html>`, 300, 300, [255, 0, 0]);
+        const tHf = performance.now();
+        const hrF = fw.callJson("browser_web_hover_info_json", [28, 2]);
+        assert.equal(hrF.cursor, "default", "Full Wasm 4096 clipped candidates hover-info must resolve cleanly");
+        assert.ok(performance.now() - tHf < 150, "Full Wasm 4096 clipped candidates + 4096 interleaved layers hover-info must stay O(N) (<150ms)");
+        // R78/R79 Full Wasm pins: painted >4096 overflow (links + text hover), viewport-fixed SC, stuck sticky z-order + 32-bit z, nested fixed & flow scrollbars, DefAbs, cousin/static-z & SC cap band
+        const fz2F = "<div style='position:absolute;left:240px;top:0;width:1px;height:1px;z-index:2;background:#111'></div>".repeat(4095);
+        assert.deepEqual(fullBox(`<!doctype html><body style='margin:0;background:#fff'>${fz2F}<a href='https://high/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:10;background:#00ff00'>H</a><a href='https://low/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:1;background:#ff00ff'>L</a></body>`, 300, 60, [0, 255, 0]), { x: 0, y: 10, w: 20, h: 20 }, "Full Wasm 4095 painted z:2 fillers + z:10 vs z:1 keeps z:10 on top");
+        assert.equal(fw.callJson("browser_web_hover_json", [5, 15, 0]).href, "https://high/");
+        const fescF = "<div style='position:absolute;left:240px;top:0;width:1px;height:1px;background:#111'></div>".repeat(4096);
+        assert.deepEqual(fullBox(`<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;width:300px;height:60px'><div style='width:10px;height:30px;overflow:hidden'>${fescF}<a href='https://escape/' style='display:block;position:absolute;left:30px;top:10px;width:20px;height:20px;background:#ff00ff'>E</a></div></div></body>`, 300, 60, [255, 0, 255]), { x: 30, y: 10, w: 20, h: 20 }, "Full Wasm 4096 painted escaping fillers + escaping link stays visible");
+        assert.equal(fw.callJson("browser_web_hover_json", [35, 15, 0]).href, "https://escape/");
+        fullBox(`<!doctype html><body style='margin:0;background:#fff'><div style='position:relative'><div style='overflow:hidden;width:10px;height:30px'>${fescF}</div><div style='position:absolute;left:30px;top:10px;z-index:2;width:100px;height:40px;background:#ff00ff;color:#1f2937'>HELLO</div></div></body>`, 300, 100, [255, 0, 255]);
+        assert.equal(fw.callJson("browser_web_hover_info_json", [35, 22]).kind, "text", "Full Wasm hover-info reports text past 4096 overflowed layers");
+        const fullPx = (html, w, h, sy, px, py) => {
+          const need = w * h * 4;
+          fw.withStrings(["https://v18.example/r79f", html], (u, hs) => {
+            assert.equal(fw.call("browser_render_web_rgba", [...u, ...hs, w, h, 16, sy, 0], fw.frame, need, false).n, need);
+          });
+          const buf = fw.frameView(need), o = (py * w + px) * 4;
+          return [buf[o], buf[o + 1], buf[o + 2]];
+        };
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;z-index:100;width:200px;height:50px;background:#00ff00'><a href='https://nav/' style='display:block;height:50px'>NAV</a></div><div style='position:relative;z-index:1;width:200px;height:300px;background:#ff0000'><a href='https://card/' style='display:block;height:300px'>CARD</a></div></body>", 200, 200, 100, 20, 20), [0, 255, 0], "Full Wasm stuck sticky z:100 stays above pos:rel z:1");
+        assert.equal(fw.callJson("browser_web_hover_json", [20, 20, 100]).href, "https://nav/");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;height:800px;background:#fff'><div style='position:fixed;left:0;top:100px;width:120px;height:60px;z-index:1;background:#ff0000'><div style='position:fixed;left:15px;top:40px;width:80px;height:45px;z-index:3;overflow:auto;background:#0000ff'><div style='height:180px'>X</div></div></div></body>", 200, 200, 200, 91, 49), [0x33, 0x33, 0xb1], "Full Wasm nested fixed scrollport draws inner thumb");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:auto;width:80px;height:50px;background:#0000ff'><div style='height:200px'>C</div></div><div style='position:fixed;top:0;left:0;width:80px;height:30px;z-index:3;background:#00ff00'>M</div></body>", 200, 200, 0, 76, 7), [0, 255, 0], "Full Wasm flow scrollbar does not bleed over higher fixed overlay");
+        // R80 Full Wasm pins: sticky z:auto SC, exact scrollbar owner-lid, legacy hover occlusion + scrolled fixed/sticky text, invalid pseudo content, nested sticky & WPT bg-initial
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:200px;height:60px'><a href='https://nav/' style='display:block;position:absolute;top:0;left:0;width:200px;height:60px;z-index:100;background:#ff0000'>nav</a></div><div style='position:fixed;top:0;left:0;width:200px;height:60px;z-index:1;background:#00ff00'><a href='https://card/' style='display:block;height:60px'>card</a></div></body>", 220, 120, 0, 190, 20), [0, 255, 0], "Full Wasm sticky z:auto isolates z:100 child under fixed z:1");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:auto;width:80px;height:50px;background:#0000ff'><div style='position:relative;z-index:5;width:20px;height:200px'>C</div></div><div style='position:fixed;top:0;left:0;width:80px;height:30px;z-index:3;background:#00ff00'>M</div></body>", 100, 80, 0, 76, 7), [0, 255, 0], "Full Wasm flow scrollport with z:5 child stays under fixed z:3");
+        fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='position:absolute;top:0;left:0;width:100px;height:40px;z-index:2;background:#00ff00'></div><div style='position:absolute;top:0;left:0;width:100px;height:40px;z-index:1;background:#ff00ff'>HELLO</div></body>", 200, 100, 0, 5, 12);
+        assert.notEqual(fw.callJson("browser_web_hover_info_json", [5, 12]).kind, "text", "Full Wasm legacy hover does not report occluded text");
+        fullPx("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='position:sticky;top:0;width:100px;height:40px'>HELLO</div></body>", 200, 100, 100, 5, 12);
+        assert.equal(fw.callJson("browser_web_hover_info_json", [5, 112]).kind, "text", "Full Wasm legacy hover finds scrolled sticky text");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;height:1000px;background:#fff'><div style='height:100px'></div><div style='position:sticky;top:60px;height:100px;background:#ff0000'><div style='position:sticky;top:0px;height:40px;background:#00ff00'></div></div></body>", 120, 200, 300, 20, 75), [0, 255, 0], "Full Wasm nested sticky inherits outer sticky offset");
+        assert.deepEqual(fullPx("<!doctype html><html style='background:green;overflow:hidden'><body style='margin:0'><div style='position:absolute;top:0;left:0;width:100%;height:100%;background:red;background-color:initial'></div></body></html>", 100, 100, 0, 50, 50), [0, 128, 0], "Full Wasm background-color:initial resets to transparent");
+        // R81 Full Wasm pins: bg-image reset, vertical abs auto-margin negative free space, table max-height floor, col-flex shrink & grid justify-stretch aspect-ratio
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='width:80px;height:40px;background-image:linear-gradient(red,blue);background-image:initial'></div></body>", 100, 60, 0, 10, 10), [255, 255, 255], "Full Wasm background-image:initial clears gradient");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red,blue);background-image:unset'></div></body>", 100, 60, 0, 10, 10), [0, 255, 0], "Full Wasm background-image:unset restores solid background-color");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;top:40px;width:80px;height:40px'><div style='position:absolute;top:0;bottom:0;margin-top:auto;margin-bottom:auto;width:80px;height:100px;background:red'></div></div></body>", 100, 160, 0, 10, 20), [255, 0, 0], "Full Wasm vertical abs auto margins split negative free space");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><table style='margin:0;border-spacing:0;max-height:0;border:1px solid black;background:#008000;padding:5px'><tr><td style='padding:0'><div style='width:5px;height:5px'></div></td></tr></table></body>", 100, 60, 0, 8, 8), [0, 128, 0], "Full Wasm max-height:0 table preserves intrinsic height");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='position:absolute;background:#008000;width:100px;height:100px;z-index:1'></div><div style='display:flex;flex-direction:column;height:100px;width:100px;background:#008000'><div style='height:30px;width:100px;background:#ff0000;flex:none'></div><div style='display:flex;flex-direction:column;justify-content:flex-end;height:100%;background:#ff0000'><div style='height:30px;width:100px;background:#ff0000;flex:none'></div></div></div></body>", 120, 160, 0, 50, 115), [255, 255, 255], "Full Wasm nested column flex shrinks to 100px container");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='position:absolute;background:#ff0000;width:100px;height:100px;z-index:-1'></div><div style='display:grid;grid-template-columns:100px;grid-template-rows:50px'><div style='height:50px;aspect-ratio:1/2;justify-self:stretch;background:#008000'></div></div><div style='display:grid;grid-template-columns:100px;grid-template-rows:50px;justify-items:stretch'><div style='height:50px;aspect-ratio:1/2;justify-self:auto;background:#008000'></div></div></body>", 120, 120, 0, 75, 75), [0, 128, 0], "Full Wasm grid justify-stretch overrides preferred aspect-ratio width");
+        // R82 Full Wasm pins: escaped abspos SC children, gradient widgets/inline, col-flex §9.7 freeze/partial/neg-margin
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='overflow:hidden;height:40px;width:120px'><div style='position:absolute;top:0;left:0;width:100px;height:100px;background:#ff0000'><a href='https://menu/' style='display:block;position:relative;z-index:1;width:100px;height:40px;padding-top:60px;background:#00ff00'>ITEM</a></div></div></body>", 140, 120, 0, 20, 70), [0, 255, 0], "Full Wasm pos:rel z:1 child inside escaped abspos paints past outer overflow:hidden");
+        assert.equal(fw.callJson("browser_web_hover_json", [20, 70, 0]).href, "https://menu/", "Full Wasm pos:rel z:1 link inside escaped abspos hit-tests past outer overflow:hidden");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><button style='background:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:120px;height:40px'>Go</button></body>", 160, 60, 0, 10, 10), [79, 70, 229], "Full Wasm gradient button shorthand preserves first stop");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><button style='background-image:linear-gradient(#4f46e5,#7c3aed);color:#fff;border:0;width:120px;height:40px'>Go</button></body>", 160, 60, 0, 10, 10), [79, 70, 229], "Full Wasm gradient button background-image overrides UA grey");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><span style='background:linear-gradient(#ff0000,#0000ff);color:#fff;font-size:20px'>XXXX</span></body>", 160, 60, 0, 10, 10), [255, 0, 0], "Full Wasm inline span gradient preserves first stop");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:80px;min-height:70px;background:#ff0000'></div><div style='height:80px;min-height:0;background:#00ff00'></div></div></body>", 120, 140, 0, 50, 105), [255, 255, 255], "Full Wasm col-flex §9.7 freeze-and-redistribute gives 70/30px");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:80px;min-height:0;flex-shrink:0.25;background:#ff0000'></div><div style='height:80px;min-height:0;flex-shrink:0.25;background:#00ff00'></div></div></body>", 120, 150, 0, 50, 125), [0, 255, 0], "Full Wasm col-flex §9.7 partial shrink sum<1 gives 65/65px");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='height:60px;min-height:0;background:#ff0000'></div><div style='height:60px;min-height:0;margin-top:-20px;background:#00ff00'></div></div></body>", 120, 130, 0, 50, 95), [0, 255, 0], "Full Wasm col-flex §9.7 signed negative margin fits without shrink");
+        // R83 Full Wasm pins: Bootstrap bg-image gradient, Porter-Duff two-alpha parity, MQ4 decimals/ratios, col-flex zero-basis & flex-basis:0px
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><a style='display:inline-block;width:80px;height:40px;color:#fff;background-image:linear-gradient(to bottom,#337ab7 0,#265a88 100%)'>X</a></body>", 120, 60, 0, 5, 0), [51, 122, 183], "Full Wasm Bootstrap background-image gradient start");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><button style='display:block;width:80px;height:40px;padding:0;border:0;border-radius:0;background-color:rgba(0,0,255,.25);background-image:linear-gradient(rgba(255,0,0,.25),rgba(255,0,0,.25))'></button></body>", 120, 60, 0, 10, 10), [207, 143, 191], "Full Wasm Porter-Duff two-alpha gradient button matches div");
+        assert.deepEqual(fullPx("<!doctype html><style>#s{background:red}@media (max-width: 37.5000000000em){#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 600, 400, 0, 10, 10), [0, 255, 0], "Full Wasm MQ4 >12-char decimal matches");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><div style='display:flex;flex-direction:column;height:100px;width:100px'><div style='flex-basis:0px;height:200px;overflow:hidden;background:red'></div><div style='height:150px;min-height:0;background:lime'></div></div></body>", 120, 140, 0, 10, 105), [255, 255, 255], "Full Wasm col-flex flex-basis:0px overrides explicit height");
+        // R84/R85 Full Wasm pins: strict gradient validation, exact MQ4 boundaries/calc/grammar, block <select> border/bg
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:fake-gradient(red,blue)'></div></body>", 100, 60, 0, 20, 20), [0, 255, 0], "Full Wasm invalid fake-gradient preserves lime");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;background-color:lime;background-image:linear-gradient(red 30deg,blue)'></div></body>", 100, 60, 0, 20, 20), [0, 255, 0], "Full Wasm invalid 30deg stop preserves lime");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0'><div style='width:80px;height:40px;color:#ffa500;background-color:lime;background-image:linear-gradient(currentColor,blue)'></div></body>", 100, 60, 0, 20, 0), [255, 165, 0], "Full Wasm currentColor gradient start resolves orange");
+        assert.deepEqual(fullPx("<!doctype html><style>#s{background:red}@media (min-width: 800.5px), (width: calc(800px + .000001px)), only (width), not only print{#s{background:lime}}</style><body style='margin:0'><div id='s' style='width:40px;height:40px'></div></body>", 800, 200, 0, 10, 10), [255, 0, 0], "Full Wasm MQ4 strict boundaries/calc/grammar fail closed");
+        assert.deepEqual(fullPx("<!doctype html><body style='margin:0;background:#fff'><select style='display:block;margin:8px;background-color:#ff0;border:3px solid #00f;width:200px;height:40px;box-shadow:4px 4px 0 #f0f'><option>Italy</option></select></body>", 300, 100, 0, 50, 9), [0, 0, 255], "Full Wasm block select paints outer border");
+        assert.deepEqual(fullBox("<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;z-index:1'><a href='https://fixed/' style='display:block;position:fixed;left:0;top:10px;width:20px;height:20px;z-index:10;background:#ff00ff'>F</a></div><a href='https://abs/' style='display:block;position:absolute;left:0;top:10px;width:20px;height:20px;z-index:5;background:#00ff00'>A</a></body>", 100, 100, [0, 255, 0]), { x: 0, y: 10, w: 20, h: 20 }, "Full Wasm viewport-fixed z:10 inside pos:rel z:1 stays below root pos:abs z:5");
+        assert.equal(fw.callJson("browser_web_hover_json", [5, 15, 0]).href, "https://abs/");
+        assert.deepEqual(fullBox("<!doctype html><body style='margin:0;background:#fff'><div style='position:relative;width:200px;min-height:100px'><div style='position:absolute;bottom:0;left:0;width:100px;height:100px;background:#0000ff'><a href='https://b/' style='display:block;width:100px;height:100px'>B</a></div><div style='position:absolute;top:0;left:0;width:100px;height:100px;background:#00ff00'><a href='https://a2/' style='display:block;width:100px;height:100px'>A2</a></div></div></body>", 200, 120, [0, 255, 0]), { x: 0, y: 0, w: 100, h: 100 }, "Full Wasm DefAbs bottom:0 preserves DOM order below later top:0");
+        assert.deepEqual(fullBox("<!doctype html><body style='margin:0;background:#fff'><a href='https://menu/' style='display:block;position:absolute;left:0;top:0;width:40px;height:40px;background:#00ff00'>M</a><div style='width:100px;height:100px;background:#ff0000'><div style='position:absolute;left:60px;top:0;width:20px;height:20px;background:#0000ff'></div></div></body>", 120, 120, [0, 255, 0]), { x: 0, y: 0, w: 40, h: 40 }, "Full Wasm cousin abs Menu is not merged into later block");
+        assert.deepEqual(fullBox("<!doctype html><body style='margin:0;background:#ff0000'><div style='background:#ff0000;width:100px;height:100px'><a href='https://ok/' style='display:block;width:50px;height:50px;transform:translateX(0);z-index:-1;background:#00ff00'>OK</a></div></body>", 100, 100, [0, 255, 0]), { x: 0, y: 0, w: 50, h: 50 }, "Full Wasm static transform ignores z-index:-1");
+        assert.deepEqual(fullBox(`<!doctype html><body style='margin:0;background:#fff'>${fmixF}<div style='position:relative;z-index:0;width:60px;height:60px;background:#ff0000'><a href='https://kid/' style='display:block;position:absolute;left:0;top:0;width:60px;height:60px;background:#00ff00'>K</a></div></body>`, 300, 80, [0, 255, 0]), { x: 0, y: 0, w: 60, h: 60 }, "Full Wasm 4095 interleaved fillers + SC parent keeps abs child visible");
+        // R95 Full Wasm pin: <select> canonical submission across bogus/direct-submit/click-cycle (Opus M1 + Sol M1 + Neon M3)
+        const fInst = fw.e, fFb = fInst.alien_wasm_alloc(300 * 120 * 4);
+        const fSelH = "<!doctype html><body><form action='https://t.local/go'><select name='choice'><option value='x' selected>X</option><option value='y'>Y</option><option value='z'>Z</option></select><button type='submit'>Go</button></form></body>";
+        const fPut = (s) => { const bs = TE.encode(s), p = fInst.alien_wasm_alloc(Math.max(1, bs.length)); new Uint8Array(fInst.memory.buffer, p, bs.length).set(bs); return [p, BigInt(bs.length)]; };
+        const fJp = fInst.alien_wasm_alloc(8192);
+        const fRd = (n) => JSON.parse(TD.decode(new Uint8Array(fInst.memory.buffer, fJp, Number(n))));
+        assert.equal(Number(fInst.browser_render_web_rgba(...fPut("https://t.local/"), ...fPut(fSelH), 300n, 120n, 16n, 0n, 0n, fFb, BigInt(300 * 120 * 4))), 300 * 120 * 4);
+        const fF1 = fRd(fInst.browser_web_focus_next_json(-1n, 1n, fJp, 8192n));
+        const fF2 = fRd(fInst.browser_web_focus_next_json(0n, 1n, fJp, 8192n));
+        const fSet = (id, v, sub) => fRd(fInst.browser_web_set_input_json(...fPut(id), ...fPut(v), BigInt(sub), fJp, 8192n));
+        fSet(fF1.ctl, "bogus", 0);
+        assert.equal(fSet(fF2.ctl, "", 1).url, "https://t.local/go?choice=x", "Full Wasm bogus+button must submit canonical default");
+        assert.equal(fSet(fF1.ctl, "y", 1).url, "https://t.local/go?choice=y", "Full Wasm direct select submit=1 must submit updated option");
+        assert.equal(fSet(fF1.ctl, "bogus", 1).url, "https://t.local/go?choice=x", "Full Wasm direct select bogus submit=1 must submit canonical default");
+        fSet(fF1.ctl, "y", 0);
+        assert.equal(Number(fInst.browser_web_scroll_rgba(0n, 300n, 120n, 16n, fFb, BigInt(300 * 120 * 4))), 300 * 120 * 4);
+        fInst.browser_web_click_json(30n, 20n, 0n, fJp, 8192n);
+        assert.equal(fSet(fF2.ctl, "", 1).url, "https://t.local/go?choice=z", "Full Wasm y+click must submit z");
+      }
+    }
   }
 
   const imgdecPath = process.env.ALIEN_IMGDEC_WASM || "";
@@ -1221,6 +3006,20 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
     assert.equal(items[0].key, "iseq:0");
     const dec = decodeImageViaImgdecWasm(iw, TE.encode(items[0].payload), false);
     assert.ok(dec && dec.w === 16 && dec.h === 16 && dec.rgba.length === 16 * 16 * 4, "64 MiB imgdec sandbox decodes SVG to exact RGBA");
+    // R57 ImgDec pin: palette-less transparent GIF89a accepted, non-transparent rejected
+    const gifTr = new Uint8Array([71,73,70,56,57,97,1,0,1,0,0,0,0,33,249,4,1,0,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,68,1,0,59]);
+    const gifNt = new Uint8Array(gifTr); gifNt[16] = 0;
+    const gInfo = (bs) => {
+      const p = iw.e.alien_wasm_alloc(bs.length), jp = iw.e.alien_wasm_alloc(1024);
+      new Uint8Array(iw.e.memory.buffer, p, bs.length).set(bs);
+      const n = Number(iw.e.browser_imgdec_gif_info_json(p, BigInt(bs.length), jp, 1024n));
+      const r = JSON.parse(TD.decode(new Uint8Array(iw.e.memory.buffer, jp, n)));
+      iw.e.alien_wasm_free(p, bs.length); iw.e.alien_wasm_free(jp, 1024);
+      return r;
+    };
+    const gi1 = gInfo(gifTr), gi0 = gInfo(gifNt);
+    assert.equal(gi1.ok, true); assert.equal(gi1.frames, 1);
+    assert.equal(gi0.ok, false);
   }
 
   const jsPath = process.env.ALIEN_JS_WASM || "";
@@ -1237,6 +3036,33 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
       assert.equal(res.version, 18);
       assert.deepEqual(res.logs, ["v18=18"]);
     }
+    // R56 JS Wasm pin: browser_js_raf_v16_json preserves guest globals (__v16_raf_n, __v16_raf_run) inside & after callback
+    const ri = jw.withStrings(["<!doctype html><body><div id='out'>init</div></body>", "https://v18.example/", "tokr56", "{\"v16_promises\":true}"], (h, u, t, p) =>
+      jw.callJson("browser_js_realm_init_v15", [...h, ...u, 1n, ...t, 1n, ...p]));
+    assert.equal(ri.ok, true);
+    const rs = jw.withStrings(["var __v16_raf_n = 123; var __v16_raf_run = 'mine'; var seen = ''; requestAnimationFrame(function(ts){ seen = (typeof __v16_raf_n) + ':' + __v16_raf_n + ':' + __v16_raf_run + ':' + ts; });"], (s) =>
+      jw.callJson("browser_js_realm_exec_v15", [...s]));
+    assert.equal(rs.ok, true);
+    const rf = jw.callJson("browser_js_raf_v16_json", [33n]);
+    assert.equal(rf.ok, true);
+    assert.equal(rf.fired, 1);
+    const rc = jw.withStrings(["seen + '|' + (typeof __v16_raf_n) + ':' + __v16_raf_n + ':' + __v16_raf_run"], (s) =>
+      jw.callJson("browser_js_realm_exec_v15", [...s]));
+    assert.equal(rc.value, "number:123:mine:33|number:123:mine", "rAF must preserve guest globals");
+    // R95 Lazy JS pin (Sol M7): valid 2KB flat sum hits ERR_VM_FUEL cleanly while 3-write control succeeds
+    const e500 = "calc(1" + " + 1".repeat(499) + ")";
+    const r95h3 = `<!doctype html><div id='a'></div><script>var a=document.getElementById('a'),s='${e500}';for(var i=0;i<3;i++){a.style.zIndex=s;}console.log('W3='+a.style.zIndex.length);</script>`;
+    const r95o3 = jw.withStrings([r95h3, "https://t.local/", "{}", "", "", "", ""], (h, u, st, c, n, q, r) =>
+      jw.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...c, ...n, ...q, ...r]));
+    assert.equal(r95o3.ok, true);
+    assert.ok(Array.isArray(r95o3.logs) && r95o3.logs.includes(`W3=${e500.length}`), "3-write 2KB calc control must succeed");
+    const r95h10k = `<!doctype html><div id='a'></div><script>var a=document.getElementById('a'),s='${e500}';for(var i=0;i<10000;i++){a.style.zIndex=s;}console.log('DONE10K');</script>`;
+    const tFuel0 = performance.now();
+    const r95o10k = jw.withStrings([r95h10k, "https://t.local/", "{}", "", "", "", ""], (h, u, st, c, n, q, r) =>
+      jw.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...c, ...n, ...q, ...r]));
+    const dtFuel = performance.now() - tFuel0;
+    assert.ok(!Array.isArray(r95o10k.logs) || !r95o10k.logs.includes("DONE10K"), "10k 2KB calc loop must exhaust VM fuel before completion");
+    assert.ok(dtFuel < 500, `10k 2KB calc fuel exhaustion must be fast (${dtFuel.toFixed(1)}ms)`);
   }
 }
 

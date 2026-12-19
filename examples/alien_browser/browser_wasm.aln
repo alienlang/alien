@@ -191,9 +191,9 @@
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
-            (write-out (cat "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+            (write-out (cat "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":751,\"security_assertions\":1335,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1729,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -330,7 +330,7 @@
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"17.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":751,\"security_assertions\":1335,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1729,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
 
 (export-c "browser_os_status_json" browser-os-status-json
@@ -567,6 +567,7 @@
   (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (m0 (? ga/GlyphAtlas))
   (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (m1 (? ga/GlyphAtlas))
   (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (m2 (? ga/GlyphAtlas))
+  (ffb (? ttf/TtfFont))
   (page (? we/WebPage))
   (dark bool)
   (loads i64)
@@ -619,7 +620,7 @@
 
 ;; Empty state used before the first font load or page render.
 (def- bw-empty () -> BwState
-  (make-bwstate nil nil nil nil nil nil nil nil nil nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1) (sub-empty "") 0))
+  (make-bwstate nil nil nil nil nil nil nil nil nil nil nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1) (sub-empty "") 0))
 
 ;; Current GC-rooted state, initialized lazily (never allocated inside `with-arena`).
 (def- bw-state () -> BwState !ffi
@@ -629,34 +630,54 @@
 ;; Copy of `st` with a new cached page (or none), theme flag, bumped load counter and a fresh page generation.
 (def- bw-with-page ((st BwState) (pg (? we/WebPage)) (dark bool) (bump i64)) -> BwState
   (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) pg dark (fx+ (bwstate-loads st) bump) (fx+ (bwstate-gen st) 1)
+    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-ffb st) pg dark (fx+ (bwstate-loads st) bump) (fx+ (bwstate-gen st) 1)
     (bwstate-fb st) (bwstate-sub st) (bwstate-parse-gen st)))
 
 ;; Copy of `st` with V9 cache `sb` (the page generation is unchanged; `dirty` drives the next rebuild).
 (def- bw-with-sub ((st BwState) (sb BwSub)) -> BwState
   (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
+    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-ffb st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
     (bwstate-gen st) (bwstate-fb st) sb (bwstate-parse-gen st)))
 
 ;; Copy of `st` with its monotonic HTML parse generation incremented by 1 (invalidates all earlier control handles).
 (def- bw-bump-parse-gen ((st BwState)) -> BwState
   (make-bwstate (bwstate-f0 st) (bwstate-a0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-a1 st) (bwstate-m1 st)
-    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
+    (bwstate-f2 st) (bwstate-a2 st) (bwstate-m2 st) (bwstate-ffb st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st)
     (bwstate-gen st) (bwstate-fb st) (bwstate-sub st) (fx+ (bwstate-parse-gen st) 1)))
 
 ;; Copy of `st` with paint atlases `(a0, a1, a2)` and back buffer `fb`.
 (def- bw-with-paint ((st BwState) (a0 (? ga/GlyphAtlas)) (a1 (? ga/GlyphAtlas)) (a2 (? ga/GlyphAtlas)) (fb BwFrame)) -> BwState
   (make-bwstate (bwstate-f0 st) a0 (bwstate-m0 st) (bwstate-f1 st) a1 (bwstate-m1 st)
-    (bwstate-f2 st) a2 (bwstate-m2 st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb
+    (bwstate-f2 st) a2 (bwstate-m2 st) (bwstate-ffb st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st) fb
     (bwstate-sub st) (bwstate-parse-gen st)))
 
-;; Copy of `st` with font slot `slot` replaced by `(font, paint atlas, metrics atlas)`.
-(def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas) (mets ga/GlyphAtlas)) -> BwState
-  (make-bwstate (if (fx= slot 0) font (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st)) (if (fx= slot 0) mets (bwstate-m0 st))
-    (if (fx= slot 1) font (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st)) (if (fx= slot 1) mets (bwstate-m1 st))
-    (if (fx= slot 2) font (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st)) (if (fx= slot 2) mets (bwstate-m2 st))
-    (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st) (bwstate-sub st)
-    (bwstate-parse-gen st)))
+;; Chain optional fallback font `fb` onto optional primary font `f` (replaces any prior fallback cleanly).
+(def- chain-fb ((f (? ttf/TtfFont)) (fb (? ttf/TtfFont))) -> (? ttf/TtfFont)
+  (cond ((null f) nil) ((null fb) f) (t (ttf/ttf-with-fallback f fb))))
+
+;; Re-warm a metrics atlas for an optional font so fallback changes never leave stale advance widths.
+(def- warm-opt-mets ((f (? ttf/TtfFont)) (lims lim/BrowserLimits)) -> (? ga/GlyphAtlas)
+  (if (null f) nil (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f (warm-sizes) (extra-punct-str) lims)))
+
+;; Copy of `st` with font slot `slot` replaced by `(font, paint atlas, metrics atlas)` (slot 3 persists & chains fallback,
+;; re-warms affected metrics atlases, and marks cached subresource dirty so the next paint re-lays out).
+(def- bw-with-font ((st BwState) (slot i64) (font ttf/TtfFont) (atlas ga/GlyphAtlas) (mets ga/GlyphAtlas) (lims lim/BrowserLimits)) -> BwState
+  (let* ((sb (bwstate-sub st))
+         (sb1 (if (or (fx> (len (bwsub-raw-html sb)) 0) (not (null (bwstate-page st)))) (sub-with-html sb (bwsub-raw-html sb) t) sb))
+         (ffb (bwstate-ffb st))
+         (f-eff (if (null ffb) font (ttf/ttf-with-fallback font ffb))))
+    (if (fx= slot 3)
+      (let ((f0n (chain-fb (bwstate-f0 st) font))
+            (f1n (chain-fb (bwstate-f1 st) font))
+            (f2n (chain-fb (bwstate-f2 st) font)))
+        (make-bwstate f0n nil (warm-opt-mets f0n lims) f1n nil (warm-opt-mets f1n lims) f2n nil (warm-opt-mets f2n lims)
+          font (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st) sb1
+          (bwstate-parse-gen st)))
+      (make-bwstate (if (fx= slot 0) f-eff (bwstate-f0 st)) (if (fx= slot 0) atlas (bwstate-a0 st)) (if (fx= slot 0) mets (bwstate-m0 st))
+        (if (fx= slot 1) f-eff (bwstate-f1 st)) (if (fx= slot 1) atlas (bwstate-a1 st)) (if (fx= slot 1) mets (bwstate-m1 st))
+        (if (fx= slot 2) f-eff (bwstate-f2 st)) (if (fx= slot 2) atlas (bwstate-a2 st)) (if (fx= slot 2) mets (bwstate-m2 st))
+        ffb (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (fx+ (bwstate-gen st) 1) (bwstate-fb st) sb1
+        (bwstate-parse-gen st)))))
 
 ;; Number of loaded TrueType font slots (0..3).
 (def- bw-fonts-loaded ((st BwState)) -> i64
@@ -693,20 +714,23 @@
                                    226 134 144 226 134 146))))
     (bytes-from-tvec u 0 (u8-vec-len u))))
 
-;; Parse TrueType bytes into slot 0=sans, 1=bold or 2=mono, build its layout-metrics atlas and an empty paint atlas
-;; (glyphs are rasterized lazily, per character, at the exact physical sizes a page draws), then persist them in
-;; the FFI state slot. Returns 0 on OK, -1 on bad arguments, -2 when the TTF is rejected.
+;; Parse TrueType bytes into slot 0=sans, 1=bold, 2=mono, or 3=fallback (chained onto primary slots via
+;; `ttf/ttf-with-fallback`), then persist in FFI state. Returns 0 on OK, -1 on bad args, -2 when TTF rejected.
 (def browser-load-font ((slot i64) (ptr any) (n i64)) -> i64 !ffi
   (cond
-    ((or (fx< slot 0) (fx> slot 2) (fx< n 12) (fx> n (max-doc-bytes)) (ffi-ptr-null? ptr)) -1)
+    ((or (fx< slot 0) (fx> slot 3) (fx< n 12) (fx> n (max-doc-bytes)) (ffi-ptr-null? ptr)) -1)
     (t
      (match (ttf/ttf-parse (ffi-read-str ptr n))
        ((res/Err _) -2)
        ((res/Ok font)
-        (let* ((lims (lim/browser-default-limits))
-               (mets (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) font (warm-sizes) (extra-punct-str) lims))
+        (let* ((st (bw-state))
+               (lims (lim/browser-default-limits))
+               (ffb (bwstate-ffb st))
+               (f-eff (if (or (fx= slot 3) (null ffb)) font (ttf/ttf-with-fallback font ffb)))
+               (mets (if (fx= slot 3) (ga/glyph-atlas-new)
+                       (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) f-eff (warm-sizes) (extra-punct-str) lims)))
                (atlas (ga/glyph-atlas-new)))
-          (ffi-state-set (bw-with-font (bw-state) slot font atlas mets))
+          (ffi-state-set (bw-with-font st slot font atlas mets lims))
           0))))))
 
 ;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)` with remapped overflow clips, so each paint strip
@@ -890,7 +914,7 @@
               (progn
                 (if (fx< r0 r1) (ffi-copy-at (bwframe-ptr fb) 0 out-buf 0 need) 0)
                 (commit-fb st2 (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) pw ph dq sy (bwstate-gen st2))))
-              st2)
+              (commit-fb st2 (make-bwframe (bwframe-ptr fb) (bwframe-cap fb) 0 0 0 sy -1)))
             need))))))
 
 ;; Scratch reservation that sizes the young generation for one typical page build (the nursery grows once to 8 MiB).
@@ -1049,6 +1073,17 @@
           (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb) (bwsub-css-bytes sb)
             (bwsub-css-urls sb) (bwsub-imgs sb) (bwsub-img-count sb) (bwsub-img-px sb) fvs1 (bwsub-focus-ctl sb) nil))))))
 
+;; Derive outer click `kind` authoritatively from layer-aware `info` JSON first (matching `info.kind`).
+(def- click-kind-info ((nav str) (changed bool) (info str)) -> str
+  (let* ((p (string-find info "\"kind\":\"" 0))
+         (ik (if (fx< p 0) ""
+               (let* ((s0 (fx+ p 8)) (e0 (bytes-find-byte info s0 34)))
+                 (if (fx< e0 0) "" (sub info s0 e0))))))
+    (cond ((and (fx> (len ik) 0) (not (equal ik "none"))) ik)
+          ((fx> (len nav) 0) "link")
+          (changed "js")
+          (t "none"))))
+
 ;; Dispatch a click (CSS px) on the cached page: follows links, runs sandboxed JS handlers, and commits the
 ;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h, kind, info}`
 ;; where `info` is the engine's control/link hit-test (`we/web-click-info-json`, page coordinates). When the JSON
@@ -1068,15 +1103,16 @@
               (r (click-page st pg x y sy fvs-click))
               (pg1 (at r 0))
               (changed (at r 3))
-              (kind (click-kind pg x (fx+ y sy) (at r 1) changed))
-              (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
+              (info0 (we/web-click-info-json-vp pg x y sy))
+              (kind (click-kind-info (at r 1) changed info0))
+              (info1 (if (and changed (or (equal kind "summary") (equal kind "select"))) (we/web-click-info-json-vp pg1 x y sy) info0))
               (js (cat "{\"ok\":true,\"nav_url\":" (json/quote-str (at r 1))
                        ",\"hit_id\":" (json/quote-str (at r 2))
                        ",\"changed\":" (if changed "true" "false")
                        ",\"title\":" (json/quote-str (we/webpage-title pg1))
                        ",\"content_h\":" (str (we/webpage-content-h pg1))
                        ",\"kind\":" (json/quote-str kind)
-                       ",\"info\":" (we/web-click-info-json-vp info-pg x y sy) "}")))
+                       ",\"info\":" info1 "}")))
          (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
            (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
                                        (reconcile-click-sub (bwstate-sub st) pg1 kind (at r 2))))
@@ -1484,7 +1520,7 @@
     (let* ((c (at cs i))
            (kind (we/webcontrol-kind c))
            (nm (we/webcontrol-name c))
-           (v (get-or fvs (ctl-key c) (we/webcontrol-value c)))
+           (v (if (equal kind "select") (we/webcontrol-value c) (get-or fvs (ctl-key c) (we/webcontrol-value c))))
            (take (and (fx> (len nm) 0) (fx= (we/webcontrol-form-id c) fid) (equal (we/webcontrol-form-action c) act)
                       (or (equal kind "input") (equal kind "textarea") (equal kind "select")
                           (and (equal kind "checkbox") (checked? v))))))
@@ -1521,9 +1557,16 @@
                        (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((st (bw-state))
          (sb (bwstate-sub st))
-         (btn? (or (equal (we/webcontrol-kind c) "submit") (equal (we/webcontrol-kind c) "button")))
-         (fvs (if btn? (bwsub-form-vals sb) (put (bwsub-form-vals sb) (ctl-key c) val)))
-         (js (if (fx= submit 0) "{\"ok\":true,\"action\":\"update\"}" (submit-json pg c fvs))))
+         (kind (we/webcontrol-kind c))
+         (btn? (or (equal kind "submit") (equal kind "button")))
+         (fvs (cond (btn? (bwsub-form-vals sb))
+                    ((equal kind "select") (put (put (bwsub-form-vals sb) (ctl-key c) val) (cat "__select:" id) val))
+                    (t (put (bwsub-form-vals sb) (ctl-key c) val))))
+         (pg1 (if (and (not (fx= submit 0)) (equal kind "select"))
+                (relayout-page (bw-with-sub st (sub-with-form sb fvs id)) pg (we/webpage-vw pg) (we/webpage-vh pg))
+                pg))
+         (c1 (if (eq pg1 pg) c (let ((nc (find-ctl pg1 id))) (if (null nc) c nc))))
+         (js (if (fx= submit 0) "{\"ok\":true,\"action\":\"update\"}" (submit-json pg1 c1 fvs))))
     (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
       (ffi-state-set (bw-with-sub st (sub-with-form sb fvs id)))
       nil)
@@ -1639,16 +1682,17 @@
               -1
               (progn (ffi-write-bytes out-buf out-cap pcm) n)))))))))
 
-;; Hit-test active page at page coords `(x-px, y-px)` and write hover info JSON `{cursor, href, title, ctl, kind}`.
+;; Hit-test active page at document coords `(x-px, y-px)` against current painted scroll, returning `{cursor, href, title, ctl, kind}`.
 (def browser-web-hover-info-json ((x-px i64) (y-px i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((pg (bwstate-page (bw-state))))
+  (let* ((st (bw-state)) (pg (bwstate-page st)))
     (cond
       ((fx< out-cap 0) -1)
       ((null pg) (write-out "{\"cursor\":\"default\",\"href\":\"\",\"title\":\"\",\"ctl\":\"\",\"kind\":\"none\"}" out-buf out-cap))
       (t
        (with-arena
-         (write-out (w10/web-hover-info-json pg (clampi x-px -65536 65536) (clampi y-px -65536 1073741824))
-                    out-buf out-cap))))))
+         (let* ((sy0 (bwframe-scroll (bwstate-fb st))) (sy (if (fx> sy0 0) sy0 0))
+                (cx (clampi x-px -65536 65536)) (cy (clampi y-px -65536 1073741824)))
+           (write-out (w10/web-hover-info-json-vp pg cx (fx- cy sy) sy) out-buf out-cap)))))))
 
 ;; Collect text runs intersecting page-coord drag box `(x0, y0)..(x1, y1)` (skipping password controls) -> JSON.
 (def browser-web-select-text-json ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (out-buf any) (out-cap i64)) -> i64 !ffi
