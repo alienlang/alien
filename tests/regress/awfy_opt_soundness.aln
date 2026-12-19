@@ -13,6 +13,16 @@
            (bonus (if (fx= x 7) (fx+ x 100) (fx+ x 1))))
       (cmp-live-both v n (fx+ i 1) (fx+ acc bonus)))))
 
+;; Self-recursive entry-arg live negative test: `mov 0xf(%rdi), %rdi; cmp $7, %rdi; je ...; call self; xor`
+;; must NEVER fuse `cmp-mi` and drop the load into `%rdi` (regression for `dead-all` missing self-call entry).
+(def- self-rec-arg-live-entry ((cur (list i64)) (k i64)) -> i64
+  (if (null cur)
+    0
+    (let ((nxt (cdr cur)))
+      (if (eq nxt nil)
+        (if (fx= k 0) 99 (fx+ k 1))
+        (fxxor 1 (self-rec-arg-live-entry nxt k))))))
+
 ;; Self-recursive multi-field update triggering `cmp-mi`, `movmi32` (-1), and `or32m` with CFG liveness.
 (def- self-rec-fields ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64
   (if (fx>= i n)
@@ -177,9 +187,10 @@
                    (if (eq (at r 0) 'err) 902 (at r 1))))
          ;; Bytes runtime check (Pillar 1 parse-s converted routines)
          (bs (bytes-concat (list "alien-" (bytes-u32 305419896) (bytes-byte 119))))
-         (r-bs (fx+ (len bs) (byte bs 6))))
+         (r-bs (fx+ (len bs) (byte bs 6)))
+         (r-sra (self-rec-arg-live-entry (list 10 20 30 40 50) (fx+ (len (list 1 2 3 4 5)) 1))))
     (print (cat (str r-cmp) " " (str r-rec) " " (str ub) " " (str r-fp) " " (str r-avx) " "
                 (str r-nfma) " " (str r-nz) " " (str r-gc) " "
                 (str r-alias) " " (str r-disj) " " (str r-sb) " "
-                (str r-neg1) " " (str r-neg2) " " (str r-bs)))
+                (str r-neg1) " " (str r-neg2) " " (str r-bs) " " (str r-sra)))
     0))
