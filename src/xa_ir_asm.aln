@@ -364,7 +364,7 @@
     (and-ri 10 939524096) (cmp-ri 10 939524096) (jcc "ne" ".Lrt_det_chk_avx2")
     (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
     (mov-ri 0 1) (mov-ripr "rt_has_f16c" 0) (label ".Lrt_det_chk_avx2") (cmp-ri 8 7) (jcc "b" ".Lrt_det_avx2_done")
-    (mov-rr 10 9) (and-ri 10 402657280) (cmp-ri 10 402657280) (jcc "ne" ".Lrt_det_avx2_done")
+    (mov-rr 10 9) (and-ri 10 411045888) (cmp-ri 10 411045888) (jcc "ne" ".Lrt_det_avx2_done")
     (xor-rr 1 1) (xgetbv) (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
     (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 32) (jcc "e" ".Lrt_det_avx2_done")
     (mov-ri 0 1) (mov-ripr "rt_has_avx2_fma" 0) (label ".Lrt_det_avx2_done") (mov-rr 3 11) (ret)
