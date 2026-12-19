@@ -7,7 +7,9 @@
     limits-lanes limits-steps checked-options step-end stiff-run
     finite-state? valid-span? finite-rhs jacobian initial-step next-step underflow?
     newton-tolerance consistent-row?
-    Lu lu-factor lu-solve)
+    Lu lu-factor lu-solve
+    lu-pivot-re lu-pivot-co lu-swap-rows lu-elim-re lu-elim-co lu-unpack-piv
+    radau-basis radau-dense-loop)
 
   ;; The budget applies to individual packed buffers and total integration attempts.
   (struct StiffLimits (lanes int) (steps int))
@@ -612,4 +614,66 @@
                    (valid-pivots? p 0 n l)))
           (r/Err "stiff: invalid LU factor shape, pivots or RHS")
           (let ((x (solve-into matrix p (f64-vec-scale rhs 1.0) n wf l u width)))
-            (if (vec-finite? x) (r/Ok x) (r/Err "stiff: nonfinite linear solve"))))))))
+            (if (vec-finite? x) (r/Ok x) (r/Err "stiff: nonfinite linear solve")))))))
+
+  ;; Evaluates the cubic Lagrange basis function at x with the other three nodes as roots.
+  (def radau-basis ((x f64) (a f64) (b f64) (c f64)) -> f64
+    (f64* (f64* (f64/ x a) (f64/ (f64- x b) (f64- a b))) (f64/ (f64- x c) (f64- a c))))
+
+  ;; Collocates y0, y0+z1, y0+z2, y1 without adding endpoint roundoff twice.
+  (def radau-dense-loop ((y0 f64-vec) (y1 f64-vec) (z1 f64-vec) (z2 f64-vec) (a f64) (b f64) (c f64)
+                         (v !f64-vec) (i i64)) -> f64-vec
+    (if (fx< i 0) v
+      (let* ((y (f64-vec-ref y0 i)) (z (f64- (f64-vec-ref y1 i) y))
+             (out (f64+ y (f64+ (f64+ (f64* a (f64-vec-ref z1 i)) (f64* b (f64-vec-ref z2 i))) (f64* c z)))))
+        (radau-dense-loop y0 y1 z1 z2 a b c (f64-vec-set v i out) (fx- i 1)))))
+
+  ;; Row index in [i, i+rem) of the first strictly largest real pivot magnitude.
+  (def lu-pivot-re ((a &f64-vec) (i i64) (rem i64) (q i64) (st i64) (best i64) (mag f64)) -> i64
+    (if (fx<= rem 0) best
+      (let ((x (absf (f64-vec-ref a q))))
+        (if (f64> x mag) (lu-pivot-re a (fx+ i 1) (fx- rem 1) (fx+ q st) st i x)
+          (lu-pivot-re a (fx+ i 1) (fx- rem 1) (fx+ q st) st best mag)))))
+
+  ;; Row index in [i, i+rem) of the first strictly largest complex pivot magnitude max(|re|, |im|).
+  (def lu-pivot-co ((a &f64-vec) (i i64) (rem i64) (q i64) (st i64) (best i64) (mag f64)) -> i64
+    (if (fx<= rem 0) best
+      (let ((x (maxf (absf (f64-vec-ref a q)) (absf (f64-vec-ref a (fx+ q 1))))))
+        (if (f64> x mag) (lu-pivot-co a (fx+ i 1) (fx- rem 1) (fx+ q st) st i x)
+          (lu-pivot-co a (fx+ i 1) (fx- rem 1) (fx+ q st) st best mag)))))
+
+  ;; Swaps contiguous lanes 0..t in place between offsets u and v.
+  (def lu-swap-rows ((a !f64-vec) (u i64) (v i64) (t i64)) -> !f64-vec
+    (if (fx< t 0) a
+      (let* ((pu (fx+ u t)) (pv (fx+ v t)) (x (f64-vec-ref a pu)) (y (f64-vec-ref a pv)))
+        (lu-swap-rows (f64-vec-set (f64-vec-set a pu y) pv x) u v (fx- t 1)))))
+
+  ;; Fused real Doolittle elimination over rows i = k+1..n-1 and trailing columns t = 0..cnt-1.
+  (def lu-elim-re ((a !f64-vec) (i i64) (t i64) (n i64) (p i64) (pv i64) (cnt i64) (br f64) (m f64)) -> !f64-vec
+    (if (fx< t cnt)
+      (let* ((pu (fx+ (fx+ p 1) t)) (x (f64- (f64-vec-ref a pu) (f64* m (f64-vec-ref a (fx+ pv t))))))
+        (lu-elim-re (f64-vec-set a pu x) i (fx+ t 1) n p pv cnt br m))
+      (let ((i1 (fx+ i 1)))
+        (if (fx>= i1 n) a
+          (let* ((p1 (fx+ p n)) (m1 (f64/ (f64-vec-ref a p1) br)))
+            (lu-elim-re (f64-vec-set a p1 m1) i1 0 n p1 pv cnt br m1))))))
+
+  ;; Fused complex Doolittle elimination over rows i = k+1..n-1 and trailing cells t = 0..cnt-1.
+  (def lu-elim-co ((a !f64-vec) (i i64) (t i64) (n i64) (p i64) (pv i64) (cnt i64) (n2 i64)
+                   (s f64) (sp f64) (sq f64) (dd f64) (mr f64) (mi f64)) -> !f64-vec
+    (if (fx< t cnt)
+      (let* ((d (fx* 2 t)) (pu (fx+ (fx+ p 2) d)) (pv0 (fx+ pv d))
+             (yr (f64-vec-ref a pv0)) (yi (f64-vec-ref a (fx+ pv0 1)))
+             (re (f64- (f64-vec-ref a pu) (f64- (f64* mr yr) (f64* mi yi))))
+             (im (f64- (f64-vec-ref a (fx+ pu 1)) (f64+ (f64* mr yi) (f64* mi yr)))))
+        (lu-elim-co (f64-vec-set (f64-vec-set a pu re) (fx+ pu 1) im) i (fx+ t 1) n p pv cnt n2 s sp sq dd mr mi))
+      (let ((i1 (fx+ i 1)))
+        (if (fx>= i1 n) a
+          (let* ((p1 (fx+ p n2)) (r (f64/ (f64-vec-ref a p1) s)) (t0 (f64/ (f64-vec-ref a (fx+ p1 1)) s))
+                 (mr1 (f64/ (f64+ (f64* r sp) (f64* t0 sq)) dd)) (mi1 (f64/ (f64- (f64* t0 sp) (f64* r sq)) dd)))
+            (lu-elim-co (f64-vec-set (f64-vec-set a p1 mr1) (fx+ p1 1) mi1) i1 0 n p1 pv cnt n2 s sp sq dd mr1 mi1))))))
+
+  ;; Copies n integer pivot indices stored at src[off..off+n) into dst[doff..doff+n).
+  (def lu-unpack-piv ((src &f64-vec) (off i64) (dst !i32-vec) (doff i64) (k i64) (n i64)) -> !i32-vec
+    (if (fx>= k n) dst
+      (lu-unpack-piv src off (i32-vec-set dst (fx+ doff k) (f64->int (f64-vec-ref src (fx+ off k)))) doff (fx+ k 1) n))))
