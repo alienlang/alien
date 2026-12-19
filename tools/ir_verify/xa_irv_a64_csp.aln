@@ -2002,8 +2002,7 @@
       (equal tgt "rt_b_i64_popcnt") (equal tgt "rt_b_i64_ctz") (equal tgt "rt_b_i64_clz")
       (equal tgt "rt_b_fx_add") (equal tgt "rt_b_fx_sub") (equal tgt "rt_b_fx_sub_v")
       (equal tgt "rt_b_fx_mul") (equal tgt "rt_b_fx_div") (equal tgt "rt_b_fx_mod")
-      (equal tgt "rt_ffi_read_i64_fx") (equal tgt "rt_ffi_read_u8") (equal tgt "rt_ffi_read_i32")
-      (equal tgt "rt_ffi_read_u32") (equal tgt "rt_ffi_read_u32_be")))
+      (xav-rt-ffi-fx-ret-p tgt)))
 
 ;; Mark multi-value `call`/`call.u` destinations `dsts[i]` whose lane `i < 8` is set in callee fixnum mask `cm`.
 (def xav-a64-gc-mv-call-fix (dsts (i i64) (cm i64) (acc xai-str-set)) -> xai-str-set
