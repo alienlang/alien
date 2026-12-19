@@ -22,15 +22,17 @@
 ;;;     only when it saves more compares than it adds and needs no sign test of another root: negative indices are
 ;;;     legitimate (lane -1 of an unused slot), and such a test could fail on every pass.
 ;;;   - The region is every block reached from the head's true arm before the merge block M, the first of the next 4
-;;;     spine blocks past the last member that closes a valid region: only region blocks precede M, no region block
-;;;     dominates the head, the region is left only to M or to successor-free exits, and a region block reachable
-;;;     again from M without the head forces a dominance recheck of the result. A hot copy of the blocks it reaches,
-;;;     every member folded to its true arm, runs when the guard holds, and the original region, now cold, otherwise:
-;;;     a negative, wrapping or out-of-bounds index runs exactly the original code (same values, traps and order).
-;;;     Values the region defines that later code reads (at most 16) enter M as new parameters. A plan is dropped
-;;;     when more than 10 `f64` values (those live-outs and the values defined at or above the head that M or later
-;;;     code reads) would stay live through both copies: with the vector registers that crowded, the register
-;;;     allocator spills on the hot path.
+;;;     spine blocks past the last member that closes a valid region: only region blocks precede M, no immediate
+;;;     successor of M lies in the region (`rset`), no region block dominates the head, the region is left only to M or
+;;;     to successor-free exits, and a region block reachable again from M without the head forces a dominance recheck
+;;;     of reachable original blocks in the versioned function. When a long spine (`> 14` sites) fails or needs a
+;;;     recheck, planning retries bounded halving prefixes (`14/7/3` sites) so long check chains still coalesce cleanly.
+;;;     A hot copy of the blocks it reaches, every member folded to its true arm, runs when the guard holds, and the
+;;;     original region, now cold, otherwise: a negative, wrapping or out-of-bounds index runs exactly the original
+;;;     code (same values, traps and order). Values the region defines that later code reads (at most 16) enter M as
+;;;     new parameters. A plan is dropped when more than 10 `f64` values (those live-outs and the values defined at or
+;;;     above the head that M or later code reads) would stay live through both copies: with the vector registers that
+;;;     crowded, the register allocator spills on the hot path.
 ;;; Soundness: a vector's element count never changes and is below 2^48 (vectors fit in memory), and each member's
 ;;; index root and vector are SSA values available at the head, so the guard's facts hold wherever a member runs in
 ;;; the hot copy, and every L is below 2^63. With S = W + kmin in [0, 2^63) and the top member in [0, 2^63) (it is
@@ -742,13 +744,15 @@
     ((null ss) acc)
     ((fx= (car (car ss)) h) (xa-air-opt-bw-mem-set (cdr ss) h acc))
     (t (xa-air-opt-bw-mem-set (cdr ss) h (put acc (car (car ss)) t)))))
-;; Versioning plan of head check block `h`: #(h head-site conds merge rset shared live-outs members recheck), or nil
-;; when no group selection saves a compare or no merge block among the first 4 spine blocks past the last member
-;; closes a valid region. `recheck` is nil, or `(region-block-names . region-defs)` for xa-air-opt-bw-zcheck-blks.
-(def- xa-air-opt-bw-plan ((h i64) cx)
-  (let* ((bs (xa-air-opt-bw-spine h h cx 192 1600 nil))
-         (ss (xa-air-opt-bw-sites bs cx nil))
-         (hs (car ss))
+;; First `k` elements of `xs` in order.
+(def- xa-air-opt-bw-take (xs (k i64) acc)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (xa-air-opt-bw-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+;; True when any block id of `bs` lies in map `m`.
+(def- xa-air-opt-bw-any-in-p (bs m)
+  (cond ((null bs) nil) ((has m (car bs)) t) (t (xa-air-opt-bw-any-in-p (cdr bs) m))))
+;; Plan a single bounded site list `ss` on spine `bs` for head `h`.
+(def- xa-air-opt-bw-plan-ss ((h i64) bs ss cx)
+  (let* ((hs (car ss))
          (gs (if (or (null hs) (not (fx= (car hs) h)) (null (cdr ss))) nil (xa-air-opt-bw-groups ss h cx (map) nil)))
          (h0 (if (null gs) nil (xa-air-opt-bw-head-group gs (xa-air-opt-bw-key hs))))
          (inc (if (null h0) nil (xa-air-opt-bw-pick (xa-air-opt-bw-other-groups gs (car h0) nil) (list h0) hs cx)))
@@ -758,6 +762,27 @@
       nil
       (xa-air-opt-bw-try-ms (if (null after) (list (xa-air-opt-bw-rid (nth 2 last) cx)) after) 4 h hs inc
         (xa-air-opt-bw-members inc nil) (fx+ 24 (fx* 24 (xa-air-opt-bw-gain inc hs cx))) cx nil))))
+;; Halving prefix retry (`k = 14, 7, 3`) when a long spine exceeds the 16-live-out cap or needs recheck.
+(def- xa-air-opt-bw-plan-chunk ((h i64) bs ss (k i64) cx alt)
+  (if (fx< k 3)
+    alt
+    (let ((pl (xa-air-opt-bw-plan-ss h bs (xa-air-opt-bw-take ss k nil) cx)))
+      (if (and (not (null pl)) (null (vec-ref pl 8)))
+        pl
+        (xa-air-opt-bw-plan-chunk h bs ss (fxshr k 1) cx (if (null alt) pl alt))))))
+;; Versioning plan of head check block `h`: #(h head-site conds merge rset shared live-outs members recheck), or nil
+;; when no group selection saves a compare or no merge block among the first 4 spine blocks past the last member
+;; closes a valid region. For spines with `> 14` sites whose full plan fails or requires recheck, retries bounded
+;; halving prefixes (`14/7/3` sites) via xa-air-opt-bw-plan-chunk. `recheck` is nil, or `(region-block-names . region-defs)`
+;; for xa-air-opt-bw-zcheck-blks.
+(def- xa-air-opt-bw-plan ((h i64) cx)
+  (let* ((bs (xa-air-opt-bw-spine h h cx 192 1600 nil))
+         (ss (xa-air-opt-bw-sites bs cx nil))
+         (pl (if (or (null ss) (null (cdr ss))) nil (xa-air-opt-bw-plan-ss h bs ss cx))))
+    (cond
+      ((and (not (null pl)) (null (vec-ref pl 8))) pl)
+      ((fx> (xa-list-len ss) 14) (xa-air-opt-bw-plan-chunk h bs ss 14 cx pl))
+      (t pl))))
 ;; Suffix of list `bs` starting at element `b`.
 (def- xa-air-opt-bw-from (bs (b i64))
   (cond ((null bs) nil) ((fx= (car bs) b) bs) (t (xa-air-opt-bw-from (cdr bs) b))))
@@ -783,11 +808,12 @@
     (t (xa-air-opt-bw-other-groups (cdr gs) k (cons (car gs) acc)))))
 ;; Region half of xa-air-opt-bw-plan for head `h`, head site `hs`, groups `inc` with members `mems` and merge block
 ;; `m`: the region is everything reached from the head's true arm before `m`, at most `ilim` instructions. Only
-;; region blocks may precede `m`, and no region block may dominate `h`, so values the original copy reads from earlier
-;; region blocks are never taken from around a loop. The original copy may have other entries (a shared slow path
-;; from above the head); when one is reachable from `m` without passing `h`, the plan asks the rounds to recheck the
-;; versioned function (xa-air-opt-bw-zcheck-blks) before keeping it. At most 16 live-outs, and few `f64` ones where the
-;; vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
+;; region blocks may precede `m`, no immediate successor of `m` may lie in `rset` (rejecting non-post-dominating
+;; back-edges straight into the region), and no region block may dominate `h`, so values the original copy reads from
+;; earlier region blocks are never taken from around a loop. The original copy may have other entries (a shared slow
+;; path from above the head); when one is reachable from `m` without passing `h`, the plan asks the rounds to recheck
+;; the versioned function (xa-air-opt-bw-zcheck-blks) before keeping it. At most 16 live-outs, and few `f64` ones where
+;; the vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
 (def- xa-air-opt-bw-plan-region ((h i64) hs inc (m i64) mems (ilim i64) (cx vec))
   (let* ((w (xa-air-opt-bw-walk (list (xa-air-opt-bw-rid (nth 2 hs) cx)) h m cx (map) (map) 0))
          (wk (if (null w) nil (map-keys (car w))))
@@ -798,6 +824,7 @@
          (same-rset (and (not (null ab)) (fx= (map-len rset) (map-len (car w)))))
          (rl (cond ((null ab) nil) (same-rset wk) (t (map-keys rset))))
          (ok (and (not (null ab)) (xa-be-leaf-nnz-roots-in-pm-p (get (vec-ref cx 3) m) rset)
+                  (not (xa-air-opt-bw-any-in-p (xa-air-opt-bw-succs m cx) rset))
                   (or same-rset (fx<= (xa-air-opt-bw-ninsts rl cx 0) ilim))
                   (xa-air-opt-bw-mems-in-p mems rset h) (xa-air-opt-bw-region-ok-p rl cx)
                   (xa-air-opt-bw-idoms-clear-p h rset (vec-ref cx 5) (vec-len (vec-ref cx 0)))))
@@ -811,17 +838,19 @@
 ;; Names of the block ids `bs`.
 (def- xa-air-opt-bw-blk-names-of (bs cx acc)
   (if (null bs) acc (xa-air-opt-bw-blk-names-of (cdr bs) cx (cons (xa-air-blk-name (xa-air-opt-bw-blk (car bs) cx)) acc))))
-;; True when, in the versioned function of context `cx`, every use in the original region blocks named `rns` of a
-;; value the region defines (map `dm`) is dominated by its definition. Plans whose merge block can reach region
-;; blocks again (a shared slow path entering the region from above the head, run on a later loop trip) need this:
-;; since no region block dominates the head, a definition that dominates a use here also ran after the last hot copy
-;; before it, so no original block reads a value that only the hot copy computed.
+;; True when, in the versioned function of context `cx`, every use in the reachable original region blocks named `rns`
+;; of a value the region defines (map `dm`) is dominated by its definition (unreachable original blocks are dead and
+;; skipped because DCE drops them and `idom` is undefined for unreachable blocks). Plans whose merge block can reach
+;; region blocks again (a shared slow path entering the region from above the head, run on a later loop trip) need
+;; this: since no region block dominates the head, a definition that dominates a use here also ran after the last hot
+;; copy before it, so no original block reads a value that only the hot copy computed.
 (def- xa-air-opt-bw-zcheck-blks (rns dm cx)
   (if (null rns)
     t
     (let* ((b (get (vec-ref cx 1) (car rns)))
-           (us (if (numberp b) (xa-air-opt-bw-blk-uses (xa-air-opt-bw-blk b cx) dm) nil)))
-      (and (numberp b) (xa-air-opt-bw-zuses-ok us b cx) (xa-air-opt-bw-zcheck-blks (cdr rns) dm cx)))))
+           (reach (and (numberp b) (has (vec-ref cx 7) b)))
+           (us (if reach (xa-air-opt-bw-blk-uses (xa-air-opt-bw-blk b cx) dm) nil)))
+      (and (numberp b) (or (not reach) (xa-air-opt-bw-zuses-ok us b cx)) (xa-air-opt-bw-zcheck-blks (cdr rns) dm cx)))))
 ;; True when the definition of each SSA name of `us` dominates block `b`.
 (def- xa-air-opt-bw-zuses-ok (us (b i64) cx)
   (if (null us)

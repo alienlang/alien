@@ -756,9 +756,10 @@
 (def- xa-air-m4b-opt-l-fn-fused-on (ptw-p afn2 kd-ctx on-p)
   (let* ((loop-p (xa-air-opt-loop-enabled-p afn2))
          (lp (if (or (null kd-ctx) (not loop-p)) nil (get (car kd-ctx) '__lpres__)))
+         (ro (if (or (null kd-ctx) (not loop-p)) nil (get (car kd-ctx) '__ro_fns__)))
          (r3a (if ptw-p
-                (xa-air-m4b-opt-l-fn-post-ro-lp-on afn2 nil lp on-p)
-                (xa-air-m4b-opt-l-fn-lp-on afn2 lp on-p)))
+                (xa-air-m4b-opt-l-fn-post-ro-lp-on afn2 ro lp on-p)
+                (xa-air-m4b-opt-l-fn-lp-on afn2 ro lp on-p)))
          (afn3a (xa-on-v r3a on-p))
          (out (if loop-p (xa-air-m4b-fused-r2-f64-fn afn3a nil) afn3a)))
     (xa-on-ret out (xa-on-e r3a on-p) on-p)))
@@ -2775,10 +2776,10 @@
 
 ;; Prescanned M4b twin of `xa-air-opt-l-fn-post-ro` (plus native `tailcall.rt` promotion).
 (def xa-air-m4b-opt-l-fn-post-ro (fn ro-fns) (xa-air-m4b-opt-l-fn-post-ro-lp-on fn ro-fns nil nil))
-;; Prescanned M4b twin of `xa-air-opt-l-fn` (plus native `tailcall.rt` promotion) with optional `lpres` and opt-notes (`on-p`).
-(def- xa-air-m4b-opt-l-fn-lp-on (fn0 lpres on-p)
+;; Prescanned M4b twin of `xa-air-opt-l-fn` (plus native `tailcall.rt` promotion) with optional `ro-fns`, `lpres`, and opt-notes (`on-p`).
+(def- xa-air-m4b-opt-l-fn-lp-on (fn0 ro-fns lpres on-p)
   (let* ((r1 (xa-air-m4b-opt-l-fn-pre-on fn0 on-p))
-         (r2 (xa-air-m4b-opt-l-fn-post-ro-lp-on (xa-on-v r1 on-p) nil lpres on-p)))
+         (r2 (xa-air-m4b-opt-l-fn-post-ro-lp-on (xa-on-v r1 on-p) ro-fns lpres on-p)))
     (xa-on-ret (xa-on-v r2 on-p) (xa-on-cat (xa-on-e r1 on-p) (xa-on-e r2 on-p)) on-p)))
 ;;; ============================================================================
 ;;; Demanded-Lo32 `trunc32(sar3(...))` Shift Elimination & Proven-i32 Range Elision

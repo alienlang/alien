@@ -720,7 +720,7 @@
 
   ;; True for a signaling NaN: x + x sets the quiet bit, so the bit pattern changes (a quiet NaN keeps its own).
   (def- snan-p ((v f64)) -> bool
-    (and (not (f64= v v)) (not (equal (f64->bits v) (f64->bits (f64+ v v))))))
+    (and (not (f64= v v)) (not (u64= (f64->bits v) (f64->bits (f64+ v v))))))
 
   ;; x^y following full IEEE-754 / C99 special-case semantics (a signaling NaN beats the y = 0 and x = 1 rules).
   (def- pow-any ((x f64) (y f64)) -> f64
@@ -835,14 +835,15 @@
           (fxor (fxshl (fxand c (fx- (fxshl 1 (fx+ r0 6)) 1)) (fx- 48 r0))
                 (if (fx> r0 18) (fxshl (fxand d (fx- (fxshl 1 (fx- r0 18)) 1)) (fx- 72 r0)) 0))))
 
-  ;; (a mod 2^r0) 2^-r0 + b 2^(-24 - r0): the top of the fraction below ph-top's 54 bits, exact.
+  ;; (a mod 2^r0) 2^-r0 + b 2^(-24 - r0): the top of the fraction below ph-top's 54 bits, exact (r0 in [0, 23]).
   (def- ph-s1 ((a i64) (b i64) (r0 i64)) -> f64
-    (f64+ (f64* (f64 (fxand a (fx- (fxshl 1 r0) 1))) (pow2i (fx- 0 r0)))
-          (f64* (f64 b) (pow2i (fx- -24 r0)))))
+    (f64+ (f64* (f64 (fxand a (fx- (fxshl 1 r0) 1))) (bits->f64 (u64-shl (fx- 1023 r0) 52)))
+          (f64* (f64 b) (bits->f64 (u64-shl (fx- 999 r0) 52)))))
 
-  ;; c 2^(-48 - r0) + d 2^(-72 - r0) for the next two 24-bit limbs, exact.
+  ;; c 2^(-48 - r0) + d 2^(-72 - r0) for the next two 24-bit limbs, exact (r0 in [0, 23]).
   (def- ph-s2 ((c i64) (d i64) (r0 i64)) -> f64
-    (f64+ (f64* (f64 c) (pow2i (fx- -48 r0))) (f64* (f64 d) (pow2i (fx- -72 r0)))))
+    (f64+ (f64* (f64 c) (bits->f64 (u64-shl (fx- 975 r0) 52)))
+          (f64* (f64 d) (bits->f64 (u64-shl (fx- 951 r0) 52)))))
 
   ;; Finishes Payne-Hanek: tt holds 2 integer and 52 fraction bits of x 2/pi mod 4 and s1 + s2 the next bits;
   ;; rounds to the nearest quadrant, multiplies the signed fraction by pi/2 in double-double and evaluates.
@@ -873,10 +874,10 @@
            (o (fxshl idx 3))
            (mh (fxshr m 24))
            (ml (fxand m 16777215))
-           (g0 (bytes-u64-at tab o)) (g1 (bytes-u64-at tab (fx+ o 8))) (g2 (bytes-u64-at tab (fx+ o 16)))
-           (g3 (bytes-u64-at tab (fx+ o 24))) (g4 (bytes-u64-at tab (fx+ o 32))) (g5 (bytes-u64-at tab (fx+ o 40)))
-           (g6 (bytes-u64-at tab (fx+ o 48))) (g7 (bytes-u64-at tab (fx+ o 56))) (g8 (bytes-u64-at tab (fx+ o 64)))
-           (g9 (bytes-u64-at tab (fx+ o 72)))
+           (g0 (bytes-u32-at tab o)) (g1 (bytes-u32-at tab (fx+ o 8))) (g2 (bytes-u32-at tab (fx+ o 16)))
+           (g3 (bytes-u32-at tab (fx+ o 24))) (g4 (bytes-u32-at tab (fx+ o 32))) (g5 (bytes-u32-at tab (fx+ o 40)))
+           (g6 (bytes-u32-at tab (fx+ o 48))) (g7 (bytes-u32-at tab (fx+ o 56))) (g8 (bytes-u32-at tab (fx+ o 64)))
+           (g9 (bytes-u32-at tab (fx+ o 72)))
            (a0 (fx+ (fx* ml g8) (fx* mh g9)))
            (a1 (fx+ (fx+ (fx* ml g7) (fx* mh g8)) (fxshr a0 24)))
            (a2 (fx+ (fx+ (fx* ml g6) (fx* mh g7)) (fxshr a1 24)))
