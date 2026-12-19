@@ -8,6 +8,7 @@
     MAX_PMAX MAX_UNDO MAX_SAVED_FRAMES MAX_TREE_NODES CACHE_SLOTS CACHE_POOL_CAP
     MAX_SPARSE_BASE MAX_DELTA_CACHE_LEN MAX_TOTAL_UNCERTAIN MAX_DFA_STATES
     STAGING_MASK_WORDS_U64
+    MAX_ARENA_OFF MAX_DENSE_POOL_BYTES MAX_SPARSE_POOL_LEN MAX_MATCHER_BYTES
     ACT_DEAD ACT_SHIFT ACT_PUSH ACT_SHIFT_PUSH ACT_POP
     ERR_INVALID ERR_ILLEGAL ERR_TERMINATED ERR_SYNTAX ERR_BUFFER ERR_LIMIT ERR_TOPOLOGY
     FLAG_ASSERT_FORMAT FLAG_UNORDERED_SMALL_OBJ
@@ -86,6 +87,11 @@
   (def MAX_TOTAL_UNCERTAIN () -> i64 4194304)
   (def MAX_DFA_STATES () -> i64 4096)
   (def STAGING_MASK_WORDS_U64 () -> i64 4096)
+  ;; Arena offset and pool bounds enforced by vocab-init, validate-grammar, and matcher-init.
+  (def MAX_ARENA_OFF () -> i64 536870911)
+  (def MAX_DENSE_POOL_BYTES () -> i64 268435455)
+  (def MAX_SPARSE_POOL_LEN () -> i64 16777215)
+  (def MAX_MATCHER_BYTES () -> i64 16777215)
 
   ;; Action opcodes (bits [31:29])
   (def ACT_DEAD () -> i64 0)
@@ -184,7 +190,7 @@
   ;; +28: reserved1
   (def STATE_DESC_SIZE () -> i64 32)
 
-  ;; Matcher header (448 bytes, 64-byte aligned, cache-line packed for hot decode paths)
+  ;; Matcher header (512 bytes, 64-byte aligned, cache-line packed for hot decode paths)
   ;; Cache line 0 (0..63): validation + packed DPDA cursor + hot i32 scalars
   (def MH_MAGIC () -> i64 0)
   (def MH_MAGIC_HI () -> i64 4)
@@ -370,7 +376,7 @@
 
   ;; Exact conservative upper-bound arena size for VocabTrie (64-byte aligned)
   (def vocab-size-bytes-calc ((v i64) (tot-bytes i64)) -> i64
-    (if (or (fx< v 1) (fx> v (MAX_VOCAB)) (fx< tot-bytes 0))
+    (if (or (fx< v 1) (fx> v (MAX_VOCAB)) (fx< tot-bytes 0) (fx> tot-bytes (MAX_DENSE_POOL_BYTES)))
       (ERR_INVALID)
       (let* ((max-nodes (fx+ tot-bytes 2))
              (max-edges (fx+ tot-bytes 1))
