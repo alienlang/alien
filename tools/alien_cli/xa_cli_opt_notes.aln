@@ -434,7 +434,7 @@
        ((equal pass "sroa") " sroa_fuel_cap_reached alloc_layout_ineligible aggregate_escapes closure_lambda_ineligible closure_escapes ")
        ((equal pass "ipa") " hof_callee_ineligible fixnum_callee_ineligible ret_sroa_size_limit ret_sroa_ineligible wasm_compact_disabled opt_size_disabled inline_size_guard_1pct ")
        ((equal pass "licm") " oversized_loop_budget_skip hot_call_const_dropped has_handler has_hcase no_preheader summary_unsafe ")
-       ((equal pass "loop_vec") " phase_budget_cap_reached block_count_limit opt_size_disabled no_loop_vec_attr acr_preempt_disabled non_canonical_iv non_pure_header non_closed_exits loop_shape_unrecognized unsupported_body_pattern ")
+       ((equal pass "loop_vec") " phase_budget_cap_reached block_count_limit opt_size_disabled no_loop_vec_attr has_handler has_hcase acr_preempt_disabled non_canonical_iv non_pure_header non_closed_exits loop_shape_unrecognized unsupported_body_pattern ")
        ((equal pass "loop_slp") " wide_arm_op_unsupported non_invariant_header_param slp_plan_failed ")
        ((equal pass "bw") " probe_budget_exhausted no_coalesceable_window round_or_growth_cap block_count_limit has_handler ")
        ((equal pass "pwf") " proof_cleared_at_loop_header no_writable_site_matched opt_size_chain_skipped ")

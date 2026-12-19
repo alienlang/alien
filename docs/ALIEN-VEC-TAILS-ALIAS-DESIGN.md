@@ -52,7 +52,7 @@ This design specifies three general-purpose, size-disciplined improvements acros
 
 ### 2.1 AIR-L Loop Pipeline Order
 
-Inside [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2567), the `-O2` loop pipeline executes in this exact order:
+Inside [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2568), the `-O2` loop pipeline executes in this exact order:
 
 1. Nested fact propagation (`xa-air-opt-loop-prop-facts-fx`).
 2. Counted-loop affine BCE + writability hoisting (`bce`), followed by `xa-air-opt-l-fn-core` and `xa-word-l-bce-sar-fn` when `bce` changed the function.
@@ -74,7 +74,7 @@ Current LOC of touched files: `src/xa_air_opt_r6.aln` (2,953), `src/xa_air_opt_l
   - [`src/xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln) (+~25 LOC): wire overlapping-lap tail emission into [`xa-air-opt-lv-emit-map-w2`](../src/xa_air_opt_loop_vec.aln#L1396) and [`xa-air-opt-lv-emit-map-dual`](../src/xa_air_opt_loop_vec.aln#L1318) (adding `chk256` before `pre_256` and passing `ml` cleanly).
   - [`src/xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln) (+~35 LOC): wire Path 1B overlapping-lap into [`xa-air-opt-lv-s-try`](../src/xa_air_opt_loop_slp.aln#L2023), `xa-air-opt-lv-u-d1`, [`xa-air-opt-lv-u-arm`](../src/xa_air_opt_loop_slp.aln#L1678), [`xa-air-opt-lv-u-build`](../src/xa_air_opt_loop_slp.aln#L1604), and [`xa-air-opt-lv-u-dual`](../src/xa_air_opt_loop_slp.aln#L1708).
   - [`src/xa_air_opt_r6.aln`](../src/xa_air_opt_r6.aln) (+~15 LOC, staying <= 2,970 LOC): pass `ml` directly into BOTH [`xa-air-opt-lv-map-avx512`](../src/xa_air_opt_r6.aln#L2700) AND [`xa-air-opt-lv-u-avx512`](../src/xa_air_opt_r6.aln#L2725) so `chk512` computes `lim_512 = ml - W512*S` via `l.sub.ovf` with valid SSA dominance and attaches the shared tail diamond.
-  - [`src/xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln) (+~28 LOC, staying <= 2,948 LOC): export [`xa-air-opt-loop-lcssa`](../src/xa_air_opt_loop.aln#L1363), add `"lv-cp-fh"` to the BCE/WBCE/domtree skip checks, and wire `ubx + cell-prom` into [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2567).
+  - [`src/xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln) (+~28 LOC, staying <= 2,948 LOC): export [`xa-air-opt-loop-lcssa`](../src/xa_air_opt_loop.aln#L1363), add `"lv-cp-fh"` to the BCE/WBCE/domtree skip checks, and wire `ubx + cell-prom` into [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2568).
   - [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln) (+~2 LOC): recognize `"lv-cp-fh"` alongside `"lv-wfh"` in [`xa-air-pwf-versioned-p`](../src/xa_air_opt_pwf.aln#L616).
   - [`src/xa_be_a64_api_b.aln`](../src/xa_be_a64_api_b.aln) (+~65 LOC, 392 LOC headroom) + [`src/xa_be_a64_api_a.aln`](../src/xa_be_a64_api_a.aln) (+~12 LOC, staying <= 2,930 LOC): place the `'overlap` 256-bit recognizer/rewriter helper in `xa_be_a64_api_b.aln`, dispatch from [`xa-be-a64-w256-one-sel`](../src/xa_be_a64_api_a.aln#L2348) and [`xa-be-a64-w256-apply-cfg`](../src/xa_be_a64_api_a.aln#L2421), and guard [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2745) so a `"loop-header"` hoist target returns `b` (local quieting) instead of hoisting into `vhdr_W`.
 - Sync `COMPILER_MODULES` across all six Phase-0-checked locations (`Makefile`, `tools/xa_cli.aln`, `tools/self_test/xa_st_core.aln`, `tools/xa_run_tests.aln`, `tests/run_air_m5b_selftest.aln`, `tests/run_alien_s_num_selftest.aln`) and verify via `./build/alien-test --only 0` and `./tools/scripts/sync-doc-links.aln --check`.
