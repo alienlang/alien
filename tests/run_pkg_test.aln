@@ -738,7 +738,14 @@
       (list 'o1 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "lsp_mem" "tests/lsp_mem_test.aln"
       (list "--strict-types" "--caps" "fs-ro") (lsp-mem-cases) "LSP_MEM_OK" (mem-limits 67108864 201326592 163840)
-      (list 'o1 'o2))))
+      (list 'o1 'o2))
+    (run-modes repo-dir alien "wire_checked --strict-types --caps none" "tests/wire_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "WIRE_CHECKED_OK wasm+hpack+h2 ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "wire_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/wire_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "wire_checked" "tests/wire_checked_test.aln")))
 
 ;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
 (def run-lsp (repo-dir alien tally) (!io !exec)
