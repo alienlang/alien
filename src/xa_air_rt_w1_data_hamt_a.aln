@@ -1456,7 +1456,7 @@
             (progn (set! bp (+ tc 77824)) (set! mk 4064))))
         (store i64 bp_p 0 bp)
         (store i64 mk_p 0 mk)
-        (if (u>= (load i64 ep_p 0) 4611686018427387904)
+        (if (u>= (+ (load i64 ep_p 0) 1) 4611686018427387904)
           (progn
             (memset (i64->ptr bp) (trunc i8 0) (+ mk 32))
             (store i64 ep_p 0 0)))

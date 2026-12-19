@@ -688,7 +688,7 @@
       "(routine\"rt_w2p_pool_park_trim\"(($x7 trim_gen gen))i64(impl(static(progn))(portable(ret -1)))($x14(
   or(< trim_gen 0)(== trim_gen gen))trim_gen)($x14(!=($x6(sym-addr\"rt_opt_sbworker\")0)0)-1)($x8(ns(tc-load
   nursery-start)ne(tc-load nursery-end)os(tc-load old-start)oe(tc-load old-end)ks(and(+ ns 3145727)-2097152)
-  nlen(and(- ne ks)-4096)olen(and(- oe os)-4096))($x14(== ns 0)-1)(if(and(!= os 0)(u> ne ks)(> nlen 0))($x12
+  nlen(and(- ne ks)-4096)olen(and(- oe os)-4096))($x14(== ns 0)-1)(if(and(u> ne ks)(> nlen 0))($x12
   (sys madvise ks nlen 4)(ret -1)))(if(and(!= os 0)(u> oe os)(> olen 0))($x12(sys madvise os olen 4)(ret -1)
   ))(call-void\"rt_w2p_poa_drop\"(+(tc-load base)69952))($x9(_dr(call\"rt_w1s_slab_pool_op\"2 0 0))(ret gen)
   )))")))
