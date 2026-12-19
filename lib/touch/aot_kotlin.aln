@@ -843,36 +843,22 @@
   ;; Build O(1) string-to-index map from finalized pool list.
   (def- pool-to-map ((pool (list (pair str i64))) (acc (map str i64))) -> (map str i64)
     (if (null pool) acc (pool-to-map (cdr pool) (put acc (car (car pool)) (cdr (car pool))))))
-  ;; True iff every string in pool fits in a single <= 8192-byte directStrHex arm.
+  ;; True iff every string in pool is valid UTF-8 and fits in a single <= 8192-byte directStr arm.
   (def- pool-direct-ok? ((pool (list (pair str i64)))) -> bool
-    (cond ((null pool) t) ((fx> (len (car (car pool))) 8192) nil) (t (pool-direct-ok? (cdr pool)))))
-  ;; Emit directStrHex `when (i)` arms (each hex literal emitted once and shared by STR_POOL).
-  (def- emit-direct-hex-arms ((pool (list (pair str i64))) (acc (list str))) -> str
+    (cond ((null pool) t)
+      ((or (fx> (len (car (car pool))) 8192) (not (nc/utf8-valid? (car (car pool))))) nil)
+      (t (pool-direct-ok? (cdr pool)))))
+  ;; Emit directStr `when (i)` arms using escaped Kotlin string literals (R8-inlined to constants).
+  (def- emit-direct-str-arms ((pool (list (pair str i64))) (acc (list str))) -> str
     (if (null pool) (bytes-concat (reverse acc))
-      (let* ((s (car (car pool))) (idx (cdr (car pool))) (hx (nc/bytes-to-hex-str s)))
-        (emit-direct-hex-arms (cdr pool) (cons (cat "    " (str idx) " -> \"" hx "\"\n") acc)))))
-  ;; Emit STR_POOL assignments calling directStrHex(idx) so hex literals are never duplicated.
-  (def- emit-direct-str-assigns ((ps (list (pair str i64))) (rt str) (acc (list str))) -> str
-    (if (null ps) (bytes-concat (reverse acc))
-      (let ((idx (cdr (car ps))))
-        (emit-direct-str-assigns (cdr ps) rt
-                                 (cons (cat "    arr[" (str idx) "] = " rt ".AlienBytes(" rt
-                                            ".hexToBytes(directStrHex(" (str idx) ")), false)\n") acc)))))
-  ;; Emit chunked string-pool initializer functions delegating to directStrHex.
-  (def- emit-direct-str-chunks ((pool (list (pair str i64))) (chunk-idx i64) (rt str)
-                                (helpers (list str)) (calls (list str))) -> (pair (list str) (list str))
-    (if (null pool) (cons (reverse helpers) (reverse calls))
-      (let* ((sp (take-str-pairs pool 32 nil)) (body (emit-direct-str-assigns (car sp) rt nil))
-             (fn-nm (cat "initStrChunk_" (str chunk-idx)))
-             (h (cat "  private fun " fn-nm "(arr: Array<" rt ".AlienBytes>) {\n" body "  }\n")))
-        (emit-direct-str-chunks (cdr sp) (fx+ chunk-idx 1) rt (cons h helpers) (cons (cat "    " fn-nm "(arr)") calls)))))
+      (let* ((s (car (car pool))) (idx (cdr (car pool))))
+        (emit-direct-str-arms (cdr pool) (cons (cat "    " (str idx) " -> " (nc/escape-kotlin-str s) "\n") acc)))))
   ;; Emit <AppName>Kernel.kt facade (with lazy getters + directStr when direct? is true so R8 strips Runtime).
   (def- emit-kt-kernel-facade ((m fe/MirMod) (app-name str) (pkg str)
                                (pool (list (pair str i64))) (direct? bool)) -> (list KotlinFile)
     (let* ((rt (cat app-name "Runtime")) (sharded (and (not direct?) (fx> (len pool) (KT-STR-SHARD-SIZE))))
            (ss (if sharded (emit-str-shards pool 0 app-name pkg rt nil nil) (cons nil nil)))
-           (sc (cond (sharded (cons nil nil)) (direct? (emit-direct-str-chunks pool 0 rt nil nil))
-                     (t (emit-str-chunks pool 0 rt nil nil))))
+           (sc (if sharded (cons nil nil) (emit-str-chunks pool 0 rt nil nil)))
            (str-files (car ss))
            (helpers (if sharded "" (bytes-concat (car sc)))) (calls (join-str (if sharded (cdr ss) (cdr sc)) "\n" nil))
            (desc (fe/mirmod-schema-desc m)) (desc-ex (emit-hex-chunks desc 0 (len desc) rt nil))
@@ -894,13 +880,8 @@
            (row-cb (if has-row "{ c, s, l, r -> entryRenderRow(c, s, l, r) }" "null"))
            (direct-fns
              (if direct?
-               (cat "  private fun directStrHex(i: Int): String = when (i) {\n"
-                    (emit-direct-hex-arms pool nil) "    else -> \"\"\n  }\n"
-                    "  internal fun directStr(i: Int): String {\n"
-                    "    val h = directStrHex(i)\n    val n = h.length ushr 1\n    val out = ByteArray(n)\n    var j = 0\n"
-                    "    while (j < n) {\n"
-                    "      out[j] = ((Character.digit(h[j shl 1], 16) shl 4) or Character.digit(h[(j shl 1) + 1], 16)).toByte()\n"
-                    "      j += 1\n    }\n    return String(out, Charsets.UTF_8)\n  }\n")
+               (cat "  internal fun directStr(i: Int): String = when (i) {\n"
+                    (emit-direct-str-arms pool nil) "    else -> \"\"\n  }\n")
                ""))
            (desc-block
              (if direct?
@@ -1236,7 +1217,8 @@
                          (fac-files (emit-kt-kernel-facade m app pkg pool (not (null dp))))
                          (ui-files (if inc-ui
                                      (list (make-kotlinfile (cat app "Ui.kt")
-                                             (cat (kui/emit-kotlin-ui-for app pkg prof pol mf)
+                                             (cat (if (null dp) "" "// alien-touch-direct-native: kotlin-ui\n")
+                                                  (kui/emit-kotlin-ui-for app pkg prof pol mf)
                                                   (if (null dp) "" (dn/directplan-kt-body dp)))))
                                      nil))
                          (pm-files (if inc-pm (list (emit-kt-parity-main app pkg prof pol)) nil))
