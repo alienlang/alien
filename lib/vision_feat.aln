@@ -246,7 +246,7 @@
     (vision-close-opts g radius (c/vision-default-limits)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Two-Pass Path-Halving Union-Find Connected-Component Labeling (4- & 8-conn)
+  ;; Two-Pass Run-Length Scanline Union-Find Connected-Component Labeling (4- & 8-conn)
   ;; ---------------------------------------------------------------------------
 
   ;; Iterative path-halving Union-Find merge with union-by-min-root (maintains parent[i] <= i invariant).
@@ -264,35 +264,94 @@
           (t (let ((gpb (i32-vec-ref parent pb)))
                (uf-union-pair (i32-vec-set parent b gpb) a gpb)))))))
 
-  ;; Merges a provisional neighbor label b into base label a when b > 0 and b != a.
-  (def- uf-union-opt ((parent !i32-vec) (a i64) (b i64)) -> !i32-vec
-    (if (and (fx> b 0) (not (fx= a b))) (uf-union-pair parent a b) parent))
+  ;; Copies i32-vec[i..n) into a freshly grown affine !i32-vec (auto-vectorized 16-wide ZMM).
+  (def- cc-copy-i32 ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (cc-copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Strictly self-tail-recursive Pass 1 raster scan assigning provisional labels and Union-Find equivalences (O(1) stack).
-  (def- cc-pass1 ((src u8-vec) (w i64) (n i64) (conn8 bool) (idx i64) (x i64) (next-id i64)
-                  (labels !i32-vec) (parent !i32-vec)) -> (tuple i32-vec i32-vec i64)
+  ;; Doubles an affine !i32-vec preserving lanes [0, used).
+  (def- cc-grow-i32 ((v &i32-vec) (used i64) (cap i64)) -> !i32-vec
+    (let ((ncap (c/min-i64 (c/vision-max-vec-elems) (fx+ (fxshl cap 1) 1024))))
+      (cc-copy-i32 (i32-vec-make ncap 0) v 0 used)))
+
+  ;; Advances x past contiguous background (0) bytes on row roff using 7-byte u56 fast skips.
+  (def- cc-skip-bg ((src u8-vec) (roff i64) (x i64) (w i64)) -> i64
     (cond
-      ((fx>= idx n) (vec labels parent next-id))
-      ((fx>= x w) (cc-pass1 src w n conn8 idx 0 next-id labels parent))
-      ((and (fx<= (fx+ x 4) w) (fx= (u8-vec-u32-at src idx) 0))
-       (cc-pass1 src w n conn8 (fx+ idx 4) (fx+ x 4) next-id labels parent))
-      ((fx= (u8-vec-ref src idx) 0) (cc-pass1 src w n conn8 (fx+ idx 1) (fx+ x 1) next-id labels parent))
+      ((and (fx<= (fx+ x 7) w) (fx= (u8-vec-u56-at src (fx+ roff x)) 0))
+       (cc-skip-bg src roff (fx+ x 7) w))
+      ((and (fx< x w) (fx= (u8-vec-ref src (fx+ roff x)) 0))
+       (cc-skip-bg src roff (fx+ x 1) w))
+      (t x)))
+
+  ;; Advances x past contiguous foreground (!= 0) bytes on row roff using 7-byte 0xFFFFFFFFFFFFFF fast skips.
+  (def- cc-skip-fg ((src u8-vec) (roff i64) (x i64) (w i64)) -> i64
+    (cond
+      ((and (fx<= (fx+ x 7) w) (fx= (u8-vec-u56-at src (fx+ roff x)) 72057594037927935))
+       (cc-skip-fg src roff (fx+ x 7) w))
+      ((and (fx< x w) (not (fx= (u8-vec-ref src (fx+ roff x)) 0)))
+       (cc-skip-fg src roff (fx+ x 1) w))
+      (t x)))
+
+  ;; Advances prev-row run pointer p past runs ending strictly before cx0 - adj.
+  (def- cc-adv-prev ((rx1 &i32-vec) (p i64) (pe i64) (cx0 i64) (adj i64)) -> i64
+    (if (and (fx< p pe) (fx<= (fx+ (i32-vec-ref rx1 p) adj) cx0))
+      (cc-adv-prev rx1 (fx+ p 1) pe cx0 adj)
+      p))
+
+  ;; Strictly self-tail-recursive Pass 1 run extractor + two-pointer Union-Find merger using 3 separate SoA run vectors
+  ;; (each <= px/2 + 1 <= vision-max-vec-elems even for 1-px checkerboards on 33.5M-pixel images; O(1) stack on Wasm32).
+  (def- cc-pass1-go ((src u8-vec) (w i64) (h i64) (adj i64) (phase i64) (y i64) (x i64)
+                     (ps i64) (pe i64) (cs i64) (c i64) (p i64) (lbl i64)
+                     (nr i64) (rcap i64) (nid i64) (pcap i64)
+                     (ryx !i32-vec) (rx1 !i32-vec) (rlbl !i32-vec) (parent !i32-vec))
+      -> (tuple i32-vec i32-vec i32-vec i32-vec i64 i64)
+    (cond
+      ((fx>= y h) (vec ryx rx1 rlbl parent nr nid))
+      ((fx= phase 0)
+       (let* ((roff (fx* y w))
+              (x0 (cc-skip-bg src roff x w)))
+         (if (fx>= x0 w)
+           (if (fx= nr cs)
+             (cc-pass1-go src w h adj 0 (fx+ y 1) 0 cs nr nr nr nr 0 nr rcap nid pcap ryx rx1 rlbl parent)
+             (cc-pass1-go src w h adj 1 y 0 ps pe cs cs ps 0 nr rcap nid pcap ryx rx1 rlbl parent))
+           (let ((x1 (cc-skip-fg src roff (fx+ x0 1) w)))
+             (if (fx>= nr rcap)
+               (let* (((nyx !i32-vec) (cc-grow-i32 ryx nr rcap))
+                      ((nx1 !i32-vec) (cc-grow-i32 rx1 nr rcap))
+                      ((nlb !i32-vec) (cc-grow-i32 rlbl nr rcap))
+                      (ncap (i32-vec-len nyx)))
+                 (if (fx<= ncap nr)
+                   (vec nyx nx1 nlb parent -1 nid)
+                   (cc-pass1-go src w h adj 0 y x1 ps pe cs c p 0 (fx+ nr 1) ncap nid pcap
+                     (i32-vec-set nyx nr (fxor (fxshl y 15) x0)) (i32-vec-set nx1 nr x1) (i32-vec-set nlb nr 0) parent)))
+               (cc-pass1-go src w h adj 0 y x1 ps pe cs c p 0 (fx+ nr 1) rcap nid pcap
+                 (i32-vec-set ryx nr (fxor (fxshl y 15) x0)) (i32-vec-set rx1 nr x1) (i32-vec-set rlbl nr 0) parent))))))
+      ((fx>= c nr)
+       (cc-pass1-go src w h adj 0 (fx+ y 1) 0 cs nr nr nr nr 0 nr rcap nid pcap ryx rx1 rlbl parent))
       (t
-       (let* ((up-p (fx>= idx w))
-              (l-left (if (fx> x 0) (i32-vec-ref labels (fx- idx 1)) 0))
-              (l-up (if up-p (i32-vec-ref labels (fx- idx w)) 0))
-              (l-ul (if (and conn8 up-p (fx> x 0)) (i32-vec-ref labels (fx- (fx- idx w) 1)) 0))
-              (l-ur (if (and conn8 up-p (fx< (fx+ x 1) w)) (i32-vec-ref labels (fx+ (fx- idx w) 1)) 0))
-              (base (cond ((fx> l-left 0) l-left) ((fx> l-up 0) l-up) ((fx> l-ul 0) l-ul) (t l-ur))))
-         (if (fx= base 0)
-           (cc-pass1 src w n conn8 (fx+ idx 1) (fx+ x 1) (fx+ next-id 1)
-             (i32-vec-set labels idx next-id)
-             (i32-vec-set parent next-id next-id))
-           (let* (((p1 !i32-vec) (uf-union-opt parent base l-up))
-                  ((p2 !i32-vec) (uf-union-opt p1 base l-ul))
-                  ((p3 !i32-vec) (uf-union-opt p2 base l-ur)))
-             (cc-pass1 src w n conn8 (fx+ idx 1) (fx+ x 1) next-id
-               (i32-vec-set labels idx base) p3)))))))
+       (let* ((cx0 (fxand (i32-vec-ref ryx c) 32767))
+              (cx1 (i32-vec-ref rx1 c))
+              (p0 (if (fx= lbl 0) (cc-adv-prev rx1 p pe cx0 adj) p)))
+         (cond
+           ((and (fx< p0 pe) (fx< (fxand (i32-vec-ref ryx p0) 32767) (fx+ cx1 adj)))
+            (let* ((px1 (i32-vec-ref rx1 p0))
+                   (plbl (i32-vec-ref rlbl p0))
+                   (nlbl (if (fx= lbl 0) plbl lbl))
+                   ((par1 !i32-vec) (if (and (fx> lbl 0) (not (fx= lbl plbl))) (uf-union-pair parent lbl plbl) parent)))
+              (if (fx<= px1 cx1)
+                (cc-pass1-go src w h adj 1 y 0 ps pe cs c (fx+ p0 1) nlbl nr rcap nid pcap ryx rx1 rlbl par1)
+                (cc-pass1-go src w h adj 1 y 0 ps pe cs (fx+ c 1) p0 0 nr rcap nid pcap ryx rx1 (i32-vec-set rlbl c nlbl) par1))))
+           ((fx> lbl 0)
+            (cc-pass1-go src w h adj 1 y 0 ps pe cs (fx+ c 1) p0 0 nr rcap nid pcap ryx rx1 (i32-vec-set rlbl c lbl) parent))
+           ((fx>= nid pcap)
+            (let* (((p2 !i32-vec) (cc-grow-i32 parent nid pcap))
+                   (npcap (i32-vec-len p2)))
+              (if (fx<= npcap nid)
+                (vec ryx rx1 rlbl p2 -1 nid)
+                (cc-pass1-go src w h adj 1 y 0 ps pe cs (fx+ c 1) p0 0 nr rcap (fx+ nid 1) npcap
+                  ryx rx1 (i32-vec-set rlbl c nid) (i32-vec-set p2 nid nid)))))
+           (t
+            (cc-pass1-go src w h adj 1 y 0 ps pe cs (fx+ c 1) p0 0 nr rcap (fx+ nid 1) pcap
+              ryx rx1 (i32-vec-set rlbl c nid) (i32-vec-set parent nid nid))))))))
 
   ;; Single linear sweep compressing union-by-min-root parent[1..next-id) into contiguous raster IDs 1..count.
   (def- cc-resolve-remap ((parent i32-vec) (i i64) (next-id i64) (cnt i64) (remap !i32-vec)) -> (pair i32-vec i64)
@@ -315,42 +374,35 @@
              ((b3 !i32-vec) (i32-vec-set b2 (fx+ o 2) -1)))
         (cc-init-bboxes (i32-vec-set b3 (fx+ o 3) -1) (fx+ c1 1) cnt w h))))
 
-  ;; One past the last index in [i, e) of the run of raw label rl starting at i.
-  (def- cc-run-end ((raw i32-vec) (rl i64) (i i64) (e i64)) -> i64
-    (if (and (fx< i e) (fx= (i32-vec-ref raw i) rl)) (cc-run-end raw rl (fx+ i 1) e) i))
-
-  ;; Fills out[i, e) with label fl.
+  ;; Fills out[i, e) with label fl (auto-vectorized 16-wide ZMM).
   (def- cc-fill ((out !i32-vec) (fl i64) (i i64) (e i64)) -> !i32-vec
     (if (fx>= i e) out (cc-fill (i32-vec-set out i fl) fl (fx+ i 1) e)))
 
-  ;; Pass 2 run scan of row y (pixels [idx, re), column x at idx; rows of w pixels up to n): remaps each run of one
-  ;; raw label to its final label and accumulates areas, bounding boxes and exact integer coordinate sums (every
-  ;; partial sum stays below 2^53, so their f64 values equal the per-pixel f64 accumulation of the raster scan).
-  (def- cc-pass2 ((raw i32-vec) (remap i32-vec) (w i64) (n i64) (y i64) (idx i64) (x i64) (re i64)
-                  (out !i32-vec) (areas !i32-vec) (bb !i32-vec) (sx !i64-vec) (sy !i64-vec))
+  ;; Pass 2 run loop: writes remapped labels via 16-wide ZMM fill and updates areas, bboxes, and exact coordinate sums.
+  (def- cc-pass2-runs ((ryx i32-vec) (rx1 i32-vec) (rlbl i32-vec) (remap i32-vec) (w i64) (k i64) (nr i64)
+                       (out !i32-vec) (areas !i32-vec) (bb !i32-vec) (sx !i64-vec) (sy !i64-vec))
       -> (tuple i32-vec i32-vec i32-vec i64-vec i64-vec)
-    (cond
-      ((fx>= idx re)
-       (if (fx>= re n)
-         (vec out areas bb sx sy)
-         (cc-pass2 raw remap w n (fx+ y 1) re 0 (fx+ re w) out areas bb sx sy)))
-      (t (let ((rl (i32-vec-ref raw idx)))
-           (if (fx= rl 0)
-             (cc-pass2 raw remap w n y (fx+ idx 1) (fx+ x 1) re out areas bb sx sy)
-             (let* ((e (cc-run-end raw rl (fx+ idx 1) re))
-                    (len (fx- e idx))
-                    (x1 (fx+ x (fx- len 1)))
-                    (fl (i32-vec-ref remap rl))
-                    (ci (fx- fl 1))
-                    (bo (fxshl ci 2))
-                    ((a1 !i32-vec) (i32-vec-set areas ci (fx+ (i32-vec-ref areas ci) len)))
-                    ((b1 !i32-vec) (if (fx< x (i32-vec-ref bb bo)) (i32-vec-set bb bo x) bb))
-                    ((b2 !i32-vec) (if (fx< y (i32-vec-ref b1 (fx+ bo 1))) (i32-vec-set b1 (fx+ bo 1) y) b1))
-                    ((b3 !i32-vec) (if (fx> x1 (i32-vec-ref b2 (fx+ bo 2))) (i32-vec-set b2 (fx+ bo 2) x1) b2))
-                    ((b4 !i32-vec) (if (fx> y (i32-vec-ref b3 (fx+ bo 3))) (i32-vec-set b3 (fx+ bo 3) y) b3))
-                    ((sx1 !i64-vec) (i64-vec-set sx ci (fx+ (i64-vec-ref sx ci) (fx+ (fx* len x) (fxshr (fx* len (fx- len 1)) 1)))))
-                    ((sy1 !i64-vec) (i64-vec-set sy ci (fx+ (i64-vec-ref sy ci) (fx* len y)))))
-               (cc-pass2 raw remap w n y e (fx+ x len) re (cc-fill out fl idx e) a1 b4 sx1 sy1)))))))
+    (if (fx>= k nr)
+      (vec out areas bb sx sy)
+      (let* ((yx0 (i32-vec-ref ryx k))
+             (y (fxshr yx0 15))
+             (x0 (fxand yx0 32767))
+             (x1 (i32-vec-ref rx1 k))
+             (rl (i32-vec-ref rlbl k))
+             (len (fx- x1 x0))
+             (xm (fx- x1 1))
+             (fl (i32-vec-ref remap rl))
+             (ci (fx- fl 1))
+             (bo (fxshl ci 2))
+             (roff (fx* y w))
+             ((a1 !i32-vec) (i32-vec-set areas ci (fx+ (i32-vec-ref areas ci) len)))
+             ((b1 !i32-vec) (if (fx< x0 (i32-vec-ref bb bo)) (i32-vec-set bb bo x0) bb))
+             ((b2 !i32-vec) (if (fx< y (i32-vec-ref b1 (fx+ bo 1))) (i32-vec-set b1 (fx+ bo 1) y) b1))
+             ((b3 !i32-vec) (if (fx> xm (i32-vec-ref b2 (fx+ bo 2))) (i32-vec-set b2 (fx+ bo 2) xm) b2))
+             ((b4 !i32-vec) (if (fx> y (i32-vec-ref b3 (fx+ bo 3))) (i32-vec-set b3 (fx+ bo 3) y) b3))
+             ((sx1 !i64-vec) (i64-vec-set sx ci (fx+ (i64-vec-ref sx ci) (fx+ (fx* len x0) (fxshr (fx* len (fx- len 1)) 1)))))
+             ((sy1 !i64-vec) (i64-vec-set sy ci (fx+ (i64-vec-ref sy ci) (fx* len y)))))
+        (cc-pass2-runs ryx rx1 rlbl remap w (fx+ k 1) nr (cc-fill out fl (fx+ roff x0) (fx+ roff x1)) a1 b4 sx1 sy1))))
 
   ;; f64 copy of the exact integer coordinate sums [i, cnt).
   (def- cc-sums-f64 ((s i64-vec) (i i64) (cnt i64) (dst !f64-vec)) -> f64-vec
@@ -364,7 +416,7 @@
              (v (if (fx> a 0) (f64/ (f64-vec-ref sums i) (f64 a)) 0.0)))
         (cc-div-centroids sums areas (fx+ i 1) cnt (f64-vec-set dst i v)))))
 
-  ;; Two-pass Union-Find connected-component labeling (conn=4 or 8) under explicit limits.
+  ;; Two-pass Run-Length Union-Find connected-component labeling (conn=4 or 8) under explicit limits.
   (def vision-connected-components-opts ((g c/GrayImg) (conn i64) (lim c/VisionLimits)) -> (res/Result CcResult str)
     (match (c/vision-check-gray g lim)
       ((res/Err e) (res/Err e))
@@ -372,29 +424,36 @@
        (if (not (or (fx= conn 4) (fx= conn 8)))
          (res/Err "vision: connectivity must be 4 or 8")
          (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g))
-                (pcap (c/min-i64 (c/vision-max-vec-elems) (fx+ (fx* (fxshr (fx+ w 1) 1) h) 4)))
-                (p1 (cc-pass1 (c/grayimg-data g) w px (fx= conn 8) 0 0 1 (i32-vec-make px 0) (i32-vec-make pcap 0)))
-                (raw (vec-ref p1 0))
-                (parent (vec-ref p1 1))
-                (nid (vec-ref p1 2))
-                (rp (cc-resolve-remap parent 1 nid 0 (i32-vec-make nid 0)))
-                (remap (car rp))
-                (cnt (cdr rp)))
-           (if (fx= cnt 0)
-             (res/Ok (make-ccresult w h 0 (i32-vec-make px 0) (i32-vec-make 0 0)
-                                    (i32-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-             (let ((bb-len (c/checked-mul-max cnt 4 (c/vision-max-vec-elems))))
-               (if (fx< bb-len 0)
-                 (res/Err "vision: connected-component bbox array exceeds vector limit")
-                 (let* (((bb0 !i32-vec) (cc-init-bboxes (i32-vec-make bb-len 0) 0 cnt w h))
-                        (p2 (cc-pass2 raw remap w px 0 0 0 w (i32-vec-make px 0) (i32-vec-make cnt 0) bb0
-                              (i64-vec-make cnt 0) (i64-vec-make cnt 0)))
-                        (areas (vec-ref p2 1))
-                        (cx (cc-div-centroids (cc-sums-f64 (vec-ref p2 3) 0 cnt (f64-vec-make cnt 0.0)) areas 0 cnt
-                                              (f64-vec-make cnt 0.0)))
-                        (cy (cc-div-centroids (cc-sums-f64 (vec-ref p2 4) 0 cnt (f64-vec-make cnt 0.0)) areas 0 cnt
-                                              (f64-vec-make cnt 0.0))))
-                   (res/Ok (make-ccresult w h cnt (vec-ref p2 0) areas (vec-ref p2 2) cx cy)))))))))))
+                (rcap (c/clamp-i64 (fxshr px 4) 256 65536))
+                (pcap (c/clamp-i64 (fxshr px 5) 256 32768))
+                (p1 (cc-pass1-go (c/grayimg-data g) w h (if (fx= conn 8) 1 0) 0 0 0 0 0 0 0 0 0 0 rcap 1 pcap
+                                 (i32-vec-make rcap 0) (i32-vec-make rcap 0) (i32-vec-make rcap 0) (i32-vec-make pcap 0)))
+                (ryx (vec-ref p1 0))
+                (rx1 (vec-ref p1 1))
+                (rlbl (vec-ref p1 2))
+                (parent (vec-ref p1 3))
+                (nr (vec-ref p1 4))
+                (nid (vec-ref p1 5)))
+           (if (fx< nr 0)
+             (res/Err "vision: connected-component run buffer exceeds vector limit")
+             (let* ((rp (cc-resolve-remap parent 1 nid 0 (i32-vec-make nid 0)))
+                    (remap (car rp))
+                    (cnt (cdr rp)))
+               (if (fx= cnt 0)
+                 (res/Ok (make-ccresult w h 0 (i32-vec-make px 0) (i32-vec-make 0 0)
+                                        (i32-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                 (let ((bb-len (c/checked-mul-max cnt 4 (c/vision-max-vec-elems))))
+                   (if (fx< bb-len 0)
+                     (res/Err "vision: connected-component bbox array exceeds vector limit")
+                     (let* (((bb0 !i32-vec) (cc-init-bboxes (i32-vec-make bb-len 0) 0 cnt w h))
+                            (p2 (cc-pass2-runs ryx rx1 rlbl remap w 0 nr (i32-vec-make px 0) (i32-vec-make cnt 0) bb0
+                                  (i64-vec-make cnt 0) (i64-vec-make cnt 0)))
+                            (areas (vec-ref p2 1))
+                            (cx (cc-div-centroids (cc-sums-f64 (vec-ref p2 3) 0 cnt (f64-vec-make cnt 0.0)) areas 0 cnt
+                                                  (f64-vec-make cnt 0.0)))
+                            (cy (cc-div-centroids (cc-sums-f64 (vec-ref p2 4) 0 cnt (f64-vec-make cnt 0.0)) areas 0 cnt
+                                                  (f64-vec-make cnt 0.0))))
+                       (res/Ok (make-ccresult w h cnt (vec-ref p2 0) areas (vec-ref p2 2) cx cy)))))))))))))
 
   ;; Two-pass Union-Find connected-component labeling (conn=4 or 8) under default limits.
   (def vision-connected-components ((g c/GrayImg) (conn i64)) -> (res/Result CcResult str)
@@ -517,210 +576,114 @@
       (heap-pop-loop hp sz (vec-make sz (make-corner 0 0 0.0)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Harris Corner Detector (Sobel Structure Tensor + 2D-Tiled Dual-AVX2 + Min-Heap)
+  ;; Harris Corner Detector (Row-Major L2 Ring-Buffer 8-Wide ZMM + Min-Heap)
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes the Sobel structure-tensor products of gradient integers gx, gy (scaled by sc = 1/2040) into planes
-  ;; 0, m4, and m2 = 2*m4 of a combined three-plane column.
-  (defmacro h3-put-s (col i m4 m2 sc gx gy)
-    `(let* ((ix# (f64* (f64 ,gx) ,sc)) (iy# (f64* (f64 ,gy) ,sc)) (i# ,i))
-       (f64-vec-set (f64-vec-set (f64-vec-set ,col i# (f64* ix# ix#)) (fx+ i# ,m4) (f64* iy# iy#)) (fx+ i# ,m2)
-                    (f64* ix# iy#))))
+  ;; Unpacks row sy of src into 3-row padded f64 ring sbuf (row stride w+2) with 1-pixel clamp halo on each edge.
+  (def- harris-unpack-src ((src u8-vec) (w i64) (sy i64) (sbuf !f64-vec)) -> !f64-vec
+    (let* ((st (fx+ w 2))
+           (slot (fx* (fxmod sy 3) st))
+           (soff (fx* sy w))
+           ((s1 !f64-vec) (c/unpack-u8-row src soff sbuf (fx+ slot 1) w))
+           ((s2 !f64-vec) (f64-vec-set s1 slot (f64 (u8-vec-ref src soff)))))
+      (f64-vec-set s2 (fx+ (fx+ slot w) 1) (f64 (u8-vec-ref src (fx+ soff (fx- w 1)))))))
 
-  ;; Writes the Sobel structure-tensor products of gradient integers gx, gy (scaled by 1/2040) into lanes i (Ixx),
-  ;; i + m4 (Iyy) and i + 2 m4 (Ixy) of a combined three-plane column.
-  (defmacro h3-put (col i m4 gx gy)
-    `(h3-put-s ,col ,i ,m4 (fxshl ,m4 1) 4.901960784313726e-4 ,gx ,gy))
+  ;; 8-wide ZMM horizontal Sobel derivative Ix * sc reading 3 clamped rows from sbuf into dst[r..r+w).
+  (def- harris-sobel-ix ((sbuf &f64-vec) (r0 i64) (r1 i64) (r2 i64) (dst !f64-vec)
+                         (r i64) (x i64) (w i64) (sc f64)) -> !f64-vec
+    (if (fx>= x w) dst
+      (let* ((xp (fx+ x 2))
+             (gx (f64+ (f64+ (f64- (f64-vec-ref sbuf (fx+ r0 xp)) (f64-vec-ref sbuf (fx+ r0 x)))
+                             (f64- (f64-vec-ref sbuf (fx+ r2 xp)) (f64-vec-ref sbuf (fx+ r2 x))))
+                       (f64* 2.0 (f64- (f64-vec-ref sbuf (fx+ r1 xp)) (f64-vec-ref sbuf (fx+ r1 x)))))))
+        (harris-sobel-ix sbuf r0 r1 r2 (f64-vec-set dst (fx+ r x) (f64* gx sc)) r (fx+ x 1) w sc))))
 
-  ;; Tensor lanes [i, iend) of halo column sx (halo row hy0 + i) from the fully clamped 3x3 Sobel: border rows and
-  ;; columns of the image and every lane of images narrower or shorter than three pixels.
-  (def- h3-slow ((src u8-vec) (w i64) (h i64) (sx i64) (hy0 i64) (i i64) (iend i64) (m4 i64) (col !f64-vec)) -> !f64-vec
-    (if (fx>= i iend)
-      col
-      (let* ((y (fx+ hy0 i)) (hm1 (fx- h 1)) (wm1 (fx- w 1))
-             (sy (cond ((fx< y 0) 0) ((fx> y hm1) hm1) (t y)))
-             (ym (if (fx> sy 0) (fx- sy 1) 0)) (yp (if (fx< sy hm1) (fx+ sy 1) hm1))
-             (xm (if (fx> sx 0) (fx- sx 1) 0)) (xp (if (fx< sx wm1) (fx+ sx 1) wm1))
-             (r0 (fx* ym w)) (r1 (fx* sy w)) (r2 (fx* yp w))
-             (tl (u8-vec-ref src (fx+ r0 xm))) (tc (u8-vec-ref src (fx+ r0 sx))) (tr (u8-vec-ref src (fx+ r0 xp)))
-             (ml (u8-vec-ref src (fx+ r1 xm))) (mr (u8-vec-ref src (fx+ r1 xp)))
-             (bl (u8-vec-ref src (fx+ r2 xm))) (bc (u8-vec-ref src (fx+ r2 sx))) (br (u8-vec-ref src (fx+ r2 xp))))
-        (h3-slow src w h sx hy0 (fx+ i 1) iend m4
-                 (h3-put col i m4 (fx+ (fx+ (fx- tr tl) (fx- br bl)) (fxshl (fx- mr ml) 1))
-                         (fx+ (fx+ (fx- bl tl) (fx- br tr)) (fxshl (fx- bc tc) 1)))))))
+  ;; 8-wide ZMM vertical Sobel derivative Iy * sc reading top and bottom clamped rows from sbuf into dst[r..r+w).
+  (def- harris-sobel-iy ((sbuf &f64-vec) (r0 i64) (r2 i64) (dst !f64-vec)
+                         (r i64) (x i64) (w i64) (sc f64)) -> !f64-vec
+    (if (fx>= x w) dst
+      (let* ((xc (fx+ x 1)) (xp (fx+ x 2))
+             (gy (f64+ (f64+ (f64- (f64-vec-ref sbuf (fx+ r2 x)) (f64-vec-ref sbuf (fx+ r0 x)))
+                             (f64- (f64-vec-ref sbuf (fx+ r2 xp)) (f64-vec-ref sbuf (fx+ r0 xp))))
+                       (f64* 2.0 (f64- (f64-vec-ref sbuf (fx+ r2 xc)) (f64-vec-ref sbuf (fx+ r0 xc)))))))
+        (harris-sobel-iy sbuf r0 r2 (f64-vec-set dst (fx+ r x) (f64* gy sc)) r (fx+ x 1) w sc))))
 
-  ;; Tensor lanes [i, iend) of an interior column for interior rows with hoisted 1/2040 scale and 2*m4 offset.
-  (def- h3-run ((src u8-vec) (w i64) (o i64) (i i64) (iend i64) (m4 i64) (m2 i64) (sc f64)
-                (da i64) (sa i64) (db i64) (sb i64) (col !f64-vec)) -> !f64-vec
-    (if (fx>= i iend)
-      col
-      (let* ((l (u8-vec-ref src o)) (cc (u8-vec-ref src (fx+ o 1))) (rr (u8-vec-ref src (fx+ o 2)))
-             (dc (fx- rr l)) (sc2 (fx+ (fx+ l (fxshl cc 1)) rr)))
-        (h3-run src w (fx+ o w) (fx+ i 1) iend m4 m2 sc db sb dc sc2
-                (h3-put-s col i m4 m2 sc (fx+ (fx+ da dc) (fxshl db 1)) (fx- sc2 sa))))))
+  ;; 8-wide ZMM elementwise product dst[o+x] = a[o+x] * b[o+x] over [0, w) for structure tensor entries.
+  (def- harris-mul-row ((a &f64-vec) (b &f64-vec) (dst !f64-vec) (o i64) (x i64) (w i64)) -> !f64-vec
+    (if (fx>= x w) dst
+      (let ((idx (fx+ o x)))
+        (harris-mul-row a b (f64-vec-set dst idx (f64* (f64-vec-ref a idx) (f64-vec-ref b idx))) o (fx+ x 1) w))))
 
-  ;; Combined Ixx/Iyy/Ixy halo column (three planes of m4 lanes; lanes past mh = hy1 - hy0 stay zero) of image column
-  ;; sx over halo rows [hy0, hy1): h3-run covers the interior rows of interior columns, h3-slow everything else.
-  (def- h3-col ((src u8-vec) (w i64) (h i64) (sx i64) (hy0 i64) (hy1 i64) (m4 i64)) -> f64-vec
-    (let* ((mh (fx- hy1 hy0))
-           (fa (c/max-i64 hy0 1))
-           (fb (c/min-i64 hy1 (fx- h 1)))
-           ((col !f64-vec) (f64-vec-make (fx* 3 m4) 0.0)))
-      (if (or (fx<= sx 0) (fx>= sx (fx- w 1)) (fx>= fa fb))
-        (h3-slow src w h sx hy0 0 mh m4 col)
-        (let* ((ia (fx- fa hy0))
-               (ib (fx- fb hy0))
-               ((c1 !f64-vec) (h3-slow src w h sx hy0 0 ia m4 col))
-               (ot (fx+ (fx* (fx- fa 1) w) (fx- sx 1)))
-               (om (fx+ ot w))
-               (tl (u8-vec-ref src ot)) (tc (u8-vec-ref src (fx+ ot 1))) (tr (u8-vec-ref src (fx+ ot 2)))
-               (ml (u8-vec-ref src om)) (mc (u8-vec-ref src (fx+ om 1))) (mr (u8-vec-ref src (fx+ om 2)))
-               ((c2 !f64-vec) (h3-run src w (fx+ om w) ia ib m4 (fxshl m4 1) 4.901960784313726e-4
-                                      (fx- tr tl) (fx+ (fx+ tl (fxshl tc 1)) tr)
-                                      (fx- mr ml) (fx+ (fx+ ml (fxshl mc 1)) mr) c1)))
-          (h3-slow src w h sx hy0 ib mh m4 c2)))))
+  ;; Pads left and right r-lane clamp halos of a tensor row buffer (length w + 2r).
+  (def- harris-clamp-pad ((row !f64-vec) (w i64) (r i64)) -> !f64-vec
+    (if (fx<= r 0) row
+      (let* ((vl (f64-vec-ref row r))
+             (vr (f64-vec-ref row (fx- (fx+ r w) 1)))
+             ((r1 !f64-vec) (c/fill-f64-span row 0 r vl)))
+        (c/fill-f64-span r1 (fx+ r w) (fx+ (fx+ r w) r) vr))))
 
-  ;; Single-latch Sobel tensor loop for 2 adjacent interior columns [sx, sx+1] using one 32-bit load per row (zero
-  ;; register spills, -O2 #505 BCE, half the cache misses and compact Wasm32 codegen).
-  (def- h3-run2 ((src u8-vec) (w i64) (o i64) (i i64) (iend i64) (m4 i64) (m2 i64) (sc f64)
-                 (da0 i64) (sa0 i64) (db0 i64) (sb0 i64)
-                 (da1 i64) (sa1 i64) (db1 i64) (sb1 i64)
-                 (c0 !f64-vec) (c1 !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= i iend)
-      (cons c0 c1)
-      (let* ((wd (u8-vec-u32-at src o))
-             (p0 (fxand wd 255)) (p1 (fxand (fxshr wd 8) 255))
-             (p2 (fxand (fxshr wd 16) 255)) (p3 (fxshr wd 24))
-             (dc0 (fx- p2 p0)) (sc0 (fx+ (fx+ p0 (fxshl p1 1)) p2))
-             (dc1 (fx- p3 p1)) (sc1 (fx+ (fx+ p1 (fxshl p2 1)) p3)))
-        (h3-run2 src w (fx+ o w) (fx+ i 1) iend m4 m2 sc db0 sb0 dc0 sc0 db1 sb1 dc1 sc1
-                 (h3-put-s c0 i m4 m2 sc (fx+ (fx+ da0 dc0) (fxshl db0 1)) (fx- sc0 sa0))
-                 (h3-put-s c1 i m4 m2 sc (fx+ (fx+ da1 dc1) (fxshl db1 1)) (fx- sc1 sa1))))))
-
-  ;; Packs 2 adjacent interior halo columns [sx, sx+1] over strictly interior rows [hy0, hy1) (1 <= hy0, hy1 <= h - 1).
-  (def- h3-2cols ((src u8-vec) (w i64) (sx i64) (hy0 i64) (hy1 i64) (m4 i64)) -> (pair f64-vec f64-vec)
-    (let* ((mh (fx- hy1 hy0)) (m3 (fx* 3 m4))
-           (ot (fx+ (fx* (fx- hy0 1) w) (fx- sx 1))) (om (fx+ ot w))
-           (wt (u8-vec-u32-at src ot)) (wm (u8-vec-u32-at src om))
-           (t0 (fxand wt 255)) (t1 (fxand (fxshr wt 8) 255)) (t2 (fxand (fxshr wt 16) 255)) (t3 (fxshr wt 24))
-           (n0 (fxand wm 255)) (n1 (fxand (fxshr wm 8) 255)) (n2 (fxand (fxshr wm 16) 255)) (n3 (fxshr wm 24)))
-      (h3-run2 src w (fx+ om w) 0 mh m4 (fxshl m4 1) 4.901960784313726e-4
-               (fx- t2 t0) (fx+ (fx+ t0 (fxshl t1 1)) t2) (fx- n2 n0) (fx+ (fx+ n0 (fxshl n1 1)) n2)
-               (fx- t3 t1) (fx+ (fx+ t1 (fxshl t2 1)) t3) (fx- n3 n1) (fx+ (fx+ n1 (fxshl n2 1)) n3)
-               (f64-vec-make m3 0.0) (f64-vec-make m3 0.0))))
-
-  ;; Packs combined halo columns for image columns hx0 + k .. hx0 + mw - 1, batching 2 interior columns at a time via
-  ;; h3-2cols when strictly inside [1, w - 2] x [1, h - 1].
-  (def- h3-halo ((src u8-vec) (w i64) (h i64) (hx0 i64) (mw i64) (hy0 i64) (hy1 i64) (m4 i64) (k i64) (ps i64)
-                 (pc f64-vec) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (cond
-      ((fx>= k mw) dst)
-      ((and (fx<= (fx+ k 2) mw) (fx>= hy0 1) (fx<= hy1 (fx- h 1))
-            (fx>= (fx+ hx0 k) 1) (fx<= (fx+ (fx+ hx0 k) 3) w))
-       (let* ((sx (fx+ hx0 k))
-              (q (h3-2cols src w sx hy0 hy1 m4))
-              ((d1 (!vec f64-vec)) (vec-set dst k (car q))))
-         (h3-halo src w h hx0 mw hy0 hy1 m4 (fx+ k 2) (fx+ sx 1) (cdr q) (vec-set d1 (fx+ k 1) (cdr q)))))
-      (t (let* ((cx (fx+ hx0 k))
-                (sx (cond ((fx< cx 0) 0) ((fx>= cx w) (fx- w 1)) (t cx)))
-                (col (if (fx= sx ps) pc (h3-col src w h sx hy0 hy1 m4))))
-           (h3-halo src w h hx0 mw hy0 hy1 m4 (fx+ k 1) sx col (vec-set dst k col))))))
-
-  ;; Transposes halo rows ry and ry + 1 of all three planes, loading all 6 lanes before setters to elide tag rechecks.
-  (def- h3-trans2 ((hc (vec f64-vec)) (ry i64) (y2 i64) (y3 i64) (c4 i64) (c42 i64) (x i64) (cw i64)
-                   (ra !f64-vec) (rb !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= x cw)
-      (cons ra rb)
-      (let* ((col (vec-ref hc x))
-             (a0 (f64-vec-ref col ry)) (a1 (f64-vec-ref col y2)) (a2 (f64-vec-ref col y3))
-             (b0 (f64-vec-ref col (fx+ ry 1))) (b1 (f64-vec-ref col (fx+ y2 1))) (b2 (f64-vec-ref col (fx+ y3 1)))
-             (x2 (fx+ x c4)) (x3 (fx+ x c42)))
-        (h3-trans2 hc ry y2 y3 c4 c42 (fx+ x 1) cw
-                   (f64-vec-set (f64-vec-set (f64-vec-set ra x a0) x2 a1) x3 a2)
-                   (f64-vec-set (f64-vec-set (f64-vec-set rb x b0) x2 b1) x3 b2)))))
-
-  ;; Transposes halo rows [ry, mh) of the combined H-pass columns into combined rows of 3 c4 lanes (two rows per
-  ;; pass; an odd last row is paired with a scratch row that is dropped).
-  (def- h3-trans ((hc (vec f64-vec)) (cw i64) (m4 i64) (c4 i64) (ry i64) (mh i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= ry mh)
-      dst
-      (let* ((y2 (fx+ ry m4)) (y3 (fx+ y2 m4)) (c42 (fxshl c4 1))
-             (pr (h3-trans2 hc ry y2 y3 c4 c42 0 cw (f64-vec-make (fx* 3 c4) 0.0) (f64-vec-make (fx* 3 c4) 0.0)))
-             ((d1 (!vec f64-vec)) (vec-set dst ry (car pr))))
-        (h3-trans hc cw m4 c4 (fx+ ry 2) mh (if (fx< (fx+ ry 1) mh) (vec-set d1 (fx+ ry 1) (cdr pr)) d1)))))
-
-  ;; Accumulates the symmetric vertical taps j..r of row cy into acc (every plane at once), in vpass order.
-  (def- h3-vtaps ((hr (vec f64-vec)) (cy i64) (kh f64-vec) (j i64) (r i64) (acc !f64-vec)) -> f64-vec
-    (if (fx> j r)
-      acc
-      (let* ((kj (f64-vec-ref kh j))
-             ((a1 !f64-vec) (f64-vec-axpy kj (vec-ref hr (fx- cy j)) acc)))
-        (h3-vtaps hr cy kh (fx+ j 1) r (f64-vec-axpy kj (vec-ref hr (fx+ cy j)) a1)))))
-
-  ;; Harris responses R = (Sxx Syy - Sxy^2) - k (Sxx + Syy)^2 of smoothed combined row s (planes at 0, c4, 2 c4) for
-  ;; columns [x, cw) into dst from offset o.
-  (def- h3-resp-row ((s f64-vec) (c4 i64) (c42 i64) (k f64) (x i64) (cw i64) (o i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= x cw)
-      dst
-      (let* ((a (f64-vec-ref s x))
-             (b (f64-vec-ref s (fx+ x c4)))
-             (d (f64-vec-ref s (fx+ x c42)))
+  ;; 8-wide ZMM Harris response R = (a*b - d*d) - k*(a+b)^2 reading smoothed rows sxx, syy, sxy into dst[doff..doff+w).
+  (def- harris-resp-row ((sxx &f64-vec) (syy &f64-vec) (sxy &f64-vec) (dst !f64-vec)
+                         (doff i64) (x i64) (w i64) (k f64)) -> !f64-vec
+    (if (fx>= x w) dst
+      (let* ((a (f64-vec-ref sxx x))
+             (b (f64-vec-ref syy x))
+             (d (f64-vec-ref sxy x))
              (det (f64- (f64* a b) (f64* d d)))
              (tr (f64+ a b)))
-        (h3-resp-row s c4 c42 k (fx+ x 1) cw o (f64-vec-set dst (fx+ o x) (f64- det (f64* k (f64* tr tr))))))))
+        (harris-resp-row sxx syy sxy (f64-vec-set dst (fx+ doff x) (f64- det (f64* k (f64* tr tr))))
+                         doff (fx+ x 1) w k))))
 
-  ;; Vertical pass writing rows [y, y1) directly into strip dst (row stride dw, column offset x0) without tile scatter.
-  (def- h3-vpass-into ((hr (vec f64-vec)) (kh f64-vec) (k0 f64) (r i64) (k f64) (c4 i64) (c42 i64) (cw i64)
-                       (y i64) (y1 i64) (y0 i64) (hy0 i64) (dw i64) (x0 i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= y y1)
-      dst
-      (let* ((cy (fx- y hy0))
-             ((a0 !f64-vec) (f64-vec-scale (vec-ref hr cy) k0))
-             (s (h3-vtaps hr cy kh 1 r a0)))
-        (h3-vpass-into hr kh k0 r k c4 c42 cw (fx+ y 1) y1 y0 hy0 dw x0
-                       (h3-resp-row s c4 c42 k 0 cw (fx+ (fx* (fx- y y0) dw) x0) dst)))))
+  ;; Streams dense Harris response map for rows [ry0, ry1) in L2-hot ring buffers directly into flat strip dst.
+  (def- harris-resp-stream ((src u8-vec) (w i64) (h i64) (ry0 i64) (y i64) (ry1 i64)
+                            (sn i64) (hn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64) (k f64)
+                            (sbuf !f64-vec) (txx !f64-vec) (tyy !f64-vec) (txy !f64-vec)
+                            (hxx !f64-vec) (hyy !f64-vec) (hxy !f64-vec) (dst !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= y ry1) dst)
+      ((let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ y r) 1))))) (fx< hn hneed))
+       (let ((sneed (c/min-i64 h (fx+ hn 2))))
+         (if (fx< sn sneed)
+           (harris-resp-stream src w h ry0 y ry1 (fx+ sn 1) hn all-fit slots kh r k
+                               (harris-unpack-src src w sn sbuf) txx tyy txy hxx hyy hxy dst)
+           (let* ((st (fx+ w 2))
+                  (ym (if (fx> hn 0) (fx- hn 1) 0))
+                  (yp (if (fx< (fx+ hn 1) h) (fx+ hn 1) (fx- h 1)))
+                  (r0 (fx* (fxmod ym 3) st)) (r1 (fx* (fxmod hn 3) st)) (r2 (fx* (fxmod yp 3) st))
+                  (ho (fx* (fxmod hn slots) w))
+                  ((ix !f64-vec) (harris-sobel-ix sbuf r0 r1 r2 txx r 0 w 4.901960784313726e-4))
+                  ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy r 0 w 4.901960784313726e-4))
+                  ((pxy !f64-vec) (harris-clamp-pad (harris-mul-row ix iy txy r 0 w) w r))
+                  ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho w kh r))
+                  ((pxx !f64-vec) (harris-clamp-pad (harris-mul-row ix ix pxy r 0 w) w r))
+                  ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho w kh r))
+                  ((pyy !f64-vec) (harris-clamp-pad (harris-mul-row iy iy ix r 0 w) w r))
+                  ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho w kh r)))
+             (harris-resp-stream src w h ry0 y ry1 sn (fx+ hn 1) all-fit slots kh r k
+                                 sbuf pyy iy pxx hx1 hy1 hxy1 dst)))))
+      (t
+       (let* (((sxx !f64-vec) (vc/vconv-sym-row hxx txx 0 w y h slots 0 'clamp kh r))
+              ((syy !f64-vec) (vc/vconv-sym-row hyy tyy 0 w y h slots 0 'clamp kh r))
+              ((sxy !f64-vec) (vc/vconv-sym-row hxy txy 0 w y h slots 0 'clamp kh r))
+              ((d1 !f64-vec) (harris-resp-row sxx syy sxy dst (fx* (fx- y ry0) w) 0 w k)))
+         (harris-resp-stream src w h ry0 (fx+ y 1) ry1 sn hn all-fit slots kh r k
+                             sbuf sxx syy sxy hxx hyy hxy d1)))))
 
-  ;; Computes one Harris response block directly into strip dst without a nested arena.
-  (def- harris-resp-block-into ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (ry0 i64) (ry1 i64)
-                                (kh f64-vec) (r i64) (k f64) (dst !f64-vec)) -> !f64-vec
-    (let* ((hy0 (fx- ry0 r))
-           (hy1 (fx+ ry1 r))
-           (mh (fx- hy1 hy0))
-           (m4 (c/align4 mh))
-           (c4 (c/align4 cw))
-           (mw (fx+ cw (fxshl r 1)))
-           (cols (h3-halo src w h (fx- x0 r) mw hy0 hy1 m4 0 -1 (f64-vec-make 0 0.0) (vec-make mw (f64-vec-make 0 0.0)))))
-      (match (vc/vision-hpass-cols-f64 cols cw (fx* 3 m4) kh)
-        ((res/Err _) dst)
-        ((res/Ok hc)
-         (h3-vpass-into (h3-trans hc cw m4 c4 0 mh (vec-make mh (f64-vec-make 0 0.0)))
-                        kh (f64-vec-ref kh 0) r k c4 (fxshl c4 1) cw ry0 ry1 ry0 hy0 w x0 dst)))))
-
-  ;; Column-block loop writing directly into strip dst without extra tile copies.
-  (def- harris-resp-cols-into ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (x0 i64) (step i64)
-                               (kh f64-vec) (r i64) (k f64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= x0 w)
-      dst
-      (let ((cw (c/min-i64 step (fx- w x0))))
-        (harris-resp-cols-into src w h ry0 ry1 (fx+ x0 cw) step kh r k
-          (harris-resp-block-into src w h x0 cw ry0 ry1 kh r k dst)))))
-
-  ;; Harris response strip R for rows [ry0, ry1): column blocks of about 65536 / m4 columns stay cache resident.
+  ;; Computes dense Harris response strip R for rows [ry0, ry1) via streaming L2 rings (falls back if slots*w > 2M).
   (def- harris-resp-strip ((src u8-vec) (w i64) (h i64) (ry0 i64) (ry1 i64) (kh f64-vec) (r i64) (k f64)) -> f64-vec
-    (let* ((m4 (c/align4 (fx+ (fx- ry1 ry0) (fxshl r 1))))
-           (step (c/clamp-i64 (fx/ 65536 (c/max-i64 1 m4)) 64 w)))
-      (harris-resp-cols-into src w h ry0 ry1 0 step kh r k (f64-vec-make (fx* (fx- ry1 ry0) w) 0.0))))
+    (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+           (slots (if all-fit h (fx+ (fxshl r 1) 1)))
+           (hn0 (if all-fit 0 (c/max-i64 0 (fx- ry0 r))))
+           (sn0 (c/max-i64 0 (fx- hn0 1)))
+           (tr (fx+ w (fxshl r 1))))
+      (harris-resp-stream src w h ry0 ry0 ry1 sn0 hn0 all-fit slots kh r k
+                          (f64-vec-make (fx* 3 (fx+ w 2)) 0.0)
+                          (f64-vec-make tr 0.0) (f64-vec-make tr 0.0) (f64-vec-make tr 0.0)
+                          (f64-vec-make (fx* slots w) 0.0) (f64-vec-make (fx* slots w) 0.0)
+                          (f64-vec-make (fx* slots w) 0.0)
+                          (f64-vec-make (fx* (fx- ry1 ry0) w) 0.0))))
 
-  ;; Sequential tiled loop computing dense Harris response map R[0..w*h).
-  (def- harris-resp-seq-tiles ((src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
-                               (k f64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= y h)
-      dst
-      (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-             (st (harris-resp-strip src w h y y1 kh r k)))
-        (harris-resp-seq-tiles src w h y1 tile-h kh r k (c/copy-f64-span dst (fx* y w) st 0 (f64-vec-len st))))))
-
-  ;; Computes dense Harris corner response map R[0..w*h) via single-fork pmap-vec or L2-tiled sequential strips.
+  ;; Computes dense Harris corner response map R[0..w*h) via single-fork pmap-vec or streaming sequential ring.
   (def- harris-response-impl ((g c/GrayImg) (sigma f64) (k f64) (lim c/VisionLimits)
                               (par-p bool)) -> (res/Result f64-vec str)
     (match (c/vision-check-gray g lim)
@@ -734,14 +697,13 @@
               ((res/Ok kh)
                (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)) (r (fx- (f64-vec-len kh) 1)))
                  (if (and par-p (fx>= h 32) (fx>= px 32768))
-                   (let* ((nb (c/clamp-i64 (fx/ (fx+ px 524287) 524288) 8 64))
+                   (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 32))
                           (ranges (c/make-strip-ranges h nb))
                           (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
                                               (harris-resp-strip src w h (car rg) (cdr rg) kh r k))
                                             ranges)))
                      (res/Ok (c/concat-f64-strips strips px)))
-                   (let ((th (c/clamp-i64 (fx/ 65536 (c/max-i64 1 w)) 16 64)))
-                     (res/Ok (harris-resp-seq-tiles src w h 0 th kh r k (f64-vec-make px 0.0)))))))))))))
+                   (res/Ok (harris-resp-strip src w h 0 h kh r k)))))))))))
 
   ;; Dense Harris corner response map R[0..w*h) (sequential).
   (def vision-harris-response ((g c/GrayImg) (sigma f64) (k f64)) -> (res/Result f64-vec str)
@@ -751,96 +713,143 @@
   (def vision-harris-response-par ((g c/GrayImg) (sigma f64) (k f64)) -> (res/Result f64-vec str)
     (harris-response-impl g sigma k (c/vision-default-limits) t))
 
-  ;; Checks whether local (x, ly) is a maximum in (2*r + 1)^2 window inside windowed rmap with raster tie-breaking.
-  (def- nms-max-p ((rmap f64-vec) (w i64) (x i64) (ly i64) (v f64) (r i64) (dy i64) (dx i64)) -> bool
+  ;; Checks whether (x, y) is a local maximum in (2*nr + 1)^2 window inside rolling nslots-row rmap ring with raster tie-break.
+  (def- nms-ring-max-p ((rmap &f64-vec) (w i64) (nslots i64) (y i64) (x i64) (v f64)
+                        (nr i64) (dy i64) (dx i64)) -> bool
     (cond
-      ((fx> dy r) t)
-      ((fx> dx r) (nms-max-p rmap w x ly v r (fx+ dy 1) (fx- 0 r)))
-      ((and (fx= dx 0) (fx= dy 0)) (nms-max-p rmap w x ly v r dy (fx+ dx 1)))
-      (t (let* ((nv (f64-vec-ref rmap (fx+ (fx* (fx+ ly dy) w) (fx+ x dx))))
+      ((fx> dy nr) t)
+      ((fx> dx nr) (nms-ring-max-p rmap w nslots y x v nr (fx+ dy 1) (fx- 0 nr)))
+      ((and (fx= dx 0) (fx= dy 0)) (nms-ring-max-p rmap w nslots y x v nr dy (fx+ dx 1)))
+      (t (let* ((nv (f64-vec-ref rmap (fx+ (fx* (fxmod (fx+ y dy) nslots) w) (fx+ x dx))))
                 (earlier (or (fx< dy 0) (and (fx= dy 0) (fx< dx 0)))))
            (if (if earlier (not (f64< nv v)) (f64> nv v))
              nil
-             (nms-max-p rmap w x ly v r dy (fx+ dx 1)))))))
+             (nms-ring-max-p rmap w nslots y x v nr dy (fx+ dx 1)))))))
 
-  ;; Strictly self-tail-recursive Harris corner collection across rows [y, yend) with 4-wide fast skip (O(1) stack).
-  (def- harris-collect-row ((rmap f64-vec) (ry0 i64) (w i64) (r i64) (thresh f64)
-                            (y i64) (yend i64) (ly i64) (ro i64) (x i64) (xe i64)
-                            (hp !f64-vec) (sz i64) (cap i64)) -> f64-vec
+  ;; Fast 3x3 (nms-r=1) local maximum predicate over 3 ring rows ru, rc, rd with exact raster tie-break.
+  (def- nms3-ring-p ((rmap &f64-vec) (ru i64) (rc i64) (rd i64) (x i64) (v f64)) -> bool
+    (let ((xm (fx- x 1)) (xp (fx+ x 1)))
+      (and (f64< (f64-vec-ref rmap (fx+ ru xm)) v)
+           (f64< (f64-vec-ref rmap (fx+ ru x)) v)
+           (f64< (f64-vec-ref rmap (fx+ ru xp)) v)
+           (f64< (f64-vec-ref rmap (fx+ rc xm)) v)
+           (not (f64> (f64-vec-ref rmap (fx+ rc xp)) v))
+           (not (f64> (f64-vec-ref rmap (fx+ rd xm)) v))
+           (not (f64> (f64-vec-ref rmap (fx+ rd x)) v))
+           (not (f64> (f64-vec-ref rmap (fx+ rd xp)) v)))))
+
+  ;; Scans one row y of rolling rmap ring with 4-wide fast skip, appending local maxima (v, yx) into cand (count at cand[0]).
+  (def- harris-scan-row ((rmap &f64-vec) (w i64) (nslots i64) (nr i64) (y i64)
+                         (ru i64) (rc i64) (rd i64) (x i64) (xe i64)
+                         (thresh f64) (floor-r f64) (nf i64) (cand !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= x xe)
-       (let ((ny (fx+ y 1)))
-         (if (fx>= ny yend)
-           (heap-pack-compact hp sz)
-           (let ((nly (fx- ny ry0)))
-             (harris-collect-row rmap ry0 w r thresh ny yend nly (fx* nly w) r xe hp sz cap)))))
+      ((fx>= x xe) (f64-vec-set cand 0 (f64 nf)))
       ((and (fx<= (fx+ x 4) xe)
-            (not (f64> (f64-vec-ref rmap (fx+ ro x)) thresh))
-            (not (f64> (f64-vec-ref rmap (fx+ ro (fx+ x 1))) thresh))
-            (not (f64> (f64-vec-ref rmap (fx+ ro (fx+ x 2))) thresh))
-            (not (f64> (f64-vec-ref rmap (fx+ ro (fx+ x 3))) thresh)))
-       (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 4) xe hp sz cap))
+            (not (f64> (f64-vec-ref rmap (fx+ rc x)) thresh))
+            (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 1))) thresh))
+            (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 2))) thresh))
+            (not (f64> (f64-vec-ref rmap (fx+ rc (fx+ x 3))) thresh)))
+       (harris-scan-row rmap w nslots nr y ru rc rd (fx+ x 4) xe thresh floor-r nf cand))
       (t
-       (let ((v (f64-vec-ref rmap (fx+ ro x))))
+       (let ((v (f64-vec-ref rmap (fx+ rc x))))
          (if (and (f64> v thresh)
-                  (or (fx< sz cap) (not (f64< v (f64-vec-ref hp 0))))
-                  (or (fx= r 0) (nms-max-p rmap w x ly v r (fx- 0 r) (fx- 0 r))))
-           (let ((xy (f64 (fxor (fxshl y 16) x))))
-             (cond
-               ((fx< sz cap)
-                (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe
-                                    (heap-insert-grow hp sz v xy) (fx+ sz 1) cap))
-               ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) v xy)
-                (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe
-                                    (heap-replace-root hp cap v xy) sz cap))
-               (t (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe hp sz cap))))
-           (harris-collect-row rmap ry0 w r thresh y yend ly ro (fx+ x 1) xe hp sz cap))))))
+                  (not (f64< v floor-r))
+                  (cond
+                    ((fx= nr 0) t)
+                    ((fx= nr 1) (nms3-ring-p rmap ru rc rd x v))
+                    (t (nms-ring-max-p rmap w nslots y x v nr (fx- 0 nr) (fx- 0 nr)))))
+           (let* ((o (fx+ 2 (fxshl nf 1)))
+                  ((c0 !f64-vec) (if (fx< (fx+ o 1) (f64-vec-len cand)) cand
+                                   (c/copy-f64-span (f64-vec-make (fx+ (fxshl (f64-vec-len cand) 1) 64) 0.0) 0 cand 0 o)))
+                  ((c1 !f64-vec) (f64-vec-set c0 o v))
+                  ((c2 !f64-vec) (f64-vec-set c1 (fx+ o 1) (f64 (fxor (fxshl y 16) x)))))
+             (harris-scan-row rmap w nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r (fx+ nf 1) c2))
+           (harris-scan-row rmap w nslots nr y ru rc rd (fx+ x 1) xe thresh floor-r nf cand))))))
 
-  ;; Entry wrapper streaming local-maximum Harris corners above thresh into bounded affine min-heap hp.
-  (def- harris-collect-heap ((rmap f64-vec) (ry0 i64) (w i64) (r i64) (thresh f64)
-                             (y i64) (yend i64) (x i64) (hp !f64-vec) (sz i64) (cap i64)) -> f64-vec
-    (if (fx>= y yend)
-      (heap-pack-compact hp sz)
-      (let* ((ly (fx- y ry0)) (ro (fx* ly w)))
-        (harris-collect-row rmap ry0 w r thresh y yend ly ro x (fx- w r) hp sz cap))))
+  ;; Strictly self-tail-recursive streaming Harris corner engine (O(1) stack on Wasm32): L2 rings + bounded top-K heap.
+  (def- harris-corners-stream ((src u8-vec) (w i64) (h i64) (y i64) (cy1 i64)
+                               (sn i64) (hn i64) (rn i64) (ci i64) (nf i64)
+                               (all-fit bool) (slots i64) (nslots i64)
+                               (kh f64-vec) (r i64) (k f64) (thresh f64) (nr i64) (cap i64)
+                               (sbuf !f64-vec) (txx !f64-vec) (tyy !f64-vec) (txy !f64-vec)
+                               (hxx !f64-vec) (hyy !f64-vec) (hxy !f64-vec) (rmap !f64-vec)
+                               (cand !f64-vec) (hp !f64-vec) (sz i64)) -> f64-vec
+    (cond
+      ((fx< ci nf)
+       (let* ((o (fx+ 2 (fxshl ci 1)))
+              (v (f64-vec-ref cand o))
+              (xy (f64-vec-ref cand (fx+ o 1)))
+              (nci (fx+ ci 1))
+              (ny (if (fx>= nci nf) (fx+ y 1) y)))
+         (cond
+           ((fx< sz cap)
+            (harris-corners-stream src w h ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
+                                   sbuf txx tyy txy hxx hyy hxy rmap cand (heap-insert-grow hp sz v xy) (fx+ sz 1)))
+           ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) v xy)
+            (harris-corners-stream src w h ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
+                                   sbuf txx tyy txy hxx hyy hxy rmap cand (heap-replace-root hp cap v xy) sz))
+           (t
+            (harris-corners-stream src w h ny cy1 sn hn rn nci nf all-fit slots nslots kh r k thresh nr cap
+                                   sbuf txx tyy txy hxx hyy hxy rmap cand hp sz)))))
+      ((fx>= y cy1) (heap-pack-compact hp sz))
+      ((fx<= rn (fx+ y nr))
+       (let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ rn r) 1)))))
+         (if (fx< hn hneed)
+           (let ((sneed (c/min-i64 h (fx+ hn 2))))
+             (if (fx< sn sneed)
+               (harris-corners-stream src w h y cy1 (fx+ sn 1) hn rn 0 0 all-fit slots nslots kh r k thresh nr cap
+                                      (harris-unpack-src src w sn sbuf) txx tyy txy hxx hyy hxy rmap cand hp sz)
+               (let* ((st (fx+ w 2))
+                      (ym (if (fx> hn 0) (fx- hn 1) 0))
+                      (yp (if (fx< (fx+ hn 1) h) (fx+ hn 1) (fx- h 1)))
+                      (r0 (fx* (fxmod ym 3) st)) (r1 (fx* (fxmod hn 3) st)) (r2 (fx* (fxmod yp 3) st))
+                      (ho (fx* (fxmod hn slots) w))
+                      ((ix !f64-vec) (harris-sobel-ix sbuf r0 r1 r2 txx r 0 w 4.901960784313726e-4))
+                      ((iy !f64-vec) (harris-sobel-iy sbuf r0 r2 tyy r 0 w 4.901960784313726e-4))
+                      ((pxy !f64-vec) (harris-clamp-pad (harris-mul-row ix iy txy r 0 w) w r))
+                      ((hxy1 !f64-vec) (vc/hconv-sym-row pxy hxy ho w kh r))
+                      ((pxx !f64-vec) (harris-clamp-pad (harris-mul-row ix ix pxy r 0 w) w r))
+                      ((hx1 !f64-vec) (vc/hconv-sym-row pxx hxx ho w kh r))
+                      ((pyy !f64-vec) (harris-clamp-pad (harris-mul-row iy iy ix r 0 w) w r))
+                      ((hy1 !f64-vec) (vc/hconv-sym-row pyy hyy ho w kh r)))
+                 (harris-corners-stream src w h y cy1 sn (fx+ hn 1) rn 0 0 all-fit slots nslots kh r k thresh nr cap
+                                        sbuf pyy iy pxx hx1 hy1 hxy1 rmap cand hp sz))))
+           (let* (((sxx !f64-vec) (vc/vconv-sym-row hxx txx 0 w rn h slots 0 'clamp kh r))
+                  ((syy !f64-vec) (vc/vconv-sym-row hyy tyy 0 w rn h slots 0 'clamp kh r))
+                  ((sxy !f64-vec) (vc/vconv-sym-row hxy txy 0 w rn h slots 0 'clamp kh r))
+                  ((rm1 !f64-vec) (harris-resp-row sxx syy sxy rmap (fx* (fxmod rn nslots) w) 0 w k)))
+             (harris-corners-stream src w h y cy1 sn hn (fx+ rn 1) 0 0 all-fit slots nslots kh r k thresh nr cap
+                                    sbuf sxx syy sxy hxx hyy hxy rm1 cand hp sz)))))
+      (t
+       (let* ((floor-r (if (fx< sz cap) thresh (f64-vec-ref hp 0)))
+              (ru (if (fx= nr 1) (fx* (fxmod (fx- y 1) nslots) w) 0))
+              (rc (fx* (fxmod y nslots) w))
+              (rd (if (fx= nr 1) (fx* (fxmod (fx+ y 1) nslots) w) 0))
+              ((c1 !f64-vec) (harris-scan-row rmap w nslots nr y ru rc rd nr (fx- w nr) thresh floor-r 0 cand))
+              (nf1 (f64->int (f64-vec-ref c1 0))))
+         (harris-corners-stream src w h (if (fx= nf1 0) (fx+ y 1) y) cy1 sn hn rn 0 nf1 all-fit slots nslots kh r k thresh nr cap
+                                sbuf txx tyy txy hxx hyy hxy rmap c1 hp sz)))))
 
-  ;; Fused single-strip Harris corner detector returning compact top-cap candidates from rows [y0, y1).
+  ;; Fused single-strip streaming Harris corner detector returning compact top-cap candidates from rows [y0, y1).
   (def- harris-corners-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                              (k f64) (thresh f64) (nms-r i64) (cap i64)) -> f64-vec
     (let ((cy0 (c/max-i64 nms-r y0))
           (cy1 (c/min-i64 (fx- h nms-r) y1)))
       (if (fx>= cy0 cy1)
         (f64-vec-make 0 0.0)
-        (let* ((ry0 (fx- cy0 nms-r))
-               (ry1 (fx+ cy1 nms-r))
-               (rmap (harris-resp-strip src w h ry0 ry1 kh r k)))
-          (harris-collect-heap rmap ry0 w nms-r thresh cy0 cy1 nms-r (f64-vec-make 64 0.0) 0 cap)))))
-
-  ;; Strictly self-tail-recursive tiled Harris corner stream merging per-tile candidates into one O(cap) min-heap.
-  (def- harris-corners-seq ((buf f64-vec) (i i64) (n i64) (hp !f64-vec) (sz i64) (cap i64)
-                            (src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
-                            (k f64) (thresh f64) (nms-r i64)) -> (vec Corner)
-    (cond
-      ((fx< i n)
-       (let* ((o (fxshl i 1))
-              (rv (f64-vec-ref buf o))
-              (xy (f64-vec-ref buf (fx+ o 1))))
-         (cond
-           ((fx< sz cap)
-            (harris-corners-seq buf (fx+ i 1) n (heap-insert-grow hp sz rv xy) (fx+ sz 1) cap
-              src w h y tile-h kh r k thresh nms-r))
-           ((heap-worse? (f64-vec-ref hp 0) (f64-vec-ref hp 1) rv xy)
-            (harris-corners-seq buf (fx+ i 1) n (heap-replace-root hp cap rv xy) sz cap
-              src w h y tile-h kh r k thresh nms-r))
-           (t
-            (harris-corners-seq buf (fx+ i 1) n hp sz cap
-              src w h y tile-h kh r k thresh nms-r)))))
-      ((fx>= y h) (heap-to-sorted-vec hp sz))
-      (t
-       (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-              (nbuf (harris-corners-tile src w h y y1 kh r k thresh nms-r cap)))
-         (harris-corners-seq nbuf 0 (fxshr (f64-vec-len nbuf) 1) hp sz cap
-           src w h y1 tile-h kh r k thresh nms-r)))))
+        (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+               (slots (if all-fit h (fx+ (fxshl r 1) 1)))
+               (nslots (fx+ (fxshl nms-r 1) 1))
+               (rn0 (fx- cy0 nms-r))
+               (hn0 (if all-fit 0 (c/max-i64 0 (fx- rn0 r))))
+               (sn0 (c/max-i64 0 (fx- hn0 1)))
+               (tr (fx+ w (fxshl r 1))))
+          (harris-corners-stream src w h cy0 cy1 sn0 hn0 rn0 0 0 all-fit slots nslots kh r k thresh nms-r cap
+                                 (f64-vec-make (fx* 3 (fx+ w 2)) 0.0)
+                                 (f64-vec-make tr 0.0) (f64-vec-make tr 0.0) (f64-vec-make tr 0.0)
+                                 (f64-vec-make (fx* slots w) 0.0) (f64-vec-make (fx* slots w) 0.0)
+                                 (f64-vec-make (fx* slots w) 0.0) (f64-vec-make (fx* nslots w) 0.0)
+                                 (f64-vec-make 130 0.0) (f64-vec-make 64 0.0) 0)))))
 
   ;; Shared fused single-fork Harris corner detector with bounded top-K streaming min-heap (<= 100,000 corners).
   (def- harris-corners-impl ((g c/GrayImg) (sigma f64) (k f64) (thresh f64) (nms-r i64) (max-corners i64)
@@ -864,16 +873,16 @@
                    (res/Ok (vec))
                    (let ((cap (c/min-i64 max-corners px)))
                      (if (and par-p (fx>= h 32) (fx>= px 32768))
-                       (let* ((nb (c/clamp-i64 (fx/ (fx+ px 262143) 262144) 8 64))
+                       (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 32))
                               (ranges (c/make-strip-ranges h nb))
                               (bufs (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
                                                 (harris-corners-tile src w h (car rg) (cdr rg) kh r k thresh nms-r cap))
                                               ranges)))
                          (res/Ok (heap-merge-buf (f64-vec-make 0 0.0) 0 0 (f64-vec-make 64 0.0) 0 cap
                                                  bufs 0 (vec-len bufs))))
-                       (let ((th (c/clamp-i64 (fx/ 262144 (c/max-i64 1 w)) 16 128)))
-                         (res/Ok (harris-corners-seq (f64-vec-make 0 0.0) 0 0 (f64-vec-make 64 0.0) 0 cap
-                                                     src w h 0 th kh r k thresh nms-r))))))))))))))
+                       (let ((buf (harris-corners-tile src w h 0 h kh r k thresh nms-r cap)))
+                         (res/Ok (heap-merge-buf buf 0 (fxshr (f64-vec-len buf) 1) (f64-vec-make 64 0.0) 0 cap
+                                                 (vec) 0 0))))))))))))))
 
   ;; Harris corner detector with explicit NMS radius, corner cap, and VisionLimits.
   (def vision-harris-corners-opts ((g c/GrayImg) (sigma f64) (k f64) (thresh f64) (nms-r i64)

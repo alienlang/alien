@@ -397,158 +397,23 @@
                (qi (f64/ (f64- (f64* ny du) (f64* nx dv)) dn)))
           (f64-vec-set (f64-vec-set z (fx+ nz 5) (f64+ s qr)) (fx+ nz 6) (f64+ t0 qi))))))
 
-  ;; Fallback 1-pair-at-a-time repulsion over [j..end) when a 4-root group leaves the (1e-50, 1e+50) batch-inv window.
-  (def- repel-pair-fallback ((z !f64-vec) (j i64) (end i64) (nz i64) (outer bool) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (if (fx>= j end) (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0)
-      (let* (((z1 !f64-vec) (repel-scaled-tail z j nz outer x y s t0))
-             (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
-        (repel-pair-fallback z1 (fx+ j 2) end nz outer x y s1 t1))))
-
-  ;; Single-exit counted-loop BCE 4-way batch-inv repulsion (|z| <= 1, ZERO bounds checks, ZERO calls, 1 divsd/4 roots).
-  ;; Writes (s, t0, bad) into z[nz+5..nz+7]; bad != 0 triggers exact repel-pair-fallback in caller.
-  (def- repel-in-4 ((z !f64-vec) (j i64) (end4 i64) (nz i64) (bad i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (if (fx>= j end4)
-      (f64-vec-set (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0) (fx+ nz 7) (f64 bad))
-      (let* ((m0 (let ((u (f64- x (f64-vec-ref z j))) (v (f64- y (f64-vec-ref z (fx+ j 1))))) (f64+ (f64* u u) (f64* v v))))
-             (m1 (let ((u (f64- x (f64-vec-ref z (fx+ j 2)))) (v (f64- y (f64-vec-ref z (fx+ j 3))))) (f64+ (f64* u u) (f64* v v))))
-             (m2 (let ((u (f64- x (f64-vec-ref z (fx+ j 4)))) (v (f64- y (f64-vec-ref z (fx+ j 5))))) (f64+ (f64* u u) (f64* v v))))
-             (m3 (let ((u (f64- x (f64-vec-ref z (fx+ j 6)))) (v (f64- y (f64-vec-ref z (fx+ j 7))))) (f64+ (f64* u u) (f64* v v))))
-             (lo (fmin-u (fmin-u m0 m1) (fmin-u m2 m3)))
-             (hi (fmax-u (fmax-u m0 m1) (fmax-u m2 m3))))
-        (if (and (f64> lo 1.0e-50) (f64< hi 1.0e+50))
-          (let* ((p01 (f64* m0 m1)) (p23 (f64* m2 m3)) (inv (f64/ 1.0 (f64* p01 p23)))
-                 (i01 (f64* p23 inv)) (i23 (f64* p01 inv))
-                 (r0 (f64* m1 i01)) (r1 (f64* m0 i01)) (r2 (f64* m3 i23)) (r3 (f64* m2 i23))
-                 (s1 (f64+ s (f64+ (f64+ (f64* (f64- x (f64-vec-ref z j)) r0) (f64* (f64- x (f64-vec-ref z (fx+ j 2))) r1))
-                                   (f64+ (f64* (f64- x (f64-vec-ref z (fx+ j 4))) r2) (f64* (f64- x (f64-vec-ref z (fx+ j 6))) r3)))))
-                 (t1 (f64- t0 (f64+ (f64+ (f64* (f64- y (f64-vec-ref z (fx+ j 1))) r0) (f64* (f64- y (f64-vec-ref z (fx+ j 3))) r1))
-                                    (f64+ (f64* (f64- y (f64-vec-ref z (fx+ j 5))) r2) (f64* (f64- y (f64-vec-ref z (fx+ j 7))) r3))))))
-            (repel-in-4 z (fx+ j 8) end4 nz bad x y s1 t1))
-          (repel-in-4 z (fx+ j 8) end4 nz 1 x y s t0)))))
-
-  ;; Runs single-exit BCE repel-in-4 on [j..end4); on rare bad != 0, falls back to exact repel-pair-fallback on [j..end4).
-  (def- repel-in-run ((z !f64-vec) (j i64) (end4 i64) (nz i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (if (fx>= j end4)
-      (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0)
-      (let (((z1 !f64-vec) (repel-in-4 z j end4 nz 0 x y s t0)))
-        (if (f64= (f64-vec-ref z1 (fx+ nz 7)) 0.0) z1
-          (repel-pair-fallback z1 j end4 nz nil x y s t0)))))
-
-  ;; Handles one 3-root self-excluded block (j0, j1, j2) with 1 single divsd (3-way Montgomery batch inversion).
-  (def- repel-in-3 ((z !f64-vec) (j0 i64) (j1 i64) (j2 i64) (nz i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (let* ((u0 (f64- x (f64-vec-ref z j0))) (v0 (f64- y (f64-vec-ref z (fx+ j0 1))))
-           (u1 (f64- x (f64-vec-ref z j1))) (v1 (f64- y (f64-vec-ref z (fx+ j1 1))))
-           (u2 (f64- x (f64-vec-ref z j2))) (v2 (f64- y (f64-vec-ref z (fx+ j2 1))))
-           (m0 (f64+ (f64* u0 u0) (f64* v0 v0)))
-           (m1 (f64+ (f64* u1 u1) (f64* v1 v1)))
-           (m2 (f64+ (f64* u2 u2) (f64* v2 v2)))
-           (lo (fmin-u (fmin-u m0 m1) m2))
-           (hi (fmax-u (fmax-u m0 m1) m2)))
-      (if (and (f64> lo 1.0e-65) (f64< hi 1.0e+65))
-        (let* ((p01 (f64* m0 m1)) (inv (f64/ 1.0 (f64* p01 m2)))
-               (i01 (f64* m2 inv)) (r0 (f64* m1 i01)) (r1 (f64* m0 i01)) (r2 (f64* p01 inv)))
-          (f64-vec-set (f64-vec-set z (fx+ nz 5) (f64+ s (f64+ (f64+ (f64* u0 r0) (f64* u1 r1)) (f64* u2 r2))))
-                       (fx+ nz 6) (f64- t0 (f64+ (f64+ (f64* v0 r0) (f64* v1 r1)) (f64* v2 r2)))))
-        (let* (((z1 !f64-vec) (repel-scaled-tail z j0 nz nil x y s t0))
-               (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6)))
-               ((z2 !f64-vec) (repel-scaled-tail z1 j1 nz nil x y s1 t1))
-               (s2 (f64-vec-ref z2 (fx+ nz 5))) (t2 (f64-vec-ref z2 (fx+ nz 6))))
-          (repel-scaled-tail z2 j2 nz nil x y s2 t2)))))
-
-  ;; Handles the 0..3 leftover roots in [j..end) excluding self i.
-  (def- repel-in-rem ((z !f64-vec) (i i64) (j i64) (end i64) (nz i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
+  ;; Compact exact repulsion for small d < 16 or extreme-scale gs-sweep fallback (large d >= 16 uses 8-wide %zmm Jacobi).
+  (def- repel-gs-loop ((z !f64-vec) (i i64) (j i64) (nz i64) (outer bool) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
     (cond
-      ((fx>= j end) (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0))
-      ((fx= j i) (repel-in-rem z i (fx+ j 2) end nz x y s t0))
+      ((fx>= j nz) (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0))
+      ((fx= j i) (repel-gs-loop z i (fx+ j 2) nz outer x y s t0))
       (t (let* ((u (f64- x (f64-vec-ref z j))) (v (f64- y (f64-vec-ref z (fx+ j 1))))
                 (m (f64+ (f64* u u) (f64* v v))))
            (if (and (f64> m 1.0e-200) (f64< m 1.0e+200))
-             (let ((r (f64/ 1.0 m)))
-               (repel-in-rem z i (fx+ j 2) end nz x y (f64+ s (f64* u r)) (f64- t0 (f64* v r))))
-             (let* (((z1 !f64-vec) (repel-scaled-tail z j nz nil x y s t0))
+             (let* ((r (f64/ 1.0 m)) (ur (f64* u r)) (vr (f64* v r)))
+               (if outer
+                 (repel-gs-loop z i (fx+ j 2) nz outer x y
+                   (f64+ s (f64+ (f64* x ur) (f64* y vr)))
+                   (f64+ t0 (f64- (f64* y ur) (f64* x vr))))
+                 (repel-gs-loop z i (fx+ j 2) nz outer x y (f64+ s ur) (f64- t0 vr))))
+             (let* (((z1 !f64-vec) (repel-scaled-tail z j nz outer x y s t0))
                     (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
-               (repel-in-rem z1 i (fx+ j 2) end nz x y s1 t1)))))))
-
-  ;; Aligned 4-root-block inner repulsion: [0..iblk), 3-way sibling block, [iblk+8..end4), [end4..nz).
-  (def- repel-in-all ((z !f64-vec) (i i64) (nz i64) (x f64) (y f64)) -> !f64-vec
-    (let* ((end4 (fxand nz -8))
-           (iblk (fxand i -8)))
-      (if (fx>= iblk end4)
-        (let* (((z1 !f64-vec) (if (fx> end4 0) (repel-in-run z 0 end4 nz x y 0.0 0.0)
-                                (f64-vec-set (f64-vec-set z (fx+ nz 5) 0.0) (fx+ nz 6) 0.0)))
-               (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
-          (repel-in-rem z1 i end4 nz nz x y s1 t1))
-        (let* (((z1 !f64-vec) (if (fx> iblk 0) (repel-in-run z 0 iblk nz x y 0.0 0.0)
-                                (f64-vec-set (f64-vec-set z (fx+ nz 5) 0.0) (fx+ nz 6) 0.0)))
-               (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6)))
-               (slot (fxshr (fx- i iblk) 1))
-               (j0 (if (fx= slot 0) (fx+ iblk 2) iblk))
-               (j1 (if (fx<= slot 1) (fx+ iblk 4) (fx+ iblk 2)))
-               (j2 (if (fx= slot 3) (fx+ iblk 4) (fx+ iblk 6)))
-               ((z2 !f64-vec) (repel-in-3 z1 j0 j1 j2 nz x y s1 t1))
-               (s2 (f64-vec-ref z2 (fx+ nz 5))) (t2 (f64-vec-ref z2 (fx+ nz 6)))
-               (next (fx+ iblk 8))
-               ((z3 !f64-vec) (if (fx< next end4) (repel-in-run z2 next end4 nz x y s2 t2) z2)))
-          (if (fx< end4 nz)
-            (let ((s3 (f64-vec-ref z3 (fx+ nz 5))) (t3 (f64-vec-ref z3 (fx+ nz 6))))
-              (repel-in-rem z3 i end4 nz nz x y s3 t3))
-            z3)))))
-
-  ;; Single-exit counted-loop BCE 4-way outer batch-inv repulsion (|z| > 1, max(|x|,|y|) < 1e100).
-  (def- repel-out-4 ((z !f64-vec) (j i64) (end4 i64) (nz i64) (bad i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (if (fx>= j end4)
-      (f64-vec-set (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0) (fx+ nz 7) (f64 bad))
-      (let* ((m0 (let ((u (f64- x (f64-vec-ref z j))) (v (f64- y (f64-vec-ref z (fx+ j 1))))) (f64+ (f64* u u) (f64* v v))))
-             (m1 (let ((u (f64- x (f64-vec-ref z (fx+ j 2)))) (v (f64- y (f64-vec-ref z (fx+ j 3))))) (f64+ (f64* u u) (f64* v v))))
-             (m2 (let ((u (f64- x (f64-vec-ref z (fx+ j 4)))) (v (f64- y (f64-vec-ref z (fx+ j 5))))) (f64+ (f64* u u) (f64* v v))))
-             (m3 (let ((u (f64- x (f64-vec-ref z (fx+ j 6)))) (v (f64- y (f64-vec-ref z (fx+ j 7))))) (f64+ (f64* u u) (f64* v v))))
-             (lo (fmin-u (fmin-u m0 m1) (fmin-u m2 m3)))
-             (hi (fmax-u (fmax-u m0 m1) (fmax-u m2 m3))))
-        (if (and (f64> lo 1.0e-50) (f64< hi 1.0e+50))
-          (let* ((p01 (f64* m0 m1)) (p23 (f64* m2 m3)) (inv (f64/ 1.0 (f64* p01 p23)))
-                 (i01 (f64* p23 inv)) (i23 (f64* p01 inv))
-                 (r0 (f64* m1 i01)) (r1 (f64* m0 i01)) (r2 (f64* m3 i23)) (r3 (f64* m2 i23))
-                 (ur (f64+ (f64+ (f64* (f64- x (f64-vec-ref z j)) r0) (f64* (f64- x (f64-vec-ref z (fx+ j 2))) r1))
-                           (f64+ (f64* (f64- x (f64-vec-ref z (fx+ j 4))) r2) (f64* (f64- x (f64-vec-ref z (fx+ j 6))) r3))))
-                 (vr (f64+ (f64+ (f64* (f64- y (f64-vec-ref z (fx+ j 1))) r0) (f64* (f64- y (f64-vec-ref z (fx+ j 3))) r1))
-                           (f64+ (f64* (f64- y (f64-vec-ref z (fx+ j 5))) r2) (f64* (f64- y (f64-vec-ref z (fx+ j 7))) r3)))))
-            (repel-out-4 z (fx+ j 8) end4 nz bad x y
-              (f64+ s (f64+ (f64* x ur) (f64* y vr)))
-              (f64+ t0 (f64- (f64* y ur) (f64* x vr)))))
-          (repel-out-4 z (fx+ j 8) end4 nz 1 x y s t0)))))
-
-  ;; Runs single-exit BCE repel-out-4 on [j..end4); on rare bad != 0, falls back to exact repel-pair-fallback.
-  (def- repel-out-run ((z !f64-vec) (j i64) (end4 i64) (nz i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (if (fx>= j end4)
-      (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0)
-      (let (((z1 !f64-vec) (repel-out-4 z j end4 nz 0 x y s t0)))
-        (if (f64= (f64-vec-ref z1 (fx+ nz 7)) 0.0) z1
-          (repel-pair-fallback z1 j end4 nz t x y s t0)))))
-
-  ;; Handles the 0..3 leftover outer roots in [j..end).
-  (def- repel-out-rem ((z !f64-vec) (j i64) (end i64) (nz i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (if (fx>= j end)
-      (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0)
-      (let* ((u (f64- x (f64-vec-ref z j))) (v (f64- y (f64-vec-ref z (fx+ j 1))))
-             (m (f64+ (f64* u u) (f64* v v))))
-        (if (and (f64> m 1.0e-200) (f64< m 1.0e+200))
-          (let* ((r (f64/ 1.0 m)) (ur (f64* u r)) (vr (f64* v r)))
-            (repel-out-rem z (fx+ j 2) end nz x y
-              (f64+ s (f64+ (f64* x ur) (f64* y vr)))
-              (f64+ t0 (f64- (f64* y ur) (f64* x vr)))))
-          (let* (((z1 !f64-vec) (repel-scaled-tail z j nz t x y s t0))
-                 (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
-            (repel-out-rem z1 (fx+ j 2) end nz x y s1 t1))))))
-
-  ;; Runs frameless BCE 4-way outer repulsion over [j..end) plus 0..3 remainder roots.
-  (def- repel-out-leaf ((z !f64-vec) (j i64) (end i64) (nz i64) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
-    (let* ((end4 (fx+ j (fxand (fx- end j) -8)))
-           ((z1 !f64-vec) (if (fx> end4 j) (repel-out-run z j end4 nz x y s t0)
-                            (f64-vec-set (f64-vec-set z (fx+ nz 5) s) (fx+ nz 6) t0))))
-      (if (fx< end4 end)
-        (let ((s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
-          (repel-out-rem z1 end4 end nz x y s1 t1))
-        z1)))
+               (repel-gs-loop z1 i (fx+ j 2) nz outer x y s1 t1)))))))
 
   ;; Scaled repulsion fallback leaf when max(|x|,|y|) >= 1e100.
   (def- repel-huge-leaf ((z !f64-vec) (i i64) (j i64) (nz i64) (outer bool) (x f64) (y f64) (s f64) (t0 f64)) -> !f64-vec
@@ -559,16 +424,11 @@
                 (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
            (repel-huge-leaf z1 i (fx+ j 2) nz outer x y s1 t1)))))
 
-  ;; Dispatches repulsion writing final (sr, si) into z[nz+5..nz+6].
+  ;; Dispatches repulsion for gs-sweep writing final (sr, si) into z[nz+5..nz+6].
   (def- repel-tail ((z !f64-vec) (i i64) (nz i64) (outer bool) (x f64) (y f64)) -> !f64-vec
-    (cond
-      ((not (f64< (magmax-m x y) 1.0e+100))
-       (repel-huge-leaf z i 0 nz outer x y 0.0 0.0))
-      (outer
-       (let* (((z1 !f64-vec) (repel-out-leaf z 0 i nz x y 0.0 0.0))
-              (s1 (f64-vec-ref z1 (fx+ nz 5))) (t1 (f64-vec-ref z1 (fx+ nz 6))))
-         (repel-out-leaf z1 (fx+ i 2) nz nz x y s1 t1)))
-      (t (repel-in-all z i nz x y))))
+    (if (not (f64< (magmax-m x y) 1.0e+100))
+      (repel-huge-leaf z i 0 nz outer x y 0.0 0.0)
+      (repel-gs-loop z i 0 nz outer x y 0.0 0.0)))
 
   ;; Tests |p|/bd <= tol without sqrt or division when tb = tol*bd stays in (1e-150, 1e+150) (guards tb^2 underflow).
   (def- res-ok? ((pr f64) (pi f64) (bd f64) (tol f64)) -> bool
@@ -647,9 +507,214 @@
           (verify-res p z1 (fx+ i 2) nz tol)
           (res/Err "poly: Aberth did not converge within iteration budget")))))
 
-  ;; Entry for Gauss-Seidel Aberth iteration where z has length nz+8 (roots + inline scratch).
+  ;; 8-wide %zmm single-vector complex multiply: out[0..d) = Re(a*b), out[d..2d) = Im(a*b) (pointer-disjoint).
+  (def- zmm-cmul2 ((out !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) out
+      (let ((ar (f64-vec-ref a i)) (ai (f64-vec-ref a (fx+ i d)))
+            (br (f64-vec-ref b i)) (bi (f64-vec-ref b (fx+ i d))))
+        (zmm-cmul2 (f64-vec-set (f64-vec-set out i (f64- (f64* ar br) (f64* ai bi)))
+                                (fx+ i d) (f64+ (f64* ar bi) (f64* ai br))) a b (fx+ i 1) d))))
+
+  ;; 8-wide %zmm single-vector complex square: out[0..d) = r^2-i^2, out[d..2d) = 2*r*i (pointer-disjoint).
+  (def- zmm-csqr2 ((out !f64-vec) (a &f64-vec) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) out
+      (let ((ar (f64-vec-ref a i)) (ai (f64-vec-ref a (fx+ i d))))
+        (zmm-csqr2 (f64-vec-set (f64-vec-set out i (f64- (f64* ar ar) (f64* ai ai)))
+                                (fx+ i d) (f64* 2.0 (f64* ar ai))) a (fx+ i 1) d))))
+
+  ;; 8-wide %zmm Horner p step: pd1[0..2d) = c + z * pd0[0..2d) (2 stores -> 8-wide %zmm).
+  (def- zmm-horner-p ((pd1 !f64-vec) (pd0 &f64-vec) (z2 &f64-vec) (cr f64) (ci f64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) pd1
+      (let ((x (f64-vec-ref z2 i)) (y (f64-vec-ref z2 (fx+ i d)))
+            (pr (f64-vec-ref pd0 i)) (pi (f64-vec-ref pd0 (fx+ i d))))
+        (zmm-horner-p (f64-vec-set (f64-vec-set pd1 i (f64+ cr (f64- (f64* x pr) (f64* y pi))))
+                                   (fx+ i d) (f64+ ci (f64+ (f64* x pi) (f64* y pr)))) pd0 z2 cr ci (fx+ i 1) d))))
+
+  ;; 8-wide %zmm Horner derivative step: pd1[d2..d3+d) = sc * a[0..2d) + b[0..2d) * pd0[d2..d3+d) (hoisted d2/d3 -> %zmm!).
+  (def- zmm-horner-d ((pd1 !f64-vec) (pd0 &f64-vec) (a &f64-vec) (b &f64-vec)
+                      (sc f64) (i i64) (d i64) (d2 i64) (d3 i64)) -> !f64-vec
+    (if (fx>= i d) pd1
+      (let ((x (f64-vec-ref b i)) (y (f64-vec-ref b (fx+ i d)))
+            (ur (f64-vec-ref pd0 (fx+ i d2))) (ui (f64-vec-ref pd0 (fx+ i d3))))
+        (zmm-horner-d
+          (f64-vec-set (f64-vec-set pd1 (fx+ i d2) (f64+ (f64* sc (f64-vec-ref a i)) (f64- (f64* x ur) (f64* y ui))))
+                       (fx+ i d3) (f64+ (f64* sc (f64-vec-ref a (fx+ i d))) (f64+ (f64* x ui) (f64* y ur))))
+          pd0 a b sc (fx+ i 1) d d2 d3))))
+
+  ;; Copies src[0..n) into dst[0..n) via 8-wide %zmm copy.
+  (def- zmm-copy ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (zmm-copy (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Fills dst[0..d) with c0 and dst[d..2d) with c1 via 8-wide %zmm fill.
+  (def- zmm-fill2 ((dst !f64-vec) (c0 f64) (c1 f64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) dst (zmm-fill2 (f64-vec-set (f64-vec-set dst i c0) (fx+ i d) c1) c0 c1 (fx+ i 1) d)))
+
+  ;; Initializes pd[0..4d) with (c0, c1, 0.0, 0.0) in two clean 2-store %zmm passes.
+  (def- zmm-init-pd ((pd !f64-vec) (c0 f64) (c1 f64) (d i64)) -> !f64-vec
+    (let* (((p1 !f64-vec) (zmm-fill2 pd c0 c1 0 d)) (d2 (fx+ d d)))
+      (zmm-zero-tail p1 d2 (fx+ d2 d2))))
+
+  ;; Zeroes dst[i..end) via 8-wide %zmm store.
+  (def- zmm-zero-tail ((dst !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) dst (zmm-zero-tail (f64-vec-set dst i 0.0) (fx+ i 1) end)))
+
+  ;; Fused 1-pass 8-wide %zmm straight-line repulsion accumulate into sr[0..2d) (zero branches, zero inv buffer!).
+  ;; At i==j: u=0, v=0, m=1e-300 -> u/m=0.0, v/m=0.0 exactly.
+  (def- zmm-repel-j ((sr !f64-vec) (z2 &f64-vec) (xj f64) (yj f64) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) sr
+      (let* ((id (fx+ i d))
+             (u (f64- (f64-vec-ref z2 i) xj))
+             (v (f64- (f64-vec-ref z2 id) yj))
+             (inv (f64/ 1.0 (f64+ (f64+ (f64* u u) (f64* v v)) 1.0e-300)))
+             (s0 (f64+ (f64-vec-ref sr i) (f64* u inv)))
+             (s1 (f64- (f64-vec-ref sr id) (f64* v inv))))
+        (zmm-repel-j (f64-vec-set (f64-vec-set sr i s0) id s1) z2 xj yj (fx+ i 1) d))))
+
+  ;; Sweeps j=0..d-1 accumulating exact all-pairs Aberth repulsion into sr[0..2d) via 1-pass 8-wide %zmm (0 allocs).
+  (def- zmm-repel-all ((sr !f64-vec) (z2 &f64-vec) (j i64) (d i64)) -> !f64-vec
+    (if (fx>= j d) sr
+      (zmm-repel-all (zmm-repel-j sr z2 (f64-vec-ref z2 j) (f64-vec-ref z2 (fx+ j d)) 0 d) z2 (fx+ j 1) d)))
+
+  ;; 8-wide %zmm denominator c = dp - p * sr into cbuf[0..2d) (hoisted d2/d3 -> %zmm!).
+  (def- zmm-aberth-den ((cbuf !f64-vec) (pd &f64-vec) (sr &f64-vec) (i i64) (d i64) (d2 i64) (d3 i64)) -> !f64-vec
+    (if (fx>= i d) cbuf
+      (let ((pr (f64-vec-ref pd i)) (pi (f64-vec-ref pd (fx+ i d)))
+            (s0 (f64-vec-ref sr i)) (s1 (f64-vec-ref sr (fx+ i d))))
+        (zmm-aberth-den
+          (f64-vec-set (f64-vec-set cbuf i (f64- (f64-vec-ref pd (fx+ i d2)) (f64- (f64* pr s0) (f64* pi s1))))
+                       (fx+ i d) (f64- (f64-vec-ref pd (fx+ i d3)) (f64+ (f64* pr s1) (f64* pi s0))))
+          pd sr (fx+ i 1) d d2 d3))))
+
+  ;; 8-wide %zmm Aberth root update zout = z2 - p / c (straight-line, +1e-300 zero-guard, 2 stores).
+  (def- zmm-aberth-step ((zout !f64-vec) (z2 &f64-vec) (pd &f64-vec) (cbuf &f64-vec) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) zout
+      (let* ((id (fx+ i d)) (pr (f64-vec-ref pd i)) (pi (f64-vec-ref pd id))
+             (cr (f64-vec-ref cbuf i)) (ci (f64-vec-ref cbuf id))
+             (inv (f64/ 1.0 (f64+ (f64+ (f64* cr cr) (f64* ci ci)) 1.0e-300)))
+             (u (f64* (f64+ (f64* pr cr) (f64* pi ci)) inv))
+             (v (f64* (f64- (f64* pi cr) (f64* pr ci)) inv)))
+        (zmm-aberth-step
+          (f64-vec-set (f64-vec-set zout i (f64- (f64-vec-ref z2 i) u)) id (f64- (f64-vec-ref z2 id) v))
+          z2 pd cbuf (fx+ i 1) d))))
+
+  ;; Evaluates max(|z1 - z0| / max(1, |z1|)) and max(|z1|^2) over all d SoA roots in one pass.
+  (def- zmm-step-stats ((z1 &f64-vec) (z0 &f64-vec) (i i64) (d i64) (mr f64) (r2m f64)) -> (values f64 f64)
+    (if (fx>= i d) (values mr r2m)
+      (let* ((x1 (f64-vec-ref z1 i)) (y1 (f64-vec-ref z1 (fx+ i d)))
+             (dx (fabs-m (f64- x1 (f64-vec-ref z0 i)))) (dy (fabs-m (f64- y1 (f64-vec-ref z0 (fx+ i d)))))
+             (step (fmax-u dx dy)) (sc (fmax-u 1.0 (fmax-u (fabs-m x1) (fabs-m y1))))
+             (r2 (f64+ (f64* x1 x1) (f64* y1 y1))))
+        (if (not (and (fin-m x1) (fin-m y1) (fin-m r2))) (values 1.0e+300 1.0e+300)
+          (zmm-step-stats z1 z0 (fx+ i 1) d (fmax-u mr (f64/ step sc)) (fmax-u r2m r2))))))
+
+  ;; Strictly self-tail-recursive 8-wide %zmm Jacobi-Aberth state machine (O(1) stack on Wasm32 --wasm-no-tail-call!).
+  ;; mode: 0=start sweep, 1=dense Horner, 2=sparse Horner, 3=binary-exp cpow, 4=repel+Aberth finish.
+  (def- zmm-jacobi-sm ((p Poly) (mode i64) (z0 !f64-vec) (z1 !f64-vec) (sr !f64-vec) (pd0 !f64-vec)
+                       (pd1 !f64-vec) (ap !f64-vec) (k i64) (lim i64) (m i64) (d i64) (r2-lim f64) (left i64)) -> !f64-vec
+    (let ((d2 (fx+ d d)) (d3 (fx+ (fx+ d d) d)))
+      (cond
+        ((fx= mode 0)
+         (let ((nnz (poly-nnz p)))
+           (if (fx> nnz 0)
+             (let* ((sc (poly-srev p))
+                    ((p0 !f64-vec) (zmm-init-pd pd0 (f64-vec-ref sc 0) (f64-vec-ref sc 1) d)))
+               (zmm-jacobi-sm p 2 z0 z1 sr p0 pd1 ap 1 nnz 0 d r2-lim left))
+             (let* ((rev (poly-rev p)) (end (fxshl (fx+ d 1) 2))
+                    ((p0 !f64-vec) (zmm-init-pd pd0 (f64-vec-ref rev 0) (f64-vec-ref rev 1) d)))
+               (zmm-jacobi-sm p 1 z0 z1 sr p0 pd1 ap 4 end 0 d r2-lim left)))))
+        ((fx= mode 1)
+         (if (fx>= k lim)
+           (zmm-jacobi-sm p 4 z0 z1 sr pd0 pd1 ap 0 0 0 d r2-lim left)
+           (let* ((rev (poly-rev p))
+                  ((t1 !f64-vec) (zmm-horner-d pd1 pd0 pd0 z0 1.0 0 d d2 d3))
+                  ((t2 !f64-vec) (zmm-horner-p t1 pd0 z0 (f64-vec-ref rev k) (f64-vec-ref rev (fx+ k 1)) 0 d)))
+             (zmm-jacobi-sm p 1 z0 z1 sr t2 pd0 ap (fx+ k 4) lim 0 d r2-lim left))))
+        ((fx= mode 2)
+         (if (fx>= k lim)
+           (zmm-jacobi-sm p 4 z0 z1 sr pd0 pd1 ap 0 0 0 d r2-lim left)
+           (let* ((sc (poly-srev p)) (sg (poly-srev-g p))
+                  (g (i64-vec-ref sg k)) (off (fxshl k 2))
+                  (cr (f64-vec-ref sc off)) (ci (f64-vec-ref sc (fx+ off 1))))
+             (if (fx= g 1)
+               (let* (((t1 !f64-vec) (zmm-horner-d pd1 pd0 pd0 z0 1.0 0 d d2 d3))
+                      ((t2 !f64-vec) (zmm-horner-p t1 pd0 z0 cr ci 0 d)))
+                 (zmm-jacobi-sm p 2 z0 z1 sr t2 pd0 ap (fx+ k 1) lim 0 d r2-lim left))
+               (let (((b0 !f64-vec) (zmm-copy z1 z0 0 d2))
+                     ((a0 !f64-vec) (zmm-fill2 sr 1.0 0.0 0 d)))
+                 (zmm-jacobi-sm p 3 z0 b0 a0 pd0 pd1 ap k lim (fx- g 1) d r2-lim left))))))
+        ((fx= mode 3)
+         (if (fx<= m 0)
+           (let* ((sc (poly-srev p)) (sg (poly-srev-g p))
+                  (g (i64-vec-ref sg k)) (off (fxshl k 2))
+                  (cr (f64-vec-ref sc off)) (ci (f64-vec-ref sc (fx+ off 1)))
+                  ((gp1 !f64-vec) (zmm-cmul2 z1 sr z0 0 d))
+                  ((app !f64-vec) (zmm-cmul2 ap sr pd0 0 d))
+                  ((t1 !f64-vec) (zmm-horner-d pd1 pd0 app gp1 (f64 g) 0 d d2 d3))
+                  ((t2 !f64-vec) (zmm-horner-p t1 pd0 gp1 cr ci 0 d)))
+             (zmm-jacobi-sm p 2 z0 gp1 sr t2 pd0 app (fx+ k 1) lim 0 d r2-lim left))
+           (let ((m1 (fxshr m 1)))
+             (if (fx= (fxand m 1) 1)
+               (let (((na !f64-vec) (zmm-cmul2 ap sr z1 0 d)))
+                 (if (fx= m1 0)
+                   (zmm-jacobi-sm p 3 z0 z1 na pd0 pd1 sr k lim 0 d r2-lim left)
+                   (let (((nb !f64-vec) (zmm-csqr2 sr z1 0 d)))
+                     (zmm-jacobi-sm p 3 z0 nb na pd0 pd1 z1 k lim m1 d r2-lim left))))
+               (let (((nb !f64-vec) (zmm-csqr2 ap z1 0 d)))
+                 (zmm-jacobi-sm p 3 z0 nb sr pd0 pd1 z1 k lim m1 d r2-lim left))))))
+        (t
+         (let* (((sr1 !f64-vec) (zmm-repel-all (zmm-fill2 sr 0.0 0.0 0 d) z0 0 d))
+                ((cb1 !f64-vec) (zmm-aberth-den ap pd0 sr1 0 d d2 d3))
+                ((zn !f64-vec) (zmm-aberth-step z1 z0 pd0 cb1 0 d)))
+           (bind (mr r2m) (zmm-step-stats zn z0 0 d 0.0 0.0)
+             (cond
+               ((fle-m mr 3.552713678800501e-15) (f64-vec-set (soa-to-aos zn z0 0 d) (fx+ d2 7) 1.0))
+               ((or (fx<= left 1) (f64> r2m r2-lim)) (f64-vec-set (soa-to-aos z0 zn 0 d) (fx+ d2 7) 0.0))
+               (t (zmm-jacobi-sm p 0 zn z0 sr1 pd0 pd1 cb1 0 0 0 d r2-lim (fx- left 1))))))))))
+
+  ;; Packs interleaved AoS z[0..2d) into SoA z2[0..2d) = [re_0..re_{d-1}, im_0..im_{d-1}].
+  (def- aos-to-soa ((z &f64-vec) (z2 !f64-vec) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) z2
+      (let ((j (fxshl i 1)))
+        (aos-to-soa z (f64-vec-set (f64-vec-set z2 i (f64-vec-ref z j)) (fx+ i d) (f64-vec-ref z (fx+ j 1))) (fx+ i 1) d))))
+
+  ;; Unpacks SoA z2[0..2d) back into interleaved AoS z[0..2d).
+  (def- soa-to-aos ((z2 &f64-vec) (z !f64-vec) (i i64) (d i64)) -> !f64-vec
+    (if (fx>= i d) z
+      (let ((j (fxshl i 1)))
+        (soa-to-aos z2 (f64-vec-set (f64-vec-set z j (f64-vec-ref z2 i)) (fx+ j 1) (f64-vec-ref z2 (fx+ i d))) (fx+ i 1) d))))
+
+  ;; Borrows z[0..nz) read-only and verifies every root against backward-error tol using one 8-lane scratch buffer.
+  (def- verify-res-ro ((p Poly) (z &f64-vec) (scr !f64-vec) (i i64) (nz i64) (tol f64)) -> bool
+    (if (fx= i nz) t
+      (let* ((x (f64-vec-ref z i)) (y (f64-vec-ref z (fx+ i 1)))
+             ((s1 !f64-vec) (robust-horner-into p scr 0 x y (out-unit-m x y)))
+             (bd (f64-vec-ref s1 4)))
+        (if (res-ok? (f64-vec-ref s1 0) (f64-vec-ref s1 1) bd tol)
+          (verify-res-ro p z s1 (fx+ i 2) nz tol) nil))))
+
+  ;; Entry for Aberth iteration: runs 8-wide %zmm Jacobi-Aberth for d >= 16 inside safe radius, then certifies via verify-res-ro
+  ;; or falls back seamlessly to exact Gauss-Seidel gs-sweep (reuses z as z1, zero extra gp or soa-to-aos allocation!).
   (def- iterate ((p Poly) (z !f64-vec) (nz i64) (tol f64) (left i64)) -> (res/Result f64-vec str)
-    (if (fx= left 0) (verify-res p z 0 nz tol) (gs-sweep p z 0 nz tol t left)))
+    (let ((d (fxshr nz 1)))
+      (cond
+        ((fx= left 0) (verify-res p z 0 nz tol))
+        ((fx>= d 16)
+         (let* ((r-lim (f64+ 1.0 (f64/ 16.0 (f64 d)))) (r2-lim (f64* r-lim r-lim))
+                (d2 (fx+ d d)) (d4 (fx+ d2 d2))
+                ((z0 !f64-vec) (aos-to-soa z (f64-vec-make (fx+ nz 8) 0.0) 0 d)))
+           (bind (r0 r20) (zmm-step-stats z0 z0 0 d 0.0 0.0)
+             (if (f64> r20 r2-lim)
+               (gs-sweep p z 0 nz tol t left)
+               (let* ((jlim (if (fx< left 32) left 32))
+                      ((za !f64-vec)
+                       (zmm-jacobi-sm p 0 z0 z (f64-vec-make (fx+ nz 8) 0.0)
+                         (f64-vec-make d4 0.0) (f64-vec-make d4 0.0)
+                         (f64-vec-make (fx+ nz 8) 0.0) 0 0 0 d r2-lim jlim)))
+                 (if (and (f64> (f64-vec-ref za (fx+ nz 7)) 0.5)
+                          (verify-res-ro p za (f64-vec-make 8 0.0) 0 nz tol))
+                   (res/Ok za)
+                   (gs-sweep p za 0 nz tol t left)))))))
+        (t (gs-sweep p z 0 nz tol t left)))))
 
   ;; Lexicographic <= comparator on flat root indices ia, ib (each represents lane 2*ia, 2*ia+1).
   (defmacro root-le-m (z ia ib)

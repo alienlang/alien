@@ -1,6 +1,6 @@
 ;;; The Bzip2 MSB-first wire primitives and 3-tier adaptive CRC32 (16-nibble / 256-byte / 2048 slicing-by-8).
 (module bzip2_bits
-  (export read-bits crc-table crc32 crc32-u8vec combine block-magic eos-magic)
+  (export read-bits crc-table crc32 crc32-u8vec make-rev-lut crc32-hw-u8vec combine block-magic eos-magic)
 
   ;; Bzip2 stream magic markers are 48-bit BCD approximations of pi and sqrt(pi).
   (def block-magic () -> i64 54156738319193)
@@ -134,6 +134,39 @@
             ((fx>= tn 2048) (crc-loop8-u8 u start end tab 4294967295))
             ((fx>= tn 256) (crc-loop-u8 u start end tab 4294967295))
             (t (crc-loop4-u8 u start end tab 4294967295)))))
+
+  ;; Reverses the 8 bits of a byte value for MSB-first <-> reflected IEEE CRC32 conversion.
+  (def- bitrev8 ((b i64) (i i64) (acc i64)) -> i64
+    (if (fx= i 8) acc (bitrev8 (fxshr b 1) (fx+ i 1) (fxor (fxshl acc 1) (fxand b 1)))))
+
+  ;; Populates the 256-byte bit-reversal lookup table for hardware-accelerated Bzip2 CRC32.
+  (def- fill-rev-lut ((i i64) (v !u8-vec)) -> u8-vec
+    (if (fx= i 256) v (fill-rev-lut (fx+ i 1) (u8-vec-set v i (bitrev8 i 0 0)))))
+
+  ;; Returns a 256-byte bit-reversal table shared across blocks in a stream.
+  (def make-rev-lut () -> u8-vec
+    (fill-rev-lut 0 (u8-vec-make 256 0)))
+
+  ;; Reverses the 32 bits of a hardware IEEE CRC32 result into Bzip2's MSB-first bit order.
+  (def- bitrev32 ((x i64) (i i64) (acc i64)) -> i64
+    (if (fx= i 32) acc (bitrev32 (fxshr x 1) (fx+ i 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+  ;; Streams 16 KiB L1-resident bit-reversed chunks through hardware PCLMULQDQ/PMULL crc32-ieee-u8-vec.
+  (def- crc32-hw-loop ((u &u8-vec) (p i64) (end i64) (lut &u8-vec) (tmp !u8-vec) (seed i64)) -> i64
+    (if (fx>= p end)
+      (bitrev32 seed 0 0)
+      (let* ((rem (fx- end p)) (take (if (fx< rem 16384) rem 16384))
+             ((t1 !u8-vec) (u8-vec-lut256 tmp 0 u p lut take))
+             (s1 (crc32-ieee-u8-vec seed t1 0 take)))
+        (crc32-hw-loop u (fx+ p take) end lut t1 s1))))
+
+  ;; Hardware-accelerated Bzip2 MSB-first CRC32 directly over u[start..end) using a 16 KiB L1 scratch buffer.
+  (def crc32-hw-u8vec ((u &u8-vec) (start i64) (end i64) (lut &u8-vec)) -> i64
+    (let ((ulen (u8-vec-len u)))
+      (cond ((or (fx< start 0) (fx< end start) (fx> end ulen) (fx< (u8-vec-len lut) 256)) 0)
+            ((fx= start end) 0)
+            (t (let ((chunk (let ((n (fx- end start))) (if (fx< n 16384) n 16384))))
+                 (crc32-hw-loop u start end lut (u8-vec-make chunk 0) 0))))))
 
   ;; A stream combines its block CRCs by rotating the prior checksum left, then XORing.
   (def combine ((prior i64) (block i64)) -> i64
