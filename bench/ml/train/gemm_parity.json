@@ -3,9 +3,9 @@
   "cuda_version": "13.2",
   "gpu": "NVIDIA PG509-210",
   "pytorch_cublaslt": [
-    "<cuda13-lib>/libcublasLt.so.13"
+    "libcublasLt.so.13"
   ],
-  "alien_cublaslt": "<cuda13-lib>/libcublasLt.so.13",
+  "alien_cublaslt": "libcublasLt.so.13",
   "same_cublaslt_file": true,
   "shapes": {
     "W1_MLP_dW": {

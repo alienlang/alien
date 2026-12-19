@@ -193,8 +193,106 @@ static int run_boundary_h64_dh128_qkn_m1(void) {
     return 0;
 }
 
-int main(void) {
+static int run_fp8_suite(int force_eager) {
+    /* Probe whether this GPU supports Hopper FP8 (sm_90+):
+     * On sm_80, at_engine_create(use_fp8=1) MUST fail closed with AT_ERR_UNSUPPORTED.
+     * On sm_90+, verify Pretrain (none & full+K2+det replay), LoRA SFT, and GRPO. */
+    AtConfig cfg;
+    AtArenaPlan plan;
+    AtEngine *eng = NULL;
+    fill_tiny_cfg(&cfg, AT_MODE_PRETRAIN, 2, 64, 1, 0, AT_CKPT_NONE, force_eager ? 0 : 1, 0, 64, 0, 1, 512);
+    cfg.use_fp8 = 1;
+    int32_t rc = at_compute_plan(&cfg, &plan);
+    if (rc != AT_OK) { fprintf(stderr, "[FAIL] fp8 plan rc=%d\n", rc); return 1; }
+    rc = at_engine_create(&cfg, &plan, &eng);
+    if (rc == AT_ERR_UNSUPPORTED) {
+        printf("[PASS] %-28s fail-closed AT_ERR_UNSUPPORTED on sm<90\n", "fp8_non_hopper_guard");
+        return 0;
+    }
+    if (rc != AT_OK) { fprintf(stderr, "[FAIL] fp8 create rc=%d\n", rc); return 1; }
+    at_engine_destroy(eng);
+
+    struct {
+        const char *name;
+        int mode, B, T, K, r, ckpt, graph, det, dh, qkn, tie;
+    } cases[7] = {
+        {"fp8_pretrain_d64_none_g1",    AT_MODE_PRETRAIN, 2, 64, 1,  0, AT_CKPT_NONE,       1, 0,  64, 0, 1},
+        {"fp8_pretrain_d64_none_k2",    AT_MODE_PRETRAIN, 2, 64, 2,  0, AT_CKPT_NONE,       1, 1,  64, 1, 0},
+        {"fp8_pretrain_d128_full_k2_d", AT_MODE_PRETRAIN, 2, 64, 2,  0, AT_CKPT_FULL_LAYER, 1, 1, 128, 1, 0},
+        {"fp8_lora_d128_r16_full_g1",   AT_MODE_LORA_SFT, 2, 64, 1, 16, AT_CKPT_FULL_LAYER, 1, 0, 128, 0, 0},
+        {"fp8_lora_d64_r8_none_g1",     AT_MODE_LORA_SFT, 2, 64, 1,  8, AT_CKPT_NONE,       1, 0,  64, 0, 1},
+        {"fp8_grpo_d128_r16_full_g1",   AT_MODE_GRPO,     4, 64, 1, 16, AT_CKPT_FULL_LAYER, 1, 0, 128, 0, 0},
+        {"fp8_grpo_d64_r8_none_g1",     AT_MODE_GRPO,     4, 64, 1,  8, AT_CKPT_NONE,       1, 0,  64, 0, 0},
+    };
+    for (int ci = 0; ci < 7; ++ci) {
+        fill_tiny_cfg(&cfg, cases[ci].mode, cases[ci].B, cases[ci].T, cases[ci].K, cases[ci].r,
+                      cases[ci].ckpt, force_eager ? 0 : cases[ci].graph, cases[ci].det, cases[ci].dh, cases[ci].qkn, cases[ci].tie, 512);
+        cfg.use_fp8 = 1;
+        rc = at_compute_plan(&cfg, &plan);
+        if (rc != AT_OK) { fprintf(stderr, "[FAIL] %s plan rc=%d\n", cases[ci].name, rc); return 1; }
+        rc = at_engine_create(&cfg, &plan, &eng);
+        if (rc != AT_OK) { fprintf(stderr, "[FAIL] %s create rc=%d\n", cases[ci].name, rc); return 1; }
+        rc = at_engine_init_weights(eng, 42ULL);
+        if (rc != AT_OK) { fprintf(stderr, "[FAIL] %s init rc=%d\n", cases[ci].name, rc); at_engine_destroy(eng); return 1; }
+        size_t N = (size_t)cases[ci].K * (size_t)cases[ci].B * (size_t)cases[ci].T;
+        int32_t *ids = (int32_t *)malloc(N * sizeof(int32_t));
+        int32_t *tgts = (int32_t *)malloc(N * sizeof(int32_t));
+        float *lpo = (float *)malloc(N * sizeof(float));
+        float *adv = (float *)malloc(N * sizeof(float));
+        for (size_t i = 0; i < N; ++i) {
+            ids[i] = (int32_t)((i * 13u + 3u) % 512u);
+            tgts[i] = ((i % 7u) == 0u) ? -100 : (int32_t)((i * 17u + 5u) % 512u);
+            lpo[i] = -6.0f;
+            adv[i] = ((i & 1u) == 0u) ? 0.5f : -0.5f;
+        }
+        AtStepMetrics m;
+        memset(&m, 0, sizeof(m));
+        for (int s = 0; s < 3; ++s) {
+            if (cases[ci].mode == AT_MODE_PRETRAIN)
+                rc = at_engine_step_pretrain(eng, ids, tgts, N, 1e-3f, (s == 2) ? 1 : 0, &m);
+            else if (cases[ci].mode == AT_MODE_LORA_SFT)
+                rc = at_engine_step_lora_sft(eng, ids, tgts, N, 1e-3f, (s == 2) ? 1 : 0, &m);
+            else
+                rc = at_engine_step_grpo(eng, ids, tgts, lpo, adv, N, 1e-3f, (s == 2) ? 1 : 0, &m);
+            if (rc != AT_OK) {
+                fprintf(stderr, "[FAIL] %s step %d rc=%d\n", cases[ci].name, s, rc);
+                free(ids); free(tgts); free(lpo); free(adv); at_engine_destroy(eng); return 1;
+            }
+        }
+        if (!isfinite(m.loss) || !isfinite(m.grad_norm) || m.optim_step != 3ULL || m.step_skipped != 0u) {
+            fprintf(stderr, "[FAIL] %s bad metrics loss=%f gnorm=%f step=%llu skip=%u\n",
+                    cases[ci].name, m.loss, m.grad_norm, (unsigned long long)m.optim_step, m.step_skipped);
+            free(ids); free(tgts); free(lpo); free(adv); at_engine_destroy(eng); return 1;
+        }
+        if (cases[ci].det) {
+            double loss_a = m.loss, gnorm_a = m.grad_norm;
+            rc = at_engine_init_weights(eng, 42ULL);
+            if (rc != AT_OK) { free(ids); free(tgts); free(lpo); free(adv); at_engine_destroy(eng); return 1; }
+            for (int s = 0; s < 3; ++s) {
+                rc = at_engine_step_pretrain(eng, ids, tgts, N, 1e-3f, (s == 2) ? 1 : 0, &m);
+                if (rc != AT_OK) { free(ids); free(tgts); free(lpo); free(adv); at_engine_destroy(eng); return 1; }
+            }
+            if (m.loss != loss_a || m.grad_norm != gnorm_a) {
+                fprintf(stderr, "[FAIL] %s det replay mismatch: %.9f vs %.9f\n", cases[ci].name, m.loss, loss_a);
+                free(ids); free(tgts); free(lpo); free(adv); at_engine_destroy(eng); return 1;
+            }
+        }
+        printf("[PASS] %-28s loss=%.5f gnorm=%.4f step=%llu slab=%.2f MiB\n",
+               cases[ci].name, m.loss, m.grad_norm, (unsigned long long)m.optim_step,
+               (double)plan.total_slab_bytes / (1024.0 * 1024.0));
+        free(ids); free(tgts); free(lpo); free(adv);
+        at_engine_destroy(eng);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
     int fails = 0;
+    if (argc > 1 && strcmp(argv[1], "--fp8-eager") == 0) {
+        fails += run_fp8_suite(1);
+        if (fails == 0) printf("[SMOKE] FP8 EAGER SUITE PASSED\n");
+        return fails ? 1 : 0;
+    }
     fails += run_case("pretrain_d64_none_graph_K1",   AT_MODE_PRETRAIN, 2, 65, 1, 0, AT_CKPT_NONE,       1, 0, 64,  0, 1, 1003);
     fails += run_case("pretrain_d128_full_det_qkn_K2", AT_MODE_PRETRAIN, 2, 63, 2, 0, AT_CKPT_FULL_LAYER, 1, 1, 128, 1, 0, 512);
     fails += run_case("lora_d64_r8_none_graph_K1",    AT_MODE_LORA_SFT, 2, 64, 1, 8, AT_CKPT_NONE,       1, 0, 64,  0, 1, 512);
@@ -203,6 +301,7 @@ int main(void) {
     fails += run_case("grpo_d128_r16_none_det_K1",    AT_MODE_GRPO,     4, 65, 1, 16, AT_CKPT_NONE,      0, 1, 128, 1, 0, 512);
     fails += run_boundary_h64_dh128_qkn_m1();
     fails += run_ffi_smoke();
-    if (fails == 0) printf("[SMOKE] ALL 8 SUITES PASSED\n");
+    fails += run_fp8_suite(0);
+    if (fails == 0) printf("[SMOKE] ALL 9 SUITES PASSED\n");
     return fails ? 1 : 0;
 }

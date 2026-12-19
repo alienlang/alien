@@ -87,14 +87,22 @@ def format_arch_section(expected_sm: str, data: dict) -> list[str]:
     hw = data.get("hardware", {})
     proto = data.get("protocol", {})
     gpu, sm = _infer_and_validate_arch(hw, expected_sm)
-    peak = hw.get("peak_bf16_tflops")
-    peak_str = f"{float(peak):.1f} TFLOPS BF16 peak" if peak is not None else "unknown BF16 peak"
+    is_fp8 = bool(proto.get("fp8", False))
+    if is_fp8:
+        peak = hw.get("peak_fp8_tflops")
+        peak_str = f"{float(peak):.1f} TFLOPS FP8 dense peak" if peak is not None else "unknown FP8 peak"
+        mfu_label = "FP8 MFU"
+    else:
+        peak = hw.get("peak_bf16_tflops")
+        peak_str = f"{float(peak):.1f} TFLOPS BF16 peak" if peak is not None else "unknown BF16 peak"
+        mfu_label = "MFU"
     vram_gib = hw.get("total_vram_gib")
     cap_str = f", {float(vram_gib):.1f} GiB" if vram_gib is not None else ""
     compile_mode = _validate_compile_mode(proto.get("pt_compile_mode", "default"))
+    prec_tag = "Hopper FP8 (E4M3/E5M2 dynamic tensorwise vs torchao Float8)" if is_fp8 else "BF16"
     lines = [
         f"### {gpu} ({sm}{cap_str}, {peak_str})",
-        f"- Protocol: {int(proto.get('blocks', 0))} balanced ABBA/BAAB blocks, "
+        f"- Protocol: {prec_tag}, {int(proto.get('blocks', 0))} balanced ABBA/BAAB blocks, "
         f"{int(proto.get('warmup_steps', 0))} warmup, {int(proto.get('timed_steps', 0))} timed steps, "
         f"PyTorch compile mode `{compile_mode}`.",
     ]
@@ -136,13 +144,22 @@ def format_arch_section(expected_sm: str, data: dict) -> list[str]:
         ci_str = f" (CI95 `[{float(ci[0]):.3f}, {float(ci[1]):.3f}]`)" if (isinstance(ci, list) and len(ci) == 2) else ""
         cold_str = f"`{p_cold / a_cold:.1f}x` faster cold start" if a_cold > 0.0 else "cold start N/A"
         host_str = f"`{p_host / a_host:,.1f}x` host submit ratio" if a_host > 0.0 else "host submit N/A"
-        caveat = " (Alien FP32 GRPO head logits vs PyTorch BF16 widened to FP32)" if wname == "W4_8B_grpo" else ""
+        caveats = []
+        if wname == "W4_8B_grpo":
+            caveats.append("Alien FP32 GRPO head logits vs PyTorch BF16 widened to FP32")
+        if is_fp8 and wname == "W3_8B_lora":
+            caveats.append("Alien retains W_base BF16 + FP8 tail (+13.22 GiB total FP8 slab: 13.00 GiB W_fp8/W_fp8_t + scales/work)")
+        elif is_fp8 and wname == "W4_8B_grpo":
+            caveats.append("Alien retains W_base BF16 + FP8 tail (+13.44 GiB total FP8 slab: 13.00 GiB W_fp8/W_fp8_t + scales/work)")
+        caveat = f" ({'; '.join(caveats)})" if caveats else ""
 
         pt_label = "PyTorch eager" if compile_mode == "eager" else f"PyTorch compiled ({compile_mode})"
+        if is_fp8:
+            pt_label += " + torchao Float8"
         lines.append(
-            f"- `{wname}`: Alien `{a_tps:,.1f} tok/s` (`{a_ms:.2f} ms`, MFU `{a_mfu:.2f}%`, "
+            f"- `{wname}`: Alien `{a_tps:,.1f} tok/s` (`{a_ms:.2f} ms`, {mfu_label} `{a_mfu:.2f}%`, "
             f"cold `{a_cold:.2f} s`, host `{a_host:.1f} us`, driver delta `{a_vram:.3f} GiB`) vs "
-            f"{pt_label} `{p_tps:,.1f} tok/s` (`{p_ms:.2f} ms`, MFU `{p_mfu:.2f}%`, "
+            f"{pt_label} `{p_tps:,.1f} tok/s` (`{p_ms:.2f} ms`, {mfu_label} `{p_mfu:.2f}%`, "
             f"clean cold `{p_cold:.2f} s`, {p_vram_str}): "
             f"speedup `{sp:.3f}x`{ci_str}, {cold_str}, {delta_str}, {host_str}{caveat}."
         )
