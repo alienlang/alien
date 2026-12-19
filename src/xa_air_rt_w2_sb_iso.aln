@@ -577,7 +577,7 @@
   + tc 304)0 init_fn)($x9(cur_hp(hp-get)cur_hl(call\"rt_w1s_nursery_unsoft\"))($x45(+ tc 328)0 max_steps)(
   $x45(+ tc 336)0 mem_bytes)($x45(+ tc 368)0 cur_hl)($x45(+ tc 408)0 cur_hp)($x45(+ tc 416)0 cur_hp)($x45(+
   tc 424)0 0)($x45(+ tc 496)0 caps_mask)(if(u< mem_bytes(- cur_hl cur_hp))(hl-set(+ cur_hp mem_bytes))))(
-  $x45 stats_ptr 8 1)($x12 want_stats($x45 stats_ptr 0(call\"rt_w2s_now_ns\")))(tc-store sandbox 2)(let((
+  $x45 stats_ptr 8 1)($x12 want_stats($x45 stats_ptr 0(call\"rt_w2s_now_ns\")))($x45(+ tc 73936)0 0)(tc-store sandbox 2)(let((
   _init_ign val(call-rt\"rt_jit_invoke_tramp\"init_fn 0 0 0 0 0 0)))(let((fn_clo val(call\"rt_find_export\"
   jit_exp(+(-(val->i64 fn_name)2)16))))($x13(val->i64 fn_clo)(progn(call-void\"rt_fatal_str\"(data
   \"rt_d_w2s_msg_notfound\"))(ret(nil))))(let((raw_res val(call\"rt_apply_list\"fn_clo fn_args)))($x45(+ tc
