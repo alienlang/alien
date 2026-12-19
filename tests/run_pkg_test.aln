@@ -84,8 +84,10 @@
 ;;;   deflate  deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), a zero-caps compile check of deflate, compression ratios on real files passed with
 ;;;         --file-arg, and the 100 MiB decompression bomb timing check (tests/deflate_bomb_time.aln, < 5 ms), plus
-;;;         the round-54 frame/member join checks (tests/compression_r54_regress_test.aln, every mode and AArch64)
-;;;         and the 4 MiB tiny-member gzip gate (ALLOC_BYTES <= 3.2 GB, was 4.7 GB: no per-member table rebuild).
+;;;         the round-54 frame/member join checks (tests/compression_r54_regress_test.aln, every mode and AArch64),
+;;;         the 4 MiB tiny-member gzip gate (ALLOC_BYTES <= 3.2 GB, was 4.7 GB: no per-member table rebuild), and
+;;;         the ALIEN_MAX_HEAP=50000000 OOM regression gates (zm_t6_r6, atk1, Z_SYNC_FLUSH, 15.9M bad-magic, 1B+17M FCOMMENT,
+;;;         zm_24_32, zm_48_64, j8_r3, n226, n748_corrupt, 300k+16.25M stored tail, gz_grow_16m, and O(n) sticky-bit rescan).
 ;;;   zstd/lz4 strict pure frame and block suites (including CLI fixtures and AArch64 under QEMU), plus scale/bomb gates,
 ;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB) and the
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
@@ -1085,6 +1087,134 @@
   (run-modes-call repo-dir alien (cat "deflate " label " " path) "tests/deflate_test.aln"
     (list "--strict-types" "--caps" "none") fn (list "--file-arg" path) "ALL_TESTS_PASSED" (list 'o2 'o1gc) tally))
 
+;; Runs each ALIEN_MAX_HEAP=50000000 + --gc-stats OOM gate tuple (fn max-peak-live max-alloc-bytes max-ms) against prebuilt bin.
+(def- run-deflate-oom-list (repo-dir bin cases tally) (!io !exec)
+  (if (null cases)
+    tally
+    (let* ((c (car cases))
+           (fn (nth 0 c))
+           (max-live (nth 1 c))
+           (max-alloc (nth 2 c))
+           (max-ms (nth 3 c))
+           (desc (cat "deflate ALIEN_MAX_HEAP=50000000 " fn))
+           (t0 (sys-time-ns))
+           (res (sh/exec-in-dir repo-dir (list (cons "ALIEN_MAX_HEAP" "50000000"))
+                  (list bin "--gc-stats" "--call" fn) ""))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (peak (stat-figure out "PEAK_LIVE="))
+           (alloc (stat-figure out "ALLOC_BYTES="))
+           (ok (and (fx= rc 0) (s/contains out "OOM_GATE_OK")
+                    (fx>= peak 0) (fx<= peak max-live)
+                    (fx> alloc 0) (fx<= alloc max-alloc)
+                    (or (fx<= max-ms 0) (fx<= ms max-ms)))))
+      (if ok
+        (print (cat "[PASS] " desc " (PEAK_LIVE=" (str peak) " ALLOC_BYTES=" (str alloc) " ms=" (str ms) ")"))
+        (progn
+          (print (cat "[FAIL] " desc ": rc=" (str rc) " PEAK_LIVE=" (str peak) "/" (str max-live)
+                      " ALLOC_BYTES=" (str alloc) "/" (str max-alloc) " ms=" (str ms) "/" (str max-ms)))
+          (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
+      (run-deflate-oom-list repo-dir bin (cdr cases)
+        (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Builds tests/deflate_test.aln once at -O2 and runs all 17 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
+(def- run-deflate-oom (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "deflate_oom_bin"))
+         (t1 (run-marker-check repo-dir "deflate build ALIEN_MAX_HEAP=50000000 OOM gate binary -O2"
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/deflate_test.aln"
+                     "--bin" bin)
+               nil nil tally)))
+    (if (sh/file-p bin)
+      (run-deflate-oom-list repo-dir bin
+        (list (list "oom-zm-t6-r6" 12000000 40000000 0)
+              (list "oom-atk1" 24000000 48000000 0)
+              (list "oom-sync-flush" 26000000 85000000 0)
+              (list "oom-15m-badmagic" 24000000 85000000 0)
+              (list "oom-1b-fc17" 24000000 45000000 0)
+              (list "oom-zm-24-32" 12000000 26000000 0)
+              (list "oom-zm-48-64" 36000000 78000000 0)
+              (list "oom-j8-r3" 12000000 26000000 0)
+              (list "oom-n226" 12000000 46000000 0)
+              (list "oom-n748-corrupt" 12000000 28000000 0)
+              (list "oom-300k-16m-stored" 24000000 108000000 0)
+              (list "oom-gz-grow-16m" 26000000 98000000 0)
+              (list "oom-sticky-rescan" 4000000 16000000 0)
+              (list "oom-gz-grow-quad" 46000000 120000000 0)
+              (list "oom-stored-tail-bad-m1-crc" 26000000 29000000 0)
+              (list "oom-stored-tail-bad-m1-crc-fl" 26000000 34000000 0)
+              (list "oom-neon-l1-trunc" 4000000 24000000 0))
+        t1)
+      t1)))
+
+;; Runs each (id label marker) case against a compiled wasm32-wasip1 1024p module in fresh Node WASI instances.
+(def- run-deflate-wasm32-cases (repo-dir node runner wasm mode-label cases tally) (!io !exec)
+  (if (null cases)
+    tally
+    (let* ((c (car cases))
+           (id (nth 0 c))
+           (lbl (nth 1 c))
+           (mk (nth 2 c))
+           (t1 (run-marker-check repo-dir (cat "deflate wasm32 1024p " lbl " " mode-label " -O2 (node wasi)")
+                 (list node runner wasm id) nil mk tally)))
+      (run-deflate-wasm32-cases repo-dir node runner wasm mode-label (cdr cases) t1))))
+
+;; Builds and runs all 4 Wasm32 1024p CI gates (j8_r3@16M, r2_j8@def16M, j8_r4@12M nc+cmp; zm_18_96@16M cmp) under Node WASI.
+(def- run-deflate-wasm32-1024p (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (let ((node (sh/sys-which "node")))
+    (if (null node)
+      (progn
+        (print "[SKIP] deflate wasm32 1024p 4-shape gate: node not found")
+        tally)
+      (let* ((src (read-file (sh/path-join repo-dir "tests/deflate_test.aln")))
+             (wrap (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
+                        "\n(def wasm-1024p-case ((id i64)) -> i64 !io\n"
+                        "  (let ((r (cond ((fx= id 0) (oom-wasm-j8-r3)) ((fx= id 1) (oom-wasm-r2-j8))\n"
+                        "                 ((fx= id 2) (oom-wasm-j8-r4)) (t (oom-wasm-zm-18-96)))))\n"
+                        "    (progn (print r) (if (fx= (byte r 0) 79) 0 1))))\n"
+                        "(export-c \"wasm_1024p_case\" wasm-1024p-case ((id i64)) -> i64)\n"
+                        "(def main () -> i64 !io 0)\n"))
+             (wsrc (sh/path-join tmp-dir "deflate_1024p_wasi.aln"))
+             (runner (sh/path-join tmp-dir "run_deflate_wasi.cjs"))
+             (w-nc (sh/path-join tmp-dir "deflate_1024p_nc.wasm"))
+             (w-cmp (sh/path-join tmp-dir "deflate_1024p_cmp.wasm"))
+             (_w1 (write-file wsrc wrap))
+             (_w2 (write-file runner
+                    (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2],id=BigInt(process.argv[3]);"
+                         "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                         "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                         ".then(({instance})=>{w.start(instance);const e=instance.exports;"
+                         "const rc=Number(e.wasm_1024p_case(id));"
+                         "const lp=e.alien_last_error?e.alien_last_error():0;"
+                         "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                         "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                         "process.exitCode=rc;})"
+                         ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n")))
+             (t1 (run-marker-check repo-dir "deflate build wasm32 1024p 4-shape non-compact -O2"
+                   (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-no-tail-call" "--wasm-max-pages" "1024"
+                         "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc "--out-obj" w-nc)
+                   nil nil tally))
+             (t2 (if (sh/file-p w-nc)
+                   (run-deflate-wasm32-cases repo-dir node runner w-nc "non-compact"
+                     (list (list "0" "j8_r3@16M" "OOM_GATE_OK wasm_j8_r3")
+                           (list "1" "r2_j8@def16M" "OOM_GATE_OK wasm_r2_j8")
+                           (list "2" "j8_r4@12M" "OOM_GATE_OK wasm_j8_r4"))
+                     t1)
+                   t1))
+             (t3 (run-marker-check repo-dir "deflate build wasm32 1024p 4-shape --wasm-compact -O2"
+                   (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                         "--wasm-max-pages" "1024" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+                         "--file" wsrc "--out-obj" w-cmp)
+                   nil nil t2)))
+        (if (sh/file-p w-cmp)
+          (run-deflate-wasm32-cases repo-dir node runner w-cmp "--wasm-compact"
+            (list (list "0" "j8_r3@16M" "OOM_GATE_OK wasm_j8_r3")
+                  (list "1" "r2_j8@def16M" "OOM_GATE_OK wasm_r2_j8")
+                  (list "2" "j8_r4@12M" "OOM_GATE_OK wasm_j8_r4")
+                  (list "3" "zm_18_96@16M" "OOM_GATE_OK wasm_zm_18_96"))
+            t3)
+          t3)))))
+
 ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
 ;; real source, JSON and prose files, and the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms.
 (def run-deflate (repo-dir alien tmp-dir tally) (!io !fs !exec)
@@ -1127,6 +1257,9 @@
     (run-deflate-a64 repo-dir alien tmp-dir)
     (run-modes repo-dir alien "deflate 100 MiB bomb rejected in < 5 ms" "tests/deflate_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "BOMB_OK" (list 'o1 'o2))
+    (run-modes-call repo-dir alien "deflate O(n) sticky-rescan in-process ratio (t8192 < 3*t8191)"
+      "tests/deflate_bomb_time.aln" (list "--strict-types" "--caps" "io") "sticky-rescan-ratio" nil
+      "STICKY_RESCAN_OK" (list 'o2))
     (run-modes repo-dir alien "compression_r54 frame/member joins --strict-types --caps none"
       "tests/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
       "COMPRESSION_R54_OK ALL_TESTS_PASSED" (all-modes))
@@ -1135,7 +1268,9 @@
       "tests/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none") (list "gzip-many")
       "COMPRESSION_R54_OK" (mem-limits 25165824 3200000000 0) (all-modes))
     (run-a64-cases repo-dir alien tmp-dir "compression_r54_gzip" "tests/compression_r54_regress_test.aln"
-      (list "gzip-many") "COMPRESSION_R54_OK")))
+      (list "gzip-many") "COMPRESSION_R54_OK")
+    (run-deflate-oom repo-dir alien tmp-dir)
+    (run-deflate-wasm32-1024p repo-dir alien tmp-dir)))
 
 ;; Build one strict pure suite for AArch64 and run it under qemu-aarch64 when available.
 (def run-pure-a64 (repo-dir alien tmp-dir name file tally) (!io !fs-ro !exec)

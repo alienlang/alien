@@ -532,6 +532,50 @@
       (assert-true (fx= (ds/zlibstep-status o1) -1) "forged empty handle zlib-stream-step! returns -1")
       2)))
 
+;; Wraps raw DEFLATE payload in a zlib header with explicit CINFO window (2^(cinfo+8)) and Adler-32 of want.
+(def- wrap-zlib-cinfo ((cinfo i64) (raw-def str) (want str)) -> str
+  (let* ((cmf (fxor (fxshl cinfo 4) 8))
+         (flg (fxmod (fx- 31 (fxmod (fx* cmf 256) 31)) 31))
+         (ad (adler32-update 1 want 0 (len want)))
+         ((sb !strbuf) (strbuf-new (fx+ (len raw-def) 6)))
+         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb cmf) flg))
+         ((s2 !strbuf) (strbuf-push-str! s1 raw-def)))
+    (strbuf-to-str (push-be32 s2 ad))))
+
+;; Verifies streaming RFC 1950 CINFO window enforcement: CINFO=0 accepts dist=256 and rejects dist=257; CINFO=1 accepts dist=257.
+(def- test-cinfo-window () -> i64
+  (let* ((p257 (cat "X" (rep-str (strbuf-new 256) "A" 256)))
+         (n257 (fxxor 257 65535))
+         ((h0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 264) 0) (fxand 257 255)) (fxshr 257 8)))
+         (st-blk (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! h0 (fxand n257 255)) (fxshr n257 8)) p257)))
+         ;; Final fixed block: match len=3 (sym 257 -> 7b code 1) with dist=256 (code 15 + 6b 63) or dist=257 (code 16 + 7b 0) + EOB.
+         (w0 (bw-put (make-bitw "" 0 0) 3 3))
+         (raw-256 (cat st-blk (bw-done (bw-code (bw-put (bw-code (bw-code w0 1 7) 15 5) 63 6) 0 7))))
+         (raw-257 (cat st-blk (bw-done (bw-code (bw-put (bw-code (bw-code w0 1 7) 16 5) 0 7) 0 7))))
+         (want-256 (cat p257 "AAA"))
+         (want-257 (cat p257 "XAA"))
+         (z0-256 (wrap-zlib-cinfo 0 raw-256 want-256))
+         (z0-257 (wrap-zlib-cinfo 0 raw-257 want-257))
+         (z1-257 (wrap-zlib-cinfo 1 raw-257 want-257))
+         (r0-256 (drain-loop (ds/zlib-stream-init z0-256 0 (len z0-256) 1024) 7 13 (strbuf-new 512) 1000))
+         (c0-256 (ds/zlib-stream-inflate-chunks z0-256 (list (cons 0 (len z0-256))) 1024 16))
+         (r0-257 (drain-loop (ds/zlib-stream-init z0-257 0 (len z0-257) 1024) 7 13 (strbuf-new 512) 1000))
+         (c0-257 (ds/zlib-stream-inflate-chunks z0-257 (list (cons 0 (len z0-257))) 1024 16))
+         (r1-257 (drain-loop (ds/zlib-stream-init z1-257 0 (len z1-257) 1024) 7 13 (strbuf-new 512) 1000))
+         (c1-257 (ds/zlib-stream-inflate-chunks z1-257 (list (cons 0 (len z1-257))) 1024 16)))
+    (progn
+      (assert-true (match r0-256 ((res/Ok s) (equal s want-256)) ((res/Err _) nil)) "streaming CINFO=0 accepts dist=256")
+      (assert-true (match c0-256 ((res/Ok p) (equal (chunks-to-str (car p) 0 (vec-len (car p)) (strbuf-new 512)) want-256)) ((res/Err _) nil))
+                   "chunks CINFO=0 accepts dist=256")
+      (assert-true (match r0-257 ((res/Err m) (equal m "deflate: invalid distance too far back")) ((res/Ok _) nil))
+                   "streaming CINFO=0 rejects dist=257")
+      (assert-true (match c0-257 ((res/Err m) (equal m "deflate: invalid distance too far back")) ((res/Ok _) nil))
+                   "chunks CINFO=0 rejects dist=257")
+      (assert-true (match r1-257 ((res/Ok s) (equal s want-257)) ((res/Err _) nil)) "streaming CINFO=1 accepts dist=257")
+      (assert-true (match c1-257 ((res/Ok p) (equal (chunks-to-str (car p) 0 (vec-len (car p)) (strbuf-new 512)) want-257)) ((res/Err _) nil))
+                   "chunks CINFO=1 accepts dist=257")
+      6)))
+
 ;; Runs all deflate_stream tests and returns "ALL_TESTS_PASSED <count>".
 (def main () -> str
   (let* ((n1 (test-splits-and-steps))
@@ -540,5 +584,6 @@
          (n4 (test-compat-and-errors))
          (n5 (test-bounded-aggregation))
          (n6 (test-o1-stack))
-         (n7 (test-forged-empty-handle)))
-    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) n7))))))
+         (n7 (test-forged-empty-handle))
+         (n8 (test-cinfo-window)))
+    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))))))

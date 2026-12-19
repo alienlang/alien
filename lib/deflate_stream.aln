@@ -31,9 +31,9 @@
     (l3 (list str)) (k3 i64)
     (l4 (list str)) (k4 i64))
 
-  ;; Immutable stream configuration shared across every ZlibSt transition.
+  ;; Immutable stream configuration shared across every ZlibSt transition (max-win = 2^(CINFO+8) per RFC 1950).
   (struct ZlibCfg
-    (src str) (starts i64-vec) (ends i64-vec) (ns i64) (tot-in i64) (max-out i64) (large-compat bool))
+    (src str) (starts i64-vec) (ends i64-vec) (ns i64) (tot-in i64) (max-out i64) (large-compat bool) (max-win i64))
 
   ;; Resumable RFC 1950/1951 decoder state: phase 0=block-hdr, 1=stored-hdr, 2=stored-data, 3=dyn-hdr,
   ;; 4=dyn-cl-lens, 5=dyn-sym-lens, 6=codes, 7=match-copy, 8=trailer, 9=done, 10=err.
@@ -405,7 +405,7 @@
   ;; Builds a terminal error ZlibStream with zero allocated tables.
   (def- init-err-stream ((msg str)) -> ZlibStream
     (let* ((e0 (i64-vec-make 0 0)) (v0 (i32-vec-make 0 0))
-           (cfg (make-zlibcfg "" e0 e0 0 0 0 nil))
+           (cfg (make-zlibcfg "" e0 e0 0 0 0 nil 32768))
            (st (make-zlibst cfg 0 0 0 0 0 10 nil 0 0 0 0 0 0 0 v0 v0 0 v0 v0 v0 v0 v0
                             (empty-hist) 0 1 -1 -1 0 nil msg)))
       (wrap-stream st (make-zlibstep "" 0 0 -1 msg))))
@@ -437,7 +437,8 @@
                   ((fx= (fxand flg 32) 32) (init-err-stream "zlib: preset dictionary not supported"))
                   (t
                    (let* ((v0 (i32-vec-make 0 0))
-                          (cfg (make-zlibcfg src starts ends ne tot max-out large-compat?))
+                          (max-win (fxshl 1 (fx+ (fxshr cmf 4) 8)))
+                          (cfg (make-zlibcfg src starts ends ne tot max-out large-compat? max-win))
                           (st (make-zlibst cfg (car c2) (cdr c2) 2 0 0 0 nil 0 0 0 0 0 0 0 v0 v0 0 v0 v0 v0 v0 v0
                                            (empty-hist) 0 1 work-limit empty-limit 0 nil "")))
                      (wrap-stream st (make-zlibstep "" 0 0 0 "")))))))))))))
@@ -472,7 +473,7 @@
                             (zlibst-work-left st) (zlibst-empty-left st) (zlibst-blk-start st) (zlibst-blk-dynamic st) msg)))
       (wrap-stream st1 (make-zlibstep "" 0 cons-in -1 msg))))
 
-  ;; Charges InflateWork budgets on block completion (exact 1:1 parity with lib/deflate.aln#L369).
+  ;; Charges InflateWork budgets on block completion (exact 1:1 parity with inf-finish-block in lib/deflate.aln).
   ;; Returns updated ZlibSt at phase 8 (trailer) if bfinal, phase 0 (block-hdr) if non-final, or phase 10 (err).
   (def- complete-block ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64) (tot-out i64)) -> ZlibSt
     (let* ((data? (fx> tot-out (zlibst-blk-start st)))
@@ -628,7 +629,8 @@
                         (dist (fx+ (fxand (fxshr de 9) 32767) (fxand b3 (fx- (fxshl 1 dx) 1))))
                         (b4 (fxshr b3 dx)) (c4 (fx- c2 need-bits)))
                    (cond
-                     ((fx> dist tot-out) (values -1 0 0 0 0 "deflate: invalid distance too far back"))
+                     ((or (fx> dist tot-out) (fx> dist (zlibcfg-max-win cfg)))
+                      (values -1 0 0 0 0 "deflate: invalid distance too far back"))
                      ((fx> ln (fx- (zlibcfg-max-out cfg) tot-out)) (values -1 0 0 0 0 "deflate: output exceeds limit"))
                      ((and (fx<= out-rem 0) (fx= prod 0)) (values 2 0 0 0 0 ""))
                      (t (values 0 ln dist b4 c4 ""))))))))))))
