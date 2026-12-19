@@ -456,7 +456,8 @@
         ((or (fx= op 46) (fx= op 48) (fx= op 49)) (xa-be-wasm-dedup-take (cdr xs) (cons (car xs) acc)))
         (t (list nil nil xs))))))
 ;; Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
-;; Buffers pending align directives across dropped duplicates so alignment is preserved with zero redundant padding ops.
+;; Buffers pending align directives across dropped duplicates, emits required `xstr_` alignment on canonical copies,
+;; and never drops a duplicate payload directly after another label (which would leave that label dangling).
 (def xa-be-wasm-dedup-loop (xs pend-al seen aliases acc)
   (if (null xs)
     (cons (reverse acc) aliases)
@@ -470,9 +471,12 @@
              (xa-be-wasm-dedup-loop (cdr xs) 0 seen aliases (cons x acc1))
              (let* ((al (cond ((fx> pend-al 0) pend-al) ((string-eq-at lbl 0 "xstr_") 50) (t 0)))
                     (key (format-sexp (cons al (nth 1 tk))))
-                    (canon (get seen key)))
-               (if (null canon)
-                 (xa-be-wasm-dedup-loop (nth 2 tk) 0 (put seen key lbl) aliases (xa-rev-prepend (nth 1 tk) (cons x acc1)))
+                    (canon (get seen key))
+                    (prev-lbl (and (pairp acc) (fx= (car (car acc)) 0))))
+               (if (or (null canon) prev-lbl)
+                 (let ((acc2 (if (fx> al 0) (cons (list al) acc) acc)))
+                   (xa-be-wasm-dedup-loop (nth 2 tk) 0 (if (null canon) (put seen key lbl) seen) aliases
+                     (xa-rev-prepend (nth 1 tk) (cons x acc2))))
                  (xa-be-wasm-dedup-loop (nth 2 tk) pend-al seen (put aliases lbl canon) acc))))))
         (t (xa-be-wasm-dedup-loop (cdr xs) 0 seen aliases (cons x acc1)))))))
 ;; Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap` in O(K) via `map-fold`.
