@@ -650,7 +650,9 @@
                     "    end.\n\n")
           ("al_wrap" "al_wrap(X) when is_integer(X) ->\n"
                      "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n")
-          ("al_equal" "al_equal(A, B) -> A =:= B.\n\n")
+          ("al_equal" "al_equal({'$al_nf', nan}, _) -> false;\n"
+                      "al_equal(_, {'$al_nf', nan}) -> false;\n"
+                      "al_equal(A, B) -> A =:= B.\n\n")
           ("al_eq" "al_eq(A, B) -> A =:= B.\n\n")
           ("al_vec" "al_vec(Xs) -> {al_vec, Xs}.\n\n")
           ("al_at" "al_at(nil, _) -> nil;\n"
@@ -709,64 +711,90 @@
           ("al_car" "al_car([H | _]) -> H;\n"
                     "al_car(_) -> nil.\n\n")
           ("al_cdr" "al_cdr([_ | T]) -> T;\n"
-                    "al_cdr(_) -> nil.\n\n")
-          ("al_str" "al_str(X) when is_integer(X) -> integer_to_list(X);\n"
-                    "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n"
-                    "al_str(X) when is_atom(X) -> atom_to_list(X);\n"
-                    "al_str(X) when is_list(X) -> X;\n"
-                    "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n")
-          ("al_int" "al_int(X) when is_integer(X) -> X;\n"
-                    "al_int(X) when is_float(X) -> trunc(X);\n"
-                    "al_int(S) when is_list(S) ->\n"
-                    "    case string:to_integer(string:trim(S, leading)) of\n"
-                    "        {N, _} when is_integer(N) -> N;\n"
-                    "        _ -> 0\n"
-                    "    end.\n\n")
-          ("al_f64" "al_f64(X) when is_float(X) -> X;\n"
-                    "al_f64(X) when is_integer(X) ->\n"
-                    "    try float(X)\n"
+                    "al_cdr(_) -> nil.\n\n"))
+        (xar-erl-render-helpers-num used)))))
+
+;; Emit numeric, conversion, concurrency, and predicate Erlang semantics helpers referenced in `used`.
+(def- xar-erl-render-helpers-num (used)
+  (xar-cge-m-prelude used
+    ("al_str" "al_str({'$al_nf', pos_inf}) -> \"inf\";\n"
+              "al_str({'$al_nf', neg_inf}) -> \"-inf\";\n"
+              "al_str({'$al_nf', nan}) -> \"nan\";\n"
+              "al_str(X) when is_integer(X) -> integer_to_list(X);\n"
+              "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n"
+              "al_str(X) when is_atom(X) -> atom_to_list(X);\n"
+              "al_str(X) when is_list(X) -> X;\n"
+              "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n")
+    ("al_int" "al_int(X) when is_integer(X) -> X;\n"
+              "al_int(X) when is_float(X) -> trunc(X);\n"
+              "al_int(S) when is_list(S) ->\n"
+              "    case string:to_integer(string:trim(S, leading)) of\n"
+              "        {N, _} when is_integer(N) -> N;\n"
+              "        _ -> 0\n"
+              "    end.\n\n")
+    ("al_f64" "al_f64({'$al_nf', Kind} = X) when Kind =:= pos_inf; Kind =:= neg_inf; Kind =:= nan -> X;\n"
+              "al_f64(X) when is_float(X) -> X;\n"
+              "al_f64(X) when is_integer(X) ->\n"
+              "    try float(X)\n"
+              "    catch\n"
+              "        error:badarg -> case X < 0 of true -> {'$al_nf', neg_inf}; false -> {'$al_nf', pos_inf} end;\n"
+              "        error:badarith -> case X < 0 of true -> {'$al_nf', neg_inf}; false -> {'$al_nf', pos_inf} end\n"
+              "    end;\n"
+              "al_f64(S) when is_list(S) ->\n"
+              "    case string:to_float(S) of\n"
+              "        {F, _} when is_float(F) -> F;\n"
+              "        _ -> al_f64(al_int(S))\n"
+              "    end.\n\n")
+    ("al_f64_trunc" "al_f64_trunc({'$al_nf', Kind} = X) when Kind =:= pos_inf; Kind =:= neg_inf; Kind =:= nan -> X;\n"
+                    "al_f64_trunc(X) when X == 0.0 -> X;\n"
+                    "al_f64_trunc(X) when X < 0.0 -> math:ceil(X);\n"
+                    "al_f64_trunc(X) -> math:floor(X).\n\n")
+    ("al_f32_round" "al_f32_round({'$al_nf', Kind} = X) when Kind =:= pos_inf; Kind =:= neg_inf; Kind =:= nan -> X;\n"
+                    "al_f32_round(X) when is_number(X) ->\n"
+                    "    try\n"
+                    "        F = float(X),\n"
+                    "        if\n"
+                    "            F >= 340282356779733661637539395458142568448.0 -> {'$al_nf', pos_inf};\n"
+                    "            F =< -340282356779733661637539395458142568448.0 -> {'$al_nf', neg_inf};\n"
+                    "            true -> <<R:32/float-native>> = <<F:32/float-native>>, R\n"
+                    "        end\n"
                     "    catch\n"
-                    "        error:badarg -> case X < 0 of true -> al_neg_inf; false -> al_inf end;\n"
-                    "        error:badarith -> case X < 0 of true -> al_neg_inf; false -> al_inf end\n"
-                    "    end;\n"
-                    "al_f64(S) when is_list(S) ->\n"
-                    "    case string:to_float(S) of\n"
-                    "        {F, _} when is_float(F) -> F;\n"
-                    "        _ -> al_f64(al_int(S))\n"
+                    "        error:badarg -> case X < 0 of true -> {'$al_nf', neg_inf}; false -> {'$al_nf', pos_inf} end;\n"
+                    "        error:badarith -> case X < 0 of true -> {'$al_nf', neg_inf}; false -> {'$al_nf', pos_inf} end\n"
                     "    end.\n\n")
-          ("al_f64_trunc" "al_f64_trunc(X) when X == 0.0 -> X;\n"
-                          "al_f64_trunc(X) when X < 0.0 -> math:ceil(X);\n"
-                          "al_f64_trunc(X) -> math:floor(X).\n\n")
-          ("al_sym" "al_sym(S) when is_list(S) -> list_to_atom(S);\n"
-                    "al_sym(A) when is_atom(A) -> A.\n\n")
-          ("al_vec_sum" "al_vec_sum({al_vec, L}) -> lists:sum(L);\n"
-                        "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n")
-          ("al_apply" "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n")
-          ("al_future" "al_future(Thunk) ->\n"
-                       "    Ref = make_ref(),\n"
-                       "    Parent = self(),\n"
-                       "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n"
-                       "    {al_future, Ref}.\n\n")
-          ("al_force" "al_force({al_future, Ref}) ->\n"
-                      "    receive {Ref, Val} -> Val end.\n\n")
-          ("al_try" "al_try(Thunk) ->\n"
-                    "    try {al_vec, [ok, Thunk()]}\n"
-                    "    catch _:Reason -> {al_vec, [err, Reason]}\n"
-                    "    end.\n\n")
-          ("al_while" "al_while(Cond, Body) ->\n"
-                      "    case Cond() of\n"
-                      "        true -> Body(), al_while(Cond, Body);\n"
-                      "        false -> nil\n"
-                      "    end.\n\n")
-          ("al_pairp" "al_pairp([_ | _]) -> true;\n"
-                      "al_pairp(_) -> false.\n\n")
-          ("al_null" "al_null(nil) -> true;\n"
-                     "al_null([]) -> true;\n"
-                     "al_null(_) -> false.\n\n")
-          ("al_vecp" "al_vecp({al_vec, _}) -> true;\n"
-                     "al_vecp(_) -> false.\n\n")
-          ("al_futurep" "al_futurep({al_future, _}) -> true;\n"
-                        "al_futurep(_) -> false.\n\n"))))))
+    ("al_is_f64" "al_is_f64(X) when is_float(X) -> true;\n"
+                 "al_is_f64({'$al_nf', Kind}) when Kind =:= pos_inf; Kind =:= neg_inf; Kind =:= nan -> true;\n"
+                 "al_is_f64(_) -> false.\n\n")
+    ("al_sym" "al_sym(S) when is_list(S) -> list_to_atom(S);\n"
+              "al_sym(A) when is_atom(A) -> A.\n\n")
+    ("al_vec_sum" "al_vec_sum({al_vec, L}) -> lists:sum(L);\n"
+                  "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n")
+    ("al_apply" "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n")
+    ("al_future" "al_future(Thunk) ->\n"
+                 "    Ref = make_ref(),\n"
+                 "    Parent = self(),\n"
+                 "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n"
+                 "    {al_future, Ref}.\n\n")
+    ("al_force" "al_force({al_future, Ref}) ->\n"
+                "    receive {Ref, Val} -> Val end.\n\n")
+    ("al_try" "al_try(Thunk) ->\n"
+              "    try {al_vec, [ok, Thunk()]}\n"
+              "    catch _:Reason -> {al_vec, [err, Reason]}\n"
+              "    end.\n\n")
+    ("al_while" "al_while(Cond, Body) ->\n"
+                "    case Cond() of\n"
+                "        true -> Body(), al_while(Cond, Body);\n"
+                "        false -> nil\n"
+                "    end.\n\n")
+    ("al_pairp" "al_pairp([_ | _]) -> true;\n"
+                "al_pairp(_) -> false.\n\n")
+    ("al_null" "al_null(nil) -> true;\n"
+               "al_null([]) -> true;\n"
+               "al_null(_) -> false.\n\n")
+    ("al_vecp" "al_vecp({al_vec, _}) -> true;\n"
+               "al_vecp(_) -> false.\n\n")
+    ("al_futurep" "al_futurep({al_future, _}) -> true;\n"
+                  "al_futurep(_) -> false.\n\n")))
 
 ;; ---- Erlang program entrypoints ----
 

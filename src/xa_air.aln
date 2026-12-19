@@ -2706,6 +2706,22 @@
   (let ((nb (vec-len blocks)))
     (if (fx> nb (xa-air-opt-dense-cap)) (nth 1 (xa-air-opt-blks-cfg-rpo blocks blkidx))
       (xa-air-opt-rpo-dense blocks blkidx (xa-air-opt-has-handler-p blocks 0 nb) nil))))
+;; Prepend synthetic `(var P)` operands for each `(C P)` term of a `len-lin` fact onto worklist `rem`.
+(def- xa-air-opt-ll-peers-wl (terms rem)
+  (if (null terms) rem
+    (let ((trm (car terms)))
+      (xa-air-opt-ll-peers-wl (cdr terms)
+        (if (and (pairp trm) (pairp (cdr trm)) (stringp (cadr trm)))
+          (cons (list 'var (cadr trm)) rem) rem)))))
+;; Prepend synthetic `(var P)` operands for peer variables inside a `len-of` or `len-lin` fact onto `rem`.
+(def xa-air-opt-fact-peers-wl (f rem)
+  (cond
+    ((not (pairp f)) rem)
+    ((and (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
+     (cons (list 'var (cadr f)) rem))
+    ((and (equal (car f) "len-lin") (pairp (cdr f)))
+     (xa-air-opt-ll-peers-wl (cdr (cdr f)) rem))
+    (t rem)))
 ;; In-place `!map` SSA use-counter over an operand worklist (zero HAMT COW allocation).
 (def xa-air-opt-count-uses-ops-u ((wl list) (uses-m !map)) -> !map
   (if (null wl) uses-m
@@ -2715,6 +2731,7 @@
         ((eq tag 'blk-ref) (let ((as (nth 2 op))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
         ((and (eq tag 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref))
          (let ((as (nth 2 (nth 2 op)))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
+        ((eq tag 'imm-fact) (xa-air-opt-count-uses-ops-u (xa-air-opt-fact-peers-wl (cadr op) rem) uses-m))
         (t (xa-air-opt-count-uses-ops-u rem uses-m))))))
 ;; In-place `!map` whole-function SSA use-counter over instructions and terminators.
 (def xa-air-opt-count-uses-blks-u ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (uses-m !map)) -> !map

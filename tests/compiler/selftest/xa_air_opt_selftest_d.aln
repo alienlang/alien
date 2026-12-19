@@ -2388,6 +2388,16 @@
              (f1 (xa-air-opt-dom-load-fwd-fn (car (xa-air-mod-funcs m0)))))
         (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))))))
 
+;; Direct AIR-L file harness for `xa-air-opt-l-inline-vsdot-fast-fns` (runs + verifies output AIR-L).
+(def xa-air-vsdot-fast-file ((path str)) -> str !fs-ro
+  (let ((pr (xa-air-parse-str (read-file path))))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                   (xa-air-opt-l-inline-vsdot-fast-fns (xa-air-mod-funcs m0)) (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod-opts m1 t)))
+        (if (car v1) (xa-air-print-mod m1) (error (cat "verify failed: " (str (cdr v1)))))))))
+
 ;; True when x86-64 MIR instruction list `xs` contains an instruction with opcode `opc`.
 (def- xa-air-r3a-has-opc-p (xs (opc i64)) -> bool
   (cond ((null xs) nil)

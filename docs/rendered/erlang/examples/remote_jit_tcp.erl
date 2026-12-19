@@ -389,6 +389,9 @@ al_car(_) -> nil.
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
 
+al_str({'$al_nf', pos_inf}) -> "inf";
+al_str({'$al_nf', neg_inf}) -> "-inf";
+al_str({'$al_nf', nan}) -> "nan";
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
