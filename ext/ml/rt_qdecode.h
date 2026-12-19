@@ -446,82 +446,133 @@ static inline void rt_qd_gemv2_vnni(RtQdFmt f, const int8_t *qa, const float *da
     rt_qd_gemv2_vnni_ex(f, qa, da, corr, w0, s0, nb, out32, false);
 }
 
-/* MR activation rows x one panel pair over all blocks (prefill microkernel). Row i reads qa + i * k,
- * da/corr + i * nb, and writes 32 floats to out + i * 32. */
-#define RT_QD_DEF_TILE(MR)                                                                                    \
-    static void rt_qd_tile_vnni_##MR(RtQdFmt f, const int8_t *qa, int64_t k, const float *da,                 \
-                                     const int32_t *corr, const uint8_t *w0, const uint16_t *s0, int64_t nb,  \
-                                     float *out) {                                                            \
-        const int64_t pb = rt_qd_panel_block_bytes(f);                                                        \
+/* MR activation rows x one panel pair over all blocks (prefill microkernel). Separate Q8 and Q4
+ * functions keep Q8 at MR <= 6 (zero ZMM spills) and Q4 at MR <= 4 (zero ZMM spills) with bounded
+ * L1 software prefetching along the packed weight stream. */
+#define RT_QD_DEF_TILE_Q8(MR)                                                                                 \
+    static void rt_qd_tile_q8_vnni_##MR(const int8_t *qa, int64_t k, const float *da,                         \
+                                        const int32_t *corr, const uint8_t *w0, const uint16_t *s0,           \
+                                        int64_t nb, float *out) {                                             \
+        const int64_t pb = RT_QD_NR * RT_QD_QK;                                                               \
         const uint8_t *w1 = w0 + pb;                                                                          \
         const uint16_t *s1 = s0 + RT_QD_NR;                                                                   \
-        const __m512i m4 = _mm512_set1_epi32(0x0F0F0F0F);                                                     \
         __m512 acc0[MR], acc1[MR];                                                                            \
-        _Pragma("GCC unroll 8") for (int i = 0; i < MR; ++i) {                                                \
+        _Pragma("GCC unroll 6") for (int i = 0; i < MR; ++i) {                                                \
             acc0[i] = _mm512_setzero_ps();                                                                    \
             acc1[i] = _mm512_setzero_ps();                                                                    \
         }                                                                                                     \
         for (int64_t b = 0; b < nb; ++b) {                                                                    \
             const uint8_t *wb0 = w0 + b * 2 * pb, *wb1 = w1 + b * 2 * pb;                                     \
+            if (b + 3 <= nb) {                                                                                \
+                const uintptr_t pf = (uintptr_t)wb0 + 2048u;                                                  \
+                _mm_prefetch((const char *)pf, _MM_HINT_T0);                                                  \
+                _mm_prefetch((const char *)(pf + 256u), _MM_HINT_T0);                                         \
+                _mm_prefetch((const char *)(pf + 512u), _MM_HINT_T0);                                         \
+                _mm_prefetch((const char *)(pf + 768u), _MM_HINT_T0);                                         \
+            }                                                                                                 \
             __m512i x0[MR], x1[MR];                                                                           \
-            _Pragma("GCC unroll 8") for (int i = 0; i < MR; ++i) {                                            \
+            _Pragma("GCC unroll 6") for (int i = 0; i < MR; ++i) {                                            \
                 x0[i] = _mm512_set1_epi32(corr[i * nb + b]);                                                  \
                 x1[i] = x0[i];                                                                                \
             }                                                                                                 \
-            if (f == RT_QD_Q8_0) {                                                                            \
-                _Pragma("GCC unroll 8") for (int g = 0; g < 8; ++g) {                                         \
-                    __m512i v0 = _mm512_loadu_si512((const void *)(wb0 + 64 * g));                            \
-                    __m512i v1 = _mm512_loadu_si512((const void *)(wb1 + 64 * g));                            \
-                    _Pragma("GCC unroll 8") for (int i = 0; i < MR; ++i) {                                    \
-                        __m512i a = _mm512_set1_epi32(rt_qd_ld32(qa + i * k + b * RT_QD_QK + 4 * g));         \
-                        x0[i] = _mm512_dpbusd_epi32(x0[i], v0, a);                                            \
-                        x1[i] = _mm512_dpbusd_epi32(x1[i], v1, a);                                            \
-                    }                                                                                         \
-                }                                                                                             \
-            } else {                                                                                          \
-                _Pragma("GCC unroll 4") for (int g = 0; g < 4; ++g) {                                         \
-                    __m512i v0 = _mm512_loadu_si512((const void *)(wb0 + 64 * g));                            \
-                    __m512i v1 = _mm512_loadu_si512((const void *)(wb1 + 64 * g));                            \
-                    __m512i l0 = _mm512_and_si512(v0, m4), l1 = _mm512_and_si512(v1, m4);                     \
-                    __m512i h0 = _mm512_and_si512(_mm512_srli_epi32(v0, 4), m4);                              \
-                    __m512i h1 = _mm512_and_si512(_mm512_srli_epi32(v1, 4), m4);                              \
-                    _Pragma("GCC unroll 8") for (int i = 0; i < MR; ++i) {                                    \
-                        const int8_t *ai = qa + i * k + b * RT_QD_QK;                                         \
-                        __m512i al = _mm512_set1_epi32(rt_qd_ld32(ai + 4 * g));                               \
-                        __m512i ah = _mm512_set1_epi32(rt_qd_ld32(ai + 16 + 4 * g));                          \
-                        x0[i] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(x0[i], l0, al), h0, ah);              \
-                        x1[i] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(x1[i], l1, al), h1, ah);              \
-                    }                                                                                         \
+            _Pragma("GCC unroll 8") for (int g = 0; g < 8; ++g) {                                             \
+                __m512i v0 = _mm512_loadu_si512((const void *)(wb0 + 64 * g));                                \
+                __m512i v1 = _mm512_loadu_si512((const void *)(wb1 + 64 * g));                                \
+                _Pragma("GCC unroll 6") for (int i = 0; i < MR; ++i) {                                        \
+                    __m512i a = _mm512_set1_epi32(rt_qd_ld32(qa + i * k + b * RT_QD_QK + 4 * g));             \
+                    x0[i] = _mm512_dpbusd_epi32(x0[i], v0, a);                                                \
+                    x1[i] = _mm512_dpbusd_epi32(x1[i], v1, a);                                                \
                 }                                                                                             \
             }                                                                                                 \
             __m512 dw0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(s0 + b * 2 * RT_QD_NR))); \
             __m512 dw1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(s1 + b * 2 * RT_QD_NR))); \
-            _Pragma("GCC unroll 8") for (int i = 0; i < MR; ++i) {                                            \
+            _Pragma("GCC unroll 6") for (int i = 0; i < MR; ++i) {                                            \
                 __m512 d = _mm512_set1_ps(da[i * nb + b]);                                                    \
                 acc0[i] = _mm512_add_ps(acc0[i], _mm512_mul_ps(_mm512_cvtepi32_ps(x0[i]), _mm512_mul_ps(dw0, d))); \
                 acc1[i] = _mm512_add_ps(acc1[i], _mm512_mul_ps(_mm512_cvtepi32_ps(x1[i]), _mm512_mul_ps(dw1, d))); \
             }                                                                                                 \
         }                                                                                                     \
-        _Pragma("GCC unroll 8") for (int i = 0; i < MR; ++i) {                                                \
+        _Pragma("GCC unroll 6") for (int i = 0; i < MR; ++i) {                                                \
             _mm512_storeu_ps(out + i * 32, acc0[i]);                                                          \
             _mm512_storeu_ps(out + i * 32 + 16, acc1[i]);                                                     \
         }                                                                                                     \
     }
-RT_QD_DEF_TILE(1)
-RT_QD_DEF_TILE(2)
-RT_QD_DEF_TILE(3)
-RT_QD_DEF_TILE(4)
-RT_QD_DEF_TILE(5)
-RT_QD_DEF_TILE(6)
-RT_QD_DEF_TILE(7)
-RT_QD_DEF_TILE(8)
-#undef RT_QD_DEF_TILE
-#define RT_QD_MR 8
-typedef void (*RtQdTileFn)(RtQdFmt, const int8_t *, int64_t, const float *, const int32_t *, const uint8_t *,
+RT_QD_DEF_TILE_Q8(1)
+RT_QD_DEF_TILE_Q8(2)
+RT_QD_DEF_TILE_Q8(3)
+RT_QD_DEF_TILE_Q8(4)
+RT_QD_DEF_TILE_Q8(5)
+RT_QD_DEF_TILE_Q8(6)
+#undef RT_QD_DEF_TILE_Q8
+
+#define RT_QD_DEF_TILE_Q4(MR)                                                                                 \
+    static void rt_qd_tile_q4_vnni_##MR(const int8_t *qa, int64_t k, const float *da,                         \
+                                        const int32_t *corr, const uint8_t *w0, const uint16_t *s0,           \
+                                        int64_t nb, float *out) {                                             \
+        const int64_t pb = RT_QD_NR * (RT_QD_QK / 2);                                                         \
+        const uint8_t *w1 = w0 + pb;                                                                          \
+        const uint16_t *s1 = s0 + RT_QD_NR;                                                                   \
+        const __m512i m4 = _mm512_set1_epi32(0x0F0F0F0F);                                                     \
+        __m512 acc0[MR], acc1[MR];                                                                            \
+        _Pragma("GCC unroll 4") for (int i = 0; i < MR; ++i) {                                                \
+            acc0[i] = _mm512_setzero_ps();                                                                    \
+            acc1[i] = _mm512_setzero_ps();                                                                    \
+        }                                                                                                     \
+        for (int64_t b = 0; b < nb; ++b) {                                                                    \
+            const uint8_t *wb0 = w0 + b * 2 * pb, *wb1 = w1 + b * 2 * pb;                                     \
+            if (b + 5 <= nb) {                                                                                \
+                const uintptr_t pf = (uintptr_t)wb0 + 2048u;                                                  \
+                _mm_prefetch((const char *)pf, _MM_HINT_T0);                                                  \
+                _mm_prefetch((const char *)(pf + 256u), _MM_HINT_T0);                                         \
+            }                                                                                                 \
+            __m512i x0[MR], x1[MR];                                                                           \
+            _Pragma("GCC unroll 4") for (int i = 0; i < MR; ++i) {                                            \
+                x0[i] = _mm512_set1_epi32(corr[i * nb + b]);                                                  \
+                x1[i] = x0[i];                                                                                \
+            }                                                                                                 \
+            _Pragma("GCC unroll 4") for (int g = 0; g < 4; ++g) {                                             \
+                __m512i v0 = _mm512_loadu_si512((const void *)(wb0 + 64 * g));                                \
+                __m512i v1 = _mm512_loadu_si512((const void *)(wb1 + 64 * g));                                \
+                __m512i l0 = _mm512_and_si512(v0, m4), l1 = _mm512_and_si512(v1, m4);                         \
+                __m512i h0 = _mm512_and_si512(_mm512_srli_epi32(v0, 4), m4);                                  \
+                __m512i h1 = _mm512_and_si512(_mm512_srli_epi32(v1, 4), m4);                                  \
+                _Pragma("GCC unroll 4") for (int i = 0; i < MR; ++i) {                                        \
+                    const int8_t *ai = qa + i * k + b * RT_QD_QK;                                             \
+                    __m512i al = _mm512_set1_epi32(rt_qd_ld32(ai + 4 * g));                                   \
+                    __m512i ah = _mm512_set1_epi32(rt_qd_ld32(ai + 16 + 4 * g));                              \
+                    x0[i] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(x0[i], l0, al), h0, ah);                  \
+                    x1[i] = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(x1[i], l1, al), h1, ah);                  \
+                }                                                                                             \
+            }                                                                                                 \
+            __m512 dw0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(s0 + b * 2 * RT_QD_NR))); \
+            __m512 dw1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(const void *)(s1 + b * 2 * RT_QD_NR))); \
+            _Pragma("GCC unroll 4") for (int i = 0; i < MR; ++i) {                                            \
+                __m512 d = _mm512_set1_ps(da[i * nb + b]);                                                    \
+                acc0[i] = _mm512_add_ps(acc0[i], _mm512_mul_ps(_mm512_cvtepi32_ps(x0[i]), _mm512_mul_ps(dw0, d))); \
+                acc1[i] = _mm512_add_ps(acc1[i], _mm512_mul_ps(_mm512_cvtepi32_ps(x1[i]), _mm512_mul_ps(dw1, d))); \
+            }                                                                                                 \
+        }                                                                                                     \
+        _Pragma("GCC unroll 4") for (int i = 0; i < MR; ++i) {                                                \
+            _mm512_storeu_ps(out + i * 32, acc0[i]);                                                          \
+            _mm512_storeu_ps(out + i * 32 + 16, acc1[i]);                                                     \
+        }                                                                                                     \
+    }
+RT_QD_DEF_TILE_Q4(1)
+RT_QD_DEF_TILE_Q4(2)
+RT_QD_DEF_TILE_Q4(3)
+RT_QD_DEF_TILE_Q4(4)
+#undef RT_QD_DEF_TILE_Q4
+
+#define RT_QD_MR_Q8 6
+#define RT_QD_MR_Q4 4
+typedef void (*RtQdTileFn)(const int8_t *, int64_t, const float *, const int32_t *, const uint8_t *,
                            const uint16_t *, int64_t, float *);
-static const RtQdTileFn rt_qd_tiles_vnni[RT_QD_MR + 1] = {
-    NULL, rt_qd_tile_vnni_1, rt_qd_tile_vnni_2, rt_qd_tile_vnni_3, rt_qd_tile_vnni_4,
-    rt_qd_tile_vnni_5, rt_qd_tile_vnni_6, rt_qd_tile_vnni_7, rt_qd_tile_vnni_8
+static const RtQdTileFn rt_qd_tiles_q8_vnni[RT_QD_MR_Q8 + 1] = {
+    NULL, rt_qd_tile_q8_vnni_1, rt_qd_tile_q8_vnni_2, rt_qd_tile_q8_vnni_3,
+    rt_qd_tile_q8_vnni_4, rt_qd_tile_q8_vnni_5, rt_qd_tile_q8_vnni_6
+};
+static const RtQdTileFn rt_qd_tiles_q4_vnni[RT_QD_MR_Q4 + 1] = {
+    NULL, rt_qd_tile_q4_vnni_1, rt_qd_tile_q4_vnni_2, rt_qd_tile_q4_vnni_3, rt_qd_tile_q4_vnni_4
 };
 #endif
 
@@ -538,10 +589,15 @@ static void rt_qd_tile(RtQdTier tier, RtQdFmt f, const int8_t *qa, int64_t k, co
     if (tier == RT_QD_TIER_VNNI512) {
         if (mr == 1) {
             rt_qd_gemv2_vnni(f, qa, da, corr, w0, s0, nb, out);
+        } else if (f == RT_QD_Q8_0) {
+            for (int64_t i = 0; i < mr; i += RT_QD_MR_Q8) {
+                int64_t c = mr - i < RT_QD_MR_Q8 ? mr - i : RT_QD_MR_Q8;
+                rt_qd_tiles_q8_vnni[c](qa + i * k, k, da + i * nb, corr + i * nb, w0, s0, nb, out + i * 32);
+            }
         } else {
-            for (int64_t i = 0; i < mr; i += RT_QD_MR) {
-                int64_t c = mr - i < RT_QD_MR ? mr - i : RT_QD_MR;
-                rt_qd_tiles_vnni[c](f, qa + i * k, k, da + i * nb, corr + i * nb, w0, s0, nb, out + i * 32);
+            for (int64_t i = 0; i < mr; i += RT_QD_MR_Q4) {
+                int64_t c = mr - i < RT_QD_MR_Q4 ? mr - i : RT_QD_MR_Q4;
+                rt_qd_tiles_q4_vnni[c](qa + i * k, k, da + i * nb, corr + i * nb, w0, s0, nb, out + i * 32);
             }
         }
         return;

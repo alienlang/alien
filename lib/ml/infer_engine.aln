@@ -1580,8 +1580,7 @@
                 (eos-ids (effective-eos-ids cfg (inferengine-cfg target-eng)))
                 (eos-set (sf/i64-list-to-set eos-ids (make-map)))
                 (same-sess (equal (rt/rtsession-dir (inferengine-sess d-eng)) (rt/rtsession-dir (inferengine-sess t-eng))))
-                (inline-draft (and use-draft greedy same-sess (fx>= n-max 2) (fx<= (length d-pref) 16)
-                                   (fx<= (mdl/infermodelconfig-d-model (inferengine-cfg t-eng)) 512)))
+                (inline-draft (and use-draft greedy same-sess (fx>= n-max 2) (fx<= (length d-pref) 64)))
                 (inline-both (and inline-draft (fx<= (length t-pref) 1)))
                 (r-all (if inline-both
                          (spec-try-daemon-loop! d-eng d-sid t-eng t-sid eos-ids eos-set k-draft n-max 0 t t d-pref t-pref)

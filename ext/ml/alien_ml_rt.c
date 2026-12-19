@@ -290,6 +290,21 @@ static void *rt_host_alloc(RtState *st, size_t nbytes, bool zero_init, size_t *o
     }
     void *ptr = NULL;
     if (posix_memalign(&ptr, 64, class_sz) != 0) return NULL;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (class_sz >= (size_t)(2u << 20)) {
+        static _Atomic size_t cached_pg = 0;
+        size_t pg = atomic_load_explicit(&cached_pg, memory_order_relaxed);
+        if (pg == 0) {
+            long r = sysconf(_SC_PAGESIZE);
+            pg = (r > 0 && (((size_t)r & ((size_t)r - 1u)) == 0)) ? (size_t)r : 4096u;
+            atomic_store_explicit(&cached_pg, pg, memory_order_relaxed);
+        }
+        uintptr_t mask = (uintptr_t)(pg - 1u);
+        uintptr_t lo = ((uintptr_t)ptr + mask) & ~mask;
+        uintptr_t hi = ((uintptr_t)ptr + class_sz) & ~mask;
+        if (hi > lo) (void)madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+    }
+#endif
     if (zero_init && nbytes > 0) memset(ptr, 0, nbytes);
     *out_alloc = class_sz;
     return ptr;

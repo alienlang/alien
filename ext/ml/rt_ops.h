@@ -5048,6 +5048,12 @@ static void rt_gemv_f32_nrange(const float * __restrict__ A, const float * __res
             __m512 s3a = _mm512_setzero_ps(), s3b = _mm512_setzero_ps();
             int64_t k = 0;
             for (; k + 32 <= K; k += 32) {
+                if ((k & 63) == 0 && k + 192 <= K) {
+                    _mm_prefetch((const char *)(b0 + k + 128), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(b1 + k + 128), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(b2 + k + 128), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(b3 + k + 128), _MM_HINT_T0);
+                }
                 __m512 va0 = _mm512_loadu_ps(A + k);
                 __m512 va1 = _mm512_loadu_ps(A + k + 16);
                 s0a = _mm512_add_ps(s0a, rt_mul512_nc(va0, _mm512_loadu_ps(b0 + k)));
@@ -5113,6 +5119,8 @@ typedef struct {
     const float *B;
     float *C;
     int64_t N, K;
+    int64_t chunk;
+    _Atomic int64_t next;
     bool trans_b;
 } RtGemvF32PoolCtx;
 
@@ -5122,6 +5130,16 @@ static void rt_gemv_f32_pool_task(void *ctx, int tid, int nthreads) {
      * groups as the whole-row kernel (including the 4-column transposed path). */
     const int64_t unit = 16;
     int64_t units = (c->N + unit - 1) / unit;
+    if (c->chunk > 0) {
+        for (;;) {
+            int64_t u0 = atomic_fetch_add_explicit(&c->next, c->chunk, memory_order_relaxed);
+            if (u0 >= units) return;
+            int64_t u1 = u0 + c->chunk < units ? u0 + c->chunk : units;
+            int64_t n0 = u0 * unit, n1 = u1 * unit;
+            if (n1 > c->N) n1 = c->N;
+            if (n0 < n1) rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
+        }
+    }
     int64_t base = units / nthreads, rem = units % nthreads;
     int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
     int64_t n0 = u0 * unit;
@@ -5152,8 +5170,11 @@ static bool rt_gemm_dispatch(RtState *st, RtDtype dt, const void *A, const void 
     if (dt == DT_F32 && M == 1) {
         int max_t = rt_f32_gemv_workers(&st->pool, N, K);
         if (max_t > 1) {
+            int64_t units = (N + 15) / 16;
+            int64_t ch = units >= (int64_t)max_t * 4 ? units / ((int64_t)max_t * 8) : 0;
+            if (units >= (int64_t)max_t * 4) ch = ch < 2 ? 2 : (ch > 16 ? 16 : ch);
             RtGemvF32PoolCtx vctx = {
-                (const float *)A, (const float *)B, (float *)C, N, K, trans_b
+                (const float *)A, (const float *)B, (float *)C, N, K, ch, 0, trans_b
             };
             rt_pool_run(&st->pool, max_t, rt_gemv_f32_pool_task, &vctx);
         } else {
