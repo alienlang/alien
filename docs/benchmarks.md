@@ -1985,18 +1985,19 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 </p>
 
 - **Embedded & Freestanding Safety-Critical Benchmarks ([`bench/embedded/results.json`](../bench/embedded/results.json), [`bench/embedded/README.md`](../bench/embedded/README.md)):**
-  - **Native freestanding x86-64 (`--lib --freestanding -O2`, `966-2,782 B` `.text`, `0` undef syms vs Clang 23.1 `-O3` & Rust 1.99 `no_std`, `4/4 #1`, 7 rotated rounds):**
-    - `dsp_ring_fold`: **110.0 ms** (**1.08x** Clang `118.7 ms`, **1.08x** Rust `118.8 ms`)
-    - `interlock_step`: **43.8 ms** (**1.15x** Clang `50.3 ms`, **1.16x** Rust `50.8 ms`)
-    - `crc8_pack_verify`: **182.5 ms** (**1.16x** Clang `212.5 ms`, **1.14x** Rust `208.8 ms`)
-    - `power_duty_admit`: **31.4 ms** (**1.04x** Clang `32.5 ms`, **1.37x** Rust `43.0 ms`)
-  - **Wasm32 1-page (`64 KiB` RAM) MCU footprint (`0` imports, `0` EH tag; WIP vs benchmark-only per-kernel Clang `-O3`/`-Oz` baselines):**
-    - Full Alien kit modules (`--lib --wasm-embedded --wasm-max-pages 1`, exporting packing, safety checks, exhaustive sweeps, and lifecycle/error ABI with a fixed 1-page memory cap): `1,171-2,448 B` raw / `721-1,269 B` gz9 (`power_budget` `1,171 B`, `dsp_signal` `1,292 B`, `interlock_fsm` `2,224 B`, `crc8_frame` `2,448 B`). Benchmark-only per-kernel Clang `-Oz` baselines (exporting only the timed benchmark kernel(s) + growable `memory`, not ABI-matched) are `133-390 B` raw (`141-240 B` gz9); combined 4-kernel [`c_kernels.c`](../bench/embedded/c_kernels.c) is `2,364 B` (`-O3`) / `1,218 B` (`-Oz`).
-  - **Wasm32 V8 throughput (`Node.js v24.19.0`, 7 rotated rounds; SVG bars plot `-O2` speed profile, with 1-page `--wasm-embedded` alongside):**
-    - `wasm_dsp_ring_fold` (`#1`): `-O2` **22.5 ms** (**1.29x** Clang `-O3` `29.1 ms`, **1.52x** `-Oz` `34.1 ms`); 1-page **22.5 ms** (**1.29x** `-O3`, **1.52x** `-Oz`)
-    - `wasm_crc8_pack_verify` (`#1`): `-O2` **25.0 ms** (**1.25x** Clang `-O3` `31.2 ms`, **1.31x** `-Oz` `32.8 ms`); 1-page **24.6 ms** (**1.27x** `-O3`, **1.33x** `-Oz`)
-    - `wasm_interlock_step` (**WIP**): `-O2` **22.2 ms** (**0.964x** `-O3` `21.4 ms`, **0.968x** `-Oz` `21.5 ms`); 1-page **21.9 ms** (**0.975x** `-O3`, **0.979x** `-Oz`)
-    - `wasm_power_duty_admit` (**WIP**): `-O2` **12.1 ms** (**0.963x** `-O3` `11.6 ms`, **0.957x** `-Oz` `11.6 ms`); 1-page **12.0 ms** (**0.969x** `-O3`, **0.963x** `-Oz`)
+  - **Native freestanding x86-64 (`--lib --freestanding -O2`, `966-2,782 B` `.text`, `0` undef syms vs Clang 23.1 `-O3` & Rust 1.100 `no_std`, `4/4 #1`, 7 rotated rounds):**
+    - `dsp_ring_fold`: **110.9 ms** (**1.08x** Clang `119.6 ms`, **1.08x** Rust `119.4 ms`)
+    - `interlock_step`: **43.8 ms** (**1.15x** Clang `50.3 ms`, **1.17x** Rust `51.2 ms`)
+    - `crc8_pack_verify`: **182.7 ms** (**1.14x** Clang `209.1 ms`, **1.14x** Rust `207.8 ms`)
+    - `power_duty_admit`: **32.2 ms** (**1.02x** Clang `33.0 ms`, **1.38x** Rust `44.3 ms`)
+  - **Wasm32 1-page (`64 KiB` RAM) MCU footprint (`-O2 --wasm-embedded --wasm-max-pages 1`, `1` global, `0` imports, `0` EH tag, full 15-export ABI v1; Active WIP vs Clang `-O3`/`-Oz`):**
+    - **Matched full-kit 1-page comparison** (exact same 3-4 kit exports + fixed 1-page `min=1, max=1` memory vs [`c_fullkit.c`](../bench/embedded/c_fullkit.c)): `power_budget` **`1,011 B`** raw (`612 B` gz9) vs Clang `-O3`/`-Oz` `293 B`; `dsp_signal` **`1,130 B`** (`691 B` gz9) vs `357 B` (`-O3`) / `218 B` (`-Oz`); `interlock_fsm` **`1,917 B`** (`1,054 B` gz9) vs `1,307 B` (`-O3`) / `735 B` (`-Oz`); `crc8_frame` **`2,305 B`** (`771 B` gz9) vs `1,593 B` (`-O3`) / `398 B` (`-Oz`).
+    - **Matched per-kernel 1-page comparison** (timed kernel(s) only, both sides fixed 1-page `min=1, max=1`): `power_budget` **`861 B`** vs Clang `213 B`; `interlock_fsm` **`882 B`** vs `400 B`; `dsp_signal` **`919 B`** vs `282 B` (`-O3`) / `143 B` (`-Oz`); `crc8_frame` **`1,834 B`** vs `1,295 B` (`-O3`) / `293 B` (`-Oz`). Combined 4-kernel [`c_kernels.c`](../bench/embedded/c_kernels.c) is `2,251 B` (`-O3`) / `1,105 B` (`-Oz`). Pure-scalar shaking cuts `-148` to `-309 B` (leaving `1` global `$g_leaf_err` while keeping all 15 ABI-v1 exports, the 119 B overflow message, and 61-bit range checks); further footprint reduction vs Clang `-O3`/`-Oz` remains **Active WIP**.
+  - **Wasm32 V8 throughput (`Node.js v24.19.0`, 7 rotated rounds; `3/4 #1` + `1` measured 61-bit/ABI guard ceiling; SVG bars plot `-O2` speed profile, with 1-page `--wasm-embedded` alongside):**
+    - `wasm_dsp_ring_fold` (`#1`): `-O2` **22.1 ms** (**1.31x** Clang `-O3` `28.9 ms`, **1.54x** `-Oz` `34.0 ms`); 1-page **22.2 ms** (**1.31x** `-O3`, **1.54x** `-Oz`)
+    - `wasm_crc8_pack_verify` (`#1`): `-O2` **24.2 ms** (**1.24x** Clang `-O3` `30.1 ms`, **1.32x** `-Oz` `31.9 ms`); 1-page **24.3 ms** (**1.24x** `-O3`, **1.31x** `-Oz`)
+    - `wasm_interlock_step` (`#1`): `-O2` **20.4 ms** (**1.04x** Clang `-O3` `21.3 ms`, **1.04x** `-Oz` `21.3 ms`); 1-page **20.8 ms** (**1.02x** `-O3`, **1.03x** `-Oz`)
+    - `wasm_power_duty_admit` (**measured 61-bit/ABI guard ceiling**): `-O2` **10.3 ms** (`0.97x` `-O3` `10.0 ms`, `0.97x` `-Oz` `10.0 ms`, `+0.36 ns/pair` end-to-end); 1-page **10.3 ms** (`0.96x` `-O3`, `0.96x` `-Oz`, `+0.38 ns/pair` end-to-end). V8 TurboFan compiles Alien's pair to `47 + 50 = 97` (`-O2`) / `48 + 49 = 97` (1-page) x86-64 instructions (confirming 5x 61-bit fixnum range checks + `$g_leaf_err` `alien_last_error()` guard + cold trap blocks are present) vs Clang `-O3`'s `30 + 25 = 55` unchecked instructions.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/embedded-native-light.svg"><img src="assets/bench/embedded-native-light.svg" alt="Embedded Native Freestanding Benchmarks" width="390"></picture>
