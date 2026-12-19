@@ -151,8 +151,8 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - Pass `--opt-notes` (or `--opt-notes --json`, `--opt-notes-fn <spec>`, `--opt-notes-pass <pass>`) on `-O2` builds to see why any of the 8 `-O2` passes bailed out (`0 B` emitted binary overhead), and annotate hot kernels with `;; @opt-hot` + `--fail-on-opt-fallback` to fail CI closed on regressions (see [`docs/ALIEN-OPT-NOTES-DESIGN.md`](../../docs/ALIEN-OPT-NOTES-DESIGN.md)).
 - **Zero-Cost Tracing (`--otel` / `--no-otel`):**
   - Annotate traced functions with `!trace`; compiling with `--no-otel` (the default) erases instrumentation to `0` instructions and `0` bytes (see [`docs/ALIEN-OTEL-GUIDE.md`](../../docs/ALIEN-OTEL-GUIDE.md) and [`docs/ALIEN-OTEL-DESIGN.md`](../../docs/ALIEN-OTEL-DESIGN.md)).
-- **Planned Per-Compile Translation Validation:**
-  - `--verify-compile` is specified in [`docs/ALIEN-TV-DESIGN.md`](../../docs/ALIEN-TV-DESIGN.md) and is not yet available in the live `build/alien` CLI; always confirm live flags with `build/alien --help`.
+- **Per-Compile Translation Validation (`--verify-compile`):**
+  - Pass `--verify-compile` (backed by `build/alien-tv`, `make verify-tv`, and `make test-tv`) to emit and check per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (see [`docs/TRANSLATION-VALIDATION.md`](../../docs/TRANSLATION-VALIDATION.md)).
 
 ---
 
