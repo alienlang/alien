@@ -1,0 +1,212 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/awfy_opt_soundness_test.aln -- Multi-target soundness & parity regression suite for:
+;;;   1. x86-64 streaming memory-op fusions (cmp-mi, movmi32/64, or32m, CFG GPR liveness, 8-bit 0x40 REX)
+;;;   2. x86-64 AVX-128 VEX promotion & interior vzeroupper elision (IEEE-754 exactness, calls, xa-try, FPRE --image)
+;;;   3. Target-independent AIR-L aligned-stride & const-index BCE (negative-index & cross-bucket traps) +
+;;;      same-block disjoint store-to-load forwarding (aliasing negative test)
+;;;   4. Multi-target parity (-O1 == -O2 == GC64K == AArch64 == Wasm32) and multi-target PAL/bytes runtime tables.
+;;; Usage: ./tests/multi_target/awfy_opt_soundness_test.aln
+
+(import sh :as sh)
+
+;; Print one PASS/FAIL line and return `ok`.
+(def- aos-check ((label str) (ok bool)) -> bool !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label))
+  ok)
+
+;; Print one SKIP line for an optional missing host tool and return t.
+(def- aos-skip ((label str) (tool str)) -> bool !io
+  (print (cat "[SKIP] " label ": " tool " not found"))
+  t)
+
+;; Extract first line of `txt` without trailing newline.
+(def- aos-line1 ((txt str)) -> str
+  (let ((p (string-find txt "\n" 0))) (if (fx< p 0) txt (sub txt 0 p))))
+
+;; Run `argv` and verify exit 0 and first stdout line equals `want`.
+(def- aos-run-eq ((argv (list str)) (want str)) -> bool (!fs-ro !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) want))))
+
+;; Run Wasm32 output module via Node.js and verify stdout equals `want`.
+(def- aos-run-wasm ((node-bin str) (wasm-path str) (want str)) -> bool (!fs-ro !exec !try)
+  (let* ((js (cat "const fs=require('fs'),b=fs.readFileSync("
+                  (cat "'" wasm-path "'")
+                  "),i=new WebAssembly.Instance(new WebAssembly.Module(b),{});"
+                  "i.exports.main();"
+                  "process.stdout.write(Buffer.from(new Uint8Array(i.exports.memory.buffer,"
+                  "i.exports.alien_out_ptr(),i.exports.alien_out_len())));"))
+         (r (sh/exec-cmd (list node-bin "-e" js) "")))
+    (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) want))))
+
+;; Verify all 4 target runtime tables (`x86-64`, `aarch64`, `wasm32`, `windows`) split cleanly.
+(def- aos-check-rt-tables ((tgts (list str))) -> bool (!io !fs-ro !exec !try)
+  (if (null tgts)
+    t
+    (let* ((tg (car tgts))
+           (r (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-rt-full-raw-and-lbl-map-for"
+                                 "--args" (cat "(\"" tg "\")")) ""))
+           (ok (aos-check (cat "rt-table split cleanly for target " tg) (= (at r 0) 0))))
+      (and ok (aos-check-rt-tables (cdr tgts))))))
+
+;; Verify `alien-ir-verify --image` on `-O2` linked ELF image + dump of `src`.
+(def- aos-check-image ((src str) (tag str) (tmp str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((elf (cat tmp "/" tag ".elf"))
+         (dmp (cat tmp "/" tag ".dump"))
+         (c (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to"
+                               "--aln-file-arg" src "--arg" elf "--arg" dmp "--args" "(t)") ""))
+         (v (if (= (at c 0) 0)
+              (sh/exec-cmd (list "./build/alien-ir-verify" "--air-file" dmp "--image" elf) "")
+              (list 1 "" ""))))
+    (aos-check (cat "alien-ir-verify --image PASS on " src) (and (= (at c 0) 0) (= (at v 0) 0)))))
+
+;; Verify VEX-128 & memory-op fusion emission in `-O2 -g` objdump when `objdump` is present.
+(def- aos-check-codegen ((tmp str) (od (? str))) -> bool (!io !fs-ro !exec !try)
+  (if (null od)
+    (aos-skip "x86-64 VEX-128 & memory-op fusion objdump checks" "objdump")
+    (let* ((nb (cat tmp "/nbody_g"))
+           (qb (cat tmp "/queens_g"))
+           (c1 (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" "bench/perf_guard/awfy/NBody.aln" "--bin" nb) ""))
+           (c2 (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" "bench/perf_guard/awfy/Queens.aln" "--bin" qb) ""))
+           (d1 (if (= (at c1 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" nb) "") (list 1 "" "")))
+           (d2 (if (= (at c2 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" qb) "") (list 1 "" "")))
+           (ok1 (aos-check "NBody -O2 emits VEX-128 scalar FP (vaddsd + vmulsd)"
+                  (and (= (at d1 0) 0)
+                       (fx>= (string-find (at d1 1) "vaddsd" 0) 0)
+                       (fx>= (string-find (at d1 1) "vmulsd" 0) 0))))
+           (ok2 (aos-check "Queens -O2 emits fused memory-op cmp/mov (cmpl + movl)"
+                  (and (= (at d2 0) 0)
+                       (fx>= (string-find (at d2 1) "cmpl" 0) 0)
+                       (fx>= (string-find (at d2 1) "movl" 0) 0)))))
+      (and ok1 ok2))))
+
+;; Verify AVX-128 promoter negative/positive MIR invariants (H1 raw-mv xmm1 live at ret, H2 indirect/addr-take/local-call, M1 ext jcc).
+(def- aos-check-avx-mir-guards () -> bool (!io !fs-ro !exec !try)
+  (let* ((h1-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 1 7 8) (86 0 1) (105) (21))")
+         (h1c-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 1 7 8) (86 0 1) (95 1 7 16) (105) (21))")
+         (h2-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (4 11 0) (44 11 11 7) (60 11) (0 \".Lavx\") (7 \".Ljoin\") (0 \".Lcase1\") (4 0 1) (7 \".Ljoin\") (0 \".Ljoin\") (95 1 6 0) (86 0 1) (105) (21))")
+         (h2b-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (15 0 \".Ljoin\") (21) (0 \".Lavx\") (7 \".Ljoin\") (0 \".Ljoin\") (95 1 6 0) (86 0 1) (105) (21))")
+         (h2c-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (9 \".Ljoin\") (21) (0 \".Lavx\") (7 \".Ljoin\") (0 \".Ljoin\") (95 1 6 0) (86 0 1) (105) (21))")
+         (m1-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \"xfn_g_avx2\") (10 7 16) (5 \"b\" \".Lsmall\") (21) (0 \".Lsmall\") (95 1 6 0) (86 0 1) (105) (21))")
+         (nh1-mir "((0 \"xfn_entry1\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \"xfn_entry2\") (7 \".Lavx\") (0 \".Lavx\") (95 0 7 0) (86 0 0) (105) (21))")
+         (nh1d-mir "((0 \"xfn_entry1\") (0 \"xfn_entry2\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 0 7 0) (86 0 0) (105) (21))")
+         (nm1a-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 0 7 0) (51) (86 0 0) (105) (21))")
+         (nm1b-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (51) (95 0 7 0) (86 0 0) (105) (21))")
+         (nm1ok-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (7 \".Lloop\") (51) (0 \".Lloop\") (95 0 7 0) (86 0 0) (105) (21))")
+         (nl1-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 0 7 0) (86 0 0))")
+         (lh1a-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (101 1 1) (105) (21))")
+         (lh1b-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (101 9 9) (105) (21))")
+         (lh1c-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (101 1 2) (105) (21))")
+         (r-h1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                  "--args" (cat "(" h1-mir " 0 (0 nil nil nil) user)")) ""))
+         (r-h1c (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                   "--args" (cat "(" h1c-mir " 0 (0 nil nil nil) user)")) ""))
+         (r-h2 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                  "--args" (cat "(user " h2-mir ")")) ""))
+         (r-h2b (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                   "--args" (cat "(user " h2b-mir ")")) ""))
+         (r-h2c (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                   "--args" (cat "(user " h2c-mir ")")) ""))
+         (r-m1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                  "--args" (cat "(user " m1-mir ")")) ""))
+         (r-nh1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                   "--args" (cat "(user " nh1-mir ")")) ""))
+         (r-nh1d (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-avx-env"
+                                    "--args" (cat "(" nh1d-mir " nil)")) ""))
+         (r-nm1a (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                    "--args" (cat "(user " nm1a-mir ")")) ""))
+         (r-nm1b (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                    "--args" (cat "(user " nm1b-mir ")")) ""))
+         (r-nm1ok (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                     "--args" (cat "(user " nm1ok-mir ")")) ""))
+         (r-nl1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv"
+                                   "--args" (cat "(user " nl1-mir ")")) ""))
+         (r-lh1a (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                    "--args" (cat "(" lh1a-mir " 0 (0 nil nil nil) user)")) ""))
+         (r-lh1b (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                    "--args" (cat "(" lh1b-mir " 0 (0 nil nil nil) user)")) ""))
+         (r-lh1c (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-add-fn-ir-user-mode"
+                                    "--args" (cat "(" lh1c-mir " 0 (0 nil nil nil) user)")) ""))
+         (ok-h1 (aos-check "AVX H1: raw-mv ret preserves live xmm1 (26 B, no load fold; dead-xmm1 control folds to 27 B)"
+                  (and (= (at r-h1 0) 0) (= (at r-h1c 0) 0)
+                       (fx= (string-find (at r-h1 1) "(26 " 0) 0)
+                       (fx= (string-find (at r-h1c 1) "(27 " 0) 0))))
+         (ok-h2 (aos-check "AVX H2: indirect jmp (60), local addr-take (15), local call (9) reject promotion (avx-env=nil)"
+                  (and (= (at r-h2 0) 0) (= (at r-h2b 0) 0) (= (at r-h2c 0) 0)
+                       (equal (aos-line1 (at r-h2 1)) "#(user nil \"xfn_f\" nil nil)")
+                       (equal (aos-line1 (at r-h2b 1)) "#(user nil \"xfn_f\" nil nil)")
+                       (equal (aos-line1 (at r-h2c 1)) "#(user nil nil nil nil)"))))
+         (ok-m1 (aos-check "AVX M1: external jcc clears stale avx edge tag (avx-env=nil)"
+                  (and (= (at r-m1 0) 0)
+                       (equal (aos-line1 (at r-m1 1)) "#(user nil \"xfn_f\" nil nil)"))))
+         (ok-nh1 (aos-check "AVX Neon-H1: secondary non-local entry label rejects promotion (fenv & direct avx-env=nil)"
+                   (and (= (at r-nh1 0) 0) (= (at r-nh1d 0) 0)
+                        (equal (aos-line1 (at r-nh1 1)) "#(user nil nil nil nil)")
+                        (equal (aos-line1 (at r-nh1d 1)) "nil"))))
+         (ok-nm1 (aos-check "AVX Neon-M1: unlabeled SSE2 after align (51) rejects promotion; labeled .Lloop after (51) promotes"
+                   (and (= (at r-nm1a 0) 0) (= (at r-nm1b 0) 0) (= (at r-nm1ok 0) 0)
+                        (equal (aos-line1 (at r-nm1a 1)) "#(user nil \"xfn_f\" nil nil)")
+                        (equal (aos-line1 (at r-nm1b 1)) "#(user nil \"xfn_f\" nil nil)")
+                        (fx>= (string-find (aos-line1 (at r-nm1ok 1)) "#(#<map:1> #<map:2> #<map:0>)" 0) 0))))
+         (ok-nl1 (aos-check "AVX Neon-L1: terminator-less fall-off-end block never elides vzeroupper (vzu-elide=#<map:0>)"
+                   (and (= (at r-nl1 0) 0)
+                        (fx>= (string-find (aos-line1 (at r-nl1 1)) "#<map:0>)" 0) 0))))
+         (ok-lh1 (aos-check "AVX Luna-H1: (101 1 1)->vmovddup C5FB12C9, (101 9 9)->C4417B12C9, (101 1 2)->vunpcklpd C5F114CA"
+                   (and (= (at r-lh1a 0) 0) (= (at r-lh1b 0) 0) (= (at r-lh1c 0) 0)
+                        (fx>= (string-find (at r-lh1a 1) "288230379525176261" 0) 0)
+                        (fx>= (string-find (at r-lh1b 1) "360288833788133828" 0) 0)
+                        (fx>= (string-find (at r-lh1c 1) "288230379542081989" 0) 0)))))
+    (and ok-h1 ok-h2 ok-m1 ok-nh1 ok-nm1 ok-nl1 ok-lh1)))
+
+;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
+(def- aos-run-lanes ((tmp str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((src "tests/regress/awfy_opt_soundness.aln")
+         (want (aos-line1 (sh/read-file-or "tests/regress/awfy_opt_soundness.expected" "")))
+         (b1 (cat tmp "/snd_o1"))
+         (b2 (cat tmp "/snd_o2"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
+         (ok-o1 (aos-check "x86-64 -O1 --verify-ir matches expected"
+                  (and (= (at c1 0) 0) (aos-run-eq (list b1 "--call" "main") want))))
+         (ok-o2 (aos-check "x86-64 -O2 --verify-ir matches expected"
+                  (and (= (at c2 0) 0) (aos-run-eq (list b2 "--call" "main") want))))
+         (ok-gc (aos-check "x86-64 -O2 GC64K (--gc-size 65536) matches expected"
+                  (and (= (at c2 0) 0) (aos-run-eq (list b2 "--gc-size" "65536" "--call" "main") want))))
+         (q (sh/which "qemu-aarch64"))
+         (ok-a64 (if (null q)
+                   (aos-skip "AArch64 -O1/-O2 parity" "qemu-aarch64")
+                   (let* ((a1 (cat tmp "/snd_a64_o1"))
+                          (a2 (cat tmp "/snd_a64_o2"))
+                          (ca1 (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" a1) ""))
+                          (ca2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" src "--bin" a2) "")))
+                     (aos-check "AArch64 -O1 & -O2 under qemu-aarch64 match expected"
+                       (and (= (at ca1 0) 0) (= (at ca2 0) 0)
+                            (aos-run-eq (list q a1 "--call" "main") want)
+                            (aos-run-eq (list q a2 "--call" "main") want))))))
+         (nd (sh/which "node"))
+         (ok-wasm (if (null nd)
+                    (aos-skip "Wasm32 -O1/-O2 parity" "node")
+                    (let* ((w1 (cat tmp "/snd_o1.wasm"))
+                           (w2 (cat tmp "/snd_o2.wasm"))
+                           (cw1 (sh/exec-cmd (list "./build/alien" "-O1" "--target" "wasm32" "--file" src "--out-obj" w1) ""))
+                           (cw2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32" "--file" src "--out-obj" w2) "")))
+                      (aos-check "Wasm32 -O1 & -O2 under node match expected"
+                        (and (= (at cw1 0) 0) (= (at cw2 0) 0)
+                             (aos-run-wasm nd w1 want)
+                             (aos-run-wasm nd w2 want))))))
+         (irx (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+         (ira (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" src) ""))
+         (ok-ir (aos-check "alien-ir-verify --file PASS on x86-64 and aarch64"
+                  (and (= (at irx 0) 0) (= (at ira 0) 0))))
+         (ok-im1 (aos-check-image src "snd_img" tmp))
+         (ok-im2 (aos-check-image "bench/perf_guard/awfy/NBody.aln" "nbody_img" tmp))
+         (ok-im3 (aos-check-image "bench/perf_guard/awfy/Queens.aln" "queens_img" tmp))
+         (ok-cg (aos-check-codegen tmp (sh/which "objdump")))
+         (ok-avx (aos-check-avx-mir-guards))
+         (ok-rt (aos-check-rt-tables (list "x86-64" "aarch64" "wasm32" "windows"))))
+    (and ok-o1 ok-o2 ok-gc ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-rt)))
+
+;; Entry point running all soundness lanes in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((ok (sh/with-temp-dir "awfy_opt_soundness_" (lambda ((tmp str)) (aos-run-lanes tmp)))))
+    (if ok 0 1)))
