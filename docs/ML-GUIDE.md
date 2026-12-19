@@ -55,13 +55,18 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
 
 ### AlienTrain-GPU: Dual-Arch H100 (`sm_90a`) & A100 (`sm_80`) Training, LoRA & GRPO
 
-Full architecture and proofs: **[`docs/ALIEN-TRAIN-GPU-DESIGN.md`](ALIEN-TRAIN-GPU-DESIGN.md)** (`63/63` Lean 4 proofs via `make verify-train`, `92/92` zero-spill kernels).
+Full architecture and proofs: **[`docs/ALIEN-TRAIN-GPU-DESIGN.md`](ALIEN-TRAIN-GPU-DESIGN.md)** (`77/77` Lean 4 proofs via `make verify-train`, `114/114` zero-spill kernels).
 
 <p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-fp8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-fp8-light.svg"><img src="assets/bench/ml-train-h100-fp8-light.svg" alt="AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs PyTorch + torchao Float8" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-light.svg"><img src="assets/bench/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 (sm_90a): 5/5 #1 Throughput vs PyTorch" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-a100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-a100-light.svg"><img src="assets/bench/ml-train-a100-light.svg" alt="AlienTrain-GPU A100 (sm_80): Training and RL vs PyTorch" width="390"></picture>
 </p>
 
+- **NVIDIA H100 Native FP8 (`sm_90a`, `E4M3`/`E5M2`, `5/5 #1` vs `PyTorch 2.17 + torchao Float8 + torch.compile`, [`results_h100_fp8.json`](../bench/ml/train/results_h100_fp8.json)):**
+  - `W1_1B_none` **54,093 tok/s** (**1.085x**, `137.4x` cold start, `-1.97 GiB` VRAM) and `W1_1B_full` **52,313 tok/s** (**1.092x**, `+13.0%` vs BF16, `164.7x` cold start, `-3.75 GiB` VRAM)
+  - `W2_3B_full` **18,686 tok/s** (**1.183x**, `+15.7%` vs BF16, `187.5x` cold start, `-1.06 GiB` VRAM)
+  - `W3_8B_lora` **14,469 tok/s** (**1.200x**, `+29.5%` vs BF16, `-0.54 GiB` VRAM) and `W4_8B_grpo` **12,572 tok/s** (**1.183x**, `+37.1%` vs BF16, `-0.25 GiB` VRAM)
 - **NVIDIA H100 (`sm_90a`, 95.1 GiB, `5/5 #1` vs `PyTorch 2.17 + torch.compile`, [`results_h100.json`](../bench/ml/train/results_h100.json)):**
   - `W1_1B_none` **53,971 tok/s** (**1.006x**, `60.8x` faster cold start, `-9.19 GiB` VRAM) and `W1_1B_full` **46,276 tok/s** (**1.029x**, `68.1x` faster cold start, `-5.47 GiB` VRAM)
   - `W2_3B_full` **16,151 tok/s** (**1.067x**, `85.8x` faster cold start)
