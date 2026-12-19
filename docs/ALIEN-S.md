@@ -8,7 +8,7 @@
 
 # Typed Alien-S: No-GC Systems & Runtime Leaf Subset
 
-[Docs Index](README.md) · [AIR Reference](AIR.md) · [Compiler Internals](internals.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [Freestanding & Lean Design](ALIEN-S-FREESTANDING-LEAN-DESIGN.md) · [All Benchmarks](benchmarks.md)
+[Docs Index](README.md) · [AIR Reference](AIR.md) · [Compiler Internals](internals.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [Dual-Body Verified Hardware Leaves](VERIFIED-HARDWARE-LEAVES.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [Freestanding & Lean Design](ALIEN-S-FREESTANDING-LEAN-DESIGN.md) · [All Benchmarks](benchmarks.md)
 
 **Typed Alien-S** is Alien's no-GC, unboxed, bounds-checked native leaf dialect for writing runtime hot paths, freestanding Ring-0 microkernels, hardware abstraction layers (HALs), storage leaves, and interrupt handlers. It is designed to feel like Alien at the source level and like C at the memory boundary: unboxed 64-bit scalars, borrowed byte slices, automatic bounds-check elimination, zero implicit heap allocation, and zero register or instruction-encoding boilerplate.
 

@@ -2,7 +2,7 @@
 
 Alien ships a self-contained, zero-dependency cryptography stack written directly in Alien, paired with constant-time hardware-dispatched runtime leaves for AEAD, hashing, Keccak, NTT/PQMul, ECC, and non-moving `SecretSlot` key storage. This page explains the architecture, misuse-resistant APIs, formal and constant-time assurance, **explicit security disclaimers and limitations**, the `make verify-crypto` gate, and pinned benchmark results.
 
-> **Related docs:** [README](../README.md) · [Security Showcase](SECURITY-SHOWCASE.md) · [External Audit Scope](CRYPTO-AUDIT-SCOPE.md) · [Verification & Security](verification-and-security.md) · [Multi-Target & FFI v2](MULTI-TARGET.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [Opt-in `lib/` Catalog](../lib/README.md)
+> **Related docs:** [README](../README.md) · [Security Showcase](SECURITY-SHOWCASE.md) · [External Audit Scope](CRYPTO-AUDIT-SCOPE.md) · [Dual-Body Verified Hardware Leaves](VERIFIED-HARDWARE-LEAVES.md) · [Verification & Security](verification-and-security.md) · [Multi-Target & FFI v2](MULTI-TARGET.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [Opt-in `lib/` Catalog](../lib/README.md)
 
 ## Table of Contents
 

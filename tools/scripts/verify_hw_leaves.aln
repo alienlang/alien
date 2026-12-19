@@ -1,0 +1,2342 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/verify_hw_leaves.aln -- Unified Dual-Body Verified Hardware-Leaf
+;;; Registry, Manifest Auditor, and Live Multi-Tier A/B Parity Harness.
+;;;
+;;; Verifies Alien's Dual-Body Verified Hardware-Leaf convention
+;;; (docs/VERIFIED-HARDWARE-LEAVES.md) across all 5 hardware-leaf domains:
+;;;   1. crypto       (AES-GCM/SIV/ChaCha, CBC/streaming, SHA-256, SHA-512, ECC, PQC)
+;;;   2. audio_rt     (direct x86-64 AVX2/FMA + SSE2 fallback DSP oracle)
+;;;   3. media_mobile (SIMD color/YUV, VP8/JPEG codec, PNG/DEFLATE lossless leaves)
+;;;   4. ml           (mobile AMP-K 4-tier QGEMM + CPU AVX-512/AVX2/scalar GGML QGEMM)
+;;;   5. alien_s      (Typed Alien-S extracted portable runtime leaves + SIMD arms)
+;;;
+;;; Design inspiration credit: https://github.com/anthropics/rattle (Anthropic PBC,
+;;; Apache-2.0) for the dual-body verified hardware-leaf pattern; implemented 100%
+;;; clean-room in pure Alien (.aln) and Lean 4 with zero verbatim copying.
+;;;
+;;; Usage:
+;;;   ./tools/scripts/verify_hw_leaves.aln [--full | --quick | --list | --check-manifest | --self-test]
+;;;                                        [--pillar <crypto|audio_rt|media_mobile|ml|alien_s>]
+;;;                                        [--with-lean] [--help]
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Registered dual-body hardware-leaf family entry.
+;; Every registered `id` MUST match a live branch in `dispatch-family-core`
+;; (enforced fail-closed by `audit-manifest` via dry-run dispatch probe).
+(struct LeafFamily
+  (id str)
+  (pillar str)
+  (ref-files (list str))
+  (fast-files (list str))
+  (switch-file str)
+  (switch-token str)
+  (lean-files (list str))
+  (parity-test str)
+  (parity-mode str)
+  (audit-gate str))
+
+;; Parsed command-line options.
+(struct CliOpts
+  (mode str)
+  (mode-set bool)
+  (pillar str)
+  (with-lean bool))
+
+;; Aggregate pass/fail/skip tally.
+(struct Tally
+  (passed i64)
+  (failed i64)
+  (skipped i64))
+
+;; Canonical list of supported pillars.
+(def- valid-pillars () -> (list str)
+  (list "crypto" "audio_rt" "media_mobile" "ml" "alien_s"))
+
+;; Pillars included in `--quick` mode.
+(def- quick-pillars () -> (list str)
+  (list "crypto" "media_mobile" "alien_s"))
+
+;; All hardware opt-out and runtime-override env vars stripped before running any tier.
+(def- all-opt-out-env-vars () -> (list str)
+  (list "ALIEN_NO_HW_AEAD"
+        "ALIEN_NO_SHA_NI"
+        "ALIEN_NO_HW_SHA"
+        "ALIEN_NO_HW_ECC"
+        "ALIEN_NO_HW_PQC"
+        "ALIEN_NO_HW_MEDIA"
+        "ALIEN_NO_AVX2"
+        "ALIEN_NO_SSE42"
+        "ALIEN_NO_AVX512"
+        "ALIEN_NO_SSE41"
+        "ALIEN_NO_BMI2"
+        "ALIEN_FORCE_NO_FMA3"
+        "ALIEN_FORCE_NO_F16C"
+        "ALIEN_A64_SHA2"
+        "ALIEN_A64_CRC32"
+        "ALIEN_NO_SIMDGROUP_MATRIX"
+        "ALIEN_METAL_NO_SIMDGROUP"
+        "ALIEN_ML_QGEMM_IMPL"
+        "ALIEN_ML_QD_DISABLE_FAST"
+        "ALIEN_ML_RT"
+        "ALIEN_ML_RT_BIN"
+        "ALIEN_TEST_RT_BIN"
+        "ALIEN_ML_RT_LIBRARY"
+        "ALIEN_ML_THREADS"
+        "ALIEN_ML_NO_CUBLAS"
+        "ALIEN_ML_NO_CUBLASLT_GEMM"))
+
+;; Canonical registry of all 12 dual-body hardware-leaf families across Alien.
+;; `lean-files` lists only domain-specific Lean proofs that cover each family;
+;; `DualBodyLeafContract.lean` is listed under `alien-s-rt-bytes` and kernel-checked
+;; by `--with-lean` and `make verify-alien-s-extract`.
+(def- leaf-registry () -> (list LeafFamily)
+  (list
+    (make-LeafFamily
+      "crypto-aead-gcm-siv" "crypto"
+      (list "lib/crypto_aes_ct.aln" "lib/crypto_safe.aln"
+            "src/xa_air_rt_w1_data_aead.aln" "src/xa_air_rt_w1_data_siv.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_simd_x64.aln" "src/xa_comp_aead_a64.aln")
+      "src/xa_comp_aead_x64.aln" "rt_aead_hw_probe"
+      (list "bench/verify/crypto/AesCtExtractedProof.lean"
+            "bench/verify/crypto/ChaChaGhashExtractedProof.lean"
+            "bench/verify/crypto/Poly1305ExtractedProof.lean")
+      "tests/crypto/hw_aead_v2_test.aln" "bit-exact" "make verify-crypto")
+    (make-LeafFamily
+      "crypto-cbc-stream" "crypto"
+      (list "lib/crypto_stream.aln" "lib/crypto_aes_ct.aln" "src/xa_air_rt_w1_data_sha1.aln")
+      (list "src/xa_be_x64.aln" "src/xa_comp_aead_a64.aln")
+      "src/xa_comp_aead_x64.aln" "rt_aead_hw_probe"
+      (list "bench/verify/crypto/AesCtExtractedProof.lean")
+      "tests/crypto/crypto_stream_test.aln" "bit-exact" "make verify-crypto")
+    (make-LeafFamily
+      "crypto-sha256" "crypto"
+      (list "lib/crypto.aln" "src/xa_air_rt_w1_data_hmac.aln")
+      (list "src/xa_air_rt_pal.aln" "src/xa_be_a64_prog_a.aln")
+      "src/xa_air_rt_pal.aln" "rt_d_pal_no_sha_ni"
+      nil
+      "tests/crypto/sha256_hw_parity_test.aln" "bit-exact" "make verify-crypto")
+    (make-LeafFamily
+      "crypto-sha512" "crypto"
+      (list "lib/crypto.aln" "src/xa_air_rt_w1_data_aead.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_a64.aln")
+      "src/xa_comp_aead_x64.aln" "rt_sha512_hw_probe"
+      nil
+      "tests/crypto/sha512_hw_parity_test.aln" "bit-exact" "make verify-crypto")
+    (make-LeafFamily
+      "crypto-ecc-25519-p256" "crypto"
+      (list "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
+            "lib/crypto_p256.aln" "lib/crypto_xeddsa.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_aead.aln")
+      "src/xa_comp_aead_x64.aln" "rt_ecc_hw_probe"
+      (list "bench/verify/crypto/Field25519ExtractedProof.lean"
+            "bench/verify/crypto/Scalar25519ExtractedProof.lean"
+            "bench/verify/crypto/P256ExtractedProof.lean")
+      "tests/crypto/p256_fast_test.aln" "bit-exact" "make verify-crypto")
+    (make-LeafFamily
+      "crypto-pqc-ntt-keccak" "crypto"
+      (list "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mldsa_ntt.aln")
+      (list "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_a64.aln")
+      "src/xa_comp_aead_x64.aln" "rt_pqc_hw_probe"
+      (list "bench/verify/crypto/MlKemNttExtractedProof.lean"
+            "bench/verify/crypto/MlDsaNttExtractedProof.lean")
+      "tests/crypto/pqc_simd_parity_test.aln" "bit-exact" "make verify-crypto")
+    (make-LeafFamily
+      "audio-rt-dsp" "audio_rt"
+      (list "lib/audio_rt/eval.aln" "lib/audio_rt/sched.aln" "lib/audio_rt/f32_exact.aln")
+      (list "lib/audio_rt/emit_x64.aln" "lib/audio_rt/emit_a64.aln"
+            "lib/audio_rt/emit_wasm.aln" "lib/audio_rt/emit_c11.aln"
+            "ext/audio_rt/adsp_oracle_x64.h" "ext/audio_rt/adsp_fp_a64.h")
+      "ext/audio_rt/adsp_oracle_x64.h" "adsp_x64_has_usable_avx2_fma"
+      (list "bench/verify/audio_rt/AdspCertificates.lean"
+            "bench/verify/audio_rt/AdspPhase2.lean"
+            "bench/verify/audio_rt/AdspPhase3.lean")
+      "tests/audio_rt/x64_oracle_test.aln" "bit-exact" "make verify-audio-rt")
+    (make-LeafFamily
+      "media-simd-r4" "media_mobile"
+      (list "lib/media_row.aln" "lib/media_yuv.aln" "src/xa_air_rt_w1_fd.aln")
+      (list "src/xa_be_x64_leaf.aln" "src/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
+      "src/xa_be_x64_leaf.aln" "rt_media_hw_probe"
+      (list "bench/verify/media/MediaProofs.lean")
+      "tests/media/r4_simd_test.aln" "bit-exact" "make verify-media")
+    (make-LeafFamily
+      "media-simd-r5" "media_mobile"
+      (list "lib/media_decode_core.aln" "lib/media_filter.aln" "src/xa_air_rt_w1_fd.aln")
+      (list "src/xa_be_x64_leaf.aln" "src/xa_be_a64_prog_b.aln" "ext/media_mobile/core/amm_core.c")
+      "src/xa_be_x64_leaf.aln" "rt_media_hw_probe"
+      (list "bench/verify/media/MediaProofs.lean")
+      "tests/media/r5_simd_test.aln" "bit-exact" "make verify-media")
+    (make-LeafFamily
+      "ml-mobile-cpu-tiers" "ml"
+      (list "lib/ml_mobile/ref_numerics.aln" "lib/ml_mobile/ref_layout.aln" "lib/ml_mobile/ref_speech.aln")
+      (list "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_tier_scalar.c"
+            "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
+            "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_tier_wasm.c")
+      "ext/ml_mobile/ampk_tiers.c" "ampk_find_tier"
+      (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
+            "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
+            "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
+      "tests/ml_mobile/test_w7_kernels.aln" "bit-exact" "make verify-ml-mobile")
+    (make-LeafFamily
+      "ml-cpu-fused-quant" "ml"
+      (list "lib/ml/ops.aln" "lib/ml/autograd.aln" "lib/ml/optim.aln" "lib/ml/quant.aln")
+      (list "ext/ml/rt_cpu_fused_ops.h" "ext/ml/rt_qdecode.h"
+            "ext/ml/rt_qdecode_loop.h" "ext/ml/rt_metal_ops.m")
+      "ext/ml/rt_qdecode.h" "rt_qd_tier"
+      (list "bench/verify/ml/QuantBoundProofs.lean")
+      "tests/ml/m14_qdecode_ggml_test.aln" "bit-exact+bounded" "make verify-ml")
+    (make-LeafFamily
+      "alien-s-rt-bytes" "alien_s"
+      (list "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln")
+      (list "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_pal.aln")
+      "src/xa_air_rt_pal.aln" "rt_d_pal_no_avx2"
+      (list "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
+            "bench/verify/alien_s/RuntimeLeavesProofs.lean"
+            "bench/verify/alien_s/DualBodyLeafContract.lean")
+      "tests/alien_s_data_diff.aln" "bit-exact" "make verify-alien-s-extract")))
+
+;; Return t if `x` appears in `xs`.
+(def- str-member-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-member-p x (cdr xs)))))
+
+;; Walk up from `dir` looking for an Alien repository root (`Makefile` + `bench/verify/run_verify.aln`).
+(def- find-root-loop ((dir str) (depth i64)) -> (res/Result str str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/file-p (sh/path-join dir "bench/verify/run_verify.aln")))
+     (res/Ok dir))
+    ((or (fx<= depth 0) (equal dir "/") (equal dir ""))
+     (res/Err "not inside an Alien repository checkout (Makefile + bench/verify/run_verify.aln not found)"))
+    (t
+     (let ((parent (sh/dirname dir)))
+       (if (equal parent dir)
+         (res/Err "not inside an Alien repository checkout (Makefile + bench/verify/run_verify.aln not found)")
+         (find-root-loop parent (fx- depth 1)))))))
+
+;; Locate the enclosing Alien repository root from the current working directory.
+(def- find-repo-root () -> (res/Result str str) !fs-ro
+  (let ((c (sh/cwd)))
+    (if (null c)
+      (res/Err "cannot determine current working directory")
+      (find-root-loop c 12))))
+
+;; Print CLI usage banner.
+(def- print-usage () -> bool !io
+  (progn
+    (print "Usage: verify_hw_leaves.aln [MODE] [OPTIONS]")
+    (print "Modes (mutually exclusive; default: --full):")
+    (print "  --full              Audit manifest, run self-tests, and execute all live A/B parity suites")
+    (print "  --quick             Audit manifest, run self-tests, and run fast A/B parity suites (crypto/media_mobile/alien_s)")
+    (print "  --list              Print the registered dual-body hardware-leaf families (optional --pillar)")
+    (print "  --check-manifest    Audit registry paths, wired runners, live switch tokens, and Lean proofs")
+    (print "  --self-test         Run planted-fault negative mutation self-tests and positive controls")
+    (print "  --help              Show this usage text")
+    (print "Options:")
+    (print "  --pillar <name>     Filter --full/--quick/--list to one pillar: crypto|audio_rt|media_mobile|ml|alien_s")
+    (print "  --with-lean         Also run Lean 4 kernel verification of DualBodyLeafContract.lean (--full/--quick only)")
+    t))
+
+;; Set a mode flag on `opts`, failing closed if another mode was already chosen.
+(def- set-mode ((opts CliOpts) (m str)) -> (res/Result CliOpts str)
+  (if (CliOpts-mode-set opts)
+    (res/Err (cat "conflicting mode flags: --" (CliOpts-mode opts) " and --" m))
+    (res/Ok (make-CliOpts m t (CliOpts-pillar opts) (CliOpts-with-lean opts)))))
+
+;; Validate finalized CLI options for inapplicable or empty-selection combinations.
+(def- validate-opts ((opts CliOpts)) -> (res/Result CliOpts str)
+  (let ((m (CliOpts-mode opts))
+        (p (CliOpts-pillar opts))
+        (wl (CliOpts-with-lean opts)))
+    (cond
+      ((and wl (not (or (equal m "full") (equal m "quick"))))
+       (res/Err (cat "--with-lean is only valid with --full or --quick (not --" m ")")))
+      ((and (not (equal p "")) (not (or (equal m "full") (equal m "quick") (equal m "list"))))
+       (res/Err (cat "--pillar is only valid with --full, --quick, or --list (not --" m ")")))
+      ((and (equal m "quick") (not (equal p "")) (not (str-member-p p (quick-pillars))))
+       (res/Err (cat "--quick --pillar " p " selects no parity suites (quick pillars: crypto, media_mobile, alien_s)")))
+      (t (res/Ok opts)))))
+
+;; Parse all CLI arguments strictly; rejects unknown, duplicate-mode, or conflicting flags.
+(def- parse-args ((argv (list str)) (opts CliOpts)) -> (res/Result CliOpts str)
+  (if (null argv)
+    (validate-opts opts)
+    (let ((a (car argv)) (rest (cdr argv)))
+      (cond
+        ((equal a "--help") (match (set-mode opts "help") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "-h") (match (set-mode opts "help") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--full") (match (set-mode opts "full") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--quick") (match (set-mode opts "quick") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--list") (match (set-mode opts "list") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--check-manifest")
+         (match (set-mode opts "check-manifest") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--self-test")
+         (match (set-mode opts "self-test") ((res/Ok o) (parse-args rest o)) ((res/Err e) (res/Err e))))
+        ((equal a "--with-lean")
+         (parse-args rest (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (CliOpts-pillar opts) t)))
+        ((equal a "--pillar")
+         (cond
+           ((null rest) (res/Err "missing argument after --pillar"))
+           ((not (str-member-p (car rest) (valid-pillars)))
+            (res/Err (cat "unknown --pillar value: " (car rest))))
+           ((not (equal (CliOpts-pillar opts) ""))
+            (res/Err "duplicate --pillar flag"))
+           (t (parse-args (cdr rest) (make-CliOpts (CliOpts-mode opts) (CliOpts-mode-set opts) (car rest) (CliOpts-with-lean opts))))))
+        (t (res/Err (cat "unknown argument: " a)))))))
+
+;; ===========================================================================
+;; Section 1: Lexical Comment/String-Aware Scanners (Linear O(N))
+;; ===========================================================================
+
+;; Return UTF-8 byte length of scalar starting at `txt[i]`, or 0 on invalid encoding.
+(def- utf8-char-len ((txt str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let ((b0 (byte txt i)))
+      (cond
+        ((fx< b0 128) 1)
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n)
+              (fx= (fxand (byte txt (fx+ i 1)) 192) 128)) 2)
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n)
+              (fx= (fxand (byte txt (fx+ i 1)) 192) 128)
+              (fx= (fxand (byte txt (fx+ i 2)) 192) 128)) 3)
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n)
+              (fx= (fxand (byte txt (fx+ i 1)) 192) 128)
+              (fx= (fxand (byte txt (fx+ i 2)) 192) 128)
+              (fx= (fxand (byte txt (fx+ i 3)) 192) 128)) 4)
+        (t 0)))))
+
+;; Decode UTF-8 scalar at `txt[i..n)`, or -1 on invalid sequence.
+(def- utf8-decode ((txt str) (i i64) (n i64)) -> i64
+  (let ((l (utf8-char-len txt i n)))
+    (cond
+      ((fx= l 1) (byte txt i))
+      ((fx= l 2) (fx+ (fx* (fx- (byte txt i) 192) 64) (fx- (byte txt (fx+ i 1)) 128)))
+      ((fx= l 3) (fx+ (fx* (fx- (byte txt i) 224) 4096)
+                      (fx+ (fx* (fx- (byte txt (fx+ i 1)) 128) 64)
+                           (fx- (byte txt (fx+ i 2)) 128))))
+      ((fx= l 4) (fx+ (fx* (fx- (byte txt i) 240) 262144)
+                      (fx+ (fx* (fx- (byte txt (fx+ i 1)) 128) 4096)
+                           (fx+ (fx* (fx- (byte txt (fx+ i 2)) 128) 64)
+                                (fx- (byte txt (fx+ i 3)) 128)))))
+      (t -1))))
+
+;; Decode UTF-8 scalar immediately preceding byte index `end` in `txt`, or -1.
+(def- utf8-prev-cp ((txt str) (end i64)) -> i64
+  (if (fx<= end 0)
+    -1
+    (let ((b1 (byte txt (fx- end 1))))
+      (if (fx< b1 128)
+        b1
+        (utf8-prev-cp-scan txt (fx- end 1) end 3)))))
+
+;; Walk back at most 3 continuation bytes to locate the UTF-8 lead byte before `end`.
+(def- utf8-prev-cp-scan ((txt str) (p i64) (end i64) (rem i64)) -> i64
+  (cond
+    ((fx< p 0) -1)
+    ((not (fx= (fxand (byte txt p) 192) 128))
+     (if (fx= (fx+ p (utf8-char-len txt p end)) end) (utf8-decode txt p end) -1))
+    ((fx<= rem 0) -1)
+    (t (utf8-prev-cp-scan txt (fx- p 1) end (fx- rem 1)))))
+
+;; Lean 4 `isLetterLike` + `isSubScriptAlnum` non-ASCII identifier scalars.
+(def- lean-unicode-ident-cp-p ((cp i64)) -> bool
+  (or (and (fx>= cp 945) (fx<= cp 969) (not (fx= cp 955)))
+      (and (fx>= cp 913) (fx<= cp 937) (not (fx= cp 928)) (not (fx= cp 931)))
+      (and (fx>= cp 970) (fx<= cp 1019))
+      (and (fx>= cp 7936) (fx<= cp 8190))
+      (and (fx>= cp 8448) (fx<= cp 8527))
+      (and (fx>= cp 119964) (fx<= cp 120223))
+      (and (fx>= cp 192) (fx<= cp 255) (not (fx= cp 215)) (not (fx= cp 247)))
+      (and (fx>= cp 256) (fx<= cp 383))
+      (and (fx>= cp 8320) (fx<= cp 8329))
+      (and (fx>= cp 8336) (fx<= cp 8348))
+      (and (fx>= cp 7522) (fx<= cp 7530))
+      (fx= cp 11388)))
+
+;; Return t if ASCII byte `b` can continue a Lean 4 identifier.
+(def- lean-ascii-ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95)
+      (fx= b 39)))
+
+;; Return t if Unicode scalar `cp` is a Lean 4 identifier continuation character.
+(def- lean-ident-cp-p ((cp i64)) -> bool
+  (cond
+    ((fx< cp 0) nil)
+    ((fx< cp 128) (lean-ascii-ident-byte-p cp))
+    (t (lean-unicode-ident-cp-p cp))))
+
+;; Return t if the scalar immediately before `idx` in `txt` is a Lean identifier character.
+(def- lean-ident-before-p ((txt str) (idx i64)) -> bool
+  (lean-ident-cp-p (utf8-prev-cp txt idx)))
+
+;; Return t if the scalar starting at `idx` in `txt` is a Lean identifier character.
+(def- lean-ident-at-p ((txt str) (idx i64) (n i64)) -> bool
+  (if (fx>= idx n) nil (lean-ident-cp-p (utf8-decode txt idx n))))
+
+;; Return t if ASCII byte `b` can be part of a switch/symbol identifier.
+(def- sym-ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95)
+      (fx= b 45)))
+
+;; Advance index past a line comment (`--`, `;`, `//`) to the next newline or EOF.
+(def- skip-line-comment ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte txt i) 10) (fx+ i 1))
+    (t (skip-line-comment txt (fx+ i 1) n))))
+
+;; Advance index past a nested `/- ... -/` Lean block comment; returns -1 if unclosed.
+(def- skip-lean-block-comment ((txt str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx<= depth 0) i)
+    ((fx>= i n) -1)
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45))
+     (skip-lean-block-comment txt (fx+ i 2) n (fx+ depth 1)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 47))
+     (skip-lean-block-comment txt (fx+ i 2) n (fx- depth 1)))
+    (t (skip-lean-block-comment txt (fx+ i 1) n depth))))
+
+;; Advance index past a C `/* ... */` block comment; returns -1 if unclosed.
+(def- skip-c-block-comment ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 42) (fx= (byte txt (fx+ i 1)) 47)) (fx+ i 2))
+    (t (skip-c-block-comment txt (fx+ i 1) n))))
+
+;; Advance index past a double-quoted string literal respecting `\` escapes; returns -1 if unclosed.
+(def- skip-dq-str ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte txt i) 92) (if (fx< (fx+ i 1) n) (skip-dq-str txt (fx+ i 2) n) -1))
+    ((fx= (byte txt i) 34) (fx+ i 1))
+    (t (skip-dq-str txt (fx+ i 1) n))))
+
+;; Advance index past a C single-quoted character literal `'...'` respecting `\` escapes; returns -1 if unclosed.
+(def- skip-c-char ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte txt i) 10) -1)
+    ((fx= (byte txt i) 92) (if (fx< (fx+ i 1) n) (skip-c-char txt (fx+ i 2) n) -1))
+    ((fx= (byte txt i) 39) (fx+ i 1))
+    (t (skip-c-char txt (fx+ i 1) n))))
+
+;; Return t if `c` is an ASCII hex digit `[0-9a-fA-F]`.
+(def- hex-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 70))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; Return t if `txt[i..i+k)` consists of `k` ASCII hex digits.
+(def- has-k-hex-p ((txt str) (i i64) (n i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((or (fx>= i n) (not (hex-byte-p (byte txt i)))) nil)
+    (t (has-k-hex-p txt (fx+ i 1) n (fx- k 1)))))
+
+;; Advance index past a Lean 4 char literal starting after opening `'`; returns -1 if invalid/unclosed.
+(def- skip-lean-char ((txt str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((b (byte txt i)))
+      (cond
+        ((or (fx= b 39) (fx= b 10) (fx= b 13)) -1)
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n)
+           -1
+           (let ((e (byte txt (fx+ i 1))))
+             (cond
+               ((and (fx= e 120) (fx< (fx+ i 4) n) (has-k-hex-p txt (fx+ i 2) n 2) (fx= (byte txt (fx+ i 4)) 39))
+                (fx+ i 5))
+               ((and (fx= e 117) (fx< (fx+ i 6) n) (has-k-hex-p txt (fx+ i 2) n 4) (fx= (byte txt (fx+ i 6)) 39))
+                (fx+ i 7))
+               ((and (or (fx= e 92) (fx= e 34) (fx= e 39) (fx= e 114) (fx= e 110) (fx= e 116))
+                     (fx< (fx+ i 2) n) (fx= (byte txt (fx+ i 2)) 39))
+                (fx+ i 3))
+               (t -1)))))
+        (t
+         (let ((l (utf8-char-len txt i n)))
+           (if (and (fx> l 0) (fx< (fx+ i l) n) (fx= (byte txt (fx+ i l)) 39))
+             (fx+ (fx+ i l) 1)
+             -1)))))))
+
+;; Count consecutive `#` bytes starting at `i`.
+(def- count-hashes ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (and (fx< i n) (fx= (byte txt i) 35))
+    (count-hashes txt (fx+ i 1) n (fx+ acc 1))
+    acc))
+
+;; Check if `k` consecutive `#` bytes appear starting at `i`.
+(def- has-n-hashes-p ((txt str) (i i64) (n i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((or (fx>= i n) (not (fx= (byte txt i) 35))) nil)
+    (t (has-n-hashes-p txt (fx+ i 1) n (fx- k 1)))))
+
+;; Advance index past a Lean 4 raw string literal `r"..."` or `r#"..."#` after opening `"`; returns -1 if unclosed.
+(def- skip-lean-raw-str ((txt str) (i i64) (n i64) (hashes i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and (fx= (byte txt i) 34) (has-n-hashes-p txt (fx+ i 1) n hashes))
+     (fx+ (fx+ i 1) hashes))
+    (t (skip-lean-raw-str txt (fx+ i 1) n hashes))))
+
+;; Return hash count (>= 0) if `txt` at `i` starts a Lean 4 raw string `r"..."` or `r#..."`, else -1.
+(def- raw-str-start-hashes ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx= (byte txt i) 114) (not (lean-ident-before-p txt i)))
+    (let* ((nh (count-hashes txt (fx+ i 1) n 0))
+           (qpos (fx+ (fx+ i 1) nh)))
+      (if (and (fx< qpos n) (fx= (byte txt qpos) 34)) nh -1))
+    -1))
+
+;; Return t if `txt` at `i` starts a Lean 4 guillemet identifier `«` (UTF-8 `0xC2 0xAB`).
+(def- guillemet-open-p ((txt str) (i i64) (n i64)) -> bool
+  (and (fx< (fx+ i 1) n) (fx= (byte txt i) 194) (fx= (byte txt (fx+ i 1)) 171)))
+
+;; Return t if `txt` at `i` is a closing Lean 4 guillemet `»` (UTF-8 `0xC2 0xBB`).
+(def- guillemet-close-p ((txt str) (i i64) (n i64)) -> bool
+  (and (fx< (fx+ i 1) n) (fx= (byte txt i) 194) (fx= (byte txt (fx+ i 1)) 187)))
+
+;; Advance past `«...»` starting after `«`, returning index after `»` or -1 if unclosed.
+(def- skip-guillemet ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((guillemet-close-p txt i n) (fx+ i 2))
+    (t (skip-guillemet txt (fx+ i 1) n))))
+
+;; Return t if `txt` at `i` starts an interpolated string prefix `s!`, `m!`, or `f!` (2 bytes)
+;; with whole-identifier boundary before it.
+(def- short-interp-prefix-p ((txt str) (i i64) (n i64)) -> bool
+  (and (fx< (fx+ i 1) n)
+       (not (lean-ident-before-p txt i))
+       (let ((b (byte txt i)))
+         (or (fx= b 115) (fx= b 109) (fx= b 102)))
+       (fx= (byte txt (fx+ i 1)) 33)))
+
+;; Return t if `txt` at `i` starts whole-word `dbg_trace` (9 bytes).
+(def- dbg-trace-prefix-p ((txt str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 9) n)
+       (not (lean-ident-before-p txt i))
+       (equal (sub txt i (fx+ i 9)) "dbg_trace")
+       (not (lean-ident-at-p txt (fx+ i 9) n))))
+
+;; Return list of forbidden Lean 4 proof-admission and trust-boundary tokens.
+(def- forbidden-lean-words () -> (list str)
+  (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "bv_decide"
+        "ofReduceBool" "ofReduceNat" "skipKernelTC"))
+
+;; Single-pass O(N) Lean 4 lexical scanner stripping comments and inert literals
+;; while preserving all live code (including nested `{...}` inside `s!"..."`, `f!"..."`, `m!"..."`,
+;; and `dbg_trace "..."` even when separated from `"` by newlines or `--`/`/- ... -/` comments).
+;; Handles zero-hash `r"..."`, hashed `r#"..."#`, `«...»`, char literals, and fails closed
+;; on unclosed comments, strings, raw strings, char literals, or quoted identifiers.
+(def- strip-lean-code-loop ((txt str) (i i64) (n i64) (in-interp bool) (pend-interp bool)
+                            (bstack (list i64)) (sb !strbuf)) -> (res/Result str str)
+  (cond
+    ((fx>= i n)
+     (if (or in-interp (not (null bstack)))
+       (res/Err "unclosed interpolated string literal")
+       (res/Ok (strbuf-to-str sb))))
+    (in-interp
+     (let ((b (byte txt i)))
+       (cond
+         ((fx= b 92)
+          (if (fx< (fx+ i 1) n)
+            (strip-lean-code-loop txt (fx+ i 2) n t nil bstack sb)
+            (res/Err "unclosed interpolated string literal")))
+         ((fx= b 34)
+          (strip-lean-code-loop txt (fx+ i 1) n nil nil (cdr bstack) (strbuf-push-byte! sb 32)))
+         ((fx= b 123)
+          (strip-lean-code-loop txt (fx+ i 1) n nil nil (cons 1 (cdr bstack)) (strbuf-push-byte! sb 32)))
+         (t (strip-lean-code-loop txt (fx+ i 1) n t nil bstack sb)))))
+    (t
+     (let ((b (byte txt i))
+           (nh (raw-str-start-hashes txt i n)))
+       (cond
+         ((fx>= nh 0)
+          (let ((nxt (skip-lean-raw-str txt (fx+ (fx+ i 2) nh) n nh)))
+            (if (fx< nxt 0)
+              (res/Err "unclosed raw string literal")
+              (strip-lean-code-loop txt nxt n nil nil bstack (strbuf-push-byte! sb 32)))))
+         ((guillemet-open-p txt i n)
+          (let ((nxt (skip-guillemet txt (fx+ i 2) n)))
+            (if (fx< nxt 0)
+              (res/Err "unclosed quoted identifier")
+              (let ((inner (sub txt (fx+ i 2) (fx- nxt 2))))
+                (if (str-member-p inner (forbidden-lean-words))
+                  (res/Err inner)
+                  (strip-lean-code-loop txt nxt n nil nil bstack (strbuf-push-byte! sb 32)))))))
+         ((and (fx< (fx+ i 1) n) (fx= b 45) (fx= (byte txt (fx+ i 1)) 45))
+          (strip-lean-code-loop txt (skip-line-comment txt (fx+ i 2) n) n nil pend-interp bstack (strbuf-push-byte! sb 10)))
+         ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte txt (fx+ i 1)) 45))
+          (let ((nxt (skip-lean-block-comment txt (fx+ i 2) n 1)))
+            (if (fx< nxt 0)
+              (res/Err "unclosed block comment")
+              (strip-lean-code-loop txt nxt n nil pend-interp bstack (strbuf-push-byte! sb 32)))))
+         ((and (fx= b 34) pend-interp)
+          (strip-lean-code-loop txt (fx+ i 1) n t nil (cons 0 bstack) (strbuf-push-byte! sb 32)))
+         ((fx= b 34)
+          (let ((nxt (skip-dq-str txt (fx+ i 1) n)))
+            (if (fx< nxt 0)
+              (res/Err "unclosed string literal")
+              (strip-lean-code-loop txt nxt n nil nil bstack (strbuf-push-byte! sb 32)))))
+         ((fx= b 39)
+          (cond
+            ((lean-ident-before-p txt i)
+             (strip-lean-code-loop txt (fx+ i 1) n nil nil bstack (strbuf-push-byte! sb 39)))
+            ((and (fx> i 0) (fx= (byte txt (fx- i 1)) 93))
+             (strip-lean-code-loop txt (fx+ i 1) n nil nil bstack (strbuf-push-byte! sb 39)))
+            ((and (fx< (fx+ i 1) n) (fx= (byte txt (fx+ i 1)) 39))
+             (strip-lean-code-loop txt (fx+ i 2) n nil nil bstack (strbuf-push-byte! sb 32)))
+            (t
+             (let ((nxt (skip-lean-char txt (fx+ i 1) n)))
+               (if (fx< nxt 0)
+                 (res/Err "unterminated char literal")
+                 (strip-lean-code-loop txt nxt n nil nil bstack (strbuf-push-byte! sb 32)))))))
+         ((and (fx= b 123) (not (null bstack)))
+          (strip-lean-code-loop txt (fx+ i 1) n nil nil (cons (fx+ (car bstack) 1) (cdr bstack)) (strbuf-push-byte! sb 123)))
+         ((and (fx= b 125) (not (null bstack)))
+          (let ((d (car bstack)))
+            (if (fx<= d 1)
+              (strip-lean-code-loop txt (fx+ i 1) n t nil (cons 0 (cdr bstack)) (strbuf-push-byte! sb 32))
+              (strip-lean-code-loop txt (fx+ i 1) n nil nil (cons (fx- d 1) (cdr bstack)) (strbuf-push-byte! sb 125)))))
+         ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (strip-lean-code-loop txt (fx+ i 1) n nil pend-interp bstack (strbuf-push-byte! sb b)))
+         ((short-interp-prefix-p txt i n)
+          (strip-lean-code-loop txt (fx+ i 2) n nil t bstack (strbuf-push-str! sb (sub txt i (fx+ i 2)))))
+         ((dbg-trace-prefix-p txt i n)
+          (strip-lean-code-loop txt (fx+ i 9) n nil t bstack (strbuf-push-str! sb "dbg_trace")))
+         (t (strip-lean-code-loop txt (fx+ i 1) n nil nil bstack (strbuf-push-byte! sb b))))))))
+
+;; Return t if `code` contains `tok` as a whole Lean identifier (Unicode-aware) at or after `pos`.
+(def- has-lean-word-loop ((code str) (tok str) (pos i64) (n i64) (tlen i64)) -> bool
+  (let ((idx (string-find code tok pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((before-ok (not (lean-ident-before-p code idx)))
+             (end (fx+ idx tlen))
+             (after-ok (not (lean-ident-at-p code end n))))
+        (if (and before-ok after-ok)
+          t
+          (has-lean-word-loop code tok (fx+ idx 1) n tlen))))))
+
+;; Check a list of forbidden Lean tokens against stripped live code; return first hit or "".
+(def- first-forbidden-lean-word ((code str) (toks (list str))) -> str
+  (if (null toks)
+    ""
+    (let ((tok (car toks)))
+      (if (has-lean-word-loop code tok 0 (len code) (len tok))
+        tok
+        (first-forbidden-lean-word code (cdr toks))))))
+
+;; Return t if `code` starting at `after-native` matches optional ASCII whitespace, `:=`,
+;; optional ASCII whitespace, and whole-word `true` (bounded lookahead after `native`).
+(def- native-assigns-true-p ((code str) (after-native i64) (n i64)) -> bool
+  (let ((cpos (skip-ascii-ws code after-native n)))
+    (if (and (fx<= (fx+ cpos 2) n) (equal (sub code cpos (fx+ cpos 2)) ":="))
+      (let ((vpos (skip-ascii-ws code (fx+ cpos 2) n)))
+        (and (fx<= (fx+ vpos 4) n)
+             (equal (sub code vpos (fx+ vpos 4)) "true")
+             (not (lean-ident-at-p code (fx+ vpos 4) n))))
+      nil)))
+
+;; Single-pass O(N) stack-based scanner detecting `decide +native` and
+;; `decide (config := { ... native := true ... })` without rescanning or copying nested suffixes.
+;; Tracks paren `depth`, monotone stack `dec-depths` of paren depths opened by `decide (`,
+;; and `saw-decide` (preserved across ASCII whitespace after `decide`).
+(def- scan-decide-native-loop ((code str) (i i64) (n i64) (depth i64)
+                               (dec-depths (list i64)) (saw-decide bool)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((b (byte code i)))
+      (cond
+        ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+         (scan-decide-native-loop code (fx+ i 1) n depth dec-depths saw-decide))
+        ((fx= b 40)
+         (let* ((d2 (fx+ depth 1))
+                (st2 (if saw-decide (cons d2 dec-depths) dec-depths)))
+           (scan-decide-native-loop code (fx+ i 1) n d2 st2 nil)))
+        ((fx= b 41)
+         (let ((st2 (if (and (not (null dec-depths)) (fx= (car dec-depths) depth))
+                      (cdr dec-depths)
+                      dec-depths))
+               (d2 (if (fx> depth 0) (fx- depth 1) 0)))
+           (scan-decide-native-loop code (fx+ i 1) n d2 st2 nil)))
+        ((and saw-decide
+              (fx<= (fx+ i 7) n)
+              (equal (sub code i (fx+ i 7)) "+native")
+              (not (lean-ident-at-p code (fx+ i 7) n)))
+         t)
+        ((and (fx<= (fx+ i 6) n)
+              (equal (sub code i (fx+ i 6)) "decide")
+              (not (lean-ident-before-p code i))
+              (not (lean-ident-at-p code (fx+ i 6) n)))
+         (scan-decide-native-loop code (fx+ i 6) n depth dec-depths t))
+        ((and (not (null dec-depths))
+              (fx<= (fx+ i 6) n)
+              (equal (sub code i (fx+ i 6)) "native")
+              (not (lean-ident-before-p code i))
+              (not (lean-ident-at-p code (fx+ i 6) n)))
+         (if (native-assigns-true-p code (fx+ i 6) n)
+           t
+           (scan-decide-native-loop code (fx+ i 6) n depth dec-depths nil)))
+        (t (scan-decide-native-loop code (fx+ i 1) n depth dec-depths nil))))))
+
+;; Advance index past ASCII whitespace (` `, `\t`, `\r`, `\n`).
+(def- skip-ascii-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((b (byte s i)))
+             (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+    (skip-ascii-ws s (fx+ i 1) n)
+    i))
+
+;; Scan raw Lean 4 source for forbidden admission/trust tokens or unclosed lexical syntax;
+;; returns "" when clean or a diagnostic reason.
+(def- lean-admission-reason ((txt str)) -> str
+  (match (strip-lean-code-loop txt 0 (len txt) nil nil nil (strbuf-new (len txt)))
+    ((res/Err msg) msg)
+    ((res/Ok code)
+     (let ((w (first-forbidden-lean-word code (forbidden-lean-words))))
+       (cond
+         ((not (equal w "")) w)
+         ((scan-decide-native-loop code 0 (len code) 0 nil nil) "decide +native")
+         (t ""))))))
+
+;; Strip Alien `; ...` line comments while preserving string literals verbatim.
+(def- strip-aln-comments-loop ((txt str) (i i64) (n i64) (in-str bool) (esc bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte txt i)))
+      (cond
+        (in-str
+         (cond
+           (esc (strip-aln-comments-loop txt (fx+ i 1) n t nil (strbuf-push-byte! sb b)))
+           ((fx= b 92) (strip-aln-comments-loop txt (fx+ i 1) n t t (strbuf-push-byte! sb b)))
+           ((fx= b 34) (strip-aln-comments-loop txt (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))
+           (t (strip-aln-comments-loop txt (fx+ i 1) n t nil (strbuf-push-byte! sb b)))))
+        ((fx= b 59)
+         (strip-aln-comments-loop txt (skip-line-comment txt (fx+ i 1) n) n nil nil (strbuf-push-byte! sb 10)))
+        ((fx= b 34) (strip-aln-comments-loop txt (fx+ i 1) n t nil (strbuf-push-byte! sb b)))
+        (t (strip-aln-comments-loop txt (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))))))
+
+;; Strip C `//` comments, `/* ... */` comments, `'...'` char literals, and `"..."` string literals
+;; so only live C identifiers/code remain (fails closed on unclosed delimiters).
+(def- strip-c-code-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+  (if (fx>= i n)
+    (res/Ok (strbuf-to-str sb))
+    (let ((b (byte txt i)))
+      (cond
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte txt (fx+ i 1)) 47))
+         (strip-c-code-loop txt (skip-line-comment txt (fx+ i 2) n) n (strbuf-push-byte! sb 10)))
+        ((and (fx< (fx+ i 1) n) (fx= b 47) (fx= (byte txt (fx+ i 1)) 42))
+         (let ((nxt (skip-c-block-comment txt (fx+ i 2) n)))
+           (if (fx< nxt 0)
+             (res/Err "unclosed C block comment")
+             (strip-c-code-loop txt nxt n (strbuf-push-byte! sb 32)))))
+        ((fx= b 34)
+         (let ((nxt (skip-dq-str txt (fx+ i 1) n)))
+           (if (fx< nxt 0)
+             (res/Err "unclosed C string literal")
+             (strip-c-code-loop txt nxt n (strbuf-push-byte! sb 32)))))
+        ((fx= b 39)
+         (let ((nxt (skip-c-char txt (fx+ i 1) n)))
+           (if (fx< nxt 0)
+             (res/Err "unclosed C char literal")
+             (strip-c-code-loop txt nxt n (strbuf-push-byte! sb 32)))))
+        (t (strip-c-code-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Return t if `code` contains `tok` with whole-identifier boundaries starting at or after `pos`.
+(def- has-sym-word-loop ((code str) (tok str) (pos i64) (n i64) (tlen i64)) -> bool
+  (let ((idx (string-find code tok pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((before-ok (or (fx= idx 0) (not (sym-ident-byte-p (byte code (fx- idx 1))))))
+             (end (fx+ idx tlen))
+             (after-ok (or (fx>= end n) (not (sym-ident-byte-p (byte code end))))))
+        (if (and before-ok after-ok)
+          t
+          (has-sym-word-loop code tok (fx+ idx 1) n tlen))))))
+
+;; Map the third byte of an ISO C11 `??<c>` trigraph to its replacement ASCII byte, or -1 if not a trigraph.
+(def- c-trigraph-byte ((b i64)) -> i64
+  (cond
+    ((fx= b 61) 35)
+    ((fx= b 47) 92)
+    ((fx= b 39) 94)
+    ((fx= b 40) 91)
+    ((fx= b 41) 93)
+    ((fx= b 33) 124)
+    ((fx= b 60) 123)
+    ((fx= b 62) 125)
+    ((fx= b 45) 126)
+    (t -1)))
+
+;; Apply ISO C11 translation phase 1 trigraph replacement (`??/` -> `\`, etc.) in linear O(N) time.
+(def- decode-c-trigraphs-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte txt i)))
+      (if (and (fx= b 63) (fx< (fx+ i 2) n) (fx= (byte txt (fx+ i 1)) 63))
+        (let ((rep (c-trigraph-byte (byte txt (fx+ i 2)))))
+          (if (fx>= rep 0)
+            (decode-c-trigraphs-loop txt (fx+ i 3) n (strbuf-push-byte! sb rep))
+            (decode-c-trigraphs-loop txt (fx+ i 1) n (strbuf-push-byte! sb b))))
+        (decode-c-trigraphs-loop txt (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+;; Apply ISO C translation phase 2 line splicing (`\` followed by `\n` or `\r\n`) in O(N) time.
+(def- splice-c-lines-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte txt i)))
+      (cond
+        ((and (fx= b 92) (fx< (fx+ i 1) n) (fx= (byte txt (fx+ i 1)) 10))
+         (splice-c-lines-loop txt (fx+ i 2) n sb))
+        ((and (fx= b 92) (fx< (fx+ i 2) n) (fx= (byte txt (fx+ i 1)) 13) (fx= (byte txt (fx+ i 2)) 10))
+         (splice-c-lines-loop txt (fx+ i 3) n sb))
+        (t (splice-c-lines-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Check whether a source file contains `tok` in live code (whole-identifier match).
+;; For `.aln` files, strips `;` comments while keeping AIR label strings; for C/H files,
+;; applies ISO C11 trigraph decoding and line splicing then strips comments, char literals, and string literals.
+(def- source-has-live-token-p ((path str) (txt str) (tok str)) -> bool
+  (if (s/ends-with path ".aln")
+    (let ((code (strip-aln-comments-loop txt 0 (len txt) nil nil (strbuf-new (len txt)))))
+      (has-sym-word-loop code tok 0 (len code) (len tok)))
+    (let* ((decoded (decode-c-trigraphs-loop txt 0 (len txt) (strbuf-new (len txt))))
+           (spliced (splice-c-lines-loop decoded 0 (len decoded) (strbuf-new (len decoded)))))
+      (match (strip-c-code-loop spliced 0 (len spliced) (strbuf-new (len spliced)))
+        ((res/Err _) nil)
+        ((res/Ok code) (has-sym-word-loop code tok 0 (len code) (len tok)))))))
+
+;; ===========================================================================
+;; Section 2: Fail-Closed Manifest Auditor (with Canonical run_verify Scan)
+;; ===========================================================================
+
+;; Check that every path in `paths` exists on disk under `root`; accumulate errors.
+(def- audit-paths-loop ((root str) (id str) (kind str) (paths (list str)) (errs (list str))) -> (list str) !fs-ro
+  (if (null paths)
+    errs
+    (let* ((p (car paths))
+           (full (sh/path-join root p))
+           (errs2 (if (sh/file-p full) errs (cons (cat id ": missing " kind " " p) errs))))
+      (audit-paths-loop root id kind (cdr paths) errs2))))
+
+;; Compile `bench/verify/run_verify.aln` ONCE into `<tmp>/run_verify_bin` at `-O0` so manifest scans,
+;; self-test contract audits, and the Lean kernel gate reuse one compiled binary (even under `ALIEN_SCRIPT_NO_CACHE=1`).
+(def- compile-run-verify-bin ((root str) (tmp str)) -> (res/Result str str) (!fs-ro !exec)
+  (let ((alien-bin (sh/path-join root "build/alien"))
+        (rv-src (sh/path-join root "bench/verify/run_verify.aln"))
+        (out-bin (sh/path-join tmp "run_verify_bin")))
+    (cond
+      ((not (sh/file-p alien-bin)) (res/Err (cat "compiler binary not found: " alien-bin " (run `make` first)")))
+      ((not (sh/file-p rv-src)) (res/Err (cat "verifier script not found: " rv-src)))
+      (t
+       (let ((r (sh/exec-in-dir root nil
+                  (list alien-bin "-O0" "--lib-dir" (sh/path-join root "lib") "--file" rv-src "--bin" out-bin) "")))
+         (if (fx= (at r 0) 0)
+           (res/Ok out-bin)
+           (res/Err (cat "failed to compile run_verify.aln (rc=" (str (at r 0)) "): " (s/trim (at r 2))))))))))
+
+;; Run both the in-process Lean 4 lexical scanner AND the compiled `rv-bin --scan-lean-file` on `full`.
+(def- scan-lean-file-both ((root str) (rv-bin str) (full str)) -> str (!fs-ro !exec)
+  (let ((local-r (lean-admission-reason (read-file full))))
+    (if (not (equal local-r ""))
+      local-r
+      (let ((r (sh/exec-in-dir root nil (list rv-bin "--scan-lean-file" full) "")))
+        (if (fx= (at r 0) 0)
+          ""
+          (cat "run_verify --scan-lean-file rejected: " (s/trim (cat (at r 1) " " (at r 2)))))))))
+
+;; Audit Lean proof files for existence and zero forbidden admissions; memoizes per-file scans.
+(def- audit-lean-loop ((root str) (rv-bin str) (id str) (paths (list str)) (cache (map str str)) (errs (list str))) -> (vec any) (!fs-ro !exec)
+  (if (null paths)
+    (vec cache errs)
+    (let* ((p (car paths))
+           (full (sh/path-join root p)))
+      (if (not (sh/file-p full))
+        (audit-lean-loop root rv-bin id (cdr paths) cache (cons (cat id ": missing lean-file " p) errs))
+        (let* ((cached (map-get cache p))
+               (reason (if (not (null cached)) cached (scan-lean-file-both root rv-bin full)))
+               (cache2 (if (not (null cached)) cache (put cache p reason)))
+               (errs2 (if (equal reason "") errs (cons (cat id ": lean audit rejected (" reason ") in " p) errs))))
+          (audit-lean-loop root rv-bin id (cdr paths) cache2 errs2))))))
+
+;; Return t iff `id` is bound to a live runner branch inside `dispatch-family-core`.
+(def- family-wired-p ((id str)) -> bool (!io !fs !fs-ro !exec)
+  (equal (dispatch-family-core id t "" "" "" "") "wired"))
+
+;; Count how many families in `fams` are wired into `dispatch-family-core`.
+(def- count-wired-loop ((fams (list LeafFamily)) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null fams)
+    acc
+    (count-wired-loop (cdr fams) (if (family-wired-p (LeafFamily-id (car fams))) (fx+ acc 1) acc))))
+
+;; Audit one `LeafFamily` entry for wired runner, files, live switch token, and Lean proof hygiene.
+(def- audit-one-family ((root str) (rv-bin str) (fam LeafFamily) (cache (map str str)) (errs (list str))) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((id (LeafFamily-id fam))
+         (e0 (if (family-wired-p id) errs (cons (cat id ": unwired runner (add branch to dispatch-family-core)") errs)))
+         (e1 (audit-paths-loop root id "ref-file" (LeafFamily-ref-files fam) e0))
+         (e2 (audit-paths-loop root id "fast-file" (LeafFamily-fast-files fam) e1))
+         (e3 (audit-paths-loop root id "parity-test" (list (LeafFamily-parity-test fam)) e2))
+         (sw-p (LeafFamily-switch-file fam))
+         (sw-full (sh/path-join root sw-p))
+         (sw-tok (LeafFamily-switch-token fam))
+         (e4 (cond
+               ((not (sh/file-p sw-full)) (cons (cat id ": missing switch-file " sw-p) e3))
+               ((not (source-has-live-token-p sw-p (read-file sw-full) sw-tok))
+                (cons (cat id ": missing live switch token '" sw-tok "' in " sw-p) e3))
+               (t e3))))
+    (audit-lean-loop root rv-bin id (LeafFamily-lean-files fam) cache e4)))
+
+;; Audit an entire registry list, failing closed on duplicate IDs or any broken entry.
+(def- audit-manifest-loop ((root str) (rv-bin str) (fams (list LeafFamily))
+                           (seen (map str i64)) (cache (map str str)) (errs (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (if (null fams)
+    (reverse errs)
+    (let* ((fam (car fams))
+           (id (LeafFamily-id fam))
+           (dup (not (null (map-get seen id))))
+           (seen2 (put seen id 1))
+           (e0 (if dup (cons (cat id ": duplicate id in registry") errs) errs))
+           (res (audit-one-family root rv-bin fam cache e0)))
+      (audit-manifest-loop root rv-bin (cdr fams) seen2 (at res 0) (at res 1)))))
+
+;; Entry helper for manifest auditing using pre-compiled `rv-bin`.
+(def- audit-manifest ((root str) (rv-bin str) (fams (list LeafFamily))) -> (list str) (!io !fs !fs-ro !exec)
+  (audit-manifest-loop root rv-bin fams (map) (map) nil))
+
+;; Return t if any string in `xs` contains `needle`.
+(def- any-contains-p ((xs (list str)) (needle str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/contains (car xs) needle) t)
+    (t (any-contains-p (cdr xs) needle))))
+
+;; Return the last non-empty trimmed line of `txt` (or "" if blank).
+(def- last-nonempty-line ((txt str)) -> str
+  (last-nonempty-loop (s/split-lines txt) ""))
+
+;; Tail-recursive helper for `last-nonempty-line`.
+(def- last-nonempty-loop ((ls (list str)) (last str)) -> str
+  (if (null ls)
+    last
+    (let ((tline (s/trim (car ls))))
+      (last-nonempty-loop (cdr ls) (if (equal tline "") last tline)))))
+
+;; Return t if the ENTIRE string `val` is a strictly positive decimal float ending with exact `"ns"`.
+(def- positive-ns-exact-p ((val str) (i i64) (n i64) (seen-dot bool) (seen-nz bool) (seen-dig bool)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((b (byte val i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (positive-ns-exact-p val (fx+ i 1) n seen-dot (or seen-nz (not (fx= b 48))) t))
+        ((and (fx= b 46) (not seen-dot))
+         (positive-ns-exact-p val (fx+ i 1) n t seen-nz seen-dig))
+        ((and seen-dig seen-nz (fx= (fx+ i 2) n) (fx= b 110) (fx= (byte val (fx+ i 1)) 115))
+         t)
+        (t nil)))))
+
+;; Inspect whitespace-delimited tokens of a `TIMING_W1_BIQUAD8_128FR:` line:
+;; returns `(vec d1-count d1-ok d2-count d2-ok)` enforcing exact key prefixes and zero duplicate keys.
+(def- scan-audio-timing-toks ((toks (list str)) (c1 i64) (ok1 bool) (c2 i64) (ok2 bool)) -> (vec any)
+  (if (null toks)
+    (vec c1 ok1 c2 ok2)
+    (let ((tk (car toks)))
+      (cond
+        ((s/starts-with tk "direct_x64=")
+         (let ((v (sub tk 11 (len tk))))
+           (scan-audio-timing-toks (cdr toks) (fx+ c1 1) (and ok1 (positive-ns-exact-p v 0 (len v) nil nil nil)) c2 ok2)))
+        ((s/starts-with tk "c11_avx2=")
+         (let ((v (sub tk 9 (len tk))))
+           (scan-audio-timing-toks (cdr toks) c1 ok1 (fx+ c2 1) (and ok2 (positive-ns-exact-p v 0 (len v) nil nil nil)))))
+        (t (scan-audio-timing-toks (cdr toks) c1 ok1 c2 ok2))))))
+
+;; Return t if a single line starts with exact `TIMING_W1_BIQUAD8_128FR:` (no prefix) and carries
+;; exact whitespace-delimited `direct_x64=<pos>ns` and `c11_avx2=<pos>ns` keys once each.
+(def- valid-audio-timing-line-p ((line str)) -> bool
+  (let ((toks (s/split-ws line)))
+    (if (or (null toks) (not (equal (car toks) "TIMING_W1_BIQUAD8_128FR:")))
+      nil
+      (let ((res (scan-audio-timing-toks (cdr toks) 0 t 0 t)))
+        (and (fx= (at res 0) 1) (at res 1) (fx= (at res 2) 1) (at res 3))))))
+
+;; Tail-recursive line scan for `valid-audio-timing-p`.
+(def- valid-audio-timing-lines-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((valid-audio-timing-line-p (car ls)) t)
+    (t (valid-audio-timing-lines-p (cdr ls)))))
+
+;; Return t if `comb` contains a single valid positive `TIMING_W1_BIQUAD8_128FR:` line.
+(def- valid-audio-timing-p ((comb str)) -> bool
+  (valid-audio-timing-lines-p (s/split-lines comb)))
+
+;; Classify `x64_oracle_test.aln` execution outcome: "pass", "skip", or "fail:<reason>".
+;; Checks process exit code, trailing return value, `FAIL` markers, and CPU-flag consistency
+;; (failing closed if an `avx`+`avx2`+`fma`+`xsave` host claims `lacks AVX2/FMA`) BEFORE accepting any `[SKIP]`.
+(def- classify-audio-oracle ((rc i64) (out str) (err str) (cpu-flags str)) -> str
+  (let ((tail (last-nonempty-line out))
+        (comb (cat out "\n" err))
+        (has-avx2-fma (cpu-has-avx2-fma-p cpu-flags)))
+    (cond
+      ((not (fx= rc 0)) (cat "fail:process exited " (str rc)))
+      ((not (equal tail "0")) (cat "fail:oracle returned non-zero status '" tail "'"))
+      ((has-fail-marker-p out err) "fail:oracle output contains FAIL")
+      ((and has-avx2-fma (s/contains comb "lacks AVX2/FMA"))
+       "fail:oracle reported host lacks AVX2/FMA despite /proc/cpuinfo avx+avx2+fma+xsave")
+      ((s/contains comb "[SKIP]") "skip")
+      ((not (valid-audio-timing-p comb)) "fail:missing valid positive TIMING_W1_BIQUAD8_128FR record")
+      (t "pass"))))
+
+;; ===========================================================================
+;; Section 3: Host CPU Capability Probing & Planted-Fault Self-Tests
+;; ===========================================================================
+
+;; Read Linux `/proc/cpuinfo` `flags`/`Features` line padded with spaces for exact token checks,
+;; or `""` when `/proc/cpuinfo` is unavailable.
+(def- read-host-cpu-flags () -> str !fs-ro
+  (if (not (sh/file-p "/proc/cpuinfo"))
+    ""
+    (extract-cpuinfo-flags-loop (s/split-lines (read-file "/proc/cpuinfo")))))
+
+;; Scan `/proc/cpuinfo` lines for the first `flags : ...` or `Features : ...` entry.
+(def- extract-cpuinfo-flags-loop ((ls (list str))) -> str
+  (if (null ls)
+    ""
+    (let ((line (car ls)))
+      (if (or (s/starts-with line "flags") (s/starts-with line "Features"))
+        (let ((colon (string-find line ":" 0)))
+          (if (fx>= colon 0)
+            (cat " " (s/trim (sub line (fx+ colon 1) (len line))) " ")
+            (extract-cpuinfo-flags-loop (cdr ls))))
+        (extract-cpuinfo-flags-loop (cdr ls))))))
+
+;; Return t if padded CPU flag string `flags` contains whole flag token `name`.
+(def- cpu-has-flag-p ((flags str) (name str)) -> bool
+  (s/contains flags (cat " " name " ")))
+
+;; Return t if padded CPU flag string `flags` advertises AVX + AVX2 + FMA + XSAVE
+;; (matching `m4b_detect_cpu_features` in `src/xa_comp_mod_tramp.aln` and `adsp_x64_has_usable_avx2_fma`:
+;; CPUID.1 AVX+OSXSAVE+FMA, XGETBV(0) XMM+YMM state, and CPUID.7.0 AVX2).
+(def- cpu-has-avx2-fma-p ((flags str)) -> bool
+  (and (cpu-has-flag-p flags "avx")
+       (cpu-has-flag-p flags "avx2")
+       (cpu-has-flag-p flags "fma")
+       (cpu-has-flag-p flags "xsave")))
+
+;; Classify live x86-64 AVX2 dispatch counts for `alien-s-rt-bytes` across auto, `ALIEN_NO_AVX2=1`,
+;; and `ALIEN_FORCE_NO_FMA3=1` legs: returns `"pass"`, `"skip"`, or `"fail:<reason>"`.
+(def- classify-alien-s-avx2-dispatch ((cpu-flags str) (auto-cmp i64) (auto-eq i64)
+                                      (off-cmp i64) (off-eq i64) (nofma-cmp i64) (nofma-eq i64)) -> str
+  (let ((has-cap (cpu-has-avx2-fma-p cpu-flags)))
+    (cond
+      ((or (fx< auto-cmp 0) (fx< auto-eq 0) (fx< off-cmp 0) (fx< off-eq 0) (fx< nofma-cmp 0) (fx< nofma-eq 0))
+       "fail:missing or invalid gdb AVX2 dispatch telemetry")
+      ((or (fx> off-cmp 0) (fx> off-eq 0))
+       "fail:ALIEN_NO_AVX2=1 still entered x86-64 AVX2 leaves")
+      ((or (fx> nofma-cmp 0) (fx> nofma-eq 0))
+       "fail:ALIEN_FORCE_NO_FMA3=1 still entered x86-64 AVX2 leaves")
+      (has-cap
+       (if (and (fx> auto-cmp 0) (fx> auto-eq 0))
+         "pass"
+         "fail:auto leg did not enter rt_w1x_cmp_bytes_avx + rt_w1x_eq_bytes_avx_val despite host AVX+AVX2+FMA+XSAVE"))
+      ((or (fx> auto-cmp 0) (fx> auto-eq 0))
+       "fail:auto leg entered x86-64 AVX2 leaves without host AVX+AVX2+FMA+XSAVE")
+      (t "skip"))))
+
+;; Join a non-empty list of strings with `", "` in linear O(N) time.
+(def- join-csv-loop ((xs (list str)) (sb !strbuf) (first bool)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (join-csv-loop (cdr xs) (strbuf-push-str! (if first sb (strbuf-push-str! sb ", ")) (car xs)) nil)))
+
+;; Determine required Media R5 hardware-dispatch tier from host `/proc/cpuinfo` flags,
+;; matching `rt_media_hw_probe` (`src/xa_be_x64_leaf.aln`, `src/xa_air_rt_w1_r5.aln`):
+;; - `"full"`  (AVX2 / ASIMD / NEON): all 4 R5 leaves (`FLT15_OPT`, `FLT17`, `M2D_VP8_PRED`, `M1F_JPEG`) report `hw=1`.
+;; - `"ssse3"` (x86-64 SSSE3 without AVX2): `FLT17` and `M2D_VP8_PRED` report `hw=1`; AVX2-only leaves report `hw=0`.
+;; - `"none"`  (SSE2-only or no SIMD flags): portable fallback (`hw=0`) on all 4 leaves.
+(def- media-r5-hw-mode ((cpu-flags str)) -> str
+  (cond
+    ((or (cpu-has-flag-p cpu-flags "avx2")
+         (cpu-has-flag-p cpu-flags "asimd")
+         (cpu-has-flag-p cpu-flags "neon"))
+     "full")
+    ((cpu-has-flag-p cpu-flags "ssse3") "ssse3")
+    (t "none")))
+
+;; Return t if `o0` (`hw-auto` stdout of `r5_simd_test`) matches the expected per-leaf `hw=` markers for `mode`.
+(def- media-r5-hw-ok-p ((mode str) (o0 str)) -> bool
+  (cond
+    ((equal mode "full")
+     (and (s/contains o0 "R5_FLT15_OPT hw=1")
+          (s/contains o0 "R5_FLT17 hw=1")
+          (s/contains o0 "R5_M2D_VP8_PRED hw=1")
+          (s/contains o0 "R5_M1F_JPEG hw=1")))
+    ((equal mode "ssse3")
+     (and (s/contains o0 "R5_FLT15_OPT hw=0 (portable fallback)")
+          (s/contains o0 "R5_FLT17 hw=1")
+          (s/contains o0 "R5_M2D_VP8_PRED hw=1")
+          (s/contains o0 "R5_M1F_JPEG hw=0 (portable fallback)")))
+    (t
+     (and (s/contains o0 "R5_FLT15_OPT hw=0 (portable fallback)")
+          (s/contains o0 "R5_FLT17 hw=0 (portable fallback)")
+          (s/contains o0 "R5_M2D_VP8_PRED hw=0 (portable fallback)")
+          (s/contains o0 "R5_M1F_JPEG hw=0 (portable fallback)")))))
+
+;; Return t if all 4 Media R5 tier outputs (`hw-auto`, `=3`, `=2`, `=1`) match the exact per-leaf `hw=`
+;; expectations for `cpu-flags`:
+;; - x86-64 AVX2: `hw-auto`="full", `=3`="full", `=2`="ssse3", `=1`="none"
+;; - x86-64 SSSE3-only: `hw-auto`/`=3`/`=2`="ssse3", `=1`="none"
+;; - AArch64 ASIMD/NEON: `hw-auto`/`=3`/`=2`="full", `=1`="none"
+;; - SSE2-only/no SIMD: all 4 legs="none" (portable)
+(def- media-r5-tiers-ok-p ((cpu-flags str) (o0 str) (o3 str) (o2 str) (o1 str)) -> bool
+  (let* ((hw-mode (media-r5-hw-mode cpu-flags))
+         (m2 (if (and (equal hw-mode "full") (cpu-has-flag-p cpu-flags "avx2")) "ssse3" hw-mode)))
+    (and (media-r5-hw-ok-p hw-mode o0)
+         (media-r5-hw-ok-p hw-mode o3)
+         (media-r5-hw-ok-p m2 o2)
+         (media-r5-hw-ok-p "none" o1))))
+
+;; Check one boolean assertion and append diagnostic message on failure.
+(def- st-chk ((ok bool) (msg str) (fails (list str))) -> (list str)
+  (if ok fails (cons msg fails)))
+
+;; Part 1 of `--self-test`: Lean 4 lexical scanner and C/Alien live-token scanner checks (27 negative + 6 positive).
+(def- run-self-test-lexers ((cmt-aln str) (fails (list str))) -> (list str) !fs-ro
+  (let* ((aln-cmt-hit (source-has-live-token-p cmt-aln (read-file cmt-aln) "ALIEN_NO_HW_MEDIA"))
+         (c-char-hit (source-has-live-token-p "foo.c" "char q = '\"'; // my_probe\n" "my_probe"))
+         (c-str-hit (source-has-live-token-p "foo.c" "const char *s = \"my_probe\";\n" "my_probe"))
+         (c-splice-hit (source-has-live-token-p "foo.c" "// comment \\\nrt_qd_tier\n" "rt_qd_tier"))
+         (c-trig-hit (source-has-live-token-p "foo.c" "// comment ??/\nrt_qd_tier\n" "rt_qd_tier"))
+         (l-sorry (lean-admission-reason "theorem bad : True := by sorry"))
+         (l-sorryax (lean-admission-reason "def x : Nat := @sorryAx Nat false"))
+         (l-char-sorry (lean-admission-reason "def q : Char := '\"'\ntheorem bad : False := by sorry"))
+         (l-char-sax (lean-admission-reason "def q : Char := '\"'\ntheorem bad : False := @sorryAx False false"))
+         (l-interp (lean-admission-reason "def s : String := s!\"{show Nat from sorry}\""))
+         (l-interp-sp (lean-admission-reason "def s : String := s! \"{(sorry : Nat)}\""))
+         (l-interp-nl (lean-admission-reason "def s : String := s!\n\"{(sorry : Nat)}\""))
+         (l-interp-cmt (lean-admission-reason "def s : String := s! /- c -/ \"{(sorry : Nat)}\""))
+         (l-dbgtrace (lean-admission-reason "def v : Nat := dbg_trace \"{(sorry : Nat)}\"; 1"))
+         (l-decide-nat (lean-admission-reason "theorem t : 1 < 2 := by decide +native"))
+         (l-decide-cfg (lean-admission-reason "theorem t : 1 < 2 := by decide (config := { native := true })"))
+         (l-skip-ktc (lean-admission-reason "set_option debug.skipKernelTC true\ntheorem t : True := trivial"))
+         (l-raw-sorry (lean-admission-reason "def s := r#\" \" \"#\ntheorem bad : False := by sorry"))
+         (l-raw0-sorry (lean-admission-reason "def p := r\"\\\"\ntheorem bad : False := by sorry\n-- \""))
+         (l-guil-sorry (lean-admission-reason "def «x\"» : Nat := 1\ntheorem bad : False := by sorry\ndef «y\"» : Nat := 2"))
+         (l-guil-direct (lean-admission-reason "theorem bad : False := by «sorry»"))
+         (l-admit (lean-admission-reason "theorem bad : False := by admit"))
+         (l-axiom (lean-admission-reason "axiom bad : False"))
+         (l-reduce (lean-admission-reason "theorem t : True := Lean.ofReduceBool _ _ rfl"))
+         (l-unclosed-str (lean-admission-reason "def s := \"unclosed"))
+         (l-unclosed-chr (lean-admission-reason "def c : Char := 'a"))
+         (l-uop-sorry (lean-admission-reason "theorem bad : True →sorry := by trivial"))
+         (p-cmt (lean-admission-reason "-- sorry admit axiom\n/- sorryAx native_decide -/\ntheorem ok : True := trivial"))
+         (p-str (lean-admission-reason "def msg : String := \"zero sorry here\"\ntheorem ok : True := trivial"))
+         (p-raw (lean-admission-reason "def msg := r#\" \" sorry \"# \ntheorem ok : True := trivial"))
+         (p-char (lean-admission-reason "def q : Char := '\"'\ntheorem ok : True := trivial"))
+         (p-sub1 (lean-admission-reason "def sorry₁ : Nat := 0\ndef x := !\"{\".isEmpty"))
+         (p-idx (lean-admission-reason "def f (a : Array Nat) (h : 0 < a.size) := a[0]'(by omega)")))
+    (->> fails
+      (st-chk (not aln-cmt-hit) "Alien comment-only switch token rejected")
+      (st-chk (not c-char-hit) "C char-quote + comment switch token rejected")
+      (st-chk (not c-str-hit) "C string-literal-only switch token rejected")
+      (st-chk (not c-splice-hit) "C line-spliced comment switch token rejected")
+      (st-chk (not c-trig-hit) "C11 trigraph ??/ line-spliced comment switch token rejected")
+      (st-chk (equal l-sorry "sorry") "live sorry")
+      (st-chk (equal l-sorryax "sorryAx") "live sorryAx")
+      (st-chk (equal l-char-sorry "sorry") "char-literal quote + live sorry")
+      (st-chk (equal l-char-sax "sorryAx") "char-literal quote + live sorryAx")
+      (st-chk (equal l-interp "sorry") "interpolated string s!\"{... sorry}\"")
+      (st-chk (equal l-interp-sp "sorry") "spaced interpolated string s! \"{sorry}\"")
+      (st-chk (equal l-interp-nl "sorry") "newline interpolated string s!\\n\"{sorry}\"")
+      (st-chk (equal l-interp-cmt "sorry") "comment-separated interpolated string s! /- c -/ \"{sorry}\"")
+      (st-chk (equal l-dbgtrace "sorry") "dbg_trace \"{sorry}\" rejected")
+      (st-chk (equal l-decide-nat "decide +native") "decide +native rejected")
+      (st-chk (equal l-decide-cfg "decide +native") "decide (config := { native := true }) rejected")
+      (st-chk (equal l-skip-ktc "skipKernelTC") "debug.skipKernelTC rejected")
+      (st-chk (equal l-raw-sorry "sorry") "hashed raw string + live sorry")
+      (st-chk (equal l-raw0-sorry "sorry") "zero-hash raw string r\"\\\" + live sorry")
+      (st-chk (equal l-guil-sorry "sorry") "guillemet «x\"» + live sorry")
+      (st-chk (equal l-guil-direct "sorry") "guillemet «sorry» direct")
+      (st-chk (equal l-admit "admit") "live admit")
+      (st-chk (equal l-axiom "axiom") "live axiom")
+      (st-chk (equal l-reduce "ofReduceBool") "live ofReduceBool")
+      (st-chk (s/contains l-unclosed-str "unclosed") "unclosed string fail-closed")
+      (st-chk (s/contains l-unclosed-chr "unterminated") "unterminated char literal fail-closed")
+      (st-chk (equal l-uop-sorry "sorry") "unicode operator →sorry rejected")
+      (st-chk (equal p-cmt "") "positive control: Lean comments")
+      (st-chk (equal p-str "") "positive control: Lean normal string")
+      (st-chk (equal p-raw "") "positive control: Lean raw string with quote + sorry")
+      (st-chk (equal p-char "") "positive control: Lean char literal quote")
+      (st-chk (equal p-sub1 "") "positive control: sorry₁ and !\"{\"")
+      (st-chk (equal p-idx "") "positive control: checked indexing a[0]'(by omega)"))))
+
+;; Replace the first occurrence of `old` in `s` with `rep`, or return `s` unchanged if absent.
+(def- replace-first ((s str) (old str) (rep str)) -> str
+  (let ((idx (string-find s old 0)))
+    (if (fx< idx 0)
+      s
+      (cat (sub s 0 idx) rep (sub s (fx+ idx (len old)) (len s))))))
+
+;; Audit a temporary `DualBodyLeafContract.lean` copy via `rv-bin --audit-lean-file`; returns `(vec rc out err)`.
+(def- run-contract-audit-tmp ((root str) (rv-bin str) (tmp str) (subd str) (body str)) -> (vec any) (!fs !fs-ro !exec)
+  (let* ((d (sh/path-join tmp subd))
+         (_mk (sh/mkdir-p d))
+         (p (sh/path-join d "DualBodyLeafContract.lean"))
+         (_wr (write-file p body)))
+    (sh/exec-in-dir root nil (list rv-bin "--audit-lean-file" p) "")))
+
+;; Part 2 of `--self-test`: manifest audit, contract import/definition-pin audits, audio classifier,
+;; and Media R5 4-tier checks (20 negative + 7 positive/skip).
+(def- run-self-test-runtime ((root str) (rv-bin str) (tmp str) (fails (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((base (car (leaf-registry)))
+         (base-nolean (make-LeafFamily (LeafFamily-id base) (LeafFamily-pillar base)
+                        (LeafFamily-ref-files base) (LeafFamily-fast-files base)
+                        (LeafFamily-switch-file base) (LeafFamily-switch-token base)
+                        nil (LeafFamily-parity-test base) (LeafFamily-parity-mode base) (LeafFamily-audit-gate base)))
+         (m-miss (make-LeafFamily "m-miss" "crypto" (list "lib/no_such_ref_file.aln")
+                   (LeafFamily-fast-files base) (LeafFamily-switch-file base)
+                   (LeafFamily-switch-token base) nil (LeafFamily-parity-test base) "bit-exact" "make verify-crypto"))
+         (m-tok (make-LeafFamily "m-tok" "crypto" (LeafFamily-ref-files base)
+                  (LeafFamily-fast-files base) (LeafFamily-switch-file base)
+                  "ALIEN_NO_HW_MEDIA_DISCONNECTED" nil (LeafFamily-parity-test base) "bit-exact" "make verify-crypto"))
+         (m-unwired (make-LeafFamily "crypto-unwired-13th" "crypto" (LeafFamily-ref-files base)
+                      (LeafFamily-fast-files base) (LeafFamily-switch-file base)
+                      (LeafFamily-switch-token base) nil (LeafFamily-parity-test base) "bit-exact" "make verify-crypto"))
+         (e-miss (audit-manifest root rv-bin (list m-miss)))
+         (e-tok (audit-manifest root rv-bin (list m-tok)))
+         (e-dup (audit-manifest root rv-bin (list base-nolean base-nolean)))
+         (e-unwired (audit-manifest root rv-bin (list m-unwired)))
+         (ct-raw (read-file (sh/path-join root "bench/verify/alien_s/DualBodyLeafContract.lean")))
+         (ct-ok (run-contract-audit-tmp root rv-bin tmp "ct_ok" ct-raw))
+         (ct-imp (run-contract-audit-tmp root rv-bin tmp "ct_imp" (cat "import Std\n" ct-raw)))
+         (ct-def (run-contract-audit-tmp root rv-bin tmp "ct_def" (replace-first ct-raw "| .error _ => true" "| .error _ => false")))
+         (f-avx2 " sse2 ssse3 avx avx2 fma xsave ")
+         (a-ret7 (classify-audio-oracle 0 "MISMATCH\n7\n" "" f-avx2))
+         (a-skip-ret7 (classify-audio-oracle 0 "[SKIP] x64_oracle: gnu as not found\nW3 MISMATCH\n7\n" "" f-avx2))
+         (a-avx2-lie (classify-audio-oracle 0 "[SKIP] x64_oracle: host CPU lacks AVX2/FMA\n0\n" "" f-avx2))
+         (a-skip (classify-audio-oracle 0 "[SKIP] x64_oracle: host CPU lacks AVX2/FMA\n0\n" "" " sse2 "))
+         (a-err-skip (classify-audio-oracle 0 "0\n" "[SKIP] x64_oracle: gnu as not found\n" f-avx2))
+         (a-nomark (classify-audio-oracle 0 "0\n" "" f-avx2))
+         (a-zero-t (classify-audio-oracle 0 "TIMING_W1_BIQUAD8_128FR: direct_x64=0.0ns c11_avx2=0.0ns ratio=nanx\n0\n" "" f-avx2))
+         (a-split-t (classify-audio-oracle 0 "TIMING_W1_BIQUAD8_128FR:\ndirect_x64=11.0ns\nc11_avx2=40.0ns\n0\n" "" f-avx2))
+         (a-junk-t (classify-audio-oracle 0 "TIMING_W1_BIQUAD8_128FR: direct_x64=11.0ns_junk c11_avx2=40.0ns\n0\n" "" f-avx2))
+         (a-bad-hdr (classify-audio-oracle 0 "NOT_TIMING_W1_BIQUAD8_128FR: direct_x64=11.0ns c11_avx2=40.0ns\n0\n" "" f-avx2))
+         (a-bad-key (classify-audio-oracle 0 "TIMING_W1_BIQUAD8_128FR: bogus_direct_x64=11.0ns c11_avx2=40.0ns\n0\n" "" f-avx2))
+         (a-dup-key (classify-audio-oracle 0 "TIMING_W1_BIQUAD8_128FR: direct_x64=0.0ns direct_x64=11.0ns c11_avx2=40.0ns\n0\n" "" f-avx2))
+         (p-aud (classify-audio-oracle 0 "TIMING_W1_BIQUAD8_128FR: direct_x64=1100.0ns c11_avx2=4000.0ns ratio=3.6x\n0\n" "" f-avx2))
+         (r5-full "R5_FLT15_OPT hw=1\nR5_FLT17 hw=1\nR5_M2D_VP8_PRED hw=1\nR5_M1F_JPEG hw=1\n")
+         (r5-s3 (cat "R5_FLT15_OPT hw=0 (portable fallback)\nR5_FLT17 hw=1\n"
+                     "R5_M2D_VP8_PRED hw=1\nR5_M1F_JPEG hw=0 (portable fallback)\n"))
+         (r5-sw (cat "R5_FLT15_OPT hw=0 (portable fallback)\nR5_FLT17 hw=0 (portable fallback)\n"
+                     "R5_M2D_VP8_PRED hw=0 (portable fallback)\nR5_M1F_JPEG hw=0 (portable fallback)\n")))
+    (->> fails
+      (st-chk (any-contains-p e-miss "missing ref-file") "missing ref-file tag")
+      (st-chk (any-contains-p e-tok "missing live switch token") "rotted switch-token tag")
+      (st-chk (any-contains-p e-dup "duplicate id") "duplicate id tag")
+      (st-chk (any-contains-p e-unwired "unwired runner") "unwired 13th registry entry tag")
+      (st-chk (and (not (fx= (at ct-imp 0) 0)) (s/contains (at ct-imp 2) "forbidden import 'Std'"))
+              "DualBodyLeafContract rejects import Std")
+      (st-chk (and (not (fx= (at ct-def 0) 0)) (s/contains (at ct-def 2) "pinned definition SHA-256 mismatch on 'def isErr'"))
+              "DualBodyLeafContract rejects weakened isErr definition")
+      (st-chk (s/starts-with a-ret7 "fail:") "audio rc=0 return 7 rejected")
+      (st-chk (s/starts-with a-skip-ret7 "fail:") "audio [SKIP] + return 7 rejected as fail")
+      (st-chk (s/starts-with a-avx2-lie "fail:") "audio lacks AVX2/FMA rejected on AVX2+FMA host")
+      (st-chk (s/starts-with a-nomark "fail:") "audio missing positive marker rejected")
+      (st-chk (s/starts-with a-zero-t "fail:") "audio zero/nan timing marker rejected")
+      (st-chk (s/starts-with a-split-t "fail:") "audio multi-line split timing record rejected")
+      (st-chk (s/starts-with a-junk-t "fail:") "audio ns_junk timing suffix rejected")
+      (st-chk (s/starts-with a-bad-hdr "fail:") "audio NOT_TIMING prefix header rejected")
+      (st-chk (s/starts-with a-bad-key "fail:") "audio bogus_direct_x64 prefix key rejected")
+      (st-chk (s/starts-with a-dup-key "fail:") "audio duplicate/contradictory key rejected")
+      (st-chk (not (media-r5-hw-ok-p "full" r5-s3)) "media R5 full-SIMD rejects SSSE3-only markers")
+      (st-chk (equal (media-r5-hw-mode " sse2 ") "none") "media R5 SSE2-only host maps to none/skip")
+      (st-chk (not (media-r5-tiers-ok-p f-avx2 r5-full r5-full r5-sw r5-sw)) "media R5 rejects =2 replaced by portable on AVX2 host")
+      (st-chk (not (media-r5-tiers-ok-p " sse2 " r5-s3 r5-sw r5-sw r5-sw)) "media R5 none-mode rejects non-portable auto markers")
+      (st-chk (fx= (at ct-ok 0) 0) "positive control: DualBodyLeafContract clean audit passes")
+      (st-chk (equal a-skip "skip") "classification control: audio lacks AVX2/FMA on SSE2-only host")
+      (st-chk (equal a-err-skip "skip") "classification control: audio stderr tool [SKIP]")
+      (st-chk (equal p-aud "pass") "positive control: audio oracle pass")
+      (st-chk (media-r5-hw-ok-p "full" r5-full) "positive control: media R5 full 4-leaf hw=1")
+      (st-chk (and (equal (media-r5-hw-mode " sse2 ssse3 ") "ssse3")
+                   (media-r5-hw-ok-p "ssse3" r5-s3))
+              "positive control: media R5 SSSE3 2-leaf hw=1 + 2-leaf hw=0")
+      (st-chk (media-r5-tiers-ok-p f-avx2 r5-full r5-full r5-s3 r5-sw)
+              "positive control: media R5 4-tier AVX2 (full/full/ssse3/portable)"))))
+
+;; Isolated `ALIEN_NO_AVX2=1` override list for `alien-s-rt-bytes` dispatch verification
+;; (never bundled with `ALIEN_NO_AVX512=1` or `ALIEN_NO_SSE42=1` so `ALIEN_NO_AVX2=1` is tested alone).
+(def- alien-s-no-avx2-overrides () -> (list str)
+  (list "ALIEN_NO_AVX2=1"))
+
+;; Minimal probe source for the live `ALIEN_NO_AVX2=1` binary-mutation self-test.
+(def- alien-s-mini-probe-src () -> str
+  (cat
+    "(def main () -> i64 (!io)\n"
+    "  (let* ((a \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefA\")\n"
+    "         (b \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefB\")\n"
+    "         (m (map-put (map-put (make-map) b 2) a 1)))\n"
+    "    (print (cat \"ALIEN_S_AB_OK \" (str (len (map-keys m))) \" \" (if (equal (list a) (list b)) \"1\" \"0\")))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Live regression: compile a minimal `-g` binary, patch its `ALIEN_NO_AVX2=1` switch string to `ALIEN_NO_X512=1`
+;; (so `ALIEN_NO_AVX2=1` is ignored), and verify `verify-alien-s-avx2-dispatch` rejects the mutant while passing the clean binary.
+;; Returns `(vec status mut-verdict clean-verdict)` where status is `"ran"`, `"skip"`, or `"fail"`.
+(def- run-live-no-avx2-mutation-st ((root str) (tmp str)) -> (vec str) (!io !fs !fs-ro !exec)
+  (let ((cpu-flags (read-host-cpu-flags))
+        (gdb-bin (sh/which "gdb"))
+        (alien-bin (sh/path-join root "build/alien")))
+    (if (not (and (cpu-has-avx2-fma-p cpu-flags) (not (null gdb-bin)) (sh/file-p alien-bin)))
+      (vec "skip" "" "")
+      (let* ((src-p (sh/path-join tmp "st_avx2_mini.aln"))
+             (bin-ok (sh/path-join tmp "st_avx2_mini"))
+             (bin-mut (sh/path-join tmp "st_avx2_mini_mut"))
+             (_ (write-file src-p (alien-s-mini-probe-src))))
+        (if (not (compile-test-bin root alien-bin (list "-g" "--strict-types" "--caps" "io") src-p bin-ok))
+          (vec "fail" "compile failed" "")
+          (let* ((raw (read-file bin-ok))
+                 (idx (string-find raw "ALIEN_NO_AVX2=1" 0)))
+            (if (fx< idx 0)
+              (vec "fail" "missing ALIEN_NO_AVX2=1 literal in compiled binary" "")
+              (let* ((mut (cat (sub raw 0 idx) "ALIEN_NO_X512=1" (sub raw (fx+ idx 15) (len raw))))
+                     (_w (write-file bin-mut mut))
+                     (ch-bin (let ((c (sh/which "chmod"))) (if (null c) "/bin/chmod" c)))
+                     (_c (sh/exec-cmd (list ch-bin "0755" bin-mut) ""))
+                     (r-mut (verify-alien-s-avx2-dispatch root tmp bin-mut cpu-flags))
+                     (r-ok (verify-alien-s-avx2-dispatch root tmp bin-ok cpu-flags)))
+                (vec "ran" (at r-mut 0) (at r-ok 0))))))))))
+
+;; Part 3 of `--self-test`: Alien-S AVX2+FMA+XSAVE capability, isolated `ALIEN_NO_AVX2=1` switch,
+;; and live dispatch divergence regressions (9 unit/invariant negative + 2 unit positive/skip,
+;; plus 1 live binary-mutation negative + 1 live positive control when host AVX+AVX2+FMA+XSAVE + gdb exist).
+(def- run-self-test-alien-s-dispatch ((root str) (tmp str) (fails (list str))) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((f-full " sse2 ssse3 avx avx2 fma xsave ")
+         (f-nofma " sse2 ssse3 avx avx2 xsave ")
+         (f-noxsave " sse2 ssse3 avx avx2 fma ")
+         (d-nofma-skip (classify-alien-s-avx2-dispatch f-nofma 0 0 0 0 0 0))
+         (d-same-fail (classify-alien-s-avx2-dispatch f-full 0 0 0 0 0 0))
+         (d-one-cmp (classify-alien-s-avx2-dispatch f-full 99 0 0 0 0 0))
+         (d-one-eq (classify-alien-s-avx2-dispatch f-full 0 270 0 0 0 0))
+         (d-off-leak (classify-alien-s-avx2-dispatch f-full 99 270 1 0 0 0))
+         (d-fma-leak (classify-alien-s-avx2-dispatch f-full 99 270 0 0 1 0))
+         (d-unexp-avx (classify-alien-s-avx2-dispatch f-nofma 1 0 0 0 0 0))
+         (d-pass (classify-alien-s-avx2-dispatch f-full 99 270 0 0 0 0))
+         (f1 (->> fails
+               (st-chk (not (cpu-has-avx2-fma-p f-nofma)) "AVX2-without-FMA host does not satisfy cpu-has-avx2-fma-p")
+               (st-chk (not (cpu-has-avx2-fma-p f-noxsave)) "AVX2+FMA-without-XSAVE host does not satisfy cpu-has-avx2-fma-p")
+               (st-chk (equal (alien-s-no-avx2-overrides) (list "ALIEN_NO_AVX2=1"))
+                       "alien-s ALIEN_NO_AVX2=1 switch tested in isolation")
+               (st-chk (s/contains d-same-fail "auto leg did not enter") "alien-s auto==off (0,0) rejected on AVX2+FMA+XSAVE host")
+               (st-chk (s/contains d-one-cmp "auto leg did not enter") "alien-s partial auto (99,0) missing eq rejected")
+               (st-chk (s/contains d-one-eq "auto leg did not enter") "alien-s partial auto (0,270) missing cmp rejected")
+               (st-chk (s/contains d-off-leak "ALIEN_NO_AVX2=1 still entered") "alien-s ALIEN_NO_AVX2=1 entering AVX2 rejected")
+               (st-chk (s/contains d-fma-leak "ALIEN_FORCE_NO_FMA3=1 still entered") "alien-s ALIEN_FORCE_NO_FMA3=1 entering AVX2 rejected")
+               (st-chk (s/contains d-unexp-avx "without host AVX+AVX2+FMA+XSAVE") "alien-s unexpected AVX2 entry without FMA rejected")
+               (st-chk (equal d-nofma-skip "skip") "classification control: alien-s AVX2-without-FMA maps to skip")
+               (st-chk (equal d-pass "pass") "positive control: alien-s AVX2+FMA+XSAVE live dispatch divergence passes")))
+         (live (run-live-no-avx2-mutation-st root tmp))
+         (st (at live 0)))
+    (cond
+      ((equal st "skip") (vec f1 t))
+      ((equal st "fail") (vec (cons (cat "live ALIEN_NO_AVX2 mutation setup failed: " (at live 1)) f1) nil))
+      (t
+       (vec (->> f1
+              (st-chk (s/contains (at live 1) "ALIEN_NO_AVX2=1 still entered")
+                      "live mutated binary ignoring ALIEN_NO_AVX2=1 rejected")
+              (st-chk (equal (at live 2) "pass")
+                      "positive control: live clean binary passes isolated ALIEN_NO_AVX2=1 dispatch check"))
+            nil)))))
+
+;; Run 57 planted-fault negative mutation checks + 16 positive/skip classification controls using `rv-bin` in `tmp`
+;; (or 56 + 15 with an explicit `[SKIP]` line if host AVX+AVX2+FMA+XSAVE or `gdb` is unavailable for the live mutation).
+(def- run-self-test-in-tmp ((root str) (rv-bin str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cmt-aln (sh/path-join tmp "cmt_only.aln"))
+         (_ (write-file cmt-aln ";; ALIEN_NO_HW_MEDIA\n(def foo () -> i64 1)\n"))
+         (f1 (run-self-test-lexers cmt-aln nil))
+         (f2 (run-self-test-runtime root rv-bin tmp f1))
+         (res3 (run-self-test-alien-s-dispatch root tmp f2))
+         (fails (at res3 0))
+         (live-skipped (at res3 1)))
+    (if (null fails)
+      (progn
+        (if live-skipped
+          (print "[PASS] self-test: 56/56 planted-fault negative mutations rejected + 15/15 positive/skip controls passed ([SKIP] live ALIEN_NO_AVX2 binary mutation: requires host AVX+AVX2+FMA+XSAVE + gdb)")
+          (print "[PASS] self-test: 57/57 planted-fault negative mutations rejected + 16/16 positive/skip controls passed"))
+        t)
+      (progn
+        (print (cat "[FAIL] self-test failures: " (join-csv-loop (reverse fails) (strbuf-new 256) t)))
+        nil))))
+
+;; Standalone `--self-test` driver: compiles `run_verify.aln` once inside a temp dir and runs all 73 checks.
+(def- run-self-test ((root str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "hw_leaves_st_"
+    (lambda ((tmp str)) -> bool
+      (match (compile-run-verify-bin root tmp)
+        ((res/Err msg) (progn (print (cat "[FAIL] self-test: " msg)) nil))
+        ((res/Ok rv-bin) (run-self-test-in-tmp root rv-bin tmp))))))
+
+;; ===========================================================================
+;; Section 4: Clean-Env Subprocess Execution & Strict A/B Parity Helpers
+;; ===========================================================================
+
+;; Build `/usr/bin/env -u <var>... <overrides>... <cmd>...` clearing all inherited opt-out/override vars.
+(def- build-clean-env-argv ((overrides (list str)) (argv (list str))) -> (list str)
+  (cons "/usr/bin/env" (append (make-unset-flags (all-opt-out-env-vars) nil) (append overrides argv))))
+
+;; Expand env var names into `("-u" var1 "-u" var2 ...)`.
+(def- make-unset-flags ((vars (list str)) (acc (list str))) -> (list str)
+  (if (null vars)
+    (reverse acc)
+    (make-unset-flags (cdr vars) (cons (car vars) (cons "-u" acc)))))
+
+;; Execute `argv` inside `root` with clean sanitized hardware env plus explicit `overrides`.
+(def- exec-clean-env ((root str) (overrides (list str)) (argv (list str))) -> (vec any) !exec
+  (sh/exec-in-dir root nil (build-clean-env-argv overrides argv) ""))
+
+;; Compile one `.aln` test file into an executable `out-bin` using `build/alien` from `root`.
+(def- compile-test-bin ((root str) (alien-bin str) (extra-flags (list str)) (src-file str) (out-bin str)) -> bool (!io !exec)
+  (let* ((argv (append (list alien-bin "-O2" "--lib-dir" (sh/path-join root "lib"))
+                 (append extra-flags (list "--file" src-file "--bin" out-bin))))
+         (r (sh/exec-in-dir root nil argv "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn
+        (print (cat "[FAIL] compile " src-file " failed (rc=" (str (at r 0)) "): " (s/trim (at r 2))))
+        nil))))
+
+;; Compile one `.aln` test file into a `.wasm` object (`--out-obj`) using `build/alien` from `root`.
+(def- compile-test-obj ((root str) (alien-bin str) (extra-flags (list str)) (src-file str) (out-obj str)) -> bool (!io !exec)
+  (let* ((argv (append (list alien-bin "-O2" "--lib-dir" (sh/path-join root "lib"))
+                 (append extra-flags (list "--file" src-file "--out-obj" out-obj))))
+         (r (sh/exec-in-dir root nil argv "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn
+        (print (cat "[FAIL] compile-obj " src-file " failed (rc=" (str (at r 0)) "): " (s/trim (at r 2))))
+        nil))))
+
+;; Return t if `out` or `err` contains the explicit failure marker `FAIL`.
+(def- has-fail-marker-p ((out str) (err str)) -> bool
+  (or (s/contains out "FAIL") (s/contains err "FAIL")))
+
+;; Validate one tier output: exit 0, no FAIL, no [SKIP] on stdout/stderr, and positive marker present.
+(def- tier-ok-p ((label str) (tier str) (r (vec any)) (marker str)) -> bool !io
+  (let ((rc (at r 0)) (out (at r 1)) (err (at r 2)))
+    (cond
+      ((not (fx= rc 0))
+       (progn (print (cat "[FAIL] " label " (" tier "): rc=" (str rc) " err=" (s/trim err))) nil))
+      ((has-fail-marker-p out err)
+       (progn (print (cat "[FAIL] " label " (" tier "): output contains FAIL")) nil))
+      ((or (s/contains out "[SKIP]") (s/contains err "[SKIP]"))
+       (progn (print (cat "[FAIL] " label " (" tier "): unexpected [SKIP] in required bit-exact check")) nil))
+      ((and (not (equal marker "")) (not (s/contains out marker)))
+       (progn (print (cat "[FAIL] " label " (" tier "): missing positive marker '" marker "'")) nil))
+      (t t))))
+
+;; Compare two tier runs: both must pass `tier-ok-p` AND produce byte-identical stdout.
+(def- compare-ab-outputs ((label str) (tier-a str) (ra (vec any)) (tier-b str) (rb (vec any)) (marker str)) -> bool !io
+  (if (and (tier-ok-p label tier-a ra marker) (tier-ok-p label tier-b rb marker))
+    (if (equal (at ra 1) (at rb 1))
+      t
+      (progn
+        (print (cat "[FAIL] " label " A/B divergence between " tier-a " and " tier-b))
+        nil))
+    nil))
+
+;; Parse integer part of `MBPS <metric> <N>.<frac>` line from `out`; returns -1 if missing.
+(def- parse-mbps-int ((out str) (metric str)) -> i64
+  (let* ((pfx (cat "MBPS " metric " "))
+         (idx (string-find out pfx 0)))
+    (if (fx< idx 0)
+      -1
+      (parse-uint-prefix out (fx+ idx (len pfx)) (len out) 0 nil))))
+
+;; Parse decimal integer prefix starting at `i`; returns -1 if no digits.
+(def- parse-uint-prefix ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-uint-prefix s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Count non-empty lines in `ls` (for verifying all 328 AEAD sweep records).
+(def- count-nonempty-lines ((ls (list str)) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (count-nonempty-lines (cdr ls) (if (equal (s/trim (car ls)) "") acc (fx+ acc 1)))))
+
+;; Update a `Tally` from a boolean pass/fail result.
+(def- tally-bool ((tl Tally) (ok bool)) -> Tally
+  (if ok
+    (make-Tally (fx+ (Tally-passed tl) 1) (Tally-failed tl) (Tally-skipped tl))
+    (make-Tally (Tally-passed tl) (fx+ (Tally-failed tl) 1) (Tally-skipped tl))))
+
+;; Update a `Tally` from a tri-state `"pass" | "skip" | "fail"` verdict.
+(def- tally-tri ((tl Tally) (v str)) -> Tally
+  (cond
+    ((equal v "pass") (make-Tally (fx+ (Tally-passed tl) 1) (Tally-failed tl) (Tally-skipped tl)))
+    ((equal v "skip") (make-Tally (Tally-passed tl) (Tally-failed tl) (fx+ (Tally-skipped tl) 1)))
+    (t (make-Tally (Tally-passed tl) (fx+ (Tally-failed tl) 1) (Tally-skipped tl)))))
+
+;; ===========================================================================
+;; Section 5: Live Multi-Tier A/B Parity Runners (Single-Source Dispatch)
+;; ===========================================================================
+
+;; Exact 774-digit IEEE-754 decimal midpoint `(2^53 - 1) / 2^1075` (subnormal/normal tie).
+(def- f64-exact-subnormal-tie () -> str
+  (cat " 2.225073858507201136057409796709131975934819546351645648023426109724822222021076"
+       "94551652952390813508791414915891303962110687008643869459464552765720740782062174"
+       "33799881410632673292535522868813721490129811224514518898490572223072852551331557"
+       "55015914397476397983411801999323962548289017107081850690630666655994938275772572"
+       "01576306269066333264756530000924588831643303777979186961204949739037782970490505"
+       "10806099407302629371289589500035837999672072543043602840788957717961509455167482"
+       "43471030702609144621572289880258182545180325707018860872113128079512233426288368"
+       "62232150377566662250398253433597456888442390026549819838548794829220689472168983"
+       "10996983658468140228542433306603398508864458040010349339704275671864433837704860"
+       "3786162277173854562306587467901408672332763671875e-308"))
+
+;; Exact 316-digit IEEE-754 decimal midpoint `-((2^54 - 1) * 2^970)` (`-DBL_MAX` / `-inf` tie).
+(def- f64-exact-neg-max-tie () -> str
+  (cat " -1.79769313486231580793728971405303415079934132710037826936173778980444968292764"
+       "75094664901797758720709633028641669288791094655554785194040263065748867150582068"
+       "19089020007083836762738548458177115317644757302700698555713669596228429148198608"
+       "34936475292719074168444365510704342711559699508093042880177904174497792e+308"))
+
+;; Inline Typed Alien-S parity probe asserting every expected answer explicitly:
+;; - distinct-backing `(equal (list sa) (list sb))` across ALL 131 lengths `0..130` (directly enters
+;;   `rt_w1d_eq_bytes_raw` via `rt_w1d_eq_rec` for every length 0..130 on x86-64, AArch64, and Wasm32),
+;; - distinct-key `map-get-or` + `slice-eq` across lengths `0..130` (public HAMT + slice paths),
+;; - `map-keys` on unequal + high-byte strings across `0..130` (directly enters `rt_w1d_cmp_bytes`),
+;; - 7 individually verified `f64` strings (4 exact IEEE-754 rational ties at `+15`, `-308`, `+0`, `+308`
+;;   plus 3 near-midpoint cases; all 7 directly enter `rt_w1n_scan_dec_exp`),
+;; - `u8-vec-find` (directly enters `rt_w1d_find_byte_words`), and multi-byte `string-find`.
+;; Note: `rt_w1d_find_byte_raw` is directly exercised via native sandboxed JIT (`test-u8-vec-find-sandbox-fuel`).
+(def- alien-s-probe-src () -> str
+  (cat
+    "(def- mk ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk n seed (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) seed) 255)))))\n"
+    "(def- chk-eq ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx> n 130) acc\n"
+    "    (let* ((a (mk n 13 0 (strbuf-new n)))\n"
+    "           (b (mk n 13 0 (strbuf-new n)))\n"
+    "           (c (if (fx> n 0) (cat (sub a 0 (fx- n 1)) \"Z\") \"Z\"))\n"
+    "           (sa (slice (cat \"X\" a) 1 (fx+ n 1)))\n"
+    "           (sb (slice (cat \"Y\" b) 1 (fx+ n 1)))\n"
+    "           (eq-raw (equal (list sa) (list sb)))\n"
+    "           (eq-same (slice-eq sa sb))\n"
+    "           (eq-diff (slice-eq (slice a 0 n) (slice c 0 (len c))))\n"
+    "           (want-diff (and (fx> n 0) (fx= (byte a (fx- n 1)) 90)))\n"
+    "           (m1 (put (map) a 7))\n"
+    "           (mg (map-get-or m1 b 0))\n"
+    "           (ks (map-keys (put (put (map) c 2) a 1)))\n"
+    "           (h3 (if (equal (car ks) a) 1 2)))\n"
+    "      (if (not (and eq-raw eq-same)) (error (cat \"EQ_RAW_SAME_FAIL n=\" (str n)))\n"
+    "        (if (not (equal eq-diff want-diff)) (error (cat \"SLICE_EQ_DIFF_FAIL n=\" (str n)))\n"
+    "          (if (not (fx= mg 7)) (error (cat \"MAP_GET_EQ_RAW_FAIL n=\" (str n)))\n"
+    "            (chk-eq (fx+ n 1) (fx+ (fx* acc 31) h3))))))))\n"
+    "(def- chk-f64s ((xs (list str)) (want (list str))) -> bool\n"
+    "  (if (null xs) (null want)\n"
+    "    (and (not (null want)) (equal (str (f64 (car xs))) (car want)) (chk-f64s (cdr xs) (cdr want)))))\n"
+    "(def- fill-u8 ((v u8-vec) (i i64) (n i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i 17) 5) 255)) (fx+ i 1) n)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((s1 (chk-eq 0 0))\n"
+    "         (hi-a (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 128)))\n"
+    "         (hi-b (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255)))\n"
+    "         (hks (map-keys (put (put (map) hi-b 2) hi-a 1)))\n"
+    "         (uok (if (equal (car hks) hi-a) 1 0))\n"
+    "         (fok (if (chk-f64s (list \" 9.0071992547409930000000000000000e+15\"\n"
+    "                                  \"" (f64-exact-subnormal-tie) "\"\n"
+    "                                  \" 1.00000000000000011102230246251565404236316680908203125e+0\"\n"
+    "                                  \"" (f64-exact-neg-max-tie) "\"\n"
+    "                                  \" 9.0071992547409930000000000000001e+15\"\n"
+    "                                  \" 2.2250738585072011360574097967091e-308\"\n"
+    "                                  \"-1.797693134862315807937289714053e+308\")\n"
+    "                            (list \"9.007199254740992e+15\"\n"
+    "                                  \"2.2250738585072014e-308\"\n"
+    "                                  \"1.0\"\n"
+    "                                  \"-inf\"\n"
+    "                                  \"9.007199254740994e+15\"\n"
+    "                                  \"2.225073858507201e-308\"\n"
+    "                                  \"-1.7976931348623157e+308\")) 1 0))\n"
+    "         (uv (u8-vec-set (fill-u8 (u8-vec-make 96 0) 0 96) 73 254))\n"
+    "         (vok (if (and (fx= (u8-vec-find uv 254 0) 73) (fx= (u8-vec-find uv 254 74) -1)) 1 0))\n"
+    "         (hay (cat (mk 64 7 0 (strbuf-new 64)) \"XYZ_NEEDLE_42\" (mk 64 9 0 (strbuf-new 64))))\n"
+    "         (sok (if (fx= (string-find hay \"XYZ_NEEDLE_42\" 0) 64) 1 0)))\n"
+    "    (if (not (and (fx= uok 1) (fx= fok 1) (fx= vok 1) (fx= sok 1)))\n"
+    "      (error (cat \"ALIEN_S_PROBE_FAIL u=\" (str uok) \" f=\" (str fok) \" v=\" (str vok) \" s=\" (str sok)))\n"
+    "      (progn (print (cat \"ALIEN_S_AB_OK \" (str s1) \" u=1 f=1 v=1 s=1\")) 0))))\n"))
+
+;; Inline live ML CPU daemon probe:
+;; - `--build <root>`: always invokes `rt/rt-build-daemon <root> nil` so source-and-ISA SHA-256
+;;   freshness is validated on every run (rebuilding automatically if any `ext/ml/*.c|*.h|*.m` changed),
+;;   reporting `OK <path>`, `NO_CC <msg>`, or `FAIL <msg>`.
+;; - `<rt-bin>`: connects to the exact audited `<rt-bin>`, reads live `INFO` (`cpu_fused`, `cpu_avx512`),
+;;   runs Q8_0 QGEMM (`16 x 1024 x 2048`, 5 reps after warmup), and prints `ML_TIER_PROBE fused=... avx512=... us=... sha256=...`.
+(def- ml-tier-probe-src () -> str
+  (cat
+    "(import ml.runtime :as rt)\n"
+    "(import crypto :as c)\n"
+    "(def- fill-f32 ((i i64) (n i64) (v !f32-vec)) -> f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (fill-f32 (fx+ i 1) n (put v i (f64/ (f64 (fx- (fxmod (fx* i 17) 29) 14)) 10.0)))))\n"
+    "(def- run-n ((sess rt/RtSession) (a i64) (qw i64) (sc i64) (m i64) (n i64) (k i64) (reps i64)) -> i64 (!io !net !try)\n"
+    "  (if (fx<= reps 0) 0\n"
+    "    (let* ((r (rt/rt-qgemm! sess 'ggml_q8_0 a qw sc m n k))\n"
+    "           (h (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))\n"
+    "      (if (fx= reps 1) h (progn (rt/rt-free sess h) (run-n sess a qw sc m n k (fx- reps 1)))))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)\n"
+    "  (let* ((av (cdr (sys-argv))) (arg (car av)))\n"
+    "    (if (equal arg \"--build\")\n"
+    "      (let ((br (rt/rt-build-daemon (car (cdr av)) nil)))\n"
+    "        (cond\n"
+    "          ((eq (car br) 'ok) (progn (print (cat \"OK \" (str (cdr br)))) 0))\n"
+    "          ((eq (car br) 'no-cc) (progn (print (cat \"NO_CC \" (str (cdr br)))) 0))\n"
+    "          (t (progn (print (cat \"FAIL \" (str (cdr br)))) 1))))\n"
+    "      (let* ((sr (rt/rt-start arg \"cpu\"))\n"
+    "             (sess (if (eq (car sr) 'ok) (cdr sr) (error (str (cdr sr)))))\n"
+    "             (ir (rt/rt-info sess))\n"
+    "             (info (if (eq (car ir) 'ok) (cdr ir) (error (str (cdr ir)))))\n"
+    "             (m 16) (n 1024) (k 2048)\n"
+    "             (a (cdr (rt/rt-upload-f32 sess (fill-f32 0 (fx* m k) (f32-vec-make (fx* m k) 0.0)))))\n"
+    "             (w (cdr (rt/rt-upload-f32 sess (fill-f32 0 (fx* n k) (f32-vec-make (fx* n k) 0.0)))))\n"
+    "             (rq (car (cdr (rt/rt-batch-run sess nil (list 0) (list (cat \"QD_QUANTIZE ggml_q8_0 h:\" (str w) \" \" (str n) \" \" (str k)))))))\n"
+    "             (pargs (cat \"ggml_q8_0 h:\" (str rq) \" \" (str n) \" \" (str k) \" 0\"))\n"
+    "             (hs (cdr (rt/rt-batch-run sess nil (list 0 1) (list (cat \"QD_PACK_W \" pargs) (cat \"QD_PACK_S \" pargs)))))\n"
+    "             (wh (run-n sess a (car hs) (car (cdr hs)) m n k 1))\n"
+    "             (_wf (rt/rt-free sess wh))\n"
+    "             (t0 (sys-time-ns))\n"
+    "             (lh (run-n sess a (car hs) (car (cdr hs)) m n k 5))\n"
+    "             (dt (fx- (sys-time-ns) t0))\n"
+    "             (yb (cdr (rt/rt-download-bytes sess lh)))\n"
+    "             (dg (c/sha256-hex yb)))\n"
+    "        (rt/rt-stop sess)\n"
+    "        (print (cat \"ML_TIER_PROBE fused=\" (str (map-get-or info \"cpu_fused\" \"0\"))\n"
+    "                    \" avx512=\" (str (map-get-or info \"cpu_avx512\" \"0\"))\n"
+    "                    \" us=\" (str (fx/ dt 1000)) \" sha256=\" dg))\n"
+    "        0))))\n"))
+
+;; Extract value after `key=` up to whitespace or EOL in `out`, or `""` if absent.
+(def- extract-kv-token ((out str) (key str)) -> str
+  (let* ((pfx (cat key "="))
+         (idx (string-find out pfx 0)))
+    (if (fx< idx 0)
+      ""
+      (let ((st (fx+ idx (len pfx))))
+        (->> out
+          len
+          (scan-nonws-end out st)
+          (sub out st))))))
+
+;; Return index of first ASCII whitespace at or after `i`, or `n`.
+(def- scan-nonws-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+        i
+        (scan-nonws-end s (fx+ i 1) n)))))
+
+;; Runner 1: `crypto-aead-gcm-siv` (222 checks + OpenSSL 3.5.9 pin + 4-tier digests/aes-modes + CPU-flag-pinned live dispatch).
+(def- run-family-crypto-aead ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "hw_aead_v2"))
+        (src (sh/path-join root "tests/crypto/hw_aead_v2_test.aln")))
+    (if (not (compile-test-bin root alien-bin (list "--strict-types") src bin))
+      "fail"
+      (let* ((m-hw (exec-clean-env root nil (list bin "--call" "main")))
+             (m-sw (exec-clean-env root (list "ALIEN_NO_HW_AEAD=1") (list bin "--call" "main")))
+             (d-hw (exec-clean-env root nil (list bin "--call" "digests-quick")))
+             (d-v3 (exec-clean-env root (list "ALIEN_NO_HW_AEAD=3") (list bin "--call" "digests-quick")))
+             (d-v2 (exec-clean-env root (list "ALIEN_NO_HW_AEAD=2") (list bin "--call" "digests-quick")))
+             (d-sw (exec-clean-env root (list "ALIEN_NO_HW_AEAD=1") (list bin "--call" "digests-quick")))
+             (a-hw (exec-clean-env root nil (list bin "--call" "aes-modes")))
+             (a-v3 (exec-clean-env root (list "ALIEN_NO_HW_AEAD=3") (list bin "--call" "aes-modes")))
+             (a-v2 (exec-clean-env root (list "ALIEN_NO_HW_AEAD=2") (list bin "--call" "aes-modes")))
+             (a-sw (exec-clean-env root (list "ALIEN_NO_HW_AEAD=1") (list bin "--call" "aes-modes")))
+             (mb-hw (parse-mbps-int (at m-hw 1) "aes128-gcm-seal-16k"))
+             (mb-sw (parse-mbps-int (at m-sw 1) "aes128-gcm-seal-16k"))
+             (nlines (count-nonempty-lines (s/split-lines (at d-hw 1)) 0))
+             (host-has-hw (or (and (cpu-has-flag-p cpu-flags "aes") (cpu-has-flag-p cpu-flags "pclmulqdq"))
+                              (and (cpu-has-flag-p cpu-flags "aes") (cpu-has-flag-p cpu-flags "pmull"))))
+             (disp-ok (and (fx> mb-hw 0) (fx> mb-sw 0) (fx>= mb-hw 500) (fx> mb-hw (fx* mb-sw 5))))
+             (parity-ok (and (tier-ok-p "crypto-aead-main" "hw-auto" m-hw "HW_AEAD_V2 PASS checks=222")
+                             (tier-ok-p "crypto-aead-main" "portable-ref" m-sw "HW_AEAD_V2 PASS checks=222")
+                             (fx= nlines 328)
+                             (compare-ab-outputs "crypto-aead-digests" "hw-auto" d-hw "no-avx512(=3)" d-v3 "16384 ")
+                             (compare-ab-outputs "crypto-aead-digests" "hw-auto" d-hw "no-avx2(=2)" d-v2 "16384 ")
+                             (compare-ab-outputs "crypto-aead-digests" "hw-auto" d-hw "portable(=1)" d-sw "16384 ")
+                             (compare-ab-outputs "crypto-aead-modes" "hw-auto" a-hw "no-avx512(=3)" a-v3 "AESMODES ")
+                             (compare-ab-outputs "crypto-aead-modes" "hw-auto" a-hw "no-avx2(=2)" a-v2 "AESMODES ")
+                             (compare-ab-outputs "crypto-aead-modes" "hw-auto" a-hw "portable(=1)" a-sw "AESMODES "))))
+        (cond
+          ((not parity-ok)
+           (progn
+             (if (not (fx= nlines 328))
+               (print (cat "[FAIL] crypto-aead-gcm-siv: expected 328 digest lines, got " (str nlines)))
+               nil)
+             "fail"))
+          ((and host-has-hw (not disp-ok))
+           (progn
+             (print (cat "[FAIL] crypto-aead-gcm-siv: host CPU advertises AES/CLMUL but hw-auto did not separate from portable (hw="
+                         (str mb-hw) " MB/s, sw=" (str mb-sw) " MB/s)"))
+             "fail"))
+          ((not host-has-hw)
+           (progn
+             (print (cat "[SKIP] A/B parity crypto-aead-gcm-siv: host CPU lacks AES/CLMUL flags (portable 222 checks verified; "
+                         (str mb-hw) " vs " (str mb-sw) " MB/s)"))
+             "skip"))
+          (t
+           (progn
+             (print (cat "[PASS] A/B parity crypto-aead-gcm-siv: 4 tiers bit-exact (222 checks, 328 sweep lengths, AES-GCM/SIV/ChaCha/modes; live dispatch "
+                         (str mb-hw) " MB/s hw vs " (str mb-sw) " MB/s portable)"))
+             "pass")))))))
+
+;; Runner 2: `crypto-cbc-stream` (`tests/crypto/crypto_stream_test.aln`, `hw-auto` vs `ALIEN_NO_HW_AEAD=1`, CPU-flag-gated).
+(def- run-family-crypto-cbc-stream ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "cbc_stream"))
+        (src (sh/path-join root "tests/crypto/crypto_stream_test.aln"))
+        (host-has-hw (or (and (cpu-has-flag-p cpu-flags "aes") (cpu-has-flag-p cpu-flags "pclmulqdq"))
+                         (and (cpu-has-flag-p cpu-flags "aes") (cpu-has-flag-p cpu-flags "pmull")))))
+    (if (not (compile-test-bin root alien-bin (list "--strict-types") src bin))
+      "fail"
+      (let* ((r-hw (exec-clean-env root nil (list bin "--call" "main")))
+             (r-sw (exec-clean-env root (list "ALIEN_NO_HW_AEAD=1") (list bin "--call" "main"))))
+        (cond
+          ((not (compare-ab-outputs "crypto-cbc-stream" "hw-auto" r-hw "ALIEN_NO_HW_AEAD=1" r-sw "ALL_TESTS_PASSED ")) "fail")
+          ((not host-has-hw)
+           (progn (print "[SKIP] A/B parity crypto-cbc-stream: host CPU lacks AES/CLMUL flags (portable CBC/EtM/stream passed)") "skip"))
+          (t (progn (print "[PASS] A/B parity crypto-cbc-stream: hw-auto == ALIEN_NO_HW_AEAD=1 (CBC + PKCS#7 + EtM + streaming SHA-256/HMAC)") "pass")))))))
+
+;; Runner 3: `crypto-sha256` (`hw-auto` vs `ALIEN_NO_SHA_NI=1`, 518 lengths + FIPS 180-4 KATs, CPU-flag-gated).
+(def- run-family-crypto-sha256 ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "sha256_hw"))
+        (src (sh/path-join root "tests/crypto/sha256_hw_parity_test.aln"))
+        (host-has-hw (or (cpu-has-flag-p cpu-flags "sha_ni") (cpu-has-flag-p cpu-flags "sha2"))))
+    (if (not (compile-test-bin root alien-bin (list "--strict-types") src bin))
+      "fail"
+      (let* ((r-hw (exec-clean-env root nil (list bin "--call" "main")))
+             (r-sw (exec-clean-env root (list "ALIEN_NO_SHA_NI=1") (list bin "--call" "main"))))
+        (cond
+          ((not (compare-ab-outputs "crypto-sha256" "hw-auto" r-hw "ALIEN_NO_SHA_NI=1" r-sw "PASS SHA-256")) "fail")
+          ((not host-has-hw)
+           (progn (print "[SKIP] A/B parity crypto-sha256: host CPU lacks sha_ni/sha2 (portable 518 lengths + KATs passed)") "skip"))
+          (t (progn (print "[PASS] A/B parity crypto-sha256: hw-auto == ALIEN_NO_SHA_NI=1 (518 lengths + FIPS 180-4 KATs)") "pass")))))))
+
+;; Runner 4: `crypto-sha512` (`hw-auto` vs `ALIEN_NO_HW_SHA=2` vs `ALIEN_NO_HW_SHA=1`, 4,101 lengths, CPU-flag-gated).
+(def- run-family-crypto-sha512 ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "sha512_hw"))
+        (src (sh/path-join root "tests/crypto/sha512_hw_parity_test.aln"))
+        (host-has-hw (or (and (cpu-has-flag-p cpu-flags "avx")
+                              (cpu-has-flag-p cpu-flags "bmi1")
+                              (cpu-has-flag-p cpu-flags "bmi2"))
+                         (cpu-has-flag-p cpu-flags "sha512"))))
+    (if (not (compile-test-bin root alien-bin (list "--strict-types") src bin))
+      "fail"
+      (let* ((r-hw (exec-clean-env root nil (list bin "--call" "main")))
+             (r-v2 (exec-clean-env root (list "ALIEN_NO_HW_SHA=2") (list bin "--call" "main")))
+             (r-sw (exec-clean-env root (list "ALIEN_NO_HW_SHA=1") (list bin "--call" "main")))
+             (ok (and (compare-ab-outputs "crypto-sha512" "hw-auto" r-hw "ALIEN_NO_HW_SHA=2" r-v2 "PASS SHA-512/SHA-384")
+                      (compare-ab-outputs "crypto-sha512" "hw-auto" r-hw "ALIEN_NO_HW_SHA=1" r-sw "PASS SHA-512/SHA-384"))))
+        (cond
+          ((not ok) "fail")
+          ((not host-has-hw)
+           (progn (print "[SKIP] A/B parity crypto-sha512: host CPU lacks AVX+BMI1+BMI2 / sha512 (portable 4,101 lengths passed)") "skip"))
+          (t (progn (print "[PASS] A/B parity crypto-sha512: 3 tiers bit-exact (hw-auto, =2 BMI2, =1 portable; 4,101 lengths)") "pass")))))))
+
+;; Runner 5: `crypto-ecc-25519-p256` (`hw-auto` vs `ALIEN_NO_HW_ECC=1`, CPU-flag-gated).
+(def- run-family-crypto-ecc ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "ecc_hw"))
+        (src (sh/path-join root "tests/crypto/p256_fast_test.aln"))
+        (host-has-hw (or (and (cpu-has-flag-p cpu-flags "bmi2")
+                              (cpu-has-flag-p cpu-flags "adx")
+                              (cpu-has-flag-p cpu-flags "avx2"))
+                         (cpu-has-flag-p cpu-flags "asimd")
+                         (cpu-has-flag-p cpu-flags "neon"))))
+    (if (not (compile-test-bin root alien-bin nil src bin))
+      "fail"
+      (let* ((r-hw (exec-clean-env root nil (list bin "--call" "main")))
+             (r-sw (exec-clean-env root (list "ALIEN_NO_HW_ECC=1") (list bin "--call" "main"))))
+        (cond
+          ((not (compare-ab-outputs "crypto-ecc-25519-p256" "hw-auto" r-hw "ALIEN_NO_HW_ECC=1" r-sw "ALL_TESTS_PASSED")) "fail")
+          ((not host-has-hw)
+           (progn (print "[SKIP] A/B parity crypto-ecc-25519-p256: host CPU lacks BMI2+ADX+AVX2 / ASIMD (portable ECC passed)") "skip"))
+          (t (progn (print "[PASS] A/B parity crypto-ecc-25519-p256: hw-auto == ALIEN_NO_HW_ECC=1 (ALL_TESTS_PASSED)") "pass")))))))
+
+;; Runner 6: `crypto-pqc-ntt-keccak` (`hw-auto` vs `ALIEN_NO_HW_PQC=2` vs `ALIEN_NO_HW_PQC=1`, CPU-flag-gated).
+(def- run-family-crypto-pqc ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "pqc_hw"))
+        (src (sh/path-join root "tests/crypto/pqc_simd_parity_test.aln"))
+        (host-has-hw (or (cpu-has-flag-p cpu-flags "avx2")
+                         (cpu-has-flag-p cpu-flags "asimd")
+                         (cpu-has-flag-p cpu-flags "neon"))))
+    (if (not (compile-test-bin root alien-bin (list "--strict-types") src bin))
+      "fail"
+      (let* ((r-hw (exec-clean-env root nil (list bin "--call" "main")))
+             (r-v2 (exec-clean-env root (list "ALIEN_NO_HW_PQC=2") (list bin "--call" "main")))
+             (r-sw (exec-clean-env root (list "ALIEN_NO_HW_PQC=1") (list bin "--call" "main")))
+             (ok (and (compare-ab-outputs "crypto-pqc-ntt-keccak" "hw-auto" r-hw "ALIEN_NO_HW_PQC=2" r-v2 "PASS PQC SIMD parity")
+                      (compare-ab-outputs "crypto-pqc-ntt-keccak" "hw-auto" r-hw "ALIEN_NO_HW_PQC=1" r-sw "PASS PQC SIMD parity"))))
+        (cond
+          ((not ok) "fail")
+          ((not host-has-hw)
+           (progn (print "[SKIP] A/B parity crypto-pqc-ntt-keccak: host CPU lacks AVX2/ASIMD (portable PQC passed)") "skip"))
+          (t (progn (print "[PASS] A/B parity crypto-pqc-ntt-keccak: 3 tiers bit-exact (hw-auto, =2 AVX2, =1 portable; Keccak-4x + NTT + ML-KEM/DSA)") "pass")))))))
+
+;; Runner 7: `audio-rt-dsp` (live x86-64 AVX2/FMA + SSE2 fallback differential oracle, CPU-flag-gated).
+(def- run-family-audio-rt ((root str) (alien-bin str) (cpu-flags str)) -> str (!io !exec)
+  (let* ((r (exec-clean-env root nil (list alien-bin "-O2" "--lib-dir" (sh/path-join root "lib")
+                                           "--file" (sh/path-join root "tests/audio_rt/x64_oracle_test.aln") "--run" "main")))
+         (v (classify-audio-oracle (at r 0) (at r 1) (at r 2) cpu-flags)))
+    (cond
+      ((equal v "pass")
+       (progn (print "[PASS] A/B parity audio-rt-dsp: live x86-64 AVX2/FMA + SSE2 fallback matched C11 oracle (0-ULP, rc=0)") "pass"))
+      ((equal v "skip")
+       (progn (print (cat "[SKIP] A/B parity audio-rt-dsp: " (s/trim (cat (at r 1) " " (at r 2))))) "skip"))
+      (t
+       (progn (print (cat "[FAIL] A/B parity audio-rt-dsp: " v " stderr=" (s/trim (at r 2)))) "fail")))))
+
+;; Runner 8: `media-simd-r4` (`r4_simd_test.aln`, 4-tier bit-exact parity, CPU-flag-gated).
+(def- run-family-media-r4 ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !fs-ro !exec)
+  (let ((bin (sh/path-join tmp "media_r4"))
+        (src (sh/path-join root "tests/media/r4_simd_test.aln"))
+        (host-has-hw (or (cpu-has-flag-p cpu-flags "avx2")
+                         (cpu-has-flag-p cpu-flags "ssse3")
+                         (cpu-has-flag-p cpu-flags "asimd")
+                         (cpu-has-flag-p cpu-flags "neon"))))
+    (if (and (not (sh/file-p bin)) (not (compile-test-bin root alien-bin nil src bin)))
+      "fail"
+      (let* ((r0 (exec-clean-env root nil (list bin "--call" "main")))
+             (r3 (exec-clean-env root (list "ALIEN_NO_HW_MEDIA=3") (list bin "--call" "main")))
+             (r2 (exec-clean-env root (list "ALIEN_NO_HW_MEDIA=2") (list bin "--call" "main")))
+             (r1 (exec-clean-env root (list "ALIEN_NO_HW_MEDIA=1") (list bin "--call" "main")))
+             (ok (and (compare-ab-outputs "media-simd-r4" "hw-auto" r0 "no-avx512(=3)" r3 "MEDIA_R4_SIMD_OK ")
+                      (compare-ab-outputs "media-simd-r4" "hw-auto" r0 "ssse3(=2)" r2 "MEDIA_R4_SIMD_OK ")
+                      (compare-ab-outputs "media-simd-r4" "hw-auto" r0 "portable(=1)" r1 "MEDIA_R4_SIMD_OK "))))
+        (cond
+          ((not ok) "fail")
+          ((not host-has-hw)
+           (progn (print "[SKIP] A/B parity media-simd-r4: host CPU lacks AVX2/SSSE3/ASIMD (portable R4 passed)") "skip"))
+          (t (progn (print "[PASS] A/B parity media-simd-r4: 4 tiers bit-exact (hw-auto, =3, =2, =1 portable)") "pass")))))))
+
+;; Extract the final `MEDIA_R5_SIMD_OK <sha256>` digest line (unquoted) from `r5_simd_test` stdout.
+(def- extract-r5-digest ((out str)) -> str
+  (let ((idx (string-find out "MEDIA_R5_SIMD_OK " 0)))
+    (if (fx< idx 0)
+      ""
+      (let* ((raw (s/trim (sub out idx (len out))))
+             (n (len raw)))
+        (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 34)) (sub raw 0 (fx- n 1)) raw)))))
+
+;; Runner 9: `media-simd-r5` (`r5_simd_test.aln`, per-leaf CPU-flag-pinned live `hw=1`/`hw=0` across all 4 tiers + SHA-256).
+(def- run-family-media-r5 ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "media_r5"))
+        (src (sh/path-join root "tests/media/r5_simd_test.aln"))
+        (hw-mode (media-r5-hw-mode cpu-flags)))
+    (if (not (compile-test-bin root alien-bin nil src bin))
+      "fail"
+      (let* ((r0 (exec-clean-env root nil (list bin "--call" "main")))
+             (r3 (exec-clean-env root (list "ALIEN_NO_HW_MEDIA=3") (list bin "--call" "main")))
+             (r2 (exec-clean-env root (list "ALIEN_NO_HW_MEDIA=2") (list bin "--call" "main")))
+             (r1 (exec-clean-env root (list "ALIEN_NO_HW_MEDIA=1") (list bin "--call" "main")))
+             (o0 (at r0 1)) (o3 (at r3 1)) (o2 (at r2 1)) (o1 (at r1 1))
+             (d0 (extract-r5-digest o0))
+             (d3 (extract-r5-digest o3))
+             (d2 (extract-r5-digest o2))
+             (d1 (extract-r5-digest o1))
+             (tiers-ok (media-r5-tiers-ok-p cpu-flags o0 o3 o2 o1))
+             (parity-ok (and (tier-ok-p "media-r5" "hw-auto" r0 "MEDIA_R5_SIMD_OK ")
+                             (tier-ok-p "media-r5" "=3" r3 "MEDIA_R5_SIMD_OK ")
+                             (tier-ok-p "media-r5" "=2" r2 "MEDIA_R5_SIMD_OK ")
+                             (tier-ok-p "media-r5" "portable(=1)" r1 "MEDIA_R5_SIMD_OK ")
+                             (not (equal d0 "")) (equal d0 d3) (equal d0 d2) (equal d0 d1)
+                             tiers-ok)))
+        (cond
+          ((not parity-ok)
+           (progn (print (cat "[FAIL] A/B parity media-simd-r5: digest or 4-tier per-leaf hw=1/hw=0 check failed (mode=" hw-mode ", tiers-ok=" (if tiers-ok "t" "nil") ")")) "fail"))
+          ((equal hw-mode "none")
+           (progn (print (cat "[SKIP] A/B parity media-simd-r5: host CPU lacks AVX2/SSSE3/ASIMD (all 4 portable legs " d0 " verified)")) "skip"))
+          (t
+           (progn (print (cat "[PASS] A/B parity media-simd-r5: 4 tiers bit-exact (" d0 "; live dispatch " hw-mode " -> =3 -> =2 -> hw=0 verified)")) "pass")))))))
+
+;; Print every `[SKIP]` line present in `out` so skip diagnostics are never silently discarded.
+(def- print-skip-lines ((prefix str) (ls (list str))) -> bool !io
+  (if (null ls)
+    t
+    (progn
+      (if (s/contains (car ls) "[SKIP]") (print (cat "  " prefix ": " (s/trim (car ls)))) nil)
+      (print-skip-lines prefix (cdr ls)))))
+
+;; Runner 10: `ml-mobile-cpu-tiers` (`tests/ml_mobile/test_w7_kernels.aln --fast <private-tmp>`, CPU-flag-gated).
+(def- run-family-ml-mobile ((root str) (tmp str) (cpu-flags str)) -> str (!io !exec)
+  (let* ((runner (sh/path-join root "build/alien-run"))
+         (work (sh/path-join tmp "mlm_w7"))
+         (host-has-hw (or (cpu-has-flag-p cpu-flags "avx2")
+                          (cpu-has-flag-p cpu-flags "asimd")
+                          (cpu-has-flag-p cpu-flags "neon")))
+         (r (exec-clean-env root nil (list runner "--lib-dir" (sh/path-join root "lib")
+                                           (sh/path-join root "tests/ml_mobile/test_w7_kernels.aln") "--fast" work)))
+         (rc (at r 0)) (out (at r 1)) (err (at r 2)))
+    (cond
+      ((or (not (fx= rc 0)) (has-fail-marker-p out err))
+       (progn (print (cat "[FAIL] A/B parity ml-mobile-cpu-tiers: rc=" (str rc) " err=" (s/trim err))) "fail"))
+      ((s/contains out "[PASS-WITH-SKIPS]")
+       (progn
+         (print "[SKIP] A/B parity ml-mobile-cpu-tiers: completed with skips (some cross-target emulators missing)")
+         (print-skip-lines "ml-mobile" (s/split-lines out))
+         "skip"))
+      ((not (s/contains out "[PASS] w7_kernels"))
+       (progn (print "[FAIL] A/B parity ml-mobile-cpu-tiers: missing [PASS] w7_kernels marker") "fail"))
+      ((not host-has-hw)
+       (progn (print "[SKIP] A/B parity ml-mobile-cpu-tiers: host CPU lacks AVX2/ASIMD (portable W7 passed)") "skip"))
+      (t
+       (progn (print "[PASS] A/B parity ml-mobile-cpu-tiers: 0-ULP scalar == x86-64/AArch64/Wasm128 verified") "pass")))))
+
+;; Verify the audited `rt-bin` (`ext/ml/build/alien-ml-rt`) contains compiled SIMD kernels matching host CPU flags.
+;; Returns `(res/Ok "skip-nm")` when optional `nm` is unavailable in `PATH`.
+(def- verify-ml-rt-compiled-tiers ((root str) (rt-bin str) (cpu-flags str)) -> (res/Result str str) (!fs-ro !exec)
+  (let ((nm-bin (sh/which "nm")))
+    (cond
+      ((not (sh/file-p rt-bin)) (res/Err (cat "audited ML runtime binary not found: " rt-bin)))
+      ((null nm-bin) (res/Ok "skip-nm"))
+      (t
+       (let* ((r (sh/exec-in-dir root nil (list nm-bin rt-bin) ""))
+              (syms (at r 1))
+              (has-sc (s/contains syms "rt_qd_panel_scalar"))
+              (has-a2 (s/contains syms "rt_qd_panel_avx2"))
+              (has-v5 (s/contains syms "rt_qd_gemv2_vnni_ex"))
+              (need-a2 (cpu-has-flag-p cpu-flags "avx2"))
+              (need-v5 (and (cpu-has-flag-p cpu-flags "avx512f") (cpu-has-flag-p cpu-flags "avx512_vnni"))))
+         (cond
+           ((not (fx= (at r 0) 0)) (res/Err (cat "nm failed on " rt-bin)))
+           ((not has-sc) (res/Err (cat "missing rt_qd_panel_scalar in " rt-bin)))
+           ((and need-a2 (not has-a2)) (res/Err (cat "host has AVX2 but " rt-bin " lacks rt_qd_panel_avx2 (scalar-only daemon)")))
+           ((and need-v5 (not has-v5)) (res/Err (cat "host has AVX-512 VNNI but " rt-bin " lacks rt_qd_gemv2_vnni_ex")))
+           (t (res/Ok (cat (if has-v5 "avx512_vnni/" "") (if has-a2 "avx2/" "") "scalar")))))))))
+
+;; Run live Q8_0 QGEMM tier probe against the exact audited `rt-bin`, verifying live `INFO`,
+;; bit-identical QGEMM SHA-256 across tiers, and real timing separation on SIMD hosts.
+(def- verify-ml-rt-live-tiers ((root str) (probe-bin str) (rt-bin str) (cpu-flags str)) -> (res/Result str str) (!exec)
+  (let* ((need-v5 (and (cpu-has-flag-p cpu-flags "avx512f") (cpu-has-flag-p cpu-flags "avx512_vnni")))
+         (need-a2 (cpu-has-flag-p cpu-flags "avx2"))
+         (rb (exec-clean-env root (list "ALIEN_ML_THREADS=1") (list probe-bin rt-bin)))
+         (ra (exec-clean-env root (list "ALIEN_ML_THREADS=1" "ALIEN_ML_QGEMM_IMPL=avx2") (list probe-bin rt-bin)))
+         (rs (exec-clean-env root (list "ALIEN_ML_THREADS=1" "ALIEN_ML_QGEMM_IMPL=scalar") (list probe-bin rt-bin)))
+         (ob (at rb 1)) (oa (at ra 1)) (os (at rs 1))
+         (fused (extract-kv-token ob "fused"))
+         (a512 (extract-kv-token ob "avx512"))
+         (ub (parse-uint-prefix (extract-kv-token ob "us") 0 (len (extract-kv-token ob "us")) 0 nil))
+         (ua (parse-uint-prefix (extract-kv-token oa "us") 0 (len (extract-kv-token oa "us")) 0 nil))
+         (us (parse-uint-prefix (extract-kv-token os "us") 0 (len (extract-kv-token os "us")) 0 nil))
+         (hb (extract-kv-token ob "sha256"))
+         (ha (extract-kv-token oa "sha256"))
+         (hs (extract-kv-token os "sha256")))
+    (cond
+      ((or (not (fx= (at rb 0) 0)) (not (fx= (at ra 0) 0)) (not (fx= (at rs 0) 0)))
+       (res/Err (cat "live tier probe failed: best=" (str (at rb 0)) " avx2=" (str (at ra 0)) " scalar=" (str (at rs 0)))))
+      ((or (equal hb "") (not (equal hb ha)) (not (equal hb hs)))
+       (res/Err "live QGEMM SHA-256 mismatch across best/avx2/scalar tiers"))
+      ((not (equal fused "1"))
+       (res/Err (cat "audited daemon INFO reported cpu_fused=" fused " (expected 1)")))
+      ((and need-v5 (not (equal a512 "1")))
+       (res/Err (cat "host has AVX-512 VNNI but daemon INFO reported cpu_avx512=" a512)))
+      ((or (fx<= ub 0) (fx<= ua 0) (fx<= us 0))
+       (res/Err (cat "invalid live QGEMM timing (us: best=" (str ub) ", avx2=" (str ua) ", scalar=" (str us) ")")))
+      ((and need-v5 (not (and (fx> us (fx* ua 3)) (fx> ua (fx* ub 2)))))
+       (res/Err (cat "live AVX-512 VNNI/AVX2/scalar tiers did not separate (us: best=" (str ub) ", avx2=" (str ua) ", scalar=" (str us) ")")))
+      ((and need-a2 (not need-v5) (not (fx> us (fx* ub 3))))
+       (res/Err (cat "live AVX2/scalar tiers did not separate (us: best=" (str ub) ", scalar=" (str us) ")")))
+      ((not need-a2)
+       (res/Ok (cat "skip:us=" (str ub) "/" (str us))))
+      (t
+       (res/Ok (cat "live QGEMM us best=" (str ub) " avx2=" (str ua) " scalar=" (str us)))))))
+
+;; Runner 11: `ml-cpu-fused-quant` (always validates daemon source-and-ISA SHA-256 freshness via
+;; `rt/rt-build-daemon`, runs `m14_qdecode_ggml_test.aln` with explicit `--rt-bin`, `nm` audit, and live tier probe).
+(def- run-family-ml-cpu ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((probe-src (sh/path-join tmp "ml_tier_probe.aln"))
+         (probe-bin (sh/path-join tmp "ml_tier_probe"))
+         (m14-bin (sh/path-join tmp "m14_qdecode"))
+         (_ (write-file probe-src (ml-tier-probe-src))))
+    (if (not (and (compile-test-bin root alien-bin nil probe-src probe-bin)
+                  (compile-test-bin root alien-bin nil (sh/path-join root "tests/ml/m14_qdecode_ggml_test.aln") m14-bin)))
+      "fail"
+      (let* ((br (exec-clean-env root nil (list probe-bin "--build" root)))
+             (bout (s/trim (at br 1))))
+        (cond
+          ((and (fx= (at br 0) 0) (s/starts-with bout "NO_CC "))
+           (progn (print (cat "[SKIP] A/B parity ml-cpu-fused-quant: C11 compiler unavailable (" (sub bout 6 (len bout)) ")")) "skip"))
+          ((or (not (fx= (at br 0) 0)) (not (s/starts-with bout "OK ")))
+           (progn (print (cat "[FAIL] A/B parity ml-cpu-fused-quant: daemon build failed: " bout " " (s/trim (at br 2)))) "fail"))
+          (t
+           (let* ((rt-bin (s/trim (sub bout 3 (len bout))))
+                  (r (exec-clean-env root nil (list m14-bin "--call" "main" "--" "--rt-bin" rt-bin)))
+                  (rc (at r 0)) (out (at r 1)) (err (at r 2))
+                  (tail (last-nonempty-line out))
+                  (ok (and (fx= rc 0) (equal tail "0")
+                           (not (has-fail-marker-p out err))
+                           (not (s/contains out "[SKIP]")) (not (s/contains err "[SKIP]"))
+                           (s/contains out "M14_QDECODE_GGML_PASSED")
+                           (s/contains out "[PASS] QGEMM and decode PAGED_ATTN outputs bit-identical across tiers")
+                           (s/contains out "[PASS] malformed QD_QUANTIZE"))))
+             (if (not ok)
+               (progn (print (cat "[FAIL] A/B parity ml-cpu-fused-quant: rc=" (str rc) " tail=" tail " err=" (s/trim err))) "fail")
+               (match (verify-ml-rt-compiled-tiers root rt-bin cpu-flags)
+                 ((res/Err msg) (progn (print (cat "[FAIL] A/B parity ml-cpu-fused-quant: " msg)) "fail"))
+                 ((res/Ok tiers)
+                  (match (verify-ml-rt-live-tiers root probe-bin rt-bin cpu-flags)
+                    ((res/Err msg) (progn (print (cat "[FAIL] A/B parity ml-cpu-fused-quant: " msg)) "fail"))
+                    ((res/Ok live-info)
+                     (cond
+                       ((s/starts-with live-info "skip:")
+                        (progn (print (cat "[SKIP] A/B parity ml-cpu-fused-quant: host CPU lacks AVX2 (" live-info "; scalar verified)")) "skip"))
+                       ((equal tiers "skip-nm")
+                        (progn (print (cat "[SKIP] A/B parity ml-cpu-fused-quant: m14 + live tiers passed (" live-info "), skipped compiled-symbol audit (nm missing)")) "skip"))
+                       (t
+                        (progn
+                          (print (cat "[PASS] A/B parity ml-cpu-fused-quant: fresh --rt-bin bit-identical across "
+                                      tiers " (" live-info ") + bounded Q8/Q4 logits + malformed rejection"))
+                          "pass")))))))))))))))
+
+;; Run a compiled Wasm32 WASI module via `node` from `root` and return `(vec rc stdout stderr)`.
+(def- exec-wasi-node ((root str) (node-bin str) (wasm-path str)) -> (vec any) !exec
+  (let ((js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                 "const w=new WASI({version:'preview1'});"
+                 "(async()=>{const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                 "w.start(await WebAssembly.instantiate(m,w.getImportObject()));})();")))
+    (exec-clean-env root nil (list node-bin "--no-warnings" "-e" js wasm-path))))
+
+;; Run the AArch64 cross-target leg of `alien-s-rt-bytes`; returns `"pass" | "skip" | "fail"`.
+(def- run-alien-s-a64-leg ((root str) (alien-bin str) (tmp str) (diff-src str) (probe-src str)
+                           (dx-hw (vec any)) (px-hw (vec any))) -> str (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      "skip"
+      (let ((diff-a64 (sh/path-join tmp "as_diff_a64"))
+            (probe-a64 (sh/path-join tmp "as_probe_a64")))
+        (if (not (and (compile-test-bin root alien-bin (list "--target" "aarch64-linux") diff-src diff-a64)
+                      (compile-test-bin root alien-bin (list "--target" "aarch64-linux" "--strict-types" "--caps" "io") probe-src probe-a64)))
+          "fail"
+          (let ((da (exec-clean-env root nil (list qemu diff-a64 "--call" "main")))
+                (pa (exec-clean-env root nil (list qemu probe-a64))))
+            (if (and (compare-ab-outputs "alien-s-data-diff-a64" "native" dx-hw "aarch64" da "")
+                     (compare-ab-outputs "alien-s-probe-a64" "native" px-hw "aarch64" pa "ALIEN_S_AB_OK "))
+              "pass"
+              "fail")))))))
+
+;; Run the Wasm32 `--wasm-no-simd` all-portable leg of `alien-s-rt-bytes`; returns `"pass" | "skip" | "fail"`.
+(def- run-alien-s-wasm-leg ((root str) (alien-bin str) (tmp str) (probe-src str) (px-hw (vec any))) -> str (!io !fs-ro !exec)
+  (let ((node-bin (sh/which "node")))
+    (if (null node-bin)
+      "skip"
+      (let ((probe-wasm (sh/path-join tmp "as_probe.wasm")))
+        (if (not (compile-test-obj root alien-bin (list "--target" "wasm32-wasi" "--wasm-no-simd" "--strict-types" "--caps" "io") probe-src probe-wasm))
+          "fail"
+          (let ((pw (exec-wasi-node root node-bin probe-wasm)))
+            (if (compare-ab-outputs "alien-s-probe-wasm-nosimd" "native" px-hw "wasm32-no-simd-portable" pw "ALIEN_S_AB_OK ")
+              "pass"
+              "fail")))))))
+
+;; Parse non-negative integer immediately following `key` in `s`, terminated by space/newline/end; `-1` if invalid.
+(def- parse-nonneg-key-int ((s str) (key str)) -> i64
+  (let ((idx (string-find s key 0)))
+    (if (fx< idx 0)
+      -1
+      (parse-nonneg-digits s (fx+ idx (len key)) (len s) 0 nil))))
+
+;; Scan decimal digits starting at `i` until space/newline/end; return accumulated value or `-1` on non-digit/empty.
+(def- parse-nonneg-digits ((s str) (i i64) (n i64) (acc i64) (saw bool)) -> i64
+  (if (fx>= i n)
+    (if saw acc -1)
+    (let ((b (char-code-at s i)))
+      (cond
+        ((or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) (if saw acc -1))
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-nonneg-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (t -1)))))
+
+;; Return the batch GDB script counting live entries into `rt_w1x_cmp_bytes_avx` and `rt_w1x_eq_bytes_avx_val`.
+(def- alien-s-avx2-gdb-script () -> str
+  (cat
+    "set pagination off\n"
+    "set $cmp_avx = 0\n"
+    "set $eq_avx = 0\n"
+    "break rt_w1x_cmp_bytes_avx\n"
+    "commands\n"
+    "silent\n"
+    "set $cmp_avx = $cmp_avx + 1\n"
+    "continue\n"
+    "end\n"
+    "break rt_w1x_eq_bytes_avx_val\n"
+    "commands\n"
+    "silent\n"
+    "set $eq_avx = $eq_avx + 1\n"
+    "continue\n"
+    "end\n"
+    "run\n"
+    "printf \"GDB_AVX2 cmp=%d eq=%d\\n\", $cmp_avx, $eq_avx\n"
+    "quit\n"))
+
+;; Run `probe-bin` under `gdb -nx -q -batch` with `overrides` and return `(vec cmp-hits eq-hits)` or `(vec -1 -1)`.
+(def- measure-alien-s-avx2-leg ((root str) (gdb-bin str) (gdb-script str) (probe-bin str)
+                                (overrides (list str))) -> (vec i64) !exec
+  (let* ((r (exec-clean-env root overrides (list gdb-bin "-nx" "-q" "-batch" "-x" gdb-script probe-bin)))
+         (out (at r 1)))
+    (if (and (fx= (at r 0) 0) (s/contains out "ALIEN_S_AB_OK "))
+      (let* ((marker (string-find out "GDB_AVX2 cmp=" 0)))
+        (if (fx< marker 0)
+          (vec -1 -1)
+          (let ((tail (sub out marker (len out))))
+            (vec (parse-nonneg-key-int tail "GDB_AVX2 cmp=")
+                 (parse-nonneg-key-int tail " eq=")))))
+      (vec -1 -1))))
+
+;; Verify live x86-64 AVX2 dispatch divergence on `probe-x64` across auto, `ALIEN_NO_AVX2=1`, and
+;; `ALIEN_FORCE_NO_FMA3=1` legs; returns `(vec status detail)` with status `"pass"|"skip-cap"|"skip-gdb"|"fail:<msg>"`.
+(def- verify-alien-s-avx2-dispatch ((root str) (tmp str) (probe-x64 str) (cpu-flags str)) -> (vec str) (!fs !fs-ro !exec)
+  (if (not (or (cpu-has-flag-p cpu-flags "sse2") (cpu-has-flag-p cpu-flags "avx2")))
+    (vec "skip-cap" "")
+    (let ((gdb-bin (sh/which "gdb")))
+      (if (null gdb-bin)
+        (vec "skip-gdb" "")
+        (let* ((gdb-script (sh/path-join tmp "as_avx2.gdb"))
+               (_ (write-file gdb-script (alien-s-avx2-gdb-script)))
+               (c-auto (measure-alien-s-avx2-leg root gdb-bin gdb-script probe-x64 nil))
+               (c-off (measure-alien-s-avx2-leg root gdb-bin gdb-script probe-x64 (alien-s-no-avx2-overrides)))
+               (c-nofma (measure-alien-s-avx2-leg root gdb-bin gdb-script probe-x64 (list "ALIEN_FORCE_NO_FMA3=1")))
+               (verdict (classify-alien-s-avx2-dispatch cpu-flags
+                          (at c-auto 0) (at c-auto 1) (at c-off 0) (at c-off 1) (at c-nofma 0) (at c-nofma 1)))
+               (detail (cat "cmp=" (str (at c-auto 0)) " eq=" (str (at c-auto 1))
+                            ", no-avx2 cmp=" (str (at c-off 0)) " eq=" (str (at c-off 1))
+                            ", no-fma3 cmp=" (str (at c-nofma 0)) " eq=" (str (at c-nofma 1)))))
+          (vec (if (equal verdict "skip") "skip-cap" verdict) detail))))))
+
+;; Runner 12: `alien-s-rt-bytes`:
+;; - Cross-target probe enters `rt_w1d_eq_bytes_raw` (distinct-backing 0..130),
+;;   `rt_w1d_cmp_bytes` (`map-keys`), `rt_w1n_scan_dec_exp` (7 floats: 4 exact IEEE-754 ties + 3 near-midpoints),
+;;   plus `rt_w1d_find_byte_words` and `string-find` across x86-64 AVX2, x86-64 SSE2 (`ALIEN_NO_AVX2=1` &
+;;   `ALIEN_FORCE_NO_FMA3=1`), AArch64 QEMU, and Wasm32 `--wasm-no-simd` (independent legs), with live GDB
+;;   verification that `auto` enters `rt_w1x_cmp_bytes_avx` + `rt_w1x_eq_bytes_avx_val` while forced-off legs do not.
+;; - Native sandboxed JIT (`test-u8-vec-find-sandbox-fuel`) directly exercises `rt_w1d_find_byte_raw`.
+(def- run-family-alien-s ((root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((diff-src (sh/path-join root "tests/alien_s_data_diff.aln"))
+         (diff-x64 (sh/path-join tmp "as_diff_x64"))
+         (probe-src (sh/path-join tmp "alien_s_probe.aln"))
+         (probe-x64 (sh/path-join tmp "as_probe_x64"))
+         (_ (write-file probe-src (alien-s-probe-src))))
+    (if (not (and (compile-test-bin root alien-bin nil diff-src diff-x64)
+                  (compile-test-bin root alien-bin (list "-g" "--strict-types" "--caps" "io") probe-src probe-x64)))
+      "fail"
+      (let* ((dx-hw (exec-clean-env root nil (list diff-x64 "--call" "main")))
+             (dx-sw (exec-clean-env root (list "ALIEN_NO_AVX2=1" "ALIEN_NO_SSE42=1" "ALIEN_NO_AVX512=1") (list diff-x64 "--call" "main")))
+             (px-hw (exec-clean-env root nil (list probe-x64)))
+             (px-noa2 (exec-clean-env root (alien-s-no-avx2-overrides) (list probe-x64)))
+             (px-sw (exec-clean-env root (list "ALIEN_NO_AVX2=1" "ALIEN_NO_SSE42=1" "ALIEN_NO_AVX512=1") (list probe-x64)))
+             (px-nf (exec-clean-env root (list "ALIEN_FORCE_NO_FMA3=1") (list probe-x64)))
+             (sb-r (exec-clean-env root nil (list alien-bin "--jit-aln" diff-src "--run" "test-u8-vec-find-sandbox-fuel")))
+             (x64-ok (and (compare-ab-outputs "alien-s-data-diff" "native-auto" dx-hw "no-avx2" dx-sw "")
+                          (fx> (len (at dx-hw 1)) 100)
+                          (compare-ab-outputs "alien-s-leaf-probe-no-avx2" "native-auto" px-hw "no-avx2-only" px-noa2 "ALIEN_S_AB_OK ")
+                          (compare-ab-outputs "alien-s-leaf-probe" "native-auto" px-hw "no-avx2-sse42-avx512" px-sw "ALIEN_S_AB_OK ")
+                          (compare-ab-outputs "alien-s-leaf-probe-no-fma3" "native-auto" px-hw "no-fma3" px-nf "ALIEN_S_AB_OK ")
+                          (s/contains (at px-hw 1) "u=1 f=1 v=1 s=1")
+                          (tier-ok-p "alien-s-find-byte-raw-sandbox" "jit-sandbox" sb-r "(ok -1 err \"Sandbox fuel limit exceeded\")"))))
+        (if (not x64-ok)
+          "fail"
+          (let* ((disp (verify-alien-s-avx2-dispatch root tmp probe-x64 cpu-flags))
+                 (disp-v (at disp 0))
+                 (disp-d (at disp 1))
+                 (a64-v (run-alien-s-a64-leg root alien-bin tmp diff-src probe-src dx-hw px-hw))
+                 (wasm-v (run-alien-s-wasm-leg root alien-bin tmp probe-src px-hw)))
+            (cond
+              ((s/starts-with disp-v "fail:")
+               (progn (print (cat "[FAIL] A/B parity alien-s-rt-bytes: " disp-v " (" disp-d ")")) "fail"))
+              ((or (equal a64-v "fail") (equal wasm-v "fail")) "fail")
+              ((or (equal disp-v "skip-cap") (equal disp-v "skip-gdb") (equal a64-v "skip") (equal wasm-v "skip"))
+               (progn
+                 (print (cat "[SKIP] A/B parity alien-s-rt-bytes: available targets matched + sandboxed rt_w1d_find_byte_raw passed, skipped:"
+                             (if (equal disp-v "skip-cap") " host-avx2-fma" "")
+                             (if (equal disp-v "skip-gdb") " gdb-avx2-dispatch" "")
+                             (if (equal a64-v "skip") " qemu-aarch64" "")
+                             (if (equal wasm-v "skip") " wasm32-node" "")))
+                 "skip"))
+              (t
+               (progn
+                 (print (cat "[PASS] A/B parity alien-s-rt-bytes: x86-64 AVX2 (" disp-d ") == x86-64 SSE2 == AArch64 (NEON cmp + portable eq/exp) == Wasm32 --wasm-no-simd (portable eq/cmp/exp + words) + native sandboxed rt_w1d_find_byte_raw"))
+                 "pass")))))))))
+
+;; Single source of truth binding every registered `LeafFamily` ID to its live runner.
+;; When `dry-run` is `t`, returns `"wired"` for every bound ID and `"unwired"` otherwise.
+(def- dispatch-family-core ((id str) (dry-run bool) (root str) (alien-bin str) (tmp str) (cpu-flags str)) -> str (!io !fs !fs-ro !exec)
+  (cond
+    ((equal id "crypto-aead-gcm-siv") (if dry-run "wired" (run-family-crypto-aead root alien-bin tmp cpu-flags)))
+    ((equal id "crypto-cbc-stream") (if dry-run "wired" (run-family-crypto-cbc-stream root alien-bin tmp cpu-flags)))
+    ((equal id "crypto-sha256") (if dry-run "wired" (run-family-crypto-sha256 root alien-bin tmp cpu-flags)))
+    ((equal id "crypto-sha512") (if dry-run "wired" (run-family-crypto-sha512 root alien-bin tmp cpu-flags)))
+    ((equal id "crypto-ecc-25519-p256") (if dry-run "wired" (run-family-crypto-ecc root alien-bin tmp cpu-flags)))
+    ((equal id "crypto-pqc-ntt-keccak") (if dry-run "wired" (run-family-crypto-pqc root alien-bin tmp cpu-flags)))
+    ((equal id "audio-rt-dsp") (if dry-run "wired" (run-family-audio-rt root alien-bin cpu-flags)))
+    ((equal id "media-simd-r4") (if dry-run "wired" (run-family-media-r4 root alien-bin tmp cpu-flags)))
+    ((equal id "media-simd-r5") (if dry-run "wired" (run-family-media-r5 root alien-bin tmp cpu-flags)))
+    ((equal id "ml-mobile-cpu-tiers") (if dry-run "wired" (run-family-ml-mobile root tmp cpu-flags)))
+    ((equal id "ml-cpu-fused-quant") (if dry-run "wired" (run-family-ml-cpu root alien-bin tmp cpu-flags)))
+    ((equal id "alien-s-rt-bytes") (if dry-run "wired" (run-family-alien-s root alien-bin tmp cpu-flags)))
+    (t (if dry-run "unwired" (progn (print (cat "[FAIL] unwired family id: " id)) "fail")))))
+
+;; Return t if `fam` should run under `(pillar, quick)`.
+(def- family-selected-p ((fam LeafFamily) (pillar str) (quick bool)) -> bool
+  (let ((p (LeafFamily-pillar fam)))
+    (and (or (equal pillar "") (equal pillar p))
+         (or (not quick) (str-member-p p (quick-pillars))))))
+
+;; Execute live A/B parity runners driven directly by `leaf-registry`.
+(def- run-registry-loop ((root str) (alien-bin str) (tmp str) (cpu-flags str)
+                         (fams (list LeafFamily)) (pillar str) (quick bool) (tl Tally)) -> Tally (!io !fs !fs-ro !exec)
+  (if (null fams)
+    tl
+    (let ((fam (car fams)))
+      (if (family-selected-p fam pillar quick)
+        (run-registry-loop root alien-bin tmp cpu-flags (cdr fams) pillar quick
+          (tally-tri tl (dispatch-family-core (LeafFamily-id fam) nil root alien-bin tmp cpu-flags)))
+        (run-registry-loop root alien-bin tmp cpu-flags (cdr fams) pillar quick tl)))))
+
+;; Query the live `--version` headline of the resolved Lean 4 binary `lean-bin`.
+(def- detect-lean-version ((lean-bin (? str))) -> str (!fs-ro !exec)
+  (if (null lean-bin)
+    "Lean (not found)"
+    (let ((r (sh/exec-cmd (list lean-bin "--version") "")))
+      (if (not (fx= (at r 0) 0))
+        "Lean (unknown)"
+        (let* ((line (s/trim (at r 1)))
+               (vidx (string-find line "version " 0)))
+          (if (fx< vidx 0)
+            "Lean"
+            (let* ((after (sub line (fx+ vidx 8) (len line)))
+                   (comma (string-find after "," 0)))
+              (cat "Lean " (if (fx>= comma 0) (sub after 0 comma) after)))))))))
+
+;; Run Lean 4 kernel verification of `DualBodyLeafContract.lean` via the single compiled `rv-bin`,
+;; resolving the Lean 4 binary ONCE via `sh/find-lean` and passing it explicitly via `--lean`.
+(def- run-lean-contract-gate ((root str) (rv-bin str)) -> bool (!io !fs-ro !exec)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+      (progn (print "[FAIL] Lean (not found via sh/find-lean) DualBodyLeafContract.lean") nil)
+      (let* ((ver (detect-lean-version lean-bin))
+             (r (sh/exec-in-dir root nil
+                  (list rv-bin "--verify-acr-file"
+                        (sh/path-join root "bench/verify/alien_s/DualBodyLeafContract.lean")
+                        "--lean" lean-bin) ""))
+             (rc (at r 0)))
+        (if (and (fx= rc 0) (s/contains (at r 1) "20 public theorem(s)"))
+          (progn (print (cat "[PASS] " ver " DualBodyLeafContract.lean: 20/20 public theorems + 9/9 def pins, 0 sorry, Init-only, standard axioms only")) t)
+          (progn (print (cat "[FAIL] " ver " DualBodyLeafContract.lean (rc=" (str rc) "): " (s/trim (at r 1)) " " (s/trim (at r 2)))) nil))))))
+
+;; Print registered dual-body hardware-leaf families (optionally filtered by `--pillar`).
+(def- print-registry-loop ((fams (list LeafFamily)) (pillar str) (idx i64)) -> i64 !io
+  (if (null fams)
+    idx
+    (let ((f (car fams)))
+      (if (or (equal pillar "") (equal pillar (LeafFamily-pillar f)))
+        (progn
+          (print (cat "  " (str (fx+ idx 1)) ". " (LeafFamily-id f)
+                      " [pillar=" (LeafFamily-pillar f)
+                      ", mode=" (LeafFamily-parity-mode f)
+                      ", probe=" (LeafFamily-switch-token f)
+                      ", gate=" (LeafFamily-audit-gate f) "]"))
+          (print-registry-loop (cdr fams) pillar (fx+ idx 1)))
+        (print-registry-loop (cdr fams) pillar idx)))))
+
+;; Print manifest audit errors one per line.
+(def- print-errors-loop ((errs (list str))) -> bool !io
+  (if (null errs)
+    t
+    (progn (print (cat "  [ERR] " (car errs))) (print-errors-loop (cdr errs)))))
+
+;; Run standalone `--check-manifest` by compiling `run_verify.aln` once inside a temp dir.
+(def- run-check-manifest-cli ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "hw_leaves_mf_"
+    (lambda ((tmp str)) -> i64
+      (match (compile-run-verify-bin root tmp)
+        ((res/Err msg) (progn (print (cat "[FAIL] manifest audit: " msg)) 1))
+        ((res/Ok rv-bin)
+         (let* ((fams (leaf-registry))
+                (errs (audit-manifest root rv-bin fams)))
+           (if (null errs)
+             (let ((nw (count-wired-loop fams 0))
+                   (nf (len fams)))
+               (print (cat "[PASS] manifest audit: " (str nf) " families, " (str nw) "/" (str nf)
+                           " wired runners, live non-comment probes, 0 forbidden Lean admissions"))
+               0)
+             (progn
+               (print (cat "[FAIL] manifest audit found " (str (len errs)) " error(s):"))
+               (print-errors-loop errs)
+               1))))))))
+
+;; Run manifest audit, self-tests, registry-driven live A/B parity suites, and optional Lean gate inside one `sh/with-temp-dir`
+;; so `bench/verify/run_verify.aln` is compiled once and reused across every scan and contract verification.
+(def- run-parity-suites ((root str) (pillar str) (quick bool) (with-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien-bin (sh/path-join root "build/alien")))
+    (if (not (sh/file-p alien-bin))
+      (progn (print (cat "[FAIL] compiler binary not found: " alien-bin " (run `make` first)")) 1)
+      (sh/with-temp-dir "alien_hw_leaves_"
+        (lambda ((tmp str)) -> i64
+          (match (compile-run-verify-bin root tmp)
+            ((res/Err msg) (progn (print (cat "[FAIL] " msg)) 1))
+            ((res/Ok rv-bin)
+             (let* ((fams (leaf-registry))
+                    (errs (audit-manifest root rv-bin fams))
+                    (cpu-flags (read-host-cpu-flags)))
+               (if (not (null errs))
+                 (progn (print (cat "[FAIL] manifest audit found " (str (len errs)) " error(s):")) (print-errors-loop errs) 1)
+                 (let ((nw (count-wired-loop fams 0))
+                       (nf (len fams)))
+                   (print (cat "[PASS] manifest audit: " (str nf) " families, " (str nw) "/" (str nf)
+                               " wired runners, live non-comment probes, 0 forbidden Lean admissions"))
+                   (if (not (run-self-test-in-tmp root rv-bin tmp))
+                     1
+                     (let* ((t0 (make-Tally 2 0 0))
+                            (t1 (run-registry-loop root alien-bin tmp cpu-flags fams pillar quick t0))
+                            (t2 (if with-lean (tally-bool t1 (run-lean-contract-gate root rv-bin)) t1)))
+                       (print (cat "SUMMARY: passed=" (str (Tally-passed t2))
+                                   " failed=" (str (Tally-failed t2))
+                                   " skipped=" (str (Tally-skipped t2))))
+                       (if (fx= (Tally-failed t2) 0)
+                         (progn (print "VERIFY_HW_LEAVES_PASSED") 0)
+                         1)))))))))))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (match (parse-args args (make-CliOpts "full" nil "" nil))
+      ((res/Err msg) (progn (print (cat "error: " msg)) (print-usage) 2))
+      ((res/Ok opts)
+       (let ((m (CliOpts-mode opts)))
+         (if (equal m "help")
+           (progn (print-usage) 0)
+           (match (find-repo-root)
+             ((res/Err rerr) (progn (print (cat "error: " rerr)) 2))
+             ((res/Ok root)
+              (cond
+                ((equal m "list")
+                 (let ((n (print-registry-loop (leaf-registry) (CliOpts-pillar opts) 0)))
+                   (print (cat "Total registered dual-body hardware-leaf families: " (str n)))
+                   0))
+                ((equal m "check-manifest") (run-check-manifest-cli root))
+                ((equal m "self-test") (if (run-self-test root) 0 1))
+                ((equal m "quick") (run-parity-suites root (CliOpts-pillar opts) t (CliOpts-with-lean opts)))
+                (t (run-parity-suites root (CliOpts-pillar opts) nil (CliOpts-with-lean opts))))))))))))
