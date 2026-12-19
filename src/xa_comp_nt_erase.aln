@@ -2474,7 +2474,7 @@
                  (rpo1 (if (fx< (cdr hi) 0) nil (xa-air-r18rf-bp-take-rpo rpo (cdr hi) nil))))
             (if (null rpo1)
               (map)
-              (xa-air-r18rf-bp-iter 1 rpo1 (car hi) blks bi preds-m eidx idom vt def-m iref-m rm-entry bp1))))))))
+              (xa-air-r18rf-bp-iter 4 rpo1 (car hi) blks bi preds-m eidx idom vt def-m iref-m rm-entry bp1))))))))
 ;; Public entry R1-H: Speculative 2-load window fusion (up to 3 rounds).
 (def- xa-air-r1-l2-loop (fn (rounds i64))
   (if (fx<= rounds 0)
