@@ -45,6 +45,10 @@
     MH_P_TUND MH_P_TFRM MH_P_TSCR MH_P_ROW MH_GRAM_CAP
     MH_O_EOFOK MH_O_STG MH_O_TUND MH_O_TFRM MH_O_TSCR
     MH_ENV_LO MH_ENV_HI MH_O_ULOG
+    MH_O_CSLOTS MH_O_CPOOL MH_O_RING
+    MH_O_SDESC MH_O_SPPOOL MH_O_DNPOOL MH_O_B2C MH_O_CTRANS
+    MH_O_RBASE MH_O_RSTART MH_O_ISACC MH_O_UNPOOL
+    MH_O_ISEOS MH_O_SPEC MH_O_TOFF MH_O_TBYTES MH_O_EOSIDS
     MH_HDR_SIZE UNDO_ENTRY_SIZE CACHE_SLOT_SIZE
     ;; Helpers
     align8 align64 mask-words-u64 mask-words-u32
@@ -253,7 +257,24 @@
   (def MH_ENV_LO () -> i64 384)
   (def MH_ENV_HI () -> i64 392)
   (def MH_O_ULOG () -> i64 400)
-  (def MH_HDR_SIZE () -> i64 448)
+  (def MH_O_CSLOTS () -> i64 404)
+  (def MH_O_CPOOL () -> i64 408)
+  (def MH_O_RING () -> i64 412)
+  (def MH_O_SDESC () -> i64 416)
+  (def MH_O_SPPOOL () -> i64 420)
+  (def MH_O_DNPOOL () -> i64 424)
+  (def MH_O_B2C () -> i64 428)
+  (def MH_O_CTRANS () -> i64 432)
+  (def MH_O_RBASE () -> i64 436)
+  (def MH_O_RSTART () -> i64 440)
+  (def MH_O_ISACC () -> i64 444)
+  (def MH_O_UNPOOL () -> i64 448)
+  (def MH_O_ISEOS () -> i64 452)
+  (def MH_O_SPEC () -> i64 456)
+  (def MH_O_TOFF () -> i64 460)
+  (def MH_O_TBYTES () -> i64 464)
+  (def MH_O_EOSIDS () -> i64 468)
+  (def MH_HDR_SIZE () -> i64 512)
 
   ;; UndoEntry: 16 bytes:
   ;; +0: i32 prev_rule_state ((prev_rule << 16) | prev_state)
