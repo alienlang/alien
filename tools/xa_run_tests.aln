@@ -1824,6 +1824,7 @@
       (xrt-cmd-job "p5-a64-leaf-export" "" (xrt-aln-script repo "tests/multi_target/p5_a64_leaf_export_test.aln" nil) env wd 180)
       (xrt-cmd-job "p7-leaf-export-parity" "" (xrt-aln-script repo "tests/multi_target/p7_leaf_export_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "leaf-cabi" "" (xrt-aln-script repo "tests/multi_target/leaf_cabi_test.aln" nil) env wd 180)
+      (xrt-cmd-job "leaf-t2-crc32-user-fuse" "" (xrt-aln-script repo "tests/multi_target/leaf_t2_crc32_user_fuse_test.aln" nil) env wd 180)
       (xrt-cmd-job "leaf-cabi-r3w-shared-join" "" (xrt-aln-script repo "tests/multi_target/leaf_cabi_r3w_shared_join_test.aln" nil) env wd 180)
       (xrt-cmd-job "export-c-zerocopy-cstr" "" (xrt-aln-script repo "tests/multi_target/export_c_zerocopy_cstr_test.aln" nil) env wd 180)
       (xrt-cmd-job "export-c-mut-bytes" "" (xrt-aln-script repo "tests/multi_target/export_c_mut_bytes_test.aln" nil) env wd 180)
