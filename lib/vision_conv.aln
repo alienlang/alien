@@ -21,6 +21,7 @@
           sobelresult-w sobelresult-h sobelresult-gx sobelresult-gy sobelresult-mag sobelresult-angle
           vision-gaussian-kernel vision-gaussian-kernel-opts
           vision-gauss-half-opts vision-gauss-cols-to-rows-f64 vision-hpass-cols-f64
+          ring-row-off hconv-sym-row vconv-sym-row
           vision-convolve-sep vision-convolve-sep-opts
           vision-gaussian-blur vision-gaussian-blur-opts
           vision-gaussian-blur-par vision-gaussian-blur-par-opts
@@ -206,109 +207,7 @@
   (def vision-gaussian-kernel ((sigma f64)) -> (res/Result f64-vec str)
     (vision-gaussian-kernel-opts sigma 0 (c/vision-default-limits)))
 
-  ;; Copies one in-bounds column span with a rolling source offset and no border checks.
-  (defmacro pack-col-span-body (self read-lane)
-    `(if (fx>= i end) col
-       (,self src w (fx+ src-i w) (fx+ i 1) end (f64-vec-set col i ,read-lane))))
-
-  ;; Converts the in-bounds part of a byte image column to f64.
-  (def- pack-u8-col-span ((src u8-vec) (w i64) (src-i i64) (i i64) (end i64) (col !f64-vec)) -> !f64-vec
-    (pack-col-span-body pack-u8-col-span (f64 (u8-vec-ref src src-i))))
-
-  ;; Copies the in-bounds part of an f64 image column.
-  (def- pack-f64-col-span ((src f64-vec) (w i64) (src-i i64) (i i64) (end i64) (col !f64-vec)) -> !f64-vec
-    (pack-col-span-body pack-f64-col-span (f64-vec-ref src src-i)))
-
-  ;; Packs a column in up to three spans: top border, in-bounds rows, then bottom border.
-  (defmacro pack-col-body (self span read-lane)
-    `(cond
-       ((fx>= y hy1) col)
-       ((and (fx>= y 0) (fx< y h))
-        (let* ((end (if (fx< h hy1) h hy1))
-               ((next-col !f64-vec) (,span src w (fx+ (fx* y w) sx) (fx- y hy0) (fx- end hy0) col)))
-          (,self src w h sx end hy0 hy1 border next-col)))
-       (t
-        (let* ((sy (c/border-idx y h border))
-               (src-i (fx+ (fx* sy w) sx))
-               (v (if (fx< sy 0) 0.0 ,read-lane)))
-          (,self src w h sx (fx+ y 1) hy0 hy1 border (f64-vec-set col (fx- y hy0) v))))))
-
-  ;; Pads and converts a byte column into the convolution tile's f64 layout.
-  (def- pack-u8-col ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (hy0 i64) (hy1 i64)
-                     (border BorderMode) (col !f64-vec)) -> f64-vec
-    (pack-col-body pack-u8-col pack-u8-col-span (f64 (u8-vec-ref src src-i))))
-
-  ;; Packs four adjacent in-bounds u8 columns including top and bottom vertical border rows (shares c/pack-u8-4cols-span).
-  (def- pack-u8-4cols ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (hy0 i64) (hy1 i64)
-                       (border BorderMode) (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec))
-    -> (tuple f64-vec f64-vec f64-vec f64-vec)
-    (cond
-      ((fx>= y hy1) (vec c0 c1 c2 c3))
-      ((and (fx>= y 0) (fx< y h))
-       (let ((end (if (fx< h hy1) h hy1)))
-         (if (fx>= end hy1)
-           (c/pack-u8-4cols-span src w (fx+ (fx* y w) sx) (fx- y hy0) (fx- end hy0) c0 c1 c2 c3)
-           (let ((o (fx+ (fx* y w) sx)) (ly (fx- y hy0)))
-             (pack-u8-4cols src w h sx (fx+ y 1) hy0 hy1 border
-                            (f64-vec-set c0 ly (f64 (u8-vec-ref src o)))
-                            (f64-vec-set c1 ly (f64 (u8-vec-ref src (fx+ o 1))))
-                            (f64-vec-set c2 ly (f64 (u8-vec-ref src (fx+ o 2))))
-                            (f64-vec-set c3 ly (f64 (u8-vec-ref src (fx+ o 3)))))))))
-      (t
-       (let* ((sy (c/border-idx y h border)) (ly (fx- y hy0)))
-         (if (fx< sy 0)
-           (pack-u8-4cols src w h sx (fx+ y 1) hy0 hy1 border
-                          (f64-vec-set c0 ly 0.0) (f64-vec-set c1 ly 0.0)
-                          (f64-vec-set c2 ly 0.0) (f64-vec-set c3 ly 0.0))
-           (let ((o (fx+ (fx* sy w) sx)))
-             (pack-u8-4cols src w h sx (fx+ y 1) hy0 hy1 border
-                            (f64-vec-set c0 ly (f64 (u8-vec-ref src o)))
-                            (f64-vec-set c1 ly (f64 (u8-vec-ref src (fx+ o 1))))
-                            (f64-vec-set c2 ly (f64 (u8-vec-ref src (fx+ o 2))))
-                            (f64-vec-set c3 ly (f64 (u8-vec-ref src (fx+ o 3)))))))))))
-
-  ;; Packs mw = (cw + 2*r) pre-padded halo columns for output columns [x0, x0 + cw) over rows [hy0, hy1), 4 at a time inside [0, w).
-  (def- pack-u8-halo-cols ((src u8-vec) (w i64) (h i64) (hx0 i64) (mw i64) (hy0 i64) (hy1 i64) (mh4 i64)
-                           (border BorderMode) (zcol f64-vec) (k i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (cond
-      ((fx>= k mw) dst)
-      ((and (fx<= (fx+ k 4) mw) (fx>= (fx+ hx0 k) 0) (fx<= (fx+ (fx+ hx0 k) 4) w))
-       (let* ((sx (fx+ hx0 k))
-              (q (if (and (fx>= hy0 0) (fx<= hy1 h))
-                   (c/pack-u8-4cols-span src w (fx+ (fx* hy0 w) sx) 0 (fx- hy1 hy0)
-                                       (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)
-                                       (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0))
-                   (pack-u8-4cols src w h sx hy0 hy0 hy1 border
-                                  (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)
-                                  (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0))))
-              ((d1 (!vec f64-vec)) (vec-set dst k (at q 0)))
-              ((d2 (!vec f64-vec)) (vec-set d1 (fx+ k 1) (at q 1)))
-              ((d3 (!vec f64-vec)) (vec-set d2 (fx+ k 2) (at q 2))))
-         (pack-u8-halo-cols src w h hx0 mw hy0 hy1 mh4 border zcol (fx+ k 4) (vec-set d3 (fx+ k 3) (at q 3)))))
-      (t
-       (let* ((sx (c/border-idx (fx+ hx0 k) w border))
-              (col (if (fx< sx 0)
-                     zcol
-                     (pack-u8-col src w h sx hy0 hy0 hy1 border (f64-vec-make mh4 0.0)))))
-         (pack-u8-halo-cols src w h hx0 mw hy0 hy1 mh4 border zcol (fx+ k 1) (vec-set dst k col))))))
-
-  ;; Pads an f64 column for convolution without changing its lane values.
-  (def- pack-f64-col ((src f64-vec) (w i64) (h i64) (sx i64) (y i64) (hy0 i64) (hy1 i64)
-                      (border BorderMode) (col !f64-vec)) -> f64-vec
-    (pack-col-body pack-f64-col pack-f64-col-span (f64-vec-ref src src-i)))
-
-  ;; Packs mw = (cw + 2*r) pre-padded halo columns from f64-vec src over rows [hy0, hy1).
-  (def- pack-f64-halo-cols ((src f64-vec) (w i64) (h i64) (hx0 i64) (mw i64) (hy0 i64) (hy1 i64) (mh4 i64)
-                            (border BorderMode) (zcol f64-vec) (k i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= k mw)
-      dst
-      (let* ((sx (c/border-idx (fx+ hx0 k) w border))
-             (col (if (fx< sx 0)
-                    zcol
-                    (pack-f64-col src w h sx hy0 hy0 hy1 border (f64-vec-make mh4 0.0)))))
-        (pack-f64-halo-cols src w h hx0 mw hy0 hy1 mh4 border zcol (fx+ k 1) (vec-set dst k col)))))
-
-  ;; Accumulates symmetric AVX2 f64-vec-axpy horizontal taps around pre-padded center cx (zero border branches).
+  ;; Accumulates symmetric AVX2 f64-vec-axpy horizontal taps around pre-padded center cx (kept for vision-hpass-cols-f64).
   (def- axpy-sym-col-inner ((cols (vec f64-vec)) (cx i64) (kh f64-vec) (j i64) (r i64) (acc !f64-vec)) -> f64-vec
     (if (fx> j r)
       acc
@@ -316,7 +215,7 @@
              ((a1 !f64-vec) (f64-vec-axpy kj (vec-ref cols (fx- cx j)) acc)))
         (axpy-sym-col-inner cols cx kh (fx+ j 1) r (f64-vec-axpy kj (vec-ref cols (fx+ cx j)) a1)))))
 
-  ;; Runs 4-lane-aligned AVX2 horizontal symmetric convolution across cw output columns, preserving +0.0 on -0.0 f64 inputs.
+  ;; Runs 4-lane-aligned horizontal symmetric convolution across cw output columns (kept for vision-hpass-cols-f64).
   (def- hpass-sym-halo-cols ((cols (vec f64-vec)) (cw i64) (mh4 i64) (kh f64-vec) (r i64) (k0 f64)
                              (lx i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (if (fx>= lx cw)
@@ -326,32 +225,7 @@
              (res (axpy-sym-col-inner cols cx kh 1 r a0)))
         (hpass-sym-halo-cols cols cw mh4 kh r k0 (fx+ lx 1) (vec-set dst lx res)))))
 
-  ;; Runs 4-lane-aligned AVX2 horizontal symmetric convolution on u8-sourced non-negative cols, seeding tap 0 via f64-vec-scale.
-  (def- hpass-sym-u8-cols ((cols (vec f64-vec)) (cw i64) (mh4 i64) (kh f64-vec) (r i64) (k0 f64)
-                           (lx i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= lx cw)
-      dst
-      (let* ((cx (fx+ lx r))
-             ((a0 !f64-vec) (f64-vec-scale (vec-ref cols cx) k0))
-             (res (axpy-sym-col-inner cols cx kh 1 r a0)))
-        (hpass-sym-u8-cols cols cw mh4 kh r k0 (fx+ lx 1) (vec-set dst lx res)))))
-
-  ;; Accumulates general (possibly asymmetric) AVX2 horizontal taps around pre-padded center lx + rx.
-  (def- axpy-gen-halo-col ((cols (vec f64-vec)) (lx i64) (kx f64-vec) (i i64) (klen i64) (acc !f64-vec)) -> f64-vec
-    (if (fx>= i klen)
-      acc
-      (axpy-gen-halo-col cols lx kx (fx+ i 1) klen
-        (f64-vec-axpy (f64-vec-ref kx i) (vec-ref cols (fx+ lx i)) acc))))
-
-  ;; Runs general 4-lane-aligned AVX2 horizontal convolution across cw output columns from pre-padded halo cols.
-  (def- hpass-gen-halo-cols ((cols (vec f64-vec)) (cw i64) (mh4 i64) (kx f64-vec) (klen i64)
-                             (lx i64) (dst (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= lx cw)
-      dst
-      (let ((res (axpy-gen-halo-col cols lx kx 0 klen (f64-vec-make mh4 0.0))))
-        (hpass-gen-halo-cols cols cw mh4 kx klen (fx+ lx 1) (vec-set dst lx res)))))
-
-  ;; Accumulates symmetric AVX2 f64-vec-axpy vertical taps for row cy in halo hrows.
+  ;; Accumulates symmetric vertical taps for row cy in halo hrows (kept for vision-gauss-cols-to-rows-f64).
   (def- vpass-sym-taps ((hrows (vec f64-vec)) (cy i64) (kh f64-vec) (j i64) (r i64) (acc !f64-vec)) -> f64-vec
     (if (fx> j r)
       acc
@@ -359,34 +233,7 @@
              ((a1 !f64-vec) (f64-vec-axpy kj (vec-ref hrows (fx- cy j)) acc)))
         (vpass-sym-taps hrows cy kh (fx+ j 1) r (f64-vec-axpy kj (vec-ref hrows (fx+ cy j)) a1)))))
 
-  ;; Accumulates general AVX2 vertical taps for row cy in halo hrows.
-  (def- vpass-gen-taps ((hrows (vec f64-vec)) (cy i64) (ky f64-vec) (i i64) (klen i64) (ry i64) (acc !f64-vec)) -> f64-vec
-    (if (fx>= i klen)
-      acc
-      (vpass-gen-taps hrows cy ky (fx+ i 1) klen ry
-        (f64-vec-axpy (f64-vec-ref ky i) (vec-ref hrows (fx+ cy (fx- i ry))) acc))))
-
-  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff via shared core quant-row-u8-c.
-  (def- quant-row-u8-c ((row f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
-                        (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
-    (c/quant-row-u8-c row dst roff x w c0 c255 c05))
-
-  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff.
-  (def- quant-row-u8 ((row f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)) -> !u8-vec
-    (quant-row-u8-c row dst roff x w 0.0 255.0 0.5))
-
-  ;; Writes symmetric vertical pass for rows [y, yend) of width cw (4-lane padded cw4) into u8-vec tile dst.
-  (def- vpass-sym-u8-loop ((hrows (vec f64-vec)) (dst !u8-vec) (y i64) (yend i64) (hy0 i64) (ybase i64)
-                           (cw i64) (cw4 i64) (kh f64-vec) (r i64) (k0 f64)) -> u8-vec
-    (if (fx>= y yend)
-      dst
-      (let* ((cy (fx- y hy0))
-             ((a0 !f64-vec) (f64-vec-scale (vec-ref hrows cy) k0))
-             (res (vpass-sym-taps hrows cy kh 1 r a0))
-             ((d1 !u8-vec) (quant-row-u8-c res dst (fx* (fx- y ybase) cw) 0 cw 0.0 255.0 0.5)))
-        (vpass-sym-u8-loop hrows d1 (fx+ y 1) yend hy0 ybase cw cw4 kh r k0))))
-
-  ;; Writes symmetric vertical pass for rows [y, yend) of width cw (4-lane padded cw4) into f64-vec tile dst, preserving +0.0 on -0.0.
+  ;; Writes symmetric vertical pass for rows [y, yend) into f64-vec tile dst (kept for vision-gauss-cols-to-rows-f64).
   (def- vpass-sym-f64-loop ((hrows (vec f64-vec)) (dst !f64-vec) (y i64) (yend i64) (hy0 i64) (ybase i64)
                             (cw i64) (cw4 i64) (kh f64-vec) (r i64) (k0 f64)) -> f64-vec
     (if (fx>= y yend)
@@ -397,182 +244,270 @@
              ((d1 !f64-vec) (c/copy-f64-span dst (fx* (fx- y ybase) cw) res 0 cw)))
         (vpass-sym-f64-loop hrows d1 (fx+ y 1) yend hy0 ybase cw cw4 kh r k0))))
 
-  ;; Writes symmetric vertical pass on u8-sourced non-negative rows into f64-vec tile dst, seeding tap 0 via f64-vec-scale.
-  (def- vpass-sym-u8-f64-loop ((hrows (vec f64-vec)) (dst !f64-vec) (y i64) (yend i64) (hy0 i64) (ybase i64)
-                               (cw i64) (cw4 i64) (kh f64-vec) (r i64) (k0 f64)) -> f64-vec
-    (if (fx>= y yend)
-      dst
-      (let* ((cy (fx- y hy0))
-             ((a0 !f64-vec) (f64-vec-scale (vec-ref hrows cy) k0))
-             (res (vpass-sym-taps hrows cy kh 1 r a0))
-             ((d1 !f64-vec) (c/copy-f64-span dst (fx* (fx- y ybase) cw) res 0 cw)))
-        (vpass-sym-u8-f64-loop hrows d1 (fx+ y 1) yend hy0 ybase cw cw4 kh r k0))))
+  ;; ---------------------------------------------------------------------------
+  ;; Row-Major L2-Resident Ring-Buffer 8-Wide AVX-512 Separable Engine (Zero GC)
+  ;; ---------------------------------------------------------------------------
 
-  ;; Writes general vertical pass for rows [y, yend) of width cw (4-lane padded cw4) into u8-vec tile dst.
-  (def- vpass-gen-u8-loop ((hrows (vec f64-vec)) (dst !u8-vec) (y i64) (yend i64) (hy0 i64) (ybase i64)
-                           (cw i64) (cw4 i64) (ky f64-vec) (klen i64) (ry i64)) -> u8-vec
-    (if (fx>= y yend)
-      dst
-      (let* ((cy (fx- y hy0))
-             (res (vpass-gen-taps hrows cy ky 0 klen ry (f64-vec-make cw4 0.0)))
-             ((d1 !u8-vec) (quant-row-u8 res dst (fx* (fx- y ybase) cw) 0 cw)))
-        (vpass-gen-u8-loop hrows d1 (fx+ y 1) yend hy0 ybase cw cw4 ky klen ry))))
+  ;; Maps vertical row coordinate yy into its flat ring-buffer offset (or permanent zero-slot zoff for 'zero OOB).
+  (def ring-row-off ((yy i64) (h i64) (cw i64) (slots i64) (zoff i64) (border BorderMode)) -> i64
+    (let ((sy (c/border-idx yy h border)))
+      (if (fx< sy 0) zoff (fx* (fxmod sy slots) cw))))
 
-  ;; Chooses column-block width keeping per-tile working buffers under ~4 MiB (returns w directly for normal images).
-  (def- choose-col-w ((w i64) (mh4 i64)) -> i64
-    (if (fx<= (fx* w mh4) 262144)
-      w
-      (c/clamp-i64 (fx/ 262144 (c/max-i64 1 mh4)) 64 w)))
+  ;; 8-wide ZMM single-pass 19-tap (r=9, sigma=3.0) symmetric horizontal convolution with 2-accumulator ILP.
+  (def- hconv-sym10 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (r i64)
+                     (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64)
+                     (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((c1 (fx+ x r))
+             (a0 (f64* k0 (f64-vec-ref src c1)))
+             (b0 (f64* k1 (f64+ (f64-vec-ref src (fx- c1 1)) (f64-vec-ref src (fx+ c1 1)))))
+             (a1 (f64+ a0 (f64* k2 (f64+ (f64-vec-ref src (fx- c1 2)) (f64-vec-ref src (fx+ c1 2))))))
+             (b1 (f64+ b0 (f64* k3 (f64+ (f64-vec-ref src (fx- c1 3)) (f64-vec-ref src (fx+ c1 3))))))
+             (a2 (f64+ a1 (f64* k4 (f64+ (f64-vec-ref src (fx- c1 4)) (f64-vec-ref src (fx+ c1 4))))))
+             (b2 (f64+ b1 (f64* k5 (f64+ (f64-vec-ref src (fx- c1 5)) (f64-vec-ref src (fx+ c1 5))))))
+             (a3 (f64+ a2 (f64* k6 (f64+ (f64-vec-ref src (fx- c1 6)) (f64-vec-ref src (fx+ c1 6))))))
+             (b3 (f64+ b2 (f64* k7 (f64+ (f64-vec-ref src (fx- c1 7)) (f64-vec-ref src (fx+ c1 7))))))
+             (a4 (f64+ a3 (f64* k8 (f64+ (f64-vec-ref src (fx- c1 8)) (f64-vec-ref src (fx+ c1 8))))))
+             (b4 (f64+ b3 (f64* k9 (f64+ (f64-vec-ref src (fx- c1 9)) (f64-vec-ref src (fx+ c1 9)))))))
+        (hconv-sym10 src (f64-vec-set dst (fx+ doff x) (f64+ a4 b4)) doff (fx+ x 1) cw r k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
 
-  ;; Copies a 2D u8 tile (sh x cw) into strip buffer (sh x w) starting at column x0.
-  (def- scatter-u8-tile ((tile u8-vec) (sh i64) (cw i64) (w i64) (x0 i64) (ry i64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= ry sh)
-      dst
-      (scatter-u8-tile tile sh cw w x0 (fx+ ry 1)
-        (c/copy-u8-span dst (fx+ (fx* ry w) x0) tile (fx* ry cw) cw))))
+  ;; 8-wide ZMM single-pass 11-tap (r=5, Canny sigma=1.4 & Harris sigma=1.5) symmetric horizontal convolution.
+  (def- hconv-sym6 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (r i64)
+                    (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((c1 (fx+ x r))
+             (a0 (f64* k0 (f64-vec-ref src c1)))
+             (b0 (f64* k1 (f64+ (f64-vec-ref src (fx- c1 1)) (f64-vec-ref src (fx+ c1 1)))))
+             (a1 (f64+ a0 (f64* k2 (f64+ (f64-vec-ref src (fx- c1 2)) (f64-vec-ref src (fx+ c1 2))))))
+             (b1 (f64+ b0 (f64* k3 (f64+ (f64-vec-ref src (fx- c1 3)) (f64-vec-ref src (fx+ c1 3))))))
+             (a2 (f64+ a1 (f64* k4 (f64+ (f64-vec-ref src (fx- c1 4)) (f64-vec-ref src (fx+ c1 4))))))
+             (b2 (f64+ b1 (f64* k5 (f64+ (f64-vec-ref src (fx- c1 5)) (f64-vec-ref src (fx+ c1 5)))))))
+        (hconv-sym6 src (f64-vec-set dst (fx+ doff x) (f64+ a2 b2)) doff (fx+ x 1) cw r k0 k1 k2 k3 k4 k5))))
 
-  ;; Copies a 2D f64 tile (sh x cw) into strip buffer (sh x w) starting at column x0.
-  (def- scatter-f64-tile ((tile f64-vec) (sh i64) (cw i64) (w i64) (x0 i64) (ry i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= ry sh)
-      dst
-      (scatter-f64-tile tile sh cw w x0 (fx+ ry 1)
-        (c/copy-f64-span dst (fx+ (fx* ry w) x0) tile (fx* ry cw) cw))))
+  ;; 8-wide ZMM center-tap horizontal seed dst[doff+x] = k0 * src[x+r].
+  (def- hconv-sym-init1 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (r i64) (k0 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (hconv-sym-init1 src (f64-vec-set dst (fx+ doff x) (f64* k0 (f64-vec-ref src (fx+ x r)))) doff (fx+ x 1) cw r k0)))
 
-  ;; Computes one 2D block [x0, x0+cw) x [y0, y1) of symmetric Gaussian blur (u8 -> u8).
-  (def- gauss-block-u8 ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
-                        (border BorderMode)) -> u8-vec
-    (let* ((hy0 (fx- y0 r))
-           (hy1 (fx+ y1 r))
-           (mh (fx- hy1 hy0))
-           (mh4 (c/align4 mh))
-           (cw4 (c/align4 cw))
-           (mw (fx+ cw (fxshl r 1)))
-           (k0 (f64-vec-ref kh 0))
-           (zcol (f64-vec-make mh4 0.0))
-           (cols (pack-u8-halo-cols src w h (fx- x0 r) mw hy0 hy1 mh4 border zcol 0 (vec-make mw zcol)))
-           (hcols (hpass-sym-u8-cols cols cw mh4 kh r k0 0 (vec-make cw zcol)))
-           (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-      (vpass-sym-u8-loop hrows (u8-vec-make (fx* (fx- y1 y0) cw) 0) y0 y1 hy0 y0 cw cw4 kh r k0)))
+  ;; 8-wide ZMM 1-pair symmetric horizontal accumulator for remainder taps.
+  (def- hconv-sym-acc1 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (r i64) (j i64) (kj f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((c1 (fx+ x r)) (d (fx+ doff x))
+             (v (f64+ (f64-vec-ref dst d) (f64* kj (f64+ (f64-vec-ref src (fx- c1 j)) (f64-vec-ref src (fx+ c1 j)))))))
+        (hconv-sym-acc1 src (f64-vec-set dst d v) doff (fx+ x 1) cw r j kj))))
 
-  ;; Column-block tiling loop for u8 Gaussian strip (uses with-arena per block to bound peak RSS on wide/large-r images).
-  (def- gauss-strip-u8-cols ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (kh f64-vec)
-                             (r i64) (border BorderMode) (dst !u8-vec)) -> u8-vec
-    (if (fx>= x0 w)
-      dst
+  ;; Loops remaining symmetric horizontal taps j..r via 8-wide ZMM single-pair passes.
+  (def- hconv-sym-rest ((src &f64-vec) (dst !f64-vec) (doff i64) (cw i64) (kh f64-vec) (j i64) (r i64)) -> !f64-vec
+    (if (fx> j r) dst
+      (hconv-sym-rest src (hconv-sym-acc1 src dst doff 0 cw r j (f64-vec-ref kh j)) doff cw kh (fx+ j 1) r)))
+
+  ;; Shared 8-wide ZMM symmetric horizontal convolution of padded row rbuf[0..cw+2r) into hbuf[doff..doff+cw).
+  (def hconv-sym-row ((rbuf &f64-vec) (hbuf !f64-vec) (doff i64) (cw i64) (kh f64-vec) (r i64)) -> !f64-vec
+    (cond
+      ((fx= r 9)
+       (hconv-sym10 rbuf hbuf doff 0 cw 9
+         (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2) (f64-vec-ref kh 3) (f64-vec-ref kh 4)
+         (f64-vec-ref kh 5) (f64-vec-ref kh 6) (f64-vec-ref kh 7) (f64-vec-ref kh 8) (f64-vec-ref kh 9)))
+      ((fx= r 5)
+       (hconv-sym6 rbuf hbuf doff 0 cw 5
+         (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
+         (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5)))
+      ((fx>= r 5)
+       (let (((h1 !f64-vec) (hconv-sym6 rbuf hbuf doff 0 cw r
+                              (f64-vec-ref kh 0) (f64-vec-ref kh 1) (f64-vec-ref kh 2)
+                              (f64-vec-ref kh 3) (f64-vec-ref kh 4) (f64-vec-ref kh 5))))
+         (hconv-sym-rest rbuf h1 doff cw kh 6 r)))
+      (t (hconv-sym-rest rbuf (hconv-sym-init1 rbuf hbuf doff 0 cw r (f64-vec-ref kh 0)) doff cw kh 1 r))))
+
+  ;; 8-wide ZMM vertical center-tap seed dst[doff+x] = k0 * hbuf[o0+x].
+  (def- vconv-init1 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (o0 i64) (k0 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (vconv-init1 hbuf (f64-vec-set dst (fx+ doff x) (f64* k0 (f64-vec-ref hbuf (fx+ o0 x)))) doff (fx+ x 1) cw o0 k0)))
+
+  ;; 8-wide ZMM 1-pair symmetric vertical accumulator for remainder taps.
+  (def- vconv-acc1 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (mj i64) (pj i64) (kj f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((d (fx+ doff x))
+             (v (f64+ (f64-vec-ref dst d) (f64* kj (f64+ (f64-vec-ref hbuf (fx+ mj x)) (f64-vec-ref hbuf (fx+ pj x)))))))
+        (vconv-acc1 hbuf (f64-vec-set dst d v) doff (fx+ x 1) cw mj pj kj))))
+
+  ;; Private 8-wide ZMM 4-pair symmetric vertical accumulator (final pass of r=9 Gaussian).
+  (def- vconv-acc4 ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64)
+                    (m0 i64) (p0 i64) (w0 f64) (m1 i64) (p1 i64) (w1 f64)
+                    (m2 i64) (p2 i64) (w2 f64) (m3 i64) (p3 i64) (w3 f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let* ((d (fx+ doff x))
+             (a0 (f64-vec-ref dst d))
+             (b0 (f64* w0 (f64+ (f64-vec-ref hbuf (fx+ m0 x)) (f64-vec-ref hbuf (fx+ p0 x)))))
+             (a1 (f64+ a0 (f64* w1 (f64+ (f64-vec-ref hbuf (fx+ m1 x)) (f64-vec-ref hbuf (fx+ p1 x))))))
+             (b1 (f64+ b0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x))))))
+             (a2 (f64+ a1 (f64* w3 (f64+ (f64-vec-ref hbuf (fx+ m3 x)) (f64-vec-ref hbuf (fx+ p3 x)))))))
+        (vconv-acc4 hbuf (f64-vec-set dst d (f64+ a2 b1)) doff (fx+ x 1) cw
+                    m0 p0 w0 m1 p1 w1 m2 p2 w2 m3 p3 w3))))
+
+  ;; Accumulates remaining symmetric vertical taps j..r in zero-spill 3-pair (or 4-pair exact tail) ZMM batches.
+  (def- vconv-sym-rest ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (cw i64) (y i64) (h i64) (slots i64)
+                        (zoff i64) (border BorderMode) (kh f64-vec) (j i64) (r i64)) -> !f64-vec
+    (let ((rem (fx+ (fx- r j) 1)))
+      (cond
+        ((fx<= rem 0) dst)
+        ((fx= rem 4)
+         (let ((j1 (fx+ j 1)) (j2 (fx+ j 2)) (j3 (fx+ j 3)))
+           (vconv-acc4 hbuf dst doff 0 cw
+             (ring-row-off (fx- y j) h cw slots zoff border) (ring-row-off (fx+ y j) h cw slots zoff border) (f64-vec-ref kh j)
+             (ring-row-off (fx- y j1) h cw slots zoff border) (ring-row-off (fx+ y j1) h cw slots zoff border) (f64-vec-ref kh j1)
+             (ring-row-off (fx- y j2) h cw slots zoff border) (ring-row-off (fx+ y j2) h cw slots zoff border) (f64-vec-ref kh j2)
+             (ring-row-off (fx- y j3) h cw slots zoff border) (ring-row-off (fx+ y j3) h cw slots zoff border) (f64-vec-ref kh j3))))
+        ((fx>= rem 3)
+         (let* ((j1 (fx+ j 1)) (j2 (fx+ j 2))
+                ((d1 !f64-vec) (c/vconv-acc3 hbuf dst doff 0 cw
+                                 (ring-row-off (fx- y j) h cw slots zoff border)
+                                 (ring-row-off (fx+ y j) h cw slots zoff border) (f64-vec-ref kh j)
+                                 (ring-row-off (fx- y j1) h cw slots zoff border)
+                                 (ring-row-off (fx+ y j1) h cw slots zoff border) (f64-vec-ref kh j1)
+                                 (ring-row-off (fx- y j2) h cw slots zoff border)
+                                 (ring-row-off (fx+ y j2) h cw slots zoff border) (f64-vec-ref kh j2))))
+           (vconv-sym-rest hbuf d1 doff cw y h slots zoff border kh (fx+ j 3) r)))
+        (t (vconv-sym-rest hbuf
+             (vconv-acc1 hbuf dst doff 0 cw
+               (ring-row-off (fx- y j) h cw slots zoff border)
+               (ring-row-off (fx+ y j) h cw slots zoff border) (f64-vec-ref kh j))
+             doff cw y h slots zoff border kh (fx+ j 1) r)))))
+
+  ;; Shared zero-spill 8-wide ZMM symmetric vertical convolution of row y from ring hbuf into dst[doff..doff+cw).
+  (def vconv-sym-row ((hbuf &f64-vec) (dst !f64-vec) (doff i64) (cw i64) (y i64) (h i64) (slots i64)
+                      (zoff i64) (border BorderMode) (kh f64-vec) (r i64)) -> !f64-vec
+    (let ((o0 (ring-row-off y h cw slots zoff border)) (k0 (f64-vec-ref kh 0)))
+      (if (fx>= r 2)
+        (let (((d1 !f64-vec)
+               (c/vconv-pairs3 hbuf dst doff 0 cw o0 o0 (f64* 0.5 k0)
+                 (ring-row-off (fx- y 1) h cw slots zoff border) (ring-row-off (fx+ y 1) h cw slots zoff border) (f64-vec-ref kh 1)
+                 (ring-row-off (fx- y 2) h cw slots zoff border) (ring-row-off (fx+ y 2) h cw slots zoff border) (f64-vec-ref kh 2))))
+          (if (fx= r 2) d1 (vconv-sym-rest hbuf d1 doff cw y h slots zoff border kh 3 r)))
+        (vconv-sym-rest hbuf (vconv-init1 hbuf dst doff 0 cw o0 k0) doff cw y h slots zoff border kh 1 r))))
+
+  ;; Chooses column-block width keeping the flat ring slab under 8 MiB (returns w directly for normal images).
+  (def- choose-ring-cw ((w i64) (slots i64)) -> i64
+    (let ((s1 (fx+ slots 1)))
+      (if (fx<= (fx* w s1) 1048576) w (c/clamp-i64 (fx/ 1048576 (c/max-i64 1 s1)) 64 w))))
+
+  ;; Streaming ring-buffer Gaussian blur (u8 -> u8) for column span [x0, x0+cw) and rows [y0, y1) directly into dst.
+  (def- gauss-ring-u8-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (y1 i64) (ybase i64)
+                          (sy i64) (sy-pre i64) (all-fit bool) (slots i64) (zoff i64) (kh f64-vec) (r i64)
+                          (border BorderMode) (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< sy sy-pre)
+       (let* (((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* sy w) w x0 cw r border rbuf))
+              ((h1 !f64-vec) (hconv-sym-row r1 hbuf (fx* (fxmod sy slots) cw) cw kh r)))
+         (gauss-ring-u8-go src w h x0 cw y y1 ybase (fx+ sy 1) sy-pre all-fit slots zoff kh r border r1 h1 vrow dst)))
+      ((fx>= y y1) dst)
+      (t
+       (let* ((yadd (fx+ y r))
+              (need-h (and (not all-fit) (fx< yadd h)))
+              ((r1 !f64-vec) (if need-h (c/pad-u8-row-f64 src (fx* yadd w) w x0 cw r border rbuf) rbuf))
+              ((h1 !f64-vec) (if need-h (hconv-sym-row r1 hbuf (fx* (fxmod yadd slots) cw) cw kh r) hbuf))
+              ((v1 !f64-vec) (vconv-sym-row h1 vrow 0 cw y h slots zoff border kh r))
+              ((d1 !u8-vec) (c/quant-row-u8-c v1 dst (fx+ (fx* (fx- y ybase) w) x0) 0 cw 0.0 255.0 0.5)))
+         (gauss-ring-u8-go src w h x0 cw (fx+ y 1) y1 ybase sy sy-pre all-fit slots zoff kh r border r1 h1 v1 d1)))))
+
+  ;; Column-block loop for u8 Gaussian strip [y0, y1) writing directly into dst (zero nested arenas, zero per-row alloc).
+  (def- gauss-cols-u8 ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (slots i64)
+                       (all-fit bool) (kh f64-vec) (r i64) (border BorderMode) (dst !u8-vec)) -> u8-vec
+    (if (fx>= x0 w) dst
       (let* ((cw (c/min-i64 step (fx- w x0)))
-             (tile (with-arena (gauss-block-u8 src w h x0 cw y0 y1 kh r border))))
-        (gauss-strip-u8-cols src w h y0 y1 (fx+ x0 cw) step kh r border
-          (scatter-u8-tile tile (fx- y1 y0) cw w x0 0 dst)))))
+             (zoff (fx* slots cw))
+             (hcap (if (eq border 'zero) (fx* (fx+ slots 1) cw) zoff))
+             (sy0 (if all-fit 0 (c/max-i64 0 (fx- y0 r))))
+             (sy-pre (if all-fit h (c/min-i64 h (fx+ y0 r))))
+             ((d1 !u8-vec) (gauss-ring-u8-go src w h x0 cw y0 y1 y0 sy0 sy-pre all-fit slots zoff kh r border
+                             (f64-vec-make (fx+ cw (fxshl r 1)) 0.0) (f64-vec-make hcap 0.0) (f64-vec-make cw 0.0) dst)))
+        (gauss-cols-u8 src w h y0 y1 (fx+ x0 cw) step slots all-fit kh r border d1))))
 
-  ;; Computes one strip [y0, y1) of symmetric Gaussian blur from u8 src into a u8 strip.
+  ;; Computes one strip [y0, y1) of symmetric Gaussian blur from u8 src into a flat u8-vec strip.
   (def- gauss-strip-u8 ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                         (border BorderMode)) -> u8-vec
-    (let* ((mh4 (c/align4 (fx+ (fx- y1 y0) (fxshl r 1))))
-           (step (choose-col-w w mh4)))
-      (if (fx>= step w)
-        (gauss-block-u8 src w h 0 w y0 y1 kh r border)
-        (gauss-strip-u8-cols src w h y0 y1 0 step kh r border (u8-vec-make (fx* (fx- y1 y0) w) 0)))))
+    (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+           (slots (if all-fit h (fx+ (fxshl r 1) 1)))
+           (step (choose-ring-cw w slots)))
+      (gauss-cols-u8 src w h y0 y1 0 step slots all-fit kh r border (u8-vec-make (fx* (fx- y1 y0) w) 0))))
 
-  ;; Computes one 2D block [x0, x0+cw) x [y0, y1) of symmetric Gaussian blur (u8 -> f64).
-  (def- gauss-block-f64 ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
-                         (border BorderMode)) -> f64-vec
-    (let* ((hy0 (fx- y0 r))
-           (hy1 (fx+ y1 r))
-           (mh (fx- hy1 hy0))
-           (mh4 (c/align4 mh))
-           (cw4 (c/align4 cw))
-           (mw (fx+ cw (fxshl r 1)))
-           (k0 (f64-vec-ref kh 0))
-           (zcol (f64-vec-make mh4 0.0))
-           (cols (pack-u8-halo-cols src w h (fx- x0 r) mw hy0 hy1 mh4 border zcol 0 (vec-make mw zcol)))
-           (hcols (hpass-sym-u8-cols cols cw mh4 kh r k0 0 (vec-make cw zcol)))
-           (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-      (vpass-sym-u8-f64-loop hrows (f64-vec-make (fx* (fx- y1 y0) cw) 0.0) y0 y1 hy0 y0 cw cw4 kh r k0)))
+  ;; Streaming ring-buffer Gaussian blur (u8 -> f64) for column span [x0, x0+cw) and rows [y0, y1) directly into dst.
+  (def- gauss-ring-f64-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (y1 i64) (ybase i64)
+                           (sy i64) (sy-pre i64) (all-fit bool) (slots i64) (zoff i64) (kh f64-vec) (r i64)
+                           (border BorderMode) (rbuf !f64-vec) (hbuf !f64-vec) (dst !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< sy sy-pre)
+       (let* (((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* sy w) w x0 cw r border rbuf))
+              ((h1 !f64-vec) (hconv-sym-row r1 hbuf (fx* (fxmod sy slots) cw) cw kh r)))
+         (gauss-ring-f64-go src w h x0 cw y y1 ybase (fx+ sy 1) sy-pre all-fit slots zoff kh r border r1 h1 dst)))
+      ((fx>= y y1) dst)
+      (t
+       (let* ((yadd (fx+ y r))
+              (need-h (and (not all-fit) (fx< yadd h)))
+              ((r1 !f64-vec) (if need-h (c/pad-u8-row-f64 src (fx* yadd w) w x0 cw r border rbuf) rbuf))
+              ((h1 !f64-vec) (if need-h (hconv-sym-row r1 hbuf (fx* (fxmod yadd slots) cw) cw kh r) hbuf))
+              ((d1 !f64-vec) (vconv-sym-row h1 dst (fx+ (fx* (fx- y ybase) w) x0) cw y h slots zoff border kh r)))
+         (gauss-ring-f64-go src w h x0 cw (fx+ y 1) y1 ybase sy sy-pre all-fit slots zoff kh r border r1 h1 d1)))))
 
-  ;; Column-block tiling loop for u8 -> f64 Gaussian strip.
-  (def- gauss-strip-f64-cols ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (kh f64-vec)
-                              (r i64) (border BorderMode) (dst !f64-vec)) -> f64-vec
-    (if (fx>= x0 w)
-      dst
+  ;; Column-block loop for u8 -> f64 Gaussian strip [y0, y1) writing directly into dst (zero nested arenas).
+  (def- gauss-cols-f64 ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (slots i64)
+                        (all-fit bool) (kh f64-vec) (r i64) (border BorderMode) (dst !f64-vec)) -> f64-vec
+    (if (fx>= x0 w) dst
       (let* ((cw (c/min-i64 step (fx- w x0)))
-             (tile (with-arena (gauss-block-f64 src w h x0 cw y0 y1 kh r border))))
-        (gauss-strip-f64-cols src w h y0 y1 (fx+ x0 cw) step kh r border
-          (scatter-f64-tile tile (fx- y1 y0) cw w x0 0 dst)))))
+             (zoff (fx* slots cw))
+             (hcap (if (eq border 'zero) (fx* (fx+ slots 1) cw) zoff))
+             (sy0 (if all-fit 0 (c/max-i64 0 (fx- y0 r))))
+             (sy-pre (if all-fit h (c/min-i64 h (fx+ y0 r))))
+             ((d1 !f64-vec) (gauss-ring-f64-go src w h x0 cw y0 y1 y0 sy0 sy-pre all-fit slots zoff kh r border
+                              (f64-vec-make (fx+ cw (fxshl r 1)) 0.0) (f64-vec-make hcap 0.0) dst)))
+        (gauss-cols-f64 src w h y0 y1 (fx+ x0 cw) step slots all-fit kh r border d1))))
 
   ;; Computes one strip [y0, y1) of symmetric Gaussian blur from u8 src into an f64 strip.
   (def- gauss-strip-f64 ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                          (border BorderMode)) -> f64-vec
-    (let* ((mh4 (c/align4 (fx+ (fx- y1 y0) (fxshl r 1))))
-           (step (choose-col-w w mh4)))
-      (if (fx>= step w)
-        (gauss-block-f64 src w h 0 w y0 y1 kh r border)
-        (gauss-strip-f64-cols src w h y0 y1 0 step kh r border (f64-vec-make (fx* (fx- y1 y0) w) 0.0)))))
+    (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+           (slots (if all-fit h (fx+ (fxshl r 1) 1)))
+           (step (choose-ring-cw w slots)))
+      (gauss-cols-f64 src w h y0 y1 0 step slots all-fit kh r border (f64-vec-make (fx* (fx- y1 y0) w) 0.0))))
 
-  ;; Computes one 2D block [x0, x0+cw) x [y0, y1) of symmetric Gaussian blur (f64 -> f64).
-  (def- gauss-block-f64-buf ((src f64-vec) (w i64) (h i64) (x0 i64) (cw i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
-                             (border BorderMode)) -> f64-vec
-    (let* ((hy0 (fx- y0 r))
-           (hy1 (fx+ y1 r))
-           (mh (fx- hy1 hy0))
-           (mh4 (c/align4 mh))
-           (cw4 (c/align4 cw))
-           (mw (fx+ cw (fxshl r 1)))
-           (k0 (f64-vec-ref kh 0))
-           (zcol (f64-vec-make mh4 0.0))
-           (cols (pack-f64-halo-cols src w h (fx- x0 r) mw hy0 hy1 mh4 border zcol 0 (vec-make mw zcol)))
-           (hcols (hpass-sym-halo-cols cols cw mh4 kh r k0 0 (vec-make cw zcol)))
-           (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-      (vpass-sym-f64-loop hrows (f64-vec-make (fx* (fx- y1 y0) cw) 0.0) y0 y1 hy0 y0 cw cw4 kh r k0)))
+  ;; Streaming ring-buffer Gaussian blur (f64 -> f64) for column span [x0, x0+cw) and rows [y0, y1) directly into dst.
+  (def- gauss-ring-fbuf-go ((src f64-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (y1 i64) (ybase i64)
+                            (sy i64) (sy-pre i64) (all-fit bool) (slots i64) (zoff i64) (kh f64-vec) (r i64)
+                            (border BorderMode) (rbuf !f64-vec) (hbuf !f64-vec) (dst !f64-vec)) -> !f64-vec
+    (cond
+      ((fx< sy sy-pre)
+       (let* (((r1 !f64-vec) (c/pad-f64-row-f64 src (fx* sy w) w x0 cw r border rbuf))
+              ((h1 !f64-vec) (hconv-sym-row r1 hbuf (fx* (fxmod sy slots) cw) cw kh r)))
+         (gauss-ring-fbuf-go src w h x0 cw y y1 ybase (fx+ sy 1) sy-pre all-fit slots zoff kh r border r1 h1 dst)))
+      ((fx>= y y1) dst)
+      (t
+       (let* ((yadd (fx+ y r))
+              (need-h (and (not all-fit) (fx< yadd h)))
+              ((r1 !f64-vec) (if need-h (c/pad-f64-row-f64 src (fx* yadd w) w x0 cw r border rbuf) rbuf))
+              ((h1 !f64-vec) (if need-h (hconv-sym-row r1 hbuf (fx* (fxmod yadd slots) cw) cw kh r) hbuf))
+              ((d1 !f64-vec) (vconv-sym-row h1 dst (fx+ (fx* (fx- y ybase) w) x0) cw y h slots zoff border kh r)))
+         (gauss-ring-fbuf-go src w h x0 cw (fx+ y 1) y1 ybase sy sy-pre all-fit slots zoff kh r border r1 h1 d1)))))
 
-  ;; Column-block tiling loop for f64 -> f64 Gaussian strip.
-  (def- gauss-strip-f64-buf-cols ((src f64-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (kh f64-vec)
-                                  (r i64) (border BorderMode) (dst !f64-vec)) -> f64-vec
-    (if (fx>= x0 w)
-      dst
+  ;; Column-block loop for f64 -> f64 Gaussian strip [y0, y1) writing directly into dst (zero nested arenas).
+  (def- gauss-cols-fbuf ((src f64-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (slots i64)
+                         (all-fit bool) (kh f64-vec) (r i64) (border BorderMode) (dst !f64-vec)) -> f64-vec
+    (if (fx>= x0 w) dst
       (let* ((cw (c/min-i64 step (fx- w x0)))
-             (tile (with-arena (gauss-block-f64-buf src w h x0 cw y0 y1 kh r border))))
-        (gauss-strip-f64-buf-cols src w h y0 y1 (fx+ x0 cw) step kh r border
-          (scatter-f64-tile tile (fx- y1 y0) cw w x0 0 dst)))))
+             (zoff (fx* slots cw))
+             (hcap (if (eq border 'zero) (fx* (fx+ slots 1) cw) zoff))
+             (sy0 (if all-fit 0 (c/max-i64 0 (fx- y0 r))))
+             (sy-pre (if all-fit h (c/min-i64 h (fx+ y0 r))))
+             ((d1 !f64-vec) (gauss-ring-fbuf-go src w h x0 cw y0 y1 y0 sy0 sy-pre all-fit slots zoff kh r border
+                              (f64-vec-make (fx+ cw (fxshl r 1)) 0.0) (f64-vec-make hcap 0.0) dst)))
+        (gauss-cols-fbuf src w h y0 y1 (fx+ x0 cw) step slots all-fit kh r border d1))))
 
   ;; Computes one strip [y0, y1) of symmetric Gaussian blur from f64 src into an f64 strip.
   (def- gauss-strip-f64-buf ((src f64-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                              (border BorderMode)) -> f64-vec
-    (let* ((mh4 (c/align4 (fx+ (fx- y1 y0) (fxshl r 1))))
-           (step (choose-col-w w mh4)))
-      (if (fx>= step w)
-        (gauss-block-f64-buf src w h 0 w y0 y1 kh r border)
-        (gauss-strip-f64-buf-cols src w h y0 y1 0 step kh r border (f64-vec-make (fx* (fx- y1 y0) w) 0.0)))))
-
-  ;; Sequential L2-tiled loop for symmetric Gaussian blur into u8-vec.
-  (def- gauss-seq-u8-tiles ((src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
-                            (border BorderMode) (dst !u8-vec)) -> u8-vec
-    (if (fx>= y h)
-      dst
-      (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-             (st (gauss-strip-u8 src w h y y1 kh r border)))
-        (gauss-seq-u8-tiles src w h y1 tile-h kh r border (c/copy-u8-span dst (fx* y w) st 0 (u8-vec-len st))))))
-
-  ;; Sequential L2-tiled loop for symmetric Gaussian blur (u8 -> f64).
-  (def- gauss-seq-f64-tiles ((src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
-                             (border BorderMode) (dst !f64-vec)) -> f64-vec
-    (if (fx>= y h)
-      dst
-      (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-             (st (gauss-strip-f64 src w h y y1 kh r border)))
-        (gauss-seq-f64-tiles src w h y1 tile-h kh r border (c/copy-f64-span dst (fx* y w) st 0 (f64-vec-len st))))))
-
-  ;; Sequential L2-tiled loop for symmetric Gaussian blur (f64 -> f64).
-  (def- gauss-seq-f64-buf-tiles ((src f64-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
-                                 (border BorderMode) (dst !f64-vec)) -> f64-vec
-    (if (fx>= y h)
-      dst
-      (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-             (st (gauss-strip-f64-buf src w h y y1 kh r border)))
-        (gauss-seq-f64-buf-tiles src w h y1 tile-h kh r border (c/copy-f64-span dst (fx* y w) st 0 (f64-vec-len st))))))
-
-  ;; Computes a tile-friendly row strip height keeping intermediate column buffers inside L2 cache.
-  (def- choose-tile-h ((w i64)) -> i64
-    (c/clamp-i64 (fx/ 131072 (c/max-i64 1 w)) 16 128))
+    (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+           (slots (if all-fit h (fx+ (fxshl r 1) 1)))
+           (step (choose-ring-cw w slots)))
+      (gauss-cols-fbuf src w h y0 y1 0 step slots all-fit kh r border (f64-vec-make (fx* (fx- y1 y0) w) 0.0))))
 
   ;; Shared validated Gaussian blur implementation (par-p selects single-fork pmap-vec parallelism).
   (def- gaussian-blur-u8-impl ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
@@ -588,14 +523,13 @@
                  (src (c/grayimg-data g))
                  (r (fx- (f64-vec-len kh) 1)))
             (if (and par-p (fx>= h 32) (fx>= px 32768))
-              (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 64))
+              (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 32))
                      (ranges (c/make-strip-ranges h nb))
                      (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
                                          (gauss-strip-u8 src w h (car rg) (cdr rg) kh r border))
                                        ranges)))
                 (res/Ok (c/make-grayimg w h (c/concat-u8-strips strips px))))
-              (res/Ok (c/make-grayimg w h (gauss-seq-u8-tiles src w h 0 (choose-tile-h w) kh r border
-                                                              (u8-vec-make px 0)))))))))))
+              (res/Ok (c/make-grayimg w h (gauss-strip-u8 src w h 0 h kh r border))))))))))
 
   ;; Separable Gaussian blur with explicit radius (0 = auto ceil(3*sigma)), border mode, and VisionLimits.
   (def vision-gaussian-blur-opts ((g GrayImg) (sigma f64) (radius i64) (border BorderMode)
@@ -634,7 +568,7 @@
                                          (gauss-strip-f64 src w h (car rg) (cdr rg) kh r border))
                                        ranges)))
                 (res/Ok (c/concat-f64-strips strips px)))
-              (res/Ok (gauss-seq-f64-tiles src w h 0 (choose-tile-h w) kh r border (f64-vec-make px 0.0))))))))))
+              (res/Ok (gauss-strip-f64 src w h 0 h kh r border)))))))))
 
   ;; Separable Gaussian blur returning unquantized f64 pixel intensities.
   (def vision-gaussian-blur-f64 ((g GrayImg) (sigma f64) (border BorderMode)) -> (res/Result f64-vec str)
@@ -663,8 +597,7 @@
                                               (gauss-strip-f64-buf buf w h (car rg) (cdr rg) kh r border))
                                             ranges)))
                      (res/Ok (c/concat-f64-strips strips px)))
-                   (res/Ok (gauss-seq-f64-buf-tiles buf w h 0 (choose-tile-h w) kh r border
-                                                    (f64-vec-make px 0.0))))))))))))
+                   (res/Ok (gauss-strip-f64-buf buf w h 0 h kh r border)))))))))))
 
   ;; Sequential separable Gaussian blur over an f64-vec plane under explicit limits.
   (def vision-gaussian-blur-f64-buf-opts ((buf f64-vec) (w i64) (h i64) (sigma f64)
@@ -733,48 +666,69 @@
   (def vision-gaussian-blur-rgba-par ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
     (gaussian-blur-rgba-impl im sigma border t))
 
-  ;; Computes one 2D block [x0, x0+cw) x [y0, y1) of general separable 1D convolution.
-  (def- conv-sep-block ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y0 i64) (y1 i64) (kx f64-vec) (ky f64-vec)
-                        (rx i64) (ry i64) (border BorderMode)) -> u8-vec
-    (let* ((hy0 (fx- y0 ry))
-           (hy1 (fx+ y1 ry))
-           (mh (fx- hy1 hy0))
-           (mh4 (c/align4 mh))
-           (cw4 (c/align4 cw))
-           (mw (fx+ cw (fxshl rx 1)))
-           (zcol (f64-vec-make mh4 0.0))
-           (cols (pack-u8-halo-cols src w h (fx- x0 rx) mw hy0 hy1 mh4 border zcol 0 (vec-make mw zcol)))
-           (hcols (hpass-gen-halo-cols cols cw mh4 kx (f64-vec-len kx) 0 (vec-make cw zcol)))
-           (hrows (c/trans-cols hcols cw cw4 0 mh (vec-make mh (f64-vec-make 0 0.0)))))
-      (vpass-gen-u8-loop hrows (u8-vec-make (fx* (fx- y1 y0) cw) 0) y0 y1 hy0 y0 cw cw4 ky (f64-vec-len ky) ry)))
+  ;; 8-wide ZMM general horizontal tap accumulator dst[doff+x] += kj * src[x+j].
+  (def- hconv-gen-acc1 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (j i64) (kj f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (let ((d (fx+ doff x)))
+        (hconv-gen-acc1 src (f64-vec-set dst d (f64+ (f64-vec-ref dst d) (f64* kj (f64-vec-ref src (fx+ x j)))))
+                        doff (fx+ x 1) cw j kj))))
 
-  ;; Column-block tiling loop for general separable convolution strip.
-  (def- conv-sep-cols ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (x0 i64) (step i64) (kx f64-vec) (ky f64-vec)
-                       (rx i64) (ry i64) (border BorderMode) (dst !u8-vec)) -> u8-vec
-    (if (fx>= x0 w)
-      dst
+  ;; Runs 8-wide ZMM general horizontal convolution of padded row rbuf with kx[0..lx) into hbuf[doff..doff+cw).
+  (def- hconv-gen-loop ((rbuf &f64-vec) (hbuf !f64-vec) (doff i64) (cw i64) (kx f64-vec) (j i64) (lx i64)) -> !f64-vec
+    (if (fx>= j lx) hbuf
+      (hconv-gen-loop rbuf (hconv-gen-acc1 rbuf hbuf doff 0 cw j (f64-vec-ref kx j)) doff cw kx (fx+ j 1) lx)))
+
+  ;; 8-wide ZMM general vertical single-tap accumulator dst[x] += kj * hbuf[off+x].
+  (def- vconv-gen-acc1 ((hbuf &f64-vec) (dst !f64-vec) (x i64) (cw i64) (off i64) (kj f64)) -> !f64-vec
+    (if (fx>= x cw) dst
+      (vconv-gen-acc1 hbuf (f64-vec-set dst x (f64+ (f64-vec-ref dst x) (f64* kj (f64-vec-ref hbuf (fx+ off x)))))
+                      (fx+ x 1) cw off kj)))
+
+  ;; 8-wide ZMM general vertical convolution of row y with ky[0..ly) from ring hbuf into vrow[0..cw).
+  (def- vconv-gen-loop ((hbuf &f64-vec) (vrow !f64-vec) (cw i64) (y i64) (h i64) (slots i64) (zoff i64)
+                        (border BorderMode) (ky f64-vec) (ry i64) (j i64) (ly i64)) -> !f64-vec
+    (if (fx>= j ly) vrow
+      (let ((off (ring-row-off (fx+ y (fx- j ry)) h cw slots zoff border)))
+        (vconv-gen-loop hbuf (vconv-gen-acc1 hbuf vrow 0 cw off (f64-vec-ref ky j))
+                        cw y h slots zoff border ky ry (fx+ j 1) ly))))
+
+  ;; Streaming ring-buffer general separable convolution for column span [x0, x0+cw) directly into dst (zero nested arenas).
+  (def- conv-sep-ring-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (sy i64) (sy-pre i64)
+                          (all-fit bool) (slots i64) (zoff i64) (kx f64-vec) (ky f64-vec) (rx i64) (ry i64)
+                          (border BorderMode) (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx< sy sy-pre)
+       (let* ((doff (fx* (fxmod sy slots) cw))
+              ((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* sy w) w x0 cw rx border rbuf))
+              ((h0 !f64-vec) (c/fill-f64-span hbuf doff (fx+ doff cw) 0.0))
+              ((h1 !f64-vec) (hconv-gen-loop r1 h0 doff cw kx 0 (f64-vec-len kx))))
+         (conv-sep-ring-go src w h x0 cw y (fx+ sy 1) sy-pre all-fit slots zoff kx ky rx ry border r1 h1 vrow dst)))
+      ((fx>= y h) dst)
+      (t
+       (let* ((yadd (fx+ y ry))
+              (need-h (and (not all-fit) (fx< yadd h)))
+              ((r1 !f64-vec) (if need-h (c/pad-u8-row-f64 src (fx* yadd w) w x0 cw rx border rbuf) rbuf))
+              ((h1 !f64-vec) (if need-h
+                               (let* ((doff (fx* (fxmod yadd slots) cw))
+                                      ((h0 !f64-vec) (c/fill-f64-span hbuf doff (fx+ doff cw) 0.0)))
+                                 (hconv-gen-loop r1 h0 doff cw kx 0 (f64-vec-len kx)))
+                               hbuf))
+              ((v0 !f64-vec) (c/fill-f64-span vrow 0 cw 0.0))
+              ((v1 !f64-vec) (vconv-gen-loop h1 v0 cw y h slots zoff border ky ry 0 (f64-vec-len ky)))
+              ((d1 !u8-vec) (c/quant-row-u8-c v1 dst (fx+ (fx* y w) x0) 0 cw 0.0 255.0 0.5)))
+         (conv-sep-ring-go src w h x0 cw (fx+ y 1) sy sy-pre all-fit slots zoff kx ky rx ry border r1 h1 v1 d1)))))
+
+  ;; Column-block loop for general separable convolution writing directly into dst (zero nested arenas).
+  (def- conv-sep-cols-go ((src u8-vec) (w i64) (h i64) (x0 i64) (step i64) (slots i64) (all-fit bool)
+                          (kx f64-vec) (ky f64-vec) (rx i64) (ry i64) (border BorderMode) (dst !u8-vec)) -> u8-vec
+    (if (fx>= x0 w) dst
       (let* ((cw (c/min-i64 step (fx- w x0)))
-             (tile (with-arena (conv-sep-block src w h x0 cw y0 y1 kx ky rx ry border))))
-        (conv-sep-cols src w h y0 y1 (fx+ x0 cw) step kx ky rx ry border
-          (scatter-u8-tile tile (fx- y1 y0) cw w x0 0 dst)))))
-
-  ;; Computes one strip [y0, y1) of general separable 1D convolution with arbitrary odd kernels kx and ky.
-  (def- conv-sep-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kx f64-vec) (ky f64-vec)
-                       (rx i64) (ry i64) (border BorderMode)) -> u8-vec
-    (let* ((mh4 (c/align4 (fx+ (fx- y1 y0) (fxshl ry 1))))
-           (step (choose-col-w w mh4)))
-      (if (fx>= step w)
-        (conv-sep-block src w h 0 w y0 y1 kx ky rx ry border)
-        (conv-sep-cols src w h y0 y1 0 step kx ky rx ry border (u8-vec-make (fx* (fx- y1 y0) w) 0)))))
-
-  ;; Sequential tiled loop for general separable convolution.
-  (def- conv-sep-seq ((src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kx f64-vec) (ky f64-vec)
-                      (rx i64) (ry i64) (border BorderMode) (dst !u8-vec)) -> u8-vec
-    (if (fx>= y h)
-      dst
-      (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-             (st (conv-sep-tile src w h y y1 kx ky rx ry border)))
-        (conv-sep-seq src w h y1 tile-h kx ky rx ry border (c/copy-u8-span dst (fx* y w) st 0 (u8-vec-len st))))))
+             (zoff (fx* slots cw))
+             (hcap (if (eq border 'zero) (fx* (fx+ slots 1) cw) zoff))
+             (sy-pre (if all-fit h (c/min-i64 h ry)))
+             ((d1 !u8-vec) (conv-sep-ring-go src w h x0 cw 0 0 sy-pre all-fit slots zoff kx ky rx ry border
+                             (f64-vec-make (fx+ cw (fxshl rx 1)) 0.0) (f64-vec-make hcap 0.0) (f64-vec-make cw 0.0) dst)))
+        (conv-sep-cols-go src w h (fx+ x0 cw) step slots all-fit kx ky rx ry border d1))))
 
   ;; General separable 2D convolution using odd-length 1D horizontal kx and vertical ky kernels under limits.
   (def vision-convolve-sep-opts ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)
@@ -792,10 +746,13 @@
                 (match (c/vision-check-radius (c/max-i64 rx ry) lim 1024)
                   ((res/Err e) (res/Err e))
                   ((res/Ok _)
-                   (res/Ok (c/make-grayimg (c/grayimg-w g) (c/grayimg-h g)
-                                           (conv-sep-seq (c/grayimg-data g) (c/grayimg-w g) (c/grayimg-h g)
-                                                         0 (choose-tile-h (c/grayimg-w g)) kx ky rx ry border
-                                                         (u8-vec-make px 0)))))))))))))
+                   (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g))
+                          (all-fit (and (fx> ry 0) (fx>= ry h)))
+                          (slots (if all-fit h (fx+ (fxshl ry 1) 1)))
+                          (step (choose-ring-cw w slots)))
+                     (res/Ok (c/make-grayimg w h
+                               (conv-sep-cols-go (c/grayimg-data g) w h 0 step slots all-fit kx ky rx ry border
+                                                 (u8-vec-make px 0))))))))))))))
 
   ;; General separable 2D convolution under default VisionLimits.
   (def vision-convolve-sep ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)) -> (res/Result GrayImg str)
@@ -1051,11 +1008,11 @@
            (res/Err "vision: sobel magnitude buffer mismatch"))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Full Canny Edge Detector (Gaussian -> Sobel -> 4-dir NMS -> Iterative O(1)-stack Hysteresis)
+  ;; Full Canny Edge Detector (Streaming Ring ZMM Gaussian -> ZMM Sobel -> Lazy-Dir NMS -> O(1)-Stack Hysteresis)
   ;; ---------------------------------------------------------------------------
 
   ;; Quantizes (gx, gy) into 4 unsigned gradient orientations (0=horiz, 1=diag45, 2=vert, 3=diag135), expanded inline
-  ;; so the gradient loop neither calls nor boxes its f64 values.
+  ;; so the sparse NMS orientation path neither calls nor boxes its f64 values.
   (defmacro canny-dir4 (gx gy)
     `(let* ((gx# ,gx) (gy# ,gy)
             (ax# (if (f64< gx# 0.0) (f64- 0.0 gx#) gx#))
@@ -1066,123 +1023,133 @@
          ((f64> (f64* gx# gy#) 0.0) 1)
          (t 3))))
 
-  ;; Strictly self-tail-recursive Canny Sobel gradient loop over all rows [y, yb) and columns [1, w-1) (O(1) stack).
-  (def- canny-grad-row ((blur f64-vec) (r0 i64) (r1 i64) (r2 i64) (mo i64) (x i64) (w1 i64)
-                        (meta i64-vec) (y i64) (low2 f64)
-                        (tl f64) (ml f64) (bl f64) (tc f64) (mc f64) (bc f64)
-                        (m2 !f64-vec) (dir !u8-vec)) -> (pair f64-vec u8-vec)
+  ;; 8-wide ZMM squared Sobel magnitude over interior columns [x, w1) reading 3 contiguous rows of bbuf into mbuf[mo..].
+  (def- canny-sobel-row ((bbuf &f64-vec) (r0 i64) (r1 i64) (r2 i64) (mbuf !f64-vec) (mo i64) (x i64) (w1 i64)) -> !f64-vec
     (if (fx>= x w1)
-      (let ((ny (fx+ y 1)))
-        (if (fx>= ny (i64-vec-ref meta 3))
-          (cons m2 dir)
-          (let* ((by0 (i64-vec-ref meta 0)) (my0 (i64-vec-ref meta 1)) (w (i64-vec-ref meta 2))
-                 (nr0 (fx* (fx- (fx- ny 1) by0) w)) (nr1 (fx+ nr0 w)) (nr2 (fx+ nr1 w))
-                 (nmo (fx* (fx- ny my0) w)))
-            (canny-grad-row blur nr0 nr1 nr2 nmo 1 w1 meta ny low2
-                            (f64-vec-ref blur nr0) (f64-vec-ref blur nr1) (f64-vec-ref blur nr2)
-                            (f64-vec-ref blur (fx+ nr0 1)) (f64-vec-ref blur (fx+ nr1 1)) (f64-vec-ref blur (fx+ nr2 1))
-                            m2 dir))))
-      (let* ((xp (fx+ x 1))
-             (tr (f64-vec-ref blur (fx+ r0 xp)))
-             (mr (f64-vec-ref blur (fx+ r1 xp)))
-             (br (f64-vec-ref blur (fx+ r2 xp)))
+      mbuf
+      (let* ((xm (fx- x 1)) (xp (fx+ x 1))
+             (tl (f64-vec-ref bbuf (fx+ r0 xm))) (tc (f64-vec-ref bbuf (fx+ r0 x))) (tr (f64-vec-ref bbuf (fx+ r0 xp)))
+             (ml (f64-vec-ref bbuf (fx+ r1 xm))) (mr (f64-vec-ref bbuf (fx+ r1 xp)))
+             (bl (f64-vec-ref bbuf (fx+ r2 xm))) (bc (f64-vec-ref bbuf (fx+ r2 x))) (br (f64-vec-ref bbuf (fx+ r2 xp)))
              (gx (f64+ (f64+ (f64- tr tl) (f64- br bl)) (f64* 2.0 (f64- mr ml))))
              (gy (f64+ (f64+ (f64- bl tl) (f64- br tr)) (f64* 2.0 (f64- bc tc))))
-             (mg2 (f64+ (f64* gx gx) (f64* gy gy)))
-             (q (fx+ mo x)))
-        (canny-grad-row blur r0 r1 r2 mo xp w1 meta y low2 tc mc bc tr mr br
-                        (f64-vec-set m2 q mg2)
-                        (if (or (not (f64> mg2 0.0)) (f64< mg2 low2)) dir (u8-vec-set dir q (canny-dir4 gx gy)))))))
+             (mg2 (f64+ (f64* gx gx) (f64* gy gy))))
+        (canny-sobel-row bbuf r0 r1 r2 (f64-vec-set mbuf (fx+ mo x) mg2) mo (fx+ x 1) w1))))
 
-  ;; Entry dispatcher for Canny Sobel gradients unpacking [by0, my0, w, yb] from meta.
-  (def- canny-grad-rows ((blur f64-vec) (meta i64-vec) (y i64)
-                         (low2 f64) (m2 !f64-vec) (dir !u8-vec)) -> (pair f64-vec u8-vec)
-    (if (fx>= y (i64-vec-ref meta 3))
-      (cons m2 dir)
-      (let* ((by0 (i64-vec-ref meta 0)) (my0 (i64-vec-ref meta 1)) (w (i64-vec-ref meta 2))
-             (r0 (fx* (fx- (fx- y 1) by0) w))
-             (r1 (fx+ r0 w))
-             (r2 (fx+ r1 w))
-             (mo (fx* (fx- y my0) w)))
-        (canny-grad-row blur r0 r1 r2 mo 1 (fx- w 1) meta y low2
-                        (f64-vec-ref blur r0) (f64-vec-ref blur r1) (f64-vec-ref blur r2)
-                        (f64-vec-ref blur (fx+ r0 1)) (f64-vec-ref blur (fx+ r1 1)) (f64-vec-ref blur (fx+ r2 1))
-                        m2 dir))))
-
-  ;; Computes squared Sobel magnitude (and 4-dir orientation only when mag2 >= low2) reading windowed blur[y - by0]
-  ;; for rows [y, yend) (row y of m2/dir at (y - my0) w); image border rows and columns stay zero.
-  (def- canny-grad-win ((blur f64-vec) (by0 i64) (w i64) (h i64) (y i64) (yend i64) (my0 i64)
-                        (low2 f64) (m2 !f64-vec) (dir !u8-vec)) -> (pair f64-vec u8-vec)
-    (let ((ya (c/max-i64 y 1)) (yb (c/min-i64 yend (fx- h 1))))
-      (if (or (fx>= ya yb) (fx< w 3))
-        (cons m2 dir)
-        (let* (((m0 !i64-vec) (i64-vec-make 4 0))
-               ((m1 !i64-vec) (i64-vec-set m0 0 by0))
-               ((m2v !i64-vec) (i64-vec-set m1 1 my0))
-               ((m3 !i64-vec) (i64-vec-set m2v 2 w)))
-          (canny-grad-rows blur (i64-vec-set m3 3 yb) ya low2 m2 dir)))))
-
-  ;; Single-latch inner row 4-direction NMS and double threshold for interior pixels x in [1, w-1) with #505 BCE.
-  (def- canny-nms-row ((m2 f64-vec) (dir u8-vec) (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (w1 i64)
+  ;; 4-wide fast-skip 4-direction NMS and double threshold computing gradient orientation lazily only when m2 >= low2.
+  (def- canny-nms-row ((bbuf &f64-vec) (br0 i64) (br1 i64) (br2 i64) (mbuf &f64-vec)
+                       (ru i64) (rc i64) (rd i64) (doff i64) (x i64) (w1 i64)
                        (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= x w1)
-      dst
-      (let* ((c (fx+ rc x))
-             (v (f64-vec-ref m2 c)))
-        (if (or (not (f64> v 0.0)) (f64< v low2))
-          (canny-nms-row m2 dir ru rc rd doff (fx+ x 1) w1 low2 high2 dst)
-          (let* ((d (u8-vec-ref dir c))
-                 (n1 (cond ((fx= d 0) (f64-vec-ref m2 (fx+ rc (fx- x 1))))
-                           ((fx= d 1) (f64-vec-ref m2 (fx+ ru (fx- x 1))))
-                           ((fx= d 2) (f64-vec-ref m2 (fx+ ru x)))
-                           (t (f64-vec-ref m2 (fx+ ru (fx+ x 1))))))
-                 (n2 (cond ((fx= d 0) (f64-vec-ref m2 (fx+ rc (fx+ x 1))))
-                           ((fx= d 1) (f64-vec-ref m2 (fx+ rd (fx+ x 1))))
-                           ((fx= d 2) (f64-vec-ref m2 (fx+ rd x)))
-                           (t (f64-vec-ref m2 (fx+ rd (fx- x 1))))))
-                 (out (if (and (not (f64< v n1)) (not (f64< v n2)))
-                        (if (not (f64< v high2)) 255 128)
-                        0)))
-            (canny-nms-row m2 dir ru rc rd doff (fx+ x 1) w1 low2 high2
-                           (if (fx= out 0) dst (u8-vec-set dst (fx+ doff x) out))))))))
+    (cond
+      ((fx>= x w1) dst)
+      ((and (fx<= (fx+ x 4) w1)
+            (f64< (f64-vec-ref mbuf (fx+ rc x)) low2)
+            (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 1))) low2)
+            (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 2))) low2)
+            (f64< (f64-vec-ref mbuf (fx+ rc (fx+ x 3))) low2))
+       (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 4) w1 low2 high2 dst))
+      (t
+       (let ((v (f64-vec-ref mbuf (fx+ rc x))))
+         (if (or (not (f64> v 0.0)) (f64< v low2))
+           (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) w1 low2 high2 dst)
+           (let* ((xm (fx- x 1)) (xp (fx+ x 1))
+                  (tl (f64-vec-ref bbuf (fx+ br0 xm))) (tc (f64-vec-ref bbuf (fx+ br0 x))) (tr (f64-vec-ref bbuf (fx+ br0 xp)))
+                  (ml (f64-vec-ref bbuf (fx+ br1 xm))) (mr (f64-vec-ref bbuf (fx+ br1 xp)))
+                  (bl (f64-vec-ref bbuf (fx+ br2 xm))) (bc (f64-vec-ref bbuf (fx+ br2 x))) (br (f64-vec-ref bbuf (fx+ br2 xp)))
+                  (gx (f64+ (f64+ (f64- tr tl) (f64- br bl)) (f64* 2.0 (f64- mr ml))))
+                  (gy (f64+ (f64+ (f64- bl tl) (f64- br tr)) (f64* 2.0 (f64- bc tc))))
+                  (d (canny-dir4 gx gy))
+                  (n1 (cond ((fx= d 0) (f64-vec-ref mbuf (fx+ rc xm)))
+                            ((fx= d 1) (f64-vec-ref mbuf (fx+ ru xm)))
+                            ((fx= d 2) (f64-vec-ref mbuf (fx+ ru x)))
+                            (t (f64-vec-ref mbuf (fx+ ru xp)))))
+                  (n2 (cond ((fx= d 0) (f64-vec-ref mbuf (fx+ rc xp)))
+                            ((fx= d 1) (f64-vec-ref mbuf (fx+ rd xp)))
+                            ((fx= d 2) (f64-vec-ref mbuf (fx+ rd x)))
+                            (t (f64-vec-ref mbuf (fx+ rd xm)))))
+                  (out (if (and (not (f64< v n1)) (not (f64< v n2)))
+                         (if (not (f64< v high2)) 255 128)
+                         0)))
+             (canny-nms-row bbuf br0 br1 br2 mbuf ru rc rd doff (fx+ x 1) w1 low2 high2
+                            (if (fx= out 0) dst (u8-vec-set dst (fx+ doff x) out)))))))))
 
-  ;; Runs 4-direction NMS and double thresholding over interior rows [max(1,y), min(h-1,yend)) reading windowed m2/dir.
-  (def- canny-nms-rows ((m2 f64-vec) (dir u8-vec) (my0 i64) (w i64) (y i64) (yb i64) (ybase i64)
-                        (low2 f64) (high2 f64) (dst !u8-vec)) -> u8-vec
-    (if (fx>= y yb)
-      dst
-      (let* ((rc (fx* (fx- y my0) w))
-             ((d1 !u8-vec) (canny-nms-row m2 dir (fx- rc w) rc (fx+ rc w) (fx* (fx- y ybase) w) 1 (fx- w 1) low2 high2 dst)))
-        (canny-nms-rows m2 dir my0 w (fx+ y 1) yb ybase low2 high2 d1))))
+  ;; Strictly self-tail-recursive streaming Canny frontend (Gaussian -> ZMM Sobel -> Lazy-Dir NMS) in L2-hot rings.
+  (def- canny-stream-go ((src u8-vec) (w i64) (h i64) (y0 i64) (y i64) (yb i64)
+                         (hn i64) (bn i64) (mn i64) (all-fit bool) (slots i64) (kh f64-vec) (r i64)
+                         (low2 f64) (high2 f64) (rbuf !f64-vec) (hbuf !f64-vec) (bbuf !f64-vec)
+                         (mbuf !f64-vec) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= y yb) dst)
+      ((fx<= mn (fx+ y 1))
+       (let ((bneed (if (or (fx<= mn 0) (fx>= mn (fx- h 1))) bn (c/min-i64 h (fx+ mn 2)))))
+         (if (fx< bn bneed)
+           (let ((hneed (if all-fit h (c/min-i64 h (fx+ (fx+ bn r) 1)))))
+             (if (fx< hn hneed)
+               (let* (((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* hn w) w 0 w r 'clamp rbuf))
+                      ((h1 !f64-vec) (hconv-sym-row r1 hbuf (fx* (fxmod hn slots) w) w kh r)))
+                 (canny-stream-go src w h y0 y yb (fx+ hn 1) bn mn all-fit slots kh r low2 high2 r1 h1 bbuf mbuf dst))
+               (let (((b1 !f64-vec) (vconv-sym-row hbuf bbuf (fx* (fxand bn 3) w) w bn h slots 0 'clamp kh r)))
+                 (canny-stream-go src w h y0 y yb hn (fx+ bn 1) mn all-fit slots kh r low2 high2 rbuf hbuf b1 mbuf dst))))
+           (let* ((mo (fx* (fxmod mn 3) w))
+                  ((m1 !f64-vec)
+                   (if (or (fx<= mn 0) (fx>= mn (fx- h 1)))
+                     (c/fill-f64-span mbuf mo (fx+ mo w) 0.0)
+                     (let* (((m0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- w 1)) 0.0)))
+                       (canny-sobel-row bbuf (fx* (fxand (fx- mn 1) 3) w) (fx* (fxand mn 3) w)
+                                        (fx* (fxand (fx+ mn 1) 3) w) m0 mo 1 (fx- w 1))))))
+             (canny-stream-go src w h y0 y yb hn bn (fx+ mn 1) all-fit slots kh r low2 high2 rbuf hbuf bbuf m1 dst)))))
+      (t
+       (let (((d1 !u8-vec) (canny-nms-row bbuf (fx* (fxand (fx- y 1) 3) w) (fx* (fxand y 3) w) (fx* (fxand (fx+ y 1) 3) w)
+                             mbuf (fx* (fxmod (fx- y 1) 3) w) (fx* (fxmod y 3) w) (fx* (fxmod (fx+ y 1) 3) w)
+                             (fx* (fx- y y0) w) 1 (fx- w 1) low2 high2 dst)))
+         (canny-stream-go src w h y0 (fx+ y 1) yb hn bn mn all-fit slots kh r low2 high2 rbuf hbuf bbuf mbuf d1)))))
 
-  ;; Runs 4-direction NMS and double thresholding over rows [y, yend) reading windowed m2/dir[y - my0].
-  (def- canny-nms-win ((m2 f64-vec) (dir u8-vec) (my0 i64) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64)
-                       (low2 f64) (high2 f64) (dst !u8-vec)) -> u8-vec
-    (let ((ya (c/max-i64 y 1)) (yb (c/min-i64 yend (fx- h 1))))
+  ;; Fallback Canny NMS loop over a precomputed blur window for extreme radii where w*(2r+1) > 2M lanes.
+  (def- canny-blur-win-go ((blur f64-vec) (by0 i64) (w i64) (h i64) (y0 i64) (y i64) (yb i64) (mn i64)
+                           (low2 f64) (high2 f64) (mbuf !f64-vec) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= y yb) dst)
+      ((fx<= mn (fx+ y 1))
+       (let* ((mo (fx* (fxmod mn 3) w))
+              ((m1 !f64-vec)
+               (if (or (fx<= mn 0) (fx>= mn (fx- h 1)))
+                 (c/fill-f64-span mbuf mo (fx+ mo w) 0.0)
+                 (let* ((r0 (fx* (fx- (fx- mn 1) by0) w))
+                        ((m0 !f64-vec) (f64-vec-set (f64-vec-set mbuf mo 0.0) (fx+ mo (fx- w 1)) 0.0)))
+                   (canny-sobel-row blur r0 (fx+ r0 w) (fx+ r0 (fxshl w 1)) m0 mo 1 (fx- w 1))))))
+         (canny-blur-win-go blur by0 w h y0 y yb (fx+ mn 1) low2 high2 m1 dst)))
+      (t
+       (let* ((br0 (fx* (fx- (fx- y 1) by0) w))
+              ((d1 !u8-vec) (canny-nms-row blur br0 (fx+ br0 w) (fx+ br0 (fxshl w 1))
+                              mbuf (fx* (fxmod (fx- y 1) 3) w) (fx* (fxmod y 3) w) (fx* (fxmod (fx+ y 1) 3) w)
+                              (fx* (fx- y y0) w) 1 (fx- w 1) low2 high2 dst)))
+         (canny-blur-win-go blur by0 w h y0 (fx+ y 1) yb mn low2 high2 mbuf d1)))))
+
+  ;; Fused single-strip Canny frontend returning affine !u8-vec of strong (255) / weak (128) / zero edges for rows [y0, y1).
+  (def- canny-nms-into ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
+                        (low2 f64) (high2 f64)) -> !u8-vec
+    (let* ((ya (c/max-i64 1 y0))
+           (yb (c/min-i64 (fx- h 1) y1))
+           ((dst !u8-vec) (u8-vec-make (fx* (fx- y1 y0) w) 0)))
       (if (or (fx>= ya yb) (fx< w 3))
         dst
-        (canny-nms-rows m2 dir my0 w ya yb ybase low2 high2 dst))))
+        (let* ((all-fit (and (fx> r 0) (fx>= r h)))
+               (slots (if all-fit h (fx+ (fxshl r 1) 1))))
+          (if (fx<= (fx* slots w) 2097152)
+            (let* ((bn0 (c/max-i64 0 (fx- ya 2)))
+                   (hn0 (if all-fit 0 (c/max-i64 0 (fx- bn0 r)))))
+              (canny-stream-go src w h y0 ya yb hn0 bn0 (fx- ya 1) all-fit slots kh r low2 high2
+                               (f64-vec-make (fx+ w (fxshl r 1)) 0.0) (f64-vec-make (fx* slots w) 0.0)
+                               (f64-vec-make (fxshl w 2) 0.0) (f64-vec-make (fx* 3 w) 0.0) dst))
+            (let* ((by0 (c/max-i64 0 (fx- ya 2)))
+                   (by1 (c/min-i64 h (fx+ yb 2)))
+                   (blur (gauss-strip-f64 src w h by0 by1 kh r 'clamp)))
+              (canny-blur-win-go blur by0 w h y0 ya yb (fx- ya 1) low2 high2 (f64-vec-make (fx* 3 w) 0.0) dst)))))))
 
-  ;; Fused single-strip Canny frontend (Gaussian -> Sobel -> 4-dir NMS -> double threshold) keeping working set L2/L3 resident.
+  ;; Shared-return wrapper of canny-nms-into for pmap-vec parallel strips.
   (def- canny-nms-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                         (low2 f64) (high2 f64)) -> u8-vec
-    (let* ((my0 (c/max-i64 0 (fx- y0 1)))
-           (my1 (c/min-i64 h (fx+ y1 1)))
-           (by0 (c/max-i64 0 (fx- my0 1)))
-           (by1 (c/min-i64 h (fx+ my1 1)))
-           (blur (gauss-strip-f64 src w h by0 by1 kh r 'clamp))
-           (mn (fx* (fx- my1 my0) w))
-           (gd (canny-grad-win blur by0 w h my0 my1 my0 low2 (f64-vec-make mn 0.0) (u8-vec-make mn 0))))
-      (canny-nms-win (car gd) (cdr gd) my0 w h y0 y1 y0 0 low2 high2 (u8-vec-make (fx* (fx- y1 y0) w) 0))))
-
-  ;; Sequential tiled loop for fused Canny frontend returning an affine !u8-vec directly for zero-copy hysteresis.
-  (def- canny-seq-tiles-u ((src u8-vec) (w i64) (h i64) (y i64) (tile-h i64) (kh f64-vec) (r i64)
-                           (low2 f64) (high2 f64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= y h)
-      dst
-      (let* ((y1 (c/min-i64 (fx+ y tile-h) h))
-             (st (canny-nms-tile src w h y y1 kh r low2 high2)))
-        (canny-seq-tiles-u src w h y1 tile-h kh r low2 high2 (c/copy-u8-span dst (fx* y w) st 0 (u8-vec-len st))))))
+    (canny-nms-into src w h y0 y1 kh r low2 high2))
 
   ;; Concatenates parallel u8-vec strips directly into an affine !u8-vec for zero-copy in-place hysteresis.
   (def- concat-u8-uniq ((strips (vec u8-vec)) (i i64) (n i64) (dst !u8-vec) (off i64)) -> !u8-vec
@@ -1191,72 +1158,61 @@
       (let* ((st (vec-ref strips i)) (sl (u8-vec-len st)))
         (concat-u8-uniq strips (fx+ i 1) n (c/copy-u8-span dst off st 0 sl) (fx+ off sl)))))
 
-  ;; Four-byte word-load strong-edge seed scan skipping all-zero 4-pixel chunks in one compare before DFS hysteresis.
-  (def- canny-seed4 ((edges !u8-vec) (i i64) (px4 i64) (px i64) (stk !i32-vec) (sp i64) (w i64) (h i64)) -> !u8-vec
-    (if (fx>= i px4)
-      (canny-seed-tail edges i px stk sp w h)
-      (let ((word (u8-vec-u32-at edges i)))
-        (if (fx= word 0)
-          (canny-seed4 edges (fx+ i 4) px4 px stk sp w h)
-          (let* ((p0 (fx= (fxand word 255) 255))
-                 ((s1 !i32-vec) (if p0 (i32-vec-set stk sp i) stk))
-                 (sp1 (if p0 (fx+ sp 1) sp))
-                 (p1 (fx= (fxand (fxshr word 8) 255) 255))
-                 ((s2 !i32-vec) (if p1 (i32-vec-set s1 sp1 (fx+ i 1)) s1))
-                 (sp2 (if p1 (fx+ sp1 1) sp1))
-                 (p2 (fx= (fxand (fxshr word 16) 255) 255))
-                 ((s3 !i32-vec) (if p2 (i32-vec-set s2 sp2 (fx+ i 2)) s2))
-                 (sp3 (if p2 (fx+ sp2 1) sp2))
-                 (p3 (fx= (fxshr word 24) 255)))
-            (canny-seed4 edges (fx+ i 4) px4 px (if p3 (i32-vec-set s3 sp3 (fx+ i 3)) s3)
-                         (if p3 (fx+ sp3 1) sp3) w h))))))
+  ;; Copies i32-vec elements [i, n) into a freshly grown affine !i32-vec (auto-vectorized 16-wide ZMM).
+  (def- copy-i32-up ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-up (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Scalar tail seeding strong edges (255) before tail-calling iterative DFS hysteresis.
-  (def- canny-seed-tail ((edges !u8-vec) (i i64) (px i64) (stk !i32-vec) (sp i64) (w i64) (h i64)) -> !u8-vec
-    (cond
-      ((fx>= i px) (canny-hyst-dfs edges stk sp 0 8 w h))
-      ((fx= (u8-vec-ref edges i) 255) (canny-seed-tail edges (fx+ i 1) px (i32-vec-set stk sp i) (fx+ sp 1) w h))
-      (t (canny-seed-tail edges (fx+ i 1) px stk sp w h))))
-
-  ;; Seeds strong edges (255) into affine stk and tail-calls iterative DFS hysteresis with zero extra stack copies.
-  (def- canny-seed-and-hyst ((edges !u8-vec) (i i64) (px i64) (stk !i32-vec) (sp i64) (w i64) (h i64)) -> !u8-vec
-    (canny-seed4 edges i (fxand px (fx- 0 4)) px stk sp w h))
+  ;; Doubles an affine !i32-vec hysteresis stack preserving active entries [0, sp).
+  (def- grow-i32-stk ((stk &i32-vec) (sp i64) (cap i64)) -> !i32-vec
+    (let ((ncap (c/min-i64 (c/vision-max-vec-elems) (fx+ (fxshl cap 1) 1024))))
+      (copy-i32-up (i32-vec-make ncap 0) stk 0 sp)))
 
   ;; Returns the k-th (0..7) 8-connected neighbor offset for row width w.
   (def- nbr8-off ((k i64) (w i64)) -> i64
-    (cond
-      ((fx= k 0) (fx- (fx- 0 w) 1))
-      ((fx= k 1) (fx- 0 w))
-      ((fx= k 2) (fx+ (fx- 0 w) 1))
-      ((fx= k 3) -1)
-      ((fx= k 4) 1)
-      ((fx= k 5) (fx- w 1))
-      ((fx= k 6) w)
-      (t (fx+ w 1))))
+    (cond ((fx= k 0) (fx- (fx- 0 w) 1)) ((fx= k 1) (fx- 0 w)) ((fx= k 2) (fx+ (fx- 0 w) 1))
+          ((fx= k 3) -1) ((fx= k 4) 1) ((fx= k 5) (fx- w 1)) ((fx= k 6) w) (t (fx+ w 1))))
 
-  ;; Strictly self-tail-recursive DFS hysteresis using an explicit !i32-vec stack (O(1) stack on Wasm32).
-  (def- canny-hyst-dfs ((edges !u8-vec) (stk !i32-vec) (sp i64) (idx i64) (k i64) (w i64) (h i64)) -> !u8-vec
+  ;; Strictly self-tail-recursive division-free DFS hysteresis with dynamically grown !i32-vec stack (O(1) stack on Wasm32).
+  (def- canny-hyst-dfs ((edges !u8-vec) (stk !i32-vec) (sp i64) (cap i64) (idx i64) (k i64) (w i64)) -> !u8-vec
     (cond
       ((fx< k 8)
-       (let ((nbr (fx+ idx (nbr8-off k w))))
-         (if (fx= (u8-vec-ref edges nbr) 128)
-           (canny-hyst-dfs (u8-vec-set edges nbr 255) (i32-vec-set stk sp nbr) (fx+ sp 1) idx (fx+ k 1) w h)
-           (canny-hyst-dfs edges stk sp idx (fx+ k 1) w h))))
+       (if (fx>= sp cap)
+         (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
+                (ncap (i32-vec-len nstk)))
+           (canny-hyst-dfs edges nstk sp ncap idx k w))
+         (let ((nbr (fx+ idx (nbr8-off k w))))
+           (if (fx= (u8-vec-ref edges nbr) 128)
+             (canny-hyst-dfs (u8-vec-set edges nbr 255) (i32-vec-set stk sp nbr) (fx+ sp 1) cap idx (fx+ k 1) w)
+             (canny-hyst-dfs edges stk sp cap idx (fx+ k 1) w)))))
       ((fx<= sp 0) edges)
       (t (let* ((sp0 (fx- sp 1))
-                (nidx (i32-vec-ref stk sp0))
-                (y (fx/ nidx w))
-                (x (fx- nidx (fx* y w))))
-           (if (or (fx<= x 0) (fx>= x (fx- w 1)) (fx<= y 0) (fx>= y (fx- h 1)))
-             (canny-hyst-dfs edges stk sp0 0 8 w h)
-             (canny-hyst-dfs edges stk sp0 nidx 0 w h))))))
+                (nidx (i32-vec-ref stk sp0)))
+           (canny-hyst-dfs edges stk sp0 cap nidx 0 w)))))
 
-  ;; Clears remaining unpromoted weak edges (128 -> 0) via native u8-vec-lut256 (0->0, 128->0, 255->255).
+  ;; Seven-byte zero-skip strong-edge seed scan (skips 7 zero bytes in one u56 load) before DFS hysteresis.
+  (def- canny-seed-go ((edges !u8-vec) (i i64) (stop i64) (px7 i64) (px i64)
+                       (stk !i32-vec) (sp i64) (cap i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx>= i px) (canny-hyst-dfs edges stk sp cap 0 8 w))
+      ((and (fx>= i stop) (fx< i px7) (fx= (u8-vec-u56-at edges i) 0))
+       (canny-seed-go edges (fx+ i 7) (fx+ i 7) px7 px stk sp cap w))
+      ((fx>= sp cap)
+       (let* (((nstk !i32-vec) (grow-i32-stk stk sp cap))
+              (ncap (i32-vec-len nstk)))
+         (canny-seed-go edges i stop px7 px nstk sp ncap w)))
+      (t
+       (let ((ns (if (fx>= i stop) (c/min-i64 (fx+ i 7) px) stop)))
+         (if (fx= (u8-vec-ref edges i) 255)
+           (canny-seed-go edges (fx+ i 1) ns px7 px (i32-vec-set stk sp i) (fx+ sp 1) cap w)
+           (canny-seed-go edges (fx+ i 1) ns px7 px stk sp cap w))))))
+
+  ;; Clears remaining unpromoted weak edges (128 -> 0, 255 -> 255, 0 -> 0) via 64-wide AVX-512BW ZMM bit arithmetic.
   (def- canny-clear-weak ((edges !u8-vec) (i i64) (px i64)) -> u8-vec
-    (let ((lut (u8-vec-set (u8-vec-make 256 0) 255 255)))
-      (u8-vec-lut256 edges i edges i lut (fx- px i))))
+    (if (fx>= i px)
+      edges
+      (canny-clear-weak (u8-vec-set edges i (fxand (fx- 0 (fxand (u8-vec-ref edges i) 1)) 255)) (fx+ i 1) px)))
 
-  ;; Shared validated Canny edge detector with fused single-fork pmap-vec frontend and O(1)-stack hysteresis.
+  ;; Shared validated Canny edge detector with streaming ring-buffer ZMM frontend and O(1)-stack hysteresis.
   (def- canny-impl ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)
                     (par-p bool)) -> (res/Result GrayImg str)
     (match (c/vision-check-gray g lim)
@@ -1275,15 +1231,18 @@
                    (res/Ok (c/make-grayimg w h (u8-vec-make px 0)))
                    (let* ((low2 (f64* low low))
                           (high2 (f64* high high))
-                          ((edges !u8-vec) (if (and par-p (fx>= h 32) (fx>= px 32768))
-                                             (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 64))
-                                                    (ranges (c/make-strip-ranges h nb))
-                                                    (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                                        (canny-nms-tile src w h (car rg) (cdr rg) kh r low2 high2))
-                                                                      ranges)))
-                                               (concat-u8-uniq strips 0 (vec-len strips) (u8-vec-make px 0) 0))
-                                             (canny-seq-tiles-u src w h 0 (choose-tile-h w) kh r low2 high2 (u8-vec-make px 0))))
-                          ((tracked !u8-vec) (canny-seed-and-hyst edges 0 px (i32-vec-make px 0) 0 w h)))
+                          ((edges !u8-vec)
+                           (if (and par-p (fx>= h 32) (fx>= px 32768))
+                             (let* ((nb (c/clamp-i64 (fx/ (fx+ h 127) 128) 8 32))
+                                    (ranges (c/make-strip-ranges h nb))
+                                    (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                                        (canny-nms-tile src w h (car rg) (cdr rg) kh r low2 high2))
+                                                      ranges)))
+                               (concat-u8-uniq strips 0 (vec-len strips) (u8-vec-make px 0) 0))
+                             (canny-nms-into src w h 0 h kh r low2 high2)))
+                          (init-cap (c/min-i64 px 16384))
+                          (px7 (if (fx>= px 7) (fx- px 7) 0))
+                          ((tracked !u8-vec) (canny-seed-go edges 0 0 px7 px (i32-vec-make init-cap 0) 0 init-cap w)))
                      (res/Ok (c/make-grayimg w h (canny-clear-weak tracked 0 px)))))))))))))
 
   ;; Full Canny edge detector under explicit VisionLimits.
