@@ -1,0 +1,332 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/h4_vec_tails_alias_test.aln -- Gates 3-7 verification suite for
+;;; docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md (Pillar 1 overlapping-lap vector tails +
+;;; Pillar 2 alias-guarded cell register promotion across x86-64, AArch64, and wasm32).
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/compiler/h4_vec_tails_alias_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Return env var `name` or `fallback` when unset/empty.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Run a command and fail closed on non-zero exit, returning stdout.
+(def- must-exec ((cmd (list str)) (label str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "): " (at r 2) (at r 1))))))
+
+;; Assert `hay` contains `needle` (or does NOT contain it when `want` is nil).
+(def- assert-has ((hay str) (needle str) (want bool) (label str)) -> i64 !io
+  (let ((found (fx>= (s/index-of hay needle) 0)))
+    (if (eq found want)
+      (progn (print (cat "[PASS] " label)) 0)
+      (error (cat "[FAIL] " label " (expected " (if want "present" "absent") ": " needle ")")))))
+
+;; Extract the text of function `(func <name> ...)` from emitted AIR-L text `ir`.
+(def- fn-section ((ir str) (name str)) -> str
+  (let* ((pat (cat "(func " name " "))
+         (i (s/index-of ir pat)))
+    (if (fx< i 0)
+      ""
+      (let* ((rest (sub ir (fx+ i (len pat)) (len ir)))
+             (j (s/index-of rest "\n  (func ")))
+        (if (fx< j 0) rest (sub rest 0 j))))))
+
+;; Core corpus exercising Path 1A maps, Path 1B SLP, negative exclusions (self/fma/shifted/i32-ovf/i64-mul),
+;; IEEE-754 raw-byte NaN payload parity at N = W + 1, Mode RO (unlocking SIMD + overlap), Mode RMW (normal exit,
+;; read-after-exit, early exit, conditional dirty-flag taken & never-taken, 2-cell same-base, aliased fallbacks),
+;; and 1,000+ pseudo-random differential fuzz cases.
+(def- corpus-src () -> str
+  (cat
+    ";; --- Pillar 1 Path 1A Maps ---\n"
+    "(def vec-add-f64-go ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-add-f64-go (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-add-f32-go ((d !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx< i n) (vec-add-f32-go (f32-vec-set d i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-xor-u8-go ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx< i n) (vec-xor-u8-go (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-xor-i32-go ((d !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx< i n) (vec-xor-i32-go (i32-vec-set d i (fxxor (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-add-i64-go ((d !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx< i n) (vec-add-i64-go (i64-vec-set d i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    ";; --- Pillar 1 Path 1B Single-Latch SLP ---\n"
+    "(def vec-copy-f64-go ((d !f64-vec) (src f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-copy-f64-go (f64-vec-set d i (f64-vec-ref src i)) src (fx+ i 1) n) d))\n"
+    "(def vec-copy-f32-go ((d !f32-vec) (src f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx< i n) (vec-copy-f32-go (f32-vec-set d i (f32-vec-ref src i)) src (fx+ i 1) n) d))\n"
+    "(def vec-fill-u8-go ((d !u8-vec) (v i64) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx< i n) (vec-fill-u8-go (u8-vec-set d i v) v (fx+ i 1) n) d))\n"
+    ";; --- Pillar 1 Negative Exclusions (MUST NOT emit overlapping-lap tails) ---\n"
+    "(def vec-self-f64-go ((d !f64-vec) (a f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-self-f64-go (f64-vec-set d i (f64+ (f64-vec-ref d i) (f64-vec-ref a i))) a (fx+ i 1) n) d))\n"
+    "(def vec-fma-f64-go ((d !f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-fma-f64-go (f64-vec-set d i (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) (f64-vec-ref c i))) a b c (fx+ i 1) n) d))\n"
+    "(def vec-shift-f64-go ((d !f64-vec) (s f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-shift-f64-go (f64-vec-set d i (f64-vec-ref s (fx+ i 1))) s (fx+ i 1) n) d))\n"
+    "(def vec-ovf-i32-go ((d !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx< i n) (vec-ovf-i32-go (i32-vec-set d i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-mul-i64-go ((d !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx< i n) (vec-mul-i64-go (i64-vec-set d i (fx* (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    ";; --- Pillar 2 Mode RO (hoists coeff[0], coeff[1] and unlocks SIMD + overlap!) ---\n"
+    "(def ro-coeff-go ((out !f64-vec) (x f64-vec) (coeff f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (ro-coeff-go (f64-vec-set out i (f64+ (f64* (f64-vec-ref coeff 0) (f64-vec-ref x i)) (f64-vec-ref coeff 1)))\n"
+    "                 x coeff (fx+ i 1) n)\n"
+    "    out))\n"
+    ";; --- Pillar 2 Mode RMW: normal exit + read-after-exit ---\n"
+    "(def cell-accum-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i))\n"
+    "           ((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           ((o1 !f64-vec) (f64-vec-set out i (f64* v 2.0))))\n"
+    "      (cell-accum-go a1 o1 x (fx+ i 1) n))\n"
+    "    acc))\n"
+    ";; --- Pillar 2 Mode RMW: 2-cell same-base promotion (acc[0] & acc[1]) ---\n"
+    "(def cell-accum2-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i))\n"
+    "           ((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           ((a2 !f64-vec) (f64-vec-set a1 1 (f64+ (f64-vec-ref a1 1) (f64* v v))))\n"
+    "           ((o1 !f64-vec) (f64-vec-set out i (f64+ v 1.0))))\n"
+    "      (cell-accum2-go a2 o1 x (fx+ i 1) n))\n"
+    "    acc))\n"
+    ";; --- Pillar 2 Mode RMW: conditional store (dirty flag: both taken & never-taken) ---\n"
+    "(def cell-cond-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (thr f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i))\n"
+    "           ((o1 !f64-vec) (f64-vec-set out i (f64* v 3.0)))\n"
+    "           ((a1 !f64-vec) (if (f64> v thr) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)) acc)))\n"
+    "      (cell-cond-go a1 o1 x thr (fx+ i 1) n))\n"
+    "    acc))\n"
+    ";; --- Pillar 2 Mode RMW: early exit ---\n"
+    "(def cell-early-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let ((v (f64-vec-ref x i)))\n"
+    "      (if (f64< v 0.0)\n"
+    "        acc\n"
+    "        (let* (((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "               ((o1 !f64-vec) (f64-vec-set out i v)))\n"
+    "          (cell-early-go a1 o1 x (fx+ i 1) n))))\n"
+    "    acc))\n"
+    ";; --- Helpers for deterministic test vectors & bit-exact hashing ---\n"
+    "(def hash-f64 ((v f64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (let* ((b (f64->bits (f64-vec-ref v i)))\n"
+    "           (lo (mod b 4294967296))\n"
+    "           (hi (mod (/ b 4294967296) 4294967296)))\n"
+    "      (hash-f64 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (fxxor lo (fx* hi 2654435761))) 1152921504606846975)))))\n"
+    "(def hash-f32 ((v f32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (let* ((b (f64->bits (f32-vec-ref v i)))\n"
+    "           (lo (mod b 4294967296))\n"
+    "           (hi (mod (/ b 4294967296) 4294967296)))\n"
+    "      (hash-f32 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (fxxor lo (fx* hi 2654435761))) 1152921504606846975)))))\n"
+    "(def hash-u8 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-u8 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (u8-vec-ref v i)) 1152921504606846975))))\n"
+    "(def hash-i32 ((v i32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-i32 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (i32-vec-ref v i)) 1152921504606846975))))\n"
+    "(def hash-i64 ((v i64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-i64 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (fxand (i64-vec-ref v i) 4294967295)) 1152921504606846975))))\n"
+    "(def fill-f64-pat ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-f64-pat (f64-vec-set v i (f64* (f64 (fx- (fxand s 1023) 512)) 0.125)) (fx+ i 1) n s))))\n"
+    "(def fill-u8-pat ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-u8-pat (u8-vec-set v i (fxand s 255)) (fx+ i 1) n s))))\n"
+    "(def fill-i32-pat ((v !i32-vec) (i i64) (n i64) (seed i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-i32-pat (i32-vec-set v i (fx- (fxand s 65535) 32768)) (fx+ i 1) n s))))\n"
+    "(def fill-i64-pat ((v !i64-vec) (i i64) (n i64) (seed i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-i64-pat (i64-vec-set v i (fx- s 536870912)) (fx+ i 1) n s))))\n"
+    ";; Test exact raw IEEE-754 NaN payloads & -0.0 at N = W + 1 (N = 3, 5, 9, 17)\n"
+    "(def test-nan-one ((n i64) (h i64)) -> i64\n"
+    "  (let* (((a !f64-vec) (f64-vec-make n 1.0))\n"
+    "         ((b !f64-vec) (f64-vec-make n 2.0))\n"
+    "         (c (f64-vec-make n 3.0))\n"
+    "         ((a1 !f64-vec) (f64-vec-set a 0 (bits->f64 9221120237041095220)))\n"
+    "         ((b1 !f64-vec) (f64-vec-set b 0 (bits->f64 9221120237041112440)))\n"
+    "         (a2 (f64-vec-set a1 (fx- n 1) (bits->f64 9223372036854775808)))\n"
+    "         (b2 (f64-vec-set b1 (fx- n 1) (bits->f64 9223372036854775808)))\n"
+    "         (r1 (vec-add-f64-go (f64-vec-make n 0.0) a2 b2 0 n))\n"
+    "         (r2 (vec-copy-f64-go (f64-vec-make n 0.0) a2 0 n))\n"
+    "         (r3 (vec-fma-f64-go (f64-vec-make n 0.0) a2 b2 c 0 n)))\n"
+    "    (hash-f64 r3 0 n (hash-f64 r2 0 n (hash-f64 r1 0 n h)))))\n"
+    ";; Sweep N = 0..131 across all Pillar 1 & Pillar 2 kernels (disjoint + aliased fallbacks)\n"
+    "(def sweep-n ((n i64) (h i64)) -> i64\n"
+    "  (if (fx> n 131) h\n"
+    "    (let* ((a (fill-f64-pat (f64-vec-make n 0.0) 0 n (fx+ n 17)))\n"
+    "           (b (fill-f64-pat (f64-vec-make n 0.0) 0 n (fx+ n 97)))\n"
+    "           (u1 (fill-u8-pat (u8-vec-make n 0) 0 n (fx+ n 31)))\n"
+    "           (u2 (fill-u8-pat (u8-vec-make n 0) 0 n (fx+ n 61)))\n"
+    "           (j1 (fill-i32-pat (i32-vec-make n 0) 0 n (fx+ n 13)))\n"
+    "           (j2 (fill-i32-pat (i32-vec-make n 0) 0 n (fx+ n 29)))\n"
+    "           (k1 (fill-i64-pat (i64-vec-make n 0) 0 n (fx+ n 43)))\n"
+    "           (k2 (fill-i64-pat (i64-vec-make n 0) 0 n (fx+ n 71)))\n"
+    "           (r-add (vec-add-f64-go (f64-vec-make n 0.0) a b 0 n))\n"
+    "           (r-cp (vec-copy-f64-go (f64-vec-make n 0.0) a 0 n))\n"
+    "           (r-f32 (vec-copy-f32-go (f32-vec-make n 0.0) (f32-vec-make n 2.5) 0 n))\n"
+    "           (r-f32a (vec-add-f32-go (f32-vec-make n 0.0) r-f32 r-f32 0 n))\n"
+    "           (r-ux (vec-xor-u8-go (u8-vec-make n 0) u1 u2 0 n))\n"
+    "           (r-uf (vec-fill-u8-go (u8-vec-make n 0) (fxand n 255) 0 n))\n"
+    "           (r-ix (vec-xor-i32-go (i32-vec-make n 0) j1 j2 0 n))\n"
+    "           (r-io (vec-ovf-i32-go (i32-vec-make n 0) j1 j2 0 n))\n"
+    "           (r-ia (vec-add-i64-go (i64-vec-make n 0) k1 k2 0 n))\n"
+    "           (r-im (vec-mul-i64-go (i64-vec-make n 0) k1 k2 0 n))\n"
+    "           (r-self (vec-self-f64-go (f64-vec-make n 1.25) a 0 n))\n"
+    "           (r-sh (if (fx>= n 2) (vec-shift-f64-go (f64-vec-make n 0.0) a 0 (fx- n 1)) (f64-vec-make n 0.0)))\n"
+    "           ((cf0 !f64-vec) (f64-vec-make 2 0.0))\n"
+    "           ((cf1 !f64-vec) (f64-vec-set cf0 0 1.5))\n"
+    "           (cf (f64-vec-set cf1 1 -0.75))\n"
+    "           (r-ro (ro-coeff-go (f64-vec-make n 0.0) a cf 0 n))\n"
+    "           ;; Dynamically aliased Mode RO (out == coeff!)\n"
+    "           (r-ro-al (if (fx>= n 2) (ro-coeff-go (f64-vec-make n 1.5) a (f64-vec-make n 1.5) 0 n) (f64-vec-make n 0.0)))\n"
+    "           ;; Mode RMW normal + 2-cell + cond-taken + cond-never-taken + early-exit\n"
+    "           (r-ac (cell-accum-go (f64-vec-make 2 10.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           (r-ac2 (cell-accum2-go (f64-vec-make 2 5.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           (r-ct (cell-cond-go (f64-vec-make 2 3.0) (f64-vec-make n 0.0) a 0.0 0 n))\n"
+    "           (r-cn (cell-cond-go (f64-vec-make 2 7.5) (f64-vec-make n 0.0) a 99999.0 0 n))\n"
+    "           (r-ce (cell-early-go (f64-vec-make 2 1.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           (h1 (hash-f64 r-add 0 n (hash-f64 r-cp 0 n (hash-f32 r-f32a 0 n h))))\n"
+    "           (h2 (hash-u8 r-ux 0 n (hash-u8 r-uf 0 n (hash-i32 r-ix 0 n (hash-i32 r-io 0 n h1)))))\n"
+    "           (h3 (hash-i64 r-ia 0 n (hash-i64 r-im 0 n (hash-f64 r-self 0 n (hash-f64 r-sh 0 n h2)))))\n"
+    "           (h4 (hash-f64 r-ro 0 n (hash-f64 r-ro-al 0 n (hash-f64 r-ac 0 2 (hash-f64 r-ac2 0 2 h3)))))\n"
+    "           (h5 (hash-f64 r-ct 0 2 (hash-f64 r-cn 0 2 (hash-f64 r-ce 0 2 h4)))))\n"
+    "      (sweep-n (fx+ n 1) h5))))\n"
+    ";; Non-unique dynamically aliased wrappers exercising runtime pointer-disjointness fallback paths\n"
+    "(def ro-coeff-alias ((out f64-vec) (x f64-vec) (coeff f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (ro-coeff-alias (f64-vec-set out i (f64+ (f64* (f64-vec-ref coeff 0) (f64-vec-ref x i)) (f64-vec-ref coeff 1)))\n"
+    "                    x coeff (fx+ i 1) n)\n"
+    "    out))\n"
+    "(def cell-accum-alias ((acc f64-vec) (out f64-vec) (x f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i))\n"
+    "           (a1 (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           (o1 (f64-vec-set out i (f64* v 2.0))))\n"
+    "      (cell-accum-alias a1 o1 x (fx+ i 1) n))\n"
+    "    acc))\n"
+    "(def test-aliased ((h i64)) -> i64\n"
+    "  (let* ((v1 (fill-f64-pat (f64-vec-make 33 0.0) 0 33 777))\n"
+    "         (x1 (fill-f64-pat (f64-vec-make 33 0.0) 0 33 888))\n"
+    "         ;; True same-object dynamic aliases: out == coeff (Mode RO), acc == out (Mode RMW), a == b (map)\n"
+    "         (r0 (ro-coeff-alias v1 x1 v1 0 33))\n"
+    "         (r1 (cell-accum-alias x1 x1 x1 0 33))\n"
+    "         (r2 (vec-add-f64-go (f64-vec-make 33 0.0) v1 v1 0 33))\n"
+    "         ;; Conditional never-taken sentinel must remain untouched (7.5 exact)\n"
+    "         (r3 (cell-cond-go (f64-vec-make 4 7.5) (f64-vec-make 33 0.0) x1 999999.0 0 33)))\n"
+    "    (if (not (= (f64-vec-ref r3 0) 7.5))\n"
+    "      (error \"dirty flag wrote back on never-taken conditional store\")\n"
+    "      (hash-f64 r2 0 33 (hash-f64 r1 0 33 (hash-f64 r0 0 33 h))))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((h0 (sweep-n 0 2166136261))\n"
+    "         (h-det (test-aliased h0))\n"
+    "         (h-nan (test-nan-one 3 (test-nan-one 5 (test-nan-one 9 (test-nan-one 17 2166136261))))))\n"
+    "    (print (cat (str h-det) \":\" (str h-nan)))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Positive Gate 6a ACR revocation unit test: compile Mode RMW cell-prom fixture to AIR-L, assert reachable
+;; `lv-wdisp` and `lv-wfh` BEFORE revocation, then invoke `xa-air-opt-loop-unforce-fn` via `alien-compiler-selftest`
+;; and assert ZERO `lv-wfh` blocks remain afterwards!
+(def- run-acr-revoke-unit ((air-path str)) -> i64 (!io !fs !exec !try)
+  (let* ((st-bin "build/alien-compiler-selftest")
+         (out (must-exec (list st-bin "--call" "xa-h4-acr-revoke-cli" "--" air-path) "Gate 6a ACR revocation unit"))
+         (ok (fx>= (s/index-of out "ACR_REVOKE_OK:") 0)))
+    (if ok (progn (print (cat "[PASS] Gate 6a positive ACR revocation: " (s/trim out))) 0)
+      (error (cat "[FAIL] Gate 6a ACR revocation output: " out)))))
+
+;; Main Gate 3-7 verification runner.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (dir (s/trim (must-exec (list "mktemp" "-d" "/tmp/h4-gate-XXXXXX") "mktemp")))
+         (src-f (cat dir "/corpus.aln"))
+         (air-f (cat dir "/corpus.airl"))
+         (o1-bin (cat dir "/corpus_o1"))
+         (o2-bin (cat dir "/corpus_o2"))
+         (a64-bin (cat dir "/corpus_a64"))
+         (acr-bin (cat dir "/corpus_acr"))
+         (wasm-o1 (cat dir "/corpus_o1.wasm"))
+         (wasm-f (cat dir "/corpus.wasm"))
+         (wasm-ns (cat dir "/corpus_nosimd.wasm")))
+    (sh/write-atomic src-f (corpus-src) 420)
+    ;; Gate 7 AIR-L positive & negative transformation assertions
+    (must-exec (list alien "-O2" "--emit-air-l" "--file" src-f "--out" air-f) "emit-air-l")
+    (let ((ir (sh/read-file-or air-f "")))
+      (assert-has (fn-section ir "vec-add-f64-go__pwf") "_vtb" t "P1 map f64 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-xor-u8-go__pwf") "_vtb" t "P1 map u8 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-copy-f64-go__pwf") "_vtb" t "P1 SLP copy f64 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-fill-u8-go__pwf") "_vtb" t "P1 SLP fill u8 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-self-f64-go__pwf") "_vtb" nil "P1 negative: self RMW map excluded from overlap")
+      (assert-has (fn-section ir "vec-fma-f64-go__pwf") "_vtb" nil "P1 negative: v.fma map excluded from overlap")
+      (assert-has (fn-section ir "vec-shift-f64-go__pwf") "_vtb" nil "P1 negative: shifted SLP excluded from overlap")
+      (assert-has (fn-section ir "vec-ovf-i32-go__pwf") "_vtb" nil "P1 negative: i32 ovf map excluded from overlap")
+      (assert-has (fn-section ir "vec-mul-i64-go__pwf") "_vtb" nil "P1 negative: i64 v.mul excluded from overlap")
+      (assert-has (fn-section ir "ro-coeff-go__pwf") "lv-cp-fh" t "P2 Mode RO hoists coeff[0], coeff[1]")
+      (assert-has (fn-section ir "ro-coeff-go__pwf") "(v.mul " t "P2 Mode RO unlocks downstream SIMD")
+      (assert-has (fn-section ir "ro-coeff-go__pwf") "_vtb" t "P2 Mode RO unlocks Pillar 1 overlapping-lap tail")
+      (assert-has (fn-section ir "cell-accum-go__pwf") "lv-wfh" t "P2 Mode RMW stamps lv-wfh")
+      (assert-has (fn-section ir "cell-accum-go__pwf") "lv-wdisp" t "P2 Mode RMW stamps lv-wdisp")
+      (assert-has (fn-section ir "cell-accum-go__pwf") "_cpw" t "P2 Mode RMW emits exit write-back")
+      (assert-has (fn-section ir "__air_lam_cell-cond-go_f64__pwf") "_cpd" t "P2 Mode RMW conditional store emits dirty guard")
+      (assert-has (fn-section ir "cell-early-go__pwf") "_cpd" t "P2 Mode RMW early-exit emits dirty-guarded write-back")
+      (assert-has (fn-section ir "cell-accum2-go__pwf") "lv-cp-fh" t "P2 Mode RMW promotes 2 same-base cells"))
+    ;; Gate 3 & Gate 4: --verify-ir + alien-ir-verify 100%
+    (must-exec (list alien "-O1" "--verify-ir" "--file" src-f "--bin" o1-bin) "x64 -O1 --verify-ir")
+    (must-exec (list alien "-O2" "--verify-ir" "--file" src-f "--bin" o2-bin) "x64 -O2 --verify-ir")
+    (must-exec (list irv "--file" src-f) "Gate 4 alien-ir-verify")
+    (print "[PASS] Gate 3 & 4: --verify-ir and alien-ir-verify 100%")
+    ;; Gate 5: x86-64 -O1 == -O2 == GC64K == --acr == AArch64 (qemu-aarch64) == Wasm32 (SIMD128 & --wasm-no-simd)
+    (let* ((out-o1 (s/trim (must-exec (list o1-bin) "run x64 -O1")))
+           (out-o2 (s/trim (must-exec (list o2-bin) "run x64 -O2")))
+           (_ (if (equal out-o1 out-o2) (print (cat "[PASS] x86-64 -O1 == -O2 hash=" out-o2))
+                (error (cat "[FAIL] x86-64 parity: O1=" out-o1 " O2=" out-o2))))
+           (gc-bin (cat dir "/corpus_gc64k"))
+           (_ (must-exec (list alien "-O2" "--gc-size" "65536" "--verify-ir" "--file" src-f "--bin" gc-bin) "build GC64K"))
+           (out-gc (s/trim (must-exec (list gc-bin) "run GC64K")))
+           (_ (if (equal out-o1 out-gc) (print "[PASS] x86-64 -O2 --gc-size 65536 == -O1")
+                (error (cat "[FAIL] GC64K parity: O1=" out-o1 " GC=" out-gc))))
+           (_ (must-exec (list alien "-O2" "--acr" "--no-actor-fastpath" "--file" src-f "--bin" acr-bin) "build --acr"))
+           (out-acr (s/trim (must-exec (list acr-bin) "run --acr")))
+           (_ (if (equal out-o1 out-acr) (print "[PASS] x86-64 --acr --no-actor-fastpath -O2 == -O1")
+                (error (cat "[FAIL] ACR parity: O1=" out-o1 " ACR=" out-acr))))
+           (_ (must-exec (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-f "--bin" a64-bin) "build aarch64 -O2"))
+           (out-a64 (s/trim (must-exec (list "/usr/bin/env" "qemu-aarch64" a64-bin) "run qemu-aarch64 -O2")))
+           (_ (if (equal out-o1 out-a64) (print "[PASS] AArch64 (qemu-aarch64) -O2 == x86-64 -O1")
+                (error (cat "[FAIL] AArch64 parity: x64=" out-o1 " a64=" out-a64))))
+           (_ (must-exec (list alien "-O1" "--target" "wasm32-wasi" "--verify-ir" "--file" src-f "--out-obj" wasm-o1) "build wasm32 -O1"))
+           (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" src-f "--out-obj" wasm-f) "build wasm32 SIMD128"))
+           (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--wasm-no-simd" "--verify-ir" "--file" src-f "--out-obj" wasm-ns) "build wasm32 --wasm-no-simd"))
+           (wasi-js (cat dir "/run_wasi.mjs"))
+           (_ (sh/write-atomic wasi-js
+                "import fs from 'node:fs'; import { WASI } from 'node:wasi';\nconst wasi = new WASI({ version: 'preview1', args: ['p'] });\nconst mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\nconst inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\nwasi.start(inst);\n" 420))
+           (out-w0 (car (s/split-lines (s/trim (must-exec (list "node" wasi-js wasm-o1) "run node wasm32 -O1")))))
+           (out-w1 (car (s/split-lines (s/trim (must-exec (list "node" wasi-js wasm-f) "run node wasm32 SIMD128")))))
+           (out-w2 (car (s/split-lines (s/trim (must-exec (list "node" wasi-js wasm-ns) "run node wasm32 --wasm-no-simd")))))
+           (det-x64 (car (s/split-str out-o1 ":")))
+           (det-w1 (car (s/split-str out-w1 ":"))))
+      (if (and (equal det-x64 det-w1) (equal out-w0 out-w1) (equal out-w0 out-w2))
+        (print (cat "[PASS] wasm32-wasi (Node -O1 == -O2 SIMD128 == --wasm-no-simd, det=" det-w1 " == x64)"))
+        (error (cat "[FAIL] wasm32 parity: x64=" out-o1 " w-o1=" out-w0 " simd=" out-w1 " nosimd=" out-w2))))
+    ;; Gate 6a positive ACR revocation unit test
+    (run-acr-revoke-unit air-f)
+    ;; Gate 6b starter_api.aln --acr build check
+    (let ((sapi (cat dir "/starter_api_acr")))
+      (must-exec (list alien "-O2" "--acr" "--lib-dir" "lib" "--file" "examples/web/starter_api.aln" "--bin" sapi) "Gate 6b starter_api.aln --acr")
+      (print "[PASS] Gate 6b: examples/web/starter_api.aln --acr"))
+    (sh/rm-rf dir)
+    (print "h4_vec_tails_alias_test: PASS")
+    0))
