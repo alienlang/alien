@@ -851,12 +851,14 @@
           (stencil-run-end ap ai i0 k0 w (fx+ i 1) n)
           i))))
 
-  ;; Records run r as rows [s, e) of kind w (0 = CSR, >0 variable dia) at ob / db.
-  (def- plan-put-run ((runs !i32-vec) (r i64) (s i64) (e i64) (w i64) (ob i64) (db i64)) -> !i32-vec
-    (let ((b (fx* r 5)))
-      (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set runs b s) (fx+ b 1) e) (fx+ b 2) w)
-                                (fx+ b 3) ob)
-                   (fx+ b 4) db)))
+  ;; Non-acyclic run recorder writing 5 fields of run r (r at param #0 avoids __pwf clone and 6x inline expansion).
+  (def- plan-put-run ((r i64) (runs !i32-vec) (s i64) (e i64) (w i64) (ob i64) (db i64) (tag str)) -> !i32-vec
+    (if (fx< (len tag) 0)
+      (plan-put-run r runs s e w ob db tag)
+      (let ((b (fx* r 5)))
+        (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set runs b s) (fx+ b 1) e) (fx+ b 2) w)
+                                  (fx+ b 3) ob)
+                     (fx+ b 4) db))))
 
   ;; Stores row i0's offsets col - row (entries from k0) at offs[ob + j] for lanes j..w-1.
   (def- plan-copy-offs ((ai i32-vec) (k0 i64) (i0 i64) (offs !i32-vec) (ob i64) (j i64) (w i64)) -> !i32-vec
@@ -877,16 +879,16 @@
                    (runs !i32-vec) (offs !i32-vec) (dia !f64-vec)) -> SpOp
     (if (fx>= i n)
       (let ((e32 (i32-vec-make 0 0)))
-        (if (fx< gs n) (make-spop a (plan-put-run runs r gs n 0 0 0) offs dia e32 (fx+ r 1)) (make-spop a runs offs dia e32 r)))
+        (if (fx< gs n) (make-spop a (plan-put-run r runs gs n 0 0 0 "") offs dia e32 (fx+ r 1)) (make-spop a runs offs dia e32 r)))
       (let* ((ap (csrmatrix-indptr a)) (ai (csrmatrix-indices a)) (ad (csrmatrix-data a))
              (k0 (i32-vec-ref ap i)) (w (fx- (i32-vec-ref ap (fx+ i 1)) k0))
              (e (if (and (fx>= w 2) (fx<= w 8)) (stencil-run-end ap ai i k0 w (fx+ i 1) n) i)))
         (if (fx>= (fx- e i) 8)
           (let* ((open-p (fx< gs i))
-                 ((r1 !i32-vec) (if open-p (plan-put-run runs r gs i 0 0 0) runs))
+                 ((r1 !i32-vec) (if open-p (plan-put-run r runs gs i 0 0 0 "") runs))
                  (rr (if open-p (fx+ r 1) r)))
             (plan-scan a n e e (fx+ rr 1) (fx+ ob w) (fx+ db (fx* w (fx- e i)))
-                       (plan-put-run r1 rr i e w ob db) (plan-copy-offs ai k0 i offs ob 0 w)
+                       (plan-put-run rr r1 i e w ob db "") (plan-copy-offs ai k0 i offs ob 0 w)
                        (plan-copy-dia ap ad dia db i e w i 0)))
           (plan-scan a n (fx+ i 1) gs r ob db runs offs dia)))))
 
@@ -1005,43 +1007,38 @@
              ((sd1 !f64-vec) (sell12-fill-slice-d ap ad ord sd r 0 w)))
         (sell12-fill-slices ap ai ad ord sp si1 sd1 (fx+ s 1) ns))))
 
-  ;; Non-acyclic, ret-sroa-opaque degree-sorted SELL-12 SpOp builder (no i64 params -> zero xfn clone).
-  (def- build-sell12-spop ((a CsrMatrix) (tag str)) -> SpOp
-    (cond
-      ((fx< (len tag) 0)
-       (at (vec (make-spop a (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) 0)) 0))
-      ((fx< (len tag) -1) (build-sell12-spop a tag))
-      (t
-       (let* ((n (csrmatrix-nrows a))
-              (ap (csrmatrix-indptr a))
-              (nnz (i32-vec-ref ap n))
-              ((cnt !i32-vec) (prefix-sum (sell8-deg-count ap (i32-vec-make 259 0) 0 n) 1 258))
-              (n-nz (i32-vec-ref cnt 257))
-              (ord (sell8-deg-place ap cnt (i32-vec-make n 0) 0 n))
-              (ns-max (fx/ n-nz 12))
-              (b0 (fx+ nnz (fx+ (fxshr nnz 2) 96)))
-              (budget (if (fx> b0 (sparse-max-nnz)) (sparse-max-nnz) b0))
-              (ps (sell12-plan-ptrs ap ord (i32-vec-make (fx+ ns-max 1) 0) 0 ns-max 0 budget))
-              (sp (at ps 0)) (ns (at ps 1)) (tot (at ps 2)))
-         (if (fx<= ns 0)
-           (make-spop a (plan-put-run (i32-vec-make 5 0) 0 0 n 0 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) 1)
-           (let ((pr (sell12-fill-slices ap (csrmatrix-indices a) (csrmatrix-data a) ord sp
-                                         (i32-vec-make tot 0) (f64-vec-make tot 0.0) 0 ns)))
-             (make-spop a sp (car pr) (cdr pr) ord (fx- -1 ns))))))))
+  ;; Single-run CSR fallback SpOp for matrices without stencil runs or SELL-12 eligibility.
+  (def- make-csr-spop ((a CsrMatrix) (n i64)) -> SpOp
+    (let ((e32 (i32-vec-make 0 0)))
+      (make-spop a (plan-put-run 0 (i32-vec-make 5 0) 0 n 0 0 0 "") e32 (f64-vec-make 0 0.0) e32 1)))
 
-  ;; Non-acyclic raw SpOp builder without checking a's cached seal.
+  ;; Raw SpOp builder without checking a's cached seal (SELL-12 path inlined directly to avoid duplicate __air_u_ twin).
   (def- build-spop-fresh ((a CsrMatrix)) -> SpOp
     (let* ((n (csrmatrix-nrows a)) (e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0)))
       (cond
         ((fx<= n 0) (make-spop a e32 e32 e64 e32 0))
-        ((fx> n 4194304) (make-spop a (plan-put-run (i32-vec-make 5 0) 0 0 n 0 0 0) e32 e64 e32 1))
+        ((fx> n 4194304) (make-csr-spop a n))
         ((has-stencil-run8? (csrmatrix-indptr a) 0 n 0 0)
          (plan-scan a n 0 0 0 0 0 (i32-vec-make (fx* 5 (fx+ (fx/ n 4) 2)) 0) (i32-vec-make n 0)
                     (f64-vec-make (i32-vec-ref (csrmatrix-indptr a) n) 0.0)))
         ((and (fx>= n 64) (fx> (csrmatrix-ncols a) 0)
               (fx>= (i32-vec-ref (csrmatrix-indptr a) n) (fxshl n 3)))
-         (build-sell12-spop a ""))
-        (t (make-spop a (plan-put-run (i32-vec-make 5 0) 0 0 n 0 0 0) e32 e64 e32 1)))))
+         (let* ((ap (csrmatrix-indptr a))
+                (nnz (i32-vec-ref ap n))
+                ((cnt !i32-vec) (prefix-sum (sell8-deg-count ap (i32-vec-make 259 0) 0 n) 1 258))
+                (n-nz (i32-vec-ref cnt 257))
+                (ord (sell8-deg-place ap cnt (i32-vec-make n 0) 0 n))
+                (ns-max (fx/ n-nz 12))
+                (b0 (fx+ nnz (fx+ (fxshr nnz 2) 96)))
+                (budget (if (fx> b0 (sparse-max-nnz)) (sparse-max-nnz) b0))
+                (ps (sell12-plan-ptrs ap ord (i32-vec-make (fx+ ns-max 1) 0) 0 ns-max 0 budget))
+                (sp (at ps 0)) (ns (at ps 1)) (tot (at ps 2)))
+           (if (fx<= ns 0)
+             (make-csr-spop a n)
+             (let ((pr (sell12-fill-slices ap (csrmatrix-indices a) (csrmatrix-data a) ord sp
+                                           (i32-vec-make tot 0) (f64-vec-make tot 0.0) 0 ns)))
+               (make-spop a sp (car pr) (cdr pr) ord (fx- -1 ns))))))
+        (t (make-csr-spop a n)))))
 
   ;; Attaches a direct proof record to a validated canonical CsrMatrix when nrows >= 64 (avoids overhead on tiny matrices).
   (def- maybe-plan ((a CsrMatrix)) -> CsrMatrix
