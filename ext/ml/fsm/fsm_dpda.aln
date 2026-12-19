@@ -1627,6 +1627,8 @@
               (un-len (ffi-read-i64-fx gmem (L/GH_LEN_UNC_POOL))))
          (cond
            ((or (fx< tot (L/GH_HDR_SIZE)) (fx> tot gcap)) (L/ERR_BUFFER))
+           ((or (fx> tot (L/MAX_ARENA_OFF)) (fx> dn-len (L/MAX_DENSE_POOL_BYTES))
+                (fx> sp-len (L/MAX_SPARSE_POOL_LEN))) (L/ERR_LIMIT))
            ((or (fx< nr 1) (fx> nr (L/MAX_RULES)) (fx< ns 1) (fx> ns (L/MAX_STATES))
                 (fx< k 1) (fx> k (L/MAX_CLASSES)) (fx< pmax 0) (fx> pmax (L/MAX_PMAX))
                 (not (fx= w64 (L/mask-words-u64 v))) (not (fx= w32 (L/mask-words-u32 v)))

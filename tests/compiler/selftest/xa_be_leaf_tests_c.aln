@@ -2353,7 +2353,10 @@
                                "   (= (kw i64) (l.val.bits k)) (= (ks i64) (l.sar kw (i 3))) (= (km i64) (l.and ks (i 63)))"
                                "   (= (sh i64) (l.shl (i 8) km)) (= (orv i64) (l.or bt sh)) (= (res i64) (l.shr orv (i 3)))"
                                "   (= (r2 i64) (l.shl res (i 3))) (= (rv val) (l.fix.word r2)) (ret rv))))") "f"))
-         (r12-oob-ref (xa-be-leaf-rw-r12-opt (xa-be-leaf-rw-of-fn f-r12-vsh-oob '(("b" . "i32") ("k" . "i32")) "i32") "sh" t)))
+         (r12-oob-ref (xa-be-leaf-rw-r12-opt (xa-be-leaf-rw-of-fn f-r12-vsh-oob '(("b" . "i32") ("k" . "i32")) "i32") "sh" t))
+         (sp342-xs (list '(3 5 -8 1) '(342 0 5 -8) '(95 1 5 -16) '(388 2 5 -24)))
+         (sp342-rm (xa-be-x64-leaf-remap-spills sp342-xs -40 nil))
+         (sp342-v (vec '(342 0 5 -8) '(342 6 5 -8) '(339 0 5 -8) '(340 5 -8 0) '(210 0 5 1 0 0 4) '(211 5 1 0 0 0 4))))
     (list
       (list "pre-bail-splice-strict-pre-cuts-bad" (and (not (null sp-pre)) (xa-be-leaf-ub-verify-air-p sp-pre nil)) t)
       (list "pre-bail-splice-strict-pre-unifies-t2" (and (pairp un-pre) (xa-be-leaf-fn-has-bail-p (nth 0 un-pre))) t)
@@ -2370,4 +2373,15 @@
       (list "leaf-avx512-guard-rejects-avx2-only" (xa-be-x64-leaf-avx2-guard-ok-p g512-bad ".Lb") nil)
       (list "leaf-avx512-guard-accepts-avx512-flag" (xa-be-x64-leaf-avx2-guard-ok-p g512-ok ".Lb") t)
       (list "leaf-r12g-vshl-bitset-untags-cleanly" (and (mapp r12-ok-ref) (xa-be-leaf-ub-verify-air-p (xa-be-leaf-rw-to-fn r12-ok-ref) nil)) t)
-      (list "leaf-r12g-vshl-rejects-hi-gt-60" (eq r12-oob-ref 'fail) t))))
+      (list "leaf-r12g-vshl-rejects-hi-gt-60" (eq r12-oob-ref 'fail) t)
+      (list "leaf-op342-spill-remap-and-frame-helpers"
+        (and (equal sp342-rm (list '(3 5 -48 1) '(342 0 5 -48) '(95 1 5 -56) '(388 2 5 -64)))
+             (fx= (xa-be-x64-leaf-min-neg-rbp (list '(342 0 5 -32)) 0) -32)
+             (xa-be-x64-leaf-uses-rbp-off-p (list '(342 0 5 -32)) -32)
+             (equal (xa-be-leaf-x64-rbp-mem '(342 0 5 -8)) (cons 'load -8))
+             (fx= (xa-be-leaf-x64-stk-at sp342-v 0 nil -64 0 nil (map)) 0)
+             (eq (xa-be-leaf-x64-stk-at sp342-v 1 nil -64 0 t (map)) 'bad)
+             (eq (xa-be-leaf-x64-stk-at sp342-v 2 nil -64 0 nil (map)) 'bad)
+             (eq (xa-be-leaf-x64-stk-at sp342-v 3 nil -64 0 nil (map)) 'bad)
+             (eq (xa-be-leaf-x64-stk-at sp342-v 4 nil -64 0 nil (map)) 'bad)
+             (eq (xa-be-leaf-x64-stk-at sp342-v 5 nil -64 0 nil (map)) 'bad)) t))))
