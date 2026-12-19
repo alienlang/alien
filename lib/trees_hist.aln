@@ -435,34 +435,34 @@
                      best)))
         (scan-bin-all v cfg dim (fx+ j 1) next))))
 
-  ;; 100% branchless 5-GPR zero-spill root partition into ids[0..rows) (hb = (base << 32) | (hi << 8) | bin, ab = (a << 24) | b0).
+  ;; 100% branchless 5-GPR zero-spill root partition into ids[0..rows) (hb = (base << 34) | (hi << 8) | bin, ab = (a << 26) | b0).
   (def- divide-root-ws ((ids !i32-vec) (bs u8-vec) (i i64) (ab i64) (hb i64)) -> !i32-vec
-    (let ((hi (fxand (fxshr hb 8) 16777215)))
+    (let ((hi (fxand (fxshr hb 8) 67108863)))
       (if (fx>= i hi) ids
-        (let* ((base (fxshr hb 32)) (bin (fxand hb 255))
+        (let* ((base (fxshr hb 34)) (bin (fxand hb 255))
                (gl (fx<= (u8-vec-ref bs (fx+ base i)) bin))
-               (pos (if gl (fxshr ab 24) (fxand ab 16777215))))
-          (divide-root-ws (i32-vec-set ids pos i) bs (fx+ i 1) (fx+ ab (if gl 16777216 1)) hb)))))
+               (pos (if gl (fxshr ab 26) (fxand ab 67108863))))
+          (divide-root-ws (i32-vec-set ids pos i) bs (fx+ i 1) (fx+ ab (if gl 67108864 1)) hb)))))
 
   ;; 100% branchless 6-GPR 2-wide zero-spill ping-pong partition inside unified ids buffer (hides L2 read latency).
-  ;; hb = (base << 32) | (hi << 8) | bin, ab = (a << 24) | b0.
+  ;; hb = (base << 34) | (hi << 8) | bin, ab = (a << 26) | b0 (26-bit indices cover full 2*rows <= 32,000,000 banks).
   (def- divide-ws ((ids !i32-vec) (bs u8-vec) (i i64) (ab i64) (hb i64)) -> !i32-vec
-    (let ((hi (fxand (fxshr hb 8) 16777215)) (base (fxshr hb 32)) (bin (fxand hb 255)))
+    (let ((hi (fxand (fxshr hb 8) 67108863)) (base (fxshr hb 34)) (bin (fxand hb 255)))
       (cond
         ((fx<= (fx+ i 2) hi)
          (let* ((r0 (i32-vec-ref ids i)) (r1 (i32-vec-ref ids (fx+ i 1)))
                 (g0 (fx<= (u8-vec-ref bs (fx+ base r0)) bin))
                 (g1 (fx<= (u8-vec-ref bs (fx+ base r1)) bin))
-                (p0 (if g0 (fxshr ab 24) (fxand ab 16777215)))
-                (ab1 (fx+ ab (if g0 16777216 1)))
-                (p1 (if g1 (fxshr ab1 24) (fxand ab1 16777215)))
+                (p0 (if g0 (fxshr ab 26) (fxand ab 67108863)))
+                (ab1 (fx+ ab (if g0 67108864 1)))
+                (p1 (if g1 (fxshr ab1 26) (fxand ab1 67108863)))
                 ((w0 !i32-vec) (i32-vec-set ids p0 r0)))
-           (divide-ws (i32-vec-set w0 p1 r1) bs (fx+ i 2) (fx+ ab1 (if g1 16777216 1)) hb)))
+           (divide-ws (i32-vec-set w0 p1 r1) bs (fx+ i 2) (fx+ ab1 (if g1 67108864 1)) hb)))
         ((fx>= i hi) ids)
         (t (let* ((r (i32-vec-ref ids i))
                   (gl (fx<= (u8-vec-ref bs (fx+ base r)) bin))
-                  (pos (if gl (fxshr ab 24) (fxand ab 16777215))))
-             (divide-ws (i32-vec-set ids pos r) bs (fx+ i 1) (fx+ ab (if gl 16777216 1)) hb))))))
+                  (pos (if gl (fxshr ab 26) (fxand ab 67108863))))
+             (divide-ws (i32-vec-set ids pos r) bs (fx+ i 1) (fx+ ab (if gl 67108864 1)) hb))))))
 
   ;; 100% branchless 6-GPR partition into a fresh vector for binary-loss trees.
   (def- divide-bin ((out !i32-vec) (bs u8-vec) (ids i32-vec) (i i64) (ab i64) (hb i64)) -> i32-vec
@@ -648,17 +648,19 @@
                                cv)))
                        (grow-reg-iter ctx hp1 ids d1 cfg1 s1 v1 cf1 cv1 nsp (fx+ nid 3) (fx- rem-l 2) pad-d)))
                    (let* ((nbank (if (fx= bank 1) 2 1)) (dboff (if (fx= nbank 2) rows 0))
-                          (mid (fx+ lo a)) (ab0 (fxor (fxshl (fx+ dboff lo) 24) (fx+ dboff mid)))
+                          (mid (fx+ lo a)) (ab0 (fxor (fxshl (fx+ dboff lo) 26) (fx+ dboff mid)))
                           ((ids1 !i32-vec)
-                           (if is-root (divide-root-ws ids bs-col 0 ab0 (fxor (fxshl base 32) (fxor (fxshl size 8) bin)))
-                             (divide-ws ids bs-col (fx+ boff lo) ab0 (fxor (fxshl base 32) (fxor (fxshl (fx+ boff hi) 8) bin)))))
+                           (if is-root (divide-root-ws ids bs-col 0 ab0 (fxor (fxshl base 34) (fxor (fxshl size 8) bin)))
+                             (divide-ws ids bs-col (fx+ boff lo) ab0 (fxor (fxshl base 34) (fxor (fxshl (fx+ boff hi) 8) bin)))))
                           ((s1 !i32-vec) (i32-vec-set s0 nid f))
                           ((v1 !f64-vec) (f64-vec-set vals nid th))
                           ((cf1 !i32-vec) (if (and (fx> pad-d 0) (fx> crem 0)) (i32-vec-set cf cslot f) cf))
                           ((cv1 !f64-vec) (if (and (fx> pad-d 0) (fx> crem 0)) (f64-vec-set cv cslot th) cv))
                           (ls (fx+ (fxshl cslot 1) 1)) (rs (fx+ ls 1))
                           (ncrem (if (fx> crem 0) (fx- crem 1) 0)) (ndepth (fx- depth 1))
-                          (paired (and (fx> depth 1) (fx> avail 2) (fx>= size 128) (f64> (train-sum-error ctx) 0.0))))
+                          (paired (and (fx> depth 1) (fx> avail 2) (fx>= size 128)
+                                       (f64> (train-sum-error ctx) 0.0)
+                                       (fx< nfree (fx/ (f64-vec-len hp1) hsz)))))
                      (if paired
                        (if (fx<= a b)
                          (let* ((sbase (fx* nfree hsz))
@@ -673,8 +675,8 @@
                                 ((ids2 !i32-vec) (push-frame ids1 foff mid hi ndepth nbank nfree (fx+ nfree 1) 0 nid rs ncrem))
                                 ((ids3 !i32-vec) (push-frame ids2 (fx+ foff 10) lo mid ndepth nbank cur-slot (fx+ nfree 1) (fx+ approx 1) -1 ls ncrem)))
                            (grow-reg-iter ctx hp3 ids3 delta cfg1 s1 v1 cf1 cv1 (fx+ nsp 2) (fx+ nid 1) rem-l pad-d)))
-                       (let* (((ids2 !i32-vec) (push-frame ids1 foff mid hi ndepth nbank -1 nfree 0 nid rs ncrem))
-                              ((ids3 !i32-vec) (push-frame ids2 (fx+ foff 10) lo mid ndepth nbank -1 nfree 0 -1 ls ncrem)))
+                       (let* (((ids2 !i32-vec) (push-frame ids1 foff mid hi ndepth nbank -1 fslot 0 nid rs ncrem))
+                              ((ids3 !i32-vec) (push-frame ids2 (fx+ foff 10) lo mid ndepth nbank -1 fslot 0 -1 ls ncrem)))
                          (grow-reg-iter ctx hp1 ids3 delta cfg1 s1 v1 cf1 cv1 (fx+ nsp 2) (fx+ nid 1) rem-l pad-d)))))))))))))
 
   ;; Bounds every row gradient in a dense 1-lane regression vector before allowing subtraction.
@@ -699,7 +701,11 @@
            (pad-d (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1))
            (use-c (fx> pad-d 0))
            (max-n (fx+ (fxshl (if (fx< lmax rows) lmax rows) 1) 4))
-           (slots (fx+ dmax 2)) (hsz (fxshl dim 9))
+           (hsz (fxshl dim 9))
+           (max-slots (if (fx> hsz 0) (fx/ 33554432 hsz) 1))
+           (d-cap (if (and (fx>= rows 128) (fx> lmax 2)) (if (fx< dmax (fx- lmax 1)) dmax (fx- lmax 1)) 1))
+           (want-slots (if (fx> d-cap 1) d-cap 1))
+           (slots (if (fx< want-slots max-slots) want-slots max-slots))
            ((hpool !f64-vec) (f64-vec-make (fx* slots hsz) 0.0))
            ((ids0 !i32-vec) (i32-vec-make (fx+ (fxshl rows 1) 256) 0))
            ((ids1 !i32-vec) (push-frame ids0 (fxshl rows 1) 0 rows dmax 0 -1 0 0 -1 0 (if use-c pad-d 0)))

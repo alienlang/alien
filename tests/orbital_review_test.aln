@@ -110,12 +110,60 @@
          (f64= (k/orbit-atan2 1.0 mz) 1.5707963267948966)
          (f64= (k/orbit-atan2 -1.0 mz) -1.5707963267948966))))
 
+;; Fills n Kepler batch states on a high-eccentricity orbit requiring > 3 scalar iterations.
+(def- fill-kep-b ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((o (fx* i 6))
+           ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v o 0.5001812006813386) (fx+ o 1) 0.0) (fx+ o 2) 0.0)))
+      (fill-kep-b (f64-vec-set (f64-vec-set (f64-vec-set v1 (fx+ o 3) 0.3078406826871678)
+                                 (fx+ o 4) 0.37277624080983823) (fx+ o 5) -0.2004767854704977) (fx+ i 1) n))))
+
+;; Fills n Lambert batch rows on a zero-rev transfer requiring > 2 scalar iterations.
+(def- fill-lam-b ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((o (fx* i 7))
+           ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v o 1.0) (fx+ o 1) 0.0) (fx+ o 2) 0.0))
+           ((v2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set v1 (fx+ o 3) 0.25)
+                                         (fx+ o 4) -1.09) (fx+ o 5) 1.1)))
+      (fill-lam-b (f64-vec-set v2 (fx+ o 6) 12.4) (fx+ i 1) n))))
+
+;; Checks that the first m lanes of two f64-vecs are bitwise identical.
+(def- same-prefix? ((a f64-vec) (b f64-vec) (i i64) (m i64)) -> bool
+  (or (fx>= i m)
+      (and (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+           (same-prefix? a b (fx+ i 1) m))))
+
+;; Checks n = 15 vs n = 16 batch parity for Kepler and Lambert at one max-iterations budget.
+(def- budget-ok? ((b i64) (kep-err bool) (lam-err bool)) -> bool
+  (match (k/orbit-limits 10000 b 1000)
+    ((r/Err _) nil)
+    ((r/Ok lim)
+     (let* ((k15 (k/orbit-kepler-batch (fill-kep-b (f64-vec-make 90 0.0) 0 15) (f64-vec-make 15 -0.33243892264200325) 1.0 lim))
+            (k16 (k/orbit-kepler-batch (fill-kep-b (f64-vec-make 96 0.0) 0 16) (f64-vec-make 16 -0.33243892264200325) 1.0 lim))
+            (l15 (l/orbit-lambert-batch (fill-lam-b (f64-vec-make 105 0.0) 0 15) (i64-vec-make 15 0) 1.0 t 'left lim))
+            (l16 (l/orbit-lambert-batch (fill-lam-b (f64-vec-make 112 0.0) 0 16) (i64-vec-make 16 0) 1.0 t 'left lim))
+            (kok (if kep-err
+                   (and (match k15 ((r/Err _) t) ((r/Ok _) nil))
+                        (match k16 ((r/Err _) t) ((r/Ok _) nil)))
+                   (match k15 ((r/Ok a) (match k16 ((r/Ok b2) (same-prefix? a b2 0 90)) ((r/Err _) nil))) ((r/Err _) nil))))
+            (lok (if lam-err
+                   (and (match l15 ((r/Err _) t) ((r/Ok _) nil))
+                        (match l16 ((r/Err _) t) ((r/Ok _) nil)))
+                   (match l15 ((r/Ok a) (match l16 ((r/Ok b2) (same-prefix? a b2 0 90)) ((r/Err _) nil))) ((r/Err _) nil)))))
+       (and kok lok)))))
+
+;; Kepler and Lambert batches must honor OrbitLimits max-iterations < 4 identically across n = 15 and n = 16.
+(def- batch-budget-parity? () -> bool
+  (and (budget-ok? 1 t t)
+       (budget-ok? 2 t t)
+       (budget-ok? 3 t nil)))
+
 ;; Print each check on either revision, so a single failure cannot conceal the remaining regression evidence.
 (def main () -> str
   (let* ((a (inbound?))
          (b (small-lambert? (fv 0.9999995000000417 0.0009999998333333417 0.0) 0.0005))
          (c (small-lambert? (fv 0.999999995 0.00009999999983333334 0.0) 0.00015000000000000001))
          (d (radial?)) (e (collinear?)) (f (plunge?)) (g (fast?)) (h (dop-defect?)) (i (chart?)) (j (nan-angle?))
-         (ts (tiny-step?)) (mh (mild-hyperbola?)) (nz (neg-zero-angle?)))
-    (cat (if (and a b c d e f g h i j ts mh nz) "ORBITAL_REVIEW_OK ALL_TESTS_PASSED" "ORBITAL_REVIEW_FAILED")
-      " " (str (list a b c d e f g h i j ts mh nz)))))
+         (ts (tiny-step?)) (mh (mild-hyperbola?)) (nz (neg-zero-angle?)) (bp (batch-budget-parity?)))
+    (cat (if (and a b c d e f g h i j ts mh nz bp) "ORBITAL_REVIEW_OK ALL_TESTS_PASSED" "ORBITAL_REVIEW_FAILED")
+      " " (str (list a b c d e f g h i j ts mh nz bp)))))
