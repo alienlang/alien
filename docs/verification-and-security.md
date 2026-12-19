@@ -495,10 +495,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **234** Lean 4 proof files prove **10,778 public / 13,820 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **236** Lean 4 proof files prove **10,794 public / 13,864 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
-- **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
+- **Runtime, ML, crypto, MVC, Zstd & Checked Codec Emitter:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, OpenTelemetry & AlienTrain-GPU:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
@@ -745,11 +745,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 77
   - **Total Theorems:** 77
   - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving 256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO token-count & clipping bounds, optional Hopper FP8 4-region static slab extension soundness, and byte-exact `rfl` parity of all 13 BF16 and 17 FP8 top-level `(off, sz)` regions across `W1_1B_none`, `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](ALIEN-TRAIN-GPU-DESIGN.md))
+- **Checked Codec Token Emitter & Validator (Heuristic-vs-Checked Proof Split):**
+  - **Directory / Files:** [`bench/verify/codec/`](../bench/verify/codec/) (`CodecEmitExtracted`, `CodecEmitProof`)
+  - **Files:** 2
+  - **Public Theorems:** 16
+  - **Total Theorems:** 44
+  - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from [`lib/codec_emit.aln`](../lib/codec_emit.aln) via [`check-codec-extraction.aln`](../bench/verify/codec/check-codec-extraction.aln), Init-only Lean 4.36.0 proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), periodic overlapping match equivalence, extension-byte continuation non-zero lemma, 61-bit fixnum no-wrap (`aval_check_lit_span_no_wrap`), atomic RFC 8878 Zstd `ZstdSeqStep` repeat-offset and block-cap bounds (`extracted_zstd_atomic_step_rfc8878`), and bad-token rejection (`extracted_bad_tokens_rejected`), 100% `#print axioms`-audited, plus Gate 8a `-O1`/`-O2 --strict-types` adversarial fuzzing, 64 KiB/1 MiB/8 MiB linear O(N) zero-copy affine `!u8-vec` GC allocation verification, and 14/14 non-equivalent semantic mutant rejections `M1..M14` via [`test-codec-mutants.aln`](../bench/verify/codec/test-codec-mutants.aln); inspired by the heuristic-planner vs verified-emitter architecture of `anthropics/rattle`; see [Vector Tails, Alias-Guarded Promotion & Checked Codec Emitters](ALIEN-VEC-TAILS-ALIAS-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **234**
-  - **Public Theorems:** **10,778**
-  - **Total Theorems:** **13,820**
+  - **Files:** **236**
+  - **Public Theorems:** **10,794**
+  - **Total Theorems:** **13,864**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
