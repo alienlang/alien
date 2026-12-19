@@ -2300,18 +2300,19 @@
                      (gk (if nn-p kmax kmin))
                      (a-op (cond (is-c (xa-air-iop kmax)) ((fx= gk 0) (xa-air-vop base)) (t (xa-air-vop anm))))
                      (a-is (if (or is-c (fx= gk 0)) nil (list (xa-air-mk-i2 anm "i64" "l.add" (xa-air-vop base) (xa-air-iop gk)))))
-                     (l-op
-                       (cond (is-imm (xa-air-iop (if (fx>= (xa-air-v-op-arg1 lim) span) (fx- (xa-air-v-op-arg1 lim) span) 0)))
-                             ((or is-c (fx= span 0) nn-p) lim) (t (xa-air-vop lnm))))
-                     (l-is (if (or is-c is-imm (fx= span 0) nn-p) nil
-                             (list (xa-air-mk-i2 gnm "b1" "l.uge" lim (xa-air-iop span))
-                                   (xa-air-mk-i2 dnm "i64" "l.sub" lim (xa-air-iop span))
-                                   (xa-air-mk-i1 lnm "i64" "l.select" (list (xa-air-vop gnm) (xa-air-vop dnm) (xa-air-iop 0))))))
-                     ;; Hoist pure `(lim - span)` guard computation to `lim`'s strictly dominating def block (e.g. loop preheader)!
-                     (lp (if (and (not (null l-is)) (eq (xa-air-v-op-tag lim) 'var)) (get (nth 1 sc) (xa-air-v-op-arg1 lim)) nil))
+                     ;; Reuse an existing `(l.select (l.uge lim span) (l.sub lim span) 0)` in `hb` (avoids duplicate `_wg_l` spills).
+                     (lp (if (and (not (or is-c is-imm (fx= span 0) nn-p)) (eq (xa-air-v-op-tag lim) 'var)) (get (nth 1 sc) (xa-air-v-op-arg1 lim)) nil))
                      (hb (if (and (not (null lp)) (not (fx= (car lp) b0)) (not (has dset (car lp)))
                                   (xa-air-r1-dom-p (car lp) b0 idom nb))
                            (car lp) -1))
+                     (ex-l (if (fx>= hb 0) (xa-air-r3wg-find-clamped (xa-air-blk-insts (vec-ref blocks hb)) lim span (nth 0 sc)) nil))
+                     (l-op
+                       (cond (is-imm (xa-air-iop (if (fx>= (xa-air-v-op-arg1 lim) span) (fx- (xa-air-v-op-arg1 lim) span) 0)))
+                             ((or is-c (fx= span 0) nn-p) lim) ((not (null ex-l)) (xa-air-vop ex-l)) (t (xa-air-vop lnm))))
+                     (l-is (if (or is-c is-imm (fx= span 0) nn-p (not (null ex-l))) nil
+                             (list (xa-air-mk-i2 gnm "b1" "l.uge" lim (xa-air-iop span))
+                                   (xa-air-mk-i2 dnm "i64" "l.sub" lim (xa-air-iop span))
+                                   (xa-air-mk-i1 lnm "i64" "l.select" (list (xa-air-vop gnm) (xa-air-vop dnm) (xa-air-iop 0))))))
                      (b0-lis (if (fx>= hb 0) nil l-is))
                      (c-is (list (xa-air-mk-i2 cnm "b1" "l.ult" a-op l-op)))
                      (pre-is (reverse (xa-air-opt-gvn-prefix iv0 0 sp nil)))
