@@ -28,10 +28,10 @@
   (struct DCtx
     (app str) (m fe/MirMod) (state-tidx i64) (state-tys (list DTy))
     (kt-strs (map str i64)) (fn-map (map i64 fe/MirFn)) (flat-init bool))
-  ;; Mutable-style lowering state tracking local IDs, state reads, list IDs, nodes, expr cap, work, arena, and whole-state use.
+  ;; Mutable-style lowering state tracking local IDs, state reads, list IDs, vnodes, nodes, expr cap, work, arena, and whole-state use.
   (struct DSt
     (next-var i64) (used-st-fields (map i64 bool)) (list-ids (map i64 bool))
-    (nodes i64) (expr-cap i64) (work-est i64) (arena-est i64) (used-st-whole bool))
+    (vnodes i64) (nodes i64) (expr-cap i64) (work-est i64) (arena-est i64) (used-st-whole bool))
   ;; Flattened boolean-chain result carrying reversed terms and leaf count (fails closed on empty (or) or > 64 leaves).
   (data BoolFlat (BFOk (xs (list fe/MirExpr)) (n i64)) (BFFail))
   ;; Pre-flattening str-cat tree lowering result carrying state, max/exact UTF-8 bytes, leaf count, and flat chunks.
@@ -125,35 +125,42 @@
   ;; Allocate a fresh sanitized local variable name `_v<N>`.
   (def- fresh-var ((st DSt)) -> (pair DSt str)
     (let ((k (dst-next-var st)))
-      (cons (make-dst (fx+ k 1) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st) (dst-expr-cap st)
-                      (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))
+      (cons (make-dst (fx+ k 1) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
+                      (dst-expr-cap st) (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))
             (cat "_v" (str k)))))
   ;; Record a State field index read from `_st` so flat-init emits only referenced local vals.
   (def- record-st-field ((st DSt) (fidx i64)) -> DSt
     (if (has (dst-used-st-fields st) fidx) st
-      (make-dst (dst-next-var st) (put (dst-used-st-fields st) fidx t) (dst-list-ids st) (dst-nodes st)
+      (make-dst (dst-next-var st) (put (dst-used-st-fields st) fidx t) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
                 (dst-expr-cap st) (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))))
   ;; Mark that whole `_st` or `<App>DirectState` is referenced as a value (requires DirectState class).
   (def- mark-st-whole ((st DSt)) -> DSt
     (if (dst-used-st-whole st) st
-      (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st) (dst-expr-cap st)
-                (dst-work-est st) (dst-arena-est st) t)))
+      (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
+                (dst-expr-cap st) (dst-work-est st) (dst-arena-est st) t)))
   ;; Charge conservative canonical per-turn work (<= 400k of 1M) and C frame-arena bytes (<= 1 MiB of 4 MiB).
   (def- charge-res ((st DSt) (u i64) (ab i64)) -> (? DSt)
     (let ((w (fx+ (dst-work-est st) u)) (a (fx+ (dst-arena-est st) ab)))
       (if (or (fx> w 400000) (fx> a 1048576)) nil
-        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st) (dst-expr-cap st)
-                  w a (dst-used-st-whole st)))))
-  ;; Increment visited AST node counter and charge per-node canonical work/arena (fails closed at > expr-cap/2048).
+        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
+                  (dst-expr-cap st) w a (dst-used-st-whole st)))))
+  ;; Increment visited AST node counter and charge per-node canonical work/arena (fails closed at > expr-cap/512).
   (def- bump-nodes ((st DSt)) -> (? DSt)
     (let ((n (fx+ (dst-nodes st) 1)) (w (fx+ (dst-work-est st) 32)) (a (fx+ (dst-arena-est st) 96)))
       (if (or (fx> n (dst-expr-cap st)) (fx> w 400000) (fx> a 1048576)) nil
-        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) n (dst-expr-cap st)
-                  w a (dst-used-st-whole st)))))
+        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) n
+                  (dst-expr-cap st) w a (dst-used-st-whole st)))))
+  ;; Increment emitted VNode counter (strict cap <= 64 to keep DirectView Composable well below JVM 64 KB method limit).
+  (def- bump-vnodes ((st DSt)) -> (? DSt)
+    (let ((vn (fx+ (dst-vnodes st) 1)) (n (fx+ (dst-nodes st) 1))
+          (w (fx+ (dst-work-est st) 32)) (a (fx+ (dst-arena-est st) 96)))
+      (if (or (fx> vn 64) (fx> n (dst-expr-cap st)) (fx> w 400000) (fx> a 1048576)) nil
+        (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) vn n
+                  (dst-expr-cap st) w a (dst-used-st-whole st)))))
   ;; Update DSt expr-cap without altering other counters.
   (def- set-expr-cap ((st DSt) (cap i64)) -> DSt
-    (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st) cap
-              (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st)))
+    (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-vnodes st) (dst-nodes st)
+              cap (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st)))
   ;; Fetch nth DVal from a list (nil if out of bounds).
   (def- nth-dval ((xs (list DVal)) (i i64)) -> (? DVal)
     (cond ((null xs) nil) ((fx= i 0) (car xs)) (t (nth-dval (cdr xs) (fx- i 1)))))
@@ -941,10 +948,10 @@
         (if dyn-cnt
           (cat ".layout { _m, _c -> if (" vcnt " <= 256L) { val _p = _m.measure(_c); layout(_p.width, _p.height) { _p.place(0, 0) } } else { " core " } }")
           (cat ".layout { _m, _c -> " core " }")))))
-  ;; Lower v-lazy-list (kind 9) with exact C row geometry (no padding), actual-count viewport guard, and work/arena bounds.
+  ;; Lower v-lazy-list (kind 9) with exact C row geometry (no padding), bounded width/height, actual-count guard, and work/arena bounds.
   (def- lower-lazy-list ((extra fe/MirExpr) (ds DStyle) (pr DProps) (ctx DCtx) (env (map str DBind))
                          (st DSt) (depth i64) (ind-n i64) (is-root bool)
-                         (stretch-w bool) (stretch-h bool) (bh bool) (eff-kh i64)) -> DVRes
+                         (stretch-w bool) (stretch-h bool) (bw bool) (bh bool) (eff-kh i64)) -> DVRes
     (match extra
       ((fe/MEPrim op xs)
        (if (not (and (equal op "vec") (fx= (len xs) 7))) (DVFail)
@@ -952,7 +959,7 @@
                (ob (lit-int (nth 3 xs))) (oa (lit-int (nth 4 xs)))
                (iidx (lit-int (nth 5 xs))) (ioff (lit-int (nth 6 xs)))
                (rfn-idx (fe/mirmod-entry-render-row (dctx-m ctx)))
-               (h (dstyle-h ds))
+               (w (dstyle-w ds)) (h (dstyle-h ds))
                (fixed-h (fx>= eff-kh 0)))
            (if (or (null lid) (fx< lid 1) (fx> lid 4294967295) (has (dst-list-ids st) lid)
                    (null ihq4) (fx< ihq4 16) (fx> ihq4 16384)
@@ -961,6 +968,7 @@
                    (fx= rfn-idx 65535) (not (has (dctx-fn-map ctx) rfn-idx))
                    (not (fx= (dstyle-pad-t ds) 0)) (not (fx= (dstyle-pad-r ds) 0))
                    (not (fx= (dstyle-pad-b ds) 0)) (not (fx= (dstyle-pad-l ds) 0))
+                   (and (not is-root) (fx< w 0) (not (and stretch-w bw)))
                    (and (not is-root) (fx< h 0) (not (and stretch-h bh))))
              (DVFail)
              (match (lower-top-expr (nth 1 xs) ctx env st)
@@ -971,8 +979,8 @@
                           (fx< (dval-min-i tv) 0) (fx> (dval-max-i tv) 1000000) fixed-bad)
                     (DVFail)
                     (let* ((st2 (make-dst (dst-next-var st1) (dst-used-st-fields st1)
-                                          (put (dst-list-ids st1) lid t) (dst-nodes st1) (dst-expr-cap st1)
-                                          (dst-work-est st1) (dst-arena-est st1) (dst-used-st-whole st1)))
+                                          (put (dst-list-ids st1) lid t) (dst-vnodes st1) (dst-nodes st1)
+                                          (dst-expr-cap st1) (dst-work-est st1) (dst-arena-est st1) (dst-used-st-whole st1)))
                            (rfn (get (dctx-fn-map ctx) rfn-idx))
                            (rps (fe/mirfn-params rfn)))
                       (if (or (not (fx= (len rps) 3)) (not (has env "_root_state"))) (DVFail)
@@ -1044,7 +1052,7 @@
                      (depth i64) (ind-n i64) (in-row bool) (root-kind i64)
                      (stretch-w bool) (stretch-h bool) (bw bool) (bh bool) (h-stretch bool)
                      (kw i64) (kh i64)) -> DVRes
-    (let ((st0 (if (fx> depth 16) nil (bump-nodes st)))
+    (let ((st0 (if (fx> depth 16) nil (bump-vnodes st)))
           (is-root (fx= root-kind 1))
           (is-any-root (fx> root-kind 0)))
       (if (null st0)
@@ -1112,10 +1120,10 @@
                                  (let ((p (ind ind-n nil)))
                                    (DVOk st1
                                          (cat p "androidx.compose.foundation.layout.Spacer(modifier = " (kt-mod "Modifier" ds pr stretch-w stretch-h) ")\n")
-                                         (cat p "Spacer()" (sw-mod ds pr stretch-w stretch-h ".topLeading") "\n")))))
+                                         (cat p "Color.clear.frame(width: 0, height: 0)" (sw-mod ds pr stretch-w stretch-h ".topLeading") "\n")))))
                               ((fx= kind (p/AM-VIEW-LAZY-LIST))
                                (if (or in-row (not (match kids ((fe/MENil) t) (_ nil)))) (DVFail)
-                                 (lower-lazy-list extra ds pr ctx env st1 depth ind-n is-root stretch-w stretch-h bh eff-kh)))
+                                 (lower-lazy-list extra ds pr ctx env st1 depth ind-n is-root stretch-w stretch-h bw bh eff-kh)))
                               ((or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK))
                                    (fx= kind (p/AM-VIEW-BOX)) (fx= kind (p/AM-VIEW-ZSTACK)))
                                (if (not (match extra ((fe/MENil) t) (_ nil))) (DVFail)
@@ -1280,7 +1288,7 @@
                      (let* ((ifn (get fmap i-idx)) (vfn (get fmap v-idx))
                             (flat-init (match (fe/mirfn-body ifn) ((fe/MEMkStruct _ _ _) t) (_ nil)))
                             (ctx (make-dctx app-name m st-tidx st-tys kt-strs fmap flat-init))
-                            (st0 (make-dst 0 (map) (map) 0 2048 0 0 nil)))
+                            (st0 (make-dst 0 (map) (map) 0 0 512 0 0 nil)))
                        (if (or (not (null (fe/mirfn-params ifn))) (not (fx= (len (fe/mirfn-params vfn)) 1))) nil
                          (match (lower-init-body (fe/mirfn-body ifn) ctx st0)
                            ((DFail) nil)
