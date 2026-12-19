@@ -980,6 +980,7 @@
          (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t1)) "__err__" subst) n))
         ((or (null t1) (null t2) (equal t1 "__err__") (equal t2 "__err__"))
          (xa-gtyp-unify-loop-n rem subst n))
+        ((eq t1 t2) (xa-gtyp-unify-loop-n rem subst n))
         ((xa-gtyp-tag-p t1 "uv") (xa-gtyp-unify-uv-t1 t1 t2 rem subst n))
         ((xa-gtyp-tag-p t2 "uv") (xa-gtyp-unify-uv-t2 t1 t2 rem subst n))
         ((equal t1 "nil") (xa-gtyp-unify-nil-t1 t2 rem subst n))

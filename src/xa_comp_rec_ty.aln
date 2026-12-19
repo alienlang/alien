@@ -38,13 +38,13 @@
 ;; Mode leaf of a record inferred from a literal (growable by `put`).
 (def- xa-gtrec-lit () " rec-lit")
 
-;; Appends the `:<len>:<key>:<r|o>` segment of every sorted field to the shape string `acc`.
+;; Collects the `:<len>:<key>:<r|o>` segments of every sorted field in O(N) into `acc`, joined once by `string-join`.
 (def- xa-gtrec-shape-loop (fields acc)
   (if (null fields)
-    acc
+    (string-join (reverse acc) "")
     (let ((k (car (car fields))))
       (xa-gtrec-shape-loop (cdr fields)
-        (cat acc (cat ":" (cat (str (len k)) (cat ":" (cat k (xa-gtrec-req-tag (nth 1 (car fields))))))))))))
+        (cons (cat ":" (cat (str (len k)) (cat ":" (cat k (xa-gtrec-req-tag (nth 1 (car fields))))))) acc)))))
 
 ;; Shape tag of a field's requiredness: `:r` required, `:h` required only by `has` narrowing (still deletable),
 ;; `:o` optional.
@@ -56,7 +56,7 @@
 
 ;; Injective shape name of a record: open flag, then each sorted key length-prefixed with its requiredness.
 (def- xa-gtrec-shape (fields open-p)
-  (xa-gtrec-shape-loop fields (cat " rec:" (if open-p "o" "c"))))
+  (xa-gtrec-shape-loop fields (list (cat " " (cat "rec:" (if open-p "o" "c"))))))
 
 ;; Field types of a field list, in order.
 (def xa-gtrec-field-types (fields acc)
@@ -99,21 +99,6 @@
 (def- xa-gtrec-row-name (row)
   (if (and (pairp row) (equal (car row) "tp")) (str (nth 1 row)) "r"))
 
-;; Inserts field `f` into sorted fields `xs`, raising the row-label clash when the key is already present.
-(def- xa-gtrec-merge-one (f xs pre row)
-  (cond
-    ((null xs) (xa-rev-prepend pre (list f)))
-    ((equal (car f) (car (car xs)))
-     (error (cat "Type error: row " (cat (xa-gtrec-row-name row) (cat " already lacks key " (car f))))))
-    ((xa-rec-str-lt (car f) (car (car xs))) (xa-rev-prepend pre (cons f xs)))
-    (t (xa-gtrec-merge-one f (cdr xs) (cons (car xs) pre) row))))
-
-;; Merges the fields a bound row contributes into the outer fields (duplicate labels rejected).
-(def- xa-gtrec-merge-fields (fields extra row)
-  (if (null extra)
-    fields
-    (xa-gtrec-merge-fields (xa-gtrec-merge-one (car extra) fields nil row) (cdr extra) row)))
-
 ;; Flattening worker: follows bound rows, merging their fields, until an unbound row variable, a rigid row, an
 ;; anonymous open tail (`any`), or the end of a closed record.
 (def- xa-gtrec-flat-loop (fields open-p row mode subst n)
@@ -124,7 +109,7 @@
         ((> n 64) (error "Type error: record row chain exceeds the type size budget"))
         ((xa-gtrec-term-p d)
          (let ((v (xa-gtrec-view d)))
-           (xa-gtrec-flat-loop (xa-gtrec-merge-fields fields (nth 0 v) row) (nth 1 v) (nth 2 v) mode subst (+ n 1))))
+           (xa-gtrec-flat-loop (xa-gtrec-merge-sorted fields (nth 0 v) row nil) (nth 1 v) (nth 2 v) mode subst (+ n 1))))
         ((or (null d) (stringp d)) (list fields t nil mode))
         (t (list fields t d mode))))))
 
@@ -520,7 +505,10 @@
 (def xa-gtrec-join (d1 d2 dyn strict-p)
   (cond
     ((and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2)) (xa-gtrec-join-rr d1 d2 dyn strict-p))
-    ((xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat (if (xa-gtrec-term-p d1) d1 d2) (car dyn))) (car dyn))
+    ((or (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat (if (xa-gtrec-term-p d1) d1 d2) (car dyn))) (car dyn))
+         (and (xa-gtyp-subst-strict-p (car dyn))
+              (or (xa-gtyp-strict-any-nt-p (list d1 d2) (car dyn))
+                  (xa-gtyp-any-fn-p (list d1 d2) (car dyn)))))
      (cons (xa-gtyp-mk-or-in (list d1 d2) (car dyn)) dyn))
     ((or (equal d1 "map") (equal d2 "map")) (cons "map" dyn))
     ((or (and (pairp d1) (or (equal (car d1) "g") (equal (car d1) "m")) (equal (nth 1 d1) "map"))

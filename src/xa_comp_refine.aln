@@ -90,6 +90,7 @@
     (let ((s (xa-ref-low hd)))
       (and (> (len s) 0)
         (not (equal (at s 0) 33))
+        (not (equal (at s 0) 58))
         (null (xa-ref-param-head-p s))
         (let ((ar (xa-sb-get-val s tnames)))
           (or (null ar) (equal ar 0)))))))
@@ -344,14 +345,15 @@
       ((xa-rec-type-p u) (xa-ref-fv-push-leaves (xa-ref-rec-leaves (list u) nil) sc tn stk))
       ((not (null (xa-ref-ctr-elems u tn))) (xa-ref-fv-push-leaves (xa-ref-ctr-elems u tn) sc tn stk))
       (t stk))))
-;; The key and element types of a container annotation `xa-ref-ctr-parts` splits, a nil key type left out, or nil for
-;; any other type: the types whose specs an element check runs.
+;; The key and element types of a container or compound (`pair`/`tuple`/`or`) annotation, a nil key type left out,
+;; or nil for any other type: the types whose specs an element check runs.
 (def xa-ref-ctr-elems (u tn)
   (let ((parts (xa-ref-ctr-parts u tn)))
     (cond
-      ((null parts) nil)
-      ((null (nth 1 parts)) (list (nth 2 parts)))
-      (t (list (nth 1 parts) (nth 2 parts))))))
+      ((not (null parts))
+       (if (null (nth 1 parts)) (list (nth 2 parts)) (list (nth 1 parts) (nth 2 parts))))
+      ((not (null (xa-ref-comp-kind u tn))) (cdr u))
+      (t nil))))
 ;; `xa-ref-fv-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
 (def- xa-ref-fv-push-leaves (ts sc tn stk)
   (if (null ts) stk (xa-ref-fv-push-leaves (cdr ts) sc tn (xa-ref-fv-push-spec (car ts) sc tn stk))))
@@ -614,7 +616,8 @@
         (rt (xa-ref-recal-tgt rawt (xa-ref-ratab rtab tn) tpset)))
     (cond
       ((> (cdr uw) 0) (xa-ref-alias-part (car uw) to rtab tn tpset nil))
-      ((and (not (null rt)) (null (xa-rec-type-p rawt))) (xa-ref-alias-parts-decl (xa-ref-rec-leaves (list rt) nil) to rtab tn nil 0))
+      ((and (not (null rt)) (null (xa-rec-type-p rawt)))
+       (xa-ref-walk-preds (xa-ref-rec-leaves (list rt) nil) (xa-ref-mk-cx rtab tn nil nil) (map) nil 0 nil))
       ((and (symbolp rawt) (not (null rawt)))
        (or (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset) (xa-ref-ctr-alias-part rawt to rtab tn tpset)))
       ((null (pairp rawt)) nil)
@@ -622,24 +625,13 @@
       ((not (null (xa-ref-ctr-elems rawt tn))) (xa-ref-alias-parts (xa-ref-ctr-elems rawt tn) (xa-ref-el-var) rtab tn tpset nil))
       ((and (symbolp (car rawt)) (not (null (car rawt))) (equal (xa-ref-spec-kind rawt tn tpset) 2))
        (xa-ref-alias-pred-tp (xa-ref-low (car rawt)) to rtab tpset))
+      ((and (symbolp (car rawt)) (not (null (car rawt)))
+            (null (xa-sb-has-p (xa-ref-low (car rawt)) tpset))
+            (not (null (xa-ref-palias-entry rawt (xa-ref-ratab rtab tn)))))
+       (xa-ref-walk-preds (list rawt) (xa-ref-mk-cx rtab tn tpset nil) (map) nil 0 nil))
       ((and ret (xa-asm-proper-list-p rawt) (equal (xa-list-len rawt) 2) (xa-ref-ret-pred-form-p (nth 1 rawt) tn tpset))
        (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
       (t nil))))
-;; Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
-;; declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
-;; records and container key and element types (bounded worklist).
-(def- xa-ref-alias-parts-decl (ts to rtab tn acc n)
-  (if (or (null ts) (> n 512))
-    acc
-    (let* ((u (car (xa-ref-unwrap-opt (car ts) 0)))
-           (els (if (pairp u) (xa-ref-ctr-elems u tn) nil)))
-      (cond
-        ((not (null els)) (xa-ref-alias-parts-decl (xa-append-fast els (cdr ts)) to rtab tn acc (+ n 1)))
-        ((xa-rec-type-p u) (xa-ref-alias-parts-decl (xa-append-fast (xa-ref-rec-leaves (list u) nil) (cdr ts)) to rtab tn acc (+ n 1)))
-        (t
-         (let ((own (if (equal (xa-ref-spec-kind u tn nil) 2) (cons 'and (cdr (cdr u))) nil)))
-           (xa-ref-alias-parts-decl (cdr ts) to rtab tn (xa-ref-conj (xa-ref-conj acc own) (xa-ref-alias-part u to rtab tn nil nil))
-             (+ n 1))))))))
 ;; Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
 ;; when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
 (def xa-ref-recal-tgt (rawt ratab tpset)
@@ -653,13 +645,12 @@
 ;; The record alias table the desugaring passes along in the refined-alias table or the type-name set.
 (def xa-ref-ratab (rtab tn)
   (let ((a (xa-sb-get-val " ?recalias" rtab))) (if (null a) (xa-sb-get-val " ?recalias" tn) a)))
-;; Alias-contributed predicate of a container alias name, every element and key check of its declared target, inline
-;; element specs included: the declaration is expanded at the use site (`xa-ref-ctr-alias-pred`). nil for a type
-;; parameter of `tpset` or any other name.
+;; Alias-contributed predicate of a container/compound alias name for use-site hygiene: walks reachable alias
+;; and inline predicates once per alias (`seen`, O(V+E)) via shared `xa-ref-hy-walk`.
 (def xa-ref-ctr-alias-part (rawt to rtab tn tpset)
   (if (not (null (xa-sb-has-p (xa-ref-low rawt) tpset)))
     nil
-    (cdr (xa-ref-ctr-alias-pred rawt to rtab tn tpset (cat "type " (xa-ref-low rawt))))))
+    (xa-ref-walk-preds (list rawt) (xa-ref-mk-cx rtab tn tpset nil) (map) nil 0 nil)))
 ;; Conjoined `xa-ref-alias-part` of the field types of an inline record (`xa-ref-rec-leaves`) or of a container's key and
 ;; element types (a nil key type contributes nothing).
 (def- xa-ref-alias-parts (ts to rtab tn tpset acc)
@@ -1218,6 +1209,7 @@
          ((not (null (xa-sb-has-p (xa-ref-low rawt) tpset))) nil)
          (t (xa-ref-ctr-alias-pred rawt to rtab tnames tpset ctx)))))
     ((not (null (xa-ref-ctr-parts rawt tnames))) (xa-ref-ctr-type-pred rawt to rtab tnames tpset ctx))
+    ((not (null (xa-ref-comp-kind rawt tnames))) (xa-ref-comp-type-pred rawt to rtab tnames tpset ctx))
     (t
      (let* ((kind (xa-ref-spec-kind rawt tnames tpset))
             (_chk (xa-ref-chk-spec kind rawt ctx)))
@@ -1413,7 +1405,7 @@
            (kind (xa-ref-spec-kind tgt tnames tpset)))
       (cond
         ((equal kind 2) (list (car f) hdr (car tgt)))
-        ((or (xa-rec-type-p tgt) (not (null (xa-ref-ctr-parts tgt tnames))))
+        ((or (xa-rec-type-p tgt) (not (null (xa-ref-ctr-parts tgt tnames))) (not (null (xa-ref-comp-kind tgt tnames))))
          (list (car f) hdr (xa-rec-strip-ref tgt tnames tpset)))
         (t f)))))
 
@@ -1784,7 +1776,11 @@
              t)
             ((and (xa-str-in hn "struct" "defstruct")
                (or (xa-ref-binders-refined-p (cdr (cdr f)))
-                 (and (pairp (cdr (cdr f))) (xa-ref-binders-refined-p (nth 2 f)))))
+                 (and (pairp (cdr (cdr f))) (null (cdr (cdr (cdr f))))
+                      (pairp (nth 2 f))
+                      (or (and (pairp (car (nth 2 f))) (xa-ref-binders-refined-p (nth 2 f)))
+                          (and (pairp (cdr (nth 2 f))) (xa-nt-marker-p (nth 1 (nth 2 f)))
+                               (xa-ref-ty-refined-p (nth 1 (nth 1 (nth 2 f)))))))))
              t)
             ((and (equal hn "data") (xa-ref-vars-refined-p (cdr (cdr f)))) t)
             ((and (xa-ref-def-head-p hn) (xa-ref-def-refined-p f)) t)
@@ -2025,13 +2021,19 @@
          (xa-ref-rec-cyc-walk (xa-append-fast (xa-ref-rec-leaves (list u) nil) rest) start seen ratab ctab tnames (+ n 1)))
         ((not (null (xa-ref-ctr-elems u tnames)))
          (xa-ref-rec-cyc-walk (xa-append-fast (xa-ref-ctr-elems u tnames) rest) start seen ratab ctab tnames (+ n 1)))
-        ((or (null h) (not (null (xa-sb-has-p h seen))))
+        ((null h)
          (xa-ref-rec-cyc-walk rest start seen ratab ctab tnames (+ n 1)))
         (t
-         (let* ((rt (xa-rec-refine-target u ratab))
-                (ct (if (symbolp u) (xa-sb-get-val h ctab) nil))
-                (nxt (cond ((not (null rt)) (list rt)) ((not (null ct)) (list ct)) (t nil))))
-           (xa-ref-rec-cyc-walk (xa-append-fast nxt rest) start (xa-avl-put h t seen) ratab ctab tnames (+ n 1))))))))
+         (let* ((seen-h (not (null (xa-sb-has-p h seen))))
+                (rt (if seen-h nil (xa-rec-refine-target u ratab)))
+                (ct (if (or seen-h (not (symbolp u))) nil (xa-sb-get-val h ctab)))
+                (pe (if (or (not (null rt)) (not (null ct))) nil (xa-ref-palias-entry u ratab)))
+                (nxt (cond
+                       ((not (null rt)) (list rt))
+                       ((not (null ct)) (list ct))
+                       ((not (null pe)) (if seen-h (cdr u) (cons (nth 2 pe) (cdr u))))
+                       (t nil))))
+           (xa-ref-rec-cyc-walk (xa-append-fast nxt rest) start (if seen-h seen (xa-avl-put h t seen)) ratab ctab tnames (+ n 1))))))))
 ;; True when the plain alias chain from `nm` (`(type L2 L)`, at most 16 hops) passes through the alias `start`.
 (def- xa-ref-rec-chain-hit-p (nm start ratab n)
   (let ((e (xa-sb-get-val nm ratab)))
@@ -2235,7 +2237,7 @@
         (xa-avl-put (car ks)
           (cond
             ((xa-rec-type-p e) (xa-ref-lower-rec e rtab1 tnames nil))
-            ((and (xa-rec-palias-p e) (xa-rec-type-p (nth 2 e)))
+            ((xa-rec-palias-p e)
              (list (nth 0 e) (nth 1 e) (xa-ref-lower-rec (nth 2 e) rtab1 tnames (xa-str-list-to-avl (nth 1 e) nil))))
             (t e))
           acc)))))
@@ -2251,7 +2253,8 @@
 (def- xa-ref-lower-rec-core (typ rtab tnames tps)
   (cond
     ((xa-rec-type-p typ) (cons (car typ) (xa-ref-lower-rec-items (cdr typ) rtab tnames tps nil)))
-    ((not (null (xa-ref-ctr-parts typ tnames))) (cons (car typ) (xa-ref-lower-rec-list (cdr typ) rtab tnames tps nil)))
+    ((or (not (null (xa-ref-ctr-parts typ tnames))) (not (null (xa-ref-comp-kind typ tnames))))
+     (cons (car typ) (xa-ref-lower-rec-list (cdr typ) rtab tnames tps nil)))
     ((equal (xa-ref-spec-kind typ tnames tps) 2)
      (cons (car typ) (cons (nth 1 typ) (xa-ref-lam-eval (cdr (cdr typ)) rtab tnames tps nil nil))))
     (t typ)))
@@ -2377,7 +2380,7 @@
       forms
       (let* ((bt (xa-ref-build-tabs forms ft (xa-ref-foreign-tnames ifm nil)))
              (top (xa-ref-rw-top forms (nth 0 bt) (nth 1 bt) nil)))
-        (xa-mpat-ref-mark (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 2 bt) (nth 3 bt) nil)) (nth 0 bt))))))
+        (xa-mpat-ref-mark (xa-ref-ctr-add-helpers (xa-ref-rw-lams top (nth 2 bt) (nth 3 bt) nil) (nth 2 bt) (nth 3 bt)) (nth 0 bt))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Generated struct and ADT helpers

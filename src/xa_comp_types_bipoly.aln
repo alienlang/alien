@@ -960,25 +960,36 @@
     (reverse acc)
     (xa-gtyp-bi-arg-types bi arity (+ idx 1) (cons (xa-gtyp-norm-base (xa-typ-builtin-arg-type bi arity idx)) acc))))
 
-;; Extracts the primary (first) value type when a multi-value `("values" ts ...)` appears in a single-value position.
+;; Extracts the primary (first) value type when a multi-value `("values" ts ...)` appears in a single-value position,
+;; and under `--strict-types` closes join-any (`"ja"`) carrying a newtype or function type to a union.
 (def xa-gtyp-primary-type (val subst)
-  (let ((d (xa-gtyp-deref val subst)))
-    (if (and (pairp d) (equal (car d) "values")) (if (pairp (nth 1 d)) (car (nth 1 d)) "nil") val)))
+  (let ((d (xa-gtyp-deref-raw val subst)))
+    (cond
+      ((and (pairp d) (equal (car d) "values"))
+       (if (pairp (nth 1 d)) (car (nth 1 d)) "nil"))
+      ((and (xa-gtyp-ja-p d) (pairp (nth 1 d)) (xa-gtyp-subst-strict-p subst)
+            (or (xa-gtyp-strict-any-nt-p (nth 1 d) subst) (xa-gtyp-any-fn-p (nth 1 d) subst)))
+       (xa-gtyp-mk-or-in (xa-gtyp-primary-list-loop (nth 1 d) subst nil) subst))
+      (t val))))
 
-;; Fast predicate testing whether any argument type in `xs` resolves to a multi-value `("values" ...)` tuple.
+;; Fast predicate testing whether any argument type in `xs` needs `xa-gtyp-primary-type` rewriting.
 (def- xa-gtyp-primary-list-need-p (xs subst)
   (if (null xs)
     nil
     (let ((x (car xs)))
-      (if (and (pairp x) (let ((d (xa-gtyp-deref x subst))) (and (pairp d) (equal (car d) "values"))))
+      (if (and (pairp x)
+               (let ((d (xa-gtyp-deref-raw x subst)))
+                 (and (pairp d)
+                      (or (equal (car d) "values")
+                          (and (xa-gtyp-ja-p d) (xa-gtyp-subst-strict-p subst))))))
         t
         (xa-gtyp-primary-list-need-p (cdr xs) subst)))))
 
-;; Applies `xa-gtyp-primary-type` to every element of a call-argument type list, reusing `xs` when none is `"values"`.
+;; Applies `xa-gtyp-primary-type` to every element of type list `xs`, reusing `xs` when none needs rewriting.
 (def xa-gtyp-primary-list (xs subst acc)
   (if (and (null acc) (null (xa-gtyp-primary-list-need-p xs subst))) xs (xa-gtyp-primary-list-loop xs subst acc)))
 
-;; Rebuilding loop for `xa-gtyp-primary-list` when at least one element resolves to `"values"`.
+;; Maps `xa-gtyp-primary-type` over `xs` (used by `xa-gtyp-primary-list` and strict join-any promotion).
 (def- xa-gtyp-primary-list-loop (xs subst acc)
   (if (null xs)
     (reverse acc)
