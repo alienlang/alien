@@ -14,7 +14,7 @@ Alien separates compile-time tracing primitives from the opt-in OTLP SDK so appl
   - **Scoped span-token safety:** Span tokens are lexically scoped and verified for LIFO discipline in the AIR/MIR CFG verifier (`--verify-ir`) and XAO linker (`alien-link`), rejecting forged tokens, closure captures, escaped returns, and mixed `--otel`/`--no-otel` object links.
   - **Lock-free SPSC runtime:** Under `--otel`, spans record into per-producer SPSC ring buffers (capped at `16 MiB` by default, non-blocking drop-on-full), with `64 B` per-actor OTel sidecars under `--acr --otel`, vDSO monotonic/wall clocks on Linux, and `alien_otel_after_fork` lifecycle hooks for `--lib` C-ABI embeddings.
 - **Layer B (Opt-In Pure-Alien OTLP v1.3.2 SDK, `lib/otel/`):**
-  - **Pure Core (`lib/otel/core.aln`, 6 modules):** W3C Trace Context Level 1, W3C Baggage, 26-byte binary `OtelCtx`, single-word 64-bit head/tail samplers, OTLP/Protobuf v1.3.2 encoder + partial-success decoder, OTLP/JSON v1.3.2 encoder, and bounded metrics/logs. Compiles cleanly under `--caps none --strict-types --target wasm32-unknown-unknown` (`22,949 B` stripped Wasm32).
+  - **Pure Core (`lib/otel/core.aln`, 6 modules):** W3C Trace Context Level 1, W3C Baggage, 26-byte binary `OtelCtx`, single-word 64-bit head/tail samplers, OTLP/Protobuf v1.3.2 encoder + partial-success decoder, OTLP/JSON v1.3.2 encoder, and bounded metrics/logs. Compiles cleanly under `--caps none --strict-types --target wasm32-unknown-unknown` (the standalone W3C round-trip demo below compiles to `61,766 B` with `--wasm-compact --wasm-strip -O2`).
   - **SDK & Exporters (`lib/otel/otel.aln`, 6 modules):** Effect-polymorphic `SyncTracerProvider`, ACR `ActorTracerProvider` batch span processor, `OTEL_*` environment configuration with protocol-aware anti-smuggling header validation, OTLP/HTTP (Protobuf, gzip, JSON), OTLP/gRPC over HTTP/2 (`h2c` and Ed25519-pinned TLS 1.3 ALPN `h2`), and `AF_UNIX` binary/line-delimited relays.
   - **Pillar Adapters (`lib/otel/adapt_{web,db,dw}.aln`, 3 modules):** Thin zero-coupling trace adapters for AlienWeb (`SERVER`/`CLIENT` spans + cross-origin baggage stripping), AlienDB (`db.system = "aliendb"`), and AlienDW (`db.system = "aliendw"`).
 
@@ -45,7 +45,8 @@ Compile and run with tracing erased (`0 B` overhead) or active:
 build/alien --lib-dir lib -O2 --file order.aln --out-elf /tmp/order_off
 /tmp/order_off --call main --args '()'
 
-# Instrumented build with IR verification
+# Instrumented build with IR verification (with no active provider, spans take the ~1.4 ns disabled fast path;
+# activate a provider as in Example 3 to record and export spans)
 build/alien --lib-dir lib -O2 --otel --verify-ir --file order.aln --out-elf /tmp/order_on
 /tmp/order_on --call main --args '()'
 ```
@@ -73,11 +74,11 @@ Import `otel.core` (or `otel.context`) for 100% pure W3C `traceparent`, `tracest
     "user=alice,tier=pro"))
 ```
 
-Verify pure Wasm32 compilation with zero capabilities:
+Verify pure Wasm32 compilation with zero capabilities (`61,766 B` stripped):
 
 ```sh
 build/alien --lib-dir lib --caps none --strict-types --target wasm32-unknown-unknown \
-  -O2 --file w3c_demo.aln --out-obj /tmp/w3c_demo.wasm
+  --wasm-compact --wasm-strip -O2 --file w3c_demo.aln --out-obj /tmp/w3c_demo.wasm
 ```
 
 ### 3. Layer B OTLP SDK: Sync Provider & OTLP/gRPC or OTLP/HTTP Export
@@ -112,15 +113,35 @@ Use `otel.otel` to activate the Layer A ring buffer, configure sampling, drain b
            0))))))
 ```
 
+Compile with `--otel` (required to activate the runtime ring buffer; without `--otel`, `otel-sync-provider-start` returns `Err "otel-disabled"`):
+
+```sh
+build/alien --lib-dir lib -O2 --otel --verify-ir --file sdk_demo.aln --out-elf /tmp/sdk_demo
+/tmp/sdk_demo --call main --args '()'   # prints: exported otlp bytes=205
+```
+
 For production OTLP/gRPC or OTLP/HTTP export with ACR background batch processing:
 
 - **OTLP/gRPC (`lib/otel/export_grpc.aln`):** Build a validated config via `otel/otel-grpc-config-from-env` (or `otel/otel-grpc-config-from-env-pinned` with a 64-hex Ed25519 TLS pin for `https://`), then start `otel/otel-grpc-provider-start` (sync) or `otel/otel-grpc-actor-provider-start` (ACR background batch processor).
 - **OTLP/HTTP (`lib/otel/export_http.aln`):** Resolve `otel/otel-config-from-env` and `otel/otel-http-opts-from-config` (or `otel/otel-http-opts-from-config-pinned`), then start `otel/otel-http-sync-provider-start` or `otel/otel-http-batch-processor-start` (supports Protobuf, gzip compression, and OTLP JSON).
-- **AF_UNIX Relay (`lib/otel/export_unix.aln`):** Start `otel/otel-unix-sync-provider-start`, `otel/otel-unix-raw-sync-provider-start` (`u32le` length-prefixed binary frames), or `otel/otel-unix-batch-processor-start`.
+- **AF_UNIX Relay (`lib/otel/export_unix.aln`):** Start `otel/otel-unix-sync-provider-start`, `otel/otel-unix-raw-sync-provider-start` (`u32le` length-prefixed binary frames), or `otel/otel-unix-batch-processor-start` (see runnable example [`examples/otel/unix_relay.aln`](../examples/otel/unix_relay.aln)).
 
 ### 4. Pillar Adapters (AlienWeb, AlienDB, AlienDW)
 
-Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no-otel`:
+Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no-otel` (activate a provider as in Example 3 to record and export spans):
+
+```lisp
+(import otel.adapt_db :as odb)
+
+(def run-query () -> i64 !trace
+  (odb/otel-db-record-rows 12)
+  12)
+
+(def main () -> i64 (!trace !io)
+  (let ((rows (odb/otel-db-with-query "billing" "SELECT" "invoices" run-query)))
+    (print (cat "rows=" (str rows)))
+    0))
+```
 
 - **AlienWeb (`lib/otel/adapt_web.aln`):**
   - `otel-web-handle`: Extracts `traceparent`, `tracestate`, and `baggage` independently (malformed baggage never breaks trace propagation), runs the handler inside a `SERVER` span (`SpanKind = 2`) with `http.request.method`, `url.path`, and `http.response.status_code`, marks `>= 500` responses as `ERROR`, and attaches response trace headers.
@@ -136,9 +157,9 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 ### Compiler Flags & Capability Rules
 
 - **`--no-otel` (default):** Erases all tracing forms after typechecking and purity checking (`0 B` binary delta, `0` OTel runtime symbols).
-- **`--otel`:** Lowers Layer A tracing forms to AIR-L and links the on-demand OTel runtime module (`src/xa_air_rt_w1_otel.aln`).
+- **`--otel`:** Lowers Layer A tracing forms to AIR-L and links the on-demand native OTel runtime module.
 - **`--caps trace`:** Required to use tracing forms when capability restrictions are enabled; `--caps none` rejects `!trace` at compile time under both `--no-otel` and `--otel`.
-- **`--verify-ir`:** Verifies lowered AIR and post-RA MIR invariants, including LIFO span-scope discipline and read-only `rt_otel_bss` / TLS guard accesses.
+- **`--verify-ir`:** Verifies lowered AIR and post-RA MIR invariants, including LIFO span-scope discipline and read-only OTel global-state and TLS guard accesses.
 - **Unsupported targets fail closed:** `--freestanding`, `--wasm-embedded`, and Tier-1/Tier-2 sandboxes reject `--otel` and `alien_otel_after_fork`.
 
 ### Supported `OTEL_*` Environment Variables (`lib/otel/env.aln`)
@@ -167,7 +188,7 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 - **Linux x86-64 & AArch64:** Direct inline x86-64 disabled/mode-0 guards, zero-syscall static vDSO `clock_gettime` (with `INT64_MAX` overflow guard), lock-free SPSC rings, and full `--acr` M:N green-actor sidecar propagation.
 - **macOS / iOS AArch64 & Android AArch64:** Native `clock_gettime` PAL and `--lib` C-ABI prefix/shared-runtime exports.
 - **Windows x64 (`x86-64-pc-windows-msvc`):** `QueryPerformanceCounter` / `GetSystemTimePreciseAsFileTime` PAL and ABI-safe Win64 `alien_otel_after_fork` wrappers preserving non-volatile registers and `GetLastError`.
-- **WebAssembly (`wasm32` / WASI):** Pure `lib/otel/core.aln` compiles under `--caps none --strict-types` (`22,949 B`), WASI `random_get` auto-seeding, and pull-based `OtelWasmStaging` (`otel-wasm-staging-new`, `otel-wasm-flush-to-staging`, `otel-wasm-take-batch`) for zero-network browser/edge hosts.
+- **WebAssembly (`wasm32` / WASI):** Pure `lib/otel/core.aln` compiles under `--caps none --strict-types --target wasm32-unknown-unknown` (`61,766 B` stripped with `--wasm-compact --wasm-strip -O2` for the W3C round-trip demo above), WASI `random_get` auto-seeding, and pull-based `OtelWasmStaging` (`otel-wasm-staging-new`, `otel-wasm-flush-to-staging`, `otel-wasm-take-batch`) for zero-network browser/edge hosts.
 - **C-ABI Shared Libraries (`--lib`):** Full `alien_lib_init` / `alien_lib_shutdown` BSS reset (preserving partial shard-unmap recovery state when `munmap` fails) and `alien_otel_after_fork` post-fork ring/state re-initialization.
 
 ## Module Inventory (`lib/otel/`, 15 Modules)
@@ -175,7 +196,7 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 - **Pure Core (`--caps none --strict-types --target wasm32-unknown-unknown`, 6 modules):**
   - [`lib/otel/core.aln`](../lib/otel/core.aln): Pure Wasm32-safe re-export facade.
   - [`lib/otel/context.aln`](../lib/otel/context.aln): W3C Trace Context Level 1, W3C Baggage, and 26-byte binary `OtelCtx` codec.
-  - [`lib/otel/sampler.aln`](../lib/otel/sampler.aln): Single-word 64-bit sampler packer, 50-bit `TraceIdRatioBased`, 5-arm `ParentBased`, and bounded `TailPolicy` / `TailBuffer`.
+  - [`lib/otel/sampler.aln`](../lib/otel/sampler.aln): Single-word 64-bit sampler packer, 50-bit `TraceIdRatioBased` (sampling on the low 50 bits of `trace_id`, distinct from the draft W3C Level 2 56-bit `r`-value proposal), 5-arm `ParentBased`, and bounded `TailPolicy` / `TailBuffer`.
   - [`lib/otel/proto_wire.aln`](../lib/otel/proto_wire.aln): OTLP/Protobuf v1.3.2 wire encoder (traces, metrics, logs), `OTEL_RAW_V1` binary codec, RFC 3629 UTF-8 sanitizer, and `PartialSuccess` decoder.
   - [`lib/otel/proto_json.aln`](../lib/otel/proto_json.aln): Strict RFC 8259 OTLP v1.3.2 JSON encoder (exact 64-bit decimal strings, lowercase hex IDs, Base64 `bytesValue`).
   - [`lib/otel/metrics.aln`](../lib/otel/metrics.aln): Counter, UpDownCounter, Gauge, Explicit/Exponential Histograms, Delta/Cumulative temporality, and `OtelCtx`-correlated logs.
@@ -193,11 +214,11 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 
 ## Formal Verification (Lean 4)
 
-Four Init-only Lean 4 proof suites under `bench/verify/otel/` verify the core codecs, sampler arithmetic, protobuf framing, and SPSC ring/lifecycle state machine with **214 public (249 total) theorems**, `0 sorry`, `0 sorryAx`, and 100% `#print axioms` verification via `make verify-otel`:
+Four hand-written, Init-only Lean 4 specification models under `bench/verify/otel/` formally verify the core codecs, sampler arithmetic, protobuf framing, and SPSC ring/lifecycle state machine with **214 public (249 total) theorems**, `0 sorry` and `0 sorryAx` (zero custom axioms; standard Lean foundational axioms only), and 100% `#print axioms` checking via `make verify-otel`:
 
 - [`bench/verify/otel/OtelContextProofs.lean`](../bench/verify/otel/OtelContextProofs.lean): **28 public theorems** covering `OtelCtx` 26-byte encoding/decoding, traceparent parsing/formatting round-trips, all-zero ID rejection, and W3C flags preservation.
 - [`bench/verify/otel/OtelSamplerProofs.lean`](../bench/verify/otel/OtelSamplerProofs.lean): **25 public theorems** covering single-word 64-bit sampler bit-packing, 50-bit ratio monotonicity and boundary behavior (`0` = always drop, `1_000_000` = always sample), and 5-arm `ParentBased` delegation.
-- [`bench/verify/otel/OtelProtoProofs.lean`](../bench/verify/otel/OtelProtoProofs.lean): **31 public theorems** covering varint/fixed64 wire encoding bounds, 32-bit `OtelU64` limb masking, RFC 3629 UTF-8 sanitization soundness, and `OTEL_RAW_V1` framing invariants.
+- [`bench/verify/otel/OtelProtoProofs.lean`](../bench/verify/otel/OtelProtoProofs.lean): **31 public theorems** covering `OTEL_RAW_V1` header/flag validation and size bounds, inline and dynamic TLV cardinality/depth caps (`<= 8`), 64-bit protobuf varint/tag/submessage framing round-trips, and RFC 3629 UTF-8 sanitization soundness and idempotence.
 - [`bench/verify/otel/OtelRingModel.lean`](../bench/verify/otel/OtelRingModel.lean): **130 public theorems** covering SPSC ring capacity/wrap-around safety, Dekker ready-byte handshakes, shard admission and retirement quiescence, active-span accounting, and shutdown/re-init invariants.
 
 Run the full OTel test and proof gates:
@@ -216,10 +237,16 @@ The 7-workload benchmark suite in [`bench/otel/`](../bench/otel/README.md) compa
 - **Reproduce locally:**
   - `build/alien-run --lib-dir lib bench/otel/run_bench.aln -- --out-json bench/otel/results.json`
 - **Verified highlights (`bench/otel/results.json`, median of 5 runs):**
-  - **W1 (Compile-time disabled, 50M ops):** Alien `#1` at `1.78 ns/op` (`0 B` stripped binary delta, `258.7M` insns) vs C++ `2.04 ns/op` and Go `2.05 ns/op`.
-  - **W6 (End-to-end HTTP/1.1 + W3C `traceparent` & nonempty `tracestate`, 40k reqs/trial):** Alien `#1` across all 3 modes: `off = 477,911 req/s` (`p99 = 66.45 us`), `1% = 405,983 req/s`, `100% = 387,825 req/s` vs C++ (`343,052` / `321,493` / `380,963 req/s`) and Go (`215,242` / `218,814` / `205,618 req/s`).
-  - **W4 (4-fixture W3C round-trip) & W5 (OTLP/Protobuf v1.3.2 512-span batch, byte-identical `115,923 B`):** Active WIP with full PMU and disassembly gap breakdowns documented in [`bench/otel/README.md`](../bench/otel/README.md).
-  - **W2, W3 & W7 (Layer A runtime & ACR actor benchmarks):** Full latest measurements and validity statuses are recorded in [`bench/otel/results.json`](../bench/otel/results.json).
+  - **W1 (Compile-time disabled, 50M ops):** Alien `#1` at `1.79 ns/op` (`0 B` stripped binary delta, `258.6M` insns), `1.14x` faster than C++ (`2.04 ns/op`) and `1.15x` faster than Go (`2.05 ns/op`).
+  - **W2a (SDK disabled, 10M spans):** Alien tied `#1` with C++ at `1.42 ns/span`, `2.32x` faster than Go (`3.29 ns/span`).
+  - **W2b (AlwaysOff + full W3C propagation, 10M spans):** Alien `#1` at `7.27 ns/span` (`0.00 B/span` heap) vs C++ `7.40 ns/span` and Go `7.79 ns/span`.
+  - **W3b-sat (Saturation drop-on-full, 1M spans):** Alien `#1` at `76.83 ns/sp`, `1.17x` faster than C++ (`89.92 ns/sp`) and `2.24x` faster than Go (`171.78 ns/sp`).
+  - **W6 (End-to-end HTTP/1.1 + W3C `traceparent` & nonempty `tracestate`, 40k reqs/trial; loopback runs carry multi-percent variance):**
+    - **Compile-off (`--no-otel`):** Alien `#1` throughput (`443,039 req/s`, `1.16x` faster than C++ `382,757 req/s`, `2.10x` faster than Go `211,317 req/s`) and `#1` `p99` (`68.01 us` vs C++ `71.86 us`); C++ leads `p50` (`29.43 us` vs Alien `31.77 us`) (latency WIP).
+    - **1% `TraceIdRatioBased`:** Alien `389,028 req/s` (`+12.19%` delta vs `--no-otel`, `1.83x` faster than Go `212,730 req/s`, `p50 = 35.87 us`, `p99 = 74.51 us`) vs C++ `417,135 req/s` (`p50 = 31.39 us`, `p99 = 68.84 us`) (WIP).
+    - **100% `AlwaysOn`:** Alien `#1` throughput (`407,175 req/s`, `1.20x` faster than C++ `339,145 req/s`, `1.97x` faster than Go `206,211 req/s`) and `#1` `p99` (`74.93 us` vs C++ `80.78 us`); C++ leads `p50` (`32.54 us` vs Alien `36.26 us`) (latency WIP).
+  - **W7b (10k parked actors with open recording spans, `10,000/10,000` intact):** Alien `694.53 ns/resume` (`1.50x` faster than Go `1,040.89 ns/resume`) at `219.54 MiB` RSS vs Go `34.58 MiB` RSS and single-threaded C++20 stackless coroutines `12.22 MiB` RSS / `48.60 ns/resume` (WIP).
+  - **Remaining WIP rows:** W3a-1T (`382.25 ns/sp` vs C++ `353.47` and Go `623.32`), W3a-8T (`INVALID` across all three languages under unthrottled drop-on-full: `1/5` Alien, `0/5` C++/Go), W4 (`323.13 ns/op` vs Go `296.23` and C++ `187.51`), W5 (byte-identical `115,923 B` SHA-256 at `64.50 us/b` vs Go `64.03 us/b` and C++ `25.66 us/b`), and W7a (`472.67 MiB` / `10,496 ns/wake`). Full measurements and `perf stat` breakdowns live in [`bench/otel/results.json`](../bench/otel/results.json) and [`bench/otel/README.md`](../bench/otel/README.md).
 
 ## Further Reading
 
