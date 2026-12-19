@@ -85,6 +85,14 @@ static inline int32_t create_engine_impl(
     if (rc != AD_OK) { EngineRegistry::inst().set_global_err(err); return rc; }
     eng->mc.weight_bytes = eng->weight_slab_bytes;
 
+    int dev_id = 0, maj = 8, min = 0;
+    if (cudaGetDevice(&dev_id) == cudaSuccess) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev_id) == cudaSuccess) {
+            eng->sm_major = maj;
+        }
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev_id);
+    }
+
     cudaError_t ce = cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking);
     if (ce == cudaSuccess) ce = cudaStreamCreateWithFlags(&eng->stream2, cudaStreamNonBlocking);
     if (ce == cudaSuccess) ce = cudaEventCreateWithFlags(&eng->ev_fork, cudaEventDisableTiming);
@@ -108,6 +116,34 @@ static inline int32_t create_engine_impl(
         if (eng->stream) cudaStreamDestroy(eng->stream);
         if (eng->d_weight_slab) cudaFree(eng->d_weight_slab);
         return AD_ERR_CUDA;
+    }
+
+    /* Probe Hopper sm_90a WGMMA cubin on eng->stream using a per-call device flag
+     * (no global __device__ mutable state, no explicit cudaDeviceSynchronize, and immediate launch error check). */
+    if (maj == 9 && min == 0) {
+        int32_t* d_flag = nullptr;
+        if (cudaMalloc(&d_flag, sizeof(int32_t)) == cudaSuccess) {
+            int32_t h_flag = 0;
+            cudaError_t pe = cudaMemsetAsync(d_flag, 0, sizeof(int32_t), eng->stream);
+            if (pe == cudaSuccess) {
+                ad_sm90_wgmma_probe_kernel<<<1, 1, 0, eng->stream>>>(d_flag);
+                pe = cudaGetLastError();
+            }
+            if (pe == cudaSuccess) {
+                pe = cudaMemcpyAsync(&h_flag, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, eng->stream);
+            }
+            if (pe == cudaSuccess) {
+                pe = cudaStreamSynchronize(eng->stream);
+            }
+            if (pe == cudaSuccess && h_flag == 1) {
+                eng->sm90_wgmma_avail = true;
+            } else if (pe != cudaSuccess) {
+                cudaGetLastError();
+            }
+            cudaFree(d_flag);
+        } else {
+            cudaGetLastError();
+        }
     }
 
     auto t1 = std::chrono::steady_clock::now();

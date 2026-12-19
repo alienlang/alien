@@ -516,7 +516,112 @@
          (fx+ (fx+ (fx+ e16 e17) (fx+ e18 e19))
               (fx+ (fx+ (fx+ e20 e21) (fx+ e22 e23)) (fx+ (fx+ e24 e25) (fx+ e26 e27)))))))
 
-(def main () -> i64 (!io !ffi)
+;; Decode one ASCII hexadecimal digit to 0..15, or -1 if non-hex.
+(def- gcb-hex-val ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        (t -1)))
+
+;; Advance past spaces, tabs, and CR bytes inside a line slice.
+(def- gcb-skip-sp ((ln str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte ln i) 32) (fx= (byte ln i) 9) (fx= (byte ln i) 13)))
+    (gcb-skip-sp ln (fx+ i 1) n) i))
+
+;; Read up to 6 hexadecimal digits as a Unicode scalar value and end offset.
+(def- gcb-read-hex ((ln str) (i i64) (n i64) (acc i64) (digs i64)) -> (pair i64 i64)
+  (if (or (fx>= i n) (fx>= digs 6)) (cons acc i)
+    (let ((v (gcb-hex-val (byte ln i))))
+      (if (fx< v 0) (cons acc i)
+        (gcb-read-hex ln (fx+ i 1) n (fx+ (fx* acc 16) v) (fx+ digs 1))))))
+
+;; Reverse an integer list in linear O(k) time.
+(def- gcb-rev-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (gcb-rev-i64 (cdr xs) (cons (car xs) acc))))
+
+;; Return true if byte at offset i is a valid token boundary (EOL, comment '#', or ASCII whitespace).
+(def- gcb-sep-at? ((ln str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((b (byte ln i)))
+      (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 35)))))
+
+;; Strictly parse one GraphemeBreakTest.txt rule line (whitespace-delimited tokens, valid Unicode scalars only).
+(def- gcb-parse-line ((ln str) (i i64) (n i64) (sb strbuf) (want-rev (list i64)) (expect-marker bool) (n-cps i64) (ended-break bool)) -> (pair bool (pair str (list i64)))
+  (let ((p (gcb-skip-sp ln i n)))
+    (cond
+      ((or (fx>= p n) (fx= (byte ln p) 35))
+       (cons (and (not expect-marker) ended-break (fx> n-cps 0))
+         (cons (strbuf-to-str sb) (gcb-rev-i64 want-rev nil))))
+      (expect-marker
+       ;; Must see UTF-8 0xC3 0xB7 (break) or 0xC3 0x97 (join) followed by token boundary
+       (if (and (fx< (fx+ p 1) n) (fx= (byte ln p) 195) (gcb-sep-at? ln (fx+ p 2) n))
+         (let ((b1 (byte ln (fx+ p 1))))
+           (cond ((fx= b1 183)
+                  (let ((w1 (if (fx> n-cps 0) (cons (strbuf-len sb) want-rev) want-rev)))
+                    (gcb-parse-line ln (fx+ p 2) n sb w1 nil n-cps t)))
+                 ((and (fx= b1 151) (fx> n-cps 0))
+                  (gcb-parse-line ln (fx+ p 2) n sb want-rev nil n-cps nil))
+                 (t (cons nil (cons "" nil)))))
+         (cons nil (cons "" nil))))
+      ;; Must see valid non-surrogate Unicode scalar hex token followed by token boundary
+      (t
+       (let* ((hr (gcb-read-hex ln p n 0 0))
+              (cp (car hr))
+              (nxt (cdr hr)))
+         (if (or (fx= nxt p)
+               (fx> cp 1114111)
+               (and (fx>= cp 55296) (fx<= cp 57343))
+               (not (gcb-sep-at? ln nxt n)))
+           (cons nil (cons "" nil))
+           (gcb-parse-line ln nxt n (uni/uni-push-cp! sb cp) want-rev t (fx+ n-cps 1) nil)))))))
+
+;; Walk predicted UAX #29 grapheme boundaries in linear O(n) time against the expected list.
+(def- gcb-check-breaks ((txt str) (i i64) (n i64) (want (list i64))) -> bool
+  (cond
+    ((fx>= i n) (null want))
+    ((null want) nil)
+    (t
+     (let ((nxt (uni/uni-next-grapheme txt i n)))
+       (if (fx= nxt (car want))
+         (gcb-check-breaks txt nxt n (cdr want))
+         nil)))))
+
+;; Scan forward to the next LF newline byte.
+(def- gcb-find-nl ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 10)) i (gcb-find-nl s (fx+ i 1) n)))
+
+;; Stream all non-comment lines of GraphemeBreakTest.txt and count validated cases and failures.
+(def- gcb-run-lines ((raw str) (i i64) (n i64) (cases i64) (fails i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons cases fails)
+    (let* ((eol (gcb-find-nl raw i n))
+           (p0 (gcb-skip-sp raw i eol)))
+      (if (or (fx>= p0 eol) (fx= (byte raw p0) 35))
+        (gcb-run-lines raw (fx+ eol 1) n cases fails)
+        (let* ((pr (gcb-parse-line raw p0 eol (strbuf-new 32) nil t 0 nil))
+               (valid (car pr))
+               (txt (car (cdr pr)))
+               (want (cdr (cdr pr))))
+          (if (not valid)
+            (gcb-run-lines raw (fx+ eol 1) n cases (fx+ fails 1))
+            (let ((ok (gcb-check-breaks txt 0 (len txt) want)))
+              (gcb-run-lines raw (fx+ eol 1) n (fx+ cases 1) (if ok fails (fx+ fails 1))))))))))
+
+;; Verify official Unicode 16.0.0 UAX #29 GraphemeBreakTest.txt conformance (1093/1093 cases) plus malformed-input negative controls.
+(def- test-uax29-conformance () -> i64 (!io !fs-ro)
+  (let* ((args (sys-argv))
+         (p (if (fx> (len args) 1) (car (cdr args)) "../../../tests/data/unicode/GraphemeBreakTest.txt"))
+         (raw (read-file p))
+         (res (gcb-run-lines raw 0 (len raw) 0 0))
+         (cases (car res))
+         (fails (cdr res))
+         (neg "! invalid case\n÷ D800 ÷\n÷0061÷\n÷ 0041 × 0042\n÷ 0041 0042 ÷\n")
+         (nres (gcb-run-lines neg 0 (len neg) 0 0)))
+    (fx+ (check-i64 "uax29.cases" cases 1093)
+      (fx+ (check-i64 "uax29.fails" fails 0)
+        (fx+ (check-i64 "uax29.neg.cases" (car nres) 0)
+          (check-i64 "uax29.neg.fails" (cdr nres) 5))))))
+
+(def main () -> i64 (!io !fs-ro !ffi)
   (let* ((e0 (test-unicode-uax15))
          (e1 (test-clip-bpe))
          (e2 (test-t5-unigram))
@@ -524,7 +629,8 @@
          (e4 (test-utf8-malformed))
          (e5 (test-clip-and-t5-adversarial))
          (e6 (test-ffi-guards))
-         (tot (fx+ e0 (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6))))))))
+         (e7 (test-uax29-conformance))
+         (tot (fx+ e0 (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 (fx+ e6 e7)))))))))
     (if (fx= tot 0)
-      (progn (print "[OK] All Pure-Alien Wave 3 CPU tests (UAX #15, CLIP BPE, T5 Unigram Viterbi, lib/png round-trip) PASSED!") 0)
+      (progn (print "[OK] All Pure-Alien Wave 3 CPU tests (UAX #15, 1093/1093 UAX #29, CLIP BPE, T5 Unigram Viterbi, lib/png round-trip, UTF-8/FFI guards) PASSED!") 0)
       1)))

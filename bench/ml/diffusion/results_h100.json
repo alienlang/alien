@@ -1,0 +1,313 @@
+{
+  "device_arch": "NVIDIA H100 (sm_90, 132 SMs)",
+  "cuda": "13.3.0",
+  "torch": "2.17.0a0",
+  "protocol": "Synthetic-topology isolated-subprocess true A-B-B-A benchmark (bench/ml/diffusion/bench_h100_synthetic.py, 10 validated finite positive iterations per half-block = 20 per arm) comparing AlienDiffusion (loading generated exact-topology synthetic BF16 safetensors checkpoints) against an equivalent-topology synthetic pure-PyTorch nn.Module harness (independently initialized BF16 weights, identical cond.safetensors inputs z0 / class_ids / prompt_embeds / pooled_prompt_embeds, matched host RGB8 uint8 copy --bench-include-rgb8, non-identity rotary frequencies, and per-scheduler step structure, probing both reduce-overhead and max-autotune and selecting the faster compiled mode; distinct from real-checkpoint Gate A/B in results.json). Both Alien and PyTorch half-block medians for both eager and compile A-B-B-A sequences and within-sequence block-stratified bootstrap 95% conditional intervals (conditional_ci95) are recorded; alien_slab_peak_gib reports the CLI's planned weight+working VRAM slab footprint (peak_gib).",
+  "workloads": [
+    {
+      "id": "dit_256_b1_dpm25",
+      "arch": "dit",
+      "resolution": "256x256",
+      "batch": 1,
+      "steps": 25,
+      "scheduler": "dpm2m",
+      "iters_per_block": 10,
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_ms": 70.47,
+        "max_autotune_ms": 66.39
+      },
+      "alien_ms": 55.41,
+      "alien_block_medians_ms": [
+        55.41,
+        55.41
+      ],
+      "alien_eager_ms": 54.95,
+      "alien_eager_block_medians_ms": [
+        55.47,
+        54.25
+      ],
+      "alien_graph_nodes": 7479,
+      "alien_slab_peak_gib": 1.65,
+      "pytorch_eager_ms": 200.91,
+      "pytorch_eager_block_medians_ms": [
+        210.45,
+        199.46
+      ],
+      "pytorch_compile_ms": 66.37,
+      "pytorch_compile_block_medians_ms": [
+        66.41,
+        66.3
+      ],
+      "speedup_vs_eager": 3.6562,
+      "speedup_vs_eager_conditional_ci95": [
+        3.6462,
+        3.7268
+      ],
+      "speedup_vs_compile": 1.1978,
+      "speedup_vs_compile_conditional_ci95": [
+        1.1956,
+        1.199
+      ],
+      "compile_margin_ms": 10.96,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks"
+    },
+    {
+      "id": "dit_256_b4_dpm25",
+      "arch": "dit",
+      "resolution": "256x256",
+      "batch": 4,
+      "steps": 25,
+      "scheduler": "dpm2m",
+      "iters_per_block": 10,
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_ms": 148.33,
+        "max_autotune_ms": 146.09
+      },
+      "alien_ms": 139.52,
+      "alien_block_medians_ms": [
+        139.52,
+        139.57
+      ],
+      "alien_eager_ms": 139.32,
+      "alien_eager_block_medians_ms": [
+        139.11,
+        139.38
+      ],
+      "alien_graph_nodes": 9239,
+      "alien_slab_peak_gib": 1.84,
+      "pytorch_eager_ms": 236.39,
+      "pytorch_eager_block_medians_ms": [
+        236.99,
+        234.73
+      ],
+      "pytorch_compile_ms": 146.51,
+      "pytorch_compile_block_medians_ms": [
+        146.86,
+        145.92
+      ],
+      "speedup_vs_eager": 1.6967,
+      "speedup_vs_eager_conditional_ci95": [
+        1.6844,
+        1.7001
+      ],
+      "speedup_vs_compile": 1.0501,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0426,
+        1.0595
+      ],
+      "compile_margin_ms": 6.99,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks"
+    },
+    {
+      "id": "dit_256_b1_ddim50",
+      "arch": "dit",
+      "resolution": "256x256",
+      "batch": 1,
+      "steps": 50,
+      "scheduler": "ddim",
+      "iters_per_block": 10,
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_ms": 136.76,
+        "max_autotune_ms": 129.85
+      },
+      "alien_ms": 107.05,
+      "alien_block_medians_ms": [
+        105.3,
+        107.35
+      ],
+      "alien_eager_ms": 105.31,
+      "alien_eager_block_medians_ms": [
+        104.62,
+        106.05
+      ],
+      "alien_graph_nodes": 14704,
+      "alien_slab_peak_gib": 1.65,
+      "pytorch_eager_ms": 367.78,
+      "pytorch_eager_block_medians_ms": [
+        353.16,
+        374.87
+      ],
+      "pytorch_compile_ms": 130.7,
+      "pytorch_compile_block_medians_ms": [
+        130.93,
+        130.18
+      ],
+      "speedup_vs_eager": 3.4923,
+      "speedup_vs_eager_conditional_ci95": [
+        3.4399,
+        3.5059
+      ],
+      "speedup_vs_compile": 1.2209,
+      "speedup_vs_compile_conditional_ci95": [
+        1.2106,
+        1.2271
+      ],
+      "compile_margin_ms": 23.65,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks"
+    },
+    {
+      "id": "flux_512_b1_8",
+      "arch": "flux",
+      "resolution": "512x512",
+      "batch": 1,
+      "steps": 8,
+      "scheduler": "euler",
+      "iters_per_block": 10,
+      "compile_mode_selected": "reduce-overhead",
+      "compile_probe": {
+        "reduce_overhead_ms": 330.82,
+        "max_autotune_ms": 333.0
+      },
+      "alien_ms": 317.73,
+      "alien_block_medians_ms": [
+        318.95,
+        316.65
+      ],
+      "alien_eager_ms": 318.22,
+      "alien_eager_block_medians_ms": [
+        316.69,
+        318.53
+      ],
+      "alien_graph_nodes": 5120,
+      "alien_slab_peak_gib": 15.66,
+      "pytorch_eager_ms": 473.96,
+      "pytorch_eager_block_medians_ms": [
+        474.7,
+        472.57
+      ],
+      "pytorch_compile_ms": 333.5,
+      "pytorch_compile_block_medians_ms": [
+        334.74,
+        332.6
+      ],
+      "speedup_vs_eager": 1.4894,
+      "speedup_vs_eager_conditional_ci95": [
+        1.4793,
+        1.5063
+      ],
+      "speedup_vs_compile": 1.0496,
+      "speedup_vs_compile_conditional_ci95": [
+        1.0352,
+        1.0646
+      ],
+      "compile_margin_ms": 15.77,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks"
+    },
+    {
+      "id": "flux_1024_b1_8",
+      "arch": "flux",
+      "resolution": "1024x1024",
+      "batch": 1,
+      "steps": 8,
+      "scheduler": "euler",
+      "iters_per_block": 10,
+      "compile_mode_selected": "max-autotune",
+      "compile_probe": {
+        "reduce_overhead_ms": 1143.89,
+        "max_autotune_ms": 1135.76
+      },
+      "alien_ms": 1030.91,
+      "alien_block_medians_ms": [
+        1036.92,
+        1027.51
+      ],
+      "alien_eager_ms": 1028.76,
+      "alien_eager_block_medians_ms": [
+        1025.43,
+        1032.98
+      ],
+      "alien_graph_nodes": 6710,
+      "alien_slab_peak_gib": 16.44,
+      "pytorch_eager_ms": 1576.67,
+      "pytorch_eager_block_medians_ms": [
+        1576.36,
+        1577.22
+      ],
+      "pytorch_compile_ms": 1134.25,
+      "pytorch_compile_block_medians_ms": [
+        1137.51,
+        1133.56
+      ],
+      "speedup_vs_eager": 1.5326,
+      "speedup_vs_eager_conditional_ci95": [
+        1.5301,
+        1.5352
+      ],
+      "speedup_vs_compile": 1.1002,
+      "speedup_vs_compile_conditional_ci95": [
+        1.098,
+        1.1054
+      ],
+      "compile_margin_ms": 103.34,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks"
+    },
+    {
+      "id": "flux_1024_b1_28",
+      "arch": "flux",
+      "resolution": "1024x1024",
+      "batch": 1,
+      "steps": 28,
+      "scheduler": "euler",
+      "iters_per_block": 10,
+      "compile_mode_selected": "reduce-overhead",
+      "compile_probe": {
+        "reduce_overhead_ms": 3887.9,
+        "max_autotune_ms": 3895.14
+      },
+      "alien_ms": 3461.56,
+      "alien_block_medians_ms": [
+        3463.38,
+        3459.97
+      ],
+      "alien_eager_ms": 3463.39,
+      "alien_eager_block_medians_ms": [
+        3467.98,
+        3459.55
+      ],
+      "alien_graph_nodes": 19886,
+      "alien_slab_peak_gib": 16.44,
+      "pytorch_eager_ms": 5302.17,
+      "pytorch_eager_block_medians_ms": [
+        5300.53,
+        5302.17
+      ],
+      "pytorch_compile_ms": 3902.0,
+      "pytorch_compile_block_medians_ms": [
+        3908.22,
+        3898.35
+      ],
+      "speedup_vs_eager": 1.5309,
+      "speedup_vs_eager_conditional_ci95": [
+        1.5275,
+        1.5371
+      ],
+      "speedup_vs_compile": 1.1272,
+      "speedup_vs_compile_conditional_ci95": [
+        1.1248,
+        1.1298
+      ],
+      "compile_margin_ms": 440.44,
+      "observed_faster_eager": true,
+      "observed_faster_compile_both_blocks": true,
+      "verdict_compile": "observed_faster_both_blocks"
+    }
+  ],
+  "summary": {
+    "wins_vs_eager": 6,
+    "wins_vs_compile_both_blocks": 6,
+    "total_workloads": 6
+  }
+}
