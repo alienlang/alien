@@ -309,29 +309,27 @@
                                        (cs/netbrokerstate-ifcs broker) hw-hal-present (map) (map))))
       (make-netpipestate broker (map) (map) (car init) (cdr init) (map) (map) (map) (map) 1)))
 
-  ;; Return a copy of pipe with updated NetBrokerState.
+  ;; Return a copy of pipe with updated NetBrokerState via single-slot vec-set.
   (def net-pipe-with-broker ((pipe NetPipeState) (broker cs/NetBrokerState)) -> NetPipeState
-    (make-netpipestate broker (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-                       (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                       (netpipestate-tx-queues pipe) (netpipestate-read-permits pipe)
-                       (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
-                       (netpipestate-next-ticket-id pipe)))
+    (netpipestate-with-broker pipe broker))
 
   ;; Advance broker monotonic clock to now-ms inside pipe.
   (def net-pipe-with-now ((pipe NetPipeState) (now-ms i64)) -> NetPipeState
     (net-pipe-with-broker pipe (cs/net-broker-with-now (netpipestate-broker pipe) now-ms)))
 
-  ;; Build a PipeResult for a failure with NetErrClean.
+  ;; Build a PipeResult for a failure with NetErrClean (non-acyclic: keeps 1 compact copy at -O2).
   (def- pipe-fail ((pipe NetPipeState) (code str)) -> PipeResult
-    (make-piperesult nil code pipe
-                     (cs/net-outcome-clean code (core/net-quarantined-p (netpipestate-broker pipe)))
-                     0 0 0))
+    (if (fx< (len code) 0) (pipe-fail pipe code)
+      (make-piperesult nil code pipe
+                       (cs/net-outcome-clean code (core/net-quarantined-p (netpipestate-broker pipe)))
+                       0 0 0)))
 
-  ;; Build a PipeResult for success with NetOk.
+  ;; Build a PipeResult for success with NetOk (non-acyclic: keeps 1 compact copy at -O2).
   (def- pipe-ok ((pipe NetPipeState) (code str) (ms i64) (rid i64) (cid i64) (tid i64)) -> PipeResult
-    (make-piperesult t code pipe
-                     (cs/net-outcome-ok code ms 0 0 0 "" 0 0 (core/net-quarantined-p (netpipestate-broker pipe)))
-                     rid cid tid))
+    (if (fx< (len code) 0) (pipe-ok pipe code ms rid cid tid)
+      (make-piperesult t code pipe
+                       (cs/net-outcome-ok code ms 0 0 0 "" 0 0 (core/net-quarantined-p (netpipestate-broker pipe)))
+                       rid cid tid)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Naming, DNS Cache, Source Tickets, S1, H-DNS, UDP Rollover & S3 (Sections 4.3, 5.3, 5.4)
@@ -342,13 +340,9 @@
                           (dom-id i64) (dom-gen i64) (qname str) (qtype i64)) -> str
     (route/route-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
 
-  ;; Return a copy of pipe with updated dns-cache map.
+  ;; Return a copy of pipe with updated dns-cache map via single-slot vec-set.
   (def- pipe-with-dns-cache ((pipe NetPipeState) (cm (map str DnsCacheEntry))) -> NetPipeState
-    (make-netpipestate (netpipestate-broker pipe) cm (netpipestate-dns-rates pipe)
-                       (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                       (netpipestate-tx-queues pipe) (netpipestate-read-permits pipe)
-                       (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
-                       (netpipestate-next-ticket-id pipe)))
+    (netpipestate-with-dns-cache pipe cm))
 
   ;; Return current hop sequence number for op-id (0 for non-redirect ops, hop-count for HTTP redirects).
   (def pipe-op-hop-seq ((pipe NetPipeState) (op-id i64)) -> i64
@@ -434,150 +428,116 @@
       (route/route-resolve-ifc-id-epoch
         (cs/netbrokerstate-ifcs st) (or (fx= b (prof/BACKEND-HOST)) (fx= b (prof/BACKEND-BROWSER-LIVE))))))
 
+  ;; Consume 1 query slot from a domain generation's 20/s sliding window using precomputed dk.
+  (def- dns-rate-try-map-dk ((rm (map str ifc/NetRateWindow)) (now-ms i64)
+                             (dk str)) -> (? (map str ifc/NetRateWindow))
+    (if (fx= (len rm) 0)
+      (map-put rm dk (ifc/make-netratewindow (DNS-RATE-MAX-PER-SEC) (list now-ms)))
+      (let ((rw0 (get rm dk)))
+        (if (null rw0)
+          (map-put rm dk (ifc/make-netratewindow (DNS-RATE-MAX-PER-SEC) (list now-ms)))
+          (match (ifc/net-rate-window-try rw0 now-ms)
+            ((res/Err _) nil)
+            ((res/Ok rw2) (map-put rm dk rw2)))))))
+
   ;; Consume 1 query slot from a domain generation's 20/s sliding window; returns updated map or nil if rate-limited.
   (def- dns-rate-try-map ((rm (map str ifc/NetRateWindow)) (now-ms i64)
                           (dom i64) (gen i64)) -> (? (map str ifc/NetRateWindow))
-    (let* ((dk (cs/net-dom-gen-key dom gen))
-           (rw0 (get-or rm dk nil)))
-      (if (null rw0)
-        (put rm dk (ifc/make-netratewindow (DNS-RATE-MAX-PER-SEC) (list now-ms)))
-        (match (ifc/net-rate-window-try rw0 now-ms)
-          ((res/Err _) nil)
-          ((res/Ok rw2) (put rm dk rw2))))))
+    (dns-rate-try-map-dk rm now-ms (cs/net-dom-gen-key dom gen)))
 
   ;; Consume 1 query slot from a domain generation's 20/s sliding window (Section 5.3).
   (def- dns-rate-try ((pipe NetPipeState) (dom i64) (gen i64)) -> (pair bool NetPipeState)
     (let ((rm2 (dns-rate-try-map (netpipestate-dns-rates pipe)
                                  (cs/netbrokerstate-now-ms (netpipestate-broker pipe)) dom gen)))
-      (if (null rm2)
-        (cons nil pipe)
-        (cons t (make-netpipestate
-                  (netpipestate-broker pipe) (netpipestate-dns-cache pipe)
-                  rm2 (netpipestate-tuple-tables pipe)
-                  (netpipestate-ifcs pipe) (netpipestate-tx-queues pipe)
-                  (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
-                  (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
+      (if (null rm2) (cons nil pipe) (cons t (netpipestate-with-dns-rates pipe rm2)))))
+
+  ;; Build a fresh active S1 ResolveRecord stamped with query-net-ep and admission deadline.
+  (def- mk-s1-rrec ((st cs/NetBrokerState) (op cs/OpRecord) (op-id i64) (sid i64)
+                    (res-id-cfg i64) (host str) (rlit str) (ie-id i64) (ie-ep i64)
+                    (rid i64) (rgen i64) (now-ms i64)) -> cs/ResolveRecord
+    (cs/make-resolverecord-s1
+      rid rgen op-id (cs/netbrokerstate-boot-id st) (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
+      sid (cs/oprecord-slot-epoch op) res-id-cfg host rlit ie-id ie-ep
+      (fx+ now-ms (DNS-ADMISSION-BUDGET-MS)) (cs/netbrokerstate-net-epoch st)))
+
+  ;; Update broker and dns-rates on NetPipeState in one copy.
+  (def- pipe-with-br-rates ((p NetPipeState) (st cs/NetBrokerState)
+                            (rm (map str ifc/NetRateWindow))) -> NetPipeState
+    (make-netpipestate st (netpipestate-dns-cache p) rm (netpipestate-tuple-tables p)
+                       (netpipestate-ifcs p) (netpipestate-tx-queues p) (netpipestate-read-permits p)
+                       (netpipestate-redirects p) (netpipestate-op-stages p) (netpipestate-next-ticket-id p)))
 
   ;; Evaluate os-net-resolve-allowed-core for (op, slot, pu, needs-query) (Sections 4.1, 4.3, 5.3).
   (def- eval-resolve-allowed ((st cs/NetBrokerState) (op cs/OpRecord) (slot cs/NetCapRecord)
                               (pu url/ParsedUrl) (needs-q i64) (pu-from-s0 bool)) -> bool
-    (let* ((odom (cs/oprecord-owner-dom op))
-           (ogen (cs/oprecord-owner-gen op))
-           (p (get (cs/netbrokerstate-principals st) odom))
-           (req-op (if (fx= (cs/oprecord-kind op) (cs/OP-KIND-FLOW)) (cs/NET-OP-FLOW) (cs/NET-OP-REQUEST)))
-           (croom (if (fx= (cs/netcaprecord-depth slot) 0)
+    (let* ((depth (cs/netcaprecord-depth slot))
+           (anc (if (fx= depth 0) 1 (core/net-slot-anc-alive st slot)))
+           (croom (if (fx= depth 0)
                     (let ((hr (fx- (cs/netcaprecord-max-conns slot) (cs/netcaprecord-active-conns slot))))
                       (if (fx< hr 0) 0 hr))
-                    (core/net-ledger-conn-room st (cs/oprecord-slot-id op))))
-           (hpat (cs/netcaprecord-host-pattern slot))
-           (hmatch (if (and pu-from-s0 (fx= (len hpat) 1) (fx= (byte hpat 0) 42)
-                            (not (url/parsedurl-host-ip pu)))
-                     1
-                     (b01 (url/os-net-host-match-p hpat (url/parsedurl-host pu))))))
-      (acc/os-net-resolve-allowed-core
-        (b01 (cs/netcaprecord-active slot)) (core/net-slot-anc-alive st slot)
-        (cs/netcaprecord-boot-id slot) (cs/netbrokerstate-boot-id st)
-        (cs/netcaprecord-owner-dom slot) odom
-        (cs/netcaprecord-owner-gen slot) ogen
-        (cs/netcaprecord-net-epoch slot) (cs/netbrokerstate-net-epoch st)
-        (cs/oprecord-slot-epoch op) (cs/netcaprecord-slot-epoch slot)
-        (cs/netbrokerstate-now-ms st) (cs/netcaprecord-lease-exp slot)
-        (b01 (core/net-quarantined-p st))
-        (b01 (cs/netprincipal-untrusted p))
-        (cs/netprincipal-hwm-cls p) (cs/netprincipal-foreign-hwm p) (cs/netprincipal-sinks-ceil p)
-        (cs/netcaprecord-cap-kind slot) (cs/netcaprecord-op-mask slot)
-        (cs/netcaprecord-flags slot) (cs/netcaprecord-sink-mask slot)
-        (cs/netcaprecord-scheme-mask slot) (cs/netcaprecord-tls-mode slot)
-        (cs/netcaprecord-port-min slot) (cs/netcaprecord-port-max slot)
-        req-op (url/parsedurl-scheme-bit pu) (url/parsedurl-port pu)
-        hmatch (b01 (url/parsedurl-host-ip pu)) needs-q croom)))
+                    (core/net-ledger-conn-room st (cs/oprecord-slot-id op)))))
+      (cs/net-slot-eval-resolve-allowed st op slot pu anc croom needs-q pu-from-s0)))
 
   ;; S1 name gate at freshly sampled s1-now-ms (v3 Section 6.3): IP literal -> host map ->
   ;; epoch-aware LRU cache -> ResolveRecord stamped with query-net-ep at dispatch.
   (def net-s1-name-gate-at ((pipe NetPipeState) (op-id i64) (url-str str) (s1-now-ms i64)) -> PipeResult
     (let* ((st (netpipestate-broker pipe))
-           (op (get-or (cs/netbrokerstate-ops st) op-id nil)))
+           (op (get (cs/netbrokerstate-ops st) op-id)))
       (cond
-        ((or (null op) (cs/oprecord-cancelled op))
-         (pipe-fail pipe "cancelled"))
+        ((or (null op) (cs/oprecord-cancelled op)) (pipe-fail pipe "cancelled"))
         (t
          (let* ((sid (cs/oprecord-slot-id op))
-                (slot (get-or (cs/netbrokerstate-slots st) sid nil)))
-           (if (null slot)
-             (pipe-fail pipe "ERR_REVOKED")
-             (let* ((stg0 (get-or (cs/netbrokerstate-staged st) op-id nil))
+                (slot (get (cs/netbrokerstate-slots st) sid)))
+           (if (null slot) (pipe-fail pipe "ERR_REVOKED")
+             (let* ((stg0 (get (cs/netbrokerstate-staged st) op-id))
                     (spu (if (null stg0) nil (cs/netstagedreq-url stg0)))
-                    (pu-from-s0 (and (not (null spu)) (equal (url/parsedurl-canonical spu) url-str)))
-                    (pu-opt (if pu-from-s0
-                              spu
+                    (pu-from-s0 (and (not (null spu))
+                                     (let ((cn (url/parsedurl-canonical spu)))
+                                       (or (eq cn url-str) (equal cn url-str)))))
+                    (pu-opt (if pu-from-s0 spu
                               (match (url/os-net-url-parse url-str) ((res/Ok u) u) ((res/Err _) nil)))))
-               (if (null pu-opt)
-                 (pipe-fail pipe "ERR_ARG")
-                 (let* ((pu pu-opt)
-                        (pol (cs/netbrokerstate-policy st))
-                        (host (url/parsedurl-host pu))
-                        (hm (prof/netpolicy-hostmap pol))
+               (if (null pu-opt) (pipe-fail pipe "ERR_ARG")
+                 (let* ((pu pu-opt) (pol (cs/netbrokerstate-policy st))
+                        (host (url/parsedurl-host pu)) (hm (prof/netpolicy-hostmap pol))
                         (hm-ent (if (null hm) nil (find-hostmap-loop hm host)))
                         (res-id-cfg (cs/netcaprecord-resolver-id slot))
                         (bk (prof/netpolicy-backend pol))
                         (is-host-bk (or (fx= bk (prof/BACKEND-HOST)) (fx= bk (prof/BACKEND-BROWSER-LIVE))))
-                        (ie-id (if is-host-bk 0 (car (resolve-ifc-id-epoch st))))
-                        (ie-ep (if is-host-bk 1 (cdr (resolve-ifc-id-epoch st))))
+                        (ie-pr (if is-host-bk nil (resolve-ifc-id-epoch st)))
+                        (ie-id (if (null ie-pr) 0 (car ie-pr))) (ie-ep (if (null ie-pr) 1 (cdr ie-pr)))
                         (cm (netpipestate-dns-cache pipe))
                         (ck (if (fx= (len cm) 0) nil
                               (net-dns-cache-get-at pipe s1-now-ms (cs/netbrokerstate-net-epoch st)
                                                     res-id-cfg ie-id ie-ep
                                                     (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op) host 1)))
-                        (pipe1 (if (null ck) pipe (car ck)))
-                        (cache-ent (if (null ck) nil (cdr ck)))
-                        (local-src (or (url/parsedurl-host-ip pu) (not (null hm-ent)) (not (null cache-ent))))
-                        (needs-q (if local-src 0 1)))
+                        (pipe1 (if (null ck) pipe (car ck))) (cache-ent (if (null ck) nil (cdr ck)))
+                        (hip (url/parsedurl-host-ip pu))
+                        (needs-q (if (or hip (not (null hm-ent)) (not (null cache-ent))) 0 1)))
                    (cond
-                     ((not (eval-resolve-allowed st op slot pu needs-q pu-from-s0))
-                      (pipe-fail pipe1 "ERR_RIGHTS"))
-                     ((url/parsedurl-host-ip pu) (pipe-ok pipe1 "ip_literal" 0 0 0 0))
+                     ((not (eval-resolve-allowed st op slot pu needs-q pu-from-s0)) (pipe-fail pipe1 "ERR_RIGHTS"))
+                     (hip (pipe-ok pipe1 "ip_literal" 0 0 0 0))
                      ((not (null hm-ent)) (pipe-ok pipe1 "host_map" 0 0 0 0))
                      ((not (null cache-ent)) (pipe-ok pipe1 "cache_hit" 0 0 0 0))
                      ((fx<= res-id-cfg 0) (pipe-fail pipe1 "ERR_ENOENT"))
                      (t
-                      (let* ((rr-opt (find-resolver-loop (prof/netpolicy-resolvers pol) res-id-cfg)))
-                        (if (null rr-opt)
-                          (pipe-fail pipe1 "ERR_ENOENT")
+                      (let ((rr-opt (find-resolver-loop (prof/netpolicy-resolvers pol) res-id-cfg)))
+                        (if (null rr-opt) (pipe-fail pipe1 "ERR_ENOENT")
                           (let* ((now-ms (cs/netbrokerstate-now-ms st))
-                                 (rm2 (dns-rate-try-map (netpipestate-dns-rates pipe1) now-ms
-                                                        (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op))))
-                            (if (null rm2)
-                              (pipe-fail pipe1 "ERR_LIMIT")
-                              (let* ((rid (cs/netbrokerstate-next-rec-id st))
-                                     (rgen (cs/netbrokerstate-next-gen st))
+                                 (dk (cs/net-dom-gen-key (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)))
+                                 (rm2 (dns-rate-try-map-dk (netpipestate-dns-rates pipe1) now-ms dk)))
+                            (if (null rm2) (pipe-fail pipe1 "ERR_LIMIT")
+                              (let* ((rid (cs/netbrokerstate-next-rec-id st)) (rgen (cs/netbrokerstate-next-gen st))
                                      (baddrs (prof/netresolverspec-addrs rr-opt))
                                      (rlit (if (null baddrs) "" (prof/netaddr-bytes (car baddrs))))
-                                     (rrec (cs/make-resolverecord
-                                             rid rgen op-id (cs/netbrokerstate-boot-id st)
-                                             (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
-                                             sid (cs/oprecord-slot-epoch op) res-id-cfg host rlit
-                                             ie-id ie-ep rlit 0
-                                             (fx+ now-ms (DNS-ADMISSION-BUDGET-MS))
-                                             (DNS-PHASE-NONE) 0 1 1 0 0 0 0 nil ""
-                                             (cs/RES-STATE-ACTIVE) nil
-                                             (cs/netbrokerstate-net-epoch st) ie-ep)))
-                                (match (core/net-attach-resolve-bump st rrec (fx+ rid 1) (fx+ rgen 1))
-                                  ((res/Err ec)
-                                   (pipe-fail (make-netpipestate
-                                                st (netpipestate-dns-cache pipe1) rm2
-                                                (netpipestate-tuple-tables pipe1) (netpipestate-ifcs pipe1)
-                                                (netpipestate-tx-queues pipe1) (netpipestate-read-permits pipe1)
-                                                (netpipestate-redirects pipe1) (netpipestate-op-stages pipe1)
-                                                (netpipestate-next-ticket-id pipe1))
-                                              ec))
-                                  ((res/Ok st3)
-                                   (pipe-ok (make-netpipestate
-                                              st3 (netpipestate-dns-cache pipe1) rm2
-                                              (netpipestate-tuple-tables pipe1) (netpipestate-ifcs pipe1)
-                                              (netpipestate-tx-queues pipe1) (netpipestate-read-permits pipe1)
-                                              (netpipestate-redirects pipe1) (netpipestate-op-stages pipe1)
-                                              (netpipestate-next-ticket-id pipe1))
-                                            "resolve_created" 0 rid 0 0)))))))))))))))))))
+                                     (rrec (mk-s1-rrec st op op-id sid res-id-cfg host rlit ie-id ie-ep rid rgen now-ms))
+                                     (st3 (cs/net-broker-attach-res-s1 st rrec slot dk (fx+ rid 1) (fx+ rgen 1))))
+                                (if (not (null st3))
+                                  (make-piperesult t "resolve_created" (pipe-with-br-rates pipe1 st3 rm2)
+                                                   (abi/make-netoutcome (abi/NetOk) "resolve_created" 0 0 0 0 "" 0 0 nil)
+                                                   rid 0 0)
+                                  (match (core/net-attach-resolve-bump st rrec (fx+ rid 1) (fx+ rgen 1))
+                                    ((res/Err ec) (pipe-fail (pipe-with-br-rates pipe1 st rm2) ec))
+                                    ((res/Ok st4) (pipe-ok (pipe-with-br-rates pipe1 st4 rm2) "resolve_created" 0 rid 0 0))))))))))))))))))))
 
   ;; S1 name gate using broker now-ms (deterministic test wrapper).
   (def net-s1-name-gate ((pipe NetPipeState) (op-id i64) (url-str str)) -> PipeResult
