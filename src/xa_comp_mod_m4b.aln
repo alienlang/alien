@@ -850,7 +850,7 @@
                (nq (xa-cmod-xcmquos new-mod))
                (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
                (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
-               (streamed (xa-par-stream-fn opt sst sdefs))
+               (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode (car lfuncs))))
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
           (xa-air-m4b-par-fused-be-loop (cdr lfuncs) fn-lbl-map data-map
@@ -884,7 +884,7 @@
                (nq (xa-cmod-xcmquos new-mod))
                (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
                (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
-               (streamed (xa-par-stream-fn opt sst sdefs)))
+               (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode afn4))))
           (xa-air-m4b-par-fused-stream-jit-loop (cdr hfuncs) data-kinds fn-lbl-map data-map
             (xa-par-reset-code new-mod) (car streamed) (cdr streamed) target ptw-nogc nhr-ctx
             bclo-seen bclo-acc rt-acc pctx kd-ctx))))))
@@ -932,7 +932,7 @@
                 (nq (xa-cmod-xcmquos new-mod))
                 (qsl (if (eq nq (xa-cmod-xcmquos mod)) nil (xa-qs-new-lbls nq (xa-cmod-xcmquos mod) new-mod nil)))
                 (opt (if (null qsl) opt0 (xa-qs-rewrite-ir opt0 qsl nil)))
-                (streamed (xa-par-stream-fn opt sst sdefs)))
+                (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode afn4b))))
            (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
              (xa-par-reset-code new-mod) (car streamed) (cdr streamed) target ptw-nogc nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx meta1)))))))
 

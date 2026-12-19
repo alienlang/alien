@@ -1555,16 +1555,29 @@
             (xa-par-collect-str-defs (cdr insts) tbl acc)))
         (xa-par-collect-str-defs (cdr insts) tbl acc)))))
 
-;; Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk.
-(def xa-par-stream-fn (insts0 sst sdefs)
+;; Return `'user1` for verified single-value non-`raw-mv` AIR functions matching the x86-64 backend's `'sr1` predicate, else `'user`.
+(def xa-air-fn-user-stream-mode (fn)
+  (if (and (pairp fn) (eq (car fn) 'air-fn)
+           (not (xa-air-int-fn-raw-mv-p fn))
+           (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv")
+           (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "var-results"))
+           (let ((rets (xa-air-fn-rets fn)))
+             (and (fx<= (xa-list-len rets) 1)
+                  (or (null rets)
+                      (and (not (equal (str (car rets)) "i128"))
+                           (not (equal (str (car rets)) "u128")))))))
+    'user1 'user))
+
+;; Stream one numeric worker function with explicit user fusion mode (`'user` or `'user1`) and collect named defs.
+(def xa-par-stream-fn-mode (insts0 sst sdefs mode)
   (let* ((insts (xa-x64-compact-tc-stores insts0)) (pos (car sst))
          (gtbl (nth 1 sst))
          (acc (nth 2 sst))
-         (fenv (if (xa-stream-no-short-br-p insts) (xa-stream-mk-fenv 'user insts) nil))
+         (fenv (if (xa-stream-no-short-br-p insts) (xa-stream-mk-fenv mode insts) nil))
          (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0 fenv)))
     (if (null p1)
       (let* ((ninsts (xa-norm-insts insts))
-             (out (xa-stream-add-fn-ir-user ninsts 0 sst)))
+             (out (xa-stream-add-fn-ir-user-mode ninsts 0 sst mode)))
         (cons out (xa-par-collect-str-defs ninsts (nth 1 out) sdefs)))
       (let ((nlbls (nth 3 p1)))
         (if (fx= nlbls 0)
@@ -1583,6 +1596,10 @@
                  (g1 (nth 1 lay))
                  (a1 (xa-stream-fn-pass2-fenv insts pos 0 g1 (nth 2 lay) (nth 3 lay) acc fenv)))
             (cons (list (car lay) g1 a1) (xa-par-add-event-defs evts g1 sdefs))))))))
+
+;; Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk.
+(def xa-par-stream-fn (insts0 sst sdefs)
+  (xa-par-stream-fn-mode insts0 sst sdefs 'user))
 
 ;; Export only named labels, in reverse definition order matching the worker's original IR walk.
 (def- xa-par-add-event-defs (evts tbl acc)
