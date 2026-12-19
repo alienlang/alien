@@ -31,21 +31,17 @@
   (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (string-downcase (str (car p))) ""))
 
 ;; True for a `(record ...)` pattern.
-(def- xa-mpat-rec-p (p)
-  (equal (xa-mpat-hn p) "record"))
+(def- xa-mpat-rec-p (p) (equal (xa-mpat-hn p) "record"))
 
 ;; True for a `(: p T)` type pattern.
-(def- xa-mpat-ty-p (p)
-  (equal (xa-mpat-hn p) ":"))
+(def- xa-mpat-ty-p (p) (equal (xa-mpat-hn p) ":"))
 
 ;; Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
 ;; probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
-(def- xa-mpat-many (e)
-  (list '__xa_uniq nil e nil (list 'quote (list '__xa_many))))
+(def- xa-mpat-many (e) (list '__xa_uniq nil e nil (list 'quote (list '__xa_many))))
 
 ;; Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`.
-(def- xa-mpat-mark (e spec)
-  (list '__xa_uniq nil e nil (list 'quote spec)))
+(def- xa-mpat-mark (e spec) (list '__xa_uniq nil e nil (list 'quote spec)))
 
 ;; Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item.
 (def- xa-mpat-rec-items (args acc)
@@ -88,9 +84,7 @@
 (def- xa-mpat-parse-field (it)
   (if (or (null (pairp it)) (null (xa-asm-proper-list-p it)))
     (xa-mpat-bad-field it)
-    (let* ((k (car it))
-           (kstr (xa-rec-kw-name k))
-           (n (xa-list-len it)))
+    (let* ((k (car it)) (kstr (xa-rec-kw-name k)) (n (xa-list-len it)))
       (cond
         ((null kstr) (error (cat "Match error: record pattern key must be a keyword symbol, got " (format-sexp k))))
         ((equal n 1)
@@ -107,16 +101,14 @@
 (def- xa-mpat-parse-fields (items seen acc)
   (if (null items)
     (reverse acc)
-    (let* ((f (xa-mpat-parse-field (car items)))
-           (k (car f)))
+    (let* ((f (xa-mpat-parse-field (car items))) (k (car f)))
       (if (not (null (xa-sb-has-p k seen)))
         (error (cat "Match error: duplicate record pattern key " k))
         (xa-mpat-parse-fields (cdr items) (xa-avl-put k t seen) (cons f acc))))))
 
 ;; Parses a record pattern into `(fields open-p)`; fields keep their written order.
 (def- xa-mpat-parse-rec (p)
-  (let ((ir (xa-mpat-rec-items (cdr p) nil)))
-    (list (xa-mpat-parse-fields (car ir) nil nil) (cdr ir))))
+  (let ((ir (xa-mpat-rec-items (cdr p) nil))) (list (xa-mpat-parse-fields (car ir) nil nil) (cdr ir))))
 
 ;; Validates a type pattern `(: p T)` and returns `(p . T)`.
 (def- xa-mpat-parse-ty (p)
@@ -130,10 +122,7 @@
 
 ;; True when a parsed field list holds a defaulted field.
 (def- xa-mpat-has-dflt-p (fs)
-  (cond
-    ((null fs) nil)
-    ((equal (nth 1 (car fs)) "dflt") t)
-    (t (xa-mpat-has-dflt-p (cdr fs)))))
+  (cond ((null fs) nil) ((equal (nth 1 (car fs)) "dflt") t) (t (xa-mpat-has-dflt-p (cdr fs)))))
 
 ;; Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
 ;; (never its type), every argument of another compound pattern, and none for literals.
@@ -151,14 +140,10 @@
 (def- xa-mpat-validate-loop (stk stbl)
   (if (null stk)
     t
-    (let* ((p (car (car stk)))
-           (inor (cdr (car stk)))
-           (rem (cdr stk))
-           (hn (xa-mpat-hn p)))
+    (let* ((p (car (car stk))) (inor (cdr (car stk))) (rem (cdr stk)) (hn (xa-mpat-hn p)))
       (cond
         ((equal hn "record")
-         (let* ((fs (car (xa-mpat-parse-rec p)))
-                (_vb (xa-mpat-chk-var-binders fs stbl)))
+         (let* ((fs (car (xa-mpat-parse-rec p))) (_vb (xa-mpat-chk-var-binders fs stbl)))
            (if (and inor (xa-mpat-has-dflt-p fs))
              (error "Match error: record pattern defaults are not allowed inside an or pattern")
              (xa-mpat-validate-loop (xa-air-opt-kd-add-ref-aliases (reverse (xa-mpat-field-subs fs nil)) inor rem) stbl))))
@@ -184,9 +169,7 @@
 (def- xa-mpat-has-loop (stk want-rec)
   (if (null stk)
     nil
-    (let* ((p (car stk))
-           (rem (cdr stk))
-           (hn (xa-mpat-hn p)))
+    (let* ((p (car stk)) (rem (cdr stk)) (hn (xa-mpat-hn p)))
       (cond
         ((equal hn "record") t)
         ((equal hn ":") (if want-rec (xa-mpat-has-loop (if (pairp (cdr p)) (cons (nth 1 p) rem) rem) want-rec) t))
@@ -195,12 +178,10 @@
         (t (xa-mpat-has-loop rem want-rec))))))
 
 ;; True when a pattern contains a record or type pattern at any depth.
-(def xa-mpat-rich-p (p)
-  (xa-mpat-has-loop (list p) nil))
+(def xa-mpat-rich-p (p) (xa-mpat-has-loop (list p) nil))
 
 ;; True when a pattern contains a record pattern at any depth.
-(def- xa-mpat-has-rec-p (p)
-  (xa-mpat-has-loop (list p) t))
+(def- xa-mpat-has-rec-p (p) (xa-mpat-has-loop (list p) t))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 2: legacy views
@@ -224,17 +205,15 @@
 (def- xa-mpat-view-list (hd items mode kstk)
   (if (null items)
     (xa-mpat-view-cont (list hd) mode kstk)
-    (xa-mpat-view-eval (car items) mode (cons (list (list hd) (cdr items)) kstk))))
+    (xa-mpat-view-eval (car items) mode (xa-cl2 (list hd) (cdr items) kstk))))
 
 ;; Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten.
 (def- xa-mpat-view-cont (val mode kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (ndone (cons val (nth 0 fr)))
-           (todo (nth 1 fr)))
+    (let* ((fr (car kstk)) (ndone (cons val (nth 0 fr))) (todo (nth 1 fr)))
       (if (pairp todo)
-        (xa-mpat-view-eval (car todo) mode (cons (list ndone (cdr todo)) (cdr kstk)))
+        (xa-mpat-view-eval (car todo) mode (xa-cl2 ndone (cdr todo) (cdr kstk)))
         (xa-mpat-view-cont (reverse ndone) mode (cdr kstk))))))
 
 ;; Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view.
@@ -257,8 +236,7 @@
 
 ;; Rebuilds a record field item around a rewritten sub-pattern `s`.
 (def- xa-mpat-field-item (f s)
-  (let ((k (string-to-symbol (car f)))
-        (mode (nth 1 f)))
+  (let ((k (string-to-symbol (car f))) (mode (nth 1 f)))
     (cond
       ((equal mode "req") (list k s))
       ((equal mode "opt") (list k ':opt s))
@@ -274,11 +252,11 @@
 (def- xa-mpat-decompose (p)
   (let ((hn (xa-mpat-hn p)))
     (cond
-      ((equal hn ":") (let ((pt (xa-mpat-parse-ty p))) (cons (list ":" (car p) (cdr pt)) (list (car pt)))))
+      ((equal hn ":") (let ((pt (xa-mpat-parse-ty p))) (xa-cl3 ":" (car p) (cdr pt) (list (car pt)))))
       ((equal hn "record")
        (let ((pr (xa-mpat-parse-rec p)))
-         (cons (list "rec" (car p) (car pr) (nth 1 pr)) (xa-mpat-field-subs (car pr) nil))))
-      (t (cons (list "gen" (car p)) (cdr p))))))
+         (xa-cl4 "rec" (car p) (car pr) (nth 1 pr) (xa-mpat-field-subs (car pr) nil))))
+      (t (xa-cl2 "gen" (car p) (cdr p))))))
 
 ;; Inverse of `xa-mpat-decompose` over rewritten kids.
 (def- xa-mpat-recompose (data kids)
@@ -317,39 +295,35 @@
       ((equal hn "or")
        (if (null (cdr p))
          (xa-mpat-alts-cont nil kstk)
-         (xa-mpat-alts-eval (nth 1 p) (cons (list "or" nil (cdr (cdr p))) kstk))))
+         (xa-mpat-alts-eval (nth 1 p) (xa-cl3 "or" nil (cdr (cdr p)) kstk))))
       (t
        (let ((dk (xa-mpat-decompose p)))
          (if (null (cdr dk))
            (xa-mpat-alts-cont (list p) kstk)
-           (xa-mpat-alts-eval (car (cdr dk)) (cons (list "cmp" (car dk) (list nil) (cdr (cdr dk))) kstk))))))))
+           (xa-mpat-alts-eval (car (cdr dk)) (xa-cl4 "cmp" (car dk) (list nil) (cdr (cdr dk)) kstk))))))))
 
 ;; Continuation of `xa-mpat-alts-eval` combining child alternatives.
 (def- xa-mpat-alts-cont (val kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)))
       (if (equal (car fr) "or")
-        (let ((acc (xa-append-fast (nth 1 fr) val))
-              (todo (nth 2 fr)))
+        (let ((acc (xa-append-fast (nth 1 fr) val)) (todo (nth 2 fr)))
           (cond
             ((> (xa-list-len acc) 128) (error "Match error: or-pattern expansion exceeds 128 branches"))
             ((null todo) (xa-mpat-alts-cont acc rem))
-            (t (xa-mpat-alts-eval (car todo) (cons (list "or" acc (cdr todo)) rem)))))
-        (let ((parts (xa-mpat-cross (nth 2 fr) val nil))
-              (todo (nth 3 fr)))
+            (t (xa-mpat-alts-eval (car todo) (xa-cl3 "or" acc (cdr todo) rem)))))
+        (let ((parts (xa-mpat-cross (nth 2 fr) val nil)) (todo (nth 3 fr)))
           (if (null todo)
             (xa-mpat-alts-cont (xa-mpat-recompose-all (nth 1 fr) parts nil) rem)
-            (xa-mpat-alts-eval (car todo) (cons (list "cmp" (nth 1 fr) parts (cdr todo)) rem))))))))
+            (xa-mpat-alts-eval (car todo) (xa-cl4 "cmp" (nth 1 fr) parts (cdr todo) rem))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 4: runtime type tests built from raw types
 ;;; ---------------------------------------------------------------------------
 
 ;; Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...).
-(def- xa-mpat-untestable (rt)
-  (error (cat "Match error: type pattern cannot test " (format-sexp rt))))
+(def- xa-mpat-untestable (rt) (error (cat "Match error: type pattern cannot test " (format-sexp rt))))
 
 ;; Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`.
 (def- xa-mpat-fix-test (v)
@@ -395,8 +369,7 @@
 ;; Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 ;; structs), or nil when `nm` names neither.
 (def xa-mpat-tt-nominal (nm v stbl gid)
-  (let ((drec (xa-sb-get-val (cat "__data_type:" nm) stbl))
-        (shit (xa-avl-get nm stbl)))
+  (let ((drec (xa-sb-get-val (cat "__data_type:" nm) stbl)) (shit (xa-avl-get nm stbl)))
     (cond
       ((pairp drec) (xa-mpat-tt-variants (nth 2 drec) v stbl gid nil))
       ((and (not (null shit)) (pairp (cdr shit)) (symbolp (car (cdr shit))) (numberp (cdr (cdr shit))))
@@ -409,8 +382,7 @@
          (nom (if (or (null (xa-builtin-type-name-p nm)) (xa-num-prim-name-p nm)) (xa-mpat-tt-nominal nm v stbl gid) nil)))
     (if (not (null nom))
       nom
-      (let ((pt (xa-mpat-tt-prim nm v)))
-        (if (null pt) (xa-mpat-untestable rt) (cons pt gid))))))
+      (let ((pt (xa-mpat-tt-prim nm v))) (if (null pt) (xa-mpat-untestable rt) (cons pt gid))))))
 
 ;; True for an inline refinement spec `(Base binder pred ...)` over a builtin base.
 (def xa-mpat-refine-form-p (rt)
@@ -421,14 +393,12 @@
 
 ;; Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
 (def- xa-mpat-tt-rec-start (rt v stbl gid kstk)
-  (let* ((pr (xa-rec-parse rt))
-         (fr (list "rec" v (nth 0 pr) nil nil 0 nil (not (nth 1 pr)) nil)))
+  (let* ((pr (xa-rec-parse rt)) (fr (list "rec" v (nth 0 pr) nil nil 0 nil (not (nth 1 pr)) nil)))
     (xa-mpat-tt-rec-next fr stbl gid kstk)))
 
 ;; Emits the probes of the next record field and evaluates its type test, or finishes the record test.
 (def- xa-mpat-tt-rec-next (fr stbl gid kstk)
-  (let ((v (nth 1 fr))
-        (fields (nth 2 fr)))
+  (let ((v (nth 1 fr)) (fields (nth 2 fr)))
     (if (null fields)
       (xa-mpat-tt-cont (xa-mpat-tt-rec-done fr) stbl gid kstk)
       (let* ((f (car fields))
@@ -437,8 +407,7 @@
              (g2 (xa-mac-gensym (cdr g1)))
              (r (car g1))
              (h (car g2))
-             (bnds (cons (list h (list 'if r t (xa-mpat-many (list '__xa_b_map-has v qk))))
-                     (cons (list r (xa-mpat-many (list '__xa_b_map-get v qk))) (nth 4 fr))))
+             (bnds (xa-cl2 h (list 'if r t (xa-mpat-many (list '__xa_b_map-has v qk))) (xa-cl2 r (xa-mpat-many (list '__xa_b_map-get v qk)) (nth 4 fr))))
              (nfr (list "rec" v (cdr fields) (nth 3 fr) bnds (nth 5 fr) (nth 6 fr) (nth 7 fr) (list r h (nth 1 f)))))
         (xa-mpat-tt-eval (nth 2 f) r stbl (cdr g2) (cons nfr kstk))))))
 
@@ -447,7 +416,7 @@
   (let* ((v (nth 1 fr))
          (conj (nth 3 fr))
          (cnt (xa-mpat-count-expr (nth 5 fr) (nth 6 fr)))
-         (conj2 (if (nth 7 fr) (cons (list '__xa_b_fx= (xa-mpat-many (list '__xa_b_map-len v)) cnt) conj) conj))
+         (conj2 (if (nth 7 fr) (xa-cl3 '__xa_b_fx= (xa-mpat-many (list '__xa_b_map-len v)) cnt conj) conj))
          (body (xa-mac-mk-and (reverse conj2))))
     (if (and (null (nth 4 fr)) (eq body t))
       (list '__xa_b_mapp v)
@@ -467,9 +436,7 @@
     ((not (null (xa-nt-step-name rt stbl)))
      (let ((nt (xa-nt-rep-test v (car (xa-nt-rep (xa-nt-step-name rt stbl) stbl)) stbl)))
        (xa-mpat-tt-cont (if (eq nt t) t (xa-mpat-many nt)) stbl gid kstk)))
-    ((symbolp rt)
-     (let ((r (xa-mpat-tt-name rt v stbl gid)))
-       (xa-mpat-tt-cont (car r) stbl (cdr r) kstk)))
+    ((symbolp rt) (let ((r (xa-mpat-tt-name rt v stbl gid))) (xa-mpat-tt-cont (car r) stbl (cdr r) kstk)))
     ((and (pairp rt) (symbolp (car rt)) (not (null (car rt))))
      (let ((hs (string-downcase (str (car rt)))))
        (cond
@@ -477,9 +444,9 @@
          ((equal hs "or")
           (if (null (cdr rt))
             (xa-mpat-tt-cont nil stbl gid kstk)
-            (xa-mpat-tt-eval (nth 1 rt) v stbl gid (cons (list "or" nil (cdr (cdr rt)) v) kstk))))
+            (xa-mpat-tt-eval (nth 1 rt) v stbl gid (xa-cl4 "or" nil (cdr (cdr rt)) v kstk))))
          ((equal hs "?")
-          (if (pairp (cdr rt)) (xa-mpat-tt-eval (nth 1 rt) v stbl gid (cons (list "opt" v) kstk)) (xa-mpat-untestable rt)))
+          (if (pairp (cdr rt)) (xa-mpat-tt-eval (nth 1 rt) v stbl gid (xa-cl2 "opt" v kstk)) (xa-mpat-untestable rt)))
          ((xa-rec-type-p rt) (xa-mpat-tt-rec-start rt v stbl gid kstk))
          ((equal hs "__xa_refined") (xa-mpat-tt-eval (nth 1 rt) v stbl gid kstk))
          ((and (equal hs "struct") (pairp (cdr rt)) (symbolp (nth 1 rt)) (null (cdr (cdr rt))))
@@ -500,16 +467,13 @@
 (def- xa-mpat-tt-cont (val stbl gid kstk)
   (if (null kstk)
     (cons val gid)
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind "or")
-         (let ((done (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+         (let ((done (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mpat-tt-cont (xa-mac-mk-or (reverse done)) stbl gid rem)
-             (xa-mpat-tt-eval (car todo) (nth 3 fr) stbl gid (cons (list "or" done (cdr todo) (nth 3 fr)) rem)))))
+             (xa-mpat-tt-eval (car todo) (nth 3 fr) stbl gid (xa-cl4 "or" done (cdr todo) (nth 3 fr) rem)))))
         ((equal kind "opt")
          (xa-mpat-tt-cont (if (eq val t) t (list 'or (list '__xa_b_null (nth 1 fr)) val)) stbl gid rem))
         (t
@@ -519,15 +483,14 @@
                 (conj (cond
                         (req (cons (if (eq val t) h (list 'and h val)) (nth 3 fr)))
                         ((eq val t) (nth 3 fr))
-                        (t (cons (list 'if h val t) (nth 3 fr)))))
+                        (t (xa-cl4 'if h val t (nth 3 fr)))))
                 (nreq (if req (+ (nth 5 fr) 1) (nth 5 fr)))
                 (hs (if req (nth 6 fr) (cons h (nth 6 fr))))
                 (nfr (list "rec" (nth 1 fr) (nth 2 fr) conj (nth 4 fr) nreq hs (nth 7 fr) nil)))
            (xa-mpat-tt-rec-next nfr stbl gid rem)))))))
 
 ;; Runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
-(def- xa-mpat-type-test (rt v stbl gid)
-  (xa-mpat-tt-eval rt v stbl gid nil))
+(def- xa-mpat-type-test (rt v stbl gid) (xa-mpat-tt-eval rt v stbl gid nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 5: the probe compiler
@@ -538,8 +501,7 @@
 ;;; checker evaluates (never run) to type the value at that position.
 
 ;; True for the wildcard symbol `_`.
-(def- xa-mpat-wild-p (p)
-  (and (symbolp p) (not (null p)) (equal (str p) "_")))
+(def- xa-mpat-wild-p (p) (and (symbolp p) (not (null p)) (equal (str p) "_")))
 
 ;; Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
 (def- xa-mpat-fsdx (msdx kstr mode pri rsum)
@@ -553,23 +515,22 @@
     (let ((k (car kids)))
       (if (xa-mpat-wild-p k)
         (xa-mpat-pc-slots (cdr kids) (+ i 1) v sdx (cdr rds) (cdr sds) stk steps gid)
-        (let* ((gp (xa-mac-gensym gid))
-               (tmp (car gp)))
+        (let* ((gp (xa-mac-gensym gid)) (tmp (car gp)))
           (xa-mpat-pc-slots (cdr kids) (+ i 1) v sdx (cdr rds) (cdr sds)
-            (cons (list 0 k tmp (car sds) nil) stk)
-            (cons (list 'b tmp (xa-mpat-many (car rds))) steps)
+            (xa-cl5 0 k tmp (car sds) nil stk)
+            (xa-cl3 'b tmp (xa-mpat-many (car rds)) steps)
             (cdr gp)))))))
 
 ;; Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
 (def- xa-mpat-vref-reads (n i v acc)
-  (if (<= n 0) (reverse acc) (xa-mpat-vref-reads (- n 1) (+ i 1) v (cons (list '__xa_b_vec-ref v i) acc))))
+  (if (<= n 0) (reverse acc) (xa-mpat-vref-reads (- n 1) (+ i 1) v (xa-cl3 '__xa_b_vec-ref v i acc))))
 
 ;; Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
 (def- xa-mpat-var-sds (n i vs nsdx vname stbl acc)
   (if (<= n 0)
     (reverse acc)
     (xa-mpat-var-sds (- n 1) (+ i 1) vs nsdx vname stbl
-      (cons (list 'let (list (list vs nsdx)) (xa-mac-adt-fld-proj vs i vname stbl)) acc))))
+      (xa-cl3 'let (list (list vs nsdx)) (xa-mac-adt-fld-proj vs i vname stbl) acc))))
 
 ;; Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
 ;; value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
@@ -585,7 +546,7 @@
     (if (or (< nf 0) (not (equal nf (xa-list-len args))))
       (let ((_e (xa-mac-pt-eval p v t nil stbl gid))) (list rem steps gid))
       (let* ((hr (xa-mac-pt-eval (cons (car p) (xa-mac-mat-mk-wilds nf nil)) v t nil stbl gid))
-             (steps1 (if (eq (car hr) t) steps (cons (list 't (car hr)) steps)))
+             (steps1 (if (eq (car hr) t) steps (xa-cl2 't (car hr) steps)))
              (gp (xa-mac-gensym (cdr hr)))
              (rds (xa-mpat-vref-reads nf 1 v nil))
              (sds (if (null shit)
@@ -608,8 +569,7 @@
 (def- xa-mpat-rawt-nonnil-loop (stk stbl tps)
   (if (null stk)
     t
-    (let ((rt (car stk))
-          (rem (cdr stk)))
+    (let ((rt (car stk)) (rem (cdr stk)))
       (cond
         ((null rt) nil)
         ((symbolp rt)
@@ -676,14 +636,11 @@
     ((null items) acc)
     ((not (pairp items)) 'bad)
     ((xa-rec-sym-is-p (car items) "&open")
-     (if (or (null (cdr items)) (and (null (cdr (cdr items))) (symbolp (nth 1 items))))
-       acc
-       'bad))
+     (if (or (null (cdr items)) (and (null (cdr (cdr items))) (symbolp (nth 1 items)))) acc 'bad))
     (t
      (let ((it (car items)))
        (if (and (pairp it) (xa-asm-proper-list-p it))
-         (let ((kstr (xa-rec-kw-name (car it)))
-               (n (xa-list-len it)))
+         (let ((kstr (xa-rec-kw-name (car it))) (n (xa-list-len it)))
            (cond
              ((null kstr) 'bad)
              ((equal n 2) (xa-mpat-srt-fields-loop (cdr items) (put acc kstr (list kstr t (nth 1 it)))))
@@ -695,8 +652,7 @@
 ;; Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . field-map)`, else nil.
 (def- xa-mpat-srt-rec (srt)
   (if (and (xa-rec-type-p srt) (xa-asm-proper-list-p srt))
-    (let ((fm (xa-mpat-srt-fields-loop (cdr srt) (map))))
-      (if (eq fm 'bad) nil (cons t fm)))
+    (let ((fm (xa-mpat-srt-fields-loop (cdr srt) (map)))) (if (eq fm 'bad) nil (cons t fm)))
     nil))
 
 ;; Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
@@ -715,12 +671,7 @@
          ((xa-mpat-rejects-nil-p (nth 2 f) (nth 2 ctx) (nth 3 ctx)) 'skip)
          (fnn 'rk)
          (t 'has)))
-      ((equal mode "opt")
-       (cond
-         ((not closed) 'none)
-         (freq 'always)
-         (fnn 'rk)
-         (t 'has)))
+      ((equal mode "opt") (cond ((not closed) 'none) (freq 'always) (fnn 'rk) (t 'has)))
       (t (if fnn 'rk 'has)))))
 
 ;; Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
@@ -755,10 +706,10 @@
          (sm (if top (nth 6 ctx) nil))
          (steps1 (cond
                    ((eq sm t) steps)
-                   ((and (symbolp sm) (not (null sm))) (cons (list 't sm) steps))
-                   (t (cons (list 't (list '__xa_b_mapp v)) steps))))
+                   ((and (symbolp sm) (not (null sm))) (xa-cl2 't sm steps))
+                   (t (xa-cl2 't (list '__xa_b_mapp v) steps))))
          (fr (xa-mpat-pc-fields (nth 0 pr) v sdx top closed rsum ctx nil nil 0 gid))
-         (tail (if closed (cons (list 2 v (nth 2 fr) (reverse (nth 1 fr))) rem) rem)))
+         (tail (if closed (xa-cl4 2 v (nth 2 fr) (reverse (nth 1 fr)) rem) rem)))
     (list (xa-obj-wasm-bs (reverse (nth 0 fr)) tail) steps1 (nth 3 fr))))
 
 ;; Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
@@ -781,15 +732,15 @@
       (list rem steps
         (cons (list (nth 2 f) rk hk (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri rsum) msdx kstr pri m qk hkd rsum) dflts)
         gid)
-      (let* ((s1 (if (not (null cached)) steps (cons (list 'b rk (xa-mpat-many (list '__xa_b_map-get m qk))) steps)))
-             (s2 (if (eq hkd 'has) (cons (list 'b hk (list 'if rk t (xa-mpat-many (list '__xa_b_map-has m qk)))) s1) s1))
+      (let* ((s1 (if (not (null cached)) steps (xa-cl3 'b rk (xa-mpat-many (list '__xa_b_map-get m qk)) steps)))
+             (s2 (if (eq hkd 'has) (xa-cl3 'b hk (list 'if rk t (xa-mpat-many (list '__xa_b_map-has m qk))) s1) s1))
              (pres (cond ((eq hkd 'has) hk) ((eq hkd 'rk) rk) (t nil))))
         (cond
           ((equal mode "req")
-           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri rsum) nil) rem)
-             (if (null pres) s2 (cons (list 't pres) s2)) dflts gid))
+           (list (xa-cl5 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'req pri rsum) nil rem)
+             (if (null pres) s2 (xa-cl2 't pres s2)) dflts gid))
           ((equal mode "opt")
-           (list (cons (list 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri rsum) nil) rem) s2 dflts gid))
+           (list (xa-cl5 0 (nth 2 f) rk (xa-mpat-fsdx msdx kstr 'opt pri rsum) nil rem) s2 dflts gid))
           (t
            (list rem s2
              (cons (list (nth 2 f) rk pres (nth 3 f) (xa-mpat-fsdx msdx kstr 'dflt pri rsum) msdx kstr pri nil nil nil rsum) dflts)
@@ -805,24 +756,24 @@
          (stbl (nth 3 ctx))
          (hn (xa-mpat-hn p)))
     (cond
-      ((xa-mac-pat-var-sym-p p allow-adt stbl) (list rem steps (cons (list p v sdx) outs) gid))
+      ((xa-mac-pat-var-sym-p p allow-adt stbl) (list rem steps (xa-cl3 p v sdx outs) gid))
       ((xa-mpat-wild-p p) (list rem steps outs gid))
       ((or (equal hn "") (equal hn "quote") (equal hn "__xa_vec_lit"))
        (let ((tr (xa-mac-pt-eval p v allow-adt nil stbl gid)))
-         (list rem (if (eq (car tr) t) steps (cons (list 't (car tr)) steps)) outs (cdr tr))))
-      ((equal hn "list") (list (cons (list 0 (xa-mac-desugar-list (cdr p)) v sdx top) rem) steps outs gid))
+         (list rem (if (eq (car tr) t) steps (xa-cl2 't (car tr) steps)) outs (cdr tr))))
+      ((equal hn "list") (list (xa-cl5 0 (xa-mac-desugar-list (cdr p)) v sdx top rem) steps outs gid))
       ((equal hn "cons")
        (if (not (equal (xa-list-len (cdr p)) 2))
          (error "match: cons pattern expects 2 args")
          (let ((r (xa-mpat-pc-slots (cdr p) 0 v sdx (list (list '__xa_b_car v) (list '__xa_b_cdr v))
                     (list (list '__xa_b_car sdx) (list '__xa_b_cdr sdx)) nil
-                    (cons (list 't (list '__xa_b_pairp v)) steps) gid)))
+                    (xa-cl2 't (list '__xa_b_pairp v) steps) gid)))
            (list (xa-obj-wasm-bs (nth 0 r) rem) (nth 1 r) outs (nth 2 r)))))
       ((equal hn "vec")
        (let* ((k (xa-list-len (cdr p)))
               (tst (list 'and (list '__xa_b_vecp v) (list '__xa_b_fx= (xa-mpat-many (list '__xa_b_vec-len v)) k)))
               (r (xa-mpat-pc-slots (cdr p) 0 v sdx (xa-mpat-vref-reads k 0 v nil) (xa-mpat-vref-reads k 0 sdx nil)
-                   nil (cons (list 't tst) steps) gid)))
+                   nil (xa-cl2 't tst steps) gid)))
          (list (xa-obj-wasm-bs (nth 0 r) rem) (nth 1 r) outs (nth 2 r))))
       ((equal hn "record")
        (let ((r (xa-mpat-pc-record p v sdx top rem steps gid ctx)))
@@ -833,8 +784,8 @@
               (tsdx (xa-mpat-mark sdx (list '__xa_mty (cdr pt) pri)))
               (tr (xa-mpat-type-test (cdr pt) v stbl gid))
               (chk (list 't (xa-mpat-mark t (list '__xa_mchk tsdx)))))
-         (list (cons (list 0 (car pt) v tsdx nil) rem)
-           (if (eq (car tr) t) (cons chk steps) (cons (list 't (car tr)) (cons chk steps))) outs (cdr tr))))
+         (list (xa-cl5 0 (car pt) v tsdx nil rem)
+           (if (eq (car tr) t) (cons chk steps) (xa-cl2 't (car tr) (cons chk steps))) outs (cdr tr))))
       ((equal hn "or") (error "Match error: internal: or pattern reached the probe compiler"))
       (t
        (let ((r (xa-mpat-pc-nominal p v sdx (if top (nth 1 ctx) nil) rem steps gid ctx)))
@@ -844,9 +795,7 @@
 (def- xa-mpat-pc-loop (stk steps dflts outs gid ctx)
   (if (null stk)
     (list steps dflts outs gid)
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (kind (car it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (kind (car it)))
       (cond
         ((equal kind 0)
          (let ((r (xa-mpat-pc-pat it rem steps outs gid ctx)))
@@ -856,7 +805,7 @@
            (xa-mpat-pc-loop (nth 0 r) (nth 1 r) (nth 2 r) outs (nth 3 r) ctx)))
         (t
          (let ((tst (list '__xa_b_fx= (xa-mpat-many (list '__xa_b_map-len (nth 1 it))) (xa-mpat-count-expr (nth 2 it) (nth 3 it)))))
-           (xa-mpat-pc-loop rem (cons (list 't tst) steps) dflts outs gid ctx)))))))
+           (xa-mpat-pc-loop rem (xa-cl2 't tst steps) dflts outs gid ctx)))))))
 
 ;; Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
 ;; `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
@@ -870,17 +819,17 @@
            (dm (nth 8 d))
            (dqk (nth 9 d))
            (dhkd (nth 10 d))
-           (b1 (if (null dm) binds (cons (list rk (xa-mpat-many (list '__xa_b_map-get dm dqk))) binds)))
+           (b1 (if (null dm) binds (xa-cl2 rk (xa-mpat-many (list '__xa_b_map-get dm dqk)) binds)))
            (b2 (if (and (not (null dm)) (eq dhkd 'has))
-                 (cons (list pres0 (list 'if rk t (xa-mpat-many (list '__xa_b_map-has dm dqk)))) b1)
+                 (xa-cl2 pres0 (list 'if rk t (xa-mpat-many (list '__xa_b_map-has dm dqk))) b1)
                  b1))
            (ptest (if (and (not (null dm)) (eq dhkd 'rk)) rk pres0))
            (rw (xa-mac-rw-eval (nth 3 d) nil stbl gid))
            (wrapped (xa-mpat-mark (car rw) (list '__xa_mdflt (nth 5 d) (string-to-symbol (nth 6 d)) (nth 7 d) (nth 11 d))))
            (gp (xa-mac-gensym (cdr rw)))
            (tmp (car gp)))
-      (xa-mpat-pc-dflts (cdr ds) (cons (list tmp (list 'if ptest rk wrapped)) b2)
-        (if (xa-mpat-wild-p x) outs (cons (list x tmp (nth 4 d)) outs)) (cdr gp) stbl))))
+      (xa-mpat-pc-dflts (cdr ds) (xa-cl2 tmp (list 'if ptest rk wrapped) b2)
+        (if (xa-mpat-wild-p x) outs (xa-cl3 x tmp (nth 4 d) outs)) (cdr gp) stbl))))
 
 ;; Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
 (def- xa-mpat-probe (pat g ctx gid)
@@ -927,12 +876,11 @@
 (def- xa-mpat-succ (nv tmps)
   (cond
     ((equal nv 0) t)
-    ((<= nv 7) (cons 'values (cons (list 'quote t) tmps)))
-    (t (cons '__xa_b_vec (cons (list 'quote t) tmps)))))
+    ((<= nv 7) (cons 'values (xa-cl2 'quote t tmps)))
+    (t (cons '__xa_b_vec (xa-cl2 'quote t tmps)))))
 
 ;; Failure result matching `xa-mpat-succ`.
-(def- xa-mpat-fail (nv)
-  (if (and (> nv 0) (<= nv 7)) (cons 'values (xa-mac-mk-nils (+ nv 1) nil)) nil))
+(def- xa-mpat-fail (nv) (if (and (> nv 0) (<= nv 7)) (cons 'values (xa-mac-mk-nils (+ nv 1) nil)) nil))
 
 ;; Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order.
 (def- xa-mpat-alt-codes (alts vnames nv ctx gid codes sdxl)
@@ -959,11 +907,9 @@
       (cond
         ((equal nv 0) (xa-mpat-chain-alts (cdr rcodes) nv (list 'if c t acc) gid))
         ((<= nv 7)
-         (let* ((gs (xa-mpat-gensyms (+ nv 1) gid nil))
-                (ok (car (car gs)))
-                (ss (cdr (car gs))))
+         (let* ((gs (xa-mpat-gensyms (+ nv 1) gid nil)) (ok (car (car gs))) (ss (cdr (car gs))))
            (xa-mpat-chain-alts (cdr rcodes) nv
-             (list 'mv-let (car gs) c (list 'if ok (cons 'values (cons (list 'quote t) ss)) acc)) (cdr gs))))
+             (list 'mv-let (car gs) c (list 'if ok (cons 'values (xa-cl2 'quote t ss)) acc)) (cdr gs))))
         (t
          (let ((gp (xa-mac-gensym gid)))
            (xa-mpat-chain-alts (cdr rcodes) nv (list 'let (list (list (car gp) c)) (list 'if (car gp) (car gp) acc))
@@ -981,11 +927,11 @@
   (if (null vnames)
     (reverse acc)
     (xa-mpat-site-binds (cdr vnames) (cdr slots) sdxl (+ i 1)
-      (cons (list (car vnames) (xa-mpat-mark (car slots) (xa-mpat-msrc sdxl i nil))) acc))))
+      (xa-cl2 (car vnames) (xa-mpat-mark (car slots) (xa-mpat-msrc sdxl i nil)) acc))))
 
 ;; Slot reads of a packed binder vector `pk` (slot 0 is the success flag).
 (def- xa-mpat-pk-slots (n pk i acc)
-  (if (> i n) (reverse acc) (xa-mpat-pk-slots n pk (+ i 1) (cons (list '__xa_b_vec-ref pk i) acc))))
+  (if (> i n) (reverse acc) (xa-mpat-pk-slots n pk (+ i 1) (xa-cl3 '__xa_b_vec-ref pk i acc))))
 
 ;; Symbols occurring in an expression (explicit stack), added to an AVL set.
 (def- xa-mpat-syms-in (stk acc)
@@ -1001,12 +947,11 @@
     ((null steps) acc)
     ((and (eq (car (car steps)) 'b) (xa-sb-has-p (str (nth 1 (car steps))) need))
      (xa-mpat-needed-binds (cdr steps) (xa-mpat-syms-in (list (nth 2 (car steps))) need)
-       (cons (list (nth 1 (car steps)) (nth 2 (car steps))) acc)))
+       (xa-cl2 (nth 1 (car steps)) (nth 2 (car steps)) acc)))
     (t (xa-mpat-needed-binds (cdr steps) need acc))))
 
 ;; Wraps `e` in `let*` over `bnds` when there are any.
-(def- xa-mpat-let* (bnds e)
-  (if (null bnds) e (list 'let* bnds e)))
+(def- xa-mpat-let* (bnds e) (if (null bnds) e (list 'let* bnds e)))
 
 ;; Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
 ;; inside the accepted branch, exactly like an ordinary pattern arm.
@@ -1029,8 +974,7 @@
       (nth 3 pr))))
 
 ;; True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
-(def- xa-mpat-trivial-fail-p (e)
-  (or (not (pairp e)) (equal e (list '__xa_b_error "Match failure"))))
+(def- xa-mpat-trivial-fail-p (e) (or (not (pairp e)) (equal e (list '__xa_b_error "Match failure"))))
 
 ;; Number of non-trivial `'t` test steps in `steps`.
 (def- xa-mpat-count-tests (steps acc)
@@ -1049,14 +993,12 @@
     (t (xa-mpat-small-expr-loop (cdr stk) (+ n 1) lim))))
 
 ;; True when `e` fits within `lim` AST nodes.
-(def- xa-mpat-small-expr-p (e lim)
-  (xa-mpat-small-expr-loop (list e) 0 lim))
+(def- xa-mpat-small-expr-p (e lim) (xa-mpat-small-expr-loop (list e) 0 lim))
 
 ;; Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
 ;; defaults and binder bindings without `mv-let` / `values` scaffolding.
 (def- xa-mpat-direct-rec-arm (alt vnames body next ctx gid)
-  (let* ((pr (xa-mpat-probe alt (nth 0 ctx) ctx gid))
-         (ts (xa-mpat-outs-for vnames (nth 2 pr) nil nil)))
+  (let* ((pr (xa-mpat-probe alt (nth 0 ctx) ctx gid)) (ts (xa-mpat-outs-for vnames (nth 2 pr) nil nil)))
     (if (<= (xa-mpat-count-tests (nth 0 pr) 0) 4)
       (let* ((sb (xa-mpat-site-binds vnames (car ts) (list (cdr ts)) 0 nil))
              (arm-body (xa-mpat-let* (xa-append-fast (nth 1 pr) sb) body)))
@@ -1071,18 +1013,17 @@
 ;; Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
 (def- xa-mpat-mv-wrap (code sdxl vnames nv hasg guard body next gid)
   (cond
-    ((equal nv 0)
-     (cons (list 'if (if hasg (list 'if code guard nil) code) body next) gid))
+    ((equal nv 0) (xa-cl4 'if (if hasg (list 'if code guard nil) code) body next gid))
     ((<= nv 7)
      (let* ((gs (xa-mpat-gensyms (+ nv 1) gid nil))
             (ok (car (car gs)))
             (binds (xa-mpat-site-binds vnames (cdr (car gs)) sdxl 0 nil)))
-       (cons (list 'mv-let (car gs) code (xa-mac-or-selected-arm ok binds hasg guard body next)) (cdr gs))))
+       (xa-cl4 'mv-let (car gs) code (xa-mac-or-selected-arm ok binds hasg guard body next) (cdr gs))))
     (t
      (let* ((gp (xa-mac-gensym gid))
             (pk (car gp))
             (binds (xa-mpat-site-binds vnames (xa-mpat-pk-slots nv pk 1 nil) sdxl 0 nil)))
-       (cons (list 'let (list (list pk code)) (xa-mac-or-selected-arm pk binds hasg guard body next)) (cdr gp))))))
+       (xa-cl3 'let (list (list pk code)) (xa-mac-or-selected-arm pk binds hasg guard body next) (cdr gp))))))
 
 ;; Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
 (def- xa-mpat-rich-arm (pat hasg guard body next ctx gid)
@@ -1116,8 +1057,7 @@
 ;;; ...))`, `("var" data variant irref)`, `("struct" name irref)`, `("or" (sub ...))` and `("other")`.
 
 ;; True for an irrefutable sub-pattern: a binder or `_`.
-(def- xa-mpat-irref-p (p allow-adt stbl)
-  (or (xa-mpat-wild-p p) (xa-mac-pat-var-sym-p p allow-adt stbl)))
+(def- xa-mpat-irref-p (p allow-adt stbl) (or (xa-mpat-wild-p p) (xa-mac-pat-var-sym-p p allow-adt stbl)))
 
 ;; True when every pattern of `ps` is irrefutable.
 (def- xa-mpat-all-irref-p (ps allow-adt stbl)
@@ -1150,8 +1090,7 @@
 
 ;; Summary of a struct or variant pattern (`args` nil for a nullary variant symbol).
 (def- xa-mpat-sum-nominal (hn args allow-adt stbl)
-  (let ((shit (xa-avl-get hn stbl))
-        (vrec (xa-sb-get-val (cat "__data_var:" hn) stbl)))
+  (let ((shit (xa-avl-get hn stbl)) (vrec (xa-sb-get-val (cat "__data_var:" hn) stbl)))
     (cond
       ((not (null shit)) (list "struct" hn (xa-mpat-all-irref-p args allow-adt stbl)))
       ((pairp vrec) (list "var" (nth 0 vrec) hn (xa-mpat-all-irref-p args allow-adt stbl)))
@@ -1179,39 +1118,35 @@
          (if (null (car pr))
            (xa-mpat-sum-cont (list "rec" (not (nth 1 pr)) nil) allow-adt stbl kstk)
            (xa-mpat-sum-eval (nth 2 (car (car pr))) allow-adt stbl
-             (cons (list "rec" (not (nth 1 pr)) nil (car pr)) kstk)))))
+             (xa-cl4 "rec" (not (nth 1 pr)) nil (car pr) kstk)))))
       ((equal hn "or")
        (if (null (cdr p))
          (xa-mpat-sum-cont (list "or" nil) allow-adt stbl kstk)
-         (xa-mpat-sum-eval (nth 1 p) allow-adt stbl (cons (list "or" nil (cdr (cdr p))) kstk))))
+         (xa-mpat-sum-eval (nth 1 p) allow-adt stbl (xa-cl3 "or" nil (cdr (cdr p)) kstk))))
       (t (xa-mpat-sum-cont (xa-mpat-sum-nominal hn (cdr p) allow-adt stbl) allow-adt stbl kstk)))))
 
 ;; Continuation of `xa-mpat-sum-eval`.
 (def- xa-mpat-sum-cont (val allow-adt stbl kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)))
       (if (equal (car fr) "or")
-        (let ((done (cons val (nth 1 fr)))
-              (todo (nth 2 fr)))
+        (let ((done (cons val (nth 1 fr))) (todo (nth 2 fr)))
           (if (null todo)
             (xa-mpat-sum-cont (list "or" (reverse done)) allow-adt stbl rem)
-            (xa-mpat-sum-eval (car todo) allow-adt stbl (cons (list "or" done (cdr todo)) rem))))
+            (xa-mpat-sum-eval (car todo) allow-adt stbl (xa-cl3 "or" done (cdr todo) rem))))
         (let* ((f (car (nth 3 fr)))
-               (done (cons (list (car f) (nth 1 f) val) (nth 2 fr)))
+               (done (xa-cl3 (car f) (nth 1 f) val (nth 2 fr)))
                (todo (cdr (nth 3 fr))))
           (if (null todo)
             (xa-mpat-sum-cont (list "rec" (nth 1 fr) (reverse done)) allow-adt stbl rem)
-            (xa-mpat-sum-eval (nth 2 (car todo)) allow-adt stbl (cons (list "rec" (nth 1 fr) done todo) rem))))))))
+            (xa-mpat-sum-eval (nth 2 (car todo)) allow-adt stbl (xa-cl4 "rec" (nth 1 fr) done todo rem))))))))
 
 ;; Summary of a top-level arm pattern.
-(def- xa-mpat-summary (p allow-adt stbl)
-  (xa-mpat-sum-eval p allow-adt stbl nil))
+(def- xa-mpat-summary (p allow-adt stbl) (xa-mpat-sum-eval p allow-adt stbl nil))
 
 ;; Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil.
-(def- xa-mpat-sum-data (s)
-  (xa-mpat-sum-data-loop (list s) nil))
+(def- xa-mpat-sum-data (s) (xa-mpat-sum-data-loop (list s) nil))
 
 ;; Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type.
 (def- xa-mpat-sum-data-loop (stk d)
@@ -1257,15 +1192,14 @@
            (vmeta (if (pairp drec) (nth 2 drec) nil))
            (dscls (xa-mpat-data-scls mscls sums d nil)))
       (xa-mpat-adt-info (cdr datas) mscls sums stbl
-        (cons (list d (xa-air-wproof-term-idxs vmeta nil) (xa-mpat-missing-vars vmeta drec dscls stbl nil)) acc)))))
+        (xa-cl3 d (xa-air-wproof-term-idxs vmeta nil) (xa-mpat-missing-vars vmeta drec dscls stbl nil) acc)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 8: typed and rich `match` expansion
 ;;; ---------------------------------------------------------------------------
 
 ;; True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm.
-(def- xa-mpat-syn-p (p)
-  (and (symbolp p) (not (null p)) (equal (str p) "__xa_msyn")))
+(def- xa-mpat-syn-p (p) (and (symbolp p) (not (null p)) (equal (str p) "__xa_msyn")))
 
 ;; Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil.
 (def- xa-mpat-top-data (p stbl)
@@ -1298,8 +1232,7 @@
 (def- xa-mpat-scan-alts (scls stbl rich top nilp datas alts)
   (if (null alts)
     (xa-mpat-scan-scls scls stbl rich top nilp datas)
-    (let* ((p (car alts))
-           (d (xa-mpat-top-data p stbl)))
+    (let* ((p (car alts)) (d (xa-mpat-top-data p stbl)))
       (xa-mpat-scan-alts scls stbl rich
         (or top (xa-mpat-rec-p p) (xa-mpat-ty-p p))
         (or nilp (null p) (and (symbolp p) (equal (string-downcase (str p)) "nil")))
@@ -1309,9 +1242,7 @@
 ;; Classifies a match: "typed" (a top-level record or type arm, a `nil` arm beside variants, variants of two
 ;; data types, or variants plus a nested record or type pattern), "rich" (only nested ones), or nil (unchanged).
 (def xa-mpat-match-kind (scls stbl)
-  (let* ((sc (xa-mpat-scan-scls scls stbl nil nil nil nil))
-         (rich (nth 0 sc))
-         (datas (nth 3 sc)))
+  (let* ((sc (xa-mpat-scan-scls scls stbl nil nil nil nil)) (rich (nth 0 sc)) (datas (nth 3 sc)))
     (cond
       ((nth 1 sc) "typed")
       ((and (nth 2 sc) (not (null datas))) "typed")
@@ -1362,7 +1293,7 @@
        (let* ((gp (xa-mac-gensym gid))
               (vn (car gp))
               (mr (xa-mac-match-clause-one pat hasg guard body vn t stbl (cdr gp) next)))
-         (cons (list 'let (list (list vn (xa-mpat-mark g (list '__xa_mty (string-to-symbol d) nil 'variant)))) (car mr)) (cdr mr))))
+         (xa-cl3 'let (list (list vn (xa-mpat-mark g (list '__xa_mty (string-to-symbol d) nil 'variant)))) (car mr) (cdr mr))))
       ((xa-mac-pat-var-sym-p pat allow-adt stbl)
        (let ((b (list (list pat (xa-mpat-mark g (list '__xa_mty 'any pri))))))
          (cons (if hasg (list 'if (list 'let b guard) (list 'let b body) next) (list 'let b body)) gid)))
@@ -1400,8 +1331,7 @@
   (cond
     ((or (null order) (<= lim 0)) (reverse acc))
     (t
-     (let* ((k (car order))
-            (c (xa-sb-get-val k cnts)))
+     (let* ((k (car order)) (c (xa-sb-get-val k cnts)))
        (if (and (>= c 2) (or (xa-sb-has-p k fset) (>= c 3)))
          (xa-mpat-select-hoist (cdr order) fset cnts (- lim 1) (cons k acc))
          (xa-mpat-select-hoist (cdr order) fset cnts lim acc))))))
@@ -1415,14 +1345,13 @@
            (ck (car gp))
            (rd (xa-mpat-many (list '__xa_b_map-get g (list 'quote (string-to-symbol k)))))
            (rhs (if (null mok) rd (list 'if mok rd nil))))
-      (xa-mpat-alloc-fcache (cdr keys) g mok (cdr gp) (xa-avl-put k ck fcache) (cons (list ck rhs) binds)))))
+      (xa-mpat-alloc-fcache (cdr keys) g mok (cdr gp) (xa-avl-put k ck fcache) (xa-cl2 ck rhs binds)))))
 
 ;; Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
 ;; top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
 (def- xa-mpat-chunk-arms (scls sums pris r-scls r-sums r-pris acc)
   (cond
-    ((null scls)
-     (xa-mpat-flush-run r-scls r-sums r-pris acc))
+    ((null scls) (xa-mpat-flush-run r-scls r-sums r-pris acc))
     ((xa-mpat-rec-p (nth 0 (car scls)))
      (xa-mpat-chunk-arms (cdr scls) (if (null sums) nil (cdr sums)) (if (null pris) nil (cdr pris))
        (cons (car scls) r-scls)
@@ -1433,15 +1362,15 @@
      (let ((acc1 (xa-mpat-flush-run r-scls r-sums r-pris acc)))
        (xa-mpat-chunk-arms (cdr scls) (if (null sums) nil (cdr sums)) (if (null pris) nil (cdr pris))
          nil nil nil
-         (cons (list 'one (car scls) (if (null sums) nil (car sums)) (if (null pris) nil (car pris))) acc1))))))
+         (xa-cl4 'one (car scls) (if (null sums) nil (car sums)) (if (null pris) nil (car pris)) acc1))))))
 
 ;; Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
 (def- xa-mpat-flush-run (r-scls r-sums r-pris acc)
   (cond
     ((null r-scls) acc)
     ((null (cdr r-scls))
-     (cons (list 'one (car r-scls) (if (null r-sums) nil (car r-sums)) (if (null r-pris) nil (car r-pris))) acc))
-    (t (cons (list 'rec-run r-scls r-sums r-pris (reverse r-scls)) acc))))
+     (xa-cl4 'one (car r-scls) (if (null r-sums) nil (car r-sums)) (if (null r-pris) nil (car r-pris)) acc))
+    (t (xa-cl5 'rec-run r-scls r-sums r-pris (reverse r-scls) acc))))
 
 ;; Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
 (def- xa-mpat-compile-rec-run (ch g allow-adt stbl rinfo typed-p gid acc)
@@ -1462,7 +1391,7 @@
          (wrapped (cond
                     (known-rec (xa-mpat-let* (nth 1 fc) (car inner)))
                     (small-acc (list 'if (list '__xa_b_mapp g) (xa-mpat-let* (nth 1 fc) (car inner)) acc))
-                    (t (list 'let* (cons (list mok (list '__xa_b_mapp g)) (nth 1 fc)) (car inner)))))
+                    (t (list 'let* (xa-cl2 mok (list '__xa_b_mapp g) (nth 1 fc)) (car inner)))))
          (_chk (xa-mac-sbx-chk wrapped stbl)))
     (cons wrapped (cdr inner))))
 
@@ -1498,7 +1427,7 @@
   (if (null scls)
     (reverse acc)
     (xa-mpat-mexh-arms (cdr scls) (cdr sums) synidx (+ i 1)
-      (cons (list (car (car scls)) (car sums) (nth 1 (car scls)) (equal i synidx)) acc))))
+      (xa-cl4 (car (car scls)) (car sums) (nth 1 (car scls)) (equal i synidx) acc))))
 
 ;; Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
 (def- xa-mpat-syn-split (scls)
@@ -1524,7 +1453,7 @@
     (if (equal kind "rich")
       (let* ((rchunks (xa-mpat-chunk-arms scls nil nil nil nil nil nil))
              (cr (xa-mpat-compile-chunks rchunks g allow-adt stbl rinfo nil (cdr gp) nil)))
-        (cons (list 'let (list (list g scrut)) (car cr)) (cdr cr)))
+        (xa-cl3 'let (list (list g scrut)) (car cr) (cdr cr)))
       (let* ((sums (xa-mpat-summaries scls allow-adt stbl nil))
              (pris (xa-mpat-priors scls sums nil nil))
              (rchunks (xa-mpat-chunk-arms scls sums pris nil nil nil nil))
@@ -1533,7 +1462,7 @@
              (mscls (xa-mpat-view-scls scls "mat" nil))
              (info (xa-mpat-adt-info (xa-mpat-sum-datas sums nil) mscls sums stbl nil))
              (spec (list '__xa_mexh g (xa-mpat-mexh-arms scls sums (car ss) 0 nil) info)))
-        (cons (list 'let (list (list g scrut)) (xa-mpat-mark (car cr) spec)) (cdr cr))))))
+        (xa-cl3 'let (list (list g scrut)) (xa-mpat-mark (car cr) spec) (cdr cr))))))
 
 ;; Validates the record and type patterns of every clause.
 (def- xa-mpat-validate-all (scls stbl)
@@ -1547,8 +1476,7 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; True for the name of one of the four binding forms (the frontend scan sets its macro-expansion flag for them).
-(def xa-mpat-bform-name-p (s)
-  (xa-str-in s "if-some" "when-some" "if-match" "when-match"))
+(def xa-mpat-bform-name-p (s) (xa-str-in s "if-some" "when-some" "if-match" "when-match"))
 
 ;; True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty.
 (def- xa-mpat-var-ok-p (x)
@@ -1580,8 +1508,7 @@
     (t (error (cat nm ": expected (var expr) or ((var expr) ...) with valid variable symbols")))))
 
 ;; Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding.
-(def- xa-mpat-bnd-as (b e)
-  (list (car b) e))
+(def- xa-mpat-bnd-as (b e) (list (car b) e))
 
 ;; `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
 ;; marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
@@ -1600,7 +1527,7 @@
                    (nth 1 b)
                    (list 'if (list '__xa_b_null (car dgs)) nil
                      (list 'let* (xa-mpat-some-binds (reverse done) (reverse dgs) nil) (nth 1 b))))))
-      (xa-mpat-some-chain (cdr bs) (cdr gs) (cons b done) (cons g dgs) (cons (list g init) acc)))))
+      (xa-mpat-some-chain (cdr bs) (cdr gs) (cons b done) (cons g dgs) (xa-cl2 g init acc)))))
 
 ;; Expands `if-some` (and `when-some` via `then`): one `else`, typed binders at every placement.
 (def- xa-mpat-if-some (nm spec then else gid)
@@ -1609,8 +1536,7 @@
          (gs (car gsr))
          (chain (xa-mpat-some-chain bs gs nil nil nil))
          (last (nth (- (xa-list-len gs) 1) gs)))
-    (cons (list 'let* chain (list 'if (list '__xa_b_null last) else (list 'let* (xa-mpat-some-binds bs gs nil) then)))
-      (cdr gsr))))
+    (xa-cl3 'let* chain (list 'if (list '__xa_b_null last) else (list 'let* (xa-mpat-some-binds bs gs nil) then)) (cdr gsr))))
 
 ;; Rewrites one of the four binding forms into core forms (`let*` / `if` / `match`); returns `(form . gid)`.
 (def xa-mpat-binding-form (hn args gid)
@@ -1628,14 +1554,11 @@
       ((equal hn "if-match")
        (if (or (< n 3) (> n 4))
          (error "if-match: expected (if-match pattern expr then [else])")
-         (cons (list 'match (nth 1 args) (list (car args) (nth 2 args))
-                 (list '__xa_msyn (if (equal n 4) (nth 3 args) nil)))
-           gid)))
+         (xa-cl4 'match (nth 1 args) (list (car args) (nth 2 args)) (list '__xa_msyn (if (equal n 4) (nth 3 args) nil)) gid)))
       (t
        (if (< n 3)
          (error "when-match: expected (when-match pattern expr body ...)")
-         (cons (list 'match (nth 1 args) (list (car args) (xa-mac-mk-progn (cdr (cdr args)))) (list '__xa_msyn nil))
-           gid))))))
+         (xa-cl4 'match (nth 1 args) (list (car args) (xa-mac-mk-progn (cdr (cdr args)))) (list '__xa_msyn nil) gid))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 10: pattern slots for the pre-expansion walkers (Section 2.5.7)
@@ -1646,8 +1569,7 @@
 ;;; `xa-mpat-pfill` puts the new values back in the same order.
 
 ;; True when a pattern holds a type or a record pattern (so it may carry slots).
-(def xa-mpat-pslots-p (p)
-  (xa-mpat-rich-p p))
+(def xa-mpat-pslots-p (p) (xa-mpat-rich-p p))
 
 ;; Pushes record field items as `(item . "f")` frames, first item on top.
 (def- xa-mpat-push-items (ritems rem)
@@ -1659,11 +1581,11 @@
   (cond
     ((null (xa-asm-proper-list-p it)) (cons nil rem))
     ((equal (xa-list-len it) 4)
-     (cons (list "D" (nth 3 it)) (if full (cons (cons (nth 2 it) "p") rem) rem)))
+     (xa-cl2 "D" (nth 3 it) (if full (cons (cons (nth 2 it) "p") rem) rem)))
     ((equal (xa-list-len it) 3) (cons nil (cons (cons (nth 2 it) "p") rem)))
     ((equal (xa-list-len it) 2) (cons nil (cons (cons (nth 1 it) "p") rem)))
     ((and full (equal (xa-list-len it) 1) (xa-rec-kw-name (car it)))
-     (cons (list "B" (string-to-symbol (sub (xa-rec-kw-name (car it)) 1 (len (xa-rec-kw-name (car it)))))) rem))
+     (xa-cl2 "B" (string-to-symbol (sub (xa-rec-kw-name (car it)) 1 (len (xa-rec-kw-name (car it))))) rem))
     (t (cons nil rem))))
 
 ;; Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
@@ -1671,35 +1593,31 @@
 (def- xa-mpat-pslots-loop (stk acc full)
   (if (null stk)
     (reverse acc)
-    (let ((top (car stk))
-          (rem (cdr stk)))
+    (let ((top (car stk)) (rem (cdr stk)))
       (if (equal (cdr top) "f")
         (let ((r (xa-mpat-pslot-item (car top) rem full)))
           (xa-mpat-pslots-loop (cdr r) (if (null (car r)) acc (cons (car r) acc)) full))
-        (let* ((p (car top))
-               (hn (xa-mpat-hn p)))
+        (let* ((p (car top)) (hn (xa-mpat-hn p)))
           (cond
-            ((and full (null (xa-mpat-rich-p p))) (xa-mpat-pslots-loop rem (cons (list "P" p) acc) full))
+            ((and full (null (xa-mpat-rich-p p))) (xa-mpat-pslots-loop rem (xa-cl2 "P" p acc) full))
             ((or (equal hn "") (equal hn "quote") (equal hn "__xa_vec_lit") (null (xa-asm-proper-list-p p)))
              (xa-mpat-pslots-loop rem acc full))
             ((equal hn ":")
              (if (equal (xa-list-len p) 3)
-               (xa-mpat-pslots-loop (cons (cons (nth 1 p) "p") rem) (cons (list "T" (nth 2 p)) acc) full)
+               (xa-mpat-pslots-loop (cons (cons (nth 1 p) "p") rem) (xa-cl2 "T" (nth 2 p) acc) full)
                (xa-mpat-pslots-loop rem acc full)))
             ((equal hn "record") (xa-mpat-pslots-loop (xa-mpat-push-items (reverse (cdr p)) rem) acc full))
             (t
              (let ((acc1 (if (and full (not (xa-str-in hn "cons" "vec" "list" "or")))
-                           (cons (list "H" (car p)) acc)
+                           (xa-cl2 "H" (car p) acc)
                            acc)))
                (xa-mpat-pslots-loop (xa-air-opt-kd-add-ref-aliases (reverse (cdr p)) "p" rem) acc1 full)))))))))
 
 ;; Type and default slots of a pattern, pre-order.
-(def xa-mpat-pslots (p)
-  (xa-mpat-pslots-loop (list (cons p "p")) nil nil))
+(def xa-mpat-pslots (p) (xa-mpat-pslots-loop (list (cons p "p")) nil nil))
 
 ;; Full slots of a pattern (types, defaults, puns and maximal plain sub-patterns), pre-order.
-(def xa-mpat-pslots-full (p)
-  (xa-mpat-pslots-loop (list (cons p "p")) nil t))
+(def xa-mpat-pslots-full (p) (xa-mpat-pslots-loop (list (cons p "p")) nil t))
 
 ;; Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
 ;; mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
@@ -1709,12 +1627,12 @@
     ((equal (xa-list-len it) 4)
      (if full
        (let ((r (xa-mpat-pfill-eval (nth 2 it) (cdr vals) nil full)))
-         (cons (list (nth 0 it) (nth 1 it) (car r) (car vals)) (cdr r)))
-       (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (car vals)) (cdr vals))))
+         (xa-cl4 (nth 0 it) (nth 1 it) (car r) (car vals) (cdr r)))
+       (xa-cl4 (nth 0 it) (nth 1 it) (nth 2 it) (car vals) (cdr vals))))
     ((equal (xa-list-len it) 3)
-     (let ((r (xa-mpat-pfill-eval (nth 2 it) vals nil full))) (cons (list (nth 0 it) (nth 1 it) (car r)) (cdr r))))
+     (let ((r (xa-mpat-pfill-eval (nth 2 it) vals nil full))) (xa-cl3 (nth 0 it) (nth 1 it) (car r) (cdr r))))
     ((equal (xa-list-len it) 2)
-     (let ((r (xa-mpat-pfill-eval (nth 1 it) vals nil full))) (cons (list (nth 0 it) (car r)) (cdr r))))
+     (let ((r (xa-mpat-pfill-eval (nth 1 it) vals nil full))) (xa-cl2 (nth 0 it) (car r) (cdr r))))
     ((and full (equal (xa-list-len it) 1) (xa-rec-kw-name (car it))) (cons it (cdr vals)))
     (t (cons it vals))))
 
@@ -1734,7 +1652,7 @@
        (xa-mpat-pfill-cont p vals kstk full))
       ((equal hn ":")
        (if (equal (xa-list-len p) 3)
-         (xa-mpat-pfill-eval (nth 1 p) (cdr vals) (cons (list ":" (car p) (car vals)) kstk) full)
+         (xa-mpat-pfill-eval (nth 1 p) (cdr vals) (xa-cl3 ":" (car p) (car vals) kstk) full)
          (xa-mpat-pfill-cont p vals kstk full)))
       ((equal hn "record")
        (let ((r (xa-mpat-pfill-items (cdr p) vals nil full)))
@@ -1743,29 +1661,25 @@
       (t
        (let ((need-h (and full (not (xa-str-in hn "cons" "vec" "list" "or")))))
          (xa-mpat-pfill-eval (nth 1 p) (if need-h (cdr vals) vals)
-           (cons (list "l" (list (if need-h (car vals) (car p))) (cdr (cdr p))) kstk) full))))))
+           (xa-cl3 "l" (list (if need-h (car vals) (car p))) (cdr (cdr p)) kstk) full))))))
 
 ;; Continuation of `xa-mpat-pfill-eval`.
 (def- xa-mpat-pfill-cont (val vals kstk full)
   (if (null kstk)
     (cons val vals)
-    (let ((fr (car kstk))
-          (rem (cdr kstk)))
+    (let ((fr (car kstk)) (rem (cdr kstk)))
       (if (equal (car fr) ":")
         (xa-mpat-pfill-cont (list (nth 1 fr) val (nth 2 fr)) vals rem full)
-        (let ((ndone (cons val (nth 1 fr)))
-              (todo (nth 2 fr)))
+        (let ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
           (if (pairp todo)
-            (xa-mpat-pfill-eval (car todo) vals (cons (list "l" ndone (cdr todo)) rem) full)
+            (xa-mpat-pfill-eval (car todo) vals (xa-cl3 "l" ndone (cdr todo) rem) full)
             (xa-mpat-pfill-cont (reverse ndone) vals rem full)))))))
 
 ;; Rebuilds pattern `p` with new slot values `vals` (same order as `xa-mpat-pslots`).
-(def xa-mpat-pfill (p vals)
-  (car (xa-mpat-pfill-eval p vals nil nil)))
+(def xa-mpat-pfill (p vals) (car (xa-mpat-pfill-eval p vals nil nil)))
 
 ;; Rebuilds pattern `p` with new full-slot values (same order as `xa-mpat-pslots-full`).
-(def xa-mpat-pfill-full (p vals)
-  (car (xa-mpat-pfill-eval p vals nil t)))
+(def xa-mpat-pfill-full (p vals) (car (xa-mpat-pfill-eval p vals nil t)))
 
 ;; Default expressions of a pattern's record fields (pre-order), for walkers that only need the expressions.
 (def xa-mpat-dflt-exprs (p)
@@ -1783,8 +1697,7 @@
 (def- xa-mpat-ref-mark-slots (slots rtab acc)
   (if (null slots)
     (reverse acc)
-    (let* ((s (car slots))
-           (v (nth 1 s)))
+    (let* ((s (car slots)) (v (nth 1 s)))
       (xa-mpat-ref-mark-slots (cdr slots) rtab
         (cons (if (and (equal (car s) "T") (xa-mpat-names-refined-p (list v) rtab)) (list '__xa_refined v (format-sexp v)) v)
           acc)))))
@@ -1812,17 +1725,15 @@
            (cons (if (xa-mpat-pslots-p p) (xa-mpat-pfill p (xa-mpat-ref-mark-slots (xa-mpat-pslots p) rtab nil)) p)
              (cdr (cdr e))))
          rtab kstk)))
-    (t (xa-mpat-ref-mark-eval (car e) rtab (cons (list nil (cdr e)) kstk)))))
+    (t (xa-mpat-ref-mark-eval (car e) rtab (xa-cl2 nil (cdr e) kstk)))))
 
 ;; Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
 (def- xa-mpat-ref-mark-cont (val rtab kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (ndone (cons val (nth 0 fr)))
-           (todo (nth 1 fr)))
+    (let* ((fr (car kstk)) (ndone (cons val (nth 0 fr))) (todo (nth 1 fr)))
       (cond
-        ((pairp todo) (xa-mpat-ref-mark-eval (car todo) rtab (cons (list ndone (cdr todo)) (cdr kstk))))
+        ((pairp todo) (xa-mpat-ref-mark-eval (car todo) rtab (xa-cl2 ndone (cdr todo) (cdr kstk))))
         (t
          (let ((r (xa-rev-prepend ndone todo)))
            (xa-mpat-ref-mark-cont (xa-mpat-ref-unsentinel r) rtab (cdr kstk))))))))

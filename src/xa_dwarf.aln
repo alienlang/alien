@@ -24,8 +24,7 @@
 ;; NUL-terminated copy of a string.
 (def xa-dw-cstr (s) (string-append s (bytes-byte 0)))
 ;; ULEB128 encoding of a non-negative integer.
-(def xa-dw-uleb (v)
-  (xa-dwc-bytes (xa-dwc-uleb v nil)))
+(def xa-dw-uleb (v) (xa-dwc-bytes (xa-dwc-uleb v nil)))
 ;; Push the SLEB128 encoding of an integer onto a reversed byte list.
 (def- xa-dw-sleb-rev (v acc)
   (let* ((lo (fxand v 127))
@@ -33,28 +32,26 @@
          (done (or (and (fx= hi 0) (fx= (fxand lo 64) 0)) (and (fx= hi -1) (not (fx= (fxand lo 64) 0))))))
     (if done (cons lo acc) (xa-dw-sleb-rev hi (cons (fxor lo 128) acc)))))
 ;; SLEB128 encoding of an integer.
-(def xa-dw-sleb (v)
-  (xa-dwc-bytes (xa-dw-sleb-rev v nil)))
+(def xa-dw-sleb (v) (xa-dwc-bytes (xa-dw-sleb-rev v nil)))
 ;; Concatenate a list of strings (the empty string for an empty list).
-(def xa-dw-join (xs)
-  (if (null xs) "" (bytes-concat xs)))
+(def xa-dw-join (xs) (if (null xs) "" (bytes-concat xs)))
+;; Concatenate 3 byte chunks via `xa-dw-join`.
+(def xa-dw-j3 (a b c) (xa-dw-join (list a b c)))
+;; Concatenate 4 byte chunks via `xa-dw-join`.
+(def xa-dw-j4 (a b c d) (xa-dw-join (list a b c d)))
+;; Concatenate 5 byte chunks via `xa-dw-join`.
+(def xa-dw-j5 (a b c d e) (xa-dw-join (list a b c d e)))
 ;; Zero bytes that pad `n` up to a multiple of `a`.
-(def xa-dw-pad (n a)
-  (let ((r (fxmod n a)))
-    (if (fx= r 0) "" (xa-dw-zeros (fx- a r)))))
+(def xa-dw-pad (n a) (let ((r (fxmod n a))) (if (fx= r 0) "" (xa-dw-zeros (fx- a r)))))
 ;; String of `n` zero bytes.
-(def xa-dw-zeros (n)
-  (if (fx<= n 0) "" (xa-dw-zeros-loop n (bytes-u64 0))))
+(def xa-dw-zeros (n) (if (fx<= n 0) "" (xa-dw-zeros-loop n (bytes-u64 0))))
 ;; Grow a zero string geometrically until it covers `n` bytes.
 (def- xa-dw-zeros-loop (n z)
   (if (fx>= (string-length z) n) (substring z 0 n) (xa-dw-zeros-loop n (string-append z z))))
 ;; True when `s` starts with `p`.
-(def xa-dw-prefix-p (s p)
-  (and (fx>= (string-length s) (string-length p)) (string-eq-at s 0 p)))
+(def xa-dw-prefix-p (s p) (and (fx>= (string-length s) (string-length p)) (string-eq-at s 0 p)))
 ;; Parse the decimal digits of `s` from `i` to the end (nil when any byte is not a digit or there are none).
-(def xa-dw-digits (s i)
-  (let ((n (string-length s)))
-    (if (fx>= i n) nil (xa-dw-digits-loop s i n 0))))
+(def xa-dw-digits (s i) (let ((n (string-length s))) (if (fx>= i n) nil (xa-dw-digits-loop s i n 0))))
 ;; Accumulate decimal digits of `s[i..n)` into `acc`.
 (def- xa-dw-digits-loop (s i n acc)
   (if (fx>= i n)
@@ -168,8 +165,7 @@
             (after (xa-dw-skip-datum s k n 0)))
        (if (null nm) acc (xa-dw-add-names (xa-dw-struct-names nm (xa-dw-struct-fields s after n nil) nil) pfx j acc))))
     ((equal hd "data")
-     (let* ((k (xa-dw-skip-ws s he n))
-            (nm (xa-dw-read-def-name s he n)))
+     (let* ((k (xa-dw-skip-ws s he n)) (nm (xa-dw-read-def-name s he n)))
        (if (null nm)
          acc
          (xa-dw-add-names (cons (string-append nm "-p") (xa-dw-data-names s (xa-dw-skip-datum s k n 0) n nil)) pfx j acc))))
@@ -202,8 +198,7 @@
   (let ((k (xa-dw-skip-ws s he n)))
     (if (not (and (fx< k n) (fx= (char-code-at s k) 40)))
       acc
-      (let* ((tr (xa-dw-read-sym s (fx+ k 1) n))
-             (ty (if (null tr) nil (xa-dw-read-sym s (cdr tr) n))))
+      (let* ((tr (xa-dw-read-sym s (fx+ k 1) n)) (ty (if (null tr) nil (xa-dw-read-sym s (cdr tr) n))))
         (if (or (null tr) (null ty))
           acc
           (xa-dw-impl-methods s (xa-dw-skip-datum s k n 0) n (car tr) (car ty) acc))))))
@@ -311,8 +306,7 @@
 (def- xa-dw-code-labels (lbls tbl lo hi m)
   (if (null lbls)
     m
-    (let* ((l (car lbls))
-           (a (if (stringp l) (xa-dw-lbl-addr (get tbl l)) nil)))
+    (let* ((l (car lbls)) (a (if (stringp l) (xa-dw-lbl-addr (get tbl l)) nil)))
       (if (and (numberp a) (fx>= a lo) (fx< a hi) (xa-dw-fn-label-p l))
         (xa-dw-code-labels (cdr lbls) tbl lo hi (put m a (cons l (get m a))))
         (xa-dw-code-labels (cdr lbls) tbl lo hi m)))))
@@ -336,9 +330,7 @@
 (def xa-dw-lam-owners (lbls m)
   (if (null lbls)
     m
-    (let* ((l (car lbls))
-           (cs (if (stringp l) (xa-dw-chunk-split l) (cons "" "")))
-           (r (cdr cs)))
+    (let* ((l (car lbls)) (cs (if (stringp l) (xa-dw-chunk-split l) (cons "" ""))) (r (cdr cs)))
       (cond
         ((xa-dw-prefix-p r "xclo_lam_t_")
          (let ((idx (xa-dw-digits r 11)))
@@ -362,8 +354,7 @@
             (ofid (if (null idx) nil (get lamo (xa-dw-lam-key (car cs) idx))))
             (owner (cond ((null ofid) nil) ((fx< ofid 0) "toplevel") (t (get fidn ofid)))))
        (if (null idx) nil (string-append (if (null owner) "lambda" owner) (string-append ".lambda" (number-to-string idx))))))
-    ((xa-dw-prefix-p lbl "xfn_")
-     (let ((fid (xa-dw-digits lbl 4))) (if (null fid) nil (get fidn fid))))
+    ((xa-dw-prefix-p lbl "xfn_") (let ((fid (xa-dw-digits lbl 4))) (if (null fid) nil (get fidn fid))))
     ((xa-dw-prefix-p lbl "xfn:") (substring lbl 4 (string-length lbl)))
     (t nil)))
 ;; `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
@@ -375,22 +366,19 @@
       (xa-dw-strip-lam name (fx+ d 1) d))))
 ;; Strip IPA fixnum/PTW twin suffixes (`__fx`, `__fx_<digits>`, `__pwf`) from `name`, leaving other names unchanged.
 (def xa-dw-strip-twin (name)
-  (let* ((n (string-length name))
-         (fx (string-find name "__fx" 0)))
+  (let* ((n (string-length name)) (fx (string-find name "__fx" 0)))
     (cond
       ((and (fx> fx 0)
             (or (fx= (fx+ fx 4) n)
                 (and (fx< (fx+ fx 5) n) (fx= (char-code-at name (fx+ fx 4)) 95)
                      (xa-dw-digits name (fx+ fx 5)))))
        (substring name 0 fx))
-      ((and (fx> n 5) (string-eq-at name (fx- n 5) "__pwf"))
-       (substring name 0 (fx- n 5)))
+      ((and (fx> n 5) (string-eq-at name (fx- n 5) "__pwf")) (substring name 0 (fx- n 5)))
       (t name))))
 ;; Source owner of a user name for line lookup: a lifted lambda's owner (`xa-dw-strip-lam`), then for a trait
 ;; specialization (`<fn>__xat_<type>`, `<fn>__xat__chk`) or IPA twin (`__fx`, `__pwf`) its base function.
 (def xa-dw-line-key (name)
-  (let* ((base (xa-dw-strip-twin (xa-dw-strip-lam name 0 -1)))
-         (x (string-find base "__xat_" 0)))
+  (let* ((base (xa-dw-strip-twin (xa-dw-strip-lam name 0 -1))) (x (string-find base "__xat_" 0)))
     (if (fx> x 0) (substring base 0 x) base)))
 ;; CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 ;; entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
@@ -463,8 +451,7 @@
          (sfl (if (null ufl) (xa-dw-get2 (at ctx 5) uname key) nil)))
     (if (null sfl) (cons t ufl) (cons 'rt sfl))))
 ;; Value of key `a` in map `m`, else of key `b` (nil when neither is present).
-(def xa-dw-get2 (m a b)
-  (let ((v (get m a))) (if (null v) (get m b) v)))
+(def xa-dw-get2 (m a b) (let ((v (get m a))) (if (null v) (get m b) v)))
 ;; ---------------------------------------------------------------------------
 ;; Lines for functions the scanner cannot name
 ;; ---------------------------------------------------------------------------
@@ -484,15 +471,13 @@
 (def- xa-dw-known-fids (fs m)
   (if (null fs)
     m
-    (let* ((f (car fs))
-           (fid (xa-dw-rec-fid (at f 7))))
+    (let* ((f (car fs)) (fid (xa-dw-rec-fid (at f 7))))
       (xa-dw-known-fids (cdr fs) (if (and (eq (at f 3) t) (fx> (at f 5) 0) (fx>= fid 0)) (put m fid (cons (at f 4) (at f 5))) m)))))
 ;; Largest key of ascending `ks` below `u` (-1 when none).
 (def- xa-dw-below (ks u best)
   (if (or (null ks) (fx>= (car ks) u)) best (xa-dw-below (cdr ks) u (car ks))))
 ;; Smallest key of ascending `ks` above `u` (-1 when none).
-(def- xa-dw-above (ks u)
-  (cond ((null ks) -1) ((fx> (car ks) u) (car ks)) (t (xa-dw-above (cdr ks) u))))
+(def- xa-dw-above (ks u) (cond ((null ks) -1) ((fx> (car ks) u) (car ks)) (t (xa-dw-above (cdr ks) u))))
 ;; Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
 (def- xa-dw-form-between (forms lo hi)
   (cond
@@ -565,12 +550,10 @@
         (if (and sr (fx= file 1)) (at sr 1) init)
         (if (null sr) fm (put fm file (at sr 2)))))))
 ;; Earliest of two `string-find` results (-1 = absent).
-(def- xa-dw-min-pos (a b)
-  (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
+(def- xa-dw-min-pos (a b) (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
 ;; Refresh a cached `string-find` offset only when `0 <= pos < i` (`-1` stays absent; `pos >= i` stays valid),
 ;; keeping runtime source scanning strictly O(N) instead of O(entries * N).
-(def- xa-dw-next-pos (pos s pat i)
-  (if (or (fx< pos 0) (fx>= pos i)) pos (string-find s pat i)))
+(def- xa-dw-next-pos (pos s pat i) (if (or (fx< pos 0) (fx>= pos i)) pos (string-find s pat i)))
 ;; Step past one `\` escape at `ls` inside an outer string's embedded `"..."` or `|...|` token (`st` = 3 or 4):
 ;; `\\` decodes to an embedded `\` escaping the next embedded byte (`\\\\`, `\\\"`, or `\\x` where `x != '"'`,
 ;; never skipping an unescaped outer closing `"`).
@@ -578,10 +561,7 @@
   (if (and (fx< (fx+ ls 1) n) (fx= (char-code-at s (fx+ ls 1)) 92))
     (if (fx< (fx+ ls 2) n)
       (let ((c2 (char-code-at s (fx+ ls 2))))
-        (cond
-          ((and (fx= c2 92) (fx< (fx+ ls 3) n)) (fx+ ls 4))
-          ((fx= c2 34) (fx+ ls 2))
-          (t (fx+ ls 3))))
+        (cond ((and (fx= c2 92) (fx< (fx+ ls 3) n)) (fx+ ls 4)) ((fx= c2 34) (fx+ ls 2)) (t (fx+ ls 3))))
       (fx+ ls 2))
     (fx+ ls 2)))
 ;; True iff byte slice `s[i..]` matches literal `lit` followed by a Lisp delimiter (or EOF). Strictly O(|lit|).
@@ -648,8 +628,7 @@
            ((fx<= c 32) (xa-dw-lex-to s (fx+ ls 1) j n st pd pb))
            ((fx= c 40) (xa-dw-lex-to s (fx+ ls 1) j n 9 (fx+ pd 1) pb))
            ((fx= c 41)
-            (let* ((pd1 (if (fx> pd 0) (fx- pd 1) 0))
-                   (pb1 (if (fx< pd1 pb) 0 pb)))
+            (let* ((pd1 (if (fx> pd 0) (fx- pd 1) 0)) (pb1 (if (fx< pd1 pb) 0 pb)))
               (xa-dw-lex-to s (fx+ ls 1) j n 0 pd1 pb1)))
            ((fx= c 34)
             (let ((nst (if (or (fx> pb 0) (xa-dw-str-starts-rt-p s (fx+ ls 1) n 0 16)) 2 8)))
@@ -661,8 +640,7 @@
                   (nst (if (xa-dw-tok-at-p s ls n "list") 10 0))
                   (e (xa-std-scan-atom s (fx+ ls 1) n)))
               (xa-dw-lex-to s e j n nst pd pb1)))
-           ((fx>= st 10)
-            (xa-dw-lex-to s (xa-std-scan-atom s (fx+ ls 1) n) j n 0 pd pb))
+           ((fx>= st 10) (xa-dw-lex-to s (xa-std-scan-atom s (fx+ ls 1) n) j n 0 pd pb))
            (t (xa-dw-lex-to s (fx+ ls 1) j n 0 pd pb))))
         ((fx= st 1)
          (cond
@@ -784,8 +762,7 @@
               (q (fx+ j 9))
               (e (if ok-ctx (string-find s "\"" q) -1)))
          (cond
-           ((not ok-ctx)
-            (xa-dw-rt-entries-c s q n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1 acc))
+           ((not ok-ctx) (xa-dw-rt-entries-c s q n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1 acc))
            ((fx< e 0) (reverse acc))
            (t
             (xa-dw-rt-entries-c s (fx+ e 1) n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1
@@ -801,9 +778,7 @@
                            (if is-p
                              (or (fx= st1 2) (fx= st1 6))
                              (and (fx= st1 6) (fx< (fx+ j 7) n) (xa-dw-emb-delim-p s (fx+ j 7) n)))))
-              (nk (if ok-ctx
-                    (if is-p (fx+ j 5) (xa-dw-skip-emb-ws s (fx+ j 7) n))
-                    -1))
+              (nk (if ok-ctx (if is-p (fx+ j 5) (xa-dw-skip-emb-ws s (fx+ j 7) n)) -1))
               (q (if (and (fx>= nk 0) (fx< (fx+ nk 1) n)
                           (fx= (char-code-at s nk) 92) (fx= (char-code-at s (fx+ nk 1)) 34))
                    (fx+ nk 2) -1))
@@ -875,9 +850,7 @@
 (def- xa-dw-norm-segs (p i n acc)
   (if (fx>= i n)
     acc
-    (let* ((j (string-find p "/" i))
-           (e (if (fx< j 0) n j))
-           (seg (substring p i e)))
+    (let* ((j (string-find p "/" i)) (e (if (fx< j 0) n j)) (seg (substring p i e)))
       (xa-dw-norm-segs p (fx+ e 1) n
         (cond
           ((or (fx= (string-length seg) 0) (equal seg ".")) acc)
@@ -927,8 +900,7 @@
 (def- xa-dw-rel-all (root ps acc)
   (if (null ps)
     (reverse acc)
-    (let* ((p (car ps))
-           (r (if (stringp root) (string-append root "/") nil)))
+    (let* ((p (car ps)) (r (if (stringp root) (string-append root "/") nil)))
       (xa-dw-rel-all root (cdr ps)
         (cons (if (and r (xa-dw-prefix-p p r)) (substring p (string-length r) (string-length p)) p) acc)))))
 ;; Extract displayed runtime source paths from `(snap-path . orig-path)` pairs or bare path strings.
@@ -962,19 +934,16 @@
 ;; unknown language instead of applying C or assembler conventions.
 (def xa-dw-lang () 32768)
 ;; Initialize a deduplicated `.debug_str` builder `#(str->off chunks-rev next-off)` with the empty string at 0.
-(def xa-dw-strtab-new ()
-  (vec (put (map) "" 0) (list (xa-dw-u8 0)) 1))
+(def xa-dw-strtab-new () (vec (put (map) "" 0) (list (xa-dw-u8 0)) 1))
 ;; Intern string `s` in `.debug_str` builder `st`, returning `(offset . new-st)`.
 (def xa-dw-strtab-add (s st)
-  (let* ((m (at st 0))
-         (hit (get m s)))
+  (let* ((m (at st 0)) (hit (get m s)))
     (if (numberp hit)
       (cons hit st)
       (let ((off (at st 2)))
         (cons off (vec (put m s off) (cons (xa-dw-cstr s) (at st 1)) (fx+ off (fx+ (string-length s) 1))))))))
 ;; Finalize `.debug_str` builder `st` into one byte string.
-(def xa-dw-strtab-bytes (st)
-  (xa-dw-join (reverse (at st 1))))
+(def xa-dw-strtab-bytes (st) (xa-dw-join (reverse (at st 1))))
 ;; Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
 (def- xa-dw-mod-pfx (s i last)
   (if (fx>= i (string-length s))
@@ -1019,10 +988,7 @@
       (and (fx> (string-length pfx) 0) (has tnames (string-append pfx s)))))
 ;; True when every `(fname . fty)` pair in `fs` has field type `want`.
 (def- xa-dw-all-field-ty-p (fs want)
-  (cond
-    ((null fs) t)
-    ((equal (cdr (car fs)) want) (xa-dw-all-field-ty-p (cdr fs) want))
-    (t nil)))
+  (cond ((null fs) t) ((equal (cdr (car fs)) want) (xa-dw-all-field-ty-p (cdr fs) want)) (t nil)))
 ;; Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
 (def- xa-dw-list-items (s i n acc)
   (let ((j (xa-dw-skip-ws s i n)))
@@ -1085,8 +1051,7 @@
     (cond
       ((or (fx>= j n) (fx= (char-code-at s j) 41)) acc)
       ((fx= (char-code-at s j) 40)
-       (let* ((nxt (xa-dw-skip-datum s j n 0))
-              (r (xa-dw-read-sym s (fx+ j 1) n)))
+       (let* ((nxt (xa-dw-skip-datum s j n 0)) (r (xa-dw-read-sym s (fx+ j 1) n)))
          (if (null r)
            (xa-dw-data-struct-specs s nxt n pfx tnames aliases acc)
            (let* ((vn (string-append pfx (car r)))
@@ -1223,8 +1188,7 @@
 (def- xa-dw-dedup-structs (rev seen acc)
   (if (null rev)
     acc
-    (let* ((sp (car rev))
-           (k (at sp 1)))
+    (let* ((sp (car rev)) (k (at sp 1)))
       (if (has seen k)
         (xa-dw-dedup-structs (cdr rev) seen acc)
         (xa-dw-dedup-structs (cdr rev) (put seen k t) (cons sp acc))))))
@@ -1266,7 +1230,7 @@
 ;; Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
 (def- xa-dw-one-base-type (name enc sz pos st elf-rel rels)
   (let* ((sr (xa-dw-strtab-add name st))
-         (b (xa-dw-join (list (xa-dw-u8 7) (xa-dw-u32 (car sr)) (xa-dw-u8 enc) (xa-dw-u8 sz))))
+         (b (xa-dw-j4 (xa-dw-u8 7) (xa-dw-u32 (car sr)) (xa-dw-u8 enc) (xa-dw-u8 sz)))
          (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels)))
     (vec b (cdr sr) r1)))
 ;; Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off` (section
@@ -1280,7 +1244,7 @@
          (o3 (fx+ o2 7)) (p3 (fx+ p2 7))
          (r3 (xa-dw-one-base-type "b1" 2 1 p3 (at r2 1) elf-rel (at r2 2)))
          (tm (put (put (put (put (map) "val" off) "i64" o1) "f64" o2) "b1" o3)))
-    (vec (xa-dw-join (list (at r0 0) (at r1 0) (at r2 0) (at r3 0))) tm (at r3 1) (at r3 2))))
+    (vec (xa-dw-j4 (at r0 0) (at r1 0) (at r2 0) (at r3 0)) tm (at r3 1) (at r3 2))))
 ;; Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
 (def- xa-dw-struct-members (fs ty-map pos st elf-rel rels parts)
   (if (null fs)
@@ -1289,7 +1253,7 @@
            (sr (xa-dw-strtab-add (at f 0) st))
            (t0 (get ty-map (at f 1)))
            (ty (if (numberp t0) t0 (get ty-map "val")))
-           (die (xa-dw-join (list (xa-dw-u8 15) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-uleb (at f 2)))))
+           (die (xa-dw-j4 (xa-dw-u8 15) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-uleb (at f 2))))
            (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels)))
       (xa-dw-struct-members (cdr fs) ty-map (fx+ pos (string-length die)) (cdr sr) elf-rel r1 (cons die parts)))))
 ;; Emit `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for struct/ADT specs `specs`
@@ -1300,13 +1264,13 @@
     (vec (xa-dw-join (reverse parts)) ty-map st rels)
     (let* ((sp (car specs))
            (sr (xa-dw-strtab-add (at sp 0) st))
-           (head (xa-dw-join (list (xa-dw-u8 14) (xa-dw-u32 (car sr)) (xa-dw-uleb (at sp 2)))))
+           (head (xa-dw-j3 (xa-dw-u8 14) (xa-dw-u32 (car sr)) (xa-dw-uleb (at sp 2))))
            (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels))
            (mr (xa-dw-struct-members (at sp 3) ty-map (fx+ pos (string-length head)) (cdr sr) elf-rel r1 nil))
-           (sdie (xa-dw-join (list head (at mr 0) (xa-dw-u8 0))))
+           (sdie (xa-dw-j3 head (at mr 0) (xa-dw-u8 0)))
            (slen (string-length sdie))
            (poff (fx+ off slen))
-           (pdie (xa-dw-join (list (xa-dw-u8 16) (xa-dw-u8 ptr-sz) (xa-dw-u32 off))))
+           (pdie (xa-dw-j3 (xa-dw-u8 16) (xa-dw-u8 ptr-sz) (xa-dw-u32 off)))
            (tlen (fx+ slen (string-length pdie)))
            (tm1 (put ty-map (at sp 1) poff)))
       (xa-dw-struct-types-st (cdr specs) tm1 (fx+ off tlen) (fx+ pos tlen) ptr-sz (at mr 1) elf-rel (at mr 2)
@@ -1340,19 +1304,17 @@
            (file (if (pairp fl) (car fl) 1))
            (line (if (pairp fl) (cdr fl) 1))
            (sr (xa-dw-strtab-add nm st))
-           (die (xa-dw-join (list (xa-dw-u8 10) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line) (xa-dw-u8 1))))
+           (die (xa-dw-j5 (xa-dw-u8 10) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line) (xa-dw-u8 1)))
            (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels))
            (dlen (string-length die)))
       (xa-dw-abstract-subs-st (cdr callees) lmap (fx+ off dlen) (fx+ pos dlen) (cdr sr) elf-rel r1
         (cons die parts) (put m nm off)))))
 ;; Resolve a parameter entry `(list name loc-off ty-key)` or legacy `(name . loc-off)` into its CU type offset.
 (def xa-dw-param-ty (p ty-map)
-  (let* ((tk (if (and (pairp (cdr p)) (pairp (cddr p))) (nth 2 p) "val"))
-         (hit (get ty-map tk)))
+  (let* ((tk (if (and (pairp (cdr p)) (pairp (cddr p))) (nth 2 p) "val")) (hit (get ty-map tk)))
     (if (numberp hit) hit (get ty-map "val"))))
 ;; Extract the optional `.debug_loc` offset from a parameter entry `(list name loc-off ty-key)` or `(name . loc-off)`.
-(def xa-dw-param-loc (p)
-  (if (pairp (cdr p)) (nth 1 p) (cdr p)))
+(def xa-dw-param-loc (p) (if (pairp (cdr p)) (nth 1 p) (cdr p)))
 ;; DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
 (def- xa-dw-param-dies (ps ty-map st acc)
   (if (null ps)
@@ -1363,8 +1325,8 @@
            (lo (xa-dw-param-loc p)))
       (xa-dw-param-dies (cdr ps) ty-map (cdr sr)
         (cons (if (null lo)
-                (xa-dw-join (list (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-u32 ty)))
-                (xa-dw-join (list (xa-dw-u8 5) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-u32 lo))))
+                (xa-dw-j3 (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-u32 ty))
+                (xa-dw-j4 (xa-dw-u8 5) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-u32 lo)))
               acc)))))
 ;; DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 ;; threading `.debug_str` builder `st`; returns `(bytes . st1)`.
@@ -1384,13 +1346,11 @@
                    (xa-dw-join (list (xa-dw-u8 8) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line)
                                      (xa-dw-u32 ty) (xa-dw-u32 (at v 4))))))
            (die (if (and (fx> (vec-len v) 8) (at v 6))
-                  (xa-dw-join (list (xa-dw-u8 13) (xa-dw-u64 (at v 7)) (xa-dw-u32 (fx- (at v 8) (at v 7)))
-                                    vdie (xa-dw-u8 0)))
+                  (xa-dw-j5 (xa-dw-u8 13) (xa-dw-u64 (at v 7)) (xa-dw-u32 (fx- (at v 8) (at v 7))) vdie (xa-dw-u8 0))
                   vdie)))
       (xa-dw-var-dies (cdr vs) ty-map (cdr sr) (cons die acc)))))
 ;; Mutual helper for nested `DW_TAG_inlined_subroutine` children.
-(def- xa-dw-inl-dies-kids (kids abs-map)
-  (xa-dw-inl-dies kids abs-map nil))
+(def- xa-dw-inl-dies-kids (kids abs-map) (xa-dw-inl-dies kids abs-map nil))
 ;; DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
 (def- xa-dw-inl-dies (nodes abs-map acc)
   (if (null nodes)
@@ -1418,14 +1378,13 @@
       (if (fx> (at f 5) 0)
         (xa-dw-join (list (xa-dw-u8 2) (xa-dw-u32 (car sr)) (xa-dw-uleb (at f 4)) (xa-dw-uleb (at f 5))
                           (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))))
-        (xa-dw-join (list (xa-dw-u8 3) (xa-dw-u32 (car sr)) (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0))))))
+        (xa-dw-j4 (xa-dw-u8 3) (xa-dw-u32 (car sr)) (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))))
       (cdr sr))))
 ;; Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
 (def xa-dw-inl-ranges (inls acc)
   (if (null inls)
     acc
-    (let ((nd (car inls)))
-      (xa-dw-inl-ranges (cdr inls) (cons (cons (at nd 3) (at nd 4)) acc)))))
+    (let ((nd (car inls))) (xa-dw-inl-ranges (cdr inls) (cons (cons (at nd 3) (at nd 4)) acc)))))
 ;; True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
 (def- xa-dw-range-overlaps-p (s e rs)
   (cond
@@ -1439,8 +1398,7 @@
     (reverse acc)
     (let ((v (car vs)))
       (if (and (fx> (vec-len v) 8) (at v 6))
-        (let ((s (at v 7))
-              (e (at v 8)))
+        (let ((s (at v 7)) (e (at v 8)))
           (if (xa-dw-range-overlaps-p s e used)
             (xa-dw-filter-var-blocks (cdr vs) used
               (cons (vec (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) nil s e) acc))
@@ -1503,8 +1461,8 @@
                (xa-dw-abstract-subs-st callees lmap off2 0 (at st-ty 2) nil nil nil (map))))
          (sr (xa-dw-subprogram-dies fs pm vm inlm (at st-ty 1) (at ab 1) (at ab 2) nil))
          (body (xa-dw-join (cons cu (cons (at bt 0) (cons (at st-ty 0) (cons (at ab 0) (append (car sr) (list (xa-dw-u8 0)))))))))
-         (hdr (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8)))))
-    (cons (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body)) (cdr sr))))
+         (hdr (xa-dw-j3 (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8))))
+    (cons (xa-dw-j3 (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body) (cdr sr))))
 ;; Maximal contiguous runs `(start . end)` of the records `fs` (ascending), keeping only those passing `keep`
 ;; (0 = all, 1 = with a known line).
 (def xa-dw-runs (fs keep cur acc)
@@ -1533,21 +1491,15 @@
       (cons (string-append (xa-dw-u64 (car (car runs))) (xa-dw-u64 (fx- (cdr (car runs)) (car (car runs))))) acc))))
 ;; Bytes closing the current line sequence `st` (`(addr file line end)`): advance to its end, end_sequence.
 (def xa-dw-line-close (st)
-  (xa-dw-join (list (xa-dw-u8 2) (xa-dw-uleb (fx- (nth 3 st) (car st))) (xa-dw-u8 0) (xa-dw-uleb 1) (xa-dw-u8 1))))
+  (xa-dw-j5 (xa-dw-u8 2) (xa-dw-uleb (fx- (nth 3 st) (car st))) (xa-dw-u8 0) (xa-dw-uleb 1) (xa-dw-u8 1)))
 ;; Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
 (def- xa-dw-line-row-at (addr file line st)
-  (let ((file0 (if (null st) 1 (nth 1 st)))
-        (line0 (if (null st) 1 (nth 2 st))))
-    (xa-dw-join
-      (list (if (null st)
-              (xa-dw-join (list (xa-dw-u8 0) (xa-dw-uleb 9) (xa-dw-u8 2) (xa-dw-u64 addr)))
-              (string-append (xa-dw-u8 2) (xa-dw-uleb (fx- addr (car st)))))
-            (if (fx= file0 file) "" (string-append (xa-dw-u8 4) (xa-dw-uleb file)))
-            (if (fx= line0 line) "" (string-append (xa-dw-u8 3) (xa-dw-sleb (fx- line line0))))
-            (xa-dw-u8 1)))))
+  (let ((file0 (if (null st) 1 (nth 1 st))) (line0 (if (null st) 1 (nth 2 st))))
+    (xa-dw-j4 (if (null st)
+              (xa-dw-j4 (xa-dw-u8 0) (xa-dw-uleb 9) (xa-dw-u8 2) (xa-dw-u64 addr))
+              (string-append (xa-dw-u8 2) (xa-dw-uleb (fx- addr (car st))))) (if (fx= file0 file) "" (string-append (xa-dw-u8 4) (xa-dw-uleb file))) (if (fx= line0 line) "" (string-append (xa-dw-u8 3) (xa-dw-sleb (fx- line line0)))) (xa-dw-u8 1))))
 ;; Bytes of the row for record `f` given the open sequence `st` (nil to start one at `f`).
-(def xa-dw-line-row (f st)
-  (xa-dw-line-row-at (at f 0) (at f 4) (at f 5) st))
+(def xa-dw-line-row (f st) (xa-dw-line-row-at (at f 0) (at f 4) (at f 5) st))
 ;; Statement rows `ss` (ascending `(addr . src)`) from the first one at or after `lo`.
 (def xa-dw-rows-from (ss lo)
   (if (and (pairp ss) (fx< (car (car ss)) lo)) (xa-dw-rows-from (cdr ss) lo) ss))
@@ -1579,14 +1531,14 @@
 (def xa-dw-line-files (paths acc)
   (if (null paths)
     (xa-dw-join (reverse (cons (xa-dw-u8 0) acc)))
-    (xa-dw-line-files (cdr paths) (cons (xa-dw-join (list (xa-dw-cstr (car paths)) (xa-dw-uleb 0) (xa-dw-uleb 0) (xa-dw-uleb 0))) acc))))
+    (xa-dw-line-files (cdr paths) (cons (xa-dw-j4 (xa-dw-cstr (car paths)) (xa-dw-uleb 0) (xa-dw-uleb 0) (xa-dw-uleb 0)) acc))))
 ;; One `.debug_line` program (version 4): header with line base -5, line range 14, opcode base 13, no include
 ;; directories and the source files `paths`, then the rows of `fs` and the statement rows `ss`.
 (def- xa-dw-line (fs paths ss)
   (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
          (hrest (string-append fixed (xa-dw-line-files paths nil)))
          (prog (xa-dw-join (reverse (xa-dw-line-rows fs ss nil nil))))
-         (after-len (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 (string-length hrest)) hrest prog))))
+         (after-len (xa-dw-j4 (xa-dw-u16 4) (xa-dw-u32 (string-length hrest)) hrest prog)))
     (string-append (xa-dw-u32 (string-length after-len)) after-len)))
 ;; The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 ;; or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
@@ -1635,9 +1587,7 @@
     (let ((s (car secs)))
       (if (null (at s 10))
         (xa-dw-place (cdr secs) pos parts (cons s acc))
-        (let* ((pad (xa-dw-pad pos (at s 8)))
-               (off (fx+ pos (string-length pad)))
-               (d (at s 10)))
+        (let* ((pad (xa-dw-pad pos (at s 8))) (off (fx+ pos (string-length pad))) (d (at s 10)))
           (xa-dw-place (cdr secs) (fx+ off (string-length d)) (cons d (cons pad parts))
             (cons (xa-dw-sec (at s 0) (at s 1) (at s 2) (at s 3) off (string-length d) (at s 6) (at s 7) (at s 8) (at s 9) nil)
                   acc)))))))
@@ -1679,7 +1629,7 @@
          (pad (xa-dw-pad endpos 8))
          (shoff (fx+ endpos (string-length pad)))
          (table (xa-dw-shdrs (cdr pl) (cdr names) nil)))
-    (xa-dw-join (list (xa-dw-patch-ehdr img shoff (length secs1) (fx- (length secs1) 1)) (car pl) pad table))))
+    (xa-dw-j4 (xa-dw-patch-ehdr img shoff (length secs1) (fx- (length secs1) 1)) (car pl) pad table)))
 ;; All but the last element of a list.
 (def- xa-dw-butlast (xs acc)
   (if (or (null xs) (null (cdr xs))) (reverse acc) (xa-dw-butlast (cdr xs) (cons (car xs) acc))))
@@ -1774,8 +1724,7 @@
     ((null old) new)
     ((null new) old)
     (t
-     (let ((ow (xa-dwc-st-weak-p (car old)))
-           (nw (xa-dwc-st-weak-p (car new))))
+     (let ((ow (xa-dwc-st-weak-p (car old))) (nw (xa-dwc-st-weak-p (car new))))
        (cond
          ((and nw (not ow)) old)
          ((and ow (not nw)) new)
@@ -1813,8 +1762,7 @@
   (let ((tg (xa-dwc-ev-target-ex ev fnlen nil rk)))
     (if (fx< tg 0)
       (cons pending nil)
-      (let* ((ov (get pending tg))
-             (nv (xa-dw-x64-ffi-merge ov out)))
+      (let* ((ov (get pending tg)) (nv (xa-dw-x64-ffi-merge ov out)))
         (if (equal ov nv) (cons pending nil) (cons (put pending tg nv) (fx<= tg p)))))))
 ;; One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
 (def- xa-dw-x64-ffi-sweep (pts evs all pending fnlen pro cur prev-r prev-cm loc body changed ops rk)
@@ -1976,8 +1924,7 @@
          (total (fx+ n (fx- (length padded) (length body)))))
     (xa-dwc-bytes (append padded (xa-obj-unpack-pk (fx- total 4) 4 nil)))))
 ;; Look up custom `"zPR"` CIE byte offset for function offset `off` in hash map `tgt-map`, or `-1` in O(1).
-(def- xa-dw-eh-find-cie (tgt-map off)
-  (let ((v (get tgt-map off))) (if (null v) -1 v)))
+(def- xa-dw-eh-find-cie (tgt-map off) (let ((v (get tgt-map off))) (if (null v) -1 v)))
 ;; Build one deduplicated `"zPR"` CIE per distinct `pers-sym` in `pairs` for ELF64: `#(cies-bytes pos-end relocs tgt-map)`.
 ;; Each `pers-sym` is a `.symtab` symbol index (so GNU ld never merges two `"zPR"` CIEs that share `.text` section sym 1).
 (def- xa-dw-eh-build-pers-cies-m (pairs pos a64 acc rel tm smap)
@@ -2010,8 +1957,7 @@
             (cons (list (fx+ pos 8) 2 'text off) rel) (fx+ nf 1) nbad a64 tm rel-m))))))
 ;; Assemble ELF64 `.eh_frame` with optional `"zPR"` CIEs for each valid `(pers-sym . pers-tgt)` in `pairs`.
 (def xa-dw-eh-frame-pers-rel (s funcs a64 pairs rel-m)
-  (let* ((cie1 (xa-dw-eh-cie a64))
-         (pc (xa-dw-eh-build-pers-cies pairs (string-length cie1) a64)))
+  (let* ((cie1 (xa-dw-eh-cie a64)) (pc (xa-dw-eh-build-pers-cies pairs (string-length cie1) a64)))
     (if (fx= (string-length (at pc 0)) 0)
       (xa-dw-eh-frame-rel s funcs a64 rel-m)
       (let ((r (xa-dw-eh-frames-pers-loop-rel s funcs (at pc 1) nil (at pc 2) 0 0 a64 (at pc 3) rel-m)))

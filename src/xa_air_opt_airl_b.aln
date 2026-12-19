@@ -46,8 +46,7 @@
 (def xa-air-opt-tags-has-p (items key)
   (if (not (pairp items))
     nil
-    (let* ((it (car items))
-           (h (if (pairp it) (car it) it)))
+    (let* ((it (car items)) (h (if (pairp it) (car it) it)))
       (if (equal (if (stringp h) h (str h)) key) t (xa-air-opt-tags-has-p (cdr items) key)))))
 ;; True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
 (def- xa-air-opt-h-fix2-cmp-p (op)
@@ -101,8 +100,7 @@
 (def- xa-air-opt-gvn-op-p (op hi)
   (if (fx< (len op) 3)
     nil
-    (let ((c0 (char-code-at op 0))
-          (c2 (char-code-at op 2)))
+    (let ((c0 (char-code-at op 0)) (c2 (char-code-at op 2)))
       (if hi
         (and (fx= c0 104)
              (case c2
@@ -197,8 +195,7 @@
     (cond
       ((null ck) nil)
       ((and (eq atag 'var) (eq btag 'var))
-       (let ((an (xa-air-v-op-arg1 a)))
-         (cat ck ":v" (str (len an)) ":" an (xa-air-v-op-arg1 b))))
+       (let ((an (xa-air-v-op-arg1 a))) (cat ck ":v" (str (len an)) ":" an (xa-air-v-op-arg1 b))))
       ((and (eq atag 'var) (eq btag 'imm-i))
        (cat ck ":vi:" (xa-air-v-op-arg1 a) ":" (str (xa-air-v-op-arg1 b))))
       ((and (eq atag 'imm-i) (eq btag 'var))
@@ -212,17 +209,13 @@
       ((and (eq ta 'var) (eq tb 'imm-i)) (cat op ":i" (str (cadr b)) ":" (cadr a)))
       ((and (eq tb 'var) (eq ta 'imm-i))
        (cat op (if (or (equal op "l.eq") (equal op "l.ne")) ":i" ":ri") (str (cadr a)) ":" (cadr b)))
-      ((and (eq ta 'var) (eq tb 'var))
-       (let ((an (cadr a))) (cat op ":v" (str (len an)) ":" an (cadr b))))
+      ((and (eq ta 'var) (eq tb 'var)) (let ((an (cadr a))) (cat op ":v" (str (len an)) ":" an (cadr b))))
       (t nil))))
 
 ;; Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
 ;; (xa-air-opt-gvn-arith-op-p), single-operand ones included, always take their `#` key (xa-air-opt-gvn-arith-key).
 (def xa-air-opt-gvn-key (op args attrs hi valtbl)
-  (let* ((a (car args))
-         (b (cadr args))
-         (atag (xa-air-v-op-tag a))
-         (btag (xa-air-v-op-tag b)))
+  (let* ((a (car args)) (b (cadr args)) (atag (xa-air-v-op-tag a)) (btag (xa-air-v-op-tag b)))
     (cond
       ((and (not hi) (equal op "l.i64.to.ptr"))
        (if (and (pairp args) (null (cdr args)) (eq atag 'var))
@@ -271,8 +264,7 @@
 (def- xa-air-opt-gvn-cands-insts (insts i n seen hi)
   (if (or (fx>= i n) (fx>= seen 2))
     seen
-    (let* ((op0 (vec-ref (vec-ref insts i) 2))
-           (op (if (stringp op0) op0 (str op0))))
+    (let* ((op0 (vec-ref (vec-ref insts i) 2)) (op (if (stringp op0) op0 (str op0))))
       (xa-air-opt-gvn-cands-insts insts (fx+ i 1) n
         (if (xa-air-opt-gvn-op-p op hi) (fx+ seen 1) seen) hi))))
 
@@ -287,14 +279,11 @@
        (xa-air-opt-gvn-cands-blks-p blocks (fx+ b 1) nb nseen hi)))))
 
 ;; Records a value and its guaranteed facts so reuse cannot discard a stronger SSA fact.
-(def- xa-air-opt-gvn-def (dst facts)
-  (list (xa-air-v-dst-name dst) (xa-air-v-param-type dst) facts))
+(def- xa-air-opt-gvn-def (dst facts) (list (xa-air-v-dst-name dst) (xa-air-v-param-type dst) facts))
 
 ;; Copies an unchanged prefix into a reverse accumulator once GVN first edits a block.
 (def xa-air-opt-gvn-prefix (insts i end acc)
-  (if (fx>= i end)
-    acc
-    (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
+  (if (fx>= i end) acc (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
 ;; True for GVN keys that depend on a load from heap, raw memory, or TLS (`l.load`, `l.loadx`, `l.tc.load`).
 ;; `l.load.imm` reads an immutable static and is left pure. Predicate aliases (keys prefixed with `?`) are
@@ -302,8 +291,7 @@
 (def xa-air-opt-gvn-key-mem-p ((key str))
   (if (not (stringp key))
     nil
-    (let* ((n (len key))
-           (off (if (and (fx> n 0) (fx= (char-code-at key 0) 63)) 1 0)))
+    (let* ((n (len key)) (off (if (and (fx> n 0) (fx= (char-code-at key 0) 63)) 1 0)))
       (and (fx>= n (fx+ off 7))
            (fx= (char-code-at key off) 108)
            (fx= (char-code-at key (fx+ off 1)) 46)
@@ -331,9 +319,7 @@
 ;; are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
 ;; dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
 (def- xa-air-opt-gvn-entry-safe-across-call-p (ent)
-  (and (pairp ent) (pairp (cdr ent))
-       (let ((ty (nth 1 ent)))
-         (or (equal ty "val") (equal ty "b1")))))
+  (and (pairp ent) (pairp (cdr ent)) (let ((ty (nth 1 ent))) (or (equal ty "val") (equal ty "b1")))))
 
 ;; Iterator rebuilding a pmap on a GVN barrier, keeping only entries whose key is not memory-dependent and
 ;; whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
@@ -355,9 +341,7 @@
 
 ;; GVN availability state: `#(map log depth safe has-pred)` where `safe` is a materialized barrier-safe pmap
 ;; (sharing `map` when all-safe) and `has-pred` tracks whether any `?` predicate key has been inserted.
-(def xa-air-opt-gvn-av-empty ()
-  (let ((e (xa-air-opt-pmap-empty)))
-    (vec (vec-ref e 0) nil 0 e nil)))
+(def xa-air-opt-gvn-av-empty () (let ((e (xa-air-opt-pmap-empty))) (vec (vec-ref e 0) nil 0 e nil)))
 
 ;; True when entry `ent` under `key` survives a GVN barrier (the same test as xa-air-opt-gvn-filter-keys).
 (def xa-air-opt-gvn-safe-p (key ent)
@@ -388,8 +372,7 @@
            (if (xa-air-opt-gvn-safe-p key ent)
              (cond
                ((eq (vec-ref s0 0) (vec-ref av 0)) (vec nm nlog d1))
-               (no-log
-                (vec (put (vec-ref s0 0) key ent) nil (fx+ (vec-ref s0 2) 1)))
+               (no-log (vec (put (vec-ref s0 0) key ent) nil (fx+ (vec-ref s0 2) 1)))
                (t (xa-air-opt-pmap-add s0 key ent)))
              s0)))
     (vec nm nlog d1 ns hp)))
@@ -570,8 +553,7 @@
 (def xa-air-opt-gvn-term (term (av vec) tests)
   (if (null term)
     term
-    (let* ((tvp (vecp term))
-           (to (if tvp (vec-ref term 1) (xa-air-term-op term))))
+    (let* ((tvp (vecp term)) (to (if tvp (vec-ref term 1) (xa-air-term-op term))))
       (if (equal (if (stringp to) to (str to)) "br")
         (let* ((args (if tvp (vec-ref term 2) (xa-air-term-args term)))
                (c (car args))
@@ -589,8 +571,7 @@
         term))))
 
 ;; True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
-(def- xa-air-opt-gvn-no-succ-p (term)
-  (or (null term) (xa-air-opt-gvn-no-blkref-p (vec-ref term 2))))
+(def- xa-air-opt-gvn-no-succ-p (term) (or (null term) (xa-air-opt-gvn-no-blkref-p (vec-ref term 2))))
 
 ;; True when no operand is a `blk-ref` or `sw-arm` CFG edge.
 (def- xa-air-opt-gvn-no-blkref-p (args)
@@ -699,8 +680,7 @@
 (def- xa-air-opt-gvn-opt-aux-v (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p vtrack-p)
   (let ((nb (vec-len blocks)))
     (cond
-      ((not (xa-air-opt-gvn-cands-blks-p blocks 0 nb 0 hi))
-       (list blocks nil nil rr-opt nil))
+      ((not (xa-air-opt-gvn-cands-blks-p blocks 0 nb 0 hi)) (list blocks nil nil rr-opt nil))
       ((and (fx= nb 1) (not hi) (not has-hnd) (not scan-body-p)
             (xa-air-opt-gvn-no-succ-p (xa-air-blk-term (vec-ref blocks 0))))
        (let* ((blk (vec-ref blocks 0))
@@ -776,10 +756,7 @@
              (fx<= (vec-len insts) lim)
              (not (xa-air-opt-tags-has-p battrs "handler"))
              (not (xa-air-opt-tags-has-p battrs "loop-header")))
-      (let* ((targs (xa-air-term-args term))
-             (c (nth 0 targs))
-             (tr (nth 1 targs))
-             (fr (nth 2 targs)))
+      (let* ((targs (xa-air-term-args term)) (c (nth 0 targs)) (tr (nth 1 targs)) (fr (nth 2 targs)))
         (if (and (eq (xa-air-v-op-tag c) 'var)
                  (eq (xa-air-v-op-tag tr) 'blk-ref)
                  (eq (xa-air-v-op-tag fr) 'blk-ref)
@@ -799,9 +776,7 @@
     acc
     (let* ((blk (vec-ref blocks b))
            (lim (if hi 8 4))
-           (ps (if (and (fx> b 0) (fx<= (vec-len (xa-air-blk-insts blk)) lim))
-                 (vec-ref pred-m b)
-                 nil))
+           (ps (if (and (fx> b 0) (fx<= (vec-len (xa-air-blk-insts blk)) lim)) (vec-ref pred-m b) nil))
            (cand (if (and (pairp ps) (pairp (cdr ps))
                           (not (xa-air-opt-h-has-backedge-p ps (xa-air-opt-rn-get rpo-num b) rpo-num)))
                   (xa-air-opt-jt-cand blk lim hi)
@@ -811,10 +786,7 @@
 
 ;; Low three bits (the tag) of an integer word, BigInt-safe so an out-of-range constant can never reach `fxand`.
 (def xa-air-opt-jt-low3 (n)
-  (if (xa-air-l-fixnum-fits n)
-    (fxand n 7)
-    (let ((r (mod n 8)))
-      (if (< r 0) (+ r 8) r))))
+  (if (xa-air-l-fixnum-fits n) (fxand n 7) (let ((r (mod n 8))) (if (< r 0) (+ r 8) r))))
 
 ;; Value info used by threading evaluation: ('b . n) exact word bits (always fixnum-sized), ('t . k) known low-3-bit
 ;; tag, or nil. Reads an immediate as a raw i64 (`raw`, AIR-L ops) or as a tagged fixnum (AIR-H ops and h.const);
@@ -836,25 +808,18 @@
 ;; Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil.
 (def- xa-air-opt-jt-facts-info (flist)
   (let ((tg (xa-air-opt-h-facts-known-tag flist)))
-    (cond
-      ((fx= tg 7) (cons 'b 7))
-      ((fx>= tg 0) (cons 't tg))
-      (t nil))))
+    (cond ((fx= tg 7) (cons 'b 7)) ((fx>= tg 0) (cons 't tg)) (t nil))))
 
 ;; Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts.
 (def- xa-air-opt-jt-def-info (ins)
-  (let* ((op0 (xa-air-inst-op ins))
-         (op (if (stringp op0) op0 (str op0)))
-         (args (xa-air-inst-args ins)))
+  (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-inst-args ins)))
     (cond
       ((and (equal op "h.const") (pairp args))
        (let ((ci (xa-air-opt-jt-imm-info (car args) nil)))
          (if (null ci) (xa-air-opt-jt-facts-info (xa-air-inst-facts ins)) ci)))
       ((and (equal op "l.tag") (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
        (let ((tg (xa-air-v-op-arg1 (nth 1 args))))
-         (cond
-           ((not (and (numberp tg) (>= tg 0) (<= tg 6))) nil)
-           (t (cons 't tg)))))
+         (cond ((not (and (numberp tg) (>= tg 0) (<= tg 6))) nil) (t (cons 't tg)))))
       ((equal op "l.fix.word") (cons 't 0))
       (t (xa-air-opt-jt-facts-info (xa-air-inst-facts ins))))))
 
@@ -913,25 +878,19 @@
 ;; immediates. `cst` is (info-map . valtbl).
 (def- xa-air-opt-jt-info (o raw kap cst)
   (if (eq (xa-air-v-op-tag o) 'var)
-    (let* ((nm (xa-air-v-op-arg1 o))
-           (k (xa-air-opt-jt-aget kap nm)))
+    (let* ((nm (xa-air-v-op-arg1 o)) (k (xa-air-opt-jt-aget kap nm)))
       (cond
         ((not (null k)) k)
-        (t
-         (let ((c (get (car cst) nm)))
-           (if (null c) (xa-air-opt-jt-val-facts-info nm (cdr cst)) c)))))
+        (t (let ((c (get (car cst) nm))) (if (null c) (xa-air-opt-jt-val-facts-info nm (cdr cst)) c)))))
     (xa-air-opt-jt-imm-info o raw)))
 
 ;; Value info from the declared facts of a val-typed SSA name, or nil for any other type.
 (def- xa-air-opt-jt-val-facts-info (nm valtbl)
   (let ((e (xa-air-v-val-entry nm valtbl)))
-    (if (and (pairp e) (xa-air-v-type-is-p (nth 1 e) "val"))
-      (xa-air-opt-jt-facts-info (nth 2 e))
-      nil)))
+    (if (and (pairp e) (xa-air-v-type-is-p (nth 1 e) "val")) (xa-air-opt-jt-facts-info (nth 2 e)) nil)))
 
 ;; Wraps a boolean as exact b1 value info.
-(def- xa-air-opt-jt-b1 (v)
-  (cons 'b (if v 1 0)))
+(def- xa-air-opt-jt-b1 (v) (cons 'b (if v 1 0)))
 
 ;; Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other.
 (def- xa-air-opt-jt-eq-info (eqp a0 a1 a b)
@@ -945,9 +904,7 @@
                 ((and (eq (car a) 't) (eq (car b) 'b)) (if (fx= (xa-air-opt-jt-low3 (cdr b)) (cdr a)) nil 'no))
                 ((not (fx= (cdr a) (cdr b))) 'no)
                 (t nil))))
-    (cond
-      ((null same) nil)
-      (t (xa-air-opt-jt-b1 (if eqp (eq same 'yes) (eq same 'no)))))))
+    (cond ((null same) nil) (t (xa-air-opt-jt-b1 (if eqp (eq same 'yes) (eq same 'no)))))))
 
 ;; Bitwise and of two infos: fixnum-sized exact words fold, and masking a word with 7 yields its tag.
 (def xa-air-opt-jt-and-info (a b)
@@ -1020,10 +977,7 @@
 
 ;; Looks up a name in a small association list of (name . value) bindings, or nil.
 (def- xa-air-opt-jt-aget (al nm)
-  (cond
-    ((null al) nil)
-    ((equal (car (car al)) nm) (cdr (car al)))
-    (t (xa-air-opt-jt-aget (cdr al) nm))))
+  (cond ((null al) nil) ((equal (car (car al)) nm) (cdr (car al))) (t (xa-air-opt-jt-aget (cdr al) nm))))
 
 ;; Tests whether an operand list mentions a var bound in `sig`.
 (def- xa-air-opt-jt-args-bound-p (args sig)
@@ -1048,9 +1002,7 @@
 
 ;; Truth of GVN predicate `key` (or its logical complement) on the edge from a predecessor with exit state `st` into `bname`.
 (def- xa-air-opt-jt-key-truth (st bname key)
-  (let* ((e (get (vec-ref (car st) 0) (cat "?" key)))
-         (tr (if (pairp e) (nth 3 e) nil))
-         (br (cdr st)))
+  (let* ((e (get (vec-ref (car st) 0) (cat "?" key))) (tr (if (pairp e) (nth 3 e) nil)) (br (cdr st)))
     (cond
       ((not (null tr)) tr)
       ((or (not (pairp br)) (eq (car br) 'only) (equal (nth 1 br) (nth 2 br))) nil)
@@ -1141,8 +1093,7 @@
 ;; Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
 ;; branch outcome is known on that edge, else nil.
 (def- xa-air-opt-jt-decide-edge (p pref cand blk st tests cst hi valtbl)
-  (let* ((bparams (xa-air-blk-params blk))
-         (pargs (xa-air-v-op-arg2 pref)))
+  (let* ((bparams (xa-air-blk-params blk)) (pargs (xa-air-v-op-arg2 pref)))
     (if (not (fx= (xa-list-len bparams) (xa-list-len pargs)))
       nil
       (let* ((sig0 (xa-air-opt-jt-bind-params bparams pargs nil))
@@ -1191,9 +1142,7 @@
 
 ;; Maps each destination name to block id `b`.
 (def- xa-air-opt-jt-dsts-put (dsts b (m !map)) -> !map
-  (if (null dsts)
-    m
-    (xa-air-opt-jt-dsts-put (cdr dsts) b (put m (xa-air-v-dst-name (car dsts)) b))))
+  (if (null dsts) m (xa-air-opt-jt-dsts-put (cdr dsts) b (put m (xa-air-v-dst-name (car dsts)) b))))
 
 ;; Maps each block parameter name to block id `b`.
 (def xa-air-opt-jt-params-put (params b m)
@@ -1205,9 +1154,7 @@
 (def- xa-air-opt-jt-defs-map (decs blocks (m !map)) -> !map
   (if (null decs)
     m
-    (let* ((b (nth 1 (car decs)))
-           (blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk)))
+    (let* ((b (nth 1 (car decs))) (blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)))
       (xa-air-opt-jt-defs-map (cdr decs) blocks
         (xa-air-opt-jt-blk-defs insts 0 (vec-len insts) b
           (xa-air-opt-jt-dsts-put (xa-air-blk-params blk) b m))))))
@@ -1232,8 +1179,7 @@
 (def- xa-air-opt-jt-use-ops (ops b defs-m (acc !map)) -> !map
   (if (null ops)
     acc
-    (let* ((op (car ops))
-           (tag (if (pairp op) (car op) nil)))
+    (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)))
       (xa-air-opt-jt-use-ops (cdr ops) b defs-m
         (cond
           ((eq tag 'var) (xa-air-opt-jt-use-name (cadr op) b defs-m acc))
@@ -1324,8 +1270,7 @@
 (def- xa-air-opt-jt-idom-pass (rpo (pred-m vec) idom rpo-num (fuel i64) chg)
   (if (null rpo)
     (cons idom chg)
-    (let* ((b (car rpo))
-           (ps (vec-ref pred-m b)))
+    (let* ((b (car rpo)) (ps (vec-ref pred-m b)))
       (if (or (fx= b 0) (not (pairp ps)))
         (xa-air-opt-jt-idom-pass (cdr rpo) pred-m (if (null (get idom b)) (put idom b b) idom) rpo-num fuel chg)
         (let ((nd (xa-air-opt-jt-idom-preds ps nil idom rpo-num fuel)))
@@ -1337,8 +1282,7 @@
 (def- xa-air-opt-jt-idom-pass-m (rpo pred-m idom rpo-num (fuel i64) chg)
   (if (null rpo)
     (cons idom chg)
-    (let* ((b (car rpo))
-           (ps (get pred-m b)))
+    (let* ((b (car rpo)) (ps (get pred-m b)))
       (if (or (fx= b 0) (not (pairp ps)))
         (xa-air-opt-jt-idom-pass-m (cdr rpo) pred-m (if (null (get idom b)) (put idom b b) idom) rpo-num fuel chg)
         (let ((nd (xa-air-opt-jt-idom-preds ps nil idom rpo-num fuel)))
@@ -1378,11 +1322,7 @@
 ;; `s` to such a use must then pass through `b`. `dm` is (idom . pred-m) over the unthreaded CFG.
 (def xa-air-opt-jt-dom-ok-p (b o s us dm)
   (let* ((idom (car dm))
-         (ops
-           (cond
-             ((null o) nil)
-             ((vecp (cdr dm)) (vec-ref (cdr dm) o))
-             (t (get (cdr dm) o))))
+         (ops (cond ((null o) nil) ((vecp (cdr dm)) (vec-ref (cdr dm) o)) (t (get (cdr dm) o))))
          (fuel (fx+ (if (i64-vecp idom) (i64-vec-len idom) (map-len idom)) 2)))
     (and (not (null o)) (not (fx= o 0)) (not (null s))
          (pairp ops) (null (cdr ops)) (fx= (car ops) b)
@@ -1393,8 +1333,7 @@
 (def- xa-air-opt-jt-inst-defs-map (decs blocks (m !map)) -> !map
   (if (null decs)
     m
-    (let* ((b (nth 1 (car decs)))
-           (insts (xa-air-blk-insts (vec-ref blocks b))))
+    (let* ((b (nth 1 (car decs))) (insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-opt-jt-inst-defs-map (cdr decs) blocks (xa-air-opt-jt-blk-defs insts 0 (vec-len insts) b m)))))
 
 ;; Renames a join's block parameters with a fresh `__jt<bid>` suffix; returns `(renamed-params subst-map var-args)`
@@ -1402,9 +1341,7 @@
 (def- xa-air-opt-jt-rename-params (params sfx valtbl pacc sm vacc)
   (if (null params)
     (list (reverse pacc) sm (reverse vacc))
-    (let* ((p (car params))
-           (nm (xa-air-v-param-name p))
-           (nnm (cat nm sfx)))
+    (let* ((p (car params)) (nm (xa-air-v-param-name p)) (nnm (cat nm sfx)))
       (if (not (null (xa-air-v-val-entry nnm valtbl)))
         nil
         (let ((np (if (null (xa-air-v-param-facts p))
@@ -1436,9 +1373,7 @@
       ((not (null prev)) (and (fx= (nth 0 prev) s) (not (xa-air-opt-jt-dom-p s p idom fuel))))
       ((or (has lift-tgts-m b) (has lift-tgts-m s) (has lifts-m s)) nil)
       (t
-       (let* ((sblk (vec-ref blocks s))
-              (sattrs (xa-air-blk-attrs sblk))
-              (sps (vec-ref (cdr cr) s)))
+       (let* ((sblk (vec-ref blocks s)) (sattrs (xa-air-blk-attrs sblk)) (sps (vec-ref (cdr cr) s)))
          (and (null (xa-air-blk-params sblk))
               (not (xa-air-opt-tags-has-p sattrs "handler"))
               (not (xa-air-opt-tags-has-p sattrs "loop-header"))
@@ -1506,8 +1441,7 @@
 (def- xa-air-opt-jt-group (oks m)
   (if (null oks)
     m
-    (let* ((ok (car oks))
-           (p (nth 0 ok)))
+    (let* ((ok (car oks)) (p (nth 0 ok)))
       (xa-air-opt-jt-group (cdr oks) (put m p (cons (cons (nth 1 ok) (nth 2 ok)) (get m p)))))))
 
 ;; Applies grouped terminator rewrites and any single-pred lifted parameters to the block vector,
@@ -1720,9 +1654,7 @@
 ;; Runs a fresh GVN pass after AIR-H jump threading and hoists partially redundant first-instruction
 ;; immutable reads (`h.str.byte`/`h.str.len`/`h.vec.len`/`h.car`/`h.cdr`) off hot paths via single-edge splits.
 (def xa-air-opt-h-pre-after-jt (blocks blkidx valtbl has-hnd)
-  (let* ((g (xa-air-opt-gvn-opt-aux blocks blkidx nil t valtbl has-hnd t))
-         (gb (nth 0 g))
-         (aux (nth 4 g)))
+  (let* ((g (xa-air-opt-gvn-opt-aux blocks blkidx nil t valtbl has-hnd t)) (gb (nth 0 g)) (aux (nth 4 g)))
     (if (null aux)
       (cons gb (nth 1 g))
       (let* ((nb (vec-len gb))
@@ -1773,8 +1705,7 @@
        (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts i ni (cdr ab-args)
          in-edges-v in-cnt-v (if (null s) abnormal-m (put abnormal-m s t)) has-ce-m)))
     ((fx< i ni)
-     (let* ((ins (vec-ref insts i))
-            (op (vec-ref ins 2)))
+     (let* ((ins (vec-ref insts i)) (op (vec-ref ins 2)))
        (cond
          ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
           (xa-air-opt-l-sc-scan-u rpo blocks nblks blkidx scan-body-p b nil insts (fx+ i 1) ni (vec-ref ins 3)
@@ -1815,8 +1746,7 @@
 
 ;; Checks whether a single fact is an AIR-L candidate (safe to inspect against `rep-facts`).
 (def- xa-air-opt-l-sc-droppable-fact-p (f)
-  (or (equal f "fix")
-      (and (pairp f) (or (equal (car f) "kind") (equal (car f) "tag")))))
+  (or (equal f "fix") (and (pairp f) (or (equal (car f) "kind") (equal (car f) "tag")))))
 
 ;; Checks whether a fact list carries any ownership, immutability, range, len-of, noescape, or unknown fact
 ;; that is not guaranteed to be preserved when replacing a block parameter at AIR-L.
@@ -1830,19 +1760,15 @@
 (def xa-air-opt-l-sc-check-param-hd (edges pname rep)
   (if (null edges)
     rep
-    (let* ((ea (car edges))
-           (arg (if (pairp ea) (car ea) nil)))
+    (let* ((ea (car edges)) (arg (if (pairp ea) (car ea) nil)))
       (if (not (eq (xa-air-v-op-tag arg) 'var))
         nil
         (let ((aname (xa-air-v-op-arg1 arg)))
           (cond
             ((null aname) nil)
-            ((equal aname pname)
-             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
-            ((null rep)
-             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname aname))
-            ((equal rep aname)
-             (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
+            ((equal aname pname) (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
+            ((null rep) (xa-air-opt-l-sc-check-param-hd (cdr edges) pname aname))
+            ((equal rep aname) (xa-air-opt-l-sc-check-param-hd (cdr edges) pname rep))
             (t nil)))))))
 
 ;; Advances every incoming edge argument list by one parameter slot in O(E) time (order-independent across edges).
@@ -1877,9 +1803,7 @@
 (def- xa-air-opt-l-sc-find-elim (rpo blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
   (if (null rpo)
     (list drop-m new-bp-m subst)
-    (let* ((b (car rpo))
-           (blk (vec-ref blocks b))
-           (bparams (xa-air-blk-params blk)))
+    (let* ((b (car rpo)) (blk (vec-ref blocks b)) (bparams (xa-air-blk-params blk)))
       (if (or (fx= b 0) (null bparams) (and (not (null abnormal-m)) (has abnormal-m b))
               (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
         (xa-air-opt-l-sc-find-elim (cdr rpo) blocks orig-blocks in-edges-m abnormal-m rpo-num valtbl mut-m drop-m new-bp-m subst)
@@ -1899,9 +1823,7 @@
 (def- xa-air-opt-l-sc-strip-blkref (opnd drop-m)
   (if (and (pairp opnd) (eq (car opnd) 'blk-ref))
     (let ((mask (get drop-m (nth 1 opnd))))
-      (if (null mask)
-        opnd
-        (list 'blk-ref (nth 1 opnd) (xa-air-dbp-filter (nth 2 opnd) mask nil))))
+      (if (null mask) opnd (list 'blk-ref (nth 1 opnd) (xa-air-dbp-filter (nth 2 opnd) mask nil))))
     opnd))
 
 ;; Strips eliminated parameter slots from a single 'blk-ref or 'sw-arm operand.
@@ -1912,8 +1834,7 @@
       (cond
         ((eq tag 'blk-ref) (xa-air-opt-l-sc-strip-blkref opnd drop-m))
         ((eq tag 'sw-arm)
-         (let* ((bref (nth 2 opnd))
-                (nbref (xa-air-opt-l-sc-strip-blkref bref drop-m)))
+         (let* ((bref (nth 2 opnd)) (nbref (xa-air-opt-l-sc-strip-blkref bref drop-m)))
            (if (eq nbref bref) opnd (list 'sw-arm (nth 1 opnd) nbref))))
         (t opnd)))))
 
@@ -1921,19 +1842,15 @@
 (def- xa-air-opt-l-sc-strip-ops (ops drop-m acc chg)
   (if (null ops)
     (if chg (reverse acc) nil)
-    (let* ((o0 (car ops))
-           (o1 (xa-air-opt-l-sc-strip-op o0 drop-m)))
+    (let* ((o0 (car ops)) (o1 (xa-air-opt-l-sc-strip-op o0 drop-m)))
       (xa-air-opt-l-sc-strip-ops (cdr ops) drop-m (cons o1 acc) (or chg (not (eq o0 o1)))))))
 
 ;; Rewrites a terminator's blk-ref argument lists to match stripped target block parameters.
 (def- xa-air-opt-l-sc-strip-term (term drop-m)
   (if (or (null term) (fx= (map-len drop-m) 0))
     term
-    (let* ((args (vec-ref term 2))
-           (nargs (xa-air-opt-l-sc-strip-ops args drop-m nil nil)))
-      (if (null nargs)
-        term
-        (xa-air-mk-term (vec-ref term 1) nargs (vec-ref term 3) (vec-ref term 4))))))
+    (let* ((args (vec-ref term 2)) (nargs (xa-air-opt-l-sc-strip-ops args drop-m nil nil)))
+      (if (null nargs) term (xa-air-mk-term (vec-ref term 1) nargs (vec-ref term 3) (vec-ref term 4))))))
 
 ;; Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
 ;; across reachable blocks.
@@ -1958,8 +1875,7 @@
 
 ;; Looks up a block's latest version from an edit overlay map or falls back to the original block vector.
 (def- xa-air-opt-l-sc-blk-at (b blocks blks-m)
-  (let ((eb (get blks-m b)))
-    (if (null eb) (vec-ref blocks b) eb)))
+  (let ((eb (get blks-m b))) (if (null eb) (vec-ref blocks b) eb)))
 
 ;; Checks whether target block tblk has compatible attributes for merging into a predecessor with cold flag cur-cold.
 (def- xa-air-opt-l-sc-merge-attrs-ok-p (tattrs cur-cold)
@@ -2055,8 +1971,7 @@
 (def- xa-air-opt-l-sc-has-elim-blk-p (rpo blocks in-edges-m abnormal-m) -> bool
   (if (null rpo)
     nil
-    (let* ((b (car rpo))
-           (blk (vec-ref blocks b)))
+    (let* ((b (car rpo)) (blk (vec-ref blocks b)))
       (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk))
                (not (and (not (null abnormal-m)) (has abnormal-m b)))
                (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
@@ -2115,15 +2030,11 @@
   (let ((term (xa-air-blk-term blk)))
     (if (or (null term) (not (equal (let ((o (xa-air-term-op term))) (if (stringp o) o (str o))) "br")))
       nil
-      (let* ((targs (xa-air-term-args term))
-             (c (nth 0 targs))
-             (tr (nth 1 targs))
-             (fr (nth 2 targs)))
+      (let* ((targs (xa-air-term-args term)) (c (nth 0 targs)) (tr (nth 1 targs)) (fr (nth 2 targs)))
         (if (and (eq (xa-air-v-op-tag c) 'var)
                  (eq (xa-air-v-op-tag tr) 'blk-ref) (null (xa-air-v-op-arg2 tr))
                  (eq (xa-air-v-op-tag fr) 'blk-ref) (null (xa-air-v-op-arg2 fr)))
-          (let ((hi (get blkidx (xa-air-v-op-arg1 tr)))
-                (ci (get blkidx (xa-air-v-op-arg1 fr))))
+          (let ((hi (get blkidx (xa-air-v-op-arg1 tr))) (ci (get blkidx (xa-air-v-op-arg1 fr))))
             (if (and (not (null hi)) (not (null ci)) (not (fx= hi ci)) (not (fx= hi b)) (not (fx= ci b))
                      (fx> hi 0) (fx> ci 0))
               (list (xa-air-v-op-arg1 c) hi ci)
@@ -2170,8 +2081,7 @@
 (def- xa-air-opt-l-fd-use-ops-wl (ops rest want um)
   (if (null ops)
     (if (null rest) um (xa-air-opt-l-fd-use-ops-wl (car rest) (cdr rest) want um))
-    (let* ((o (car ops))
-           (tg (if (pairp o) (car o) nil)))
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
       (cond
         ((eq tg 'var)
          (let ((nm (nth 1 o)))
@@ -2179,15 +2089,13 @@
              (xa-air-opt-l-fd-use-ops-wl (cdr ops) rest want um)
              (let ((c (get um nm)))
                (xa-air-opt-l-fd-use-ops-wl (cdr ops) rest want (put um nm (if (null c) 1 (fx+ c 1))))))))
-        ((eq tg 'blk-ref)
-         (xa-air-opt-l-fd-use-ops-wl (nth 2 o) (cons (cdr ops) rest) want um))
+        ((eq tg 'blk-ref) (xa-air-opt-l-fd-use-ops-wl (nth 2 o) (cons (cdr ops) rest) want um))
         ((and (eq tg 'sw-arm) (pairp (nth 2 o)) (eq (car (nth 2 o)) 'blk-ref))
          (xa-air-opt-l-fd-use-ops-wl (nth 2 (nth 2 o)) (cons (cdr ops) rest) want um))
         (t (xa-air-opt-l-fd-use-ops-wl (cdr ops) rest want um))))))
 
 ;; Increments SSA var use counts in `um` for an operand list (only for vars in `want` when `want` is non-nil).
-(def- xa-air-opt-l-fd-use-ops (ops want um)
-  (xa-air-opt-l-fd-use-ops-wl ops nil want um))
+(def- xa-air-opt-l-fd-use-ops (ops want um) (xa-air-opt-l-fd-use-ops-wl ops nil want um))
 
 ;; Records canonical unattributed `l.eq`/`l.ne` definitions in `eq-m` across one block's instructions.
 (def- xa-air-opt-l-fd-scan-eq (insts i n eq-m)
@@ -2212,9 +2120,7 @@
     want
     (let ((dsts (xa-air-inst-dsts (vec-ref insts i))))
       (xa-air-opt-l-fd-add-want insts (fx+ i 1) n
-        (if (and (pairp dsts) (null (cdr dsts)))
-          (put want (xa-air-v-dst-name (car dsts)) t)
-          want)))))
+        (if (and (pairp dsts) (null (cdr dsts))) (put want (xa-air-v-dst-name (car dsts)) t) want)))))
 
 ;; Counts incoming terminator edges into each block id.
 (def xa-air-opt-l-fd-incnt-ops (ops blkidx ic)
@@ -2308,9 +2214,7 @@
          (xa-air-opt-l-fd-split-j1 insts (fx+ i 1) n c2 um uh2 uc2 h-acc c-acc))
         ((not (and (null (xa-air-inst-attrs ins)) (xa-air-opt-dce-pure-fast-p op))) nil)
         (t
-         (let* ((tot (get um d0))
-                (nh (get uh2 d0))
-                (nc (get uc2 d0)))
+         (let* ((tot (get um d0)) (nh (get uh2 d0)) (nc (get uc2 d0)))
            (cond
              ((and (not (null nc)) (null nh) (equal tot nc))
               (xa-air-opt-l-fd-split-j1 insts (fx+ i 1) n c2 um uh2 uc2 h-acc (cons ins c-acc)))
@@ -2339,20 +2243,16 @@
   (cond
     ((null sm) args)
     ((null args) (reverse acc))
-    (t
-     (xa-air-opt-l-fd-subst-ops (cdr args) sm (cons (xa-air-opt-subst-op (car args) sm) acc)))))
+    (t (xa-air-opt-l-fd-subst-ops (cdr args) sm (cons (xa-air-opt-subst-op (car args) sm) acc)))))
 
 ;; True when two branch condition vars `c1` and `c2` are provably identical (`eq` or same pure `l.eq`/`l.ne` key).
 (def- xa-air-opt-l-fd-same-cond-p (c1 c2 eq-m)
-  (or (equal c1 c2)
-      (let ((k1 (get eq-m c1)))
-        (and (not (null k1)) (equal k1 (get eq-m c2))))))
+  (or (equal c1 c2) (let ((k1 (get eq-m c1))) (and (not (null k1)) (equal k1 (get eq-m c2))))))
 
 ;; True when a block has no handler or loop-header attribute.
 (def xa-air-opt-l-fd-plain-blk-p (blk)
   (let ((a (xa-air-blk-attrs blk)))
-    (and (not (xa-air-opt-tags-has-p a "handler"))
-         (not (xa-air-opt-tags-has-p a "loop-header")))))
+    (and (not (xa-air-opt-tags-has-p a "handler")) (not (xa-air-opt-tags-has-p a "loop-header")))))
 
 ;; Rejects a join parameter whose value cannot be carried across the second diamond's arms once fused:
 ;; a `ptr` param would be re-read after an intervening safepoint (Rule P1) and any non-droppable fact
@@ -2371,8 +2271,7 @@
 ;; True when an instruction ends the lifetime of a value a fused arm would carry past it: `h.arena.exit`
 ;; kills every val of the closing arena region and a consuming reuse op invalidates its unique operand.
 (def- xa-air-opt-l-fd-kills-carried-p (ins)
-  (let* ((op0 (xa-air-inst-op ins))
-         (opstr (if (stringp op0) op0 (str op0))))
+  (let* ((op0 (xa-air-inst-op ins)) (opstr (if (stringp op0) op0 (str op0))))
     (or (equal opstr "h.arena.exit")
         (not (fx= (fxand (xa-air-v-op-flags (xa-air-op-info opstr)) 64) 0))
         (xa-air-v-is-consuming-p ins))))
@@ -2487,11 +2386,9 @@
 (def- xa-air-opt-l-fd-loop (blocks b nb blkidx ic um eq-m blks-m dead-m chg)
   (cond
     ((fx>= b nb) (cons blks-m chg))
-    ((has dead-m b)
-     (xa-air-opt-l-fd-loop blocks (fx+ b 1) nb blkidx ic um eq-m blks-m dead-m chg))
+    ((has dead-m b) (xa-air-opt-l-fd-loop blocks (fx+ b 1) nb blkidx ic um eq-m blks-m dead-m chg))
     (t
-     (let* ((blk (xa-air-opt-l-sc-blk-at b blocks blks-m))
-            (br (xa-air-opt-l-fd-br blk b blkidx)))
+     (let* ((blk (xa-air-opt-l-sc-blk-at b blocks blks-m)) (br (xa-air-opt-l-fd-br blk b blkidx)))
        (if (null br)
          (xa-air-opt-l-fd-loop blocks (fx+ b 1) nb blkidx ic um eq-m blks-m dead-m chg)
          (let* ((h1 (nth 1 br))
@@ -2532,8 +2429,7 @@
   (let ((ve (xa-air-v-val-entry vname valtbl)))
     (if (null ve)
       nil
-      (let ((db (nth 3 ve))
-            (di (nth 4 ve)))
+      (let ((db (nth 3 ve)) (di (nth 4 ve)))
         (if (and (numberp db) (numberp di) (fx>= db 0) (fx>= di 0) (fx< db (vec-len blocks)))
           (let ((insts (xa-air-blk-insts (vec-ref blocks db))))
             (if (fx< di (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts di) nil))
@@ -2541,16 +2437,12 @@
 
 ;; Mnemonic string of an instruction whose op may be a string or a symbol ("" for nil).
 (def xa-air-opt-l-kgf-op (ins)
-  (if (null ins)
-    ""
-    (let ((op (xa-air-inst-op ins)))
-      (if (stringp op) op (str op)))))
+  (if (null ins) "" (let ((op (xa-air-inst-op ins))) (if (stringp op) op (str op)))))
 
 ;; `(var-name . imm)` for a two-operand list holding one SSA var and one `imm-i` in either order, else nil.
 (def xa-air-opt-l-kgf-var-imm (args)
   (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
-    (let ((a (car args))
-          (b (nth 1 args)))
+    (let ((a (car args)) (b (nth 1 args)))
       (cond
         ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i))
          (cons (xa-air-v-op-arg1 a) (xa-air-v-op-arg1 b)))
@@ -2612,10 +2504,7 @@
                  (kf (if (null x) nil (xa-air-v-chain-get-fact-loop x "kind" valtbl blocks (map) 0)))
                  (spec (if (or (null kf) (not (stringp (cdr kf)))) nil (xa-air-h2l-kind-spec (cdr kf))))
                  (contra (xa-air-opt-l-kgf-contra-p spec mask (cdr vk))))
-            (cond
-              ((not contra) nil)
-              (is-eq 'false)
-              (t 'true))))))))
+            (cond ((not contra) nil) (is-eq 'false) (t 'true))))))))
 
 ;; Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
 (def- xa-air-opt-l-kgf-scan (blocks b nb valtbl acc)
@@ -2634,8 +2523,7 @@
 (def- xa-air-opt-l-kgf-rebuild (blocks b nb fm acc)
   (if (fx>= b nb)
     (xa-air-list-to-vec (reverse acc))
-    (let* ((blk (vec-ref blocks b))
-           (nt (get fm b)))
+    (let* ((blk (vec-ref blocks b)) (nt (get fm b)))
       (xa-air-opt-l-kgf-rebuild blocks (fx+ b 1) nb fm
         (cons (if (null nt)
                 blk
@@ -2651,8 +2539,7 @@
 ;; pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
 ;; threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
 (def- xa-air-opt-l-kind-guard-fold (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (fx<= nb 1)
       fn
       (let ((fl (xa-air-opt-l-kgf-scan blocks 0 nb (xa-air-fn-valtbl fn) nil)))
@@ -2672,15 +2559,12 @@
 ;; FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 ;; W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 ;; First stage of `xa-air-opt-l-fn` (relocated single implementation `xa-air-opt-l-fn-pre-ex-on` lives in `src/xa_opt_notes.aln`).
-(def- xa-air-opt-l-fn-pre-ex (fn0 allow-ml-p)
-  (xa-air-opt-l-fn-pre-ex-on fn0 allow-ml-p nil))
+(def- xa-air-opt-l-fn-pre-ex (fn0 allow-ml-p) (xa-air-opt-l-fn-pre-ex-on fn0 allow-ml-p nil))
 
-(def xa-air-opt-l-fn-pre (fn0)
-  (xa-air-opt-l-fn-pre-ex fn0 t))
+(def xa-air-opt-l-fn-pre (fn0) (xa-air-opt-l-fn-pre-ex fn0 t))
 
 ;; Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
-(def xa-air-opt-l-fn (fn0)
-  (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
+(def xa-air-opt-l-fn (fn0) (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
@@ -2767,9 +2651,7 @@
 
 ;; Applies the per-function AIR-L optimization pipeline across a module's function list.
 (def xa-air-opt-l-fns-loop (fns acc)
-  (if (null fns)
-    (reverse acc)
-    (xa-air-opt-l-fns-loop (cdr fns) (cons (xa-air-opt-l-fn (car fns)) acc))))
+  (if (null fns) (reverse acc) (xa-air-opt-l-fns-loop (cdr fns) (cons (xa-air-opt-l-fn (car fns)) acc))))
 
 ;; Applies `xa-air-opt-l-fn-pre-ex` across a module's function list.
 (def- xa-air-opt-l-fns-pre-loop-ex (fns allow-ml-p acc)
@@ -2802,8 +2684,7 @@
              (d
                (cond
                  ((null disp-op) 0)
-                 ((eq (xa-air-v-op-tag disp-op) 'imm-i)
-                  (xa-air-v-op-arg1 disp-op))
+                 ((eq (xa-air-v-op-tag disp-op) 'imm-i) (xa-air-v-op-arg1 disp-op))
                  (t nil))))
         (if (or (null d) (not (numberp k)) (not (numberp sc)) (not (numberp d))
                 (and (> d 0) (< k 0)) (< k -2147483648) (> k 2147483647) (< sc 1) (> sc 8))
@@ -2850,9 +2731,7 @@
 
 ;; Returns the logical complement key for an AIR-L integer comparison predicate key (`l.eq:`..`l.ugt:`), else nil.
 (def- xa-air-opt-gvn-neg-l-key (key)
-  (let* ((n (len key))
-         (p5 (substring key 0 5))
-         (p6 (if (fx>= n 6) (substring key 0 6) "")))
+  (let* ((n (len key)) (p5 (substring key 0 5)) (p6 (if (fx>= n 6) (substring key 0 6) "")))
     (cond
       ((equal p5 "l.eq:") (cat "l.ne:" (substring key 5 n)))
       ((equal p5 "l.ne:") (cat "l.eq:" (substring key 5 n)))
@@ -2874,9 +2753,7 @@
          (bid (if (and (null args) (not (equal tgt bnm))) (get blkidx tgt) nil)))
     (if (null bid)
       nil
-      (let* ((b (vec-ref blocks bid))
-             (tm (vec-ref b 5))
-             (tas (if (null tm) nil (vec-ref tm 2))))
+      (let* ((b (vec-ref blocks bid)) (tm (vec-ref b 5)) (tas (if (null tm) nil (vec-ref tm 2))))
         (if (and (null (vec-ref b 3))
                  (not (xa-air-opt-tags-has-p (vec-ref b 6) "handler"))
                  (not (null tm))
@@ -2885,8 +2762,7 @@
                  (pairp (car tas)) (eq (car (car tas)) 'blk-ref)
                  (not (equal (nth 1 (car tas)) tgt))
                  (not (equal (nth 1 (car tas)) bnm)))
-          (let* ((is (vec-ref b 4))
-                 (ni (vec-len is)))
+          (let* ((is (vec-ref b 4)) (ni (vec-len is)))
             (if (or (fx= ni 0)
                     (and (fx= ni 1)
                          (let ((o0 (vec-ref (vec-ref is 0) 2))) (equal (if (stringp o0) o0 (str o0)) "h.const"))))
@@ -2926,8 +2802,7 @@
 ;; Accepts both local 0-arg trap blocks and Wave S5b shared 1-arg parameterized `i64` trap blocks passing `p`.
 ;; Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
 (def xa-air-opt-l-sl-fix-guard (blk blks blkidx)
-  (let* ((insts (xa-air-blk-insts blk))
-         (tm (xa-air-blk-term blk)))
+  (let* ((insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
     (if (or (not (fx= (vec-len insts) 3)) (null tm)
             (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler")
             (not (equal (str (xa-air-term-op tm)) "br")))

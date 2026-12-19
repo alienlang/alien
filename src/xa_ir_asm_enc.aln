@@ -7,23 +7,17 @@
     (error (cat "32-bit immediate/disp/rel out of range: " (xa-gas-lbl lbl)))))
 ;; Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
 (def xa-mem-tail-len ((base i64) (disp i64)) -> i64
-  (let* ((bl (fxand base 7))
-         (sib (if (fx= bl 4) 1 0)))
+  (let* ((bl (fxand base 7)) (sib (if (fx= bl 4) 1 0)))
     (cond
       ((and (fx= disp 0) (not (fx= bl 5))) (fx+ 1 sib))
       ((and (fx>= disp -128) (fx<= disp 127)) (fx+ 2 sib))
       (t (fx+ 5 sib)))))
 ;; Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
-(def xa-idx-disp ((ins list)) -> i64
-  (let ((t4 (cdr (cdr (cdr (cdr ins))))))
-    (if (pairp t4) (car t4) 0)))
+(def xa-idx-disp ((ins list)) -> i64 (let ((t4 (cdr (cdr (cdr (cdr ins)))))) (if (pairp t4) (car t4) 0)))
 ;; Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
 (def xa-idx-disp-tail-len ((base i64) (disp i64)) -> i64
   (let ((bl (fxand base 7)))
-    (cond
-      ((and (fx= disp 0) (not (fx= bl 5))) 2)
-      ((and (fx>= disp -128) (fx<= disp 127)) 3)
-      (t 6))))
+    (cond ((and (fx= disp 0) (not (fx= bl 5))) 2) ((and (fx>= disp -128) (fx<= disp 127)) 3) (t 6))))
 ;; Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
 (def xa-align8-pad ((n i64)) -> i64 (fxand (fx- 0 n) 7))
 ;; Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
@@ -119,10 +113,8 @@
               (xa-idx-disp-tail-len (nth 1 ins) (xa-idx-disp ins))))
     ((169 170 198 200 202 319 320) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
     (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
-    ((155 156 239)
-      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
-    ((157 262)
-      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
+    ((155 156 239) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
+    ((157 262) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     ((56 163) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 3 2))
     (238 (if (fx>= (nth 1 ins) 8) 3 2))
     ((1 22 23 24 25 26 27 28 29 30 55 57 58 61 62 63 64 65 66 67 182 244) 3)
@@ -131,77 +123,36 @@
 (def- xa-pushi-size (imm) (if (xa-i8-fits imm) 2 5))
 ;; Return exact byte size of mov-ri: 5/6 (u32 zero-ext), 7 (sign-ext i32), or 10 (full movabs i64).
 (def- xa-movri-size (dst imm)
-  (cond
-    ((xa-u32-fits imm) (fx+ 5 (xa-reg-hi dst)))
-    ((xa-i32-fits imm) 7)
-    (t 10)))
+  (cond ((xa-u32-fits imm) (fx+ 5 (xa-reg-hi dst))) ((xa-i32-fits imm) 7) (t 10)))
 ;; Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
-(def- xa-testri-size (dst imm)
-  (if (and (>= imm 0) (<= imm 127)) (xa-testri8-size dst) 7))
+(def- xa-testri-size (dst imm) (if (and (>= imm 0) (<= imm 127)) (xa-testri8-size dst) 7))
 ;; Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
-(def- xa-testri8-size (dst)
-  (cond
-    ((fx= dst 0) 2)
-    ((fx<= dst 3) 3)
-    (t 4)))
+(def- xa-testri8-size (dst) (cond ((fx= dst 0) 2) ((fx<= dst 3) 3) (t 4)))
 ;; Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
 (def- xa-imm8-or32-size (imm) (if (xa-i8-fits imm) 4 7))
 ;; Wide immediates targeting RAX can use the accumulator opcode without a ModR/M byte.
-(def- xa-aluri-size (dst imm)
-  (cond ((xa-i8-fits imm) 4) ((fx= dst 0) 6) (t 7)))
+(def- xa-aluri-size (dst imm) (cond ((xa-i8-fits imm) 4) ((fx= dst 0) 6) (t 7)))
 ;; x86 has an implicit-one immediate shift encoding that omits the count byte.
 (def- xa-shiftri-size (cnt) (if (fx= cnt 1) 3 4))
 ;; Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
 (def- xa-alu-rr-opcode (op)
-  (case op
-    (23 1)
-    (25 9)
-    (29 17)
-    (30 25)
-    (26 33)
-    (24 41)
-    (27 49)
-    (22 57)
-    (28 133)
-    (else 137)))
+  (case op (23 1) (25 9) (29 17) (30 25) (26 33) (24 41) (27 49) (22 57) (28 133) (else 137)))
 ;; Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
-(def- xa-alu-ri-ext (op)
-  (case op
-    (11 0)
-    (32 1)
-    (31 4)
-    (12 5)
-    (33 6)
-    (else 7)))
+(def- xa-alu-ri-ext (op) (case op (11 0) (32 1) (31 4) (12 5) (33 6) (else 7)))
 ;; Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
-(def- xa-unary-ext (op)
-  (case op
-    (62 2)
-    (61 3)
-    (63 4)
-    (64 5)
-    (65 6)
-    (else 7)))
+(def- xa-unary-ext (op) (case op (62 2) (61 3) (63 4) (64 5) (65 6) (else 7)))
 ;; Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
 (def- xa-shift-ext (op) (case op (34 4) (35 5) (else 7)))
 ;; Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
 (def- xa-alist-get-val (k xs)
-  (if (null xs)
-    nil
-    (let ((e (car xs)))
-      (if (equal (car e) k) (cdr e) (xa-alist-get-val k (cdr xs))))))
+  (if (null xs) nil (let ((e (car xs))) (if (equal (car e) k) (cdr e) (xa-alist-get-val k (cdr xs))))))
 ;; Looks up a label in a polymorphic table (`nil`, small alist, or hash map), returning its bound value or `nil`.
 (def xa-lbl-get-val (lbl tbl)
-  (cond
-    ((null tbl) nil)
-    ((pairp tbl) (xa-alist-get-val lbl tbl))
-    (t (get tbl lbl))))
+  (cond ((null tbl) nil) ((pairp tbl) (xa-alist-get-val lbl tbl)) (t (get tbl lbl))))
 ;; Resolve a label's virtual address from the symbol table or abort on an undefined label.
 (def xa-lookup-label (lbl tbl)
   (let ((dst (xa-lbl-get-val lbl tbl)))
-    (if (null dst)
-      (error (cat "Unknown x86 label: " (xa-gas-lbl lbl)))
-      dst)))
+    (if (null dst) (error (cat "Unknown x86 label: " (xa-gas-lbl lbl))) dst)))
 ;; Represent cnt zero-padding bytes compactly as a negative integer run-length chunk.
 (def xa-push-zeros-raw (cnt acc) (if (fx<= cnt 0) acc (cons (fx- 0 cnt) acc)))
 ;; Push a non-empty raw byte string directly onto the packed machine-code chunk list.
@@ -213,8 +164,7 @@
       (fxor (if (fx>= dst 8) 1 0)
         (fxor (fxshl opc 8) (fxor (fxshl (fxand src 7) 19) (fxshl (fxand dst 7) 16)))))))
 ;; Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-(def- xa-enc-movrr-raw (dst src acc)
-  (cons (xa-enc-rr-word 137 dst src) acc))
+(def- xa-enc-movrr-raw (dst src acc) (cons (xa-enc-rr-word 137 dst src) acc))
 ;; Encodes low opcodes (moves, branches, ALU and indexed memory ops) into packed byte chunks.
 (def- xa-enc-inst-raw-low (ins vaddr lbls acc)
   (let ((op (car ins)))
@@ -519,70 +469,48 @@
   (cons (xa-pk5 243 (xa-rex-b (xa-reg-hi r)) 15 174 (xa-modrm 3 ext (xa-reg-lo r))) acc))
 ;; Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
 (def- xa-enc-jmps-raw-to (lbl vaddr lbls acc)
-  (let* ((dst (xa-lookup-label lbl lbls))
-         (nxt (fx+ vaddr 2))
-         (rel (fx- dst nxt)))
+  (let* ((dst (xa-lookup-label lbl lbls)) (nxt (fx+ vaddr 2)) (rel (fx- dst nxt)))
     (if (null (xa-i8-fits rel))
       (error (cat "Short jmp out of range: " (xa-gas-lbl lbl)))
       (cons (xa-pk2 235 rel) acc))))
 ;; Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
 (def- xa-enc-jccs-raw (cc lbl vaddr lbls acc)
-  (let* ((ccnum (xa-cc-code cc))
-         (dst (xa-lookup-label lbl lbls))
-         (nxt (fx+ vaddr 2))
-         (rel (fx- dst nxt)))
+  (let* ((ccnum (xa-cc-code cc)) (dst (xa-lookup-label lbl lbls)) (nxt (fx+ vaddr 2)) (rel (fx- dst nxt)))
     (if (null (xa-i8-fits rel))
       (error (cat "Short jcc out of range: " (xa-gas-lbl lbl)))
       (let ((opc (fx+ 112 ccnum))) (cons (xa-pk2 opc rel) acc)))))
 ;; Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
 (def- xa-enc-rel5-dst (opc lbl dst vaddr acc)
-  (let* ((nxt (fx+ vaddr 5))
-         (rel (xa-chk-i32-lbl (fx- dst nxt) lbl)))
+  (let* ((nxt (fx+ vaddr 5)) (rel (xa-chk-i32-lbl (fx- dst nxt) lbl)))
     (cons (fxor 360287970189639680 (fxor opc (fxshl (fxand rel 4294967295) 8))) acc)))
 ;; Encode a 5-byte rel32 direct jmp (0xE9) or call (0xE8) relative to the next instruction vaddr.
 (def xa-enc-rel5-raw (opc lbl vaddr lbls acc)
   (xa-enc-rel5-dst opc lbl (xa-lookup-label lbl lbls) vaddr acc))
 ;; Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
 (def- xa-enc-jcc-dst (cc lbl dst vaddr acc)
-  (let* ((ccnum (xa-cc-code cc))
-         (nxt (fx+ vaddr 6))
-         (rel (xa-chk-i32-lbl (fx- dst nxt) lbl)))
+  (let* ((ccnum (xa-cc-code cc)) (nxt (fx+ vaddr 6)) (rel (xa-chk-i32-lbl (fx- dst nxt) lbl)))
     (cons (fxor 432345564227567631 (fxor (fxshl (fx+ 128 ccnum) 8) (fxshl (fxand rel 4294967295) 16))) acc)))
 ;; Encode a 6-byte near conditional jump (0x0F 0x80+cc rel32) relative to the next instruction vaddr.
-(def xa-enc-jcc-raw (cc lbl vaddr lbls acc)
-  (xa-enc-jcc-dst cc lbl (xa-lookup-label lbl lbls) vaddr acc))
+(def xa-enc-jcc-raw (cc lbl vaddr lbls acc) (xa-enc-jcc-dst cc lbl (xa-lookup-label lbl lbls) vaddr acc))
 ;; Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
 (def- xa-enc-movrr32-raw (dst src acc)
-  (let* ((r (xa-reg-hi src))
-         (b (xa-reg-hi dst))
-         (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-    (if (fx= (fxor r b) 0)
-      (cons (xa-pk2 137 mrm) acc)
-      (cons (xa-pk3 (xa-rex 0 r 0 b) 137 mrm) acc))))
+  (let* ((r (xa-reg-hi src)) (b (xa-reg-hi dst)) (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
+    (if (fx= (fxor r b) 0) (cons (xa-pk2 137 mrm) acc) (cons (xa-pk3 (xa-rex 0 r 0 b) 137 mrm) acc))))
 ;; Emit a 32-bit XOR with only the REX bits needed to address extended registers.
 (def- xa-enc-xorrr32-raw (dst src acc)
-  (let* ((r (xa-reg-hi src))
-         (b (xa-reg-hi dst))
-         (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
-    (if (fx= (fxor r b) 0)
-      (cons (xa-pk2 49 mrm) acc)
-      (cons (xa-pk3 (xa-rex 0 r 0 b) 49 mrm) acc))))
+  (let* ((r (xa-reg-hi src)) (b (xa-reg-hi dst)) (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
+    (if (fx= (fxor r b) 0) (cons (xa-pk2 49 mrm) acc) (cons (xa-pk3 (xa-rex 0 r 0 b) 49 mrm) acc))))
 ;; Assert that a register number lies in 0..15 (exact integer, never f64) before emitting REX/ModRM bits.
 (def xa-chk-reg16 (r what)
   (if (and (numberp r) (not (f64p r)) (>= r 0) (<= r 15)) r (error (cat what ": register out of range 0..15: " (str r)))))
 ;; 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
 ;; Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
 (def- xa-enc-ror32-raw (dst cnt acc)
-  (let* ((d (xa-chk-reg16 dst "ror-ri32"))
-         (mrm (xa-modrm 3 1 (xa-reg-lo d)))
-         (c (xa-chk-shift cnt)))
-    (if (fx= (xa-reg-hi d) 1)
-      (cons (xa-pk4 65 193 mrm c) acc)
-      (cons (xa-pk3 193 mrm c) acc))))
+  (let* ((d (xa-chk-reg16 dst "ror-ri32")) (mrm (xa-modrm 3 1 (xa-reg-lo d))) (c (xa-chk-shift cnt)))
+    (if (fx= (xa-reg-hi d) 1) (cons (xa-pk4 65 193 mrm c) acc) (cons (xa-pk3 193 mrm c) acc))))
 ;; Encode the 64-bit rotate `ror r64, imm8` (REX.W 0xC1 /1 ib, always 4 bytes) emitted for the AIR-L rotate idiom.
 (def xa-enc-ror64-raw (dst cnt acc)
-  (let* ((d (xa-chk-reg16 dst "ror-ri64"))
-         (mrm (xa-modrm 3 1 (xa-reg-lo d))))
+  (let* ((d (xa-chk-reg16 dst "ror-ri64")) (mrm (xa-modrm 3 1 (xa-reg-lo d))))
     (if (and (>= cnt 0) (<= cnt 63))
       (cons (xa-pk4 (xa-rex 1 0 0 (xa-reg-hi d)) 193 mrm cnt) acc)
       (error (cat "ror-ri64: rotate count out of range 0..63: " (str cnt))))))
@@ -604,9 +532,7 @@
       (xa-enc-memop-raw 0 opc rr bb disp acc))))
 ;; Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
 (def- xa-enc-memop32-nr (opc r base disp acc)
-  (let* ((rl (xa-reg-lo r))
-         (bl (xa-reg-lo base))
-         (hassib (equal bl 4)))
+  (let* ((rl (xa-reg-lo r)) (bl (xa-reg-lo base)) (hassib (equal bl 4)))
     (cond
       ((and (equal disp 0) (not (equal bl 5)))
        (if hassib (cons (xa-pk3 opc (xa-modrm 0 rl bl) 36) acc) (cons (xa-pk2 opc (xa-modrm 0 rl bl)) acc)))
@@ -623,8 +549,7 @@
   (if (and (>= n 0) (<= n 31)) n (error (cat "ror-ri32: rotate count out of range 0..31: " (str n)))))
 ;; Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
 (def- xa-enc-shiftcl-raw (ext dst acc)
-  (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst)))
-         (mrm (xa-modrm 3 ext (xa-reg-lo dst))))
+  (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst))) (mrm (xa-modrm 3 ext (xa-reg-lo dst))))
     (cons (xa-pk3 rex 211 mrm) acc)))
 ;; Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
 (def- xa-enc-pushpop-raw (baseop r acc)
@@ -632,15 +557,11 @@
     (if (fx= (xa-reg-hi r) 1) (cons (xa-pk2 65 opb) acc) (cons (xa-pk1 opb) acc))))
 ;; Encode push immediate using 2-byte sign-extended 0x6A for i8 or 5-byte 0x68 for i32.
 (def- xa-enc-pushi-raw (imm acc)
-  (if (xa-i8-fits imm)
-    (cons (xa-pk2 106 imm) acc)
-    (cons (xa-pk1-u32 104 (xa-chk-i32 imm "push-i")) acc)))
+  (if (xa-i8-fits imm) (cons (xa-pk2 106 imm) acc) (cons (xa-pk1-u32 104 (xa-chk-i32 imm "push-i")) acc)))
 ;; Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
 (def- xa-enc-regff-raw (ext r acc)
   (let ((mrm (xa-modrm 3 ext (xa-reg-lo r))))
-    (if (fx= (xa-reg-hi r) 1)
-      (cons (xa-pk3 65 255 mrm) acc)
-      (cons (xa-pk2 255 mrm) acc))))
+    (if (fx= (xa-reg-hi r) 1) (cons (xa-pk3 65 255 mrm) acc) (cons (xa-pk2 255 mrm) acc))))
 ;; Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
 (def- xa-enc-cmovcc-raw (cc dst src acc)
   (let* ((rex (xa-rex 1 (xa-reg-hi dst) 0 (xa-reg-hi src)))
@@ -688,8 +609,7 @@
                (cons (xa-pk3 pfx 15 opc2) acc))))
     (xa-enc-mem-tail-raw xlo blo disp a1)))
 ;; Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
-(def- xa-enc-movdquxm-raw (xmm base disp acc)
-  (xa-enc-pfx-xmem-raw 243 111 xmm base disp acc))
+(def- xa-enc-movdquxm-raw (xmm base disp acc) (xa-enc-pfx-xmem-raw 243 111 xmm base disp acc))
 ;; Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
 (def- xa-enc-xx-raw (pfx opc2 xdst xsrc acc)
   (let* ((d (xa-chk-reg16 xdst "xx"))
@@ -770,9 +690,7 @@
       (cons (xa-pk3 15 opc2 mrm) acc))))
 ;; Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
 (def- xa-enc-pmovmskb-raw (gpr xsrc acc)
-  (let* ((ghi (xa-reg-hi gpr))
-         (xhi (xa-reg-hi xsrc))
-         (mrm (xa-modrm 3 (xa-reg-lo gpr) (xa-reg-lo xsrc))))
+  (let* ((ghi (xa-reg-hi gpr)) (xhi (xa-reg-hi xsrc)) (mrm (xa-modrm 3 (xa-reg-lo gpr) (xa-reg-lo xsrc))))
     (if (or (= ghi 1) (= xhi 1))
       (cons (xa-pk5 102 (xa-rex 0 ghi 0 xhi) 15 215 mrm) acc)
       (cons (xa-pk4 102 15 215 mrm) acc))))
@@ -782,8 +700,7 @@
          (mrm (xa-modrm 3 (xa-reg-lo gpr) (xa-reg-lo xmm))))
     (cons (xa-pk5 242 rex 15 44 mrm) acc)))
 ;; Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
-(def xa-vex-b1 (r b m5)
-  (fxor (fxor (fxshl (fx- 1 r) 7) 64) (fxor (fxshl (fx- 1 b) 5) m5)))
+(def xa-vex-b1 (r b m5) (fxor (fxor (fxshl (fx- 1 r) 7) 64) (fxor (fxshl (fx- 1 b) 5) m5)))
 ;; Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
 (def xa-vex-b2-pp (w vreg l pp)
   (fxor (fxshl w 7) (fxor (fxshl (fx- 15 (fxand vreg 15)) 3) (fxor (fxshl l 2) pp))))
@@ -818,9 +735,7 @@
     (cons (xa-pk5 196 b1 b2 opc mrm) acc)))
 ;; Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
 (def- xa-enc-fpx-raw (op ins acc)
-  (let* ((d (xa-chk-reg16 (nth 1 ins) "fpx"))
-         (s (nth 2 ins))
-         (u (nth 3 ins)))
+  (let* ((d (xa-chk-reg16 (nth 1 ins) "fpx")) (s (nth 2 ins)) (u (nth 3 ins)))
     (case op
       ((215 216)
        (xa-enc-vex-rrr-pp-raw 2 1 (if (fx= op 215) 1 0) 0 189 d
@@ -885,16 +800,13 @@
     (cons (xa-pk-u32 0) (cons pfx acc))))
 ;; Encode 64-bit immediate load using shortest form: 32-bit zero-ext, sign-ext i32, or 10-byte movabs.
 (def- xa-enc-movri-raw (dst imm acc)
-  (let* ((hi (xa-reg-hi dst))
-         (dlo (xa-reg-lo dst)))
+  (let* ((hi (xa-reg-hi dst)) (dlo (xa-reg-lo dst)))
     (if (xa-u32-fits imm)
       (xa-enc-movri-u32 hi dlo imm acc)
       (let ((rex (xa-rex 1 0 0 hi)))
         (if (xa-i32-fits imm)
           (cons (xa-pk3-u32 rex 199 (xa-modrm 3 0 dlo) imm) acc)
-          (let* ((opb (+ 184 dlo))
-                 (a1 (cons (xa-pk2 rex opb) acc)))
-            (xa-push-u64-raw imm a1)))))))
+          (let* ((opb (+ 184 dlo)) (a1 (cons (xa-pk2 rex opb) acc))) (xa-push-u64-raw imm a1)))))))
 ;; Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
 (def- xa-enc-movri-u32 (hi dlo imm acc)
   (let ((opb (+ 184 dlo)))
@@ -906,19 +818,15 @@
          (bl (xa-reg-lo base))
          (hassib (equal bl 4)))
     (cond
-      ((and (equal disp 0) (not (equal bl 5)))
-       (xa-enc-mem0-raw rex opc (xa-modrm 0 rl bl) hassib acc))
-      ((xa-i8-fits disp)
-       (xa-enc-mem8-raw rex opc (xa-modrm 1 rl bl) hassib disp acc))
+      ((and (equal disp 0) (not (equal bl 5))) (xa-enc-mem0-raw rex opc (xa-modrm 0 rl bl) hassib acc))
+      ((xa-i8-fits disp) (xa-enc-mem8-raw rex opc (xa-modrm 1 rl bl) hassib disp acc))
       (t (xa-enc-mem32-raw rex opc (xa-modrm 2 rl bl) hassib disp acc)))))
 ;; Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
 (def- xa-enc-mem0-raw (rex opc mrm hassib acc)
   (if hassib (cons (xa-pk4 rex opc mrm 36) acc) (cons (xa-pk3 rex opc mrm) acc)))
 ;; Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
 (def- xa-enc-mem8-raw (rex opc mrm hassib disp acc)
-  (if hassib
-    (cons (xa-pk5 rex opc mrm 36 disp) acc)
-    (cons (xa-pk4 rex opc mrm disp) acc)))
+  (if hassib (cons (xa-pk5 rex opc mrm 36 disp) acc) (cons (xa-pk4 rex opc mrm disp) acc)))
 ;; Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
 (def- xa-enc-mem32-raw (rex opc mrm hassib disp acc)
   (let ((d32 (xa-chk-i32 disp "mem32")))
@@ -938,23 +846,20 @@
     (cons (xa-pk-u32 (xa-chk-i32 off "gs-offset")) a1)))
 ;; Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
 (def- xa-enc-mem-tail0-raw (rl bl hassib acc)
-  (let ((mrm (xa-modrm 0 rl bl)))
-    (if hassib (cons (xa-pk2 mrm 36) acc) (cons (xa-pk1 mrm) acc))))
+  (let ((mrm (xa-modrm 0 rl bl))) (if hassib (cons (xa-pk2 mrm 36) acc) (cons (xa-pk1 mrm) acc))))
 ;; Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
 (def- xa-enc-mem-tail8-raw (rl bl hassib disp acc)
   (let ((mrm (xa-modrm 1 rl bl)))
     (if hassib (cons (xa-pk3 mrm 36 disp) acc) (cons (xa-pk2 mrm disp) acc))))
 ;; Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
 (def- xa-enc-mem-tail32-raw (rl bl hassib disp acc)
-  (let* ((d32 (xa-chk-i32 disp "mem-tail32"))
-         (mrm (xa-modrm 2 rl bl)))
+  (let* ((d32 (xa-chk-i32 disp "mem-tail32")) (mrm (xa-modrm 2 rl bl)))
     (if hassib (cons (xa-pk2-u32 mrm 36 d32) acc) (cons (xa-pk1-u32 mrm d32) acc))))
 ;; Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
 (def xa-enc-mem-tail-raw (rl bl disp acc)
   (let ((hassib (equal bl 4)))
     (cond
-      ((and (equal disp 0) (not (equal bl 5)))
-       (xa-enc-mem-tail0-raw rl bl hassib acc))
+      ((and (equal disp 0) (not (equal bl 5))) (xa-enc-mem-tail0-raw rl bl hassib acc))
       ((xa-i8-fits disp) (xa-enc-mem-tail8-raw rl bl hassib disp acc))
       (t (xa-enc-mem-tail32-raw rl bl hassib disp acc)))))
 ;; Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
@@ -988,10 +893,8 @@
            (il (xa-reg-lo idx))
            (sib (+ (* il 8) bl)))
       (cond
-        ((and (equal disp 0) (not (equal bl 5)))
-         (cons (xa-pk5 rex 15 opc2 (xa-modrm 0 rl 4) sib) acc))
-        ((xa-i8-fits disp)
-         (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) (cons (xa-pk3 rex 15 opc2) acc)))
+        ((and (equal disp 0) (not (equal bl 5))) (cons (xa-pk5 rex 15 opc2 (xa-modrm 0 rl 4) sib) acc))
+        ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) (cons (xa-pk3 rex 15 opc2) acc)))
         (t
          (let ((d32 (xa-chk-i32 disp "mz-idx32")))
            (cons (xa-pk-u32 d32) (cons (xa-pk5 rex 15 opc2 (xa-modrm 2 rl 4) sib) acc))))))))
@@ -1042,8 +945,7 @@
 ;; Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 ;; rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
 (def xa-enc-sib-tail-raw (rl b i sc disp acc)
-  (let ((bl (xa-reg-lo b))
-        (sib (fx+ (fx+ (fx* sc 64) (fx* (xa-reg-lo i) 8)) (xa-reg-lo b))))
+  (let ((bl (xa-reg-lo b)) (sib (fx+ (fx+ (fx* sc 64) (fx* (xa-reg-lo i) 8)) (xa-reg-lo b))))
     (cond
       ((and (fx= disp 0) (not (fx= bl 5))) (cons (xa-pk2 (xa-modrm 0 rl 4) sib) acc))
       ((xa-i8-fits disp) (cons (xa-pk3 (xa-modrm 1 rl 4) sib disp) acc))
@@ -1076,10 +978,7 @@
                (xa-evex-p0 1 xc ic bc)
                (case k (4 253) (5 124) (6 126) (else 254))
                72
-               (cond
-                 ((fx>= k 6) (if st-p 127 111))
-                 (st-p 17)
-                 (t 16)))
+               (cond ((fx>= k 6) (if st-p 127 111)) (st-p 17) (t 16)))
              acc))))
       (t
        (let ((xc (xa-chk-reg16 x "vsib")) (bc (xa-chk-reg16 b "vsib")) (ic (xa-chk-sib-idx i (nth 5 ins))))
@@ -1098,9 +997,7 @@
       (t (cons (xa-pk4 65 15 opc2 mrm) acc)))))
 ;; Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
 (def- xa-enc-movzx-rb-raw (dst acc)
-  (let* ((d (xa-chk-reg16 dst "movzx-rb"))
-         (dl (xa-reg-lo d))
-         (mrm (xa-modrm 3 dl dl)))
+  (let* ((d (xa-chk-reg16 dst "movzx-rb")) (dl (xa-reg-lo d)) (mrm (xa-modrm 3 dl dl)))
     (cond
       ((fx<= d 3) (cons (xa-pk3 15 182 mrm) acc))
       ((fx<= d 7) (cons (xa-pk4 64 15 182 mrm) acc))
@@ -1110,10 +1007,7 @@
   (let* ((b (xa-chk-reg16 base "mov-mi64"))
          (i32 (xa-chk-i32 imm "mov-mi64"))
          (rex (xa-rex 1 0 0 (xa-reg-hi b))))
-    (->> acc
-      (cons (xa-pk2 rex 199))
-      (xa-enc-mem-tail-raw 0 (xa-reg-lo b) disp)
-      (cons (xa-pk-u32 i32)))))
+    (->> acc (cons (xa-pk2 rex 199)) (xa-enc-mem-tail-raw 0 (xa-reg-lo b) disp) (cons (xa-pk-u32 i32)))))
 ;; Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
 (def- xa-enc-mov-mr16-raw (base disp rs acc)
   (let* ((b (xa-chk-reg16 base "mov-mr16"))
@@ -1154,12 +1048,8 @@
       (else (error (cat "movsx-rr: invalid width: " (str wty)))))))
 ;; Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
 (def- xa-enc-mov-gsi64-raw (off imm acc)
-  (let* ((o32 (xa-chk-i32 off "mov-gsi64-off"))
-         (i32 (xa-chk-i32 imm "mov-gsi64-imm")))
-    (->> acc
-      (cons (xa-pk5 101 72 199 4 37))
-      (cons (xa-pk-u32 o32))
-      (cons (xa-pk-u32 i32)))))
+  (let* ((o32 (xa-chk-i32 off "mov-gsi64-off")) (i32 (xa-chk-i32 imm "mov-gsi64-imm")))
+    (->> acc (cons (xa-pk5 101 72 199 4 37)) (cons (xa-pk-u32 o32)) (cons (xa-pk-u32 i32)))))
 ;; Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
 (def- xa-enc-imulrr-raw (dst src acc)
   (let* ((rex (xa-rex 1 (xa-reg-hi dst) 0 (xa-reg-hi src)))
@@ -1167,14 +1057,11 @@
     (cons (xa-pk4 rex 15 175 mrm) acc)))
 ;; Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
 (def- xa-enc-shiftr-raw (op dst cnt acc)
-  (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst)))
-         (mrm (xa-modrm 3 (xa-shift-ext op) (xa-reg-lo dst))))
-    (if (fx= cnt 1) (cons (xa-pk3 rex 209 mrm) acc)
-      (cons (xa-pk4 rex 193 mrm cnt) acc))))
+  (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst))) (mrm (xa-modrm 3 (xa-shift-ext op) (xa-reg-lo dst))))
+    (if (fx= cnt 1) (cons (xa-pk3 rex 209 mrm) acc) (cons (xa-pk4 rex 193 mrm cnt) acc))))
 ;; Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
 (def- xa-enc-unary-raw (op dst acc)
-  (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst)))
-         (mrm (xa-modrm 3 (xa-unary-ext op) (xa-reg-lo dst))))
+  (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst))) (mrm (xa-modrm 3 (xa-unary-ext op) (xa-reg-lo dst))))
     (cons (xa-pk3 rex 247 mrm) acc)))
 ;; Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
 (def- xa-enc-div32-raw (dst acc)
@@ -1184,8 +1071,7 @@
 (def- xa-enc-testri-raw (dst imm acc)
   (if (and (>= imm 0) (<= imm 127))
     (xa-enc-testri8-raw dst imm acc)
-    (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst)))
-           (mrm (xa-modrm 3 0 (xa-reg-lo dst))))
+    (let* ((rex (xa-rex 1 0 0 (xa-reg-hi dst))) (mrm (xa-modrm 3 0 (xa-reg-lo dst))))
       (cons (xa-pk3-u32 rex 247 mrm (xa-chk-i32 imm "test-ri")) acc))))
 ;; Encode compact 8-bit test r8, imm8 (0xA8 for al, 0xF6 /0 with REX for spl..r15b).
 (def- xa-enc-testri8-raw (dst imm acc)
@@ -1208,9 +1094,7 @@
 (def xa-pass1-loop (insts pos vbase tbl)
   (if (null insts)
     (cons pos tbl)
-    (let* ((ins (car insts))
-           (rest (cdr insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)))
       (case op
         (0 (xa-pass1-loop rest pos vbase (xa-lbl-put-strict (car (cdr ins)) (fx+ vbase pos) tbl)))
         ((46 47) (xa-pass1-loop rest (fx+ pos (if (pairp (cdr (cdr ins))) 4 8)) vbase tbl))
@@ -1224,8 +1108,7 @@
 (def xa-pass1-data (insts pos vbase tbl)
   (let ((p1 (xa-pass1-loop insts pos vbase tbl)))
     (if (null p1)
-      (let ((norm (xa-norm-insts-loop insts nil)))
-        (cons norm (xa-pass1-loop norm pos vbase tbl)))
+      (let ((norm (xa-norm-insts-loop insts nil))) (cons norm (xa-pass1-loop norm pos vbase tbl)))
       (cons insts p1))))
 ;; Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
 (def- xa-push-data-u64-raw (n acc)
@@ -1290,9 +1173,7 @@
          (let ((pad (xa-align8-pad pos)))
            (xa-pass2-raw-loop rest (fx+ pos pad) vbase lbls (xa-push-zeros-raw (xa-align8-pad (fx+ vbase pos)) acc))))
         (else
-         (let* ((sz (xa-inst-size ins pos))
-                (va (fx+ vbase pos))
-                (nacc (xa-enc-inst-raw ins va lbls acc)))
+         (let* ((sz (xa-inst-size ins pos)) (va (fx+ vbase pos)) (nacc (xa-enc-inst-raw ins va lbls acc)))
            (xa-pass2-raw-loop rest (fx+ pos sz) vbase lbls nacc)))))))
 ;; Round a byte offset up to the next 4096-byte Linux ELF page boundary.
 (def- xa-page-align (n)
@@ -1312,8 +1193,7 @@
     (cons (xa-pk-u32 phnum))
     (cons -4)))
 ;; Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-(def- xa-push-elf-ehdr-raw (entry acc)
-  (xa-push-elf-ehdr-phnum-raw entry 2 acc))
+(def- xa-push-elf-ehdr-raw (entry acc) (xa-push-elf-ehdr-phnum-raw entry 2 acc))
 ;; First code byte offset of a standard 2-PHDR ELF64 image: 64B header + 2x56B PHDRs (176B) padded to 32B (192B = 0xc0).
 (def xa-elf-code-off () 192)
 ;; First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + 40-byte JIT note (272B)
@@ -1365,8 +1245,7 @@
 (def- xa-pass1-align-loop (insts pos vbase acnt tbl)
   (if (null insts)
     (cons pos tbl)
-    (let* ((ins (car insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (op (car ins)))
       (if (fx= op 0)
         (xa-pass1-align-loop (cdr insts) pos vbase acnt (xa-lbl-put-strict (nth 1 ins) (cons (fx+ vbase pos) acnt) tbl))
         (let ((sz (xa-inst-size ins pos)))
@@ -1378,27 +1257,21 @@
 ;; Intervening instructions never grow; each alignment directive adds <= 15B (align32 counts as 3, align64 as 5).
 (def- xa-rel8-span-p (dst pos aligns near-size)
   (let* ((gap (fx- dst pos)) (pad (fx* (xa-abs-val aligns) 15)))
-    (if (fx> gap 0)
-      (fx<= (fx+ (fx- gap near-size) pad) 127)
-      (fx<= (fx+ (fx- 2 gap) pad) 128))))
+    (if (fx> gap 0) (fx<= (fx+ (fx- gap near-size) pad) 127) (fx<= (fx+ (fx- 2 gap) pad) 128))))
 ;; Test a branch's short displacement against the pre-relaxation label table.
 (def- xa-can-short-br-p (lbl va acnt tbl near-size)
   (let ((info (xa-sb-get-val lbl tbl)))
-    (and (not (null info))
-         (xa-rel8-span-p (car info) va (fx- (cdr info) acnt) near-size))))
+    (and (not (null info)) (xa-rel8-span-p (car info) va (fx- (cdr info) acnt) near-size))))
 ;; Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
 (def- xa-relax-pass1-loop (insts oldp newp vbase acnt tbla tbl1 acc)
   (if (null insts)
     (list newp tbl1 (reverse acc))
-    (let* ((ins (car insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (op (car ins)))
       (cond
         ((fx= op 0)
          (xa-relax-pass1-loop (cdr insts) oldp newp vbase acnt tbla (xa-lbl-put-strict (nth 1 ins) (fx+ vbase newp) tbl1) (cons ins acc)))
-        ((fx= op 51)
-         (xa-relax-p1-align16 ins (cdr insts) oldp newp vbase acnt tbla tbl1 acc))
-        ((fx= op 50)
-         (xa-relax-p1-align8 ins (cdr insts) oldp newp vbase acnt tbla tbl1 acc))
+        ((fx= op 51) (xa-relax-p1-align16 ins (cdr insts) oldp newp vbase acnt tbla tbl1 acc))
+        ((fx= op 50) (xa-relax-p1-align8 ins (cdr insts) oldp newp vbase acnt tbla tbl1 acc))
         ((and (or (fx= op 191) (fx= op 267)) (null (cdr ins)))
          (let* ((m (if (fx= op 267) 63 31)) (osz (fxand (fx- 0 oldp) m)) (nsz (fxand (fx- 0 newp) m)))
            (xa-relax-pass1-loop (cdr insts) (fx+ oldp osz) (fx+ newp nsz) vbase (fx+ acnt (if (fx= op 267) 5 3)) tbla tbl1
@@ -1415,13 +1288,11 @@
                 (xa-relax-pass1-loop (cdr insts) (fx+ oldp sz) (fx+ newp sz) vbase acnt tbla tbl1 (cons ins acc)))))))))))
 ;; Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
 (def- xa-relax-p1-align16 (ins rem oldp newp vbase acnt tbla tbl1 acc)
-  (let* ((osz (xa-align16-pad oldp))
-         (nsz (xa-align16-pad newp)))
+  (let* ((osz (xa-align16-pad oldp)) (nsz (xa-align16-pad newp)))
     (xa-relax-pass1-loop rem (fx+ oldp osz) (fx+ newp nsz) vbase (fx+ acnt 1) tbla tbl1 (cons ins acc))))
 ;; Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
 (def- xa-relax-p1-align8 (ins rem oldp newp vbase acnt tbla tbl1 acc)
-  (let* ((osz (xa-align8-pad oldp))
-         (nsz (xa-align8-pad newp)))
+  (let* ((osz (xa-align8-pad oldp)) (nsz (xa-align8-pad newp)))
     (xa-relax-pass1-loop rem (fx+ oldp osz) (fx+ newp nsz) vbase (fx+ acnt 1) tbla tbl1 (cons ins acc))))
 ;; A straight-line immediate load or self-XOR already supplies the exact qword for a TC store.
 ;; Never look past a label (alternate entry), nor change an out-of-range immediate diagnostic.
@@ -1482,31 +1353,19 @@
          (chunks (reverse r5))
          (totbytes (+ dataoff datasz))
          (codesz (- codeend codeoff)))
-    (list
-      chunks
-      totbytes
-      codesz
-      datasz
-      tbl3)))
+    (list chunks totbytes codesz datasz tbl3)))
 ;; Assemble code/data/bss into (totbytes . packed-chunks) ready for direct binary ELF output.
 (def xa-emit-elf-packed (codeinsts datainsts bsssize)
-  (let ((core (xa-emit-elf-core codeinsts datainsts bsssize)))
-    (cons (nth 1 core) (car core))))
+  (let ((core (xa-emit-elf-core codeinsts datainsts bsssize))) (cons (nth 1 core) (car core))))
 ;; Initialize a streaming incremental assembler state (current-pos global-label-map reverse-chunk-acc).
 (def xa-stream-new (startpos seedtbl) (list startpos seedtbl nil))
 ;; Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
 (def- xa-stream-push-rel5 (opc lbl vaddr acc)
-  (let* ((pfx (xa-pk1 opc))
-         (a1 (cons pfx acc))
-         (nxt (fx+ vaddr 5))
-         (ref (cons lbl nxt)))
-    (cons ref a1)))
+  (let* ((pfx (xa-pk1 opc)) (a1 (cons pfx acc)) (nxt (fx+ vaddr 5)) (ref (cons lbl nxt))) (cons ref a1)))
 ;; Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
 (def- xa-stream-enc-rel5 (opc lbl vaddr lbls acc)
   (let ((dst (xa-lbl-get-val lbl lbls)))
-    (if (null dst)
-      (xa-stream-push-rel5 opc lbl vaddr acc)
-      (xa-enc-rel5-dst opc lbl dst vaddr acc))))
+    (if (null dst) (xa-stream-push-rel5 opc lbl vaddr acc) (xa-enc-rel5-dst opc lbl dst vaddr acc))))
 ;; Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
 (def- xa-stream-push-jcc (cc lbl vaddr acc)
   (let* ((ccnum (xa-cc-code cc))
@@ -1519,9 +1378,7 @@
 ;; Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
 (def- xa-stream-enc-jcc (cc lbl vaddr lbls acc)
   (let ((dst (xa-lbl-get-val lbl lbls)))
-    (if (null dst)
-      (xa-stream-push-jcc cc lbl vaddr acc)
-      (xa-enc-jcc-dst cc lbl dst vaddr acc))))
+    (if (null dst) (xa-stream-push-jcc cc lbl vaddr acc) (xa-enc-jcc-dst cc lbl dst vaddr acc))))
 ;; Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
 (def- xa-stream-push-ripop (opc r lbl vaddr acc)
   (let* ((rex (xa-rex-w1 (xa-reg-hi r) 0))
@@ -1544,8 +1401,7 @@
         (cons (cons lbl (fx- (fx+ vaddr 7) addend)) (cons pfx acc)))
       (xa-enc-ripop-dst opc r lbl (fx+ dst addend) vaddr acc))))
 ;; Byte size of shorter 32-bit zero-extending `and r32, imm` (`0..127` -> 3 B `83 e? imm8`, else 5/6 B).
-(def- xa-stream-and32-ri-size (dst imm)
-  (cond ((fx<= imm 127) 3) ((fx= dst 0) 5) (t 6)))
+(def- xa-stream-and32-ri-size (dst imm) (cond ((fx<= imm 127) 3) ((fx= dst 0) 5) (t 6)))
 ;; Emit shorter 32-bit zero-extending `and eax/r32, imm` (`83 e? imm8` = 3 B, `25 imm32` = 5 B, `81 e? imm32` = 6 B; `dst < 8`).
 (def- xa-stream-enc-and32-ri (dst imm acc)
   (cond
@@ -1580,10 +1436,7 @@
       (else (fx+ (fx+ (fx+ 1 hi) tail) 1)))))
 ;; Emit fused `cmp [base+disp], imm` (`ld-op` = `2`: 64b, `135`: 32b, `245`: 16b, `38`: 8b) via `xa-enc-mem-tail-raw`.
 (def xa-stream-enc-cmp-mi (ld-op base disp imm acc)
-  (let* ((b (xa-chk-reg16 base "cmp-mi"))
-         (bhi (xa-reg-hi b))
-         (blo (xa-reg-lo b))
-         (s8 (xa-i8-fits imm)))
+  (let* ((b (xa-chk-reg16 base "cmp-mi")) (bhi (xa-reg-hi b)) (blo (xa-reg-lo b)) (s8 (xa-i8-fits imm)))
     (case ld-op
       (2
        (let ((a1 (xa-enc-mem-tail-raw 7 blo disp (cons (xa-pk2 (xa-rex 1 0 0 bhi) (if s8 131 129)) acc))))
@@ -1597,15 +1450,13 @@
         (let ((opc (if s8 131 129)))
           (->> (if (fx= bhi 1) (cons (xa-pk3 102 65 opc) acc) (cons (xa-pk2 102 opc) acc))
             (xa-enc-mem-tail-raw 7 blo disp)
-            (cons
-              (if s8 (xa-pk1 (fxand imm 255)) (xa-pk2 (fxand imm 255) (fxand (fxshr imm 8) 255)))))))
+            (cons (if s8 (xa-pk1 (fxand imm 255)) (xa-pk2 (fxand imm 255) (fxand (fxshr imm 8) 255)))))))
       (else
         (->> (if (fx= bhi 1) (cons (xa-pk2 65 128) acc) (cons (xa-pk1 128) acc))
           (xa-enc-mem-tail-raw 7 blo disp)
           (cons (xa-pk1 (fxand imm 255))))))))
 ;; Build streaming fusion env `#(mode r11-env ret-kills-p cmpmi-env)` for one function's IR (`mode` is `t`, `'user`, or `nil`).
-(def xa-stream-mk-fenv (mode insts)
-  (xa-stream-build-fenv mode insts))
+(def xa-stream-mk-fenv (mode insts) (xa-stream-build-fenv mode insts))
 ;; Extract fusion mode (`nil`, `t`, or `'user`) from `fenv`.
 (def- xa-fenv-mode (fenv) (if (vecp fenv) (at fenv 0) fenv))
 ;; Extract optional `#(lbl-m no-lbl-r11 rk)` deadness env from `fenv`.
@@ -1668,22 +1519,19 @@
 ;; Flush leading zero-size `xdbg_*` DWARF labels at `pos` without advancing past the next real instruction.
 (def xa-stream-p1-xdbg-only (xs pos origin evts meta)
   (if (and (pairp xs) (xa-stream-xdbg-ins-p (car xs)))
-    (let* ((lbl (car (cdr (car xs))))
-           (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
+    (let* ((lbl (car (cdr (car xs)))) (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
       (xa-stream-p1-xdbg-only (cdr xs) pos pos
         (cons (cons (fxshl (fx- pos origin) 6) (cons pa lbl)) evts) (fx+ meta 2097152)))
     (list xs origin evts meta)))
 ;; Record `xdbg_*` labels between `ins`, `i1`, and `i2` at `pos + sz1`, then advance past `i2` at `pos + sz1 + sz2`.
 (def- xa-stream-p1-or32m-step (rest pos sz1 sz2 origin evts meta fuse-p)
-  (let* ((p2 (fx+ pos sz1))
-         (f1 (xa-stream-p1-xdbg-only rest p2 origin evts meta)))
+  (let* ((p2 (fx+ pos sz1)) (f1 (xa-stream-p1-xdbg-only rest p2 origin evts meta)))
     (xa-stream-p1-fuse-step (cdr (nth 0 f1)) p2 sz2 (nth 1 f1) (nth 2 f1) (nth 3 f1) fuse-p)))
 ;; Record any zero-size `(0 "xdbg_*")` DWARF labels sitting between two fused instructions at `pos`,
 ;; then advance past the fused second instruction and continue pass-1 sizing.
 (def- xa-stream-p1-fuse-step (rest pos sz origin evts meta fuse-p)
   (if (and (pairp rest) (xa-stream-xdbg-ins-p (car rest)))
-    (let* ((lbl (car (cdr (car rest))))
-           (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
+    (let* ((lbl (car (cdr (car rest)))) (pa (xa-pack-pos-acnt pos (fxand (fxshr meta 1) 1048575))))
       (xa-stream-p1-fuse-step (cdr rest) pos sz pos
         (cons (cons (fxshl (fx- pos origin) 6) (cons pa lbl)) evts) (fx+ meta 2097152) fuse-p))
     (xa-stream-pass1-align-cursor (cdr rest) (fx+ pos sz) origin evts meta fuse-p)))
@@ -1692,9 +1540,7 @@
 (def- xa-stream-pass1-align-cursor (insts pos origin evts meta fuse-p)
   (if (null insts)
     (list pos (fx- pos origin) evts (fxshr meta 21) (not (fx= (fxand meta 1) 0)))
-    (let* ((ins (car insts))
-           (rest (cdr insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)))
       ;; Keep the hot numeric MIR ops dense enough for one jump table.
       (case op
         (0
@@ -1826,8 +1672,7 @@
     tbl
     (let ((ev (car fevts)))
       (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
-        (let ((pl (cdr ev)))
-          (xa-build-tbla-map (cdr fevts) (put tbl (cdr pl) (car pl))))
+        (let ((pl (cdr ev))) (xa-build-tbla-map (cdr fevts) (put tbl (cdr pl) (car pl))))
         (xa-build-tbla-map (cdr fevts) tbl)))))
 ;; Builds an alist of `(lbl . packed (pos, acnt))` from compact pass-1 events for branch relaxation (<=8 labels).
 (def xa-build-tbla-alist (fevts tbl)
@@ -1835,8 +1680,7 @@
     tbl
     (let ((ev (car fevts)))
       (if (and (pairp ev) (fx= (fxand (car ev) 63) 0))
-        (let ((pl (cdr ev)))
-          (xa-build-tbla-alist (cdr fevts) (cons (cons (cdr pl) (car pl)) tbl)))
+        (let ((pl (cdr ev))) (xa-build-tbla-alist (cdr fevts) (cons (cons (cdr pl) (car pl)) tbl)))
         (xa-build-tbla-alist (cdr fevts) tbl)))))
 ;; Commits final global and local label virtual addresses directly from compact pass-1 events when a function has no relaxable branches.
 (def xa-apply-evts-nobr (fevts vbase usemap gtbl ltbl)
@@ -1854,8 +1698,7 @@
             (xa-apply-evts-nobr (cdr fevts) vbase usemap (xa-lbl-put-strict lbl addr gtbl) ltbl)))
         (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl ltbl)))))
 ;; Relax and stream-encode a top-level IR chunk, updating position, global labels, and chunk accumulator.
-(def xa-stream-add-ir (insts vbase sst)
-  (xa-stream-add-fn-ir insts vbase sst))
+(def xa-stream-add-ir (insts vbase sst) (xa-stream-add-fn-ir insts vbase sst))
 ;; Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
 (def xa-stream-fn-enc-inst (ins vaddr gtbl ltbl acc)
   (let ((op (car ins)))
@@ -2147,8 +1990,7 @@
     (xa-stream-add-fn-ir-norm ninsts (car sst) vbase (nth 1 sst) (nth 2 sst)
       (if (xa-stream-no-short-br-p ninsts) mode nil))))
 ;; Stream-encode user AIR->x64 IR with full user-ELF fusions (including tagged `lea [rip+lbl+tag]`).
-(def xa-stream-add-fn-ir-user (insts vbase sst)
-  (xa-stream-add-fn-ir-user-mode insts vbase sst 'user))
+(def xa-stream-add-fn-ir-user (insts vbase sst) (xa-stream-add-fn-ir-user-mode insts vbase sst 'user))
 ;; Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 ;; `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
 (def- xa-stream-resolve-rels-rev (rrels last cvbase tbl acc)
@@ -2161,8 +2003,7 @@
            (dst (get tbl lbl)))
       (if (null dst)
         (error (cat "Unknown x86 label: " (xa-gas-lbl lbl)))
-        (let* ((nxt (fx+ cvbase (cdr el)))
-               (rel (fx- dst nxt)))
+        (let* ((nxt (fx+ cvbase (cdr el))) (rel (fx- dst nxt)))
           (if (and (fx>= rel -2147483648) (fx<= rel 2147483647))
             (let ((pk (fxor 288230376151711744 (fxand rel 4294967295))))
               (xa-stream-resolve-rels-rev (cdr rrels) last cvbase tbl (cons fwd-idx (cons pk acc))))
@@ -2192,8 +2033,7 @@
 ;; Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 ;; `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
 (def- xa-stream-resolve-chunk-task (task)
-  (let ((el (car task)))
-    (xa-stream-resolve-rels (at el 2) (fx- (at el 1) 1) (at el 3) (cdr task) nil)))
+  (let ((el (car task))) (xa-stream-resolve-rels (at el 2) (fx- (at el 1) 1) (at el 3) (cdr task) nil)))
 ;; Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
 (def- xa-stream-collect-vec-tasks (revacc tbl cnt acc)
   (if (null revacc)
@@ -2203,8 +2043,7 @@
         (xa-stream-collect-vec-tasks (cdr revacc) tbl (fx+ cnt 1) (cons (cons el tbl) acc))
         (xa-stream-collect-vec-tasks (cdr revacc) tbl cnt acc)))))
 ;; Convert a list of tasks into a vector for `pmap-vec`.
-(def- xa-stream-tasks-to-vec (xs)
-  (if (null xs) (vec) (apply vec xs)))
+(def- xa-stream-tasks-to-vec (xs) (if (null xs) (vec) (apply vec xs)))
 ;; Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
 ;; patching scalar rel32 refs.
 (def- xa-stream-resolve-par-loop (revacc tbl res-vec vidx out)
@@ -2224,8 +2063,7 @@
         (t (xa-stream-resolve-par-loop (cdr revacc) tbl res-vec vidx (cons el out)))))))
 ;; Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
 (def- xa-stream-resolve-all (revacc tbl out)
-  (let* ((vc (xa-stream-collect-vec-tasks revacc tbl 0 nil))
-         (cnt (car vc)))
+  (let* ((vc (xa-stream-collect-vec-tasks revacc tbl 0 nil)) (cnt (car vc)))
     (if (fx>= cnt 4)
       (let* ((tasks (xa-stream-tasks-to-vec (reverse (cdr vc))))
              (res-vec (pmap-vec xa-stream-resolve-chunk-task tasks)))
@@ -2266,15 +2104,13 @@
           (cons (cons (nth 1 f) size) labels))
         (xa-rt-bss-split-loop rem label-op zero-op (cons f acc) size labels)))))
 ;; Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets).
-(def xa-rt-bss-split (forms label-op zero-op)
-  (xa-rt-bss-split-loop forms label-op zero-op nil 0 nil))
+(def xa-rt-bss-split (forms label-op zero-op) (xa-rt-bss-split-loop forms label-op zero-op nil 0 nil))
 ;; Bind the relocated zero-buffer labels in a static address table or an object offset map.
 (def xa-rt-bss-bind-labels (labels base tbl)
   (if (null labels)
     tbl
     (let ((lbl-off (car labels)))
-      (xa-rt-bss-bind-labels (cdr labels) base
-        (xa-lbl-put (car lbl-off) (fx+ base (cdr lbl-off)) tbl)))))
+      (xa-rt-bss-bind-labels (cdr labels) base (xa-lbl-put (car lbl-off) (fx+ base (cdr lbl-off)) tbl)))))
 ;; Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
 ;; `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
 (def xa-stream-finish-elf-opts (sst rtdata udata bsssize note-desc)
@@ -2349,8 +2185,7 @@
 (def- xa-pk-hex-loop ((val i64) (cnt i64) (acc xa-ir-str-list)) -> str
   (if (fx<= cnt 0)
     (xa-join-rev acc)
-    (let* ((b (fxand val 255))
-           (nxt (fxshr val 8)))
+    (let* ((b (fxand val 255)) (nxt (fxshr val 8)))
       (xa-pk-hex-loop nxt (fx- cnt 1) (cons (xa-hex-byte b) acc)))))
 ;; Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
 (def- xa-pvec-chunk-hex-loop ((pvec i64-vec) (plen i64) (rvec i64-vec) (rlen i64) (pi i64) (ri i64) (acc xa-ir-str-list)) -> str
@@ -2359,25 +2194,20 @@
     (let* ((has-rel (and (fx< ri rlen) (fx= pi (i64-vec-ref rvec ri))))
            (v (if has-rel (i64-vec-ref rvec (fx+ ri 1)) (i64-vec-ref pvec pi)))
            (nri (if has-rel (fx+ ri 2) ri))
-           (h (if (< v 0)
-                (xa-hex-zeros-loop (- 0 v) nil)
-                (xa-pk-hex-loop v (fxshr v 56) nil))))
+           (h (if (< v 0) (xa-hex-zeros-loop (- 0 v) nil) (xa-pk-hex-loop v (fxshr v 56) nil))))
       (xa-pvec-chunk-hex-loop pvec plen rvec rlen (fx+ pi 1) nri (cons h acc)))))
 ;; Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
 (def- xa-chunk-to-hex (ch) -> str
   (cond
     ((stringp ch) (xa-hex-ascii ch))
     ((vecp ch)
-     (let ((pvec (at ch 0))
-           (rvec (at ch 1)))
+     (let ((pvec (at ch 0)) (rvec (at ch 1)))
        (xa-pvec-chunk-hex-loop pvec (i64-vec-len pvec) rvec (i64-vec-len rvec) 0 0 nil)))
     ((< ch 0) (xa-hex-zeros-loop (- 0 ch) nil))
     (t (let ((cnt (fxshr ch 56))) (xa-pk-hex-loop ch cnt nil)))))
 ;; Tail-recursively convert an entire packed ELF chunk list into one hex string.
 (def xa-chunks-to-hex-loop ((xs list) (acc xa-ir-str-list)) -> str
-  (if (null xs)
-    (xa-join-rev acc)
-    (xa-chunks-to-hex-loop (cdr xs) (cons (xa-chunk-to-hex (car xs)) acc))))
+  (if (null xs) (xa-join-rev acc) (xa-chunks-to-hex-loop (cdr xs) (cons (xa-chunk-to-hex (car xs)) acc))))
 ;; Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
 ;; within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
 (def- xa-chunks-to-hex-safe-loop ((xs list) (tot i64) (acc xa-ir-str-list))
@@ -2386,18 +2216,13 @@
     (let ((h (xa-chunk-to-hex (car xs))))
       (xa-chunks-to-hex-safe-loop (cdr xs) (+ tot (len h)) (cons h acc)))))
 ;; Convert packed ELF chunks to one hex string (<= 32 MiB ELF) or a list of hex chunk strings (> 32 MiB ELF).
-(def xa-chunks-to-hex-safe ((xs list))
-  (xa-chunks-to-hex-safe-loop xs 0 nil))
+(def xa-chunks-to-hex-safe ((xs list)) (xa-chunks-to-hex-safe-loop xs 0 nil))
 ;; Unpack cnt little-endian bytes from a packed fixnum chunk onto reversed byte list acc.
 (def xa-obj-unpack-pk (val cnt acc)
-  (if (fx<= cnt 0)
-    acc
-    (xa-obj-unpack-pk (fxshr val 8) (fx- cnt 1) (cons (fxand val 255) acc))))
+  (if (fx<= cnt 0) acc (xa-obj-unpack-pk (fxshr val 8) (fx- cnt 1) (cons (fxand val 255) acc))))
 ;; Push raw bytes of string s[i..lim) onto reversed byte list acc.
 (def xa-obj-unpack-str (s i lim acc)
-  (if (fx>= i lim)
-    acc
-    (xa-obj-unpack-str s (fx+ i 1) lim (cons (char-code-at s i) acc))))
+  (if (fx>= i lim) acc (xa-obj-unpack-str s (fx+ i 1) lim (cons (char-code-at s i) acc))))
 ;; Convert a forward-ordered list of packed IR byte chunks into a forward byte list (0..255).
 (def xa-obj-unpack-chunks-loop (xs acc)
   (if (null xs)
@@ -2410,8 +2235,7 @@
           (t (xa-obj-unpack-pk ch (fxshr ch 56) acc)))))))
 ;; Grow zero padding geometrically so a large .zero form never allocates one cell per byte.
 (def- xa-obj-zero-str-loop (n zeros)
-  (let* ((sz (len zeros))
-         (left (fx- n sz)))
+  (let* ((sz (len zeros)) (left (fx- n sz)))
     (cond
       ((fx= left 0) zeros)
       ((fx< left 0) (sub zeros 0 n))
@@ -2432,20 +2256,16 @@
 (def- xa-obj-chunks-str-loop (xs blk nblk done)
   (cond
     ((null xs) (bytes-concat (if (null blk) done (cons (bytes-concat blk) done))))
-    ((fx>= nblk 1024)
-     (xa-obj-chunks-str-loop xs nil 0 (cons (bytes-concat blk) done)))
+    ((fx>= nblk 1024) (xa-obj-chunks-str-loop xs nil 0 (cons (bytes-concat blk) done)))
     (t (xa-obj-chunks-str-loop (cdr xs) (cons (xa-obj-chunk-str (car xs)) blk) (fx+ nblk 1) done))))
 ;; Make a flat binary section from the encoders' reversed packed chunks using Stage-0 byte primitives.
-(def xa-obj-chunks-str (xs)
-  (xa-obj-chunks-str-loop xs nil 0 nil))
+(def xa-obj-chunks-str (xs) (xa-obj-chunks-str-loop xs nil 0 nil))
 ;; Return true when label string starts with '.' (compiler-internal basic-block label).
 (def xa-obj-dot-lbl-p (s)
   (and (stringp s) (fx> (len s) 0)
-       (or (fx= (char-code-at s 0) 46)
-           (and (fx>= (len s) 5) (string-eq-at s 0 "xdbg_")))))
+       (or (fx= (char-code-at s 0) 46) (and (fx>= (len s) 5) (string-eq-at s 0 "xdbg_")))))
 ;; Pass 1 for relocatable .text/.data (delegates to xa-obj-x64-pass1-opts with tc-r15-p = nil).
-(def xa-obj-x64-pass1 (insts pos lmap rev-ord)
-  (xa-obj-x64-pass1-opts insts pos lmap rev-ord nil))
+(def xa-obj-x64-pass1 (insts pos lmap rev-ord) (xa-obj-x64-pass1-opts insts pos lmap rev-ord nil))
 ;; Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
 (def- xa-obj-x64-next-nondot-off (ord sec-end)
   (cond
@@ -2498,9 +2318,7 @@
 (def xa-obj-x64-pass2-data (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc)
   (if (null insts)
     (cons bytes-acc (reverse rels-acc))
-    (let* ((ins (car insts))
-           (op (car ins))
-           (sz (xa-inst-size ins pos)))
+    (let* ((ins (car insts)) (op (car ins)) (sz (xa-inst-size ins pos)))
       (case op
         (0 (xa-obj-x64-pass2-data (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc))
         (46 (if (pairp (cdr (cdr ins))) (error "xa-emit-x64-obj-bundle: compact 4B data op 46 unsupported in .o")
@@ -2508,8 +2326,7 @@
                 (xa-push-data-u64-raw (nth 1 ins) bytes-acc) rels-acc)))
         (47
          (if (pairp (cdr (cdr ins))) (error "xa-emit-x64-obj-bundle: compact 4B data op 47 unsupported in .o")
-           (let* ((lbl (nth 1 ins))
-                  (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
+           (let* ((lbl (nth 1 ins)) (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
              (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
                (xa-push-zeros-raw 8 bytes-acc)
                (cons (list pos skind lbl 0) rels-acc)))))
@@ -2531,15 +2348,12 @@
              (xa-push-zeros-raw pad bytes-acc) rels-acc)))
         (else (error (cat "xa-emit-x64-obj-bundle: unsupported .data opcode: " (str op))))))))
 ;; Build a lookup map from a list of string keys to t.
-(def xa-obj-x64-str-set (xs m)
-  (if (null xs) m (xa-obj-x64-str-set (cdr xs) (put m (car xs) t))))
+(def xa-obj-x64-str-set (xs m) (if (null xs) m (xa-obj-x64-str-set (cdr xs) (put m (car xs) t))))
 ;; Build a lookup map from an alist of (name . off) pairs and produce corresponding .bss local symbol records.
 (def xa-obj-x64-index-bss (pairs m syms)
   (if (null pairs)
     (cons m (reverse syms))
-    (let* ((p (car pairs))
-           (nm (car p))
-           (off (cdr p)))
+    (let* ((p (car pairs)) (nm (car p)) (off (cdr p)))
       (xa-obj-x64-index-bss (cdr pairs) (put m nm off) (cons (list nm 'bss off 0 'obj) syms)))))
 ;; Build a name -> sym-record lookup map from local symbol definitions.
 (def xa-obj-x64-sym-map (syms m)
@@ -2564,8 +2378,7 @@
 (def- xa-obj-x64-apply-sym-names (syms name-m acc)
   (if (null syms)
     (reverse acc)
-    (let* ((s (car syms))
-           (hit (if (null name-m) nil (get name-m (nth 0 s)))))
+    (let* ((s (car syms)) (hit (if (null name-m) nil (get name-m (nth 0 s)))))
       (xa-obj-x64-apply-sym-names (cdr syms) name-m
         (cons (if (stringp hit) (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) hit) s) acc)))))
 ;; Keep raw list output for direct assembler callers without a target request; the CLI uses flat payloads.
@@ -2640,11 +2453,8 @@
     (cons (xa-pk3-u32 rex opc mrm d32) acc)))
 ;; Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
 (def- xa-enc-mov-r15i64-raw (off imm acc)
-  (let* ((o32 (xa-chk-i32 off "tc-r15-imm-off"))
-         (i32 (xa-chk-i32 imm "tc-r15-imm-val")))
-    (->> acc
-      (cons (xa-pk3-u32 73 199 135 o32))
-      (cons (xa-pk-u32 i32)))))
+  (let* ((o32 (xa-chk-i32 off "tc-r15-imm-off")) (i32 (xa-chk-i32 imm "tc-r15-imm-val")))
+    (->> acc (cons (xa-pk3-u32 73 199 135 o32)) (cons (xa-pk-u32 i32)))))
 ;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150; the Win64 probe
 ;; pseudo-op 182 is always the 8-byte `test [rsp-disp32], rsp`, so pass 1 matches pass 2 whatever the tc-r15 setting.
 (def xa-inst-size-opts (ins pos tc-r15-p)
@@ -2662,12 +2472,9 @@
        (error "xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64"))
       ((and tc-r15-p (or (fx= op 177) (fx= op 178)))
        (error "xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode"))
-      ((and tc-r15-p (fx= op 70))
-       (xa-enc-r15op-raw 139 (nth 1 ins) (nth 2 ins) acc))
-      ((and tc-r15-p (fx= op 71))
-       (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
-      ((and tc-r15-p (fx= op 150))
-       (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
+      ((and tc-r15-p (fx= op 70)) (xa-enc-r15op-raw 139 (nth 1 ins) (nth 2 ins) acc))
+      ((and tc-r15-p (fx= op 71)) (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
+      ((and tc-r15-p (fx= op 150)) (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
       ((and win64-p (fx= op 182))
        (cons (xa-pk-u32 (xa-chk-i32 (nth 1 ins) "win64-probe")) (cons (xa-pk4 72 133 164 36) acc)))
       (t (xa-enc-inst-raw ins vaddr lbls acc)))))
@@ -2675,8 +2482,7 @@
 (def- xa-obj-x64-pass1-opts (insts pos lmap rev-ord tc-r15-p)
   (if (null insts)
     (list pos lmap (reverse rev-ord))
-    (let* ((ins (car insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
           (if (has lmap lbl)
@@ -2688,9 +2494,7 @@
 (def xa-obj-x64-pass2-code-gc (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p roots-v)
   (if (null insts)
     (cons bytes-acc (reverse rels-acc))
-    (let* ((ins (car insts))
-           (op (car ins))
-           (sz (xa-inst-size-opts ins pos tc-r15-p)))
+    (let* ((ins (car insts)) (op (car ins)) (sz (xa-inst-size-opts ins pos tc-r15-p)))
       (case op
         (0 (xa-obj-x64-pass2-code-gc (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p roots-v))
         ((7 9) ;; jmp / call
@@ -2708,11 +2512,9 @@
                (xa-obj-x64-pass2-code-gc (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
                  (cons (xa-pk1-u32 (if (fx= op 9) 232 233) 0) bytes-acc)
                  (cons (list (fx+ pos 1) 'x64-plt32 'ext lbl 0 (fx+ pos 5)) rels-acc) tc-r15-p win64-p roots-v))
-              (t
-               (error (cat "xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " lbl))))))
+              (t (error (cat "xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " lbl))))))
         ((5 6 8) ;; jcc / jcc-s / jmp-s (intra-.text or cross-section rel32)
-         (let* ((lbl (if (fx= op 8) (nth 1 ins) (nth 2 ins)))
-                (dst (get text-m lbl)))
+         (let* ((lbl (if (fx= op 8) (nth 1 ins) (nth 2 ins))) (dst (get text-m lbl)))
            (if (null dst)
              (error (cat "xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " lbl))
              (let ((cross (xa-obj-x64-cross-p roots-v pos dst)))
@@ -2747,8 +2549,7 @@
            (xa-enc-inst-raw-opts ins pos text-m bytes-acc tc-r15-p win64-p) rels-acc tc-r15-p win64-p roots-v))))))
 ;; Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
 (def- xa-obj-x64-win64-nonvol-p (r)
-  (or (fx= r 3) (fx= r 5) (fx= r 6) (fx= r 7)
-      (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
+  (or (fx= r 3) (fx= r 5) (fx= r 6) (fx= r 7) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
 ;; Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
 ;; ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
 (def- xa-obj-x64-unw-pre-ok-p (ins)
@@ -2836,8 +2637,7 @@
 (def- xa-obj-x64-collect-unwind (insts pos tc-r15-p fn start mode pro ops nk acc)
   (if (null insts)
     (reverse (xa-obj-x64-unw-emit fn start pos pro (xa-obj-x64-unw-final fn mode ops pro nk) acc))
-    (let* ((ins (car insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (op (car ins)))
       (if (fx= op 0)
         (let ((lbl (nth 1 ins)))
           (cond
@@ -2857,8 +2657,7 @@
             (t
              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p fn start 'done pro
                (xa-obj-x64-unw-final fn mode ops pro nk) 0 acc))))
-        (let* ((npos (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)))
-               (rel (fx- npos start)))
+        (let* ((npos (fx+ pos (xa-inst-size-opts ins pos tc-r15-p))) (rel (fx- npos start)))
           (cond
             ((or (eq mode 'done) (and (not (eq mode 'pre)) (fx> rel 255)))
              (let ((_cut (xa-obj-x64-unw-chk-cutoff fn mode insts)))

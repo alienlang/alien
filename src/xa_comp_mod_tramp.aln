@@ -13,8 +13,7 @@
   (xa-air-m4b-tramp-start-prefix-ir-opts-bg dd-p sse41-p nil acc))
 
 ;; Set up the native thread/heap and find xa-cli-main in the finished export table.
-(def- xa-air-m4b-tramp-start-prefix-ir (acc)
-  (xa-air-m4b-tramp-start-prefix-ir-opts t t acc))
+(def- xa-air-m4b-tramp-start-prefix-ir (acc) (xa-air-m4b-tramp-start-prefix-ir-opts t t acc))
 
 ;; Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`.
 (def- xa-air-m4b-tramp-start-prefix-ir-a (acc)
@@ -218,9 +217,7 @@
 
 ;; Store immediate `rax=1` into each global option label in `opts`.
 (def- xa-air-m4b-cli-set-opts (opts acc)
-  (if (null opts)
-    acc
-    (xa-air-m4b-cli-set-opts (cdr opts) (xa-asm acc (mov-ripr (car opts) 0)))))
+  (if (null opts) acc (xa-air-m4b-cli-set-opts (cdr opts) (xa-asm acc (mov-ripr (car opts) 0)))))
 
 ;; Table-driven CLI flag matcher loop for `m4b_run_cli_call` (`str`, `cons`, and `bool` flag kinds).
 (def- xa-air-m4b-cli-flags-loop (specs acc)
@@ -432,8 +429,7 @@
     (if cvec-p (xa-air-m4b-tramp-clo-ir-opts-b a2) a2)))
 
 ;; Emit M4b `rt_gc_entry`, `rt_x64_wr_slow`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
-(def xa-air-m4b-tramp-clo-ir-opts (acc tc-r15-p)
-  (xa-air-m4b-tramp-clo-ir-shaken acc tc-r15-p t t t t))
+(def xa-air-m4b-tramp-clo-ir-opts (acc tc-r15-p) (xa-air-m4b-tramp-clo-ir-shaken acc tc-r15-p t t t t))
 
 ;; Segment A core of `rt_call_clo` (without `rt_tail_guard`, emitted conditionally by caller).
 (def- xa-air-m4b-tramp-clo-ir-core-a (acc)
@@ -518,12 +514,10 @@
   (let ((a1 (xa-asm acc
               (label "rt_sb_longjmp")
               (mov-rr 0 7) (mov-rgs 5 344) (mov-rgs 4 352) (mov-rgs 3 376) (mov-rgs 14 384))))
-    (xa-asm (if tc-r15-p a1 (xa-asm a1 (mov-rgs 15 392)))
-      (mov-rgs 11 360) (jmp-r 11))))
+    (xa-asm (if tc-r15-p a1 (xa-asm a1 (mov-rgs 15 392))) (mov-rgs 11 360) (jmp-r 11))))
 
 ;; Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
-(def- xa-air-m4b-tramp-try-unwind-ir (acc)
-  (xa-air-m4b-tramp-try-unwind-ir-opts acc nil))
+(def- xa-air-m4b-tramp-try-unwind-ir (acc) (xa-air-m4b-tramp-try-unwind-ir-opts acc nil))
 
 ;; Optional OTel try-frame save of TC+77352 (otel-depth) and TC+77368 (otel-sync-depth) at [rbp-232..-240].
 (def- xa-air-m4b-tramp-try-otel-save (otel-p acc)
@@ -642,15 +636,13 @@
     (reverse acc)
     (let ((ins (car ir)))
       (cond
-        ((equal ins (list 18 15))
-         (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons (list 20 7) acc)))
+        ((equal ins (list 18 15)) (xa-air-m4b-patch-r15-try-loop (cdr ir) (xa-cl2 20 7 acc)))
         ((and (equal ins (list 18 7)) (pairp (cdr ir)) (equal (car (cdr ir)) (list 18 9))
               (equal (nth 8 ir) (list 9 "rt_arena_unwind_to")) (equal (nth 13 ir) (list 19 7)))
-         (xa-air-m4b-patch-r15-try-loop (xa-gtyp-drop-n 14 ir) (cons (list 9 "rt_m4b_ur_arena_r15") acc)))
+         (xa-air-m4b-patch-r15-try-loop (xa-gtyp-drop-n 14 ir) (xa-cl2 9 "rt_m4b_ur_arena_r15" acc)))
         ((or (equal ins (list 71 392 15)) (equal ins (list 2 15 5 -32)))
          (xa-air-m4b-patch-r15-try-loop (cdr ir) acc))
-        (t
-         (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons ins acc)))))))
+        (t (xa-air-m4b-patch-r15-try-loop (cdr ir) (cons ins acc)))))))
 
 ;; Take instructions from forward IR `ir` up to `(0 stop-lbl)`, returning reversed onto `acc`.
 (def- xa-air-m4b-take-until-lbl (ir stop-lbl acc)
@@ -854,8 +846,7 @@
      (let ((a1
              (cond
                ((not clone-p) acc)
-               (tc-r15-p
-                (xa-asm acc (label "rt_clone_thread") (mov-ri 0 -38) (ret)))
+               (tc-r15-p (xa-asm acc (label "rt_clone_thread") (mov-ri 0 -38) (ret)))
                (t (xa-air-m4b-tramp-clone-only-ir acc)))))
        (if sblj-p (xa-air-m4b-tramp-sblj-raw-ir a1 tc-r15-p) a1)))))
 
@@ -902,8 +893,7 @@
   (xa-air-m4b-trampoline-ir-mask (if cli-main-p 195583 195582)))
 
 ;; General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
-(def xa-air-m4b-trampoline-ir ()
-  (xa-air-m4b-trampoline-ir-opts nil))
+(def xa-air-m4b-trampoline-ir () (xa-air-m4b-trampoline-ir-opts nil))
 
 ;; Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR) for static ELF executables (compact 4B `src` / 8B `roots`).
 ;; `xa_qs_chk` returns immediately when `[xa_qs_state]` is set; otherwise it takes the lock at `[xa_qs_state+8]`
@@ -1229,9 +1219,7 @@
               (and-ri 0 6) (cmp-ri 0 6)
               (jcc "ne" ".Lm4b_cpu_chk_avx2")))
          (b (xa-air-m4b-tramp-fpx-override "m4b_env_force_no_f16c" ".Lm4b_no_f16c" ".Lm4b_cpu_chk_avx2" a)))
-    (xa-asm b
-      (mov-ri 0 1) (mov-ripr "rt_has_f16c" 0)
-      (label ".Lm4b_cpu_chk_avx2"))))
+    (xa-asm b (mov-ri 0 1) (mov-ripr "rt_has_f16c" 0) (label ".Lm4b_cpu_chk_avx2"))))
 
 ;;; ============================================================================
 ;;; Zero-Copy Borrowed c-str Leaf Trampoline Wrapper Emitter (x86-64 Linux --lib)
@@ -1239,16 +1227,14 @@
 
 ;; Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf entry (`gs:` and `--lib-tc=r15`).
 (def- xa-ffi-cstr-leaf-target-p (td)
-  (or (null td)
-      (and (xa-tgt-x64-p td) (not (xa-tgt-win64-abi-p td)) (not (xa-tgt-android-p td)))))
+  (or (null td) (and (xa-tgt-x64-p td) (not (xa-tgt-win64-abi-p td)) (not (xa-tgt-android-p td)))))
 
 ;; Report whether `ret-ty` is a scalar C return type supported by the zero-copy `c-str` leaf wrapper.
 (def- xa-ffi-cstr-ret-ok-p (ret-ty)
   (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32" "bool" "void")))
 
 ;; Report whether `ret-ty` requires the AIR-L closure to prove a tagged fixnum return value.
-(def xa-ffi-cstr-ret-fix-p (ret-ty)
-  (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32")))
+(def xa-ffi-cstr-ret-fix-p (ret-ty) (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32")))
 
 ;; Check `export-c` signature eligibility: 0..6 SysV GPR slots (`c-str`, `c-bytes` [2 GPRs], scalar ints, `bool`) and scalar/void return.
 (def- xa-ffi-cstr-sig-ok-p (params ret-ty n has-cstr)
@@ -1269,9 +1255,7 @@
     acc
     (let ((fty (xa-be-x64-param-fty (car params))))
       (xa-ffi-cstr-cstr-regs (cdr params) (fx+ pi 1)
-        (if (or (equal fty "c-str") (equal fty "c-bytes"))
-          (cons (nth pi '(7 6 2 1 8 9)) acc)
-          acc)))))
+        (if (or (equal fty "c-str") (equal fty "c-bytes")) (cons (nth pi '(7 6 2 1 8 9)) acc) acc)))))
 
 ;; Count `c-str`/`c-bytes` borrowed parameters in `params`.
 (def- xa-ffi-cstr-cnt-cstr (params n)
@@ -1296,72 +1280,68 @@
 (def- xa-ffi-cstr-frame-size (ng nc one-cstr)
   (if one-cstr
     24
-    (let* ((raw (fx+ (fx* ng 8) (fx* nc 24)))
-           (raw1 (if (fx= raw 0) 8 raw))
-           (rem (fxand raw1 15)))
+    (let* ((raw (fx+ (fx* ng 8) (fx* nc 24))) (raw1 (if (fx= raw 0) 8 raw)) (rem (fxand raw1 15)))
       (if (fx<= rem 8) (fx+ (fx- raw1 rem) 8) (fx+ (fx- raw1 rem) 24)))))
 
 ;; Emit NULL checks (`test r, r; je l-slow`) for `c-str` and bounds checks for `c-bytes` / fixnum scalars onto reversed `acc`.
 (def- xa-ffi-cstr-arg-chks (params gi l-slow c-sym acc)
   (if (null params)
     acc
-    (let ((fty (xa-be-x64-param-fty (car params)))
-          (reg (nth gi '(7 6 2 1 8 9))))
+    (let ((fty (xa-be-x64-param-fty (car params))) (reg (nth gi '(7 6 2 1 8 9))))
       (cond
         ((equal fty "c-str")
          (xa-ffi-cstr-arg-chks (cdr params) (fx+ gi 1) l-slow c-sym
-           (cons (list 5 "e" l-slow) (cons (list 28 reg reg) acc))))
+           (xa-cl3 5 "e" l-slow (xa-cl3 28 reg reg acc))))
         ((equal fty "c-bytes")
          (let ((nreg (nth (fx+ gi 1) '(7 6 2 1 8 9)))
                (l-ok (cat ".Lcz_cbok_" (cat c-sym (cat "_" (str gi))))))
            (xa-ffi-cstr-arg-chks (cdr params) (fx+ gi 2) l-slow c-sym
              (->> acc
-               (cons (list 28 nreg nreg)) (cons (list 5 "e" l-ok))
-               (cons (list 28 reg reg)) (cons (list 5 "e" l-slow))
-               (cons (list 14 11 nreg -1)) (cons (list 10 11 67108863)) (cons (list 5 "a" l-slow))
-               (cons (list 1 11 reg)) (cons (list 23 11 nreg)) (cons (list 22 11 reg)) (cons (list 5 "b" l-slow))
-               (cons (list 0 l-ok))))))
+               (xa-cl3 28 nreg nreg) (xa-cl3 5 "e" l-ok)
+               (xa-cl3 28 reg reg) (xa-cl3 5 "e" l-slow)
+               (xa-cl4 14 11 nreg -1) (xa-cl3 10 11 67108863) (xa-cl3 5 "a" l-slow)
+               (xa-cl3 1 11 reg) (xa-cl3 23 11 nreg) (xa-cl3 22 11 reg) (xa-cl3 5 "b" l-slow)
+               (xa-cl2 0 l-ok)))))
         ((or (equal fty "u64") (equal fty "c-ptr"))
          (xa-ffi-cstr-arg-chks (cdr params) (fx+ gi 1) l-slow c-sym
-           (->> acc (cons (list 1 11 reg)) (cons (list 35 11 60)) (cons (list 28 11 11)) (cons (list 5 "ne" l-slow)))))
+           (->> acc (xa-cl3 1 11 reg) (xa-cl3 35 11 60) (xa-cl3 28 11 11) (xa-cl3 5 "ne" l-slow))))
         ((or (equal fty "i64") (equal fty "int"))
          (xa-ffi-cstr-arg-chks (cdr params) (fx+ gi 1) l-slow c-sym
-           (->> acc (cons (list 1 11 reg)) (cons (list 34 11 3)) (cons (list 36 11 3))
-                (cons (list 22 reg 11)) (cons (list 5 "ne" l-slow)))))
+           (->> acc (xa-cl3 1 11 reg) (xa-cl3 34 11 3) (xa-cl3 36 11 3)
+                (xa-cl3 22 reg 11) (xa-cl3 5 "ne" l-slow))))
         (t (xa-ffi-cstr-arg-chks (cdr params) (fx+ gi 1) l-slow c-sym acc))))))
 
 ;; Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
 (def- xa-ffi-cstr-save-args (ng one-cstr i acc)
   (cond
-    (one-cstr (cons (list 3 4 16 7) acc))
+    (one-cstr (xa-cl4 3 4 16 7 acc))
     ((fx>= i ng) acc)
-    (t (xa-ffi-cstr-save-args ng nil (fx+ i 1) (cons (list 3 4 (fx* i 8) (nth i '(7 6 2 1 8 9))) acc)))))
+    (t (xa-ffi-cstr-save-args ng nil (fx+ i 1) (xa-cl4 3 4 (fx* i 8) (nth i '(7 6 2 1 8 9)) acc)))))
 
 ;; Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
 (def- xa-ffi-cstr-restore-args (ng one-cstr i acc)
   (cond
-    (one-cstr (cons (list 2 7 4 16) acc))
+    (one-cstr (xa-cl4 2 7 4 16 acc))
     ((fx>= i ng) acc)
-    (t (xa-ffi-cstr-restore-args ng nil (fx+ i 1) (cons (list 2 (nth i '(7 6 2 1 8 9)) 4 (fx* i 8)) acc)))))
+    (t (xa-ffi-cstr-restore-args ng nil (fx+ i 1) (xa-cl4 2 (nth i '(7 6 2 1 8 9)) 4 (fx* i 8) acc)))))
 
 ;; Emit borrowed 24-byte stack descriptor stores for each `c-str` (via `rt_lib_cstr_len`) and `c-bytes` (direct `(ptr, len)`) onto reversed `acc`.
 (def- xa-ffi-cstr-emit-descs (params gi ng one-cstr doff l-bail first-p acc)
   (cond
     ((null params) acc)
     ((equal (xa-be-x64-param-fty (car params)) "c-str")
-     (let* ((a0 (if (and first-p (fx= gi 0)) acc (cons (list 2 7 4 (fx* gi 8)) acc)))
+     (let* ((a0 (if (and first-p (fx= gi 0)) acc (xa-cl4 2 7 4 (fx* gi 8) acc)))
             (a1 (->> a0
-                  (cons (list 9 "rt_lib_cstr_len")) (cons (list 28 0 0)) (cons (list 5 "s" l-bail))
-                  (cons (list 142 4 doff -1))
-                  (cons (list 3 4 (fx+ doff 8) 0))))
-            (a2 (if one-cstr a1
-                  (cons (list 3 4 (fx+ doff 16) 11) (cons (list 2 11 4 (fx* gi 8)) a1)))))
+                  (xa-cl2 9 "rt_lib_cstr_len") (xa-cl3 28 0 0) (xa-cl3 5 "s" l-bail)
+                  (xa-cl4 142 4 doff -1)
+                  (xa-cl4 3 4 (fx+ doff 8) 0)))
+            (a2 (if one-cstr a1 (xa-cl4 3 4 (fx+ doff 16) 11 (xa-cl4 2 11 4 (fx* gi 8) a1)))))
        (xa-ffi-cstr-emit-descs (cdr params) (fx+ gi 1) ng one-cstr (fx+ doff 24) l-bail nil a2)))
     ((equal (xa-be-x64-param-fty (car params)) "c-bytes")
      (let ((a1 (->> acc
-                 (cons (list 142 4 doff -1)) (cons (list 2 11 4 (fx* (fx+ gi 1) 8))) (cons (list 3 4 (fx+ doff 8) 11))
-                 (cons (list 2 11 4 (fx* gi 8)))
-                 (cons (list 3 4 (fx+ doff 16) 11)))))
+                 (xa-cl4 142 4 doff -1) (xa-cl4 2 11 4 (fx* (fx+ gi 1) 8)) (xa-cl4 3 4 (fx+ doff 8) 11)
+                 (xa-cl4 2 11 4 (fx* gi 8))
+                 (xa-cl4 3 4 (fx+ doff 16) 11))))
        (xa-ffi-cstr-emit-descs (cdr params) (fx+ gi 2) ng one-cstr (fx+ doff 24) l-bail first-p a1)))
     (t (xa-ffi-cstr-emit-descs (cdr params) (fx+ gi 1) ng one-cstr doff l-bail first-p acc))))
 
@@ -1369,49 +1349,46 @@
 (def- xa-ffi-cstr-load-args (params pi gi doff acc)
   (if (null params)
     acc
-    (let* ((fty (xa-be-x64-param-fty (car params)))
-           (reg (nth pi '(7 6 2 1 8 9))))
+    (let* ((fty (xa-be-x64-param-fty (car params))) (reg (nth pi '(7 6 2 1 8 9))))
       (cond
         ((equal fty "c-str")
          (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 1) (fx+ doff 24)
-           (cons (list 14 reg 4 (fx+ doff 2)) acc)))
+           (xa-cl4 14 reg 4 (fx+ doff 2) acc)))
         ((equal fty "c-bytes")
          (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 2) (fx+ doff 24)
-           (cons (list 14 reg 4 (fx+ doff 2)) acc)))
+           (xa-cl4 14 reg 4 (fx+ doff 2) acc)))
         ((or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))
          (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 1) doff
-           (cons (list 34 reg 3) (cons (list 2 reg 4 (fx* gi 8)) acc))))
+           (xa-cl3 34 reg 3 (xa-cl4 2 reg 4 (fx* gi 8) acc))))
         ((equal fty "i32")
          (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 1) doff
-           (cons (list 34 reg 3) (cons (list 145 32 reg reg) (cons (list 2 reg 4 (fx* gi 8)) acc)))))
+           (xa-cl3 34 reg 3 (xa-cl4 145 32 reg reg (xa-cl4 2 reg 4 (fx* gi 8) acc)))))
         ((equal fty "u32")
          (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 1) doff
-           (cons (list 34 reg 3) (cons (list 56 reg reg) (cons (list 2 reg 4 (fx* gi 8)) acc)))))
+           (xa-cl3 34 reg 3 (xa-cl3 56 reg reg (xa-cl4 2 reg 4 (fx* gi 8) acc)))))
         ((equal fty "bool")
          (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 1) doff
            (->> acc
-             (cons (list 38 reg 4 (fx* gi 8))) (cons (list 141 reg)) (cons (list 28 reg reg)) (cons (list 4 11 7))
-             (cons (list 16 10 "rt_val_t")) (cons (list 76 "ne" 11 10))
-             (cons (list 1 reg 11)))))
+             (xa-cl4 38 reg 4 (fx* gi 8)) (xa-cl2 141 reg) (xa-cl3 28 reg reg) (xa-cl3 4 11 7)
+             (xa-cl3 16 10 "rt_val_t") (xa-cl4 76 "ne" 11 10)
+             (xa-cl3 1 reg 11))))
         (t (xa-ffi-cstr-load-args (cdr params) (fx+ pi 1) (fx+ gi 1) doff acc))))))
 
 ;; Emit scalar C return conversion and range-check bailout for `ret-ty` onto reversed `acc`.
 (def- xa-ffi-cstr-ret-conv (ret-ty l-bail acc)
   (cond
-    ((or (equal ret-ty "i64") (equal ret-ty "int"))
-     (cons (list 36 0 3) acc))
+    ((or (equal ret-ty "i64") (equal ret-ty "int")) (xa-cl3 36 0 3 acc))
     ((or (equal ret-ty "u64") (equal ret-ty "c-ptr"))
-     (cons (list 5 "s" l-bail) (cons (list 28 0 0) (cons (list 36 0 3) acc))))
+     (xa-cl3 5 "s" l-bail (xa-cl3 28 0 0 (xa-cl3 36 0 3 acc))))
     ((equal ret-ty "i32")
      (->> acc
-       (cons (list 36 0 3)) (cons (list 145 32 11 0)) (cons (list 22 0 11))
-       (cons (list 5 "ne" l-bail))))
+       (xa-cl3 36 0 3) (xa-cl4 145 32 11 0) (xa-cl3 22 0 11)
+       (xa-cl3 5 "ne" l-bail)))
     ((equal ret-ty "u32")
      (->> acc
-       (cons (list 36 0 3)) (cons (list 1 11 0)) (cons (list 35 11 32)) (cons (list 28 11 11))
-       (cons (list 5 "ne" l-bail))))
-    ((equal ret-ty "bool")
-     (cons (list 141 0) (cons (list 140 "ne" 0) (cons (list 10 0 7) acc))))
+       (xa-cl3 36 0 3) (xa-cl3 1 11 0) (xa-cl3 35 11 32) (xa-cl3 28 11 11)
+       (xa-cl3 5 "ne" l-bail)))
+    ((equal ret-ty "bool") (xa-cl2 141 0 (xa-cl3 140 "ne" 0 (xa-cl3 10 0 7 acc))))
     (t acc)))
 
 ;; Assign unique STB_LOCAL clone symbols `xa_cz_<c-sym>_<k>` so each clone receives its own DWARF FDE.
@@ -1467,28 +1444,26 @@
          (l-len1 (cat ".Lcz_l1_" c-sym))
          (l-lens (cat ".Lcz_ls_" c-sym))
          (l-dn (cat ".Lcz_ld_" c-sym))
-         (g0 (xa-rev-prepend
-               (list (list 0 c-sym) (list 16 11 "rt_lib_leaf_gate") (list 10 11 1))
-               nil))
-         (g1 (xa-ffi-cstr-arg-chks params 0 l-slow c-sym (cons (list 5 "ne" l-slow) g0)))
-         (g1b (xa-ffi-cstr-save-args ng one-cstr 0 (cons (list 12 4 w) g1)))
+         (g0 (xa-rev-prepend (list (list 0 c-sym) (list 16 11 "rt_lib_leaf_gate") (list 10 11 1)) nil))
+         (g1 (xa-ffi-cstr-arg-chks params 0 l-slow c-sym (xa-cl3 5 "ne" l-slow g0)))
+         (g1b (xa-ffi-cstr-save-args ng one-cstr 0 (xa-cl3 12 4 w g1)))
          (g1c (cond
                 (one-cstr (xa-ffi-cstr-emit-len-fast l-len0 l-len1 l-lens l-dn g1b))
                 ((fx> nc 0) (xa-ffi-cstr-emit-descs params 0 ng nil doff0 l-bail t g1b))
                 (t g1b)))
          (g2a (->> g1c
                 (xa-ffi-cstr-load-args params 0 0 doff0)
-                (cons (list 9 l-cl0)) (cons (list 10 0 15)) (cons (list 5 "e" l-bail))
+                (xa-cl2 9 l-cl0) (xa-cl3 10 0 15) (xa-cl3 5 "e" l-bail)
                 (xa-ffi-cstr-ret-conv ret-ty l-bail)
-                (cons (list 11 4 w))
+                (xa-cl3 11 4 w)
                 (cons (list 21))))
          (g2b (if one-cstr (xa-ffi-cstr-emit-len-tails l-len0 l-len1 l-lens l-dn l-bail g2a) g2a))
-         (g2 (->> (cons (list 0 l-bail) g2b)
+         (g2 (->> (xa-cl2 0 l-bail g2b)
                (xa-ffi-cstr-restore-args ng one-cstr 0)
-               (cons (list 11 4 w))
-               (cons (list 7 l-slow)))))
+               (xa-cl3 11 4 w)
+               (xa-cl2 7 l-slow))))
     (if (equal (car slow0) (list 0 c-sym))
-      (xa-rev-prepend g2 (xa-append-fast (cons (list 0 l-slow) (cdr slow0)) clones))
+      (xa-rev-prepend g2 (xa-append-fast (xa-cl2 0 l-slow (cdr slow0)) clones))
       (error (cat "xa-ffi-cstr-emit-tramp: general trampoline must start at its C symbol: " c-sym)))))
 
 ;; Dispatch x86-64 `--lib` leaf trampoline with optional unified-clone representation tags: returns
@@ -1497,13 +1472,11 @@
   (let ((s (xa-be-x64-leaf-tramp-try-tags d flbl idx td)))
     (if (not (null s))
       s
-      (let ((c (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td)))
-        (if (null c) nil (cons c nil))))))
+      (let ((c (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td))) (if (null c) nil (cons c nil))))))
 
 ;; Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
 (def xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
-  (let ((r (xa-ffi-cstr-leaf-or-scalar-tags d flbl fn-lbl-map idx td)))
-    (if (null r) nil (car r))))
+  (let ((r (xa-ffi-cstr-leaf-or-scalar-tags d flbl fn-lbl-map idx td))) (if (null r) nil (car r))))
 
 ;; Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
 (def- xa-ffi-cstr-leaf-tramp-try (d flbl fn-lbl-map idx td)
@@ -1534,26 +1507,19 @@
 
 ;; Prepend the source table entries (labels in index order) onto `acc`.
 (def xa-qs-src-items (lbls acc)
-  (if (null lbls)
-    acc
-    (xa-qs-src-items (cdr lbls) (cons (list 47 (car lbls)) acc))))
+  (if (null lbls) acc (xa-qs-src-items (cdr lbls) (xa-cl2 47 (car lbls) acc))))
 
 ;; Prepend compact 4-byte base-relative `xa_qs_src` entries onto `acc`.
 (def- xa-qs-src-items-rel32 (lbls acc)
-  (if (null lbls)
-    acc
-    (xa-qs-src-items-rel32 (cdr lbls) (cons (list 47 (car lbls) "xa_qs_src") acc))))
+  (if (null lbls) acc (xa-qs-src-items-rel32 (cdr lbls) (xa-cl3 47 (car lbls) "xa_qs_src" acc))))
 
 ;; Prepend compact 8-byte `(u32 cell_off_tag1, rel32 xq_slot)` `xa_qs_roots` entries onto `acc`.
 (def- xa-qs-root-items-rel32 (roots mod acc)
   (if (null roots)
     acc
-    (let* ((ent (car roots))
-           (qid (car ent))
-           (cid (cdr ent))
-           (qlbl (xa-obj-sym "xq_" qid mod)))
+    (let* ((ent (car roots)) (qid (car ent)) (cid (cdr ent)) (qlbl (xa-obj-sym "xq_" qid mod)))
       (xa-qs-root-items-rel32 (cdr roots) mod
-        (cons (list 47 qlbl "xa_qs_roots") (cons (list 46 (fx+ (fx* cid 24) 1) 'u32) acc))))))
+        (xa-cl3 47 qlbl "xa_qs_roots" (xa-cl3 46 (fx+ (fx* cid 24) 1) 'u32 acc))))))
 
 ;; Dispatch `xa_qs_src` emission between 4B base-relative (`compact-p`) and 8B absolute entries.
 (def- xa-qs-src-items-mode (compact-p srcs acc)
@@ -1571,17 +1537,17 @@
       (->> (list (list 46 bss-bytes) (list 46 (xa-list-len roots)) (list 46 ncells)
                  (list 46 0) (list 46 0) (list 46 0) (list 0 "xa_qs_state") (list 50))
         (xa-be-wasm-qs-wide-items (reverse wide-rev))
-        (cons (list 0 "xa_qs_src"))
+        (xa-cl2 0 "xa_qs_src")
         (xa-qs-src-items-mode compact-p srcs)
         (cons (list 50))
-        (cons (list 0 "xa_qs_roots"))
+        (xa-cl2 0 "xa_qs_roots")
         (xa-qs-root-items-mode compact-p roots mod)
-        (cons (list 0 "xqp_all"))
-        (cons (list 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
+        (xa-cl2 0 "xqp_all")
+        (xa-cl2 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
         (cons (list 50))
         (cons (list 51))
-        (cons (list 0 "xa_qs_cells"))
-        (cons (list 49 bss-bytes))))))
+        (xa-cl2 0 "xa_qs_cells")
+        (xa-cl2 49 bss-bytes)))))
 
 ;; Standard relocatable-safe global DAG user-data records (8B `xa_qs_src`, 16B `xa_qs_roots`; used by COFF/AArch64 `.o`).
 (def xa-qs-data (roots wide-rev srcs packed-bytes ncells mod)

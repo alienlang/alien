@@ -10,8 +10,7 @@
 (def- xa-fncap-init-cands (names fncaps funs info globs stypes acc)
   (if (null names)
     acc
-    (let* ((fn (car names))
-           (rec (xa-sb-get-val fn info)))
+    (let* ((fn (car names)) (rec (xa-sb-get-val fn info)))
       (if (or (null rec) (null (nth 1 rec)) (xa-fncap-targs-has-dyn-p (nth 10 rec)))
         (xa-fncap-init-cands (cdr names) fncaps funs info globs stypes acc)
         (let* ((chit (xa-sb-get fn fncaps))
@@ -35,9 +34,7 @@
   (if (null bnds)
     stk
     (let* ((b (car bnds))
-           (s1 (if (and (pairp b) (pairp (cdr b)))
-                 (cons (list (nth 1 b) sh all-lex) stk)
-                 stk)))
+           (s1 (if (and (pairp b) (pairp (cdr b))) (xa-cl3 (nth 1 b) sh all-lex stk) stk)))
       (xa-fncap-s-push-let-rhss (cdr bnds) sh all-lex s1))))
 
 ;; Pushes sequential `let*` RHS expressions onto the call-site verification stack, returning `(final-sh final-lex . stk)`.
@@ -45,9 +42,7 @@
   (if (null bnds)
     (cons (cons sh all-lex) stk)
     (let* ((b (car bnds))
-           (s1 (if (and (pairp b) (pairp (cdr b)))
-                 (cons (list (nth 1 b) sh all-lex) stk)
-                 stk))
+           (s1 (if (and (pairp b) (pairp (cdr b))) (xa-cl3 (nth 1 b) sh all-lex stk) stk))
            (bns (xa-cap-let-names (list b) nil))
            (nsh (xa-sym-set-add-list bns sh))
            (nlex (xa-sym-set-add-list bns all-lex)))
@@ -57,8 +52,7 @@
 (def- xa-fncap-s-push-cond (cls sh all-lex stk)
   (if (null cls)
     stk
-    (let* ((cl (car cls))
-           (s1 (if (pairp cl) (xa-pure-push-items cl sh all-lex stk) stk)))
+    (let* ((cl (car cls)) (s1 (if (pairp cl) (xa-pure-push-items cl sh all-lex stk) stk)))
       (xa-fncap-s-push-cond (cdr cls) sh all-lex s1))))
 
 ;; Tests whether one argument passed to a candidate pure HO function is statically pure and indirection-free (a function
@@ -66,8 +60,7 @@
 (def- xa-fncap-pure-ho-arg-p (arg sh all-lex cur-fn cur-pmap target-fn target-idx funs info globs fncaps stypes)
   (cond
     ((and (not (null cur-fn)) (equal cur-fn target-fn) (symbolp arg) (null (xa-sb-has-p (str arg) sh)))
-     (let ((ph (xa-avl-get (str arg) cur-pmap)))
-       (and (not (null ph)) (equal (cdr ph) target-idx))))
+     (let ((ph (xa-avl-get (str arg) cur-pmap))) (and (not (null ph)) (equal (cdr ph) target-idx))))
     ((xa-fncap-is-inline-lam-p arg)
      (let* ((lh (xa-parse-lambda-hdr (cdr arg)))
             (nbnd (xa-sym-set-add-list (nth 1 lh) all-lex))
@@ -104,11 +97,7 @@
 (def- xa-fncap-verify-sites-loop (stk cur-fn cur-pmap funs info globs fncaps stypes cands)
   (if (or (null stk) (null cands))
     cands
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (expr (nth 0 it))
-           (sh (nth 1 it))
-           (all-lex (nth 2 it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (expr (nth 0 it)) (sh (nth 1 it)) (all-lex (nth 2 it)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -118,8 +107,7 @@
         ((null (pairp expr))
          (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps stypes cands))
         (t
-         (let ((hd (car expr))
-               (args (cdr expr)))
+         (let ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-fncap-verify-sites-loop (xa-pure-push-items expr sh all-lex rem) cur-fn cur-pmap funs info globs fncaps stypes cands)
              (case hd
@@ -146,7 +134,7 @@
                   (let* ((pns (xa-pure-param-names (car args) nil))
                          (nsh (xa-sym-set-add-list pns sh))
                          (nlex (xa-sym-set-add-list pns all-lex))
-                         (s1 (cons (list (nth 1 args) sh all-lex) (xa-pure-push-items (cdr (cdr args)) nsh nlex rem))))
+                         (s1 (xa-cl3 (nth 1 args) sh all-lex (xa-pure-push-items (cdr (cdr args)) nsh nlex rem))))
                     (xa-fncap-verify-sites-loop s1 cur-fn cur-pmap funs info globs fncaps stypes cands))))
                (lambda
                 (if (null (pairp args))
@@ -161,7 +149,7 @@
                (case
                 (if (null (pairp args))
                   (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps stypes cands)
-                  (xa-fncap-verify-sites-loop (cons (list (car args) sh all-lex) (xa-o2-bce-push-case (cdr args) sh all-lex rem)) cur-fn cur-pmap funs info globs fncaps stypes cands)))
+                  (xa-fncap-verify-sites-loop (xa-cl3 (car args) sh all-lex (xa-o2-bce-push-case (cdr args) sh all-lex rem)) cur-fn cur-pmap funs info globs fncaps stypes cands)))
                ((if and or progn catch-return return-val values with-arena)
                 (xa-fncap-verify-sites-loop (xa-pure-push-items args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps stypes cands))
                (else
@@ -170,7 +158,7 @@
                     ((equal hn "__xa_vec_lit")
                      (xa-fncap-verify-sites-loop rem cur-fn cur-pmap funs info globs fncaps stypes cands))
                     ((or (equal hn "__xa_setq") (equal hn "__xa_uniq"))
-                     (let ((s1 (if (pairp (cdr args)) (cons (list (nth 1 args) sh all-lex) rem) rem)))
+                     (let ((s1 (if (pairp (cdr args)) (xa-cl3 (nth 1 args) sh all-lex rem) rem)))
                        (xa-fncap-verify-sites-loop s1 cur-fn cur-pmap funs info globs fncaps stypes cands)))
                     ((equal hn "__xa_while")
                      (xa-fncap-verify-sites-loop (xa-pure-push-items args sh all-lex rem) cur-fn cur-pmap funs info globs fncaps stypes cands))
@@ -189,8 +177,7 @@
 (def- xa-fncap-verify-all-fns (names funs info globs fncaps stypes cands)
   (if (or (null names) (null cands))
     cands
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs)))
+    (let* ((fn (car names)) (frec (xa-sb-get-val fn funs)))
       (if (or (null frec) (null (nth 3 frec)))
         (xa-fncap-verify-all-fns (cdr names) funs info globs fncaps stypes cands)
         (let* ((pnames (xa-pure-param-names (nth 2 frec) nil))
@@ -221,8 +208,7 @@
 (def- xa-fncap-pass2-loop (names fncaps info stypes has-ee has-pi safe-info)
   (if (null names)
     has-pi
-    (let* ((fn (car names))
-           (rec (xa-sb-get-val fn info)))
+    (let* ((fn (car names)) (rec (xa-sb-get-val fn info)))
       (if (null rec)
         (xa-fncap-pass2-loop (cdr names) fncaps info stypes has-ee has-pi safe-info)
         (let ((pi0 (xa-fncap-check-pmap-ind fn (nth 6 rec) (nth 7 rec) info stypes has-ee has-pi)))
@@ -243,17 +229,13 @@
 (def- xa-fncap-mark-targs-clo-ok (stk info globs acc)
   (if (null stk)
     acc
-    (let* ((ta (car stk))
-           (rem (cdr stk))
-           (kind (nth 3 ta))
-           (aval (nth 4 ta)))
+    (let* ((ta (car stk)) (rem (cdr stk)) (kind (nth 3 ta)) (aval (nth 4 ta)))
       (cond
         ((eq kind 'fn)
          (let ((m (xa-fncap-fn-mask aval info globs)))
            (xa-fncap-mark-targs-clo-ok rem info globs
              (if (not (equal m 0)) (xa-sb-put (cat " ?xcok " (string-downcase aval)) m acc) acc))))
-        ((eq kind 'lamrec)
-         (xa-fncap-mark-targs-clo-ok (xa-append-fast (nth 9 aval) rem) info globs acc))
+        ((eq kind 'lamrec) (xa-fncap-mark-targs-clo-ok (xa-append-fast (nth 9 aval) rem) info globs acc))
         (t (xa-fncap-mark-targs-clo-ok rem info globs acc))))))
 
 ;; Records `" ?xcok <name>"` for every verified effect-typed/effect-poly `'fn` argument across all functions in `info`.
@@ -350,12 +332,10 @@
                   (xa-sb-put " ?saw_uq_mentions" t
                     (xa-sb-put " ?uq_hasu_funs" (if (fx= (map-len uqfns) 0) nil uqfns)
                       (xa-sb-put " ?saw_uq_hasu" t
-                        (xa-sb-put " ?setq_fns" sqfns
-                          (xa-sb-put " ?saw_setq_scan" t ut3))))))))
+                        (xa-sb-put " ?setq_fns" sqfns (xa-sb-put " ?saw_setq_scan" t ut3))))))))
          (mod2 (xa-cmod-set-utbl mod1 ut4)))
     (if has-let-ann
-      (let* ((tt (xa-cmod-typtbl mod2))
-             (ft (if (null tt) nil (car tt))))
+      (let* ((tt (xa-cmod-typtbl mod2)) (ft (if (null tt) nil (car tt))))
         (->> (if (null tt) nil (car (cdr tt)))
           (xa-sb-put " ?has_gen" t)
           (xa-sb-put " ?has_let_ann" t)
@@ -369,14 +349,11 @@
 ;;; ============================================================================
 
 ;; Tests whether unique variable id `uid` has already been consumed in the `dead` state `(map . uid-list)`.
-(def xa-uq-dead-has-p (uid dead)
-  (xa-sb-has-p uid (car dead)))
+(def xa-uq-dead-has-p (uid dead) (xa-sb-has-p uid (car dead)))
 
 ;; Marks unique variable id `uid` as consumed in `dead` (idempotently recording it in both map and branch log).
 (def- xa-uq-dead-mark (uid dead)
-  (if (xa-uq-dead-has-p uid dead)
-    dead
-    (cons (xa-sb-put uid t (car dead)) (cons uid (cdr dead)))))
+  (if (xa-uq-dead-has-p uid dead) dead (cons (xa-sb-put uid t (car dead)) (cons uid (cdr dead)))))
 
 ;; Joins consumed uids produced inside a branch (stopping at pre-branch tail) into acc.
 (def- xa-uq-dead-join (br-uids stop-uids acc)
@@ -418,21 +395,17 @@
 ;; Consumes a `'uvar` ownership token into `'ufresh` (rejecting double-use or consuming outer unique vars inside loops).
 (def- xa-uq-consume-any (val env dead fn)
   (if (and (pairp val) (eq (car val) 'uvar))
-    (let* ((ubase (nth 1 val))
-           (vuid (nth 2 val))
-           (vnm (nth 3 val))
-           (vbld (nth 4 val)))
+    (let* ((ubase (nth 1 val)) (vuid (nth 2 val)) (vnm (nth 3 val)) (vbld (nth 4 val)))
       (cond
         ((xa-uq-dead-has-p vuid dead)
          (error (cat "Uniqueness error: aliased/double use of unique variable " vnm)))
         ((< vbld (xa-uq-env-ldepth env))
          (error (cat "Uniqueness error: cannot consume outer unique variable " (cat vnm " inside loop"))))
-        (t (cons (list 'ufresh ubase) (xa-uq-dead-mark vuid dead)))))
+        (t (xa-cl2 'ufresh ubase (xa-uq-dead-mark vuid dead)))))
     (cons val dead)))
 
 ;; True when `base` is one of the six vector container bases produced by the family-polymorphic `vec-*` builtins.
-(def- xa-uq-vecx-base-p (base)
-  (xa-str-in base "vec" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))
+(def- xa-uq-vecx-base-p (base) (xa-str-in base "vec" "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))
 
 ;; Exact vector family base of a polymorphic `vec-*` call's first argument when it is a `!T`/`&T` variable, else `"!vecx"`.
 (def- xa-uq-vecx-res-base (args env)
@@ -449,13 +422,9 @@
 ;; verifying container base type.
 (def- xa-uq-consume-to-uniq (val want msg env dead)
   (cond
-    ((eq val 'err)
-     (cons (if (equal want "!any") 'err (list 'ufresh want)) dead))
+    ((eq val 'err) (cons (if (equal want "!any") 'err (list 'ufresh want)) dead))
     ((and (pairp val) (eq (car val) 'uvar))
-     (let* ((ubase (nth 1 val))
-            (vuid (nth 2 val))
-            (vnm (nth 3 val))
-            (vbld (nth 4 val)))
+     (let* ((ubase (nth 1 val)) (vuid (nth 2 val)) (vnm (nth 3 val)) (vbld (nth 4 val)))
        (cond
          ((not (or (equal want "!any") (equal ubase want)))
           (error (cat msg (cat " (expected !" (cat want (cat ", got !" (cat ubase ")")))))))
@@ -463,12 +432,12 @@
           (error (cat "Uniqueness error: aliased/double use of unique variable " vnm)))
          ((< vbld (xa-uq-env-ldepth env))
           (error (cat "Uniqueness error: cannot consume outer unique variable " (cat vnm " inside loop"))))
-         (t (cons (list 'ufresh ubase) (xa-uq-dead-mark vuid dead))))))
+         (t (xa-cl2 'ufresh ubase (xa-uq-dead-mark vuid dead))))))
     ((and (pairp val) (eq (car val) 'ufresh))
      (let ((ubase (nth 1 val)))
        (cond
          ((or (equal want "!any") (equal ubase want)) (cons val dead))
-         ((and (equal ubase "!vecx") (xa-uq-vecx-base-p want)) (cons (list 'ufresh want) dead))
+         ((and (equal ubase "!vecx") (xa-uq-vecx-base-p want)) (xa-cl2 'ufresh want dead))
          (t (error (cat msg (cat " (expected !" (cat want (cat ", got !" (cat ubase ")"))))))))))
     (t (error msg))))
 
@@ -606,9 +575,9 @@
   (let* ((ro (xa-uq-drop-nth args tidx 0 nil))
          (targ (nth tidx args))
          (bs (xa-uq-ro-upd-borrows hn ro targ env))
-         (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
-         (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn) hn) k3)))
-    (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
+         (k3 (if (null bs) kstk (xa-cl2 'chk-borrows bs kstk)))
+         (k2 (xa-cl4 'ro-upd-done env (xa-air-l-ro-upd-base hn) hn k3)))
+    (xa-uq-eval-ro-args-loop ro env dead uid (xa-cl3 'ro-upd-target targ env k2) state)))
 
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 ;; base type it returns.
@@ -646,13 +615,10 @@
   (let ((hit (xa-avl-get nm (xa-uq-env-vars env))))
     (if (null hit)
       'shared
-      (let* ((ent (cdr hit))
-             (ubase (nth 0 ent)))
+      (let* ((ent (cdr hit)) (ubase (nth 0 ent)))
         (if (or (null ubase) (xa-bor-slot-p ubase))
           (if (null ubase) 'shared (xa-bor-read nm ubase (nth 3 ent) borrow-p env))
-          (let* ((vbld (nth 1 ent))
-                 (vbad (nth 2 ent))
-                 (vuid (nth 3 ent)))
+          (let* ((vbld (nth 1 ent)) (vbad (nth 2 ent)) (vuid (nth 3 ent)))
             (cond
               ((xa-uq-dead-has-p vuid dead)
                (error (cat (if borrow-p
@@ -669,29 +635,22 @@
 ;; Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
 ;; `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 (def xa-uq-any-nonnull-p (xs)
-  (cond
-    ((null xs) nil)
-    ((stringp (car xs)) t)
-    (t (xa-uq-any-nonnull-p (cdr xs)))))
+  (cond ((null xs) nil) ((stringp (car xs)) t) (t (xa-uq-any-nonnull-p (cdr xs)))))
 
 ;; Looks up a function's uniqueness signature in `utbl` (trying exact name then lowercased name).
 (def xa-uq-utbl-get (fname utbl)
-  (let ((h (xa-sb-get fname utbl)))
-    (if (null h) (xa-sb-get (string-downcase fname) utbl) h)))
+  (let ((h (xa-sb-get fname utbl))) (if (null h) (xa-sb-get (string-downcase fname) utbl) h)))
 
 ;; Checks whether a named function requires any `!unique` parameter in `utbl`.
 (def- xa-uq-has-uniq-param-p (fname state)
   (let ((uhit (xa-uq-utbl-get fname (nth 1 state))))
-    (and (not (null uhit))
-      (not (null (cdr uhit)))
-      (xa-uq-any-nonnull-p (car (cdr uhit))))))
+    (and (not (null uhit)) (not (null (cdr uhit))) (xa-uq-any-nonnull-p (car (cdr uhit))))))
 
 ;; Rejects first-class value references to functions with `!unique` parameters (which cannot be checked
 ;; across `funcall`/`apply`).
 (def- xa-uq-chk-fn-val (sym env state)
   (let ((nm (str sym)))
-    (if (and (null (xa-sb-has-p nm (xa-uq-env-vars env)))
-             (xa-uq-has-uniq-param-p nm state))
+    (if (and (null (xa-sb-has-p nm (xa-uq-env-vars env))) (xa-uq-has-uniq-param-p nm state))
       (error (cat "Uniqueness error: function with !unique parameter cannot escape as a first-class value or be called via funcall/apply: " nm))
       t)))
 
@@ -713,22 +672,19 @@
   (cond
     ((null forms) (xa-uq-cont 'shared dead uid kstk state))
     ((null (cdr forms)) (xa-uq-eval (car forms) nil env dead uid kstk state))
-    (t
-     (xa-uq-eval (car forms) nil env dead uid (cons (list 'seq (cdr forms) env) kstk) state))))
+    (t (xa-uq-eval (car forms) nil env dead uid (xa-cl3 'seq (cdr forms) env kstk) state))))
 
 ;; Core explicit-stack affine/linear uniqueness checker evaluating literals, variable borrows/moves, and
 ;; special/call forms.
 (def xa-uq-eval (expr borrow-p env dead uid kstk state)
   (cond
-    ((or (null expr) (numberp expr) (stringp expr) (eq expr t))
-     (xa-uq-cont 'shared dead uid kstk state))
+    ((or (null expr) (numberp expr) (stringp expr) (eq expr t)) (xa-uq-cont 'shared dead uid kstk state))
     ((symbolp expr)
      (let ((_fchk (xa-uq-chk-fn-val expr env state)))
        (xa-uq-cont (xa-uq-sym-readable-ent (str expr) borrow-p env dead) dead uid kstk state)))
     ((null (pairp expr)) (xa-uq-cont 'shared dead uid kstk state))
     (t
-     (let* ((hd (car expr))
-            (args (cdr expr)))
+     (let* ((hd (car expr)) (args (cdr expr)))
        (if (null (symbolp hd))
          (xa-uq-eval-fn-args expr 0 nil nil env dead uid kstk state)
          (let ((hn (str hd)))
@@ -753,11 +709,10 @@
 (def- xa-uq-eval-form (hn args borrow-p env dead uid kstk state)
   (cond
     ((equal hn "__xa_uniq")
-     (let* ((ubase (if (pairp args) (car args) nil))
-            (rhs (if (pairp (cdr args)) (nth 1 args) nil)))
+     (let* ((ubase (if (pairp args) (car args) nil)) (rhs (if (pairp (cdr args)) (nth 1 args) nil)))
        (cond
          ((xa-cc-copy-tag-p (xa-nth-safe 2 args))
-          (xa-uq-eval rhs nil env dead uid (cons (list 'ret-fresh ubase) kstk) state))
+          (xa-uq-eval rhs nil env dead uid (xa-cl2 'ret-fresh ubase kstk) state))
          ((and (null ubase) (eq (xa-nth-safe 2 args) 'cc-borrow))
           (xa-uq-eval rhs t env dead uid (cons (list 'ret-shared) kstk) state))
          ((null ubase)
@@ -765,9 +720,8 @@
             (xa-uq-eval rhs borrow-p env dead uid kstk state)
             (xa-uq-cont 'shared dead uid kstk state)))
          ((and (pairp (cdr args)) (xa-uq-par-ref-form-p rhs))
-          (xa-uq-eval-ro-args (cdr rhs) env dead uid (cons (list 'ret-fresh ubase) kstk) state))
-         (t
-          (xa-uq-eval rhs nil env dead uid (cons (list 'uniq-cast ubase env) kstk) state)))))
+          (xa-uq-eval-ro-args (cdr rhs) env dead uid (xa-cl2 'ret-fresh ubase kstk) state))
+         (t (xa-uq-eval rhs nil env dead uid (xa-cl3 'uniq-cast ubase env kstk) state)))))
     ((or (equal hn "progn") (equal hn "__xa_otel_end")) (xa-uq-eval-seq args env dead uid kstk state))
     ((equal hn "with-arena")
      (let ((aenv (list (xa-uq-env-vars env) (xa-uq-env-ldepth env) (+ (xa-uq-env-adepth env) 1) (xa-uq-env-lamfloor env))))
@@ -781,11 +735,9 @@
        (xa-uq-cont 'shared dead uid kstk state)
        (xa-uq-eval-letstar (car args) (cdr args) env dead uid kstk state)))
     ((equal hn "mv-let")
-     (if (or (null (pairp args))
-           (null (pairp (cdr args)))
-           (null (pairp (cdr (cdr args)))))
+     (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
        (xa-uq-cont 'shared dead uid kstk state)
-       (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'mvlet (car args) (cdr (cdr args)) env) kstk) state)))
+       (xa-uq-eval (nth 1 args) nil env dead uid (xa-cl4 'mvlet (car args) (cdr (cdr args)) env kstk) state)))
     ((equal hn "lambda")
      (if (null (pairp args))
        (xa-uq-cont 'shared dead uid kstk state)
@@ -803,13 +755,11 @@
        (if (null (pairp args))
          (xa-uq-cont 'shared dead uid kstk state)
          (let ((tst (car args)))
-           (xa-uq-eval tst (symbolp tst) wenv dead uid (cons (list 'while-body (cdr args) wenv) kstk) state)))))
+           (xa-uq-eval tst (symbolp tst) wenv dead uid (xa-cl3 'while-body (cdr args) wenv kstk) state)))))
     ((equal hn "if") (xa-uq-eval-if args env dead uid kstk state))
-    ((equal hn "cond")
-     (xa-uq-eval-cond args env dead (cdr dead) nil 'err uid kstk state))
+    ((equal hn "cond") (xa-uq-eval-cond args env dead (cdr dead) nil 'err uid kstk state))
     ((equal hn "case") (xa-uq-eval-case args env dead uid kstk state))
-    ((equal hn "and")
-     (xa-uq-eval-andor t args borrow-p env dead uid kstk state))
+    ((equal hn "and") (xa-uq-eval-andor t args borrow-p env dead uid kstk state))
     ((equal hn "or") (xa-uq-eval-andor nil args nil env dead uid kstk state))
     ((equal hn "__xa_setq") (xa-uq-eval-setq args env dead uid kstk state))
     ((equal hn "function")
@@ -822,7 +772,7 @@
     ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "values"))
      (if (equal hn "return-val")
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-err) kstk) state)
-       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'drop-shared env) kstk) state)))
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (xa-cl2 'drop-shared env kstk) state)))
     ((and (fx= (len hn) 17) (equal hn "otel-with-sync-op")
           (null (xa-sb-has-p hn (xa-uq-env-vars env)))
           (null (xa-sb-get-val hn (nth 0 state)))
@@ -833,7 +783,7 @@
             (tnm (list (car bs)))
             (pr (xa-uq-bind-shared-list tnm (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
             (benv (list (car pr) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) (xa-uq-env-lamfloor env))))
-       (xa-uq-eval (nth 1 bs) nil env dead (cdr pr) (cons (list 'seq (cdr args) benv) kstk) state)))
+       (xa-uq-eval (nth 1 bs) nil env dead (cdr pr) (xa-cl3 'seq (cdr args) benv kstk) state)))
     (t (xa-uq-eval-call hn args borrow-p env dead uid kstk state))))
 
 ;; Initiates parallel `let` uniqueness checking by evaluating initializers sequentially under outer `env`
@@ -853,16 +803,15 @@
     (let ((b0 (car bnds)))
       (if (or (null (pairp b0)) (null (pairp (cdr b0))))
         (xa-uq-eval-letstar (cdr bnds) body env dead uid kstk state)
-        (xa-uq-eval (nth 1 b0) nil env dead uid (cons (list 'letstar-bnd b0 (cdr bnds) body env) kstk) state)))))
+        (xa-uq-eval (nth 1 b0) nil env dead uid (xa-cl5 'letstar-bnd b0 (cdr bnds) body env kstk) state)))))
 
 ;; Uniqueness checker step for `if`: borrows bare-symbol conditions and branches on the pre-branch `dead` state.
 (def- xa-uq-eval-if (args env dead uid kstk state)
   (let ((argc (xa-list-len args)))
     (if (or (< argc 2) (> argc 3))
-      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'drop-shared env) kstk) state)
-      (let* ((tst (car args))
-             (els (if (equal argc 3) (nth 2 args) nil)))
-        (xa-uq-eval tst (symbolp tst) env dead uid (cons (list 'if-thn (nth 1 args) els (equal argc 3) env) kstk) state)))))
+      (xa-uq-eval-fn-args args 0 nil nil env dead uid (xa-cl2 'drop-shared env kstk) state)
+      (let* ((tst (car args)) (els (if (equal argc 3) (nth 2 args) nil)))
+        (xa-uq-eval tst (symbolp tst) env dead uid (xa-cl5 'if-thn (nth 1 args) els (equal argc 3) env kstk) state)))))
 
 ;; Uniqueness checker driver for `cond` threading test-consumed `dead` states and joining consumed uids across arms.
 (def- xa-uq-eval-cond (cls env tdead rootuids accdead accval uid kstk state)
@@ -887,7 +836,7 @@
   (if (null (pairp args))
     (xa-uq-cont 'shared dead uid kstk state)
     (let ((keye (car args)))
-      (xa-uq-eval keye (symbolp keye) env dead uid (cons (list 'case-key (cdr args) env) kstk) state))))
+      (xa-uq-eval keye (symbolp keye) env dead uid (xa-cl3 'case-key (cdr args) env kstk) state))))
 
 ;; Evaluates every `case` clause against the pre-branch `dead` state and joins their consumed sets and ownership values.
 (def- xa-uq-eval-case-cls (cls hasdef predead accdead accval env uid kstk state)
@@ -897,11 +846,7 @@
                ((null accdead) predead)
                (hasdef accdead)
                (t (xa-uq-dead-join (cdr predead) (cdr predead) accdead))))
-           (fval
-             (cond
-               ((null accdead) 'shared)
-               (hasdef accval)
-               (t (xa-uq-join-vals accval 'shared)))))
+           (fval (cond ((null accdead) 'shared) (hasdef accval) (t (xa-uq-join-vals accval 'shared)))))
       (xa-uq-cont fval fdead uid kstk state))
     (let ((cl (car cls)))
       (if (or (null (pairp cl)) (null (pairp (cdr cl))))
@@ -916,12 +861,11 @@
 (def- xa-uq-eval-andor (isand args borrow-p env dead uid kstk state)
   (cond
     ((null args) (xa-uq-cont 'shared dead uid kstk state))
-    ((null (cdr args))
-     (xa-uq-eval (car args) (if isand borrow-p nil) env dead uid kstk state))
+    ((null (cdr args)) (xa-uq-eval (car args) (if isand borrow-p nil) env dead uid kstk state))
     (t
      (let ((e0 (car args)))
        (xa-uq-eval e0 (if isand (symbolp e0) nil) env dead uid
-         (cons (list 'andor isand (cdr args) (if isand borrow-p nil) env) kstk)
+         (xa-cl5 'andor isand (cdr args) (if isand borrow-p nil) env kstk)
          state)))))
 
 ;; Enforces `with-arena` outer-mutation bans and rejects assigning to `!unique` variables in `__xa_setq`.
@@ -943,10 +887,10 @@
              ((and (not (null hit)) (not (null (nth 0 (cdr hit)))))
               (error (cat "Uniqueness error: cannot assign to unique variable " vn)))
              ((pairp (cdr args))
-              (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env 'setq) kstk) state))
+              (xa-uq-eval (nth 1 args) nil env dead uid (xa-cl3 'drop-shared env 'setq kstk) state))
              (t (xa-uq-cont 'shared dead uid kstk state)))))
         ((pairp (cdr args))
-         (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env 'setq) kstk) state))
+         (xa-uq-eval (nth 1 args) nil env dead uid (xa-cl3 'drop-shared env 'setq kstk) state))
         (t (xa-uq-cont 'shared dead uid kstk state))))))
 
 ;; Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
@@ -969,8 +913,7 @@
     acc
     (let ((a0 (car args)))
       (if (symbolp a0)
-        (let* ((nm (str a0))
-               (hit (xa-avl-get nm (xa-uq-env-vars env))))
+        (let* ((nm (str a0)) (hit (xa-avl-get nm (xa-uq-env-vars env))))
           (if (and (not (null hit)) (not (null (nth 0 (cdr hit)))))
             (xa-uq-collect-ro-borrows (cdr args) env (cons (cons (nth 3 (cdr hit)) nm) acc))
             (xa-uq-collect-ro-borrows (cdr args) env acc)))
@@ -990,14 +933,14 @@
   (if (null args)
     (xa-uq-cont 'shared dead uid kstk state)
     (let ((a0 (car args)))
-      (xa-uq-eval a0 (symbolp a0) env dead uid (cons (list 'ro-arg (cdr args) env) kstk) state))))
+      (xa-uq-eval a0 (symbolp a0) env dead uid (xa-cl3 'ro-arg (cdr args) env kstk) state))))
 
 ;; Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 (def- xa-uq-eval-ro-args (args0 env dead uid kstk state)
   (let* ((args (xa-nt-unproj-args args0 (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows args env nil)))
     (xa-uq-eval-ro-args-loop args env dead uid
-      (if (null bs) kstk (cons (list 'chk-borrows bs) kstk))
+      (if (null bs) kstk (xa-cl2 'chk-borrows bs kstk))
       state)))
 
 ;; Evaluates `(vec-push v x)`: borrows only the receiver `v` read-only (a newtype field projection `(buf-val b)`
@@ -1007,8 +950,8 @@
   (let* ((ro-arg (xa-nt-unproj-args (list (nth 0 args)) (xa-nth-safe 4 state) (xa-uq-env-vars env) nil))
          (bs (xa-uq-collect-ro-borrows ro-arg env nil))
          (rbase (xa-uq-vecx-res-base args env))
-         (k1 (cons (list 'ret-fresh rbase) kstk))
-         (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))
+         (k1 (xa-cl2 'ret-fresh rbase kstk))
+         (k2 (if (null bs) k1 (xa-cl2 'chk-borrows bs k1))))
     (xa-uq-eval-ro-args-loop ro-arg env dead uid
       (cons (list 'call-arg nil (list (nth 1 args)) 1 nil bhn env) k2)
       state)))
@@ -1019,13 +962,12 @@
   (cond
     ((and (xa-nt-cast-head-p hn) (pairp (cdr args))) (xa-uq-eval (nth 1 args) borrow-p env dead uid kstk state))
     ((equal hn "__xa_par_vec")
-     (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
+     (xa-uq-eval-fn-args args 0 nil hn env dead uid (xa-cl2 'ret-fresh "vec" kstk) state))
     ((equal hn "__xa_par_ref")
      (if (equal (xa-list-len args) 2)
        (xa-uq-eval-ro-args args env dead uid kstk state)
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state)))
-    ((and (equal hn "__xa_par_run") (xa-borp-shape-p args))
-     (xa-borp-eval args env dead uid kstk state))
+    ((and (equal hn "__xa_par_run") (xa-borp-shape-p args)) (xa-borp-eval args env dead uid kstk state))
     ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
      (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state))
     (t
@@ -1043,7 +985,7 @@
              (let* ((ro-pair (cons (car (xa-nt-unproj-args (list (nth 0 args)) stypes vars nil)) (list (nth 1 args))))
                     (bs (xa-uq-collect-ro-borrows ro-pair env nil))
                     (k1 (cons (list 'ret-shared) kstk))
-                    (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))
+                    (k2 (if (null bs) k1 (xa-cl2 'chk-borrows bs k1))))
                (xa-uq-eval-ro-args-loop ro-pair env dead uid
                  (cons (list 'call-arg nil (list (nth 2 args)) 2 nil bhn env) k2)
                  state))
@@ -1055,19 +997,19 @@
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
                         (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
                         (bs (xa-bor-collect-lent (xa-nt-unproj-args args (xa-nth-safe 4 state) vars nil) pu env nil))
-                        (k1 (cons (list 'ret-fn ru) kstk)))
-                   (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
+                        (k1 (xa-cl2 'ret-fn ru kstk)))
+                   (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (xa-cl2 'chk-borrows bs k1)) state))
                  (let ((argc (xa-list-len args)))
                    (cond
                      ((or (equal bhn "error") (equal bhn "__xa_contract_fail"))
                       (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-err) kstk) state))
                      ((and (equal argc 2) (equal bhn "vec-make"))
                       (xa-uq-eval-fn-args (list (car args)) 0 nil bhn env dead uid
-                        (cons (list 'vmk-init (nth 1 args) env) kstk) state))
+                        (xa-cl3 'vmk-init (nth 1 args) env kstk) state))
                      ((and (equal argc 2) (equal bhn "vec-push"))
                       (xa-uq-eval-vec-push bhn args env dead uid kstk state))
                      ((xa-uq-apply-vec-p bhn args env state)
-                      (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
+                      (xa-uq-eval-fn-args args 0 nil bhn env dead uid (xa-cl2 'ret-fresh "vec" kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p" "ffi-write-bytes" "ffi-write-f64-vec" "ffi-write-i64-vec" "ffi-write-i32-vec"))
@@ -1084,8 +1026,8 @@
                             (if (not (null fprod))
                               (let ((rbase (if (equal fprod "!vecx") (xa-uq-vecx-res-base args env) fprod)))
                                 (if (xa-uq-fresh-ro-p bhn argc)
-                                  (xa-uq-eval-ro-args args env dead uid (cons (list 'ret-fresh rbase) kstk) state)
-                                  (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh rbase) kstk) state)))
+                                  (xa-uq-eval-ro-args args env dead uid (xa-cl2 'ret-fresh rbase kstk) state)
+                                  (xa-uq-eval-fn-args args 0 nil bhn env dead uid (xa-cl2 'ret-fresh rbase kstk) state)))
                               (let ((_qchk (if (and (or (equal bhn "funcall") (equal bhn "apply")) (pairp args))
                                              (xa-uq-chk-quote-fn (car args) env state)
                                              t)))
@@ -1108,10 +1050,7 @@
 ;; vec-make fill may share across its slots (each slot then holds a shared, never `!T`, reference).
 (def- xa-uq-plain-fresh-call-p (e env state)
   (and (pairp e) (symbolp (car e)) (not (null (car e)))
-       (let* ((hn (str (car e)))
-              (bhn (xa-bi-name hn))
-              (args (cdr e))
-              (argc (xa-list-len args)))
+       (let* ((hn (str (car e))) (bhn (xa-bi-name hn)) (args (cdr e)) (argc (xa-list-len args)))
          (and (or (xa-bi-alias-p hn)
                   (and (null (xa-sb-has-p hn (xa-uq-env-vars env))) (null (xa-sb-get-val hn (nth 0 state)))))
               (or (not (null (xa-uq-fresh-prod-type bhn argc)))
@@ -1126,7 +1065,7 @@
     ((eq kind 'vmk-init)
      (let ((c (xa-uq-consume-any val (nth 2 fr) dead (nth 3 state)))
            (plain (xa-uq-plain-fresh-call-p (nth 1 fr) (nth 2 fr) state)))
-       (xa-uq-eval (nth 1 fr) nil (nth 2 fr) (cdr c) uid (cons (list 'vmk-chk (nth 2 fr) plain) rem) state)))
+       (xa-uq-eval (nth 1 fr) nil (nth 2 fr) (cdr c) uid (xa-cl3 'vmk-chk (nth 2 fr) plain rem) state)))
     ((xa-bor-val-p val) (xa-bor-err val "be stored in vec-make"))
     ((and (pairp val) (or (eq (car val) 'uvar) (and (eq (car val) 'ufresh) (null (nth 2 fr)))))
      (error (cat "Uniqueness error: vec-make cannot replicate unique value !" (cat (str (nth 1 val)) " into every slot"))))
@@ -1144,21 +1083,19 @@
               (_alive (xa-uq-sym-readable-ent (str targ) nil env dead))
               (_bchk (if (xa-bor-val-p _alive) (xa-bor-err _alive (cat "be updated by " hn)) t)))
          (if (equal hn "f64-vec-axpy")
-           (xa-uq-eval (nth 0 args) nil env dead uid (cons (list 'upd-sym-axpy targ (nth 1 args) env) kstk) state)
-           (xa-uq-eval-fn-args (cdr args) 0 nil hn env dead uid (cons (list 'upd-sym-finish hn targ env) kstk) state))))
+           (xa-uq-eval (nth 0 args) nil env dead uid (xa-cl4 'upd-sym-axpy targ (nth 1 args) env kstk) state)
+           (xa-uq-eval-fn-args (cdr args) 0 nil hn env dead uid (xa-cl4 'upd-sym-finish hn targ env kstk) state))))
       ((equal hn "f64-vec-axpy")
-       (xa-uq-eval (nth 0 args) nil env dead uid (cons (list 'upd-cmpd-axpy (nth 1 args) (nth 2 args) env) kstk) state))
+       (xa-uq-eval (nth 0 args) nil env dead uid (xa-cl4 'upd-cmpd-axpy (nth 1 args) (nth 2 args) env kstk) state))
       (t
-       (xa-uq-eval (car args) nil env dead uid (cons (list 'upd-cmpd-target hn (cdr args) env) kstk) state)))))
+       (xa-uq-eval (car args) nil env dead uid (xa-cl4 'upd-cmpd-target hn (cdr args) env kstk) state)))))
 
 ;; Primary continuation handler for `xa-uq-eval` managing sequences, `__xa_uniq` casts, `let`/`let*`,
 ;; `mv-let`, `lambda`, and loops.
 (def xa-uq-cont (val dead uid kstk state)
   (if (null kstk)
     (list val dead uid)
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((eq kind 'seq)
          (let ((c (xa-uq-consume-any val (nth 2 fr) dead (nth 3 state))))
@@ -1178,12 +1115,9 @@
                 (c (xa-uq-consume-any val env dead (nth 3 state)))
                 (vn (str (xa-mac-bnd-var b0)))
                 (rhs (nth 1 b0))
-                (isuniq
-                  (and (pairp rhs)
-                    (symbolp (car rhs))
-                    (equal (str (car rhs)) "__xa_uniq")))
+                (isuniq (and (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "__xa_uniq")))
                 (ubase (if isuniq (car (cdr rhs)) nil))
-                (ndone (cons (list vn (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase)) done)))
+                (ndone (xa-cl2 vn (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase) done)))
            (if (null btodo)
              (let ((pr (xa-uq-bind-let-list (reverse ndone) (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid)))
                (xa-uq-eval-seq body (xa-uq-env-set-vars env (car pr)) (cdr c) (cdr pr) rem state))
@@ -1198,9 +1132,7 @@
                 (vn (str (xa-mac-bnd-var b0)))
                 (rhs (nth 1 b0))
                 (ubase
-                  (if (and (pairp rhs)
-                        (symbolp (car rhs))
-                        (equal (str (car rhs)) "__xa_uniq"))
+                  (if (and (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "__xa_uniq"))
                     (car (cdr rhs))
                     nil))
                 (ent (list (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
@@ -1216,11 +1148,9 @@
            (xa-uq-eval-seq (nth 2 fr) (xa-uq-env-set-vars env (car pr)) (cdr c) (cdr pr) rem state)))
         ((eq kind 'lambda-done) (xa-uq-cont 'shared dead uid rem state))
         ((eq kind 'while-body)
-         (let* ((wenv (nth 2 fr))
-                (c (xa-uq-consume-any val wenv dead (nth 3 state))))
-           (xa-uq-eval-seq (nth 1 fr) wenv (cdr c) uid (cons (list 'drop-shared wenv) rem) state)))
-        ((eq kind 'par-branch)
-         (xa-borp-cont fr val dead uid rem state))
+         (let* ((wenv (nth 2 fr)) (c (xa-uq-consume-any val wenv dead (nth 3 state))))
+           (xa-uq-eval-seq (nth 1 fr) wenv (cdr c) uid (xa-cl2 'drop-shared wenv rem) state)))
+        ((eq kind 'par-branch) (xa-borp-cont fr val dead uid rem state))
         ((eq kind 'drop-shared)
          (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
            (xa-uq-cont (xa-bor-drop val (xa-nth-safe 2 fr)) (cdr c) uid rem state)))
@@ -1231,16 +1161,12 @@
 (def- xa-uq-cont2 (kind fr val dead uid rem state)
   (cond
     ((eq kind 'if-thn)
-     (let* ((env (nth 4 fr))
-            (c (xa-uq-consume-any val env dead (nth 3 state)))
-            (predead (cdr c)))
-       (xa-uq-eval (nth 1 fr) nil env predead uid (cons (list 'if-els (nth 2 fr) (nth 3 fr) predead env) rem) state)))
+     (let* ((env (nth 4 fr)) (c (xa-uq-consume-any val env dead (nth 3 state))) (predead (cdr c)))
+       (xa-uq-eval (nth 1 fr) nil env predead uid (xa-cl5 'if-els (nth 2 fr) (nth 3 fr) predead env rem) state)))
     ((eq kind 'if-els)
-     (let* ((env (nth 4 fr))
-            (c (xa-uq-consume-any val env dead (nth 3 state)))
-            (predead (nth 3 fr)))
+     (let* ((env (nth 4 fr)) (c (xa-uq-consume-any val env dead (nth 3 state))) (predead (nth 3 fr)))
        (if (nth 2 fr)
-         (xa-uq-eval (nth 1 fr) nil env predead uid (cons (list 'if-done (car c) (cdr c) predead env) rem) state)
+         (xa-uq-eval (nth 1 fr) nil env predead uid (xa-cl5 'if-done (car c) (cdr c) predead env rem) state)
          (xa-uq-cont (xa-uq-join-vals (car c) 'shared) (cdr c) uid rem state))))
     ((eq kind 'if-done)
      (let* ((env (nth 4 fr))
@@ -1282,8 +1208,7 @@
            (xa-uq-cont naccval fdead uid rem state))
          (xa-uq-eval-cond rest env ntdead rootuids naccdead naccval uid rem state))))
     ((eq kind 'case-key)
-     (let* ((env (nth 2 fr))
-            (c (xa-uq-consume-any val env dead (nth 3 state))))
+     (let* ((env (nth 2 fr)) (c (xa-uq-consume-any val env dead (nth 3 state))))
        (xa-uq-eval-case-cls (nth 1 fr) nil (cdr c) nil 'err env uid rem state)))
     ((eq kind 'case-cl)
      (let* ((env (nth 6 fr))
@@ -1306,9 +1231,9 @@
             (borrow-p (nth 3 fr))
             (env (nth 4 fr))
             (c (if isand (cons val dead) (xa-uq-consume-any val env dead (nth 3 state))))
-            (rem2 (if (and (null isand) (xa-bor-val-p val)) (cons (list 'bor-join val) rem) rem)))
+            (rem2 (if (and (null isand) (xa-bor-val-p val)) (xa-cl2 'bor-join val rem) rem)))
        (if (null (cdr rest))
-         (xa-uq-eval (car rest) borrow-p env (cdr c) uid (if borrow-p rem2 (cons (list 'drop-shared env 'andor) rem2)) state)
+         (xa-uq-eval (car rest) borrow-p env (cdr c) uid (if borrow-p rem2 (xa-cl3 'drop-shared env 'andor rem2)) state)
          (xa-uq-eval-andor isand rest borrow-p env (cdr c) uid rem2 state))))
     ((eq kind 'call-arg)
      (let* ((pt (nth 1 fr))
@@ -1326,15 +1251,11 @@
                    (xa-uq-consume-to-uniq val pt emsg env dead)))))
        (xa-uq-eval-fn-args rest idx rpu fname env (cdr c) uid rem state)))
     ((eq kind 'ro-arg)
-     (let* ((rest (nth 1 fr))
-            (env (nth 2 fr))
-            (c (xa-uq-consume-any val env dead (nth 3 state))))
+     (let* ((rest (nth 1 fr)) (env (nth 2 fr)) (c (xa-uq-consume-any val env dead (nth 3 state))))
        (xa-uq-eval-ro-args-loop rest env (cdr c) uid rem state)))
     ((eq kind 'chk-borrows)
-     (let ((_ok (xa-uq-check-borrows (nth 1 fr) dead)))
-       (xa-uq-cont val dead uid rem state)))
-    ((eq kind 'ro-upd-target)
-     (xa-uq-eval (nth 1 fr) nil (nth 2 fr) dead uid rem state))
+     (let ((_ok (xa-uq-check-borrows (nth 1 fr) dead))) (xa-uq-cont val dead uid rem state)))
+    ((eq kind 'ro-upd-target) (xa-uq-eval (nth 1 fr) nil (nth 2 fr) dead uid rem state))
     ((eq kind 'ro-upd-done)
      (let* ((_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be updated by " (nth 3 fr))) t))
             (c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
@@ -1343,11 +1264,9 @@
     ((eq kind 'ret-shared) (xa-uq-cont 'shared dead uid rem state))
     ((eq kind 'bor-join) (xa-uq-cont (xa-uq-join-vals (nth 1 fr) val) dead uid rem state))
     ((eq kind 'ret-err) (xa-uq-cont 'err dead uid rem state))
-    ((eq kind 'ret-fresh)
-     (xa-uq-cont (list 'ufresh (nth 1 fr)) dead uid rem state))
+    ((eq kind 'ret-fresh) (xa-uq-cont (list 'ufresh (nth 1 fr)) dead uid rem state))
     ((eq kind 'ret-fn)
-     (let ((ru (nth 1 fr)))
-       (xa-uq-cont (if (null ru) 'shared (list 'ufresh ru)) dead uid rem state)))
+     (let ((ru (nth 1 fr))) (xa-uq-cont (if (null ru) 'shared (list 'ufresh ru)) dead uid rem state)))
     (t (xa-uq-cont4 kind fr val dead uid rem state))))
 
 ;; Updater continuation handler for `xa-uq-eval` completing symbol and compound-target `f64-vec-axpy` and
@@ -1361,7 +1280,7 @@
             (a1 (nth 2 fr))
             (env (nth 3 fr))
             (c (xa-uq-consume-any val env dead (nth 3 state))))
-       (xa-uq-eval a1 (symbolp a1) env (cdr c) uid (cons (list 'upd-sym-finish "f64-vec-axpy" targ env) rem) state)))
+       (xa-uq-eval a1 (symbolp a1) env (cdr c) uid (xa-cl4 'upd-sym-finish "f64-vec-axpy" targ env rem) state)))
     ((eq kind 'upd-sym-finish)
      (let* ((hn (nth 1 fr))
             (targ (nth 2 fr))
@@ -1380,13 +1299,13 @@
             (env (nth 3 fr))
             (c (xa-uq-consume-any val env dead (nth 3 state)))
             (bs (xa-uq-collect-ro-borrows (list a1) env nil)))
-       (xa-uq-eval a1 (symbolp a1) env (cdr c) uid (cons (list 'upd-cmpd-axpy2 a2 env bs) rem) state)))
+       (xa-uq-eval a1 (symbolp a1) env (cdr c) uid (xa-cl4 'upd-cmpd-axpy2 a2 env bs rem) state)))
     ((eq kind 'upd-cmpd-axpy2)
      (let* ((env (nth 2 fr))
             (bs (nth 3 fr))
             (c (xa-uq-consume-any val env dead (nth 3 state)))
-            (k3 (cons (list 'upd-cmpd-axpy3 env) rem)))
-       (xa-uq-eval (nth 1 fr) nil env (cdr c) uid (if (null bs) k3 (cons (list 'chk-borrows bs) k3)) state)))
+            (k3 (xa-cl2 'upd-cmpd-axpy3 env rem)))
+       (xa-uq-eval (nth 1 fr) nil env (cdr c) uid (if (null bs) k3 (xa-cl2 'chk-borrows bs k3)) state)))
     ((eq kind 'upd-cmpd-axpy3)
      (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
            (_bchk (if (xa-bor-val-p val) (xa-bor-err val "be updated by f64-vec-axpy") t)))
@@ -1399,7 +1318,7 @@
             (c (xa-uq-consume-any val env dead (nth 3 state)))
             (v0 (car c))
             (resbase (if (and (pairp v0) (eq (car v0) 'ufresh)) (xa-uq-upd-result-base hn (nth 1 v0)) nil)))
-       (xa-uq-eval-fn-args rest 0 nil hn env (cdr c) uid (cons (list 'upd-cmpd-done resbase) rem) state)))
+       (xa-uq-eval-fn-args rest 0 nil hn env (cdr c) uid (xa-cl2 'upd-cmpd-done resbase rem) state)))
     ((or (eq kind 'vmk-init) (eq kind 'vmk-chk)) (xa-uq-cont-vmk kind fr val dead uid rem state))
     (t
      (let ((resbase (nth 1 fr)))
@@ -1409,10 +1328,7 @@
 (def- xa-uq-bind-let-list (pairs vars ld ad uid)
   (if (null pairs)
     (cons vars uid)
-    (let* ((p (car pairs))
-           (vn (nth 0 p))
-           (ub (nth 1 p))
-           (ent (list ub ld ad uid)))
+    (let* ((p (car pairs)) (vn (nth 0 p)) (ub (nth 1 p)) (ent (list ub ld ad uid)))
       (xa-uq-bind-let-list (cdr pairs) (xa-avl-put vn ent vars) ld ad (+ uid 1)))))
 
 ;; Checks whether a function name in `utbl` declares at least one `!unique` parameter.
@@ -1433,8 +1349,7 @@
     (if (fx= (map-len sm) 0) nil (cons sm lm))
     (let ((fn (car fns)))
       (if (xa-uq-fn-has-uparam-p fn utbl)
-        (let ((pr (xa-uq-upset-add fn sm lm)))
-          (xa-uq-upset-from-list (cdr fns) utbl (car pr) (cdr pr)))
+        (let ((pr (xa-uq-upset-add fn sm lm))) (xa-uq-upset-from-list (cdr fns) utbl (car pr) (cdr pr)))
         (xa-uq-upset-from-list (cdr fns) utbl sm lm)))))
 
 ;; Fallback builder scanning all non-metadata keys of `utbl` for `!unique`-param functions.
@@ -1444,8 +1359,7 @@
     (let ((k (car ks)))
       (if (and (stringp k) (not (and (fx>= (len k) 2) (string-eq-at k 0 " ?")))
                (xa-uq-fn-has-uparam-p k utbl))
-        (let ((pr (xa-uq-upset-add k sm lm)))
-          (xa-uq-upset-from-keys (cdr ks) utbl (car pr) (cdr pr)))
+        (let ((pr (xa-uq-upset-add k sm lm))) (xa-uq-upset-from-keys (cdr ks) utbl (car pr) (cdr pr)))
         (xa-uq-upset-from-keys (cdr ks) utbl sm lm)))))
 
 ;; Builds the module's `(sym-map . low-map)` of `!unique`-param functions (or `nil` when none exist).
@@ -1460,9 +1374,7 @@
 (def- xa-uq-sym-in-upset-p (a sm lm)
   (if (has sm a)
     t
-    (let* ((s (str a))
-           (n (len s)))
-      (and (xa-str-has-upper-p s 0 n) (has lm (string-downcase s))))))
+    (let* ((s (str a)) (n (len s))) (and (xa-str-has-upper-p s 0 n) (has lm (string-downcase s))))))
 
 ;; Spine-walking step testing whether any symbol in a non-datum expression list mentions a `!unique`-param function.
 (def- xa-uq-mentions-spine (e stk sm lm)
@@ -1471,10 +1383,7 @@
      (let ((a (car e)))
        (cond
          ((pairp a) (xa-uq-mentions-spine (cdr e) (cons a stk) sm lm))
-         ((symbolp a)
-          (if (xa-uq-sym-in-upset-p a sm lm)
-            t
-            (xa-uq-mentions-spine (cdr e) stk sm lm)))
+         ((symbolp a) (if (xa-uq-sym-in-upset-p a sm lm) t (xa-uq-mentions-spine (cdr e) stk sm lm)))
          (t (xa-uq-mentions-spine (cdr e) stk sm lm)))))
     ((and (symbolp e) (xa-uq-sym-in-upset-p e sm lm)) t)
     (t (xa-uq-mentions-loop stk sm lm))))
@@ -1499,8 +1408,7 @@
 (def- xa-uq-check-funs-fast (names funs utbl globs stypes saw-hasu hasu-map upset)
   (if (null names)
     t
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs)))
+    (let* ((fn (car names)) (frec (xa-sb-get-val fn funs)))
       (if (or (null frec) (null (nth 3 frec)))
         (xa-uq-check-funs-fast (cdr names) funs utbl globs stypes saw-hasu hasu-map upset)
         (let* ((params (nth 2 frec))
@@ -1577,9 +1485,7 @@
     utbl
     (let ((k (car ks)))
       (if (and (>= (len k) 6) (string-eq-at k 0 " ?xu "))
-        (let* ((nm (sub k 5 (len k)))
-               (vhit (xa-sb-get k globs))
-               (umask (if (null vhit) 0 (cdr vhit))))
+        (let* ((nm (sub k 5 (len k))) (vhit (xa-sb-get k globs)) (umask (if (null vhit) 0 (cdr vhit))))
           (if (and (numberp umask) (> umask 0))
             (let ((fhit (xa-sb-get nm funs)))
               (if (and (not (null fhit)) (null (xa-sb-has-p nm utbl)))
@@ -1632,12 +1538,10 @@
 (def- xa-uq-scan-exprs-p (stk)
   (if (null stk)
     nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-uq-scan-exprs-p rem)
-        (let ((hd (car e))
-              (args (cdr e)))
+        (let ((hd (car e)) (args (cdr e)))
           (if (symbolp hd)
             (let ((hn (str hd)))
               (cond
@@ -1646,17 +1550,14 @@
                  (if (and (pairp args) (not (null (car args))))
                    t
                    (xa-uq-scan-exprs-p (if (pairp (cdr args)) (cons (nth 1 args) rem) rem))))
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-uq-scan-exprs-p rem))
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-uq-scan-exprs-p rem))
                 ((equal hn "lambda")
                  (if (and (pairp args) (xa-uq-ps-has-uniq-p (car args)))
                    t
                    (let ((lbody (if (pairp args) (nth 4 (xa-parse-lambda-hdr args)) nil)))
                      (xa-uq-scan-exprs-p (if (pairp lbody) (cons lbody rem) rem)))))
-                (t
-                 (xa-uq-scan-exprs-p (if (pairp args) (cons args rem) rem)))))
-            (let* ((s1 (if (pairp args) (cons args rem) rem))
-                   (s2 (if (pairp hd) (cons hd s1) s1)))
+                (t (xa-uq-scan-exprs-p (if (pairp args) (cons args rem) rem)))))
+            (let* ((s1 (if (pairp args) (cons args rem) rem)) (s2 (if (pairp hd) (cons hd s1) s1)))
               (xa-uq-scan-exprs-p s2))))))))
 
 ;; Fast-path scan checking whether any function body in the module requires running the uniqueness/arena checker.
@@ -1664,9 +1565,7 @@
   (if (null names)
     nil
     (let ((frec (xa-sb-get-val (car names) funs)))
-      (if (and (not (null frec))
-               (not (null (nth 3 frec)))
-               (xa-uq-scan-exprs-p (nth 3 frec)))
+      (if (and (not (null frec)) (not (null (nth 3 frec))) (xa-uq-scan-exprs-p (nth 3 frec)))
         t
         (xa-uq-scan-funs-uses-p (cdr names) funs)))))
 
@@ -1682,8 +1581,7 @@
     (if (and (null (xa-uq-utbl-nonempty-p utbl))
              (if (xa-sb-has-p " ?saw_uq_scan" utbl)
                (null (xa-sb-has-p " ?has_uniq_use" utbl))
-               (and (null (xa-uq-scan-funs-uses-p names funs))
-                    (null (xa-uq-scan-exprs-p tops)))))
+               (and (null (xa-uq-scan-funs-uses-p names funs)) (null (xa-uq-scan-exprs-p tops)))))
       mod
       (let* ((tt (xa-cmod-typtbl mod))
              (stypes (if (null tt) nil (car (cdr tt))))
@@ -1706,28 +1604,21 @@
 ;;; ============================================================================
 
 ;; Rest-map entry of a name: `(fixed-count . lambda-p)`, or `nil` when the name is not a variadic callee.
-(def- xa-rstl-get (nm rmap)
-  (let ((hit (xa-sb-get nm rmap)))
-    (if (null hit) nil (cdr hit))))
+(def- xa-rstl-get (nm rmap) (let ((hit (xa-sb-get nm rmap))) (if (null hit) nil (cdr hit))))
 
 ;; Fixed-parameter count of a rest-map entry, or `-1` for a plain or shadowed name.
-(def- xa-rstl-k (ent)
-  (if (null ent) -1 (car ent)))
+(def- xa-rstl-k (ent) (if (null ent) -1 (car ent)))
 
 ;; Shadows a binder name so a local binding of a variadic function name never packs its call sites.
-(def- xa-rstl-mask (nm rmap)
-  (xa-sb-put nm (cons -1 nil) rmap))
+(def- xa-rstl-mask (nm rmap) (xa-sb-put nm (cons -1 nil) rmap))
 
 ;; Shadows one binder spec (bare `x` or typed `(x T)`) in the rest map.
 (def- xa-rstl-mask-binder (b rmap)
-  (let ((nm (xa-chk-binder-name b)))
-    (if (null nm) rmap (xa-rstl-mask (str nm) rmap))))
+  (let ((nm (xa-chk-binder-name b))) (if (null nm) rmap (xa-rstl-mask (str nm) rmap))))
 
 ;; Shadows every binder of a `lambda`, `bind`, or `mv-let` parameter list.
 (def- xa-rstl-mask-binders (bs rmap)
-  (if (null (pairp bs))
-    rmap
-    (xa-rstl-mask-binders (cdr bs) (xa-rstl-mask-binder (car bs) rmap))))
+  (if (null (pairp bs)) rmap (xa-rstl-mask-binders (cdr bs) (xa-rstl-mask-binder (car bs) rmap))))
 
 ;; Drops the `&rest` marker from a parameter list, leaving the rest binder as the final fixed parameter.
 (def- xa-rstl-strip-loop (ps acc)
@@ -1737,8 +1628,7 @@
     (t (xa-rstl-strip-loop (cdr ps) (cons (car ps) acc)))))
 
 ;; Compiled parameter list of a variadic function or lambda: the `&rest` marker names no slot of its own.
-(def- xa-rstl-strip-params (ps)
-  (if (< (xa-rest-marker-idx ps 0) 0) ps (xa-rstl-strip-loop ps nil)))
+(def- xa-rstl-strip-params (ps) (if (< (xa-rest-marker-idx ps 0) 0) ps (xa-rstl-strip-loop ps nil)))
 
 ;; Fixed-parameter count a `(lambda ...)` literal declares before `&rest`, or `-1` when it is not variadic.
 (def- xa-rstl-lam-ridx (e)
@@ -1749,8 +1639,7 @@
     -1))
 
 ;; Builds the rest list of one call site: `nil` for no extra arguments, else a shadow-proof `list` call.
-(def- xa-rstl-pack (xs)
-  (if (null xs) nil (cons '__xa_b_list xs)))
+(def- xa-rstl-pack (xs) (if (null xs) nil (cons '__xa_b_list xs)))
 
 ;; Splits a call's argument list after the `k` fixed arguments, returning `(fixed . extra)`.
 (def- xa-rstl-split (args k acc)
@@ -1788,8 +1677,7 @@
 ;; certain to fail, which words the error exactly as the evaluator does. `error` and `str` never run: they
 ;; only give this branch the diverging type the call's result type needs.
 (def- xa-rstl-apply-raise ()
-  (list '__xa_b_error
-    (list '__xa_b_str (list '__xa_b_apply '__xa_b_list '__xa_rest_apply_tail))))
+  (list '__xa_b_error (list '__xa_b_str (list '__xa_b_apply '__xa_b_list '__xa_rest_apply_tail))))
 
 ;; Wraps a lowered `apply` body in the proper-list guard, leaving a statically proven tail untouched.
 (def- xa-rstl-apply-guard (body proper)
@@ -1806,15 +1694,14 @@
     (xa-rstl-rebuild shape (xa-append-fast (car sp) (list rst)))))
 
 ;; Temporary name holding the i-th leading argument of a narrow `apply` rewrite.
-(def- xa-rstl-tmp-sym (i)
-  (string-to-symbol (cat "__xa_rest_apply_a" (str i))))
+(def- xa-rstl-tmp-sym (i) (string-to-symbol (cat "__xa_rest_apply_a" (str i))))
 
 ;; Binds each leading `apply` argument to its own temporary, in source order, so hoisting the rest list
 ;; out in front of them cannot reorder their side effects.
 (def- xa-rstl-apply-bnds (lead i acc)
   (if (null (pairp lead))
     (reverse acc)
-    (xa-rstl-apply-bnds (cdr lead) (+ i 1) (cons (list (xa-rstl-tmp-sym i) (car lead)) acc))))
+    (xa-rstl-apply-bnds (cdr lead) (+ i 1) (xa-cl2 (xa-rstl-tmp-sym i) (car lead) acc))))
 
 ;; The temporaries standing in for the leading `apply` arguments, in order.
 (def- xa-rstl-apply-names (lead i acc)
@@ -1830,7 +1717,7 @@
 (def- xa-rstl-step-cars (i n acc)
   (if (>= i n)
     (reverse acc)
-    (xa-rstl-step-cars (+ i 1) n (cons (list '__xa_b_car (xa-rstl-tail-sym i)) acc))))
+    (xa-rstl-step-cars (+ i 1) n (xa-cl2 '__xa_b_car (xa-rstl-tail-sym i) acc))))
 
 ;; Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 ;; exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
@@ -1842,8 +1729,7 @@
       (cat (if (equal (car shape) "d") (str (cdr shape)) "function")
         (cat " expects at least "
           (cat (str k)
-            (cat (if (equal k 1) " argument, got " " arguments, got ")
-              (cat (str got) "\n"))))))))
+            (cat (if (equal k 1) " argument, got " " arguments, got ") (cat (str got) "\n"))))))))
 
 ;; Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
 ;; variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
@@ -1863,8 +1749,7 @@
 ;; plus the final packed rest list.
 (def- xa-rstl-apply-narrow (shape lead need tail proper)
   (let* ((nlead (xa-list-len lead))
-         (bnds (xa-append-fast (xa-rstl-apply-bnds lead 0 nil)
-                 (list (list '__xa_rest_apply_tail tail))))
+         (bnds (xa-append-fast (xa-rstl-apply-bnds lead 0 nil) (list (list '__xa_rest_apply_tail tail))))
          (call (xa-rstl-rebuild shape
                  (xa-append-fast (xa-rstl-apply-names lead 0 nil)
                    (xa-append-fast (xa-rstl-step-cars 0 need nil)
@@ -1891,8 +1776,7 @@
       (proper (xa-rstl-apply-wide shape lead k tl))
       (t
        (list 'let*
-         (xa-append-fast (xa-rstl-apply-bnds lead 0 nil)
-           (list (list '__xa_rest_apply_tail tl)))
+         (xa-append-fast (xa-rstl-apply-bnds lead 0 nil) (list (list '__xa_rest_apply_tail tl)))
          (xa-rstl-apply-guard
            (xa-rstl-apply-wide shape (xa-rstl-apply-names lead 0 nil) k '__xa_rest_apply_tail)
            nil))))))
@@ -1922,7 +1806,7 @@
 (def- xa-rstl-list (xs rmap kstk)
   (if (null (pairp xs))
     (xa-rstl-cont nil kstk)
-    (xa-rstl-expr (car xs) rmap (cons (list 0 nil (cdr xs) rmap) kstk))))
+    (xa-rstl-expr (car xs) rmap (xa-cl4 0 nil (cdr xs) rmap kstk))))
 
 ;; Rewrites the callee of a `funcall`/`apply`, where a `&rest` lambda name or literal is a legal operand.
 (def- xa-rstl-callee (e rmap kstk)
@@ -1944,20 +1828,15 @@
          (pre0 (list (car e) (xa-rstl-strip-params ps)))
          (pre1 (if (car sig) (xa-append-fast pre0 (list '-> (nth 1 sig))) pre0))
          (pre (if (nth 2 sig) (xa-append-fast pre1 (list (nth 3 sig))) pre1)))
-    (xa-rstl-list (nth 4 sig) (xa-rstl-mask-binders ps rmap)
-      (cons (list 1 pre) kstk))))
+    (xa-rstl-list (nth 4 sig) (xa-rstl-mask-binders ps rmap) (xa-cl2 1 pre kstk))))
 
 ;; The `n`-th tail of a list, or `nil` when the list is shorter (used to reach a `&rest` tail).
-(def- xa-nth-cdr-safe (n xs)
-  (cond
-    ((<= n 0) xs)
-    ((pairp xs) (xa-nth-cdr-safe (- n 1) (cdr xs)))
-    (t nil)))
+(def- xa-nth-cdr-safe (n xs) (cond ((<= n 0) xs) ((pairp xs) (xa-nth-cdr-safe (- n 1) (cdr xs))) (t nil)))
 
 ;; Rewrites `let`/`let*` bindings left to right, threading `&rest` lambda bindings into the body scope.
 (def- xa-rstl-let (hd bnds body rmap-init rmap-body star kstk)
   (if (null (pairp bnds))
-    (xa-rstl-list body rmap-body (cons (list 1 (list hd nil)) kstk))
+    (xa-rstl-list body rmap-body (xa-cl2 1 (list hd nil) kstk))
     (let ((b0 (car bnds)))
       (xa-rstl-init (nth 1 b0) rmap-init
         (cons (list 2 hd nil (cdr bnds) body rmap-init rmap-body star (car b0)
@@ -1976,8 +1855,7 @@
 ;; Fixed-parameter count a `let`/`let*` initializer declares, seen through the `__xa_uniq` tag a typed
 ;; binder adds, or `-1` when the initializer is not a `&rest` lambda.
 (def- xa-rstl-init-ridx (e)
-  (let ((k (xa-rstl-lam-ridx e)))
-    (if (>= k 0) k (xa-rstl-lam-ridx (xa-rstl-uniq-inner e)))))
+  (let ((k (xa-rstl-lam-ridx e))) (if (>= k 0) k (xa-rstl-lam-ridx (xa-rstl-uniq-inner e)))))
 
 ;; Rewrites a `let` binding initializer, where a `&rest` lambda literal is a legal right-hand side, both
 ;; bare and inside the `__xa_uniq` tag a typed binder wraps it in.
@@ -1986,8 +1864,7 @@
     (cond
       ((>= (xa-rstl-lam-ridx e) 0) (xa-rstl-lambda e rmap kstk))
       ((>= (xa-rstl-lam-ridx inner) 0)
-       (xa-rstl-lambda inner rmap
-         (cons (list 9 (list (car e) (nth 1 e)) (list (nth 3 e))) kstk)))
+       (xa-rstl-lambda inner rmap (xa-cl3 9 (list (car e) (nth 1 e)) (list (nth 3 e)) kstk)))
       (t (xa-rstl-expr e rmap kstk)))))
 
 ;; Binds one `let`/`let*` variable in the body scope: a `&rest` lambda initializer records its fixed
@@ -2006,8 +1883,7 @@
     (let ((cl (car todo)))
       (if (null (pairp cl))
         (xa-rstl-case-cls pfx (cons cl done) (cdr todo) rmap kstk)
-        (xa-rstl-list (cdr cl) rmap
-          (cons (list 5 pfx done (cdr todo) rmap (car cl)) kstk))))))
+        (xa-rstl-list (cdr cl) rmap (cons (list 5 pfx done (cdr todo) rmap (car cl)) kstk))))))
 
 ;; Rewrites `cond` clauses, where the test and every body form is an ordinary expression.
 (def- xa-rstl-cond-cls (pfx done todo rmap kstk)
@@ -2016,14 +1892,11 @@
     (let ((cl (car todo)))
       (if (null (pairp cl))
         (xa-rstl-cond-cls pfx (cons cl done) (cdr todo) rmap kstk)
-        (xa-rstl-list cl rmap (cons (list 7 pfx done (cdr todo) rmap) kstk))))))
+        (xa-rstl-list cl rmap (xa-cl5 7 pfx done (cdr todo) rmap kstk))))))
 
 ;; Fixed-parameter count of a `funcall`/`apply` callee expression, or `-1` when it is not variadic.
 (def- xa-rstl-callee-k (e rmap)
-  (cond
-    ((symbolp e) (xa-rstl-k (xa-rstl-get (str e) rmap)))
-    ((pairp e) (xa-rstl-lam-ridx e))
-    (t -1)))
+  (cond ((symbolp e) (xa-rstl-k (xa-rstl-get (str e) rmap))) ((pairp e) (xa-rstl-lam-ridx e)) (t -1)))
 
 ;; Call shape a rewritten variadic callee rebuilds into: a direct call for a module function named by a
 ;; symbol, otherwise a shadow-proof `funcall` on the closure value.
@@ -2039,10 +1912,7 @@
   (if (null (pairp steps))
     t
     (let* ((s (car steps))
-           (nm (cond
-                 ((symbolp s) (str s))
-                 ((and (pairp s) (symbolp (car s))) (str (car s)))
-                 (t nil))))
+           (nm (cond ((symbolp s) (str s)) ((and (pairp s) (symbolp (car s))) (str (car s))) (t nil))))
       (if (and (not (null nm)) (>= (xa-rstl-k (xa-rstl-get nm rmap)) 0))
         (error (cat "Type error: &rest function " (cat nm " cannot be a ->> pipeline step")))
         (xa-rstl-thread-chk (cdr steps) rmap)))))
@@ -2053,9 +1923,7 @@
 (def- xa-rstl-expr (e rmap kstk)
   (cond
     ((symbolp e)
-     (if (>= (xa-rstl-k (xa-rstl-get (str e) rmap)) 0)
-       (xa-rstl-escape-err)
-       (xa-rstl-cont e kstk)))
+     (if (>= (xa-rstl-k (xa-rstl-get (str e) rmap)) 0) (xa-rstl-escape-err) (xa-rstl-cont e kstk)))
     ((null (pairp e)) (xa-rstl-cont e kstk))
     ((null (xa-asm-proper-list-p e)) (xa-rstl-cont e kstk))
     ((>= (xa-rstl-lam-ridx (car e)) 0)
@@ -2066,8 +1934,7 @@
 
 ;; True when a name is bound by an enclosing binder or masked as a module definition, so a head spelled
 ;; `funcall` or `apply` names that value instead of the builtin.
-(def- xa-rstl-shadowed-p (nm rmap)
-  (not (null (xa-sb-get nm rmap))))
+(def- xa-rstl-shadowed-p (nm rmap) (not (null (xa-sb-get nm rmap))))
 
 ;; Dispatches one compound form: `quote` and `#(...)` literals are data and stay untouched, binding forms
 ;; rescope the rest map, an unshadowed `funcall`/`apply` resolves its callee first, and every other head
@@ -2085,14 +1952,13 @@
     ((and (or (equal hn "let") (equal hn "let*")) (pairp args))
      (xa-rstl-let hd (car args) (cdr args) rmap rmap (equal hn "let*") kstk))
     ((and (or (equal hn "bind") (equal hn "mv-let")) (pairp args) (pairp (cdr args)))
-     (xa-rstl-expr (nth 1 args) rmap
-       (cons (list 6 hd (car args) (cdr (cdr args)) rmap) kstk)))
+     (xa-rstl-expr (nth 1 args) rmap (xa-cl5 6 hd (car args) (cdr (cdr args)) rmap kstk)))
     ((and (equal hn "case") (pairp args))
-     (xa-rstl-expr (car args) rmap (cons (list 4 hd (cdr args) rmap) kstk)))
+     (xa-rstl-expr (car args) rmap (xa-cl4 4 hd (cdr args) rmap kstk)))
     ((equal hn "cond") (xa-rstl-cond-cls (list hd) nil args rmap kstk))
     ((equal hn "->>")
      (let ((_ok (xa-rstl-thread-chk (if (pairp args) (cdr args) nil) rmap)))
-       (xa-rstl-list args rmap (cons (list 1 (list hd)) kstk))))
+       (xa-rstl-list args rmap (xa-cl2 1 (list hd) kstk))))
     ((and (or (equal hn "funcall") (equal hn "apply")) (pairp args)
        (null (xa-rstl-shadowed-p hn rmap))
        (>= (xa-rstl-callee-k (car args) rmap) 0)
@@ -2102,35 +1968,32 @@
     (t
      (let ((k (xa-rstl-k (xa-rstl-get hn rmap))))
        (if (< k 0)
-         (xa-rstl-list args rmap (cons (list 1 (list hd)) kstk))
-         (xa-rstl-list args rmap (cons (list 3 (cons "d" hd) k nil rmap) kstk)))))))
+         (xa-rstl-list args rmap (xa-cl2 1 (list hd) kstk))
+         (xa-rstl-list args rmap (xa-cl5 3 (cons "d" hd) k nil rmap kstk)))))))
 
 ;; Continuation handler rebuilding each rewritten form and packing the variadic call sites.
 (def- xa-rstl-cont (val kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0)
-         (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+         (let ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null (pairp todo))
              (xa-rstl-cont (reverse ndone) rem)
-             (xa-rstl-expr (car todo) (nth 3 fr) (cons (list 0 ndone (cdr todo) (nth 3 fr)) rem)))))
+             (xa-rstl-expr (car todo) (nth 3 fr) (xa-cl4 0 ndone (cdr todo) (nth 3 fr) rem)))))
         ((equal kind 1) (xa-rstl-cont (xa-append-fast (nth 1 fr) val) rem))
         ((equal kind 2)
          (let* ((hd (nth 1 fr))
                 (bvar (nth 8 fr))
-                (ndone (cons (list bvar val) (nth 2 fr)))
+                (ndone (xa-cl2 bvar val (nth 2 fr)))
                 (btodo (nth 3 fr))
                 (body (nth 4 fr))
                 (star (nth 7 fr))
                 (nbody-map (xa-rstl-bind-var bvar (nth 9 fr) (nth 6 fr)))
                 (ninit-map (if star nbody-map (nth 5 fr))))
            (if (null (pairp btodo))
-             (xa-rstl-list body nbody-map (cons (list 1 (list hd (reverse ndone))) rem))
+             (xa-rstl-list body nbody-map (xa-cl2 1 (list hd (reverse ndone)) rem))
              (xa-rstl-init (nth 1 (car btodo)) ninit-map
                (cons (list 2 hd ndone (cdr btodo) body ninit-map nbody-map star (car (car btodo))
                        (xa-rstl-init-ridx (nth 1 (car btodo))))
@@ -2141,24 +2004,20 @@
              (xa-rstl-mk-call (nth 1 fr) val (nth 2 fr))
              (xa-rstl-mk-apply (nth 1 fr) val (nth 2 fr) (nth 4 fr)))
            rem))
-        ((equal kind 4)
-         (xa-rstl-case-cls (list (nth 1 fr) val) nil (nth 2 fr) (nth 3 fr) rem))
+        ((equal kind 4) (xa-rstl-case-cls (list (nth 1 fr) val) nil (nth 2 fr) (nth 3 fr) rem))
         ((equal kind 5)
          (xa-rstl-case-cls (nth 1 fr) (cons (cons (nth 5 fr) val) (nth 2 fr)) (nth 3 fr) (nth 4 fr) rem))
         ((equal kind 6)
          (xa-rstl-list (nth 3 fr) (xa-rstl-mask-binders (nth 2 fr) (nth 4 fr))
-           (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem)))
-        ((equal kind 7)
-         (xa-rstl-cond-cls (nth 1 fr) (cons val (nth 2 fr)) (nth 3 fr) (nth 4 fr) rem))
+           (xa-cl2 1 (list (nth 1 fr) (nth 2 fr) val) rem)))
+        ((equal kind 7) (xa-rstl-cond-cls (nth 1 fr) (cons val (nth 2 fr)) (nth 3 fr) (nth 4 fr) rem))
         ((equal kind 8)
          (xa-rstl-list (nth 1 fr) (nth 2 fr)
-           (cons (list 3 (xa-rstl-callee-shape (nth 5 fr) val (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 2 fr)) rem)))
-        (t
-         (xa-rstl-cont (xa-append-fast (nth 1 fr) (cons val (nth 2 fr))) rem))))))
+           (xa-cl5 3 (xa-rstl-callee-shape (nth 5 fr) val (nth 2 fr)) (nth 3 fr) (nth 4 fr) (nth 2 fr) rem)))
+        (t (xa-rstl-cont (xa-append-fast (nth 1 fr) (cons val (nth 2 fr))) rem))))))
 
 ;; Rewrites one top-level expression or function body form list.
-(def- xa-rstl-body (body rmap)
-  (xa-rstl-list body rmap nil))
+(def- xa-rstl-body (body rmap) (xa-rstl-list body rmap nil))
 
 ;; Collects variadic functions as rest-map entries keyed by function name, reading the fixed-parameter
 ;; counts `xa-scan-record-rest` (own definitions) and `xa-xif-apply-sig-if` (imported sibling signatures)
@@ -2167,8 +2026,7 @@
 (def- xa-rstl-collect (names st0 acc)
   (if (null names)
     acc
-    (let* ((fn (car names))
-           (rhit (xa-sb-get (cat " ?rest:" fn) st0)))
+    (let* ((fn (car names)) (rhit (xa-sb-get (cat " ?rest:" fn) st0)))
       (xa-rstl-collect (cdr names) st0
         (cond
           ((not (null rhit)) (xa-sb-put fn (cons (cdr rhit) nil) acc))
@@ -2235,9 +2093,7 @@
     (t (xa-rstl-has-rest-loop stk))))
 
 ;; True for a `(quote ...)` or `(__xa_vec_lit ...)` literal, whose contents are data rather than code.
-(def- xa-rstl-datum-form-p (e)
-  (let ((h (car e)))
-    (or (eq h 'quote) (eq h '__xa_vec_lit))))
+(def- xa-rstl-datum-form-p (e) (let ((h (car e))) (or (eq h 'quote) (eq h '__xa_vec_lit))))
 
 ;; True when any function body or top-level form still contains a `&rest` lambda.
 (def- xa-rstl-any-lam-rest-p (names funs tops)
@@ -2255,8 +2111,7 @@
 (def- xa-rstl-fn-loop (names funs rmap)
   (if (null names)
     funs
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs)))
+    (let* ((fn (car names)) (frec (xa-sb-get-val fn funs)))
       (if (null frec)
         (xa-rstl-fn-loop (cdr names) funs rmap)
         (let* ((ps (xa-rstl-strip-params (nth 2 frec)))
@@ -2318,8 +2173,7 @@
       (if (and (pairp it) (symbolp (car it))
             (let ((h (string-downcase (str (car it))))) (or (equal h "def") (equal h "defun"))))
         (xa-chk-trait-args (cdr args) (cons (cons it t) rem))
-        (let ((_dok (xa-chk-decl-loop (list it))))
-          (xa-chk-trait-args (cdr args) rem))))))
+        (let ((_dok (xa-chk-decl-loop (list it)))) (xa-chk-trait-args (cdr args) rem))))))
 
 ;; Counts the `!`-prefixed effect parameters of one declaration's type-parameter list.
 (def- xa-gtyp-ev-neff (tps n)

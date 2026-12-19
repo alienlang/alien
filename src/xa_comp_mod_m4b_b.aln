@@ -63,9 +63,7 @@
                   (xa-rev-prepend q-extra
                     (cons "rt_cstr_to_num" (cons "rt_f64_box" (cons "rt_w2p_alloc_vec_nil"
                       (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil)))))))
-           (roots (if cli-main-p
-                    er0
-                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 er0 cmp-any-p)))
+           (roots (if cli-main-p er0 (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 er0 cmp-any-p)))
            (daemon-p (xa-air-m4b-daemon-export-p cmod0b))
            (all-zero-p (and (not cli-main-p) (xa-air-m4b-exports-all-zero-p cmod0b)))
            (has-repl-p (and (not cli-main-p) (xa-air-m4b-exports-has-repl-step-p cmod0b)))
@@ -118,8 +116,7 @@
              (kept (if (null v1) nil (xa-air-m4b-tmpl-kept rnames v1 recs nil))))
         (cond
           ((< (xa-list-len kept) 2) nil)
-          ((null prep)
-           (list (xa-comp-rt-live-data-select v1) kept nil nil v1))
+          ((null prep) (list (xa-comp-rt-live-data-select v1) kept nil nil v1))
           (t
            ;; The preparation parsed and scanned every candidate record: keep the live ones and their closure lists.
            (let ((live (xa-air-rt-live-data-items (at prep 1) v1 nil nil)))
@@ -290,11 +287,9 @@
 (def xa-air-m4b-stage1-user-mt-fpc (forms caps-str shk pure o2 mt-opts preempt-p fp-contract) (!jit !io !try)
   (xa-air-m4b-stage1-user-mt-fpc-on forms caps-str shk pure o2 mt-opts preempt-p fp-contract nil))
 ;; Abort before emission if user AIR violates the module verifier's unprivileged rules.
-(def xa-air-m4b-verify-user (lmod)
-  (xa-air-m4b-require-verified (xa-air-verify-mod-opts lmod nil)))
+(def xa-air-m4b-verify-user (lmod) (xa-air-m4b-require-verified (xa-air-verify-mod-opts lmod nil)))
 ;; Convert a verifier failure into a compiler diagnostic before any user code emission.
-(def xa-air-m4b-require-verified (res)
-  (if (car res) t (error (xa-air-drv-join-errs (nth 1 res) ""))))
+(def xa-air-m4b-require-verified (res) (if (car res) t (error (xa-air-drv-join-errs (nth 1 res) ""))))
 ;; Collect exact x86-64 initializer runtime roots required by AIR functions `lfuncs` and module data `mod-data`.
 (def- xa-air-m4b-mod-init-roots (lfuncs mod-data)
   (xa-air-rt-scan-mod-data-roots mod-data t
@@ -421,13 +416,10 @@
 (def- xa-air-m4b-sexp-has-jit-bi-p (stk)
   (if (null stk)
     nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
-        ((symbolp x)
-         (if (xa-air-m4b-jit-bi-name-p (str x)) t (xa-air-m4b-sexp-has-jit-bi-p rem)))
-        ((pairp x)
-         (xa-air-m4b-sexp-has-jit-bi-p (cons (car x) (cons (cdr x) rem))))
+        ((symbolp x) (if (xa-air-m4b-jit-bi-name-p (str x)) t (xa-air-m4b-sexp-has-jit-bi-p rem)))
+        ((pairp x) (xa-air-m4b-sexp-has-jit-bi-p (cons (car x) (cons (cdr x) rem))))
         (t (xa-air-m4b-sexp-has-jit-bi-p rem))))))
 ;; Check whether any binder LHS in a `let`/`let*`/`par-let` binding list shadows a JIT builtin name, pushing RHS expressions onto `stk`.
 (def- xa-air-m4b-scan-let-bnds (bnds stk)
@@ -455,15 +447,12 @@
 (def- xa-air-m4b-expr-jit-scan (stk found)
   (if (null stk)
     found
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (if (not (pairp x))
         (xa-air-m4b-expr-jit-scan rem found)
-        (let ((hd (car x))
-              (tl (cdr x)))
+        (let ((hd (car x)) (tl (cdr x)))
           (cond
-            ((not (symbolp hd))
-             (xa-air-m4b-expr-jit-scan (cons hd (xa-air-l-rcc-push-all tl rem)) found))
+            ((not (symbolp hd)) (xa-air-m4b-expr-jit-scan (cons hd (xa-air-l-rcc-push-all tl rem)) found))
             ((eq hd 'quote) (xa-air-m4b-expr-jit-scan rem found))
             ((and (or (eq hd 'let) (eq hd 'let*) (eq hd 'par-let)) (pairp tl))
              (let ((br (xa-air-m4b-scan-let-bnds (car tl) (xa-air-l-rcc-push-all (cdr tl) rem))))
@@ -475,8 +464,7 @@
             ((and (eq hd 'match) (pairp tl))
              (let ((mr (xa-air-m4b-scan-let-bnds (cdr tl) (cons (car tl) rem))))
                (if (car mr) nil (xa-air-m4b-expr-jit-scan (cdr mr) found))))
-            ((eq hd 'cond)
-             (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-cond-cls tl rem) found))
+            ((eq hd 'cond) (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-cond-cls tl rem) found))
             ((and (eq hd 'case) (pairp tl))
              (xa-air-m4b-expr-jit-scan (xa-air-m4b-push-case-cls (cdr tl) (cons (car tl) rem)) found))
             (t
@@ -490,10 +478,8 @@
 (def- xa-air-m4b-defuns-jit-call-p (names funs)
   (if (null names)
     nil
-    (let* ((frec (cdr (xa-sb-get (car names) funs)))
-           (pnames (xa-be-leaf-sp-ty-list (nth 2 frec) nil)))
-      (if (and (not (xa-air-m4b-sexp-has-jit-bi-p pnames))
-               (xa-air-m4b-expr-jit-scan (nth 3 frec) nil))
+    (let* ((frec (cdr (xa-sb-get (car names) funs))) (pnames (xa-be-leaf-sp-ty-list (nth 2 frec) nil)))
+      (if (and (not (xa-air-m4b-sexp-has-jit-bi-p pnames)) (xa-air-m4b-expr-jit-scan (nth 3 frec) nil))
         t
         (xa-air-m4b-defuns-jit-call-p (cdr names) funs)))))
 ;; Conservative zero-false-positive pre-JIT check on `cmod0`: true if a JIT host entrypoint is defined or an unshadowed JIT builtin call exists.
@@ -517,8 +503,7 @@
 (def- xa-air-m4b-ops-jit-p (ops)
   (if (null ops)
     nil
-    (let* ((o (car ops))
-           (tg (if (pairp o) (car o) nil)))
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
       (cond
         ((and (eq tg 'imm-sym)
               (let ((s (str (nth 1 o))))
@@ -539,8 +524,7 @@
 (def- xa-air-m4b-blks-jit-p (blks i n)
   (if (fx>= i n)
     nil
-    (let* ((b (at blks i))
-           (ins (xa-air-blk-insts b)))
+    (let* ((b (at blks i)) (ins (xa-air-blk-insts b)))
       (if (or (xa-air-m4b-insts-jit-p ins 0 (vec-len ins))
               (xa-air-m4b-ops-jit-p (xa-air-term-args (xa-air-blk-term b))))
         t
@@ -549,10 +533,8 @@
 (def- xa-air-m4b-hfuncs-jit-p (fns)
   (if (null fns)
     nil
-    (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn)))
-      (if (or (xa-air-rt-jit-fn-name-p (xa-air-fn-name fn))
-              (xa-air-m4b-blks-jit-p blks 0 (vec-len blks)))
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
+      (if (or (xa-air-rt-jit-fn-name-p (xa-air-fn-name fn)) (xa-air-m4b-blks-jit-p blks 0 (vec-len blks)))
         t
         (xa-air-m4b-hfuncs-jit-p (cdr fns))))))
 ;; Parallel fused worker compiling a slice of already-lowered AIR-H functions (H-opt -> H2L -> L-opt -> BE -> stream).
@@ -779,9 +761,7 @@
          (cons (xa-air-vec-from-loop rv 2 (fx+ n 2) nil) (at rv 1)))))))
 ;; Tag every task of `tasks[0..i]` with `tag`, preserving order.
 (def- xa-air-m4b-tag-tasks-loop (tasks tag i acc)
-  (if (fx< i 0)
-    acc
-    (xa-air-m4b-tag-tasks-loop tasks tag (fx- i 1) (cons (cons tag (at tasks i)) acc))))
+  (if (fx< i 0) acc (xa-air-m4b-tag-tasks-loop tasks tag (fx- i 1) (cons (cons tag (at tasks i)) acc))))
 ;; Splits the leading `n` elements off `xs` in original order, returning `(cons taken rest)`.
 (def- xa-air-m4b-take-n (xs (n i64) acc)
   (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs)
@@ -790,10 +770,7 @@
 ;; non-digit, signed-i64 overflow, or 0 yields 1 total worker; 1..4 returns that low-worker cap; > 4 returns 0 (uncapped).
 (def xa-air-m4b-parse-pool-cap ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
-    (cond
-      ((fx= acc 0) 1)
-      ((fx<= acc 4) acc)
-      (t 0))
+    (cond ((fx= acc 0) 1) ((fx<= acc 4) acc) (t 0))
     (let ((ch (char-code-at s i)))
       (if (or (fx< ch 48) (fx> ch 57))
         1
@@ -818,11 +795,8 @@
 (def- xa-air-m4b-low-workers-n () -> i64 (!fs-ro !try)
   (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
     (if (and (eq (at pr 0) 'ok) (stringp (at pr 1)))
-      (let* ((env (at pr 1))
-             (v1 (xa-be-wasm-env-find env 0 (len env) "ALIEN_POOL_MAX_WORKERS=" 23)))
-        (if (and (stringp v1) (fx> (len v1) 0))
-          (xa-air-m4b-parse-pool-cap v1 0 (len v1) 0)
-          0))
+      (let* ((env (at pr 1)) (v1 (xa-be-wasm-env-find env 0 (len env) "ALIEN_POOL_MAX_WORKERS=" 23)))
+        (if (and (stringp v1) (fx> (len v1) 0)) (xa-air-m4b-parse-pool-cap v1 0 (len v1) 0) 0))
       1)))
 ;; Merges `res-vec[lo..hi)` directly into `(cmod . sst)` with leading pad `pad`, releasing `res-vec` on return.
 (def- xa-air-m4b-merge-wave (res-vec (lo i64) (hi i64) cmod sst (pad i64))
@@ -1060,8 +1034,7 @@
 ;; AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
 ;; an inlined site leaves behind are merged or fall through after legalization).
 (def- xa-air-m4b-fn-insts (fn)
-  (let ((bs (xa-air-fn-blocks fn)))
-    (xa-air-opt-h-inline-count-insts-blks bs 0 (vec-len bs) 0)))
+  (let ((bs (xa-air-fn-blocks fn))) (xa-air-opt-h-inline-count-insts-blks bs 0 (vec-len bs) 0)))
 ;; Summed AIR-H instruction count of `fns`.
 (def xa-air-m4b-fns-insts (fns acc)
   (if (null fns) acc (xa-air-m4b-fns-insts (cdr fns) (fx+ acc (xa-air-m4b-fn-insts (car fns))))))
@@ -1129,8 +1102,7 @@
 (def- xa-air-m4b-inl-put-edits (edits (emap !map)) -> !map
   (if (null edits)
     emap
-    (let ((e (car edits)))
-      (xa-air-m4b-inl-put-edits (cdr edits) (put emap (car e) (cdr e))))))
+    (let ((e (car edits))) (xa-air-m4b-inl-put-edits (cdr edits) (put emap (car e) (cdr e))))))
 ;; Merge all parallel local-inlining worker edit lists in `rv[i..n)` into one `!map`.
 (def- xa-air-m4b-inl-collect-edits (rv (i i64) (n i64) (emap !map)) -> !map
   (if (fx>= i n)
@@ -1166,8 +1138,7 @@
 (def- xa-air-m4b-inl-cands-tasks (funcs (i i64) (k i64) (q i64) (r i64) data-kinds rets-map acc)
   (if (fx>= i k)
     (xa-air-list-to-vec (reverse acc))
-    (let* ((sz (if (fx< i r) (fx+ q 1) q))
-           (pr (xa-be-a64-par-take-drop funcs sz nil)))
+    (let* ((sz (if (fx< i r) (fx+ q 1) q)) (pr (xa-be-a64-par-take-drop funcs sz nil)))
       (xa-air-m4b-inl-cands-tasks (cdr pr) (fx+ i 1) k q r data-kinds rets-map
         (cons (list (car pr) data-kinds rets-map) acc)))))
 ;; `pmap-vec` worker returning only the eligible `(name . fn)` pairs for one candidate-screening slice.
@@ -1234,11 +1205,7 @@
     (list (reverse acc) room changed ev)
     (let* ((fn (car fns))
            (hit (if (fx> room 0) (get emap idx) nil))
-           (nf
-             (cond
-               ((null hit) nil)
-               (on-p (car hit))
-               (t hit)))
+           (nf (cond ((null hit) nil) (on-p (car hit)) (t hit)))
            (spl-ks (if (and on-p (pairp hit)) (cdr hit) nil))
            (bs (if (null nf) nil (xa-air-fn-blocks fn)))
            (take (and (not (null nf)) (eq loops (xa-air-ptw-has-loop-p bs 0 (vec-len bs)))))
@@ -1622,8 +1589,7 @@
                      (xa-air-mod-attrs lmod0))))
          (bclo-tbl
            (cond
-             ((null (if on-p (nth 1 opt-res) (cdr opt-res)))
-              (xa-air-rt-bclo-table))
+             ((null (if on-p (nth 1 opt-res) (cdr opt-res))) (xa-air-rt-bclo-table))
              (on-p (nth 1 opt-res))
              (t (cdr opt-res))))
          (bclo-refs0 (xa-air-m4b-collect-bclo-refs-tbl lmod0b cmod0b bclo-tbl))
@@ -1685,8 +1651,7 @@
 ;; A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
 (def xa-compile-air-elf-verified (forms caps-str shk prof pure o2 contracts trace-fn a64 dbg) (!jit !io !fs !try)
   (cond
-    ((null (xa-cli-verify-ir-p))
-     (error "Missing --verify-ir for the verified ELF entry"))
+    ((null (xa-cli-verify-ir-p)) (error "Missing --verify-ir for the verified ELF entry"))
     ((and a64 dbg) (xa-compile-air-a64-elf-dbg forms caps-str shk prof pure o2 contracts trace-fn dbg))
     (a64 (xa-be-a64-build-elf-from-air-opts forms caps-str shk prof pure o2 contracts trace-fn))
     (dbg (xa-compile-air-m4b-elf-dbg forms caps-str shk prof pure o2 contracts trace-fn dbg))
@@ -1728,12 +1693,10 @@
       (xa-compile-air-m4b-cmod-elf cmod nil) "O1" "x86-64-linux" "m4b")))
 ;; Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary (string <= 32 MiB, or chunk list > 32 MiB).
 (def xa-compile-air-m4b-elf (forms) (!jit !io !fs !try)
-  (let ((packed (xa-compile-air-m4b-elf-packed forms)))
-    (xa-chunks-to-hex-safe (cdr packed))))
+  (let ((packed (xa-compile-air-m4b-elf-packed forms))) (xa-chunks-to-hex-safe (cdr packed))))
 ;; Portable `--compile-daemon` prefix hook (looked up by name by `rt_cli_run_comp_daemon`): M4b builds need
 ;; no prebuilt runtime prefix, so the cached per-daemon prefix is nil.
-(def xa-daemon-prefix ()
-  nil)
+(def xa-daemon-prefix () nil)
 ;; Portable `--compile-daemon` compile hook: strictly `!fs-ro`, calls the read-only core directly with `on-p = nil`.
 (def xa-daemon-compile (forms _pfx) (!jit !io !fs-ro !try)
   (xa-compile-air-m4b-elf-full-prof-core forms "all" t nil t nil nil nil nil))
@@ -1997,7 +1960,7 @@
     (if (vec-ref iv 2)
       (let ((kw (xa-air-opt-loop-pre-b0-imm lp iv fx)))
         (if (null kw)
-          (xa-air-opt-loop-emit ms "lv_b0" "i64" "l.val.bits" (list a0) fx)
+          (xa-air-opt-le1 ms "lv_b0" "i64" "l.val.bits" a0 fx)
           (cons (list 'imm-i kw) ms)))
       (cons a0 ms))))
 ;; Resolve constant tagged fixnum word `(* k 8)` from the loop preheader's edge argument for a tagged IV, else nil.
@@ -2025,8 +1988,7 @@
   (cond
     ((null ops) nil)
     ((and (pairp (car ops)) (eq (car (car ops)) 'blk-ref) (equal (nth 1 (car ops)) hnm))
-     (let ((ea (nth 2 (car ops))))
-       (if (fx< idx (xa-list-len ea)) (nth idx ea) nil)))
+     (let ((ea (nth 2 (car ops)))) (if (fx< idx (xa-list-len ea)) (nth idx ea) nil)))
     ((and (pairp (car ops)) (eq (car (car ops)) 'sw-arm))
      (xa-air-opt-loop-find-edge-arg (cons (nth 2 (car ops)) (cdr ops)) hnm idx))
     (t (xa-air-opt-loop-find-edge-arg (cdr ops) hnm idx))))
@@ -2171,8 +2133,7 @@
 ;; True when any block in `blks` jumps to `b0n` (i.e., block 0 is a loop header needing a pre-entry block).
 (def- xa-air-pwf-ptw-b0-reentered-p (blks b nb b0n)
   (if (fx>= b nb) nil
-    (let* ((term (xa-air-blk-term (vec-ref blks b)))
-           (targs (if (null term) nil (xa-air-term-args term))))
+    (let* ((term (xa-air-blk-term (vec-ref blks b))) (targs (if (null term) nil (xa-air-term-args term))))
       (if (xa-air-pwf-ptw-ops-hit-blk-p targs b0n) t (xa-air-pwf-ptw-b0-reentered-p blks (fx+ b 1) nb b0n)))))
 ;; Build pre-entry params `ptwc_0..`, materialized `(h.const (i k))` insts for constant-fixnum entry args, and jump args.
 ;; Returns `(list params insts vars changed)` so `ptwc_pre0` is non-empty and passes literal `h.const` into block 0.
@@ -2217,8 +2178,7 @@
     (t (xa-air-pwf-ptw-ops-hit-blk-p (cdr ops) b0n))))
 ;; Push vector elements `i..n-1` of a static `mod-data` payload onto worklist `wl`.
 (def xa-air-pwf-ptw-esc-push-vec (v (i i64) (n i64) wl)
-  (if (fx>= i n) wl
-    (xa-air-pwf-ptw-esc-push-vec v (fx+ i 1) n (cons (vec-ref v i) wl))))
+  (if (fx>= i n) wl (xa-air-pwf-ptw-esc-push-vec v (fx+ i 1) n (cons (vec-ref v i) wl))))
 ;; Tail-recursive worklist scan marking any symbol/string inside a static `mod-data` payload as escaped.
 ;; Fails closed by returning `'overflow` if `fuel` runs out while `wl` is still non-empty (never returns a partial map).
 (def- xa-air-pwf-ptw-esc-wl (wl esc (fuel i64))
@@ -2251,9 +2211,7 @@
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (pt (xa-air-v-param-type p)) (pf (xa-air-v-param-facts p))
            (hit (if (equal (str pt) "val") (get cam (cat orig (cat "#" (str idx)))) nil)))
       (if (and (pairp hit) (eq (car hit) t))
-        (let* ((k (cdr hit))
-               (f1 (xa-air-opt-facts-add pf "fix"))
-               (f2 (cons (list "range" k k) f1)))
+        (let* ((k (cdr hit)) (f1 (xa-air-opt-facts-add pf "fix")) (f2 (cons (list "range" k k) f1)))
           (xa-air-pwf-ptw-tag-cparams (cdr ps) (fx+ idx 1) orig cam (cons (list pn pt f2) acc) t))
         (xa-air-pwf-ptw-tag-cparams (cdr ps) (fx+ idx 1) orig cam (cons p acc) chg)))))
 ;; Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
@@ -2331,8 +2289,7 @@
   (if (or (null wl) (fx<= budget 0)) sel
     (let* ((fn (get fmap (car wl))))
       (if (null fn) (xa-air-pwf-ptw-fwd-bfs (cdr wl) fmap sel budget)
-        (let* ((blks (xa-air-fn-blocks fn))
-               (cs (xa-air-pwf-ptw-h-cs-blks blks 0 (vec-len blks) nil)))
+        (let* ((blks (xa-air-fn-blocks fn)) (cs (xa-air-pwf-ptw-h-cs-blks blks 0 (vec-len blks) nil)))
           (xa-air-pwf-ptw-fwd-push cs (cdr wl) fmap sel budget))))))
 ;; Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
 (def- xa-air-pwf-ptw-fwd-push (cs wl fmap sel budget)
@@ -2455,9 +2412,7 @@
           (cons vn off))))))
 ;; Resolve SSA variable `vn` through `am` and commutative var+var `a2m` into `(root-key . k)` with `|8*k| <= 32768`.
 (def- xa-air-opt-l-cks-resolve (vn am a2m)
-  (let* ((c0 (xa-air-opt-l-cks-chase vn am 0 8))
-         (v0 (car c0)) (o0 (cdr c0))
-         (p2 (get a2m v0)))
+  (let* ((c0 (xa-air-opt-l-cks-chase vn am 0 8)) (v0 (car c0)) (o0 (cdr c0)) (p2 (get a2m v0)))
     (if (null p2)
       (cons v0 (/ o0 8))
       (let* ((ca (xa-air-opt-l-cks-chase (car p2) am 0 8))
@@ -2526,8 +2481,7 @@
     (t (xa-air-opt-l-cks-fh0 (cdr cblks) fh fblk (cons (car cblks) rest)))))
 ;; Build block-index map `blk-name -> i` across vector `cvec[i..n)`.
 (def- xa-air-opt-l-cks-bidx ((cvec vec) (i i64) (n i64) m)
-  (if (fx>= i n) m
-    (xa-air-opt-l-cks-bidx cvec (fx+ i 1) n (put m (xa-air-blk-name (vec-ref cvec i)) i))))
+  (if (fx>= i n) m (xa-air-opt-l-cks-bidx cvec (fx+ i 1) n (put m (xa-air-blk-name (vec-ref cvec i)) i))))
 ;; Walk `rpo` inheriting dominating `base-m` from each block's immediate dominator (`idom`), rewriting ONLY blocks
 ;; dominated by the loop guard's continuing arm `cg` (never pre-guard header blocks where `iv == limit`).
 (def- xa-air-opt-l-cks-rpo (rpo (cvec vec) idom (cg i64) bnds am a2m obm rwm)
@@ -2602,8 +2556,7 @@
         (t safe-m)))))
 ;; True when `root` is provably bounded away from `INT64_MAX`/`INT64_MIN` so `root + 8*k` (`|8*k| <= 32768`) cannot wrap.
 (def- xa-air-opt-l-sar3-safe-root-p (vn safe-m valtbl)
-  (or (has safe-m vn)
-      (xa-air-opt-l-range-within-p (xa-air-v-val-facts vn valtbl) 1125899906842624)))
+  (or (has safe-m vn) (xa-air-opt-l-range-within-p (xa-air-v-val-facts vn valtbl) 1125899906842624)))
 ;; Extracts `(root-var . k)` when `ins` is `(= (d i64) (l.sar (var s) (imm-i 3)))` with `s` in `add-m` (k8 mod 8 == 0)
 ;; or directly `(s . 0)`, enabling intra-block sibling `l.loadx`/`l.storex` index displacement folding.
 (def xa-air-opt-l-idx-sar3-entry (args add-m valtbl)
@@ -2612,14 +2565,12 @@
                 (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
                 (equal (xa-air-v-op-arg1 (nth 1 args)) 3)))
     nil
-    (let* ((snm (xa-air-v-op-arg1 (nth 0 args)))
-           (hit (get add-m snm)))
+    (let* ((snm (xa-air-v-op-arg1 (nth 0 args))) (hit (get add-m snm)))
       (cond
         ((and (not (null hit)) (not (eq (car hit) 'shl)) (= (mod (cdr hit) 8) 0)
               (>= (cdr hit) -32768) (<= (cdr hit) 32768))
          (cons (car hit) (/ (cdr hit) 8)))
-        ((xa-air-v-type-is-p (xa-air-v-val-type snm valtbl) "i64")
-         (cons snm 0))
+        ((xa-air-v-type-is-p (xa-air-v-val-type snm valtbl) "i64") (cons snm 0))
         (t nil)))))
 ;; Folds a sibling `l.loadx`/`l.storex` whose index is `l.sar(l.add(root, 8*k), 3)` onto an earlier in-block
 ;; access on `(base, root)` at `idx0 = l.sar(l.add(root, 8*k0), 3)` with `0 <= k - k0 <= 511` and `nd` in `0..4095`.
@@ -2646,8 +2597,7 @@
                 (not (numberp d)) (f64p d) (not (or (fx= sc 1) (fx= sc 2) (fx= sc 4) (fx= sc 8)))
                 (and (not (fx= sc 8)) (not (xa-air-opt-l-sar3-safe-root-p (car sh) safe-m valtbl))))
           (cons nil bsar-m)
-          (let* ((key (cat (xa-air-v-op-arg1 (nth 1 args)) (cat " " (car sh))))
-                 (prev (get bsar-m key)))
+          (let* ((key (cat (xa-air-v-op-arg1 (nth 1 args)) (cat " " (car sh)))) (prev (get bsar-m key)))
             (if (null prev)
               (cons nil (put bsar-m key (cons idx-nm (cdr sh))))
               (let ((diff (- (cdr sh) (cdr prev))))
@@ -2774,8 +2724,7 @@
 (def- xa-air-m4b-find-hrel-hits (rv (i i64) (n i64) prng rel-m acc)
   (if (fx>= i n)
     (reverse acc)
-    (let* ((res (at rv i))
-           (meta (nth 4 res)))
+    (let* ((res (at rv i)) (meta (nth 4 res)))
       (xa-air-m4b-find-hrel-hits rv (fx+ i 1) n prng rel-m
         (if (xa-air-m4b-meta-hrel-hit-p meta prng rel-m) (cons i acc) acc)))))
 ;; Rebuild one `hfn` task `tk` with updated `kd-full` and `want-meta = nil` for exact hit-chunk recompilation.

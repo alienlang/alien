@@ -546,7 +546,7 @@
 
 ;; `(import <mod> :only ())` for each module of `mods`: canonical qualified access with no unqualified binding.
 (def- xa-mpp-imports (mods acc)
-  (if (null mods) (reverse acc) (xa-mpp-imports (cdr mods) (cons (list 'import (nth 1 (car mods)) ':only nil) acc))))
+  (if (null mods) (reverse acc) (xa-mpp-imports (cdr mods) (xa-cl4 'import (nth 1 (car mods)) ':only nil acc))))
 
 ;; `xs` without its first `n` elements.
 (def- xa-mpp-drop (xs n) (if (or (<= n 0) (null (pairp xs))) xs (xa-mpp-drop (cdr xs) (- n 1))))
@@ -791,7 +791,7 @@
                 (kids (xa-append-fast (xa-xme-vec-elems x) rest)))
            (if (null hit)
              (xa-xme-alias-scan kids (put seen key (cons (cons x i) ents)) (fx+ i 1) aliases)
-             (xa-xme-alias-scan kids seen (fx+ i 1) (cons (list i hit) aliases)))))
+             (xa-xme-alias-scan kids seen (fx+ i 1) (xa-cl2 i hit aliases)))))
         ((pairp x) (xa-xme-alias-scan (cons (car x) (cons (cdr x) rest)) seen i aliases))
         (t (xa-xme-alias-scan rest seen i aliases))))))
 
@@ -968,9 +968,9 @@
   (let ((v (if (numberp on-err) on-err 0)))
     (cond
       ((equal ret-ty "void") (cons (list 21) acc))
-      ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons (list 21) (cons (list 168 0 0) acc)))
-      ((= v 0) (cons (list 21) (cons (list 27 0 0) acc)))
-      (t (cons (list 21) (cons (list 4 0 v) acc))))))
+      ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons (list 21) (xa-cl3 168 0 0 acc)))
+      ((= v 0) (cons (list 21) (xa-cl3 27 0 0 acc)))
+      (t (cons (list 21) (xa-cl3 4 0 v acc))))))
 
 ;; Emit the 6 core x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 (def- xa-obj-fs-x64-lifecycle (lib-pfx)
@@ -1263,10 +1263,10 @@
           (cond
             ((not (null err)) (list nil (cat err " in " (str ins))))
             (is-exit (list t st slot-m s-offs succs foff))
-            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (cons (list ctl st slot-m s-offs foff) succs) foff))
+            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (xa-cl5 ctl st slot-m s-offs foff succs) foff))
             ((and is-jcc (not (null ctl)))
              (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev)
-               (cons (list ctl st slot-m s-offs foff) succs)))
+               (xa-cl5 ctl st slot-m s-offs foff succs)))
             (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev) succs))))))))
 
 (def- xa-obj-fs-x64-cfg-audit (wl bmap nmap code-ok need seen)
@@ -1290,7 +1290,7 @@
                                 (let ((op (if (pairp (car rv)) (car (car rv)) -1)))
                                   (and (not (fx= op 21)) (not (fx= op 7)) (not (fx= op 8)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r)) (cdr wl)))))
+                    (wl1 (if (null nxt) (cdr wl) (xa-cl5 nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r) (cdr wl)))))
                (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
                  (put seen lbl (list st sm so fo)))))))))))
 
@@ -1417,57 +1417,56 @@
              (l-uninit (cat ".Lfs_uninit_" c-sym))
              (l-sh (cat ".Lfs_sh_" c-sym))
              (l-retu (cat ".Lfs_retu_" c-sym))
-             (g0a (cons (list 16 11 "rt_lib_fs_guard") (cons (list 0 c-sym) (list (list 51)))))
-             (g0 (if has64 g0a (cons (list 10 11 0) g0a)))
-             (g1 (cons (list 5 "ne" l-slow)
-                   (if nn-fast-p (xa-be-x64-leaf-chk-nn-args params g0) (xa-be-x64-leaf-chk-args-td eps nil g0))))
-             (g2 (if untag-p (cons (list 0 l-tag) g1) (xa-be-x64-leaf-tag-args-td eps 0 0 0 nil (cons (list 0 l-tag) g1))))
+             (g0a (xa-cl3 16 11 "rt_lib_fs_guard" (xa-cl2 0 c-sym (list (list 51)))))
+             (g0 (if has64 g0a (xa-cl3 10 11 0 g0a)))
+             (g1 (xa-cl3 5 "ne" l-slow (if nn-fast-p (xa-be-x64-leaf-chk-nn-args params g0) (xa-be-x64-leaf-chk-args-td eps nil g0))))
+             (g2 (if untag-p (xa-cl2 0 l-tag g1) (xa-be-x64-leaf-tag-args-td eps 0 0 0 nil (xa-cl2 0 l-tag g1))))
              ;; Slow path validates args FIRST (zero transient 2->0->2 clear when an overflowing call enters at state 2!)
-             (s0 (cons (list 27 11 11) (list (list 0 l-slow))))
-             (s1 (if has64 (cons (list 5 "ne" l-ovf) (xa-be-x64-leaf-chk-args-td eps nil s0)) s0))
+             (s0 (xa-cl3 27 11 11 (list (list 0 l-slow))))
+             (s1 (if has64 (xa-cl3 5 "ne" l-ovf (xa-be-x64-leaf-chk-args-td eps nil s0)) s0))
              (s1b (if nn-fast-p
-                    (->> s1 (cons (list 16 0 "rt_lib_fs_guard")) (cons (list 10 0 0)) (cons (list 5 "e" l-ok)))
+                    (->> s1 (xa-cl3 16 0 "rt_lib_fs_guard") (xa-cl3 10 0 0) (xa-cl3 5 "e" l-ok))
                     s1))
              (s1c (->> s1b
                     ;; Args VALID: CAS 2->0 (or already 0) -> jump to l-ok; else {1,3,4,5,6} -> l-uninit
-                    (cons (list 15 10 "rt_lib_fs_guard"))
-                    (cons (list 4 0 2))
-                    (cons (list 27 11 11))
-                    (cons (list 74 10 0 11))
-                    (cons (list 5 "e" l-ok))
-                    (cons (list 10 0 0))
-                    (cons (list 5 "e" l-ok))
-                    (cons (list 7 l-uninit))))
+                    (xa-cl3 15 10 "rt_lib_fs_guard")
+                    (xa-cl3 4 0 2)
+                    (xa-cl3 27 11 11)
+                    (xa-cl4 74 10 0 11)
+                    (xa-cl3 5 "e" l-ok)
+                    (xa-cl3 10 0 0)
+                    (xa-cl3 5 "e" l-ok)
+                    (xa-cl2 7 l-uninit)))
              (s1d (if nnz-p
                     (->> s1c
-                      (cons (list 0 l-ok))
+                      (xa-cl2 0 l-ok)
                       (xa-be-x64-leaf-nn-test-rax params 0 nil)
-                      (cons (list 5 "e" l-tag))
-                      (cons (list 27 0 0))
+                      (xa-cl3 5 "e" l-tag)
+                      (xa-cl3 27 0 0)
                       (cons (list 21)))
                     s1c))
              (s2 (->> s1d
                    ;; Args OVERFLOW: CAS 0->2 (or already 2 -> keep 2 without flicker!); else {1,3,4,5,6} -> l-uninit
-                   (cons (list 0 l-ovf))
-                   (cons (list 15 10 "rt_lib_fs_guard"))
-                   (cons (list 27 0 0))
-                   (cons (list 4 11 2))
-                   (cons (list 74 10 0 11))
-                   (cons (list 5 "e" l-retu))
-                   (cons (list 10 0 2))
-                   (cons (list 5 "e" l-retu))
+                   (xa-cl2 0 l-ovf)
+                   (xa-cl3 15 10 "rt_lib_fs_guard")
+                   (xa-cl3 27 0 0)
+                   (xa-cl3 4 11 2)
+                   (xa-cl4 74 10 0 11)
+                   (xa-cl3 5 "e" l-retu)
+                   (xa-cl3 10 0 2)
+                   (xa-cl3 5 "e" l-retu)
                    ;; Uninit/Shutdown: record error inside guard word atomically (1->4, 3|5->6; retry on contention)
-                   (cons (list 0 l-uninit))
-                   (cons (list 10 0 1)) (cons (list 5 "ne" l-sh))
-                   (cons (list 4 11 4)) (cons (list 74 10 0 11))
-                   (cons (list 5 "ne" l-slow)) (cons (list 7 l-retu))
-                   (cons (list 0 l-sh))
-                   (cons (list 10 0 3)) (cons (list 5 "e" (cat l-sh "_w")))
-                   (cons (list 10 0 5)) (cons (list 5 "ne" l-retu))
-                   (cons (list 0 (cat l-sh "_w")))
-                   (cons (list 4 11 6)) (cons (list 74 10 0 11))
-                   (cons (list 5 "ne" l-slow))
-                   (cons (list 0 l-retu))
+                   (xa-cl2 0 l-uninit)
+                   (xa-cl3 10 0 1) (xa-cl3 5 "ne" l-sh)
+                   (xa-cl3 4 11 4) (xa-cl4 74 10 0 11)
+                   (xa-cl3 5 "ne" l-slow) (xa-cl2 7 l-retu)
+                   (xa-cl2 0 l-sh)
+                   (xa-cl3 10 0 3) (xa-cl3 5 "e" (cat l-sh "_w"))
+                   (xa-cl3 10 0 5) (xa-cl3 5 "ne" l-retu)
+                   (xa-cl2 0 (cat l-sh "_w"))
+                   (xa-cl3 4 11 6) (xa-cl4 74 10 0 11)
+                   (xa-cl3 5 "ne" l-slow)
+                   (xa-cl2 0 l-retu)
                    (xa-obj-fs-x64-ret-err ret-ty on-err))))
         (cons (xa-rev-prepend g2 (xa-append-fast body (reverse s2))) need1)))))
 
@@ -1737,10 +1736,10 @@
           (cond
             ((not ok) (list nil nil nil nil nil))
             (is-exit (list t st slot-m s-offs succs))
-            ((and is-b (not (null ctl))) (list t st slot-m s-offs (cons (list ctl st slot-m s-offs) succs)))
+            ((and is-b (not (null ctl))) (list t st slot-m s-offs (xa-cl4 ctl st slot-m s-offs succs)))
             ((and is-cond (not (null ctl)))
              (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev)
-               (cons (list ctl st slot-m s-offs) succs)))
+               (xa-cl4 ctl st slot-m s-offs succs)))
             (t (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev) succs))))))))
 
 (def- xa-obj-fs-a64-cfg-audit (wl bmap nmap code-ok need seen)
@@ -1764,7 +1763,7 @@
                                 (let ((op (if (pairp (car rv)) (car (car rv)) nil)))
                                   (and (not (eq op 'ret)) (not (eq op 'b)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r)) (cdr wl)))))
+                    (wl1 (if (null nxt) (cdr wl) (xa-cl4 nxt (nth 1 r) (nth 2 r) (nth 3 r) (cdr wl)))))
                (xa-obj-fs-a64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
                  (put seen lbl (list st sm so)))))))))))
 
@@ -1830,9 +1829,9 @@
              (g0 (->> (list (list 'lbl c-sym))
                    (cons '(adr-lbl 9 "rt_lib_fs_guard"))
                    (cons '(ldar-x 9 9))
-                   (cons (list 'cbnz 9 l-slow))))
+                   (xa-cl3 'cbnz 9 l-slow)))
              (g1 (xa-be-a64-leaf-check-args eps 0 l-slow g0))
-             (g2 (if untag-p (cons (list 'lbl l-tag) g1) (xa-be-a64-leaf-tag-args eps 0 (cons (list 'lbl l-tag) g1))))
+             (g2 (if untag-p (xa-cl2 'lbl l-tag g1) (xa-be-a64-leaf-tag-args eps 0 (xa-cl2 'lbl l-tag g1))))
              ;; Cold slow path delegates linearizable guard transitions to shared `.Lfs_a64_guard_slow`
              ;; inside a CFI-recognized `stp/bl/ldp` call bracket (zero fast-path overhead, full unwinding).
              (s-hdr (list (list 'lbl l-slow)))
@@ -1843,17 +1842,17 @@
                    (cons '(stp-pre 29 30 31 -2))
                    (cons '(bl ".Lfs_a64_guard_slow"))
                    (cons '(ldp-post 29 30 31 2))
-                   (cons (list 'cbz 9 l-tag))))
+                   (xa-cl3 'cbz 9 l-tag)))
              (s2 (if has-ovf
                    (->> s1
-                     (cons (list 'b l-retu))
-                     (cons (list 'lbl l-ovf))
+                     (xa-cl2 'b l-retu)
+                     (xa-cl2 'lbl l-ovf)
                      (cons '(movz 14 1 0))
                      (cons '(stp-pre 29 30 31 -2))
                      (cons '(bl ".Lfs_a64_guard_slow"))
                      (cons '(ldp-post 29 30 31 2)))
                    s1))
-             (s3 (xa-obj-fs-a64-ret-err ret-ty on-err (cons (list 'lbl l-retu) s2))))
+             (s3 (xa-obj-fs-a64-ret-err ret-ty on-err (xa-cl2 'lbl l-retu s2))))
         (cons (xa-rev-prepend g2 (xa-append-fast body (reverse s3))) need1)))))
 
 (def- xa-obj-fs-a64-emit-helpers (u-irs need acc)
@@ -2204,7 +2203,7 @@
                   (get cap-fm (xa-air-cwclo-key2 tk idx))
                   (get arg-fm (xa-air-cwclo-key2 tk (fx- idx nc)))))
            (pf1 (xa-air-cwclo-merge-fact-list add pf0)))
-      (xa-air-cwclo-attach-pfacts (cdr ps) (fx+ idx 1) nc tk cap-fm arg-fm (cons (list pn pt pf1) acc)))))
+      (xa-air-cwclo-attach-pfacts (cdr ps) (fx+ idx 1) nc tk cap-fm arg-fm (xa-cl3 pn pt pf1 acc)))))
 
 ;; Add every fact in `adds` into `base` without duplicates.
 (def- xa-air-cwclo-merge-fact-list (adds base)
@@ -2409,7 +2408,7 @@
                (bnm (car fr))
                (bins (xa-air-mk-inst (list (list bnm "val")) "h.f64.box" (list (list 'var pn)) '(("kind" "f64")) nil nil)))
           (xa-air-cwclo-unbox-params (cdr ps) (fx+ idx 1) nc (fx+ nf 1) ok-m (put vt bnm t) (cdr fr)
-            (cons (list pn "f64" nil) pacc) (cons bins bacc) (put subst pn (list 'var bnm))
+            (xa-cl3 pn "f64" nil pacc) (cons bins bacc) (put subst pn (list 'var bnm))
             (put pmask (fx- idx nc) t) (put bvars bnm t)))))))
 
 ;; Split leading pinned `h.refine` instructions of `insts[i..n)` from the rest so inserted `h.f64.box` stays legal.
@@ -2530,7 +2529,7 @@
            (ld (xa-air-mk-inst (list (list nm "val")) "l.load"
                  (list '(imm-type "val") kf (list 'imm-i (fx+ 36 (fx* 8 i)))) fs src nil)))
       (xa-air-cwclo-emit-cap-loads kf (fx+ i 1) nc (if (pairp cfl) (cdr cfl) nil) src
-        (put vt nm t) (cdr fr) (cons ld iacc) (cons (list 'var nm) vacc)))))
+        (put vt nm t) (cdr fr) (cons ld iacc) (xa-cl2 'var nm vacc)))))
 
 ;; Emit `h.f64.unbox` instructions for regular call args marked in `pmask`; returns `(list unbox-insts new-args vt cnt)`.
 (def- xa-air-cwclo-emit-arg-unbox (cargs (idx i64) pmask src vt (cnt i64) iacc aacc)
@@ -2543,7 +2542,7 @@
             (nm (car fr))
             (ui (xa-air-mk-inst (list (list nm "f64")) "h.f64.unbox" (list (car cargs)) nil src nil)))
        (xa-air-cwclo-emit-arg-unbox (cdr cargs) (fx+ idx 1) pmask src (put vt nm t) (cdr fr)
-         (cons ui iacc) (cons (list 'var nm) aacc))))))
+         (cons ui iacc) (xa-cl2 'var nm aacc))))))
 
 ;; Rewrite instructions `i..n-1` of block `b` using devirtualized sites `sites` and helper `specs`.
 (def- xa-air-cwclo-rw-insts (insts (i i64) (n i64) (b i64) sites specs vt (cnt i64) acc chg)
@@ -2558,7 +2557,7 @@
                (hnm (nth 0 sp)) (nc (nth 1 sp)) (ur-p (nth 2 sp)) (pmask (nth 3 sp)) (cfl (nth 4 sp))
                (cr (xa-air-cwclo-emit-cap-loads (nth 3 m) 0 nc cfl src vt cnt nil nil))
                (ar (xa-air-cwclo-emit-arg-unbox (nth 4 m) 0 pmask src (nth 2 cr) (nth 3 cr) nil nil))
-               (cargs (cons (list 'imm-sym hnm) (xa-append-fast (nth 1 cr) (nth 1 ar))))
+               (cargs (xa-cl2 'imm-sym hnm (xa-append-fast (nth 1 cr) (nth 1 ar))))
                (acc1 (xa-rev-prepend (nth 0 ar) (xa-rev-prepend (nth 0 cr) acc))))
           (if (not ur-p)
             (let ((ncall (xa-air-mk-inst (xa-air-inst-dsts ins) "call" cargs (xa-air-inst-facts ins) src nil)))
@@ -2593,7 +2592,7 @@
                (ar (xa-air-cwclo-emit-arg-unbox (nth 4 tm) 0 pmask src (nth 2 cr) (nth 3 cr) nil nil))
                (ninsts (xa-air-list-to-vec (xa-append-fast (nth 0 ir) (xa-append-fast (nth 0 cr) (nth 0 ar)))))
                (nterm (xa-air-mk-term "tailcall"
-                        (cons (list 'imm-sym hnm) (xa-append-fast (nth 1 cr) (nth 1 ar))) src nil))
+                        (xa-cl2 'imm-sym hnm (xa-append-fast (nth 1 cr) (nth 1 ar))) src nil))
                (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                        ninsts nterm (xa-air-blk-attrs blk))))
           (xa-air-cwclo-rw-blks blocks (fx+ b 1) nb sites tsites specs (nth 2 ar) (nth 3 ar) (cons nblk acc) t))))))
