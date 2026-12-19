@@ -174,6 +174,192 @@
              "c1_symfree_qs run aarch64 --gc-size 65536" (cat (at ra 1) (at ra 2)) f4))
       (skp "c1_symfree_qs run aarch64 --gc-size 65536" "qemu-aarch64 not found" no-skip f4))))
 
+;; LOS >= 12 MiB direct-alloc & exclusive-LOS wr-fast soundness fixture: exercises (1) direct 14 MiB !i32-vec FBIP
+;; loop arming TC+73936 = 2, (2) live !i32-vec fill-loop inside with-arena (verifying ARENA_PEAK >= 14 MiB so deleting
+;; the TC+73936 clear in rt_arena_enter fails closed), nested with-arena + xa-try unwind + post-arena self-heal,
+;; (3) actor send/recv sharing, and (4) pmap-vec 8-task x 15.2 MiB worker in-place !i64-vec updates (non-main == 2).
+(def- src-los-wrfast () -> str
+  (cat "(def- fill-loop ((v !i32-vec) (i i64) (n i64) (k i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) v (fill-loop (i32-vec-set v i (fx+ i k)) (fx+ i 1) n k)))\n"
+       "(def- cow-loop ((v i32-vec) (i i64) (n i64) (k i64)) -> i32-vec\n"
+       "  (if (fx>= i n) v (cow-loop (i32-vec-set v i (fx+ i k)) (fx+ i 1) n k)))\n"
+       "(def- recv-actor ((parent any)) -> i64 !actors\n"
+       "  (let ((v (recv)))\n"
+       "    (progn (send parent (fx+ (i32-vec-ref v 0) (i32-vec-ref v 3499999))) 0)))\n"
+       "(def- worker-slab ((x i64)) -> i64-vec\n"
+       "  (let* (((v !i64-vec) (i64-vec-make 1992294 0))\n"
+       "         (v2 (i64-vec-set v 0 x)))\n"
+       "    v2))\n"
+       "(def xa-cli-main () -> i64 (!actors !io !try)\n"
+       "  (let* (((v0 !i32-vec) (i32-vec-make 3500000 7))\n"
+       "         ((v1 !i32-vec) (fill-loop v0 0 128 10))\n"
+       "         (a1 (with-arena (let ((w (fill-loop v1 0 32 900))) (i32-vec-ref w 5))))\n"
+       "         ((v1b !i32-vec) (i32-vec-make 3500000 7))\n"
+       "         ((v1c !i32-vec) (fill-loop v1b 0 64 10))\n"
+       "         (a2 (with-arena (with-arena (let ((w (fill-loop v1c 0 32 800))) (i32-vec-ref w 5)))))\n"
+       "         (tr (xa-try (lambda () (with-arena (let* (((u !i32-vec) (i32-vec-make 3500000 7))\n"
+       "                                                    (_w (fill-loop u 0 16 700))) (error \"boom\"))))))\n"
+       "         ((v1f !i32-vec) (i32-vec-make 3500000 7))\n"
+       "         (v1g (fill-loop v1f 0 64 11))\n"
+       "         (ok-a (and (fx= a1 905) (fx= a2 805) (eq (at tr 0) 'err) (fx= (i32-vec-ref v1g 5) 16)))\n"
+       "         ((v2 !i32-vec) (i32-vec-make 3500000 3))\n"
+       "         (v2b (fill-loop v2 0 64 20))\n"
+       "         (me (self))\n"
+       "         (ch (spawn recv-actor (list me)))\n"
+       "         (_s (send ch v2b))\n"
+       "         (v2m (cow-loop v2b 0 64 500))\n"
+       "         (ar (recv))\n"
+       "         (ok-act (and (fx= ar 23) (fx= (i32-vec-ref v2b 0) 20) (fx= (i32-vec-ref v2m 0) 500)))\n"
+       "         (pw (pmap-vec worker-slab (vec 1 2 3 4 5 6 7 8)))\n"
+       "         (ok-pw (and (fx= (i64-vec-ref (at pw 0) 0) 1) (fx= (i64-vec-ref (at pw 7) 0) 8)))\n"
+       "         (ok (and ok-a ok-act ok-pw)))\n"
+       "    (progn (print (if ok \"WRFAST-OK\" \"WRFAST-FAIL\")) (if ok 0 1))))\n"))
+
+;; Direct >= 12 MiB LOS zero-minor-GC smoke fixture (verifies MINOR=0 on 14 MiB i32-vec FBIP fill and -O2 0x120d0).
+(def- src-los-zero-minor () -> str
+  (cat "(def- fill-loop ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) v (fill-loop (i32-vec-set v i (fxand i 255)) (fx+ i 1) n)))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* (((v0 !i32-vec) (i32-vec-make 3600000 0))\n"
+       "         (v1 (fill-loop v0 0 3600000))\n"
+       "         (ok (and (fx= (i32-vec-ref v1 0) 0) (fx= (i32-vec-ref v1 3599999) (fxand 3599999 255)))))\n"
+       "    (progn (print (if ok \"ZMIN-OK\" \"ZMIN-FAIL\")) (if ok 0 1))))\n"))
+
+;; Library fixture exercising --lib-tc=r15 and Win64 COFF encodings of the inline exclusive-LOS probe.
+(def- src-los-lib-enc () -> str
+  (cat "(def- fill-loop ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) v (fill-loop (i32-vec-set v i (fxand i 255)) (fx+ i 1) n)))\n"
+       "(def los-enc-work ((n i64)) -> i64\n"
+       "  (let* (((v0 !i32-vec) (i32-vec-make n 0))\n"
+       "         (v1 (fill-loop v0 0 n)))\n"
+       "    (i32-vec-ref v1 (fx- n 1))))\n"
+       "(export-c \"los_enc_work\" los-enc-work ((n i64)) -> i64 :on-error -1)\n"))
+
+;; Sparse >68 MiB zero-vec fixture (must stay sparse without MADV_POPULATE_WRITE, VmHWM < 16 MiB).
+(def- src-los-sparse-rss () -> str
+  (cat "(def xa-cli-main () -> i64 !io\n"
+       "  (let* (((v !i64-vec) (i64-vec-make 33554000 0))\n"
+       "         (v2 (i64-vec-set v 10 42)))\n"
+       "    (progn (print (str (i64-vec-ref v2 10))) 0)))\n"))
+
+;; Repeated 13.6 MiB discard loop fixture (must bound VmHWM < 64 MiB via adaptive LOS GC + rt_slab_pool reuse).
+(def- src-los-churn-rss () -> str
+  (cat "(def- sets ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+       "  (if (fx>= i n) v (sets (i64-vec-set v i i) (fx+ i 1) n)))\n"
+       "(def- loop-r ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let* (((v !i64-vec) (i64-vec-make 1782579 0))\n"
+       "           (v2 (sets v 0 1000)))\n"
+       "      (loop-r (fx- k 1) (fx+ acc (i64-vec-ref v2 999))))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (progn (print (str (loop-r 20 0))) 0))\n"))
+
+;; Extract integer after key (e.g. "ARENA_PEAK=") from ALIEN_GC_STATS stderr, or -1 if absent.
+(def- parse-gc-int ((s str) (key str)) -> i64
+  (let ((idx (string-find s key 0)))
+    (if (fx< idx 0)
+      -1
+      (let* ((st (fx+ idx (len key)))
+             (sp (string-find s " " st))
+             (nl (string-find s "\n" st))
+             (en (cond ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                       ((fx>= sp 0) sp)
+                       ((fx>= nl 0) nl)
+                       (t (len s)))))
+        (int (sub s st en))))))
+
+;; Measure binary VmHWM in KiB using /usr/bin/time -f %M when available (else -1).
+(def- measure-rss-kb ((bin str)) -> i64 (!exec !try)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "out=$('" bin "' >/dev/null); /usr/bin/time -f '%M' '" bin "' >/dev/null")) "")))
+    (if (fx= (at r 0) 0) (int (s/trim (at r 2))) -1)))
+
+;; Verify -O2/-O1/-Os/--lib-tc=r15/Win64 encodings and sparse/churn RSS bounds for exclusive LOS.
+(def- run-los-enc-rss ((dir str) (bz str) (zsrc str) (fail i64)) -> i64 (!fs !io !exec !try)
+  (let* ((bz1 (cat dir "/zmin_o1"))
+         (bzs (cat dir "/zmin_os"))
+         (esrc (cat dir "/los_enc.aln"))
+         (er15 (cat dir "/los_enc_r15.o"))
+         (ew64 (cat dir "/los_enc_w64.obj"))
+         (ssrc (cat dir "/sparse.aln"))
+         (sbin (cat dir "/sparse_bin"))
+         (csrc (cat dir "/churn.aln"))
+         (cbin (cat dir "/churn_bin"))
+         (_w1 (write-file esrc (src-los-lib-enc)))
+         (_w2 (write-file ssrc (src-los-sparse-rss)))
+         (_w3 (write-file csrc (src-los-churn-rss)))
+         (co1 (sh/exec-cmd (list "./build/alien" "-O1" "-g" "--caps" "io" "--out-elf" bz1 "--file" zsrc) ""))
+         (cos (sh/exec-cmd (list "./build/alien" "-O2" "-Os" "-g" "--caps" "io" "--out-elf" bzs "--file" zsrc) ""))
+         (cr15 (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-tc=r15" "--verify-ir" "--out-obj" er15 "--file" esrc) ""))
+         (cw64 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-pc-windows-msvc" "--lib" "--verify-ir" "--out-obj" ew64 "--file" esrc) ""))
+         (cs (sh/exec-cmd (list "./build/alien" "-O2" "--caps" "io" "--out-elf" sbin "--file" ssrc) ""))
+         (cc (sh/exec-cmd (list "./build/alien" "-O2" "--caps" "io" "--out-elf" cbin "--file" csrc) ""))
+         (f1 (chk (and (fx= (at co1 0) 0) (fx= (at cos 0) 0) (fx= (at cr15 0) 0) (fx= (at cw64 0) 0)
+                       (fx= (at cs 0) 0) (fx= (at cc 0) 0))
+                  "los_enc_rss compile (-O1/-Os/r15/win64/sparse/churn)"
+                  (cat (at cr15 2) (at cw64 2) (at cs 2) (at cc 2)) fail))
+         (od (sh/which "objdump"))
+         (f2 (if (stringp od)
+               (let* ((d2 (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" bz "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
+                      (d1 (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" bz1 "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
+                      (ds (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" bzs "' | grep -c '%gs:0x120d0,%r10' || true")) ""))
+                      (dr (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" er15 "' | grep -c '0x120d0(%r15)' || true")) ""))
+                      (dg (sh/exec-cmd (list "/bin/sh" "-c" (cat "'" od "' -d '" er15 "' | grep -c '%gs:' || true")) ""))
+                      (n2 (int (s/trim (at d2 1)))) (n1 (int (s/trim (at d1 1))))
+                      (ns (int (s/trim (at ds 1)))) (nr (int (s/trim (at dr 1))))
+                      (ng (int (s/trim (at dg 1)))))
+                 (chk (and (fx> n2 0) (fx= n1 0) (fx= ns 0) (fx> nr 0) (fx= ng 0))
+                      "los_enc objdump (-O2 has 120d0, -O1/-Os have 0, r15 has [r15+120d0] & 0 %gs:)"
+                      (cat "n2=" (str n2) " n1=" (str n1) " ns=" (str ns) " nr=" (str nr) " ng=" (str ng)) f1))
+               f1))
+         (rs (measure-rss-kb sbin))
+         (rc (measure-rss-kb cbin))
+         (f3 (if (and (fx> rs 0) (fx> rc 0))
+               (chk (and (fx< rs 16384) (fx< rc 65536))
+                    "los_rss caps (sparse 256M < 16 MiB, 20x13.6M churn < 64 MiB)"
+                    (cat "sparse_kb=" (str rs) " churn_kb=" (str rc)) f2)
+               f2)))
+    f3))
+
+;; Compile and run the LOS >= 12 MiB & wr-fast soundness suite across x64 -O1/-O2/GC64K, AArch64, r15, Win64, and RSS.
+(def- run-los-wrfast ((dir str) (qemu str) (no-skip bool) (fail i64)) -> i64 (!fs !io !exec !try)
+  (let* ((src (cat dir "/wrfast.aln"))
+         (zsrc (cat dir "/zmin.aln"))
+         (b1 (cat dir "/wrf_o1"))
+         (b2 (cat dir "/wrf_o2"))
+         (ba (cat dir "/wrf_a64"))
+         (bz (cat dir "/zmin_o2"))
+         (_w1 (write-file src (src-los-wrfast)))
+         (_w2 (write-file zsrc (src-los-zero-minor)))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--caps" "actors,io,try" "--out-elf" b1 "--file" src) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--caps" "actors,io,try" "--out-elf" b2 "--file" src) ""))
+         (ca (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--caps" "actors,io,try" "--out-elf" ba "--file" src) ""))
+         (cz (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--verify-ir" "--caps" "io" "--out-elf" bz "--file" zsrc) ""))
+         (f1 (chk (fx= (at c1 0) 0) "los_wrfast compile x64 -O1" (at c1 2) fail))
+         (f2 (chk (fx= (at c2 0) 0) "los_wrfast compile x64 -O2 --verify-ir" (at c2 2) f1))
+         (f3 (chk (fx= (at ca 0) 0) "los_wrfast compile aarch64 -O2" (at ca 2) f2))
+         (f4 (chk (fx= (at cz 0) 0) "los_zero_minor compile x64 -O2 --verify-ir" (at cz 2) f3))
+         (r1 (sh/exec-cmd (list b1) ""))
+         (r2 (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" b2) ""))
+         (r3 (sh/exec-cmd (list b2 "--gc-size" "65536") ""))
+         (rz (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" bz) ""))
+         (ap (parse-gc-int (at r2 2) "ARENA_PEAK="))
+         (f5 (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "WRFAST-OK"))
+                  "los_wrfast run x64 -O1" (cat (at r1 1) (at r1 2)) f4))
+         (f6 (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "WRFAST-OK") (fx>= ap 14000000))
+                  "los_wrfast run x64 -O2 (ARENA_PEAK >= 14 MiB fail-closed TC+73936 clear)"
+                  (cat (at r2 1) " ARENA_PEAK=" (str ap) " " (at r2 2)) f5))
+         (f7 (chk (and (fx= (at r3 0) 0) (equal (s/trim (at r3 1)) "WRFAST-OK"))
+                  "los_wrfast run x64 GC64K" (cat (at r3 1) (at r3 2)) f6))
+         (f8 (chk (and (fx= (at rz 0) 0) (equal (s/trim (at rz 1)) "ZMIN-OK")
+                       (fx>= (string-find (at rz 2) "MINOR=0" 0) 0))
+                  "los_zero_minor run x64 -O2 (MINOR=0 on 14 MiB i32-vec FBIP)" (cat (at rz 1) (at rz 2)) f7))
+         (f9 (run-los-enc-rss dir bz zsrc f8)))
+    (if (fx> (len qemu) 0)
+      (let ((ra (sh/exec-cmd (list qemu ba) "")))
+        (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "WRFAST-OK"))
+             "los_wrfast run aarch64" (cat (at ra 1) (at ra 2)) f9))
+      (skp "los_wrfast run aarch64" "qemu-aarch64 not found" no-skip f9))))
+
 ;; --lib module exercising 17 MiB direct THP LOS, -0.0, FBIP, and 30 x 20 MiB LOS churn on a fresh C thread.
 (def- src-lib-reinit () -> str
   (cat "(def- churn-20m ((k i64) (acc i64)) -> i64\n"
@@ -384,8 +570,9 @@
                          (rl (sh/exec-cmd (list lbin) "")))
                     (chk (and (fx= (at rl 0) 0) (equal (s/trim (at rl 1)) "LIB-REINIT-OK"))
                          "lib_reinit 3-cycle init/LOS/trim/detach/shutdown" (cat (at rl 1) (at rl 2)) fb))
-                  (skp "lib_reinit C host" "cc not found" no-skip f10))))
+                  (skp "lib_reinit C host" "cc not found" no-skip f10)))
+           (f12 (run-los-wrfast dir qemu no-skip f11)))
       (sh/rm-rf dir)
-      (if (fx= f11 0)
+      (if (fx= f12 0)
         (progn (print "PASS: startup_readfile_los_test (0 failures)") 0)
-        (progn (print (cat "FAIL: startup_readfile_los_test (" (str f11) " failures)")) 1)))))
+        (progn (print (cat "FAIL: startup_readfile_los_test (" (str f12) " failures)")) 1)))))

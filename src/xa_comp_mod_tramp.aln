@@ -389,7 +389,10 @@
     (mov-ri 7 2) (mov-ri 0 231) (syscall)))
 
 ;; Emit shared x86-64 out-of-line slow half `rt_x64_wr_slow(r10=obj) -> r10=0|1` of `rt_w1d_vec_writable` (0 pushes,
-;; clobbers only r10/r11/RFLAGS; works in both gs: and tc-r15 modes).
+;; clobbers only r10/r11/RFLAGS; works in both gs: and tc-r15 modes): checks arena/sandbox guards, old-gen range, and
+;; exclusive LOS slabs (`hdr & 4`, `refcnt == 1`, `freeze_memo == 0`). On a regular-thread (`non-main != 2`) exclusive
+;; LOS hit, self-heals TC+73936 = 2 for the inline loop fast path; pool workers (`non-main == 2`) keep in-place writes
+;; on their own slabs without arming TC+73936.
 (def- xa-air-m4b-tramp-wr-slow-onto (acc)
   (xa-asm acc
     (label "rt_x64_wr_slow") (mov-rr 11 10)
@@ -398,11 +401,14 @@
     (mov-rgs 10 320) (test-rr 10 10) (jcc "e" ".Lm4b_wrs_sbok") (cmp-ri 10 3) (jcc "ne" ".Lm4b_wrs_no")
     (label ".Lm4b_wrs_sbok") (mov-rgs 10 40) (cmp-rr 11 10) (jcc "b" ".Lm4b_wrs_slab")
     (mov-rgs 10 56) (cmp-rr 11 10) (jcc "b" ".Lm4b_wrs_yes")
-    (label ".Lm4b_wrs_slab") (mov-rr 10 11) (and-ri 10 4095) (cmp-ri 10 16) (jcc "ne" ".Lm4b_wrs_no")
-    (mov-rm 10 11 0) (and-ri 10 4) (test-rr 10 10) (jcc "e" ".Lm4b_wrs_no")
+    (label ".Lm4b_wrs_slab")
+    (mov-rr 10 11) (and-ri 10 4095) (cmp-ri 10 16) (jcc "ne" ".Lm4b_wrs_no")
+    (mov-rm 10 11 0) (and-ri 10 4) (jcc "e" ".Lm4b_wrs_no")
     (mov-rm 10 11 -8) (cmp-ri 10 1) (jcc "ne" ".Lm4b_wrs_no")
     (mov-rm 10 11 0) (shr-ri 10 8) (add-rr 10 11)
     (mov-rm 10 10 0) (test-rr 10 10) (jcc "ne" ".Lm4b_wrs_no")
+    (mov-rgs 10 272) (cmp-ri 10 2) (jcc "e" ".Lm4b_wrs_yes")
+    (mov-gsi64 73936 2)
     (label ".Lm4b_wrs_yes") (mov-ri 10 1) (ret)
     (label ".Lm4b_wrs_no") (xor-rr 10 10) (ret)))
 
@@ -728,6 +734,7 @@
     (mov-rm 0 5 -88) (mov-gsr 328 0)
     (mov-rm 0 5 -96) (mov-gsr 336 0)
     (mov-rm 0 5 -104) (mov-gsr 496 0)
+    (mov-ri 8 0) (mov-gsr 73936 8)
     (mov-rm 0 5 -80) (mov-gsr 320 0)
     (cmp-ri 0 2) (jcc "ne" ".Lm4b_jit_stk")
     (mov-gsr 408 12) (mov-gsr 368 13)
@@ -755,7 +762,7 @@
     (xa-asm acc
       (label ".Lm4b_jit_rst")
       (xa-air-m4b-tc-restore-loop 8 rpairs)
-      (mov-ri 8 0) (mov-gsr 200 8)
+      (mov-ri 8 0) (mov-gsr 200 8) (mov-gsr 73936 8)
       (mov-rgs 0 65496) (mov-rm 1 5 -200) (cmp-rr 0 1) (jcc "be" ".Lm4b_jit_noar")
       (mov-rm 7 5 -200) (mov-ri 6 0) (call "rt_arena_unwind_to_depth")
       (label ".Lm4b_jit_noar")
@@ -771,7 +778,7 @@
       (mov-rgs 0 368) (cmp-ri 0 0) (jcc "e" ".Lm4b_jcat_rst") (mov-rr 13 0)
       (label ".Lm4b_jcat_rst")
       (xa-air-m4b-tc-restore-loop 8 rpairs)
-      (mov-ri 8 0) (mov-gsr 200 8)
+      (mov-ri 8 0) (mov-gsr 200 8) (mov-gsr 73936 8)
       (mov-rgs 0 65496) (mov-rm 1 5 -200) (cmp-rr 0 1) (jcc "be" ".Lm4b_jcat_noar")
       (mov-rm 7 5 -200) (mov-ri 6 0) (call "rt_arena_unwind_to_depth")
       (label ".Lm4b_jcat_noar")

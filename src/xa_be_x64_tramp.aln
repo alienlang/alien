@@ -55,7 +55,7 @@
 ;; Restore a list of TC offsets from [rbp + base-off - idx*8] onto reversed IR accumulator.
 (def- xa-be-x64-tramp-restore-tc (offs idx base-off acc)
   (if (null offs)
-    acc
+    (cons '(150 73936 0) acc)
     (let* ((tc-off (car offs))
            (slot-off (fx- base-off (fx* idx 8))))
       (->> acc
@@ -921,7 +921,7 @@
 ;; Restore 15 TC offsets from `[rdi - idx*8]` using `r11` for the shared outlined `__xa_x64_tramp_tc_rest` helper.
 (def- xa-be-x64-tramp-rest-tc-ptr (offs idx acc)
   (if (null offs)
-    (cons '(21) acc)
+    (cons '(21) (cons '(150 73936 0) acc))
     (->> acc
       (xa-cl4 2 11 7 (fx- 0 (fx* idx 8))) (xa-cl3 71 (car offs) 11)
       (xa-be-x64-tramp-rest-tc-ptr (cdr offs) (fx+ idx 1)))))

@@ -1650,7 +1650,7 @@
          (c2 (if (null (xct-so obj))
                c1
                (xct-viol c1 (cat where ": stack address in r10 passed to rt_x64_wr_slow (fail closed)")))))
-    (bind (c3 tc-sec) (xcb-wr-slow-tc-check c2 st (list 65488 65496 320 40 56) where nil)
+    (bind (c3 tc-sec) (xcb-wr-slow-tc-check c2 st (list 65488 65496 320 40 56 272 73936) where nil)
       (let* ((hdr-sec (or (not (equal (xct-po obj) 0))
                           (xav-list-any-p (lambda ((id str)) -> bool (xcb-wr-slow-id-sec c3 id)) (xct-base-ids obj))))
              (c4 (if hdr-sec
