@@ -495,10 +495,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **257** Lean 4 proof files prove **11,174 public / 14,615 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **259** Lean 4 proof files prove **11,192 public / 14,655 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
-- **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-tv-x86`
+- **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-tv-x86`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU & AlienVLM:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-diffusion`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
@@ -781,11 +781,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 100
   - **Total Theorems:** 100
   - **Make Target / Notes:** `make verify-moe` (also run by `make verify`; Init-only Lean 4.36.0 proofs covering `amoe_ord32` NaN/subnormal total order and deterministic tie-breaking, zero-atomic chunked dispatch bijection and OOB fault-containment safety, `TM in {16, 64}` padded tiling + Split-K + generation-tagged per-stage 2-consumer-WG Hopper TMA/WGMMA/mbarrier ring soundness rejecting inactive slots, stale generations, premature TMA-in-flight arrivals, and unwaited-WGMMA arrivals, and overflow-checked 256B workspace arena disjointness + 3D/2D Hopper TMA descriptor legality with `tmaWeightBf16GateUp box1=128`; `0 sorry`, `0 axiom`, 100/100 `#print axioms` audited; see [AlienMoE Design](ALIEN-MOE-DESIGN.md))
+- **Correctly-Rounded Binary32 Math Ziv Rounding Proofs (`bench/verify/f32_math/`):**
+  - **Directory / Files:** [`bench/verify/f32_math/`](../bench/verify/f32_math/) (`F32MathExtracted`, `F32MathProof`)
+  - **Files:** 2
+  - **Public Theorems:** 18
+  - **Total Theorems:** 40
+  - **Make Target / Notes:** `make verify-f32-math` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 12 production Ziv roots from [`lib/f32_math.aln`](../lib/f32_math.aln) via [`check-f32-math-extraction.aln`](../bench/verify/f32_math/check-f32-math-extraction.aln), Init-only Lean 4.36.0 proofs covering 3-binade Ziv midpoint soundness including lower-binade ULP halving (`ziv_rounding_soundness_across_binades`, `ziv_scalar_bits_select_refines_rne`, `ziv_dual_select_refines_rne_across_binades`), 100% `#print axioms`-audited, plus 19/19 real-production macro/guard semantic mutant kills via [`test-f32-math-mutants.aln`](../bench/verify/f32_math/test-f32-math-mutants.aln); clean-room architecture inspired by `anthropics/rattle` and CORE-MATH)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **257**
-  - **Public Theorems:** **11,174**
-  - **Total Theorems:** **14,615**
+  - **Files:** **259**
+  - **Public Theorems:** **11,192**
+  - **Total Theorems:** **14,655**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

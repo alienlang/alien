@@ -2254,6 +2254,13 @@
     (run-modes repo-dir alien "math_pure_review --strict-types --caps none" "tests/math_pure_review_test.aln"
       (list "--strict-types" "--caps" "none") "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "math_pure_review" "tests/math_pure_review_test.aln")
+    (run-modes repo-dir alien "f32_math --strict-types --caps none" "tests/f32_math_test.aln"
+      (list "--strict-types" "--caps" "none") "F32_MATH_OK 118283699 ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "f32_math -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/f32_math_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "f32_math" "tests/f32_math_test.aln")
     (run-peak-live-cases repo-dir alien tmp-dir "ml_mem" "tests/ml_mem_test.aln" nil (ml-mem-cases) "ML_MEM_OK"
       (mem-limits 100663296 6442450944 163840) (list 'o1 'o2))))
 
