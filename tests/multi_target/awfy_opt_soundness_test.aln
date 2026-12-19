@@ -318,6 +318,120 @@
                           (aos-run-wasm nd w-emb "ABCYR:0:255"))))))
     (and ok-blob ok-run)))
 
+;; Verify BTBL3 backtrace resolution, hardware `popcnt` in Bounce, inline `strbuf-len`, and `sv-clean-x64` over `l.add.ovf`.
+(def- aos-check-w132a-passes ((tmp str) (od (? str))) -> bool (!io !fs !exec !try)
+  (let* ((bt-src (cat tmp "/btbl3_bt.aln"))
+         (bt-bin (cat tmp "/btbl3_bt"))
+         (_ (write-file bt-src
+              (cat "(def btbl3-boom-leaf ((x i64)) -> i64 (if (fx= x 0) (error \"btbl3-boom\") (fx+ 1 (btbl3-boom-leaf (fx- x 1)))))\n"
+                   "(def main () -> i64 (btbl3-boom-leaf 2))\n")))
+         (c-bt (sh/exec-cmd (list "./build/alien" "-O2" "--file" bt-src "--bin" bt-bin) ""))
+         (r-bt (if (= (at c-bt 0) 0) (sh/exec-cmd (list bt-bin "--call" "main") "") (list 0 "" "")))
+         (ok-bt (aos-check "BTBL3 self-rel32 backtrace resolves btbl3-boom-leaf on uncaught error"
+                  (and (= (at c-bt 0) 0) (not (= (at r-bt 0) 0))
+                       (fx>= (string-find (at r-bt 2) "btbl3-boom-leaf" 0) 0))))
+         (sv-src (cat tmp "/sv_strbuf.aln"))
+         (sv-bin (cat tmp "/sv_strbuf_g"))
+         (_ (write-file sv-src
+              (cat "(def sv-hot-len ((s str)) -> i64\n"
+                   "  (let* ((sb (strbuf-push-str! (strbuf-new 32) s))\n"
+                   "         (n (strbuf-len sb)))\n"
+                   "    (+ n 7)))\n"
+                   "(def main () -> i64 !io (progn (print (str (sv-hot-len \"alien\"))) 0))\n")))
+         (c-sv (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" sv-src "--bin" sv-bin) ""))
+         (ok-sv-run (aos-check "inline strbuf-len + sv-clean-x64 dynamic-add binary returns exact result"
+                      (and (= (at c-sv 0) 0) (aos-run-eq (list sv-bin "--call" "main") "12"))))
+         (ok-cg (if (null od)
+                  (aos-skip "Bounce hardware popcnt & inline strbuf-len/sv-clean-x64 objdump checks" "objdump")
+                  (let* ((bb (cat tmp "/bounce_g"))
+                         (cb (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" "bench/perf_guard/awfy/Bounce.aln" "--bin" bb) ""))
+                         (db (if (= (at cb 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bb) "") (list 1 "" "")))
+                         (ds (if (= (at c-sv 0) 0) (sh/exec-cmd (list od "-d" "--no-show-raw-insn" sv-bin) "") (list 1 "" "")))
+                         (ok-pop (aos-check "Bounce -O2 emits hardware popcnt (zero SWAR imul 0x1111)"
+                                   (and (= (at db 0) 0)
+                                        (fx>= (string-find (at db 1) "popcnt" 0) 0)
+                                        (fx< (string-find (at db 1) "$0x1111" 0) 0))))
+                         (p-sv (if (= (at ds 0) 0) (string-find (at ds 1) "<sv-hot-len>:" 0) -1))
+                         (p-end (if (fx>= p-sv 0) (string-find (at ds 1) "\n\n" p-sv) -1))
+                         (body-sv (if (and (fx>= p-sv 0) (fx> p-end p-sv)) (sub (at ds 1) p-sv p-end) ""))
+                         (ok-sv-od (aos-check "sv-hot-len -O2 inlines rt_b_strbuf_len and elides gs:0xe0 under sv-clean-x64"
+                                     (and (fx> (len body-sv) 0)
+                                          (fx< (string-find body-sv "rt_b_strbuf_len" 0) 0)
+                                          (fx< (string-find body-sv "%gs:0xe0" 0) 0)))))
+                    (and ok-pop ok-sv-od)))))
+    (and ok-bt ok-sv-run ok-cg)))
+
+;; Append 64 tiny helper `def`s onto `sb` so `qsv2b_abs` crosses the parallel-fused static-quote threshold.
+(def- aos-qsv2b-helpers ((sb strbuf) (i i64) (n i64)) -> strbuf
+  (if (fx>= i n) sb
+    (aos-qsv2b-helpers (strbuf-push-str! sb (cat "(def h" (str i) " ((x i64)) -> i64 (fx+ x " (str (fx+ i 1)) "))\n"))
+      (fx+ i 1) n)))
+
+;; Append `k` consecutive integers `[base .. base+k-1]` onto `sb` to build a distinct quote list of length `k`.
+(def- aos-qsv2b-nums ((sb strbuf) (cur i64) (end i64)) -> strbuf
+  (if (fx>= cur end) sb (aos-qsv2b-nums (strbuf-push-str! (strbuf-push-byte! sb 32) (str cur)) (fx+ cur 1) end)))
+
+;; Append `ng` `(q_i '(...))` bindings (each 1000 distinct ints, total `ng*1000` cells) onto `sb`.
+(def- aos-qsv2b-groups ((sb strbuf) (g i64) (ng i64)) -> strbuf
+  (if (fx>= g ng)
+    sb
+    (let* ((base (fx+ 100000 (fx* g 1000)))
+           (s1 (strbuf-push-str! sb (cat "    (q" (str g) " '(")))
+           (s2 (aos-qsv2b-nums s1 base (fx+ base 1000)))
+           (s3 (strbuf-push-str! s2 "))\n")))
+      (aos-qsv2b-groups s3 (fx+ g 1) ng))))
+
+;; Build a live summation `(fx+ (car q0) ... (car q65))` keeping every `q0..q65` quote reachable.
+(def- aos-qsv2b-sum ((g i64) (ng i64)) -> str
+  (if (fx= (fx+ g 1) ng) (cat "(car q" (str g) ")") (cat "(fx+ (car q" (str g) ") " (aos-qsv2b-sum (fx+ g 1) ng) ")")))
+
+;; Return RW `.bss` size (`p_memsz - p_filesz`) from PT_LOAD[1] of an Alien static ELF64 binary, or `-1` if malformed.
+(def- aos-elf-rw-bss ((elf str)) -> i64
+  (if (fx< (len elf) 176) -1 (fx- (bytes-u64-at elf 160) (bytes-u64-at elf 152))))
+
+;; Verify `xqp_all` v2b `car_code 31` (`abs_cell16`, delta > 65536), `cdr_mode 2` bit15 (`abs15`, delta > 32768),
+;; and `cdr_mode 3` (`u24`, cell >= 32768 with delta > 32768) non-vacuously across x86-64, Win64 COFF, and AArch64.
+(def- aos-check-qsv2b-abs ((tmp str) (q (? str))) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/qsv2b_abs.aln"))
+         (xbin (cat tmp "/qsv2b_abs_x64"))
+         (abin (cat tmp "/qsv2b_abs_a64"))
+         (wobj (cat tmp "/qsv2b_abs_win.obj"))
+         (sb0 (aos-qsv2b-helpers (strbuf-new 65536) 0 64))
+         (sb1 (aos-qsv2b-groups (strbuf-push-str! sb0 "(def main () -> i64 !io\n  (let* (\n") 0 66))
+         (sb2 (strbuf-push-str! sb1
+                (cat "    (z1 '(1 2 3 (100999) . (100999)))\n"
+                     "    (z2 '(4 5 6 (133999) . (133999)))\n"
+                     "    (qs " (aos-qsv2b-sum 0 66) "))\n"
+                     "    (print (cat (str (car (car (cdr (cdr (cdr z1)))))) \":\" (str (car (cdr (cdr (cdr (cdr z1))))))"
+                     " \":\" (str (car (cdr (cdr (cdr (cdr z2)))))) \":\" (str qs)))\n"
+                     "    0))\n")))
+         (_ (write-file src (strbuf-to-str sb2)))
+         (want "100999:100999:133999:8745000")
+         (cx (sh/exec-cmd (list "./build/alien" "-O1" "--file" src "--bin" xbin) ""))
+         (elf-x (if (= (at cx 0) 0) (read-file xbin) ""))
+         (bss-x (aos-elf-rw-bss elf-x))
+         (ok-x (aos-check "xqp_all v2b >66K-cell non-vacuous (RW .bss >= 1.58M, file < 450K, abs16+abs15+u24) on x86-64"
+                 (and (= (at cx 0) 0)
+                      (fx>= bss-x 1584000)
+                      (fx< (len elf-x) 450000)
+                      (aos-run-eq (list xbin "--call" "main") want))))
+         (cw (sh/exec-cmd (list "./build/alien" "-O1" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" wobj) ""))
+         (ok-w (aos-check "xqp_all v2b >66K-cell abs16 + abs15 + u24 compiles cleanly on Win64 COFF (non-compact decoder)"
+                 (= (at cw 0) 0)))
+         (ok-a (if (null q)
+                 (aos-skip "xqp_all v2b >66K-cell abs16 + abs15 + u24 on AArch64" "qemu-aarch64")
+                 (let ((ca (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" abin) "")))
+                   (aos-check "xqp_all v2b >66K-cell abs16 + abs15 + u24 on AArch64 under qemu-aarch64"
+                     (and (= (at ca 0) 0) (aos-run-eq (list q abin "--call" "main") want)))))))
+    (and ok-x ok-w ok-a)))
+
+;; Direct MIR regression pinning spilled-dest `l.uge; l.sub; l.select` `(76 "b" 11 g0)` + `(3 5 off 11)` fusion.
+(def- aos-check-satsub-spilled-mir () -> bool (!io !fs-ro !exec !try)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (r (sh/exec-cmd (list st "--call" "xa-be-x64-satsub-spill-selftest" "--args" "()") "")))
+    (aos-check "spilled-dest sat-sub MIR emits (76 \"b\" 11 g0) + (3 5 off 11) and passes backend check"
+      (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) "\"OK\"")))))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
@@ -377,8 +491,11 @@
          (ok-avx (aos-check-avx-mir-guards))
          (ok-p3 (aos-check-airl-p3-guards))
          (ok-rt (aos-check-rt-tables (list "x86-64" "aarch64" "wasm32" "windows")))
-         (ok-wbt (aos-check-wasm-compact-byte-tab tmp nd)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt)))
+         (ok-wbt (aos-check-wasm-compact-byte-tab tmp nd))
+         (ok-w132 (aos-check-w132a-passes tmp (sh/which "objdump")))
+         (ok-qv2b (aos-check-qsv2b-abs tmp q))
+         (ok-ss (aos-check-satsub-spilled-mir)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

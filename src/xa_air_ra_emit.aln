@@ -2824,7 +2824,7 @@
                (try-o (xa-air-lv-tr-match-outer fn1 cands))
                (t nil)))
            (em (if (null om) fn (xa-air-lv-tr-emit fn1 om)))
-           (nf (if (eq em fn) fn (xa-air-opt-l-fn-core em))))
+           (nf (if (eq em fn) fn (xa-air-opt-l-sink-single-use-fn (xa-air-opt-l-fn-core em)))))
       (xa-air-lv-tr-map (cdr fns) ptw-m cands (cons nf acc)))))
 
 ;;; ============================================================================
