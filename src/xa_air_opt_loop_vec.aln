@@ -2542,17 +2542,18 @@
       (put (put (put done (cat "vec:" (car vhs)) t) (cat "lsr:" (car vhs)) t) (cat "unroll:" (car vhs)) t) (cdr vhs))))
 
 ;; Runs loop `f64` box unboxing once, then SIMD auto-vectorization until no candidate remains or `left` is spent.
-(def xa-air-opt-loop-vec-phase (fn0 done0 (cnt i64) (left i64))
+(def xa-air-opt-loop-vec-phase (fn0 done0 (cnt i64) (left i64) cache)
   (let* ((ub-p (not (has done0 "ubx")))
          (fn1 (if ub-p (xa-air-opt-lv-unbox-f64-fn fn0 8) fn0))
          (fn (if (eq fn1 fn0) fn0 (xa-air-opt-l-fn-core fn1)))
          (cnt1 (if (eq fn1 fn0) cnt (fx+ cnt 1)))
          (done (if ub-p (put done0 "ubx" t) done0))
-         (fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil (xa-air-opt-loop-fcx fn))))
-    (if (null fx) (list fn done cnt1)
+         (fx (if (or (fx<= left 0) (fx> (vec-len (xa-air-fn-blocks fn)) 600)) nil
+               (xa-air-opt-loop-fcx-c fn (if (eq fn fn0) cache nil)))))
+    (if (null fx) (list fn done cnt1 (if (and (pairp cache) (eq (car cache) fn)) cache nil))
       (let ((r (xa-air-opt-lv-try-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
-        (if (null r) (list fn done cnt1)
-          (xa-air-opt-loop-vec-phase (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1)))))))
+        (if (null r) (list fn done cnt1 (cons fn fx))
+          (xa-air-opt-loop-vec-phase (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1) nil))))))
 
 ;;; ============================================================================
 ;;; 7. Self-Test Fixtures (checked by xa-air-opt-loop-selftest)
