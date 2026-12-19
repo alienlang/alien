@@ -972,7 +972,8 @@
       ($x15 (!= (and lfl 64) 0) pfl (or pfl 4)) ($x12 (and lfl 128) (set! pfl (or pfl 512)))
       ($x15 (!= (and lfl 512) 0) pfl (or pfl 8)) ($x15 (!= (and lfl 1024) 0) pfl (or pfl 16))
       ($x12 (and lfl 2048) (set! pfl (or pfl 32))) ($x12 (and lfl 524288) (set! pfl (or pfl 64)))
-      ($x12 (and lfl 32768) (set! pfl (or pfl 128))) ($x12 (and lfl 16384) (set! pfl (or pfl 256)))
+      ($x12 (and lfl (if (== (arch-id) 0) 131072 32768)) (set! pfl (or pfl 128)))
+      ($x12 (and lfl (if (== (arch-id) 0) 65536 16384)) (set! pfl (or pfl 256)))
       ($x12 (and lfl 256) (set! pfl (or pfl 1024))) ($x8 (dfd (if (== dirfd -100) -2 dirfd)
       os_fl (call \"rt_pal_map_open_flags\" pfl)
       fd (sext i64 (trunc i32 (call-ext-raw \"openat\" 3 dfd path os_fl mode))))
@@ -1039,7 +1040,31 @@
       "(routine \"rt_pal_sys_fchmod\" (($x7 fd mode)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
         (call-ext-raw \"fchmod\" 0 fd mode)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
         (portable (ret (sys fchmod fd mode)))))")
-    (routine "rt_pal_sys_fchmodat" (($x7 dirfd path mode flags)) i64 (tailcall "rt_pal_chmod" path mode))))
+    (routine "rt_pal_sys_fchmodat" (($x7 dirfd path mode flags)) i64 (tailcall "rt_pal_chmod" path mode))
+    (parse-s "rt_pal_sys_pread64" (($x7 fd buf n off)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_pread64\" (($x7 fd buf n off)) i64 (impl (apple ($x9 (rc (call-ext-raw
+        \"pread\" 0 fd buf n off)) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret rc)))
+        (portable (ret (sys pread64 fd buf n off)))))")
+    (parse-s "rt_pal_sys_pwrite64" (($x7 fd buf n off)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_pwrite64\" (($x7 fd buf n off)) i64 (impl (apple ($x9 (rc (call-ext-raw
+        \"pwrite\" 0 fd buf n off)) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret rc)))
+        (portable (ret (sys pwrite64 fd buf n off)))))")
+    (parse-s "rt_pal_sys_ftruncate" (($x7 fd sz)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_ftruncate\" (($x7 fd sz)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"ftruncate\" 0 fd sz)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys ftruncate fd sz)))))")
+    (parse-s "rt_pal_sys_fsync" ((fd i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_fsync\" ((fd i64)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"fsync\" 0 fd)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys fsync fd)))))")
+    (parse-s "rt_pal_sys_fdatasync" ((fd i64)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_fdatasync\" ((fd i64)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"fsync\" 0 fd)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys fdatasync fd)))))")
+    (parse-s "rt_pal_sys_flock" (($x7 fd op)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_flock\" (($x7 fd op)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
+        (call-ext-raw \"flock\" 0 fd op)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))
+        (portable (ret (sys flock fd op)))))")))
 
 ;; Bridge wait, signal delivery, and descriptor calls; supply ENOSYS stubs.
 (def- xa-air-rt-pal-compat-process ()
