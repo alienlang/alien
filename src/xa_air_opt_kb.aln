@@ -1154,14 +1154,14 @@
          (if (null av) av-m (put av-m (xa-air-v-op-arg1 (car args)) av)))))
     (t (xa-air-opt-kb-near-args insts j (cdr args) valtbl depth av-m))))
 
-;; Returns mask `0..7` when operand `v` of `insts[i]` is a tag extraction `(l.and w (i m))` computed just before it, else -1.
+;; Returns mask `1..7` when operand `v` of `insts[i]` is a tag extraction `(l.and w (i m))` computed just before it, else -1.
 (def- xa-air-opt-kb-tag-test-p ((insts vec) (i i64) v) -> i64
   (let* ((d (xa-air-opt-kb-near-ins insts i v))
          (args (if (null d) nil (xa-air-inst-args (cdr d))))
          (b (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
          (m (if (and (pairp d) (equal (xa-air-bsw-op (cdr d)) "l.and") (eq (xa-air-v-op-tag b) 'imm-i))
               (xa-air-v-op-arg1 b) -1)))
-    (if (and (numberp m) (not (f64p m)) (>= m 0) (<= m 7)) m -1)))
+    (if (and (numberp m) (not (f64p m)) (> m 0) (<= m 7)) m -1)))
 
 ;; Single-step abstract value of defining instruction pair `d = (op . ins)` (from `xa-air-opt-kb-def-of`).
 (def- xa-air-opt-kb-def-av-d (d valtbl)
