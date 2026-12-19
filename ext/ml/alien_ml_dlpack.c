@@ -6,6 +6,44 @@
 
 #include "rt_dlpack.h"
 
+/* Interval entry for O((n_in + n_out) log(n_in + n_out)) DLPack overlap detection. */
+typedef struct {
+    uint64_t lo;
+    uint64_t last;    /* inclusive end byte (wraparound-safe) */
+    int32_t out_idx;  /* >= 0 for output j, -1 for input */
+} RtDlpInterval;
+
+/* Per-session non-aliasing scratch for DLPack pointer-plan execution and CUDA Graph capture
+ * (owned by RtState.dlp_scratch; freed in rt_cleanup_all_ex and ffi_fork_drop_abandoned_ctxs). */
+typedef struct {
+    CUdeviceptr patch_dst[RT_PLAN_MAX_IO];
+    CUdeviceptr copy_dst[RT_PLAN_MAX_IO];
+    RtDlpInterval ov_intervals[2 * RT_PLAN_MAX_IO];
+    bool ov_hit[RT_PLAN_MAX_IO];
+    int detached_for_reg[RT_PLAN_MAX_OPS];
+    bool is_out[RT_PLAN_MAX_OPS];
+    uint64_t cap_warm_reg_h[RT_PLAN_MAX_OPS];
+    uint64_t cap_reg_h[RT_PLAN_MAX_OPS];
+    RtSlot cap_in_slots[RT_PLAN_MAX_IO];
+    RtSlot *cap_in_ptrs[RT_PLAN_MAX_IO];
+    CudaPoolEntry saved_pool[RT_MAX_POOL];
+    uint64_t eager_reg_h[RT_PLAN_MAX_OPS];
+    int32_t eager_reg_to_out[RT_PLAN_MAX_OPS];
+    RtSlot run_in_slots[RT_PLAN_MAX_IO];
+    RtSlot *run_in_ptrs[RT_PLAN_MAX_IO];
+    size_t run_out_nbytes[RT_PLAN_MAX_IO];
+} RtDlpackScratch;
+
+static inline RtDlpackScratch *dlp_ensure_scratch(RtState *st) {
+    if (!st) return NULL;
+    if (st->dlp_scratch) return (RtDlpackScratch *)st->dlp_scratch;
+    if (RT_SCRATCH_OOM_HIT(3)) return NULL;
+    RtDlpackScratch *ds = (RtDlpackScratch *)malloc(sizeof(*ds));
+    if (!ds) return NULL;
+    st->dlp_scratch = ds;
+    return ds;
+}
+
 /* Maps a legacy DLPack DLDataType to Alien's RtDtype. Returns false if unsupported. */
 static bool dlp_dtype_from_dlpack(RtDLDataType dt, RtDtype *out) {
     if (dt.lanes != 1) return false;
@@ -122,9 +160,92 @@ static bool dlp_switch_stream(RtState *st, CUstream target) {
 }
 
 /* Returns true when two byte ranges overlap on the same address space (wraparound-safe). */
-static bool dlp_ranges_overlap(uint64_t a, size_t na, uint64_t b, size_t nb) {
+static inline bool dlp_ranges_overlap(uint64_t a, size_t na, uint64_t b, size_t nb) {
     if (na == 0 || nb == 0 || a == 0 || b == 0) return false;
     return (a <= b) ? (b - a < (uint64_t)na) : (a - b < (uint64_t)nb);
+}
+
+/* Inclusive end address of non-empty [base, base + nbytes), saturating at UINT64_MAX. */
+static inline uint64_t dlp_interval_last(uint64_t base, size_t nbytes) {
+    uint64_t span_m1 = (uint64_t)(nbytes - 1u);
+    return span_m1 <= UINT64_MAX - base ? base + span_m1 : UINT64_MAX;
+}
+
+static inline void dlp_iv_sift_down(RtDlpInterval *a, size_t start, size_t end) {
+    size_t root = start;
+    while (root * 2u + 1u < end) {
+        size_t child = root * 2u + 1u;
+        if (child + 1u < end && a[child].lo < a[child + 1u].lo) child++;
+        if (a[root].lo >= a[child].lo) break;
+        RtDlpInterval tmp = a[root];
+        a[root] = a[child];
+        a[child] = tmp;
+        root = child;
+    }
+}
+
+/* Deterministic in-place O(n log n) heapsort by interval start address (zero allocation). */
+static void dlp_sort_intervals(RtDlpInterval *a, size_t n) {
+    if (n < 2u) return;
+    for (size_t i = n / 2u; i > 0u; --i) dlp_iv_sift_down(a, i - 1u, n);
+    for (size_t end = n; end > 1u; --end) {
+        RtDlpInterval tmp = a[0];
+        a[0] = a[end - 1u];
+        a[end - 1u] = tmp;
+        dlp_iv_sift_down(a, 0u, end - 1u);
+    }
+}
+
+/* Marks out_overlapped[j] = true for every output j whose non-empty byte range shares at least
+ * one byte with any non-empty input or any other non-empty output. Two inputs may overlap each
+ * other. Runs in O(n_iv log n_iv) worst-case time with zero heap allocations. */
+static void dlp_mark_overlapping_outputs(RtDlpInterval *iv, size_t n_iv,
+                                         bool *out_overlapped, int32_t n_out) {
+    if (n_out > 0) memset(out_overlapped, 0, (size_t)n_out * sizeof(bool));
+    if (n_iv < 2u || n_out <= 0) return;
+    dlp_sort_intervals(iv, n_iv);
+    uint64_t max_prev_last = 0u;
+    bool have_prev = false;
+    for (size_t i = 0u; i < n_iv; ++i) {
+        if (iv[i].out_idx >= 0) {
+            bool hit = (have_prev && max_prev_last >= iv[i].lo) ||
+                       (i + 1u < n_iv && iv[i].last >= iv[i + 1u].lo);
+            if (hit) out_overlapped[iv[i].out_idx] = true;
+        }
+        if (!have_prev || iv[i].last > max_prev_last) {
+            max_prev_last = iv[i].last;
+            have_prev = true;
+        }
+    }
+}
+
+/* Merges overlapping intervals in a lo-sorted array [0..n) in place into disjoint sorted
+ * [lo, last] intervals (preserving exact byte coverage without overflow at UINT64_MAX). */
+static size_t dlp_merge_sorted_intervals(RtDlpInterval *iv, size_t n) {
+    if (n == 0u) return 0u;
+    size_t m = 1u;
+    for (size_t i = 1u; i < n; ++i) {
+        if (iv[i].lo <= iv[m - 1u].last) {
+            if (iv[i].last > iv[m - 1u].last) iv[m - 1u].last = iv[i].last;
+        } else {
+            iv[m++] = iv[i];
+        }
+    }
+    return m;
+}
+
+/* Binary search over disjoint sorted merged[0..m-1] returning true iff any merged interval
+ * shares at least one byte with inclusive [lo, last] in strict O(log m) time. */
+static bool dlp_ranges_bsearch_overlap(const RtDlpInterval *merged, size_t m,
+                                       uint64_t lo, uint64_t last) {
+    if (m == 0u) return false;
+    size_t l = 0u, r = m;
+    while (l < r) {
+        size_t mid = l + (r - l) / 2u;
+        if (merged[mid].last < lo) l = mid + 1u;
+        else r = mid;
+    }
+    return l < m && merged[l].lo <= last;
 }
 
 /* Validates caller input/output pointer descriptors and fills synthetic RtSlots for inputs. */
@@ -202,25 +323,192 @@ static bool dlp_cg_out_ok(const RtCompiledPlan *pl, int j) {
     return s >= 0 && s <= j && s < pl->cg_n_out && pl->cg_patch && pl->cg_patch->ok[pl->cg_n_in + s];
 }
 
+/* True when output j is marked patchable in pl->cg_patch->ok[pl->cg_n_in + j]. */
+static inline bool dlp_cg_patch_out_ok(const RtCompiledPlan *pl, int32_t j) {
+    if (!pl || !pl->cg_patch || !pl->cg_patch->ok || j < 0 || pl->cg_n_in < 0) return false;
+    if (j > INT_MAX - pl->cg_n_in) return false;
+    int ok_idx = pl->cg_n_in + j;
+    return ok_idx < pl->cg_patch->nbuf && pl->cg_patch->ok[ok_idx];
+}
+
+static bool dlp_any_ref_overlaps_range(RtState *st, const RtCompiledPlan *pl, uint64_t base, size_t nbytes);
+static bool dlp_collect_merged_ref_ranges(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
+                                          RtDlpInterval **out_buf, size_t *out_count);
+
 /* CR11-W5: per-output patch targets of a DLPack launch. Output j is written in place only when the
- * plan has a patch table, the caller buffer is cuMemAlloc-aligned, resident on this device, and
- * shares no byte with any input or other output (in-place updates stay staged, copied after the
- * graph ran); every other entry is 0 (staged). */
-static const CUdeviceptr *dlp_cg_patch_dsts(const RtState *st, const RtCompiledPlan *pl, int32_t n_in,
+ * plan has a patch table marking output j patchable, the caller buffer is cuMemAlloc-aligned,
+ * resident on this device, and shares no byte with any input, other output (staged or patchable),
+ * or plan REF_HANDLE; every other entry is 0 (staged). */
+static const CUdeviceptr *dlp_cg_patch_dsts(RtState *st, const RtCompiledPlan *pl, int32_t n_in,
                                             RtSlot *const *in_ptrs, int32_t n_out, const RtDlPtrArg *outputs,
                                             const size_t *out_nbytes) {
-    static CUdeviceptr dst[RT_PLAN_MAX_IO];
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) return NULL;
+    CUdeviceptr *dst = ds->patch_dst;
+    if (n_out <= 0) return dst;
+    if (n_out > RT_PLAN_MAX_IO) return NULL;
+    memset(dst, 0, (size_t)n_out * sizeof(dst[0]));
+    if (!pl || !pl->cg_patch || !pl->cg_patch->ok || n_in < 0 || n_in > RT_PLAN_MAX_IO) return dst;
+    int32_t n_cand = 0, cand_j = -1;
     for (int32_t j = 0; j < n_out; ++j) {
         uint64_t v = outputs[j].dev_ptr;
-        bool ok = pl->cg_patch && v != 0 && out_nbytes[j] > 0 && v % RT_CGP_ALIGN == 0;
-        for (int32_t i = 0; ok && i < n_in; ++i)
-            ok = !dlp_ranges_overlap(v, out_nbytes[j], in_ptrs[i]->dev_ptr, in_ptrs[i]->nbytes);
-        for (int32_t k = 0; ok && k < n_out; ++k)
-            ok = k == j || !dlp_ranges_overlap(v, out_nbytes[j], outputs[k].dev_ptr, out_nbytes[k]);
-        ok = ok && rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, out_nbytes[j]);
-        dst[j] = ok ? (CUdeviceptr)v : 0;
+        if (dlp_cg_patch_out_ok(pl, j) && v != 0u && out_nbytes[j] > 0u && (v % RT_CGP_ALIGN) == 0u) {
+            if (n_cand == 0) cand_j = j;
+            n_cand++;
+        }
     }
+    if (n_cand == 0) return dst;
+    if (n_cand == 1) {
+        uint64_t v = outputs[cand_j].dev_ptr;
+        size_t nb = out_nbytes[cand_j];
+        bool ov = false;
+        for (int32_t i = 0; !ov && i < n_in; ++i) {
+            ov = dlp_ranges_overlap(v, nb, (uint64_t)in_ptrs[i]->dev_ptr, in_ptrs[i]->nbytes);
+        }
+        for (int32_t m = 0; !ov && m < n_out; ++m) {
+            if (m != cand_j) ov = dlp_ranges_overlap(v, nb, outputs[m].dev_ptr, out_nbytes[m]);
+        }
+        if (!ov && !dlp_any_ref_overlaps_range(st, pl, v, nb) &&
+            rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, nb)) {
+            dst[cand_j] = (CUdeviceptr)v;
+        }
+        return dst;
+    }
+    size_t n_iv = 0u;
+    for (int32_t i = 0; i < n_in; ++i) {
+        uint64_t base = (uint64_t)in_ptrs[i]->dev_ptr;
+        size_t nb = in_ptrs[i]->nbytes;
+        if (base != 0u && nb > 0u) {
+            ds->ov_intervals[n_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), -1 };
+        }
+    }
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t base = outputs[j].dev_ptr;
+        size_t nb = out_nbytes[j];
+        if (base != 0u && nb > 0u) {
+            ds->ov_intervals[n_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), j };
+        }
+    }
+    dlp_mark_overlapping_outputs(ds->ov_intervals, n_iv, ds->ov_hit, n_out);
+    bool any_surv = false;
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t v = outputs[j].dev_ptr;
+        if (dlp_cg_patch_out_ok(pl, j) && v != 0u && out_nbytes[j] > 0u &&
+            (v % RT_CGP_ALIGN) == 0u && !ds->ov_hit[j]) {
+            any_surv = true;
+            break;
+        }
+    }
+    if (!any_surv) return dst;
+    RtDlpInterval *ref_iv = NULL;
+    size_t n_ref = 0u;
+    if (!dlp_collect_merged_ref_ranges(st, pl, ds, &ref_iv, &n_ref)) {
+        return dst; /* fail closed: dst stays all-zero -> staged copy */
+    }
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t v = outputs[j].dev_ptr;
+        size_t nb = out_nbytes[j];
+        if (!dlp_cg_patch_out_ok(pl, j) || v == 0u || nb == 0u || (v % RT_CGP_ALIGN) != 0u || ds->ov_hit[j]) {
+            continue;
+        }
+        if (n_ref > 0u && dlp_ranges_bsearch_overlap(ref_iv, n_ref, v, dlp_interval_last(v, nb))) {
+            continue;
+        }
+        if (rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, nb)) {
+            dst[j] = (CUdeviceptr)v;
+        }
+    }
+    if (ref_iv && ref_iv != ds->ov_intervals) free(ref_iv);
     return dst;
+}
+
+/* Builds safe CG_PATCH output targets (patch_dst[j] = 0 falls back to staged copy) and final copy
+ * destinations (copy_dst[j]) for REUSE_OUTS using the same ok-filtered O(n log n) overlap,
+ * unified REF_HANDLE, and device-residency rules as dlp_cg_patch_dsts. */
+static void dlp_cg_patch_reuse_slots(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
+                                     RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst) {
+    int32_t n_out = pl ? (int32_t)pl->cg_n_out : 0;
+    for (int32_t j = 0; j < n_out; ++j) {
+        copy_dst[j] = reuse_slots[j]->dev_ptr;
+        patch_dst[j] = 0;
+    }
+    if (n_out <= 0 || n_out > RT_PLAN_MAX_IO || !pl->cg_patch || !pl->cg_patch->ok ||
+        n_in < 0 || n_in > RT_PLAN_MAX_IO) {
+        return;
+    }
+    int32_t n_cand = 0, cand_j = -1;
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t v = (uint64_t)reuse_slots[j]->dev_ptr;
+        size_t nb = reuse_slots[j]->nbytes;
+        if (dlp_cg_patch_out_ok(pl, j) && v != 0u && nb > 0u && (v % RT_CGP_ALIGN) == 0u) {
+            if (n_cand == 0) cand_j = j;
+            n_cand++;
+        }
+    }
+    if (n_cand == 0) return;
+    if (n_cand == 1) {
+        uint64_t v = (uint64_t)reuse_slots[cand_j]->dev_ptr;
+        size_t nb = reuse_slots[cand_j]->nbytes;
+        bool ov = false;
+        for (int32_t i = 0; !ov && i < n_in; ++i) {
+            ov = dlp_ranges_overlap(v, nb, (uint64_t)in_slots[i]->dev_ptr, in_slots[i]->nbytes);
+        }
+        for (int32_t m = 0; !ov && m < n_out; ++m) {
+            if (m != cand_j) ov = dlp_ranges_overlap(v, nb, (uint64_t)reuse_slots[m]->dev_ptr, reuse_slots[m]->nbytes);
+        }
+        if (!ov && !dlp_any_ref_overlaps_range(st, pl, v, nb) &&
+            (!reuse_slots[cand_j]->is_external || rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, nb))) {
+            patch_dst[cand_j] = (CUdeviceptr)v;
+        }
+        return;
+    }
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) return; /* fail closed: patch_dst stays all-zero -> staged copy */
+    size_t n_iv = 0u;
+    for (int32_t i = 0; i < n_in; ++i) {
+        uint64_t base = (uint64_t)in_slots[i]->dev_ptr;
+        size_t nb = in_slots[i]->nbytes;
+        if (base != 0u && nb > 0u) {
+            ds->ov_intervals[n_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), -1 };
+        }
+    }
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t base = (uint64_t)reuse_slots[j]->dev_ptr;
+        size_t nb = reuse_slots[j]->nbytes;
+        if (base != 0u && nb > 0u) {
+            ds->ov_intervals[n_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), j };
+        }
+    }
+    dlp_mark_overlapping_outputs(ds->ov_intervals, n_iv, ds->ov_hit, n_out);
+    bool any_surv = false;
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t v = (uint64_t)reuse_slots[j]->dev_ptr;
+        if (dlp_cg_patch_out_ok(pl, j) && v != 0u && reuse_slots[j]->nbytes > 0u &&
+            (v % RT_CGP_ALIGN) == 0u && !ds->ov_hit[j]) {
+            any_surv = true;
+            break;
+        }
+    }
+    if (!any_surv) return;
+    RtDlpInterval *ref_iv = NULL;
+    size_t n_ref = 0u;
+    if (!dlp_collect_merged_ref_ranges(st, pl, ds, &ref_iv, &n_ref)) {
+        return; /* fail closed: patch_dst stays all-zero -> staged copy */
+    }
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t v = (uint64_t)reuse_slots[j]->dev_ptr;
+        size_t nb = reuse_slots[j]->nbytes;
+        if (!dlp_cg_patch_out_ok(pl, j) || v == 0u || nb == 0u || (v % RT_CGP_ALIGN) != 0u || ds->ov_hit[j]) {
+            continue;
+        }
+        if (n_ref > 0u && dlp_ranges_bsearch_overlap(ref_iv, n_ref, v, dlp_interval_last(v, nb))) {
+            continue;
+        }
+        if (!reuse_slots[j]->is_external || rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, nb)) {
+            patch_dst[j] = (CUdeviceptr)v;
+        }
+    }
+    if (ref_iv && ref_iv != ds->ov_intervals) free(ref_iv);
 }
 
 /* Validates output descriptors against captured plan output metadata before launching. */
@@ -245,7 +533,9 @@ static bool dlp_cg_check_outputs(const RtCompiledPlan *pl, int32_t n_out, const 
 static bool dlp_cg_copy_outputs_to_ptrs(RtState *st, RtCompiledPlan *pl,
                                         int32_t n_out, const RtDlPtrArg *outputs,
                                         const size_t *out_nbytes, char *errbuf, size_t errsz) {
-    static CUdeviceptr dst[RT_PLAN_MAX_IO];
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) return false;
+    CUdeviceptr *dst = ds->copy_dst;
     if (!dlp_cg_check_outputs(pl, n_out, outputs, out_nbytes, errbuf, errsz)) return false;
     for (int32_t j = 0; j < n_out; ++j) dst[j] = (CUdeviceptr)outputs[j].dev_ptr;
     /* CR11-W5: outputs the graph wrote in place are skipped, duplicates read their owner's location. */
@@ -306,21 +596,61 @@ replay_fail:
 }
 
 /* Pre-arms RT_DLPACK_ARG_STATIC inputs for immediate zero-copy binding on the first capture,
- * skipping any input that overlaps a caller output buffer. */
-static void dlp_prearm_static_inputs(RtCompiledPlan *pl, int32_t n_in, const RtDlPtrArg *inputs,
-                                     const RtSlot *in_slots, int32_t n_out, const RtDlPtrArg *outputs,
+ * skipping any input that overlaps a caller output buffer. Uses O(n_out) linear scan for a
+ * single non-empty static input and O((n_in + n_out) log n_out) merge+bsearch for >= 2. */
+static void dlp_prearm_static_inputs(RtDlpackScratch *ds, RtCompiledPlan *pl, int32_t n_in,
+                                     const RtDlPtrArg *inputs, const RtSlot *in_slots,
+                                     int32_t n_out, const RtDlPtrArg *outputs,
                                      const size_t *out_nbytes) {
-    if (!pl->cg_bind_enable) return;
+    if (!pl->cg_bind_enable || !ds) return;
+    int32_t n_static = 0, sole_i = -1;
     for (int32_t i = 0; i < n_in; ++i) {
-        if (!(inputs[i].flags & RT_DLPACK_ARG_STATIC) || pl->cg_bind_never[i] || inputs[i].dev_ptr == 0) continue;
-        bool aliases_out = false;
-        for (int32_t j = 0; j < n_out; ++j) {
-            if (dlp_ranges_overlap(inputs[i].dev_ptr, in_slots[i].nbytes, outputs[j].dev_ptr, out_nbytes[j])) {
-                aliases_out = true;
-                break;
-            }
+        if (!(inputs[i].flags & RT_DLPACK_ARG_STATIC) || pl->cg_bind_never[i] || inputs[i].dev_ptr == 0u) {
+            continue;
         }
-        if (aliases_out) continue;
+        if (in_slots[i].nbytes == 0u) {
+            pl->cg_bind_want[i] = true;
+            pl->cg_last_ptr[i] = (CUdeviceptr)inputs[i].dev_ptr;
+            pl->cg_ptr_streak[i] = RT_PLAN_BIND_STREAK;
+            continue;
+        }
+        if (n_static == 0) sole_i = i;
+        n_static++;
+    }
+    if (n_static == 0) return;
+    if (n_static == 1) {
+        bool ov = false;
+        for (int32_t j = 0; !ov && j < n_out; ++j) {
+            ov = dlp_ranges_overlap(inputs[sole_i].dev_ptr, in_slots[sole_i].nbytes,
+                                    outputs[j].dev_ptr, out_nbytes[j]);
+        }
+        if (!ov) {
+            pl->cg_bind_want[sole_i] = true;
+            pl->cg_last_ptr[sole_i] = (CUdeviceptr)inputs[sole_i].dev_ptr;
+            pl->cg_ptr_streak[sole_i] = RT_PLAN_BIND_STREAK;
+        }
+        return;
+    }
+    size_t n_out_iv = 0u;
+    for (int32_t j = 0; j < n_out; ++j) {
+        uint64_t base = outputs[j].dev_ptr;
+        size_t nb = out_nbytes[j];
+        if (base != 0u && nb > 0u) {
+            ds->ov_intervals[n_out_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), -1 };
+        }
+    }
+    dlp_sort_intervals(ds->ov_intervals, n_out_iv);
+    size_t n_out_merged = dlp_merge_sorted_intervals(ds->ov_intervals, n_out_iv);
+    for (int32_t i = 0; i < n_in; ++i) {
+        if (!(inputs[i].flags & RT_DLPACK_ARG_STATIC) || pl->cg_bind_never[i] ||
+            inputs[i].dev_ptr == 0u || in_slots[i].nbytes == 0u) {
+            continue;
+        }
+        if (n_out_merged > 0u &&
+            dlp_ranges_bsearch_overlap(ds->ov_intervals, n_out_merged, inputs[i].dev_ptr,
+                                       dlp_interval_last(inputs[i].dev_ptr, in_slots[i].nbytes))) {
+            continue;
+        }
         pl->cg_bind_want[i] = true;
         pl->cg_last_ptr[i] = (CUdeviceptr)inputs[i].dev_ptr;
         pl->cg_ptr_streak[i] = RT_PLAN_BIND_STREAK;
@@ -331,8 +661,10 @@ static void dlp_prearm_static_inputs(RtCompiledPlan *pl, int32_t n_in, const RtD
  * Returns false if scratch capacity RT_PLAN_MAX_CG_BUFS overflowed (overflowed buffers are freed via st). */
 static bool dlp_cg_detach_buffers(RtState *st, RtCompiledPlan *pl, uint64_t *reg_h,
                                   RtSlot *const *in_ptrs, int32_t n_in) {
-    static int detached_for_reg[RT_PLAN_MAX_OPS];
-    static bool is_out[RT_PLAN_MAX_OPS];
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) return false;
+    int *detached_for_reg = ds->detached_for_reg;
+    bool *is_out = ds->is_out;
     memset(is_out, 0, (size_t)pl->n_ops * sizeof(bool));
     for (int j = 0; j < pl->n_outputs; ++j) is_out[pl->out_regs[j]] = true;
     for (int i = 0; i < pl->n_ops; ++i) detached_for_reg[i] = -1;
@@ -414,11 +746,16 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
                                       int32_t n_in, const RtDlPtrArg *inputs, const RtSlot *in_slots,
                                       RtSlot *const *in_ptrs, int32_t n_out, const RtDlPtrArg *outputs,
                                       const size_t *out_nbytes, bool *fallback_eager) {
-    static uint64_t warm_reg_h[RT_PLAN_MAX_OPS];
-    static uint64_t reg_h[RT_PLAN_MAX_OPS];
-    static RtSlot cap_in_slots[RT_PLAN_MAX_IO];
-    static RtSlot *cap_in_ptrs[RT_PLAN_MAX_IO];
-    static CudaPoolEntry saved_pool[RT_MAX_POOL];
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) {
+        *fallback_eager = false;
+        return ffi_fail(RT_FFI_E_OOM, "ERR_OOM DLPack capture scratch allocation failed");
+    }
+    uint64_t *warm_reg_h = ds->cap_warm_reg_h;
+    uint64_t *reg_h = ds->cap_reg_h;
+    RtSlot *cap_in_slots = ds->cap_in_slots;
+    RtSlot **cap_in_ptrs = ds->cap_in_ptrs;
+    CudaPoolEntry *saved_pool = ds->saved_pool;
     *fallback_eager = false;
 
     CUstream cap_stream = st->dlpack_stream_active && st->dlpack_saved_stream ? st->dlpack_saved_stream : st->cu.stream;
@@ -455,7 +792,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         pl->cg_disabled = true;
         return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph before capture failed");
     }
-    dlp_prearm_static_inputs(pl, n_in, inputs, in_slots, n_out, outputs, out_nbytes);
+    dlp_prearm_static_inputs(ds, pl, n_in, inputs, in_slots, n_out, outputs, out_nbytes);
     bool prep_ok = rt_streams_drain_all(st, false);
     for (int i = 0; i < n_in && prep_ok; ++i) prep_ok = rt_plan_cg_prepare_input(st, pl, i, in_ptrs[i]);
     if (prep_ok && rt_cuda_sync(st) != CUDA_SUCCESS) prep_ok = false;
@@ -668,24 +1005,11 @@ static bool dlp_parse_mb_env(const char *name, size_t default_mb, size_t *out_by
     return true;
 }
 
-/* Queries current device free VRAM via cuMemGetInfo_v2 without synchronizing any GPU stream.
- * Cache is keyed on st->cu.dl_handle (invalidated across dlclose/reopen) and uses memcpy for
- * strict-aliasing-clean C11 function-pointer conversion. */
+/* Queries current device free VRAM via the per-session cuMemGetInfo_v2 pointer without syncing. */
 static bool dlp_cuda_free_vram(RtState *st, size_t *out_free) {
-    if (!st->is_cuda || !st->cu.loaded || !st->cu.dl_handle) return false;
-    typedef CUresult (*CuMemGetInfoFn)(size_t *, size_t *);
-    static void *cached_handle = NULL;
-    static CuMemGetInfoFn fn = NULL;
-    if (cached_handle != st->cu.dl_handle) {
-        void *sym = dlsym(st->cu.dl_handle, "cuMemGetInfo_v2");
-        CuMemGetInfoFn resolved_fn = NULL;
-        if (sym) memcpy(&resolved_fn, &sym, sizeof(resolved_fn));
-        fn = resolved_fn;
-        cached_handle = st->cu.dl_handle;
-    }
-    if (!fn) return false;
+    if (!st->is_cuda || !st->cu.loaded || !st->cu.cuMemGetInfo_v2) return false;
     size_t free_b = 0, total_b = 0;
-    if (fn(&free_b, &total_b) != CUDA_SUCCESS) return false;
+    if (st->cu.cuMemGetInfo_v2(&free_b, &total_b) != CUDA_SUCCESS) return false;
     *out_free = free_b;
     return true;
 }
@@ -750,78 +1074,171 @@ static bool dlp_trim_pool_to_cap(RtState *st, size_t cap_bytes) {
     return true;
 }
 
-typedef struct {
-    uint64_t handle;
-    uint64_t dev_ptr;
-    size_t nbytes;
-} RtDlpRefRange;
+typedef bool (*RtDlpRefHandleVisitor)(uint64_t handle, void *ctx);
 
-/* Appends handle's live CUDA range to out[0..*n) if not already recorded; sets *overflow on cap hit. */
-static void dlp_add_ref_range(RtState *st, uint64_t handle, RtDlpRefRange *out, int cap, int *n, bool *overflow) {
-    if (*overflow) return;
-    for (int i = 0; i < *n; ++i) {
-        if (out[i].handle == handle) return;
-    }
-    const RtSlot *hs = rt_lookup_handle(st, handle);
-    if (!hs || !hs->is_cuda || hs->nbytes == 0 || hs->dev_ptr == 0) return;
-    if (*n >= cap) {
-        *overflow = true;
-        return;
-    }
-    out[*n].handle = handle;
-    out[*n].dev_ptr = (uint64_t)hs->dev_ptr;
-    out[*n].nbytes = hs->nbytes;
-    (*n)++;
-}
-
-/* Collects deduplicated live CUDA REF_HANDLE ranges referenced by pl once per eager call. */
-static int dlp_collect_plan_ref_handles(RtState *st, const RtCompiledPlan *pl,
-                                        RtDlpRefRange *out, int cap, bool *overflow) {
-    int n = 0;
-    *overflow = false;
-    for (int i = 0; i < pl->n_ops && !*overflow; ++i) {
-        const RtPlanOp *op = &pl->ops[i];
-        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])) && !*overflow; ++r) {
-            if (op->refs[r].kind == REF_HANDLE) {
-                dlp_add_ref_range(st, op->refs[r].handle, out, cap, &n, overflow);
-            }
-        }
-        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
-            for (int a = 0; a < op->klaunch->nargs && !*overflow; ++a) {
-                const RtPlanKernelArg *pa = &op->klaunch->args[a];
-                if ((pa->arg_kind == 1 || pa->arg_kind == 2) && pa->ref.kind == REF_HANDLE) {
-                    dlp_add_ref_range(st, pa->ref.handle, out, cap, &n, overflow);
-                }
-            }
-        }
-    }
-    return n;
-}
-
-/* Fallback full scan when a plan references more than 256 distinct live CUDA REF_HANDLE slots. */
-static bool dlp_overlaps_plan_ref_handles(RtState *st, const RtCompiledPlan *pl,
-                                          uint64_t dev_ptr, size_t nbytes) {
+/* Authoritative REF_HANDLE walker matching rt_plan_ref_handles_live: visits op->refs[0..7],
+ * POP_ADAMW_MULTI state_ref + refs[0..4*k-1], and POP_KERNEL_LAUNCH pointer args. Stops early
+ * and returns false as soon as visit(handle, ctx) returns false; returns true if all visited. */
+static bool dlp_walk_plan_ref_handles(const RtCompiledPlan *pl, RtDlpRefHandleVisitor visit, void *ctx) {
     for (int i = 0; i < pl->n_ops; ++i) {
         const RtPlanOp *op = &pl->ops[i];
         for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
-            if (op->refs[r].kind != REF_HANDLE) continue;
-            const RtSlot *hs = rt_lookup_handle(st, op->refs[r].handle);
-            if (hs && hs->is_cuda && dlp_ranges_overlap(dev_ptr, nbytes, (uint64_t)hs->dev_ptr, hs->nbytes)) {
-                return true;
+            if (op->refs[r].kind == REF_HANDLE && !visit(op->refs[r].handle, ctx)) return false;
+        }
+        if (op->kind == POP_ADAMW_MULTI && op->adamw_multi) {
+            const struct RtPlanAdamwMulti *am = op->adamw_multi;
+            if (am->state_ref.kind == REF_HANDLE && !visit(am->state_ref.handle, ctx)) return false;
+            if (am->refs) {
+                for (int t = 0; t < am->k * 4; ++t) {
+                    if (am->refs[t].kind == REF_HANDLE && !visit(am->refs[t].handle, ctx)) return false;
+                }
             }
         }
         if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
             for (int a = 0; a < op->klaunch->nargs; ++a) {
                 const RtPlanKernelArg *pa = &op->klaunch->args[a];
-                if ((pa->arg_kind != 1 && pa->arg_kind != 2) || pa->ref.kind != REF_HANDLE) continue;
-                const RtSlot *hs = rt_lookup_handle(st, pa->ref.handle);
-                if (hs && hs->is_cuda && dlp_ranges_overlap(dev_ptr, nbytes, (uint64_t)hs->dev_ptr, hs->nbytes)) {
-                    return true;
+                if ((pa->arg_kind == 1 || pa->arg_kind == 2) && pa->ref.kind == REF_HANDLE &&
+                    !visit(pa->ref.handle, ctx)) {
+                    return false;
                 }
             }
         }
     }
-    return false;
+    return true;
+}
+
+typedef struct {
+    RtState *st;
+    uint64_t base;
+    size_t nbytes;
+    uint32_t seen_gen;
+    bool hit;
+} RtDlpRefProbeCtx;
+
+/* Visitor for dlp_any_ref_overlaps_range: marks hit and stops early on first overlapping CUDA ref. */
+static bool dlp_ref_probe_visit(uint64_t handle, void *vctx) {
+    RtDlpRefProbeCtx *ctx = (RtDlpRefProbeCtx *)vctx;
+    if (handle == 0u) return true;
+    RtSlot *hs = rt_lookup_handle(ctx->st, handle);
+    if (!hs || !hs->is_cuda || hs->nbytes == 0u || hs->dev_ptr == 0u) return true;
+    if (hs->dlp_ref_seen == ctx->seen_gen) return true;
+    hs->dlp_ref_seen = ctx->seen_gen;
+    if (dlp_ranges_overlap(ctx->base, ctx->nbytes, (uint64_t)hs->dev_ptr, hs->nbytes)) {
+        ctx->hit = true;
+        return false;
+    }
+    return true;
+}
+
+/* Single-candidate sparse probe: returns true iff any live CUDA REF_HANDLE in pl overlaps
+ * [base, base + nbytes), deduplicating slots in O(1) with zero sorting and zero heap allocation. */
+static bool dlp_any_ref_overlaps_range(RtState *st, const RtCompiledPlan *pl,
+                                       uint64_t base, size_t nbytes) {
+    if (!st || !pl || pl->n_ops <= 0 || base == 0u || nbytes == 0u) return false;
+    RtDlpRefProbeCtx ctx;
+    ctx.st = st;
+    ctx.base = base;
+    ctx.nbytes = nbytes;
+    ctx.seen_gen = rt_state_next_dlp_ref_gen(st);
+    ctx.hit = false;
+    (void)dlp_walk_plan_ref_handles(pl, dlp_ref_probe_visit, &ctx);
+    return ctx.hit;
+}
+
+/* Appends a live CUDA REF_HANDLE byte range to *buf. Compacts in place via sort+merge before
+ * growing past *cap so overlapping ranges reuse inline_buf with zero heap allocation; grows onto
+ * the heap only when > 3/4 of cap disjoint intervals remain (amortized O(N log N)). Returns false on OOM. */
+static bool dlp_push_ref_interval(uint64_t base, size_t nbytes, RtDlpInterval *inline_buf,
+                                  RtDlpInterval **buf, size_t *n, size_t *cap) {
+    if (*n == *cap) {
+        if (*n > 1u) {
+            dlp_sort_intervals(*buf, *n);
+            *n = dlp_merge_sorted_intervals(*buf, *n);
+        }
+        if (*n >= *cap || (*cap > 1u && *n > (*cap - (*cap >> 2)))) {
+            if (RT_SCRATCH_OOM_HIT(11)) return false;
+            size_t base_cap = *cap ? *cap : 16u;
+            size_t new_cap = 0u, bytes = 0u;
+            if (__builtin_mul_overflow(base_cap, (size_t)2u, &new_cap) ||
+                __builtin_mul_overflow(new_cap, sizeof(RtDlpInterval), &bytes)) {
+                return false;
+            }
+            RtDlpInterval *nb = NULL;
+            if (*buf == inline_buf) {
+                nb = (RtDlpInterval *)malloc(bytes);
+                if (!nb) return false;
+                if (*n > 0u) memcpy(nb, inline_buf, *n * sizeof(RtDlpInterval));
+            } else {
+                nb = (RtDlpInterval *)realloc(*buf, bytes);
+                if (!nb) return false;
+            }
+            *buf = nb;
+            *cap = new_cap;
+        }
+    }
+    (*buf)[(*n)++] = (RtDlpInterval){ base, dlp_interval_last(base, nbytes), -1 };
+    return true;
+}
+
+typedef struct {
+    RtState *st;
+    RtDlpInterval *inline_buf;
+    RtDlpInterval *buf;
+    size_t n;
+    size_t cap;
+    uint32_t seen_gen;
+} RtDlpRefCollectCtx;
+
+/* Visitor for dlp_collect_merged_ref_ranges_ex: deduplicates and appends each live CUDA ref range. */
+static bool dlp_ref_collect_visit(uint64_t handle, void *vctx) {
+    RtDlpRefCollectCtx *ctx = (RtDlpRefCollectCtx *)vctx;
+    if (handle == 0u) return true;
+    RtSlot *hs = rt_lookup_handle(ctx->st, handle);
+    if (!hs || !hs->is_cuda || hs->nbytes == 0u || hs->dev_ptr == 0u) return true;
+    if (hs->dlp_ref_seen == ctx->seen_gen) return true;
+    hs->dlp_ref_seen = ctx->seen_gen;
+    return dlp_push_ref_interval((uint64_t)hs->dev_ptr, hs->nbytes,
+                                 ctx->inline_buf, &ctx->buf, &ctx->n, &ctx->cap);
+}
+
+/* Collects all live CUDA REF_HANDLE byte ranges referenced by pl, deduplicating repeated live
+ * slots in unlimited O(1) via RtSlot.dlp_ref_seen, sorting, and merging them into disjoint sorted
+ * intervals. Uses inline_buf up to inline_cap entries (compacting in place before growing); on OOM
+ * frees any heap buffer and returns false (fail closed). */
+static bool dlp_collect_merged_ref_ranges_ex(RtState *st, const RtCompiledPlan *pl,
+                                             RtDlpInterval *inline_buf, size_t inline_cap,
+                                             RtDlpInterval **out_buf, size_t *out_count) {
+    if (!st || !pl || pl->n_ops <= 0) {
+        *out_buf = inline_buf;
+        *out_count = 0u;
+        return true;
+    }
+    RtDlpRefCollectCtx ctx;
+    ctx.st = st;
+    ctx.inline_buf = inline_buf;
+    ctx.buf = inline_buf;
+    ctx.n = 0u;
+    ctx.cap = inline_cap;
+    ctx.seen_gen = rt_state_next_dlp_ref_gen(st);
+    if (!dlp_walk_plan_ref_handles(pl, dlp_ref_collect_visit, &ctx)) {
+        if (ctx.buf != inline_buf) free(ctx.buf);
+        *out_buf = NULL;
+        *out_count = 0u;
+        return false;
+    }
+    dlp_sort_intervals(ctx.buf, ctx.n);
+    *out_buf = ctx.buf;
+    *out_count = dlp_merge_sorted_intervals(ctx.buf, ctx.n);
+    return true;
+}
+
+/* Production wrapper reusing ds->ov_intervals (8,192 inline slots; zero heap allocation up to
+ * 8,192 distinct live CUDA REF_HANDLE slots once ds->ov_hit has been populated). */
+static bool dlp_collect_merged_ref_ranges(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
+                                          RtDlpInterval **out_buf, size_t *out_count) {
+    return dlp_collect_merged_ref_ranges_ex(st, pl, ds->ov_intervals,
+                                            sizeof(ds->ov_intervals) / sizeof(ds->ov_intervals[0]),
+                                            out_buf, out_count);
 }
 
 /* Executes pl eagerly on caller_stream (CUDA) or host (CPU), writing non-overlapping 256B-aligned
@@ -829,8 +1246,10 @@ static bool dlp_overlaps_plan_ref_handles(RtState *st, const RtCompiledPlan *pl,
 static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_stream,
                               int32_t n_in, RtSlot *const *in_ptrs, int32_t n_out,
                               const RtDlPtrArg *outputs, const size_t *out_nbytes, bool async) {
-    static uint64_t reg_h[RT_PLAN_MAX_OPS];
-    static int32_t reg_to_out[RT_PLAN_MAX_OPS];
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM DLPack eager scratch allocation failed");
+    uint64_t *reg_h = ds->eager_reg_h;
+    int32_t *reg_to_out = ds->eager_reg_to_out;
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     if (st->is_cuda && pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, caller_stream)) {
         return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before eager failed");
@@ -839,43 +1258,79 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
         return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event join before eager failed");
     }
     if (st->is_cuda) {
-        RtDlpRefRange ref_ranges[256];
-        bool ref_overflow = false;
-        int n_refs = (n_out > 0) ? dlp_collect_plan_ref_handles(st, pl, ref_ranges, 256, &ref_overflow) : 0;
         for (int i = 0; i < pl->n_ops; ++i) reg_to_out[i] = -1;
+        int32_t n_cand = 0, cand_j = -1;
         for (int32_t j = 0; j < n_out; ++j) {
             int ri = pl->out_regs[j];
-            if (ri < 0 || ri >= pl->n_ops || reg_to_out[ri] >= 0 || out_nbytes[j] == 0 ||
-                outputs[j].dev_ptr == 0 || (outputs[j].dev_ptr & UINT64_C(255)) != 0) {
-                continue;
+            if (ri >= 0 && ri < pl->n_ops && out_nbytes[j] > 0u &&
+                outputs[j].dev_ptr != 0u && (outputs[j].dev_ptr & UINT64_C(255)) == 0u &&
+                dlp_can_direct_output_op(pl->ops[ri].kind)) {
+                if (n_cand == 0) cand_j = j;
+                n_cand++;
             }
-            if (!dlp_can_direct_output_op(pl->ops[ri].kind)) continue;
-            bool overlaps = false;
-            for (int32_t k = 0; k < n_in && !overlaps; ++k) {
-                if (dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
-                                       (uint64_t)in_ptrs[k]->dev_ptr, in_ptrs[k]->nbytes)) {
-                    overlaps = true;
+        }
+        if (n_cand == 1) {
+            uint64_t c_base = outputs[cand_j].dev_ptr;
+            size_t c_nb = out_nbytes[cand_j];
+            bool ov = false;
+            for (int32_t k = 0; !ov && k < n_in; ++k) {
+                ov = dlp_ranges_overlap(c_base, c_nb, (uint64_t)in_ptrs[k]->dev_ptr, in_ptrs[k]->nbytes);
+            }
+            for (int32_t m = 0; !ov && m < n_out; ++m) {
+                if (m != cand_j) ov = dlp_ranges_overlap(c_base, c_nb, outputs[m].dev_ptr, out_nbytes[m]);
+            }
+            if (!ov && !dlp_any_ref_overlaps_range(st, pl, c_base, c_nb)) {
+                reg_to_out[pl->out_regs[cand_j]] = cand_j;
+            }
+        } else if (n_cand >= 2) {
+            size_t n_iv = 0u;
+            for (int32_t k = 0; k < n_in; ++k) {
+                uint64_t base = (uint64_t)in_ptrs[k]->dev_ptr;
+                size_t nb = in_ptrs[k]->nbytes;
+                if (base != 0u && nb > 0u) {
+                    ds->ov_intervals[n_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), -1 };
                 }
             }
-            for (int32_t m = 0; m < n_out && !overlaps; ++m) {
-                if (m != j && dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
-                                                 outputs[m].dev_ptr, out_nbytes[m])) {
-                    overlaps = true;
+            for (int32_t j = 0; j < n_out; ++j) {
+                uint64_t base = outputs[j].dev_ptr;
+                size_t nb = out_nbytes[j];
+                if (base != 0u && nb > 0u) {
+                    ds->ov_intervals[n_iv++] = (RtDlpInterval){ base, dlp_interval_last(base, nb), j };
                 }
             }
-            if (!overlaps) {
-                if (ref_overflow) {
-                    overlaps = dlp_overlaps_plan_ref_handles(st, pl, outputs[j].dev_ptr, out_nbytes[j]);
-                } else {
-                    for (int h = 0; h < n_refs && !overlaps; ++h) {
-                        if (dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
-                                               ref_ranges[h].dev_ptr, ref_ranges[h].nbytes)) {
-                            overlaps = true;
+            dlp_mark_overlapping_outputs(ds->ov_intervals, n_iv, ds->ov_hit, n_out);
+            bool any_surv = false;
+            for (int32_t j = 0; j < n_out; ++j) {
+                int ri = pl->out_regs[j];
+                if (ri >= 0 && ri < pl->n_ops && out_nbytes[j] > 0u &&
+                    outputs[j].dev_ptr != 0u && (outputs[j].dev_ptr & UINT64_C(255)) == 0u &&
+                    dlp_can_direct_output_op(pl->ops[ri].kind) && !ds->ov_hit[j]) {
+                    any_surv = true;
+                    break;
+                }
+            }
+            if (any_surv) {
+                RtDlpInterval *ref_iv = NULL;
+                size_t n_ref_merged = 0u;
+                if (dlp_collect_merged_ref_ranges(st, pl, ds, &ref_iv, &n_ref_merged)) {
+                    for (int32_t j = 0; j < n_out; ++j) {
+                        int ri = pl->out_regs[j];
+                        if (ri < 0 || ri >= pl->n_ops || reg_to_out[ri] >= 0 || out_nbytes[j] == 0u ||
+                            outputs[j].dev_ptr == 0u || (outputs[j].dev_ptr & UINT64_C(255)) != 0u) {
+                            continue;
                         }
+                        if (!dlp_can_direct_output_op(pl->ops[ri].kind)) continue;
+                        if (ds->ov_hit[j]) continue;
+                        if (n_ref_merged > 0u &&
+                            dlp_ranges_bsearch_overlap(ref_iv, n_ref_merged, outputs[j].dev_ptr,
+                                                       dlp_interval_last(outputs[j].dev_ptr, out_nbytes[j]))) {
+                            continue;
+                        }
+                        reg_to_out[ri] = j;
                     }
                 }
+                if (ref_iv && ref_iv != ds->ov_intervals) free(ref_iv);
             }
-            if (!overlaps) reg_to_out[ri] = j;
         }
     }
     CUstream saved_stream = st->is_cuda ? st->cu.stream : NULL;
@@ -1149,9 +1604,11 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE plan_run_ptrs cannot run during capture"));
     }
 
-    static RtSlot in_slots[RT_PLAN_MAX_IO];
-    static RtSlot *in_ptrs[RT_PLAN_MAX_IO];
-    static size_t out_nbytes[RT_PLAN_MAX_IO];
+    RtDlpackScratch *ds = dlp_ensure_scratch(st);
+    if (!ds) return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM DLPack scratch allocation failed"));
+    RtSlot *in_slots = ds->run_in_slots;
+    RtSlot **in_ptrs = ds->run_in_ptrs;
+    size_t *out_nbytes = ds->run_out_nbytes;
     rc = dlp_validate_ptr_args(st, pl, n_in, inputs, n_out, outputs, in_slots, in_ptrs, out_nbytes);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
 

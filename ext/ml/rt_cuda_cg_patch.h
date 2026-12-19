@@ -128,6 +128,39 @@ typedef struct {
     bool cand;
 } RtCgpBufDesc;
 
+/* Exact inclusive closed range [base, base + bytes - 1] over [0, UINT64_MAX].
+ * Returns false on empty (bytes == 0) or u64 overflow (base + bytes - 1 > UINT64_MAX). */
+static inline bool rt_closed_range_u64(uint64_t base, uint64_t bytes, uint64_t *out_last) {
+    if (bytes == 0u) return false;
+    if ((bytes - 1u) > UINT64_MAX - base) return false;
+    *out_last = base + (bytes - 1u);
+    return true;
+}
+
+/* Inclusive closed interval [lo, last] with original caller payload index. */
+typedef struct {
+    uint64_t lo;
+    uint64_t last;
+    int idx;
+} RtCgpInterval;
+
+/* Iterative DFS stack entry for segment-tree traversal (depth <= log2(P) + 1 <= 32). */
+typedef struct {
+    uint32_t u, l, r;
+} RtCgpItNode;
+
+/* Static bottom-up max-last segment tree over lo-sorted closed intervals, with optional dynamic
+ * alive-only pruning (seg_alive_max + seg_has_alive) for amortized O((M + N) log N) elimination. */
+typedef struct {
+    RtCgpInterval *iv;
+    uint64_t *seg_max;       /* static max(last) over all valid leaves in subtree */
+    uint64_t *seg_alive_max; /* dynamic max(last) over alive leaves in subtree (NULL when unused) */
+    uint8_t *seg_has_alive;  /* 1 iff subtree has >= 1 alive leaf (NULL when unused) */
+    int n;
+    uint32_t P;              /* smallest power of 2 >= n (0 when n == 0) */
+    bool owns_mem;
+} RtCgpSegTree;
+
 typedef struct RtCgPatch {
     RtCgPatchApi api;
     CUgraph graph;
@@ -136,9 +169,10 @@ typedef struct RtCgPatch {
     RtCgpSite *sites;
     int n_sites, cap_sites;
     int nbuf;
+    bool all_poisoned;        /* true once global fail-closed poison fired */
     const RtCgpBufDesc *desc; /* valid only while scanning */
-    int *order;               /* candidate indices sorted by base (scan only) */
-    int n_order;
+    RtCgpSegTree tree;        /* closed-interval segment tree (scan only) */
+    int *buf_leaf;            /* buf index -> leaf index in tree, -1 if absent (scan only) */
     CUdeviceptr *cur;         /* address each buffer's sites hold in the exec */
     bool *ok;                 /* buffer is patchable */
     int *first, *count;       /* per-buffer site ranges (sites sorted by buffer) */
@@ -166,6 +200,17 @@ static bool rt_cgp_load_api(const RtState *st, RtCgPatchApi *a) {
     return a->get_nodes && a->node_type && a->kn_get && a->kn_set && a->fn_pinfo;
 }
 
+static inline void rt_cgp_segtree_free(RtCgpSegTree *t) {
+    if (!t) return;
+    if (t->owns_mem) {
+        free(t->iv);
+        free(t->seg_max);
+        free(t->seg_alive_max);
+        free(t->seg_has_alive);
+    }
+    memset(t, 0, sizeof(*t));
+}
+
 /* Releases every host allocation of p and destroys its template graph (never the exec). */
 static void rt_cgp_free(RtState *st, RtCgPatch *p) {
     if (!p) return;
@@ -182,7 +227,8 @@ static void rt_cgp_free(RtState *st, RtCgPatch *p) {
     }
     free(p->nodes);
     free(p->sites);
-    free(p->order);
+    rt_cgp_segtree_free(&p->tree);
+    free(p->buf_leaf);
     free(p->cur);
     free(p->ok);
     free(p->first);
@@ -190,30 +236,252 @@ static void rt_cgp_free(RtState *st, RtCgPatch *p) {
     free(p);
 }
 
-/* Index of the candidate buffer whose [base, base + span) holds v, or -1 (binary search). */
+/* Checked u64 addition; false on overflow. */
+static inline bool rt_cgp_u64_add(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_add_overflow(a, b, out);
+}
+
+/* Checked u64 multiplication; false on overflow. */
+static inline bool rt_cgp_u64_mul(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static inline bool rt_cgp_iv_less(const RtCgpInterval *a, const RtCgpInterval *b) {
+    if (a->lo != b->lo) return a->lo < b->lo;
+    if (a->last != b->last) return a->last < b->last;
+    return a->idx < b->idx;
+}
+
+static inline void rt_cgp_iv_sift_down(RtCgpInterval *a, int start, int end) {
+    int root = start;
+    while (root * 2 + 1 < end) {
+        int child = root * 2 + 1;
+        if (child + 1 < end && rt_cgp_iv_less(&a[child], &a[child + 1])) child++;
+        if (!rt_cgp_iv_less(&a[root], &a[child])) break;
+        RtCgpInterval tmp = a[root];
+        a[root] = a[child];
+        a[child] = tmp;
+        root = child;
+    }
+}
+
+/* Deterministic in-place O(n log n) heapsort of closed intervals by (lo, last, idx). */
+static void rt_cgp_sort_intervals(RtCgpInterval *iv, int n) {
+    if (n < 2) return;
+    for (int i = n / 2; i > 0; --i) rt_cgp_iv_sift_down(iv, i - 1, n);
+    for (int end = n; end > 1; --end) {
+        RtCgpInterval tmp = iv[0];
+        iv[0] = iv[end - 1];
+        iv[end - 1] = tmp;
+        rt_cgp_iv_sift_down(iv, 0, end - 1);
+    }
+}
+
+static inline uint32_t rt_cgp_next_pow2(int n) {
+    uint32_t p = 1u;
+    while (p < (uint32_t)n) p <<= 1;
+    return p;
+}
+
+/* Builds a bottom-up max-last segment tree over iv[0..n-1] (sorts iv in place).
+ * Padding leaves i >= n hold 0 and are never descended (push guard checks l < n).
+ * Valid leaf [0, 0] has last == 0 and is distinguished by l < n (and seg_has_alive == 1). */
+static void rt_cgp_segtree_build_inplace(RtCgpSegTree *t, RtCgpInterval *iv, int n,
+                                         uint64_t *seg_max, uint64_t *seg_alive_max,
+                                         uint8_t *seg_has_alive, bool owns_mem) {
+    memset(t, 0, sizeof(*t));
+    if (n <= 0) return;
+    rt_cgp_sort_intervals(iv, n);
+    uint32_t P = rt_cgp_next_pow2(n);
+    t->iv = iv;
+    t->seg_max = seg_max;
+    t->seg_alive_max = seg_alive_max;
+    t->seg_has_alive = seg_has_alive;
+    t->n = n;
+    t->P = P;
+    t->owns_mem = owns_mem;
+    if (seg_max) {
+        seg_max[0] = 0u;
+        for (uint32_t i = 0u; i < (uint32_t)n; ++i) seg_max[P + i] = iv[i].last;
+        for (uint32_t i = (uint32_t)n; i < P; ++i) seg_max[P + i] = 0u;
+        for (uint32_t u = P - 1u; u >= 1u; --u) {
+            uint64_t lm = seg_max[u << 1];
+            uint64_t rm = seg_max[(u << 1) | 1u];
+            seg_max[u] = lm >= rm ? lm : rm;
+        }
+    }
+    if (seg_alive_max && seg_has_alive) {
+        seg_alive_max[0] = 0u;
+        seg_has_alive[0] = 0u;
+        for (uint32_t i = 0u; i < (uint32_t)n; ++i) {
+            seg_alive_max[P + i] = iv[i].last;
+            seg_has_alive[P + i] = 1u;
+        }
+        for (uint32_t i = (uint32_t)n; i < P; ++i) {
+            seg_alive_max[P + i] = 0u;
+            seg_has_alive[P + i] = 0u;
+        }
+        for (uint32_t u = P - 1u; u >= 1u; --u) {
+            uint8_t la = seg_has_alive[u << 1];
+            uint8_t ra = seg_has_alive[(u << 1) | 1u];
+            seg_has_alive[u] = la | ra;
+            if (la && ra) {
+                uint64_t lm = seg_alive_max[u << 1];
+                uint64_t rm = seg_alive_max[(u << 1) | 1u];
+                seg_alive_max[u] = lm >= rm ? lm : rm;
+            } else if (la) {
+                seg_alive_max[u] = seg_alive_max[u << 1];
+            } else if (ra) {
+                seg_alive_max[u] = seg_alive_max[(u << 1) | 1u];
+            } else {
+                seg_alive_max[u] = 0u;
+            }
+        }
+    }
+}
+
+/* Marks leaf leaf_idx dead in the dynamic alive-max tree and updates ancestors in O(log P). */
+static inline void rt_cgp_segtree_kill(RtCgpSegTree *t, uint32_t leaf_idx) {
+    uint32_t pos = t->P + leaf_idx;
+    if (!t->seg_has_alive[pos]) return;
+    t->seg_has_alive[pos] = 0u;
+    t->seg_alive_max[pos] = 0u;
+    for (uint32_t x = pos >> 1; x >= 1u; x >>= 1) {
+        uint8_t la = t->seg_has_alive[x << 1];
+        uint8_t ra = t->seg_has_alive[(x << 1) | 1u];
+        t->seg_has_alive[x] = la | ra;
+        if (la && ra) {
+            uint64_t lm = t->seg_alive_max[x << 1];
+            uint64_t rm = t->seg_alive_max[(x << 1) | 1u];
+            t->seg_alive_max[x] = lm >= rm ? lm : rm;
+        } else if (la) {
+            t->seg_alive_max[x] = t->seg_alive_max[x << 1];
+        } else if (ra) {
+            t->seg_alive_max[x] = t->seg_alive_max[(x << 1) | 1u];
+        } else {
+            t->seg_alive_max[x] = 0u;
+        }
+    }
+}
+
+/* Index of a candidate buffer whose closed range [base, last] holds v, or -1.
+ * Iterative segment-tree query stopping on the first hit: strict worst-case O(log n) even on
+ * deeply nested or enclosing [0, UINT64_MAX] intervals. */
 static int rt_cgp_match(const RtCgPatch *p, CUdeviceptr v) {
-    int lo = 0, hi = p->n_order - 1, hit = -1;
-    while (lo <= hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (p->desc[p->order[mid]].base <= v) { hit = mid; lo = mid + 1; }
-        else hi = mid - 1;
+    if (!p || p->tree.n <= 0 || !p->tree.seg_max) return -1;
+    const RtCgpInterval *iv = p->tree.iv;
+    const uint64_t *seg_max = p->tree.seg_max;
+    uint32_t n = (uint32_t)p->tree.n;
+    uint32_t P = p->tree.P;
+    uint64_t q = (uint64_t)v;
+    RtCgpItNode stk[64];
+    int sp = 0;
+    if (iv[0].lo <= q && seg_max[1u] >= q) stk[sp++] = (RtCgpItNode){ 1u, 0u, P - 1u };
+    while (sp > 0) {
+        RtCgpItNode cur = stk[--sp];
+        if (cur.l == cur.r) {
+            if (iv[cur.l].lo <= q && iv[cur.l].last >= q) return iv[cur.l].idx;
+            continue;
+        }
+        uint32_t mid = cur.l + ((cur.r - cur.l) >> 1);
+        uint32_t rc = (cur.u << 1) | 1u;
+        uint32_t lc = cur.u << 1;
+        if (mid + 1u < n && iv[mid + 1u].lo <= q && seg_max[rc] >= q)
+            stk[sp++] = (RtCgpItNode){ rc, mid + 1u, cur.r };
+        if (iv[cur.l].lo <= q && seg_max[lc] >= q)
+            stk[sp++] = (RtCgpItNode){ lc, cur.l, mid };
     }
-    if (hit < 0) return -1;
-    const RtCgpBufDesc *d = &p->desc[p->order[hit]];
-    return v - d->base < d->span ? p->order[hit] : -1;
+    return -1;
 }
 
-/* Drops every candidate whose range intersects [lo, hi) without being the attributed buffer. */
-static void rt_cgp_poison_range(RtCgPatch *p, CUdeviceptr lo, CUdeviceptr hi, int keep) {
-    for (int k = 0; k < p->n_order; ++k) {
-        int b = p->order[k];
-        const RtCgpBufDesc *d = &p->desc[b];
-        if (b != keep && lo < d->base + d->span && d->base < hi) p->ok[b] = false;
+/* Fails closed by poisoning every candidate in p and clearing the dynamic alive tree.
+ * Idempotent O(1) after the first global poison. */
+static void rt_cgp_poison_all(RtCgPatch *p) {
+    if (!p || p->all_poisoned) return;
+    p->all_poisoned = true;
+    if (p->ok) {
+        for (int b = 0; b < p->nbuf; ++b) p->ok[b] = false;
+    }
+    if (p->tree.seg_has_alive && p->tree.seg_alive_max && p->tree.P > 0u) {
+        size_t nodes = (size_t)p->tree.P * 2u;
+        memset(p->tree.seg_has_alive, 0, nodes * sizeof(uint8_t));
+        memset(p->tree.seg_alive_max, 0, nodes * sizeof(uint64_t));
     }
 }
 
-/* Appends a site for buffer b; false only on host allocation failure. */
+/* Drops every candidate whose closed range intersects [lo, lo + bytes - 1] without being `keep`.
+ * Empty ranges (bytes == 0) are a no-op; overflowing ranges fail closed (poison all candidates).
+ * Dynamic alive-max pruning guarantees amortized O((M + N) log N) across M calls and N candidates. */
+static void rt_cgp_poison_range(RtCgPatch *p, CUdeviceptr lo, uint64_t bytes, int keep) {
+    if (!p || p->all_poisoned || p->nbuf <= 0 || p->tree.n <= 0 || bytes == 0u) return;
+    uint64_t q_last = 0u;
+    if (!rt_closed_range_u64((uint64_t)lo, bytes, &q_last)) {
+        rt_cgp_poison_all(p);
+        return;
+    }
+    if (!p->tree.seg_has_alive || !p->tree.seg_alive_max) {
+        rt_cgp_poison_all(p);
+        return;
+    }
+    const RtCgpInterval *iv = p->tree.iv;
+    uint32_t n = (uint32_t)p->tree.n;
+    uint32_t P = p->tree.P;
+    uint64_t q_lo = (uint64_t)lo;
+    RtCgpItNode stk[64];
+    int sp = 0;
+    if (p->tree.seg_has_alive[1u] && iv[0].lo <= q_last && p->tree.seg_alive_max[1u] >= q_lo)
+        stk[sp++] = (RtCgpItNode){ 1u, 0u, P - 1u };
+    while (sp > 0) {
+        RtCgpItNode cur = stk[--sp];
+        if (cur.l == cur.r) {
+            if (iv[cur.l].lo <= q_last && iv[cur.l].last >= q_lo) {
+                int b = iv[cur.l].idx;
+                if (b != keep) {
+                    p->ok[b] = false;
+                    rt_cgp_segtree_kill(&p->tree, cur.l);
+                }
+            }
+            continue;
+        }
+        uint32_t mid = cur.l + ((cur.r - cur.l) >> 1);
+        uint32_t rc = (cur.u << 1) | 1u;
+        uint32_t lc = cur.u << 1;
+        if (mid + 1u < n && p->tree.seg_has_alive[rc] &&
+            iv[mid + 1u].lo <= q_last && p->tree.seg_alive_max[rc] >= q_lo)
+            stk[sp++] = (RtCgpItNode){ rc, mid + 1u, cur.r };
+        if (p->tree.seg_has_alive[lc] &&
+            iv[cur.l].lo <= q_last && p->tree.seg_alive_max[lc] >= q_lo)
+            stk[sp++] = (RtCgpItNode){ lc, cur.l, mid };
+    }
+}
+
+/* Marks candidate b unpatchable and synchronizes its dynamic alive-tree leaf. */
+static inline void rt_cgp_kill_buf(RtCgPatch *p, int b) {
+    if (!p || b < 0 || b >= p->nbuf) return;
+    if (p->ok) p->ok[b] = false;
+    if (p->buf_leaf && p->buf_leaf[b] >= 0 &&
+        p->tree.seg_has_alive && p->tree.seg_alive_max &&
+        (uint32_t)p->buf_leaf[b] < (uint32_t)p->tree.n) {
+        rt_cgp_segtree_kill(&p->tree, (uint32_t)p->buf_leaf[b]);
+    }
+}
+
+/* True once scanning can stop early (global poison, any opaque kernel, or zero alive candidates). */
+static inline bool rt_cgp_scan_done(const RtCgPatch *p) {
+    if (!p) return true;
+    if (p->all_poisoned || p->n_opaque > 0) return true;
+    if (p->tree.P > 0u && p->tree.seg_has_alive && !p->tree.seg_has_alive[1u]) return true;
+    return false;
+}
+
+/* Appends a site for live buffer b; kills b (and appends nothing) if delta >= limit.
+ * Returns false only on host allocation failure. */
 static bool rt_cgp_add_site(RtCgPatch *p, int node, uint32_t where, int b, uint64_t delta) {
+    if (p->desc && b >= 0 && b < p->nbuf && delta >= (uint64_t)p->desc[b].limit) {
+        rt_cgp_kill_buf(p, b);
+        return true;
+    }
+    if (p->ok && b >= 0 && b < p->nbuf && !p->ok[b]) return true;
     if (p->n_sites == p->cap_sites) {
         if (p->cap_sites < 0 || p->cap_sites > INT_MAX / 2) return false;
         int cap = p->cap_sites ? p->cap_sites * 2 : 64;
@@ -225,7 +493,6 @@ static bool rt_cgp_add_site(RtCgPatch *p, int node, uint32_t where, int b, uint6
         p->cap_sites = cap;
     }
     p->sites[p->n_sites++] = (RtCgpSite){ node, where, b, delta };
-    if (delta >= p->desc[b].limit) p->ok[b] = false;
     return true;
 }
 
@@ -292,10 +559,10 @@ static bool rt_cgp_keep_kernel(RtCgPatch *p, RtCgNode node, const RtCgKernelPara
     return true;
 }
 
-/* Scans one kernel node: every 8-byte aligned parameter word inside a candidate buffer is a site.
+/* Scans one kernel node: every 8-byte aligned parameter word inside a live candidate buffer is a site.
  * Nodes the driver cannot describe count as opaque. False only on host allocation failure. */
-static bool rt_cgp_scan_kernel(RtCgPatch *p, RtCgNode node) {
-    static size_t off[RT_CGP_MAX_PARAMS], sz[RT_CGP_MAX_PARAMS];
+static bool rt_cgp_scan_kernel(RtCgPatch *p, RtCgNode node, size_t *off, size_t *sz) {
+    if (rt_cgp_scan_done(p)) return true;
     RtCgKernelParams kp;
     memset(&kp, 0, sizeof(kp));
     int n = 0;
@@ -306,73 +573,106 @@ static bool rt_cgp_scan_kernel(RtCgPatch *p, RtCgNode node) {
         return true;
     }
     int first = p->n_sites, node_idx = p->n_nodes;
-    for (int i = 0; i < n; ++i) {
+    bool done = false;
+    for (int i = 0; i < n && !done; ++i) {
         for (size_t k = 0; k + 8u <= sz[i]; k += 8u) {
             uint64_t v = 0;
             memcpy(&v, (const uint8_t *)kp.kernel_params[i] + k, 8u);
             int b = rt_cgp_match(p, (CUdeviceptr)v);
-            if (b >= 0 && !rt_cgp_add_site(p, node_idx, (uint32_t)(off[i] + k), b, v - p->desc[b].base))
-                return false;
+            if (b >= 0 && p->ok[b]) {
+                uint64_t delta = v - (uint64_t)p->desc[b].base;
+                if (delta >= (uint64_t)p->desc[b].limit) {
+                    rt_cgp_kill_buf(p, b);
+                    if (rt_cgp_scan_done(p)) { done = true; break; }
+                } else if (!rt_cgp_add_site(p, node_idx, (uint32_t)(off[i] + k), b, delta)) {
+                    return false;
+                }
+            }
         }
     }
-    if (p->n_sites == first) return true;
+    int w = first;
+    for (int s = first; s < p->n_sites; ++s) {
+        if (p->ok[p->sites[s].buf]) p->sites[w++] = p->sites[s];
+    }
+    p->n_sites = w;
+    if (p->n_sites == first || rt_cgp_scan_done(p)) {
+        p->n_sites = first;
+        return true;
+    }
     if (!rt_cgp_keep_kernel(p, node, &kp, off, sz, n, blob)) return false;
     return true;
 }
 
-/* Saturating a + b. */
-static inline uint64_t rt_cgp_sat_add(uint64_t a, uint64_t b) {
-    uint64_t r;
-    return __builtin_add_overflow(a, b, &r) ? UINT64_MAX : r;
-}
-
-/* Saturating a * b. */
-static inline uint64_t rt_cgp_sat_mul(uint64_t a, uint64_t b) {
-    uint64_t r;
-    return __builtin_mul_overflow(a, b, &r) ? UINT64_MAX : r;
-}
-
-/* Attributes one device-side copy / fill address: a site when it starts inside a candidate whose
- * logical size holds the whole extent, otherwise every candidate the extent reaches is dropped. */
-static bool rt_cgp_scan_addr(RtCgPatch *p, int node_idx, uint32_t where, CUdeviceptr base, uint64_t extent,
-                             bool *any) {
+/* Attributes one device-side copy / fill address: a site when it starts inside a live candidate whose
+ * logical size holds the whole extent, otherwise every candidate the extent reaches is dropped.
+ * Overflow in extent or [base, base + extent - 1] fails closed by poisoning all candidates. */
+static bool rt_cgp_scan_addr(RtCgPatch *p, int node_idx, uint32_t where, CUdeviceptr base,
+                             uint64_t extent, bool ext_ok, bool *any) {
+    if (rt_cgp_scan_done(p)) return true;
+    if (!ext_ok) {
+        rt_cgp_poison_all(p);
+        return true;
+    }
     int b = rt_cgp_match(p, base);
-    uint64_t hi = rt_cgp_sat_add(base, extent ? extent : 1u);
-    rt_cgp_poison_range(p, base, (CUdeviceptr)hi, b);
-    if (b < 0) return true;
-    uint64_t delta = base - p->desc[b].base;
-    if (rt_cgp_sat_add(delta, extent) > p->desc[b].limit) p->ok[b] = false;
+    rt_cgp_poison_range(p, base, extent ? extent : 1u, b);
+    if (rt_cgp_scan_done(p) || b < 0 || !p->ok[b]) return true;
+    uint64_t delta = (uint64_t)base - (uint64_t)p->desc[b].base;
+    uint64_t end_off = 0u;
+    if (!rt_cgp_u64_add(delta, extent, &end_off) || end_off > (uint64_t)p->desc[b].limit ||
+        delta >= (uint64_t)p->desc[b].limit) {
+        rt_cgp_kill_buf(p, b);
+        return true;
+    }
     *any = true;
     return rt_cgp_add_site(p, node_idx, where, b, delta);
 }
 
-/* Conservative byte extent of one side of a 3-D copy measured from its base address. */
-static uint64_t rt_cgp_copy_extent(size_t x, size_t y, size_t z, size_t pitch, size_t height,
-                                   const RtCgMemcpy3D *m) {
+/* Conservative byte extent of one side of a 3-D copy measured from its base address.
+ * Returns false on u64 overflow so callers fail closed. */
+static bool rt_cgp_copy_extent(size_t x, size_t y, size_t z, size_t pitch, size_t height,
+                               const RtCgMemcpy3D *m, uint64_t *out_ext) {
     uint64_t pt = pitch > m->width_bytes ? pitch : m->width_bytes;
     uint64_t ht = height > m->height ? height : m->height;
-    uint64_t rows = rt_cgp_sat_add(rt_cgp_sat_add(y, m->height ? m->height - 1u : 0u),
-                                   rt_cgp_sat_mul(rt_cgp_sat_add(z, m->depth ? m->depth - 1u : 0u), ht));
-    return rt_cgp_sat_add(rt_cgp_sat_add(x, rt_cgp_sat_mul(rows, pt)), m->width_bytes);
+    uint64_t y_hi = 0u, z_hi = 0u, z_rows = 0u, rows = 0u, row_bytes = 0u, x_off = 0u;
+    if (!rt_cgp_u64_add((uint64_t)y, m->height ? (uint64_t)m->height - 1u : 0u, &y_hi) ||
+        !rt_cgp_u64_add((uint64_t)z, m->depth ? (uint64_t)m->depth - 1u : 0u, &z_hi) ||
+        !rt_cgp_u64_mul(z_hi, ht, &z_rows) ||
+        !rt_cgp_u64_add(y_hi, z_rows, &rows) ||
+        !rt_cgp_u64_mul(rows, pt, &row_bytes) ||
+        !rt_cgp_u64_add((uint64_t)x, row_bytes, &x_off) ||
+        !rt_cgp_u64_add(x_off, (uint64_t)m->width_bytes, out_ext))
+        return false;
+    return true;
 }
 
 /* Scans a memcpy node (device-side source / destination addresses). False on allocation failure
  * or when the node cannot be read while it might touch a candidate (the graph is then refused). */
 static bool rt_cgp_scan_memcpy(RtCgPatch *p, RtCgNode node, bool *refuse) {
+    if (rt_cgp_scan_done(p)) return true;
     RtCgMemcpy3D m;
     memset(&m, 0, sizeof(m));
     if (!p->api.mc_get || p->api.mc_get(node, &m) != CUDA_SUCCESS) { *refuse = true; return true; }
     bool any = false;
-    int idx = p->n_nodes;
-    if ((m.src_type == RT_CG_MEM_DEVICE || m.src_type == RT_CG_MEM_UNIFIED) &&
-        !rt_cgp_scan_addr(p, idx, 0u, m.src_dev,
-                          rt_cgp_copy_extent(m.src_x, m.src_y, m.src_z, m.src_pitch, m.src_height, &m), &any))
-        return false;
-    if ((m.dst_type == RT_CG_MEM_DEVICE || m.dst_type == RT_CG_MEM_UNIFIED) &&
-        !rt_cgp_scan_addr(p, idx, 1u, m.dst_dev,
-                          rt_cgp_copy_extent(m.dst_x, m.dst_y, m.dst_z, m.dst_pitch, m.dst_height, &m), &any))
-        return false;
-    if (!any) return true;
+    int first = p->n_sites, idx = p->n_nodes;
+    if (m.src_type == RT_CG_MEM_DEVICE || m.src_type == RT_CG_MEM_UNIFIED) {
+        uint64_t ext = 0u;
+        bool ext_ok = rt_cgp_copy_extent(m.src_x, m.src_y, m.src_z, m.src_pitch, m.src_height, &m, &ext);
+        if (!rt_cgp_scan_addr(p, idx, 0u, m.src_dev, ext, ext_ok, &any)) return false;
+    }
+    if (!rt_cgp_scan_done(p) && (m.dst_type == RT_CG_MEM_DEVICE || m.dst_type == RT_CG_MEM_UNIFIED)) {
+        uint64_t ext = 0u;
+        bool ext_ok = rt_cgp_copy_extent(m.dst_x, m.dst_y, m.dst_z, m.dst_pitch, m.dst_height, &m, &ext);
+        if (!rt_cgp_scan_addr(p, idx, 1u, m.dst_dev, ext, ext_ok, &any)) return false;
+    }
+    int w = first;
+    for (int s = first; s < p->n_sites; ++s) {
+        if (p->ok[p->sites[s].buf]) p->sites[w++] = p->sites[s];
+    }
+    p->n_sites = w;
+    if (!any || p->n_sites == first || rt_cgp_scan_done(p)) {
+        p->n_sites = first;
+        return true;
+    }
     if (!p->api.mc_set) { *refuse = true; return true; }
     RtCgpNode *rec = rt_cgp_new_node(p, node, RT_CGN_MEMCPY);
     if (!rec) return false;
@@ -383,14 +683,21 @@ static bool rt_cgp_scan_memcpy(RtCgPatch *p, RtCgNode node, bool *refuse) {
 
 /* Scans a memset node (its destination rows). Same contract as rt_cgp_scan_memcpy. */
 static bool rt_cgp_scan_memset(RtCgPatch *p, RtCgNode node, bool *refuse) {
+    if (rt_cgp_scan_done(p)) return true;
     RtCgMemsetParams m;
     memset(&m, 0, sizeof(m));
     if (!p->api.ms_get || p->api.ms_get(node, &m) != CUDA_SUCCESS) { *refuse = true; return true; }
-    uint64_t row = rt_cgp_sat_mul(m.width, m.element_size);
-    uint64_t ext = rt_cgp_sat_add(rt_cgp_sat_mul(m.height ? m.height - 1u : 0u, m.pitch), row);
+    uint64_t row = 0u, prev_rows = 0u, ext = 0u;
+    bool ext_ok = rt_cgp_u64_mul((uint64_t)m.width, (uint64_t)m.element_size, &row) &&
+                  rt_cgp_u64_mul(m.height ? (uint64_t)m.height - 1u : 0u, (uint64_t)m.pitch, &prev_rows) &&
+                  rt_cgp_u64_add(prev_rows, row, &ext);
+    int first = p->n_sites;
     bool any = false;
-    if (!rt_cgp_scan_addr(p, p->n_nodes, 0u, m.dst, ext, &any)) return false;
-    if (!any) return true;
+    if (!rt_cgp_scan_addr(p, p->n_nodes, 0u, m.dst, ext, ext_ok, &any)) return false;
+    if (!any || p->n_sites == first || rt_cgp_scan_done(p)) {
+        p->n_sites = first;
+        return true;
+    }
     if (!p->api.ms_set) { *refuse = true; return true; }
     RtCgpNode *rec = rt_cgp_new_node(p, node, RT_CGN_MEMSET);
     if (!rec) return false;
@@ -401,41 +708,94 @@ static bool rt_cgp_scan_memset(RtCgPatch *p, RtCgNode node, bool *refuse) {
 
 /* Scans every node of the template. False when the graph must be refused as a whole. */
 static bool rt_cgp_scan_graph(RtCgPatch *p, CUgraph graph) {
+    if (rt_cgp_scan_done(p)) return true;
     size_t n = 0;
     if (p->api.get_nodes(graph, NULL, &n) != CUDA_SUCCESS || n == 0 || n > (size_t)INT_MAX / 2) return false;
-    RtCgNode *nodes = (RtCgNode *)malloc(n * sizeof(*nodes));
-    if (!nodes) return false;
+    RtCgNode *nodes = RT_SCRATCH_OOM_HIT(7) ? NULL : (RtCgNode *)malloc(n * sizeof(*nodes));
+    size_t *param_scratch = RT_SCRATCH_OOM_HIT(8) ? NULL : (size_t *)malloc(2u * RT_CGP_MAX_PARAMS * sizeof(size_t));
+    if (!nodes || !param_scratch) {
+        free(nodes);
+        free(param_scratch);
+        return false;
+    }
+    size_t *off = param_scratch;
+    size_t *sz = param_scratch + RT_CGP_MAX_PARAMS;
     bool ok = p->api.get_nodes(graph, nodes, &n) == CUDA_SUCCESS, refuse = false;
-    for (size_t i = 0; ok && !refuse && i < n; ++i) {
+    for (size_t i = 0; ok && !refuse && !rt_cgp_scan_done(p) && i < n; ++i) {
         int t = -1;
         if (p->api.node_type(nodes[i], &t) != CUDA_SUCCESS) { refuse = true; break; }
         switch (t) {
-            case RT_CGN_KERNEL: ok = rt_cgp_scan_kernel(p, nodes[i]); break;
+            case RT_CGN_KERNEL: ok = rt_cgp_scan_kernel(p, nodes[i], off, sz); break;
             case RT_CGN_MEMCPY: ok = rt_cgp_scan_memcpy(p, nodes[i], &refuse); break;
             case RT_CGN_MEMSET: ok = rt_cgp_scan_memset(p, nodes[i], &refuse); break;
             case RT_CGN_HOST: case RT_CGN_EMPTY: case RT_CGN_WAIT_EVENT: case RT_CGN_EVENT_RECORD: break;
             default: refuse = true; break; /* child graphs, conditionals, alloc / free, batch mem ops */
         }
     }
+    free(param_scratch);
     free(nodes);
     return ok && !refuse;
 }
 
-/* Sorts sites by buffer (stable counting sort) and fills the per-buffer ranges, dropping the sites
- * of buffers that ended up unpatchable and any node left without sites. False on allocation failure. */
+/* Sorts sites by buffer (stable counting sort), compacts away nodes left with no surviving sites,
+ * remaps surviving site node indices, and fills the per-buffer ranges. False on allocation failure. */
 static bool rt_cgp_index_sites(RtCgPatch *p) {
-    RtCgpSite *sorted = (RtCgpSite *)malloc((size_t)(p->n_sites ? p->n_sites : 1) * sizeof(*sorted));
-    if (!sorted) return false;
+    int nb = p->nbuf > 0 ? p->nbuf : 1;
     memset(p->count, 0, (size_t)p->nbuf * sizeof(int));
     for (int s = 0; s < p->n_sites; ++s)
         if (p->ok[p->sites[s].buf]) p->count[p->sites[s].buf]++;
     int at = 0;
     for (int b = 0; b < p->nbuf; ++b) { p->first[b] = at; at += p->count[b]; }
-    int *fill = p->order; /* reuse as a cursor array (nbuf ints) */
+    RtCgpSite *sorted = (RtCgpSite *)malloc((size_t)(at ? at : 1) * sizeof(*sorted));
+    int *fill = sorted ? (int *)malloc((size_t)nb * sizeof(int)) : NULL;
+    int *node_remap = (fill && p->n_nodes > 0)
+        ? (RT_SCRATCH_OOM_HIT(10) ? NULL : (int *)malloc((size_t)p->n_nodes * sizeof(int)))
+        : NULL;
+    if (!sorted || !fill || (p->n_nodes > 0 && !node_remap)) {
+        free(sorted);
+        free(fill);
+        free(node_remap);
+        return false;
+    }
     for (int b = 0; b < p->nbuf; ++b) fill[b] = p->first[b];
+    if (node_remap) {
+        for (int i = 0; i < p->n_nodes; ++i) node_remap[i] = -1;
+    }
     for (int s = 0; s < p->n_sites; ++s) {
         int b = p->sites[s].buf;
-        if (p->ok[b]) sorted[fill[b]++] = p->sites[s];
+        if (p->ok[b]) {
+            sorted[fill[b]++] = p->sites[s];
+            if (node_remap && p->sites[s].node >= 0 && p->sites[s].node < p->n_nodes)
+                node_remap[p->sites[s].node] = 0;
+        }
+    }
+    free(fill);
+    if (node_remap) {
+        int w_nodes = 0;
+        for (int i = 0; i < p->n_nodes; ++i) {
+            if (node_remap[i] < 0) {
+                free(p->nodes[i].blob);
+                free(p->nodes[i].argv);
+            } else {
+                node_remap[i] = w_nodes;
+                if (w_nodes != i) p->nodes[w_nodes] = p->nodes[i];
+                w_nodes++;
+            }
+        }
+        p->n_nodes = w_nodes;
+        if (w_nodes == 0) {
+            free(p->nodes);
+            p->nodes = NULL;
+            p->cap_nodes = 0;
+        } else if (w_nodes < p->cap_nodes) {
+            RtCgpNode *shrunk = (RtCgpNode *)realloc(p->nodes, (size_t)w_nodes * sizeof(*shrunk));
+            if (shrunk) {
+                p->nodes = shrunk;
+                p->cap_nodes = w_nodes;
+            }
+        }
+        for (int s = 0; s < at; ++s) sorted[s].node = node_remap[sorted[s].node];
+        free(node_remap);
     }
     free(p->sites);
     p->sites = sorted;
@@ -444,54 +804,110 @@ static bool rt_cgp_index_sites(RtCgPatch *p) {
     return true;
 }
 
-/* Builds the patch table of an instantiated graph. Takes ownership of graph (kept for the node
- * handles the exec setters need, destroyed on failure). bufs[b].cand proposes buffer b; on return
- * p->ok[b] says whether it can be retargeted. NULL when nothing is patchable or the graph is refused. */
-static RtCgPatch *rt_cgp_create(RtState *st, CUgraph graph, const RtCgpBufDesc *bufs, int nbuf) {
+/* Builds the patch table of an instantiated graph using caller-supplied driver API pointers.
+ * Takes ownership of graph (kept for the node handles the exec setters need, destroyed on failure).
+ * Fails closed (returns NULL) if any proposed candidate has an empty (span == 0) or overflowing
+ * [base, base + span - 1] range, or if nothing is patchable or the graph is refused. */
+static RtCgPatch *rt_cgp_create_with_api(RtState *st, const RtCgPatchApi *api, CUgraph graph,
+                                         const RtCgpBufDesc *bufs, int nbuf) {
     RtCgPatch *p = (RtCgPatch *)calloc(1, sizeof(RtCgPatch));
     int nb = nbuf > 0 ? nbuf : 1;
-    bool ok = p && nbuf > 0 && rt_cgp_load_api(st, &p->api);
+    bool api_ok = api && api->get_nodes && api->node_type && api->kn_get && api->kn_set && api->fn_pinfo;
+    bool ok = p && nbuf > 0 && bufs && api_ok;
+    RtCgpInterval *iv = NULL;
+    int n_cand = 0;
     if (ok) {
+        p->api = *api;
         p->graph = graph;
         graph = NULL;
         p->nbuf = nbuf;
         p->desc = bufs;
-        p->order = (int *)malloc((size_t)nb * sizeof(int));
         p->cur = (CUdeviceptr *)calloc((size_t)nb, sizeof(CUdeviceptr));
         p->ok = (bool *)calloc((size_t)nb, sizeof(bool));
         p->first = (int *)calloc((size_t)nb, sizeof(int));
         p->count = (int *)calloc((size_t)nb, sizeof(int));
-        ok = p->order && p->cur && p->ok && p->first && p->count;
+        p->buf_leaf = (int *)malloc((size_t)nb * sizeof(int));
+        iv = (RtCgpInterval *)malloc((size_t)nb * sizeof(*iv));
+        if (p->buf_leaf) {
+            for (int b = 0; b < nb; ++b) p->buf_leaf[b] = -1;
+        }
+        ok = p->cur && p->ok && p->first && p->count && p->buf_leaf && iv;
     }
     for (int b = 0; ok && b < nbuf; ++b) {
         p->cur[b] = bufs[b].base;
-        p->ok[b] = bufs[b].cand && bufs[b].base && bufs[b].span && bufs[b].limit && bufs[b].limit <= bufs[b].span;
-        if (!p->ok[b]) continue;
-        int k = p->n_order++; /* insertion sort by base: candidates are few hundred at most */
-        while (k > 0 && bufs[p->order[k - 1]].base > bufs[b].base) { p->order[k] = p->order[k - 1]; --k; }
-        p->order[k] = b;
+        if (!bufs[b].cand) continue;
+        uint64_t last = 0u;
+        if (bufs[b].span == 0u || !rt_closed_range_u64((uint64_t)bufs[b].base, (uint64_t)bufs[b].span, &last)) {
+            ok = false;
+            break;
+        }
+        if (bufs[b].base && bufs[b].limit && bufs[b].limit <= bufs[b].span) {
+            p->ok[b] = true;
+            iv[n_cand++] = (RtCgpInterval){ (uint64_t)bufs[b].base, last, b };
+        }
     }
-    ok = ok && p->n_order > 0 && rt_cgp_scan_graph(p, p->graph);
+    if (ok && n_cand > 0) {
+        if (n_cand > (1 << 29)) {
+            ok = false;
+        } else {
+            uint32_t P = rt_cgp_next_pow2(n_cand);
+            size_t nodes = (size_t)P * 2u;
+            uint64_t *seg_max = (uint64_t *)malloc(nodes * sizeof(*seg_max));
+            uint64_t *seg_alive_max = seg_max ? (uint64_t *)malloc(nodes * sizeof(*seg_alive_max)) : NULL;
+            uint8_t *seg_has_alive = seg_alive_max ? (uint8_t *)malloc(nodes * sizeof(*seg_has_alive)) : NULL;
+            if (!seg_max || !seg_alive_max || !seg_has_alive) {
+                free(seg_max);
+                free(seg_alive_max);
+                free(seg_has_alive);
+                ok = false;
+            } else {
+                rt_cgp_segtree_build_inplace(&p->tree, iv, n_cand, seg_max, seg_alive_max, seg_has_alive, true);
+                for (int i = 0; i < p->tree.n; ++i) p->buf_leaf[p->tree.iv[i].idx] = i;
+                iv = NULL;
+            }
+        }
+    }
+    free(iv);
+    ok = ok && p->tree.n > 0 && rt_cgp_scan_graph(p, p->graph);
     /* A kernel node the driver cannot describe may read or write any proposed buffer through a
-     * parameter this scan never saw: refuse the graph (every buffer stays staged). */
-    ok = ok && p->n_opaque == 0;
+     * parameter this scan never saw: refuse the graph (every buffer stays staged). Also stop
+     * immediately when global overflow poison fired or every candidate died during the scan. */
+    ok = ok && p->n_opaque == 0 && !p->all_poisoned &&
+         p->tree.P > 0u && p->tree.seg_has_alive && p->tree.seg_has_alive[1u] != 0u;
     /* A proposed buffer the graph never names is left staged: the caller proved a raw-pointer op
      * touches it, so an absent site means an access this scan cannot see. */
     if (ok) {
         for (int s = 0; s < p->n_sites; ++s) p->count[p->sites[s].buf]++;
         for (int b = 0; b < nbuf; ++b)
-            if (p->count[b] == 0) p->ok[b] = false;
+            if (p->count[b] == 0) rt_cgp_kill_buf(p, b);
     }
     ok = ok && rt_cgp_index_sites(p);
     bool any = false;
     for (int b = 0; ok && b < nbuf; ++b) any = any || p->ok[b];
-    if (p) p->desc = NULL;
+    if (p) {
+        p->desc = NULL;
+        rt_cgp_segtree_free(&p->tree);
+        free(p->buf_leaf);
+        p->buf_leaf = NULL;
+    }
     if (!ok || !any) {
-        if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
+        if (graph && st && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
         rt_cgp_free(st, p);
         return NULL;
     }
     return p;
+}
+
+/* Builds the patch table of an instantiated graph. Takes ownership of graph (kept for the node
+ * handles the exec setters need, destroyed on failure). bufs[b].cand proposes buffer b; on return
+ * p->ok[b] says whether it can be retargeted. NULL when nothing is patchable or the graph is refused. */
+static RtCgPatch *rt_cgp_create(RtState *st, CUgraph graph, const RtCgpBufDesc *bufs, int nbuf) {
+    RtCgPatchApi api;
+    if (!st || !rt_cgp_load_api(st, &api)) {
+        if (graph && st && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
+        return NULL;
+    }
+    return rt_cgp_create_with_api(st, &api, graph, bufs, nbuf);
 }
 
 /* Points every site of buffer b at target (+ its offset). The exec changes only at rt_cgp_commit. */
