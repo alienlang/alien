@@ -518,14 +518,333 @@
                (alf-parse-init-err (cdr rows) (fx+ idx 1)
                  (put insm idx (list pc kind tgt a0 a1 op inst st-r st-b ln "" "")) (put pcm pc idx) u2 sc2 pb2)))))))))
 
+;; Extract exact 0-offset outlined prologue symbol `<__xa_a64_pro_...>` from a `bl` line, or `""` otherwise.
+(def- alf-pro-sym-name ((ln str)) -> str
+  (let ((p0 (s/index-of ln "<__xa_a64_pro_")))
+    (if (fx< p0 0)
+      ""
+      (let* ((s1 (fx+ p0 1))
+             (p1 (s/index-of (sub ln s1 (len ln)) ">")))
+        (if (fx<= p1 0)
+          ""
+          (let ((sym (sub ln s1 (fx+ s1 p1))))
+            (if (s/contains sym "+") "" sym)))))))
+
+;; Parse an AArch64 immediate token `#[-][0x]<digits>` into `(cons ok val)` (rejects registers/overflow).
+(def- alf-parse-dec ((s str) (i i64) (acc i64)) -> (pair bool i64)
+  (cond
+    ((fx>= i (len s)) (cons (fx> i 0) acc))
+    ((fx> acc 1000000000) (cons nil 0))
+    (t (let ((c (byte s i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (alf-parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))
+           (cons nil 0))))))
+
+(def- alf-parse-hex ((s str) (i i64) (acc i64)) -> (pair bool i64)
+  (cond
+    ((fx>= i (len s)) (cons (fx> i 0) acc))
+    ((fx> acc 100000000) (cons nil 0))
+    (t (let* ((c (byte s i))
+              (d (cond
+                   ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                   ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                   ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                   (t -1))))
+         (if (fx< d 0) (cons nil 0) (alf-parse-hex s (fx+ i 1) (fx+ (fx* acc 16) d)))))))
+
+(def- alf-parse-imm ((tok str)) -> (pair bool i64)
+  (let ((t0 (s/trim (s/replace-all tok "," ""))))
+    (if (not (s/starts-with t0 "#"))
+      (cons nil 0)
+      (let* ((neg (and (fx>= (len t0) 2) (fx= (byte t0 1) 45)))
+             (rest (sub t0 (if neg 2 1) (len t0)))
+             (pr (if (or (s/starts-with rest "0x") (s/starts-with rest "0X"))
+                   (alf-parse-hex (sub rest 2 (len rest)) 0 0)
+                   (alf-parse-dec rest 0 0))))
+        (if (car pr) (cons t (if neg (fx- 0 (cdr pr)) (cdr pr))) (cons nil 0))))))
+
+;; Parse immediate offset from memory bracket `brk` (`sp` -> 0, `sp, #-0x10` -> -16); rejects register offsets.
+(def- alf-mem-imm-off ((brk str)) -> (pair bool i64)
+  (let ((c (s/index-of brk ",")))
+    (if (fx< c 0)
+      (cons t 0)
+      (let ((off (s/trim (sub brk (fx+ c 1) (len brk)))))
+        (if (s/contains off ",") (cons nil 0) (alf-parse-imm off))))))
+
+;; True when `ln` ends with a pre-indexed writeback bracket `]!` (ignoring trailing comments).
+(def- alf-mem-preidx-p ((ln str)) -> bool
+  (let* ((cm (s/index-of ln "//"))
+         (s0 (s/trim (if (fx>= cm 0) (sub ln 0 cm) ln))))
+    (s/ends-with s0 "]!")))
+
+;; True when `ln` has no post-index operand after `]` (ignoring trailing comments and optional `!`).
+(def- alf-mem-no-postidx-p ((ln str)) -> bool
+  (let* ((cm (s/index-of ln "//"))
+         (s0 (s/trim (if (fx>= cm 0) (sub ln 0 cm) ln))))
+    (or (s/ends-with s0 "]") (s/ends-with s0 "]!"))))
+
+;; True when `tok` is a 64-bit integer GPR (`x0`..`x30` or `xzr`; rejects SIMD `q*`/`d*`/`v*` and 32-bit `w*`).
+(def- alf-x64-gpr-p ((tok str)) -> bool
+  (or (equal tok "xzr") (fx>= (alf-a64-xreg-num tok) 0)))
+
+;; True when `rows` (the body of an outlined `-Os` prologue helper) strictly performs frame-bounded 64-bit GPR stack setup
+;; `[sp-off, 0)` (relative to incoming `sp = 0`, never writing to caller frame `>= 0` or below current `sp`), using only
+;; `sp`, `x29` (proven derived from `mov x29, sp`), `x16`, and `x17`, zero relocations/calls/branches/flag ops, ending in `ret`.
+(def- alf-pro-body-safe-p ((rows (list str)) (seen-ret bool) (sp-off i64) (fp-off i64)) -> bool
+  (cond
+    ((null rows) seen-ret)
+    ((s/contains (car rows) ">:") seen-ret)
+    (t
+     (let* ((ln (car rows))
+            (has-rel (or (s/contains ln "R_AARCH64_") (s/contains ln "ARM64_RELOC_")))
+            (inst (if has-rel nil (alf-inst ln))))
+       (cond
+         (has-rel nil)
+         ((null inst) (alf-pro-body-safe-p (cdr rows) seen-ret sp-off fp-off))
+         (seen-ret nil)
+         (t
+          (let* ((op (car inst))
+                 (dst (if (pairp (cdr inst)) (alf-reg-token (nth 1 inst)) ""))
+                 (s1 (if (fx>= (len inst) 3) (alf-reg-token (nth 2 inst)) "")))
+            (cond
+              ((equal op "ret")
+               (if (and (fx<= sp-off -16) (fx= (fxand sp-off 15) 0)
+                        (or (null (cdr inst)) (and (fx= (len inst) 2) (equal dst "x30"))))
+                 (alf-pro-body-safe-p (cdr rows) t sp-off fp-off)
+                 nil))
+              ((or (equal op "stp") (equal op "str") (equal op "stur"))
+               (let* ((brk (alf-a64-mem-bracket ln))
+                      (base (if (equal brk "") "" (alf-a64-mem-base brk)))
+                      (oi (alf-mem-imm-off brk))
+                      (pre (alf-mem-preidx-p ln))
+                      (w (if (equal op "stp") 16 8))
+                      (gpr-ok (if (equal op "stp")
+                                (and (alf-x64-gpr-p dst) (alf-x64-gpr-p s1))
+                                (alf-x64-gpr-p dst))))
+                 (if (not (and gpr-ok (alf-mem-no-postidx-p ln) (car oi)))
+                   nil
+                   (let ((off (cdr oi)))
+                     (cond
+                       ((and pre (equal base "sp") (fx= sp-off 0) (equal op "stp")
+                             (equal dst "x29") (equal s1 "x15") (fx= off -16))
+                        (alf-pro-body-safe-p (cdr rows) nil -16 fp-off))
+                       ((and (not pre) (fx<= sp-off -16)
+                             (or (equal base "sp") (and (fx<= fp-off 0) (equal base "x29"))))
+                        (let* ((b-off (if (equal base "sp") sp-off fp-off))
+                               (lo (fx+ b-off off))
+                               (hi (fx+ lo w))
+                               (sp-ok (or (not (equal base "sp")) (fx= (fxand sp-off 15) 0))))
+                          (if (and sp-ok (fx>= lo sp-off) (fx<= hi -16))
+                            (alf-pro-body-safe-p (cdr rows) nil sp-off fp-off)
+                            nil)))
+                       (t nil))))))
+              ((and (fx<= sp-off -16) (equal op "mov") (equal dst "x29") (equal s1 "sp") (fx= (len inst) 3))
+               (alf-pro-body-safe-p (cdr rows) nil sp-off sp-off))
+              ((and (fx<= sp-off -16) (equal op "mov") (or (equal dst "x16") (equal dst "x17")))
+               (alf-pro-body-safe-p (cdr rows) nil sp-off fp-off))
+              ((and (fx<= sp-off -16) (equal op "sub") (equal dst "sp") (equal s1 "sp") (fx>= (len inst) 4))
+               (let* ((im (alf-parse-imm (nth 3 inst)))
+                      (sh (cond
+                            ((fx= (len inst) 4) (cons t 0))
+                            ((and (fx= (len inst) 6) (equal (nth 4 inst) "lsl"))
+                             (let ((si (alf-parse-imm (nth 5 inst))))
+                               (if (and (car si) (or (fx= (cdr si) 0) (fx= (cdr si) 12))) si (cons nil 0))))
+                            (t (cons nil 0)))))
+                 (if (and (car im) (car sh) (fx> (cdr im) 0) (fx<= (cdr im) 65536))
+                   (let ((nsp (fx- sp-off (fxshl (cdr im) (cdr sh)))))
+                     (if (fx= (fxand nsp 15) 0)
+                       (alf-pro-body-safe-p (cdr rows) nil nsp fp-off)
+                       nil))
+                   nil)))
+              (t nil)))))))))
+
+;; Collect verified safe `<__xa_a64_pro_*>` targets called within the entry window (`idx <= 2`) of `body` into
+;; `sym -> normalized-entry-addr` (caching rejected names as `""` so total work is strictly O(S + D)).
+(def- alf-collect-safe-pros ((body (list str)) (idx i64) (table (list str)) (rows (list str)) (acc (map str str))) -> (map str str)
+  (if (or (fx> idx 2) (null body) (s/contains (car body) ">:"))
+    acc
+    (let* ((ln (car body))
+           (inst (alf-inst ln)))
+      (if (null inst)
+        (alf-collect-safe-pros (cdr body) idx table rows acc)
+        (let ((sym (if (equal (car inst) "bl") (alf-pro-sym-name ln) "")))
+          (if (or (equal sym "") (has acc sym))
+            (alf-collect-safe-pros (cdr body) (fx+ idx 1) table rows acc)
+            (let ((addr (alf-sym-address table sym)))
+              (if (null addr)
+                (alf-collect-safe-pros (cdr body) (fx+ idx 1) table rows (put acc sym ""))
+                (let* ((pbody (alf-symbol-body rows addr))
+                       (safe (and (pairp pbody) (alf-pro-body-safe-p pbody nil 0 1))))
+                  (alf-collect-safe-pros (cdr body) (fx+ idx 1) table rows
+                    (put acc sym (if safe (alf-norm-hex addr) ""))))))))))))
+
+;; True when straight-line entry instructions `0..lim-1` capture the incoming return address (`x30`) into `x15` via
+;; `mov x15, x30` using a strict fail-closed allowlist (only `mov x15, x30`, `nop`, or single-dst `mov` to a register
+;; other than `x15`/`w15`/`x29`/`w29`/`x30`/`w30`/`sp`/`wsp`; rejects multi-dst `ldp` and every other opcode).
+(def- alf-entry-lr15-p ((insns (map i64 any)) (i i64) (lim i64) (lr15 bool)) -> bool
+  (if (fx>= i lim)
+    lr15
+    (let* ((ins (get insns i))
+           (op (nth 5 ins))
+           (inst (nth 6 ins))
+           (dst (if (pairp (cdr inst)) (alf-reg-token (nth 1 inst)) ""))
+           (s1 (if (fx>= (len inst) 3) (alf-reg-token (nth 2 inst)) "")))
+      (cond
+        ((equal op "nop") (alf-entry-lr15-p insns (fx+ i 1) lim lr15))
+        ((and (equal op "mov") (fx= (len inst) 3) (equal dst "x15") (equal s1 "x30"))
+         (alf-entry-lr15-p insns (fx+ i 1) lim t))
+        ((and (equal op "mov") (fx= (len inst) 3)
+              (not (or (equal dst "x15") (equal dst "w15") (equal dst "x29") (equal dst "w29")
+                       (equal dst "x30") (equal dst "w30") (equal dst "sp") (equal dst "wsp"))))
+         (alf-entry-lr15-p insns (fx+ i 1) lim lr15))
+        (t nil)))))
+
+;; Clear registers clobbered by a verified outlined `-Os` prologue helper (`x16`, `x17`, `x29`, `x30`) from bitmask `m`.
+(def- alf-pro-clr-mask ((m i64)) -> i64
+  (alf-zmask-clr (alf-zmask-clr (alf-zmask-clr (alf-zmask-clr m 16) 17) 29) 30))
+
+;; Unit controls pinning `alf-pro-body-safe-p`, `alf-pro-sym-name`, and CFG `bl` binding against tampering.
+(def- alf-pro-safe-selftest () -> bool
+  (let* ((good '("    84e8:\tstp\tx29, x15, [sp, #-0x10]!" "    84ec:\tmov\tx29, sp"
+                 "    84f0:\tsub\tsp, sp, #0x20" "    84f4:\tmov\tx16, #0x1"
+                 "    84f8:\tmov\tx17, #0x7" "    84fc:\tstp\tx17, x16, [x29, #-0x10]"
+                 "    8500:\tstp\tx24, x23, [x29, #-0x20]" "    8504:\tret"))
+         (bad-x0 '("    84e8:\tmov\tx0, #0x0" "    84ec:\tret"))
+         (bad-mem '("    84e8:\tstr\tx16, [x24]" "    84ec:\tret"))
+         (bad-flg '("    84e8:\tsubs\tsp, sp, #0x20" "    84ec:\tret"))
+         (bad-noret '("    84e8:\tmov\tx29, sp"))
+         (bad-post '("    84e8:\tret" "    84ec:\tmov\tx29, sp"))
+         (bad-retx0 '("    84e8:\tmov\tx29, sp" "    84ec:\tret\tx0"))
+         (bad-fp-x0 '("    84e8:\tmov\tx29, x0" "    84ec:\tstr\tx1, [x29]" "    84f0:\tret"))
+         (bad-fp-early '("    84e8:\tstr\tx1, [x29]" "    84ec:\tmov\tx29, sp" "    84f0:\tret"))
+         (bad-reg-sp '("    84e8:\tstr\tx1, [sp, x0]" "    84ec:\tret"))
+         (bad-reg-fp '("    84e8:\tmov\tx29, sp" "    84ec:\tstr\tx1, [x29, x0]" "    84f0:\tret"))
+         (bad-sub-reg '("    84e8:\tsub\tsp, sp, x0, uxtx" "    84ec:\tret"))
+         (bad-caller-sp '("    84e8:\tstr\txzr, [sp, #0x10]" "    84ec:\tret"))
+         (bad-caller-fp '("    84e8:\tstp\tx29, x15, [sp, #-0x10]!" "    84ec:\tmov\tx29, sp"
+                          "    84f0:\tstr\txzr, [x29, #0x10]" "    84f4:\tret"))
+         (bad-below-sp '("    84e8:\tstp\tx29, x15, [sp, #-0x10]!" "    84ec:\tstr\txzr, [sp, #-0x8]" "    84f0:\tret"))
+         (bad-simd-stp '("    84e8:\tstp\tq0, q1, [sp, #-0x10]!" "    84ec:\tret"))
+         (bad-sp-align '("    84e8:\tstr\tx0, [sp, #-8]!" "    84ec:\tstr\tx1, [sp]" "    84f0:\tret"))
+         (bad-sub-align '("    84e8:\tsub\tsp, sp, #8" "    84ec:\tret"))
+         (bad-clob-lr '("    84e8:\tstp\tx29, x15, [sp, #-0x10]!" "    84ec:\tstr\txzr, [sp, #8]" "    84f0:\tret"))
+         (bad-bare-ret '("    84e8:\tret"))
+         (bad-fp-before-save '("    84e8:\tmov\tx29, sp" "    84ec:\tstp\tx29, x15, [sp, #-0x10]!" "    84f0:\tret"))
+         (pro-m (put (map) "__xa_a64_pro_4" "84e8"))
+         (eb '("eb"))
+         (mini-fn
+           (lambda ((bl-ln str) (rel-ln str))
+             (append (list "    1000:\tmov\tx15, x30" bl-ln)
+               (if (equal rel-ln "") nil (list rel-ln))
+               (list "    1008:\tmov\tx23, x0"
+                     "    100c:\tadrp\tx24, 0x1000"
+                     "\t\t000000000000100c:  R_AARCH64_ADR_PREL_PG_HI21\teb"
+                     "    1010:\tadd\tx24, x24, #0x0"
+                     "\t\t0000000000001010:  R_AARCH64_ADD_ABS_LO12_NC\teb"
+                     "    1014:\tcbz\tx0, 0x1020"
+                     "    1018:\tldurb\tw0, [x0]"
+                     "    101c:\tcbnz\tx0, 0x1034"
+                     "    1020:\tsturb\tw0, [x24]"
+                     "    1024:\tmov\tx0, #-0x3"
+                     "    1028:\tmov\tx1, #0x0"
+                     "    102c:\tbl\t0x2000 <rt_lib_leaf_gate_upd>"
+                     "    1030:\tb\t0x1068"
+                     "    1034:\tmov\tx0, #-0x1"
+                     "    1038:\tmov\tx1, #0x2"
+                     "    103c:\tbl\t0x2000 <rt_lib_leaf_gate_upd>"
+                     "    1040:\tmov\tx0, #0x0"
+                     "    1044:\tstrb\tw0, [x24, x0]"
+                     "    1048:\tstrb\twzr, [x24, x0]"
+                     "    1068:\tret"))))
+         (cfg-ok (alf-scan-init-err (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>" "") eb pro-m))
+         (cfg-rel-ok (alf-scan-init-err (funcall mini-fn "    1004:\tbl\t0x1004 <__xa_a64_pro_4>"
+                                          "\t\t0000000000001004:  R_AARCH64_CALL26\t__xa_a64_pro_4") eb pro-m))
+         (cfg-rel-bad (not (alf-scan-init-err (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>"
+                                                "\t\t0000000000001004:  R_AARCH64_CALL26\tevil_fn") eb pro-m)))
+         (cfg-pc-bad (not (alf-scan-init-err (funcall mini-fn "    1004:\tbl\t0x9999 <__xa_a64_pro_4>" "") eb pro-m)))
+         ;; Identical to `cfg-ok` except `mov x15, x30` replaced with `nop`: missing LR capture must reject the exemption.
+         (cfg-nolr-bad (not (alf-scan-init-err
+                              (cons "    1000:\tnop" (cdr (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>" "")))
+                              eb pro-m)))
+         ;; Second-destination `ldp` clobbering x15 after capture or x30 before capture must fail closed.
+         (cfg-ldp15-bad (not (alf-scan-init-err
+                               (cons "    0ffc:\tmov\tx15, x30"
+                                 (cons "    1000:\tldp\tx9, x15, [sp]"
+                                   (cdr (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>" ""))))
+                               eb pro-m)))
+         (cfg-ldp30-bad (not (alf-scan-init-err
+                               (cons "    0ffc:\tldp\tx9, x30, [sp]"
+                                 (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>" ""))
+                               eb pro-m)))
+         ;; Overwriting `sp` or `x29` before the outlined prologue helper saves them must fail closed.
+         (cfg-sp-bad (not (alf-scan-init-err
+                            (cons "    0ffc:\tmov\tsp, x0"
+                              (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>" ""))
+                            eb pro-m)))
+         (cfg-fp-bad (not (alf-scan-init-err
+                            (cons "    0ffc:\tmov\tx29, x0"
+                              (funcall mini-fn "    1004:\tbl\t0x84e8 <__xa_a64_pro_4>" ""))
+                            eb pro-m)))
+         ;; Clobbering x16 across `bl <__xa_a64_pro_4>` (with valid `mov x15, x30`) must invalidate x16 before `cbz x16`.
+         (clob-fn (list "    1000:\tmov\tx15, x30"
+                        "    1004:\tmov\tx16, x0"
+                        "    1008:\tbl\t0x84e8 <__xa_a64_pro_4>"
+                        "    100c:\tmov\tx23, x0"
+                        "    1010:\tadrp\tx24, 0x1000"
+                        "\t\t0000000000001010:  R_AARCH64_ADR_PREL_PG_HI21\teb"
+                        "    1014:\tadd\tx24, x24, #0x0"
+                        "\t\t0000000000001014:  R_AARCH64_ADD_ABS_LO12_NC\teb"
+                        "    1018:\tcbz\tx16, 0x1024"
+                        "    101c:\tldurb\tw0, [x0]"
+                        "    1020:\tcbnz\tx0, 0x1038"
+                        "    1024:\tsturb\tw0, [x24]"
+                        "    1028:\tmov\tx0, #-0x3"
+                        "    102c:\tmov\tx1, #0x0"
+                        "    1030:\tbl\t0x2000 <rt_lib_leaf_gate_upd>"
+                        "    1034:\tb\t0x106c"
+                        "    1038:\tmov\tx0, #-0x1"
+                        "    103c:\tmov\tx1, #0x2"
+                        "    1040:\tbl\t0x2000 <rt_lib_leaf_gate_upd>"
+                        "    1044:\tmov\tx0, #0x0"
+                        "    1048:\tstrb\tw0, [x24, x0]"
+                        "    104c:\tstrb\twzr, [x24, x0]"
+                        "    106c:\tret"))
+         (cfg-clob-bad (not (alf-scan-init-err clob-fn eb pro-m))))
+    (and (alf-pro-body-safe-p good nil 0 1)
+         (not (alf-pro-body-safe-p bad-x0 nil 0 1))
+         (not (alf-pro-body-safe-p bad-mem nil 0 1))
+         (not (alf-pro-body-safe-p bad-flg nil 0 1))
+         (not (alf-pro-body-safe-p bad-noret nil 0 1))
+         (not (alf-pro-body-safe-p bad-post nil 0 1))
+         (not (alf-pro-body-safe-p bad-retx0 nil 0 1))
+         (not (alf-pro-body-safe-p bad-fp-x0 nil 0 1))
+         (not (alf-pro-body-safe-p bad-fp-early nil 0 1))
+         (not (alf-pro-body-safe-p bad-reg-sp nil 0 1))
+         (not (alf-pro-body-safe-p bad-reg-fp nil 0 1))
+         (not (alf-pro-body-safe-p bad-sub-reg nil 0 1))
+         (not (alf-pro-body-safe-p bad-caller-sp nil 0 1))
+         (not (alf-pro-body-safe-p bad-caller-fp nil 0 1))
+         (not (alf-pro-body-safe-p bad-below-sp nil 0 1))
+         (not (alf-pro-body-safe-p bad-simd-stp nil 0 1))
+         (not (alf-pro-body-safe-p bad-sp-align nil 0 1))
+         (not (alf-pro-body-safe-p bad-sub-align nil 0 1))
+         (not (alf-pro-body-safe-p bad-clob-lr nil 0 1))
+         (not (alf-pro-body-safe-p bad-bare-ret nil 0 1))
+         (not (alf-pro-body-safe-p bad-fp-before-save nil 0 1))
+         cfg-ok cfg-rel-ok cfg-rel-bad cfg-pc-bad cfg-nolr-bad cfg-ldp15-bad cfg-ldp30-bad cfg-sp-bad cfg-fp-bad cfg-clob-bad
+         (equal (alf-pro-sym-name "    5c00:\tbl\t0x84e8 <__xa_a64_pro_4>") "__xa_a64_pro_4")
+         (equal (alf-pro-sym-name "    5c00:\tbl\t0x84ec <__xa_a64_pro_4+0x4>") ""))))
+
 ;; CFG-path-aware abstract interpreter over AArch64 `rt_lib_set_init_err` for input class `ic`
 ;; (`"null"`, `"empty"`, or `"nonempty"`):
 ;; - Tracks `&rt_lib_init_errbuf` through `adrp` (`R_AARCH64_ADR_PREL_PG_HI21`) + `add` (`R_AARCH64_ADD_ABS_LO12_NC`)
 ;;   + register copies + callee-saved preservation across calls; empty-path NUL store MUST target `&rt_lib_init_errbuf`.
+;; - Preserves tracked registers across a verified entry-only `-Os` outlined prologue call (`pro-ok`, `idx <= 2`)
+;;   bound by exact call-site relocation (`R_AARCH64_CALL26` == sym) or exact decoded target PC.
 ;; - Proves exact branch polarity: `"null"` and `"empty"` MUST reach clear-and-reopen and NEVER close-and-copy;
 ;;   `"nonempty"` MUST reach close-and-copy (>= 2 distinct store PCs) and NEVER clear-and-reopen.
 (def- alf-cfg-init-err ((wl (list any)) (insns (map i64 any)) (n i64) (pcm (map str i64)) (vis (map str bool))
-                        (eb-relocs (list str)) (ic str)
+                        (eb-relocs (list str)) (pro-ok (map str str)) (ic str)
                         (reopen bool) (close bool) (eret bool) (nret bool) (pst (map i64 bool))) -> bool
   (if (null wl)
     (if (equal ic "nonempty")
@@ -545,15 +864,13 @@
            (zc (nth 9 st))
            (key (cat (str idx) "|" ph "|" a0 "|" a1 "|" (str zm) "|" (str nzm) "|" (str epm) "|" (str ebm) "|" (str srcm) "|" (str zc))))
       (cond
-        ((has vis key) (alf-cfg-init-err rest insns n pcm vis eb-relocs ic reopen close eret nret pst))
+        ((has vis key) (alf-cfg-init-err rest insns n pcm vis eb-relocs pro-ok ic reopen close eret nret pst))
         ((or (fx< idx 0) (fx>= idx n)) nil)
         (t
          (let* ((vis2 (put vis key t))
                 (ins (get insns idx))
                 (kind (nth 1 ins))
                 (tgt (nth 2 ins))
-                (na0 (alf-apply-act a0 (nth 3 ins)))
-                (na1 (alf-apply-act a1 (nth 4 ins)))
                 (op (nth 5 ins))
                 (inst (nth 6 ins))
                 (st-r (nth 7 ins))
@@ -561,6 +878,16 @@
                 (ln (nth 9 ins))
                 (rty (nth 10 ins))
                 (rtgt (nth 11 ins))
+                (psym (if (and (equal op "bl") (fx<= idx 2) (equal ph "init")) (alf-pro-sym-name ln) ""))
+                (paddr (if (and (fx> (len psym) 0) (has pro-ok psym)) (get pro-ok psym) ""))
+                (btgt (if (fx> (len paddr) 0) (alf-br-tgt (cdr inst) "") ""))
+                (is-pro (and (fx> (len paddr) 0)
+                             (alf-entry-lr15-p insns 0 idx nil)
+                             (if (fx> (len rty) 0)
+                               (and (equal rty "R_AARCH64_CALL26") (equal rtgt psym))
+                               (equal btgt paddr))))
+                (na0 (if is-pro a0 (alf-apply-act a0 (nth 3 ins))))
+                (na1 (if is-pro a1 (alf-apply-act a1 (nth 4 ins))))
                 (is-eb-adrp (and (equal op "adrp") (equal rty "R_AARCH64_ADR_PREL_PG_HI21")
                                  (not (null (member rtgt eb-relocs)))))
                 (add-sr (if (and (equal op "add") (fx>= (len inst) 3)) (alf-a64-xreg-num (nth 2 inst)) -1))
@@ -568,12 +895,12 @@
                                 (not (null (member rtgt eb-relocs))) (alf-zmask-has epm add-sr)))
                 (loads-src0 (alf-a64-loads-src0-p op ln srcm))
                 (null-deref (and (equal ic "null") (alf-a64-reads-src-p op ln srcm)))
-                (nzm2 (alf-a64-zmask-upd zm op inst loads-src0 ic))
-                (nnzm (alf-a64-nzmask-upd nzm op inst loads-src0 ic is-eb-add))
-                (nepm (alf-a64-epm-upd epm op inst is-eb-adrp))
-                (nebm (alf-a64-ebm-upd ebm op inst is-eb-add))
-                (nsrcm (alf-a64-srcm-upd srcm op inst))
-                (nzc (alf-a64-zcmp-upd zc op inst))
+                (nzm2 (if is-pro (alf-pro-clr-mask zm) (alf-a64-zmask-upd zm op inst loads-src0 ic)))
+                (nnzm (if is-pro (alf-pro-clr-mask nzm) (alf-a64-nzmask-upd nzm op inst loads-src0 ic is-eb-add)))
+                (nepm (if is-pro (alf-pro-clr-mask epm) (alf-a64-epm-upd epm op inst is-eb-adrp)))
+                (nebm (if is-pro (alf-pro-clr-mask ebm) (alf-a64-ebm-upd ebm op inst is-eb-add)))
+                (nsrcm (if is-pro (alf-pro-clr-mask srcm) (alf-a64-srcm-upd srcm op inst)))
+                (nzc (if is-pro (if (or (fx= zc 16) (fx= zc 17) (fx= zc 29) (fx= zc 30)) -1 zc) (alf-a64-zcmp-upd zc op inst)))
                 (is-nul0 (and (equal kind "st-byte0") (alf-zmask-has ebm st-b) (alf-zmask-has zm st-r)))
                 (is-st (or (equal kind "st-byte0") (equal kind "st-any"))))
            (cond
@@ -582,19 +909,19 @@
               (cond
                 ((and (equal ph "init") (not (equal ic "nonempty")) is-nul0)
                  (alf-cfg-init-err (cons (list (fx+ idx 1) "empty-nul0" na0 na1 nzm2 nnzm nepm nebm nsrcm nzc) rest)
-                   insns n pcm vis2 eb-relocs ic reopen close eret nret pst))
+                   insns n pcm vis2 eb-relocs pro-ok ic reopen close eret nret pst))
                 ((or (equal ph "nonempty-gate") (equal ph "nonempty-st"))
                  (alf-cfg-init-err (cons (list (fx+ idx 1) "nonempty-st" na0 na1 nzm2 nnzm nepm nebm nsrcm nzc) rest)
-                   insns n pcm vis2 eb-relocs ic reopen close eret nret (put pst idx t)))
+                   insns n pcm vis2 eb-relocs pro-ok ic reopen close eret nret (put pst idx t)))
                 (t nil)))
              ((equal kind "upd")
               (cond
                 ((and (equal a0 "m3") (equal a1 "z0") (equal ph "empty-nul0") (not (equal ic "nonempty")))
                  (alf-cfg-init-err (cons (list (fx+ idx 1) "empty-done" "unk" "unk" 0 0 nepm nebm nsrcm -1) rest)
-                   insns n pcm vis2 eb-relocs ic t close eret nret pst))
+                   insns n pcm vis2 eb-relocs pro-ok ic t close eret nret pst))
                 ((and (equal a0 "m1") (equal a1 "c2") (equal ph "init") (equal ic "nonempty"))
                  (alf-cfg-init-err (cons (list (fx+ idx 1) "nonempty-gate" "unk" "unk" 0 0 nepm nebm nsrcm -1) rest)
-                   insns n pcm vis2 eb-relocs ic reopen t eret nret pst))
+                   insns n pcm vis2 eb-relocs pro-ok ic reopen t eret nret pst))
                 (t nil)))
              ((equal kind "cbr")
               (let ((tidx (get pcm tgt)))
@@ -618,37 +945,37 @@
                          (nzm-f (cond (is-zbr (alf-zmask-set nnzm br-r)) (is-nzbr (alf-zmask-clr nnzm br-r)) (t nnzm)))
                          (wl1 (if take-t (cons (list tidx ph na0 na1 zm-t nzm-t nepm nebm nsrcm -1) rest) rest))
                          (wl2 (if take-f (cons (list (fx+ idx 1) ph na0 na1 zm-f nzm-f nepm nebm nsrcm -1) wl1) wl1)))
-                    (alf-cfg-init-err wl2 insns n pcm vis2 eb-relocs ic reopen close eret nret pst)))))
+                    (alf-cfg-init-err wl2 insns n pcm vis2 eb-relocs pro-ok ic reopen close eret nret pst)))))
              ((equal kind "ubr")
               (let ((tidx (get pcm tgt)))
                 (if (null tidx)
                   (cond
-                    ((equal ph "empty-done") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close t nret pst))
-                    ((equal ph "nonempty-st") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close eret t pst))
+                    ((equal ph "empty-done") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs pro-ok ic reopen close t nret pst))
+                    ((equal ph "nonempty-st") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs pro-ok ic reopen close eret t pst))
                     (t nil))
                   (alf-cfg-init-err (cons (list tidx ph na0 na1 nzm2 nnzm nepm nebm nsrcm nzc) rest)
-                    insns n pcm vis2 eb-relocs ic reopen close eret nret pst))))
+                    insns n pcm vis2 eb-relocs pro-ok ic reopen close eret nret pst))))
              ((equal kind "ret")
               (cond
-                ((equal ph "empty-done") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close t nret pst))
-                ((equal ph "nonempty-st") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs ic reopen close eret t pst))
+                ((equal ph "empty-done") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs pro-ok ic reopen close t nret pst))
+                ((equal ph "nonempty-st") (alf-cfg-init-err rest insns n pcm vis2 eb-relocs pro-ok ic reopen close eret t pst))
                 (t nil)))
              (t (alf-cfg-init-err (cons (list (fx+ idx 1) ph na0 na1 nzm2 nnzm nepm nebm nsrcm nzc) rest)
-                  insns n pcm vis2 eb-relocs ic reopen close eret nret pst)))))))))
+                  insns n pcm vis2 eb-relocs pro-ok ic reopen close eret nret pst)))))))))
 
 ;; Verify `rt_lib_set_init_err` control-flow structure, `&rt_lib_init_errbuf` provenance, input-condition polarity
 ;; (NULL / "" / non-empty), gate masks, and store ordering on AArch64.
-(def- alf-scan-init-err ((rows (list str)) (eb-relocs (list str))) -> bool
+(def- alf-scan-init-err ((rows (list str)) (eb-relocs (list str)) (pro-ok (map str str))) -> bool
   (let* ((pr (alf-parse-init-err rows 0 (map) (map) 0 nil nil))
          (insns (nth 0 pr)) (n (nth 1 pr)) (pcm (nth 2 pr))
          (u-cnt (nth 3 pr)) (cbr-ok (nth 4 pr)))
     (and (fx> n 0) (fx= u-cnt 2) cbr-ok
          (alf-cfg-init-err (list (list 0 "init" "unk" "unk" 1 0 0 0 1 -1))
-           insns n pcm (map) eb-relocs "null" nil nil nil nil (map))
+           insns n pcm (map) eb-relocs pro-ok "null" nil nil nil nil (map))
          (alf-cfg-init-err (list (list 0 "init" "unk" "unk" 0 1 0 0 1 -1))
-           insns n pcm (map) eb-relocs "empty" nil nil nil nil (map))
+           insns n pcm (map) eb-relocs pro-ok "empty" nil nil nil nil (map))
          (alf-cfg-init-err (list (list 0 "init" "unk" "unk" 0 1 0 0 1 -1))
-           insns n pcm (map) eb-relocs "nonempty" nil nil nil nil (map)))))
+           insns n pcm (map) eb-relocs pro-ok "nonempty" nil nil nil nil (map)))))
 
 ;; Insert a synthetic 32-bit `w*` self-move (`mov w24, w24` or matching base reg `wN`) immediately before the
 ;; empty-path offset-0 `strb`/`sturb` in `rows`, returning `(cons injected-p mutated-rows)`.
@@ -679,11 +1006,12 @@
     (let* ((addr (alf-sym-address table "rt_lib_set_init_err"))
            (body (if (null addr) nil (alf-symbol-body rows addr)))
            (eb-relocs (alf-a64-sym-relocs table "rt_lib_init_errbuf"))
-           (ok (and (pairp body) (alf-scan-init-err body eb-relocs)))
+           (pro-ok (if (pairp body) (alf-collect-safe-pros body 0 table rows (map)) (map)))
+           (ok (and (pairp body) (alf-scan-init-err body eb-relocs pro-ok)))
            (mut (if ok (alf-inject-a64-trunc32 body nil nil) (cons nil nil))))
       (alf-check "rt_lib_set_init_err gate-before-write order" ok)
       (alf-check "rt_lib_set_init_err rejects 32-bit w* truncation"
-        (and (car mut) (not (alf-scan-init-err (cdr mut) eb-relocs)))))))
+        (and (car mut) (not (alf-scan-init-err (cdr mut) eb-relocs pro-ok)))))))
 
 ;; Audit one target without relying on Linux symbol naming in Mach-O.
 (def- alf-target (alien od dir src target leaf opt) (!io !exec)
@@ -825,6 +1153,7 @@
          (src (cat dir "/leaf.aln")))
     (alf-check "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp)))
     (alf-check "dual-proof mutation selftest" (s/contains (alf-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-leaf-selftest")) "OK "))
+    (alf-check "outlined -Os prologue safety selftest" (alf-pro-safe-selftest))
     (write-file src (alf-source))
     (let ((linux (alf-target alien od dir src "aarch64-linux" t "-O1")))
       (alf-targets '("aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-linux-android") alien od dir src)
