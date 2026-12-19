@@ -1,0 +1,743 @@
+;;; lib/ml/cuda_attn_util.aln -- Shared pure PTX codegen, guard, and quantization helpers.
+;;;
+;;; Internal macro-free helper module (100% pure, --strict-types, --caps none, zero defmacro)
+;;; consolidating duplicated PTX line builders, TensorCore MMA/ldmatrix/conversion primitives,
+;;; fail-closed launch guards, and rowwise affine INT8/INT4 quantizers across the ml.cuda_* family.
+
+(module ml.cuda_attn_util
+  (import common_util :as _cu)
+  (export
+    ;; Arithmetic, list, and string helpers
+    ceil-div ceil-div-pos cat-lines for-range flatmap join-nl fg hex8
+    f32a i32a bra-uni-count kid-of ref-of
+    ;; Compact linear-time PTX block emitters
+    ins-s raw-s ptx-s
+    ;; PTX headers, params, and launch guards
+    ptx-hdr-80-84 ptx-hdr-ver scalar-params ld-ptrs ld-ptrs-at
+    chk-block chk-grid-exact chk-grid-1d chk-len-cond chk-align chk-align-cond
+    chk-nonnull chk-nonnull-cond chk-ptr chk-ptr-if
+    guard-dim guard-len guard-len-ps guard-align guard-align-ps
+    guard-nonnull-ptrs or-ptrs
+    ;; TensorCore / half-precision PTX primitives
+    half-to-f32 f32-to-half unpack2-to-f32 pack2-from-f32 emit-ldm4 emit-mma
+    ld-elem-f32 st-elem-f32 unpack-h2 pack-h2 shfl-sum4 zero-f32-regs
+    ;; Shared DCN TC helpers
+    dcn-index-ok-p dcn-half-dt-ok-p dcn-bias-dt-ok-p dcn-arch-ok-p
+    dcn-gemm-param-lines dcn-gemm-h16-ptrs dcn-tc-cta-origin dcn-ep-load-ptrs
+    dcn-ep-vec8-body dcn-gen-elem-ep dcn-gen-elem-body
+    ;; Shared rowwise affine quantization pack/unpack & PTX helpers
+    f64-finite-p row-minmax quant-elem pack-qparams! pack-int8-rows! pack-int4-rows!
+    unpack-f32-rows! qparams-ok-p
+    qptx-ld-elem-f32 qptx-st-elem-f32 qptx-unpack-x2-f32
+    qptx-u8-4 qptx-u4-4 qptx-fma16 qptx-load-x16 qptx-ld-w qptx-sc-ch qptx-shfl-reduce)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Arithmetic, List & Formatting Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ceiling integer division for positive a and b.
+  (def ceil-div ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Ceiling integer division returning 0 when a <= 0.
+  (def ceil-div-pos ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Tail-recursive accumulator for cat-lines.
+  (def- cat-lines-go ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) acc (cat-lines-go (cdr xs) (_cu/rev-prepend (car xs) acc))))
+
+  ;; Concatenates a list of string lists in order in O(total items).
+  (def cat-lines ((xs (list (list str)))) -> (list str)
+    (reverse (cat-lines-go xs nil)))
+
+  ;; Tail-recursive helper for for-range.
+  (def- for-range-go ((i i64) (hi i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i hi) (cat-lines (reverse acc))
+      (for-range-go (fx+ i 1) hi gen (cons (funcall gen i) acc))))
+
+  ;; Collects and flattens (gen i) for i in [lo, hi).
+  (def for-range ((lo i64) (hi i64) (gen (fn (i64) (list str)))) -> (list str)
+    (for-range-go lo hi gen nil))
+
+  ;; Reverses ys onto acc for arbitrary element lists.
+  (def- (rev-onto-gen a) ((ys (list a)) (acc (list a))) -> (list a)
+    (if (null ys) acc (rev-onto-gen (cdr ys) (cons (car ys) acc))))
+
+  ;; Tail-recursive accumulator for flatmap.
+  (def- (flatmap-go a b) ((f (fn (a) (list b))) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc)
+      (flatmap-go f (cdr xs) (rev-onto-gen (funcall f (car xs)) acc))))
+
+  ;; Maps f over xs and flattens the resulting lists in order.
+  (def (flatmap a b) ((f (fn (a) (list b))) (xs (list a))) -> (list b)
+    (flatmap-go f xs nil))
+
+  ;; Joins a list of PTX lines with newlines.
+  (def join-nl ((ls (list str))) -> str
+    (string-join ls "\n"))
+
+  ;; Formats a numbered f32 PTX register %f<i>.
+  (def fg ((i i64)) -> str
+    (cat "%f" (str i)))
+
+  ;; Formats an unsigned 32-bit integer as an 8-char lowercase hex string.
+  (def- hex8-go ((u i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 8)
+      (strbuf-to-str sb)
+      (let ((d (fxand (fxshr u (fx* (fx- 7 i) 4)) 15)))
+        (hex8-go u (fx+ i 1) (strbuf-push-byte! sb (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))))
+
+  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
+  (def hex8 ((u i64)) -> str
+    (hex8-go u 0 (strbuf-new 8)))
+
+  ;; Formats an f32 scalar argument token for KERNEL_LAUNCH, flushing subnormals below f32 min to 0.0.
+  (def f32a ((v f64)) -> str
+    (let ((av (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (if (not (f64> av 7.006492321624085e-46)) "s:f32:0.0" (cat "s:f32:" (str v)))))
+
+  ;; Formats an i32 scalar argument token for KERNEL_LAUNCH.
+  (def i32a ((v i64)) -> str
+    (cat "s:i32:" (str v)))
+
+  ;; Counts occurrences of "bra-dot-uni" in a PTX string (safety audit helper).
+  (def bra-uni-count ((ptx str)) -> i64
+    (_cu/count-sub-lp ptx "bra.uni" 0 0))
+
+  ;; Looks up a required positive kernel id in kids or fails closed with msg.
+  (def kid-of ((kids (map str i64)) (name str) (msg str)) -> i64
+    (if (has kids name)
+      (let ((id (get kids name))) (if (fx> id 0) id (error msg)))
+      (error msg)))
+
+  ;; Looks up a required input ref in refs or fails closed with msg.
+  (def ref-of ((refs (map str str)) (k str) (msg str)) -> str
+    (if (has refs k) (get refs k) (error msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compact Linear-Time PTX Block Emitters (O(|s|))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits s on "|" in O(|s|), applying wrap-ins ("  <seg>;") when wrap is true.
+  (def- split-pipe-go ((s str) (pos i64) (n i64) (wrap bool) (acc (list str))) -> (list str)
+    (let ((sep (string-find s "|" pos)))
+      (if (fx< sep 0)
+        (let ((seg (sub s pos n)))
+          (reverse (cons (if wrap (_cu/ins seg) seg) acc)))
+        (let ((seg (sub s pos sep)))
+          (split-pipe-go s (fx+ sep 1) n wrap (cons (if wrap (_cu/ins seg) seg) acc))))))
+
+  ;; Splits "|"-delimited PTX instructions into indented "  <ins>;" lines in O(|s|).
+  (def ins-s ((s str)) -> (list str)
+    (split-pipe-go s 0 (len s) t nil))
+
+  ;; Splits "|"-delimited raw PTX lines verbatim in O(|s|).
+  (def raw-s ((s str)) -> (list str)
+    (split-pipe-go s 0 (len s) nil nil))
+
+  ;; Replaces "|" with "\n" into a single string with trailing newline in O(|s|).
+  (def- ptx-s-go ((s str) (pos i64) (n i64) (sb !strbuf)) -> str
+    (let ((sep (string-find s "|" pos)))
+      (if (fx< sep 0)
+        (strbuf-to-str (strbuf-push-byte! (strbuf-push-slice! sb s pos n) 10))
+        (ptx-s-go s (fx+ sep 1) n (strbuf-push-byte! (strbuf-push-slice! sb s pos sep) 10)))))
+
+  ;; Formats "|"-delimited PTX lines as a newline-terminated string using !strbuf.
+  (def ptx-s ((s str)) -> str
+    (ptx-s-go s 0 (len s) (strbuf-new (fx+ (len s) 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX Headers, Parameter Lists & Launch Guards
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits PTX 8.0 (sm_80) or 8.4 (sm_90) header lines.
+  (def ptx-hdr-80-84 ((arch str)) -> (list str)
+    (list (if (equal arch "sm_90") ".version 8.4" ".version 8.0")
+          (cat ".target " arch) ".address_size 64" ""))
+
+  ;; Emits PTX header using _cu/ptx-version (7.8/8.0/8.6) for sm_80/86/90/100.
+  (def ptx-hdr-ver ((arch str)) -> (list str)
+    (list (_cu/ptx-version arch) (cat ".target " arch) ".address_size 64" ""))
+
+  ;; Tail-recursive formatter for scalar PTX parameter lines.
+  (def- scalar-params-go ((xs (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let* ((p (car xs)) (last-p (null (cdr xs))))
+        (scalar-params-go (cdr xs)
+                          (cons (cat "  .param ." (cdr p) " " (car p) (if last-p "" ",")) acc)))))
+
+  ;; Emits ".param .<ty> <name>[,]" lines from (name . ty) pairs.
+  (def scalar-params ((specs (list (pair str str)))) -> (list str)
+    (scalar-params-go specs nil))
+
+  ;; Tail-recursive emitter for loading (ptr, len) param pairs into consecutive %rd regs.
+  (def- ld-ptrs-go ((names (list str)) (r i64) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (let* ((nm (car names))
+             (l0 (cat "  ld.param.u64 %rd" (str r) ", [" nm "];"))
+             (l1 (cat "  ld.param.u64 %rd" (str (fx+ r 1)) ", [" nm "_len];")))
+        (ld-ptrs-go (cdr names) (fx+ r 2) (cons l1 (cons l0 acc))))))
+
+  ;; Loads (ptr, len) parameter pairs into %rd<base>, %rd<base+1>, ...
+  (def ld-ptrs-at ((names (list str)) (base i64)) -> (list str)
+    (ld-ptrs-go names base nil))
+
+  ;; Loads (ptr, len) parameter pairs starting at %rd0.
+  (def ld-ptrs ((names (list str))) -> (list str)
+    (ld-ptrs-go names 0 nil))
+
+  ;; Emits fail-closed blockDim == (bx, 1, 1) guard using %r0 and %p0.
+  (def chk-block ((bx i64)) -> (list str)
+    (list (cat "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, " (str bx) "; @%p0 trap;")
+          "  mov.u32 %r0, %ntid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"
+          "  mov.u32 %r0, %ntid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"))
+
+  ;; Emits fail-closed %nctaid.<axis> == want guard.
+  (def chk-grid-exact ((axis str) (want str)) -> (list str)
+    (list (cat "  mov.u32 %r0, %nctaid." axis "; setp.ne.u32 %p0, %r0, " want "; @%p0 trap;")))
+
+  ;; Emits fail-closed gridDim.y == 1 && gridDim.z == 1 guard.
+  (def chk-grid-1d () -> (list str)
+    (list "  mov.u32 %r0, %nctaid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"
+          "  mov.u32 %r0, %nctaid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"))
+
+  ;; Emits conditional fail-closed length check under pred.
+  (def chk-len-cond ((pred str) (lreg str) (minl str)) -> (list str)
+    (list (cat "  setp.lt.u64 %p0, " lreg ", " minl "; and.pred %p0, %p0, " pred "; @%p0 trap;")))
+
+  ;; Emits fail-closed alignment check ((preg & mask) != 0 -> trap) using %rd30.
+  (def chk-align ((preg str) (mask i64)) -> (list str)
+    (list (cat "  and.b64 %rd30, " preg ", " (str mask) "; setp.ne.u64 %p0, %rd30, 0; @%p0 trap;")))
+
+  ;; Emits conditional fail-closed alignment check under pred using %rd30.
+  (def chk-align-cond ((pred str) (preg str) (mask i64)) -> (list str)
+    (list (cat "  and.b64 %rd30, " preg ", " (str mask) "; setp.ne.u64 %p0, %rd30, 0; and.pred %p0, %p0, " pred "; @%p0 trap;")))
+
+  ;; Emits fail-closed non-null check (preg == 0 -> trap).
+  (def chk-nonnull ((preg str)) -> (list str)
+    (list (cat "  setp.eq.u64 %p0, " preg ", 0; @%p0 trap;")))
+
+  ;; Emits conditional fail-closed non-null check under pred.
+  (def chk-nonnull-cond ((pred str) (preg str)) -> (list str)
+    (list (cat "  setp.eq.u64 %p0, " preg ", 0; and.pred %p0, %p0, " pred "; @%p0 trap;")))
+
+  ;; Emits fail-closed non-null and alignment check using tmp-rd.
+  (def chk-ptr ((preg str) (mask i64) (tmp-rd str)) -> (list str)
+    (list (cat "  setp.eq.u64 %p0, " preg ", 0; @%p0 trap;")
+          (cat "  and.b64 " tmp-rd ", " preg ", " (str mask) "; setp.ne.u64 %p0, " tmp-rd ", 0; @%p0 trap;")))
+
+  ;; Emits conditional non-null and alignment check under pred using tmp-rd.
+  (def chk-ptr-if ((pred str) (preg str) (mask i64) (tmp-rd str)) -> (list str)
+    (list (cat "  setp.eq.u64 %p0, " preg ", 0; and.pred %p0, %p0, " pred "; @%p0 trap;")
+          (cat "  and.b64 " tmp-rd ", " preg ", " (str mask) "; setp.ne.u64 %p0, " tmp-rd ", 0; and.pred %p0, %p0, " pred "; @%p0 trap;")))
+
+  ;; Accumulates dimension range check (reg == 0 || reg > 2^30 - 1) into trap predicate pt.
+  (def guard-dim ((reg str) (pt str) (ps str)) -> (list str)
+    (list (_cu/ins (cat "setp.eq.u32 " ps ", " reg ", 0")) (_cu/ins (cat "or.pred " pt ", " pt ", " ps))
+          (_cu/ins (cat "setp.gt.u32 " ps ", " reg ", 1073741823")) (_cu/ins (cat "or.pred " pt ", " pt ", " ps))))
+
+  ;; Accumulates buffer-length check (param_len < need_rd) into pt using scratch ps and tmp-rd.
+  (def guard-len-ps ((pname str) (need-rd str) (pt str) (ps str) (tmp-rd str)) -> (list str)
+    (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
+          (_cu/ins (cat "setp.lt.u64 " ps ", " tmp-rd ", " need-rd))
+          (_cu/ins (cat "or.pred " pt ", " pt ", " ps))))
+
+  ;; Accumulates buffer-length check using %p14 as scratch predicate.
+  (def guard-len ((pname str) (need-rd str) (pt str) (tmp-rd str)) -> (list str)
+    (guard-len-ps pname need-rd pt "%p14" tmp-rd))
+
+  ;; Accumulates pointer alignment check ((ptr & mask) != 0) into pt using scratch ps and tmp-rd.
+  (def guard-align-ps ((pname str) (mask i64) (pt str) (ps str) (tmp-rd str)) -> (list str)
+    (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
+          (_cu/ins (cat "and.b64 " tmp-rd ", " tmp-rd ", " (str mask)))
+          (_cu/ins (cat "setp.ne.u64 " ps ", " tmp-rd ", 0"))
+          (_cu/ins (cat "or.pred " pt ", " pt ", " ps))))
+
+  ;; Accumulates pointer alignment check using %p14 as scratch predicate.
+  (def guard-align ((pname str) (mask i64) (pt str) (tmp-rd str)) -> (list str)
+    (guard-align-ps pname mask pt "%p14" tmp-rd))
+
+  ;; Traps fail-closed if any pointer parameter in pnames is NULL (0).
+  (def guard-nonnull-ptrs ((pnames (list str)) (ps str) (tmp-rd str)) -> (list str)
+    (if (null pnames) nil
+      (cons (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+            (cons (_cu/ins (cat "setp.eq.u64 " ps ", " tmp-rd ", 0"))
+                  (cons (_cu/ins (cat "@" ps " trap"))
+                        (guard-nonnull-ptrs (cdr pnames) ps tmp-rd))))))
+
+  ;; Bitwise-ORs pointer parameters pnames into acc-rd using tmp-rd.
+  (def or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
+    (if (null pnames) nil
+      (append (if first
+                (list (_cu/ins (cat "ld.param.u64 " acc-rd ", [" (car pnames) "]")))
+                (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+                      (_cu/ins (cat "or.b64 " acc-rd ", " acc-rd ", " tmp-rd))))
+              (or-ptrs (cdr pnames) acc-rd tmp-rd nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; TensorCore, Half-Precision & Warp-Reduction PTX Primitives
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts one 16-bit half register (b16) of dtype dt to an f32 register using %r55.
+  (def half-to-f32 ((dt sym) (dst str) (hsrc str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (_cu/ins (cat "cvt.u32.u16 %r55, " hsrc))
+            (_cu/ins "shl.b32 %r55, %r55, 16")
+            (_cu/ins (cat "mov.b32 " dst ", %r55")))
+      (list (_cu/ins (cat "cvt.f32.f16 " dst ", " hsrc)))))
+
+  ;; Converts one f32 register to a 16-bit half register (b16) of dtype dt.
+  (def f32-to-half ((dt sym) (hdst str) (src str)) -> str
+    (_cu/ins (if (eq dt 'bf16)
+               (cat "cvt.rn.bf16.f32 " hdst ", " src)
+               (cat "cvt.rn.f16.f32 " hdst ", " src))))
+
+  ;; Unpacks a b32 register holding two dt halves into f0/f1 using %r55/%r56 (bf16) or %h0/%h1 (f16).
+  (def unpack2-to-f32 ((dt sym) (src-b32 str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (_cu/ins (cat "shl.b32 %r55, " src-b32 ", 16")) (_cu/ins (cat "mov.b32 " f0 ", %r55"))
+            (_cu/ins (cat "and.b32 %r56, " src-b32 ", 0xffff0000")) (_cu/ins (cat "mov.b32 " f1 ", %r56")))
+      (list (_cu/ins (cat "mov.b32 {%h0, %h1}, " src-b32))
+            (_cu/ins (cat "cvt.f32.f16 " f0 ", %h0")) (_cu/ins (cat "cvt.f32.f16 " f1 ", %h1")))))
+
+  ;; Packs two f32 registers (f0, f1) into one b32 register holding two dt halves.
+  (def pack2-from-f32 ((dt sym) (dst-b32 str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (_cu/ins (cat "cvt.rn.bf16x2.f32 " dst-b32 ", " f1 ", " f0)))
+      (list (_cu/ins (cat "cvt.rn.f16x2.f32 " dst-b32 ", " f1 ", " f0)))))
+
+  ;; Emits one ldmatrix.sync.aligned.m8n8.x4(.trans).shared.b16 instruction.
+  (def emit-ldm4 ((tr bool) (r0 i64) (adr str) (off i64)) -> str
+    (_cu/ins (cat "ldmatrix.sync.aligned.m8n8.x4" (if tr ".trans" "") ".shared.b16 {"
+                  (_cu/rg-2 r0) ", " (_cu/rg-2 (fx+ r0 1)) ", " (_cu/rg-2 (fx+ r0 2)) ", " (_cu/rg-2 (fx+ r0 3))
+                  "}, [" adr (if (fx= off 0) "" (cat "+" (str off))) "]")))
+
+  ;; Emits one mma.sync.aligned.m16n8k16.row.col.f32.dt.dt.f32 instruction.
+  (def emit-mma ((dt sym) (c0 i64) (a0 i64) (b0 i64)) -> str
+    (let ((dts (str dt)))
+      (_cu/ins (cat "mma.sync.aligned.m16n8k16.row.col.f32." dts "." dts ".f32 {"
+                    (fg c0) ", " (fg (fx+ c0 1)) ", " (fg (fx+ c0 2)) ", " (fg (fx+ c0 3)) "}, {"
+                    (_cu/rg-2 a0) ", " (_cu/rg-2 (fx+ a0 1)) ", " (_cu/rg-2 (fx+ a0 2)) ", " (_cu/rg-2 (fx+ a0 3)) "}, {"
+                    (_cu/rg-2 b0) ", " (_cu/rg-2 (fx+ b0 1)) "}, {"
+                    (fg c0) ", " (fg (fx+ c0 1)) ", " (fg (fx+ c0 2)) ", " (fg (fx+ c0 3)) "}"))))
+
+  ;; Emits scalar global load of one dt element into f32 dst (bf16 uses %h0/%r0; f16 uses %h0).
+  (def ld-elem-f32 ((dt sym) (addr str) (dst str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  ld.global.f32 " dst ", [" addr "];")))
+      ((eq dt 'bf16)
+       (list (cat "  ld.global.u16 %h0, [" addr "]; cvt.u32.u16 %r0, %h0; shl.b32 %r0, %r0, 16; mov.b32 " dst ", %r0;")))
+      (t (list (cat "  ld.global.b16 %h0, [" addr "]; cvt.f32.f16 " dst ", %h0;")))))
+
+  ;; Emits scalar global store of f32 src in dtype dt (bf16/f16 uses %h0).
+  (def st-elem-f32 ((dt sym) (addr str) (src str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  st.global.f32 [" addr "], " src ";")))
+      ((eq dt 'bf16) (list (cat "  cvt.rn.bf16.f32 %h0, " src "; st.global.b16 [" addr "], %h0;")))
+      (t (list (cat "  cvt.rn.f16.f32 %h0, " src "; st.global.b16 [" addr "], %h0;")))))
+
+  ;; Unpacks packed 2x16-bit u32 register u into f32 registers f0, f1 using %r0/%r1 or %h0/%h1.
+  (def unpack-h2 ((dt sym) (u str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  shl.b32 %r0, " u ", 16; mov.b32 " f0 ", %r0; and.b32 %r1, " u ", 0xffff0000; mov.b32 " f1 ", %r1;"))
+      (list (cat "  mov.b32 {%h0, %h1}, " u "; cvt.f32.f16 " f0 ", %h0; cvt.f32.f16 " f1 ", %h1;"))))
+
+  ;; Packs two f32 registers (f0, f1) into one u32 register u of dtype dt.
+  (def pack-h2 ((dt sym) (u str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  cvt.rn.bf16x2.f32 " u ", " f1 ", " f0 ";"))
+      (list (cat "  cvt.rn.f16x2.f32 " u ", " f1 ", " f0 ";"))))
+
+  ;; Emits 4-lane butterfly sum reduction on f32 register reg using %ft0.
+  (def shfl-sum4 ((reg str)) -> (list str)
+    (list (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 1, 0x1f, 0xffffffff;")
+          (cat "  add.f32 " reg ", " reg ", %ft0;")
+          (cat "  shfl.sync.bfly.b32 %ft0, " reg ", 2, 0x1f, 0xffffffff;")
+          (cat "  add.f32 " reg ", " reg ", %ft0;")))
+
+  ;; Zero-initializes n consecutive f32 registers %<pfx>0 .. %<pfx><n-1>.
+  (def zero-f32-regs ((pfx str) (n i64)) -> (list str)
+    (for-range 0 n (lambda ((i i64)) (list (cat "  mov.f32 %" pfx (str i) ", 0f00000000;")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared DCN TensorCore Kernel Helpers (dyn, gemm, wide, dw, bwd)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a * b fits in a signed 30-bit element index (<= 2^30 - 1).
+  (def dcn-index-ok-p ((a i64) (b i64)) -> bool
+    (and (fx> a 0) (fx> b 0) (fx<= a 1073741823) (fx<= b 1073741823) (fx<= a (fx/ 1073741823 b))))
+
+  ;; True when dt is bf16 or f16.
+  (def (dcn-half-dt-ok-p a) ((dt a)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when bias-dt is f32 or matching 16-bit dt.
+  (def (dcn-bias-dt-ok-p a) ((dt sym) (bias-dt a)) -> bool
+    (and (dcn-half-dt-ok-p dt) (or (eq bias-dt 'f32) (eq bias-dt dt))))
+
+  ;; True when arch is a supported sm_80/86/90/100 string.
+  (def (dcn-arch-ok-p a) ((arch a)) -> bool
+    (and (stringp arch)
+         (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90") (equal arch "sm_100"))))
+
+  ;; Formats pointer + scalar PTX parameter lines for DCN GEMM modes.
+  (def dcn-gemm-param-lines ((mode sym)) -> (list str)
+    (cond
+      ((eq mode 'fwd)
+       (list "  .param .u64 p_a, .param .u64 p_a_len, .param .u64 p_b, .param .u64 p_b_len,"
+             "  .param .u64 p_bias, .param .u64 p_bias_len, .param .u64 p_x0, .param .u64 p_x0_len,"
+             "  .param .u64 p_res, .param .u64 p_res_len, .param .u64 p_out, .param .u64 p_out_len,"
+             "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)"))
+      ((eq mode 'fwd-train)
+       (list "  .param .u64 p_a, .param .u64 p_a_len, .param .u64 p_b, .param .u64 p_b_len,"
+             "  .param .u64 p_bias, .param .u64 p_bias_len, .param .u64 p_x0, .param .u64 p_x0_len,"
+             "  .param .u64 p_res, .param .u64 p_res_len, .param .u64 p_out, .param .u64 p_out_len,"
+             "  .param .u64 p_yb, .param .u64 p_yb_len,"
+             "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)"))
+      ((eq mode 'bwd-dx)
+       (list "  .param .u64 p_a, .param .u64 p_a_len, .param .u64 p_b, .param .u64 p_b_len,"
+             "  .param .u64 p_res, .param .u64 p_res_len, .param .u64 p_out, .param .u64 p_out_len,"
+             "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)"))
+      (t
+       (list "  .param .u64 p_a, .param .u64 p_a_len, .param .u64 p_b, .param .u64 p_b_len,"
+             "  .param .u64 p_res, .param .u64 p_res_len, .param .u64 p_res2, .param .u64 p_res2_len,"
+             "  .param .u64 p_out, .param .u64 p_out_len,"
+             "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)"))))
+
+  ;; Returns the list of 16-bit pointer param names for a DCN GEMM mode and bias dtype.
+  (def dcn-gemm-h16-ptrs ((mode sym) (bdt sym)) -> (list str)
+    (let ((is-fwd (or (eq mode 'fwd) (eq mode 'fwd-train))))
+      (append (list "p_a" "p_b" "p_res" "p_out")
+              (if is-fwd (cons "p_x0" (if (eq bdt 'f32) nil (list "p_bias"))) nil)
+              (if (eq mode 'fwd-train) (list "p_yb") nil)
+              (if (eq mode 'bwd-dx-add2) (list "p_res2") nil))))
+
+  ;; Computes serpentine Group-M=16 L2-swizzled CTA origin (r10=m0, r11=n0) for 128x128 CTA tiles.
+  (def dcn-tc-cta-origin () -> (list str)
+    (ins-s "ld.param.u32 %r1, [p_m]|ld.param.u32 %r2, [p_n]|add.u32 %r5, %r1, 127|shr.u32 %r5, %r5, 7|add.u32 %r6, %r2, 127|shr.u32 %r6, %r6, 7|mov.u32 %r8, %ctaid.x|shl.b32 %r9, %r6, 4|div.u32 %r12, %r8, %r9|rem.u32 %r13, %r8, %r9|shl.b32 %r14, %r12, 4|sub.u32 %r15, %r5, %r14|min.u32 %r15, %r15, 16|rem.u32 %r16, %r13, %r15|add.u32 %r10, %r14, %r16|div.u32 %r11, %r13, %r15|and.b32 %r16, %r12, 1|setp.ne.u32 %p0, %r16, 0|sub.u32 %r16, %r6, 1|sub.u32 %r16, %r16, %r11|selp.u32 %r11, %r16, %r11, %p0|shl.b32 %r10, %r10, 7|shl.b32 %r11, %r11, 7"))
+
+  ;; Loads DCN epilogue global pointer params after mainloop to keep mainloop register usage low.
+  (def dcn-ep-load-ptrs ((mode sym)) -> (list str)
+    (cond
+      ((eq mode 'fwd)
+       (ins-s "ld.param.u64 %rd3, [p_bias]|ld.param.u64 %rd4, [p_x0]|ld.param.u64 %rd5, [p_res]|ld.param.u64 %rd6, [p_out]|cvta.to.global.u64 %rd3, %rd3|cvta.to.global.u64 %rd4, %rd4|cvta.to.global.u64 %rd5, %rd5|cvta.to.global.u64 %rd6, %rd6"))
+      ((eq mode 'fwd-train)
+       (ins-s "ld.param.u64 %rd3, [p_bias]|ld.param.u64 %rd4, [p_x0]|ld.param.u64 %rd5, [p_res]|ld.param.u64 %rd6, [p_out]|ld.param.u64 %rd7, [p_yb]|cvta.to.global.u64 %rd3, %rd3|cvta.to.global.u64 %rd4, %rd4|cvta.to.global.u64 %rd5, %rd5|cvta.to.global.u64 %rd6, %rd6|cvta.to.global.u64 %rd7, %rd7"))
+      ((eq mode 'bwd-dx)
+       (ins-s "ld.param.u64 %rd5, [p_res]|ld.param.u64 %rd6, [p_out]|cvta.to.global.u64 %rd5, %rd5|cvta.to.global.u64 %rd6, %rd6"))
+      (t
+       (ins-s "ld.param.u64 %rd5, [p_res]|ld.param.u64 %rd7, [p_res2]|ld.param.u64 %rd6, [p_out]|cvta.to.global.u64 %rd5, %rd5|cvta.to.global.u64 %rd7, %rd7|cvta.to.global.u64 %rd6, %rd6"))))
+
+  ;; Emits 128-bit vec8 epilogue body (shared by dcn_tc_dyn and dcn_tc_gemm; parameterized by bias/tmp bases and .cs cache hint).
+  (def dcn-ep-vec8-body ((dt sym) (mode sym) (fb-base i64) (ft-base i64) (use-cs bool)) -> (list str)
+    (let ((ft0 (fg ft-base)) (ft1 (fg (fx+ ft-base 1)))
+          (ft2 (fg (fx+ ft-base 2))) (ft3 (fg (fx+ ft-base 3)))
+          (cs (if use-cs ".cs" "")))
+      (cond
+        ((or (eq mode 'fwd) (eq mode 'fwd-train))
+         (append
+           (list (_cu/ins "add.u64 %rd24, %rd4, %rd23")
+                 (_cu/ins "ld.global.v4.b32 {%r73, %r74, %r75, %r76}, [%rd24]")
+                 (_cu/ins "add.u64 %rd25, %rd5, %rd23")
+                 (_cu/ins (cat "ld.global" cs ".v4.b32 {%r77, %r78, %r79, %r80}, [%rd25]")))
+           (for-range 0 4
+             (lambda ((i i64))
+               (let ((rx0 (_cu/rg-2 (fx+ 73 i))) (rres (_cu/rg-2 (fx+ 77 i)))
+                     (rout (_cu/rg-2 (fx+ 81 i))) (ryb (_cu/rg-2 (fx+ 85 i)))
+                     (fa0 (fg (fx+ 128 (fx* i 2)))) (fa1 (fg (fx+ 129 (fx* i 2))))
+                     (fb0 (fg (fx+ fb-base (fx* i 2)))) (fb1 (fg (fx+ (fx+ fb-base 1) (fx* i 2)))))
+                 (append
+                   (unpack2-to-f32 dt rx0 ft0 ft1)
+                   (unpack2-to-f32 dt rres ft2 ft3)
+                   (list (_cu/ins (cat "add.f32 " fa0 ", " fa0 ", " fb0))
+                         (_cu/ins (cat "add.f32 " fa1 ", " fa1 ", " fb1))
+                         (_cu/ins (cat "fma.rn.f32 " ft0 ", " ft0 ", " fa0 ", " ft2))
+                         (_cu/ins (cat "fma.rn.f32 " ft1 ", " ft1 ", " fa1 ", " ft3)))
+                   (pack2-from-f32 dt rout ft0 ft1)
+                   (if (eq mode 'fwd-train) (pack2-from-f32 dt ryb fa0 fa1) nil)))))
+           (list (_cu/ins "add.u64 %rd26, %rd6, %rd23")
+                 (_cu/ins "st.global.v4.b32 [%rd26], {%r81, %r82, %r83, %r84}"))
+           (if (eq mode 'fwd-train)
+             (list (_cu/ins "add.u64 %rd26, %rd7, %rd23")
+                   (_cu/ins (cat "st.global" cs ".v4.b32 [%rd26], {%r85, %r86, %r87, %r88}")))
+             nil)))
+        ((eq mode 'bwd-dx)
+         (append
+           (ins-s "add.u64 %rd25, %rd5, %rd23|ld.global.v4.b32 {%r77, %r78, %r79, %r80}, [%rd25]")
+           (for-range 0 4
+             (lambda ((i i64))
+               (let ((rres (_cu/rg-2 (fx+ 77 i))) (rout (_cu/rg-2 (fx+ 81 i)))
+                     (fa0 (fg (fx+ 128 (fx* i 2)))) (fa1 (fg (fx+ 129 (fx* i 2)))))
+                 (append
+                   (unpack2-to-f32 dt rres ft2 ft3)
+                   (list (_cu/ins (cat "add.f32 " ft0 ", " fa0 ", " ft2))
+                         (_cu/ins (cat "add.f32 " ft1 ", " fa1 ", " ft3)))
+                   (pack2-from-f32 dt rout ft0 ft1)))))
+           (ins-s "add.u64 %rd26, %rd6, %rd23|st.global.v4.b32 [%rd26], {%r81, %r82, %r83, %r84}")))
+        (t
+         (append
+           (ins-s "add.u64 %rd25, %rd5, %rd23|ld.global.v4.b32 {%r77, %r78, %r79, %r80}, [%rd25]|add.u64 %rd24, %rd7, %rd23|ld.global.v4.b32 {%r73, %r74, %r75, %r76}, [%rd24]")
+           (for-range 0 4
+             (lambda ((i i64))
+               (let ((rr2 (_cu/rg-2 (fx+ 73 i))) (rres (_cu/rg-2 (fx+ 77 i))) (rout (_cu/rg-2 (fx+ 81 i)))
+                     (fa0 (fg (fx+ 128 (fx* i 2)))) (fa1 (fg (fx+ 129 (fx* i 2)))))
+                 (append
+                   (unpack2-to-f32 dt rres ft2 ft3)
+                   (unpack2-to-f32 dt rr2 ft0 ft1)
+                   (list (_cu/ins (cat "add.f32 " ft0 ", " fa0 ", " ft0))
+                         (_cu/ins (cat "add.f32 " ft1 ", " fa1 ", " ft1))
+                         (_cu/ins (cat "add.f32 " ft0 ", " ft0 ", " ft2))
+                         (_cu/ins (cat "add.f32 " ft1 ", " ft1 ", " ft3)))
+                   (pack2-from-f32 dt rout ft0 ft1)))))
+           (ins-s "add.u64 %rd26, %rd6, %rd23|st.global.v4.b32 [%rd26], {%r81, %r82, %r83, %r84}"))))))
+
+  ;; Emits the scalar mode epilogue for one output element at byte offset %rd10 (col %r6) from dot %f0.
+  (def dcn-gen-elem-ep ((dt sym) (mode sym) (bdt sym)) -> (list str)
+    (cond
+      ((or (eq mode 'fwd) (eq mode 'fwd-train))
+       (append
+         (if (eq bdt 'f32)
+           (ins-s "mul.wide.u32 %rd11, %r6, 4|add.u64 %rd11, %rd3, %rd11|ld.global.f32 %f3, [%rd11]")
+           (append (ins-s "mul.wide.u32 %rd11, %r6, 2|add.u64 %rd11, %rd3, %rd11|ld.global.b16 %h2, [%rd11]")
+                   (half-to-f32 dt "%f3" "%h2")))
+         (ins-s "add.u64 %rd11, %rd4, %rd10|ld.global.b16 %h0, [%rd11]|add.u64 %rd11, %rd5, %rd10|ld.global.b16 %h1, [%rd11]")
+         (half-to-f32 dt "%f4" "%h0") (half-to-f32 dt "%f5" "%h1")
+         (list (_cu/ins "add.f32 %f6, %f0, %f3") (_cu/ins "fma.rn.f32 %f7, %f4, %f6, %f5")
+               (f32-to-half dt "%h3" "%f7")
+               (_cu/ins "add.u64 %rd11, %rd6, %rd10") (_cu/ins "st.global.b16 [%rd11], %h3"))
+         (if (eq mode 'fwd-train)
+           (list (f32-to-half dt "%h3" "%f6")
+                 (_cu/ins "add.u64 %rd11, %rd7, %rd10") (_cu/ins "st.global.b16 [%rd11], %h3"))
+           nil)))
+      ((eq mode 'bwd-dx)
+       (append (ins-s "add.u64 %rd11, %rd5, %rd10|ld.global.b16 %h1, [%rd11]")
+               (half-to-f32 dt "%f5" "%h1")
+               (list (_cu/ins "add.f32 %f7, %f0, %f5") (f32-to-half dt "%h3" "%f7")
+                     (_cu/ins "add.u64 %rd11, %rd6, %rd10") (_cu/ins "st.global.b16 [%rd11], %h3"))))
+      (t
+       (append (ins-s "add.u64 %rd11, %rd5, %rd10|ld.global.b16 %h0, [%rd11]|add.u64 %rd11, %rd7, %rd10|ld.global.b16 %h1, [%rd11]")
+               (half-to-f32 dt "%f4" "%h0") (half-to-f32 dt "%f5" "%h1")
+               (list (_cu/ins "add.f32 %f7, %f0, %f4") (_cu/ins "add.f32 %f7, %f7, %f5")
+                     (f32-to-half dt "%h3" "%f7")
+                     (_cu/ins "add.u64 %rd11, %rd6, %rd10") (_cu/ins "st.global.b16 [%rd11], %h3"))))))
+
+  ;; Computes one scalar FP32-accumulated output element (row %r5, col %r6) and runs mode epilogue.
+  (def dcn-gen-elem-body ((dt sym) (tb bool) (mode sym) (bdt sym) (sfx str) (nounroll bool)) -> (list str)
+    (append
+      (list (_cu/ins "mov.f32 %f0, 0f00000000") (_cu/ins "mov.u32 %r7, 0") (cat "L_" sfx "_k:"))
+      (if nounroll (list (_cu/ins ".pragma \"nounroll\"")) nil)
+      (list (_cu/ins "setp.ge.u32 %p2, %r7, %r3") (_cu/ins (cat "@%p2 bra L_" sfx "_ep")))
+      (ins-s "mul.wide.u32 %rd10, %r5, %r3|cvt.u64.u32 %rd12, %r7|add.u64 %rd10, %rd10, %rd12|shl.b64 %rd10, %rd10, 1|add.u64 %rd10, %rd1, %rd10|ld.global.b16 %h0, [%rd10]")
+      (if tb
+        (ins-s "mul.wide.u32 %rd11, %r6, %r3|cvt.u64.u32 %rd12, %r7|add.u64 %rd11, %rd11, %rd12|shl.b64 %rd11, %rd11, 1")
+        (ins-s "mul.wide.u32 %rd11, %r7, %r2|cvt.u64.u32 %rd12, %r6|add.u64 %rd11, %rd11, %rd12|shl.b64 %rd11, %rd11, 1"))
+      (ins-s "add.u64 %rd11, %rd2, %rd11|ld.global.b16 %h1, [%rd11]")
+      (half-to-f32 dt "%f1" "%h0") (half-to-f32 dt "%f2" "%h1")
+      (list (_cu/ins "fma.rn.f32 %f0, %f1, %f2, %f0") (_cu/ins "add.u32 %r7, %r7, 1") (_cu/ins (cat "bra L_" sfx "_k"))
+            (cat "L_" sfx "_ep:"))
+      (ins-s "mul.wide.u32 %rd10, %r5, %r2|cvt.u64.u32 %rd12, %r6|add.u64 %rd10, %rd10, %rd12|shl.b64 %rd10, %rd10, 1")
+      (dcn-gen-elem-ep dt mode bdt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared Rowwise Affine Quantization Pack/Unpack & PTX Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when v is finite (neither NaN nor +/-Inf).
+  (def f64-finite-p ((v f64)) -> bool
+    (f64= (f64- v v) 0.0))
+
+  ;; Finds (min . max) over row slice [i, end) of f32-vec w, failing closed with err-msg on NaN/Inf.
+  (def row-minmax ((w f32-vec) (i i64) (end i64) (mn f64) (mx f64) (err-msg str)) -> (pair f64 f64)
+    (if (fx>= i end)
+      (cons mn mx)
+      (let ((v (at w i)))
+        (if (not (f64-finite-p v))
+          (error err-msg)
+          (row-minmax w (fx+ i 1) end (if (f64< v mn) v mn) (if (f64> v mx) v mx) err-msg)))))
+
+  ;; Quantizes one scalar f64 value to [0, qmax] given bias and inverse scale.
+  (def quant-elem ((v f64) (bias f64) (inv-sc f64) (qmax i64)) -> i64
+    (let ((scaled (f64* (f64- v bias) inv-sc)))
+      (cond
+        ((not (f64> scaled 0.0)) 0)
+        ((not (f64< scaled (f64 qmax))) qmax)
+        (t (let ((q (int (f64+ scaled 0.5))))
+             (cond ((fx< q 0) 0) ((fx> q qmax) qmax) (t q)))))))
+
+  ;; Computes rowwise [n, 2] f32 (scale, bias) qparams in-place via affine !f32-vec.
+  (def pack-qparams! ((w f32-vec) (r i64) (n i64) (k i64) (qmax f64) (qp !f32-vec) (err-msg str)) -> !f32-vec
+    (if (fx>= r n) qp
+      (let* ((src (fx* r k))
+             (v0 (at w src))
+             (_f0 (if (f64-finite-p v0) t (error err-msg)))
+             (mm (row-minmax w (fx+ src 1) (fx+ src k) v0 v0 err-msg))
+             (mn (car mm)) (mx (cdr mm))
+             (rng (f64- mx mn))
+             (sc (if (f64> rng 0.0) (f64/ rng qmax) 0.0))
+             ((qp1 !f32-vec) (put qp (fx* r 2) sc))
+             ((qp2 !f32-vec) (put qp1 (fx+ (fx* r 2) 1) mn)))
+        (pack-qparams! w (fx+ r 1) n k qmax qp2 err-msg))))
+
+  ;; Packs one row of INT8 weights into affine !u8-vec qb starting at dst.
+  (def- pack-int8-row! ((w f32-vec) (src i64) (dst i64) (c i64) (k i64)
+                        (bias f64) (inv-sc f64) (qb !u8-vec)) -> !u8-vec
+    (if (fx>= c k) qb
+      (let* ((q (quant-elem (at w (fx+ src c)) bias inv-sc 255))
+             ((qb1 !u8-vec) (put qb (fx+ dst c) q)))
+        (pack-int8-row! w src dst (fx+ c 1) k bias inv-sc qb1))))
+
+  ;; Packs rows [r, n) of INT8 weights into affine !u8-vec qb using precomputed f32 qparams.
+  (def pack-int8-rows! ((w f32-vec) (qp f32-vec) (r i64) (n i64) (k i64) (qb !u8-vec)) -> !u8-vec
+    (if (fx>= r n) qb
+      (let* ((src (fx* r k)) (sc (at qp (fx* r 2))) (mn (at qp (fx+ (fx* r 2) 1)))
+             (inv-sc (if (f64> sc 0.0) (f64/ 1.0 sc) 0.0))
+             ((qb1 !u8-vec) (pack-int8-row! w src src 0 k mn inv-sc qb)))
+        (pack-int8-rows! w qp (fx+ r 1) n k qb1))))
+
+  ;; Packs one row of INT4 weights (2 nibbles/byte) into affine !u8-vec qb starting at dst.
+  (def- pack-int4-row! ((w f32-vec) (src i64) (dst i64) (b i64) (rb i64) (k i64)
+                        (bias f64) (inv-sc f64) (qb !u8-vec)) -> !u8-vec
+    (if (fx>= b rb) qb
+      (let* ((c0 (fx* b 2)) (c1 (fx+ c0 1))
+             (q0 (quant-elem (at w (fx+ src c0)) bias inv-sc 15))
+             (q1 (if (fx< c1 k) (quant-elem (at w (fx+ src c1)) bias inv-sc 15) 0))
+             ((qb1 !u8-vec) (put qb (fx+ dst b) (fxor q0 (fxshl q1 4)))))
+        (pack-int4-row! w src dst (fx+ b 1) rb k bias inv-sc qb1))))
+
+  ;; Packs rows [r, n) of INT4 weights into affine !u8-vec qb using precomputed f32 qparams.
+  (def pack-int4-rows! ((w f32-vec) (qp f32-vec) (r i64) (n i64) (k i64) (rb i64) (qb !u8-vec)) -> !u8-vec
+    (if (fx>= r n) qb
+      (let* ((src (fx* r k)) (dst (fx* r rb)) (sc (at qp (fx* r 2))) (mn (at qp (fx+ (fx* r 2) 1)))
+             (inv-sc (if (f64> sc 0.0) (f64/ 1.0 sc) 0.0))
+             ((qb1 !u8-vec) (pack-int4-row! w src dst 0 rb k mn inv-sc qb)))
+        (pack-int4-rows! w qp (fx+ r 1) n k rb qb1))))
+
+  ;; Unpacks one row [0, k) of INT4/INT8 quantized weights into affine !f32-vec out.
+  (def- unpack-row! ((bits i64) (qb u8-vec) (src i64) (dst i64) (c i64) (k i64)
+                     (sc f64) (bi f64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= c k) out
+      (let* ((q (if (fx= bits 8) (at qb (fx+ src c))
+                  (let ((byte (at qb (fx+ src (fx/ c 2)))))
+                    (if (fx= (fxand c 1) 0) (fxand byte 15) (fxand (fxshr byte 4) 15)))))
+             ((out1 !f32-vec) (put out (fx+ dst c) (f64+ (f64* (f64 q) sc) bi))))
+        (unpack-row! bits qb src dst (fx+ c 1) k sc bi out1))))
+
+  ;; Unpacks rows [r, n) of INT4/INT8 quantized weights into affine !f32-vec out.
+  (def unpack-f32-rows! ((bits i64) (qb u8-vec) (qp f32-vec) (r i64) (n i64) (k i64) (rb i64)
+                         (out !f32-vec)) -> !f32-vec
+    (if (fx>= r n) out
+      (let* ((sc (at qp (fx* r 2))) (bi (at qp (fx+ (fx* r 2) 1)))
+             ((out1 !f32-vec) (unpack-row! bits qb (fx* r rb) (fx* r k) 0 k sc bi out)))
+        (unpack-f32-rows! bits qb qp (fx+ r 1) n k rb out1))))
+
+  ;; Validates [0, n) rowwise qparams in qp are finite with non-negative scales.
+  (def qparams-ok-p ((qp f32-vec) (r i64) (n i64)) -> bool
+    (if (fx>= r n) t
+      (let ((sc (at qp (fx* r 2))) (bi (at qp (fx+ (fx* r 2) 1))))
+        (if (and (f64-finite-p sc) (f64-finite-p bi) (not (f64< sc 0.0)))
+          (qparams-ok-p qp (fx+ r 1) n)
+          nil))))
+
+  ;; Emits scalar global nc load of one dt element from [ptr] into f32 register dst (quant kernels).
+  (def qptx-ld-elem-f32 ((dt sym) (ptr str) (dst str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  ld.global.nc.f32 " dst ", [" ptr "];")))
+      ((eq dt 'bf16)
+       (list (cat "  ld.global.nc.u16 %h0, [" ptr "];")
+             "  cvt.u32.u16 %u0, %h0; shl.b32 %u0, %u0, 16;"
+             (cat "  mov.b32 " dst ", %u0;")))
+      (t (list (cat "  ld.global.nc.b16 %h0, [" ptr "];")
+               (cat "  cvt.f32.f16 " dst ", %h0;")))))
+
+  ;; Emits scalar global store of f32 register src to [ptr] in dtype dt (quant kernels).
+  (def qptx-st-elem-f32 ((dt sym) (ptr str) (src str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  st.global.f32 [" ptr "], " src ";")))
+      ((eq dt 'bf16)
+       (list (cat "  cvt.rn.bf16x2.f32 %b0, " src ", " src ";")
+             "  mov.b32 {%h0, %h1}, %b0;"
+             (cat "  st.global.b16 [" ptr "], %h0;")))
+      (t (list (cat "  cvt.rn.f16.f32 %h0, " src ";")
+               (cat "  st.global.b16 [" ptr "], %h0;")))))
+
+  ;; Unpacks 2 packed half elements from u32 xw into f0/f1 and adds them to %xsum.
+  (def qptx-unpack-x2-f32 ((dt sym) (xw str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  shl.b32 %u0, " xw ", 16; mov.b32 " f0 ", %u0;")
+            (cat "  and.b32 %u1, " xw ", 0xFFFF0000; mov.b32 " f1 ", %u1;")
+            (cat "  add.f32 %xsum, %xsum, " f0 "; add.f32 %xsum, %xsum, " f1 ";"))
+      (list (cat "  mov.b32 {%h0, %h1}, " xw ";")
+            (cat "  cvt.f32.f16 " f0 ", %h0; cvt.f32.f16 " f1 ", %h1;")
+            (cat "  add.f32 %xsum, %xsum, " f0 "; add.f32 %xsum, %xsum, " f1 ";"))))
+
+  ;; Emits 4-element INT8 magic-exponent prmt.b32 dequant + FMA into acc from u32 word rw.
+  (def qptx-u8-4 ((rw str) (acc str) (base i64)) -> (list str)
+    (for-range 0 4
+      (lambda ((i i64))
+        (list (cat "  prmt.b32 %q, " rw ", %magic, 0x765" (str i) "; mov.b32 %v0, %q; sub.f32 %v0, %v0, 0f4B000000; fma.rn.f32 " acc ", %v0, %xf" (str (fx+ base i)) ", " acc ";")))))
+
+  ;; Emits 4-element INT4 magic-exponent lop3.b32 dequant + FMA with hoisted nibble scales.
+  (def qptx-u4-4 ((rw str) (ch i64) (base i64)) -> (list str)
+    (let ((a0 (if (fx= ch 0) "%acc0" "%acc1")) (a1 (if (fx= ch 0) "%a0_1" "%a1_1"))
+          (a2 (if (fx= ch 0) "%a0_2" "%a1_2")) (a3 (if (fx= ch 0) "%a0_3" "%a1_3")))
+      (list (cat "  lop3.b32 %q, " rw ", 0x0000000F, %magic, 0xEA; mov.b32 %v0, %q; sub.f32 %v0, %v0, 0f4B000000; fma.rn.f32 " a0 ", %v0, %xf" (str base) ", " a0 ";")
+            (cat "  lop3.b32 %q, " rw ", 0x000000F0, %magic, 0xEA; mov.b32 %v0, %q; sub.f32 %v0, %v0, 0f4B000000; fma.rn.f32 " a1 ", %v0, %xf" (str (fx+ base 1)) ", " a1 ";")
+            (cat "  lop3.b32 %q, " rw ", 0x00000F00, %magic, 0xEA; mov.b32 %v0, %q; sub.f32 %v0, %v0, 0f4B000000; fma.rn.f32 " a2 ", %v0, %xf" (str (fx+ base 2)) ", " a2 ";")
+            (cat "  lop3.b32 %q, " rw ", 0x0000F000, %magic, 0xEA; mov.b32 %v0, %q; sub.f32 %v0, %v0, 0f4B000000; fma.rn.f32 " a3 ", %v0, %xf" (str (fx+ base 3)) ", " a3 ";"))))
+
+  ;; Emits 16-element dequant + FMA into channel ch (0 or 1) from reg prefix p ("%r" or "%s").
+  (def qptx-fma16 ((bits i64) (p str) (ch i64)) -> (list str)
+    (let ((r0 (cat p "0")) (r1 (cat p "1")) (r2 (cat p "2")) (r3 (cat p "3"))
+          (acc (if (fx= ch 0) "%acc0" "%acc1")))
+      (if (fx= bits 8)
+        (append (qptx-u8-4 r0 acc 0) (qptx-u8-4 r1 acc 4) (qptx-u8-4 r2 acc 8) (qptx-u8-4 r3 acc 12))
+        (append (qptx-u4-4 r0 ch 0)
+                (cons (cat "  shr.u32 " r0 ", " r0 ", 16;") (qptx-u4-4 r0 ch 4))
+                (qptx-u4-4 r1 ch 8)
+                (cons (cat "  shr.u32 " r1 ", " r1 ", 16;") (qptx-u4-4 r1 ch 12))))))
+
+  ;; Emits coalesced load of 16 elements into %xf0..%xf15 + %xsum update.
+  (def qptx-load-x16 ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (append
+        (for-range 0 4
+          (lambda ((g i64))
+            (let ((b (fx* g 4)) (off (if (fx= g 0) "" (cat "+" (str (fx* g 16))))))
+              (list (cat "  ld.global.nc.v4.f32 {%xf" (str b) ", %xf" (str (fx+ b 1)) ", %xf" (str (fx+ b 2)) ", %xf" (str (fx+ b 3)) "}, [%pcur" off "];")))))
+        (for-range 0 4
+          (lambda ((g i64))
+            (let ((b (fx* g 4)))
+              (list (cat "  add.f32 %xsum, %xsum, %xf" (str b) "; add.f32 %xsum, %xsum, %xf" (str (fx+ b 1)) "; add.f32 %xsum, %xsum, %xf" (str (fx+ b 2)) "; add.f32 %xsum, %xsum, %xf" (str (fx+ b 3)) ";"))))))
+      (append
+        (list "  ld.global.nc.v4.u32 {%x0, %x1, %x2, %x3}, [%pcur];"
+              "  ld.global.nc.v4.u32 {%x4, %x5, %x6, %x7}, [%pcur+16];")
+        (for-range 0 8
+          (lambda ((i i64))
+            (qptx-unpack-x2-f32 dt (cat "%x" (str i)) (cat "%xf" (str (fx* i 2))) (cat "%xf" (str (fx+ (fx* i 2) 1)))))))))
+
+  ;; Emits predicated vectorized W load for channel pw-reg into reg prefix p.
+  (def qptx-ld-w ((bits i64) (pred str) (pw-reg str) (p str)) -> (list str)
+    (let ((pfx (if (equal pred "") "  " (cat "  @" pred " "))))
+      (list (cat pfx "add.u64 %pcur, " pw-reg ", %t64b;")
+            (if (fx= bits 8)
+              (cat pfx "ld.global.cs.v4.u32 {" p "0, " p "1, " p "2, " p "3}, [%pcur];")
+              (cat pfx "ld.global.cs.v2.u32 {" p "0, " p "1}, [%pcur];")))))
+
+  ;; Emits scalar W load + FMA for one channel in the exact scalar fallback loop.
+  (def qptx-sc-ch ((bits i64) (pred str) (pw-reg str) (acc str)) -> (list str)
+    (let ((pfx (if (equal pred "") "  " (cat "  @" pred " "))))
+      (append
+        (list (cat pfx "add.u64 %pcur, " pw-reg ", %t64b;") (cat pfx "ld.global.nc.u8 %q, [%pcur];"))
+        (if (fx= bits 8) nil
+          (list (cat pfx "and.b32 %u0, %k, 1;") (cat pfx "setp.ne.u32 %p_odd, %u0, 0;")
+                "  @%p_odd shr.u32 %q, %q, 4;" (cat pfx "and.b32 %q, %q, 15;")))
+        (list (cat pfx "cvt.rn.f32.u32 %v0, %q;") (cat pfx "fma.rn.f32 " acc ", %v0, %xf0, " acc ";")))))
+
+  ;; Emits full 32-lane warp butterfly sum reduction on f32 register reg using %v0.
+  (def qptx-shfl-reduce ((reg str)) -> (list str)
+    (list (cat "  shfl.sync.bfly.b32 %v0, " reg ", 16, 31, 0xffffffff; add.f32 " reg ", " reg ", %v0;")
+          (cat "  shfl.sync.bfly.b32 %v0, " reg ", 8, 31, 0xffffffff; add.f32 " reg ", " reg ", %v0;")
+          (cat "  shfl.sync.bfly.b32 %v0, " reg ", 4, 31, 0xffffffff; add.f32 " reg ", " reg ", %v0;")
+          (cat "  shfl.sync.bfly.b32 %v0, " reg ", 2, 31, 0xffffffff; add.f32 " reg ", " reg ", %v0;")
+          (cat "  shfl.sync.bfly.b32 %v0, " reg ", 1, 31, 0xffffffff; add.f32 " reg ", " reg ", %v0;"))))
