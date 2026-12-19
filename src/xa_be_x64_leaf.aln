@@ -2768,8 +2768,8 @@
          ((or (eq tag 'imm-sym) (eq tag 'imm-data))
           (let* ((nm (xa-air-v-op-arg1 o))
                  (s (if (stringp nm) nm (str nm))))
-            (if (or (xa-be-x64-fpx-private-label-p s)
-                    (and p (or (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))))
+            (if (if p (or (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))
+                  (xa-be-x64-fpx-private-label-p s))
               t
               (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'blk-ref)
@@ -2793,7 +2793,7 @@
 (def- xa-be-x64-fpx-rt-callee-priv-p (op args p) -> bool
   (and (or (equal op "call.rt") (equal op "tailcall.rt"))
        (let ((cn (xa-air-v-callee-name args)))
-         (and (stringp cn) (or (xa-be-x64-fpx-private-label-p cn) (and p (xa-sb-get-val cn p)))))))
+         (and (stringp cn) (if p (xa-sb-get-val cn p) (xa-be-x64-fpx-private-label-p cn))))))
 
 ;; True when `op` can trigger FP feature legalization or cached-flag folding.
 (def- xa-be-x64-fpx-op-interesting-p (op0)
@@ -2813,16 +2813,14 @@
 (def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64) p vt) -> bool
   (cond
     ((fx< i ni)
-     (let* ((in (vec-ref is i))
-            (op (xa-air-inst-op in))
-            (as (xa-air-inst-args in)))
+     (let* ((in (vec-ref is i)) (op (xa-air-inst-op in)) (as (xa-air-inst-args in)))
        (if (or (xa-be-x64-fpx-op-interesting-p op)
                (and (stringp op) (fx>= (len op) 2) (fx= (char-code-at op 0) 118) (fx= (char-code-at op 1) 46)
                     (fx= (xa-be-x64-fpx-vseed-bytes in vt) 64))
                (and (pairp as)
-                    (let ((a0 (car as))) (or (not (pairp a0)) (eq (car a0) 'imm-str)))
-                    (xa-be-x64-fpx-rt-callee-priv-p op as p))
-               (xa-be-x64-fpx-args-priv-p as nil p))
+                    (or (and (let ((a0 (car as))) (or (not (pairp a0)) (eq (car a0) 'imm-str)))
+                             (xa-be-x64-fpx-rt-callee-priv-p op as p))
+                        (xa-be-x64-fpx-args-priv-p as nil p))))
          t
          (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni p vt))))
     ((fx>= b nb) nil)

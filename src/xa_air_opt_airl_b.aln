@@ -523,25 +523,28 @@
                  nacc sub-chg hi valtbl vctx2
                  (if (and (not hi) pred (not last-no-s)) (put (if (null lb1) (map) lb1) name t) lb1) no-s)))))))))
 
-;; Applies branch outcome (and complement) on an edge, optionally filtering new `?` keys to those present in `keep-m`.
+;; Applies branch outcome (and complement) on an edge, optionally filtering new `?` keys to those present in `keep-m`
+;; (or `'no-pred` when the intersection partner carries zero `?` keys).
 (def- xa-air-opt-gvn-in-edge-filt (state bname keep-m)
   (let* ((av (car state)) (br (cdr state)))
     (if (or (not (pairp br)) (eq (car br) 'only)) av
-      (let ((key (nth 0 br)) (truth (cond ((equal bname (nth 1 br)) 'true) ((equal bname (nth 2 br)) 'false) (t nil))))
-        (if (null truth) av
-          (let* ((has-vp (pairp (cdr (cddr br))))
-                 (k1 (cat "?" key))
-                 (av1 (if (and (not (null keep-m)) (not has-vp) (not (has keep-m k1))) av
-                        (let ((def (get (vec-ref av 0) key)))
-                          (xa-air-opt-gvn-av-put av k1 (list (car def) (nth 1 def) (nth 2 def) truth)))))
-                 (nkey (xa-air-opt-gvn-neg-key key))
-                 (av2 (if (null nkey) av1
-                        (let ((k2 (cat "?" nkey)))
-                          (if (and (not (null keep-m)) (not has-vp) (not (has keep-m k2))) av1
-                            (let* ((ndef (get (vec-ref av 0) nkey)) (origin (if (null ndef) (get (vec-ref av 0) key) ndef)))
-                              (xa-air-opt-gvn-av-put av1 k2
-                                (list (car origin) (nth 1 origin) (nth 2 origin) (if (eq truth 'true) 'false 'true)))))))))
-            (if has-vp (xa-air-opt-gvn-vpred-edge av2 (nth 3 br) (eq truth 'true)) av2)))))))
+      (let ((has-vp (pairp (cdr (cddr br)))))
+        (if (and (not has-vp) (or (eq keep-m 'no-pred) (and (not (null keep-m)) (fx= (map-len keep-m) 0))))
+          av
+          (let ((key (nth 0 br)) (truth (cond ((equal bname (nth 1 br)) 'true) ((equal bname (nth 2 br)) 'false) (t nil))))
+            (if (null truth) av
+              (let* ((k1 (cat "?" key))
+                     (av1 (if (and (not (null keep-m)) (not has-vp) (not (has keep-m k1))) av
+                            (let ((def (get (vec-ref av 0) key)))
+                              (xa-air-opt-gvn-av-put av k1 (list (car def) (nth 1 def) (nth 2 def) truth)))))
+                     (nkey (xa-air-opt-gvn-neg-key key))
+                     (av2 (if (null nkey) av1
+                            (let ((k2 (cat "?" nkey)))
+                              (if (and (not (null keep-m)) (not has-vp) (not (has keep-m k2))) av1
+                                (let* ((ndef (get (vec-ref av 0) nkey)) (origin (if (null ndef) (get (vec-ref av 0) key) ndef)))
+                                  (xa-air-opt-gvn-av-put av1 k2
+                                    (list (car origin) (nth 1 origin) (nth 2 origin) (if (eq truth 'true) 'false 'true)))))))))
+                (if has-vp (xa-air-opt-gvn-vpred-edge av2 (nth 3 br) (eq truth 'true)) av2)))))))))
 
 ;; Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
 (def xa-air-opt-gvn-in-edge (state bname) (xa-air-opt-gvn-in-edge-filt state bname nil))
@@ -614,6 +617,7 @@
             (t
              (xa-air-opt-gvn-rpo-opt rpo blocks pred-m exit-m subst tests edits cfg-chg hi valtbl has-hnd vctx (vec-ref pred-m (car rpo)) nil))))
          ((not cfg-chg)
+<<<<<<< HEAD
           (let* ((has-p (cond
                           ((not (null pacc)) (or (fx<= (vec-len pacc) 4) (vec-ref pacc 4)))
                           ((and (pairp (cdr pcur)) (let ((s2 (vec-ref exit-m (cadr pcur)))) (and (not (null s2)) (null (cdr s2)))))
@@ -2742,20 +2746,25 @@
          (vt-blks2 (if (null vr2) vt-blks1 sp-blks2))
          (tr0 (if (or (cdr sp) (cdr sp2) (cdr sp3)) (xa-air-opt-l-jump-thread-core-opt sp-blks2 jt-opt) (cons sp-blks2 nil)))
          (rr1 (if (or (cdr sp) (cdr sp2) (cdr sp3)) nil rr0))
-         (sc0 (if (fx<= sp2-nb 1)
-                (list (car tr0) blkidx2 nil (if (fx= sp2-nb 1) (cons (list 0) (put (map) 0 0)) nil))
-                (xa-air-opt-l-simp-cfg-core (car tr0) vt-blks2 blkidx2 valtbl2 rr1 (or has-hnd has-hcase) has-hcase)))
          (o2-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
+         (brs (if (and (not o2-p) (not wasm-p) (fx> sp2-nb 16))
+                (xa-air-opt-l-pre-brs fn (car tr0) blkidx2 valtbl2)
+                (list nil (car tr0) blkidx2 valtbl2)))
+         (brs-chg (nth 0 brs)) (b-in (nth 1 brs)) (bi-in (nth 2 brs)) (vt-in (nth 3 brs))
+         (b-nb (if brs-chg (vec-len b-in) sp2-nb))
+         (sc0 (if (fx<= b-nb 1)
+                (list b-in bi-in nil (if (fx= b-nb 1) (cons (list 0) (put (map) 0 0)) nil))
+                (xa-air-opt-l-simp-cfg-core b-in (if brs-chg b-in vt-blks2) bi-in vt-in (if brs-chg nil rr1) (or has-hnd has-hcase) has-hcase)))
          (sc (if (and o2-p (nth 2 sc0) (fx> (vec-len (nth 0 sc0)) 1))
-               (xa-air-opt-l-sc-sr-cascade-tgt (nth 0 sc0) (nth 1 sc0) valtbl2 (nth 3 sc0) has-hnd jt-opt t 6 wasm-p)
+               (xa-air-opt-l-sc-sr-cascade-tgt (nth 0 sc0) (nth 1 sc0) vt-in (nth 3 sc0) has-hnd jt-opt t 6 wasm-p)
                sc0))
          (sc-blks (nth 0 sc))
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
          (sc-rr (nth 3 sc))
-         (valtbl3 (if (eq sc sc0) valtbl2
+         (valtbl3 (if (eq sc sc0) vt-in
                     (let ((vr3 (xa-air-opt-rebuild-vt-loop sc-blks 0 (vec-len sc-blks) (map) nil 0)))
-                      (if (null vr3) valtbl2 (nth 0 vr3)))))
+                      (if (null vr3) vt-in (nth 0 vr3)))))
          (gv (xa-air-opt-gvn-jt-v sc-blks sc-blkidx sc-rr nil valtbl3 has-hnd has-hcase o2-p))
          (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) jt-opt) (cons (car gv) nil)))
          (fd (xa-air-opt-l-fuse-diamonds-core (car tr1) sc-blkidx has-hnd has-hcase))
@@ -2772,7 +2781,7 @@
                (list (car dr) (nth 1 pr2) nil)))
          (cr (xa-air-opt-l-coalesce-blks (nth 0 pc) 0 (vec-len (nth 0 pc)) nil nil)))
     (cond
-      ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
+      ((or sr-chg (cdr tr) (cdr sp) (cdr tr0) brs-chg sc-chg (nth 1 gv) (cdr tr1) (cdr fd) (nth 2 pr) (cdr dr) (nth 2 pc))
        (let ((nfn (xa-air-opt-rebuild-fn-bi fn (car cr) (nth 1 pc))))
          (if (and o2-p (or sr-chg (nth 2 gv) (nth 2 pc)))
            (xa-air-opt-l-dp-post-clean nfn has-hnd has-hcase)
@@ -2886,27 +2895,28 @@
 
 ;; Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
 ;; 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
-(def- xa-air-brs-arm-hop (bref bnm blocks blkidx)
+(def- xa-air-brs-arm-hop (bref bnm (blocks vec) blkidx)
   (let* ((tgt (nth 1 bref))
          (args (nth 2 bref))
          (bid (if (and (null args) (not (equal tgt bnm))) (get blkidx tgt) nil)))
     (if (null bid)
       nil
       (let* ((b (vec-ref blocks bid))
-             (tm (xa-air-blk-term b))
-             (tas (if (null tm) nil (xa-air-term-args tm))))
-        (if (and (null (xa-air-blk-params b))
-                 (not (xa-air-opt-tags-has-p (xa-air-blk-attrs b) "handler"))
+             (tm (vec-ref b 5))
+             (tas (if (null tm) nil (vec-ref tm 2))))
+        (if (and (null (vec-ref b 3))
+                 (not (xa-air-opt-tags-has-p (vec-ref b 6) "handler"))
                  (not (null tm))
-                 (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "jump")
+                 (let ((to (vec-ref tm 1))) (equal (if (stringp to) to (str to)) "jump"))
                  (pairp tas) (null (cdr tas))
                  (pairp (car tas)) (eq (car (car tas)) 'blk-ref)
                  (not (equal (nth 1 (car tas)) tgt))
                  (not (equal (nth 1 (car tas)) bnm)))
-          (let* ((ni (xa-air-v-ninsts (xa-air-blk-insts b))))
+          (let* ((is (vec-ref b 4))
+                 (ni (vec-len is)))
             (if (or (fx= ni 0)
                     (and (fx= ni 1)
-                         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts b) 0))) "h.const")))
+                         (let ((o0 (vec-ref (vec-ref is 0) 2))) (equal (if (stringp o0) o0 (str o0)) "h.const"))))
               (nth 1 (car tas))
               nil))
           nil)))))
