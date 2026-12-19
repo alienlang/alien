@@ -209,10 +209,14 @@
     ((and (symbolp (car x)) (let ((s (str (car x)))) (and (fx>= (len s) 2) (fx= (byte s 0) 36) (fx= (byte s 1) 120)))) t)
     (t (or (has-unexpanded-x-p (car x)) (has-unexpanded-x-p (cdr x))))))
 
+;; Reverse `xs` onto dotted/proper `tail` (preserves improper pairs like `("acr_slice_budget" . 2000)`).
+(def- rev-dotted ((xs (list any)) (tail any)) -> any
+  (if (null xs) tail (rev-dotted (cdr xs) (cons (car xs) tail))))
+
 ;; Expand Alien-S `$x*` shorthands (matching `xa-air-rt-w1n-walk`) so Phase 1 checks canonical expanded IR.
-(def- expand-x-list ((pend (list any)) (done (list any)) (stk (list any)) (smap (map any any))) -> any
-  (if (null pend)
-    (let ((res (reverse done)))
+(def- expand-x-list ((pend any) (done (list any)) (stk (list any)) (smap (map any any))) -> any
+  (if (not (pairp pend))
+    (let ((res (rev-dotted done pend)))
       (if (null stk) res
         (let ((fr (car stk)))
           (expand-x-list (car fr) (cons res (cdr fr)) (cdr stk) smap))))
@@ -243,6 +247,9 @@
   (let* ((stmpl (load-stmpl-list (parse-lisp (read-file "src/xa_air_rt_w1_num.aln"))))
          (_ok-st (assert-ok "loaded xa-air-rt-w1n-stmpl-1 from src/xa_air_rt_w1_num.aln" (not (null stmpl))))
          (smap (stmpl-to-map stmpl (map)))
+         (_ok-dot (assert-ok "expand-x-list preserves dotted/improper pairs while expanding $x*"
+                    (equal (expand-x-list (list (cons "k" 2000) (cons "a" (cons "b" 1)) (list '$x7 'z)) nil nil smap)
+                           (list (cons "k" 2000) (cons "a" (cons "b" 1)) (list 'z 'i64)))))
          (whole (expand-x-list (runtime-forms (runtime-files) nil) nil nil smap))
          (_ok-ex (assert-ok "all $x* shorthands expanded in ACR runtime sources" (not (has-unexpanded-x-p whole))))
          (rs (reverse (routines-in whole nil)))
