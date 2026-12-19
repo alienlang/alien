@@ -173,10 +173,11 @@
   u>= ng cg)(u<= ng lg)(u<= sz nlim))(hp-set ng)(ret cg))))(if(== sbm 2)($x45 tc 408(hp-get)))($x9(lp(call
   \"rt_w2s_alloc_old_large\"sz))(if(== sbm 2)(let*((tc_p ptr(i64->ptr tc))($x2 lhp(hp-get)lhl0(load i64 tc_p
   368)lhl($x13 lhl0(hl-get)lhl0)lmlft(load i64 tc_p 336)lavail(if(u>= lhl lhp)(- lhl lhp)0)))($x3 tc_p 368
-  lhl 408 lhp 416 lhp)(hl-set(if(u< lmlft lavail)(+ lhp lmlft)lhl))))(ret lp))))(if(!=(tc-load nursery-start
-  )0)(call-void\"rt_gc_entry\"))($x8(c1(hp-get)l1(hl-get)n1(+ c1 sz))($x11(and(not(and(u>= n1 c1)(u<= n1 l1)
-  ))(==(call\"rt_w1s_nursery_lift\"n1)0))(call-void\"rt_gc_grow_for\"sz)($x8(c2(hp-get)l2(hl-get)n2(+ c2 sz)
-  )(if(not(and(u>= n2 c2)(u<= n2 l2)))(progn(call-void\"rt_gc_oom\")(ret 0))))))))($x8(p(hp-get)np(+ p sz))(
+  lhl 408 lhp 416 lhp)(hl-set(if(u< lmlft lavail)(+ lhp lmlft)lhl))))(ret lp))))($x9(ns0(tc-load
+  nursery-start))(if(or(u>=(- c0 ns0)262144)(==(call\"rt_w1s_nursery_lift\"n0)0))(progn(if(!= ns0 0)(
+  call-void\"rt_gc_entry\"))($x8(c1(hp-get)l1(hl-get)n1(+ c1 sz))($x11(and(not(and(u>= n1 c1)(u<= n1 l1))
+  )(==(call\"rt_w1s_nursery_lift\"n1)0))(call-void\"rt_gc_grow_for\"sz)($x8(c2(hp-get)l2(hl-get)n2(+ c2
+  sz))(if(not(and(u>= n2 c2)(u<= n2 l2)))(progn(call-void\"rt_gc_oom\")(ret 0)))))))))))($x8(p(hp-get)np(+ p sz))(
   hp-set np)(if(==(tc-load sandbox)2)(let*((tc_p ptr(i64->ptr tc))($x2 nhl(hl-get)mlft2(load i64 tc_p 336)
   avail2(- nhl np)))($x3 tc_p 368 nhl 408 np 416 np)(if(u< mlft2 avail2)(hl-set(+ np mlft2)))))(ret p))))")
     (parse-s "rt_w2s_large_old_p" ((sz i64)) (i64) (attrs noguard)
