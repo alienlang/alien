@@ -2274,12 +2274,14 @@
 ;; top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 ;; Emit OTel EH trap recovery using saved entry `$imp_rec` at `sv+5`: idle exit when `saved == 0`, else restore imp_rec[80..96].
 (def- xa-be-wasm-otel-idle-if (sv mc acc)
-  (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_idle_exit" mc)) (ri (xa-be-wasm-fn-info "rt_otel_wasm_restore_imp" mc)))
-    (if (null oi) acc
-      (if (and (xa-be-wasm-has-imp-p mc) (not (null ri)))
-        (let ((r (fx+ sv 5)) (tc (xa-be-wasm-tc-base))) (xa-be-wasm-asm acc (lget r) (op 80) (if 64) (i64 tc) (call (nth 0 oi))
-          (else) (i64 tc) (lget r) (op 167) (mem 41 3 80) (lget r) (op 167) (mem 41 3 88) (lget r) (op 167) (mem 41 3 96) (call (nth 0 ri)) (end)))
-        (xa-be-wasm-asm acc (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi)))))))
+  (let ((oi (xa-be-wasm-fn-info "rt_otel_wasm_idle_exit" mc))
+        (ri (xa-be-wasm-fn-info "rt_otel_wasm_restore_imp" mc)))
+    (cond
+      ((null oi) acc)
+      ((and (xa-be-wasm-has-imp-p mc) (not (null ri)))
+       (let ((r (fx+ sv 5)) (tc (xa-be-wasm-tc-base))) (xa-be-wasm-asm acc (lget r) (op 80) (if 64) (i64 tc) (call (nth 0 oi))
+         (else) (i64 tc) (lget r) (op 167) (mem 41 3 80) (lget r) (op 167) (mem 41 3 88) (lget r) (op 167) (mem 41 3 96) (call (nth 0 ri)) (end))))
+      (t (xa-be-wasm-asm acc (i64 (xa-be-wasm-tc-base)) (call (nth 0 oi)))))))
 (def- xa-be-wasm-helper-guard-ex (sv bt body dflt edflt mc)
   (if (xa-be-wasm-o mc "no-eh")
     (xa-be-wasm-asm nil (xa-be-wasm-enter-dflt edflt mc) (xa-be-wasm-save-state sv mc) (xa-be-wasm-acc-append body)
@@ -2811,10 +2813,8 @@
          (dlbls2 (->> dlbls
                    (xa-be-wasm-mput "rt_wasm_scratch_cells" t) (xa-be-wasm-mput "rt_wasm_mmap_base" t)
                    (xa-be-wasm-mput "rt_wasm_ffi_base" t) (xa-be-wasm-mput "rt_wasm_ffi_limit" t)))
-         (mc1 (->> (car r5)
-                (xa-be-wasm-mput "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (car r5)))
-                (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))
-         ;; compile AIR functions
+         (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+         (mc1 (let ((m (->> (car r5) (xa-be-wasm-mput "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (car r5))) (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))) (if on-p (xa-be-wasm-mput "__on_p" t m) m)))
          (cu (xa-be-wasm-compile-fns-par ufns data-map fn-lbl-map nil mc1))
          (cr (xa-be-wasm-compile-fns-par rfns rt-dm rt-lbl-map t (cdr cu)))
          (co (xa-be-wasm-compile-fns-par own-fns rt-dm rt-lbl-map t (cdr cr)))
@@ -2872,7 +2872,7 @@
          (out-bytes (xa-be-wasm-emit-shaken-bin imp-r shk exports0 tslots segs init-pages max-pages imp-mem
                       ffi-base ffi-limit nimp (cdr r0) (cdr r1) all-nms dbg cmod shake-p mc6)))
     (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
-    out-bytes))
+    (xa-on-ret out-bytes (if on-p (get (cdr cu) "__on_ev") nil) on-p)))
 
 ;; Encoder import entries with interned type indices.
 (def- xa-be-wasm-import-types (imps mc acc)

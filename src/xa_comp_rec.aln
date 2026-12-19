@@ -2396,16 +2396,20 @@
        t)
       (t (xa-air-opt-bw-ule-dom-p vr k p cx (fx- n 1))))))
 
+;; True when any function in `fns` is compiled at strict `-O2` (`loop-opt` without `opt-size`).
 (def xa-air-any-o2-non-size-p (fns)
   (cond ((null fns) nil)
         ((let ((at (xa-air-fn-attrs (car fns)))) (and (xa-air-v-has-attr-p at "loop-opt") (not (xa-air-v-has-attr-p at "opt-size")))) t)
         (t (xa-air-any-o2-non-size-p (cdr fns)))))
+;; True when `fns` targets native x86-64 (neither AArch64 nor Wasm32).
 (def- xa-air-fns-x64-tgt-p (fns)
   (if (null fns) nil
     (let ((at (xa-air-fn-attrs (car fns)))) (and (not (xa-air-v-has-attr-p at "tgt-a64")) (not (xa-air-v-has-attr-p at "tgt-wasm"))))))
 ;; Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
-(def xa-air-opt-l-fn-post-ro (fn ro-fns)
-  (let* ((f0 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns))))))
+;; Post-PWF AIR-L per-function optimization pipeline with optional opt-notes (`on-p`).
+(def xa-air-opt-l-fn-post-ro-on (fn ro-fns on-p)
+  (let* ((rp (xa-air-opt-pwf-fn-ro-on fn ro-fns on-p))
+         (f0 (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-on-v rp on-p))))))
          (f8 (xa-be-wasm-spec-str-fn
                (if (or (not (xa-air-opt-loop-enabled-p f0)) (xa-air-ptw-cold-wrap-p f0))
                  (xa-air-wproof-l-check f0)
@@ -2424,33 +2428,52 @@
                         (f7b (xa-air-opt-remat-exit-tag-fn (xa-air-hgh-sink-lh-shl-fn (xa-air-opt-licm-hoist-hdr-guard-fn f7))))
                         (f7c (if (eq f7b f7) f7b (xa-air-opt-r1-sink-br-fn f7b))))
                    (xa-air-wproof-l-check (xa-air-opt-r1-sink-cold-fn f7c))))))
-         (fa8 (xa-air-fn-attrs f8)))
-    (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
-      (xa-air-opt-dedup-traps-fn f8) f8)))
+         (fa8 (xa-air-fn-attrs f8))
+         (out (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
+                (xa-air-opt-dedup-traps-fn f8) f8)))
+    (xa-on-ret out (xa-on-e rp on-p) on-p)))
+
+;; Post-PWF AIR-L per-function optimization pipeline (wrapper over `xa-air-opt-l-fn-post-ro-on`).
+(def xa-air-opt-l-fn-post-ro (fn ro-fns) (xa-air-opt-l-fn-post-ro-on fn ro-fns nil))
+;; Post-PWF AIR-L per-function optimization pipeline without read-only summary map (wrapper over `xa-air-opt-l-fn-post-ro`).
 (def xa-air-opt-l-fn-post (fn) (xa-air-opt-l-fn-post-ro fn nil))
+;; Apply `xa-air-opt-l-fn-pre` sequentially across `fns`.
 (def xa-air-opt-l-fns-pre-loop (fns acc)
   (if (null fns) (reverse acc) (xa-air-opt-l-fns-pre-loop (cdr fns) (cons (xa-air-opt-l-fn-pre (car fns)) acc))))
+;; Pre-IPA witness-proof check over `fns`, running `xa-air-wproof-l-check` only on functions with witness calls.
 (def xa-air-wproof-l-check-pre-ipa (fns acc)
   (if (null fns) (reverse acc)
     (let ((fn (car fns)))
       (xa-air-wproof-l-check-pre-ipa (cdr fns) (cons (if (null (xa-air-wproof-calls-of fn)) fn (xa-air-wproof-l-check fn)) acc)))))
-(def xa-air-ptw-post-fns-data (fns mod-data)
-  (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil))
-         (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
-         (o2-p (xa-air-any-o2-non-size-p fns0))
-         (fns1 (xa-air-opt-l-inline-ro-loop-fns (xa-air-ipa-len-range-l-mod fns0 mod-data)))
-         (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
-         (p1 (xa-air-opt-l-inline-straight-mod (xa-air-ptw-post-fns-ro fns2 (xa-air-pwf-ro-fns fns2 (map)) nil)))
-         (p2 (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-air-opt-r2-post-mod-data p1 mod-data)) p1))
-         (p3 (if o2-p (xa-air-opt-affrec-mod p2 nil) p2)))
-    (xa-air-wproof-l-check-pre-ipa p3 nil)))
+;; Parallel worker for `xa-air-ptw-post-fns-data-on` (`on-p = t`).
+(def- xa-air-ptw-post-par-task-on (t0) (xa-air-opt-l-fn-post-ro-on (car t0) (cdr t0) t))
+;; Parallel worker for `xa-air-ptw-post-fns-data-on` (`on-p = nil`).
 (def- xa-air-ptw-post-par-task (t0) (xa-air-opt-l-fn-post-ro (car t0) (cdr t0)))
-(def- xa-air-ptw-post-fns-ro (fns ro-fns acc)
+;; Single post-PWF sequential/parallel map over `fns` (`on-p` returns `(fns . ev)`).
+(def- xa-air-ptw-post-fns-ro-core (fns ro-fns acc ev on-p)
   (cond
     ((and (null acc) (fx>= (xa-list-len fns) 8))
-     (xa-be-x64-vec-to-list (pmap-vec xa-air-ptw-post-par-task (xa-air-opt-par-mk-tasks fns ro-fns nil))))
-    ((null fns) (reverse acc))
-    (t (xa-air-ptw-post-fns-ro (cdr fns) ro-fns (cons (xa-air-opt-l-fn-post-ro (car fns) ro-fns) acc)))))
+     (let ((xs (xa-be-x64-vec-to-list (pmap-vec (if on-p xa-air-ptw-post-par-task-on xa-air-ptw-post-par-task) (xa-air-opt-par-mk-tasks fns ro-fns nil)))))
+       (if on-p (xa-on-unzip-list xs nil nil) xs)))
+    ((null fns) (xa-on-ret (reverse acc) ev on-p))
+    (t (let ((r (xa-air-opt-l-fn-post-ro-on (car fns) ro-fns on-p)))
+         (xa-air-ptw-post-fns-ro-core (cdr fns) ro-fns (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p)))))
+;; Post-PTW module optimization driver with optional opt-notes (`on-p`).
+(def xa-air-ptw-post-fns-data-on (fns mod-data on-p)
+  (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil)) (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
+         (o2-p (xa-air-any-o2-non-size-p fns0))
+         (r1 (xa-air-opt-l-inline-ro-loop-fns-on (xa-air-ipa-len-range-l-mod fns0 mod-data) on-p))
+         (fns1 (xa-on-v r1 on-p)) (ev1 (xa-on-e r1 on-p))
+         (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
+         (rp (xa-air-ptw-post-fns-ro-core fns2 (xa-air-pwf-ro-fns fns2 (map)) nil nil on-p))
+         (rsl (xa-air-opt-l-inline-straight-mod-on (xa-on-v rp on-p) on-p (xa-on-cat ev1 (xa-on-e rp on-p))))
+         (p1 (xa-on-v rsl on-p)) (ev3 (if on-p (xa-on-e rsl on-p) nil))
+         (rr2 (if lo-p (xa-air-opt-r2-post-mod-data-on p1 mod-data on-p) (xa-on-ret p1 nil on-p)))
+         (p2 (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-on-v rr2 on-p)) p1))
+         (p3 (if o2-p (xa-air-opt-affrec-mod p2 nil) p2)))
+    (xa-on-ret (xa-air-wproof-l-check-pre-ipa p3 nil) (xa-on-cat ev3 (xa-on-e rr2 on-p)) on-p)))
+;; Post-PTW module optimization driver (wrapper over `xa-air-ptw-post-fns-data-on`).
+(def xa-air-ptw-post-fns-data (fns mod-data) (xa-air-ptw-post-fns-data-on fns mod-data nil))
 ;; Exact floor arithmetic right shift of signed 64-bit `w` by `k` in `0..63` (safe for negative BigInts).
 (def xa-air-dp-sar-exact (w (k i64))
   (cond

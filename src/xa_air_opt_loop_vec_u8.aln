@@ -2026,12 +2026,18 @@
       (let* ((bl0 (xa-air-opt-h-merge-blks blocks 0 nb (car r) nil))
              (bl1 (if (null (cdr r)) bl0 (xa-air-list-to-vec (xa-append-fast (xa-word-ziv-v2l bl0 0 (vec-len bl0) nil) (reverse (cdr r)))))))
         (xa-air-opt-rebuild-fn fn bl1)))))
-;; Public post-loop-pass cleanup driver called at the end of `xa-air-opt-loop-fn`, verified by `xa-air-opt-loop-fn-ok-p`.
+;; Post-loop-pass cleanup driver with optional opt-notes (`on-p`): commits inner LICM notes ONLY if `out` passes `xa-air-opt-loop-fn-ok-p`.
+(def xa-word-loop-post-opt-on (fn on-p)
+  (let* ((f1 (xa-word-loop-pair-add-k-fn (xa-word-loop-post-iter fn 4)))
+         (rl (xa-air-opt-licm-fn-on f1 on-p))
+         (out (xa-word-loop-zero-iv-fn (xa-word-loop-remat-iv-fn (xa-on-v rl on-p)))))
+    (if (xa-air-opt-loop-fn-ok-p out)
+      (xa-on-ret out (xa-on-e rl on-p) on-p)
+      (xa-on-ret fn nil on-p))))
+
+;; Public post-loop-pass cleanup driver (wrapper over `xa-word-loop-post-opt-on`).
 (def xa-word-loop-post-opt (fn)
-  (let ((out (xa-word-loop-zero-iv-fn
-               (xa-word-loop-remat-iv-fn
-                 (xa-air-opt-licm-fn (xa-word-loop-pair-add-k-fn (xa-word-loop-post-iter fn 4)))))))
-    (if (xa-air-opt-loop-fn-ok-p out) out fn)))
+  (xa-word-loop-post-opt-on fn nil))
 
 ;;; ============================================================================
 ;;; Static Data Metadata & Exact `+0.0` `f64` Data Tagging (-O2 `fabs` Soundness)

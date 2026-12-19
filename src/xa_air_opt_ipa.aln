@@ -529,23 +529,44 @@
                          (xa-air-fn-effects ef0) (xa-air-fn-caps ef0) (xa-air-fn-blocks ef0)
                          (xa-air-fn-valtbl ef0) (xa-air-fn-valord ef0) (xa-air-fn-blkidx ef0)
                          (xa-air-ipa-clone-attrs (xa-air-fn-attrs ef0) caller-attrs (xa-air-ipa-origin-name lfn))))
-                   (st2 (list (put (nth 0 st) enm ef) (put lcache lkey enm) (nth 2 st)
-                              (nth 3 st) (nth 4 st) nid (cons ef (nth 6 st)))))
+                   (st2 (if (fx> (xa-list-len st) 7)
+                          (list (put (nth 0 st) enm ef) (put lcache lkey enm) (nth 2 st)
+                                (nth 3 st) (nth 4 st) nid (cons ef (nth 6 st)) (nth 7 st))
+                          (list (put (nth 0 st) enm ef) (put lcache lkey enm) (nth 2 st)
+                                (nth 3 st) (nth 4 st) nid (cons ef (nth 6 st))))))
               (cons enm st2))))))))
 ;; Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
 ;; Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
 ;; integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
-(def- xa-air-ipa-get-hof-spec (hof (idx i64) lname lfn (nc i64) an caller-attrs st)
+;; Replace optional slot 7 (`ev`) of HOF state `st` when `st` carries opt-notes (`len > 7`).
+(def- xa-air-ipa-hof-st-ev (st e)
+  (if (fx<= (xa-list-len st) 7)
+    st
+    (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (cons e (nth 7 st)))))
+
+;; Obtain or build HOF clone; when `st` carries slot 7 (`ev`), records `#('O-from ...)` / `#('U ...)` / exact `hof_clone_budget` (`callee4`|`mod24`).
+(def- xa-air-ipa-get-hof-spec (hof (idx i64) lname lfn (nc i64) an caller-nm caller-attrs st)
   (let* ((hname (xa-air-fn-name hof))
+         (on-p (fx> (xa-list-len st) 7))
          (hcache (nth 2 st))
          (hkey (cat (str idx) (cat ":" (cat (str nc) (cat ":" (cat (str (len hname)) (cat ":" (cat hname lname))))))))
          (hit (get hcache hkey)))
     (if (not (null hit))
-      (cons hit st)
+      (cons hit (if on-p (xa-air-ipa-hof-st-ev st (xa-on-ev-u caller-nm hit)) st))
       (let ((pc (xa-air-ipa-get-cnt (nth 3 st) hname))
             (tc (nth 4 st)))
         (if (or (fx>= pc 4) (fx>= tc 24))
-          nil
+          (if on-p
+            (let* ((lkey (cat lname (cat ":" (str nc))))
+                   (env-ok (or (fx= nc 0) (not (null (get (nth 1 st) lkey)))
+                               (not (null (xa-air-sroa-env-fn lfn nc "_hof_probe"))))))
+              (cons nil
+                (xa-air-ipa-hof-st-ev st
+                  (if env-ok
+                    (xa-on-ev-n caller-nm "ipa" "fallback" "hof_clone_budget" hname
+                      (cat "callee=" hname ",scope=" (if (fx>= pc 4) "callee4" "mod24")) nil)
+                    (xa-on-ev-n caller-nm "ipa" "info" "hof_callee_ineligible" hname "env_ineligible" nil)))))
+            nil)
           (let ((lr (xa-air-ipa-get-lam-tgt lname lfn nc caller-attrs st)))
             (if (null lr)
               nil
@@ -555,8 +576,12 @@
                      (snm (car fr))
                      (nid (cdr fr))
                      (sfn (xa-air-ipa-hof-clone hof idx snm ltgt nc an caller-attrs))
-                     (st2 (list (put (nth 0 st1) snm sfn) (nth 1 st1) (put (nth 2 st1) hkey snm)
-                                (put (nth 3 st1) hname (fx+ pc 1)) (fx+ tc 1) nid (cons sfn (nth 6 st1)))))
+                     (ev1 (if on-p (cons (xa-on-ev-u caller-nm snm) (cons (xa-on-ev-ofrom snm hname) (nth 7 st1))) nil))
+                     (st2 (if on-p
+                            (list (put (nth 0 st1) snm sfn) (nth 1 st1) (put (nth 2 st1) hkey snm)
+                                  (put (nth 3 st1) hname (fx+ pc 1)) (fx+ tc 1) nid (cons sfn (nth 6 st1)) ev1)
+                            (list (put (nth 0 st1) snm sfn) (nth 1 st1) (put (nth 2 st1) hkey snm)
+                                  (put (nth 3 st1) hname (fx+ pc 1)) (fx+ tc 1) nid (cons sfn (nth 6 st1))))))
                 (cons snm st2)))))))))
 ;; Attempts to specialize one `call` instruction in `caller`; returns `(new-inst st2 changed)`.
 (def- xa-air-ipa-hof-rw-call (ins caller caller-caps st)
@@ -573,14 +598,18 @@
                 (not (xa-air-cap-allowed-p (let ((c (xa-air-fn-caps hof))) (if (numberp c) c 0)) caller-caps))
                 (not (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params hof) vt))
                 (not (xa-air-opt-h-inline-dsts-match-p (xa-air-inst-dsts ins) (xa-air-fn-rets hof))))
-          (list ins st nil)
+          (list ins
+            (if (and (not (null hof)) (fx> (xa-list-len st) 7) (not (xa-air-ipa-callee-ok-p hof 180)))
+              (xa-air-ipa-hof-st-ev st (xa-on-ev-n (xa-air-fn-name caller) "ipa" "info" "hof_callee_ineligible" hname "" nil))
+              st)
+            nil)
           (let ((pick (xa-air-ipa-pick-hof-arg (cdr args) 0 caller hof (nth 0 st))))
             (if (null pick)
               (list ins st nil)
               (let ((sr (xa-air-ipa-get-hof-spec hof (nth 0 pick) (nth 1 pick) (nth 2 pick) (nth 4 pick)
-                          (nth 5 pick) (xa-air-fn-attrs caller) st)))
-                (if (null sr)
-                  (list ins st nil)
+                          (nth 5 pick) (xa-air-fn-name caller) (xa-air-fn-attrs caller) st)))
+                (if (or (null sr) (null (car sr)))
+                  (list ins (if (pairp sr) (cdr sr) st) nil)
                   (let* ((snm (car sr))
                          (nargs (cons (list 'imm-sym snm)
                                   (xa-append-fast (nth 3 pick) (xa-air-sroa-drop-nth (cdr args) (nth 0 pick) nil))))
@@ -608,9 +637,9 @@
               (if (null pick)
                 (list term st nil)
                 (let ((sr (xa-air-ipa-get-hof-spec hof (nth 0 pick) (nth 1 pick) (nth 2 pick) (nth 4 pick)
-                            (nth 5 pick) (xa-air-fn-attrs caller) st)))
-                  (if (null sr)
-                    (list term st nil)
+                            (nth 5 pick) (xa-air-fn-name caller) (xa-air-fn-attrs caller) st)))
+                  (if (or (null sr) (null (car sr)))
+                    (list term (if (pairp sr) (cdr sr) st) nil)
                     (let* ((snm (car sr))
                            (nargs (cons (list 'imm-sym snm)
                                     (xa-append-fast (nth 3 pick) (xa-air-sroa-drop-nth (cdr args) (nth 0 pick) nil))))
@@ -716,21 +745,43 @@
            (r (xa-air-ipa-hof-caller fn st))
            (nfn (car r)))
       (xa-air-ipa-spec-hof-loop (cdr fs) orig (cdr r) (cons nfn acc) (or chg (not (eq nfn fn)))))))
-;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
-(def xa-air-ipa-spec-hof (funcs data-kinds)
+;; Pass A entry point with optional opt-notes (`on-p`).
+(def xa-air-ipa-spec-hof-on (funcs data-kinds on-p)
   (if (not (xa-air-ipa-any-hot-loop-opt-p funcs))
-    funcs
+    (xa-on-ret funcs
+      (if on-p (xa-air-ipa-hof-disabled-notes funcs nil) nil)
+      on-p)
     (let* ((fm (xa-air-sroa-fn-map funcs (map)))
-           (st (list fm (map) (map) (map) 0 0 nil))
+           (st (if on-p (list fm (map) (map) (map) 0 0 nil (list (vec 'BATCH t))) (list fm (map) (map) (map) 0 0 nil)))
            (p1 (xa-air-ipa-spec-hof-loop funcs funcs st nil nil))
            (r1 (car p1))
            (st1 (cdr p1))
-           (out (if (eq r1 funcs)
-                  funcs
-                  (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
-                         (st2 (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil)))
-                    (car (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil))))))
-      (xa-air-ipa-mark-sv-nomv out))))
+           (p2 (if (eq r1 funcs)
+                 (cons funcs st1)
+                 (let* ((fm2 (xa-air-sroa-fn-map r1 (map)))
+                        (st2 (if on-p
+                               (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil (nth 7 st1))
+                               (list fm2 (nth 1 st1) (nth 2 st1) (nth 3 st1) (nth 4 st1) (nth 5 st1) nil))))
+                   (xa-air-ipa-spec-hof-loop r1 r1 st2 nil nil))))
+           (out (xa-air-ipa-mark-sv-nomv (car p2)))
+           (ev (if on-p (cons (vec 'BATCH nil) (nth 7 (cdr p2))) nil)))
+      (xa-on-ret out ev on-p))))
+
+;; Emit `opt_size_disabled` / `wasm_compact_disabled` info notes when HOF specialization is skipped by attributes.
+(def- xa-air-ipa-hof-disabled-notes (fns ev)
+  (if (null fns) ev
+    (let* ((f (car fns)) (at (xa-air-fn-attrs f))
+           (ev1 (cond
+                  ((xa-air-v-has-attr-p at "opt-size")
+                   (cons (xa-on-ev-n (xa-air-fn-name f) "ipa" "info" "opt_size_disabled" "hof" "" nil) ev))
+                  ((xa-air-v-has-attr-p at "wasm-compact")
+                   (cons (xa-on-ev-n (xa-air-fn-name f) "ipa" "info" "wasm_compact_disabled" "hof" "" nil) ev))
+                  (t ev))))
+      (xa-air-ipa-hof-disabled-notes (cdr fns) ev1))))
+
+;; Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers.
+(def xa-air-ipa-spec-hof (funcs data-kinds)
+  (xa-air-ipa-spec-hof-on funcs data-kinds nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
@@ -2632,18 +2683,27 @@
                (fm (nth 1 st))
                (clones (nth 2 st))
                (cnt (nth 3 st))
+               (on-p (fx> (xa-list-len st) 4))
                (existing (get cl-m cn)))
           (cond
             ((not (null existing))
              (let ((nins (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym existing) (cdr args))
-                           (xa-air-inst-facts ins) (xa-air-inst-src ins) attrs)))
-               (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands st (cons nins acc) t)))
+                           (xa-air-inst-facts ins) (xa-air-inst-src ins) attrs))
+                   (nst (if on-p (list cl-m fm clones cnt (cons (xa-on-ev-u caller-nm existing) (nth 4 st))) st)))
+               (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands nst (cons nins acc) t)))
             ((fx>= cnt 64)
-             (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands st (cons ins acc) chg))
+             (let ((nst (if on-p
+                          (list cl-m fm clones cnt
+                            (cons (xa-on-ev-n caller-nm "ipa" "fallback" "fixnum_clone_budget" cn (cat "callee=" cn ",cap=64") nil) (nth 4 st)))
+                          st)))
+               (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands nst (cons ins acc) chg)))
             (t
              (let* ((new-nm (xa-air-ipa-fix-fresh-name cn 0 fm))
                     (cfn (xa-air-ipa-fix-make-clone (car ent) (cdr ent) new-nm))
-                    (nst (list (put cl-m cn new-nm) (put fm new-nm cfn) (cons cfn clones) (fx+ cnt 1)))
+                    (nst (if on-p
+                           (list (put cl-m cn new-nm) (put fm new-nm cfn) (cons cfn clones) (fx+ cnt 1)
+                             (cons (xa-on-ev-u caller-nm new-nm) (cons (xa-on-ev-ofrom new-nm cn) (nth 4 st))))
+                           (list (put cl-m cn new-nm) (put fm new-nm cfn) (cons cfn clones) (fx+ cnt 1))))
                     (nins (xa-air-mk-inst (xa-air-inst-dsts ins) op (cons (list 'imm-sym new-nm) (cdr args))
                             (xa-air-inst-facts ins) (xa-air-inst-src ins) attrs)))
                (xa-air-ipa-fix-rw-insts insts (fx+ i 1) n caller-nm blks vt inc-m cands nst (cons nins acc) t)))))
@@ -2699,16 +2759,22 @@
                       (and (not (null ve)) (equal (nth 5 ve) "h.const"))))
                    (t nil))))
       (xa-air-opt-h-inline-const-args (cdr cargs) vt (if is-c (fx+ acc 1) acc)))))
-;; Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-;; private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
-(def xa-air-ipa-spec-fixnum (funcs)
-  (let ((cands (xa-air-ipa-fix-cands funcs (map))))
+;; Whole-program `-O2` fixnum IPA specialization with optional opt-notes (`on-p`).
+(def xa-air-ipa-spec-fixnum-on (funcs on-p)
+  (let* ((cands (xa-air-ipa-fix-cands funcs (map)))
+         (ev-in (if on-p (xa-on-fixnum-inelig-notes funcs cands nil) nil)))
     (if (fx= (map-len cands) 0)
-      (xa-air-ipa-mark-sv-nomv funcs)
+      (xa-on-ret (xa-air-ipa-mark-sv-nomv funcs) ev-in on-p)
       (let* ((fm (xa-air-sroa-fn-map funcs (map)))
-             (r (xa-air-ipa-fix-fns-loop funcs cands (list (map) fm nil 0) nil nil))
-             (out (if (not (nth 2 r)) funcs (xa-append-fast (nth 0 r) (reverse (nth 2 (nth 1 r)))))))
-        (xa-air-ipa-mark-sv-nomv out)))))
+             (st0 (if on-p (list (map) fm nil 0 (cons (vec 'BATCH t) ev-in)) (list (map) fm nil 0)))
+             (r (xa-air-ipa-fix-fns-loop funcs cands st0 nil nil))
+             (out (if (not (nth 2 r)) funcs (xa-append-fast (nth 0 r) (reverse (nth 2 (nth 1 r))))))
+             (ev (if on-p (cons (vec 'BATCH nil) (nth 4 (nth 1 r))) nil)))
+        (xa-on-ret (xa-air-ipa-mark-sv-nomv out) ev on-p)))))
+
+;; Whole-program `-O2` IPA specialization (wrapper over `xa-air-ipa-spec-fixnum-on`).
+(def xa-air-ipa-spec-fixnum (funcs)
+  (xa-air-ipa-spec-fixnum-on funcs nil))
 
 ;;; ---- O(B + E) RPO-Interval Dead-After Liveness Bound for PWF (`xa-air-opt-pwf-fn-ro`) ----
 

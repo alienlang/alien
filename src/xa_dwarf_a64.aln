@@ -467,21 +467,23 @@
 ;; Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
 ;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 (def xa-dwarf-a64-link (cmod code-chunks rt-data udata jit-note-p)
-  (if (null (xa-cmod-xcmdbg cmod))
-    (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)
-    (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod)
-         (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
-         (xa-cmod-xcmdbg cmod))))
+  (let ((out (if (null (xa-cmod-xcmdbg cmod))
+               (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)
+               (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod)
+                    (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
+                    (xa-cmod-xcmdbg cmod)))))
+    (if (xa-on-cmod-on-p cmod)
+      (vec 'xa-on-elf out (xa-on-cmod-get-fns cmod) (xa-on-cmod-get-ev cmod))
+      out)))
 
-;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
-;; appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
-;; symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
-(def xa-compile-air-a64-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs-ro !try)
-  (let* ((cmod0 (xa-be-a64-cmod-with-dotprod
+;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof` with inline opt-notes capture (zero replay).
+(def xa-compile-air-a64-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs !try)
+  (let* ((on-p (xa-on-cli-raw-path))
+         (cmod0 (xa-be-a64-cmod-with-dotprod
                   (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
                     (xa-be-a64-cli-lse-p))
                   (xa-be-a64-cli-dotprod-p)))
-         (cap (xa-be-a64-build-elf-from-cmod (xa-cmod-upd cmod0 :dbg (xa-dws-ctx (nth 1 dbg))) prof)))
-    (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture))
-      (xa-dwarf-elf-from-capture cap dbg t)
-      (error "-g: internal error: the AArch64 pipeline dropped the debug-info request"))))
+         (cmod1 (xa-cmod-upd cmod0 :dbg (xa-dws-ctx (nth 1 dbg))))
+         (cmod2 (if (null on-p) cmod1 (xa-on-cmod-enable cmod1)))
+         (res (xa-be-a64-build-elf-from-cmod cmod2 prof)))
+    (xa-on-finish-dbg-cap on-p forms (xa-on-cli-origins-path) res dbg t (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))

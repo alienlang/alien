@@ -276,7 +276,9 @@
                  (xa-be-x64-compile-fn-ra-sv-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt sv-m td nogc nhr-ctx))))
       (if (xa-air-err-p res) (error (cdr res))
         (let* ((pl (cdr res))
-               (new-mod (nth 1 pl))
+               (new-mod0 (nth 1 pl))
+               (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 pl)) nil))
+               (new-mod (if (null on-ev) new-mod0 (xa-on-cmod-add-ev new-mod0 on-ev)))
                (ir0 (xa-peephole-for-mod (nth 0 pl) new-mod))
                (e (if check-p (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) ir0 (nth 2 pl)) nil))
                ;; Insert lazy `call xa_qs_chk` after IR verification: `xa_qs_chk` preserves every GPR, XMM, and RFLAGS.
@@ -417,7 +419,9 @@
         (error (cdr res))
         (let* ((pl (cdr res))
                (ir (nth 0 pl))
-               (ncmod (xa-be-a64-cmod-reset-code (nth 1 pl))))
+               (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 5 (nth 2 pl)) nil))
+               (ncmod0 (xa-be-a64-cmod-reset-code (nth 1 pl)))
+               (ncmod (if (null on-ev) ncmod0 (xa-on-cmod-add-ev ncmod0 on-ev))))
           (xa-obj-a64-compile-fns-sv-loop (cdr funcs) fn-lbl-map data-map ncmod ra-tgt sv-m nhr check-p (cons ir acc)))))))
 ;; `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
 (def- xa-obj-a64-compile-fns-nhr (funcs fn-lbl-map data-map cmod ra-tgt nhr check-p acc)
@@ -1384,9 +1388,12 @@
                                (and (not (null tgt-desc)) (xa-tgt-freestanding-p tgt-desc)))
                          (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map))
          (ur (xa-obj-x64-compile-fns-td-ir (xa-air-mod-funcs lmod1) fn-lbl-map-c data-map cmod0 ra-tgt tgt-desc check-p nil))
-         (cmod2 (car ur)) (u-irs (cdr ur)))
+         (cmod2 (car ur))
+         (u-irs (cdr ur)))
     (if (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding"))
-      (xa-obj-emit-x64-freestanding lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs)
+      (let ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p))))))
+        (xa-on-ret (xa-obj-emit-x64-freestanding lmod1 cmod0 top-fn exps exts cbs lib-pfx tgt-desc fn-lbl-map u-irs)
+          (if on-p (xa-on-cmod-get-ev cmod2) nil) on-p))
       (let* ((exp-pr (xa-obj-x64-exp-tramps-ro exps lib-pfx tgt-desc fn-lbl-map lib-p lmod1 u-irs
                        (or (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "opt-o0")
                            (and (xa-tgt-shared-rt-p tgt-desc) (not (xa-lrt-cmod-no-init-p cmod2)))) cmod2))
@@ -1394,46 +1401,50 @@
              (cmod2 (nth 1 exp-pr))
              (exp-tags (nth 2 exp-pr))
              (u-irs (xa-obj-align-uirs-if lib-p cmod0 lmod1 u-irs nil))
-         (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map))
-         (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
-         (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
-         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
-         (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil)))
-         (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
-         (exp-ir (xa-obj-x64-use-err-h htake-p exp-ir))
-         (cb-ir (xa-obj-x64-use-err-h htake-p cb-ir))
-         (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
-                    (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
-         (lrt-out (xa-lrt-maybe-x64-out lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p)))
-    (if (not (null lrt-out))
-      lrt-out
-      (let* ((entry-ir (xa-obj-x64-use-err-h htake-p
-                         (cond
-                           (lib-p (xa-obj-x64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod2) win64-p
-                                    (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p)))
-                           (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
-                           (t main-ir0))))
-         (exact-p (not uses-jit-p))
-         (ir-refs (if uses-jit-p nil
-                    (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
-         (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
-         (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
-         (qs-p (and coff-p (not (xa-cmod-sandbox-p cmod2))))
-         (cmod2-lits (if (or uses-jit-p qs-p) cmod2
-                       (xa-obj-x64-shake-lits cmod2 kept-flbls entry-ir cb-enter-ir exp-ir cb-ir u-irs nil (map))))
-         (extra-roots (xa-append-fast htake-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts-qs cmod2-lits lib-p has-ffi exact-p nil qs-p ir-refs bclo-flbls))))
-         (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
-         (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
-         (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
-         (mv-skip (xa-obj-x64-mv-skip lib-p lmod1 cmod0 fn-lbl-map))
-         (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts))))
-    (if (and (not tc-r15-p) (not win64-p) (not uses-jit-p) (xa-air-m4b-tmpl-have-p)
-             (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux")))
-      (xa-obj-finish-x64-tmpl cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-        has-ffi cmod2 u-irs (if lib-p (xa-obj-x64-user-modes (xa-air-mod-funcs lmod1) fn-lbl-map-c) nil)
-        exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip)
-      (xa-obj-finish-x64-live cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-        has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip))))))))
+             (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0)) fn-lbl-map))
+             (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+             (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
+             (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
+             (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod1) nil)))
+             (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
+             (exp-ir (xa-obj-x64-use-err-h htake-p exp-ir))
+             (cb-ir (xa-obj-x64-use-err-h htake-p cb-ir))
+             (eb-p (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)
+                        (or (not (xa-obj-lmod-opt-size-p lmod1)) (xa-obj-refs-use-eb-p u-refs0))))
+             (lrt-out (xa-lrt-maybe-x64-out lib-p uses-jit-p cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir exp-tags cb-ir u-refs0 kept-fns kept-flbls eb-p))
+             (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+             (be-ev (if on-p (xa-on-cmod-get-ev cmod2) nil))
+             (bytes
+               (if (not (null lrt-out))
+                 lrt-out
+                 (let* ((entry-ir (xa-obj-x64-use-err-h htake-p
+                                    (cond
+                                      (lib-p (xa-obj-x64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod2) win64-p
+                                               (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx tgt-desc eb-p)))
+                                      (sa-p (xa-obj-x64-sa-anchor-main main-ir0 (or tc-r15-p win64-p)))
+                                      (t main-ir0))))
+                    (exact-p (not uses-jit-p))
+                    (ir-refs (if uses-jit-p nil
+                               (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
+                    (eb-roots (if eb-p (xa-ffi-eb-rt-roots) nil))
+                    (htake-roots (if htake-p (list "rt_ffi_set_last_err_val_h") nil))
+                    (qs-p (and coff-p (not (xa-cmod-sandbox-p cmod2))))
+                    (cmod2-lits (if (or uses-jit-p qs-p) cmod2
+                                  (xa-obj-x64-shake-lits cmod2 kept-flbls entry-ir cb-enter-ir exp-ir cb-ir u-irs nil (map))))
+                    (extra-roots (xa-append-fast htake-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts-qs cmod2-lits lib-p has-ffi exact-p nil qs-p ir-refs bclo-flbls))))
+                    (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
+                    (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc))
+                    (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2-lits btbl-p)))
+                    (mv-skip (xa-obj-x64-mv-skip lib-p lmod1 cmod0 fn-lbl-map))
+                    (link-mode (if uses-jit-p nil (cons (if lib-p 'compact-lib 'compact) obj-alts))))
+               (if (and (not tc-r15-p) (not win64-p) (not uses-jit-p) (xa-air-m4b-tmpl-have-p)
+                        (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux")))
+                 (xa-obj-finish-x64-tmpl cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
+                   has-ffi cmod2 u-irs (if lib-p (xa-obj-x64-user-modes (xa-air-mod-funcs lmod1) fn-lbl-map-c) nil)
+                   exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip)
+                 (xa-obj-finish-x64-live cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
+                   has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip))))))
+        (xa-on-ret bytes be-ev on-p)))))
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
 ;; name, find the full runtime, matching the `--out-elf` JIT build.
@@ -1719,29 +1730,33 @@
     bundle))
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
-  (let* ((ir (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
+  (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+         (ir (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
+         (be-ev (if on-p (xa-on-cmod-get-ev (nth 0 ir)) nil))
          (dctx (nth 5 ir))
          (bundle (xa-obj-a64-build-bundle ir lib-p lib-pfx minos sdk exts tgt-desc))
-         (dbg (if (and (pairp tgt-desc) (not (xa-tgt-wasm-p tgt-desc))) (nth 8 tgt-desc) nil)))
-    (cond
-      ((xa-tgt-apple-p tgt-desc)
-       (let* ((sp (if (null dbg) (cons bundle nil) (xa-dwo-split-xdbg-bundle bundle)))
-              (pb (xa-obj-prune-bss-bundle (car sp)))
-              (obj (xa-obj-leaf-apple-emit pb tgt-desc)))
-         (if (null dbg)
-           (if (xa-tgt-shared-rt-p tgt-desc) (xa-dwarf-obj-macho-add-eh-only obj) obj)
-           (let* ((tt (xa-cmod-typtbl cmod0))
-                  (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw pb))))
-             (xa-dwarf-obj-macho-add-ext obj dbg (cons (xa-obj-b-locals pb) (xa-obj-b-globals pb)) extra)))))
-      ((null dbg)
-       (let ((obj (xa-obj-elf-emit bundle)))
-         (if (xa-tgt-shared-rt-p tgt-desc) (xa-dwarf-obj-add-eh-only obj) obj)))
-      (t
-       (let* ((sp (xa-dwo-split-xdbg-bundle bundle))
-              (obj (xa-obj-elf-emit (car sp)))
-              (tt (xa-cmod-typtbl cmod0))
-              (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp)))))
-         (xa-dwarf-obj-add-ext obj dbg extra))))))
+         (dbg (if (and (pairp tgt-desc) (not (xa-tgt-wasm-p tgt-desc))) (nth 8 tgt-desc) nil))
+         (bytes
+           (cond
+             ((xa-tgt-apple-p tgt-desc)
+              (let* ((sp (if (null dbg) (cons bundle nil) (xa-dwo-split-xdbg-bundle bundle)))
+                     (pb (xa-obj-prune-bss-bundle (car sp)))
+                     (obj (xa-obj-leaf-apple-emit pb tgt-desc)))
+                (if (null dbg)
+                  (if (xa-tgt-shared-rt-p tgt-desc) (xa-dwarf-obj-macho-add-eh-only obj) obj)
+                  (let* ((tt (xa-cmod-typtbl cmod0))
+                         (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw pb))))
+                    (xa-dwarf-obj-macho-add-ext obj dbg (cons (xa-obj-b-locals pb) (xa-obj-b-globals pb)) extra)))))
+             ((null dbg)
+              (let ((obj (xa-obj-elf-emit bundle)))
+                (if (xa-tgt-shared-rt-p tgt-desc) (xa-dwarf-obj-add-eh-only obj) obj)))
+             (t
+              (let* ((sp (xa-dwo-split-xdbg-bundle bundle))
+                     (obj (xa-obj-elf-emit (car sp)))
+                     (tt (xa-cmod-typtbl cmod0))
+                     (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp)))))
+                (xa-dwarf-obj-add-ext obj dbg extra))))))
+    (xa-on-ret bytes be-ev on-p)))
 ;; Find the last '/' index in path string s, or -1 if none.
 (def xa-obj-last-slash-loop (s i last)
   (if (fx>= i (len s))
@@ -1856,7 +1871,7 @@
             (xa-rev-prepend (car pl) facc-rev)
             (xa-rev-prepend (cdr pl) dacc-rev)))))))
 ;; Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
-(def- xa-obj-lower-cmod-par (cmod top-fn)
+(def xa-obj-lower-cmod-par (cmod top-fn)
   (if (fx< (xa-list-len (xa-cmod-xcmfunord cmod)) 64)
     (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))
     (let* ((cb-map (xa-ffi-collect-callback-map cmod))
@@ -1886,67 +1901,9 @@
                        (fns (xa-air-l-tag-mod-locals (xa-air-l-fix-effects-opts fns0 nil) cmod tfn cb-map))
                        (mattrs (list "target-independent")))
                   (xa-air-ok (xa-air-mk-mod "module" (cdr (cdr mr)) fns mattrs)))))))))))
-;; `xa-obj-prep-lmod` with explicit `--fp-contract` override and optional pre-built `cmod0-pre` (avoids double prep on fallback).
+;; Wrapper over `xa-obj-prep-lmod-fpc-pre-on` (relocated single core in `src/xa_opt_notes.aln`) with opt-notes disabled.
 (def- xa-obj-prep-lmod-fpc-pre (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre) (!io !fs-ro !try !jit)
-  (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
-         (o2-real (if fs-p (cdr o2) o2))
-         (o0-p (eq o2-real 'o0))
-         (cmod0a (if (not (null cmod0-pre)) cmod0-pre
-                   (let ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
-                     (xa-xao-cmod-fp-contract-mode
-                       (xa-air-prep-cmod-mt-otel forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash (xa-cli-otel-p))
-                       fp-contract))))
-         (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
-         (odbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil))
-         (dctx (cond ((not (null wdbg)) (xa-dws-ctx (nth 1 wdbg)))
-                     ((and (pairp odbg) (fx> (xa-list-len odbg) 5)) (nth 5 odbg))
-                     (t nil)))
-         (cmod0 (if (null dctx) cmod0a (xa-cmod-upd cmod0a :dbg dctx)))
-         (ffi (xa-cmod-ffi cmod0))
-         (exts (if (pairp ffi) (car ffi) nil))
-         (exps (if (pairp ffi) (cdr ffi) nil))
-         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
-         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
-         (lr (xa-obj-lower-cmod-par cmod0 top-fn))
-         (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
-         (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
-         (hmod2 (if (xa-obj-wasm-compact-p td)
-                  (if (eq o2-real t)
-                    (xa-obj-wasm-compact-o2-mod-cap hmod1
-                      (if (and (xa-tgt-wasm-p td) (xa-obj-wasm-embedded-wo-p (nth 8 td))) 64000 2500))
-                    (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))
-                  hmod1))
-         (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-wasm"))
-                       ((xa-tgt-a64-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-a64"))
-                       (t hmod2)))
-         (hmod2c (if (and (pairp exps) (not (xa-tgt-wasm-p td))) (xa-obj-add-fn-attr-mod hmod2b "ffi-lib") hmod2b))
-         (hmod3a (if (eq o2-real 'size)
-                   (let ((hm (xa-obj-add-fn-attr-mod hmod2c "opt-size")))
-                     (xa-air-mk-mod (xa-air-mod-name hm) (xa-air-mod-data hm) (xa-air-mod-funcs hm)
-                       (cons "opt-size" (xa-air-mod-attrs hm))))
-                   hmod2c))
-         (hmod3 (if (and (eq o2-real 'size) (pairp exps) (not (xa-tgt-wasm-p td)))
-                  (xa-air-mk-mod (xa-air-mod-name hmod3a) (xa-air-mod-data hmod3a)
-                    (xa-obj-add-fn-attr-set-fns (xa-air-mod-funcs hmod3a)
-                      (xa-obj-x64-str-set (xa-obj-export-fn-names exps nil) (map)) "leaf-exp" nil)
-                    (xa-air-mod-attrs hmod3a))
-                  hmod3a))
-         (hmod4 (if o0-p (xa-air-mk-mod (xa-air-mod-name hmod3) (xa-air-mod-data hmod3) (xa-air-mod-funcs hmod3)
-                           (cons "opt-o0" (xa-air-mod-attrs hmod3))) hmod3))
-         (hmod (if fs-p
-                 (xa-air-mk-mod (xa-air-mod-name hmod4) (xa-air-mod-data hmod4) (xa-air-mod-funcs hmod4)
-                   (cons "freestanding" (xa-air-mod-attrs hmod4)))
-                 hmod4))
-         (mod-data (xa-air-mod-data hmod))
-         (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod0 (xa-air-opt-compile-hmod-cw o0-p hmod nil nil))
-         (lmod (if (xa-tgt-wasm-p td) (xa-obj-wasm-unspec-print-mod lmod0) lmod0))
-         (lfuncs (xa-air-mod-funcs lmod))
-         (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
-         (lam-dacc (xa-air-emit-lam-clos-loop lfuncs fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0) (xa-cmod-xcmdata cmod0)))
-         (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
-         (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
-    (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
+  (xa-obj-prep-lmod-fpc-pre-on forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre nil))
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 (def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
   (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract nil))
@@ -2127,7 +2084,7 @@
 ;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate with explicit module-inst cap `max-tot`:
 ;; compact/medium modules (`max-tot <= 12000`) keep hot call-graph kernels (`<= 2500` insts) on `-O2`; wide embedded
 ;; modules (`max-tot > 12000`, e.g. `--wasm-embedded` 64000) expand `hlim` to 4500 with loop-seed and event-driven fallback.
-(def- xa-obj-wasm-compact-o2-mod-cap (mod max-tot)
+(def xa-obj-wasm-compact-o2-mod-cap (mod max-tot)
   (let* ((fns (xa-air-mod-funcs mod))
          (tot (xa-obj-wc-mod-insts fns max-tot 0)))
     (if (fx> tot max-tot)
@@ -2214,14 +2171,14 @@
                 (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (xa-air-fn-attrs f))
               acc)))))
 ;; Restore `rt_b_print`/`rt_b_print_err` names in lowered `lmod` for wasm32 so Wasm diet specializes them inline.
-(def- xa-obj-wasm-unspec-print-mod (lmod)
+(def xa-obj-wasm-unspec-print-mod (lmod)
   (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
     (xa-obj-wasm-unspec-fns (xa-air-mod-funcs lmod) nil) (xa-air-mod-attrs lmod)))
 ;; True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map.
-(def- xa-obj-wasm-no-simd-p (td)
+(def xa-obj-wasm-no-simd-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "no-simd"))))))
 ;; True when a wasm32 descriptor carries --wasm-compact in its slot-8 option map.
-(def- xa-obj-wasm-compact-p (td)
+(def xa-obj-wasm-compact-p (td)
   (let ((wo (nth 8 td))) (and (not (null wo)) (xa-tgt-wasm-p td) (not (null (get wo "compact"))))))
 ;; True when wasm option map `wo` sets `--wasm-embedded` or its exact unstripped 5-flag preset
 ;; (`--wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-min-pages 1`).
@@ -2246,7 +2203,7 @@
                 (cons attr (xa-air-fn-attrs f)))
               acc)))))
 ;; Stamp `attr` onto module functions whose lowercased name is in `name-set`.
-(def- xa-obj-add-fn-attr-set-fns (fns name-set attr acc)
+(def xa-obj-add-fn-attr-set-fns (fns name-set attr acc)
   (if (null fns) (reverse acc)
     (let* ((f (car fns))
            (nf (if (has name-set (string-downcase (str (xa-air-fn-name f))))
@@ -2255,7 +2212,7 @@
       (xa-obj-add-fn-attr-set-fns (cdr fns) name-set attr (cons nf acc)))))
 ;; Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
 ;; keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
-(def- xa-obj-no-loop-vec-mod (hmod)
+(def xa-obj-no-loop-vec-mod (hmod)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
     (xa-obj-no-loop-vec-fns (xa-air-mod-funcs hmod) nil) (xa-air-mod-attrs hmod)))
 ;; xa-obj-no-loop-vec-mod over a function list, preserving order.
@@ -2269,7 +2226,7 @@
                 (cons "no-loop-vec" (xa-air-fn-attrs f)))
               acc)))))
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-(def- xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!fs-ro !exec !try)
+(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!fs-ro !exec !try)
   (let ((isa (xa-tgt-isa td)))
     (cond
       ((equal isa "x86-64")
@@ -2298,41 +2255,9 @@
              (not (fx= (fxand (nth 2 (at r 1)) 61440) 32768)))
       (error (cat "Security error: refusing symlink or non-regular " (cat label (cat " path: " path))))
       t)))
-;; `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
+;; `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`; single core in `src/xa_opt_notes.aln`).
 (def xa-compile-air-obj-opts-ir-fpc (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs !exec !try !jit)
-  (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
-         (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
-         (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
-                  (error (cat "Target error: " (cat (xa-tgt-name td) " requires --lib (iOS targets are library-only)")))
-                  t))
-         (has-hdr (and (stringp hdr-path) (fx> (len hdr-path) 0)))
-         (has-mm (and (stringp modmap-path) (fx> (len modmap-path) 0)))
-         (_mchk (if (and has-mm (not has-hdr))
-                  (error "Target error: --emit-modulemap requires --emit-header <path>")
-                  t))
-         (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (fr (xa-be-a64-obj-try-fused forms td lib-p (or has-hdr has-mm) pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract))
-         (fused-p (and (pairp fr) (eq (car fr) 'ok)))
-         (prep (if fused-p nil
-                 (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract
-                   (if (and (pairp fr) (eq (car fr) 'cmod)) (cdr fr) nil))))
-         (ffi (if (and has-hdr (not (null prep))) (cons (nth 5 prep) (nth 6 prep)) nil))
-         (fs-p (and (not (null prep)) (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding")))
-         (has-eb (and (xa-ffi-tgt-has-eb-host-p td) (not fs-p)))
-         (_verify (if (and check-p (not (null prep))) (xa-air-m4b-verify-user (nth 1 prep)) t))
-         (obj-bytes (if fused-p (cdr fr) (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk)))
-         (hdr-text (if has-hdr (xa-ffi-emit-header-for-tgt-opts (car ffi) (cdr ffi) pfx td has-eb) nil))
-         (mm-text (if has-mm
-                    (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path)
-                      (xa-obj-modmap-hdr-ref modmap-path hdr-path (xa-obj-safe-cwd)))
-                    nil)))
-    (if has-hdr (xa-obj-check-out-path-safe hdr-path "--emit-header") t)
-    (if has-mm (xa-obj-check-out-path-safe modmap-path "--emit-modulemap") t)
-    (xa-obj-check-out-path-safe out-obj-path "--out-obj")
-    (if has-hdr (write-file hdr-path hdr-text) nil)
-    (if has-mm (write-file modmap-path mm-text) nil)
-    (xa-obj-write-file out-obj-path obj-bytes)
-    out-obj-path))
+  (xa-compile-air-obj-opts-ir-fpc-on forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract nil nil))
 ;; End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
 (def xa-compile-air-obj (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !exec !try !jit)
   (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode 4194304))
@@ -2418,7 +2343,32 @@
                (xa-obj-cli-parse rest (put opts "lib-tc" v))
                (error (cat "xa-compile-air-obj-cli: invalid --lib-tc value: " v " (expected gs or r15)")))))
           ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
+          ((equal a "--emit-header-out")
+           (cond
+             ((not (null (get opts "emit-header-out"))) (error "xa-compile-air-obj-cli: duplicate --emit-header-out"))
+             ((null rest) (error "xa-compile-air-obj-cli: missing --emit-header-out value"))
+             (t (xa-obj-cli-parse (cdr rest) (put opts "emit-header-out" (xa-on-check-val a (car rest)))))))
           ((equal a "--emit-modulemap") (xa-obj-cli-parse (cdr rest) (put opts "emit-modulemap" (car rest))))
+          ((equal a "--emit-modulemap-out")
+           (cond
+             ((not (null (get opts "emit-modulemap-out"))) (error "xa-compile-air-obj-cli: duplicate --emit-modulemap-out"))
+             ((null rest) (error "xa-compile-air-obj-cli: missing --emit-modulemap-out value"))
+             (t (xa-obj-cli-parse (cdr rest) (put opts "emit-modulemap-out" (xa-on-check-val a (car rest)))))))
+          ((equal a "--opt-notes-raw")
+           (cond
+             ((not (null (get opts "opt-notes-raw"))) (error "opt-notes: duplicate flag --opt-notes-raw"))
+             ((null rest) (error "opt-notes: missing value for --opt-notes-raw"))
+             (t (xa-obj-cli-parse (cdr rest) (put opts "opt-notes-raw" (xa-on-check-val a (car rest)))))))
+          ((equal a "--opt-notes-origins")
+           (cond
+             ((not (null (get opts "opt-notes-origins"))) (error "opt-notes: duplicate flag --opt-notes-origins"))
+             ((null rest) (error "opt-notes: missing value for --opt-notes-origins"))
+             (t (xa-obj-cli-parse (cdr rest) (put opts "opt-notes-origins" (xa-on-check-val a (car rest)))))))
+          ((equal a "--opt-notes-debug-map")
+           (cond
+             ((not (null (get opts "opt-notes-debug-map"))) (error "opt-notes: duplicate flag --opt-notes-debug-map"))
+             ((null rest) (error "opt-notes: missing value for --opt-notes-debug-map"))
+             (t (xa-obj-cli-parse (cdr rest) (put opts "opt-notes-debug-map" (xa-on-check-val a (car rest)))))))
           ((equal a "--minos") (xa-obj-cli-parse (cdr rest) (put opts "minos" (car rest))))
           ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
           ((equal a "-O0") (xa-obj-cli-parse rest (put opts "o2" 'o0)))
@@ -2610,8 +2560,18 @@
                   (error (cat "Target error: --freestanding requires --lib on x86-64-linux or aarch64-linux, got "
                               (str tname)))))
          (lib-pfx (get opts "lib-prefix"))
-         (hdr (get opts "emit-header"))
-         (modmap (get opts "emit-modulemap"))
+         (hdr0 (get opts "emit-header"))
+         (hdr-out (get opts "emit-header-out"))
+         (modmap0 (get opts "emit-modulemap"))
+         (mm-out (get opts "emit-modulemap-out"))
+         (_hchk (if (and (stringp hdr-out) (not (and (stringp hdr0) (fx> (len hdr0) 0))))
+                  (error "xa-compile-air-obj-cli: --emit-header-out requires --emit-header") t))
+         (_mmchk (if (and (stringp mm-out) (not (and (stringp modmap0) (fx> (len modmap0) 0))))
+                   (error "xa-compile-air-obj-cli: --emit-modulemap-out requires --emit-modulemap") t))
+         (hdr (if (stringp hdr-out) (cons hdr0 hdr-out) hdr0))
+         (modmap (if (stringp mm-out) (cons modmap0 mm-out) modmap0))
+         (on-raw (get opts "opt-notes-raw"))
+         (on-orig (get opts "opt-notes-origins"))
          (minos (get opts "minos"))
          (sdk (get opts "sdk-version"))
          (caps (get opts "caps"))
@@ -2632,14 +2592,15 @@
                    t)))
     (if emit-rt-p
       (xa-lrt-emit-lib-rt-cli td out-obj minos sdk (reverse (get opts "rt-from-rev")))
-      (let ((forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)
-                            (xa-mc-valid-fp-p mc-fp) (xa-mc-dir-safe-p mc-dir))
-                     (xa-modcache-read-forms-loop mc-dir mc-fp paths nil)
-                     (xa-obj-read-forms-loop paths nil))))
-        (xa-compile-air-obj-opts-ir-fpc forms td out-obj lib-p lib-pfx hdr modmap minos sdk
-          caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir")
-          (let ((fpc (get opts "fp-contract"))) (if (stringp fpc) fpc "off")))
-        (if (or (xa-tgt-coff-p td0) (xa-tgt-wasm-p td0)) 0 (xa-dwarf-obj-cli-post opts out-obj))))))
+      (let* ((forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)
+                             (xa-mc-valid-fp-p mc-fp) (xa-mc-dir-safe-p mc-dir))
+                      (xa-modcache-read-forms-loop mc-dir mc-fp paths nil)
+                      (xa-obj-read-forms-loop paths nil)))
+             (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off"))))
+        (progn
+          (xa-compile-air-obj-opts-ir-fpc-on forms td out-obj lib-p lib-pfx hdr modmap minos sdk
+            caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir") fpc on-raw on-orig)
+          (if (or (xa-tgt-coff-p td0) (xa-tgt-wasm-p td0)) 0 (xa-dwarf-obj-cli-post opts out-obj)))))))
 
 ;;; ============================================================================
 ;;; Defmacro Scratch-Sandbox Demand Shake

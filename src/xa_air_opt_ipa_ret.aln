@@ -588,22 +588,9 @@
            (cf (xa-air-ipa-ret-clone (get (nth 0 st) nm) (get names nm) (get (nth 1 st) nm) (get (nth 7 st) nm) names caller-attrs)))
       (xa-air-ipa-build-clones (cdr ns) st names caller-attrs (put fm (xa-air-fn-name cf) cf) (cons cf new-fns)))))
 
-;; Obtains or builds the unboxed clone of `hname` (and of the forwarding targets it reaches) in state
-;; `st = (fm specs rcache nclones ninsts next-id new-fns lcs)`, within 64 clones and 24000 cloned instructions per module.
-;; Returns `(clone-name . st2)` or nil.
+;; Relocated single-implementation core (`xa-air-ipa-get-ret-spec-on`) lives in `src/xa_opt_notes.aln`.
 (def- xa-air-ipa-get-ret-spec (hname caller-attrs st)
-  (let ((hit (get (nth 2 st) hname)))
-    (if (not (null hit))
-      (cons hit st)
-      (let* ((ns (xa-air-ipa-clone-closure (list hname) (nth 7 st) (nth 2 st) (map) nil))
-             (ni (xa-air-ipa-names-insts ns (nth 0 st) 0)))
-        (if (or (fx> (fx+ (nth 3 st) (xa-list-len ns)) 64) (fx> (fx+ (nth 4 st) ni) 24000))
-          nil
-          (let* ((an (xa-air-ipa-alloc-names ns (nth 0 st) (nth 2 st) (nth 5 st)))
-                 (bc (xa-air-ipa-build-clones ns st (car an) caller-attrs (nth 0 st) (nth 6 st))))
-            (cons (get (car an) hname)
-                  (list (car bc) (nth 1 st) (car an) (fx+ (nth 3 st) (xa-list-len ns)) (fx+ (nth 4 st) ni) (cdr an) (cdr bc)
-                        (nth 7 st)))))))))
+  (xa-air-ipa-get-ret-spec-on hname "" caller-attrs st nil))
 
 ;;; Call-site rewriting
 
@@ -840,7 +827,7 @@
 ;; Rewrites the call sites of `insts` from `i` in the non-cold caller block `blk` (`cx` = `(caller ccaps cblocks cnb vt
 ;; split-ok)`): `cur` is the block being built `(name params attrs insts-rev)` and `out` the finished blocks
 ;; (reversed). Returns `(out st used cnt chg)`.
-(def- xa-air-ipa-rc-insts (insts (i i64) (n i64) blk cx cur out st used (cnt i64) chg)
+(def- xa-air-ipa-rc-insts-on (insts (i i64) (n i64) blk cx cur out st used (cnt i64) chg on-p)
   (if (fx>= i n)
     (list (cons (xa-air-ipa-rc-close cur (xa-air-blk-term blk)) out) st used cnt chg)
     (let* ((ins (vec-ref insts i))
@@ -848,23 +835,23 @@
            (sp (if (null ss) nil (nth 1 ss)))
            (ok (and (not (null sp))
                     (or (eq (car sp) 'mv) (xa-air-ipa-agg-site-ok-p sp (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) cx))))
-           (sr (if ok (xa-air-ipa-get-ret-spec (nth 0 ss) (xa-air-fn-attrs (nth 0 cx)) st) nil)))
-      (if (null sr)
-        (xa-air-ipa-rc-insts insts (fx+ i 1) n blk cx (xa-air-ipa-rc-push cur ins) out st used cnt chg)
+           (sr (if ok (xa-air-ipa-get-ret-spec-on (nth 0 ss) (xa-air-fn-name (nth 0 cx)) (xa-air-fn-attrs (nth 0 cx)) st on-p) nil)))
+      (if (or (null sr) (null (car sr)))
+        (xa-air-ipa-rc-insts-on insts (fx+ i 1) n blk cx (xa-air-ipa-rc-push cur ins) out (if (pairp sr) (cdr sr) st) used cnt chg on-p)
         (let ((r (xa-air-ipa-rc-site ins (car sr) sp cur out
                    (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (list "cold") nil) used cnt)))
-          (xa-air-ipa-rc-insts insts (fx+ i 1) n blk cx (nth 0 r) (nth 1 r) (cdr sr) (nth 2 r) (nth 3 r) t))))))
+          (xa-air-ipa-rc-insts-on insts (fx+ i 1) n blk cx (nth 0 r) (nth 1 r) (cdr sr) (nth 2 r) (nth 3 r) t on-p))))))
 
 ;; Rewrites the call sites of every block of the caller from `b`. Returns `(blocks-rev st used cnt chg)`.
-(def- xa-air-ipa-rc-blks (blocks (b i64) (nb i64) cx st used (cnt i64) acc chg)
+(def- xa-air-ipa-rc-blks-on (blocks (b i64) (nb i64) cx st used (cnt i64) acc chg on-p)
   (if (fx>= b nb)
     (list acc st used cnt chg)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (r (xa-air-ipa-rc-insts insts 0 (vec-len insts) blk cx
-                (list (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-attrs blk) nil) nil st used cnt nil)))
-      (xa-air-ipa-rc-blks blocks (fx+ b 1) nb cx (nth 1 r) (nth 2 r) (nth 3 r)
-        (if (nth 4 r) (xa-append-fast (nth 0 r) acc) (cons blk acc)) (or chg (nth 4 r))))))
+           (r (xa-air-ipa-rc-insts-on insts 0 (vec-len insts) blk cx
+                (list (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-attrs blk) nil) nil st used cnt nil on-p)))
+      (xa-air-ipa-rc-blks-on blocks (fx+ b 1) nb cx (nth 1 r) (nth 2 r) (nth 3 r)
+        (if (nth 4 r) (xa-append-fast (nth 0 r) acc) (cons blk acc)) (or chg (nth 4 r)) on-p))))
 
 ;; True when a caller may have blocks split at call sites: no handler block and no catch, arena or `h.case` op.
 (def- xa-air-ipa-split-ok-p ((blocks vec) (b i64) (nb i64))
@@ -888,7 +875,7 @@
   (if (fx>= b nb) used (xa-air-ipa-blk-names blocks (fx+ b 1) nb (put used (xa-air-blk-name (vec-ref blocks b)) t))))
 
 ;; Applies return-value rewriting to the call sites of one `-O2` (`loop-opt`) caller.
-(def- xa-air-ipa-ret-caller (fn st)
+(def- xa-air-ipa-ret-caller-on (fn st on-p)
   (if (not (xa-air-ipa-loop-opt-p fn))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
@@ -897,7 +884,7 @@
            (ccaps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
            (cx (list fn ccaps blocks nb vt (xa-air-ipa-split-ok-p blocks 0 nb)))
            (used (xa-air-ipa-blk-names blocks 0 nb (if (mapp vt) vt (map))))
-           (r (xa-air-ipa-rc-blks blocks 0 nb cx st used 0 nil nil)))
+           (r (xa-air-ipa-rc-blks-on blocks 0 nb cx st used 0 nil nil on-p)))
       (if (nth 4 r)
         (cons (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (reverse (nth 0 r)))) (nth 1 r))
         (cons fn (nth 1 r))))))
@@ -909,16 +896,15 @@
     ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "loop-header") t)
     (t (xa-air-ipa-loop-fn-p blocks (fx+ b 1) nb))))
 
-;; One Pass B sweep over `fs` rewriting the callers whose loop-ness is `loops` (loops first, so the module clone
-;; budget goes to the call sites that repeat). Returns `(funcs st changed)`.
-(def- xa-air-ipa-ret-sroa-loop (fs loops st acc chg)
+;; One Pass B sweep over `fs` rewriting the callers whose loop-ness is `loops`. Returns `(funcs st changed)`.
+(def xa-air-ipa-ret-sroa-loop-on (fs loops st acc chg on-p)
   (if (null fs)
     (list (reverse acc) st chg)
     (let* ((fn (car fs))
            (blks (xa-air-fn-blocks fn))
-           (r (if (eq loops (xa-air-ipa-loop-fn-p blks 0 (vec-len blks))) (xa-air-ipa-ret-caller fn st) (cons fn st)))
+           (r (if (eq loops (xa-air-ipa-loop-fn-p blks 0 (vec-len blks))) (xa-air-ipa-ret-caller-on fn st on-p) (cons fn st)))
            (nfn (car r)))
-      (xa-air-ipa-ret-sroa-loop (cdr fs) loops (cdr r) (cons nfn acc) (or chg (not (eq nfn fn)))))))
+      (xa-air-ipa-ret-sroa-loop-on (cdr fs) loops (cdr r) (cons nfn acc) (or chg (not (eq nfn fn))) on-p))))
 
 ;; True when some name of `ks` has a spec in `specs`.
 (def- xa-air-ipa-any-spec-p (ks specs)
@@ -927,31 +913,15 @@
     ((pairp (get specs (car ks))) t)
     (t (xa-air-ipa-any-spec-p (cdr ks) specs))))
 
-;; Pass B entry point: unboxes the returns of the callees of `-O2` (`loop-opt`) callers (module data kinds
-;; `data-kinds` name the `f64` literals).
+;; Pass B entry point (relocated single implementation `xa-air-ipa-ret-sroa-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-ipa-ret-sroa (funcs data-kinds)
-  (if (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "wasm-compact"))
-    funcs
-    (let* ((fm (xa-air-sroa-fn-map funcs (map)))
-         (lcs (xa-air-ipa-ret-locals (map-keys (xa-air-ipa-called-names funcs (map))) fm data-kinds (map) (map))))
-    (if (fx= (map-len lcs) 0)
-      funcs
-      (let ((specs (xa-air-ipa-spec-fix (map-keys lcs) lcs (map) fm (fx+ (map-len lcs) 1))))
-        (if (not (xa-air-ipa-any-spec-p (map-keys specs) specs))
-          funcs
-          (let* ((p1 (xa-air-ipa-ret-sroa-loop funcs t (list fm specs (map) 0 0 0 nil lcs) nil nil))
-                 (p2 (xa-air-ipa-ret-sroa-loop (nth 0 p1) nil (nth 1 p1) nil nil))
-                 (c1 (reverse (nth 6 (nth 1 p2))))
-                 (st2 (xa-air-ipa-st-new-fns (nth 1 p2) nil))
-                 (p3 (xa-air-ipa-ret-sroa-loop c1 t st2 nil nil))
-                 (p4 (xa-air-ipa-ret-sroa-loop (nth 0 p3) nil (nth 1 p3) nil nil)))
-            (if (or (nth 2 p1) (nth 2 p2))
-              (xa-append-fast (nth 0 p2) (xa-append-fast (nth 0 p4) (reverse (nth 6 (nth 1 p4)))))
-              funcs))))))))
+  (xa-air-ipa-ret-sroa-on funcs data-kinds nil))
 
-;; Pass B state `st` with its list of new clones replaced by `fns`.
-(def- xa-air-ipa-st-new-fns (st fns)
-  (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) fns (nth 7 st)))
+;; Pass B state `st` with its list of new clones replaced by `fns` (preserving slot 8 `ev` when `on-p`).
+(def xa-air-ipa-st-new-fns-on (st fns on-p)
+  (if on-p
+    (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) fns (nth 7 st) (nth 8 st))
+    (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) fns (nth 7 st))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Constant-tag jump threading and single-predecessor parameter folding
@@ -1545,7 +1515,7 @@
   (xa-air-r3ip-blks-ok-ex blocks b nb vt blkidx ni "" nil nil))
 
 ;; Collect `__pwf` inlining candidates (`hot-p = nil`: `nb <= 24`; `hot-p = t`: native `24 < nb <= 36`; `hot-p = 'big`: single-caller loop `36 < nb <= 128`).
-(def- xa-air-r3ip-cands (fns ptw-m bad-m cnts hot-p acc)
+(def xa-air-r3ip-cands (fns ptw-m bad-m cnts hot-p acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (big-p (eq hot-p 'big))
            (ok0 (and (has ptw-m nm) (not (has bad-m nm)) (xa-air-opt-licm-tag-p at "loop-opt")
@@ -1562,53 +1532,8 @@
       (xa-air-r3ip-cands (cdr fns) ptw-m bad-m cnts hot-p
         (if (and (fx>= ni 0) (or (null hot-p) (fx<= ni (if big-p 300 140)))) (put acc nm (cons fn ni)) acc)))))
 
-;; Inline eligible `__pwf` leaf helpers into `__pwf` callers (`big-cands` restricted to `nb <= 128` callers).
-(def- xa-air-r3ip-map (fns ptw-m cands hot-cands big-cands acc)
-  (if (null fns) (reverse acc)
-    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn))
-           (ok (and (has ptw-m nm) (xa-air-opt-licm-tag-p at "loop-opt") (not (xa-air-v-has-attr-p at "wproof-body"))
-                    (not (xa-air-v-has-attr-p at "acr-preempt")) (not (xa-air-opt-has-handler-p blocks 0 (vec-len blocks)))))
-           (nfn0 (if (and ok (fx> (map-len cands) 0)) (xa-air-opt-ll-fn-loop fn cands 8 600) fn))
-           (nfn1 (if (and ok (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> (map-len hot-cands) 0)) (xa-air-opt-ll-fn-loop-ex nfn0 hot-cands 4 360 320 t) nfn0))
-           (nfn2 (if (and ok (fx<= (vec-len blocks) 128) (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> (map-len big-cands) 0))
-                   (xa-air-opt-ll-fn-loop-ex nfn1 big-cands 8 1800 900 nil) nfn1))
-           (nfn (if (eq nfn2 nfn0) nfn0 (xa-air-opt-licm-fn (xa-air-opt-l-fn-core-light nfn2)))))
-      (xa-air-r3ip-map (cdr fns) ptw-m cands hot-cands big-cands (cons nfn acc)))))
-
-;; Run jump-threading and bounded unrolling on a single `__pwf` function.
-(def- xa-air-r3-unroll-one (f ptw-m)
-  (let* ((is-p (and (xa-air-opt-loop-enabled-p f) (has ptw-m (xa-air-fn-name f))))
-         (fj (if is-p (xa-air-r2j-loop f 64) f))
-         (f0 (if (eq fj f) f (xa-air-opt-l-fn-core fj)))
-         (f1 (if is-p (xa-air-r2u-rounds f0 10) f0)))
-    (if (eq f1 f0) f0 (xa-air-opt-l-fn-core (xa-air-r2j-loop f1 64)))))
-
-;; Run `xa-air-r3-unroll-one` across all module functions.
-(def- xa-air-r3-unroll-mod (fns ptw-m acc)
-  (if (null fns) (reverse acc)
-    (xa-air-r3-unroll-mod (cdr fns) ptw-m (cons (xa-air-r3-unroll-one (car fns) ptw-m) acc))))
-
-;; Re-unroll only functions that actually changed during an inline round (skipping huge `nb > 150` callers).
-(def- xa-air-r3-unroll-chg (fns prev ptw-m acc)
-  (if (null fns) (reverse acc)
-    (let ((f (car fns)))
-      (xa-air-r3-unroll-chg (cdr fns) (cdr prev) ptw-m
-        (cons (if (or (eq f (car prev)) (fx> (vec-len (xa-air-fn-blocks f)) 150)) f (xa-air-r3-unroll-one f ptw-m)) acc)))))
-
-;; Two-round `__pwf` leaf inliner + post-inline unroller (relocated from `xa_air_opt_r3` to keep it < 3000 LOC).
-(def xa-air-opt-r3-inl-pwf-fns (fns)
-  (let* ((ptw-m (xa-air-r3-ptw-twins-map fns)) (has-p (fx> (map-len ptw-m) 0))
-         (f0 (if has-p (xa-air-r3-unroll-mod fns ptw-m nil) fns))
-         (bad0 (if has-p (cdr (xa-air-r3lp-scan-c-fns f0 (map) (map))) (map)))
-         (c1 (if has-p (xa-air-r3ip-cands f0 ptw-m bad0 (map) nil (map)) (map)))
-         (f1 (if (fx= (map-len c1) 0) f0 (xa-air-r3ip-map f0 ptw-m c1 (map) (map) nil)))
-         (f1u (if (eq f1 f0) f1 (xa-air-r3-unroll-chg f1 f0 ptw-m nil)))
-         (bad1 (if (eq f1u f0) bad0 (cdr (xa-air-r3lp-scan-c-fns f1u (map) (map)))))
-         (has-big (and has-p (xa-air-r3ip-any-big-p f1u ptw-m bad1))) (cnt1 (if has-big (xa-air-r16il-caller-stats f1u (map)) (map)))
-         (c2 (if has-p (xa-air-r3ip-cands f1u ptw-m bad1 cnt1 nil (map)) (map))) (hc2 (if has-p (xa-air-r3ip-cands f1u ptw-m bad1 cnt1 t (map)) (map)))
-         (bc2 (if has-big (xa-air-r3ip-cands f1u ptw-m bad1 cnt1 'big (map)) (map)))
-         (f2 (if (and (fx= (map-len c2) 0) (fx= (map-len hc2) 0) (fx= (map-len bc2) 0)) f1u (xa-air-r3ip-map f1u ptw-m c2 hc2 bc2 nil))))
-    (if (eq f2 f1u) f2 (xa-air-r3-unroll-chg f2 f1u ptw-m nil))))
+;; Two-round `__pwf` leaf inliner + post-inline unroller (single implementation in `xa_opt_notes.aln`).
+(def xa-air-opt-r3-inl-pwf-fns (fns) (xa-air-opt-r3-inl-pwf-fns-on fns nil))
 
 (def xa-air-opt-ll-facts-cover-p (need have)
   (cond
@@ -1828,26 +1753,6 @@
             (xa-air-opt-ll-splice-blks blocks 0 nb b pre-blk (xa-append-fast cblks (list post-blk)) nil))
           cfn)))))
 
-(def- xa-air-opt-ll-fn-loop-ex (fn cands (rem i64) (budget i64) (max-nb i64) hot-only-p)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
-         (ceff (let ((v (xa-air-fn-effects fn))) (if (numberp v) v 0))))
-    (if (or (fx<= rem 0) (fx<= budget 0) (fx> nb (fx- max-nb 30))) fn
-      (let ((hit (xa-air-opt-ll-find-site-ex 0 nb (xa-air-fn-name fn) (xa-air-fn-rets fn) ceff blocks (xa-air-fn-valtbl fn) cands budget max-nb hot-only-p)))
-        (if (null hit) fn (xa-air-opt-ll-fn-loop-ex (xa-air-opt-ll-apply-pub fn hit) cands (fx- rem 1) (fx- budget (nth 4 hit)) max-nb hot-only-p))))))
-
-(def- xa-air-opt-ll-fn-loop (fn cands (rem i64) (budget i64))
-  (xa-air-opt-ll-fn-loop-ex fn cands rem budget 220 nil))
-
-(def xa-air-opt-ll-map-fns (fns cands acc)
-  (if (null fns) (reverse acc)
-    (let* ((fn (car fns)) (attrs (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn))
-           (nfn (if (and (xa-air-opt-licm-tag-p attrs "loop-opt") (not (xa-air-ipa-top-init-p fn))
-                         (not (xa-air-v-has-attr-p attrs "wproof-body")) (not (xa-air-v-has-attr-p attrs "pure"))
-                         (not (xa-air-v-has-attr-p attrs "noalloc")) (not (xa-air-v-has-attr-p attrs "total"))
-                         (not (xa-air-opt-has-handler-p blocks 0 (vec-len blocks))))
-                  (xa-air-opt-ll-fn-loop-ex fn cands 8 140 220 'no-relax) fn)))
-      (xa-air-opt-ll-map-fns (cdr fns) cands (cons nfn acc)))))
-
 ;; Count direct calls across live functions (including any closure/fn-ref `imm-sym` referenced function!).
 (def- xa-air-opt-ll-cnt-live-fns (fns ref-m acc)
   (if (null fns) acc
@@ -1857,16 +1762,8 @@
       (xa-air-opt-ll-cnt-live-fns (cdr fns) ref-m
         (if live (let ((blks (xa-air-fn-blocks fn))) (xa-air-opt-ll-cnt-blks blks 0 (vec-len blks) acc)) acc)))))
 
-(def- xa-air-opt-ll-round (fns data-kinds)
-  (let* ((ref-m (xa-air-r7m-ref-fns fns (map)))
-         (cnts (xa-air-opt-ll-cnt-live-fns fns ref-m (map)))
-         (cands (xa-air-opt-ll-build-cands fns data-kinds cnts (map))))
-    (if (fx= (map-len cands) 0) fns (xa-air-opt-ll-map-fns fns cands nil))))
-
-(def xa-air-opt-h-inline-leaf-loops-fns (fns data-kinds)
-  (let* ((f1 (xa-air-opt-ll-round fns data-kinds))
-         (f2 (if (eq f1 fns) fns (xa-air-opt-ll-round f1 data-kinds))))
-    (xa-air-opt-h-fuse-mutual-tc-fns f2 data-kinds)))
+;; Two-round `-O2` leaf-loop inliner + mutual tail-call fuser (single implementation in `xa_opt_notes.aln`).
+(def xa-air-opt-h-inline-leaf-loops-fns (fns data-kinds) (xa-air-opt-h-inline-leaf-loops-fns-on fns data-kinds nil))
 
 ;;; ============================================================================
 ;;; Pass D: Generalized Pair-First List-Loop Flip (xa-air-opt-l-pair-first)

@@ -298,7 +298,9 @@
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
-               (cmod1 (nth 1 payload))
+               (cmod1a (nth 1 payload))
+               (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 5 (nth 2 payload)) nil))
+               (cmod1 (if (null on-ev) cmod1a (xa-on-cmod-add-ev cmod1a on-ev)))
                (fn-ir (xa-be-a64-qs-guard-fn-ir (nth 0 payload) cmod1 cmod))
                (sst1 (xa-be-a64-stream-add-fn-ir fn-ir 0 sst)))
           (xa-be-a64-compile-fns-packed-loop-nhr (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sst1 sv-m
@@ -366,7 +368,7 @@
                (cbigord (xa-cmod-xcmbigord cm))
                (cquos (xa-cmod-xcmquos cm))
                (cdata (xa-cmod-xcmdata cm)))
-          (xa-be-a64-par-merge-packed-res res-vec (fx+ idx 1) nchunks (xa-dws-merge-dbg-cm cmod cm) new-id
+          (xa-be-a64-par-merge-packed-res res-vec (fx+ idx 1) nchunks (xa-on-cmod-merge (xa-dws-merge-dbg-cm cmod cm) cm) new-id
             (cons ch chunks-rev)
             (xa-be-a64-par-merge-intern csymord syms)
             (xa-append-fast csymord symord)
@@ -406,7 +408,7 @@
              (id0 (xa-cmod-xcmid cmod))
              (id-step 10000000)
              (tasks (xa-be-a64-par-tasks-add-nhr
-                      (xa-be-a64-par-split-tasks-sv funcs 0 nworkers q r id0 id-step cmod fn-lbl-map data-map fast-ra-p check-p sv-m nil)
+                      (xa-be-a64-par-split-tasks-sv funcs 0 nworkers q r id0 id-step (xa-on-cmod-worker-clear cmod) fn-lbl-map data-map fast-ra-p check-p sv-m nil)
                       0 nworkers nhr))
              (res-vec (pmap-vec xa-be-a64-par-compile-packed-chunk tasks))
              (new-id (+ id0 (* (+ nworkers 1) id-step))))
@@ -695,9 +697,13 @@
                                      jit-p bclo-seen bclo-acc rt-seen rt-acc)
   (if (null hfuncs)
     (list mod sst jit-p bclo-seen bclo-acc rt-acc)
-    (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
+    (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+           (rh1 (xa-air-opt-h-fn-dk-on (car hfuncs) data-kinds on-p))
+           (afn1 (xa-on-v rh1 on-p))
            (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
-           (afn3 (xa-air-rt-r5-split-fn (xa-air-opt-l-fn afn2)))
+           (rl1 (xa-air-opt-l-fn-pre-ex-on afn2 t on-p))
+           (rl2 (xa-air-opt-l-fn-post-ro-on (xa-on-v rl1 on-p) nil on-p))
+           (afn3 (xa-air-rt-r5-split-fn (xa-on-v rl2 on-p)))
            (afn4 (if (null prof) afn3 (xa-air-attach-prof-fid-one afn3 funs top-fn)))
            (blks (xa-air-fn-blocks afn4))
            (nb (xa-air-v-nblks blks))
@@ -718,7 +724,10 @@
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
-               (new-mod (nth 1 payload))
+               (new-mod0 (nth 1 payload))
+               (be-ev (if on-p (xa-nth-safe 5 (nth 2 payload)) nil))
+               (f-ev (if on-p (xa-on-cat (xa-on-cat (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rl1 on-p)) (xa-on-e rl2 on-p)) be-ev) nil))
+               (new-mod (if on-p (xa-on-cmod-add-fn (xa-on-cmod-add-ev new-mod0 f-ev) afn4) new-mod0))
                (fn-ir (xa-be-a64-qs-guard-fn-ir (nth 0 payload) new-mod mod))
                (nsst (if (and (pairp sst) (eq (car sst) 'epi-buf))
                        (list 'epi-buf (cons fn-ir (nth 1 sst))
@@ -801,7 +810,7 @@
                (cbigord (xa-cmod-xcmbigord cm))
                (cquos (xa-cmod-xcmquos cm))
                (cdata (xa-cmod-xcmdata cm)))
-          (xa-be-a64-par-merge-fused-res res-vec (fx+ idx 1) nchunks (xa-dws-merge-dbg-cm cmod cm) new-id
+          (xa-be-a64-par-merge-fused-res res-vec (fx+ idx 1) nchunks (xa-on-cmod-merge (xa-dws-merge-dbg-cm cmod cm) cm) new-id
             (cons ch chunks-rev)
             (xa-rev-prepend curefs urefs-rev)
             (xa-be-a64-merge-bclos bclo-refs cbclos)
@@ -1269,14 +1278,15 @@
                    text-bytes data-bytes bss-size (nth 0 tmap) (nth 0 dmap) local-defs resolved-globals all-exts)))
     (xa-obj-set-pad-ends bundle pad-ends)))
 ;; Finish a fused parallel large-program AArch64 object build (`n >= 2048` defs, non-lib, non-debug, non-FFI).
-(def- xa-be-a64-obj-fused-compile (cmod0 td minos sdk nursery-bytes) (!fs-ro !try)
+(def- xa-be-a64-obj-fused-compile-on (cmod0 td minos sdk nursery-bytes on-p) (!fs-ro !try)
   (let* ((apple-p (xa-tgt-apple-p td))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (bclo-tbl (xa-air-rt-bclo-table))
          (sr (xa-air-l-scan-cmod cmod0 top-fn nil))
          (_srchk (if (xa-air-err-p sr) (error (cdr sr)) t))
-         (fn-lbl-mapp (xa-air-add-scan-def-lbls sr fn-lbl-map0))
+         (fn-lbl-mapp0 (xa-air-add-scan-def-lbls sr fn-lbl-map0))
+         (fn-lbl-mapp (if on-p (put fn-lbl-mapp0 '__on-p t) fn-lbl-mapp0))
          (fn-sigs (nth 0 (cdr sr)))
          (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
          (defs (car d-sp))
@@ -1374,12 +1384,14 @@
                      (cons 'sdk (xa-obj-parse-ver sdk)) (cons 'bss-lbls (cddr rt-split))))
          (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle-chunks rt-code (xa-append-fast u-chunks top-chunks)
                                       data-all (cadr rt-split) '("main") td opts)))
-         (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td))))
-    (if apple-p (xa-obj-leaf-apple-emit (xa-obj-prune-bss-bundle bundle) td) (xa-obj-elf-emit bundle))))
+         (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-allowed-exts-td nil td)))
+         (obj-bytes (if apple-p (xa-obj-leaf-apple-emit (xa-obj-prune-bss-bundle bundle) td) (xa-obj-elf-emit bundle))))
+    (if on-p (list obj-bytes (xa-on-cmod-get-fns cmod2) (xa-on-cmod-get-ev cmod2)) obj-bytes)))
 ;; Fast-path large non-lib, non-debug, non-FFI AArch64 object builds (`>= 2048` defs) via 8-way fused parallel chunks
 ;; so 33k-fn objects like `stage1_macos.o` avoid materializing whole-module AIR-H/AIR-L/MIR lists.
 ;; Returns `(cons 'ok obj-bytes)`, `(cons 'cmod cmod0)` (reusing already-prepared `cmod0` on fallback), or `nil`.
-(def xa-be-a64-obj-try-fused (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs-ro !try !jit)
+;; Fused parallel AArch64 object build with optional inline opt-notes (`on-p`).
+(def xa-be-a64-obj-try-fused-on (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-p) (!io !fs-ro !try !jit)
   (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs)))
          (o2-real (if fs-p (cdr o2) o2))
          (td8 (if (fx> (xa-list-len td) 8) (nth 8 td) nil)))
@@ -1400,8 +1412,12 @@
         (if (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmdbg cmod0))
                  (null exps) (null exts) (null cbs)
                  (null (xa-cmod-xcmprof cmod0)) (null (xa-cmod-trace-fn cmod0)) (fx>= n-f0 2048))
-          (cons 'ok (xa-be-a64-obj-fused-compile cmod0 td minos sdk nursery-bytes))
+          (cons 'ok (xa-be-a64-obj-fused-compile-on cmod0 td minos sdk nursery-bytes on-p))
           (cons 'cmod cmod0))))))
+;; Fused parallel AArch64 object build (wrapper over `xa-be-a64-obj-try-fused-on`).
+(def xa-be-a64-obj-try-fused (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs-ro !try !jit)
+  (xa-be-a64-obj-try-fused-on forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract nil))
+
 ;;; ============================================================================
 ;;; TC `[x28, #512..1016]` Bulk LDP/STP Pairing & Intra-Function Tail Merging
 ;;; ============================================================================
