@@ -437,7 +437,7 @@
            (ok (if (nth 2 c) (at r 0) (and (not (at r 0)) (xcl-errs-has (at r 1) (nth 3 c))))))
       (if ok (xcl-selftest-loop (cdr cases) (fx+ n 1) emap smap) (cons nil (cat (nth 0 c) " " (nth 1 c)))))))
 
-;; Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+;; Unit regression checks for monotonic `xcl-adv-ins` cursor (exact, interior, boundary, and out-of-range offsets)
 ;; and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
 (def- xcl-bsearch-and-maps-ok-p (emap smap) -> bool
   (let* ((i0 (vec-set (xcl-ins 4 0 nil nil nil 0 "a") 11 0))
@@ -445,16 +445,15 @@
          (i2 (vec-set (xcl-ins 5 0 nil nil nil 0 "c") 11 10))
          (im (put (put (put (map) 0 i0) 1 i1) 2 i2))
          (om (put (put (put (map) 0 0) 4 1) 10 2))
-         (bs-ok (and (fx= (xcl-find-ins-at-off im om 3 0) 0)
-                     (fx= (xcl-find-ins-at-off im om 3 3) 0)
-                     (fx= (xcl-find-ins-at-off im om 3 4) 1)
-                     (fx= (xcl-find-ins-at-off im om 3 7) 1)
-                     (fx= (xcl-find-ins-at-off im om 3 9) 1)
-                     (fx= (xcl-find-ins-at-off im om 3 10) 2)
-                     (fx= (xcl-find-ins-at-off im om 3 14) 2)
-                     (fx= (xcl-find-ins-at-off im om 3 -1) -1)
-                     (fx= (xcl-find-ins-at-off im om 3 15) -1)
-                     (fx= (xcl-find-ins-at-off (map) (map) 0 0) -1)))
+         (bs-ok (and (fx= (xcl-adv-ins im om 0 3 0) 0)
+                     (fx= (xcl-adv-ins im om 0 3 3) 0)
+                     (fx= (xcl-adv-ins im om 0 3 4) 1)
+                     (fx= (xcl-adv-ins im om 1 3 7) 1)
+                     (fx= (xcl-adv-ins im om 1 3 9) 1)
+                     (fx= (xcl-adv-ins im om 1 3 10) 2)
+                     (fx= (xcl-adv-ins im om 2 3 14) 2)
+                     (fx= (xcl-adv-ins im om 0 3 15) 3)
+                     (fx= (xcl-adv-ins (map) (map) 0 0 0) 0)))
          (e-ok (and (fx= (map-len emap) (xav-list-len (xcl-x64-ecc-leaves)))
                     (xav-list-fold (lambda ((ok bool) (s str)) -> bool
                                      (and ok (equal (xcl-policy-with "x86-64" s emap smap) (vec 3 0))))
@@ -532,6 +531,237 @@
          (not (fx= (xcl-addi-v-ex (xcl-tcb-hi-with-off 8192) 1088 8) 19))
          (not (fx= (xcl-addi-v-ex 51 512 8) 19)))))
 
+;; Unit regression checks for guarded/reordered zero-copy crypto C-ABI fast shims (`pk == 5` with `'guarded` row):
+;; policy resolution, `xcl-shim-rt-map` coverage, caller-pointer writeback restrictions (`st[87]==1`, 8B, public scalar),
+;; `'rt-zc-reg` register-arg validation, and x86-64/AArch64 negative audits (secret deref, OOB stack arg, bail-only, TC reg).
+(def- xcl-shim-guarded-selftest-ok-p (smap) -> bool
+  (let* ((rtm (xcl-shim-rt-map))
+         (row (list "g_hkdf" "rt_zc_hkdf_sha256_expand_label_raw" "crypto_cabi/alien-hkdf-sha256-expand-label" 10 8 'guarded))
+         (row-r (list "g_ecb" "rt_zc_aes256_ecb_block_raw" "crypto_cabi/alien-aes256-ecb-block" 3 6 'guarded))
+         (smap2 (put smap "g_hkdf" row))
+         (pol-g (vec 5 0 row))
+         (pol-r (vec 5 0 row-r))
+         (pol-s (xcl-shim-policy-with "x86-64" "xa_lf_fast_alien_sha256" smap))
+         (pol-ok (and (fx= (map-len rtm) (xav-list-len (xcl-shim-ops)))
+                      (equal (xcl-shim-policy-with "x86-64" "g_hkdf" smap2) (vec 4 0 row))
+                      (equal (xcl-shim-policy-with "x86-64" "xa_lf_fast_g_hkdf" smap2) pol-g)
+                      (null (xcl-shim-policy-with "x86-64" "xa_lf_slow_g_hkdf" smap2))
+                      (xcl-shim-guarded-p pol-g) (not (xcl-shim-guarded-p pol-s))
+                      (fx= (xcl-shim-nargs pol-g) 10) (fx= (xcl-shim-rt-nargs pol-g) 8)))
+         (st0 (xcl-init-st 4 nil))
+         (st1 (xcl-set st0 87 1))
+         (ea3 (vec 3 0 0))
+         (wb-ok (and (null (cdr (xcl-store-pol st1 ea3 8 1 (xcl-spv 0 0) pol-g)))
+                     (not (null (cdr (xcl-store-pol st0 ea3 8 1 (xcl-spv 0 0) pol-g))))
+                     (not (null (cdr (xcl-store-pol st1 ea3 4 1 (xcl-spv 0 0) pol-g))))
+                     (not (null (cdr (xcl-store-pol st1 ea3 8 2 (xcl-spv 0 0) pol-g))))
+                     (not (null (cdr (xcl-store-pol st1 ea3 8 22 (xcl-spv 0 0) pol-g))))
+                     (not (null (cdr (xcl-store-pol st1 ea3 8 15 (xcl-spv 0 0) pol-g))))
+                     (not (null (cdr (xcl-store-pol st1 ea3 8 (xcl-spv -16 -16) (xcl-spv 0 0) pol-g))))
+                     (not (null (cdr (xcl-store-pol st1 ea3 8 1 (xcl-spv 0 0) pol-s))))))
+         (cx-r (put (put (put (map) "arch" "x86-64") "pol" pol-r) "av" (xcl-av "x86-64" 5)))
+         (ins-r (vec-set (xcl-ins 5 18 nil nil nil 0 "call") 10 'rt-zc-reg))
+         (st-r (xcl-set st0 4 (xcl-spv -8 -8)))
+         (r-ok (and (null (cdr (xcl-shim-step-call st-r ins-r cx-r)))
+                    (not (null (cdr (xcl-shim-step-call (xcl-set st-r 9 2) ins-r cx-r))))
+                    (not (null (cdr (xcl-shim-step-call (xcl-set st-r 9 15) ins-r cx-r))))))
+         (aud (lambda ((arch str) (hx str) (want str)) -> bool
+                (let* ((code (xcl-unhex hx 0 nil))
+                       (r (xcl-audit code 0 (len code) 4194304 arch "g_unit" pol-g)))
+                  (and (not (at r 0)) (xcl-errs-has (at r 1) want)))))
+         (neg-ok (and
+                   (aud "x86-64" "488b07 4885c0 7400 c3" "conditional branch on secret data")
+                   (aud "x86-64" "488b442428 c3" "stack load above the entry stack pointer")
+                   (aud "x86-64" "48c7c0ffffffff c3" "no reachable call or tail-jump")
+                   (aud "x86-64" "4989ff c3" "TC-free shim must not read or write r15")
+                   (aud "aarch64" "090040f9 490000b5 c0035fd6 c0035fd6" "conditional branch on secret data")
+                   (aud "aarch64" "e90b40f9 c0035fd6" "stack access outside the allocated frame")
+                   (aud "aarch64" "00008092 c0035fd6" "no reachable call or tail-jump")
+                   (aud "aarch64" "1c0080d2 c0035fd6" "TC-free shim must not read or write x28/x18"))))
+    (and pol-ok wb-ok r-ok neg-ok (xcl-shim-guarded-bnd-selftest-ok-p))))
+
+;; Boundary-contract unit tests for guarded ZC shims: entry UNDEF initialization (extra GPRs + caller-saved SIMD)
+;; from validated `c-nargs`, opaque callee-saved (`rbx`/`x19`) rejection at BOTH call and tail-jump boundaries
+;; (direct move and post-arithmetic), `c-nargs == 0` hard rejection even with constant-only args, single-pass
+;; `xcl-addr-sym-map-by-sec`, and anchored `xcl-shim-slow-nargs` rejection of mid-body and arity-inflation spoofs.
+(def- xcl-shim-guarded-bnd-selftest-ok-p () -> bool
+  (let* ((row3 (list "g_sha3" "rt_zc_sha256_raw" "crypto_cabi/alien-sha256" 3 4 'guarded))
+         (row0 (list "g_sha0" "rt_zc_sha256_raw" "crypto_cabi/alien-sha256" 0 4 'guarded))
+         (p3 (vec 5 0 row3))
+         (p0 (vec 5 0 row0))
+         (asym (put (map) 4194560 "rt_zc_sha256_raw"))
+         (run (lambda ((arch str) (hx str) pol)
+                (let ((code (xcl-unhex hx 0 nil)))
+                  (xcl-audit-ex code 0 (len code) 4194304 arch "xa_lf_fast_g_sha" pol asym nil -1))))
+         (bad (lambda ((arch str) (hx str) pol (want str)) -> bool
+                (let ((r (run arch hx pol))) (and (not (at r 0)) (xcl-errs-has (at r 1) want)))))
+         (x-ok (and (at (run "x86-64" "b920000000 e9f6000000" p3) 0)
+                    (at (run "x86-64" "4883ec08 b920000000 e8f2000000 4883c408 c3" p3) 0)))
+         (x-neg (and
+                  (bad "x86-64" "e9fb000000" p3 "via tail-jump")
+                  (bad "x86-64" "4889e7 b920000000 e9f3000000" p3 "via tail-jump")
+                  (bad "x86-64" "66480f7ec1 e9f6000000" p3 "via tail-jump")
+                  (bad "x86-64" "4883ec08 66480f7ec1 e8f2000000 4883c408 c3" p3 "passed to rt_zc_*")
+                  (bad "x86-64" "4889d9 e9f8000000" p3 "via tail-jump")
+                  (bad "x86-64" "4889d9 4883c101 e9f4000000" p3 "via tail-jump")
+                  (bad "x86-64" "4883ec08 4889d9 e8f4000000 4883c408 c3" p3 "passed to rt_zc_*")
+                  (bad "x86-64" "4883ec08 891c24 488b0c24 4883c408 e9ec000000" p3 "via tail-jump")
+                  (bad "x86-64" "4883ec08 48891c24 8b4c2404 4883c408 e9eb000000" p3 "via tail-jump")
+                  (bad "x86-64" "488b0b b920000000 e9f3000000" p3 "clobbered/undefined register used as memory address")
+                  (bad "x86-64" "4885db 7400 b920000000 e9f1000000" p3 "conditional branch on call-clobbered/undefined")
+                  (bad "x86-64" "31ff 31f6 31d2 31c9 e9f3000000" p0 "arity could not be verified")))
+         (a-ok (and (at (run "aarch64" "030480d2 3f000014" p3) 0)
+                    (at (run "aarch64" "ff4300d1 fe0300f9 030480d2 3d000094 fe0340f9 ff430091 c0035fd6" p3) 0)))
+         (a-neg (and
+                  (bad "aarch64" "40000014" p3 "via tail-jump")
+                  (bad "aarch64" "e0030091 030480d2 3e000014" p3 "via tail-jump")
+                  (bad "aarch64" "033c084e 3f000014" p3 "via tail-jump")
+                  (bad "aarch64" "ff4300d1 fe0300f9 033c084e 3d000094 fe0340f9 ff430091 c0035fd6" p3 "passed to rt_zc_*")
+                  (bad "aarch64" "e30313aa 3f000014" p3 "via tail-jump")
+                  (bad "aarch64" "63060091 3f000014" p3 "via tail-jump")
+                  (bad "aarch64" "ff4300d1 fe0300f9 e30313aa 3d000094 fe0340f9 ff430091 c0035fd6" p3 "passed to rt_zc_*")
+                  (bad "aarch64" "ff4300d1 f30300b9 e30340f9 ff430091 3c000014" p3 "via tail-jump")
+                  (bad "aarch64" "ff4300d1 f30300f9 e30740b9 ff430091 3c000014" p3 "via tail-jump")
+                  (bad "aarch64" "630240f9 3f000014" p3 "clobbered/undefined register used as memory address")
+                  (bad "aarch64" "330000b4 030480d2 3e000014" p3 "conditional branch on call-clobbered/undefined")
+                  (bad "aarch64" "000080d2 010080d2 020080d2 030080d2 3c000014" p0 "arity could not be verified")))
+         (syms (put (put (put (map) "f1" (vec 0 16 8 3)) "f2" (vec 0 16 8 3)) "f3" (vec 0 16 8 4)))
+         (by-s (xcl-addr-sym-map-by-sec syms))
+         (idx-ok (and (eq (get (get by-s 3) 16) 'dup) (equal (get (get by-s 4) 16) "f3")))
+         (sp1 (xcl-unhex "90909090 4989e2 6a00 4889e5 6a0e 90909090" 0 nil))
+         (sp2 (xcl-unhex
+                (cat "53554154415541564157 4881ec98000000 48893c24 4889742408 4889542410 48894c2418 4c89442420 4c894c2428"
+                     " e800000000 4885c0 0f8400000000 4989c7 90909090909090909090909090909090909090909090909090"
+                     " 4989e2 6a00 4889e5 6a07 4881ecc0000000 4c899540ffffff"
+                     " 48c745f007000000 48c745e807000000 48c745e007000000 48c745d807000000"
+                     " 48c745d007000000 48c745c807000000 48c745c007000000 c3") 0 nil))
+         (sp3 (xcl-unhex
+                (cat "ff8308d1 fd7b06a9 f35307a9 f55b08a9 f76309a9 f96b0aa9 fb730ba9 e8270c6d ea2f0d6d ec370e6d ee3f0f6d"
+                     " e00710a9 e20f11a9 e41712a9 e61f13a9 00000094 000000b4 fc0300aa"
+                     " 1f2003d5 1f2003d5 1f2003d5 1f2003d5 fd430191 bf0300f9 300180d2 b0831ff8 f00080d2"
+                     " b0031ff8 b0831ef8 b0031ef8 b0831df8 b0031df8 b0831cf8 b0031cf8 b0831bf8 b0031bf8"
+                     " f30080d2 c0035fd6") 0 nil))
+         (sn-ok (and (fx= (xcl-shim-slow-nargs sp1 "x86-64" (vec 0 0 (len sp1) 1) nil nil (map) (map) (map)) 0)
+                     (fx= (xcl-shim-slow-nargs sp2 "x86-64" (vec 0 0 (len sp2) 1) nil nil (map) (map) (map)) 0)
+                     (fx= (xcl-shim-slow-nargs sp3 "aarch64" (vec 0 0 (len sp3) 1) nil nil (map) (map) (map)) 0))))
+    (and x-ok x-neg a-ok a-neg idx-ok sn-ok (xcl-shim-r10-selftest-ok-p))))
+
+;; Build little-endian 2-byte string for synthetic ELF64 self-test images.
+(def- xcl-st-u16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Build little-endian 4-byte string for synthetic ELF64 self-test images.
+(def- xcl-st-u32 ((v i64)) -> str
+  (cat (xcl-st-u16 (fxand v 65535)) (xcl-st-u16 (fxand (fxshr v 16) 65535))))
+
+;; Build little-endian 8-byte string for synthetic ELF64 self-test images (`hi-ff` sets upper 32 bits to `0xffffffff`).
+(def- xcl-st-u64 ((v i64) (hi-ff bool)) -> str
+  (if hi-ff
+    (cat (xcl-st-u32 v) (xcl-st-u32 4294967295))
+    (cat (xcl-st-u32 (fxand v 4294967295)) (xcl-st-u32 (fxand (fxshr v 32) 4294967295)))))
+
+;; Build `n` zero bytes in `O(n)` time via binary doubling (`O(log n)` concatenations) for synthetic ELF64 fixtures.
+(def- xcl-st-z ((n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) (bytes-byte 0))
+    (t (let ((h (xcl-st-z (fxshr n 1))))
+         (if (fx= (fxand n 1) 0) (cat h h) (cat h h (bytes-byte 0)))))))
+
+;; Build a synthetic minimal linked ELF64 image with 2 `PT_LOAD` phdrs, 4 shdrs (NULL, `.data`, `.strtab`, `.symtab`),
+;; and one `rt_lib_err_active` `STT_OBJECT` symbol for testing `xcl-elf` / `xcl-elf-text-relas` page-overlap & BigInt checks.
+(def- xcl-st-mk-gate-elf ((p1-pf i64) (p1-va i64) (p1-msz i64) (p1-hi bool) (data-off i64) (sym-hi bool)) -> str
+  (let* ((ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (xcl-st-z 9)
+                    (xcl-st-u16 2) (xcl-st-u16 62) (xcl-st-u32 1) (xcl-st-u64 0 nil)
+                    (xcl-st-u64 64 nil) (xcl-st-u64 256 nil) (xcl-st-u32 0) (xcl-st-u16 64)
+                    (xcl-st-u16 56) (xcl-st-u16 2) (xcl-st-u16 64) (xcl-st-u16 4) (xcl-st-u16 0)))
+         (ph0 (cat (xcl-st-u32 1) (xcl-st-u32 6) (xcl-st-u64 0 nil) (xcl-st-u64 8192 nil)
+                   (xcl-st-u64 8192 nil) (xcl-st-u64 512 nil) (xcl-st-u64 512 nil) (xcl-st-u64 4096 nil)))
+         (ph1 (cat (xcl-st-u32 1) (xcl-st-u32 p1-pf) (xcl-st-u64 0 nil) (xcl-st-u64 p1-va p1-hi)
+                   (xcl-st-u64 p1-va p1-hi) (xcl-st-u64 p1-msz nil) (xcl-st-u64 p1-msz nil) (xcl-st-u64 4096 nil)))
+         (pad1 (xcl-st-z 80))
+         (sh0 (xcl-st-z 64))
+         (sh1 (cat (xcl-st-u32 0) (xcl-st-u32 1) (xcl-st-u64 3 nil) (xcl-st-u64 8192 nil)
+                   (xcl-st-u64 data-off nil) (xcl-st-u64 512 nil) (xcl-st-u32 0) (xcl-st-u32 0)
+                   (xcl-st-u64 8 nil) (xcl-st-u64 0 nil)))
+         (sh2 (cat (xcl-st-u32 0) (xcl-st-u32 3) (xcl-st-u64 0 nil) (xcl-st-u64 0 nil)
+                   (xcl-st-u64 512 nil) (xcl-st-u64 32 nil) (xcl-st-u32 0) (xcl-st-u32 0)
+                   (xcl-st-u64 1 nil) (xcl-st-u64 0 nil)))
+         (sh3 (cat (xcl-st-u32 0) (xcl-st-u32 2) (xcl-st-u64 0 nil) (xcl-st-u64 0 nil)
+                   (xcl-st-u64 544 nil) (xcl-st-u64 48 nil) (xcl-st-u32 2) (xcl-st-u32 2)
+                   (xcl-st-u64 8 nil) (xcl-st-u64 24 nil)))
+         (strtab (cat (bytes-byte 0) "rt_lib_err_active" (xcl-st-z 14)))
+         (sym0 (xcl-st-z 24))
+         (sym1 (cat (xcl-st-u32 1) (bytes-byte 1) (bytes-byte 0) (xcl-st-u16 1)
+                    (xcl-st-u64 8448 sym-hi) (xcl-st-u64 8 nil)))
+         (data-b (xcl-st-z 512)))
+    (cat ehdr ph0 ph1 pad1 sh0 sh1 sh2 sh3 strtab sym0 sym1 data-b)))
+
+;; Verify linked-ELF `PT_LOAD` 4 KiB page-overlap rejection, `SHT_PROGBITS` file-extent bounds, `.symtab` wraparound
+;; guard, and oversized `u64` BigInt numeric-domain handling across both `xcl-elf` and `xcl-elf-text-relas` (`0` errors).
+(def- xcl-gate-elf-selftest-ok-p () -> bool
+  (let* ((e-ok (xcl-st-mk-gate-elf 4 16384 64 nil 592 nil))
+         (e-pg (xcl-st-mk-gate-elf 4 8192 16 nil 592 nil))
+         (e-rx (xcl-st-mk-gate-elf 7 8192 16 nil 592 nil))
+         (e-pb (xcl-st-mk-gate-elf 4 16384 64 nil 2048 nil))
+         (e-pbig (xcl-st-mk-gate-elf 4 4096 64 t 592 nil))
+         (e-sbig (xcl-st-mk-gate-elf 4 16384 64 nil 592 t))
+         (e-phbig (cat (sub e-ok 0 32) (xcl-st-u64 64 t) (sub e-ok 40 (len e-ok))))
+         (e-swrap (cat (sub e-ok 0 472) (xcl-st-u64 1152921504606846952 nil) (sub e-ok 480 (len e-ok))))
+         (g-ok (get (at (xcl-elf-text-relas e-ok 256 4 2) 2) "rt_lib_err_active"))
+         (g-pg (get (at (xcl-elf-text-relas e-pg 256 4 2) 2) "rt_lib_err_active"))
+         (g-rx (get (at (xcl-elf-text-relas e-rx 256 4 2) 2) "rt_lib_err_active"))
+         (g-pb (get (at (xcl-elf-text-relas e-pb 256 4 2) 2) "rt_lib_err_active"))
+         (g-pbig (get (at (xcl-elf-text-relas e-pbig 256 4 2) 2) "rt_lib_err_active"))
+         (g-sbig (get (at (xcl-elf-text-relas e-sbig 256 4 2) 2) "rt_lib_err_active"))
+         (r-wrap (xcl-elf-text-relas e-swrap 256 4 2)))
+    (and (equal g-ok (vec 1 8448))
+         (eq g-pg 'bad)
+         (eq g-rx 'bad)
+         (eq g-pb 'bad)
+         (eq g-pbig 'bad)
+         (eq g-sbig 'bad)
+         (eq (at r-wrap 1) 'bad)
+         (stringp (xcl-elf e-phbig))
+         (stringp (xcl-elf e-swrap))
+         (vecp (xcl-elf e-ok)))))
+
+;; Round-10/11/15 regression unit tests: duplicate `%gs:` / `lock` prefix and >15B overlong x86-64 rejection,
+;; `ffi-unbox` (`rt_ffi_val_to_i64`) rejection of opaque callee-saved identities (`xcl-cs-p`), strict `O(1)`
+;; bounded `om` backward probe `xcl-adv-ins`, and linked-ELF gate `PT_LOAD` page-overlap / BigInt domain checks.
+(def- xcl-shim-r10-selftest-ok-p () -> bool
+  (let* ((d-gs (xcl-x86-dec (xcl-unhex "6565488b042570110100" 0 nil) 0 10 0))
+         (d-lk (xcl-x86-dec (xcl-unhex "f0f0480fc107" 0 nil) 0 6 0))
+         (d-ov (xcl-x86-dec (xcl-unhex "666666666666666666666666664889c0" 0 nil) 0 16 0))
+         (pfx-ok (and (fx= (at d-gs 1) 7) (fx= (at d-lk 1) 7) (fx= (at d-ov 1) 7)))
+         (cx-x (put (put (put (map) "arch" "x86-64") "pol" (vec 6 0 nil)) "av" (xcl-av "x86-64" 6)))
+         (cx-a (put (put (put (map) "arch" "aarch64") "pol" (vec 6 0 nil)) "av" (xcl-av "aarch64" 6)))
+         (ins-u (vec-set (xcl-ins 5 18 nil nil nil 0 "call") 10 'ffi-unbox))
+         (st-xcs (xcl-init-st 4 (list (cons 4 (xcl-spv -8 -8)) (cons 7 (xcl-cs-id 3)))))
+         (st-xvd (xcl-init-st 4 (list (cons 4 (xcl-spv -8 -8)) (cons 7 22))))
+         (st-xpb (xcl-init-st 4 (list (cons 4 (xcl-spv -8 -8)) (cons 7 1))))
+         (st-acs (xcl-init-st 31 (list (cons 31 (xcl-spv -16 -16)) (cons 0 (xcl-cs-id 19)))))
+         (r-xcs (xcl-shim-step-call st-xcs ins-u cx-x))
+         (r-xvd (xcl-shim-step-call st-xvd ins-u cx-x))
+         (r-xpb (xcl-shim-step-call st-xpb ins-u cx-x))
+         (r-acs (xcl-shim-step-call st-acs ins-u cx-a))
+         (ubx-ok (and (not (null (cdr r-xcs))) (fx= (xcl-rv (car r-xcs) 0) 15)
+                      (not (null (cdr r-acs))) (fx= (xcl-rv (car r-acs) 0) 15)
+                      (null (cdr r-xvd)) (fx= (xcl-rv (car r-xvd) 0) 22)
+                      (null (cdr r-xpb)) (fx= (xcl-rv (car r-xpb) 0) 1)))
+         (mk-i (lambda ((off i64) (ln i64)) (vec-set (xcl-ins ln 14 nil nil nil -1 "nop") 11 off)))
+         (im (put (put (put (put (put (map) 0 (mk-i 0 4)) 1 (mk-i 4 4)) 2 (mk-i 8 6)) 3 (mk-i 14 2)) 4 (mk-i 16 15)))
+         (om (put (put (put (put (put (map) 0 0) 4 1) 8 2) 14 3) 16 4))
+         (adv-ok (and (fx= (xcl-adv-ins im om 0 5 0) 0)
+                      (fx= (xcl-adv-ins im om 0 5 16) 4)
+                      (fx= (xcl-adv-ins im om 0 5 30) 4)
+                      (fx= (xcl-adv-ins im om 4 5 30) 4)
+                      (fx= (xcl-adv-ins im om 1 5 11) 2)
+                      (fx= (xcl-adv-ins im om 2 5 15) 3)
+                      (fx= (xcl-adv-ins im om 2 5 4) 5)
+                      (fx= (xcl-adv-ins im om 0 5 31) 5))))
+    (and pfx-ok ubx-ok adv-ok (xcl-gate-elf-selftest-ok-p))))
+
 ;; Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 (def xcl-selftest ()
   (let ((emap (xcl-x64-ecc-map))
@@ -546,6 +776,7 @@
       ((not jtbl-ok) (cons nil "xcb-digits 61-bit overflow wraparound regression"))
       ((not (xcb-coord-selftest-ok-p)) (cons nil "xcb 61-bit checked stack-coordinate regression"))
       ((not (xcl-shim-r3-selftest-ok-p)) (cons nil "xcl shim R3 tc-save token / CATCH_REC offset regression"))
+      ((not (xcl-shim-guarded-selftest-ok-p smap)) (cons nil "xcl shim guarded ZC fast-shim policy regression"))
       ((not (xcl-bsearch-and-maps-ok-p emap smap)) (cons nil "xcl bsearch / single-source map coverage regression"))
       (t (xcl-selftest-loop (xcl-unit-cases) 0 emap smap)))))
 

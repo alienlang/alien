@@ -1878,7 +1878,7 @@
           nil
           (map-keys (xct-rs pv)))))))
 
-;; Enumerate all possible values in `0..7` of public value `cmv`, or nil if not proven strictly within `{0, 2, 3, 6}`.
+;; Enumerate all possible values in `0..7` of public value `cmv`, or nil if not proven strictly within `{0, 2, 3, 6, 7}`.
 (def- xct-zc-ecb-modes (cmv)
   (if (or (xct-s cmv) (not (xct-hz cmv)) (not (fx= (fxand (xct-kz cmv) 65528) 65528)))
     nil
@@ -1888,7 +1888,7 @@
                      (if (and (fx= (fxand m kz) 0) (fx= (fxand m ko) ko)) (cons m acc) acc))
                    nil '(7 6 5 4 3 2 1 0))))
       (if (and (not (null poss))
-               (xav-list-all-p (lambda ((m i64)) -> bool (or (fx= m 0) (fx= m 2) (fx= m 3) (fx= m 6))) poss))
+               (xav-list-all-p (lambda ((m i64)) -> bool (or (fx= m 0) (fx= m 2) (fx= m 3) (fx= m 6) (fx= m 7))) poss))
         poss
         nil))))
 
@@ -1917,7 +1917,7 @@
                      ids (map-keys alsz)))))
 
 ;; Exact CT summary for the `--ct-leaf`-audited AES-128/256-ECB HW leaves (`rt_aead_aes{128,256}_ecb_hw`) in `--ct-rt`.
-;; Supports exact or public-joined subsets of `cmode` in `{0 (uncached 16B), 2 (HIT 16B), 3 (init-only), 6 (HIT 5B HP)}`.
+;; Supports exact or public-joined subsets of `cmode` in `{0 (uncached 16B), 2 (HIT 16B), 3 (init-only), 6 (HIT 5B HP), 7 (HIT 8B word in rax/x0)}`.
 (def xct-rt-zc-ecb-hw ((c xai-cfg-map) (name str) (args list) (where str))
   (let* ((ctx (xct-arg args 0))
          (c1 (xct-need-pub c ctx (cat "ctx pointer passed to " name) where))
@@ -1939,14 +1939,14 @@
             (if (null ms)
               (values (xct-viol c3 (cat where ": unsupported or non-constant cache_mode passed to " name " (fail closed)")) (xct-sec))
               (let* ((has0 (not (null (member 0 ms)))) (has2 (not (null (member 2 ms))))
-                     (has3 (not (null (member 3 ms)))) (has6 (not (null (member 6 ms))))
-                     (has-enc (or has0 has2 has6)) (has-c (or has2 has3 has6)) (has-k (or has0 has3))
+                     (has3 (not (null (member 3 ms)))) (has6 (not (null (member 6 ms)))) (has7 (not (null (member 7 ms))))
+                     (has-enc (or has0 has2 has6 has7)) (has-out (or has0 has2 has6)) (has-c (or has2 has3 has6 has7)) (has-k (or has0 has3))
                      (out-n (if (or has0 has2) 16 5))
-                     (o-ok (or (not has-enc) (xct-zc-span-bound-p op out-n)))
+                     (o-ok (or (not has-out) (xct-zc-span-bound-p op out-n)))
                      (i-ok (or (not has-enc) (xct-zc-span-bound-p ip 16)))
                      (c-ok (or (not has-c) (xct-zc-span-bound-p cep csz)))
                      (k-ok (or (not has-k) (xct-zc-span-bound-p kp klen)))
-                     (o-ae (if has-enc (xct-zc-buf-alloca-err c3 op out-n "out" name) nil))
+                     (o-ae (if has-out (xct-zc-buf-alloca-err c3 op out-n "out" name) nil))
                      (i-ae (if has-enc (xct-zc-buf-alloca-err c3 ip 16 "in" name) nil))
                      (c-ae (if has-c (xct-zc-buf-alloca-err c3 cep csz "cache" name) nil))
                      (k-ae (if has-k (xct-zc-buf-alloca-err c3 kp klen "key" name) nil))
@@ -1969,20 +1969,21 @@
                     (if (not has-enc)
                       (values c5 (xct-const 0))
                       (let* ((src-ok (and i-ok (null i-ae)
-                                          (or (not (or has2 has6)) (and c-ok (null c-ae)))
+                                          (or (not (or has2 has6 has7)) (and c-ok (null c-ae)))
                                           (or (not has0) (and k-ok (null k-ae)))))
                              (src-span (and src-ok (xct-zc-src-span-proven-p c5 ip 16)
-                                            (or (not (or has2 has6)) (xct-zc-src-span-proven-p c5 cep csz))
+                                            (or (not (or has2 has6 has7)) (xct-zc-src-span-proven-p c5 cep csz))
                                             (or (not has0) (xct-zc-src-span-proven-p c5 kp klen))))
                              (in-ids0 (append (xct-base-ids ip)
-                                        (append (if (or has2 has6) (xct-base-ids cep) nil)
+                                        (append (if (or has2 has6 has7) (xct-base-ids cep) nil)
                                           (if has0 (xct-base-ids kp) nil))))
                              (in-ids (if src-ok in-ids0 (cons "unk" (xcb-alloca-all-ids c5 in-ids0))))
                              (o-wids (cond ((not o-ok) (cons "unk" (xct-zc-widen-other-allocas c5 (xct-base-ids op) ctx-ids)))
                                            ((not (null o-ae)) (xct-zc-widen-other-allocas c5 (xct-base-ids op) ctx-ids))
                                            (t (xct-base-ids op)))))
                         (bind (cs0 _cfx) (xct-rg-read-loop c5 in-ids nil nil t)
-                          (values (xct-rg-write-loop c5 o-wids nil (or (not src-span) cs0) nil) (xct-const 0)))))))))))))))
+                          (let ((c6 (if has-out (xct-rg-write-loop c5 o-wids nil (or (not src-span) cs0) nil) c5)))
+                            (values c6 (if has7 (if (or (not src-span) cs0) (xct-sec) (xct-pub)) (xct-const 0)))))))))))))))))
 
 ;; Exact CT summary for the `--ct-leaf`-audited GCM HW leaves (`rt_aead_aes{128,256}_gcm{,_fast}_hw`) and
 ;; ChaCha20-Poly1305 HW leaves (`rt_aead_chacha20_avx{2,512}`) in `--ct-rt` mode only.
