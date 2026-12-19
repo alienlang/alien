@@ -366,8 +366,8 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - GGUF `Q4_0` vs `llama.cpp` prefill: **1.86x-2.05x** faster
   - GGUF `Q4_0` vs `llama.cpp` memory: `~half` RSS (`732.5` vs `1,420.5 MiB` at `16T`)
   - Llama-3 `B=1` continuous batching vs PyTorch oneDNN/`torch.compile`: **1.16x-2.57x** faster serving (single-request `Q4_G32` decode: **57.3 tok/s** `1B 8T` / **47.7 tok/s** `1B 16T`)
-  - Llama-3 `B=4` continuous batching vs PyTorch: up to **2.10x** faster (`57/64` continuous-batching clear wins; `113/120` combined matched-precision clear wins across single-request + continuous batching, with `6` `B=4` losses and `1` noise-band Active WIP)
-  - **3.06x** faster MiniGPT training and **2.34x** faster GPT-2 decode on CPU than PyTorch
+  - Llama-3 `B=4` continuous batching & Genoa CPU RecSys vs PyTorch: **`32/32` `B=4` `#1`** (`118/120` combined matched-precision Genoa LLM wins), plus **`39/39` CPU RecSys `#1`** (including `4/4` BF16 `#1`)
+  - **2.73x** faster MiniGPT training (`1.40 ms`), **2.35x** faster GPT-2 KV decode, and **2.52x** faster `256x256` GEMM (**1,071 GF/s**) on CPU than PyTorch
 - **Direct GPU Backends & Machine-Checked Safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** built-in plus **31** pure-Alien Conv/SDPA/RoPE/Pad zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
   - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), vs PyTorch `2.8` `torch.compile max-autotune`):** **1.252x** geomean faster (**1.694x** vs eager, up to **5.043x** on `conv2d_patch_bf16`, `24/24` win-or-tie under 3% threshold, `24/24` float64 parity)
