@@ -224,9 +224,9 @@
 
 ;; Standalone `--lib` static-quote failed-init retry (`xa_qs_state`) module source.
 (def- src-qs-retry () -> str
-  (cat "(def blow ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (blow (fx- n 1)))))\n"
+  (cat "(def blow ((n i64)) -> i64 (if (fx<= n 0) 0 (fx- (fxand n 15) (blow (fx- n 1)))))\n"
        "(let ((q '(alpha beta gamma delta epsilon zeta 999999999999999999999999)))\n"
-       "  (fx+ (length q) (blow 8000)))\n"
+       "  (fx+ (length q) (blow 24000)))\n"
        "(def get-q () -> i64\n"
        "  (let ((q '(alpha beta gamma delta epsilon zeta 999999999999999999999999)))\n"
        "    (if (and (equal (str (car q)) \"alpha\")\n"

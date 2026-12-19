@@ -677,11 +677,11 @@
                        "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); " (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cr-da "' > '" a-alias "'")) ""))
          (_mccx (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(9 \\\"xfn_192\\\")\"{c++; if(c==3){print; print \"(1 14 0)\"; done=1; ia=ix+1; ik=1; next}} "
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && ($0==\"(9 \\\"xfn_lam_1\\\")\" || $0==\"(9 \\\"xfn_192\\\")\"){c++; if(c==3){print; print \"(1 14 0)\"; done=1; ia=ix+1; ik=1; next}} "
                        "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cc-dx "' > '" cc-atk-x "'")) ""))
          (_mcca (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1; ix=-3} f{ix++} f && $0==\"(lbl 23)\"{j=1} f && j && !done && $0==\"(bl \\\"xfn_2\\\")\"{print; print \"(mov-rr 20 0)\"; done=1; ia=ix+1; ik=1; next} "
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1; ix=-3} f{ix++} f && $0==\"(lbl 23)\"{j=1} f && j && !done && ($0==\"(bl \\\"xfn_lam_1\\\")\" || $0==\"(bl \\\"xfn_2\\\")\"){print; print \"(mov-rr 20 0)\"; done=1; ia=ix+1; ik=1; next} "
                        "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); " (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cc-da "' > '" cc-atk-a "'")) ""))
          (vadd (sh/exec-cmd (list irv "--air-file" al-add "--compiler" comp) ""))
@@ -699,9 +699,9 @@
              "R7 Finding #1b: x86-64 al_sub aliased frame clobber rejected" (cat (vec-ref vsub 1) (vec-ref vsub 2)))
         (fx+ (ck (and (not (fx= (vec-ref vaal 0) 0)) (s/contains (cat (vec-ref vaal 1) (vec-ref vaal 2)) "expected '(fadd"))
                "R7 Finding #1c: AArch64 a_alias movz+sub-r+str-x frame clobber rejected" (cat (vec-ref vaal 1) (vec-ref vaal 2)))
-          (fx+ (ck (and (not (fx= (vec-ref vcatkx 0) 0)) (s/contains (cat (vec-ref vcatkx 1) (vec-ref vcatkx 2)) "expected '(load call:c#0 3)'"))
+          (fx+ (ck (and (not (fx= (vec-ref vcatkx 0) 0)) (s/contains (cat (vec-ref vcatkx 1) (vec-ref vcatkx 2)) "expected '(load call:c__fx#0 3)'"))
                  "R7 Finding #2a: x86-64 ccatk poisoned cc:C ordinal swap rejected" (cat (vec-ref vcatkx 1) (vec-ref vcatkx 2)))
-            (fx+ (ck (and (not (fx= (vec-ref vcatka 0) 0)) (s/contains (cat (vec-ref vcatka 1) (vec-ref vcatka 2)) "expected '(load call:c#0 3)'"))
+            (fx+ (ck (and (not (fx= (vec-ref vcatka 0) 0)) (s/contains (cat (vec-ref vcatka 1) (vec-ref vcatka 2)) "expected '(load call:c__fx#0 3)'"))
                    "R7 Finding #2b: AArch64 ccatk poisoned cc:C ordinal swap rejected" (cat (vec-ref vcatka 1) (vec-ref vcatka 2)))
               (fx+ (ck (and (fx= (vec-ref vg2x 0) 0) (fx= (vec-ref vg2a 0) 0))
                      "R7 Finding #3a: g2.aln immutable boxed-f64 unbox after call PASS (x64 & a64)"
@@ -785,13 +785,13 @@
         (fx+ (ck (and (fx= (vec-ref vox 0) 0) (fx= (vec-ref voa 0) 0))
                "R8 Finding #2a: ord.aln path-sensitive AIR call-ordinal positive PASS (x64 & a64)"
                (cat (vec-ref vox 1) (vec-ref vox 2) (vec-ref voa 1) (vec-ref voa 2)))
-          (fx+ (ck (and (not (fx= (vec-ref voax 0) 0)) (s/contains (cat (vec-ref voax 1) (vec-ref voax 2)) "expected '(load call:c#0 3)'"))
+          (fx+ (ck (and (not (fx= (vec-ref voax 0) 0)) (s/contains (cat (vec-ref voax 1) (vec-ref voax 2)) "expected '(load call:c__fx#0 3)'"))
                  "R8 Finding #2b: x86-64 ordatk.x call-ordinal swap rejected" (cat (vec-ref voax 1) (vec-ref voax 2)))
-            (fx+ (ck (and (not (fx= (vec-ref voaa 0) 0)) (s/contains (cat (vec-ref voaa 1) (vec-ref voaa 2)) "expected '(load call:c#0 3)'"))
+            (fx+ (ck (and (not (fx= (vec-ref voaa 0) 0)) (s/contains (cat (vec-ref voaa 1) (vec-ref voaa 2)) "expected '(load call:c__fx#0 3)'"))
                    "R8 Finding #2c: AArch64 ordatk.a call-ordinal swap rejected" (cat (vec-ref voaa 1) (vec-ref voaa 2)))
-              (fx+ (ck (and (not (fx= (vec-ref vbx 0) 0)) (s/contains (cat (vec-ref vbx 1) (vec-ref vbx 2)) "expected '(load call:c#0 3)'"))
+              (fx+ (ck (and (not (fx= (vec-ref vbx 0) 0)) (s/contains (cat (vec-ref vbx 1) (vec-ref vbx 2)) "expected '(load call:c__fx#0 3)'"))
                      "R8 Finding #3a: x86-64 box3.x [base+3] store clears f64clean rejected" (cat (vec-ref vbx 1) (vec-ref vbx 2)))
-                (fx+ (ck (and (not (fx= (vec-ref vba 0) 0)) (s/contains (cat (vec-ref vba 1) (vec-ref vba 2)) "expected '(load call:c#0 3)'"))
+                (fx+ (ck (and (not (fx= (vec-ref vba 0) 0)) (s/contains (cat (vec-ref vba 1) (vec-ref vba 2)) "expected '(load call:c__fx#0 3)'"))
                        "R8 Finding #3b: AArch64 box3.a [base+3] store clears f64clean rejected" (cat (vec-ref vba 1) (vec-ref vba 2)))
                   (fx+ (ck (and (fx= (vec-ref vnx 0) 0) (fx= (vec-ref vna 0) 0))
                          "R8 Finding #4a: ncr.aln nested catch-return positive PASS (x64 & a64)"
