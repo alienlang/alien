@@ -111,7 +111,7 @@
     ((numberp op) op) ((fx= (len op) 0) (error "Empty IR opcode"))
     (t
      (case (at op 0)
-       (97 (xa-op-id-a op)) (98 (xa-op-id-str op "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|")) (99 (xa-op-id-c op))
+       (97 (xa-op-id-a op)) (98 (cond ((equal op "bzhi-rrr") 392) (t (xa-op-id-str op "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|")))) (99 (xa-op-id-c op))
        (100 (xa-op-id-str op "|div-r:65|div-r32:238|divsd-xx:89|divpd-xx:208|divps-xx:319|"))
        (102 (if (equal op "fence") 186 (xa-op-id-bad op))) (104 (if (equal op "hlt") 237 (xa-op-id-bad op)))
        (105 (xa-op-id-str op "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|imul32-rr:283|imul32-rri:284|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|"))
@@ -370,7 +370,7 @@
     (mov-ri 0 1) (mov-ripr "rt_has_avx2_fma" 0) (label ".Lrt_det_avx2_done") (mov-rr 3 11) (ret)
     (label "rt_x64_detect_bmi2")
     (mov-rr 11 3) (xor-rr 0 0) (mov-ripr "rt_has_bmi2" 0) (cpuid) (cmp-ri 0 7) (jcc "b" ".Lrt_det_bmi2_done")
-    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (test-ri 3 256) (jcc "e" ".Lrt_det_bmi2_done")
+    (mov-ri 0 7) (xor-rr 1 1) (cpuid) (and-ri 3 264) (cmp-ri 3 264) (jcc "ne" ".Lrt_det_bmi2_done")
     (mov-ri 0 1) (mov-ripr "rt_has_bmi2" 0) (label ".Lrt_det_bmi2_done") (mov-rr 3 11) (ret)
     (label "rt_x64_detect_avx512vl_dq")
     (mov-rr 11 3) (mov-rrip 0 "rt_has_avx2_fma") (cmp-ri 0 0) (jcc "e" ".Lrt_det_a512_done")
@@ -795,7 +795,7 @@
 (def- xa-peep-fwd-dst (x)
   (case (car x)
     ((1 2 4 14 15 16 11 12 23 24 25 26 27 31 32 33 34 35 36 37 77 61 62 38 40 42 44 187 163 245 246 247 261 266
-      279 280 281 282 283 284 285 286 287 288 384 385 386 391) (nth 1 x))
+      279 280 281 282 283 284 285 286 287 288 384 385 386 391 392) (nth 1 x))
     ((10 13 22 28 263 388 390) -1) (else nil)))
 ;; Walk back over at most `k` already-emitted instructions looking for a store `mov [rbp+off], S` or prior load
 ;; `mov R, [rbp+off]` that a reload of [rbp+off] can be forwarded from; `wmask` accumulates registers written on the
@@ -863,14 +863,14 @@
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247
         56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 177 260 261 266 271 272
-        279 280 281 282 283 284 285 286 287 288 384 385 386 391)
+        279 280 281 282 283 284 285 286 287 288 384 385 386 391 392)
        (fx= (nth 1 ins) reg))
       ((76 140 145) (fx= (nth 2 ins) reg)) (t t))))
 ;; Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them.
 (def- xa-peep-eflags-safe-next-p (ins)
   (if (null (pairp ins)) nil
     (let ((op (car ins)))
-      (or (fx= op 388) (fx= op 390) (fx= op 391)
+      (or (fx= op 388) (fx= op 390) (fx= op 391) (fx= op 392)
           (case op ((9 10 11 12 13 21 22 23 24 25 26 27 28 31 32 33 59 163 266 279 280 281 282) t) (else nil))))))
 ;; Test whether EFLAGS is provably dead across at most `depth` straight-line non-flag-reading instructions before
 ;; reaching an instruction that unconditionally kills EFLAGS without reading them.
@@ -1253,7 +1253,7 @@
      '(1))
     ((2 14 38 135 143 245 261 288 391) '(1)) ((3 39 136 144 72 73 74) '(3)) ((17 71 79 92 140 259 343 372) '(2))
     ((40 42 44 187 120 148 246 247 287) '(1 3)) ((196 197 210) '(3)) (211 '(2)) ((41 43 45 188 190 248 389) '(2 3))
-    ((384 385 386) '(1 2 3))
+    ((384 385 386 392) '(1 2 3))
     (388 '(1))
     ((76 145) '(2 3))
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
@@ -1850,8 +1850,8 @@
      (xa-gas-yyy (case op (172 "  vpaddq ") (174 "  vpor ") (175 "  vfmadd213pd ") (176 "  vfmadd213ps ")
                    (212 "  vsubpd ") (213 "  vdivpd ") (289 "  vminpd ") (else "  vmaxpd "))
        (nth 1 ins) (nth 2 ins) (nth 3 ins)))
-    ((384 385 386)
-     (xa-cat5 (case op (384 "  shlx ") (385 "  shrx ") (else "  sarx "))
+    ((384 385 386 392)
+     (xa-cat5 (case op (384 "  shlx ") (385 "  shrx ") (386 "  sarx ") (else "  bzhi "))
        (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) (xa-cat3 ", " (xa-reg-name (nth 3 ins)) "\n")))
     (388 (xa-gas-rm "  cmp " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (389 (xa-gas-xr-disp "  mov word ptr " (nth 1 ins) (nth 2 ins) 1 (xa-idx-disp ins) (xa-reg16-name (nth 3 ins))))
@@ -2418,7 +2418,7 @@
       (if (xa-stream-xdbg-ins-p ins)
         (xa-stream-flags-dead-p (cdr xs) fuel rk)
         (case op
-          ((10 11 12 13 22 23 24 25 26 27 28 31 32 33 61 163 266 279 280 281 282 388 390 391) t)
+          ((10 11 12 13 22 23 24 25 26 27 28 31 32 33 61 163 266 279 280 281 282 388 390 391 392) t)
           ((21 59) (not (null rk)))
           ((7 9) (and (not (null rk)) (xa-stream-abi-callee-p (nth 1 ins)) (not (equal (nth 1 ins) rk))))
           ((1 2 3 4 14 15 16 17 18 19 20 38 39 40 41 42 43 44 45 56 70 71 79 80 81 94 95 96 97 98
@@ -2505,7 +2505,7 @@
       (140 (if (fx= (nth 2 ins) 11) 'read 'none))
       (145 (cond ((fx= (nth 3 ins) 11) 'read) ((fx= (nth 2 ins) 11) 'kill) (t 'none)))
       (76 (if (or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
-      ((40 42 44 120 148 187 246 247 287)
+      ((40 42 44 120 148 187 246 247 287 384 385 386 392)
        (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
       ((41 43 45 188 190 248 389) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
       ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344) (if (fx= (nth 2 ins) 11) 'read 'none))
@@ -2752,8 +2752,9 @@
       ((29 30) (fxor 8589934592 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins)))))
       ((37 78 139 263 283) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
       (76 (fxor 8589934592 (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
-      ((40 42 44 120 148 187 246 247 287 384 385 386)
-       (fxor (fxshl 1 (fx+ 16 (nth 1 ins))) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
+      ((40 42 44 120 148 187 246 247 287 384 385 386 392)
+       (let ((m (fxor (fxshl 1 (fx+ 16 (nth 1 ins))) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
+         (if (fx= op 392) (fxor 4294967296 m) m)))
       ((41 43 45 188 248 389) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
       (190 (let ((sub (nth 5 ins)) (rd (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
              (if (and (numberp sub) (fx>= sub 23) (fx<= sub 27)) rd (fxor 8589934592 rd))))

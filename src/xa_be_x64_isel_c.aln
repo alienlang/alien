@@ -264,6 +264,12 @@
 ;; `l.b*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 (def- xa-be-x64-lower-inst-op-lb (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
   (cond
+    ((equal opstr "l.bzhi")
+     (let ((no-bmi2 (and (mapp (vec-ref ctx 0)) (has (vec-ref ctx 0) 'xa-no-bmi2))))
+       (xa-be-x64-fpx-require ins "bmi2")
+       (if (or no-bmi2 (not (xa-be-x64-w64-p (str d0-ty))))
+         (error "unlegalized x64 BMI2 l.bzhi operation")
+         (xa-be-x64-emit-shift-bmi2 392 d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))))
     ((equal opstr "l.bitcast")
      (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
             (src-op (if has-ty (nth 1 args) (car args)))
@@ -341,12 +347,17 @@
             (ldn-r (xa-be-x64-new-lbl ".Lctzd_" (cdr lzero-r)))
             (ldn (car ldn-r))
             (st0 (if (fx= src-r ag) (cdr ldn-r) (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map (cdr ldn-r)))))
-       ;; A proven-nonzero source needs only tzcnt (bsf before BMI1, equal for nonzero). Otherwise branch-free
-       ;; when a free register can hold 64: bsf sets ZF for a zero source, so cmovz/cmovnz selects 64.
+       ;; BMI1+BMI2 clones emit tzcnt (op 189, zero-safe); proven-nonzero non-BMI2 paths emit baseline bsf (op 78).
+       ;; Otherwise branch-free when a free register can hold 64: bsf sets ZF for zero, so cmovz/cmovnz selects 64.
        (cond
-         ((xa-be-x64-nz-ctz-p ctx d0)
+         ((and (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2")
+               (not (and (mapp (vec-ref ctx 0)) (has (vec-ref ctx 0) 'xa-no-bmi2)))
+               (xa-be-x64-w64-p (str d0-ty)))
           (->> (if (fx= r-d src-r) st0 (xa-be-x64-emit (list 163 r-d r-d) st0))
             (xa-be-x64-emit (list 189 r-d src-r)) (xa-be-x64-store-gpr d0-xloc r-d)))
+         ((xa-be-x64-nz-ctz-p ctx d0)
+          (->> (if (fx= r-d src-r) st0 (xa-be-x64-emit (list 163 r-d r-d) st0))
+            (xa-be-x64-emit (list 78 r-d src-r)) (xa-be-x64-store-gpr d0-xloc r-d)))
          ((and (not (fx= r-d 11)) (not (fx= src-r 11)))
           (->> st0
             (xa-be-x64-emit (list 4 11 64))
