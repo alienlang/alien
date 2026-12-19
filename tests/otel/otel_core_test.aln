@@ -204,7 +204,8 @@
                (and (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "a=1\r\nb=2" ""))))
                     (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "" "k=1\r\nb=2"))))
                     (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "a=1,a=2" ""))))
-                    (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "a=1 " ""))))))
+                    (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "a=" ""))))
+                    (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "A=1" ""))))))
               (_ nil))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -997,10 +998,15 @@
          (w2-ref (pw/otel-pb-trace-env-wrap env
                    (cat (pw/otel-pb-encode-span-field (at b2 0))
                      (cat (pw/otel-pb-encode-span-field (at b2 1))
-                          (pw/otel-pb-encode-span-field (at b2 2)))))))
+                          (pw/otel-pb-encode-span-field (at b2 2))))))
+         ;; Unmasked OtelU64 timestamp limb (bit 32 set on hi32) must match slow encoder's 32-bit mask.
+         (sp-unmask (pw/make-otelrawspan tid16 sid8 pid1 1 t t 2 1 "" "congo=t61rcWkgMzE" "GET /api/v1/orders"
+                      (pw/make-otelu64 4294967297 908722176) (pw/make-otelu64 4294967298 908972176) 0 0 0
+                      (vec) (vec) (vec))))
     (and
       (chk "batch-cache-mixed-4attr-byte-parity" (equal w1-fast w1-ref))
-      (chk "batch-cache-all4-static-and-type-switch-parity" (equal w2-fast w2-ref)))))
+      (chk "batch-cache-all4-static-and-type-switch-parity" (equal w2-fast w2-ref))
+      (chk "batch-cache-unmasked-ts-hi32-parity" (fast-matches-slow-span-p sp-unmask)))))
 
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64

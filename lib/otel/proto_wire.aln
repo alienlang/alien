@@ -1586,7 +1586,7 @@
                                              (bytes-u32-at sid 4)))
                              (sn (otelrawspan-start-ns sp))
                              (en (otelrawspan-end-ns sp))
-                             (en-hi (otelu64-hi32 en))
+                             (en-hi (fxand (otelu64-hi32 en) 4294967295))
                              ((s6 !strbuf)
                                (if (and ts-hit has-pid nm-hit (fx= kind (pbbatchcache-kind cache))
                                         (fx= p0 (pbbatchcache-p0 cache)) (fx= p1 (pbbatchcache-p1 cache)))
