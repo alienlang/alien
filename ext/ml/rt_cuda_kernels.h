@@ -1514,15 +1514,15 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cgraph_shutdown_all_prepare(st);
         if (!st->cu.is_capturing && !st->cu.capture_stuck) {
             rt_cu_aux_force_join(st);
-            if (st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
-            if (st->cu.stream) (void)rt_cuda_sync(st);
+            if (!st->poisoned && st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
+            if (!st->poisoned && st->cu.stream) (void)rt_cuda_sync(st);
         }
         /* 1. Destroy every CUDA Graph (and release its pinned/deferred blocks) BEFORE unloading
          *    any PTX module, cuBLAS/cuBLASLt state or side stream that its nodes reference. */
         rt_cgraph_shutdown_all(st);
         /* 2. Side streams (S11 streams_state): drain, restore the default stream. */
         rt_cuda_streams_shutdown(st);
-        if (!st->cu.is_capturing && !st->cu.capture_stuck && st->cu.stream) (void)rt_cuda_sync(st);
+        if (!st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck && st->cu.stream) (void)rt_cuda_sync(st);
         /* 3. Libraries: release engine cuBLASLt caches BEFORE tearing down cuBLAS/cuBLASLt. */
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.qm_teardown) st->cu.qm_teardown(st);

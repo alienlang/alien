@@ -125,6 +125,12 @@ static int run_ffi_smoke(void) {
     int64_t h = at_ffi_create_preset(AT_PRESET_TINY_TEST, AT_MODE_PRETRAIN, 1, 64, 1, 0, AT_CKPT_NONE, 1, 1);
     if (h <= 0) { fprintf(stderr, "[FAIL] ffi create h=%lld\n", (long long)h); return 1; }
     if (at_ffi_init_weights(h, 99) != AT_OK) return 1;
+    /* Forged handle with non-zero high 16 bits MUST fail (no slot aliasing) */
+    int64_t forged_h = h | ((int64_t)1 << 48);
+    if (at_ffi_window_acquire(forged_h) >= 0) return 1;
+    if (at_ffi_destroy(forged_h) == AT_OK) return 1;
+    /* Tiny negative double lr MUST fail closed before float underflow to -0.0f */
+    if (at_ffi_step_synthetic(h, 0, -1e-50, 1) == AT_OK) return 1;
     int64_t tok = at_ffi_window_acquire(h);
     if (tok <= 0) return 1;
     /* Concurrent acquire and destroy while leased MUST fail */
@@ -134,8 +140,10 @@ static int run_ffi_smoke(void) {
     int32_t *tgts = (int32_t *)at_ffi_window_buf_ptr(h, tok, AT_FFI_BUF_TARGETS);
     if (!ids || !tgts) return 1;
     if (at_ffi_window_buf_ptr(h, tok + 1, AT_FFI_BUF_INPUT_IDS) != NULL) return 1;
+    if (at_ffi_window_buf_ptr(forged_h, tok, AT_FFI_BUF_INPUT_IDS) != NULL) return 1;
     for (int i = 0; i < 64; ++i) { ids[i] = i % 1024; tgts[i] = (i + 1) % 1024; }
-    if (at_ffi_commit_window(h, tok, 64, 1e-3, 1) != AT_OK) return 1;
+    /* Non-zero 64-bit sync_after with low 32 bits == 0 MUST still synchronize */
+    if (at_ffi_commit_window(h, tok, 64, 1e-3, ((int64_t)1 << 32)) != AT_OK) return 1;
     double loss = at_ffi_last_metric(h, AT_FFI_METRIC_LOSS);
     if (!isfinite(loss) || loss <= 0.0) return 1;
     if (at_ffi_destroy(h) != AT_OK) return 1;

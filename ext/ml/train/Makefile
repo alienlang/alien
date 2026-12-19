@@ -15,18 +15,29 @@ AR ?= ar
 GENCODE_FLAGS := -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a
 NVCC_FLAGS := -std=c++17 -O3 $(GENCODE_FLAGS) -I$(CUDA_INC) -I. -Xcompiler -fPIC,-Wall,-Wextra
 
-HEADERS := alien_train_cuda.h at_arena_manifest.h at_flash_attn.cuh at_kernels.cuh \
+HEADERS := alien_train_cuda.h at_arena_manifest.h at_train_guards.h at_flash_attn.cuh at_kernels.cuh \
            at_fp8.cuh at_engine_gemm.cuh at_engine_step.cuh at_engine_ffi.cuh
 
-.PHONY: all c11-check spill-gate smoke sanitize aln clean
+.PHONY: all c11-check host-whitebox test-pure-aln test-host spill-gate smoke sanitize aln clean
 
 all: c11-check libalien_train_cuda.a libalien_train_cuda.so test_at_smoke
 
-c11-check: alien_train_cuda.h at_arena_manifest.h
-	@printf '#include "alien_train_cuda.h"\n#include "at_arena_manifest.h"\nint main(void){return 0;}\n' \
+c11-check: alien_train_cuda.h at_arena_manifest.h at_train_guards.h
+	@printf '#include "alien_train_cuda.h"\n#include "at_arena_manifest.h"\n#include "at_train_guards.h"\nint main(void){return 0;}\n' \
 	  | $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -I. -x c - -lm -o .c11_check_bin
 	@rm -f .c11_check_bin
 	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check"
+
+host-whitebox: test_at_host_whitebox.c alien_train_cuda.h at_arena_manifest.h at_train_guards.h
+	$(CC) $(CFLAGS) -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -I. test_at_host_whitebox.c -lm -o .host_whitebox_bin
+	./.host_whitebox_bin
+	@rm -f .host_whitebox_bin
+
+ALIEN_RUN ?= ../../../build/alien-run
+test-pure-aln:
+	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB_DIR) test_pure_aln.aln
+
+test-host: c11-check host-whitebox test-pure-aln
 
 at_engine.o: at_engine.cu $(HEADERS)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v -c at_engine.cu -o $@ 2> .ptxas.log
@@ -67,4 +78,4 @@ aln: libalien_train_cuda.a
 
 clean:
 	rm -f at_engine.o alien_train.o libalien_train_cuda.a libalien_train_cuda.so test_at_smoke \
-	      alien-train alien-train-stripped .ptxas.log .c11_check_bin
+	      alien-train alien-train-stripped .ptxas.log .c11_check_bin .host_whitebox_bin
