@@ -18,7 +18,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import graphql_ast :as ast)
-  (import graphql_print :only (op-word m-defs e-defs k-defs c-defs))
+  (import graphql_print :only (op-word e-defs c-defs))
   (import graphql_validate :only (verr qn validate-core spreads-of op-spreads last-frags))
   (export GqlDoc gqldoc-p GqlOpts gqlopts-p GqlAnalysis gqlanalysis-p
           gql-default-opts gql-opts
@@ -195,23 +195,20 @@
   ;; ASCII NameStart check: '_' or A-Z or a-z.
   (def- g-ns? ((b i64)) -> bool (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (fx= b 95)))
 
-  ;; ASCII NameContinue check: lowercase a-z fast path first (85% of GraphQL identifier bytes), then A-Z, 0-9, '_'.
+  ;; ASCII NameContinue check: A-Z/a-z via single bit-clear, then 0-9 or '_'.
   (def- g-nc? ((b i64)) -> bool
-    (and (fx<= b 122)
-         (or (fx>= b 97)
-             (and (fx>= b 65) (fx<= b 90))
-             (and (fx>= b 48) (fx<= b 57))
-             (fx= b 95))))
+    (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90)))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95)))
 
-  ;; End offset of GraphQL Name starting at i (register-only, zero extra memory load or bounds check).
+  ;; End offset of GraphQL Name starting at i (register-only, single mask check for A-Z/a-z).
   (def- g-name-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n)
-             (let ((b (byte s i)))
-               (and (fx<= b 122)
-                    (or (fx>= b 97)
-                        (and (fx>= b 65) (fx<= b 90))
-                        (and (fx>= b 48) (fx<= b 57))
-                        (fx= b 95)))))
+             (let* ((b (byte s i))
+                    (u (fxand b 223)))
+               (or (and (fx>= u 65) (fx<= u 90))
+                   (and (fx>= b 48) (fx<= b 57))
+                   (fx= b 95))))
       (g-name-end s (fx+ i 1) n)
       i))
 
@@ -314,7 +311,16 @@
            (g-skip-ignored c s (fx+ i 3) n))
           (t (values i ""))))))
 
-  ;; Advances past token ending at end, inline-skipping spaces/newlines via SIMD before falling back to g-skip-ignored.
+  ;; Inline whitespace and comma loop for typical GraphQL separators (space, comma, LF, tab, CR).
+  (def- g-skip-ws-short ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 10) (fx= b 44) (fx= b 9) (fx= b 13))
+          (g-skip-ws-short s (fx+ i 1) n)
+          i))))
+
+  ;; Advances past token ending at end, inline-skipping spaces/commas/newlines and bypassing g-skip-ignored for all non-#/BOM tokens.
   (def- g-adv ((c FastPx) (st i64) (end i64)) -> (values i64 str)
     (let ((tok (fx+ (fxshr st 27) 1)))
       (if (fx> tok (fastpx-tokens c))
@@ -324,16 +330,14 @@
             (values (fxor n (fxshl tok 27)) "")
             (let ((b (byte s end)))
               (cond
-                ((and (fx> b 44) (not (fx= b 239))) (values (fxor end (fxshl tok 27)) ""))
-                ((and (fx= b 32) (fx< (fx+ end 1) n)
-                      (let ((b2 (byte s (fx+ end 1)))) (and (fx> b2 44) (not (fx= b2 239)))))
-                 (values (fxor (fx+ end 1) (fxshl tok 27)) ""))
-                ((or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))
-                 (let ((j (bytes-skip-ws s (fx+ end 1))))
+                ((and (fx> b 32) (not (fx= b 44)) (not (fx= b 35)) (not (fx= b 239)))
+                 (values (fxor end (fxshl tok 27)) ""))
+                ((or (fx= b 32) (fx= b 10) (fx= b 44) (fx= b 9) (fx= b 13))
+                 (let ((j (g-skip-ws-short s (fx+ end 1) n)))
                    (if (fx>= j n)
                      (values (fxor n (fxshl tok 27)) "")
                      (let ((b2 (byte s j)))
-                       (if (and (fx> b2 44) (not (fx= b2 239)))
+                       (if (and (not (fx= b2 35)) (not (fx= b2 239)))
                          (values (fxor j (fxshl tok 27)) "")
                          (bind ((p i64) (err str)) (g-skip-ignored c s j n)
                            (if (fx< p 0) (values -1 err) (values (fxor p (fxshl tok 27)) ""))))))))
@@ -803,9 +807,13 @@
                ((null stk) (values sv st1 cnt1 ""))
                (t (p-value-go c 1 st1 cnt1 d const sv stk)))))))))
 
-  ;; Parses a Value (Value[Const] when const) at nesting level d in O(1) call stack.
+  ;; Parses a Value (Value[Const] when const) at nesting level d, fast-pathing scalars without entering p-value-go.
   (def- p-value ((c FastPx) (st i64) (cnt i64) (d i64) (const bool)) -> (values ast/GVal i64 i64 str)
-    (p-value-go c 0 st cnt d const (no-val) nil))
+    (let* ((pos (g-pos st))
+           (b (if (fx< pos (fastpx-n c)) (byte (fastpx-s c) pos) -1)))
+      (if (or (fx= b 91) (fx= b 123))
+        (p-value-go c 0 st cnt d const (no-val) nil)
+        (p-scalar-val c st cnt const pos b))))
 
   ;; Parses the items of a non-empty (name: value ...) argument list after '('.
   (def- p-arg-items ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GArg)))
@@ -1002,28 +1010,77 @@
                       ((SFInline tc dirs pacc)
                        (p-selset-go c 1 st2 cnt (fx- d 1) pacc (ast/SInline tc dirs sels) rest))))))))
           (p-selset-go c 0 st cnt d acc2 (no-sel) stk)))
-      (bind ((step SelStep) (st1 i64) (cnt1 i64)) (p-sel-step c st cnt d)
-        (match step
-          ((SSErr msg) (values nil -1 0 msg))
-          ((SSLeaf sel) (p-selset-go c 1 st1 cnt1 d acc sel stk))
-          ((SSFieldSub alias name args dirs)
-           (bind ((so i64) (eo str)) (g-open c st1 123 "\"{\"" d)
-             (if (fx< so 0)
-               (values nil -1 0 eo)
-               (let ((cnto (g-nodes+ c cnt1 1)))
-                 (if (fx< cnto 0)
-                   (values nil -1 0 (g-err-limit c (g-pos st1) "max-nodes" (fastpx-nodes c)))
-                   (p-selset-go c 0 so cnto (fx+ d 1) nil (no-sel)
-                     (cons (SFField alias name args dirs acc) stk)))))))
-          ((SSInlineSub tc dirs)
-           (bind ((so i64) (eo str)) (g-open c st1 123 "\"{\"" d)
-             (if (fx< so 0)
-               (values nil -1 0 eo)
-               (let ((cnto (g-nodes+ c cnt1 1)))
-                 (if (fx< cnto 0)
-                   (values nil -1 0 (g-err-limit c (g-pos st1) "max-nodes" (fastpx-nodes c)))
-                   (p-selset-go c 0 so cnto (fx+ d 1) nil (no-sel)
-                     (cons (SFInline tc dirs acc) stk)))))))))))
+      (let* ((s (fastpx-s c))
+             (n (fastpx-n c))
+             (pos (g-pos st))
+             (b (if (fx< pos n) (byte s pos) -1)))
+        (if (and (g-ns? b) (fx>= (g-nodes+ c cnt 2) 0))
+          (let ((e (g-name-end s (fx+ pos 1) n)))
+            (bind ((st1 i64) (e1 str)) (g-adv c st e)
+              (if (fx< st1 0)
+                (values nil -1 0 e1)
+                (let ((cnt1 (g-nodes+ c cnt 2))
+                      (n1 (sub s pos e))
+                      (b1 (g-peek c st1)))
+                  (if (or (fx= b1 58) (fx= b1 40) (fx= b1 64) (fx= b1 123))
+                    (bind ((step SelStep) (st2 i64) (cnt2 i64))
+                          (if (fx= b1 58)
+                            (bind ((stx i64) (ex str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+                              (if (fx< stx 0)
+                                (values (SSErr ex) -1 0)
+                                (let ((cnta (g-alias+ c cnt1)))
+                                  (if (fx< cnta 0)
+                                    (values (SSErr (g-err-limit c (g-pos st1) "max-aliases" (fastpx-aliases c))) -1 0)
+                                    (bind ((n2 str) (st3 i64) (cnt3 i64) (e3 str)) (g-name c stx cnta)
+                                      (if (fx< st3 0) (values (SSErr e3) -1 0) (p-field-step c st3 cnt3 d n1 n2)))))))
+                            (p-field-step c st1 cnt1 d "" n1))
+                      (match step
+                        ((SSErr msg) (values nil -1 0 msg))
+                        ((SSLeaf sel) (p-selset-go c 1 st2 cnt2 d acc sel stk))
+                        ((SSFieldSub alias name args dirs)
+                         (bind ((so i64) (eo str)) (g-open c st2 123 "\"{\"" d)
+                           (if (fx< so 0)
+                             (values nil -1 0 eo)
+                             (let ((cnto (g-nodes+ c cnt2 1)))
+                               (if (fx< cnto 0)
+                                 (values nil -1 0 (g-err-limit c (g-pos st2) "max-nodes" (fastpx-nodes c)))
+                                 (p-selset-go c 0 so cnto (fx+ d 1) nil (no-sel)
+                                   (cons (SFField alias name args dirs acc) stk)))))))
+                        ((SSInlineSub tc dirs)
+                         (bind ((so i64) (eo str)) (g-open c st2 123 "\"{\"" d)
+                           (if (fx< so 0)
+                             (values nil -1 0 eo)
+                             (let ((cnto (g-nodes+ c cnt2 1)))
+                               (if (fx< cnto 0)
+                                 (values nil -1 0 (g-err-limit c (g-pos st2) "max-nodes" (fastpx-nodes c)))
+                                 (p-selset-go c 0 so cnto (fx+ d 1) nil (no-sel)
+                                   (cons (SFInline tc dirs acc) stk)))))))))
+                    (let ((sel (ast/SField "" n1 nil nil nil)))
+                      (if (fx= b1 125)
+                        (p-selset-go c 1 st1 cnt1 d acc sel stk)
+                        (p-selset-go c 0 st1 cnt1 d (cons sel acc) (no-sel) stk))))))))
+          (bind ((step SelStep) (st1 i64) (cnt1 i64)) (p-sel-step c st cnt d)
+            (match step
+              ((SSErr msg) (values nil -1 0 msg))
+              ((SSLeaf sel) (p-selset-go c 1 st1 cnt1 d acc sel stk))
+              ((SSFieldSub alias name args dirs)
+               (bind ((so i64) (eo str)) (g-open c st1 123 "\"{\"" d)
+                 (if (fx< so 0)
+                   (values nil -1 0 eo)
+                   (let ((cnto (g-nodes+ c cnt1 1)))
+                     (if (fx< cnto 0)
+                       (values nil -1 0 (g-err-limit c (g-pos st1) "max-nodes" (fastpx-nodes c)))
+                       (p-selset-go c 0 so cnto (fx+ d 1) nil (no-sel)
+                         (cons (SFField alias name args dirs acc) stk)))))))
+              ((SSInlineSub tc dirs)
+               (bind ((so i64) (eo str)) (g-open c st1 123 "\"{\"" d)
+                 (if (fx< so 0)
+                   (values nil -1 0 eo)
+                   (let ((cnto (g-nodes+ c cnt1 1)))
+                     (if (fx< cnto 0)
+                       (values nil -1 0 (g-err-limit c (g-pos st1) "max-nodes" (fastpx-nodes c)))
+                       (p-selset-go c 0 so cnto (fx+ d 1) nil (no-sel)
+                         (cons (SFInline tc dirs acc) stk)))))))))))))
 
   ;; Parses a non-empty selection set in O(1) call stack; '{' is the current token.
   (def- p-selset ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values (list ast/GSel) i64 i64 str)
@@ -1455,27 +1512,36 @@
   (def (gql-parse a) ((src a)) -> (res/Result GqlDoc str)
     (gql-parse-opts src (gql-default-opts)))
 
-  ;; Prints doc canonically when its exact size fits the max-bytes cap of o; the size pass runs first, so an
-  ;; oversized result is refused before any buffer is allocated.
+  ;; Prints doc canonically in a single cap-checked pass, stopping immediately if output exceeds max-bytes of o.
   (def gql-print-opts ((doc GqlDoc) (o GqlOpts)) -> (res/Result str str)
-    (let* ((so (opts-of o)) (defs (gqldoc-defs doc)) (size (m-defs defs 0 nil 0)) (cap (gqlopts-cap-bytes so)))
-      (if (fx> size cap)
-        (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
-        (let ((out (strbuf-to-str (e-defs defs 0 nil (strbuf-new (if (fx> size 0) size 1))))))
-          (if (fx= (len out) size) (res/Ok out) (res/Err "graphql: internal printer size mismatch"))))))
+    (let* ((so (opts-of o)) (defs (gqldoc-defs doc)) (cap (gqlopts-cap-bytes so)))
+      (cond
+        ((null defs) (res/Ok ""))
+        ((fx<= cap 0) (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")")))
+        (t
+         (let* ((init (if (fx< cap 768) (fx+ cap 1) 768))
+                ((sb !strbuf) (e-defs defs 0 nil cap (strbuf-new init))))
+           (if (or (fx= (strbuf-len sb) 0) (fx> (strbuf-len sb) cap))
+             (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
+             (res/Ok (strbuf-to-str sb))))))))
 
   ;; Prints doc canonically (graphql-js 16 layout, reparsing to an equal document) under the 64 MiB output cap.
   (def gql-print ((doc GqlDoc)) -> (res/Result str str)
     (gql-print-opts doc (gql-default-opts)))
 
   ;; Prints doc with every optional Ignored character removed (equal to graphql-js stripIgnoredCharacters of the
-  ;; canonical print) under the 64 MiB cap, checking the exact size first.
+  ;; canonical print) in a single cap-checked pass under the 64 MiB cap.
   (def gql-print-compact ((doc GqlDoc)) -> (res/Result str str)
-    (let* ((defs (gqldoc-defs doc)) (size (k-defs defs nil nil 0)) (cap (gqlopts-cap-bytes (gql-default-opts))))
-      (if (fx> size cap)
-        (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
-        (let ((out (strbuf-to-str (c-defs defs nil nil (strbuf-new (if (fx> size 0) size 1))))))
-          (if (fx= (len out) size) (res/Ok out) (res/Err "graphql: internal printer size mismatch"))))))
+    (let* ((defs (gqldoc-defs doc)) (cap (gqlopts-cap-bytes (gql-default-opts))))
+      (cond
+        ((null defs) (res/Ok ""))
+        ((fx<= cap 0) (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")")))
+        (t
+         (let* ((init (if (fx< cap 768) (fx+ cap 1) 768))
+                ((sb !strbuf) (c-defs defs nil nil cap (strbuf-new init))))
+           (if (or (fx= (strbuf-len sb) 0) (fx> (strbuf-len sb) cap))
+             (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
+             (res/Ok (strbuf-to-str sb))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Inspection and structural equality
