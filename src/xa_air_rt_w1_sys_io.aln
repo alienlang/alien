@@ -294,9 +294,12 @@
     (routine "rt_w1s_file_str_storage" ((sz i64)) i64 (tailcall "rt_w1s_pfree_large_alloc" sz))
     (parse-s "rt_w1s_str_alloc_large" (($x7 nbytes file_snapshot)) (val) nil
       "(routine\"rt_w1s_str_alloc_large\"(($x7 nbytes file_snapshot))->(val)(if(or(< nbytes 0)(u> nbytes
-  536870888))(progn(call-void\"rt_prim_oob\")(ret(nil))))($x14(== nbytes 0)(data\"rt_d_empty\"))(let*(($x2
-  totb(and(+ nbytes 24)-8)p($x12 file_snapshot(call\"rt_w1s_file_str_storage\"totb)(call\"rt_alloc\"totb)))(
-  pp ptr(i64->ptr p)))($x3 pp 0(or(shl totb 8)16)8 nbytes)($x4 pp(+ 16 nbytes)0)(ret(i64->val(or p 2)))))")
+  536870888))(progn(call-void\"rt_prim_oob\")(ret(nil))))($x14(== nbytes 0)(data\"rt_d_empty\"))(let((totb
+  i64(and(+ nbytes 24)-8)))(impl(wasm32(progn))(portable(if(and(!= file_snapshot 0)(u>= totb 16793600))(let((
+  sr i64(call\"rt_w1s_worker_slab_alloc\"totb 16 nbytes)))(if(!= sr 0)(let((sp i64(and sr -2)))(if(==(and sr
+  1)0)($x4(i64->ptr sp)(+ 16 nbytes)0))(ret(i64->val(or sp 2)))))))))(let*((p i64($x12 file_snapshot(call
+  \"rt_w1s_file_str_storage\"totb)(call\"rt_alloc\"totb)))(pp ptr(i64->ptr p)))($x3 pp 0(or(shl totb 8)16)8
+  nbytes)($x4 pp(+ 16 nbytes)0)(ret(i64->val(or p 2))))))")
     (parse-s "rt_w1s_str_from_buf" (($x7 buf n)) (val) nil
       "(routine\"rt_w1s_str_from_buf\"(($x7 buf n))->(val)($x14(<= n 0)(data\"rt_d_empty\"))(let((out val(if
   (u> n 67108864)(call\"rt_w1s_str_alloc_large\"n 0)(call\"rt_str_alloc\"n))))(memcpy(i64->ptr(+(-(val->i64
@@ -337,7 +340,7 @@
   \"rt_d_empty\"))(ret(call\"rt_w1s_str_from_buf\"sb_i off))))($x23 off rc)))($x9(m(call\"rt_w1s_mmap_anon\"
   67112960 1))($x11(<= m 0)($x45(+ tc 65520)0 0)(sys-void close fd)(call-void\"rt_w1s_io_err\")(ret(nil)))(
   $x45(+ tc 88)0 m)($x45(+ tc 312)0 67112960)(memcpy(i64->ptr m)sbuf off)(while(== 1 1)($x8(rem(- 67108865
-  off)chunk(if(> rem 65536)65536 rem)rc(sys read fd(+ m off)chunk))(if(== rc -4)(continue))($x11(< rc 0)(
+  off)chunk(if(> rem 262144)262144 rem)rc(sys read fd(+ m off)chunk))(if(== rc -4)(continue))($x11(< rc 0)(
   $x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void munmap m 67112960)(sys-void close fd)(
   call-void\"rt_w1s_io_err\")(ret(nil)))(if(== rc 0)(break))($x23 off rc)($x11(> off 67108864)($x45(+ tc 88)
   0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void munmap m 67112960)(sys-void close fd)(call-void
