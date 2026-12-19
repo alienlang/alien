@@ -211,7 +211,7 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
 
 ### 4.1 Motivation & Scope
 
-In loops operating on multiple packed typed vectors of the same kind (for example `acc[0] = acc[0] + v` alongside `out[i] = v * 2.0`, or `out[i] = coeff[0] * x[i] + coeff[1]`), LICM's disjoint-subtag write mask ([`xa-air-licm-wmask-blks`](../src/xa_comp_vecn.aln#L2598)) cannot prove `&acc != &out` or `&coeff != &out`. Consequently, `coeff[0]`/`coeff[1]` are reloaded every iteration (AND block downstream SIMD auto-vectorization), while `acc[0]` suffers per-iteration load-hit-store stalls.
+In loops operating on multiple packed typed vectors of the same kind (for example `acc[0] = acc[0] + v` alongside `out[i] = v * 2.0`, or `out[i] = coeff[0] * x[i] + coeff[1]`), LICM's disjoint-subtag write mask ([`xa-air-licm-wmask-blks`](../src/xa_comp_vecn.aln#L2648)) cannot prove `&acc != &out` or `&coeff != &out`. Consequently, `coeff[0]`/`coeff[1]` are reloaded every iteration (AND block downstream SIMD auto-vectorization), while `acc[0]` suffers per-iteration load-hit-store stalls.
 
 **Wave-2 Scope (Fail-Closed & Verifier-Clean):**
 

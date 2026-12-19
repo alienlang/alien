@@ -2334,7 +2334,7 @@
                   (one-u (or (fx<= u0 1) (fx<= u1 1)))
                   (base-ok (or (and (fx<= u0 1) (fx<= u1 1)) (and one-u (or (fx<= ud 1) (and (fx= k 3) has-s3))) (and (fx= k 3) all-sar3))))
              (cond (base-ok (list 'bin (car s0) (car s1) k nil))
-                   ((and (fx= k 3) (or (fx>= dc 1) (and (fx<= ud 1) (xa-air-opt-sf-imm-cmp8-p insts (fx+ i 1) n d0))))
+                   ((and (fx= k 3) (or has-s3 (and (fx<= ud 1) (xa-air-opt-sf-imm-cmp8-p insts (fx+ i 1) n d0))))
                     (list 'bin (car s0) (car s1) k t))
                    (t nil))))
           ((and (not (null s0)) (not (null c1)) (or (eq t1 'imm-i) (fx= (cdr s0) 3))
@@ -2858,7 +2858,8 @@
 ;; `-O2` post-PTW AIR-L cost-guarded `val (fix)` loop-header unboxing + 2-round cross-block shift factoring + pure cold/exit code sinking.
 (def xa-air-opt-l-shl-factor-fn (fn0)
   (if (not (xa-air-opt-loop-enabled-p fn0)) fn0
-    (let* ((f-base0 (xa-air-opt-l-shl-factor-core fn0))
+    (let* ((fn1 (xa-air-opt-peel-inv-lh-guards-fn fn0))
+           (f-base0 (xa-air-opt-l-shl-factor-core fn1))
            (f-base1 (if (fx< (vec-len (xa-air-fn-blocks f-base0)) 2) f-base0 (xa-air-opt-l-cold-sink-fn f-base0)))
            (f-base (if (eq f-base1 f-base0) f-base1 (xa-air-opt-l-shl-factor-core f-base1)))
            (fb-blks (xa-air-fn-blocks f-base)) (fb-nb (if (vecp fb-blks) (vec-len fb-blks) 0)))

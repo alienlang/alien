@@ -240,8 +240,17 @@
                               (f9 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M10_u8_cap_ceiling"
                                     "zstd_seq.aln" "zstd.aln" "ZstdFrameExtracted" mr
                                     "bench/verify/zstd/ZstdSeqFrameProof.lean" "extracted_next_u8_cap_amortized"
-                                    "(if (fx> dbl 67239936) 67239936 dbl)" "(if (fx> dbl 33554432) 33554432 dbl)")))
-                         (fx+ (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 f7))) (fx+ f8 f9)))))))))
+                                    "(if (fx> dbl 67239936) 67239936 dbl)" "(if (fx> dbl 33554432) 33554432 dbl)"))
+                              (f10 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M11_fse_1280_len_lut"
+                                     "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                     "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_len_code_1280_lut_exact"
+                                     "134218241 150995457" "134218242 150995457"))
+                              (f11 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M12_fse_1280_default_lut"
+                                     "zstd_fse.aln" "zstd_huff.aln" "ZstdFseExtracted" fr
+                                     "bench/verify/zstd/ZstdFseHuffProof.lean" "extracted_default_lut_1280_exact"
+                                     "#(132 262276 8913061" "#(133 262276 8913061")))
+                         (fx+ (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 f7)))
+                              (fx+ (fx+ f8 f9) (fx+ f10 f11))))))))))
          (if (fx= fails 0)
-           (progn (print "[PASS] all 10/10 target-pinned real-production Zstd mutants killed by Lean 4.36.0 proofs") 0)
+           (progn (print "[PASS] all 12/12 target-pinned real-production Zstd mutants killed by Lean 4.36.0 proofs") 0)
            1))))))

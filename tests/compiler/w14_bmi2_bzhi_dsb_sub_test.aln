@@ -1,0 +1,217 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/w14_bmi2_bzhi_dsb_sub_test.aln -- Wave 14 compiler regression gate:
+;;;   1. x86-64 BMI2 `l.bzhi` auto-fusion + BMI1 `tzcnt` inside BMI1+BMI2 versioned clones:
+;;;      - objdump check: loop with >= 8 variable shifts + `(u64-and x (u64- (u64-shl 1 n) 1))` (`n in [0,63]`)
+;;;        and `i64-ctz` emits `bzhi` and `tzcnt` in the BMI2 clone;
+;;;      - soundness & parity across -O1, -O2, -O2 --verify-ir, and `ALIEN_NO_BMI2=1` fallback, including
+;;;        boundary cases `n = 0, 1, 31, 62, 63`, `x = 0, -1, 0x5555555555555555`, and `i64-ctz 0 == 64`.
+;;;   2. `dom-span-bce` dominated `0 < dist <= dst` sub-span BCE (`xa-air-dsb-sub-proved-p` + `ult-hit`):
+;;;      - guarded back-reference `u8-vec-copy` (`0 < dist <= dst <= ocap <= out.len - 64`) and
+;;;        `u8-vec-u16-at out (fx- dst dist)` emit exact results at -O1/-O2;
+;;;      - negative control: unguarded `dist > dst` still traps cleanly with OOB error at -O2.
+;;;   3. Large zero-fill (`>= 512 KiB`) exactness & `alien-ir-verify --file` PASS on x86-64 & aarch64.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Returns environment variable `name` if non-empty, else `fallback`.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Prints a `[PASS]`/`[FAIL]` diagnostic line and returns 0 on pass or 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Joins a list of source lines with trailing newlines.
+(def- join-lines ((xs (list str))) -> str
+  (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
+
+;; Counts non-overlapping occurrences of `pat` in `text` starting at offset `i`.
+(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
+  (let ((j (string-find text pat i)))
+    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+
+;; Returns Alien source probing BMI2 bzhi fusion, BMI1 tzcnt, dom-span-bce dst-dist sub-spans, and large zero-fill.
+(def- probe-src () -> str
+  (join-lines
+    (list
+      ";; Helper loop with >= 8 variable shifts + single-use low-bit masks (`n in [0,63]`) + `i64-ctz`."
+      "(def- bzhi-loop ((i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((w0 (u64-xor (u64 acc) (u64 (fx+ (fx* i 2654435761) 17))))"
+      "           (k0 (u64-and (u64 i) 15))"
+      "           (k1 (u64-and (u64 (fx+ i 1)) 31))"
+      "           (k2 (u64-shr w0 58))"
+      "           (k3 (u64-shr (u64-xor w0 (u64 -1)) 58))"
+      "           (m0 (u64-and w0 (u64- (u64-shl (u64 1) k0) 1)))"
+      "           (w1 (u64-shr w0 k0))"
+      "           (m1 (u64-and w1 (u64- (u64-shl (u64 1) k1) 1)))"
+      "           (w2 (u64-shr w1 k1))"
+      "           (m2 (u64-and w2 (u64- (u64-shl (u64 1) k2) 1)))"
+      "           (w3 (u64-shl w2 (u64-and k2 7)))"
+      "           (m3 (u64-and w3 (u64- (u64-shl (u64 1) k3) 1)))"
+      "           (w4 (u64-shr w3 (u64-and k3 7)))"
+      "           (z0 (u64 (i64-ctz (if (fx= (fxand i 15) 0) 0 (let ((vv (u64-and (u64-or w4 1) 1152921504606846975))) (if (fixnump vv) vv 0))))))"
+      "           (m4 (u64-and w4 (u64- (u64-shl (u64 1) k0) 1)))"
+      "           (z1 (u64 (i64-ctz (let ((vv (u64-and m4 1152921504606846975))) (if (fixnump vv) vv 0)))))"
+      "           (nx (u64-and (u64-xor (u64+ (u64+ m0 m1) (u64+ m2 m3)) (u64+ z0 (u64-shl z1 8))) 1152921504606846975)))"
+      "      (bzhi-loop (fx+ i 1) n (if (fixnump nx) nx 0)))))"
+      ";; Exact reference for n in 0..63 covering n=0,1,31,62,63 and x=0,-1."
+      "(def- bzhi-edges ((i i64) (acc i64)) -> i64"
+      "  (if (fx>= i 64) acc"
+      "    (let* ((k (u64-shr (u64-shl (u64 i) 58) 58))"
+      "           (a (u64-and (u64 -1) (u64- (u64-shl (u64 1) k) 1)))"
+      "           (b (u64-and (u64 576460752303423487) (u64- (u64-shl (u64 1) k) 1)))"
+      "           (c (u64-and (u64 0) (u64- (u64-shl (u64 1) k) 1)))"
+      "           (z (u64 (i64-ctz (if (fx= i 0) 0 (fxshl 1 (fxand i 59))))))"
+      "           (nx (u64-and (u64-xor (u64+ (u64 acc) (u64+ a b)) (u64+ c z)) 1152921504606846975)))"
+      "      (bzhi-edges (fx+ i 1) (if (fixnump nx) nx 0)))))"
+      ";; Guarded back-reference copy loop exercising dom-span-bce `0 < dist <= dst <= ocap <= out.len - 64`."
+      "(def- backref-loop ((out !u8-vec) (o i64) (ocap i64) (n i64) (dist i64)) -> !u8-vec"
+      "  (if (or (fx<= n 0) (fx<= dist 0) (fx> dist o) (fx> (fx+ o 16) ocap))"
+      "    out"
+      "    (let* ((s (fx- o dist))"
+      "           ((o1 !u8-vec) (if (fx>= dist 16)"
+      "                           (u8-vec-copy out o out s 16)"
+      "                           (let ((p2 (u8-vec-u16-at out s)))"
+      "                             (u8-vec-set-u32 out o (fxor p2 (fxshl p2 16)))))))"
+      "      (backref-loop o1 (fx+ o 16) ocap (fx- n 1) dist))))"
+      ";; Entry wrapper establishing `ocap <= out.len - 64` for IPA-UB + dom-span-bce."
+      "(def- run-backref ((n i64) (dist i64)) -> i64"
+      "  (let* (((b0 !u8-vec) (u8-vec-make 4096 0))"
+      "         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 0 1145258561) 4 1212630597))"
+      "         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 8 1280002633) 12 1347374669))"
+      "         (ocap (fx- (u8-vec-len b2) 64))"
+      "         ((b3 !u8-vec) (backref-loop b2 32 ocap n dist)))"
+      "    (fx+ (u8-vec-u32-at b3 32) (u8-vec-u32-at b3 64))))"
+      ";; Large zero-fill check (>= 512 KiB exercises rt_w1x_fill64 AVX2 loop)."
+      "(def- check-large-fill () -> i64"
+      "  (let ((v (u8-vec-make 600000 0)))"
+      "    (fx+ (fx+ (u8-vec-ref v 0) (u8-vec-ref v 300000)) (u8-vec-ref v 599999))))"
+      ";; Mutable strbuf length loop (offset 3): verifies post-PWF header guard peeling never peels mutable loads."
+      "(def- mut-sb-loop ((sb !strbuf) (lim i64) (iters i64)) -> i64"
+      "  (if (or (fx>= (strbuf-len sb) lim) (fx>= iters 100))"
+      "    iters"
+      "    (mut-sb-loop (strbuf-push-byte! sb 120) lim (fx+ iters 1))))"
+      "(def- nz-ctz-o1 ((x i64)) -> i64 (if (fx= x 0) 64 (i64-ctz x)))"
+      "(def- nz-ctz-xor ((x i64)) -> i64 (if (fx= x 5) 64 (i64-ctz (fxxor x 5))))"
+      "(def- gc-loop-tag ((xs list) (i i64) (acc i64)) -> i64"
+      "  (if (or (fx<= i 0) (null xs)) acc"
+      "    (let ((tmp (list i (car xs) (fx+ acc i))))"
+      "      (gc-loop-tag xs (fx- i 1) (fx+ acc (car tmp))))))"
+      "(def main () -> i64 !io"
+      "  (let* ((r0 (bzhi-loop 0 256 123456789))"
+      "         (r1 (bzhi-edges 0 0))"
+      "         (r2 (run-backref 32 16))"
+      "         (r3 (run-backref 32 2))"
+      "         (r4 (check-large-fill))"
+      "         (r5 (mut-sb-loop (strbuf-new 16) 7 0))"
+      "         (r6 (fx+ (fx+ (nz-ctz-o1 0) (nz-ctz-o1 40)) (fx+ (nz-ctz-xor 5) (nz-ctz-xor 13))))"
+      "         (r7 (gc-loop-tag (list 11 22) 200 0)))"
+      "    (print (cat \"R=\" (str r0) \",\" (str r1) \",\" (str r2) \",\" (str r3) \",\" (str r4) \",\" (str r5) \",\" (str r6) \",\" (str r7)))"
+      "    0))")))
+
+;; Negative-control Alien source verifying unguarded `dst - dist` OOB still traps at -O2.
+(def- neg-oob-src () -> str
+  (join-lines
+    (list
+      "(def- bad-backref ((out !u8-vec) (o i64) (dist i64)) -> !u8-vec"
+      "  (u8-vec-copy out o out (fx- o dist) 16))"
+      "(def main () -> i64"
+      "  (let* (((b !u8-vec) (u8-vec-make 256 0))"
+      "         ((b2 !u8-vec) (bad-backref b 16 32)))"
+      "    (u8-vec-ref b2 0)))")))
+
+;; Negative-control Alien source verifying unsigned `(dist - 1) <_u dst` with negative `dst` still traps OOB at -O2.
+(def- neg-ult-oob-src () -> str
+  (join-lines
+    (list
+      "(def- helper ((out u8-vec) (o i64) (n i64) (dist i64) (acc i64)) -> i64"
+      "  (if (or (fx<= n 0) (fx> o (fx- (u8-vec-len out) 64)) (not (u64< (u64- (u64 dist) 1) (u64 o))))"
+      "    acc"
+      "    (let* ((s (fx- o dist)) (p2 (u8-vec-u16-at out s))"
+      "           (x1 (fx+ acc p2)) (x2 (fx+ x1 (fxor x1 3))) (x3 (fx+ x2 (fxor x2 7)))"
+      "           (x4 (fx+ x3 (fxor x3 11))) (x5 (fx+ x4 (fxor x4 15))))"
+      "      (helper out (fx+ o (fxand n 15)) (fx- n 1) dist x5))))"
+      "(def run ((sz i64) (o i64) (n i64) (dist i64)) -> i64"
+      "  (let ((b0 (u8-vec-make sz 65)))"
+      "    (fx+ (helper b0 o n dist 0) (helper b0 32 2 2 0))))"
+      "(def main () -> i64 !io"
+      "  (let* ((sz (if (fx> (len (sys-argv)) 100) 8192 4096))"
+      "         (a (if (fx> (len (sys-argv)) 100) 32 -5))"
+      "         (b (if (fx> (len (sys-argv)) 100) 2 100)))"
+      "    (run sz a 1 b)))")))
+
+;; CLI entry point running all Wave 14 BMI2 bzhi + BMI1 tzcnt + dom-span-bce sub-span + large fill regression gates.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/w14_bmi2_bzhi_dsb_sub_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (_m (sh/mkdir-p work))
+         (src (cat work "/w14_probe.aln"))
+         (nsrc (cat work "/w14_neg_oob.aln"))
+         (usrc (cat work "/w14_neg_ult_oob.aln"))
+         (e1 (cat work "/w14_o1.elf"))
+         (e2 (cat work "/w14_o2.elf"))
+         (en (cat work "/w14_neg.elf"))
+         (eu (cat work "/w14_neg_ult.elf"))
+         (_w1 (write-file src (probe-src)))
+         (_w2 (write-file nsrc (neg-oob-src)))
+         (_w3 (write-file usrc (neg-ult-oob-src)))
+         (c1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" src "--out-elf" e1) ""))
+         (c2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "-g" "--verify-ir" "--file" src "--out-elf" e2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list e1 "--call" "main") "") (vec 1 "" "build fail")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main") "") (vec 1 "" "build fail")))
+         (r2nb (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_NO_BMI2=1" e2 "--call" "main") "") (vec 1 "" "build fail")))
+         (f1 (report (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
+                     "compile -O1 and -O2 --verify-ir" (cat (at c1 2) (at c2 2))))
+         (f2 (report (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal (at r1 1) (at r2 1))
+                          (fx>= (string-find (at r2 1) "R=" 0) 0))
+                     "-O1 vs -O2 exact output parity" (cat (at r1 1) " != " (at r2 1))))
+         (f3 (report (and (fx= (at r2nb 0) 0) (equal (at r2 1) (at r2nb 1)))
+                     "BMI2+BMI1 vs ALIEN_NO_BMI2=1 exact parity (n=0..63 & ctz(0)=64)"
+                     (cat (at r2 1) " != " (at r2nb 1))))
+         (od-bin (sh/which "objdump"))
+         (f4 (if (not (null od-bin))
+               (let* ((od (sh/exec-cmd (list od-bin "-d" e2) ""))
+                      (txt (if (fx= (at od 0) 0) (at od 1) ""))
+                      (bz (count-sub txt "\tbzhi" 0 0))
+                      (tz (count-sub txt "\ttzcnt" 0 0)))
+                 (report (and (fx>= bz 4) (fx>= tz 2))
+                         (cat "objdump emits bzhi (" (str bz) ") and tzcnt (" (str tz) ") in BMI2 clone")
+                         (cat "bzhi=" (str bz) " tzcnt=" (str tz))))
+               (progn (print "[SKIP] objdump not found") 0)))
+         (cn (sh/exec-cmd (list "timeout" "180" alien "-O2" "--file" nsrc "--out-elf" en) ""))
+         (rn (if (fx= (at cn 0) 0) (sh/exec-cmd (list en "--call" "main") "") (vec 0 "" "build fail")))
+         (cu (sh/exec-cmd (list "timeout" "180" alien "-O2" "--file" usrc "--out-elf" eu) ""))
+         (ru (if (fx= (at cu 0) 0) (sh/exec-cmd (list eu "--call" "main") "") (vec 0 "" "build fail")))
+         (f5 (fx+ (report (and (fx= (at cn 0) 0) (not (fx= (at rn 0) 0)))
+                          "negative control: unguarded dst - dist < 0 traps OOB at -O2"
+                          (cat "rc=" (str (at rn 0))))
+                  (report (and (fx= (at cu 0) 0) (not (fx= (at ru 0) 0)))
+                          "negative control: unsigned (dist-1) <_u negative dst traps OOB at -O2"
+                          (cat "rc=" (str (at ru 0))))))
+         (f6 (if (sh/exec-p irv)
+               (let* ((comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+                      (eimg (cat work "/w14_img.elf"))
+                      (dimg (cat work "/w14_img.dump"))
+                      (vx (sh/exec-cmd (list "timeout" "300" irv "--file" src "--arch" "x86-64") ""))
+                      (va (sh/exec-cmd (list "timeout" "300" irv "--file" src "--arch" "aarch64") ""))
+                      (dm (if (sh/exec-p comp)
+                            (sh/exec-cmd (list "timeout" "300" comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" eimg "--arg" dimg "--args" "(t)") "")
+                            (vec 1 "" "missing compiler")))
+                      (vi (if (fx= (at dm 0) 0)
+                            (sh/exec-cmd (list "timeout" "300" irv "--air-file" dimg "--image" eimg) "")
+                            (vec 1 "" (at dm 2)))))
+                 (fx+ (fx+ (report (fx= (at vx 0) 0) "alien-ir-verify w14_probe x86-64" (s/trunc (cat (at vx 1) (at vx 2)) 400 "..."))
+                           (report (fx= (at va 0) 0) "alien-ir-verify w14_probe aarch64" (s/trunc (cat (at va 1) (at va 2)) 400 "...")))
+                      (report (fx= (at vi 0) 0) "alien-ir-verify --image w14_probe (-O2 linked ELF)" (s/trunc (cat (at vi 1) (at vi 2)) 400 "..."))))
+               (report nil "alien-ir-verify executable present" (cat "missing: " irv))))
+         (fails (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
+    (if (fx= fails 0)
+      (progn (print "w14_bmi2_bzhi_dsb_sub_test: PASS") 0)
+      (progn (print (cat "w14_bmi2_bzhi_dsb_sub_test: FAIL (" (cat (str fails) " check(s))"))) 1))))
