@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_data_outbox.aln -- Pure --caps none QueryState + O(1) OutboxState verification
+;;; (enqueue/ack/drain, 1,024-entry eviction, n=100/1000/5000 scaling) PLUS compiled --caps fs,try
+;;; examples/touch_kit_showcase/data_demo.aln --self-test (DurableTier2Sync DiskTxnOk, dtx-err, dtx-fence-err).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import touch.bridges :as br)
+(import touch_kit.data :as kd)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_data_outbox: " msg)) 1)))
+
+;; Test pure QueryState one-shot consumption, monotonic tx_seq guard, reload recovery, and bridge spec.
+(def- test-pure-query () -> i64 !io
+  (let* ((q0 (kd/query-init "notes" "list"))
+         (q1 (kd/query-begin q0))
+         (q-stale (kd/query-apply-result q1 99 10 "wrong-seq"))
+         (q2 (kd/query-apply-result q1 1 10 "v10"))
+         (q-dup (kd/query-apply-result q2 1 11 "dup-reply"))
+         (q3 (kd/query-begin q2))
+         (q-old-tx (kd/query-apply-result q3 2 9 "stale-tx"))
+         (q4 (kd/query-begin q-old-tx))
+         (q-err (kd/query-apply-error q4 3 "disk-busy"))
+         (q-dup-err (kd/query-apply-error q-err 3 "dup-err"))
+         (q5 (kd/query-begin q-err))
+         (q-rel (kd/query-recover-after-reload q5))
+         (bs-ok (match (kd/query-bridge-spec q2 "aql") ((br/BridgeOk sp) (br/bridge-config-clean? sp)) (_ nil))))
+    (chk (and (fx= (kd/querystate-status q-stale) (kd/QUERY-LOADING))
+              (fx= (kd/querystate-status q2) (kd/QUERY-READY))
+              (equal (kd/querystate-data q2) "v10")
+              (not (kd/querystate-req-active q2))
+              (equal (kd/querystate-data q-dup) "v10")
+              (fx= (kd/querystate-last-applied-tx-seq q-old-tx) 10)
+              (equal (kd/querystate-data q-old-tx) "v10")
+              (not (kd/querystate-req-active q-old-tx))
+              (fx= (kd/querystate-status q-err) (kd/QUERY-ERROR))
+              (equal (kd/querystate-error q-dup-err) "disk-busy")
+              (not (kd/querystate-req-active q-rel))
+              (fx= (kd/querystate-status q-rel) (kd/QUERY-READY))
+              bs-ok)
+         "pure QueryState transitions and bridge spec")))
+
+;; Enqueue i..limit-1 into ob to test pending capacity bounds.
+(def- fill-pending ((ob kd/OutboxState) (i i64) (limit i64)) -> kd/OutboxState
+  (if (fx>= i limit) ob
+    (match (kd/outbox-enqueue ob (cat "p-" (str i)) 1 i "put" "v")
+      ((kd/OutboxOk ob1 _) (fill-pending ob1 (fx+ i 1) limit))
+      (_ ob))))
+
+;; Enqueue and immediately ack n operations with prefix pfx in O(n) total time.
+(def- churn-enq-ack ((ob kd/OutboxState) (pfx str) (i i64) (n i64)) -> kd/OutboxState
+  (if (fx>= i n) ob
+    (let ((id (cat pfx (str i))))
+      (match (kd/outbox-enqueue ob id 1 i "put" "v")
+        ((kd/OutboxOk ob1 _)
+         (match (kd/outbox-ack ob1 id)
+           ((kd/OutboxAckOk ob2 _) (churn-enq-ack ob2 pfx (fx+ i 1) n))
+           (_ ob1)))
+        (_ ob)))))
+
+;; Test O(1) enqueue/ack, O(k) FIFO drain, invalid inputs, 256 cap, and 1,024-entry dedup eviction.
+(def- test-pure-outbox () -> i64 !io
+  (let* ((ob0 (kd/outbox-init))
+         (bad-id (match (kd/outbox-enqueue ob0 "" 1 1 "put" "v") ((kd/OutboxErr _ _) t) (_ nil)))
+         (bad-ctrl (match (kd/outbox-enqueue ob0 (cat "a" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 10)) "b") 1 1 "put" "v") ((kd/OutboxErr _ _) t) (_ nil)))
+         (bad-kind (match (kd/outbox-enqueue ob0 "id-1" 1 1 "drop" "v") ((kd/OutboxErr _ _) t) (_ nil)))
+         ;; Enqueue a, b, c, d -> ack middle (b) -> drain must preserve exact FIFO order [a, c, d]
+         (ob1 (match (kd/outbox-enqueue ob0 "a" 1 1 "put" "1") ((kd/OutboxOk x _) x) (_ ob0)))
+         (ob2 (match (kd/outbox-enqueue ob1 "b" 1 2 "put" "2") ((kd/OutboxOk x _) x) (_ ob1)))
+         (ob3 (match (kd/outbox-enqueue ob2 "c" 1 3 "del" "3") ((kd/OutboxOk x _) x) (_ ob2)))
+         (ob4 (match (kd/outbox-enqueue ob3 "d" 1 4 "put" "4") ((kd/OutboxOk x _) x) (_ ob3)))
+         (dup-p (match (kd/outbox-enqueue ob4 "b" 1 2 "put" "2") ((kd/OutboxDup _) t) (_ nil)))
+         (ob5 (match (kd/outbox-ack ob4 "b") ((kd/OutboxAckOk x _) x) (_ ob4)))
+         (dup-a (match (kd/outbox-ack ob5 "b") ((kd/OutboxDup _) t) (_ nil)))
+         (miss-a (match (kd/outbox-ack ob5 "nope") ((kd/OutboxNotFound _) t) (_ nil)))
+         (drained (kd/outbox-drain ob5))
+         (fifo-ok (and (fx= (len drained) 3)
+                       (equal (kd/outboxop-client-op-id (nth 0 drained)) "a")
+                       (equal (kd/outboxop-client-op-id (nth 1 drained)) "c")
+                       (equal (kd/outboxop-client-op-id (nth 2 drained)) "d")))
+         ;; 256 pending cap
+         (full (fill-pending ob0 0 256))
+         (hit-full (match (kd/outbox-enqueue full "p-256" 1 256 "put" "x") ((kd/OutboxFull _) t) (_ nil)))
+         ;; 1,024-entry FIFO dedup eviction
+         (ev0 (churn-enq-ack ob0 "ev-" 0 1))
+         (ev-dup0 (match (kd/outbox-enqueue ev0 "ev-0" 1 0 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
+         (ev1 (churn-enq-ack ev0 "ev-" 1 1025))
+         (ev-keep1 (match (kd/outbox-enqueue ev1 "ev-1" 1 1 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
+         (ev-keep1024 (match (kd/outbox-enqueue ev1 "ev-1024" 1 1024 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
+         (ev-retry0 (match (kd/outbox-enqueue ev1 "ev-0" 1 0 "put" "retry") ((kd/OutboxOk _ _) t) (_ nil))))
+    (chk (and bad-id bad-ctrl bad-kind dup-p dup-a miss-a fifo-ok hit-full
+              ev-dup0 ev-keep1 ev-keep1024 ev-retry0 (fx= (kd/outbox-acked-count ev1) 1024))
+         "pure OutboxState O(1) enqueue/ack, FIFO drain, 256 cap, 1024 eviction")))
+
+;; Run one n-churn scaling trial keeping live unacked anchor-0 and returning elapsed nanoseconds.
+(def- run-scale-trial ((n i64)) -> (pair bool i64) !io
+  (let* ((t0 (sys-time-ns))
+         (ok (match (kd/outbox-enqueue (kd/outbox-init) "anchor-0" 1 0 "put" "keep")
+               ((kd/OutboxOk ob0 _)
+                (let* ((ob1 (churn-enq-ack ob0 (cat "s" (str n) "-") 0 n))
+                       (ops (kd/outbox-drain ob1))
+                       (want-ack (if (fx< n 1024) n 1024)))
+                  (and (fx= (len ops) 1)
+                       (equal (kd/outboxop-client-op-id (car ops)) "anchor-0")
+                       (fx= (kd/outbox-pending-count ob1) 1)
+                       (fx= (kd/outbox-acked-count ob1) want-ack))))
+               (_ nil)))
+         (dt (fx- (sys-time-ns) t0)))
+    (cons ok dt)))
+
+;; Verify n = 100 / 1000 / 5000 O(1) per-op scaling without quadratic blowup.
+(def- test-o1-scaling () -> i64 !io
+  (let* ((r100 (run-scale-trial 100))
+         (r1000 (run-scale-trial 1000))
+         (r5000 (run-scale-trial 5000))
+         (us100 (fx/ (cdr r100) 1000))
+         (us1000 (fx/ (cdr r1000) 1000))
+         (us5000 (fx/ (cdr r5000) 1000))
+         (_ (print (cat "Outbox O(1) scaling: n=100 (" (str us100) "us), n=1000 (" (str us1000) "us), n=5000 (" (str us5000) "us)"))))
+    (chk (and (car r100) (car r1000) (car r5000)
+              ;; 5000 ops is 5x 1000 ops; generous 25x ceiling rules out any O(n^2) regression even on noisy hosts
+              (fx< (cdr r5000) (fx* (if (fx> (cdr r1000) 100000) (cdr r1000) 100000) 25)))
+         "Outbox O(1) scaling across n = 100/1000/5000")))
+
+;; Stage enqueue A (seq=1) + B (seq=2), then out-of-order ACK B (seq=2) before ACK A (seq=1).
+(def- stage-ooo-ack-txn ((tx st/DbTxn) (opA kd/OutboxOp) (opB kd/OutboxOp))
+    -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (match (kd/outbox-stage-txn tx opA "cur-A")
+    ((res/Err e) (dbt/db-err e ""))
+    ((res/Ok tx1)
+     (match (kd/outbox-stage-txn tx1 opB "cur-B")
+       ((res/Err e) (dbt/db-err e ""))
+       ((res/Ok tx2)
+        (match (kd/outbox-stage-ack-txn tx2 opB "cur-ackB")
+          ((res/Err e) (dbt/db-err e ""))
+          ((res/Ok tx3)
+           (match (kd/outbox-stage-ack-txn tx3 opA "cur-ackA")
+             ((res/Err e) (dbt/db-err e ""))
+             ((res/Ok tx4) (res/Ok (cons tx4 t)))))))))))
+
+;; Reopen DurableTier2Sync db at dir and verify next_seq=3 (monotonic) and restored acked dedup history.
+(def- verify-ooo-reopen ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 100000 0 (stor/DurableTier2Sync))
+    ((res/Err _) nil)
+    ((res/Ok dbr)
+     (let* ((pr (kd/outbox-load-from-snap (stor/diskdb-snap dbr)))
+            (obr (car pr))
+            (cur (cdr pr))
+            (dupA (match (kd/outbox-enqueue obr "op-A" 1 10 "put" "x") ((kd/OutboxDup _) t) (_ nil)))
+            (dupB (match (kd/outbox-enqueue obr "op-B" 1 11 "put" "x") ((kd/OutboxDup _) t) (_ nil)))
+            (seqC (match (kd/outbox-enqueue obr "op-C" 1 12 "put" "x")
+                    ((kd/OutboxOk _ o) (kd/outboxop-seq o))
+                    (_ -1)))
+            (_c (stor/disk-db-close dbr)))
+       (and (fx= (kd/outbox-pending-count obr) 0)
+            (fx= (kd/outboxstate-next-seq obr) 3)
+            (fx= (kd/outbox-acked-count obr) 2)
+            (kd/outbox-is-acked? obr "op-A")
+            (kd/outbox-is-acked? obr "op-B")
+            dupA dupB (fx= seqC 3)
+            (equal cur "cur-ackA"))))))
+
+;; Test out-of-order ACK (B then A) + real DurableTier2Sync WAL reopen asserting monotonic next_seq=3 and restored dedup.
+(def- test-out-of-order-ack-and-reopen () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "tk-ooo-ack"
+    (lambda ((dir str)) -> i64
+      (let ((ok
+              (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 100000 0)
+                ((res/Err _) nil)
+                ((res/Ok db0)
+                 (match (stor/disk-db-exec-txn-checked db0
+                          (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                            (match (kd/outbox-init-tables tx)
+                              ((res/Err e) (dbt/db-err e ""))
+                              ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+                   ((stor/DiskTxnErr db1 _) (progn (stor/disk-db-close db1) nil))
+                   ((stor/DiskTxnOk db1 _)
+                    (let* ((ob0 (kd/outbox-init))
+                           (rA (kd/outbox-enqueue ob0 "op-A" 1 10 "put" "{\"k\":1}"))
+                           (obA (match rA ((kd/OutboxOk s _) s) (_ ob0)))
+                           (opA (match rA ((kd/OutboxOk _ o) o) (_ (kd/make-outboxop 0 "" 0 0 "" ""))))
+                           (rB (kd/outbox-enqueue obA "op-B" 1 11 "put" "{\"k\":2}"))
+                           (opB (match rB ((kd/OutboxOk _ o) o) (_ (kd/make-outboxop 0 "" 0 0 "" ""))))
+                           (c1 (stor/disk-db-exec-txn-checked db1
+                                 (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                   (stage-ooo-ack-txn tx opA opB)))))
+                      (match c1
+                        ((stor/DiskTxnErr db2 _) (progn (stor/disk-db-close db2) nil))
+                        ((stor/DiskTxnOk db2 _)
+                         (progn
+                           (stor/disk-db-close db2)
+                           (verify-ooo-reopen dir)))))))))))
+        (chk ok "out-of-order ACK (B then A) + reopen preserves monotonic next_seq=3 and restored dedup")))))
+
+;; Verify lib/touch_kit/data.aln compiles under --caps none AND run compiled --caps fs,try data_demo --self-test.
+(def- test-caps-boundary-and-data-demo () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "tk-data-test"
+    (lambda ((dir str)) -> i64
+      (let* ((pure-src (cat dir "/pure_data_check.aln"))
+             (pure-bin (cat dir "/pure_data_check"))
+             (demo-bin (cat dir "/data_demo"))
+             (_1 (write-file pure-src
+                   (cat "(import touch_kit.data :as kd)\n"
+                        "(def main () -> i64 (kd/outbox-pending-count (kd/outbox-init)))\n")))
+             (r-pure (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none"
+                                        "--file" pure-src "--bin" pure-bin) ""))
+             (r-demo-c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "fs,try"
+                                          "--file" "examples/touch_kit_showcase/data_demo.aln" "--bin" demo-bin) ""))
+             (r-demo-r (if (fx= (at r-demo-c 0) 0)
+                         (sh/exec-cmd (list demo-bin "--self-test") "")
+                         (vec 1 "" "data_demo compile failed")))
+             (_2 (if (fx> (len (at r-demo-r 1)) 0) (print (s/trim (at r-demo-r 1))) nil))
+             (_3 (if (fx> (len (at r-demo-r 2)) 0) (print-err (s/trim (at r-demo-r 2))) nil)))
+        (fx+ (chk (fx= (at r-pure 0) 0)
+                  (cat "touch_kit.data compiles under --strict-types --caps none: " (at r-pure 2)))
+             (fx+ (chk (fx= (at r-demo-c 0) 0)
+                       (cat "data_demo.aln compiles under --strict-types --caps fs,try: " (at r-demo-c 2)))
+                  (chk (and (fx= (at r-demo-r 0) 0)
+                            (s/contains (at r-demo-r 1) "durable+reopen+dtx_err=PASS")
+                            (s/contains (at r-demo-r 1) "post_append_fdatasync_fence=PASS")
+                            (s/contains (at r-demo-r 1) "ooo_ack_reopen=PASS"))
+                       "data_demo.aln --self-test DurableTier2Sync DiskTxnOk + dtx-err + post-append fdatasync fence + ooo_ack_reopen")))))))
+
+;; Entrypoint executing pure QueryState/OutboxState tests, O(1) scaling, OOO ACK reopen, and data_demo self-test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (fx+ (test-pure-query)
+                    (fx+ (test-pure-outbox)
+                         (fx+ (test-o1-scaling)
+                              (fx+ (test-out-of-order-ack-and-reopen)
+                                   (test-caps-boundary-and-data-demo)))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_data_outbox (pure --caps none + O(1) scaling + OOO ACK reopen + data_demo)") 0)
+      (progn (print-err (cat "[FAIL] test_data_outbox: " (str fails) " failures")) 1))))

@@ -1,0 +1,167 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_bundle_admission.aln -- Hardened MIR-Mob fragment admission gate:
+;;; case-folded (CAPS ...), (|caps| ...), #!, empty/truncated fragments, disallowed top-level heads,
+;;; non-Tk/tk- prefixes, ADT <Ctor>/<Ctor>-p/make-<T> collisions on app edit, and app-at-index-0.
+
+(import result :as res)
+(import touch.proto_ids :as p)
+(import touch.inc_compile :as inc)
+(import touch_kit.bundle :as bun)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_bundle_admission: " msg)) 1)))
+
+;; Minimal valid MIR-Mob app source used as index-0 app.aln.
+(def- base-app () -> str
+  (cat "(struct State (n i64))\n"
+       "(def init () -> State (make-State 0))\n"
+       "(def update ((st State) (ev Event)) -> (pair State (list Effect)) (cons st nil))\n"
+       "(def view ((st State)) -> VNode (v-node 4 1 (vec (make-prop 100 \"hi\")) nil nil (default-style) nil))\n"))
+
+;; Minimal valid MIR-Mob fragment defining struct, data ADT, and tk- helper.
+(def- valid-frag () -> str
+  (cat "(struct TkBox (val i64))\n"
+       "(data TkChoice (TkAlpha (x i64)) (TkBeta))\n"
+       "(def tk-box-inc ((b TkBox)) -> i64 (+ (TkBox-val b) 1))\n"))
+
+;; Assert kit-compose-mob-modules fails with expected error code.
+(def- expect-err ((label str) (app str) (frags (list (pair str str))) (want-code i64)) -> i64 !io
+  (match (bun/kit-compose-mob-modules app frags)
+    ((res/Ok _) (chk nil (cat label ": unexpectedly succeeded")))
+    ((res/Err e) (chk (fx= (bun/bundleerr-code e) want-code)
+                      (cat label ": got code=" (str (bun/bundleerr-code e)) " want=" (str want-code)
+                           " msg=" (bun/bundleerr-msg e))))))
+
+;; Test capability smuggling, #!, empty/truncated fragments, disallowed heads, and prefix rules.
+(def- test-admission-rejections () -> i64 !io
+  (let* ((app (base-app))
+         (inv (p/AM-ERR-INVALID))
+         (cap (p/AM-ERR-CAP-DENIED)))
+    (fx+ (expect-err "case-folded (CAPS ...)" app (list (cons "f.aln" "(CAPS native)\n(def tk-a () -> i64 1)")) cap)
+         (fx+ (expect-err "pipe-escaped (|caps| ...)" app (list (cons "f.aln" "(|caps| native)\n(def tk-a () -> i64 1)")) cap)
+              (fx+ (expect-err "pipe-escaped (|CAPS| ...)" app (list (cons "f.aln" "(|CAPS| timer)\n(def tk-a () -> i64 1)")) cap)
+                   (fx+ (expect-err "#! shebang in fragment" app (list (cons "f.aln" "#!/usr/bin/env alien\n(def tk-a () -> i64 1)")) inv)
+                        (fx+ (expect-err "empty fragment" app (list (cons "f.aln" "")) inv)
+                             (fx+ (expect-err "comment-only fragment" app (list (cons "f.aln" ";; only comment\n")) inv)
+                                  (fx+ (expect-err "truncated fragment" app (list (cons "f.aln" "(def tk-a ((x i64)) -> i64 (+ x")) inv)
+                                       (fx+ (expect-err "disallowed (module ...)" app (list (cons "f.aln" "(module bad)")) inv)
+                                            (fx+ (expect-err "disallowed (import ...)" app (list (cons "f.aln" "(import foo)")) inv)
+                                                 (fx+ (expect-err "disallowed (defmacro ...)" app (list (cons "f.aln" "(defmacro tk-m () 1)")) inv)
+                                                      (fx+ (expect-err "non-tk- function prefix" app (list (cons "f.aln" "(def helper () -> i64 1)")) inv)
+                                                           (fx+ (expect-err "non-Tk struct prefix" app (list (cons "f.aln" "(struct MyRec (x i64))")) inv)
+                                                                (fx+ (expect-err "tk- struct prefix rejected" app (list (cons "f.aln" "(struct tk-rec (x i64))")) inv)
+                                                                     (fx+ (expect-err "non-Tk data prefix" app (list (cons "f.aln" "(data MySum (TkOne))")) inv)
+                                                                          (expect-err "non-Tk ADT ctor prefix" app (list (cons "f.aln" "(data TkSum (BadCtor))")) inv)))))))))))))))))
+
+;; Test Pass-1 generated symbol collisions (<Ctor>, <Ctor>-p, make-<T>, <T>-<field>) re-checked on app edit.
+(def- test-pass1-collisions () -> i64 !io
+  (let* ((inv (p/AM-ERR-INVALID))
+         (frags (list (cons "tk_frag.aln" (valid-frag))))
+         ;; Baseline app composes cleanly
+         (f0 (chk (match (bun/kit-compose-mob-modules (base-app) frags) ((res/Ok _) t) ((res/Err _) nil))
+                  "baseline app + valid-frag composes cleanly"))
+         ;; App edited to define colliding symbols against fragment's generated Pass-1 inventory
+         (app-ctor (cat (base-app) "(def TkAlpha ((x i64)) -> i64 x)\n"))
+         (app-ctor-p (cat (base-app) "(def tkalpha-p ((x i64)) -> bool true)\n"))
+         (app-make-t (cat (base-app) "(def make-TkBox ((x i64)) -> i64 x)\n"))
+         (app-t-p (cat (base-app) "(def TkBox-p ((x i64)) -> bool false)\n"))
+         (app-field (cat (base-app) "(def tkbox-val ((x i64)) -> i64 x)\n"))
+         (app-fn (cat (base-app) "(def tk-box-inc ((x i64)) -> i64 x)\n"))
+         ;; Sibling fragment collision on <Ctor>-p and make-<T>
+         (dup-frags (list (cons "a.aln" (valid-frag))
+                          (cons "b.aln" "(data TkOther (TkBeta))")))
+         (dup-mk (list (cons "a.aln" (valid-frag))
+                       (cons "b.aln" "(def tk-ok () -> i64 1)\n(struct TkBox (z i64))"))))
+    (fx+ f0
+         (fx+ (expect-err "app edit collides with <Ctor> TkAlpha" app-ctor frags inv)
+              (fx+ (expect-err "app edit collides with <Ctor>-p tkalpha-p" app-ctor-p frags inv)
+                   (fx+ (expect-err "app edit collides with make-<T> make-TkBox" app-make-t frags inv)
+                        (fx+ (expect-err "app edit collides with <T>-p TkBox-p" app-t-p frags inv)
+                             (fx+ (expect-err "app edit collides with <T>-<field> tkbox-val" app-field frags inv)
+                                  (fx+ (expect-err "app edit collides with tk-fn" app-fn frags inv)
+                                       (fx+ (expect-err "sibling frag collides on <Ctor>" (base-app) dup-frags inv)
+                                            (expect-err "sibling frag collides on struct/make-<T>" (base-app) dup-mk inv)))))))))))
+
+;; Verify app.aln stays at module index 0, fragments sort deterministically, and all 8 real mob/tk_*.aln compile!
+(def- test-order-and-real-compile () -> i64 (!io !fs-ro)
+  (let* ((frags-unsorted
+           (list (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
+                 (cons "tk_device.aln" (read-file "lib/touch_kit/mob/tk_device.aln"))
+                 (cons "tk_sheet.aln" (read-file "lib/touch_kit/mob/tk_sheet.aln"))
+                 (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln"))
+                 (cons "tk_nav.aln" (read-file "lib/touch_kit/mob/tk_nav.aln"))
+                 (cons "tk_media.aln" (read-file "lib/touch_kit/mob/tk_media.aln"))
+                 (cons "tk_list.aln" (read-file "lib/touch_kit/mob/tk_list.aln"))
+                 (cons "tk_icons.aln" (read-file "lib/touch_kit/mob/tk_icons.aln"))))
+         (app (cat "(caps native timer haptic)\n"
+                   "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+                   "  (let ((r (tk-device-haptic (make-TkCapSet 4 1) \"light\")))\n"
+                   "    (cons (make-State (+ (State-n st) 1)) (tk-dev-effects r))))\n"
+                   "(def view ((st State)) -> VNode\n"
+                   "  (let ((th (tk-theme-light)))\n"
+                   "    (tk-root-box 1 th (vec (tk-text-title 2 th \"BundleOK\") (tk-icon 3 \"sparkles\" 320 0 \"ok\")))))\n"))
+         (comp (bun/kit-compose-mob-modules app frags-unsorted))
+         (f1 (chk (match comp
+                    ((res/Ok mods)
+                     (and (fx= (len mods) 9)
+                          (equal (car (nth 0 mods)) "app.aln")
+                          (equal (car (nth 1 mods)) "tk_device.aln")
+                          (equal (car (nth 2 mods)) "tk_forms.aln")
+                          (equal (car (nth 3 mods)) "tk_icons.aln")
+                          (equal (car (nth 4 mods)) "tk_list.aln")
+                          (equal (car (nth 5 mods)) "tk_media.aln")
+                          (equal (car (nth 6 mods)) "tk_nav.aln")
+                          (equal (car (nth 7 mods)) "tk_sheet.aln")
+                          (equal (car (nth 8 mods)) "tk_theme.aln")))
+                    ((res/Err _) nil))
+                  "app.aln preserved at index 0 and 8 real mob fragments sorted deterministically"))
+         (f2 (chk (match (bun/kit-compile-mob-bundle app frags-unsorted)
+                    ((inc/IncOk _ ambc _ _) (fx> (len ambc) 48))
+                    ((inc/IncErr c m)
+                     (progn (print-err (cat "[FAIL] kit-compile-mob-bundle err " (str c) ": " m)) nil)))
+                  "kit-compile-mob-bundle compiles all 8 real lib/touch_kit/mob/tk_*.aln fragments to AMBC")))
+    (fx+ f1 f2)))
+
+;; Build n distinct valid minimal MIR-Mob fragment pairs ("tk_f0.aln" ..) to test fragment cap.
+(def- make-n-frags ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) (reverse acc)
+    (let ((nm (cat "tk_f" (str i) ".aln"))
+          (src (cat "(def tk-f" (str i) " () -> i64 " (str i) ")")))
+      (make-n-frags (fx+ i 1) n (cons (cons nm src) acc)))))
+
+;; Build n distinct valid unnamed MIR-Mob fragment sources to test kit-compose-mob-sources cap.
+(def- make-n-frag-srcs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (make-n-frag-srcs (fx+ i 1) n (cons (cat "(def tk-u" (str i) " () -> i64 " (str i) ")") acc))))
+
+;; Test > 8 fragment cap, duplicate fragment name, and reserved "app.aln" fragment name rejections.
+(def- test-fragment-cap-and-names () -> i64 !io
+  (let* ((app (base-app))
+         (inv (p/AM-ERR-INVALID))
+         (frags-8 (make-n-frags 0 8 nil))
+         (frags-9 (make-n-frags 0 9 nil))
+         (dup-name (list (cons "tk_dup.aln" "(def tk-a () -> i64 1)")
+                         (cons "tk_dup.aln" "(def tk-b () -> i64 2)")))
+         (res-app (list (cons "app.aln" "(def tk-a () -> i64 1)")))
+         (f-8ok (chk (match (bun/kit-compose-mob-modules app frags-8) ((res/Ok _) t) ((res/Err _) nil))
+                     "exactly 8 distinct fragments accepted"))
+         (f-9cap (expect-err "> 8 named fragments rejected" app frags-9 inv))
+         (f-9src (chk (match (bun/kit-compose-mob-sources app (make-n-frag-srcs 0 9 nil))
+                        ((res/Ok _) nil)
+                        ((res/Err e) (fx= (bun/bundleerr-code e) inv)))
+                      "> 8 unnamed fragments rejected by kit-compose-mob-sources"))
+         (f-dup (expect-err "duplicate fragment name rejected" app dup-name inv))
+         (f-res (expect-err "reserved \"app.aln\" fragment name rejected" app res-app inv)))
+    (fx+ f-8ok (fx+ f-9cap (fx+ f-9src (fx+ f-dup f-res))))))
+
+;; Entrypoint executing all bundle admission checks.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((fails (fx+ (test-admission-rejections)
+                    (fx+ (test-pass1-collisions)
+                         (fx+ (test-fragment-cap-and-names) (test-order-and-real-compile))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_bundle_admission (CAPS/|caps|/#!/prefix/Pass-1/cap<=8/dup/app.aln/8-frag AMBC)") 0)
+      (progn (print-err (cat "[FAIL] test_bundle_admission: " (str fails) " failures")) 1))))

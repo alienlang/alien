@@ -1,0 +1,153 @@
+;;; lib/touch_kit/mob/tk_nav.aln -- Self-contained MIR-Mob PresentStack, deep-link matcher, and collapse kernel.
+
+;; Single-consumer collapsing header geometry and scroll offsets (parity with touch_kit.kernel).
+(struct TkCollapseState (expanded-h-q4 i64) (collapsed-h-q4 i64) (header-offset-q4 i64) (feed-scroll-q4 i64) (max-feed-scroll-q4 i64) (geom-gen i64) (jump-gen i64))
+;; Output of one overflow-free tk-collapse-step turn.
+(struct TkCollapseStep (state TkCollapseState) (consumer i64) (header-delta-q4 i64) (feed-delta-q4 i64) (deferred-q4 i64) (discarded-q4 i64))
+;; Deep-link match payload carrying route tag and extracted :id / :slug values.
+(struct TkRouteMatch (matched bool) (route-tag str) (param-id i64) (param-slug str))
+;; Precompiled deep-link pattern entry storing validated segments, segment count, and tag.
+(struct TkRouteEntry (segs (list str)) (n-segs i64) (tag str))
+;; Precompiled validated deep-link route table matching touch_kit.nav/DeepLinkRouter.
+(struct TkRouteTable (valid bool) (routes (vec TkRouteEntry)))
+;; True iff screen-id is within the valid monotonic u32 range [1, 4294967295].
+(def tk-present-id-valid? ((sid i64)) -> bool (and (>= sid 1) (<= sid 4294967295)))
+;; Canonical z-order and depth guard matching touch_kit.kernel/present-can-push?.
+(def tk-present-can-push? ((depth i64) (top-kind i64) (new-kind i64) (has-dup bool)) -> bool
+  (and (>= depth 0) (< depth 8) (not has-dup) (or (= new-kind 1) (= new-kind 2) (= new-kind 3)) (or (= depth 0) (= top-kind 1))))
+;; Reconcile host AM_EV_NAV_POP depth matching touch_kit.kernel/present-pop-depth.
+(def tk-present-pop-depth ((depth i64) (host-depth i64)) -> i64 (mob-min (mob-clamp depth 0 8) (mob-clamp host-depth 0 7)))
+;; Shared compact TkCollapseStep builder applying header and feed deltas onto st.
+(def- tk-cs-move ((st TkCollapseState) (c i64) (h i64) (f i64) (dr i64) (ds i64)) -> TkCollapseStep
+  (make-TkCollapseStep
+    (if (and (= h 0) (= f 0)) st
+      (make-TkCollapseState (TkCollapseState-expanded-h-q4 st) (TkCollapseState-collapsed-h-q4 st)
+        (+ (TkCollapseState-header-offset-q4 st) h) (+ (TkCollapseState-feed-scroll-q4 st) f)
+        (TkCollapseState-max-feed-scroll-q4 st) (TkCollapseState-geom-gen st) (TkCollapseState-jump-gen st)))
+    c h f dr ds))
+;; Overflow-free single-consumer collapsing header step matching touch_kit.kernel/collapse-step.
+(def tk-collapse-step ((st TkCollapseState) (delta-q4 i64)) -> TkCollapseStep
+  (let* ((span (- (TkCollapseState-expanded-h-q4 st) (TkCollapseState-collapsed-h-q4 st)))
+         (hoff (TkCollapseState-header-offset-q4 st)) (fscr (TkCollapseState-feed-scroll-q4 st))
+         (fmax (TkCollapseState-max-feed-scroll-q4 st)))
+    (cond
+      ((= delta-q4 0) (tk-cs-move st 0 0 0 0 0))
+      ((> delta-q4 0)
+       (let ((rem-h (- span hoff)) (rem-f (- fmax fscr)))
+         (cond ((> rem-h 0) (let ((hs (mob-min delta-q4 rem-h))) (tk-cs-move st 1 hs 0 (- delta-q4 hs) 0)))
+               ((> rem-f 0) (let ((fs (mob-min delta-q4 rem-f))) (tk-cs-move st 2 0 fs 0 (- delta-q4 fs))))
+               (t (tk-cs-move st 0 0 0 0 delta-q4)))))
+      ((> fscr 0) (let ((fs (mob-max delta-q4 (- 0 fscr)))) (tk-cs-move st 2 0 fs (- delta-q4 fs) 0)))
+      ((> hoff 0) (let ((hs (mob-max delta-q4 (- 0 hoff)))) (tk-cs-move st 1 hs 0 0 (- delta-q4 hs))))
+      (t (tk-cs-move st 0 0 0 0 delta-q4)))))
+;; Shared byte-slice wrapper keeping inline Wasm32 str-slice-bytes lowering to one site.
+(def- tk-nv-sl ((s str) (a i64) (b i64)) -> str (str-slice-bytes s a b))
+;; Zero-allocation ASCII digit decoder mapping "0".."9" to 0..9 or -1.
+(def- tk-digit-val ((ch str)) -> i64
+  (cond ((str-eq ch "0") 0) ((str-eq ch "1") 1) ((str-eq ch "2") 2) ((str-eq ch "3") 3) ((str-eq ch "4") 4)
+        ((str-eq ch "5") 5) ((str-eq ch "6") 6) ((str-eq ch "7") 7) ((str-eq ch "8") 8) ((str-eq ch "9") 9) (t -1)))
+;; Parse checked positive decimal integer (1..18 digits, no leading zero, <= I_MOB_MAX).
+(def- tk-dl-id-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) (if (> acc 0) acc -1)
+    (let* ((i1 (+ i 1)) (d (tk-digit-val (tk-nv-sl s i i1))))
+      (if (or (< d 0) (> acc (/ (- 288230376151711743 d) 10))) -1 (tk-dl-id-loop s i1 n (+ (* acc 10) d))))))
+;; Checked deep-link :id parser matching touch_kit.kernel/deep-link-parse-pos-id.
+(def tk-dl-parse-pos-id ((s str)) -> i64
+  (let ((n (str-byte-len s)))
+    (if (or (< n 1) (> n 18) (not (= n (str-codepoints s))) (str-eq (tk-nv-sl s 0 1) "0")) -1 (tk-dl-id-loop s 0 n 0))))
+
+;; Zero-allocation 14-way constant-literal str-eq matcher for route segment characters.
+(def- tk-nv-eq14? ((c str) (a str) (b str) (d str) (e str) (f str) (g str) (h str) (i str) (j str) (k str) (l str) (m str) (n str) (o str)) -> bool
+  (cond ((str-eq c a) t) ((str-eq c b) t) ((str-eq c d) t) ((str-eq c e) t) ((str-eq c f) t) ((str-eq c g) t) ((str-eq c h) t)
+        ((str-eq c i) t) ((str-eq c j) t) ((str-eq c k) t) ((str-eq c l) t) ((str-eq c m) t) ((str-eq c n) t) (t (str-eq c o))))
+;; Zero-allocation predicate for core am_codec.c route segment grammar [A-Za-z0-9_-].
+(def- tk-nv-seg-ch? ((c str)) -> bool
+  (cond ((tk-nv-eq14? c "e" "a" "t" "i" "o" "n" "s" "r" "l" "c" "d" "u" "h" "m") t)
+        ((tk-nv-eq14? c "p" "b" "g" "f" "w" "y" "v" "k" "x" "j" "q" "z" "_" "-") t)
+        ((>= (tk-digit-val c) 0) t)
+        ((tk-nv-eq14? c "A" "E" "I" "O" "U" "T" "S" "R" "N" "L" "C" "D" "M" "P") t)
+        (t (let ((z "Z")) (tk-nv-eq14? c "B" "G" "H" "F" "W" "Y" "V" "K" "X" "J" "Q" z z z)))))
+;; Single-pass tail-recursive segment scanner with sound period-1..32 doubling (O(1) stack).
+(def- tk-nv-scan-loop ((s str) (st i64) (i i64) (n i64) (c0 str) (step i64)) -> i64
+  (if (>= i n) i
+    (let* ((c (tk-nv-sl s i (+ i 1)))
+           (k (if (> step 0) (if (<= step 16) (* step 2) step) (- i st)))
+           (adv (cond ((str-eq c c0) (if (and (<= k 32) (<= k (- n i)) (str-eq (tk-nv-sl s i (+ i k)) (tk-nv-sl s st (+ st k)))) k 1))
+                      ((str-eq c "/") 0) ((tk-nv-seg-ch? c) 1) (t -1))))
+      (cond ((> adv 0) (tk-nv-scan-loop s st (+ i adv) n c0 (if (> adv 1) adv 0))) ((= adv 0) i) (t -1)))))
+;; Validate and scan one segment starting at st in O(1) stack, returning end index or -1.
+(def- tk-nv-scan-seg ((s str) (st i64) (n i64) (pat? bool)) -> i64
+  (if (>= st n) -1 (let ((c0 (tk-nv-sl s st (+ st 1)))) (cond ((tk-nv-seg-ch? c0) (tk-nv-scan-loop s st (+ st 1) n c0 0)) ((and pat? (str-eq c0 ":")) (tk-nv-scan-loop s st (+ st 1) n "" 0)) (t -1)))))
+;; Construct an unmatched TkRouteMatch sentinel once to keep Wasm32 code compact.
+(def- tk-nv-no () -> TkRouteMatch (make-TkRouteMatch false "" 0 ""))
+;; Validate route/pattern outer envelope (1..512 B ASCII, leading '/', no trailing '/' when len > 1).
+(def- tk-nv-hdr-ok? ((s str) (n i64)) -> bool (and (>= n 1) (<= n 512) (= n (str-codepoints s)) (str-eq (tk-nv-sl s 0 1) "/") (or (= n 1) (not (str-eq (tk-nv-sl s (- n 1) n) "/")))))
+;; Streaming single-pattern matcher keeping showcase.aot.wasm lean when tk-match-routes is unused.
+(def- tk-match-seg-loop ((pat str) (pn i64) (pi i64) (path str) (rn i64) (ri i64) (tag str) (pid i64) (slug str)) -> TkRouteMatch
+  (cond ((and (>= pi pn) (>= ri rn)) (make-TkRouteMatch t tag pid slug)) ((or (>= pi pn) (>= ri rn)) (tk-nv-no))
+        (t (let ((pe (tk-nv-scan-seg pat pi pn t)) (re (tk-nv-scan-seg path ri rn false)))
+             (if (or (< pe 0) (< re 0)) (tk-nv-no)
+               (let* ((ps (tk-nv-sl pat pi pe)) (rs (tk-nv-sl path ri re)) (is-id (str-eq ps ":id")) (is-sl (str-eq ps ":slug")) (v (if is-id (tk-dl-parse-pos-id rs) pid)))
+                 (if (cond (is-id (>= v 1)) (is-sl (<= (- re ri) 128)) (t (str-eq ps rs)))
+                   (tk-match-seg-loop pat pn (if (< pe pn) (+ pe 1) pn) path rn (if (< re rn) (+ re 1) rn) tag v (if is-sl rs slug)) (tk-nv-no))))))))
+;; Length-first ASCII deep-link single-route matcher (<= 512 B) enforcing core am_codec.c grammar.
+(def tk-match-route ((path str) (pattern str) (route-tag str)) -> TkRouteMatch
+  (let ((rn (str-byte-len path)) (pn (str-byte-len pattern))) (if (and (tk-nv-hdr-ok? path rn) (tk-nv-hdr-ok? pattern pn)) (tk-match-seg-loop pattern pn 1 path rn 1 route-tag 0 "") (tk-nv-no))))
+;; Reverse a segment list into left-to-right order in O(k).
+(def- tk-nv-rev ((xs (list str)) (acc (list str))) -> (list str) (if (nilp xs) acc (tk-nv-rev (cdr xs) (cons (car xs) acc))))
+;; Split validated slash-prefixed route or pattern into segments and count in one O(1)-stack pass.
+(def- tk-nv-split-loop ((s str) (pos i64) (n i64) (pat? bool) (tag str) (k i64) (acc (list str))) -> TkRouteEntry
+  (if (>= pos n) (make-TkRouteEntry (tk-nv-rev acc nil) k tag)
+    (let ((end (tk-nv-scan-seg s pos n pat?)))
+      (if (< end 0) (make-TkRouteEntry nil -1 "")
+        (let ((seg (tk-nv-sl s pos end)))
+          (if (and pat? (str-eq (tk-nv-sl seg 0 1) ":") (not (or (str-eq seg ":id") (str-eq seg ":slug")))) (make-TkRouteEntry nil -1 "")
+            (tk-nv-split-loop s (if (< end n) (+ end 1) n) n pat? tag (+ k 1) (cons seg acc))))))))
+;; Parse and validate a slash-prefixed core-grammar route or pattern (<= 512 B ASCII, n-segs = -1 on error).
+(def- tk-nv-split ((s str) (pat? bool) (tag str)) -> TkRouteEntry
+  (let ((n (str-byte-len s))) (cond ((not (tk-nv-hdr-ok? s n)) (make-TkRouteEntry nil -1 "")) ((= n 1) (make-TkRouteEntry nil 0 tag)) (t (tk-nv-split-loop s 1 n pat? tag 0 nil)))))
+;; Match pre-validated pattern segments against pre-validated path segments without rescanning path bytes.
+(def- tk-nv-match-segs ((ps (list str)) (rs (list str)) (tag str) (pid i64) (slug str)) -> TkRouteMatch
+  (cond ((and (nilp ps) (nilp rs)) (make-TkRouteMatch t tag pid slug)) ((or (nilp ps) (nilp rs)) (tk-nv-no))
+        (t (let ((p (car ps)) (r (car rs)))
+             (cond ((str-eq p ":id") (let ((v (tk-dl-parse-pos-id r))) (if (< v 1) (tk-nv-no) (tk-nv-match-segs (cdr ps) (cdr rs) tag v slug))))
+                   ((str-eq p ":slug") (if (> (str-byte-len r) 128) (tk-nv-no) (tk-nv-match-segs (cdr ps) (cdr rs) tag pid r)))
+                   ((str-eq p r) (tk-nv-match-segs (cdr ps) (cdr rs) tag pid slug)) (t (tk-nv-no)))))))
+;; Return segment precedence rank (literal=3 > :id=2 > :slug=1) matching nav.aln/pat-ranks.
+(def- tk-nv-rank ((seg str)) -> i64 (cond ((str-eq seg ":id") 2) ((str-eq seg ":slug") 1) (t 3)))
+;; Compare two equal-length pattern segment lists lexicographically by precedence rank.
+(def- tk-nv-ranks-gt? ((a (list str)) (b (list str))) -> bool
+  (cond ((or (nilp a) (nilp b)) false) ((> (tk-nv-rank (car a)) (tk-nv-rank (car b))) t) ((< (tk-nv-rank (car a)) (tk-nv-rank (car b))) false) (t (tk-nv-ranks-gt? (cdr a) (cdr b)))))
+;; Check whether patterns[i] duplicates any earlier pattern (strictly bounded m <= 32 -> <= 496 comparisons).
+(def- tk-nv-dup-before? ((pats (vec str)) (p str) (j i64) (i i64)) -> bool (cond ((>= j i) false) ((str-eq (vec-get pats j) p) t) (t (tk-nv-dup-before? pats p (+ j 1) i))))
+;; Validate all <= 32 patterns once, reject duplicates, and accumulate precompiled TkRouteEntry entries.
+(def- tk-nv-compile-loop ((pats (vec str)) (tags (vec str)) (i i64) (m i64) (acc (vec TkRouteEntry))) -> TkRouteTable
+  (if (>= i m) (make-TkRouteTable t acc)
+    (let* ((pat (vec-get pats i)) (e (tk-nv-split pat t (vec-get tags i))))
+      (if (or (< (TkRouteEntry-n-segs e) 0) (tk-nv-dup-before? pats pat 0 i)) (make-TkRouteTable false (vec)) (tk-nv-compile-loop pats tags (+ i 1) m (vec-push acc e))))))
+;; Maximum total raw pattern bytes admitted by tk-compile-routes (guarantees < 500k fuel even on raw tk-match-routes with 512 B 0%-cache path).
+(def tk-max-route-table-bytes () -> i64 640)
+;; Check total raw pattern bytes across patterns[i..m) in O(m) before character scanning.
+(def- tk-nv-bytes-ok? ((pats (vec str)) (i i64) (m i64) (acc i64)) -> bool
+  (cond ((> acc (tk-max-route-table-bytes)) false) ((>= i m) t) (t (tk-nv-bytes-ok? pats (+ i 1) m (+ acc (str-byte-len (vec-get pats i)))))))
+;; Precompile <= 32 deep-link patterns (<= 640 total bytes) once into a validated TkRouteTable.
+(def tk-compile-routes ((patterns (vec str)) (tags (vec str))) -> TkRouteTable
+  (let ((m (vec-len patterns))) (if (or (> m 32) (not (= m (vec-len tags))) (not (tk-nv-bytes-ok? patterns 0 m 0))) (make-TkRouteTable false (vec)) (tk-nv-compile-loop patterns tags 0 m (vec)))))
+;; Match pre-split path segments against precompiled TkRouteTable entries without revalidating patterns.
+(def- tk-nv-tbl-loop ((rs (list str)) (rk i64) (routes (vec TkRouteEntry)) (i i64) (m i64) (best TkRouteMatch) (best-ps (list str))) -> TkRouteMatch
+  (if (>= i m) best
+    (let ((e (vec-get routes i)))
+      (if (not (= (TkRouteEntry-n-segs e) rk)) (tk-nv-tbl-loop rs rk routes (+ i 1) m best best-ps)
+        (let* ((ps (TkRouteEntry-segs e)) (cand (tk-nv-match-segs ps rs (TkRouteEntry-tag e) 0 ""))
+               (win (and (TkRouteMatch-matched cand) (or (not (TkRouteMatch-matched best)) (tk-nv-ranks-gt? ps best-ps)))))
+          (tk-nv-tbl-loop rs rk routes (+ i 1) m (if win cand best) (if win ps best-ps)))))))
+;; Match path against a precompiled TkRouteTable (validates path once, zero pattern revalidation).
+(def tk-route-table-match ((tbl TkRouteTable) (path str)) -> TkRouteMatch
+  (if (not (TkRouteTable-valid tbl)) (tk-nv-no)
+    (let ((re (tk-nv-split path false "")))
+      (if (< (TkRouteEntry-n-segs re) 0) (tk-nv-no) (let ((routes (TkRouteTable-routes tbl))) (tk-nv-tbl-loop (TkRouteEntry-segs re) (TkRouteEntry-n-segs re) routes 0 (vec-len routes) (tk-nv-no) nil))))))
+;; Validate & split path and <= 32 patterns, rejecting overlaps, and match with literal > :id > :slug precedence.
+(def tk-match-routes ((path str) (patterns (vec str)) (tags (vec str))) -> TkRouteMatch (tk-route-table-match (tk-compile-routes patterns tags) path))
+;; Build a screen container VNode carrying AM_PROP_NAV_TRANSITION (21) and chrome:root.
+(def tk-screen ((key i64) (bg-rgba i64) (transition i64) (children (vec VNode))) -> VNode
+  (v-node 1 key (vec (make-prop 1 bg-rgba) (make-prop 12 1) (make-prop 21 (mob-clamp transition 0 2)) (make-prop 104 "chrome:root")) nil children (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 3 0 255) nil))
