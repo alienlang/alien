@@ -1161,6 +1161,42 @@ MLM_COLD_UNITS := ampk_tier_scalar ampk_tiers ampk_cpu ampk_validate ampk_plan a
 MLM_COLD_FLAGS := -Oz
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
+.PHONY: verify-diffusion check-diffusion
+verify-diffusion: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/diffusion/DiffusionProofs.lean; \
+	if [ -x build/ml-diffusion-host/test_aln_wave1 ] && [ ! ext/ml/diffusion/diff_slab.aln -nt build/ml-diffusion-host/test_aln_wave1 ]; then \
+	  TMP_OL=$$(mktemp -d); trap 'rm -rf "$$TMP_OL"' EXIT; \
+	  lean -o "$$TMP_OL/DiffusionProofs.olean" bench/verify/diffusion/DiffusionProofs.lean; \
+	  LEAN_PATH="$$TMP_OL" lean ext/ml/diffusion/DiffusionEvalDriver.lean > "$$TMP_OL/lean_slab.txt"; \
+	  build/ml-diffusion-host/test_aln_wave1 dump-slab > "$$TMP_OL/aln_slab.txt"; \
+	  diff -u "$$TMP_OL/lean_slab.txt" "$$TMP_OL/aln_slab.txt"; \
+	  echo "[OK] Lean 4 == Pure-Alien diff_slab.aln byte-for-byte match (6/6 cases)"; \
+	else \
+	  echo "[SKIP] diff_slab.aln differential check (run 'make check-diffusion' to build/run host tests)"; \
+	fi
+
+HOST_CXX ?= clang++
+
+check-diffusion: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	if command -v $(HOST_CXX) >/dev/null 2>&1; then \
+	  $(MAKE) -C ext/ml/diffusion HOST_CXX=$(HOST_CXX) test-host; \
+	else \
+	  echo "[SKIP] check-diffusion test-host: $(HOST_CXX) not found in PATH"; \
+	fi; \
+	if command -v cc >/dev/null 2>&1; then \
+	  $(MAKE) -C ext/ml/diffusion test-aln test-interpose; \
+	else \
+	  echo "[SKIP] check-diffusion test-aln/test-interpose: cc not found in PATH"; \
+	fi; \
+	if command -v lean >/dev/null 2>&1; then \
+	  $(MAKE) --no-print-directory verify-diffusion; \
+	else \
+	  echo "[SKIP] check-diffusion Lean 4 proofs: lean not found in PATH"; \
+	fi; \
+	echo "[OK] check-diffusion finished"
 .PHONY: ml-mobile-runtime test-ml-mobile verify-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
@@ -2168,8 +2204,8 @@ check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
-	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-alienfs verify-os-whole-access verify-alienvault verify-otel
+	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync check-diffusion
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
@@ -2313,7 +2349,7 @@ verify-vlm: build/alien-compiler build/alien build/alien-run
 	fi
 
 
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

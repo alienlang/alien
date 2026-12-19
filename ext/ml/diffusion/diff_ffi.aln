@@ -1,0 +1,413 @@
+;;; ext/ml/diffusion/diff_ffi.aln -- Pure-Alien typed C-ABI bindings to libalien_diffusion_cuda.so.
+;;; Zero Python, zero IPC, zero C bridge glue. Packs AdRunConfig / AdSlabPlan / AdScheduleTables
+;;; directly from diff_slab.aln & diff_scheduler.aln into exact byte-verified C-ABI buffers.
+
+(module diff_ffi
+  (import diff_slab :as slab)
+  (import diff_scheduler :as sched)
+  (import ml.bin_codec :as bc)
+
+  (export ad-abi-version ad-arch-flux ad-arch-dit
+          ad-sched-flow-euler ad-sched-ddim ad-sched-dpm2m
+          ad-quant-bf16 ad-state-bf16 ad-state-fp32
+          ad-cond-bit-z0 ad-cond-bit-flux-pair ad-cond-bit-dit-class
+          ad-slot-lat-f32 ad-slot-raw-model-out ad-slot-cfg-eps ad-slot-dpm-prev-x0
+          ad-slot-prompt-embeds ad-slot-pooled-embeds ad-slot-vae-f32 ad-slot-rgb8
+          ad-stat-weight-bytes ad-stat-work-slab-bytes ad-stat-peak-vram-bytes
+          ad-stat-graph-nodes ad-stat-autotune-shapes
+          ad-stat-load-ms ad-stat-plan-select-ms ad-stat-graph-capture-ms
+          ad-stat-text-encode-ms ad-stat-step-ms ad-stat-denoise-ms
+          ad-stat-vae-ms ad-stat-e2e-ms
+          ModelCfg make-modelcfg modelcfg-arch modelcfg-has-te modelcfg-num-layers
+          modelcfg-num-single-layers modelcfg-num-heads modelcfg-head-dim modelcfg-hidden-dim
+          modelcfg-guidance-embeds modelcfg-use-dyn-shift modelcfg-base-img-seq modelcfg-max-img-seq
+          modelcfg-sched-shift modelcfg-sched-base-shift modelcfg-sched-max-shift modelcfg-weight-bytes
+          ad-create ad-destroy ad-get-model-config ad-prepare-run
+          ad-encode-text ad-load-cond ad-set-latents-f32 ad-set-class-ids
+          ad-run-e2e ad-run-step ad-run-vae ad-copy-rgb8
+          ad-get-stat-i64 ad-get-stat-f64 ad-last-error ad-read-model-file)
+
+  (def ad-abi-version () -> i64 1)
+  (def ad-arch-flux   () -> i64 0)
+  (def ad-arch-dit    () -> i64 1)
+  (def ad-sched-flow-euler () -> i64 0)
+  (def ad-sched-ddim       () -> i64 1)
+  (def ad-sched-dpm2m      () -> i64 2)
+  (def ad-quant-bf16  () -> i64 0)
+  (def ad-state-bf16  () -> i64 0)
+  (def ad-state-fp32  () -> i64 1)
+  (def ad-cond-bit-z0        () -> i64 1)
+  (def ad-cond-bit-flux-pair () -> i64 2)
+  (def ad-cond-bit-dit-class () -> i64 4)
+
+  (def ad-slot-lat-f32       () -> i64 0)
+  (def ad-slot-raw-model-out () -> i64 1)
+  (def ad-slot-cfg-eps       () -> i64 2)
+  (def ad-slot-dpm-prev-x0   () -> i64 3)
+  (def ad-slot-prompt-embeds () -> i64 4)
+  (def ad-slot-pooled-embeds () -> i64 5)
+  (def ad-slot-vae-f32       () -> i64 6)
+  (def ad-slot-rgb8          () -> i64 7)
+
+  (def ad-stat-weight-bytes    () -> i64 0)
+  (def ad-stat-work-slab-bytes () -> i64 1)
+  (def ad-stat-peak-vram-bytes () -> i64 2)
+  (def ad-stat-graph-nodes     () -> i64 3)
+  (def ad-stat-autotune-shapes () -> i64 4)
+  (def ad-stat-load-ms          () -> i64 100)
+  (def ad-stat-plan-select-ms   () -> i64 101)
+  (def ad-stat-graph-capture-ms () -> i64 102)
+  (def ad-stat-text-encode-ms   () -> i64 103)
+  (def ad-stat-step-ms          () -> i64 104)
+  (def ad-stat-denoise-ms       () -> i64 105)
+  (def ad-stat-vae-ms           () -> i64 106)
+  (def ad-stat-e2e-ms           () -> i64 107)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free   "free"   ((p c-ptr)) -> void)
+
+  (extern-c c-ad-create "ad_ffi_create"
+            ((dir c-str) (arch i32) (quant i32) (load-te i32) (vram i64) (out-h c-ptr)) -> i32)
+  (extern-c c-ad-destroy "ad_ffi_destroy" ((h i64)) -> i32)
+  (extern-c c-ad-get-mc "ad_ffi_get_model_config" ((h i64) (out-cfg c-ptr)) -> i32)
+  (extern-c c-ad-prepare "ad_ffi_prepare_run"
+            ((h i64) (rc c-ptr) (sc c-ptr) (pl c-ptr)) -> i32)
+  (extern-c c-ad-encode-text "ad_ffi_encode_text"
+            ((h i64) (bs i32) (clip-ids c-ptr) (clip-len i32) (t5-ids c-ptr) (t5-len i32)) -> i32)
+  (extern-c c-ad-load-cond "ad_ffi_load_cond_safetensors"
+            ((h i64) (path c-str) (mask u32)) -> i32)
+  (extern-c c-ad-set-latents "ad_ffi_set_latents_host"
+            ((h i64) (z0 c-ptr) (nelems i64)) -> i32)
+  (extern-c c-ad-set-class-ids "ad_ffi_set_class_ids"
+            ((h i64) (ids c-ptr) (bs i32)) -> i32)
+  (extern-c c-ad-run-e2e  "ad_ffi_run_e2e"  ((h i64)) -> i32)
+  (extern-c c-ad-run-step "ad_ffi_run_step" ((h i64) (step-idx i32) (apply-upd i32)) -> i32)
+  (extern-c c-ad-run-vae  "ad_ffi_run_vae"  ((h i64)) -> i32)
+  (extern-c c-ad-copy-out "ad_ffi_copy_tensor_out"
+            ((h i64) (slot i32) (dst c-ptr) (nbytes i64)) -> i32)
+  (extern-c c-ad-stat-i64 "ad_ffi_get_stat_i64" ((h i64) (sid i32) (out c-ptr)) -> i32)
+  (extern-c c-ad-stat-f64 "ad_ffi_get_stat_f64" ((h i64) (sid i32) (out c-ptr)) -> i32)
+  (extern-c c-ad-last-err "ad_ffi_last_error" ((h i64) (dst c-ptr) (cap i64)) -> i32)
+  (extern-c c-ad-read-file "ad_ffi_read_model_file"
+            ((dir c-str) (sub c-str) (leaf c-str) (max-b i64) (dst c-ptr) (cap i64) (out-len c-ptr)) -> i32)
+
+  (struct ModelCfg
+    (arch i64)
+    (has-te i64)
+    (num-layers i64)
+    (num-single-layers i64)
+    (num-heads i64)
+    (head-dim i64)
+    (hidden-dim i64)
+    (guidance-embeds i64)
+    (use-dyn-shift i64)
+    (base-img-seq i64)
+    (max-img-seq i64)
+    (sched-shift f64)
+    (sched-base-shift f64)
+    (sched-max-shift f64)
+    (weight-bytes i64))
+
+  ;; Little-endian scalar writers/readers into raw C memory
+  (def- write-u32! ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (let ((s (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxand v 4294967295)))))
+      (ffi-write-bytes (fx+ dst off) 4 s)
+      0))
+
+  (def- write-f32! ((dst i64) (off i64) (v f64)) -> i64 !ffi
+    (write-u32! dst off (sched/f32-bits-u32 v)))
+
+  (def- write-u64! ((dst i64) (off i64) (v i64)) -> i64 !ffi
+    (ffi-write-i64 dst off v)
+    0)
+
+  (def- read-u32 ((src i64) (off i64)) -> i64 !ffi
+    (let* ((b0 (ffi-read-u8 src off))
+           (b1 (ffi-read-u8 src (fx+ off 1)))
+           (b2 (ffi-read-u8 src (fx+ off 2)))
+           (b3 (ffi-read-u8 src (fx+ off 3))))
+      (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+
+  (def- read-i32 ((src i64) (off i64)) -> i64 !ffi
+    (let ((u (read-u32 src off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  (def- read-f64 ((src i64) (off i64)) -> f64 !ffi
+    (bc/bits-to-f64 (cons (read-u32 src off) (read-u32 src (fx+ off 4)))))
+
+  (def ad-last-error ((h i64)) -> str !ffi
+    (let ((buf (c-calloc 1 512)))
+      (if (fx= buf 0) "oom"
+        (let* ((_ (c-ad-last-err h buf 512))
+               (s (ffi-read-cstr buf 512)))
+          (c-free buf)
+          (if (null s) "" s)))))
+
+  (def ad-create ((dir str) (arch i64) (quant i64) (load-te i64) (vram i64)) -> (pair i64 i64) !ffi
+    (let ((cell (c-calloc 1 8)))
+      (if (fx= cell 0) (cons -4 0)
+        (let* ((rc (c-ad-create dir arch quant load-te vram cell))
+               (h (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
+          (c-free cell)
+          (cons rc h)))))
+
+  (def ad-destroy ((h i64)) -> i64 !ffi
+    (if (fx= h 0) 0 (c-ad-destroy h)))
+
+  (def ad-get-model-config ((h i64)) -> (pair i64 ModelCfg) !ffi
+    (let ((buf (c-calloc 1 224)))
+      (if (fx= buf 0)
+        (cons -4 (make-modelcfg 0 0 0 0 0 0 0 0 0 0 0 0.0 0.0 0.0 0))
+        (let* ((rc (c-ad-get-mc h buf))
+               (mc (make-modelcfg
+                     (read-i32 buf 4)
+                     (read-i32 buf 12)
+                     (read-i32 buf 16)
+                     (read-i32 buf 20)
+                     (read-i32 buf 24)
+                     (read-i32 buf 28)
+                     (read-i32 buf 32)
+                     (read-i32 buf 72)
+                     (read-i32 buf 160)
+                     (read-i32 buf 164)
+                     (read-i32 buf 168)
+                     (read-f64 buf 192)
+                     (read-f64 buf 200)
+                     (read-f64 buf 208)
+                     (ffi-read-i64 buf 216))))
+          (c-free buf)
+          (cons rc mc)))))
+
+  (def- write-f32-pvec! ((dst i64) (base-off i64) (idx i64) (n i64) (xs (pvec f64))) -> i64 !ffi
+    (if (fx>= idx n) idx
+      (progn
+        (write-f32! dst (fx+ base-off (fx* idx 4)) (pvec-ref xs idx))
+        (write-f32-pvec! dst base-off (fx+ idx 1) n xs))))
+
+  (def- write-i32-pvec! ((dst i64) (base-off i64) (idx i64) (n i64) (xs (pvec i64))) -> i64 !ffi
+    (if (fx>= idx n) idx
+      (progn
+        (write-u32! dst (fx+ base-off (fx* idx 4)) (pvec-ref xs idx))
+        (write-i32-pvec! dst base-off (fx+ idx 1) n xs))))
+
+  (def- write-f32-list! ((dst i64) (base-off i64) (idx i64) (xs (list f64))) -> i64 !ffi
+    (if (null xs) idx
+      (progn
+        (write-f32! dst (fx+ base-off (fx* idx 4)) (car xs))
+        (write-f32-list! dst base-off (fx+ idx 1) (cdr xs)))))
+
+  (def- write-i32-list! ((dst i64) (base-off i64) (idx i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs) idx
+      (progn
+        (write-u32! dst (fx+ base-off (fx* idx 4)) (car xs))
+        (write-i32-list! dst base-off (fx+ idx 1) (cdr xs)))))
+
+  (def- write-slab-regions! ((dst i64) (idx i64) (max-regs i64) (regs (list slab/SlabRegion))) -> i64 !ffi
+    (if (or (null regs) (fx>= idx max-regs)) idx
+      (let* ((r (car regs))
+             (off (fx+ 16 (fx* idx 24))))
+        (write-u32! dst off (slab/slabregion-id r))
+        (write-u32! dst (fx+ off 4) (slab/slabregion-phase r))
+        (write-u64! dst (fx+ off 8) (slab/slabregion-offset r))
+        (write-u64! dst (fx+ off 16) (slab/slabregion-size r))
+        (write-slab-regions! dst (fx+ idx 1) max-regs (cdr regs)))))
+
+  (def- in-range ((v i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= v lo) (fx<= v hi)))
+
+  ;; Pack AdRunConfig (56 B), AdScheduleTables (15384 B), AdSlabPlan (1168 B) and call ad_ffi_prepare_run.
+  ;; Strictly bounds-checks all scalar domains (zero 64->32 narrowing wrap) and ABI vector/list lengths!
+  (def ad-prepare-run ((h i64) (height i64) (width i64) (bs i64) (txt-len i64) (nsteps i64)
+                       (skind i64) (sdtype i64) (use-graph i64) (det-plan i64)
+                       (cfg-scale f64) (guid-scale f64)
+                       (sc sched/ScheduleResult) (pl slab/SlabPlan)) -> i64 !ffi
+    (let* ((sc-n (sched/scheduleresult-num-steps sc))
+           (sv (sched/scheduleresult-sigmas sc))
+           (tv (sched/scheduleresult-timesteps sc))
+           (ov (sched/scheduleresult-step-order sc))
+           (av (sched/scheduleresult-alpha-t sc))
+           (gv (sched/scheduleresult-sigma-t sc))
+           (iv (sched/scheduleresult-inv-alpha sc))
+           (so (sched/scheduleresult-sigma-over-alpha sc))
+           (da (sched/scheduleresult-ddim-a-prev sc))
+           (db (sched/scheduleresult-ddim-b-prev sc))
+           (sr (sched/scheduleresult-dpm-sigma-ratio sc))
+           (ae (sched/scheduleresult-dpm-alpha-expm1 sc))
+           (ir (sched/scheduleresult-dpm-inv-r sc))
+           (c0 (sched/scheduleresult-dpm-c0 sc))
+           (c1 (sched/scheduleresult-dpm-c1 sc))
+           (c2 (sched/scheduleresult-dpm-c2 sc))
+           (nregs (len (slab/slabplan-regions pl))))
+      (if (or (not (in-range height 64 4096))
+              (not (in-range width 64 4096))
+              (not (in-range bs 1 64))
+              (not (in-range txt-len 0 4096))
+              (not (in-range nsteps 1 256))
+              (not (in-range skind 0 2))
+              (not (in-range sdtype 0 1))
+              (not (in-range use-graph 0 1))
+              (not (in-range det-plan 0 1))
+              (not (fx= sc-n nsteps))
+              (fx> (pvec-len sv) 257) (fx> (pvec-len tv) 256) (fx> (pvec-len ov) 256)
+              (fx> (pvec-len av) 256) (fx> (pvec-len gv) 256) (fx> (pvec-len iv) 256)
+              (fx> (pvec-len so) 256) (fx> (pvec-len da) 256) (fx> (pvec-len db) 256)
+              (fx> (pvec-len sr) 256) (fx> (pvec-len ae) 256) (fx> (pvec-len ir) 256)
+              (fx> (pvec-len c0) 256) (fx> (pvec-len c1) 256) (fx> (pvec-len c2) 256)
+              (fx<= nregs 0) (fx> nregs 48))
+        -1
+        (let* ((rc-buf (c-calloc 1 56))
+               (sc-buf (c-calloc 1 15384))
+               (pl-buf (c-calloc 1 1168)))
+          (if (or (fx= rc-buf 0) (fx= sc-buf 0) (fx= pl-buf 0))
+            (progn
+              (if (fx= rc-buf 0) nil (c-free rc-buf))
+              (if (fx= sc-buf 0) nil (c-free sc-buf))
+              (if (fx= pl-buf 0) nil (c-free pl-buf))
+              -4)
+            (progn
+              ;; AdRunConfig (56 bytes)
+              (write-u32! rc-buf 0  1)
+              (write-u32! rc-buf 4  height)
+              (write-u32! rc-buf 8  width)
+              (write-u32! rc-buf 12 bs)
+              (write-u32! rc-buf 16 txt-len)
+              (write-u32! rc-buf 20 nsteps)
+              (write-u32! rc-buf 24 skind)
+              (write-u32! rc-buf 28 sdtype)
+              (write-u32! rc-buf 32 0)
+              (write-u32! rc-buf 36 use-graph)
+              (write-u32! rc-buf 40 det-plan)
+              (write-f32! rc-buf 44 cfg-scale)
+              (write-f32! rc-buf 48 guid-scale)
+              (write-u32! rc-buf 52 0)
+              ;; AdScheduleTables (15384 bytes)
+              (write-u32! sc-buf 0 1)
+              (write-u32! sc-buf 4 sc-n)
+              (write-u32! sc-buf 8 (sched/scheduleresult-kind sc))
+              (write-f32-pvec! sc-buf 16    0 (pvec-len sv) sv)
+              (write-f32-pvec! sc-buf 1044  0 (pvec-len tv) tv)
+              (write-i32-pvec! sc-buf 2068  0 (pvec-len ov) ov)
+              (write-f32-pvec! sc-buf 3092  0 (pvec-len av) av)
+              (write-f32-pvec! sc-buf 4116  0 (pvec-len gv) gv)
+              (write-f32-pvec! sc-buf 5140  0 (pvec-len iv) iv)
+              (write-f32-pvec! sc-buf 6164  0 (pvec-len so) so)
+              (write-f32-pvec! sc-buf 7188  0 (pvec-len da) da)
+              (write-f32-pvec! sc-buf 8212  0 (pvec-len db) db)
+              (write-f32-pvec! sc-buf 9236  0 (pvec-len sr) sr)
+              (write-f32-pvec! sc-buf 10260 0 (pvec-len ae) ae)
+              (write-f32-pvec! sc-buf 11284 0 (pvec-len ir) ir)
+              (write-f32-pvec! sc-buf 12308 0 (pvec-len c0) c0)
+              (write-f32-pvec! sc-buf 13332 0 (pvec-len c1) c1)
+              (write-f32-pvec! sc-buf 14356 0 (pvec-len c2) c2)
+              (write-f32! sc-buf 15380 (sched/scheduleresult-guidance-scalar sc))
+              ;; AdSlabPlan (1168 bytes)
+              (let ((nreg (write-slab-regions! pl-buf 0 48 (slab/slabplan-regions pl))))
+                (write-u32! pl-buf 0 1)
+                (write-u32! pl-buf 4 nreg)
+                (write-u64! pl-buf 8 (slab/slabplan-total pl)))
+              (let ((rc (c-ad-prepare h rc-buf sc-buf pl-buf)))
+                (c-free rc-buf)
+                (c-free sc-buf)
+                (c-free pl-buf)
+                rc)))))))
+
+  (def ad-load-cond ((h i64) (path str) (mask i64)) -> i64 !ffi
+    (if (not (in-range mask 0 7)) -1 (c-ad-load-cond h path mask)))
+
+  (def- all-i32-range ((xs (list i64))) -> bool
+    (if (null xs) t
+      (let ((v (car xs)))
+        (if (and (fx>= v -2147483648) (fx<= v 2147483647))
+          (all-i32-range (cdr xs))
+          nil))))
+
+  (def ad-set-class-ids ((h i64) (ids (list i64))) -> i64 !ffi
+    (let ((n (len ids)))
+      (if (or (not (in-range n 1 64)) (not (all-i32-range ids)))
+        -1
+        (let ((buf (c-calloc (fx* n 4) 1)))
+          (if (fx= buf 0) -4
+            (progn
+              (write-i32-list! buf 0 0 ids)
+              (let ((rc (c-ad-set-class-ids h buf n)))
+                (c-free buf)
+                rc)))))))
+
+  (def ad-set-latents-f32 ((h i64) (vals (list f64))) -> i64 !ffi
+    (let ((n (len vals)))
+      (if (not (in-range n 1 67108864))
+        -1
+        (let ((buf (c-calloc (fx* n 4) 1)))
+          (if (fx= buf 0) -4
+            (progn
+              (write-f32-list! buf 0 0 vals)
+              (let ((rc (c-ad-set-latents h buf n)))
+                (c-free buf)
+                rc)))))))
+
+  (def ad-encode-text ((h i64) (bs i64) (clip-ids (list i64)) (clip-len i64)
+                       (t5-ids (list i64)) (t5-len i64)) -> i64 !ffi
+    (if (or (not (in-range bs 1 64))
+            (not (in-range clip-len 1 1024))
+            (not (in-range t5-len 1 4096)))
+      -1
+      (let ((need-c (fx* bs clip-len))
+            (need-t (fx* bs t5-len)))
+        (if (or (not (fx= (len clip-ids) need-c))
+                (not (fx= (len t5-ids) need-t))
+                (not (all-i32-range clip-ids))
+                (not (all-i32-range t5-ids)))
+          -1
+          (let* ((cbuf (c-calloc (fx* need-c 4) 1))
+                 (tbuf (c-calloc (fx* need-t 4) 1)))
+            (if (or (fx= cbuf 0) (fx= tbuf 0))
+              (progn (if (fx= cbuf 0) nil (c-free cbuf)) (if (fx= tbuf 0) nil (c-free tbuf)) -4)
+              (progn
+                (write-i32-list! cbuf 0 0 clip-ids)
+                (write-i32-list! tbuf 0 0 t5-ids)
+                (let ((rc (c-ad-encode-text h bs cbuf clip-len tbuf t5-len)))
+                  (c-free cbuf) (c-free tbuf) rc))))))))
+
+  (def ad-run-e2e  ((h i64)) -> i64 !ffi (c-ad-run-e2e h))
+  (def ad-run-step ((h i64) (step-idx i64) (apply-upd i64)) -> i64 !ffi
+    (if (or (not (in-range step-idx 0 255)) (not (in-range apply-upd 0 1)))
+      -1
+      (c-ad-run-step h step-idx apply-upd)))
+  (def ad-run-vae  ((h i64)) -> i64 !ffi (c-ad-run-vae h))
+
+  (def ad-copy-rgb8 ((h i64) (nbytes i64)) -> (pair i64 str) !ffi
+    (if (not (in-range nbytes 1 536870912))
+      (cons -1 "")
+      (let ((buf (c-calloc nbytes 1)))
+        (if (fx= buf 0) (cons -4 "")
+          (let* ((rc (c-ad-copy-out h 7 buf nbytes))
+                 (s (if (fx= rc 0) (ffi-read-str buf nbytes) "")))
+            (c-free buf)
+            (cons rc s))))))
+
+  (def ad-get-stat-i64 ((h i64) (sid i64)) -> i64 !ffi
+    (let ((cell (c-calloc 1 8)))
+      (if (fx= cell 0) 0
+        (let* ((rc (c-ad-stat-i64 h sid cell))
+               (v (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
+          (c-free cell)
+          v))))
+
+  (def ad-get-stat-f64 ((h i64) (sid i64)) -> f64 !ffi
+    (let ((cell (c-calloc 1 8)))
+      (if (fx= cell 0) 0.0
+        (let* ((rc (c-ad-stat-f64 h sid cell))
+               (v (if (fx= rc 0) (read-f64 cell 0) 0.0)))
+          (c-free cell)
+          v))))
+
+  (def ad-read-model-file ((dir str) (sub str) (leaf str) (max-b i64)) -> (pair i64 str) !ffi
+    (let* ((buf (c-calloc max-b 1))
+           (lcell (c-calloc 1 8)))
+      (if (or (fx= buf 0) (fx= lcell 0))
+        (progn (if (fx= buf 0) nil (c-free buf)) (if (fx= lcell 0) nil (c-free lcell)) (cons -4 ""))
+        (let* ((rc (c-ad-read-file dir sub leaf max-b buf max-b lcell))
+               (n (if (fx= rc 0) (ffi-read-i64 lcell 0) 0))
+               (s (if (fx= rc 0) (ffi-read-str buf n) "")))
+          (c-free buf) (c-free lcell)
+          (cons rc s))))))
