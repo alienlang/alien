@@ -1451,9 +1451,26 @@
                  (xa-be-a64-pro-body-op-p (car xs)))))
     (list (reverse acc) n xs)
     (xa-be-a64-pro-take (cdr xs) (fx- cap 1) cs-p (cons (car xs) acc) (fx+ n 1))))
-;; Single-pass check that `r` (`12..17`) is dead at entry of `xs` (never read before kill in entry or after any label);
-;; when `r == 30`, verifies LR is never read directly and restored before every `(ret)`.
-(def- xa-be-a64-pro-r-safe-p (xs r ent at-lbl)
+;; Exact space-delimited allowlist of noreturn AArch64 runtime trap helpers (excludes returning `rt_err_i64_msg`).
+(def- xa-be-a64-noreturn-traps () -> str
+  " rt_err_arena_depth rt_err_arity rt_err_arity_clo rt_err_catch_depth rt_err_depth rt_err_expects rt_err_f32add_len rt_err_f64_int rt_err_i32_rng rt_err_i32add_len rt_err_i64_val rt_err_i64raw_ovf rt_err_io rt_err_len_type rt_err_match_arity rt_err_match_fail rt_err_not_f32v rt_err_not_f64 rt_err_not_f64v rt_err_not_i32v rt_err_not_i64v rt_err_not_map rt_err_not_num rt_err_not_num_val rt_err_not_slice rt_err_not_str rt_err_not_str_val rt_err_not_u8v rt_err_not_vec rt_err_notfn rt_err_nul rt_err_pair rt_err_pair_val rt_err_str_big rt_err_str_big_val rt_err_type rt_err_type_val rt_err_u8_rng rt_err_user rt_err_val rt_err_vsz rt_prim_oob rt_b_error_str rt_div_zero rt_sb_cap_err rt_sb_stack_err rt_fatal_str ")
+;; True when branch target `tgt` cannot observe caller LR (`x30`): local label, outlined epilogue, or noreturn trap.
+(def- xa-be-a64-pro-lr-tgt-ok-p (tgt) -> bool
+  (or (not (stringp tgt)) (xa-be-x64-peep-local-lbl-p tgt)
+      (xa-be-a64-str-pfx-p tgt "__xa_a64_epi_") (xa-set-has tgt (xa-be-a64-noreturn-traps))))
+;; True when branch target `tgt` exits the function to a non-local noreturn trap or outlined epilogue (cannot reach a local label).
+(def- xa-be-a64-pro-nonlocal-exit-p (tgt) -> bool
+  (and (stringp tgt) (or (xa-be-a64-str-pfx-p tgt "__xa_a64_epi_") (xa-set-has tgt (xa-be-a64-noreturn-traps)))))
+;; Branch target operand of a direct AArch64 branch instruction, or nil.
+(def- xa-be-a64-pro-br-tgt (ins)
+  (case (car ins)
+    ((b b-far) (nth 1 ins))
+    ((bcond bcond-far cbz cbz-far cbnz cbnz-far) (nth 2 ins))
+    ((tbz tbz-far tbnz tbnz-far) (nth 3 ins))
+    (else nil)))
+;; Single-pass soundness proof for prologue outlining: for `r` in `12..17`, tracks `(live, esc)` so fallthrough and
+;; label-reachable reads/opaque ops fail closed; for `r == 30`, requires LR restored before `(ret)`, `(br)`, or tail branch.
+(def- xa-be-a64-pro-r-safe-p (xs r live esc)
   (if (null xs) t
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
            (nr (cond
@@ -1464,19 +1481,27 @@
         ((fx= r 30)
          (cond
            ((eq op 'lbl) (xa-be-a64-pro-r-safe-p r1 30 t nil))
-           ((eq op 'ret) (if ent nil (xa-be-a64-pro-r-safe-p r1 30 t nil)))
-           ((or (eq op 'bl) (xa-be-a64-peep-kills-gpr-p ins 30)) (xa-be-a64-pro-r-safe-p r1 30 nil nil))
+           ((eq op 'ret) (if live nil (xa-be-a64-pro-r-safe-p r1 30 nil nil)))
+           ((eq op 'br) (if (or live (not nr)) nil (xa-be-a64-pro-r-safe-p r1 30 nil nil)))
+           ((or (eq op 'b) (eq op 'b-far))
+            (if (and live (not (xa-be-a64-pro-lr-tgt-ok-p (nth 1 ins)))) nil (xa-be-a64-pro-r-safe-p r1 30 nil nil)))
+           ((case op ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far) t) (else nil))
+            (if (or (not nr) (and live (not (xa-be-a64-pro-lr-tgt-ok-p (xa-be-a64-pro-br-tgt ins))))) nil
+              (xa-be-a64-pro-r-safe-p r1 30 live nil)))
+           ((or (eq op 'bl) (eq op 'brk) (xa-be-a64-peep-kills-gpr-p ins 30)) (xa-be-a64-pro-r-safe-p r1 30 nil nil))
            ((not nr) nil)
-           (t (xa-be-a64-pro-r-safe-p r1 30 ent nil))))
-        ((eq op 'lbl) (xa-be-a64-pro-r-safe-p r1 r (if (eq ent t) 'br ent) t))
-        ((not nr) (if (or (eq ent t) at-lbl) nil (xa-be-a64-pro-r-safe-p r1 r ent nil)))
+           (t (xa-be-a64-pro-r-safe-p r1 30 live nil))))
+        ((eq op 'lbl) (let ((e1 (or esc live))) (xa-be-a64-pro-r-safe-p r1 r e1 e1)))
+        ((not nr) (if live nil (xa-be-a64-pro-r-safe-p r1 r nil esc)))
         ((or (xa-be-a64-peep-kills-gpr-p ins r) (eq op 'bl) (eq op 'ret) (eq op 'brk))
-         (xa-be-a64-pro-r-safe-p r1 r (if (eq ent t) 'killed ent) nil))
-        ((or (eq op 'b) (eq op 'b-far)) (xa-be-a64-pro-r-safe-p r1 r (if (eq ent t) 'br ent) nil))
-        ((eq op 'br) (if (eq ent 'killed) (xa-be-a64-pro-r-safe-p r1 r ent nil) nil))
+         (xa-be-a64-pro-r-safe-p r1 r nil esc))
+        ((or (eq op 'b) (eq op 'b-far))
+         (xa-be-a64-pro-r-safe-p r1 r nil (if (xa-be-a64-pro-nonlocal-exit-p (nth 1 ins)) esc (or esc live))))
+        ((eq op 'br) (if live nil (xa-be-a64-pro-r-safe-p r1 r nil esc)))
         ((case op ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far) t) (else nil))
-         (xa-be-a64-pro-r-safe-p r1 r (if (eq ent t) 'br ent) at-lbl))
-        (t (xa-be-a64-pro-r-safe-p r1 r ent at-lbl))))))
+         (xa-be-a64-pro-r-safe-p r1 r live
+           (if (xa-be-a64-pro-nonlocal-exit-p (xa-be-a64-pro-br-tgt ins)) esc (or esc live))))
+        (t (xa-be-a64-pro-r-safe-p r1 r live esc))))))
 ;; True when every register in `rs` passes `xa-be-a64-pro-r-safe-p` on `xs`.
 (def- xa-be-a64-pro-regs-safe-p (xs rs)
   (or (null rs) (and (xa-be-a64-pro-r-safe-p xs (car rs) t nil) (xa-be-a64-pro-regs-safe-p xs (cdr rs)))))
@@ -1520,7 +1545,7 @@
                            (if (null hpr) nil
                              (let* ((cs (xa-be-a64-pro-take (nth 2 hpr) 4 t nil 0)) (rem2 (nth 2 cs))
                                     (tot2 (fx+ sc-len (fx+ 2 (fx+ sub-len (fx+ (nth 1 hpr) (nth 1 cs))))))
-                                    (rs (cond (has-c (if sc-p '(12 13 14 15 16 17 30) '(12 13 15 16 17 30))) (sc-p '(12 14 15 30)) (t '(12 15 30)))))
+                                    (rs (cond (has-c (if sc-p '(12 13 14 15 16 17 30) '(12 13 15 16 17 30))) (sc-p '(12 14 15 16 30)) (t '(12 15 30)))))
                                (if (and (fx>= tot2 (if has-c 7 6)) (xa-be-a64-pro-regs-safe-p rem2 rs))
                                  (list (if has-c 'nc 'n) (xa-append-fast t2-base (xa-append-fast (nth 0 hpr) (nth 0 cs)))
                                        n (if has-c (nth 2 (car after-sub)) 0) rem2) nil)))))))
@@ -1579,8 +1604,7 @@
 ;; Rewrite cold noreturn trap stubs (`[stp; mov;] bl <trap>; brk 0` -> `b <trap>`) in one `--lib -Os` function IR.
 (def- xa-be-a64-fold-lib-os-traps-fn (xs acc)
   (if (null xs) (reverse acc)
-    (let* ((i0 (car xs)) (r1 (cdr xs))
-           (al " rt_err_arena_depth rt_err_arity rt_err_arity_clo rt_err_catch_depth rt_err_depth rt_err_expects rt_err_f32add_len rt_err_f64_int rt_err_i32_rng rt_err_i32add_len rt_err_i64_val rt_err_i64raw_ovf rt_err_io rt_err_len_type rt_err_match_arity rt_err_match_fail rt_err_not_f32v rt_err_not_f64 rt_err_not_f64v rt_err_not_i32v rt_err_not_i64v rt_err_not_map rt_err_not_num rt_err_not_num_val rt_err_not_slice rt_err_not_str rt_err_not_str_val rt_err_not_u8v rt_err_not_vec rt_err_notfn rt_err_nul rt_err_pair rt_err_pair_val rt_err_str_big rt_err_str_big_val rt_err_type rt_err_type_val rt_err_u8_rng rt_err_user rt_err_val rt_err_vsz rt_prim_oob rt_b_error_str rt_div_zero rt_sb_cap_err rt_sb_stack_err rt_fatal_str "))
+    (let* ((i0 (car xs)) (r1 (cdr xs)) (al (xa-be-a64-noreturn-traps)))
       (cond
         ((and (equal i0 '(stp-pre 29 30 31 -2)) (pairp r1) (equal (car r1) '(mov-rr 29 31))
               (pairp (cdr r1)) (eq (car (cadr r1)) 'bl) (stringp (cadr (cadr r1))) (xa-set-has (cadr (cadr r1)) al)
@@ -1602,8 +1626,12 @@
                     (equal (str (xa-air-v-op-arg1 (car as))) "rt_ffi_f64_dot_norm_ptr")))
          t (xa-be-a64-blks-has-mv-p blks b nb iv (fx+ i 1) ni))))
     ((fx>= b nb) nil)
-    (t (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
-         (if (and (or (equal top "ret") (equal top "h.catch-ret")) (fx> (xa-list-len (xa-air-term-args tm)) 1)) t
+    (t (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+              (tas (if (null tm) nil (xa-air-term-args tm))))
+         (if (or (and (or (equal top "ret") (equal top "h.catch-ret")) (fx> (xa-list-len tas) 1))
+                 (and (equal top "tailcall.rt") (pairp tas) (eq (xa-air-v-op-tag (car tas)) 'imm-sym)
+                      (equal (str (xa-air-v-op-arg1 (car tas))) "rt_ffi_f64_dot_norm_ptr")))
+           t
            (let ((niv (xa-air-blk-insts blk))) (xa-be-a64-blks-has-mv-p blks (fx+ b 1) nb niv 0 (vec-len niv))))))))
 ;; True when any function in `fns` declares or emits multi-value returns or multi-result calls.
 (def xa-be-a64-fns-has-mv-p (fns)
@@ -1619,7 +1647,9 @@
     (let* ((fn (car fns)) (nm (xa-be-a64-fn-lbl (xa-air-fn-name fn) fn-lbl-map)) (at (xa-air-fn-attrs fn))
            (ok (and (or (null sv-m) (has sv-m nm)) (not (xa-air-v-has-attr-p at "sv-nomv-a64")) (not (xa-air-v-has-attr-p at "sv-nomv"))
                     (not (xa-be-a64-str-pfx-p nm "rt_apply_")) (not (xa-be-a64-str-pfx-p nm "rt_call_"))
-                    (not (xa-be-a64-str-pfx-p nm "rt_try_")) (not (equal nm "rt_b_xa_try")))))
+                    (not (xa-be-a64-str-pfx-p nm "rt_try_")) (not (equal nm "rt_b_xa_try"))
+                    (not (equal nm "rt_w2p_pool_reset_scratch")) (not (equal nm "rt_ffi_f64_dot_norm_ptr"))
+                    (not (equal nm "rt_pal_f64_box2")))))
       (xa-be-a64-tag-rt-sv-nomv (cdr fns) fn-lbl-map sv-m
         (cons (if ok (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
                        (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)

@@ -2713,9 +2713,86 @@
                       (xa-be-a64-ir-has-exact-op-p (car (nth 0 pro-res)) '(movz 13 5 0))
                       (xa-be-a64-ir-has-exact-op-p (car (nth 0 pro-res)) '(bl "__xa_a64_pro_0"))
                       (not (xa-be-a64-ir-has-exact-op-p (nth 3 (nth 0 pro-res)) '(bl "__xa_a64_pro_0")))
-                      (xa-be-a64-ir-has-exact-op-p (nth 2 pro-res) '(lbl "__xa_a64_pro_0")))))
-    (if (and cbz-ok tbz-ok ldp-ok xzr-ok clmp-ok amem-ok trap-ok pro-ok)
+                      (xa-be-a64-ir-has-exact-op-p (nth 2 pro-res) '(lbl "__xa_a64_pro_0"))))
+         (sound-ok (xa-be-a64-selftest-pro-mv-sound-ok)))
+    (if (and cbz-ok tbz-ok ldp-ok xzr-ok clmp-ok amem-ok trap-ok pro-ok sound-ok)
       t
       (error (cat "a64 peep-range selftest failed: "
                (format-sexp (list 'cbz cbz-ok 'tbz tbz-ok 'ldp ldp-ok 'xzr xzr-ok
-                                  'clmp clmp-ok 'amem amem-ok 'trap trap-ok 'pro pro-ok)))))))
+                                  'clmp clmp-ok 'amem amem-ok 'trap trap-ok 'pro pro-ok 'sound sound-ok)))))))
+
+;; Build 3 synthetic AArch64 function IRs sharing a Tier-2 prologue shape with distinct `(n, c)` and body `tail`.
+(def- xa-be-a64-st-mk-pro3 (sc-p has-c tail)
+  (let* ((sc (if sc-p '((ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")) nil))
+         (mk (lambda (nm n c)
+               (cons (list 'lbl nm)
+                 (xa-append-fast sc
+                   (xa-append-fast
+                     (list '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'sub-i 31 31 n))
+                     (xa-append-fast
+                       (if has-c
+                         (list (list 'movz 16 c 0) '(movz 17 7 0) '(stp-off 17 16 29 -2) '(stp-off 19 20 29 -4))
+                         '((stp-off 19 20 29 -2) (stp-off 21 22 29 -4) (stur-x 31 29 -40)))
+                       tail)))))))
+    (list (mk "s1" 48 5) (mk "s2" 64 6) (mk "s3" 80 7))))
+
+;; Soundness regressions for AArch64 `-Os` prologue outlining (`xa-be-a64-pro-r-safe-p` / `pro-parse`) and MV detection:
+;; - Fallthrough read of `x17` after an entry conditional branch (`cbz`) must NOT outline.
+;; - Taken-branch label read of `x17` after entry `cbz` (even if fallthrough kills `x17`) must NOT outline.
+;; - Positive twin: killing `x17` before the entry `cbz` allows outlining.
+;; - Tail-call `(b "ext_fn")`, `(br 10)`, `(bcond "eq" "ext_fn")`, and returning `(b "rt_err_i64_msg")` without
+;;   restoring LR (`x30`) must NOT outline, while `(b "__xa_a64_epi_0")`, `(b "rt_err_not_num")`, and
+;;   `(ldp-post 29 30 31 2) (b "ext_fn")` ARE safe to outline.
+;; - Tier-2 `sc-p` without `has-c` switches stack-check load from `x16` to `x14`, so reading `x16` must NOT outline.
+;; - `xa-be-a64-fns-has-mv-p` detects `tailcall.rt "rt_ffi_f64_dot_norm_ptr"`, and `xa-be-a64-tag-rt-sv-nomv`
+;;   skips `rt_w2p_pool_reset_scratch`, `rt_ffi_f64_dot_norm_ptr`, and `rt_pal_f64_box2` while tagging normal RT fns.
+(def- xa-be-a64-selftest-pro-mv-sound-ok () -> bool
+  (let* ((run (lambda (irs) (pairp (nth 2 (xa-be-a64-outline-prologues-pair irs nil (map) "__xa_a64_pro_")))))
+         ;; 1A. Conditional/unconditional branch & br x17 reads vs killed-before-branch positive twins
+         (ft-bad (not (run (xa-be-a64-st-mk-pro3 t t '((cbz 0 ".L1") (stur-x 17 29 -40) (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (tk-bad (not (run (xa-be-a64-st-mk-pro3 t t '((cbz 0 ".L1") (movz 17 0 0) (lbl ".L1") (stur-x 17 29 -40) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (lbl-ft-bad (not (run (xa-be-a64-st-mk-pro3 t t '((lbl ".L0") (stur-x 17 29 -40) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (b-lbl-bad (not (run (xa-be-a64-st-mk-pro3 t t '((b ".L1") (lbl ".L1") (stur-x 17 29 -40) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (br-r-bad (not (run (xa-be-a64-st-mk-pro3 t t '((mov-rr 31 29) (ldp-post 29 30 31 2) (br 10))))))
+         (kill-ok (run (xa-be-a64-st-mk-pro3 t t '((movz 17 0 0) (cbz 0 ".L1") (stur-x 17 29 -40) (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         (trp-br-ok (run (xa-be-a64-st-mk-pro3 t t '((bcond "eq" "rt_err_not_num") (movz 17 0 0) (lbl ".L1") (stur-x 17 29 -40) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         ;; 1B. LR (x30) ret, label, branch-operand, and tail-call soundness (negative & positive twins)
+         (lr-ret-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((ret))))))
+         (lr-lbl-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((cbz 0 ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl ".L1") (ret))))))
+         (lr-cft-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((bcond "eq" "rt_err_not_num") (ret))))))
+         (lr-cbz-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((cbz 30 ".L1") (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (tc-b-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((add-i 31 31 48) (ldr-x 29 31 0) (add-i 31 31 16) (b "ext_fn"))))))
+         (tc-br-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((movz 12 0 0) (movz 15 0 0) (add-i 31 31 48) (ldr-x 29 31 0) (add-i 31 31 16) (br 10))))))
+         (tc-bc-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((bcond "eq" "ext_fn") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (tc-cbz-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((cbz 0 "ext_fn") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (tc-tbz-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((tbz 0 0 "ext_fn") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (tc-msg-bad (not (run (xa-be-a64-st-mk-pro3 nil nil '((b "rt_err_i64_msg"))))))
+         (tc-epi-ok (run (xa-be-a64-st-mk-pro3 nil nil '((b "__xa_a64_epi_0")))))
+         (tc-trp-ok (run (xa-be-a64-st-mk-pro3 nil nil '((b "rt_err_not_num")))))
+         (tc-rst-ok (run (xa-be-a64-st-mk-pro3 nil nil '((mov-rr 31 29) (ldp-post 29 30 31 2) (b "ext_fn")))))
+         ;; 1C. sc-p + Tier-2 has-c=nil reading x16
+         (sc-x16-bad (not (run (xa-be-a64-st-mk-pro3 t nil '((mov-rr 0 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         ;; 3. MV tailcall detection & rt sv-nomv denylist
+         (mv-src (cat "(air-module st_mv_tc\n"
+                      "  (func f ((a val) (b val) (n i64)) -> (val) (attrs)\n"
+                      "    (block b0 ((a val) (b val) (n i64)) (tailcall.rt (sym rt_ffi_f64_dot_norm_ptr) a b n)))\n"
+                      "  (func rt_w2p_pool_reset_scratch () -> (i64) (attrs) (block b0 () (ret (i 0))))\n"
+                      "  (func rt_ffi_f64_dot_norm_ptr () -> (i64) (attrs) (block b0 () (ret (i 0))))\n"
+                      "  (func rt_pal_f64_box2 () -> (i64) (attrs) (block b0 () (ret (i 0))))\n"
+                      "  (func rt_b_cons () -> (i64) (attrs) (block b0 () (ret (i 0)))))"))
+         (mv-p (xa-air-parse-str mv-src))
+         (mv-fns (if (xa-air-err-p mv-p) nil (xa-air-mod-funcs (cdr mv-p))))
+         (mv-tc-ok (and (pairp mv-fns) (xa-be-a64-fns-has-mv-p (list (car mv-fns)))))
+         (rt-lbls (put (put (put (put (map) "rt_w2p_pool_reset_scratch" '("rt_w2p_pool_reset_scratch"))
+                                 "rt_ffi_f64_dot_norm_ptr" '("rt_ffi_f64_dot_norm_ptr"))
+                            "rt_pal_f64_box2" '("rt_pal_f64_box2"))
+                       "rt_b_cons" '("rt_b_cons")))
+         (tagged (if (pairp mv-fns) (xa-be-a64-tag-rt-sv-nomv (cdr mv-fns) rt-lbls nil nil) nil))
+         (tag-ok (and (fx= (xa-list-len tagged) 4)
+                      (not (xa-air-v-has-attr-p (xa-air-fn-attrs (nth 0 tagged)) "sv-nomv-a64"))
+                      (not (xa-air-v-has-attr-p (xa-air-fn-attrs (nth 1 tagged)) "sv-nomv-a64"))
+                      (not (xa-air-v-has-attr-p (xa-air-fn-attrs (nth 2 tagged)) "sv-nomv-a64"))
+                      (xa-air-v-has-attr-p (xa-air-fn-attrs (nth 3 tagged)) "sv-nomv-a64"))))
+    (and ft-bad tk-bad lbl-ft-bad b-lbl-bad br-r-bad kill-ok trp-br-ok
+         lr-ret-bad lr-lbl-bad lr-cft-bad lr-cbz-bad tc-b-bad tc-br-bad tc-bc-bad tc-cbz-bad tc-tbz-bad tc-msg-bad
+         tc-epi-ok tc-trp-ok tc-rst-ok sc-x16-bad mv-tc-ok tag-ok)))
