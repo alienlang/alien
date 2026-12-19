@@ -382705,13 +382705,13 @@ BJ U2 ^ !BJ0 xA8w
                 (g1 (if (eq (get ge0-m bv) t) (put ge0-m av t) ge0-m)))
            (cons lt1 g1)))
         ((and (equal op "l.lt") (not (null av)) (has f61 av) (eq (xa-air-v-op-tag b) 'imm-i)
-              (<= (xa-air-v-op-arg1 b) 1152921504606846975))
+              (xa-air-opt-kb-word-p (xa-air-v-op-arg1 b)) (<= (xa-air-v-op-arg1 b) 1152921504606846975))
          (let* ((rem (- 1152921504606846976 (xa-air-v-op-arg1 b)))
                 (hr (cond ((> rem 64) 64) ((< rem 1) 1) (t rem)))
                 (lt1 (if (and (has lt-m av) (fx>= (get lt-m av) hr)) lt-m (put lt-m av hr))))
            (cons lt1 ge0-m)))
         ((and (equal op "l.gt") (not (null bv)) (has f61 bv) (eq (xa-air-v-op-tag a) 'imm-i)
-              (<= (xa-air-v-op-arg1 a) 1152921504606846975))
+              (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a)) (<= (xa-air-v-op-arg1 a) 1152921504606846975))
          (let* ((rem (- 1152921504606846976 (xa-air-v-op-arg1 a)))
                 (hr (cond ((> rem 64) 64) ((< rem 1) 1) (t rem)))
                 (lt1 (if (and (has lt-m bv) (fx>= (get lt-m bv) hr)) lt-m (put lt-m bv hr))))
@@ -382732,11 +382732,11 @@ BJ U2 ^ !BJ0 xA8w
              (cons lt-m ge0-m))))
         ((and (equal op "l.ge") (not (null av))
               (or (and (not (null bv)) (has ge0-m bv))
-                  (and (eq (xa-air-v-op-tag b) 'imm-i) (>= (xa-air-v-op-arg1 b) 0))))
+                  (and (eq (xa-air-v-op-tag b) 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 b)) (>= (xa-air-v-op-arg1 b) 0))))
          (cons lt-m (put ge0-m av (if (or (null bv) (eq (get ge0-m bv) t)) t 'lo58))))
         ((and (equal op "l.le") (not (null bv))
               (or (and (not (null av)) (has ge0-m av))
-                  (and (eq (xa-air-v-op-tag a) 'imm-i) (>= (xa-air-v-op-arg1 a) 0))))
+                  (and (eq (xa-air-v-op-tag a) 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a)) (>= (xa-air-v-op-arg1 a) 0))))
          (cons lt-m (put ge0-m bv (if (or (null av) (eq (get ge0-m av) t)) t 'lo58))))
         ((and (equal op "l.ult") (not (null av)) (not (null bv)) (has len-m bv))
          (let* ((lt1 (if (and (has lt-m av) (fx>= (get lt-m av) 1)) lt-m (put lt-m av 1)))
@@ -420226,18 +420226,18 @@ BJ U2 ^ !BJ0 xA8w
     (let* ((fn (car fns)) (hit (get rm (str (xa-air-fn-name fn)))))
       (xa-air-ipa-merge-sub (cdr fns) rm (cons (if (null hit) fn hit) acc)))))
 
-;; Soundly record every direct callee of non-selected functions `fns \ sel-m` into `ext-esc` so subset IPA stays fail-closed.
+;; Soundly record every symbol reference (calls, closures, and `wproof` partners) of `fns \ sel-m` into `ext-esc`.
 (def- xa-air-ipa-ext-out (fns sel-m ext-esc)
   (if (null fns) ext-esc
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))))
       (if (has sel-m nm)
         (xa-air-ipa-ext-out (cdr fns) sel-m ext-esc)
         (let ((blks (xa-air-fn-blocks fn)))
-          (xa-air-ipa-ext-out (cdr fns) sel-m (xa-air-ipa-blks-callees blks 0 (vec-len blks) ext-esc)))))))
+          (xa-air-ipa-ext-out (cdr fns) sel-m (xa-air-pwf-ext-refs-blks blks 0 (vec-len blks) ext-esc)))))))
 
 ;; Fast parallel-PTW IPA: run lightweight `ipa-ub` first; only when >= 1 candidate proves a branch-guarded
 ;; container upper bound, run `wproof-l-check` + `xa-air-ipa-len-range-l-sub` strictly on the bounded 2-hop
-;; caller/callee closure around `hits` (fail-closed via `ext-out` for any callers outside the subgraph).
+;; caller/callee closure around `hits` (fail-closed via `ext-out` for any callers/escapes outside the subgraph).
 (def xa-air-ipa-len-range-l-ptw-par (fns mod-data ext-esc)
   (if (null fns) fns
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
@@ -421083,7 +421083,7 @@ BJ U2 ^ !BJ0 xA8w
                  ((and g0 (pairp u3) (xa-air-dsb-lh-bes-ok-p bes j 'dec vbs hdr blks preds-m idom pc def-m len-m nil span-m))
                   (xa-air-dsb-put-all vbs "ub3|" u3 (xa-air-dsb-put-ge0-all vbs t span-m)))
                  ((and g0 (pairp uu) (xa-air-dsb-lh-bes-ok-p bes j 'inc-ub-u vbs hdr blks preds-m idom pc def-m len-m uu span-m))
-                  (xa-air-dsb-put-ub pn (car uu) (cdr uu) (xa-air-dsb-put-ge0-all vbs t span-m)))
+                  (xa-air-dsb-put-span pn (car uu) (cdr uu) (xa-air-dsb-put-ge0-all vbs t span-m)))
                  ((and g0 (pairp ut) (xa-air-dsb-lh-bes-ok-p bes j 'inc-ub vbs hdr blks preds-m idom pc def-m len-m ut span-m))
                   (xa-air-dsb-put-all vbs "ubt|" ut (xa-air-dsb-put-ge0-all vbs t span-m)))
                  ((and g0 (xa-air-dsb-lh-bes-ok-p bes j 'inc vbs hdr blks preds-m idom pc def-m len-m nil span-m))
@@ -422875,7 +422875,7 @@ BJ U2 ^ !BJ0 xA8w
                 (t 'none))))
     (cons (cons res (cdr pr)) ctx)))
 
-;; Collect every `imm-sym` name appearing in operand list `ops` (recursing into `blk-ref`/`sw-arm` via stack).
+;; Collect every `imm-sym` name (and its checked `wproof` partner) appearing in operand list `ops`.
 (def- xa-air-pwf-ext-refs-ops (stk acc)
   (if (null stk)
     acc
@@ -422884,7 +422884,11 @@ BJ U2 ^ !BJ0 xA8w
         (xa-air-pwf-ext-refs-ops tl acc)
         (let ((tg (xa-air-v-op-tag o)))
           (cond
-            ((eq tg 'imm-sym) (xa-air-pwf-ext-refs-ops tl (put acc (str (xa-air-v-op-arg1 o)) t)))
+            ((eq tg 'imm-sym)
+             (let* ((s (str (xa-air-v-op-arg1 o)))
+                    (pt (xa-air-wproof-partner s))
+                    (a1 (put acc s t)))
+               (xa-air-pwf-ext-refs-ops tl (if (null pt) a1 (put a1 pt t)))))
             ((eq tg 'blk-ref) (xa-air-pwf-ext-refs-ops (xa-append-fast (nth 2 o) tl) acc))
             ((eq tg 'sw-arm) (xa-air-pwf-ext-refs-ops (cons (nth 2 o) tl) acc))
             (t (xa-air-pwf-ext-refs-ops tl acc))))))))
@@ -423333,7 +423337,7 @@ BJ U2 ^ !BJ0 xA8w
 (def- xa-air-dsb-add-span (idx hi def-m len-m span-m)
   (let* ((s0 (put (put span-m (cat idx (cat "|" hi)) t) (cat idx "@ge0") t)) (hl (xa-air-dsb-hi-len hi def-m len-m)))
     (if (null hl) s0
-      (let* ((s1 (xa-air-dsb-unlock-idx idx def-m (xa-air-dsb-put-ub idx (car hl) (cdr hl) (put s0 (cat "sr0|" idx) t))))
+      (let* ((s1 (xa-air-dsb-unlock-idx idx def-m (xa-air-dsb-put-span idx (car hl) (cdr hl) (put s0 (cat "sr0|" idx) t))))
              (di (get def-m idx)))
         (if (and (pairp di) (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2)
                  (eq (xa-air-v-op-tag (nth 1 di)) 'var) (equal (nth 2 di) '(imm-i 3)))
@@ -423377,7 +423381,7 @@ BJ U2 ^ !BJ0 xA8w
                (let ((bl (xa-air-dsb-bpl-len dst def-m len-m)))
                  (if (pairp bl)
                    (let ((ix (xa-air-v-op-arg1 (car as))))
-                     (cons (xa-air-dsb-unlock-idx ix def-m (xa-air-dsb-put-ub ix (car bl) (fx+ (cdr bl) 1) (put span-m (cat ix "@ge0") t))) sub-m))
+                     (cons (xa-air-dsb-unlock-idx ix def-m (xa-air-dsb-put-span ix (car bl) (fx+ (cdr bl) 1) (put span-m (cat ix "@ge0") t))) sub-m))
                    (cons span-m sub-m))))))
           (t (xa-air-dsb-edge-cmp op pol as def-m len-m fit-m span-m sub-m)))))))
 
@@ -431698,10 +431702,14 @@ BJ U2 ^ !BJ0 xA8w
                   (cons (car ub) (fx- (cdr ub) c)) nil)))
              (t (xa-air-dsb-ub-extra v def-m span-m))))))))
 
-;; Store proven upper bound `v <= lv - k` (`k >= 0`) into `span-m`.
+;; Store proven signed upper bound `v <= lv - k` (`k >= 0`) into `span-m` (does NOT prove `v >= 0`).
 (def- xa-air-dsb-put-ub (v lv (k i64) span-m)
-  (let* ((uk (cat "ub|" v)) (ou (get span-m uk))
-         (s1 (if (and (pairp ou) (equal (car ou) lv) (fx>= (cdr ou) k)) span-m (put span-m uk (cons lv k))))
+  (let* ((uk (cat "ub|" v)) (ou (get span-m uk)))
+    (if (and (pairp ou) (equal (car ou) lv) (fx>= (cdr ou) k)) span-m (put span-m uk (cons lv k)))))
+
+;; Store proven full non-negative span `0 <= v <= lv - k` (`k >= 0`) into `span-m` (`ub|` + `@` span witness).
+(def- xa-air-dsb-put-span (v lv (k i64) span-m)
+  (let* ((s1 (xa-air-dsb-put-ub v lv k span-m))
          (ak (cat v (cat "@" lv))) (oa (get s1 ak)))
     (if (and (numberp oa) (fx>= oa k)) s1 (put s1 ak k))))
 
