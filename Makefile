@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-browser verify-contracts verify-domains verify-zstd verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel
+.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1081,9 +1081,14 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 test-dw: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
 
-# Run AlienTouch consolidated mobile/Wasm/AOT test suite.
+# Run AlienTouch consolidated mobile/Wasm/AOT test suite (including opt-in AlienTouch Kit).
 test-touch: build/alien-compiler build/alien build/alien-run build/alien-verify build/alien-fmt build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/touch/run_touch_tests.aln "$$TD"
+	@$(MAKE) test-touch-kit
+
+# Run AlienTouch Kit (touch_kit) opt-in UI & App Services test, parity, and zero-bloat suite.
+test-touch-kit: tools
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/touch_kit/run_touch_kit_tests.aln
 
 # Run AlienTouch native Swift 6 + Kotlin/Compose codegen 4-engine parity and eject gate.
 test-touch-native-codegen: build/alien-compiler build/alien build/alien-run
@@ -1412,7 +1417,20 @@ verify-playground: build/alien-compiler build/alien build/alien-run
 # AlienTouch extracted Lean 4 files (generated extraction + proofs; referenced by verify-touch, verify-domains, and check-test-hygiene).
 TOUCH_LEAN_FILES := bench/verify/touch/TouchExtracted.lean bench/verify/touch/TouchExtractedProof.lean
 
-# Verify the Init-only AlienTouch proofs (lib/touch/verify_touch_theorems.lean + extracted bench/verify/touch/TouchExtractedProof.lean)
+# AlienTouch Kit extracted Lean 4 files (generated extraction + proofs; referenced by verify-touch-kit, verify-touch, verify-domains, and check-test-hygiene).
+TOUCH_KIT_LEAN_FILES := bench/verify/touch_kit/TouchKitExtracted.lean bench/verify/touch_kit/TouchKitExtractedProof.lean
+
+# Verify the Init-only AlienTouch Kit extracted proofs (bench/verify/touch_kit/TouchKitExtractedProof.lean, 22 theorems over 18 kernel roots)
+# with the canonical proof gate, including fresh alien-lean extraction drift and clean-scope contract re-check. FAILS, exit 1, if lean is missing.
+verify-touch-kit: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(TOUCH_KIT_LEAN_FILES) bench/verify/touch_kit/TouchKitExtractedContract.txt; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/touch_kit/TouchKitExtractedProof.lean
+
+# Verify the Init-only AlienTouch proofs (lib/touch/verify_touch_theorems.lean + extracted bench/verify/touch/TouchExtractedProof.lean + verify-touch-kit)
 # with the canonical proof gate, including fresh alien-lean extraction drift and clean-scope contract re-check. FAILS, exit 1, if lean is missing.
 verify-touch: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1422,6 +1440,7 @@ verify-touch: build/alien-compiler build/alien build/alien-lean build/alien-run
 	done; \
 	./bench/verify/run_verify.aln --verify-acr-file lib/touch/verify_touch_theorems.lean; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/touch/TouchExtractedProof.lean
+	@$(MAKE) --no-print-directory verify-touch-kit
 
 # Verify the AlienBrowser security contracts (verify_sec.aln + verify_sec_v18.aln) and theorems (lib/browser/verify_sec_theorems.lean).
 # FAILS, exit 1, if lean is missing.
@@ -1459,7 +1478,7 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
 
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
-# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-playground, verify-browser, verify-touch, verify-contracts).
+# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-playground, verify-browser, verify-touch, verify-touch-kit, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
 	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
 	bench/verify/web/AlienWebWave8Safety.lean \
@@ -1467,14 +1486,15 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 	bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
-	bench/verify/touch/TouchExtractedProof.lean bench/verify/contracts_demo.lean
+	bench/verify/touch/TouchExtractedProof.lean bench/verify/touch_kit/TouchKitExtractedProof.lean \
+	bench/verify/contracts_demo.lean
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
 verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) $(TOUCH_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/touch/TouchExtractedContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
+	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) $(TOUCH_LEAN_FILES) $(TOUCH_KIT_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/touch/TouchExtractedContract.txt bench/verify/touch_kit/TouchKitExtractedContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \

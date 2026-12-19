@@ -1,0 +1,315 @@
+;;; lib/touch_kit/kernel.aln -- Verified leaf kernel for AlienTouch Kit (touch_kit).
+;;; Single source of truth imported by lib/touch_kit/*.aln and extracted directly by alien-lean.
+;;; 100% pure (--strict-types --caps none), zero macros, imports touch.proto_ids only.
+
+(module touch_kit.kernel
+  (import touch.proto_ids :as p)
+  (export tk-lazy-scroll-max-q4 CONSUME-NONE CONSUME-HEADER CONSUME-FEED
+          CollapseState make-collapsestate collapsestate-p
+          collapsestate-expanded-h-q4 collapsestate-collapsed-h-q4
+          collapsestate-header-offset-q4 collapsestate-feed-scroll-q4
+          collapsestate-max-feed-scroll-q4 collapsestate-geom-gen collapsestate-jump-gen
+          CollapseStep make-collapsestep collapsestep-p collapsestep-state collapsestep-consumer
+          collapsestep-header-delta-q4 collapsestep-feed-delta-q4
+          collapsestep-deferred-remainder-q4 collapsestep-discarded-q4
+          PageConsumeResult make-pageconsumeresult pageconsumeresult-p
+          pageconsumeresult-accepted pageconsumeresult-next-req-active
+          rgba-r rgba-g rgba-b rgba-a rgba-pack
+          blend-rgba-over srgb-chan-lin-q16 wcag-lum-q16 wcag-contrast-q8
+          present-id-valid? present-can-push? present-pop-depth present-pop-to-root-depth
+          collapse-step collapse-rebound collapse-sync-jump collapse-expand-explicit collapse-from-scroll-y
+          deep-link-parse-pos-id kit-cap-allowed? slider-snap-q4
+          grid-row-count list-window-clamp page-can-consume? page-consume-terminal
+          kit-https-url-valid? kit-image-uri-valid?)
+
+  ;; Maximum Q4 vertical scroll span for virtualized LazyList feeds.
+  (def tk-lazy-scroll-max-q4 () -> i64 (fx* (p/AM-MAX-LAZY-TOTAL) (p/AM-LAZY-ITEM-H-MAX)))
+  ;; Single-consumer step code when neither header nor feed consumes delta.
+  (def CONSUME-NONE () -> i64 0)
+  ;; Single-consumer step code when the collapsing header consumes delta.
+  (def CONSUME-HEADER () -> i64 1)
+  ;; Single-consumer step code when the feed scroll view consumes delta.
+  (def CONSUME-FEED () -> i64 2)
+
+  ;; Bounded collapsing header and feed scroll geometry state (Q4 fixed-point).
+  (struct CollapseState
+    (expanded-h-q4 i64) (collapsed-h-q4 i64) (header-offset-q4 i64)
+    (feed-scroll-q4 i64) (max-feed-scroll-q4 i64) (geom-gen i64) (jump-gen i64))
+
+  ;; Result of one overflow-free single-consumer collapse step with exact delta conservation.
+  (struct CollapseStep
+    (state CollapseState) (consumer i64) (header-delta-q4 i64)
+    (feed-delta-q4 i64) (deferred-remainder-q4 i64) (discarded-q4 i64))
+
+  ;; Result of one-shot terminal pagination consumption guard.
+  (struct PageConsumeResult (accepted bool) (next-req-active bool))
+
+  ;; Extract the 8-bit red channel from packed 0xRRGGBBAA.
+  (def rgba-r ((c i64)) -> i64 (fxand (fxshr c 24) 255))
+  ;; Extract the 8-bit green channel from packed 0xRRGGBBAA.
+  (def rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))
+  ;; Extract the 8-bit blue channel from packed 0xRRGGBBAA.
+  (def rgba-b ((c i64)) -> i64 (fxand (fxshr c 8) 255))
+  ;; Extract the 8-bit alpha channel from packed 0xRRGGBBAA.
+  (def rgba-a ((c i64)) -> i64 (fxand c 255))
+
+  ;; Pack four 8-bit RGBA channels into 0xRRGGBBAA.
+  (def rgba-pack ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor (fxshl (fxand r 255) 24)
+      (fxor (fxshl (fxand g 255) 16) (fxor (fxshl (fxand b 255) 8) (fxand a 255)))))
+
+  ;; Composite foreground over opaque background via Porter-Duff source-over (returns alpha = 255).
+  (def blend-rgba-over ((fg i64) (bg i64)) -> i64
+    (let* ((a (rgba-a fg))
+           (inv (fx- 255 a))
+           (r (fx/ (fx+ (fx+ (fx* (rgba-r fg) a) (fx* (rgba-r bg) inv)) 127) 255))
+           (g (fx/ (fx+ (fx+ (fx* (rgba-g fg) a) (fx* (rgba-g bg) inv)) 127) 255))
+           (b (fx/ (fx+ (fx+ (fx* (rgba-b fg) a) (fx* (rgba-b bg) inv)) 127) 255)))
+      (rgba-pack r g b 255)))
+
+  ;; Map a clamped 8-bit sRGB channel to Q16 linear luminance [0, 65535] via rounded 256-entry LUT.
+  (def srgb-chan-lin-q16 ((c i64)) -> i64
+    (let ((idx (p/am-clamp-i64 c 0 255))
+          (lut (vec
+            0 20 40 60 80 99 119 139 159 179 199 219 241 264 288 313
+            340 367 396 427 458 491 526 562 599 637 677 718 761 805 851 898
+            947 997 1048 1101 1156 1212 1270 1330 1391 1453 1517 1583 1651 1720 1790 1863
+            1937 2013 2090 2170 2250 2333 2418 2504 2592 2681 2773 2866 2961 3058 3157 3258
+            3360 3464 3570 3678 3788 3900 4014 4129 4247 4366 4488 4611 4736 4864 4993 5124
+            5257 5392 5530 5669 5810 5953 6099 6246 6395 6547 6700 6856 7014 7174 7335 7500
+            7666 7834 8004 8177 8352 8528 8708 8889 9072 9258 9445 9635 9828 10022 10219 10417
+            10619 10822 11028 11235 11446 11658 11873 12090 12309 12530 12754 12980 13209 13440 13673 13909
+            14146 14387 14629 14874 15122 15371 15623 15878 16135 16394 16656 16920 17187 17456 17727 18001
+            18277 18556 18837 19121 19407 19696 19987 20281 20577 20876 21177 21481 21787 22096 22407 22721
+            23038 23357 23678 24002 24329 24658 24990 25325 25662 26001 26344 26688 27036 27386 27739 28094
+            28452 28813 29176 29542 29911 30282 30656 31033 31412 31794 32179 32567 32957 33350 33745 34143
+            34544 34948 35355 35764 36176 36591 37008 37429 37852 38278 38706 39138 39572 40009 40449 40891
+            41337 41785 42236 42690 43147 43606 44069 44534 45002 45473 45947 46423 46903 47385 47871 48359
+            48850 49344 49841 50341 50844 51349 51858 52369 52884 53401 53921 54445 54971 55500 56032 56567
+            57105 57646 58190 58737 59287 59840 60396 60955 61517 62082 62650 63221 63795 64372 64952 65535)))
+      (at lut idx)))
+
+  ;; Compute WCAG 2.1 relative luminance in Q16 [0, 65535] from packed RGBA.
+  (def wcag-lum-q16 ((rgba i64)) -> i64
+    (let ((lr (srgb-chan-lin-q16 (rgba-r rgba)))
+          (lg (srgb-chan-lin-q16 (rgba-g rgba)))
+          (lb (srgb-chan-lin-q16 (rgba-b rgba))))
+      (fx/ (fx+ (fx+ (fx* 2126 lr) (fx* 7152 lg)) (fx* 722 lb)) 10000)))
+
+  ;; Compute WCAG 2.1 contrast ratio in Q8 [256, 5376] for opaque colors, or 0 if translucent.
+  (def wcag-contrast-q8 ((c1 i64) (c2 i64)) -> i64
+    (if (or (not (fx= (rgba-a c1) 255)) (not (fx= (rgba-a c2) 255)))
+      0
+      (let* ((la (wcag-lum-q16 c1))
+             (lb (wcag-lum-q16 c2))
+             (hi (if (fx>= la lb) la lb))
+             (lo (if (fx>= la lb) lb la)))
+        (fx/ (fx* 256 (fx+ (fx* 20 hi) 65535)) (fx+ (fx* 20 lo) 65535)))))
+
+  ;; True iff presentation screen-id is in the valid u32 range [1, 4294967295].
+  (def present-id-valid? ((sid i64)) -> bool (and (fx>= sid 1) (fx<= sid 4294967295)))
+
+  ;; Enforce PresentStack depth < 8, no duplicate IDs, valid kind, and stock-safe z-order.
+  (def present-can-push? ((depth i64) (top-kind i64) (new-kind i64) (has-dup bool)) -> bool
+    (and (fx>= depth 0) (fx< depth (p/AM-MAX-PRESENT-DEPTH)) (not has-dup)
+      (or (fx= new-kind (p/AM-PRES-NAV)) (fx= new-kind (p/AM-PRES-SHEET)) (fx= new-kind (p/AM-PRES-ALERT)))
+      (or (fx= depth 0) (fx= top-kind (p/AM-PRES-NAV)))))
+
+  ;; Reconcile PresentStack depth after a host AM_EV_NAV_POP event without growing depth.
+  (def present-pop-depth ((depth i64) (host-resulting-depth i64)) -> i64
+    (let ((d (p/am-clamp-i64 depth 0 (p/AM-MAX-PRESENT-DEPTH)))
+          (h (p/am-clamp-i64 host-resulting-depth 0 (fx- (p/AM-MAX-PRESENT-DEPTH) 1))))
+      (if (fx<= d h) d h)))
+
+  ;; Return target depth 0 for pop-to-root transitions.
+  (def present-pop-to-root-depth ((depth i64)) -> i64 (if (fx>= depth 0) 0 0))
+
+  ;; Update header-offset and feed-scroll fields on CollapseState while preserving metadata.
+  (def- cs-with ((st CollapseState) (hoff i64) (fscr i64)) -> CollapseState
+    (make-collapsestate (collapsestate-expanded-h-q4 st) (collapsestate-collapsed-h-q4 st)
+      hoff fscr (collapsestate-max-feed-scroll-q4 st)
+      (collapsestate-geom-gen st) (collapsestate-jump-gen st)))
+
+  ;; Advance single-consumer collapsing header/feed scroll state with exact delta conservation.
+  (def collapse-step ((st CollapseState) (delta-q4 i64)) -> CollapseStep
+    (let* ((span (fx- (collapsestate-expanded-h-q4 st) (collapsestate-collapsed-h-q4 st)))
+           (hoff (collapsestate-header-offset-q4 st))
+           (fscr (collapsestate-feed-scroll-q4 st))
+           (fmax (collapsestate-max-feed-scroll-q4 st)))
+      (cond
+        ((fx= delta-q4 0) (make-collapsestep st (CONSUME-NONE) 0 0 0 0))
+        ((fx> delta-q4 0)
+         (let ((rem-h (fx- span hoff)))
+           (if (fx> rem-h 0)
+             (let ((h-step (if (fx<= delta-q4 rem-h) delta-q4 rem-h)))
+               (make-collapsestep (cs-with st (fx+ hoff h-step) fscr)
+                 (CONSUME-HEADER) h-step 0 (fx- delta-q4 h-step) 0))
+             (let ((rem-f (fx- fmax fscr)))
+               (if (fx> rem-f 0)
+                 (let ((f-step (if (fx<= delta-q4 rem-f) delta-q4 rem-f)))
+                   (make-collapsestep (cs-with st hoff (fx+ fscr f-step))
+                     (CONSUME-FEED) 0 f-step 0 (fx- delta-q4 f-step)))
+                 (make-collapsestep st (CONSUME-NONE) 0 0 0 delta-q4))))))
+        (t
+         (cond
+           ((fx> fscr 0)
+            (let* ((neg-f (fx- 0 fscr))
+                   (f-step (if (fx>= delta-q4 neg-f) delta-q4 neg-f)))
+              (make-collapsestep (cs-with st hoff (fx+ fscr f-step))
+                (CONSUME-FEED) 0 f-step (fx- delta-q4 f-step) 0)))
+           ((fx> hoff 0)
+            (let* ((neg-h (fx- 0 hoff))
+                   (h-step (if (fx>= delta-q4 neg-h) delta-q4 neg-h)))
+              (make-collapsestep (cs-with st (fx+ hoff h-step) fscr)
+                (CONSUME-HEADER) h-step 0 0 (fx- delta-q4 h-step))))
+           (t (make-collapsestep st (CONSUME-NONE) 0 0 0 delta-q4)))))))
+
+  ;; Reclamp CollapseState geometry bounds and increment geom-gen.
+  (def collapse-rebound ((st CollapseState) (new-exp i64) (new-col i64) (new-max-feed i64)) -> CollapseState
+    (let* ((exp-c (p/am-clamp-i64 new-exp 0 (p/AM-Q4-COORD-MAX)))
+           (col-c (p/am-clamp-i64 new-col 0 exp-c))
+           (span (fx- exp-c col-c))
+           (fmax (p/am-clamp-i64 new-max-feed 0 (tk-lazy-scroll-max-q4))))
+      (make-collapsestate exp-c col-c
+        (p/am-clamp-i64 (collapsestate-header-offset-q4 st) 0 span)
+        (p/am-clamp-i64 (collapsestate-feed-scroll-q4 st) 0 fmax)
+        fmax (fx+ (collapsestate-geom-gen st) 1) (collapsestate-jump-gen st))))
+
+  ;; Synchronize CollapseState after a programmatic feed scroll jump and bump jump-gen.
+  (def collapse-sync-jump ((st CollapseState) (target-feed-q4 i64) (expand-header bool)) -> CollapseState
+    (let ((fmax (collapsestate-max-feed-scroll-q4 st)))
+      (make-collapsestate (collapsestate-expanded-h-q4 st) (collapsestate-collapsed-h-q4 st)
+        (if expand-header 0 (collapsestate-header-offset-q4 st))
+        (p/am-clamp-i64 target-feed-q4 0 fmax) fmax
+        (collapsestate-geom-gen st) (fx+ (collapsestate-jump-gen st) 1))))
+
+  ;; Reset collapsing header offset to 0 without altering feed scroll position.
+  (def collapse-expand-explicit ((st CollapseState)) -> CollapseState
+    (cs-with st 0 (collapsestate-feed-scroll-q4 st)))
+
+  ;; Derive Mode-1 header offset directly from a host scroll-y position.
+  (def collapse-from-scroll-y ((st CollapseState) (scroll-y-q4 i64)) -> CollapseState
+    (let* ((span (fx- (collapsestate-expanded-h-q4 st) (collapsestate-collapsed-h-q4 st)))
+           (y (p/am-clamp-i64 scroll-y-q4 0 (collapsestate-max-feed-scroll-q4 st))))
+      (cs-with st (p/am-clamp-i64 y 0 span) y)))
+
+  ;; Overflow-checked decimal digit accumulation loop bounded by AM-I-MOB-MAX.
+  (def- dl-parse-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx> acc 0) acc -1)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57)) -1
+          (let ((d (fx- b 48)))
+            (if (fx> acc (fx/ (fx- (p/AM-I-MOB-MAX) d) 10)) -1
+              (dl-parse-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  ;; Parse a positive decimal deep-link :id (1..18 digits, no leading zero, <= I_MOB_MAX) or -1.
+  (def deep-link-parse-pos-id ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx< n 1) (fx> n 18) (fx= (byte s 0) 48)) -1 (dl-parse-loop s 0 n 0))))
+
+  ;; Return true iff both AM and Kit capability bitmasks include every required bit.
+  (def kit-cap-allowed? ((am-mask i64) (kit-mask i64) (req-am i64) (req-kit i64)) -> bool
+    (and (fx= (fxand am-mask req-am) req-am) (fx= (fxand kit-mask req-kit) req-kit)))
+
+  ;; Quantize a Q4 slider value to the nearest permitted tick in [lo, hi] (round-half-up ties).
+  (def slider-snap-q4 ((val i64) (lo i64) (hi i64) (step i64)) -> i64
+    (let ((cmax (p/AM-Q4-COORD-MAX))
+          (cmin (fx- 0 (p/AM-Q4-COORD-MAX))))
+      (if (or (fx< lo cmin) (fx> hi cmax) (fx> lo hi) (fx< step 1) (fx> step cmax))
+        lo
+        (let* ((clamped (p/am-clamp-i64 val lo hi))
+               (span (fx- hi lo))
+               (last-tick (fx+ lo (fx* (fx/ span step) step))))
+          (cond
+            ((fx<= clamped last-tick)
+             (let* ((rem (fxmod (fx- clamped lo) step)) (base (fx- clamped rem)))
+               (if (fx>= (fx* rem 2) step) (fx+ base step) base)))
+            ((fx>= (fx- clamped last-tick) (fx- hi clamped)) hi)
+            (t last-tick))))))
+
+  ;; Compute exact ceiling logical grid row count for 1..6 columns, or 0 outside bounds.
+  (def grid-row-count ((total-items i64) (cols i64)) -> i64
+    (if (or (fx<= total-items 0) (fx< cols 1) (fx> cols 6) (fx> total-items (p/AM-MAX-LAZY-TOTAL)))
+      0 (fx/ (fx+ total-items (fx- cols 1)) cols)))
+
+  ;; Clamp virtualized list window count into [0, min(AM-MAX-LAZY-TOTAL, AM-MAX-LAZY-ROWS)].
+  (def list-window-clamp ((total-rows i64) (max-window i64)) -> i64
+    (let ((tr (p/am-clamp-i64 total-rows 0 (p/AM-MAX-LAZY-TOTAL)))
+          (mw (p/am-clamp-i64 max-window 0 (p/AM-MAX-LAZY-ROWS))))
+      (if (fx<= tr mw) tr mw)))
+
+  ;; Return true iff an in-flight pagination request matches (req-gen, req-tok).
+  (def page-can-consume? ((req-active bool) (cur-gen i64) (cur-tok i64) (req-gen i64) (req-tok i64)) -> bool
+    (and req-active (fx= req-gen cur-gen) (fx= req-tok cur-tok)))
+
+  ;; Atomically consume a matching terminal pagination reply, clearing next-req-active on acceptance.
+  (def page-consume-terminal ((req-active bool) (cur-gen i64) (cur-tok i64) (req-gen i64) (req-tok i64)) -> PageConsumeResult
+    (if (page-can-consume? req-active cur-gen cur-tok req-gen req-tok)
+      (make-pageconsumeresult t nil) (make-pageconsumeresult nil req-active)))
+
+  ;; True iff byte b is an ASCII hexadecimal digit [0-9A-Fa-f].
+  (def- hex-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+  ;; True iff byte b is an allowed RFC 3986 HTTPS path/query/fragment character.
+  (def- url-rest-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126) (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39)
+        (fx= b 40) (fx= b 41) (fx= b 42) (fx= b 43) (fx= b 44) (fx= b 59) (fx= b 61) (fx= b 58)
+        (fx= b 64) (fx= b 47) (fx= b 63) (fx= b 35)))
+  ;; Locate the first '/', '?', or '#' delimiter ending the HTTPS authority segment.
+  (def- find-host-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 47) (fx= (byte s i) 63) (fx= (byte s i) 35))
+      i (find-host-end s (fx+ i 1) n)))
+  ;; Validate lowercase LDH HTTPS hostname (>= 2 labels, alphabetic TLD lead, no xn-- A-labels or @:[]\).
+  (def- check-https-host ((s str) (i i64) (end i64) (labels i64) (lbl i64) (tld-c i64) (prev-hy bool)) -> bool
+    (if (fx>= i end)
+      (and (fx> lbl 0) (not prev-hy) (fx>= (fx+ labels 1) 2) (fx>= tld-c 97) (fx<= tld-c 122))
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= lbl 0) (fx= b 120) (fx<= (fx+ i 4) end) (string-eq-at s i "xn--")) nil)
+          ((fx= b 46) (if (or (fx= lbl 0) prev-hy) nil (check-https-host s (fx+ i 1) end (fx+ labels 1) 0 0 nil)))
+          ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
+           (and (fx< lbl 63) (check-https-host s (fx+ i 1) end labels (fx+ lbl 1) (if (fx= lbl 0) b tld-c) nil)))
+          ((and (fx= b 45) (fx> lbl 0) (fx< lbl 63)) (check-https-host s (fx+ i 1) end labels (fx+ lbl 1) tld-c t))
+          (t nil)))))
+  ;; Validate HTTPS tail bytes; for image URIs also forbid query/fragment, dot-segments, and non-printable/traversal %HH escapes.
+  (def- check-url-tail ((s str) (i i64) (n i64) (img? bool)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (cond
+          ((and img? (or (fx= b 63) (fx= b 35))) nil)
+          ((fx= b 37)
+           (if (fx>= (fx+ i 2) n) nil
+             (let ((h1 (byte s (fx+ i 1))) (h2 (byte s (fx+ i 2))))
+               (if (and (hex-byte? h1) (hex-byte? h2)
+                        (or (not img?)
+                            (and (fx>= h1 50) (fx<= h1 55)
+                                 (not (or (and (fx= h1 50) (or (fx= h2 101) (fx= h2 69) (fx= h2 102) (fx= h2 70)))
+                                          (and (fx= h1 53) (or (fx= h2 99) (fx= h2 67)))
+                                          (and (fx= h1 55) (or (fx= h2 102) (fx= h2 70))))))))
+                 (check-url-tail s (fx+ i 3) n img?) nil))))
+          ((and img? (fx= b 46)
+                (or (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46))
+                    (and (fx= (byte s (fx- i 1)) 47)
+                         (or (fx= (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))))) nil)
+          ((url-rest-byte? b) (check-url-tail s (fx+ i 1) n img?))
+          (t nil)))))
+  ;; Shared strict https:// URL validator parameterized by image-URI traversal restrictions.
+  (def- https-valid-inner? ((s str) (img? bool)) -> bool
+    (let ((n (len s)))
+      (if (or (fx< n 11) (fx> n 2048) (not (string-eq-at s 0 "https://"))) nil
+        (let ((he (find-host-end s 8 n)))
+          (and (fx> he 8) (fx<= (fx- he 8) 253) (check-https-host s 8 he 0 0 0 nil) (check-url-tail s he n img?))))))
+  ;; Return true iff s is a valid strict https:// URL matching am_native_service_val.h.
+  (def kit-https-url-valid? ((s str)) -> bool (https-valid-inner? s nil))
+  ;; Validate bundle:// identifier suffix matching [a-z0-9_]+.
+  (def- check-bundle-id ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+          (check-bundle-id s (fx+ i 1) n) nil))))
+  ;; Return true iff s is a valid bundle://[a-z0-9_]{1,64} or traversal-free https:// image URI.
+  (def kit-image-uri-valid? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (and (fx>= n 10) (fx<= n 73) (string-eq-at s 0 "bundle://"))
+        (check-bundle-id s 9 n) (https-valid-inner? s t)))))

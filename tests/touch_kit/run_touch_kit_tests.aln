@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/run_touch_kit_tests.aln -- Consolidated parallel verification runner for AlienTouch Kit.
+;;; Runs all 8 pure/C11 Alien test suites plus tests/touch_kit/test_web_adapter.mjs in parallel via
+;;; sh/run-parallel with isolated per-suite temporary directories, fail-closed missing-file checks,
+;;; and exact passed / passed_with_skips / skipped / failed accounting.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type tk-env (list (pair str str)))
+(type tk-job (tuple str (list str) (? tk-env) (? str) i64))
+(type tk-result (tuple str i64 str str i64))
+
+;; Return the ordered list of all 8 required AlienTouch Kit Alien verification suites.
+(def- aln-suites () -> (list str)
+  (list
+    "tests/touch_kit/test_constants_assets.aln"
+    "tests/touch_kit/test_nav_collapse.aln"
+    "tests/touch_kit/test_forms_list.aln"
+    "tests/touch_kit/test_bundle_admission.aln"
+    "tests/touch_kit/test_device_caps.aln"
+    "tests/touch_kit/test_data_outbox.aln"
+    "tests/touch_kit/test_parity.aln"
+    "tests/touch_kit/test_zero_bloat.aln"))
+
+;; Return the required Node Web companion adapter test path.
+(def- web-suite-path () -> str "tests/touch_kit/test_web_adapter.mjs")
+
+;; Create an isolated 0700 per-suite temp dir under tmp via mktemp -d, returning its path or "".
+(def- make-suite-tmp ((tmp str) (idx i64)) -> str (!exec)
+  (let* ((tpl (sh/path-join tmp (cat "suite_" (str idx) ".XXXXXX")))
+         (r (sh/exec-cmd (list "mktemp" "-d" "--" tpl) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Build parallel job specs for all required .aln suites, failing closed on missing files or temp dirs.
+(def- build-aln-jobs ((suites (list str)) (tmp str) (idx i64) (acc (list tk-job)) (fails i64))
+    -> (pair (list tk-job) i64) (!io !fs-ro !exec)
+  (if (null suites)
+    (cons (reverse acc) fails)
+    (let ((path (car suites)))
+      (if (not (sh/file-p path))
+        (progn
+          (print-err (cat "[FAIL] " path ": required test file missing"))
+          (build-aln-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ fails 1)))
+        (let ((sdir (make-suite-tmp tmp idx)))
+          (if (equal sdir "")
+            (progn
+              (print-err (cat "[FAIL] " path ": mktemp -d failed"))
+              (build-aln-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ fails 1)))
+            (let* ((env (list (cons "TMPDIR" sdir)))
+                   (job (vec path (list "build/alien-run" "--lib-dir" "lib" path) env nil 300)))
+              (build-aln-jobs (cdr suites) tmp (fx+ idx 1) (cons job acc) fails))))))))
+
+;; Echo every child [SKIP] line with its suite label so optional-tool skips are never hidden.
+(def- print-child-skips ((label str) (skips (list str))) -> i64 !io
+  (if (null skips)
+    0
+    (progn
+      (print (cat "  " (car skips) " (" label ")"))
+      (print-child-skips label (cdr skips)))))
+
+;; Tally parallel suite results into #(passed passed_with_skips skipped failed) with strict skip accounting.
+(def- report-results ((results (list tk-result)) (passed i64) (pws i64) (skipped i64) (failed i64))
+    -> (vec i64) !io
+  (if (null results)
+    (vec passed pws skipped failed)
+    (let* ((r (car results))
+           (label (at r 0))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4))
+           (combined (cat out "\n" err))
+           (fail-ls (tk/fail-lines combined))
+           (skip-ls (tk/skip-scan combined))
+           (whole-skip (tk/has-skip-suite combined)))
+      (progn
+        (if (fx> (len (s/trim out)) 0) (print (s/trim out)) nil)
+        (if (fx> (len (s/trim err)) 0) (print-err (s/trim err)) nil)
+        (cond
+          ((or (not (fx= rc 0)) (not (null fail-ls)))
+           (progn
+             (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)"))
+             (report-results (cdr results) passed pws skipped (fx+ failed 1))))
+          (whole-skip
+           (progn
+             (print (cat "[SKIP] " label " (" (str ms) " ms)"))
+             (print-child-skips label skip-ls)
+             (report-results (cdr results) passed pws (fx+ skipped 1) failed)))
+          ((not (null skip-ls))
+           (progn
+             (print (cat "[PASS-WITH-SKIPS] " label " (" (str (len skip-ls)) " skip(s), " (str ms) " ms)"))
+             (print-child-skips label skip-ls)
+             (report-results (cdr results) passed (fx+ pws 1) skipped failed)))
+          (t
+           (progn
+             (print (cat "[PASS] " label " (" (str ms) " ms)"))
+             (report-results (cdr results) (fx+ passed 1) pws skipped failed))))))))
+
+;; Build the optional-tool-aware Web adapter job; missing test_web_adapter.mjs fails closed (never skips).
+(def- prepare-web-job ((tmp str) (idx i64)) -> (tuple (? tk-job) i64 i64) (!io !fs-ro !exec)
+  (let ((js-path (web-suite-path)))
+    (if (not (sh/file-p js-path))
+      (progn
+        (print-err (cat "[FAIL] " js-path ": required test file missing"))
+        (vec nil 0 1))
+      (let ((node (sh/sys-which "node")))
+        (if (null node)
+          (progn
+            (print (cat "[SKIP] " js-path ": node not found"))
+            (vec nil 1 0))
+          (let ((sdir (make-suite-tmp tmp idx)))
+            (if (equal sdir "")
+              (progn
+                (print-err (cat "[FAIL] " js-path ": mktemp -d failed"))
+                (vec nil 0 1))
+              (vec (vec js-path (list node js-path) (list (cons "TMPDIR" sdir)) nil 300) 0 0))))))))
+
+;; Choose bounded parallel worker count (1..9) from host CPU count.
+(def- worker-count () -> i64 (!fs-ro !exec)
+  (let ((n (sh/nproc)))
+    (cond
+      ((fx< n 1) 1)
+      ((fx> n 9) 9)
+      (t n))))
+
+;; Execute all AlienTouch Kit suites in parallel inside an auto-cleaned scratch root directory.
+(def- run-all-suites () -> i64 (!io !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "tk-runner"
+    (lambda ((tmp str)) -> i64
+      (let* ((aln-built (build-aln-jobs (aln-suites) tmp 0 nil 0))
+             (aln-jobs (car aln-built))
+             (pre-fails (cdr aln-built))
+             (web-prep (prepare-web-job tmp (len (aln-suites))))
+             (web-job (at web-prep 0))
+             (web-skip (at web-prep 1))
+             (web-fail (at web-prep 2))
+             (all-jobs (if (null web-job) aln-jobs (append aln-jobs (list web-job))))
+             (results (if (null all-jobs) nil (sh/run-parallel (worker-count) all-jobs)))
+             (counts (report-results results 0 0 web-skip (fx+ pre-fails web-fail)))
+             (passed (at counts 0))
+             (pws (at counts 1))
+             (skipped (at counts 2))
+             (failed (at counts 3))
+             (status (cond
+                       ((fx> failed 0) "FAILED")
+                       ((or (fx> pws 0) (fx> skipped 0)) "PASSED-WITH-SKIPS")
+                       (t "PASSED"))))
+        (progn
+          (print (cat "\n=== AlienTouch Kit Summary (" status "): passed=" (str passed)
+                      " passed_with_skips=" (str pws) " skipped=" (str skipped)
+                      " failed=" (str failed) " ==="))
+          (if (fx= failed 0) 0 1))))))
+
+;; Entrypoint executing all AlienTouch Kit suites in parallel and exiting 0 iff failed == 0.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (run-all-suites))

@@ -1,0 +1,168 @@
+;;; lib/touch_kit/theme.aln -- Semantic design tokens, verified chrome roles, and base styled builders.
+;;; 100% pure (--strict-types --caps none), imports touch.proto_ids, touch.ui, and touch_kit.kernel.
+
+(module touch_kit.theme
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch_kit.kernel :as k)
+  (export ThemeTokens make-themetokens themetokens-p
+          themetokens-is-dark themetokens-high-contrast
+          themetokens-bg themetokens-surface themetokens-card themetokens-chip
+          themetokens-fg themetokens-fg-muted themetokens-accent themetokens-accent-fg
+          themetokens-danger themetokens-danger-fg themetokens-border
+          themetokens-radius-sm-q4 themetokens-radius-md-q4 themetokens-radius-lg-q4
+          themetokens-space-sm-q4 themetokens-space-md-q4 themetokens-space-lg-q4
+          themetokens-font-body-q4 themetokens-font-title-q4 themetokens-font-caption-q4
+          CHROME-ROOT CHROME-NAV CHROME-TABBAR CHROME-TAB-ACTIVE CHROME-CARD
+          CHROME-CHIP CHROME-CHIP-ACTIVE CHROME-ACTION-BTN CHROME-FAB CHROME-GLASS-PILL CHROME-HEART-BURST
+          chrome-role-valid? theme-light theme-dark theme-high-contrast-light theme-high-contrast-dark
+          theme-contrast-ok? kit-root-box kit-card kit-fab kit-glass-pill
+          kit-divider kit-badge kit-text-title kit-text-body kit-text-caption)
+
+  ;; Semantic design tokens carrying WCAG-checked RGBA colors, radii, spacing, and typography in Q4.
+  (struct ThemeTokens
+    (is-dark bool) (high-contrast bool)
+    (bg i64) (surface i64) (card i64) (chip i64) (fg i64) (fg-muted i64)
+    (accent i64) (accent-fg i64) (danger i64) (danger-fg i64) (border i64)
+    (radius-sm-q4 i64) (radius-md-q4 i64) (radius-lg-q4 i64)
+    (space-sm-q4 i64) (space-md-q4 i64) (space-lg-q4 i64)
+    (font-body-q4 i64) (font-title-q4 i64) (font-caption-q4 i64))
+
+  ;; Verified native chrome role token for the root surface container.
+  (def CHROME-ROOT () -> str "chrome:root")
+  ;; Verified native chrome role token for the top navigation bar.
+  (def CHROME-NAV () -> str "chrome:nav")
+  ;; Verified native chrome role token for the bottom tab bar.
+  (def CHROME-TABBAR () -> str "chrome:tabbar")
+  ;; Verified native chrome role token for the active tab pill.
+  (def CHROME-TAB-ACTIVE () -> str "chrome:tab_active")
+  ;; Verified native chrome role token for elevated card containers.
+  (def CHROME-CARD () -> str "chrome:card")
+  ;; Verified native chrome role token for inactive filter chips.
+  (def CHROME-CHIP () -> str "chrome:chip")
+  ;; Verified native chrome role token for active filter chips.
+  (def CHROME-CHIP-ACTIVE () -> str "chrome:chip_active")
+  ;; Verified native chrome role token for circular icon action buttons.
+  (def CHROME-ACTION-BTN () -> str "chrome:action_btn")
+  ;; Verified native chrome role token for floating action buttons.
+  (def CHROME-FAB () -> str "chrome:fab")
+  ;; Verified native chrome role token for frosted glass overlay pills.
+  (def CHROME-GLASS-PILL () -> str "chrome:glass_pill")
+  ;; Verified native chrome role token for animated heart burst overlays.
+  (def CHROME-HEART-BURST () -> str "chrome:heart_burst")
+
+  ;; Return true iff role is one of the exact 11 verified platform chrome:* tokens.
+  (def chrome-role-valid? ((role str)) -> bool
+    (or (equal role (CHROME-ROOT)) (equal role (CHROME-NAV)) (equal role (CHROME-TABBAR))
+        (equal role (CHROME-TAB-ACTIVE)) (equal role (CHROME-CARD)) (equal role (CHROME-CHIP))
+        (equal role (CHROME-CHIP-ACTIVE)) (equal role (CHROME-ACTION-BTN))
+        (equal role (CHROME-FAB)) (equal role (CHROME-GLASS-PILL)) (equal role (CHROME-HEART-BURST))))
+
+  ;; Construct ThemeTokens with the shared spacing, radius, and typography scale.
+  (def- mk-tokens ((dark bool) (hc bool) (bg i64) (surf i64) (card i64) (chip i64)
+                   (fg i64) (muted i64) (acc i64) (acc-fg i64) (dng i64) (dng-fg i64) (bdr i64)) -> ThemeTokens
+    (make-themetokens dark hc bg surf card chip fg muted acc acc-fg dng dng-fg bdr
+                      96 192 320 128 256 384 240 320 192))
+
+  ;; Light theme tokens meeting WCAG AA (>= 1168 Q8) across all foreground/surface pairs.
+  (def theme-light () -> ThemeTokens
+    (mk-tokens nil nil (k/rgba-pack 248 250 252 255) (k/rgba-pack 255 255 255 255)
+      (k/rgba-pack 255 255 255 255) (k/rgba-pack 226 232 240 255) (k/rgba-pack 15 23 42 255)
+      (k/rgba-pack 71 85 105 255) (k/rgba-pack 29 78 216 255) (k/rgba-pack 255 255 255 255)
+      (k/rgba-pack 185 28 28 255) (k/rgba-pack 255 255 255 255) (k/rgba-pack 203 213 225 255)))
+
+  ;; Dark theme tokens meeting WCAG AA (>= 1168 Q8) across all foreground/surface pairs.
+  (def theme-dark () -> ThemeTokens
+    (mk-tokens t nil (k/rgba-pack 11 17 32 255) (k/rgba-pack 17 24 39 255)
+      (k/rgba-pack 30 41 59 255) (k/rgba-pack 51 65 85 255) (k/rgba-pack 248 250 252 255)
+      (k/rgba-pack 203 213 225 255) (k/rgba-pack 96 165 250 255) (k/rgba-pack 11 17 32 255)
+      (k/rgba-pack 248 113 113 255) (k/rgba-pack 11 17 32 255) (k/rgba-pack 71 85 105 255)))
+
+  ;; High-contrast light theme tokens meeting WCAG AAA (>= 1808 Q8) across all pairs.
+  (def theme-high-contrast-light () -> ThemeTokens
+    (mk-tokens nil t (k/rgba-pack 255 255 255 255) (k/rgba-pack 255 255 255 255)
+      (k/rgba-pack 255 255 255 255) (k/rgba-pack 241 245 249 255) (k/rgba-pack 0 0 0 255)
+      (k/rgba-pack 30 41 59 255) (k/rgba-pack 0 51 153 255) (k/rgba-pack 255 255 255 255)
+      (k/rgba-pack 153 0 0 255) (k/rgba-pack 255 255 255 255) (k/rgba-pack 15 23 42 255)))
+
+  ;; High-contrast dark theme tokens meeting WCAG AAA (>= 1808 Q8) across all pairs.
+  (def theme-high-contrast-dark () -> ThemeTokens
+    (mk-tokens t t (k/rgba-pack 0 0 0 255) (k/rgba-pack 0 0 0 255)
+      (k/rgba-pack 10 15 26 255) (k/rgba-pack 30 41 59 255) (k/rgba-pack 255 255 255 255)
+      (k/rgba-pack 226 232 240 255) (k/rgba-pack 147 197 253 255) (k/rgba-pack 0 0 0 255)
+      (k/rgba-pack 252 165 165 255) (k/rgba-pack 0 0 0 255) (k/rgba-pack 226 232 240 255)))
+
+  ;; Verify all foreground/background token pairs satisfy AA (1168 Q8) or AAA (1808 Q8) via kernel math.
+  (def theme-contrast-ok? ((th ThemeTokens)) -> bool
+    (let ((fl (if (themetokens-high-contrast th) 1808 1168)))
+      (and (fx>= (k/wcag-contrast-q8 (themetokens-fg th) (themetokens-bg th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-fg th) (themetokens-surface th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-fg th) (themetokens-card th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-fg th) (themetokens-chip th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-fg-muted th) (themetokens-bg th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-fg-muted th) (themetokens-card th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-accent-fg th) (themetokens-accent th)) fl)
+           (fx>= (k/wcag-contrast-q8 (themetokens-danger-fg th) (themetokens-danger th)) fl))))
+
+  ;; Build a themed text node with explicit foreground, font size, and weight.
+  (def- styled-text ((key i64) (txt str) (fg i64) (sz i64) (wt i64)) -> ui/VNode
+    (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-text key (ui/default-style) txt)
+      (p/AM-PROP-FG-RGBA) fg) (p/AM-PROP-FONT-SIZE-Q4) sz) (p/AM-PROP-FONT-WEIGHT) wt))
+
+  ;; Build the root themed container carrying chrome:root and canvas background.
+  (def kit-root-box ((key i64) (th ThemeTokens) (children (list ui/VNode))) -> ui/VNode
+    (let ((st (ui/style-with-flex (ui/default-style) 1 1 -1)))
+      (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-vstack key st children)
+        (p/AM-PROP-BG-RGBA) (themetokens-bg th)) (p/AM-PROP-CLIP) 1) (p/AM-PROP-A11Y-ROLE) (CHROME-ROOT))))
+
+  ;; Build an elevated themed card container carrying chrome:card.
+  (def kit-card ((key i64) (th ThemeTokens) (children (list ui/VNode))) -> ui/VNode
+    (let* ((pad (themetokens-space-md-q4 th))
+           (st (ui/style-with-gap (ui/style-with-pad (ui/default-style) pad pad pad pad)
+                                  (themetokens-space-sm-q4 th))))
+      (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32
+        (ui/v-vstack key st children) (p/AM-PROP-BG-RGBA) (themetokens-card th))
+        (p/AM-PROP-RADIUS-Q4) (themetokens-radius-md-q4 th)) (p/AM-PROP-BORDER-W-Q4) 16)
+        (p/AM-PROP-BORDER-RGBA) (themetokens-border th)) (p/AM-PROP-A11Y-ROLE) (CHROME-CARD))))
+
+  ;; Build a floating action button carrying chrome:fab and an AM_EV_TAP binding.
+  (def kit-fab ((key i64) (th ThemeTokens) (label str) (tap-hid i64)) -> ui/VNode
+    (let ((st (ui/style-with-align (ui/style-with-justify (ui/style-with-size (ui/default-style) 896 896)
+                (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER))))
+      (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32
+        (ui/v-button key st label tap-hid) (p/AM-PROP-BG-RGBA) (themetokens-accent th))
+        (p/AM-PROP-FG-RGBA) (themetokens-accent-fg th)) (p/AM-PROP-RADIUS-Q4) 448)
+        (p/AM-PROP-A11Y-ROLE) (CHROME-FAB))))
+
+  ;; Build a frosted overlay pill container carrying chrome:glass_pill.
+  (def kit-glass-pill ((key i64) (th ThemeTokens) (children (list ui/VNode))) -> ui/VNode
+    (let ((st (ui/style-with-align (ui/style-with-pad (ui/default-style) 64 160 64 160) (p/AM-ALIGN-CENTER))))
+      (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-hstack key st children)
+        (p/AM-PROP-BG-RGBA) (themetokens-surface th)) (p/AM-PROP-RADIUS-Q4) (themetokens-radius-lg-q4 th))
+        (p/AM-PROP-A11Y-ROLE) (CHROME-GLASS-PILL))))
+
+  ;; Build a 1 pt hairline divider as a plain styled AM_VIEW_BOX with zero chrome:* role.
+  (def kit-divider ((key i64) (th ThemeTokens)) -> ui/VNode
+    (ui/vnode-set-i32 (ui/v-box key (ui/style-with-size (ui/default-style) -1 16) nil)
+                      (p/AM-PROP-BG-RGBA) (themetokens-border th)))
+
+  ;; Build a compact status badge as a plain styled AM_VIEW_BOX with zero chrome:* role.
+  (def kit-badge ((key i64) (th ThemeTokens) (label str) (danger bool)) -> ui/VNode
+    (let* ((bg (if danger (themetokens-danger th) (themetokens-accent th)))
+           (fg (if danger (themetokens-danger-fg th) (themetokens-accent-fg th)))
+           (txt (styled-text (fx+ key 1) label fg (themetokens-font-caption-q4 th) 700)))
+      (ui/vnode-set-i32 (ui/vnode-set-i32
+        (ui/v-box key (ui/style-with-pad (ui/default-style) 32 112 32 112) (list txt))
+        (p/AM-PROP-BG-RGBA) bg) (p/AM-PROP-RADIUS-Q4) (themetokens-radius-lg-q4 th))))
+
+  ;; Build a themed title text node.
+  (def kit-text-title ((key i64) (th ThemeTokens) (text str)) -> ui/VNode
+    (styled-text key text (themetokens-fg th) (themetokens-font-title-q4 th) 700))
+
+  ;; Build a themed body text node.
+  (def kit-text-body ((key i64) (th ThemeTokens) (text str)) -> ui/VNode
+    (styled-text key text (themetokens-fg th) (themetokens-font-body-q4 th) 400))
+
+  ;; Build a themed muted caption text node.
+  (def kit-text-caption ((key i64) (th ThemeTokens) (text str)) -> ui/VNode
+    (styled-text key text (themetokens-fg-muted th) (themetokens-font-caption-q4 th) 500)))

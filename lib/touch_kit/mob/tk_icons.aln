@@ -1,0 +1,37 @@
+;;; lib/touch_kit/mob/tk_icons.aln -- Self-contained MIR-Mob 27-icon catalog (Tier A 16 + Tier B 11).
+
+;; Compact pipe-delimited membership check (exact token match between '|' delimiters).
+(def- tk-ic-mem? ((name str) (tbl str) (i i64) (n i64) (st i64)) -> bool
+  (cond
+    ((>= i n) false)
+    ((str-eq (str-slice-bytes tbl i (+ i 1)) "|")
+     (if (and (< st i) (str-eq name (str-slice-bytes tbl st i))) t
+       (tk-ic-mem? name tbl (+ i 1) n (+ i 1))))
+    (t (tk-ic-mem? name tbl (+ i 1) n st))))
+
+;; Shared length/ASCII guard + pipe-delimited catalog lookup for Tier A and Tier B icon sets.
+(def- tk-ic-in? ((name str) (tbl str) (n i64)) -> bool
+  (let ((ln (str-byte-len name)))
+    (and (> ln 0) (<= ln 16) (= ln (str-codepoints name)) (tk-ic-mem? name tbl 1 n 1))))
+
+;; Return true iff name is one of the 16 Tier A icons shipped on both iOS and Android stock hosts.
+(def tk-icon-tier-a? ((name str)) -> bool
+  (tk-ic-in? name "|albums|bookmark|camera|expand|feed|heart|heart.fill|moon|pin|refresh|share|sparkles|studio|sun|verified|worlds|" 112))
+
+;; Return true iff name is one of the 11 Tier B icons backed by ext/touch_kit/{android,web}.
+(def tk-icon-tier-b? ((name str)) -> bool
+  (tk-ic-in? name "|add|albums.fill|bell|bookmark.fill|comment|home|home.fill|more|search|send|worlds.fill|" 88))
+
+;; Return true iff name matches any of the 27 canonical AlienTouch Kit icons.
+(def tk-icon-valid? ((name str)) -> bool (or (tk-icon-tier-a? name) (tk-icon-tier-b? name)))
+
+;; Return the canonical AM_PROP_ASSET_ID value "icon:<name>" (falling back to "icon:sparkles").
+(def tk-icon-asset ((name str)) -> str (str-cat "icon:" (if (tk-icon-valid? name) name "sparkles")))
+
+;; Build an AM_VIEW_IMAGE icon node emitting "icon:<name>" on AM_PROP_ASSET_ID (102).
+(def tk-icon ((key i64) (name str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> VNode
+  (let* ((sz (mob-clamp size-q4 16 536870911))
+         (st (make-style sz sz 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255))
+         (p0 (make-prop 2 tint-rgba)) (p1 (make-prop 102 (tk-icon-asset name)))
+         (props (if (> (str-byte-len a11y-label) 0) (vec p0 p1 (make-prop 103 a11y-label)) (vec p0 p1))))
+    (v-node 7 key props nil nil st nil)))

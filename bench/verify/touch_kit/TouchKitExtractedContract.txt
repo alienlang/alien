@@ -1,0 +1,345 @@
+def inFix61 (n : Int) : Prop := -aFxHalf ≤ n ∧ n < aFxHalf
+
+def inIMob (n : Int) : Prop := -288230376151711744 ≤ n ∧ n ≤ 288230376151711743
+
+def validCollapseFields (expH colH hoff fscr fmax ggen jgen : Int) : Prop :=
+  0 ≤ colH ∧ colH ≤ expH ∧ expH ≤ 536870911 ∧
+  0 ≤ hoff ∧ hoff ≤ expH - colH ∧
+  0 ≤ fscr ∧ fscr ≤ fmax ∧ fmax ≤ 1099511627776 ∧
+  inFix61 ggen ∧ inFix61 jgen
+
+def mkCollapseAVal (expH colH hoff fscr fmax ggen jgen : Int) : AVal :=
+  touch_kit_kernel_make_collapsestate
+    (AVal.int expH) (AVal.int colH) (AVal.int hoff)
+    (AVal.int fscr) (AVal.int fmax) (AVal.int ggen) (AVal.int jgen)
+
+def signInt (x : Int) : Int :=
+  if x > 0 then 1 else if x < 0 then -1 else 0
+
+def sliderPermittedTick (lo hi step t : Int) : Prop :=
+  t = hi ∨ (∃ k : Int, 0 ≤ k ∧ t = lo + k * step ∧ t ≤ hi)
+
+def wcagLinHalfUlp (c y : Int) : Prop :=
+  0 ≤ y ∧ y ≤ 65535 ∧
+  if c ≤ 10 then
+    323 * (2 * y - 1) ≤ 2 * 6425 * c ∧ 2 * 6425 * c ≤ 323 * (2 * y + 1)
+  else
+    ((2 * y - 1) ^ 5) * (10761 ^ 12) ≤ ((2 * 65535) ^ 5) * ((40 * c + 561) ^ 12) ∧
+    ((2 * 65535) ^ 5) * ((40 * c + 561) ^ 12) ≤ ((2 * y + 1) ^ 5) * (10761 ^ 12)
+
+def wcagChanFloor (c s val : Int) : Prop :=
+  0 ≤ val ∧ val ≤ 65535 * s ∧
+  if c ≤ 10 then
+    323 * val ≤ 6425 * c * s ∧ 6425 * c * s ≤ 323 * (val + 1)
+  else
+    (val ^ 5) * (10761 ^ 12) ≤ ((65535 * s) ^ 5) * ((40 * c + 561) ^ 12) ∧
+    ((65535 * s) ^ 5) * ((40 * c + 561) ^ 12) ≤ ((val + 1) ^ 5) * (10761 ^ 12)
+
+theorem tk_scroll_1_single_consumer_exclusive
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) :
+    ∃ hoff' fscr' c h f defRem disc : Int,
+      touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH hoff' fscr' fmax ggen jgen)
+          (AVal.int c) (AVal.int h) (AVal.int f) (AVal.int defRem) (AVal.int disc) ∧
+      (h = 0 ∨ f = 0) ∧
+      (c = 0 → h = 0 ∧ f = 0) ∧
+      (c = 1 → f = 0) ∧
+      (c = 2 → h = 0)
+
+theorem tk_scroll_2_exact_conservation
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) :
+    (∃ hoff' fscr' c h f defRem disc : Int,
+      touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH hoff' fscr' fmax ggen jgen)
+          (AVal.int c) (AVal.int h) (AVal.int f) (AVal.int defRem) (AVal.int disc) ∧
+      h + f + defRem + disc = delta ∧
+      hoff' = hoff + h ∧
+      fscr' = fscr + f ∧
+      inIMob h ∧ inIMob f ∧ inIMob defRem ∧ inIMob disc ∧
+      inIMob hoff' ∧ inIMob fscr') ∧
+    (touch_kit_kernel_collapse_step
+      (mkCollapseAVal 100 40 60 1099511627776 1099511627776 0 0)
+      (AVal.int (-288230376151711744)) =
+      touch_kit_kernel_make_collapsestep
+        (mkCollapseAVal 100 40 60 0 1099511627776 0 0)
+        (AVal.int 2) (AVal.int 0) (AVal.int (-1099511627776))
+        (AVal.int (-288229276640083968)) (AVal.int 0))
+
+theorem tk_scroll_3_bounds_preserved
+    (expH colH hoff fscr fmax ggen jgen delta newExp newCol newMaxFeed targetFeed : Int)
+    (expandHdr : Bool)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hgg : inFix61 (ggen + 1)) (hjg : inFix61 (jgen + 1))
+    (hd : inIMob delta)
+    (hne : inFix61 newExp) (hnc : inFix61 newCol) (hnm : inFix61 newMaxFeed)
+    (htf : inFix61 targetFeed) :
+    let st := mkCollapseAVal expH colH hoff fscr fmax ggen jgen
+    (∃ hoff' fscr' c h f defRem disc : Int,
+      touch_kit_kernel_collapse_step st (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH hoff' fscr' fmax ggen jgen)
+          (AVal.int c) (AVal.int h) (AVal.int f) (AVal.int defRem) (AVal.int disc) ∧
+      validCollapseFields expH colH hoff' fscr' fmax ggen jgen) ∧
+    (∃ exp' col' hoff' fscr' fmax' : Int,
+      touch_kit_kernel_collapse_rebound st (AVal.int newExp) (AVal.int newCol) (AVal.int newMaxFeed) =
+        mkCollapseAVal exp' col' hoff' fscr' fmax' (ggen + 1) jgen ∧
+      validCollapseFields exp' col' hoff' fscr' fmax' (ggen + 1) jgen) ∧
+    (∃ hoff' fscr' : Int,
+      touch_kit_kernel_collapse_sync_jump st (AVal.int targetFeed) (aBool expandHdr) =
+        mkCollapseAVal expH colH hoff' fscr' fmax ggen (jgen + 1) ∧
+      validCollapseFields expH colH hoff' fscr' fmax ggen (jgen + 1)) ∧
+    (touch_kit_kernel_collapse_expand_explicit st =
+      mkCollapseAVal expH colH 0 fscr fmax ggen jgen ∧
+      validCollapseFields expH colH 0 fscr fmax ggen jgen)
+
+theorem tk_scroll_4_downward_header_first
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) (hpos : 0 < delta) (hrem : hoff < expH - colH) :
+    let hStep := if delta ≤ (expH - colH) - hoff then delta else (expH - colH) - hoff
+    touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+      touch_kit_kernel_make_collapsestep
+        (mkCollapseAVal expH colH (hoff + hStep) fscr fmax ggen jgen)
+        (AVal.int 1) (AVal.int hStep) (AVal.int 0) (AVal.int (delta - hStep)) (AVal.int 0) ∧
+    0 < hStep ∧ hStep ≤ delta ∧ 0 ≤ delta - hStep
+
+theorem tk_scroll_5_downward_feed_after_collapsed
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) (hpos : 0 < delta) (hcol : hoff = expH - colH) :
+    (fscr < fmax →
+      let fStep := if delta ≤ fmax - fscr then delta else fmax - fscr
+      touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH hoff (fscr + fStep) fmax ggen jgen)
+          (AVal.int 2) (AVal.int 0) (AVal.int fStep) (AVal.int 0) (AVal.int (delta - fStep)) ∧
+      0 < fStep ∧ fStep ≤ delta) ∧
+    (fscr = fmax →
+      touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH hoff fscr fmax ggen jgen)
+          (AVal.int 0) (AVal.int 0) (AVal.int 0) (AVal.int 0) (AVal.int delta))
+
+theorem tk_scroll_6_upward_never_resurfaces_mid_feed
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) (hneg : delta < 0) (hmid : 0 < fscr) :
+    let fStep := if delta ≥ -fscr then delta else -fscr
+    touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+      touch_kit_kernel_make_collapsestep
+        (mkCollapseAVal expH colH hoff (fscr + fStep) fmax ggen jgen)
+        (AVal.int 2) (AVal.int 0) (AVal.int fStep) (AVal.int (delta - fStep)) (AVal.int 0) ∧
+    fStep < 0 ∧ delta ≤ fStep ∧ 0 ≤ fscr + fStep
+
+theorem tk_scroll_7_upward_top_resurfaces_header
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) (hneg : delta < 0) (htop : fscr = 0) :
+    (0 < hoff →
+      let hStep := if delta ≥ -hoff then delta else -hoff
+      touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH (hoff + hStep) 0 fmax ggen jgen)
+          (AVal.int 1) (AVal.int hStep) (AVal.int 0) (AVal.int 0) (AVal.int (delta - hStep)) ∧
+      hStep < 0 ∧ delta ≤ hStep ∧ 0 ≤ hoff + hStep) ∧
+    (hoff = 0 →
+      touch_kit_kernel_collapse_step (mkCollapseAVal expH colH hoff fscr fmax ggen jgen) (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH 0 0 fmax ggen jgen)
+          (AVal.int 0) (AVal.int 0) (AVal.int 0) (AVal.int 0) (AVal.int delta))
+
+theorem tk_scroll_8_sign_monotone_and_expand
+    (expH colH hoff fscr fmax ggen jgen delta : Int)
+    (hv : validCollapseFields expH colH hoff fscr fmax ggen jgen)
+    (hd : inIMob delta) :
+    let st := mkCollapseAVal expH colH hoff fscr fmax ggen jgen
+    let stTyped := TouchKitKernelCollapsestate.mk expH colH hoff fscr fmax ggen jgen
+    (∃ hoff' fscr' c h f defRem disc : Int,
+      touch_kit_kernel_collapse_step st (AVal.int delta) =
+        touch_kit_kernel_make_collapsestep
+          (mkCollapseAVal expH colH hoff' fscr' fmax ggen jgen)
+          (AVal.int c) (AVal.int h) (AVal.int f) (AVal.int defRem) (AVal.int disc) ∧
+      (signInt (h + f) = 0 ∨ signInt (h + f) = signInt delta) ∧
+      (c ≠ 0 → signInt (h + f) = signInt delta) ∧
+      (c = 0 → h = 0 ∧ f = 0)) ∧
+    touch_kit_kernel_collapse_expand_explicit st =
+      mkCollapseAVal expH colH 0 fscr fmax ggen jgen ∧
+    (touch_kit_kernel_collapse_expand_explicit_typed stTyped).header_offset_q4 = 0 ∧
+    (touch_kit_kernel_collapse_expand_explicit_typed stTyped).feed_scroll_q4 = fscr
+
+theorem tk_nav_1_depth_bounded (depth host topKind newKind : Int) (hasDup : Bool)
+    (hd : inFix61 depth) (hh : inFix61 host) (ht : inFix61 topKind) (hn : inFix61 newKind) :
+    0 ≤ touch_kit_kernel_present_pop_depth_typed depth host ∧
+    touch_kit_kernel_present_pop_depth_typed depth host ≤ 8 ∧
+    touch_kit_kernel_present_pop_depth (AVal.int depth) (AVal.int host) =
+      AVal.int (touch_kit_kernel_present_pop_depth_typed depth host) ∧
+    (touch_kit_kernel_present_can_push_p_typed depth topKind newKind hasDup = true →
+      0 ≤ depth ∧ depth < 8)
+
+theorem tk_nav_2_screen_id_u32_valid (sid : Int) (hs : inFix61 sid) :
+    (touch_kit_kernel_present_id_valid_p_typed sid = true ↔ 1 ≤ sid ∧ sid ≤ 4294967295) ∧
+    touch_kit_kernel_present_id_valid_p (AVal.int sid) =
+      aBool (touch_kit_kernel_present_id_valid_p_typed sid)
+
+theorem tk_nav_3_no_dup_and_z_order_safe (depth topKind newKind : Int) (hasDup : Bool)
+    (hd : inFix61 depth) (ht : inFix61 topKind) (hn : inFix61 newKind) :
+    touch_kit_kernel_present_can_push_p_typed depth topKind newKind true = false ∧
+    (depth ≠ 0 → topKind = touch_proto_ids_am_pres_sheet_typed →
+      touch_kit_kernel_present_can_push_p_typed depth topKind newKind hasDup = false) ∧
+    (depth ≠ 0 → topKind = touch_proto_ids_am_pres_alert_typed →
+      touch_kit_kernel_present_can_push_p_typed depth topKind newKind hasDup = false) ∧
+    (touch_kit_kernel_present_can_push_p_typed depth topKind newKind hasDup = true ↔
+      0 ≤ depth ∧ depth < 8 ∧ hasDup = false ∧
+      (newKind = 1 ∨ newKind = 2 ∨ newKind = 3) ∧
+      (depth = 0 ∨ topKind = 1)) ∧
+    touch_kit_kernel_present_can_push_p (AVal.int depth) (AVal.int topKind) (AVal.int newKind) (aBool hasDup) =
+      aBool (touch_kit_kernel_present_can_push_p_typed depth topKind newKind hasDup)
+
+theorem tk_nav_4_pop_event_converges (depth host : Int)
+    (hd : inFix61 depth) (hh : inFix61 host) :
+    touch_kit_kernel_present_pop_depth_typed depth host =
+      min (touch_proto_ids_am_clamp_i64_typed depth 0 8)
+          (touch_proto_ids_am_clamp_i64_typed host 0 7) ∧
+    touch_kit_kernel_present_pop_depth (AVal.int depth) (AVal.int host) =
+      AVal.int (touch_kit_kernel_present_pop_depth_typed depth host)
+
+theorem tk_nav_5_pop_to_root_depth_zero (depth : Int) (hd : inFix61 depth) :
+    touch_kit_kernel_present_pop_to_root_depth_typed depth = 0 ∧
+    touch_kit_kernel_present_pop_to_root_depth (AVal.int depth) = AVal.int 0
+
+theorem tk_nav_6_deep_link_pos_id_no_overflow (s : List UInt8) (fuel : Nat)
+    (hslen : inFix61 (Int.ofNat s.length)) (hfuel : 19 ≤ fuel) :
+    (∃ r : Int,
+      touch_kit_kernel_deep_link_parse_pos_id fuel (AVal.str s) = AVal.int r ∧
+      (r = -1 ∨ (1 ≤ r ∧ r ≤ 288230376151711743)) ∧
+      inIMob r) ∧
+    (∀ i acc : Int, 0 ≤ i → i ≤ Int.ofNat s.length → Int.ofNat s.length ≤ 18 →
+      0 ≤ acc → acc ≤ 288230376151711743 →
+      ∃ r : Int,
+        touch_kit_kernel_dl_parse_loop fuel (AVal.str s) (AVal.int i) (AVal.int (Int.ofNat s.length)) (AVal.int acc) =
+          AVal.int r ∧
+        (r = -1 ∨ (1 ≤ r ∧ r ≤ 288230376151711743)) ∧
+        inIMob r)
+
+theorem tk_cap_1_zero_denies_required (am kit ram rkit : Int)
+    (ham : 0 ≤ am ∧ am < aFxHalf) (hkit : 0 ≤ kit ∧ kit < aFxHalf)
+    (hram : 0 ≤ ram ∧ ram < aFxHalf) (hrkit : 0 ≤ rkit ∧ rkit < aFxHalf) :
+    (ram ≠ 0 → touch_kit_kernel_kit_cap_allowed_p_typed 0 kit ram rkit = false) ∧
+    (rkit ≠ 0 → touch_kit_kernel_kit_cap_allowed_p_typed am 0 ram rkit = false) ∧
+    touch_kit_kernel_kit_cap_allowed_p (AVal.int am) (AVal.int kit) (AVal.int ram) (AVal.int rkit) =
+      aBool (touch_kit_kernel_kit_cap_allowed_p_typed am kit ram rkit)
+
+theorem tk_cap_2_exact_subset (am kit ram rkit : Nat)
+    (ham : am < 1152921504606846976) (hkit : kit < 1152921504606846976)
+    (hram : ram < 1152921504606846976) (hrkit : rkit < 1152921504606846976) :
+    (touch_kit_kernel_kit_cap_allowed_p_typed (am : Int) (kit : Int) (ram : Int) (rkit : Int) = true ↔
+      (am &&& ram) = ram ∧ (kit &&& rkit) = rkit) ∧
+    touch_kit_kernel_kit_cap_allowed_p (AVal.int (am : Int)) (AVal.int (kit : Int))
+      (AVal.int (ram : Int)) (AVal.int (rkit : Int)) =
+      aBool (touch_kit_kernel_kit_cap_allowed_p_typed (am : Int) (kit : Int) (ram : Int) (rkit : Int))
+
+theorem tk_cap_3_attenuation_monotone (am kit maskAm maskKit ram rkit : Nat)
+    (ham : am < 1152921504606846976) (hkit : kit < 1152921504606846976)
+    (hma : maskAm < 1152921504606846976) (hmk : maskKit < 1152921504606846976)
+    (hram : ram < 1152921504606846976) (hrkit : rkit < 1152921504606846976) :
+    (touch_kit_kernel_kit_cap_allowed_p_typed
+      ((am &&& maskAm : Nat) : Int) ((kit &&& maskKit : Nat) : Int) (ram : Int) (rkit : Int) = true →
+      touch_kit_kernel_kit_cap_allowed_p_typed (am : Int) (kit : Int) (ram : Int) (rkit : Int) = true) ∧
+    (touch_kit_kernel_kit_cap_allowed_p_typed (am : Int) (kit : Int) (ram : Int) (rkit : Int) = false →
+      touch_kit_kernel_kit_cap_allowed_p_typed
+        ((am &&& maskAm : Nat) : Int) ((kit &&& maskKit : Nat) : Int) (ram : Int) (rkit : Int) = false)
+
+theorem tk_ctrl_1_slider_bounds_and_endpoints (val lo hi step : Int)
+    (hval : inFix61 val)
+    (hlo : -536870911 ≤ lo) (hlh : lo ≤ hi) (hhi : hi ≤ 536870911)
+    (hs1 : 1 ≤ step) (hsm : step ≤ 536870911) :
+    lo ≤ touch_kit_kernel_slider_snap_q4_typed val lo hi step ∧
+    touch_kit_kernel_slider_snap_q4_typed val lo hi step ≤ hi ∧
+    touch_kit_kernel_slider_snap_q4_typed lo lo hi step = lo ∧
+    touch_kit_kernel_slider_snap_q4_typed hi lo hi step = hi ∧
+    touch_kit_kernel_slider_snap_q4 (AVal.int val) (AVal.int lo) (AVal.int hi) (AVal.int step) =
+      AVal.int (touch_kit_kernel_slider_snap_q4_typed val lo hi step)
+
+theorem tk_ctrl_2_slider_nearest_tick_optimal (val val2 lo hi step : Int)
+    (hlo : -536870911 ≤ lo) (hlh : lo ≤ hi) (hhi : hi ≤ 536870911)
+    (hs1 : 1 ≤ step) (hsm : step ≤ 536870911) :
+    let cl := touch_proto_ids_am_clamp_i64_typed val lo hi
+    let s := touch_kit_kernel_slider_snap_q4_typed val lo hi step
+    sliderPermittedTick lo hi step s ∧
+    (∀ t : Int, sliderPermittedTick lo hi step t →
+      Int.natAbs (s - cl) ≤ Int.natAbs (t - cl) ∧
+      (Int.natAbs (s - cl) = Int.natAbs (t - cl) → t ≤ s)) ∧
+    touch_kit_kernel_slider_snap_q4_typed s lo hi step = s ∧
+    (val ≤ val2 → s ≤ touch_kit_kernel_slider_snap_q4_typed val2 lo hi step)
+
+theorem tk_ctrl_3_wcag_contrast_exact_formula (c1 c2 fg bg : Int)
+    (hc1 : inFix61 c1) (hc2 : inFix61 c2) (hfg : inFix61 fg) (hbg : inFix61 bg) :
+    (∀ c : Int, 0 ≤ c → c ≤ 255 →
+      ∃ y : Int, touch_kit_kernel_srgb_chan_lin_q16 (AVal.int c) = AVal.int y ∧ wcagLinHalfUlp c y) ∧
+    (∀ c s : Int, 0 ≤ c → c ≤ 255 → 0 < s → ∃ val : Int, wcagChanFloor c s val) ∧
+    ((touch_kit_kernel_rgba_a_typed c1 ≠ 255 ∨ touch_kit_kernel_rgba_a_typed c2 ≠ 255) →
+      touch_kit_kernel_wcag_contrast_q8 (AVal.int c1) (AVal.int c2) = AVal.int 0) ∧
+    (touch_kit_kernel_rgba_a_typed c1 = 255 ∧ touch_kit_kernel_rgba_a_typed c2 = 255 →
+      ∃ l1 l2 q : Int,
+        touch_kit_kernel_wcag_lum_q16 (AVal.int c1) = AVal.int l1 ∧
+        touch_kit_kernel_wcag_lum_q16 (AVal.int c2) = AVal.int l2 ∧
+        0 ≤ l1 ∧ l1 ≤ 65535 ∧ 0 ≤ l2 ∧ l2 ≤ 65535 ∧
+        q = Int.fdiv (256 * (20 * max l1 l2 + 65535)) (20 * min l1 l2 + 65535) ∧
+        touch_kit_kernel_wcag_contrast_q8 (AVal.int c1) (AVal.int c2) = AVal.int q ∧
+        256 ≤ q ∧ q ≤ 5376 ∧
+        (∀ s r1 g1 b1 r2 g2 b2 : Int, 0 < s →
+          wcagChanFloor (touch_kit_kernel_rgba_r_typed c1) s r1 →
+          wcagChanFloor (touch_kit_kernel_rgba_g_typed c1) s g1 →
+          wcagChanFloor (touch_kit_kernel_rgba_b_typed c1) s b1 →
+          wcagChanFloor (touch_kit_kernel_rgba_r_typed c2) s r2 →
+          wcagChanFloor (touch_kit_kernel_rgba_g_typed c2) s g2 →
+          wcagChanFloor (touch_kit_kernel_rgba_b_typed c2) s b2 →
+          let S := 10000 * s
+          let l1Ref := 2126 * r1 + 7152 * g1 + 722 * b1
+          let l2Ref := 2126 * r2 + 7152 * g2 + 722 * b2
+          let nRef := 256 * (20 * max l1Ref l2Ref + 65535 * S)
+          let dRef := 20 * min l1Ref l2Ref + 65535 * S
+          let qRef := Int.fdiv nRef dRef
+          (-3 * S ≤ 2 * (l1Ref - S * l1)) ∧ (2 * (l1Ref - S * l1) ≤ 3 * S) ∧
+          (-3 * S ≤ 2 * (l2Ref - S * l2)) ∧ (2 * (l2Ref - S * l2) ≤ 3 * S) ∧
+          (-4 * dRef < q * dRef - nRef) ∧ (q * dRef - nRef < 4 * dRef) ∧
+          (-4 < q - qRef) ∧ (q - qRef < 4))) ∧
+    touch_kit_kernel_wcag_contrast_q8 (AVal.int c1) (AVal.int c2) =
+      touch_kit_kernel_wcag_contrast_q8 (AVal.int c2) (AVal.int c1) ∧
+    (touch_kit_kernel_rgba_a_typed c1 = 255 →
+      touch_kit_kernel_wcag_contrast_q8 (AVal.int c1) (AVal.int c1) = AVal.int 256) ∧
+    touch_kit_kernel_wcag_contrast_q8 (AVal.int 255) (AVal.int 4294967295) = AVal.int 5376 ∧
+    touch_kit_kernel_rgba_a_typed (touch_kit_kernel_blend_rgba_over_typed fg bg) = 255 ∧
+    touch_kit_kernel_blend_rgba_over (AVal.int fg) (AVal.int bg) =
+      AVal.int (touch_kit_kernel_blend_rgba_over_typed fg bg)
+
+theorem tk_ctrl_4_grid_row_count_exact (n cols : Int)
+    (hn : inFix61 n) (hc : inFix61 cols) :
+    (1 ≤ cols ∧ cols ≤ 6 ∧ 0 < n ∧ n ≤ 16777216 →
+      let rows := touch_kit_kernel_grid_row_count_typed n cols
+      1 ≤ rows ∧ rows * cols ≥ n ∧ (rows - 1) * cols < n) ∧
+    ((n ≤ 0 ∨ cols < 1 ∨ cols > 6 ∨ n > 16777216) →
+      touch_kit_kernel_grid_row_count_typed n cols = 0) ∧
+    touch_kit_kernel_grid_row_count (AVal.int n) (AVal.int cols) =
+      AVal.int (touch_kit_kernel_grid_row_count_typed n cols)
+
+theorem tk_ctrl_5_pagination_one_shot_consumption (reqActive : Bool)
+    (curGen curTok reqGen reqTok : Int)
+    (hcg : inFix61 curGen) (hct : inFix61 curTok)
+    (hrg : inFix61 reqGen) (hrt : inFix61 reqTok) :
+    let res := touch_kit_kernel_page_consume_terminal_typed reqActive curGen curTok reqGen reqTok
+    (res.accepted = true ↔ reqActive = true ∧ reqGen = curGen ∧ reqTok = curTok) ∧
+    (res.accepted = true → res.next_req_active = false) ∧
+    (res.accepted = false → res.next_req_active = reqActive) ∧
+    touch_kit_kernel_page_can_consume_p_typed reqActive curGen curTok reqGen reqTok = res.accepted ∧
+    touch_kit_kernel_page_can_consume_p (aBool reqActive) (AVal.int curGen) (AVal.int curTok)
+      (AVal.int reqGen) (AVal.int reqTok) = aBool res.accepted ∧
+    touch_kit_kernel_page_consume_terminal (aBool reqActive) (AVal.int curGen) (AVal.int curTok)
+      (AVal.int reqGen) (AVal.int reqTok) =
+      touch_kit_kernel_make_pageconsumeresult (aBool res.accepted) (aBool res.next_req_active)

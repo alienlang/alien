@@ -1,0 +1,572 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_zero_bloat.aln -- Automated Zero-Bloat Gate for AlienTouch Kit:
+;;;   1. Kit-local LOC gate: <= 3,440 LOC across all 19 lib/touch_kit/**/*.aln, <= 600 LOC/file, <= 120 LOC/fn.
+;;;   2. True before-vs-after isolation check: mirrors lib/ WITHOUT lib/touch_kit/ vs real lib/ WITH lib/touch_kit/
+;;;      on examples/hello_pure.aln, examples/touch/counter.aln, and examples/touch/pulse_feed.aln across
+;;;      AMBC + aot_wasm32 + aot_swift + aot_kotlin + aot_arm64 (exact before_sha256 == after_sha256, delta == 0 B)
+;;;      plus pre-strip dependency scans with zero touch_kit entries.
+;;;   3. 16 make tools binary hygiene & zero touch_kit imports across src/ and tools/.
+;;;   4. Web companion adapter byte caps (ext/touch_kit/web/touch_kit_web.mjs + touch_kit.css <= 30 KiB raw / 10 KiB gz9;
+;;;      opt-in touch_kit_scroll.mjs <= 12 KiB raw / 3.5 KiB gz9).
+;;;   5. Pay-for-what-you-import .aot.wasm ladder (theme-only <= 8 KiB / 4 KiB gz9; nav+forms+list <= 28 KiB / 12 KiB gz9).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import touch.inc_compile :as inc)
+(import touch.aot_wasm32 :as w32)
+(import touch_kit.bundle :as bun)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_zero_bloat: " msg)) 1)))
+
+;; Exact list of all 19 files under lib/touch_kit/**/*.aln paired with their §2.4 per-module LOC caps.
+(def- all-kit-file-caps () -> (list (pair str i64))
+  (list
+    (cons "lib/touch_kit/kernel.aln" 325)
+    (cons "lib/touch_kit/theme.aln" 180)
+    (cons "lib/touch_kit/icons.aln" 160)
+    (cons "lib/touch_kit/nav.aln" 335)
+    (cons "lib/touch_kit/sheet.aln" 260)
+    (cons "lib/touch_kit/forms.aln" 280)
+    (cons "lib/touch_kit/list.aln" 255)
+    (cons "lib/touch_kit/media.aln" 160)
+    (cons "lib/touch_kit/device.aln" 260)
+    (cons "lib/touch_kit/data.aln" 280)
+    (cons "lib/touch_kit/bundle.aln" 210)
+    (cons "lib/touch_kit/mob/tk_device.aln" 155)
+    (cons "lib/touch_kit/mob/tk_forms.aln" 155)
+    (cons "lib/touch_kit/mob/tk_icons.aln" 155)
+    (cons "lib/touch_kit/mob/tk_list.aln" 155)
+    (cons "lib/touch_kit/mob/tk_media.aln" 155)
+    (cons "lib/touch_kit/mob/tk_nav.aln" 155)
+    (cons "lib/touch_kit/mob/tk_sheet.aln" 155)
+    (cons "lib/touch_kit/mob/tk_theme.aln" 155)))
+
+;; All 16 native binaries built by `make tools`.
+(def- all-16-tools () -> (list str)
+  (list
+    "build/alien-test" "build/alien" "build/alien-lean" "build/alien-air-eval"
+    "build/alien-verify" "build/alien-eval" "build/alien-render" "build/alien-link"
+    "build/alien-opt" "build/alien-fmt" "build/alien-ir-verify" "build/alien-fuzz"
+    "build/alien-run" "build/alien-runner" "build/alien-mvc" "build/alien-pkg"))
+
+;; Count physical lines (wc -l semantics: count of '\n' bytes).
+(def- count-lines ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-lines txt (fx+ i 1) n (if (fx= (byte txt i) 10) (fx+ acc 1) acc))))
+
+;; Advance from '(' at i to the byte index after its matching ')' while tracking newline count.
+(def- scan-form-lines ((s str) (i i64) (n i64) (depth i64) (in-str bool) (esc bool) (in-c bool) (lines i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons i lines)
+    (let ((b (byte s i)))
+      (cond
+        (in-c (scan-form-lines s (fx+ i 1) n depth nil nil (not (fx= b 10)) (if (fx= b 10) (fx+ lines 1) lines)))
+        (in-str
+         (cond
+           (esc (scan-form-lines s (fx+ i 1) n depth t nil nil (if (fx= b 10) (fx+ lines 1) lines)))
+           ((fx= b 92) (scan-form-lines s (fx+ i 1) n depth t t nil lines))
+           ((fx= b 34) (scan-form-lines s (fx+ i 1) n depth nil nil nil lines))
+           (t (scan-form-lines s (fx+ i 1) n depth t nil nil (if (fx= b 10) (fx+ lines 1) lines)))))
+        ((fx= b 59) (scan-form-lines s (fx+ i 1) n depth nil nil t lines))
+        ((fx= b 34) (scan-form-lines s (fx+ i 1) n depth t nil nil lines))
+        ((fx= b 40) (scan-form-lines s (fx+ i 1) n (fx+ depth 1) nil nil nil lines))
+        ((fx= b 41)
+         (if (fx= depth 1) (cons (fx+ i 1) lines)
+           (scan-form-lines s (fx+ i 1) n (fx- depth 1) nil nil nil lines)))
+        (t (scan-form-lines s (fx+ i 1) n depth nil nil nil (if (fx= b 10) (fx+ lines 1) lines)))))))
+
+;; True iff s at pos begins with "(def ", "(def- ", "(defun ", "(defun-local ", or "(defmacro ".
+(def- is-fn-head? ((s str) (pos i64)) -> bool
+  (or (string-eq-at s pos "(def ") (string-eq-at s pos "(def- ")
+      (string-eq-at s pos "(defun ") (string-eq-at s pos "(defun-local ")
+      (string-eq-at s pos "(defmacro ")))
+
+;; Scan source txt to compute the maximum function LOC across all def/def-/defun/defmacro forms.
+(def- max-fn-loc-loop ((txt str) (i i64) (n i64) (in-str bool) (esc bool) (in-c bool) (best i64)) -> i64
+  (if (fx>= i n) best
+    (let ((b (byte txt i)))
+      (cond
+        (in-c (max-fn-loc-loop txt (fx+ i 1) n nil nil (not (fx= b 10)) best))
+        (in-str
+         (cond
+           (esc (max-fn-loc-loop txt (fx+ i 1) n t nil nil best))
+           ((fx= b 92) (max-fn-loc-loop txt (fx+ i 1) n t t nil best))
+           ((fx= b 34) (max-fn-loc-loop txt (fx+ i 1) n nil nil nil best))
+           (t (max-fn-loc-loop txt (fx+ i 1) n t nil nil best))))
+        ((fx= b 59) (max-fn-loc-loop txt (fx+ i 1) n nil nil t best))
+        ((fx= b 34) (max-fn-loc-loop txt (fx+ i 1) n t nil nil best))
+        ((and (fx= b 40) (is-fn-head? txt i))
+         (let* ((pr (scan-form-lines txt i n 0 nil nil nil 1))
+                (span (cdr pr))
+                (nb (if (fx> span best) span best)))
+           (max-fn-loc-loop txt (car pr) n nil nil nil nb)))
+        (t (max-fn-loc-loop txt (fx+ i 1) n nil nil nil best))))))
+
+;; Audit per-module, MIR-Mob subtotal, file, and function LOC caps over all 19 lib/touch_kit/**/*.aln files.
+(def- audit-kit-files ((files (list (pair str i64))) (tot i64) (mob-tot i64) (max-f i64) (max-fn i64) (fails i64))
+    -> (vec i64) (!io !fs-ro)
+  (if (null files)
+    (vec fails tot mob-tot max-f max-fn)
+    (let* ((pr (car files))
+           (fp (car pr))
+           (fcap (cdr pr))
+           (is-mob (s/starts-with fp "lib/touch_kit/mob/"))
+           (exists (sh/file-p fp))
+           (txt (if exists (read-file fp) ""))
+           (floc (count-lines txt 0 (len txt) 0))
+           (fnmax (max-fn-loc-loop txt 0 (len txt) nil nil nil 0))
+           (f1 (chk exists (cat "missing kit file " fp)))
+           (f2 (chk (fx<= floc fcap) (cat fp " exceeds per-module LOC cap (" (str floc) "/" (str fcap) ")")))
+           (f3 (chk (fx<= floc 600) (cat fp " exceeds 600 LOC cap (" (str floc) ")")))
+           (f4 (chk (fx<= fnmax 120) (cat fp " has function exceeding 120 LOC cap (" (str fnmax) ")"))))
+      (audit-kit-files (cdr files) (fx+ tot floc) (if is-mob (fx+ mob-tot floc) mob-tot)
+                       (if (fx> floc max-f) floc max-f) (if (fx> fnmax max-fn) fnmax max-fn)
+                       (fx+ fails (fx+ f1 (fx+ f2 (fx+ f3 f4))))))))
+
+;; Verify kit-local LOC gate (per-module caps, MIR-Mob <= 950, total <= 3440, file <= 600, fn <= 120) and exact 19 files.
+(def- test-loc-gate () -> i64 (!io !fs-ro !exec)
+  (let* ((r-find (sh/exec-cmd (list "find" "lib/touch_kit" "-name" "*.aln" "-type" "f") ""))
+         (found-cnt (count-lines (at r-find 1) 0 (len (at r-find 1)) 0))
+         (res (audit-kit-files (all-kit-file-caps) 0 0 0 0 0))
+         (fails (at res 0))
+         (tot (at res 1))
+         (mob-tot (at res 2))
+         (max-f (at res 3))
+         (max-fn (at res 4))
+         (_ (print (cat "LOC gate: files=" (str found-cnt) " total=" (str tot) "/3440 mob=" (str mob-tot)
+                        "/950 max_file=" (str max-f) "/600 max_fn=" (str max-fn) "/120"))))
+    (fx+ fails
+         (fx+ (chk (fx= found-cnt 19) (cat "expected 19 lib/touch_kit/**/*.aln files, found " (str found-cnt)))
+              (fx+ (chk (fx<= mob-tot 950) (cat "MIR-Mob subtotal " (str mob-tot) " exceeds 950"))
+                   (chk (fx<= tot 3440) (cat "total kit LOC " (str tot) " exceeds 3,440")))))))
+
+;; Compute lowercase 64-hex SHA-256 digest of file path via sha256sum, returning "" on failure.
+(def- sha256-file ((path str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "sha256sum" "--" path) "")))
+    (if (fx= (at r 0) 0)
+      (let ((out (s/trim (at r 1))))
+        (if (fx>= (len out) 64) (sub out 0 64) ""))
+      "")))
+
+;; Copy top-level .aln modules and lib/touch/ into dst-lib (excluding touch_kit, avoiding symlinks rejected by xa_cli).
+(def- copy-lib-entries ((real-lib str) (dst-lib str) (names (list str))) -> bool (!fs-ro !exec)
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (src (sh/path-join real-lib nm))
+           (dst (sh/path-join dst-lib nm)))
+      (cond
+        ((or (equal nm "touch_kit") (equal nm ".") (equal nm ".."))
+         (copy-lib-entries real-lib dst-lib (cdr names)))
+        ((or (equal nm "touch") (and (s/ends-with nm ".aln") (sh/file-p src)))
+         (let ((r (sh/exec-cmd (list "cp" "-r" "--" src dst) "")))
+           (if (fx= (at r 0) 0) (copy-lib-entries real-lib dst-lib (cdr names)) nil)))
+        (t (copy-lib-entries real-lib dst-lib (cdr names)))))))
+
+;; Construct a clean before-kit --lib-dir mirror without lib/touch_kit/.
+(def- make-lib-without-kit ((dst-lib str)) -> bool (!fs !fs-ro !exec)
+  (let ((real-lib (sh/realpath "lib")))
+    (if (or (null real-lib) (not (sh/mkdir-p dst-lib)))
+      nil
+      (and (copy-lib-entries real-lib dst-lib (sys-readdir real-lib))
+           (not (sh/exists-p (sh/path-join dst-lib "touch_kit")))))))
+
+;; Standalone pure driver compiled under BOTH --lib-dir trees to emit AMBC + Wasm32 + Swift + Kotlin + ARM64.
+(def- emit-5b-driver-src () -> str
+  (cat "(import sh :as sh)\n"
+       "(import touch.inc_compile :as inc)\n"
+       "(import touch.aot_wasm32 :as w32)\n"
+       "(import touch.aot_native_common :as nc)\n"
+       "(import touch.aot_swift :as sw)\n"
+       "(import touch.aot_kotlin :as kt)\n"
+       "(import touch.aot_arm64 :as a64)\n"
+       "(def- join-kt ((fs (list kt/KotlinFile)) (sb !strbuf)) -> str\n"
+       "  (if (null fs) (strbuf-to-str sb)\n"
+       "    (let ((f (car fs)))\n"
+       "      (join-kt (cdr fs) (strbuf-push-str! (strbuf-push-str! sb (kt/kotlinfile-path f)) (kt/kotlinfile-content f))))))\n"
+       "(def- emit-app ((out-dir str) (tag str) (name str) (src-path str)) -> i64 (!fs !fs-ro)\n"
+       "  (let* ((src (read-file src-path))\n"
+       "         (bc (match (inc/inc-init src) ((inc/IncOk _ b _ _) b) (_ \"\")))\n"
+       "         (w (w32/wasm-aot-ok-bytes (w32/aot-wasm32-compile-src src)))\n"
+       "         (sws (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/default-swift-opts name 31))))\n"
+       "         (kts (join-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/default-kotlin-opts name \"com.alien.app\" 31))) (strbuf-new 4096)))\n"
+       "         (ar (a64/aot-arm64-ok-bytes (a64/aot-arm64-compile-src src name (a64/TgtIosArm64) (a64/AM-ARM64-PROFILE-UI-V1)))))\n"
+       "    (progn\n"
+       "      (write-file (cat out-dir \"/\" tag \".ambc\") bc)\n"
+       "      (write-file (cat out-dir \"/\" tag \".wasm32\") w)\n"
+       "      (write-file (cat out-dir \"/\" tag \".swift\") sws)\n"
+       "      (write-file (cat out-dir \"/\" tag \".kotlin\") kts)\n"
+       "      (write-file (cat out-dir \"/\" tag \".arm64\") ar)\n"
+       "      0)))\n"
+       "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)\n"
+       "  (let ((out-dir (sh/getenv \"TK_ZB_OUT\")))\n"
+       "    (if (or (null out-dir) (equal out-dir \"\")) 1\n"
+       "      (progn\n"
+       "        (emit-app out-dir \"counter\" \"Counter\" \"examples/touch/counter.aln\")\n"
+       "        (emit-app out-dir \"pulse_feed\" \"PulseFeed\" \"examples/touch/pulse_feed.aln\")\n"
+       "        0))))\n"))
+
+;; Compare one before/after artifact pair for exact SHA-256 equality (delta == 0 B) and zero touch_kit bytes.
+(def- cmp-artifact ((label str) (p-before str) (p-after str) (min-bytes i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((sz-b (sh/file-size p-before))
+         (sz-a (sh/file-size p-after))
+         (sha-b (sha256-file p-before))
+         (sha-a (sha256-file p-after))
+         (has-tk (fx= (at (sh/exec-cmd (list "grep" "-q" "touch_kit" p-after) "") 0) 0))
+         (ok (and (fx>= sz-b min-bytes) (fx= sz-b sz-a)
+                  (fx= (len sha-b) 64) (equal sha-b sha-a) (not has-tk)))
+         (delta (fx- sz-a sz-b)))
+    (progn
+      (print (cat "Before==After [" label "]: " (str sz-a) "B delta=" (str delta) "B sha256="
+                  (if (fx>= (len sha-a) 16) (sub sha-a 0 16) "ERR")))
+      (chk ok (cat label " before-vs-after isolation failed (before=" (str sz-b) "B/" sha-b
+                   " after=" (str sz-a) "B/" sha-a " has_tk=" (str has-tk) ")")))))
+
+;; Compare all 5 backends for one MIR-Mob app across before-kit and after-kit output directories.
+(def- cmp-5b-app ((tag str) (dir-b str) (dir-a str)) -> i64 (!io !fs-ro !exec)
+  (fx+ (cmp-artifact (cat tag ":AMBC") (cat dir-b "/" tag ".ambc") (cat dir-a "/" tag ".ambc") 48)
+       (fx+ (cmp-artifact (cat tag ":aot_wasm32") (cat dir-b "/" tag ".wasm32") (cat dir-a "/" tag ".wasm32") 32)
+            (fx+ (cmp-artifact (cat tag ":aot_swift") (cat dir-b "/" tag ".swift") (cat dir-a "/" tag ".swift") 200)
+                 (fx+ (cmp-artifact (cat tag ":aot_kotlin") (cat dir-b "/" tag ".kotlin") (cat dir-a "/" tag ".kotlin") 200)
+                      (cmp-artifact (cat tag ":aot_arm64") (cat dir-b "/" tag ".arm64") (cat dir-a "/" tag ".arm64") 64))))))
+
+;; Expand one target pre-strip under both before-kit and after-kit --lib-dir trees and assert identical output with zero touch_kit symbols.
+(def- check-expanded-target ((label str) (src-path str) (lib-b str)) -> i64 (!io !exec)
+  (let* ((rb (sh/exec-cmd (list "build/alien" "--lib-dir" lib-b "--expand-macros" "--file" src-path) ""))
+         (ra (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--expand-macros" "--file" src-path) ""))
+         (out-b (at rb 1))
+         (out-a (at ra 1))
+         (has-tk (or (s/contains out-a "touch_kit") (s/contains out-a "touch-kit")))
+         (ok (and (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx> (len out-a) 0)
+                  (equal out-b out-a) (not has-tk))))
+    (progn
+      (print (cat "Pre-strip expand [" label "]: " (str (len out-a)) "B before==after=" (str (equal out-b out-a))
+                  " touch_kit_hits=" (if has-tk "1" "0")))
+      (chk ok (cat "pre-strip transitive --expand-macros failed for " label " (rc_b=" (str (at rb 0))
+                   " rc_a=" (str (at ra 0)) " len=" (str (len out-a)) " has_tk=" (str has-tk) ")")))))
+
+;; Verify pre-strip source grep AND real compiler --expand-macros transitive dependency scans find zero touch_kit entries.
+(def- check-prestrip-deps ((lib-b str) (drv-src str)) -> i64 (!io !exec)
+  (let* ((r-ex (sh/exec-cmd (list "grep" "-rn" "touch_kit" "examples/hello_pure.aln"
+                                  "examples/touch/counter.aln" "examples/touch/pulse_feed.aln") ""))
+         (r-lt (sh/exec-cmd (list "grep" "-rn" "touch_kit" "lib/touch") "")))
+    (fx+ (chk (fx= (at r-ex 0) 1) "non-importing example apps have zero touch_kit source references")
+         (fx+ (chk (fx= (at r-lt 0) 1) "lib/touch/ core has zero touch_kit source references")
+              (fx+ (check-expanded-target "hello_pure" "examples/hello_pure.aln" lib-b)
+                   (fx+ (check-expanded-target "counter" "examples/touch/counter.aln" lib-b)
+                        (fx+ (check-expanded-target "pulse_feed" "examples/touch/pulse_feed.aln" lib-b)
+                             (check-expanded-target "touch_5b_driver" drv-src lib-b))))))))
+
+;; True Before-vs-After Isolation Check: mirror lib/ without lib/touch_kit/ vs real lib/ across all targets.
+(def- test-before-after-isolation () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "tk-zb-iso"
+    (lambda ((dir str)) -> i64
+      (let* ((lib-b (sh/path-join dir "lib_before"))
+             (out-b (sh/path-join dir "out_before"))
+             (out-a (sh/path-join dir "out_after"))
+             (drv-src (sh/path-join dir "emit_5b.aln"))
+             (drv-b (sh/path-join dir "emit_before"))
+             (drv-a (sh/path-join dir "emit_after"))
+             (hp-b (sh/path-join dir "hello_before"))
+             (hp-a (sh/path-join dir "hello_after"))
+             (ok-lib (and (make-lib-without-kit lib-b) (sh/mkdir-p out-b) (sh/mkdir-p out-a))))
+        (if (not ok-lib)
+          (chk nil "failed to construct before-kit --lib-dir mirror tree")
+          (let* ((_w (write-file drv-src (emit-5b-driver-src)))
+                 (f-dep (check-prestrip-deps lib-b drv-src))
+                 (r-hpb (sh/exec-cmd (list "build/alien" "--lib-dir" lib-b "--file" "examples/hello_pure.aln" "-O2" "--bin" hp-b) ""))
+                 (r-hpa (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "examples/hello_pure.aln" "-O2" "--bin" hp-a) ""))
+                 (r-db (sh/exec-cmd (list "build/alien" "--lib-dir" lib-b "--file" drv-src "-O1" "--bin" drv-b) ""))
+                 (r-da (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" drv-src "-O1" "--bin" drv-a) ""))
+                 (r-rb (if (fx= (at r-db 0) 0)
+                         (sh/exec-env (list (cons "TK_ZB_OUT" out-b)) (list drv-b) "")
+                         (vec 1 "" "emit_before compile failed")))
+                 (r-ra (if (fx= (at r-da 0) 0)
+                         (sh/exec-env (list (cons "TK_ZB_OUT" out-a)) (list drv-a) "")
+                         (vec 1 "" "emit_after compile failed")))
+                 (f-build (fx+ (chk (and (fx= (at r-hpb 0) 0) (fx= (at r-hpa 0) 0)) "hello_pure compiles before & after")
+                               (fx+ (chk (and (fx= (at r-db 0) 0) (fx= (at r-da 0) 0))
+                                         (cat "5-backend driver compiles before & after: " (at r-db 2) (at r-da 2)))
+                                    (chk (and (fx= (at r-rb 0) 0) (fx= (at r-ra 0) 0))
+                                         (cat "5-backend driver executes before & after: " (at r-rb 2) (at r-ra 2)))))))
+            (if (not (fx= f-build 0))
+              (fx+ f-dep f-build)
+              (fx+ f-dep
+                   (fx+ (cmp-artifact "hello_pure:ELF" hp-b hp-a 4096)
+                        (fx+ (cmp-5b-app "counter" out-b out-a)
+                             (cmp-5b-app "pulse_feed" out-b out-a)))))))))))
+
+;; Return true iff path is an already-stripped sectionless ELF64 binary (e_shnum == 0).
+(def- elf64-sectionless? ((path str)) -> bool !fs-ro
+  (let ((b (read-file path)))
+    (and (fx>= (len b) 64)
+         (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+         (fx= (byte b 4) 2) (fx= (byte b 60) 0) (fx= (byte b 61) 0))))
+
+;; Compute SHA-256 of path after stripping sections (or directly when ELF64 already has e_shnum == 0).
+(def- stripped-sha256-file ((path str) (tmp-dir str)) -> str (!fs-ro !exec)
+  (if (elf64-sectionless? path)
+    (sha256-file path)
+    (let* ((out-p (sh/path-join tmp-dir "stripped_tool"))
+           (r (sh/exec-cmd (list "strip" "--strip-all" "-o" out-p "--" path) "")))
+      (if (fx= (at r 0) 0) (sha256-file out-p) ""))))
+
+;; Split string s0 on single byte delimiter ch into a list of substrings.
+(def- split-byte-loop ((s0 str) (ch i64) (i i64) (st i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s0 st n) acc)))
+    ((fx= (byte s0 i) ch) (split-byte-loop s0 ch (fx+ i 1) (fx+ i 1) n (cons (sub s0 st i) acc)))
+    (t (split-byte-loop s0 ch (fx+ i 1) st n acc))))
+
+;; Parse "<tool-path> <64-hex-sha256>" manifest lines into a map from tool path to digest.
+(def- parse-manifest-lines ((lines (list str)) (acc (map str str))) -> (map str str)
+  (if (null lines)
+    acc
+    (let* ((ln (s/trim (car lines)))
+           (sp (bytes-find-byte ln 0 32)))
+      (if (and (fx> sp 0) (fx< (fx+ sp 1) (len ln)))
+        (let ((k (sub ln 0 sp))
+              (v (s/trim (sub ln (fx+ sp 1) (len ln)))))
+          (parse-manifest-lines (cdr lines) (if (fx= (len v) 64) (put acc k v) acc)))
+        (parse-manifest-lines (cdr lines) acc)))))
+
+;; Return true iff every tool in tools has a 64-hex baseline digest in m.
+(def- all-tools-in-map? ((tools (list str)) (m (map str str))) -> bool
+  (if (null tools)
+    t
+    (let ((v (get-or m (car tools) "")))
+      (and (fx= (len v) 64) (all-tools-in-map? (cdr tools) m)))))
+
+;; Load cached origin/main baseline tool manifest if header matches exact base-sha and compiler digest.
+(def- load-cached-baseline ((cache-p str) (want-hdr str)) -> (? (map str str)) !fs-ro
+  (if (not (sh/file-p cache-p))
+    nil
+    (let* ((txt (read-file cache-p))
+           (lines (split-byte-loop txt 10 0 0 (len txt) nil)))
+      (if (or (null lines) (not (equal (s/trim (car lines)) want-hdr)))
+        nil
+        (let ((m (parse-manifest-lines (cdr lines) (map))))
+          (if (all-tools-in-map? (all-16-tools) m) m nil))))))
+
+;; Hash all 16 baseline tools built from origin/main into both manifest text and lookup map.
+(def- hash-baseline-tools ((repo-dir str) (tmp-dir str) (tools (list str)) (sb !strbuf) (m (map str str)))
+    -> (? (pair str (map str str))) (!fs-ro !exec)
+  (if (null tools)
+    (cons (strbuf-to-str sb) m)
+    (let* ((tp (car tools))
+           (full (sh/path-join repo-dir tp))
+           (dig (if (sh/file-p full) (stripped-sha256-file full tmp-dir) "")))
+      (if (not (fx= (len dig) 64))
+        nil
+        (let* (((s1 !strbuf) (strbuf-push-str! sb tp))
+               ((s2 !strbuf) (strbuf-push-byte! s1 32))
+               ((s3 !strbuf) (strbuf-push-str! s2 dig))
+               ((s4 !strbuf) (strbuf-push-byte! s3 10)))
+          (hash-baseline-tools repo-dir tmp-dir (cdr tools) s4 (put m tp dig)))))))
+
+;; Materialize origin/main into a temp dir, build all 16 baseline tools with build/alien-compiler, and cache stripped digests.
+(def- build-and-cache-baseline ((base-sha str) (cache-p str) (hdr str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "tk-base-tools"
+    (lambda ((dir str)) -> (? (map str str))
+      (let* ((tar-p (sh/path-join dir "base.tar"))
+             (repo-d (sh/path-join dir "repo"))
+             (bld-d (sh/path-join repo-d "build"))
+             (comp-dst (sh/path-join bld-d "alien-compiler"))
+             (r-arc (sh/exec-cmd (list "git" "archive" "--format=tar" "-o" tar-p base-sha) ""))
+             (mk-ok (and (fx= (at r-arc 0) 0) (sh/mkdir-p bld-d)))
+             (r-tar (if mk-ok (sh/exec-cmd (list "tar" "-xf" tar-p "-C" repo-d) "") (vec 1 "" "git archive failed")))
+             (r-cp (if (fx= (at r-tar 0) 0) (sh/exec-cmd (list "cp" "build/alien-compiler" comp-dst) "") (vec 1 "" "tar failed")))
+             (r-tc (if (fx= (at r-cp 0) 0) (sh/exec-cmd (list "touch" comp-dst) "") (vec 1 "" "cp compiler failed")))
+             (r-mk (if (fx= (at r-tc 0) 0) (sh/exec-cmd (list "make" "-C" repo-d "-j4" "tools") "") (vec 1 "" "touch failed"))))
+        (if (not (fx= (at r-mk 0) 0))
+          (progn (print-err (cat "[FAIL] baseline origin/main `make tools` failed: " (at r-mk 2))) nil)
+          (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 2048) hdr) 10))
+                 (hr (hash-baseline-tools repo-d dir (all-16-tools) sb0 (map))))
+            (if (null hr)
+              nil
+              (progn
+                (sh/write-atomic cache-p (car hr) 420)
+                (cdr hr)))))))))
+
+;; Load or compute the real origin/main stripped SHA-256 baseline map for all 16 make tools binaries.
+(def- get-baseline-tool-map ((base-sha str) (comp-sha str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
+  (let* ((cache-p (cat "/tmp/tk_baseline_tools_" (sub base-sha 0 12) "_" (sub comp-sha 0 12) ".sha256"))
+         (hdr (cat "# base=" base-sha " compiler=" comp-sha))
+         (cached (load-cached-baseline cache-p hdr)))
+    (if (not (null cached))
+      cached
+      (build-and-cache-baseline base-sha cache-p hdr))))
+
+;; Audit ALL 16 `make tools` binaries fail-closed: present, executable, zero touch_kit bytes, and stripped SHA-256 == origin/main baseline.
+(def- scan-tools-loop ((tools (list str)) (base-map (map str str)) (tmp-dir str)
+                       (built i64) (matched i64) (fails i64)) -> (vec i64) (!io !fs-ro !exec)
+  (if (null tools)
+    (vec built matched fails)
+    (let ((tp (car tools)))
+      (if (not (sh/file-p tp))
+        (scan-tools-loop (cdr tools) base-map tmp-dir built matched
+          (fx+ fails (chk nil (cat "missing required make tools binary: " tp))))
+        (let* ((ex-ok (sh/exec-p tp))
+               (sz (sh/file-size tp))
+               (cand-dig (stripped-sha256-file tp tmp-dir))
+               (base-dig (get-or base-map tp ""))
+               (no-tk (fx= (at (sh/exec-cmd (list "grep" "-q" "touch_kit" tp) "") 0) 1))
+               (dig-eq (and (fx= (len cand-dig) 64) (fx= (len base-dig) 64) (equal cand-dig base-dig)))
+               (f (chk (and ex-ok (fx> sz 4096) no-tk dig-eq)
+                       (cat tp " stripped SHA-256 mismatch or hygiene failure (base="
+                            (if (fx>= (len base-dig) 16) (sub base-dig 0 16) "MISSING")
+                            " cand=" (if (fx>= (len cand-dig) 16) (sub cand-dig 0 16) "ERR")
+                            " no_tk=" (str no-tk) ")"))))
+          (scan-tools-loop (cdr tools) base-map tmp-dir (fx+ built 1)
+            (if dig-eq (fx+ matched 1) matched) (fx+ fails f)))))))
+
+;; Check all 16 `make tools` binaries against real origin/main stripped SHA-256 baseline, protected-path diff, and zero touch_kit imports in src/ and tools/.
+(def- test-tools-and-core-isolation () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((core-ok (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run")
+                       (sh/exec-p "build/alien-fmt") (sh/exec-p "build/alien-compiler")))
+         (r-src (sh/exec-cmd (list "grep" "-rn" "touch_kit" "src") ""))
+         (r-tls (sh/exec-cmd (list "grep" "-rnE" "\\(import[[:space:]]+touch_kit|touch_kit\\." "tools") ""))
+         (r-ref (sh/exec-cmd (list "git" "rev-parse" "--verify" "--quiet" "origin/main") ""))
+         (base-sha (if (fx= (at r-ref 0) 0) (s/trim (at r-ref 1)) ""))
+         (comp-sha (if (sh/file-p "build/alien-compiler") (sha256-file "build/alien-compiler") ""))
+         (f-diff
+           (if (fx= (len base-sha) 40)
+             (let ((r-gd (sh/exec-cmd (list "git" "diff" "origin/main" "--" "src/" "tools/" "lib/touch/"
+                                            "ext/touch/" "bench/perf_guard/budgets.json") "")))
+               (chk (and (fx= (at r-gd 0) 0) (fx= (len (s/trim (at r-gd 1))) 0))
+                    "git diff origin/main -- src/ tools/ lib/touch/ ext/touch/ bench/perf_guard/budgets.json must be empty"))
+             (chk nil "cannot resolve required baseline ref origin/main (fail-closed)")))
+         (base-map (if (and (fx= (len base-sha) 40) (fx= (len comp-sha) 64))
+                     (get-baseline-tool-map base-sha comp-sha)
+                     nil)))
+    (if (null base-map)
+      (fx+ f-diff (chk nil "failed to obtain origin/main stripped baseline digests for all 16 make tools"))
+      (sh/with-temp-dir "tk-tool-strip"
+        (lambda ((tmp-dir str)) -> i64
+          (let* ((tr (scan-tools-loop (all-16-tools) base-map tmp-dir 0 0 0))
+                 (built (at tr 0))
+                 (matched (at tr 1))
+                 (tfails (at tr 2))
+                 (_ (print (cat "Tools & core isolation: " (str matched) "/16 stripped make tools match origin/main ("
+                                (sub base-sha 0 12) "); built=" (str built) "/16; protected-path diff="
+                                (if (fx= f-diff 0) "0" "FAIL") "; src/tools imports=0"))))
+            (fx+ tfails
+                 (fx+ f-diff
+                      (fx+ (chk (and (fx= built 16) (fx= matched 16))
+                                (cat "expected 16/16 stripped make tools matching origin/main, got built="
+                                     (str built) " matched=" (str matched)))
+                           (fx+ (chk core-ok "core build/alien* binaries exist and are executable")
+                                (fx+ (chk (fx= (at r-src 0) 1) "src/ has zero touch_kit references")
+                                     (chk (fx= (at r-tls 0) 1) "tools/ has zero touch_kit imports"))))))))))))
+
+;; Measure gzip -9nc byte length of a single file on disk (separate HTTP response size).
+(def- gzip9-one-file ((path str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list "gzip" "-9nc" "--" path) "")))
+    (if (fx= (at r 0) 0) (len (at r 1)) -1)))
+
+;; Enforce the split Web companion adapter byte caps and verify touch_kit_web.mjs has ZERO static import of touch_kit_scroll.mjs.
+(def- test-web-companion-cap () -> i64 (!io !fs-ro !exec)
+  (let* ((js-p "ext/touch_kit/web/touch_kit_web.mjs")
+         (css-p "ext/touch_kit/web/touch_kit.css")
+         (scr-p "ext/touch_kit/web/touch_kit_scroll.mjs")
+         (ok-files (and (sh/file-p js-p) (sh/file-p css-p) (sh/file-p scr-p)))
+         (js-src (if (sh/file-p js-p) (read-file js-p) ""))
+         (no-static-scroll (not (s/contains js-src "touch_kit_scroll")))
+         (js-sz (if ok-files (sh/file-size js-p) -1))
+         (css-sz (if ok-files (sh/file-size css-p) -1))
+         (raw-tot (fx+ js-sz css-sz))
+         (js-gz (if ok-files (gzip9-one-file js-p) -1))
+         (css-gz (if ok-files (gzip9-one-file css-p) -1))
+         (gz-tot (if (and (fx> js-gz 0) (fx> css-gz 0)) (fx+ js-gz css-gz) -1))
+         (scr-raw (if ok-files (sh/file-size scr-p) -1))
+         (scr-gz (if ok-files (gzip9-one-file scr-p) -1))
+         (_ (print (cat "Web companion cap: core=" (str raw-tot) "B (<=30720B) gz9=" (str gz-tot)
+                        "B (<=10240B) scroll=" (str scr-raw) "B (<=12288B) gz9=" (str scr-gz)
+                        "B (<=3584B) static_scroll_import=0"))))
+    (fx+ (chk ok-files "ext/touch_kit/web/{touch_kit_web.mjs,touch_kit.css,touch_kit_scroll.mjs} exist")
+         (fx+ (chk no-static-scroll "touch_kit_web.mjs must have ZERO static import of touch_kit_scroll.mjs")
+              (fx+ (chk (and (fx> raw-tot 0) (fx<= raw-tot 30720) (fx> gz-tot 0) (fx<= gz-tot 10240))
+                        (cat "ext/touch_kit/web/ core exceeds cap (raw=" (str raw-tot) "/30720B gz9=" (str gz-tot) "/10240B)"))
+                   (chk (and (fx> scr-raw 0) (fx<= scr-raw 12288) (fx> scr-gz 0) (fx<= scr-gz 3584))
+                        (cat "ext/touch_kit/web/touch_kit_scroll.mjs exceeds cap (raw=" (str scr-raw)
+                             "/12288B gz9=" (str scr-gz) "/3584B)")))))))
+
+;; Measure gzip -9 byte size of payload via temporary file.
+(def- gzip9-size ((dir str) (tag str) (payload str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((fp (cat dir "/" tag ".wasm"))
+         (gzp (cat fp ".gz"))
+         (_1 (write-file fp payload))
+         (r (sh/exec-cmd (list "gzip" "-9" "-k" "-f" fp) "")))
+    (if (fx= (at r 0) 0) (len (read-file gzp)) -1)))
+
+;; Build Tier 1 (theme-only) MIR-Mob app source.
+(def- ladder-theme-app () -> str
+  (cat "(struct State (dark bool))\n"
+       "(def init () -> State (make-State false))\n"
+       "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+       "  (cons (make-State (not (State-dark st))) nil))\n"
+       "(def view ((st State)) -> VNode\n"
+       "  (let ((th (if (State-dark st) (tk-theme-dark) (tk-theme-light))))\n"
+       "    (tk-root-box 1 th (vec (tk-card 2 th (vec (tk-text-title 3 th \"ThemeOnly\") (tk-badge 4 th \"OK\" false)))))))\n"))
+
+;; Build Tier 2 (nav + forms + list + theme + icons) MIR-Mob app source.
+(def- ladder-nav-forms-list-app () -> str
+  (cat "(struct State (hdr i64) (feed-y i64) (query str) (checked bool) (feed TkFeedState))\n"
+       "(def init () -> State (make-State 0 0 \"\" false (tk-feed-init 0)))\n"
+       "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+       "  (let* ((cs (make-TkCollapseState 1920 896 (State-hdr st) (State-feed-y st) 65536 0 0))\n"
+       "         (sr (tk-collapse-step cs 320))\n"
+       "         (ns (TkCollapseStep-state sr))\n"
+       "         (nf (tk-feed-begin-refresh (State-feed st))))\n"
+       "    (cons (make-State (TkCollapseState-header-offset-q4 ns) (TkCollapseState-feed-scroll-q4 ns)\n"
+       "                      (State-query st) (not (State-checked st)) nf) nil)))\n"
+       "(def view ((st State)) -> VNode\n"
+       "  (let* ((th (tk-theme-light))\n"
+       "         (ff (make-TkFormField 1 (State-query st) \"Search\" 3 0))\n"
+       "         (tf (tk-text-field 10 ff (TkTheme-surface th) (TkTheme-fg th) (TkTheme-border th) 1))\n"
+       "         (tg (tk-toggle 11 (State-checked st) \"Filter\" 2))\n"
+       "         (ch (tk-chip 12 \"All\" (TkTheme-accent th) (TkTheme-accent-fg th) t 3))\n"
+       "         (ic (tk-icon 13 \"search\" 320 (TkTheme-fg th) \"search\"))\n"
+       "         (gr (tk-virtual-grid 14 1 1000 2 1024 0 0 4)))\n"
+       "    (tk-screen 1 (TkTheme-bg th) 0 (vec tf tg ch ic gr))))\n"))
+
+;; Compile one pay-for-what-you-import ladder tier to .aot.wasm and assert raw + gz9 ceilings.
+(def- check-wasm-tier ((dir str) (label str) (app str) (frags (list (pair str str)))
+                       (max-raw i64) (max-gz i64)) -> i64 (!io !fs !fs-ro !exec)
+  (match (bun/kit-compose-mob-modules app frags)
+    ((res/Err e) (chk nil (cat label " compose failed: " (bun/bundleerr-msg e))))
+    ((res/Ok mods)
+     (let* ((joined (inc/inc-join-modules mods))
+            (wr (w32/aot-wasm32-compile-src joined))
+            (bytes (w32/wasm-aot-ok-bytes wr))
+            (raw-n (len bytes))
+            (gz-n (if (w32/wasm-aot-ok? wr) (gzip9-size dir label bytes) -1))
+            (_ (print (cat "Wasm32 ladder [" label "]: raw=" (str raw-n) "B (<=" (str max-raw)
+                           "B) gz9=" (str gz-n) "B (<=" (str max-gz) "B)"))))
+       (chk (and (w32/wasm-aot-ok? wr) (fx> raw-n 32) (fx<= raw-n max-raw) (fx> gz-n 0) (fx<= gz-n max-gz))
+            (cat label " .aot.wasm ladder budget failed (err=" (w32/wasm-aot-err-msg wr) ")"))))))
+
+;; Verify pay-for-what-you-import .aot.wasm ladder: theme-only <= 8 KiB / 4 KiB gz9; nav+forms+list <= 28 KiB / 12 KiB gz9.
+(def- test-wasm-ladder () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "tk-ladder"
+    (lambda ((dir str)) -> i64
+      (let ((f-theme (list (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))))
+            (f-nfl (list (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
+                         (cons "tk_icons.aln" (read-file "lib/touch_kit/mob/tk_icons.aln"))
+                         (cons "tk_nav.aln" (read-file "lib/touch_kit/mob/tk_nav.aln"))
+                         (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln"))
+                         (cons "tk_list.aln" (read-file "lib/touch_kit/mob/tk_list.aln")))))
+        (fx+ (check-wasm-tier dir "theme-only" (ladder-theme-app) f-theme 8192 4096)
+             (check-wasm-tier dir "nav-forms-list" (ladder-nav-forms-list-app) f-nfl 28672 12288))))))
+
+;; Entrypoint executing LOC gate, before-vs-after isolation, tools audit, web cap, and .aot.wasm ladder.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (fx+ (test-loc-gate)
+                    (fx+ (test-before-after-isolation)
+                         (fx+ (test-tools-and-core-isolation)
+                              (fx+ (test-web-companion-cap) (test-wasm-ladder)))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_zero_bloat (LOC + before/after SHA-256 + tools + web cap + .aot.wasm ladder)") 0)
+      (progn (print-err (cat "[FAIL] test_zero_bloat: " (str fails) " failures")) 1))))

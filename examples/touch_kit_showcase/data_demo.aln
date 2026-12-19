@@ -1,0 +1,396 @@
+#!/usr/bin/env alien-run
+;;; examples/touch_kit_showcase/data_demo.aln -- Linux/desktop imperative persistence shell
+;;; for touch_kit.data + db.storage (DurableTier2Sync WAL commits, DiskTxnOk publication boundary,
+;;; and DiskTxnErr handle adoption distinguishing ordinary rejection from fenced WAL sync errors).
+;;; Compile/run strictly under --strict-types --caps fs,try.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import touch.bridges :as br)
+(import touch_kit.data :as kd)
+
+;; Combined imperative shell state pairing live DiskDb handle with published OutboxState and cursor.
+(struct DataShell
+  (db stor/DiskDb)
+  (outbox kd/OutboxState)
+  (cursor str))
+
+;; Outcome of one durable outbox operation always carrying the adopted DiskDb handle.
+(data ShellRes
+  (ShellOk (sh DataShell) (op kd/OutboxOp))
+  (ShellErr (sh DataShell) (fenced bool) (msg str)))
+
+;; Write one status line to stdout using !fs only (zero !io capability required).
+(def- log-line ((msg str)) -> i64 !fs
+  (fd-write-append 1 (cat msg "\n")))
+
+;; Encode raw bytes into lowercase ASCII hex for unique temporary directory naming.
+(def- hex-digit ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Convert byte string bs into lowercase hex via !strbuf.
+(def- bytes->hex-loop ((bs str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((b (byte bs i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-digit (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-digit (fxand b 15)))))
+      (bytes->hex-loop bs (fx+ i 1) n s2))))
+
+;; Build a unique temporary directory path under /tmp using sys-random-bytes (!fs-ro).
+(def- make-temp-dir () -> str (!fs !fs-ro)
+  (let* ((tag (bytes->hex-loop (sys-random-bytes 8) 0 8 (strbuf-new 16)))
+         (dir (cat "/tmp/tk_data_demo_" tag))
+         (_ (sys-mkdir dir)))
+    dir))
+
+;; Best-effort unlink of all files inside dir so self-tests leave no stale WAL/ckpt files.
+(def- unlink-files-loop ((dir str) (names (list str))) -> bool (!fs !try)
+  (if (null names) t
+    (let ((_ (xa-try (lambda () (sys-unlink (cat dir "/" (car names)))))))
+      (unlink-files-loop dir (cdr names)))))
+
+;; Clean up files created inside temporary directory dir.
+(def- cleanup-dir ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir dir))))
+    ((res/Err _) nil)
+    ((res/Ok names) (unlink-files-loop dir names))))
+
+;; Return the current on-disk byte size of path, or -1 if it cannot be opened.
+(def- file-size-bytes ((path str)) -> i64 (!fs !fs-ro)
+  (let ((fd (fd-open path 0 0)))
+    (if (fx< fd 0) -1
+      (let* ((sz (fd-size fd))
+             (_ (fd-close fd)))
+        sz))))
+
+;; Open or initialize a DurableTier2Sync DataShell at dir with canonical outbox + cursor tables.
+(def- shell-create ((dir str)) -> (res/Result DataShell dbt/DbErr) (!fs !fs-ro !try)
+  (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 100000 0)
+    ((res/Err e) (dbt/db-err e ""))
+    ((res/Ok db0)
+     (match (stor/disk-db-exec-txn-checked db0
+              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                (match (kd/outbox-init-tables tx)
+                  ((res/Err e) (dbt/db-err e ""))
+                  ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+       ((stor/DiskTxnErr db1 e)
+        (let ((_ (stor/disk-db-close db1))) (dbt/db-err e "")))
+       ((stor/DiskTxnOk db1 _)
+        (res/Ok (make-datashell db1 (kd/outbox-init) "")))))))
+
+;; Reopen an existing DurableTier2Sync database and recover (OutboxState, cursor) from its snapshot.
+(def- shell-reopen ((dir str)) -> (res/Result DataShell dbt/DbErr) (!fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 100000 0 (stor/DurableTier2Sync))
+    ((res/Err e) (dbt/db-err e ""))
+    ((res/Ok db0)
+     (let ((pr (kd/outbox-load-from-snap (stor/diskdb-snap db0))))
+       (res/Ok (make-datashell db0 (car pr) (cdr pr)))))))
+
+;; Stage and durably commit an outbox enqueue; publish OutboxState ONLY on DiskTxnOk, adopt handle on DiskTxnErr.
+(def- shell-enqueue-durable ((sh DataShell) (op-id str) (tid i64) (pk i64) (kind str)
+                             (payload str) (next-cur str)) -> ShellRes (!fs !try)
+  (match (kd/outbox-enqueue (datashell-outbox sh) op-id tid pk kind payload)
+    ((kd/OutboxOk ob2 op)
+     (match (stor/disk-db-exec-txn-checked (datashell-db sh)
+              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                (match (kd/outbox-stage-txn tx op next-cur)
+                  ((res/Err e) (dbt/db-err e ""))
+                  ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+       ((stor/DiskTxnOk db2 _)
+        (ShellOk (make-datashell db2 ob2 next-cur) op))
+       ((stor/DiskTxnErr db2 err)
+        (ShellErr (make-datashell db2 (datashell-outbox sh) (datashell-cursor sh))
+                  (stor/diskdb-fenced-p db2) (dbt/db-err-msg err)))))
+    ((kd/OutboxDup _) (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) "duplicate op"))
+    ((kd/OutboxFull _) (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) "outbox full"))
+    ((kd/OutboxErr _ m) (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) m))
+    (_ (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) "unexpected enqueue state"))))
+
+;; Stage and durably commit a keyed ack via SI (disk-db-commit-si-checked); publish ONLY on DiskTxnOk.
+(def- shell-ack-si-durable ((sh DataShell) (op-id str) (next-cur str) (now-ms i64)) -> ShellRes (!fs !try)
+  (match (kd/outbox-ack (datashell-outbox sh) op-id)
+    ((kd/OutboxAckOk ob2 op)
+     (let* ((pr (stor/disk-db-begin-si (datashell-db sh) now-ms 5000))
+            (db1 (car pr))
+            (tx0 (cdr pr)))
+       (match (kd/outbox-stage-ack-txn tx0 op next-cur)
+         ((res/Err err)
+          (let ((db2 (stor/disk-db-release-si db1 (st/dbtxn-lease-id tx0))))
+            (ShellErr (make-datashell db2 (datashell-outbox sh) (datashell-cursor sh))
+                      (stor/diskdb-fenced-p db2) (dbt/db-err-msg err))))
+         ((res/Ok tx1)
+          (match (stor/disk-db-commit-si-checked db1 tx1 now-ms)
+            ((stor/DiskTxnOk db2 _)
+             (ShellOk (make-datashell db2 ob2 next-cur) op))
+            ((stor/DiskTxnErr db2 err)
+             (ShellErr (make-datashell db2 (datashell-outbox sh) (datashell-cursor sh))
+                       (stor/diskdb-fenced-p db2) (dbt/db-err-msg err))))))))
+    ((kd/OutboxDup _) (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) "already acked"))
+    ((kd/OutboxNotFound _) (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) "op not found"))
+    (_ (ShellErr sh (stor/diskdb-fenced-p (datashell-db sh)) "unexpected ack state"))))
+
+;; Test 1: Pure QueryState one-shot consumption, monotonic tx_seq, reload recovery, and bridge spec.
+(def- test-query-state () -> bool
+  (let* ((q0 (kd/query-init "notes-db" "recent-items"))
+         (q1 (kd/query-begin q0))
+         (q-stale (kd/query-apply-result q1 99 10 "bad"))
+         (q2 (kd/query-apply-result q1 1 10 "v10"))
+         (q-dup (kd/query-apply-result q2 1 11 "dup"))
+         (q3 (kd/query-begin q2))
+         (q-old-tx (kd/query-apply-result q3 2 9 "stale-tx"))
+         (q4 (kd/query-begin q-old-tx))
+         (q-err (kd/query-apply-error q4 3 "timeout"))
+         (q5 (kd/query-begin q-err))
+         (q-rel (kd/query-recover-after-reload q5))
+         (bs-ok (match (kd/query-bridge-spec q2 "aql") ((br/BridgeOk sp) (br/bridge-config-clean? sp)) (_ nil))))
+    (and (fx= (kd/querystate-status q-stale) (kd/QUERY-LOADING))
+         (fx= (kd/querystate-status q2) (kd/QUERY-READY))
+         (equal (kd/querystate-data q2) "v10")
+         (not (kd/querystate-req-active q2))
+         (equal (kd/querystate-data q-dup) "v10")
+         (fx= (kd/querystate-last-applied-tx-seq q-old-tx) 10)
+         (equal (kd/querystate-data q-old-tx) "v10")
+         (not (kd/querystate-req-active q-old-tx))
+         (fx= (kd/querystate-status q-err) (kd/QUERY-ERROR))
+         (not (kd/querystate-req-active q-rel))
+         (fx= (kd/querystate-status q-rel) (kd/QUERY-READY))
+         bs-ok)))
+
+;; Helper closing handle on ShellErr and returning (? DataShell) on ShellOk.
+(def- shell-ok-or-close ((r ShellRes)) -> (? DataShell) (!fs !try)
+  (match r
+    ((ShellOk sh _) sh)
+    ((ShellErr sh _ _) (let ((_ (stor/disk-db-close (datashell-db sh)))) nil))))
+
+;; Verify reopened snapshot has exact surviving pending ops ["op-a", "op-c", "op-d"], cursor "cur-5", next-seq 5.
+(def- verify-reopened-state ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (shell-reopen dir)
+    ((res/Err _) nil)
+    ((res/Ok shr)
+     (let* ((ops (kd/outbox-drain (datashell-outbox shr)))
+            (ok (and (fx= (len ops) 3)
+                     (equal (kd/outboxop-client-op-id (nth 0 ops)) "op-a")
+                     (equal (kd/outboxop-client-op-id (nth 1 ops)) "op-c")
+                     (equal (kd/outboxop-client-op-id (nth 2 ops)) "op-d")
+                     (equal (datashell-cursor shr) "cur-5")
+                     (fx= (kd/outboxstate-next-seq (datashell-outbox shr)) 5)))
+            (_ (stor/disk-db-close (datashell-db shr))))
+       ok))))
+
+;; Exercise ordinary dtx-err rejection (unfenced handle stays usable), then commit op-d and verify reopen.
+(def- verify-ordinary-err-and-reopen ((dir str) (sh4 DataShell)) -> bool (!fs !fs-ro !try)
+  (match (stor/disk-db-exec-txn-checked (datashell-db sh4)
+           (lambda ((_tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+             (dbt/db-err-constraint "ordinary business rejection")))
+    ((stor/DiskTxnOk dbx _) (let ((_ (stor/disk-db-close dbx))) nil))
+    ((stor/DiskTxnErr db-adopted _)
+     (if (stor/diskdb-fenced-p db-adopted)
+       (let ((_ (stor/disk-db-close db-adopted))) nil)
+       (let* ((sh4b (make-datashell db-adopted (datashell-outbox sh4) (datashell-cursor sh4)))
+              (sh5 (shell-ok-or-close (shell-enqueue-durable sh4b "op-d" 1 13 "put" "{\"v\":4}" "cur-5"))))
+         (if (null sh5) nil
+           (let ((_ (stor/disk-db-close (datashell-db sh5))))
+             (verify-reopened-state dir))))))))
+
+;; Test 2 & 3: Durable Tier-2 commits, SI ack, ordinary dtx-err rejection, and crash/reopen recovery.
+(def- test-durable-reopen-and-ordinary-err ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (shell-create dir)
+    ((res/Err _) nil)
+    ((res/Ok sh0)
+     (let ((sh1 (shell-ok-or-close (shell-enqueue-durable sh0 "op-a" 1 10 "put" "{\"v\":1}" "cur-1"))))
+       (if (null sh1) nil
+         (let ((sh2 (shell-ok-or-close (shell-enqueue-durable sh1 "op-b" 1 11 "put" "{\"v\":2}" "cur-2"))))
+           (if (null sh2) nil
+             (let ((sh3 (shell-ok-or-close (shell-enqueue-durable sh2 "op-c" 1 12 "put" "{\"v\":3}" "cur-3"))))
+               (if (null sh3) nil
+                 (let ((sh4 (shell-ok-or-close (shell-ack-si-durable sh3 "op-b" "cur-4" 1000))))
+                   (if (null sh4) nil (verify-ordinary-err-and-reopen dir sh4))))))))))))
+
+;; Test 4: Real post-append fdatasync failure fencing (dtx-fence-err), zero WAL growth while fenced, then recovery.
+(def- test-fenced-handle ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (shell-reopen dir)
+    ((res/Err _) nil)
+    ((res/Ok sh0)
+     (let* ((db0 (datashell-db sh0))
+            (real-wfd (stor/diskdb-wal-fd db0))
+            (wpath (cat dir "/wal." (str (stor/diskdb-epoch db0)) ".adbw"))
+            (wal-sz-before (file-size-bytes wpath))
+            (null-fd (fd-open "/dev/null" 2 0))
+            (db-sync-fail
+              (stor/make-diskdb (stor/diskdb-dir db0) (stor/diskdb-mode db0)
+                (stor/diskdb-epoch db0) (stor/diskdb-wal-bytes db0)
+                (stor/diskdb-ckpt-thresh db0) (stor/diskdb-engine db0)
+                (stor/diskdb-crc-tbl db0) null-fd (stor/diskdb-lock-fd db0)
+                (stor/diskdb-wal-scratch db0) (stor/diskdb-wal-alloc-end db0)
+                (stor/diskdb-last-ckpt-err db0)))
+            (sh-fail-in (make-datashell db-sync-fail (datashell-outbox sh0) (datashell-cursor sh0))))
+       (if (fx< null-fd 0)
+         (let ((_ (stor/disk-db-close db0))) nil)
+         (match (shell-enqueue-durable sh-fail-in "op-uncertain" 1 20 "put" "{\"x\":9}" "cur-bad")
+           ((ShellOk s1 _)
+            (let ((_1 (fd-close real-wfd)) (_2 (stor/disk-db-close (datashell-db s1)))) nil))
+           ((ShellErr sh-fenced is-fenced err-msg)
+            (let* ((_cn (fd-close null-fd))
+                   (fdb (datashell-db sh-fenced))
+                   (sync-hit (fx>= (string-find err-msg "fdatasync" 0) 0))
+                   (not-pub (not (kd/outbox-has-pending? (datashell-outbox sh-fenced) "op-uncertain")))
+                   (fdb-live (stor/make-diskdb (stor/diskdb-dir fdb) (stor/diskdb-mode fdb)
+                               (stor/diskdb-epoch fdb) (stor/diskdb-wal-bytes fdb)
+                               (stor/diskdb-ckpt-thresh fdb) (stor/diskdb-engine fdb)
+                               (stor/diskdb-crc-tbl fdb) real-wfd (stor/diskdb-lock-fd fdb)
+                               (stor/diskdb-wal-scratch fdb) (stor/diskdb-wal-alloc-end fdb)
+                               (stor/diskdb-last-ckpt-err fdb)))
+                   (sh-f2 (make-datashell fdb-live (datashell-outbox sh-fenced) (datashell-cursor sh-fenced)))
+                   (second-blocked
+                     (match (shell-enqueue-durable sh-f2 "op-after-fence" 1 21 "put" "{\"x\":10}" "cur-bad2")
+                       ((ShellOk _ _) nil)
+                       ((ShellErr _ f2 _) f2)))
+                   (wal-sz-after (file-size-bytes wpath))
+                   (_ (stor/disk-db-close fdb-live)))
+              (if (not (and is-fenced sync-hit not-pub second-blocked (fx= wal-sz-before wal-sz-after)))
+                nil
+                (match (shell-reopen dir)
+                  ((res/Err _) nil)
+                  ((res/Ok sh-rec)
+                   (match (shell-enqueue-durable sh-rec "op-recovered" 1 22 "put" "{\"ok\":1}" "cur-6")
+                     ((ShellErr s-end _ _) (let ((_ (stor/disk-db-close (datashell-db s-end)))) nil))
+                     ((ShellOk s-end _)
+                      (let* ((ok (and (not (stor/diskdb-fenced-p (datashell-db s-end)))
+                                      (fx= (kd/outbox-pending-count (datashell-outbox s-end)) 4)
+                                      (kd/outbox-has-pending? (datashell-outbox s-end) "op-recovered")))
+                             (_ (stor/disk-db-close (datashell-db s-end))))
+                        ok))))))))))))))
+
+;; Test 4b: Out-of-order ACK (B seq=2 then A seq=1) + reopen preserves monotonic next_seq >= 3 and acked dedup.
+(def- test-ooo-ack-reopen ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (shell-create dir)
+    ((res/Err _) nil)
+    ((res/Ok sh0)
+     (let ((sh1 (shell-ok-or-close (shell-enqueue-durable sh0 "ooo-a" 1 1 "put" "{\"k\":\"a\"}" "c1"))))
+       (if (null sh1) nil
+         (let ((sh2 (shell-ok-or-close (shell-enqueue-durable sh1 "ooo-b" 1 2 "put" "{\"k\":\"b\"}" "c2"))))
+           (if (null sh2) nil
+             (let ((sh3 (shell-ok-or-close (shell-ack-si-durable sh2 "ooo-b" "c3" 2000))))
+               (if (null sh3) nil
+                 (let ((sh4 (shell-ok-or-close (shell-ack-si-durable sh3 "ooo-a" "c4" 2001))))
+                   (if (null sh4) nil
+                     (let ((_ (stor/disk-db-close (datashell-db sh4))))
+                       (match (shell-reopen dir)
+                         ((res/Err _) nil)
+                         ((res/Ok shr)
+                          (let* ((ob (datashell-outbox shr))
+                                 (dup-a (match (kd/outbox-enqueue ob "ooo-a" 1 1 "put" "x") ((kd/OutboxDup _) t) (_ nil)))
+                                 (dup-b (match (kd/outbox-enqueue ob "ooo-b" 1 2 "put" "x") ((kd/OutboxDup _) t) (_ nil)))
+                                 (ok-c
+                                   (match (shell-enqueue-durable shr "ooo-c" 1 3 "put" "{\"k\":\"c\"}" "c5")
+                                     ((ShellOk shc op-c)
+                                      (let ((_cl (stor/disk-db-close (datashell-db shc))))
+                                        (fx>= (kd/outboxop-seq op-c) 3)))
+                                     ((ShellErr shf _ _)
+                                      (let ((_cl (stor/disk-db-close (datashell-db shf)))) nil)))))
+                            (and (fx= (kd/outbox-pending-count ob) 0)
+                                 (fx>= (kd/outboxstate-next-seq ob) 3)
+                                 (kd/outbox-is-acked? ob "ooo-a")
+                                 (kd/outbox-is-acked? ob "ooo-b")
+                                 dup-a dup-b ok-c))))))))))))))))
+
+;; Enqueue i..limit-1 into ob to fill up to max_pending.
+(def- fill-pending-loop ((ob kd/OutboxState) (i i64) (limit i64)) -> kd/OutboxState
+  (if (fx>= i limit) ob
+    (match (kd/outbox-enqueue ob (cat "cap-" (str i)) 1 i "put" "x")
+      ((kd/OutboxOk ob2 _) (fill-pending-loop ob2 (fx+ i 1) limit))
+      (_ ob))))
+
+;; Enqueue and immediately ack n operations with prefix pfx in O(n) total time.
+(def- churn-enq-ack-loop ((ob kd/OutboxState) (pfx str) (i i64) (n i64)) -> kd/OutboxState
+  (if (fx>= i n) ob
+    (let ((id (cat pfx (str i))))
+      (match (kd/outbox-enqueue ob id 1 i "put" "v")
+        ((kd/OutboxOk ob1 _)
+         (match (kd/outbox-ack ob1 id)
+           ((kd/OutboxAckOk ob2 _) (churn-enq-ack-loop ob2 pfx (fx+ i 1) n))
+           (_ ob1)))
+        (_ ob)))))
+
+;; Test 5: max_pending=256 cap, middle keyed ack, and retry-after-1024-eviction dedup ring.
+(def- test-cap-and-1024-eviction () -> bool
+  (let* ((ob-full (fill-pending-loop (kd/outbox-init) 0 256))
+         (full-hit (match (kd/outbox-enqueue ob-full "cap-over" 1 999 "put" "x")
+                     ((kd/OutboxFull _) t) (_ nil)))
+         (mid-freed (match (kd/outbox-ack ob-full "cap-128")
+                      ((kd/OutboxAckOk obm _)
+                       (and (fx= (kd/outbox-pending-count obm) 255)
+                            (match (kd/outbox-enqueue obm "cap-over" 1 999 "put" "x")
+                              ((kd/OutboxOk obm2 _) (fx= (kd/outbox-pending-count obm2) 256))
+                              (_ nil))))
+                      (_ nil)))
+         (ob-e0 (churn-enq-ack-loop (kd/outbox-init) "ev-" 0 1))
+         (dup-before (match (kd/outbox-enqueue ob-e0 "ev-0" 1 0 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
+         (ob-e1 (churn-enq-ack-loop ob-e0 "ev-" 1 1025))
+         (dup-recent (match (kd/outbox-enqueue ob-e1 "ev-1024" 1 1024 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
+         (dup-edge (match (kd/outbox-enqueue ob-e1 "ev-1" 1 1 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
+         (retry-ok (match (kd/outbox-enqueue ob-e1 "ev-0" 1 0 "put" "retry")
+                     ((kd/OutboxOk ob-r _) (fx= (kd/outbox-pending-count ob-r) 1))
+                     (_ nil))))
+    (and full-hit mid-freed dup-before dup-recent dup-edge retry-ok
+         (fx= (kd/outbox-acked-count ob-e1) 1024))))
+
+;; Test 6: O(1) scaling across n = 100 / 1000 / 5000 with a permanently live unacked anchor-0.
+(def- test-o1-scale-one ((n i64)) -> bool
+  (match (kd/outbox-enqueue (kd/outbox-init) "anchor-0" 1 0 "put" "keep")
+    ((kd/OutboxOk ob0 _)
+     (let* ((ob1 (churn-enq-ack-loop ob0 (cat "s" (str n) "-") 0 n))
+            (ops (kd/outbox-drain ob1))
+            (want-ack (if (fx< n 1024) n 1024)))
+       (and (fx= (len ops) 1)
+            (equal (kd/outboxop-client-op-id (car ops)) "anchor-0")
+            (fx= (kd/outbox-pending-count ob1) 1)
+            (fx= (kd/outbox-acked-count ob1) want-ack))))
+    (_ nil)))
+
+;; Run full self-test suite exercising all durability, fencing, out-of-order ack, eviction, and O(1) scaling invariants.
+(def- run-self-test () -> i64 (!fs !fs-ro !try)
+  (let* ((dir (make-temp-dir))
+         (dir-ooo (make-temp-dir))
+         (ok1 (test-query-state))
+         (ok2 (test-durable-reopen-and-ordinary-err dir))
+         (ok3 (test-fenced-handle dir))
+         (ok3b (test-ooo-ack-reopen dir-ooo))
+         (ok4 (test-cap-and-1024-eviction))
+         (ok5 (and (test-o1-scale-one 100) (test-o1-scale-one 1000) (test-o1-scale-one 5000)))
+         (_ (cleanup-dir dir))
+         (_o (cleanup-dir dir-ooo))
+         (_l (log-line (cat "[data_demo] query=" (if ok1 "PASS" "FAIL")
+                            " durable+reopen+dtx_err=" (if ok2 "PASS" "FAIL")
+                            " post_append_fdatasync_fence=" (if ok3 "PASS" "FAIL")
+                            " ooo_ack_reopen=" (if ok3b "PASS" "FAIL")
+                            " cap+evict1024=" (if ok4 "PASS" "FAIL")
+                            " scale_100_1000_5000=" (if ok5 "PASS" "FAIL")))))
+    (if (and ok1 ok2 ok3 ok3b ok4 ok5) 0 1)))
+
+;; Run concise interactive dogfood demo when invoked without --self-test.
+(def- run-demo () -> i64 (!fs !fs-ro !try)
+  (let ((dir (make-temp-dir)))
+    (match (shell-create dir)
+      ((res/Err e) (let ((_ (log-line (cat "create err: " (dbt/db-err-msg e))))) 1))
+      ((res/Ok sh0)
+       (match (shell-enqueue-durable sh0 "demo-1" 1 1 "put" "{\"title\":\"Hello TouchKit\"}" "c1")
+         ((ShellErr s1 _ m)
+          (let ((_ (stor/disk-db-close (datashell-db s1))) (_1 (cleanup-dir dir)) (_2 (log-line m))) 1))
+         ((ShellOk sh1 op)
+          (let ((_ (log-line (cat "DurableTier2Sync DiskTxnOk: seq=" (str (kd/outboxop-seq op))
+                                  " op=" (kd/outboxop-client-op-id op)
+                                  " pending=" (str (kd/outbox-pending-count (datashell-outbox sh1))))))
+                (_1 (stor/disk-db-close (datashell-db sh1)))
+                (_2 (cleanup-dir dir)))
+            0)))))))
+
+;; CLI entrypoint reading /proc/self/cmdline via !fs-ro so --caps fs,try holds with zero !io.
+(def xa-cli-main () -> i64 (!fs !fs-ro !try)
+  (let* ((cmd (match (res/from-try (xa-try (lambda () -> str (read-file "/proc/self/cmdline"))))
+                ((res/Ok s) s)
+                ((res/Err _) "")))
+         (self-test? (fx>= (string-find cmd "--self-test" 0) 0)))
+    (if self-test? (run-self-test) (run-demo))))

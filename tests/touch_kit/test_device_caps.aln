@@ -1,0 +1,585 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_device_caps.aln -- Exact am_native_service_val.h wire corpus,
+;;; KitCapSet attenuation, real C11 am_runtime.c -23 cap denial, and AM_SLAB_FEED
+;;; composed-turn stress test (512 B route across 32 patterns + collapse-step + max tk-device-* JSON).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.inc_compile :as inc)
+(import touch_kit.kernel :as k)
+(import touch_kit.bundle :as bun)
+(import touch_kit.device :as dev)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_device_caps: " msg)) 1)))
+
+;; Create a 1-byte string containing raw byte b.
+(def- byte-str ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Build a string from a list of raw bytes (for invalid UTF-8 / control-byte vectors).
+(def- bytes-from-list-loop ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb)
+    (bytes-from-list-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Build a raw byte string from an integer byte list.
+(def- raw-bytes ((bs (list i64))) -> str (bytes-from-list-loop bs (strbuf-new (len bs))))
+
+;; Build a string repeating single byte b count times in O(count) via !strbuf.
+(def- repeat-byte-loop ((b i64) (rem i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0) (strbuf-to-str sb)
+    (repeat-byte-loop b (fx- rem 1) (strbuf-push-byte! sb b))))
+
+;; Repeat ASCII byte b count times.
+(def- repeat-byte ((b i64) (count i64)) -> str
+  (repeat-byte-loop b count (strbuf-new count)))
+
+;; Repeat string s count times in O(count * len(s)) via !strbuf.
+(def- repeat-str-loop ((s str) (rem i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0) (strbuf-to-str sb)
+    (repeat-str-loop s (fx- rem 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s count times.
+(def- repeat-str ((s str) (count i64)) -> str
+  (repeat-str-loop s count (strbuf-new (fx* count (len s)))))
+
+;; Verify every URL in urls is rejected by kernel/kit-https-url-valid?, device-https-url-valid?, and device-open-url.
+(def- all-https-rejected? ((caps dev/KitCapSet) (urls (list str))) -> bool
+  (if (null urls) t
+    (let ((u (car urls)))
+      (and (not (k/kit-https-url-valid? u))
+           (not (dev/device-https-url-valid? u))
+           (is-dev-err? (dev/device-open-url caps u) 2 (p/AM-ERR-INVALID))
+           (all-https-rejected? caps (cdr urls))))))
+
+;; Verify every image URI in uris is rejected by kernel/kit-image-uri-valid?.
+(def- all-img-uris-rejected? ((uris (list str))) -> bool
+  (if (null uris) t
+    (and (not (k/kit-image-uri-valid? (car uris)))
+         (all-img-uris-rejected? (cdr uris)))))
+
+;; Extract DeviceOk payload or "" on DeviceErr.
+(def- ok-payload ((r dev/DeviceResult)) -> str
+  (match r ((dev/DeviceOk ef) (ui/effect-payload ef)) ((dev/DeviceErr _ _ _) "")))
+
+;; Check whether DeviceResult is DeviceErr matching expected kind tag (1=Cap,2=Inv,3=TooLarge) and code.
+(def- is-dev-err? ((r dev/DeviceResult) (kind-tag i64) (want-code i64)) -> bool
+  (match r
+    ((dev/DeviceOk _) nil)
+    ((dev/DeviceErr k c _)
+     (and (fx= c want-code)
+          (match k
+            ((dev/CapDenied) (fx= kind-tag 1))
+            ((dev/InvalidInput) (fx= kind-tag 2))
+            ((dev/PayloadTooLarge) (fx= kind-tag 3))
+            ((dev/NeedsStdEscaper) (fx= kind-tag 4)))))))
+
+;; Pure Alien tests covering all 6 device services, escaping, size limits, and KitCapSet attenuation.
+(def- test-pure-device-corpus () -> i64 !io
+  (let* ((full-caps (dev/kit-cap-set (fxor (p/AM-CAP-NATIVE) (p/AM-CAP-HAPTIC)) 255))
+         (no-native (dev/kit-cap-attenuate full-caps (p/AM-CAP-HAPTIC) 255))
+         (no-share (dev/kit-cap-attenuate full-caps 63 (fxand 255 (fxxor 255 (dev/KIT-CAP-SHARE)))))
+         ;; 1. native.share: title <= 120, omitted empty url, multiline escape, control char rejection
+         (t120 (repeat-byte 97 120))
+         (t121 (repeat-byte 97 121))
+         (sh-ok (dev/device-share full-caps t120 "line1\nline2\t\"q\"\\b" ""))
+         (sh-pay (ok-payload sh-ok))
+         (sh-url-ok (dev/device-share full-caps "" "" "https://alienlang.org/docs?a=1&b=2#top"))
+         (f1 (chk (and (s/starts-with sh-pay "native.share\n{")
+                       (s/contains sh-pay "\"title\":\"")
+                       (s/contains sh-pay "line1\\nline2\\t\\\"q\\\"\\\\b")
+                       (not (s/contains sh-pay "\"url\""))
+                       (s/starts-with (ok-payload sh-url-ok) "native.share\n{\"url\":\"https://alienlang.org/")
+                       (is-dev-err? (dev/device-share full-caps t121 "ok" "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-share full-caps "ok" "" "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-share full-caps "bad\ntitle" "ok" "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-share full-caps "ok" (cat "a" (byte-str 1) "b") "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-share full-caps "ok" (cat "a" (byte-str 0) "b") "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-share no-native "t" "x" "") 1 (p/AM-ERR-CAP-DENIED))
+                       (is-dev-err? (dev/device-share no-share "t" "x" "") 1 (p/AM-ERR-CAP-DENIED)))
+                  "native.share corpus (<=120 title, omitted url, escape, control rejection, cap denied)"))
+         ;; 2. native.clipboard: ONLY "text" (no "action"), 7800 B ok, >7800 or post-escape >8192 -> PayloadTooLarge
+         (cb-ok (dev/device-clipboard-write full-caps "Hello\nWorld"))
+         (cb-pay (ok-payload cb-ok))
+         (cb-7800 (dev/device-clipboard-write full-caps (repeat-byte 120 7800)))
+         (cb-7801 (dev/device-clipboard-write full-caps (repeat-byte 120 7801)))
+         (cb-esc-big (dev/device-clipboard-write full-caps (repeat-byte 34 5000))) ;; 5000 '"' -> 10000 B > 8192!
+         (f2 (chk (and (equal cb-pay "native.clipboard\n{\"text\":\"Hello\\nWorld\"}")
+                       (not (s/contains cb-pay "\"action\""))
+                       (s/starts-with (ok-payload cb-7800) "native.clipboard\n{\"text\":\"")
+                       (is-dev-err? cb-7801 3 (p/AM-ERR-PAYLOAD-TOO-LARGE))
+                       (is-dev-err? cb-esc-big 3 (p/AM-ERR-PAYLOAD-TOO-LARGE))
+                       (is-dev-err? (dev/device-clipboard-write full-caps "") 2 (p/AM-ERR-INVALID)))
+                  "native.clipboard corpus (text-only, no action, post-escape >8192 PayloadTooLarge)"))
+         ;; 3. native.open_url + kernel URL & image-URI validators (user@host, ports, localhost, IP, dot-segs, bundle)
+         (ou-ok (dev/device-open-url full-caps "https://sub.example.org/p/1%202?k=v#h"))
+         (bad-https (list "http://example.org/"
+                          "https://good.example:x@evil.example/a.png"
+                          "https://localhost/a"
+                          "https://127.0.0.1/a"
+                          "https://example.com:9999/a"
+                          "https://example.org:443/a"
+                          "https://user@example.org/a"
+                          "https://Example.org/a"
+                          "https:///photo"
+                          "https://example.com/a\\b"
+                          "https://example.com/bad%2Z"))
+         (bad-imgs (list "https://good.example:x@evil.example/a.png"
+                         "https://localhost/a"
+                         "https://127.0.0.1/a"
+                         "https://example.com:9999/a"
+                         "https://example.com/./a"
+                         "https://example.com/."
+                         "https://example.com/a/../b"
+                         "bundle://Upper-Case"
+                         "bundle:///etc/passwd"
+                         "https:///photo"))
+         (f3 (chk (and (equal (ok-payload ou-ok) "native.open_url\n{\"url\":\"https://sub.example.org/p/1%202?k=v#h\"}")
+                       (k/kit-https-url-valid? "https://sub.example.org/p/1%202?k=v#h")
+                       (k/kit-image-uri-valid? "bundle://card_0")
+                       (k/kit-image-uri-valid? "https://cdn.example.org/img/a.png")
+                       (all-https-rejected? full-caps bad-https)
+                       (all-img-uris-rejected? bad-imgs))
+                  "native.open_url + kernel URL/image-URI strict validation"))
+         ;; 4. touch_kit.notify, 0x7F DEL in multiline fields, and invalid UTF-8 (0xFF, overlong, surrogate) -> DeviceErr
+         (del-s (cat "a" (byte-str 127) "b"))
+         (bad-ff (cat "a" (raw-bytes (list 255)) "b"))
+         (bad-overlong (cat "a" (raw-bytes (list 192 175)) "b"))
+         (bad-surr (cat "a" (raw-bytes (list 237 160 128)) "b"))
+         (nt-ok (dev/device-notify full-caps "Sync Done" "All 3 items saved" 60))
+         (f4 (chk (and (equal (ok-payload nt-ok)
+                              "touch_kit.notify\n{\"title\":\"Sync Done\",\"body\":\"All 3 items saved\",\"delay_s\":\"60\"}")
+                       (is-dev-err? (dev/device-notify full-caps "" "body" 0) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-notify full-caps "ok" "body" -1) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-notify full-caps "ok" "body" 86401) 2 (p/AM-ERR-INVALID))
+                       ;; 0x7F DEL rejected in ALL multiline fields too
+                       (is-dev-err? (dev/device-share full-caps "ok" del-s "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-clipboard-write full-caps del-s) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-notify full-caps "ok" del-s 0) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-secure-set full-caps "k1" del-s) 2 (p/AM-ERR-INVALID))
+                       ;; Invalid UTF-8 (0xFF, overlong 0xC0 0xAF, UTF-16 surrogate 0xED 0xA0 0x80) -> DeviceErr
+                       (is-dev-err? (dev/device-share full-caps "ok" bad-ff "") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-clipboard-write full-caps bad-ff) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-clipboard-write full-caps bad-overlong) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-clipboard-write full-caps bad-surr) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-notify full-caps "ok" bad-overlong 0) 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-secure-set full-caps "k1" bad-surr) 2 (p/AM-ERR-INVALID)))
+                  "touch_kit.notify + 0x7F DEL in multiline + invalid UTF-8 DeviceErr rejection"))
+         ;; 5. touch_kit.secure_store: write-only (set/exists/delete), key grammar, haptic, effect result parser
+         (ss-set (dev/device-secure-set full-caps "session_token.1" "secret-v1"))
+         (ss-ex (dev/device-secure-exists full-caps "session_token.1"))
+         (ss-del (dev/device-secure-delete full-caps "session_token.1"))
+         (hap-ok (dev/device-haptic full-caps "selection"))
+         (er-ok (dev/device-parse-effect-result 7 (p/AM-OK) "done"))
+         (er-bad (dev/device-parse-effect-result 7 (p/AM-OK) (cat "a" (byte-str 0) "b")))
+         (f5 (chk (and (equal (ok-payload ss-set)
+                              "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"session_token.1\",\"val\":\"secret-v1\"}")
+                       (equal (ok-payload ss-ex)
+                              "touch_kit.secure_store\n{\"op\":\"exists\",\"key\":\"session_token.1\"}")
+                       (equal (ok-payload ss-del)
+                              "touch_kit.secure_store\n{\"op\":\"delete\",\"key\":\"session_token.1\"}")
+                       (is-dev-err? (dev/device-secure-set full-caps "bad/key" "v") 2 (p/AM-ERR-INVALID))
+                       (is-dev-err? (dev/device-secure-set full-caps "ok" "") 2 (p/AM-ERR-INVALID))
+                       (equal (ok-payload hap-ok) "selection")
+                       (is-dev-err? (dev/device-haptic full-caps "turbo") 2 (p/AM-ERR-INVALID))
+                       (dev/deviceeffectresult-ok er-ok)
+                       (not (dev/deviceeffectresult-ok er-bad)))
+                  "write-only secure_store, haptic, and effect result parsing")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+
+;; Generate 32 distinct route pattern literals for tk-match-routes (pattern 31 is "/:slug/:slug/:slug/:id").
+(def- gen-32-pats-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (let ((pat (if (fx= i 31) "\"/:slug/:slug/:slug/:id\"" (cat "\"/r" (str i) "/:slug/:slug/:id\""))))
+      (gen-32-pats-loop (fx+ i 1) (strbuf-push-str! (strbuf-push-str! sb " ") pat)))))
+
+;; Generate 32 distinct 502-503 B nonperiodic LCG "_-ZQJ" patterns (16,064 B total, > 640 B ceiling) for SOL-R1-12 over-cap rejection.
+(def- gen-32-overcap-lcg-loop ((i i64) (lcg-490 str) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (let ((pat (cat "\"/" lcg-490 (str i) "/:slug/:id\"")))
+      (gen-32-overcap-lcg-loop (fx+ i 1) lcg-490 (strbuf-push-str! (strbuf-push-str! sb " ") pat)))))
+
+;; Generate 32 distinct 20 B nonperiodic LCG "_-ZQJ" patterns (exact 640 B total = tk-max-route-table-bytes).
+(def- gen-32-lcg20-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (let* ((idstr (if (fx< i 10) (cat "0" (str i)) (str i)))
+           (seg (gen-lcg-str "_-ZQJ" 7 (fx+ 123 (fx* i 31))))
+           (pat (cat "\"/" seg idstr "/:slug/:id\"")))
+      (gen-32-lcg20-loop (fx+ i 1) (strbuf-push-str! (strbuf-push-str! sb " ") pat)))))
+
+;; Generate 32 distinct route tag literals "tag-0" .. "tag-31" for tk-match-routes / tk-compile-routes.
+(def- gen-32-tags-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (gen-32-tags-loop (fx+ i 1) (strbuf-push-str! (strbuf-push-str! sb " \"tag-") (cat (str i) "\"")))))
+
+;; Generate a deterministic period-free LCG string of length n over alphabet alpha (avoids adjacent repeats when len(alpha) >= 2).
+(def- gen-lcg-str-loop ((alpha str) (alen i64) (rem i64) (seed i64) (prev i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0)
+    (strbuf-to-str sb)
+    (let* ((ns (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (idx0 (fxmod (fx/ ns 65536) alen))
+           (idx (if (and (fx> alen 1) (fx= idx0 prev)) (fxmod (fx+ idx0 1) alen) idx0)))
+      (gen-lcg-str-loop alpha alen (fx- rem 1) ns idx (strbuf-push-byte! sb (byte alpha idx))))))
+
+;; Build a period-free LCG string of length n from alphabet alpha using initial seed.
+(def- gen-lcg-str ((alpha str) (n i64) (seed i64)) -> str
+  (gen-lcg-str-loop alpha (len alpha) n seed -1 (strbuf-new n)))
+
+;; Build an adversarial MIR-Mob stress app testing all real C11 AM_SLAB_FEED stress turns with tightened caps (64/256/256 & 640 B route table):
+;;   hid 10: 64B '|' title + 256B '}' share text + collapse-step + 32-opt '"'-heavy picker in view()
+;;   hid 11 (SOL-R1-12-RAW-WORST-Z): raw tk-match-routes on 640 B (512+128 B) 0%-cache "X+Z"* table + 512 B "X+Z"* path (< 460k fuel!)
+;;   hid 12 (SOL-R1-12-LCG-32X20-COMPILE): precompile 32x20 B = 640 B nonperiodic LCG "_-ZQJ" patterns (< 300k fuel!)
+;;   hid 13 (SOL-R1-12-LCG-32X20-MATCH): tk-route-table-match on precompiled 32x20 B LCG table (< 80k fuel!)
+;;   hid 14 (OPUS-LCG-SHARE): precompiled 32 pats on 3x128B LCG "_-ZQJ" + /42 + collapse + 64B/256B LCG "}|{`^]" + 256B LCG "*)(!$'~" URL
+;;   hid 15 (OPUS-LCG-CLIP): precompiled 32 pats on 3x128B LCG "_-ZQJ" + /42 + collapse + 256B LCG "}|{`^]" clipboard
+;;   hid 16 (OPUS-ZERO-CACHE): 0%-cache-hit worst case (X+QZJ 3x128B route, [+}|{ 64B/256B title/text, https://a.co/+)*(' 256B URL)
+;;   hid 17 (SOL-R1-12-OVER-CAP): O(m) clean valid=false rejection of 641 B, 2x512 B (1,024 B), and 32x502-503B (16,064 B) (ZERO AM_ERR_FUEL!)
+;;   hid 18 (SOL-R1-12-RAW-WORST-QZJ): raw tk-match-routes on 640 B (512+128 B) 0%-cache "X+QZJ"* table + 512 B "X+QZJ"* path (< 460k fuel!)
+(def- stress-app-src ((with-caps bool)) -> str
+  (let* ((caps-line (if with-caps "(caps native haptic timer)\n" ""))
+         (overcap-490 (gen-lcg-str "_-ZQJ" 490 123))
+         (zc-512-z (cat "/X" (repeat-str "Z" 510)))
+         (zc-128-z (cat "/X" (repeat-str "Z" 126)))
+         (zc-512-qzj (cat "/X" (sub (repeat-str "QZJ" 171) 0 510)))
+         (zc-128-qzj (cat "/X" (sub (repeat-str "QZJ" 39) 0 116) "/:slug/:id"))
+         (zc-512-b (cat "/X" (sub (repeat-str "QZJ" 167) 0 500) "/:slug/:id"))
+         (lcg20-last (cat "/" (gen-lcg-str "_-ZQJ" 7 (fx+ 123 (fx* 31 31))) "31/ok/42"))
+         (lcg-s1 (gen-lcg-str "_-ZQJ" 128 101))
+         (lcg-s2 (gen-lcg-str "_-ZQJ" 128 202))
+         (lcg-s3 (gen-lcg-str "_-ZQJ" 128 303))
+         (route-lcg (cat "/" lcg-s1 "/" lcg-s2 "/" lcg-s3 "/42"))
+         (lcg-title64 (gen-lcg-str "}|{`^]" 64 404))
+         (lcg-text256 (gen-lcg-str "}|{`^]" 256 505))
+         (lcg-url256 (cat "https://a.co/" (gen-lcg-str "*)(!$'~" 243 606)))
+         (zc-seg128 (cat "X" (sub (repeat-str "QZJ" 43) 0 127)))
+         (route-zc (cat "/" zc-seg128 "/" zc-seg128 "/" zc-seg128 "/42"))
+         (zc-title64 (cat "[" (repeat-str "}|{" 21)))
+         (zc-text256 (cat "[" (repeat-str "}|{" 85)))
+         (zc-url256 (cat "https://a.co/" (sub (repeat-str ")*('" 61) 0 243)))
+         (pipe64 (repeat-byte 124 64))
+         (brace256 (repeat-byte 125 256))
+         (t65 (repeat-byte 97 65))
+         (x257 (repeat-byte 97 257))
+         (u257 (cat "https://a.co/" (repeat-byte 97 244)))
+         (bs127 (repeat-str "\\\\" 127))
+         (bs128 (repeat-str "\\\\" 128))
+         (bs129 (repeat-str "\\\\" 129))
+         (pats-vec (cat "(vec" (gen-32-pats-loop 0 (strbuf-new 1024)) ")"))
+         (lcg20-pats-vec (cat "(vec" (gen-32-lcg20-loop 0 (strbuf-new 800)) ")"))
+         (overcap-pats-vec (cat "(vec" (gen-32-overcap-lcg-loop 0 overcap-490 (strbuf-new 17000)) ")"))
+         (tags-vec (cat "(vec" (gen-32-tags-loop 0 (strbuf-new 512)) ")")))
+    (cat caps-line
+         "(struct State (hits i64) (hdr-off i64) (feed-y i64) (ok-mask i64) (show-pk bool) (lcg20-tbl TkRouteTable) (adv-tbl TkRouteTable))\n"
+         "(def- is-ok? ((r TkDevRes)) -> bool (match r ((TkDevOk _ _) t) ((TkDevErr _ _) false)))\n"
+         "(def- is-too-large? ((r TkDevRes)) -> bool\n"
+         "  (match r ((TkDevOk _ _) false) ((TkDevErr k c) (and (= c -27) (match k ((TkDevTooLarge) t) (_ false))))))\n"
+         "(def- is-inv? ((r TkDevRes)) -> bool\n"
+         "  (match r ((TkDevOk _ _) false) ((TkDevErr k c) (and (= c -1) (match k ((TkDevInvalid) t) (_ false))))))\n"
+         "(def- is-needs-std? ((r TkDevRes)) -> bool\n"
+         "  (match r ((TkDevOk _ _) false) ((TkDevErr k _) (match k ((TkDevNeedsStdEscaper) t) (_ false)))))\n"
+         "(def- check-esc-bounds () -> bool\n"
+         "  (let* ((caps (make-TkCapSet 36 63))\n"
+         "         (r255 (tk-device-clipboard-write caps \"" bs127 "a\"))\n"
+         "         (r256 (tk-device-clipboard-write caps \"" bs128 "\"))\n"
+         "         (r257 (tk-device-clipboard-write caps \"" bs128 "a\"))\n"
+         "         (r258 (tk-device-clipboard-write caps \"" bs129 "\"))\n"
+         "         (rt65 (tk-device-share caps \"" t65 "\" \"ok\" \"\"))\n"
+         "         (rx257 (tk-device-clipboard-write caps \"" x257 "\"))\n"
+         "         (ru257 (tk-device-open-url caps \"" u257 "\")))\n"
+         "    (and (is-ok? r255) (is-ok? r256) (is-needs-std? r257) (is-needs-std? r258)\n"
+         "         (is-too-large? rt65) (is-too-large? rx257) (is-inv? ru257) (= (tk-max-route-table-bytes) 640))))\n"
+         "(def- adv-pats () -> (vec str) " pats-vec ")\n"
+         "(def- lcg20-pats () -> (vec str) " lcg20-pats-vec ")\n"
+         "(def- overcap-pats () -> (vec str) " overcap-pats-vec ")\n"
+         "(def- adv-tags () -> (vec str) " tags-vec ")\n"
+         "(def- match-ok? ((rm TkRouteMatch) (want-slug str)) -> bool\n"
+         "  (and (TkRouteMatch-matched rm) (str-eq (TkRouteMatch-route-tag rm) \"tag-31\") (= (TkRouteMatch-param-id rm) 42) (str-eq (TkRouteMatch-param-slug rm) want-slug)))\n"
+         "(def init () -> State\n"
+         "  (make-State 0 0 0 (if (check-esc-bounds) 1 0) false (make-TkRouteTable false (vec)) (tk-compile-routes (adv-pats) (adv-tags))))\n"
+         "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+         "  (let* ((hid (ev-handler-id ev))\n"
+         "         (cs0 (make-TkCollapseState 1920 896 (State-hdr-off st) (State-feed-y st) 1099511627776 0 0))\n"
+         "         (step (tk-collapse-step cs0 640))\n"
+         "         (ns (TkCollapseStep-state step))\n"
+         "         (ho (TkCollapseState-header-offset-q4 ns))\n"
+         "         (fy (TkCollapseState-feed-scroll-q4 ns))\n"
+         "         (m0 (State-ok-mask st))\n"
+         "         (lt (State-lcg20-tbl st))\n"
+         "         (atbl (State-adv-tbl st))\n"
+         "         (caps (make-TkCapSet 36 63)))\n"
+         "    (cond\n"
+         "      ((= hid 10)\n"
+         "       (let ((sh (tk-device-share caps \"" pipe64 "\" \"" brace256 "\" \"https://alienlang.org/touch\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy m0 t lt atbl) (tk-dev-effects sh))))\n"
+         "      ((= hid 11)\n"
+         "       (let* ((rm (tk-match-routes \"" zc-512-z "\" (vec \"" zc-512-z "\" \"" zc-128-z "\") (vec \"z0\" \"z1\")))\n"
+         "              (ok (and (TkRouteMatch-matched rm) (str-eq (TkRouteMatch-route-tag rm) \"z0\")))\n"
+         "              (cb (tk-device-clipboard-write caps \"raw-worst-z-ok\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if ok (bit-or m0 2) m0) false lt atbl) (if ok (tk-dev-effects cb) nil))))\n"
+         "      ((= hid 12)\n"
+         "       (let* ((tbl (tk-compile-routes (lcg20-pats) (adv-tags)))\n"
+         "              (ok (TkRouteTable-valid tbl))\n"
+         "              (cb (tk-device-clipboard-write caps \"lcg-32x20-compiled\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if ok (bit-or m0 4) m0) false tbl atbl) (if ok (tk-dev-effects cb) nil))))\n"
+         "      ((= hid 13)\n"
+         "       (let* ((rok (match-ok? (tk-route-table-match lt \"" lcg20-last "\") \"ok\"))\n"
+         "              (cb (tk-device-clipboard-write caps \"lcg-32x20-matched\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if rok (bit-or m0 8) m0) false lt atbl) (if rok (tk-dev-effects cb) nil))))\n"
+         "      ((= hid 14)\n"
+         "       (let* ((rok (match-ok? (tk-route-table-match atbl \"" route-lcg "\") \"" lcg-s3 "\"))\n"
+         "              (sh (tk-device-share caps \"" lcg-title64 "\" \"" lcg-text256 "\" \"" lcg-url256 "\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if rok (bit-or m0 16) m0) false lt atbl) (if rok (tk-dev-effects sh) nil))))\n"
+         "      ((= hid 15)\n"
+         "       (let* ((rok (match-ok? (tk-route-table-match atbl \"" route-lcg "\") \"" lcg-s3 "\"))\n"
+         "              (cb (tk-device-clipboard-write caps \"" lcg-text256 "\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if rok (bit-or m0 32) m0) false lt atbl) (if rok (tk-dev-effects cb) nil))))\n"
+         "      ((= hid 16)\n"
+         "       (let* ((rok (match-ok? (tk-route-table-match atbl \"" route-zc "\") \"" zc-seg128 "\"))\n"
+         "              (sh (tk-device-share caps \"" zc-title64 "\" \"" zc-text256 "\" \"" zc-url256 "\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if rok (bit-or m0 64) m0) false lt atbl) (if rok (tk-dev-effects sh) nil))))\n"
+         "      ((= hid 17)\n"
+         "       (let* ((t641 (tk-compile-routes (vec \"" zc-512-z "\" \"" zc-128-z "\" \"/\") (vec \"a\" \"b\" \"c\")))\n"
+         "              (m641 (tk-match-routes \"" zc-512-z "\" (vec \"" zc-512-z "\" \"" zc-128-z "\" \"/\") (vec \"a\" \"b\" \"c\")))\n"
+         "              (t1024 (tk-compile-routes (vec \"" zc-512-z "\" \"" zc-512-b "\") (vec \"a\" \"b\")))\n"
+         "              (m1024 (tk-match-routes \"" zc-512-z "\" (vec \"" zc-512-z "\" \"" zc-512-b "\") (vec \"a\" \"b\")))\n"
+         "              (t16k (tk-compile-routes (overcap-pats) (adv-tags)))\n"
+         "              (m16k (tk-match-routes \"/a/ok/42\" (overcap-pats) (adv-tags)))\n"
+         "              (ok (and (not (TkRouteTable-valid t641)) (not (TkRouteMatch-matched m641))\n"
+         "                       (not (TkRouteTable-valid t1024)) (not (TkRouteMatch-matched m1024))\n"
+         "                       (not (TkRouteTable-valid t16k)) (not (TkRouteMatch-matched m16k))))\n"
+         "              (cb (tk-device-clipboard-write caps \"overcap-rejected\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if ok (bit-or m0 128) m0) false lt atbl) (if ok (tk-dev-effects cb) nil))))\n"
+         "      ((= hid 18)\n"
+         "       (let* ((rm (tk-match-routes \"" zc-512-qzj "\" (vec \"" zc-512-qzj "\" \"" zc-128-qzj "\") (vec \"q0\" \"q1\")))\n"
+         "              (ok (and (TkRouteMatch-matched rm) (str-eq (TkRouteMatch-route-tag rm) \"q0\")))\n"
+         "              (cb (tk-device-clipboard-write caps \"raw-worst-qzj-ok\")))\n"
+         "         (cons (make-State (+ (State-hits st) 1) ho fy (if ok (bit-or m0 256) m0) false lt atbl) (if ok (tk-dev-effects cb) nil))))\n"
+         "      (t (cons st nil)))))\n"
+         "(def view ((st State)) -> VNode\n"
+         "  (let* ((th (tk-theme-light))\n"
+         "         (q \"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\")\n"
+         "         (pk (if (State-show-pk st)\n"
+         "               (tk-picker 4 2 31 (vec q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q q) 5 (TkTheme-chip th) (TkTheme-fg th) 16 17)\n"
+         "               (tk-text-body 4 th \"pk-idle\"))))\n"
+         "    (tk-root-box 1 th (vec (tk-button 2 \"SharePk\" (TkTheme-accent th) (TkTheme-accent-fg th) t 10)\n"
+         "                           (tk-button 5 \"RawZ\" (TkTheme-accent th) (TkTheme-accent-fg th) t 11)\n"
+         "                           (tk-button 6 \"Lcg32C\" (TkTheme-accent th) (TkTheme-accent-fg th) t 12)\n"
+         "                           (tk-button 7 \"Lcg32M\" (TkTheme-accent th) (TkTheme-accent-fg th) t 13)\n"
+         "                           (tk-button 8 \"LcgSh\" (TkTheme-accent th) (TkTheme-accent-fg th) t 14)\n"
+         "                           (tk-button 9 \"LcgCl\" (TkTheme-accent th) (TkTheme-accent-fg th) t 15)\n"
+         "                           (tk-button 10 \"ZeroC\" (TkTheme-accent th) (TkTheme-accent-fg th) t 16)\n"
+         "                           (tk-button 11 \"OverCap\" (TkTheme-accent th) (TkTheme-accent-fg th) t 17)\n"
+         "                           (tk-button 12 \"RawQZJ\" (TkTheme-accent th) (TkTheme-accent-fg th) t 18)\n"
+         "                           pk\n"
+         "                           (tk-text-body 3 th (str-cat (if (= (State-ok-mask st) 511) \"STRESS=OK:\" \"STRESS=MASK:\") (str-cat (int->str (State-ok-mask st)) \":\" (int->str (State-hits st)))))))))\n")))
+
+;; C11 harness source validating am_native_service_val.h, real -23 cap denial, and AM_SLAB_FEED budgets.
+(def- c11-harness-src () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include \"am_runtime.h\"\n"
+       "#include \"am_native_service_val.h\"\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n\n"
+       "static void need(int ok, const char *m) { if (!ok) { fprintf(stderr, \"C11 FAIL: %s\\n\", m); exit(1); } }\n"
+       "static uint8_t *slurp(const char *p, size_t *out_n) {\n"
+       "  FILE *f = fopen(p, \"rb\"); need(f != NULL, p);\n"
+       "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
+       "  uint8_t *b = (uint8_t *)malloc((size_t)sz); need(b != NULL, \"oom\");\n"
+       "  need(fread(b, 1, (size_t)sz, f) == (size_t)sz, \"fread\"); fclose(f); *out_n = (size_t)sz; return b;\n"
+       "}\n"
+       "static int step_one(AmApp *app, const AmEvRec *rec, uint32_t ve, uint32_t fs, size_t *out_arena) {\n"
+       "  uint8_t amev[512]; int h = am_amev_write_header(amev, sizeof(amev), 0, ve, fs, 1U);\n"
+       "  int r = am_amev_write_record(amev + h, sizeof(amev) - (size_t)h, rec);\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "  int rc = am_app_step(app, amev, (size_t)(h + r), &pe, &me);\n"
+       "  size_t peak = app->frame.used;\n"
+       "  while (rc == AM_STATUS_MEASURE_PENDING) {\n"
+       "    uint32_t cnt = 0; memcpy(&cnt, me.ammq_bytes + 20, 4);\n"
+       "    uint8_t ammr[4096]; int mh = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round, me.pending_token, me.measure_env_gen, cnt);\n"
+       "    size_t pos = AM_AMMQ_HDR_SIZE, out = (size_t)mh;\n"
+       "    for (uint32_t i = 0; i < cnt; ++i) {\n"
+       "      uint32_t rid = 0; uint16_t tl = 0; memcpy(&rid, me.ammq_bytes + pos, 4); memcpy(&tl, me.ammq_bytes + pos + 18, 2); pos += 20U + tl;\n"
+       "      int32_t w = 1600, ht = 320; memcpy(ammr + out, &rid, 4); memcpy(ammr + out + 4, &w, 4); memcpy(ammr + out + 8, &ht, 4); out += 12;\n"
+       "    }\n"
+       "    uint64_t tok = me.pending_token; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "    rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);\n"
+       "    if (app->frame.used > peak) peak = app->frame.used;\n"
+       "  }\n"
+       "  if (out_arena) *out_arena = peak;\n"
+       "  if (rc == AM_STATUS_PATCH_PENDING) { need(am_app_commit(app, pe.pending_token) >= 0, \"commit\"); }\n"
+       "  return rc;\n"
+       "}\n"
+       "static uint32_t find_btn_key(AmApp *app, int64_t key) {\n"
+       "  const uint8_t *tb = app->tree_buf[app->tree_active];\n"
+       "  const AmTreeHdr *th = (const AmTreeHdr *)tb;\n"
+       "  const AmTNode *ns = (const AmTNode *)(tb + sizeof(AmTreeHdr));\n"
+       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
+       "    if (ns[i].kind == AM_VIEW_BUTTON && ns[i].key == key) return ns[i].node_id;\n"
+       "  }\n"
+       "  return 0;\n"
+       "}\n"
+       "static void run_stress_turn(AmApp *app, int64_t btn_key, uint32_t hid, const char *label, int64_t fuel_cap) {\n"
+       "  uint32_t ve = am_app_committed_view_epoch(app);\n"
+       "  AmEvRec tap; memset(&tap, 0, sizeof(tap)); tap.kind = AM_EV_TAP;\n"
+       "  tap.target_node_id = find_btn_key(app, btn_key); tap.handler_id = hid; tap.arg3 = (int32_t)ve; tap.arg3_u = ve;\n"
+       "  need(tap.target_node_id != 0, label);\n"
+       "  size_t arena_used = 0;\n"
+       "  need(step_one(app, &tap, ve, am_app_committed_frame_seq(app), &arena_used) == AM_STATUS_PATCH_PENDING, label);\n"
+       "  int64_t fuel_used = (int64_t)AM_MAX_FUEL_INSTR - app->ctx.fuel;\n"
+       "  int64_t work_used = (int64_t)AM_MAX_WORK_UNITS - app->ctx.work;\n"
+       "  const uint8_t *ef = NULL; uint32_t ef_len = 0;\n"
+       "  need(am_app_read_effects(app, &ef, &ef_len) == AM_OK && ef_len > AM_AMEF_HDR_SIZE, \"amef emitted\");\n"
+       "  need(am_app_ack_effects(app) == AM_OK, \"ack effects\");\n"
+       "  printf(\"AM_SLAB_FEED [%s]: arena=%zuB (<262144) fuel=%lld (<%lld) work=%lld (<1000000) amef=%uB\\n\",\n"
+       "         label, arena_used, (long long)fuel_used, (long long)fuel_cap, (long long)work_used, ef_len);\n"
+       "  need(arena_used > 0U && arena_used < 262144U, \"arena in (0, 256 KiB)\");\n"
+       "  need(fuel_used < fuel_cap, \"fuel under cap\");\n"
+       "  need(work_used < 1000000LL, \"work < 1M\");\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  need(argc == 6, \"usage\");\n"
+       "  AmNativeServiceArgs args;\n"
+       "  size_t l1 = strlen(argv[1]), l2 = strlen(argv[2]), l3 = strlen(argv[3]);\n"
+       "  need(am_validate_native_service_json(\"native.share\", (const uint8_t *)argv[1], l1, &args) == AM_OK, \"nsv share\");\n"
+       "  need(am_validate_native_service_json(\"native.clipboard\", (const uint8_t *)argv[2], l2, &args) == AM_OK, \"nsv clip\");\n"
+       "  need(am_validate_native_service_json(\"native.open_url\", (const uint8_t *)argv[3], l3, &args) == AM_OK, \"nsv url\");\n"
+       "  const char *bad_cb = \"{\\\"action\\\":\\\"write\\\",\\\"text\\\":\\\"hi\\\"}\";\n"
+       "  need(am_validate_native_service_json(\"native.clipboard\", (const uint8_t *)bad_cb, strlen(bad_cb), &args) == AM_ERR_DISPATCH_FAILED, \"reject clipboard action\");\n"
+       "  const char *bad_sh = \"{\\\"text\\\":\\\"hi\\\",\\\"url\\\":\\\"\\\"}\";\n"
+       "  need(am_validate_native_service_json(\"native.share\", (const uint8_t *)bad_sh, strlen(bad_sh), &args) == AM_ERR_DISPATCH_FAILED, \"reject empty share url\");\n"
+       "  size_t bc_cap_n = 0, bc_nocap_n = 0;\n"
+       "  uint8_t *bc_cap = slurp(argv[4], &bc_cap_n);\n"
+       "  uint8_t *bc_nocap = slurp(argv[5], &bc_nocap_n);\n"
+       "  /* Real -23 cap denial on host_policy_mask == 0 */\n"
+       "  AmApp *a_deny = am_app_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &AM_SLAB_FEED);\n"
+       "  need(a_deny != NULL, \"create deny\");\n"
+       "  need(am_app_load_bytecode(a_deny, bc_cap, bc_cap_n) == AM_ERR_CAP_DENIED, \"host_policy=0 -> -23\");\n"
+       "  am_app_destroy(a_deny);\n"
+       "  /* Real -23 cap denial at runtime when module lacks (caps native) */\n"
+       "  AmApp *a_mod = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE | AM_CAP_HAPTIC | AM_CAP_TIMER, &AM_SLAB_FEED);\n"
+       "  need(a_mod != NULL && am_app_load_bytecode(a_mod, bc_nocap, bc_nocap_n) == AM_OK, \"load nocap\");\n"
+       "  AmEvRec vp; memset(&vp, 0, sizeof(vp)); vp.kind = AM_EV_VIEWPORT; vp.arg0 = 32; vp.arg1 = 6240; vp.arg2 = 13504; vp.arg1_u = 6240U; vp.aux_seq = 1;\n"
+       "  need(step_one(a_mod, &vp, 0, 0, NULL) == AM_STATUS_PATCH_PENDING, \"nocap vp\");\n"
+       "  uint32_t ve1 = am_app_committed_view_epoch(a_mod);\n"
+       "  AmEvRec tap; memset(&tap, 0, sizeof(tap)); tap.kind = AM_EV_TAP; tap.target_node_id = find_btn_key(a_mod, 2); tap.handler_id = 10; tap.arg3 = (int32_t)ve1; tap.arg3_u = ve1;\n"
+       "  need(tap.target_node_id != 0, \"btn found nocap\");\n"
+       "  need(step_one(a_mod, &tap, ve1, am_app_committed_frame_seq(a_mod), NULL) == AM_ERR_CAP_DENIED, \"nocap eff -> -23\");\n"
+       "  am_app_destroy(a_mod);\n"
+       "  /* Adversarial AM_SLAB_FEED stress turns (<256 KiB arena, <500k fuel, <1M work each) */\n"
+       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE | AM_CAP_HAPTIC | AM_CAP_TIMER, &AM_SLAB_FEED);\n"
+       "  need(app != NULL && am_app_load_bytecode(app, bc_cap, bc_cap_n) == AM_OK, \"load feed stress\");\n"
+       "  need(step_one(app, &vp, 0, 0, NULL) == AM_STATUS_PATCH_PENDING, \"stress vp\");\n"
+       "  /* Turn 1: 64B '|' title + 256B '}' share text + 32-option '\"'-heavy picker in view() */\n"
+       "  run_stress_turn(app, 2, 10, \"share-64|-256}+pk32\", 500000LL);\n"
+       "  const uint8_t *tb1 = app->tree_buf[app->tree_active];\n"
+       "  const AmTreeHdr *th1 = (const AmTreeHdr *)tb1;\n"
+       "  const AmTNode *ns1 = (const AmTNode *)(tb1 + sizeof(AmTreeHdr));\n"
+       "  int pk32_ok = 0;\n"
+       "  for (uint32_t i = 0; i < th1->node_count; ++i) {\n"
+       "    if (ns1[i].key == 4 && ns1[i].kind == AM_VIEW_NATIVE) {\n"
+       "      const AmTProp *ps = (const AmTProp *)(tb1 + ns1[i].extra_off);\n"
+       "      for (uint16_t j = 0; j < ns1[i].prop_count; ++j) {\n"
+       "        if (ps[j].prop_id == AM_PROP_NATIVE_CONFIG && ps[j].is_str && ps[j].str_len > 600 && ps[j].str_len <= 1024) pk32_ok = 1;\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  need(pk32_ok, \"32-opt quote-heavy picker emitted valid AM_VIEW_NATIVE config\");\n"
+       "  /* Turn 2 (SOL-R1-12-RAW-WORST-Z): raw tk-match-routes on 640 B (512+128 B) 0%-cache Z table + 512 B Z path (< 460k fuel!) */\n"
+       "  run_stress_turn(app, 5, 11, \"SOL-R1-12-RAW-WORST-Z\", 460000LL);\n"
+       "  /* Turn 3 (SOL-R1-12-LCG-32X20-COMPILE): precompile 32x20 B = 640 B nonperiodic LCG patterns (< 300k fuel!) */\n"
+       "  run_stress_turn(app, 6, 12, \"SOL-R1-12-LCG-32X20-COMPILE\", 300000LL);\n"
+       "  /* Turn 4 (SOL-R1-12-LCG-32X20-MATCH): tk-route-table-match on precompiled 32x20 B LCG table (< 80k fuel!) */\n"
+       "  run_stress_turn(app, 7, 13, \"SOL-R1-12-LCG-32X20-MATCH\", 80000LL);\n"
+       "  /* Turn 5 (OPUS-LCG-SHARE): 100% period-free LCG composed turn with tk-device-share (64B/256B/256B) */\n"
+       "  run_stress_turn(app, 8, 14, \"OPUS-LCG-SHARE\", 500000LL);\n"
+       "  /* Turn 6 (OPUS-LCG-CLIP): 100% period-free LCG composed turn with tk-device-clipboard-write (256B) */\n"
+       "  run_stress_turn(app, 9, 15, \"OPUS-LCG-CLIP\", 500000LL);\n"
+       "  /* Turn 7 (OPUS-ZERO-CACHE): mathematical 0%-cache-hit worst case (X+QZJ, [+}|{, https://a.co/+)*(') */\n"
+       "  run_stress_turn(app, 10, 16, \"OPUS-ZERO-CACHE\", 500000LL);\n"
+       "  /* Turn 8 (SOL-R1-12-OVER-CAP): O(m) clean valid=false rejection of 641 B, 2x512 B (1,024 B), and 32x502-503B (16,064 B) */\n"
+       "  run_stress_turn(app, 11, 17, \"SOL-R1-12-OVER-CAP\", 50000LL);\n"
+       "  /* Turn 9 (SOL-R1-12-RAW-WORST-QZJ): raw tk-match-routes on 640 B (512+128 B) 0%-cache QZJ table + 512 B QZJ path (< 460k fuel!) */\n"
+       "  run_stress_turn(app, 12, 18, \"SOL-R1-12-RAW-WORST-QZJ\", 460000LL);\n"
+       "  const uint8_t *tb = app->tree_buf[app->tree_active];\n"
+       "  const AmTreeHdr *th = (const AmTreeHdr *)tb;\n"
+       "  const AmTNode *ns = (const AmTNode *)(tb + sizeof(AmTreeHdr));\n"
+       "  int stress_ok = 0;\n"
+       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
+       "    if (ns[i].key == 3) {\n"
+       "      const AmTProp *ps = (const AmTProp *)(tb + ns[i].extra_off);\n"
+       "      for (uint16_t j = 0; j < ns[i].prop_count; ++j) {\n"
+       "        if (ps[j].prop_id == AM_PROP_TEXT && ps[j].is_str && ps[j].str_len >= 13 && memcmp(tb + ps[j].str_off, \"STRESS=OK:511\", 13) == 0) stress_ok = 1;\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  need(stress_ok, \"adversarial stress: STRESS=OK:511 (esc+caps + SOL-R1-12 640B raw-worst/over-cap + OPUS LCG/ZERO-CACHE)\");\n"
+       "  am_app_destroy(app); free(bc_cap); free(bc_nocap); return 0;\n"
+       "}\n"))
+
+;; Extract JSON body after the first '\n' in an AM_EFF_NATIVE payload.
+(def- native-json-body ((payload str)) -> str
+  (let ((nl (bytes-find-byte payload 0 10)))
+    (if (fx< nl 0) "" (sub payload (fx+ nl 1) (len payload)))))
+
+;; Compile and run the real C11 am_native_service_val.h + am_vm -23 + AM_SLAB_FEED stress harness.
+(def- test-c11-runtime-and-stress () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((clang (sh/sys-which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] C11 am_native_service_val / am_vm -23 / AM_SLAB_FEED stress: clang not found") 0)
+      (sh/with-temp-dir "tk-dev-c11"
+        (lambda ((dir str)) -> i64
+          (let* ((frags (list (cons "tk_nav.aln" (read-file "lib/touch_kit/mob/tk_nav.aln"))
+                              (cons "tk_device.aln" (read-file "lib/touch_kit/mob/tk_device.aln"))
+                              (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln"))
+                              (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))))
+                 (c-cap (bun/kit-compile-mob-bundle (stress-app-src t) frags))
+                 (c-nocap (bun/kit-compile-mob-bundle (stress-app-src nil) frags)))
+            (match c-cap
+              ((inc/IncErr c m)
+               (progn (print-err (cat "[FAIL] stress app (caps) compile err " (str c) ": " m)) 1))
+              ((inc/IncOk _ bc-cap _ _)
+               (match c-nocap
+                 ((inc/IncErr c m)
+                  (progn (print-err (cat "[FAIL] stress app (nocap) compile err " (str c) ": " m)) 1))
+                 ((inc/IncOk _ bc-nocap _ _)
+                  (let* ((bc1 (cat dir "/stress_cap.ambc"))
+                         (bc2 (cat dir "/stress_nocap.ambc"))
+                         (csrc (cat dir "/harness.c"))
+                         (bin (cat dir "/harness"))
+                         (_1 (write-file bc1 bc-cap))
+                         (_2 (write-file bc2 bc-nocap))
+                         (_3 (write-file csrc (c11-harness-src)))
+                         (cc (sh/exec-cmd
+                               (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" csrc
+                                     "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+                                     "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
+                                     "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+                                     "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+                                     "ext/touch/core/am_vm.c" "-o" bin) ""))
+                         (caps (dev/kit-cap-set (p/AM-CAP-NATIVE) 255))
+                         (j-sh (native-json-body (ok-payload (dev/device-share caps "Title" "Hello\nWorld" ""))))
+                         (j-cb (native-json-body (ok-payload (dev/device-clipboard-write caps "Copied\t\"text\""))))
+                         (j-ou (native-json-body (ok-payload (dev/device-open-url caps "https://alienlang.org/kit"))))
+                         (rc (if (fx= (at cc 0) 0)
+                               (let ((run (sh/exec-cmd (list bin j-sh j-cb j-ou bc1 bc2) "")))
+                                 (progn
+                                   (if (fx> (len (at run 1)) 0) (print (s/trim (at run 1))) nil)
+                                   (if (fx> (len (at run 2)) 0) (print-err (s/trim (at run 2))) nil)
+                                   (at run 0)))
+                               (progn (print-err (cat "[FAIL] clang compile failed:\n" (at cc 2))) 1))))
+                    (chk (fx= rc 0) "C11 am_native_service_val.h + -23 cap denial + AM_SLAB_FEED stress"))))))))))))
+
+;; Entrypoint executing device service wire corpus, C11 -23 denial, and AM_SLAB_FEED stress checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (fx+ (test-pure-device-corpus) (test-c11-runtime-and-stress))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_device_caps (am_native_service_val.h + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
+      (progn (print-err (cat "[FAIL] test_device_caps: " (str fails) " failures")) 1))))
