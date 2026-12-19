@@ -96,16 +96,22 @@
          (w6-al (f64/ (jnum (get (get w6 "alien") "all") "rps" 0.0) 1000.0))
          (w6-cpp (f64/ (jnum (get (get w6 "cpp") "all") "rps" 0.0) 1000.0))
          (w6-go (f64/ (jnum (get (get w6 "go") "all") "rps" 0.0) 1000.0))
-         (p1 (render-panel-3 68 "W1: --no-otel Off (lower = better)" "0 B delta, #1"
+         (b1 (if (and (not (f64> w1-al w1-cpp)) (not (f64> w1-al w1-go))) "0 B delta, #1" "0 B delta"))
+         (b2 (if (and (not (f64> w2-al w2-cpp)) (not (f64> w2-al w2-go))) "0 B heap, #1" "0 B heap"))
+         (b3 (let ((r (cat (fmt-dec (f64/ w3-cpp w3-al) 2) "x C++")))
+               (if (and (not (f64> w3-al w3-cpp)) (not (f64> w3-al w3-go))) (cat r ", #1") r)))
+         (b4 (let ((r (cat (fmt-dec (f64/ w6-al w6-cpp) 2) "x C++")))
+               (if (and (not (f64> w6-cpp w6-al)) (not (f64> w6-go w6-al))) (cat r ", #1") r)))
+         (p1 (render-panel-3 68 "W1: --no-otel Off (lower = better)" b1
                w1-al w1-cpp w1-go
                (cat (fmt-dec w1-al 2) " ns/op") (cat (fmt-dec w1-cpp 2) " ns/op") (cat (fmt-dec w1-go 2) " ns/op") pal))
-         (p2 (render-panel-3 142 "W2b: Active Span (lower = better)" "0 B heap, #1"
+         (p2 (render-panel-3 142 "W2b: Active Span (lower = better)" b2
                w2-al w2-cpp w2-go
                (cat (fmt-dec w2-al 2) " ns/span") (cat (fmt-dec w2-cpp 2) " ns/span") (cat (fmt-dec w2-go 2) " ns/span") pal))
-         (p3 (render-panel-3 216 "W3b: Saturated Ring (lower = better)" (cat (fmt-dec (f64/ w3-cpp w3-al) 2) "x C++, #1")
+         (p3 (render-panel-3 216 "W3b: Saturated Ring (lower = better)" b3
                w3-al w3-cpp w3-go
                (cat (fmt-dec w3-al 1) " ns/span") (cat (fmt-dec w3-cpp 1) " ns/span") (cat (fmt-dec w3-go 1) " ns/span") pal))
-         (p4 (render-panel-3 290 "W6: 100% Traced HTTP (higher = better)" (cat (fmt-dec (f64/ w6-al w6-cpp) 2) "x C++, #1")
+         (p4 (render-panel-3 290 "W6: 100% Traced HTTP (higher = better)" b4
                w6-al w6-cpp w6-go
                (cat (fmt-dec w6-al 1) "k req/s") (cat (fmt-dec w6-cpp 1) "k req/s") (cat (fmt-dec w6-go 1) "k req/s") pal)))
     (cat
