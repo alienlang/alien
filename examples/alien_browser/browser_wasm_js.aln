@@ -724,7 +724,7 @@
 (def- realm-with-v16-promises ((r js/JsRealm) (en bool)) -> js/JsRealm
   (if (not en) r
     (let* ((lims (lim/browser-default-limits))
-           (pr (js/js-exec-source-no-flush "var __v16_raf_q = []; var __v16_fetch_cbs = {}; function requestAnimationFrame(cb) { return __v16_raf_q.length < 8 ? __v16_raf_q.push(cb) : -1; }" r lims)))
+           (pr (js/js-exec-source-no-flush "var __v16_raf_q = []; var __v16_fetch_cbs = {}; function requestAnimationFrame(cb) { if (__v16_raf_q.length < 8) { __v16_raf_q.push(cb); return __v16_raf_q.length; } return -1; }" r lims)))
       (match pr
         ((res/Ok p)
          (let ((r1 (cdr p)))
@@ -1045,47 +1045,10 @@
 
 (export-c "browser_js_realm_reset_v15" browser-js-realm-reset-v15 () -> i64)
 
-;; True when a queued rAF snapshot entry is a callable JS function or native.
-(def- raf-callable? ((v js/JsVal)) -> bool
-  (match v
-    ((js/JFn _ _) t)
-    ((js/JNative _) t)
-    ((js/JBudgetNative _) t)
-    (_ nil)))
+;; Host-side cap & clear helpers for V16 rAF queue (enforces <= 8 callbacks strictly in host code regardless of guest tampering!).
+(def- raf-cap8-go ((xs (vec js/JsVal)) (i i64) (lim i64) (acc (list js/JsVal))) -> (vec js/JsVal)
+  (if (fx>= i lim) (apply vec (reverse acc)) (raf-cap8-go xs (fx+ i 1) lim (cons (at xs i) acc))))
 
-;; Count callable rAF snapshot entries in `xs[i..lim)` (strictly <= 8).
-(def- raf-count-go ((xs (vec js/JsVal)) (i i64) (lim i64) (acc i64)) -> i64
-  (if (fx>= i lim)
-    acc
-    (raf-count-go xs (fx+ i 1) lim (if (raf-callable? (at xs i)) (fx+ acc 1) acc))))
-
-;; Bind each callable rAF snapshot entry in `xs[i..lim)` to `__v16_raf_f<i>` in realm vars.
-(def- raf-bind-go ((xs (vec js/JsVal)) (i i64) (lim i64) (vars (map str js/JsVal))) -> (map str js/JsVal)
-  (if (fx>= i lim)
-    vars
-    (let ((v (at xs i)))
-      (raf-bind-go xs (fx+ i 1) lim (if (raf-callable? v) (put vars (cat "__v16_raf_f" (str i)) v) vars)))))
-
-;; Emit flat top-level `__v16_raf_f<i>(ts);` calls for callable snapshot entries without IIFE/loop depth overhead.
-(def- raf-src-go ((xs (vec js/JsVal)) (i i64) (lim i64) (ts-s str) (sb !strbuf)) -> str
-  (if (fx>= i lim)
-    (strbuf-to-str sb)
-    (let (((sb1 !strbuf) (if (raf-callable? (at xs i))
-                           (strbuf-push-str! sb (cat "__v16_raf_f" (str i) "(" ts-s ");"))
-                           sb)))
-      (raf-src-go xs (fx+ i 1) lim ts-s sb1))))
-
-;; Restore pre-existing guest `__v16_raf_f<i>` bindings or remove host temps after a rAF tick completes.
-(def- raf-unbind-go ((xs (vec js/JsVal)) (i i64) (lim i64) (old (map str js/JsVal)) (vars (map str js/JsVal))) -> (map str js/JsVal)
-  (if (fx>= i lim)
-    vars
-    (let ((vars1 (if (raf-callable? (at xs i))
-                   (let ((k (cat "__v16_raf_f" (str i))))
-                     (if (has old k) (put vars k (get old k)) (del vars k)))
-                   vars)))
-      (raf-unbind-go xs (fx+ i 1) lim old vars1))))
-
-;; Clear the V16 rAF queue on a realm without modifying other realm fields.
 (def- realm-clear-raf ((r js/JsRealm)) -> js/JsRealm
   (js/make-jsrealm (put (js/jsrealm-vars r) "__v16_raf_q" (js/JArr (vec)))
     (js/jsrealm-dom r) (js/jsrealm-logs r) (js/jsrealm-effects r)
@@ -1095,8 +1058,8 @@
 ;; V16 explicit host-scheduled requestAnimationFrame tick:
 ;; - Returns -3 busy lock if `last_out_pending == true`;
 ;; - Requires explicit `v16_promises: true` opt-in (zero V15 behavioral change!);
-;; - Host snapshots at most 8 callable callbacks (`#70 raf <= 8`) into `__v16_raf_f<i>` BEFORE invoking
-;;   guest code as flat top-level calls AND clears `__v16_raf_q` on BOTH error AND `ERR_RESULT_TOO_LARGE`!
+;; - Host snapshots at most 8 callbacks (`#70 raf <= 8`) into an internal key `" __v16_raf_snap"` BEFORE invoking
+;;   guest code AND clears `__v16_raf_q` on BOTH error AND `ERR_RESULT_TOO_LARGE`!
 (def browser-js-raf-v16-json ((ts-ms i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((sl (live-slot)))
     (cond
@@ -1121,16 +1084,10 @@
                    (mut0 (js/jsrealm-dom-mutations r0))
                    (eff0 (len (js/jsrealm-effects r0)))
                    (lims (lim/browser-default-limits))
-                   (fired (raf-count-go rq0 0 n-cap 0))
-                   ;; Host-enforced snapshot & clear BEFORE running a single guest callback!
-                   (vars-pre (raf-bind-go rq0 0 n-cap (put (js/jsrealm-vars r0) "__v16_raf_q" (js/JArr (vec)))))
-                   (r-pre (js/make-jsrealm vars-pre
-                            (js/jsrealm-dom r0) (js/jsrealm-logs r0) (js/jsrealm-effects r0)
-                            (js/jsrealm-fuel-used r0) (js/jsrealm-heap-bytes r0) (js/jsrealm-dom-mutations r0)
-                            (js/jsrealm-listeners r0)))
-                   (r-clr (realm-clear-raf r0))
-                   (src (raf-src-go rq0 0 n-cap (str ts-ms) (strbuf-new 64))))
-              (match (js/js-exec-source-no-flush src r-pre lims)
+                   (rq-snap (raf-cap8-go rq0 0 n-cap nil))
+                   ;; Host-enforced snapshot & clear BEFORE running a single guest callback (zero guest global mutation).
+                   (r-clr (realm-clear-raf r0)))
+              (match (js/js-call-raf-callbacks rq-snap ts-ms r-clr lims)
                 ((res/Err e)
                  (let* ((nr (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) (lim/browserlimits-max-vm-fuel lims)))
                         (nav1 (match nr ((res/Ok n1) n1) ((res/Err _) (nav-saturate-fuel (liveslotv15-nav-reg sl)))))
@@ -1138,11 +1095,8 @@
                                          (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) (liveslotv15-pending sl))))
                    (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str e) ",\"rolled_back\":true}") out-buf out-cap)))
                 ((res/Ok pr)
-                 (let* ((r1-raw (cdr pr))
-                        (r1 (js/make-jsrealm (raf-unbind-go rq0 0 n-cap (js/jsrealm-vars r0) (js/jsrealm-vars r1-raw))
-                              (js/jsrealm-dom r1-raw) (js/jsrealm-logs r1-raw) (js/jsrealm-effects r1-raw)
-                              (js/jsrealm-fuel-used r1-raw) (js/jsrealm-heap-bytes r1-raw) (js/jsrealm-dom-mutations r1-raw)
-                              (js/jsrealm-listeners r1-raw)))
+                 (let* ((fired (car pr))
+                        (r1 (cdr pr))
                         (pend0 (liveslotv15-pending sl)))
                    (match (prepare-turn-ok sl r1 f0 eff0 tid pend0)
                      ((res/Err fe) (commit-fatigue sl r-clr tid pend0 "{\"ok\":false,\"error\":" fe ",\"rolled_back\":true}" out-buf out-cap))

@@ -160,12 +160,45 @@
              (e (if (fx< sep 0) pn sep)))
         (if (fx>= (string-find lo (sub pats i e) 0) 0) t (contains-any-pat? lo pats (fx+ e 1) pn)))))
 
+  ;; True when ASCII byte `b` is valid inside an SVG fragment identifier.
+  (def- svg-id-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
+
+  ;; Return end index of SVG fragment identifier starting at `i` in `s[0..n)`.
+  (def- svg-id-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (svg-id-byte? (byte s i))) (svg-id-end s (fx+ i 1) n) i))
+
+  ;; True when `url(...)` starting at `i` (just after `url(`) is strictly a local `#id` fragment (`[a-z0-9_-]+`).
+  (def- svg-url-is-local-frag? ((lo str) (i0 i64) (n i64)) -> bool
+    (let* ((i (svg-skip-ws lo i0 n))
+           (q (if (and (fx< i n) (or (fx= (byte lo i) 34) (fx= (byte lo i) 39))) (byte lo i) 0))
+           (h (if (fx> q 0) (fx+ i 1) i)))
+      (if (or (fx>= h n) (not (fx= (byte lo h) 35)))
+        nil
+        (let* ((id0 (fx+ h 1)) (id1 (svg-id-end lo id0 n)))
+          (if (or (fx<= id1 id0) (fx> (fx- id1 id0) 128))
+            nil
+            (let* ((aq (if (fx> q 0) (if (and (fx< id1 n) (fx= (byte lo id1) q)) (fx+ id1 1) -1) id1))
+                   (cp (if (fx< aq 0) -1 (svg-skip-ws lo aq n))))
+              (and (fx>= cp 0) (fx< cp n) (fx= (byte lo cp) 41))))))))
+
+  ;; True when any `url(` in `lo` is NOT a strictly-local `#id` fragment reference.
+  (def- svg-has-ext-url? ((lo str) (i i64) (hl i64)) -> bool
+    (cond
+      ((fx> (fx+ i 4) hl) nil)
+      ((contains-sub-at? lo "url(" i 0 4)
+       (if (svg-url-is-local-frag? lo (fx+ i 4) hl)
+         (svg-has-ext-url? lo (fx+ i 4) hl)
+         t))
+      (t (svg-has-ext-url? lo (fx+ i 1) hl))))
+
   ;; Normative inline SVG external-reference & active-content detector (H2 fix).
   (def svg-has-external-ref? ((svg-bytes str)) -> bool
     (let* ((lo (bytes-ascii-downcase svg-bytes))
            (hl (len lo))
-           (pats "http://|https://|ftp://|ws://|wss://|aml://|javascript:|vbscript:|blob:|filesystem:|@import|url(|image-set(|src(|data:|file:|&#|\\|<!doctype|<!entity|<![cdata[|<?xml-stylesheet|<script|:script|<foreignobject|:foreignobject|<iframe|:iframe|<object|:object|<embed|:embed|<animate|:animate|<set|:set|<handler|:handler|<meta|:meta|<base|:base|<link|:link"))
+           (pats "http://|https://|ftp://|ws://|wss://|aml://|javascript:|vbscript:|blob:|filesystem:|@import|image-set(|src(|data:|file:|&#|\\|<!doctype|<!entity|<![cdata[|<?xml-stylesheet|<script|:script|<foreignobject|:foreignobject|<iframe|:iframe|<object|:object|<embed|:embed|<animate|:animate|<set|:set|<handler|:handler|<meta|:meta|<base|:base|<link|:link"))
       (or (contains-any-pat? lo pats 0 (len pats))
+          (svg-has-ext-url? lo 0 hl)
           (svg-scan-hrefs? lo 0 hl))))
 
   ;; Check whether any finding has severity >= SEV-ERROR.
