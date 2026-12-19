@@ -85,24 +85,6 @@
       ((fx= i k) sum)
       (t (dot-row x a (fx+ idx 1) (fx+ i 1) k (f64+ sum (f64* (f64-vec-ref x i) (f64-vec-ref a idx)))))))
 
-  ;; Copies source lanes (i0 + c, j) for c < width into consecutive panel lanes starting at w, for every j.
-  (def- panel-run! ((src f64-vec) (rs i64) (cs i64) (i0 i64) (width i64) (k i64) (j i64) (c i64) (w i64)
-                    (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx>= j k) out)
-      ((fx>= c width) (panel-run! src rs cs i0 width k (fx+ j 1) 0 w out))
-      (t (panel-run! src rs cs i0 width k j (fx+ c 1) (fx+ w 1)
-           (f64-vec-set out w (f64-vec-ref src (fx+ (fx* (fx+ i0 c) rs) (fx* j cs))))))))
-
-  ;; Builds a k*k panel of matrix entry (i, j) = src[i*rs + j*cs] for Viterbi 8-wide pair sweeps.
-  (def- panel! ((src f64-vec) (rs i64) (cs i64) (k i64) (wide i64) (i0 i64) (out !f64-vec)) -> f64-vec
-    (let ((left (fx- k i0)) (w (fx* i0 k)))
-      (cond
-        ((fx>= left wide) (panel! src rs cs k wide (fx+ i0 wide) (panel-run! src rs cs i0 wide k 0 0 w out)))
-        ((fx>= left 4) (panel! src rs cs k wide (fx+ i0 4) (panel-run! src rs cs i0 4 k 0 0 w out)))
-        ((fx>= left 1) (panel! src rs cs k wide (fx+ i0 1) (panel-run! src rs cs i0 1 k 0 0 w out)))
-        (t out))))
-
   ;; Transposes a k*k matrix in row-major order: out[i*k + j] = src[j*k + i] (unit-stride rows for AVX2 mat-vec).
   (def- transpose-sq! ((out !f64-vec) (src f64-vec) (k i64) (i i64) (j i64)) -> f64-vec
     (cond
@@ -127,30 +109,28 @@
              (t2 (f64* (f64-vec-ref a (fx+ r2 j)) x2)) (t3 (f64* (f64-vec-ref a (fx+ r3 j)) x3)))
         (row-tree4-first! (f64-vec-set acc j (f64+ (f64+ t0 t1) (f64+ t2 t3))) a r1 r2 r3 x0 x1 x2 x3 k (fx+ j 1)))))
 
-  ;; Unit-stride 256-bit AVX2 8-row tree accumulation (vmulpd + vaddpd %ymm, exact 8-way dot-row reduction order).
-  (def- row-tree8! ((acc !f64-vec) (a f64-vec) (r0 i64) (k i64)
-                    (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64)) -> !f64-vec
-    (if (fx>= j k) acc
-      (let* ((r1 (fx+ r0 k)) (r2 (fx+ r1 k)) (r3 (fx+ r2 k))
-             (r4 (fx+ r3 k)) (r5 (fx+ r4 k)) (r6 (fx+ r5 k)) (r7 (fx+ r6 k))
-             (s0 (f64+ (f64* (f64-vec-ref a (fx+ r0 j)) x0) (f64* (f64-vec-ref a (fx+ r1 j)) x1)))
-             (s1 (f64+ (f64* (f64-vec-ref a (fx+ r2 j)) x2) (f64* (f64-vec-ref a (fx+ r3 j)) x3)))
-             (s2 (f64+ (f64* (f64-vec-ref a (fx+ r4 j)) x4) (f64* (f64-vec-ref a (fx+ r5 j)) x5)))
-             (s3 (f64+ (f64* (f64-vec-ref a (fx+ r6 j)) x6) (f64* (f64-vec-ref a (fx+ r7 j)) x7)))
+  ;; Specialized k==32 8-row SIMD tree accumulation: constant 32-lane row offsets fold into SIB displacements (0xb..0x70b)!
+  (def- row-tree8-32! ((acc !f64-vec) (a f64-vec) (r0 i64)
+                       (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64)) -> !f64-vec
+    (if (fx>= j 32) acc
+      (let* ((o (fx+ r0 j))
+             (s0 (f64+ (f64* (f64-vec-ref a o) x0) (f64* (f64-vec-ref a (fx+ o 32)) x1)))
+             (s1 (f64+ (f64* (f64-vec-ref a (fx+ o 64)) x2) (f64* (f64-vec-ref a (fx+ o 96)) x3)))
+             (s2 (f64+ (f64* (f64-vec-ref a (fx+ o 128)) x4) (f64* (f64-vec-ref a (fx+ o 160)) x5)))
+             (s3 (f64+ (f64* (f64-vec-ref a (fx+ o 192)) x6) (f64* (f64-vec-ref a (fx+ o 224)) x7)))
              (blk (f64+ (f64+ s0 s1) (f64+ s2 s3))))
-        (row-tree8! (f64-vec-set acc j (f64+ (f64-vec-ref acc j) blk)) a r0 k x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1)))))
+        (row-tree8-32! (f64-vec-set acc j (f64+ (f64-vec-ref acc j) blk)) a r0 x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1)))))
 
-  ;; Unit-stride 256-bit AVX2 first 8-row tree block: acc[j] = 0.0 + block (exact 8-way dot-row reduction order).
-  (def- row-tree8-first! ((acc !f64-vec) (a f64-vec) (k i64)
-                          (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64)) -> !f64-vec
-    (if (fx>= j k) acc
-      (let* ((r2 (fx+ k k)) (r3 (fx+ r2 k)) (r4 (fx+ r3 k)) (r5 (fx+ r4 k)) (r6 (fx+ r5 k)) (r7 (fx+ r6 k))
-             (s0 (f64+ (f64* (f64-vec-ref a j) x0) (f64* (f64-vec-ref a (fx+ k j)) x1)))
-             (s1 (f64+ (f64* (f64-vec-ref a (fx+ r2 j)) x2) (f64* (f64-vec-ref a (fx+ r3 j)) x3)))
-             (s2 (f64+ (f64* (f64-vec-ref a (fx+ r4 j)) x4) (f64* (f64-vec-ref a (fx+ r5 j)) x5)))
-             (s3 (f64+ (f64* (f64-vec-ref a (fx+ r6 j)) x6) (f64* (f64-vec-ref a (fx+ r7 j)) x7))))
-        (row-tree8-first! (f64-vec-set acc j (f64+ 0.0 (f64+ (f64+ s0 s1) (f64+ s2 s3))))
-          a k x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1)))))
+  ;; Specialized k==32 first 8-row SIMD tree block: constant SIB displacements 0xb..0x70b, single-check preheader!
+  (def- row-tree8-first-32! ((acc !f64-vec) (a f64-vec)
+                             (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64)) -> !f64-vec
+    (if (fx>= j 32) acc
+      (let* ((s0 (f64+ (f64* (f64-vec-ref a j) x0) (f64* (f64-vec-ref a (fx+ j 32)) x1)))
+             (s1 (f64+ (f64* (f64-vec-ref a (fx+ j 64)) x2) (f64* (f64-vec-ref a (fx+ j 96)) x3)))
+             (s2 (f64+ (f64* (f64-vec-ref a (fx+ j 128)) x4) (f64* (f64-vec-ref a (fx+ j 160)) x5)))
+             (s3 (f64+ (f64* (f64-vec-ref a (fx+ j 192)) x6) (f64* (f64-vec-ref a (fx+ j 224)) x7))))
+        (row-tree8-first-32! (f64-vec-set acc j (f64+ 0.0 (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+          a x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1)))))
 
   ;; Adds one source state stored as a contiguous k-lane stripe at o: acc[j] = acc[j] + a[o + j] * x.
   (def- seq1! ((acc !f64-vec) (a f64-vec) (o i64) (x f64) (k i64) (j i64)) -> !f64-vec
@@ -174,14 +154,10 @@
                                        (f64* (f64-vec-ref a (fx+ (fx* 2 k) j)) x2))
                                  (f64* (f64-vec-ref a (fx+ (fx* 3 k) j)) x3))))))
 
-  ;; Tree-mode mat-vec over a row-major matrix m[i*k + j] using 256-bit AVX2 8-row loops (exact dot-row order).
+  ;; Tree-mode mat-vec over a row-major matrix m[i*k + j] using 4-row and 1-row loops.
   (def- tree-mv! ((m f64-vec) (x &f64-vec) (xo i64) (k i64) (i0 i64) (acc !f64-vec)) -> !f64-vec
     (let ((left (fx- k i0)) (r0 (fx* i0 k)) (b (fx+ xo i0)))
       (cond
-        ((fx>= left 8)
-         (tree-mv! m x xo k (fx+ i0 8)
-           (row-tree8! acc m r0 k (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
-             (f64-vec-ref x (fx+ b 4)) (f64-vec-ref x (fx+ b 5)) (f64-vec-ref x (fx+ b 6)) (f64-vec-ref x (fx+ b 7)) 0)))
         ((fx>= left 4)
          (tree-mv! m x xo k (fx+ i0 4)
            (row-tree4! acc m r0 (fx+ r0 k) (fx+ r0 (fx* 2 k)) (fx+ r0 (fx* 3 k))
@@ -189,13 +165,22 @@
         ((fx>= left 1) (tree-mv! m x xo k (fx+ i0 1) (seq1! acc m r0 (f64-vec-ref x b) k 0)))
         (t acc))))
 
-  ;; Full tree-mode mat-vec into a reused buffer: the first 8-row 256-bit AVX2 block initializes every lane without zeroing.
+  ;; Full tree-mode mat-vec into a reused buffer: constant-SIB 4x8 fast path for k==32, general 4/1-row tree otherwise.
   (def- tree-mv0! ((m f64-vec) (x &f64-vec) (xo i64) (k i64) (acc !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= k 8)
-       (tree-mv! m x xo k 8
-         (row-tree8-first! acc m k (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3))
-           (f64-vec-ref x (fx+ xo 4)) (f64-vec-ref x (fx+ xo 5)) (f64-vec-ref x (fx+ xo 6)) (f64-vec-ref x (fx+ xo 7)) 0)))
+      ((fx= k 32)
+       (let* (((a1 !f64-vec) (row-tree8-first-32! acc m (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1))
+                               (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3)) (f64-vec-ref x (fx+ xo 4))
+                               (f64-vec-ref x (fx+ xo 5)) (f64-vec-ref x (fx+ xo 6)) (f64-vec-ref x (fx+ xo 7)) 0))
+              ((a2 !f64-vec) (row-tree8-32! a1 m 256 (f64-vec-ref x (fx+ xo 8)) (f64-vec-ref x (fx+ xo 9))
+                               (f64-vec-ref x (fx+ xo 10)) (f64-vec-ref x (fx+ xo 11)) (f64-vec-ref x (fx+ xo 12))
+                               (f64-vec-ref x (fx+ xo 13)) (f64-vec-ref x (fx+ xo 14)) (f64-vec-ref x (fx+ xo 15)) 0))
+              ((a3 !f64-vec) (row-tree8-32! a2 m 512 (f64-vec-ref x (fx+ xo 16)) (f64-vec-ref x (fx+ xo 17))
+                               (f64-vec-ref x (fx+ xo 18)) (f64-vec-ref x (fx+ xo 19)) (f64-vec-ref x (fx+ xo 20))
+                               (f64-vec-ref x (fx+ xo 21)) (f64-vec-ref x (fx+ xo 22)) (f64-vec-ref x (fx+ xo 23)) 0)))
+         (row-tree8-32! a3 m 768 (f64-vec-ref x (fx+ xo 24)) (f64-vec-ref x (fx+ xo 25))
+           (f64-vec-ref x (fx+ xo 26)) (f64-vec-ref x (fx+ xo 27)) (f64-vec-ref x (fx+ xo 28))
+           (f64-vec-ref x (fx+ xo 29)) (f64-vec-ref x (fx+ xo 30)) (f64-vec-ref x (fx+ xo 31)) 0)))
       ((fx>= k 4)
        (tree-mv! m x xo k 4
          (row-tree4-first! acc m k (fx* 2 k) (fx* 3 k)
@@ -605,110 +590,139 @@
            (_ (posterior in l nil))))
         (_ (posterior in l nil)))))
 
-  ;; Lowest index of a 4-state group's maximum, using the strict comparisons of the original 4-way tree.
-  (defmacro group-best (i x0 x1 x2 x3)
-    `(let* ((g1 (f64> ,x1 ,x0)) (s01 (if g1 ,x1 ,x0)) (g3 (f64> ,x3 ,x2)) (s23 (if g3 ,x3 ,x2)))
-       (if (f64> s23 s01) (if g3 (fx+ ,i 3) (fx+ ,i 2)) (if g1 (fx+ ,i 1) ,i))))
+  ;; Unit-stride SIMD emission add: vs[i] = v[i] + em[eo + i] (8-wide AVX-512 / 4-wide AVX2 vaddpd).
+  (def- vit-add-em! ((vs !f64-vec) (v &f64-vec) (em f64-vec) (eo i64) (k i64) (i i64)) -> !f64-vec
+    (if (fx>= i k) vs
+      (vit-add-em! (f64-vec-set vs i (f64+ (f64-vec-ref v i) (f64-vec-ref em (fx+ eo i)))) v em eo k (fx+ i 1))))
 
-  ;; Maximum of a 4-state group by the same strict comparisons (the value of the lane group-best selects).
-  (defmacro group-max (x0 x1 x2 x3)
-    `(let ((s01 (if (f64> ,x1 ,x0) ,x1 ,x0)) (s23 (if (f64> ,x3 ,x2) ,x3 ,x2))) (if (f64> s23 s01) s23 s01)))
+  ;; Unit-stride 8-row SIMD block max: bm[bo + j] = max_{d=0..7}(la[(r0 + d*k) + j] + v_d) (AVX-512 / AVX2 vmaxpd!).
+  (def- vit-max8! ((bm !f64-vec) (la f64-vec) (r0 i64) (bo i64) (k i64)
+                   (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64) (j i64)) -> !f64-vec
+    (if (fx>= j k) bm
+      (let* ((r1 (fx+ r0 k)) (r2 (fx+ r1 k)) (r3 (fx+ r2 k))
+             (r4 (fx+ r3 k)) (r5 (fx+ r4 k)) (r6 (fx+ r5 k)) (r7 (fx+ r6 k))
+             (x0 (f64+ (f64-vec-ref la (fx+ r0 j)) v0)) (x1 (f64+ (f64-vec-ref la (fx+ r1 j)) v1))
+             (x2 (f64+ (f64-vec-ref la (fx+ r2 j)) v2)) (x3 (f64+ (f64-vec-ref la (fx+ r3 j)) v3))
+             (x4 (f64+ (f64-vec-ref la (fx+ r4 j)) v4)) (x5 (f64+ (f64-vec-ref la (fx+ r5 j)) v5))
+             (x6 (f64+ (f64-vec-ref la (fx+ r6 j)) v6)) (x7 (f64+ (f64-vec-ref la (fx+ r7 j)) v7))
+             (m01 (if (f64> x1 x0) x1 x0)) (m23 (if (f64> x3 x2) x3 x2))
+             (m45 (if (f64> x5 x4) x5 x4)) (m67 (if (f64> x7 x6) x7 x6))
+             (ma (if (f64> m23 m01) m23 m01)) (mb (if (f64> m67 m45) m67 m45)))
+        (vit-max8! (f64-vec-set bm (fx+ bo j) (if (f64> mb ma) mb ma))
+          la r0 bo k v0 v1 v2 v3 v4 v5 v6 v7 (fx+ j 1)))))
 
-  ;; Binds x0..x7 = panel lanes o..o+7 plus the matching source scores (finite or -inf, so the commuted sum is exact).
-  (defmacro with-lanes (q o v0 v1 v2 v3 v4 v5 v6 v7 body)
-    `(let* ((x0 (f64+ (f64-vec-ref ,q ,o) ,v0)) (x1 (f64+ (f64-vec-ref ,q (fx+ ,o 1)) ,v1))
-            (x2 (f64+ (f64-vec-ref ,q (fx+ ,o 2)) ,v2)) (x3 (f64+ (f64-vec-ref ,q (fx+ ,o 3)) ,v3))
-            (x4 (f64+ (f64-vec-ref ,q (fx+ ,o 4)) ,v4)) (x5 (f64+ (f64-vec-ref ,q (fx+ ,o 5)) ,v5))
-            (x6 (f64+ (f64-vec-ref ,q (fx+ ,o 6)) ,v6)) (x7 (f64+ (f64-vec-ref ,q (fx+ ,o 7)) ,v7)))
-       ,body))
+  ;; Specialized k==32 8-row SIMD block max: constant 32-lane row offsets fold into SIB displacements (0xb..0x70b)!
+  (def- vit-max8-32! ((bm !f64-vec) (la f64-vec) (r0 i64) (bo i64)
+                      (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64) (j i64)) -> !f64-vec
+    (if (fx>= j 32) bm
+      (let* ((o (fx+ r0 j))
+             (x0 (f64+ (f64-vec-ref la o) v0)) (x1 (f64+ (f64-vec-ref la (fx+ o 32)) v1))
+             (x2 (f64+ (f64-vec-ref la (fx+ o 64)) v2)) (x3 (f64+ (f64-vec-ref la (fx+ o 96)) v3))
+             (x4 (f64+ (f64-vec-ref la (fx+ o 128)) v4)) (x5 (f64+ (f64-vec-ref la (fx+ o 160)) v5))
+             (x6 (f64+ (f64-vec-ref la (fx+ o 192)) v6)) (x7 (f64+ (f64-vec-ref la (fx+ o 224)) v7))
+             (m01 (if (f64> x1 x0) x1 x0)) (m23 (if (f64> x3 x2) x3 x2))
+             (m45 (if (f64> x5 x4) x5 x4)) (m67 (if (f64> x7 x6) x7 x6))
+             (ma (if (f64> m23 m01) m23 m01)) (mb (if (f64> m67 m45) m67 m45)))
+        (vit-max8-32! (f64-vec-set bm (fx+ bo j) (if (f64> mb ma) mb ma))
+          la r0 bo v0 v1 v2 v3 v4 v5 v6 v7 (fx+ j 1)))))
 
-  ;; Stores a new running best for destination j: sc[j] = score and sc[k + j] = source index.
-  (defmacro best! (sc k j score idx)
-    `(let (((s1# !f64-vec) (f64-vec-set ,sc ,j ,score))) (f64-vec-set s1# (fx+ ,k ,j) (f64 ,idx))))
+  ;; Computes all (k / 8) 8-row block maxima into bm[0 .. (k/8)*k) via SIMD vit-max8-32! / vit-max8!.
+  (def- vit-blocks! ((bm !f64-vec) (la f64-vec) (vs &f64-vec) (k i64) (i i64) (bo i64)) -> !f64-vec
+    (cond
+      ((fx= k 32)
+       (let* (((b1 !f64-vec) (vit-max8-32! bm la 0 0 (f64-vec-ref vs 0) (f64-vec-ref vs 1) (f64-vec-ref vs 2)
+                               (f64-vec-ref vs 3) (f64-vec-ref vs 4) (f64-vec-ref vs 5) (f64-vec-ref vs 6) (f64-vec-ref vs 7) 0))
+              ((b2 !f64-vec) (vit-max8-32! b1 la 256 32 (f64-vec-ref vs 8) (f64-vec-ref vs 9) (f64-vec-ref vs 10)
+                               (f64-vec-ref vs 11) (f64-vec-ref vs 12) (f64-vec-ref vs 13) (f64-vec-ref vs 14) (f64-vec-ref vs 15) 0))
+              ((b3 !f64-vec) (vit-max8-32! b2 la 512 64 (f64-vec-ref vs 16) (f64-vec-ref vs 17) (f64-vec-ref vs 18)
+                               (f64-vec-ref vs 19) (f64-vec-ref vs 20) (f64-vec-ref vs 21) (f64-vec-ref vs 22) (f64-vec-ref vs 23) 0)))
+         (vit-max8-32! b3 la 768 96 (f64-vec-ref vs 24) (f64-vec-ref vs 25) (f64-vec-ref vs 26)
+           (f64-vec-ref vs 27) (f64-vec-ref vs 28) (f64-vec-ref vs 29) (f64-vec-ref vs 30) (f64-vec-ref vs 31) 0)))
+      ((fx>= i k) bm)
+      (t
+       (vit-blocks!
+         (vit-max8! bm la (fx* i k) bo k
+           (f64-vec-ref vs i) (f64-vec-ref vs (fx+ i 1)) (f64-vec-ref vs (fx+ i 2)) (f64-vec-ref vs (fx+ i 3))
+           (f64-vec-ref vs (fx+ i 4)) (f64-vec-ref vs (fx+ i 5)) (f64-vec-ref vs (fx+ i 6)) (f64-vec-ref vs (fx+ i 7)) 0)
+         la vs k (fx+ i 8) (fx+ bo k)))))
 
-  ;; First two 4-state groups of a frame (sources 0..7) on the 8-wide log-transition panel.
-  (def- vit-pair-first! ((q f64-vec) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64)
-                         (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
+  ;; Unit-stride SIMD 4-block score merge: sc[j] = max(bm[j], bm[k+j], bm[2k+j], bm[3k+j]) (AVX-512 / AVX2 vmaxpd!).
+  (def- vit-merge4! ((sc !f64-vec) (bm &f64-vec) (k i64) (j i64)) -> !f64-vec
     (if (fx>= j k) sc
-      (let ((o (fx* 8 j)))
-        (with-lanes q o v0 v1 v2 v3 v4 v5 v6 v7
-          (let ((sa (group-max x0 x1 x2 x3)) (sb (group-max x4 x5 x6 x7)))
-            (vit-pair-first! q v0 v1 v2 v3 v4 v5 v6 v7 k (fx+ j 1)
-              (if (f64> sb sa) (best! sc k j sb (group-best 4 x4 x5 x6 x7)) (best! sc k j sa (group-best 0 x0 x1 x2 x3)))))))))
+      (let* ((b0 (f64-vec-ref bm j)) (b1 (f64-vec-ref bm (fx+ k j)))
+             (b2 (f64-vec-ref bm (fx+ (fxshl k 1) j))) (b3 (f64-vec-ref bm (fx+ (fx* 3 k) j)))
+             (m01 (if (f64> b1 b0) b1 b0)) (m23 (if (f64> b3 b2) b3 b2)))
+        (vit-merge4! (f64-vec-set sc j (if (f64> m23 m01) m23 m01)) bm k (fx+ j 1)))))
 
-  ;; Two later 4-state groups (sources i..i+7): evaluates group A (x0..x3) and group B (x4..x7) separately to
-  ;; cut peak XMM pressure from 19 to 13 and skip group-best index work unless a group beats running best m.
-  (def- vit-pair! ((q f64-vec) (qb i64) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64) (v7 f64)
-                   (i i64) (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
+  ;; Unit-stride SIMD single-block merge: sc[j] = max(sc[j], bm[bo + j]) for general nblks != 4.
+  (def- vit-merge-step! ((sc !f64-vec) (bm &f64-vec) (bo i64) (k i64) (j i64)) -> !f64-vec
     (if (fx>= j k) sc
-      (let* ((o (fx+ qb (fx* 8 j))) (m (f64-vec-ref sc j))
-             (x0 (f64+ (f64-vec-ref q o) v0)) (x1 (f64+ (f64-vec-ref q (fx+ o 1)) v1))
-             (x2 (f64+ (f64-vec-ref q (fx+ o 2)) v2)) (x3 (f64+ (f64-vec-ref q (fx+ o 3)) v3))
-             (sa (group-max x0 x1 x2 x3)))
-        (if (f64> sa m)
-          (let* ((ia (group-best i x0 x1 x2 x3))
-                 (x4 (f64+ (f64-vec-ref q (fx+ o 4)) v4)) (x5 (f64+ (f64-vec-ref q (fx+ o 5)) v5))
-                 (x6 (f64+ (f64-vec-ref q (fx+ o 6)) v6)) (x7 (f64+ (f64-vec-ref q (fx+ o 7)) v7))
-                 (sb (group-max x4 x5 x6 x7)))
-            (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1)
-              (if (f64> sb sa) (best! sc k j sb (group-best (fx+ i 4) x4 x5 x6 x7))
-                (best! sc k j sa ia))))
-          (let* ((x4 (f64+ (f64-vec-ref q (fx+ o 4)) v4)) (x5 (f64+ (f64-vec-ref q (fx+ o 5)) v5))
-                 (x6 (f64+ (f64-vec-ref q (fx+ o 6)) v6)) (x7 (f64+ (f64-vec-ref q (fx+ o 7)) v7))
-                 (sb (group-max x4 x5 x6 x7)))
-            (vit-pair! q qb v0 v1 v2 v3 v4 v5 v6 v7 i k (fx+ j 1)
-              (if (f64> sb m) (best! sc k j sb (group-best (fx+ i 4) x4 x5 x6 x7)) sc)))))))
+      (let ((a (f64-vec-ref sc j)) (b (f64-vec-ref bm (fx+ bo j))))
+        (vit-merge-step! (f64-vec-set sc j (if (f64> b a) b a)) bm bo k (fx+ j 1)))))
 
-  ;; One trailing 4-state group (sources i..i+3), replacing the running best only when strictly larger.
-  (def- vit-group! ((q f64-vec) (qb i64) (v0 f64) (v1 f64) (v2 f64) (v3 f64) (i i64) (k i64) (j i64)
-                    (sc !f64-vec)) -> !f64-vec
-    (if (fx>= j k) sc
-      (let* ((o (fx+ qb (fx* 4 j)))
-             (x0 (f64+ (f64-vec-ref q o) v0)) (x1 (f64+ (f64-vec-ref q (fx+ o 1)) v1))
-             (x2 (f64+ (f64-vec-ref q (fx+ o 2)) v2)) (x3 (f64+ (f64-vec-ref q (fx+ o 3)) v3))
-             (s03 (group-max x0 x1 x2 x3)))
-        (vit-group! q qb v0 v1 v2 v3 i k (fx+ j 1)
-          (if (f64> s03 (f64-vec-ref sc j)) (best! sc k j s03 (group-best i x0 x1 x2 x3)) sc)))))
+  ;; Fills sc[i..k) with constant x (used only on non-4-block SIMD initialization).
+  (def- fill-vec! ((sc !f64-vec) (i i64) (k i64) (x f64)) -> !f64-vec
+    (if (fx>= i k) sc (fill-vec! (f64-vec-set sc i x) (fx+ i 1) k x)))
 
-  ;; Trailing single source states, compared strictly in source order.
-  (def- vit-one! ((q f64-vec) (qb i64) (v0 f64) (i i64) (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
-    (if (fx>= j k) sc
-      (let ((x (f64+ (f64-vec-ref q (fx+ qb j)) v0)))
-        (vit-one! q qb v0 i k (fx+ j 1) (if (f64> x (f64-vec-ref sc j)) (best! sc k j x i) sc)))))
+  ;; Merges all (k / 8) block maxima into sc[0..k) via SIMD passes.
+  (def- vit-merge-all! ((sc !f64-vec) (bm &f64-vec) (k i64) (bo i64) (lim i64)) -> !f64-vec
+    (cond
+      ((fx= bo 0)
+       (if (fx= lim (fxshl k 2))
+         (vit-merge4! sc bm k 0)
+         (vit-merge-all! (vit-merge-step! (fill-vec! sc 0 k (f64/ -1.0 0.0)) bm 0 k 0) bm k k lim)))
+      ((fx>= bo lim) sc)
+      (t (vit-merge-all! (vit-merge-step! sc bm bo k 0) bm k (fx+ bo k) lim))))
 
-  ;; Starts a frame at the original (index 0, score -inf) state when fewer than 8 source states exist.
-  (def- vit-reset! ((k i64) (j i64) (sc !f64-vec)) -> !f64-vec
-    (if (fx>= j k) sc (vit-reset! k (fx+ j 1) (best! sc k j (f64/ -1.0 0.0) 0))))
+  ;; Finds the lowest-index block b in [0..nblks) whose block maximum bm[b*k + j] equals m.
+  (def- vit-find-blk ((bm &f64-vec) (k i64) (j i64) (m f64) (b i64) (bo i64) (lim i64)) -> i64
+    (cond
+      ((fx>= bo lim) 0)
+      ((f64= (f64-vec-ref bm (fx+ bo j)) m) b)
+      (t (vit-find-blk bm k j m (fx+ b 8) (fx+ bo k) lim))))
 
-  ;; Reads source score i of the previous row: the stored best plus that frame's emission (eo), as the original adds.
-  (defmacro vscore (v em eo i) `(f64+ (f64-vec-ref ,v ,i) (f64-vec-ref ,em (fx+ ,eo ,i))))
+  ;; Compact loop for cold general k != 32 (keeps Wasm32 tiny!).
+  (def- vit-find-d-loop ((lat f64-vec) (vs &f64-vec) (lo i64) (base i64) (d i64) (m f64)) -> i64
+    (if (or (fx>= d 7) (f64= (f64+ (f64-vec-ref lat (fx+ lo d)) (f64-vec-ref vs (fx+ base d))) m))
+      (fx+ base d)
+      (vit-find-d-loop lat vs lo base (fx+ d 1) m)))
 
-  ;; Applies the source states i.. of one frame in increasing order: 8-state pairs, one 4-state group, singles.
-  (def- vit-rest! ((q f64-vec) (v &f64-vec) (em f64-vec) (eo i64) (k i64) (i i64) (sc !f64-vec)) -> !f64-vec
-    (let ((left (fx- k i)) (qb (fx* i k)))
-      (cond
-        ((fx>= left 8)
-         (vit-rest! q v em eo k (fx+ i 8)
-           (vit-pair! q qb (vscore v em eo i) (vscore v em eo (fx+ i 1)) (vscore v em eo (fx+ i 2)) (vscore v em eo (fx+ i 3))
-             (vscore v em eo (fx+ i 4)) (vscore v em eo (fx+ i 5)) (vscore v em eo (fx+ i 6)) (vscore v em eo (fx+ i 7))
-             i k 0 sc)))
-        ((fx>= left 4)
-         (vit-rest! q v em eo k (fx+ i 4)
-           (vit-group! q qb (vscore v em eo i) (vscore v em eo (fx+ i 1)) (vscore v em eo (fx+ i 2)) (vscore v em eo (fx+ i 3))
-             i k 0 sc)))
-        ((fx>= left 1) (vit-rest! q v em eo k (fx+ i 1) (vit-one! q qb (vscore v em eo i) i k 0 sc)))
-        (t sc))))
+  ;; Zero-BCE 4-block (k == 32) argmax writer: hoisted lat[1023]/vs[31] + masked lo & b2 eliminate ALL 14 per-cell bounds checks!
+  (def- vit-argmax4-go! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec) (off i64) (j i64)) -> !i32-vec
+    (if (fx>= j 32) w
+      (let* ((_l (f64-vec-ref lat 1023)) (_v (f64-vec-ref vs 31)) (m (f64-vec-ref sc j))
+             (base (cond
+                     ((f64= (f64-vec-ref bm j) m) 0)
+                     ((f64= (f64-vec-ref bm (fx+ j 32)) m) 8)
+                     ((f64= (f64-vec-ref bm (fx+ j 64)) m) 16)
+                     (t 24)))
+             (lo (fxand (fx+ (fxshl (fxand j 31) 5) base) 1016))
+             (b2 (fxand lo 24))
+             (idx (cond
+                    ((f64= (f64+ (f64-vec-ref lat lo) (f64-vec-ref vs b2)) m) b2)
+                    ((f64= (f64+ (f64-vec-ref lat (fx+ lo 1)) (f64-vec-ref vs (fx+ b2 1))) m) (fx+ b2 1))
+                    ((f64= (f64+ (f64-vec-ref lat (fx+ lo 2)) (f64-vec-ref vs (fx+ b2 2))) m) (fx+ b2 2))
+                    ((f64= (f64+ (f64-vec-ref lat (fx+ lo 3)) (f64-vec-ref vs (fx+ b2 3))) m) (fx+ b2 3))
+                    ((f64= (f64+ (f64-vec-ref lat (fx+ lo 4)) (f64-vec-ref vs (fx+ b2 4))) m) (fx+ b2 4))
+                    ((f64= (f64+ (f64-vec-ref lat (fx+ lo 5)) (f64-vec-ref vs (fx+ b2 5))) m) (fx+ b2 5))
+                    ((f64= (f64+ (f64-vec-ref lat (fx+ lo 6)) (f64-vec-ref vs (fx+ b2 6))) m) (fx+ b2 6))
+                    (t (fx+ b2 7)))))
+        (vit-argmax4-go! (i32-vec-set w (fx+ off j) idx) sc bm lat vs off (fx+ j 1)))))
 
-  ;; Starts one frame: the first 8-state pair initializes every lane, else a reset precedes the remaining sources.
-  (def- vit-frame! ((q f64-vec) (v &f64-vec) (em f64-vec) (eo i64) (k i64) (sc !f64-vec)) -> !f64-vec
-    (if (fx< k 8) (vit-rest! q v em eo k 0 (vit-reset! k 0 sc))
-      (vit-rest! q v em eo k 8
-        (vit-pair-first! q (vscore v em eo 0) (vscore v em eo 1) (vscore v em eo 2) (vscore v em eo 3)
-          (vscore v em eo 4) (vscore v em eo 5) (vscore v em eo 6) (vscore v em eo 7) k 0 sc))))
+  ;; Pre-hoists lat[1023] and vs[31] bounds proofs once per frame before entering vit-argmax4-go!.
+  (def- vit-argmax4! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec) (off i64)) -> !i32-vec
+    (let ((_l (f64-vec-ref lat 1023)) (_v (f64-vec-ref vs 31)))
+      (vit-argmax4-go! w sc bm lat vs off 0)))
 
-  ;; Records the frame's witnesses: w[off + j] = sc[k + j] (param-0 w).
-  (def- vit-witness! ((w !i32-vec) (sc &f64-vec) (off i64) (k i64) (j i64)) -> !i32-vec
-    (if (fx>= j k) w (vit-witness! (i32-vec-set w (fx+ off j) (f64->int (f64-vec-ref sc (fx+ k j)))) sc off k (fx+ j 1))))
+  ;; General argmax writer for other k >= 8 divisible by 8 (compact Wasm32 loop).
+  (def- vit-argmax-gen! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec)
+                         (off i64) (k i64) (lim i64) (j i64)) -> !i32-vec
+    (if (fx>= j k) w
+      (let* ((m (f64-vec-ref sc j))
+             (base (vit-find-blk bm k j m 0 0 lim))
+             (lo (fx+ (fx* j k) base))
+             (idx (vit-find-d-loop lat vs lo base 0 m)))
+        (vit-argmax-gen! (i32-vec-set w (fx+ off j) idx) sc bm lat vs off k lim (fx+ j 1)))))
 
   ;; Adds the frame's emissions in place: sc[j] = sc[j] + em[off + j], giving the final score row.
   (def- vit-emit! ((sc !f64-vec) (em f64-vec) (off i64) (k i64) (j i64)) -> !f64-vec
@@ -726,18 +740,56 @@
     (if (fx< i 0) out
       (trace! w k (fx- i 1) (i32-vec-ref w (fx+ (fx* i k) j)) (i32-vec-set out i j))))
 
-  ;; One Viterbi frame per call over the 8-wide log-transition panel with zero per-frame allocation.
-  (def- vit-frames ((q f64-vec) (em f64-vec) (k i64) (off i64) (end i64) (eo i64) (v !f64-vec) (sc !f64-vec)
-                    (w !i32-vec)) -> (r/Result HmmPath str)
+  ;; General scalar argmax over sources i=0..k-1 for one destination state j (exact lowest-index tie-break).
+  (def- vit-col-gen ((lat f64-vec) (vs &f64-vec) (lo i64) (i i64) (k i64) (best-i i64) (best-m f64)) -> (values i64 f64)
+    (if (fx>= i k) (values best-i best-m)
+      (let ((x (f64+ (f64-vec-ref lat (fx+ lo i)) (f64-vec-ref vs i))))
+        (if (f64> x best-m)
+          (vit-col-gen lat vs lo (fx+ i 1) k i x)
+          (vit-col-gen lat vs lo (fx+ i 1) k best-i best-m)))))
+
+  ;; Computes scalar Viterbi scores and witness indices into sc[0..2k) for arbitrary k not divisible by 8 (zero alloc).
+  (def- vit-row-gen! ((sc !f64-vec) (lat f64-vec) (vs &f64-vec) (k i64) (j i64)) -> !f64-vec
+    (if (fx>= j k) sc
+      (bind (bi bm) (vit-col-gen lat vs (fx* j k) 0 k 0 (f64/ -1.0 0.0))
+        (vit-row-gen! (f64-vec-set (f64-vec-set sc j bm) (fx+ k j) (f64 bi)) lat vs k (fx+ j 1)))))
+
+  ;; Copies witness indices from sc[k..2k) into w[off..off+k) for non-mult-8 k.
+  (def- vit-w-gen! ((w !i32-vec) (sc &f64-vec) (off i64) (k i64) (j i64)) -> !i32-vec
+    (if (fx>= j k) w (vit-w-gen! (i32-vec-set w (fx+ off j) (f64->int (f64-vec-ref sc (fx+ k j)))) sc off k (fx+ j 1))))
+
+  ;; General zero-alloc Viterbi frame loop for k not divisible by 8.
+  (def- vit-frames-gen ((lat f64-vec) (em f64-vec) (k i64) (off i64) (end i64) (eo i64)
+                        (v !f64-vec) (sc !f64-vec) (vs !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
     (if (fx>= off end)
       (let (((last !f64-vec) (vit-emit! v em eo k 0)) (n (fx/ end k)))
         (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
           (if (fin? score)
             (r/Ok (make-HmmPath score (trace! w k (fx- n 1) best (i32-vec-make n 0))))
             (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
-      (let* (((s1 !f64-vec) (vit-frame! q v em eo k sc))
-             ((w1 !i32-vec) (vit-witness! w s1 off k 0)))
-        (vit-frames q em k (fx+ off k) end off s1 v w1))))
+      (let* (((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
+             ((s1 !f64-vec) (vit-row-gen! sc lat vs1 k 0))
+             ((w1 !i32-vec) (vit-w-gen! w s1 off k 0)))
+        (vit-frames-gen lat em k (fx+ off k) end off s1 v vs1 w1))))
+
+  ;; SIMD 8-row Viterbi frame loop for k >= 8 divisible by 8: AVX-512/AVX2 vmaxpd + direct i32 witness write!
+  (def- vit-frames-simd ((la f64-vec) (lat f64-vec) (em f64-vec) (k i64) (lim i64) (off i64) (end i64) (eo i64)
+                         (v !f64-vec) (sc !f64-vec) (vs !f64-vec) (bm !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
+    (if (fx>= off end)
+      (let (((last !f64-vec) (vit-emit! v em eo k 0)) (n (fx/ end k)))
+        (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
+          (if (fin? score)
+            (r/Ok (make-HmmPath score (trace! w k (fx- n 1) best (i32-vec-make n 0))))
+            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
+      (let* (((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
+             ((bm1 !f64-vec) (vit-blocks! bm la vs1 k 0 0))
+             ((s1 !f64-vec) (if (fx= k 32)
+                              (vit-merge4! sc bm1 32 0)
+                              (vit-merge-all! sc bm1 k 0 lim)))
+             ((w1 !i32-vec) (if (fx= k 32)
+                              (vit-argmax4! w s1 bm1 lat vs1 off)
+                              (vit-argmax-gen! w s1 bm1 lat vs1 off k lim 0))))
+        (vit-frames-simd la lat em k lim (fx+ off k) end off s1 v vs1 bm1 w1))))
 
   ;; Computes exact max-product dynamic programming in log space with zero per-frame allocation.
   (def viterbi ((in h/HmmInput)) -> (r/Result HmmPath str)
@@ -750,5 +802,13 @@
             (if (fin? score)
               (r/Ok (make-HmmPath score (i32-vec-make 1 best)))
               (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
-          (vit-frames (panel! (h/hmminput-log-transition in) k 1 k 8 0 (f64-vec-make kk 0.0)) em k k n 0
-            (copy-vec! li 0 k (f64-vec-make (fx* 2 k) 0.0)) (f64-vec-make (fx* 2 k) 0.0) (i32-vec-make n 0)))))))
+          (let* ((la (h/hmminput-log-transition in))
+                 (lat (transpose-sq! (f64-vec-make kk 0.0) la k 0 0)))
+            (if (and (fx>= k 8) (fx= (fxand k 7) 0))
+              (let ((lim (fx* (fxshr k 3) k)))
+                (vit-frames-simd la lat em k lim k n 0
+                  (copy-vec! li 0 k (f64-vec-make k 0.0)) (f64-vec-make k 0.0)
+                  (f64-vec-make k 0.0) (f64-vec-make lim 0.0) (i32-vec-make n 0)))
+              (vit-frames-gen lat em k k n 0
+                (copy-vec! li 0 k (f64-vec-make (fx* 2 k) 0.0)) (f64-vec-make (fx* 2 k) 0.0)
+                (f64-vec-make k 0.0) (i32-vec-make n 0)))))))))
