@@ -210,37 +210,12 @@
              (z (f64+ (f64-vec-ref w (fx+ qs k)) (f64+ cov o))))
         (q-acc-row (f64-vec-set w (fx+ qs k) z) n vc fvv lf eb qs er rn (fx+ ct n) (fx+ c 1)))))
 
-  ;; Unrolled 6-column q-acc row macro for n == 6 (single function call & writability check per 6x6 EM update).
-  (defmacro q-acc-c6 (w vc fvv lf eb qs er rn r c body)
-    (let ((k `(fx+ ,rn ,c)) (ct `(fx+ ,r ,(fx* c 6))))
-      `(let* ((k# ,k)
-              (cov# (f64- (f64+ (f64-vec-ref ,w (fx+ ,vc k#)) (f64-vec-ref ,w (fx+ ,fvv k#)))
-                          (f64+ (f64-vec-ref ,w (fx+ ,lf k#)) (f64-vec-ref ,w (fx+ ,lf ,ct)))))
-              (o# (f64+ 0.0 (f64* ,er (f64-vec-ref ,w (fx+ ,eb ,c)))))
-              (z# (f64+ (f64-vec-ref ,w (fx+ ,qs k#)) (f64+ cov# o#)))
-              ((,w !f64-vec) (f64-vec-set ,w (fx+ ,qs k#) z#)))
-         ,body)))
-
-  ;; Single-call 6x6 q-acc loop for EM (zero inner-loop calls, single writability check).
-  (def- q-acc-6 ((w !f64-vec) (vc i64) (fvv i64) (lf i64) (eb i64) (qs i64) (r i64)) -> !f64-vec
-    (if (fx>= r 6) w
-      (let ((er (f64-vec-ref w (fx+ eb r))) (rn (fx* r 6)))
-        (q-acc-c6 w vc fvv lf eb qs er rn r 0
-          (q-acc-c6 w vc fvv lf eb qs er rn r 1
-            (q-acc-c6 w vc fvv lf eb qs er rn r 2
-              (q-acc-c6 w vc fvv lf eb qs er rn r 3
-                (q-acc-c6 w vc fvv lf eb qs er rn r 4
-                  (q-acc-c6 w vc fvv lf eb qs er rn r 5
-                    (q-acc-6 w vc fvv lf eb qs (fx+ r 1)))))))))))
-
-  ;; qs += ((v + F V' F^T) - (lag F^T + (lag F^T)^T)) + outer(e, e), specializing n == 6.
+  ;; qs += ((v + F V' F^T) - (lag F^T + (lag F^T)^T)) + outer(e, e) for general n.
   (def- q-acc ((w !f64-vec) (n i64) (bs i64) (vc i64) (r i64) (rn i64)) -> !f64-vec
-    (cond
-      ((and (fx= n 6) (fx= r 0)) (q-acc-6 w vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) 0))
-      ((fx>= r n) w)
-      (t (let ((er (f64-vec-ref w (fx+ (blk e bs) r))))
-           (q-acc (q-acc-row w n vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) er rn r 0)
-             n bs vc (fx+ r 1) (fx+ rn n))))))
+    (if (fx>= r n) w
+      (let ((er (f64-vec-ref w (fx+ (blk e bs) r))))
+        (q-acc (q-acc-row w n vc (blk fvv bs) (blk lf bs) (blk e bs) (blk qs bs) er rn r 0)
+          n bs vc (fx+ r 1) (fx+ rn n)))))
 
   ;; Inner row update for r-acc with hoisted em[r] and row base rp (zero imul).
   (def- r-acc-row ((w !f64-vec) (p i64) (em i64) (hc i64) (rs i64) (er f64) (rp i64) (c i64)) -> !f64-vec
@@ -250,24 +225,11 @@
              (z (f64+ (f64-vec-ref w (fx+ rs k)) (f64+ (f64-vec-ref w (fx+ hc k)) o))))
         (r-acc-row (f64-vec-set w (fx+ rs k) z) p em hc rs er rp (fx+ c 1)))))
 
-  ;; Single-call 4x4 r-acc loop for EM (zero inner-loop calls, single writability check).
-  (def- r-acc-4 ((w !f64-vec) (em i64) (hc i64) (rs i64) (r i64)) -> !f64-vec
-    (if (fx>= r 4) w
-      (let* ((er (f64-vec-ref w (fx+ em r))) (rp (fx* r 4))
-             (z0 (f64+ (f64-vec-ref w (fx+ rs rp)) (f64+ (f64-vec-ref w (fx+ hc rp)) (f64+ 0.0 (f64* er (f64-vec-ref w em))))))
-             (z1 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 1))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 1))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 1)))))))
-             (z2 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 2))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 2))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 2)))))))
-             (z3 (f64+ (f64-vec-ref w (fx+ rs (fx+ rp 3))) (f64+ (f64-vec-ref w (fx+ hc (fx+ rp 3))) (f64+ 0.0 (f64* er (f64-vec-ref w (fx+ em 3))))))))
-        (r-acc-4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ rs rp) z0) (fx+ rs (fx+ rp 1)) z1)
-                   (fx+ rs (fx+ rp 2)) z2) (fx+ rs (fx+ rp 3)) z3) em hc rs (fx+ r 1)))))
-
-  ;; rs += H v H^T + outer(e, e), specializing p == 4.
+  ;; rs += H v H^T + outer(e, e) for general p.
   (def- r-acc ((w !f64-vec) (p i64) (bs i64) (r i64) (rp i64)) -> !f64-vec
-    (cond
-      ((and (fx= p 4) (fx= r 0)) (r-acc-4 w (blk em bs) (blk hc bs) (blk rs bs) 0))
-      ((fx>= r p) w)
-      (t (let ((er (f64-vec-ref w (fx+ (blk em bs) r))))
-           (r-acc (r-acc-row w p (blk em bs) (blk hc bs) (blk rs bs) er rp 0) p bs (fx+ r 1) (fx+ rp p))))))
+    (if (fx>= r p) w
+      (let ((er (f64-vec-ref w (fx+ (blk em bs) r))))
+        (r-acc (r-acc-row w p (blk em bs) (blk hc bs) (blk rs bs) er rp 0) p bs (fx+ r 1) (fx+ rp p)))))
 
   ;; Process residual of frame t from the loaded x[t], V[t], x[t-1], V[t-1] and lag covariance (zero allocations).
   (def- q-step ((w !f64-vec) (n i64) (bs i64) (xc i64) (vc i64) (xo i64) (vo i64)) -> !f64-vec
@@ -371,6 +333,272 @@
              ((r/Err e) (r/Err e))
              ((r/Ok q) (em-loop (em-update state y mask t0 fix lim cap full (r/Some q)) y mask t0 fix lim cap full (fx+ i 1) iters out)))))))
 
+  ;; Named offsets inside ZMM EM backward workspace w (384 lanes); s0+i0 and s1+i1 are contiguous 72-lane (r, N) pairs.
+  (defmacro ew (name)
+    (case name
+      ((f) 0) ((h) 64) ((s0) 96) ((i0) 104) ((s1) 168) ((i1) 176)
+      ((q1) 240) ((x0) 304) ((x1) 312) (t 384)))
+
+  ;; Named offsets inside ZMM EM backward workspace d (256 lanes).
+  (defmacro ed (name)
+    (case name ((t1) 0) ((fv) 64) ((tmp) 128) ((cv) 136) (t 256)))
+
+  ;; Named offsets inside ZMM EM sufficient-statistics accumulator acc (352 lanes).
+  (defmacro ea (name)
+    (case name
+      ((sv) 0) ((sl) 64) ((see) 128) ((sey) 192) ((vl) 208) ((x0) 272) ((v0) 280) ((st) 344) (t 352)))
+
+  ;; True when any off-diagonal pair of stride-8 cov d[co..] violates 2x2 Cauchy-Schwarz PSD (overflow/underflow-safe).
+  (def- em-cs-fail? ((d &f64-vec) (co i64) (n i64) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx>= j n) (em-cs-fail? d co n (fx+ i 1) (fx+ i 2)))
+      (t (let* ((cij (f64-vec-ref d (fx+ co (fx+ (fxshl i 3) j))))
+                (cii (f64-vec-ref d (fx+ co (fx* i 9))))
+                (cjj (f64-vec-ref d (fx+ co (fx* j 9))))
+                (p (f64* cii cjj))
+                (bad (if (and (f64> p 0.0) (f64= (f64- p p) 0.0))
+                       (f64> (f64* cij cij) p)
+                       (f64> (d/ctrl-abs cij) (f64* (f64sqrt cii) (f64sqrt cjj))))))
+           (if bad t (em-cs-fail? d co n i (fx+ j 1)))))))
+
+  ;; Checks whether stride-8 smoothed cov d[co..] degraded relative to filtered tape[vo..] (all cov-degraded-ws? triggers).
+  (def- em-cov-degraded? ((tape &f64-vec) (vo i64) (d &f64-vec) (co i64) (n i64) (j i64) (mild bool)) -> bool
+    (if (fx>= j n) (and mild (em-cs-fail? d co n 0 1))
+      (let* ((k (fx* j 9)) (vv (f64-vec-ref tape (fx+ vo k))) (cv (f64-vec-ref d (fx+ co k))))
+        (if (or (f64< cv 0.0)
+                (and (f64> vv 0.0) (or (f64< cv (f64* 1.0e-7 vv)) (f64> cv (f64* 1.000000001 vv))))
+                (and (f64= vv 0.0) (f64> cv 0.0)))
+          t
+          (em-cov-degraded? tape vo d co n (fx+ j 1)
+            (or mild (and (f64> vv 0.0) (f64< cv (f64* 0.02 vv)))))))))
+
+  ;; Accumulates 1 row of e * e^T into stride-8 acc[doff + 0..7] via single-latch ZMM loop.
+  (def- rank1-row8 ((acc !f64-vec) (e &f64-vec) (doff i64) (eoff i64) (er f64) (j i64)) -> !f64-vec
+    (if (fx>= j 8) acc
+      (let ((z (f64+ (f64-vec-ref acc (fx+ doff j)) (f64* (f64-vec-ref e (fx+ eoff j)) er))))
+        (rank1-row8 (f64-vec-set acc (fx+ doff j) z) e doff eoff er (fx+ j 1)))))
+
+  ;; Dot product of two length-8 stride-1 spans (cols 6..7 are zero for n=6, private unboxed f64).
+  (def- em-dot8 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64)) -> f64
+    (let* ((a7 (f64-vec-ref a (fx+ ao 7))) (b7 (f64-vec-ref b (fx+ bo 7)))
+           (s0 (f64+ (f64+ (f64* (f64-vec-ref a ao) (f64-vec-ref b bo))
+                           (f64* (f64-vec-ref a (fx+ ao 1)) (f64-vec-ref b (fx+ bo 1))))
+                     (f64+ (f64* (f64-vec-ref a (fx+ ao 2)) (f64-vec-ref b (fx+ bo 2)))
+                           (f64* (f64-vec-ref a (fx+ ao 3)) (f64-vec-ref b (fx+ bo 3))))))
+           (s1 (f64+ (f64+ (f64* (f64-vec-ref a (fx+ ao 4)) (f64-vec-ref b (fx+ bo 4)))
+                           (f64* (f64-vec-ref a (fx+ ao 5)) (f64-vec-ref b (fx+ bo 5))))
+                     (f64+ (f64* (f64-vec-ref a (fx+ ao 6)) (f64-vec-ref b (fx+ bo 6)))
+                           (f64* a7 b7)))))
+      (f64+ s0 s1)))
+
+  ;; Computes e[r] = x_next[r] - dot(F[r], x_cur) into d[ed tmp + r] for r = 0..n-1.
+  (def- em-proc-err ((d !f64-vec) (w &f64-vec) (xn i64) (xc i64) (r i64) (n i64)) -> !f64-vec
+    (if (fx>= r n) d
+      (let ((er (f64- (f64-vec-ref w (fx+ xn r)) (em-dot8 w (fx+ (ew f) (fxshl r 3)) w xc))))
+        (em-proc-err (f64-vec-set d (fx+ (ed tmp) r) er) w xn xc (fx+ r 1) n))))
+
+  ;; Accumulates S_ee += e * e^T for rows r = 0..n-1 into stride-8 acc[ea see].
+  (def- em-acc-ee ((acc !f64-vec) (d &f64-vec) (r i64) (n i64)) -> !f64-vec
+    (if (fx>= r n) acc
+      (em-acc-ee (rank1-row8 acc d (fx+ (ea see) (fxshl r 3)) (ed tmp) (f64-vec-ref d (fx+ (ed tmp) r)) 0)
+        d (fx+ r 1) n)))
+
+  ;; Accumulates 1 row of 4x4 ey * ey^T into acc[s..s+3] (compact loop, < 400 B Wasm).
+  (def- acc-ey-row ((acc !f64-vec) (s i64) (er f64) (e0 f64) (e1 f64) (e2 f64) (e3 f64)) -> !f64-vec
+    (let* ((z3 (f64+ (f64-vec-ref acc (fx+ s 3)) (f64* er e3)))
+           (z0 (f64+ (f64-vec-ref acc s) (f64* er e0)))
+           (z1 (f64+ (f64-vec-ref acc (fx+ s 1)) (f64* er e1)))
+           (z2 (f64+ (f64-vec-ref acc (fx+ s 2)) (f64* er e2))))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc (fx+ s 3) z3) (fx+ s 2) z2) (fx+ s 1) z1) s z0)))
+
+  ;; Accumulates S_ey += ey * ey^T for 4x4 observation residual ey = y[off..+3] - H * x_cur into acc[ea sey].
+  (def- em-acc-ey4 ((acc !f64-vec) (w &f64-vec) (y f64-vec) (off i64) (xc i64)) -> !f64-vec
+    (let* ((e0 (f64- (f64-vec-ref y off) (em-dot8 w (ew h) w xc)))
+           (e1 (f64- (f64-vec-ref y (fx+ off 1)) (em-dot8 w (fx+ (ew h) 8) w xc)))
+           (e2 (f64- (f64-vec-ref y (fx+ off 2)) (em-dot8 w (fx+ (ew h) 16) w xc)))
+           (e3 (f64- (f64-vec-ref y (fx+ off 3)) (em-dot8 w (fx+ (ew h) 24) w xc)))
+           ((a1 !f64-vec) (acc-ey-row (acc-ey-row acc (ea sey) e0 e0 e1 e2 e3) (fx+ (ea sey) 4) e1 e0 e1 e2 e3)))
+      (acc-ey-row (acc-ey-row a1 (fx+ (ea sey) 8) e2 e0 e1 e2 e3) (fx+ (ea sey) 12) e3 e0 e1 e2 e3)))
+
+  ;; Cold status setter for zmm-em-bwd (eliminates 3 duplicate COW/bounds blocks in Wasm32).
+  (def- em-set-st ((acc !f64-vec) (v f64)) -> !f64-vec (f64-vec-set acc (ea st) v))
+
+  ;; Fused 512-bit ZMM backward De Jong-Koopman + M-step sufficient-statistics loop (zero means/covs/lags allocation).
+  ;; Uses the exact identity lag_t = F V_t - P_{t+1} (N_{t+1} F V_t), saving 1 matmul/frame; writes acc[ea st] = 0/1/2.
+  (def- zmm-em-bwd ((tape &f64-vec) (y f64-vec) (cwidth i64) (n i64) (fit-q bool) (fit-r bool)
+                    (i i64) (last i64) (cur i64) (w !f64-vec) (d !f64-vec) (t0b !f64-vec) (acc !f64-vec)) -> !f64-vec
+    (if (fx< i 0) (em-set-st acc 0.0)
+      (let* ((lanes (fxshl n 3)) (n8 (fx= n 8)) (nxt (fx- 1 cur))
+             (sc (if (fx= cur 0) (ew s0) (ew s1))) (nsc (if (fx= cur 0) (ew s1) (ew s0)))
+             (inf (if (fx= cur 0) (ew i0) (ew i1))) (ninf (if (fx= cur 0) (ew i1) (ew i0)))
+             (xc (if (fx= cur 0) (ew x0) (ew x1))) (xn (if (fx= cur 0) (ew x1) (ew x0)))
+             (tbase (fx* i cwidth)) (boff (fx+ tbase (fx+ 8 lanes)))
+             (voff (fx+ boff 8)) (loff (fx+ voff lanes)) (goff (fx+ loff lanes)) (uoff (fx+ goff 8))
+             ((d1 !f64-vec) (sc/ssm-row-s8 d w tape (ed tmp) sc loff n))
+             ((w1 !f64-vec) (sc/ssm-vadd8 w tape d1 nsc goff (ed tmp)))
+             ((d2 !f64-vec) (sc/ssm-mm-at-s8 d1 tape w1 (ed t1) loff inf n))
+             ((w2 !f64-vec) (sc/ssm-mm-s8 w1 d2 tape (ew q1) (ed t1) loff n))
+             ((t1 !f64-vec) (sc/ssm-vadd t0b tape w2 0 uoff (ew q1) lanes))
+             ((d3 !f64-vec) (sc/ssm-trans-s8 d2 t1 (ed cv) 0 n))
+             ((w3 !f64-vec) (sc/ssm-sym-avg w2 t1 d3 ninf 0 (ed cv) lanes))
+             ((d4 !f64-vec) (sc/ssm-mm-s8 d3 w3 tape (ed fv) (ew f) voff n)))
+        (if (fx= i last)
+          (let* (((w4 !f64-vec) (sc/ssm-vcopy w3 tape xc boff 8))
+                 ((d5 !f64-vec) (sc/ssm-vcopy d4 tape (ed cv) voff lanes)))
+            (if (not (and (sc/ssm-span-finite? w4 nsc 0 (fx+ 8 lanes))
+                          (sc/ssm-span-finite? w4 xc 0 n) (sc/ssm-span-finite? d5 (ed cv) 0 lanes)))
+              (em-set-st acc 1.0)
+              (let* (((a1 !f64-vec) (sc/ssm-vcopy (sc/ssm-vcopy acc d5 (ea sv) (ed cv) lanes) d5 (ea vl) (ed cv) lanes))
+                     ((a2 !f64-vec) (if fit-r (em-acc-ey4 a1 w4 y (fxshl i 2) xc) a1))
+                     ((a3 !f64-vec) (if (fx= i 0) (sc/ssm-vcopy (sc/ssm-vcopy a2 w4 (ea x0) xc 8) d5 (ea v0) (ed cv) lanes) a2)))
+                (zmm-em-bwd tape y cwidth n fit-q fit-r (fx- i 1) last nxt w4 d5 t1 a3))))
+          (let* ((pnext (fx+ (fx+ tbase cwidth) 8))
+                 ((t2 !f64-vec) (sc/ssm-row-s8 t1 w3 d4 0 sc (ed fv) n))
+                 ((w4 !f64-vec) (sc/ssm-vadd8 w3 tape t2 xc boff 0))
+                 ((t3 !f64-vec) (sc/ssm-mm-s8 t2 w4 d4 0 inf (ed fv) n))
+                 ((w5 !f64-vec) (sc/ssm-mm-at-s8 w4 d4 t3 (ew q1) (ed fv) 0 n))
+                 ((d5 !f64-vec) (sc/ssm-mm-s8 d4 tape t3 (ed t1) pnext 0 n))
+                 ((t4 !f64-vec) (sc/ssm-vsub t3 tape w5 0 voff (ew q1) lanes))
+                 ((w6 !f64-vec) (sc/ssm-trans-s8 w5 t4 (ew q1) 0 n))
+                 ((d6 !f64-vec) (sc/ssm-sym-avg d5 t4 w6 (ed cv) 0 (ew q1) lanes))
+                 ((t5 !f64-vec) (sc/ssm-vsub t4 d6 d6 0 (ed fv) (ed t1) lanes)))
+            (cond
+              ((not (and (sc/ssm-span-finite? w6 nsc 0 (fx+ 8 lanes))
+                         (sc/ssm-span-finite? w6 xc 0 n) (sc/ssm-span-finite? d6 (ed cv) 0 lanes)
+                         (sc/ssm-span-finite? t5 0 0 lanes)))
+               (em-set-st acc 1.0))
+              ((em-cov-degraded? tape voff d6 (ed cv) n 0 nil)
+               (em-set-st acc 2.0))
+              (t (let* (((a1 !f64-vec) (sc/ssm-vadd-in! acc d6 (ea sv) (ed cv) lanes))
+                        ((d7 !f64-vec) (if fit-q (em-proc-err d6 w6 xn xc 0 n) d6))
+                        ((a2 !f64-vec) (if fit-q (em-acc-ee (sc/ssm-vadd-in! a1 t5 (ea sl) 0 lanes) d7 0 n) a1))
+                        ((a3 !f64-vec) (if fit-r (em-acc-ey4 a2 w6 y (fxshl i 2) xc) a2))
+                        ((a4 !f64-vec) (if (fx= i 0) (sc/ssm-vcopy (sc/ssm-vcopy a3 w6 (ea x0) xc 8) d7 (ea v0) (ed cv) lanes) a3)))
+                   (zmm-em-bwd tape y cwidth n fit-q fit-r (fx- i 1) last nxt w6 d7 t5 a4)))))))))
+
+  ;; Unpacks a stride-8 n x n block from acc[off] into a fresh tight n*n f64-vec.
+  (def- unpack-acc-mat ((acc &f64-vec) (off i64) (n i64)) -> f64-vec
+    (if (fx= n 8) (sc/ssm-vcopy (f64-vec-make 64 0.0) acc 0 off 64)
+      (sc/ssm-pack-s8-to-tight (f64-vec-make 36 0.0) acc 0 off 6 6 0)))
+
+  ;; Computes the complete-data M-step proposal from accumulated sufficient statistics (linearity refactor: F and H multiplied once).
+  (def- zmm-mstep-data ((m k/SsmData) (acc &f64-vec) (fix u8-vec) (t0 i64)) -> k/SsmData
+    (let* ((n (at m 0)) (f (at m 2)) (h (at m 3)) (tr (fx- t0 1))
+           (fit-q (and (fx> tr 0) (not (set? fix 2)))) (fit-r (not (set? fix 3)))
+           (sv-all (unpack-acc-mat acc (ea sv) n))
+           (v0 (unpack-acc-mat acc (ea v0) n))
+           (q (if (not fit-q) (at m 4)
+                (let* ((vl (unpack-acc-mat acc (ea vl) n))
+                       (sv0 (d/mat-sub sv-all vl)) (sv1 (d/mat-sub sv-all v0))
+                       (slag (unpack-acc-mat acc (ea sl) n)) (see (unpack-acc-mat acc (ea see) n))
+                       (fv0ft (d/mat-mul-t (d/mat-mul f sv0 n n n) f n n n))
+                       (lf (d/mat-mul-t slag f n n n))
+                       (qsum (f64-vec-add (d/mat-sub (d/mat-sub (f64-vec-add sv1 fv0ft) lf) (d/mat-trans lf n n)) see)))
+                  (d/mat-symmetrize (d/mat-scale qsum (f64/ 1.0 (f64 tr))) n))))
+           (rr (if (not fit-r) (at m 5)
+                 (let* ((hvht (d/mat-mul-t (d/mat-mul h sv-all 4 n n) h 4 n 4))
+                        (sey (sc/ssm-vcopy (f64-vec-make 16 0.0) acc 0 (ea sey) 16)))
+                   (d/mat-symmetrize (d/mat-scale (f64-vec-add hvht sey) (f64/ 1.0 (f64 t0))) 4))))
+           (x0 (sc/ssm-vcopy (f64-vec-make n 0.0) acc 0 (ea x0) n))
+           (a (if (set? fix 4) (at m 6) x0))
+           (delta (d/mat-sub a x0))
+           (p0 (if (set? fix 5) (at m 7) (second delta delta v0 n n))))
+      (vec n 4 f h q rr a (d/mat-symmetrize p0 n))))
+
+  ;; Fills remaining EM log-likelihood history slots [i..iters] with plateau value ll.
+  (def- fill-history ((h !f64-vec) (i i64) (iters i64) (ll f64)) -> f64-vec
+    (if (fx> i iters) h (fill-history (f64-vec-set h i ll) (fx+ i 1) iters ll)))
+
+  ;; Loop-invariant configuration for ZMM EM: (y, mask, t0, cwidth, fix, lim, cap, iters).
+  (type ZmmEmCfg (tuple f64-vec u8-vec i64 i64 u8-vec k/SsmLimits i64 i64))
+
+  ;; Runs one ZMM EM backward sufficient-statistics pass over a compact stride-8 tape, borrowing tape read-only.
+  (def- run-zmm-em-bwd ((tape &f64-vec) (data k/SsmData) (y f64-vec) (t0 i64) (cwidth i64) (fix u8-vec)) -> f64-vec
+    (let* ((n (at data 0)) (fit-q (and (fx> t0 1) (not (set? fix 2)))) (fit-r (not (set? fix 3)))
+           ((w0 !f64-vec) (if (fx= n 8)
+                            (sc/ssm-vcopy (sc/ssm-vcopy (f64-vec-make 384 0.0) (at data 2) (ew f) 0 64)
+                              (at data 3) (ew h) 0 32)
+                            (sc/ssm-load-tight-to-s8
+                              (sc/ssm-load-tight-to-s8 (f64-vec-make 384 0.0) (at data 2) (ew f) 0 6 6 0)
+                              (at data 3) (ew h) 0 4 6 0))))
+      (zmm-em-bwd tape y cwidth n fit-q fit-r (fx- t0 1) (fx- t0 1) 0
+        w0 (f64-vec-make 256 0.0) (f64-vec-make 64 0.0) (f64-vec-make 352 0.0))))
+
+  ;; Evaluates a fallback RTS smoother candidate when zero-noise or cov degradation occurs; returns (Some sm) if >= ll.
+  (def- try-fallback-sm ((cand-m k/SsmModel) (y f64-vec) (mask u8-vec) (t0 i64) (lim k/SsmLimits) (ll f64))
+      -> (r/Option s/SsmSmooth)
+    (match (s/ssm-rts-smooth cand-m y mask t0 lim)
+      ((r/Err _) (r/None))
+      ((r/Ok sm) (if (f64< (at sm 0) ll) (r/None) (r/Some sm)))))
+
+  ;; Strictly self-tail-recursive ZMM EM loop fusing M-step proposal and backtracking accept (O(1) stack on Wasm32).
+  ;; tries == 0 starts iteration i; tries > 0 tests blended candidate at step; tries < 0 fills plateau history and exits.
+  (def- zmm-em-loop ((cfg ZmmEmCfg) (model k/SsmModel) (data k/SsmData) (ll f64) (acc f64-vec)
+                     (prop k/SsmData) (step f64) (tries i64) (i i64) (tape !f64-vec) (history !f64-vec))
+      -> (r/Result SsmEm str)
+    (let ((y (at cfg 0)) (mask (at cfg 1)) (t0 (at cfg 2)) (cwidth (at cfg 3))
+          (fix (at cfg 4)) (lim (at cfg 5)) (cap (at cfg 6)) (iters (at cfg 7)))
+      (cond
+        ((fx< tries 0)
+         (let (((z SsmEm) (vec model (fill-history history (fx+ i 1) iters ll)))) (r/Ok z)))
+        ((fx= tries 0)
+         (let (((h1 !f64-vec) (f64-vec-set history i ll)))
+           (if (fx= i iters)
+             (let (((z SsmEm) (vec model h1))) (r/Ok z))
+             (zmm-em-loop cfg model data ll acc (zmm-mstep-data data acc fix t0) 1.0 16 i tape h1))))
+        (t
+         (let* ((n (at data 0)) (f (at data 2)) (h (at data 3))
+                (q (blend (at data 4) (at prop 4) step (set? fix 2)))
+                (rr (blend (at data 5) (at prop 5) step (set? fix 3)))
+                (a (blend (at data 6) (at prop 6) step (set? fix 4)))
+                (p0 (blend (at data 7) (at prop 7) step (set? fix 5)))
+                (nt (if (fx= tries 1) -1 (fx- tries 1))) (ns (f64* step 0.5)))
+           (match (k/ssm-model n 4 f h q rr a p0 lim)
+             ((r/Err _) (zmm-em-loop cfg model data ll acc prop ns nt i tape history))
+             ((r/Ok cand-m)
+              (let (((cand-d k/SsmData) (vec n 4 f h q rr a p0)))
+                (if (sc/ssm-zero-noise? rr 4 0)
+                  (match (try-fallback-sm cand-m y mask t0 lim ll)
+                    ((r/None) (zmm-em-loop cfg model data ll acc prop ns nt i tape history))
+                    ((r/Some sm) (em-loop (vec cand-m cand-d sm) y mask t0 fix lim cap t (fx+ i 1) iters history)))
+                  (let* (((tape1 !f64-vec) (sc/ssm-zmm-filter-tape! n f h q rr a p0 y mask cwidth t0 tape))
+                         (st (f64-vec-ref tape1 (fx* t0 cwidth)))
+                         (ll1 (f64-vec-ref tape1 (fx+ (fx* t0 cwidth) 1))))
+                    (if (or (not (f64= st 0.0)) (f64< ll1 ll))
+                      (zmm-em-loop cfg model data ll acc prop ns nt i tape1 history)
+                      (let* ((acc1 (run-zmm-em-bwd tape1 cand-d y t0 cwidth fix))
+                             (bst (f64-vec-ref acc1 (ea st))))
+                        (cond
+                          ((f64= bst 0.0)
+                           (zmm-em-loop cfg cand-m cand-d ll1 acc1 cand-d 1.0 0 (fx+ i 1) tape1 history))
+                          ((f64= bst 1.0)
+                           (zmm-em-loop cfg model data ll acc prop ns nt i tape1 history))
+                          (t (match (try-fallback-sm cand-m y mask t0 lim ll)
+                               ((r/None) (zmm-em-loop cfg model data ll acc prop ns nt i tape1 history))
+                               ((r/Some sm) (em-loop (vec cand-m cand-d sm) y mask t0 fix lim cap t (fx+ i 1) iters history)))))))))))))))))
+
+  ;; Entry point for the zero-alloc ZMM EM path (complete data, p=4, n in {6,8}, fixed F and H, positive R diag).
+  (def- zmm-em-start ((source k/SsmModel) (data k/SsmData) (y f64-vec) (mask u8-vec) (t0 i64) (fix u8-vec)
+                      (iters i64) (cap i64) (lim k/SsmLimits)) -> (r/Result SsmEm str)
+    (let* ((n (at data 0)) (cwidth (fx+ 24 (fx* 4 (fxshl n 3))))
+           ((tape !f64-vec) (sc/ssm-zmm-filter-tape! n (at data 2) (at data 3) (at data 4) (at data 5)
+                              (at data 6) (at data 7) y mask cwidth t0 (f64-vec-make (fx+ (fx* t0 cwidth) 2) 0.0)))
+           (st (f64-vec-ref tape (fx* t0 cwidth))))
+      (if (not (f64= st 0.0))
+        (r/Err (sc/ssm-err-msg (cond ((f64= st 1.0) 1) ((f64= st 2.0) 2) ((f64= st 3.0) 3) (t 4))))
+        (let* ((ll0 (f64-vec-ref tape (fx+ (fx* t0 cwidth) 1)))
+               (acc0 (run-zmm-em-bwd tape data y t0 cwidth fix))
+               (bst (f64-vec-ref acc0 (ea st))))
+          (cond
+            ((f64= bst 0.0)
+             (let (((cfg ZmmEmCfg) (vec y mask t0 cwidth fix lim cap iters)))
+               (zmm-em-loop cfg source data ll0 acc0 data 1.0 0 0 tape (f64-vec-make (fx+ iters 1) 0.0))))
+            ((f64= bst 1.0) (r/Err "ssm: state smoother overflow"))
+            (t (match (s/ssm-rts-smooth source y mask t0 lim)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok sm) (em-loop (vec source data sm) y mask t0 fix lim cap t 0 iters (f64-vec-make (fx+ iters 1) 0.0))))))))))
+
   ;; Fits observed-data Gaussian likelihood by exact EM with complete-data augmentation for missing observations.
   (def (ssm-em-fit m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (fix u8-vec) (iters int) (limits l)) -> (r/Result SsmEm str)
     (match (k/ssm-budget limits)
@@ -389,11 +617,22 @@
                (match (copy-model data lim)
                  ((r/Err e) (r/Err e))
                  ((r/Ok source)
-                  (match (s/ssm-rts-smooth source y mask steps lim)
-                    ((r/Err e) (r/Err e))
-                    ((r/Ok sm)
-                     (em-loop (vec source data sm) y mask steps fix lim (at b 0) (complete? mask 0 (u8-vec-len mask))
-                       0 iters (f64-vec-make (fx+ iters 1) 0.0))))))))))))))
+                  (let* ((n (at data 0)) (p (at data 1)) (cap (at b 0)) (t0 (d/ctrl-lane steps))
+                         (full (complete? mask 0 (u8-vec-len mask)))
+                         (fwidth (fx+ (fx* 3 n) (fx+ (fx* 4 (fx* n n)) (fx+ (fx* n p) (fx+ (fx* p p) p)))))
+                         (cwidth (fx+ 24 (fx* 4 (fxshl n 3)))))
+                    (if (and full (fx= p 4) (or (fx= n 8) (fx= n 6)) (set? fix 0) (set? fix 1)
+                             (not (sc/ssm-zero-noise? (at data 5) 4 0))
+                             (sc/ssm-series-valid? y mask steps p fwidth cap (at b 2))
+                             (fx>= (d/ctrl-checked-mul 24 (fx* n n) cap) 0)
+                             (fx>= (d/ctrl-checked-mul 1 2560 cap) 0)
+                             (let ((cl (d/ctrl-checked-mul t0 cwidth cap))) (and (fx>= cl 0) (fx<= (fx+ cl 2) cap))))
+                      (zmm-em-start source data y mask t0 fix (d/ctrl-lane iters) cap lim)
+                      (match (s/ssm-rts-smooth source y mask steps lim)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok sm)
+                         (em-loop (vec source data sm) y mask steps fix lim cap full
+                           0 iters (f64-vec-make (fx+ iters 1) 0.0))))))))))))))))
 
   ;; A diffuse structural system with zero finite initialization and a selected diagonal Q basis.
   (type Structure (tuple i64 i64 f64-vec f64-vec f64-vec f64-vec f64-vec sym))
