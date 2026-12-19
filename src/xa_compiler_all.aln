@@ -310047,7 +310047,7 @@ BJ U2 ^ !BJ0 xA8w
               ""))
         (adapt-nur
           (if (not (and emb-p adapt-p)) ""
-            (let ((lim (if (> max-b 0) (str max-b) (if imp-p "(shl (call \"rt_wasm_memory_size\") 16)" ""))))
+            (let ((lim (or (and (> max-b 0) (str max-b)) (and imp-p "(shl (call \"rt_wasm_memory_size\") 16)") "")))
               (cat "(if (and (!= ns 0) (u< (- ne ns) 1048576) (>= (tc-load gc-minor-cnt) 8)) (let* ((al i64 (tc-load gc-bytes-alloc)) "
                    (if (equal lim "") "(cap i64 1048576)"
                      (cat "(lim_b i64 " lim ") (res3 i64 (+ live_o (shl live_o 1))) (used0 i64 (+ (sym-addr \"rt_wasm_mmap_base\") res3)) (avail i64 (if (and (u>= res3 live_o) (u>= used0 res3) (u> lim_b used0)) (- lim_b used0) 0)) (mc i64 (and (shr avail 3) -65536)) (cap i64 (if (u< mc 1048576) mc 1048576))"))
@@ -310589,32 +310589,30 @@ BJ U2 ^ !BJ0 xA8w
     "rt_w1d_byte_str_init_ng" "rt_b_string_ref" "rt_w1d_substring_sb" "rt_w1d_substring_clamp"
     "rt_b_substring" "rt_w1d_copy_to_str"))
 
-;; Collect routine forms matching `eb-names` or `byte-str-names` into a name -> form map for zero-bloat Wasm32 pruning.
-(def- xa-be-wasm-eb-collect-forms (forms acc)
+;; Collect routine forms matching `eb-names` or (when `compact-p`) `byte-str-names`, expanding lazy shells once.
+(def- xa-be-wasm-eb-collect-forms (forms compact-p acc cache)
   (if (null forms) acc
     (let ((f (car forms)))
-      (xa-be-wasm-eb-collect-forms (cdr forms)
-        (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine") (pairp (cdr f)) (stringp (nth 1 f))
-                 (or (xa-tgt-impl-has-p (xa-be-wasm-eb-names) (nth 1 f))
-                     (xa-tgt-impl-has-p (xa-be-wasm-byte-str-names) (nth 1 f))))
-          (put acc (nth 1 f) f) acc)))))
+      (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine") (pairp (cdr f)) (stringp (nth 1 f))
+               (or (xa-tgt-impl-has-p (xa-be-wasm-eb-names) (nth 1 f))
+                   (and compact-p (xa-tgt-impl-has-p (xa-be-wasm-byte-str-names) (nth 1 f)))))
+        (let ((ec (xa-air-rt-w1n-expand-if-lazy-cached f cache)))
+          (xa-be-wasm-eb-collect-forms (cdr forms) compact-p (put acc (nth 1 f) (car ec)) (cdr ec)))
+        (xa-be-wasm-eb-collect-forms (cdr forms) compact-p acc cache)))))
 
 ;; Produce stripped Wasm32 overrides for shared routines containing kind-64/96 / code-22/23 arms or static `rt_d_byte_strs`.
 (def- xa-be-wasm-eb-zero-bloat-overrides (caps eb-fmap st-base compact-p)
-  (let* ((strip-eb (not (get caps "has-ext-bytes")))
-         (strip-mb (not (get caps "has-mut-bytes")))
-         (a0 (if (or strip-eb strip-mb)
-               (xa-be-wasm-eb-zb-loop (xa-be-wasm-eb-names) eb-fmap (nth 4 st-base) strip-eb strip-mb nil nil)
-               nil)))
-    (if compact-p
-      (xa-be-wasm-eb-zb-loop (xa-be-wasm-byte-str-names) eb-fmap (nth 4 st-base) nil nil t a0)
-      a0)))
+  (let* ((strip-eb (not (get caps "has-ext-bytes"))) (strip-mb (not (get caps "has-mut-bytes")))
+         (a0 (if (or strip-eb strip-mb) (xa-be-wasm-eb-zb-loop (xa-be-wasm-eb-names) eb-fmap (nth 4 st-base) strip-eb strip-mb nil nil nil) nil)))
+    (if compact-p (xa-be-wasm-eb-zb-loop (xa-be-wasm-byte-str-names) eb-fmap (nth 4 st-base) nil nil t nil a0) a0)))
 
 ;; Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
-(def- xa-be-wasm-eb-zb-loop (nms base-fmap ovrmap strip-eb strip-mb bs-p acc)
+(def- xa-be-wasm-eb-zb-loop (nms base-fmap ovrmap strip-eb strip-mb bs-p cache acc)
   (if (null nms) acc
-    (let* ((nm (car nms)) (f0 (get ovrmap nm)) (f (if (null f0) (get base-fmap nm) f0)))
-      (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap strip-eb strip-mb bs-p
+    (let* ((nm (car nms)) (f0 (get ovrmap nm))
+           (ec (if (null f0) nil (xa-air-rt-w1n-expand-if-lazy-cached f0 cache)))
+           (f (if (null f0) (get base-fmap nm) (car ec))))
+      (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap strip-eb strip-mb bs-p (if (null f0) cache (cdr ec))
         (if (null f) acc (cons (xa-be-wasm-strip-eb-expr f strip-eb strip-mb bs-p) acc))))))
 
 ;; Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
@@ -310834,7 +310832,7 @@ BJ U2 ^ !BJ0 xA8w
          (base-roots (if (and (not (null cmod)) (xa-cmod-otel-p cmod))
                        (xa-append-fast '("rt_otel_unwind_to_depth" "rt_otel_wasm_act_bump" "rt_otel_wasm_restore_imp" "rt_otel_wasm_idle_exit") base-roots0)
                        base-roots0))
-         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base1 base-roots td bclo-tbl compact-p o2-p (xa-be-wasm-eb-collect-forms forms (map)) ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p))
+         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base1 base-roots td bclo-tbl compact-p o2-p (xa-be-wasm-eb-collect-forms forms compact-p (map) nil) ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p))
          (caps (nth 0 fp)) (vis (nth 1 fp))
          (st (nth 2 fp))
          (dr (xa-air-rt-split-mod-items forms nil nil))
