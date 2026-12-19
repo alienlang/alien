@@ -158,8 +158,66 @@
                         (fx>= (string-find (at r-lh1c 1) "288230379542081989" 0) 0)))))
     (and ok-h1 ok-h2 ok-m1 ok-nh1 ok-nm1 ok-nl1 ok-lh1)))
 
+;; Build the exact 6,144-byte static `rt_d_byte_strs` payload (256 x 24-byte 1-byte Alien strings).
+(def- aos-byte-strs-blob ((b i64) (sb !strbuf)) -> str
+  (if (fx>= b 256)
+    (strbuf-to-str sb)
+    (aos-byte-strs-blob (fx+ b 1) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb 6160) 1) b))))
+
+;; Verify `--wasm-compact` and `--wasm-embedded` rewrite lazy `(parse-s ...)` byte-string routines (`rt_b_bytes_byte`,
+;; `rt_w1d_bytes_byte_slow`, `rt_b_bytes_from_tvec`) away from the 6 KiB static `rt_d_byte_strs` blob onto lazy BSS
+;; `rt_wasm_byte_tab` with live Node parity and unstripped symbol-presence guards against vacuous DCE.
+(def- aos-check-wasm-compact-byte-tab ((tmp str) (nd (? str))) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/wasm_byte_tab.aln"))
+         (w-std (cat tmp "/wasm_byte_tab_std.wasm"))
+         (w-cmp (cat tmp "/wasm_byte_tab_cmp.wasm"))
+         (w-dbg (cat tmp "/wasm_byte_tab_cmp_names.wasm"))
+         (w-emb (cat tmp "/wasm_byte_tab_emb.wasm"))
+         (code (cat "(def main () !io\n"
+                    "  (let* ((a (bytes-byte 65))\n"
+                    "         (b (bytes-byte (+ 1152921504606846976 66)))\n"
+                    "         (u (u8-vec-make 3 67))\n"
+                    "         (c (bytes-from-tvec u 1 1))\n"
+                    "         (d (string-ref \"XYZ\" 1))\n"
+                    "         (e (sub \"PQR\" 2 3))\n"
+                    "         (z (bytes-byte 0))\n"
+                    "         (hi (bytes-byte 255)))\n"
+                    "    (print (cat a b c d e \":\" (str (char-code z)) \":\" (str (char-code hi))))))\n"))
+         (_ (write-file src code))
+         (c-std (sh/exec-cmd (list "./build/alien" "-O1" "--target" "wasm32" "--file" src "--out-obj" w-std) ""))
+         (c-cmp (sh/exec-cmd (list "./build/alien" "-O1" "--target" "wasm32-web" "--wasm-strip" "--wasm-compact"
+                                   "--wasm-no-eh" "--wasm-no-tail-call" "--file" src "--out-obj" w-cmp) ""))
+         (c-dbg (sh/exec-cmd (list "./build/alien" "-O1" "--target" "wasm32-web" "--wasm-compact"
+                                   "--wasm-no-eh" "--wasm-no-tail-call" "--file" src "--out-obj" w-dbg) ""))
+         (c-emb (sh/exec-cmd (list "./build/alien" "-O1" "--target" "wasm32-web" "--wasm-embedded"
+                                   "--file" src "--out-obj" w-emb) ""))
+         (blob (sub (aos-byte-strs-blob 0 (strbuf-new 6144)) 0 6137))
+         (b-std (if (= (at c-std 0) 0) (read-file w-std) ""))
+         (b-cmp (if (= (at c-cmp 0) 0) (read-file w-cmp) ""))
+         (b-dbg (if (= (at c-dbg 0) 0) (read-file w-dbg) ""))
+         (b-emb (if (= (at c-emb 0) 0) (read-file w-emb) ""))
+         (ok-blob (aos-check "Wasm32 --wasm-compact/--wasm-embedded omit 6 KiB rt_d_byte_strs across live parse-s byte routines"
+                    (and (= (at c-std 0) 0) (= (at c-cmp 0) 0) (= (at c-dbg 0) 0) (= (at c-emb 0) 0)
+                         (fx= (len blob) 6137)
+                         (fx>= (string-find b-std blob 0) 0)
+                         (fx< (string-find b-cmp blob 0) 0)
+                         (fx< (string-find b-dbg blob 0) 0)
+                         (fx< (string-find b-emb blob 0) 0)
+                         (fx>= (string-find b-dbg "rt_wasm_byte_tab" 0) 0)
+                         (fx>= (string-find b-dbg "rt_b_bytes_byte" 0) 0)
+                         (fx>= (string-find b-dbg "rt_w1d_bytes_byte_slow" 0) 0)
+                         (fx>= (string-find b-dbg "rt_b_bytes_from_tvec" 0) 0))))
+         (ok-run (if (null nd)
+                   (aos-skip "Wasm32 --wasm-compact/--wasm-embedded lazy BSS byte-table runtime parity" "node")
+                   (aos-check "Wasm32 std, --wasm-compact & --wasm-embedded byte-table parity under node"
+                     (and (= (at c-std 0) 0) (= (at c-cmp 0) 0) (= (at c-emb 0) 0)
+                          (aos-run-wasm nd w-std "ABCYR:0:255")
+                          (aos-run-wasm nd w-cmp "ABCYR:0:255")
+                          (aos-run-wasm nd w-emb "ABCYR:0:255"))))))
+    (and ok-blob ok-run)))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
-(def- aos-run-lanes ((tmp str)) -> bool (!io !fs-ro !exec !try)
+(def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
          (want (aos-line1 (sh/read-file-or "tests/regress/awfy_opt_soundness.expected" "")))
          (b1 (cat tmp "/snd_o1"))
@@ -203,8 +261,9 @@
          (ok-im3 (aos-check-image "bench/perf_guard/awfy/Queens.aln" "queens_img" tmp))
          (ok-cg (aos-check-codegen tmp (sh/which "objdump")))
          (ok-avx (aos-check-avx-mir-guards))
-         (ok-rt (aos-check-rt-tables (list "x86-64" "aarch64" "wasm32" "windows"))))
-    (and ok-o1 ok-o2 ok-gc ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-rt)))
+         (ok-rt (aos-check-rt-tables (list "x86-64" "aarch64" "wasm32" "windows")))
+         (ok-wbt (aos-check-wasm-compact-byte-tab tmp nd)))
+    (and ok-o1 ok-o2 ok-gc ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-rt ok-wbt)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
