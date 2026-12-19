@@ -1043,7 +1043,7 @@
            (css-all (if (fx= (len css-raw) 0) "" (w12/css-eval-media-sheets css-raw vw vh dark)))
            (sheet (if (fx= (len css-all) 0) (css/make-csssheet nil nil (map)) (css/css-parse-stylesheet-forgiving css-all vw dark lims)))
            (has-rs (not (null (css/csssheet-rules sheet))))
-           (buckets (if has-rs (ws/bucketize-rules (css/csssheet-rules sheet)) (ws/empty-rulebuckets)))
+           (buckets (if has-rs (ws/bucketize-rules-doc (css/csssheet-rules sheet) hdoc lims) (ws/empty-rulebuckets)))
            (pol (u/make-urlpolicy t nil nil 524288))
            (base (match (u/sec-url-parse (ws/trim base-url) pol) ((res/Ok su) su) ((res/Err _) nil)))
            (base-canon (if (null base) "" (u/safeurl-canonical base)))

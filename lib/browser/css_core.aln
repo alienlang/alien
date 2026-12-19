@@ -13,10 +13,11 @@
           css-selector-matches-elem? css-ws? css-strip-comments css-trim-l css-trim-r css-trim css-side-idx
           css-milli css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls
           css-flatten-rules-decls css-rules-vkey
-          css-elem-candidates css-collect-matched-rules)
+          css-elem-candidates css-collect-matched-rules css-prematch-html-rules)
 
   (import result :as res)
   (import common_util :as _cu)
+  (import html5 :as h5)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.web_v16_sel :as w16)
@@ -1215,4 +1216,77 @@
     (elem-candidates sheet tag id-val classes))
   (def css-collect-matched-rules ((rs (list CssRule)) (tag str) (id-val str) (classes (list str))
                                   (work i64) (max-work i64)) -> (res/Result (list CssRule) str)
-    (collect-matched-rules rs tag id-val classes work max-work nil)))
+    (collect-matched-rules rs tag id-val classes work max-work nil))
+
+  ;; Pre-compiled complex rule entry `(rule . compiled-sel)` for single-pass per-document styling.
+  (def- cpx-prep ((rs (list CssRule)) (idx (map str (list (pair CssRule w16/CompiledSel)))) (sc w16/SibCache) (fl i64))
+      -> (values (map str (list (pair CssRule w16/CompiledSel))) w16/SibCache i64)
+    (if (null rs) (values idx sc fl)
+      (let* ((r (car rs)) (sel (cssrule-selector r)) (cs0 (w16/v16-compile-selector sel)))
+        (if (null cs0) (cpx-prep (cdr rs) idx sc fl)
+          (let* ((ip (w16/h5-intern-sel cs0 sc))
+                 (k (if (fx>= (bytes-find-byte sel 0 92) 0) "*" (css-rule-bucket-key (bytes-ascii-downcase sel))))
+                 (b0 (if (fx> (len k) 0) (byte k 0) 0))
+                 (fl1 (fxor fl (fxor (if (w16/h5-sel-needs-tix? sel) 1 0) (fxor (if (fx= b0 35) 2 0) (if (fx= b0 46) 4 0))))))
+            (cpx-prep (cdr rs) (put idx k (cons (cons r (car ip)) (get-or idx k nil))) (cdr ip) fl1))))))
+
+  (def- add-bkt ((idx (map str (list (pair CssRule w16/CompiledSel)))) (k str)
+                 (acc (list (pair CssRule w16/CompiledSel)))) -> (list (pair CssRule w16/CompiledSel))
+    (let ((b (get-or idx k nil))) (cond ((null b) acc) ((null acc) b) (t (append b acc)))))
+
+  (def- ws-end-cpx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ws? (byte s i)))) (ws-end-cpx s (fx+ i 1) n) i))
+
+  (def- cpx-cls-cands ((idx (map str (list (pair CssRule w16/CompiledSel)))) (s str) (i0 i64) (n i64)
+                       (seen (map str bool)) (acc (list (pair CssRule w16/CompiledSel))))
+      -> (list (pair CssRule w16/CompiledSel))
+    (let ((i (css-trim-l s i0 n)))
+      (if (fx>= i n) acc
+        (let* ((e (ws-end-cpx s i n)) (c (bytes-ascii-downcase (if (and (fx= i 0) (fx= e n)) s (sub s i e)))))
+          (if (has seen c) (cpx-cls-cands idx s e n seen acc)
+            (cpx-cls-cands idx s e n (put seen c t) (add-bkt idx (cat "." c) acc)))))))
+
+  (def- cpx-match-node ((xs (list (pair CssRule w16/CompiledSel))) (hdoc h5/HtmlDoc) (tix i64-vec) (nid i64)
+                        (work i64) (mw i64) (rem i64) (hrem i64) (sc w16/SibCache) (acc (list CssRule)))
+      -> (values (list CssRule) i64 i64 i64 w16/SibCache)
+    (cond
+      ((null xs) (values acc work rem hrem sc))
+      ((or (fx<= rem 0) (fx<= hrem 0)) (values nil work 0 0 sc))
+      ((fx>= work mw) (values nil work rem hrem sc))
+      (t (let* ((it (car xs)) (cap (let ((hc (fx+ hrem 16))) (if (fx< rem hc) rem hc)))
+                (mr (w16/h5-matches-compiled-ctx? hdoc tix nid (cdr it) cap sc))
+                (r-out (w16/mres-rem mr)) (used (fx- cap r-out)) (rem1 (fx- rem used))
+                (hrem1 (if (fx> used 16) (fx- hrem (fx- used 16)) hrem)))
+           (if (or (fx<= r-out 0) (fx<= rem1 0) (fx<= hrem1 0)) (values nil (fx+ work 1) 0 0 (w16/mres-sc mr))
+             (cpx-match-node (cdr xs) hdoc tix nid (fx+ work 1) mw rem1 hrem1 (w16/mres-sc mr)
+                             (if (w16/mres-ok mr) (cons (car it) acc) acc)))))))
+
+  (def- cpx-walk ((idx (map str (list (pair CssRule w16/CompiledSel)))) (fl i64) (hdoc h5/HtmlDoc) (tix i64-vec)
+                  (ord i64-vec) (k i64) (olen i64) (mw i64) (rem i64) (hrem i64) (sc w16/SibCache)
+                  (cm (map i64 (pair (list CssRule) i64)))) -> (map i64 (pair (list CssRule) i64))
+    (cond
+      ((or (fx<= rem 0) (fx<= hrem 0)) (map))
+      ((fx>= k olen) cm)
+      (t
+       (let* ((nid (fxshr (at ord k) 20))
+              (c1 (add-bkt idx (cat "t:" (bytes-ascii-downcase (h5/html-tag-name hdoc nid))) (get-or idx "*" nil)))
+              (c2 (if (fx= (fxand fl 2) 0) c1
+                    (match (h5/html-attr hdoc nid "id")
+                      ((res/Some idv) (if (fx= (len idv) 0) c1 (add-bkt idx (cat "#" (bytes-ascii-downcase idv)) c1))) ((res/None) c1))))
+              (cands (if (fx= (fxand fl 4) 0) c2
+                       (match (h5/html-attr hdoc nid "class")
+                         ((res/Some cls) (if (fx= (len cls) 0) c2 (cpx-cls-cands idx cls 0 (len cls) (map) c2))) ((res/None) c2)))))
+         (if (null cands) (cpx-walk idx fl hdoc tix ord (fx+ k 3) olen mw rem hrem sc cm)
+           (bind (ms wk rem1 hrem1 sc1) (cpx-match-node cands hdoc tix nid 0 mw rem hrem sc nil)
+             (if (or (fx<= rem1 0) (fx<= hrem1 0)) (map)
+               (cpx-walk idx fl hdoc tix ord (fx+ k 3) olen mw rem1 hrem1 sc1 (put cm nid (cons ms wk))))))))))
+
+  ;; Pre-match complex CSS rules once across hdoc under a two-tier per-document step budget
+  ;; (`100 * mw` = 20M total steps for large framework sheets, `10 * mw` = 2M excess steps above 16/candidate).
+  (def css-prematch-html-rules ((cpx (list CssRule)) (hdoc h5/HtmlDoc) (lims lim/BrowserLimits))
+      -> (map i64 (pair (list CssRule) i64))
+    (if (null cpx) (map)
+      (let ((mw (lim/browserlimits-max-selector-work (lim/browser-clamp-limits lims))))
+        (bind (idx sc fl) (cpx-prep cpx (map) (w16/empty-sibcache) 0)
+          (cpx-walk idx fl hdoc (w16/h5-make-tix hdoc (not (fx= (fxand fl 1) 0))) (h5/html-doc-order-raw hdoc) 0
+                    (h5/html-doc-order-len hdoc) mw (fx* mw 100) (fx* mw 10) sc (map)))))))

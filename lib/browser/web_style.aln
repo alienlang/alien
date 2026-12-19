@@ -17,7 +17,7 @@
           text-of-cap text-of text-len-cap join-css find-child isqrt cp-next
           utf8-len tabs-out sum-i take-i drop-i drop-s
             apply-decls style-index
-            bucketize-rules resolve-elem-style resolve-elem-style-vc v13-match-elem?
+            bucketize-rules bucketize-rules-doc resolve-elem-style resolve-elem-style-vc v13-match-elem?
           select-options select-default-val select-label-for select-next-val)
 
   (import html5 :as h5)
@@ -45,10 +45,11 @@
 
   ;; Split selector bucket index: avoids per-element prefix string allocations (`t:`, `#`, `.`).
   (struct RuleBuckets (univ (list RuleEntry)) (by-tag (map str (list RuleEntry))) (by-id (map str (list RuleEntry)))
-    (by-cls (map str (list RuleEntry))) (has-univ bool) (has-tag bool) (has-id bool) (has-cls bool))
+    (by-cls (map str (list RuleEntry))) (has-univ bool) (has-tag bool) (has-id bool) (has-cls bool)
+    (cm (map i64 (pair (list css/CssRule) i64))))
 
   ;; Empty selector bucket index.
-  (def empty-rulebuckets () -> RuleBuckets (make-rulebuckets nil (map) (map) (map) nil nil nil nil))
+  (def empty-rulebuckets () -> RuleBuckets (make-rulebuckets nil (map) (map) (map) nil nil nil nil (map)))
 
   ;; Sentinel for `margin: auto`.
   (def AUTO () -> i64 -9999)
@@ -1020,7 +1021,7 @@
         (let* ((n (len s)) (sc (sel-comb-scan s 0 n 0 -1 nil)))
           (if (or (fx< (car sc) 0) (cdr sc)) "" (last-anc-cls-go s 0 (car sc) 0 ""))))))
 
-  ;; Classify a compiled rule into a fast-path RuleEntry (supports 1-part, 2-part A B, and 3-part .c1 .c2 B).
+  ;; Classify a compiled rule into a fast-path RuleEntry (supports 1-part and 2-part A B; 3+ parts use pre-match).
   ;; For fast-kind=0 (complex), fast-anc2 holds the rightmost required ancestor class for exact O(1) rejection.
   (def- classify-rule ((cr css/CssRule)) -> RuleEntry
     (let* ((sel (trim (css/cssrule-selector cr)))
@@ -1046,60 +1047,48 @@
                   ((and (fx= ak 2) (fx>= bk 1) (fx<= bk 4)) (make-ruleentry am 9 "" (car (cdr a)) "" cr))
                   ((and (fx= ak 2) (or (fx= bk 5) (fx= bk 6))) (make-ruleentry am 10 bt (car (cdr a)) "" cr))
                   (t (make-ruleentry am 0 "" "" (sel-req-cls sel) cr)))))
-             ((null (cdr (cdr (cdr parts))))
-              (let* ((a1 (classify-compound (car parts)))
-                     (a2 (classify-compound (car (cdr parts))))
-                     (b (classify-compound (car (cdr (cdr parts)))))
-                     (bk (car b)) (bt (car (cdr b)))
-                     (am (sel-anc-mask sel)))
-                (cond
-                  ((and (fx= (car a1) 4) (fx= (car a2) 4) (fx>= bk 1) (fx<= bk 4))
-                   (make-ruleentry am 11 "" (cdr (cdr a1)) (cdr (cdr a2)) cr))
-                  ((and (fx= (car a1) 4) (fx= (car a2) 4) (or (fx= bk 5) (fx= bk 6)))
-                   (make-ruleentry am 12 bt (cdr (cdr a1)) (cdr (cdr a2)) cr))
-                  (t (make-ruleentry am 0 "" "" (sel-req-cls sel) cr)))))
              (t (make-ruleentry (sel-anc-mask sel) 0 "" "" (sel-req-cls sel) cr))))))))
 
-  ;; Build split selector buckets from compiled rules (uncompilable rules skipped).
-  (def- bucketize-go ((crs (list css/CssRule)) (univ (list RuleEntry))
-                      (btag (map str (list RuleEntry))) (bid (map str (list RuleEntry)))
-                      (bcls (map str (list RuleEntry)))) -> RuleBuckets
+  ;; Insert rule entry under key k (plus NUL-prefixed lowercase key when k has uppercase for quirks mode).
+  (def- put-ci-bkt ((m (map str (list RuleEntry))) (k str) (ent RuleEntry)) -> (map str (list RuleEntry))
+    (let ((m1 (put m k (cons ent (get-or m k nil)))))
+      (if (_cu/has-upper? k 0 (len k))
+        (let ((qk (cat (bytes-byte 0) (fast-lo k)))) (put m1 qk (cons ent (get-or m1 qk nil)))) m1)))
+
+  ;; Build split selector buckets from compiled rules (uncompilable rules skipped; complex rules pre-matched when hdoc != nil).
+  (def- bucketize-go ((crs (list css/CssRule)) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (quirks bool)
+                      (univ (list RuleEntry)) (btag (map str (list RuleEntry))) (bid (map str (list RuleEntry)))
+                      (bcls (map str (list RuleEntry))) (cpx (list css/CssRule))) -> RuleBuckets
     (if (null crs)
       (make-rulebuckets univ btag bid bcls
                         (not (null univ)) (fx> (len btag) 0)
-                        (fx> (len bid) 0) (fx> (len bcls) 0))
-      (let* ((cr (car crs))
-             (sel (css/cssrule-selector cr)))
+                        (fx> (len bid) 0) (fx> (len bcls) 0)
+                        (if (or (null cpx) (null hdoc)) (map) (css/css-prematch-html-rules cpx hdoc lims)))
+      (let* ((cr (car crs)) (sel (css/cssrule-selector cr)))
         (if (not (w16/v16-selector-valid? sel))
-          (bucketize-go (cdr crs) univ btag bid bcls)
-          (let* ((ent (classify-rule cr))
-                 (k (css/css-rule-bucket-key sel))
-                 (kn (len k)))
-            (cond
-              ((and (fx> kn 2) (fx= (byte k 0) 116) (fx= (byte k 1) 58))
-               (let ((tk (sub k 2 kn)))
-                 (bucketize-go (cdr crs) univ (put btag tk (cons ent (get-or btag tk nil))) bid bcls)))
-              ((and (fx> kn 1) (fx= (byte k 0) 35))
-               (let* ((ik (sub k 1 kn))
-                      (bid1 (put bid ik (cons ent (get-or bid ik nil))))
-                      (bid2 (if (_cu/has-upper? ik 0 (len ik))
-                              (let ((qk (cat (bytes-byte 0) (fast-lo ik))))
-                                (put bid1 qk (cons ent (get-or bid1 qk nil))))
-                              bid1)))
-                 (bucketize-go (cdr crs) univ btag bid2 bcls)))
-              ((and (fx> kn 1) (fx= (byte k 0) 46))
-               (let* ((ck (sub k 1 kn))
-                      (bcls1 (put bcls ck (cons ent (get-or bcls ck nil))))
-                      (bcls2 (if (_cu/has-upper? ck 0 (len ck))
-                               (let ((qk (cat (bytes-byte 0) (fast-lo ck))))
-                                 (put bcls1 qk (cons ent (get-or bcls1 qk nil))))
-                               bcls1)))
-                 (bucketize-go (cdr crs) univ btag bid bcls2)))
-              (t (bucketize-go (cdr crs) (cons ent univ) btag bid bcls))))))))
+          (bucketize-go (cdr crs) hdoc lims quirks univ btag bid bcls cpx)
+          (let* ((ent (classify-rule cr)) (fk0 (ruleentry-fast-kind ent))
+                 (is-cpx (and (not (null hdoc)) (or (fx= fk0 0) (and quirks (or (fx= fk0 7) (fx= fk0 8)))))))
+            (if is-cpx
+              (bucketize-go (cdr crs) hdoc lims quirks univ btag bid bcls (cons cr cpx))
+              (let* ((k (css/css-rule-bucket-key sel)) (kn (len k)))
+                (cond
+                  ((and (fx> kn 2) (fx= (byte k 0) 116) (fx= (byte k 1) 58))
+                   (let ((tk (sub k 2 kn)))
+                     (bucketize-go (cdr crs) hdoc lims quirks univ (put btag tk (cons ent (get-or btag tk nil))) bid bcls cpx)))
+                  ((and (fx> kn 1) (fx= (byte k 0) 35))
+                   (bucketize-go (cdr crs) hdoc lims quirks univ btag (put-ci-bkt bid (sub k 1 kn) ent) bcls cpx))
+                  ((and (fx> kn 1) (fx= (byte k 0) 46))
+                   (bucketize-go (cdr crs) hdoc lims quirks univ btag bid (put-ci-bkt bcls (sub k 1 kn) ent) cpx))
+                  (t (bucketize-go (cdr crs) hdoc lims quirks (cons ent univ) btag bid bcls cpx))))))))))
 
   ;; Selector bucket index of compiled rules paired with their fast-match tags and 56-bit ancestor bloom masks.
   (def bucketize-rules ((crs (list css/CssRule))) -> RuleBuckets
-    (bucketize-go crs nil (map) (map) (map)))
+    (bucketize-go crs nil (lim/browser-default-limits) nil nil (map) (map) (map) nil))
+
+  ;; Selector bucket index with per-document budgeted pre-matching of complex rules (shared tix + integer SibCache).
+  (def bucketize-rules-doc ((crs (list css/CssRule)) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits)) -> RuleBuckets
+    (bucketize-go crs hdoc lims (if (null hdoc) nil (fx= (h5/htmldoc-quirks hdoc) 1)) nil (map) (map) (map) nil))
 
   ;; Match a bucket's RuleEntry list against (tg, anc, anc-cls, anc-tag, hdoc, nid, quirks), respecting max-work.
   (def- match-bucket ((xs (list RuleEntry)) (tg str) (anc i64) (acls (map str i64)) (atag (map str i64))
@@ -1109,24 +1098,17 @@
       (cons acc work)
       (let* ((e (car xs))
              (fk0 (ruleentry-fast-kind e))
-             (fk (if (and quirks (or (fx= fk0 7) (fx= fk0 8) (fx= fk0 11) (fx= fk0 12))) 0 fk0))
+             (fk (if (and quirks (or (fx= fk0 7) (fx= fk0 8))) 0 fk0))
              (cr (ruleentry-cr e))
              (req (ruleentry-anc-mask e))
              (hit
                (cond
                  ((and (fx>= fk 1) (fx<= fk 4)) t)
                  ((or (fx= fk 5) (fx= fk 6)) (equal tg (ruleentry-fast-tag e)))
-                 ((fx= fk 7) (and (fx= (fxand anc req) req) (fx> (get-or acls (ruleentry-fast-sub e) 0) 0)))
-                 ((fx= fk 8) (and (fx= (fxand anc req) req) (equal tg (ruleentry-fast-tag e)) (fx> (get-or acls (ruleentry-fast-sub e) 0) 0)))
-                 ((fx= fk 9) (and (fx= (fxand anc req) req) (fx> (get-or atag (ruleentry-fast-sub e) 0) 0)))
-                 ((fx= fk 10) (and (fx= (fxand anc req) req) (equal tg (ruleentry-fast-tag e)) (fx> (get-or atag (ruleentry-fast-sub e) 0) 0)))
-                 ((or (fx= fk 11) (fx= fk 12))
-                  (if (or (not (fx= (fxand anc req) req)) (and (fx= fk 12) (not (equal tg (ruleentry-fast-tag e)))))
-                    nil
-                    (let ((d1 (get-or acls (ruleentry-fast-sub e) 0)) (d2 (get-or acls (ruleentry-fast-anc2 e) 0)))
-                      (cond ((or (fx= d1 0) (fx= d2 0)) nil)
-                            ((fx< d1 d2) t)
-                            (t (w16/h5-matches-selector? hdoc nid (css/cssrule-selector cr)))))))
+                 ((and (fx>= fk 7) (fx<= fk 10))
+                  (and (fx= (fxand anc req) req)
+                       (or (fx= (fxand fk 1) 1) (equal tg (ruleentry-fast-tag e)))
+                       (fx> (get-or (if (fx<= fk 8) acls atag) (ruleentry-fast-sub e) 0) 0)))
                  (t
                   (let ((rc (ruleentry-fast-anc2 e)))
                     (if (or (not (fx= (fxand anc req) req)) (and (not quirks) (fx> (len rc) 0) (fx= (get-or acls rc 0) 0)))
@@ -1167,7 +1149,8 @@
   (def- match-html-rules ((bk RuleBuckets) (tg str) (idv str) (cls (list str)) (anc i64)
                           (acls (map str i64)) (atag (map str i64))
                           (hdoc h5/HtmlDoc) (nid i64) (lims lim/BrowserLimits)) -> (list css/CssRule)
-    (let* ((mw (lim/browserlimits-max-selector-work lims)) (quirks (fx= (h5/htmldoc-quirks hdoc) 1))
+    (let* ((mw (lim/browserlimits-max-selector-work lims))
+           (quirks (fx= (h5/htmldoc-quirks hdoc) 1))
            (r0 (if (rulebuckets-has-univ bk) (match-bucket (rulebuckets-univ bk) tg anc acls atag hdoc nid quirks 0 mw nil) (cons nil 0)))
            (tb (if (rulebuckets-has-tag bk) (get-or (rulebuckets-by-tag bk) tg nil) nil))
            (r1 (if (null tb) r0 (match-bucket tb tg anc acls atag hdoc nid quirks (cdr r0) mw (car r0))))
@@ -1180,7 +1163,15 @@
                  r1))
            (r3 (if (and (rulebuckets-has-cls bk) (not (null cls)))
                  (match-cls-buckets (rulebuckets-by-cls bk) cls nil tg anc acls atag hdoc nid quirks (cdr r2) mw (car r2)) r2))
-           (ms (if (fx>= (cdr r3) mw) nil (car r3))))
+           (cm (rulebuckets-cm bk))
+           (ce (if (fx> (len cm) 0) (get-or cm nid (cons nil 0)) (cons nil 0)))
+           (cms (car ce))
+           (ms
+             (cond
+               ((fx>= (fx+ (cdr r3) (cdr ce)) mw) nil)
+               ((null cms) (car r3))
+               ((null (car r3)) cms)
+               (t (append cms (car r3))))))
       (if (or (null ms) (null (cdr ms))) ms (css/css-sort-rules (reverse ms) (len ms)))))
 
   ;; Add element classes to ancestor class depth map at depth d.
