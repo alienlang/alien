@@ -515,6 +515,70 @@
       (let ((j (string-find txt "\n    (block " (fx+ i 8))))
         (if (fx< j 0) (sub txt i (len txt)) (sub txt i j))))))
 
+;; Returns substring of `txt` for `(func <fn-name> ...)` up to the next `(func ` or EOF.
+(def- extract-air-fn ((txt str) (fn-name str)) -> str
+  (let* ((pat (cat "(func " fn-name " "))
+         (i (string-find txt pat 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find txt "\n  (func " (fx+ i 8))))
+        (if (fx< j 0) (sub txt i (len txt)) (sub txt i j))))))
+
+;; Returns token right after `prefix` in `s` up to the next space or `)`, or "".
+(def- tok-after ((s str) (prefix str)) -> str
+  (let ((i (string-find s prefix 0)))
+    (if (fx< i 0) ""
+      (let* ((st (fx+ i (len prefix)))
+             (sp (string-find s " " st))
+             (rp (string-find s ")" st))
+             (en (cond
+                   ((and (fx>= sp 0) (fx>= rp 0)) (if (fx< sp rp) sp rp))
+                   ((fx>= sp 0) sp)
+                   ((fx>= rp 0) rp)
+                   (t (len s)))))
+        (sub s st en)))))
+
+;; Finds the first line in `ls` containing `needle`, or "".
+(def- line-with ((ls (list str)) (needle str)) -> str
+  (cond
+    ((null ls) "")
+    ((s/contains (car ls) needle) (car ls))
+    (t (line-with (cdr ls) needle))))
+
+;; Verifies `inc2-loop__pwf` coalesces `x+1`/`x+2` checked-i32 stores via `xa-air-opt-r4-hoist-i32-rng-fn` (`lb_2` computes
+;; both checks and takes a single hot branch on `k=2` -> `lb_9` single hot store; cold `hr2b00` dispatches on the `k=1`
+;; predicate -> `hr2b10` executes the exact `k=1` cold `l.trunc` -> `l.store` -> `rt_err_i32_rng` in order).
+(def- check-inc2-k1-cold-store ((txt str)) -> bool
+  (let* ((fn-txt (extract-air-fn txt "inc2-loop__pwf"))
+         (lb2 (extract-air-blk fn-txt "lb_2"))
+         (lb9 (extract-air-blk fn-txt "lb_9"))
+         (hr-c (extract-air-blk fn-txt "hr2b00"))
+         (hr-s (extract-air-blk fn-txt "hr2b10"))
+         (c2-v (tok-after lb2 "(br "))
+         (add2-line (line-with (s/split-lines lb2) "(l.add l_4 (i 2))"))
+         (v2 (tok-after add2-line "(= ("))
+         (st2-line (line-with (s/split-lines lb9) (cat "(l.trunc (type i32) " v2 ")")))
+         (st2-v (tok-after st2-line "(= ("))
+         (p-st2 (string-find lb9 "(l.store (type i32) v (i 11) " 0))
+         (one-hot-st (and (fx>= p-st2 0) (fx< (string-find lb9 "(l.store (type i32) v (i 11) " (fx+ p-st2 1)) 0)))
+         (cond-v (tok-after hr-c "(br "))
+         (tr-line (line-with (s/split-lines hr-s) "(l.trunc (type i32) "))
+         (st-v (tok-after tr-line "(= ("))
+         (tr-v (tok-after tr-line "(l.trunc (type i32) "))
+         (p-tr (if (fx> (len tr-line) 0) (string-find hr-s tr-line 0) -1))
+         (st-pat (cat "(l.store (type i32) v (i 11) " st-v ")"))
+         (p-st (if (fx> (len st-v) 0) (string-find hr-s st-pat 0) -1))
+         (p-rt (string-find hr-s "(call.rt (sym rt_err_i32_rng))" 0)))
+    (and (fx> (len c2-v) 0) (fx> (len v2) 0) (fx> (len st2-v) 0)
+         (fx> (len cond-v) 0) (fx> (len tr-v) 0) (fx> (len st-v) 0)
+         (s/contains lb2 (cat "(= (" tr-v " i64) (l.add l_4 (i 1)))"))
+         (s/contains lb2 (cat "(= (" cond-v " b1) (l.le " tr-v " (i 2147483647)))"))
+         (s/contains lb2 (cat "(= (" c2-v " b1) (l.le " v2 " (i 2147483647)))"))
+         (s/contains lb2 (cat "(br " c2-v " lb_9 hr2b00)"))
+         one-hot-st
+         (s/contains lb9 (cat "(l.store (type i32) v (i 11) " st2-v ")"))
+         (s/contains hr-c (cat "(br " cond-v " hr2b10 "))
+         (fx>= p-tr 0) (fx> p-st p-tr) (fx> p-rt p-st))))
+
 ;; Verifies positive IR firing and negative soundness traps across alien-eval, x86-64 (-O1/-O2/GC64K), AArch64, and Wasm32.
 (def- check-core-air-opt ((alien str) (ev str) (irv str) qemu (work str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path work "core_opt.aln"))
@@ -540,8 +604,7 @@
          (o2 (s/rstrip-nl (at r2 1)))
          (og (s/rstrip-nl (at rg 1)))
          (txt (if (fx= (at ca 0) 0) (read-file air) ""))
-         (ci-c (extract-air-blk txt "_ci32_c"))
-         (ci-s (extract-air-blk txt "_ci32_s"))
+         (coal-ok (check-inc2-k1-cold-store txt))
          (f0 (report (and (fx= (at evr 0) 0) (fx> (len ref) 20) (s/contains ref "28138") (not (s/contains ref "nil"))
                           (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rg 0) 0)
                           (equal o1 ref) (equal o2 ref) (equal og ref))
@@ -551,9 +614,8 @@
                           (s/contains txt "alloc-batch-total")
                           (s/contains txt "v.movemask") (s/contains txt "l.popcnt")
                           (not (s/contains txt "attr unknown"))
-                          (s/contains ci-c "(i 1)") (s/contains ci-c "_ci32_s")
-                          (s/contains ci-s "(l.store (type i32)"))
-                     "core-air-opt positive AIR-L firing (plist batch, SIMD popcnt, clean tag0, _ci32_s k1 store) & IRV"
+                          coal-ok)
+                     "core-air-opt positive AIR-L firing (plist batch, SIMD popcnt, clean tag0, checked-i32 k1 cold store) & IRV"
                      (s/trunc (cat (at iv 1) (at iv 2)) 400 "...")))
          (f2 (if (null qemu)
                (progn (print "[SKIP] core-air-opt AArch64: qemu-aarch64 not found") 0)

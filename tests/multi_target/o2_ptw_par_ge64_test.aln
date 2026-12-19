@@ -553,6 +553,25 @@
                 (ck (fx= (at iv 0) 0) "CRF odd-k cold-trap alien-ir-verify" (cat (at iv 1) (at iv 2)))
                 (progn (print (cat "[SKIP] CRF odd-k alien-ir-verify: " irv " not found")) 0))))))
 
+;; True when consecutive lines in `ls` match `push %rbp`, `mov %rsp,%rbp`, `call <sym1>`, optional `call <sym2>`, `pause`.
+(def- stub-seq-ok ((ls (list str)) (sym1 str) (sym2 str)) -> bool
+  (let ((two (fx> (len sym2) 0)))
+    (if (or (null ls) (null (cdr ls)) (null (cdr (cdr ls))) (null (cdr (cdr (cdr ls))))
+            (and two (null (cdr (cdr (cdr (cdr ls)))))))
+      nil
+      (let* ((l0 (car ls))
+             (l1 (car (cdr ls)))
+             (l2 (car (cdr (cdr ls))))
+             (l3 (car (cdr (cdr (cdr ls)))))
+             (hit (and (s/contains l0 "push   %rbp")
+                       (s/contains l1 "mov    %rsp,%rbp")
+                       (s/contains l2 "call") (s/contains l2 sym1)
+                       (if two
+                         (let ((l4 (car (cdr (cdr (cdr (cdr ls)))))))
+                           (and (s/contains l3 "call") (s/contains l3 sym2) (s/contains l4 "pause")))
+                         (s/contains l3 "pause")))))
+        (if hit t (stub-seq-ok (cdr ls) sym1 sym2))))))
+
 ;; Directly pins CRF cold-trap stub tail-merging and the previous-noreturn 2-call stub guard.
 (def- check-crf-stub-merge ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((p (join-path dir "crf_stub_merge.aln"))
@@ -572,17 +591,140 @@
          (ds (if (and has-objd (fx= (at cg 0) 0)) (sh/exec-cmd (list objd "-d" bg) "") (vec 1 "" "")))
          (body (if (fx= (at ds 0) 0) (extract-sym-disasm (at ds 1) " <toplevel.lambda0") ""))
          (n-oob (count-sub body "<rt_prim_oob>" 0 0))
+         (n-i32 (count-sub body "<rt_err_i32_rng>" 0 0))
+         (n-msg (count-sub body "<rt_err_i64_msg>" 0 0))
          (n-rbp (count-sub body "push   %rbp" 0 0))
+         (bls (split-lines body 0 nil))
+         (g2-ok (stub-seq-ok bls "<rt_err_i32_rng>" "<rt_err_i64_msg>"))
+         (goob-ok (stub-seq-ok bls "<rt_prim_oob>" ""))
          (iv (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--file" p) "") (vec 0 "" ""))))
     (fx+ (ck (and (car rg) (equal (cdr rg) "1081")) "CRF stub-merge k-fmod-scale -O2 -g runtime output" (cdr rg))
          (fx+ (if has-objd
-                (ck (and (fx> (len body) 40) (fx= n-oob 2) (fx= n-rbp 4))
-                    "CRF stub-merge collapses adjacent rt_prim_oob stubs (2 oob, 4 push %rbp; 2-call stub guarded)"
-                    (cat "oob=" (str n-oob) " rbp=" (str n-rbp) "\n" body))
+                (ck (and (fx> (len body) 40) (fx= n-oob 1) (fx= n-i32 1) (fx= n-msg 1) (fx= n-rbp 2) g2-ok goob-ok)
+                    "CRF stub-merge deduplicates rt_prim_oob & i32-rng stubs (1 oob, 1 guarded i32_rng+i64_msg, 2 push %rbp)"
+                    (cat "oob=" (str n-oob) " i32=" (str n-i32) " msg=" (str n-msg) " rbp=" (str n-rbp) "\n" body))
                 (progn (print "[SKIP] CRF stub-merge objdump check: objdump missing") 0))
               (if (sh/exec-p irv)
                 (ck (fx= (at iv 0) 0) "CRF stub-merge alien-ir-verify" (cat (at iv 1) (at iv 2)))
                 (progn (print (cat "[SKIP] CRF stub-merge alien-ir-verify: " irv " not found")) 0))))))
+
+;; True when any single line in `ls` contains both `a` and `b`.
+(def- line-has-both-p ((ls (list str)) (a str) (b str)) -> bool
+  (cond
+    ((null ls) nil)
+    ((and (s/contains (car ls) a) (s/contains (car ls) b)) t)
+    (t (line-has-both-p (cdr ls) a b))))
+
+;; Splits an objdump instruction line (after the second tab) into `(cons mnemonic trimmed-operand)`, or nil for headers/continuation lines.
+(def- objd-insn-parts ((ln str))
+  (let ((t1 (string-find ln "\t" 0)))
+    (if (fx< t1 0)
+      nil
+      (let ((t2 (string-find ln "\t" (fx+ t1 1))))
+        (if (fx< t2 0)
+          nil
+          (let* ((ins (s/trim (sub ln (fx+ t2 1) (len ln))))
+                 (sp (string-find ins " " 0)))
+            (cond
+              ((fx= (len ins) 0) nil)
+              ((fx< sp 0) (cons ins ""))
+              (t (cons (sub ins 0 sp) (s/trim (sub ins sp (len ins))))))))))))
+
+;; Collects the first `need` parsed `(mnemonic . operand)` pairs from objdump lines `ls` (skipping symbol header & hex continuation lines).
+(def- take-objd-insns ((ls (list str)) (need i64) acc)
+  (cond
+    ((or (fx<= need 0) (null ls)) (reverse acc))
+    (t (let ((p (objd-insn-parts (car ls))))
+         (if (null p)
+           (take-objd-insns (cdr ls) need acc)
+           (take-objd-insns (cdr ls) (fx- need 1) (cons p acc)))))))
+
+;; True ONLY when the exact first 5 entry instructions of `ls` are the uncounted-frame entry prologue:
+;; `cmp %gs:0x1f8,%rsp`, `jbe ... <rt_sb_stack_err>`, `push %rbp`, `mov %rsp,%rbp`, `push[q] $0x0`.
+(def- pro-uncounted-ok ((ls (list str))) -> bool
+  (let ((ins (take-objd-insns ls 5 nil)))
+    (if (fx< (len ins) 5) nil
+      (let ((i0 (nth 0 ins)) (i1 (nth 1 ins)) (i2 (nth 2 ins)) (i3 (nth 3 ins)) (i4 (nth 4 ins)))
+        (and (equal (car i0) "cmp") (equal (cdr i0) "%gs:0x1f8,%rsp")
+             (equal (car i1) "jbe") (s/contains (cdr i1) "<rt_sb_stack_err>")
+             (equal (car i2) "push") (equal (cdr i2) "%rbp")
+             (equal (car i3) "mov") (equal (cdr i3) "%rsp,%rbp")
+             (or (equal (car i4) "push") (equal (car i4) "pushq"))
+             (equal (cdr i4) "$0x0"))))))
+
+;; Self-test pinning `pro-uncounted-ok` negative controls (counted entry + later fake window, indirect `push -0x8(%rbp)`).
+(def- pro-uncounted-selftest () -> bool
+  (let* ((good (list "0000000000401000 <f>:"
+                     "  401000:\t65 48 3b 24 25 f8 01 \tcmp    %gs:0x1f8,%rsp"
+                     "  401007:\t00 00"
+                     "  401009:\t0f 86 00 00 00 00    \tjbe    400100 <rt_sb_stack_err>"
+                     "  40100f:\t55                   \tpush   %rbp"
+                     "  401010:\t48 89 e5             \tmov    %rsp,%rbp"
+                     "  401013:\t6a 00                \tpushq  $0x0"))
+         (counted-then-fake
+           (list "0000000000401000 <f>:"
+                 "  401000:\t65 48 3b 24 25 f8 01 \tcmp    %gs:0x1f8,%rsp"
+                 "  401009:\t0f 86 00 00 00 00    \tjbe    400100 <rt_sb_stack_err>"
+                 "  40100f:\t55                   \tpush   %rbp"
+                 "  401010:\t48 89 e5             \tmov    %rsp,%rbp"
+                 "  401013:\t6a 01                \tpushq  $0x1"
+                 "  401020:\t65 48 3b 24 25 f8 01 \tcmp    %gs:0x1f8,%rsp"
+                 "  401029:\t0f 86 00 00 00 00    \tjbe    400100 <rt_sb_stack_err>"
+                 "  40102f:\t55                   \tpush   %rbp"
+                 "  401030:\t48 89 e5             \tmov    %rsp,%rbp"
+                 "  401033:\t6a 00                \tpushq  $0x0"))
+         (bad-push (list "0000000000401000 <f>:"
+                         "  401000:\t65 48 3b 24 25 f8 01 \tcmp    %gs:0x1f8,%rsp"
+                         "  401009:\t0f 86 00 00 00 00    \tjbe    400100 <rt_sb_stack_err>"
+                         "  40100f:\tff 75 f8             \tpush   -0x8(%rbp)"
+                         "  401012:\t48 89 e5             \tmov    %rsp,%rbp"
+                         "  401015:\t6a 00                \tpushq  $0x0")))
+    (and (pro-uncounted-ok good) (not (pro-uncounted-ok counted-then-fake)) (not (pro-uncounted-ok bad-push)))))
+
+;; Generates `n - i` pure arithmetic bindings `(c<i> ...)` so `bt-notrap-mid` stays non-inlined with an uncounted raw frame.
+(def- mid-chain ((i i64) (n i64) (prev str) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((nm (cat "c" (str i))))
+      (mid-chain (fx+ i 1) n nm (cat acc " (" nm " (fxxor (fx+ " prev " a) (fxshr b 1)))")))))
+
+;; End-to-end check that fused parallel M4b workers (be-loop <=128, stream-loop >128, and stream-jit-loop >128 with JIT)
+;; retain `push %rbp` on a strictly non-recursive, non-inlined, local-trap-free uncounted-frame function calling a trapping leaf.
+(def- check-par-unfixed-eff-one ((alien str) (comp str) (dir str) (tag str) (npad i64) (jit-p bool)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((p (join-path dir (cat "par_unfix_" tag ".aln")))
+         (_w (write-file p
+               (cat (pad-defs 0 npad nil "")
+                    "(def bt-trap-leaf ((v i64-vec) (i i64)) -> i64\n"
+                    "  (if (fx<= i 0) (i64-vec-ref v 99) (fx+ 1 (bt-trap-leaf v (fx- i 1)))))\n"
+                    "(def bt-notrap-mid ((v i64-vec) (a i64) (b i64)) -> i64\n"
+                    "  (let* ((c0 (fx+ a b))" (mid-chain 1 32 "c0" "")
+                    " (x (bt-trap-leaf v 1))) (fx+ c31 x)))\n"
+                    "(def bt-notrap-top () -> i64\n"
+                    "  (let ((v (i64-vec-make 4 7))) (fx+ 1 (bt-notrap-mid v 3 5))))\n"
+                    (if jit-p "(def xa-jit-compile () -> i64 0)\n" "")
+                    "(bt-notrap-top)\n")))
+         (bin (join-path dir (cat "par_unfix_" tag "_o2g")))
+         (cb (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" p "--bin" bin) ""))
+         (rb (if (fx= (at cb 0) 0) (sh/exec-cmd (list bin) "") (vec 0 "" (at cb 2))))
+         (eb (cat (at rb 1) (at rb 2)))
+         (bt-ok (and (not (fx= (at rb 0) 0)) (s/contains eb "Index out of bounds")
+                     (s/contains eb "at bt-trap-leaf") (s/contains eb "at bt-notrap-mid")
+                     (s/contains eb "at bt-notrap-top")))
+         (objd (sh/which "objdump"))
+         (has-objd (and (stringp objd) (fx> (len objd) 0)))
+         (ds (if (and has-objd (fx= (at cb 0) 0)) (sh/exec-cmd (list objd "-d" bin) "") (vec 1 "" "")))
+         (dtxt (if (fx= (at ds 0) 0) (at ds 1) ""))
+         (mid-d (extract-sym-disasm dtxt " <bt-notrap-mid.lambda"))
+         (top-d (extract-sym-disasm dtxt " <bt-notrap-top"))
+         (mid-ls (split-lines mid-d 0 nil))
+         (jit-ok (if jit-p (s/contains dtxt "<xa-jit-compile>:") (not (s/contains dtxt "<xa-jit-compile>:"))))
+         (fr-ok (and (pro-uncounted-selftest) (pro-uncounted-ok mid-ls)
+                     (line-has-both-p mid-ls "call" "<bt-trap-leaf")
+                     (line-has-both-p (split-lines top-d 0 nil) "call" "<bt-notrap-mid")
+                     (not (s/contains mid-d "<rt_prim_oob>")) jit-ok)))
+    (fx+ (ck bt-ok (cat "par-m4b unfixed-eff (" tag "): backtrace preserves bt-trap-leaf + bt-notrap-mid + bt-notrap-top") eb)
+         (if has-objd
+           (ck fr-ok (cat "par-m4b unfixed-eff (" tag "): non-recursive local-trap-free uncounted bt-notrap-mid retains frame pointer") mid-d)
+           (progn (print (cat "[SKIP] par-m4b unfixed-eff (" tag ") objdump: objdump missing")) 0)))))
 
 ;; CLI entry point: writes >= 64-fn inlined and empty-plan corpora, runs all parity/soundness/disasm checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
@@ -603,7 +745,10 @@
              (fp8 (check-crf-pad8-trap alien comp irv tmp))
              (fok (check-crf-oddk-trap alien comp irv tmp))
              (fsm (check-crf-stub-merge alien comp irv tmp))
-             (tot (fx+ (fx+ (fx+ (car v1) (car v2)) (fx+ fc fb)) (fx+ (fx+ fa fp8) (fx+ fok fsm)))))
+             (fpu (fx+ (check-par-unfixed-eff-one alien comp tmp "be90" 90 nil)
+                       (fx+ (check-par-unfixed-eff-one alien comp tmp "stream1150" 1150 nil)
+                            (check-par-unfixed-eff-one alien comp tmp "stream1150-jit" 1150 t))))
+             (tot (fx+ (fx+ (fx+ (car v1) (car v2)) (fx+ fc fb)) (fx+ (fx+ fa fp8) (fx+ (fx+ fok fsm) fpu)))))
         (if own (sh/exec-cmd (list "rm" "-rf" tmp) "") nil)
         (print (cat "=== o2_ptw_par_ge64_test: FAIL=" (str tot) " ==="))
         (if (fx= tot 0) 0 1)))))
