@@ -5,22 +5,7 @@
 ;;; and anti-aliased rounded-rect with 1px hairline stroke.
 
 (module browser.paint_fx
-  (export q4c q4-end  isqrt cliprect-intersect
-           make-rgba-span bulk-copy-chunks! fill-full-buf-opaque! fill-rect-rows-copy!
-            rrect-inset build-rrect-spans
-          fill-row-px! fill-rect-rows! clear-rect-buf! fill-rect-buf-span! fill-rect-buf!
-          fill-vline-opaque! stroke-rect-buf!
-          fill-rrect-caps-fast!   fill-rrect-buf!
-          blit-bitmap-raw!
-          fnv-byte fnv-u32 fnv-str clamp-tile hash-tile-span! hash-rect-tiles! hash-all-tiles! i64vec-to-vec
-          PaintReg make-paintreg paintreg-p
-          paintreg-sk paintreg-ssp paintreg-rrk paintreg-rrv
-          paintreg-tk paintreg-tsp1 paintreg-tsp2 paintreg-tsp3
-          paintreg-p8fg paintreg-p8bg paintreg-pat8
-          paintreg-bx0 paintreg-by0 paintreg-bx1 paintreg-by1 paintreg-brgba
-          paintreg-empty paintreg-clear-bg paintreg-set-bg lookup-span-reg
-          prep-rrect-reg prep-stroke-reg prep-pat8-reg prep-text-spans-reg
-          paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
+  (export q4c q4-end isqrt cliprect-intersect make-rgba-span bulk-copy-chunks! fill-full-buf-opaque! fill-rect-rows-copy! rrect-inset build-rrect-spans fill-row-px! fill-rect-rows! clear-rect-buf! fill-rect-buf-span! fill-rect-buf! fill-vline-opaque! stroke-rect-buf! fill-rrect-caps-fast! fill-rrect-buf! blit-bitmap-raw! fnv-byte fnv-u32 fnv-str clamp-tile hash-tile-span! hash-rect-tiles! hash-all-tiles! i64vec-to-vec PaintReg make-paintreg paintreg-sk paintreg-ssp paintreg-rrk paintreg-rrv paintreg-tk paintreg-tsp1 paintreg-tsp2 paintreg-tsp3 paintreg-p8fg paintreg-p8bg paintreg-pat8 paintreg-bx0 paintreg-by0 paintreg-bx1 paintreg-by1 paintreg-brgba paintreg-empty paintreg-clear-bg paintreg-set-bg lookup-span-reg prep-rrect-reg prep-stroke-reg prep-pat8-reg prep-text-spans-reg paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
 
   (import raster_scan :as r)
   (import browser.layout :as lay)

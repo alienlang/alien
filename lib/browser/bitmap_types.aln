@@ -3,10 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero PNG/Deflate/AML/Paint imports, Wasm32-clean.
 
 (module browser.bitmap_types
-  (export BitmapAsset make-bitmapasset bitmapasset-p
-          bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen
-          bitmapasset-w bitmapasset-h bitmapasset-rgba
-          buf-make buf-clear-rgba! rrect-inset blit-bitmap-xy!)
+  (export BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba buf-make rrect-inset blit-bitmap-xy!)
 
   (import raster_scan :as sc)
 
@@ -38,7 +35,7 @@
       (build-px-row px (fx- n 1) (strbuf-push-str! sb px))))
 
   ;; Clear affine RGBA buffer `buf` (expected length >= w*h*4) to packed 0xRRGGBBAA color `rgba`.
-  (def buf-clear-rgba! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
+  (def- buf-clear-rgba! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
     (let ((n (u8-vec-len buf)))
       (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864) (fx< n (fxshl (fx* w h) 2)))
         buf

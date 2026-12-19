@@ -1665,7 +1665,7 @@ async function v17ShellGuards() {
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), false, "consumed one-shot click token cannot replay");
   const h = mod.homeHtml();
   assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V18 home must remain 100% script/SVG-free");
-  assert.ok(h.includes("360.0 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
+  assert.ok(h.includes("308.3 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
   // Live Wasm E2E for scroll->tap, find->scroll (highlights stay), and find->form-edit (content_rev bumps, highlights hidden).
   const webPath = process.env.ALIEN_WEB_WASM || "";
   if (webPath && fs.existsSync(webPath)) {

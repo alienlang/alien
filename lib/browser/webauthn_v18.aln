@@ -11,26 +11,7 @@
 ;;;   - `navigator.credentials.create()` fails closed `ERR_NOSYS` until AlienKey create() lands.
 
 (module browser.webauthn_v18
-  (export V18-WEBAUTHN-MAX-CHALLENGE V18-WEBAUTHN-MAX-CRED-ID
-          WebAuthnGetReqV18 make-webauthngetreqv18 webauthngetreqv18-p
-          webauthngetreqv18-origin webauthngetreqv18-rp-id webauthngetreqv18-is-top-level
-          webauthngetreqv18-chrome-cdj-built webauthngetreqv18-user-present
-          webauthngetreqv18-uv-required webauthngetreqv18-ceremony-id
-          webauthngetreqv18-entry-id webauthngetreqv18-challenge32 webauthngetreqv18-cred-id
-          WebAuthnCreateReqV18 make-webauthncreatereqv18 webauthncreatereqv18-p
-          webauthncreatereqv18-origin webauthncreatereqv18-rp-id webauthncreatereqv18-is-top-level
-          webauthncreatereqv18-chrome-cdj-built webauthncreatereqv18-user-present
-          webauthncreatereqv18-uv-required webauthncreatereqv18-ceremony-id
-          webauthncreatereqv18-label webauthncreatereqv18-username
-          webauthncreatereqv18-challenge32 webauthncreatereqv18-user-handle webauthncreatereqv18-delegable
-          WebAuthnCeremonyCtxV18 make-webauthnceremonyctxv18 webauthnceremonyctxv18-p
-          v18-webauthn-rp-is-ip?
-          v18-webauthn-multi-tenant-suffix?
-          v18-webauthn-rp-id-ok?
-          v18-webauthn-chrome-label
-          v18-webauthn-create
-          v18-webauthn-create-passkey-ctx
-          v18-webauthn-get-ctx)
+  (export V18-WEBAUTHN-MAX-CHALLENGE V18-WEBAUTHN-MAX-CRED-ID WebAuthnGetReqV18 make-webauthngetreqv18 WebAuthnCreateReqV18 make-webauthncreatereqv18 WebAuthnCeremonyCtxV18 make-webauthnceremonyctxv18 v18-webauthn-rp-is-ip? v18-webauthn-rp-id-ok? v18-webauthn-chrome-label v18-webauthn-create v18-webauthn-create-passkey-ctx v18-webauthn-get-ctx)
 
   (import result :as res)
   (import os_vault_abi :as vabi)
@@ -38,7 +19,7 @@
   (import os_vault_hw_uv :as vhw)
   (import os_vault_browser_v18 :as bv18)
   (import browser.web_v18_bidi :as bd18)
-  (import browser.verify_sec_v18 :as vs18)
+  (import browser.verify_sec_v18 :as vs18) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def V18-WEBAUTHN-MAX-CHALLENGE () -> i64 64)
   (def V18-WEBAUTHN-MAX-CRED-ID () -> i64 256)
@@ -113,17 +94,17 @@
           (is-hex-label? rp-id t0 n))))
 
   ;; Known multi-tenant hosting/public suffixes denied explicitly in addition to exact-host matching.
-  (def v18-webauthn-multi-tenant-suffix? ((rp-id str)) -> bool
+  (def- v18-webauthn-multi-tenant-suffix? ((rp-id str)) -> bool
     (let ((lo (bytes-ascii-downcase rp-id)))
-      (or (equal lo "co.uk") (equal lo "org.uk") (equal lo "gov.uk")
-          (equal lo "com.au") (equal lo "co.jp") (equal lo "com.br")
-          (equal lo "co.nz") (equal lo "co.za") (equal lo "com.cn")
-          (equal lo "github.io") (equal lo "gitlab.io") (equal lo "pages.dev")
-          (equal lo "workers.dev") (equal lo "fly.dev") (equal lo "onrender.com")
-          (equal lo "blogspot.com") (equal lo "vercel.app") (equal lo "netlify.app")
-          (equal lo "herokuapp.com") (equal lo "appspot.com") (equal lo "cloudfront.net")
-          (equal lo "s3.amazonaws.com") (equal lo "azurewebsites.net")
-          (equal lo "web.app") (equal lo "firebaseapp.com"))))
+      (or (se? lo "co.uk") (se? lo "org.uk") (se? lo "gov.uk")
+          (se? lo "com.au") (se? lo "co.jp") (se? lo "com.br")
+          (se? lo "co.nz") (se? lo "co.za") (se? lo "com.cn")
+          (se? lo "github.io") (se? lo "gitlab.io") (se? lo "pages.dev")
+          (se? lo "workers.dev") (se? lo "fly.dev") (se? lo "onrender.com")
+          (se? lo "blogspot.com") (se? lo "vercel.app") (se? lo "netlify.app")
+          (se? lo "herokuapp.com") (se? lo "appspot.com") (se? lo "cloudfront.net")
+          (se? lo "s3.amazonaws.com") (se? lo "azurewebsites.net")
+          (se? lo "web.app") (se? lo "firebaseapp.com"))))
 
   ;; Verify non-empty dot-separated DNS labels (requires >= 2 labels and rejects `..` empty labels).
   (def- has-min2-labels? ((rp str)) -> bool
@@ -142,7 +123,7 @@
               (not (has-min2-labels? rp))
               (v18-webauthn-multi-tenant-suffix? rp)
               (fx< (len origin) 9)
-              (not (equal (sub origin 0 8) "https://")))
+              (not (se? (sub origin 0 8) "https://")))
         nil
         (match (vabi/vlt-origin-parse origin nil)
           ((res/Err _) nil)
@@ -174,7 +155,7 @@
 
   ;; Legacy 2-arg fail-closed stub kept for backwards compatibility; use `v18-webauthn-create-passkey`.
   (def v18-webauthn-create ((origin str) (rp-id str)) -> (res/Result str str)
-    (let ((_ (cat origin "|" rp-id)))
+    (let ((_ (cat (cat origin "|") rp-id)))
       (res/Err "ERR_NOSYS: use v18-webauthn-create-passkey with vault backend & ceremony state")))
 
   ;; Full context-bound WebAuthn `navigator.credentials.create()` adapter enforcing EVERY Contract #82 predicate
@@ -200,7 +181,7 @@
            (uh (webauthncreatereqv18-user-handle req))
            (lbl (v18-webauthn-chrome-label (webauthncreatereqv18-label req)))
            (usr (v18-webauthn-chrome-label (webauthncreatereqv18-username req)))
-           (https-ok (and (fx>= (len orig) 9) (equal (sub orig 0 8) "https://")))
+           (https-ok (and (fx>= (len orig) 9) (se? (sub orig 0 8) "https://")))
            (not-ip? (not (v18-webauthn-rp-is-ip? rp)))
            (min2? (has-min2-labels? rp))
            (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))
@@ -277,7 +258,7 @@
            (cid (webauthngetreqv18-ceremony-id req))
            (ch (webauthngetreqv18-challenge32 req))
            (cr (webauthngetreqv18-cred-id req))
-           (https-ok (and (fx>= (len orig) 9) (equal (sub orig 0 8) "https://")))
+           (https-ok (and (fx>= (len orig) 9) (se? (sub orig 0 8) "https://")))
            (not-ip? (not (v18-webauthn-rp-is-ip? rp)))
            (min2? (has-min2-labels? rp))
            (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))

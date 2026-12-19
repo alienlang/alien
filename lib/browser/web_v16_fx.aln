@@ -4,33 +4,11 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero PNG/Deflate/raster_scan imports, Wasm32-clean.
 
 (module browser.web_v16_fx
-  (export Mat2D make-mat2d mat2d-p mat2d-a mat2d-b mat2d-c mat2d-d mat2d-tx mat2d-ty
-          ClipEntryV16 make-clipentryv16 clipentryv16-p
-          clipentryv16-mat clipentryv16-w clipentryv16-h clipentryv16-rad
-          AabbV16 make-aabbv16 aabbv16-x0 aabbv16-y0 aabbv16-x1 aabbv16-y1
-          PresentedBoxV16 make-presentedboxv16 presentedboxv16-p
-          presentedboxv16-mat presentedboxv16-w presentedboxv16-h presentedboxv16-rad
-          presentedboxv16-aabb presentedboxv16-clips presentedboxv16-admitted
-          presentedboxv16-filtered presentedboxv16-disabled presentedboxv16-owner-id
-          FilterSpecV16 make-filterspecv16 filterspecv16-p
-          filterspecv16-active filterspecv16-ops filterspecv16-blur-r
-          filterspecv16-gray-pct filterspecv16-bright-pct filterspecv16-cont-pct
-          FilterLayerV16 make-filterlayerv16 filterlayerv16-p
-          filterlayerv16-x0 filterlayerv16-y0 filterlayerv16-lw filterlayerv16-lh
-          filterlayerv16-rgba filterlayerv16-a-occ filterlayerv16-valid
-          v16-div-floor v16-div-ceil
-          v16-mat-id v16-mat-translate v16-mat-scale v16-mat-rotate-deg
-          v16-mat-mul-checked v16-parse-transform v16-compose-node-mat
-          v16-dev-sample-q16 v16-mat-inv-exact
-          v16-box-unclipped-aabb v16-box-raster-aabb v16-aabb-union v16-aabb-intersect v16-aabb-area
-          v16-point-in-rrect? v16-point-in-presented-box?
-          v16-clip-suffix v16-five-point-distinct-pass?
-          v16-parse-filter v16-filter-layer-new v16-filter-layer-paint-rect
-          v16-filter-layer-merge-child v16-filter-layer-run-ops v16-filter-layer-composite-fb!
-          v16-paint-transformed-solid!)
+  (export Mat2D make-mat2d mat2d-a mat2d-b mat2d-c mat2d-d mat2d-tx mat2d-ty ClipEntryV16 make-clipentryv16 AabbV16 make-aabbv16 aabbv16-x0 aabbv16-y0 aabbv16-x1 aabbv16-y1 PresentedBoxV16 make-presentedboxv16 FilterSpecV16 make-filterspecv16 filterspecv16-active filterspecv16-blur-r FilterLayerV16 make-filterlayerv16 filterlayerv16-rgba filterlayerv16-a-occ filterlayerv16-valid v16-div-floor v16-div-ceil v16-mat-id v16-mat-translate v16-mat-scale v16-mat-rotate-deg v16-mat-mul-checked v16-parse-transform v16-compose-node-mat v16-dev-sample-q16 v16-mat-inv-exact v16-box-raster-aabb v16-aabb-area v16-point-in-rrect? v16-point-in-presented-box? v16-clip-suffix v16-five-point-distinct-pass? v16-parse-filter v16-filter-layer-new v16-filter-layer-paint-rect v16-filter-layer-merge-child v16-filter-layer-run-ops v16-filter-layer-composite-fb!)
 
   (import browser.verify_sec :as vs)
-  (import common_util :as _cu)
+  (import browser.limits :as lim)
+  (import common_util :as _cu) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (lim/lim-se? a b) (equal a b)))
 
   ;; --- Exact signed floor / ceil division (never truncates toward zero for negatives) ---
 
@@ -39,14 +17,14 @@
     (cond
       ((fx= den 0) 0)
       ((and (fx= den -1) (fx= num (fx- -1152921504606846975 1))) 1152921504606846975)
-      (t (fx/ num den))))
+      (t (lim/lim-fxd num den))))
 
   ;; Exact mathematical ceil(num / den) for any positive den without negating num (overflow-free at I61-MIN).
   (def v16-div-ceil ((num i64) (den i64)) -> i64
     (if (fx<= den 0)
       0
-      (let ((q (fx/ num den)))
-        (if (fx= (fxmod num den) 0) q (fx+ q 1)))))
+      (let ((q (lim/lim-fxd num den)))
+        (if (fx= (lim/lim-fxmod num den) 0) q (fx+ q 1)))))
 
   ;; Exact straight-alpha over opaque dst: (src*a + dst*(255-a) + 127) / 255.
   (def- blend255 ((src i64) (dst i64) (a i64)) -> i64
@@ -94,11 +72,11 @@
 
   (def- sin-q16-0-90 ((mdeg i64)) -> i64
     (let* ((d (_cu/clampi mdeg 0 90000))
-           (idx (fx/ d 5000))
+           (idx (lim/lim-fxd d 5000))
            (rem (fx- d (fx* idx 5000)))
            (s0 (sin5-q16 idx))
            (s1 (sin5-q16 (_cu/imin 18 (fx+ idx 1)))))
-      (fx+ s0 (fx/ (fx* (fx- s1 s0) rem) 5000))))
+      (fx+ s0 (lim/lim-fxd (fx* (fx- s1 s0) rem) 5000))))
 
   (def- sin-q16-mdeg ((deg-milli i64)) -> i64
     (let* ((m0 (mod deg-milli 360000))
@@ -134,19 +112,19 @@
 
   ;; --- CSS transform parser (translate/scale/rotate, <= 8 ops, unknown functions fail closed) ---
 
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (skip-ws s (fx+ i 1) n) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
 
   ;; Parse a decimal number in thousandths along with its immediate trailing unit suffix (no whitespace before unit): (ok? milli unit).
   (def- parse-milli-unit ((raw str)) -> (tuple bool i64 str)
     (let* ((s0 (bytes-ascii-downcase (trim-s raw))) (n (len s0)))
       (if (fx= n 0) (vec nil 0 "")
-        (let* ((b0 (byte s0 0)) (neg (fx= b0 45)) (i1 (if (or neg (fx= b0 43)) 1 0)))
+        (let* ((b0 (lim/lim-b-at s0 0)) (neg (fx= b0 45)) (i1 (if (or neg (fx= b0 43)) 1 0)))
           (parse-milli-int-u s0 i1 n 0 nil neg)))))
 
   (def- parse-milli-int-u ((s str) (i i64) (n i64) (wh i64) (seen bool) (neg bool)) -> (tuple bool i64 str)
     (if (fx>= i n)
       (vec seen (if neg (fx- 0 (fx* wh 1000)) (fx* wh 1000)) "")
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx>= b 48) (fx<= b 57))
            (parse-milli-int-u s (fx+ i 1) n (if (fx> wh 1000000) wh (fx+ (fx* wh 10) (fx- b 48))) t neg))
@@ -156,15 +134,15 @@
   (def- parse-milli-frac-u ((s str) (i i64) (n i64) (wh i64) (fr i64) (mul i64) (seen bool) (neg bool)) -> (tuple bool i64 str)
     (if (fx>= i n)
       (let ((v (fx+ (fx* wh 1000) fr))) (vec seen (if neg (fx- 0 v) v) ""))
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (and (fx>= b 48) (fx<= b 57))
-          (parse-milli-frac-u s (fx+ i 1) n wh (if (fx> mul 0) (fx+ fr (fx* (fx- b 48) mul)) fr) (fx/ mul 10) t neg)
+          (parse-milli-frac-u s (fx+ i 1) n wh (if (fx> mul 0) (fx+ fr (fx* (fx- b 48) mul)) fr) (lim/lim-fxd mul 10) t neg)
           (let ((v (fx+ (fx* wh 1000) fr))) (vec seen (if neg (fx- 0 v) v) (sub s i n)))))))
 
   ;; Parse a CSS pixel length for translate()/blur(): requires `px` (or unitless 0); returns (ok? px-milli).
   (def- parse-px-milli ((raw str)) -> (pair bool i64)
     (let ((u (parse-milli-unit raw)))
-      (if (and (at u 0) (or (equal (at u 2) "px") (and (fx= (len (at u 2)) 0) (fx= (at u 1) 0))))
+      (if (and (at u 0) (or (lim/lim-se? (at u 2) "px") (and (fx= (len (at u 2)) 0) (fx= (at u 1) 0))))
         (cons t (at u 1))
         (cons nil 0))))
 
@@ -173,8 +151,8 @@
     (let ((u (parse-milli-unit raw)))
       (cond
         ((not (at u 0)) (cons nil 0))
-        ((fx= (len (at u 2)) 0) (cons t (fx/ (fx* (at u 1) 65536) 1000)))
-        ((equal (at u 2) "%") (cons t (fx/ (fx* (at u 1) 65536) 100000)))
+        ((fx= (len (at u 2)) 0) (cons t (lim/lim-fxd (fx* (at u 1) 65536) 1000)))
+        ((lim/lim-se? (at u 2) "%") (cons t (lim/lim-fxd (fx* (at u 1) 65536) 100000)))
         (t (cons nil 0)))))
 
   ;; Parse a CSS angle (`deg`, `turn`, `grad`, `rad`, or unitless 0) into milli-degrees: returns (ok? mdeg).
@@ -184,10 +162,10 @@
         (cons nil 0)
         (let ((v (at u 1)) (un (at u 2)))
           (cond
-            ((or (equal un "deg") (and (fx= (len un) 0) (fx= v 0))) (cons t v))
-            ((equal un "turn") (cons t (fx* v 360)))
-            ((equal un "grad") (cons t (fx/ (fx* v 9) 10)))
-            ((equal un "rad") (cons t (fx/ (fx* v 57296) 1000)))
+            ((or (lim/lim-se? un "deg") (and (fx= (len un) 0) (fx= v 0))) (cons t v))
+            ((lim/lim-se? un "turn") (cons t (fx* v 360)))
+            ((lim/lim-se? un "grad") (cons t (lim/lim-fxd (fx* v 9) 10)))
+            ((lim/lim-se? un "rad") (cons t (lim/lim-fxd (fx* v 57296) 1000)))
             (t (cons nil 0)))))))
 
   (def- parse-xform-go ((s str) (i i64) (n i64) (ops i64) (acc Mat2D)) -> (pair (? Mat2D) i64)
@@ -208,37 +186,37 @@
                         (a1 (if has-c (sub arg (fx+ cm 1) (len arg)) ""))
                         (step
                           (cond
-                            ((equal fn "translate")
+                            ((lim/lim-se? fn "translate")
                              (let ((p0 (parse-px-milli a0)) (p1 (if has-c (parse-px-milli a1) (cons t 0))))
                                (if (and (car p0) (car p1))
-                                 (let ((tx (fx/ (cdr p0) 1000)) (ty (fx/ (cdr p1) 1000)))
+                                 (let ((tx (lim/lim-fxd (cdr p0) 1000)) (ty (lim/lim-fxd (cdr p1) 1000)))
                                    (if (and (fx<= (_cu/iabs tx) 4096) (fx<= (_cu/iabs ty) 4096)) (v16-mat-translate tx ty) nil))
                                  nil)))
-                            ((equal fn "translatex")
+                            ((lim/lim-se? fn "translatex")
                              (let ((p0 (if has-c (cons nil 0) (parse-px-milli a0))))
                                (if (car p0)
-                                 (let ((tx (fx/ (cdr p0) 1000)))
+                                 (let ((tx (lim/lim-fxd (cdr p0) 1000)))
                                    (if (fx<= (_cu/iabs tx) 4096) (v16-mat-translate tx 0) nil))
                                  nil)))
-                            ((equal fn "translatey")
+                            ((lim/lim-se? fn "translatey")
                              (let ((p0 (if has-c (cons nil 0) (parse-px-milli a0))))
                                (if (car p0)
-                                 (let ((ty (fx/ (cdr p0) 1000)))
+                                 (let ((ty (lim/lim-fxd (cdr p0) 1000)))
                                    (if (fx<= (_cu/iabs ty) 4096) (v16-mat-translate 0 ty) nil))
                                  nil)))
-                            ((equal fn "scale")
+                            ((lim/lim-se? fn "scale")
                              (let ((p0 (parse-scale-q16 a0)) (p1 (if has-c (parse-scale-q16 a1) (cons t 0))))
                                (if (and (car p0) (car p1))
                                  (let ((sx (cdr p0)) (sy (if has-c (cdr p1) (cdr p0))))
                                    (if (and (fx<= (_cu/iabs sx) 524288) (fx<= (_cu/iabs sy) 524288)) (v16-mat-scale sx sy) nil))
                                  nil)))
-                            ((equal fn "scalex")
+                            ((lim/lim-se? fn "scalex")
                              (let ((p0 (if has-c (cons nil 0) (parse-scale-q16 a0))))
                                (if (and (car p0) (fx<= (_cu/iabs (cdr p0)) 524288)) (v16-mat-scale (cdr p0) 65536) nil)))
-                            ((equal fn "scaley")
+                            ((lim/lim-se? fn "scaley")
                              (let ((p0 (if has-c (cons nil 0) (parse-scale-q16 a0))))
                                (if (and (car p0) (fx<= (_cu/iabs (cdr p0)) 524288)) (v16-mat-scale 65536 (cdr p0)) nil)))
-                            ((equal fn "rotate")
+                            ((lim/lim-se? fn "rotate")
                              (let ((p0 (if has-c (cons nil 0) (parse-angle-mdeg a0))))
                                (if (car p0) (v16-mat-rotate-deg (cdr p0)) nil)))
                             (t nil))))
@@ -248,14 +226,14 @@
                        (if (null nx) (cons nil (fx+ ops 1))
                          (parse-xform-go s (fx+ rp 1) n (fx+ ops 1) nx)))))))))))))
 
-  (def- trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
+  (def- trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
   (def- trim-s ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a))) (if (fx>= a b) "" (sub s a b))))
 
   ;; Parse CSS `transform` and conjugate around box center (cx, cy). Returns (cons (? Mat2D) op-count).
   ;; Empty or "none" returns identity with 0 ops; singular scale(0) returns matrix with det=0 (caught in compose).
   (def v16-parse-transform ((raw str) (cx i64) (cy i64)) -> (pair (? Mat2D) i64)
     (let ((s (bytes-ascii-downcase (trim-s raw))))
-      (if (or (fx= (len s) 0) (equal s "none"))
+      (if (or (fx= (len s) 0) (lim/lim-se? s "none"))
         (cons (v16-mat-id) 0)
         (let* ((pr (parse-xform-go s 0 (len s) 0 (v16-mat-id)))
                (m (car pr)) (ops (cdr pr)))
@@ -303,7 +281,7 @@
               (v16-div-floor (fx+ (fx* (fx- 0 c) dx) (fx* a dy)) det)))))
 
   ;; Corner-derived unclipped device-pixel AABB (bounded to [-32768, 32768]) with 1-px outward guard.
-  (def v16-box-unclipped-aabb ((m Mat2D) (w i64) (h i64) (dpr-q4 i64)) -> AabbV16
+  (def- v16-box-unclipped-aabb ((m Mat2D) (w i64) (h i64) (dpr-q4 i64)) -> AabbV16
     (let* ((a (mat2d-a m)) (b (mat2d-b m)) (c (mat2d-c m)) (d (mat2d-d m))
            (tx (mat2d-tx m)) (ty (mat2d-ty m))
            (x0 tx) (y0 ty)
@@ -320,14 +298,14 @@
            (ay1 (_cu/clampi (fx+ (v16-div-ceil (fx* mxy dpr-q4) 1048576) 1) -32768 32768)))
       (make-aabbv16 ax0 ay0 ax1 ay1)))
 
-  (def v16-aabb-intersect ((a AabbV16) (b AabbV16)) -> AabbV16
+  (def- v16-aabb-intersect ((a AabbV16) (b AabbV16)) -> AabbV16
     (let ((x0 (_cu/imax (aabbv16-x0 a) (aabbv16-x0 b)))
           (y0 (_cu/imax (aabbv16-y0 a) (aabbv16-y0 b)))
           (x1 (_cu/imin (aabbv16-x1 a) (aabbv16-x1 b)))
           (y1 (_cu/imin (aabbv16-y1 a) (aabbv16-y1 b))))
       (make-aabbv16 x0 y0 (_cu/imax x0 x1) (_cu/imax y0 y1))))
 
-  (def v16-aabb-union ((a AabbV16) (b AabbV16)) -> AabbV16
+  (def- v16-aabb-union ((a AabbV16) (b AabbV16)) -> AabbV16
     (cond
       ((or (fx>= (aabbv16-x0 a) (aabbv16-x1 a)) (fx>= (aabbv16-y0 a) (aabbv16-y1 a))) b)
       ((or (fx>= (aabbv16-x0 b) (aabbv16-x1 b)) (fx>= (aabbv16-y0 b) (aabbv16-y1 b))) a)
@@ -407,9 +385,9 @@
       (let* ((m (presentedboxv16-mat box)) (w (presentedboxv16-w box)) (h (presentedboxv16-h box))
              (p0 (local-to-dev-px m (fxshr w 1) (fxshr h 1) dpr-q4))
              (p1 (local-to-dev-px m (fxshr w 2) (fxshr h 2) dpr-q4))
-             (p2 (local-to-dev-px m (fx/ (fx* w 3) 4) (fxshr h 2) dpr-q4))
-             (p3 (local-to-dev-px m (fxshr w 2) (fx/ (fx* h 3) 4) dpr-q4))
-             (p4 (local-to-dev-px m (fx/ (fx* w 3) 4) (fx/ (fx* h 3) 4) dpr-q4))
+             (p2 (local-to-dev-px m (lim/lim-fxd (fx* w 3) 4) (fxshr h 2) dpr-q4))
+             (p3 (local-to-dev-px m (fxshr w 2) (lim/lim-fxd (fx* h 3) 4) dpr-q4))
+             (p4 (local-to-dev-px m (lim/lim-fxd (fx* w 3) 4) (lim/lim-fxd (fx* h 3) 4) dpr-q4))
              (ok0 (and (v16-point-in-presented-box? (car p0) (cdr p0) dpr-q4 box)
                        (fx> (funcall rem-trans-at (car p0) (cdr p0)) 204))))
         (if (not ok0)
@@ -442,8 +420,8 @@
         (let* ((u (parse-milli-unit tr)) (v (at u 1)) (un (at u 2)))
           (cond
             ((or (not (at u 0)) (fx< v 0)) -1)
-            ((equal un "%") (fx/ v 1000))
-            ((fx= (len un) 0) (fx/ v 10))
+            ((lim/lim-se? un "%") (lim/lim-fxd v 1000))
+            ((fx= (len un) 0) (lim/lim-fxd v 10))
             (t -1))))))
 
   (def- parse-filter-go ((s str) (i i64) (n i64) (sp FilterSpecV16)) -> FilterSpecV16
@@ -460,30 +438,30 @@
                         (arg (sub s (fx+ lp 1) rp))
                         (ops1 (fx+ (filterspecv16-ops sp) 1)))
                    (cond
-                     ((equal fn "blur")
+                     ((lim/lim-se? fn "blur")
                       (let ((m (parse-px-milli arg)))
                         (if (or (not (car m)) (fx< (cdr m) 0))
                           (make-filterspecv16 nil 0 0 0 100 100)
-                          (let* ((r (_cu/clampi (fx/ (cdr m) 1000) 0 8))
+                          (let* ((r (_cu/clampi (lim/lim-fxd (cdr m) 1000) 0 8))
                                  (br1 (_cu/imin 8 (fx+ (filterspecv16-blur-r sp) r))))
                             (parse-filter-go s (fx+ rp 1) n
                               (make-filterspecv16 t ops1 br1 (filterspecv16-gray-pct sp)
                                 (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp)))))))
-                     ((equal fn "grayscale")
+                     ((lim/lim-se? fn "grayscale")
                       (let ((gp0 (parse-pct-arg arg 100)))
                         (if (fx< gp0 0)
                           (make-filterspecv16 nil 0 0 0 100 100)
                           (parse-filter-go s (fx+ rp 1) n
                             (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (_cu/clampi gp0 0 100)
                               (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp))))))
-                     ((equal fn "brightness")
+                     ((lim/lim-se? fn "brightness")
                       (let ((bp0 (parse-pct-arg arg 100)))
                         (if (fx< bp0 0)
                           (make-filterspecv16 nil 0 0 0 100 100)
                           (parse-filter-go s (fx+ rp 1) n
                             (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (filterspecv16-gray-pct sp)
                               (_cu/clampi bp0 0 400) (filterspecv16-cont-pct sp))))))
-                     ((equal fn "contrast")
+                     ((lim/lim-se? fn "contrast")
                       (let ((cp0 (parse-pct-arg arg 100)))
                         (if (fx< cp0 0)
                           (make-filterspecv16 nil 0 0 0 100 100)
@@ -495,7 +473,7 @@
   ;; Parse CSS `filter` (grayscale/brightness/contrast/blur only; ANY non-none valid filter sets active = t).
   (def v16-parse-filter ((raw str)) -> FilterSpecV16
     (let ((s (bytes-ascii-downcase (trim-s raw))))
-      (if (or (fx= (len s) 0) (equal s "none"))
+      (if (or (fx= (len s) 0) (lim/lim-se? s "none"))
         (make-filterspecv16 nil 0 0 0 100 100)
         (parse-filter-go s 0 (len s) (make-filterspecv16 nil 0 0 0 100 100)))))
 
@@ -521,9 +499,9 @@
               (da (u8-vec-ref rgba (fx+ po 3)))
               (na (fx+ sa (v16-div-floor (fx+ (fx* da (fx- 255 sa)) 127) 255)))
               (dr (u8-vec-ref rgba po)) (dg (u8-vec-ref rgba (fx+ po 1))) (db (u8-vec-ref rgba (fx+ po 2)))
-              (nr (if (fx<= na 0) 0 (blend255 sr dr (if (fx= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))))
-              (ng (if (fx<= na 0) 0 (blend255 sg dg (if (fx= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))))
-              (nb (if (fx<= na 0) 0 (blend255 sb db (if (fx= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))))
+              (nr (if (fx<= na 0) 0 (blend255 sr dr (if (fx= na 0) 0 (_cu/imin 255 (lim/lim-fxd (fx* sa 255) na))))))
+              (ng (if (fx<= na 0) 0 (blend255 sg dg (if (fx= na 0) 0 (_cu/imin 255 (lim/lim-fxd (fx* sa 255) na))))))
+              (nb (if (fx<= na 0) 0 (blend255 sb db (if (fx= na 0) 0 (_cu/imin 255 (lim/lim-fxd (fx* sa 255) na))))))
               (oa (u8-vec-ref aocc pi))
               (noa (_cu/imax oa na))
               ((r1 !u8-vec) (u8-vec-set rgba po nr))
@@ -580,9 +558,9 @@
               (na (fx+ sa (v16-div-floor (fx+ (fx* da (fx- 255 sa)) 127) 255)))
               (sr (u8-vec-ref crgba co)) (sg (u8-vec-ref crgba (fx+ co 1))) (sb (u8-vec-ref crgba (fx+ co 2)))
               (dr (u8-vec-ref prgba po)) (dg (u8-vec-ref prgba (fx+ po 1))) (db (u8-vec-ref prgba (fx+ po 2)))
-              (nr (if (fx<= na 0) 0 (blend255 sr dr (if (fx= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))))
-              (ng (if (fx<= na 0) 0 (blend255 sg dg (if (fx= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))))
-              (nb (if (fx<= na 0) 0 (blend255 sb db (if (fx= na 0) 0 (_cu/imin 255 (fx/ (fx* sa 255) na))))))
+              (nr (if (fx<= na 0) 0 (blend255 sr dr (if (fx= na 0) 0 (_cu/imin 255 (lim/lim-fxd (fx* sa 255) na))))))
+              (ng (if (fx<= na 0) 0 (blend255 sg dg (if (fx= na 0) 0 (_cu/imin 255 (lim/lim-fxd (fx* sa 255) na))))))
+              (nb (if (fx<= na 0) 0 (blend255 sb db (if (fx= na 0) 0 (_cu/imin 255 (lim/lim-fxd (fx* sa 255) na))))))
               (noa (_cu/imax (u8-vec-ref paocc pi) (_cu/imax na ca)))
               ((r1 !u8-vec) (u8-vec-set prgba po nr))
               ((r2 !u8-vec) (u8-vec-set r1 (fx+ po 1) ng))
@@ -614,16 +592,16 @@
     (if (fx>= i n)
       rgba
       (let* ((r0 (u8-vec-ref rgba i)) (g0 (u8-vec-ref rgba (fx+ i 1))) (b0 (u8-vec-ref rgba (fx+ i 2)))
-             (luma (fx/ (fx+ (fx+ (fx* r0 77) (fx* g0 150)) (fx* b0 29)) 256))
-             (r1 (if (fx> gp 0) (fx/ (fx+ (fx* r0 (fx- 100 gp)) (fx* luma gp)) 100) r0))
-             (g1 (if (fx> gp 0) (fx/ (fx+ (fx* g0 (fx- 100 gp)) (fx* luma gp)) 100) g0))
-             (b1 (if (fx> gp 0) (fx/ (fx+ (fx* b0 (fx- 100 gp)) (fx* luma gp)) 100) b0))
-             (r2 (_cu/clampi (fx/ (fx* r1 bp) 100) 0 255))
-             (g2 (_cu/clampi (fx/ (fx* g1 bp) 100) 0 255))
-             (b2 (_cu/clampi (fx/ (fx* b1 bp) 100) 0 255))
-             (r3 (_cu/clampi (fx+ 128 (fx/ (fx* (fx- r2 128) cp) 100)) 0 255))
-             (g3 (_cu/clampi (fx+ 128 (fx/ (fx* (fx- g2 128) cp) 100)) 0 255))
-             (b3 (_cu/clampi (fx+ 128 (fx/ (fx* (fx- b2 128) cp) 100)) 0 255))
+             (luma (lim/lim-fxd (fx+ (fx+ (fx* r0 77) (fx* g0 150)) (fx* b0 29)) 256))
+             (r1 (if (fx> gp 0) (lim/lim-fxd (fx+ (fx* r0 (fx- 100 gp)) (fx* luma gp)) 100) r0))
+             (g1 (if (fx> gp 0) (lim/lim-fxd (fx+ (fx* g0 (fx- 100 gp)) (fx* luma gp)) 100) g0))
+             (b1 (if (fx> gp 0) (lim/lim-fxd (fx+ (fx* b0 (fx- 100 gp)) (fx* luma gp)) 100) b0))
+             (r2 (_cu/clampi (lim/lim-fxd (fx* r1 bp) 100) 0 255))
+             (g2 (_cu/clampi (lim/lim-fxd (fx* g1 bp) 100) 0 255))
+             (b2 (_cu/clampi (lim/lim-fxd (fx* b1 bp) 100) 0 255))
+             (r3 (_cu/clampi (fx+ 128 (lim/lim-fxd (fx* (fx- r2 128) cp) 100)) 0 255))
+             (g3 (_cu/clampi (fx+ 128 (lim/lim-fxd (fx* (fx- g2 128) cp) 100)) 0 255))
+             (b3 (_cu/clampi (fx+ 128 (lim/lim-fxd (fx* (fx- b2 128) cp) 100)) 0 255))
              ((v1 !u8-vec) (u8-vec-set rgba i r3))
              ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) g3))
              ((v3 !u8-vec) (u8-vec-set v2 (fx+ i 2) b3)))
@@ -632,10 +610,10 @@
   (def- blur-h-row! ((src u8-vec) (dst !u8-vec) (lw i64) (y i64) (x i64) (rad i64) (win i64)) -> !u8-vec
     (if (fx>= x lw) dst
       (let* ((sums (blur-h-win src lw y (fx- x rad) (fx+ x rad) 0 0 0 0))
-             (sa (fx/ (tuple-a sums) win))
-             (sr (if (fx<= sa 0) 0 (_cu/clampi (fx/ (tuple-r sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
-             (sg (if (fx<= sa 0) 0 (_cu/clampi (fx/ (tuple-g sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
-             (sb (if (fx<= sa 0) 0 (_cu/clampi (fx/ (tuple-b sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
+             (sa (lim/lim-fxd (tuple-a sums) win))
+             (sr (if (fx<= sa 0) 0 (_cu/clampi (lim/lim-fxd (tuple-r sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
+             (sg (if (fx<= sa 0) 0 (_cu/clampi (lim/lim-fxd (tuple-g sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
+             (sb (if (fx<= sa 0) 0 (_cu/clampi (lim/lim-fxd (tuple-b sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
              (po (fxshl (fx+ (fx* y lw) x) 2))
              ((d1 !u8-vec) (u8-vec-set dst po sr))
              ((d2 !u8-vec) (u8-vec-set d1 (fx+ po 1) sg))
@@ -676,10 +654,10 @@
       ((fx>= x lw) (blur-v-all! src dst aocc lw lh (fx+ y 1) 0 rad win))
       (t
        (let* ((sums (blur-v-win src lw lh x (fx- y rad) (fx+ y rad) 0 0 0 0))
-              (sa (_cu/clampi (fx/ (tuple-a sums) win) 0 255))
-              (sr (if (fx<= sa 0) 0 (_cu/clampi (fx/ (tuple-r sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
-              (sg (if (fx<= sa 0) 0 (_cu/clampi (fx/ (tuple-g sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
-              (sb (if (fx<= sa 0) 0 (_cu/clampi (fx/ (tuple-b sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
+              (sa (_cu/clampi (lim/lim-fxd (tuple-a sums) win) 0 255))
+              (sr (if (fx<= sa 0) 0 (_cu/clampi (lim/lim-fxd (tuple-r sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
+              (sg (if (fx<= sa 0) 0 (_cu/clampi (lim/lim-fxd (tuple-g sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
+              (sb (if (fx<= sa 0) 0 (_cu/clampi (lim/lim-fxd (tuple-b sums) (_cu/imax 1 (tuple-a sums))) 0 255)))
               (pi (fx+ (fx* y lw) x)) (po (fxshl pi 2))
               ((d1 !u8-vec) (u8-vec-set dst po sr))
               ((d2 !u8-vec) (u8-vec-set d1 (fx+ po 1) sg))
@@ -766,7 +744,7 @@
          (paint-xform-go! f4 dev-w dpr-q4 box y y1 (fx+ x 1) x0 x1 sr sg sb sa)))
       (t (paint-xform-go! fb dev-w dpr-q4 box y y1 (fx+ x 1) x0 x1 sr sg sb sa))))
 
-  (def v16-paint-transformed-solid! ((fb !u8-vec) (dev-w i64) (dev-h i64) (dpr-q4 i64)
+  (def- v16-paint-transformed-solid! ((fb !u8-vec) (dev-w i64) (dev-h i64) (dpr-q4 i64)
                                      (box PresentedBoxV16) (rgba-col i64)) -> !u8-vec
     (let* ((ab (presentedboxv16-aabb box))
            (x0 (_cu/imax 0 (aabbv16-x0 ab))) (y0 (_cu/imax 0 (aabbv16-y0 ab)))

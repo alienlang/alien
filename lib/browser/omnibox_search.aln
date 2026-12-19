@@ -5,13 +5,7 @@
 
 (module browser.omnibox_search
   (export
-    OMNIBOX-MAX-RESULTS OMNIBOX-MAX-DOCS OMNIBOX-MAX-QUERY-BYTES
-    OmniboxDoc make-omniboxdoc omniboxdoc-p
-    omniboxdoc-id omniboxdoc-kind omniboxdoc-url omniboxdoc-title omniboxdoc-visits
-    OmniboxHit make-omniboxhit omniboxhit-p omniboxhit-doc omniboxhit-score
-    OmniboxIndex omniboxindex-p omniboxindex-doc-count omniboxindex-cache-hit omniboxindex-last-prefix
-    omnibox-index-new omnibox-index-add omnibox-index-remove omnibox-index-build
-    omnibox-search omnibox-search-json)
+    OMNIBOX-MAX-RESULTS OMNIBOX-MAX-DOCS OMNIBOX-MAX-QUERY-BYTES OmniboxDoc make-omniboxdoc omniboxdoc-id OmniboxHit omniboxhit-doc omniboxhit-score OmniboxIndex omniboxindex-doc-count omniboxindex-cache-hit omniboxindex-last-prefix omnibox-index-add omnibox-index-remove omnibox-index-build omnibox-search omnibox-search-json)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -65,7 +59,7 @@
       (sr/make-searchdef 1 1 fs rk)))
 
   ;; Create an empty OmniboxIndex backed by db_mobile.search.
-  (def omnibox-index-new () -> OmniboxIndex
+  (def- omnibox-index-new () -> OmniboxIndex
     (let ((sidx (match (sr/search-index-new (omnibox-search-def))
                   ((res/Ok si) si)
                   ((res/Err _) (error "omnibox: static SearchDef invalid")))))

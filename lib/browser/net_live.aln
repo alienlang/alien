@@ -7,24 +7,7 @@
 ;;; Compile callers with: build/alien --acr --lib-dir lib ...
 
 (module browser.net_live
-  (export LiveFetchResp make-livefetchresp livefetchresp-p
-          livefetchresp-final-url livefetchresp-final-origin livefetchresp-status
-          livefetchresp-content-type livefetchresp-body livefetchresp-raw-sha256
-          livefetchresp-hops livefetchresp-pinned-ip livefetchresp-headers
-          CachedFetchOutcome make-cachedfetchoutcome cachedfetchoutcome-p
-          cachedfetchoutcome-resp cachedfetchoutcome-cache cachedfetchoutcome-jar cachedfetchoutcome-from-cache
-          SitePool make-sitepool sitepool-p sitepool-pools sitepool-max-sites
-          PooledFetchOutcome make-pooledfetchoutcome pooledfetchoutcome-p
-          pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused pooledfetchoutcome-protocol
-          site-pool-new site-pool-count site-pool-close-all
-          net-live-aosn1-backend-id net-live-aosn1-check-host-ip
-          net-live-anet2-dns-answers-ok
-          net-live-accept-header net-live-tls-cache-accept net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
-          net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
-          net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
-          net-live-fetch-verified
-          net-live-fetch-sse net-live-fetch-sse-pinned net-live-ws-exchange
-          net-live-ws-exchange-v18 net-live-fetch-sse-v18)
+  (export LiveFetchResp livefetchresp-final-origin livefetchresp-status livefetchresp-content-type livefetchresp-body livefetchresp-hops livefetchresp-pinned-ip livefetchresp-headers CachedFetchOutcome cachedfetchoutcome-resp cachedfetchoutcome-cache cachedfetchoutcome-jar cachedfetchoutcome-from-cache SitePool sitepool-max-sites PooledFetchOutcome pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused site-pool-new site-pool-count site-pool-close-all net-live-aosn1-backend-id net-live-aosn1-check-host-ip net-live-anet2-dns-answers-ok net-live-accept-header net-live-tls-cache-accept net-live-fetch net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls net-live-fetch-verified net-live-fetch-sse net-live-ws-exchange)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -51,7 +34,7 @@
   (import browser.sec_url :as u)
   (import browser.sec_validate :as sv)
   (import browser.cors :as cors)
-  (import browser.net_cache :as nc)
+  (import browser.net_cache :as nc) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Verified live HTTP/HTTPS fetch response with authenticated final origin and raw payload SHA-256.
   (struct LiveFetchResp
@@ -71,8 +54,8 @@
 
   ;; True when lowercased host is a standard loopback hostname permitted only under explicit allow-loopback.
   (def- loopback-hostname-p ((h str)) -> bool
-    (or (equal h "localhost") (equal h "localhost.localdomain")
-        (equal h "ip6-localhost") (equal h "ip6-loopback")))
+    (or (se? h "localhost") (se? h "localhost.localdomain")
+        (se? h "ip6-localhost") (se? h "ip6-loopback")))
 
   ;; Validate canonical IPv4 octets against AlienNet AOSN1 deny/LAN/zone rules.
   (def- aosn1-check-v4 ((os (list i64)) (allow-loopback bool)) -> (res/Result i64 str)
@@ -177,7 +160,7 @@
       (res/Err "ERR_DNS_SSRF: no public/permitted IP address resolved for host")
       (let* ((ip (car ips))
              (is-v6 (>= (bytes-find-byte ip 0 58) 0))
-             (probe (cat scheme "://" (if is-v6 (cat "[" ip "]") ip) ":" (str port) "/")))
+             (probe (cat (cat (cat (cat (cat scheme "://") (if is-v6 (cat (cat "[" ip) "]") ip)) ":") (str port)) "/")))
         (match (u/sec-url-parse probe upol)
           ((res/Ok _)
            (match (net-live-aosn1-check-host-ip host ip (u/urlpolicy-allow-loopback upol))
@@ -187,13 +170,13 @@
 
   ;; Resolve hostname via pure RFC-1035 acr_net DNS, enforce anet-2 all-answers zone homogeneity,
   ;; and pin the first UrlPolicy+AOSN1-approved IP (zero TOCTOU rebind).
-  (def net-resolve-and-pin-ip ((su u/SafeUrl) (upol u/UrlPolicy) (timeout-ms i64))
+  (def- net-resolve-and-pin-ip ((su u/SafeUrl) (upol u/UrlPolicy) (timeout-ms i64))
       -> (res/Result str str) (!io !fs-ro !try)
     (let* ((orig (u/safeurl-origin su))
            (host (u/origin-host orig))
            (scheme (u/origin-scheme orig))
            (port (u/origin-port orig)))
-      (if (equal host "localhost")
+      (if (se? host "localhost")
         (if (u/urlpolicy-allow-loopback upol)
           (match (net-live-aosn1-check-host-ip host "127.0.0.1" t)
             ((res/Ok _) (res/Ok "127.0.0.1"))
@@ -226,22 +209,22 @@
       (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
         t
         (let ((lc (bytes-ascii-downcase name)))
-          (or (equal lc "accept-encoding")
-              (equal lc "host")
-              (equal lc "content-length")
-              (equal lc "transfer-encoding")
-              (equal lc "connection")
-              (equal lc "keep-alive")
-              (equal lc "te")
-              (equal lc "trailer")
-              (equal lc "upgrade")
-              (equal lc "expect")
-              (equal lc "via")
-              (equal lc "max-forwards")
-              (equal lc "idempotency-key")
-              (equal lc "forwarded")
-              (equal lc "x-forwarded-for")
-              (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))))
+          (or (se? lc "accept-encoding")
+              (se? lc "host")
+              (se? lc "content-length")
+              (se? lc "transfer-encoding")
+              (se? lc "connection")
+              (se? lc "keep-alive")
+              (se? lc "te")
+              (se? lc "trailer")
+              (se? lc "upgrade")
+              (se? lc "expect")
+              (se? lc "via")
+              (se? lc "max-forwards")
+              (se? lc "idempotency-key")
+              (se? lc "forwarded")
+              (se? lc "x-forwarded-for")
+              (and (fx>= (len lc) 6) (se? (sub lc 0 6) "proxy-")))))))
 
   ;; Case-insensitively strip AlienNet Section 6.4 broker-owned headers from outgoing request pair-lists.
   (def- anet5-strip-hdr-pairs ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
@@ -281,14 +264,14 @@
   (def- req-path-of ((su u/SafeUrl)) -> str
     (let ((p (u/safeurl-path su)) (q (u/safeurl-query su)))
       (let ((p0 (if (= (len p) 0) "/" p)))
-        (if (= (len q) 0) p0 (cat p0 "?" q)))))
+        (if (= (len q) 0) p0 (cat (cat p0 "?") q)))))
 
   ;; Format canonical Host header preserving non-default port.
   (def- host-hdr-of ((orig u/Origin)) -> str
     (let ((h (u/origin-host orig)) (s (u/origin-scheme orig)) (p (u/origin-port orig)))
-      (if (or (and (equal s "http") (= p 80)) (and (equal s "https") (= p 443)))
+      (if (or (and (se? s "http") (= p 80)) (and (se? s "https") (= p 443)))
         h
-        (cat h ":" (str p)))))
+        (cat (cat h ":") (str p)))))
 
   ;; True for HTTP 301/302/303/307/308 redirect status codes.
   (def- is-redirect-status? ((st i64)) -> bool
@@ -307,7 +290,7 @@
     (if (null hs)
       (reverse acc)
       (let ((k (bytes-ascii-downcase (car (car hs)))))
-        (if (or (equal k "cookie") (equal k "authorization") (equal k "if-none-match"))
+        (if (or (se? k "cookie") (se? k "authorization") (se? k "if-none-match"))
           (strip-cred-hdrs (cdr hs) acc)
           (strip-cred-hdrs (cdr hs) (cons (car hs) acc))))))
 
@@ -316,7 +299,7 @@
     (if (null hs)
       (reverse acc)
       (let ((k (bytes-ascii-downcase (car (car hs)))))
-        (if (equal k "if-none-match")
+        (if (se? k "if-none-match")
           (strip-cond-hdrs (cdr hs) acc)
           (strip-cond-hdrs (cdr hs) (cons (car hs) acc))))))
 
@@ -495,11 +478,11 @@
                (with-floor (if (< scaled 65536) 65536 scaled))
                (eff-max (if (< with-floor max-resp) with-floor max-resp)))
           (cond
-            ((or (= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
-            ((equal enc "zstd") (live-zstd-decode raw-body eff-max))
-            ((equal enc "br") (live-brotli-decode raw-body eff-max))
-            ((equal enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
-            ((equal enc "deflate")
+            ((or (= (len enc) 0) (se? enc "identity")) (res/Ok raw-body))
+            ((se? enc "zstd") (live-zstd-decode raw-body eff-max))
+            ((se? enc "br") (live-brotli-decode raw-body eff-max))
+            ((se? enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
+            ((se? enc "deflate")
              (match (z/zlib-decompress-limit raw-body eff-max)
                ((res/Ok out) (res/Ok out))
                ((res/Err _) (z/deflate-decompress-limit raw-body eff-max))))
@@ -509,9 +492,9 @@
   (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool
     (let ((pin (get-or opts 'pin ""))
           (ca (get-or opts 'ca-pem "")))
-      (and (equal (get-or opts 'insecure-skip-verify "false") "false")
+      (and (se? (get-or opts 'insecure-skip-verify "false") "false")
            (or (fx= (len pin) 32)
-               (and (equal pin "") (fx> (len ca) 0))))))
+               (and (fx= (len pin) 0) (fx> (len ca) 0))))))
 
   ;; Wrap a 32-byte SPKI pin string into an `acr_http_client` TLS options map (empty map when pin length != 32).
   (def- tls-opts-from-pin ((pinned-tls-pub str)) -> (map sym str)
@@ -543,11 +526,8 @@
              (cp (get-or opts 'client-cert-pem ""))
              (cd (get-or opts 'client-cert-der ""))
              (nul (bytes-byte 0))
-             (tag (sha256 (cat (str (len pin)) ":" pin nul
-                               (str (len ca)) ":" ca nul
-                               (str (len cp)) ":" cp nul
-                               (str (len cd)) ":" cd))))
-        (cat acc "|tls:" tag))))
+             (tag (sha256 (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (str (len pin)) ":") pin) nul) (str (len ca))) ":") ca) nul) (str (len cp))) ":") cp) nul) (str (len cd))) ":") cd))))
+        (cat (cat acc "|tls:") tag))))
 
   ;; Close the latest TLS connection carried inside an HttpReadEx source on best effort.
   (def- close-dl-tls ((src hp/DlSrc)) -> bool (!io !try)
@@ -748,7 +728,7 @@
     (net-live-fetch-cached-pinned raw-url top-origin cache jar now-ms upol limits "" timeout-ms))
 
   ;; Capability-gated, DNS-rebind-pinned SSE fetch enforcing sse-url-allowed? on EVERY redirect hop (Opus H2/M4 fix!).
-  (def net-live-fetch-sse-pinned ((raw-url str) (cap-mask i64) (tab-origin u/Origin)
+  (def- net-live-fetch-sse-pinned ((raw-url str) (cap-mask i64) (tab-origin u/Origin)
                                   (allow-origins (list str)) (upol u/UrlPolicy) (limits lim/BrowserLimits)
                                   (pinned-tls-pub str) (timeout-ms i64))
       -> (res/Result (list nc/SseEvent) str) (!io !fs-ro !try)
@@ -794,7 +774,7 @@
               ((res/Err e) (res/Err e))
               ((res/Ok pinned-ip)
                (let* ((req-path (if (> (len (u/safeurl-query su)) 0)
-                                  (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                  (cat (cat (u/safeurl-path su) "?") (u/safeurl-query su))
                                   (u/safeurl-path su)))
                       (opts (ws/make-wsopts 65536 timeout-ms timeout-ms 10))
                       (conn (ws/acr-ws-connect-opts pinned-ip (u/safeurl-port su) req-path opts)))
@@ -813,7 +793,7 @@
     (net-live-fetch-pinned raw-url upol limits "" timeout-ms))
 
   ;; Execute a live HTTPS (32-byte pinned TLS 1.3 peer key) or HTTP fetch with full security gates.
-  (def net-live-fetch-pinned ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits)
+  (def- net-live-fetch-pinned ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits)
                               (pinned-tls-pub str) (timeout-ms i64))
       -> (res/Result LiveFetchResp str) (!io !fs-ro !try)
     (match (u/sec-url-parse raw-url upol)
@@ -900,7 +880,7 @@
                        ;; acr-h2-connect-transport-opts owns fd and closes it on error (do not double-close!).
                        (res/Err "ERR_H2_NET: HTTP/2 preface/handshake failed")
                        (let* ((req-path (if (> (len (u/safeurl-query su)) 0)
-                                          (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                          (cat (cat (u/safeurl-path su) "?") (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (req-hdrs (map "accept" (live-accept-header)
                                              "accept-encoding" "br, gzip, deflate"
@@ -922,7 +902,7 @@
                                    (res/Ok (make-livefetchresp (u/safeurl-canonical su) (u/safeurl-origin su)
                                              st ct body (sha256 raw-body) 0 pinned-ip nh)))))))
                            ((h2/H2StreamReset _ ec) (res/Err (cat "ERR_H2_RST: stream reset code=" (str ec))))
-                           ((h2/H2GoAwayErr _ ec dbg) (res/Err (cat "ERR_H2_GOAWAY: code=" (str ec) " " dbg)))
+                           ((h2/H2GoAwayErr _ ec dbg) (res/Err (cat (cat (cat "ERR_H2_GOAWAY: code=" (str ec)) " ") dbg)))
                            ((h2/H2Err detail) (res/Err (cat "ERR_H2_ERR: " detail)))))))))))))))))
 
   ;; Direct HTTP/3 over QUIC client fetch via acr_h3 with DNS-rebind IP pinning, mandatory 32-byte peer key pin,
@@ -953,7 +933,7 @@
                        (progn (h3/acr-h3-close cl0)
                               (res/Err "ERR_H3_AUTHORITY: failed to set HTTP/3 :authority"))
                        (let* ((req-path (if (> (len (u/safeurl-query su)) 0)
-                                          (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                          (cat (cat (u/safeurl-path su) "?") (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (req-hdrs (list (cons "accept" (live-accept-header))
                                               (cons "referrer-policy" "no-referrer")
@@ -1001,15 +981,15 @@
            (cond
              ((null pkey)
               (res/Err "ERR_POOL_PARTITION: opaque top-level origin or unsupported protocol cannot share pool"))
-             ((or (fx= sid (vs/SCHEME-HTTPS)) (equal proto "https") (equal proto "h2"))
+             ((or (fx= sid (vs/SCHEME-HTTPS)) (se? proto "https") (se? proto "h2"))
               (res/Err "ERR_POOL_TLS: pooled TLS over raw pinned-ip requires explicit SNI+pin; use net-live-fetch-pinned or net-live-fetch-h3"))
-             ((not (and (fx= sid (vs/SCHEME-HTTP)) (or (equal proto "http") (equal proto "h2c"))))
+             ((not (and (fx= sid (vs/SCHEME-HTTP)) (or (se? proto "http") (se? proto "h2c"))))
               (res/Err "ERR_POOL_SCHEME: protocol mismatches URL scheme"))
              (t
               (match (net-resolve-and-pin-ip su upol timeout-ms)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pinned-ip)
-                 (if (and (equal proto "h2c") (not (equal (u/safeurl-host su) pinned-ip)))
+                 (if (and (se? proto "h2c") (not (equal (u/safeurl-host su) pinned-ip)))
                    (res/Err "ERR_POOL_H2_AUTHORITY: pooled h2c requires IP-matching authority; use net-live-fetch-h2 for DNS hosts")
                    (let* ((part-key (nc/site-pool-key top-origin (u/safeurl-host su)))
                           (pm (sitepool-pools sp))
@@ -1020,13 +1000,13 @@
                               (sp1 (if has-p sp (make-sitepool (put pm part-key pool1) (sitepool-max-sites sp))))
                               (is-new (not has-p))
                               (req-path (if (> (len (u/safeurl-query su)) 0)
-                                          (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                          (cat (cat (u/safeurl-path su) "?") (u/safeurl-query su))
                                           (u/safeurl-path su)))
                               (base-hdrs (map "accept" (live-accept-header)
                                               "accept-encoding" "br, gzip, deflate"
                                               "referrer-policy" "no-referrer"
                                               "user-agent" "AlienBrowser/7.0"))
-                              (req-hdrs (if (equal proto "http")
+                              (req-hdrs (if (se? proto "http")
                                           (put base-hdrs "host" (host-hdr-of (u/safeurl-origin su)))
                                           base-hdrs))
                               (presp (hpool/http-pool-request-opts pool1 proto pinned-ip (u/safeurl-port su)
@@ -1080,10 +1060,10 @@
         ((res/Ok su)
          (let* ((pkey (nc/pool-partition-key top-origin proto (u/safeurl-host su) (u/safeurl-port su)))
                 (sid (u/safeurl-scheme-id su))
-                (is-tls? (or (equal proto "https") (equal proto "h2")))
+                (is-tls? (or (se? proto "https") (se? proto "h2")))
                 (scheme-ok? (if is-tls?
                               (fx= sid (vs/SCHEME-HTTPS))
-                              (and (fx= sid (vs/SCHEME-HTTP)) (or (equal proto "http") (equal proto "h2c"))))))
+                              (and (fx= sid (vs/SCHEME-HTTP)) (or (se? proto "http") (se? proto "h2c"))))))
            (cond
              ((null pkey)
               (res/Err "ERR_POOL_PARTITION: opaque top-level origin or unsupported protocol cannot share pool"))
@@ -1216,7 +1196,7 @@
 
   ;; Live V18 dual-scrubbed `wss://` text exchange routed over `browser.net_ws_sse` (IP-pinned `acr_tls`,
   ;; exact RFC 6455 `Sec-WebSocket-Accept` verification, guaranteed `acr-tls-close-scrub` on every exit path).
-  (def net-live-ws-exchange-v18 ((raw-url str) (page-origin str) (ws-key-b64 str) (ca-pem-or-path str)
+  (def- net-live-ws-exchange-v18 ((raw-url str) (page-origin str) (ws-key-b64 str) (ca-pem-or-path str)
                                  (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)
                                  (active-conns i64) (timeout-ms i64))
       -> (res/Result ws18/WsFrameV18 str) (!io !fs-ro !try)
@@ -1224,7 +1204,7 @@
 
   ;; Live V18 HTTPS Server-Sent Events (`text/event-stream`) fetch routed over `browser.net_ws_sse`
   ;; (IP-pinned `acr_tls`, RFC 9112 chunked decoding, duplicate-ACAO CORS check, 128 KiB cap, TLS scrub).
-  (def net-live-fetch-sse-v18 ((raw-url str) (page-origin str) (ca-pem-or-path str)
+  (def- net-live-fetch-sse-v18 ((raw-url str) (page-origin str) (ca-pem-or-path str)
                                (active-conns i64) (timeout-ms i64))
       -> (res/Result (list ws18/SseEventV18) str) (!io !fs-ro !try)
     (ws18/v18-sse-fetch-once! raw-url page-origin ca-pem-or-path active-conns timeout-ms)))

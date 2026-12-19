@@ -20,7 +20,7 @@
   (import raster_scan :as r)
   (import browser.bitmap_types :as pt)
   (import browser.legacy_parse :as lh)
-  (import browser.web_media_cold :as wmc)
+  (import browser.web_media_cold :as wmc) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def web-json-escape ((s str)) -> str (wmc/web-json-escape s))
 
@@ -55,12 +55,12 @@
   (def- unsafe-svg-attr? ((k str)) -> bool
     (let ((lo (bytes-ascii-downcase k)))
       (or (and (fx>= (len lo) 2) (fx= (byte lo 0) 111) (fx= (byte lo 1) 110))
-          (equal lo "xmlns")
-          (equal lo "xmlns:xlink"))))
+          (se? lo "xmlns")
+          (se? lo "xmlns:xlink"))))
 
   (def- unsafe-svg-tag? ((tg str)) -> bool
     (let ((lo (bytes-ascii-downcase tg)))
-      (or (equal lo "script") (equal lo "foreignobject"))))
+      (or (se? lo "script") (se? lo "foreignobject"))))
 
   (def- ser-map-attrs ((attrs (map str str)) (ks (list str)) (cap i64) (sb !strbuf)) -> !strbuf
     (if (or (null ks) (fx>= (strbuf-len sb) cap))
@@ -81,7 +81,7 @@
       sb
       (let ((tg (lh/legacynode-tag nd)))
         (cond
-          ((equal tg "#text")
+          ((se? tg "#text")
            (let ((t0 (lh/legacynode-text nd))) (xml-esc-go t0 0 (len t0) nil cap sb)))
           ((unsafe-svg-tag? tg) sb)
           (t
@@ -167,7 +167,7 @@
       (strbuf-to-str (strbuf-push-byte! sb 93))
       (let* ((d (car ds))
              (k (wmc/inlinemediadesc-kind d))
-             (pl (if (equal k "svg") (web-serialize-h5-svg doc (wmc/inlinemediadesc-nid d) 65536)
+             (pl (if (se? k "svg") (web-serialize-h5-svg doc (wmc/inlinemediadesc-nid d) 65536)
                    (wmc/inlinemediadesc-payload d))))
         (if (fx= (len pl) 0)
           (inl-items-go doc (cdr ds) first sb)

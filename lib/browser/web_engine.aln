@@ -4,27 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.web_engine
-  (export WebBox make-webbox webbox-p
-          webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h
-          webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px
-          webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id
-          webbox-underline webbox-shadow webbox-opacity
-          WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm
-          WebControl make-webcontrol webcontrol-p
-          webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id
-          webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h
-          WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h
-          WebPage make-webpage make-webpage-v9 webpage-p
-          webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh
-          webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags
-          webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls
-          webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset
-          web-page-with-view web-page-visible-view
-          web-has-scripts? web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs web-key-page
-          web-load-page web-load-page-v9 web-load-page-gen web-click-page web-click-page-v9
-          web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page! web-paint-page-scroll!
-          web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json
-          web-focus-next-control-json web-page-img-count web-page-control-count)
+  (export WebBox make-webbox webbox-p webbox-id webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id webbox-underline webbox-shadow webbox-opacity WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm WebControl make-webcontrol webcontrol-p webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action webcontrol-form-id webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h WebSticky make-websticky websticky-p websticky-b0 websticky-b1 websticky-orig-y websticky-top-px websticky-h WebPage make-webpage make-webpage-v9 webpage-p webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset web-page-with-view web-page-visible-view web-has-scripts? web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs web-load-page web-load-page-v9 web-load-page-gen web-click-page web-click-page-v9 web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page! web-paint-page-scroll! web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json web-focus-next-control-json web-page-img-count web-page-control-count)
 
   (import ttf :as ttf)
   (import html5 :as h5)
@@ -38,7 +18,7 @@
   (import browser.web_v12 :as w12)
   (import browser.web_engine_core :as wec)
   (import browser.js_vm :as js)
-  (import browser.js_compile :as jc)
+  (import browser.js_compile :as jc) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; --- Re-exported core types and accessors from browser.web_engine_core ---
 
@@ -180,7 +160,7 @@
     (wec/web-key-page-nojs pg focus-ctl key shift ext-css imgs form-vals f0 a0 f1 a1 f2 a2 limits))
 
   ;; Re-export keyboard focus & textarea handler under canonical `web-key-page` name.
-  (def web-key-page ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-css str)
+  (def- web-key-page ((pg WebPage) (focus-ctl str) (key str) (shift bool) (ext-css str)
                      (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
                      (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
                      (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (limits lim/BrowserLimits))
@@ -221,28 +201,28 @@
     (if (null ns)
       w
       (let* ((nd (car ns)) (tg (lh/legacynode-tag nd)))
-        (if (equal tg "#text")
+        (if (se? tg "#text")
           (walk-dom hdoc (cdr ns) need-cls? need-txt? has-oc? w)
           (let* ((attrs (lh/legacynode-attrs nd)) (nid (lh/legacynode-dom-id nd))
                  (id0 (get-or attrs "id" ""))
                  (idv (if (fx= (len id0) 0) "" (ws/trim id0)))
                  (oc (if has-oc? (wgt/raw-attr hdoc nid "onclick") ""))
                  (full (fx>= (walk-cnt w) 4000))
-                 (has-id (not (equal idv "")))
+                 (has-id (not (fx= (len idv) 0)))
                  (key (cond (full "")
                             (has-id idv)
-                            ((equal tg "body") "__body")
-                            ((or (not (equal oc "")) (equal tg "button") (equal tg "input") (and need-cls? (has attrs "class")))
+                            ((se? tg "body") "__body")
+                            ((or (not (fx= (len oc) 0)) (se? tg "button") (se? tg "input") (and need-cls? (has attrs "class")))
                              (cat "__n" (str nid)))
                             (t "")))
-                 (new? (and (not (equal key "")) (not (has (walk-domm w) key))))
+                 (new? (and (not (fx= (len key) 0)) (not (has (walk-domm w) key))))
                  (dom2 (if (not new?) (walk-domm w)
-                         (let ((txt (if need-txt? (ws/text-of-cap nd (if (or has-id (equal tg "button")) 4096 512)) "")))
+                         (let ((txt (if need-txt? (ws/text-of-cap nd (if (or has-id (se? tg "button")) 4096 512)) "")))
                            (put (walk-domm w) key
                                 (js/make-jsdomnode key tg txt
                                                    (wgt/js-attrs attrs (list "class" "value" "title" "placeholder" "alt" "href" "src" "type") (map)) nil)))))
-                 (w1 (make-walk (if (equal key "") (walk-keys w) (put (walk-keys w) nid key)) dom2
-                                (if (or (equal key "") (equal oc "")) (walk-clicks w) (cons (cons key oc) (walk-clicks w)))
+                 (w1 (make-walk (if (fx= (len key) 0) (walk-keys w) (put (walk-keys w) nid key)) dom2
+                                (if (or (fx= (len key) 0) (fx= (len oc) 0)) (walk-clicks w) (cons (cons key oc) (walk-clicks w)))
                                 (fx+ (walk-ignored w) (if (ws/ignored-tag? tg) 1 0)) (fx+ (walk-cnt w) (if new? 1 0))))
                  (nxt (if (ws/skip-tag? tg) (cdr ns) (rev-prepend-ln (reverse (lh/legacynode-children nd)) (cdr ns)))))
             (walk-dom hdoc nxt need-cls? need-txt? has-oc? w1))))))
@@ -278,10 +258,10 @@
       (let* ((k (car ks)) (v (get st k)) (sep (bytes-find-byte k 0 1)))
         (apply-state
           (cond
-            ((and (fx> (len k) 2) (equal (sub k 0 2) "d:") (has dom (sub k 2 (len k))))
+            ((and (fx> (len k) 2) (se? (sub k 0 2) "d:") (has dom (sub k 2 (len k))))
              (let ((nd (get dom (sub k 2 (len k)))))
                (put dom (js/jsdomnode-id nd) (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) v (js/jsdomnode-attrs nd) nil))))
-            ((and (fx> (len k) 2) (equal (sub k 0 2) "a:") (fx> sep 2) (has dom (sub k 2 sep)))
+            ((and (fx> (len k) 2) (se? (sub k 0 2) "a:") (fx> sep 2) (has dom (sub k 2 sep)))
              (let ((nd (get dom (sub k 2 sep))))
                (put dom (js/jsdomnode-id nd)
                     (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) (js/jsdomnode-text nd)
@@ -303,7 +283,7 @@
         (vec (at x 0) (at x 1) (at x 2) (js/jsrealm-logs (at x 0))))
       (let* ((st (webpage-js-state prev))
              (r0 (js/js-realm-with-origin (jc/js-realm-restore (apply-state (walk-domm w) st (map-keys st)) st lims) base-url))
-             (x (if (or (equal click-key "") (w12/ui-toggle-key-v12? click-key)) (vec r0 0 0) (jc/js-dispatch-forgiving r0 click-key "click" lims)))
+             (x (if (or (fx= (len click-key) 0) (w12/ui-toggle-key-v12? click-key)) (vec r0 0 0) (jc/js-dispatch-forgiving r0 click-key "click" lims)))
              (logs (append (webpage-console-logs prev) (js/jsrealm-logs (at x 0)))))
         (vec (at x 0) (fx+ (webpage-scripts-ran prev) (at x 1)) (fx+ (webpage-scripts-skipped prev) (at x 2))
              (if (fx> (len logs) 256) (ws/drop-s logs (fx- (len logs) 256)) logs)))))
@@ -319,7 +299,7 @@
            (scripts (lh/legacydoc-scripts ldoc))
            (has-oc (wgt/has-onclick-sink? (lh/legacydoc-blocked-sinks ldoc)))
            (ui-clk? (w12/ui-toggle-key-v12? click-key))
-           (prev-js (and (not (null prev)) (or (and (not (equal click-key "")) (not ui-clk?))
+           (prev-js (and (not (null prev)) (or (and (not (fx= (len click-key) 0)) (not ui-clk?))
                                                (wgt/has-js-state? (map-keys (webpage-js-state prev))))))
            (need-js (if (null prev) (or has-oc (wgt/has-nonempty-scripts? scripts)) prev-js))
            (need-cls (and need-js (or prev-js (wgt/scripts-need-classes? scripts))))
@@ -390,14 +370,14 @@
     (let* ((bs (webpage-boxes pg)) (i (wec/hit-viewport pg x-px y-px scroll-y)))
       (if (fx< i 0) (vec pg "" "" nil)
         (let* ((b (at bs i)) (did (webbox-dom-id b)) (href (webbox-href b))
-               (js-clk? (and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))))
+               (js-clk? (and (not (fx= (len did) 0)) (has (webpage-js-state pg) (cat "c:" did)))))
           (cond
             (js-clk?
              (let* ((pg1 (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
                                 (fx= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg)))
-                    (prev? (equal (get-or (webpage-js-state pg1) "t:prev" "0") "1")))
+                    (prev? (se? (get-or (webpage-js-state pg1) "t:prev" "0") "1")))
                (vec pg1 (if prev? "" href) did t)))
-            ((not (equal href "")) (vec pg href did nil))
+            ((not (fx= (len href) 0)) (vec pg href did nil))
             ((w12/ui-toggle-key-v12? did)
              (vec (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg)
                          (fx= (wec/webpage-bg-dark-flag pg) 1) (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg did (webpage-parse-gen pg))

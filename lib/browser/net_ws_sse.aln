@@ -13,32 +13,7 @@
 ;;;   - Guaranteed `acr_tls/acr-tls-close-scrub` on every exit path.
 
 (module browser.net_ws_sse
-  (export V18-WS-MAX-FRAME-BYTES V18-WS-MAX-CONCURRENT V18-WS-MAX-QUEUE
-          V18-SSE-MAX-EVENT-BYTES V18-SSE-MAX-EVENTS V18-SSE-MAX-RETRY-MS
-          WsFrameV18 make-wsframev18 wsframev18-p
-          wsframev18-fin wsframev18-opcode wsframev18-payload
-          SseEventV18 make-sseeventv18 sseeventv18-p
-          sseeventv18-id sseeventv18-event sseeventv18-data sseeventv18-retry-ms
-          WsConnV18 make-wsconnv18 wsconnv18-p
-          wsconnv18-tls wsconnv18-origin wsconnv18-host wsconnv18-closed
-          wsconnv18-rx-bytes wsconnv18-rx-buf
-          v18-ws-validate-url
-          v18-sse-validate-url
-          v18-ws-build-upgrade-req
-          v18-ws-validate-upgrade-resp
-          v18-ws-encode-client-frame
-          v18-ws-decode-server-frame-ex
-          v18-ws-decode-server-frame
-          v18-ws-reassemble-frame
-          v18-http-dechunk
-          v18-sse-validate-http-resp
-          v18-sse-parse-chunk
-          v18-ws-connect!
-          v18-ws-send-text!
-          v18-ws-recv!
-          v18-ws-close-scrub!
-          v18-ws-exchange-once!
-          v18-sse-fetch-once!)
+  (export V18-WS-MAX-FRAME-BYTES V18-WS-MAX-CONCURRENT V18-WS-MAX-QUEUE V18-SSE-MAX-EVENT-BYTES V18-SSE-MAX-EVENTS V18-SSE-MAX-RETRY-MS WsFrameV18 wsframev18-payload SseEventV18 sseeventv18-id sseeventv18-data sseeventv18-retry-ms WsConnV18 v18-ws-validate-url v18-sse-validate-url v18-ws-build-upgrade-req v18-ws-validate-upgrade-resp v18-ws-encode-client-frame v18-ws-decode-server-frame-ex v18-ws-decode-server-frame v18-ws-reassemble-frame v18-http-dechunk v18-sse-validate-http-resp v18-sse-parse-chunk v18-ws-exchange-once! v18-sse-fetch-once!)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -46,7 +21,7 @@
   (import acr_tls :as tls)
   (import acr_ws_wire :as wsw)
   (import browser.sec_url :as u)
-  (import browser.verify_sec_v18 :as vs18)
+  (import browser.verify_sec_v18 :as vs18) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def V18-WS-MAX-FRAME-BYTES () -> i64 65536)
   (def V18-WS-MAX-CONCURRENT () -> i64 4)
@@ -93,7 +68,7 @@
 
   (def v18-ws-validate-url ((raw-url str) (page-origin str) (active-conns i64)) -> (res/Result u/SafeUrl str)
     (cond
-      ((or (fx< (len raw-url) 7) (not (equal (bytes-ascii-downcase (sub raw-url 0 6)) "wss://")))
+      ((or (fx< (len raw-url) 7) (not (se? (bytes-ascii-downcase (sub raw-url 0 6)) "wss://")))
        (res/Err "ERR_PERM: native WebSocket requires wss:// (cleartext ws:// denied)"))
       ((has-ctl? raw-url 0 (len raw-url))
        (res/Err "ERR_PERM: CRLF/NUL rejected in WebSocket URL"))
@@ -105,7 +80,7 @@
 
   (def v18-sse-validate-url ((raw-url str) (page-origin str) (active-conns i64)) -> (res/Result u/SafeUrl str)
     (cond
-      ((or (fx< (len raw-url) 9) (not (equal (bytes-ascii-downcase (sub raw-url 0 8)) "https://")))
+      ((or (fx< (len raw-url) 9) (not (se? (bytes-ascii-downcase (sub raw-url 0 8)) "https://")))
        (res/Err "ERR_PERM: native SSE requires https://"))
       ((has-ctl? raw-url 0 (len raw-url))
        (res/Err "ERR_PERM: CRLF/NUL rejected in SSE URL"))
@@ -119,7 +94,7 @@
     (let* ((p0 (u/safeurl-path su))
            (p (if (fx= (len p0) 0) "/" p0))
            (q (u/safeurl-query su)))
-      (if (fx= (len q) 0) p (cat p "?" q))))
+      (if (fx= (len q) 0) p (cat (cat p "?") q))))
 
   (def v18-ws-build-upgrade-req ((su u/SafeUrl) (origin str) (ws-key-b64 str)) -> (res/Result str str)
     (match (canonical-origin origin)
@@ -128,17 +103,11 @@
        (let* ((orig (u/safeurl-origin su))
               (host (u/origin-host orig))
               (port (u/origin-port orig))
-              (host-hdr (if (fx= port 443) host (cat host ":" (str port))))
+              (host-hdr (if (fx= port 443) host (cat (cat host ":") (str port))))
               (path (extract-path su)))
          (if (or (fx= (len ws-key-b64) 0) (fx> (len ws-key-b64) 64) (has-ctl? ws-key-b64 0 (len ws-key-b64)))
            (res/Err "ERR_INVAL: invalid WebSocket handshake key")
-           (res/Ok (cat "GET " path " HTTP/1.1\r\n"
-                        "Host: " host-hdr "\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        "Origin: " corig "\r\n"
-                        "Sec-WebSocket-Key: " ws-key-b64 "\r\n"
-                        "Sec-WebSocket-Version: 13\r\n\r\n")))))))
+           (res/Ok (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "GET " path) " HTTP/1.1\r\n") "Host: ") host-hdr) "\r\n") "Upgrade: websocket\r\n") "Connection: Upgrade\r\n") "Origin: ") corig) "\r\n") "Sec-WebSocket-Key: ") ws-key-b64) "\r\n") "Sec-WebSocket-Version: 13\r\n\r\n")))))))
 
   ;; True iff every byte of s[i..n) is an RFC 9110 section 5.6.2 HTTP token byte (tchar).
   (def- http-tchar-p ((b i64)) -> bool
@@ -167,8 +136,8 @@
 
   ;; Parse HTTP/1.1 headers rejecting > 64 headers, missing-colon/obs-fold lines, invalid field-names, and CTLs.
   (def- singleton-hdr? ((k str)) -> bool
-    (or (equal k "access-control-allow-origin") (equal k "sec-websocket-accept") (equal k "content-type")
-        (equal k "content-length")))
+    (or (se? k "access-control-allow-origin") (se? k "sec-websocket-accept") (se? k "content-type")
+        (se? k "content-length")))
 
   ;; Parse CRLF-delimited HTTP/1.1 header lines strictly, marking duplicate singleton headers with `"__DUP__"`.
   (def- parse-http-hdrs-go ((s str) (i i64) (n i64) (cnt i64) (acc (map str str))) -> (res/Result (map str str) str)
@@ -196,7 +165,7 @@
                        (nv
                          (cond
                            ((and (has acc k) (singleton-hdr? k)) "__DUP__")
-                           ((has acc k) (cat (get acc k) ", " v))
+                           ((has acc k) (cat (cat (get acc k) ", ") v))
                            (t v))))
                   (parse-http-hdrs-go s ni n (fx+ cnt 1) (put acc k nv)))))))))))
 
@@ -230,11 +199,11 @@
                   (res/Err "ERR_PROTO: forbidden body framing header on HTTP 101 response"))
                  ((or (has hdrs "sec-websocket-protocol") (has hdrs "sec-websocket-extensions"))
                   (res/Err "ERR_PROTO: unrequested Sec-WebSocket-Protocol/Extensions rejected (RFC 6455 §4.1)"))
-                 ((not (equal upg "websocket"))
+                 ((not (se? upg "websocket"))
                   (res/Err "ERR_PROTO: missing or invalid Upgrade: websocket header"))
                  ((not (wsw/header-has-token-ci con "upgrade"))
                   (res/Err "ERR_PROTO: missing Connection: Upgrade token"))
-                 ((or (equal acc "__DUP__") (not (wsw/bytes-ct-eq acc exp-acc)))
+                 ((or (se? acc "__DUP__") (not (wsw/bytes-ct-eq acc exp-acc)))
                   (res/Err "ERR_PROTO: Sec-WebSocket-Accept digest mismatch"))
                  (t (res/Ok (sub resp (fx+ sep 4) (len resp))))))))))))
 
@@ -524,7 +493,7 @@
   (def- ct-is-sse? ((ct str)) -> bool
     (let ((n (len ct)))
       (and (fx>= n 17)
-           (equal (sub ct 0 17) "text/event-stream")
+           (se? (sub ct 0 17) "text/event-stream")
            (or (fx= n 17) (fx= (byte ct 17) 59) (fx= (byte ct 17) 32) (fx= (byte ct 17) 9)))))
 
   ;; Strictly parse an ASCII decimal Content-Length capped at max-v (returns -1 on empty, non-digit, or overflow).
@@ -563,14 +532,14 @@
                           (has-te (has hdrs "transfer-encoding"))
                           (has-cl (has hdrs "content-length"))
                           (cl-raw (trim-ws (get-or hdrs "content-length" "")))
-                          (cl-dup (equal cl-raw "__DUP__"))
+                          (cl-dup (se? cl-raw "__DUP__"))
                           (cl-val (if (and has-cl (not cl-dup)) (parse-cl-strict cl-raw 0 (len cl-raw) 0 524288) 0))
                           (st-ok (or (status-line-is? st-line "HTTP/1.1 200")
                                      (status-line-is? st-line "HTTP/1.0 200")))
-                          (ct-ok (and (not (equal ct "__DUP__")) (ct-is-sse? ct)))
+                          (ct-ok (and (not (se? ct "__DUP__")) (ct-is-sse? ct)))
                           (cors-ok (or (equal ctgt cpage)
-                                       (and (not (equal acao "__DUP__"))
-                                            (or (equal acao "*") (equal acao cpage)))))
+                                       (and (not (se? acao "__DUP__"))
+                                            (or (se? acao "*") (equal acao cpage)))))
                           (raw-body (sub raw (fx+ sep 4) (len raw))))
                      (cond
                        ((not st-ok) (res/Err "ERR_PROTO: SSE response status is not delimited HTTP 200"))
@@ -580,7 +549,7 @@
                         (res/Err "ERR_PROTO: invalid or oversized Content-Length header on SSE response"))
                        ((and has-cl (not (fx= (len raw-body) cl-val)))
                         (res/Err "ERR_PROTO: SSE body length does not match Content-Length"))
-                       ((and has-te (not (equal te "chunked")))
+                       ((and has-te (not (se? te "chunked")))
                         (res/Err "ERR_PROTO: unsupported or compound Transfer-Encoding on SSE response"))
                        ((not ct-ok) (res/Err "ERR_PROTO: SSE Content-Type is not text/event-stream"))
                        ((not cors-ok) (res/Err "ERR_CORS: cross-origin SSE denied without unique matching Access-Control-Allow-Origin"))
@@ -635,7 +604,7 @@
                   (val0 (if (fx< col 0) "" (sub ln (fx+ col 1) (len ln))))
                   (val (if (and (fx> (len val0) 0) (fx= (byte val0 0) 32)) (sub val0 1 (len val0)) val0)))
              (cond
-               ((equal fld "data")
+               ((se? fld "data")
                 (let* ((add-n (fx+ (len val) (if has-data 1 0)))
                        (new-len (fx+ (strbuf-len dsb) add-n)))
                   (if (or ovf (fx> (fx+ (len eid) (fx+ (len ev) new-len)) (V18-SSE-MAX-EVENT-BYTES)))
@@ -643,18 +612,18 @@
                     (let* (((b1 !strbuf) (if has-data (strbuf-push-byte! dsb 10) dsb))
                            ((b2 !strbuf) (strbuf-push-str! b1 val)))
                       (sse-lines-go s ni n eid ev b2 t ret nil acc)))))
-               ((equal fld "event")
+               ((se? fld "event")
                 (if (or ovf (fx> (len val) 256))
                   (sse-lines-go s ni n eid ev dsb has-data ret t acc)
                   (sse-lines-go s ni n eid val dsb has-data ret nil acc)))
-               ((equal fld "id")
+               ((se? fld "id")
                 (cond
                   ((fx>= (bytes-find-byte val 0 0) 0)
                    (sse-lines-go s ni n eid ev dsb has-data ret ovf acc))
                   ((or ovf (fx> (len val) 256))
                    (sse-lines-go s ni n eid ev dsb has-data ret t acc))
                   (t (sse-lines-go s ni n val ev dsb has-data ret nil acc))))
-               ((equal fld "retry")
+               ((se? fld "retry")
                 (let ((rv (parse-uint val 0 (len val) 0)))
                   (sse-lines-go s ni n eid ev dsb has-data (if (fx>= rv 0) rv ret) ovf acc)))
                (t (sse-lines-go s ni n eid ev dsb has-data ret ovf acc)))))))))
@@ -681,9 +650,9 @@
     (if (null ips)
       (res/Ok first-ip)
       (let* ((ip (car ips))
-             (lit (if (fx>= (bytes-find-byte ip 0 58) 0) (cat "[" ip "]") ip)))
-        (match (u/sec-url-parse (cat "https://" lit ":" (str port) "/") pol)
-          ((res/Err e) (res/Err (cat "ERR_SSRF_DNS_REBIND: disallowed resolved IP " ip ": " e)))
+             (lit (if (fx>= (bytes-find-byte ip 0 58) 0) (cat (cat "[" ip) "]") ip)))
+        (match (u/sec-url-parse (cat (cat (cat (cat "https://" lit) ":") (str port)) "/") pol)
+          ((res/Err e) (res/Err (cat (cat (cat "ERR_SSRF_DNS_REBIND: disallowed resolved IP " ip) ": ") e)))
           ((res/Ok _) (validate-all-ips-go (cdr ips) port pol first-ip))))))
 
   (def- resolve-and-pin ((host str) (port i64) (timeout-ms i64)) -> (res/Result str str) (!io !fs-ro !try)
@@ -762,7 +731,7 @@
     (read-http-all-chunks! tc (if (fx= (len acc) 0) nil (list acc)) (len acc) reads deadline-ns))
 
   ;; Close and zeroize TLS session key material via `acr_tls/acr-tls-close-scrub` on every exit path.
-  (def v18-ws-close-scrub! ((c WsConnV18)) -> WsConnV18 !io
+  (def- v18-ws-close-scrub! ((c WsConnV18)) -> WsConnV18 !io
     (if (wsconnv18-closed c)
       c
       (let ((tc (tls/acr-tls-close-scrub (wsconnv18-tls c))))
@@ -780,7 +749,7 @@
             (t (res/Err "ERR_RNG: OS CSPRNG failed to produce non-zero 4-byte WS mask")))))))
 
   ;; Connect an IP-pinned native `wss://` session over `acr_tls/acr-tls-connect-ca` (handles split upgrade headers).
-  (def v18-ws-connect! ((raw-url str) (page-origin str) (ca-pem-or-path str) (ws-key-b64 str)
+  (def- v18-ws-connect! ((raw-url str) (page-origin str) (ca-pem-or-path str) (ws-key-b64 str)
                         (active-conns i64) (timeout-ms i64)) -> (res/Result WsConnV18 str) (!io !fs-ro !try)
     (match (v18-ws-validate-url raw-url page-origin active-conns)
       ((res/Err e) (res/Err e))
@@ -812,7 +781,7 @@
                                (res/Ok (make-wsconnv18 c1 page-origin host nil 0 tail-buf 0 "")))))))))))))))))))
 
   ;; Send one masked UTF-8 text frame; returns closed conn on transport failure (no double-close).
-  (def v18-ws-send-text! ((c WsConnV18) (txt str) (m0 i64) (m1 i64) (m2 i64) (m3 i64))
+  (def- v18-ws-send-text! ((c WsConnV18) (txt str) (m0 i64) (m1 i64) (m2 i64) (m3 i64))
       -> (res/Result WsConnV18 (pair WsConnV18 str)) !io
     (if (wsconnv18-closed c)
       (res/Err (cons c "ERR_CLOSED: WebSocket already closed"))
@@ -827,7 +796,7 @@
                        (wsconnv18-frag-op c) (wsconnv18-frag-buf c)))))))))
 
   (def- is-truncated-err? ((e str)) -> bool
-    (and (fx>= (len e) 20) (equal (sub e 0 20) "ERR_INVAL: truncated")))
+    (and (fx>= (len e) 20) (se? (sub e 0 20) "ERR_INVAL: truncated")))
 
   ;; Multi-record & multi-fragment WS frame assembly under an absolute monotonic deadline (<= 16 TLS reads, <= 64 fragments, <= 131 KiB).
   (def- ws-recv-loop! ((tc tls/TLSConnection) (orig str) (host str) (rx-b i64) (buf str)
@@ -858,7 +827,7 @@
                    (cat buf (tlsreadres-data r)) fop fbuf (fx+ reads 1) frags deadline-ns)))))))))
 
   ;; Receive one server frame across arbitrary TLS record & RFC 6455 fragment boundaries (absolute deadline).
-  (def v18-ws-recv! ((c WsConnV18) (timeout-ms i64))
+  (def- v18-ws-recv! ((c WsConnV18) (timeout-ms i64))
       -> (res/Result (pair WsFrameV18 WsConnV18) (pair WsConnV18 str)) !io
     (if (wsconnv18-closed c)
       (res/Err (cons c "ERR_CLOSED: WebSocket already closed"))
@@ -908,10 +877,9 @@
                  (port (u/origin-port orig))
                  (tmo (clamp-tmo-ms timeout-ms 100 5000))
                  (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000)))
-                 (host-hdr (if (fx= port 443) host (cat host ":" (str port))))
+                 (host-hdr (if (fx= port 443) host (cat (cat host ":") (str port))))
                  (path (extract-path su))
-                 (req (cat "GET " path " HTTP/1.1\r\nHost: " host-hdr "\r\nOrigin: " corig
-                           "\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")))
+                 (req (cat (cat (cat (cat (cat (cat "GET " path) " HTTP/1.1\r\nHost: ") host-hdr) "\r\nOrigin: ") corig) "\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")))
             (match (resolve-and-pin host port tmo)
               ((res/Err e) (res/Err e))
               ((res/Ok pinned-ip)
