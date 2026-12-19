@@ -2,7 +2,7 @@
 
 First-class OpenTelemetry tracing, metrics, logs, and W3C context propagation built directly into the Alien compiler and standard library with zero external dependencies.
 
-When tracing is not enabled (the default `--no-otel`), the compiler erases every tracing form before code generation, producing a byte-for-byte identical binary with `0` extra instructions and `0` extra bytes. When `--otel` is enabled, Alien lowers scoped spans directly to AIR-L with lock-free SPSC ring buffers, wait-free ACR green-actor sidecars, strict `!trace` capability isolation, and an opt-in pure-Alien OTLP v1.3.2 SDK supporting HTTP/Protobuf, HTTP/JSON, gzip, OTLP/gRPC over HTTP/2 (`h2c` and pinned TLS 1.3), and `AF_UNIX` relays.
+When tracing is not enabled (the default `--no-otel`), the compiler erases every tracing form before code generation, producing a binary with an identical executable segment, `0` extra tracing instructions, and `0 B` stripped binary size delta. When `--otel` is enabled, Alien lowers scoped spans directly to AIR-L with lock-free SPSC ring buffers, wait-free ACR green-actor sidecars, strict `!trace` capability isolation, and an opt-in pure-Alien OTLP v1.3.2 SDK supporting HTTP/Protobuf, HTTP/JSON, gzip, OTLP/gRPC over HTTP/2 (`h2c` and pinned TLS 1.3), and `AF_UNIX` relays.
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/otel-bench-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/otel-bench-light.svg"><img src="assets/bench/otel-bench-light.svg" alt="Alien OpenTelemetry Benchmarks vs C++ and Go" width="390"></picture>
@@ -18,7 +18,7 @@ Alien separates compile-time tracing primitives from the opt-in OTLP SDK so appl
   - **Scoped span-token safety:** Span tokens are lexically scoped and verified for LIFO discipline in the AIR/MIR CFG verifier (`--verify-ir`) and XAO linker (`alien-link`), rejecting forged tokens, closure captures, escaped returns, and mixed `--otel`/`--no-otel` object links.
   - **Lock-free SPSC runtime:** Under `--otel`, spans record into per-producer SPSC ring buffers (capped at `16 MiB` by default, non-blocking drop-on-full), with `64 B` per-actor OTel sidecars under `--acr --otel`, vDSO monotonic/wall clocks on Linux, and `alien_otel_after_fork` lifecycle hooks for `--lib` C-ABI embeddings.
 - **Layer B (Opt-In Pure-Alien OTLP v1.3.2 SDK, [`lib/otel/`](../lib/otel/)):**
-  - **Pure Core (`lib/otel/core.aln`, 6 modules):** W3C Trace Context Level 1, W3C Baggage, 26-byte binary `OtelCtx`, single-word 64-bit head/tail samplers, OTLP/Protobuf v1.3.2 encoder + partial-success decoder, OTLP/JSON v1.3.2 encoder, and bounded metrics/logs. Compiles cleanly under `--caps none --strict-types --target wasm32-unknown-unknown` (the standalone W3C round-trip demo below compiles to `61,766 B` with `--wasm-compact --wasm-strip -O2`).
+  - **Pure Core (`lib/otel/core.aln`, 6 modules):** W3C Trace Context Level 1, W3C Baggage, 26-byte binary `OtelCtx`, single-word 64-bit head/tail samplers, OTLP/Protobuf v1.3.2 encoder + partial-success decoder, OTLP/JSON v1.3.2 encoder, and bounded metrics/logs. Compiles cleanly under `--caps none --strict-types --target wasm32-unknown-unknown` (the standalone W3C round-trip demo below compiles to `75,242 B` with `--wasm-compact --wasm-strip -O2`).
   - **SDK & Exporters (`lib/otel/otel.aln`, 6 modules):** Effect-polymorphic `SyncTracerProvider`, ACR `ActorTracerProvider` batch span processor, `OTEL_*` environment configuration with protocol-aware anti-smuggling header validation, OTLP/HTTP (Protobuf, gzip, JSON), OTLP/gRPC over HTTP/2 (`h2c` and Ed25519-pinned TLS 1.3 ALPN `h2`), and `AF_UNIX` binary/line-delimited relays.
   - **Pillar Adapters (`lib/otel/adapt_{web,db,dw}.aln`, 3 modules):** Thin zero-coupling trace adapters for AlienWeb (`SERVER`/`CLIENT` spans + cross-origin baggage stripping), AlienDB (`db.system = "aliendb"`), and AlienDW (`db.system = "aliendw"`).
 
@@ -78,7 +78,7 @@ Import `otel.core` (or `otel.context`) for 100% pure W3C `traceparent`, `tracest
     "user=alice,tier=pro"))
 ```
 
-Verify pure Wasm32 compilation with zero capabilities (`61,766 B` stripped):
+Verify pure Wasm32 compilation with zero capabilities (`75,242 B` stripped):
 
 ```sh
 build/alien --lib-dir lib --caps none --strict-types --target wasm32-unknown-unknown \
@@ -192,7 +192,7 @@ Each adapter is thin and opt-in, compiling cleanly under both `--otel` and `--no
 - **Linux x86-64 & AArch64:** Direct inline x86-64 disabled/mode-0 guards, zero-syscall static vDSO `clock_gettime` (with `INT64_MAX` overflow guard), lock-free SPSC rings, and full `--acr` M:N green-actor sidecar propagation.
 - **macOS / iOS AArch64 & Android AArch64:** Native `clock_gettime` PAL and `--lib` C-ABI prefix/shared-runtime exports.
 - **Windows x64 (`x86-64-pc-windows-msvc`):** `QueryPerformanceCounter` / `GetSystemTimePreciseAsFileTime` PAL and ABI-safe Win64 `alien_otel_after_fork` wrappers preserving non-volatile registers and `GetLastError`.
-- **WebAssembly (`wasm32` / WASI):** Pure `lib/otel/core.aln` compiles under `--caps none --strict-types --target wasm32-unknown-unknown` (`61,766 B` stripped with `--wasm-compact --wasm-strip -O2` for the W3C round-trip demo above), WASI `random_get` auto-seeding, and pull-based `OtelWasmStaging` (`otel-wasm-staging-new`, `otel-wasm-flush-to-staging`, `otel-wasm-take-batch`) for zero-network browser/edge hosts.
+- **WebAssembly (`wasm32` / WASI):** Pure `lib/otel/core.aln` compiles under `--caps none --strict-types --target wasm32-unknown-unknown` (`75,242 B` stripped with `--wasm-compact --wasm-strip -O2` for the W3C round-trip demo above), WASI `random_get` auto-seeding, and pull-based `OtelWasmStaging` (`otel-wasm-staging-new`, `otel-wasm-flush-to-staging`, `otel-wasm-take-batch`) for zero-network browser/edge hosts.
 - **C-ABI Shared Libraries (`--lib`):** Full `alien_lib_init` / `alien_lib_shutdown` BSS reset (preserving partial shard-unmap recovery state when `munmap` fails) and `alien_otel_after_fork` post-fork ring/state re-initialization.
 
 ## Module Inventory (`lib/otel/`, 15 Modules)
@@ -241,17 +241,16 @@ The 7-workload benchmark suite in [`bench/otel/`](../bench/otel/README.md) compa
 - **Reproduce locally:**
   - `build/alien-run --lib-dir lib bench/otel/run_bench.aln -- --out-json bench/otel/results.json`
 - **Verified highlights (`bench/otel/results.json`, median of 5 runs):**
-  - **W1 (Compile-time disabled, 50M ops):** Alien `#1` at `1.79 ns/op` (`0 B` stripped binary delta, `258.6M` insns), `1.14x` faster than C++ (`2.04 ns/op`) and `1.15x` faster than Go (`2.05 ns/op`).
-  - **W2a (SDK disabled, 10M spans):** Alien `#1` at `1.88 ns/span`, `1.23x` faster than C++ (`2.31 ns/span`) and `3.02x` faster than Go (`5.68 ns/span`).
-  - **W2b (AlwaysOff + full W3C propagation, 10M spans):** Alien `#1` at `6.84 ns/span` (`0.00 B/span` heap) vs C++ `7.43 ns/span` and Go `7.81 ns/span`.
-  - **W3a-1T (Lossless 1M sampled-in spans, 5/5 valid):** Alien `#1` at `250.00 ns/sp` (`4.00 M/s`), `1.39x` faster than C++ (`347.71 ns/sp`) and `2.44x` faster than Go (`609.99 ns/sp`).
-  - **W3b-sat (Saturation drop-on-full, 1M spans):** Alien `#1` at `76.45 ns/sp`, `1.15x` faster than C++ (`87.55 ns/sp`) and `2.13x` faster than Go (`162.94 ns/sp`).
-  - **W6 (End-to-end HTTP/1.1 + W3C `traceparent` & nonempty `tracestate`, 40k reqs/trial; loopback runs carry multi-percent variance):**
-    - **Compile-off (`--no-otel`):** Alien `#1` throughput (`438,464 req/s`, `1.04x` faster than C++ `422,980 req/s`, `2.06x` faster than Go `213,362 req/s`), `p50 = 29.89 us`, `p99 = 64.80 us` vs C++ `p50 = 27.27 us`, `p99 = 63.69 us` (latency WIP).
-    - **1% `TraceIdRatioBased`:** Alien `#1` throughput (`389,806 req/s`, `1.05x` faster than C++ `372,991 req/s`, `1.79x` faster than Go `217,602 req/s`) and `#1` `p99` (`70.59 us` vs C++ `71.62 us`), `+11.10%` delta vs `--no-otel` (lower than C++ `+11.82%`); C++ leads `p50` (`28.01 us` vs Alien `33.87 us`) (latency WIP).
-    - **100% `AlwaysOn`:** Alien `#1` throughput (`401,272 req/s`, `1.29x` faster than C++ `311,562 req/s`, `1.94x` faster than Go `206,492 req/s`) and `#1` `p99` (`73.75 us` vs C++ `86.01 us`); C++ leads `p50` (`32.29 us` vs Alien `36.09 us`) (latency WIP).
-  - **W7b (10k parked actors with open recording spans, `10,000/10,000` intact):** Alien `613.36 ns/resume` (`1.63x` faster than Go `997.33 ns/resume`) at `219.45 MiB` RSS vs Go `34.48 MiB` RSS and single-threaded C++20 stackless coroutines `12.17 MiB` RSS / `48.49 ns/resume` (WIP).
-  - **Remaining WIP rows:** W3a-8T (`INVALID` across all three languages under unthrottled drop-on-full: `2/5` Alien with median-elapsed trial `1,000,000` drained / `0` dropped, `0/5` C++/Go), W4 (`215.96 ns/op`, `1.29x` faster than Go `279.18 ns/op`, vs C++ `153.66 ns/op`), W5 (byte-identical `115,923 B` SHA-256 at `35.80 us/b`, `1.83x` faster than Go `65.36 us/b`, vs C++ `27.03 us/b`), and W7a (`473.17 MiB` / `10,425 ns/wake`). Full measurements and `perf stat` breakdowns live in [`bench/otel/results.json`](../bench/otel/results.json) and [`bench/otel/README.md`](../bench/otel/README.md).
+  - **W1 (Compile-time disabled, 50M ops):** Alien `#1` at `1.78 ns/op` (`0 B` stripped binary delta, `258.8M` insns), `1.15x` faster than C++ (`2.04 ns/op`) and `1.15x` faster than Go (`2.05 ns/op`).
+  - **W2a (SDK disabled, 10M spans):** Alien `#1` at `1.03 ns/span` vs C++ `1.70 ns/span` and Go `3.12 ns/span` (Alien and C++ typically tie near `1.0-1.4 ns/span` on quiet single-core runs).
+  - **W2b (AlwaysOff + full W3C propagation, 10M spans):** Alien `#1` at `6.84 ns/span` (`0.00 B/span` heap) vs C++ `7.21 ns/span` and Go `7.44 ns/span`.
+  - **W3b-sat (Saturation drop-on-full, 1M spans):** Alien `#1` at `74.55 ns/sp`, `1.17x` faster than C++ (`87.11 ns/sp`) and `2.18x` faster than Go (`162.44 ns/sp`).
+  - **W6 (End-to-end HTTP/1.1 + W3C `traceparent` & nonempty `tracestate`, 40k reqs/trial; `p50`/`p99` from median-throughput trial; loopback runs carry multi-percent variance):**
+    - **Off (`--no-otel` for Alien; runtime-off for C++ and Go):** Alien `#1` throughput (`449,416 req/s`, `1.27x` faster than C++ `355,196 req/s`, `2.06x` faster than Go `218,508 req/s`), `#1` `p50` (`29.39 us` vs C++ `30.58 us`), and `#1` `p99` (`63.06 us` vs C++ `76.48 us`).
+    - **1% `TraceIdRatioBased`:** Alien `#1` throughput (`429,543 req/s`, `1.17x` faster than C++ `367,683 req/s`, `1.92x` faster than Go `223,155 req/s`), `#1` `p50` (`29.62 us` vs C++ `29.92 us`), `#1` `p99` (`68.40 us` vs C++ `72.40 us`), `+4.42%` delta vs `--no-otel`.
+    - **100% `AlwaysOn`:** Alien `#1` throughput (`383,826 req/s`, `1.12x` faster than C++ `341,523 req/s`, `1.82x` faster than Go `210,604 req/s`); C++ leads `p50` (`29.62 us` vs Alien `33.67 us`) and `p99` (`67.90 us` vs Alien `74.80 us`) (latency Active WIP).
+  - **W7b (10k parked actors with open recording spans, `10,000/10,000` intact):** Alien `675.76 ns/resume` (`1.43x` faster than Go `968.10 ns/resume`) at `219.58 MiB` RSS vs Go `34.53 MiB` RSS and single-threaded C++20 stackless coroutines `12.19 MiB` RSS / `48.77 ns/resume` (Active WIP).
+  - **Remaining Active WIP rows:** W3a-1T (`408.16 ns/sp`, `1.54x` faster than Go `629.44 ns/sp`, vs C++ `365.55 ns/sp`), W3a-8T (`INVALID` across all three languages under unthrottled drop-on-full: `0/5` Alien/C++/Go), W4 (`194.27 ns/op`, `1.40x` faster than Go `272.81 ns/op`, vs C++ `151.55 ns/op`), W5 (byte-identical `115,923 B` SHA-256 at `35.06 us/b` with batch immutable-string cache, `1.84x` faster than Go `64.40 us/b`, vs C++ `25.38 us/b`), and W7a (`472.54 MiB` / `10,238 ns/wake`). Full measurements and `perf stat` breakdowns live in [`bench/otel/results.json`](../bench/otel/results.json) and [`bench/otel/README.md`](../bench/otel/README.md).
 
 ## Further Reading
 
