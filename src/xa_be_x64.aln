@@ -383,7 +383,7 @@
 (def xa-be-x64-switch-jtbl-info-fn (air-fn args valtbl)
   (xa-be-leaf-nojt-jinfo (xa-be-leaf-nojt-p air-fn) (xa-be-x64-switch-jtbl-info args valtbl)))
 ;; Decide whether a switch terminator qualifies for dense jump-table lowering
-;; (>=4 integer arms, span <= 256, density <= 2*n + 8) and extract its dispatch descriptor.
+;; (>=4 integer arms, span <= 512, density <= 2*n + 8) and extract its dispatch descriptor.
 (def xa-be-x64-switch-jtbl-info (args valtbl)
   (if (not (pairp args))
     nil
@@ -400,7 +400,7 @@
                (mn (nth 1 sc))
                (mx (nth 2 sc))
                (span (+ (- mx mn) 1)))
-          (if (and (fx>= n 4) (> span 0) (<= span 256) (<= span (+ (fx* 2 n) 8)))
+          (if (and (fx>= n 4) (> span 0) (<= span 512) (or (<= span (+ (fx* 2 n) 8)) (and (fx>= n 40) (<= span (fx* 8 n)))))
             (list op-scrut scrut-val-p mn span arms def-bref)
             nil))))))
 ;; Survey raw spill slots, SIMD reps, and high XMM/YMM (`>= 8`) usage together in one O(V) pass (`fxor` is bitwise OR,
@@ -1897,7 +1897,7 @@
               (cold-alloc-p (and alloc-p (equal opstr "l.alloc") (not dir-p)))
               (flags (cond (cold-alloc-p 257) (alloc-p 1) (t 0)))
               (con0 (xa-be-x64-mir-l-constraints opstr c2))
-              (con (if (and (fx= con0 10) (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2")) 0 con0))
+              (con (if (and (fx= con0 10) (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "bmi2")) 8 con0))
               (ukind (fxand con 7))
               (clobbers (if dir-p all-caller-clobs
                           (xa-be-x64-mir-l-clobbers-con opstr c2 con raw-args all-caller-clobs)))

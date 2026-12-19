@@ -2700,7 +2700,7 @@
          (fx-min (nth 2 fx-spec))
          (fx-max (nth 3 fx-spec))
          (span (+ (- fx-max fx-min) 1))
-         (dense-p (and (> span 0) (<= span 256) (<= span (+ (fx* 2 fx-cnt) 8))))
+         (dense-p (and (> span 0) (<= span 512) (or (<= span (+ (fx* 2 fx-cnt) 8)) (and (fx>= fx-cnt 40) (<= span (fx* 8 fx-cnt))))))
          (st0 (xa-air-l-open-blk-mut int-b nil nil st))
          (wr (if (null bits-opt)
                (xa-air-l-emit1 "sww" "i64" "l.val.bits" (list (list 'var subj)) st0)
