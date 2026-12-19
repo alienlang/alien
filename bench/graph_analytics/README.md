@@ -20,11 +20,11 @@ The runner needs Linux `taskset` and `uptime`, a C compiler, Rust, Go, Node, and
 
 All six arms consume identical seeded edge lists and preserve row order. Brandes 8c runs independent sources in eight-source batches and reduces the results in the same order as 1c. Louvain uses ascending vertex order, strict modularity gain, at most 32 levels and 100 sweeps per level, and no connectedness refinement. Quantization uses half-away-from-zero bins of `1e-11` for PageRank/modularity and `1e-5` for Brandes. The 32-bit checksum includes every output lane, plus global triangle count, community count and modularity for the SBM. A separate instrumented C binary is checked on every workload with ASan, UBSan and integrated leak detection.
 
-## Latest Verified Results (4/4 #1 Clean Sweep)
+## Latest Verified Results (4/4 `#1` Clean Sweep)
 
-Pinned CPU 64 (`64-71` for 8c) GCC 15.2.1 measurements ([`results.json`](results.json), medians only as emitted by `run.aln`, Clang 21.1.0 C ASan+UBSan+LSan pass on all 4 workloads):
+Pinned CPU 40 (`40,116,4,36,48,74,90,12` distinct physical cores for 8c) GCC 15.2.1 measurements ([`results.json`](results.json), Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan pass on all 4 workloads, `1.49x` equal-suite geomean vs best native):
 
-- **`PageRank` (#1 overall):** Alien **51.16 ms** (**1.45x** faster than C `74.28 ms`, **1.60x** Rust `81.69 ms`, **2.45x** Go `125.22 ms`, **2.78x** Node `142.40 ms`, **142x** Python `7,271.91 ms`).
-- **`Brandes 1c` (#1 overall):** Alien **74.10 ms** (**1.35x** faster than C `100.07 ms`, **1.47x** Rust `109.27 ms`, **1.67x** Go `123.76 ms`, **1.95x** Node `144.18 ms`, **21.8x** Python `1,616.46 ms`).
-- **`Brandes 8c` (#1 overall):** Alien **20.68 ms** (**1.63x** faster than C `33.68 ms`, **2.05x** Go `42.31 ms`, **2.07x** Rust `42.81 ms`, **2.90x** Node `59.99 ms`, **23.9x** Python `493.24 ms`; reproduced on a separate CPU `0-7` run at Alien `19.81 ms` vs C `33.80 ms`, Rust `42.56 ms`, Go `42.84 ms` on this EPYC Genoa host).
-- **`Triangles + k-core + Louvain` (#1 overall):** Alien **29.09 ms** (**1.17x** faster than C `33.91 ms`, **1.29x** Rust `37.50 ms`, **1.45x** Go `42.13 ms`, **2.25x** Node `65.49 ms`, **50.3x** Python `1,463.98 ms`).
+- **`PageRank` (`#1` overall):** Alien **36.33 ms** (**2.03x** faster than C `73.72 ms`, **2.25x** Rust `81.85 ms`, **3.45x** Go `125.52 ms`, **3.94x** Node `143.29 ms`, **211.75x** Python `7,692.90 ms`).
+- **`Brandes 1c` (`#1` overall):** Alien **75.05 ms** (**1.33x** faster than C `100.17 ms`, **1.46x** Rust `109.78 ms`, **1.65x** Go `123.79 ms`, **1.90x** Node `142.95 ms`, **21.45x** Python `1,609.75 ms`).
+- **`Brandes 8c` (`#1` overall):** Alien **20.97 ms** (**1.62x** faster than C `33.92 ms`, **2.14x** Rust `44.91 ms`, **2.18x** Go `45.78 ms`, **2.76x** Node `57.96 ms`, **30.70x** Python `643.69 ms`).
+- **`Triangles + k-core + Louvain` (`#1` overall):** Alien **28.06 ms** (**1.12x** faster than C `31.51 ms`, **1.31x** Rust `36.70 ms`, **1.53x** Go `42.80 ms`, **2.39x** Node `67.13 ms`, **50.36x** Python `1,413.16 ms`).
