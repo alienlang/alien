@@ -2705,6 +2705,13 @@
                           (xav-tc-handler-load-p (xav-fpm-tc-prov fpm (nth 2 ins)) (nth 3 ins) w))
                     (fxor m0 b)
                     (fxand m0 (fxand (fxxor b 65535) 65535)))))
+               ((fx= op 391)
+                (let ((b (xav-bit (nth 1 ins))))
+                  (if (or (not (fx= (fxand m0 b) 0))
+                          (xav-amir-llbl-reg-p fpm (nth 2 ins))
+                          (xav-tc-handler-load-p (xav-fpm-tc-prov fpm (nth 2 ins)) (nth 3 ins) 4))
+                    (fxor m0 b)
+                    (fxand m0 (fxand (fxxor b 65535) 65535)))))
                ;; Signed `op 261` (`movsxd-rm32`): fail closed like `op 120` (never assume unsigned handler offset).
                ((fx= op 261)
                 (let ((b (xav-bit (nth 1 ins))))
