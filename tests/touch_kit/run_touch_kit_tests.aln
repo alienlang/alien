@@ -24,8 +24,11 @@
     "tests/touch_kit/test_parity.aln"
     "tests/touch_kit/test_zero_bloat.aln"))
 
-;; Return the required Node Web companion adapter test path.
-(def- web-suite-path () -> str "tests/touch_kit/test_web_adapter.mjs")
+;; Return the required Node Web companion adapter and Standing UI regression test paths.
+(def- web-suites () -> (list str)
+  (list
+    "tests/touch_kit/test_web_adapter.mjs"
+    "tests/touch_kit/test_ui_regression.mjs"))
 
 ;; Create an isolated 0700 per-suite temp dir under tmp via mktemp -d, returning its path or "".
 (def- make-suite-tmp ((tmp str) (idx i64)) -> str (!exec)
@@ -98,31 +101,35 @@
              (print (cat "[PASS] " label " (" (str ms) " ms)"))
              (report-results (cdr results) (fx+ passed 1) pws skipped failed))))))))
 
-;; Build the optional-tool-aware Web adapter job; missing test_web_adapter.mjs fails closed (never skips).
-(def- prepare-web-job ((tmp str) (idx i64)) -> (tuple (? tk-job) i64 i64) (!io !fs-ro !exec)
-  (let ((js-path (web-suite-path)))
-    (if (not (sh/file-p js-path))
-      (progn
-        (print-err (cat "[FAIL] " js-path ": required test file missing"))
-        (vec nil 0 1))
-      (let ((node (sh/sys-which "node")))
-        (if (null node)
-          (progn
-            (print (cat "[SKIP] " js-path ": node not found"))
-            (vec nil 1 0))
-          (let ((sdir (make-suite-tmp tmp idx)))
-            (if (equal sdir "")
-              (progn
-                (print-err (cat "[FAIL] " js-path ": mktemp -d failed"))
-                (vec nil 0 1))
-              (vec (vec js-path (list node js-path) (list (cons "TMPDIR" sdir)) nil 300) 0 0))))))))
+;; Build optional-tool-aware Node Web test jobs; missing files fail closed (never skip).
+(def- build-web-jobs ((suites (list str)) (tmp str) (idx i64) (acc (list tk-job)) (skips i64) (fails i64))
+    -> (tuple (list tk-job) i64 i64) (!io !fs-ro !exec)
+  (if (null suites)
+    (vec (reverse acc) skips fails)
+    (let ((js-path (car suites)))
+      (if (not (sh/file-p js-path))
+        (progn
+          (print-err (cat "[FAIL] " js-path ": required test file missing"))
+          (build-web-jobs (cdr suites) tmp (fx+ idx 1) acc skips (fx+ fails 1)))
+        (let ((node (sh/sys-which "node")))
+          (if (null node)
+            (progn
+              (print (cat "[SKIP] " js-path ": node not found"))
+              (build-web-jobs (cdr suites) tmp (fx+ idx 1) acc (fx+ skips 1) fails))
+            (let ((sdir (make-suite-tmp tmp idx)))
+              (if (equal sdir "")
+                (progn
+                  (print-err (cat "[FAIL] " js-path ": mktemp -d failed"))
+                  (build-web-jobs (cdr suites) tmp (fx+ idx 1) acc skips (fx+ fails 1)))
+                (let ((job (vec js-path (list node js-path) (list (cons "TMPDIR" sdir)) nil 300)))
+                  (build-web-jobs (cdr suites) tmp (fx+ idx 1) (cons job acc) skips fails))))))))))
 
-;; Choose bounded parallel worker count (1..9) from host CPU count.
+;; Choose bounded parallel worker count (1..10) from host CPU count.
 (def- worker-count () -> i64 (!fs-ro !exec)
   (let ((n (sh/nproc)))
     (cond
       ((fx< n 1) 1)
-      ((fx> n 9) 9)
+      ((fx> n 10) 10)
       (t n))))
 
 ;; Execute all AlienTouch Kit suites in parallel inside an auto-cleaned scratch root directory.
@@ -132,11 +139,11 @@
       (let* ((aln-built (build-aln-jobs (aln-suites) tmp 0 nil 0))
              (aln-jobs (car aln-built))
              (pre-fails (cdr aln-built))
-             (web-prep (prepare-web-job tmp (len (aln-suites))))
-             (web-job (at web-prep 0))
+             (web-prep (build-web-jobs (web-suites) tmp (len (aln-suites)) nil 0 0))
+             (web-jobs (at web-prep 0))
              (web-skip (at web-prep 1))
              (web-fail (at web-prep 2))
-             (all-jobs (if (null web-job) aln-jobs (append aln-jobs (list web-job))))
+             (all-jobs (append aln-jobs web-jobs))
              (results (if (null all-jobs) nil (sh/run-parallel (worker-count) all-jobs)))
              (counts (report-results results 0 0 web-skip (fx+ pre-fails web-fail)))
              (passed (at counts 0))
