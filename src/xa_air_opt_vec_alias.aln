@@ -859,10 +859,12 @@
                           (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
               (xa-air-sink-rw-blks blks (fx+ b 1) nb u-all (cons nblk acc) t))))))))
 
-;; Intra-block single-use pure scalar sinking pass on one AIR-L function.
+;; Intra-block single-use pure scalar sinking pass on one AIR-L function (skipped on AArch64 where 25 GPRs avoid x86-64 spills and NEON SLP matches grouped loads).
 (def xa-air-opt-l-sink-single-use-fn (fn)
-  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
-    (if (or (fx= nb 0) (not (xa-air-sink-has-big-blk-p blks 0 nb))) fn
+  (let* ((fa (xa-air-fn-attrs fn))
+         (blks (xa-air-fn-blocks fn))
+         (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (fx= nb 0) (xa-air-v-has-attr-p fa "tgt-a64") (not (xa-air-sink-has-big-blk-p blks 0 nb))) fn
       (let* ((u-all (xa-air-sink-fn-uses blks 0 nb (map)))
              (r (xa-air-sink-rw-blks blks 0 nb u-all nil nil)))
         (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
