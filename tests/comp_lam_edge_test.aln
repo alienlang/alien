@@ -170,12 +170,10 @@
          ;; Two valid symmetric palindromes backed by SymPack, plus forged/spliced CompABD & CompLimits vectors.
          (sym1 (ok (l/comp-abd (list p0 p1 p1 p0) env lim)))
          (sym2 (ok (l/comp-abd (list p1 p2 p2 p1) env lim)))
-         (sv1 (let ((z (if (eq 0 1) (vec) sym1))) z))
-         (sv2 (let ((z (if (eq 0 1) (vec) sym2))) z))
-         (bad-sym-splice (vec '__struct_comp_laminate/compabd (at sv1 1) (at sv2 2) (at sv1 3)))
-         (bad-sym-seal (vec '__struct_comp_laminate/compabd (at sv1 1) (at sv1 2) fake-abd-seal))
+         (bad-sym-splice (vec '__struct_comp_laminate/compabd (raw-slot sym1 1) (raw-slot sym2 2) (raw-slot sym1 3)))
+         (bad-sym-seal (vec '__struct_comp_laminate/compabd (raw-slot sym1 1) (raw-slot sym1 2) fake-abd-seal))
          ;; H2 regression: forged SymPack with non-Sym6 slots + relay seal must return Err without raising.
-         (gs (at sv1 3)) (gm (at sv1 1)) (gd (at sv1 2))
+         (gs (raw-slot sym1 3)) (gm (raw-slot sym1 1)) (gd (raw-slot sym1 2))
          (relay (make-relay gs gm gd))
          (bad-sp (vec '__struct_comp_laminate/sympack 4096 "abc" 12345678 env nil))
          (bad-relay-sp (vec '__struct_comp_laminate/compabd gm bad-sp relay))
@@ -345,8 +343,7 @@
          (em-inv (ok (l/comp-engineering-moduli abd-inv 0.35)))
          (em-cho (ok (l/comp-engineering-moduli abd-env 0.35)))
          ;; Relay forgery targeting invA (slot 3) and invD (slot 4) on is-sym=2 SymPack.
-         (sv (let ((z (if (eq 0 1) (vec) abd-inv))) z))
-         (gm (at sv 1)) (gd (at sv 2)) (gs (at sv 3))
+         (gm (raw-slot abd-inv 1)) (gd (raw-slot abd-inv 2)) (gs (raw-slot abd-inv 3))
          (relay (make-relay gs gm gd))
          (nan-inva (vec '__struct_comp_laminate/sympack (at gd 1) (at gd 2) (put (at gd 3) 1 (f64/ 0.0 0.0)) (at gd 4) (at gd 5)))
          (nan-invd (vec '__struct_comp_laminate/sympack (at gd 1) (at gd 2) (at gd 3) (put (at gd 4) 1 (f64/ 0.0 0.0)) (at gd 5)))
@@ -410,8 +407,7 @@
          (ninf (put pv 2 (put (at pv 2) 4 (f64/ -1.0 0.0))))
          ;; Relay seal over an is-sym=2 SymPack whose unused slot 5 (and slot 4 for membrane loads) is junk.
          (abd (ok (l/comp-abd (list p0 p1 p2 p2 p1 p0) env lim)))
-         (sv (let ((z (if (eq 0 1) (vec) abd))) z))
-         (gm (at sv 1)) (gd (at sv 2)) (relay (make-relay (at sv 3) gm gd))
+         (gm (raw-slot abd 1)) (gd (raw-slot abd 2)) (relay (make-relay (raw-slot abd 3) gm gd))
          (j5 (vec '__struct_comp_laminate/compabd gm (put gd 5 42) relay))
          (j4 (vec '__struct_comp_laminate/compabd gm (put gd 4 "junk") relay))
          ;; A -0.0 ply angle keeps a -0.0 c*s, so a -0.0 engineering shear stays -0.0.
@@ -740,8 +736,7 @@
          (ld-m (f64-vec-from-list '(0.7 0.3 0.45 0.0 0.0 0.0)))
          ;; 1. Asymmetric 50-lane f64-vec (is-sym=0.0) + relay closure over garbage/singular/1-ULP/wrong-meta payloads.
          (a-full (ok (l/comp-abd (list p0 p1) env lim)))
-         (afv (let ((z (if (eq 0 1) (vec) a-full))) z))
-         (af-m (at afv 1)) (af-d (at afv 2)) (af-r (make-relay (at afv 3) af-m af-d))
+         (af-m (raw-slot a-full 1)) (af-d (raw-slot a-full 2)) (af-r (make-relay (raw-slot a-full 3) af-m af-d))
          (v50-zero (f64-vec-make 50 0.0))
          (v50-ones (f64-vec-make 50 1.0))
          (v50-ulp (f64-vec-set (f64-vec-scale af-d 1.0) 45 (bits->f64 (+ (f64->bits (f64-vec-ref af-d 45)) 1))))
@@ -754,8 +749,7 @@
          (bad-f-neg-h (vec '__struct_comp_laminate/compabd (forge-put af-m 1 -0.1) af-d af-r))
          ;; 2. Symmetric 50-lane f64-vec (is-sym=1.0, nonzero env) + relay closure over forged B/unused/factor lanes.
          (a-vsym (ok (l/comp-abd (list p-hy p-hy) (f64-vec-from-list '(10.0 0.0 0.0 0.0)) lim)))
-         (asv (let ((z (if (eq 0 1) (vec) a-vsym))) z))
-         (as-m (at asv 1)) (as-d (at asv 2)) (as-r (make-relay (at asv 3) as-m as-d))
+         (as-m (raw-slot a-vsym 1)) (as-d (raw-slot a-vsym 2)) (as-r (make-relay (raw-slot a-vsym 3) as-m as-d))
          (vs-bad-b (f64-vec-set (f64-vec-scale as-d 1.0) 6 0.5))
          (vs-bad-u (f64-vec-set (f64-vec-scale as-d 1.0) 33 1.0))
          (vs-bad-47 (f64-vec-set (f64-vec-scale as-d 1.0) 47 0.0))
@@ -767,8 +761,7 @@
          (bad-vs-m0 (vec '__struct_comp_laminate/compabd (forge-put as-m 2 0.0) as-d as-r))
          ;; 3. SymPack is-sym=2.0 + relay closure over forged invA, singular D, wrong alias, and scale-skewed invA.
          (a-sp2 (ok (l/comp-abd (list p0 p1 p2 p2 p1 p0) env lim)))
-         (sp2v (let ((z (if (eq 0 1) (vec) a-sp2))) z))
-         (s2-m (at sp2v 1)) (s2-d (at sp2v 2)) (s2-r (make-relay (at sp2v 3) s2-m s2-d))
+         (s2-m (raw-slot a-sp2 1)) (s2-d (raw-slot a-sp2 2)) (s2-r (make-relay (raw-slot a-sp2 3) s2-m s2-d))
          (bad-s2-inv (vec '__struct_comp_laminate/compabd s2-m (put s2-d 3 (forge-put (at s2-d 3) 1 0.0)) s2-r))
          (bad-s2-sd (let ((sd-bad (forge-put (at s2-d 2) 1 -1.0)))
                       (vec '__struct_comp_laminate/compabd s2-m (put (put s2-d 2 sd-bad) 4 sd-bad) s2-r)))
@@ -784,15 +777,13 @@
          (m-an (ok (l/comp-lamina 1.0e20 1.0e-10 1.0e-10 0.0)))
          (pa0 (ok (l/comp-ply m-an 0.0 0.1 0.0 0.0 0.0 0.0)))
          (a-an (ok (l/comp-abd (list pa0 pa0 pa0 pa0) env lim)))
-         (anv (let ((z (if (eq 0 1) (vec) a-an))) z))
-         (an-m (at anv 1)) (an-d (at anv 2)) (an-r (make-relay (at anv 3) an-m an-d))
+         (an-m (raw-slot a-an 1)) (an-d (raw-slot a-an 2)) (an-r (make-relay (raw-slot a-an 3) an-m an-d))
          (bad-an-inv (vec '__struct_comp_laminate/compabd an-m (put an-d 3 (forge-put (at an-d 3) 1 1.0)) an-r))
          ;; 4. SymPack is-sym=1.0 (cold Cholesky SymPack via extreme low E) + relay closure over 1-ULP forged Cholesky.
          (m-lo (ok (l/comp-lamina 1.0e-300 1.0e-300 1.0e-300 0.0)))
          (pl0 (ok (l/comp-ply m-lo 0.0 0.1 0.0 0.0 0.0 0.0)))
          (a-sp1 (ok (l/comp-abd (list pl0 pl0 pl0 pl0) env lim)))
-         (sp1v (let ((z (if (eq 0 1) (vec) a-sp1))) z))
-         (s1-m (at sp1v 1)) (s1-d (at sp1v 2)) (s1-r (make-relay (at sp1v 3) s1-m s1-d))
+         (s1-m (raw-slot a-sp1 1)) (s1-d (raw-slot a-sp1 2)) (s1-r (make-relay (raw-slot a-sp1 3) s1-m s1-d))
          (bad-s1-la (vec '__struct_comp_laminate/compabd s1-m (put s1-d 4 (ulp-forge (at s1-d 4) 4 1)) s1-r))
          ;; 5. L1 band parity: mval in (1e-70, 1e-35) and (1e35, 1e70) in factors-mem-scan-fast vs comp-ply-failure.
          (u-tiny (f64-vec-from-list '(1.0e-50 -2.0e-50 1.5e-50 0.0 0.0 0.0)))

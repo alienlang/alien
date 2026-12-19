@@ -1388,7 +1388,8 @@
          (list (cadr u)))
         ((and (fx= n 3) (or (equal h "vec") (equal h "vector") (equal h "!vec")) (xae-t12-len-idx-p (nth 2 u)))
          (list (cadr u)))
-        ((and (fx= n 3) (or (equal h "map") (equal h "!map"))) (list (cadr u) (nth 2 u)))
+        ((and (fx= n 3) (or (equal h "map") (equal h "!map") (equal h "pair"))) (list (cadr u) (nth 2 u)))
+        ((and (fx>= n 2) (or (equal h "tuple") (equal h "or"))) (cdr u))
         (t nil)))))
 
 ;; `xae-t12-ctr-elems` of a non-unique container, whose element and key types the compiler refines (Wave-T18D); a
@@ -2125,24 +2126,13 @@
 ;;; ---- declaration-scope audits over every node (mirrors the compiler's `xa-ref-hy-walk` and `xa-ref-spec-kind`) ----
 
 ;; Rejects a written type annotation the compiler reads as an ill-formed type application of a refinement's 0-arity base
-;; (`xa-ref-spec-kind`), with its arity diagnostic: a refinement spec `(Base b pred ...)` whose binder `b` is a type
-;; parameter of its scope `tps`, and a spec written anywhere but where the desugaring reads one, so inside a `fn` /
-;; `or` / generic-struct argument, a unique container, a `lambda` return's `values` slot or an alias body's `(? T)`,
-;; where alien-eval accepted it and dropped the predicate. The element and key types of a `list` / `vec` / `pvec` /
-;; `map` in a refinement position are refinement positions themselves (Wave-T18D container-element refinements).
-;; `mode` names where the annotation sits (`xae-t12-tp-chk-loop`). A refinement's own predicates are code, not types.
+;; (`xa-ref-spec-kind`), with its arity diagnostic. `mode` names where the annotation sits (`xae-t12-tp-chk-loop`).
 (def xae-t12-tp-chk-type (texpr smap tps (mode i64))
   (xae-t12-tp-chk-loop (list (cons texpr mode)) smap tps))
 
-;; Worklist half of `xae-t12-tp-chk-type` over `(node . mode)` items. Mode 0 is a nested type position, which holds no
-;; refinement; 1 is a parameter, field or typed binder, a refinement through any `(? T)`; 2 is a definition's return,
-;; which adds each `(values ...)` slot and the head of a two-element `(T pred)` return (split as `xae-split-ret-refinement-tp`
-;; splits it; a two-element type such as `(list T)` stays a type); 3 is a `lambda` return, which adds only that head; 4
-;; is an alias body, a refinement only as it stands. A `(fn (P ...) R)` parameter list is a list of types, each a nested
-;; type position, never itself a type node: `(i64 str (list i64))` only looks like a refinement, and reading it as one
-;; rejected every valid `(fn (i64 str (list i64)) i64)` (`xae-t12-unrefine` reads it the same way). A Wave-T15 record in
-;; any of the modes 1 to 4 makes each field type a mode-1 position (`xae-t12-rec-push`), as the compiler's record
-;; desugaring reads it; read as nested type positions, every refined record field failed "Type i64 expects 0 type arguments".
+;; Worklist of `xae-t12-tp-chk-type` over `(node . mode)`: 0 nested (no refinement); 1 param/binder (through `(? T)`);
+;; 2 def return (`values` + 2-elem `(T pred)`); 3 lambda return (2-elem head); 4 alias body; 5 container/pair/tuple/
+;; record-field refinement position (like 1, except an `(or ...)` does not allow direct inline record members).
 (def xae-t12-tp-chk-loop (stk smap tps)
   (if (not (pairp stk))
     t
@@ -2151,7 +2141,8 @@
            (rem (cdr stk)))
       (cond
         ((not (pairp x)) (xae-t12-tp-chk-loop rem smap tps))
-        ((and (fx>= m 1) (fx<= m 3) (xae-t12-opt-type-p x)) (xae-t12-tp-chk-loop (cons (cons (cadr x) 1) rem) smap tps))
+        ((and (or (and (fx>= m 1) (fx<= m 3)) (fx= m 5)) (xae-t12-opt-type-p x))
+         (xae-t12-tp-chk-loop (cons (cons (cadr x) (if (fx= m 5) 5 1)) rem) smap tps))
         ((and (fx>= m 1) (xae-t15-record-form-p x)) (xae-t12-tp-chk-loop (xae-t12-rec-push (cdr x) rem) smap tps))
         ((and (fx= m 2) (xae-t12-values-type-p x)) (xae-t12-tp-chk-loop (xae-t12-qq-push-elems (cdr x) 1 rem) smap tps))
         ((and (or (fx= m 2) (fx= m 3)) (fx= (xae-proper-list-len-loop x 0) 2) (xae-case-proper-p x)
@@ -2160,7 +2151,11 @@
         ((xae-t12-fn-type-p x)
          (xae-t12-tp-chk-loop (xae-t12-qq-push-elems (cadr x) 0 (xae-t12-qq-push-elems (cddr x) 0 rem)) smap tps))
         ((and (fx>= m 1) (pairp (xae-t12-ctr-ref-elems x smap)))
-         (xae-t12-tp-chk-loop (xae-t12-tp-push-elems (xae-t12-ctr-ref-elems x smap) rem) smap tps))
+         (xae-t12-tp-chk-loop
+           (xae-t12-tp-push-elems (xae-t12-ctr-ref-elems x smap)
+             (and (not (fx= m 5)) (symbolp (car x)) (not (null (car x)))
+                  (equal (string-downcase (str (car x))) "or")) rem)
+           smap tps))
         ((and (fx= m 0) (xae-t12-refine-p x smap tps)) (xae-t12-raise-tapp x smap))
         ((xae-t12-binder-tp-p x smap tps) (xae-t12-raise-tapp x smap))
         ((or (xae-t12-refine-p x smap tps)
@@ -2173,24 +2168,23 @@
   (and (pairp x) (symbolp (car x)) (not (null (car x))) (pairp (cdr x)) (pairp (cadr x))
        (let ((h (string-downcase (str (car x))))) (or (equal h "fn") (equal h "function")))))
 
-;; Pushes the element and key types of a container in a refinement position onto the `(node . mode)` worklist: each a
-;; refinement position (mode 1), except an inline record, read through any `(? ...)`, whose refined fields the
-;; compiler's element checks do not read, so it stays a nested type position (mode 0) as it was before Wave-T18D.
-(def xae-t12-tp-push-elems (es stk)
+;; Pushes container/compound element types onto the `(node . mode)` worklist: mode 1 when `orp` (direct top-level `or`
+;; member), mode 5 otherwise, except an inline record (through `(? ...)`) which stays mode 0 unless `orp`.
+(def xae-t12-tp-push-elems (es (orp bool) stk)
   (cond
     ((not (pairp es)) stk)
-    ((xae-t15-record-form-p (xae-t12-unwrap-opt (car es))) (xae-t12-tp-push-elems (cdr es) (cons (cons (car es) 0) stk)))
-    (t (xae-t12-tp-push-elems (cdr es) (cons (cons (car es) 1) stk)))))
+    ((and (not orp) (xae-t15-record-form-p (xae-t12-unwrap-opt (car es))))
+     (xae-t12-tp-push-elems (cdr es) orp (cons (cons (car es) 0) stk)))
+    (t (xae-t12-tp-push-elems (cdr es) orp (cons (cons (car es) (if orp 1 5)) stk)))))
 
-;; Pushes the type of every `(:k T)` / `(:k :opt T)` field of a record's items onto the `(node . mode)` worklist as a
-;; mode-1 position; an `&open` row and any malformed item push nothing (the record validator reports those).
+;; Pushes each `(:k T)` / `(:k :opt T)` record field type onto the worklist as mode 5; `&open`/malformed push nothing.
 (def xae-t12-rec-push (items stk)
   (cond
     ((not (pairp items)) stk)
     ((and (pairp (car items)) (xae-case-proper-p (car items)) (fx= (xae-proper-list-len-loop (car items) 0) 2))
-     (xae-t12-rec-push (cdr items) (cons (cons (cadr (car items)) 1) stk)))
+     (xae-t12-rec-push (cdr items) (cons (cons (cadr (car items)) 5) stk)))
     ((and (pairp (car items)) (xae-case-proper-p (car items)) (fx= (xae-proper-list-len-loop (car items) 0) 3))
-     (xae-t12-rec-push (cdr items) (cons (cons (nth 2 (car items)) 1) stk)))
+     (xae-t12-rec-push (cdr items) (cons (cons (nth 2 (car items)) 5) stk)))
     (t (xae-t12-rec-push (cdr items) stk))))
 
 ;; The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point.
@@ -2845,7 +2839,8 @@
              (n (xae-proper-list-len-loop texpr 0)))
          (and (or (and (fx= n 2) (or (equal h "list") (equal h "vec") (equal h "vector") (equal h "pvec") (equal h "!vec")))
                   (and (fx= n 3) (or (equal h "vec") (equal h "vector") (equal h "!vec")) (xae-t12-len-idx-p (nth 2 texpr)))
-                  (and (fx= n 3) (or (equal h "map") (equal h "!map"))))
+                  (and (fx= n 3) (or (equal h "map") (equal h "!map") (equal h "pair")))
+                  (and (fx>= n 2) (or (equal h "tuple") (equal h "or"))))
               (not (has tpset h))
               (null (xae-mod-lookup-type-arity h (map-merge (vec-get-or env 12 (map)) (xae-mod-all-types-map env))
                       (at env 5) (at env 6)))))))

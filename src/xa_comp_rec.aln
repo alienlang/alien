@@ -59,12 +59,6 @@
     ((< (at a i) (at b i)) t)
     ((> (at a i) (at b i)) nil)
     (t (xa-rec-str-lt-at a b (+ i 1)))))
-;; Inserts field `f` (`(key req rawT)`) into the key-sorted field list `xs`, rebuilding the prefix in `pre`.
-(def- xa-rec-insert-field (f xs pre)
-  (cond
-    ((null xs) (xa-rev-prepend pre (list f)))
-    ((xa-rec-str-lt (car f) (car (car xs))) (xa-rev-prepend pre (cons f xs)))
-    (t (xa-rec-insert-field f (cdr xs) (cons (car xs) pre)))))
 ;; Raises the malformed-field diagnostic of Section 4.8 for record field item `it`.
 (def- xa-rec-malformed (it)
   (error (cat "Type error: malformed record field " (cat (format-sexp it) ", expected (:key T) or (:key :opt T)"))))
@@ -89,30 +83,26 @@
           (not (equal (at (str (car rest)) 0) 33)))
      (string-downcase (str (car rest))))
     (t (error "Type error: &open must end a record type"))))
-;; Adds field `f` to the key-descending field list `rfs`: one `cons` when its key follows every key so far (the
-;; canonical, already sorted order every record code is printed in), else an insertion at its place.
-(def- xa-rec-push-field (f rfs)
-  (if (or (null rfs) (xa-rec-str-lt (car (car rfs)) (car f)))
-    (cons f rfs)
-    (reverse (xa-rec-insert-field f (reverse rfs) nil))))
 ;; Walks the items of a record form into sorted fields, rejecting duplicate keys and a misplaced `&open`;
-;; returns `(fields open-p rowvar)`. `rfs` holds the fields in descending key order, so a canonical record code
-;; parses in one pass instead of an insertion per field.
-(def- xa-rec-parse-items (items rfs seen)
+;; returns `(fields open-p rowvar)`. Canonical already-sorted records finish in one O(N) pass; unsorted records
+;; sort in O(N log N) via `xa-std-sort-keys`.
+(def- xa-rec-parse-items (items rfs seen sorted-p)
   (cond
-    ((null items) (list (reverse rfs) nil nil))
+    ((or (null items) (and (pairp items) (xa-rec-sym-is-p (car items) "&open")))
+     (let ((fs (if sorted-p (reverse rfs) (xa-rec-gather-fields (xa-std-sort-keys (map-keys seen)) seen nil))))
+       (if (null items) (list fs nil nil) (list fs t (xa-rec-parse-open-tail (cdr items))))))
     ((null (pairp items)) (error "Type error: malformed record type"))
-    ((xa-rec-sym-is-p (car items) "&open") (list (reverse rfs) t (xa-rec-parse-open-tail (cdr items))))
     (t
      (let* ((f (xa-rec-parse-field (car items)))
             (k (car f)))
        (if (not (null (xa-sb-has-p k seen)))
          (error (cat "Type error: duplicate record key " k))
-         (xa-rec-parse-items (cdr items) (xa-rec-push-field f rfs) (xa-avl-put k t seen)))))))
+         (let ((ok (and sorted-p (or (null rfs) (xa-rec-str-lt (car (car rfs)) k)))))
+           (xa-rec-parse-items (cdr items) (cons f rfs) (xa-avl-put k f seen) ok)))))))
 ;; Parses a record type form into `(fields open-p rowvar unique-p)`; `fields` is sorted by key and each field is
 ;; `(key required-p raw-type)`.
 (def xa-rec-parse (typ)
-  (let ((r (xa-rec-parse-items (cdr typ) nil nil)))
+  (let ((r (xa-rec-parse-items (cdr typ) nil nil t)))
     (list (nth 0 r) (nth 1 r) (nth 2 r) (xa-rec-unique-p typ))))
 ;; Field list of a parsed record.
 (def xa-rec-p-fields (pr) (nth 0 pr))
@@ -354,8 +344,8 @@
         0
         (let ((fc (xa-rec-field-code (nth 2 f))))
           (if (null (xa-sym-members-mono fc)) 0 fc))))))
-;; Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one in-order field pass
-;; (xa-rec-push-field), shared by the field, open-flag and guard readers below.
+;; Parsed record `(fields open-p rowvar unique-p)` of a record code: one canonical read and one O(N) / O(N log N)
+;; field sort (`xa-rec-sort-fields`), shared by the field, open-flag and guard readers below.
 (def- xa-rec-code-parse (c) (xa-rec-parse (xa-rec-code-tree c)))
 ;; Parsed field list `((key req canonT) ...)` of a record code (already sorted canonically).
 (def- xa-rec-code-fields (c) (xa-rec-p-fields (xa-rec-code-parse c)))
@@ -659,7 +649,8 @@
 (def- xa-rec-strip-ref-core (typ tnames tpset)
   (cond
     ((xa-rec-type-p typ) (cons (car typ) (xa-rec-strip-ref-items (cdr typ) tnames tpset nil)))
-    ((not (null (xa-ref-ctr-parts typ tnames))) (xa-ref-ctr-strip typ tnames tpset))
+    ((or (not (null (xa-ref-ctr-parts typ tnames))) (not (null (xa-ref-comp-kind typ tnames))))
+     (xa-ref-ctr-strip typ tnames tpset))
     ((equal (xa-ref-spec-kind typ tnames tpset) 2) (car typ))
     (t typ)))
 ;; Strips the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
@@ -693,25 +684,36 @@
            (p (if (null p0) nil (list 'let (list (list v (list '__xa_b_map-get to qk))) p0)))
            (gp (cond ((null p) nil) ((nth 1 f) p) (t (list 'or (list '__xa_b_not (list '__xa_b_map-has to qk)) p)))))
       (xa-rec-refine-fields (cdr fields) to rtab tnames tpset ctx ratab depth (xa-ref-conj acc gp)))))
-;; Predicate a field type contributes over `to`: a nested record recurses (bounded by the depth limit), any
-;; other type goes through the ordinary refinement split `xa-ref-type-pred`.
+;; Predicate a field type contributes over `to`: reuses a memoized `?cahelp` helper for 0-arity record aliases
+;; so DAG record schemas compile linearly, recurses on inline/generic records, and delegates other types to `xa-ref-type-pred`.
 (def- xa-rec-refine-one (ftype to rtab tnames tpset ctx ratab depth)
-  (let ((rt (xa-rec-refine-target ftype ratab)))
+  (let ((ch (xa-ref-rec-ca-hit ftype rtab tpset)))
     (cond
-      ((not (null rt))
-       (let ((_d (xa-rec-chk-depth (+ depth 1))))
-         (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab (+ depth 1) nil)))
-      (t (let ((r (xa-ref-type-pred ftype to rtab tnames tpset ctx))) (if (null r) nil (cdr r)))))))
+      ((eq ch 'none) nil)
+      ((not (null ch)) (xa-ref-wrap-many (list ch to) nil))
+      (t
+       (let ((rt (xa-rec-refine-target ftype ratab)))
+         (cond
+           ((not (null rt))
+            (let ((_d (xa-rec-chk-depth (+ depth 1))))
+              (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab (+ depth 1) nil)))
+           ((xa-ref-has-palias-in-p (list ftype) ratab tpset tnames)
+            (xa-ref-rec-palias-field-pred ftype to rtab tnames tpset ctx))
+           (t (let ((r (xa-ref-type-pred ftype to rtab tnames tpset ctx))) (if (null r) nil (cdr r))))))))))
 ;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
-;; name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
-;; the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
-;; expansion reduces refined field aliases to their base later.
+;; name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling); reuses memoized
+;; `?cahelp` helpers for 0-arity record aliases so DAG record schemas stay linear.
 (def xa-rec-refine-pred (rawt to rtab tnames tpset ctx ratab)
-  (let ((rt (xa-ref-recal-tgt rawt ratab tpset)))
-    (if (null rt)
-      nil
-      (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))
-        (if (null p) nil (cons (xa-rec-strip-ref rawt tnames tpset) p))))))
+  (let ((ch (xa-ref-rec-ca-hit rawt rtab tpset)))
+    (cond
+      ((eq ch 'none) nil)
+      ((not (null ch)) (cons rawt (xa-ref-wrap-many (list ch to) nil)))
+      (t
+       (let ((rt (xa-ref-recal-tgt rawt ratab tpset)))
+         (if (null rt)
+           nil
+           (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))
+             (if (null p) nil (cons (xa-rec-strip-ref rawt tnames tpset) p)))))))))
 ;; True when a record type (directly, under `(? ...)`, or nested in a field) has a field type that may be an
 ;; inline refinement spec (a list of 3+ items), so the refinement desugar's shallow scan runs on its unit.
 (def xa-rec-ref-scan-p (typ) (xa-rec-ref-scan-loop (list typ) 0))

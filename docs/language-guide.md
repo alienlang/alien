@@ -1683,6 +1683,12 @@ to its base type, and every binder annotated with it gains the predicate as a co
   checked at the next refined boundary it reaches. The check runs on
   every call, self-recursive calls included, so a recursive walk over a refined list costs quadratic time under
   `--check-contracts`. A refined element inside a unique `(!vec Port)` / `(!map K Port)` is rejected.
+- **Compound types (`pair`, `tuple`, `or`)**: refined members inside `(pair A B)`, `(tuple T0 ...)`, and closed
+  unions `(or T0 ...)` are checked deeply under `--check-contracts` across all native, Wasm32, and `alien-eval`
+  targets, with nominal struct/ADT members dispatched ahead of `vec`/`tuple` members and DAG-shaped compound
+  aliases memoized into internal helpers. Because erased `(newtype ...)` wrappers share their underlying base
+  runtime representation, two erased newtypes over the same base cannot be distinguished from one another inside a
+  runtime `(or ...)` union contract check.
 - **Trait methods**: a refinement on a required `(m ((x T) ...) -> R)` or default `(def m ...)` trait method
   becomes a `requires` / `ensures` clause the trait carries onto every impl of the method, written or inherited,
   whose signature is compared with the base types. The clause runs inside the impl, so an impl parameter may not
