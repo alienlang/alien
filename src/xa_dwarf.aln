@@ -571,9 +571,192 @@
 ;; keeping runtime source scanning strictly O(N) instead of O(entries * N).
 (def- xa-dw-next-pos (pos s pat i)
   (if (or (fx< pos 0) (fx>= pos i)) pos (string-find s pat i)))
+;; Step past one `\` escape at `ls` inside an outer string's embedded `"..."` or `|...|` token (`st` = 3 or 4):
+;; `\\` decodes to an embedded `\` escaping the next embedded byte (`\\\\`, `\\\"`, or `\\x` where `x != '"'`,
+;; never skipping an unescaped outer closing `"`).
+(def- xa-dw-lex-bs-step (s ls n)
+  (if (and (fx< (fx+ ls 1) n) (fx= (char-code-at s (fx+ ls 1)) 92))
+    (if (fx< (fx+ ls 2) n)
+      (let ((c2 (char-code-at s (fx+ ls 2))))
+        (cond
+          ((and (fx= c2 92) (fx< (fx+ ls 3) n)) (fx+ ls 4))
+          ((fx= c2 34) (fx+ ls 2))
+          (t (fx+ ls 3))))
+      (fx+ ls 2))
+    (fx+ ls 2)))
+;; True iff byte slice `s[i..]` matches literal `lit` followed by a Lisp delimiter (or EOF). Strictly O(|lit|).
+(def- xa-dw-tok-at-p (s i n lit)
+  (let ((m (string-length lit)))
+    (and (fx<= (fx+ i m) n)
+         (equal (substring s i (fx+ i m)) lit)
+         (or (fx= (fx+ i m) n) (xa-std-is-delim (char-code-at s (fx+ i m)))))))
+;; True iff `s[i..]` immediately after `(` names one of the compiler's embedded Alien-S source parsers. Strictly O(1).
+(def- xa-dw-parser-head-p (s i n)
+  (or (xa-dw-tok-at-p s i n "xa-std-parse-lisp")
+      (xa-dw-tok-at-p s i n "parse-s")
+      (xa-dw-tok-at-p s i n "xa-air-rt-tmpl-p")
+      (xa-dw-tok-at-p s i n "xa-lazy-rt")))
+;; True iff byte `s[i]` is a decoded embedded Lisp delimiter (EOF, whitespace, `(`, `)`, `;`, or `\n`/`\r`/`\t`/`\"`).
+(def- xa-dw-emb-delim-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (or (fx<= c 32) (fx= c 40) (fx= c 41) (fx= c 59)
+          (and (fx= c 92) (fx< (fx+ i 1) n)
+               (let ((c1 (char-code-at s (fx+ i 1))))
+                 (or (fx= c1 34) (fx= c1 110) (fx= c1 114) (fx= c1 116))))))))
+;; True iff `s[i..]` (immediately after an outer `"` outside a parser call) begins with at most 2 `(` and optional
+;; short whitespace directly followed by `routine` or `lbl` + an embedded delimiter -- matching string-returning
+;; helpers like `(def- xa-air-rt-... () "(routine\"...")` while rejecting parenthesized prose. Bounded to <=16 bytes.
+(def- xa-dw-str-starts-rt-p (s i n lp budget)
+  (if (or (fx>= i n) (fx<= budget 0))
+    nil
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx= c 40) (fx< lp 2)) (xa-dw-str-starts-rt-p s (fx+ i 1) n (fx+ lp 1) (fx- budget 1)))
+        ((fx<= c 32) (xa-dw-str-starts-rt-p s (fx+ i 1) n lp (fx- budget 1)))
+        ((and (fx= c 92) (fx< (fx+ i 1) n)
+              (let ((c1 (char-code-at s (fx+ i 1)))) (or (fx= c1 110) (fx= c1 114) (fx= c1 116))))
+         (xa-dw-str-starts-rt-p s (fx+ i 2) n lp (fx- budget 2)))
+        ((fx= lp 0) nil)
+        (t
+         (or (and (fx< (fx+ i 7) n) (equal (substring s i (fx+ i 7)) "routine") (xa-dw-emb-delim-p s (fx+ i 7) n))
+             (and (fx< (fx+ i 3) n) (equal (substring s i (fx+ i 3)) "lbl") (xa-dw-emb-delim-p s (fx+ i 3) n))))))))
+;; Advance monotonic lexical cursor `(ls st pd pb)` up to byte `j` (`j < n`) matching `xa-std-parse-loop`'s exact
+;; reader rules across outer source (tracking paren depth `pd` and enclosing parser-call depth `pb`) and embedded
+;; Alien-S string literals:
+;;   `st` = 0 (outer code), 1 (outer `|...|`), 2 (embedded code), 3 (embedded `"..."`), 4 (embedded `|...|`),
+;;          5 (embedded `;...\n` -> 2), 6 (embedded code after `(` + ws/comments), 7 (embedded `;...\n` after `(` -> 6),
+;;          8 (non-source outer string, ignored until closing `"`),
+;;          9 (outer code after `(` + ws/comments, expecting list head),
+;;          10 (outer code after `(list` + ws/comments, expecting 1st arg `'`),
+;;          11 (outer code after `(list '` + ws/comments, expecting `'routine`).
+;; Returns `(vec next-ls st pd pb)` in amortized O(N) total across `s`.
+(def- xa-dw-lex-to (s ls j n st pd pb)
+  (if (fx>= ls j)
+    (vec ls st pd pb)
+    (let ((c (char-code-at s ls)))
+      (cond
+        ((or (fx= st 0) (fx>= st 9))
+         (cond
+           ((fx= c 59)
+            (let ((nl (string-find s "\n" ls)))
+              (cond
+                ((fx< nl 0) (vec n st pd pb))
+                ((fx>= nl j) (vec (fx+ nl 1) st pd pb))
+                (t (xa-dw-lex-to s (fx+ nl 1) j n st pd pb)))))
+           ((fx<= c 32) (xa-dw-lex-to s (fx+ ls 1) j n st pd pb))
+           ((fx= c 40) (xa-dw-lex-to s (fx+ ls 1) j n 9 (fx+ pd 1) pb))
+           ((fx= c 41)
+            (let* ((pd1 (if (fx> pd 0) (fx- pd 1) 0))
+                   (pb1 (if (fx< pd1 pb) 0 pb)))
+              (xa-dw-lex-to s (fx+ ls 1) j n 0 pd1 pb1)))
+           ((fx= c 34)
+            (let ((nst (if (or (fx> pb 0) (xa-dw-str-starts-rt-p s (fx+ ls 1) n 0 16)) 2 8)))
+              (xa-dw-lex-to s (fx+ ls 1) j n nst pd pb)))
+           ((fx= c 124) (xa-dw-lex-to s (fx+ ls 1) j n 1 pd pb))
+           ((fx= c 39) (xa-dw-lex-to s (fx+ ls 1) j n (if (fx= st 10) 11 0) pd pb))
+           ((fx= st 9)
+            (let ((pb1 (if (and (fx= pb 0) (xa-dw-parser-head-p s ls n)) pd pb))
+                  (nst (if (xa-dw-tok-at-p s ls n "list") 10 0))
+                  (e (xa-std-scan-atom s (fx+ ls 1) n)))
+              (xa-dw-lex-to s e j n nst pd pb1)))
+           ((fx>= st 10)
+            (xa-dw-lex-to s (xa-std-scan-atom s (fx+ ls 1) n) j n 0 pd pb))
+           (t (xa-dw-lex-to s (fx+ ls 1) j n 0 pd pb))))
+        ((fx= st 1)
+         (cond
+           ((fx= c 92) (xa-dw-lex-to s (fx+ ls 2) j n 1 pd pb))
+           ((fx= c 124) (xa-dw-lex-to s (fx+ ls 1) j n 0 pd pb))
+           (t (xa-dw-lex-to s (fx+ ls 1) j n 1 pd pb))))
+        ((fx= c 34) (xa-dw-lex-to s (fx+ ls 1) j n 0 pd pb))
+        ((fx= st 8) (xa-dw-lex-to s (fx+ ls (if (fx= c 92) 2 1)) j n 8 pd pb))
+        ((or (fx= st 2) (fx= st 6))
+         (cond
+           ((fx= c 40) (xa-dw-lex-to s (fx+ ls 1) j n 6 pd pb))
+           ((fx= c 59) (xa-dw-lex-to s (fx+ ls 1) j n (if (fx= st 6) 7 5) pd pb))
+           ((fx= c 124) (xa-dw-lex-to s (fx+ ls 1) j n 4 pd pb))
+           ((fx= c 92)
+            (let ((c1 (if (fx< (fx+ ls 1) n) (char-code-at s (fx+ ls 1)) 0)))
+              (cond
+                ((fx= c1 34) (xa-dw-lex-to s (fx+ ls 2) j n 3 pd pb))
+                ((and (fx= st 6) (or (fx= c1 110) (fx= c1 114) (fx= c1 116)))
+                 (xa-dw-lex-to s (fx+ ls 2) j n 6 pd pb))
+                (t (xa-dw-lex-to s (fx+ ls 2) j n 2 pd pb)))))
+           ((and (fx= st 6) (fx<= c 32)) (xa-dw-lex-to s (fx+ ls 1) j n 6 pd pb))
+           (t (xa-dw-lex-to s (fx+ ls 1) j n 2 pd pb))))
+        ((fx= st 3)
+         (if (fx= c 92)
+           (if (and (fx< (fx+ ls 1) n) (fx= (char-code-at s (fx+ ls 1)) 34))
+             (xa-dw-lex-to s (fx+ ls 2) j n 2 pd pb)
+             (xa-dw-lex-to s (xa-dw-lex-bs-step s ls n) j n 3 pd pb))
+           (xa-dw-lex-to s (fx+ ls 1) j n 3 pd pb)))
+        ((fx= st 4)
+         (cond
+           ((fx= c 124) (xa-dw-lex-to s (fx+ ls 1) j n 2 pd pb))
+           ((fx= c 92) (xa-dw-lex-to s (xa-dw-lex-bs-step s ls n) j n 4 pd pb))
+           (t (xa-dw-lex-to s (fx+ ls 1) j n 4 pd pb))))
+        (t
+         (let ((ret-st (if (fx= st 7) 6 2)))
+           (cond
+             ((fx= c 10) (xa-dw-lex-to s (fx+ ls 1) j n ret-st pd pb))
+             ((fx= c 92)
+              (if (and (fx< (fx+ ls 1) n) (fx= (char-code-at s (fx+ ls 1)) 110))
+                (xa-dw-lex-to s (fx+ ls 2) j n ret-st pd pb)
+                (xa-dw-lex-to s (fx+ ls 2) j n st pd pb)))
+             (t (xa-dw-lex-to s (fx+ ls 1) j n st pd pb)))))))))
+;; Skip an embedded `;...\n` line comment starting after `;` at byte `i` inside an outer string literal, stopping on
+;; literal `\n` (`10`) or decoded `\n` (`92, 110`), and returning `-1` if an unescaped outer `"` (`34`) or EOF is hit.
+(def- xa-dw-skip-emb-cmt (s i n)
+  (if (fx>= i n) -1
+    (let ((c (char-code-at s i)))
+      (cond
+        ((fx= c 34) -1)
+        ((fx= c 10) (fx+ i 1))
+        ((fx= c 92)
+         (if (and (fx< (fx+ i 1) n) (fx= (char-code-at s (fx+ i 1)) 110))
+           (fx+ i 2)
+           (xa-dw-skip-emb-cmt s (fx+ i 2) n)))
+        (t (xa-dw-skip-emb-cmt s (fx+ i 1) n))))))
+;; Skip embedded whitespace, `\n`/`\r`/`\t` escapes, and `;...\n` line comments inside an outer string literal,
+;; returning the next non-ws byte offset or `-1` on EOF or unescaped outer `"`.
+(def- xa-dw-skip-emb-ws (s i n)
+  (if (or (fx< i 0) (fx>= i n)) -1
+    (let ((c (char-code-at s i)))
+      (cond
+        ((fx= c 34) -1)
+        ((fx<= c 32) (xa-dw-skip-emb-ws s (fx+ i 1) n))
+        ((fx= c 59) (xa-dw-skip-emb-ws s (xa-dw-skip-emb-cmt s (fx+ i 1) n) n))
+        ((and (fx= c 92) (fx< (fx+ i 1) n)
+              (let ((c1 (char-code-at s (fx+ i 1)))) (or (fx= c1 110) (fx= c1 114) (fx= c1 116))))
+         (xa-dw-skip-emb-ws s (fx+ i 2) n))
+        (t i)))))
+;; True iff an escaped `(routine ...)` header's closing `\"` at `i - 2` is followed (after optional embedded
+;; whitespace, `\n`/`\r`/`\t` escapes, or `;...\n` comments) by a valid Alien-S parameter list `(` or `nil`.
+(def- xa-dw-esc-params-p (s i n)
+  (let ((k (xa-dw-skip-emb-ws s i n)))
+    (if (fx< k 0) nil
+      (let ((c (char-code-at s k)))
+        (cond
+          ((fx= c 40) t)
+          ((and (fx<= (fx+ k 3) n)
+                (fx= c 110) (fx= (char-code-at s (fx+ k 1)) 105) (fx= (char-code-at s (fx+ k 2)) 108))
+           (xa-dw-emb-delim-p s (fx+ k 3) n))
+          (t nil))))))
+;; Scan an escaped runtime identifier (`\"NAME\"`) from byte `i`, returning the byte offset of its closing `\"` iff
+;; every byte before `\"` is a single-line non-delimiter symbol byte (so malformed needles never swallow a later
+;; routine header, and scanning stops at the first `\` so total work stays strictly O(N)).
+(def- xa-dw-scan-esc-name (s i n)
+  (if (fx>= i n) -1
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (char-code-at s (fx+ i 1)) 34)) i)
+        ((or (fx<= c 32) (fx= c 34) (fx= c 40) (fx= c 41) (fx= c 59) (fx= c 92)) -1)
+        (t (xa-dw-scan-esc-name s (fx+ i 1) n))))))
 ;; Cached-cursor loop for `xa-dw-rt-entries`: advances only needles whose cached position fell behind `i`.
-(def- xa-dw-rt-entries-c (s i n a64 r l a c p d u k acc)
+(def- xa-dw-rt-entries-c (s i n a64 r re l a c p d u k ls st pd pb acc)
   (let* ((r1 (xa-dw-next-pos r s "routine \"" i))
+         (re1 (xa-dw-next-pos re s "routine" i))
          (l1 (if a64 -1 (xa-dw-next-pos l s "(label \"" i)))
          (a1 (if a64 (xa-dw-next-pos a s "\n    (list 'lbl \"" i) -1))
          (c1 (if a64 (xa-dw-next-pos c s "(cons '(lbl \"" i) -1))
@@ -581,36 +764,73 @@
          (d1 (xa-dw-next-pos d s "(def rt_" i))
          (u1 (xa-dw-next-pos u s "(defun " i))
          (k1 (xa-dw-next-pos k s "(defun-local " i))
-         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r1 l1) (xa-dw-min-pos (xa-dw-min-pos a1 c1) p1))
+         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r1 re1)
+                                          (xa-dw-min-pos l1 (xa-dw-min-pos (xa-dw-min-pos a1 c1) p1)))
                            (xa-dw-min-pos d1 (xa-dw-min-pos u1 k1)))))
     (cond
       ((fx< j 0) (reverse acc))
       ((or (fx= j d1) (fx= j u1) (fx= j k1))
        (let* ((b (fx+ j (cond ((fx= j d1) 5) ((fx= j u1) 7) (t 13))))
               (e (if (fx< b n) (xa-std-scan-atom s (fx+ b 1) n) b)))
-         (xa-dw-rt-entries-c s e n a64 r1 l1 a1 c1 p1 d1 u1 k1
+         (xa-dw-rt-entries-c s e n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls st pd pb
            (if (or (fx>= b n) (xa-std-is-delim (char-code-at s b))) acc (cons (cons (substring s b e) j) acc)))))
-      ((fx= j p1)
-       (let* ((q (fx+ j 7))
-              (e (string-find s "\\\"" q)))
-         (if (fx< e 0)
-           (reverse acc)
-           (xa-dw-rt-entries-c s (fx+ e 2) n a64 r1 l1 a1 c1 p1 d1 u1 k1 (cons (cons (substring s q e) j) acc)))))
+      ((fx= j r1)
+       (let* ((lx (xa-dw-lex-to s ls j n st pd pb))
+              (ls1 (at lx 0))
+              (st1 (at lx 1))
+              (pd1 (at lx 2))
+              (pb1 (at lx 3))
+              (ok-ctx (and (fx= ls1 j) (or (fx= st1 9) (fx= st1 11))))
+              (q (fx+ j 9))
+              (e (if ok-ctx (string-find s "\"" q) -1)))
+         (cond
+           ((not ok-ctx)
+            (xa-dw-rt-entries-c s q n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1 acc))
+           ((fx< e 0) (reverse acc))
+           (t
+            (xa-dw-rt-entries-c s (fx+ e 1) n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1
+              (cons (cons (substring s q e) j) acc))))))
+      ((or (fx= j p1) (fx= j re1))
+       (let* ((is-p (fx= j p1))
+              (lx (xa-dw-lex-to s ls j n st pd pb))
+              (ls1 (at lx 0))
+              (st1 (at lx 1))
+              (pd1 (at lx 2))
+              (pb1 (at lx 3))
+              (ok-ctx (and (fx= ls1 j)
+                           (if is-p
+                             (or (fx= st1 2) (fx= st1 6))
+                             (and (fx= st1 6) (fx< (fx+ j 7) n) (xa-dw-emb-delim-p s (fx+ j 7) n)))))
+              (nk (if ok-ctx
+                    (if is-p (fx+ j 5) (xa-dw-skip-emb-ws s (fx+ j 7) n))
+                    -1))
+              (q (if (and (fx>= nk 0) (fx< (fx+ nk 1) n)
+                          (fx= (char-code-at s nk) 92) (fx= (char-code-at s (fx+ nk 1)) 34))
+                   (fx+ nk 2) -1))
+              (e (if (fx>= q 0) (xa-dw-scan-esc-name s q n) -1))
+              (ok-form (and (fx>= q 0) (fx> e q) (or is-p (xa-dw-esc-params-p s (fx+ e 2) n)))))
+         (if ok-form
+           (xa-dw-rt-entries-c s (fx+ e 2) n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1
+             (cons (cons (substring s q e) j) acc))
+           (xa-dw-rt-entries-c s (fx+ j 7) n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls1 st1 pd1 pb1 acc))))
       (t
        (let* ((q (fx+ (string-find s "\"" j) 1))
               (e (string-find s "\"" q))
               (off (if (fx= j a1) (fx+ j 1) j)))
          (if (fx< e 0)
            (reverse acc)
-           (xa-dw-rt-entries-c s (fx+ e 1) n a64 r1 l1 a1 c1 p1 d1 u1 k1
+           (xa-dw-rt-entries-c s (fx+ e 1) n a64 r1 re1 l1 a1 c1 p1 d1 u1 k1 ls st pd pb
              (cons (cons (substring s q e) off) acc))))))))
 ;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
-;; (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"`, `(cons '(lbl "NAME"`, and `(xa-std-parse-lisp "(lbl \"NAME\"..."`)`
-;; on AArch64), Typed Alien-S definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
-(def- xa-dw-rt-entries (s i n a64 acc)
+;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`, plus escaped
+;; `(routine ... \"NAME\" ...)` inside embedded-source parser calls or routine-returning string helpers, skipping
+;; comments, prose strings, and `|...|` quoted symbols), target-matching ASM labels (`(label "NAME"` on x86-64;
+;; indented `(list 'lbl "NAME"`, `(cons '(lbl "NAME"`, and `(xa-std-parse-lisp "(lbl \"NAME\"..."`)` on AArch64),
+;; Typed Alien-S definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+(def xa-dw-rt-entries (s i n a64 acc)
   (xa-dw-rt-entries-c s i n a64
     (string-find s "routine \"" i)
+    (string-find s "routine" i)
     (if a64 -1 (string-find s "(label \"" i))
     (if a64 (string-find s "\n    (list 'lbl \"" i) -1)
     (if a64 (string-find s "(cons '(lbl \"" i) -1)
@@ -618,7 +838,7 @@
     (string-find s "(def rt_" i)
     (string-find s "(defun " i)
     (string-find s "(defun-local " i)
-    acc))
+    i 0 0 0 acc))
 ;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 ;; (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
 (def- xa-dw-scan-rt-source (s file m a64)
