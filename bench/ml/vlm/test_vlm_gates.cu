@@ -4,11 +4,12 @@
  *    one-over-cap rejection (max_media_items=65, max_batch=9), zero-H/W & 16x4096x4096 rejection,
  *    cudaMalloc pointer mis-tagged VLM_MEM_HOST rejection, live cudaMalloc & cudaMallocAsync pool
  *    H2D/D2H encode, 2-mapping read-only VMM input, writable VMM rejection (VLM_ERR_UNSUPPORTED),
- *    denied second VMM mapping & denied 4B/full interior VMM subspan at seg_base+16, second-thread
- *    foreign CUDA context push/pop restoration, and B=1..16 perturbation invariance (max_diff=0.0).
+ *    denied second VMM mapping & denied interior VMM subspan at seg_base+16, second-thread
+ *    foreign CUDA context push/pop restoration, and B=2 image-A perturbation invariance (max_diff=0.0).
  *  - Qwen2.5-VL-7B edge suite: missing generation_config.json fail-closed rejection, eager
  *    vlm_seq_alloc KV page exhaustion, foreign-engine sequence handle rejection, token-ID -1/V
- *    rejection on HOST & DEVICE, prefill {s0,s1} -> reordered {s1,s0} exact-8B [B=2,R=1] decode,
+ *    rejection on HOST & DEVICE, exact 4B denied interior VMM subspan (1-token input_ids at qva+16),
+ *    prefill {s0,s1} -> reordered {s1,s0} exact-8B [B=2,R=1] decode,
  *    stochastic Q18.110 uint128 radix top-p valid vocab IDs & deterministic seed repeatability,
  *    zero-replay early return on BOTH HOST & DEVICE metadata spans (verifying out_len==0 and
  *    row_status==VLM_ROW_OK), and replay_steps=max_gen+1 & UINT32_MAX rejection.
@@ -159,9 +160,9 @@ int main(int argc, char **argv) {
         printf("[PASS] Gate C/N SigLIP native CUDA suite (pool, VMM, foreign ctx, perturbation invariance)\n");
     }
 
-    /* 4. Qwen2.5-VL-7B Gate C/N edge suite: missing generation_config, two-engine ownership,
-     *    eager page exhaustion, token-ID -1/V, bare-adjacent [151655,151655], reorder {s0,s1}->{s1,s0},
-     *    back-to-back decode, exact 8B output span, zero-replay early return, stochastic top-p! */
+    /* 4. Qwen2.5-VL-7B Gate C/N edge suite: missing generation_config, foreign handle rejection,
+     *    eager page exhaustion, token-ID -1/V, 4B denied VMM subspan, reorder {s0,s1}->{s1,s0},
+     *    exact 8B output span, zero-replay early return (HOST & DEVICE), stochastic top-p repeatability! */
     {
         VlmModelConfig qcfg = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16);
         VlmEngine *qeng = nullptr;
