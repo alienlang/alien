@@ -10,9 +10,11 @@ PATH="$PWD/build:$PATH" ./bench/bzip2_xz/run.aln /tmp/bz2_xz_bench 0 5 --out-jso
 
 All arms run pinned to a single logical CPU in rotated order and verify exact SHA-256 round-trip parity before recording samples. Raw per-round nanosecond samples, medians, output sizes, sanitized tool versions, and load averages are written to [`results.json`](results.json).
 
-## Verified Results (`results.json`, CPU 140, 5 Interleaved Rounds, 2 MiB Input, 4/4 = 100% `#1` Overall)
+## Verified Results (`results.json`, CPU 66, 7 Interleaved Rounds, 2 MiB Input, 3/4 `#1` + 1 Active WIP)
 
-- **Bzip2 decode (`#1`):** Alien `-O2` **`38.1 ms`** (`52 MiB/s`) beats system `bzip2` CLI (`43.8 ms`, **1.15x**), Go stdlib (`56.1 ms`, **1.47x**), and Python (`66.2 ms`, **1.74x**).
-- **Bzip2 encode (`#1`):** Alien `-O2` **`140.4 ms`** (`14 MiB/s`) beats system `bzip2` CLI (`170.9 ms`, **1.22x**) and Python (`194.2 ms`, **1.38x**) (uses a single Huffman table, producing `109,470 B` vs CLI `76,096 B`).
-- **XZ encode (`#1`):** Alien `-O2` **`12.2 ms`** (`164 MiB/s`) beats system `xz` CLI (`24.4 ms`, **2.00x**, smaller output `27,404` vs `27,540 B`) and Python (`44.4 ms`, **3.65x**).
-- **XZ decode (`#1`):** Alien `-O2` **`13.0 ms`** (`153 MiB/s`) beats system `xz` CLI (`14.0 ms`, **1.07x**) and Python (`33.6 ms`, **2.58x**).
+All 13 arms `med/min <= 1.092`, exact SHA-256 round-trip parity (`bzip2 1.0.8`, `xz 5.2.5`, Go 1.27.3, Python 3.12.15), `1.39x` equal-suite geomean vs system CLIs:
+
+- **Bzip2 encode (`#1`):** Alien `-O2` **`103.99 ms`** (`19 MiB/s`) beats system `bzip2` CLI (`197.53 ms`, **1.90x**, smaller output `111,758` vs `111,776 B`) and Python (`232.06 ms`, **2.23x**).
+- **XZ encode (`#1`):** Alien `-O2` **`13.18 ms`** (`151 MiB/s`) beats system `xz` CLI (`26.18 ms`, **1.99x**, smaller output `28,552` vs `28,928 B`) and Python (`46.29 ms`, **3.51x**).
+- **XZ decode (`#1`):** Alien `-O2` **`13.34 ms`** (`149 MiB/s`) beats system `xz` CLI (`15.07 ms`, **1.13x**) and Python (`36.71 ms`, **2.75x**).
+- **Bzip2 decode (`Active WIP`):** Alien `-O2` **`58.84 ms`** (`33 MiB/s`) beats Go stdlib (`59.93 ms`, **1.02x**) and Python (`71.31 ms`, **1.21x**) while trailing system `bzip2` CLI (`50.80 ms`, `0.86x`, `+15.8%`; Active WIP).
