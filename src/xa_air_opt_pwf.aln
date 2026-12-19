@@ -614,7 +614,7 @@
 ;; the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
 ;; checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
 (def- xa-air-pwf-versioned-p (blk es blocks)
-  (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wfh") (xa-air-pwf-disp-in-p es blocks)))
+  (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wfh") (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-cp-fh") (xa-air-pwf-disp-in-p es blocks)))
 
 ;; Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
 ;; runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
