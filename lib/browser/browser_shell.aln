@@ -8,26 +8,7 @@
 ;;; Chrome bar paints LAST above a hard-clipped content viewport (immune to omnibox spoofing).
 
 (module browser.browser_shell
-  (export BrowserTab make-browsertab browsertab-p
-          browsertab-tab-id browsertab-slot-idx browsertab-slot-gen browsertab-nav-token
-          browsertab-title browsertab-url browsertab-origin browsertab-session
-          browsertab-a11y-tree browsertab-a11y-focus browsertab-find-res
-          browsertab-csp browsertab-widgets browsertab-reader-mode
-          browsertab-crashed browsertab-crash-reason browsertab-doc-gen browsertab-layout-env
-          BrowserShell browsershell-p
-          browsershell-tabs browsershell-active-idx browsershell-slot-gens browsershell-storage
-          browsershell-cache browsershell-cookies browsershell-downloads
-          browsershell-w-px browsershell-h-px browsershell-chrome-h-px
-          browsershell-omnibox-text browsershell-omnibox-focused browsershell-dark-mode
-          browsershell-next-tab-id browsershell-next-nav-token browsershell-drain-count
-          browsershell-audit-policy
-          ShellEvent EvTabNew EvTabSwitch EvTabClose
-          EvNavigateAml EvNavigateAmlb EvNavigateHtml
-          EvApplyPatchBin EvApplyPatchScoped EvKey EvFind EvToggleReader
-          EvClick EvWheel EvTabCrash EvStorageSet EvBookmarkActive
-          shell-new shell-tab-count shell-active-tab shell-step
-          shell-storage-get shell-snapshot shell-restore-snapshot
-           shell-render-png shell-status-json shell-devtools-json)
+  (export BrowserTab browsertab-tab-id browsertab-slot-idx browsertab-slot-gen browsertab-nav-token browsertab-title browsertab-url browsertab-origin browsertab-session browsertab-find-res browsertab-reader-mode browsertab-crashed browsertab-doc-gen BrowserShell browsershell-tabs browsershell-active-idx browsershell-slot-gens browsershell-storage browsershell-drain-count ShellEvent EvTabNew EvTabSwitch EvTabClose EvNavigateAml EvNavigateAmlb EvNavigateHtml EvApplyPatchBin EvApplyPatchScoped EvKey EvFind EvToggleReader EvClick EvWheel EvTabCrash EvStorageSet EvBookmarkActive shell-new shell-tab-count shell-active-tab shell-step shell-storage-get shell-snapshot shell-restore-snapshot shell-render-png shell-status-json shell-devtools-json)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -838,37 +819,16 @@
     (if (fx>= i n) ""
       (let* ((tb (at ts i))
              (sep (if (fx= i 0) "" ","))
-             (item (cat sep "{\"tab_id\":" (str (browsertab-tab-id tb))
-                        ",\"slot\":" (str (browsertab-slot-idx tb))
-                        ",\"slot_gen\":" (str (browsertab-slot-gen tb))
-                        ",\"doc_gen\":" (str (browsertab-doc-gen tb))
-                        ",\"title\":" (json/quote-str (browsertab-title tb))
-                        ",\"url\":" (json/quote-str (browsertab-url tb))
-                        ",\"crashed\":" (if (browsertab-crashed tb) "true" "false")
-                        ",\"reader_mode\":" (if (browsertab-reader-mode tb) "true" "false") "}")))
+             (item (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat sep "{\"tab_id\":") (str (browsertab-tab-id tb))) ",\"slot\":") (str (browsertab-slot-idx tb))) ",\"slot_gen\":") (str (browsertab-slot-gen tb))) ",\"doc_gen\":") (str (browsertab-doc-gen tb))) ",\"title\":") (json/quote-str (browsertab-title tb))) ",\"url\":") (json/quote-str (browsertab-url tb))) ",\"crashed\":") (if (browsertab-crashed tb) "true" "false")) ",\"reader_mode\":") (if (browsertab-reader-mode tb) "true" "false")) "}")))
         (cat item (tabs-to-json-go ts (fx+ i 1) n)))))
 
   ;; Serialize BrowserShell status summary to JSON (for Wasm32 DevTools & telemetry).
   (def shell-status-json ((sh BrowserShell)) -> str
     (let ((st (browsershell-storage sh)))
-      (cat "{\"tab_count\":" (str (len (browsershell-tabs sh)))
-           ",\"active_idx\":" (str (clamped-active-idx sh))
-           ",\"drain_count\":" (str (browsershell-drain-count sh))
-           ",\"storage_partitions\":" (str (bstor/storage-partition-count st))
-           ",\"storage_bytes\":" (str (bstor/browserstorage-total-bytes st))
-           ",\"bookmarks\":" (str (len (bstor/browserstorage-bookmarks st)))
-           ",\"history\":" (str (len (bstor/browserstorage-history st)))
-           ",\"tabs\":[" (tabs-to-json-go (browsershell-tabs sh) 0 (len (browsershell-tabs sh))) "]}")))
+      (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"tab_count\":" (str (len (browsershell-tabs sh)))) ",\"active_idx\":") (str (clamped-active-idx sh))) ",\"drain_count\":") (str (browsershell-drain-count sh))) ",\"storage_partitions\":") (str (bstor/storage-partition-count st))) ",\"storage_bytes\":") (str (bstor/browserstorage-total-bytes st))) ",\"bookmarks\":") (str (len (bstor/browserstorage-bookmarks st)))) ",\"history\":") (str (len (bstor/browserstorage-history st)))) ",\"tabs\":[") (tabs-to-json-go (browsershell-tabs sh) 0 (len (browsershell-tabs sh)))) "]}")))
 
   ;; Return compact DevTools JSON for active slot, generation, tab count, drain count, storage count, and history depth.
   (def shell-devtools-json ((sh BrowserShell)) -> str
     (let* ((tb (shell-active-tab sh))
            (st (browsershell-storage sh)))
-      (cat "{\"active_slot\":" (str (browsertab-slot-idx tb))
-           ",\"slot_gen\":" (str (browsertab-slot-gen tb))
-           ",\"nav_token\":" (str (browsertab-nav-token tb))
-           ",\"doc_gen\":" (str (browsertab-doc-gen tb))
-           ",\"tab_count\":" (str (len (browsershell-tabs sh)))
-           ",\"drain_count\":" (str (browsershell-drain-count sh))
-           ",\"storage_count\":" (str (bstor/storage-partition-count st))
-           ",\"history_depth\":" (str (len (bstor/browserstorage-history st))) "}"))))
+      (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"active_slot\":" (str (browsertab-slot-idx tb))) ",\"slot_gen\":") (str (browsertab-slot-gen tb))) ",\"nav_token\":") (str (browsertab-nav-token tb))) ",\"doc_gen\":") (str (browsertab-doc-gen tb))) ",\"tab_count\":") (str (len (browsershell-tabs sh)))) ",\"drain_count\":") (str (browsershell-drain-count sh))) ",\"storage_count\":") (str (bstor/storage-partition-count st))) ",\"history_depth\":") (str (len (bstor/browserstorage-history st)))) "}"))))

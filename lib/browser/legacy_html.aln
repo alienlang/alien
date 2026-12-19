@@ -3,15 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §7.
 
 (module browser.legacy_html
-  (export LegacyNode make-legacynode legacynode-p
-          legacynode-tag legacynode-attrs legacynode-text legacynode-children legacynode-dom-id
-          LegacyDoc make-legacydoc legacydoc-p
-          legacydoc-title legacydoc-root legacydoc-styles legacydoc-scripts
-          legacydoc-blocked-sinks legacydoc-external-urls legacydoc-raw-doc
-          LegacyFormRequest make-legacyformrequest legacyformrequest-p
-          legacyformrequest-method legacyformrequest-url legacyformrequest-content-type legacyformrequest-body
-          legacy-parse-html legacy-parse-html-forgiving legacy-decode-entities legacy-safe-reader legacy-lower-to-aml-doc
-          legacy-query-selector-all legacy-form-build-request)
+  (export LegacyNode make-legacynode legacynode-p legacynode-tag legacynode-attrs legacynode-text legacynode-children legacynode-dom-id LegacyDoc make-legacydoc legacydoc-p legacydoc-title legacydoc-root legacydoc-styles legacydoc-scripts legacydoc-blocked-sinks legacydoc-external-urls legacydoc-raw-doc LegacyFormRequest legacyformrequest-method legacyformrequest-url legacyformrequest-body legacy-parse-html legacy-parse-html-forgiving legacy-decode-entities legacy-safe-reader legacy-lower-to-aml-doc legacy-query-selector-all legacy-form-build-request)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -23,7 +15,7 @@
   (import browser.sec_url :as u)
   (import browser.aml_ast :as ast)
   (import browser.css_parse :as css)
-  (import browser.legacy_parse :as lp)
+  (import browser.legacy_parse :as lp) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Re-export cold LegacyNode / LegacyDoc types and parser entrypoints from browser.legacy_parse.
   (type LegacyNode lp/LegacyNode)
@@ -70,10 +62,10 @@
   ;; Closed safe allowlist mapping HTML document-flow tags to AML node kinds via packed table (O(1) fast path for hot tags).
   (def- html-tag-to-aml-kind ((t0 str)) -> i64
     (cond
-      ((or (fx= (len t0) 0) (equal t0 "div")) (ast/NK-BOX))
-      ((equal t0 "p") (ast/NK-P))
-      ((equal t0 "h3") (ast/NK-H3))
-      ((equal t0 "span") (ast/NK-SPAN))
+      ((or (fx= (len t0) 0) (se? t0 "div")) (ast/NK-BOX))
+      ((se? t0 "p") (ast/NK-P))
+      ((se? t0 "h3") (ast/NK-H3))
+      ((se? t0 "span") (ast/NK-SPAN))
       (t
        (let ((k (lim/tbl-u8
                   ";h1=07;h2=08;a=31;li=22;#text=34;body=00;main=00;section=01;header=02;footer=03;nav=04;article=05;aside=06;h4=10;h5=11;h6=12;strong=15;em=16;code=17;pre=18;blockquote=19;ul=20;ol=21;table=23;thead=24;tbody=25;tr=26;th=27;td=28;hr=29;br=30;"
@@ -101,13 +93,13 @@
           (safe-reader-iter (srframe-rest fr) upol (cons built (srframe-parent-acc fr)) (cdr stk))))
       (let* ((nd (car cs)) (rst (cdr cs)) (tg (legacynode-tag nd)))
         (cond
-          ((or (equal tg "script") (equal tg "style") (equal tg "iframe") (equal tg "object")
-               (equal tg "embed") (equal tg "img") (equal tg "form") (equal tg "svg") (equal tg "head"))
+          ((or (se? tg "script") (se? tg "style") (se? tg "iframe") (se? tg "object")
+               (se? tg "embed") (se? tg "img") (se? tg "form") (se? tg "svg") (se? tg "head"))
            (safe-reader-iter rst upol acc stk))
-          ((equal tg "#text")
+          ((se? tg "#text")
            (let ((tn (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) (legacynode-text nd) 0 0 nil nil)))
              (safe-reader-iter rst upol (cons tn acc) stk)))
-          ((equal tg "a")
+          ((se? tg "a")
            (let* ((href (get-or (legacynode-attrs nd) "href" ""))
                   (pr (match (u/sec-url-parse href upol)
                         ((res/Ok su)
@@ -318,7 +310,7 @@
            (html-ns? (eq ns 'html))
            (idv (if simple? (get-or attrs "id" "") "x"))
            (can-sc (and simple? html-ns? (not has-inl) (fx= (len idv) 0)))
-           (sck (if can-sc (cat tg (bytes-byte 0) (get-or attrs "class" "")) "")))
+           (sck (if can-sc (cat (cat tg (bytes-byte 0)) (get-or attrs "class" "")) "")))
       (if (and can-sc (has (styletab-scache tab) sck))
         (res/Ok (cons (get (styletab-scache tab) sck) tab))
         (let ((r (resolve-intern-node-miss nd tg ns attrs inline-s has-inl nid simple? sheet cidx hdoc lims tab)))
@@ -395,9 +387,9 @@
       -> (res/Result LwrStep str)
     (let ((tg (legacynode-tag nd)))
       (cond
-        ((or (equal tg "head") (equal tg "script") (equal tg "style"))
+        ((or (se? tg "head") (se? tg "script") (se? tg "style"))
          (res/Ok (LwrLeaf nil tab)))
-        ((equal tg "#text")
+        ((se? tg "#text")
          (res/Ok (LwrLeaf (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) (legacynode-text nd) 0 0 nil nil) tab)))
         (t
          (match (resolve-intern-node nd tg sheet cidx simple? hdoc lims tab)
@@ -408,8 +400,8 @@
                 (res/Ok (LwrLeaf nil tab1))
                 (let* ((sid (car pair-sd))
                        (attrs (legacynode-attrs nd))
-                       (txt (cond ((equal tg "a") (get-or attrs "href" ""))
-                                  ((equal tg "img") (get-or attrs "src" ""))
+                       (txt (cond ((se? tg "a") (get-or attrs "href" ""))
+                                  ((se? tg "img") (get-or attrs "src" ""))
                                   (t "")))
                        (kd (html-tag-to-aml-kind tg))
                        (cs (legacynode-children nd)))
@@ -553,7 +545,7 @@
                                   (fields (list (pair str str))) (pol u/UrlPolicy))
       -> (res/Result LegacyFormRequest str)
     (let* ((m-lo (bytes-ascii-downcase (trim-ascii raw-method)))
-           (meth (if (equal m-lo "post") "POST" "GET"))
+           (meth (if (se? m-lo "post") "POST" "GET"))
            (trimmed-act (trim-ascii action-url)))
       (match (form-enc-pairs-go fields t 0 (strbuf-new 64) 0)
         ((res/Err e) (res/Err e))
@@ -569,7 +561,7 @@
                    (res/Err "ERR_FORM_SCHEME: form action scheme forbidden"))
                   ((not (fx= (vs/sec-mixed-content-ok base-sid sid (if (u/urlpolicy-allow-http pol) 1 0)) 1))
                    (res/Err "ERR_FORM_MIXED: HTTPS page cannot submit form to cleartext HTTP action"))
-                  ((equal meth "POST")
+                  ((se? meth "POST")
                    (res/Ok (make-legacyformrequest "POST" (u/safeurl-canonical su)
                              "application/x-www-form-urlencoded" encoded)))
                   (t
@@ -581,7 +573,7 @@
                           (base-no-q (if (fx>= qpos 0) (sub pre-frag 0 qpos) pre-frag))
                           (full-u (if (fx= (len encoded) 0)
                                     (cat base-no-q frag)
-                                    (cat base-no-q "?" encoded frag))))
+                                    (cat (cat (cat base-no-q "?") encoded) frag))))
                      (if (fx> (len full-u) 8192)
                        (res/Err "ERR_FORM_LIMIT: GET form URL exceeds 8192 bytes")
                        (res/Ok (make-legacyformrequest "GET" full-u "" ""))))))))))))))

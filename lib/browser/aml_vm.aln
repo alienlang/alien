@@ -3,13 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §3.3.
 
 (module browser.aml_vm
-  (export VmVal VI64 VBool VStr VListI64 VListStr
-          AmlEffect make-amleffect amleffect-p amleffect-kind amleffect-arg-a amleffect-arg-b
-          VmState make-vmstate vmstate-p vmstate-fields vmstate-cum-fuel
-          VmRunOk make-vmrunok vmrunok-p vmrunok-state vmrunok-effects vmrunok-fuel-used vmrunok-work-used
-          aml-vm-init-state aml-vm-verify aml-vm-run-handler aml-vm-eval-expr
-          aml-vm-u16-le aml-vm-u32-le aml-vm-i64-le
-          aml-vm-push-u16! aml-vm-push-u32! aml-vm-push-i64!)
+  (export VmVal VI64 VBool VStr VListI64 VListStr AmlEffect VmState make-vmstate vmstate-fields vmstate-cum-fuel VmRunOk vmrunok-state vmrunok-effects aml-vm-init-state aml-vm-verify aml-vm-run-handler aml-vm-eval-expr aml-vm-u16-le aml-vm-u32-le aml-vm-i64-le aml-vm-push-u16! aml-vm-push-u32! aml-vm-push-i64!)
 
   (import result :as res)
   (import browser.verify_sec :as vs)

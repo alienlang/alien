@@ -16,7 +16,7 @@
 
   (import result :as r)
   (import deflate :as z)
-  (import pdf_obj :as po)
+  (import pdf_obj :as po) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; The standard error for an exceeded output budget.
   (def- too-big () -> str "pdf: decoded stream exceeds limit")
@@ -27,14 +27,14 @@
 
   ;; Maps abbreviated inline-image filter names to their full names; other names are returned unchanged.
   (def canonical-filter ((name str)) -> str
-    (cond ((equal name "AHx") "ASCIIHexDecode") ((equal name "A85") "ASCII85Decode") ((equal name "LZW") "LZWDecode")
-          ((equal name "Fl") "FlateDecode") ((equal name "RL") "RunLengthDecode") ((equal name "CCF") "CCITTFaxDecode")
-          ((equal name "DCT") "DCTDecode") (t name)))
+    (cond ((se? name "AHx") "ASCIIHexDecode") ((se? name "A85") "ASCII85Decode") ((se? name "LZW") "LZWDecode")
+          ((se? name "Fl") "FlateDecode") ((se? name "RL") "RunLengthDecode") ((se? name "CCF") "CCITTFaxDecode")
+          ((se? name "DCT") "DCTDecode") (t name)))
 
   ;; True for filters whose output is an image codec stream (left encoded for the caller).
   (def image-filter? ((name str)) -> bool
     (let ((c (canonical-filter name)))
-      (or (equal c "DCTDecode") (equal c "JPXDecode") (equal c "CCITTFaxDecode") (equal c "JBIG2Decode"))))
+      (or (se? c "DCTDecode") (se? c "JPXDecode") (se? c "CCITTFaxDecode") (se? c "JBIG2Decode"))))
 
   ;; ---------------------------------------------------------------------------
   ;; Flate
@@ -73,7 +73,7 @@
           ((r/Ok o) (values (r/Ok o) (len o)))
           ((r/Err m)
            (cond
-             ((equal m "deflate: output exceeds limit") (values (r/Err (too-big)) cap))
+             ((se? m "deflate: output exceeds limit") (values (r/Err (too-big)) cap))
              ((string-eq-at m 0 "deflate:") (values (r/Err (cat "pdf: " m)) (fail-work m (len raw) 1032 cap)))
              (t (flate-retry raw (rstrip-eol raw) m (if (or (header-err? m) (string-eq-at m 0 "zlib: truncated header")
                                                             (string-eq-at m 0 "zlib: preset")) 0 1) cap))))))))
@@ -89,12 +89,12 @@
         ((r/Err m2)
          (let ((p2 (if (and (fx< (len t2) (len raw)) (not (header-err? m2))) (fx+ passes 1) passes)))
            (cond
-             ((equal m2 "deflate: output exceeds limit") (values (r/Err (too-big)) (fx* p2 max-out)))
+             ((se? m2 "deflate: output exceeds limit") (values (r/Err (too-big)) (fx* p2 max-out)))
              ((fx< (len t2) start) (values (r/Err (cat "pdf: " m)) (fx* p2 (fail-work m2 (len raw) 1032 max-out))))
              (t (match (z/deflate-decompress-at-limit t2 start max-out)
                   ((r/Ok pr) (values (if (fx<= (fx- (len t2) (cdr pr)) 4) (r/Ok (car pr)) (r/Err (cat "pdf: " m)))
                                      (fx* (fx+ p2 1) (len (car pr)))))
-                  ((r/Err m3) (if (equal m3 "deflate: output exceeds limit") (values (r/Err (too-big)) (fx* (fx+ p2 1) max-out))
+                  ((r/Err m3) (if (se? m3 "deflate: output exceeds limit") (values (r/Err (too-big)) (fx* (fx+ p2 1) max-out))
                                 (values (r/Err (cat "pdf: " m)) (fx* (fx+ p2 1) (fail-work m3 (len raw) 1032 max-out)))))))))))))
 
   ;; Compresses data as a zlib stream at the given level (0..9).
@@ -437,14 +437,14 @@
   (def- decode-one-cost ((data str) (name str) (parms po/Obj) (max-out i64)) -> (values (r/Result str str) i64)
     (let ((c (canonical-filter name)))
       (cond
-        ((equal c "FlateDecode") (bind ((res (r/Result str str)) (w i64)) (flate-decode-cost data max-out) (predict res w parms max-out)))
-        ((equal c "LZWDecode")
+        ((se? c "FlateDecode") (bind ((res (r/Result str str)) (w i64)) (flate-decode-cost data max-out) (predict res w parms max-out)))
+        ((se? c "LZWDecode")
          (let ((res (lzw-decode data (po/dict-int parms "EarlyChange" 1) max-out)))
            (predict res (match res ((r/Ok d) (len d)) ((r/Err e) (fail-work e (len data) 4096 max-out))) parms max-out)))
-        ((equal c "ASCIIHexDecode") (with-work (asciihex-decode data max-out) (len data) 1 max-out))
-        ((equal c "ASCII85Decode") (with-work (ascii85-decode data max-out) (len data) 4 max-out))
-        ((equal c "RunLengthDecode") (with-work (runlength-decode data max-out) (len data) 64 max-out))
-        ((equal c "Crypt") (values (if (equal (po/dict-name parms "Name" "Identity") "Identity") (r/Ok data)
+        ((se? c "ASCIIHexDecode") (with-work (asciihex-decode data max-out) (len data) 1 max-out))
+        ((se? c "ASCII85Decode") (with-work (ascii85-decode data max-out) (len data) 4 max-out))
+        ((se? c "RunLengthDecode") (with-work (runlength-decode data max-out) (len data) 64 max-out))
+        ((se? c "Crypt") (values (if (se? (po/dict-name parms "Name" "Identity") "Identity") (r/Ok data)
                                      (r/Err "pdf: encrypted streams are not supported"))
                                    0))
         (t (values (r/Err (cat "pdf: unsupported filter " (if (fx> (len c) 40) (sub c 0 40) c))) 0)))))
@@ -468,7 +468,7 @@
   ;; True for expanding decompression filters whose chaining can multiply compression ratios.
   (def- expanding-filter? ((name str)) -> bool
     (let ((c (canonical-filter name)))
-      (or (equal c "FlateDecode") (equal c "LZWDecode") (equal c "RunLengthDecode"))))
+      (or (se? c "FlateDecode") (se? c "LZWDecode") (se? c "RunLengthDecode"))))
 
   ;; decode-chain plus the work it did, failed decodes included, for callers that charge a budget: the larger of the
   ;; raw length and the bytes all its filters produced (see decode-one-cost), so neither a filter that fails late nor

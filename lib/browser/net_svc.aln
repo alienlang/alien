@@ -705,7 +705,7 @@
   ;; Build canonical owner-qualified receipt map key.
   (def- receipt-key ((auth-slot str) (auth-gen i64) (tab-slot str) (tab-gen i64)
                      (dispatch-id i64)) -> str
-    (cat auth-slot "#" (str auth-gen) "#" tab-slot "#" (str tab-gen) "#" (str dispatch-id)))
+    (cat (cat (cat (cat (cat (cat (cat (cat auth-slot "#") (str auth-gen)) "#") tab-slot) "#") (str tab-gen)) "#") (str dispatch-id)))
 
   ;; Reserve bounded owner-qualified receipt custody entry at V2 admission.
   (def net-svc-receipt-reserve ((svc BrowserNetSvcState) (caller AuthTabCaller)
@@ -1147,7 +1147,7 @@
     (if (null hs)
       acc
       (let ((p (car hs)))
-        (serialize-resp-head-loop (cdr hs) (cat acc (car p) ": " (cdr p) "\r\n")))))
+        (serialize-resp-head-loop (cdr hs) (cat (cat (cat (cat acc (car p)) ": ") (cdr p)) "\r\n")))))
 
   ;; Append delivered framed records to staged-deliveries map for slot.
   (def- append-staged-deliveries ((svc BrowserNetSvcState) (slot str) (frames (list str)))
@@ -1273,8 +1273,7 @@
                         (res/Ok (cons svc-d (close-req-if-bound tkt deadline-ms)))))
                      ((res/Ok _)
                       (let* ((fhdrs (nt/tab-filter-response-headers tkt same? is-redirect-hop resp-hdrs))
-                             (head-str (cat "HTTP/1.1 " (str status) "\r\n"
-                                            (serialize-resp-head-loop fhdrs "") "\r\n"))
+                             (head-str (cat (cat (cat (cat "HTTP/1.1 " (str status)) "\r\n") (serialize-resp-head-loop fhdrs "")) "\r\n"))
                              (staged-tot (fx+ (nt/tabfetchticket-staged-bytes tkt)
                                               (fx+ (len head-str) (len body)))))
                         (if (fx> staged-tot (nt/MAX-TAB-STAGED-BACKLOG))
@@ -1299,7 +1298,7 @@
                                      (match (charge-slot-frames svc1 slot nf)
                                        ((res/Err e) (res/Err e))
                                        ((res/Ok svc2)
-                                        (let ((chan (cat "ch-" slot "-net-in")))
+                                        (let ((chan (cat (cat "ch-" slot) "-net-in")))
                                           (match (send-ipc-records-loop svc2 chan slot tgen all-fs)
                                             ((res/Err e) (res/Err e))
                                             ((res/Ok svc3)
@@ -1455,7 +1454,7 @@
          (match (net-svc-check-egress-and-merge svc5 "validator" dest-slot val-joined)
            ((res/Err e) (res/Err e))
            ((res/Ok svc6)
-            (let ((chan (cat "ch-" dest-slot "-in")))
+            (let ((chan (cat (cat "ch-" dest-slot) "-in")))
               (match (send-one-ipc-record svc6 "validator" chan dest-slot dgen "canon-doc" canonical-bytes)
                 ((res/Err e) (res/Err e))
                 ((res/Ok svc7)

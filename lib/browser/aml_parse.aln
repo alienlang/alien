@@ -418,7 +418,7 @@
         (cond
           ((fx= kc 0)
            (if (not (sx/sx-is-str? val))
-             (res/Err (cat "ERR_SYNTAX: :" kw " requires static string literal"))
+             (res/Err (cat (cat "ERR_SYNTAX: :" kw) " requires static string literal"))
              (res/Ok (make-cpropsres cur-st flags aid (sx/sx-str-val val) aux-a aux-b props rst c))))
           ((fx= kc 1)
            (let ((sig (sx/sx-list-vals val)))

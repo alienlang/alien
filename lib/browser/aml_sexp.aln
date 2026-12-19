@@ -3,9 +3,7 @@
 ;;; into Alien's global symbol table, preventing hostile-document symbol-table leaks.
 
 (module browser.aml_sexp
-  (export SxVal SxAtom SxStr SxInt SxList
-          sx-parse sx-is-atom? sx-atom-str sx-is-str? sx-str-val sx-is-int? sx-int-val
-          sx-is-list? sx-list-vals)
+  (export SxVal SxAtom SxStr SxInt SxList sx-parse sx-is-atom? sx-atom-str sx-is-str? sx-str-val sx-is-int? sx-int-val sx-list-vals)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -32,7 +30,7 @@
   (def sx-str-val ((v SxVal)) -> str (match v ((SxStr s) s) (_ "")))
   (def sx-is-int? ((v SxVal)) -> bool (match v ((SxInt _) t) (_ nil)))
   (def sx-int-val ((v SxVal)) -> i64 (match v ((SxInt x) x) (_ 0)))
-  (def sx-is-list? ((v SxVal)) -> bool (match v ((SxList _) t) (_ nil)))
+  (def- sx-is-list? ((v SxVal)) -> bool (match v ((SxList _) t) (_ nil)))
   (def sx-list-vals ((v SxVal)) -> (list SxVal) (match v ((SxList xs) xs) (_ nil)))
 
   ;; Check whether a byte terminates an unquoted atom.

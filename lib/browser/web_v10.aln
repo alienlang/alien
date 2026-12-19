@@ -3,13 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_v10
-  (export web-load-pdf-page-v10
-          web-decode-audio-wav-json
-          web-decode-audio-wav-pcm
-          web-hover-info-json web-hover-info-json-vp
-          web-select-text-json
-          web-reader-mode-html
-          web-reader-mode-json)
+  (export web-load-pdf-page-v10 web-decode-audio-wav-json web-decode-audio-wav-pcm web-hover-info-json web-hover-info-json-vp web-select-text-json web-reader-mode-json)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -29,7 +23,7 @@
   (import browser.web_media :as wm)
   (import browser.web_engine_core :as we)
   (import browser.web_v12 :as w12)
-  (import browser.web_v13 :as w13)
+  (import browser.web_v13 :as w13) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; --- Pure-Alien Zero-Cap PDF Viewer (`web-load-pdf-page-v10`) ---
 
@@ -71,7 +65,7 @@
              (card-h (fx+ 52 (fx* nlines 20)))
              (b-card (we/make-webbox id 0 cx y cw card-h surf 0 bdr 1 8 0 0 "" "" "" nil t 255))
              (b-hdr (we/make-webbox (fx+ id 1) 1 (fx+ cx 16) (fx+ y 12) (fx- cw 32) 22 0 acc-c 0 0 0 1 13
-                                    (cat "Page " (str (fx+ pidx 1)) " of " (str total-p)) "" "" nil nil 255))
+                                    (cat (cat (cat "Page " (str (fx+ pidx 1))) " of ") (str total-p)) "" "" nil nil 255))
              (res (emit-pdf-text-boxes lines (fx+ cx 16) (fx+ y 40) (fx- cw 32) fg (fx+ id 2) (cons b-hdr (cons b-card acc)))))
         (emit-pdf-page-cards (cdr txts) (fx+ pidx 1) total-p (fx+ (fx+ y card-h) 16) cx cw cols
                              surf bdr fg acc-c (at res 2) (at res 0)))))
@@ -132,8 +126,8 @@
                           (pc pc0)
                           (pr pr0)
                   (badge (if (fx< pr pc)
-                           (cat "PDF | " (str pr) "/" (str pc) " pages")
-                           (cat "PDF | " (str pc) (if (fx= pc 1) " page" " pages"))))
+                           (cat (cat (cat (cat "PDF | " (str pr)) "/") (str pc)) " pages")
+                           (cat (cat "PDF | " (str pc)) (if (fx= pc 1) " page" " pages"))))
                   (cw (ws/imin (ws/imax 240 (fx- vw 32)) 860))
                   (cx (ws/imax 16 (fx/ (fx- vw cw) 2)))
                   (cols (ws/clampi (fx/ (fx- cw 32) 8) 28 110))
@@ -164,7 +158,7 @@
 
   ;; True when raw-bytes begins with the 4-byte RFC 9639 FLAC magic `"fLaC"`.
   (def- flac-magic? ((raw-bytes str)) -> bool
-    (and (fx>= (len raw-bytes) 4) (equal (sub raw-bytes 0 4) "fLaC")))
+    (and (fx>= (len raw-bytes) 4) (se? (sub raw-bytes 0 4) "fLaC")))
 
   ;; Inspect and decode untrusted WAV or RFC 9639 FLAC bytes under strict V10 limits
   ;; (<= 8 MiB, rate 8000..96000 Hz, <= 2 ch, <= 4.8M frames, gated by Lean `sec-audio-pcm-ok`).
@@ -283,13 +277,13 @@
     (let* ((t10 (let ((vi (f64->int (f64* db 10.0)))) (if (fixnump vi) vi -1200)))
            (neg (fx< t10 0))
            (a (if neg (fx- 0 t10) t10)))
-      (cat (if neg "-" "") (str (fx/ a 10)) "." (str (fxmod a 10)))))
+      (cat (cat (cat (if neg "-" "") (str (fx/ a 10))) ".") (str (fxmod a 10)))))
 
   ;; Decode untrusted WAV bytes under strict V10 AudioLimits and return metadata JSON:
   ;; `{"ok":true,"format":"wav","rate":...,"channels":...,"frames":...,"duration_ms":...,"peak_dbfs":...}`.
   (def web-decode-audio-wav-json ((raw-bytes str)) -> str
     (match (decode-wav-strict raw-bytes)
-      ((res/Err e) (cat "{\"ok\":false,\"error\":\"" (wm/web-json-escape e) "\"}"))
+      ((res/Err e) (cat (cat "{\"ok\":false,\"error\":\"" (wm/web-json-escape e)) "\"}"))
       ((res/Ok p)
        (let* ((rate (pcm/pcm-rate p)) (ch (pcm/pcm-channels p)) (fr (pcm/pcm-frames p))
               (n (pcm/pcm-count p))
@@ -298,11 +292,7 @@
                     (peak-float-go (pcm/pcm-fsamples p) 0 n 0.0)
                     (peak-int-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) 0)))
               (dbfs (fmt-dbfs (peak-to-dbfs pk))))
-         (cat "{\"ok\":true,\"format\":\"" (if (flac-magic? raw-bytes) "flac" "wav") "\",\"rate\":" (str rate)
-              ",\"channels\":" (str ch)
-              ",\"frames\":" (str fr)
-              ",\"duration_ms\":" (str dur-ms)
-              ",\"peak_dbfs\":" dbfs "}")))))
+         (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"format\":\"" (if (flac-magic? raw-bytes) "flac" "wav")) "\",\"rate\":") (str rate)) ",\"channels\":") (str ch)) ",\"frames\":") (str fr)) ",\"duration_ms\":") (str dur-ms)) ",\"peak_dbfs\":") dbfs) "}")))))
 
   ;; Decode untrusted WAV bytes under strict V10 AudioLimits into contiguous little-endian signed 16-bit
   ;; interleaved PCM bytes (ready for a browser AudioWorklet with zero browser codec parsing).
@@ -329,11 +319,7 @@
 
   ;; Format hover info JSON response with escaped fields.
   (def- hover-json ((cursor str) (href str) (title str) (ctl str) (kind str)) -> str
-    (cat "{\"cursor\":\"" (wm/web-json-escape cursor)
-         "\",\"href\":\"" (wm/web-json-escape href)
-         "\",\"title\":\"" (wm/web-json-escape title)
-         "\",\"ctl\":\"" (wm/web-json-escape ctl)
-         "\",\"kind\":\"" (wm/web-json-escape kind) "\"}"))
+    (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"cursor\":\"" (wm/web-json-escape cursor)) "\",\"href\":\"") (wm/web-json-escape href)) "\",\"title\":\"") (wm/web-json-escape title)) "\",\"ctl\":\"") (wm/web-json-escape ctl)) "\",\"kind\":\"") (wm/web-json-escape kind)) "\"}"))
 
   ;; Hit-test controls and display boxes at viewport coords (x-px, y-vp) + scroll-y honoring PaintClip, projection, occlusion, and stacking order.
   (def web-hover-info-json-vp ((pg we/WebPage) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
@@ -341,7 +327,7 @@
            (cs (we/webpage-controls pg)) (ci (hit-ctl-rev cs (fx- (len cs) 1) bi x-px dy)))
       (if (fx>= ci 0)
         (let* ((c (at cs ci)) (kd (we/webcontrol-kind c))
-               (cur (if (or (equal kd "input") (equal kd "textarea") (equal kd "password")) "text" "pointer")))
+               (cur (if (or (se? kd "input") (se? kd "textarea") (se? kd "password")) "text" "pointer")))
           (hover-json cur "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd))
         (if (fx< bi 0)
           (hover-json "default" "" "" "" "none")
@@ -367,7 +353,7 @@
     (cond
       ((fx>= i n) nil)
       (t (let ((c (at cs i)))
-           (if (and (equal (we/webcontrol-kind c) "password")
+           (if (and (se? (we/webcontrol-kind c) "password")
                     (fx< bx (fx+ (we/webcontrol-x c) (we/webcontrol-w c))) (fx> (fx+ bx bw) (we/webcontrol-x c))
                     (fx< by (fx+ (we/webcontrol-y c) (we/webcontrol-h c))) (fx> (fx+ by bh) (we/webcontrol-y c)))
              t
@@ -391,7 +377,7 @@
           (let* ((sep (cond ((fx= (selacc-cnt acc) 0) "")
                             ((fx> by (fx+ (selacc-prev-y acc) (fxshr (selacc-prev-h acc) 1))) "\n")
                             (t " ")))
-                 (rc (cat "{\"x\":" (str bx) ",\"y\":" (str by) ",\"w\":" (str bw) ",\"h\":" (str bh) "}"))
+                 (rc (cat (cat (cat (cat (cat (cat (cat (cat "{\"x\":" (str bx)) ",\"y\":") (str by)) ",\"w\":") (str bw)) ",\"h\":") (str bh)) "}"))
                  (a1 (make-selacc (cons (cat sep txt) (selacc-texts acc)) (cons rc (selacc-rects acc))
                                   (fx+ (selacc-cnt acc) 1) (fx+ (selacc-tbytes acc) (fx+ (len sep) (len txt)))
                                   by bh)))
@@ -416,7 +402,7 @@
                (res (select-scan bs cs 0 (len bs) (len cs) rx0 ry0 rx1 ry1 (make-selacc nil nil 0 0 0 0)))
                (txt (join-str-list (reverse (selacc-texts res)) nil t (strbuf-new 256)))
                (rcs (join-str-list (reverse (selacc-rects res)) t t (strbuf-new 256))))
-          (cat "{\"text\":\"" (wm/web-json-escape txt) "\",\"rects\":[" rcs "]}")))))
+          (cat (cat (cat (cat "{\"text\":\"" (wm/web-json-escape txt)) "\",\"rects\":[") rcs) "]}")))))
 
   ;; --- 1-Click Reader Mode Bridge (reusing `lib/browser/legacy_html.aln` + `lib/browser/reader.aln`) ---
 
@@ -458,12 +444,12 @@
                  (txt (html-esc (car pr)))
                  (nxt (cdr pr))
                  (tag (cond
-                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h1 ")) "h1")
-                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h2 ")) "h2")
-                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h3 ")) "h3")
-                        ((and (fx>= q 23) (equal (sub s (fx- q 23) q) "(box :style codebox (p ")) "pre")
+                        ((and (fx>= q 4) (se? (sub s (fx- q 4) q) "(h1 ")) "h1")
+                        ((and (fx>= q 4) (se? (sub s (fx- q 4) q) "(h2 ")) "h2")
+                        ((and (fx>= q 4) (se? (sub s (fx- q 4) q) "(h3 ")) "h3")
+                        ((and (fx>= q 23) (se? (sub s (fx- q 23) q) "(box :style codebox (p ")) "pre")
                         (t "p")))
-                 ((s1 !strbuf) (strbuf-push-str! sb (cat "<" tag ">" txt "</" tag ">"))))
+                 ((s1 !strbuf) (strbuf-push-str! sb (cat (cat (cat (cat (cat (cat "<" tag) ">") txt) "</") tag) ">"))))
             (aml-blocks-to-html s nxt n s1))))))
 
   ;; Extract ReaderSummary from WebPage raw HTML by reusing `legacy-lower-to-aml-doc` + `reader-extract-aml`.
@@ -493,14 +479,10 @@
            (sec (rdr/readersummary-est-read-sec rs))
            (mins (ws/imax 1 (fx/ (fx+ sec 59) 60)))
            (ttl (html-esc (rdr/readersummary-title rs))))
-      (cat "<!DOCTYPE html><html><head><title>" ttl " - Reader</title><style>"
-           "body{background:" bg ";color:" fg ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}"
-           ".meta{color:" muted ";font-size:13px;margin-bottom:20px;}pre{background:" cbg ";padding:12px;border-radius:6px;}"
-           "</style></head><body><article><h1>" ttl "</h1><p class=\"meta\">"
-           (str wc) " words | " (str mins) " min read</p>" body "</article></body></html>")))
+      (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!DOCTYPE html><html><head><title>" ttl) " - Reader</title><style>") "body{background:") bg) ";color:") fg) ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}") ".meta{color:") muted) ";font-size:13px;margin-bottom:20px;}pre{background:") cbg) ";padding:12px;border-radius:6px;}") "</style></head><body><article><h1>") ttl) "</h1><p class=\"meta\">") (str wc)) " words | ") (str mins)) " min read</p>") body) "</article></body></html>")))
 
   ;; Extract distraction-free Reader Mode HTML for `pg` by reusing `lib/browser/reader.aln`.
-  (def web-reader-mode-html ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
+  (def- web-reader-mode-html ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
     (summary-to-reader-html (extract-reader-summary pg dark? limits) dark?))
 
   ;; Extract distraction-free Reader Mode JSON (`title`, `word_count`, `est_read_sec`, `est_read_min`,
@@ -510,11 +492,4 @@
            (html (summary-to-reader-html rs dark?))
            (sec (rdr/readersummary-est-read-sec rs))
            (mins (if (fx> sec 0) (ws/imax 1 (fx/ (fx+ sec 59) 60)) 0)))
-      (cat "{\"ok\":true,\"title\":\"" (wm/web-json-escape (rdr/readersummary-title rs))
-           "\",\"word_count\":" (str (rdr/readersummary-word-count rs))
-           ",\"est_read_sec\":" (str sec)
-           ",\"est_read_min\":" (str mins)
-           ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
-           ",\"para_count\":" (str (rdr/readersummary-para-count rs))
-           ",\"aml\":\"" (wm/web-json-escape (rdr/readersummary-aml-src rs))
-           "\",\"html\":\"" (wm/web-json-escape html) "\"}"))))
+      (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"title\":\"" (wm/web-json-escape (rdr/readersummary-title rs))) "\",\"word_count\":") (str (rdr/readersummary-word-count rs))) ",\"est_read_sec\":") (str sec)) ",\"est_read_min\":") (str mins)) ",\"heading_count\":") (str (rdr/readersummary-heading-count rs))) ",\"para_count\":") (str (rdr/readersummary-para-count rs))) ",\"aml\":\"") (wm/web-json-escape (rdr/readersummary-aml-src rs))) "\",\"html\":\"") (wm/web-json-escape html)) "\"}"))))

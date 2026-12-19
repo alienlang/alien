@@ -14,24 +14,7 @@
 ;;; and audited Wasm32 SIMD128 compilation.
 (module browser.web_audio_dsp
   (export
-    WEB-AUDIO-MAX-ASSET-FRAMES WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES WEB-AUDIO-MAX-DAG-NODES
-    WEB-AUDIO-MAX-IIR-ORDER WEB-AUDIO-MAX-IIR-SECTIONS WEB-AUDIO-MAX-CALLBACK-FRAMES
-    WEB-AUDIO-DEFAULT-CALLBACK-FRAMES WEB-AUDIO-POLE-MARGIN WEB-AUDIO-COEF-BOUND
-    WebAudioNodeKind WAGain WABiquad WAIir WACompressor WAConvolver WAPannerHrtf
-    WebAudioNode make-webaudionode webaudionode-id webaudionode-name webaudionode-kind webaudionode-inputs
-    WebAudioGraph make-webaudiograph webaudiograph-name webaudiograph-sample-rate
-    webaudiograph-max-frames webaudiograph-fused webaudiograph-nodes webaudiograph-output-node
-    StageKind StageGraph StageConvolver StagePannerHrtf
-    WebAudioStage make-webaudiostage webaudiostage-kind webaudiostage-name
-    webaudiostage-node-ids webaudiostage-latency webaudiostage-program
-    WebAudioSchedule make-webaudioschedule webaudioschedule-name webaudioschedule-sample-rate
-    webaudioschedule-max-frames webaudioschedule-fused webaudioschedule-topo-order
-    webaudioschedule-node-latencies webaudioschedule-total-latency webaudioschedule-stages
-    WebAudioWasmStage make-webaudiowasmstage webaudiowasmstage-kind webaudiowasmstage-name
-    webaudiowasmstage-latency webaudiowasmstage-program webaudiowasmstage-wasm-bytes
-    webaudiowasmstage-audited
-    web-audio-validate-asset iir-schur-cohn-stable-p iir-factor-sos biquad-rbj-coeffs
-    web-audio-topo-order web-audio-lower-graph web-audio-compile-wasm)
+    WEB-AUDIO-MAX-ASSET-FRAMES WEB-AUDIO-MAX-CONVOLVER-IR-FRAMES WEB-AUDIO-MAX-DAG-NODES WEB-AUDIO-MAX-IIR-ORDER WEB-AUDIO-MAX-IIR-SECTIONS WEB-AUDIO-MAX-CALLBACK-FRAMES WEB-AUDIO-DEFAULT-CALLBACK-FRAMES WEB-AUDIO-POLE-MARGIN WEB-AUDIO-COEF-BOUND WebAudioNodeKind WAGain WABiquad WAIir WACompressor WAConvolver WAPannerHrtf WebAudioNode make-webaudionode WebAudioGraph make-webaudiograph StageKind StageGraph StageConvolver StagePannerHrtf WebAudioStage webaudiostage-program WebAudioSchedule webaudioschedule-total-latency webaudioschedule-stages WebAudioWasmStage webaudiowasmstage-program webaudiowasmstage-wasm-bytes web-audio-validate-asset iir-schur-cohn-stable-p iir-factor-sos web-audio-lower-graph web-audio-compile-wasm)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -44,7 +27,7 @@
   (import audio_rt.kernels_w4 :as kw4)
   (import audio_rt.nodes_spatial :as nsp)
   (import audio_rt.emit_wasm :as ew)
-  (import audio_rt.wasm_audit :as wa)
+  (import audio_rt.wasm_audit :as wa) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; ---- Explicitly Separated Resource Bounds ----
 
@@ -506,7 +489,7 @@
   ;; ---- RBJ Web Audio `BiquadFilterNode` Coefficients ----
 
   ;; Compute normalized RBJ Web Audio biquad `(b0 b1 b2 a1 a2)` and verify Schur-Cohn pole stability.
-  (def biquad-rbj-coeffs ((btype str) (sr i64) (freq-hz f64) (q f64) (gain-db f64))
+  (def- biquad-rbj-coeffs ((btype str) (sr i64) (freq-hz f64) (q f64) (gain-db f64))
       -> (res/Result (list f64) str)
     (cond
       ((or (fx<= sr 0) (not (finite-p freq-hz)) (not (finite-p q)) (not (finite-p gain-db)))
@@ -523,22 +506,22 @@
               (a-lin (mp/pow 10.0 (f64/ gain-db 40.0)))
               (raw
                 (cond
-                  ((equal btype "lowpass")
+                  ((se? btype "lowpass")
                    (let ((omc (f64- 1.0 cw)))
                      (list (f64* 0.5 omc) omc (f64* 0.5 omc) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha))))
-                  ((equal btype "highpass")
+                  ((se? btype "highpass")
                    (let ((opc (f64+ 1.0 cw)))
                      (list (f64* 0.5 opc) (f64- 0.0 opc) (f64* 0.5 opc) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha))))
-                  ((equal btype "bandpass")
+                  ((se? btype "bandpass")
                    (list alpha 0.0 (f64- 0.0 alpha) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha)))
-                  ((equal btype "notch")
+                  ((se? btype "notch")
                    (list 1.0 (f64* -2.0 cw) 1.0 (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha)))
-                  ((equal btype "allpass")
+                  ((se? btype "allpass")
                    (list (f64- 1.0 alpha) (f64* -2.0 cw) (f64+ 1.0 alpha) (f64+ 1.0 alpha) (f64* -2.0 cw) (f64- 1.0 alpha)))
-                  ((equal btype "peaking")
+                  ((se? btype "peaking")
                    (list (f64+ 1.0 (f64* alpha a-lin)) (f64* -2.0 cw) (f64- 1.0 (f64* alpha a-lin))
                          (f64+ 1.0 (f64/ alpha a-lin)) (f64* -2.0 cw) (f64- 1.0 (f64/ alpha a-lin))))
-                  ((equal btype "lowshelf")
+                  ((se? btype "lowshelf")
                    (let ((sa (f64* 2.0 (f64* (f64sqrt a-lin) alpha))))
                      (list (f64* a-lin (f64+ (f64+ a-lin 1.0) (f64- sa (f64* (f64- a-lin 1.0) cw))))
                            (f64* (f64* 2.0 a-lin) (f64- (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
@@ -546,7 +529,7 @@
                            (f64+ (f64+ a-lin 1.0) (f64+ (f64* (f64- a-lin 1.0) cw) sa))
                            (f64* -2.0 (f64+ (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
                            (f64- (f64+ a-lin 1.0) (f64- sa (f64* (f64- a-lin 1.0) cw))))))
-                  ((equal btype "highshelf")
+                  ((se? btype "highshelf")
                    (let ((sa (f64* 2.0 (f64* (f64sqrt a-lin) alpha))))
                      (list (f64* a-lin (f64+ (f64+ a-lin 1.0) (f64+ (f64* (f64- a-lin 1.0) cw) sa)))
                            (f64* (f64* -2.0 a-lin) (f64+ (f64- a-lin 1.0) (f64* (f64+ a-lin 1.0) cw)))
@@ -580,7 +563,7 @@
           ((has m nid) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node id " (str nid))))
           ((not (c-ident-p nm)) (res/Err (cat "ERR_WEB_AUDIO_NODE: invalid C identifier name " nm)))
           ((not (null (member nm names))) (res/Err (cat "ERR_WEB_AUDIO_NODE: duplicate node name " nm)))
-          ((null (webaudionode-inputs nd)) (res/Err (cat "ERR_WEB_AUDIO_NODE: node " nm " has zero inputs")))
+          ((null (webaudionode-inputs nd)) (res/Err (cat (cat "ERR_WEB_AUDIO_NODE: node " nm) " has zero inputs")))
           (t (index-nodes (cdr ns) (put m nid nd) (cons nm names)))))))
 
   ;; Check that every input reference in `ins` is `-1` (graph input) or an existing node ID.
@@ -637,7 +620,7 @@
         (kahn-loop ns (cdr res-p) (car res-p) (cons u out)))))
 
   ;; Compute topological order of `g` via Kahn's algorithm, rejecting cycles and bound violations fail-closed.
-  (def web-audio-topo-order ((g WebAudioGraph)) -> (res/Result (list i64) str)
+  (def- web-audio-topo-order ((g WebAudioGraph)) -> (res/Result (list i64) str)
     (let ((ns (webaudiograph-nodes g))
           (sr (webaudiograph-sample-rate g))
           (mf (webaudiograph-max-frames g)))
@@ -923,7 +906,7 @@
          ((res/Ok acc)
           (let* ((pm (subacc-port-map acc))
                  (out-gid (get pm out-id))
-                 (sname (cat "adsp_" gname "_s" (str sidx)))
+                 (sname (cat (cat (cat "adsp_" gname) "_s") (str sidx)))
                  (grph (gr/make-graph sname mf 2 2 (list sr) 7 64 64 fused 67108864
                                       (subacc-params acc) (subacc-banks acc)
                                       (subacc-gnodes acc)
@@ -1030,13 +1013,13 @@
              (prog (webaudiostage-program st))
              (pvs (sc/program-violations prog)))
         (if (not (null pvs))
-          (res/Err (cat "ERR_WEB_AUDIO_PROG: " (webaudiostage-name st) ": " (car pvs)))
+          (res/Err (cat (cat (cat "ERR_WEB_AUDIO_PROG: " (webaudiostage-name st)) ": ") (car pvs)))
           (match (ew/emit-wasm prog shared)
-            ((res/Err e) (res/Err (cat "ERR_WEB_AUDIO_WASM_EMIT: " (webaudiostage-name st) ": " e)))
+            ((res/Err e) (res/Err (cat (cat (cat "ERR_WEB_AUDIO_WASM_EMIT: " (webaudiostage-name st)) ": ") e)))
             ((res/Ok bytes)
              (let ((avs (wa/audit-wasm prog shared bytes)))
                (if (not (null avs))
-                 (res/Err (cat "ERR_WEB_AUDIO_WASM_AUDIT: " (webaudiostage-name st) ": " (car avs)))
+                 (res/Err (cat (cat (cat "ERR_WEB_AUDIO_WASM_AUDIT: " (webaudiostage-name st)) ": ") (car avs)))
                  (compile-stages-wasm
                    (cdr stages) shared
                    (cons (make-webaudiowasmstage (webaudiostage-kind st) (webaudiostage-name st)

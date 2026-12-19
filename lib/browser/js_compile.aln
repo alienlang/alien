@@ -7,18 +7,14 @@
 ;;; unsupported source takes the bounded AST path.
 
 (module browser.js_compile
-  (export JbcProg make-jbcprog jbcprog-p
-          jbcprog-code jbcprog-n-ins jbcprog-n-regs jbcprog-var-names jbcprog-var-regs jbcprog-strs
-          js-compile js-verify-jbc js-exec-compiled js-exec-fast
-          js-install-builtins js-json-parse js-json-stringify js-val-to-source
-          js-exec-forgiving js-dispatch-forgiving js-dispatch-forgiving-v12 js-realm-snapshot js-realm-restore)
+  (export JbcProg make-jbcprog jbcprog-n-ins js-compile js-verify-jbc js-exec-compiled js-exec-fast js-install-builtins js-json-parse js-val-to-source js-exec-forgiving js-dispatch-forgiving js-dispatch-forgiving-v12 js-realm-snapshot js-realm-restore)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
   (import browser.js_builtins :as bi)
   (import browser.limits :as lim)
   (import browser.js_vm :as js)
-  (import browser.js_compile_emit :as je)
+  (import browser.js_compile_emit :as je) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Compiled flat register bytecode program (explicit var-regs mapping prevents temp/var slot skew).
   (struct JbcProg
@@ -361,7 +357,7 @@
           (let ((scalar (try-scalar-dom prog realm limits)))
             (match (if (null scalar) (exec-verified prog realm limits) scalar)
             ((res/Ok r1) (res/Ok (cons (js/JUndef) r1)))
-            ((res/Err e) (if (equal e "BAIL") (js/js-exec-source src realm limits) (res/Err e)))))))))
+            ((res/Err e) (if (se? e "BAIL") (js/js-exec-source src realm limits) (res/Err e)))))))))
 
   ;; Same JBC fast path as `js-exec-fast` for eligible loops, falling back to `js-exec-source-no-flush` so
   ;; forgiving multi-statement & multi-listener turns flush queued `setTimeout` timers once per turn.
@@ -375,7 +371,7 @@
           (let ((scalar (try-scalar-dom prog realm limits)))
             (match (if (null scalar) (exec-verified prog realm limits) scalar)
               ((res/Ok r1) (res/Ok (cons (js/JUndef) r1)))
-              ((res/Err e) (if (equal e "BAIL") (js/js-exec-source-no-flush src realm limits) (res/Err e)))))))))
+              ((res/Err e) (if (se? e "BAIL") (js/js-exec-source-no-flush src realm limits) (res/Err e)))))))))
   ;; --- Forgiving web runtime: pure JNative builtins, bounded JSON, source-level statement runner, state snapshot ---
 
   ;; Value of a JsVal as a number (shared whole-string + array ECMA-262 ToNumber in `browser.js_vm`).
@@ -505,7 +501,7 @@
              (let ((vs (match a0 ((js/JObj m) (obj-vals m (map-keys m) nil)) (_ nil))))
                (vec (res/Ok (js/JArr (apply vec vs))) df db)))))
         ((fx= kc 8) (budget-result (js/JNum 1700000000000.0) 1 8 fuel heap))
-        (t (budget-err (cat "TypeError: " key " failed or is unsupported") xs fuel)))))
+        (t (budget-err (cat (cat "TypeError: " key) " failed or is unsupported") xs fuel)))))
 
   ;; One JSON value at i0 (nesting depth d <= 16): (value . end).
   (def- jp-value ((s str) (i0 i64) (n i64) (d i64)) -> (res/Result (pair js/JsVal i64) str)
@@ -518,9 +514,9 @@
            (if (fx< (cdr p) 0) (res/Err "SyntaxError: bad string in JSON") (res/Ok (cons (js/JStr (car p)) (cdr p))))))
         ((fx= b 91) (jp-arr s (fx+ i 1) n d nil 0))
         ((fx= b 123) (jp-obj s (fx+ i 1) n d (map) 0))
-        ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "true")) (res/Ok (cons (js/JBool t) (fx+ i 4))))
-        ((and (fx<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "false")) (res/Ok (cons (js/JBool nil) (fx+ i 5))))
-        ((and (fx<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "null")) (res/Ok (cons (js/JNull) (fx+ i 4))))
+        ((and (fx<= (fx+ i 4) n) (se? (sub s i (fx+ i 4)) "true")) (res/Ok (cons (js/JBool t) (fx+ i 4))))
+        ((and (fx<= (fx+ i 5) n) (se? (sub s i (fx+ i 5)) "false")) (res/Ok (cons (js/JBool nil) (fx+ i 5))))
+        ((and (fx<= (fx+ i 4) n) (se? (sub s i (fx+ i 4)) "null")) (res/Ok (cons (js/JNull) (fx+ i 4))))
         ((or (fx= b 45) (bi/fg-dig? b))
          (let ((end (bi/jp-number s i n)))
            (if (fx< end 0) (res/Err "SyntaxError: bad number in JSON")
@@ -591,7 +587,7 @@
          ((js/JUndef) (strbuf-push-str! sb (if src? "undefined" "null")))
          ((js/JArr xs) (strbuf-push-byte! (ser-arr xs 0 (len xs) d src? cap (strbuf-push-byte! sb 91)) 93))
          ((js/JObj m) (strbuf-push-byte! (ser-obj m (map-keys m) d src? cap t (strbuf-push-byte! sb 123)) 125))
-         ((js/JFn ps body) (strbuf-push-str! sb (if src? (cat "function(" (string-join ps ",") "){" body "\n}") "null")))
+         ((js/JFn ps body) (strbuf-push-str! sb (if src? (cat (cat (cat (cat "function(" (string-join ps ",")) "){") body) "\n}") "null")))
          ((js/JEl id) (if src? (strbuf-push-byte! (bi/quote-go id 0 (if (fx> (len id) (fx+ cap 1)) (fx+ cap 1) (len id)) nil (strbuf-push-str! sb "document.getElementById(\"")) 41)
                         (strbuf-push-str! sb "{}")))
          (_ (strbuf-push-str! sb "null"))))))
@@ -696,7 +692,7 @@
     (strbuf-to-str (ser-go v 0 nil n (strbuf-new n))))
 
   ;; Bounded JSON.stringify (depth <= 16, output <= 64 KiB).
-  (def js-json-stringify ((v js/JsVal)) -> (res/Result str str)
+  (def- js-json-stringify ((v js/JsVal)) -> (res/Result str str)
     (match (json-measure v 0 2000000 65536 16777216)
       ((res/Err e) (res/Err e))
       ((res/Ok left) (res/Ok (json-emit v (fx- 65536 (jsonroom-space left)))))))
@@ -737,31 +733,31 @@
     (let* ((dot (string-find key "." 0))
            (ns (if (fx< dot 0) key (sub key 0 dot)))
            (m (if (fx< dot 0) "" (sub key (fx+ dot 1) (len key)))))
-      (if (equal ns "Math")
+      (if (se? ns "Math")
         (let ((df (fx+ (fx+ 1 (len xs)) (list-num-work xs 0))))
           (if (or (fx> df fuel) (fx> 8 heap))
             (budget-result (js/JUndef) df 8 fuel heap)
             (let ((v (math-call m xs)))
-              (if (null v) (budget-err (cat "TypeError: " key " failed or is unsupported") xs fuel)
+              (if (null v) (budget-err (cat (cat "TypeError: " key) " failed or is unsupported") xs fuel)
                 (vec (res/Ok v) df 8)))))
         (global-budget-call key xs fuel heap))))
 
   ;; JBudgetNative (or Object.keys JNative) value bound to a native key.
   (def- native ((key str)) -> js/JsVal
-    (cond ((equal key "Object.keys") (js/JNative js/js-object-keys))
-          ((equal key "Object.entries") (js/JNative js/js-object-entries))
-          ((equal key "Object.assign") (js/JNative js/js-object-assign))
-          ((equal key "Promise.resolve") (js/JNative js/js-promise-resolve))
-          ((equal key "Promise.reject") (js/JNative js/js-promise-reject))
-          ((equal key "JSON.parse") (js/JBudgetNative json-parse-native))
-          ((equal key "JSON.stringify") (js/JBudgetNative json-stringify-native))
+    (cond ((se? key "Object.keys") (js/JNative js/js-object-keys))
+          ((se? key "Object.entries") (js/JNative js/js-object-entries))
+          ((se? key "Object.assign") (js/JNative js/js-object-assign))
+          ((se? key "Promise.resolve") (js/JNative js/js-promise-resolve))
+          ((se? key "Promise.reject") (js/JNative js/js-promise-reject))
+          ((se? key "JSON.parse") (js/JBudgetNative json-parse-native))
+          ((se? key "JSON.stringify") (js/JBudgetNative json-stringify-native))
           (t (js/JBudgetNative (lambda ((xs (list js/JsVal)) (fuel i64) (heap i64))
                                  -> (tuple (res/Result js/JsVal str) i64 i64)
                                  (native-budget-call key xs fuel heap))))))
 
   ;; Namespace object {m: native("ns.m"), ...} plus constant members.
   (def- ns-obj ((ns str) (ms (list str)) (acc (map str js/JsVal))) -> js/JsVal
-    (if (null ms) (js/JObj acc) (ns-obj ns (cdr ms) (put acc (car ms) (native (cat ns "." (car ms)))))))
+    (if (null ms) (js/JObj acc) (ns-obj ns (cdr ms) (put acc (car ms) (native (cat (cat ns ".") (car ms)))))))
 
   ;; Install the pure builtin library into a realm: Math, JSON, Number, String, Boolean, parseInt, parseFloat, isNaN,
   ;; Array.isArray, Object.keys/values/entries/assign, Promise.resolve/reject, and Date.now. Scripts may shadow these globals.
@@ -837,12 +833,12 @@
     (let ((j (skip-wsc s i n)))
       (cond
         ((fx>= j n) t)
-        ((id-byte? (byte s j)) (let ((w (sub s j (word-end s j n)))) (not (or (equal w "else") (equal w "catch") (equal w "finally")))))
+        ((id-byte? (byte s j)) (let ((w (sub s j (word-end s j n)))) (not (or (se? w "else") (se? w "catch") (se? w "finally")))))
         (t (let ((b (byte s j))) (or (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 123) (fx= b 125) (fx= b 33)))))))
 
   ;; True when the next significant word from i is `else` (an if statement continues past its `;`).
   (def- next-else? ((s str) (i i64) (n i64)) -> bool
-    (let ((j (skip-wsc s i n))) (and (fx< j n) (equal (sub s j (word-end s j n)) "else"))))
+    (let ((j (skip-wsc s i n))) (and (fx< j n) (se? (sub s j (word-end s j n)) "else"))))
 
   ;; acc with the trimmed statement s[a, e) added unless it is empty.
   (def- push-stmt ((s str) (a i64) (e i64) (acc (list str))) -> (list str)
@@ -851,7 +847,7 @@
   ;; Keep an unsupported do/while together, even across comments and a newline between body and while.
   (def- do-block-tail? ((s str) (start i64) (i i64) (n i64)) -> bool
     (let ((a (skip-wsc s start i)) (b (skip-wsc s i n)))
-      (and (equal (sub s a (word-end s a i)) "do") (equal (sub s b (word-end s b n)) "while"))))
+      (and (se? (sub s a (word-end s a i)) "do") (se? (sub s b (word-end s b n)) "while"))))
 
   ;; Split a script into top-level statements: `;` and block ends at depth 0, and line breaks where automatic
   ;; semicolon insertion applies (lastc 1: an expression just ended; 3: an if/for/while header just closed).
@@ -874,7 +870,7 @@
           ((id-byte? b)
            (let* ((e (word-end s i n)) (w (sub s i e)))
              (split-go s e n st d (if (cont-word? w) 0 1)
-                       (or hdr (and (fx= d 0) (or (equal w "if") (equal w "for") (equal w "while")))) acc)))
+                       (or hdr (and (fx= d 0) (or (se? w "if") (se? w "for") (se? w "while")))) acc)))
           ((fx= b 59)
            (if (and (fx= d 0) (not (next-else? s (fx+ i 1) n)))
              (split-go s (fx+ i 1) n (fx+ i 1) 0 0 nil (push-stmt s st (fx+ i 1) acc))
@@ -900,11 +896,11 @@
   (def- unsupported-stmt? ((s str)) -> bool
     (let* ((n (len s)) (i (skip-wsc s 0 n)) (e (word-end s i n))
            (w (sub s i e)) (j (skip-wsc s e n)) (c (if (fx< j n) (byte s j) 0)))
-      (or (equal w "import") (equal w "export") (equal w "class") (equal w "async") (equal w "await") (equal w "yield")
-          (equal w "enum") (equal w "interface") (equal w "switch") (equal w "do") (equal w "type")
+      (or (se? w "import") (se? w "export") (se? w "class") (se? w "async") (se? w "await") (se? w "yield")
+          (se? w "enum") (se? w "interface") (se? w "switch") (se? w "do") (se? w "type")
           (and (fx< i n) (fx= (byte s i) 64))
-          (and (or (equal w "let") (equal w "const") (equal w "var")) (or (fx= c 123) (fx= c 91)))
-          (and (equal w "function") (fx= c 42)))))
+          (and (or (se? w "let") (se? w "const") (se? w "var")) (or (fx= c 123) (fx= c 91)))
+          (and (se? w "function") (fx= c 42)))))
 
   ;; `for (let x of e) {` / `for (k in e) {` header at i (just after `for`) rewritten into an indexed loop over e (or
   ;; Object.keys(e)) binding x first in the body: `(vec header next-i fail-scan-bytes)`, next-i -1 when not that form.
@@ -914,12 +910,12 @@
         (vec "" -1 0)
         (let* ((j2 (skip-wsc s (fx+ j 1) n))
                (w1 (sub s j2 (word-end s j2 n)))
-               (decl? (or (equal w1 "let") (equal w1 "const") (equal w1 "var")))
+               (decl? (or (se? w1 "let") (se? w1 "const") (se? w1 "var")))
                (j3 (if decl? (skip-wsc s (fx+ j2 (len w1)) n) j2))
                (nm (sub s j3 (word-end s j3 n)))
                (j4 (skip-wsc s (fx+ j3 (len nm)) n))
                (kw (sub s j4 (word-end s j4 n))))
-          (if (or (fx= (len nm) 0) (not (or (equal kw "of") (equal kw "in"))))
+          (if (or (fx= (len nm) 0) (not (or (se? kw "of") (se? kw "in"))))
             (vec "" -1 0)
             (let* ((e0 (fx+ j4 2))
                    (pe (subst-end-paren s e0 n 0 dp))
@@ -928,8 +924,8 @@
                 (vec "" -1 (if (fx< pe 0) (fx- n e0) (fx- pe e0)))
                 (let* ((ks (str k)) (iv (cat "__i" ks)) (av (cat "__a" ks))
                        (ex (rw-src (sub s e0 pe) (fx+ dp 1)))
-                       (coll (if (equal kw "in") (cat "Object.keys(" ex ")") (cat "(" ex ")"))))
-                  (vec (cat "for (var " iv " = 0, " av " = " coll "; " iv " < " av ".length; " iv "++) { var " nm " = " av "[" iv "];")
+                       (coll (if (se? kw "in") (cat (cat "Object.keys(" ex) ")") (cat (cat "(" ex) ")"))))
+                  (vec (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "for (var " iv) " = 0, ") av) " = ") coll) "; ") iv) " < ") av) ".length; ") iv) "++) { var ") nm) " = ") av) "[") iv) "];")
                        (fx+ bi 1) 0)))))))))
 
   ;; Index of the `)` closing the parenthesis opened before i (strings, templates and comments skipped), or -1.
@@ -958,7 +954,7 @@
           ((fx= b 96) (rw-go s (tpl-end s (fx+ i 1) n dp) n st sb dp bud))
           ((id-byte? b)
            (let* ((e (word-end s i n))
-                  (fh (if (and (fx= (fx- e i) 3) (equal (sub s i e) "for") (or (fx= i 0) (not (id-byte? (byte s (fx- i 1))))))
+                  (fh (if (and (fx= (fx- e i) 3) (se? (sub s i e) "for") (or (fx= i 0) (not (id-byte? (byte s (fx- i 1))))))
                         (forof-head s e n i dp) (vec "" -1 0))))
              (if (fx< (at fh 1) 0)
                (rw-go s e n st sb dp (fx- bud (at fh 2)))
@@ -975,7 +971,7 @@
 
   ;; True for resource-exhaustion errors, which stop the whole script.
   (def- resource-err? ((e str)) -> bool
-    (or (and (fx>= (len e) 7) (equal (sub e 0 7) "ERR_VM_")) (and (fx>= (len e) 9) (equal (sub e 0 9) "ERR_LIMIT"))))
+    (or (and (fx>= (len e) 7) (se? (sub e 0 7) "ERR_VM_")) (and (fx>= (len e) 9) (se? (sub e 0 9) "ERR_LIMIT"))))
 
   ;; Failed statements roll back their effects, not their budget. A fatal result has no counters, so reserve
   ;; the remaining turn fuel conservatively; for recoverable failures reserve the usual fixed penalty.
@@ -993,7 +989,7 @@
       -> (tuple js/JsRealm i64 i64)
     (if (null ss)
       (vec r ran sk)
-      (let* ((s (car ss)) (isfn (equal (head-word s) "function")))
+      (let* ((s (car ss)) (isfn (se? (head-word s) "function")))
         (cond
           ((not (equal isfn fn?)) (run-stmts (cdr ss) fn? r lims ran sk fails no-flush?))
           ((unsupported-stmt? s) (run-stmts (cdr ss) fn? r lims ran (fx+ sk 1) fails no-flush?))
@@ -1072,7 +1068,7 @@
 
   ;; True for the builtin namespace objects `js-install-builtins` owns (never persisted, always reinstalled).
   (def- builtin-ns? ((k str)) -> bool
-    (or (equal k "Math") (equal k "JSON") (equal k "Array") (equal k "Object") (equal k "Date")))
+    (or (se? k "Math") (se? k "JSON") (se? k "Array") (se? k "Object") (se? k "Date")))
 
   ;; True (paired with remaining budget) when v holds a native function within nesting depth 8,
   ;; or when the shared 4 MiB snapshot work budget runs out (8 units per value/member plus key bytes / 16).
@@ -1109,13 +1105,13 @@
   ;; True when k is a non-opaque WebStorage bucket key (" ls:<orig>" or " ss:<orig>" with <orig> != "null").
   (def- storage-bucket-key? ((k str)) -> bool
     (and (fx> (len k) 4)
-         (or (equal (sub k 0 4) " ls:") (equal (sub k 0 4) " ss:"))
+         (or (se? (sub k 0 4) " ls:") (se? (sub k 0 4) " ss:"))
          (let ((orig (sub k 4 (len k))))
-           (and (fx> (len orig) 0) (not (equal orig "null"))))))
+           (and (fx> (len orig) 0) (not (se? orig "null"))))))
 
   ;; True when k is the current realm's non-opaque same-origin localStorage/sessionStorage bucket key.
   (def- same-origin-storage-key? ((k str) (orig str)) -> bool
-    (and (fx> (len orig) 0) (not (equal orig "null"))
+    (and (fx> (len orig) 0) (not (se? orig "null"))
          (or (equal k (cat " ls:" orig)) (equal k (cat " ss:" orig)))))
 
   ;; Snapshot pure string entries of a WebStorage bucket map under `"ws:<bucket>\x01<key>"` (zero JS eval on restore).
@@ -1125,7 +1121,7 @@
       (let ((ek (car ks)))
         (snap-ws-bucket bk om (cdr ks)
           (match (get om ek)
-            ((js/JStr sv) (put acc (cat "ws:" bk (bytes-byte 1) ek) sv))
+            ((js/JStr sv) (put acc (cat (cat (cat "ws:" bk) (bytes-byte 1)) ek) sv))
             (_ acc))))))
 
   ;; Snapshot entries of script variables within a shared 4 MiB work/output budget (hidden entries except
@@ -1161,7 +1157,7 @@
 
   ;; Snapshot entries of one listener list.
   (def- snap-l ((lk str) (hs (list str)) (i i64) (acc (map str str))) -> (map str str)
-    (if (null hs) acc (snap-l lk (cdr hs) (fx+ i 1) (put acc (cat "l:" (str (fx+ 10000 i)) ":" lk) (car hs)))))
+    (if (null hs) acc (snap-l lk (cdr hs) (fx+ i 1) (put acc (cat (cat (cat "l:" (str (fx+ 10000 i))) ":") lk) (car hs)))))
 
   ;; Persistable snapshot of a page realm: "v:<name>" -> JS source of each script variable within a shared
   ;; 4 MiB work/output budget (builtins excluded, same-origin non-opaque WebStorage buckets preserved) and
@@ -1188,7 +1184,7 @@
       (js/make-jsrealm (js/jsrealm-vars r) (js/jsrealm-dom r) (js/jsrealm-logs r) (js/jsrealm-effects r) 0 0 0 ls)
       (let* ((k (car ks)) (src (get snap k)))
         (cond
-          ((and (fx> (len k) 4) (equal (sub k 0 3) "ws:"))
+          ((and (fx> (len k) 4) (se? (sub k 0 3) "ws:"))
            (let ((sep (bytes-find-byte k 3 1)))
              (if (fx< sep 4)
                (restore-go snap (cdr ks) r ls lims)
@@ -1203,13 +1199,13 @@
                          (js/jsrealm-fuel-used r) (js/jsrealm-heap-bytes r) (js/jsrealm-dom-mutations r)
                          (js/jsrealm-listeners r))
                        ls lims)))))))
-          ((and (fx> (len k) 2) (equal (sub k 0 2) "v:"))
+          ((and (fx> (len k) 2) (se? (sub k 0 2) "v:"))
            (let ((vn (sub k 2 (len k))))
              (if (or (fx= (len vn) 0)
                      (fx<= (byte vn 0) 32)
-                     (equal vn "__proto__") (equal vn "constructor") (equal vn "prototype"))
+                     (se? vn "__proto__") (se? vn "constructor") (se? vn "prototype"))
                (restore-go snap (cdr ks) r ls lims)
-               (match (js/js-exec-source (cat "(" src ")") r lims)
+               (match (js/js-exec-source (cat (cat "(" src) ")") r lims)
                  ((res/Ok pr)
                   (let ((r1 (cdr pr)))
                     (restore-go snap (cdr ks)
@@ -1218,12 +1214,12 @@
                         (js/jsrealm-listeners r1))
                       ls lims)))
                  ((res/Err _) (restore-go snap (cdr ks) r ls lims))))))
-          ((and (fx> (len k) 2) (equal (sub k 0 2) "l:"))
+          ((and (fx> (len k) 2) (se? (sub k 0 2) "l:"))
            (let* ((c (string-find k ":" 2))
                   (lk (if (fx< c 0) "" (sub k (fx+ c 1) (len k))))
                   (idx (if (or (fx< c 0) (fx<= c 2)) -1 (parse-uint-strict k 2 c 0))))
              (restore-go snap (cdr ks) r
-               (if (or (equal lk "") (fx< idx 0)) ls (put ls lk (insert-h (get-or ls lk nil) (l-idx idx) src))) lims)))
+               (if (or (fx= (len lk) 0) (fx< idx 0)) ls (put ls lk (insert-h (get-or ls lk nil) (l-idx idx) src))) lims)))
           (t (restore-go snap (cdr ks) r ls lims))))))
 
   ;; Listener index of a snapshot key field (10000-offset fixed-width form, or a legacy plain index).

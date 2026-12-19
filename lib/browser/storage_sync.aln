@@ -5,23 +5,7 @@
 
 (module browser.storage_sync
   (export
-    BROWSER-SYNC-MAX-PEERS BROWSER-SYNC-MAX-ROWS
-    BrowserSyncReplica browsersyncreplica-p
-    browsersyncreplica-rep browsersyncreplica-mgr browsersyncreplica-read-only
-    BrowserSyncStepResult make-browsersyncstepresult browsersyncstepresult-p
-    browsersyncstepresult-requester browsersyncstepresult-responder
-    browsersyncstepresult-converged browsersyncstepresult-changed-count
-    browsersyncstepresult-round-trips
-    browser-sync-new browser-sync-create-group browser-sync-join-group browser-sync-confirm-group
-    browser-sync-upsert-bookmark browser-sync-delete-bookmark browser-sync-upsert-history
-    browser-sync-row-count browser-sync-step-pair browser-sync-export-bookmarks
-    BROWSER-SYNC-ADMC-MAX-BYTES
-    sync-req-counts sync-resp-counts
-    browser-sync-encode-req-admc browser-sync-decode-req-admc
-    browser-sync-encode-resp-admc browser-sync-decode-resp-admc
-    browser-sync-step-pair-admc
-    browser-sync-new-v2 browser-sync-upsert-reading-item
-    browser-sync-step-admc-one browser-sync-export-snapshot-json)
+    BROWSER-SYNC-MAX-PEERS BROWSER-SYNC-MAX-ROWS BrowserSyncReplica browsersyncreplica-rep BrowserSyncStepResult browsersyncstepresult-requester browsersyncstepresult-responder browsersyncstepresult-converged browsersyncstepresult-changed-count browser-sync-new browser-sync-create-group browser-sync-join-group browser-sync-confirm-group browser-sync-upsert-bookmark browser-sync-delete-bookmark browser-sync-upsert-history browser-sync-row-count browser-sync-step-pair browser-sync-export-bookmarks BROWSER-SYNC-ADMC-MAX-BYTES sync-req-counts sync-resp-counts browser-sync-encode-req-admc browser-sync-decode-req-admc browser-sync-encode-resp-admc browser-sync-decode-resp-admc browser-sync-step-pair-admc browser-sync-new-v2 browser-sync-upsert-reading-item browser-sync-step-admc-one browser-sync-export-snapshot-json)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -814,12 +798,4 @@
            (h-cnt (match (sy/sync-replica-root-summary rep (TID-HISTORY)) ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
            (r-cnt (match (sy/sync-replica-root-summary rep (TID-READING-LIST)) ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
            (is-v2 (has (sy/syncreplica-tables rep) (TID-READING-LIST))))
-      (cat "{\"ok\":true,\"schema\":" (if is-v2 "\"admc-v2-3tbl\"" "\"admc-v1-2tbl\"")
-           ",\"schema_fp_len\":" (str (len (sy/syncreplica-schema-fp rep)))
-           ",\"confirmed\":" (if (confirmed-p bsr) "true" "false")
-           ",\"bookmarks\":" (str b-cnt)
-           ",\"history\":" (str h-cnt)
-           ",\"reading_list\":" (str r-cnt)
-           ",\"total_rows\":" (str (fx+ b-cnt (fx+ h-cnt r-cnt)))
-           ",\"max_rows\":" (str (BROWSER-SYNC-MAX-ROWS))
-           ",\"max_wire_bytes\":" (str (BROWSER-SYNC-ADMC-MAX-BYTES)) "}"))))
+      (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"schema\":" (if is-v2 "\"admc-v2-3tbl\"" "\"admc-v1-2tbl\"")) ",\"schema_fp_len\":") (str (len (sy/syncreplica-schema-fp rep)))) ",\"confirmed\":") (if (confirmed-p bsr) "true" "false")) ",\"bookmarks\":") (str b-cnt)) ",\"history\":") (str h-cnt)) ",\"reading_list\":") (str r-cnt)) ",\"total_rows\":") (str (fx+ b-cnt (fx+ h-cnt r-cnt)))) ",\"max_rows\":") (str (BROWSER-SYNC-MAX-ROWS))) ",\"max_wire_bytes\":") (str (BROWSER-SYNC-ADMC-MAX-BYTES))) "}"))))

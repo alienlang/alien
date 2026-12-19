@@ -6,10 +6,7 @@
 ;;; laid-out `<canvas>` rect. 100% pure (--caps none --strict-types), zero !dyn. Specification: §12.1 / §12.5.2.
 
 (module browser.web_native_v17
-  (export NativeV17Frame make-nativev17frame nativev17frame-p
-          nativev17frame-rgba nativev17frame-w nativev17frame-h
-          nativev17frame-scripts-ran nativev17frame-canvas-painted nativev17frame-dom-updated
-          web-render-page-v17-js)
+  (export NativeV17Frame nativev17frame-rgba nativev17frame-w nativev17frame-scripts-ran nativev17frame-canvas-painted nativev17frame-dom-updated web-render-page-v17-js)
 
   (import result :as res)
   (import browser.limits :as lim)
@@ -19,7 +16,7 @@
   (import browser.web_v17 :as w17)
   (import browser.web_canvas2d :as c2d)
   (import browser.js_vm :as js)
-  (import browser.js_compile :as jc)
+  (import browser.js_compile :as jc) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (struct NativeV17Frame
     (rgba u8-vec)
@@ -62,7 +59,7 @@
       (strbuf-to-str sb)
       (let ((c (car cs)))
         (collect-text (cdr cs)
-          (if (equal (lp/legacynode-tag c) "#text") (strbuf-push-str! sb (lp/legacynode-text c)) sb)))))
+          (if (se? (lp/legacynode-tag c) "#text") (strbuf-push-str! sb (lp/legacynode-text c)) sb)))))
 
   ;; Walk normalized LegacyNode tree to build mediated JsDomNode map (by HTML id) and canvas id -> (dom-id, w, h).
   (struct DomScanAcc (dom (map str js/JsDomNode)) (canvases (map str (tuple i64 i64 i64))))
@@ -75,11 +72,11 @@
              (tg (lp/legacynode-tag nd)) (as (lp/legacynode-attrs nd))
              (id (get-or as "id" ""))
              (kids (lp/legacynode-children nd))
-             (dom1 (if (and (not (equal tg "#text")) (fx> (len id) 0))
+             (dom1 (if (and (not (se? tg "#text")) (fx> (len id) 0))
                      (put (domscanacc-dom acc) id
                           (js/make-jsdomnode id tg (collect-text kids (strbuf-new 32)) as nil))
                      (domscanacc-dom acc)))
-             (cv1 (if (and (equal tg "canvas") (fx> (len id) 0))
+             (cv1 (if (and (se? tg "canvas") (fx> (len id) 0))
                     (let* ((ws (get-or as "width" "300")) (hs (get-or as "height" "150"))
                            (w0 (parse-signed ws)) (h0 (parse-signed hs))
                            (w (if (and (fx>= w0 1) (fx<= w0 1024)) w0 300))
@@ -141,7 +138,7 @@
                       ((res/Err _) (replay-c2d-ops (cdr lines) cmeta bufs tot-bytes (fx+ step 1) drawn))
                       ((res/Ok c0)
                        (let* ((c1 (c2d/canvas2d-set-fill c0 (parse-hex-color fs)))
-                              (r1 (if (equal prop "clearRect")
+                              (r1 (if (se? prop "clearRect")
                                     (c2d/canvas2d-clear-rect c1 rx ry rw rh (fx+ step 1))
                                     (c2d/canvas2d-fill-rect c1 rx ry rw rh (fx+ step 1)))))
                          (match r1
@@ -157,7 +154,7 @@
              (cs (get bufs cid))
              (bm (pt/make-bitmapasset did "canvas2d" 1 (c2d/canvasstatev16-w cs) (c2d/canvasstatev16-h cs)
                                       (c2d/canvasstatev16-rgba cs)))
-             (k (cat (bytes-byte 0) "cbmp:" (str did))))
+             (k (cat (cat (bytes-byte 0) "cbmp:") (str did))))
         (canvases-to-imgs (cdr ks) cmeta bufs (put acc k bm)))))
 
   ;; Build safe `js-state` text-overlay map (`"t:<id>" -> new-text`) for elements whose textContent changed in JS VM.

@@ -7,25 +7,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v13
-  (export V13-MAX-CLASSES  V13-MAX-QUERY-MATCHES
-           V13-MAX-MICROTASKS V13-MAX-TICKS V13-MAX-FETCHES
-          v13-classlist-tokens v13-classlist-contains? v13-classlist-add
-          v13-classlist-remove v13-classlist-toggle
-          v13-camel-to-data-attr v13-data-attr-to-camel
-          v13-dom-node-matches? v13-query-selector-all v13-cap-ids
-          v13-json-depth-ok? v13-json-parse-bounded v13-json-stringify-bounded
-          v13-json-decode v13-json-parse-smap
-          JsTimerEntry make-jstimerentry jstimerentry-p
-          jstimerentry-id jstimerentry-delay-ms jstimerentry-code jstimerentry-active
-          JsFetchReq make-jsfetchreq jsfetchreq-p
-          jsfetchreq-id jsfetchreq-url jsfetchreq-method jsfetchreq-body
-          JsAsyncState make-jsasyncstate jsasyncstate-p
-          jsasyncstate-timers jsasyncstate-next-tid jsasyncstate-microtasks
-          jsasyncstate-fetches jsasyncstate-fetch-resps jsasyncstate-csp-connect jsasyncstate-ticks-used
-          v13-async-state-new v13-async-enqueue-timer v13-async-clear-timer
-          v13-async-enqueue-microtask v13-async-pop-microtasks v13-async-pop-ready-timers
-          v13-fetch-url-allowed? v13-async-queue-fetch v13-async-inject-fetch-resp v13-async-lookup-fetch-resp
-          v13-ws-key-index v13-fetch-check  v13-vec-set-or-push v13-json-stringify-p)
+  (export V13-MAX-CLASSES V13-MAX-QUERY-MATCHES V13-MAX-MICROTASKS V13-MAX-TICKS V13-MAX-FETCHES v13-classlist-tokens v13-classlist-contains? v13-classlist-add v13-classlist-remove v13-classlist-toggle v13-camel-to-data-attr v13-data-attr-to-camel v13-dom-node-matches? v13-cap-ids v13-json-depth-ok? v13-json-parse-bounded v13-json-stringify-bounded v13-json-decode JsTimerEntry jstimerentry-code JsFetchReq JsAsyncState v13-async-state-new v13-async-enqueue-timer v13-async-clear-timer v13-async-enqueue-microtask v13-async-pop-ready-timers v13-fetch-url-allowed? v13-async-queue-fetch v13-async-inject-fetch-resp v13-async-lookup-fetch-resp v13-ws-key-index v13-fetch-check v13-vec-set-or-push v13-json-stringify-p)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -34,7 +16,7 @@
   (import browser.csp :as csp)
   (import browser.js_builtins :as bi)
   (import browser.js_dom_v11 :as d11)
-  (import browser.verify_sec :as vs)
+  (import browser.verify_sec :as vs) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Pre-guarded wrapper over Lean-verified `sec-js-async-fetch-ok` (fails closed without trapping on out-of-range inputs).
   (def- async-fetch-guard? ((timers i64) (microtasks i64) (fetches i64) (csp-ok bool)) -> bool
@@ -97,7 +79,7 @@
           ((_cu/str-in-p toks tok) cls)
           ((fx>= (len toks) (V13-MAX-CLASSES)) cls)
           ((fx= (len toks) 0) tok)
-          (t (cat (string-join toks " ") " " tok))))))
+          (t (cat (cat (string-join toks " ") " ") tok))))))
 
   ;; Remove all occurrences of `tok` from `cls`, preserving token order.
   (def v13-classlist-remove ((cls str) (tok str)) -> str
@@ -114,7 +96,7 @@
           ((_cu/str-in-p toks tok) (cons (bi/class-update cls "remove" tok) nil))
           ((fx>= (len toks) (V13-MAX-CLASSES)) (cons cls nil))
           ((fx= (len toks) 0) (cons tok t))
-          (t (cons (cat (string-join toks " ") " " tok) t))))))
+          (t (cons (cat (cat (string-join toks " ") " ") tok) t))))))
 
   ;; --- 2. Bounded `dataset` (`data-*` <-> camelCase, max 64 chars) ---
 
@@ -267,7 +249,7 @@
           (qsa-walk-go dom (cdr ks) sel rem acc)))))
 
   ;; Query `dom` for all nodes matching `sel`, strictly capped at 256 matches.
-  (def v13-query-selector-all ((dom (map str d11/JsDomNode)) (sel str)) -> (list str)
+  (def- v13-query-selector-all ((dom (map str d11/JsDomNode)) (sel str)) -> (list str)
     (let ((s (bi/fg-trim sel)))
       (cond
         ((or (fx= (len s) 0) (fx> (len s) 1024)) nil)
@@ -380,7 +362,7 @@
         (smap-go m (cdr ks) (fx- rem 1) (if (stringp v) (put acc k (raw-cast v)) acc)))))
 
   ;; Parse a flat JSON object `{"k":"v",...}` into `(map str str)` under V13 bounds (empty map on non-object/empty).
-  (def v13-json-parse-smap ((s str)) -> (map str str)
+  (def- v13-json-parse-smap ((s str)) -> (map str str)
     (if (fx= (len s) 0)
       (map)
       (match (v13-json-parse-bounded s)
@@ -462,7 +444,7 @@
                                    (jsasyncstate-csp-connect st) (jsasyncstate-ticks-used st))))))
 
   ;; Pop all queued microtasks in FIFO order and clear the microtask queue.
-  (def v13-async-pop-microtasks ((st JsAsyncState)) -> (pair (list str) JsAsyncState)
+  (def- v13-async-pop-microtasks ((st JsAsyncState)) -> (pair (list str) JsAsyncState)
     (cons (jsasyncstate-microtasks st)
           (make-jsasyncstate (jsasyncstate-timers st) (jsasyncstate-next-tid st) nil
                              (jsasyncstate-fetches st) (jsasyncstate-fetch-resps st)
@@ -526,13 +508,13 @@
   ;; True when `s` begins with a recognized CSP directive name followed by ASCII whitespace.
   (def- starts-csp-directive? ((s str)) -> bool
     (let* ((lo (bytes-ascii-downcase s)) (n (len lo)))
-      (or (and (fx>= n 12) (equal (sub lo 0 12) "connect-src "))
-          (and (fx>= n 12) (equal (sub lo 0 12) "default-src "))
-          (and (fx>= n 11) (equal (sub lo 0 11) "script-src "))
-          (and (fx>= n 8) (equal (sub lo 0 8) "img-src "))
-          (and (fx>= n 10) (equal (sub lo 0 10) "style-src "))
-          (and (fx>= n 10) (equal (sub lo 0 10) "frame-src "))
-          (and (fx>= n 16) (equal (sub lo 0 16) "frame-ancestors ")))))
+      (or (and (fx>= n 12) (se? (sub lo 0 12) "connect-src "))
+          (and (fx>= n 12) (se? (sub lo 0 12) "default-src "))
+          (and (fx>= n 11) (se? (sub lo 0 11) "script-src "))
+          (and (fx>= n 8) (se? (sub lo 0 8) "img-src "))
+          (and (fx>= n 10) (se? (sub lo 0 10) "style-src "))
+          (and (fx>= n 10) (se? (sub lo 0 10) "frame-src "))
+          (and (fx>= n 16) (se? (sub lo 0 16) "frame-ancestors ")))))
 
   ;; Validate `target-url` via `sec_url` (rejecting javascript:/data:/file:/http:/private IPs/control bytes)
   ;; and enforce `csp-connect` (`'none'` blocks all, `'self'` same-origin only, explicit `https://host` origins).
@@ -605,9 +587,9 @@
         ((or web? (fx> (len base-url) 0)
              (fx>= (bytes-find-byte url-s 0 58) 0)
              (and (fx>= (len url-s) 2) (fx= (byte url-s 0) 47) (fx= (byte url-s 1) 47))
-             (not (equal (bytes-ascii-upcase meth-s) "GET")))
+             (not (se? (bytes-ascii-upcase meth-s) "GET")))
          (let ((plan (d11/dom-plan-fetch-json base-url url-s meth-s)))
-           (if (and (fx>= (len plan) 11) (equal (sub plan 0 11) "{\"ok\":true,"))
+           (if (and (fx>= (len plan) 11) (se? (sub plan 0 11) "{\"ok\":true,"))
              (let* ((pol-url (u/make-urlpolicy nil nil nil 0))
                     (bsu (parse-base-url base-url))
                     (resolved (if (and (not (null bsu)) (not (has-scheme? url-s 0 (len url-s))))

@@ -8,12 +8,7 @@
 ;;;  - Supported event type classification (`click`, `input`, `submit`, `keydown`, `DOMContentLoaded`, `load`)
 
 (module browser.js_dom_v10
-  (export DomEntry make-domentry domentry-p domentry-id domentry-tag domentry-attrs domentry-children
-          dom-query-css dom-query-css-metered
-          LS-MAX-KEYS LS-MAX-VAL-BYTES LS-MAX-TOTAL-BYTES
-          ls-origin-from-url ls-total-bytes ls-key-count ls-get ls-set ls-remove ls-clear
-          history-validate-pushstate
-          event-type-supported?)
+  (export DomEntry make-domentry dom-query-css dom-query-css-metered LS-MAX-KEYS LS-MAX-VAL-BYTES LS-MAX-TOTAL-BYTES ls-key-count ls-get ls-set ls-remove ls-clear history-validate-pushstate event-type-supported?)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -133,7 +128,7 @@
         (if (void-tag? tg)
           (vec vis1 len1 ch1)
           (let* ((cr (ser-nodes-acc entries (domentry-children nd) (fx+ depth 1) cap vis1 len1 ch1))
-                 (close-s (cat "</" tg ">")))
+                 (close-s (cat (cat "</" tg) ">")))
             (vec (at cr 0) (fx+ (at cr 1) (len close-s)) (cons close-s (at cr 2))))))))
 
   ;; Serialize sibling DomEntry IDs into reversed chunk list in one O(total_bytes) pass.
@@ -194,7 +189,7 @@
   ;; --- Origin-partitioned localStorage (<= 64 keys, <= 4096 B/value, <= 65536 B/origin) ---
 
   ;; Derive canonical origin string from a page URL via sec_url (opaque origin on invalid/empty URLs).
-  (def ls-origin-from-url ((base-url str)) -> str
+  (def- ls-origin-from-url ((base-url str)) -> str
     (if (fx= (len base-url) 0)
       "opaque://null"
       (match (u/sec-url-parse base-url (u/make-urlpolicy t nil t 524288))
@@ -209,7 +204,7 @@
         (sum-bytes-go store (cdr ks) (fx+ acc (fx+ (len k) (len (get store k))))))))
 
   ;; Total stored bytes (keys + values) in one origin's localStorage map.
-  (def ls-total-bytes ((store (map str str))) -> i64
+  (def- ls-total-bytes ((store (map str str))) -> i64
     (sum-bytes-go store (map-keys store) 0))
 
   ;; Number of keys currently stored in one origin's localStorage map.
