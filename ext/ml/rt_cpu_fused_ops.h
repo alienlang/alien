@@ -2618,9 +2618,15 @@ static inline void rt_lv_rope_head(float *h, const double *cos_row, const double
 }
 
 /* Bit-exact multi-row FP32 A[M,K] @ B[N,K]^T over [n0, n1) for CPU_LLAMA_VERIFY_F32 & SPEC_RUN.
- * Preserves the exact 32-wide non-FMA (vmulps + vaddps) reduction tree of rt_gemv_f32_nrange
- * while adding software prefetching on B (large K >= 512) and 4-column unrolling for M = 2..3
- * (halving A reloads and using 4-way SIMD horizontal sums). */
+ * Preserves the exact 32-wide non-FMA (vmulps + vaddps) and _mm512_reduce_add_ps reduction tree of
+ * rt_gemv_f32_nrange (including the n4 = n0 + ((n1 - n0) & ~3) tail split) while adding software
+ * prefetching on B (large K >= 512) and 4-column unrolling for M = 2..3. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 #if defined(__AVX512F__)
 static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __restrict__ B,
                                 float * __restrict__ C, int64_t M, int64_t N, int64_t K,
@@ -2630,6 +2636,7 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
         rt_gemv_f32_nrange(A, B, C, N, K, true, n0, n1);
         return;
     }
+    const int64_t n4 = n0 + ((n1 - n0) & ~(int64_t)3);
     if (M == 2) {
         const float *a0 = A, *a1 = A + K;
         float *c0 = C, *c1 = C + N;
@@ -2672,19 +2679,25 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
                 v0 = _mm512_loadu_ps(b3 + k);
                 p3a = _mm512_add_ps(p3a, rt_mul512_nc(x00, v0)); q3a = _mm512_add_ps(q3a, rt_mul512_nc(x10, v0));
             }
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(p0a, p0b), _mm512_add_ps(p1a, p1b),
-                                     _mm512_add_ps(p2a, p2b), _mm512_add_ps(p3a, p3b), c0 + j);
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(q0a, q0b), _mm512_add_ps(q1a, q1b),
-                                     _mm512_add_ps(q2a, q2b), _mm512_add_ps(q3a, q3b), c1 + j);
+            float s00 = _mm512_reduce_add_ps(_mm512_add_ps(p0a, p0b));
+            float s01 = _mm512_reduce_add_ps(_mm512_add_ps(p1a, p1b));
+            float s02 = _mm512_reduce_add_ps(_mm512_add_ps(p2a, p2b));
+            float s03 = _mm512_reduce_add_ps(_mm512_add_ps(p3a, p3b));
+            float s10 = _mm512_reduce_add_ps(_mm512_add_ps(q0a, q0b));
+            float s11 = _mm512_reduce_add_ps(_mm512_add_ps(q1a, q1b));
+            float s12 = _mm512_reduce_add_ps(_mm512_add_ps(q2a, q2b));
+            float s13 = _mm512_reduce_add_ps(_mm512_add_ps(q3a, q3b));
             if (__builtin_expect(k < K, 0)) {
                 for (int64_t kt = k; kt < K; ++kt) {
                     float f0 = a0[kt], f1 = a1[kt];
-                    c0[j+0] += rt_mul_f32_nc(f0, b0[kt]); c0[j+1] += rt_mul_f32_nc(f0, b1[kt]);
-                    c0[j+2] += rt_mul_f32_nc(f0, b2[kt]); c0[j+3] += rt_mul_f32_nc(f0, b3[kt]);
-                    c1[j+0] += rt_mul_f32_nc(f1, b0[kt]); c1[j+1] += rt_mul_f32_nc(f1, b1[kt]);
-                    c1[j+2] += rt_mul_f32_nc(f1, b2[kt]); c1[j+3] += rt_mul_f32_nc(f1, b3[kt]);
+                    s00 += rt_mul_f32_nc(f0, b0[kt]); s01 += rt_mul_f32_nc(f0, b1[kt]);
+                    s02 += rt_mul_f32_nc(f0, b2[kt]); s03 += rt_mul_f32_nc(f0, b3[kt]);
+                    s10 += rt_mul_f32_nc(f1, b0[kt]); s11 += rt_mul_f32_nc(f1, b1[kt]);
+                    s12 += rt_mul_f32_nc(f1, b2[kt]); s13 += rt_mul_f32_nc(f1, b3[kt]);
                 }
             }
+            c0[j+0] = s00; c0[j+1] = s01; c0[j+2] = s02; c0[j+3] = s03;
+            c1[j+0] = s10; c1[j+1] = s11; c1[j+2] = s12; c1[j+3] = s13;
         }
         if (j < n1) rt_gemv_rows_f32_nrange(A, B, C, 2, N, K, j, n1);
         return;
@@ -2735,23 +2748,32 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
                 v0 = _mm512_loadu_ps(b3 + k);
                 p3a = _mm512_add_ps(p3a, rt_mul512_nc(x00, v0)); q3a = _mm512_add_ps(q3a, rt_mul512_nc(x10, v0)); r3a = _mm512_add_ps(r3a, rt_mul512_nc(x20, v0));
             }
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(p0a, p0b), _mm512_add_ps(p1a, p1b),
-                                     _mm512_add_ps(p2a, p2b), _mm512_add_ps(p3a, p3b), c0 + j);
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(q0a, q0b), _mm512_add_ps(q1a, q1b),
-                                     _mm512_add_ps(q2a, q2b), _mm512_add_ps(q3a, q3b), c1 + j);
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(r0a, r0b), _mm512_add_ps(r1a, r1b),
-                                     _mm512_add_ps(r2a, r2b), _mm512_add_ps(r3a, r3b), c2 + j);
+            float s00 = _mm512_reduce_add_ps(_mm512_add_ps(p0a, p0b));
+            float s01 = _mm512_reduce_add_ps(_mm512_add_ps(p1a, p1b));
+            float s02 = _mm512_reduce_add_ps(_mm512_add_ps(p2a, p2b));
+            float s03 = _mm512_reduce_add_ps(_mm512_add_ps(p3a, p3b));
+            float s10 = _mm512_reduce_add_ps(_mm512_add_ps(q0a, q0b));
+            float s11 = _mm512_reduce_add_ps(_mm512_add_ps(q1a, q1b));
+            float s12 = _mm512_reduce_add_ps(_mm512_add_ps(q2a, q2b));
+            float s13 = _mm512_reduce_add_ps(_mm512_add_ps(q3a, q3b));
+            float s20 = _mm512_reduce_add_ps(_mm512_add_ps(r0a, r0b));
+            float s21 = _mm512_reduce_add_ps(_mm512_add_ps(r1a, r1b));
+            float s22 = _mm512_reduce_add_ps(_mm512_add_ps(r2a, r2b));
+            float s23 = _mm512_reduce_add_ps(_mm512_add_ps(r3a, r3b));
             if (__builtin_expect(k < K, 0)) {
                 for (int64_t kt = k; kt < K; ++kt) {
                     float f0 = a0[kt], f1 = a1[kt], f2 = a2[kt];
-                    c0[j+0] += rt_mul_f32_nc(f0, b0[kt]); c0[j+1] += rt_mul_f32_nc(f0, b1[kt]);
-                    c0[j+2] += rt_mul_f32_nc(f0, b2[kt]); c0[j+3] += rt_mul_f32_nc(f0, b3[kt]);
-                    c1[j+0] += rt_mul_f32_nc(f1, b0[kt]); c1[j+1] += rt_mul_f32_nc(f1, b1[kt]);
-                    c1[j+2] += rt_mul_f32_nc(f1, b2[kt]); c1[j+3] += rt_mul_f32_nc(f1, b3[kt]);
-                    c2[j+0] += rt_mul_f32_nc(f2, b0[kt]); c2[j+1] += rt_mul_f32_nc(f2, b1[kt]);
-                    c2[j+2] += rt_mul_f32_nc(f2, b2[kt]); c2[j+3] += rt_mul_f32_nc(f2, b3[kt]);
+                    s00 += rt_mul_f32_nc(f0, b0[kt]); s01 += rt_mul_f32_nc(f0, b1[kt]);
+                    s02 += rt_mul_f32_nc(f0, b2[kt]); s03 += rt_mul_f32_nc(f0, b3[kt]);
+                    s10 += rt_mul_f32_nc(f1, b0[kt]); s11 += rt_mul_f32_nc(f1, b1[kt]);
+                    s12 += rt_mul_f32_nc(f1, b2[kt]); s13 += rt_mul_f32_nc(f1, b3[kt]);
+                    s20 += rt_mul_f32_nc(f2, b0[kt]); s21 += rt_mul_f32_nc(f2, b1[kt]);
+                    s22 += rt_mul_f32_nc(f2, b2[kt]); s23 += rt_mul_f32_nc(f2, b3[kt]);
                 }
             }
+            c0[j+0] = s00; c0[j+1] = s01; c0[j+2] = s02; c0[j+3] = s03;
+            c1[j+0] = s10; c1[j+1] = s11; c1[j+2] = s12; c1[j+3] = s13;
+            c2[j+0] = s20; c2[j+1] = s21; c2[j+2] = s22; c2[j+3] = s23;
         }
         if (j < n1) rt_gemv_rows_f32_nrange(A, B, C, 3, N, K, j, n1);
         return;
@@ -2760,9 +2782,9 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
         const float *a0 = A, *a1 = A + K, *a2 = A + 2 * K, *a3 = A + 3 * K;
         float *c0 = C, *c1 = C + N, *c2 = C + 2 * N, *c3 = C + 3 * N;
         int64_t j = n0;
-        for (; j + 2 <= n1; j += 2) {
+        for (; j + 2 <= n4; j += 2) {
             const float *b0 = B + j * K, *b1 = b0 + K;
-            if (K >= 512 && j + 6 <= n1) {
+            if (K >= 512 && j + 6 <= n4) {
                 _mm_prefetch((const char *)((uintptr_t)b1 + (uint64_t)K * 4u), _MM_HINT_T1);
                 _mm_prefetch((const char *)((uintptr_t)b1 + (uint64_t)K * 8u), _MM_HINT_T1);
             }
@@ -2796,21 +2818,24 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
                 va = _mm512_loadu_ps(a2 + k); p2a = _mm512_add_ps(p2a, rt_mul512_nc(va, vb0)); q2a = _mm512_add_ps(q2a, rt_mul512_nc(va, vb1));
                 va = _mm512_loadu_ps(a3 + k); p3a = _mm512_add_ps(p3a, rt_mul512_nc(va, vb0)); q3a = _mm512_add_ps(q3a, rt_mul512_nc(va, vb1));
             }
-            float tmp4a[4], tmp4b[4];
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(p0a, p0b), _mm512_add_ps(q0a, q0b),
-                                     _mm512_add_ps(p1a, p1b), _mm512_add_ps(q1a, q1b), tmp4a);
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(p2a, p2b), _mm512_add_ps(q2a, q2b),
-                                     _mm512_add_ps(p3a, p3b), _mm512_add_ps(q3a, q3b), tmp4b);
-            c0[j] = tmp4a[0]; c0[j+1] = tmp4a[1]; c1[j] = tmp4a[2]; c1[j+1] = tmp4a[3];
-            c2[j] = tmp4b[0]; c2[j+1] = tmp4b[1]; c3[j] = tmp4b[2]; c3[j+1] = tmp4b[3];
+            float s00 = _mm512_reduce_add_ps(_mm512_add_ps(p0a, p0b));
+            float s01 = _mm512_reduce_add_ps(_mm512_add_ps(q0a, q0b));
+            float s10 = _mm512_reduce_add_ps(_mm512_add_ps(p1a, p1b));
+            float s11 = _mm512_reduce_add_ps(_mm512_add_ps(q1a, q1b));
+            float s20 = _mm512_reduce_add_ps(_mm512_add_ps(p2a, p2b));
+            float s21 = _mm512_reduce_add_ps(_mm512_add_ps(q2a, q2b));
+            float s30 = _mm512_reduce_add_ps(_mm512_add_ps(p3a, p3b));
+            float s31 = _mm512_reduce_add_ps(_mm512_add_ps(q3a, q3b));
             if (__builtin_expect(k < K, 0)) {
                 for (int64_t kt = k; kt < K; ++kt) {
-                    c0[j] += rt_mul_f32_nc(a0[kt], b0[kt]); c0[j+1] += rt_mul_f32_nc(a0[kt], b1[kt]);
-                    c1[j] += rt_mul_f32_nc(a1[kt], b0[kt]); c1[j+1] += rt_mul_f32_nc(a1[kt], b1[kt]);
-                    c2[j] += rt_mul_f32_nc(a2[kt], b0[kt]); c2[j+1] += rt_mul_f32_nc(a2[kt], b1[kt]);
-                    c3[j] += rt_mul_f32_nc(a3[kt], b0[kt]); c3[j+1] += rt_mul_f32_nc(a3[kt], b1[kt]);
+                    s00 += rt_mul_f32_nc(a0[kt], b0[kt]); s01 += rt_mul_f32_nc(a0[kt], b1[kt]);
+                    s10 += rt_mul_f32_nc(a1[kt], b0[kt]); s11 += rt_mul_f32_nc(a1[kt], b1[kt]);
+                    s20 += rt_mul_f32_nc(a2[kt], b0[kt]); s21 += rt_mul_f32_nc(a2[kt], b1[kt]);
+                    s30 += rt_mul_f32_nc(a3[kt], b0[kt]); s31 += rt_mul_f32_nc(a3[kt], b1[kt]);
                 }
             }
+            c0[j] = s00; c0[j+1] = s01; c1[j] = s10; c1[j+1] = s11;
+            c2[j] = s20; c2[j+1] = s21; c3[j] = s30; c3[j+1] = s31;
         }
         if (j < n1) rt_gemv_rows_f32_nrange(A, B, C, 4, N, K, j, n1);
         return;
@@ -2819,9 +2844,9 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
         const float *a0 = A, *a1 = A + K, *a2 = A + 2 * K, *a3 = A + 3 * K, *a4 = A + 4 * K;
         float *c0 = C, *c1 = C + N, *c2 = C + 2 * N, *c3 = C + 3 * N, *c4 = C + 4 * N;
         int64_t j = n0;
-        for (; j + 2 <= n1; j += 2) {
+        for (; j + 2 <= n4; j += 2) {
             const float *b0 = B + j * K, *b1 = b0 + K;
-            if (K >= 512 && j + 6 <= n1) {
+            if (K >= 512 && j + 6 <= n4) {
                 _mm_prefetch((const char *)((uintptr_t)b1 + (uint64_t)K * 4u), _MM_HINT_T1);
                 _mm_prefetch((const char *)((uintptr_t)b1 + (uint64_t)K * 8u), _MM_HINT_T1);
             }
@@ -2860,24 +2885,28 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
                 va = _mm512_loadu_ps(a3 + k); p3a = _mm512_add_ps(p3a, rt_mul512_nc(va, vb0)); q3a = _mm512_add_ps(q3a, rt_mul512_nc(va, vb1));
                 va = _mm512_loadu_ps(a4 + k); p4a = _mm512_add_ps(p4a, rt_mul512_nc(va, vb0)); q4a = _mm512_add_ps(q4a, rt_mul512_nc(va, vb1));
             }
-            float tmp4a[4], tmp4b[4];
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(p0a, p0b), _mm512_add_ps(q0a, q0b),
-                                     _mm512_add_ps(p1a, p1b), _mm512_add_ps(q1a, q1b), tmp4a);
-            rt_avx512_hsum4_store_ps(_mm512_add_ps(p2a, p2b), _mm512_add_ps(q2a, q2b),
-                                     _mm512_add_ps(p3a, p3b), _mm512_add_ps(q3a, q3b), tmp4b);
-            c0[j] = tmp4a[0]; c0[j+1] = tmp4a[1]; c1[j] = tmp4a[2]; c1[j+1] = tmp4a[3];
-            c2[j] = tmp4b[0]; c2[j+1] = tmp4b[1]; c3[j] = tmp4b[2]; c3[j+1] = tmp4b[3];
-            c4[j] = _mm512_reduce_add_ps(_mm512_add_ps(p4a, p4b));
-            c4[j+1] = _mm512_reduce_add_ps(_mm512_add_ps(q4a, q4b));
+            float s00 = _mm512_reduce_add_ps(_mm512_add_ps(p0a, p0b));
+            float s01 = _mm512_reduce_add_ps(_mm512_add_ps(q0a, q0b));
+            float s10 = _mm512_reduce_add_ps(_mm512_add_ps(p1a, p1b));
+            float s11 = _mm512_reduce_add_ps(_mm512_add_ps(q1a, q1b));
+            float s20 = _mm512_reduce_add_ps(_mm512_add_ps(p2a, p2b));
+            float s21 = _mm512_reduce_add_ps(_mm512_add_ps(q2a, q2b));
+            float s30 = _mm512_reduce_add_ps(_mm512_add_ps(p3a, p3b));
+            float s31 = _mm512_reduce_add_ps(_mm512_add_ps(q3a, q3b));
+            float s40 = _mm512_reduce_add_ps(_mm512_add_ps(p4a, p4b));
+            float s41 = _mm512_reduce_add_ps(_mm512_add_ps(q4a, q4b));
             if (__builtin_expect(k < K, 0)) {
                 for (int64_t kt = k; kt < K; ++kt) {
-                    c0[j] += rt_mul_f32_nc(a0[kt], b0[kt]); c0[j+1] += rt_mul_f32_nc(a0[kt], b1[kt]);
-                    c1[j] += rt_mul_f32_nc(a1[kt], b0[kt]); c1[j+1] += rt_mul_f32_nc(a1[kt], b1[kt]);
-                    c2[j] += rt_mul_f32_nc(a2[kt], b0[kt]); c2[j+1] += rt_mul_f32_nc(a2[kt], b1[kt]);
-                    c3[j] += rt_mul_f32_nc(a3[kt], b0[kt]); c3[j+1] += rt_mul_f32_nc(a3[kt], b1[kt]);
-                    c4[j] += rt_mul_f32_nc(a4[kt], b0[kt]); c4[j+1] += rt_mul_f32_nc(a4[kt], b1[kt]);
+                    s00 += rt_mul_f32_nc(a0[kt], b0[kt]); s01 += rt_mul_f32_nc(a0[kt], b1[kt]);
+                    s10 += rt_mul_f32_nc(a1[kt], b0[kt]); s11 += rt_mul_f32_nc(a1[kt], b1[kt]);
+                    s20 += rt_mul_f32_nc(a2[kt], b0[kt]); s21 += rt_mul_f32_nc(a2[kt], b1[kt]);
+                    s30 += rt_mul_f32_nc(a3[kt], b0[kt]); s31 += rt_mul_f32_nc(a3[kt], b1[kt]);
+                    s40 += rt_mul_f32_nc(a4[kt], b0[kt]); s41 += rt_mul_f32_nc(a4[kt], b1[kt]);
                 }
             }
+            c0[j] = s00; c0[j+1] = s01; c1[j] = s10; c1[j+1] = s11;
+            c2[j] = s20; c2[j+1] = s21; c3[j] = s30; c3[j+1] = s31;
+            c4[j] = s40; c4[j+1] = s41;
         }
         if (j < n1) rt_gemv_rows_f32_nrange(A, B, C, 5, N, K, j, n1);
         return;
@@ -2886,6 +2915,11 @@ static void rt_lv_gemv_rows_f32(const float * __restrict__ A, const float * __re
 }
 #else
 #define rt_lv_gemv_rows_f32 rt_gemv_rows_f32_nrange
+#endif
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#elif defined(__GNUC__)
+#pragma GCC pop_options
 #endif
 
 /* Executes [u0, u1) 16-column strips of fused Q+K+V via bit-exact rt_lv_gemv_rows_f32. */
@@ -3469,10 +3503,12 @@ static inline bool rt_ls_q4g32_quant_a_vnni(const float *a, int64_t k,
     for (int64_t g = 0; g < ng; ++g) {
         __m512 a0 = _mm512_loadu_ps(a + g * 32), a1 = _mm512_loadu_ps(a + g * 32 + 16);
         __m512 m0 = _mm512_and_ps(a0, vabs), m1 = _mm512_and_ps(a1, vabs);
-        __m512 vmax = _mm512_max_ps(m0, m1);
-        if (__builtin_expect(_mm512_cmpge_epi32_mask(_mm512_castps_si512(vmax), inf_bits) != 0, 0))
+        /* Check both halves before max_ps: x86 vmaxps(NaN, finite) drops NaN from the 1st operand. */
+        __mmask16 bad = _mm512_cmpge_epi32_mask(_mm512_castps_si512(m0), inf_bits) |
+                        _mm512_cmpge_epi32_mask(_mm512_castps_si512(m1), inf_bits);
+        if (__builtin_expect(bad != 0, 0))
             return false;
-        float amax = _mm512_reduce_max_ps(vmax);
+        float amax = _mm512_reduce_max_ps(_mm512_max_ps(m0, m1));
         if (amax == 0.0f) {
             da[g] = 0.0f;
             gsum8[g] = 0;
@@ -3480,8 +3516,11 @@ static inline bool rt_ls_q4g32_quant_a_vnni(const float *a, int64_t k,
             _mm_storeu_si128((__m128i *)(void *)(qa_o + g * 16), _mm_setzero_si128());
             continue;
         }
+        float inv = 127.0f / amax;
+        if (__builtin_expect(!isfinite(inv), 0))
+            return false;
         da[g] = amax * (1.0f / 127.0f);
-        __m512 vinv = _mm512_set1_ps(127.0f / amax);
+        __m512 vinv = _mm512_set1_ps(inv);
         __m512 ae = _mm512_permutex2var_ps(a0, pe, a1);
         __m512 ao = _mm512_permutex2var_ps(a0, po, a1);
         __m512i qe = _mm512_cvtps_epi32(_mm512_mul_ps(ae, vinv));
@@ -5166,7 +5205,7 @@ static bool rt_op_llama_spec_run(RtState *st, const RtSlot *pack_s, const RtSlot
     if (nt_d > RT_POOL_MAX_THREADS) nt_d = RT_POOL_MAX_THREADS;
     int nt_t = nt_d;
     int nt_max = nt_d;
-    bool need_ubuf = (nt_d == 1 && d_plen >= 2 && d_plen <= 16 && d_mode == 3 && ff <= 1024);
+    bool need_ubuf = (d_plen >= 2 && d_plen <= 16 && d_mode == 3 && ff <= 1024);
 
     size_t t1 = 0, t2 = 0, sz_md = 0, sz_mk = 0, sz_mf = 0, sz_lg = 0, sz_ub = 0;
     size_t sz_qad = 0, sz_dad = 0, sz_qaf = 0, sz_daf = 0, sz_as = 0, sz_af = 0, tot = 0;
