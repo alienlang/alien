@@ -855,7 +855,7 @@
            (m6 (if (not (fx= (fxand m5 16) 0)) (fxor m5 8) m5))         ; S12 -> S14
            (m7 (if (not (fx= (fxand m6 8) 0)) (fxor m6 4) m6))          ; S14 -> I32
            (m8 (if (not (fx= (fxand m7 4) 0)) (fxor m7 2) m7)))         ; I32 -> FIN
-      (if (not (fx= (fxand m8 2) 0)) (fxor m8 1) m8)))                  ; FIN -> NN
+      (if (not (fx= (fxand m8 2) 0)) (fxor m8 1) m8))) ; FIN -> NN
 
   ;; True when `e` is an `XIn` port proven `safe32` from an upstream step's `SOut`.
   (def expr-safe-in-p ((nn (map str bool)) (e ir/Expr)) -> bool
@@ -895,59 +895,54 @@
             (let ((ce (fxand c 4286578688))) (and (fx>= ce 1065353216) (fx<= ce 1166016512)))))
       (_ nil)))
 
-  ;; True when `i32` expr `e` is a direct `CvtFI32` truncation of a `[-125.0, 0.0]` float (strictly in `[-125, 0]`).
-  (def- i32-nonpos-e125-trunc-p ((nn (map str bool)) (e ir/Expr)) -> bool
+  ;; Single-pass bitmask for direct `CvtFI32` truncation of an `e125`/`npe125` float (`1` = `[-125,125]`, `2` = `[-125,0]`).
+  (def- i32-e125-trunc-mask ((nn (map str bool)) (e ir/Expr)) -> i64
     (match e
-      ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__inpe125t_" nm)) nil)))
-      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) a) (not (fx= (fxand (expr-facts-mask nn a) 64) 0)))
-      (_ nil)))
+      ((ir/XVar nm)
+       (if (reserved-ib-name-p nm) 0
+         (fxor (if (or (map-get nn (cat "__ie125t_" nm)) nil) 1 0)
+               (if (or (map-get nn (cat "__inpe125t_" nm)) nil) 2 0))))
+      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) a)
+       (let ((ma (expr-facts-mask nn a)))
+         (fxor (if (not (fx= (fxand ma 32) 0)) 1 0)
+               (if (not (fx= (fxand ma 64) 0)) 2 0))))
+      (_ 0)))
 
-  ;; True when `i32` expr `e` is guaranteed in `[-126, 0]` (`CvtFI32` or at most one floor `select(_, a - 1, a)`).
-  (def- i32-nonpos-e125-p ((nn (map str bool)) (e ir/Expr)) -> bool
-    (or (i32-nonpos-e125-trunc-p nn e)
-        (match e
-          ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__inpe125_" nm)) nil)))
-          ((ir/XSelect (ir/TI32) _ (ir/XIBin (ir/ISubW) (ir/TI32) a (ir/XInt (ir/TI32) 1)) b)
-           (and (ec/expr-bit-eq-p a b) (i32-nonpos-e125-trunc-p nn a)))
-          (_ nil))))
+  ;; Single-pass bitmask for `i32` exponent-range facts (`1` = trunc `[-125,125]`, `2` = trunc `[-125,0]`,
+  ;; `4` = floor-or-trunc `[-126,125]`, `8` = floor-or-trunc `[-126,0]`). Visits any child `CvtFI32` at most once.
+  (def- i32-e125-mask ((nn (map str bool)) (e ir/Expr)) -> i64
+    (match e
+      ((ir/XVar nm)
+        (if (reserved-ib-name-p nm)
+          0
+          (let* ((t1 (if (or (map-get nn (cat "__ie125t_" nm)) nil) 1 0))
+                 (t2 (if (or (map-get nn (cat "__inpe125t_" nm)) nil) 2 0))
+                 (f1
+                   (if (or (not (fx= t1 0))
+                         (map-get nn (cat "__ie125_" nm))
+                         nil)
+                     4
+                     0))
+                 (f2
+                   (if (or (not (fx= t2 0))
+                         (map-get nn (cat "__inpe125_" nm))
+                         nil)
+                     8
+                     0)))
+            (fxor t1 (fxor t2 (fxor f1 f2))))))
+      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) _)
+       (let ((tm (i32-e125-trunc-mask nn e)))
+         (fxor tm (fxshl tm 2))))
+      ((ir/XSelect (ir/TI32) _ (ir/XIBin (ir/ISubW) (ir/TI32) a (ir/XInt (ir/TI32) 1)) b)
+       (if (ec/expr-bit-eq-p a b) (fxshl (i32-e125-trunc-mask nn a) 2) 0))
+      (_ 0)))
 
-  ;; True when `i32` expr `e` is `((kf + 127) << 23)` with `kf in [-126, 0]`, yielding a finite f32 in `(0, 1.0]`.
-  (def- i32-exp-shift-unit-p ((nn (map str bool)) (e ir/Expr)) -> bool
+  ;; Single-pass bitmask for `((kf + 127) << 23)` exponent shifts: returns `i32-e125-mask` of `kf` (or `0`).
+  (def- i32-exp-shift-mask ((nn (map str bool)) (e ir/Expr)) -> i64
     (match e
       ((ir/XIBin (ir/IShl) (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) k (ir/XInt (ir/TI32) 127)) (ir/XInt (ir/TI32) 23))
-       (i32-nonpos-e125-p nn k))
-      (_ nil)))
-
-  ;; True when `i32` expr `e` is a direct `CvtFI32` truncation of a `[-125.0, 125.0]` float (strictly in `[-125, 125]`).
-  (def- i32-e125-trunc-p ((nn (map str bool)) (e ir/Expr)) -> bool
-    (match e
-      ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__ie125t_" nm)) nil)))
-      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) a) (not (fx= (fxand (expr-facts-mask nn a) 32) 0)))
-      (_ nil)))
-
-  ;; True when `i32` expr `e` is guaranteed in `[-126, 125]` (`CvtFI32` or at most one floor `select(_, a - 1, a)`).
-  (def- i32-e125-p ((nn (map str bool)) (e ir/Expr)) -> bool
-    (or (i32-e125-trunc-p nn e)
-        (match e
-          ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__ie125_" nm)) nil)))
-          ((ir/XSelect (ir/TI32) _ (ir/XIBin (ir/ISubW) (ir/TI32) a (ir/XInt (ir/TI32) 1)) b)
-           (and (ec/expr-bit-eq-p a b) (i32-e125-trunc-p nn a)))
-          (_ nil))))
-
-  ;; True when `i32` expr `e` is `((kf + 127) << 23)` for `kf in [-126, 125]`, yielding a finite normal f32.
-  (def- i32-exp-shift-fin-p ((nn (map str bool)) (e ir/Expr)) -> bool
-    (match e
-      ((ir/XIBin (ir/IShl) (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) k (ir/XInt (ir/TI32) 127)) (ir/XInt (ir/TI32) 23))
-       (i32-e125-p nn k))
-      (_ nil)))
-
-  ;; True when `i32` expr `e` (or a tracked `XVar`) guarantees `BitsIF(e)` is finite (either `s14` or `exp-shift`).
-  (def- bits-if-fin-p ((nn (map str bool)) (e ir/Expr)) -> bool
-    (or (bits-if-s14-p nn e)
-        (i32-exp-shift-fin-p nn e)
-        (match e
-          ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bex_" nm)) nil)))
-          (_ nil))))
+       (i32-e125-mask nn k))
+      (_ 0)))
 
   ;; Compute `expr-facts-mask` for an `XF32` constant bit pattern in O(1).
   (def- f32-const-facts ((bits i64)) -> i64
@@ -1061,25 +1056,31 @@
            (facts-close (fxor (if u-div 128 0) (if s12-div 16 0)))))
         (t 0))))
 
-  ;; Compute `expr-facts-mask` for `XCvt` in O(|a|).
+  ;; Compute `expr-facts-mask` for `XCvt` in strictly single-pass O(|a|) (at most one descent into `a`).
   (def- facts-cvt ((nn (map str bool)) (op ir/Cvt) (fr ir/Ty) (to ir/Ty) (a ir/Expr)) -> i64
     (cond
       ((or (equal op (ir/CvtS)) (equal op (ir/CvtU)))
        (if (and (equal op (ir/CvtS)) (equal fr (ir/TI32)) (equal to (ir/TF32)))
-         (cond
-           ((i32-e125-p nn a) (facts-close 32))
-           ((match a
-              ((ir/XIBin (ir/ISubW) (ir/TI32) (ir/XIBin (ir/IShrU) (ir/TI32) _ (ir/XInt (ir/TI32) 23)) (ir/XInt (ir/TI32) 127)) t)
-              (_ nil))
-            (facts-close 16))
-           (t 3))
+         (let ((km (i32-e125-mask nn a)))
+           (cond
+             ((not (fx= (fxand km 2) 0)) (facts-close 64))
+             ((not (fx= (fxand km 1) 0)) (facts-close 32))
+             ((not (fx= (fxand km 4) 0)) (facts-close 16))
+             ((match a
+                ((ir/XIBin (ir/ISubW) (ir/TI32) (ir/XIBin (ir/IShrU) (ir/TI32) _ (ir/XInt (ir/TI32) 23)) (ir/XInt (ir/TI32) 127)) t)
+                (_ nil))
+              (facts-close 16))
+             (t 3)))
          1))
       ((and (equal op (ir/BitsIF)) (equal fr (ir/TI32)) (equal to (ir/TF32)))
-       (let* ((u12 (or (i32-bits-unit12-p a) (match a ((ir/XVar nm) (or (map-get nn (cat "__bu12_" nm)) nil)) (_ nil))))
-              (ge1 (or (i32-bits-pos1-p a) (match a ((ir/XVar nm) (or (map-get nn (cat "__bpos1_" nm)) nil)) (_ nil))))
-              (unit (or (i32-exp-shift-unit-p nn a) (match a ((ir/XVar nm) (or (map-get nn (cat "__bexu_" nm)) nil)) (_ nil))))
+       (let* ((u12 (or (i32-bits-unit12-p a) (match a ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bu12_" nm)) nil))) (_ nil))))
+              (ge1 (or (i32-bits-pos1-p a) (match a ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bpos1_" nm)) nil))) (_ nil))))
+              (em (i32-exp-shift-mask nn a))
+              (unit (or (not (fx= (fxand em 8) 0))
+                        (match a ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bexu_" nm)) nil))) (_ nil))))
               (s14 (bits-if-s14-p nn a))
-              (fin (bits-if-fin-p nn a)))
+              (fin (or s14 (not (fx= (fxand em 4) 0))
+                       (match a ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__bex_" nm)) nil))) (_ nil)))))
          (facts-close (fxor (if u12 256 0) (fxor (if ge1 512 0) (fxor (if unit 128 0) (fxor (if s14 8 0) (if fin 2 0))))))))
       (t 0)))
 
@@ -1217,14 +1218,16 @@
              (n8 (map-set-bool n7 (cat "__u12_" nm) (not (fx= (fxand m 256) 0))))
              (n9 (map-set-bool n8 (cat "__ge1_" nm) (not (fx= (fxand m 512) 0))))
              (n10 (map-set-bool n9 (cat "__pos_" nm) (not (fx= (fxand m 1024) 0))))
+             (km (i32-e125-mask nn e))
+             (em (i32-exp-shift-mask nn e))
              (n11 (map-set-bool n10 (cat "__bu12_" nm) (i32-bits-unit12-p e)))
-             (n12 (map-set-bool n11 (cat "__inpe125t_" nm) (i32-nonpos-e125-trunc-p nn e)))
-             (n13 (map-set-bool n12 (cat "__inpe125_" nm) (i32-nonpos-e125-p nn e)))
-             (n14 (map-set-bool n13 (cat "__bexu_" nm) (i32-exp-shift-unit-p nn e)))
-             (n15 (map-set-bool n14 (cat "__ie125t_" nm) (i32-e125-trunc-p nn e)))
-             (n16 (map-set-bool n15 (cat "__ie125_" nm) (i32-e125-p nn e)))
+             (n12 (map-set-bool n11 (cat "__inpe125t_" nm) (not (fx= (fxand km 2) 0))))
+             (n13 (map-set-bool n12 (cat "__inpe125_" nm) (not (fx= (fxand km 8) 0))))
+             (n14 (map-set-bool n13 (cat "__bexu_" nm) (not (fx= (fxand em 8) 0))))
+             (n15 (map-set-bool n14 (cat "__ie125t_" nm) (not (fx= (fxand km 1) 0))))
+             (n16 (map-set-bool n15 (cat "__ie125_" nm) (not (fx= (fxand km 4) 0))))
              (n17 (map-set-bool n16 (cat "__bpos1_" nm) (i32-bits-pos1-p e)))
-             (n18 (map-set-bool n17 (cat "__bex_" nm) (i32-exp-shift-fin-p nn e))))
+             (n18 (map-set-bool n17 (cat "__bex_" nm) (not (fx= (fxand em 4) 0)))))
         (map-set-bool n18 (cat "__bfin_" nm) (i32-bits-s14-p e)))))
 
   ;; Map scalar `ICmp` opcode to x86-64 condition code (with `invert = t` for branch-if-false).
