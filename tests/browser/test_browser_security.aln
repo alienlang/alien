@@ -6456,7 +6456,7 @@ endstream endobj
                             ((res/Err _) nil))))
                    "v15-audit-fetch-req-sig-and-url-backslash" p))
          ;; 15. Inset shadow with clip cx0 > y+h stays strictly inside buffer & clip (no OOB!)
-         (p (check (let* ((sv (w15/v15-parse-box-shadow "inset 0px 0px 0px #ff0000"))
+         (p (check (let* ((sv (w15/v15-parse-box-shadow "inset 0px 0px 0px 4px #ff0000"))
                           ((b0 !u8-vec) (u8-vec-make (fx* (fx* 40 40) 4) 0))
                           ((b1 !u8-vec) (if (null sv) b0 (w15/v15-paint-shadow-clip! b0 40 40 25 2 8 6 sv 255 24 0 38 12))))
                      (and (fx> (at b1 (fx* (fx+ (fx* 4 40) 26) 4)) 0)

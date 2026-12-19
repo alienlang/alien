@@ -9,19 +9,20 @@
 
     v15-div255-exact v15-blend-channel v15-blend-rgba-over v15-eff-opacity
     v15-parse-opacity v15-parse-letter-spacing v15-parse-text-decoration
-    CssGradStop make-cssgradstop cssgradstop-rgba cssgradstop-pos
+    CssGradStop make-cssgradstop cssgradstop-rgba cssgradstop-pos at-gs
     CssGradient make-cssgradient cssgradient-kind cssgradient-angle cssgradient-stops cssgradient-max-alpha
-    v15-parse-gradient v15-grad-sample v15-gradient-str-opaque?
+    v15-parse-gradient v15-grad-sample v15-gradient-str-opaque? v15-gradient-alpha-at v15-rrect-row-inset v15-rgba-hex8 v15-subst-cc v15-subst-cc-fg v15-eval-bg-decl
+    v15-paint-gradient! v15-paint-gradient-clip! v15-paint-gradient-rrect! v15-paint-gradient-rrect-bg!
     CssShadow make-cssshadow cssshadow-ox cssshadow-oy cssshadow-blur cssshadow-spread
     cssshadow-rgba cssshadow-inset
-    v15-parse-box-shadow v15-parse-box-shadows
+    v15-parse-box-shadow v15-parse-box-shadows v15-canon-shadows v15-shadow-flags
     v15-sanitize-pseudo-content v15-pseudo-prop-allowed?
     v15-parse-nth-child v15-match-nth-child? v15-match-simple-sel?
     v15-parse-aspect-ratio v15-aspect-ratio-resolve v15-object-fit-rects
     FrameBudget make-framebudget framebudget-fx-px framebudget-raster-px framebudget-stream-ops
     framebudget-shadow-boxes framebudget-fx-hit framebudget-raster-hit framebudget-stream-hit
     v15-budget-empty v15-budget-any-hit? v15-budget-charge-raster v15-budget-charge-fx
-    v15-paint-gradient! v15-paint-gradient-clip! v15-paint-shadow! v15-paint-shadow-clip!
+    v15-paint-shadow! v15-paint-shadow-clip!
     v15-paint-shadows-clip! v15-paint-shadows-hollow! v15-paint-shadows-mode! v15-paint-inset-rrect! v15-has-inset-shadow? v15-shadow-work-px
     PresentedAction make-presentedaction presentedaction-owner-nid presentedaction-form-nid
     presentedaction-kind presentedaction-dest-url presentedaction-method presentedaction-target
@@ -31,9 +32,11 @@
     v15-hit-test-marker-info)
 
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.web_v17 :as w17)
   (import browser.css_core :as css)
+  (import browser.css_color4 :as c4)
 
   (def- V15-MAX-GRAD-STOPS () -> i64 8)
   (def- V15-MAX-SHADOWS () -> i64 4)
@@ -81,68 +84,34 @@
   (def v15-eff-opacity ((parent-op i64) (elem-op i64)) -> i64
     (v15-div255-exact (fx* (_cu/clampi parent-op 0 255) (_cu/clampi elem-op 0 255))))
 
-  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ws?-3 (byte s i))) (trim-lo s (fx+ i 1) n) i))
+  ;; True when `s` is an exact unitless CSS zero (`0`, `+0`, `-0`, `0.0`, `0e2`).
+  (def- exact-zero? ((s str)) -> bool (c4/c4-exact-zero? (css/css-trim s)))
 
-  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
-    (if (and (fx> hi lo) (_cu/ws?-3 (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
-
-  (def- trim-s ((s str)) -> str
-    (let* ((n (len s)) (lo (trim-lo s 0 n)) (hi (trim-hi s lo n)))
-      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
-
-  ;; ASCII lowercase string.
-  (def- lower-s ((s str)) -> str (bytes-ascii-downcase s))
-  ;; True when s[i, n) is a strict ASCII decimal number tail (at least one digit, at most one dot).
-  (def- dec-num-go? ((s str) (i i64) (n i64) (seen-dig bool) (seen-dot bool)) -> bool
-    (if (fx>= i n)
-      seen-dig
-      (let ((b (byte s i)))
-        (cond
-          ((and (fx>= b 48) (fx<= b 57)) (dec-num-go? s (fx+ i 1) n t seen-dot))
-          ((and (fx= b 46) (not seen-dot)) (dec-num-go? s (fx+ i 1) n seen-dig t))
-          (t nil)))))
-
-  ;; Parse a strict CSS decimal number into thousandths, rejecting trailing garbage or bare signs/dots.
-  (def- parse-milli-strict ((s str)) -> (pair bool i64)
-    (let* ((t0 (css/css-trim s)) (n (len t0)))
-      (if (or (fx= n 0) (fx> n 24))
-        (cons nil 0)
-        (let* ((b0 (byte t0 0))
-               (i0 (if (or (fx= b0 45) (fx= b0 43)) 1 0)))
-          (if (dec-num-go? t0 i0 n nil nil)
-            (cons t (css/css-milli t0))
-            (cons nil 0))))))
-
+  ;; Parse strict CSS integer via `c4/c4-parse-milli` (used by `v15-parse-nth-child`).
   (def- parse-int-strict ((s str)) -> (pair bool i64)
-    (let ((pr (parse-milli-strict s))) (cons (car pr) (fx/ (cdr pr) 1000))))
+    (let ((pr (c4/c4-parse-milli s))) (cons (car pr) (fx/ (cdr pr) 1000))))
 
   (def v15-parse-opacity ((s str)) -> i64
-    (let* ((t0 (trim-s s)) (n (len t0)))
-      (cond
-        ((fx= n 0) -1)
-        ((fx= (byte t0 (fx- n 1)) 37)
-         (let ((mr (parse-milli-strict (sub t0 0 (fx- n 1)))))
-           (if (not (car mr)) -1
-             (_cu/clampi (fx/ (fx+ (fx* (_cu/clampi (cdr mr) 0 100000) 255) 50000) 100000) 0 255))))
-        (t
-         (let ((mr (parse-milli-strict t0)))
-           (if (not (car mr)) -1
-             (_cu/clampi (fx/ (fx+ (fx* (_cu/clampi (cdr mr) 0 1000) 255) 500) 1000) 0 255)))))))
+    (let* ((t0 (css/css-trim s)) (n (len t0)))
+      (if (fx= n 0) -1
+        (let* ((pct? (fx= (byte t0 (fx- n 1)) 37)) (den (if pct? 100000 1000))
+               (mr (c4/c4-parse-milli (if pct? (sub t0 0 (fx- n 1)) t0))))
+          (if (not (car mr)) -1
+            (_cu/clampi (fx/ (fx+ (fx* (_cu/clampi (cdr mr) 0 den) 255) (fxshr den 1)) den) 0 255))))))
 
   ;; Parse CSS letter-spacing in px clamped to [-4, 32], or -999 on invalid/normal.
   (def v15-parse-letter-spacing ((s str)) -> i64
-    (let* ((t0 (lower-s (trim-s s))) (n (len t0)))
+    (let* ((t0 (bytes-ascii-downcase (css/css-trim s))) (n (len t0)))
       (cond
         ((or (equal t0 "normal") (equal t0 "0")) 0)
-        ((and (fx> n 2) (equal (sub t0 (fx- n 2) n) "px"))
-         (let ((mr (parse-milli-strict (sub t0 0 (fx- n 2)))))
+        ((and (fx> n 2) (string-eq-at t0 (fx- n 2) "px"))
+         (let ((mr (c4/c4-parse-milli (sub t0 0 (fx- n 2)))))
            (if (car mr) (_cu/clampi (fx/ (cdr mr) 1000) -4 32) -999)))
         (t -999))))
 
   ;; Parse CSS text-decoration -> 0 none, 1 underline, 2 line-through, -1 invalid.
   (def v15-parse-text-decoration ((s str)) -> i64
-    (let ((t0 (lower-s (trim-s s))))
+    (let ((t0 (bytes-ascii-downcase (css/css-trim s))))
       (cond
         ((equal t0 "none") 0)
         ((fx>= (string-find t0 "line-through" 0) 0) 2)
@@ -155,71 +124,103 @@
   (struct CssGradStop (rgba i64) (pos i64))
   (struct CssGradient (kind i64) (angle i64) (stops (vec CssGradStop)) (max-alpha i64))
 
-  ;; Split top-level comma-separated arguments inside s[i, end), respecting balanced () up to depth 4.
-  (def- split-csv-go ((s str) (i i64) (end i64) (start i64) (par i64) (acc (list str)) (cnt i64)) -> (pair bool (list str))
+  ;; Minimum valid index in `[i, end)` between `a` and `b` (`< 0` or `>= end` treated as `end`).
+  (def- min-pos ((a i64) (b i64) (end i64)) -> i64
+    (let ((x (if (and (fx>= a 0) (fx< a end)) a end)) (y (if (and (fx>= b 0) (fx< b end)) b end))) (if (fx< x y) x y)))
+  ;; Advance monotonic `bytes-find-byte-in` cursor `p` for byte `ch` strictly inside `s[i..end)` (each byte scanned at most once per `ch`).
+  (def- next-at ((s str) (i i64) (end i64) (ch i64) (p i64)) -> i64
+    (if (fx>= p i) p (let ((x (bytes-find-byte-in s i end ch))) (if (fx< x 0) end x))))
+  ;; Strictly O(L) skip past closing quote `q` in `s[i..end)` (`<= 2*L` bytes scanned, never reads past closing quote `qp1`).
+  (def- skip-q-go ((s str) (i i64) (end i64) (q i64) (qp i64)) -> i64
+    (if (fx>= i end) -1
+      (let ((qp1 (next-at s i end q qp)))
+        (cond ((fx>= qp1 end) -1) ((fx= qp1 i) (fx+ i 1))
+              (t (let ((bp1 (bytes-find-byte-in s i qp1 92)))
+                   (if (fx< bp1 0) (fx+ qp1 1) (skip-q-go s (fx+ bp1 2) end q qp1))))))))
+  ;; True when `s[i-3..i)` is ASCII case-insensitive `"url"` (zero allocation).
+  (def- url-before? ((s str) (i i64)) -> bool
+    (and (fx>= i 3) (fx= (fxor (byte s (fx- i 3)) 32) 117) (fx= (fxor (byte s (fx- i 2)) 32) 114) (fx= (fxor (byte s (fx- i 1)) 32) 108)))
+  ;; Strictly O(L) monotonic-cursor scanner for matching `)` starting after `(` at `i` with `par = 1` (`<= 6*L` bytes scanned; honors `\` escapes & quotes, never scans past each `)`).
+  (def- scan-par-go ((s str) (i i64) (lim i64) (par i64) (max-par i64) (p41 i64) (p40 i64) (p34 i64) (p39 i64) (p92 i64)) -> i64
+    (let ((a (next-at s i lim 41 p41)))
+      (cond ((fx>= a lim) -1)
+            ((fx= a i) (if (fx= par 1) i (scan-par-go s (fx+ i 1) lim (fx- par 1) max-par a p40 p34 p39 p92)))
+            (t (let* ((b (next-at s i a 40 p40)) (c (next-at s i a 34 p34)) (d (next-at s i a 39 p39)) (k (next-at s i a 92 p92))
+                      (j (min-pos (min-pos (min-pos a b lim) (min-pos c d lim) lim) k lim)))
+                 (cond ((fx= j a) (if (fx= par 1) a (scan-par-go s (fx+ a 1) lim (fx- par 1) max-par a b c d k)))
+                       ((fx= j k) (if (fx>= (fx+ k 1) lim) -1 (scan-par-go s (fx+ k 2) lim par max-par a b c d k)))
+                       ((or (fx= j c) (fx= j d))
+                        (let ((e (skip-q-go s (fx+ j 1) lim (if (fx= j c) 34 39) -1)))
+                          (if (fx< e 0) -1 (scan-par-go s e lim par max-par a b c d k))))
+                       (t (if (fx>= par max-par) -1 (scan-par-go s (fx+ j 1) lim (fx+ par 1) max-par a b c d k)))))))))
+  ;; Strictly O(L) top-level quote- and paren-aware splitter over `s[i..end)` (delegates `(...)` to `scan-par-go` and quotes to `skip-q-go`; `<= 6*L` bytes scanned).
+  (def- split-q-go ((s str) (i i64) (end i64) (st0 i64) (comma? bool) (split-rp? bool) (acc (list str)) (cw i64)) -> (pair bool (list str))
     (cond
-      ((fx> cnt 16) (cons nil nil))
+      ((or (fx> (fxand cw 63) (if comma? 16 24)) (and comma? (fx> (fxshr cw 6) 24))) (cons nil nil))
       ((fx>= i end)
-       (if (not (fx= par 0)) (cons nil nil)
-         (cons t (reverse (cons (trim-s (sub s start end)) acc)))))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((fx= b 40) (if (fx>= par 4) (cons nil nil) (split-csv-go s (fx+ i 1) end start (fx+ par 1) acc cnt)))
-           ((fx= b 41) (if (fx<= par 0) (cons nil nil) (split-csv-go s (fx+ i 1) end start (fx- par 1) acc cnt)))
-           ((and (fx= b 44) (fx= par 0))
-            (split-csv-go s (fx+ i 1) end (fx+ i 1) 0 (cons (trim-s (sub s start i)) acc) (fx+ cnt 1)))
-           (t (split-csv-go s (fx+ i 1) end start par acc cnt)))))))
-
-  ;; Parse gradient direction/angle token -> angle in [0..359], or -1 if not an angle, or -2 if invalid unit.
-  (def- parse-grad-angle ((tok str)) -> i64
-    (let* ((t0 (lower-s (trim-s tok))) (n (len t0)))
-      (cond
-        ((and (fx>= n 4) (equal (sub t0 0 3) "to "))
-         (let* ((has-t (fx>= (string-find t0 "top" 3) 0)) (has-b (fx>= (string-find t0 "bottom" 3) 0))
-                (has-r (fx>= (string-find t0 "right" 3) 0)) (has-l (fx>= (string-find t0 "left" 3) 0)))
+       (cons t (reverse (if comma? (cons (css/css-trim (sub s st0 end)) acc) (if (fx> end st0) (cons (sub s st0 end) acc) acc)))))
+      (t (let ((b (byte s i)))
            (cond
-             ((and has-t has-r) 45) ((and has-b has-r) 135) ((and has-b has-l) 225) ((and has-t has-l) 315)
-             (has-t 0) (has-r 90) (has-b 180) (has-l 270) (t -1))))
-        ((and (fx> n 3) (equal (sub t0 (fx- n 3) n) "deg"))
-         (let ((ir (parse-int-strict (sub t0 0 (fx- n 3)))))
-           (if (not (car ir)) -2 (let ((r (fxmod (cdr ir) 360))) (if (fx< r 0) (fx+ r 360) r)))))
-        ((or (and (fx> n 3) (equal (sub t0 (fx- n 3) n) "rad"))
-             (and (fx> n 4) (or (equal (sub t0 (fx- n 4) n) "grad") (equal (sub t0 (fx- n 4) n) "turn")))) -2)
+             ((or (fx= b 34) (fx= b 39))
+              (let ((e (skip-q-go s (fx+ i 1) end b -1)))
+                (if (fx< e 0) (cons nil nil) (split-q-go s e end st0 comma? split-rp? acc cw))))
+             ((fx= b 40)
+              (let* ((nl (fx+ i (if (url-before? s i) 16384 (if (and (fx>= i 8) (fx= (fxor (byte s (fx- i 1)) 32) 116) (fx= (fxor (byte s (fx- i 2)) 32) 110)) 1024 4096))))
+                     (rp (scan-par-go s (fx+ i 1) (if (fx< nl end) (fx+ nl 1) end) 1 (if comma? 4 64) -1 -1 -1 -1 -1)))
+                (cond ((fx< rp 0) (cons nil nil))
+                      ((and (not comma?) split-rp?) (split-q-go s (fx+ rp 1) end (fx+ rp 1) nil t (cons (sub s st0 (fx+ rp 1)) acc) (fx+ cw 1)))
+                      (t (split-q-go s (fx+ rp 1) end st0 comma? split-rp? acc cw)))))
+             ((fx= b 41) (cons nil nil))
+             ((and comma? (fx= b 44)) (split-q-go s (fx+ i 1) end (fx+ i 1) t nil (cons (css/css-trim (sub s st0 i)) acc) (fx+ (fxand cw 63) 1)))
+             ((css/css-sep? b)
+              (if comma?
+                (let ((nw (if (and (fx> i st0) (not (css/css-sep? (byte s (fx- i 1))))) (fx+ cw 64) cw))) (split-q-go s (fx+ i 1) end st0 t nil acc nw))
+                (split-q-go s (fx+ i 1) end (fx+ i 1) nil split-rp? (if (fx> i st0) (cons (sub s st0 i) acc) acc) (if (fx> i st0) (fx+ cw 1) cw))))
+             (t (split-q-go s (fx+ i 1) end st0 comma? split-rp? acc cw)))))))
+  ;; Entrypoint wrapper for `split-q-go` starting at `(st0 = i, acc = nil)`.
+  (def- split-q ((s str) (i i64) (end i64) (comma? bool) (split-rp? bool)) -> (pair bool (list str))
+    (split-q-go s i end i comma? split-rp? nil 0))
+
+  ;; Validate `to <side-or-corner>` words strictly (1 or 2 orthogonal keywords `top|bottom` + `left|right`), returning bitmask or `-2`.
+  (def- to-dir-mask ((ws (list str)) (m i64) (cnt i64)) -> i64
+    (cond ((null ws) (if (and (fx> cnt 0) (fx<= cnt 2)) m -2))
+          ((fx>= cnt 2) -2)
+          (t (let ((b (css/css-tab-i "|top=1|right=2|bottom=4|left=8|" (car ws) 0)))
+               (if (or (fx= b 0) (not (fx= (fxand m (if (or (fx= b 1) (fx= b 4)) 5 10)) 0))) -2
+                 (to-dir-mask (cdr ws) (fxor m b) (fx+ cnt 1)))))))
+
+  ;; Parse gradient direction/angle token -> angle in [0..359], `-1` if not a direction/angle, or `-2` if malformed or unsupported unit.
+  (def- parse-grad-angle ((tok str)) -> i64
+    (let* ((t0 (bytes-ascii-downcase (css/css-trim tok))) (n (len t0)) (u0 (c4/c4-unit-start t0 n nil)) (us (sub t0 u0 n)))
+      (cond
+        ((or (equal t0 "to") (and (fx>= n 3) (string-eq-at t0 0 "to") (css/css-sep? (byte t0 2))))
+         (let ((m (to-dir-mask (css/css-value-tokens (css/css-trim (sub t0 2 n))) 0 0)))
+           (if (fx<= m 0) -2 (fx* (fx- (byte "/021403067205020" m) 48) 45))))
+        ((and (fx> u0 0) (equal us "deg"))
+         (let ((pr (c4/c4-parse-milli (sub t0 0 u0))))
+           (if (not (car pr)) -2 (let ((r (fxmod (fx/ (cdr pr) 1000) 360))) (if (fx< r 0) (fx+ r 360) r)))))
+        ((exact-zero? t0) 0)
+        ((and (fx> u0 0) (fx> (css/css-tab-i "|rad=1|grad=1|turn=1|" us 0) 0)) -2)
         (t -1))))
 
-  ;; Find last top-level space in s[0, n) (outside parentheses) to split color and optional % stop offset.
-  (def- last-top-space ((s str) (i i64) (n i64) (par i64) (best i64)) -> i64
-    (if (fx>= i n) best
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 40) (last-top-space s (fx+ i 1) n (fx+ par 1) best))
-          ((fx= b 41) (last-top-space s (fx+ i 1) n (if (fx> par 0) (fx- par 1) 0) best))
-          ((and (_cu/ws?-3 b) (fx= par 0)) (last-top-space s (fx+ i 1) n 0 i))
-          (t (last-top-space s (fx+ i 1) n par best))))))
-
-  ;; Parse one stop token -> (ok . (rgba . pos-or-neg1)); rejects px offsets & nested gradients.
+  ;; Parse one stop token -> (ok . (rgba . pos-or-neg1)); supports `%`, bare unitless `0`, and space-less `rgba(...)100%`, rejecting invalid units & nested gradients.
   (def- parse-grad-stop ((tok str)) -> (pair bool (pair i64 i64))
-    (let* ((t0 (trim-s tok)) (n (len t0)) (lt (lower-s t0)))
-      (cond
-        ((or (fx= n 0) (fx>= (string-find lt "gradient(" 0) 0)) (cons nil (cons 0 -1)))
-        (t
-         (let ((sp (last-top-space t0 0 n 0 -1)))
-           (if (fx< sp 0)
-             (let ((c (css/css-color-rgba t0)))
-               (if (fx< c 0) (cons nil (cons 0 -1)) (cons t (cons c -1))))
-             (let* ((tail (trim-s (sub t0 (fx+ sp 1) n)))
-                    (tn (len tail)))
-               (if (and (fx> tn 0) (fx= (byte tail (fx- tn 1)) 37))
-                 (let* ((mr (parse-milli-strict (sub tail 0 (fx- tn 1))))
-                        (c (css/css-color-rgba (trim-s (sub t0 0 sp)))))
-                   (if (or (not (car mr)) (fx< c 0))
-                     (cons nil (cons 0 -1))
-                     (cons t (cons c (_cu/clampi (fx/ (cdr mr) 100) 0 1000)))))
-                 (let ((c-full (css/css-color-rgba t0)))
-                   (if (fx>= c-full 0)
-                     (cons t (cons c-full -1))
-                     (cons nil (cons 0 -1))))))))))))
+    (let* ((t0 (css/css-trim tok)) (n (len t0)) (bad (cons nil (cons 0 -1))))
+      (if (or (fx= n 0) (fx>= (string-find (bytes-ascii-downcase t0) "gradient(" 0) 0)) bad
+        (let ((pr (split-q t0 0 n nil t)))
+          (if (or (not (car pr)) (null (cdr pr))) bad
+            (let* ((ts (cdr pr)) (col-s (car ts)) (rest (cdr ts)) (c (css/css-color-rgba col-s)))
+              (cond
+                ((fx< c 0) bad)
+                ((null rest) (cons t (cons c -1)))
+                ((not (null (cdr rest))) bad)
+                (t (let* ((tail (car rest)) (tn (len tail)))
+                     (cond
+                       ((and (fx> tn 0) (fx= (byte tail (fx- tn 1)) 37))
+                        (let ((mr (c4/c4-parse-milli (sub tail 0 (fx- tn 1)))))
+                          (if (not (car mr)) bad (cons t (cons c (_cu/clampi (fx/ (cdr mr) 100) 0 1000))))))
+                       ((exact-zero? tail) (cons t (cons c 0)))
+                       (t bad)))))))))))
 
   ;; Parse all stop tokens into list of (rgba . pos-or-neg1).
   (def- parse-stops-go ((xs (list str)) (acc (list (pair i64 i64)))) -> (pair bool (list (pair i64 i64)))
@@ -228,42 +229,292 @@
         (if (not (car sr)) (cons nil nil)
           (parse-stops-go (cdr xs) (cons (cdr sr) acc))))))
 
-  ;; Find next index >= i with pos >= 0 in stop vector v[0..n).
-  (def- next-set-pos ((v (vec (pair i64 i64))) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) (fx- n 1)) ((fx>= (cdr (at v i)) 0) i) (t (next-set-pos v (fx+ i 1) n))))
+  ;; Find `(span . pos)` from `i - 1` to the next set stop (or final stop defaulting to `1000`) in `xs`.
+  (def- next-set-pos ((xs (list (pair i64 i64))) (d i64)) -> (pair i64 i64)
+    (cond ((null xs) (cons d 1000))
+          ((fx>= (cdr (car xs)) 0) (cons d (cdr (car xs))))
+          ((null (cdr xs)) (cons d 1000))
+          (t (next-set-pos (cdr xs) (fx+ d 1)))))
 
-  ;; Finalize stop offsets in-place via affine !vec (fill omitted endpoints 0/1000, linearly distribute interior, clamp monotone).
-  (def- finalize-stops-go ((v (vec (pair i64 i64))) (i i64) (n i64) (prev-p i64)
+  ;; Finalize stop offsets in-place via affine `!vec` directly over `(list (pair i64 i64))` (fill omitted endpoints 0/1000, linearly distribute interior, clamp monotone).
+  (def- finalize-stops-go ((xs (list (pair i64 i64))) (i i64) (n i64) (prev-p i64)
                            (out (!vec CssGradStop)) (max-a i64)) -> (pair (vec CssGradStop) i64)
-    (if (fx>= i n) (cons out max-a)
-      (let* ((pr (at v i)) (col (car pr)) (p0 (cdr pr))
-             (p1 (cond
-                   ((fx>= p0 0) p0)
-                   ((fx= i 0) 0)
-                   ((fx= i (fx- n 1)) 1000)
-                   (t (let* ((j (next-set-pos v (fx+ i 1) n))
-                             (pj0 (cdr (at v j)))
-                             (pj (if (fx>= pj0 0) pj0 1000))
-                             (span (_cu/imax 1 (fx- j (fx- i 1)))))
-                        (fx+ prev-p (fx/ (fx- pj prev-p) span))))))
-             (pm (_cu/imax prev-p (_cu/clampi p1 0 1000)))
-             (a (fxand col 255)))
-        (finalize-stops-go v (fx+ i 1) n pm (vec-set out i (make-cssgradstop col pm)) (_cu/imax max-a a)))))
+    (if (null xs) (cons out max-a)
+      (let* ((pr (car xs)) (col (car pr)) (p0 (cdr pr)) (rest (cdr xs))
+             (p1 (cond ((fx>= p0 0) p0) ((fx= i 0) 0) ((null rest) 1000)
+                       (t (let ((np (next-set-pos rest 2))) (fx+ prev-p (fx/ (fx- (cdr np) prev-p) (car np)))))))
+             (pm (_cu/imax prev-p (_cu/clampi p1 0 1000))))
+        (finalize-stops-go rest (fx+ i 1) n pm (vec-set out i (make-cssgradstop col pm)) (_cu/imax max-a (fxand col 255))))))
 
-  ;; Fill pre-allocated affine !vec from stop pairs list in O(n).
-  (def- list-to-pair-vec ((xs (list (pair i64 i64))) (i i64) (v (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (null xs) v (list-to-pair-vec (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+  ;; Replace standalone ASCII-lowercase `"currentcolor"` identifier tokens in `s` with `rep`.
+  (def- subst-cc-go ((s str) (i i64) (n i64) (rep str) (sb !strbuf)) -> str
+    (let ((p (string-find s "currentcolor" i)))
+      (if (fx< p 0) (strbuf-to-str (strbuf-push-slice! sb s i n))
+        (let ((e (fx+ p 12)))
+          (if (and (or (fx= p 0) (not (_cu/ident-byte? (byte s (fx- p 1)))))
+                   (or (fx>= e n) (not (_cu/ident-byte? (byte s e)))))
+            (subst-cc-go s e n rep (strbuf-push-slice! (strbuf-push-slice! sb s i p) rep 0 (len rep)))
+            (subst-cc-go s e n rep (strbuf-push-slice! sb s i e)))))))
 
-  ;; Parse CSS linear-gradient(...) or radial-gradient(...) -> (? CssGradient) (fail-closed nil).
+  ;; Substitute standalone `"currentcolor"` tokens in `s` with `rep` (`#rrggbbaa`).
+  (def v15-subst-cc ((s str) (rep str)) -> str
+    (if (fx< (string-find s "currentcolor" 0) 0) s (subst-cc-go s 0 (len s) rep (strbuf-new (len s)))))
+  ;; Substitute standalone `"currentcolor"` tokens in `s` with `#rrggbbaa` for `fg` (zero-alloc when absent).
+  (def v15-subst-cc-fg ((s str) (fg i64)) -> str
+    (if (or (fx= (len s) 0) (fx< (string-find s "currentcolor" 0) 0)) s (subst-cc-go s 0 (len s) (v15-rgba-hex8 fg) (strbuf-new (len s)))))
+
+  ;; Format packed RGBA `c` as 8 lowercase hex digits `rrggbbaa`.
+  (def- rgba-hex8 ((c i64) (sh i64) (sb !strbuf)) -> str
+    (if (fx< sh 0) (strbuf-to-str sb)
+      (let ((d (fxand (fxshr c sh) 15)))
+        (rgba-hex8 c (fx- sh 4) (strbuf-push-byte! sb (if (fx< d 10) (fx+ d 48) (fx+ d 87)))))))
+
+  ;; Format packed RGBA `c` as CSS `#rrggbbaa` string.
+  (def v15-rgba-hex8 ((c i64)) -> str
+    (rgba-hex8 c 28 (strbuf-push-byte! (strbuf-new 9) 35)))
+
+  ;; Classify allowlisted CSS gradient function name (`1`=linear, `2`=radial, `3`=conic, `0`=other).
+  (def- grad-fn-kind ((nm str)) -> i64
+    (css/css-tab-i "|linear-gradient=1|repeating-linear-gradient=1|-webkit-linear-gradient=1|-webkit-repeating-linear-gradient=1|radial-gradient=2|repeating-radial-gradient=2|-webkit-radial-gradient=2|-webkit-repeating-radial-gradient=2|conic-gradient=3|repeating-conic-gradient=3|" nm 0))
+
+  ;; Strictly O(L) quote- and escape-aware search for matching `)` delegating to shared `scan-par-go`.
+  (def- find-rp-q ((s str) (i i64) (n i64) (par i64) (q i64)) -> i64
+    (scan-par-go s i n par 64 -1 -1 -1 -1 -1))
+
+  ;; Classify a CSS gradient position/angle/zero token: `0`=invalid, `1`=len (or `%`-free `calc()`), `2`=angle, `3`=bare zero, `4`=pct (or `%`-bearing `calc()`).
+  (def- grad-pos-kind ((tk str)) -> i64
+    (let ((n (len tk)))
+      (cond
+        ((fx= n 0) 0)
+        ((and (fx> n 6) (string-eq-at tk 0 "calc(") (fx= (byte tk (fx- n 1)) 41))
+         (let ((mv (w17/v17-eval-css-math tk 800 600 100 16 16)))
+           (if (and (w17/cssmathval-ok mv) (fx= (w17/cssmathval-dim mv) 1))
+             (if (fx< (bytes-find-byte tk 0 37) 0) 1 4) 0)))
+        (t (let* ((u0 (c4/c4-unit-start tk n t)) (ns (sub tk 0 u0)))
+             (cond ((not (car (c4/c4-parse-milli ns))) 0)
+                   ((fx= u0 n) (if (exact-zero? ns) 3 0))
+                   (t (css/css-tab-i "|%=4|px=1|em=1|rem=1|vw=1|vh=1|vmin=1|vmax=1|ch=1|ex=1|cm=1|mm=1|in=1|pt=1|pc=1|deg=2|rad=2|grad=2|turn=2|" (sub tk u0 n) 0))))))))
+
+  ;; True when `tk` is a valid stop position for gradient kind `gk` (`1`=linear, `2`=radial, `3`=conic).
+  (def- stop-pos-ok? ((tk str) (gk i64)) -> bool
+    (let ((k (grad-pos-kind tk)))
+      (if (fx= gk 3) (fx>= k 2) (or (fx= k 1) (fx>= k 3)))))
+
+  ;; True when 0..2 stop position tokens `ts` are valid for gradient kind `gk`.
+  (def- stop-poss-ok? ((ts (list str)) (gk i64) (cnt i64)) -> bool
+    (cond ((null ts) t) ((fx>= cnt 2) nil) ((stop-pos-ok? (car ts) gk) (stop-poss-ok? (cdr ts) gk (fx+ cnt 1))) (t nil)))
+
+  ;; Consume valid CSS Color 4 `in <colorspace> [<hue-interp> hue]` prefix at `ts` (after `"in"`), returning remaining tail or `nil` wrapped in `(ok . tail)`.
+  (def- eat-in-cs ((ts (list str))) -> (pair bool (list str))
+    (if (null ts) (cons nil nil)
+      (let* ((csk (css/css-tab-i "|srgb=1|srgb-linear=1|lab=1|oklab=1|xyz=1|xyz-d50=1|xyz-d65=1|hsl=2|hwb=2|lch=2|oklch=2|" (car ts) 0)) (r1 (cdr ts)))
+        (if (fx= csk 0) (cons nil nil)
+          (if (and (fx= csk 2) (not (null r1)) (not (null (cdr r1)))
+                   (fx> (css/css-tab-i "|shorter=1|longer=1|increasing=1|decreasing=1|" (car r1) 0) 0) (equal (car (cdr r1)) "hue"))
+            (cons t (cdr (cdr r1))) (cons t r1))))))
+
+  ;; Classify `<bg-position>` atom: `1`=X-kw (`left|right`), `2`=Y-kw (`top|bottom`), `3`=`center`, `4`=`<length-percentage>`, `0`=other.
+  (def- bg-pos-kind ((tk str)) -> i64
+    (let ((kw (css/css-tab-i "|left=1|right=1|top=2|bottom=2|center=3|" tk 0)))
+      (if (fx> kw 0) kw (let ((k (grad-pos-kind tk))) (if (or (fx= k 1) (fx>= k 3)) 4 0)))))
+
+  ;; True when base-5 `<bg-position>` token sequence `ps` is a valid CSS Backgrounds 3 1..4-value position (if `fin?`, rejects prefix-only `top <len>` = `14`).
+  (def- pos-seq-ok? ((ps i64) (fin? bool)) -> bool
+    (and (not (and fin? (fx= ps 14)))
+         (cond ((fx< ps 32) (fx> (fxand (fxshr 30370718 ps) 1) 0))
+               ((fx< ps 90) (fx> (fxand (fxshr 148621536616611968 (fx- ps 32)) 1) 0))
+               (t (or (fx= ps 239) (fx= ps 359))))))
+
+  ;; True when `ts` forms a valid 1..4-value CSS Backgrounds 3 `<bg-position>` (used after `at` in radial/conic preludes).
+  (def- bg-pos-list? ((ts (list str)) (ps i64)) -> bool
+    (if (null ts) (and (fx> ps 0) (pos-seq-ok? ps t))
+      (let ((pk (bg-pos-kind (car ts))))
+        (if (or (fx= pk 0) (fx>= ps 125)) nil
+          (let ((ps1 (fx+ (fx* ps 5) pk))) (and (pos-seq-ok? ps1 nil) (bg-pos-list? (cdr ts) ps1)))))))
+
+  ;; True when non-negative length/percentage literal `tk` (or `calc(...)`, whose clamping happens at used-value time) is valid for `<radial-size>` / `<bg-size>`.
+  (def- nonneg-tok? ((tk str)) -> bool
+    (or (not (fx= (byte tk 0) 45)) (exact-zero? (sub tk 0 (c4/c4-unit-start tk (len tk) t)))))
+
+  ;; Validate radial-gradient prelude tokens `ts` (at most 1 shape not splitting two radii, non-negative explicit radii, optional `at <position>`; `sz=4` marks single `%`).
+  (def- rad-pre-ok? ((ts (list str)) (sh i64) (sz i64)) -> bool
+    (let ((ok? (and (not (fx= sz 4)) (not (and (fx= sh 2) (fx= sz 1))))))
+      (cond
+        ((null ts) (and ok? (or (fx> sh 0) (fx> sz 0))))
+        ((equal (car ts) "at") (and ok? (bg-pos-list? (cdr ts) 0)))
+        (t (let* ((t0 (car ts)) (kw (css/css-tab-i "|circle=1|ellipse=2|closest-side=3|closest-corner=3|farthest-side=3|farthest-corner=3|" t0 0))
+                  (pk (if (fx> kw 0) 0 (grad-pos-kind t0))))
+             (cond
+               ((fx= kw 1) (and (fx= sh 0) (or (fx= sz 0) (fx= sz 1) (fx= sz 3)) (rad-pre-ok? (cdr ts) 1 (if (fx= sz 1) 3 sz))))
+               ((fx= kw 2) (and (fx= sh 0) (or (fx= sz 0) (fx= sz 2) (fx= sz 3)) (rad-pre-ok? (cdr ts) 2 sz)))
+               ((fx= kw 3) (and (fx= sz 0) (rad-pre-ok? (cdr ts) sh 3)))
+               ((and (or (fx= pk 1) (fx= pk 3) (and (fx= pk 4) (not (fx= sh 1)))) (nonneg-tok? t0))
+                (cond ((fx= sz 0) (rad-pre-ok? (cdr ts) sh (if (fx= pk 4) 4 1)))
+                      ((and (or (fx= sz 1) (fx= sz 4)) (not (fx= sh 1))) (rad-pre-ok? (cdr ts) sh 2))
+                      (t nil)))
+               (t nil)))))))
+
+  ;; True when `tk` is a valid gradient `<angle>` or bare zero (`grad-pos-kind` `2` or `3`).
+  (def- ang-ok? ((tk str)) -> bool (let ((k (grad-pos-kind tk))) (or (fx= k 2) (fx= k 3))))
+
+  ;; Validate optional CSS Color 4 `in <cs> [<hue> hue]` + prelude tokens for gradient kind `gk` (`1`=linear, `2`=radial, `3`=conic).
+  (def- grad-pre-go ((ts (list str)) (gk i64) (seen-in? bool) (rem (list str))) -> bool
+    (cond
+      ((null ts)
+       (let ((r (reverse rem)))
+         (cond ((null r) seen-in?)
+               ((fx= gk 1) (if (equal (car r) "to") (fx> (to-dir-mask (cdr r) 0 0) 0) (and (null (cdr r)) (ang-ok? (car r)))))
+               ((fx= gk 2) (rad-pre-ok? r 0 0))
+               (t (let* ((fr? (and (equal (car r) "from") (not (null (cdr r))) (ang-ok? (car (cdr r)))))
+                         (r1 (if fr? (cdr (cdr r)) r)))
+                    (if (null r1) fr? (and (equal (car r1) "at") (bg-pos-list? (cdr r1) 0))))))))
+      ((equal (car ts) "in")
+       (if seen-in? nil (let ((er (eat-in-cs (cdr ts)))) (and (car er) (grad-pre-go (cdr er) gk t rem)))))
+      (t (grad-pre-go (cdr ts) gk seen-in? (cons (car ts) rem)))))
+
+  ;; Map legacy `-webkit-linear-gradient(<side>{1,2}, ...)` first segment to `"to bottom"` for stop-0 fallback validation.
+  (def- legacy-wk-pre ((xs (list str)) (wk? bool)) -> (list str)
+    (if (or (not wk?) (null xs)) xs
+      (let ((pr (split-q (car xs) 0 (len (car xs)) nil t)))
+        (if (and (car pr) (fx> (to-dir-mask (cdr pr) 0 0) 0)) (cons "to bottom" (cdr xs)) xs))))
+
+  ;; Validate comma-separated segments `xs` of a CSS `*-gradient(...)` of kind `gk`, returning stop-0 RGBA (`>= 0`), `-2` for `currentcolor`, or `-1` on invalid.
+  (def- grad-stop0-go ((xs (list str)) (gk i64) (seg i64) (stops i64) (hint? bool) (c0 i64)) -> i64
+    (if (null xs) (if (fx>= stops 2) c0 -1)
+      (let* ((s0 (car xs)) (pr (split-q s0 0 (len s0) nil t)))
+        (if (or (not (car pr)) (null (cdr pr))) -1
+          (let* ((ts (cdr pr)) (t0 (car ts)) (tr (cdr ts)) (more? (not (null (cdr xs))))
+                 (cc0? (equal t0 "currentcolor")) (col (if cc0? -2 (css/css-color-rgba t0))))
+            (cond
+              ((or (fx>= col 0) cc0?)
+               (if (not (stop-poss-ok? tr gk 0)) -1
+                 (grad-stop0-go (cdr xs) gk (fx+ seg 1) (fx+ stops 1) nil (if (fx= stops 0) col c0))))
+              ((and (fx= seg 0) (fx= stops 0) more? (grad-pre-go ts gk nil nil))
+               (grad-stop0-go (cdr xs) gk 1 0 nil -1))
+              ((and (fx> stops 0) (not hint?) (null tr) more? (stop-pos-ok? t0 gk))
+               (grad-stop0-go (cdr xs) gk (fx+ seg 1) stops t c0))
+              (t -1)))))))
+
+  ;; Validate one exact gradient function token `tok` (`<= 1024 B` fail-closed before scanning), returning `(? str)` (`""` = transparent fallback, `nil` = invalid).
+  (def- validate-grad-tok ((tok str)) -> (? str)
+    (let* ((n (len tok)) (lp (if (fx> n 1024) -1 (bytes-find-byte tok 0 40))))
+      (if (or (fx> n 1024) (fx<= lp 0) (not (fx= (byte tok (fx- n 1)) 41)) (not (fx= (find-rp-q tok (fx+ lp 1) n 1 0) (fx- n 1)))) nil
+        (let ((gk (grad-fn-kind (sub tok 0 lp))))
+          (if (fx= gk 0) nil
+            (if (not (null (v15-parse-gradient (v15-subst-cc tok "#000000ff")))) tok
+              (let ((csv (split-q tok (fx+ lp 1) (fx- n 1) t nil)))
+                (if (or (not (car csv)) (null (cdr csv))) nil
+                  (let ((c (grad-stop0-go (legacy-wk-pre (cdr csv) (and (fx= gk 1) (string-eq-at tok 0 "-webkit-"))) gk 0 0 nil -1)))
+                    (cond ((fx= c -1) nil)
+                          ((fx= c -2) "linear-gradient(currentcolor,currentcolor)")
+                          ((fx= (fxand c 255) 0) "")
+                          (t (let ((h (v15-rgba-hex8 c))) (cat "linear-gradient(" h "," h ")")))))))))))))
+
+  ;; Count consecutive backslashes ending immediately before `i` in `s[lo..i)`.
+  (def- bslash-run ((s str) (i i64) (lo i64) (acc i64)) -> i64
+    (if (and (fx> i lo) (fx= (byte s (fx- i 1)) 92)) (bslash-run s (fx- i 1) lo (fx+ acc 1)) acc))
+  ;; Trim trailing unescaped ASCII whitespace and `0x1F` comment boundaries in `s[lo..i)` (preserves escaped `\ ` in `url(a\ )`).
+  (def- sep-trim-r ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (css/css-sep? (byte s (fx- i 1))) (fx= (fxand (bslash-run s (fx- i 1) lo 0) 1) 0)) (sep-trim-r s (fx- i 1) lo) i))
+  ;; Strictly O(L) CSS Syntax 3 §4.3.6 unquoted URL body validation (`s[i..b)`): forbids unescaped WS/ctrl/`"`/`'`/`(`/`)`, allows CSS Syntax 3 §4.3.7 escapes (including hex escapes + optional space).
+  (def- url-unq-ok? ((s str) (i i64) (b i64)) -> bool
+    (if (fx>= i b) t
+      (let ((c (byte s i)))
+        (cond ((fx= c 92) (and (fx< (fx+ i 1) b) (let ((c1 (byte s (fx+ i 1)))) (and (not (fx= c1 10)) (not (fx= c1 12)) (not (fx= c1 13)))) (url-unq-ok? s (css/css-escape-end s i b) b)))
+              ((or (fx<= c 32) (fx= c 34) (fx= c 39) (fx= c 40) (fx= c 41) (fx= c 127)) nil)
+              (t (url-unq-ok? s (fx+ i 1) b))))))
+  ;; True when `tok` is a valid CSS Syntax 3 `url(...)` token covering the entire string (empty, quoted string with optional `0x1F` comment boundaries, or strict unquoted URL; O(L), zero allocation).
+  (def- url-tok? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (and (fx>= n 5) (url-before? tok 3) (fx= (byte tok 3) 40) (fx= (byte tok (fx- n 1)) 41)
+           (let* ((a (css/css-sep-trim-l tok 4 (fx- n 1))) (b (sep-trim-r tok (fx- n 1) a)))
+             (cond ((fx>= a b) t)
+                   ((let ((c0 (byte tok a))) (or (fx= c0 34) (fx= c0 39))) (fx= (skip-q-go tok (fx+ a 1) b (byte tok a) -1) b))
+                   (t (url-unq-ok? tok a b)))))))
+  ;; Apply a validated `url(...)` image token to `background` layer state `(fl, col, gr0)`.
+  (def- eval-bg-url ((fl i64) (col i64) (gr0 str)) -> (? (pair (pair i64 i64) str))
+    (if (or (fx= (fxand (fxshr fl 10) 7) 1) (and (fx= (fxand (fxshr fl 13) 3) 1) (fx= (fxand (fxshr fl 15) 511) 14)) (fx> (fxand fl 1) 0)) nil (bg-st fl 1 0 t col gr0)))
+
+  ;; Update `background` layer grammar flags (`img:0, col:1, att:2, rep:3..4, box:5..6, sl:10..12, prev:13..14, pseq:15..23`) and pack state `((fl1 . col) . gr)`.
+  (def- bg-st ((fl i64) (add i64) (pr i64) (close-sl? bool) (col i64) (gr str)) -> (pair (pair i64 i64) str)
+    (let ((f1 (fx+ (fxand fl -24577) (fxor add (fxshl pr 13)))))
+      (cons (cons (if (and close-sl? (fx= (fxand (fxshr f1 10) 7) 3)) (fx+ f1 1024) f1) col) gr)))
+
+  ;; Validate one atomic (top-level slash-free or `"/"`) token `tk0` of a `background` (`short?=t`) or `background-image` (`short?=nil`) layer against `(fl, col, gr0)` without downcasing `> 1024 B` tokens.
+  (def- eval-bg-atom ((tk0 str) (short? bool) (last? bool) (fl i64) (col i64) (gr0 str)) -> (? (pair (pair i64 i64) str))
+    (if (url-tok? tk0) (eval-bg-url fl col gr0)
+      (let* ((tn (len tk0)) (lp (if (fx> tn 4096) -1 (bytes-find-byte tk0 0 40))))
+        (if (or (fx> tn 4096) (and (fx< lp 0) (fx> tn 64))) nil
+          (let* ((gk (if (and (fx> lp 0) (fx<= lp 32)) (grad-fn-kind (css/css-fast-lo (sub tk0 0 lp))) 0)))
+            (if (and (fx> gk 0) (fx> tn 1024)) nil
+              (let* ((tk (css/css-fast-lo tk0)) (sl (fxand (fxshr fl 10) 7)) (pr (fxand (fxshr fl 13) 3)) (ps (fxand (fxshr fl 15) 511))
+                     (sz? (or (fx= sl 1) (and (fx= sl 3) (fx= pr 3)))) (pk (if short? (bg-pos-kind tk) 0)))
+                (cond
+                  ((and (fx= pr 1) (fx= ps 14) (fx= pk 0)) nil)
+                  ((equal tk "/") (if (and short? (fx= sl 0) (fx= pr 1)) (bg-st fl 1024 0 nil col gr0) nil))
+                  ((and sz? (let ((sk (css/css-tab-i "|cover=1|contain=1|auto=2|" tk 0)))
+                              (or (and (fx= sl 1) (fx= sk 1)) (fx= sk 2) (and (fx= pk 4) (nonneg-tok? tk)))))
+                   (let ((cc? (and (fx= sl 1) (or (equal tk "cover") (equal tk "contain")))))
+                     (bg-st fl (cond (cc? 3072) ((fx= sl 1) 2048) (t 1024)) (if (and (fx= sl 1) (not cc?)) 3 0) nil col gr0)))
+                  ((fx= sl 1) nil)
+                  ((equal tk "none") (if (fx> (fxand fl 1) 0) nil (bg-st fl 1 0 t col gr0)))
+                  ((fx> gk 0) (if (fx> (fxand fl 1) 0) nil (let ((g (validate-grad-tok tk))) (if (null g) nil (bg-st fl 1 0 t col (if (fx= (len gr0) 0) g gr0))))))
+                  ((not short?) nil)
+                  (t (let ((cc (if (equal tk "currentcolor") -2 (css/css-color-rgba tk))))
+                       (if (not (fx= cc -1))
+                         (if (or (not last?) (fx> (fxand fl 2) 0)) nil (bg-st fl 2 0 t cc gr0))
+                         (let ((kw (css/css-tab-i "|scroll=1|fixed=1|local=1|repeat-x=2|repeat-y=2|repeat=3|no-repeat=3|space=3|round=3|border-box=4|padding-box=4|content-box=4|" tk 0))
+                               (rp (fxand (fxshr fl 3) 3)) (bx (fxand (fxshr fl 5) 3)))
+                           (cond ((fx= kw 1) (if (fx> (fxand fl 4) 0) nil (bg-st fl 4 0 t col gr0)))
+                                 ((fx= kw 2) (if (fx> rp 0) nil (bg-st fl 16 0 t col gr0)))
+                                 ((fx= kw 3) (if (or (fx= rp 0) (and (fx= rp 1) (fx= pr 2))) (bg-st fl 8 2 t col gr0) nil))
+                                 ((fx= kw 4) (if (fx>= bx 2) nil (bg-st fl 32 0 t col gr0)))
+                                 ((fx> pk 0)
+                                  (if (and (or (fx= ps 0) (fx= pr 1)) (fx< ps 125))
+                                    (let ((ps1 (fx+ (fx* ps 5) pk)))
+                                      (if (pos-seq-ok? ps1 nil) (bg-st (fxand fl 32767) (fxshl ps1 15) 1 t col gr0) nil)) nil))
+                                 (t nil))))))))))))))
+
+  ;; Apply `eval-bg-atom` to non-empty slice `tk` on an optional state `st` (thread-safe nil short-circuit).
+  (def- bg-step ((st (? (pair (pair i64 i64) str))) (tk str) (last? bool)) -> (? (pair (pair i64 i64) str))
+    (if (or (null st) (fx= (len tk) 0)) st (eval-bg-atom tk t last? (car (car st)) (cdr (car st)) (cdr st))))
+
+  ;; Strict O(L), O(1)-stack top-level single-slash splitter + validator for one `background` shorthand token (supports `center/calc(...)`, validates `url(...)` once, rejects any second top-level `'/'`).
+  (def- eval-bg-tok ((tk str) (short? bool) (last? bool) (fl i64) (col i64) (gr0 str)) -> (? (pair (pair i64 i64) str))
+    (if (url-tok? tk) (eval-bg-url fl col gr0)
+      (let* ((n (len tk)) (sl (if (and short? (fx> n 1)) (css/css-find-top-slash tk 0 n 0) -1)))
+        (cond
+          ((fx< sl 0) (eval-bg-atom tk short? last? fl col gr0))
+          ((fx>= (css/css-find-top-slash tk (fx+ sl 1) n 0) 0) nil)
+          (t (bg-step (bg-step (bg-step (cons (cons fl col) gr0) (sub tk 0 sl) last?) "/" last?) (sub tk (fx+ sl 1) n) last?))))))
+
+  ;; Walk tokens of one layer (`ts`) and remaining comma-separated layers (`ls`), returning `(? (pair bg-col first-grad))`.
+  (def- eval-bg-go ((ls (list str)) (ts (list str)) (short? bool) (last? bool) (fl i64) (col i64) (gr0 str)) -> (? (pair i64 str))
+    (if (null ts)
+      (if (or (fx= (fxand (fxshr fl 10) 7) 1) (fx= (fxand (fxshr fl 15) 511) 14)) nil
+        (if (null ls) (cons col gr0)
+          (let* ((l0 (car ls)) (pr (if (fx= (len l0) 0) (cons nil nil) (if short? (split-q l0 0 (len l0) nil nil) (cons t (list l0))))))
+            (if (or (not (car pr)) (null (cdr pr))) nil (eval-bg-go (cdr ls) (cdr pr) short? (null (cdr ls)) 0 col gr0)))))
+      (let ((st1 (eval-bg-tok (car ts) short? last? fl col gr0)))
+        (if (null st1) nil (eval-bg-go ls (cdr ts) short? last? (car (car st1)) (cdr (car st1)) (cdr st1))))))
+
+  ;; Full token-level validation for `background` (`short?=t`) and `background-image` (`short?=nil`) declarations containing gradients or image lists (`nil` = invalid; bounded to `<= 16 KiB`).
+  (def v15-eval-bg-decl ((v str) (short? bool)) -> (? (pair i64 str))
+    (if (fx> (len v) 16384) nil
+      (let ((sp (split-q v 0 (len v) t nil)))
+        (if (or (not (car sp)) (null (cdr sp))) nil (eval-bg-go (cdr sp) nil short? nil 0 0 "")))))
+
+  ;; Parse CSS linear-gradient(...) or radial-gradient(...) -> (? CssGradient) (fail-closed nil; length-checked before downcasing).
   (def v15-parse-gradient ((s str)) -> (? CssGradient)
-    (let* ((t0 (trim-s s)) (n (len t0)) (lt (lower-s t0)))
+    (let* ((t0 (css/css-trim s)) (n (len t0)))
       (cond
         ((or (fx< n 18) (fx> n 1024) (not (fx= (byte t0 (fx- n 1)) 41))) nil)
         (t
-         (let* ((is-lin (and (fx> n 16) (equal (sub lt 0 16) "linear-gradient(")))
-                (is-rad (and (not is-lin) (fx> n 16) (equal (sub lt 0 16) "radial-gradient("))))
+         (let* ((lt (bytes-ascii-downcase t0))
+                (is-lin (and (fx> n 16) (string-eq-at lt 0 "linear-gradient(")))
+                (is-rad (and (not is-lin) (fx> n 16) (string-eq-at lt 0 "radial-gradient("))))
            (if (not (or is-lin is-rad)) nil
-             (let ((csv (split-csv-go t0 16 (fx- n 1) 16 0 nil 0)))
+             (let ((csv (split-q t0 16 (fx- n 1) t nil)))
                (if (or (not (car csv)) (null (cdr csv))) nil
                  (let* ((parts (cdr csv))
                         (ang0 (if is-lin (parse-grad-angle (car parts)) -1))
@@ -276,46 +527,43 @@
                      nil
                      (let ((sr (parse-stops-go stop-toks nil)))
                        (if (not (car sr)) nil
-                         (let* ((pv (list-to-pair-vec (cdr sr) 0 (vec-make ns (cons 0 0))))
-                                (fin (finalize-stops-go pv 0 ns 0 (vec-make ns (make-cssgradstop 0 0)) 0)))
+                         (let ((fin (finalize-stops-go (cdr sr) 0 ns 0 (vec-make ns (make-cssgradstop 0 0)) 0)))
                            (make-cssgradient kind ang (car fin) (cdr fin)))))))))))))))
 
+  ;; Linearly interpolate one 8-bit channel at shift `sh` from `c0` to `c1` by `k / span`.
+  (def- ch-lerp ((c0 i64) (c1 i64) (sh i64) (k i64) (span i64)) -> i64
+    (let ((a (fxand (fxshr c0 sh) 255))) (fx+ a (fx/ (fx* (fx- (fxand (fxshr c1 sh) 255) a) k) span))))
+
+  ;; Out-of-line monomorphic `pvec` lookup on `(vec CssGradStop)` (shared with `web_wasm_bridge`).
+  (def at-gs ((st (vec CssGradStop)) (i i64)) -> CssGradStop (at st i))
   ;; Sample gradient color at per-mille t in [0..1000]; handles zero-width hard stops with zero division.
   (def- grad-sample-go ((st (vec CssGradStop)) (i i64) (n i64) (t0 i64)) -> i64
     (if (fx>= i (fx- n 1))
-      (cssgradstop-rgba (at st (fx- n 1)))
-      (let* ((s0 (at st i)) (s1 (at st (fx+ i 1)))
+      (cssgradstop-rgba (at-gs st (fx- n 1)))
+      (let* ((s0 (at-gs st i)) (s1 (at-gs st (fx+ i 1)))
              (p0 (cssgradstop-pos s0)) (p1 (cssgradstop-pos s1)))
         (cond
           ((fx< t0 p0) (cssgradstop-rgba s0))
           ((and (fx= p0 p1) (fx= t0 p0)) (cssgradstop-rgba s1))
           ((fx= t0 p0) (cssgradstop-rgba s0))
           ((fx< t0 p1)
-           (let* ((span (fx- p1 p0))
-                  (c0 (cssgradstop-rgba s0)) (c1 (cssgradstop-rgba s1)))
+           (let* ((span (fx- p1 p0)) (c0 (cssgradstop-rgba s0)) (c1 (cssgradstop-rgba s1)) (k (fx- t0 p0)))
              (if (fx<= span 0) c1
-               (let* ((k (fx- t0 p0))
-                      (r0 (fxand (fxshr c0 24) 255)) (g0 (fxand (fxshr c0 16) 255))
-                      (b0 (fxand (fxshr c0 8) 255))  (a0 (fxand c0 255))
-                      (r1 (fxand (fxshr c1 24) 255)) (g1 (fxand (fxshr c1 16) 255))
-                      (b1 (fxand (fxshr c1 8) 255))  (a1 (fxand c1 255)))
-                 (pack-rgba (fx+ r0 (fx/ (fx* (fx- r1 r0) k) span))
-                            (fx+ g0 (fx/ (fx* (fx- g1 g0) k) span))
-                            (fx+ b0 (fx/ (fx* (fx- b1 b0) k) span))
-                            (fx+ a0 (fx/ (fx* (fx- a1 a0) k) span)))))))
+               (pack-rgba (ch-lerp c0 c1 24 k span) (ch-lerp c0 c1 16 k span) (ch-lerp c0 c1 8 k span) (ch-lerp c0 c1 0 k span)))))
           ((fx= t0 p1)
-           (if (and (fx< (fx+ i 2) n) (fx= (cssgradstop-pos (at st (fx+ i 2))) p1))
-             (grad-sample-go st (fx+ i 1) n t0)
-             (cssgradstop-rgba s1)))
+           (if (and (fx< (fx+ i 2) n) (fx= (cssgradstop-pos (at-gs st (fx+ i 2))) p1))
+             (grad-sample-go st (fx+ i 1) n t0) (cssgradstop-rgba s1)))
           (t (grad-sample-go st (fx+ i 1) n t0))))))
 
+  ;; Sample `CssGradient` `g` at clamped per-mille offset `t0` in `[0..1000]`.
   (def v15-grad-sample ((g CssGradient) (t0 i64)) -> i64
     (let ((st (cssgradient-stops g)))
       (if (fx<= (len st) 0) 0 (grad-sample-go st 0 (len st) (_cu/clampi t0 0 1000)))))
 
+  ;; True when every color stop in `st[i..n)` is fully opaque (`alpha == 255`).
   (def- all-stops-op? ((st (vec CssGradStop)) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
-          ((fx< (fxand (cssgradstop-rgba (at st i)) 255) 255) nil)
+          ((fx< (fxand (cssgradstop-rgba (at-gs st i)) 255) 255) nil)
           (t (all-stops-op? st (fx+ i 1) n))))
 
   ;; True iff CSS gradient string parses cleanly AND every color stop is fully opaque (alpha == 255).
@@ -328,74 +576,78 @@
   ;; ---------------------------------------------------------------------------
   (struct CssShadow (ox i64) (oy i64) (blur i64) (spread i64) (rgba i64) (inset bool))
 
-  ;; Split whitespace tokens respecting parentheses.
-  (def- split-ws-go ((s str) (i i64) (n i64) (start i64) (par i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse (if (fx> n start) (cons (sub s start n) acc) acc))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 40) (split-ws-go s (fx+ i 1) n start (fx+ par 1) acc))
-          ((fx= b 41) (split-ws-go s (fx+ i 1) n start (if (fx> par 0) (fx- par 1) 0) acc))
-          ((and (_cu/ws?-3 b) (fx= par 0))
-           (let ((acc1 (if (fx> i start) (cons (sub s start i) acc) acc)))
-             (split-ws-go s (fx+ i 1) n (fx+ i 1) 0 acc1)))
-          (t (split-ws-go s (fx+ i 1) n start par acc))))))
+  ;; Parse CSS length token for `box-shadow` (`0`, `px`, `em`, `rem`, `pt`, `vw`/`vh`, `calc`/`min`/`max`/`clamp`; rejects `%` and `> 512 B` in O(1)) -> `(ok . px)`.
+  (def- parse-sh-px ((tok str) (fs i64) (rfs i64) (vw i64) (vh i64)) -> (pair bool i64)
+    (let* ((t1 (css/css-trim tok)) (n (len t1)))
+      (if (or (fx= n 0) (fx> n 512)) (cons nil 0)
+        (let ((b0 (byte t1 0)))
+          (if (not (or (and (fx>= b0 48) (fx<= b0 57)) (fx= b0 43) (fx= b0 45) (fx= b0 46) (fx= b0 99) (fx= b0 67) (fx= b0 109) (fx= b0 77)))
+            (cons nil 0)
+            (let ((x (w17/v17-eval-css-len-px t1 vw vh -1 fs rfs nil -1024 1024)))
+              (if (fx= x (w17/CSS-MATH-NONE)) (cons nil 0) (cons t x))))))))
 
-  ;; Parse px length token for box-shadow -> (ok . px).
-  (def- parse-sh-px ((tok str)) -> (pair bool i64)
-    (let* ((t0 (lower-s (trim-s tok))) (n (len t0)))
-      (cond
-        ((equal t0 "0") (cons t 0))
-        ((and (fx> n 2) (equal (sub t0 (fx- n 2) n) "px"))
-         (let ((mr (parse-milli-strict (sub t0 0 (fx- n 2)))))
-           (if (car mr) (cons t (fx/ (cdr mr) 1000)) (cons nil 0))))
-        (t (cons nil 0)))))
-
-  (def- parse-one-shadow-go ((toks (list str)) (lens (list i64)) (col i64) (ins bool)) -> (? CssShadow)
+  ;; Parse one validated CSS `box-shadow` layer (`2..4` lengths, optional `inset`, optional color defaulting to `currentcolor` = `-2`; clamps negative math-fn blur to `0`, rejects literal negative blur including `-.25px`).
+  (def- parse-one-shadow-go ((toks (list str)) (lens (list i64)) (col i64) (ins bool) (fs i64) (rfs i64) (vw i64) (vh i64)) -> (? CssShadow)
     (if (null toks)
       (let* ((ls (reverse lens)) (nl (len ls)))
         (if (or (fx< nl 2) (fx> nl 4)) nil
-          (let* ((ox (_cu/clampi (car ls) -128 128))
-                 (oy (_cu/clampi (car (cdr ls)) -128 128))
-                 (bl0 (if (fx>= nl 3) (car (cdr (cdr ls))) 0))
-                 (sp0 (if (fx>= nl 4) (car (cdr (cdr (cdr ls)))) 0))
-                 (oa (_cu/imax (_cu/iabs ox) (_cu/iabs oy))))
-            (if (or (fx< bl0 0) (not (fx= (vs/sec-css-shadow-ok 1 (_cu/clampi bl0 0 16) (_cu/clampi sp0 -64 64) oa 0) 1)))
-              nil
-              (make-cssshadow ox oy (_cu/clampi bl0 0 16) (_cu/clampi sp0 -64 64)
-                              (if (fx< col 0) (pack-rgba 0 0 0 96) col) ins)))))
-      (let* ((tk (car toks)) (lt (lower-s tk)))
-        (cond
-          ((equal lt "inset") (parse-one-shadow-go (cdr toks) lens col t))
-          (t
-           (let ((lr (parse-sh-px tk)))
-             (if (car lr)
-               (parse-one-shadow-go (cdr toks) (cons (cdr lr) lens) col ins)
-               (let ((c (css/css-color-rgba tk)))
-                 (if (and (fx>= c 0) (fx< col 0))
-                   (parse-one-shadow-go (cdr toks) lens c ins)
-                   nil)))))))))
+          (let* ((ox (_cu/clampi (car ls) -128 128)) (oy (_cu/clampi (car (cdr ls)) -128 128))
+                 (bl0 (if (fx>= nl 3) (car (cdr (cdr ls))) 0)) (bl (_cu/clampi bl0 0 16))
+                 (sp (_cu/clampi (if (fx>= nl 4) (car (cdr (cdr (cdr ls)))) 0) -64 64)))
+            (if (or (fx< bl0 0) (not (fx= (vs/sec-css-shadow-ok 1 bl sp (_cu/imax (_cu/iabs ox) (_cu/iabs oy)) 0) 1)))
+              nil (make-cssshadow ox oy bl sp (if (fx= col -1) -2 col) ins)))))
+      (let ((tk (car toks)))
+        (if (and (fx= (len tk) 5) (equal (css/css-fast-lo tk) "inset"))
+          (if ins nil (parse-one-shadow-go (cdr toks) lens col t fs rfs vw vh))
+          (let ((lr (parse-sh-px tk fs rfs vw vh)))
+            (if (car lr)
+              (let* ((x0 (cdr lr))
+                     (x1 (cond ((not (fx= (len lens) 2)) x0)
+                               ((fx>= (bytes-find-byte tk 0 40) 0) (if (fx< x0 0) 0 x0))
+                               ((and (fx= (byte tk 0) 45) (w17/v17-nz-dig? tk 1 (len tk))) -1)
+                               (t x0))))
+                (parse-one-shadow-go (cdr toks) (cons x1 lens) col ins fs rfs vw vh))
+              (let ((c (if (and (fx= (len tk) 12) (equal (css/css-fast-lo tk) "currentcolor")) -2 (css/css-color-rgba tk))))
+                (if (and (not (fx= c -1)) (fx= col -1)) (parse-one-shadow-go (cdr toks) lens c ins fs rfs vw vh) nil))))))))
 
-  (def- parse-shadows-list-go ((parts (list str)) (acc (list CssShadow))) -> (list CssShadow)
+  ;; Parse comma-separated CSS `box-shadow` list parts with bounded per-layer token cap (`<= 6` valid tokens).
+  (def- parse-shadows-list-go ((parts (list str)) (fs i64) (rfs i64) (vw i64) (vh i64) (acc (list CssShadow))) -> (list CssShadow)
     (if (null parts)
       (reverse acc)
-      (let* ((toks (split-ws-go (car parts) 0 (len (car parts)) 0 0 nil))
-             (sh (parse-one-shadow-go toks nil -1 nil)))
-        (if (null sh) nil (parse-shadows-list-go (cdr parts) (cons sh acc))))))
+      (let* ((toks (css/css-value-tokens-cap (car parts) 8))
+             (sh (if (fx> (len toks) 6) nil (parse-one-shadow-go toks nil -1 nil fs rfs vw vh))))
+        (if (null sh) nil (parse-shadows-list-go (cdr parts) fs rfs vw vh (cons sh acc))))))
 
-  ;; Parse CSS box-shadow list (1..4 comma-separated validated shadows; fail-closed nil on invalid or >4).
-  (def v15-parse-box-shadows ((s str)) -> (list CssShadow)
-    (let* ((t0 (trim-s s)) (lt (lower-s t0)))
-      (if (or (fx= (len t0) 0) (equal lt "none") (fx> (len t0) 512))
+  ;; Parse CSS `box-shadow` list with explicit `(fs, rfs, vw, vh)` context (1..4 validated shadows up to 4 KiB; fail-closed nil).
+  (def- parse-box-shadows-ctx ((s str) (fs i64) (rfs i64) (vw i64) (vh i64)) -> (list CssShadow)
+    (let* ((t0 (css/css-trim s)) (n (len t0)))
+      (if (or (fx= n 0) (fx> n 4096) (and (fx= n 4) (equal (css/css-fast-lo t0) "none")))
         nil
-        (let ((csv (split-csv-go t0 0 (len t0) 0 0 nil 0)))
+        (let ((csv (split-q t0 0 n t nil)))
           (if (or (not (car csv)) (null (cdr csv)) (fx> (len (cdr csv)) (V15-MAX-SHADOWS)))
             nil
-            (parse-shadows-list-go (cdr csv) nil))))))
+            (parse-shadows-list-go (cdr csv) fs rfs vw vh nil))))))
+
+  ;; Parse CSS box-shadow list (1..4 comma-separated validated shadows up to 4 KiB; fail-closed nil on invalid or >4; O(1) `"none"` check).
+  (def v15-parse-box-shadows ((s str)) -> (list CssShadow) (parse-box-shadows-ctx s 16 16 1280 720))
 
   ;; Parse CSS box-shadow (returns first validated CssShadow; rejects > 4 comma-separated shadows or invalid syntax).
   (def v15-parse-box-shadow ((s str)) -> (? CssShadow)
     (let ((xs (v15-parse-box-shadows s))) (if (null xs) nil (car xs))))
+
+  ;; Push signed integer `n` followed by `"px "` onto `!strbuf` via shared `lim-i64->str`.
+  (def- sh-push-px! ((sb !strbuf) (n i64)) -> !strbuf (strbuf-push-str! (strbuf-push-str! sb (lim/lim-i64->str n)) "px "))
+  ;; Format validated `CssShadow` list into compact canonical CSS (`[inset ]<ox>px <oy>px <bl>px <sp>px (#<rrggbbaa>|currentcolor)`).
+  (def- canon-sh-go ((xs (list CssShadow)) (first? bool) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let* ((s (car xs)) (rgba (cssshadow-rgba s))
+             ((sb0 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+             ((sb1 !strbuf) (if (cssshadow-inset s) (strbuf-push-str! sb0 "inset ") sb0))
+             ((sb2 !strbuf) (sh-push-px! (sh-push-px! (sh-push-px! (sh-push-px! sb1 (cssshadow-ox s)) (cssshadow-oy s)) (cssshadow-blur s)) (cssshadow-spread s))))
+        (canon-sh-go (cdr xs) nil (strbuf-push-str! sb2 (if (fx= rgba -2) "currentcolor" (v15-rgba-hex8 rgba)))))))
+  ;; Parse and canonicalize CSS `box-shadow` using `(fs, rfs, vw, vh)` (`""` on invalid/`"none"`/`>4` layers; shrinks `<= 4 KiB` valid lists to `<= 120 B`).
+  (def v15-canon-shadows ((s str) (fs i64) (rfs i64) (vw i64) (vh i64)) -> str
+    (let ((xs (parse-box-shadows-ctx s fs rfs vw vh))) (if (null xs) "" (canon-sh-go xs t (strbuf-new 32)))))
 
   ;; ---------------------------------------------------------------------------
   ;; CSS V15 ::before / ::after Generated Content (depth <= 1, text-only, bidi strip)
@@ -430,7 +682,7 @@
            (unquote-go s (fx+ i 1) end (strbuf-push-byte! sb b) (fx+ cnt 1)))))))
 
   (def v15-sanitize-pseudo-content ((raw str) (depth i64) (doc-cnt i64)) -> (? str)
-    (let* ((t0 (trim-s raw)) (n (len t0)) (lt (lower-s t0)))
+    (let* ((t0 (css/css-trim raw)) (n (len t0)) (lt (bytes-ascii-downcase t0)))
       (cond
         ((or (fx< n 2) (fx> n 512) (equal lt "none") (equal lt "normal")
              (fx>= (string-find lt "url(" 0) 0) (fx>= (string-find lt "attr(" 0) 0)
@@ -449,18 +701,16 @@
 
   ;; Strict allowlist of visual properties permitted on generated ::before / ::after pseudo-boxes.
   (def v15-pseudo-prop-allowed? ((prop str)) -> bool
-    (let ((p (lower-s (trim-s prop))))
-      (or (equal p "color") (equal p "background-color") (equal p "font-weight")
-          (equal p "font-size") (equal p "padding") (equal p "margin")
-          (equal p "border-radius") (equal p "letter-spacing") (equal p "opacity")
-          (equal p "content"))))
+    (let ((p (bytes-ascii-downcase (css/css-trim prop))))
+      (and (fx> (len p) 0) (fx< (bytes-find-byte p 0 124) 0)
+           (fx>= (string-find "|color|background-color|font-weight|font-size|padding|margin|border-radius|letter-spacing|opacity|content|" (cat "|" p "|") 0) 0))))
 
   ;; ---------------------------------------------------------------------------
   ;; CSS V15 Selectors (:nth-child(An+B), :first-child, :last-child, [attr=val], :not(simple))
   ;; ---------------------------------------------------------------------------
   ;; Parse An+B / odd / even -> (ok . (A . B)) with A,B in [-1024, 1024].
   (def v15-parse-nth-child ((expr str)) -> (pair bool (pair i64 i64))
-    (let* ((t0 (lower-s (trim-s expr))) (n (len t0)))
+    (let* ((t0 (bytes-ascii-downcase (css/css-trim expr))) (n (len t0)))
       (cond
         ((equal t0 "odd") (cons t (cons 2 1)))
         ((equal t0 "even") (cons t (cons 2 0)))
@@ -472,8 +722,8 @@
                (if (and (car br) (fx>= (cdr br) -1024) (fx<= (cdr br) 1024))
                  (cons t (cons 0 (cdr br)))
                  (cons nil (cons 0 0))))
-             (let* ((ap (trim-s (sub t0 0 npos)))
-                    (bp (trim-s (sub t0 (fx+ npos 1) n)))
+             (let* ((ap (css/css-trim (sub t0 0 npos)))
+                    (bp (css/css-trim (sub t0 (fx+ npos 1) n)))
                     (ar (cond ((equal ap "") (cons t 1)) ((equal ap "+") (cons t 1))
                               ((equal ap "-") (cons t -1)) (t (parse-int-strict ap))))
                     (br (if (equal bp "") (cons t 0) (parse-int-strict bp))))
@@ -496,18 +746,18 @@
 
   ;; True if space-separated class list `cls` contains token `want`.
   (def- has-class-tok? ((cls str) (want str) (i i64) (n i64)) -> bool
-    (let ((i0 (trim-lo cls i n)))
+    (let ((i0 (css/css-trim-l cls i n)))
       (if (fx>= i0 n) nil
         (let* ((sp (bytes-find-byte cls i0 32)) (j (if (fx< sp 0) n sp)))
           (if (equal (sub cls i0 j) want) t (has-class-tok? cls want (fx+ j 1) n))))))
 
   ;; Match [attr] or [attr="val"] / [attr=val] (attr <= 64 B, val <= 128 B).
   (def- match-attr-sel? ((inside str) (attrs (map str str))) -> bool
-    (let* ((t0 (trim-s inside)) (eqp (bytes-find-byte t0 0 61)))
+    (let* ((t0 (css/css-trim inside)) (eqp (bytes-find-byte t0 0 61)))
       (if (fx< eqp 0)
-        (let ((k (lower-s t0))) (and (fx> (len k) 0) (fx<= (len k) 64) (has attrs k)))
-        (let* ((k (lower-s (trim-s (sub t0 0 eqp))))
-               (v0 (trim-s (sub t0 (fx+ eqp 1) (len t0))))
+        (let ((k (bytes-ascii-downcase t0))) (and (fx> (len k) 0) (fx<= (len k) 64) (has attrs k)))
+        (let* ((k (bytes-ascii-downcase (css/css-trim (sub t0 0 eqp))))
+               (v0 (css/css-trim (sub t0 (fx+ eqp 1) (len t0))))
                (vn (len v0))
                (v (if (and (fx>= vn 2) (fx= (byte v0 0) (byte v0 (fx- vn 1)))
                            (or (fx= (byte v0 0) 34) (fx= (byte v0 0) 39)))
@@ -525,14 +775,14 @@
   ;; :nth-child(...), :not(simple) with not-depth <= 1, and tag+modifier compounds like `li:nth-child(2)`).
   (def v15-match-simple-sel? ((sel str) (tag str) (cls str) (id str) (attrs (map str str))
                               (idx i64) (cnt i64) (not-depth i64)) -> bool
-    (let* ((s (trim-s sel)) (n (len s)) (ls (lower-s s)))
+    (let* ((s (css/css-trim sel)) (n (len s)) (ls (bytes-ascii-downcase s)))
       (cond
         ((or (fx= n 0) (fx> n 192)) nil)
         ((equal ls "*") t)
         ((and (fx> n 5) (equal (sub ls 0 5) ":not(") (fx= (byte s (fx- n 1)) 41))
-         (let ((inner (trim-s (sub s 5 (fx- n 1)))))
+         (let ((inner (css/css-trim (sub s 5 (fx- n 1)))))
            (if (or (fx>= not-depth 1) (fx= (len inner) 0)
-                   (fx>= (string-find (lower-s inner) ":not(" 0) 0)
+                   (fx>= (string-find (bytes-ascii-downcase inner) ":not(" 0) 0)
                    (fx>= (bytes-find-byte inner 0 32) 0)
                    (fx>= (bytes-find-byte inner 0 62) 0))
              nil
@@ -550,9 +800,9 @@
         (t
          (let ((sp (find-comp-split s 1 n)))
            (if (fx> sp 0)
-             (and (equal (lower-s (sub s 0 sp)) (lower-s tag))
+             (and (equal (bytes-ascii-downcase (sub s 0 sp)) (bytes-ascii-downcase tag))
                   (v15-match-simple-sel? (sub s sp n) tag cls id attrs idx cnt not-depth))
-             (equal ls (lower-s tag))))))))
+             (equal ls (bytes-ascii-downcase tag))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; CSS V15 aspect-ratio & object-fit
@@ -578,11 +828,9 @@
   ;; Compute clipped [sx sy sw sh dx dy dw dh] for object-fit via canonical browser.web_v17 (`#75`).
   (def v15-object-fit-rects ((fit str) (sw i64) (sh i64) (dw i64) (dh i64)) -> (vec i64)
     (let* ((sw1 (_cu/clampi sw 1 8192)) (sh1 (_cu/clampi sh 1 8192)) (dw1 (_cu/clampi dw 1 8192)) (dh1 (_cu/clampi dh 1 8192))
-           (r (w17/v17-object-fit-rect (w17/v17-parse-object-fit fit) sw1 sh1 dw1 dh1)))
-      (if (w17/objfitrect-ok r)
-        (vec (w17/objfitrect-sx r) (w17/objfitrect-sy r) (w17/objfitrect-sw r) (w17/objfitrect-sh r)
-             (w17/objfitrect-dx r) (w17/objfitrect-dy r) (w17/objfitrect-dw r) (w17/objfitrect-dh r))
-        (vec 0 0 sw1 sh1 0 0 dw1 dh1))))
+           (r (w17/v17-object-fit-rect (w17/v17-parse-object-fit fit) sw1 sh1 dw1 dh1)) (ok (w17/objfitrect-ok r)))
+      (vec (if ok (w17/objfitrect-sx r) 0) (if ok (w17/objfitrect-sy r) 0) (if ok (w17/objfitrect-sw r) sw1) (if ok (w17/objfitrect-sh r) sh1)
+           (if ok (w17/objfitrect-dx r) 0) (if ok (w17/objfitrect-dy r) 0) (if ok (w17/objfitrect-dw r) dw1) (if ok (w17/objfitrect-dh r) dh1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unified Frame Effect / Raster / Stream-Op Budgets + Gradient & Shadow Painters
@@ -604,55 +852,35 @@
   (def- bud-upd ((b FrameBudget) (fx i64) (rp i64) (so i64) (fh bool) (rh bool) (sh bool)) -> FrameBudget
     (make-framebudget fx rp so (framebudget-shadow-boxes b) fh rh sh))
 
+  ;; True when adding `p` onto `cur` exceeds `[0, cap]` or `hit?` is already latched.
+  (def- cap-bad? ((hit? bool) (cur i64) (p i64) (cap i64)) -> bool
+    (or hit? (fx< cur 0) (fx> cur cap) (fx> p (fx- cap cur))))
+
   ;; Charge clipped pixel area + 1 stream slot to unified raster/stream cap; returns (admitted? . next-budget).
   (def v15-budget-charge-raster ((b FrameBudget) (px i64)) -> (pair bool FrameBudget)
-    (let* ((cur (framebudget-raster-px b))
-           (p (_cu/imax 0 px))
-           (so (framebudget-stream-ops b))
-           (r-bad (or (framebudget-raster-hit b) (fx< cur 0) (fx> cur (V15-MAX-RASTER-PIXELS))
-                      (fx> p (fx- (V15-MAX-RASTER-PIXELS) cur))))
-           (s-bad (and (not r-bad) (or (framebudget-stream-hit b) (fx< so 0) (fx>= so (V15-MAX-STREAM-OPS)))))
-           (nr (if (or r-bad s-bad) cur (fx+ cur p)))
-           (ns (if (or r-bad s-bad) so (fx+ so 1))))
-      (cons (not (or r-bad s-bad))
-        (bud-upd b (framebudget-fx-px b) nr ns (framebudget-fx-hit b)
-                 (or r-bad (framebudget-raster-hit b)) (or s-bad (framebudget-stream-hit b))))))
+    (let* ((cur (framebudget-raster-px b)) (p (_cu/imax 0 px)) (so (framebudget-stream-ops b))
+           (rb (cap-bad? (framebudget-raster-hit b) cur p (V15-MAX-RASTER-PIXELS)))
+           (sb (and (not rb) (or (framebudget-stream-hit b) (fx< so 0) (fx>= so (V15-MAX-STREAM-OPS)))))
+           (bad (or rb sb)))
+      (cons (not bad) (bud-upd b (framebudget-fx-px b) (if bad cur (fx+ cur p)) (if bad so (fx+ so 1))
+                               (framebudget-fx-hit b) (or rb (framebudget-raster-hit b)) (or sb (framebudget-stream-hit b))))))
 
   ;; Charge effect pixel area to MAX-V15-FX-PIXELS; returns (admitted? . next-budget).
   (def v15-budget-charge-fx ((b FrameBudget) (px i64)) -> (pair bool FrameBudget)
-    (let* ((cur (framebudget-fx-px b))
-           (p (_cu/imax 0 px))
-           (bad (or (framebudget-fx-hit b) (fx< cur 0) (fx> cur (V15-MAX-FX-PIXELS))
-                    (fx> p (fx- (V15-MAX-FX-PIXELS) cur))))
-           (nf (if bad cur (fx+ cur p))))
-      (cons (not bad)
-        (bud-upd b nf (framebudget-raster-px b) (framebudget-stream-ops b)
-                 bad (framebudget-raster-hit b) (framebudget-stream-hit b)))))
+    (let* ((cur (framebudget-fx-px b)) (p (_cu/imax 0 px))
+           (bad (cap-bad? (framebudget-fx-hit b) cur p (V15-MAX-FX-PIXELS))))
+      (cons (not bad) (bud-upd b (if bad cur (fx+ cur p)) (framebudget-raster-px b) (framebudget-stream-ops b)
+                               bad (framebudget-raster-hit b) (framebudget-stream-hit b)))))
 
-  ;; Integer square root (non-negative).
-  (def- isqrt-go ((n i64) (x i64)) -> i64
-    (if (fx<= x 0) 0
-      (let ((nx (fxshr (fx+ x (fx/ n x)) 1)))
-        (if (fx>= nx x) x (isqrt-go n nx)))))
-  (def- isqrt ((n i64)) -> i64
-    (cond ((fx<= n 0) 0) ((fx= n 1) 1) (t (isqrt-go n (fx+ (fxshr n 1) 1)))))
 
   (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64
     (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
-
-  (def- fill-u32-4! ((buf !u8-vec) (off i64) (end4 i64) (px i64)) -> !u8-vec
-    (if (fx>= off end4) buf
-      (let* (((b0 !u8-vec) (u8-vec-set-u32 buf off px))
-             ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) px))
-             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) px))
-             ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) px)))
-        (fill-u32-4! b3 (fx+ off 16) end4 px))))
 
   (def- fill-u32-1! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec
     (if (fx>= off end) buf
       (fill-u32-1! (u8-vec-set-u32 buf off px) (fx+ off 4) end px)))
 
-  ;; Fast straight-alpha blend row with hoisted `sr*sa` / `255-sa`, 2-px unrolled body, and 4-px unrolled opaque fast path.
+  ;; Fast straight-alpha blend row with hoisted `sr*sa` / `255-sa` and opaque fast path.
   (def- blend-row-alpha-tail! ((buf !u8-vec) (off i64) (end i64) (rs i64) (gs i64) (bs i64) (inv i64)) -> !u8-vec
     (if (fx>= off end) buf
       (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
@@ -661,135 +889,72 @@
              (nb (fxshr (fx* (fx+ (fx+ bs (fx* db inv)) 128) 257) 16)))
         (blend-row-alpha-tail! (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb)) (fx+ off 4) end rs gs bs inv))))
 
-  (def- blend-row-alpha! ((buf !u8-vec) (off i64) (end i64) (rs i64) (gs i64) (bs i64) (inv i64)) -> !u8-vec
-    (if (fx> (fx+ off 8) end)
-      (blend-row-alpha-tail! buf off end rs gs bs inv)
-      (let* ((dr0 (u8-vec-ref buf off)) (dg0 (u8-vec-ref buf (fx+ off 1))) (db0 (u8-vec-ref buf (fx+ off 2)))
-             (dr1 (u8-vec-ref buf (fx+ off 4))) (dg1 (u8-vec-ref buf (fx+ off 5))) (db1 (u8-vec-ref buf (fx+ off 6)))
-             (nr0 (fxshr (fx* (fx+ (fx+ rs (fx* dr0 inv)) 128) 257) 16))
-             (ng0 (fxshr (fx* (fx+ (fx+ gs (fx* dg0 inv)) 128) 257) 16))
-             (nb0 (fxshr (fx* (fx+ (fx+ bs (fx* db0 inv)) 128) 257) 16))
-             (nr1 (fxshr (fx* (fx+ (fx+ rs (fx* dr1 inv)) 128) 257) 16))
-             (ng1 (fxshr (fx* (fx+ (fx+ gs (fx* dg1 inv)) 128) 257) 16))
-             (nb1 (fxshr (fx* (fx+ (fx+ bs (fx* db1 inv)) 128) 257) 16))
-             ((b1 !u8-vec) (u8-vec-set-u32 buf off (pack-le-opaque nr0 ng0 nb0)))
-             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 4) (pack-le-opaque nr1 ng1 nb1))))
-        (blend-row-alpha! b2 (fx+ off 8) end rs gs bs inv))))
-
   (def- blend-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
     (let ((cnt (fx- x1 x)))
       (cond
         ((fx<= cnt 0) buf)
-        ((fx>= sa 255)
-         (let* ((end (fx+ off (fxshl cnt 2)))
-                (end4 (fx+ off (fxshl (fxand cnt -4) 2)))
-                (px (pack-le-opaque sr sg sb))
-                ((b1 !u8-vec) (fill-u32-4! buf off end4 px)))
-           (fill-u32-1! b1 end4 end px)))
-        (t
-         (let ((end (fx+ off (fxshl cnt 2)))
-               (inv (fx- 255 sa)))
-           (blend-row-alpha! buf off end (fx* sr sa) (fx* sg sa) (fx* sb sa) inv))))))
+        ((fx>= sa 255) (fill-u32-1! buf off (fx+ off (fxshl cnt 2)) (pack-le-opaque sr sg sb)))
+        (t (blend-row-alpha-tail! buf off (fx+ off (fxshl cnt 2)) (fx* sr sa) (fx* sg sa) (fx* sb sa) (fx- 255 sa))))))
 
+  ;; Alpha-blend solid rectangle `[x0, x1) x [y, y1)` delegating directly to `blend-rrect-rows!` (`rad = 0`).
   (def- blend-rect! ((buf !u8-vec) (bw i64) (x0 i64) (y i64) (x1 i64) (y1 i64) (rgba i64) (eff-op i64)) -> !u8-vec
-    (if (fx>= y y1) buf
-      (let* ((sa (v15-div255-exact (fx* (fxand rgba 255) (_cu/clampi eff-op 0 255))))
-             (sr (fxand (fxshr rgba 24) 255)) (sg (fxand (fxshr rgba 16) 255)) (sb (fxand (fxshr rgba 8) 255)))
-        (if (fx= sa 0) buf
-          (let (((b1 !u8-vec) (blend-row! buf (fxshl (fx+ (fx* y bw) x0) 2) x0 x1 sr sg sb sa)))
-            (blend-rect! b1 bw x0 (fx+ y 1) x1 y1 rgba eff-op))))))
+    (blend-rrect-rows! buf bw x0 y x1 y1 0 0 0 0 0
+      (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255)
+      (v15-div255-exact (fx* (fxand rgba 255) (_cu/clampi eff-op 0 255)))))
 
-  ;; Precompute 257-entry gradient LUT (`sa << 32 | pack-le-opaque(r,g,b)`) once per box -> (lut . all-opaque?).
-  (def- build-grad-lut-go ((g CssGradient) (eff-op i64) (i i64) (v !i64-vec) (all-op bool)) -> (pair i64-vec bool)
+  ;; Composite one 8-bit color channel at bit-shift `sh` for straight-alpha source-over `(col, ga)` over `(bg0, rem)` with denominator `ca`.
+  (def- ch-over ((col i64) (bg0 i64) (ga i64) (rem i64) (ca i64) (sh i64)) -> i64
+    (fx/ (fx+ (fx+ (fx* (fxand (fxshr col sh) 255) ga) (fx* (fxand (fxshr bg0 sh) 255) rem)) (fxshr ca 1)) ca))
+
+  ;; Composite raw gradient pixel `col` source-over raw solid background `bg0`, then apply element opacity `op` once -> `(sa << 32) | pack-le-opaque(r,g,b)`.
+  (def- grad-over-bg ((col i64) (bg0 i64) (op i64)) -> i64
+    (let ((ga (fxand col 255)) (ba (fxand bg0 255)))
+      (if (or (fx= ba 0) (fx>= ga 255) (fx= ga 0))
+        (let ((src (if (fx= ga 0) bg0 col)) (a (if (fx= ga 0) ba ga)))
+          (fxor (fxshl (v15-div255-exact (fx* a op)) 32)
+                (pack-le-opaque (fxand (fxshr src 24) 255) (fxand (fxshr src 16) 255) (fxand (fxshr src 8) 255))))
+        (let* ((rem (v15-div255-exact (fx* ba (fx- 255 ga)))) (ca (fx+ ga rem)))
+          (fxor (fxshl (v15-div255-exact (fx* ca op)) 32)
+                (pack-le-opaque (ch-over col bg0 ga rem ca 24) (ch-over col bg0 ga rem ca 16) (ch-over col bg0 ga rem ca 8)))))))
+
+  ;; Precompute 257-entry gradient LUT (`sa << 32 | pack-le-opaque(r,g,b)`) composited over raw `bg0` before applying `eff-op` once -> (lut . all-opaque?).
+  (def- build-grad-lut-go ((g CssGradient) (bg0 i64) (eff-op i64) (i i64) (v !i64-vec) (all-op bool)) -> (pair i64-vec bool)
     (if (fx> i 256)
       (cons v all-op)
       (let* ((t0 (fxshr (fx+ (fx* i 1000) 128) 8))
-             (col (v15-grad-sample g t0))
-             (sa (v15-div255-exact (fx* (fxand col 255) eff-op)))
-             (sr (fxand (fxshr col 24) 255)) (sg (fxand (fxshr col 16) 255)) (sb (fxand (fxshr col 8) 255))
-             (ent (fxor (fxshl sa 32) (pack-le-opaque sr sg sb))))
-        (build-grad-lut-go g eff-op (fx+ i 1) (i64-vec-set v i ent) (and all-op (fx>= sa 255))))))
+             (ent (grad-over-bg (v15-grad-sample g t0) bg0 eff-op)))
+        (build-grad-lut-go g bg0 eff-op (fx+ i 1) (i64-vec-set v i ent) (and all-op (fx>= (fxand (fxshr ent 32) 255) 255))))))
 
-  ;; 4-px unrolled zero-branch opaque DDA row when t-q16 stays in [0, 256<<16] across the entire span!
-  (def- grad-dda-opaque-4! ((buf !u8-vec) (off i64) (end4 i64) (t0 i64) (dt i64) (lut i64-vec)) -> !u8-vec
-    (if (fx>= off end4) buf
-      (let* ((t1 (fx+ t0 dt)) (t2 (fx+ t1 dt)) (t3 (fx+ t2 dt))
-             (p0 (fxand (at lut (fxshr t0 16)) 4294967295))
-             (p1 (fxand (at lut (fxshr t1 16)) 4294967295))
-             (p2 (fxand (at lut (fxshr t2 16)) 4294967295))
-             (p3 (fxand (at lut (fxshr t3 16)) 4294967295))
-             ((b0 !u8-vec) (u8-vec-set-u32 buf off p0))
-             ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) p1))
-             ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) p2))
-             ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) p3)))
-        (grad-dda-opaque-4! b3 (fx+ off 16) end4 (fx+ t3 dt) dt lut))))
+  ;; True when `(bw, bh)` and rectangle `(x, y, w, h)` fit safely within `lim` and framebuffer byte length `buf-len`.
+  (def- fb-bounds-ok? ((buf-len i64) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (lim i64)) -> bool
+    (and (fx> bw 0) (fx<= bw 4096) (fx> bh 0) (fx<= bh 4096) (fx> w 0) (fx<= w lim) (fx> h 0) (fx<= h lim)
+         (fx>= x (fx- 0 lim)) (fx<= x lim) (fx>= y (fx- 0 lim)) (fx<= y lim) (fx>= buf-len (fxshl (fx* bw bh) 2))))
 
-  ;; Zero-division Q16 DDA opaque linear-gradient row: 4-px unrolled branchless fast path + clamped tail.
-  (def- grad-dda-opaque-1! ((buf !u8-vec) (off i64) (end i64) (t-q16 i64) (dt-dx i64) (lut i64-vec)) -> !u8-vec
-    (if (fx>= off end) buf
-      (let ((px (fxand (at lut (_cu/clampi (fxshr t-q16 16) 0 256)) 4294967295)))
-        (grad-dda-opaque-1! (u8-vec-set-u32 buf off px) (fx+ off 4) end (fx+ t-q16 dt-dx) dt-dx lut))))
-
-  (def- grad-dda-opaque-row! ((buf !u8-vec) (off i64) (end i64) (t-q16 i64) (dt-dx i64) (lut i64-vec)) -> !u8-vec
-    (let* ((cnt (fxshr (fx- end off) 2))
-           (t-end (fx+ t-q16 (fx* (_cu/imax 0 (fx- cnt 1)) dt-dx))))
-      (if (and (fx>= cnt 4) (fx>= t-q16 0) (fx<= t-q16 16777216) (fx>= t-end 0) (fx<= t-end 16777216))
-        (let* ((cnt4 (fxand cnt -4))
-               (end4 (fx+ off (fxshl cnt4 2)))
-               ((b1 !u8-vec) (grad-dda-opaque-4! buf off end4 t-q16 dt-dx lut)))
-          (grad-dda-opaque-1! b1 end4 end (fx+ t-q16 (fx* cnt4 dt-dx)) dt-dx lut))
-        (grad-dda-opaque-1! buf off end t-q16 dt-dx lut))))
-
+  ;; Blend one packed LUT gradient pixel entry at byte offset `off` via shared `blend-row-alpha-tail!`.
   (def- blend-ent-px! ((buf !u8-vec) (off i64) (ent i64)) -> !u8-vec
     (let ((sa (fxand (fxshr ent 32) 255)))
       (cond
         ((fx= sa 0) buf)
         ((fx>= sa 255) (u8-vec-set-u32 buf off (fxand ent 4294967295)))
-        (t
-         (let* ((sr (fxand ent 255)) (sg (fxand (fxshr ent 8) 255)) (sb (fxand (fxshr ent 16) 255))
-                (inv (fx- 255 sa))
-                (nr (fxshr (fx* (fx+ (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv)) 128) 257) 16))
-                (ng (fxshr (fx* (fx+ (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 128) 257) 16))
-                (nb (fxshr (fx* (fx+ (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 128) 257) 16)))
-           (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb)))))))
+        (t (blend-row-alpha-tail! buf off (fx+ off 4) (fx* (fxand ent 255) sa) (fx* (fxand (fxshr ent 8) 255) sa) (fx* (fxand (fxshr ent 16) 255) sa) (fx- 255 sa))))))
 
-  ;; Zero-division Q16 DDA translucent linear-gradient row using precomputed LUT.
-  (def- grad-dda-alpha-row! ((buf !u8-vec) (off i64) (end i64) (t-q16 i64) (dt-dx i64) (lut i64-vec)) -> !u8-vec
+  ;; Store or alpha-blend one precomputed LUT pixel entry `ent` at `off` (shared by linear & radial gradient row loops).
+  (def- store-ent! ((buf !u8-vec) (off i64) (ent i64) (all-op bool)) -> !u8-vec
+    (if all-op (u8-vec-set-u32 buf off (fxand ent 4294967295)) (blend-ent-px! buf off ent)))
+
+  ;; Zero-division Q16 DDA linear-gradient row using precomputed LUT (opaque fast store or straight-alpha blend).
+  (def- grad-dda-row! ((buf !u8-vec) (off i64) (end i64) (t-q16 i64) (dt-dx i64) (lut i64-vec) (all-op bool)) -> !u8-vec
     (if (fx>= off end) buf
-      (grad-dda-alpha-row! (blend-ent-px! buf off (at lut (_cu/clampi (fxshr t-q16 16) 0 256)))
-        (fx+ off 4) end (fx+ t-q16 dt-dx) dt-dx lut)))
-
-  (def- grad-dda-rows! ((buf !u8-vec) (bw i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
-                        (t-row i64) (dt-dx i64) (dt-dy i64) (lut i64-vec) (all-op bool)) -> !u8-vec
-    (if (fx>= y y1) buf
-      (let* ((off (fxshl (fx+ (fx* y bw) x0) 2))
-             (end (fx+ off (fxshl (fx- x1 x0) 2)))
-             ((b1 !u8-vec)
-              (cond
-                ((fx= dt-dx 0)
-                 (let* ((ent (at lut (_cu/clampi (fxshr t-row 16) 0 256)))
-                        (sa (fxand (fxshr ent 32) 255)))
-                   (if (fx= sa 0) buf
-                     (blend-row! buf off x0 x1 (fxand ent 255) (fxand (fxshr ent 8) 255) (fxand (fxshr ent 16) 255) sa))))
-                (all-op (grad-dda-opaque-row! buf off end t-row dt-dx lut))
-                (t (grad-dda-alpha-row! buf off end t-row dt-dx lut)))))
-        (grad-dda-rows! b1 bw x0 x1 (fx+ y 1) y1 (fx+ t-row dt-dy) dt-dx dt-dy lut all-op))))
+      (grad-dda-row! (store-ent! buf off (i64-vec-ref lut (_cu/clampi (fxshr t-q16 16) 0 256)) all-op)
+        (fx+ off 4) end (fx+ t-q16 dt-dx) dt-dx lut all-op)))
 
   ;; LUT-accelerated radial gradient row using Q16 reciprocals (exact for boxes up to 32,768+ px, zero underflow).
   (def- grad-rad-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (cx i64) (ny2 i64) (inv-rx i64)
                        (lut i64-vec) (all-op bool)) -> !u8-vec
     (if (fx>= x x1) buf
-      (let* ((nx (fxshr (fx* (fx- x cx) inv-rx) 16))
-             (ent (at lut (_cu/clampi (isqrt (fx+ (fx* nx nx) ny2)) 0 256)))
-             ((b1 !u8-vec) (if all-op (u8-vec-set-u32 buf off (fxand ent 4294967295)) (blend-ent-px! buf off ent))))
-        (grad-rad-row! b1 (fx+ off 4) (fx+ x 1) x1 cx ny2 inv-rx lut all-op))))
-
-  (def- grad-rad-rows! ((buf !u8-vec) (bw i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
-                        (cx i64) (cy i64) (inv-rx i64) (inv-ry i64) (lut i64-vec) (all-op bool)) -> !u8-vec
-    (if (fx>= y y1) buf
-      (let* ((ny (fxshr (fx* (fx- y cy) inv-ry) 16))
-             ((b1 !u8-vec) (grad-rad-row! buf (fxshl (fx+ (fx* y bw) x0) 2) x0 x1 cx (fx* ny ny) inv-rx lut all-op)))
-        (grad-rad-rows! b1 bw x0 x1 (fx+ y 1) y1 cx cy inv-rx inv-ry lut all-op))))
+      (let ((nx (fxshr (fx* (fx- x cx) inv-rx) 16)))
+        (grad-rad-row! (store-ent! buf off (i64-vec-ref lut (_cu/clampi (w17/v17-isqrt (fx+ (fx* nx nx) ny2)) 0 256)) all-op)
+          (fx+ off 4) (fx+ x 1) x1 cx ny2 inv-rx lut all-op))))
 
   (def- sin-q12-0-180 ((d i64)) -> i64
     (let* ((a (if (fx> d 90) (fx- 180 d) d)) (p (fx* a (fx- 180 a))) (den (fx- 40500 p)))
@@ -798,82 +963,141 @@
     (let* ((m (fxmod deg 360)) (d (if (fx< m 0) (fx+ m 360) m)))
       (if (fx<= d 180) (sin-q12-0-180 d) (fx- 0 (sin-q12-0-180 (fx- d 180))))))
 
-  (def- grad-rows! ((buf !u8-vec) (bw i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
-                    (bx i64) (by i64) (gw i64) (gh i64) (g CssGradient) (eff-op i64)) -> !u8-vec
-    (let* ((lp (build-grad-lut-go g eff-op 0 (i64-vec-make 257 0) t))
-           (lut (car lp)) (all-op (cdr lp))
-           (full 16777216)) ;; 256 << 16
-      (if (fx= (cssgradient-kind g) 1)
-        (let ((ang (cssgradient-angle g)))
-          (if (or (fx= ang 0) (fx= ang 45) (fx= ang 90) (fx= ang 135)
-                  (fx= ang 180) (fx= ang 225) (fx= ang 270) (fx= ang 315))
-            (let* ((sx (fx/ full gw)) (sy (fx/ full gh))
-                   (hx (fxshr sx 1)) (hy (fxshr sy 1))
-                   (dt-dx (cond ((fx= ang 90) sx) ((fx= ang 270) (fx- 0 sx))
-                                ((or (fx= ang 45) (fx= ang 135)) hx)
-                                ((or (fx= ang 225) (fx= ang 315)) (fx- 0 hx)) (t 0)))
-                   (dt-dy (cond ((fx= ang 0) (fx- 0 sy)) ((or (fx= ang 90) (fx= ang 270)) 0)
-                                ((or (fx= ang 45) (fx= ang 315)) (fx- 0 hy))
-                                ((or (fx= ang 135) (fx= ang 225)) hy) (t sy)))
-                   (t-origin (cond ((or (fx= ang 0) (fx= ang 270) (fx= ang 315)) full)
-                                   ((or (fx= ang 45) (fx= ang 225)) (fxshr full 1)) (t 0)))
-                   (t-start (fx+ t-origin (fx+ (fx* (fx- x0 bx) dt-dx) (fx* (fx- y0 by) dt-dy)))))
-              (grad-dda-rows! buf bw x0 x1 y0 y1 t-start dt-dx dt-dy lut all-op))
-            (let* ((dx (sin-q12 ang)) (dy (fx- 0 (sin-q12 (fx+ ang 90))))
-                   (span (_cu/imax 1 (fx+ (fx* gw (_cu/iabs dx)) (fx* gh (_cu/iabs dy)))))
-                   (dt-dx (fx/ (fxshl dx 24) span)) (dt-dy (fx/ (fxshl dy 24) span))
-                   (mx (fx+ bx (fxshr gw 1))) (my (fx+ by (fxshr gh 1)))
-                   (t-start (fx+ 8388608 (fx+ (fx* (fx- x0 mx) dt-dx) (fx* (fx- y0 my) dt-dy)))))
-              (grad-dda-rows! buf bw x0 x1 y0 y1 t-start dt-dx dt-dy lut all-op))))
-        (let* ((rx (_cu/imax 1 (fxshr gw 1))) (ry (_cu/imax 1 (fxshr gh 1)))
-               (inv-rx (fx/ 16777216 rx)) (inv-ry (fx/ 16777216 ry)))
-          (grad-rad-rows! buf bw x0 x1 y0 y1 (fx+ bx rx) (fx+ by ry) inv-rx inv-ry lut all-op)))))
+  ;; Canonical Q16 linear-gradient DDA parameters `(t-start . (dt-dx . dt-dy))` at box-local `(dx0, dy0)` in `(gw x gh)`.
+  (def- grad-lin-dda ((ang i64) (gw i64) (gh i64) (dx0 i64) (dy0 i64)) -> (pair i64 (pair i64 i64))
+    (let ((full 16777216))
+      (if (and (fx>= ang 0) (fx< ang 360) (fx= (fxmod ang 45) 0))
+        (let* ((k (fx/ ang 45)) (sx (fx/ full gw)) (sy (fx/ full gh))
+               (dx-c (fx- (byte "23432101" k) 50)) (dy-c (fx- (byte "01234321" k) 50)) (og-c (fx- (byte "21000122" k) 48))
+               (dt-dx (fx/ (fx* sx dx-c) 2)) (dt-dy (fx/ (fx* sy dy-c) 2)) (t-org (fx* (fxshr full 1) og-c)))
+          (cons (fx+ t-org (fx+ (fx* dx0 dt-dx) (fx* dy0 dt-dy))) (cons dt-dx dt-dy)))
+        (let* ((dx (sin-q12 ang)) (dy (fx- 0 (sin-q12 (fx+ ang 90))))
+               (span (_cu/imax 1 (fx+ (fx* gw (_cu/iabs dx)) (fx* gh (_cu/iabs dy)))))
+               (dt-dx (fx/ (fxshl dx 24) span)) (dt-dy (fx/ (fxshl dy 24) span)))
+          (cons (fx+ 8388608 (fx+ (fx* (fx- dx0 (fxshr gw 1)) dt-dx) (fx* (fx- dy0 (fxshr gh 1)) dt-dy))) (cons dt-dx dt-dy))))))
+
+  ;; Clamped horizontal span `(rx0 . rx1)` for rounded-rect row `y` inside `[x0, x1)` and box `[bx, bx+gw)`.
+  (def- rrect-xspan ((x0 i64) (x1 i64) (y i64) (bx i64) (by i64) (gw i64) (gh i64) (rad i64)) -> (pair i64 i64)
+    (let ((ins (if (fx<= rad 1) 0 (v15-rrect-row-inset (fx- y by) gh rad))))
+      (if (fx= ins 0) (cons x0 x1) (cons (_cu/imax x0 (fx+ bx ins)) (_cu/imin x1 (fx- (fx+ bx gw) ins))))))
+
+  ;; Single-pass DDA rows (with optional rounded-corner inset when `rad > 1`): reuses one 257-entry LUT across all rows.
+  (def- grad-dda-rrect-rows! ((buf !u8-vec) (bw i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
+                              (bx i64) (by i64) (gw i64) (gh i64) (rad i64)
+                              (t-row i64) (dt-dx i64) (dt-dy i64) (lut i64-vec) (all-op bool)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let* ((sp (rrect-xspan x0 x1 y bx by gw gh rad)) (rx0 (car sp)) (rx1 (cdr sp))
+             ((b1 !u8-vec)
+              (if (fx<= rx1 rx0) buf
+                (let* ((off (fxshl (fx+ (fx* y bw) rx0) 2))
+                       (end (fx+ off (fxshl (fx- rx1 rx0) 2)))
+                       (t-cur (if (fx= rx0 x0) t-row (fx+ t-row (fx* (fx- rx0 x0) dt-dx)))))
+                  (cond
+                    ((fx= dt-dx 0)
+                     (let* ((ent (i64-vec-ref lut (_cu/clampi (fxshr t-cur 16) 0 256)))
+                            (sa (fxand (fxshr ent 32) 255)))
+                       (if (fx= sa 0) buf
+                         (blend-row! buf off rx0 rx1 (fxand ent 255) (fxand (fxshr ent 8) 255) (fxand (fxshr ent 16) 255) sa))))
+                    (t (grad-dda-row! buf off end t-cur dt-dx lut all-op)))))))
+        (grad-dda-rrect-rows! b1 bw x0 x1 (fx+ y 1) y1 bx by gw gh rad (fx+ t-row dt-dy) dt-dx dt-dy lut all-op))))
+
+  ;; Single-pass radial rows (with optional rounded-corner inset when `rad > 1`): reuses one 257-entry LUT across all rows.
+  (def- grad-rad-rrect-rows! ((buf !u8-vec) (bw i64) (x0 i64) (x1 i64) (y i64) (y1 i64)
+                              (bx i64) (by i64) (gw i64) (gh i64) (rad i64)
+                              (cx i64) (cy i64) (inv-rx i64) (inv-ry i64) (lut i64-vec) (all-op bool)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let* ((sp (rrect-xspan x0 x1 y bx by gw gh rad)) (rx0 (car sp)) (rx1 (cdr sp))
+             ((b1 !u8-vec)
+              (if (fx<= rx1 rx0) buf
+                (let ((ny (fxshr (fx* (fx- y cy) inv-ry) 16)))
+                  (grad-rad-row! buf (fxshl (fx+ (fx* y bw) rx0) 2) rx0 rx1 cx (fx* ny ny) inv-rx lut all-op)))))
+        (grad-rad-rrect-rows! b1 bw x0 x1 (fx+ y 1) y1 bx by gw gh rad cx cy inv-rx inv-ry lut all-op))))
+
+  ;; Single-pass rounded-corner solid fallback rows (for budget-downgraded rounded gradients).
+  (def- blend-rrect-rows! ((buf !u8-vec) (bw i64) (x0 i64) (y i64) (x1 i64) (y1 i64)
+                           (bx i64) (by i64) (gw i64) (gh i64) (rad i64)
+                           (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+    (if (or (fx>= y y1) (fx= sa 0)) buf
+      (let* ((sp (rrect-xspan x0 x1 y bx by gw gh rad)) (rx0 (car sp)) (rx1 (cdr sp))
+             ((b1 !u8-vec) (if (fx<= rx1 rx0) buf (blend-row! buf (fxshl (fx+ (fx* y bw) rx0) 2) rx0 rx1 sr sg sb sa))))
+        (blend-rrect-rows! b1 bw x0 (fx+ y 1) x1 y1 bx by gw gh rad sr sg sb sa))))
+
+  ;; Paint clipped CSS gradient composited over raw `bg0` before applying element opacity `eff-op` once (rounded corners `rad0`, 1 LUT per box).
+  (def v15-paint-gradient-rrect-bg! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rad0 i64)
+                                     (g CssGradient) (bg0 i64) (eff-op i64) (use-fx? bool)
+                                     (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
+    (if (not (fb-bounds-ok? (u8-vec-len buf) bw bh x y w h 1048576))
+      buf
+      (let* ((cx0 (_cu/clampi rx0 0 bw)) (cy0 (_cu/clampi ry0 0 bh))
+             (cx1 (_cu/clampi rx1 cx0 bw)) (cy1 (_cu/clampi ry1 cy0 bh))
+             (x0 (_cu/clampi x cx0 cx1)) (y0 (_cu/clampi y cy0 cy1))
+             (x1 (_cu/clampi (fx+ x w) cx0 cx1)) (y1 (_cu/clampi (fx+ y h) cy0 cy1))
+             (op (_cu/clampi eff-op 0 255))
+             (rad (_cu/imin (_cu/imax 0 rad0) (_cu/imin (fxshr w 1) (fxshr h 1)))))
+        (cond
+          ((or (fx<= x1 x0) (fx<= y1 y0)) buf)
+          (use-fx?
+           (let* ((gw (_cu/imax 1 w)) (gh (_cu/imax 1 h))
+                  (lp (build-grad-lut-go g bg0 op 0 (i64-vec-make 257 0) t)) (lut (car lp)) (all-op (cdr lp)))
+             (if (fx= (cssgradient-kind g) 1)
+               (let ((d (grad-lin-dda (cssgradient-angle g) gw gh (fx- x0 x) (fx- y0 y))))
+                 (grad-dda-rrect-rows! buf bw x0 x1 y0 y1 x y gw gh rad (car d) (car (cdr d)) (cdr (cdr d)) lut all-op))
+               (let* ((rx (_cu/imax 1 (fxshr gw 1))) (ry (_cu/imax 1 (fxshr gh 1))))
+                 (grad-rad-rrect-rows! buf bw x0 x1 y0 y1 x y gw gh rad (fx+ x rx) (fx+ y ry) (fx/ 16777216 rx) (fx/ 16777216 ry) lut all-op)))))
+          (t
+           (let ((st (cssgradient-stops g)))
+             (if (fx<= (len st) 0) buf
+               (let ((ent (grad-over-bg (cssgradstop-rgba (at-gs st 0)) bg0 op)))
+                 (blend-rrect-rows! buf bw x0 y0 x1 y1 x y w h rad
+                   (fxand ent 255) (fxand (fxshr ent 8) 255) (fxand (fxshr ent 16) 255) (fxand (fxshr ent 32) 255))))))))))
+
+  ;; Paint clipped CSS gradient with optional rounded corners (`rad0` in device px) in ONE pass (1 LUT build per box).
+  (def v15-paint-gradient-rrect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rad0 i64)
+                                  (g CssGradient) (eff-op i64) (use-fx? bool)
+                                  (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
+    (v15-paint-gradient-rrect-bg! buf bw bh x y w h rad0 g 0 eff-op use-fx? rx0 ry0 rx1 ry1))
 
   ;; Paint gradient using full box geometry `(x y w h)` while strictly clipping drawn pixels to `[rx0..rx1) x [ry0..ry1)`!
   (def v15-paint-gradient-clip! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                                  (g CssGradient) (eff-op i64) (use-fx? bool)
                                  (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
-    (if (or (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096)
-            (fx<= w 0) (fx> w 1048576) (fx<= h 0) (fx> h 1048576)
-            (fx< x -1048576) (fx> x 1048576) (fx< y -1048576) (fx> y 1048576)
-            (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
-      buf
-      (let* ((cx0 (_cu/clampi rx0 0 bw))
-             (cy0 (_cu/clampi ry0 0 bh))
-             (cx1 (_cu/clampi rx1 cx0 bw))
-             (cy1 (_cu/clampi ry1 cy0 bh))
-             (x0 (_cu/clampi x cx0 cx1))
-             (y0 (_cu/clampi y cy0 cy1))
-             (x1 (_cu/clampi (fx+ x w) cx0 cx1))
-             (y1 (_cu/clampi (fx+ y h) cy0 cy1))
-             (op (_cu/clampi eff-op 0 255)))
-        (cond
-          ((or (fx<= x1 x0) (fx<= y1 y0)) buf)
-          (use-fx?
-           (grad-rows! buf bw x0 y0 x1 y1 x y (_cu/imax 1 w) (_cu/imax 1 h) g op))
-          (t
-           (let ((st (cssgradient-stops g)))
-             (if (fx<= (len st) 0)
-               buf
-               (blend-rect! buf bw x0 y0 x1 y1 (cssgradstop-rgba (at st 0)) op))))))))
+    (v15-paint-gradient-rrect! buf bw bh x y w h 0 g eff-op use-fx? rx0 ry0 rx1 ry1))
+
+  ;; Horizontal inset (device px) on 0-based row `ry` of a rounded rect of height `hh` and corner radius `rad`.
+  (def v15-rrect-row-inset ((ry i64) (hh i64) (rad i64)) -> i64
+    (let ((dy (cond ((fx< ry rad) (fx- rad ry)) ((fx>= ry (fx- hh rad)) (fx+ (fx- ry (fx- hh rad)) 1)) (t 0))))
+      (if (fx= dy 0) 0 (fx- rad (w17/v17-isqrt (_cu/imax 0 (fx- (fx* rad rad) (fx* dy dy))))))))
+
+  ;; Exact straight-alpha (0..255) of gradient `g` at box-local device pixel `(lx, ly)` in `(gw x gh)` with `eff-op`.
+  ;; Mirrors `grad-rows-rrect!` + `build-grad-lut-go` bit-for-bit with zero allocation.
+  (def v15-gradient-alpha-at ((g CssGradient) (eff-op i64) (gw0 i64) (gh0 i64) (lx i64) (ly i64)) -> i64
+    (let* ((gw (_cu/imax 1 gw0)) (gh (_cu/imax 1 gh0)) (op (_cu/clampi eff-op 0 255))
+           (li (if (fx= (cssgradient-kind g) 1)
+                 (_cu/clampi (fxshr (car (grad-lin-dda (cssgradient-angle g) gw gh lx ly)) 16) 0 256)
+                 (let* ((rx (_cu/imax 1 (fxshr gw 1))) (ry (_cu/imax 1 (fxshr gh 1)))
+                        (nx (fxshr (fx* (fx- lx rx) (fx/ 16777216 rx)) 16))
+                        (ny (fxshr (fx* (fx- ly ry) (fx/ 16777216 ry)) 16)))
+                   (_cu/clampi (w17/v17-isqrt (fx+ (fx* nx nx) (fx* ny ny))) 0 256))))
+           (col (v15-grad-sample g (fxshr (fx+ (fx* li 1000) 128) 8))))
+      (v15-div255-exact (fx* (fxand col 255) op))))
 
   ;; Paint clipped CSS gradient (when `use-fx?` is true) or stop-0 solid fallback into RGBA buf (caller charges budgets).
   (def v15-paint-gradient! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                             (g CssGradient) (eff-op i64) (use-fx? bool)) -> !u8-vec
     (v15-paint-gradient-clip! buf bw bh x y w h g eff-op use-fx? 0 0 bw bh))
 
+  ;; Blend non-empty strip `[x0..x1)x[y0..y1)` with opaque-opacity `rgba` (shared by `blend-frame-strips!`).
+  (def- bstrip! ((buf !u8-vec) (bw i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
+    (if (and (fx< x0 x1) (fx< y0 y1)) (blend-rect! buf bw x0 y0 x1 y1 rgba 255) buf))
+
   ;; Paint 4 disjoint rectangular border strips between inner rect `[ix0..ix1)x[iy0..iy1)` and outer `[ox0..ox1)x[oy0..oy1)`.
   (def- blend-frame-strips! ((buf !u8-vec) (bw i64) (ox0 i64) (oy0 i64) (ox1 i64) (oy1 i64)
                              (ix0 i64) (iy0 i64) (ix1 i64) (iy1 i64) (rgba i64)) -> !u8-vec
-    (let* ((t1 (_cu/imin oy1 iy0))
-           ((b1 !u8-vec) (if (and (fx< ox0 ox1) (fx< oy0 t1)) (blend-rect! buf bw ox0 oy0 ox1 t1 rgba 255) buf))
-           (bt0 (_cu/imax oy0 iy1))
-           ((b2 !u8-vec) (if (and (fx< ox0 ox1) (fx< bt0 oy1)) (blend-rect! b1 bw ox0 bt0 ox1 oy1 rgba 255) b1))
-           (my0 (_cu/imax oy0 iy0)) (my1 (_cu/imin oy1 iy1))
-           (lx1 (_cu/imin ox1 ix0))
-           ((b3 !u8-vec) (if (and (fx< ox0 lx1) (fx< my0 my1)) (blend-rect! b2 bw ox0 my0 lx1 my1 rgba 255) b2))
-           (rx0 (_cu/imax ox0 ix1)))
-      (if (and (fx< rx0 ox1) (fx< my0 my1)) (blend-rect! b3 bw rx0 my0 ox1 my1 rgba 255) b3)))
+    (let* ((my0 (_cu/imax oy0 iy0)) (my1 (_cu/imin oy1 iy1))
+           ((b1 !u8-vec) (bstrip! buf bw ox0 oy0 ox1 (_cu/imin oy1 iy0) rgba))
+           ((b2 !u8-vec) (bstrip! b1 bw ox0 (_cu/imax oy0 iy1) ox1 oy1 rgba))
+           ((b3 !u8-vec) (bstrip! b2 bw ox0 my0 (_cu/imin ox1 ix0) my1 rgba)))
+      (bstrip! b3 bw (_cu/imax ox0 ix1) my0 ox1 my1 rgba)))
 
   ;; Exact 1-pass disjoint-ring box-shadow painter with optional opaque-box interior hole `[hx0..hx1)x[hy0..hy1)`
   ;; so pixels strictly covered by the immediately painted opaque casting card are never blended redundantly.
@@ -911,10 +1135,7 @@
                             (sh CssShadow) (eff-op i64)
                             (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)
                             (hx0 i64) (hy0 i64) (hx1 i64) (hy1 i64)) -> !u8-vec
-    (if (or (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096)
-            (fx<= w 0) (fx> w 1073741824) (fx<= h 0) (fx> h 1073741824)
-            (fx< x -1073741824) (fx> x 1073741824) (fx< y -1073741824) (fx> y 1073741824)
-            (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
+    (if (not (fb-bounds-ok? (u8-vec-len buf) bw bh x y w h 1073741824))
       buf
       (let* ((cx0 (_cu/clampi rx0 0 bw))
              (cy0 (_cu/clampi ry0 0 bh))
@@ -932,29 +1153,12 @@
           buf
           (let* ((bl (_cu/clampi (cssshadow-blur sh) 0 16))
                  (nr (if (fx= bl 0) 1 (_cu/imin 8 (_cu/imax 2 (fxshr bl 1)))))
-                 (col (cssshadow-rgba sh)))
+                 (col0 (cssshadow-rgba sh)) (col (if (fx< col0 0) 255 col0)))
             (if (cssshadow-inset sh)
-              (let ((x0 (_cu/clampi x cx0 cx1))
-                    (y0 (_cu/clampi y cy0 cy1))
-                    (x1 (_cu/clampi (fx+ x w) cx0 cx1))
-                    (y1 (_cu/clampi (fx+ y h) cy0 cy1)))
-                (cond
-                  ((or (fx<= x1 x0) (fx<= y1 y0)) buf)
-                  ((and (fx= ox 0) (fx= oy 0) (fx= bl 0) (fx= sp 0))
-                   (blend-rect! buf bw x0 y0 x1 y1 col op))
-                  (t
-                   (let* ((t-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 oy) bl) sp)))
-                          (b-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 (fx- 0 oy)) bl) sp)))
-                          (l-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 ox) bl) sp)))
-                          (r-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 (fx- 0 ox)) bl) sp)))
-                          (ix0 (_cu/clampi (fx+ x l-w) x0 x1)) (iy0 (_cu/clampi (fx+ y t-w) y0 y1))
-                          (ix1 (_cu/clampi (fx- (fx+ x w) r-w) ix0 x1)) (iy1 (_cu/clampi (fx- (fx+ y h) b-w) iy0 y1))
-                          (sa (v15-div255-exact (fx* (fxand col 255) op)))
-                          (rcol (fxor (fxand col -256) sa)))
-                     (if (fx<= sa 0) buf
-                       (blend-frame-strips! buf bw x0 y0 x1 y1 ix0 iy0 ix1 iy1 rcol))))))
-              (shadow-bands-go! buf bw cx0 cy0 cx1 cy1 sx sy sw shh hx0 hy0 hx1 hy1
-                (fx- nr 1) nr bl (fxand col -256) (fxand col 255) op 255)))))))
+              (paint-inset-one! buf bw x y w h 0 sh op cx0 cy0 cx1 cy1)
+              (if (or (fx= (fxand col 255) 0) (fx= op 0) (and (fx= ox 0) (fx= oy 0) (fx= bl 0) (fx<= sp 0))) buf
+                (shadow-bands-go! buf bw cx0 cy0 cx1 cy1 sx sy sw shh hx0 hy0 hx1 hy1
+                  (fx- nr 1) nr bl (fxand col -256) (fxand col 255) op 255))))))))
 
   (def v15-paint-shadow-clip! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                                (sh CssShadow) (eff-op i64)
@@ -977,7 +1181,7 @@
   (def v15-paint-shadows-clip! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
                                 (shs (list CssShadow)) (eff-op i64)
                                 (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
-    (paint-sh-list-go! buf bw bh x y w h (reverse shs) eff-op rx0 ry0 rx1 ry1 0 0 0 0))
+    (v15-paint-shadows-hollow! buf bw bh x y w h shs eff-op rx0 ry0 rx1 ry1 0 0 0 0))
 
   ;; Hollow-core multi-shadow painter skipping interior `[hx0..hx1)x[hy0..hy1)` overwritten by an opaque casting card.
   (def v15-paint-shadows-hollow! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
@@ -1000,10 +1204,7 @@
     (paint-sh-list-go! buf bw bh x y w h (reverse (filter-sh-mode shs want-inset nil)) eff-op rx0 ry0 rx1 ry1 hx0 hy0 hx1 hy1))
 
   ;; Per-row circular corner inset for rounded inset-shadow clipping (never bleeds square corners past `border-radius`).
-  (def- rrect-row-inset ((ry i64) (hh i64) (rad i64)) -> i64
-    (if (fx<= rad 1) 0
-      (let ((dy (cond ((fx< ry rad) (fx- rad ry)) ((fx>= ry (fx- hh rad)) (fx+ (fx- ry (fx- hh rad)) 1)) (t 0))))
-        (if (fx= dy 0) 0 (fx- rad (isqrt (_cu/imax 0 (fx- (fx* rad rad) (fx* dy dy)))))))))
+  (def- rrect-row-inset ((ry i64) (hh i64) (rad i64)) -> i64 (if (fx<= rad 1) 0 (v15-rrect-row-inset ry hh rad)))
 
   (def- paint-inset-rrect-rows! ((buf !u8-vec) (bw i64) (x i64) (y i64) (w i64) (h i64) (rad i64)
                                  (ix0 i64) (iy0 i64) (ix1 i64) (iy1 i64)
@@ -1025,37 +1226,35 @@
                    (if (fx< r0 lx1) (blend-row! ba (fxshl (fx+ (fx* ry bw) r0) 2) r0 lx1 sr sg sb sa) ba))))))
         (paint-inset-rrect-rows! b1 bw x y w h rad ix0 iy0 ix1 iy1 cx0 cx1 (fx+ ry 1) ry1 sr sg sb sa))))
 
+  ;; Paint one inset shadow clipped inside rounded box `(x, y, w, h, rad)` (shared by `paint-shadow-core!` and `paint-inset-rrect-go!`).
+  (def- paint-inset-one! ((buf !u8-vec) (bw i64) (x i64) (y i64) (w i64) (h i64) (rad i64)
+                           (sh CssShadow) (eff-op i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (let* ((col0 (cssshadow-rgba sh)) (col (if (fx< col0 0) 255 col0)) (sa (v15-div255-exact (fx* (fxand col 255) eff-op)))
+           (ox (_cu/clampi (cssshadow-ox sh) -128 128)) (oy (_cu/clampi (cssshadow-oy sh) -128 128))
+           (bl (_cu/clampi (cssshadow-blur sh) 0 16)) (sp (_cu/clampi (cssshadow-spread sh) -64 64))
+           (x0 (_cu/clampi x cx0 cx1)) (y0 (_cu/clampi y cy0 cy1))
+           (x1 (_cu/clampi (fx+ x w) cx0 cx1)) (y1 (_cu/clampi (fx+ y h) cy0 cy1)))
+      (if (or (fx<= sa 0) (fx<= x1 x0) (fx<= y1 y0)) buf
+        (let* ((ix0 (_cu/clampi (fx+ x (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 ox) bl) sp))) x0 x1))
+               (iy0 (_cu/clampi (fx+ y (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 oy) bl) sp))) y0 y1))
+               (ix1 (_cu/clampi (fx- (fx+ x w) (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 (fx- 0 ox)) bl) sp))) ix0 x1))
+               (iy1 (_cu/clampi (fx- (fx+ y h) (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 (fx- 0 oy)) bl) sp))) iy0 y1)))
+          (if (and (fx<= ix0 x0) (fx>= ix1 x1) (fx<= iy0 y0) (fx>= iy1 y1)) buf
+            (paint-inset-rrect-rows! buf bw x y w h rad ix0 iy0 ix1 iy1 cx0 cx1 y0 y1
+              (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa))))))
+
   (def- paint-inset-rrect-go! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rad i64)
                                (shs (list CssShadow)) (eff-op i64)
                                (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
     (if (null shs) buf
-      (let* ((sh (car shs))
-             (col (cssshadow-rgba sh))
-             (sa (v15-div255-exact (fx* (fxand col 255) eff-op)))
-             (ox (_cu/clampi (cssshadow-ox sh) -128 128)) (oy (_cu/clampi (cssshadow-oy sh) -128 128))
-             (bl (_cu/clampi (cssshadow-blur sh) 0 16)) (sp (_cu/clampi (cssshadow-spread sh) -64 64))
-             (t-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 oy) bl) sp)))
-             (b-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 (fx- 0 oy)) bl) sp)))
-             (l-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 ox) bl) sp)))
-             (r-w (_cu/imax 0 (fx+ (fx+ (_cu/imax 0 (fx- 0 ox)) bl) sp)))
-             (x0 (_cu/clampi x cx0 cx1)) (y0 (_cu/clampi y cy0 cy1))
-             (x1 (_cu/clampi (fx+ x w) cx0 cx1)) (y1 (_cu/clampi (fx+ y h) cy0 cy1))
-             (ix0 (_cu/clampi (fx+ x l-w) x0 x1)) (iy0 (_cu/clampi (fx+ y t-w) y0 y1))
-             (ix1 (_cu/clampi (fx- (fx+ x w) r-w) ix0 x1)) (iy1 (_cu/clampi (fx- (fx+ y h) b-w) iy0 y1))
-             ((b1 !u8-vec) (if (or (fx<= sa 0) (fx<= x1 x0) (fx<= y1 y0)
-                                   (and (fx<= ix0 x0) (fx>= ix1 x1) (fx<= iy0 y0) (fx>= iy1 y1))) buf
-                             (paint-inset-rrect-rows! buf bw x y w h rad ix0 iy0 ix1 iy1 cx0 cx1 y0 y1
-                               (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa))))
-        (paint-inset-rrect-go! b1 bw bh x y w h rad (cdr shs) eff-op cx0 cy0 cx1 cy1))))
+      (paint-inset-rrect-go! (paint-inset-one! buf bw x y w h rad (car shs) eff-op cx0 cy0 cx1 cy1)
+        bw bh x y w h rad (cdr shs) eff-op cx0 cy0 cx1 cy1)))
 
   ;; Paint inset shadows clipped strictly inside rounded padding box `(x, y, w, h, rad)` (never overdraws border or square corners).
   (def v15-paint-inset-rrect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rad0 i64)
                                (shs (list CssShadow)) (eff-op i64)
                                (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
-    (if (or (fx<= bw 0) (fx> bw 4096) (fx<= bh 0) (fx> bh 4096)
-            (fx<= w 0) (fx> w 1073741824) (fx<= h 0) (fx> h 1073741824)
-            (fx< x -1073741824) (fx> x 1073741824) (fx< y -1073741824) (fx> y 1073741824)
-            (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
+    (if (not (fb-bounds-ok? (u8-vec-len buf) bw bh x y w h 1073741824))
       buf
       (let* ((cx0 (_cu/clampi rx0 0 bw)) (cy0 (_cu/clampi ry0 0 bh))
              (cx1 (_cu/clampi rx1 cx0 bw)) (cy1 (_cu/clampi ry1 cy0 bh))
@@ -1063,11 +1262,15 @@
         (if (or (fx<= cx1 cx0) (fx<= cy1 cy0)) buf
           (paint-inset-rrect-go! buf bw bh x y w h rad (reverse (filter-sh-mode shs t nil)) (_cu/clampi eff-op 0 255) cx0 cy0 cx1 cy1)))))
 
-  (def- has-ins-go? ((shs (list CssShadow))) -> bool
-    (cond ((null shs) nil) ((cssshadow-inset (car shs)) t) (t (has-ins-go? (cdr shs)))))
-
-  (def v15-has-inset-shadow? ((s str)) -> bool
-    (has-ins-go? (v15-parse-box-shadows s)))
+  ;; Bitmask of visible (alpha > 0) shadow layers in `shs`: bit 0 = outset, bit 1 = inset.
+  (def- sh-flags-go ((shs (list CssShadow)) (acc i64)) -> i64
+    (if (null shs) acc
+      (let* ((s (car shs)) (c (cssshadow-rgba s)) (vis (or (fx< c 0) (fx> (fxand c 255) 0))))
+        (sh-flags-go (cdr shs) (if vis (fxor acc (if (cssshadow-inset s) 2 1)) acc)))))
+  ;; Bitmask of visible shadow layers in CSS `box-shadow` `s`: bit 0 = visible outset, bit 1 = visible inset.
+  (def v15-shadow-flags ((s str)) -> i64 (sh-flags-go (v15-parse-box-shadows s) 0))
+  ;; True when CSS `box-shadow` `s` contains at least one visible inset shadow layer.
+  (def v15-has-inset-shadow? ((s str)) -> bool (fx> (fxand (v15-shadow-flags s) 2) 0))
 
   ;; Compute clipped pixel work for a shadow box (inset = clipped base rect; outset = all rings) for unified FrameBudget.
   (def v15-shadow-work-px ((x i64) (y i64) (w i64) (h i64) (sh CssShadow)
@@ -1144,10 +1347,13 @@
   (def- pt-in? ((x i64) (y i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> bool
     (and (fx>= x x0) (fx< x x1) (fx>= y y0) (fx< y y1)))
 
+  ;; Out-of-line monomorphic lookup on `(vec StreamEntry)` (deduplicates inline `pvec` codegen in `v15-hit-test`).
+  (def- at-se ((v (vec StreamEntry)) (i i64)) -> StreamEntry (at v i))
+
   ;; Phase 1 (reverse scan on vec[0..n)): find topmost SEMarker covering (x, y) -> index k or -1.
   (def- find-top-marker ((v (vec StreamEntry)) (k i64) (x i64) (y i64)) -> i64
     (if (fx< k 0) -1
-      (match (at v k)
+      (match (at-se v k)
         ((SEMarker x0 y0 x1 y1 _ _ _ _ _ _ _)
          (if (pt-in? x y x0 y0 x1 y1) k (find-top-marker v (fx- k 1) x y)))
         (_ (find-top-marker v (fx- k 1) x y)))))
@@ -1158,7 +1364,7 @@
       ((fx<= rem (V15-OCCLUDE-TRANS-CUTOFF)) nil)
       ((fx>= j n) t)
       (t
-       (match (at v j)
+       (match (at-se v j)
          ((SECov x0 y0 x1 y1 op-owner a-up)
           (if (and (not (fx= op-owner m-owner)) (fx> a-up 0) (pt-in? x y x0 y0 x1 y1))
             (check-occl-above v (fx+ j 1) n x y m-owner (v15-trans-floor-step rem a-up))
@@ -1169,7 +1375,7 @@
   (def v15-hit-test ((v (vec StreamEntry)) (x i64) (y i64)) -> (? StreamEntry)
     (let* ((n (len v)) (k (find-top-marker v (fx- n 1) x y)))
       (if (fx< k 0) nil
-        (let ((m (at v k)))
+        (let ((m (at-se v k)))
           (match m
             ((SEMarker _ _ _ _ m-owner _ _ _ _ _ _)
              (if (check-occl-above v (fx+ k 1) n x y m-owner 255) m nil))

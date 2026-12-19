@@ -18,6 +18,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
 
   ;; URL admission policy controlled exclusively by chrome/operator (never by documents).
   (struct UrlPolicy
@@ -55,18 +56,7 @@
            (fx= (origin-port a) (origin-port b)))))
 
   ;; Convert any i64 to decimal ASCII without invoking polymorphic `rt_b_str` / `rt_b_number_to_string`.
-  (def- i64-pos-digs! ((sb !strbuf) (u i64)) -> !strbuf
-    (let* ((q (fx/ u 10))
-           (r (fxmod u 10))
-           ((sb1 !strbuf) (if (fx> q 0) (i64-pos-digs! sb q) sb)))
-      (strbuf-push-byte! sb1 (fx+ 48 r))))
-
-  (def- u-i64->str ((n i64)) -> str
-    (cond
-      ((fx= n 0) "0")
-      ((fx= n -1152921504606846976) "-1152921504606846976")
-      ((fx< n 0) (strbuf-to-str (i64-pos-digs! (strbuf-push-byte! (strbuf-new 24) 45) (fx- 0 n))))
-      (t (strbuf-to-str (i64-pos-digs! (strbuf-new 24) n)))))
+  (def- u-i64->str ((n i64)) -> str (lim/lim-i64->str n))
 
   ;; Serialize an Origin into canonical `scheme://host[:port]` form (omitting default ports 443/80).
   (def origin-to-str ((o Origin)) -> str
@@ -269,8 +259,8 @@
               (match (parse-v6-groups (reverse (cdr rev)) nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pre)
-                 (let ((h0 (fxor (fxshl (at v4 0) 8) (at v4 1)))
-                       (h1 (fxor (fxshl (at v4 2) 8) (at v4 3))))
+                 (let ((h0 (fxor (fxshl (vi v4 0) 8) (vi v4 1)))
+                       (h1 (fxor (fxshl (vi v4 2) 8) (vi v4 3))))
                    (res/Ok (append pre (list h0 h1))))))))
           (parse-v6-groups ps nil)))))
 
@@ -309,34 +299,28 @@
                          (res/Err "ERR_INVALID_HOST: too many IPv6 groups")
                          (res/Ok (apply vec (append lhs (append (zeros-list miss nil) rhs)))))))))))))))))
 
+  ;; Out-of-line indexed lookup on `(vec i64)` (avoids repeating inline pvec index expansion across hextet checks).
+  (def- vi ((v (vec i64)) (i i64)) -> i64 (at v i))
+
   ;; Check parsed 8-hextet IPv6 against ALL loopback, unspecified, ULA, link-local, site-local, multicast,
   ;; discard-only (100::/64), Teredo/doc/bench (2001::/32, 2001:2::/48, 2001:db8::/32),
   ;; IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), NAT64 (64:ff9b::/96), and 6to4 (2002::/16) ranges!
   (def- ipv6-hextets-blocked? ((v (vec i64))) -> bool
-    (let* ((h0 (at v 0))
-           (h1 (at v 1))
-           (h2 (at v 2))
-           (h3 (at v 3))
-           (h4 (at v 4))
-           (h5 (at v 5))
-           (h6 (at v 6))
-           (h7 (at v 7))
-           (all-zero-05 (and (fx= h0 0) (fx= h1 0) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 0))))
+    (let* ((h0 (vi v 0)) (h1 (vi v 1)) (h2 (vi v 2)) (h3 (vi v 3))
+           (h4 (vi v 4)) (h5 (vi v 5)) (h6 (vi v 6)) (h7 (vi v 7))
+           (z04 (and (fx= h0 0) (fx= h1 0) (fx= h2 0) (fx= h3 0) (fx= h4 0)))
+           (z05 (and z04 (fx= h5 0)))
+           (emb67 (or z05 (and z04 (fx= h5 65535))
+                      (and (fx= h0 100) (fx= h1 65435) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 0)))))
       (cond
-        ((and all-zero-05 (fx= h6 0) (or (fx= h7 0) (fx= h7 1))) t)
-        ((and (fx= h0 0) (fx= h1 0) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 65535))
-         (ipv4-private? (fxshr h6 8) (fxand h6 255) (fxshr h7 8) (fxand h7 255)))
-        (all-zero-05 (ipv4-private? (fxshr h6 8) (fxand h6 255) (fxshr h7 8) (fxand h7 255)))
-        ((and (fx= h0 100) (fx= h1 65435) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 0))
-         (ipv4-private? (fxshr h6 8) (fxand h6 255) (fxshr h7 8) (fxand h7 255)))
-        ((fx= h0 8194) (ipv4-private? (fxshr h1 8) (fxand h1 255) (fxshr h2 8) (fxand h2 255)))
+        ((and z05 (fx= h6 0) (or (fx= h7 0) (fx= h7 1))) t)
+        ((or emb67 (fx= h0 8194))
+         (let ((a (if emb67 h6 h1)) (b (if emb67 h7 h2)))
+           (ipv4-private? (fxshr a 8) (fxand a 255) (fxshr b 8) (fxand b 255))))
         ((and (fx= h0 256) (fx= h1 0) (fx= h2 0) (fx= h3 0)) t)
         ((and (fx= h0 8193) (or (fx= h1 0) (fx= h1 3512) (and (fx= h1 2) (fx= h2 0)))) t)
-        ((fx< h0 256) t)
-        ((fx= (fxand h0 65024) 64512) t)
-        ((fx= (fxand h0 65472) 65152) t)
-        ((fx= (fxand h0 65472) 65216) t)
-        ((fx= (fxand h0 65280) 65280) t)
+        ((or (fx< h0 256) (fx= (fxand h0 65024) 64512) (fx= (fxand h0 65472) 65152)
+             (fx= (fxand h0 65472) 65216) (fx= (fxand h0 65280) 65280)) t)
         (t nil))))
 
   ;; Strip optional single trailing DNS root dot; returns "" on multiple trailing dots so callers fail closed.
@@ -369,26 +353,24 @@
         (t
          (let ((v4 (parse-strict-ipv4 h)))
            (if (fx= (len v4) 4)
-             (ipv4-private? (at v4 0) (at v4 1) (at v4 2) (at v4 3))
+             (ipv4-private? (vi v4 0) (vi v4 1) (vi v4 2) (vi v4 3))
              (let ((ps (split-byte h 46)))
                (if (parts-numeric-like? ps) t nil))))))))
 
-  (def- push-hex16! ((sb !strbuf) (v i64)) -> !strbuf
-    (let* ((d3 (fxand (fxshr v 12) 15))
-           (d2 (fxand (fxshr v 8) 15))
-           (d1 (fxand (fxshr v 4) 15))
-           (d0 (fxand v 15))
-           ((b1 !strbuf) (if (fx> d3 0) (strbuf-push-byte! sb (_cu/hex-nib d3)) sb))
-           ((b2 !strbuf) (if (or (fx> d3 0) (fx> d2 0)) (strbuf-push-byte! b1 (_cu/hex-nib d2)) b1))
-           ((b3 !strbuf) (if (or (fx> d3 0) (fx> d2 0) (fx> d1 0)) (strbuf-push-byte! b2 (_cu/hex-nib d1)) b2)))
-      (strbuf-push-byte! b3 (_cu/hex-nib d0))))
+  ;; Push 1..4 lowercase hex digits of 16-bit hextet `v` onto `!strbuf` (no leading zeros except `0`).
+  (def- push-hex16-go! ((sb !strbuf) (v i64) (sh i64) (on? bool)) -> !strbuf
+    (if (fx< sh 0) sb
+      (let* ((d (fxand (fxshr v sh) 15)) (emit? (or on? (fx> d 0) (fx= sh 0))))
+        (push-hex16-go! (if emit? (strbuf-push-byte! sb (_cu/hex-nib d)) sb) v (fx- sh 4) emit?))))
+  ;; Entrypoint pushing minimal lowercase hex representation of 16-bit hextet `v` onto `!strbuf`.
+  (def- push-hex16! ((sb !strbuf) (v i64)) -> !strbuf (push-hex16-go! sb v 12 nil))
 
   ;; Find longest run of >= 2 consecutive zero hextets (RFC 5952 §4.2.2: leftmost tie-break).
   (def- v6-best-zeros ((v (vec i64)) (i i64) (cur-s i64) (cur-l i64) (best-s i64) (best-l i64)) -> (pair i64 i64)
     (cond
       ((fx>= i 8)
        (if (and (fx> cur-l best-l) (fx>= cur-l 2)) (cons cur-s cur-l) (cons best-s best-l)))
-      ((fx= (at v i) 0)
+      ((fx= (vi v i) 0)
        (let ((ns (if (fx= cur-l 0) i cur-s)) (nl (fx+ cur-l 1)))
          (v6-best-zeros v (fx+ i 1) ns nl best-s best-l)))
       (t
@@ -403,7 +385,7 @@
        (format-ipv6-go! v ze zs ze (strbuf-push-str! sb "::")))
       (t
        (let* (((b1 !strbuf) (if (and (fx> i 0) (not (fx= i ze))) (strbuf-push-byte! sb 58) sb))
-              ((b2 !strbuf) (push-hex16! b1 (at v i))))
+              ((b2 !strbuf) (push-hex16! b1 (vi v i))))
          (format-ipv6-go! v (fx+ i 1) zs ze b2)))))
 
   ;; Serialize parsed 8-hextet IPv6 into RFC 5952 canonical bracketed form `[...]` for SOP origin equivalence.
@@ -657,7 +639,7 @@
                (cond
                  ((not (fx= (len v4) 4))
                   (res/Err "ERR_INVALID_HOST: obfuscated IPv4 literal rejected"))
-                 ((and (not allow-loopback) (not is-aml) (ipv4-private? (at v4 0) (at v4 1) (at v4 2) (at v4 3)))
+                 ((and (not allow-loopback) (not is-aml) (ipv4-private? (vi v4 0) (vi v4 1) (vi v4 2) (vi v4 3)))
                   (res/Err "ERR_SSRF: blocked private/loopback IPv4 literal"))
                  (t (res/Ok (cons h nil)))))
              (match (validate-dns-labels ps nil)
@@ -791,10 +773,8 @@
                  (payload-len (fx- n (fx+ comma 1)))
                  (est-bytes (fx* (fx/ (fx+ payload-len 3) 4) 3)))
             (cond
-              ((not (or (equal hdr "image/png;base64")
-                        (equal hdr "image/jpeg;base64")
-                        (equal hdr "image/gif;base64")
-                        (equal hdr "image/webp;base64")))
+              ((not (and (fx> (len hdr) 0) (fx< (bytes-find-byte hdr 0 124) 0)
+                         (fx>= (string-find "|image/png;base64|image/jpeg;base64|image/gif;base64|image/webp;base64|" (cat "|" hdr "|") 0) 0)))
                (res/Err "ERR_SCHEME: only passive data:image/{png,jpeg,gif,webp};base64 permitted"))
               ((fx> est-bytes (urlpolicy-max-data-image-bytes pol))
                (res/Err "ERR_LIMIT: data:image exceeds max_data_image_bytes"))

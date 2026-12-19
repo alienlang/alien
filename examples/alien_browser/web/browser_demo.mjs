@@ -60,7 +60,7 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "18.0";
+const ASSET_VER = "18.1";
 
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
@@ -333,7 +333,7 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 </form>
 </div>
 <div class="stats">
-<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>378 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>360.0 KiB</b><span>Cold Wasm32</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>850 Proofs</b><span>Lean 4 Verified</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>21x Faster</b><span>Cold Launch</span></div>
@@ -363,12 +363,12 @@ ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")
 </div>
 <details>
 <summary>Engine Architecture &amp; Live Controls</summary>
-<p>Capability-isolated microkernel tabs with <code>850</code> public (<code>871</code> total) Lean 4.36.0 proofs, <code>1,669</code> security checks, <code>25.0M</code> fuzz trials, <code>180</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p>
+<p>Capability-isolated microkernel tabs with <code>850</code> public (<code>871</code> total) Lean 4.36.0 proofs, <code>1,729</code> security checks, <code>25.0M</code> fuzz trials, <code>180</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p>
 <div class="lab-stage">
 <div class="lab-badge">Verified</div>
 <p><b>Pure CSS Controls</b> (no scripts loaded)</p>
 <p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (378 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (360.0 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
 </div>
 </details>
 <footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
@@ -421,9 +421,10 @@ h1 { font-size: 32px; margin: 0 0 10px; }
 p { color: ${c.muted}; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
 button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 16px; font-size: 15px; font-weight: bold; }
-#out { padding: 16px; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; background: ${c.card}; font-family: monospace; color: ${c.fg}; }
+#out { padding: 16px; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; background: ${c.card}; font-family: monospace; font-size: 14px; color: ${c.fg}; }
+.ready { background: #d1fae5 !important; border-left: 4px solid #059669 !important; }
 .chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0; }
-.chip { display: block; padding: 6px 10px; text-align: center; border-radius: 999px; border: 1px solid ${c.border}; background: ${c.card}; font-family: monospace; font-size: 13px; color: ${c.accent}; }
+.chip { display: block; padding: 6px 6px; text-align: center; border-radius: 999px; border: 1px solid ${c.border}; background: ${c.card}; font-family: monospace; font-size: 11px; color: ${c.accent}; }
 .active { background: #0f766e; color: #ffffff; border-color: #2dd4bf; }
 code { font-family: monospace; color: ${c.accent}; }
 a { color: ${c.accent}; }
@@ -446,8 +447,9 @@ a { color: ${c.accent}; }
 var n = 0;
 var out = document.getElementById("out");
 setTimeout(function() {
-  var cfg = JSON.parse('{"tier":"3-tier-lazy","sandbox":"0-imports"}');
-  out.textContent = "Ready: " + JSON.stringify(cfg);
+  var cfg = JSON.parse('{"tier":"4-tier-lazy","sandbox":"0-imports"}');
+  out.classList.add("ready");
+  out.textContent = "Ready: " + JSON.stringify(cfg).split(",").join(", ");
 }, 0);
 document.getElementById("a").addEventListener("click", function() {
   n = n + 1;
@@ -1850,7 +1852,7 @@ async function boot() {
           r = W.call("browser_web_scroll_rgba", [S.scrollY, ...renderArgsHtml()], W.frame, need, false);
         }
       } else if (wasmProfile === "lean-web" && !d.jsBooted && !d.streaming && W.e.browser_web_has_scripts) {
-        const hasScripts = W.withStrings([html], (h) => Number(W.e.browser_web_has_scripts(...h)));
+        const hasScripts = W.withStrings([html], ([p, len]) => Number(W.e.browser_web_has_scripts(p.v, len)));
         if (hasScripts === 1) {
           if (!d.jsBooting) {
             d.jsBooting = true;
@@ -4509,7 +4511,7 @@ async function boot() {
       S.webStatus = W.callJson("browser_web_status_json", []);
     }
     return S.webStatus || {
-      ok: true, version: "18.0", lean4_theorems: 850, lean4_theorems_total: 871, security_assertions: 1585, anet5: true, anet_v2_manifest: true,
+      ok: true, version: "18.0", lean4_theorems: 850, lean4_theorems_total: 871, security_assertions: 1729, anet5: true, anet_v2_manifest: true,
       bm25_omnibox: true, alienfs_opfs: true, reader_ai_lazy: true,
       wal_format: "ADML-v1", wasm_profile: wasmProfile,
       aosn1_backend: 3, aosd1_confined: true,
@@ -4524,11 +4526,11 @@ async function boot() {
       os.anet_v2_manifest !== false ? "ANET-v2 (60 obj) + AOSN1 #3" : "ANET-5 + AOSN1 #3",
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
       `${os.lean4_theorems ?? 850} Lean 4 Proofs`,
-      `${os.security_assertions ?? 1585} Security Assertions`,
+      `${os.security_assertions ?? 1729} Security Assertions`,
       os.alienfs_opfs !== false ? "AlienFS OPFS A/B CRC32C" : "ADML-v1 WAL",
       os.reader_ai_lazy !== false ? "Reader AI (Opt-In Lazy)" : "Reader Mode",
       (os.wasm_tier === "4-tier-lazy" || os.wasm_tier === "3-tier-lazy")
-        ? `378 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
+        ? `360.0 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
         : "Full Wasm32",
     ];
     dtShield.textContent = "";

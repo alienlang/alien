@@ -51,17 +51,22 @@
   (def- fast-downcase ((s str)) -> str
     (if (_cu/has-upper? s 0 (len s)) (bytes-ascii-downcase s) s))
 
+  ;; Delimiter-safe membership test for `k` in `"|a|b|...|"` table.
   ;; True when attribute name k (already lowercase) carries an external URL for security mediation.
   (def- url-attr? ((k str)) -> bool
     (if (or (fx= (len k) 0) (equal k "class") (equal k "id") (equal k "style")) nil
       (lim/tbl-has? ";src;srcset;href;action;formaction;xlink:href;poster;data;" k)))
 
+  ;; Out-of-line monomorphic `(map str str)` helpers for `legacy_parse`.
+  (def- lp-gs ((m (map str str)) (k str)) -> str (get-or m k ""))
+  ;; Out-of-line `(put (map str str) k v)` insertion.
+  (def- lp-ps ((m (map str str)) (k str) (v str)) -> (map str str) (put m k v))
   ;; Filter HTML attributes: strip on* inline handlers and <a ping>, record blocked sinks & external URLs (M10 fix).
   (def- filter-attrs-loop ((pairs (list (pair str str))) (tname str) (acc (map str str))
                            (blocked (list str)) (ext-urls (list str)))
-      -> (tuple (map str str) (list str) (list str))
+      -> (pair (map str str) (pair (list str) (list str)))
     (if (null pairs)
-      (vec acc blocked ext-urls)
+      (cons acc (cons blocked ext-urls))
       (let* ((kv (car pairs))
              (k (fast-downcase (car kv)))
              (v (cdr kv)))
@@ -74,7 +79,7 @@
            (filter-attrs-loop (cdr pairs) tname acc (cons "blocked:<a ping>" blocked) ext-urls))
           (t
            (let ((eu1 (if (url-attr? k) (cons v ext-urls) ext-urls)))
-             (filter-attrs-loop (cdr pairs) tname (put acc k v) blocked eu1)))))))
+             (filter-attrs-loop (cdr pairs) tname (lp-ps acc k v) blocked eu1)))))))
 
   ;; True when a <script type="..."> attribute denotes executable JavaScript (empty/absent or standard JS MIME).
   (def- script-is-js-type? ((ty0 str)) -> bool
@@ -147,51 +152,40 @@
             (let* ((tname (fast-downcase (h5/html-tag-name doc nid)))
                    (raw-attrs (h5/html-attrs doc nid)) (has-a (not (null raw-attrs)))
                    (af (if has-a (filter-attrs-loop raw-attrs tname empty-m (walkacc-blocked acc) (walkacc-ext-urls acc)) nil))
-                   (attrs (if (null af) empty-m (at af 0)))
-                   (b1 (if (null af) (walkacc-blocked acc) (at af 1)))
-                   (eu1 (if (null af) (walkacc-ext-urls acc) (at af 2)))
+                   (attrs (if (null af) empty-m (car af)))
+                   (b1 (if (null af) (walkacc-blocked acc) (car (cdr af))))
+                   (eu1 (if (null af) (walkacc-ext-urls acc) (cdr (cdr af))))
                    (is-meta-refresh (and has-a (equal tname "meta")
-                                         (equal (bytes-ascii-downcase (trim-ascii (get-or attrs "http-equiv" ""))) "refresh")))
+                                         (equal (bytes-ascii-downcase (trim-ascii (lp-gs attrs "http-equiv"))) "refresh")))
                    (b2 (if is-meta-refresh (cons "blocked:<meta http-equiv=refresh>" b1) b1))
                    (tt0 (walkacc-title acc)))
-              (cond
-                (is-meta-refresh
-                 (walk-h5-iter doc rst depth lims forg empty-m
-                   (make-walkacc (walkacc-nodes acc) (walkacc-cnt acc) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 tt0) frames))
-                ((equal tname "style")
-                 (walk-h5-iter doc rst depth lims forg empty-m
-                   (make-walkacc (walkacc-nodes acc) (fx+ (walkacc-cnt acc) 1)
-                     (cons (h5/html-text-content doc nid) (walkacc-styles acc)) (walkacc-scripts acc) b2 eu1 tt0) frames))
-                ((equal tname "script")
-                 (let* ((skip-js (and forg (or (and has-a (fx> (len (trim-ascii (get-or attrs "src" ""))) 0))
-                                               (and has-a (not (script-is-js-type? (get-or attrs "type" "")))))))
-                        (body (if skip-js "" (h5/html-text-content doc nid)))
-                        (sc1 (if (and forg (or skip-js (fx= (len (trim-ascii body)) 0))) (walkacc-scripts acc) (cons body (walkacc-scripts acc)))))
-                   (walk-h5-iter doc rst depth lims forg empty-m
-                     (make-walkacc (walkacc-nodes acc) (fx+ (walkacc-cnt acc) 1) (walkacc-styles acc) sc1 b2 eu1 tt0) frames)))
-                ((or (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
-                 (walk-h5-iter doc rst depth lims forg empty-m
-                   (wa-add-nd acc (make-legacynode tname attrs "" nil nid) 1 b2 eu1 tt0) frames))
-                ((equal tname "title")
-                 (let* ((t0 (h5/html-text-content doc nid)) (t1 (if (fx= (len tt0) 0) t0 tt0)))
-                   (walk-h5-iter doc rst depth lims forg empty-m
-                     (wa-add-nd acc (make-legacynode "title" attrs t0 nil nid) 1 b2 eu1 t1) frames)))
-                (t
-                 (let ((sub-kids (h5/html-children doc nid)))
-                   (cond
-                     ((null sub-kids)
-                      (walk-h5-iter doc rst depth lims forg empty-m
-                        (wa-add-nd acc (make-legacynode tname attrs "" nil nid) 1 b2 eu1 tt0) frames))
-                     ((and (null (cdr sub-kids)) (eq (h5/html-node-kind doc (car sub-kids)) 'text)
-                           (fx<= (fx+ depth 1) (lim/browserlimits-max-depth lims)) (fx<= (fx+ (walkacc-cnt acc) 1) (lim/browserlimits-max-nodes lims)))
-                      (let* ((tid (car sub-kids)) (txt (h5/html-text doc tid))
-                             (tcs (if (fx= (len txt) 0) nil (list (make-legacynode "#text" empty-m txt nil tid)))))
-                        (walk-h5-iter doc rst depth lims forg empty-m
-                          (wa-add-nd acc (make-legacynode tname attrs "" tcs nid) (if (fx= (len txt) 0) 1 2) b2 eu1 tt0) frames)))
-                     (t
-                      (walk-h5-iter doc sub-kids (fx+ depth 1) lims forg empty-m
-                        (make-walkacc nil (fx+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 tt0)
-                        (cons (make-walkframe tname attrs nid (walkacc-nodes acc) rst) frames)))))))))
+              (let* ((sub-kids (if (or is-meta-refresh (equal tname "style") (equal tname "script")
+                                       (and forg (forgiving-skip-subtree? tname)) (void-tag? tname) (equal tname "title"))
+                                 nil (h5/html-children doc nid)))
+                     (one-txt? (and (not (null sub-kids)) (null (cdr sub-kids)) (eq (h5/html-node-kind doc (car sub-kids)) 'text)
+                                    (fx<= (fx+ depth 1) (lim/browserlimits-max-depth lims)) (fx<= (fx+ (walkacc-cnt acc) 1) (lim/browserlimits-max-nodes lims)))))
+                (if (and (not (null sub-kids)) (not one-txt?))
+                  (walk-h5-iter doc sub-kids (fx+ depth 1) lims forg empty-m
+                    (make-walkacc nil (fx+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 tt0)
+                    (cons (make-walkframe tname attrs nid (walkacc-nodes acc) rst) frames))
+                  (let ((acc1
+                          (cond
+                            (is-meta-refresh (make-walkacc (walkacc-nodes acc) (walkacc-cnt acc) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 tt0))
+                            ((equal tname "style") (make-walkacc (walkacc-nodes acc) (fx+ (walkacc-cnt acc) 1) (cons (h5/html-text-content doc nid) (walkacc-styles acc)) (walkacc-scripts acc) b2 eu1 tt0))
+                            ((equal tname "script")
+                             (let* ((skip-js (and forg has-a (or (fx> (len (trim-ascii (lp-gs attrs "src"))) 0) (not (script-is-js-type? (lp-gs attrs "type"))))))
+                                    (body (if skip-js "" (h5/html-text-content doc nid)))
+                                    (sc1 (if (and forg (or skip-js (fx= (len (trim-ascii body)) 0))) (walkacc-scripts acc) (cons body (walkacc-scripts acc)))))
+                               (make-walkacc (walkacc-nodes acc) (fx+ (walkacc-cnt acc) 1) (walkacc-styles acc) sc1 b2 eu1 tt0)))
+                            ((equal tname "title")
+                             (let* ((t0 (h5/html-text-content doc nid)) (t1 (if (fx= (len tt0) 0) t0 tt0)))
+                               (wa-add-nd acc (make-legacynode "title" attrs t0 nil nid) 1 b2 eu1 t1)))
+                            (one-txt?
+                             (let* ((tid (car sub-kids)) (txt (h5/html-text doc tid))
+                                    (tcs (if (fx= (len txt) 0) nil (list (make-legacynode "#text" empty-m txt nil tid)))))
+                               (wa-add-nd acc (make-legacynode tname attrs "" tcs nid) (if (fx= (len txt) 0) 1 2) b2 eu1 tt0)))
+                            (t (wa-add-nd acc (make-legacynode tname attrs "" nil nid) 1 b2 eu1 tt0)))))
+                    (walk-h5-iter doc rst depth lims forg empty-m acc1 frames))))))
            (t (walk-h5-iter doc rst depth lims forg empty-m acc frames)))))))
 
   ;; Walk children of an html5 node with depth and node-count caps (iterative O(1) stack for `--wasm-no-tail-call`).
@@ -306,7 +300,7 @@
                  (let ((val (sub s vs ve)))
                    (if (and (not (equal aname "style")) (fx>= (string-find val ":" 0) 0))
                      (values nil i ext)
-                     (fp-attrs-go s (fx+ ve 1) n (put acc aname val)
+                     (fp-attrs-go s (fx+ ve 1) n (lp-ps acc aname val)
                        (if (url-attr? aname) (cons val ext) ext))))))))))))
 
   (struct FpRes (ok bool) (pos i64) (nodes (list LegacyNode)) (cnt i64) (styles (list str)) (title str) (ext (list str)))
