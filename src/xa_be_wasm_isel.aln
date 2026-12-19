@@ -350,17 +350,29 @@
     (cons (xa-be-wasm-chk-addr nb fx (cdr r3) (car r3)) (cdr r3))))
 ;; Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
 (def xa-be-wasm-load-ty (ty acc) (xa-be-wasm-load-ty-o ty 0 acc))
-;; xa-be-wasm-load-ty with static memarg offset mo.
-(def xa-be-wasm-load-ty-o (ty mo acc)
+;; xa-be-wasm-load-ty with static memarg offset mo (unsigned zero-extending narrow loads when `zext-p` is true).
+(def xa-be-wasm-load-ty-oz (ty mo zext-p acc)
   (cond
     ((equal ty "f64") (xa-obj-wasm-mem 43 3 mo acc))
     ((equal ty "f32") (xa-obj-wasm-mem 42 2 mo acc))
-    ((equal ty "i32") (xa-obj-wasm-mem 52 2 mo acc))
-    ((equal ty "i16") (xa-obj-wasm-mem 50 1 mo acc))
-    ((equal ty "i8") (xa-obj-wasm-mem 48 0 mo acc))
+    ((equal ty "i32") (xa-obj-wasm-mem (if zext-p 53 52) 2 mo acc))
+    ((equal ty "i16") (xa-obj-wasm-mem (if zext-p 51 50) 1 mo acc))
+    ((equal ty "i8") (xa-obj-wasm-mem (if zext-p 49 48) 0 mo acc))
     ((equal ty "b1") (->> acc (xa-obj-wasm-mem 45 0 mo) (xa-obj-wasm-i32-const 0) (xa-obj-wasm-op 71)))
     ((equal ty "vec") (xa-obj-wasm-uleb mo (xa-obj-wasm-uleb 4 (xa-obj-wasm-uleb 0 (cons 253 acc)))))
     (t (xa-obj-wasm-mem 41 3 mo acc))))
+;; xa-be-wasm-load-ty with static memarg offset mo.
+(def xa-be-wasm-load-ty-o (ty mo acc) (xa-be-wasm-load-ty-oz ty mo nil acc))
+;; True when SSA name `dn` is a zero-ext-only narrow load in `fx["zext-ld"]`.
+(def xa-be-wasm-zext-ld-p (dn fx) (let ((zm (get fx "zext-ld"))) (and (not (null zm)) (has zm dn))))
+;; True when `l.zext` of `src` to `dt` is a no-op because `src` was loaded unsigned via `zext-ld`.
+(def xa-be-wasm-zext-ld-noop-p (src dt fx)
+  (let ((zm (get fx "zext-ld")))
+    (if (and (not (null zm)) (eq (xa-air-v-op-tag src) 'var))
+      (let ((w (get zm (xa-air-v-op-arg1 src))))
+        (and (not (null w))
+             (or (equal dt "i64") (and (equal dt "i32") (fx< w 32)) (and (equal dt "i16") (fx< w 16)))))
+      nil)))
 ;; Emit a typed store of (i32 address, value) on the stack.
 (def xa-be-wasm-store-ty (ty acc) (xa-be-wasm-store-ty-o ty 0 acc))
 ;; xa-be-wasm-store-ty with static memarg offset mo.
@@ -1018,9 +1030,10 @@
          (hot64-p (and hot-p (or (xa-be-wasm-o mc "compact") (get fx "use-tlim8")
                                  (let ((ilb (get fx "in-loop-blks")) (bi (get fx "cur-bi")))
                                    (and (not (null ilb)) (not (null bi)) (not (null (get ilb bi))))))))
+         (zp (xa-be-wasm-zext-ld-p dn fx))
          (ld-info (if hot64-p nil (xa-be-wasm-fn-info "__wasm_ld64_o" mc)))
-         (ld8-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld8_o" mc)))
-         (ld32-info (if hot-p nil (xa-be-wasm-fn-info "__wasm_ld32_o" mc)))
+         (ld8-info (if (or hot-p zp) nil (xa-be-wasm-fn-info "__wasm_ld8_o" mc)))
+         (ld32-info (if (or hot-p zp) nil (xa-be-wasm-fn-info "__wasm_ld32_o" mc)))
          (chk-p (and (not hot-p) (not (null (xa-be-wasm-fn-info "__wasm_chk8" mc))))))
     (cond
       ((and (not (null ld-info)) (fx= (xa-be-wasm-mem-vt mty) 126) (fx= (xa-be-wasm-mem-width mty) 8))
@@ -1044,10 +1057,10 @@
              (cons (xa-be-wasm-set-pre dn sk 126 fx (xa-obj-wasm-call (xa-be-wasm-fidx "__wasm_ld32_o" (cdr r1)) (car r1))) (cdr r1))))))
       (chk-p
        (let ((r (xa-be-wasm-addr (nth 0 rest) off (xa-be-wasm-mem-width mty) fx mc a0)))
-         (cons (xa-be-wasm-set-pre dn sk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty mty (car r))) (cdr r))))
+         (cons (xa-be-wasm-set-pre dn sk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-oz mty 0 zp (car r))) (cdr r))))
       (t
        (let ((r (xa-be-wasm-addr-b (nth 0 rest) off (xa-be-wasm-mem-width mty) fx mc a0)))
-         (cons (xa-be-wasm-set-pre dn sk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-o mty (xa-be-wasm-moff off) (car r))) (cdr r)))))))
+         (cons (xa-be-wasm-set-pre dn sk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-oz mty (xa-be-wasm-moff off) zp (car r))) (cdr r)))))))
 ;; Lower l.store family: (type T) base off val. Outlines 64-bit and i8 stores to low-index helpers.
 (def xa-be-wasm-emit-store (ins fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -1339,14 +1352,18 @@
          (sty (xa-be-wasm-opty src fx)))
     (xa-be-wasm-str-case op
       ("l.zext"
-       (if (equal sty "b1")
-         (let ((r (xa-be-wasm-op src 127 nil fx mc acc))) (cons (xa-be-wasm-set dn 126 fx (cons 173 (car r))) (cdr r)))
-         (let* ((r (xa-be-wasm-op src 126 nil fx mc acc)) (zm (xa-be-wasm-zmask sty)))
-           (cons (xa-be-wasm-set dn 126 fx
-                   (cond ((null zm) (car r))
-                         ((= zm 4294967295) (cons 173 (cons 167 (car r))))
-                         (t (cons 131 (xa-obj-wasm-i64-const zm (car r))))))
-                 (cdr r)))))
+       (cond
+         ((equal sty "b1")
+          (let ((r (xa-be-wasm-op src 127 nil fx mc acc))) (cons (xa-be-wasm-set dn 126 fx (cons 173 (car r))) (cdr r))))
+         ((xa-be-wasm-zext-ld-noop-p src dt fx)
+          (let ((r (xa-be-wasm-op src 126 nil fx mc acc))) (cons (xa-be-wasm-set dn 126 fx (car r)) (cdr r))))
+         (t
+          (let* ((r (xa-be-wasm-op src 126 nil fx mc acc)) (zm (xa-be-wasm-zmask sty)))
+            (cons (xa-be-wasm-set dn 126 fx
+                    (cond ((null zm) (car r))
+                          ((= zm 4294967295) (cons 173 (cons 167 (car r))))
+                          (t (cons 131 (xa-obj-wasm-i64-const zm (car r))))))
+                  (cdr r))))))
       ("l.sext"
        (cond
          ((equal sty "b1")
@@ -2674,7 +2691,9 @@
                                   (list (xa-be-wasm-chk-bias-tail kmin span fx (car r1)) (cdr r1) (- kmin 4096) (+ 4096 (- k kmin)))))))
                      (list (xa-obj-wasm-local-tee ti2 (car r0)) (cadr r0) (list ek (cadr p) (nth 2 p) (nth 2 r0)) (nth 3 r0)))))
              (rf (if load-p
-                   (cons (xa-be-wasm-set-pre dn dsk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-o mty (nth 3 ar) (car ar))) (cadr ar))
+                   (cons (xa-be-wasm-set-pre dn dsk (xa-be-wasm-mem-vt mty) fx
+                           (xa-be-wasm-load-ty-oz mty (nth 3 ar) (xa-be-wasm-zext-ld-p dn fx) (car ar)))
+                         (cadr ar))
                    (let ((rv (xa-be-wasm-op (nth (fx- (xa-list-len rest) 1) rest) (xa-be-wasm-mem-vt mty) nil fx (cadr ar) (car ar))))
                      (cons (xa-be-wasm-store-ty-o mty (nth 3 ar) (car rv)) (cdr rv))))))
         (list (car rf) (cdr rf) (nth 2 ar))))))
