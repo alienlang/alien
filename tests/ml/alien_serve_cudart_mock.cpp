@@ -5,11 +5,15 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "cuda_runtime.h"
 #include "cublasLt.h"
 
 namespace {
+static constexpr int kMockMaxKernelArgs = 16;
+static constexpr size_t kMockMaxArgBytes = 16;
+
 struct MockCudaState {
     std::mutex mu;
     std::unordered_map<void*, size_t> dev_allocs;
@@ -24,6 +28,15 @@ struct MockCudaState {
     dim3 pending_block{1, 1, 1};
     size_t pending_shmem = 0;
     void* pending_stream = nullptr;
+    bool pending_valid = false;
+    int pending_arg_count = 0;
+    alignas(16) uint8_t pending_arg_buf[kMockMaxKernelArgs][kMockMaxArgBytes];
+    bool launch_log_enabled = false;
+    std::vector<MockCudaLaunchRec> launch_log;
+    const void* fail_launch_func = nullptr;
+    int fail_launch_countdown = 0;
+    bool exec_enabled = false;
+    std::unordered_map<const void*, MockCudaKernelExecFn> executors;
 
     size_t get_total_bytes() {
         if (total_bytes == 0) {
@@ -61,6 +74,8 @@ struct MockLtObj {
 
 static bool valid_launch_dims(dim3 g, dim3 b) {
     if (g.x == 0 || g.y == 0 || g.z == 0) return false;
+    /* Real CUDA hardware limits across sm_80/sm_90a/sm_100: maxGridSize = (2^31-1, 65535, 65535). */
+    if (g.x > 2147483647u || g.y > 65535u || g.z > 65535u) return false;
     if (b.x == 0 || b.y == 0 || b.z == 0) return false;
     uint64_t threads = (uint64_t)b.x * (uint64_t)b.y * (uint64_t)b.z;
     if (threads > 1024ULL || b.x > 1024u || b.y > 1024u || b.z > 64u) return false;
@@ -290,20 +305,71 @@ unsigned int cudaConfigureCall(dim3 gridDim, dim3 blockDim, size_t sharedMem, cu
     st.pending_block = blockDim;
     st.pending_shmem = sharedMem;
     st.pending_stream = stream;
+    st.pending_arg_count = 0;
     if (!valid_launch_dims(gridDim, blockDim)) {
+        st.pending_valid = false;
         st.last_err = cudaErrorInvalidValue;
         return 1;
     }
+    st.pending_valid = true;
     return 0;
 }
 
 cudaError_t cudaSetupArgument(const void* arg, size_t size, size_t offset) {
-    (void)arg; (void)size; (void)offset;
+    (void)offset;
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (arg && size > 0 && size <= kMockMaxArgBytes && st.pending_arg_count < kMockMaxKernelArgs) {
+        std::memset(st.pending_arg_buf[st.pending_arg_count], 0, kMockMaxArgBytes);
+        std::memcpy(st.pending_arg_buf[st.pending_arg_count], arg, size);
+        st.pending_arg_count++;
+    }
     return cudaSuccess;
 }
 
 cudaError_t cudaLaunch(const void* func) {
-    (void)func;
+    dim3 g{1, 1, 1};
+    dim3 b{1, 1, 1};
+    MockCudaKernelExecFn exec_fn = nullptr;
+    int nargs = 0;
+    alignas(16) uint8_t local_args[kMockMaxKernelArgs][kMockMaxArgBytes];
+    void* arg_ptrs[kMockMaxKernelArgs];
+    {
+        auto& st = g_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (!st.pending_valid) {
+            st.pending_arg_count = 0;
+            return cudaErrorInvalidValue;
+        }
+        g = st.pending_grid;
+        b = st.pending_block;
+        nargs = st.pending_arg_count;
+        st.pending_arg_count = 0;
+        st.pending_valid = false;
+        if (st.launch_log_enabled) {
+            st.launch_log.push_back(MockCudaLaunchRec{func, g, b});
+        }
+        if (st.fail_launch_countdown > 0 && st.fail_launch_func == func) {
+            if (--st.fail_launch_countdown == 0) {
+                st.fail_launch_func = nullptr;
+                st.last_err = cudaErrorInvalidValue;
+                return cudaErrorInvalidValue;
+            }
+        }
+        if (st.exec_enabled) {
+            auto it = st.executors.find(func);
+            if (it != st.executors.end()) {
+                exec_fn = it->second;
+                for (int i = 0; i < nargs; ++i) {
+                    std::memcpy(local_args[i], st.pending_arg_buf[i], kMockMaxArgBytes);
+                    arg_ptrs[i] = local_args[i];
+                }
+            }
+        }
+    }
+    if (exec_fn) {
+        exec_fn(g, b, arg_ptrs, nargs);
+    }
     return cudaSuccess;
 }
 
@@ -322,12 +388,34 @@ unsigned int __cudaPopCallConfiguration(dim3* gridDim, dim3* blockDim, size_t* s
 }
 
 cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream) {
-    (void)func; (void)args; (void)sharedMem; (void)stream;
+    (void)sharedMem; (void)stream;
     if (!valid_launch_dims(gridDim, blockDim)) {
         auto& st = g_state();
         std::lock_guard<std::mutex> lk(st.mu);
         st.last_err = cudaErrorInvalidValue;
         return cudaErrorInvalidValue;
+    }
+    MockCudaKernelExecFn exec_fn = nullptr;
+    {
+        auto& st = g_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.launch_log_enabled) {
+            st.launch_log.push_back(MockCudaLaunchRec{func, gridDim, blockDim});
+        }
+        if (st.fail_launch_countdown > 0 && st.fail_launch_func == func) {
+            if (--st.fail_launch_countdown == 0) {
+                st.fail_launch_func = nullptr;
+                st.last_err = cudaErrorInvalidValue;
+                return cudaErrorInvalidValue;
+            }
+        }
+        if (st.exec_enabled && args) {
+            auto it = st.executors.find(func);
+            if (it != st.executors.end()) exec_fn = it->second;
+        }
+    }
+    if (exec_fn && args) {
+        exec_fn(gridDim, blockDim, args, kMockMaxKernelArgs);
     }
     return cudaSuccess;
 }
@@ -373,6 +461,52 @@ size_t mock_cuda_alloc_size(const void* devPtr) {
     std::lock_guard<std::mutex> lk(st.mu);
     auto it = st.dev_allocs.find(const_cast<void*>(devPtr));
     return (it != st.dev_allocs.end()) ? it->second : 0;
+}
+
+void mock_cuda_launch_log_reset(void) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.launch_log.clear();
+}
+
+void mock_cuda_launch_log_enable(int enable) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.launch_log_enabled = (enable != 0);
+}
+
+size_t mock_cuda_launch_log_count(void) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.launch_log.size();
+}
+
+int mock_cuda_launch_log_get(size_t idx, MockCudaLaunchRec* out) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!out || idx >= st.launch_log.size()) return 0;
+    *out = st.launch_log[idx];
+    return 1;
+}
+
+void mock_cuda_fail_next_launch_of(const void* func, int countdown) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.fail_launch_func = (countdown > 0) ? func : nullptr;
+    st.fail_launch_countdown = (countdown > 0) ? countdown : 0;
+}
+
+void mock_cuda_register_executor(const void* func, MockCudaKernelExecFn fn) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (fn) st.executors[func] = fn;
+    else st.executors.erase(func);
+}
+
+void mock_cuda_set_exec_enabled(int enable) {
+    auto& st = g_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.exec_enabled = (enable != 0);
 }
 
 cublasStatus_t cublasLtCreate(cublasLtHandle_t* lightHandle) {

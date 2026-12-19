@@ -161,9 +161,23 @@ int __cudaPushCallConfiguration(dim3 gridDim, dim3 blockDim, size_t sharedMem, v
 unsigned int __cudaPopCallConfiguration(dim3* gridDim, dim3* blockDim, size_t* sharedMem, void** stream);
 cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream);
 cudaError_t cudaFuncSetAttribute(const void* func, enum cudaFuncAttribute attr, int value);
+struct MockCudaLaunchRec {
+    const void* func;
+    dim3 grid;
+    dim3 block;
+};
+typedef void (*MockCudaKernelExecFn)(dim3 grid, dim3 block, void* const* args, int nargs);
+
 uint64_t mock_cuda_malloc_count(void);
 void mock_cuda_set_total_bytes(size_t bytes);
 size_t mock_cuda_alloc_size(const void* devPtr);
+void mock_cuda_launch_log_reset(void);
+void mock_cuda_launch_log_enable(int enable);
+size_t mock_cuda_launch_log_count(void);
+int mock_cuda_launch_log_get(size_t idx, struct MockCudaLaunchRec* out);
+void mock_cuda_fail_next_launch_of(const void* func, int countdown);
+void mock_cuda_register_executor(const void* func, MockCudaKernelExecFn fn);
+void mock_cuda_set_exec_enabled(int enable);
 
 #ifdef __cplusplus
 }
