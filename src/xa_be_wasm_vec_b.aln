@@ -159,11 +159,23 @@
               (let ((r (xa-be-wasm-op (car args) 126 nil fx mc acc)))
                 (list (cons 131 (xa-obj-wasm-i64-const -8 (car r))) (cdr r) 126)))
              ("l.select"
-              (let* ((vt (xa-be-wasm-vt dt))
-                     (r0 (xa-be-wasm-op (nth 1 args) vt nil fx mc acc))
-                     (r1 (xa-be-wasm-op (nth 2 args) vt nil fx (cdr r0) (car r0)))
-                     (r2 (xa-be-wasm-op (nth 0 args) 127 nil fx (cdr r1) (car r1))))
-                (list (xa-obj-wasm-select (car r2)) (cdr r2) vt)))
+              (let ((vt (xa-be-wasm-vt dt)) (a1 (nth 1 args)) (a2 (nth 2 args)))
+                (cond
+                  ((and (fx= vt 126) (equal a1 '(imm-i 1)) (equal a2 '(imm-i 0)))
+                   (let* ((c0 (nth 0 args))
+                          (r (xa-be-wasm-op c0 127 nil fx mc acc))
+                          (c1 (if (xa-be-wasm-b01-op-p c0 fx)
+                                (car r)
+                                (xa-obj-wasm-op 71 (xa-obj-wasm-i32-const 0 (car r))))))
+                     (list (xa-obj-wasm-op 173 c1) (cdr r) 126)))
+                  ((and (fx= vt 126) (equal a1 '(imm-i 0)) (equal a2 '(imm-i 1)))
+                   (let ((r (xa-be-wasm-op (nth 0 args) 127 nil fx mc acc)))
+                     (list (xa-obj-wasm-op 173 (xa-obj-wasm-op 69 (car r))) (cdr r) 126)))
+                  (t
+                   (let* ((r0 (xa-be-wasm-op a1 vt nil fx mc acc))
+                          (r1 (xa-be-wasm-op a2 vt nil fx (cdr r0) (car r0)))
+                          (r2 (xa-be-wasm-op (nth 0 args) 127 nil fx (cdr r1) (car r1))))
+                     (list (xa-obj-wasm-select (car r2)) (cdr r2) vt))))))
              ("l.rotr32"
               (let* ((r0 (xa-be-wasm-op (nth 0 args) 127 nil fx mc acc))
                      (r1 (xa-be-wasm-op (nth 1 args) 127 nil fx (cdr r0) (car r0))))
