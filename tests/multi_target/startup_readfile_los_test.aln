@@ -1,0 +1,372 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/startup_readfile_los_test.aln -- Multi-target differential parity suite
+;;; (-O1 == -O2 == GC64K == AArch64 == Wasm32 + --lib reinit + 1-CPU pool + pipe/procfs/17 MiB read-file).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one [PASS]/[FAIL] check and return the updated failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 260 "..."))) (fx+ fail 1))))
+
+;; Emit an explicit [SKIP] line, or fail closed when ALIEN_NO_SKIP=1 is set.
+(def- skp ((msg str) (why str) (no-skip bool) (fail i64)) -> i64 !io
+  (if no-skip
+    (progn (print (cat "  [FAIL] " msg " (ALIEN_NO_SKIP=1): " why)) (fx+ fail 1))
+    (progn (print (cat "  [SKIP] " msg ": " why)) fail)))
+
+;; True when environment variable ALIEN_NO_SKIP is "1".
+(def- no-skip-p () -> bool (!exec !try)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${ALIEN_NO_SKIP:-}\"") "")))
+    (and (fx= (at r 0) 0) (equal (at r 1) "1"))))
+
+;; Locate qemu-aarch64 or qemu-aarch64-static via PATH or $HOME/bin.
+(def- find-qemu-a64 () -> str (!fs-ro !exec !try)
+  (let ((p0 (sh/which "qemu-aarch64")))
+    (if (stringp p0)
+      p0
+      (let ((p1 (sh/which "qemu-aarch64-static")))
+        (if (stringp p1)
+          p1
+          (let* ((hr (sh/exec-cmd (list "/bin/sh" "-c" "printf '%s' \"${HOME:-}\"") ""))
+                 (hm (if (fx= (at hr 0) 0) (at hr 1) ""))
+                 (c0 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64") ""))
+                 (c1 (if (fx> (len hm) 0) (cat hm "/bin/qemu-aarch64-static") "")))
+            (cond
+              ((and (fx> (len c0) 0) (sh/exec-p c0)) c0)
+              ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
+              (t ""))))))))
+
+;; Locate node binary in PATH.
+(def- find-node () -> str (!fs-ro !exec !try)
+  (let ((p (sh/which "node")))
+    (if (stringp p) p "")))
+
+;; Minimal symbol-free, map-free startup fixture exercising rt_w1s_init_heap -> rt_w1s_map_nursery alias.
+(def- src-min-startup () -> str
+  (cat "(def xa-cli-main () -> i64 !io\n"
+       "  (progn (print \"MIN-OK 42\") 0))\n"))
+
+;; Pure large typed-vec fixture (zero, -0.0, non-zero, FBIP, dirty slab-pool scrub) portable to Wasm32 + AArch64.
+(def- src-pure-los () -> str
+  (cat "(def- negz ((x f64)) -> bool (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))\n"
+       "(def- posz ((x f64)) -> bool (and (f64= x 0.0) (f64> (f64/ 1.0 x) 0.0)))\n"
+       "(def- chk-u8 ((v &u8-vec) (i i64) (n i64) (w i64)) -> bool\n"
+       "  (if (fx>= i n) t (and (fx= (u8-vec-ref v i) w) (chk-u8 v (fx+ i 4096) n w))))\n"
+       "(def- churn ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((v (u8-vec-make 2100000 (fx+ 5 (fxand k 63)))))\n"
+       "      (churn (fx- k 1) (fx+ acc (u8-vec-ref v 2099999))))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* (((u0 !u8-vec) (u8-vec-make 2100000 0))\n"
+       "         ((u1 !u8-vec) (u8-vec-set u0 0 77))\n"
+       "         ((u2 !u8-vec) (u8-vec-set u1 2099999 88))\n"
+       "         ((i64z !i64-vec) (i64-vec-make 263000 0))\n"
+       "         ((i64m !i64-vec) (i64-vec-set i64z 262999 -999))\n"
+       "         ((i32z !i32-vec) (i32-vec-make 525001 0))\n"
+       "         ((i32m !i32-vec) (i32-vec-set i32z 525000 -33))\n"
+       "         ((f64z !f64-vec) (f64-vec-make 263000 0.0))\n"
+       "         ((f64m !f64-vec) (f64-vec-set f64z 262999 6.25))\n"
+       "         (f64n (f64-vec-make 263000 -0.0))\n"
+       "         ((f32z !f32-vec) (f32-vec-make 525001 0.0))\n"
+       "         ((f32m !f32-vec) (f32-vec-set f32z 525000 -1.5))\n"
+       "         (f32n (f32-vec-make 525001 -0.0))\n"
+       "         (c (churn 10 0))\n"
+       "         (uz2 (u8-vec-make 2100000 0))\n"
+       "         (ok (and (fx= (u8-vec-ref u2 0) 77) (fx= (u8-vec-ref u2 2099999) 88)\n"
+       "                  (chk-u8 u2 1 2099999 0) (chk-u8 uz2 0 2100000 0)\n"
+       "                  (fx= (i64-vec-ref i64m 0) 0) (fx= (i64-vec-ref i64m 262999) -999)\n"
+       "                  (fx= (i32-vec-ref i32m 0) 0) (fx= (i32-vec-ref i32m 525000) -33)\n"
+       "                  (posz (f64-vec-ref f64m 0)) (f64= (f64-vec-ref f64m 262999) 6.25)\n"
+       "                  (negz (f64-vec-ref f64n 0)) (negz (f64-vec-ref f64n 262999))\n"
+       "                  (posz (f32-vec-ref f32m 0)) (f64= (f32-vec-ref f32m 525000) -1.5)\n"
+       "                  (negz (f32-vec-ref f32n 0)) (negz (f32-vec-ref f32n 525000))\n"
+       "                  (fx> c 0))))\n"
+       "    (progn (print (if ok \"LOS-OK\" \"LOS-FAIL\")) (if ok 0 1))))\n"))
+
+;; File I/O + procfs + FIFO pipe + 17 MiB 2-MiB-aligned THP LOS + xa-try error/fd-leak fixture.
+(def- src-io-edges ((dir str)) -> str
+  (cat "(def- try-bad ((k i64)) -> bool (!fs-ro !try)\n"
+       "  (if (fx<= k 0) t\n"
+       "    (let ((r1 (xa-try (lambda () (read-file \"" dir "/missing_nope\"))))\n"
+       "          (r2 (xa-try (lambda () (read-file \"" dir "\")))))\n"
+       "      (and (eq (at r1 0) 'err) (eq (at r2 0) 'err) (try-bad (fx- k 1))))))\n"
+       "(def xa-cli-main () -> i64 (!fs-ro !io !try)\n"
+       "  (let* ((s0 (read-file \"" dir "/zero.bin\"))\n"
+       "         (s3 (read-file \"" dir "/m3.bin\"))\n"
+       "         (s17 (read-file \"" dir "/m17.bin\"))\n"
+       "         (sp (read-file \"/proc/self/stat\"))\n"
+       "         (sf (read-file \"" dir "/fifo.pipe\"))\n"
+       "         (ok-err (try-bad 20))\n"
+       "         (ok (and (fx= (len s0) 0)\n"
+       "                  (fx= (len s3) 3145733) (fx= (byte s3 0) 65) (fx= (byte s3 3145732) 90)\n"
+       "                  (fx= (len s17) 17825799) (fx= (byte s17 0) 66) (fx= (byte s17 17825798) 89)\n"
+       "                  (fx> (len sp) 10) (fx>= (byte sp 0) 48) (fx<= (byte sp 0) 57)\n"
+       "                  (fx= (len sf) 65536) (fx= (byte sf 0) 80) (fx= (byte sf 65535) 80)\n"
+       "                  ok-err)))\n"
+       "    (progn (print (if ok \"IO-OK\" \"IO-FAIL\")) (if ok 0 1))))\n"))
+
+;; Single-CPU pool fixture verifying pmap/pmap-vec/pfold/par-let + concurrent actor pmap-vec vs first future (H1).
+(def- src-par-1cpu () -> str
+  (cat "(def- actor-pmap-loop ((k i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((v (pmap-vec (lambda ((x i64)) (fx+ x 1)) (vec 1 2 3 4))))\n"
+       "      (actor-pmap-loop (fx- k 1) (fx+ acc (at v 3))))))\n"
+       "(def- race-actor ((parent any)) -> i64 !actors\n"
+       "  (progn (send parent (actor-pmap-loop 20 0)) 0))\n"
+       "(def xa-cli-main () -> i64 (!actors !io !try)\n"
+       "  (let* ((pm (pmap (lambda ((x i64)) (fx* x 3)) (list 1 2 3 4 5)))\n"
+       "         (pv (pmap-vec (lambda ((x i64)) (fx+ x 100)) (vec 1 2 3 4)))\n"
+       "         (pf (pfold (lambda ((x i64)) x) (lambda ((a i64) (b i64)) (fx+ a b)) 0 (list 1 2 3 4 5 6 7 8)))\n"
+       "         (pl (par-let ((a 19) (b 23)) (fx+ a b)))\n"
+       "         (me (self))\n"
+       "         (_a (spawn race-actor (list me)))\n"
+       "         (f (future (fx* 7 8)))\n"
+       "         (ar (recv))\n"
+       "         (sf (xa-try (lambda () (send me (future 91)))))\n"
+       "         (got (if (eq (at sf 0) 'ok) (force (recv)) -1))\n"
+       "         (ok (and (equal pm (list 3 6 9 12 15)) (fx= (at pv 0) 101) (fx= (at pv 3) 104)\n"
+       "                  (fx= pf 36) (fx= pl 42) (fx= (force f) 56) (fx= ar 100) (eq (at sf 0) 'ok) (fx= got 91))))\n"
+       "    (progn (print (if ok \"PAR-OK\" \"PAR-FAIL\")) (if ok 0 1))))\n"))
+
+;; Build 100 symbol-free helpers returning static integer quote lists so par-fused quote init runs with rt_sym_buckets==0.
+(def- mk-c1-helpers ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((si (str i)))
+      (mk-c1-helpers (fx+ i 1) n
+        (cat acc "(def- h" si " () -> (list i64) '(" si " 1 2 3 4 5 6 7 8 9))\n")))))
+
+;; Build a sum expression calling all n helpers h0..h{n-1} to keep every static quote live.
+(def- mk-c1-sum ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (mk-c1-sum (fx+ i 1) n (cat "(fx+ (car (h" (str i) ")) " acc ")"))))
+
+;; C1 regression source: 100-helper symbol-free static-quote binary exercising rt_freeze_const_globals with bkts==0.
+(def- src-c1-symfree-qs () -> str
+  (cat (mk-c1-helpers 0 100 "")
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((s " (mk-c1-sum 0 100 "0") "))\n"
+       "    (progn (print (cat \"C1-QS-\" (str s))) (if (fx= s 4950) 0 1))))\n"))
+
+;; Run C1 regression: x64 GC64K, x64 tight RLIMIT_DATA (ulimit -d 65536), and AArch64 GC64K.
+(def- run-c1-symfree-qs ((dir str) (qemu str) (no-skip bool) (fail i64)) -> i64 (!fs !io !exec !try)
+  (let* ((src (cat dir "/c1_qs.aln"))
+         (bx (cat dir "/c1_qs_x64"))
+         (ba (cat dir "/c1_qs_a64"))
+         (_w (write-file src (src-c1-symfree-qs)))
+         (cx (sh/exec-cmd (list "./build/alien" "-O2" "--caps" "io" "--out-elf" bx "--file" src) ""))
+         (ca (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--caps" "io" "--out-elf" ba "--file" src) ""))
+         (f1 (chk (fx= (at cx 0) 0) "c1_symfree_qs compile x64 -O2" (at cx 2) fail))
+         (f2 (chk (fx= (at ca 0) 0) "c1_symfree_qs compile aarch64 -O2" (at ca 2) f1))
+         (rg (sh/exec-cmd (list bx "--gc-size" "65536") ""))
+         (f3 (chk (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) "C1-QS-4950"))
+                  "c1_symfree_qs run x64 --gc-size 65536" (cat (at rg 1) (at rg 2)) f2))
+         (rd (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -d 65536 && '" bx "'")) ""))
+         (f4 (chk (and (fx= (at rd 0) 0) (equal (s/trim (at rd 1)) "C1-QS-4950"))
+                  "c1_symfree_qs run x64 tight RLIMIT_DATA" (cat (at rd 1) (at rd 2)) f3)))
+    (if (fx> (len qemu) 0)
+      (let ((ra (sh/exec-cmd (list qemu ba "--gc-size" "65536") "")))
+        (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "C1-QS-4950"))
+             "c1_symfree_qs run aarch64 --gc-size 65536" (cat (at ra 1) (at ra 2)) f4))
+      (skp "c1_symfree_qs run aarch64 --gc-size 65536" "qemu-aarch64 not found" no-skip f4))))
+
+;; --lib module exercising 17 MiB direct THP LOS, -0.0, FBIP, and 30 x 20 MiB LOS churn on a fresh C thread.
+(def- src-lib-reinit () -> str
+  (cat "(def- churn-20m ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((v (u8-vec-make 20971520 (fx+ 1 (fxand k 127)))))\n"
+       "      (churn-20m (fx- k 1) (fx+ acc (fx+ (u8-vec-ref v 0) (u8-vec-ref v 20971519)))))))\n"
+       "(def lib-los-churn ((n i64)) -> i64 (churn-20m n 0))\n"
+       "(def lib-los-check ((k i64)) -> i64\n"
+       "  (let* (((u !u8-vec) (u8-vec-make 17000000 0))\n"
+       "         ((u2 !u8-vec) (u8-vec-set u 16999999 (fxand (fx+ k 17) 255)))\n"
+       "         (f0 (f64-vec-make 2150000 0.0))\n"
+       "         (fnz (f64-vec-make 2150000 -0.0))\n"
+       "         (ok (and (fx= (u8-vec-ref u2 0) 0)\n"
+       "                  (fx= (u8-vec-ref u2 16999999) (fxand (fx+ k 17) 255))\n"
+       "                  (f64> (f64/ 1.0 (f64-vec-ref f0 0)) 0.0)\n"
+       "                  (f64< (f64/ 1.0 (f64-vec-ref fnz 2149999)) 0.0))))\n"
+       "    (if ok (fx+ 1000 k) -1)))\n"
+       "(export-c \"lib_los_check\" lib-los-check ((k i32)) -> i64)\n"
+       "(export-c \"lib_los_churn\" lib-los-churn ((n i32)) -> i64)\n"))
+
+;; C host testing 3 reinit cycles plus 30 x 20 MiB LOS churn on a freshly attached pthread (VmHWM < 350 MiB).
+(def- src-lib-host-c () -> str
+  (cat "#include <pthread.h>\n"
+       "#include <stdint.h>\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "extern int64_t ls_alien_lib_init(void);\n"
+       "extern int64_t ls_alien_lib_thread_trim(void);\n"
+       "extern int64_t ls_alien_lib_thread_detach(void);\n"
+       "extern int64_t ls_alien_lib_shutdown(void);\n"
+       "extern int64_t lib_los_check(int32_t k);\n"
+       "extern int64_t lib_los_churn(int32_t n);\n"
+       "static long read_vmhwm_kb(void) {\n"
+       "  FILE *f = fopen(\"/proc/self/status\", \"r\");\n"
+       "  if (!f) return -1;\n"
+       "  char line[256]; long kb = -1;\n"
+       "  while (fgets(line, sizeof(line), f)) {\n"
+       "    if (strncmp(line, \"VmHWM:\", 6) == 0) { kb = strtol(line + 6, NULL, 10); break; }\n"
+       "  }\n"
+       "  fclose(f);\n"
+       "  return kb;\n"
+       "}\n"
+       "static void *churn_thr(void *arg) {\n"
+       "  int64_t *out = (int64_t *)arg;\n"
+       "  *out = lib_los_churn(30);\n"
+       "  (void)ls_alien_lib_thread_trim();\n"
+       "  (void)ls_alien_lib_thread_detach();\n"
+       "  return NULL;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  for (int32_t c = 1; c <= 3; c++) {\n"
+       "    if (ls_alien_lib_init() != 0) return 10 + (int)c;\n"
+       "    int64_t r = lib_los_check(c);\n"
+       "    if (r != 1000 + (int64_t)c) return 20 + (int)c;\n"
+       "    if (c == 3) {\n"
+       "      pthread_t th; int64_t ch = 0;\n"
+       "      if (pthread_create(&th, NULL, churn_thr, &ch) != 0) return 61;\n"
+       "      if (pthread_join(th, NULL) != 0) return 62;\n"
+       "      if (ch <= 0) return 63;\n"
+       "      long hwm = read_vmhwm_kb();\n"
+       "      if (hwm <= 0 || hwm >= 358400) { fprintf(stderr, \"VmHWM=%ld KiB\\n\", hwm); return 64; }\n"
+       "    }\n"
+       "    if (ls_alien_lib_thread_trim() < 0) return 30 + (int)c;\n"
+       "    if (ls_alien_lib_thread_detach() != 0) return 40 + (int)c;\n"
+       "    if (ls_alien_lib_shutdown() != 0) return 50 + (int)c;\n"
+       "  }\n"
+       "  puts(\"LIB-REINIT-OK\");\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Minimal WASI runner script for Node execution of wasm32-wasi modules.
+(def- node-wasi-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const { WASI } = require('wasi');\n"
+       "(async () => {\n"
+       "  const w = new WASI({ version: 'preview1', args: ['m'] });\n"
+       "  const m = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+       "  const inst = await WebAssembly.instantiate(m, { wasi_snapshot_preview1: w.wasiImport });\n"
+       "  w.start(inst);\n"
+       "})().catch(e => { console.error(e); process.exit(2); });\n"))
+
+;; Compile and run one binary on x86-64 (-O1, -O2, GC64K), AArch64 (qemu), and optional Wasm32 (node).
+(def- run-matrix ((label str) (src str) (caps str) (want str) (do-wasm bool) (pin1 bool)
+                  (dir str) (qemu str) (node str) (ts str) (no-skip bool) (fail i64)) -> i64 (!fs !io !exec !try)
+  (let* ((b1 (cat dir "/" label "_o1"))
+         (b2 (cat dir "/" label "_o2"))
+         (ba (cat dir "/" label "_a64"))
+         (bw (cat dir "/" label ".wasm"))
+         (js (cat dir "/run_wasi.js"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--caps" caps "--out-elf" b1 "--file" src) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--caps" caps "--out-elf" b2 "--file" src) ""))
+         (ca (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--caps" caps "--out-elf" ba "--file" src) ""))
+         (f1 (chk (fx= (at c1 0) 0) (cat label " compile x64 -O1") (at c1 2) fail))
+         (f2 (chk (fx= (at c2 0) 0) (cat label " compile x64 -O2") (at c2 2) f1))
+         (f3 (chk (fx= (at ca 0) 0) (cat label " compile aarch64 -O2") (at ca 2) f2))
+         (use-pin (and pin1 (fx> (len ts) 0)))
+         (_sk (if (and pin1 (fx= (len ts) 0)) (skp (cat label " 1-CPU pin") "taskset not found" no-skip 0) 0))
+         (p-cmd (lambda ((bin str) (extra (list str))) -> (list str)
+                  (let ((base (cons bin extra)))
+                    (if use-pin (append (list ts "-c" "0") base) base))))
+         (r1 (sh/exec-cmd (p-cmd b1 nil) ""))
+         (r2 (sh/exec-cmd (p-cmd b2 nil) ""))
+         (rg (sh/exec-cmd (p-cmd b2 (list "--gc-size" "65536")) ""))
+         (f4 (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) want)) (cat label " run x64 -O1 == " want) (cat (at r1 1) (at r1 2)) (fx+ f3 _sk)))
+         (f5 (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) want)) (cat label " run x64 -O2 == " want) (cat (at r2 1) (at r2 2)) f4))
+         (f6 (chk (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) want)) (cat label " run x64 GC64K == " want) (cat (at rg 1) (at rg 2)) f5))
+         (f7 (if (fx> (len qemu) 0)
+               (let ((ra (sh/exec-cmd (if use-pin (list ts "-c" "0" qemu ba) (list qemu ba)) "")))
+                 (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) want)) (cat label " run aarch64 == " want) (cat (at ra 1) (at ra 2)) f6))
+               (skp (cat label " run aarch64") "qemu-aarch64 not found" no-skip f6))))
+    (if (not do-wasm)
+      f7
+      (let* ((cw (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--caps" caps "--out-obj" bw "--file" src) ""))
+             (f8 (chk (fx= (at cw 0) 0) (cat label " compile wasm32-wasi") (at cw 2) f7)))
+        (if (fx> (len node) 0)
+          (let ((rw (sh/exec-cmd (list node js bw) "")))
+            (chk (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) want)) (cat label " run wasm32 == " want) (cat (at rw 1) (at rw 2)) f8))
+          (skp (cat label " run wasm32") "node not found" no-skip f8))))))
+
+;; Run the read-file IO matrix with a fresh background FIFO writer feeding 65536 bytes per invocation.
+(def- run-io-one ((cmd-str str) (fifo str) (label str) (fail i64)) -> i64 (!io !exec !try)
+  (let* ((sh-cmd (cat "rm -f '" fifo "' && mkfifo '" fifo "' && "
+                      "(dd if=/dev/zero bs=65536 count=1 2>/dev/null | tr '\\000' 'P' > '" fifo "') & "
+                      "wp=$!; out=$(" cmd-str "); rc=$?; wait $wp 2>/dev/null || true; rm -f '" fifo "'; printf '%s' \"$out\"; exit $rc"))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" sh-cmd) "")))
+    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "IO-OK")) label (cat (at r 1) (at r 2)) fail)))
+
+;; Build a deterministic byte string of length n by doubling seed without external tools.
+(def- mk-bytes ((seed str) (n i64)) -> str
+  (if (fx>= (len seed) n)
+    (sub seed 0 n)
+    (mk-bytes (cat seed seed) n)))
+
+;; Execute all startup, read-file, large LOS buffer, 1-CPU pool, and --lib reinit multi-target checks.
+(def xa-cli-main () -> i64 (!fs !io !exec !try)
+  (let* ((no-skip (no-skip-p))
+         (qemu (find-qemu-a64))
+         (node (find-node))
+         (ts0 (sh/which "taskset"))
+         (ts (if (stringp ts0) ts0 ""))
+         (cc (sh/which "cc"))
+         (dir (sh/mktemp-dir "alien_mt_startup_rf_")))
+    (print "=== startup_readfile_los_test (-O1 == -O2 == GC64K == AArch64 == Wasm32 + --lib) ===")
+    (write-file (cat dir "/run_wasi.js") (node-wasi-js))
+    (write-file (cat dir "/min.aln") (src-min-startup))
+    (write-file (cat dir "/los.aln") (src-pure-los))
+    (write-file (cat dir "/io.aln") (src-io-edges dir))
+    (write-file (cat dir "/par1.aln") (src-par-1cpu))
+    (write-file (cat dir "/zero.bin") "")
+    (write-file (cat dir "/m3.bin") (cat "A" (cat (mk-bytes "xxxxxxxx" 3145731) "Z")))
+    (write-file (cat dir "/m17.bin") (cat "B" (cat (mk-bytes "yyyyyyyy" 17825797) "Y")))
+    (let* ((f0 0)
+           (f1 (run-matrix "min_startup" (cat dir "/min.aln") "io" "MIN-OK 42" t nil dir qemu node ts no-skip f0))
+           (f2 (run-matrix "pure_los" (cat dir "/los.aln") "io" "LOS-OK" t nil dir qemu node ts no-skip f1))
+           (f3 (run-matrix "par_1cpu" (cat dir "/par1.aln") "actors,io,try" "PAR-OK" nil t dir qemu node ts no-skip f2))
+           (f3b (run-c1-symfree-qs dir qemu no-skip f3))
+           (io1 (cat dir "/io_o1"))
+           (io2 (cat dir "/io_o2"))
+           (ioa (cat dir "/io_a64"))
+           (fifo (cat dir "/fifo.pipe"))
+           (ci1 (sh/exec-cmd (list "./build/alien" "-O1" "--caps" "fs-ro,io,try" "--out-elf" io1 "--file" (cat dir "/io.aln")) ""))
+           (ci2 (sh/exec-cmd (list "./build/alien" "-O2" "--caps" "fs-ro,io,try" "--out-elf" io2 "--file" (cat dir "/io.aln")) ""))
+           (cia (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--caps" "fs-ro,io,try" "--out-elf" ioa "--file" (cat dir "/io.aln")) ""))
+           (f4 (chk (fx= (at ci1 0) 0) "io_edges compile x64 -O1" (at ci1 2) f3b))
+           (f5 (chk (fx= (at ci2 0) 0) "io_edges compile x64 -O2" (at ci2 2) f4))
+           (f6 (chk (fx= (at cia 0) 0) "io_edges compile aarch64 -O2" (at cia 2) f5))
+           (f7 (run-io-one io1 fifo "io_edges run x64 -O1 (0B, 3M, 17M, procfs, FIFO, xa-try)" f6))
+           (f8 (run-io-one io2 fifo "io_edges run x64 -O2 (0B, 3M, 17M, procfs, FIFO, xa-try)" f7))
+           (f9 (run-io-one (cat io2 " --gc-size 65536") fifo "io_edges run x64 GC64K (0B, 3M, 17M, procfs, FIFO, xa-try)" f8))
+           (f10 (if (fx> (len qemu) 0)
+                  (run-io-one (cat qemu " " ioa) fifo "io_edges run aarch64 (0B, 3M, 17M, procfs, FIFO, xa-try)" f9)
+                  (skp "io_edges run aarch64" "qemu-aarch64 not found" no-skip f9)))
+           (f11 (if (stringp cc)
+                  (let* ((lsrc (cat dir "/lib_los.aln"))
+                         (lobj (cat dir "/lib_los.o"))
+                         (rto (cat dir "/lib_los_rt.o"))
+                         (chost (cat dir "/host.c"))
+                         (lbin (cat dir "/host_bin"))
+                         (_w1 (write-file lsrc (src-lib-reinit)))
+                         (_w2 (write-file chost (src-lib-host-c)))
+                         (cl (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-shared-rt" "--lib-prefix" "ls_"
+                                                "--strict-types" "--strict-c-abi" "--out-obj" lobj "--file" lsrc) ""))
+                         (fa (chk (fx= (at cl 0) 0) "lib_reinit compile --lib-shared-rt -O2" (at cl 2) f10))
+                         (cr (sh/exec-cmd (list "./build/alien" "--lib" "--emit-lib-rt" "--rt-from" lobj "--out-obj" rto) ""))
+                         (fa2 (chk (fx= (at cr 0) 0) "lib_reinit --emit-lib-rt" (at cr 2) fa))
+                         (lk (sh/exec-cmd (list cc "-O2" chost lobj rto "-pthread" "-lm" "-o" lbin) ""))
+                         (fb (chk (fx= (at lk 0) 0) "lib_reinit link C host" (at lk 2) fa2))
+                         (rl (sh/exec-cmd (list lbin) "")))
+                    (chk (and (fx= (at rl 0) 0) (equal (s/trim (at rl 1)) "LIB-REINIT-OK"))
+                         "lib_reinit 3-cycle init/LOS/trim/detach/shutdown" (cat (at rl 1) (at rl 2)) fb))
+                  (skp "lib_reinit C host" "cc not found" no-skip f10))))
+      (sh/rm-rf dir)
+      (if (fx= f11 0)
+        (progn (print "PASS: startup_readfile_los_test (0 failures)") 0)
+        (progn (print (cat "FAIL: startup_readfile_los_test (" (str f11) " failures)")) 1)))))
