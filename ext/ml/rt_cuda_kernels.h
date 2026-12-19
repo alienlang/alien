@@ -1545,6 +1545,9 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_hstu_fast_unbind(st); /* CR6-W2: same for the fast HSTU functions */
         rt_topk_fast_unbind(st); /* CR7-W2: same for the fast 2-pass TOPK functions */
         rt_cuda_unload_mod_safe(st, &st->cu.plan_recsys_mod);
+        st->cu.fn_pr_topk = NULL;
+        st->cu.fn_pr_bcopy = NULL;
+        st->cu.bcopy_probe_state = 0;
         rt_cuda_unload_mod_safe(st, &st->cu.recsys_v2_mod);
         rt_cuda_unload_mod_safe(st, &st->cu.xform_mod);
         if (st->cu.xform_det_mod) {

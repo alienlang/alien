@@ -457,7 +457,7 @@ static inline void rt_shm_publish_resp(RtShmHeader *hdr, uint32_t seq, uint32_t 
 }
 
 /* Main SHM SPSC ring service loop. Returns true if detached back to AF_UNIX, false to stop. */
-static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *stop_flag,
+RT_NOINLINE static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *stop_flag,
                               bool (*line_fn)(RtState *, int, char *)) {
     RtShmHeader *hdr = (RtShmHeader *)st->shm_base;
     const uint8_t *req_buf = (const uint8_t *)st->shm_base + st->shm_req_off;

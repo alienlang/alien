@@ -8303,7 +8303,7 @@ static int rt_wh_wav_load(RtState *st, char **a, char *errcode, char *errbuf, si
     return 1;
 }
 
-static int rt_cuda_whisper_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_cuda_whisper_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                         char *payload, size_t psz,
                                         char *errcode, char *errbuf, size_t errsz) {
     (void)payload; (void)psz;

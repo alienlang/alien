@@ -20853,19 +20853,7 @@ static int rt_flx_rope_table(RtState *st, char **a, char *errcode, char *errbuf,
 
 /* PNG (8-bit RGB, zlib stored blocks) */
 static uint32_t rt_flx_crc(uint32_t crc, const uint8_t *p, size_t n) {
-    static uint32_t tab[256];
-    static int init;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1u) ? 0xedb88320u ^ (c >> 1) : c >> 1;
-            tab[i] = c;
-        }
-        init = 1;
-    }
-    crc = ~crc;
-    for (size_t i = 0; i < n; ++i) crc = tab[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
-    return ~crc;
+    return rt_ieee_crc32_update(crc, p, n);
 }
 
 static void rt_flx_be32(uint8_t *p, uint32_t v) {

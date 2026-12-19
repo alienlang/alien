@@ -3350,7 +3350,7 @@ RT_ST_UNUSED static void rt_safetensors_fork_drop_all(void) {
 /* ---------------------------------------------------------------------------
  * Dispatcher: 1 = handled OK, -1 = handled error, 0 = not a SAFETENSORS_ verb
  * ------------------------------------------------------------------------- */
-RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                        char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "SAFETENSORS_", 12) != 0) return 0;
     payload[0] = '\0';

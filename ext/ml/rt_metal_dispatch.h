@@ -1068,7 +1068,7 @@ static bool rt_mtl_exec_verb(RtState *st, const char *name, char **args, int nar
 }
 
 /* handle_line hook: serves MTL_* verbs and the Metal INFO payload; false lets the daemon continue. */
-static bool rt_mtl_handle_line(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
+RT_NOINLINE static bool rt_mtl_handle_line(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
     if (st->is_metal && strcmp(verb, "INFO") == 0) {
         rt_mtl_send_info(st, fd, req_id);
         return true;

@@ -1320,7 +1320,7 @@ static bool rt_qd_try_llama_fast(RtState *st, int fd, uint64_t req_id, const RtC
 }
 
 /* Runs the greedy loop described above and sends its single reply. */
-static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
+RT_NOINLINE static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
     int64_t n_steps = 0, bs = 0, n_kv = 0, n_stop = 0;
     uint64_t meta_h = 0;
     if (ntoks < 9 || !rt_parse_i64(toks[4], &n_steps) || !rt_parse_i64(toks[5], &bs) || !rt_parse_u64(toks[6], &meta_h) ||
@@ -1357,7 +1357,13 @@ static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char 
         return;
 
     /* Generic fallback: PLAN_RUN tokens V1 id PLAN_RUN plan ni meta kv... 0 */
-    static char *ptoks[RT_PLAN_MAX_IO + 8];
+    RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
+    if (!ds) {
+        free(pref_toks);
+        send_err(fd, req_id, 0, "ERR_OOM", "PLAN_DECODE_GREEDY dispatch scratch allocation failed");
+        return;
+    }
+    char **ptoks = ds->qd_ptoks;
     char ni_buf[24];
     snprintf(ni_buf, sizeof(ni_buf), "%" PRId64, n_kv + 1);
     ptoks[0] = toks[0];
@@ -1405,7 +1411,7 @@ static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t req_id, char 
         size_t keep = rn;
         while (keep > 0 && (resp[keep - 1] == '\n' || resp[keep - 1] == '\r')) resp[--keep] = '\0';
         uint64_t hp = 0, hl = 0;
-        static char *rt[RT_PLAN_MAX_IO + 4];
+        char **rt = ds->qd_rt;
         int nt = keep > 0 && strncmp(resp, "OK ", 3) == 0 ? split_ws(resp, rt, RT_PLAN_MAX_IO + 3) : 0;
         if (nt != 4 || !rt_parse_u64(rt[2], &hp) || !rt_parse_u64(rt[3], &hl)) {
             for (int i = 2; i < nt; ++i) { /* never leave a published output behind */

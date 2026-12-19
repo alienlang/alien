@@ -4301,7 +4301,7 @@ static bool rt_nccl_comm_allreduce_async(RtState *st, int pg_id, const char *op_
  * Wire dispatch (0 = not a P2P verb, 1 = OK with payload, -1 = error)
  * ------------------------------------------------------------------------- */
 
-static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t payload_sz,
                                     char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "DIST_", 5) != 0) return 0;

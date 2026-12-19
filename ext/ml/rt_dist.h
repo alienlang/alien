@@ -14,7 +14,9 @@
 
 #define RT_MAX_DIST_GROUPS 16
 #define RT_DIST_MAGIC "AMLDIST1"
+#ifndef RT_DIST_MAX_WORLD
 #define RT_DIST_MAX_WORLD 256
+#endif
 
 /* -------------------------------------------------------------------------
  * Minimal Dynamic NCCL ABI (zero NCCL SDK header dependency)
