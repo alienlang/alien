@@ -18,7 +18,7 @@
 (def- guest-bmi2-select-src () -> str
   (cat
     "(module w10_sound\n"
-    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write cmp-spill-gc u16-chain-lp c3-wrap-read dsb-neg-oob-direct dsb-neg-oob-off)\n"
+    "  (export main bmi2-run bmi2-collide unguarded-read unguarded-write cmp-spill-gc u16-chain-lp c3-wrap-read dsb-neg-oob-direct dsb-neg-oob-off run-dsb-underflow)\n"
     "  (def bmi2-run ((v u8-vec) (a i64) (b i64) (c i64) (n i64) (acc i64)) -> i64\n"
     "    (if (fx>= n (u8-vec-len v)) acc\n"
     "      (let* ((k1 (fxand (fx+ n (u8-vec-ref v n)) 15)) (k2 (fxand (fx+ n 3) 15)) (k3 (fxand (fx+ n 7) 15))\n"
@@ -47,6 +47,22 @@
     "        (sel-spill (fx+ k 5) (fx- n 1) na nb v2 v1 v3 v4 v5 v6 (fx+ p 1) (fx- q 1) (fx+ r 2) (fx- s 2)\n"
     "                   (fxxor acc (fx+ (fx+ v1 v2) (fx+ (fx+ v3 v4) (fx+ v5 v6))))))))\n"))
 
+;; Shared runtime-vector signed-underflow regression kernel (used by x86-64, AArch64, and Wasm32 legs).
+(def- dsb-underflow-src () -> str
+  (cat
+    "  ;; Regression: signed i64 underflow in `(idx | (hi - idx)) >= 0` (`idx = max_fixnum`, `hi = -2`) must not fold `l.le`.\n"
+    "  (def- dsb-underflow-lp ((v !u8-vec) (p i64) (idx i64) (hi i64) (k i64) (acc i64)) -> i64\n"
+    "    (if (fx<= k 0) acc\n"
+    "      (let* ((n (u8-vec-len v)) (m (fxor idx (fx- hi idx))))\n"
+    "        (if (fx>= m 0)\n"
+    "          (let* (((v1 !u8-vec) (u8-vec-set v 0 (fxand p 255)))\n"
+    "                 (r (if (fx> k 1) (if (fx<= idx hi) (fx+ n 100) (fx+ n 200)) (fx+ n 300))))\n"
+    "            (dsb-underflow-lp v1 p idx hi (fx- k 1) (fx+ acc r)))\n"
+    "          (dsb-underflow-lp v p idx hi (fx- k 1) (fx+ acc (fx+ n 400)))))))\n"
+    "  (def run-dsb-underflow ((vlen i64) (p i64) (w i64-vec) (k i64)) -> i64\n"
+    "    (let (((v !u8-vec) (u8-vec-make vlen 0)))\n"
+    "      (if (fx<= p (u8-vec-len v)) (dsb-underflow-lp v p (i64-vec-ref w 0) (i64-vec-ref w 1) k 0) -1)))\n"))
+
 ;; Builds the dom-span BCE negative-index u8-vec-copy soundness regression guests.
 (def- guest-dsb-neg-src () -> str
   (cat
@@ -64,7 +80,8 @@
     "        (if (fx<= j lim)\n"
     "          (let (((v1 !u8-vec) (u8-vec-copy v (fx+ j 3) v 0 4)))\n"
     "            (dsb-neg-oob-off (if (fx= n 9999) (u8-vec-make 64 0) v1) w (fx- n 1) (fx+ acc sink)))\n"
-    "          -1))))\n"))
+    "          -1))))\n"
+    (dsb-underflow-src)))
 
 ;; Builds the adversarial IPA-UB, DSB, shift-factoring, R4 dead-param, and diamond-merge soundness cases.
 (def- guest-soundness-src () -> str
@@ -196,7 +213,9 @@
     "           (t-no1 (trapped-p (xa-try (lambda () (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 -4) n1 0)))))\n"
     "           (t-no2 (trapped-p (xa-try (lambda () (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 -10000000) n1 0)))))\n"
     "           (t-nop (fx= (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 4) n1 0) 11868309606246996))\n"
-    "           (t-neg (and t-nd1 (and t-nd2 (and t-ndp (and t-no1 (and t-no2 t-nop))))))\n"
+    "           (ufw (i64-vec-set (i64-vec-make 2 -2) 0 1152921504606846975))\n"
+    "           (t-uf (fx= (run-dsb-underflow 16 0 ufw 3) 748))\n"
+    "           (t-neg (and t-nd1 (and t-nd2 (and t-ndp (and t-no1 (and t-no2 (and t-nop t-uf)))))))\n"
     "           (err (fx+ (if t-gd 0 1) (fx+ (if t-er 0 2) (fx+ (if t-ew 0 4) (fx+ (if t-cl 0 8)\n"
     "                 (fx+ (if t-su 0 16) (fx+ (if t-mo 0 32) (fx+ (if t-sw 0 64) (fx+ (if t-r4 0 128)\n"
     "                 (fx+ (if t-dm 0 256) (fx+ (if t-wr 0 512) (fx+ (if t-u3 0 1024)\n"
@@ -488,13 +507,137 @@
       ((not (fx= (run-airl-probe st p (cat dir "/sf_gtok.airl") (sf-imm-fixture "(l.gt (i 100) xv)" t) nd nil "shl-factor positive control l.gt 100 failed to cancel") 0)) 1)
       (t 0))))
 
+;; Builds a dom-span BCE AIR-L fixture checking `l.ule idx ln` or `l.le idx h1` after `(idx | ((ln - 16) - idx)) >= 0`.
+(def- dsb-add-span-cmp-fixture ((sar-p bool) (cmp-inst str)) -> str
+  (cat
+    (dsb-idx-prologue sar-p)
+    "      (= (h1 i64) (l.sub ln (i 16)))\n"
+    "      (= (d1 i64) (l.sub h1 idx))\n"
+    "      (= (m1 i64) (l.or idx d1))\n"
+    "      (= (g1 b1) (l.ge m1 (i 0)))\n"
+    "      (br g1 b_ok b_no))\n"
+    "    (block b_ok ()\n"
+    "      " cmp-inst "\n"
+    "      (ret chk))\n"
+    "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n"))
+
+;; Builds a dom-span BCE AIR-L fixture checking non-len `hi` span mask `(idx | (hi - idx)) >= 0` with body `body-inst`.
+(def- dsb-nonlen-span-fixture ((sar-p bool) (body-inst str)) -> str
+  (let ((par (if sar-p "(raw i64) (hi i64)" "(idx i64) (hi i64)"))
+        (sar (if sar-p "      (= (idx i64) (l.sar raw (i 3)))\n" "")))
+    (cat
+      "(air-module m_dsb\n"
+      "  (func f ((v val ((kind u8-vec))) " par ") -> (b1)\n"
+      "    (attrs loop-opt)\n"
+      "    (block entry ((v val ((kind u8-vec))) " par ")\n"
+      "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+      sar
+      "      (= (d1 i64) (l.sub hi idx))\n"
+      "      (= (m1 i64) (l.or idx d1))\n"
+      "      (= (g1 b1) (l.ge m1 (i 0)))\n"
+      "      (br g1 b_ok b_no))\n"
+      "    (block b_ok ()\n"
+      body-inst
+      "      (ret chk))\n"
+      "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n")))
+
+;; Builds a double-mask `(m1 | m2) >= 0` dom-span BCE fixture for `sp1`/`sp2` edge propagation and rewrite checks.
+(def- dsb-dbl-span-fixture ((sar-p bool) (body-inst str)) -> str
+  (let ((par (if sar-p "(r1 i64) (r2 i64) (hi i64)" "(i1 i64) (i2 i64) (hi i64)"))
+        (sar (if sar-p "      (= (i1 i64) (l.sar r1 (i 3)))\n      (= (i2 i64) (l.sar r2 (i 3)))\n" "")))
+    (cat
+      "(air-module m_dsb\n"
+      "  (func f ((v val ((kind u8-vec))) " par ") -> (b1)\n"
+      "    (attrs loop-opt)\n"
+      "    (block entry ((v val ((kind u8-vec))) " par ")\n"
+      "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+      sar
+      "      (= (h1 i64) (l.sub ln (i 16)))\n"
+      "      (= (d1 i64) (l.sub h1 i1))\n"
+      "      (= (m1 i64) (l.or i1 d1))\n"
+      "      (= (d2 i64) (l.sub h1 i2))\n"
+      "      (= (m2 i64) (l.or i2 d2))\n"
+      "      (= (mb i64) (l.or m1 m2))\n"
+      "      (= (g1 b1) (l.ge mb (i 0)))\n"
+      "      (br g1 b_ok b_no))\n"
+      "    (block b_ok ()\n"
+      body-inst
+      "      (ret chk))\n"
+      "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n")))
+
+;; Builds a dom-span BCE AIR-L fixture with custom index definition `idx-def` (param `par`) and `b_ok` body `body-inst`.
+(def- dsb-custom-span-fixture ((par str) (idx-def str) (body-inst str)) -> str
+  (cat
+    "(air-module m_dsb\n"
+    "  (func f ((v val ((kind u8-vec))) " par ") -> (b1)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((v val ((kind u8-vec))) " par ")\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+    idx-def
+    "      (= (h1 i64) (l.sub ln (i 16)))\n"
+    "      (= (d1 i64) (l.sub h1 idx))\n"
+    "      (= (m1 i64) (l.or idx d1))\n"
+    "      (= (g1 b1) (l.ge m1 (i 0)))\n"
+    "      (br g1 b_ok b_no))\n"
+    "    (block b_ok ()\n"
+    body-inst
+    "      (ret chk))\n"
+    "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n"))
+
+;; Builds a dom-span BCE AIR-L fixture verifying `(l.gt ub 0)` `lb|ub` fact never aliases `(l.le lb ub)`.
+(def- dsb-ns-collision-fixture () -> str
+  (cat
+    "(air-module m_dsb\n"
+    "  (func f ((v val ((kind u8-vec))) (lb i64) (ub i64)) -> (b1)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((v val ((kind u8-vec))) (lb i64) (ub i64))\n"
+    "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+    "      (= (g1 b1) (l.gt ub (i 0)))\n"
+    "      (br g1 b_ok b_no))\n"
+    "    (block b_ok ()\n"
+    "      (= (chk b1) (l.le lb ub))\n"
+    "      (ret chk))\n"
+    "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n"))
+
 ;; Verifies dom-span BCE `"@"` and `ub|` positive precision removal and exact boundary soundness across all span/ub sites.
 (def- check-dsb-probes ((st str) (dir str)) -> i64 (!fs !exec !io)
-  (let ((p "xa-air-dom-span-bce-text") (nd "(l.eq (i 0) (i 0))"))
+  (let ((p "xa-air-dom-span-bce-text") (nd "(l.eq (i 0) (i 0))")
+        (nl-same "      (= (d2 i64) (l.sub hi idx))\n      (= (m2 i64) (l.or idx d2))\n      (= (chk b1) (l.ge m2 (i 0)))\n")
+        (nl-dbl1 (cat "      (= (d2 i64) (l.sub hi idx))\n      (= (m2 i64) (l.or idx d2))\n"
+                      "      (= (d3 i64) (l.sub ln idx))\n      (= (m3 i64) (l.or idx d3))\n"
+                      "      (= (mb i64) (l.or m2 m3))\n      (= (chk b1) (l.ge mb (i 0)))\n"))
+        (nl-dbl2 (cat "      (= (d3 i64) (l.sub ln idx))\n      (= (m3 i64) (l.or idx d3))\n"
+                      "      (= (d2 i64) (l.sub hi idx))\n      (= (m2 i64) (l.or idx d2))\n"
+                      "      (= (mb i64) (l.or m3 m2))\n      (= (chk b1) (l.ge mb (i 0)))\n"))
+        (sr0-body (cat "      (= (ix8 i64) (l.add idx (i 8)))\n      (= (h2 i64) (l.sub ln (i 8)))\n"
+                       "      (= (d2 i64) (l.sub h2 ix8))\n      (= (m2 i64) (l.or ix8 d2))\n      (= (chk b1) (l.ge m2 (i 0)))\n"))
+        (sr0-pos (cat "      (= (ix8 i64) (l.add idx (i 8)))\n      (= (h2 i64) (l.sub ln (i 12)))\n"
+                      "      (= (d2 i64) (l.sub h2 ix8))\n      (= (m2 i64) (l.or ix8 d2))\n      (= (chk b1) (l.ge m2 (i 0)))\n"))
+        (ule-ln "      (= (chk b1) (l.ule idx ln))\n"))
     (cond
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_pos.airl") (dsb-add-span-fixture nil "16") nd t "dom-span add-span lost positive BCE on valid >=0 index") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_bnd.airl") (dsb-add-span-fixture nil "17") nd nil "dom-span add-span over-folded off-by-one width 17") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_ub_bnd.airl") (dsb-add-span-fixture t "17") nd nil "dom-span add-span ub| over-folded off-by-one width 17") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_wk_neg.airl") (dsb-add-span-fixture nil "8") nd nil "dom-span add-span folded weaker len-8 mask on unbounded i64 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_wk_pos.airl") (dsb-add-span-fixture t "8") nd t "dom-span add-span lost weaker len-8 mask on fit-m sar3 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_ule_raw_neg.airl") (dsb-add-span-cmp-fixture nil "(= (chk b1) (l.ule idx ln))") nd nil "dom-span add-span folded l.ule idx ln on unbounded i64 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_ule_sar_pos.airl") (dsb-add-span-cmp-fixture t "(= (chk b1) (l.ule idx ln))") nd t "dom-span add-span lost l.ule idx ln on fit-m sar3 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_le_raw_neg.airl") (dsb-add-span-cmp-fixture nil "(= (chk b1) (l.le idx h1))") nd nil "dom-span add-span folded l.le idx h1 on unbounded i64 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_le_sar_pos.airl") (dsb-add-span-cmp-fixture t "(= (chk b1) (l.le idx h1))") nd t "dom-span add-span lost l.le idx h1 on fit-m sar3 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_sr0_raw_neg.airl") (dsb-custom-span-fixture "(idx i64)" "" sr0-body) "(l.ge m2 (i 0))" t "dom-span add-span leaked sr0| for unbounded idx into ix8 mask rewrite") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_sr0_shr_pos.airl") (dsb-custom-span-fixture "(raw i64)" "      (= (idx i64) (l.shr raw (i 4)))\n" sr0-pos) "(l.le ix8 h2)" t "dom-span add-span lost sr0| l.le rewrite on bounded l.shr idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_and_ule_pos.airl") (dsb-custom-span-fixture "(raw i64)" "      (= (idx i64) (l.and raw (i 65535)))\n" ule-ln) nd t "dom-span add-span lost l.ule promotion on bounded l.and idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_zext32_pos.airl") (dsb-custom-span-fixture "(raw i32)" "      (= (idx i64) (l.zext (type i64) raw))\n" ule-ln) nd t "dom-span add-span lost l.ule promotion on i32 l.zext idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_zext64_neg.airl") (dsb-custom-span-fixture "(raw i64)" "      (= (idx i64) (l.zext (type i64) raw))\n" ule-ln) nd nil "dom-span add-span promoted same-width i64 l.zext idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_ns_col_neg.airl") (dsb-ns-collision-fixture) nd nil "dom-span proved-p aliased lb|ub fact to l.le lb ub") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_le_neg.airl") (dsb-nonlen-span-fixture t "      (= (chk b1) (l.le idx hi))\n") nd nil "dom-span add-span folded l.le on non-len hi") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_mk_pos.airl") (dsb-nonlen-span-fixture nil nl-same) nd t "dom-span mask-proved lost identical non-len mask CSE") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_d1_pos.airl") (dsb-nonlen-span-fixture nil nl-dbl1) "(l.ge m3 (i 0))" t "dom-span mask-proved lost double-mask p1 non-len simplification") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_d2_pos.airl") (dsb-nonlen-span-fixture nil nl-dbl2) "(l.ge m3 (i 0))" t "dom-span mask-proved lost double-mask p2 non-len simplification") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_s1_pos.airl") (dsb-dbl-span-fixture t "      (= (chk b1) (l.ule i1 ln))\n") nd t "dom-span double-mask edge lost sp1 fit-m l.ule") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_s2_pos.airl") (dsb-dbl-span-fixture t "      (= (chk b1) (l.ule i2 ln))\n") nd t "dom-span double-mask edge lost sp2 fit-m l.ule") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_r1_neg.airl") (dsb-dbl-span-fixture nil "      (= (chk b1) (l.ule i1 ln))\n") nd nil "dom-span double-mask edge folded sp1 unbounded l.ule") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_r2_neg.airl") (dsb-dbl-span-fixture nil "      (= (chk b1) (l.ule i2 ln))\n") nd nil "dom-span double-mask edge folded sp2 unbounded l.ule") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ult_pos.airl") (dsb-ult-fixture nil "9") nd t "dom-span l.ult lost positive BCE on valid >=0 index") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ult_bnd.airl") (dsb-ult-fixture nil "10") nd nil "dom-span l.ult over-folded off-by-one width 10") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ult_ub_bnd.airl") (dsb-ult-fixture t "10") nd nil "dom-span l.ult ub| over-folded off-by-one width 10") 0)) 1)
@@ -506,6 +649,35 @@
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ub_bnd.airl") (dsb-ub-fixture t "9") nd nil "dom-span edge-cmp l.le over-folded strict offset width 9") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ub_neg.airl") (dsb-ub-fixture nil "8") nd nil "dom-span ub-only folded without ge0 proof") 0)) 1)
       (t 0))))
+
+;; Verifies `run-dsb-underflow` returns 748 on Wasm32-WASI at -O1 and -O2 under node (or skips if node is absent).
+(def- check-wasm-uf ((alien str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] ipa_ub_bmi2_select_test: node not found (Wasm32 check skipped)") 0)
+      (let* ((wsrc (cat dir "/w10_uf.aln"))
+             (w1 (cat dir "/w10_uf_o1.wasm"))
+             (w2 (cat dir "/w10_uf_o2.wasm"))
+             (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                      "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+                      "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                      "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+                      "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+             (_ (write-file wsrc
+                  (cat "(module w10_uf\n  (export run-dsb-underflow main)\n" (dsb-underflow-src)
+                       "  (def main () -> i64\n"
+                       "    (let ((ufw (i64-vec-set (i64-vec-make 2 -2) 0 1152921504606846975)))\n"
+                       "      (run-dsb-underflow 16 0 ufw 3))))\n"
+                       "(import w10_uf)\n(print (w10_uf/main))\n")))
+             (c1 (run-out (list alien "--target" "wasm32-wasi" "-O1" "--file" wsrc "--out-obj" w1) "" "compile wasm32 -O1"))
+             (c2 (if (car c1) (run-out (list alien "--target" "wasm32-wasi" "-O2" "--file" wsrc "--out-obj" w2) "" "compile wasm32 -O2") c1))
+             (r1 (if (car c2) (run-out (list node "-e" js w1) "" "run wasm32 -O1") c2))
+             (r2 (if (car r1) (run-out (list node "-e" js w2) "" "run wasm32 -O2") r1)))
+        (cond
+          ((not (car r2)) (fail (cdr r2)))
+          ((not (and (equal (cdr r1) "748") (equal (cdr r2) "748")))
+           (fail (cat "Wasm32 dsb-underflow mismatch: O1=" (cdr r1) " O2=" (cdr r2) " (want 748)")))
+          (t 0))))))
 
 ;; Resolves the selftest compiler via testkit and runs all PTW IPA, shift-factoring, and dom-span BCE AIR-L probes.
 (def- check-airl-probes ((dir str)) -> i64 (!fs !fs-ro !exec !io)
@@ -543,18 +715,19 @@
           ((not (fx= (check-bmi2-disasm b-o2 b-os) 0)) 1)
           ((not (fx= (check-fs-and-image alien irv dir src-path) 0)) 1)
           ((not (fx= (check-airl-probes dir) 0)) 1)
+          ((not (fx= (check-wasm-uf alien dir) 0)) 1)
           (t
            (let ((qemu (sh/which "qemu-aarch64")))
              (if (null qemu)
                (progn (print "[SKIP] ipa_ub_bmi2_select_test: qemu-aarch64 not found (AArch64 check skipped)")
-                      (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG parity=" (cdr r-o1) ")")) 0)
+                      (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG/Wasm32 parity=" (cdr r-o1) ")")) 0)
                (let* ((ca (run-out (list alien "-O2" "--target" "aarch64" "--file" src-path "--bin" b-a64) "" "compile a64"))
                       (ra (if (car ca) (run-out (list qemu b-a64 "--call" "w10_sound/main") "" "run a64") ca)))
                  (cond
                    ((not (car ra)) (fail (cdr ra)))
                    ((not (equal (cdr ra) (cdr r-o1)))
                     (fail (cat "AArch64 mismatch: x64=" (cdr r-o1) " a64=" (cdr ra))))
-                   (t (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG/A64 parity=" (cdr r-o1) ")")) 0)))))))))))
+                   (t (print (cat "[PASS] ipa_ub_bmi2_select_test (O1/O2/Os/BMI2=0/GC64K/FS/IMG/A64/Wasm32 parity=" (cdr r-o1) ")")) 0)))))))))))
 
 ;; CLI entrypoint for the IPA-UB, BMI2, and l.select soundness regression suite.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
