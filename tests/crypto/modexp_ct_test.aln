@@ -1,6 +1,6 @@
 ;;; tests/crypto/modexp_ct_test.aln -- Constant-time Montgomery modular exponentiation (`bytes-modexp-ct`):
 ;;; 324-case differential sweep pinned against Python `pow(b, e, m)` across 8..4096 bits,
-;;; edge-case KATs, full RSA-2048 CRT + non-CRT round-trip, closure invocation, and 10 error checks.
+;;; edge-case KATs, full RSA-2048 CRT + non-CRT round-trip, x2 lockstep/fallback edges, closure invocation, and 17 error checks.
 (import crypto :as c)
 (import result :as r)
 
@@ -166,11 +166,63 @@
          (ct (bytes-modexp-ct m e65537 n))
          (pt (bytes-modexp-ct ct d n))
          (m1 (bytes-modexp-ct ct dp p))
-         (m2 (bytes-modexp-ct ct dq q)))
+         (m2 (bytes-modexp-ct ct dq q))
+         (x2 (bytes-modexp-ct-x2 ct dp p ct dq q)))
     (check "rsa2048-enc" c-want (c/hex-encode ct))
     (check "rsa2048-dec-full" (c/hex-encode m) (c/hex-encode pt))
     (check "rsa2048-crt-m1" m1-want (c/hex-encode m1))
-    (check "rsa2048-crt-m2" m2-want (c/hex-encode m2))))
+    (check "rsa2048-crt-m2" m2-want (c/hex-encode m2))
+    (check "rsa2048-crt-x2" (cat m1-want m2-want) (c/hex-encode x2))))
+
+;; Verify bytes-modexp-ct-x2 parity across asymmetric modulus/exponent/base lengths, leading-zero moduli,
+;; all-ones Kogge-Stone carry-ripple cases, 130/260-byte Horner chunk boundaries, and first-class closure call.
+(def- check-x2-edge ((label str) (b1 str) (e1 str) (m1 str) (b2 str) (e2 str) (m2 str)) -> bool
+  (let* ((want (cat (bytes-modexp-ct b1 e1 m1) (bytes-modexp-ct b2 e2 m2)))
+         (got (bytes-modexp-ct-x2 b1 e1 m1 b2 e2 m2)))
+    (check label (c/hex-encode want) (c/hex-encode got))))
+
+;; Run all bytes-modexp-ct-x2 parity and adversarial carry-ripple edge checks.
+(def- check-x2-suite () -> bool
+  (let* ((z127 (rep-byte 0 127 (strbuf-new 127)))
+         (ff128 (rep-byte 255 128 (strbuf-new 128)))
+         (ff256 (rep-byte 255 256 (strbuf-new 256)))
+         (ff130 (rep-byte 255 130 (strbuf-new 130)))
+         (ff131 (rep-byte 255 131 (strbuf-new 131)))
+         (ff261 (rep-byte 255 261 (strbuf-new 261)))
+         (ff512 (rep-byte 255 512 (strbuf-new 512)))
+         (m64-ff (cat (rep-byte 255 63 (strbuf-new 63)) (bytes-byte 253)))
+         (m128-3 (cat z127 (bytes-byte 3)))
+         (m128-5 (cat z127 (bytes-byte 5)))
+         (m128-ff (cat (rep-byte 255 127 (strbuf-new 127)) (bytes-byte 253)))
+         (m256-ff (cat (rep-byte 255 255 (strbuf-new 255)) (bytes-byte 253)))
+         (e15 (rep-byte 171 15 (strbuf-new 15)))
+         (e16 (rep-byte 205 16 (strbuf-new 16)))
+         (e64 (rep-byte 149 64 (strbuf-new 64)))
+         (e127 (rep-byte 183 127 (strbuf-new 127)))
+         (e128 (rep-byte 219 128 (strbuf-new 128)))
+         (e256 (rep-byte 165 256 (strbuf-new 256)))
+         (e65537 (cat (bytes-byte 1) (cat (bytes-byte 0) (bytes-byte 1)))))
+    (check-x2-edge "x2-small-asym" (bytes-byte 2) (bytes-byte 10) (cat (bytes-byte 3) (bytes-byte 233))
+      (bytes-byte 7) "" (bytes-byte 3))
+    (check-x2-edge "x2-closure" (bytes-byte 2) (bytes-byte 10) (cat (bytes-byte 3) (bytes-byte 233))
+      (bytes-byte 5) e65537 (bytes-byte 251))
+    (check "x2-funcall"
+      (c/hex-encode (cat (bytes-modexp-ct (bytes-byte 2) (bytes-byte 10) (cat (bytes-byte 3) (bytes-byte 233)))
+                         (bytes-modexp-ct (bytes-byte 5) e65537 (bytes-byte 251))))
+      (c/hex-encode (funcall bytes-modexp-ct-x2 (bytes-byte 2) (bytes-byte 10) (cat (bytes-byte 3) (bytes-byte 233))
+                      (bytes-byte 5) e65537 (bytes-byte 251))))
+    (check-x2-edge "x2-w4-w5-boundary" ff128 e15 m128-ff ff128 e16 ff128)
+    (check-x2-edge "x2-lockstep-64-128" ff128 e64 m64-ff ff130 e128 m128-ff)
+    (check-x2-edge "x2-lockstep-e65537" ff128 e65537 m128-ff ff131 e65537 m64-ff)
+    (check-x2-edge "x2-asym-elen-127-128" ff130 e127 ff128 ff131 e128 m128-ff)
+    (check-x2-edge "x2-skewed-512-0" ff128 ff512 (bytes-byte 7) ff128 "" m128-3)
+    (check-x2-edge "x2-leading-zero-mod" ff512 e128 m128-3 ff131 e16 m128-5)
+    (check-x2-edge "x2-all-ones-ripple-1024" ff128 ff128 ff128 m128-ff e128 m128-ff)
+    (check-x2-edge "x2-zero-exp-both" ff512 "" m128-ff ff128 "" m128-3)
+    (check-x2-edge "x2-zero-base" "" e128 ff128 (bytes-byte 0) e16 m128-ff)
+    (check-x2-edge "x2-mixed-128-256" ff131 e128 m128-ff ff261 e256 m256-ff)
+    (check-x2-edge "x2-both-256-ripple" ff256 ff256 ff256 ff512 e256 m256-ff)
+    (check-x2-edge "x2-mixed-1-512" (bytes-byte 254) e65537 (bytes-byte 5) ff512 e16 ff512)))
 
 ;; Assert that a thunk raises a runtime error via xa-try and its message contains needle.
 (def- assert-fails ((label str) (needle str) (thunk (fn () str))) -> bool !try
@@ -196,18 +248,27 @@
       (lambda () -> str (bytes-modexp-ct "a" "b" (cat (bytes-byte 1) (bytes-byte 0)))))
     (assert-fails "mod-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" "b" s513)))
     (assert-fails "base-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct s513 "b" m3)))
-    (assert-fails "exp-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" s513 m3)))))
+    (assert-fails "exp-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct "a" s513 m3)))
+    (assert-fails "x2-mod1-empty" "invalid modulus" (lambda () -> str (bytes-modexp-ct-x2 "a" "b" "" "a" "b" m3)))
+    (assert-fails "x2-mod2-empty" "invalid modulus" (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 "a" "b" "")))
+    (assert-fails "x2-mod2-even" "invalid modulus"
+      (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 "a" "b" (cat (bytes-byte 1) (bytes-byte 0)))))
+    (assert-fails "x2-mod2-one" "invalid modulus" (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 "a" "b" (bytes-byte 1))))
+    (assert-fails "x2-base2-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 s513 "b" m3)))
+    (assert-fails "x2-exp2-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 "a" s513 m3)))
+    (assert-fails "x2-mod2-513b" "invalid modulus" (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 "a" "b" s513)))))
 
-;; Run all KATs, 324 differential cases, RSA-2048 CRT + non-CRT round-trip, and 10 error checks.
+;; Run all KATs, 324 differential cases, RSA-2048 CRT + non-CRT round-trip, x2 edge suite, and error checks.
 (def main () -> str !try
   (let* ((mlens (list 1 7 8 9 16 24 32 40 64 72 128 136 248 256 264 384 504 512))
          (tr (sweep-all mlens 0 (strbuf-new 48690))))
     (check-kats)
     (check-rsa2048)
+    (check-x2-suite)
     (check "sweep-bytes" "48690" (str (len tr)))
     (check "sweep-sha256" "8cba07e892278c742e4497e9fa9d945eabd3c88ab9004084f0e370651166823f"
       (c/hex-encode (sha256 tr)))
     (check-errors)
-    "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 10 error checks"))
+    "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks"))
 
 (print (main))

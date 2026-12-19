@@ -727,6 +727,7 @@
                (equal nm "rt_b_bytes_hkdf_sha256_expand_label")) 4)
           ((or (equal nm "rt_b_bytes_blake2b_param") (equal nm "rt_b_bytes_sha256_from_midstate")
                (equal nm "rt_b_bytes_aes128_ccm_star_seal") (equal nm "rt_b_bytes_aes128_ccm_star_open")) 5)
+          ((equal nm "rt_b_bytes_modexp_ct_x2") 6)
           (t -1)))
     (99 (cond
           ((equal nm "rt_b_cons") 2)
