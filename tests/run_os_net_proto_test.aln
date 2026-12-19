@@ -814,7 +814,30 @@
          (ok (chk (and (equal (abi/netoutcome-code (hloop/hostloopresult-outcome v-ovf)) "ERR_NET_PROTO")
                        (null (hloop/hostloopresult-head v-ovf))
                        (not (has conns-after cid-dr)))
-                  "V2-05 (host): K13 drain-only framing charge failure retires conn and publishes ERR_NET_PROTO" ok)))
+                  "V2-05 (host): K13 drain-only framing charge failure retires conn and publishes ERR_NET_PROTO" ok))
+         ;; Host RX credit gate (has-rx-credit-p): INT61_MAX wrap, negative buf/rx-cr, exact fit & +1 cap.
+         (mx-rx 1152921504606846975)
+         (rs-rx (hstmod/make-hostrxstream h-dr hg-dr oid-dr cid-dr nil nil nil
+                  (h1/os-net-http1-resp-new nil nil t 65536 (h1/make-http1redirectctx nil 0 0 0 "" nil "" ""))
+                  999999 65536 "hello" t))
+         (pump-rx (lambda ((buf-b i64) (rx-cr i64)) -> hloop/HostLoopResult
+                    (let* ((p-dr (hloop/hostloopstate-pipe hst-dr)) (st-b (pipe/netpipestate-broker p-dr))
+                           (he0 (get (cs/netbrokerstate-handles st-b) h-dr))
+                           (he1 (cs/net-handle-with-rx he0 (cs/nethandleentry-rx-chunks he0) rx-cr))
+                           (st-b1 (cs/net-broker-with-ops-handles st-b (cs/netbrokerstate-ops st-b)
+                                    (put (cs/netbrokerstate-handles st-b) h-dr he1) (cs/netbrokerstate-staged st-b)
+                                    (cs/netbrokerstate-next-rec-id st-b) (cs/netbrokerstate-next-handle-id st-b)
+                                    (cs/netbrokerstate-next-gen st-b) (cs/netbrokerstate-total-ops st-b)))
+                           (st-b2 (cs/net-put-dom-counters st-b1 5 1 (cs/make-netdomcounters 1 1 1 0 0 0 buf-b))))
+                      (hhttp/pump-rx-stream (hstmod/os-net-host-loop-with-pipe hst-dr (pipe/net-pipe-with-broker p-dr st-b2)) 5 rs-rx t nil))))
+         (ok (chk (and (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx mx-rx 0))) "rx_pending")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx -1 0))) "rx_pending")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx 0 -1))) "rx_pending")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx -1 -1))) "rx_pending")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx 0 4))) "rx_pending")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx 2031617 0))) "rx_pending")
+                       (equal (abi/netoutcome-code (hloop/hostloopresult-outcome (pump-rx 2031616 3))) ""))
+                  "host RX credit gate: INT61_MAX wrap, negative credits, exact 2 MiB fit & +1 cap" ok)))
     ok))
 
 ;; Live --acr hosted DoH resolution fixture exercising os_net_host_resolve across the 4-way split!

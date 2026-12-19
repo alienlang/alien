@@ -797,7 +797,7 @@
                       (dom (cs/netcaller-dom-id caller))
                       (cgen (cs/netcaller-domain-gen caller))
                       (dc (cs/net-get-dom-counters st0 dom cgen))
-                      (new-stg (fx+ (cs/netdomcounters-staging-bytes dc) max-hb))
+                      (cur-stg (cs/netdomcounters-staging-bytes dc))
                       (is-new (equal (flowctx-retry-of ctx) ""))
                       (nval (if (or (not is-new) (null nonce-opt)) "" nonce-opt))
                       (sval (if (null tls-seed-opt) "" tls-seed-opt))
@@ -806,13 +806,14 @@
                  (cond
                    ((fx> max-hb (cs/NET-MAX-TX-FRAMING-BYTES))
                     (flow-fail-terminal st0 kt ctx (abi/NetErrClean) "ERR_SIZE" "" nil))
-                   ((fx> new-stg (cs/NET-MAX-STAGING-PER-DOM))
+                   ((or (fx< cur-stg 0) (fx> max-hb (fx- (cs/NET-MAX-STAGING-PER-DOM) cur-stg)))
                     (flow-fail-terminal st0 kt ctx (abi/NetErrClean) "ERR_LIMIT" "" nil))
                    ((or (not nonce-ok) (not seed-ok))
                     ;; Entropy failure before any burn, socket, or key reservation -> NetErrClean(ERR_STATE).
                     (flow-fail-terminal st0 kt ctx (abi/NetErrClean) "ERR_STATE" "" nil))
                    (t
-                    (let* ((dc2 (cs/make-netdomcounters
+                    (let* ((new-stg (fx+ cur-stg max-hb))
+                           (dc2 (cs/make-netdomcounters
                                   (cs/netdomcounters-occupied-slots dc) (cs/netdomcounters-live-ops dc)
                                   (cs/netdomcounters-live-handles dc) (cs/netdomcounters-live-resolves dc)
                                   new-stg (cs/netdomcounters-head-credit-bytes dc)
