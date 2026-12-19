@@ -1269,7 +1269,7 @@
                  (rb (get rn b))
                  (r0 (get rn p0))
                  (r1 (get rn p1))
-                 (idb (get idom b)))
+                 (idb (xa-air-opt-dp-idom-at idom b)))
             (cond
               ((and (numberp r0) (numberp r1) (numberp rb) (numberp idb) (fx< r0 rb) (fx>= r1 rb) (fx= idb p0)) p0)
               ((and (numberp r0) (numberp r1) (numberp rb) (numberp idb) (fx< r1 rb) (fx>= r0 rb) (fx= idb p1)) p1)
@@ -1877,8 +1877,7 @@
             (xa-air-v-has-attr-p at "tgt-wasm") (not (xa-air-lhshl-has-cand-p blocks 0 nb nil nil))
             (xa-air-opt-has-handler-p blocks 0 nb))
       fn
-      (let* ((pri (xa-air-opt-blks-pri blocks bi))
-             (idom (nth 2 pri))
+      (let* ((idom (cdr (xa-air-opt-blks-rpo-idom blocks bi)))
              (lh-m (xa-air-r1-lh-set blocks 0 nb (map)))
              (vt (xa-air-fn-valtbl fn))
              (um (if (fx= (map-len lh-m) 0) (map) (xa-air-lhshl-um-blks blocks 0 nb (map))))

@@ -172,7 +172,7 @@
 ;; Collects the header -> latches map over all reachable blocks in RPO (precomputing O(1) Euler dominance once when `nb > 4`).
 (def xa-air-opt-licm-backedges (rpo blocks blkidx idom hm)
   (if (null rpo) hm
-    (let* ((dom (if (and (mapp idom) (vecp blocks) (fx> (vec-len blocks) 4)) (xa-air-v-dom-euler idom (vec-len blocks)) idom))
+    (let* ((dom (if (and (or (mapp idom) (i64-vecp idom)) (vecp blocks) (fx> (vec-len blocks) 4)) (xa-air-v-dom-euler idom (vec-len blocks)) idom))
            (b (car rpo)))
       (xa-air-opt-licm-backedges (cdr rpo) blocks blkidx dom
         (xa-air-opt-licm-be-succs (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx nil) b dom hm)))))
@@ -739,7 +739,7 @@
 ;; Full analysis and rewrite of a multi-block function known to contain a retreating edge.
 (def- xa-air-opt-licm-run (fn blocks blkidx valtbl)
   (let* ((nb (vec-len blocks))
-         (pri (xa-air-opt-blks-pri blocks blkidx))
+         (pri (xa-air-opt-blks-pri-iv blocks blkidx))
          (preds-m (nth 0 pri))
          (rpo (nth 1 pri))
          (idom (nth 2 pri))
@@ -1562,7 +1562,7 @@
     (if (cdr us0)
       fn
       (let* ((valtbl (xa-air-fn-valtbl fn))
-             (pri (xa-air-opt-blks-pri blocks0 blkidx))
+             (pri (xa-air-opt-blks-pri-iv blocks0 blkidx))
              (tm (xa-air-pwf-gc-taint blocks0 nb (xa-air-pwf-gc-np-blks blocks0 0 nb (map)) valtbl blkidx (map)))
              (unsafe (if (fx= (map-len tm) 0) (map) (xa-air-pwf-gc-unsafe (nth 1 pri) blocks0 blkidx tm)))
              (cands (xa-air-opt-licm-sink-clean-cands cands0 (car us0) tm blocks0 nil))
@@ -2050,7 +2050,7 @@
   (if (null rpo) edits
     (let* ((b (car rpo))
            (blk (if (has edits b) (get edits b) (vec-ref blocks b)))
-           (id (if (fx> b 0) (get idom b) nil))
+           (id (if (fx> b 0) (xa-air-opt-dp-idom-at idom b) nil))
            (env0 (if (null id) (map) (let ((ev (get env-m id))) (if (null ev) (map) ev))))
            (jh (get join-m b))
            (env (if (null jh) env0
@@ -2266,7 +2266,7 @@
             (not (xa-air-ni-has-cand-br-p blocks 0 nb (xa-air-fn-blkidx fn))))
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (valtbl (xa-air-fn-valtbl fn))
-             (pri (xa-air-opt-blks-pri blocks blkidx))
+             (pri (xa-air-opt-blks-pri-iv blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
              (pred-cnt (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)))
              (join-m (xa-air-ni-scan-joins blocks 0 nb preds-m pred-cnt blkidx valtbl (map))))

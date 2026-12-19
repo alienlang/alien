@@ -14,34 +14,25 @@
 
 ;; List of AArch64 register names, labels, or symbol strings.
 (type xa-be-a64-str-list (list str))
-
 ;; List of 64-bit integer register IDs, offsets, or immediates for AArch64 codegen.
 (type xa-be-a64-i64-list (list i64))
-
 ;; Pair of 64-bit integers representing AArch64 offsets, bounds, or register pairs.
 (type xa-be-a64-i64-pair (pair i64 i64))
-
 ;; Map from integer vreg or slot indices to 64-bit stack frame offsets.
 (type xa-be-a64-slot-map (map i64 i64))
-
 ;; Association list pairing physical register names with saved stack offsets.
 (type xa-be-a64-reg-off-list (list (pair str i64)))
-
 ;; List of integer register-ID pairs used for AArch64 `stp`/`ldp` pair grouping.
 (type xa-be-a64-reg-pair-list (list (pair i64 i64)))
-
 ;; Generic association list mapping keys of type `k` to values of type `v`.
 (type (xa-be-a64-alist k v) (list (pair k v)))
-
 ;; Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 ;; ([-2^60, 2^60 - 1]) so immediate constants avoid heap bigint boxing.
 (def xa-be-a64-fixnum-fits (n)
   (and (>= n -1152921504606846976) (<= n 1152921504606846975)))
-
 ;; Check whether a signed integer fits in signed 32-bit range ([-2^31, 2^31 - 1]).
 (def xa-be-a64-i32-fits (n)
   (and (>= n -2147483648) (<= n 2147483647)))
-
 ;; Round a non-negative integer up to the next multiple of `align` (used for
 ;; 16B stack frames, 64KiB ELF segments, and static data object alignment).
 (def xa-be-a64-align-up ((n i64) (align i64)) -> i64
@@ -49,43 +40,35 @@
     (if (< n 0) 0 n)
     (let ((rem (mod n align)))
       (if (equal rem 0) n (+ n (- align rem))))))
-
 ;; Return the larger of two fixnums; used to compute peak frame staging slots.
 (def xa-be-a64-max2 ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
-
 ;; Fast AIR opcode string extractor using zero-alloc `symbol-to-string` when already a symbol.
 (def xa-be-a64-op-str (op)
   (cond
     ((stringp op) op)
     ((symbolp op) (symbol-to-string op))
     (t (str op))))
-
 ;; Structural list membership predicate used for forbidden-register filtering and selftests.
 (def (xa-be-a64-in-list-p a) ((x a) (xs (list a))) -> bool
   (cond
     ((null xs) nil)
     ((equal x (car xs)) t)
     (t (xa-be-a64-in-list-p x (cdr xs)))))
-
 ;; Format a list of verifier or IR-checker error values into a single message string.
 (def xa-be-a64-join-errs (errs)
   (xa-be-x64-join-errs-loop errs ""))
-
 ;; Reinterpret an unsigned 64-bit value above INT64_MAX as a signed two's-complement i64.
 (def xa-be-a64-u64-to-i64 (u)
   (if (> u 9223372036854775807) (- u 18446744073709551616) u))
-
 ;; Parse a "0x..." float bit-pattern literal into a signed 64-bit integer.
 (def xa-be-a64-parse-hex-i64 (s)
   (xa-be-a64-u64-to-i64 (xa-be-x64-parse-hex-loop s 2 (len s) 0)))
-
 ;; Convert a compile-time map literal into an association list for quote initialization.
 (def (xa-be-a64-norm-qval-map-alist tk tv) ((ks (list tk)) (m (map tk tv)) (acc (xa-be-a64-alist tk tv))) -> (xa-be-a64-alist tk tv)
   (if (null ks)
     (reverse acc)
     (let ((k (car ks)))
       (xa-be-a64-norm-qval-map-alist (cdr ks) m (cons (cons k (map-get m k)) acc)))))
-
 ;; Iterative stack machine rewriting nested vectors and maps in quoted AIR data
 ;; into tagged __xa_vec_lit / __xa_map_lit lists for module quote interning.
 (def- xa-be-a64-norm-qval-loop (stk valstk)
@@ -122,17 +105,14 @@
         ((eq tag 'mkvec)
          (xa-be-a64-norm-qval-take (nth 1 cmd) rem valstk nil))
         (t (xa-be-a64-norm-qval-loop rem valstk))))))
-
 ;; Pop k normalized elements from the value stack and wrap them in a __xa_vec_lit list.
 (def- xa-be-a64-norm-qval-take (k rem valstk acc)
   (if (fx<= k 0)
     (xa-be-a64-norm-qval-loop rem (cons (cons '__xa_vec_lit acc) valstk))
     (xa-be-a64-norm-qval-take (fx- k 1) rem (cdr valstk) (cons (car valstk) acc))))
-
 ;; Normalize a quoted constant datum so xa-cmod-add-quote and init-qval can serialize it.
 (def xa-be-a64-norm-qval (x)
   (xa-be-a64-norm-qval-loop (list (list 'eval x)) nil))
-
 ;; Resolve an AIR function name to its AArch64 code label, defaulting to "xfn_<name>".
 (def xa-be-a64-fn-lbl (fname fn-lbl-map)
   (let ((h (if (null fn-lbl-map) nil (get fn-lbl-map fname))))
@@ -140,17 +120,14 @@
       ((not (null h)) (nth 0 h))
       ((and (stringp fname) (fx>= (len fname) 4) (string-eq-at fname 0 "xfn_")) fname)
       (t (cat "xfn_" fname)))))
-
 ;; Tail-recursively copy elements of a vector into a list.
 (def (xa-be-a64-vec-to-list-loop a) ((v (vec a)) (i i64) (n i64) (acc (list a))) -> (list a)
   (if (fx>= i n)
     (reverse acc)
     (xa-be-a64-vec-to-list-loop v (fx+ i 1) n (cons (vec-ref v i) acc))))
-
 ;; Convert a vector datum into a list (passing lists through unchanged) for data emission.
 (def xa-be-a64-vec-to-list (v)
   (if (vecp v) (xa-be-a64-vec-to-list-loop v 0 (vec-len v) nil) v))
-
 ;;; ============================================================================
 ;;; 1. AArch64 Instruction Set, ARMv8-A 32-bit LE Encoder & 2-Segment ELF64 Writer
 ;;; ============================================================================
@@ -162,7 +139,6 @@
       ((fx>= n 0) n)
       ((numberp cc) (fxand cc 15))
       (t (error (cat "Unknown AArch64 cond: " (str cc)))))))
-
 ;; Return the inverted ARMv8 condition mnemonic (used for fallthrough branches and far-branch widening).
 (def xa-be-a64-invert-cc (cc)
   (case (xa-be-a64-cc-code cc)
@@ -183,32 +159,26 @@
     (14 "nv")
     (15 "al")
     (else "ne")))
-
 ;; Raise a formatted AArch64 encoder bounds error out-of-line so hot `chk-*` validators stay small enough to inline.
 (def- xa-be-a64-chk-err (pfx what v)
   (error (cat pfx (cat what (cat ": " (str v))))))
-
 ;; Validate that a hardware register index is an integer in 0..31 before bit-packing.
 (def xa-be-a64-chk-reg31 (r what)
   (if (and (numberp r) (not (f64p r)) (>= r 0) (<= r 31))
     r
     (xa-be-a64-chk-err "Invalid AArch64 register for " what r)))
-
 ;; Bounds-check an unsigned immediate field against [0, max] during instruction encoding.
 (def xa-be-a64-chk-u (v max what)
   (if (and (numberp v) (>= v 0) (<= v max))
     v
     (xa-be-a64-chk-err "Invalid AArch64 " what v)))
-
 ;; Bounds-check a signed immediate field against [lo, hi] during instruction encoding.
 (def- xa-be-a64-chk-s (v lo hi what)
   (if (and (numberp v) (>= v lo) (<= v hi))
     v
     (xa-be-a64-chk-err "Invalid AArch64 " what v)))
-
 ;; Mask an encoded AArch64 instruction word to 32 unsigned bits.
 (def xa-be-a64-u32 (w) (fxand w 4294967295))
-
 ;; Encode a 64-bit move-wide instruction (MOVZ/MOVK/MOVN) with imm16 and 16-bit lane shift hw (0..3).
 (def- xa-be-a64-movw-word (base rd imm16 hw)
   (xa-be-a64-u32
@@ -216,7 +186,6 @@
       (fxor (fxshl (xa-be-a64-chk-u hw 3 "movw hw") 21)
         (fxor (fxshl (xa-be-a64-chk-u imm16 65535 "movw imm16") 5)
           (xa-be-a64-chk-reg31 rd "movw rd"))))))
-
 ;; Encode a standard 3-register ARMv8 data-processing/FP instruction word (rd, rn, rm).
 (def- xa-be-a64-dproc2-word (base rd rn rm)
   (xa-be-a64-u32
@@ -224,13 +193,11 @@
       (fxor (fxshl (xa-be-a64-chk-reg31 rm "rm") 16)
         (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
           (xa-be-a64-chk-reg31 rd "rd"))))))
-
 ;; Encode a shifted 3-register ARMv8 ALU/logical instruction word (rd, rn, rm, shift 0..63).
 (def- xa-be-a64-dproc2-sh-word (base rd rn rm sh)
   (xa-be-a64-u32
     (fxor (xa-be-a64-dproc2-word base rd rn rm)
       (fxshl (xa-be-a64-chk-u sh 63 "shift") 10))))
-
 ;; Encode a 4-register ARMv8 multiply-accumulate instruction word (MADD/MSUB/FMADD: rd, rn, rm, ra).
 (def- xa-be-a64-dproc3-word (base rd rn rm ra)
   (xa-be-a64-u32
@@ -239,7 +206,6 @@
         (fxor (fxshl (xa-be-a64-chk-reg31 ra "ra") 10)
           (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
             (xa-be-a64-chk-reg31 rd "rd")))))))
-
 ;; Encode an ARMv8 12-bit unsigned immediate ALU/load-store word (rd, rn, imm12).
 (def xa-be-a64-imm12-word (base rd rn imm12)
   (xa-be-a64-u32
@@ -247,7 +213,6 @@
       (fxor (fxshl (xa-be-a64-chk-u imm12 4095 "imm12") 10)
         (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
           (xa-be-a64-chk-reg31 rd "rd"))))))
-
 ;; Encode an ARMv8 logical-immediate or bitfield instruction word (N, immr, imms, rn, rd).
 (def- xa-be-a64-bitm-word (base rd rn n immr imms)
   (xa-be-a64-u32
@@ -257,7 +222,6 @@
           (fxor (fxshl (xa-be-a64-chk-u imms 63 "imms") 10)
             (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
               (xa-be-a64-chk-reg31 rd "rd"))))))))
-
 ;; Encode an ARMv8 unscaled load/store (LDUR*/STUR*) with 9-bit signed byte offset [-256, 255].
 (def- xa-be-a64-ldst-unscaled-word (base rt rn simm9)
   (let ((s (xa-be-a64-chk-s simm9 -256 255 "simm9")))
@@ -266,7 +230,6 @@
         (fxor (fxshl (fxand s 511) 12)
           (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
             (xa-be-a64-chk-reg31 rt "rt")))))))
-
 ;; Encode an ARMv8 register-offset load/store `[Xn, Xm, LSL #scale]` with S-bit scaling toggle (0 or 1, else raises).
 (def- xa-be-a64-ldst-reg-word (base rt rn rm sbit)
   (xa-be-a64-u32
@@ -275,7 +238,6 @@
         (fxor (fxshl (xa-be-a64-chk-u sbit 1 "ldst-reg S bit") 12)
           (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
             (xa-be-a64-chk-reg31 rt "rt")))))))
-
 ;; Encode an ARMv8 unsigned scaled-offset load/store (LDR*/STR*), verifying alignment and imm12 range via bit-shifts.
 (def xa-be-a64-ldst-scaled-word (base rt rn off scale)
   (let* ((lg (case scale (1 0) (2 1) (4 2) (8 3) (16 4) (else -1)))
@@ -288,7 +250,6 @@
       ((not (fx= (fxmod u scale) 0))
        (error (cat "Unaligned scaled offset: " (str off))))
       (t (xa-be-a64-imm12-word base rt rn (/ u scale))))))
-
 ;; Encode an ARMv8 64-bit register-pair load/store (STP/LDP pre, post, or signed offset) with simm7.
 (def- xa-be-a64-pair-word (base rt1 rt2 rn simm7)
   (let ((s (xa-be-a64-chk-s simm7 -64 63 "pair simm7")))
@@ -298,7 +259,6 @@
           (fxor (fxshl (xa-be-a64-chk-reg31 rt2 "rt2") 10)
             (fxor (fxshl (xa-be-a64-chk-reg31 rn "rn") 5)
               (xa-be-a64-chk-reg31 rt1 "rt1"))))))))
-
 ;; NEON (AdvSIMD) integer arrangement bits Q<<30 | size<<22 for `b8 b16 h4 h8 s2 s4 d2`; `d2-ok` is nil for the
 ;; ops that reserve 64-bit lanes (MUL, MLA). Raises on any other arrangement.
 (def- xa-be-a64-v-arr-bits (arr d2-ok)
@@ -311,7 +271,6 @@
     (s4 1082130432)
     (d2 (if d2-ok 1086324736 (error "Invalid AArch64 NEON arrangement d2 for this op")))
     (else (error (cat "Invalid AArch64 NEON arrangement: " (str arr))))))
-
 ;; NEON floating-point arrangement bits Q<<30 | sz<<22 for `s2 s4 d2` (bit 23 belongs to the FP opcode).
 (def- xa-be-a64-v-fp-arr-bits (arr)
   (case arr
@@ -319,7 +278,6 @@
     (s4 1073741824)
     (d2 1077936128)
     (else (error (cat "Invalid AArch64 NEON FP arrangement: " (str arr))))))
-
 ;; Element width in bits of a NEON arrangement symbol.
 (def xa-be-a64-v-arr-ebits (arr)
   (case arr
@@ -328,13 +286,11 @@
     ((s2 s4) 32)
     (d2 64)
     (else (error (cat "Invalid AArch64 NEON arrangement: " (str arr))))))
-
 ;; NEON across-lanes (ADDV/SMINV/SMAXV) arrangement bits: as xa-be-a64-v-arr-bits minus the reserved s2 and d2.
 (def- xa-be-a64-v-across-bits (arr)
   (if (eq arr 's2)
     (error "Invalid AArch64 NEON across-lanes arrangement s2")
     (xa-be-a64-v-arr-bits arr nil)))
-
 ;; Encode a NEON shift-by-immediate (USHR/USRA): immh:immb = 2*esize - shift for a shift of 1..esize bits; only
 ;; the Q bit of the arrangement is used (immh carries the element size).
 (def- xa-be-a64-v-shr-word (base arr rd rn sh)
@@ -342,17 +298,14 @@
          (s (xa-be-a64-chk-s sh 1 eb "NEON shift"))
          (qbit (fxand (xa-be-a64-v-arr-bits arr t) 1073741824)))
     (xa-be-a64-dproc2-word (fxor (fxor base qbit) (fxshl (fx- (fx* 2 eb) s) 16)) rd rn 0)))
-
 ;; imm5 field of a NEON element copy (DUP/UMOV/SMOV): index << (log2(bytes) + 1) | 1 << log2(bytes), the index
 ;; ranging over one 128-bit register.
 (def- xa-be-a64-v-imm5 (ebits idx)
   (let ((lg (case ebits (8 0) (16 1) (32 2) (64 3) (else (error "Invalid AArch64 NEON element width")))))
     (fxor (fxshl (xa-be-a64-chk-u idx (fx- (fxshr 16 lg) 1) "NEON lane index") (fx+ lg 1)) (fxshl 1 lg))))
-
 ;; Encode a NEON element copy word: base | imm5<<16 | Rn<<5 | Rd (imm5 occupies the 3-register Rm field).
 (def- xa-be-a64-v-copy-word (base ebits rd rn idx)
   (xa-be-a64-dproc2-word base rd rn (xa-be-a64-v-imm5 ebits idx)))
-
 ;; Look up a label's resolved virtual address in the assembler symbol table, enforcing code-label checks.
 (def xa-be-a64-lookup-lbl (name lbls code-p)
   (let ((info (if (null lbls) nil (get lbls name))))
@@ -363,7 +316,6 @@
          (error (cat "AArch64 code label required: " (str name)))
          (car info)))
       (t info))))
-
 ;; Encode a 2-instruction `ADRP rd, page; ADD rd, rd, #pageoff` PC-relative address sequence (±4 GiB).
 (def xa-be-a64-adrp-words-addr (rd tgt-vaddr pc-vaddr)
   (let* ((pc-page (fxshr pc-vaddr 12))
@@ -379,11 +331,9 @@
     (->> (fxand tgt-vaddr 4095)
       (xa-be-a64-imm12-word 2432696320 rd rd)
       (cons w0))))
-
 ;; Resolve a label address and encode its 2-word ADRP+ADD sequence relative to pc-vaddr.
 (def xa-be-a64-adrp-words (rd lbl pc-vaddr lbls)
   (xa-be-a64-adrp-words-addr rd (xa-be-a64-lookup-lbl lbl lbls nil) pc-vaddr))
-
 ;; Encode a 2-word `ADRP rd, page; ADD rd, rd, #(pageoff + addend)` for an 8B-aligned label and tag addend in 0..7.
 (def xa-be-a64-adrp-add-words-addr (rd tgt-vaddr addend pc-vaddr)
   (let* ((_a (xa-be-a64-chk-u addend 7 "adrp addend"))
@@ -400,11 +350,9 @@
          (w0 (xa-be-a64-u32 (fxor 2415919104 (fxor (fxshl immlo 29) (fxor (fxshl immhi 5) rd)))))
          (w1 (xa-be-a64-imm12-word 2432696320 rd rd (fx+ (fxand tgt-vaddr 4095) addend))))
     (cons w0 w1)))
-
 ;; Resolve a label and encode its 2-word `ADRP + ADD #(pageoff + addend)` tagged-address sequence.
 (def xa-be-a64-adrp-add-words (rd lbl addend pc-vaddr lbls)
   (xa-be-a64-adrp-add-words-addr rd (xa-be-a64-lookup-lbl lbl lbls nil) addend pc-vaddr))
-
 ;; Encode a 2-word `ADRP rt, page; LDR rt, [rt, #pageoff]` for an 8B-aligned global label.
 (def xa-be-a64-adrp-ldr-words-addr (rt tgt-vaddr pc-vaddr)
   (let* ((_al (if (fx= (fxand tgt-vaddr 7) 0) t (error "Unaligned AArch64 adr-ldr-x target")))
@@ -420,11 +368,9 @@
          (w0 (xa-be-a64-u32 (fxor 2415919104 (fxor (fxshl immlo 29) (fxor (fxshl immhi 5) rt)))))
          (w1 (xa-be-a64-ldst-scaled-word 4181721088 rt rt (fxand tgt-vaddr 4095) 8)))
     (cons w0 w1)))
-
 ;; Resolve an 8B-aligned label and encode its 2-word `ADRP + LDR` global load sequence.
 (def xa-be-a64-adrp-ldr-words (rt lbl pc-vaddr lbls)
   (xa-be-a64-adrp-ldr-words-addr rt (xa-be-a64-lookup-lbl lbl lbls nil) pc-vaddr))
-
 ;; Encode a 2-word `ADRP rd, page; STR rt, [rd, #pageoff]` for an 8B-aligned global label (`rt != rd`).
 (def xa-be-a64-adrp-str-words-addr (rt rd tgt-vaddr pc-vaddr)
   (let* ((_al (if (fx= (fxand tgt-vaddr 7) 0) t (error "Unaligned AArch64 adr-str-x target")))
@@ -440,22 +386,18 @@
          (w0 (xa-be-a64-u32 (fxor 2415919104 (fxor (fxshl immlo 29) (fxor (fxshl immhi 5) rd)))))
          (w1 (xa-be-a64-ldst-scaled-word 4177526784 rt rd (fxand tgt-vaddr 4095) 8)))
     (cons w0 w1)))
-
 ;; Resolve an 8B-aligned label and encode its 2-word `ADRP + STR` global store sequence.
 (def xa-be-a64-adrp-str-words (rt rd lbl pc-vaddr lbls)
   (xa-be-a64-adrp-str-words-addr rt rd (xa-be-a64-lookup-lbl lbl lbls nil) pc-vaddr))
-
 ;; Encode an unconditional PC-relative branch (`B`/`BL`) from a 4-byte-aligned ±128 MiB byte delta.
 (def xa-be-a64-branch-delta-word (base delta lbl)
   (if (and (>= delta -134217728) (< delta 134217728) (fx= (fxand delta 3) 0))
     (xa-be-a64-u32 (fxor base (fxand (fxshr delta 2) 67108863)))
     (error (cat "AArch64 branch target out of ±128MiB range: " (str lbl)))))
-
 ;; Resolve a code label and encode a PC-relative `B` or `BL` instruction word.
 (def xa-be-a64-branch-word (base lbl pc-vaddr lbls)
   (let ((tgt (xa-be-a64-lookup-lbl lbl lbls t)))
     (xa-be-a64-branch-delta-word base (- tgt pc-vaddr) lbl)))
-
 ;; Encode `B.<cond> label` within ARMv8's ±1 MiB signed imm19 branch range.
 (def- xa-be-a64-bcond-word (cc lbl pc-vaddr lbls)
   (let* ((tgt (xa-be-a64-lookup-lbl lbl lbls t))
@@ -466,7 +408,6 @@
         (fxor 1409286144
           (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) code)))
       (error (cat "AArch64 b.cond target out of ±1MiB range: " (str lbl))))))
-
 ;; Encode a widened 8-byte conditional branch (`B.!cond +8; B label`, or `B label; NOP` for AL/NV)
 ;; to reach targets beyond ±1 MiB up to ±128 MiB.
 (def xa-be-a64-bcond-far-words (cc lbl pc-vaddr lbls)
@@ -481,7 +422,6 @@
               (w0 (xa-be-a64-u32 (fxor 1409286144 (fxor (fxshl 2 5) inv))))
               (w1 (xa-be-a64-branch-word 335544320 lbl (+ pc-vaddr 4) lbls)))
          (cons w0 w1))))))
-
 ;; Encode `CBZ`/`CBNZ Xt, label` within ARMv8's ±1 MiB signed imm19 range.
 (def- xa-be-a64-cbz-word (is-nz rt lbl pc-vaddr lbls)
   (let* ((tgt (xa-be-a64-lookup-lbl lbl lbls t))
@@ -493,7 +433,6 @@
         (fxor base
           (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) r)))
       (error (cat "AArch64 cbz/cbnz target out of ±1MiB range: " (str lbl))))))
-
 ;; Encode a widened 8-byte `CB(N)Z Xt, +8; B label` branch for targets beyond ±1 MiB.
 (def xa-be-a64-cbz-far-words (is-nz rt lbl pc-vaddr lbls)
   (let* ((inv-base (if is-nz 3019898880 3036676096))
@@ -502,7 +441,6 @@
          (w0 (xa-be-a64-u32 (fxor inv-base (fxor (fxshl 2 5) r))))
          (w1 (xa-be-a64-branch-word 335544320 lbl (+ pc-vaddr 4) lbls)))
     (cons w0 w1)))
-
 ;; Encode `TBZ`/`TBNZ Xt, #bit, label` within ARMv8's ±32 KiB signed imm14 range.
 (def- xa-be-a64-tbz-word (is-nz rt bit lbl pc-vaddr lbls)
   (let* ((tgt (xa-be-a64-lookup-lbl lbl lbls t))
@@ -519,7 +457,6 @@
             (fxor (fxshl b40 19)
               (fxor (fxshl (fxand (fxshr delta 2) 16383) 5) r)))))
       (error (cat "AArch64 tbz/tbnz target out of ±32KiB range: " (str lbl))))))
-
 ;; Encode a widened 8-byte `TB(N)Z Xt, #bit, +8; B label` branch for targets beyond ±32 KiB.
 (def xa-be-a64-tbz-far-words (is-nz rt bit lbl pc-vaddr lbls)
   (let* ((inv-base (if is-nz 905969664 922746880))
@@ -535,7 +472,6 @@
                      (fxor (fxshl 2 5) r))))))
          (w1 (xa-be-a64-branch-word 335544320 lbl (+ pc-vaddr 4) lbls)))
     (cons w0 w1)))
-
 ;; Assemble one symbolic AArch64 IR instruction into its 32-bit little-endian ARMv8-A machine word.
 (def xa-be-a64-inst-word (ins pc-vaddr lbls)
   (let* ((op (car ins))
@@ -672,7 +608,6 @@
       (stur-w (xa-be-a64-ldst-unscaled-word 3087007744 a1 a2 a3))
       (ldursw-x (xa-be-a64-ldst-unscaled-word 3095396352 a1 a2 a3))
       (else (xa-be-a64-inst-word-g2 pc-vaddr lbls op a1 a2 a3 a4)))))
-
 ;; Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
 (def- xa-be-a64-sys-word (op a1 a2)
   (case op
@@ -691,7 +626,6 @@
     (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
     (mrs-sysreg (xa-be-a64-u32 (fxor 3576692736 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "mrs-sysreg") 5) (xa-be-a64-chk-reg31 a1 "mrs-sysreg")))))
     (else (xa-be-a64-u32 (fxor 3574595584 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "msr-sysreg") 5) (xa-be-a64-chk-reg31 a1 "msr-sysreg")))))))
-
 ;; Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
 (def- xa-be-a64-inst-word-g2 (pc-vaddr lbls op a1 a2 a3 a4)
@@ -831,7 +765,6 @@
     (v-fsub (xa-be-a64-dproc2-word (fxor 245421056 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fmul (xa-be-a64-dproc2-word (fxor 773905408 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (else (xa-be-a64-inst-word-g3 op a1 a2 a3 a4))))
-
 ;; Dispatch group 3 of `xa-be-a64-inst-word` covering the `v-fmla` through `str-rq` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.
 (def- xa-be-a64-inst-word-g3 (op a1 a2 a3 a4)
@@ -961,7 +894,6 @@
     (adcs (xa-be-a64-dproc2-word 3120562176 a1 a2 a3))
     (adc (xa-be-a64-dproc2-word 2583691264 a1 a2 a3))
     (else (xa-be-a64-inst-word-pq op a1 a2 a3 a4))))
-
 ;; Extended integer NEON and binary16 conversion encodings.
 (def- xa-be-a64-inst-word-pq (op a1 a2 a3 a4)
   (case op
@@ -981,9 +913,7 @@
     (v-shl-s2 (xa-be-a64-dproc2-word (fxor 253776896 (fxshl (xa-be-a64-chk-u a3 31 "shl imm") 16)) a1 a2 0))
     (raw-u32 a1)
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
-
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)
-
 ;; Split a 64-bit integer into its four 16-bit unsigned halfwords (hw0..hw3) for MOVZ/MOVN/MOVK synthesis.
 (def xa-be-a64-u64-chunks (n)
   (let* ((w0 (mod n 65536))
@@ -994,13 +924,11 @@
          (q2 (/ (- q1 w2) 65536))
          (w3 (mod q2 65536)))
     (list w0 w1 w2 w3)))
-
 ;; Count how many 16-bit chunks equal 0 or 0xffff to choose the shorter MOVZ vs MOVN immediate sequence.
 (def- xa-be-a64-count-eq ((xs xa-be-a64-i64-list) (v i64) (acc i64)) -> i64
   (if (null xs)
     acc
     (xa-be-a64-count-eq (cdr xs) v (if (fx= (car xs) v) (fx+ acc 1) acc))))
-
 ;; Emit minimal MOVZ/MOVN + MOVK instructions skipping all-zero (or all-one) 16-bit halfwords.
 (def- xa-be-a64-emit-imm64-movk-loop (rd chunks hw started inv-p acc)
   (if (null chunks)
@@ -1014,7 +942,6 @@
                      (inv-p (list 'movn rd (fxxor w 65535) hw))
                      (t (list 'movz rd w hw)))))
           (xa-be-a64-emit-imm64-movk-loop rd (cdr chunks) (fx+ hw 1) t inv-p (cons ins acc)))))))
-
 ;; Materialize any 64-bit constant into `rd` using fast fixnum MOVZ/MOVN, 1-word logical-immediate ORR when encodable,
 ;; else the shortest MOVZ/MOVN + MOVK sequence.
 (def xa-be-a64-emit-imm64-onto (rd val acc)
@@ -1039,13 +966,11 @@
               (t (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil nil acc)))))
          ((fx> nf n0) (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil t acc))
          (t (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil nil acc)))))))
-
 ;; Fast fixnum trailing-zero scanner for positive 32-bit masks (zero BigInt allocations).
 (def- xa-be-a64-fx-ctz-shift (w r)
   (if (fx= (fxand w 1) 1)
     (cons r w)
     (xa-be-a64-fx-ctz-shift (fxshr w 1) (fx+ r 1))))
-
 ;; Fast N=1 bitmask encoder for positive 32-bit integers (`0 < u < 2^32`) using pure fixnum ops.
 (def- xa-be-a64-encode-bm-u32 (u)
   (let* ((p (xa-be-a64-fx-ctz-shift u 0))
@@ -1054,7 +979,6 @@
     (if (fx= (fxand s (fx+ s 1)) 0)
       (list 1 (fxand (fx- 64 r) 63) (fx- (xa-gcd-hibit s 0) 1))
       nil)))
-
 ;; Fast N=1 bitmask encoder for negative 32-bit integers (`-2^32 <= val <= -2`) via `inv = -1 - val`.
 (def- xa-be-a64-encode-bm-neg32 (val)
   (let* ((inv (fx- -1 val))
@@ -1067,7 +991,6 @@
              (r (fxand (fx+ r0 k0) 63)))
         (list 1 (fxand (fx- 64 r) 63) (fx- k 1)))
       nil)))
-
 ;; Bitmask encoder: returns (list n immr imms) for N=1 (64b) and N=0 (32/16/8/4/2b) or nil
 ;; Find the lowest set bit position `r` and shifted remainder of a candidate bitmask pattern.
 (def- xa-be-a64-bitmask-match-loop (w r)
@@ -1078,7 +1001,6 @@
       (if (fx= lsb 1)
         (cons r w)
         (xa-be-a64-bitmask-match-loop next (fx+ r 1))))))
-
 ;; Verify that a shifted value consists solely of a contiguous run of 1-bits and return its length, or nil.
 (def- xa-be-a64-count-ones-u64 (w acc)
   (if (equal w 0)
@@ -1087,7 +1009,6 @@
       (if (fx= b 0)
         nil
         (xa-be-a64-count-ones-u64 (/ (- w 1) 2) (fx+ acc 1))))))
-
 ;; Attempt ARMv8 N=0 repeating sub-element bitmask encoding (element width 2/4/8/16/32 bits).
 (def- xa-be-a64-encode-bitmask-sub-one (u esize mode mult)
   (let ((pat (mod u mode)))
@@ -1110,7 +1031,6 @@
                      (r (fxand (fx+ r0 k0) (fx- esize 1))))
                 (list 0 (fxand (fx- esize r) (fx- esize 1)) (fx+ (fx- 64 (fx* 2 esize)) (fx- k 1))))
               nil)))))))
-
 ;; Search ARMv8 sub-64-bit repeating element widths (32..2) for a valid N=0 logical immediate encoding.
 (def- xa-be-a64-encode-bitmask-sub (u esizes)
   (if (null esizes)
@@ -1127,7 +1047,6 @@
       (if (not (null hit))
         hit
         (xa-be-a64-encode-bitmask-sub u (cdr esizes))))))
-
 ;; Encode a 64-bit integer as an ARMv8 logical bitmask immediate `(N immr imms)` for AND/ORR/EOR/TST, or nil.
 (def xa-be-a64-encode-bitmask (val)
   (cond
@@ -1174,14 +1093,12 @@
            (if (not (null n1))
              n1
              (xa-be-a64-encode-bitmask-sub u '(32 16 8 4 2)))))))))
-
 ;; Convert an N=1 bitmask opcode (`and-bm`/`orr-bm`/`eor-bm`/`tst-bm`) to its N=0 (`*-bm0`) variant.
 (def xa-be-a64-bm0-op (bm-op)
   (case bm-op
     (and-bm 'and-bm0) (orr-bm 'orr-bm0) (eor-bm 'eor-bm0)
     (tst-bm 'tst-bm0)
     (else bm-op)))
-
 ;; Emit a single-instruction logical immediate when the mask encodes cleanly, else materialize via `tmp`.
 (def xa-be-a64-emit-bitm-op-onto (bm-op rr-op rd rn val tmp acc)
   (let ((bm (xa-be-a64-encode-bitmask val)))
@@ -1191,7 +1108,6 @@
       (->> acc
         (xa-be-a64-emit-imm64-onto tmp val)
         (cons (list rr-op rd rn tmp))))))
-
 ;; Emit `rd = rn + off` using ADD/SUB imm12, shifted imm12 (<<12), 2-step 24-bit imm, or imm64 + ADD/ADD-EXT.
 (def xa-be-a64-emit-add-off-onto (rd rn off tmp acc)
   (cond
@@ -1223,7 +1139,6 @@
        (->> acc
          (xa-be-a64-emit-imm64-onto treg off)
          (cons (list (if (or (fx= rd 31) (fx= rn 31)) 'add-ext 'add-r) rd rn treg)))))))
-
 ;; Smart load/store with arbitrary offset:
 ;; `width-kind`: 'x 'w 'sw 'h 'sh 'b 'sb 'd 's 'q
 ;; Map a width-kind symbol (`x/w/sw/h/sh/b/sb/d/s/q`) to its unscaled LDUR* mnemonic.
@@ -1234,14 +1149,12 @@
     (b 'ldur-b) (sb 'ldursb-x)
     (d 'ldur-d) (s 'ldur-s) (q 'ldur-q)
     (else 'ldur-x)))
-
 ;; Map a width-kind symbol (`x/w/h/b/d/s/q`) to its unscaled STUR* mnemonic.
 (def xa-be-a64-st-unscaled-op (wk)
   (case wk
     (x 'stur-x) (w 'stur-w) (h 'stur-h) (b 'stur-b)
     (d 'stur-d) (s 'stur-s) (q 'stur-q)
     (else 'stur-x)))
-
 ;; Map a width-kind symbol (`x/w/sw/h/sh/b/sb/d/s/q`) to its scaled unsigned-offset LDR* mnemonic.
 (def xa-be-a64-ld-scaled-op (wk)
   (case wk
@@ -1250,14 +1163,12 @@
     (b 'ldr-b) (sb 'ldrsb-x)
     (d 'ldr-d) (s 'ldr-s) (q 'ldr-q)
     (else 'ldr-x)))
-
 ;; Map a width-kind symbol (`x/w/h/b/d/s/q`) to its scaled unsigned-offset STR* mnemonic.
 (def xa-be-a64-st-scaled-op (wk)
   (case wk
     (x 'str-x) (w 'str-w) (h 'str-h) (b 'str-b)
     (d 'str-d) (s 'str-s) (q 'str-q)
     (else 'str-x)))
-
 ;; Return the natural byte alignment/scale (1, 2, 4, 8, or 16) for a load/store width-kind.
 (def xa-be-a64-wk-scale (wk)
   (case wk
@@ -1267,12 +1178,10 @@
     ((b sb) 1)
     (q 16)
     (else 8)))
-
 ;; Test whether an offset fits directly in either LDUR/STUR simm9 [-256, 255] or scaled imm12.
 (def xa-be-a64-off-direct-p (off scale)
   (or (and (>= off -256) (<= off 255))
       (and (>= off 0) (<= off (* 4095 scale)) (equal (mod off scale) 0))))
-
 ;; Emit a load from `[rn + off]` using LDUR/LDR, 2-insn `add-i12/sub-i12 + mem` for 24-bit offsets, else addr + LDR.
 (def xa-be-a64-emit-load-off-onto (wk rt rn off tmp-hint acc)
   (let ((scale (xa-be-a64-wk-scale wk)))
@@ -1312,7 +1221,6 @@
            (t
             (let ((acc1 (xa-be-a64-emit-add-off-onto areg rn off (if (fx= areg 17) 16 17) acc)))
               (cons (list (xa-be-a64-ld-scaled-op wk) rt areg 0) acc1)))))))))
-
 ;; Emit a store to `[rn + off]` using STUR/STR, 2-insn `add-i12/sub-i12 + mem` for 24-bit offsets, else addr + STR
 ;; (preserving live `rt`/`rn` and adjusting `off` by +16 if an emergency stack push is needed when `rn == sp`).
 (def xa-be-a64-emit-store-off-onto (wk rt rn off tmp-hint acc)
@@ -1363,7 +1271,6 @@
            (t
             (let ((acc1 (xa-be-a64-emit-add-off-onto areg rn off (if (fx= areg 17) 16 17) acc)))
               (cons (list (xa-be-a64-st-scaled-op wk) rt areg 0) acc1)))))))))
-
 ;;; Layout & 2-Pass AArch64 Assembler + 2-Segment Static ELF64 Emitter
 
 ;; Compute the byte padding needed to advance `pos` to the next multiple of power-of-2 `align` (or general `align`).
@@ -1372,13 +1279,11 @@
                (fxand pos (fx- align 1))
                (fxmod pos align))))
     (if (fx= rem 0) 0 (fx- align rem))))
-
 ;; Push `n` AArch64 `nop` (`0xd503201f`) 4-byte chunks onto `acc` (in reverse order).
 (def xa-be-a64-push-nops-enc (n acc)
   (if (fx<= n 0)
     acc
     (xa-be-a64-push-nops-enc (fx- n 1) (cons (xa-pk-u32 3573751839) acc))))
-
 ;; Bind queued label names to a virtual address and code/data flag, rejecting duplicate definitions.
 (def- xa-be-a64-bind-pending (pending vaddr code-p lbls)
   (if (null pending)
@@ -1387,7 +1292,6 @@
       (if (has lbls nm)
         (error (cat "Duplicate AArch64 label: " (str nm)))
         (xa-be-a64-bind-pending (cdr pending) vaddr code-p (put lbls nm (cons vaddr code-p)))))))
-
 ;; Return the encoded byte length of one AArch64 instruction, far-branch pair (8B), or data directive.
 (def xa-be-a64-form-size (form pos)
   (let ((op (car form)))
@@ -1404,7 +1308,6 @@
         bcond-far cbz-far cbnz-far tbz-far tbnz-far) 8)
       (qs-chk 12)
       (else 4))))
-
 ;; Pass-1 layout walk assigning virtual addresses to all labels and checking 4-byte instruction alignment.
 (def xa-be-a64-layout-loop (forms pos vbase pending lbls)
   (if (null forms)
@@ -1432,7 +1335,6 @@
                        (else 4))))
              (xa-be-a64-layout-loop (cdr forms) (fx+ pos sz) vbase nil
                (if (null pending) lbls (xa-be-a64-bind-pending pending (+ vbase pos) t lbls))))))))))
-
 ;; Rewrite out-of-range conditional branches (`bcond`/`cbz`/`cbnz` > ±1 MiB, `tbz`/`tbnz` > ±32 KiB) to `*-far`.
 (def- xa-be-a64-widen-bcond-loop (forms pos vbase lbls changed acc)
   (if (null forms)
@@ -1459,7 +1361,6 @@
              (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls changed (cons form acc)))))
         (t
          (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls changed (cons form acc)))))))
-
 ;; Fast check for any `tbz`/`tbnz` exceeding ±32 KiB when total code span is between 32 KiB and 1 MiB.
 (def- xa-be-a64-has-oob-tbz-p (forms pos vbase lbls)
   (if (null forms)
@@ -1472,7 +1373,6 @@
                  (or (< delta -32768) (>= delta 32768))))
         t
         (xa-be-a64-has-oob-tbz-p (cdr forms) (+ pos sz) vbase lbls)))))
-
 ;; Iterate layout and conditional-branch widening until all branch displacements fit their instruction ranges.
 (def xa-be-a64-layout-code-fixpoint (forms start-pos vbase)
   (let* ((lay (xa-be-a64-layout-loop forms start-pos vbase nil (map)))
@@ -1488,7 +1388,6 @@
          (if (car wr)
            (xa-be-a64-layout-code-fixpoint (cdr wr) start-pos vbase)
            (list (car lay) (cdr lay) forms)))))))
-
 ;; Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
 ;; Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 (def xa-be-a64-encode-loop-ex (forms pos vbase lbls code-p acc)
@@ -1549,11 +1448,9 @@
         (else
          (let ((w (xa-be-a64-inst-word form (+ vbase pos) lbls)))
            (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 4) vbase lbls code-p (cons (xa-pk-u32 w) acc))))))))
-
 ;; Pass-2 code encoder converting laid-out code forms into packed little-endian byte chunks.
 (def xa-be-a64-encode-loop (forms pos vbase lbls acc)
   (xa-be-a64-encode-loop-ex forms pos vbase lbls t acc))
-
 ;; Emit the 64-byte ELF64 executable header for Linux AArch64 (`e_machine = EM_AARCH64 = 183`).
 (def xa-be-a64-push-ehdr (entry phnum acc)
   (->> acc
@@ -1562,7 +1459,6 @@
     (xa-push-u64-raw 64)
     (cons -12) (cons (xa-pk4 64 0 56 0)) (cons (xa-pk-u32 phnum))
     (cons -4)))
-
 ;; Emit one 56-byte `PT_LOAD` ELF64 program header describing an RX code or RW data+bss segment.
 (def xa-be-a64-push-phdr (flags off vaddr filesz memsz align acc)
   (->> acc
@@ -1573,7 +1469,6 @@
     (xa-push-u64-raw filesz)
     (xa-push-u64-raw memsz)
     (xa-push-u64-raw align)))
-
 ;; File offset and virtual address of the RW data segment behind `code-end` code bytes, as (offset . vaddr). The
 ;; offset is only 16-byte aligned, so no zero padding fills the file up to a 64 KiB boundary; the address keeps
 ;; it congruent modulo the 64 KiB maximum page size and starts past the code segment's last 64 KiB page, so
@@ -1581,7 +1476,6 @@
 (def xa-be-a64-data-seg-layout ((code-end i64) (vbase i64))
   (let ((off (xa-be-a64-align-up code-end 16)))
     (cons off (+ (+ vbase (xa-be-a64-align-up code-end 65536)) (fxand off 65535)))))
-
 ;; Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
 ;; a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
 (def xa-be-a64-data-seg-layout-pg ((code-end i64) (vbase i64) (dmemsz i64))
@@ -1593,7 +1487,6 @@
                        (fx<= pad (fxshr (fx+ code-end dmemsz) 7))))
          (off (if align-p (fx+ off0 pad) off0)))
     (cons off (+ (+ vbase (xa-be-a64-align-up code-end 65536)) (fxand off 65535)))))
-
 ;; Two-segment static Linux AArch64 ELF64 writer:
 ;; Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 ;; Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
@@ -1630,7 +1523,6 @@
          (r5 (xa-be-a64-encode-loop-ex data-forms 0 data-vaddr tbl3 nil r4))
          (tot-bytes (+ data-off data-sz)))
     (cons tot-bytes (reverse r5))))
-
 ;;; ============================================================================
 ;;; 1b. AArch64 Relocatable Object Bundle Collector (ELF64 .o & Mach-O .o)
 ;;; ============================================================================
@@ -1638,14 +1530,12 @@
 ;; Push one packed instruction word onto the reversed chunk list shared with the x86-64 encoder.
 (def- xa-be-a64-obj-push-u32 (w acc)
   (cons (xa-pk-u32 w) acc))
-
 ;; Keep the existing modulo-2^64 encoding of arbitrary integer data words.
 (def- xa-be-a64-obj-push-u64 (v acc)
   (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
          (lo (mod u 4294967296))
          (hi (mod (/ u 4294967296) 4294967296)))
     (xa-be-a64-obj-push-u32 hi (xa-be-a64-obj-push-u32 lo acc))))
-
 ;; Query an option from an opts map or alist, returning `default` when absent.
 (def xa-be-a64-obj-opt (opts key default)
   (cond
@@ -1658,7 +1548,6 @@
     (t
      (let ((v (get opts key)))
        (if (null v) default v)))))
-
 ;; Classify a symbolic relocation target into its section/binding kind (text, data, bss, or ext).
 (def xa-be-a64-obj-sym-kind (name text-lbls data-lbls bss-lbls ext-set)
   (cond
@@ -1667,7 +1556,6 @@
     ((and (not (null bss-lbls)) (has bss-lbls name)) 'bss)
     ((and (not (null ext-set)) (has ext-set name)) 'ext)
     (t (error (cat "xa-be-a64-emit-obj-bundle: unresolved symbol: " (str name))))))
-
 ;; Select the AArch64 scaled LDR/STR base opcode and relocation kind for a bit width (8, 16, 32, or 64).
 (def xa-be-a64-obj-ldst-info (is-store width)
   (case width
@@ -1676,7 +1564,6 @@
     (16 (cons (if is-store 2030043136 2034237440) 'a64-ldst16-lo12))
     (8  (cons (if is-store 956301312  960495616)  'a64-ldst8-lo12))
     (else (error (cat "xa-be-a64-emit-obj-bundle: unsupported ldst width: " (str width))))))
-
 ;; Collect ordered label definitions from a code or data form list into ObjBundle local-def records.
 (def xa-be-a64-obj-collect-defs (forms sec lbls kind seen acc)
   (if (null forms)
@@ -1691,13 +1578,11 @@
               (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind (put seen nm t)
                 (cons (xa-obj-mk-sym nm sec off 0 kind) acc)))))
         (xa-be-a64-obj-collect-defs (cdr forms) sec lbls kind seen acc)))))
-
 ;; True when `forms` contains an `align32` directive (exceeding 16B `.data`/`.rodata` section alignment).
 (def xa-be-a64-has-a32-p (forms)
   (cond ((null forms) nil)
         ((and (pairp (car forms)) (eq (car (car forms)) 'align32)) t)
         (t (xa-be-a64-has-a32-p (cdr forms)))))
-
 ;; Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
 (def- xa-be-a64-data-payload-sz (forms acc)
   (cond
@@ -1711,12 +1596,10 @@
          (bytes (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc (len (nth 1 f)))))
          (zeros (let ((n (nth 1 f))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-be-a64-data-payload-sz (cdr forms) (fx+ acc n)) 0)))
          (else 0))))))
-
 ;; Emit `(nm 'data off psz 'obj)` records for all alias labels in `grp` onto reversed `acc`.
 (def- xa-be-a64-obj-flush-dgrp (grp psz acc)
   (if (null grp) acc
     (xa-be-a64-obj-flush-dgrp (cdr grp) psz (cons (xa-obj-mk-sym (car (car grp)) 'data (cdr (car grp)) psz 'obj) acc))))
-
 ;; Collect `.data` symbol defs with producer-emitted payload extents from `data-forms` (excluding `align*` fill).
 (def xa-be-a64-obj-data-defs (forms lbls seen grp acc)
   (if (null forms)
@@ -1734,7 +1617,6 @@
         (t
          (xa-be-a64-obj-data-defs (cdr forms) lbls seen nil
            (xa-be-a64-obj-flush-dgrp (reverse grp) (xa-be-a64-data-payload-sz forms 0) acc)))))))
-
 ;; Collect .bss local-def records from (name . off) pairs plus xa_bss_base.
 (def xa-be-a64-obj-collect-bss-defs (pairs seen acc)
   (if (null pairs)
@@ -1746,7 +1628,6 @@
         (xa-be-a64-obj-collect-bss-defs (cdr pairs) seen acc)
         (xa-be-a64-obj-collect-bss-defs (cdr pairs) (put seen nm t)
           (cons (xa-obj-mk-sym nm 'bss off 0 'obj) acc))))))
-
 ;; Resolve user-supplied global-defs entries (5/6-tuple, `(hidden . name)`, `(c-name . lbl-name)`, or string) to ObjBundle sym records.
 (def xa-be-a64-obj-resolve-globals (gdefs text-lbls data-lbls bss-lbls acc)
   (if (null gdefs)
@@ -1779,7 +1660,6 @@
                     (t (error (cat "xa-be-a64-emit-obj-bundle: global symbol not defined: " (str lname))))))
                 (sym (if hid-p (list (nth 0 sym0) (nth 1 sym0) (nth 2 sym0) (nth 3 sym0) (nth 4 sym0) 'hidden) sym0)))
            (xa-be-a64-obj-resolve-globals (cdr gdefs) text-lbls data-lbls bss-lbls (cons sym acc))))))))
-
 ;; Encode relocatable .text forms, resolving intra-.text branches directly and collecting relocations.
 ;; Compact 6-arg inner loop encoding relocatable .text forms using packed `oenv = (vec text-lbls data-lbls bss-lbls apple-p)`
 ;; and `ext-st = (cons ext-set exts-acc)` so loop state stays in registers on x86-64.
@@ -1901,12 +1781,10 @@
            (let ((w (xa-be-a64-inst-word form pos text-lbls)))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos 4) oenv
                (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc ext-st))))))))
-
 ;; Encode relocatable .text forms into bytes, AArch64 relocations, and discovered external symbols (enforcing Apple zero-svc).
 (def xa-be-a64-obj-encode-code (forms pos text-lbls data-lbls bss-lbls ext-set apple-p bytes-acc trels-acc exts-acc)
   (xa-be-a64-obj-encode-code-loop forms pos (vec text-lbls data-lbls bss-lbls apple-p)
     bytes-acc trels-acc (cons ext-set exts-acc)))
-
 ;; Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
 (def xa-be-a64-obj-encode-data (forms pos text-lbls data-lbls bss-lbls ext-set bytes-acc drels-acc)
   (if (null forms)
@@ -1948,7 +1826,6 @@
            (xa-be-a64-obj-encode-data (cdr forms) (fx+ pos 8) text-lbls data-lbls bss-lbls ext-set
              (xa-push-zeros-raw 8 bytes-acc) (cons dr drels-acc))))
         (else (error (cat "xa-be-a64-emit-obj-bundle: unsupported .data form: " (str op))))))))
-
 ;; Self-contained AArch64 `xa_qs_chk` / `xa_qs_fix` routines (forward IR). Fast path uses acquire `ldar` on
 ;; `[xa_qs_state]` without touching NZCV; slow path preserves x0..x10, x16..x17, x29..x30, and NZCV, takes the
 ;; ARMv8.0 LL/SC spin lock at `[xa_qs_state+8]`, unpacks `xqp_all` into `.bss` `xa_qs_cells`, fills every `xq_*`
@@ -2011,7 +1888,6 @@
     (lbl ".Lxa_qs_fad") (cmp-i 9 2) (bcond "ne" ".Lxa_qs_fbd") (ubfm 0 0 3 63) (ldr-rx 0 8 0 1) (ldr-x 0 0 0) (b ".Lxa_qs_ddone")
     (lbl ".Lxa_qs_fbd") (cmp-i 9 4) (bcond "ne" ".Lxa_qs_fcd") (ubfm 0 0 3 63) (ldr-rx 0 8 0 1) (add-i 0 0 2) (b ".Lxa_qs_ddone")
     (lbl ".Lxa_qs_fcd") (sbfm 0 0 0 23) (b ".Lxa_qs_ddone")))
-
 ;; Collect the set of static quote slot labels (`xq_<qid>`) listed in `xa_qs_roots` of AArch64 `data-forms`.
 (def xa-be-a64-qs-roots-set (data-forms in-roots m)
   (if (null data-forms)
@@ -2028,21 +1904,18 @@
         ((and in-roots (or (eq op 'addr) (eq op 'u64-lbl)) (stringp (nth 1 f)))
          (xa-be-a64-qs-roots-set (cdr data-forms) t (put m (nth 1 f) t)))
         (t (xa-be-a64-qs-roots-set (cdr data-forms) in-roots m))))))
-
 ;; Shift `(label . offset)` BSS pairs by `base`, prepending onto `acc`.
 (def xa-be-a64-qs-shift-bss-pairs (pairs base acc)
   (if (null pairs)
     acc
     (let ((p (car pairs)))
       (xa-be-a64-qs-shift-bss-pairs (cdr pairs) base (cons (cons (car p) (fx+ base (cdr p))) acc)))))
-
 ;; True when any string operand in `ops` is a static quote slot in `qs-set`.
 (def- xa-be-a64-qs-ops-in-set-p (ops qs-set)
   (cond
     ((not (pairp ops)) nil)
     ((and (stringp (car ops)) (has qs-set (car ops))) t)
     (t (xa-be-a64-qs-ops-in-set-p (cdr ops) qs-set))))
-
 ;; Guard every `(adr-ldr-x reg lbl)` targeting a static quote slot in `qs-set` with a register/flag-preserving
 ;; `stp x29, x30; bl xa_qs_chk; ldp x29, x30` prefix for relocatable object bundles; fail closed on other refs.
 (def xa-be-a64-qs-rewrite-obj-code (forms qs-set acc)
@@ -2059,18 +1932,15 @@
         ((and (pairp f) (not (eq (car f) 'lbl)) (xa-be-a64-qs-ops-in-set-p (cdr f) qs-set))
          (error (cat "xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " (str (car f)))))
         (t (xa-be-a64-qs-rewrite-obj-code (cdr forms) qs-set (cons f acc)))))))
-
 ;; Synthesize module init IR under `initlbl` building all quotes eagerly (used by XAO, JIT, and sandbox builds).
 (def xa-be-a64-init-program-ir-as (initlbl allowskip cmod top-fn fn-lbl-map)
   (xa-be-a64-init-program-core initlbl allowskip cmod (reverse (xa-cmod-xcmquos cmod)) top-fn fn-lbl-map nil))
-
 ;; Dispatch `xa_init_program` to the lazy global static-quote DAG builder when non-sandbox static quotes exist.
 (def xa-be-a64-init-program-qs-dispatch (cmod top-fn fn-lbl-map qs-reset-p)
   (let ((sq (if (xa-cmod-sandbox-p cmod) nil (xa-qs-static-quos (reverse (xa-cmod-xcmquos cmod)) nil))))
     (if (null sq)
       (xa-be-a64-init-program-ir-as "xa_init_program" t cmod top-fn fn-lbl-map)
       (xa-be-a64-init-program-qs cmod sq top-fn fn-lbl-map qs-reset-p))))
-
 ;; Build `xa_init_program` plus lazy global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`) and AArch64
 ;; unpack routines (`xa_qs_chk`, `xa_qs_fix`), keeping only eager quotes in `xa_init_program`.
 (def- xa-be-a64-init-program-qs (cmod sq top-fn fn-lbl-map qs-reset-p)
@@ -2086,7 +1956,6 @@
          (qs-data (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells mod1))
          (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))
     (cons mod2 (xa-append-fast (cdr ipr) (xa-be-a64-qs-routines-ir)))))
-
 ;; Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
 ;; Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
 (def xa-be-a64-collect-pad-ends (forms (pos i64) acc)
@@ -2099,7 +1968,6 @@
                    (put (if (null acc) (map) acc) (fx+ pos sz) sz)
                    acc)))
       (xa-be-a64-collect-pad-ends (cdr forms) (fx+ pos sz) acc1))))
-
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 (def xa-be-a64-emit-obj-bundle (code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts)
   (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
@@ -2151,9 +2019,8 @@
          (bundle (xa-obj-mk-bundle "aarch64" os obj-fmt lib-p lib-pfx minos sdk
                    text-bytes data-bytes bss-size text-relocs data-relocs local-defs resolved-globals all-exts)))
     (xa-obj-set-pad-ends bundle pad-ends)))
-
 ;; Parse unconditional entry prologue `[lbls; optional stack-guard; (stp-pre 29 30 31 -2); (mov-rr 29 31); sub sp, sp, #N]`;
-;; returns `(cons frame-sz rest-after-pro)` when `256 < frame-sz <= 65520` and 16B-aligned, else nil.
+;; returns `(cons frame-sz rest-after-pro)` when `32 <= frame-sz <= 65520` and 16B-aligned, else nil.
 ;; `max-fr` is `(xa-be-a64-fr-tot-below fr)`: since `xa-be-a64-trim-frame` never trims frames >= 4096, a `sub-i12`
 ;; prologue must match `max-fr` exactly so a 4 KiB-aligned prologue never swallows a leading body `(sub-i 31 31 N)`.
 (def- xa-be-a64-sprel-parse-pro (xs max-fr)
@@ -2176,23 +2043,22 @@
            (cond
              ((and (eq (car s0) 'sub-i) (equal (nth 1 s0) 31) (equal (nth 2 s0) 31))
               (let ((n (nth 3 s0)))
-                (if (and (fx> n 256) (fx<= n max-fr) (fx<= n 65520) (fx= (fxand n 15) 0)) (cons n s1) nil)))
+                (if (and (fx>= n 32) (fx<= n max-fr) (fx<= n 65520) (fx= (fxand n 15) 0)) (cons n s1) nil)))
              ((and (eq (car s0) 'sub-i12) (equal (nth 1 s0) 31) (equal (nth 2 s0) 31))
               (let* ((hi (fxshl (nth 3 s0) 12))
                      (need-lo (not (fx= (fxand max-fr 4095) 0)))
                      (has-lo (and need-lo (pairp s1) (eq (car (car s1)) 'sub-i)
                                   (equal (nth 1 (car s1)) 31) (equal (nth 2 (car s1)) 31)))
                      (n (if has-lo (fx+ hi (nth 3 (car s1))) hi)))
-                (if (and (fx= n max-fr) (fx> n 256) (fx<= n 65520) (fx= (fxand n 15) 0) (or (not need-lo) has-lo))
+                (if (and (fx= n max-fr) (fx>= n 32) (fx<= n 65520) (fx= (fxand n 15) 0) (or (not need-lo) has-lo))
                   (cons n (if has-lo (cdr s1) s1))
                   nil)))
              ((and (eq (car s0) 'movz) (equal (nth 1 s0) 16) (equal (nth 3 s0) 0)
                    (pairp s1) (equal (car s1) '(sub-ext 31 31 16)))
               (let ((n (nth 2 s0)))
-                (if (and (fx> n 256) (fx<= n max-fr) (fx<= n 65520) (fx= (fxand n 15) 0)) (cons n (cdr s1)) nil)))
+                (if (and (fx>= n 32) (fx<= n max-fr) (fx<= n 65520) (fx= (fxand n 15) 0)) (cons n (cdr s1)) nil)))
              (t nil))))
         (t nil)))))
-
 ;; True when `ins` may write GPR `x29` or `sp` (audited against `xa-be-a64-rcs-known-op-p`; fails closed on unknown ops).
 (def- xa-be-a64-sprel-writes-29-31-p (ins)
   (let ((op (car ins)))
@@ -2226,9 +2092,32 @@
         ((stp-pre) (let ((b (nth 3 ins))) (or (equal b 29) (equal b 31))))
         (else
          (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))
-
+;; Rewrite raw callee-saved `x23..x25` restore off `x29` to SP-relative `[sp, #sp_off]` (`0 <= sp_off <= 128`), else nil.
+(def- xa-be-a64-sprel-try-cs (ins frame-sz)
+  (let* ((op (car ins)) (ldp (eq op 'ldp-off))
+         (ok (and (or ldp (eq op 'ldur-x)) (equal (nth (if ldp 3 2) ins) 29)
+                  (fx>= (nth 1 ins) 23) (fx<= (nth 1 ins) 25)
+                  (or (not ldp) (and (fx>= (nth 2 ins) 23) (fx<= (nth 2 ins) 25))))))
+    (if (not ok) nil
+      (let* ((off (if ldp (fx* (nth 4 ins) 8) (nth 3 ins))) (sp-off (fx+ frame-sz off)))
+        (if (and (fx< off 0) (fx>= sp-off 0) (fx<= sp-off 128) (fx= (fxand sp-off 7) 0))
+          (if ldp (list 'ldp-off (nth 1 ins) (nth 2 ins) 31 (fxshr sp-off 3)) (list 'ldr-x (nth 1 ins) 31 sp-off)) nil)))))
+;; True when `r2` (tail right after `(mov-rr 31 29) (ldp-post 29 30 31 2)`) starts a valid frame-teardown exit:
+;; `(ret)`, `(b ...)`, `(b-far ...)`, `(br ...)`, or retguard `(adr-lbl 10 ...) (movz 11 ...) (b "rt_tail_guard")`.
+;; Returns `(cons t tail)` on match, or nil.
+(def- xa-be-a64-sprel-epi-tail (r2)
+  (if (not (pairp r2))
+    nil
+    (let ((t0 (car (car r2))))
+      (cond
+        ((or (eq t0 'ret) (eq t0 'b) (eq t0 'b-far) (eq t0 'br)) (cons t (cdr r2)))
+        ((and (eq t0 'adr-lbl) (equal (nth 1 (car r2)) 10)
+              (pairp (cdr r2)) (eq (car (cadr r2)) 'movz) (equal (nth 1 (cadr r2)) 11)
+              (pairp (cddr r2)) (equal (car (cddr r2)) '(b "rt_tail_guard")))
+         (cons t (cdr (cddr r2))))
+        (t nil)))))
 ;; Verify `sp == x29 - frame_sz` holds at every label and branch outside balanced push/pop brackets and epilogues,
-;; and that at least one `(sub-i|sub-i12 areg 29 _)` candidate exists in `xs`.
+;; and that at least one deep `(sub-i|sub-i12 areg 29 _)` or raw callee-saved restore candidate exists in `xs`.
 (def- xa-be-a64-sprel-safe-p (xs sp-d has-cand)
   (if (null xs)
     (and has-cand (or (eq sp-d 'epi) (equal sp-d 0)))
@@ -2238,9 +2127,11 @@
          (if (or (eq sp-d 'epi) (equal sp-d 0))
            (xa-be-a64-sprel-safe-p r1 0 has-cand)
            nil))
-        ((and (equal ins '(mov-rr 31 29)) (pairp r1) (equal (car r1) '(ldp-post 29 30 31 2))
-              (pairp (cdr r1)) (let ((t0 (car (cadr r1)))) (or (eq t0 'ret) (eq t0 'b) (eq t0 'b-far))))
-         (xa-be-a64-sprel-safe-p (cddr (cdr r1)) 'epi has-cand))
+        ((and (equal ins '(mov-rr 31 29)) (pairp r1) (equal (car r1) '(ldp-post 29 30 31 2)))
+         (let ((et (xa-be-a64-sprel-epi-tail (cdr r1))))
+           (if (and (equal sp-d 0) (pairp et))
+             (xa-be-a64-sprel-safe-p (cdr et) 'epi has-cand)
+             nil)))
         ((and (eq op 'sub-i) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31))
          (if (numberp sp-d) (xa-be-a64-sprel-safe-p r1 (fx+ sp-d (nth 3 ins)) has-cand) nil))
         ((and (eq op 'add-i) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31))
@@ -2266,9 +2157,10 @@
          (xa-be-a64-sprel-safe-p r1 'epi has-cand))
         ((xa-be-a64-sprel-writes-29-31-p ins) nil)
         (t
-         (let ((cand (or has-cand (and (or (eq op 'sub-i) (eq op 'sub-i12)) (equal (nth 2 ins) 29)))))
+         (let ((cand (or has-cand (and (or (eq op 'sub-i) (eq op 'sub-i12)) (equal (nth 2 ins) 29))
+                         (and (or (eq op 'ldp-off) (eq op 'ldur-x)) (fx>= (nth 1 ins) 23) (fx<= (nth 1 ins) 25)
+                              (equal (nth (if (eq op 'ldp-off) 3 2) ins) 29)))))
            (xa-be-a64-sprel-safe-p r1 sp-d cand)))))))
-
 ;; Map a load/store opcode to `(list scaled-op scale gpr-load-p)` for SP-relative rewrite, or nil.
 (def- xa-be-a64-sprel-mem-info (op)
   (case op
@@ -2283,7 +2175,6 @@
     ((ldrsb-x ldursb-x) '(ldrsb-x 1 t))
     ((ldr-q ldur-q) '(ldr-q 16 nil)) ((str-q stur-q) '(str-q 16 nil))
     (else nil)))
-
 ;; O(N) check returning `(cons reads16 reads17)`: bit is `t` if `x16` or `x17` can be read after any `(lbl ...)`
 ;; before being overwritten in that block (so `(not reads17)` proves `x17` is dead at every branch/label).
 (def- xa-be-a64-sprel-lbl-reads (xs after-lbl k16 k17 r16 r17)
@@ -2301,7 +2192,6 @@
                 (nk16 (or k16 (xa-be-a64-peep-kills-gpr-p ins 16)))
                 (nk17 (or k17 (xa-be-a64-peep-kills-gpr-p ins 17))))
            (xa-be-a64-sprel-lbl-reads (cdr xs) t nk16 nk17 nr16 nr17)))))))
-
 ;; True when scratch register `d` (`16` or `17`) is proven dead across `xs`, using `lbl-dead-p` (no label reads `d`)
 ;; to treat branches and labels as dead exits.
 (def- xa-be-a64-sprel-dead-p (xs d lbl-dead-p fuel)
@@ -2324,7 +2214,6 @@
          ((xa-be-a64-peep-not-reads-gpr-p ins d)
           (xa-be-a64-sprel-dead-p (cdr xs) d lbl-dead-p (fx- fuel 1)))
          (t nil))))))
-
 ;; Try folding the 6-instruction emergency-push store bracket
 ;; `(sub-i 31 31 16); (str-x s 31 0); (sub-i|sub-i12 s 29 imm); (str/stur rt s lo); (ldr-x s 31 0); (add-i 31 31 16)`
 ;; into one single `(str-* rt 31 sp_off)` (saving 20 bytes; `s` is untouched); returns `(cons ins rest)` or nil.
@@ -2350,7 +2239,6 @@
             nil))
         nil))
     nil))
-
 ;; Try folding `(sub-i|sub-i12 areg 29 imm)` + `(ld/st rt areg lo)` into `(scaled-op rt 31 frame_sz+off)`.
 (def- xa-be-a64-sprel-try-fold (ins1 ins2 rest frame-sz lr)
   (let ((op1 (car ins1)))
@@ -2375,8 +2263,8 @@
               nil))
           nil))
       nil)))
-
-;; Linear rewrite pass folding verified deep `[x29, #-imm]` accesses (2-insn and 6-insn emergency-push) to `[sp, #sp_off]`.
+;; Linear rewrite pass folding verified deep `[x29, #-imm]` accesses (2-insn and 6-insn emergency-push) and
+;; raw callee-saved (`x23..x25`) restores to `[sp, #sp_off]`.
 (def- xa-be-a64-sprel-rw (xs sp-d frame-sz lr acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
@@ -2386,13 +2274,16 @@
       (cond
         ((not (null ep))
          (xa-be-a64-sprel-rw (cdr ep) 0 frame-sz lr (cons (car ep) acc) t))
+        ((and (equal sp-d 0) (or (eq (car ins) 'ldp-off) (eq (car ins) 'ldur-x)))
+         (let ((cs (xa-be-a64-sprel-try-cs ins frame-sz)))
+           (if (not (null cs)) (xa-be-a64-sprel-rw r1 0 frame-sz lr (cons cs acc) t)
+             (xa-be-a64-sprel-rw-step ins r1 sp-d frame-sz lr acc chg))))
         ((and (equal sp-d 0) (pairp r1))
          (let ((fold (xa-be-a64-sprel-try-fold ins (car r1) (cdr r1) frame-sz lr)))
            (if (not (null fold))
              (xa-be-a64-sprel-rw (cdr r1) 0 frame-sz lr (cons fold acc) t)
              (xa-be-a64-sprel-rw-step ins r1 sp-d frame-sz lr acc chg))))
         (t (xa-be-a64-sprel-rw-step ins r1 sp-d frame-sz lr acc chg))))))
-
 ;; Advance `sp-d` for one kept instruction in `xa-be-a64-sprel-rw`.
 (def- xa-be-a64-sprel-rw-step (ins r1 sp-d frame-sz lr acc chg)
   (let ((op (car ins)))
@@ -2413,7 +2304,6 @@
       ((and (eq op 'ldp-q-post) (equal (nth 3 ins) 31))
        (xa-be-a64-sprel-rw r1 (fx- sp-d (fx* (nth 4 ins) 16)) frame-sz lr (cons ins acc) chg))
       (t (xa-be-a64-sprel-rw r1 sp-d frame-sz lr (cons ins acc) chg)))))
-
 ;; Replace 2-instruction deep-frame `sub r, x29, #imm; ldr/str` accesses (`off < -256`) with single-instruction
 ;; unsigned scaled `[sp, #(frame_sz + off)]` whenever `frame_sz` is constant, `alloca` is absent, and `sp_delta == 0`.
 (def xa-be-a64-sp-rel-deep-slots (ir fr)
@@ -2425,7 +2315,6 @@
         (let* ((lr (xa-be-a64-sprel-lbl-reads (cdr pro) nil nil nil nil nil))
                (rw (xa-be-a64-sprel-rw (cdr pro) 0 (car pro) lr nil nil)))
           (if (null rw) ir (xa-be-a64-sprel-splice ir (cdr pro) rw nil)))))))
-
 ;; Splice rewritten body `rw` onto the original prologue prefix before tail `body-tail` (pointer-eq match).
 (def- xa-be-a64-sprel-splice (xs body-tail rw pfx-rev)
   (if (or (null xs) (eq xs body-tail))

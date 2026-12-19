@@ -667,8 +667,8 @@
            (blk (vec-ref blocks b)))
       (if (and (not (fx= b 0)) (pairp (xa-air-blk-params blk))
                (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))
-               (not (xa-air-opt-h-has-handler-in-edge-p (get in-edges-m b)))
-               (xa-air-opt-h-has-backedge-p (get preds-m b) (xa-air-opt-rn-get rpo-num b) rpo-num))
+               (not (xa-air-opt-h-has-handler-in-edge-p (vec-ref in-edges-m b)))
+               (xa-air-opt-h-has-backedge-p (vec-ref preds-m b) (xa-air-opt-rn-get rpo-num b) rpo-num))
         (xa-air-opt-h-find-lh-bparams (cdr rpo) blocks preds-m in-edges-m rpo-num (cons b acc))
         (xa-air-opt-h-find-lh-bparams (cdr rpo) blocks preds-m in-edges-m rpo-num acc)))))
 
@@ -740,7 +740,7 @@
              npre nce mv-m)))))))
 
 ;; Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps.
-(def- xa-air-opt-h-lh-scan-rpo (rpo blocks preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m mv-m)
+(def- xa-air-opt-h-lh-scan-rpo (rpo (blocks vec) preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m mv-m)
   (if (null rpo)
     exit-m
     (let* ((b (car rpo))
@@ -748,10 +748,10 @@
            (bname (xa-air-blk-name blk))
            (bparams (xa-air-blk-params blk))
            (insts (xa-air-blk-insts blk))
-           (in-edges (get in-edges-m b))
+           (in-edges (vec-ref in-edges-m b))
            (is-handler (or (xa-air-opt-h-has-handler-in-edge-p in-edges)
                            (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler")))
-           (rpreds (if (or (fx= b 0) is-handler) nil (xa-air-opt-h-rpreds (get preds-m b) rpo-num)))
+           (rpreds (if (or (fx= b 0) is-handler) nil (xa-air-opt-h-rpreds (vec-ref preds-m b) rpo-num)))
            (all-done (if (null rpreds) nil (xa-air-pwf-ro-cs-in-p rpreds exit-m)))
            (in-fm
              (cond
@@ -775,8 +775,8 @@
                        (fm2 (if (null bparams) fm1 (xa-air-opt-h-apply-edge-pfacts bparams epf fm1))))
                   (if (null bparams) fm2 (xa-air-opt-h-seed-params bparams fm2))))
                (t
-                (let* ((dh (xa-sb-get b idom))
-                       (dom (if (null dh) 0 (cdr dh)))
+                (let* ((dh (xa-air-opt-dp-idom-at idom b))
+                       (dom (if (null dh) 0 dh))
                        (pfm (xa-air-opt-h-exit-field exit-m dom 3))
                        (fm1 (if (not (null pfm)) pfm (xa-air-opt-h-exit-field exit-m dom 0)))
                        (fm0 (if (null fm1) (xa-air-opt-fmap-empty) fm1))
@@ -811,7 +811,7 @@
     (cons out-m chg)
     (let* ((b (car lhs))
            (bparams (xa-air-blk-params (vec-ref blocks b)))
-           (epf0 (xa-air-opt-h-collect-in-param-facts (get in-edges-m b) bparams exit-m (map) nil))
+           (epf0 (xa-air-opt-h-collect-in-param-facts (vec-ref in-edges-m b) bparams exit-m (map) nil))
            (epf (xa-air-opt-h-filter-pm-loop bparams epf0 (map)))
            (prev (get prev-m b))
            (same (and (not (null prev)) (equal epf prev))))
@@ -894,9 +894,9 @@
                  (xa-air-opt-h-attach-param-facts bparams0 lpm nil nil)))
            (bparams (car ap))
            (pchg (cdr ap))
-           (in-edges0 (get in-edges-m b))
+           (in-edges0 (vec-ref in-edges-m b))
            (is-handler (or (xa-air-opt-h-has-handler-in-edge-p in-edges0) (xa-air-opt-tags-has-p battrs "handler")))
-           (rpreds (if (or (fx= b 0) is-handler) nil (xa-air-opt-h-rpreds (get preds-m b) rpo-num)))
+           (rpreds (if (or (fx= b 0) is-handler) nil (xa-air-opt-h-rpreds (vec-ref preds-m b) rpo-num)))
            (all-done (if (null rpreds) nil (xa-air-pwf-ro-cs-in-p rpreds exit-m)))
            (lpreds (if (and all-done (fx> (map-len live-m) 0)) (xa-air-opt-h-live-preds rpreds live-m bname nil) rpreds))
            (dead-p (and all-done (null lpreds)))
@@ -947,8 +947,8 @@
                        (fm2 (if (null bparams) fm1 (xa-air-opt-h-apply-edge-pfacts bparams epf fm1))))
                   (cons (if (null bparams) fm2 (xa-air-opt-h-seed-params bparams fm2)) ck1)))
                (t
-                (let* ((dh (xa-sb-get b idom))
-                       (dom (if (null dh) 0 (cdr dh)))
+                (let* ((dh (xa-air-opt-dp-idom-at idom b))
+                       (dom (if (null dh) 0 dh))
                        (snapshot (get exit-m dom))
                        (fm1 (if (null snapshot) nil (or (vec-ref snapshot 3) (vec-ref snapshot 0))))
                        (ck1 (if (null snapshot) nil (or (vec-ref snapshot 4) (vec-ref snapshot 1))))
@@ -997,30 +997,42 @@
     (let ((nb1 (get blks-m b)))
       (xa-air-opt-h-merge-blks blocks (fx+ b 1) nb blks-m (cons (if (null nb1) (vec-ref blocks b) nb1) acc)))))
 
-;; Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
-(def- xa-air-opt-h-cfg-loop (blocks b nb blkidx has-hnd (succs-m !map) (preds-m !map) (in-edges-m !map))
+;; Prepends block `b` onto each successor's predecessor list in dense `!vec` `pv`.
+(def- xa-air-opt-h-add-preds-v ((b i64) succs (pv !vec)) -> !vec
+  (if (null succs) pv
+    (let ((s (car succs)))
+      (xa-air-opt-h-add-preds-v b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))
+
+;; Prepends `(b . edge-args)` onto each target's incoming-edge list in dense `!vec` `ev`.
+(def- xa-air-opt-h-add-edges-v ((b i64) edges (ev !vec)) -> !vec
+  (if (null edges) ev
+    (let* ((e (car edges)) (tbi (car e)))
+      (xa-air-opt-h-add-edges-v b (cdr edges) (vec-set ev tbi (cons (cons b (cdr e)) (vec-ref ev tbi)))))))
+
+;; Builds dense `!vec` succs, preds, and in-edges for AIR-H facts (zero HAMT ops per block/edge).
+(def- xa-air-opt-h-cfg-loop ((blocks vec) (b i64) (nb i64) blkidx has-hnd (succs-v !vec) (preds-v !vec) (in-edges-v !vec))
   (if (fx>= b nb)
-    (list succs-m preds-m in-edges-m)
+    (list succs-v preds-v in-edges-v)
     (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
+           (term (vec-ref blk 5))
+           (tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
            (alledges (if has-hnd
-                       (let* ((insts (xa-air-blk-insts blk))
+                       (let* ((insts (vec-ref blk 4))
                               (cres (xa-air-v-catch-edges-insts insts 0 (vec-len insts) blkidx nil (map))))
                          (xa-append-fast tedges (car cres)))
                        tedges))
            (succs (xa-air-v-edges-to-succs alledges nil)))
       (xa-air-opt-h-cfg-loop blocks (fx+ b 1) nb blkidx has-hnd
-        (put succs-m b succs)
-        (xa-air-opt-add-preds-u b succs preds-m)
-        (xa-air-opt-add-in-edges-u b alledges in-edges-m)))))
+        (vec-set succs-v b succs)
+        (xa-air-opt-h-add-preds-v b succs preds-v)
+        (xa-air-opt-h-add-edges-v b alledges in-edges-v)))))
 
 ;; Checks in O(B) whether any reachable block has a backedge (predecessor with RPO rank >= block's rank).
-(def- xa-air-opt-h-any-backedge-p (rpo preds-m rpo-num)
+(def- xa-air-opt-h-any-backedge-p (rpo (preds-m vec) rpo-num)
   (if (null rpo)
     nil
     (let ((b (car rpo)))
-      (if (xa-air-opt-h-has-backedge-p (get preds-m b) (xa-air-opt-rn-get rpo-num b) rpo-num)
+      (if (xa-air-opt-h-has-backedge-p (vec-ref preds-m b) (xa-air-opt-rn-get rpo-num b) rpo-num)
         t
         (xa-air-opt-h-any-backedge-p (cdr rpo) preds-m rpo-num)))))
 
@@ -1050,7 +1062,7 @@
 ;; Propagate facts where multiple blocks can contribute incoming facts or exceptional edges.
 (def- xa-air-opt-h-facts-multi (blocks blkidx (nb i64) mv-m)
   (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb))
-         (hcfg (xa-air-opt-h-cfg-loop blocks 0 nb blkidx has-hnd (map) (map) (map)))
+         (hcfg (xa-air-opt-h-cfg-loop blocks 0 nb blkidx has-hnd (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil)))
          (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd (nth 0 hcfg)))
          (rpo-num (xa-air-opt-rpo-rank rpo nb))
          (rpo-pair (cons rpo rpo-num))
@@ -1059,8 +1071,8 @@
          (has-loop (xa-air-opt-h-any-backedge-p rpo preds-m rpo-num))
          (idom (if has-loop
                  (if (i64-vecp rpo-num)
-                   (xa-air-opt-idom-dense rpo preds-m nb rpo-num)
-                   (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num)))
+                   (xa-air-opt-idom-dense-pv-v rpo preds-m nb rpo-num)
+                   (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map preds-m 0 nb (map)) (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num)))
                  (map)))
          (lhs (if has-loop (xa-air-opt-h-find-lh-bparams rpo blocks preds-m in-edges-m rpo-num nil) nil))
          (lh-pfacts (if (null lhs) nil (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3 mv-m)))
@@ -2412,7 +2424,7 @@
 (def xa-air-opt-h-inline-fold-one (fn)
   (let* ((f1 (xa-air-opt-h-fn-with-literals fn nil)) (bs (xa-air-fn-blocks f1)) (nb (vec-len bs)))
     (if (or (fx<= nb 1) (xa-air-opt-has-handler-p bs 0 nb)) f1
-      (let ((sc (xa-air-opt-l-simp-cfg-core bs bs (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) nil nil t)))
+      (let ((sc (xa-air-opt-l-simp-cfg-core bs bs (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) 'no-pf nil (xa-air-opt-l-ic-has-hcase-p bs 0 nb))))
         (if (null (nth 2 sc)) f1 (xa-air-opt-h-fn-with-literals (xa-air-opt-rebuild-fn-bi f1 (nth 0 sc) (nth 1 sc)) nil))))))
 
 (def- xa-air-opt-h-inline-fold-o2 (old new acc chg)
@@ -2822,11 +2834,13 @@
                     (cond ((null p) a1) ((has a1 p) nil) (t (put a1 p t))))))
       tv m)))
 
-;; True when any block param or fix/int-producing instruction in `rpo` defines a variable in `tv`.
-(def- xa-air-opt-l-sbpos-fix-hit-p (rpo (blocks vec) ps insts (i i64) (ni i64) tv)
+;; True when any non-entry block param, entry `(facts fix)` param, or fix/int-producing instruction defines a var in `tv`.
+(def- xa-air-opt-l-sbpos-fix-hit-p (rpo (blocks vec) ps (is-b0 bool) insts (i i64) (ni i64) tv)
   (cond
     ((pairp ps)
-     (if (has tv (car (car ps))) t (xa-air-opt-l-sbpos-fix-hit-p rpo blocks (cdr ps) insts i ni tv)))
+     (let ((p (car ps)))
+       (if (and (has tv (car p)) (or (not is-b0) (xa-air-v-has-fact-p (nth 2 p) "fix")))
+         t (xa-air-opt-l-sbpos-fix-hit-p rpo blocks (cdr ps) is-b0 insts i ni tv))))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
             (ds (vec-ref ins 1))
@@ -2843,16 +2857,16 @@
                                     (or (xa-air-opt-l-sbpos-rt-fix-ret-p rn)
                                         (equal rn "rt_add2") (equal rn "rt_sub2") (equal rn "rt_mul2")))))))))
          t
-         (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil insts (fx+ i 1) ni tv))))
+         (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil is-b0 insts (fx+ i 1) ni tv))))
     ((null rpo) nil)
     (t
-     (let* ((blk (vec-ref blocks (car rpo))) (iv (vec-ref blk 4)))
-       (xa-air-opt-l-sbpos-fix-hit-p (cdr rpo) blocks (vec-ref blk 3) iv 0 (vec-len iv) tv)))))
+     (let* ((b (car rpo)) (blk (vec-ref blocks b)) (iv (vec-ref blk 4)))
+       (xa-air-opt-l-sbpos-fix-hit-p (cdr rpo) blocks (vec-ref blk 3) (fx= b 0) iv 0 (vec-len iv) tv)))))
 
 ;; Note: `xa-air-opt-l-sbpos-with-edge-params` lives in `src/xa_air.aln`.
 
 ;; Exact zero-fold early exit for `xa-air-opt-l-sb-pos-core` when `has-sb` is false and all tested vars are unique
-;; and never defined by block params or fix/int producers.
+;; and never defined by non-entry block params, entry `(facts fix)` params, or fix/int producers.
 (def xa-air-opt-l-sbpos-skip-fix-p (rpo (blocks vec) (info vec))
   (if (or (not (vec-ref info 0)) (vec-ref info 6))
     nil
@@ -2860,7 +2874,7 @@
            (tv2 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 4) nil tv1))
            (tv3 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 7) nil tv2))
            (tv4 (xa-air-opt-l-sbpos-fix-tvars (vec-ref info 5) (vec-ref info 2) tv3)))
-      (and (not (null tv4)) (not (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil nil 0 0 tv4))))))
+      (and (not (null tv4)) (not (xa-air-opt-l-sbpos-fix-hit-p rpo blocks nil nil nil 0 0 tv4))))))
 
 ;;; ============================================================================
 ;;; 6. Wide 4-Acc / 8-Acc Bit-Exact `f64` Mode-A Reduction Vectorizer (512/256/128-Bit)

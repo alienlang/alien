@@ -226,7 +226,7 @@
                           (fx= (i64-vec-ref sb (fx- l lo)) 1)
                           (has seen l))))
            (xa-be-x64-peep-label-info-bs rest
-             (if (has ref-m l) ref-m (put ref-m l t)) flag-m sb lo hi seen
+             (put ref-m l t) flag-m sb lo hi seen
              (if seen-p (put back-m l t) back-m) pred1 nil 0 stk-allow)))
         (9
          (let ((l (cadr ins)))

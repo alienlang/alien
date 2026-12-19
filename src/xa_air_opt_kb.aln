@@ -863,17 +863,17 @@
 ;;; ============================================================================
 
 ;; Adds the operand uses of insts[i..n) to uses; a decided comparison's operands are not counted.
-(def- xa-air-opt-kb-count-insts ((insts vec) (i i64) (n i64) fold-m uses)
+(def- xa-air-opt-kb-count-insts ((insts vec) (i i64) (n i64) fold-m (uses !map)) -> !map
   (if (fx>= i n)
     uses
     (let* ((ins (vec-ref insts i))
            (dsts (xa-air-inst-dsts ins))
            (folded (and (pairp dsts) (null (cdr dsts)) (has fold-m (xa-air-v-dst-name (car dsts))))))
       (xa-air-opt-kb-count-insts insts (fx+ i 1) n fold-m
-        (if folded uses (xa-air-opt-count-uses-ops (xa-air-inst-args ins) uses))))))
+        (if folded uses (xa-air-opt-count-uses-ops-u (xa-air-inst-args ins) uses))))))
 
 ;; Use counts over the live blocks of rpo, terminators included.
-(def- xa-air-opt-kb-count (rpo blocks live-m fold-m uses)
+(def- xa-air-opt-kb-count (rpo blocks live-m fold-m (uses !map)) -> !map
   (if (null rpo)
     uses
     (let ((b (car rpo)))
@@ -882,9 +882,9 @@
         (let* ((blk (vec-ref blocks b))
                (insts (xa-air-blk-insts blk))
                (term (xa-air-blk-term blk))
-               (u1 (xa-air-opt-kb-count-insts insts 0 (vec-len insts) fold-m uses)))
+               ((u1 !map) (xa-air-opt-kb-count-insts insts 0 (vec-len insts) fold-m uses)))
           (xa-air-opt-kb-count (cdr rpo) blocks live-m fold-m
-            (if (null term) u1 (xa-air-opt-count-uses-ops (xa-air-term-args term) u1))))))))
+            (if (null term) u1 (xa-air-opt-count-uses-ops-u (xa-air-term-args term) u1))))))))
 
 ;; Backward sweep over insts[i] down to index 0: an effect-free instruction whose results are all unused releases
 ;; its operand uses (decided comparisons never counted theirs).
@@ -1672,8 +1672,8 @@
      (let ((ra (xa-air-opt-rn-get rpo-pos a)) (rb (xa-air-opt-rn-get rpo-pos b)))
        (cond
          ((or (null ra) (null rb)) 0)
-         ((fx> ra rb) (let ((pa (get idom a))) (if (or (null pa) (fx= pa a)) 0 (xa-air-opt-us-lca2 pa b idom rpo-pos (fx- fuel 1)))))
-         (t (let ((pb (get idom b))) (if (or (null pb) (fx= pb b)) 0 (xa-air-opt-us-lca2 a pb idom rpo-pos (fx- fuel 1))))))))))
+         ((fx> ra rb) (let ((pa (xa-air-opt-dp-idom-at idom a))) (if (or (null pa) (fx= pa a)) 0 (xa-air-opt-us-lca2 pa b idom rpo-pos (fx- fuel 1)))))
+         (t (let ((pb (xa-air-opt-dp-idom-at idom b))) (if (or (null pb) (fx= pb b)) 0 (xa-air-opt-us-lca2 a pb idom rpo-pos (fx- fuel 1))))))))))
 
 ;; Lowest common dominator of block list `bs`.
 (def- xa-air-opt-us-lca (bs cur idom rpo-pos (fuel i64)) -> i64
@@ -1816,7 +1816,7 @@
           fn
           (let* ((v (nth 0 cand)) (k (nth 1 cand)) (bids (nth 2 cand))
                  (blkidx (xa-air-fn-blkidx fn))
-                 (pri (xa-air-opt-blks-pri blocks blkidx))
+                 (pri (xa-air-opt-blks-pri-iv blocks blkidx))
                  (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (dom (if (fx> nb 4) (xa-air-v-dom-euler idom nb) idom))
                  (rpo-pos (xa-air-opt-build-rpo-num rpo 0 (map)))
@@ -2371,7 +2371,7 @@
   (if (null wl) seen
     (let ((x (car wl)))
       (if (has seen x) (xa-air-cs-loop-bfs (cdr wl) h preds-m seen)
-        (xa-air-cs-loop-bfs (xa-append-fast (get preds-m x) (cdr wl)) h preds-m (put seen x t))))))
+        (xa-air-cs-loop-bfs (xa-append-fast (xa-air-opt-dp-preds-at preds-m x) (cdr wl)) h preds-m (put seen x t))))))
 
 ;; Increments loop nesting depth in `dm` for every block in one natural loop body.
 (def- xa-air-cs-inc-depth (ks dm)
@@ -2380,8 +2380,8 @@
 ;; Dominator-tree LCA of block IDs `a` and `b` using `idom` and `rpo-pos`.
 (def- xa-air-cs-lca2 ((a i64) (b i64) idom rpo-pos)
   (cond ((fx= a b) a)
-        ((fx> (get rpo-pos a) (get rpo-pos b)) (xa-air-cs-lca2 (get idom a) b idom rpo-pos))
-        (t (xa-air-cs-lca2 a (get idom b) idom rpo-pos))))
+        ((fx> (get rpo-pos a) (get rpo-pos b)) (xa-air-cs-lca2 (xa-air-opt-dp-idom-at idom a) b idom rpo-pos))
+        (t (xa-air-cs-lca2 a (xa-air-opt-dp-idom-at idom b) idom rpo-pos))))
 
 ;; Computes the dominator-tree LCA of a non-empty list of user block ids.
 (def- xa-air-cs-lca-list (bs cur idom rpo-pos)
@@ -2473,7 +2473,7 @@
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
     (if (or (fx<= nb 2) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-cs-has-target-p blocks 0 nb))
             (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-cs-has-aexit-p blocks 0 nb)) fn
-      (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks blkidx))
+      (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
         (if (or (not (fx= (xa-list-len rpo) nb)) (xa-air-opt-rpo-has-hcase-p rpo blocks)) fn
           (let* ((rpo-pos (xa-air-opt-build-rpo-num rpo 0 (map)))
@@ -2972,7 +2972,7 @@
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn))
              (valtbl (xa-air-fn-valtbl fn))
-             (rpo (nth 1 (xa-air-opt-blks-pri blocks blkidx)))
+             (rpo (xa-air-opt-blks-rpo-only blocks blkidx))
              (rpo-m (xa-air-lo32-rpo-set rpo (map)))
              (rrpo (reverse rpo))
              (f0 (xa-air-lo32-seed-params (xa-air-blk-params (vec-ref blocks 0)) (map)))

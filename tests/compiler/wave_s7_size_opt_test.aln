@@ -393,6 +393,95 @@
           (cat "P5+P1 live Node Wasm32 (isolated ICF fold + strip parity + no key collision + GC-safe syms + 4 traps): " (s/trim (at rn 1)))
           (cat (at rn 1) (at rn 2)) f1)))))
 
+;; Build AArch64 -O1/-O2/-Os/GC64K parity fixture exercising imm-clamp, xzr stores, add-mem RMW, tail-merge,
+;; deep SP-rel frames with callee-saved x23..x25, and repeated -Os outlined prologues/epilogues.
+(def- a64-parity-src () -> str
+  (cat
+    "(def clamp-hi ((x i64)) -> i64 (if (fx> x 100) 100 x))\n"
+    "(def clamp-lo ((x i64)) -> i64 (if (fx< x -50) -50 x))\n"
+    "(def- deep-work ((a i64) (b i64) (c i64) (d i64) (n i64)) -> i64\n"
+    "  (let* ((v (i64-vec-make 16 0))\n"
+    "         (v1 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v 0 0) 1 0) 2 0) 3 0))\n"
+    "         (p1 (cons a (cons b (cons c (cons d nil)))))\n"
+    "         (s0 (fx+ (clamp-hi (fx+ a n)) (clamp-lo (fx- b n)))))\n"
+    "    (if (fx<= n 0) (fx+ s0 (fx+ (car p1) (i64-vec-ref v1 0)))\n"
+    "      (fx+ (if (fx= (fxand n 1) 0) (fx+ s0 7) (fx+ s0 7))\n"
+    "           (deep-work (fx+ a 1) (fx- b 1) (fx+ c 2) (fx- d 2) (fx- n 1))))))\n"
+    "(def pro-fn-a ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 1) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def pro-fn-b ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 2) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def pro-fn-c ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 3) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def pro-fn-d ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 4) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def a64_parity_entry ((n i64)) -> i64\n"
+    "  (fx+ (deep-work 12 34 56 78 n)\n"
+    "       (fx+ (pro-fn-a n 1 5) (fx+ (pro-fn-b n 2 6) (fx+ (pro-fn-c n 3 7) (pro-fn-d n 4 8))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((r (a64_parity_entry 18)))\n"
+    "    (print (cat \"A64_PARITY=\" (str r)))\n"
+    "    0))\n"))
+
+;; Verify live qemu-aarch64 -O1 == -O2 == -Os == GC64K parity and positively confirm new AArch64 -Os codegen paths.
+(def- test-a64-parity ((alien str) (dir str) (qemu any) (od any) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (if (not (stringp qemu))
+    (progn (print "  [SKIP] AArch64 -O1/-O2/-Os/GC64K live parity: qemu-aarch64 not found") fail)
+    (let* ((src (cat dir "/a64_parity.aln"))
+           (src-o (cat dir "/a64_parity_obj.aln"))
+           (e1 (cat dir "/a64_p_o1")) (e2 (cat dir "/a64_p_o2")) (es (cat dir "/a64_p_os"))
+           (os-obj (cat dir "/a64_p_os.o"))
+           (base-src (a64-parity-src))
+           (_w (write-file src base-src))
+           (_wo (write-file src-o (cat base-src "(export-c \"a64_parity_entry\" a64_parity_entry ((n i64)) -> i64 :on-error -1)\n")))
+           (c1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-elf" e1) ""))
+           (c2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-elf" e2) ""))
+           (cs (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-elf" es) ""))
+           (co (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--lib" "--file" src-o "--out-obj" os-obj) ""))
+           (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list qemu e1) "") (vec 1 "" (at c1 2))))
+           (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list qemu e2) "") (vec 1 "" (at c2 2))))
+           (rs (if (fx= (at cs 0) 0) (sh/exec-cmd (list qemu es) "") (vec 1 "" (at cs 2))))
+           (rg (if (fx= (at cs 0) 0) (sh/exec-cmd (list qemu es "--gc-size" "65536") "") (vec 1 "" (at cs 2))))
+           (o1 (s/trim (at r1 1))) (o2 (s/trim (at r2 1))) (os (s/trim (at rs 1))) (og (s/trim (at rg 1)))
+           (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at cs 0) 0) (fx= (at co 0) 0)
+                    (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rs 0) 0) (fx= (at rg 0) 0)
+                    (s/starts-with o1 "A64_PARITY=")
+                    (equal o1 o2) (equal o1 os) (equal o1 og)))
+           (f1 (chk ok (cat "AArch64 --verify-ir & qemu-aarch64 -O1 == -O2 == -Os == GC64K parity (" o1 ")")
+                 (cat o1 " | " o2 " | " os " | " og " | " (at c1 2) (at c2 2) (at cs 2)) fail)))
+      (if (not (stringp od))
+        (progn (print "  [SKIP] AArch64 -Os disassembly check (pro_0/csel/xzr): objdump not found") f1)
+        (let* ((dis (sh/exec-cmd (list od "-d" os-obj) ""))
+               (txt (at dis 1))
+               (has-pro (and (s/contains txt "<__xa_a64_pro_") (s/contains txt "bl") (s/contains txt ">:")))
+               (has-csel (s/contains txt "csel"))
+               (has-xzr (or (s/contains txt "str\txzr") (s/contains txt "str xzr")
+                            (s/contains txt "stp\txzr, xzr") (s/contains txt "stp xzr, xzr"))))
+          (chk (and (fx= (at dis 0) 0) has-pro has-csel has-xzr)
+            "AArch64 -Os .o disassembly positively emits __xa_a64_pro_* outlining, csel, and xzr store"
+            (cat "pro=" (str has-pro) " csel=" (str has-csel) " xzr=" (str has-xzr)) f1))))))
+
+;; Build `n` chained pad functions so `-O1` enters parallel multi-chunk `o1-par-p` (`xa-air-m4b-o1-leaf-cands`).
+(def- o1-bt-pad-src ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((nxt (if (fx< (fx+ i 1) n)
+                 (cat "(fx+ 1 (pad-fn-" (str (fx+ i 1)) " (fx+ x 1)))")
+                 "(fx+ 1 (my-add-leaf (opaque-bad 1) 2))")))
+      (o1-bt-pad-src (fx+ i 1) n
+        (cons (cat "(def pad-fn-" (str i) " ((x i64)) -> i64 (if (fx< x 0) x " nxt "))\n") acc)))))
+
+;; Verify `-O1` trap-free leaf inlining never drops frames for untyped `(def my-add-leaf (x y) (fx+ x y))`.
+(def- test-o1-leaf-bt ((alien str) (dir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (cat dir "/o1_leaf_bt.aln"))
+         (exe (cat dir "/o1_leaf_bt"))
+         (_w (write-file src
+               (cat "(def my-add-leaf (x y) (fx+ x y))\n"
+                    "(def- opaque-bad (k) (if (= k 1) \"bad\" 1))\n"
+                    (o1-bt-pad-src 0 140 nil)
+                    "(def xa-cli-main () -> i64 !io (print (str (pad-fn-0 1))) 0)\n")))
+         (c (sh/exec-cmd (list alien "-O1" "--file" src "--out-elf" exe) ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") (vec 0 "" (at c 2))))
+         (ok (and (fx= (at c 0) 0) (not (fx= (at r 0) 0)) (s/contains (at r 2) "at my-add-leaf"))))
+    (chk ok "x64 -O1 untyped (fx+ x y) leaf preserves stack frame in backtrace (my-add-leaf)"
+      (cat "rc=" (str (at r 0)) " err=" (at r 2)) fail)))
+
 ;; Main entrypoint running all Wave S7 verification pillars.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
@@ -401,7 +490,9 @@
          (od (find-a64-objdump))
          (f1 (test-pillar1 alien dir qemu od 0))
          (f2 (test-pillars234 alien dir qemu od f1))
-         (fail (test-pillar5 alien dir f2))
+         (f3 (test-pillar5 alien dir f2))
+         (f4 (test-a64-parity alien dir qemu od f3))
+         (fail (test-o1-leaf-bt alien dir f4))
          (_rm (sh/rm-rf dir)))
     (print (cat "=== wave_s7_size_opt_test: FAIL=" (str fail) " ==="))
     (if (fx= fail 0) 0 1)))

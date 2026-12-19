@@ -2307,7 +2307,7 @@
         (list nil bmap nil)
         (let* ((dom-st (if (fx= b 0)
                          (if (eq (get bmap "0:0") 'bad) (map) (put (map) p0nm t))
-                         (let ((d (get idom b))) (if (null d) (map) (let ((s (get ex-m d))) (if (null s) (map) s))))))
+                         (let ((d (xa-air-opt-dp-idom-at idom b))) (if (null d) (map) (let ((s (get ex-m d))) (if (null s) (map) s))))))
                (st0 (if (fx= b 0) dom-st (xa-air-ipa-lr-lpres-load-bps b (xa-air-blk-params blk) 0 bmap dom-st)))
                (insts (xa-air-blk-insts blk))
                (st1 (xa-air-ipa-lr-lpres-insts insts 0 (vec-len insts) fname st0))
@@ -2468,7 +2468,7 @@
 ;; Walk dominator chain of `b` up to `h` checking whether `b` is dominated by a guard proving `mp >= need`.
 (def- xa-air-r8cd-guarded-p ((b i64) (h i64) (need i64) mp (sc i64) (cx vec) (fuel i64)) -> bool
   (if (or (fx= b h) (fx<= b 0) (fx<= fuel 0)) nil
-    (let ((p (get (vec-ref cx 3) b)))
+    (let ((p (xa-air-opt-dp-idom-at (vec-ref cx 3) b)))
       (if (or (null p) (fx= p b)) nil
         (let* ((blocks (vec-ref cx 9)) (pblk (vec-ref blocks p)) (bn (str (xa-air-blk-name (vec-ref blocks b))))
                (tm (xa-air-blk-term pblk)) (tas (if (null tm) nil (xa-air-term-args tm)))
