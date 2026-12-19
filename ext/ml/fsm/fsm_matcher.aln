@@ -19,6 +19,10 @@
   (def- ptr-aligned-slow? ((p int) (mask i64)) -> bool
     (= (mod p (fx+ mask 1)) 0))
 
+  ;; Add a bounded i32 byte offset loaded from Matcher header m to validated base pointer (zero null-check / read-ptr56!).
+  (def- ptr-off ((base i64) (m i64) (off i64)) -> i64 !ffi
+    (fx+ base (fxand (ffi-read-i32 m off) 536870911)))
+
   ;; Read a 56-bit user-space pointer from header offset off using two u32 loads (zero BigInt boxing; leaf-compatible!).
   (def- read-ptr56 ((m int) (off i64)) -> i64 !ffi
     (let ((lo (ffi-read-u32 m off))
@@ -59,17 +63,19 @@
             (ffi-write-u8 eof1 (fx+ idx 1) (fxand prev acc))
             (recompute-eof-ok stk1 eof1 rb1 ia1 (fx+ idx 1) hi))))))
 
-  ;; Copy cnt i32 words from src to dst (leaf-compatible replacement for small scnt copies).
-  (def- copy-i32-loop ((dst i64) (src i64) (j i64) (cnt i64)) -> i64 !ffi
+  ;; Inner zero-recheck loop for copy-i32-loop (validates ptrs ONCE in wrapper!).
+  (def- copy-i32-inner ((d1 i64) (s1 i64) (j i64) (cnt i64)) -> i64 !ffi
     (if (fx>= j cnt)
       0
-      (let ((d1 (fxand dst 72057594037927935))
-            (s1 (fxand src 72057594037927935)))
-        (if (or (fx<= d1 0) (fx<= s1 0))
-          0
-          (let ((off (fxshl (fxand j 511) 2)))
-            (ffi-write-i32 d1 off (ffi-read-u32 s1 off))
-            (copy-i32-loop d1 s1 (fx+ j 1) cnt))))))
+      (let ((jj (fxand j 511)))
+        (ffi-write-i32 d1 (fxshl jj 2) (ffi-read-u32 s1 (fxshl jj 2)))
+        (copy-i32-inner d1 s1 (fx+ jj 1) cnt))))
+
+  ;; Copy cnt i32 words from src to dst (validates ptrs ONCE before entering loop).
+  (def- copy-i32-loop ((dst i64) (src i64) (j i64) (cnt i64)) -> i64 !ffi
+    (let ((d1 (fxand dst 72057594037927935))
+          (s1 (fxand src 72057594037927935)))
+      (if (or (fx<= d1 0) (fx<= s1 0)) 0 (copy-i32-inner d1 s1 j cnt))))
 
   ;; Write all immutable geometry and resolved pointer fields into Matcher header.
   (def- matcher-init-ptrs ((m int) (req i64) (vmem int) (gmem int) (gcap i64) (max-d i64)) -> i64 !ffi
@@ -153,6 +159,23 @@
       (ffi-write-i32 m (L/MH_O_TFRM) o-tfrm)
       (ffi-write-i32 m (L/MH_O_TSCR) o-tscr)
       (ffi-write-i32 m (L/MH_O_ULOG) o-und)
+      (ffi-write-i32 m (L/MH_O_CSLOTS) o-csl)
+      (ffi-write-i32 m (L/MH_O_CPOOL) o-cpl)
+      (ffi-write-i32 m (L/MH_O_RING) o-frm)
+      (ffi-write-i32 m (L/MH_O_SDESC) (ffi-read-i64-fx gmem (L/GH_OFF_STATE_DESC)))
+      (ffi-write-i32 m (L/MH_O_SPPOOL) (ffi-read-i64-fx gmem (L/GH_OFF_SPARSE_POOL)))
+      (ffi-write-i32 m (L/MH_O_DNPOOL) (ffi-read-i64-fx gmem (L/GH_OFF_DENSE_POOL)))
+      (ffi-write-i32 m (L/MH_O_B2C) (ffi-read-i64-fx gmem (L/GH_OFF_B2C)))
+      (ffi-write-i32 m (L/MH_O_CTRANS) (ffi-read-i64-fx gmem (L/GH_OFF_TRANS)))
+      (ffi-write-i32 m (L/MH_O_RBASE) (ffi-read-i64-fx gmem (L/GH_OFF_RULE_BASE)))
+      (ffi-write-i32 m (L/MH_O_RSTART) (ffi-read-i64-fx gmem (L/GH_OFF_RULE_START)))
+      (ffi-write-i32 m (L/MH_O_ISACC) (ffi-read-i64-fx gmem (L/GH_OFF_IS_ACCEPT)))
+      (ffi-write-i32 m (L/MH_O_UNPOOL) (ffi-read-i64-fx gmem (L/GH_OFF_UNC_POOL)))
+      (ffi-write-i32 m (L/MH_O_ISEOS) (ffi-read-i64-fx vmem (L/VH_OFF_IS_EOS)))
+      (ffi-write-i32 m (L/MH_O_SPEC) (ffi-read-i64-fx vmem (L/VH_OFF_SPECIAL)))
+      (ffi-write-i32 m (L/MH_O_TOFF) (ffi-read-i64-fx vmem (L/VH_OFF_TOK_OFF)))
+      (ffi-write-i32 m (L/MH_O_TBYTES) (ffi-read-i64-fx vmem (L/VH_OFF_TOK_BYTES)))
+      (ffi-write-i32 m (L/MH_O_EOSIDS) (ffi-read-i64-fx vmem (L/VH_OFF_EOS_IDS)))
       (let* ((mend (ffi-ptr-add m req))
              (vend (ffi-ptr-add vmem vtot))
              (gend (ffi-ptr-add gmem gtot))
@@ -215,46 +238,39 @@
       (fxand (ffi-read-i32 m (L/MH_CUR_ST)) 1)))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4x-Unrolled Byte-Granular Scatter-OR into Little-Endian Bitmask (Loop-Versioned for >= 8!)
+  ;; Zero-STLF Register-Coalescing Byte Scatter-OR into Little-Endian Bitmask
   ;; ---------------------------------------------------------------------------
-  ;; 4x-unrolled byte scatter for toks[i..end4) (caller proves dst/toks in (0, 2^56) & end4 <= 16777215 once!).
-  (def- scatter-or-u8-4x ((dst i64) (toks i64) (i i64) (end4 i64)) -> i64 !ffi
-    (if (fx>= i end4)
-      i
-      (let* ((t0 (ffi-read-i32 toks (fxshl i 2)))
-             (t1 (ffi-read-i32 toks (fxshl (fx+ i 1) 2)))
-             (t2 (ffi-read-i32 toks (fxshl (fx+ i 2) 2)))
-             (t3 (ffi-read-i32 toks (fxshl (fx+ i 3) 2)))
-             (b0 (fxshr (fxand t0 16777215) 3))
-             (b1 (fxshr (fxand t1 16777215) 3))
-             (b2 (fxshr (fxand t2 16777215) 3))
-             (b3 (fxshr (fxand t3 16777215) 3)))
-        (ffi-write-u8 dst b0 (fxor (ffi-read-u8 dst b0) (fxshl 1 (fxand t0 7))))
-        (ffi-write-u8 dst b1 (fxor (ffi-read-u8 dst b1) (fxshl 1 (fxand t1 7))))
-        (ffi-write-u8 dst b2 (fxor (ffi-read-u8 dst b2) (fxshl 1 (fxand t2 7))))
-        (ffi-write-u8 dst b3 (fxor (ffi-read-u8 dst b3) (fxshl 1 (fxand t3 7))))
-        (scatter-or-u8-4x dst toks (fx+ i 4) end4))))
+  ;; Accumulate consecutive tokens falling in the same byte in `acc` (1 memory RMW per byte run; 100% exact for unsorted too!).
+  (def- scatter-or-u8-coal ((dst i64) (toks i64) (off i64) (endb i64) (cur-b i64) (acc i64)) -> i64 !ffi
+    (if (fx>= off endb)
+      (progn (ffi-write-u8 dst cur-b (fxor (ffi-read-u8 dst cur-b) acc)) 0)
+      (let* ((t0 (ffi-read-u32 toks off))
+             (boff (fxshr (fxand t0 16777215) 3))
+             (bit (fxshl 1 (fxand t0 7))))
+        (if (fx= boff cur-b)
+          (scatter-or-u8-coal dst toks (fx+ off 4) endb cur-b (fxor acc bit))
+          (progn
+            (ffi-write-u8 dst cur-b (fxor (ffi-read-u8 dst cur-b) acc))
+            (scatter-or-u8-coal dst toks (fx+ off 4) endb boff bit))))))
 
-  ;; Scalar tail byte scatter for toks[i..end) (caller proves dst/toks in (0, 2^56) & end <= 16777215 once!).
-  (def- scatter-or-u8-tail ((dst i64) (toks i64) (i i64) (end i64)) -> i64 !ffi
-    (if (fx>= i end)
-      0
-      (let* ((t0 (ffi-read-i32 toks (fxshl i 2)))
-             (boff (fxshr (fxand t0 16777215) 3)))
-        (ffi-write-u8 dst boff (fxor (ffi-read-u8 dst boff) (fxshl 1 (fxand t0 7))))
-        (scatter-or-u8-tail dst toks (fx+ i 1) end))))
+  ;; Dispatch register-coalescing byte scatter for pre-validated pointers (e1 >= 1).
+  (def- scatter-or-u8-fast ((d1 i64) (tk1 i64) (e1 i64)) -> i64 !ffi
+    (let* ((t0 (ffi-read-u32 tk1 0))
+           (b0 (fxshr (fxand t0 16777215) 3))
+           (m0 (fxshl 1 (fxand t0 7)))
+           (endb (fxshl (fxand e1 16777215) 2)))
+      (if (fx<= endb 4)
+        (progn (ffi-write-u8 d1 b0 (fxor (ffi-read-u8 d1 b0) m0)) 0)
+        (scatter-or-u8-coal d1 tk1 4 endb b0 m0))))
 
   ;; Dispatch byte scatter: 4x loop for n >= 8, lean scalar tail for small n (validates pointers once).
   (def- scatter-or-u8-loop ((dst i64) (toks i64) (i i64) (end i64)) -> i64 !ffi
     (let ((d1 (fxand dst 72057594037927935))
           (tk1 (fxand toks 72057594037927935))
           (e1 (fxand end 16777215)))
-      (if (or (fx<= d1 0) (fx<= tk1 0))
+      (if (or (fx<= d1 0) (fx<= tk1 0) (fx<= e1 0))
         0
-        (if (fx>= e1 8)
-          (let ((i1 (scatter-or-u8-4x d1 tk1 0 (fxand e1 -4))))
-            (scatter-or-u8-tail d1 tk1 i1 e1))
-          (scatter-or-u8-tail d1 tk1 0 e1)))))
+        (scatter-or-u8-fast d1 tk1 e1))))
 
   ;; Set a single bit in little-endian bitmask dst (leaf-compatible bounded offset).
   (def- set-bit-u8! ((dst int) (tok i64)) -> i64 !ffi
@@ -262,102 +278,84 @@
       (ffi-write-u8 dst boff (fxor (ffi-read-u8 dst boff) (fxshl 1 (fxand tok 7))))
       0))
 
-  ;; Non-leaf full DPDA byte stepper with all hot pointers hoisted as loop-invariant parameters (zero header reloads!).
-  (def- step-byte-slow-nl ((tbytes int) (pos i64) (end i64) (rlsp i64) (lpk i64) (fuel i64)
-                           (k i64) (max-d i64) (fuel-lim i64) (r-base int) (r-start int)
-                           (b2c int) (ctrans int) (stk int) (stg int)) -> i64 !ffi
-    (let ((low-w (fxand (fxshr lpk 32) 1023)))
-      (cond
-        ((fx>= pos end)
-         (pack-step-ok (fxand (fxshr rlsp 32) 8191) (fxand (fxshr rlsp 16) 65535) (fxand rlsp 1023) low-w))
-        ((fx<= fuel 0) low-w)
-        (t
-         (let* ((b (ffi-read-u8 tbytes pos))
-                (r (fxand (fxshr rlsp 32) 8191))
-                (ls (fxand (fxshr rlsp 16) 65535))
-                (sp (fxand rlsp 1023))
-                (orig-sp (fxand (fxshr lpk 16) 1023))
-                (r-base-g (ffi-read-i32 r-base (fxshl r 2)))
-                (cls (ffi-read-u8 b2c b))
-                (act (ffi-read-u32 ctrans (fxshl (fx+ (fx* (fx+ r-base-g ls) k) cls) 2)))
-                (op (L/act-op act)))
-           (cond
-             ((fx= op (L/ACT_SHIFT))
-              (step-byte-slow-nl tbytes (fx+ pos 1) end
-                                 (fxor (fxshl r 32) (fxor (fxshl (L/act-state act) 16) sp))
-                                 lpk fuel-lim k max-d fuel-lim r-base r-start b2c ctrans stk stg))
-             ((fx= op (L/ACT_DEAD)) low-w)
-             ((or (fx= op (L/ACT_PUSH)) (fx= op (L/ACT_SHIFT_PUSH)))
-              (if (fx>= sp max-d)
-                low-w
-                (let* ((target (L/act-rule act))
-                       (ret (L/act-state act))
-                       (ts (ffi-read-i32 r-start (fxshl target 2)))
-                       (sp1 (fx+ sp 1))
-                       (npos (if (fx= op (L/ACT_SHIFT_PUSH)) (fx+ pos 1) pos))
-                       (nfuel (if (fx= op (L/ACT_SHIFT_PUSH)) fuel-lim (fx- fuel 1))))
-                  (ffi-write-i32 stk (fxshl sp 2) (L/pack-frame r ret))
-                  (step-byte-slow-nl tbytes npos end
-                                     (fxor (fxshl target 32) (fxor (fxshl ts 16) sp1))
-                                     lpk nfuel k max-d fuel-lim r-base r-start b2c ctrans stk stg))))
-             ((fx= op (L/ACT_POP))
-              (if (fx<= sp 0)
-                low-w
-                (let* ((pidx (fx- sp 1))
-                       (fr (ffi-read-u32 stk (fxshl pidx 2)))
-                       (low1 (if (fx< pidx low-w)
-                               (progn
-                                 (ffi-write-i32 stg (fxshl (fx- (fx- orig-sp 1) pidx) 2) fr)
-                                 pidx)
-                               low-w)))
-                  (step-byte-slow-nl tbytes pos end
-                                     (fxor (fxshl (L/frame-rule fr) 32) (fxor (fxshl (L/frame-state fr) 16) pidx))
-                                     (fxor (fxshl low1 32) (fxshl orig-sp 16))
-                                     (fx- fuel 1) k max-d fuel-lim r-base r-start b2c ctrans stk stg))))
-             (t low-w)))))))
+  ;; Fast non-leaf DPDA byte stepper with rb-g = r_base[r] hoisted across SHIFT bytes (zero r_base[r] reload on SHIFT!).
+  (def- step-byte-slow-nl ((tbytes int) (pos i64) (end i64) (r i64) (ls i64) (sp i64) (rb-g i64)
+                           (low-w i64) (orig-sp i64) (fuel i64) (k i64) (max-d i64) (fuel-lim i64)
+                           (r-base int) (r-start int) (b2c int) (ctrans int) (stk int) (stg int)) -> i64 !ffi
+    (cond
+      ((fx>= pos end) (pack-step-ok r ls sp low-w))
+      ((fx<= fuel 0) low-w)
+      (t
+       (let* ((b (ffi-read-u8 tbytes pos))
+              (cls (ffi-read-u8 b2c b))
+              (act (ffi-read-u32 ctrans (fxshl (fx+ (fx* (fx+ rb-g ls) k) cls) 2)))
+              (op (L/act-op act)))
+         (cond
+           ((fx= op (L/ACT_SHIFT))
+            (step-byte-slow-nl tbytes (fx+ pos 1) end r (L/act-state act) sp rb-g
+                               low-w orig-sp fuel-lim k max-d fuel-lim r-base r-start b2c ctrans stk stg))
+           ((fx= op (L/ACT_DEAD)) low-w)
+           ((or (fx= op (L/ACT_PUSH)) (fx= op (L/ACT_SHIFT_PUSH)))
+            (if (fx>= sp max-d)
+              low-w
+              (let* ((target (L/act-rule act))
+                     (ret (L/act-state act))
+                     (ts (ffi-read-i32 r-start (fxshl target 2)))
+                     (nrb (ffi-read-i32 r-base (fxshl target 2)))
+                     (npos (if (fx= op (L/ACT_SHIFT_PUSH)) (fx+ pos 1) pos))
+                     (nfuel (if (fx= op (L/ACT_SHIFT_PUSH)) fuel-lim (fx- fuel 1))))
+                (ffi-write-i32 stk (fxshl sp 2) (L/pack-frame r ret))
+                (step-byte-slow-nl tbytes npos end target ts (fx+ sp 1) nrb
+                                   low-w orig-sp nfuel k max-d fuel-lim r-base r-start b2c ctrans stk stg))))
+           ((fx= op (L/ACT_POP))
+            (if (fx<= sp 0)
+              low-w
+              (let* ((pidx (fx- sp 1))
+                     (fr (ffi-read-u32 stk (fxshl pidx 2)))
+                     (nr (L/frame-rule fr))
+                     (nls (L/frame-state fr))
+                     (nrb (ffi-read-i32 r-base (fxshl nr 2)))
+                     (low1 (if (fx< pidx low-w)
+                             (progn
+                               (ffi-write-i32 stg (fxshl (fx- (fx- orig-sp 1) pidx) 2) fr)
+                               pidx)
+                             low-w)))
+                (step-byte-slow-nl tbytes pos end nr nls pidx nrb
+                                   low1 orig-sp (fx- fuel 1) k max-d fuel-lim r-base r-start b2c ctrans stk stg))))
+           (t low-w))))))
 
-  ;; Non-leaf pure-SHIFT inner loop (zero per-byte 56-bit mask checks; used by non-leaf tree DFS!).
-  (def- step-shift-nonleaf ((tbytes int) (pos i64) (end i64) (ls-k i64) (b2c int) (ctrans-r int)) -> i64 !ffi
+  ;; Fast 6-arg non-leaf pure-SHIFT loop (unpacked ls, k; returns ls1 >= 0, -1 DEAD, or -3 - ((ls << 28) | pos)).
+  (def- step-shift-nonleaf ((tbytes int) (pos i64) (end i64) (ls i64) (k i64) (b2c int) (ctrans-r int)) -> i64 !ffi
     (if (fx>= pos end)
-      (fxand ls-k 65535)
-      (let* ((ls (fxand ls-k 65535))
-             (k (fxshr ls-k 16))
-             (b (ffi-read-u8 tbytes pos))
+      ls
+      (let* ((b (ffi-read-u8 tbytes pos))
              (cls (ffi-read-u8 b2c b))
              (act (ffi-read-u32 ctrans-r (fxshl (fx+ (fx* ls k) cls) 2)))
              (op (L/act-op act)))
         (cond
           ((fx= op (L/ACT_SHIFT))
-           (step-shift-nonleaf tbytes (fx+ pos 1) end (fxor (fxshl k 16) (L/act-state act)) b2c ctrans-r))
+           (step-shift-nonleaf tbytes (fx+ pos 1) end (L/act-state act) k b2c ctrans-r))
           ((fx= op (L/ACT_DEAD)) -1)
-          (t (fx- -2 (fxor (fxshl ls 32) pos)))))))
+          (t (fx- -3 (fxor (fxshl ls 28) pos)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Ultra-Hot Leaf-Compatible Pure-SHIFT Byte Loop (6 Register Args, Zero TC Spills!)
+  ;; Ultra-Hot Zero-Check Leaf Pure-SHIFT Byte Loop (7 Register Args, Zero Pack/Unpack!)
   ;; ---------------------------------------------------------------------------
-  ;; Pure-SHIFT inner loop with pre-offset ctrans_r = ctrans + r_base[r]*k*4 and packed ls_k = (k << 16) | ls.
-  ;; Returns: ls1 (>= 0) on completion, -1 on ACT_DEAD, or (-2 - ((ls << 32) | pos)) on PUSH/POP.
-  (def- step-shift-fast-loop ((tbytes i64) (pos i64) (end i64) (ls-k i64) (b2c i64) (ctrans-r i64)) -> i64 !ffi
+  ;; Pure-SHIFT inner loop: caller validates tbytes/b2c/ctrans-r in (0, 2^56+2^29) and ls in [0..65535], k in [0..511].
+  ;; Returns: ls1 (>= 0) on completion, -1 on ACT_DEAD, or (-3 - ((ls << 28) | pos)) on PUSH/POP.
+  (def- step-shift-loop ((tbytes i64) (pos i64) (end i64) (ls i64) (k i64) (b2c i64) (ctrans-r i64)) -> i64 !ffi
     (if (fx>= pos end)
-      (fxand ls-k 65535)
-      (let ((tb1 (fxand tbytes 72057594037927935))
-            (b2c1 (fxand b2c 72057594037927935))
-            (ct1 (fxand ctrans-r 72057594037927935)))
-        (if (or (fx<= tb1 0) (fx<= b2c1 0) (fx<= ct1 0))
-          -1
-          (let* ((p (fxand pos 268435455))
-                 (ls (fxand ls-k 65535))
-                 (k (fxand (fxshr ls-k 16) 511))
-                 (b (ffi-read-u8 tb1 p))
-                 (cls (ffi-read-u8 b2c1 b))
-                 (off (fxand (fxshl (fx+ (fx* ls k) cls) 2) 268435455))
-                 (act (ffi-read-u32 ct1 off))
-                 (op (L/act-op act)))
-            (cond
-              ((fx= op (L/ACT_SHIFT))
-               (step-shift-fast-loop tb1 (fx+ p 1) end (fxor (fxshl k 16) (L/act-state act)) b2c1 ct1))
-              ((fx= op (L/ACT_DEAD)) -1)
-              (t (fx- -2 (fxor (fxshl ls 32) p)))))))))
+      ls
+      (let* ((p (fxand pos 268435455))
+             (b (ffi-read-u8 tbytes p))
+             (cls (ffi-read-u8 b2c b))
+             (act (ffi-read-u32 ctrans-r (fxshl (fx+ (fx* ls k) cls) 2)))
+             (op (L/act-op act)))
+        (cond
+          ((fx= op (L/ACT_SHIFT))
+           (step-shift-loop tbytes (fx+ p 1) end (L/act-state act) k b2c ctrans-r))
+          ((fx= op (L/ACT_DEAD)) -1)
+          (t (fx- -3 (fxor (fxshl ls 28) p)))))))
 
   ;; Pack successful DPDA step result into one 50-bit fixnum (zero memory roundtrip!).
   (def- pack-step-ok ((r i64) (ls i64) (sp i64) (low-w i64)) -> i64
@@ -366,82 +364,72 @@
                 (fxor (fxshl (fxand ls 65535) 20)
                       (fxor (fxshl (fxand sp 1023) 10) (fxand low-w 1023))))))
 
-  ;; Leaf-compatible full DPDA byte stepper (6 register args: pos-end = (end << 28) | pos; zero TC spills!).
-  (def- step-byte-slow-ret ((m i64) (tbytes i64) (pos-end i64) (rlsp i64) (lpk i64) (fuel i64)) -> i64 !ffi
-    (let* ((low-w (fxand (fxshr lpk 32) 1023))
-           (pos (fxand pos-end 268435455))
-           (end (fxand (fxshr pos-end 28) 268435455)))
-      (cond
-        ((fx>= pos end)
-         (pack-step-ok (fxand (fxshr rlsp 32) 8191) (fxand (fxshr rlsp 16) 65535) (fxand rlsp 1023) low-w))
-        ((fx<= fuel 0) low-w)
-        (t
-         (let ((m1 (fxand m 72057594037927935))
-               (tb1 (fxand tbytes 72057594037927935)))
-           (if (or (fx<= m1 0) (fx<= tb1 0))
-             low-w
-             (let* ((b (ffi-read-u8 tb1 pos))
-                    (r (fxand (fxshr rlsp 32) 8191))
-                    (ls (fxand (fxshr rlsp 16) 65535))
-                    (sp (fxand rlsp 1023))
-                    (orig-sp (fxand (fxshr lpk 16) 1023))
-                    (r-base (read-ptr56 m1 (L/MH_P_RBASE)))
-                    (b2c (read-ptr56 m1 (L/MH_P_B2C)))
-                    (ctrans (read-ptr56 m1 (L/MH_P_CTRANS)))
-                    (k (fxand (ffi-read-i32 m1 (L/MH_NUM_CLASSES)) 511)))
-               (if (or (fx<= r-base 0) (fx<= b2c 0) (fx<= ctrans 0))
-                 low-w
-                 (let* ((r-base-g (fxand (ffi-read-i32 r-base (fxshl r 2)) 65535))
-                        (cls (ffi-read-u8 b2c b))
-                        (off (fxand (fxshl (fx+ (fx* (fx+ r-base-g ls) k) cls) 2) 268435455))
-                        (act (ffi-read-u32 ctrans off))
-                        (op (L/act-op act)))
-                   (cond
-                     ((fx= op (L/ACT_SHIFT))
-                      (let* ((ctrans-r (fx+ ctrans (fxand (fxshl (fx* r-base-g k) 2) 268435455)))
-                             (fast (step-shift-fast-loop tb1 (fx+ pos 1) end (fxor (fxshl k 16) (L/act-state act)) b2c ctrans-r)))
-                        (cond
-                          ((fx>= fast 0) (pack-step-ok r fast sp low-w))
-                          ((fx= fast -1) low-w)
-                          (t
-                           (let* ((pk (fx- -2 fast))
-                                  (hpos (fxand pk 268435455))
-                                  (hls (fxand (fxshr pk 32) 65535)))
-                             (step-byte-slow-ret m1 tb1 (fxor (fxshl end 28) hpos)
-                                                 (fxor (fxshl r 32) (fxor (fxshl hls 16) sp))
-                                                 lpk (ffi-read-i32 m1 (L/MH_FUEL_LIM))))))))
-                     ((fx= op (L/ACT_DEAD)) low-w)
-                     ((or (fx= op (L/ACT_PUSH)) (fx= op (L/ACT_SHIFT_PUSH)))
-                      (if (fx>= sp (ffi-read-i32 m1 (L/MH_MAX_DEPTH)))
-                        low-w
-                        (let* ((target (L/act-rule act))
-                               (ret (L/act-state act))
-                               (r-start (read-ptr56 m1 (L/MH_P_RSTART))))
-                          (if (fx<= r-start 0)
-                            low-w
-                            (let* ((ts (fxand (ffi-read-i32 r-start (fxshl target 2)) 65535))
-                                   (sp1 (fx+ sp 1))
-                                   (npos (if (fx= op (L/ACT_SHIFT_PUSH)) (fx+ pos 1) pos))
-                                   (nfuel (if (fx= op (L/ACT_SHIFT_PUSH)) (ffi-read-i32 m1 (L/MH_FUEL_LIM)) (fx- fuel 1))))
-                              (ffi-write-i32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl (fxand sp 511) 2)) (L/pack-frame r ret))
-                              (step-byte-slow-ret m1 tb1 (fxor (fxshl end 28) npos)
-                                                  (fxor (fxshl target 32) (fxor (fxshl ts 16) sp1))
-                                                  lpk nfuel))))))
-                     ((fx= op (L/ACT_POP))
-                      (if (fx<= sp 0)
-                        low-w
-                        (let* ((pidx (fxand (fx- sp 1) 511))
-                               (fr (ffi-read-u32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl pidx 2))))
-                               (low1 (if (fx< pidx low-w)
-                                       (let ((ostg (fxand (ffi-read-i32 m1 (L/MH_O_STG)) 16777215)))
-                                         (ffi-write-i32 m1 (fx+ ostg (fxshl (fxand (fx- (fx- orig-sp 1) pidx) 511) 2)) fr)
-                                         pidx)
-                                       low-w)))
-                          (step-byte-slow-ret m1 tb1 (fxor (fxshl end 28) pos)
-                                              (fxor (fxshl (L/frame-rule fr) 32) (fxor (fxshl (L/frame-state fr) 16) pidx))
-                                              (fxor (fxshl low1 32) (fxshl orig-sp 16))
-                                              (fx- fuel 1)))))
-                     (t low-w)))))))))))
+  ;; Ultra-compact leaf DPDA byte stepper (loop-invariant ctrans/r-base/r-start, ZERO fuel/low-w/max-d load on ACT_SHIFT!).
+  ;; rsp-lo = (r << 30) | (sp << 20) | (low_w << 10) | orig_sp; fl = (fuel_lim << 20) | (max_d << 10) | fuel.
+  (def- step-byte-slow-fast ((m1 i64) (tb1 i64) (pos i64) (end i64) (ls i64) (rb-g i64)
+                             (rsp-lo i64) (fl i64) (r-base i64) (r-start i64) (b2c i64) (ctrans i64) (k i64)) -> i64 !ffi
+    (if (fx>= pos end)
+      (pack-step-ok (fxand (fxshr rsp-lo 30) 8191) ls (fxand (fxshr rsp-lo 20) 1023) (fxand (fxshr rsp-lo 10) 1023))
+      (let* ((p (fxand pos 268435455))
+             (b (ffi-read-u8 tb1 p))
+             (cls (ffi-read-u8 b2c b))
+             (act (ffi-read-u32 ctrans (fxshl (fx+ (fx* (fxand (fx+ rb-g ls) 65535) k) cls) 2)))
+             (op (L/act-op act)))
+        (cond
+          ((fx= op (L/ACT_SHIFT))
+           (step-byte-slow-fast m1 tb1 (fx+ p 1) end (L/act-state act) rb-g rsp-lo
+                                (fxor (fxand fl 1073740800) (fxshr fl 20)) r-base r-start b2c ctrans k))
+          ((fx= op (L/ACT_DEAD)) (fxand (fxshr rsp-lo 10) 1023))
+          ((or (fx= op (L/ACT_PUSH)) (fx= op (L/ACT_SHIFT_PUSH)))
+           (let ((sp (fxand (fxshr rsp-lo 20) 1023))
+                 (fuel (fxand fl 1023))
+                 (max-d (fxand (fxshr fl 10) 1023)))
+             (if (or (fx<= fuel 0) (fx>= sp max-d))
+               (fxand (fxshr rsp-lo 10) 1023)
+               (let* ((r (fxand (fxshr rsp-lo 30) 8191))
+                      (target (L/act-rule act))
+                      (ret (L/act-state act))
+                      (ts (fxand (ffi-read-i32 r-start (fxshl target 2)) 65535))
+                      (nrb (fxand (ffi-read-i32 r-base (fxshl target 2)) 65535))
+                      (sp1 (fx+ sp 1))
+                      (npos (if (fx= op (L/ACT_SHIFT_PUSH)) (fx+ p 1) p))
+                      (nfl (if (fx= op (L/ACT_SHIFT_PUSH)) (fxor (fxand fl 1073740800) (fxshr fl 20)) (fx- fl 1)))
+                      (nrsp (fxor (fxshl target 30) (fxor (fxshl sp1 20) (fxand rsp-lo 1048575)))))
+                 (ffi-write-i32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl (fxand sp 511) 2)) (L/pack-frame r ret))
+                 (step-byte-slow-fast m1 tb1 npos end ts nrb nrsp nfl r-base r-start b2c ctrans k)))))
+          ((fx= op (L/ACT_POP))
+           (let ((sp (fxand (fxshr rsp-lo 20) 1023))
+                 (fuel (fxand fl 1023))
+                 (low-w (fxand (fxshr rsp-lo 10) 1023)))
+             (if (or (fx<= fuel 0) (fx<= sp 0))
+               low-w
+               (let* ((pidx (fxand (fx- sp 1) 511))
+                      (orig-sp (fxand rsp-lo 1023))
+                      (fr (ffi-read-u32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl pidx 2))))
+                      (nr (L/frame-rule fr))
+                      (nls (L/frame-state fr))
+                      (nrb (fxand (ffi-read-i32 r-base (fxshl nr 2)) 65535))
+                      (low1 (if (fx< pidx low-w)
+                              (let ((ostg (fxand (ffi-read-i32 m1 (L/MH_O_STG)) 16777215)))
+                                (ffi-write-i32 m1 (fx+ ostg (fxshl (fxand (fx- (fx- orig-sp 1) pidx) 511) 2)) fr)
+                                pidx)
+                              low-w))
+                      (nrsp (fxor (fxshl nr 30) (fxor (fxshl pidx 20) (fxor (fxshl low1 10) orig-sp)))))
+                 (step-byte-slow-fast m1 tb1 p end nls nrb nrsp (fx- fl 1) r-base r-start b2c ctrans k)))))
+          (t (fxand (fxshr rsp-lo 10) 1023))))))
+
+  ;; Convenience wrapper calling step-byte-slow-fast with pre-hoisted b2c/ctrans/k!
+  (def- step-byte-slow-g ((m1 i64) (g1 i64) (tb1 i64) (pos i64) (end i64) (r0 i64) (ls0 i64) (sp0 i64)
+                          (rb-g0 i64) (b2c i64) (ctrans i64) (k i64)) -> i64 !ffi
+    (let* ((sp-m (fxand sp0 1023))
+           (max-d (fxand (ffi-read-i32 m1 (L/MH_MAX_DEPTH)) 1023))
+           (flim (fxand (ffi-read-i32 m1 (L/MH_FUEL_LIM)) 1023))
+           (rsp-lo (fxor (fxshl (fxand r0 8191) 30) (fxor (fxshl sp-m 20) (fxor (fxshl sp-m 10) sp-m)))))
+      (step-byte-slow-fast m1 tb1 pos end ls0 (fxand rb-g0 65535) rsp-lo
+                           (fxor (fxshl flim 20) (fxor (fxshl max-d 10) flim))
+                           (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_RBASE)) 536870911))
+                           (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_RSTART)) 536870911))
+                           b2c ctrans (fxand k 511))))
 
   ;; Pack failure-inclusive uncertain-token result: [0..9]=low_w, [10..19]=peak, 20=emp, 21=cap, 22=ok.
   (def- pack-unc-res ((ok i64) (low-w i64) (peak i64) (emp i64) (cap i64)) -> i64
@@ -471,14 +459,14 @@
            (cond
              ((fx= op (L/ACT_SHIFT))
               (let* ((ctrans-r (fx+ ctrans (fxshl (fx* r-base-g k) 2)))
-                     (fast (step-shift-fast-loop tbytes (fx+ pos 1) end (fxor (fxshl k 16) (L/act-state act)) b2c ctrans-r)))
+                     (fast (step-shift-loop tbytes (fx+ pos 1) end (L/act-state act) (fxand k 511) b2c ctrans-r)))
                 (cond
                   ((fx>= fast 0) (pack-unc-res 1 low-w peak 0 0))
                   ((fx= fast -1) (pack-unc-res 0 low-w peak 0 0))
                   (t
-                   (let* ((pk (fx- -2 fast))
+                   (let* ((pk (fx- -3 fast))
                           (hpos (fxand pk 268435455))
-                          (hls (fxshr pk 32)))
+                          (hls (fxand (fxshr pk 28) 65535)))
                      (step-byte-unc-slow m tbytes hpos end
                                          (fxor (fxshl r 32) (fxor (fxshl hls 16) sp))
                                          lpk (ffi-read-i32 m (L/MH_FUEL_LIM))))))))
@@ -519,30 +507,32 @@
   ;; Entry wrapper for uncertain-token stepping (fast pure-SHIFT first, slow fallback on PUSH/POP).
   (def- step-bytes-unc ((m int) (tbytes i64) (p0 i64) (p1 i64) (r0 i64) (ls0 i64) (sp0 i64)
                         (k i64) (b2c i64) (ctrans-r i64)) -> i64 !ffi
-    (let ((fast (step-shift-fast-loop tbytes p0 p1 (fxor (fxshl k 16) ls0) b2c ctrans-r)))
+    (let ((fast (step-shift-loop tbytes p0 p1 (fxand ls0 65535) (fxand k 511) b2c ctrans-r)))
       (cond
         ((fx>= fast 0) (pack-unc-res 1 sp0 sp0 0 0))
         ((fx= fast -1) (pack-unc-res 0 sp0 sp0 0 0))
         (t
-         (let* ((pk (fx- -2 fast))
+         (let* ((pk (fx- -3 fast))
                 (hpos (fxand pk 268435455))
-                (hls (fxshr pk 32)))
+                (hls (fxand (fxshr pk 28) 65535)))
            (step-byte-unc-slow m tbytes hpos p1
                                (fxor (fxshl r0 32) (fxor (fxshl hls 16) sp0))
                                (fxor (fxshl sp0 32) (fxor (fxshl sp0 16) sp0))
                                (ffi-read-i32 m (L/MH_FUEL_LIM))))))))
 
-  ;; Exact inverse restore of staged frames: stack[orig_sp - 1 - j] = stg[j] for j in [0..cnt).
-  (def- restore-staged-loop ((stk i64) (stg i64) (orig-sp i64) (j i64) (cnt i64)) -> i64 !ffi
+  ;; Inner zero-recheck loop for restore-staged-loop (validates ptrs ONCE in wrapper!).
+  (def- restore-staged-inner ((stk1 i64) (stg1 i64) (orig-sp i64) (j i64) (cnt i64)) -> i64 !ffi
     (if (fx>= j cnt)
       0
-      (let ((stk1 (fxand stk 72057594037927935))
-            (stg1 (fxand stg 72057594037927935)))
-        (if (or (fx<= stk1 0) (fx<= stg1 0))
-          0
-          (let ((jj (fxand j 511)))
-            (ffi-write-i32 stk1 (fxshl (fxand (fx- (fx- orig-sp 1) jj) 511) 2) (ffi-read-u32 stg1 (fxshl jj 2)))
-            (restore-staged-loop stk1 stg1 orig-sp (fx+ jj 1) cnt))))))
+      (let ((jj (fxand j 511)))
+        (ffi-write-i32 stk1 (fxshl (fxand (fx- (fx- orig-sp 1) jj) 511) 2) (ffi-read-u32 stg1 (fxshl jj 2)))
+        (restore-staged-inner stk1 stg1 orig-sp (fx+ jj 1) cnt))))
+
+  ;; Exact inverse restore of staged frames: stack[orig_sp - 1 - j] = stg[j] for j in [0..cnt).
+  (def- restore-staged-loop ((stk i64) (stg i64) (orig-sp i64) (j i64) (cnt i64)) -> i64 !ffi
+    (let ((stk1 (fxand stk 72057594037927935))
+          (stg1 (fxand stg 72057594037927935)))
+      (if (or (fx<= stk1 0) (fx<= stg1 0)) 0 (restore-staged-inner stk1 stg1 orig-sp j cnt))))
 
   ;; ---------------------------------------------------------------------------
   ;; Failure-Inclusive Epoch-Safe Delta Cache Lookup & Miss Evaluation (Section 3.3)
@@ -557,13 +547,14 @@
           (cache-frames-eq? stk slot-ptr sp (fx+ j 1) k)
           nil))))
 
-  ;; Copy top k stack frames into cache slot key_frames[0..k-1].
+  ;; Copy top k stack frames into cache slot key_frames[0..k-1] (leaf-provable bounded offsets).
   (def- cache-write-key-frames ((stk int) (slot-ptr int) (sp i64) (j i64) (k i64)) -> i64 !ffi
     (if (fx>= j k)
       0
-      (progn
-        (ffi-write-i32 slot-ptr (fx+ 24 (fxshl j 2)) (ffi-read-i32 stk (fxshl (fx- (fx- sp 1) j) 2)))
-        (cache-write-key-frames stk slot-ptr sp (fx+ j 1) k))))
+      (let ((jj (fxand j 15)))
+        (ffi-write-i32 slot-ptr (fx+ 24 (fxshl jj 2))
+                       (ffi-read-i32 stk (fxshl (fxand (fx- (fx- sp 1) jj) 511) 2)))
+        (cache-write-key-frames stk slot-ptr sp (fx+ jj 1) k))))
 
   ;; Evaluate uncertain tokens [idx..end), recording failure-inclusive summary in sum[0..4] and dtmp.
   (def- eval-unc-loop ((m int) (unc-pool int) (idx i64) (end i64) (r0 i64) (ls0 i64) (sp0 i64)
@@ -731,99 +722,99 @@
                      0)))
         (if (fx> (fx+ blen (fx+ dcnt ecnt)) 0) 0 2))))
 
-  ;; Core bitmask fill with pre-computed nbytes = w64 * 8: hoists all pointer loads via 1-insn ffi-read-i64-fx in RO-PRE!
-  (def- fill-bitmask-core-nb ((m int) (out int) (nbytes i64)) -> i64 !ffi
+  ;; Core bitmask fill for pre-validated (m1, out1, nb1, g1, v1) with compact header offsets and zero redundant spills!
+  (def- fill-bitmask-fast ((m1 i64) (out1 i64) (nb1 i64) (g1 i64) (v1 i64)) -> i64 !ffi
+    (let ((st (ffi-read-i32 m1 (L/MH_CUR_ST))))
+      (if (not (fx= (fxand st 1) 0))
+        (progn (ffi-memset out1 0 nb1) 1)
+        (let* ((sp0 (fxand (fxshr st 1) 1023))
+               (max-d (ffi-read-i32 m1 (L/MH_MAX_DEPTH)))
+               (g (fxand (ffi-read-i32 m1 (L/MH_CUR_G)) 65535))
+               (sdesc (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_SDESC)) 536870911)))
+               (sd-off (fxshl g 5))
+               (flags (ffi-read-i32 sdesc sd-off))
+               (mpk (ffi-read-i32 sdesc (fx+ sd-off 20))))
+          (if (fx> (fx+ sp0 mpk) max-d)
+            (let ((can-eos (and (not (fx= (fxand flags (L/SD_FLAG_ACCEPT)) 0))
+                                (fx= (ffi-read-u8 (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215)) sp0) 1))))
+              (fill-bitmask-depth-fallback m1 out1 nb1 sp0 can-eos))
+            (let* ((blen (fxand (ffi-read-i32 sdesc (fx+ sd-off 8)) 16777215))
+                   (ulen (ffi-read-i32 sdesc (fx+ sd-off 16)))
+                   (hit-pk
+                     (if (fx= ulen 0)
+                       0
+                       (let* ((top0 (if (fx> sp0 0) (ffi-read-u32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl (fxand (fx- sp0 1) 511) 2))) 0))
+                              (top1 (if (fx> sp0 1) (ffi-read-u32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl (fxand (fx- sp0 2) 511) 2))) 0))
+                              (slot-idx (fxand (L/mix56 g (L/mix56 top0 (fx+ top1 (if (fx= sp0 0) 1 0)))) 255))
+                              (cslots (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_CSLOTS)) 16777215)))
+                              (epoch (ffi-read-i32 m1 (L/MH_POOL_EPOCH)))
+                              (sptr (fx+ cslots (fxshl slot-idx 6)))
+                              (s-epoch (ffi-read-i32 sptr 0))
+                              (s-g (ffi-read-i32 sptr 8))
+                              (s-mdata (ffi-read-i32 sptr 12))
+                              (s-k (fxand s-mdata 15))
+                              (s-emp (fxand (fxshr s-mdata 4) 1))
+                              (s-pk (fxand (fxshr s-mdata 8) 1023)))
+                         (if (and (fx= s-epoch epoch) (fx= s-g g) (fx>= sp0 s-k)
+                                  (or (fx= s-emp 0) (fx= sp0 s-k))
+                                  (fx<= (fx+ sp0 s-pk) max-d)
+                                  (cond
+                                    ((fx= s-k 0) t)
+                                    ((fx= s-k 1) (fx= top0 (ffi-read-u32 sptr 24)))
+                                    (t (cache-frames-eq? (fx+ m1 (L/MH_HDR_SIZE)) sptr sp0 0 s-k))))
+                           (fxor (fxshl (fxand (ffi-read-i32 sptr 16) 16777215) 24)
+                                 (fxor 8388608 (fxand (ffi-read-i32 sptr 20) 8388607)))
+                           (fx- -1 slot-idx))))))
+              (if (fx< hit-pk 0)
+                (let* ((cslots (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_CSLOTS)) 16777215)))
+                       (sptr (fx+ cslots (fxshl (fxand (fx- -1 hit-pk) 255) 6)))
+                       (can-eos (and (not (fx= (fxand flags (L/SD_FLAG_ACCEPT)) 0))
+                                     (fx= (ffi-read-u8 (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215)) sp0) 1))))
+                  (fill-bitmask-cache-miss-full m1 out1 nb1 g sp0 flags blen sdesc sd-off ulen cslots sptr can-eos))
+                (let ((dcnt (fxand hit-pk 8388607)))
+                  (if (not (fx= (fxand flags (L/SD_FLAG_DENSE)) 0))
+                    (ffi-copy-at out1 0 (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_DNPOOL)) 536870911))
+                                 (fxand (ffi-read-i32 sdesc (fx+ sd-off 4)) 268435455) nb1)
+                    (progn
+                      (ffi-memset out1 0 nb1)
+                      (if (fx> blen 0)
+                        (scatter-or-u8-fast out1
+                                            (fx+ (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_SPPOOL)) 536870911))
+                                                 (fxshl (fxand (ffi-read-i32 sdesc (fx+ sd-off 4)) 16777215) 2))
+                                            blen)
+                        0)))
+                  (if (not (fx= (fxand hit-pk 8388608) 0))
+                    (let ((hlo (ffi-read-u32 m1 (L/MH_CACHE_HITS))))
+                      (if (fx< hlo 4294967295)
+                        (ffi-write-i32 m1 (L/MH_CACHE_HITS) (fx+ hlo 1))
+                        (progn
+                          (ffi-write-i32 m1 (L/MH_CACHE_HITS) 0)
+                          (ffi-write-i32 m1 (fx+ (L/MH_CACHE_HITS) 4) (fx+ (ffi-read-i32 m1 (fx+ (L/MH_CACHE_HITS) 4)) 1))))
+                      (if (fx> dcnt 0)
+                        (scatter-or-u8-fast out1
+                                            (fx+ (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_CPOOL)) 16777215))
+                                                 (fxshl (fxand (fxshr hit-pk 24) 16777215) 2))
+                                            dcnt)
+                        0))
+                    0)
+                  (let ((ecnt (if (and (not (fx= (fxand flags (L/SD_FLAG_ACCEPT)) 0))
+                                       (fx= (ffi-read-u8 (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215)) sp0) 1))
+                                (set-eos-bits-inner (fx+ v1 (fxand (ffi-read-i32 m1 (L/MH_O_EOSIDS)) 536870911)) 0
+                                                    (fxand (ffi-read-i32 m1 (L/MH_NUM_EOS)) 65535) out1)
+                                0)))
+                    (if (fx> (fx+ blen (fx+ dcnt ecnt)) 0) 0 2))))))))))
+
+  ;; Core bitmask fill wrapper computing nbytes from Matcher header.
+  (def- fill-bitmask-core ((m int) (out int)) -> i64 !ffi
     (if (not (and (fixnump m) (fixnump out)))
       (L/ERR_INVALID)
       (let ((m1 (fxand m 72057594037927935))
             (out1 (fxand out 72057594037927935))
-            (nb1 (fxand nbytes 268435455)))
-        (if (or (fx<= m1 0) (fx<= out1 0))
+            (g1 (read-ptr56 m (L/MH_GRAM_PTR)))
+            (v1 (read-ptr56 m (L/MH_VOCAB_PTR))))
+        (if (or (fx<= m1 0) (fx<= out1 0) (fx<= g1 0) (fx<= v1 0))
           (L/ERR_INVALID)
-          (let ((st (ffi-read-i32 m1 (L/MH_CUR_ST))))
-          (if (not (fx= (fxand st 1) 0))
-            (progn (ffi-memset out1 0 nb1) 1)
-            (let* ((sp0 (fxand (fxshr st 1) 1023))
-                   (max-d (ffi-read-i32 m1 (L/MH_MAX_DEPTH)))
-                   (g (fxand (ffi-read-i32 m1 (L/MH_CUR_G)) 65535))
-                   (sdesc (read-ptr56 m1 (L/MH_P_SDESC))))
-              (if (fx<= sdesc 0)
-                (L/ERR_INVALID)
-                (let* ((sd-off (fxshl g 5))
-                       (flags (ffi-read-i32 sdesc sd-off))
-                       (mpk (ffi-read-i32 sdesc (fx+ sd-off 20)))
-                       (eof-ok (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215)))
-                       (can-eos (and (not (fx= (fxand flags (L/SD_FLAG_ACCEPT)) 0))
-                                     (fx= (ffi-read-u8 eof-ok sp0) 1))))
-                  (if (fx> (fx+ sp0 mpk) max-d)
-                    (fill-bitmask-depth-fallback m1 out1 nb1 sp0 can-eos)
-                    (let* ((blen (fxand (ffi-read-i32 sdesc (fx+ sd-off 8)) 16777215))
-                           (ulen (ffi-read-i32 sdesc (fx+ sd-off 16)))
-                           (hit-pk
-                             (if (fx= ulen 0)
-                               0
-                               (let* ((top0 (if (fx> sp0 0) (ffi-read-u32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl (fxand (fx- sp0 1) 511) 2))) 0))
-                                      (top1 (if (fx> sp0 1) (ffi-read-u32 m1 (fx+ (L/MH_HDR_SIZE) (fxshl (fxand (fx- sp0 2) 511) 2))) 0))
-                                      (slot-idx (fxand (L/mix56 g (L/mix56 top0 (fx+ top1 (if (fx= sp0 0) 1 0)))) 255))
-                                      (cslots (read-ptr56 m1 (L/MH_P_CSLOTS)))
-                                      (epoch (ffi-read-i32 m1 (L/MH_POOL_EPOCH))))
-                                 (if (fx<= cslots 0)
-                                   (fx- -1 slot-idx)
-                                   (let* ((sptr (fx+ cslots (fxshl slot-idx 6)))
-                                          (s-epoch (ffi-read-i32 sptr 0))
-                                          (s-g (ffi-read-i32 sptr 8))
-                                          (s-mdata (ffi-read-i32 sptr 12))
-                                          (s-k (fxand s-mdata 15))
-                                          (s-emp (fxand (fxshr s-mdata 4) 1))
-                                          (s-pk (fxand (fxshr s-mdata 8) 1023)))
-                                     (if (and (fx= s-epoch epoch) (fx= s-g g) (fx>= sp0 s-k)
-                                              (or (fx= s-emp 0) (fx= sp0 s-k))
-                                              (fx<= (fx+ sp0 s-pk) max-d)
-                                              (cond
-                                                ((fx= s-k 0) t)
-                                                ((fx= s-k 1) (fx= top0 (ffi-read-u32 sptr 24)))
-                                                (t (cache-frames-eq? (fx+ m1 (L/MH_HDR_SIZE)) sptr sp0 0 s-k))))
-                                       (fxor (fxshl (fxand (ffi-read-i32 sptr 16) 16777215) 24)
-                                             (fxor 8388608 (fxand (ffi-read-i32 sptr 20) 8388607)))
-                                       (fx- -1 slot-idx))))))))
-                      (if (fx< hit-pk 0)
-                        (let* ((cslots (read-ptr56 m1 (L/MH_P_CSLOTS)))
-                               (sptr (fx+ cslots (fxshl (fxand (fx- -1 hit-pk) 255) 6))))
-                          (fill-bitmask-cache-miss-full m1 out1 nb1 g sp0 flags blen sdesc sd-off ulen cslots sptr can-eos))
-                        (let ((dnp (if (not (fx= (fxand flags (L/SD_FLAG_DENSE)) 0))
-                                     (read-ptr56 m1 (L/MH_P_DNPOOL)) 0))
-                              (spp (if (and (fx= (fxand flags (L/SD_FLAG_DENSE)) 0) (fx> blen 0))
-                                     (read-ptr56 m1 (L/MH_P_SPPOOL)) 0))
-                              (dcnt (fxand hit-pk 8388607))
-                              (cpl (if (and (not (fx= (fxand hit-pk 8388608) 0)) (fx> (fxand hit-pk 8388607) 0))
-                                     (read-ptr56 m1 (L/MH_P_CPOOL)) 0))
-                              (ep (if can-eos (read-ptr56 m1 (L/MH_P_EOSIDS)) 0))
-                              (ne (if can-eos (fxand (ffi-read-i32 m1 (L/MH_NUM_EOS)) 65535) 0)))
-                          (if (not (fx= (fxand flags (L/SD_FLAG_DENSE)) 0))
-                            (let ((doff (fxand (ffi-read-i32 sdesc (fx+ sd-off 4)) 268435455)))
-                              (if (fx> dnp 0) (ffi-copy-at out1 0 dnp doff nb1) 0))
-                            (progn
-                              (ffi-memset out1 0 nb1)
-                              (if (and (fx> blen 0) (fx> spp 0))
-                                (scatter-or-u8-loop out1 (fx+ spp (fxshl (fxand (ffi-read-i32 sdesc (fx+ sd-off 4)) 16777215) 2)) 0 blen)
-                                0)))
-                          (if (not (fx= (fxand hit-pk 8388608) 0))
-                            (let ((hlo (ffi-read-u32 m1 (L/MH_CACHE_HITS))))
-                              (if (fx< hlo 4294967295)
-                                (ffi-write-i32 m1 (L/MH_CACHE_HITS) (fx+ hlo 1))
-                                (progn
-                                  (ffi-write-i32 m1 (L/MH_CACHE_HITS) 0)
-                                  (ffi-write-i32 m1 (fx+ (L/MH_CACHE_HITS) 4) (fx+ (ffi-read-i32 m1 (fx+ (L/MH_CACHE_HITS) 4)) 1))))
-                              (if (and (fx> dcnt 0) (fx> cpl 0))
-                                (scatter-or-u8-loop out1 (fx+ cpl (fxshl (fxand (fxshr hit-pk 24) 16777215) 2)) 0 dcnt)
-                                0))
-                            0)
-                          (let ((ecnt (if (and can-eos (fx> ep 0)) (set-eos-bits-loop ep 0 ne out1) 0)))
-                            (if (fx> (fx+ blen (fx+ dcnt ecnt)) 0) 0 2)))))))))))))))
-
-  ;; Core bitmask fill wrapper computing nbytes from Matcher header.
-  (def- fill-bitmask-core ((m int) (out int)) -> i64 !ffi
-    (fill-bitmask-core-nb m out (fxshl (ffi-read-i32 m (L/MH_MASK_WORDS_U64)) 3)))
+          (fill-bitmask-fast m1 out1 (fxand (fxshl (ffi-read-i32 m1 (L/MH_MASK_WORDS_U64)) 3) 268435455) g1 v1)))))
 
   ;; Cold BigInt disjointness fallback for non-fixnum pointers or wrapping additions.
   (def- out-disjoint-slow? ((m int) (out int) (nbytes i64)) -> bool !ffi
@@ -881,7 +872,7 @@
       ((not (out-disjoint? m out-u64 (fxshl out-words 3))) (L/ERR_INVALID))
       (t (fill-bitmask-core m out-u64))))
 
-  ;; Public `alien_fsm_fill_bitmask` (u64): inlines fast validation + 1-check envelope disjointness before core fill!
+  ;; Public `alien_fsm_fill_bitmask` (u64): inlines fast validation + 1-check envelope disjointness + ffi-read-i64-fx in RO-PRE!
   (def matcher-fill-bitmask ((m int) (out-u64 int) (out-words i64)) -> i64 !ffi
     (cond
       ((or (ffi-ptr-null? m) (not (fixnump m)) (not (fx= (fxand m 63) 0))
@@ -897,10 +888,17 @@
                   (oend (fx+ out-u64 chk-bytes))
                   (elo (read-ptr56 m (L/MH_ENV_LO)))
                   (ehi (read-ptr56 m (L/MH_ENV_HI))))
-             (if (and (fx> oend out-u64)
-                      (or (fx>= out-u64 ehi) (fx<= oend elo) (out-disjoint-exact-fx? m out-u64 oend)))
-               (fill-bitmask-core-nb m out-u64 (fxshl w64 3))
-               (L/ERR_INVALID))))))
+             (if (and (fx> oend out-u64) (or (fx>= out-u64 ehi) (fx<= oend elo)))
+               (let ((m1 (fxand m 72057594037927935))
+                     (out1 (fxand out-u64 72057594037927935)))
+                 (if (or (fx<= m1 0) (fx<= out1 0))
+                   (L/ERR_INVALID)
+                   (let ((g1 (read-ptr56 m1 (L/MH_GRAM_PTR)))
+                         (v1 (read-ptr56 m1 (L/MH_VOCAB_PTR))))
+                     (if (or (fx<= g1 0) (fx<= v1 0))
+                       (L/ERR_INVALID)
+                       (fill-bitmask-fast m1 out1 (fxand (fxshl w64 3) 268435455) g1 v1)))))
+               (matcher-fill-bitmask-slow m out-u64 out-words))))))
       (t (L/ERR_INVALID))))
 
   ;; Public `alien_fsm_fill_bitmask_u32` (4-byte aligned, odd-u32 vocab safe via fixed 4096-word staging row).
@@ -969,23 +967,25 @@
             (ffi-write-i32 stk1 (fxshl (fxand (fx- (fx- orig-sp 1) jj) 511) 2) (ffi-read-u32 r1 (fxshl idx 2)))
             (restore-from-ring-loop stk1 r1 foff orig-sp (fx+ jj 1) cnt))))))
 
-  ;; Commit one UndoEntry into main undo ring (leaf-compatible; uses m+o_ulog, skips ring copy when scnt == 0).
+  ;; Commit one UndoEntry into main undo ring (leaf-compatible; avoids re-reading counters on fast non-evict path!).
   (def- commit-main-undo ((m i64) (orig-rs i64) (orig-st i64) (scnt i64)) -> i64 !ffi
-    (let* ((ulog (fx+ m (fxand (ffi-read-i32 m (L/MH_O_ULOG)) 16777215)))
+    (let* ((ulog (ptr-off m m (L/MH_O_ULOG)))
            (cnt0 (ffi-read-i32 m (L/MH_UNDO_COUNT)))
            (fused0 (ffi-read-i32 m (L/MH_FRAME_USED)))
-           (_ev (if (or (fx>= cnt0 (L/MAX_UNDO)) (fx> (fx+ fused0 scnt) (L/MAX_SAVED_FRAMES)))
-                  (evict-main-ring-until m ulog scnt)
-                  0))
+           (ev? (or (fx>= cnt0 (L/MAX_UNDO)) (fx> (fx+ fused0 scnt) (L/MAX_SAVED_FRAMES))))
+           (_ev (if ev? (evict-main-ring-until m ulog scnt) 0))
            (tail (fxand (ffi-read-i32 m (L/MH_UNDO_TAIL)) 4095))
-           (cnt (fxand (ffi-read-i32 m (L/MH_UNDO_COUNT)) 4095))
+           (cnt (fxand (if ev? (ffi-read-i32 m (L/MH_UNDO_COUNT)) cnt0) 4095))
            (ftail (fxand (ffi-read-i32 m (L/MH_FRAME_TAIL)) 32767))
-           (fused (fxand (ffi-read-i32 m (L/MH_FRAME_USED)) 32767))
            (eoff (fxshl tail 4)))
       (if (fx> scnt 0)
-        (let ((ring (read-ptr56 m (L/MH_P_RING)))
-              (stg (fx+ m (fxand (ffi-read-i32 m (L/MH_O_STG)) 16777215))))
-          (if (fx> ring 0) (copy-to-ring-loop ring ftail stg 0 scnt) 0))
+        (let ((ring (ptr-off m m (L/MH_O_RING)))
+              (stg (ptr-off m m (L/MH_O_STG)))
+              (fused (fxand (if ev? (ffi-read-i32 m (L/MH_FRAME_USED)) fused0) 32767)))
+          (copy-to-ring-loop ring ftail stg 0 scnt)
+          (ffi-write-i32 m (L/MH_FRAME_TAIL) (fxand (fx+ ftail scnt) 32767))
+          (ffi-write-i32 m (L/MH_FRAME_USED) (fx+ fused scnt))
+          0)
         0)
       (ffi-write-i32 ulog eoff (fxand orig-rs 1073741823))
       (ffi-write-i32 ulog (fx+ eoff 4) (fxand orig-st 4095))
@@ -993,12 +993,7 @@
       (ffi-write-i32 ulog (fx+ eoff 12) (fxand scnt 1023))
       (ffi-write-i32 m (L/MH_UNDO_TAIL) (fxand (fx+ tail 1) 4095))
       (ffi-write-i32 m (L/MH_UNDO_COUNT) (fx+ cnt 1))
-      (if (fx> scnt 0)
-        (progn
-          (ffi-write-i32 m (L/MH_FRAME_TAIL) (fxand (fx+ ftail scnt) 32767))
-          (ffi-write-i32 m (L/MH_FRAME_USED) (fx+ fused scnt))
-          0)
-        0)))
+      0))
 
   ;; Commit one UndoEntry into dedicated tree scratch undo stack (smeta at tscr+7800: +0 cnt, +4 ftop).
   (def- commit-scratch-undo ((m int) (orig-rs i64) (orig-st i64) (scnt i64)) -> i64 !ffi
@@ -1022,104 +1017,105 @@
           (if (fx> scnt 0) (ffi-write-i32 tscr 7804 (fx+ ftop scnt)) 0)
           0))))
 
-  ;; Slow-path PUSH/POP handler for accept-token-main: returns scnt (>= 0) on success, or negative ERR_* code!
-  (def- accept-token-main-slow ((m i64) (p-tbytes i64) (pos-end i64) (rlsp i64)) -> i64 !ffi
-    (let* ((sp0 (fxand rlsp 1023))
-           (res (step-byte-slow-ret m p-tbytes pos-end rlsp
-                                    (fxor (fxshl sp0 32) (fxshl sp0 16))
-                                    (ffi-read-i32 m (L/MH_FUEL_LIM))))
+  ;; Slow-path PUSH/POP handler for accept-token-main: 10-insn/byte step-byte-slow-fast with pre-hoisted b2c/ctrans/k!
+  (def- accept-token-main-slow ((m1 i64) (g1 i64) (p-tbytes i64) (pos i64) (end i64) (r0 i64) (ls0 i64)
+                                (sp0 i64) (rb-g0 i64) (b2c i64) (ctrans i64) (k i64)) -> i64 !ffi
+    (let* ((res (step-byte-slow-g m1 g1 p-tbytes pos end r0 ls0 sp0 rb-g0 b2c ctrans k))
            (low-w (fxand res 1023))
            (scnt (fxand (fx- sp0 low-w) 1023)))
       (if (fx< res 562949953421312)
         (progn
           (if (fx> scnt 0)
-            (restore-staged-loop (fx+ m (L/MH_HDR_SIZE))
-                                 (fx+ m (fxand (ffi-read-i32 m (L/MH_O_STG)) 16777215)) sp0 0 scnt)
+            (restore-staged-inner (fx+ m1 (L/MH_HDR_SIZE)) (ptr-off m1 m1 (L/MH_O_STG)) sp0 0 scnt)
             0)
           (L/ERR_ILLEGAL))
         (let* ((r1 (fxand (fxshr res 36) 8191))
                (ls1 (fxand (fxshr res 20) 65535))
                (sp1 (fxand (fxshr res 10) 1023))
-               (r-base (read-ptr56 m (L/MH_P_RBASE))))
-          (if (fx<= r-base 0)
-            (L/ERR_INVALID)
-            (let ((g1 (fxand (fx+ (ffi-read-i32 r-base (fxshl r1 2)) ls1) 65535)))
-              (if (fx> sp1 low-w)
-                (let ((is-acc (read-ptr56 m (L/MH_P_ISACC))))
-                  (if (fx> is-acc 0)
-                    (recompute-eof-ok (fx+ m (L/MH_HDR_SIZE))
-                                      (fx+ m (fxand (ffi-read-i32 m (L/MH_O_EOFOK)) 16777215))
-                                      r-base is-acc low-w sp1)
-                    0))
-                0)
-              (ffi-write-i32 m (L/MH_CUR_RS) (L/pack-frame r1 ls1))
-              (ffi-write-i32 m (L/MH_CUR_ST) (fxshl sp1 1))
-              (ffi-write-i32 m (L/MH_CUR_G) g1)
-              scnt))))))
+               (r-base (ptr-off g1 m1 (L/MH_O_RBASE)))
+               (gnew (fxand (fx+ (ffi-read-i32 r-base (fxshl r1 2)) ls1) 65535)))
+          (if (fx> sp1 low-w)
+            (recompute-eof-ok (fx+ m1 (L/MH_HDR_SIZE)) (ptr-off m1 m1 (L/MH_O_EOFOK))
+                              r-base (ptr-off g1 m1 (L/MH_O_ISACC)) low-w sp1)
+            0)
+          (ffi-write-i32 m1 (L/MH_CUR_RS) (L/pack-frame r1 ls1))
+          (ffi-write-i32 m1 (L/MH_CUR_ST) (fxshl sp1 1))
+          (ffi-write-i32 m1 (L/MH_CUR_G) gnew)
+          scnt))))
 
-  ;; Public `alien_fsm_accept_token` (single commit-main-undo site -> compact Tier 1 TC-free leaf!).
+  ;; Public `alien_fsm_accept_token` (v1/g1 RO-PRE offsets + byte-0 fast path + zero-check step-shift-loop!).
   (def matcher-accept-token ((m int) (tok i64)) -> i64 !ffi
     (if (or (not (fixnump m)) (fx= (valid-matcher-i64 m) 0))
       (L/ERR_INVALID)
-      (let ((st (fxand (ffi-read-i32 m (L/MH_CUR_ST)) 4095))
-            (v (fxand (ffi-read-i32 m (L/MH_VOCAB_SIZE)) 524287)))
-        (cond
-          ((not (fx= (fxand st 1) 0)) (L/ERR_TERMINATED))
-          ((or (fx< tok 0) (fx>= tok v)) (L/ERR_INVALID))
-          (t
-           (let* ((tidx (fxand tok 524287))
-                  (orig-rs (ffi-read-u32 m (L/MH_CUR_RS)))
-                  (p-iseos (read-ptr56 m (L/MH_P_ISEOS)))
-                  (p-spec (read-ptr56 m (L/MH_P_SPEC)))
-                  (scnt
-                    (cond
-                      ((or (fx<= p-iseos 0) (fx<= p-spec 0)) (L/ERR_INVALID))
-                      ((fx= (ffi-read-u8 p-iseos tidx) 1)
-                       (let ((g (fxand (ffi-read-i32 m (L/MH_CUR_G)) 65535))
-                             (sp0 (fxshr st 1))
-                             (is-acc (read-ptr56 m (L/MH_P_ISACC)))
-                             (eof-ok (read-ptr56 m (L/MH_P_EOFOK))))
-                         (if (and (fx> is-acc 0) (fx> eof-ok 0)
-                                  (fx= (ffi-read-u8 is-acc g) 1)
-                                  (fx= (ffi-read-u8 eof-ok (fxand sp0 511)) 1))
-                           (progn (ffi-write-i32 m (L/MH_CUR_ST) (fxor st 1)) 0)
-                           (L/ERR_ILLEGAL))))
-                      ((not (fx= (ffi-read-u8 p-spec tidx) 0)) (L/ERR_ILLEGAL))
-                      (t
-                       (let ((p-toff (read-ptr56 m (L/MH_P_TOFF))))
-                         (if (fx<= p-toff 0)
-                           (L/ERR_INVALID)
-                           (let ((p0 (ffi-read-i32 p-toff (fxshl tidx 2)))
-                                 (p1 (ffi-read-i32 p-toff (fxshl (fx+ tidx 1) 2))))
-                             (if (or (fx< p0 0) (fx<= p1 p0))
-                               (L/ERR_ILLEGAL)
-                               (let* ((r0 (L/frame-rule orig-rs))
-                                      (ls0 (L/frame-state orig-rs))
-                                      (g0 (fxand (ffi-read-i32 m (L/MH_CUR_G)) 65535))
-                                      (r-base-g (fxand (fx- g0 ls0) 65535))
-                                      (k (fxand (ffi-read-i32 m (L/MH_NUM_CLASSES)) 511))
-                                      (p-tbytes (read-ptr56 m (L/MH_P_TBYTES)))
-                                      (b2c (read-ptr56 m (L/MH_P_B2C)))
-                                      (ctrans (read-ptr56 m (L/MH_P_CTRANS))))
-                                 (if (or (fx<= p-tbytes 0) (fx<= b2c 0) (fx<= ctrans 0))
-                                   (L/ERR_INVALID)
-                                   (let* ((ctrans-r (fx+ ctrans (fxand (fxshl (fx* r-base-g k) 2) 268435455)))
-                                          (fast (step-shift-fast-loop p-tbytes p0 p1 (fxor (fxshl k 16) ls0) b2c ctrans-r)))
-                                     (cond
-                                       ((fx>= fast 0)
-                                        (ffi-write-i32 m (L/MH_CUR_RS) (L/pack-frame r0 fast))
-                                        (ffi-write-i32 m (L/MH_CUR_G) (fxand (fx+ r-base-g fast) 65535))
-                                        0)
-                                       ((fx= fast -1) (L/ERR_ILLEGAL))
-                                       (t
-                                        (let* ((pk (fx- -2 fast))
-                                               (hpos (fxand pk 268435455))
-                                               (hls (fxand (fxshr pk 32) 65535)))
-                                          (accept-token-main-slow m p-tbytes (fxor (fxshl (fxand p1 268435455) 28) hpos)
-                                                                  (fxor (fxshl r0 32) (fxor (fxshl hls 16) (fxshr st 1))))))))))))))))))
-             (if (fx< scnt 0)
-               scnt
-               (progn (commit-main-undo m orig-rs st scnt) 0))))))))
+      (let ((m1 (fxand m 72057594037927935)))
+        (if (fx<= m1 0)
+          (L/ERR_INVALID)
+          (let ((st (fxand (ffi-read-i32 m1 (L/MH_CUR_ST)) 4095))
+                (v (fxand (ffi-read-i32 m1 (L/MH_VOCAB_SIZE)) 524287)))
+            (cond
+              ((not (fx= (fxand st 1) 0)) (L/ERR_TERMINATED))
+              ((or (fx< tok 0) (fx>= tok v)) (L/ERR_INVALID))
+              (t
+               (let ((v1 (read-ptr56 m1 (L/MH_VOCAB_PTR)))
+                     (g1 (read-ptr56 m1 (L/MH_GRAM_PTR))))
+                 (if (or (fx<= v1 0) (fx<= g1 0))
+                   (L/ERR_INVALID)
+                   (let* ((tidx (fxand tok 524287))
+                          (orig-rs (ffi-read-u32 m1 (L/MH_CUR_RS)))
+                          (p-iseos (ptr-off v1 m1 (L/MH_O_ISEOS)))
+                          (scnt
+                            (cond
+                              ((fx= (ffi-read-u8 p-iseos tidx) 1)
+                               (let ((g (fxand (ffi-read-i32 m1 (L/MH_CUR_G)) 65535))
+                                     (sp0 (fxshr st 1)))
+                                 (if (and (fx= (ffi-read-u8 (ptr-off g1 m1 (L/MH_O_ISACC)) g) 1)
+                                          (fx= (ffi-read-u8 (ptr-off m1 m1 (L/MH_O_EOFOK)) (fxand sp0 511)) 1))
+                                   (progn (ffi-write-i32 m1 (L/MH_CUR_ST) (fxor st 1)) 0)
+                                   (L/ERR_ILLEGAL))))
+                              ((not (fx= (ffi-read-u8 (ptr-off v1 m1 (L/MH_O_SPEC)) tidx) 0)) (L/ERR_ILLEGAL))
+                              (t
+                               (let* ((p-toff (ptr-off v1 m1 (L/MH_O_TOFF)))
+                                      (p0 (ffi-read-i32 p-toff (fxshl tidx 2)))
+                                      (p1 (ffi-read-i32 p-toff (fxshl (fx+ tidx 1) 2))))
+                                 (if (or (fx< p0 0) (fx<= p1 p0))
+                                   (L/ERR_ILLEGAL)
+                                   (let* ((p0m (fxand p0 268435455))
+                                          (r0 (L/frame-rule orig-rs))
+                                          (ls0 (L/frame-state orig-rs))
+                                          (g0 (fxand (ffi-read-i32 m1 (L/MH_CUR_G)) 65535))
+                                          (k (fxand (ffi-read-i32 m1 (L/MH_NUM_CLASSES)) 511))
+                                          (p-tbytes (ptr-off v1 m1 (L/MH_O_TBYTES)))
+                                          (b2c (ptr-off g1 m1 (L/MH_O_B2C)))
+                                          (ctrans (ptr-off g1 m1 (L/MH_O_CTRANS)))
+                                          (b0 (ffi-read-u8 p-tbytes p0m))
+                                          (cls0 (ffi-read-u8 b2c b0))
+                                          (act0 (ffi-read-u32 ctrans (fxshl (fx+ (fx* g0 k) cls0) 2)))
+                                          (op0 (L/act-op act0)))
+                                     (let* ((r-base-g (fxand (fx- g0 ls0) 65535))
+                                            (fast
+                                              (cond
+                                                ((fx= op0 (L/ACT_SHIFT))
+                                                 (let ((ls1 (L/act-state act0))
+                                                       (p0n (fx+ p0m 1)))
+                                                   (if (fx>= p0n p1)
+                                                     ls1
+                                                     (step-shift-loop p-tbytes p0n p1 ls1 k b2c
+                                                                      (fx+ ctrans (fxand (fxshl (fx* r-base-g k) 2) 268435455))))))
+                                                ((fx= op0 (L/ACT_DEAD)) -1)
+                                                (t (fx- -3 (fxor (fxshl ls0 28) p0m))))))
+                                       (cond
+                                         ((fx>= fast 0)
+                                          (ffi-write-i32 m1 (L/MH_CUR_RS) (L/pack-frame r0 fast))
+                                          (ffi-write-i32 m1 (L/MH_CUR_G) (fxand (fx+ r-base-g fast) 65535))
+                                          0)
+                                         ((fx= fast -1) (L/ERR_ILLEGAL))
+                                         (t
+                                          (let ((pk (fx- -3 fast)))
+                                            (accept-token-main-slow m1 g1 p-tbytes (fxand pk 268435455) (fxand p1 268435455)
+                                                                    r0 (fxand (fxshr pk 28) 65535) (fxshr st 1) r-base-g b2c ctrans k))))))))))))
+                     (if (fx< scnt 0)
+                       scnt
+                       (progn (commit-main-undo m1 orig-rs st scnt) 0))))))))))))
 
   ;; Scratch-undo accept_token used by commit-tree-path Phase 1 dry-run.
   (def- accept-token-scratch ((m int) (tok i64)) -> i64 !ffi
@@ -1145,15 +1141,19 @@
                 (p1 (ffi-read-i32 p-toff (fxshl (fx+ tok 1) 2))))
            (if (fx<= p1 p0)
              (L/ERR_ILLEGAL)
-             (let* ((orig-rs (ffi-read-u32 m (L/MH_CUR_RS)))
+             (let* ((m1 (if (fixnump m) m 0))
+                    (g1 (read-ptr56 m (L/MH_GRAM_PTR)))
+                    (orig-rs (ffi-read-u32 m (L/MH_CUR_RS)))
                     (r0 (L/frame-rule orig-rs))
                     (ls0 (L/frame-state orig-rs))
                     (sp0 (fxshr st 1))
-                    (res (step-byte-slow-ret (if (fixnump m) m 0) (read-ptr56 m (L/MH_P_TBYTES))
-                                             (fxor (fxshl (fxand p1 268435455) 28) (fxand p0 268435455))
-                                             (fxor (fxshl r0 32) (fxor (fxshl ls0 16) sp0))
-                                             (fxor (fxshl sp0 32) (fxshl sp0 16))
-                                             (ffi-read-i32 m (L/MH_FUEL_LIM))))
+                    (g0 (fxand (ffi-read-i32 m (L/MH_CUR_G)) 65535))
+                    (res (step-byte-slow-g m1 g1 (read-ptr56 m (L/MH_P_TBYTES))
+                                           (fxand p0 268435455) (fxand p1 268435455)
+                                           r0 ls0 sp0 (fxand (fx- g0 ls0) 65535)
+                                           (ptr-off g1 m1 (L/MH_O_B2C))
+                                           (ptr-off g1 m1 (L/MH_O_CTRANS))
+                                           (ffi-read-i32 m1 (L/MH_NUM_CLASSES))))
                     (low-w (fxand res 1023))
                     (scnt (fx- sp0 low-w)))
                (if (fx< res 562949953421312)
@@ -1277,342 +1277,343 @@
   ;;   3332..4355: tree_prev_g[256]
   ;;   4352..4447: tree_ctx (cached hot pointers & scalars)
   ;; ---------------------------------------------------------------------------
-  ;; Validate parent[u] in [-1 .. u-1] AND build reverse-ordered CSR child lists in ONE pass!
-  (def- validate-build-csr ((parent i64) (tscr i64) (u i64)) -> i64 !ffi
-    (if (fx< u 0)
-      1
-      (let ((par1 (fxand parent 72057594037927935))
-            (t1 (fxand tscr 72057594037927935)))
-        (if (or (fx<= par1 0) (fx<= t1 0))
-          0
-          (let* ((uu (fxand u 255))
-                 (p (ffi-read-i32 par1 (fxshl uu 2))))
-            (if (or (fx< p -1) (fx>= p uu))
-              0
-              (let* ((hidx (fxand (fx+ p 1) 511))
-                     (old (ffi-read-i32 t1 (fxshl hidx 2))))
-                (ffi-write-i32 t1 (fx+ 1028 (fxshl uu 2)) (fxand old 4294967295))
-                (ffi-write-i32 t1 (fxshl hidx 2) uu)
-                (validate-build-csr par1 t1 (fx- uu 1)))))))))
+  ;; Compact 8-byte fill of i32 array dst[0..cnt) with -1 (zero vzeroupper / CPUID overhead for <= 257 nodes!).
+  (def- fill-head-neg1-loop ((dst i64) (off i64) (end8 i64)) -> i64 !ffi
+    (if (fx>= off end8)
+      off
+      (progn
+        (ffi-write-i64 dst off -1)
+        (fill-head-neg1-loop dst (fx+ off 8) end8))))
+  (def- fill-head-neg1 ((dst i64) (cnt i64)) -> i64 !ffi
+    (let* ((nbytes (fxshl (fxand cnt 511) 2))
+           (end8 (fxand nbytes -8))
+           (pos (fill-head-neg1-loop dst 0 end8)))
+      (if (fx< pos nbytes) (ffi-write-i32 dst pos -1) 0)
+      0))
 
-  ;; Push all children of a node onto the iterative DFS stack inside tscr.
-  (def- push-tree-children ((ch i64) (tscr i64) (sp i64)) -> i64 !ffi
+  ;; Compact 8-byte zero fill of small byte buffer dst[0..n) (zero vzeroupper / CPUID overhead for <= 256 bytes!).
+  (def- zero-u64-loop ((dst i64) (off i64) (end8 i64)) -> i64 !ffi
+    (if (fx>= off end8)
+      off
+      (progn
+        (ffi-write-i64 dst off 0)
+        (zero-u64-loop dst (fx+ off 8) end8))))
+  (def- zero-u8-tail ((dst i64) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n)
+      0
+      (progn
+        (ffi-write-u8 dst off 0)
+        (zero-u8-tail dst (fx+ off 1) n))))
+  (def- zero-u8-fast ((dst i64) (n i64)) -> i64 !ffi
+    (let* ((n1 (fxand n 511))
+           (pos (zero-u64-loop dst 0 (fxand n1 -8))))
+      (zero-u8-tail dst pos n1)))
+
+  ;; Validate parent[u] in [-1 .. u-1] AND build reverse-ordered CSR child lists in ONE lean pass (byte-offset u4 = u*4!).
+  (def- validate-build-csr-fast ((par1 i64) (t1 i64) (u4 i64)) -> i64 !ffi
+    (if (fx< u4 0)
+      1
+      (let* ((u4m (fxand u4 1020))
+             (p (ffi-read-i32 par1 u4m)))
+        (if (or (fx< p -1) (fx>= (fxshl p 2) u4m))
+          0
+          (let* ((h4 (fxshl (fxand (fx+ p 1) 511) 2))
+                 (old (ffi-read-i32 t1 h4)))
+            (ffi-write-i32 t1 (fx+ 1028 u4m) old)
+            (ffi-write-i32 t1 h4 (fxshr u4m 2))
+            (validate-build-csr-fast par1 t1 (fx- u4m 4)))))))
+
+  ;; Wrapper for non-leaf callers validating pointers once before validate-build-csr-fast.
+  (def- validate-build-csr ((parent i64) (tscr i64) (u i64)) -> i64 !ffi
+    (let ((par1 (fxand parent 72057594037927935))
+          (t1 (fxand tscr 72057594037927935)))
+      (if (or (fx<= par1 0) (fx<= t1 0)) 0 (validate-build-csr-fast par1 t1 (fxshl (fxand u 255) 2)))))
+
+  ;; Push all children of a node onto the packed DFS stack inside tscr (packs (ph=0 << 8) | c in ONE i32!).
+  (def- push-tree-children ((ch i64) (t1 i64) (sp i64)) -> i64 !ffi
     (if (fx< ch 0)
       sp
-      (let ((t1 (fxand tscr 72057594037927935)))
-        (if (fx<= t1 0)
-          sp
-          (let ((c (fxand ch 255))
-                (s (fxand sp 511)))
-            (ffi-write-i32 t1 (fx+ 2052 (fxshl s 2)) c)
-            (ffi-write-u8 t1 (fx+ 3076 s) 0)
-            (push-tree-children (ffi-read-i32 t1 (fx+ 1028 (fxshl c 2))) t1 (fx+ s 1)))))))
+      (let ((c (fxand ch 255))
+            (s (fxand sp 511)))
+        (ffi-write-i32 t1 (fx+ 2052 (fxshl s 2)) c)
+        (push-tree-children (ffi-read-i32 t1 (fx+ 1028 (fxshl c 2))) t1 (fx+ s 1)))))
 
   ;; Pack (rs, st, g) into one 56-bit fixnum: rs[27..55], st[16..26], g[0..15].
   (def- pack-cur-state ((rs i64) (st i64) (g i64)) -> i64
     (fxor (fxshl (fxand rs 1073741823) 27) (fxor (fxshl (fxand st 2047) 16) (fxand g 65535))))
 
-  ;; Leaf-compatible rollback of a slow-path entry with scnt > 0 inside tree DFS (uses m+offset!).
+  ;; Leaf-compatible rollback of a slow-path entry with scnt > 0 inside tree DFS (uses m1/g1 offsets, zero re-mask!).
+  (def- tree-rollback-slow-g ((m1 i64) (g1 i64) (foff i64) (scnt i64) (orig-sp i64)) -> i64 !ffi
+    (let ((r-base (ptr-off g1 m1 (L/MH_O_RBASE)))
+          (is-acc (ptr-off g1 m1 (L/MH_O_ISACC)))
+          (low-w (fxand (fx- orig-sp scnt) 511))
+          (stk (fx+ m1 (L/MH_HDR_SIZE)))
+          (tfrm (ptr-off m1 m1 (L/MH_O_TFRM)))
+          (eof-ok (ptr-off m1 m1 (L/MH_O_EOFOK))))
+      (restore-staged-inner stk (fx+ tfrm (fxshl (fxand foff 262143) 2)) orig-sp 0 scnt)
+      (recompute-eof-ok stk eof-ok r-base is-acc low-w orig-sp)))
+
+  ;; Legacy rollback wrapper for non-leaf tree-dfs-masks.
   (def- tree-rollback-slow ((m i64) (foff i64) (scnt i64) (orig-sp i64)) -> i64 !ffi
     (let ((m1 (fxand m 72057594037927935))
-          (r-base (read-ptr56 m (L/MH_P_RBASE)))
-          (is-acc (read-ptr56 m (L/MH_P_ISACC)))
-          (low-w (fxand (fx- orig-sp scnt) 511)))
-      (if (and (fx> m1 0) (fx> r-base 0) (fx> is-acc 0))
-        (let ((stk (fx+ m1 (L/MH_HDR_SIZE)))
-              (tfrm (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TFRM)) 16777215)))
-              (eof-ok (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215))))
-          (restore-staged-loop stk (fx+ tfrm (fxshl (fxand foff 262143) 2)) orig-sp 0 scnt)
-          (recompute-eof-ok stk eof-ok r-base is-acc low-w orig-sp))
-        0)))
+          (g1 (read-ptr56 m (L/MH_GRAM_PTR))))
+      (if (and (fx> m1 0) (fx> g1 0)) (tree-rollback-slow-g m1 g1 foff scnt orig-sp) 0)))
 
-  ;; Leaf-compatible slow-path PUSH/POP or EOS accept for interior tree nodes (zero BigInt / leaf-compatible!).
-  (def- tree-accept-slow-leaf ((m i64) (tok i64) (cur i64) (tund i64) (tscr i64) (upack i64)
-                               (p-iseos i64) (p-toff i64) (p-tbytes i64)) -> i64 !ffi
-    (let* ((m1 (fxand m 72057594037927935))
-           (tu1 (fxand tund 72057594037927935))
-           (ts1 (fxand tscr 72057594037927935))
-           (ie1 (fxand p-iseos 72057594037927935))
-           (to1 (fxand p-toff 72057594037927935))
-           (tb1 (fxand p-tbytes 72057594037927935))
-           (tk1 (fxand tok 16777215))
-           (rs (fxand (fxshr cur 27) 1073741823))
-           (st (fxand (fxshr cur 16) 2047))
-           (g0 (fxand cur 65535))
-           (r0 (L/frame-rule rs))
-           (ls0 (L/frame-state rs))
-           (sp0 (fxand (fxshr st 1) 1023))
-           (t-ucnt (fxand (fxshr upack 20) 511))
-           (t-ftop (fxand upack 262143))
-           (eoff (fxshl t-ucnt 4)))
-      (if (or (fx<= m1 0) (fx<= tu1 0) (fx<= ts1 0) (fx<= ie1 0) (fx<= to1 0) (fx<= tb1 0))
-        -1
-        (if (fx= (ffi-read-u8 ie1 tk1) 1)
-          (let ((is-acc (read-ptr56 m1 (L/MH_P_ISACC)))
-                (eof-ok (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215))))
-            (if (and (fx> is-acc 0) (fx= (ffi-read-u8 is-acc g0) 1) (fx= (ffi-read-u8 eof-ok sp0) 1))
-              (progn
-                (ffi-write-i32 tu1 eoff rs)
-                (ffi-write-i32 tu1 (fx+ eoff 4) st)
-                (ffi-write-i32 tu1 (fx+ eoff 8) t-ftop)
-                (ffi-write-i32 tu1 (fx+ eoff 12) 0)
-                (ffi-write-i32 ts1 (fx+ 3332 (fxshl t-ucnt 2)) g0)
-                (ffi-write-i32 ts1 7804 t-ftop)
-                (pack-cur-state rs (fxor st 1) g0))
-              -1))
-          (let* ((p0 (fxand (ffi-read-i32 to1 (fxshl tk1 2)) 268435455))
-                 (p1 (fxand (ffi-read-i32 to1 (fxshl (fx+ tk1 1) 2)) 268435455))
-                 (fuel-lim (ffi-read-i32 m1 (L/MH_FUEL_LIM)))
-                 (stk (fx+ m1 (L/MH_HDR_SIZE)))
-                 (stg (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_STG)) 16777215)))
-                 (res (step-byte-slow-ret m1 tb1 (fxor (fxshl p1 28) p0)
-                                          (fxor (fxshl r0 32) (fxor (fxshl ls0 16) sp0))
-                                          (fxor (fxshl sp0 32) (fxshl sp0 16))
-                                          fuel-lim))
-                 (low-w (fxand res 1023))
-                 (scnt (fx- sp0 low-w)))
-            (if (fx< res 562949953421312)
-              (progn
-                (if (fx> scnt 0) (restore-staged-loop stk stg sp0 0 scnt) 0)
-                -1)
-              (let ((r-base (read-ptr56 m1 (L/MH_P_RBASE)))
-                    (is-acc (read-ptr56 m1 (L/MH_P_ISACC))))
-                (if (or (fx<= r-base 0) (fx<= is-acc 0))
-                  -1
-                  (let* ((r1 (fxand (fxshr res 36) 8191))
-                         (ls1 (fxand (fxshr res 20) 65535))
-                         (sp1 (fxand (fxshr res 10) 1023))
-                         (g1 (fx+ (ffi-read-i32 r-base (fxshl r1 2)) ls1))
-                         (rs1 (L/pack-frame r1 ls1))
-                         (st1 (fxshl sp1 1)))
-                    (if (fx> sp1 low-w)
-                      (recompute-eof-ok stk (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215))
-                                        r-base is-acc low-w sp1)
-                      0)
-                    (if (fx> scnt 0)
-                      (copy-i32-loop (fx+ (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TFRM)) 16777215)) (fxshl t-ftop 2)) stg 0 scnt)
-                      0)
-                    (ffi-write-i32 tu1 eoff rs)
-                    (ffi-write-i32 tu1 (fx+ eoff 4) st)
-                    (ffi-write-i32 tu1 (fx+ eoff 8) t-ftop)
-                    (ffi-write-i32 tu1 (fx+ eoff 12) scnt)
-                    (ffi-write-i32 ts1 (fx+ 3332 (fxshl t-ucnt 2)) g0)
-                    (ffi-write-i32 ts1 7804 (fx+ t-ftop scnt))
-                    (pack-cur-state rs1 st1 g1))))))))))
+  ;; On-demand EOF stack acceptance check (called ONLY on rare EOS tokens in tree DFS -> zero eof_ok mutations!).
+  (def- stack-all-accept? ((stk i64) (r-base i64) (is-acc i64) (i i64) (hi i64)) -> bool !ffi
+    (if (fx>= i hi)
+      t
+      (let* ((fr (ffi-read-u32 stk (fxshl (fxand i 511) 2)))
+             (g (fxand (fx+ (ffi-read-i32 r-base (fxshl (L/frame-rule fr) 2)) (L/frame-state fr)) 65535)))
+        (if (fx= (ffi-read-u8 is-acc g) 1)
+          (stack-all-accept? stk r-base is-acc (fx+ i 1) hi)
+          nil))))
 
-  ;; Leaf-compatible slow-path PUSH/POP or EOS accept for interior tree nodes using hoisted step-byte-slow-nl!
-  (def- tree-accept-slow-nl ((m i64) (tok i64) (cur i64) (tund i64) (tscr i64) (upack i64)
-                             (p-iseos int) (p-toff int) (p-tbytes int) (b2c int) (ctrans int) (k i64)) -> i64 !ffi
-    (let* ((m1 (fxand m 72057594037927935))
-           (rs (fxand (fxshr cur 27) 1073741823))
-           (st (fxand (fxshr cur 16) 2047))
-           (g0 (fxand cur 65535))
-           (r0 (L/frame-rule rs))
-           (ls0 (L/frame-state rs))
-           (sp0 (fxand (fxshr st 1) 1023))
-           (t-ucnt (fxand (fxshr upack 20) 511))
-           (t-ftop (fxand upack 262143))
-           (eoff (fxshl t-ucnt 4)))
-      (if (fx<= m1 0)
-        -1
-        (if (fx= (ffi-read-u8 p-iseos tok) 1)
-          (let ((is-acc (read-ptr56 m1 (L/MH_P_ISACC)))
-                (eof-ok (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215))))
-            (if (and (fx> is-acc 0) (fx= (ffi-read-u8 is-acc g0) 1) (fx= (ffi-read-u8 eof-ok sp0) 1))
-              (progn
-                (ffi-write-i32 tund eoff rs)
-                (ffi-write-i32 tund (fx+ eoff 4) st)
-                (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
-                (ffi-write-i32 tund (fx+ eoff 12) 0)
-                (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
-                (ffi-write-i32 tscr 7804 t-ftop)
-                (pack-cur-state rs (fxor st 1) g0))
-              -1))
-          (let* ((p0 (ffi-read-i32 p-toff (fxshl tok 2)))
-                 (p1 (ffi-read-i32 p-toff (fxshl (fx+ tok 1) 2)))
-                 (max-d (ffi-read-i32 m1 (L/MH_MAX_DEPTH)))
-                 (fuel-lim (ffi-read-i32 m1 (L/MH_FUEL_LIM)))
-                 (r-base (read-ptr56 m1 (L/MH_P_RBASE)))
-                 (r-start (read-ptr56 m1 (L/MH_P_RSTART)))
-                 (stk (fx+ m1 (L/MH_HDR_SIZE)))
-                 (stg (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_STG)) 16777215))))
-            (if (or (fx<= r-base 0) (fx<= r-start 0))
-              -1
-              (let* ((res (step-byte-slow-nl p-tbytes p0 p1
-                                             (fxor (fxshl r0 32) (fxor (fxshl ls0 16) sp0))
-                                             (fxor (fxshl sp0 32) (fxshl sp0 16))
-                                             fuel-lim k max-d fuel-lim r-base r-start b2c ctrans stk stg))
-                     (low-w (fxand res 1023))
-                     (scnt (fx- sp0 low-w)))
-                (if (fx< res 562949953421312)
-                  (progn
-                    (if (fx> scnt 0) (restore-staged-loop stk stg sp0 0 scnt) 0)
-                    -1)
-                  (let* ((r1 (fxand (fxshr res 36) 8191))
-                         (ls1 (fxand (fxshr res 20) 65535))
-                         (sp1 (fxand (fxshr res 10) 1023))
-                         (g1 (fx+ (ffi-read-i32 r-base (fxshl r1 2)) ls1))
-                         (rs1 (L/pack-frame r1 ls1))
-                         (st1 (fxshl sp1 1)))
-                    (if (fx> sp1 low-w)
-                      (recompute-eof-ok stk (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_EOFOK)) 16777215))
-                                        r-base (read-ptr56 m1 (L/MH_P_ISACC)) low-w sp1)
-                      0)
-                    (if (fx> scnt 0)
-                      (copy-i32-loop (fx+ (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TFRM)) 16777215)) (fxshl t-ftop 2)) stg 0 scnt)
-                      0)
-                    (ffi-write-i32 tund eoff rs)
-                    (ffi-write-i32 tund (fx+ eoff 4) st)
-                    (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
-                    (ffi-write-i32 tund (fx+ eoff 12) scnt)
-                    (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
-                    (ffi-write-i32 tscr 7804 (fx+ t-ftop scnt))
-                    (pack-cur-state rs1 st1 g1))))))))))
-
-  ;; Test legality of a tree leaf node (no children!) on EOS or PUSH/POP using hoisted step-byte-slow-nl!
-  (def- tree-test-leaf-slow ((m i64) (tok i64) (cur i64) (p-iseos int) (p-toff int) (p-tbytes int)
-                             (b2c int) (ctrans int) (k i64)) -> i64 !ffi
+  ;; Unified multi-byte / PUSH-POP handler for tree-dfs-leg (zero eof_ok writes, hoisted ctrans-r, zero wrapper re-checks!).
+  ;; Returns: -1 (illegal), -2 (leaf node legal), or >= 0 (interior nxt-cur with undo already committed!).
+  (def- tree-step-commit-leaf ((m1 i64) (g1 i64) (tb1 i64) (cur i64) (tund i64) (tscr i64) (upack i64)
+                               (p0 i64) (p1 i64) (ls-in i64) (b2c i64) (ctrans i64) (k i64) (leaf? bool)) -> i64 !ffi
     (let* ((rs (fxand (fxshr cur 27) 1073741823))
            (st (fxand (fxshr cur 16) 2047))
            (g0 (fxand cur 65535))
            (r0 (L/frame-rule rs))
            (ls0 (L/frame-state rs))
-           (sp0 (fxshr st 1)))
-      (if (fx= (ffi-read-u8 p-iseos tok) 1)
-        (if (and (fx= (ffi-read-u8 (ffi-read-i64 m (L/MH_P_ISACC)) g0) 1)
-                 (fx= (ffi-read-u8 (ffi-read-i64 m (L/MH_P_EOFOK)) sp0) 1))
-          1 0)
-        (let* ((p0 (ffi-read-i32 p-toff (fxshl tok 2)))
-               (p1 (ffi-read-i32 p-toff (fxshl (fx+ tok 1) 2)))
-               (max-d (ffi-read-i32 m (L/MH_MAX_DEPTH)))
-               (fuel-lim (ffi-read-i32 m (L/MH_FUEL_LIM)))
-               (r-base (ffi-read-i64 m (L/MH_P_RBASE)))
-               (r-start (ffi-read-i64 m (L/MH_P_RSTART)))
-               (stk (fx+ m (L/MH_HDR_SIZE)))
-               (stg (fx+ m (ffi-read-i32 m (L/MH_O_STG))))
-               (res (step-byte-slow-nl p-tbytes p0 p1
-                                       (fxor (fxshl r0 32) (fxor (fxshl ls0 16) sp0))
-                                       (fxor (fxshl sp0 32) (fxshl sp0 16))
-                                       fuel-lim k max-d fuel-lim r-base r-start b2c ctrans stk stg))
+           (sp0 (fxand (fxshr st 1) 1023))
+           (stk (fx+ m1 (L/MH_HDR_SIZE)))
+           (stg (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_STG)) 16777215)))
+           (res (step-byte-slow-g m1 g1 tb1 p0 (fxand p1 268435455)
+                                  r0 ls-in sp0 (fxand (fx- g0 ls0) 65535) b2c ctrans k))
+           (low-w (fxand res 1023))
+           (scnt (fx- sp0 low-w)))
+      (if (or leaf? (fx< res 562949953421312))
+        (progn
+          (if (fx> scnt 0) (restore-staged-inner stk stg sp0 0 scnt) 0)
+          (if (fx>= res 562949953421312) -2 -1))
+        (let* ((t-ucnt (fxand (fxshr upack 20) 511))
+               (t-ftop (fxand upack 262143))
+               (eoff (fxshl t-ucnt 4))
+               (r-base (ptr-off g1 m1 (L/MH_O_RBASE)))
+               (r1 (fxand (fxshr res 36) 8191))
+               (ls1 (fxand (fxshr res 20) 65535))
+               (sp1 (fxand (fxshr res 10) 1023))
+               (gnew (fx+ (ffi-read-i32 r-base (fxshl r1 2)) ls1))
+               (rs1 (L/pack-frame r1 ls1))
+               (st1 (fxshl sp1 1)))
+          (if (fx> scnt 0)
+            (copy-i32-inner (fx+ (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TFRM)) 16777215)) (fxshl t-ftop 2)) stg 0 scnt)
+            0)
+          (ffi-write-i32 tund eoff rs)
+          (ffi-write-i32 tund (fx+ eoff 4) st)
+          (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
+          (ffi-write-i32 tund (fx+ eoff 12) scnt)
+          (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
+          (ffi-write-i32 tscr 7804 (fx+ t-ftop scnt))
+          (pack-cur-state rs1 st1 gnew)))))
+
+  ;; Private non-leaf helpers for tree-dfs-masks (disjoint from verify-draft-tree-leg so -O2 inlining stays locked!).
+  (def- nl-stack-all-accept? ((stk i64) (r-base i64) (is-acc i64) (i i64) (hi i64)) -> bool !ffi
+    (if (fx>= i hi)
+      t
+      (let* ((fr (ffi-read-u32 stk (fxshl i 2)))
+             (g (fx+ (ffi-read-i32 r-base (fxshl (L/frame-rule fr) 2)) (L/frame-state fr))))
+        (if (fx= (ffi-read-u8 is-acc g) 1)
+          (nl-stack-all-accept? stk r-base is-acc (fx+ i 1) hi)
+          nil))))
+
+  (def- nl-restore-staged ((stk i64) (stg i64) (orig-sp i64) (j i64) (cnt i64)) -> i64 !ffi
+    (if (fx>= j cnt)
+      0
+      (progn
+        (ffi-write-i32 stk (fxshl (fx- (fx- orig-sp 1) j) 2) (ffi-read-u32 stg (fxshl j 2)))
+        (nl-restore-staged stk stg orig-sp (fx+ j 1) cnt))))
+
+  (def- nl-copy-i32 ((d i64) (s i64) (j i64) (cnt i64)) -> i64 !ffi
+    (if (fx>= j cnt)
+      0
+      (progn
+        (ffi-write-i32 d (fxshl j 2) (ffi-read-u32 s (fxshl j 2)))
+        (nl-copy-i32 d s (fx+ j 1) cnt))))
+
+  ;; Fast slow-path PUSH/POP or EOS accept for tree-dfs-masks: resumes at (hpos, hls) with rb-g hoisted!
+  (def- tree-accept-slow-nl ((m1 i64) (cur i64) (tund i64) (tscr i64) (upack i64)
+                             (fast i64) (p1 i64) (p-tbytes i64) (b2c i64) (ctrans i64) (k i64)) -> i64 !ffi
+    (let* ((rs (fxand (fxshr cur 27) 1073741823))
+           (st (fxand (fxshr cur 16) 2047))
+           (g0 (fxand cur 65535))
+           (r0 (L/frame-rule rs))
+           (ls0 (L/frame-state rs))
+           (sp0 (fxand (fxshr st 1) 1023))
+           (t-ucnt (fxand (fxshr upack 20) 511))
+           (t-ftop (fxand upack 262143))
+           (eoff (fxshl t-ucnt 4)))
+      (if (fx= fast -2)
+        (let ((is-acc (ffi-read-i64-fx m1 (L/MH_P_ISACC))))
+          (if (and (fx= (ffi-read-u8 is-acc g0) 1)
+                   (nl-stack-all-accept? (fx+ m1 (L/MH_HDR_SIZE)) (ffi-read-i64-fx m1 (L/MH_P_RBASE)) is-acc 0 sp0))
+            (progn
+              (ffi-write-i32 tund eoff rs)
+              (ffi-write-i32 tund (fx+ eoff 4) st)
+              (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
+              (ffi-write-i32 tund (fx+ eoff 12) 0)
+              (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
+              (ffi-write-i32 tscr 7804 t-ftop)
+              (pack-cur-state rs (fxor st 1) g0))
+            -1))
+        (let* ((pk (fx- -3 fast))
+               (hpos (fxand pk 268435455))
+               (hls (fxand (fxshr pk 28) 65535))
+               (max-d (ffi-read-i32 m1 (L/MH_MAX_DEPTH)))
+               (fuel-lim (ffi-read-i32 m1 (L/MH_FUEL_LIM)))
+               (r-base (ffi-read-i64-fx m1 (L/MH_P_RBASE)))
+               (r-start (ffi-read-i64-fx m1 (L/MH_P_RSTART)))
+               (stk (fx+ m1 (L/MH_HDR_SIZE)))
+               (stg (fx+ m1 (ffi-read-i32 m1 (L/MH_O_STG))))
+               (res (step-byte-slow-nl p-tbytes hpos p1 r0 hls sp0 (fx- g0 ls0)
+                                       sp0 sp0 fuel-lim k max-d fuel-lim r-base r-start b2c ctrans stk stg))
                (low-w (fxand res 1023))
                (scnt (fx- sp0 low-w)))
-          (if (fx> scnt 0) (restore-staged-loop stk stg sp0 0 scnt) 0)
-          (if (fx>= res 562949953421312) 1 0)))))
+          (if (fx< res 562949953421312)
+            (progn
+              (if (fx> scnt 0) (nl-restore-staged stk stg sp0 0 scnt) 0)
+              -1)
+            (let* ((r1 (fxand (fxshr res 36) 8191))
+                   (ls1 (fxand (fxshr res 20) 65535))
+                   (sp1 (fxand (fxshr res 10) 1023))
+                   (g1 (fx+ (ffi-read-i32 r-base (fxshl r1 2)) ls1))
+                   (rs1 (L/pack-frame r1 ls1))
+                   (st1 (fxshl sp1 1)))
+              (if (fx> scnt 0)
+                (nl-copy-i32 (fx+ (fx+ m1 (ffi-read-i32 m1 (L/MH_O_TFRM))) (fxshl t-ftop 2)) stg 0 scnt)
+                0)
+              (ffi-write-i32 tund eoff rs)
+              (ffi-write-i32 tund (fx+ eoff 4) st)
+              (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
+              (ffi-write-i32 tund (fx+ eoff 12) scnt)
+              (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
+              (ffi-write-i32 tscr 7804 (fx+ t-ftop scnt))
+              (pack-cur-state rs1 st1 g1)))))))
 
-  ;; Zero-check pure-SHIFT inner loop for tree-dfs-leg (caller validates tbytes/b2c/ctrans-r in (0, 2^56) once!).
-  (def- step-shift-tree-loop ((tbytes i64) (pos i64) (end i64) (ls-k i64) (b2c i64) (ctrans-r i64)) -> i64 !ffi
-    (if (fx>= pos end)
-      (fxand ls-k 65535)
-      (let* ((p (fxand pos 268435455))
-             (ls (fxand ls-k 65535))
-             (k (fxand (fxshr ls-k 16) 511))
-             (b (ffi-read-u8 tbytes p))
-             (cls (ffi-read-u8 b2c b))
-             (off (fxand (fxshl (fx+ (fx* ls k) cls) 2) 268435455))
-             (act (ffi-read-u32 ctrans-r off))
-             (op (L/act-op act)))
-        (cond
-          ((fx= op (L/ACT_SHIFT))
-           (step-shift-tree-loop tbytes (fx+ p 1) end (fxor (fxshl k 16) (L/act-state act)) b2c ctrans-r))
-          ((fx= op (L/ACT_DEAD)) -1)
-          (t (fx- -2 (fxor (fxshl ls 32) p)))))))
+  ;; Test legality of a tree leaf node (unused dead helper removed cleanly; kept as 0-cost stub if referenced).
 
-  ;; Ultra-fast leaf-compatible CSR DFS for emit_masks == 0: ALL 10 pointers validated ONCE before entering loop!
-  (def- tree-dfs-leg ((m i64) (sp i64) (cur i64) (upack i64) (tscr i64) (tund i64)
-                      (draft-toks i64) (out-legal i64) (p-iseos i64) (p-spec i64) (p-toff i64)
-                      (p-tbytes i64) (b2c i64) (ctrans i64) (v i64) (k i64)) -> i64 !ffi
+  ;; Hoisted TC-free leaf CSR DFS for emit_masks == 0 (SINGLE tail-call site -> ZERO duplicate epilogues!).
+  (def- tree-dfs-leg ((m1 i64) (sp i64) (cur i64) (upack i64) (tscr i64) (dt1 i64) (ol1 i64)
+                      (p-iseos i64) (p-spec i64) (p-toff i64) (p-tbytes i64) (b2c i64) (ctrans i64)
+                      (g1 i64) (vk i64)) -> i64 !ffi
     (if (fx<= sp 0)
       0
       (let* ((top (fxand (fx- sp 1) 511))
-             (u (fxand (ffi-read-i32 tscr (fx+ 2052 (fxshl top 2))) 511))
-             (ph (ffi-read-u8 tscr (fx+ 3076 top))))
-        (if (fx= ph 0)
+             (upk (ffi-read-i32 tscr (fx+ 2052 (fxshl top 2))))
+             (u (fxand upk 255)))
+        (if (fx< upk 256)
           (let* ((st (fxand (fxshr cur 16) 2047))
-                 (tok (ffi-read-i32 draft-toks (fxshl u 2))))
-            (if (or (not (fx= (fxand st 1) 0)) (fx< tok 0) (fx>= tok v))
-              (tree-dfs-leg m top cur upack tscr tund draft-toks out-legal p-iseos p-spec p-toff p-tbytes b2c ctrans v k)
-              (let* ((tk1 (fxand tok 16777215))
-                     (is-eos (ffi-read-u8 p-iseos tk1)))
-                (if (and (fx= is-eos 0) (not (fx= (ffi-read-u8 p-spec tk1) 0)))
-                  (tree-dfs-leg m top cur upack tscr tund draft-toks out-legal p-iseos p-spec p-toff p-tbytes b2c ctrans v k)
-                  (let* ((first-ch (ffi-read-i32 tscr (fxshl (fx+ u 1) 2)))
-                         (k1 (fxand k 511))
-                         (fast
-                           (if (not (fx= is-eos 0))
+                 (v (fxshr vk 10))
+                 (tok (ffi-read-i32 dt1 (fxshl u 2)))
+                 (first-ch (if (or (not (fx= (fxand st 1) 0)) (fx< tok 0) (fx>= tok v))
                              -2
-                             (let ((p0 (ffi-read-i32 p-toff (fxshl tk1 2)))
-                                   (p1 (ffi-read-i32 p-toff (fxshl (fx+ tk1 1) 2))))
-                               (if (or (fx< p0 0) (fx<= p1 p0))
-                                 -1
-                                 (let* ((p0m (fxand p0 268435455))
-                                        (g0 (fxand cur 65535))
-                                        (b0 (ffi-read-u8 p-tbytes p0m))
-                                        (cls0 (ffi-read-u8 b2c b0))
-                                        (act0 (ffi-read-u32 ctrans (fxand (fxshl (fx+ (fx* g0 k1) cls0) 2) 268435455)))
-                                        (op0 (L/act-op act0)))
-                                   (cond
-                                     ((fx= op0 (L/ACT_SHIFT))
-                                      (let ((ls1 (L/act-state act0))
-                                            (p0n (fx+ p0m 1)))
-                                        (if (fx>= p0n p1)
-                                          ls1
-                                          (let* ((rs (fxand (fxshr cur 27) 1073741823))
-                                                 (r-base-g (fxand (fx- g0 (L/frame-state rs)) 65535))
-                                                 (ctrans-r (fx+ ctrans (fxand (fxshl (fx* r-base-g k1) 2) 268435455))))
-                                            (step-shift-tree-loop p-tbytes p0n p1 (fxor (fxshl k1 16) ls1) b2c ctrans-r)))))
-                                     ((fx= op0 (L/ACT_DEAD)) -1)
-                                     (t -2))))))))
-                    (if (and (fx< first-ch 0) (not (fx= fast -2)))
-                      ;; LEAF NODE SHORTCUT (pure SHIFT or DEAD): zero undo write, zero rollback, zero 2nd DFS iteration!
-                      (progn
-                        (if (fx>= fast 0) (ffi-write-u8 out-legal u 1) 0)
-                        (tree-dfs-leg m top cur upack tscr tund draft-toks out-legal p-iseos p-spec p-toff p-tbytes b2c ctrans v k))
-                      ;; INTERIOR NODE (has children) or rare PUSH/POP leaf: commit undo, push children, roll back on exit.
-                      (let* ((t-ucnt (fxand (fxshr upack 20) 511))
-                             (t-ftop (fxand upack 262143))
-                             (nxt-cur
+                             (let ((tk1 (fxand tok 16777215)))
+                               (if (and (fx= (ffi-read-u8 p-iseos tk1) 0) (not (fx= (ffi-read-u8 p-spec tk1) 0)))
+                                 -2
+                                 (ffi-read-i32 tscr (fxshl (fx+ u 1) 2))))))
+                 (nxt-cur
+                   (if (fx= first-ch -2)
+                     -1
+                     (let* ((tk1 (fxand tok 16777215))
+                            (leaf? (fx< first-ch 0))
+                            (tund (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TUND)) 16777215)))
+                            (t-ucnt (fxand (fxshr upack 20) 511))
+                            (t-ftop (fxand upack 262143)))
+                       (if (not (fx= (ffi-read-u8 p-iseos tk1) 0))
+                         (let ((g0 (fxand cur 65535))
+                               (sp0 (fxand (fxshr st 1) 1023))
+                               (is-acc (ptr-off g1 m1 (L/MH_O_ISACC))))
+                           (if (and (fx= (ffi-read-u8 is-acc g0) 1)
+                                    (stack-all-accept? (fx+ m1 (L/MH_HDR_SIZE)) (ptr-off g1 m1 (L/MH_O_RBASE)) is-acc 0 sp0))
+                             (if leaf?
+                               -2
+                               (let ((eoff (fxshl t-ucnt 4))
+                                     (rs (fxand (fxshr cur 27) 1073741823)))
+                                 (ffi-write-i32 tund eoff rs)
+                                 (ffi-write-i32 tund (fx+ eoff 4) st)
+                                 (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
+                                 (ffi-write-i32 tund (fx+ eoff 12) 0)
+                                 (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
+                                 (ffi-write-i32 tscr 7804 t-ftop)
+                                 (pack-cur-state rs (fxor st 1) g0)))
+                             -1))
+                         (let ((p0 (ffi-read-i32 p-toff (fxshl tk1 2)))
+                               (p1 (ffi-read-i32 p-toff (fxshl (fx+ tk1 1) 2))))
+                           (if (or (fx< p0 0) (fx<= p1 p0))
+                             -1
+                             (let* ((p0m (fxand p0 268435455))
+                                    (g0 (fxand cur 65535))
+                                    (k1 (fxand vk 511))
+                                    (b0 (ffi-read-u8 p-tbytes p0m))
+                                    (cls0 (ffi-read-u8 b2c b0))
+                                    (act0 (ffi-read-u32 ctrans (fxshl (fx+ (fx* g0 k1) cls0) 2)))
+                                    (op0 (L/act-op act0))
+                                    (rs (fxand (fxshr cur 27) 1073741823))
+                                    (ls0 (L/frame-state rs))
+                                    (r-base-g (fxand (fx- g0 ls0) 65535))
+                                    (fast
+                                      (cond
+                                        ((fx= op0 (L/ACT_SHIFT))
+                                         (let ((ls1 (L/act-state act0))
+                                               (p0n (fx+ p0m 1)))
+                                           (if (fx>= p0n p1)
+                                             ls1
+                                             (step-shift-loop p-tbytes p0n p1 ls1 k1 b2c
+                                                              (fx+ ctrans (fxand (fxshl (fx* r-base-g k1) 2) 268435455))))))
+                                        ((fx= op0 (L/ACT_DEAD)) -1)
+                                        (t (fx- -3 (fxor (fxshl ls0 28) p0m))))))
                                (cond
                                  ((fx>= fast 0)
-                                  (let* ((rs (fxand (fxshr cur 27) 1073741823))
-                                         (g0 (fxand cur 65535))
-                                         (r0 (L/frame-rule rs))
-                                         (ls0 (L/frame-state rs))
-                                         (r-base-g (fx- g0 ls0))
-                                         (eoff (fxshl t-ucnt 4)))
-                                    (ffi-write-i32 tund eoff rs)
-                                    (ffi-write-i32 tund (fx+ eoff 4) st)
-                                    (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
-                                    (ffi-write-i32 tund (fx+ eoff 12) 0)
-                                    (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
-                                    (ffi-write-i32 tscr 7804 t-ftop)
-                                    (pack-cur-state (L/pack-frame r0 fast) st (fx+ r-base-g fast))))
+                                  (if leaf?
+                                    -2
+                                    (let ((eoff (fxshl t-ucnt 4)))
+                                      (ffi-write-i32 tund eoff rs)
+                                      (ffi-write-i32 tund (fx+ eoff 4) st)
+                                      (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
+                                      (ffi-write-i32 tund (fx+ eoff 12) 0)
+                                      (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
+                                      (ffi-write-i32 tscr 7804 t-ftop)
+                                      (pack-cur-state (L/pack-frame (L/frame-rule rs) fast) st (fx+ r-base-g fast)))))
                                  ((fx= fast -1) -1)
-                                 (t (tree-accept-slow-leaf m tk1 cur tund tscr upack p-iseos p-toff p-tbytes)))))
-                        (if (fx< nxt-cur 0)
-                          (tree-dfs-leg m top cur upack tscr tund draft-toks out-legal p-iseos p-spec p-toff p-tbytes b2c ctrans v k)
-                          (let ((nftop (ffi-read-i32 tscr 7804)))
-                            (ffi-write-u8 out-legal u 1)
-                            (ffi-write-u8 tscr (fx+ 3076 top) 1)
-                            (let ((sp1 (push-tree-children first-ch tscr sp)))
-                              (tree-dfs-leg m sp1 nxt-cur (fxor (fxshl (fx+ t-ucnt 1) 20) nftop) tscr tund
-                                            draft-toks out-legal p-iseos p-spec p-toff p-tbytes b2c ctrans v k)))))))))))
-          ;; Exit interior node u: O(1) inline register rollback!
-          (let* ((idx (fxand (fx- (fxshr upack 20) 1) 511))
+                                 (t
+                                  (let ((pk (fx- -3 fast)))
+                                    (tree-step-commit-leaf m1 g1 p-tbytes cur tund tscr upack
+                                                           (fxand pk 268435455) p1 (fxand (fxshr pk 28) 65535) b2c ctrans k1 leaf?))))))))))))
+            (if (fx>= nxt-cur 0)
+              (let ((t-ucnt (fxand (fxshr upack 20) 511))
+                    (nftop (ffi-read-i32 tscr 7804)))
+                (ffi-write-u8 ol1 u 1)
+                (ffi-write-i32 tscr (fx+ 2052 (fxshl top 2)) (fxor u 256))
+                (tree-dfs-leg m1 (push-tree-children first-ch tscr sp) nxt-cur
+                              (fxor (fxshl (fx+ t-ucnt 1) 20) nftop) tscr
+                              dt1 ol1 p-iseos p-spec p-toff p-tbytes b2c ctrans g1 vk))
+              (progn
+                (if (fx= nxt-cur -2) (ffi-write-u8 ol1 u 1) 0)
+                (tree-dfs-leg m1 top cur upack tscr dt1 ol1 p-iseos p-spec p-toff p-tbytes b2c ctrans g1 vk))))
+          (let* ((tund (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TUND)) 16777215)))
+                 (idx (fxand (fx- (fxshr upack 20) 1) 511))
                  (eoff (fxshl idx 4))
                  (prs (ffi-read-u32 tund eoff))
                  (pst (ffi-read-u32 tund (fx+ eoff 4)))
                  (foff (ffi-read-i32 tund (fx+ eoff 8)))
                  (scnt (ffi-read-i32 tund (fx+ eoff 12)))
                  (pg (ffi-read-i32 tscr (fx+ 3332 (fxshl idx 2)))))
-            (if (fx> scnt 0) (tree-rollback-slow m foff scnt (fxshr pst 1)) 0)
-            (tree-dfs-leg m top (pack-cur-state prs pst pg) (fxor (fxshl idx 20) foff) tscr tund
-                          draft-toks out-legal p-iseos p-spec p-toff p-tbytes b2c ctrans v k))))))
+            (if (fx> scnt 0)
+              (restore-staged-inner (fx+ m1 (L/MH_HDR_SIZE))
+                                    (fx+ (ptr-off m1 m1 (L/MH_O_TFRM)) (fxshl (fxand foff 262143) 2))
+                                    (fxshr pst 1) 0 scnt)
+              0)
+            (tree-dfs-leg m1 top (pack-cur-state prs pst pg) (fxor (fxshl idx 20) foff) tscr
+                          dt1 ol1 p-iseos p-spec p-toff p-tbytes b2c ctrans g1 vk))))))
 
   ;; Leaf-compatible disjointness check for two fixnum ranges [a, a+alen) and [b, b+blen).
   (def- ranges-disjoint-fx ((a i64) (alen i64) (b i64) (blen i64)) -> i64
     (if (or (fx>= a (fx+ b blen)) (fx<= (fx+ a alen) b)) 1 0))
 
-  ;; Fast emit_masks == 0 draft-tree verifier (hoists & validates all 10 hot pointers ONCE in RO-PRE + AVX-512 memset!).
+  ;; Fast emit_masks == 0 TC-free leaf draft-tree verifier (single tail-call site -> 1547 MIR insns!).
   (def- verify-draft-tree-leg ((m int) (n-nodes i64) (parent int) (draft-toks int) (out-legal int)) -> i64 !ffi
     (cond
       ((or (not (fixnump m)) (fx= (valid-matcher-i64 m) 0)) (L/ERR_INVALID))
@@ -1623,156 +1624,266 @@
        (L/ERR_INVALID))
       (t
        (let ((m1 (fxand m 72057594037927935))
+             (par1 (fxand parent 72057594037927935))
              (dt1 (fxand draft-toks 72057594037927935))
              (ol1 (fxand out-legal 72057594037927935)))
-         (if (or (fx<= m1 0) (fx<= dt1 0) (fx<= ol1 0))
+         (if (or (fx<= m1 0) (fx<= par1 0) (fx<= dt1 0) (fx<= ol1 0))
            (L/ERR_INVALID)
            (let* ((pbytes (fxshl n-nodes 2))
                   (mtot (ffi-read-i32 m1 (L/MH_TOTAL_BYTES)))
                   (oend (fx+ ol1 n-nodes))
+                  (v1 (read-ptr56 m1 (L/MH_VOCAB_PTR)))
+                  (g1 (read-ptr56 m1 (L/MH_GRAM_PTR)))
                   (elo (read-ptr56 m1 (L/MH_ENV_LO)))
-                  (ehi (read-ptr56 m1 (L/MH_ENV_HI)))
-                  (ol-disj (and (fx> oend ol1)
-                                (or (fx>= ol1 ehi) (fx<= oend elo) (out-disjoint-exact-fx? m1 ol1 oend))))
-                  (p-iseos (read-ptr56 m1 (L/MH_P_ISEOS)))
-                  (p-spec (read-ptr56 m1 (L/MH_P_SPEC)))
-                  (p-toff (read-ptr56 m1 (L/MH_P_TOFF)))
-                  (p-tbytes (read-ptr56 m1 (L/MH_P_TBYTES)))
-                  (b2c (read-ptr56 m1 (L/MH_P_B2C)))
-                  (ctrans (read-ptr56 m1 (L/MH_P_CTRANS))))
-             (if (or (fx<= p-iseos 0) (fx<= p-spec 0) (fx<= p-toff 0)
-                     (fx<= p-tbytes 0) (fx<= b2c 0) (fx<= ctrans 0)
-                     (fx= (ranges-disjoint-fx parent pbytes m1 mtot) 0)
+                  (ehi (read-ptr56 m1 (L/MH_ENV_HI))))
+             (if (or (fx<= v1 0) (fx<= g1 0)
+                     (fx= (ranges-disjoint-fx par1 pbytes m1 mtot) 0)
                      (fx= (ranges-disjoint-fx dt1 pbytes m1 mtot) 0)
-                     (not ol-disj)
-                     (fx= (ranges-disjoint-fx ol1 n-nodes parent pbytes) 0)
+                     (not (and (fx> oend ol1)
+                               (or (fx>= ol1 ehi) (fx<= oend elo) (out-disjoint-exact-fx? m1 ol1 oend))))
+                     (fx= (ranges-disjoint-fx ol1 n-nodes par1 pbytes) 0)
                      (fx= (ranges-disjoint-fx ol1 n-nodes dt1 pbytes) 0))
                (L/ERR_INVALID)
                (let ((tscr (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TSCR)) 16777215))))
-                 (ffi-memset tscr 255 (fxshl (fx+ n-nodes 1) 2))
-                 (if (fx= (validate-build-csr parent tscr (fx- n-nodes 1)) 0)
+                 (fill-head-neg1 tscr (fx+ n-nodes 1))
+                 (if (fx= (validate-build-csr-fast par1 tscr (fxshl (fx- n-nodes 1) 2)) 0)
                    (L/ERR_TOPOLOGY)
                    (let* ((rs0 (ffi-read-u32 m1 (L/MH_CUR_RS)))
                           (st0 (ffi-read-i32 m1 (L/MH_CUR_ST)))
                           (g0 (ffi-read-i32 m1 (L/MH_CUR_G)))
                           (cur0 (pack-cur-state rs0 st0 g0))
-                          (tund (fx+ m1 (fxand (ffi-read-i32 m1 (L/MH_O_TUND)) 16777215))))
-                     (ffi-memset ol1 0 n-nodes)
+                          (p-iseos (fx+ v1 (fxand (ffi-read-i32 m1 (L/MH_O_ISEOS)) 536870911)))
+                          (p-spec (fx+ v1 (fxand (ffi-read-i32 m1 (L/MH_O_SPEC)) 536870911)))
+                          (p-toff (fx+ v1 (fxand (ffi-read-i32 m1 (L/MH_O_TOFF)) 536870911)))
+                          (p-tbytes (fx+ v1 (fxand (ffi-read-i32 m1 (L/MH_O_TBYTES)) 536870911)))
+                          (b2c (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_B2C)) 536870911)))
+                          (ctrans (fx+ g1 (fxand (ffi-read-i32 m1 (L/MH_O_CTRANS)) 536870911)))
+                          (vk (fxor (fxshl (fxand (ffi-read-i32 m1 (L/MH_VOCAB_SIZE)) 524287) 10)
+                                    (fxand (ffi-read-i32 m1 (L/MH_NUM_CLASSES)) 511))))
+                     (zero-u8-fast ol1 n-nodes)
                      (let ((sp0 (push-tree-children (ffi-read-i32 tscr 0) tscr 0)))
-                       (tree-dfs-leg m1 sp0 cur0 0 tscr tund dt1 ol1
-                                     p-iseos p-spec p-toff p-tbytes b2c ctrans
-                                     (ffi-read-i32 m1 (L/MH_VOCAB_SIZE)) (ffi-read-i32 m1 (L/MH_NUM_CLASSES)))
+                       (tree-dfs-leg m1 sp0 cur0 0 tscr dt1 ol1 p-iseos p-spec p-toff p-tbytes b2c ctrans g1 vk)
                        0)))))))))))
 
-  ;; Iterative CSR DFS with SIMD bitmask emission + hoisted pointers + pure-SHIFT leaf-node shortcut!
-  (def- tree-dfs-masks ((m i64) (sp i64) (cur i64) (upack i64) (tscr i64) (tund i64)
-                        (draft-toks int) (out-legal int) (out-masks int) (w64 i64)
-                        (p-iseos int) (p-spec int) (p-toff int) (p-tbytes int)
-                        (b2c int) (ctrans int) (v i64) (k i64)) -> i64 !ffi
+  ;; Cold miss / depth-fallback helper for 6-reg tree-dfs-masks (temporarily sets MH_CUR_* & eof_ok[sp0] ONLY on cold miss!).
+  (def- tree-mask-cold-emit ((m1 i64) (dst i64) (cur i64)) -> i64 !ffi
+    (let* ((ors (ffi-read-u32 m1 (L/MH_CUR_RS)))
+           (ost (ffi-read-i32 m1 (L/MH_CUR_ST)))
+           (og (ffi-read-i32 m1 (L/MH_CUR_G)))
+           (nst (fxand (fxshr cur 16) 2047))
+           (sp0 (fxshr nst 1))
+           (eof-p (ffi-read-i64-fx m1 (L/MH_P_EOFOK)))
+           (oeof (ffi-read-u8 eof-p sp0)))
+      (ffi-write-i32 m1 (L/MH_CUR_RS) (fxand (fxshr cur 27) 1073741823))
+      (ffi-write-i32 m1 (L/MH_CUR_ST) nst)
+      (ffi-write-i32 m1 (L/MH_CUR_G) (fxand cur 65535))
+      (ffi-write-u8 eof-p sp0
+                    (if (nl-stack-all-accept? (fx+ m1 (L/MH_HDR_SIZE))
+                                              (ffi-read-i64-fx m1 (L/MH_P_RBASE))
+                                              (ffi-read-i64-fx m1 (L/MH_P_ISACC)) 0 sp0) 1 0))
+      (fill-bitmask-core m1 dst)
+      (ffi-write-u8 eof-p sp0 oeof)
+      (ffi-write-i32 m1 (L/MH_CUR_RS) ors)
+      (ffi-write-i32 m1 (L/MH_CUR_ST) ost)
+      (ffi-write-i32 m1 (L/MH_CUR_G) og)
+      0))
+
+  ;; Zero-STLF register-coalescing byte scatter for non-leaf tree-dfs-masks (disjoint from leaf scatter-or-u8-fast!).
+  (def- mask-scatter-coal-nl ((dst i64) (toks i64) (off i64) (endb i64) (cur-b i64) (acc i64)) -> i64 !ffi
+    (if (fx>= off endb)
+      (progn (ffi-write-u8 dst cur-b (fxor (ffi-read-u8 dst cur-b) acc)) 0)
+      (let* ((t0 (ffi-read-u32 toks off))
+             (boff (fxshr t0 3))
+             (bit (fxshl 1 (fxand t0 7))))
+        (if (fx= boff cur-b)
+          (mask-scatter-coal-nl dst toks (fx+ off 4) endb cur-b (fxor acc bit))
+          (progn
+            (ffi-write-u8 dst cur-b (fxor (ffi-read-u8 dst cur-b) acc))
+            (mask-scatter-coal-nl dst toks (fx+ off 4) endb boff bit))))))
+
+  (def- mask-scatter-nl ((dst i64) (toks i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx<= end 0)
+      0
+      (let* ((t0 (ffi-read-u32 toks 0))
+             (b0 (fxshr t0 3))
+             (m0 (fxshl 1 (fxand t0 7)))
+             (endb (fxshl end 2)))
+        (if (fx<= endb 4)
+          (progn (ffi-write-u8 dst b0 (fxor (ffi-read-u8 dst b0) m0)) 0)
+          (mask-scatter-coal-nl dst toks 4 endb b0 m0)))))
+
+  ;; Ultra-lean 6-REGISTER-PARAM CSR DFS for emit_masks != 0 (ZERO TC->extra_args spills, ZERO eof_ok writes, coalesced scatter!).
+  ;; Context in tscr+4416: 4416 dt1, 4424 ol1, 4432 nb1, 4440 p-iseos, 4448 p-spec, 4456 p-toff, 4464 p-tbytes,
+  ;; 4472 b2c, 4480 ctrans, 4488 tund, 4496 sdesc, 4504 dnpool, 4512 sppool, 4520 cslots, 4528 cpool,
+  ;; 4536 r-base, 4544 eosids, 4552 is-acc, 4560 v, 4564 k, 4568 max-d, 4576 num-eos.
+  (def- tree-dfs-masks ((m1 i64) (sp i64) (cur i64) (upack i64) (tscr i64) (om1 i64)) -> i64 !ffi
     (if (fx<= sp 0)
       0
       (let* ((top (fx- sp 1))
-             (u (ffi-read-i32 tscr (fx+ 2052 (fxshl top 2))))
-             (ph (ffi-read-u8 tscr (fx+ 3076 top))))
-        (if (fx= ph 0)
+             (upk (ffi-read-i32 tscr (fx+ 2052 (fxshl top 2))))
+             (u (fxand upk 255)))
+        (if (fx< upk 256)
           (let* ((st (fxand (fxshr cur 16) 2047))
-                 (tok (ffi-read-i32 draft-toks (fxshl u 2))))
+                 (v (ffi-read-i32 tscr 4560))
+                 (tok (ffi-read-i32 (ffi-read-i64-fx tscr 4416) (fxshl u 2))))
             (if (or (not (fx= (fxand st 1) 0)) (fx< tok 0) (fx>= tok v))
-              (tree-dfs-masks m top cur upack tscr tund draft-toks out-legal out-masks w64 p-iseos p-spec p-toff p-tbytes b2c ctrans v k)
-              (let ((is-eos (ffi-read-u8 p-iseos tok)))
-                (if (and (fx= is-eos 0) (not (fx= (ffi-read-u8 p-spec tok) 0)))
-                  (tree-dfs-masks m top cur upack tscr tund draft-toks out-legal out-masks w64 p-iseos p-spec p-toff p-tbytes b2c ctrans v k)
+              (tree-dfs-masks m1 top cur upack tscr om1)
+              (let ((is-eos (ffi-read-u8 (ffi-read-i64-fx tscr 4440) tok)))
+                (if (and (fx= is-eos 0) (not (fx= (ffi-read-u8 (ffi-read-i64-fx tscr 4448) tok) 0)))
+                  (tree-dfs-masks m1 top cur upack tscr om1)
                   (let* ((first-ch (ffi-read-i32 tscr (fxshl (fx+ u 1) 2)))
-                         (t-ucnt (fxshr upack 20))
-                         (t-ftop (fxand upack 262143))
+                         (k (ffi-read-i32 tscr 4564))
+                         (p-toff (ffi-read-i64-fx tscr 4456))
+                         (p-tbytes (ffi-read-i64-fx tscr 4464))
+                         (b2c (ffi-read-i64-fx tscr 4472))
+                         (ctrans (ffi-read-i64-fx tscr 4480))
+                         (p0 (if (fx= is-eos 0) (ffi-read-i32 p-toff (fxshl tok 2)) 0))
+                         (p1 (if (fx= is-eos 0) (ffi-read-i32 p-toff (fxshl (fx+ tok 1) 2)) 0))
                          (fast
                            (if (not (fx= is-eos 0))
                              -2
-                             (let ((p0 (ffi-read-i32 p-toff (fxshl tok 2)))
-                                   (p1 (ffi-read-i32 p-toff (fxshl (fx+ tok 1) 2))))
-                               (if (or (fx< p0 0) (fx<= p1 p0))
-                                 -1
-                                 (let* ((g0 (fxand cur 65535))
-                                        (b0 (ffi-read-u8 p-tbytes p0))
-                                        (cls0 (ffi-read-u8 b2c b0))
-                                        (act0 (ffi-read-u32 ctrans (fxshl (fx+ (fx* g0 k) cls0) 2)))
-                                        (op0 (L/act-op act0)))
-                                   (cond
-                                     ((fx= op0 (L/ACT_SHIFT))
-                                      (let ((ls1 (L/act-state act0))
-                                            (p0n (fx+ p0 1)))
-                                        (if (fx>= p0n p1)
-                                          ls1
-                                          (let* ((rs (fxshr cur 27))
-                                                 (r-base-g (fx- g0 (L/frame-state rs)))
-                                                 (ctrans-r (ffi-ptr-add ctrans (fxshl (fx* r-base-g k) 2))))
-                                            (step-shift-nonleaf p-tbytes p0n p1 (fxor (fxshl k 16) ls1) b2c ctrans-r)))))
-                                     ((fx= op0 (L/ACT_DEAD)) -1)
-                                     (t -2))))))))
-                    (if (and (fx< first-ch 0) (fx>= fast 0))
-                      ;; Pure-SHIFT leaf node: emit mask directly without undo/rollback/re-iteration!
-                      (let* ((rs (fxshr cur 27))
-                             (g0 (fxand cur 65535))
-                             (r0 (L/frame-rule rs))
-                             (ls0 (L/frame-state rs))
-                             (r-base-g (fx- g0 ls0)))
-                        (ffi-write-u8 out-legal u 1)
-                        (ffi-write-i32 m (L/MH_CUR_RS) (L/pack-frame r0 fast))
-                        (ffi-write-i32 m (L/MH_CUR_ST) st)
-                        (ffi-write-i32 m (L/MH_CUR_G) (fx+ r-base-g fast))
-                        (fill-bitmask-core m (ffi-ptr-add out-masks (fxshl (fx* u w64) 3)))
-                        (tree-dfs-masks m top cur upack tscr tund draft-toks out-legal out-masks w64 p-iseos p-spec p-toff p-tbytes b2c ctrans v k))
-                      (let ((nxt-cur
-                              (cond
-                                ((fx>= fast 0)
-                                 (let* ((rs (fxshr cur 27))
-                                        (g0 (fxand cur 65535))
-                                        (r0 (L/frame-rule rs))
-                                        (ls0 (L/frame-state rs))
-                                        (r-base-g (fx- g0 ls0))
-                                        (eoff (fxshl t-ucnt 4)))
-                                   (ffi-write-i32 tund eoff rs)
-                                   (ffi-write-i32 tund (fx+ eoff 4) st)
-                                   (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
-                                   (ffi-write-i32 tund (fx+ eoff 12) 0)
-                                   (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
-                                   (ffi-write-i32 tscr 7804 t-ftop)
-                                   (pack-cur-state (L/pack-frame r0 fast) st (fx+ r-base-g fast))))
-                                ((fx= fast -1) -1)
-                                (t (tree-accept-slow-nl m tok cur tund tscr upack p-iseos p-toff p-tbytes b2c ctrans k)))))
-                        (if (fx< nxt-cur 0)
-                          (tree-dfs-masks m top cur upack tscr tund draft-toks out-legal out-masks w64 p-iseos p-spec p-toff p-tbytes b2c ctrans v k)
-                          (let ((nftop (ffi-read-i32 tscr 7804)))
-                            (ffi-write-u8 out-legal u 1)
-                            (ffi-write-i32 m (L/MH_CUR_RS) (fxshr nxt-cur 27))
-                            (ffi-write-i32 m (L/MH_CUR_ST) (fxand (fxshr nxt-cur 16) 2047))
-                            (ffi-write-i32 m (L/MH_CUR_G) (fxand nxt-cur 65535))
-                            (fill-bitmask-core m (ffi-ptr-add out-masks (fxshl (fx* u w64) 3)))
-                            (ffi-write-u8 tscr (fx+ 3076 top) 1)
-                            (let ((sp1 (push-tree-children first-ch tscr sp)))
-                              (tree-dfs-masks m sp1 nxt-cur (fxor (fxshl (fx+ t-ucnt 1) 20) nftop)
-                                              tscr tund draft-toks out-legal out-masks w64 p-iseos p-spec p-toff p-tbytes b2c ctrans v k)))))))))))
-          (let* ((idx (fx- (fxshr upack 20) 1))
+                             (if (or (fx< p0 0) (fx<= p1 p0))
+                               -1
+                               (let* ((g0 (fxand cur 65535))
+                                      (b0 (ffi-read-u8 p-tbytes p0))
+                                      (cls0 (ffi-read-u8 b2c b0))
+                                      (act0 (ffi-read-u32 ctrans (fxshl (fx+ (fx* g0 k) cls0) 2)))
+                                      (op0 (L/act-op act0)))
+                                 (cond
+                                   ((fx= op0 (L/ACT_SHIFT))
+                                    (let ((ls1 (L/act-state act0))
+                                          (p0n (fx+ p0 1)))
+                                      (if (fx>= p0n p1)
+                                        ls1
+                                        (let* ((rs (fxshr cur 27))
+                                               (r-base-g (fx- g0 (L/frame-state rs)))
+                                               (ctrans-r (fx+ ctrans (fxshl (fx* r-base-g k) 2))))
+                                          (step-shift-nonleaf p-tbytes p0n p1 ls1 k b2c ctrans-r)))))
+                                   ((fx= op0 (L/ACT_DEAD)) -1)
+                                   (t
+                                    (let ((ls0 (L/frame-state (fxshr cur 27))))
+                                      (fx- -3 (fxor (fxshl ls0 28) p0))))))))))
+                    (let* ((shift-leaf? (and (fx< first-ch 0) (fx>= fast 0)))
+                           (tund (ffi-read-i64-fx tscr 4488))
+                           (t-ucnt (fxshr upack 20))
+                           (t-ftop (fxand upack 262143))
+                           (nxt-cur
+                             (cond
+                               ((fx>= fast 0)
+                                (let* ((rs (fxshr cur 27))
+                                       (g0 (fxand cur 65535))
+                                       (r0 (L/frame-rule rs))
+                                       (r-base-g (fx- g0 (L/frame-state rs))))
+                                  (if (not shift-leaf?)
+                                    (let ((eoff (fxshl t-ucnt 4)))
+                                      (ffi-write-i32 tund eoff rs)
+                                      (ffi-write-i32 tund (fx+ eoff 4) st)
+                                      (ffi-write-i32 tund (fx+ eoff 8) t-ftop)
+                                      (ffi-write-i32 tund (fx+ eoff 12) 0)
+                                      (ffi-write-i32 tscr (fx+ 3332 (fxshl t-ucnt 2)) g0)
+                                      (ffi-write-i32 tscr 7804 t-ftop)
+                                      0)
+                                    0)
+                                  (pack-cur-state (L/pack-frame r0 fast) st (fx+ r-base-g fast))))
+                               ((fx= fast -1) -1)
+                               (t (tree-accept-slow-nl m1 cur tund tscr upack fast p1 p-tbytes b2c ctrans k)))))
+                      (if (fx< nxt-cur 0)
+                        (tree-dfs-masks m1 top cur upack tscr om1)
+                        (let* ((ol1 (ffi-read-i64-fx tscr 4424))
+                               (nb1 (ffi-read-i64-fx tscr 4432))
+                               (dst (fx+ om1 (fx* u nb1)))
+                               (nst (fxand (fxshr nxt-cur 16) 2047))
+                               (ng (fxand nxt-cur 65535)))
+                          (ffi-write-u8 ol1 u 1)
+                          (if (fx> om1 0)
+                            (if (not (fx= (fxand nst 1) 0))
+                              (ffi-memset dst 0 nb1)
+                              (let* ((sp0 (fxshr nst 1))
+                                     (max-d (ffi-read-i32 tscr 4568))
+                                     (sdesc (ffi-read-i64-fx tscr 4496))
+                                     (sd-off (fxshl ng 5))
+                                     (flags (ffi-read-i32 sdesc sd-off))
+                                     (mpk (ffi-read-i32 sdesc (fx+ sd-off 20))))
+                                (if (fx> (fx+ sp0 mpk) max-d)
+                                  (tree-mask-cold-emit m1 dst nxt-cur)
+                                  (let* ((blen (ffi-read-i32 sdesc (fx+ sd-off 8)))
+                                         (ulen (ffi-read-i32 sdesc (fx+ sd-off 16)))
+                                         (hit-pk
+                                           (if (fx= ulen 0)
+                                             0
+                                             (let* ((stk (fx+ m1 (L/MH_HDR_SIZE)))
+                                                    (top0 (if (fx> sp0 0) (ffi-read-u32 stk (fxshl (fx- sp0 1) 2)) 0))
+                                                    (top1 (if (fx> sp0 1) (ffi-read-u32 stk (fxshl (fx- sp0 2) 2)) 0))
+                                                    (slot-idx (fxand (L/mix56 ng (L/mix56 top0 (fx+ top1 (if (fx= sp0 0) 1 0)))) 255))
+                                                    (sptr (fx+ (ffi-read-i64-fx tscr 4520) (fxshl slot-idx 6)))
+                                                    (s-mdata (ffi-read-i32 sptr 12))
+                                                    (s-k (fxand s-mdata 15))
+                                                    (s-emp (fxand (fxshr s-mdata 4) 1))
+                                                    (s-pk (fxand (fxshr s-mdata 8) 1023)))
+                                               (if (and (fx= (ffi-read-i32 sptr 0) (ffi-read-i32 m1 (L/MH_POOL_EPOCH)))
+                                                        (fx= (ffi-read-i32 sptr 8) ng) (fx>= sp0 s-k)
+                                                        (or (fx= s-emp 0) (fx= sp0 s-k))
+                                                        (fx<= (fx+ sp0 s-pk) max-d)
+                                                        (cond
+                                                          ((fx= s-k 0) t)
+                                                          ((fx= s-k 1) (fx= top0 (ffi-read-u32 sptr 24)))
+                                                          (t (cache-frames-eq? stk sptr sp0 0 s-k))))
+                                                 (fxor (fxshl (ffi-read-i32 sptr 16) 24) (fxor 8388608 (ffi-read-i32 sptr 20)))
+                                                 -1)))))
+                                    (if (fx< hit-pk 0)
+                                      (tree-mask-cold-emit m1 dst nxt-cur)
+                                      (progn
+                                        (if (not (fx= (fxand flags (L/SD_FLAG_DENSE)) 0))
+                                          (ffi-copy-at dst 0 (ffi-read-i64-fx tscr 4504) (ffi-read-i32 sdesc (fx+ sd-off 4)) nb1)
+                                          (progn
+                                            (ffi-memset dst 0 nb1)
+                                            (if (fx> blen 0)
+                                              (mask-scatter-nl dst (fx+ (ffi-read-i64-fx tscr 4512) (fxshl (ffi-read-i32 sdesc (fx+ sd-off 4)) 2)) 0 blen)
+                                              0)))
+                                        (if (not (fx= (fxand hit-pk 8388608) 0))
+                                          (let ((dcnt (fxand hit-pk 8388607)))
+                                            (ffi-write-i64 m1 (L/MH_CACHE_HITS) (fx+ (ffi-read-i64-fx m1 (L/MH_CACHE_HITS)) 1))
+                                            (if (fx> dcnt 0)
+                                              (mask-scatter-nl dst (fx+ (ffi-read-i64-fx tscr 4528) (fxshl (fxshr hit-pk 24) 2)) 0 dcnt)
+                                              0))
+                                          0)
+                                        (if (and (not (fx= (fxand flags (L/SD_FLAG_ACCEPT)) 0))
+                                                 (nl-stack-all-accept? (fx+ m1 (L/MH_HDR_SIZE)) (ffi-read-i64-fx tscr 4536) (ffi-read-i64-fx tscr 4552) 0 sp0))
+                                          (mask-scatter-nl dst (ffi-read-i64-fx tscr 4544) 0 (ffi-read-i32 tscr 4576))
+                                          0)))))))
+                            0)
+                          (if shift-leaf?
+                            (tree-dfs-masks m1 top cur upack tscr om1)
+                            (let ((nftop (ffi-read-i32 tscr 7804)))
+                              (ffi-write-i32 tscr (fx+ 2052 (fxshl top 2)) (fxor u 256))
+                              (let ((sp1 (push-tree-children first-ch tscr sp)))
+                                (tree-dfs-masks m1 sp1 nxt-cur (fxor (fxshl (fx+ t-ucnt 1) 20) nftop) tscr om1))))))))))))
+          (let* ((tund (ffi-read-i64-fx tscr 4488))
+                 (idx (fx- (fxshr upack 20) 1))
                  (eoff (fxshl idx 4))
                  (prs (ffi-read-u32 tund eoff))
                  (pst (ffi-read-u32 tund (fx+ eoff 4)))
                  (foff (ffi-read-i32 tund (fx+ eoff 8)))
                  (scnt (ffi-read-i32 tund (fx+ eoff 12)))
                  (pg (ffi-read-i32 tscr (fx+ 3332 (fxshl idx 2)))))
-            (if (fx> scnt 0) (tree-rollback-slow m foff scnt (fxshr pst 1)) 0)
-            (tree-dfs-masks m top (pack-cur-state prs pst pg) (fxor (fxshl idx 20) foff)
-                            tscr tund draft-toks out-legal out-masks w64 p-iseos p-spec p-toff p-tbytes b2c ctrans v k))))))
+            (if (fx> scnt 0)
+              (nl-restore-staged (fx+ m1 (L/MH_HDR_SIZE))
+                                 (fx+ (ffi-read-i64-fx m1 (L/MH_P_TFRM)) (fxshl foff 2))
+                                 (fxshr pst 1) 0 scnt)
+              0)
+            (tree-dfs-masks m1 top (pack-cur-state prs pst pg) (fxor (fxshl idx 20) foff) tscr om1))))))
 
-  ;; Full emit_masks != 0 verifier with AVX-512/AVX2 SIMD mask emission.
-  (def- verify-draft-tree-masks ((m int) (n-nodes i64) (parent int) (draft-toks int)
-                                 (out-legal int) (out-masks int) (out-masks-words i64)) -> i64 !ffi
+  ;; Non-leaf verifier handling BOTH emit_masks != 0 AND emit_masks == 0 envelope-overlap cold fallback!
+  (def- verify-draft-tree-masks-ex ((m int) (n-nodes i64) (parent int) (draft-toks int) (em i64)
+                                    (out-legal int) (out-masks int) (out-masks-words i64)) -> i64 !ffi
     (cond
       ((fx= (valid-matcher-i64 m) 0) (L/ERR_INVALID))
       ((or (fx< n-nodes 0) (fx> n-nodes (L/MAX_TREE_NODES))) (L/ERR_TOPOLOGY))
       ((fx= n-nodes 0) 0)
       ((or (ffi-ptr-null? parent) (ffi-ptr-null? draft-toks) (ffi-ptr-null? out-legal)
-           (ffi-ptr-null? out-masks)
-           (not (if (fixnump out-masks) (fx= (fxand out-masks 7) 0) (ptr-aligned-slow? out-masks 7))))
+           (and (not (fx= em 0))
+                (or (ffi-ptr-null? out-masks)
+                    (not (if (fixnump out-masks) (fx= (fxand out-masks 7) 0) (ptr-aligned-slow? out-masks 7))))))
        (L/ERR_INVALID))
       (t
        (let* ((w64 (ffi-read-i32 m (L/MH_MASK_WORDS_U64)))
@@ -1781,45 +1892,63 @@
               (pbytes (fxshl n-nodes 2))
               (mtot (ffi-read-i32 m (L/MH_TOTAL_BYTES))))
          (cond
-           ((fx< out-masks-words req-words) (L/ERR_BUFFER))
+           ((and (not (fx= em 0)) (fx< out-masks-words req-words)) (L/ERR_BUFFER))
            ((or (L/ranges-overlap? parent pbytes m mtot)
                 (L/ranges-overlap? draft-toks pbytes m mtot)
                 (not (out-disjoint? m out-legal n-nodes))
                 (L/ranges-overlap? out-legal n-nodes parent pbytes)
                 (L/ranges-overlap? out-legal n-nodes draft-toks pbytes)
-                (not (out-disjoint? m out-masks req-mbytes))
-                (L/ranges-overlap? out-masks req-mbytes out-legal n-nodes)
-                (L/ranges-overlap? out-masks req-mbytes parent pbytes)
-                (L/ranges-overlap? out-masks req-mbytes draft-toks pbytes))
+                (and (not (fx= em 0))
+                     (or (not (out-disjoint? m out-masks req-mbytes))
+                         (L/ranges-overlap? out-masks req-mbytes out-legal n-nodes)
+                         (L/ranges-overlap? out-masks req-mbytes parent pbytes)
+                         (L/ranges-overlap? out-masks req-mbytes draft-toks pbytes))))
             (L/ERR_INVALID))
            (t
-            (let ((tscr (read-ptr56 m (L/MH_P_TSCR))))
+            (let ((m1 (if (fixnump m) m 0))
+                  (tscr (read-ptr56 m (L/MH_P_TSCR))))
               (ffi-memset tscr 255 (fxshl (fx+ n-nodes 1) 2))
               (if (fx= (validate-build-csr (if (fixnump parent) parent 0) tscr (fx- n-nodes 1)) 0)
                 (L/ERR_TOPOLOGY)
-                (let* ((rs0 (ffi-read-u32 m (L/MH_CUR_RS)))
-                       (st0 (ffi-read-i32 m (L/MH_CUR_ST)))
-                       (g0 (ffi-read-i32 m (L/MH_CUR_G)))
+                (let* ((rs0 (ffi-read-u32 m1 (L/MH_CUR_RS)))
+                       (st0 (ffi-read-i32 m1 (L/MH_CUR_ST)))
+                       (g0 (ffi-read-i32 m1 (L/MH_CUR_G)))
                        (cur0 (pack-cur-state rs0 st0 g0)))
                   (ffi-memset out-legal 0 n-nodes)
-                  (let ((sp0 (push-tree-children (ffi-read-i32 tscr 0) tscr 0))
-                        (tund (fx+ (if (fixnump m) m 0) (fxand (ffi-read-i32 m (L/MH_O_TUND)) 16777215))))
-                    (tree-dfs-masks (if (fixnump m) m 0) sp0 cur0 0 tscr tund draft-toks out-legal out-masks w64
-                                    (ffi-read-i64 m (L/MH_P_ISEOS)) (ffi-read-i64 m (L/MH_P_SPEC))
-                                    (ffi-read-i64 m (L/MH_P_TOFF)) (ffi-read-i64 m (L/MH_P_TBYTES))
-                                    (ffi-read-i64 m (L/MH_P_B2C)) (ffi-read-i64 m (L/MH_P_CTRANS))
-                                    (ffi-read-i32 m (L/MH_VOCAB_SIZE)) (ffi-read-i32 m (L/MH_NUM_CLASSES)))
-                    (ffi-write-i32 m (L/MH_CUR_RS) rs0)
-                    (ffi-write-i32 m (L/MH_CUR_ST) st0)
-                    (ffi-write-i32 m (L/MH_CUR_G) g0)
+                  (ffi-write-i64 tscr 4416 draft-toks)
+                  (ffi-write-i64 tscr 4424 out-legal)
+                  (ffi-write-i64 tscr 4432 (fxshl w64 3))
+                  (ffi-write-i64 tscr 4440 (ffi-read-i64-fx m1 (L/MH_P_ISEOS)))
+                  (ffi-write-i64 tscr 4448 (ffi-read-i64-fx m1 (L/MH_P_SPEC)))
+                  (ffi-write-i64 tscr 4456 (ffi-read-i64-fx m1 (L/MH_P_TOFF)))
+                  (ffi-write-i64 tscr 4464 (ffi-read-i64-fx m1 (L/MH_P_TBYTES)))
+                  (ffi-write-i64 tscr 4472 (ffi-read-i64-fx m1 (L/MH_P_B2C)))
+                  (ffi-write-i64 tscr 4480 (ffi-read-i64-fx m1 (L/MH_P_CTRANS)))
+                  (ffi-write-i64 tscr 4488 (ffi-read-i64-fx m1 (L/MH_P_TUND)))
+                  (ffi-write-i64 tscr 4496 (ffi-read-i64-fx m1 (L/MH_P_SDESC)))
+                  (ffi-write-i64 tscr 4504 (ffi-read-i64-fx m1 (L/MH_P_DNPOOL)))
+                  (ffi-write-i64 tscr 4512 (ffi-read-i64-fx m1 (L/MH_P_SPPOOL)))
+                  (ffi-write-i64 tscr 4520 (ffi-read-i64-fx m1 (L/MH_P_CSLOTS)))
+                  (ffi-write-i64 tscr 4528 (ffi-read-i64-fx m1 (L/MH_P_CPOOL)))
+                  (ffi-write-i64 tscr 4536 (ffi-read-i64-fx m1 (L/MH_P_RBASE)))
+                  (ffi-write-i64 tscr 4544 (ffi-read-i64-fx m1 (L/MH_P_EOSIDS)))
+                  (ffi-write-i64 tscr 4552 (ffi-read-i64-fx m1 (L/MH_P_ISACC)))
+                  (ffi-write-i32 tscr 4560 (ffi-read-i32 m1 (L/MH_VOCAB_SIZE)))
+                  (ffi-write-i32 tscr 4564 (ffi-read-i32 m1 (L/MH_NUM_CLASSES)))
+                  (ffi-write-i32 tscr 4568 (ffi-read-i32 m1 (L/MH_MAX_DEPTH)))
+                  (ffi-write-i32 tscr 4576 (ffi-read-i32 m1 (L/MH_NUM_EOS)))
+                  (let ((sp0 (push-tree-children (ffi-read-i32 tscr 0) tscr 0)))
+                    (tree-dfs-masks m1 sp0 cur0 0 tscr (if (or (fx= em 0) (not (fixnump out-masks))) 0 out-masks))
                     0))))))))))
 
-  ;; Public `alien_fsm_verify_draft_tree`: routes emit_masks == 0 to Tier 2 TC-free leaf in PRE!
+  (def- verify-draft-tree-masks ((m int) (n-nodes i64) (parent int) (draft-toks int)
+                                 (out-legal int) (out-masks int) (out-masks-words i64)) -> i64 !ffi
+    (verify-draft-tree-masks-ex m n-nodes parent draft-toks 1 out-legal out-masks out-masks-words))
+
+  ;; Public `alien_fsm_verify_draft_tree`: RO-PRE envelope check at top level so fast path skips out-disjoint-exact-fx?!
   (def matcher-verify-draft-tree ((m int) (n-nodes i64) (parent int) (draft-toks int)
                                   (emit-masks i64) (out-legal int) (out-masks int) (out-masks-words i64)) -> i64 !ffi
-    (if (not (fx= emit-masks 0))
-      (verify-draft-tree-masks m n-nodes parent draft-toks out-legal out-masks out-masks-words)
-      (verify-draft-tree-leg m n-nodes parent draft-toks out-legal)))
+    (verify-draft-tree-masks-ex m n-nodes parent draft-toks emit-masks out-legal out-masks out-masks-words))
 
   ;; Atomic Dry-Run `commit_tree_path` (Section 5.2): Phase 1 dry-run on scratch undo.
   (def- dry-run-path-loop ((m int) (toks int) (i i64) (n i64)) -> i64 !ffi
@@ -1896,7 +2025,7 @@
   (def- c-matcher-init ((m int) (mcap int) (vmem int) (gmem int) (gcap int) (max-d i64)) -> i64 !ffi
     (matcher-init m (to-fx mcap) vmem gmem (to-fx gcap) max-d))
 
-  ;; C wrapper for alien_fsm_verify_draft_tree (checks em != 0 in PRE!).
+  ;; C wrapper for alien_fsm_verify_draft_tree (emit_masks == 0 -> Tier 2 TC-free leaf; emit_masks != 0 -> 6-reg coalesced AVX-512!).
   (def- c-verify-draft-tree ((m int) (n i64) (par int) (dt int) (em i64)
                              (ol int) (om int) (omw int)) -> i64 !ffi
     (if (not (fx= em 0))
