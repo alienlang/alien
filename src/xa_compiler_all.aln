@@ -458680,10 +458680,14 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 (def xa-air-m4b-worker-cmod (mod prof)
-  (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
-    nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
-    nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
-    (xa-cmod-o2-p mod) (xa-cmod-xcmqlbls mod) (xa-cmod-xcmdbg mod)))
+  (let* ((o2-p (xa-cmod-o2-p mod))
+         (o2-slot (if (xa-cmod-otel-p mod)
+                    (list o2-p nil nil (xa-cflags-put12 nil 0 t nil) nil nil)
+                    o2-p)))
+    (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
+      nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
+      nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)
+      o2-slot (xa-cmod-xcmqlbls mod) (xa-cmod-xcmdbg mod))))
 
 ;; Fused M4b parallel worker: lowers a slice of defs to AIR, specializes known local closures when inline-p is set,
 ;; registers lifted lambdas, and compiles each function into a packed x86-64 chunk.
