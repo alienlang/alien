@@ -1,4 +1,4 @@
-;;; Histogram gradient tree construction with row-major fused bin updates, subtraction, and direct delta writes.
+;;; Histogram gradient tree construction with SoA ZMM feature screening, zero-alloc pool reuse, and branchless partitioning.
 (module trees_hist
   (import stats_num :as n)
   (import trees_bins :as b)
@@ -19,30 +19,42 @@
   ;; Bundles a packed tree with optional complete-binary-tree tables (cdepth in 1..6) for fast inference.
   (struct BuiltTree (splits i32-vec) (values f64-vec) (cfeats i32-vec) (cvals f64-vec) (cdepth i64))
 
-  ;; Temporary tree caches subtree sizes, leaf row slices for training-score writes, and actual max depth.
-  ;; LeafPair skips bottom-level divide allocations when both children of a split are guaranteed leaves.
+  ;; Temporary binary-loss tree node (regression trees write directly into flat arrays with zero ADT allocation).
   (data Node (Leaf (weight f64) (ids i32-vec) (lo i64) (hi i64))
-    (LeafPair (feature i64) (threshold f64) (bin i64) (wl f64) (wr f64) (ids i32-vec) (lo i64) (hi i64))
-    (Fork (feature i64) (threshold f64) (left Node) (right Node) (size i64) (leaves i64) (height i64)))
+    (Fork (feature i64) (threshold f64) (left Node) (right Node) (size i64) (leaves i64)))
 
-  ;; Returns the number of slots occupied by a temporary subtree in preorder.
+  ;; Returns preorder slot count of a binary-loss temporary subtree.
   (def- nodes ((x Node)) -> i64
-    (match x ((Leaf _ _ _ _) 1) ((LeafPair _ _ _ _ _ _ _ _) 3) ((Fork _ _ _ _ s _ _) s)))
+    (match x ((Leaf _ _ _ _) 1) ((Fork _ _ _ _ s _) s)))
 
-  ;; Returns the actual leaf count, used to enforce a global cap during depth-first growth.
+  ;; Returns leaf count of a binary-loss temporary subtree.
   (def- leaves ((x Node)) -> i64
-    (match x ((Leaf _ _ _ _) 1) ((LeafPair _ _ _ _ _ _ _ _) 2) ((Fork _ _ _ _ _ k _) k)))
-
-  ;; Returns the actual tree depth (0 for a single leaf).
-  (def- height ((x Node)) -> i64
-    (match x ((Leaf _ _ _ _) 0) ((LeafPair _ _ _ _ _ _ _ _) 1) ((Fork _ _ _ _ _ _ h) h)))
+    (match x ((Leaf _ _ _ _) 1) ((Fork _ _ _ _ _ k) k)))
 
   ;; Creates a packed identity vector for root membership (param 0 enables __pwf).
   (def- row-ids ((a !i32-vec) (i i64) (r i64)) -> i32-vec
     (if (fx= i r) a (row-ids (i32-vec-set a i i) (fx+ i 1) r)))
 
-  ;; Sums 4 dense regression gradients in exact left-to-right row order.
-  (def- totals-reg ((ids i32-vec) (grad f64-vec) (i i64) (hi i64) (g f64)) -> f64
+  ;; Copies the first n0 elements of src into a tight i32-vec (param 0 enables __pwf).
+  (def- trim-i32 ((dst !i32-vec) (src &i32-vec) (i i64) (n0 i64)) -> i32-vec
+    (if (fx>= i n0) dst (trim-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n0)))
+
+  ;; Copies the first n0 elements of src into a tight f64-vec (param 0 enables __pwf).
+  (def- trim-f64 ((dst !f64-vec) (src &f64-vec) (i i64) (n0 i64)) -> f64-vec
+    (if (fx>= i n0) dst (trim-f64 (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n0)))
+
+  ;; Zeroes v[off..off+n0) in 8-wide ZMM (single-latch map with zero reads).
+  (def- zero-f64-range! ((v !f64-vec) (off i64) (i i64) (n0 i64)) -> !f64-vec
+    (if (fx>= i n0) v (zero-f64-range! (f64-vec-set v (fx+ off i) 0.0) off (fx+ i 1) n0)))
+
+  ;; Subtracts slot s from slot p in place inside hpool (both stay hot in L2 cache).
+  (def- sub-pool! ((v !f64-vec) (p i64) (s i64) (i i64) (n0 i64)) -> !f64-vec
+    (if (fx>= i n0) v
+      (let ((d (f64- (f64-vec-ref v (fx+ p i)) (f64-vec-ref v (fx+ s i)))))
+        (sub-pool! (f64-vec-set v (fx+ p i) d) p s (fx+ i 1) n0))))
+
+  ;; Sums 4 dense regression gradients in exact left-to-right row order from bank offset in ids.
+  (def- totals-reg ((ids &i32-vec) (grad f64-vec) (i i64) (hi i64) (g f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) hi)
        (let* ((g0 (f64+ g (f64-vec-ref grad (i32-vec-ref ids i))))
@@ -71,8 +83,8 @@
       (let ((j (fx* 2 (i32-vec-ref ids i))))
         (totals-bin ids gh (fx+ i 1) hi (f64+ g (f64-vec-ref gh j)) (f64+ h (f64-vec-ref gh (fx+ j 1)))))))
 
-  ;; Updates one regression feature's [g, count] bucket reading high index first so KB elides the low-index bounds check.
-  (defmacro hreg-lane (bs off j base g one v)
+  ;; AoS regression bucket update: [g, count] sit side-by-side in 1 single cache line (halves L1d misses vs SoA).
+  (defmacro hreg-aos-lane (bs off j base g one v)
     `(let* ((_b (fxand (u8-vec-ref ,bs (fx+ ,off ,j)) 255))
             (_k (fx+ ,base (fxshl _b 1)))
             (_nc (f64+ (f64-vec-ref ,v (fx+ _k 1)) ,one))
@@ -80,27 +92,21 @@
             ((_w !f64-vec) (f64-vec-set ,v (fx+ _k 1) _nc)))
        (f64-vec-set _w _k _ng)))
 
-  ;; Updates four consecutive regression features for one row in a single fused packed-set chain.
-  (defmacro hreg-four (bs off j0 b0 g one v)
-    `(let* (((_v0 !f64-vec) (hreg-lane ,bs ,off ,j0 ,b0 ,g ,one ,v))
-            ((_v1 !f64-vec) (hreg-lane ,bs ,off (fx+ ,j0 1) (fx+ ,b0 512) ,g ,one _v0))
-            ((_v2 !f64-vec) (hreg-lane ,bs ,off (fx+ ,j0 2) (fx+ ,b0 1024) ,g ,one _v1)))
-       (hreg-lane ,bs ,off (fx+ ,j0 3) (fx+ ,b0 1536) ,g ,one _v2)))
+  ;; Updates 4 consecutive AoS regression features for one row in a single fused packed-set chain.
+  (defmacro hreg-aos-four (bs off j0 b0 g one v)
+    `(let* (((_v0 !f64-vec) (hreg-aos-lane ,bs ,off ,j0 ,b0 ,g ,one ,v))
+            ((_v1 !f64-vec) (hreg-aos-lane ,bs ,off (fx+ ,j0 1) (fx+ ,b0 512) ,g ,one _v0))
+            ((_v2 !f64-vec) (hreg-aos-lane ,bs ,off (fx+ ,j0 2) (fx+ ,b0 1024) ,g ,one _v1)))
+       (hreg-aos-lane ,bs ,off (fx+ ,j0 3) (fx+ ,b0 1536) ,g ,one _v2)))
 
-  ;; Updates all 16 features for one row in a single fused 32-store chain (1 writable check, 1 grad load).
-  (defmacro hreg-sixteen (bs off g one v)
-    `(let* (((_q0 !f64-vec) (hreg-four ,bs ,off 0 0 ,g ,one ,v))
-            ((_q1 !f64-vec) (hreg-four ,bs ,off 4 2048 ,g ,one _q0))
-            ((_q2 !f64-vec) (hreg-four ,bs ,off 8 4096 ,g ,one _q1)))
-       (hreg-four ,bs ,off 12 6144 ,g ,one _q2)))
-
-  ;; Updates one 2-lane regression bucket in v for feature-major root fill (reads high lane first for KB BCE).
-  (defmacro hreg-col-step (v k g one)
-    `(let* ((_k ,k) (_nc (f64+ (f64-vec-ref ,v (fx+ _k 1)) ,one)) (_ng (f64+ (f64-vec-ref ,v _k) ,g))
+  ;; Updates one AoS [g, count] bucket in feature-major root fill (1 cache line per bin update, KB BCE hoisted).
+  (defmacro hreg-aos-col-step (v vbase b g one)
+    `(let* ((_k (fx+ ,vbase (fxshl ,b 1)))
+            (_nc (f64+ (f64-vec-ref ,v (fx+ _k 1)) ,one)) (_ng (f64+ (f64-vec-ref ,v _k) ,g))
             ((_w !f64-vec) (f64-vec-set ,v (fx+ _k 1) _nc)))
        (f64-vec-set _w _k _ng)))
 
-  ;; 6-GPR zero-spill feature-major L1-hot (4 KB!) root histogram fill for one contiguous column (hoists v bounds once).
+  ;; 6-GPR zero-spill feature-major L1-hot (4 KB, 1 cache line/bin) root AoS histogram fill for one column.
   (def- hist-reg-root-col! ((v !f64-vec) (fcol u8-vec) (grad f64-vec) (fbase i64) (vbase i64) (i i64)
                             (one f64)) -> !f64-vec
     (let ((rows (f64-vec-len grad)))
@@ -108,65 +114,66 @@
         ((or (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 512))) v)
         ((fx<= (fx+ i 4) rows)
          (let* ((fo (fx+ fbase i))
-                ((v0 !f64-vec) (hreg-col-step v (fx+ vbase (fxshl (fxand (u8-vec-ref fcol fo) 255) 1)) (f64-vec-ref grad i) one))
-                ((v1 !f64-vec) (hreg-col-step v0 (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fo 1)) 255) 1)) (f64-vec-ref grad (fx+ i 1)) one))
-                ((v2 !f64-vec) (hreg-col-step v1 (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fo 2)) 255) 1)) (f64-vec-ref grad (fx+ i 2)) one))
-                ((v3 !f64-vec) (hreg-col-step v2 (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fo 3)) 255) 1)) (f64-vec-ref grad (fx+ i 3)) one)))
+                ((v0 !f64-vec) (hreg-aos-col-step v vbase (fxand (u8-vec-ref fcol fo) 255) (f64-vec-ref grad i) one))
+                ((v1 !f64-vec) (hreg-aos-col-step v0 vbase (fxand (u8-vec-ref fcol (fx+ fo 1)) 255) (f64-vec-ref grad (fx+ i 1)) one))
+                ((v2 !f64-vec) (hreg-aos-col-step v1 vbase (fxand (u8-vec-ref fcol (fx+ fo 2)) 255) (f64-vec-ref grad (fx+ i 2)) one))
+                ((v3 !f64-vec) (hreg-aos-col-step v2 vbase (fxand (u8-vec-ref fcol (fx+ fo 3)) 255) (f64-vec-ref grad (fx+ i 3)) one)))
            (hist-reg-root-col! v3 fcol grad fbase vbase (fx+ i 4) one)))
         ((fx< i rows)
          (hist-reg-root-col!
-           (hreg-col-step v (fx+ vbase (fxshl (fxand (u8-vec-ref fcol (fx+ fbase i)) 255) 1)) (f64-vec-ref grad i) one)
+           (hreg-aos-col-step v vbase (fxand (u8-vec-ref fcol (fx+ fbase i)) 255) (f64-vec-ref grad i) one)
            fcol grad fbase vbase (fx+ i 1) one))
         (t v))))
 
-  ;; Fills all dim root feature histograms one 4 KB L1-resident column at a time (eliminates 64 KB L1 thrashing).
-  (def- hist-reg-root-cols! ((v !f64-vec) (fcol u8-vec) (grad f64-vec) (j i64) (dim i64) (rows i64) (one f64)) -> !f64-vec
+  ;; Fills all dim root AoS feature histograms into hpool starting at hbase (one 4 KB L1 column at a time).
+  (def- hist-reg-root-cols! ((v !f64-vec) (fcol u8-vec) (grad f64-vec) (hbase i64) (j i64) (dim i64)
+                             (rows i64) (one f64)) -> !f64-vec
     (if (fx>= j dim) v
       (hist-reg-root-cols!
-        (hist-reg-root-col! v fcol grad (fx* j rows) (fxshl j 9) 0 one)
-        fcol grad (fx+ j 1) dim rows one)))
+        (hist-reg-root-col! v fcol grad (fx* j rows) (fx+ hbase (fxshl j 9)) 0 one)
+        fcol grad hbase (fx+ j 1) dim rows one)))
 
-  ;; 6-GPR zero-spill L1-resident (32 KB!) lower-8-feature pass for 16-feature non-root regression nodes.
-  (def- hist-reg-lo8! ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
-    (cond
-      ((or (fx= i hi) (fx< (f64-vec-len v) 8192)) v)
-      (t (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
-                ((v0 !f64-vec) (hreg-four bs off 0 0 g one v)))
-           (hist-reg-lo8! (hreg-four bs off 4 2048 g one v0) bs ids grad (fx+ i 1) hi one)))))
+  ;; 6-GPR zero-spill L1-resident (32 KB, 1 cache line/bin) lower-8-feature AoS pass with hoisted vbase BCE.
+  (def- hist-reg-lo8! ((v !f64-vec) (bs u8-vec) (ids &i32-vec) (grad f64-vec) (vbase i64) (i i64) (hi i64)
+                       (one f64)) -> !f64-vec
+    (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 4096))) v
+      (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
+             ((v0 !f64-vec) (hreg-aos-four bs off 0 vbase g one v)))
+        (hist-reg-lo8! (hreg-aos-four bs off 4 (fx+ vbase 2048) g one v0) bs ids grad vbase (fx+ i 1) hi one))))
 
-  ;; 6-GPR zero-spill L1-resident (32 KB!) upper-8-feature pass for 16-feature non-root regression nodes.
-  (def- hist-reg-hi8! ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
-    (cond
-      ((or (fx= i hi) (fx< (f64-vec-len v) 8192)) v)
-      (t (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
-                ((v0 !f64-vec) (hreg-four bs off 8 4096 g one v)))
-           (hist-reg-hi8! (hreg-four bs off 12 6144 g one v0) bs ids grad (fx+ i 1) hi one)))))
+  ;; 6-GPR zero-spill L1-resident (32 KB, 1 cache line/bin) upper-8-feature AoS pass with hoisted vbase BCE.
+  (def- hist-reg-hi8! ((v !f64-vec) (bs u8-vec) (ids &i32-vec) (grad f64-vec) (vbase i64) (i i64) (hi i64)
+                       (one f64)) -> !f64-vec
+    (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 4096))) v
+      (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r))
+             ((v0 !f64-vec) (hreg-aos-four bs off 8 vbase g one v)))
+        (hist-reg-hi8! (hreg-aos-four bs off 12 (fx+ vbase 2048) g one v0) bs ids grad vbase (fx+ i 1) hi one))))
 
-  ;; Row-major histogram fill for 16-feature regression nodes: uses two 6-GPR 32 KB L1-resident passes for large nodes.
-  (def- hist-reg-16 ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
-    (cond
-      ((fx>= (fx- hi i) 512)
-       (hist-reg-hi8! (hist-reg-lo8! v bs ids grad i hi one) bs ids grad i hi one))
-      ((fx= i hi) v)
-      (t
-       (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r)))
-         (hist-reg-16 (hreg-sixteen bs off g one v) bs ids grad (fx+ i 1) hi one)))))
-
-  ;; Walks all features of one row 4-wide for general-dimension regression histograms (param 0 v enables __pwf).
+  ;; Walks all features of one row for general-dimension AoS regression histograms (param 0 enables __pwf).
   (def- hist-reg-feats ((v !f64-vec) (bs u8-vec) (off i64) (j i64) (dim i64) (base i64) (g f64) (one f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) dim)
-       (hist-reg-feats (hreg-four bs off j base g one v) bs off (fx+ j 4) dim (fx+ base 2048) g one))
-      ((fx= j dim) v)
-      (t (hist-reg-feats (hreg-lane bs off j base g one v) bs off (fx+ j 1) dim (fx+ base 512) g one))))
+    (if (fx= j dim) v
+      (hist-reg-feats (hreg-aos-lane bs off j base g one v) bs off (fx+ j 1) dim (fx+ base 512) g one)))
 
-  ;; Row-major histogram fill for arbitrary-dimension regression nodes (param 0 v enables __pwf).
-  (def- hist-reg-gen ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (dim i64) (i i64) (hi i64)
-                      (one f64)) -> !f64-vec
-    (if (fx= i hi) v
+  ;; Row-major AoS histogram fill for general-dimension regression nodes into hpool at hbase.
+  (def- hist-reg-gen ((v !f64-vec) (bs u8-vec) (ids &i32-vec) (grad f64-vec) (hbase i64) (dim i64)
+                      (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (fx>= i hi) v
       (let ((r (i32-vec-ref ids i)))
-        (hist-reg-gen (hist-reg-feats v bs (fx* r dim) 0 dim 0 (f64-vec-ref grad r) one)
-          bs ids grad dim (fx+ i 1) hi one))))
+        (hist-reg-gen (hist-reg-feats v bs (fx* r dim) 0 dim hbase (f64-vec-ref grad r) one)
+          bs ids grad hbase dim (fx+ i 1) hi one))))
+
+  ;; Zeroes and fills regression histogram slot at hbase inside hpool (zero heap allocation).
+  (def- fill-reg-slot! ((hpool !f64-vec) (ctx Train) (ids &i32-vec) (lo i64) (hi i64) (is-root bool)
+                        (hbase i64)) -> !f64-vec
+    (let* ((dim (train-dim ctx)) (hsz (fxshl dim 9)) (grad (train-gh ctx))
+           ((v0 !f64-vec) (zero-f64-range! hpool hbase 0 hsz)))
+      (cond
+        (is-root (hist-reg-root-cols! v0 (b/bins-ids (train-bins ctx)) grad hbase 0 dim (train-rows ctx) 1.0))
+        ((fx= dim 16)
+         (let* ((bs (b/bins-row-ids (train-bins ctx)))
+                ((v1 !f64-vec) (hist-reg-lo8! v0 bs ids grad hbase lo hi 1.0)))
+           (hist-reg-hi8! v1 bs ids grad (fx+ hbase 4096) lo hi 1.0)))
+        (t (hist-reg-gen v0 (b/bins-row-ids (train-bins ctx)) ids grad hbase dim lo hi 1.0)))))
 
   ;; Updates one binary-loss feature's [g, h, count] bucket using already-loaded g, h, and 1.0.
   (defmacro hbin-lane (bs off j base g h one v)
@@ -177,33 +184,13 @@
             ((_w !f64-vec) (f64-vec-set (f64-vec-set ,v _k _ng) (fx+ _k 1) _nh)))
        (f64-vec-set _w (fx+ _k 2) _nc)))
 
-  ;; Updates four consecutive binary-loss features for one row in a single fused 12-store chain.
-  (defmacro hbin-four (bs off j0 b0 g h one v)
-    `(let* (((_v0 !f64-vec) (hbin-lane ,bs ,off ,j0 ,b0 ,g ,h ,one ,v))
-            ((_v1 !f64-vec) (hbin-lane ,bs ,off (fx+ ,j0 1) (fx+ ,b0 768) ,g ,h ,one _v0))
-            ((_v2 !f64-vec) (hbin-lane ,bs ,off (fx+ ,j0 2) (fx+ ,b0 1536) ,g ,h ,one _v1)))
-       (hbin-lane ,bs ,off (fx+ ,j0 3) (fx+ ,b0 2304) ,g ,h ,one _v2)))
-
-  ;; Row-major binary-loss histogram fill for 16-feature nodes (param 0 v enables __pwf).
-  (def- hist-bin-16 ((v !f64-vec) (bs u8-vec) (ids i32-vec) (gh f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
-    (if (fx= i hi) v
-      (let* ((r (i32-vec-ref ids i)) (off (fx* r 16)) (gi (fx* r 2))
-             (g (f64-vec-ref gh gi)) (h (f64-vec-ref gh (fx+ gi 1)))
-             ((v0 !f64-vec) (hbin-four bs off 0 0 g h one v))
-             ((v1 !f64-vec) (hbin-four bs off 4 3072 g h one v0))
-             ((v2 !f64-vec) (hbin-four bs off 8 6144 g h one v1)))
-        (hist-bin-16 (hbin-four bs off 12 9216 g h one v2) bs ids gh (fx+ i 1) hi one))))
-
-  ;; Walks all features of one binary-loss row 4-wide after loading g and h once (param 0 v enables __pwf).
+  ;; Walks all features of one binary-loss row after loading g and h once (param 0 enables __pwf).
   (def- hist-bin-feats ((v !f64-vec) (bs u8-vec) (off i64) (j i64) (dim i64) (base i64) (g f64) (h f64)
                         (one f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) dim)
-       (hist-bin-feats (hbin-four bs off j base g h one v) bs off (fx+ j 4) dim (fx+ base 3072) g h one))
-      ((fx= j dim) v)
-      (t (hist-bin-feats (hbin-lane bs off j base g h one v) bs off (fx+ j 1) dim (fx+ base 768) g h one))))
+    (if (fx= j dim) v
+      (hist-bin-feats (hbin-lane bs off j base g h one v) bs off (fx+ j 1) dim (fx+ base 768) g h one)))
 
-  ;; Row-major binary-loss histogram fill (param 0 v enables __pwf).
+  ;; Row-major binary-loss histogram fill (param 0 enables __pwf).
   (def- hist-bin-gen ((v !f64-vec) (bs u8-vec) (ids i32-vec) (gh f64-vec) (dim i64) (i i64) (hi i64)
                       (one f64)) -> !f64-vec
     (if (fx= i hi) v
@@ -211,22 +198,31 @@
         (hist-bin-gen (hist-bin-feats v bs (fx* r dim) 0 dim 0 (f64-vec-ref gh j) (f64-vec-ref gh (fx+ j 1)) one)
           bs ids gh dim (fx+ i 1) hi one))))
 
-  ;; Computes G^2/(H+lambda) divide-first to limit intermediate overflow, in the caller's float registers.
+  ;; Computes G^2/(H+lambda) divide-first to limit intermediate overflow.
   (defmacro newton-score (grad hess lam)
     `(let* ((_g0 ,grad) (_den (f64+ ,hess ,lam)))
        (if (f64> _den 0.0) (f64* _g0 (f64/ _g0 _den)) 0.0)))
 
-  ;; Packs loop-invariant node scan parameters [g, h, lambda2, base, min-leaf, max-c, base0, cush-div] to prevent GPR spills.
-  (def- make-scan-cfg ((g f64) (h f64) (lambda2 f64) (base f64) (min-leaf f64) (max-c f64) (base0 f64) (cdiv f64)) -> f64-vec
-    (let* (((c0 !f64-vec) (f64-vec-make 8 0.0))
-           ((c1 !f64-vec) (f64-vec-set c0 0 g)) ((c2 !f64-vec) (f64-vec-set c1 1 h))
-           ((c3 !f64-vec) (f64-vec-set c2 2 lambda2)) ((c4 !f64-vec) (f64-vec-set c3 3 base))
-           ((c5 !f64-vec) (f64-vec-set c4 4 min-leaf)) ((c6 !f64-vec) (f64-vec-set c5 5 max-c))
-           ((c7 !f64-vec) (f64-vec-set c6 6 base0)))
-      (f64-vec-set c7 7 cdiv)))
+  ;; Writes loop-invariant node scan parameters [g, h, lam, base, minl, maxc, base0, cdiv, s, mu] into cfg[0..9] in place.
+  (def- fill-scan-cfg! ((cfg !f64-vec) (ctx Train) (size i64) (g f64) (h f64)) -> !f64-vec
+    (let* ((opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
+           (cnt (f64 size)) (ml (f64 (gbdtoptions-min-leaf opts)))
+           (base (f64+ (newton-score g h lam) (gbdtoptions-gamma opts)))
+           (s (f64+ cnt (f64+ lam lam))) (dmin (f64+ ml lam))
+           (base0 (if (f64> s 0.0) (f64* g (f64/ g s)) 0.0))
+           (m0 (f64* (f64 (train-rows ctx)) (train-max-grad ctx)))
+           (ag (n/abs g)) (m (if (f64> ag m0) ag m0))
+           (dprod (f64* dmin (f64- s dmin)))
+           (cdiv (if (f64> dprod 0.0) (f64/ (f64* 2.0e-22 (f64* m m)) dprod) 0.0))
+           (mu (if (f64> s 0.0) (f64/ g s) 0.0))
+           ((c0 !f64-vec) (f64-vec-set (f64-vec-set cfg 0 g) 1 h))
+           ((c1 !f64-vec) (f64-vec-set (f64-vec-set c0 2 lam) 3 base))
+           ((c2 !f64-vec) (f64-vec-set (f64-vec-set c1 4 ml) 5 (f64- cnt ml)))
+           ((c3 !f64-vec) (f64-vec-set (f64-vec-set c2 6 base0) 7 cdiv)))
+      (f64-vec-set (f64-vec-set c3 8 s) 9 mu)))
 
   ;; Zero-allocation binary-loss scan (3-lane buckets) over borrowed histogram: returns -1 or best-off.
-  (def- scan-feature ((v &f64-vec) (cfg f64-vec) (off i64) (end i64)
+  (def- scan-feature ((v &f64-vec) (cfg &f64-vec) (off i64) (end i64)
                       (gl f64) (hl f64) (cnt f64) (best f64) (best-off i64)) -> i64
     (if (fx= off end) best-off
       (let ((c0 (f64-vec-ref v (fx+ off 2))) (next (fx+ off 3)))
@@ -244,7 +240,7 @@
                      (scan-feature v cfg next end ng nh c best best-off))))))))))
 
   ;; Recomputes exact gain and left count for a winning binary-loss feature (called at most ~2x per node).
-  (def- bin-win ((v &f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (hl f64) (cnt f64)) -> (pair f64 i64)
+  (def- bin-win ((v &f64-vec) (cfg &f64-vec) (off i64) (stop i64) (gl f64) (hl f64) (cnt f64)) -> (pair f64 i64)
     (if (fx> off stop)
       (let* ((g (f64-vec-ref cfg 0)) (h (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2)) (rh (f64- h hl))
              (gain (f64- (f64+ (newton-score gl hl lam)
@@ -258,344 +254,256 @@
     `(let ((_rkq (if (f64> ,gap 0.0) (f64/ ,gap ,s) 0.0)))
        (if (f64> _rkq 1e-290) (f64- (f64* _rkq 0.999998) ,cdiv) -1.0)))
 
-  ;; Zero-divsd algebra-reduced exact regression scan (5 GPRs, 9 XMMs): tracks exact integer count c
-  ;; so boundary tests (c > maxc / c < minl) match scan-reg-exact bit-for-bit for any fractional lambda2,
-  ;; while exact identity score = G^2/S + S*(ng - mu*nd)^2/(nd*dr) with relative+AM-GM cushion skips ~99% of divsd.
-  (def- scan-reg-exact-fast ((v &f64-vec) (cfg f64-vec) (off i64) (end i64) (best-off i64)
-                             (gl f64) (cnt f64) (best f64) (k-eff f64) (s f64) (mu f64)
-                             (lam f64) (minl f64) (maxc f64)) -> i64
-    (if (fx>= off end) best-off
-      (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
+  ;; Builds contiguous L1 SoA prefix sums pg[0..len) and pc[256..256+len) from AoS feature at base [g0,c0,g1,c1,...];
+  ;; branch-free on empty bins (zero mispredictions) with hoisted base bounds check; writes len into ps[512].
+  (def- prefix-reg-aos! ((ps !f64-vec) (v &f64-vec) (base i64) (b i64) (k i64)
+                         (gl f64) (c f64) (minl f64) (maxc f64)) -> !f64-vec
+    (cond
+      ((or (fx< base 0) (fx< (f64-vec-len v) (fx+ base 512)) (fx>= b 255)) (f64-vec-set ps 512 (f64 k)))
+      (t (let* ((o (fx+ base (fxshl b 1)))
+                (ng (f64+ gl (f64-vec-ref v o)))
+                (nc (f64+ c (f64-vec-ref v (fx+ o 1)))))
+           (cond
+             ((f64> nc maxc) (f64-vec-set ps 512 (f64 k)))
+             ((f64< nc minl) (prefix-reg-aos! ps v base (fx+ b 1) k ng nc minl maxc))
+             (t (let (((p1 !f64-vec) (f64-vec-set (f64-vec-set ps k ng) (fx+ k 256) nc)))
+                  (prefix-reg-aos! p1 v base (fx+ b 1) (fx+ k 1) ng nc minl maxc))))))))
+
+  ;; 8-wide ZMM algebraic screening map over eligible prefix bins [0..len):
+  ;; diff[i] = (mu*(pc[i]+lam) - pg[i])^2 - (pc[i]+lam)*(s - (pc[i]+lam))*ke (distinct diff vs ps -> zero aliasing!).
+  (def- screen-diff-zmm! ((diff !f64-vec) (ps &f64-vec) (i i64) (n0 i64)
+                          (mu f64) (lam f64) (s f64) (ke f64)) -> !f64-vec
+    (if (fx>= i n0) diff
+      (let* ((pg (f64-vec-ref ps i)) (nd (f64+ (f64-vec-ref ps (fx+ i 256)) lam))
+             (t0 (f64- (f64* mu nd) pg))
+             (val (f64- (f64* t0 t0) (f64* (f64* nd (f64- s nd)) ke))))
+        (screen-diff-zmm! (f64-vec-set diff i val) ps (fx+ i 1) n0 mu lam s ke))))
+
+  ;; Fast zero-preheader 4-wide early-exit positivity check over diff[0..n0): returns t iff any diff[i] > 0.0.
+  (def- any-pos-4? ((diff &f64-vec) (i i64) (n0 i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n0)
+       (if (or (f64> (f64-vec-ref diff i) 0.0) (f64> (f64-vec-ref diff (fx+ i 1)) 0.0)
+               (f64> (f64-vec-ref diff (fx+ i 2)) 0.0) (f64> (f64-vec-ref diff (fx+ i 3)) 0.0))
+         t (any-pos-4? diff (fx+ i 4) n0)))
+      ((fx>= i n0) nil)
+      ((f64> (f64-vec-ref diff i) 0.0) t)
+      (t (any-pos-4? diff (fx+ i 1) n0))))
+
+  ;; Zero-TLS-spill (5 GPRs, 8 XMMs!) exact AoS regression scan fallback invoked only for the ~1-2 winning features/node.
+  (def- scan-reg-exact-soa ((v &f64-vec) (cfg &f64-vec) (base i64) (b i64) (best-b i64)
+                            (gl f64) (cnt f64) (best f64) (k-eff f64) (s f64) (mu f64)
+                            (lam f64) (maxc f64)) -> i64
+    (if (fx>= b 255) best-b
+      (let* ((o (fx+ base (fxshl b 1))) (c0 (f64-vec-ref v (fx+ o 1))))
         (if (f64= c0 0.0)
-          (scan-reg-exact-fast v cfg next end best-off gl cnt best k-eff s mu lam minl maxc)
-          (let ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)))
+          (scan-reg-exact-soa v cfg base (fx+ b 1) best-b gl cnt best k-eff s mu lam maxc)
+          (let ((ng (f64+ gl (f64-vec-ref v o))) (c (f64+ cnt c0)))
             (cond
-              ((f64> c maxc) best-off)
-              ((f64< c minl)
-               (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc))
+              ((f64> c maxc) best-b)
+              ((f64< c (f64-vec-ref cfg 4))
+               (scan-reg-exact-soa v cfg base (fx+ b 1) best-b ng c best k-eff s mu lam maxc))
               (t (let* ((nd (f64+ c lam)) (dr (f64- s nd)) (t0 (f64- (f64* mu nd) ng)))
                    (if (f64> (f64* t0 t0) (f64* (f64* nd dr) k-eff))
-                     (let* ((rg (f64- (f64-vec-ref cfg 0) ng))
-                            (r (f64- (f64-vec-ref cfg 1) c))
+                     (let* ((rg (f64- (f64-vec-ref cfg 0) ng)) (r (f64- (f64-vec-ref cfg 1) c))
                             (score (f64+ (f64* ng (f64/ ng nd)) (f64* rg (f64/ rg (f64+ r lam))))))
                        (if (and (f64> score best) (f64= (f64- score score) 0.0))
-                         (let* ((base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
-                                (gap (f64- (f64- score base0) (f64* 8e-15 score)))
-                                (nk (reg-ke gap s cdiv)))
-                           (scan-reg-exact-fast v cfg next end off ng c score nk s mu lam minl maxc))
-                         (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc)))
-                     (scan-reg-exact-fast v cfg next end best-off ng c best k-eff s mu lam minl maxc))))))))))
+                         (let* ((gap (f64- (f64- score (f64-vec-ref cfg 6)) (f64* 8e-15 score)))
+                                (nk (reg-ke gap s (f64-vec-ref cfg 7))))
+                           (scan-reg-exact-soa v cfg base (fx+ b 1) b ng c score nk s mu lam maxc))
+                         (scan-reg-exact-soa v cfg base (fx+ b 1) best-b ng c best k-eff s mu lam maxc)))
+                     (scan-reg-exact-soa v cfg base (fx+ b 1) best-b ng c best k-eff s mu lam maxc))))))))))
 
-  ;; Zero-allocation exact regression scan fallback for extreme gradient/lambda scales (keeps divide-first overflow safety).
-  (def- scan-reg-exact ((v &f64-vec) (off i64) (end i64) (best-off i64)
-                        (gl f64) (cnt f64) (best f64) (g f64) (size f64) (lam f64) (minl f64) (maxc f64)) -> i64
-    (if (fx>= off end) best-off
-      (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
-        (if (f64= c0 0.0) (scan-reg-exact v next end best-off gl cnt best g size lam minl maxc)
-          (let ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)))
+  ;; Zero-TLS-spill (6 GPRs, 8 XMMs!) AoS runner-up scan fallback invoked only when max-diff-zmm > 0.0.
+  (def- scan-reg-cert-soa ((v &f64-vec) (cfg &f64-vec) (base i64) (b i64) (best-b i64) (run-b i64)
+                           (gl f64) (cnt f64) (best f64) (runner f64) (k-eff f64) (s f64) (mu f64)
+                           (maxc f64)) -> i64
+    (if (fx>= b 255) (fxor (fxshl (fx+ best-b 1) 12) (fx+ run-b 1))
+      (let* ((o (fx+ base (fxshl b 1))) (c0 (f64-vec-ref v (fx+ o 1))))
+        (if (f64= c0 0.0)
+          (scan-reg-cert-soa v cfg base (fx+ b 1) best-b run-b gl cnt best runner k-eff s mu maxc)
+          (let ((ng (f64+ gl (f64-vec-ref v o))) (c (f64+ cnt c0)))
             (cond
-              ((f64> c maxc) best-off)
-              ((f64< c minl) (scan-reg-exact v next end best-off ng c best g size lam minl maxc))
-              (t (let* ((r (f64- size c)) (rg (f64- g ng))
-                        (score (f64+ (f64* ng (f64/ ng (f64+ c lam))) (f64* rg (f64/ rg (f64+ r lam))))))
-                   (if (and (f64> score best) (f64= (f64- score score) 0.0))
-                     (scan-reg-exact v next end off ng c score g size lam minl maxc)
-                     (scan-reg-exact v next end best-off ng c best g size lam minl maxc))))))))))
+              ((f64> c maxc) (fxor (fxshl (fx+ best-b 1) 12) (fx+ run-b 1)))
+              ((f64< c (f64-vec-ref cfg 4))
+               (scan-reg-cert-soa v cfg base (fx+ b 1) best-b run-b ng c best runner k-eff s mu maxc))
+              (t (let* ((lam (f64-vec-ref cfg 2)) (nd (f64+ c lam)) (dr (f64- s nd)) (t0 (f64- (f64* mu nd) ng)))
+                   (if (f64> (f64* t0 t0) (f64* (f64* nd dr) k-eff))
+                     (let* ((rg (f64- (f64-vec-ref cfg 0) ng)) (r (f64- (f64-vec-ref cfg 1) c))
+                            (score (f64+ (f64* ng (f64/ ng nd)) (f64* rg (f64/ rg (f64+ r lam)))))
+                            (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7)))
+                       (cond
+                         ((and (f64> score best) (f64= (f64- score score) 0.0))
+                          (let ((nk (reg-ke (f64- (f64- best base0) (f64* 8e-15 best)) s cdiv)))
+                            (scan-reg-cert-soa v cfg base (fx+ b 1) b best-b ng c score best nk s mu maxc)))
+                         ((and (f64> score runner) (f64= (f64- score score) 0.0))
+                          (let ((nk (reg-ke (f64- (f64- score base0) (f64* 8e-15 score)) s cdiv)))
+                            (scan-reg-cert-soa v cfg base (fx+ b 1) best-b b ng c best score nk s mu maxc)))
+                         (t (scan-reg-cert-soa v cfg base (fx+ b 1) best-b run-b ng c best runner k-eff s mu maxc))))
+                     (scan-reg-cert-soa v cfg base (fx+ b 1) best-b run-b ng c best runner k-eff s mu maxc))))))))))
 
-  ;; Recomputes exact unshifted score and left count for the rare winning feature (called at most ~2x per node).
-  (def- reg-win ((v &f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (cnt f64)) -> (pair f64 i64)
-    (if (fx> off stop)
+  ;; Safe AoS divide-first fallback for extreme gradient/lambda scales (certify = t tracks runner-up).
+  (def- scan-reg-safe-soa ((v &f64-vec) (cfg &f64-vec) (base i64) (b i64) (best-b i64) (run-b i64)
+                           (cert bool) (gl f64) (cnt f64) (best f64) (runner f64)) -> i64
+    (if (fx>= b 255) (fxor (fxshl (fx+ best-b 1) 12) (fx+ run-b 1))
+      (let* ((o (fx+ base (fxshl b 1))) (c0 (f64-vec-ref v (fx+ o 1))))
+        (if (f64= c0 0.0) (scan-reg-safe-soa v cfg base (fx+ b 1) best-b run-b cert gl cnt best runner)
+          (let* ((ng (f64+ gl (f64-vec-ref v o))) (c (f64+ cnt c0))
+                 (size (f64-vec-ref cfg 1)) (minl (f64-vec-ref cfg 4)) (r (f64- size c)))
+            (cond
+              ((f64< r minl) (fxor (fxshl (fx+ best-b 1) 12) (fx+ run-b 1)))
+              ((f64< c minl) (scan-reg-safe-soa v cfg base (fx+ b 1) best-b run-b cert ng c best runner))
+              (t (let* ((lam (f64-vec-ref cfg 2)) (rg (f64- (f64-vec-ref cfg 0) ng))
+                        (score (f64+ (f64* ng (f64/ ng (f64+ c lam))) (f64* rg (f64/ rg (f64+ r lam))))))
+                   (cond
+                     ((and (f64> score best) (f64= (f64- score score) 0.0))
+                      (scan-reg-safe-soa v cfg base (fx+ b 1) b (if cert best-b run-b) cert ng c score (if cert best runner)))
+                     ((and cert (f64> score runner) (f64= (f64- score score) 0.0))
+                      (scan-reg-safe-soa v cfg base (fx+ b 1) best-b b cert ng c best score))
+                     (t (scan-reg-safe-soa v cfg base (fx+ b 1) best-b run-b cert ng c best runner)))))))))))
+
+  ;; Recomputes exact unshifted score and left count for the rare winning AoS regression feature.
+  (def- reg-win-soa ((v &f64-vec) (cfg &f64-vec) (base i64) (b i64) (stop i64) (gl f64) (cnt f64)) -> (pair f64 i64)
+    (if (fx> b stop)
       (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
              (r (f64- size cnt)) (rg (f64- g gl))
              (lscore (f64* gl (f64/ gl (f64+ cnt lam))))
              (rscore (f64* rg (f64/ rg (f64+ r lam)))))
         (cons (f64+ lscore rscore) (f64->int cnt)))
-      (reg-win v cfg (fx+ off 2) stop (f64+ gl (f64-vec-ref v off)) (f64+ cnt (f64-vec-ref v (fx+ off 1))))))
+      (let ((o (fx+ base (fxshl b 1))))
+        (reg-win-soa v cfg base (fx+ b 1) stop (f64+ gl (f64-vec-ref v o))
+          (f64+ cnt (f64-vec-ref v (fx+ o 1)))))))
 
-  ;; Zero-divsd algebra-reduced runner-up scan (6 GPRs, 10 XMMs, zero hot cfg loads): carries exact integer count c
-  ;; so boundary tests match scan-reg-cert bit-for-bit for any fractional lambda2, with relative+AM-GM cushion on runner.
-  (def- scan-reg-cert-fast ((v &f64-vec) (cfg f64-vec) (off i64) (end i64) (best-off i64) (run-off i64)
-                            (gl f64) (cnt f64) (best f64) (runner f64) (k-eff f64) (s f64) (mu f64)
-                            (lam f64) (minl f64) (maxc f64)) -> i64
-    (if (fx>= off end) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1))
-      (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
-        (if (f64= c0 0.0)
-          (scan-reg-cert-fast v cfg next end best-off run-off gl cnt best runner k-eff s mu lam minl maxc)
-          (let ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)))
-            (cond
-              ((f64> c maxc) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1)))
-              ((f64< c minl)
-               (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))
-              (t (let* ((nd (f64+ c lam)) (dr (f64- s nd)) (t0 (f64- (f64* mu nd) ng)))
-                   (if (f64> (f64* t0 t0) (f64* (f64* nd dr) k-eff))
-                     (let* ((rg (f64- (f64-vec-ref cfg 0) ng))
-                            (r (f64- (f64-vec-ref cfg 1) c))
-                            (score (f64+ (f64* ng (f64/ ng nd)) (f64* rg (f64/ rg (f64+ r lam)))))
-                            (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7)))
-                       (cond
-                         ((and (f64> score best) (f64= (f64- score score) 0.0))
-                          (let* ((gap (f64- (f64- best base0) (f64* 8e-15 best)))
-                                 (nk (reg-ke gap s cdiv)))
-                            (scan-reg-cert-fast v cfg next end off best-off ng c score best nk s mu lam minl maxc)))
-                         ((and (f64> score runner) (f64= (f64- score score) 0.0))
-                          (let* ((gap (f64- (f64- score base0) (f64* 8e-15 score)))
-                                 (nk (reg-ke gap s cdiv)))
-                            (scan-reg-cert-fast v cfg next end best-off off ng c best score nk s mu lam minl maxc)))
-                         (t (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))))
-                     (scan-reg-cert-fast v cfg next end best-off run-off ng c best runner k-eff s mu lam minl maxc))))))))))
+  ;; Evaluates exact winning/runner-up Cut for one surviving regression feature (called ~1-2x per node).
+  (def- scan-reg-one ((v &f64-vec) (cfg &f64-vec) (fbase i64) (j i64) (best Cut)
+                      (cert bool) (use-fast bool) (ke f64)) -> Cut
+    (let* ((gain (cut-gain best)) (ru0 (cut-runner-up best))
+           (lam (f64-vec-ref cfg 2)) (maxc (f64-vec-ref cfg 5))
+           (s (f64-vec-ref cfg 8)) (mu (f64-vec-ref cfg 9))
+           (pk (cond
+                 ((and use-fast cert) (scan-reg-cert-soa v cfg fbase 0 -1 -1 0.0 0.0 gain ru0 ke s mu maxc))
+                 (use-fast (fxshl (fx+ (scan-reg-exact-soa v cfg fbase 0 -1 0.0 0.0 gain ke s mu lam maxc) 1) 12))
+                 (t (scan-reg-safe-soa v cfg fbase 0 -1 -1 cert 0.0 0.0 gain ru0))))
+           (bb (fx- (fxshr pk 12) 1)) (rb (fx- (fxand pk 4095) 1)))
+      (cond
+        ((fx>= bb 0)
+         (let* ((wb (reg-win-soa v cfg fbase 0 bb 0.0 0.0))
+                (ru (if cert (if (fx>= rb 0) (car (reg-win-soa v cfg fbase 0 rb 0.0 0.0)) gain)
+                      (f64-vec-ref cfg 3))))
+           (make-cut (car wb) j bb (cdr wb) ru)))
+        ((and cert (fx>= rb 0))
+         (make-cut gain (cut-feature best) (cut-bin best) (cut-left-size best)
+           (car (reg-win-soa v cfg fbase 0 rb 0.0 0.0))))
+        (t best))))
 
-  ;; Zero-allocation regression scan with runner-up tracking fallback for extreme scales (keeps zero cfg loads).
-  (def- scan-reg-cert ((v &f64-vec) (off i64) (end i64) (best-off i64) (run-off i64)
-                       (gl f64) (cnt f64) (best f64) (runner f64) (g f64) (size f64) (lam f64) (minl f64)) -> i64
-    (if (fx>= off end) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1))
-      (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
-        (if (f64= c0 0.0) (scan-reg-cert v next end best-off run-off gl cnt best runner g size lam minl)
-          (let* ((ng (f64+ gl (f64-vec-ref v off))) (c (f64+ cnt c0)) (r (f64- size c)))
-            (cond
-              ((f64< r minl) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1)))
-              ((f64< c minl) (scan-reg-cert v next end best-off run-off ng c best runner g size lam minl))
-              (t (let* ((rg (f64- g ng))
-                        (score (f64+ (f64* ng (f64/ ng (f64+ c lam))) (f64* rg (f64/ rg (f64+ r lam))))))
-                   (cond
-                     ((and (f64> score best) (f64= (f64- score score) 0.0))
-                      (scan-reg-cert v next end off best-off ng c score best g size lam minl))
-                     ((and (f64> score runner) (f64= (f64- score score) 0.0))
-                      (scan-reg-cert v next end best-off off ng c best score g size lam minl))
-                     (t (scan-reg-cert v next end best-off run-off ng c best runner g size lam minl)))))))))))
-
-  ;; Scans all features in ascending order via borrowed &f64-vec so hist stays linear for in-place subtraction.
-  ;; Regression scans carry exact unshifted scores across features (avoiding (score - base) + base tie-break ULP loss).
-  (def- scan-multi ((v &f64-vec) (cfg f64-vec) (dim i64) (stride i64) (j i64) (best Cut) (certify bool) (fast-ok bool)) -> Cut
+  ;; Scans all regression features in ascending order using 8-wide ZMM algebraic screening + exact scalar fallback.
+  (def- scan-reg-all ((v &f64-vec) (cfg &f64-vec) (ps !f64-vec) (diff !f64-vec) (hbase i64) (dim i64)
+                      (j i64) (best Cut) (cert bool) (fast-ok bool)) -> Cut
     (if (fx= j dim)
-      (if (fx= stride 2)
-        (if (fx< (cut-feature best) 0)
-          (make-cut 0.0 -1 -1 0 0.0)
-          (let ((base (f64-vec-ref cfg 3)))
-            (make-cut (f64- (cut-gain best) base) (cut-feature best) (cut-bin best)
-              (cut-left-size best) (f64- (cut-runner-up best) base))))
-        best)
-      (let* ((off (fx* stride (fx* 256 j))) (end (fx+ off (fx* 255 stride))) (gain (cut-gain best)))
-        (cond
-          ((and (fx= stride 2) certify)
-           (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
-                  (minl (f64-vec-ref cfg 4)) (maxc (f64-vec-ref cfg 5)) (ru0 (cut-runner-up best))
-                  (packed (if (and fast-ok (f64< gain 1e120))
-                            (let* ((s (f64+ size (f64+ lam lam))) (mu (f64/ g s))
-                                   (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
-                                   (gap (f64- (f64- ru0 base0) (f64* 8e-15 ru0)))
-                                   (ke (reg-ke gap s cdiv)))
-                              (scan-reg-cert-fast v cfg off end -1 -1 0.0 0.0 gain ru0 ke s mu lam minl maxc))
-                            (scan-reg-cert v off end -1 -1 0.0 0.0 gain ru0 g size lam minl)))
-                  (bo (fx- (fxshr packed 24) 1)) (ro (fx- (fxand packed 16777215) 1))
-                  (next (cond
-                          ((fx>= bo 0)
-                           (let* ((wb (reg-win v cfg off bo 0.0 0.0))
-                                  (ru (if (fx>= ro 0) (car (reg-win v cfg off ro 0.0 0.0)) gain)))
-                             (make-cut (car wb) j (fxshr (fx- bo off) 1) (cdr wb) ru)))
-                          ((fx>= ro 0)
-                           (make-cut gain (cut-feature best) (cut-bin best) (cut-left-size best)
-                             (car (reg-win v cfg off ro 0.0 0.0))))
-                          (t best))))
-             (scan-multi v cfg dim stride (fx+ j 1) next t fast-ok)))
-          ((fx= stride 2)
-           (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
-                  (base (f64-vec-ref cfg 3)) (minl (f64-vec-ref cfg 4)) (maxc (f64-vec-ref cfg 5))
-                  (bo (if (and fast-ok (f64< gain 1e120))
-                        (let* ((s (f64+ size (f64+ lam lam))) (mu (f64/ g s))
-                               (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
-                               (gap (f64- (f64- gain base0) (f64* 8e-15 gain)))
-                               (ke (reg-ke gap s cdiv)))
-                          (scan-reg-exact-fast v cfg off end -1 0.0 0.0 gain ke s mu lam minl maxc))
-                        (scan-reg-exact v off end -1 0.0 0.0 gain g size lam minl maxc)))
-                  (next (if (fx>= bo 0)
-                          (let ((w (reg-win v cfg off bo 0.0 0.0)))
-                            (make-cut (car w) j (fxshr (fx- bo off) 1) (cdr w) base))
-                          best)))
-             (scan-multi v cfg dim stride (fx+ j 1) next nil fast-ok)))
-          (t (let* ((bo (scan-feature v cfg off end 0.0 0.0 0.0 gain -1))
-                    (next (if (fx>= bo 0)
-                            (let ((w (bin-win v cfg off bo 0.0 0.0 0.0)))
-                              (make-cut (car w) j (fx/ (fx- bo off) 3) (cdr w) 0.0))
-                            best)))
-               (scan-multi v cfg dim stride (fx+ j 1) next nil fast-ok)))))))
+      (if (fx< (cut-feature best) 0) (make-cut 0.0 -1 -1 0 0.0)
+        (let ((base (f64-vec-ref cfg 3)))
+          (make-cut (f64- (cut-gain best) base) (cut-feature best) (cut-bin best)
+            (cut-left-size best) (f64- (cut-runner-up best) base))))
+      (let* ((fbase (fx+ hbase (fxshl j 9))) (gain (cut-gain best)) (ru0 (cut-runner-up best))
+             (lam (f64-vec-ref cfg 2)) (minl (f64-vec-ref cfg 4)) (maxc (f64-vec-ref cfg 5))
+             (base0 (f64-vec-ref cfg 6)) (cdiv (f64-vec-ref cfg 7))
+             (s (f64-vec-ref cfg 8)) (mu (f64-vec-ref cfg 9))
+             (use-fast (and fast-ok (f64< gain 1e120)))
+             (ref-sc (if cert ru0 gain))
+             (ke (if use-fast (reg-ke (f64- (f64- ref-sc base0) (f64* 8e-15 ref-sc)) s cdiv) -1.0)))
+        (if (and use-fast (f64> ke 0.0))
+          (let* (((ps1 !f64-vec) (prefix-reg-aos! ps v fbase 0 0 0.0 0.0 minl maxc))
+                 (plen (f64->int (f64-vec-ref ps1 512))))
+            (if (fx<= plen 0)
+              (scan-reg-all v cfg ps1 diff hbase dim (fx+ j 1) best cert fast-ok)
+              (let* (((d1 !f64-vec) (screen-diff-zmm! diff ps1 0 plen mu lam s ke))
+                     (hit (any-pos-4? d1 0 plen)))
+                (scan-reg-all v cfg ps1 d1 hbase dim (fx+ j 1)
+                  (if hit (scan-reg-one v cfg fbase j best cert t ke) best)
+                  cert fast-ok))))
+          (scan-reg-all v cfg ps diff hbase dim (fx+ j 1)
+            (scan-reg-one v cfg fbase j best cert use-fast ke) cert fast-ok)))))
 
-  ;; Stable root partition reading bs[base+i] sequentially (zero ids indirection, 6 GPRs -> zero TLS spills).
-  ;; Caller contract: root-ids must be the identity permutation 0..rows-1 (as constructed by row-ids).
-  (def- divide-root ((out !i32-vec) (bs u8-vec) (base-bin i64) (i i64) (hi i64) (a i64) (b0 i64)) -> i32-vec
-    (let ((base (fxshr base-bin 8)) (bin (fxand base-bin 255)))
+  ;; Scans all binary-loss features in ascending order.
+  (def- scan-bin-all ((v &f64-vec) (cfg &f64-vec) (dim i64) (j i64) (best Cut)) -> Cut
+    (if (fx= j dim) best
+      (let* ((off (fx* 768 j)) (end (fx+ off 765)) (gain (cut-gain best))
+             (bo (scan-feature v cfg off end 0.0 0.0 0.0 gain -1))
+             (next (if (fx>= bo 0)
+                     (let ((w (bin-win v cfg off bo 0.0 0.0 0.0)))
+                       (make-cut (car w) j (fx/ (fx- bo off) 3) (cdr w) 0.0))
+                     best)))
+        (scan-bin-all v cfg dim (fx+ j 1) next))))
+
+  ;; 100% branchless 5-GPR zero-spill root partition into ids[0..rows) (hb = (base << 32) | (hi << 8) | bin, ab = (a << 24) | b0).
+  (def- divide-root-ws ((ids !i32-vec) (bs u8-vec) (i i64) (ab i64) (hb i64)) -> !i32-vec
+    (let ((hi (fxand (fxshr hb 8) 16777215)))
+      (if (fx>= i hi) ids
+        (let* ((base (fxshr hb 32)) (bin (fxand hb 255))
+               (gl (fx<= (u8-vec-ref bs (fx+ base i)) bin))
+               (pos (if gl (fxshr ab 24) (fxand ab 16777215))))
+          (divide-root-ws (i32-vec-set ids pos i) bs (fx+ i 1) (fx+ ab (if gl 16777216 1)) hb)))))
+
+  ;; 100% branchless 6-GPR 2-wide zero-spill ping-pong partition inside unified ids buffer (hides L2 read latency).
+  ;; hb = (base << 32) | (hi << 8) | bin, ab = (a << 24) | b0.
+  (def- divide-ws ((ids !i32-vec) (bs u8-vec) (i i64) (ab i64) (hb i64)) -> !i32-vec
+    (let ((hi (fxand (fxshr hb 8) 16777215)) (base (fxshr hb 32)) (bin (fxand hb 255)))
       (cond
         ((fx<= (fx+ i 2) hi)
-         (if (fx<= (u8-vec-ref bs (fx+ base i)) bin)
-           (let (((w0 !i32-vec) (i32-vec-set out a i)))
-             (if (fx<= (u8-vec-ref bs (fx+ base (fx+ i 1))) bin)
-               (divide-root (i32-vec-set w0 (fx+ a 1) (fx+ i 1)) bs base-bin (fx+ i 2) hi (fx+ a 2) b0)
-               (divide-root (i32-vec-set w0 b0 (fx+ i 1)) bs base-bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))))
-           (let (((w0 !i32-vec) (i32-vec-set out b0 i)))
-             (if (fx<= (u8-vec-ref bs (fx+ base (fx+ i 1))) bin)
-               (divide-root (i32-vec-set w0 a (fx+ i 1)) bs base-bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))
-               (divide-root (i32-vec-set w0 (fx+ b0 1) (fx+ i 1)) bs base-bin (fx+ i 2) hi a (fx+ b0 2))))))
-        ((fx= i hi) out)
-        (t (if (fx<= (u8-vec-ref bs (fx+ base i)) bin)
-             (divide-root (i32-vec-set out a i) bs base-bin (fx+ i 1) hi (fx+ a 1) b0)
-             (divide-root (i32-vec-set out b0 i) bs base-bin (fx+ i 1) hi a (fx+ b0 1)))))))
+         (let* ((r0 (i32-vec-ref ids i)) (r1 (i32-vec-ref ids (fx+ i 1)))
+                (g0 (fx<= (u8-vec-ref bs (fx+ base r0)) bin))
+                (g1 (fx<= (u8-vec-ref bs (fx+ base r1)) bin))
+                (p0 (if g0 (fxshr ab 24) (fxand ab 16777215)))
+                (ab1 (fx+ ab (if g0 16777216 1)))
+                (p1 (if g1 (fxshr ab1 24) (fxand ab1 16777215)))
+                ((w0 !i32-vec) (i32-vec-set ids p0 r0)))
+           (divide-ws (i32-vec-set w0 p1 r1) bs (fx+ i 2) (fx+ ab1 (if g1 16777216 1)) hb)))
+        ((fx>= i hi) ids)
+        (t (let* ((r (i32-vec-ref ids i))
+                  (gl (fx<= (u8-vec-ref bs (fx+ base r)) bin))
+                  (pos (if gl (fxshr ab 24) (fxand ab 16777215))))
+             (divide-ws (i32-vec-set ids pos r) bs (fx+ i 1) (fx+ ab (if gl 16777216 1)) hb))))))
 
-  ;; Stable partition into [0, left) and [left, size) 2-wide keeping i/hi separate for #505 BCE on ids[i] (param 0 enables __pwf).
-  (def- divide ((out !i32-vec) (bs u8-vec) (ids i32-vec) (base-bin i64) (i i64) (hi i64) (a i64) (b0 i64)) -> i32-vec
-    (let ((base (fxshr base-bin 8)) (bin (fxand base-bin 255)))
-      (cond
-        ((fx<= (fx+ i 2) hi)
-         (let ((r0 (i32-vec-ref ids i)) (r1 (i32-vec-ref ids (fx+ i 1))))
-           (if (fx<= (u8-vec-ref bs (fx+ base r0)) bin)
-             (let (((w0 !i32-vec) (i32-vec-set out a r0)))
-               (if (fx<= (u8-vec-ref bs (fx+ base r1)) bin)
-                 (divide (i32-vec-set w0 (fx+ a 1) r1) bs ids base-bin (fx+ i 2) hi (fx+ a 2) b0)
-                 (divide (i32-vec-set w0 b0 r1) bs ids base-bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))))
-             (let (((w0 !i32-vec) (i32-vec-set out b0 r0)))
-               (if (fx<= (u8-vec-ref bs (fx+ base r1)) bin)
-                 (divide (i32-vec-set w0 a r1) bs ids base-bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))
-                 (divide (i32-vec-set w0 (fx+ b0 1) r1) bs ids base-bin (fx+ i 2) hi a (fx+ b0 2)))))))
-        ((fx= i hi) out)
-        (t (let ((r (i32-vec-ref ids i)))
-             (if (fx<= (u8-vec-ref bs (fx+ base r)) bin)
-               (divide (i32-vec-set out a r) bs ids base-bin (fx+ i 1) hi (fx+ a 1) b0)
-               (divide (i32-vec-set out b0 r) bs ids base-bin (fx+ i 1) hi a (fx+ b0 1))))))))
+  ;; 100% branchless 6-GPR partition into a fresh vector for binary-loss trees.
+  (def- divide-bin ((out !i32-vec) (bs u8-vec) (ids i32-vec) (i i64) (ab i64) (hb i64)) -> i32-vec
+    (let ((hi (fxand (fxshr hb 8) 16777215)))
+      (if (fx>= i hi) out
+        (let* ((base (fxshr hb 32)) (bin (fxand hb 255))
+               (r (i32-vec-ref ids i))
+               (gl (fx<= (u8-vec-ref bs (fx+ base r)) bin))
+               (pos (if gl (fxshr ab 24) (fxand ab 16777215))))
+          (divide-bin (i32-vec-set out pos r) bs ids (fx+ i 1) (fx+ ab (if gl 16777216 1)) hb)))))
 
-  ;; Calculates the regularized Newton leaf value, storing the leaf's row slice for training score writes.
-  (def- leaf-value ((g f64) (h f64) (lambda2 f64) (ids i32-vec) (lo i64) (hi i64)) -> Node
-    (let* ((d (f64+ h lambda2)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
-      (Leaf w ids lo hi)))
-
-  ;; Zeroes and fills a node's histogram in row-major order, returning a uniquely owned !f64-vec for in-place subtraction.
-  (def- fresh-hist ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (is-root bool)) -> !f64-vec
-    (let* ((dim (train-dim ctx)) (bs (b/bins-row-ids (train-bins ctx))) (gh (train-gh ctx)))
-      (if (train-binary ctx)
-        (let (((v !f64-vec) (f64-vec-make (fx* dim 768) 0.0)))
-          (if (fx= dim 16) (hist-bin-16 v bs ids gh lo hi 1.0)
-            (hist-bin-gen v bs ids gh dim lo hi 1.0)))
-        (let (((v !f64-vec) (f64-vec-make (fx* dim 512) 0.0)))
-          (cond
-            (is-root (hist-reg-root-cols! v (b/bins-ids (train-bins ctx)) gh 0 dim (train-rows ctx) 1.0))
-            ((fx= dim 16) (hist-reg-16 v bs ids gh lo hi 1.0))
-            (t (hist-reg-gen v bs ids gh dim lo hi 1.0)))))))
-
-  ;; Builds the node's invariant scan config vector including G^2/S and folded AM-GM rounding cushion.
-  (def- node-cfg ((ctx Train) (size i64) (g f64) (h f64)) -> f64-vec
-    (let* ((opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
-           (cnt (f64 size)) (ml (f64 (gbdtoptions-min-leaf opts)))
-           (base (f64+ (newton-score g h lam) (gbdtoptions-gamma opts)))
-           (s (f64+ cnt (f64+ lam lam))) (dmin (f64+ ml lam))
-           (base0 (if (f64> s 0.0) (f64* g (f64/ g s)) 0.0))
-           (m0 (f64* (f64 (train-rows ctx)) (train-max-grad ctx)))
-           (ag (n/abs g)) (m (if (f64> ag m0) ag m0))
-           (dprod (f64* dmin (f64- s dmin)))
-           (cdiv (if (f64> dprod 0.0) (f64/ (f64* 2.0e-22 (f64* m m)) dprod) 0.0)))
-      (make-scan-cfg g h lam base ml (f64- cnt ml) base0 cdiv)))
-
-  ;; A subtraction can perturb G but not the exact integer counts. Bound each cumulative G delta by
-  ;; a linear multiple of a worst-case n*n*max(|g|)*1e-15, including parent, child and reduction roundoff.
-  ;; If this cannot certify the top gain (or separation from zero), fall back to the original row-ordered sum.
-  (def- certified? ((ctx Train) (cut Cut) (approx i64)) -> bool
-    (if (fx= approx 0) t
-      (let* ((m (train-max-grad ctx)) (err (f64* (f64 (fx* 4 (fx+ approx 1))) (train-sum-error ctx)))
-             (margin (f64* 32.0 (f64* (f64+ m err) err))))
-        (and (fx>= (cut-feature cut) 0) (f64> (f64- (cut-gain cut) (cut-runner-up cut)) margin)))))
-
-  ;; Zero-TLS-spill 6-GPR exact left/right gradient reduction (packs base_bin = (base << 8) | bin).
-  (def- split-reg-totals ((bs u8-vec) (ids i32-vec) (grad f64-vec) (base-bin i64)
-                          (i i64) (hi i64) (gl f64) (gr f64)) -> (pair f64 f64)
-    (if (fx= i hi) (cons gl gr)
+  ;; 100% branchless 6-GPR exact left/right gradient reduction for LeafPair (zero branch mispredictions).
+  (def- split-reg-totals ((bs u8-vec) (ids &i32-vec) (grad f64-vec) (base-bin i64)
+                          (i i64) (hi i64) (gl f64) (gr f64)) -> (values f64 f64)
+    (if (fx>= i hi) (values gl gr)
       (let* ((base (fxshr base-bin 8)) (bin (fxand base-bin 255))
-             (r (i32-vec-ref ids i)) (gv (f64-vec-ref grad r)))
-        (if (fx<= (u8-vec-ref bs (fx+ base r)) bin)
-          (split-reg-totals bs ids grad base-bin (fx+ i 1) hi (f64+ gl gv) gr)
-          (split-reg-totals bs ids grad base-bin (fx+ i 1) hi gl (f64+ gr gv))))))
+             (r (i32-vec-ref ids i)) (gv (f64-vec-ref grad r))
+             (go-l (fx<= (u8-vec-ref bs (fx+ base r)) bin)))
+        (split-reg-totals bs ids grad base-bin (fx+ i 1) hi
+          (f64+ gl (if go-l gv 0.0)) (f64+ gr (if go-l 0.0 gv))))))
 
-  ;; Freezes one split, using zero-alloc LeafPair when both children are guaranteed leaves and divide-root at the root.
-  (def- branch ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64) (hist !f64-vec)
-                (best Cut) (stride i64) (approx i64) (is-root bool)) -> Node
-    (let* ((size (fx- hi lo)) (a (cut-left-size best)) (b0 (fx- size a)) (f (cut-feature best))
-           (bin (cut-bin best)) (bins (train-bins ctx)) (base (fx* f (train-rows ctx)))
-           (base-bin (fxor (fxshl base 8) bin))
-           (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) bin))))
-      (if (and (fx= stride 2) (or (fx= depth 1) (fx<= budget 2)))
-        (let* ((lr (split-reg-totals (b/bins-ids bins) ids (train-gh ctx) base-bin lo hi 0.0 0.0))
-               (lam (gbdtoptions-lambda2 (train-opts ctx)))
-               (dl (f64+ (f64 a) lam)) (dr (f64+ (f64 b0) lam))
-               (wl (if (f64> dl 0.0) (f64/ (f64- 0.0 (car lr)) dl) 0.0))
-               (wr (if (f64> dr 0.0) (f64/ (f64- 0.0 (cdr lr)) dr) 0.0)))
-          (LeafPair f th bin wl wr ids lo hi))
-        (let* ((part (if is-root
-                       (divide-root (i32-vec-make size 0) (b/bins-ids bins) base-bin 0 size 0 a)
-                       (divide (i32-vec-make size 0) (b/bins-ids bins) ids base-bin lo hi 0 a)))
-               (next (fx- depth 1))
-               (children (if (and (fx= stride 2) (fx> depth 1) (fx> budget 2) (fx>= size 128)
-                                  (f64> (train-sum-error ctx) 0.0))
-                           (grow-paired ctx part a size hist next budget a b0 approx)
-                           (grow-unpaired ctx part a size next budget)))
-               (x (car children)) (y (cdr children))
-               (hx (height x)) (hy (height y)) (mh (fx+ 1 (if (fx> hx hy) hx hy))))
-          (Fork f th x y (fx+ 1 (fx+ (nodes x) (nodes y))) (fx+ (leaves x) (leaves y)) mh)))))
+  ;; 100% branchless root left/right gradient reduction (zero ids lookup).
+  (def- split-reg-totals-root ((bs u8-vec) (grad f64-vec) (base-bin i64)
+                               (i i64) (hi i64) (gl f64) (gr f64)) -> (values f64 f64)
+    (if (fx>= i hi) (values gl gr)
+      (let* ((base (fxshr base-bin 8)) (bin (fxand base-bin 255))
+             (gv (f64-vec-ref grad i)) (go-l (fx<= (u8-vec-ref bs (fx+ base i)) bin)))
+        (split-reg-totals-root bs grad base-bin (fx+ i 1) hi
+          (f64+ gl (if go-l gv 0.0)) (f64+ gr (if go-l 0.0 gv))))))
 
-  ;; Fills only the smaller child from scratch and subtracts in place into parent (zero large-child allocation).
-  (def- grow-paired ((ctx Train) (part i32-vec) (mid i64) (size i64) (parent !f64-vec)
-                     (depth i64) (budget i64) (a i64) (b i64) (approx i64)) -> (pair Node Node)
-    (if (fx<= a b)
-      (let* (((small !f64-vec) (fresh-hist ctx part 0 mid nil))
-             ((large !f64-vec) (f64-vec-axpy -1.0 small parent))
-             (x (grow ctx part 0 mid depth (fx- budget 1) small 0 nil)))
-        (cons x (grow ctx part mid size depth (fx- budget (leaves x)) large (fx+ approx 1) nil)))
-      (let* (((small !f64-vec) (fresh-hist ctx part mid size nil))
-             ((large !f64-vec) (f64-vec-axpy -1.0 small parent))
-             (x (grow ctx part 0 mid depth (fx- budget 1) large (fx+ approx 1) nil)))
-        (cons x (grow ctx part mid size depth (fx- budget (leaves x)) small 0 nil)))))
-
-  ;; Uses direct sums for small nodes and logistic Hessians.
-  (def- grow-unpaired ((ctx Train) (part i32-vec) (mid i64) (size i64) (depth i64) (budget i64)) -> (pair Node Node)
-    (let ((x (grow ctx part 0 mid depth (fx- budget 1) (f64-vec-make 0 0.0) 0 nil)))
-      (cons x (grow ctx part mid size depth (fx- budget (leaves x)) (f64-vec-make 0 0.0) 0 nil))))
-
-  ;; Retains exact split and leaf reductions, threading hint linearly for in-place sibling subtraction.
-  (def- grow ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64)
-              (hint !f64-vec) (approx i64) (is-root bool)) -> Node
-    (let* ((size (fx- hi lo)) (opts (train-opts ctx)) (lambda2 (gbdtoptions-lambda2 opts))
-           (bin (train-binary ctx))
-           (tot (if bin (totals-bin ids (train-gh ctx) lo hi 0.0 0.0)
-                  (cons (if is-root (totals-reg-root (train-gh ctx) 0 size 0.0)
-                          (totals-reg ids (train-gh ctx) lo hi 0.0)) (f64 size))))
-           (g (car tot)) (h (cdr tot)))
-      (if (or (fx= depth 0) (fx<= budget 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
-        (leaf-value g h lambda2 ids lo hi)
-        (let* ((stride (if bin 3 2)) (cfg (node-cfg ctx size g h)) (b0 (if bin 0.0 (f64-vec-ref cfg 3)))
-               (fast-ok (and (not bin)
-                          (f64< (f64+ h lambda2) 1e60)
-                          (f64< (n/abs g) 1e60)
-                          (f64< (f64* (f64 (train-rows ctx)) (train-max-grad ctx)) 1e60)))
-               ((hist !f64-vec) (if (fx= (f64-vec-len hint) 0) (fresh-hist ctx ids lo hi is-root) hint))
-               (best (scan-multi hist cfg (train-dim ctx) stride 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0) fast-ok)))
-          (cond
-            ((not (certified? ctx best approx)) (grow ctx ids lo hi depth budget (f64-vec-make 0 0.0) 0 is-root))
-            ((fx< (cut-feature best) 0) (leaf-value g h lambda2 ids lo hi))
-            (t (branch ctx ids lo hi depth budget hist best stride approx is-root)))))))
-
-  ;; Bounds every row gradient in a dense 1-lane regression vector before allowing subtraction.
-  (def- max-grad-dense ((g f64-vec) (i i64) (size i64) (m f64)) -> f64
-    (if (fx= i size) m
-      (let* ((v (f64-vec-ref g i)) (j (fx+ i 1)))
-        (cond ((not (f64= v v)) v) ((f64> v m) (max-grad-dense g j size v))
-          ((f64< v (f64- 0.0 m)) (max-grad-dense g j size (f64- 0.0 v)))
-          (t (max-grad-dense g j size m))))))
-
-  ;; Extracts every odd-stride gradient from legacy interleaved [g, h] buffers into a dense vector (param 0 enables __pwf).
-  (def- extract-grad ((v !f64-vec) (gh f64-vec) (i i64) (rows i64)) -> f64-vec
-    (if (fx= i rows) v (extract-grad (f64-vec-set v i (f64-vec-ref gh (fx* i 2))) gh (fx+ i 1) rows)))
-
-  ;; Writes one leaf's weight directly into delta[ids[lo..hi)] (param 0 delta enables __pwf).
-  (def- fill-leaf-delta ((delta !f64-vec) (ids i32-vec) (i i64) (hi i64) (w f64)) -> !f64-vec
-    (if (fx= i hi) delta
+  ;; Writes one leaf's weight directly into delta[ids[i..hi)] (param 0 enables __pwf).
+  (def- fill-leaf-delta ((delta !f64-vec) (ids &i32-vec) (i i64) (hi i64) (w f64)) -> !f64-vec
+    (if (fx>= i hi) delta
       (fill-leaf-delta (f64-vec-set delta (i32-vec-ref ids i) w) ids (fx+ i 1) hi w)))
 
-  ;; Zero-TLS-spill 6-GPR 2-wide leaf-pair delta writer (packs base_bin = (base << 8) | bin, param 0 enables __pwf).
-  (def- fill-pair-delta ((delta !f64-vec) (bs u8-vec) (ids i32-vec) (base-bin i64)
+  ;; Writes a root leaf's weight directly into delta[0..hi) in 8-wide ZMM.
+  (def- fill-root-delta ((delta !f64-vec) (i i64) (hi i64) (w f64)) -> !f64-vec
+    (if (fx>= i hi) delta (fill-root-delta (f64-vec-set delta i w) (fx+ i 1) hi w)))
+
+  ;; Zero-TLS-spill 6-GPR 2-wide leaf-pair delta writer (param 0 enables __pwf).
+  (def- fill-pair-delta ((delta !f64-vec) (bs u8-vec) (ids &i32-vec) (base-bin i64)
                          (i i64) (hi i64) (wl f64) (wr f64)) -> !f64-vec
     (let ((base (fxshr base-bin 8)) (bin (fxand base-bin 255)))
       (cond
@@ -605,139 +513,283 @@
                 (w1 (if (fx<= (u8-vec-ref bs (fx+ base r1)) bin) wl wr))
                 ((d1 !f64-vec) (f64-vec-set delta r0 w0)))
            (fill-pair-delta (f64-vec-set d1 r1 w1) bs ids base-bin (fx+ i 2) hi wl wr)))
-        ((fx= i hi) delta)
-        (t (let* ((r (i32-vec-ref ids i))
-                  (w (if (fx<= (u8-vec-ref bs (fx+ base r)) bin) wl wr)))
+        ((fx>= i hi) delta)
+        (t (let* ((r (i32-vec-ref ids i)) (w (if (fx<= (u8-vec-ref bs (fx+ base r)) bin) wl wr)))
              (fill-pair-delta (f64-vec-set delta r w) bs ids base-bin (fx+ i 1) hi wl wr))))))
 
-  ;; Populates training-row predictions for the entire tree directly from leaf partitions (zero tree-scores).
-  (def- fill-delta ((delta !f64-vec) (x Node) (bs u8-vec) (rows i64)) -> !f64-vec
-    (match x
-      ((Leaf w ids lo hi) (fill-leaf-delta delta ids lo hi w))
-      ((LeafPair f _ bin wl wr ids lo hi) (fill-pair-delta delta bs ids (fxor (fxshl (fx* f rows) 8) bin) lo hi wl wr))
-      ((Fork _ _ l r _ _ _) (fill-delta (fill-delta delta l bs rows) r bs rows))))
-
-  ;; Packs preorder split words (feature + right*4096, or -1 for leaf) directly from the temporary tree.
-  (def- pack-splits ((splits !i32-vec) (x Node) (i i64)) -> !i32-vec
-    (match x
-      ((Leaf _ _ _ _) (i32-vec-set splits i -1))
-      ((LeafPair f _ _ _ _ _ _ _)
-       (let* (((s1 !i32-vec) (i32-vec-set splits i (fx+ f (fx* (fx+ i 2) 4096))))
-              ((s2 !i32-vec) (i32-vec-set s1 (fx+ i 1) -1)))
-         (i32-vec-set s2 (fx+ i 2) -1)))
-      ((Fork f _ l r _ _ _)
-       (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
-              ((s1 !i32-vec) (i32-vec-set splits i (fx+ f (fx* ri 4096))))
-              ((s2 !i32-vec) (pack-splits s1 l li)))
-         (pack-splits s2 r ri)))))
-
-  ;; Packs preorder split thresholds and leaf weights directly from the temporary tree.
-  (def- pack-vals ((vals !f64-vec) (x Node) (i i64)) -> !f64-vec
-    (match x
-      ((Leaf w _ _ _) (f64-vec-set vals i w))
-      ((LeafPair _ th _ wl wr _ _ _)
-       (let* (((v1 !f64-vec) (f64-vec-set vals i th))
-              ((v2 !f64-vec) (f64-vec-set v1 (fx+ i 1) wl)))
-         (f64-vec-set v2 (fx+ i 2) wr)))
-      ((Fork _ th l r _ _ _)
-       (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
-              ((v1 !f64-vec) (f64-vec-set vals i th))
-              ((v2 !f64-vec) (pack-vals v1 l li)))
-         (pack-vals v2 r ri)))))
-
-  ;; Fills a padded complete-binary-tree feature table for depth <= 6 (leaf subtrees pad with feature 0).
-  (def- fill-cfeats ((cf !i32-vec) (x Node) (slot i64) (rem i64)) -> !i32-vec
-    (if (fx= rem 0) cf
-      (match x
-        ((Leaf _ _ _ _) cf)
-        ((LeafPair f _ _ _ _ _ _ _) (i32-vec-set cf slot f))
-        ((Fork f _ l r _ _ _)
-         (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
-                ((c1 !i32-vec) (i32-vec-set cf slot f))
-                ((c2 !i32-vec) (fill-cfeats c1 l ls (fx- rem 1))))
-           (fill-cfeats c2 r rs (fx- rem 1)))))))
+  ;; Writes a root LeafPair's predictions directly into delta[0..hi).
+  (def- fill-pair-delta-root ((delta !f64-vec) (bs u8-vec) (base-bin i64)
+                              (i i64) (hi i64) (wl f64) (wr f64)) -> !f64-vec
+    (if (fx>= i hi) delta
+      (let* ((base (fxshr base-bin 8)) (bin (fxand base-bin 255))
+             (w (if (fx<= (u8-vec-ref bs (fx+ base i)) bin) wl wr)))
+        (fill-pair-delta-root (f64-vec-set delta i w) bs base-bin (fx+ i 1) hi wl wr))))
 
   ;; Propagates a leaf weight down to every complete-tree leaf slot inside its padded subtree.
   (def- pad-cvals ((cv !f64-vec) (slot i64) (rem i64) (w f64)) -> !f64-vec
     (if (fx= rem 0) (f64-vec-set cv slot w)
-      (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
+      (let* ((ls (fx+ (fxshl slot 1) 1)) (rs (fx+ ls 1))
              ((v1 !f64-vec) (pad-cvals cv ls (fx- rem 1) w)))
         (pad-cvals v1 rs (fx- rem 1) w))))
 
-  ;; Fills complete-binary-tree thresholds (internal slots) and leaf weights (bottom row) for depth <= 6.
-  (def- fill-cvals ((cv !f64-vec) (x Node) (slot i64) (rem i64)) -> !f64-vec
-    (match x
-      ((Leaf w _ _ _) (pad-cvals cv slot rem w))
-      ((LeafPair _ th _ wl wr _ _ _)
-       (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
-              ((v1 !f64-vec) (f64-vec-set cv slot th))
-              ((v2 !f64-vec) (pad-cvals v1 ls (fx- rem 1) wl)))
-         (pad-cvals v2 rs (fx- rem 1) wr)))
-      ((Fork _ th l r _ _ _)
-       (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
-              ((v1 !f64-vec) (f64-vec-set cv slot th))
-              ((v2 !f64-vec) (fill-cvals v1 l ls (fx- rem 1))))
-         (fill-cvals v2 r rs (fx- rem 1))))))
+  ;; Pushes one explicit stack frame (10 i32s) at ids[f..f+9] for iterative regression tree growth.
+  (def- push-frame ((ids !i32-vec) (f i64) (lo i64) (hi i64) (depth i64) (bank i64)
+                    (hslot i64) (fslot i64) (approx i64) (pnid i64) (cslot i64) (crem i64)) -> !i32-vec
+    (let* (((w0 !i32-vec) (i32-vec-set (i32-vec-set ids f lo) (fx+ f 1) hi))
+           ((w1 !i32-vec) (i32-vec-set (i32-vec-set w0 (fx+ f 2) depth) (fx+ f 3) bank))
+           ((w2 !i32-vec) (i32-vec-set (i32-vec-set w1 (fx+ f 4) hslot) (fx+ f 5) fslot))
+           ((w3 !i32-vec) (i32-vec-set (i32-vec-set w2 (fx+ f 6) approx) (fx+ f 7) pnid)))
+      (i32-vec-set (i32-vec-set w3 (fx+ f 8) cslot) (fx+ f 9) crem)))
 
-  ;; Packages a grown tree padded to target depth pad-d (when 1 <= pad-d <= 6) and fills delta in place.
-  (def- finalize-tree ((root Node) (bs u8-vec) (rows i64) (pad-d i64) (delta !f64-vec)) -> (pair BuiltTree f64-vec)
-    (let* ((sz (nodes root))
-           (splits (pack-splits (i32-vec-make sz 0) root 0))
-           (vals (pack-vals (f64-vec-make sz 0.0) root 0))
-           (use-c (and (fx> pad-d 0) (fx<= pad-d 6)))
-           (intern (if use-c (fx- (fxshl 1 pad-d) 1) 0))
-           (total (if use-c (fx- (fxshl 1 (fx+ pad-d 1)) 1) 0))
-           (cfeats (if use-c (fill-cfeats (i32-vec-make intern 0) root 0 pad-d) (i32-vec-make 0 0)))
-           (cvals (if use-c (fill-cvals (f64-vec-make total 0.0) root 0 pad-d) (f64-vec-make 0 0.0)))
-           (d-out (fill-delta delta root bs rows)))
-      (cons (make-builttree splits vals cfeats cvals (if use-c pad-d -1)) d-out)))
+  ;; Patches parent's preorder right-child offset when popping a right sibling (pnid >= 0).
+  (def- patch-right ((splits !i32-vec) (pnid i64) (nid i64)) -> !i32-vec
+    (if (fx< pnid 0) splits
+      (let ((feat (i32-vec-ref splits pnid)))
+        (i32-vec-set splits pnid (fx+ feat (fxshl nid 12))))))
 
-  ;; Fits one regression tree from dense 1-lane gradients and writes exact training-row predictions into delta.
+  ;; Certifies a subtracted histogram split against worst-case cumulative roundoff.
+  (def- certified? ((ctx Train) (cut Cut) (approx i64)) -> bool
+    (if (fx= approx 0) t
+      (let* ((m (train-max-grad ctx)) (err (f64* (f64 (fx* 4 (fx+ approx 1))) (train-sum-error ctx)))
+             (margin (f64* 32.0 (f64* (f64+ m err) err))))
+        (and (fx>= (cut-feature cut) 0) (f64> (f64- (cut-gain cut) (cut-runner-up cut)) margin)))))
+
+  ;; Writes a single regression leaf's delta slice without mutual tail recursion (keeps grow-reg-iter O(1) Wasm32 stack).
+  (def- write-leaf-delta ((delta !f64-vec) (ids &i32-vec) (bank i64) (rows i64) (lo i64) (hi i64) (w f64)) -> !f64-vec
+    (if (fx= bank 0) (fill-root-delta delta 0 (fx- hi lo) w)
+      (let ((boff (if (fx= bank 2) rows 0)))
+        (fill-leaf-delta delta ids (fx+ boff lo) (fx+ boff hi) w))))
+
+  ;; Zero-alloc strictly self-tail-recursive iterative regression tree grower (O(1) Wasm32 stack for arbitrary leaves).
+  (def- grow-reg-iter ((ctx Train) (hpool !f64-vec) (ids !i32-vec) (delta !f64-vec) (cfg !f64-vec)
+                       (splits !i32-vec) (vals !f64-vec) (cf !i32-vec) (cv !f64-vec)
+                       (sp i64) (nid i64) (rem-l i64) (pad-d i64)) -> (pair BuiltTree f64-vec)
+    (if (fx<= sp 0)
+      (cons (make-builttree (trim-i32 (i32-vec-make nid 0) splits 0 nid)
+              (trim-f64 (f64-vec-make nid 0.0) vals 0 nid) cf cv (if (fx> pad-d 0) pad-d -1))
+        delta)
+      (let* ((rows (train-rows ctx))
+             (dim (train-dim ctx))
+             (hsz (fxshl dim 9))
+             (nsp (fx- sp 1))
+             (foff (fx+ (fxshl rows 1) (fx* nsp 10)))
+             (lo (i32-vec-ref ids foff))
+             (hi (i32-vec-ref ids (fx+ foff 1)))
+             (depth (i32-vec-ref ids (fx+ foff 2)))
+             (bank (i32-vec-ref ids (fx+ foff 3)))
+             (hslot (i32-vec-ref ids (fx+ foff 4)))
+             (fslot (i32-vec-ref ids (fx+ foff 5)))
+             (approx (i32-vec-ref ids (fx+ foff 6)))
+             (pnid (i32-vec-ref ids (fx+ foff 7)))
+             (cslot (i32-vec-ref ids (fx+ foff 8)))
+             (crem (i32-vec-ref ids (fx+ foff 9)))
+             ((s0 !i32-vec) (patch-right splits pnid nid))
+             (size (fx- hi lo))
+             (avail (fx- rem-l nsp))
+             (opts (train-opts ctx))
+             (lam (gbdtoptions-lambda2 opts))
+             (boff (if (fx= bank 2) rows 0))
+             (is-root (fx= bank 0))
+             (g (if is-root (totals-reg-root (train-gh ctx) 0 size 0.0)
+                  (totals-reg ids (train-gh ctx) (fx+ boff lo) (fx+ boff hi) 0.0))))
+        (if (or (fx= depth 0) (fx<= avail 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
+          (let* ((d (f64+ (f64 size) lam)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0))
+                 ((d1 !f64-vec) (write-leaf-delta delta ids bank rows lo hi w))
+                 ((cv1 !f64-vec) (if (fx> pad-d 0) (pad-cvals cv cslot crem w) cv)))
+            (grow-reg-iter ctx hpool ids d1 cfg (i32-vec-set s0 nid -1) (f64-vec-set vals nid w) cf cv1 nsp (fx+ nid 1) (fx- rem-l 1) pad-d))
+          (let* ((h (f64 size))
+                 ((cfg1 !f64-vec) (fill-scan-cfg! cfg ctx size g h))
+                 (b0 (f64-vec-ref cfg1 3))
+                 (fast-ok (and (f64< (f64+ h lam) 1e60) (f64< (n/abs g) 1e60)
+                            (f64< (f64* (f64 rows) (train-max-grad ctx)) 1e60)))
+                 (cur-slot (if (fx< hslot 0) fslot hslot))
+                 (nfree (if (fx< hslot 0) (fx+ fslot 1) fslot))
+                 (hbase (fx* cur-slot hsz))
+                 ((hp1 !f64-vec) (if (fx< hslot 0)
+                                   (fill-reg-slot! hpool ctx ids (fx+ boff lo) (fx+ boff hi) is-root hbase)
+                                   hpool))
+                 (best0 (scan-reg-all hp1 cfg1 (f64-vec-make 520 0.0) (f64-vec-make 256 0.0)
+                          hbase dim 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0) fast-ok)))
+            (cond
+              ((not (certified? ctx best0 approx))
+               (let* (((hp2 !f64-vec) (fill-reg-slot! hp1 ctx ids (fx+ boff lo) (fx+ boff hi) is-root hbase))
+                      ((ids1 !i32-vec) (push-frame ids foff lo hi depth bank cur-slot nfree 0 -1 cslot crem)))
+                 (grow-reg-iter ctx hp2 ids1 delta cfg1 s0 vals cf cv sp nid rem-l pad-d)))
+              ((fx< (cut-feature best0) 0)
+               (let* ((d (f64+ h lam)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0))
+                      ((d1 !f64-vec) (write-leaf-delta delta ids bank rows lo hi w))
+                      ((cv1 !f64-vec) (if (fx> pad-d 0) (pad-cvals cv cslot crem w) cv)))
+                 (grow-reg-iter ctx hp1 ids d1 cfg1 (i32-vec-set s0 nid -1) (f64-vec-set vals nid w) cf cv1 nsp (fx+ nid 1) (fx- rem-l 1) pad-d)))
+              (t
+               (let* ((f (cut-feature best0)) (bin (cut-bin best0)) (a (cut-left-size best0)) (b (fx- size a))
+                      (bins (train-bins ctx)) (base (fx* f rows)) (base-bin (fxor (fxshl base 8) bin))
+                      (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) bin)))
+                      (bs-col (b/bins-ids bins)))
+                 (if (or (fx= depth 1) (fx<= avail 2))
+                   (bind ((gl f64) (gr f64))
+                     (if is-root (split-reg-totals-root bs-col (train-gh ctx) base-bin 0 size 0.0 0.0)
+                       (split-reg-totals bs-col ids (train-gh ctx) base-bin (fx+ boff lo) (fx+ boff hi) 0.0 0.0))
+                     (let* ((dl (f64+ (f64 a) lam)) (dr (f64+ (f64 b) lam))
+                            (wl (if (f64> dl 0.0) (f64/ (f64- 0.0 gl) dl) 0.0))
+                            (wr (if (f64> dr 0.0) (f64/ (f64- 0.0 gr) dr) 0.0))
+                            ((d1 !f64-vec)
+                             (if is-root (fill-pair-delta-root delta bs-col base-bin 0 size wl wr)
+                               (fill-pair-delta delta bs-col ids base-bin (fx+ boff lo) (fx+ boff hi) wl wr)))
+                            ((s1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s0 nid (fx+ f (fxshl (fx+ nid 2) 12)))
+                                                          (fx+ nid 1) -1) (fx+ nid 2) -1))
+                            ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set vals nid th) (fx+ nid 1) wl) (fx+ nid 2) wr))
+                            ((cf1 !i32-vec) (if (and (fx> pad-d 0) (fx> crem 0)) (i32-vec-set cf cslot f) cf))
+                            ((cv1 !f64-vec)
+                             (if (and (fx> pad-d 0) (fx> crem 0))
+                               (let* ((ls (fx+ (fxshl cslot 1) 1)) (rs (fx+ ls 1))
+                                      ((u0 !f64-vec) (f64-vec-set cv cslot th))
+                                      ((u1 !f64-vec) (pad-cvals u0 ls (fx- crem 1) wl)))
+                                 (pad-cvals u1 rs (fx- crem 1) wr))
+                               cv)))
+                       (grow-reg-iter ctx hp1 ids d1 cfg1 s1 v1 cf1 cv1 nsp (fx+ nid 3) (fx- rem-l 2) pad-d)))
+                   (let* ((nbank (if (fx= bank 1) 2 1)) (dboff (if (fx= nbank 2) rows 0))
+                          (mid (fx+ lo a)) (ab0 (fxor (fxshl (fx+ dboff lo) 24) (fx+ dboff mid)))
+                          ((ids1 !i32-vec)
+                           (if is-root (divide-root-ws ids bs-col 0 ab0 (fxor (fxshl base 32) (fxor (fxshl size 8) bin)))
+                             (divide-ws ids bs-col (fx+ boff lo) ab0 (fxor (fxshl base 32) (fxor (fxshl (fx+ boff hi) 8) bin)))))
+                          ((s1 !i32-vec) (i32-vec-set s0 nid f))
+                          ((v1 !f64-vec) (f64-vec-set vals nid th))
+                          ((cf1 !i32-vec) (if (and (fx> pad-d 0) (fx> crem 0)) (i32-vec-set cf cslot f) cf))
+                          ((cv1 !f64-vec) (if (and (fx> pad-d 0) (fx> crem 0)) (f64-vec-set cv cslot th) cv))
+                          (ls (fx+ (fxshl cslot 1) 1)) (rs (fx+ ls 1))
+                          (ncrem (if (fx> crem 0) (fx- crem 1) 0)) (ndepth (fx- depth 1))
+                          (paired (and (fx> depth 1) (fx> avail 2) (fx>= size 128) (f64> (train-sum-error ctx) 0.0))))
+                     (if paired
+                       (if (fx<= a b)
+                         (let* ((sbase (fx* nfree hsz))
+                                ((hp2 !f64-vec) (fill-reg-slot! hp1 ctx ids1 (fx+ dboff lo) (fx+ dboff mid) nil sbase))
+                                ((hp3 !f64-vec) (sub-pool! hp2 hbase sbase 0 hsz))
+                                ((ids2 !i32-vec) (push-frame ids1 foff mid hi ndepth nbank cur-slot nfree (fx+ approx 1) nid rs ncrem))
+                                ((ids3 !i32-vec) (push-frame ids2 (fx+ foff 10) lo mid ndepth nbank nfree (fx+ nfree 1) 0 -1 ls ncrem)))
+                           (grow-reg-iter ctx hp3 ids3 delta cfg1 s1 v1 cf1 cv1 (fx+ nsp 2) (fx+ nid 1) rem-l pad-d))
+                         (let* ((sbase (fx* nfree hsz))
+                                ((hp2 !f64-vec) (fill-reg-slot! hp1 ctx ids1 (fx+ dboff mid) (fx+ dboff hi) nil sbase))
+                                ((hp3 !f64-vec) (sub-pool! hp2 hbase sbase 0 hsz))
+                                ((ids2 !i32-vec) (push-frame ids1 foff mid hi ndepth nbank nfree (fx+ nfree 1) 0 nid rs ncrem))
+                                ((ids3 !i32-vec) (push-frame ids2 (fx+ foff 10) lo mid ndepth nbank cur-slot (fx+ nfree 1) (fx+ approx 1) -1 ls ncrem)))
+                           (grow-reg-iter ctx hp3 ids3 delta cfg1 s1 v1 cf1 cv1 (fx+ nsp 2) (fx+ nid 1) rem-l pad-d)))
+                       (let* (((ids2 !i32-vec) (push-frame ids1 foff mid hi ndepth nbank -1 nfree 0 nid rs ncrem))
+                              ((ids3 !i32-vec) (push-frame ids2 (fx+ foff 10) lo mid ndepth nbank -1 nfree 0 -1 ls ncrem)))
+                         (grow-reg-iter ctx hp1 ids3 delta cfg1 s1 v1 cf1 cv1 (fx+ nsp 2) (fx+ nid 1) rem-l pad-d)))))))))))))
+
+  ;; Bounds every row gradient in a dense 1-lane regression vector before allowing subtraction.
+  (def- max-grad-dense ((g f64-vec) (i i64) (size i64) (m f64)) -> f64
+    (if (fx= i size) m
+      (let* ((v (f64-vec-ref g i)) (j (fx+ i 1)))
+        (cond ((not (f64= v v)) v) ((f64> v m) (max-grad-dense g j size v))
+          ((f64< v (f64- 0.0 m)) (max-grad-dense g j size (f64- 0.0 v)))
+          (t (max-grad-dense g j size m))))))
+
+  ;; Extracts odd-stride gradients from legacy interleaved [g, h] buffers (param 0 enables __pwf).
+  (def- extract-grad ((v !f64-vec) (gh f64-vec) (i i64) (rows i64)) -> f64-vec
+    (if (fx= i rows) v (extract-grad (f64-vec-set v i (f64-vec-ref gh (fx* i 2))) gh (fx+ i 1) rows)))
+
+  ;; Fits one regression tree from dense 1-lane gradients using zero-alloc pooled workspaces and writes delta in place.
   (def build-tree-reg ((bins b/Bins) (grad f64-vec) (root-ids i32-vec) (rows i64) (dim i64)
                        (opts GBDTOptions) (delta !f64-vec)) -> (pair BuiltTree f64-vec)
     (let* ((m (max-grad-dense grad 0 rows 0.0))
            (err (if (and (f64> m 1e-140) (f64< m 1e145)) (f64* m (f64* 1e-15 (f64 (fx* rows rows)))) 0.0))
            (ctx (make-train bins grad rows dim opts nil err m))
-           (dmax (gbdtoptions-depth opts))
-           (root (grow ctx root-ids 0 rows dmax (gbdtoptions-leaves opts) (f64-vec-make 0 0.0) 0 t)))
-      (finalize-tree root (b/bins-ids bins) rows (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1) delta)))
+           (dmax (gbdtoptions-depth opts)) (lmax (gbdtoptions-leaves opts))
+           (pad-d (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1))
+           (use-c (fx> pad-d 0))
+           (max-n (fx+ (fxshl (if (fx< lmax rows) lmax rows) 1) 4))
+           (slots (fx+ dmax 2)) (hsz (fxshl dim 9))
+           ((hpool !f64-vec) (f64-vec-make (fx* slots hsz) 0.0))
+           ((ids0 !i32-vec) (i32-vec-make (fx+ (fxshl rows 1) 256) 0))
+           ((ids1 !i32-vec) (push-frame ids0 (fxshl rows 1) 0 rows dmax 0 -1 0 0 -1 0 (if use-c pad-d 0)))
+           ((cfg !f64-vec) (f64-vec-make 10 0.0))
+           ((splits !i32-vec) (i32-vec-make max-n 0)) ((vals !f64-vec) (f64-vec-make max-n 0.0))
+           ((cf !i32-vec) (i32-vec-make (if use-c (fx- (fxshl 1 pad-d) 1) 0) 0))
+           ((cv !f64-vec) (f64-vec-make (if use-c (fx- (fxshl 1 (fx+ pad-d 1)) 1) 0) 0.0)))
+      (grow-reg-iter ctx hpool ids1 delta cfg splits vals cf cv 1 0 lmax pad-d)))
+
+  ;; Recursive binary-loss tree grower (logistic Hessians).
+  (def- grow-bin ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64)) -> Node
+    (let* ((size (fx- hi lo)) (opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
+           (tot (totals-bin ids (train-gh ctx) lo hi 0.0 0.0)) (g (car tot)) (h (cdr tot))
+           (d (f64+ h lam)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
+      (if (or (fx= depth 0) (fx<= budget 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
+        (Leaf w ids lo hi)
+        (let* (((cfg !f64-vec) (fill-scan-cfg! (f64-vec-make 10 0.0) ctx size g h))
+               ((hist !f64-vec) (hist-bin-gen (f64-vec-make (fx* (train-dim ctx) 768) 0.0)
+                                  (b/bins-row-ids (train-bins ctx)) ids (train-gh ctx) (train-dim ctx) lo hi 1.0))
+               (best (scan-bin-all hist cfg (train-dim ctx) 0 (make-cut 0.0 -1 -1 0 0.0))))
+          (if (fx< (cut-feature best) 0) (Leaf w ids lo hi)
+            (let* ((f (cut-feature best)) (bin (cut-bin best)) (a (cut-left-size best))
+                   (bins (train-bins ctx)) (base (fx* f (train-rows ctx)))
+                   (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) bin)))
+                   (part (divide-bin (i32-vec-make size 0) (b/bins-ids bins) ids lo a
+                           (fxor (fxshl base 32) (fxor (fxshl hi 8) bin))))
+                   (x (grow-bin ctx part 0 a (fx- depth 1) (fx- budget 1)))
+                   (y (grow-bin ctx part a size (fx- depth 1) (fx- budget (leaves x)))))
+              (Fork f th x y (fx+ 1 (fx+ (nodes x) (nodes y))) (fx+ (leaves x) (leaves y)))))))))
+
+  ;; Packs binary-loss Node tree into preorder splits, vals, complete tables, and delta.
+  (def- pack-bin-splits ((s !i32-vec) (x Node) (i i64)) -> !i32-vec
+    (match x ((Leaf _ _ _ _) (i32-vec-set s i -1))
+      ((Fork f _ l r _ _) (let ((li (fx+ i 1)) (ri (fx+ (fx+ i 1) (nodes l))))
+                            (pack-bin-splits (pack-bin-splits (i32-vec-set s i (fx+ f (fxshl ri 12))) l li) r ri)))))
+
+  ;; Packs binary-loss Node tree thresholds/weights into preorder values.
+  (def- pack-bin-vals ((v !f64-vec) (x Node) (i i64)) -> !f64-vec
+    (match x ((Leaf w _ _ _) (f64-vec-set v i w))
+      ((Fork _ th l r _ _) (let ((li (fx+ i 1)) (ri (fx+ (fx+ i 1) (nodes l))))
+                             (pack-bin-vals (pack-bin-vals (f64-vec-set v i th) l li) r ri)))))
+
+  ;; Fills complete-tree feature table for binary-loss trees.
+  (def- fill-bin-cf ((cf !i32-vec) (x Node) (slot i64) (rem i64)) -> !i32-vec
+    (if (fx= rem 0) cf
+      (match x ((Leaf _ _ _ _) cf)
+        ((Fork f _ l r _ _) (let ((ls (fx+ (fxshl slot 1) 1)))
+                              (fill-bin-cf (fill-bin-cf (i32-vec-set cf slot f) l ls (fx- rem 1)) r (fx+ ls 1) (fx- rem 1)))))))
+
+  ;; Fills complete-tree thresholds/leaf values for binary-loss trees.
+  (def- fill-bin-cv ((cv !f64-vec) (x Node) (slot i64) (rem i64)) -> !f64-vec
+    (match x ((Leaf w _ _ _) (pad-cvals cv slot rem w))
+      ((Fork _ th l r _ _) (let ((ls (fx+ (fxshl slot 1) 1)))
+                             (fill-bin-cv (fill-bin-cv (f64-vec-set cv slot th) l ls (fx- rem 1)) r (fx+ ls 1) (fx- rem 1))))))
+
+  ;; Populates training-row predictions from binary-loss leaf slices.
+  (def- fill-bin-delta ((delta !f64-vec) (x Node)) -> !f64-vec
+    (match x ((Leaf w ids lo hi) (fill-leaf-delta delta ids lo hi w))
+      ((Fork _ _ l r _ _) (fill-bin-delta (fill-bin-delta delta l) r))))
 
   ;; Fits one binary-loss tree from interleaved [g, h] and writes exact training-row predictions into delta.
   (def build-tree-bin ((bins b/Bins) (gh f64-vec) (root-ids i32-vec) (rows i64) (dim i64)
                        (opts GBDTOptions) (delta !f64-vec)) -> (pair BuiltTree f64-vec)
     (let* ((ctx (make-train bins gh rows dim opts t 0.0 0.0))
-           (dmax (gbdtoptions-depth opts))
-           (root (grow ctx root-ids 0 rows dmax (gbdtoptions-leaves opts) (f64-vec-make 0 0.0) 0 t)))
-      (finalize-tree root (b/bins-ids bins) rows (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1) delta)))
+           (dmax (gbdtoptions-depth opts)) (pad-d (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1))
+           (use-c (fx> pad-d 0)) (root (grow-bin ctx root-ids 0 rows dmax (gbdtoptions-leaves opts)))
+           (sz (nodes root))
+           (cf (if use-c (fill-bin-cf (i32-vec-make (fx- (fxshl 1 pad-d) 1) 0) root 0 pad-d) (i32-vec-make 0 0)))
+           (cv (if use-c (fill-bin-cv (f64-vec-make (fx- (fxshl 1 (fx+ pad-d 1)) 1) 0.0) root 0 pad-d) (f64-vec-make 0 0.0))))
+      (cons (make-builttree (pack-bin-splits (i32-vec-make sz 0) root 0)
+              (pack-bin-vals (f64-vec-make sz 0.0) root 0) cf cv pad-d)
+        (fill-bin-delta delta root))))
 
-  ;; Freezes the tree into contiguous 4-lane records: [feature, cut/weight, left, right] for legacy callers.
-  (def- flatten ((v !f64-vec) (x Node) (i i64)) -> !f64-vec
-    (let ((off (fx* i 4)))
-      (match x
-        ((Leaf w _ _ _) (f64-vec-set (f64-vec-set v off -1.0) (fx+ off 1) w))
-        ((LeafPair f th _ wl wr _ _ _)
-         (let* ((li (fx+ i 1)) (ri (fx+ i 2)) (lo (fx* li 4)) (ro (fx* ri 4))
-                ((w0 !f64-vec) (f64-vec-set (f64-vec-set v off (f64 f)) (fx+ off 1) th))
-                ((w1 !f64-vec) (f64-vec-set (f64-vec-set w0 (fx+ off 2) (f64 li)) (fx+ off 3) (f64 ri)))
-                ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 lo -1.0) (fx+ lo 1) wl)))
-           (f64-vec-set (f64-vec-set w2 ro -1.0) (fx+ ro 1) wr)))
-        ((Fork f th l r _ _ _)
-         (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
-                ((w !f64-vec) (f64-vec-set (f64-vec-set v off (f64 f)) (fx+ off 1) th))
-                ((u !f64-vec) (f64-vec-set (f64-vec-set w (fx+ off 2) (f64 li)) (fx+ off 3) (f64 ri)))
-                ((buf !f64-vec) (flatten u l li)))
-           (flatten buf r ri))))))
+  ;; Converts a BuiltTree's preorder splits/vals into legacy 4-lane [feature, cut/weight, left, right] format.
+  (def- flatten-built ((v !f64-vec) (splits i32-vec) (vals f64-vec) (i i64) (sz i64)) -> f64-vec
+    (if (fx>= i sz) v
+      (let ((sp (i32-vec-ref splits i)) (val (f64-vec-ref vals i)) (off (fxshl i 2)))
+        (if (fx< sp 0)
+          (flatten-built (f64-vec-set (f64-vec-set v off -1.0) (fx+ off 1) val) splits vals (fx+ i 1) sz)
+          (let* (((w0 !f64-vec) (f64-vec-set (f64-vec-set v off (f64 (fxand sp 4095))) (fx+ off 1) val))
+                 ((w1 !f64-vec) (f64-vec-set (f64-vec-set w0 (fx+ off 2) (f64 (fx+ i 1))) (fx+ off 3) (f64 (fxshr sp 12)))))
+            (flatten-built w1 splits vals (fx+ i 1) sz))))))
 
   ;; Fits one unscaled histogram tree to the current gradient and Hessian lanes (legacy public entry).
   (def build-tree ((bins b/Bins) (gh f64-vec) (rows i64) (dim i64) (opts GBDTOptions) (binary bool)) -> f64-vec
-    (let* ((data (if binary gh (extract-grad (f64-vec-make rows 0.0) gh 0 rows)))
-           (m (if binary 0.0 (max-grad-dense data 0 rows 0.0)))
-           (err (if (and (f64> m 1e-140) (f64< m 1e145)) (f64* m (f64* 1e-15 (f64 (fx* rows rows)))) 0.0))
-           (ctx (make-train bins data rows dim opts binary err m))
-           (rids (row-ids (i32-vec-make rows 0) 0 rows))
-           (root (grow ctx rids 0 rows (gbdtoptions-depth opts) (gbdtoptions-leaves opts) (f64-vec-make 0 0.0) 0 t))
-           ((v !f64-vec) (n/fresh-f64 (fx* 4 (nodes root)))))
-      (flatten v root 0)))
+    (let* ((rids (row-ids (i32-vec-make rows 0) 0 rows))
+           (built (car (if binary (build-tree-bin bins gh rids rows dim opts (f64-vec-make rows 0.0))
+                         (build-tree-reg bins (extract-grad (f64-vec-make rows 0.0) gh 0 rows) rids rows dim opts (f64-vec-make rows 0.0)))))
+           (sp (builttree-splits built)) (sz (i32-vec-len sp)))
+      (flatten-built (n/fresh-f64 (fxshl sz 2)) sp (builttree-values built) 0 sz)))
 
   ;; Bounded traversal helper for legacy [feature, cut/weight, left, right] tree records (safe on OOB, NaN, or cycles).
   (def- tree-score-loop ((tree f64-vec) (x f64-vec) (row-base i64) (i i64) (nf f64) (xf f64) (left i64)) -> f64
