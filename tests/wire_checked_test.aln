@@ -1,0 +1,475 @@
+;;; tests/wire_checked_test.aln -- Pure conformance, malformed-wire rejection, and
+;;; differential parity suite for lib/wasm_checked.aln and lib/hpack_checked.aln
+;;; against lib/wasm_bin.aln, lib/hpack.aln, and lib/http2_frame.aln
+;;; (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import wasm_checked :as wc)
+(import hpack_checked :as hc)
+(import wasm_bin :as wb)
+(import hpack :as hp)
+(import http2_frame :as h2f)
+
+;; Compare `u8-vec[0..n)` byte-for-byte against Alien byte string `s`.
+(def- u8-eq-str-loop ((v u8-vec) (s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref v i) (byte s i)) (u8-eq-str-loop v s (fx+ i 1) n))
+    (t nil)))
+
+;; True iff `u8-vec` prefix `v[0..n)` matches byte string `s` of length `n`.
+(def- u8-prefix-eq-str? ((v u8-vec) (n i64) (s str)) -> bool
+  (and (fx= n (len s)) (fx<= n (u8-vec-len v)) (u8-eq-str-loop v s 0 n)))
+
+;; Build a small `u8-vec` from a list of byte integers.
+(def- u8-from-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs)
+    out
+    (u8-from-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Allocate an affine `!u8-vec` populated with `xs`.
+(def- u8-from-list ((xs (list i64))) -> u8-vec
+  (u8-from-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+;; Build a flat `i32-vec` from a list of integers.
+(def- i32-from-list-loop ((out !i32-vec) (xs (list i64)) (i i64)) -> !i32-vec
+  (if (null xs)
+    out
+    (i32-from-list-loop (i32-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Allocate an `i32-vec` populated with `xs`.
+(def- i32-from-list ((xs (list i64))) -> i32-vec
+  (i32-from-list-loop (i32-vec-make (length xs) 0) xs 0))
+
+;; Verify one u32 LEB128 value round-trips and matches `wasm_bin/rd-u32` identically.
+(def- check-u32-leb-one ((v i64)) -> bool
+  (let* ((sz (wc/leb-u32-size v))
+         (buf (wc/write-u32-leb (u8-vec-make 8 204) 2 v))
+         (r (wc/read-u32-leb buf 2 8))
+         (s (bytes-from-tvec buf 0 8)))
+    (and (fx>= sz 1) (fx<= sz 5)
+         (fx= (u8-vec-ref buf 0) 204) (fx= (u8-vec-ref buf 1) 204)
+         (fx= (u8-vec-ref buf (fx+ 2 sz)) 204)
+         (fx= (wc/wasmlebres-val r) v) (fx= (wc/wasmlebres-next r) (fx+ 2 sz))
+         (bind ((wv i64) (wq i64)) (wb/rd-u32 s 2 8)
+           (and (fx= wv v) (fx= wq (fx+ 2 sz)))))))
+
+;; Sweep a list of u32 LEB128 values.
+(def- check-u32-leb-list ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((check-u32-leb-one (car xs)) (check-u32-leb-list (cdr xs)))
+    (t nil)))
+
+;; Pseudo-random 512-case u32 LEB128 differential sweep across `[0, 2^32 - 1]`.
+(def- check-u32-leb-fuzz ((i i64) (st i64)) -> bool
+  (if (fx>= i 512)
+    t
+    (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (st2 (fxand (fx+ (fx* st1 1103515245) 12345) 2147483647))
+           (v (fxand (fxor (fxshl st1 1) (fxand st2 1)) 4294967295)))
+      (if (check-u32-leb-one v) (check-u32-leb-fuzz (fx+ i 1) st2) nil))))
+
+;; Verify one s32 LEB128 value round-trips and matches `wasm_bin/rd-s32` two's-complement bits.
+(def- check-s32-leb-one ((v i64)) -> bool
+  (let* ((sz (wc/leb-s32-size v))
+         (buf (wc/write-s32-leb (u8-vec-make 8 170) 1 v))
+         (r (wc/read-s32-leb buf 1 8))
+         (s (bytes-from-tvec buf 0 8)))
+    (and (fx>= sz 1) (fx<= sz 5)
+         (fx= (u8-vec-ref buf 0) 170) (fx= (u8-vec-ref buf (fx+ 1 sz)) 170)
+         (fx= (wc/wasmlebres-val r) v) (fx= (wc/wasmlebres-next r) (fx+ 1 sz))
+         (bind ((wv i64) (wq i64)) (wb/rd-s32 s 1 8)
+           (and (fx= wv (fxand v 4294967295)) (fx= wq (fx+ 1 sz)))))))
+
+;; Sweep a list of s32 LEB128 values.
+(def- check-s32-leb-list ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((check-s32-leb-one (car xs)) (check-s32-leb-list (cdr xs)))
+    (t nil)))
+
+;; Verify malformed u32 and s32 LEB128 error codes and boundary cases match `wasm_bin` fail-closed behavior.
+(def- test-wasm-leb-rejects () -> bool
+  (let* ((b-eof (u8-from-list (list 128)))
+         (b-hi (u8-from-list (list 128 128 128 128 16)))
+         (b-hi2 (u8-from-list (list 255 255 255 255 127)))
+         (b-ov6 (u8-from-list (list 128 128 128 128 128 0)))
+         (b-shi (u8-from-list (list 128 128 128 128 8)))
+         (b-shi2 (u8-from-list (list 128 128 128 128 119)))
+         (b-sok-min (u8-from-list (list 128 128 128 128 120)))
+         (b-sok-max (u8-from-list (list 255 255 255 255 7)))
+         (b-nonmin-u (u8-from-list (list 128 0)))
+         (b-nonmin-s (u8-from-list (list 255 127))))
+    (and (fx= (wc/leb-u32-size -1) 0) (fx= (wc/leb-u32-size 4294967296) 0)
+         (fx= (wc/leb-s32-size -2147483649) 0) (fx= (wc/leb-s32-size 2147483648) 0)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb (u8-vec-make 0 0) 0 0)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-eof -1 1)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-eof 0 2)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-eof 0 1)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-hi 0 5)) -3)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-hi2 0 5)) -3)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-ov6 0 6)) -2)
+         (fx= (wc/wasmlebres-val (wc/read-u32-leb b-nonmin-u 0 2)) 0)
+         (fx= (wc/wasmlebres-next (wc/read-u32-leb b-nonmin-u 0 2)) 2)
+         (bind ((_v i64) (q i64)) (wb/rd-u32 (bytes-from-tvec b-hi 0 5) 0 5) (fx= q -3))
+         (bind ((_v i64) (q i64)) (wb/rd-u32 (bytes-from-tvec b-ov6 0 6) 0 6) (fx= q -2))
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-eof 0 1)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-eof -1 1)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-eof 0 2)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-shi 0 5)) -3)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-shi2 0 5)) -3)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-ov6 0 6)) -2)
+         (fx= (wc/wasmlebres-val (wc/read-s32-leb b-sok-min 0 5)) -2147483648)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-sok-min 0 5)) 5)
+         (fx= (wc/wasmlebres-val (wc/read-s32-leb b-sok-max 0 5)) 2147483647)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-sok-max 0 5)) 5)
+         (fx= (wc/wasmlebres-val (wc/read-s32-leb b-nonmin-s 0 2)) -1)
+         (fx= (wc/wasmlebres-next (wc/read-s32-leb b-nonmin-s 0 2)) 2)
+         (bind ((_v i64) (q i64)) (wb/rd-s32 (bytes-from-tvec b-shi 0 5) 0 5) (fx= q -3))
+         (bind ((_v i64) (q i64)) (wb/rd-s32 (bytes-from-tvec b-ov6 0 6) 0 6) (fx= q -2)))))
+
+;; Verify all Wasm LEB128 u32/s32 tests pass.
+(def- test-wasm-leb () -> bool
+  (and (check-u32-leb-list (list 0 1 127 128 255 16383 16384 2097151 2097152 268435455 268435456 4294967295))
+       (check-u32-leb-fuzz 0 1337)
+       (check-s32-leb-list (list -2147483648 -134217729 -134217728 -1048577 -1048576 -8193 -8192
+                                 -65 -64 -1 0 1 63 64 8191 8192 1048575 1048576 134217727 134217728 2147483647))
+       (test-wasm-leb-rejects)))
+
+;; Cross-check `wasm_checked/wasm-sec-rank` against `wasm_bin/sec-rank` for every id in `-5..20`.
+(def- check-sec-rank-parity ((id i64)) -> bool
+  (cond
+    ((fx> id 20) t)
+    ((and (fx= (wc/wasm-sec-rank id nil) (wb/sec-rank id nil))
+          (fx= (wc/wasm-sec-rank id t) (wb/sec-rank id t)))
+     (check-sec-rank-parity (fx+ id 1)))
+    (t nil)))
+
+;; Corrupt each header byte 0..7 in turn and confirm `wasm-header-valid?` rejects every single flip.
+(def- check-hdr-corrupt-loop ((hdr u8-vec) (i i64)) -> bool
+  (if (fx>= i 8)
+    t
+    (let* ((copy (wc/write-wasm-header (u8-vec-make 8 0) 0))
+           (bad (u8-vec-set copy i (fxxor (u8-vec-ref hdr i) 1))))
+      (if (wc/wasm-header-valid? bad) nil (check-hdr-corrupt-loop hdr (fx+ i 1))))))
+
+;; Verify custom-section name framing, truncated trailing sections, and overlong section lengths fail closed.
+(def- test-wasm-custom-and-trunc () -> bool
+  (let* ((cust-empty (u8-from-list (list 0 97 115 109 1 0 0 0 0 0)))
+         (cust-ok (u8-from-list (list 0 97 115 109 1 0 0 0 0 1 0)))
+         (cust-named-ok (u8-from-list (list 0 97 115 109 1 0 0 0 0 3 1 65 99)))
+         (cust-trunc-name (u8-from-list (list 0 97 115 109 1 0 0 0 0 2 5 65)))
+         (cust-ov-name (u8-from-list (list 0 97 115 109 1 0 0 0 0 6 128 128 128 128 128 0)))
+         (trail-id-only (u8-from-list (list 0 97 115 109 1 0 0 0 1 1 99 0)))
+         (trail-trunc-leb (u8-from-list (list 0 97 115 109 1 0 0 0 1 1 99 2 128)))
+         (trail-ov-leb (u8-from-list (list 0 97 115 109 1 0 0 0 1 128 128 128 128 128 0)))
+         (trail-hi-leb (u8-from-list (list 0 97 115 109 1 0 0 0 1 128 128 128 128 16)))
+         (code-data-ok (u8-from-list (list 0 97 115 109 1 0 0 0 10 1 0 11 1 0)))
+         (data-code-bad (u8-from-list (list 0 97 115 109 1 0 0 0 11 1 0 10 1 0)))
+         (bad-cust-plan (i32-from-list (list 0 0 0)))
+         (bad-cust-name-plan (i32-from-list (list 0 0 2)))
+         (bad-cust-pay (u8-from-list (list 5 65))))
+    (and (not (wc/wasm-module-envelope-valid? cust-empty nil))
+         (fx= (wc/wasm-validate-sections cust-empty 8 10 0 nil) -3)
+         (wc/wasm-module-envelope-valid? cust-ok nil)
+         (wc/wasm-module-envelope-valid? cust-ok t)
+         (wc/wasm-module-envelope-valid? cust-named-ok nil)
+         (not (wc/wasm-module-envelope-valid? cust-trunc-name nil))
+         (fx= (wc/wasm-validate-sections cust-trunc-name 8 12 0 nil) -3)
+         (not (wc/wasm-module-envelope-valid? cust-ov-name nil))
+         (not (wc/wasm-module-envelope-valid? trail-id-only nil))
+         (fx= (wc/wasm-validate-sections trail-id-only 8 12 0 nil) -3)
+         (not (wc/wasm-module-envelope-valid? trail-trunc-leb nil))
+         (fx= (wc/wasm-validate-sections trail-trunc-leb 8 13 0 nil) -3)
+         (not (wc/wasm-module-envelope-valid? trail-ov-leb nil))
+         (fx= (wc/wasm-validate-sections trail-ov-leb 8 15 0 nil) -3)
+         (not (wc/wasm-module-envelope-valid? trail-hi-leb nil))
+         (fx= (wc/wasm-validate-sections trail-hi-leb 8 14 0 nil) -3)
+         (wc/wasm-module-envelope-valid? code-data-ok nil)
+         (not (wc/wasm-module-envelope-valid? data-code-bad nil))
+         (fx= (wc/wasm-validate-sections data-code-bad 8 14 0 nil) -2)
+         (not (wc/wasm-sec-plan-valid? bad-cust-pay bad-cust-plan 1 nil))
+         (not (wc/wasm-sec-plan-valid? bad-cust-pay bad-cust-name-plan 1 nil))
+         (not (wc/wasm-custom-name-valid? bad-cust-pay -1 2))
+         (not (wc/wasm-custom-name-valid? bad-cust-pay 0 3))
+         (fx= (wc/wasm-validate-sections cust-ok -1 11 0 nil) -1)
+         (fx= (wc/wasm-validate-sections cust-ok 8 12 0 nil) -1))))
+
+;; Verify Wasm32 header, section order monotonicity, custom sections anywhere, copy offsets, and envelope rejections.
+(def- test-wasm-envelope () -> bool
+  (let* ((hdr (wc/write-wasm-header (u8-vec-make 8 255) 0))
+         (pay (u8-from-list (list 1 97 3 4 5 6 7 8 0 65)))
+         (plan-ext (i32-from-list (list 0 0 2 1 2 2 13 4 1 6 5 1 12 6 1 10 7 1 0 8 2)))
+         (plan-mvp (i32-from-list (list 0 8 1 1 1 2 3 3 2 10 5 3 0 0 2)))
+         (plan-dup (i32-from-list (list 1 0 1 1 1 1)))
+         (plan-rev (i32-from-list (list 3 0 1 1 1 1)))
+         (plan-unk (i32-from-list (list 14 0 1)))
+         (plan-oob (i32-from-list (list 1 9 2)))
+         (plan-badlen (i32-from-list (list 1 0)))
+         (w-ext (wc/wasm-emit-module pay plan-ext 7 nil))
+         (w-mvp (wc/wasm-emit-module pay plan-mvp 5 t))
+         (bad-trunc (u8-from-list (list 0 97 115 109 1 0 0 0 1 5 99 100))))
+    (and (check-sec-rank-parity -5)
+         (wc/wasm-header-valid? hdr)
+         (not (wc/wasm-header-valid? (u8-vec-make 7 0)))
+         (check-hdr-corrupt-loop hdr 0)
+         (wc/wasm-sec-plan-valid? pay plan-ext 7 nil)
+         (not (wc/wasm-sec-plan-valid? pay plan-ext 7 t))
+         (wc/wasm-sec-plan-valid? pay plan-mvp 5 t)
+         (not (wc/wasm-sec-plan-valid? pay plan-dup 2 nil))
+         (not (wc/wasm-sec-plan-valid? pay plan-rev 2 nil))
+         (not (wc/wasm-sec-plan-valid? pay plan-unk 1 nil))
+         (not (wc/wasm-sec-plan-valid? pay plan-oob 1 nil))
+         (not (wc/wasm-sec-plan-valid? pay plan-badlen 1 nil))
+         (wc/wasm-module-envelope-valid? w-ext nil)
+         (not (wc/wasm-module-envelope-valid? w-ext t))
+         (wc/wasm-module-envelope-valid? w-mvp t)
+         (wc/wasm-module-envelope-valid? w-mvp nil)
+         (fx= (u8-vec-ref w-ext 8) 0) (fx= (u8-vec-ref w-ext 9) 2)
+         (fx= (u8-vec-ref w-ext 10) 1) (fx= (u8-vec-ref w-ext 11) 97)
+         (fx= (u8-vec-ref w-ext 12) 1) (fx= (u8-vec-ref w-ext 13) 2)
+         (fx= (u8-vec-ref w-ext 14) 3) (fx= (u8-vec-ref w-ext 15) 4)
+         (res/ok-p (wc/wasm-emit-module-checked pay plan-mvp 5 t))
+         (res/err-p (wc/wasm-emit-module-checked pay plan-dup 2 nil))
+         (res/err-p (wc/wasm-emit-module-checked pay plan-rev 2 nil))
+         (not (wc/wasm-module-envelope-valid? bad-trunc nil))
+         (fx= (wc/wasm-validate-sections (u8-from-list (list 0 97 115 109 1 0 0 0 1 1 99 1 1 99)) 8 14 0 nil) -2)
+         (fx= (wc/wasm-validate-sections (u8-from-list (list 0 97 115 109 1 0 0 0 14 0)) 8 10 0 nil) -1)
+         (fx= (wc/wasm-section-wire-size 1 128 nil) 131)
+         (fx= (wc/wasm-section-wire-size 14 0 nil) -1)
+         (test-wasm-custom-and-trunc))))
+
+;; Verify one HPACK `(prefix-bits, n, v)` round-trip and exact byte parity against `lib/hpack.aln`.
+(def- check-hpack-int-one ((pb i64) (n i64) (v i64)) -> bool
+  (let* ((sz (hc/hpack-int-size n v))
+         (buf (hc/hpack-write-int (u8-vec-make 10 90) 1 pb n v))
+         (r (hc/hpack-read-int buf 1 10 n))
+         (mask (hc/hpack-prefix-mask n))
+         (hi-mask (fxxor 255 mask))
+         (b0 (u8-vec-ref buf 1))
+         (ok-base (and (fx>= sz 1) (fx<= sz 6)
+                       (fx= (u8-vec-ref buf 0) 90) (fx= (u8-vec-ref buf (fx+ 1 sz)) 90)
+                       (fx= (fxand b0 hi-mask) (fxand pb hi-mask))
+                       (fx= (hc/hpackintres-val r) v) (fx= (hc/hpackintres-next r) (fx+ 1 sz)))))
+    (cond
+      ((not ok-base) nil)
+      ((fx> v 2147483647) t)
+      (t
+       (let* ((ref-enc (hp/hpack-int-encode pb n v))
+              (wstr (bytes-from-tvec buf 1 sz)))
+         (and (equal wstr ref-enc)
+              (bind ((dv i64) (dq i64)) (hp/hpack-int-decode wstr 0 n)
+                (and (fx= dv v) (fx= dq sz)))))))))
+
+;; Sweep boundary values for a single prefix width `n` and prefix bits `pb`.
+(def- check-hpack-int-vals ((pb i64) (n i64) (vs (list i64))) -> bool
+  (cond
+    ((null vs) t)
+    ((check-hpack-int-one pb n (car vs)) (check-hpack-int-vals pb n (cdr vs)))
+    (t nil)))
+
+;; Sweep all prefix widths `n` in `1..8` across inline and multi-byte values.
+(def- check-hpack-int-all-n ((n i64)) -> bool
+  (if (fx> n 8)
+    t
+    (let* ((m (hc/hpack-prefix-mask n))
+           (vs (list 0 (if (fx> m 1) (fx- m 1) 0) m (fx+ m 1) (fx+ m 127) (fx+ m 128)
+                     (fx+ m 16383) (fx+ m 16384) 1337 65535 268435455 2147483647 4294967295)))
+      (if (and (check-hpack-int-vals 0 n vs) (check-hpack-int-vals 165 n vs) (check-hpack-int-vals 255 n vs))
+        (check-hpack-int-all-n (fx+ n 1))
+        nil))))
+
+;; Verify HPACK integer malformed/overflow rejections and RFC 7541 Section 4.2 / 6.3 dynamic-table state transitions.
+(def- test-hpack-int-and-dyn () -> bool
+  (let* ((ov-cont (u8-from-list (list 31 128 128 128 128 128 0)))
+         (ov-hi (u8-from-list (list 31 128 128 128 128 16)))
+         (ov-u32 (u8-from-list (list 255 255 255 255 255 15)))
+         (ok-u32 (u8-from-list (list 1 254 255 255 255 15)))
+         (trunc (u8-from-list (list 31 128)))
+         ;; RFC 7541 shrink 4096 -> 0 -> 2048 under max-allowed = 2048
+         (sh1 (hc/hpack-step-dyn-state nil 0 4096 2048 0))
+         (sh2 (hc/hpack-step-dyn-state nil 1 0 2048 2048))
+         (sh3 (hc/hpack-step-dyn-state nil 2 2048 2048 1024))
+         ;; Descending 2nd update 2048 -> 1024 must be rejected
+         (desc (hc/hpack-step-dyn-state nil 1 2048 4096 1024))
+         ;; Large RFC u32 max-allowed > 1 MiB shrink to 0 must be accepted
+         (big-sh (hc/hpack-step-dyn-state nil 0 4194304 2097152 0))
+         (s-seen (hc/hpack-step-dyn-state t 0 4096 4096 1024))
+         (s-big (hc/hpack-step-dyn-state nil 0 4096 4096 4097)))
+    (and (check-hpack-int-all-n 1)
+         (fx= (hc/hpack-int-size 0 1) 0) (fx= (hc/hpack-int-size 9 1) 0)
+         (fx= (hc/hpack-int-size 5 -1) 0) (fx= (hc/hpack-int-size 5 4294967296) 0)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int trunc 0 2 5)) -1)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int trunc -1 2 5)) -1)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int trunc 0 3 5)) -1)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int ov-cont 0 7 5)) -2)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int ov-hi 0 6 5)) -2)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int ov-u32 0 6 8)) -2)
+         (fx= (hc/hpackintres-val (hc/hpack-read-int ok-u32 0 6 1)) 4294967295)
+         (fx= (hc/hpackintres-next (hc/hpack-read-int ok-u32 0 6 1)) 6)
+         (fx= (hc/hpack-step-dyn-update t 4096 1024) -1)
+         (fx= (hc/hpack-step-dyn-update nil 4096 4097) -1)
+         (fx= (hc/hpack-step-dyn-update nil 2097152 0) 0)
+         (fx= (hc/hpack-step-dyn-update nil 4294967295 4294967295) 4294967295)
+         (fx= (hc/hpack-step-dyn-update nil 4294967296 0) -1)
+         (not (hc/hpack-dyn-can-emit-header? 4096 2048))
+         (hc/hpack-dyn-can-emit-header? 0 2048)
+         (hc/hpack-dyn-can-emit-header? 2048 2048)
+         (not (hc/hpack-dyn-can-emit-header? -1 2048))
+         (not (hc/hpack-dyn-can-emit-header? 0 4294967296))
+         (hc/hpackdynstep-ok sh1) (fx= (hc/hpackdynstep-cur-size sh1) 0) (fx= (hc/hpackdynstep-n-updates sh1) 1)
+         (hc/hpackdynstep-ok sh2) (fx= (hc/hpackdynstep-cur-size sh2) 2048) (fx= (hc/hpackdynstep-n-updates sh2) 2)
+         (not (hc/hpackdynstep-ok sh3)) (fx= (hc/hpackdynstep-cur-size sh3) 2048) (fx= (hc/hpackdynstep-n-updates sh3) 2)
+         (not (hc/hpackdynstep-ok desc)) (fx= (hc/hpackdynstep-cur-size desc) 2048) (fx= (hc/hpackdynstep-n-updates desc) 1)
+         (hc/hpackdynstep-ok big-sh) (fx= (hc/hpackdynstep-cur-size big-sh) 0) (fx= (hc/hpackdynstep-n-updates big-sh) 1)
+         (not (hc/hpackdynstep-ok s-seen)) (fx= (hc/hpackdynstep-cur-size s-seen) 4096)
+         (not (hc/hpackdynstep-ok s-big)) (fx= (hc/hpackdynstep-cur-size s-big) 4096))))
+
+;; Verify one valid 9-byte HTTP/2 frame header round-trips, clears R-bit, and matches `http2_frame/h2-frame-header`.
+(def- check-h2-hdr-one ((plen i64) (ftype i64) (flags i64) (sid i64) (mfs i64)) -> bool
+  (let* ((buf (hc/h2-write-frame-hdr (u8-vec-make 12 77) 2 plen ftype flags sid mfs))
+         (hdr (hc/h2-read-frame-hdr buf 2 12 mfs))
+         (ref-s (h2f/h2-frame-header plen ftype flags sid))
+         (em (hc/h2-emit-frame-hdr-checked plen ftype flags sid mfs)))
+    (and (fx= (u8-vec-ref buf 0) 77) (fx= (u8-vec-ref buf 1) 77) (fx= (u8-vec-ref buf 11) 77)
+         (fx< (u8-vec-ref buf 7) 128)
+         (fx= (hc/h2framehdr-length hdr) plen) (fx= (hc/h2framehdr-ftype hdr) ftype)
+         (fx= (hc/h2framehdr-flags hdr) flags) (fx= (hc/h2framehdr-stream-id hdr) sid)
+         (fx= (hc/h2framehdr-next hdr) 11)
+         (match em ((res/Ok w) (u8-prefix-eq-str? w 9 ref-s)) ((res/Err _) nil)))))
+
+;; Verify HTTP/2 `h2-validate-frame-payload` across ALL frame types 0..10, PUSH_PROMISE promised-ID 0, and OOB args.
+(def- test-h2-payload-types () -> bool
+  (let* ((pp-zero (u8-from-list (list 0 0 0 0 99)))
+         (pp-rbit-zero (u8-from-list (list 128 0 0 0 99)))
+         (pp-pad-zero (u8-from-list (list 1 0 0 0 0 99 0)))
+         (pp-pad-rbit-zero (u8-from-list (list 1 128 0 0 0 99 0)))
+         (pp-ok (u8-from-list (list 128 0 0 2 99)))
+         (pp-pad-ok (u8-from-list (list 1 128 0 0 2 99 0)))
+         (pp-zero-wire (cat (h2f/h2-frame-header 5 5 0 1) (bytes-from-tvec pp-zero 0 5)))
+         (pp-pad-zero-wire (cat (h2f/h2-frame-header 7 5 8 1) (bytes-from-tvec pp-pad-rbit-zero 0 7)))
+         (b12 (u8-vec-make 12 1))
+         (wu-zero (u8-from-list (list 0 0 0 0)))
+         (wu-rbit-zero (u8-from-list (list 128 0 0 0)))
+         (wu-one (u8-from-list (list 128 0 0 1)))
+         (sp-pp-ok (hc/h2-validate-frame-payload pp-ok 0 5 5 0 1))
+         (sp-pp-pok (hc/h2-validate-frame-payload pp-pad-ok 0 7 5 8 1))
+         (sp-goaway (hc/h2-validate-frame-payload b12 0 11 7 0 0)))
+    (and
+      ;; ftype 0 (DATA): PADDED with plen = 0 -> FRAME_SIZE_ERROR (6)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 0 0 8 1)) 6)
+      ;; ftype 1 (HEADERS): stream 0 -> 1; PRIORITY+PADDED short -> 6
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 10 1 40 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 5 1 40 1)) 6)
+      ;; ftype 2 (PRIORITY): stream 0 -> 1; plen=5 -> 0; plen=4 -> 6
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 5 2 0 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 5 2 0 1)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 2 0 1)) 6)
+      ;; ftype 3 (RST_STREAM): stream 0 -> 1; plen=4 -> 0; plen=3 -> 6
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 3 0 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 3 0 1)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 3 3 0 1)) 6)
+      ;; ftype 4 (SETTINGS): stream != 0 -> 1; ACK plen 0 -> 0 / plen 6 -> 6; non-ACK plen 6 -> 0 / plen 5 -> 6
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 6 4 0 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 0 4 1 0)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 6 4 1 0)) 6)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 6 4 0 0)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 5 4 0 0)) 6)
+      ;; ftype 5 (PUSH_PROMISE): promised stream ID 0 and 0x80000000 (padded & unpadded) -> err = 1 + parity
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pp-ok 0 5 5 0 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pp-zero 0 5 5 0 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pp-rbit-zero 0 5 5 0 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pp-pad-zero 0 7 5 8 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pp-pad-rbit-zero 0 7 5 8 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pp-ok 0 3 5 0 1)) 6)
+      (fx= (hc/h2spanres-err sp-pp-ok) 0) (fx= (hc/h2spanres-start sp-pp-ok) 4) (fx= (hc/h2spanres-span-len sp-pp-ok) 1)
+      (fx= (hc/h2spanres-err sp-pp-pok) 0) (fx= (hc/h2spanres-start sp-pp-pok) 5) (fx= (hc/h2spanres-span-len sp-pp-pok) 1)
+      (match (h2f/h2-frame-parse pp-zero-wire 0 16384) ((h2f/H2ConnErr code _m) (fx= code 1)) (_ nil))
+      (match (h2f/h2-frame-parse pp-pad-zero-wire 0 16384) ((h2f/H2ConnErr code _m) (fx= code 1)) (_ nil))
+      ;; ftype 6 (PING): stream != 0 -> 1; plen=8 -> 0; plen=7 -> 6
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 8 6 0 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 8 6 0 0)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 7 6 0 0)) 6)
+      ;; ftype 7 (GOAWAY): stream != 0 -> 1; plen<8 -> 6; plen=11 -> (8, 3, 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 8 7 0 1)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 7 7 0 0)) 6)
+      (fx= (hc/h2spanres-err sp-goaway) 0) (fx= (hc/h2spanres-start sp-goaway) 8) (fx= (hc/h2spanres-span-len sp-goaway) 3)
+      ;; ftype 8 (WINDOW_UPDATE): plen!=4 -> 6; inc=0 / 0x80000000 -> 1; inc=1 -> 0
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload wu-one 0 3 8 0 0)) 6)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload wu-zero 0 4 8 0 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload wu-rbit-zero 0 4 8 0 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload wu-one 0 4 8 0 0)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload wu-one 0 4 8 0 3)) 0)
+      ;; ftype 9 (CONTINUATION): stream 0 -> 1; stream > 0 -> 0
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 9 0 0)) 1)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 9 4 3)) 0)
+      ;; ftype 10 (extension): accepted on stream 0 & non-zero
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 10 0 0)) 0)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 10 0 3)) 0)
+      ;; Negative / OOB pos, plen, and stream-id > 2^31 - 1 -> err = 6
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 -1 4 0 0 1)) 6)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 10 4 0 0 1)) 6)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 -1 0 0 1)) 6)
+      (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 0 0 2147483648)) 6))))
+
+;; Verify HTTP/2 frame header, R-bit masking, padding, and differential parity with `lib/http2_frame.aln`.
+(def- test-h2-frames () -> bool
+  (let* ((pay-pad-ok (u8-from-list (list 3 65 66 67 0 0 0)))
+         (pay-pad-zero (u8-from-list (list 6 0 0 0 0 0 0)))
+         (pay-pad-bad (u8-from-list (list 7 65 66 67 0 0 0)))
+         (sp-ok (hc/h2-unpad-span pay-pad-ok 0 7 8 0))
+         (sp-zero (hc/h2-unpad-span pay-pad-zero 0 7 8 0))
+         (sp-bad (hc/h2-unpad-span pay-pad-bad 0 7 8 0))
+         (sp-hp (hc/h2-validate-frame-payload (u8-vec-make 10 1) 0 10 1 40 3))
+         (data-wire (cat (h2f/h2-frame-header 7 0 8 1) (bytes-from-tvec pay-pad-ok 0 7)))
+         (bad-wire (cat (h2f/h2-frame-header 7 0 8 1) (bytes-from-tvec pay-pad-bad 0 7)))
+         (big-hdr (hc/h2-write-frame-hdr (u8-vec-make 9 0) 0 16385 0 0 1 32768))
+         ;; Raw wire headers with R-bit set (b5 >= 128) must mask bit 31 on read
+         (raw-rbit-3 (u8-from-list (list 0 0 16 0 0 128 0 0 3)))
+         (raw-rbit-max (u8-from-list (list 0 0 16 0 0 255 255 255 255)))
+         (hdr-rbit-3 (hc/h2-read-frame-hdr raw-rbit-3 0 9 16384))
+         (hdr-rbit-max (hc/h2-read-frame-hdr raw-rbit-max 0 9 16384))
+         ;; Encoding stream-id > 2^31 - 1 must leave output untouched and fail checked emit
+         (unchanged (hc/h2-write-frame-hdr (u8-vec-make 9 55) 0 16 0 0 2147483651 16384)))
+    (and (check-h2-hdr-one 0 4 1 0 16384)
+         (check-h2-hdr-one 16384 0 9 1 16384)
+         (check-h2-hdr-one 16777215 1 45 2147483647 16777215)
+         (res/err-p (hc/h2-emit-frame-hdr-checked 16 0 0 -1 16384))
+         (res/err-p (hc/h2-emit-frame-hdr-checked 16 0 0 2147483648 16384))
+         (res/err-p (hc/h2-emit-frame-hdr-checked 16 0 0 2147483651 16384))
+         (res/err-p (hc/h2-emit-frame-hdr-checked 16 0 0 4294967295 16384))
+         (fx= (u8-vec-ref unchanged 0) 55) (fx= (u8-vec-ref unchanged 8) 55)
+         (fx= (hc/h2framehdr-stream-id hdr-rbit-3) 3) (fx= (hc/h2framehdr-next hdr-rbit-3) 9)
+         (fx= (hc/h2framehdr-stream-id hdr-rbit-max) 2147483647) (fx= (hc/h2framehdr-next hdr-rbit-max) 9)
+         (res/err-p (hc/h2-emit-frame-hdr-checked 16385 0 0 1 16384))
+         (res/err-p (hc/h2-emit-frame-hdr-checked 0 0 0 1 16383))
+         (res/err-p (hc/h2-emit-frame-hdr-checked 0 0 0 1 16777216))
+         (fx= (hc/h2framehdr-next (hc/h2-read-frame-hdr big-hdr 0 9 16384)) -3)
+         (fx= (hc/h2framehdr-next (hc/h2-read-frame-hdr big-hdr 0 9 16383)) -2)
+         (fx= (hc/h2framehdr-next (hc/h2-read-frame-hdr big-hdr 0 8 16384)) -1)
+         (fx= (hc/h2framehdr-next (hc/h2-read-frame-hdr big-hdr -1 9 16384)) -1)
+         (fx= (hc/h2framehdr-next (hc/h2-read-frame-hdr big-hdr 0 10 16384)) -1)
+         (fx= (hc/h2spanres-err sp-ok) 0) (fx= (hc/h2spanres-start sp-ok) 1) (fx= (hc/h2spanres-span-len sp-ok) 3)
+         (fx= (hc/h2spanres-err sp-zero) 0) (fx= (hc/h2spanres-start sp-zero) 1) (fx= (hc/h2spanres-span-len sp-zero) 0)
+         (fx= (hc/h2spanres-err sp-bad) 1)
+         (fx= (hc/h2spanres-err sp-hp) 0) (fx= (hc/h2spanres-start sp-hp) 6) (fx= (hc/h2spanres-span-len sp-hp) 3)
+         (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload pay-pad-ok 0 7 0 8 0)) 1)
+         (match (h2f/h2-frame-parse data-wire 0 16384)
+           ((h2f/H2Got fr _n) (and (h2f/fdata-p fr) (equal (h2f/fdata-data fr) "ABC")))
+           (_ nil))
+         (match (h2f/h2-frame-parse bad-wire 0 16384)
+           ((h2f/H2ConnErr code _m) (fx= code 1))
+           (_ nil))
+         (test-h2-payload-types))))
+
+;; Run all pure checked wire codec conformance, rejection, and differential parity tests.
+(def main () -> str
+  (cond
+    ((not (test-wasm-leb)) (error "FAIL: wasm LEB128"))
+    ((not (test-wasm-envelope)) (error "FAIL: wasm header & section envelope"))
+    ((not (test-hpack-int-and-dyn)) (error "FAIL: hpack prefix int & dyn-table"))
+    ((not (test-h2-frames)) (error "FAIL: http2 frame hdr & padding"))
+    (t "WIRE_CHECKED_OK wasm+hpack+h2 ALL_TESTS_PASSED")))
