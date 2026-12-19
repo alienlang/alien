@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **234** Lean 4 proof files prove **10,764 public / 13,806 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **234** Lean 4 proof files prove **10,778 public / 13,820 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
@@ -742,14 +742,14 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienTrain-GPU Static Arena, LoRA/GRPO & Planner Parity (`bench/verify/train/`):**
   - **Directory / Files:** [`bench/verify/train/`](../bench/verify/train/) (`TrainArenaProofs`, `TrainLoraGrpoProofs`, `diff_planner_check`)
   - **Files:** 3
-  - **Public Theorems:** 63
-  - **Total Theorems:** 63
-  - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving 256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO token-count & clipping bounds, and byte-exact `rfl` parity of all 13 top-level `(off, sz)` regions across `W1_1B_none`, `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](ALIEN-TRAIN-GPU-DESIGN.md))
+  - **Public Theorems:** 77
+  - **Total Theorems:** 77
+  - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving 256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO token-count & clipping bounds, optional Hopper FP8 4-region static slab extension soundness, and byte-exact `rfl` parity of all 13 BF16 and 17 FP8 top-level `(off, sz)` regions across `W1_1B_none`, `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](ALIEN-TRAIN-GPU-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **234**
-  - **Public Theorems:** **10,764**
-  - **Total Theorems:** **13,806**
+  - **Public Theorems:** **10,778**
+  - **Total Theorems:** **13,820**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

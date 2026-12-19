@@ -315,6 +315,7 @@ def main():
     ap.add_argument("--compile-mode", default="default", choices=["eager", "default", "reduce-overhead", "max-autotune-no-cudagraphs"])
     ap.add_argument("--chunked", type=int, default=1)
     ap.add_argument("--pure-bf16", type=int, default=0)
+    ap.add_argument("--fp8", type=int, default=0, choices=(0, 1), help="1 to enable Hopper torchao Float8LinearConfig(TENSORWISE) on layer linears")
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--t0-monotonic", type=float, default=0.0)
@@ -343,6 +344,33 @@ def main():
         if args.pure_bf16:
             model = model.to(torch.bfloat16)
 
+    fp8_recipe = None
+    torchao_ver = None
+    if args.fp8:
+        import torchao
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+        from torchao.float8.float8_linear import Float8Linear
+        torchao_ver = getattr(torchao, "__version__", "unknown")
+        fp8_cfg = Float8LinearConfig.from_recipe_name("tensorwise")
+        def _fp8_filter(mod: nn.Module, fqn: str) -> bool:
+            return isinstance(mod, nn.Linear) and fqn.startswith("layers.")
+        convert_to_float8_training(model, config=fp8_cfg, module_filter_fn=_fp8_filter)
+        n_conv = sum(1 for m in model.modules() if isinstance(m, Float8Linear))
+        if n_conv != 4 * cfg["L"]:
+            raise RuntimeError(f"Expected {4 * cfg['L']} Float8Linear modules, got {n_conv}")
+        fp8_recipe = {
+            "recipe": "tensorwise",
+            "scaling_type": str(fp8_cfg.cast_config_input.scaling_type.name),
+            "scaling_granularity": str(fp8_cfg.cast_config_input.scaling_granularity.name),
+            "input_dtype": str(fp8_cfg.cast_config_input.target_dtype),
+            "weight_dtype": str(fp8_cfg.cast_config_weight.target_dtype),
+            "grad_output_dtype": str(fp8_cfg.cast_config_grad_output.target_dtype),
+            "fwd_fast_accum": bool(fp8_cfg.gemm_config_output.use_fast_accum),
+            "dgrad_fast_accum": bool(fp8_cfg.gemm_config_grad_input.use_fast_accum),
+            "wgrad_fast_accum": bool(fp8_cfg.gemm_config_grad_weight.use_fast_accum),
+            "converted_linears": n_conv,
+        }
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     decay = [p for p in trainable if p.ndim >= 2]
     nodecay = [p for p in trainable if p.ndim < 2]
@@ -360,8 +388,8 @@ def main():
     h_tgts = torch.randint(0, V, (B, T), dtype=torch.long, pin_memory=True)
     h_lpo = torch.full((M,), -11.7, dtype=torch.float32, pin_memory=True)
     h_adv = torch.tensor([0.5 if (i & 1) == 0 else -0.5 for i in range(M)], dtype=torch.float32, pin_memory=True)
-    h_loss_pin = torch.zeros((), dtype=torch.float32, pin_memory=True)
-    h_gnorm_pin = torch.zeros((), dtype=torch.float32, pin_memory=True)
+    h_loss_pin = torch.zeros((args.steps,), dtype=torch.float32, pin_memory=True)
+    h_gnorm_pin = torch.zeros((args.steps,), dtype=torch.float32, pin_memory=True)
 
     autocast_ctx = nullcontext() if args.pure_bf16 else torch.amp.autocast("cuda", dtype=torch.bfloat16)
 
@@ -406,7 +434,7 @@ def main():
     else:
         step_fn = fwd_loss_fn
 
-    def run_one_step():
+    def run_one_step(slot_idx: int = 0):
         t_sub0 = time.perf_counter()
         ids = h_ids.to(device, non_blocking=True)
         tgts = h_tgts.to(device, non_blocking=True)
@@ -417,8 +445,8 @@ def main():
         loss.backward()
         gnorm = torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         opt.step()
-        h_loss_pin.copy_(loss.detach().float(), non_blocking=True)
-        h_gnorm_pin.copy_(gnorm.detach().float(), non_blocking=True)
+        h_loss_pin[slot_idx].copy_(loss.detach().float(), non_blocking=True)
+        h_gnorm_pin[slot_idx].copy_(gnorm.detach().float(), non_blocking=True)
         return (time.perf_counter() - t_sub0) * 1e6
 
     # Step 0: Cold start measurement
@@ -458,12 +486,19 @@ def main():
     sub_us_list = []
     t0 = time.perf_counter()
     ev_start.record()
-    for _ in range(args.steps):
-        sub_us_list.append(run_one_step())
+    for si in range(args.steps):
+        sub_us_list.append(run_one_step(si))
     ev_end.record()
     torch.cuda.synchronize()
     wall_s = time.perf_counter() - t0
     gpu_ms_tot = ev_start.elapsed_time(ev_end)
+    all_losses = [float(x) for x in h_loss_pin.tolist()]
+    all_gnorms = [float(x) for x in h_gnorm_pin.tolist()]
+    nonfinite_cnt = sum(1 for lv, gv in zip(all_losses, all_gnorms) if not (math.isfinite(lv) and math.isfinite(gv)))
+    if nonfinite_cnt != 0:
+        raise RuntimeError(f"Non-finite PyTorch timed steps: count={nonfinite_cnt}/{args.steps}")
+    last_loss = all_losses[-1]
+    last_gnorm = all_gnorms[-1]
 
     nvml_peak_mib = poller.stop()
     alloc_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
@@ -477,9 +512,20 @@ def main():
     gpu_spec = detect_gpu_spec(peak_override=args.peak_tflops)
     if gpu_spec["peak_bf16_tflops"] is None:
         raise RuntimeError("Unknown GPU BF16 peak TFLOPS; pass --peak-tflops explicitly")
-    peak_flops = float(gpu_spec["peak_bf16_tflops"]) * 1e12
+    peak_bf16_flops = float(gpu_spec["peak_bf16_tflops"]) * 1e12
     useful_flops = compute_useful_flops(cfg)
-    mfu_pct = 100.0 * (useful_flops / (step_ms * 1e-3)) / peak_flops
+    mfu_bf16_equiv_pct = 100.0 * (useful_flops / (step_ms * 1e-3)) / peak_bf16_flops
+    peak_fp8_tflops = gpu_spec.get("peak_fp8_tflops")
+    if args.fp8:
+        if peak_fp8_tflops is None:
+            raise RuntimeError("Unknown GPU FP8 dense peak TFLOPS for --fp8 1 run")
+        mfu_fp8_peak_pct = 100.0 * (useful_flops / (step_ms * 1e-3)) / (float(peak_fp8_tflops) * 1e12)
+        mfu_pct = mfu_fp8_peak_pct
+        mfu_peak_basis = "fp8_dense"
+    else:
+        mfu_fp8_peak_pct = None
+        mfu_pct = mfu_bf16_equiv_pct
+        mfu_peak_basis = "bf16_dense"
 
     param_dtypes = sorted({str(p.dtype) for p in trainable})
     grad_dtypes = sorted({str(p.grad.dtype) for p in trainable if p.grad is not None})
@@ -491,26 +537,35 @@ def main():
         "compile_scope": compile_scope,
         "chunked": bool(args.chunked),
         "pure_bf16": bool(args.pure_bf16),
+        "fp8": bool(args.fp8),
+        "fp8_recipe": fp8_recipe,
+        "torchao_version": torchao_ver,
         "grpo_head_logit_dtype": "bf16_output_cast_to_fp32" if (cfg["mode"] == "grpo" and not args.pure_bf16) else "bf16",
         "warmup_admitted": warm_ok,
+        "committed_steps": int(args.steps),
+        "found_nonfinite": 0,
         "cold_start_s": round(t_cold_s, 4),
         "step_ms": round(step_ms, 4),
         "gpu_step_ms": round(gpu_step_ms, 4),
         "tok_per_s": round(tok_per_s, 1),
         "mfu_pct": round(mfu_pct, 2),
+        "mfu_bf16_equiv_pct": round(mfu_bf16_equiv_pct, 2),
+        "mfu_fp8_peak_pct": round(mfu_fp8_peak_pct, 2) if mfu_fp8_peak_pct is not None else None,
+        "mfu_peak_basis": mfu_peak_basis,
         "host_submit_us": round(sum(sub_us_list) / len(sub_us_list), 2),
         "alloc_gib": round(alloc_gib, 3),
         "reserved_gib": round(res_gib, 3),
         "nvml_peak_gib": round(nvml_peak_gib, 3),
         "nvml_source": nvml_source,
-        "loss": round(float(h_loss_pin.item()), 5),
-        "grad_norm": round(float(h_gnorm_pin.item()), 5),
+        "loss": round(last_loss, 5),
+        "grad_norm": round(last_gnorm, 5),
         "param_dtypes": param_dtypes,
         "grad_dtypes": grad_dtypes,
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "sm_arch": gpu_spec["sm_arch"],
         "peak_bf16_tflops": gpu_spec["peak_bf16_tflops"],
+        "peak_fp8_tflops": peak_fp8_tflops,
     }
     print(json.dumps(out))
 

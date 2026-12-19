@@ -35,7 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-AT_ABI_VERSION = 1
+AT_ABI_VERSION = 2
 AT_MODE_PRETRAIN = 0
 AT_MODE_LORA_SFT = 1
 AT_MODE_GRPO = 2
@@ -72,6 +72,7 @@ class AtConfig(ctypes.Structure):
         ("ckpt_mode", ctypes.c_int32),
         ("use_cuda_graph", ctypes.c_int32),
         ("deterministic", ctypes.c_int32),
+        ("use_fp8", ctypes.c_int32),
         ("rope_scale_type", ctypes.c_int32),
         ("rope_orig_max_pos", ctypes.c_int32),
         ("lora_alpha", ctypes.c_float),
@@ -124,6 +125,10 @@ class AtArenaPlan(ctypes.Structure):
         ("off_work", ctypes.c_uint64), ("sz_work", ctypes.c_uint64),
         ("layer_bufs", AtBufSpan * 32),
         ("head_bufs", AtBufSpan * 2),
+        ("off_w_fp8", ctypes.c_uint64), ("sz_w_fp8", ctypes.c_uint64),
+        ("off_w_fp8_t", ctypes.c_uint64), ("sz_w_fp8_t", ctypes.c_uint64),
+        ("off_fp8_scales", ctypes.c_uint64), ("sz_fp8_scales", ctypes.c_uint64),
+        ("off_fp8_work", ctypes.c_uint64), ("sz_fp8_work", ctypes.c_uint64),
         ("total_slab_bytes", ctypes.c_uint64),
     ]
 
@@ -224,6 +229,7 @@ def make_cfg(**kw) -> AtConfig:
     c.ckpt_mode = kw.get("ckpt", AT_CKPT_NONE)
     c.use_cuda_graph = kw.get("graph", 0)
     c.deterministic = kw.get("det", 1)
+    c.use_fp8 = kw.get("use_fp8", 0)
     c.rope_scale_type = kw.get("rope_scale_type", AT_ROPE_NEOX)
     c.rope_orig_max_pos = 8192
     c.lora_alpha = kw.get("lora_alpha", 32.0)
@@ -510,7 +516,28 @@ def main():
         got_regions = _extract_13_regions(p_w)
         if got_regions != exp_regions:
             raise RuntimeError(f"13-region mismatch for {w_tag}: got {got_regions} != exp {exp_regions}")
+    # Also verify exact 17-region FP8 slab totals & exact per-region FP8 tail tuples matching Lean & Pure-Alien
+    for w_tag_f8, cfg_f8, exp_total_f8, exp_tail_f8 in [
+        ("W1_1B_none_fp8", make_cfg(mode=AT_MODE_PRETRAIN, L=16, H=2048, I=8192, nh=32, nkv=8, Dh=64, V=128256, B=4, T=2048, K=1, chunk_rows=1024, r=0, ckpt=AT_CKPT_NONE, tie=1, qk_norm=0, det=0, graph=1, use_fp8=1), 32786918400, (973078528, 973078528, 768, 402653184)),
+        ("W1_1B_full_fp8", make_cfg(mode=AT_MODE_PRETRAIN, L=16, H=2048, I=8192, nh=32, nkv=8, Dh=64, V=128256, B=4, T=2048, K=1, chunk_rows=1024, r=0, ckpt=AT_CKPT_FULL_LAYER, tie=1, qk_norm=0, det=0, graph=1, use_fp8=1), 26578299904, (973078528, 973078528, 768, 402653184)),
+        ("W2_3B_full_fp8", make_cfg(mode=AT_MODE_PRETRAIN, L=28, H=3072, I=8192, nh=24, nkv=8, Dh=128, V=128256, B=2, T=2048, K=1, chunk_rows=1024, r=0, ckpt=AT_CKPT_FULL_LAYER, tie=1, qk_norm=0, det=0, graph=1, use_fp8=1), 65274033664, (2818572288, 2818572288, 1280, 201326592)),
+        ("W3_8B_lora_fp8", make_cfg(mode=AT_MODE_LORA_SFT, L=32, H=4096, I=14336, nh=32, nkv=8, Dh=128, V=128256, B=4, T=2048, K=1, chunk_rows=1024, r=16, ckpt=AT_CKPT_FULL_LAYER, tie=0, qk_norm=0, det=0, graph=1, use_fp8=1), 35850010112, (6979321856, 6979321856, 1280, 234881024)),
+        ("W4_8B_grpo_fp8", make_cfg(mode=AT_MODE_GRPO, L=32, H=4096, I=14336, nh=32, nkv=8, Dh=128, V=128256, B=32, T=512, K=1, chunk_rows=512, P=4, G=8, r=16, ckpt=AT_CKPT_FULL_LAYER, tie=0, qk_norm=0, det=0, graph=1, use_fp8=1), 40922594816, (6979321856, 6979321856, 1280, 469762048)),
+    ]:
+        p_f8 = AtArenaPlan()
+        assert lib.at_compute_plan(ctypes.byref(cfg_f8), ctypes.byref(p_f8)) == AT_OK
+        assert p_f8.total_slab_bytes == exp_total_f8, f"{w_tag_f8} slab mismatch: {p_f8.total_slab_bytes} != {exp_total_f8}"
+        got_tail_f8 = (p_f8.sz_w_fp8, p_f8.sz_w_fp8_t, p_f8.sz_fp8_scales, p_f8.sz_fp8_work)
+        assert got_tail_f8 == exp_tail_f8, f"{w_tag_f8} FP8 tail mismatch: {got_tail_f8} != {exp_tail_f8}"
+        assert p_f8.off_w_fp8 == p_f8.off_work + p_f8.sz_work
+        assert p_f8.off_w_fp8_t == p_f8.off_w_fp8 + p_f8.sz_w_fp8
+        assert p_f8.off_fp8_scales == p_f8.off_w_fp8_t + p_f8.sz_w_fp8_t
+        assert p_f8.off_fp8_work == p_f8.off_fp8_scales + p_f8.sz_fp8_scales
+        assert p_f8.off_fp8_work + p_f8.sz_fp8_work == p_f8.total_slab_bytes
     report["checks"]["three_way_13_region_parity"] = ["W1_1B_none", "W4_8B_grpo"]
+    report["checks"]["three_way_17_region_fp8_parity"] = [
+        "W1_1B_none_fp8", "W1_1B_full_fp8", "W2_3B_full_fp8", "W3_8B_lora_fp8", "W4_8B_grpo_fp8"
+    ]
 
     # 1. Negative ABI & state-machine checks
     report["checks"]["negative_abi"] = run_negative_abi_checks(lib)
@@ -757,6 +784,317 @@ def main():
         "a0_huge_delta_ok": True, "pos_delta100_clip_commit": True, "neg_delta100_atomic_skip": True,
     }
     print(f"[PASS] GRPO full (incl. A=0, beta_kl=0, delta=+100 clip commit & atomic skip): loss={mg.loss:.5f} kl={mg.kl_mean:.5f}")
+
+    # 10. Hopper FP8 (sm_90a) gradient cosine parity (Pretrain none/full+K2+QKN, LoRA, GRPO),
+    #     structured 100-step convergence vs BF16 & torchao Float8, deterministic replay, graph vs eager, & nonfinite rollback
+    major, _minor = torch.cuda.get_device_capability(0)
+    cfg_fp8 = make_cfg(mode=AT_MODE_PRETRAIN, L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512, B=2, T=64, K=1, tie=1, ckpt=AT_CKPT_NONE, det=1, graph=0, use_fp8=1)
+    plan_fp8 = AtArenaPlan()
+    assert lib.at_compute_plan(ctypes.byref(cfg_fp8), ctypes.byref(plan_fp8)) == AT_OK
+    eng_fp8 = ctypes.c_void_p()
+    rc_fp8 = lib.at_engine_create(ctypes.byref(cfg_fp8), ctypes.byref(plan_fp8), ctypes.byref(eng_fp8))
+    if major != 9:
+        assert rc_fp8 == -6, f"Expected AT_ERR_UNSUPPORTED (-6) on sm_{major}x, got {rc_fp8}"
+        report["checks"]["fp8_hopper_parity"] = {"non_hopper_fail_closed": True, "rc": int(rc_fp8)}
+        print(f"[PASS] FP8 non-Hopper fail-closed guard: rc={rc_fp8}")
+    else:
+        assert rc_fp8 == AT_OK, f"FP8 create failed on sm_{major}x: rc={rc_fp8}"
+
+        # 10a. Single-step FP8 gradient cosine parity vs BF16 oracle across Pretrain (none & full+K2+QKN)
+        fp8_grad_cos = {}
+        for f8_tag, f8_kw in [
+            ("fp8_pretrain_d64_none", dict(L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512, tie=1, qk_norm=0, B=2, T=64, K=1, ckpt=AT_CKPT_NONE)),
+            ("fp8_pretrain_d128_full_k2_qkn", dict(L=2, H=256, I=512, nh=2, nkv=1, Dh=128, V=512, tie=0, qk_norm=1, B=2, T=64, K=2, ckpt=AT_CKPT_FULL_LAYER)),
+        ]:
+            c_t = make_cfg(mode=AT_MODE_PRETRAIN, det=1, graph=0, use_fp8=1, **f8_kw)
+            p_t = AtArenaPlan()
+            assert lib.at_compute_plan(ctypes.byref(c_t), ctypes.byref(p_t)) == AT_OK
+            e_t = ctypes.c_void_p()
+            assert lib.at_engine_create(ctypes.byref(c_t), ctypes.byref(p_t), ctypes.byref(e_t)) == AT_OK
+            assert lib.at_engine_init_weights(e_t, 2025) == AT_OK
+            r_t = build_ref_model(c_t, device)
+            ps_t = r_t.canonical_base_params()
+            n_t = sum(p.numel() for p in ps_t)
+            wb_t = np.zeros(n_t, dtype=np.float32)
+            assert lib.at_engine_dump_weights_f32(e_t, wb_t.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_t) == AT_OK
+            with torch.no_grad():
+                off = 0
+                for p in ps_t:
+                    sz = p.numel()
+                    p.copy_(torch.from_numpy(wb_t[off:off + sz]).view_as(p).to(device))
+                    off += sz
+            rng_t = np.random.default_rng(2025)
+            K_t, B_t, T_t, V_t = c_t.grad_accum_steps, c_t.batch_size, c_t.seq_len, c_t.vocab_size
+            ids_t = rng_t.integers(0, V_t, size=(K_t * B_t * T_t,), dtype=np.int32)
+            tgts_t = np.roll(ids_t, -1).astype(np.int32)
+            if K_t == 2:
+                tgts_t[: (B_t * T_t) // 2] = -100
+            m_t = AtStepMetrics()
+            assert lib.at_engine_step_fwd_bwd_only(
+                e_t, ids_t.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                tgts_t.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                None, None, K_t * B_t * T_t, ctypes.byref(m_t),
+            ) == AT_OK
+            ga_t = np.zeros(n_t, dtype=np.float32)
+            assert lib.at_engine_dump_grads_f32(e_t, ga_t.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_t) == AT_OK
+            for p in ps_t:
+                p.grad = None
+            tv_t = int((tgts_t != -100).sum())
+            for mi in range(K_t):
+                sl = slice(mi * B_t * T_t, (mi + 1) * B_t * T_t)
+                it = torch.from_numpy(ids_t[sl]).long().view(B_t, T_t).to(device)
+                tt = torch.from_numpy(tgts_t[sl]).long().view(B_t, T_t).to(device)
+                hf = r_t.forward_body(it, False)
+                wlm = r_t.w_emb if c_t.tie_word_embeddings else r_t.w_lm
+                lg = F.linear(hf.reshape(-1, c_t.hidden_size), wlm.to(torch.bfloat16))
+                (F.cross_entropy(lg.float(), tt.reshape(-1), ignore_index=-100, reduction="sum") / float(tv_t)).backward()
+            gr_t = np.concatenate([p.grad.detach().float().cpu().numpy().ravel() for p in ps_t])
+            cos_t, rel_t, _ = cos_and_rel_l2(ga_t, gr_t)
+            assert cos_t > 0.99, f"{f8_tag} FP8 gradient cosine too low: {cos_t:.6f}"
+            assert lib.at_engine_destroy(e_t) == AT_OK
+            fp8_grad_cos[f8_tag] = {"cos": round(cos_t, 6), "rel_l2": round(rel_t, 5)}
+
+        # 10b. FP8 LoRA full vs none bit-exact (pre-optim gradients AND committed adapter weights) & GRPO K=2 sticky rollback
+        c_lf = make_cfg(mode=AT_MODE_LORA_SFT, L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512, B=2, T=64, r=16, ckpt=AT_CKPT_FULL_LAYER, det=1, graph=0, use_fp8=1)
+        c_ln = make_cfg(mode=AT_MODE_LORA_SFT, L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512, B=2, T=64, r=16, ckpt=AT_CKPT_NONE, det=1, graph=0, use_fp8=1)
+        p_lf, p_ln = AtArenaPlan(), AtArenaPlan()
+        assert lib.at_compute_plan(ctypes.byref(c_lf), ctypes.byref(p_lf)) == AT_OK
+        assert lib.at_compute_plan(ctypes.byref(c_ln), ctypes.byref(p_ln)) == AT_OK
+        e_lf, e_ln = ctypes.c_void_p(), ctypes.c_void_p()
+        assert lib.at_engine_create(ctypes.byref(c_lf), ctypes.byref(p_lf), ctypes.byref(e_lf)) == AT_OK
+        assert lib.at_engine_create(ctypes.byref(c_ln), ctypes.byref(p_ln), ctypes.byref(e_ln)) == AT_OK
+        assert lib.at_engine_init_weights(e_lf, 303) == AT_OK
+        assert lib.at_engine_init_weights(e_ln, 303) == AT_OK
+        i_l = np.random.default_rng(303).integers(0, 512, size=(128,), dtype=np.int32)
+        t_l = np.roll(i_l, -1).astype(np.int32)
+        mlf, mln = AtStepMetrics(), AtStepMetrics()
+        assert lib.at_engine_step_fwd_bwd_only(e_lf, i_l.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), t_l.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), None, None, 128, ctypes.byref(mlf)) == AT_OK
+        assert lib.at_engine_step_fwd_bwd_only(e_ln, i_l.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), t_l.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), None, None, 128, ctypes.byref(mln)) == AT_OK
+        n_lora_f8 = 2 * (16 * (5 * 256 + 256 + 512) + 16 * (256 + 256 + 512 + 1024))
+        glf, gln = np.zeros(n_lora_f8, dtype=np.float32), np.zeros(n_lora_f8, dtype=np.float32)
+        assert lib.at_engine_dump_grads_f32(e_lf, glf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert lib.at_engine_dump_grads_f32(e_ln, gln.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert glf.tobytes() == gln.tobytes(), f"FP8 LoRA full vs none grad bit mismatch: max_abs={np.max(np.abs(glf - gln))}"
+        assert lib.at_engine_apply_optim_only(e_lf, 1e-3, ctypes.byref(mlf)) == AT_OK
+        assert lib.at_engine_apply_optim_only(e_ln, 1e-3, ctypes.byref(mln)) == AT_OK
+        assert mlf.optim_step == 1 and mln.optim_step == 1 and mlf.found_nonfinite == 0 and mln.found_nonfinite == 0
+        wlf, wln = np.zeros(n_lora_f8, dtype=np.float32), np.zeros(n_lora_f8, dtype=np.float32)
+        assert lib.at_engine_dump_lora_f32(e_lf, wlf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert lib.at_engine_dump_lora_f32(e_ln, wln.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert mlf.loss == mln.loss and wlf.tobytes() == wln.tobytes(), "FP8 LoRA full vs none committed weight bit mismatch"
+        assert lib.at_engine_destroy(e_lf) == AT_OK and lib.at_engine_destroy(e_ln) == AT_OK
+
+        # FP8 GRPO K=2 sticky microbatch-0 fault rollback (verified pre-optim via split-step) + clean recovery
+        c_gf = make_cfg(mode=AT_MODE_GRPO, L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512, B=8, T=64, K=2, P=2, G=4, r=16, beta_kl=0.0, ckpt=AT_CKPT_FULL_LAYER, det=1, graph=1, use_fp8=1)
+        p_gf = AtArenaPlan()
+        assert lib.at_compute_plan(ctypes.byref(c_gf), ctypes.byref(p_gf)) == AT_OK
+        e_gf, e_ctrl = ctypes.c_void_p(), ctypes.c_void_p()
+        assert lib.at_engine_create(ctypes.byref(c_gf), ctypes.byref(p_gf), ctypes.byref(e_gf)) == AT_OK
+        assert lib.at_engine_create(ctypes.byref(c_gf), ctypes.byref(p_gf), ctypes.byref(e_ctrl)) == AT_OK
+        assert lib.at_engine_init_weights(e_gf, 404) == AT_OK
+        assert lib.at_engine_init_weights(e_ctrl, 404) == AT_OK
+        ids_gf = np.random.default_rng(404).integers(0, 512, size=(1024,), dtype=np.int32)
+        tgts_gf = np.roll(ids_gf, -1).astype(np.int32)
+        lpo_ok = np.full((1024,), -6.2, dtype=np.float32)
+        adv_ok = np.ones((1024,), dtype=np.float32) * 0.5
+        # Step 1: commit a clean window on both engines and assert clean commit metrics
+        m1_gf, m1_ct = AtStepMetrics(), AtStepMetrics()
+        assert lib.at_engine_step_grpo(e_gf, ids_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), tgts_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), lpo_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), adv_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1024, 1e-4, 1, ctypes.byref(m1_gf)) == AT_OK
+        assert lib.at_engine_step_grpo(e_ctrl, ids_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), tgts_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), lpo_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), adv_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1024, 1e-4, 1, ctypes.byref(m1_ct)) == AT_OK
+        assert m1_gf.optim_step == 1 and m1_gf.found_nonfinite == 0 and math.isfinite(m1_gf.loss)
+        assert m1_ct.optim_step == 1 and m1_ct.found_nonfinite == 0 and m1_gf.loss == m1_ct.loss
+        w_before = np.zeros(n_lora_f8, dtype=np.float32)
+        assert lib.at_engine_dump_lora_f32(e_gf, w_before.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        # Step 2 (e_gf only): inject fault ONLY in microbatch 0 (microbatch 1 stays clean -> prove pre-optim sticky flag!)
+        lpo_mb0_bad = lpo_ok.copy()
+        adv_mb0_bad = adv_ok.copy()
+        lpo_mb0_bad[:512] = -106.0
+        adv_mb0_bad[:512] = -1.0
+        mg_probe, mg_bad = AtStepMetrics(), AtStepMetrics()
+        assert lib.at_engine_step_fwd_bwd_only(e_gf, ids_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), tgts_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), lpo_mb0_bad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), adv_mb0_bad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1024, ctypes.byref(mg_probe)) == AT_OK
+        assert mg_probe.found_nonfinite == 1, "Sticky found_nonfinite flag did not survive clean microbatch 1 before optimizer"
+        assert lib.at_engine_apply_optim_only(e_gf, 1e-4, ctypes.byref(mg_bad)) == AT_OK
+        w_after_bad = np.zeros(n_lora_f8, dtype=np.float32)
+        g_after_bad = np.ones(n_lora_f8, dtype=np.float32)
+        assert lib.at_engine_dump_lora_f32(e_gf, w_after_bad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert lib.at_engine_dump_grads_f32(e_gf, g_after_bad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert mg_bad.found_nonfinite == 1 and mg_bad.optim_step == 1 and w_before.tobytes() == w_after_bad.tobytes() and np.all(g_after_bad == 0.0)
+        # Step 3: run clean window on BOTH e_gf and untouched e_ctrl -> bit-identical recovery!
+        mg_rec, mc_rec = AtStepMetrics(), AtStepMetrics()
+        assert lib.at_engine_step_grpo(e_gf, ids_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), tgts_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), lpo_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), adv_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1024, 1e-4, 1, ctypes.byref(mg_rec)) == AT_OK
+        assert lib.at_engine_step_grpo(e_ctrl, ids_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), tgts_gf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), lpo_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), adv_ok.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1024, 1e-4, 1, ctypes.byref(mc_rec)) == AT_OK
+        w_rec, w_ctrl = np.zeros(n_lora_f8, dtype=np.float32), np.zeros(n_lora_f8, dtype=np.float32)
+        assert lib.at_engine_dump_lora_f32(e_gf, w_rec.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert lib.at_engine_dump_lora_f32(e_ctrl, w_ctrl.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_lora_f8) == AT_OK
+        assert mg_rec.found_nonfinite == 0 and mg_rec.optim_step == 2 and mc_rec.found_nonfinite == 0 and mc_rec.optim_step == 2
+        assert mg_rec.loss == mc_rec.loss and w_rec.tobytes() == w_ctrl.tobytes(), "FP8 GRPO recovery drifted from clean control!"
+        assert lib.at_engine_destroy(e_gf) == AT_OK and lib.at_engine_destroy(e_ctrl) == AT_OK
+
+        # 10c. Structured learnable 100-step FP8 trajectory parity vs BOTH PyTorch BF16 AND torchao Float8
+        assert lib.at_engine_init_weights(eng_fp8, 909) == AT_OK
+        pt_fp8_ref = build_ref_model(cfg_fp8, device)
+        ps_bf = pt_fp8_ref.canonical_base_params()
+        n_fp8 = sum(p.numel() for p in ps_bf)
+        init_w_fp8 = np.zeros(n_fp8, dtype=np.float32)
+        assert lib.at_engine_dump_weights_f32(eng_fp8, init_w_fp8.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+        with torch.no_grad():
+            off = 0
+            for p in ps_bf:
+                n = p.numel()
+                p.copy_(torch.from_numpy(init_w_fp8[off:off + n]).view_as(p).to(device))
+                off += n
+
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+        from torchao.float8.float8_linear import Float8Linear
+        from bench_pytorch_ref import LlamaModel, build_rope_tables
+        ao_cfg = dict(
+            mode="pretrain", L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512,
+            tie=True, B=2, T=64, r=0, ckpt=False, chunk_rows=64,
+            rope_theta=500000.0, rope_llama3=False, rope_factor=8.0,
+        )
+        pt_ao = LlamaModel(ao_cfg).to(device)
+        with torch.no_grad():
+            pt_ao.emb.weight.copy_(pt_fp8_ref.w_emb)
+            pt_ao.norm_f.weight.copy_(pt_fp8_ref.gf)
+            for li in range(2):
+                pt_ao.layers[li].w_qkv.weight.copy_(pt_fp8_ref.w_qkv[li])
+                pt_ao.layers[li].w_o.weight.copy_(pt_fp8_ref.w_o[li])
+                pt_ao.layers[li].w_gu.weight.copy_(pt_fp8_ref.w_gu[li])
+                pt_ao.layers[li].w_down.weight.copy_(pt_fp8_ref.w_down[li])
+                pt_ao.layers[li].norm1.weight.copy_(pt_fp8_ref.g1[li])
+                pt_ao.layers[li].norm2.weight.copy_(pt_fp8_ref.g2[li])
+        convert_to_float8_training(
+            pt_ao,
+            config=Float8LinearConfig.from_recipe_name("tensorwise"),
+            module_filter_fn=lambda m, fqn: isinstance(m, nn.Linear) and fqn.startswith("layers."),
+        )
+        n_ao_conv = sum(1 for m in pt_ao.modules() if isinstance(m, Float8Linear))
+        assert n_ao_conv == 8, f"Expected 8 Float8Linear modules in 2-layer ref, got {n_ao_conv}"
+        ao_cos, ao_sin = build_rope_tables(64, 64, 500000.0, False, 8.0, device)
+        opt_ao = torch.optim.AdamW(
+            [{"params": [p for p in pt_ao.parameters() if p.ndim >= 2], "weight_decay": 0.1},
+             {"params": [p for p in pt_ao.parameters() if p.ndim < 2], "weight_decay": 0.0}],
+            lr=1e-3, betas=(0.9, 0.95), eps=1e-8,
+        )
+        opt_bf = torch.optim.AdamW(
+            [{"params": [p for p in pt_fp8_ref.parameters() if p.ndim >= 2], "weight_decay": 0.1},
+             {"params": [p for p in pt_fp8_ref.parameters() if p.ndim < 2], "weight_decay": 0.0}],
+            lr=1e-3, betas=(0.9, 0.95), eps=1e-8,
+        )
+        # Learnable structured repeating pattern so loss genuinely converges downward
+        base_pat = np.arange(64, dtype=np.int32) * 7 % 512
+        ids_fixed = np.concatenate([base_pat, (base_pat + 3) % 512]).astype(np.int32)
+        tgts_fixed = np.roll(ids_fixed, -1).astype(np.int32)
+        max_diff_bf = 0.0
+        max_diff_ao = 0.0
+        losses_a_fp8 = []
+        for s in range(100):
+            mf8 = AtStepMetrics()
+            assert lib.at_engine_step_pretrain(
+                eng_fp8,
+                ids_fixed.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                tgts_fixed.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                128, 1e-3, 1, ctypes.byref(mf8),
+            ) == AT_OK
+            assert math.isfinite(mf8.loss) and math.isfinite(mf8.grad_norm) and mf8.found_nonfinite == 0
+            losses_a_fp8.append(mf8.loss)
+
+            t_ids = torch.from_numpy(ids_fixed.reshape(2, 64)).long().cuda()
+            t_tgts = torch.from_numpy(tgts_fixed.reshape(2, 64)).long().cuda()
+            opt_bf.zero_grad(set_to_none=True)
+            h_bf = pt_fp8_ref.forward_body(t_ids, False)
+            l_bf = F.cross_entropy(
+                F.linear(h_bf.reshape(-1, 256), pt_fp8_ref.w_emb.to(torch.bfloat16)).float(),
+                t_tgts.reshape(-1), ignore_index=-100,
+            )
+            l_bf_val = float(l_bf.item())
+            assert math.isfinite(l_bf_val), f"Non-finite BF16 ref loss at step {s}"
+            l_bf.backward()
+            gn_bf = float(torch.nn.utils.clip_grad_norm_(pt_fp8_ref.parameters(), 1.0))
+            assert math.isfinite(gn_bf), f"Non-finite BF16 ref grad_norm at step {s}"
+            opt_bf.step()
+            max_diff_bf = max(max_diff_bf, abs(mf8.loss - l_bf_val))
+
+            opt_ao.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                h_ao = pt_ao.forward_body(t_ids, ao_cos, ao_sin, False, False)
+                l_ao = F.cross_entropy(
+                    F.linear(h_ao.reshape(-1, 256), pt_ao.lm_head.weight).float(),
+                    t_tgts.reshape(-1), ignore_index=-100,
+                )
+            l_ao_val = float(l_ao.item())
+            assert math.isfinite(l_ao_val), f"Non-finite torchao FP8 ref loss at step {s}"
+            l_ao.backward()
+            gn_ao = float(torch.nn.utils.clip_grad_norm_(pt_ao.parameters(), 1.0))
+            assert math.isfinite(gn_ao), f"Non-finite torchao FP8 ref grad_norm at step {s}"
+            opt_ao.step()
+            max_diff_ao = max(max_diff_ao, abs(mf8.loss - l_ao_val))
+
+        assert losses_a_fp8[-1] < losses_a_fp8[0] - 2.0, f"FP8 did not converge on structured task: {losses_a_fp8[0]} -> {losses_a_fp8[-1]}"
+        assert max_diff_bf < 0.15, f"FP8 100-step max_loss_diff vs BF16 too high: {max_diff_bf}"
+        assert max_diff_ao < 0.15, f"FP8 100-step max_loss_diff vs torchao Float8 too high: {max_diff_ao}"
+        assert lib.at_engine_destroy(eng_fp8) == AT_OK
+
+        # Deterministic 10-step FP8 replay (exact SHA-256 on weights + exact loss sequence)
+        det_runs_f8 = []
+        for _ in range(2):
+            e_det = ctypes.c_void_p()
+            assert lib.at_engine_create(ctypes.byref(cfg_fp8), ctypes.byref(plan_fp8), ctypes.byref(e_det)) == AT_OK
+            assert lib.at_engine_load_weights_f32(e_det, init_w_fp8.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+            r_det = np.random.default_rng(1010)
+            ls = []
+            for _s in range(10):
+                i_d = r_det.integers(0, 512, size=(128,), dtype=np.int32)
+                t_d = r_det.integers(0, 512, size=(128,), dtype=np.int32)
+                md = AtStepMetrics()
+                assert lib.at_engine_step_pretrain(e_det, i_d.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), t_d.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), 128, 3e-4, 1, ctypes.byref(md)) == AT_OK
+                ls.append(md.loss)
+            w_out = np.zeros(n_fp8, dtype=np.float32)
+            assert lib.at_engine_dump_weights_f32(e_det, w_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+            det_runs_f8.append((ls, hashlib.sha256(w_out.tobytes()).hexdigest()))
+            assert lib.at_engine_destroy(e_det) == AT_OK
+        assert det_runs_f8[0] == det_runs_f8[1], f"FP8 deterministic replay mismatch: {det_runs_f8[0]} vs {det_runs_f8[1]}"
+
+        # Step-1 Graph vs Eager bit-exactness in FP8
+        cfg_fp8_g = make_cfg(mode=AT_MODE_PRETRAIN, L=2, H=256, I=512, nh=4, nkv=2, Dh=64, V=512, B=2, T=64, K=1, tie=1, ckpt=AT_CKPT_NONE, det=1, graph=1, use_fp8=1)
+        plan_fp8_g = AtArenaPlan()
+        assert lib.at_compute_plan(ctypes.byref(cfg_fp8_g), ctypes.byref(plan_fp8_g)) == AT_OK
+        eg_f8, ee_f8 = ctypes.c_void_p(), ctypes.c_void_p()
+        assert lib.at_engine_create(ctypes.byref(cfg_fp8_g), ctypes.byref(plan_fp8_g), ctypes.byref(eg_f8)) == AT_OK
+        assert lib.at_engine_create(ctypes.byref(cfg_fp8), ctypes.byref(plan_fp8), ctypes.byref(ee_f8)) == AT_OK
+        assert lib.at_engine_load_weights_f32(eg_f8, init_w_fp8.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+        assert lib.at_engine_load_weights_f32(ee_f8, init_w_fp8.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+        i_ge = np.random.default_rng(77).integers(0, 512, size=(128,), dtype=np.int32)
+        t_ge = np.random.default_rng(78).integers(0, 512, size=(128,), dtype=np.int32)
+        mg_f8, me_f8 = AtStepMetrics(), AtStepMetrics()
+        assert lib.at_engine_step_pretrain(eg_f8, i_ge.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), t_ge.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), 128, 3e-4, 1, ctypes.byref(mg_f8)) == AT_OK
+        assert lib.at_engine_step_pretrain(ee_f8, i_ge.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), t_ge.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), 128, 3e-4, 1, ctypes.byref(me_f8)) == AT_OK
+        wg_f8, we_f8 = np.zeros(n_fp8, dtype=np.float32), np.zeros(n_fp8, dtype=np.float32)
+        assert lib.at_engine_dump_weights_f32(eg_f8, wg_f8.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+        assert lib.at_engine_dump_weights_f32(ee_f8, we_f8.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n_fp8) == AT_OK
+        assert mg_f8.loss == me_f8.loss and np.array_equal(wg_f8, we_f8), "FP8 graph vs eager mismatch!"
+        assert lib.at_engine_destroy(eg_f8) == AT_OK
+        assert lib.at_engine_destroy(ee_f8) == AT_OK
+
+        report["checks"]["fp8_hopper_parity"] = {
+            "grad_cosine": fp8_grad_cos,
+            "lora_full_vs_none_exact": True,
+            "grpo_k2_nonfinite_rollback_and_recovery": True,
+            "steps": 100,
+            "start_loss": round(losses_a_fp8[0], 5),
+            "end_loss": round(losses_a_fp8[-1], 5),
+            "max_loss_diff_vs_bf16": round(max_diff_bf, 6),
+            "torchao_float8_checked": True,
+            "torchao_converted_linears": n_ao_conv,
+            "max_loss_diff_vs_torchao_fp8": round(max_diff_ao, 6),
+            "det_replay_exact": True,
+            "graph_vs_eager_exact": True,
+        }
+        print(
+            f"[PASS] Hopper FP8 parity: grad_cos={fp8_grad_cos} "
+            f"100step {losses_a_fp8[0]:.4f}->{losses_a_fp8[-1]:.4f} "
+            f"max_diff_bf16={max_diff_bf:.6f} max_diff_torchao={max_diff_ao:.6f} det=exact graph=exact"
+        )
 
     if args.out:
         with open(args.out, "w") as f:
