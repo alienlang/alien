@@ -993,7 +993,7 @@
     ((equal name "rt_b_secret_slot_tls13_seal") "sslot-tls13-seal")
     ((equal name "rt_b_secret_slot_tls13_open") "sslot-tls13-open")
     ((or (equal name "rt_b_i32_vec_argon2_fill_block") (equal name "rt_fbip_i32_vec_argon2_fill_block")) "argon2-fill")
-    ((equal name "rt_b_bytes_modexp_ct") "modexp")
+    ((or (equal name "rt_b_bytes_modexp_ct") (equal name "rt_b_bytes_modexp_ct_x2")) "modexp")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
@@ -1624,21 +1624,32 @@
                     (xct-with-rs (xct-ptr-av site "str") rs nil))))
         (values c4 ret)))))
 
-;; CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
-;; (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
-;; linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
+;; CT summary of `bytes-modexp-ct` (3 args) and `bytes-modexp-ct-x2` (6 args): all string pointers and their lengths
+;; must be public (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with
+;; constant-time linear table gather is data-independent, so content taints join into the fresh result string.
 (def xct-rt-modexp ((c xai-cfg-map) (name str) (args list) (site str) (where str))
-  (let* ((a0 (xct-arg args 0))
+  (let* ((x2 (equal name "rt_b_bytes_modexp_ct_x2"))
+         (a0 (xct-arg args 0))
          (a1 (xct-arg args 1))
          (a2 (xct-arg args 2))
          (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "base pointer passed to " name) where)
                                          a1 (cat "exponent pointer passed to " name) where)
                            a2 (cat "modulus pointer passed to " name) where))
-         (ids (xct-add-base-ids a0 (xct-add-base-ids a1 (xct-base-ids a2)))))
-    (bind (ms mfx) (xct-rg-read-meta c1 ids)
-      (bind (cs cfx) (xct-rg-read-loop c1 ids 16 nil t)
-        (values (xct-rg-put (if ms (xct-viol c1 (cat where ": secret string length passed to " name)) c1) site nil cs nil "str")
-                (xct-with-ln (xct-ptr-av site "str") (xct-ln a2)))))))
+         (ids1 (xct-add-base-ids a0 (xct-add-base-ids a1 (xct-base-ids a2))))
+         (a3 (if x2 (xct-arg args 3) nil))
+         (a4 (if x2 (xct-arg args 4) nil))
+         (a5 (if x2 (xct-arg args 5) nil))
+         (c2 (if x2
+               (xct-need-pub (xct-need-pub (xct-need-pub c1 a3 (cat "base2 pointer passed to " name) where)
+                                           a4 (cat "exponent2 pointer passed to " name) where)
+                             a5 (cat "modulus2 pointer passed to " name) where)
+               c1))
+         (ids (if x2 (xct-add-base-ids a3 (xct-add-base-ids a4 (xct-add-base-ids a5 ids1))) ids1))
+         (ln (if x2 (xct-ln-sums (xct-ln a2) (xct-ln a5)) (xct-ln a2))))
+    (bind (ms mfx) (xct-rg-read-meta c2 ids)
+      (bind (cs cfx) (xct-rg-read-loop c2 ids 16 nil t)
+        (values (xct-rg-put (if ms (xct-viol c2 (cat where ": secret string length passed to " name)) c2) site nil cs nil "str")
+                (xct-with-ln (xct-ptr-av site "str") ln))))))
 
 ;; Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil).
 (def xct-hash-ln ((name str) a3)

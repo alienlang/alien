@@ -29,7 +29,7 @@ Alien embeds constant-time verification directly into the compiler's IR verifier
 
 - **Two-level compiler IR taint (`alien-ir-verify --ct-check`):** analyzes both AIR-L (Level A) and post-register-allocation MIR (Level B) on **x86-64 and AArch64** at `-O1` and `-O2`, with field-sensitive struct tracking and cross-label GPR and stack-slot equality tracking (`3,889` checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) plus `20` SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln), zero pinned findings). Rejects secret-dependent branches, secret memory addresses, variable-latency divides/shifts, secret allocation lengths, and unmodeled opcodes fail-closed.
 - **User-facing annotations (`--ct-check-all`):** annotate any function with `;; ct-check: 0s,1s` and run `--ct-check-all` to get actionable violation classes (`secret branch`, `secret address`, etc.) with offending IR/MIR locations and remediation hints. See [`examples/crypto_ct_verified.aln`](../examples/crypto_ct_verified.aln) (52 checks in [`tests/crypto/user_ct_ergonomics_test.aln`](../tests/crypto/user_ct_ergonomics_test.aln)).
-- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** decodes raw machine bytes of every hand-emitted crypto leaf (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64 AESE/AESD/PMULL/NEON/SHA-1/SHA-2/SHA-3) directly from `-g` ELF binaries, verifying modeled opcodes, public addresses/branches, exact verdict-branch budgets, and vector-register/stack-frame zeroization at `ret` (`805` suite checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln): `550` ELF/object/negative + `1` JIT fuel + `254` synthetic `--ct-leaf-hex`, plus `96/96` decoder/taint unit tests in `alien-ir-verify --selftest`).
+- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** decodes raw machine bytes of every hand-emitted crypto leaf (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64 AESE/AESD/PMULL/NEON/SHA-1/SHA-2/SHA-3) directly from `-g` ELF binaries, verifying modeled opcodes, public addresses/branches, exact verdict-branch budgets, and vector-register/stack-frame zeroization at `ret` (`808` suite checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln): `553` ELF/object/negative + `1` JIT fuel + `254` synthetic `--ct-leaf-hex`, plus `96/96` decoder/taint unit tests in `alien-ir-verify --selftest`).
 
 ```bash
 # Verify annotated user functions on x86-64 and AArch64 (no QEMU needed for static MIR audit):
@@ -86,7 +86,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 32 Lean 4.36.0 files / 1,446 public theorems, 11 OpenSSL/reference diff drivers, 3,889 CT-taint + 805 CT-leaf checks,
+# Verifies 32 Lean 4.36.0 files / 1,446 public theorems, 11 OpenSSL/reference diff drivers, 3,889 CT-taint + 808 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (23 pins), and 38 pure --caps none modules (0 skips).
 ```
 

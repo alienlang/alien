@@ -1496,6 +1496,7 @@
            (xa-word-abi-arity-ok-p "rt_b_bytes_sha256_from_midstate" 5)
            (xa-word-abi-arity-ok-p "rt_b_bytes_sha256_slice" 4)
            (xa-word-abi-arity-ok-p "rt_b_bytes_modexp_ct" 3)
+           (xa-word-abi-arity-ok-p "rt_b_bytes_modexp_ct_x2" 6)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_str" 4)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_u8_vec" 4)
            (xa-word-abi-arity-ok-p "rt_b_adler32_update" 4)

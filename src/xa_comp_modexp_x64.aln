@@ -1,0 +1,512 @@
+;;; ============================================================================
+;;; xa_comp_modexp_x64.aln -- x86-64 Montgomery modular exponentiation leaves
+;;;
+;;; Strictly Stage-0 compliant (def, def-, let/let*, if, cond, ->>; zero non-tail
+;;; direct self-recursion; xa- namespace prefix; zero inline data in .text).
+;;; Emitted only when `bytes-modexp-ct` or `bytes-modexp-ct-x2` is reachable
+;;; (0 B in programs that do not call modexp).
+;;;
+;;; Leaves exported via `(xa-rt-modexp-x64-ir)`:
+;;;   1. `rt_modexp_hw_probe`: CPUID + XGETBV + `ALIEN_NO_HW_MOD` probe:
+;;;        7 = AVX-512F + AVX-512DQ + AVX-512IFMA + AVX-512VL + BMI2 + ADX + AVX2
+;;;        3 = BMI2 + ADX + AVX2 (`ALIEN_NO_HW_MOD=2` or non-IFMA CPU)
+;;;        1 = portable SW (`ALIEN_NO_HW_MOD=1` or legacy CPU)
+;;;   2. BMI2 + ADX + AVX2 leaves (all sizes 1..512 B, fallback tier):
+;;;        `rt_mont_mul_hw`, `rt_mont_sqr_hw`, `rt_mont_gather_hw`
+;;;   3. AVX-512 IFMA52 (512-bit ZMM, radix 2^52, zero-STLF pure-ZMM Kogge-Stone norm):
+;;;        `rt_mont_amm_ifma20_hw`    : 1x 20x52-bit (<= 1024-bit) mul / sqr / fused sqr+mul
+;;;        `rt_mont_amm_ifma40_hw`    : 1x 40x52-bit (<= 2048-bit) mul / sqr / fused sqr+mul
+;;;        `rt_mont_amm_ifma20_x2_hw` : 2x 20x52-bit (RSA-2048 CRT) lockstep mul / sqr / fused sqr+mul
+;;;        `rt_mont_gather_zmm_hw`    : 2x-unrolled 32-entry CT ZMM gather (1x 3-ZMM, 1x 5-ZMM, 2x 3-ZMM)
+;;; ============================================================================
+
+;;; ----------------------------------------------------------------------------
+;;; 1. Compact AVX-512 IFMA52 / EVEX helpers (reusing xa_comp_aead_x64 encoders)
+;;; ----------------------------------------------------------------------------
+
+;; Emit 512-bit ZMM `vpxorq d, a, b`.
+(def- xa-me-zpxorq (acc d a b) (xa-aead-z3 acc 1 1 239 d a b -1))
+;; Emit 512-bit ZMM `vpaddq d, a, b`.
+(def- xa-me-zpaddq (acc d a b) (xa-aead-z3 acc 1 1 212 d a b -1))
+;; Emit 512-bit ZMM `vpandq d, a, b`.
+(def- xa-me-zpandq (acc d a b) (xa-aead-z3 acc 1 1 219 d a b -1))
+;; Emit 512-bit ZMM `vpmadd52luq d, a, b`.
+(def- xa-me-zpmadd52l (acc d a b) (xa-aead-z3 acc 2 1 180 d a b -1))
+;; Emit 512-bit ZMM `vpmadd52huq d, a, b`.
+(def- xa-me-zpmadd52h (acc d a b) (xa-aead-z3 acc 2 1 181 d a b -1))
+;; Emit 512-bit ZMM `valignq d, hi, lo, imm`.
+(def- xa-me-zvalignq (acc d hi lo imm) (xa-aead-z3 acc 3 1 3 d hi lo imm))
+;; Emit 512-bit ZMM `vpermq d, s, imm`.
+(def- xa-me-zvpermq (acc d s imm) (xa-aead-ev acc 2 1 3 1 0 0 d s imm))
+;; Emit 512-bit ZMM `vshufi64x2 d, a, b, imm`.
+(def- xa-me-zshuf64x2 (acc d a b imm) (xa-aead-z3 acc 3 1 67 d a b imm))
+;; Emit 512-bit ZMM `vpternlogq d, a, b, imm`.
+(def- xa-me-ztern (acc d a b imm) (xa-aead-z3 acc 3 1 37 d a b imm))
+;; Emit `vpbroadcastq zmm, [base + disp]` (`disp8 * 8`).
+(def- xa-me-zbcastq-m (acc d base disp) (xa-aead-evm acc 2 1 2 1 0 89 d base disp 8 -1))
+;; Emit 256-bit YMM memory-form `vpternlogq ymm, ymm, [base + disp], imm8` (`disp8 * 32`, zeroes upper 256 bits).
+(def- xa-me-ytern-m (acc d a base disp imm) (xa-aead-evm acc 1 1 3 1 a 37 d base disp 32 imm))
+;; Emit 512-bit ZMM memory-form `vpternlogq zmm, zmm, [base + disp], imm8` (`disp8 * 64`).
+(def- xa-me-ztern-m (acc d a base disp imm) (xa-aead-evm acc 2 1 3 1 a 37 d base disp 64 imm))
+;; Emit EVEX `vpsrlq d, s, imm` at vector width `ll` (0=XMM, 1=YMM, 2=ZMM).
+(def- xa-me-zsrlq (acc ll d s imm) (xa-aead-ev acc ll 1 1 1 d 115 2 s imm))
+;; Emit EVEX `vpbroadcastq d, s` at vector width `ll` (1=YMM, 2=ZMM).
+(def- xa-me-zbcastq-r (acc ll d s) (xa-aead-ev acc ll 1 2 1 0 89 d s -1))
+;; Emit EVEX `vmovq xmm, r64` (zeroes bits 64..511).
+(def- xa-me-ev-vmovq-xr (acc x gpr) (xa-aead-ev acc 0 1 1 1 0 110 x gpr -1))
+;; Emit EVEX `vmovq xmm_dst, xmm_src` (zeroes bits 64..511).
+(def- xa-me-ev-vmovq-xx (acc d s) (xa-aead-ev acc 0 2 1 1 0 126 d s -1))
+;; Emit 128-bit XMM `vpmadd52luq d, a, b` (zeroes bits 128..511).
+(def- xa-me-xpmadd52l (acc d a b) (xa-aead-ev acc 0 1 2 1 a 180 d b -1))
+
+;; Zero high ZMM registers `i..end` inclusive via `vpxorq`.
+(def- xa-me-zero-zmms (acc i end)
+  (if (> i end) acc (xa-me-zero-zmms (xa-me-zpxorq acc i i i) (+ i 1) end)))
+
+;; Load `n` consecutive 64-byte ZMM registers starting at `z0` from `[base + off]`.
+(def- xa-me-zld-seq (acc z0 n base off)
+  (if (= n 0) acc (xa-me-zld-seq (xa-aead-zld acc z0 base off) (+ z0 1) (- n 1) base (+ off 64))))
+
+;; Store `n` consecutive 64-byte ZMM registers starting at `z0` to `[base + off]`.
+(def- xa-me-zst-seq (acc z0 n base off)
+  (if (= n 0) acc (xa-me-zst-seq (xa-aead-zst acc base off z0) (+ z0 1) (- n 1) base (+ off 64))))
+
+;; Scrub volatile GPRs (rcx, rdx, rsi, rdi, r8..r11) and return 1.
+(def- xa-me-scrub-ret (acc)
+  (xa-asm acc
+    (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 7 7)
+    (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11)
+    (mov-ri 0 1) (ret)))
+
+;;; ----------------------------------------------------------------------------
+;;; 2. BMI2 + ADX + AVX2 Montgomery arithmetic leaves (all sizes 1..512 B)
+;;; ----------------------------------------------------------------------------
+
+;; Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, [base + disp]`.
+(def- xa-modexp-adx-m (acc pfx dst base disp)
+  (xa-aead-emit-bytes acc
+    (cons pfx (cons (+ 72 (if (>= dst 8) 4 0) (if (>= base 8) 1 0))
+                (cons 15 (cons 56 (cons 246 (xa-aead-memop dst base disp))))))))
+
+;; Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
+(def- xa-modexp-limb (acc k lo hi-dst hi-prev)
+  (let* ((o (* k 8))
+         (a0 (xa-aead-mulx-m acc hi-dst lo 6 o))
+         (a1 (xa-modexp-adx-m a0 102 lo 7 o))
+         (a2 (xa-ecc-adx a1 243 lo hi-prev)))
+    (xa-aead-stq a2 7 o lo)))
+
+;; Emit 4 limbs `k0..k0+3` of a multiply-add loop (`[rdi + o] += [rsi + o] * rdx`).
+(def- xa-modexp-limb4 (acc k0)
+  (xa-modexp-limb
+    (xa-modexp-limb
+      (xa-modexp-limb (xa-modexp-limb acc k0 0 11 10) (+ k0 1) 9 10 11)
+      (+ k0 2) 0 11 10)
+    (+ k0 3) 9 10 11))
+
+;; Emit 2 limbs `k0..k0+1` of a multiply-add loop (`[rdi + o] += [rsi + o] * rdx`).
+(def- xa-modexp-limb2 (acc k0)
+  (xa-modexp-limb (xa-modexp-limb acc k0 0 11 10) (+ k0 1) 9 10 11))
+
+;; Emit a 16x+8x+4x+2x+1x-unrolled multiply-add loop (`[rdi] += [rsi] * rdx`) over `rcx` limbs (`r8 == 0`, carry in `r10`).
+(def- xa-modexp-madd-loop (acc lp8 lp4 lp1c lp1 lpd)
+  (let* ((lp16 (cat lp8 "x"))
+         (lp2c (cat lp4 "b"))
+         (lp2 (cat lp4 "t"))
+         (a0 (xa-asm acc (cmp-ri 1 16) (jcc "b" (cat lp8 "c")) (label lp16) (xor-rr 0 0)))
+         (a1 (xa-modexp-limb4 (xa-modexp-limb4 (xa-modexp-limb4 (xa-modexp-limb4 a0 0) 4) 8) 12))
+         (a2 (xa-asm (xa-ecc-adx (xa-ecc-adx a1 102 10 8) 243 10 8)
+               (add-ri 6 128) (add-ri 7 128) (sub-ri 1 16) (cmp-ri 1 16) (jcc "ae" lp16)
+               (label (cat lp8 "c")) (cmp-ri 1 8) (jcc "b" (cat lp4 "c")) (label lp8) (xor-rr 0 0)))
+         (a3 (xa-modexp-limb4 (xa-modexp-limb4 a2 0) 4))
+         (a4 (xa-asm (xa-ecc-adx (xa-ecc-adx a3 102 10 8) 243 10 8)
+               (add-ri 6 64) (add-ri 7 64) (sub-ri 1 8)
+               (label (cat lp4 "c")) (cmp-ri 1 4) (jcc "b" lp2c) (label lp4) (xor-rr 0 0)))
+         (a5 (xa-modexp-limb4 a4 0))
+         (a6 (xa-asm (xa-ecc-adx (xa-ecc-adx a5 102 10 8) 243 10 8)
+               (add-ri 6 32) (add-ri 7 32) (sub-ri 1 4)
+               (label lp2c) (cmp-ri 1 2) (jcc "b" lp1c) (label lp2) (xor-rr 0 0)))
+         (a7 (xa-modexp-limb2 a6 0))
+         (a8 (xa-asm (xa-ecc-adx (xa-ecc-adx a7 102 10 8) 243 10 8)
+               (add-ri 6 16) (add-ri 7 16) (sub-ri 1 2)
+               (label lp1c) (cmp-ri 1 0) (jcc "e" lpd) (label lp1) (xor-rr 0 0)))
+         (a9 (xa-modexp-limb a8 0 0 11 10)))
+    (xa-asm (xa-ecc-adx (xa-ecc-adx (xa-asm a9 (mov-rr 10 11)) 102 10 8) 243 10 8)
+      (add-ri 6 8) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" lp1) (label lpd))))
+
+;; Emit SOS Montgomery reduction (`t[0..2n-1]` -> canonical `dst[0..n-1]`) with `n0_inv` at `[r14 + 1040]`,
+;; `[rsp+0] = dst`, `r13 = mod`, `r14 = tbuf`, `r15 = nlimbs`, `rbx = 8 * nlimbs`, local labels prefixed `pfx`.
+(def- xa-modexp-sos-reduce (acc pfx)
+  (let* ((a0 (xa-asm acc (xor-rr 8 8) (xor-rr 12 12) (mov-rr 5 15) (mov-mr 4 8 14)
+               (label (cat pfx "ro")) (mov-rm 7 4 8)))
+         (a1 (xa-aead-gm (xa-aead-ldq a0 2 7 0) '(15 175) 2 14 1040 nil))
+         (a2 (xa-asm a1 (mov-rr 6 13) (mov-rr 1 15) (xor-rr 10 10)))
+         (a3 (xa-modexp-madd-loop a2 (cat pfx "r8") (cat pfx "r4") (cat pfx "r1c") (cat pfx "r1") (cat pfx "rd")))
+         (a4 (xa-aead-stq (xa-asm (xa-aead-ldq a3 0 7 0) (add-rr 0 10) (mov-rr 9 8) (adc-rr 9 8)
+                            (add-rr 0 12) (adc-rr 9 8)) 7 0 0))
+         (a5 (xa-asm a4 (mov-rr 12 9) (mov-rm 0 4 8) (add-ri 0 8) (mov-mr 4 8 0)
+               (sub-ri 5 1) (jcc "ne" (cat pfx "ro"))
+               (mov-rm 7 4 0) (mov-rr 6 14) (add-rr 6 3) (mov-rr 8 13) (mov-rr 1 15) (xor-rr 9 9)
+               (label (cat pfx "sb"))))
+         (a6 (xa-aead-stq (xa-asm (xa-aead-gm (xa-asm (xa-aead-ldq a5 0 6 0) (add-rr 9 9)) '(27) 0 8 0 nil) (sbb-rr 9 9)) 7 0 0))
+         (a7 (xa-asm a6 (add-ri 6 8) (add-ri 8 8) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" (cat pfx "sb"))
+               (mov-rr 0 12) (add-rr 9 9)))
+         (a8 (xa-asm (xa-ecc-grp1-i8 a7 3 0 0) (sbb-rr 9 9)
+               (mov-rm 7 4 0) (mov-rr 6 14) (add-rr 6 3) (mov-rr 1 15) (label (cat pfx "sl"))))
+         (a9 (xa-asm (xa-aead-ldq (xa-aead-ldq a8 0 7 0) 2 6 0) (xor-rr 2 0) (and-rr 2 9) (xor-rr 0 2))))
+    (xa-asm (xa-aead-stq a9 7 0 0) (add-ri 7 8) (add-ri 6 8) (sub-ri 1 1) (jcc "ne" (cat pfx "sl")))))
+
+;; Shared epilogue for `rt_mont_mul_hw` and `rt_mont_sqr_hw`: free `fsz` public stack bytes, restore callee-saved, scrub.
+(def- xa-modexp-leaf-exit (acc fsz)
+  (xa-me-scrub-ret (xa-asm acc (add-ri 4 fsz) (pop 15) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3))))
+
+;; Emit `rt_mont_mul_hw(rdi = dst, rsi = a, rdx = b, rcx = mod, r8 = tbuf, r9 = nlimbs) -> 1`:
+;; BMI2+ADX SOS Montgomery multiply; reads `n0_inv` at `[tbuf+1040]`, zero stack secrets, full GPR scrub.
+(def- xa-rt-mont-mul-hw-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_mont_mul_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 24) (mov-mr 4 0 7) (mov-mr 4 8 2) (mov-rr 12 6) (mov-rr 13 1) (mov-rr 14 8) (mov-rr 15 9)
+               (mov-rr 3 9) (shl-ri 3 3) (xor-rr 0 0) (mov-rr 7 14) (mov-rr 1 15) (shl-ri 1 1) (label ".Lmm_z")))
+         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lmm_z")
+               (mov-rr 5 15) (xor-rr 8 8) (mov-mr 4 16 14) (label ".Lmm_out") (mov-rm 0 4 8)))
+         (a2 (xa-asm (xa-aead-ldq a1 2 0 0) (add-ri 0 8) (mov-mr 4 8 0)
+               (mov-rr 6 12) (mov-rm 7 4 16) (mov-rr 1 15) (xor-rr 10 10)))
+         (a3 (xa-modexp-madd-loop a2 ".Lmm_m8" ".Lmm_m4" ".Lmm_m1c" ".Lmm_m1" ".Lmm_md"))
+         (a4 (xa-asm (xa-aead-stq a3 7 0 10) (mov-rm 0 4 16) (add-ri 0 8) (mov-mr 4 16 0)
+               (sub-ri 5 1) (jcc "ne" ".Lmm_out"))))
+    (xa-modexp-leaf-exit (xa-modexp-sos-reduce a4 ".Lmm_") 24)))
+
+;; Emit `rt_mont_sqr_hw(rdi = dst, rsi = a, rdx = mod, rcx = tbuf, r8 = nlimbs, r9 = count) -> 1`:
+;; Runs `count >= 1` consecutive BMI2+ADX SOS Montgomery squarings (triangular product + fused double/diag + SOS reduce).
+(def- xa-rt-mont-sqr-hw-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_mont_sqr_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 40) (mov-mr 4 0 7) (mov-mr 4 16 9) (mov-rr 12 6) (mov-rr 13 2) (mov-rr 14 1) (mov-rr 15 8)
+               (mov-rr 3 8) (shl-ri 3 3) (label ".Lms_cnt")
+               (xor-rr 0 0) (mov-rr 7 14) (mov-rr 1 15) (shl-ri 1 1) (label ".Lms_z")))
+         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lms_z")
+               (cmp-ri 15 1) (jcc "be" ".Lms_dg0")
+               (xor-rr 8 8) (mov-rr 5 15) (sub-ri 5 1) (mov-mr 4 24 12) (mov-rr 0 14) (add-ri 0 8) (mov-mr 4 32 0)
+               (label ".Lms_tri") (mov-rm 6 4 24)))
+         (a2 (xa-asm (xa-aead-ldq a1 2 6 0) (add-ri 6 8) (mov-mr 4 24 6)
+               (mov-rm 7 4 32) (mov-rr 1 5) (xor-rr 10 10)))
+         (a3 (xa-modexp-madd-loop a2 ".Lms_t8" ".Lms_t4" ".Lms_t1c" ".Lms_t1" ".Lms_td"))
+         (a4 (xa-asm (xa-aead-stq a3 7 0 10) (mov-rm 0 4 32) (add-ri 0 16) (mov-mr 4 32 0)
+               (sub-ri 5 1) (jcc "ne" ".Lms_tri")
+               (label ".Lms_dg0") (mov-rr 6 12) (mov-rr 7 14) (mov-rr 1 15) (xor-rr 10 10) (xor-rr 11 11)
+               (label ".Lms_dg")))
+         (a5 (xa-aead-ldq (xa-aead-ldq (xa-aead-mulx (xa-aead-ldq a4 2 6 0) 9 0 2) 8 7 0) 5 7 8))
+         (a6 (xa-asm a5 (add-rr 8 8) (adc-rr 5 5) (sbb-rr 2 2) (neg-r 2) (or-rr 8 10) (mov-rr 10 2)
+               (add-rr 11 11) (adc-rr 8 0) (adc-rr 5 9) (sbb-rr 11 11)))
+         (a7 (xa-asm (xa-aead-stq (xa-aead-stq a6 7 0 8) 7 8 5)
+               (add-ri 6 8) (add-ri 7 16) (sub-ri 1 1) (jcc "ne" ".Lms_dg")))
+         (a8 (xa-asm (xa-modexp-sos-reduce a7 ".Lms_")
+               (mov-rm 12 4 0) (mov-rm 0 4 16) (sub-ri 0 1) (mov-mr 4 16 0) (jcc "ne" ".Lms_cnt"))))
+    (xa-modexp-leaf-exit a8 40)))
+
+;; Emit `rt_mont_gather_hw(rdi = dst, rsi = tbl, rdx = idx, rcx = nlimbs, r8 = nentries) -> 1`:
+;; Constant-time AVX2 linear masked gather over `nentries` (16 or 32) entries (`idx` secret, `vzeroall` + GPR scrub).
+(def- xa-rt-mont-gather-hw-onto (acc)
+  (let* ((a0 (xa-asm (xa-aead-vzeroall (xa-asm acc (label "rt_mont_gather_hw") (push 3) (push 12)))
+               (mov-rr 12 8) (shl-ri 1 3) (mov-rr 8 7) (mov-rr 9 1) (xor-rr 0 0) (label ".Lmg_z")))
+         (a1 (xa-asm (xa-aead-stq a0 8 0 0) (add-ri 8 8) (sub-ri 9 8) (jcc "ne" ".Lmg_z")
+               (xor-rr 8 8) (label ".Lmg_out")
+               (mov-rr 10 8) (xor-rr 10 2) (mov-rr 11 10) (neg-r 11) (or-rr 10 11) (sar-ri 10 63) (not-r 10)))
+         (a2 (xa-asm (xa-aead-vx (xa-ecc-vmovq a1 3 10) 1 1 2 0 89 3 3 -1)
+               (mov-rr 0 7) (mov-rr 9 1) (cmp-ri 9 32) (jcc "b" ".Lmg_1c") (label ".Lmg_4")))
+         (a3 (xa-aead-yst (xa-aead-vpor (xa-aead-vxm (xa-aead-yld a2 0 0 0) 1 1 1 3 219 1 6 0 -1) 0 0 1) 0 0 0))
+         (a4 (xa-asm a3 (add-ri 0 32) (add-ri 6 32) (sub-ri 9 32) (cmp-ri 9 32) (jcc "ae" ".Lmg_4")
+               (label ".Lmg_1c") (cmp-ri 9 0) (jcc "e" ".Lmg_nx") (label ".Lmg_1")))
+         (a5 (xa-aead-stq (xa-asm (xa-aead-ldq (xa-aead-ldq a4 11 6 0) 3 0 0) (and-rr 11 10) (or-rr 3 11)) 0 0 3))
+         (a6 (xa-asm a5 (add-ri 0 8) (add-ri 6 8) (sub-ri 9 8) (jcc "ne" ".Lmg_1")
+               (label ".Lmg_nx") (add-ri 8 1) (cmp-rr 8 12) (jcc "b" ".Lmg_out"))))
+    (xa-me-scrub-ret (xa-asm (xa-aead-vzeroall a6) (pop 12) (pop 3)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 3. AVX-512 IFMA52 (512-bit ZMM, radix 2^52) leaves with pure-ZMM Kogge-Stone norm
+;;; ----------------------------------------------------------------------------
+
+;; Emit `vpmadd52{l,h}uq` sequence over `n` ZMMs (`dst0..`, `src0..`, broadcast `zb`).
+(def- xa-me-ifma-macc-seq (acc dst0 src0 zb n hi-p)
+  (if (= n 0)
+    acc
+    (xa-me-ifma-macc-seq
+      (if hi-p (xa-me-zpmadd52h acc dst0 src0 zb) (xa-me-zpmadd52l acc dst0 src0 zb))
+      (+ dst0 1) (+ src0 1) zb (- n 1) hi-p)))
+
+;; Emit `valignq` right-shift by 1 qword across `nz` ZMMs starting at `t0`, shifting 0 in from `zz`.
+(def- xa-me-ifma1x-shift-seq (acc t0 rem zz)
+  (if (= rem 1)
+    (xa-me-zvalignq acc t0 zz t0 1)
+    (xa-me-ifma1x-shift-seq (xa-me-zvalignq acc t0 (+ t0 1) t0 1) (+ t0 1) (- rem 1) zz)))
+
+;; Emit `vpaddq` of `h0..h0+n-1` into `t0..t0+n-1`.
+(def- xa-me-ifma-add-seq (acc t0 h0 n)
+  (if (= n 0) acc (xa-me-ifma-add-seq (xa-me-zpaddq acc t0 t0 h0) (+ t0 1) (+ h0 1) (- n 1))))
+
+;; Emit one 1x IFMA52 CIOS step at byte offset `boff` from `[rsi]` (full `H0..H_{nz-1}` parallel accumulation -> 15c chain!).
+;; Register layout: A=0..nz-1, M=nz..2*nz-1, T=2*nz..3*nz-1, H=3*nz..4*nz-1;
+;; zb=20, zy=21, zk=22, zz=23 (0), zp=24 (P0), zc=25 (C); `rsi` -> `B`.
+(def- xa-me-ifma1x-iter (acc nz boff)
+  (let* ((m0 nz) (t0 (* 2 nz)) (h0 (* 3 nz))
+         ;; Broadcast B[i], precompute P0 = lo52(A0 * B[i]) off T0's critical path, T0 += P0.
+         (a0 (xa-me-zbcastq-m acc 20 6 boff))
+         (a1 (xa-me-zpaddq (xa-me-zpmadd52l (xa-me-zpxorq a0 24 24 24) 24 0 20) t0 t0 24))
+         ;; Compute y_i = lo52(T0[0] * k0) and broadcast y_i EARLY before H0..H_{nz-1}.
+         (a2 (xa-me-xpmadd52l (xa-me-zpxorq a1 21 21 21) 21 t0 22))
+         (a3 (xa-me-ifma-macc-seq a2 (+ t0 1) 1 20 (- nz 1) nil))
+         (a4 (xa-me-zbcastq-r a3 2 21 21))
+         (a5 (xa-me-ifma-macc-seq (xa-me-zero-zmms a4 h0 (+ h0 (- nz 1))) h0 0 20 nz t))
+         ;; Accumulate M * y_i into T and H in parallel.
+         (a6 (xa-me-ifma-macc-seq a5 t0 m0 21 nz nil))
+         (a7 (xa-me-ifma-macc-seq a6 h0 m0 21 nz t))
+         ;; Extract lane-0 carry `T0[0] >> 52`, shift T right 1 qword, add H + carry.
+         (a8 (xa-me-zsrlq (xa-me-ev-vmovq-xx a7 25 t0) 0 25 25 52))
+         (a9 (xa-me-zpaddq (xa-me-ifma1x-shift-seq a8 t0 nz 23) h0 h0 25)))
+    (xa-me-ifma-add-seq a9 t0 h0 nz)))
+
+;; Pure-ZMM zero-STLF Kogge-Stone carry normalizer chunk (`d=1, d=2`, plus `d=4` when `do4-p` is true).
+(def- xa-me-norm1x-ks-chunk (acc g p zz zone t1 do4-p)
+  (let* ((a0 (xa-me-ztern (xa-me-zvalignq acc t1 g zz 7) g p t1 248))
+         (a1 (xa-me-zpandq (xa-me-zvalignq a0 t1 p zone 7) p p t1))
+         (a2 (xa-me-ztern (xa-me-zvalignq a1 t1 g zz 6) g p t1 248))
+         (a3 (xa-me-zpandq (xa-me-zvalignq a2 t1 p zone 6) p p t1)))
+    (if do4-p
+      (xa-me-zpandq (xa-me-zvalignq (xa-me-ztern (xa-me-zvalignq a3 t1 g zz 4) g p t1 248) t1 p zone 4) p p t1)
+      a3)))
+
+;; Emit Pass-1 reduction (`T` -> `T1 < 2^52 + 160`) across `nz` ZMMs (`T = t0..`, `C = h0..`).
+(def- xa-me-norm1x-p1 (acc k nz t0 h0 zz zmask t1)
+  (if (= k nz)
+    acc
+    (let* ((tk (+ t0 k)) (hk (+ h0 k))
+           (a0 (xa-me-zpandq (xa-me-zsrlq acc 2 hk tk 52) tk tk zmask))
+           (a1 (xa-me-zvalignq a0 t1 hk (if (= k 0) zz (- hk 1)) 7)))
+      (xa-me-norm1x-p1 (xa-me-zpaddq a1 tk tk t1) (+ k 1) nz t0 h0 zz zmask t1))))
+
+;; Emit Pass-2 setup + intra-ZMM Kogge-Stone across `nz` ZMMs (`L = a0..`, `G = h0..`, `P = t0..`).
+(def- xa-me-norm1x-p2 (acc k nz a0 t0 h0 zz zmask zone t1 pad4-p)
+  (if (= k nz)
+    acc
+    (let* ((ak (+ a0 k)) (tk (+ t0 k)) (hk (+ h0 k))
+           (s0 (xa-me-zsrlq acc 2 hk tk 52))
+           (s1 (xa-me-zpandq s0 ak tk zmask))
+           (s2 (xa-me-zsrlq (xa-me-zpaddq s1 tk ak zone) 2 tk tk 52))
+           (do4 (not (and pad4-p (= k (- nz 1))))))
+      (xa-me-norm1x-p2 (xa-me-norm1x-ks-chunk s2 hk tk zz zone t1 do4) (+ k 1) nz a0 t0 h0 zz zmask zone t1 pad4-p))))
+
+;; Emit Pass-2 inter-ZMM carry propagation + final masked add directly into `A = a0..a0+nz-1` (`cin` in `zcin`).
+(def- xa-me-norm1x-fin (acc k nz a0 t0 h0 zz zmask zone zpad4 pad4-p zcin t1 t2)
+  (if (= k nz)
+    acc
+    (let* ((ak (+ a0 k)) (tk (+ t0 k)) (hk (+ h0 k))
+           (s0 (if (= k 0)
+                 (xa-me-zpandq (xa-me-zpaddq (xa-me-zvalignq acc t1 hk zz 7) ak ak t1) ak ak zmask)
+                 (let* ((u0 (xa-me-zvalignq (xa-me-zvalignq acc t1 hk zz 7) t2 tk zone 7))
+                        (u1 (xa-me-zpandq (xa-me-zpaddq (xa-me-ztern u0 t1 t2 zcin 248) ak ak t1) ak ak zmask)))
+                   (if (and pad4-p (= k (- nz 1))) (xa-me-zpandq u1 ak ak zpad4) u1))))
+           (s1 (if (< (+ k 1) nz)
+                 (if (= k 0)
+                   (xa-me-zvpermq (xa-me-zshuf64x2 s0 zcin hk hk 255) zcin zcin 255)
+                   (let* ((u0 (xa-me-zvpermq (xa-me-zshuf64x2 s0 t1 hk hk 255) t1 t1 255))
+                          (u1 (xa-me-zvpermq (xa-me-zshuf64x2 u0 t2 tk tk 255) t2 t2 255)))
+                     (xa-me-ztern u1 zcin t2 t1 234)))
+                 s0)))
+      (xa-me-norm1x-fin s1 (+ k 1) nz a0 t0 h0 zz zmask zone zpad4 pad4-p zcin t1 t2))))
+
+;; Emit `rt_mont_amm_ifma{20,40}_hw(rdi=dst, rsi=a, rdx=b, rcx=mod, r8=k0, r9=mode_cnt) -> 1`:
+;; 2x-unrolled full-H IFMA52 mul / sqr / fused `nsqr + mul(b)` (`mode_cnt < 0`) + pure-ZMM Kogge-Stone norm.
+;; Preconditions: `mode_cnt != 0`; when `mode_cnt < 0`, `dst` must not alias `b` (may alias `a`).
+(def- xa-rt-mont-amm-ifma1x-onto (acc lbl pfx nz pad4-p)
+  (let* ((m0 nz) (t0 (* 2 nz)) (h0 (* 3 nz)) (npairs (if pad4-p 10 20))
+         (a0 (xa-asm acc (label lbl) (push 3) (push 5) (push 12) (push 13)
+               (mov-rr 12 7) (mov-rr 3 2) (mov-rr 5 9) (xor-rr 13 13) (mov-rr 11 2)
+               (cmp-ri 5 0) (jcc "g" (cat pfx "pos"))
+               (neg-r 5) (mov-ri 13 1) (mov-rr 3 6)
+               (label (cat pfx "pos"))))
+         (a1 (xa-me-zpxorq (xa-me-ev-vmovq-xr (xa-me-zld-seq (xa-me-zld-seq a0 0 nz 6 0) m0 nz 1 0) 22 8) 23 23 23))
+         (a2 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-asm a1 (mov-ri 0 4503599627370495)) 27 0) 2 27 27))
+         (a3 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-asm a2 (mov-ri 0 1)) 28 0) 2 28 28))
+         (a4 (if pad4-p (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-asm a3 (mov-ri 0 -1)) 29 0) 1 29 29) a3))
+         (a5 (xa-asm (xa-me-zero-zmms (xa-asm a4 (label (cat pfx "cnt"))) t0 (+ t0 (- nz 1)))
+               (mov-rr 6 3) (mov-ri 1 npairs) (label (cat pfx "lp"))))
+         (a6 (xa-asm (xa-me-ifma1x-iter (xa-me-ifma1x-iter a5 nz 0) nz 8) (add-ri 6 16) (sub-ri 1 1) (jcc "ne" (cat pfx "lp"))))
+         (a7 (xa-me-norm1x-fin
+               (xa-me-norm1x-p2
+                 (xa-me-norm1x-p1 a6 0 nz t0 h0 23 27 30)
+                 0 nz 0 t0 h0 23 27 28 30 pad4-p)
+               0 nz 0 t0 h0 23 27 28 29 pad4-p 25 30 31))
+         (a8 (xa-asm (xa-me-zst-seq a7 0 nz 12 0)
+               (sub-ri 5 1) (jcc "e" (cat pfx "fin"))
+               (mov-rr 3 12) (jmp (cat pfx "cnt"))
+               (label (cat pfx "fin"))
+               (test-rr 13 13) (jcc "e" (cat pfx "dn"))
+               (xor-rr 13 13) (mov-ri 5 1) (mov-rr 3 11) (jmp (cat pfx "cnt"))
+               (label (cat pfx "dn"))))
+         (a9 (xa-aead-vzeroall (xa-me-zero-zmms a8 16 31))))
+    (xa-me-scrub-ret (xa-asm a9 (pop 13) (pop 12) (pop 5) (pop 3)))))
+
+;; Emit one lockstep dual-independent 3-ZMM 20x52-bit IFMA52 iteration at byte offset `boff` (FULL H0..H2 -> 15c chains!):
+;; P: A=0..2, M=3..5, T=12..14, H=(18, 27, 30), B=20, Y=22, K0=24; P0 reuses 27, C reuses 20 after H(A*B)
+;; Q: A=6..8, M=9..11, T=15..17, H=(19, 28, 31), B=21, Y=23, K0=25; P0 reuses 28, C reuses 21 after H(A*B)
+;; Shared: Zero=26, Mask52=29; `rsi` -> `B_p`, `rdx` -> `B_q`.
+(def- xa-me-ifma20x2-step (acc boff)
+  (let* (;; Broadcast B_p[i] and B_q[i], precompute P0 into 27/28, add into T0_p/T0_q.
+         (a0 (xa-me-zbcastq-m (xa-me-zbcastq-m acc 20 6 boff) 21 2 boff))
+         (a1 (xa-me-zpmadd52l (xa-me-zpmadd52l (xa-me-zpxorq (xa-me-zpxorq a0 27 27 27) 28 28 28) 27 0 20) 28 6 21))
+         (a2 (xa-me-zpaddq (xa-me-zpaddq a1 12 12 27) 15 15 28))
+         ;; Compute y_p and y_q and broadcast EARLY via 2-cycle vpbroadcastq.
+         (a3 (xa-me-xpmadd52l (xa-me-xpmadd52l (xa-me-zpxorq (xa-me-zpxorq a2 22 22 22) 23 23 23) 22 12 24) 23 15 25))
+         (a4 (xa-me-zbcastq-r (xa-me-zbcastq-r a3 2 22 22) 2 23 23))
+         ;; Accumulate A1..2 * B into T1..2 and ALL H0..2 = hi52(A0..2 * B) in parallel!
+         (a5 (xa-me-zpmadd52l (xa-me-zpmadd52l (xa-me-zpmadd52l (xa-me-zpmadd52l a4 13 1 20) 14 2 20) 16 7 21) 17 8 21))
+         (a6 (xa-me-zpxorq (xa-me-zpxorq (xa-me-zpxorq (xa-me-zpxorq (xa-me-zpxorq (xa-me-zpxorq a5 18 18 18) 19 19 19) 27 27 27) 28 28 28) 30 30 30) 31 31 31))
+         (a7 (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h a6 18 0 20) 27 1 20) 30 2 20) 19 6 21) 28 7 21) 31 8 21))
+         ;; B_p (20) and B_q (21) are now DEAD -> accumulate M * Y into T0..2 and H0..2!
+         (a8 (xa-me-zpmadd52l (xa-me-zpmadd52l a7 12 3 22) 15 9 23))
+         (a9 (xa-me-zpmadd52l (xa-me-zpmadd52l (xa-me-zpmadd52l (xa-me-zpmadd52l a8 13 4 22) 14 5 22) 16 10 23) 17 11 23))
+         (a10 (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h (xa-me-zpmadd52h a9 18 3 22) 27 4 22) 30 5 22) 19 9 23) 28 10 23) 31 11 23))
+         ;; Extract lane-0 carries into dead 20/21, shift T_p and T_q right 1 qword, add H0..2 + carry!
+         (a11 (xa-me-zsrlq (xa-me-zsrlq (xa-me-ev-vmovq-xx (xa-me-ev-vmovq-xx a10 20 12) 21 15) 0 20 20 52) 0 21 21 52))
+         (a12 (xa-me-zpaddq (xa-me-zpaddq a11 18 18 20) 19 19 21))
+         (a13 (xa-me-ifma1x-shift-seq (xa-me-ifma1x-shift-seq a12 12 3 26) 15 3 26)))
+    (xa-me-zpaddq (xa-me-zpaddq (xa-me-zpaddq (xa-me-zpaddq (xa-me-zpaddq (xa-me-zpaddq a13 12 12 18) 13 13 27) 14 14 30) 15 15 19) 16 16 28) 17 17 31)))
+
+;; Interleaved Pass-1 + Pass-2 Kogge-Stone normalization of `T_p` (12..14 -> 0..2) and `T_q` (15..17 -> 6..8):
+;; `G_p` in 18..20, `G_q` in (21, 27, 28), `P_p` in 12..14, `P_q` in 15..17, `cin_p = 22`, `cin_q = 23`,
+;; `Zero = 26`, `Mask52 = 29`, `One = 30`, `Pad4 = 31`; after `k=0`, dead `(18,12)` and `(21,15)` serve as scratch.
+(def- xa-me-normx2-interleaved (acc)
+  (let* ((p1 (xa-me-norm1x-p1 acc 0 3 12 18 26 29 22))
+         (q0 (xa-me-zpandq (xa-me-zsrlq p1 2 21 15 52) 15 15 29))
+         (q1 (xa-me-zpaddq (xa-me-zvalignq q0 23 21 26 7) 15 15 23))
+         (q2 (xa-me-zpandq (xa-me-zsrlq q1 2 27 16 52) 16 16 29))
+         (q3 (xa-me-zpaddq (xa-me-zvalignq q2 23 27 21 7) 16 16 23))
+         (q4 (xa-me-zpandq (xa-me-zsrlq q3 2 28 17 52) 17 17 29))
+         (q5 (xa-me-zpaddq (xa-me-zvalignq q4 23 28 27 7) 17 17 23))
+         ;; Pass 2 intra-chunk KS for P (L=0..2, G=18..20, P=12..14, t1=22) and Q (L=6..8, G=21,27,28, P=15..17, t1=23):
+         (pk0 (xa-me-norm1x-ks-chunk (xa-me-zsrlq (xa-me-zpaddq (xa-me-zpandq (xa-me-zsrlq q5 2 18 12 52) 0 12 29) 12 0 30) 2 12 12 52) 18 12 26 30 22 t))
+         (qk0 (xa-me-norm1x-ks-chunk (xa-me-zsrlq (xa-me-zpaddq (xa-me-zpandq (xa-me-zsrlq pk0 2 21 15 52) 6 15 29) 15 6 30) 2 15 15 52) 21 15 26 30 23 t))
+         (pk1 (xa-me-norm1x-ks-chunk (xa-me-zsrlq (xa-me-zpaddq (xa-me-zpandq (xa-me-zsrlq qk0 2 19 13 52) 1 13 29) 13 1 30) 2 13 13 52) 19 13 26 30 22 t))
+         (qk1 (xa-me-norm1x-ks-chunk (xa-me-zsrlq (xa-me-zpaddq (xa-me-zpandq (xa-me-zsrlq pk1 2 27 16 52) 7 16 29) 16 7 30) 2 16 16 52) 27 16 26 30 23 t))
+         (pk2 (xa-me-norm1x-ks-chunk (xa-me-zsrlq (xa-me-zpaddq (xa-me-zpandq (xa-me-zsrlq qk1 2 20 14 52) 2 14 29) 14 2 30) 2 14 14 52) 20 14 26 30 22 nil))
+         (qk2 (xa-me-norm1x-ks-chunk (xa-me-zsrlq (xa-me-zpaddq (xa-me-zpandq (xa-me-zsrlq pk2 2 28 17 52) 8 17 29) 17 8 30) 2 17 17 52) 28 17 26 30 23 nil))
+         ;; Inter-ZMM + final add for P (k=0 -> cin_p=22; k=1 uses 18 dead as t1, 12 dead as t2; k=2 uses 18, 12)
+         ;; and interleaved with Q (k=0 -> cin_q=23; k=1 uses 21 dead as t1, 15 dead as t2; k=2 uses 21, 15)!
+         (pf0 (xa-me-zvpermq (xa-me-zshuf64x2 (xa-me-zpandq (xa-me-zpaddq (xa-me-zvalignq qk2 22 18 26 7) 0 0 22) 0 0 29) 22 18 18 255) 22 22 255))
+         (qf0 (xa-me-zvpermq (xa-me-zshuf64x2 (xa-me-zpandq (xa-me-zpaddq (xa-me-zvalignq pf0 23 21 26 7) 6 6 23) 6 6 29) 23 21 21 255) 23 23 255))
+         ;; k=1 (18, 12 dead for P; 21, 15 dead for Q):
+         (pf1a (xa-me-zpandq (xa-me-zpaddq (xa-me-ztern (xa-me-zvalignq (xa-me-zvalignq qf0 18 19 26 7) 12 13 30 7) 18 12 22 248) 1 1 18) 1 1 29))
+         (qf1a (xa-me-zpandq (xa-me-zpaddq (xa-me-ztern (xa-me-zvalignq (xa-me-zvalignq pf1a 21 27 26 7) 15 16 30 7) 21 15 23 248) 7 7 21) 7 7 29))
+         (pf1b (xa-me-ztern (xa-me-zvpermq (xa-me-zshuf64x2 (xa-me-zvpermq (xa-me-zshuf64x2 qf1a 18 19 19 255) 18 18 255) 12 13 13 255) 12 12 255) 22 12 18 234))
+         (qf1b (xa-me-ztern (xa-me-zvpermq (xa-me-zshuf64x2 (xa-me-zvpermq (xa-me-zshuf64x2 pf1b 21 27 27 255) 21 21 255) 15 16 16 255) 15 15 255) 23 15 21 234))
+         ;; k=2 (masked by Pad4 = 31):
+         (pf2 (xa-me-zpandq (xa-me-zpandq (xa-me-zpaddq (xa-me-ztern (xa-me-zvalignq (xa-me-zvalignq qf1b 18 20 26 7) 12 14 30 7) 18 12 22 248) 2 2 18) 2 2 29) 2 2 31)))
+    (xa-me-zpandq (xa-me-zpandq (xa-me-zpaddq (xa-me-ztern (xa-me-zvalignq (xa-me-zvalignq pf2 21 28 26 7) 15 17 30 7) 21 15 23 248) 8 8 21) 8 8 29) 8 8 31)))
+
+;; Emit `rt_mont_amm_ifma20_x2_hw(rdi=dst, rsi=a, rdx=b, rcx=mod, r8=k0_pair_ptr, r9=mode_cnt) -> 1`:
+;; 2x-unrolled full-H dual independent 3-ZMM 20x52-bit Montgomery mul / sqr / fused `nsqr + mul(b)` (`mode_cnt < 0`).
+;; Layout of every dual buffer (`384 B`, 64B-aligned): `[p (192 B = 3 ZMMs) | q (192 B = 3 ZMMs)]`; `k0_pair = [kp, kq]`.
+;; Preconditions: `mode_cnt != 0`; when `mode_cnt < 0`, `dst` must not alias `b` (may alias `a`).
+(def- xa-rt-mont-amm-ifma20-x2-onto (acc)
+  (let* ((a0 (xa-asm acc (label "rt_mont_amm_ifma20_x2_hw") (push 3) (push 5) (push 12) (push 13)
+               (mov-rr 12 7) (mov-rr 3 2) (mov-rr 5 9) (xor-rr 13 13) (mov-rr 11 2)
+               (cmp-ri 5 0) (jcc "g" ".Lif2x_pos")
+               (neg-r 5) (mov-ri 13 1) (mov-rr 3 6)
+               (label ".Lif2x_pos")))
+         ;; Load A_p (0..2), M_p (3..5), A_q (6..8), M_q (9..11), K0_p (24), K0_q (25), Zero (26), Mask52 (29).
+         (a1 (xa-me-zld-seq (xa-me-zld-seq (xa-me-zld-seq (xa-me-zld-seq a0 0 3 6 0) 3 3 1 0) 6 3 6 192) 9 3 1 192))
+         (a2 (xa-me-ev-vmovq-xr (xa-me-ev-vmovq-xr (xa-aead-ldq (xa-aead-ldq a1 0 8 0) 10 8 8) 24 0) 25 10))
+         (a3 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-asm (xa-me-zpxorq a2 26 26 26) (mov-ri 0 4503599627370495)) 29 0) 2 29 29))
+         ;; Outer op loop: 2x-unrolled (`10` pairs = 20 limbs).
+         (a4 (xa-asm (xa-me-zero-zmms (xa-asm a3 (label ".Lif2x_cnt")) 12 17)
+               (mov-rr 6 3) (mov-rr 2 3) (add-ri 2 192) (mov-ri 1 10) (label ".Lif2x_lp")))
+         (a5 (xa-asm (xa-me-ifma20x2-step (xa-me-ifma20x2-step a4 0) 8) (add-ri 6 16) (add-ri 2 16) (sub-ri 1 1) (jcc "ne" ".Lif2x_lp")))
+         ;; Materialize One (30) and Pad4 (31) for interleaved Kogge-Stone normalization (T_p -> A_p, T_q -> A_q).
+         (a6 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-asm a5 (mov-ri 0 1)) 30 0) 2 30 30))
+         (a7 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-asm a6 (mov-ri 0 -1)) 31 0) 1 31 31))
+         (a8 (xa-me-normx2-interleaved a7))
+         ;; Store 64B-aligned A_p (0..2) at `[r12 + 0..128]` and A_q (6..8) at `[r12 + 192..320]`.
+         (a9 (xa-asm (xa-me-zst-seq (xa-me-zst-seq a8 0 3 12 0) 6 3 12 192)
+               (sub-ri 5 1) (jcc "e" ".Lif2x_fin")
+               (mov-rr 3 12) (jmp ".Lif2x_cnt")
+               (label ".Lif2x_fin")
+               (test-rr 13 13) (jcc "e" ".Lif2x_dn")
+               (xor-rr 13 13) (mov-ri 5 1) (mov-rr 3 11) (jmp ".Lif2x_cnt")
+               (label ".Lif2x_dn"))))
+    (xa-me-scrub-ret (xa-asm (xa-aead-vzeroall (xa-me-zero-zmms a9 16 31)) (pop 13) (pop 12) (pop 5) (pop 3)))))
+
+;; Emit branchless CT equality mask in `dst` (`-1` if `kreg == src`, `0` otherwise), clobbering `tmp`.
+(def- xa-me-ct-eq-mask-r (acc kreg dst src tmp)
+  (xa-asm acc (mov-rr dst kreg) (xor-rr dst src) (mov-rr tmp dst) (neg-r tmp) (or-rr dst tmp) (sar-ri dst 63) (not-r dst)))
+
+;; Emit `vpternlogq zmm{z}, zmm{mreg}, [rsi + off + 64*z], 0xF8` (`dst |= mask & mem`) for `z = 0..n-1`.
+(def- xa-me-zgather-tern-at (acc z n mreg off)
+  (if (= z n) acc (xa-me-zgather-tern-at (xa-me-ztern-m acc z mreg 6 (+ off (* z 64)) 248) (+ z 1) n mreg off)))
+
+;; Emit one compact 160-byte (`64 + 64 + 32` -> zmm `z0`, zmm `z0+1`, ymm `z0+2`) CT gather accumulate from `[rsi + off]`.
+(def- xa-me-zgather-160 (acc z0 mreg off)
+  (xa-me-ytern-m
+    (xa-me-ztern-m (xa-me-ztern-m acc z0 mreg 6 off 248) (+ z0 1) mreg 6 (+ off 64) 248)
+    (+ z0 2) mreg 6 (+ off 128) 248))
+
+;; Emit `rt_mont_gather_zmm_hw(rdi=dst, rsi=tbl, rdx=idx1, rcx=idx2, r8=mode) -> 1`:
+;; Frameless 2x-unrolled 32-entry CT ZMM gather:
+;;   mode 3: 1x 3-ZMM (`192 B` dst, `192 B` stride tbl)
+;;   mode 5: 1x 5-ZMM (`320 B` dst, `320 B` stride tbl)
+;;   mode 6: 2x independent 3-ZMM (`384 B` dst = `[p 192 | q 192]`, compact `320 B` stride tbl = `[p 160 | q 160]`).
+(def- xa-rt-mont-gather-zmm-onto (acc)
+  (let* ((a0 (xa-asm (xa-me-zero-zmms (xa-asm acc (label "rt_mont_gather_zmm_hw")) 0 5)
+               (xor-rr 9 9) (cmp-ri 8 3) (jcc "e" ".Lmz_m3") (cmp-ri 8 5) (jcc "e" ".Lmz_m5")
+               ;; mode 6: 2x-unrolled dual-index gather (zmm0..2 = p via idx1/rdx, zmm3..5 = q via idx2/rcx).
+               (label ".Lmz_m6")))
+         (a1 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr
+               (xa-me-zbcastq-r (xa-me-ev-vmovq-xr
+                 (xa-me-ct-eq-mask-r (xa-me-ct-eq-mask-r a0 9 10 2 0) 9 11 1 0) 6 10) 2 6 6) 7 11) 2 7 7))
+         (a2 (xa-asm (xa-me-zgather-160 (xa-me-zgather-160 a1 0 6 0) 3 7 160) (add-ri 9 1)))
+         (a3 (xa-me-zbcastq-r (xa-me-ev-vmovq-xr
+               (xa-me-zbcastq-r (xa-me-ev-vmovq-xr
+                 (xa-me-ct-eq-mask-r (xa-me-ct-eq-mask-r a2 9 10 2 0) 9 11 1 0) 8 10) 2 8 8) 9 11) 2 9 9))
+         (a4 (xa-asm (xa-me-zgather-160 (xa-me-zgather-160 a3 0 8 320) 3 9 480)
+               (add-ri 6 640) (add-ri 9 1) (cmp-ri 9 32) (jcc "b" ".Lmz_m6")))
+         (a5 (xa-asm (xa-me-zst-seq (xa-me-zst-seq a4 0 3 7 0) 3 3 7 192) (jmp ".Lmz_dn") (label ".Lmz_m5")))
+         ;; mode 5: 2x-unrolled single-index 5-ZMM gather.
+         (a6 (xa-me-zgather-tern-at
+               (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-me-ct-eq-mask-r a5 9 10 2 0) 6 10) 2 6 6) 0 5 6 0))
+         (a7 (xa-asm (xa-me-zgather-tern-at
+               (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-me-ct-eq-mask-r (xa-asm a6 (add-ri 9 1)) 9 10 2 0) 7 10) 2 7 7)
+               0 5 7 320)
+               (add-ri 6 640) (add-ri 9 1) (cmp-ri 9 32) (jcc "b" ".Lmz_m5")))
+         (a8 (xa-asm (xa-me-zst-seq a7 0 5 7 0) (jmp ".Lmz_dn") (label ".Lmz_m3")))
+         ;; mode 3: 2x-unrolled single-index 3-ZMM gather.
+         (a9 (xa-me-zgather-tern-at
+               (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-me-ct-eq-mask-r a8 9 10 2 0) 6 10) 2 6 6) 0 3 6 0))
+         (a10 (xa-asm (xa-me-zgather-tern-at
+               (xa-me-zbcastq-r (xa-me-ev-vmovq-xr (xa-me-ct-eq-mask-r (xa-asm a9 (add-ri 9 1)) 9 10 2 0) 7 10) 2 7 7)
+               0 3 7 192)
+               (add-ri 6 384) (add-ri 9 1) (cmp-ri 9 32) (jcc "b" ".Lmz_m3")))
+         (a11 (xa-asm (xa-me-zst-seq a10 0 3 7 0) (label ".Lmz_dn"))))
+    (xa-me-scrub-ret (xa-aead-vzeroall (xa-me-zero-zmms a11 16 31)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 4. Top-level reachability predicate and emitter
+;;; ----------------------------------------------------------------------------
+
+;; True when `bytes-modexp-ct` or `bytes-modexp-ct-x2` is present in the shaken runtime routine set `rt-names`.
+(def xa-rt-modexp-needed-p (rt-names)
+  (not (null (xa-sb-has-p "rt_w1d_modexp_hw_flags" rt-names))))
+
+;; Emit reachable modexp leaves (7 = IFMA52, 3 = BMI2+ADX+AVX2, 1 = SW); includes `rt_mont_amm_ifma20_x2_hw` iff `need-x2-p`.
+(def xa-rt-modexp-x64-ir-for (need-x2-p)
+  (let* ((a0 (xa-rt-mont-amm-ifma1x-onto
+               (xa-rt-mont-amm-ifma1x-onto
+                 (xa-rt-mont-gather-hw-onto
+                   (xa-rt-mont-sqr-hw-onto
+                     (xa-rt-mont-mul-hw-onto
+                       (xa-rt-env-cpuid-probe-onto nil "rt_modexp_hw_probe" ".Lmep_"
+                         '(1162431553 1330536270 1599555679 1027886925)
+                         524576 1 3 2149777408 7))))
+                 "rt_mont_amm_ifma20_hw" ".Lif20_" 3 t)
+               "rt_mont_amm_ifma40_hw" ".Lif40_" 5 nil))
+         (a1 (if need-x2-p (xa-rt-mont-amm-ifma20-x2-onto a0) a0)))
+    (reverse (xa-rt-mont-gather-zmm-onto a1))))
+
+;; Emit all x86-64 modexp leaves (including the dual-modulus `rt_mont_amm_ifma20_x2_hw` leaf).
+(def xa-rt-modexp-x64-ir () (xa-rt-modexp-x64-ir-for t))

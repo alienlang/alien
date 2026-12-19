@@ -200,6 +200,11 @@
        "(def- leak-modexp-exp ((e str)) -> i64 (let ((x (byte (bytes-modexp-ct \"b\" e \"m\") 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
        "(def- leak-modexp-mod ((m str)) -> i64 (let ((x (byte (bytes-modexp-ct \"b\" \"e\" m) 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
        "(def- leak-modexp-sub ((e str)) -> str (sub (bytes-modexp-ct \"b\" e \"mmm\") 2 4))\n"
+       "(def- ok-modexp-x2-all ((b1 str) (e1 str) (m1 str) (b2 str) (e2 str) (m2 str)) -> str (bytes-modexp-ct-x2 b1 e1 m1 b2 e2 m2))\n"
+       "(def- leak-modexp-x2-e1 ((e1 str)) -> i64 (let ((x (byte (bytes-modexp-ct-x2 \"b\" e1 \"m\" \"b\" \"e\" \"m\") 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
+       "(def- leak-modexp-x2-e2 ((e2 str)) -> i64 (let ((x (byte (bytes-modexp-ct-x2 \"b\" \"e\" \"m\" \"b\" e2 \"m\") 1))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
+       "(def- leak-modexp-x2-m2 ((m2 str)) -> i64 (let ((x (byte (bytes-modexp-ct-x2 \"b\" \"e\" \"m\" \"b\" \"e\" m2) 0))) (if (fx= x 0) 1 (branch-spin 64 x))))\n"
+       "(def- leak-modexp-x2-sub ((e2 str)) -> str (sub (bytes-modexp-ct-x2 \"b\" \"e\" \"mm\" \"b\" e2 \"mm\") 3 5))\n"
        "(def- ok-argon2-chain ((v i32-vec)) -> i32-vec\n"
        "  (let ((w (i32-vec-argon2-fill-block v 0 nil 0 v 0 0)))\n"
        "    (i32-vec-argon2-fill-block w 0 w 0 v 0 1)))\n"
@@ -266,6 +271,9 @@
        "         (print (ok-modexp-base \"A\")) (print (ok-modexp-exp \"A\")) (print (ok-modexp-mod \"A\"))\n"
        "         (print (ok-modexp-all \"A\" \"A\" \"A\")) (print (leak-modexp-base \"A\")) (print (leak-modexp-exp \"A\"))\n"
        "         (print (leak-modexp-mod \"A\")) (print (leak-modexp-sub \"A\"))\n"
+       "         (print (ok-modexp-x2-all \"A\" \"A\" \"A\" \"A\" \"A\" \"A\"))\n"
+       "         (print (leak-modexp-x2-e1 \"A\")) (print (leak-modexp-x2-e2 \"A\"))\n"
+       "         (print (leak-modexp-x2-m2 \"A\")) (print (leak-modexp-x2-sub \"A\"))\n"
        "         (let ((av (i32-vec-make 256 0))\n"
        "               (sh (secret-slot-from-bytes \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\")))\n"
        "           (call-neg-dyn 3 4 av)\n"
@@ -2539,6 +2547,10 @@
                       (list "leak-modexp-exp:0s" "secret branch")
                       (list "leak-modexp-mod:0s" "secret branch")
                       (list "leak-modexp-sub:0s" "possible 1-byte result")
+                      (list "leak-modexp-x2-e1:0s" "secret branch")
+                      (list "leak-modexp-x2-e2:0s" "secret branch")
+                      (list "leak-modexp-x2-m2:0s" "secret branch")
+                      (list "leak-modexp-x2-sub:0s" "possible 1-byte result")
                       (list "leak-argon2-xorp:0v,1x" "xor flag")
                       (list "leak-argon2-out:0v" "secret branch")
                       (list "leak-tls13-seal-seq:1x" "seq passed to rt_b_secret_slot_tls13_seal")
@@ -2561,6 +2573,7 @@
                      "ok-hmac256-init:0s" "ok-hmac256-keyed:0s" "ok-hmac256-init-sub:0s" "ok-hmac256-mac-sub:0s"
                      "ok-sha256-mid:0s" "ok-sha256-from-mid:0s" "ok-sha256-from-mid-sub:0s" "ok-patch-u32:0s"
                      "ok-modexp-base:0s" "ok-modexp-exp:0s" "ok-modexp-mod:0s" "ok-modexp-all:0s,1s,2s"
+                     "ok-modexp-x2-all:0s,1s,2s,3s,4s,5s"
                      "ok-argon2-chain:0v" "ok-tls13-seal:1s" "ok-tls13-open:1s"
                      "ok-quic-seal:2v" "ok-quic-seal-fbip:2v" "ok-quic-open:2v" "ok-quic-open-fbip:2v"))
          (ifconv (list (list "ok-ifconv-select:0x" "secret branch") (list "ok-ifconv-const:0x" "secret branch")))
