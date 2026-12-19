@@ -395,12 +395,7 @@
   ;; Computes exact DPO loss, chosen/rejected rewards, margin, accuracy, and per-token gradient weights.
   (def rl-dpo-pair-weights ((lpt f32-vec) (lpr f32-vec) (targets (list i64)) (seq i64) (n-pairs i64) (beta f64))
     -> (list any)
-    (if (or (fx<= n-pairs 0) (fx<= seq 0) (not (num/f64-finite-p beta)) (f64< beta 0.0))
-      (error "rl-dpo-pair-weights: n-pairs and seq must be positive and beta finite non-negative")
-      (let ((need (fx* (fx* 2 n-pairs) seq)))
-        (if (or (fx< (len lpt) need) (fx< (len lpr) need) (fx< (length targets) need))
-          (error "rl-dpo-pair-weights: input length smaller than 2*n-pairs*seq")
-          (mru/dpo-pair-weights lpt lpr targets seq n-pairs beta (lambda (x) (mp/log x)) (lambda (x) (mp/exp x)))))))
+    (mru/dpo-pair-weights lpt lpr targets seq n-pairs beta (lambda (x) (mp/log x)) (lambda (x) (mp/exp x))))
 
   ;; Runs chunked LM head weighted cross-entropy backward into buf["d1"]; reuses hot logits when n-chunks == 1.
   (def- lm-dpo-bwd-chunks! ((sess rt/RtSession) (eng RlEngine) (off i64) (m i64) (reuse-logits bool)) -> bool (!io !net !try)
@@ -481,63 +476,8 @@
 
   ;; --- GRPO (Group Relative Policy Optimization) Advantages & Single-Pass Engine ---
 
-  ;; Sums a list of f64 values.
-  (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
-
-  ;; Takes the first n elements of xs.
-  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-  ;; Drops the first n elements of xs.
-  (def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
-    (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
-
-  ;; Sums squared deviations (x - mean)^2.
-  (def- sum-sq-dev ((xs (list f64)) (mean f64) (acc f64)) -> f64
-    (if (null xs) acc (let ((d (f64- (car xs) mean))) (sum-sq-dev (cdr xs) mean (f64+ acc (f64* d d))))))
-
-  ;; Maximum absolute value |x| across xs (propagates non-finite entries).
-  (def- max-abs-f64 ((xs (list f64)) (mx f64)) -> f64
-    (if (null xs) mx
-      (let* ((x (car xs))
-             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (cond
-          ((not (num/f64-finite-p ax)) ax) ((f64> ax mx) (max-abs-f64 (cdr xs) ax))
-          (t (max-abs-f64 (cdr xs) mx))))))
-
-  ;; Scales every element of xs by 1/scale for overflow-safe mean and std computation.
-  (def- scale-f64-list ((xs (list f64)) (scale f64) (acc (list f64))) -> (list f64)
-    (if (null xs) (reverse acc) (scale-f64-list (cdr xs) scale (cons (f64/ (car xs) scale) acc))))
-
-  ;; Overflow-safe normalization when plain sum-sq-dev overflows or a non-finite reward is present.
-  (def- norm-group-slow ((grp (list f64)) (n f64) (acc (list f64))) -> (list f64)
-    (let ((mval (max-abs-f64 grp 0.0)))
-      (if (or (not (num/f64-finite-p mval)) (f64= mval 0.0))
-        (let* ((mean (f64/ (sum-f64 grp 0.0) n))
-               (std (f64sqrt (f64/ (sum-sq-dev grp mean 0.0) n))))
-          (norm-group-rev grp mean (f64+ std 0.000001) acc))
-        (let* ((u (scale-f64-list grp mval nil))
-               (mean-u (f64/ (sum-f64 u 0.0) n)) (std-u (f64sqrt (f64/ (sum-sq-dev u mean-u 0.0) n)))
-               (denom0 (f64+ std-u (f64/ 0.000001 mval))) (denom (if (f64> denom0 0.0) denom0 1.0)))
-          (norm-group-rev u mean-u denom acc)))))
-
-  ;; Normalizes one group of rewards: (r_i - mean) / (std + 1e-6), prepending in reverse onto acc.
-  (def- norm-group-rev ((grp (list f64)) (mean f64) (denom f64) (acc (list f64))) -> (list f64)
-    (if (null grp) acc (norm-group-rev (cdr grp) mean denom (cons (f64/ (f64- (car grp) mean) denom) acc))))
-
   ;; Computes group-relative normalized advantages A_i = (r_i - mean_g) / (std_g + 1e-6) per group of size g.
-  (def rl-grpo-advantages ((rewards (list f64)) (g i64)) -> (list f64)
-    (if (fx<= g 0) nil (grpo-adv-go rewards g nil)))
-
-  ;; Tail-recursive group splitter for rl-grpo-advantages with fast finite path and overflow-safe scaling.
-  (def- grpo-adv-go ((rem (list f64)) (g i64) (acc (list f64))) -> (list f64)
-    (if (null rem) (reverse acc)
-      (let* ((grp (take-f64 rem g nil))
-             (n (f64 (_cu/imax 1 (length grp)))) (mean (f64/ (sum-f64 grp 0.0) n)) (ss (sum-sq-dev grp mean 0.0))
-             (acc2 (if (f64< ss 1.7976931348623157e308)
-                     (norm-group-rev grp mean (f64+ (f64sqrt (f64/ ss n)) 0.000001) acc)
-                     (norm-group-slow grp n acc))))
-        (grpo-adv-go (drop-f64 rem g) g acc2))))
+  (def rl-grpo-advantages ((rewards (list f64)) (g i64)) -> (list f64) (mru/grpo-advantages rewards g))
 
   ;; Expands per-sequence advantages [B] into per-token advantages [B * seq].
   (def rl-expand-seq-adv ((seq-advs (list f64)) (seq i64)) -> (list f64) (mru/expand-seq-adv seq-advs seq))

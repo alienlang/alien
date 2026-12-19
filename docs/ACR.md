@@ -129,11 +129,11 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 
 - **Bounded dirty I/O thread pool ([worker routines](../src/xa_acr_dirty_io_pool.aln), [ABI wrappers](../src/xa_acr_dirty_io.aln)):**
   - `ALIEN_ACR_DIRTY_WORKERS` sets each lane's base size. Offloads file reads/writes, directory/metadata ops, `fd-fdatasync`, `fd-fsync-dir`, `read-line`, `sys-exec`, and `proc-*` with off-heap arguments while callers park in `ST_WAITING_IO`.
-  - On Linux, filesystem syncs run on the slow lane separate from fast-lane regular-file `read-file`/`sys-stat`.
-- **File locks on Linux (`fd-flock`):**
+  - On Linux and Apple (Darwin/iOS), filesystem syncs (`fd-fdatasync`, `fd-fsync-dir`) run on the slow lane separate from fast-lane regular-file `read-file`/`sys-stat`.
+- **File locks (`fd-flock`, Linux and Apple):**
   - Native main and non-blocking/unlock calls (`LOCK_NB`, `LOCK_UN`) run directly. Blocking green-actor locks try `LOCK_NB` first, parking on `EWOULDBLOCK` for slow-lane deferred retries (5 ms alone; backing off to 25 ms after four retries when others are queued, with separate deadline FIFOs and optional retry-worker expansion below pool cap).
-  - Contended calls record `(st_dev, st_ino)` via `fstat` and recheck before each retry (returning `-EBADF` / `-9` on mismatch). `fd-flock` and `fd-fdatasync` borrow the original descriptor without duplicating/closing it (preserving POSIX record locks); killing a parked actor does not issue `LOCK_UN`, so the descriptor owner or supervisor remains responsible for unlocking or closing.
-  - `fd-open`, `fd-close`, `fd-size`, `fd-ftruncate`, `fd-fallocate*`, `fd-write-append`, and positional reads/writes run synchronously; Apple PAL support is unchanged.
+  - Contended calls record `(st_dev, st_ino)` via `fstat` (on Linux) or normalized `rt_pal_fstat` (on Apple) and recheck before each retry (returning `-EBADF` / `-9` on mismatch). `fd-flock` and `fd-fdatasync` borrow the original descriptor without duplicating/closing it (preserving POSIX record locks); killing a parked actor does not issue `LOCK_UN`, so the descriptor owner or supervisor remains responsible for unlocking or closing.
+  - `fd-open`, `fd-close`, `fd-size`, `fd-ftruncate`, `fd-fallocate*`, `fd-write-append`, and positional reads/writes run synchronously on both Linux and Apple.
 - **Linux socket reactor ([manifest](../src/xa_acr_reactor.aln), [shards](../src/xa_acr_reactor_core.aln), [io_uring](../src/xa_acr_reactor_uring.aln), [sockets](../src/xa_acr_reactor_net.aln), [nodes](../src/xa_acr_reactor_node.aln)):**
   - Worker-local `epoll` shards and fallback reactors multiplex `unix-*`, IPv4/IPv6 TCP/UDP, zero-copy `sendfile(2)`/`splice(2)` (`acr-net-sendfile*`, `acr-net-splice`, `acr-net-uring-probe`, `acr-http-send-file`), and distributed ACR v2 node transport.
   - The 1,048,576-slot demand-paged handle table (`MAP_NORESERVE` + `MADV_NOHUGEPAGE`, `fd < 1,048,576`, 40-bit generations, 64 cache-line-separated stripes, lock-free CAS borrow/release `rt_acr_tcp_fd_get`/`put`, `MSG_NOSIGNAL` writes) tracks per-fd waiters.
