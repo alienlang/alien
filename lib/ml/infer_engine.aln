@@ -1560,12 +1560,9 @@
   ;; Allocates run-local sequences and prefills only the uncached prompt suffix in scheduler chunks.
   (def- spec-allocate! ((draft-eng InferEngine) (target-eng InferEngine) (prompt-ids (list i64))
                        (cfg samp/SamplingConfig) (k-draft i64) (max-new i64)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((plen (length prompt-ids))
-           (use-draft (fx< plen (ctx-limit draft-eng)))
-           (d-sid (if use-draft (inferengine-next-seq-id draft-eng) -1))
-           (t-sid (inferengine-next-seq-id target-eng))
-           (d-ver (latest-weight-ver draft-eng))
-           (t-ver (latest-weight-ver target-eng))
+    (let* ((plen (length prompt-ids)) (use-draft (fx< plen (ctx-limit draft-eng)))
+           (d-sid (if use-draft (inferengine-next-seq-id draft-eng) -1)) (t-sid (inferengine-next-seq-id target-eng))
+           (d-ver (latest-weight-ver draft-eng)) (t-ver (latest-weight-ver target-eng))
            (rd-alloc (if use-draft
                        (kp/pager-alloc-seq (inferengine-pager draft-eng) d-sid (pin-ns draft-eng d-ver "" 0) prompt-ids)
                        (ok (inferengine-pager draft-eng))))
@@ -1575,33 +1572,26 @@
         ((not (ok-p rt-alloc)) rt-alloc)
         (t
          (let* ((d-eng (if use-draft (eng-with-pager draft-eng (cdr rd-alloc)) draft-eng))
-                (t-eng (eng-with-pager target-eng (cdr rt-alloc)))
-                (greedy (greedy-neutral-cfg-p cfg))
+                (t-eng (eng-with-pager target-eng (cdr rt-alloc))) (greedy (greedy-neutral-cfg-p cfg))
                 (t-done (kp/pager-seq-len (inferengine-pager t-eng) t-sid))
                 (d-done (if use-draft (kp/pager-seq-len (inferengine-pager d-eng) d-sid) 0))
-                (t-pref (sf/drop-i64 prompt-ids t-done))
-                (d-pref (if use-draft (sf/drop-i64 prompt-ids d-done) nil))
-                (cap (fx+ (fx- (ctx-limit t-eng) plen) 1))
-                (n-max (if (fx< max-new cap) max-new cap))
+                (t-pref (sf/drop-i64 prompt-ids t-done)) (d-pref (if use-draft (sf/drop-i64 prompt-ids d-done) nil))
+                (cap (fx+ (fx- (ctx-limit t-eng) plen) 1)) (n-max (if (fx< max-new cap) max-new cap))
                 (eos-ids (effective-eos-ids cfg (inferengine-cfg target-eng)))
                 (eos-set (sf/i64-list-to-set eos-ids (make-map)))
-                (same-sess (equal (rt/rtsession-dir (inferengine-sess d-eng))
-                                  (rt/rtsession-dir (inferengine-sess t-eng))))
-                ;; Only fold single-token target prefill (<= 1, M=1 GEMV parity with standalone); multi-token
-                ;; prefill uses standalone GEMM via spec-prefill! so FP32 reduction order matches bit-for-bit.
-                (inline-both (and use-draft greedy same-sess (fx>= n-max 2)
-                                  (fx<= (length d-pref) 16) (fx<= (length t-pref) 1)
-                                  (fx<= (mdl/infermodelconfig-d-model (inferengine-cfg t-eng)) 512)))
+                (same-sess (equal (rt/rtsession-dir (inferengine-sess d-eng)) (rt/rtsession-dir (inferengine-sess t-eng))))
+                (inline-draft (and use-draft greedy same-sess (fx>= n-max 2) (fx<= (length d-pref) 16)
+                                   (fx<= (mdl/infermodelconfig-d-model (inferengine-cfg t-eng)) 512)))
+                (inline-both (and inline-draft (fx<= (length t-pref) 1)))
                 (r-all (if inline-both
-                         (spec-try-daemon-loop! d-eng d-sid t-eng t-sid eos-ids eos-set k-draft n-max 0
-                                                t t d-pref t-pref)
+                         (spec-try-daemon-loop! d-eng d-sid t-eng t-sid eos-ids eos-set k-draft n-max 0 t t d-pref t-pref)
                          (SpFallback d-eng)))
                 (out
                   (match r-all
                     ((SpDone _ _ _ _ _ _ _ _) r-all)
                     ((SpFallback d-eng-f)
-                     (let ((rd (if use-draft (spec-prefill! d-eng-f d-sid d-pref greedy nil) (ok (cons d-eng-f nil)))))
-                       ;; The target has written nothing yet, so its input engine (with its whole cache) stays valid.
+                     (let* ((fold-d (and inline-draft (not inline-both) (fx> (length d-pref) 0)))
+                            (rd (if (and use-draft (not fold-d)) (spec-prefill! d-eng-f d-sid d-pref greedy nil) (ok (cons d-eng-f nil)))))
                        (if (not (ok-p rd))
                          (spec-fail-run (specfail-eng (cdr rd)) d-sid target-eng t-sid nil (specfail-msg (cdr rd)) nil 0 0 0)
                          (let ((rt (spec-prefill! t-eng t-sid t-pref greedy t)))
@@ -1611,20 +1601,21 @@
                                (if (not (ok-p pt))
                                  (spec-fail-run (car (cdr rd)) d-sid (car (cdr rt)) t-sid nil (str (cdr pt)) nil 0 0 0)
                                  (let ((rdm (spec-try-daemon-loop! (car (cdr rd)) d-sid (car (cdr rt)) t-sid
-                                              eos-ids eos-set k-draft n-max (cdr pt) use-draft greedy nil nil)))
+                                              eos-ids eos-set k-draft n-max (cdr pt) use-draft greedy (if fold-d d-pref nil) nil)))
                                    (match rdm
                                      ((SpDone _ _ _ _ _ _ _ _) rdm)
                                      ((SpFallback d-eng-m)
-                                      (let* ((t-ws (latest-ws (car (cdr rt))))
-                                             (svh (if (and greedy (fx> n-max 1) (not (null t-ws)))
-                                                    (sf/spec-verify-init! (inferengine-sess (car (cdr rt)))
-                                                      (weightsnapshot-weights t-ws) (weightsnapshot-plan t-ws)
-                                                      (inferengine-k-pools (car (cdr rt))) (inferengine-v-pools (car (cdr rt)))
-                                                      (inferengine-max-blocks (car (cdr rt))) (inferengine-block-size (car (cdr rt))))
-                                                    nil)))
-                                        (spec-emit d-eng-m d-sid (car (cdr rt)) t-sid svh cfg eos-set
-                                                   k-draft k-draft 0 0 n-max greedy
-                                                   (cdr pt) (if use-draft (list (cdr pt)) nil) nil 0 (map) 0 0 0)))))))))))))))
+                                      (let ((rd2 (if fold-d (spec-prefill! d-eng-m d-sid d-pref greedy nil) (ok (cons d-eng-m nil)))))
+                                        (if (not (ok-p rd2))
+                                          (spec-fail-run (specfail-eng (cdr rd2)) d-sid (car (cdr rt)) t-sid nil (specfail-msg (cdr rd2)) nil 0 0 0)
+                                          (let* ((t-ws (latest-ws (car (cdr rt))))
+                                                 (svh (if (and greedy (fx> n-max 1) (not (null t-ws)))
+                                                        (sf/spec-verify-init! (inferengine-sess (car (cdr rt))) (weightsnapshot-weights t-ws)
+                                                          (weightsnapshot-plan t-ws) (inferengine-k-pools (car (cdr rt))) (inferengine-v-pools (car (cdr rt)))
+                                                          (inferengine-max-blocks (car (cdr rt))) (inferengine-block-size (car (cdr rt))))
+                                                        nil)))
+                                            (spec-emit (car (cdr rd2)) d-sid (car (cdr rt)) t-sid svh cfg eos-set k-draft k-draft 0 0 n-max greedy
+                                                       (cdr pt) (if use-draft (list (cdr pt)) nil) nil 0 (map) 0 0 0)))))))))))))))))
            (match out
              ((SpDone toks acc drf rnd rsn d2 t2 det) (ok (list toks acc drf rnd rsn d2 t2 det)))
              ((SpFallback d2) (ok (list nil 0 0 0 'error d2 t-eng "spec: internal fallback")))))))))
@@ -1640,7 +1631,7 @@
   ;; Lazily caches an fp16 lm_head handle on d-eng's latest ggml snapshot; O(1) short-circuit on cache hit / no-op.
   (def- spec-ensure-draft-f16! ((d-eng InferEngine) (d-ws WeightSnapshot)) -> (pair InferEngine WeightSnapshot) (!io !fs !net !try)
     (let ((mw0 (weightsnapshot-weights d-ws)))
-      (if (has (mdl/modelweights-fp-handles mw0) "lm_head.f16") (cons d-eng d-ws)
+      (if (or (not (quant/quant-ggml-scheme-p (mdl/modelweights-quant-mode mw0))) (has (mdl/modelweights-fp-handles mw0) "lm_head.f16")) (cons d-eng d-ws)
         (let ((r (mdl/infer-ensure-lm-head-f16! (inferengine-sess d-eng) mw0)))
           (if (or (not (ok-p r)) (eq (cdr r) mw0)) (cons d-eng d-ws)
             (let* ((ver (weightsnapshot-weight-ver d-ws))
@@ -1659,8 +1650,8 @@
            (d-plen (length d-pref)) (t-plen (length t-pref)))
       (if (not (and use-draft greedy (fx>= n-max 2) (not (null d-ws0)) (not (null t-ws))
                     (or (fx> t-plen 0) (not (has eos-set tok0))) (equal (rt/rtsession-dir (inferengine-sess d-eng)) (rt/rtsession-dir tsess))
-                    (sf/spec-pre-reserve-eligible-p tsess (weightsnapshot-weights d-ws0) (weightsnapshot-plan d-ws0)
-                      dkp dvp dbs d-pref (weightsnapshot-weights t-ws) (weightsnapshot-plan t-ws) tkp tvp tbs t-pref eos-ids k n-max)))
+                    (sf/spec-pre-reserve-geom-p tsess (weightsnapshot-weights d-ws0) dkp dvp d-pref
+                      (weightsnapshot-weights t-ws) tkp tvp t-pref eos-ids k n-max)))
         (SpFallback d-eng)
         (let* ((d-res (cdr (spec-reserve-safe d-eng d-sid (fx+ d-plen (fx- n-max 1)))))
                (t-res (if (null d-res) nil (cdr (spec-reserve-safe t-eng t-sid (fx+ t-plen (fx- n-max 1))))))
