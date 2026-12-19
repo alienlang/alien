@@ -79,6 +79,7 @@
   fileprivate var queuedEvents: [QueueItem] = []
   fileprivate var pendingVp: (Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double)? = nil
   fileprivate var lastGeoPt: (Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double, Swift.Double) = (390, 844, 2, 59, 34, 0, 0)
+  fileprivate var lastVpInsQ4: (Swift.Int32, Swift.Int32, Swift.UInt32) = (0, 0, 0)
   public private(set) var currentKeyboardBotPt: Swift.Double = 0
   fileprivate var modalReopenTick: Swift.UInt64 = 0
   fileprivate var undeliveredEffects: [(" app-name "Runtime.IssuedEffect, " app-name "EffectReceipt?)] = []
@@ -133,14 +134,15 @@ extension " app-name "Store {\n  #if canImport(UIKit)
     let wQ4 = Self.roundQ4(widthPt, 0, 536870911); let hQ4 = Self.roundQ4(heightPt, 0, 536870911)\n    let scQ4 = Swift.Int64(Self.roundQ4(scale, 16, 128))
     let stQ4 = Swift.UInt32(Self.roundQ4(safeTop, 0, 536870911)); let sbQ4 = Swift.UInt32(Self.roundQ4(safeBot, 0, 536870911))
     let slQ4 = Self.roundQ4(safeLeft, 0, 536870911); let srQ4 = Self.roundQ4(safeRight, 0, 536870911)\n    let kbQ4 = Swift.UInt32(Self.roundQ4(kbBot, 0, 536870911))
-    if session.mounted && wQ4 == session.vp.w && hQ4 == session.vp.h && Swift.Int32(scQ4) == session.vp.scale
-        && Swift.Int32(bitPattern: stQ4) == session.vp.safeTop && Swift.Int32(bitPattern: sbQ4) == session.vp.safeBot
-        && slQ4 == session.vp.safeLeft && srQ4 == session.vp.safeRight\n        && Swift.Int32(bitPattern: kbQ4) == session.vp.keyboardBot { return }
+    let insEq = session.hooks.profile == 0 ? (slQ4 == lastVpInsQ4.0 && srQ4 == lastVpInsQ4.1 && kbQ4 == lastVpInsQ4.2)
+      : (slQ4 == session.vp.safeLeft && srQ4 == session.vp.safeRight && Swift.Int32(bitPattern: kbQ4) == session.vp.keyboardBot)
+    if session.mounted && wQ4 == session.vp.w && hQ4 == session.vp.h && Swift.Int32(scQ4) == session.vp.scale &&
+        Swift.Int32(bitPattern: stQ4) == session.vp.safeTop && Swift.Int32(bitPattern: sbQ4) == session.vp.safeBot && insEq { return }
     let prevGen = vpGen\n    let nextGen = prevGen + 1\n    vpGen = nextGen\n    let vp = " app-name "Runtime.AmEvRec(kind: 1, targetNodeId: 0, handlerId: 0, timestampMs: nextGen,
       arg0: scQ4, arg1: wQ4, arg1U: Swift.UInt32(bitPattern: wQ4), arg2: hQ4, arg3U: stQ4, arg4U: sbQ4, auxSeq: nextGen, strBytes: [])\n    let rc: Swift.Int32
     if session.hooks.profile == 0 {\n      rc = applyRecords([vp], flags: 0, bumpMount: false)\n    } else {\n      let ins = " app-name "Runtime.AmEvRec(kind: 13, targetNodeId: 0, handlerId: 0, timestampMs: nextGen,
         arg0: 0, arg1: slQ4, arg1U: Swift.UInt32(bitPattern: slQ4), arg2: srQ4, arg3U: kbQ4, arg4U: 0, auxSeq: nextGen, strBytes: [])
-      rc = applyRecords([vp, ins], flags: 0, bumpMount: false)\n    }\n    if rc != " app-name "Runtime.AmStatus.ok { vpGen = prevGen }\n  }\n}\n"))
+      rc = applyRecords([vp, ins], flags: 0, bumpMount: false)\n    }\n    if rc == " app-name "Runtime.AmStatus.ok { lastVpInsQ4 = (slQ4, srQ4, kbQ4) } else { vpGen = prevGen }\n  }\n}\n"))
   ;; Emit row mount lifecycle and UI event dispatchers on Store.
   (def- swift-ui-store-dispatch ((app-name str)) -> str
     (cat "
