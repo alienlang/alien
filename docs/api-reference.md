@@ -1184,11 +1184,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 
 ### Packed 32-Wide AVX2 `u8-vec` (`19`)
 
-- **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1379):**
+- **[`u8-vec-make`](../src/xa_air_rt_w1_data_pvec.aln#L1385):**
   - **Signature:** `(u8-vec-make n fill)`
   - **Cap:** `pure`
   - **Description:** Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`).
-- **[`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1418):**
+- **[`u8-vec-from-list`](../src/xa_air_rt_w1_data_pvec.aln#L1428):**
   - **Signature:** `(u8-vec-from-list xs)`
   - **Cap:** `pure`
   - **Description:** Build a `u8-vec` from a list of byte integers.
@@ -1200,11 +1200,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of bytes in `v`.
-- **[`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1420):**
+- **[`u8-vec-ref`](../src/xa_air_rt_w1_data_pvec.aln#L1430):**
   - **Signature:** `(u8-vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Read unsigned byte (`0..255`) at index `i`.
-- **[`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1432):**
+- **[`u8-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L1442):**
   - **Signature:** `(u8-vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!u8-vec`).
@@ -1324,11 +1324,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
-- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1563):**
+- **[`u8-vec-find`](../src/xa_air_rt_w1_data_pvec.aln#L1573):**
   - **Signature:** `(u8-vec-find v byte start)`
   - **Cap:** `pure`
   - **Description:** 64-wide AVX-512BW / 32-wide AVX2 (`vpcmpeqb`/`kmovq`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent.
-- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1559):**
+- **[`u8-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L1569):**
   - **Signature:** `(u8-vec-sum v)`
   - **Cap:** `pure`
   - **Description:** Exact sum of all bytes in `v`.
